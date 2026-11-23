@@ -12,6 +12,12 @@ import { fileURLToPath } from "node:url";
 
 export const REPLY_FILE_MAX_BYTES = 12 * 1024 * 1024; // = hub MAX_UPLOAD_BYTES
 export const REPLY_FILE_MAX_COUNT = 6;
+/**
+ * 扫描上限(只限制「找几个链接」,不限制「能传几个」)。
+ * 2026-11-23 真机:Windows 节点一条回复里前 6 个链接全是 `/C:/…`(当时必失败),第 7 个起写得出的文件
+ * 连试都不试、静默留在正文里。上限必须按**成功数**算,不能按「匹配到第 6 个就收手」算。
+ */
+export const REPLY_FILE_MAX_SCAN = 50;
 
 export interface LocalFileLink {
   /** 整个 `[label](target)` 原文,用于替换。 */
@@ -45,8 +51,11 @@ export function decodeLinkPath(p: string): string {
   try { return decodeURIComponent(p); } catch { return p; }
 }
 
-/** 只认 markdown 链接且目标像本机绝对路径:`/…`、`file:///…`、Windows 盘符 `C:\…`/`C:/…`/`/C:/…`。http(s)、/api/files/… 不算。 */
-export function findLocalFileLinks(text: string, windows = process.platform === "win32"): LocalFileLink[] {
+/** 只认 markdown 链接且目标像本机绝对路径:`/…`、`file:///…`、Windows 盘符 `C:\…`/`C:/…`/`/C:/…`。http(s)、/api/files/… 不算。
+ *
+ * `maxCount` 是**返回上限**(默认 6);扫描上限用 `REPLY_FILE_MAX_SCAN` 传入,让前面的失败链接不吃配额。
+ * `windows` 最后一位,保持既有测试 `(text, undefined, false)` 可用。 */
+export function findLocalFileLinks(text: string, maxCount: number = REPLY_FILE_MAX_COUNT, windows = process.platform === "win32"): LocalFileLink[] {
   const out: LocalFileLink[] = [];
   const re = /\[([^\]\n]{1,200})\]\(([^()\s]+)\)/g;
   let m: RegExpExecArray | null;
@@ -63,7 +72,7 @@ export function findLocalFileLinks(text: string, windows = process.platform === 
     }
     if (!path || path.includes("\0") || !(windows ? win32 : posix).isAbsolute(path)) continue;
     out.push({ raw: m[0], label: m[1], target, path });
-    if (out.length >= REPLY_FILE_MAX_COUNT) break;
+    if (out.length >= maxCount) break;
   }
   return out;
 }
@@ -123,13 +132,15 @@ export async function attachLocalFileLinks(
   text: string,
   deps: { roots: readonly string[]; maxBytes?: number; upload: (file: { realPath: string; name: string; mime: string; size: number }) => Promise<UploadedFile> },
 ): Promise<{ text: string; attachments: ReplyAttachment[]; uploaded: number; failed: number }> {
-  const links = findLocalFileLinks(text);
+  const links = findLocalFileLinks(text, REPLY_FILE_MAX_SCAN);
   if (links.length === 0) return { text, attachments: [], uploaded: 0, failed: 0 };
   const results: Array<{ link: LocalFileLink; uploaded?: UploadedFile; reason?: string }> = [];
+  let succeeded = 0;
   for (const link of links) {
+    if (succeeded >= REPLY_FILE_MAX_COUNT) { results.push({ link, reason: `超过 ${REPLY_FILE_MAX_COUNT} 个附件上限` }); continue; }
     const check = checkLocalFile(link.path, deps.roots, deps.maxBytes ?? REPLY_FILE_MAX_BYTES);
     if (!check.ok) { results.push({ link, reason: check.reason }); continue; }
-    try { results.push({ link, uploaded: await deps.upload(check) }); }
+    try { results.push({ link, uploaded: await deps.upload(check) }); succeeded += 1; }
     catch (e: any) { results.push({ link, reason: `上传失败(${e?.message ?? e})` }); }
   }
   const rewritten = rewriteReplyLinks(text, results);

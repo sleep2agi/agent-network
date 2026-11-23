@@ -8,13 +8,13 @@ import { attachLocalFileLinks, checkLocalFile, decodeLinkPath, findLocalFileLink
 describe("reply-file-links: finding local links", () => {
   test("absolute paths and file:// count; http, /api/files, relative do not", () => {
     const t = "看 [报告](/data/w/r.pdf) 和 [图](file:///tmp/a%20b.png);不算的:[站](https://x.y/z.pdf) [已传](/api/files/abc12345) [rel](./x.pdf) [proto](//cdn/x)";
-    const l = findLocalFileLinks(t, false);
+    const l = findLocalFileLinks(t, undefined, false);
     expect(l.map((x) => x.path)).toEqual(["/data/w/r.pdf", "/tmp/a b.png"]);
     expect(l[0].label).toBe("报告");
   });
   test("caps at 6 links", () => {
     const t = Array.from({ length: 9 }, (_, i) => `[f${i}](/w/f${i}.pdf)`).join(" ");
-    expect(findLocalFileLinks(t, false).length).toBe(6);
+    expect(findLocalFileLinks(t, undefined, false).length).toBe(6);
   });
   test("Windows 盘符写法归一成 C:\\…(只在 win32 生效)", () => {
     expect(normalizeWin32Path("C:\\Users\\a\\f.txt", "win32")).toBe("C:\\Users\\a\\f.txt");
@@ -78,6 +78,20 @@ describe("reply-file-links: rewrite + end-to-end", () => {
     let calls = 0;
     const r = await attachLocalFileLinks("纯文字 [站](https://a.b/c)", { roots: [root], upload: async () => { calls++; return { file_id: "x", name: "", mime: "", size: 0 }; } });
     expect(r.text).toBe("纯文字 [站](https://a.b/c)"); expect(calls).toBe(0); expect(r.attachments).toEqual([]);
+  });
+  test("前面失败的不吃配额：6 个坏链接 + 2 个好链接 → 好的仍然上传", async () => {
+    const bad = Array.from({ length: 6 }, (_, i) => `[b${i}](/nowhere/b${i}.pdf)`).join(" ");
+    const text = `${bad} [good1](${root}/report.pdf) [good2](${root}/report.pdf)`;
+    const r = await attachLocalFileLinks(text, { roots: [root], upload: async (f) => ({ file_id: "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", name: f.name, mime: f.mime, size: f.size }) });
+    expect(r.uploaded).toBe(2);
+    expect(r.text).toContain("[good1](/api/files/f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1)");
+  });
+  test("超过 6 个成功上限的链接被标注，不静默留在正文里", async () => {
+    const text = Array.from({ length: 8 }, (_, i) => `[g${i}](${root}/report.pdf)`).join(" ");
+    const r = await attachLocalFileLinks(text, { roots: [root], upload: async (f) => ({ file_id: "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", name: f.name, mime: f.mime, size: f.size }) });
+    expect(r.uploaded).toBe(6);
+    expect(r.text).toContain("g6(文件未上传:超过 6 个附件上限");
+    expect(r.text).toContain("g7(文件未上传:超过 6 个附件上限");
   });
   test("rewriteReplyLinks leaves unrelated text alone", () => {
     expect(rewriteReplyLinks("abc", []).text).toBe("abc");
