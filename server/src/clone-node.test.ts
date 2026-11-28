@@ -339,7 +339,9 @@ describe("clone_node — fork 权限 (#4826)", () => {
     db.run("INSERT INTO network_departments (network_id, department_id, name, sort) VALUES (?1, 'dept_own', '平台部', 0)", [NET]);
     db.run("UPDATE network_departments SET leader_user_id = ?1 WHERE network_id = ?2 AND department_id = 'dept_own'", [USER, NET]);
     if (opts.sourceDept) {
-      db.run("INSERT INTO network_departments (network_id, department_id, name, sort) VALUES (?1, ?2, '研发部', 1)", [NET, opts.sourceDept]);
+      if (opts.sourceDept !== "dept_own") {
+        db.run("INSERT INTO network_departments (network_id, department_id, name, sort) VALUES (?1, ?2, '研发部', 1)", [NET, opts.sourceDept]);
+      }
       db.run("UPDATE nodes SET department_id = ?1 WHERE node_id = ?2", [opts.sourceDept, SOURCE]);
     }
   }
@@ -358,5 +360,32 @@ describe("clone_node — fork 权限 (#4826)", () => {
     const r = await call(tools.clone_node, { source_node_id: SOURCE, name: "cloned-child" });
     expect(r.ok).toBe(false);
     expect(r.error).toBe("insufficient_role_for_create_node");
+  });
+
+  test("部门负责人 fork 本部门节点：copy_secrets=true 拒绝（secret_admin_required），默认/false 放行且不复制密钥", async () => {
+    seedHeadSource({ sourceDept: "dept_own" });
+    const tools = handlers();
+    const denied = await call(tools.clone_node, { source_node_id: SOURCE, name: "cloned-secret-deny", copy_secrets: true });
+    expect(denied).toMatchObject({ ok: false, error: "secret_admin_required" });
+
+    const allowed = await call(tools.clone_node, { source_node_id: SOURCE, name: "cloned-dept-ok" });
+    expect(allowed.ok).toBe(true);
+    const row = db.get<{ clone_json: string }>(`SELECT clone_json FROM node_create_requests WHERE request_id = ?1`, allowed.request_id);
+    expect(JSON.parse(row!.clone_json).copy_secrets).toBe(false);
+  });
+
+  test("admin fork：默认 copy_secrets=true，显式 copy_secrets=false 可关闭并在回执确认", async () => {
+    seed();
+    const tools = handlers();
+    const defRes = await call(tools.clone_node, { source_node_id: SOURCE, name: "admin-default-sec", network_id: NET });
+    expect(defRes.ok).toBe(true);
+    const defRow = db.get<{ clone_json: string }>(`SELECT clone_json FROM node_create_requests WHERE request_id = ?1`, defRes.request_id);
+    expect(JSON.parse(defRow!.clone_json).copy_secrets).toBe(true);
+
+    const offRes = await call(tools.clone_node, { source_node_id: SOURCE, name: "admin-no-sec", copy_secrets: false, network_id: NET });
+    expect(offRes.ok).toBe(true);
+    expect(offRes.copy_secrets).toBe(false);
+    const offRow = db.get<{ clone_json: string }>(`SELECT clone_json FROM node_create_requests WHERE request_id = ?1`, offRes.request_id);
+    expect(JSON.parse(offRow!.clone_json).copy_secrets).toBe(false);
   });
 });
