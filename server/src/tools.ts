@@ -5672,21 +5672,23 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   // the policy and the runtime's session capability (see clone-node.ts).
   server.tool(
     "clone_node",
-    "Clone a daemon child to a new node (new name + token). Defaults: copy_session false; workdir_policy share_source (shared dir). Pass true/new_empty to override.",
+    "Clone a daemon child to a new node (new name + token). Defaults: copy_session false; copy_secrets true for admin/owner; workdir_policy share_source.",
     {
       source_node_id: z.string().min(1).max(200),
       name: z.string().min(1).max(256),
       copy_session: z.boolean().optional(),
+      copy_secrets: z.boolean().optional(),
       workdir_policy: z.enum(["new_empty", "share_source"]).optional(),
       daemon_node_id: z.string().min(1).max(200).optional(),
       network_id: z.string().max(200).optional(),
     },
-    async ({ source_node_id, name, copy_session, workdir_policy, daemon_node_id, network_id: clientNetId }) => {
+    async ({ source_node_id, name, copy_session, copy_secrets, workdir_policy, daemon_node_id, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "write");
       const callerRole = enforceUserId && effectiveNetId
         ? getUserNetworkRole(enforceUserId, effectiveNetId)
         : null;
+      const isSecretAdmin = callerRole === "admin" || callerRole === "owner";
       const { row: source, sec1Ok } = resolveTargetNode(source_node_id, effectiveNetId);
       if (!source) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "node_not_found", node_id: source_node_id }) }] };
@@ -5700,7 +5702,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       //   源节点没有部门 ⇒ 只有 owner/admin 能 fork；其余人一律 403。
       // 🔴 不能为了「让某条分支走得到」而放宽：放宽等于任意部门负责人可 fork 别的部门的节点，
       //    再勾 copy_session=true 就把别人的对话历史 / 权限模式 / 白名单整套复制走（越权 + 数据泄露）。
-      if (callerRole !== "admin" && callerRole !== "owner") {
+      if (!isSecretAdmin) {
         const forbidden = { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_create_node", required_role: "admin", caller_role: callerRole }) }] };
         const gateNet = source.network_id || effectiveNetId || "default";
         const srcDeptForGate = db.get<{ department_id: string | null }>(
@@ -5710,6 +5712,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         if (!enforceUserId || !srcDeptForGate) return forbidden;
         if (!managedDepartmentIds(gateNet, enforceUserId).includes(srcDeptForGate)) return forbidden;
       }
+      // 复制源节点专属密钥与密钥管理权限对齐：仅 owner/admin 允许。
+      if (copy_secrets === true && !isSecretAdmin) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "secret_admin_required", required_role: "admin", caller_role: callerRole }) }] };
+      }
+      const effectiveCopySecrets = copy_secrets !== undefined ? copy_secrets : isSecretAdmin;
       const createRow = db.get<{ daemon_node_id: string; runtime: string; model: string | null; flags_json: string; child_name: string }>(
         `SELECT daemon_node_id, runtime, model, flags_json, child_name
            FROM node_create_requests
@@ -5745,6 +5752,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           newName: name,
           // #4826 spec：session 历史默认**不带**（线上有几百 MB 对话文件把节点拖死的先例），勾选才带。
           copySession: copy_session === true,
+          copySecrets: effectiveCopySecrets,
           workdirPolicy: policy,
           requestedDaemonId: daemon_node_id ?? null,
         });
@@ -5795,6 +5803,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // false ⇒ finalize 时**不要**再继承源部门（否则会静默把没权限的部门塞回去）
         inherit_department: placeableInSrcDept,
         copy_session: decision.copySession,
+        copy_secrets: decision.copySecrets,
         workdir_policy: decision.workdirPolicy,
         // 白名单原样复制，但源节点自己的 alias 必须换成新节点的（负责人 2026-11-19）。
         channels: rewriteCloneChannels(decision.channels, facts.alias, decision.name),
@@ -5832,6 +5841,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           child_name: decision.name,
           runtime: decision.runtime,
           copy_session: decision.copySession,
+          copy_secrets: decision.copySecrets,
           workdir_policy: decision.workdirPolicy,
           session_mode: decision.sessionContract.mode,
         },
@@ -5843,6 +5853,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           daemon_node_id: decision.daemonNodeId,
           child_name: decision.name,
           copy_session: decision.copySession,
+          ...(copy_secrets !== undefined ? { copy_secrets: decision.copySecrets } : {}),
           workdir_policy: decision.workdirPolicy,
           session_contract: decision.sessionContract,
           ...(cloneDept ? { department_id: cloneDept } : {}),

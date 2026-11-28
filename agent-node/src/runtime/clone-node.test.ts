@@ -20,14 +20,17 @@ import {
   buildClonedConfig,
   claudeTranscriptPath,
   cloneHubUrl,
+  copyClonedNodeSecrets,
   copySessionTranscript,
   encodeCwd,
   handleCloneNodeDoorbell,
+  normalizeClonedRuntime,
   planCloneWorkdir,
   planSessionCopy,
   seedCloneInstructions,
   sourceWorkdirFor,
 } from "./clone-node.js";
+import { readScopedNodeEnv } from "../shared/scoped-secret-env.js";
 
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
@@ -369,3 +372,218 @@ test("OpenCode shared-serve clone keeps the shared serve and uses the daemon's H
   expect(config.token).toBe(NEW_TOKEN);
   expect(JSON.stringify(config)).not.toContain(SOURCE_TOKEN);
 });
+
+test("normalizeClonedRuntime maps antigravity-sdk -> antigravity-acp and opencode-sdk -> opencode-cli", () => {
+  expect(normalizeClonedRuntime("antigravity-sdk")).toBe("antigravity-acp");
+  expect(normalizeClonedRuntime("antigravity-acp")).toBe("antigravity-acp");
+  expect(normalizeClonedRuntime("opencode-sdk")).toBe("opencode-cli");
+  expect(normalizeClonedRuntime("claude-agent-sdk")).toBe("claude-agent-sdk");
+});
+
+test("copyClonedNodeSecrets + doorbell clones agy node with node-secrets.json, daemon scoped-secrets, secrets-source.json, and legacy secrets.env while stripping ntok_", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clone-agy-sec-"));
+  const home = join(root, "home");
+  const daemon = join(root, "daemon");
+  const daemonNodeDir = join(daemon, ".anet", "nodes", "daemon-a");
+  const srcWd = join(root, "agyproj");
+  const srcNodeDir = join(srcWd, ".anet", "nodes", "agy-src");
+  const pin = join(root, "pin");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(daemonNodeDir, { recursive: true, mode: 0o700 });
+  mkdirSync(srcNodeDir, { recursive: true, mode: 0o700 });
+  chmodSync(daemonNodeDir, 0o700);
+
+  writeFileSync(join(daemonNodeDir, "config.json"), JSON.stringify({
+    role: "host_supervisor", node_id: "node_daemon_a", network_id: "net_agy", alias: "daemon-a",
+  }), { mode: 0o600 });
+  chmodSync(join(daemonNodeDir, "config.json"), 0o600);
+  writeFileSync(join(daemonNodeDir, "scoped-secrets.json"), JSON.stringify({
+    schema: 1,
+    network_id: "net_agy",
+    daemon_node_id: "node_daemon_a",
+    revision: 3,
+    defaults: { DAEMON_SHARED_KEY: "shared-val" },
+    nodes: {
+      node_agy_src: {
+        DASHSCOPE_API_KEY: "sk-dashscope-from-daemon-scope",
+        COMMHUB_TOKEN: SOURCE_TOKEN,
+      },
+    },
+  }), { mode: 0o600 });
+  chmodSync(join(daemonNodeDir, "scoped-secrets.json"), 0o600);
+
+  writeFileSync(join(srcNodeDir, "config.json"), JSON.stringify({
+    node_id: "node_agy_src",
+    alias: "agy-src",
+    node_name: "agy-src",
+    network_id: "net_agy",
+    runtime: "antigravity-sdk",
+    model: "gemini-4-neon-high",
+    token: SOURCE_TOKEN,
+    channels: ["server:commhub"],
+  }), { mode: 0o600 });
+  chmodSync(join(srcNodeDir, "config.json"), 0o600);
+
+  writeFileSync(join(srcNodeDir, "node-secrets.json"), JSON.stringify({
+    schema: 1,
+    node_id: "node_agy_src",
+    network_id: "net_agy",
+    revision: 2,
+    values: {
+      GITHUB_TOKEN: "ghp_cloned_node_secret",
+      ANET_TOKEN: "ntok_must_not_copy",
+    },
+  }), { mode: 0o600 });
+  chmodSync(join(srcNodeDir, "node-secrets.json"), 0o600);
+
+  writeFileSync(join(srcNodeDir, "secrets.env"), `LEGACY_KEY=legacy-val\nCOMMHUB_TOKEN=${SOURCE_TOKEN}\nBAD_TOK=ntok_leak\n`, { mode: 0o600 });
+  chmodSync(join(srcNodeDir, "secrets.env"), 0o600);
+
+  recordChildWorkdir(daemon, "agy-src", srcWd);
+
+  const pkg = join(pin, "pkg");
+  mkdirSync(join(pkg, "bin"), { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@sleep2agi/agent-network", bin: { anet: "bin/anet.cjs" } }));
+  const anet = join(pkg, "bin", "anet.cjs");
+  writeFileSync(anet, "#!/usr/bin/env node\n// stub\n");
+  chmodSync(anet, 0o755);
+
+  const saved = {
+    HOME: process.env.HOME, ANET_BIN_ABS: process.env.ANET_BIN_ABS,
+    ANET_DAEMON_ALLOW_ENV_BIN: process.env.ANET_DAEMON_ALLOW_ENV_BIN,
+    ANET_BIN_SHA256: process.env.ANET_BIN_SHA256, ANET_DAEMON_PATH_CONF: process.env.ANET_DAEMON_PATH_CONF,
+    ANET_DAEMON_STRICT_ROOT_BIN: process.env.ANET_DAEMON_STRICT_ROOT_BIN,
+  };
+  const pids: number[] = [];
+  const acks: Record<string, unknown>[] = [];
+  const logs: string[] = [];
+  try {
+    process.env.HOME = home;
+    process.env.ANET_DAEMON_ALLOW_ENV_BIN = "1";
+    process.env.ANET_BIN_ABS = anet;
+    process.env.ANET_DAEMON_PATH_CONF = join(pin, "missing.conf");
+    delete process.env.ANET_BIN_SHA256;
+    delete process.env.ANET_DAEMON_STRICT_ROOT_BIN;
+    _resetAnetBinAbsForTest();
+
+    // 1. copy_secrets=true: copies node-secrets.json, daemon scoped-secrets nodes[src], legacy secrets.env, AND binds secrets-source.json
+    await handleCloneNodeDoorbell({ request_id: "cr_agy_with_sec" }, {
+      callCommHub: async (tool, args) => {
+        if (tool === "get_create_request") {
+          return {
+            ok: true,
+            network_id: "net_agy",
+            node_spec: { name: "agy-copy", runtime: "antigravity-acp", model: "gemini-4-neon-high" },
+            child_token: NEW_TOKEN,
+            env_blob: {},
+            clone: {
+              source_node_id: "node_agy_src",
+              source_alias: "agy-src",
+              copy_session: false,
+              copy_secrets: true,
+              workdir_policy: "share_source",
+              channels: ["server:commhub"],
+            },
+          };
+        }
+        if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }
+        throw new Error(`unexpected ${tool}`);
+      },
+      workDir: daemon,
+      hubUrl: "https://hub.example",
+      providerScope: { alias: "daemon-a", networkId: "net_agy", daemonId: "node_daemon_a" },
+      allowedRuntimes: ["antigravity-acp"],
+      log: (m) => logs.push(m),
+      warn: (m) => logs.push(`WARN:${m}`),
+      serializeEnvLocal: serializeEnvLocalDaemon,
+      spawnChild: () => {
+        const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+        if (child.pid) pids.push(child.pid);
+        return child;
+      },
+      capabilityCheckMs: 20,
+    });
+
+    expect(acks[0]?.status).toBe("started");
+    const dstDir = join(srcWd, ".anet", "nodes", "agy-copy");
+    const dstCfg = JSON.parse(readFileSync(join(dstDir, "config.json"), "utf8"));
+    expect(dstCfg.runtime).toBe("antigravity-acp");
+    expect(dstCfg.token).toBe(NEW_TOKEN);
+    expect(dstCfg.network_id).toBe("net_agy");
+
+    // End-to-end readback using real production readScopedNodeEnv!
+    const loadedEnv = readScopedNodeEnv(dstDir);
+    expect(loadedEnv).toEqual({
+      DAEMON_SHARED_KEY: "shared-val",
+      DASHSCOPE_API_KEY: "sk-dashscope-from-daemon-scope",
+      GITHUB_TOKEN: "ghp_cloned_node_secret",
+    });
+    expect(loadedEnv.COMMHUB_TOKEN).toBeUndefined();
+    expect(loadedEnv.ANET_TOKEN).toBeUndefined();
+
+    // Legacy secrets.env copied cleanly without tokens
+    const legacyOut = readFileSync(join(dstDir, "secrets.env"), "utf8");
+    expect(legacyOut).toContain("LEGACY_KEY");
+    expect(legacyOut).toContain("legacy-val");
+    expect(legacyOut).not.toContain(SOURCE_TOKEN);
+    expect(legacyOut).not.toContain("ntok_leak");
+
+    // Logs must never leak secret values
+    const joinedLogs = logs.join("\n");
+    expect(joinedLogs).toContain("copied secrets: node_secrets=1, daemon_scoped=1, legacy_env=1");
+    expect(joinedLogs).not.toContain("sk-dashscope-from-daemon-scope");
+    expect(joinedLogs).not.toContain("ghp_cloned_node_secret");
+    expect(joinedLogs).not.toContain("legacy-val");
+
+    // 2. copy_secrets=false: STILL binds secrets-source.json (daemon defaults), does NOT copy source per-node secrets
+    await handleCloneNodeDoorbell({ request_id: "cr_agy_no_sec" }, {
+      callCommHub: async (tool, args) => {
+        if (tool === "get_create_request") {
+          return {
+            ok: true,
+            network_id: "net_agy",
+            node_spec: { name: "agy-clean", runtime: "antigravity-acp", model: "gemini-4-neon-high" },
+            child_token: NEW_TOKEN,
+            env_blob: {},
+            clone: {
+              source_node_id: "node_agy_src",
+              source_alias: "agy-src",
+              copy_session: false,
+              copy_secrets: false,
+              workdir_policy: "share_source",
+              channels: ["server:commhub"],
+            },
+          };
+        }
+        if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }
+        throw new Error(`unexpected ${tool}`);
+      },
+      workDir: daemon,
+      hubUrl: "https://hub.example",
+      providerScope: { alias: "daemon-a", networkId: "net_agy", daemonId: "node_daemon_a" },
+      allowedRuntimes: ["antigravity-acp"],
+      log: () => {},
+      warn: () => {},
+      serializeEnvLocal: serializeEnvLocalDaemon,
+      spawnChild: () => {
+        const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+        if (child.pid) pids.push(child.pid);
+        return child;
+      },
+      capabilityCheckMs: 20,
+    });
+    const cleanDir = join(srcWd, ".anet", "nodes", "agy-clean");
+    const cleanEnv = readScopedNodeEnv(cleanDir);
+    expect(cleanEnv).toEqual({ DAEMON_SHARED_KEY: "shared-val" });
+    expect(existsSync(join(cleanDir, "node-secrets.json"))).toBe(false);
+    expect(existsSync(join(cleanDir, "secrets.env"))).toBe(false);
+  } finally {
+    for (const pid of pids) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    _resetAnetBinAbsForTest();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
