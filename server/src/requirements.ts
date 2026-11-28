@@ -375,13 +375,54 @@ function storedChecklist(raw: string | null): ChecklistItem[] {
 // ── 项目 ──
 // 按网络隔离;名字 1–40 字,同一网络里未归档的项目不重名;颜色 #RRGGBB;sort 越小越靠前。
 // 删除 = 删项目行 + 把引用它的卡片 project_id 置空(卡片本身不动);归档 = 保留引用,只是不能再被选。
-type ProjectRow = { project_id: string; network_id: string; name: string; color: string; sort: number; archived: number; created_at: string; parent_id: string | null };
+type ProjectRow = {
+  project_id: string;
+  network_id: string;
+  name: string;
+  color: string;
+  sort: number;
+  archived: number;
+  created_at: string;
+  parent_id: string | null;
+  goal: string | null;
+  doc: string | null;
+  doc_updated_at: string | null;
+};
 const PROJECT_COLOR = /^#[0-9a-fA-F]{6}$/;
 const PROJECT_PALETTE = ["#2563eb", "#16a34a", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#db2777", "#4b5563"];
-const PROJECT_SELECT = "project_id, network_id, name, color, sort, archived, created_at, parent_id";
+const PROJECT_SELECT = "project_id, network_id, name, color, sort, archived, created_at, parent_id, goal, doc, doc_updated_at";
 /** 子项目最多 3 层（顶层=1）。再深的话「项目」这个词就没有意义了，也没人能在选择器里点对。 */
 const PROJECT_MAX_DEPTH = 3;
-const projectPublic = (row: ProjectRow) => ({ id: row.project_id, name: row.name, color: row.color, sort: row.sort, archived: !!row.archived, createdAt: row.created_at, parentId: row.parent_id ?? null });
+const PROJECT_GOAL_MAX = 200;
+const PROJECT_DOC_MAX = 32_000;
+const projectPublic = (row: ProjectRow, opts?: { includeDoc?: boolean; parentGoal?: string | null }) => ({
+  id: row.project_id,
+  name: row.name,
+  color: row.color,
+  sort: row.sort,
+  archived: !!row.archived,
+  createdAt: row.created_at,
+  parentId: row.parent_id ?? null,
+  goal: row.goal ?? null,
+  hasDoc: !!(row.doc && row.doc.trim()),
+  docUpdatedAt: row.doc_updated_at ?? null,
+  ...(opts?.includeDoc ? { doc: row.doc ?? "" } : {}),
+  ...(opts?.parentGoal !== undefined ? { parentGoal: opts.parentGoal } : {}),
+});
+const projectGoal = (raw: unknown): { ok: true; value: string | null } | { ok: false } => {
+  if (raw === null || raw === "") return { ok: true, value: null };
+  if (typeof raw !== "string") return { ok: false };
+  const text = raw.replace(/[\r\n\t]+/g, " ").trim();
+  if (!text) return { ok: true, value: null };
+  return text.length <= PROJECT_GOAL_MAX ? { ok: true, value: text } : { ok: false };
+};
+const projectDoc = (raw: unknown): { ok: true; value: string | null } | { ok: false } => {
+  if (raw === null || raw === "") return { ok: true, value: null };
+  if (typeof raw !== "string") return { ok: false };
+  const text = raw.replace(/\r\n/g, "\n").trim();
+  if (!text) return { ok: true, value: null };
+  return text.length <= PROJECT_DOC_MAX ? { ok: true, value: text } : { ok: false };
+};
 const projectName = (raw: unknown): string | null => {
   if (typeof raw !== "string") return null;
   const name = raw.replace(/[\r\n\t]+/g, " ").trim();
@@ -475,6 +516,26 @@ async function handleProjects(ctx: RequirementsRequestContext): Promise<Response
       projects: rows.map((row) => ({ ...projectPublic(row), viewer_can: { edit: writable && !row.archived && canUse(row.project_id) } })),
     });
   }
+  // GET /api/requirements/projects/:id — 读取单个项目的完整文档（含 doc Markdown 与父项目大目标），节点和用户皆可读。
+  if (one && req.method === "GET") {
+    const projectId = decodeURIComponent(one[1]);
+    const projectParams: unknown[] = [networkId, projectId];
+    const projectSql = addProjectVisibilityScope(
+      `SELECT ${PROJECT_SELECT} FROM requirement_projects WHERE network_id = ?1 AND project_id = ?2`,
+      projectParams, taskCaller(ctx), networkId,
+    );
+    const row = db.get<ProjectRow>(projectSql, ...projectParams);
+    if (!row) return jsonError("project_not_found", 404);
+    const parentGoal = row.parent_id
+      ? (db.get<{ goal: string | null }>("SELECT goal FROM requirement_projects WHERE project_id = ?1 AND network_id = ?2", row.parent_id, networkId)?.goal ?? null)
+      : null;
+    const writable = canWrite(ctx, networkId) && !(taskCaller(ctx) && isTaskScoped(ctx.auth!.userId, networkId));
+    return Response.json({
+      ok: true,
+      network_id: networkId,
+      project: { ...projectPublic(row, { includeDoc: true, parentGoal }), viewer_can: { edit: writable && !row.archived } },
+    });
+  }
   if (!canWrite(ctx, networkId)) return jsonError("permission_denied", 403);
   // 项目管理(建 / 改名 / 归档 / 删)只给不受任务范围限制的人。
   if (taskCaller(ctx) && isTaskScoped(ctx.auth!.userId, networkId)) return jsonError("permission_denied", 403);
@@ -501,8 +562,25 @@ async function handleProjects(ctx: RequirementsRequestContext): Promise<Response
       if (!check.ok) return jsonError(check.error, check.error === "project_parent_not_found" ? 404 : 400);
       parentId = check.parent.project_id;
     }
-    db.run(`INSERT INTO requirement_projects (${PROJECT_SELECT}) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)`, [id, networkId, name, color, sort, new Date().toISOString(), parentId]);
-    return Response.json({ ok: true, project: projectPublic(db.get<ProjectRow>(`SELECT ${PROJECT_SELECT} FROM requirement_projects WHERE project_id = ?1`, id)!) }, { status: 201 });
+    let goal: string | null = null;
+    if ("goal" in body) {
+      const g = projectGoal(body.goal);
+      if (!g.ok) return jsonError("invalid_project_goal", 400);
+      goal = g.value;
+    }
+    let doc: string | null = null;
+    if ("doc" in body) {
+      const d = projectDoc(body.doc);
+      if (!d.ok) return jsonError("invalid_project_doc", 400);
+      doc = d.value;
+    }
+    const now = new Date().toISOString();
+    const docUpdatedAt = goal !== null || doc !== null ? now : null;
+    db.run(
+      `INSERT INTO requirement_projects (${PROJECT_SELECT}) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10)`,
+      [id, networkId, name, color, sort, now, parentId, goal, doc, docUpdatedAt],
+    );
+    return Response.json({ ok: true, project: projectPublic(db.get<ProjectRow>(`SELECT ${PROJECT_SELECT} FROM requirement_projects WHERE project_id = ?1`, id)!, { includeDoc: true }) }, { status: 201 });
   }
   if (!one) return jsonError("not_found", 404);
   const current = db.get<ProjectRow>(`SELECT ${PROJECT_SELECT} FROM requirement_projects WHERE project_id = ?1`, decodeURIComponent(one[1]));
@@ -556,9 +634,28 @@ async function handleProjects(ctx: RequirementsRequestContext): Promise<Response
       parentId = check.parent.project_id;
     }
   }
+  let goal: string | null = current.goal ?? null;
+  let doc: string | null = current.doc ?? null;
+  let docTouched = false;
+  if ("goal" in body) {
+    const g = projectGoal(body.goal);
+    if (!g.ok) return jsonError("invalid_project_goal", 400);
+    if (g.value !== goal) docTouched = true;
+    goal = g.value;
+  }
+  if ("doc" in body) {
+    const d = projectDoc(body.doc);
+    if (!d.ok) return jsonError("invalid_project_doc", 400);
+    if (d.value !== doc) docTouched = true;
+    doc = d.value;
+  }
+  const docUpdatedAt = docTouched ? new Date().toISOString() : (current.doc_updated_at ?? null);
   if (!archived && projectNameTaken(networkId, name, current.project_id)) return jsonError("project_name_taken", 409);
-  db.run("UPDATE requirement_projects SET name = ?1, color = ?2, sort = ?3, archived = ?4, parent_id = ?6 WHERE project_id = ?5", [name, color, sort, archived, current.project_id, parentId]);
-  return Response.json({ ok: true, project: projectPublic(db.get<ProjectRow>(`SELECT ${PROJECT_SELECT} FROM requirement_projects WHERE project_id = ?1`, current.project_id)!) });
+  db.run(
+    "UPDATE requirement_projects SET name = ?1, color = ?2, sort = ?3, archived = ?4, parent_id = ?6, goal = ?7, doc = ?8, doc_updated_at = ?9 WHERE project_id = ?5",
+    [name, color, sort, archived, current.project_id, parentId, goal, doc, docUpdatedAt],
+  );
+  return Response.json({ ok: true, project: projectPublic(db.get<ProjectRow>(`SELECT ${PROJECT_SELECT} FROM requirement_projects WHERE project_id = ?1`, current.project_id)!, { includeDoc: true }) });
 }
 
 // ── 标签管理(RFC-038 §9 的取舍:同项目管理) ──
@@ -2205,8 +2302,21 @@ async function handleRequirementsRequestInner(ctx: RequirementsRequestContext): 
   const id = decodeURIComponent(match[1]);
   if (req.method === "GET") {
     const row = scopedRow(ctx, id);
-    if (!(row instanceof Response)) nodeReadNote(ctx, "GET /api/requirements/:id", row);
-    return row instanceof Response ? row : Response.json({ ok: true, requirement: toPublicFor(ctx, row) });
+    if (row instanceof Response) return row;
+    nodeReadNote(ctx, "GET /api/requirements/:id", row);
+    const pub = toPublicFor(ctx, row);
+    let projectMeta: { project_goal?: string; project_has_doc?: boolean } = {};
+    if (row.project_id) {
+      const proj = db.get<{ goal: string | null; doc: string | null }>(
+        "SELECT goal, doc FROM requirement_projects WHERE project_id = ?1 AND network_id = ?2",
+        row.project_id, row.network_id,
+      );
+      if (proj) {
+        if (proj.goal) projectMeta.project_goal = proj.goal;
+        if (proj.doc && proj.doc.trim()) projectMeta.project_has_doc = true;
+      }
+    }
+    return Response.json({ ok: true, requirement: { ...pub, ...projectMeta } });
   }
   if (req.method === "DELETE") {
     // 删除只给人(节点令牌在入口已被拒):Agent 用 archived 归档。

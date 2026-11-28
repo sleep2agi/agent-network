@@ -44,6 +44,10 @@ export function ensureRequirementProjects(database: DbAdapter): void {
   // 子项目（admin 2026-10-24：管理项目里没有层级）。加法式列，老库用 ALTER 补；重复执行无副作用。
   // NULL = 顶层项目，所以现有行不需要回填。
   try { database.exec("ALTER TABLE requirement_projects ADD COLUMN parent_id TEXT"); } catch {}
+  // 项目大目标与方向文档（admin 2026-11-28）：一句话大目标 goal + Markdown 文档 doc + 最近更新时间。
+  try { database.exec("ALTER TABLE requirement_projects ADD COLUMN goal TEXT"); } catch {}
+  try { database.exec("ALTER TABLE requirement_projects ADD COLUMN doc TEXT"); } catch {}
+  try { database.exec("ALTER TABLE requirement_projects ADD COLUMN doc_updated_at TEXT"); } catch {}
 }
 
 /**

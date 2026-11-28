@@ -7833,9 +7833,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "projects_list",
-    "Projects: id, name, color, sort, archived, parentId. Node tokens read only; create/update needs a user token (projects_create/projects_update).",
-    { network_id: z.string().max(200).optional() },
-    async ({ network_id }) => requirementsCall("GET", "/api/requirements/projects", network_id),
+    "Projects (id, name, color, sort, archived, parentId, goal, hasDoc). Pass id for full doc. Read-only for nodes (user: projects_create/projects_update).",
+    {
+      network_id: z.string().max(200).optional(),
+      id: z.string().min(1).max(200).optional(),
+    },
+    async ({ network_id, id }) => id
+      ? requirementsCall("GET", `/api/requirements/projects/${encodeURIComponent(id)}`, network_id)
+      : requirementsCall("GET", "/api/requirements/projects", network_id),
   );
 
   // Agent parity (app task audit 2026-10-02 M3): what people do under 管理项目 and the task 动态 timeline. Both go
@@ -7843,30 +7848,34 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   // write access and is refused to 「仅相关任务」(task-scoped) members; events use the task list's visibility.
   server.tool(
     "projects_create",
-    "Create project (管理项目 → 新建). name 1-40, unique; color #RRGGBB; integer sort; optional parent_id (≤3 levels). Returns {project}; node tokens read only.",
+    "Create project. name 1-40; color #RRGGBB; optional parent_id, goal (<=200), doc (Markdown). User token only.",
     {
       network_id: z.string().max(200).optional(),
       name: z.string().min(1).max(40),
       color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
       sort: z.number().int().optional(),
       parent_id: z.string().max(200).nullable().optional(),
+      goal: z.string().max(200).nullable().optional(),
+      doc: z.string().max(32000).nullable().optional(),
     },
-    async (args) => requirementsCall("POST", "/api/requirements/projects", args.network_id, pick(args, ["name", "color", "sort", "parent_id"])),
+    async (args) => requirementsCall("POST", "/api/requirements/projects", args.network_id, pick(args, ["name", "color", "sort", "parent_id", "goal", "doc"])),
   );
 
   server.tool(
     "projects_update",
-    "Rename, recolour, reorder, archive or move project (parent_id; null=top level; cycles/depth>3 refused). Only passed fields change; node tokens read only.",
+    "Update project (name, color, sort, archived, parent_id, goal, doc). User token only.",
     {
       network_id: z.string().max(200).optional(),
-      id: z.string().min(1).max(200).describe("project id (proj_…), from projects_list"),
+      id: z.string().min(1).max(200),
       name: z.string().min(1).max(40).optional(),
       color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
       sort: z.number().int().optional(),
       archived: z.boolean().optional(),
       parent_id: z.string().max(200).nullable().optional(),
+      goal: z.string().max(200).nullable().optional(),
+      doc: z.string().max(32000).nullable().optional(),
     },
-    async (args) => requirementsCall("PATCH", `/api/requirements/projects/${encodeURIComponent(args.id)}`, args.network_id, pick(args, ["name", "color", "sort", "archived", "parent_id"])),
+    async (args) => requirementsCall("PATCH", `/api/requirements/projects/${encodeURIComponent(args.id)}`, args.network_id, pick(args, ["name", "color", "sort", "archived", "parent_id", "goal", "doc"])),
   );
 
   // #2204 —— 标签管理给 MCP:REST 早就有 rename/merge/delete/color/reparent,但只有人用的 HTTP,
