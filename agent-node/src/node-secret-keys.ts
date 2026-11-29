@@ -21,6 +21,7 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isReservedEnvKey } from "./shared/reserved-env.js";
+import { readScopedNodeEnv } from "./shared/scoped-secret-env.js";
 import { nodeSecretsPath, parseSecretsEnv } from "./node-secrets.js";
 
 /** Hub's `report_status` accepts at most this many keys; keep the emitter and
@@ -77,5 +78,75 @@ export function collectSecretKeys(nodeDir: string | undefined | null): string[] 
     }
   }
 
+  // Also collect key NAMES from daemon-scoped inherited secrets (secrets-source.json
+  // → daemon scoped-secrets.json defaults + per-node overrides). Values are immediately
+  // discarded here; only validated non-reserved key names leave this module.
+  try {
+    const scoped = readScopedNodeEnv(nodeDir);
+    for (const [key, val] of Object.entries(scoped)) {
+      if (typeof val !== "string" || !val) continue;
+      addKey(key);
+    }
+  } catch {
+    // Ignore missing/unverified daemon scoped-secrets store; never break callers.
+  }
+
   return [...keys].sort().slice(0, SECRET_KEYS_MAX);
+}
+
+/**
+ * Format a concise, prominent prompt notice listing ONLY the configured secret
+ * env var NAMES for this node (never values). Returns "" when no keys exist so
+ * nodes without secrets incur zero prompt overhead.
+ */
+export function formatConfiguredSecretKeysGuidance(keys: readonly string[]): string {
+  const safe = [...new Set(keys.filter(k => SECRET_KEY_RE.test(k) && !isReservedEnvKey(k)))].sort().slice(0, SECRET_KEYS_MAX);
+  if (safe.length === 0) return "";
+  const list = safe.map(k => `\`${k}\``).join("、");
+  return `【当前节点已配置的密钥环境变量】${list}（值已自动注入运行环境，需要凭据/Token 时优先核对上述变量名并用 \`$VAR\` / \`process.env.VAR\` 直接引用，严禁打印、回显或写入明文值；仅当确实缺少所需凭据时才调用 \`request_secret\`）。`;
+}
+
+export interface SecretKeysHintTracker {
+  /** Returns a one-line notice on first non-empty turn or whenever the key set changes; "" otherwise. */
+  nextHint(): string;
+  /** Reset tracking (e.g. when a new session starts). */
+  reset(): void;
+}
+
+/**
+ * Stateful tracker for persistent-session runtimes (OpenCode, Codex, Codex App-Server):
+ * surfaces configured secret key names once per session and again immediately if keys
+ * are hot-added/removed, adding 0 bytes on unchanged subsequent turns.
+ */
+export function createSecretKeysHintTracker(
+  getKeys: () => readonly string[],
+  initialAnnouncedKeys?: readonly string[],
+): SecretKeysHintTracker {
+  let lastSig: string | null = initialAnnouncedKeys !== undefined
+    ? [...new Set(initialAnnouncedKeys.filter(k => SECRET_KEY_RE.test(k) && !isReservedEnvKey(k)))].sort().slice(0, SECRET_KEYS_MAX).join(",")
+    : null;
+  let hadNonEmpty = Boolean(lastSig);
+
+  return {
+    nextHint(): string {
+      const keys = [...new Set(getKeys().filter(k => SECRET_KEY_RE.test(k) && !isReservedEnvKey(k)))].sort().slice(0, SECRET_KEYS_MAX);
+      const sig = keys.join(",");
+      if (sig === lastSig) return "";
+      const prevHad = hadNonEmpty;
+      lastSig = sig;
+      hadNonEmpty = keys.length > 0;
+      if (keys.length === 0) {
+        return prevHad ? "【当前节点已配置的密钥环境变量】已清空（当前节点无已注入的自定义密钥环境变量）。" : "";
+      }
+      return formatConfiguredSecretKeysGuidance(keys);
+    },
+    reset(): void {
+      lastSig = null;
+      hadNonEmpty = false;
+    },
+  };
+}
+
+export function prependConfiguredSecretKeysHint(task: string, hint: string): string {
+  return hint ? `${hint}\n\n${task}` : task;
 }
