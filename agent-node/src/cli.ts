@@ -81,6 +81,12 @@ import { followUpInputHash, followUpAnswerPrompt, type OwnedFollowUpAdapter } fr
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join, isAbsolute, resolve } from "path";
 import { loadNodeSecrets, runNodeSecretProbeIfRequested } from "./node-secrets.js";
+import {
+  collectSecretKeys,
+  createSecretKeysHintTracker,
+  formatConfiguredSecretKeysGuidance,
+  prependConfiguredSecretKeysHint,
+} from "./node-secret-keys.js";
 import { acquireNodeInstanceLock, type NodeInstanceLockHandle } from "./node-instance-lock.js";
 import { currentTeamRulesOutcome } from "./runtime/team-rules-inject.js";
 import { hostname as osHostname, homedir } from "os";
@@ -1193,6 +1199,10 @@ function reloadNodeToken(): boolean {
   return true;
 }
 const NODE_DIR = configFilePath ? dirname(configFilePath) : join(process.cwd(), ".anet", "nodes", ALIAS);
+// 只暴露当前节点已配置的密钥**环境变量名**（永不传明文值），让各 runtime 里的模型知道有哪些自定义变量可直接 `$KEY` 引用。
+const currentNodeSecretKeys = (): string[] => collectSecretKeys(nodeSecretsDir || NODE_DIR);
+const currentNodeSecretKeysGuidance = (): string => formatConfiguredSecretKeysGuidance(currentNodeSecretKeys());
+const persistentSecretKeysHint = createSecretKeysHintTracker(currentNodeSecretKeys);
 // 单机同名节点防双开（Layer 1）：在连 Hub / 起 runtime 之前先拿节点目录 agent-node.lock。
 // 若已有活进程持有，直接以人话报错退出，避免双进程抢同一套 inbox/SSE/session 文件导致顶号或双回。
 let instanceLock: NodeInstanceLockHandle | null = null;
@@ -3577,6 +3587,7 @@ async function processWithClaude(
     `- mcp__commhub__send_reply(task_id, text) — 给某 task 发回复（不会再触发处理）。`,
     // admin 2026-11-24 —— 真机验收里 opencode 节点没用密钥卡片、反而让人把密钥写进本地文件:把规则写进任务提示。
     `- mcp__commhub__request_secret(key, label, in_reply_to="${currentTaskId}") — 用户要给你密钥 / 令牌 / 密码时**必须**用它在聊天里弹加密卡片（如 key=GITHUB_TOKEN, label="GitHub 密钥"），然后结束这一轮；**绝不**让用户把密钥贴进聊天或写进文件。保存后它会作为环境变量在你下次启动时生效。`,
+    ...(currentNodeSecretKeysGuidance() ? [`- ${currentNodeSecretKeysGuidance()}`] : []),
     `- mcp__commhub__get_session_status(alias) — 单 agent 详情。`,
     `- mcp__commhub__list_tasks(...) — 查询任务列表。`,
     `拿到子任务 reply 后整合进你给 ${from} 的最终汇报。即便 session 中途断开，只要 parent_task_id 设了系统也会自动交付。`,
@@ -4298,9 +4309,13 @@ let codexThread: any = null;
 // Codex instructions — balance autonomy + safety. Earlier version banned
 // all comm tools, killing multi-agent coordination. Now we allow them
 // with clear guardrails so agents can collaborate without infinite loops.
+const initialCodexSecretKeys = currentNodeSecretKeys();
+const initialCodexSecretGuidance = formatConfiguredSecretKeysGuidance(initialCodexSecretKeys);
+const codexSecretKeysHint = createSecretKeysHintTracker(currentNodeSecretKeys, SYSTEM_PROMPT ? undefined : initialCodexSecretKeys);
 const CODEX_INSTRUCTIONS = SYSTEM_PROMPT || [
   `你是 ${ALIAS}，一个 AI Agent 节点，工作目录：${process.cwd()}。`,
   `你通过通信网络（CommHub）接收任务并和其他 agent 协作。`,
+  ...(initialCodexSecretGuidance ? [``, initialCodexSecretGuidance] : []),
   ``,
   `【可用通信工具】`,
   `- mcp_commhub__send_task(alias, task)：派任务给指定 agent，等其 LLM 处理完返回 reply（同步语义）。`,
@@ -4475,7 +4490,7 @@ async function processWithCodex(
 
   const codexModelName = resolveCodexModel(MODEL);
   log(`[codex] model=${codexModelName} thread=${codexThread?.id || "new"}`);
-  const promptText = task; // developer_instructions 已包含行为规则
+  const promptText = prependConfiguredSecretKeysHint(task, codexSecretKeysHint.nextHint()); // developer_instructions 已包含行为规则，首轮/热更新时补充最新密钥变量名
   // Codex SDK 支持 structured input: text + local_image
   const input: any = images?.length
     ? [{ type: "text", text: promptText }, ...images.map(p => ({ type: "local_image", path: p }))]
@@ -4676,7 +4691,8 @@ async function processWithCodexStdio(
   }
 
   // Build UserInput[] mirroring the SDK runtime's text + local_image shape.
-  const input: Array<{ type: string; text?: string; path?: string }> = [{ type: "text", text: task }];
+  const promptText = prependConfiguredSecretKeysHint(task, codexSecretKeysHint.nextHint());
+  const input: Array<{ type: string; text?: string; path?: string }> = [{ type: "text", text: promptText }];
   if (images?.length) for (const p of images) input.push({ type: "localImage", path: p });
 
   // Listen for the item.completed agentMessage and turn.completed for THIS turn.
@@ -4748,12 +4764,15 @@ async function processWithCodexStdio(
 // ══════════════════════════════════════
 function buildGrokCommhubPrompt(task: string, from: string): string {
   const currentTaskId = process.env.CURRENT_TASK_ID || "(unknown)";
+  const runtimeLabel = RUNTIME === "antigravity" ? "Antigravity ACP" : "Grok Build ACP";
+  const secretGuidance = currentNodeSecretKeysGuidance();
   return [
     `你是 ${ALIAS}，CommHub 网络中的 AI 节点。`,
     ``,
     `【Agent Network 接入边界】`,
     `- agent-node 已负责从 CommHub 收取任务、上报状态，并把你的最终文本回复给 ${from}。`,
-    `- 你当前通过 Grok Build ACP 推理，不要声称 MCP servers 正在连接，也不要要求用户等待 MCP 工具就绪。`,
+    `- 你当前通过 ${runtimeLabel} 推理，不要声称 MCP servers 正在连接，也不要要求用户等待 MCP 工具就绪。`,
+    ...(secretGuidance ? [`- ${secretGuidance}`] : []),
     `- 如果任务只是要求回答、总结、分析或生成文本，请直接完成任务。`,
     // #201 Layer 1 — soften defensive prompt: agent-node 的 explicit-delegation
     // wrapper 会优先拦截派发指令，但 parser 可能漏拦（已知 long tail）。当
@@ -5743,10 +5762,12 @@ async function processWithGrok(
 // ══════════════════════════════════════
 function buildGrokCliCommhubPrompt(task: string, from: string): string {
   const currentTaskId = process.env.CURRENT_TASK_ID || "(unknown)";
+  const secretGuidance = currentNodeSecretKeysGuidance();
   const runtimePrompt = [
     `你是 ${ALIAS}，CommHub 网络中的 AI 节点。`,
     `agent-node 已负责从 CommHub 收取任务，并会把你的最终文本回复给 ${from}。`,
     `你当前通过 Grok Build CLI 的 headless 单轮模式执行；不要声称自己正在等待 TUI 输入，也不要轮询或确认 inbox。`,
+    ...(secretGuidance ? [secretGuidance] : []),
     `不要调用项目或用户配置中发现的 CommHub/MCP 工具；跨 agent 显式派发由 agent-node wrapper 在进入 Grok 前处理。`,
     `当前任务 ID 是 ${currentTaskId}。`,
     `请直接完成任务，不要只回复“收到”。`,
@@ -6315,7 +6336,7 @@ async function processWithGrokCopresence(
     const result = await session.submit({
       taskId: effectiveTaskId,
       from,
-      text: task,
+      text: prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint()),
       timeoutMs: grokCopresenceTimeoutMs(),
       onSubmitted: evidence?.submitted,
       onConsumed: evidence?.consumed,
@@ -6756,9 +6777,11 @@ function think(
       }
       if (RUNTIME === "opencode") {
         // #1879 ③ —— 把 taskId 带进去，排队项才有归属。
+        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
         return await processWithOpencode(task, from, images, evidence, taskId);
       }
       if (RUNTIME === "codex-app-server") {
+        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
         return await processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
       }
       return await processWithClaude(task, from, images, evidence);
@@ -6776,6 +6799,7 @@ function think(
   if (RUNTIME === "codex-app-server") {
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
+    task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
     return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn)
       .finally(() => {
         if (stopTurn) activeStopTurns.delete(stopTurn);
