@@ -43,9 +43,17 @@ const publicLifecycleErrors = new Set([
   "adopt_registry_unsafe", "adopt_config_env_invalid", "adopt_env_file_invalid",
   "adopt_env_file_unsafe", "adopt_request_mismatch", "adopt_ack_rejected",
 ]);
+// Parameterized adoption/start refusal naming irreproducible env var keys only (never values/paths).
+// Matches daemon's `publicAdoptError` contract (`adopt_env_not_reproducible:KEY,…`).
+const ADOPT_ENV_NOT_REPRODUCIBLE_RE = /^adopt_env_not_reproducible:[A-Z0-9_]+(?:,[A-Z0-9_]+)*$/;
+const MAX_PUBLIC_LIFECYCLE_ERROR_LEN = 1000;
+
 function publicLifecycleError(error: unknown): string | null {
-  return error == null ? null
-    : typeof error === "string" && publicLifecycleErrors.has(error) ? error : "lifecycle_error";
+  if (error == null) return null;
+  if (typeof error !== "string") return "lifecycle_error";
+  if (publicLifecycleErrors.has(error)) return error;
+  if (error.length <= MAX_PUBLIC_LIFECYCLE_ERROR_LEN && ADOPT_ENV_NOT_REPRODUCIBLE_RE.test(error)) return error;
+  return "lifecycle_error";
 }
 
 type Adoption = { request_id: string; daemon_node_id: string; status: string; error: string | null };
