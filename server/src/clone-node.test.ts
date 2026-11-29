@@ -387,5 +387,27 @@ describe("clone_node — fork 权限 (#4826)", () => {
     expect(offRes.copy_secrets).toBe(false);
     const offRow = db.get<{ clone_json: string }>(`SELECT clone_json FROM node_create_requests WHERE request_id = ?1`, offRes.request_id);
     expect(JSON.parse(offRow!.clone_json).copy_secrets).toBe(false);
+    expect(JSON.parse(offRow!.clone_json).copy_skills).toBe(true);
+    expect(JSON.parse(offRow!.clone_json).copy_rules).toBe(true);
+
+    const customRes = await call(tools.clone_node, {
+      source_node_id: SOURCE,
+      name: "admin-custom-opts",
+      copy_skills: false,
+      copy_rules: false,
+      network_id: NET,
+    });
+    expect(customRes.ok).toBe(true);
+    expect(customRes.copy_skills).toBe(false);
+    expect(customRes.copy_rules).toBe(false);
+    const customRow = db.get<{ clone_json: string }>(`SELECT clone_json FROM node_create_requests WHERE request_id = ?1`, customRes.request_id);
+    expect(JSON.parse(customRow!.clone_json).copy_skills).toBe(false);
+    expect(JSON.parse(customRow!.clone_json).copy_rules).toBe(false);
+  });
+
+  test("Antigravity (agy) aliases normalize to antigravity-acp and declare fresh-session contract", () => {
+    const c = sessionContractForRuntime("antigravity-acp");
+    expect(c.mode).toBe("unsupported");
+    expect(c.detail).toContain("Antigravity");
   });
 });

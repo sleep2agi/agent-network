@@ -146,6 +146,71 @@ export function cloneHubUrl(_source: Record<string, unknown>, daemonHub: string)
 export const CLONE_SEED_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
 const SEED_MAX_BYTES = 256 * 1024;
 
+/** Project-level skills directories carried when fork/clone creates a new folder (copy_skills !== false). */
+export const CLONE_SKILL_DIRS = [
+  ".claude/skills",
+  ".agents/skills",
+  ".grok/skills",
+  ".opencode/skill",
+  ".opencode/skills",
+  ".gemini/skills",
+] as const;
+const SKILL_FILE_MAX_BYTES = 1024 * 1024;
+const SKILL_TOTAL_MAX_BYTES = 10 * 1024 * 1024;
+const SKILL_TOTAL_MAX_FILES = 500;
+
+function copySkillTreeBounded(
+  from: string,
+  to: string,
+  budget: { files: number; bytes: number },
+): number {
+  let st;
+  try { st = lstatSync(from); } catch { return 0; }
+  if (!st.isDirectory() || st.isSymbolicLink()) return 0;
+  mkdirSync(to, { recursive: true, mode: 0o700 });
+  let copied = 0;
+  for (const name of readdirSync(from)) {
+    if (name === ".git" || name === "node_modules" || name === "auth.json") continue;
+    if (budget.files <= 0 || budget.bytes <= 0) break;
+    const a = join(from, name);
+    const b = join(to, name);
+    let child;
+    try { child = lstatSync(a); } catch { continue; }
+    if (child.isSymbolicLink()) continue;
+    if (child.isDirectory()) {
+      copied += copySkillTreeBounded(a, b, budget);
+    } else if (child.isFile()) {
+      if (child.size > SKILL_FILE_MAX_BYTES || child.size > budget.bytes) continue;
+      if (existsSync(b)) continue;
+      try {
+        copyFileSync(a, b, fsConstants.COPYFILE_EXCL);
+        chmodSync(b, 0o600);
+        budget.files -= 1;
+        budget.bytes -= child.size;
+        copied += 1;
+      } catch { /* skip unreadable or racing files */ }
+    }
+  }
+  return copied;
+}
+
+/** Copy project-level skills directories from sourceWorkdir to targetWorkdir (no symlinks, bounded size). */
+export function copyCloneSkills(sourceWorkdir: string, targetWorkdir: string): string[] {
+  if (resolve(sourceWorkdir) === resolve(targetWorkdir)) return [];
+  const budget = { files: SKILL_TOTAL_MAX_FILES, bytes: SKILL_TOTAL_MAX_BYTES };
+  const copiedDirs: string[] = [];
+  for (const rel of CLONE_SKILL_DIRS) {
+    const from = join(sourceWorkdir, rel);
+    let st;
+    try { st = lstatSync(from); } catch { continue; }
+    if (!st.isDirectory() || st.isSymbolicLink()) continue;
+    const to = join(targetWorkdir, rel);
+    const count = copySkillTreeBounded(from, to, budget);
+    if (count > 0) copiedDirs.push(rel);
+  }
+  return copiedDirs;
+}
+
 export function seedCloneInstructions(sourceWorkdir: string, targetWorkdir: string,
   rename?: { from: string; to: string }): string[] {
   if (resolve(sourceWorkdir) === resolve(targetWorkdir)) return [];
@@ -419,6 +484,8 @@ export interface CloneRequestBody {
   source_alias?: string;
   copy_session?: boolean;
   copy_secrets?: boolean;
+  copy_skills?: boolean;
+  copy_rules?: boolean;
   workdir_policy?: string;
   channels?: unknown;
 }
@@ -437,6 +504,9 @@ const RUNTIME_LABEL_ALIASES: Readonly<Record<string, string>> = {
   "opencode-sdk": "opencode-cli",
   opencode: "opencode-cli",
   "antigravity-sdk": "antigravity-acp",
+  antigravity: "antigravity-acp",
+  "antigravity-cli": "antigravity-acp",
+  agy: "antigravity-acp",
 };
 
 export function normalizeClonedRuntime(raw: string): string {
@@ -680,8 +750,14 @@ export async function handleCloneNodeDoorbell(
   }
   deps.log(`[clone-node] workdir ${childWorkDir} — ${disk.workdirReason}`);
   if (policy === "new_empty") {
-    const seeded = seedCloneInstructions(sourceWorkdir, childWorkDir, { from: alias, to: req.node_spec.name });
-    if (seeded.length) deps.log(`[clone-node] seeded ${seeded.join(", ")} from ${sourceWorkdir}`);
+    if (req.clone.copy_rules !== false) {
+      const seeded = seedCloneInstructions(sourceWorkdir, childWorkDir, { from: alias, to: req.node_spec.name });
+      if (seeded.length) deps.log(`[clone-node] seeded ${seeded.join(", ")} from ${sourceWorkdir}`);
+    }
+    if (req.clone.copy_skills !== false) {
+      const copiedSkills = copyCloneSkills(sourceWorkdir, childWorkDir);
+      if (copiedSkills.length) deps.log(`[clone-node] copied skills ${copiedSkills.join(", ")} from ${sourceWorkdir}`);
+    }
   }
 
   const childDir = join(childWorkDir, ".anet", "nodes", childDirName);

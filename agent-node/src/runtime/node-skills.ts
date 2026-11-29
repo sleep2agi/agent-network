@@ -94,6 +94,19 @@ export function skillRootsForRuntime(runtime: string | null | undefined, ctx: Sk
         u(".claude/skills"),
         u(".agents/skills"),
       ];
+    case "antigravity":
+    case "antigravity-acp":
+    case "antigravity-sdk":
+    case "antigravity-cli":
+    case "agy":
+      return [
+        p(".agents/skills", "project"),
+        p(".gemini/skills", "project"),
+        p(".claude/skills", "project"),
+        u(".gemini/skills"),
+        u(".agents/skills"),
+        u(".claude/skills"),
+      ];
     default:
       return [];
   }

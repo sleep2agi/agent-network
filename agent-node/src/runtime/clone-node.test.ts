@@ -21,6 +21,7 @@ import {
   claudeTranscriptPath,
   cloneHubUrl,
   copyClonedNodeSecrets,
+  copyCloneSkills,
   copySessionTranscript,
   encodeCwd,
   handleCloneNodeDoorbell,
@@ -30,6 +31,7 @@ import {
   seedCloneInstructions,
   sourceWorkdirFor,
 } from "./clone-node.js";
+import { skillRootsForRuntime } from "./node-skills.js";
 import { readScopedNodeEnv } from "../shared/scoped-secret-env.js";
 
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
@@ -587,3 +589,31 @@ test("copyClonedNodeSecrets + doorbell clones agy node with node-secrets.json, d
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("copyCloneSkills copies project skills without symlinks and Antigravity exposes skill roots", () => {
+  const root = mkdtempSync(join(tmpdir(), "anet-clone-skills-"));
+  const src = join(root, "src");
+  const dst = join(root, "dst");
+  try {
+    mkdirSync(join(src, ".agents", "skills", "deploy"), { recursive: true });
+    mkdirSync(join(src, ".gemini", "skills", "helper"), { recursive: true });
+    mkdirSync(dst, { recursive: true });
+    writeFileSync(join(src, ".agents", "skills", "deploy", "SKILL.md"), "---\nname: deploy\n---\n");
+    writeFileSync(join(src, ".gemini", "skills", "helper", "SKILL.md"), "---\nname: helper\n---\n");
+    writeFileSync(join(src, ".agents", "skills", "deploy", "auth.json"), "{\"secret\":true}");
+    symlinkSync("/etc/hosts", join(src, ".agents", "skills", "deploy", "link.md"));
+
+    const dirs = copyCloneSkills(src, dst);
+    expect(dirs).toEqual([".agents/skills", ".gemini/skills"]);
+    expect(existsSync(join(dst, ".agents", "skills", "deploy", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(dst, ".gemini", "skills", "helper", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(dst, ".agents", "skills", "deploy", "auth.json"))).toBe(false);
+    expect(existsSync(join(dst, ".agents", "skills", "deploy", "link.md"))).toBe(false);
+    expect(normalizeClonedRuntime("agy")).toBe("antigravity-acp");
+    expect(normalizeClonedRuntime("antigravity")).toBe("antigravity-acp");
+    expect(skillRootsForRuntime("antigravity", { workDir: src, home: root }).some(r => r.label === ".agents/skills")).toBe(true);
+    expect(skillRootsForRuntime("antigravity-acp", { workDir: src, home: root }).some(r => r.label === "~/.gemini/skills")).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
