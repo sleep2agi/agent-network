@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, unlinkSync, e
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
 import { SOURCE_DIRECTORY_CAPABILITY as CAP } from "../../contracts/session-source-directory";
 import { createSessionControlPin } from "../../agent-node/src/runtime/session-control-bridge";
 import { createSessionSourceTransportWorker } from "../../agent-node/src/runtime/session-source-transport";
@@ -60,7 +61,6 @@ beforeAll(async () => {
   // Deliberately NO node_create_requests or node_daemon_bindings relation.
   for (const path of [home, daemonDir, project, join(home, ".anet"), join(daemonDir, ".anet")]) mkdirSync(path, { mode: 0o700 });
   writeFileSync(join(home, ".anet", "password"), "synthetic-directory-password", { mode: 0o600 });
-  writeFileSync(join(home, ".anet", "opencode-shared-server.json"), JSON.stringify({ url: `http://127.0.0.1:${native.port}`, passwordFile: join(home, ".anet", "password") }), { mode: 0o600 });
   process.env.COMMHUB_SOURCE_DIRECTORY_PREVIEW = "1";
   ({ bootServer: boot } = await import("./server"));
 });
@@ -71,6 +71,7 @@ beforeEach(() => {
   db.run("UPDATE nodes SET config_snapshot=?1 WHERE node_id='dir_daemon'", [JSON.stringify({ role: "host_supervisor", daemon_capabilities: { source_directory_read: CAP } })]);
   db.run("UPDATE sessions SET env_transport='loopback' WHERE resume_id='directory_daemon'");
   writeAuthority(); chmodSync(authority, 0o600);
+  writeFileSync(join(home, ".anet", "opencode-shared-server.json"), JSON.stringify({ url: `http://127.0.0.1:${native.port}`, passwordFile: join(home, ".anet", "password") }), { mode: 0o600 });
   hub = boot({ port: 0, hostname: "127.0.0.1" }); base = `http://127.0.0.1:${hub.port}`;
   worker = createSessionSourceTransportWorker({ hubUrl: base, home, daemonWorkDir: daemonDir, directoryEnabled: true, forkEnabled: false,
     pin: createSessionControlPin({ hubUrl: base, token: daemon.token, nodeId: "dir_daemon", networkId: net, epoch: 0,
@@ -90,6 +91,82 @@ async function directory() {
   const s = await servers(); const q = await api(human.token, "", { ...selection(), server_id: serverId, selection_scope: s.request_id });
   expect(q.status).toBe(200); await worker.tick(); return read(q.body.request_id);
 }
+const stockBinary = process.env.TEST5124_OPENCODE_BINARY;
+test.skipIf(!stockBinary)("stock 2.0.22 over HTTP: scoped project and session values, empty results, and node-token refusal", async () => {
+  const stockHome = mkdtempSync(join(root, "stock-home-"));
+  const stockProject = mkdtempSync(join(root, "stock-project-"));
+  const absentProject = mkdtempSync(join(root, "stock-absent-"));
+  const git = spawnSync("git", ["init", "-q", stockProject]);
+  expect(git.status).toBe(0);
+  const commit = spawnSync("git", ["-C", stockProject, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-qm", "fixture"]);
+  expect(commit.status).toBe(0);
+  const portProbe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = portProbe.port;
+  portProbe.stop(true);
+  const url = `http://127.0.0.1:${port}`;
+  const password = "synthetic-directory-password";
+  const child = spawn(stockBinary!, ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+    cwd: stockProject, env: { PATH: process.env.PATH, HOME: stockHome, OPENCODE_SERVER_PASSWORD: password }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = new Promise<void>(resolve => child.once("close", () => resolve()));
+  const nativeApi = async (path: string, body?: object) => {
+    const r = await fetch(url + path, { method: body ? "POST" : "GET", signal: AbortSignal.timeout(5_000), headers: {
+      authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
+      "x-opencode-directory": stockProject, "content-type": "application/json",
+    }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    expect(r.ok).toBe(true);
+    return r.json() as Promise<any>;
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error("stock server did not start")), 10_000);
+      let output = "";
+      const ready = (chunk: Buffer) => {
+        output = (output + chunk.toString()).slice(-4096);
+        if (output.includes(url)) { clearTimeout(timer); resolve(); }
+      };
+      child.stdout!.on("data", ready); child.stderr!.on("data", ready);
+      child.once("error", error => { clearTimeout(timer); reject(error); });
+      child.once("exit", () => { clearTimeout(timer); reject(Error("stock server exited")); });
+    });
+    expect(await nativeApi("/api/info")).toMatchObject({ version: "2.0.22", pid: child.pid });
+    await nativeApi("/api/location");
+    const upstreamProject = (await nativeApi("/api/project")).find((p: any) => p.canonical === stockProject);
+    expect(upstreamProject?.id).toBeString();
+    writeFileSync(join(home, ".anet", "opencode-shared-server.json"), JSON.stringify({ url, passwordFile: join(home, ".anet", "password") }));
+    const authorize = (path: string) => writeFileSync(authority, JSON.stringify({ version: 1, grants: [{ server_id: serverId,
+      network_id: net, source_node_id: "dir_source", directories: [path] }] }));
+    authorize(absentProject);
+    await worker.tick();
+    for (const node of [source, daemon]) expect((await api(node.token, "", selection())).status).toBe(403);
+    expect((await directory()).body).toMatchObject({ status: "ready", snapshot: { projects: [], sessions: [] } });
+
+    authorize(stockProject);
+    const empty = (await directory()).body;
+    expect(empty.status).toBe("ready");
+    expect(empty.snapshot.projects).toHaveLength(1);
+    expect(empty.snapshot.sessions).toEqual([]);
+    const created = await nativeApi("/api/session", { title: "Native directory fixture", location: { directory: stockProject } });
+    const upstream = await nativeApi(`/api/session?${new URLSearchParams({ directory: stockProject, project: upstreamProject.id, limit: "101" })}`);
+    expect(upstream.data).toHaveLength(1);
+    expect(upstream.data[0]).toMatchObject({ id: created.data.id, projectID: upstreamProject.id, location: { directory: stockProject } });
+    const active = await nativeApi("/api/session/active");
+    const result = await directory();
+    expect(result.body.status).toBe("ready");
+    const { projects, sessions } = result.body.snapshot;
+    expect(projects).toHaveLength(1);
+    expect(projects[0]).toEqual({ project_id: expect.stringMatching(/^oprj_/), server_id: serverId, title: upstreamProject.name || "Project" });
+    expect(sessions).toEqual([{ session_id: expect.stringMatching(/^oses_/), project_id: projects[0].project_id,
+      title: upstream.data[0].title, activity: Object.hasOwn(active.data, created.data.id) ? "running" : "unknown",
+      binding: "unknown", attach_authorized: false }]);
+    for (const privateValue of [created.data.id, upstreamProject.id, stockProject, password]) {
+      expect(JSON.stringify(result.body)).not.toContain(privateValue);
+    }
+  } finally {
+    child.kill("SIGKILL");
+    await exited;
+  }
+}, 25_000);
 test("actual Hub HTTP -> frozen daemon worker -> native 2.0.22-shaped GET pages -> typed opaque snapshot, without prior child binding", async () => {
   const result = await directory(); expect(result.status).toBe(200); expect(result.body.status).toBe("ready");
   const s = result.body.snapshot; expect(s.lease_kind).toBe("process_local"); expect(s.selection_expires_at).toBeUndefined(); expect(s.projects).toHaveLength(1); expect(s.sessions).toHaveLength(2);
