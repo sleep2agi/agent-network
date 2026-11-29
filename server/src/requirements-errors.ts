@@ -84,6 +84,8 @@ const ENTRIES: Record<string, Entry> = {
   project_archived: { field: 'project_id', message: 'That project is archived.', hint: 'Pick an active project from projects_list, or ask a person to unarchive it.' },
   project_name_taken: { field: 'name', message: 'A project with that name already exists in this network.', hint: 'Use the existing one (projects_list) or choose another name.' },
   invalid_project_name: { field: 'name', message: 'Project name must be 1–40 characters.' },
+  invalid_project_goal: { field: 'goal', message: 'Project goal must be a string up to 200 characters (or null/empty to clear).' },
+  invalid_project_doc: { field: 'doc', message: 'Project doc must be a Markdown string up to 32,000 characters (or null/empty to clear).' },
   invalid_project_color: { field: 'color', message: 'color must be #RRGGBB.' },
   invalid_project_sort: { field: 'sort', message: 'sort must be an integer.' },
   invalid_project_archived: { field: 'archived', message: 'archived must be true or false.' },
