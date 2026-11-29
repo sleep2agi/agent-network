@@ -7833,7 +7833,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "projects_list",
-    "Projects (id, name, color, sort, archived, parentId, goal, hasDoc). Pass id for full doc. Read-only for nodes (user: projects_create/projects_update).",
+    "Projects (id, name, color, sort, archived, parentId, goal, hasDoc). Pass id for full doc. Node tokens read only (user: projects_create/projects_update).",
     {
       network_id: z.string().max(200).optional(),
       id: z.string().min(1).max(200).optional(),
@@ -7848,7 +7848,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   // write access and is refused to 「仅相关任务」(task-scoped) members; events use the task list's visibility.
   server.tool(
     "projects_create",
-    "Create project. name 1-40; color #RRGGBB; optional parent_id, goal (<=200), doc (Markdown). User token only.",
+    "Create project (name 1-40, color #RRGGBB, parent_id, goal, doc). Node tokens read only.",
     {
       network_id: z.string().max(200).optional(),
       name: z.string().min(1).max(40),
@@ -7863,7 +7863,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "projects_update",
-    "Update project (name, color, sort, archived, parent_id, goal, doc). User token only.",
+    "Update project (name, color, sort, archived, parent_id, goal, doc). Node tokens read only.",
     {
       network_id: z.string().max(200).optional(),
       id: z.string().min(1).max(200),
