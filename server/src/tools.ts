@@ -14,6 +14,7 @@ import { validScopedSecretKey } from "./shared/scoped-secret-contract";
 import { markAcked, markReply, rowExpectsResponse } from "./acked-unconfirmed.js";
 import { getSessionRequest, takePendingForDaemon, ackSessionRequest } from "./opencode-session-requests.js";
 import { requestScopedSecrets, getScopedSecrets, pullScopedSecrets, ackScopedSecrets, requestNodeSecrets, pullNodeSecrets, ackNodeSecrets } from './scoped-secrets.js';
+import { ackSecretGrantsForNode, collectActiveGrantAliasesForVaultKey, recordSecretAudit, syncSecretGrantsForNode } from './secret-grants.js';
 import { adoptedCloneSourceRow, requestAdopt, getAdopt, ackAdopt, unadopt, resolveManagedDaemon, activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { runtimeReadinessSchema } from "./runtime-readiness.js";
 import { adoptionCandidatesReportSchema } from "./adoption-candidates.js";
@@ -1100,6 +1101,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // #5675 PR-3 — phase-1 runtime hot-secret activation capability (claude-agent-sdk,
         // codex-sdk, owned codex-app-server, grok-acp, antigravity-acp only).
         secrets_hot_capable: z.boolean().optional(),
+        // ANet Hub Phase 2 — node supports persistent secret_grants sync (vault-grants.json).
+        secret_grants_capable: z.boolean().optional(),
         // RFC-026 §9.3 / #338 PR3 — daemon self-declare nested under
         // `daemon_capabilities` (canonical shape per existing hub reads
         // at tools.ts:2010/2075 — PR1/PR2 placed these top-level, hub
@@ -5194,18 +5197,33 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     },
   );
   server.tool(
-    "pull_daemon_provider_snapshots", "Provider/secret work; opt into implemented capabilities only.", { accept_writes: z.boolean().optional(), accept_applications: z.boolean().optional(), accept_logins: z.boolean().optional(), accept_local_discovery: z.boolean().optional(), accept_collections: z.boolean().optional(), accept_secrets: z.boolean().optional(), accept_node_secrets: z.boolean().optional() },
-    async ({ accept_writes, accept_applications, accept_logins, accept_local_discovery, accept_collections, accept_secrets, accept_node_secrets }) => {
+    "pull_daemon_provider_snapshots", "Provider/secret pull.", { accept_writes: z.boolean().optional(), accept_applications: z.boolean().optional(), accept_logins: z.boolean().optional(), accept_local_discovery: z.boolean().optional(), accept_collections: z.boolean().optional(), accept_secrets: z.boolean().optional(), accept_node_secrets: z.boolean().optional(), local_grants: z.unknown().optional() },
+    async ({ accept_writes, accept_applications, accept_logins, accept_local_discovery, accept_collections, accept_secrets, accept_node_secrets, local_grants }) => {
       const caller = resolveCallerDaemonTokenBound();
+      if (Array.isArray(local_grants)) {
+        if (!caller.ok) return providerReply({ ok: false, error: caller.error });
+        return providerReply(syncSecretGrantsForNode(
+          { ok: true, networkId: caller.networkId, nodeId: caller.daemonNodeId, alias: caller.daemonAlias },
+          local_grants,
+        ));
+      }
       if (accept_node_secrets) return providerReply(pullNodeSecrets(caller));
       const result = pullProviderSnapshots(caller, accept_writes, accept_applications, accept_logins, accept_local_discovery, accept_collections);
       return providerReply(result.ok && accept_secrets ? { ...result, secret_requests: pullScopedSecrets(caller) } : result);
     },
   );
   server.tool(
-    "ack_daemon_provider_snapshot", "Target daemon acknowledges redacted Provider configuration readback; fixed failure code only.",
+    "ack_daemon_provider_snapshot", "Acknowledge redacted provider/secret readback.",
     { request_id: z.string().min(1).max(200), snapshot: z.unknown().optional(), failed: z.boolean().optional(), applied_revision: z.number().int().min(0).optional(), application: z.unknown().optional(), login: z.unknown().optional() },
     async ({ request_id, snapshot, failed, applied_revision, application, login }) => {
+      if (request_id === 'sgr_ack' && snapshot && typeof snapshot === 'object') {
+        const caller = resolveCallerDaemonTokenBound();
+        if (!caller.ok) return providerReply({ ok: false, error: caller.error });
+        return providerReply(ackSecretGrantsForNode(
+          { ok: true, networkId: caller.networkId, nodeId: caller.daemonNodeId, alias: caller.daemonAlias },
+          snapshot as any,
+        ));
+      }
       if (request_id.startsWith('nsk_')) {
         return providerReply(ackNodeSecrets(resolveCallerDaemonTokenBound(), request_id, snapshot, failed));
       }
@@ -7129,12 +7147,28 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "secret_owner_only", required_role: "owner", caller_role: callerRole }) }] };
       }
       try {
-        vaultUpsert(effectiveNetId || "default", key, value);
+        const net = effectiveNetId || "default";
+        const upserted = vaultUpsert(net, key, value);
+        recordSecretAudit({
+          networkId: net,
+          actorId: enforceUserId,
+          actorKind: "human",
+          action: "vault_upsert",
+          vaultKey: key,
+          version: upserted.version,
+          detail: `fingerprint=${upserted.fingerprint}`,
+        });
         auditCreateNode({
           action: "create_node_dispatched",  // reusing audit_log shape (provider follow-up logs)
           user_id: enforceUserId, network_id: effectiveNetId, target_id: null,
-          detail: { op: "vault_upsert", key, network_id: effectiveNetId },
+          detail: { op: "vault_upsert", key, network_id: effectiveNetId, version: upserted.version },
         });
+        // ANet Hub Phase 2 — key rotation fan-out: wake every online node/child holding an active grant.
+        const notifyAliases = collectActiveGrantAliasesForVaultKey(net, key);
+        for (const alias of notifyAliases) {
+          pushEvent(alias, { type: "secret_grants_sync", vault_key: key, version: upserted.version }, net);
+        }
+        // Keep exact { ok, key } write-receipt contract (pinned by provider-tools-shape).
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, key }) }] };
       } catch (e) {
         return probeFailReply(e);

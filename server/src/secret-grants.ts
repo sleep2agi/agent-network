@@ -1,0 +1,718 @@
+// ANet Hub 密钥授权与分发 Phase 2 — 持久化声明式授权（secret_grants）、离线自动对账同步、全网轮换、秒级吊销与无明文审计。
+//
+// 硬安全不变量：
+//   1. 管理写面（create/revoke/list/audit）严格要求 owner/admin 人类令牌（!isNode）；
+//   2. 节点同步面（sync/ack）严格绑定调用方节点令牌对应的 (networkId, nodeId)，节点绝不能拉取或确认别的节点的密钥；
+//   3. 任何管理 API、列表、审计日志、ACK 回执严禁出现明文值；明文仅在 syncSecretGrantsForNode 返回给目标节点的 upserts diff 中单向出现一次；
+//   4. 传输门禁（secretTransportVerdict）在解密下发前拦截不安全明文传输策略；
+//   5. 渐进双轨兼容：不干扰老节点 node-secrets.json / scoped-secrets.json，未设主密钥时管理建授权不崩、仅拉取明文时优雅返回 vault_master_key_missing。
+import { randomUUID } from "node:crypto";
+import { db } from "./db.js";
+import { getUserNetworkRole } from "./auth.js";
+import { buildControllableMap } from "./node-lifecycle-controllable.js";
+import { validScopedSecretKey } from "./shared/scoped-secret-contract.js";
+import { observeSecretWrite, transportOf } from "./env-transport-gate.js";
+import { secretTransportVerdict } from "./env-transport-policy.js";
+import { SECRET_ACTIVATION_STATES, type SecretActivation } from "./scoped-secrets.js";
+import { VaultError, vaultGet, vaultGetMeta } from "./vault.js";
+
+export type GrantTargetType = "node" | "daemon";
+export type GrantStatus = "active" | "revoked" | "expired";
+export type GrantSyncState = "synced" | "pending_sync" | "pending_revoke" | "revoked_cleaned" | "expired" | "shadowed" | "failed";
+
+type Human = { userId?: string | null; isNode: boolean; networkId: string | null };
+type NodeCaller = { ok: false; error: string } | { ok: true; networkId: string; nodeId: string; alias: string };
+
+const MAX_GRANTS_PER_BATCH = 100;
+const MAX_LOCAL_STATE_ITEMS = 256;
+
+const denied = (error: string, extra?: Record<string, unknown>) => ({ ok: false as const, error, ...(extra ?? {}) });
+
+function authorizeHuman(h: Human) {
+  if (h.isNode || !h.userId) return denied("user_token_required");
+  if (!h.networkId) return denied("network_id_required");
+  const role = getUserNetworkRole(h.userId, h.networkId);
+  if (!role || !["owner", "admin"].includes(role)) return denied("secret_admin_required");
+  return null;
+}
+
+function isValidActivation(v: unknown): v is SecretActivation {
+  return typeof v === "string" && (SECRET_ACTIVATION_STATES as readonly string[]).includes(v);
+}
+
+export function recordSecretAudit(entry: {
+  networkId: string;
+  actorId?: string | null;
+  actorKind: "human" | "node" | "system";
+  action: string;
+  vaultKey: string;
+  targetType?: string | null;
+  targetId?: string | null;
+  targetEnvName?: string | null;
+  version?: number | null;
+  detail?: string | null;
+}): void {
+  try {
+    db.run(
+      `INSERT INTO secret_audit_logs
+        (audit_id, network_id, actor_id, actor_kind, action, vault_key, target_type, target_id, target_env_name, version, detail, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+      [
+        `saud_${randomUUID()}`,
+        entry.networkId,
+        entry.actorId ?? null,
+        entry.actorKind,
+        entry.action,
+        entry.vaultKey,
+        entry.targetType ?? null,
+        entry.targetId ?? null,
+        entry.targetEnvName ?? null,
+        entry.version ?? null,
+        entry.detail ? entry.detail.slice(0, 300) : null,
+        Date.now(),
+      ],
+    );
+  } catch { /* audit write must never crash business path */ }
+}
+
+/** Expire any active grants whose TTL has elapsed. Returns expired count. */
+export function expireElapsedSecretGrants(networkId: string, now = Date.now()): number {
+  const rows = db.all<{ grant_id: string; vault_key: string; target_type: string; target_id: string; target_env_name: string }>(
+    `SELECT grant_id, vault_key, target_type, target_id, target_env_name
+       FROM secret_grants
+      WHERE network_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2`,
+    networkId, now,
+  );
+  if (rows.length === 0) return 0;
+  db.run(
+    `UPDATE secret_grants SET status = 'expired', updated_at = ?2
+      WHERE network_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2`,
+    [networkId, now],
+  );
+  for (const r of rows) {
+    recordSecretAudit({
+      networkId,
+      actorId: null,
+      actorKind: "system",
+      action: "grant_expire",
+      vaultKey: r.vault_key,
+      targetType: r.target_type,
+      targetId: r.target_id,
+      targetEnvName: r.target_env_name,
+      detail: `grant=${r.grant_id}`,
+    });
+  }
+  return rows.length;
+}
+
+function resolveDaemonChildren(networkId: string, daemonId: string): Array<{ node_id: string; alias: string; grants_capable: boolean }> {
+  const ownership = buildControllableMap(
+    db.all<{ request_id: string; daemon_node_id: string }>("SELECT request_id, daemon_node_id FROM node_create_requests WHERE network_id = ?1", networkId),
+    db.all<{ node_id: string; daemon_node_id: string }>("SELECT node_id, daemon_node_id FROM node_daemon_bindings WHERE network_id = ?1 AND status = 'active'", networkId),
+  );
+  return db.all<{ node_id: string; alias: string; config_snapshot: string | null }>(
+    "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
+  )
+    .filter(n => ownership.get(n.node_id) === daemonId && typeof n.alias === "string")
+    .map(n => {
+      let capable = false;
+      try { capable = JSON.parse(n.config_snapshot ?? "{}").secret_grants_capable === true; } catch {}
+      return { node_id: n.node_id, alias: n.alias, grants_capable: capable };
+    });
+}
+
+function resolveNodeParentDaemon(networkId: string, nodeId: string): string | null {
+  const ownership = buildControllableMap(
+    db.all<{ request_id: string; daemon_node_id: string }>("SELECT request_id, daemon_node_id FROM node_create_requests WHERE network_id = ?1", networkId),
+    db.all<{ node_id: string; daemon_node_id: string }>("SELECT node_id, daemon_node_id FROM node_daemon_bindings WHERE network_id = ?1 AND status = 'active'", networkId),
+  );
+  return ownership.get(nodeId) ?? null;
+}
+
+export interface SecretGrantProjection {
+  grant_id: string;
+  network_id: string;
+  vault_key: string;
+  target_type: GrantTargetType;
+  target_id: string;
+  target_alias: string | null;
+  target_env_name: string;
+  status: GrantStatus;
+  vault_version: number;
+  vault_fingerprint: string | null;
+  synced_version: number;
+  sync_state: GrantSyncState;
+  last_activation: string | null;
+  last_error: string | null;
+  node_grants_capable: boolean;
+  granted_by: string;
+  expires_at: number | null;
+  created_at: number;
+  updated_at: number;
+  last_synced_at: number | null;
+}
+
+function computeSyncState(row: {
+  status: GrantStatus;
+  vault_version: number;
+  synced_version: number;
+  last_activation: string | null;
+  last_error: string | null;
+}): GrantSyncState {
+  if (row.status === "expired") return row.synced_version > 0 ? "pending_revoke" : "expired";
+  if (row.status === "revoked") return row.synced_version > 0 ? "pending_revoke" : "revoked_cleaned";
+  if (row.last_error) return "failed";
+  if (row.synced_version >= row.vault_version && row.vault_version > 0) {
+    return row.last_activation === "shadowed" ? "shadowed" : "synced";
+  }
+  return "pending_sync";
+}
+
+function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] {
+  const secretRows = db.all<{ key: string; version: number | null; fingerprint: string | null }>(
+    "SELECT key, version, fingerprint FROM network_secrets WHERE network_id = ?1", networkId,
+  );
+  const metaByKey = new Map(secretRows.map(r => [r.key, { version: Number(r.version ?? 1), fingerprint: r.fingerprint ?? null }]));
+  const nodeRows = db.all<{ node_id: string; alias: string; config_snapshot: string | null }>(
+    "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
+  );
+  const nodeById = new Map(nodeRows.map(n => {
+    let capable = false;
+    try { capable = JSON.parse(n.config_snapshot ?? "{}").secret_grants_capable === true; } catch {}
+    return [n.node_id, { alias: n.alias, capable }];
+  }));
+
+  return rows.map(r => {
+    const meta = metaByKey.get(r.vault_key);
+    const vaultVersion = meta?.version ?? 0;
+    const syncedVersion = Number(r.synced_version ?? 0);
+    const nodeInfo = nodeById.get(r.target_id);
+    const status = r.status as GrantStatus;
+    return {
+      grant_id: r.grant_id,
+      network_id: r.network_id,
+      vault_key: r.vault_key,
+      target_type: r.target_type as GrantTargetType,
+      target_id: r.target_id,
+      target_alias: nodeInfo?.alias ?? null,
+      target_env_name: r.target_env_name,
+      status,
+      vault_version: vaultVersion,
+      vault_fingerprint: meta?.fingerprint ?? null,
+      synced_version: syncedVersion,
+      sync_state: computeSyncState({
+        status,
+        vault_version: vaultVersion,
+        synced_version: syncedVersion,
+        last_activation: r.last_activation ?? null,
+        last_error: r.last_error ?? null,
+      }),
+      last_activation: r.last_activation ?? null,
+      last_error: r.last_error ?? null,
+      node_grants_capable: nodeInfo?.capable ?? false,
+      granted_by: r.granted_by,
+      expires_at: r.expires_at !== null && r.expires_at !== undefined ? Number(r.expires_at) : null,
+      created_at: Number(r.created_at),
+      updated_at: Number(r.updated_at),
+      last_synced_at: r.last_synced_at !== null && r.last_synced_at !== undefined ? Number(r.last_synced_at) : null,
+    };
+  });
+}
+
+export function listSecretGrants(
+  h: Human,
+  filters: { vault_key?: string; target_id?: string; include_inactive?: boolean } = {},
+) {
+  const refusal = authorizeHuman(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  expireElapsedSecretGrants(networkId);
+  const clauses = ["network_id = ?1"];
+  const params: any[] = [networkId];
+  if (filters.vault_key) {
+    params.push(filters.vault_key);
+    clauses.push(`vault_key = ?${params.length}`);
+  }
+  if (filters.target_id) {
+    params.push(filters.target_id);
+    clauses.push(`target_id = ?${params.length}`);
+  }
+  if (!filters.include_inactive) {
+    clauses.push("(status = 'active' OR synced_version > 0)");
+  }
+  const rows = db.all<any>(
+    `SELECT * FROM secret_grants WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC, grant_id ASC`,
+    ...params,
+  );
+  return { ok: true as const, network_id: networkId, grants: projectGrants(networkId, rows) };
+}
+
+export function createSecretGrants(
+  h: Human,
+  input: {
+    vault_key: string;
+    target_env_name?: string;
+    targets: Array<{ target_type: GrantTargetType; target_id: string }>;
+    ttl_seconds?: number | null;
+  },
+) {
+  const refusal = authorizeHuman(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  const vaultKey = typeof input?.vault_key === "string" ? input.vault_key.trim() : "";
+  const targetEnvName = typeof input?.target_env_name === "string" && input.target_env_name.trim()
+    ? input.target_env_name.trim()
+    : vaultKey;
+  if (!validScopedSecretKey(vaultKey) || !validScopedSecretKey(targetEnvName)) {
+    return denied("invalid_secret_input");
+  }
+  if (!Array.isArray(input?.targets) || input.targets.length === 0 || input.targets.length > MAX_GRANTS_PER_BATCH) {
+    return denied("invalid_grant_targets");
+  }
+  const meta = vaultGetMeta(networkId, vaultKey);
+  if (!meta) return denied("vault_key_missing");
+
+  let expiresAt: number | null = null;
+  if (input.ttl_seconds !== undefined && input.ttl_seconds !== null) {
+    if (typeof input.ttl_seconds !== "number" || !Number.isFinite(input.ttl_seconds) || input.ttl_seconds < 60 || input.ttl_seconds > 365 * 86400) {
+      return denied("invalid_grant_ttl");
+    }
+    expiresAt = Date.now() + Math.trunc(input.ttl_seconds) * 1000;
+  }
+
+  const now = Date.now();
+  const createdIds: string[] = [];
+  const notifyAliases = new Set<string>();
+  const legacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string }> = [];
+
+  for (const t of input.targets) {
+    if (!t || (t.target_type !== "node" && t.target_type !== "daemon") || typeof t.target_id !== "string" || !t.target_id.trim()) {
+      return denied("invalid_grant_targets");
+    }
+    const targetId = t.target_id.trim();
+    const nodeRow = db.get<{ node_id: string; alias: string; config_snapshot: string | null }>(
+      "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+      networkId, targetId,
+    );
+    if (!nodeRow) return denied("target_node_not_found", { target_id: targetId });
+
+    let snap: any = {};
+    try { snap = JSON.parse(nodeRow.config_snapshot ?? "{}"); } catch {}
+    if (t.target_type === "daemon" && snap.role !== "host_supervisor") {
+      return denied("target_not_a_daemon", { target_id: targetId });
+    }
+
+    const existing = db.get<{ grant_id: string; vault_key: string; status: string; synced_version: number }>(
+      `SELECT grant_id, vault_key, status, synced_version FROM secret_grants
+        WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4`,
+      networkId, t.target_type, targetId, targetEnvName,
+    );
+    const keepSynced = existing && existing.status === "active" && existing.vault_key === vaultKey
+      ? Number(existing.synced_version ?? 0)
+      : 0;
+    const grantId = existing?.grant_id ?? `sgr_${randomUUID()}`;
+
+    if (existing) {
+      db.run(
+        `UPDATE secret_grants
+            SET vault_key = ?1, status = 'active', synced_version = ?2, last_error = NULL,
+                granted_by = ?3, expires_at = ?4, updated_at = ?5
+          WHERE grant_id = ?6`,
+        [vaultKey, keepSynced, h.userId!, expiresAt, now, grantId],
+      );
+    } else {
+      db.run(
+        `INSERT INTO secret_grants
+          (grant_id, network_id, vault_key, target_type, target_id, target_env_name, status, synced_version, granted_by, expires_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 0, ?7, ?8, ?9, ?9)`,
+        [grantId, networkId, vaultKey, t.target_type, targetId, targetEnvName, h.userId!, expiresAt, now],
+      );
+    }
+    createdIds.push(grantId);
+    recordSecretAudit({
+      networkId,
+      actorId: h.userId,
+      actorKind: "human",
+      action: "grant_create",
+      vaultKey,
+      targetType: t.target_type,
+      targetId,
+      targetEnvName,
+      version: meta.version,
+      detail: expiresAt ? `ttl_until=${new Date(expiresAt).toISOString()}` : null,
+    });
+
+    if (t.target_type === "node") {
+      if (snap.secret_grants_capable === true) {
+        if (nodeRow.alias) notifyAliases.add(nodeRow.alias);
+      } else {
+        legacyTargets.push({ target_type: "node", target_id: targetId, alias: nodeRow.alias });
+      }
+    } else {
+      const children = resolveDaemonChildren(networkId, targetId);
+      for (const ch of children) {
+        if (ch.grants_capable && ch.alias) notifyAliases.add(ch.alias);
+      }
+      if (snap.secret_grants_capable !== true) {
+        legacyTargets.push({ target_type: "daemon", target_id: targetId, alias: nodeRow.alias });
+      }
+    }
+  }
+
+  const placeholders = createdIds.map((_, i) => `?${i + 2}`).join(",");
+  const rows = db.all<any>(
+    `SELECT * FROM secret_grants WHERE network_id = ?1 AND grant_id IN (${placeholders})`,
+    networkId, ...createdIds,
+  );
+  return {
+    ok: true as const,
+    network_id: networkId,
+    grants: projectGrants(networkId, rows),
+    notify_aliases: [...notifyAliases],
+    legacy_targets: legacyTargets,
+  };
+}
+
+export function revokeSecretGrant(h: Human, grantId: string) {
+  const refusal = authorizeHuman(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  const row = db.get<any>(
+    "SELECT * FROM secret_grants WHERE network_id = ?1 AND grant_id = ?2",
+    networkId, grantId,
+  );
+  if (!row) return denied("grant_not_found");
+  const now = Date.now();
+  db.run(
+    "UPDATE secret_grants SET status = 'revoked', updated_at = ?2 WHERE grant_id = ?1",
+    [grantId, now],
+  );
+  recordSecretAudit({
+    networkId,
+    actorId: h.userId,
+    actorKind: "human",
+    action: "grant_revoke",
+    vaultKey: row.vault_key,
+    targetType: row.target_type,
+    targetId: row.target_id,
+    targetEnvName: row.target_env_name,
+    detail: `grant=${grantId}`,
+  });
+
+  const notifyAliases = new Set<string>();
+  if (row.target_type === "node") {
+    const n = db.get<{ alias: string }>("SELECT alias FROM nodes WHERE network_id = ?1 AND node_id = ?2", networkId, row.target_id);
+    if (n?.alias) notifyAliases.add(n.alias);
+  } else if (row.target_type === "daemon") {
+    for (const ch of resolveDaemonChildren(networkId, row.target_id)) {
+      if (ch.alias) notifyAliases.add(ch.alias);
+    }
+  }
+
+  const updated = db.get<any>("SELECT * FROM secret_grants WHERE grant_id = ?1", grantId);
+  return {
+    ok: true as const,
+    grant: projectGrants(networkId, [updated])[0],
+    notify_aliases: [...notifyAliases],
+  };
+}
+
+/** Collect all online/known target aliases that currently hold an active grant for `vaultKey` (for rotation fan-out). */
+export function collectActiveGrantAliasesForVaultKey(networkId: string, vaultKey: string): string[] {
+  expireElapsedSecretGrants(networkId);
+  const rows = db.all<{ target_type: string; target_id: string }>(
+    "SELECT target_type, target_id FROM secret_grants WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
+    networkId, vaultKey,
+  );
+  const aliases = new Set<string>();
+  for (const r of rows) {
+    if (r.target_type === "node") {
+      const n = db.get<{ alias: string }>("SELECT alias FROM nodes WHERE network_id = ?1 AND node_id = ?2", networkId, r.target_id);
+      if (n?.alias) aliases.add(n.alias);
+    } else if (r.target_type === "daemon") {
+      for (const ch of resolveDaemonChildren(networkId, r.target_id)) {
+        if (ch.alias) aliases.add(ch.alias);
+      }
+    }
+  }
+  return [...aliases];
+}
+
+/** Per-key grant counts for enriching GET /api/secrets (strictly names & counts, zero values). */
+export function grantCountsByVaultKey(networkId: string): Map<string, { active: number; synced: number }> {
+  expireElapsedSecretGrants(networkId);
+  const grants = db.all<{ vault_key: string; synced_version: number }>(
+    "SELECT vault_key, synced_version FROM secret_grants WHERE network_id = ?1 AND status = 'active'",
+    networkId,
+  );
+  const versions = new Map(
+    db.all<{ key: string; version: number | null }>(
+      "SELECT key, version FROM network_secrets WHERE network_id = ?1", networkId,
+    ).map(r => [r.key, Number(r.version ?? 1)]),
+  );
+  const out = new Map<string, { active: number; synced: number }>();
+  for (const g of grants) {
+    const cur = out.get(g.vault_key) ?? { active: 0, synced: 0 };
+    cur.active += 1;
+    const v = versions.get(g.vault_key) ?? 1;
+    if (Number(g.synced_version ?? 0) >= v) cur.synced += 1;
+    out.set(g.vault_key, cur);
+  }
+  return out;
+}
+
+export function listSecretAuditLogs(h: Human, filters: { vault_key?: string; limit?: number } = {}) {
+  const refusal = authorizeHuman(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  const limit = Math.min(Math.max(Math.trunc(filters.limit ?? 50), 1), 200);
+  const rows = filters.vault_key
+    ? db.all<any>(
+      `SELECT audit_id, network_id, actor_id, actor_kind, action, vault_key, target_type, target_id, target_env_name, version, detail, created_at
+         FROM secret_audit_logs WHERE network_id = ?1 AND vault_key = ?2 ORDER BY created_at DESC LIMIT ?3`,
+      networkId, filters.vault_key, limit,
+    )
+    : db.all<any>(
+      `SELECT audit_id, network_id, actor_id, actor_kind, action, vault_key, target_type, target_id, target_env_name, version, detail, created_at
+         FROM secret_audit_logs WHERE network_id = ?1 ORDER BY created_at DESC LIMIT ?2`,
+      networkId, limit,
+    );
+  return { ok: true as const, network_id: networkId, logs: rows };
+}
+
+export interface LocalGrantSummary {
+  grant_id: string;
+  env_name: string;
+  version: number;
+}
+
+/**
+ * Node-facing reconciliation pull (token-bound to caller's own nodeId).
+ * Computes minimal diff between desired active grants (direct node + inherited daemon)
+ * and the node's reported `local_state`. Decrypts ONLY keys that need upsert.
+ */
+export function syncSecretGrantsForNode(caller: NodeCaller, localState: LocalGrantSummary[] = []) {
+  if (!caller.ok) return denied(caller.error);
+  if (!Array.isArray(localState) || localState.length > MAX_LOCAL_STATE_ITEMS) {
+    return denied("invalid_local_state");
+  }
+  const { networkId, nodeId } = caller;
+  expireElapsedSecretGrants(networkId);
+
+  const localByEnv = new Map<string, LocalGrantSummary>();
+  for (const item of localState) {
+    if (!item || typeof item.env_name !== "string" || !validScopedSecretKey(item.env_name)) continue;
+    localByEnv.set(item.env_name, {
+      grant_id: typeof item.grant_id === "string" ? item.grant_id : "",
+      env_name: item.env_name,
+      version: Number.isSafeInteger(item.version) && item.version >= 0 ? item.version : 0,
+    });
+  }
+
+  // Resolve effective active grants for this node:
+  // Direct node grants take precedence over inherited daemon grants for the same env_name.
+  const parentDaemonId = resolveNodeParentDaemon(networkId, nodeId);
+  const effectiveByEnv = new Map<string, { grant_id: string; vault_key: string; target_env_name: string; target_type: GrantTargetType }>();
+
+  if (parentDaemonId) {
+    const daemonGrants = db.all<any>(
+      `SELECT grant_id, vault_key, target_env_name, target_type FROM secret_grants
+        WHERE network_id = ?1 AND target_type = 'daemon' AND target_id = ?2 AND status = 'active'`,
+      networkId, parentDaemonId,
+    );
+    for (const g of daemonGrants) {
+      effectiveByEnv.set(g.target_env_name, g);
+    }
+  }
+  const nodeGrants = db.all<any>(
+    `SELECT grant_id, vault_key, target_env_name, target_type FROM secret_grants
+      WHERE network_id = ?1 AND target_type = 'node' AND target_id = ?2 AND status = 'active'`,
+    networkId, nodeId,
+  );
+  for (const g of nodeGrants) {
+    effectiveByEnv.set(g.target_env_name, g);
+  }
+
+  const deletes: Array<{ grant_id: string; env_name: string }> = [];
+  for (const [envName, local] of localByEnv) {
+    if (!effectiveByEnv.has(envName)) {
+      deletes.push({ grant_id: local.grant_id, env_name: envName });
+    }
+  }
+
+  const neededUpserts: Array<{ grant_id: string; vault_key: string; env_name: string; version: number; fingerprint: string | null }> = [];
+  for (const [envName, grant] of effectiveByEnv) {
+    const meta = vaultGetMeta(networkId, grant.vault_key);
+    if (!meta) {
+      // Vault key was deleted while grant existed -> clean up local copy if present.
+      const local = localByEnv.get(envName);
+      if (local) deletes.push({ grant_id: local.grant_id || grant.grant_id, env_name: envName });
+      continue;
+    }
+    const local = localByEnv.get(envName);
+    if (!local || local.grant_id !== grant.grant_id || local.version < meta.version) {
+      neededUpserts.push({
+        grant_id: grant.grant_id,
+        vault_key: grant.vault_key,
+        env_name: envName,
+        version: meta.version,
+        fingerprint: meta.fingerprint,
+      });
+    }
+  }
+
+  const upserts: Array<{ grant_id: string; vault_key: string; env_name: string; version: number; fingerprint: string | null; value: string }> = [];
+  if (neededUpserts.length > 0) {
+    const transport = transportOf(networkId, nodeId);
+    const verdict = secretTransportVerdict(transport);
+    if (verdict) {
+      recordSecretAudit({
+        networkId,
+        actorId: nodeId,
+        actorKind: "node",
+        action: "grant_sync_denied",
+        vaultKey: neededUpserts.map(u => u.vault_key).join(",").slice(0, 120),
+        targetType: "node",
+        targetId: nodeId,
+        detail: verdict,
+      });
+      return denied(verdict);
+    }
+    for (const item of neededUpserts) {
+      try {
+        const value = vaultGet(networkId, item.vault_key);
+        if (typeof value !== "string" || !value) continue;
+        upserts.push({ ...item, value });
+      } catch (e) {
+        if (e instanceof VaultError) return denied(e.code);
+        throw e;
+      }
+    }
+    if (upserts.length > 0) {
+      observeSecretWrite(networkId, nodeId, "secret_grants_sync_from_vault");
+    }
+  }
+
+  for (const u of upserts) {
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "grant_sync_pull",
+      vaultKey: u.vault_key,
+      targetType: "node",
+      targetId: nodeId,
+      targetEnvName: u.env_name,
+      version: u.version,
+    });
+  }
+  for (const d of deletes) {
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "grant_sync_delete_dispatch",
+      vaultKey: d.env_name,
+      targetType: "node",
+      targetId: nodeId,
+      targetEnvName: d.env_name,
+      detail: d.grant_id ? `grant=${d.grant_id}` : null,
+    });
+  }
+
+  return {
+    ok: true as const,
+    network_id: networkId,
+    node_id: nodeId,
+    upserts,
+    deletes,
+  };
+}
+
+export function ackSecretGrantsForNode(
+  caller: NodeCaller,
+  report: {
+    applied?: Array<{ grant_id: string; env_name: string; version: number; activation?: string }>;
+    deleted?: Array<{ grant_id: string; env_name: string }>;
+    failed?: Array<{ grant_id: string; env_name: string; error: string }>;
+  },
+) {
+  if (!caller.ok) return denied(caller.error);
+  const { networkId, nodeId } = caller;
+  const parentDaemonId = resolveNodeParentDaemon(networkId, nodeId);
+  const now = Date.now();
+
+  const ownsGrant = (grantId: string) => {
+    const g = db.get<any>("SELECT * FROM secret_grants WHERE network_id = ?1 AND grant_id = ?2", networkId, grantId);
+    if (!g) return null;
+    if (g.target_type === "node" && g.target_id === nodeId) return g;
+    if (g.target_type === "daemon" && parentDaemonId && g.target_id === parentDaemonId) return g;
+    return null;
+  };
+
+  let ackedCount = 0;
+  for (const item of report.applied ?? []) {
+    if (!item?.grant_id || !Number.isSafeInteger(item.version) || item.version < 1) continue;
+    const g = ownsGrant(item.grant_id);
+    if (!g) continue;
+    const activation: SecretActivation = isValidActivation(item.activation) ? item.activation : "next_start";
+    db.run(
+      `UPDATE secret_grants
+          SET synced_version = CASE WHEN synced_version < ?1 THEN ?1 ELSE synced_version END,
+              last_activation = ?2, last_error = NULL, last_synced_at = ?3, updated_at = ?3
+        WHERE grant_id = ?4 AND status = 'active'`,
+      [item.version, activation, now, g.grant_id],
+    );
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "grant_sync_ack",
+      vaultKey: g.vault_key,
+      targetType: "node",
+      targetId: nodeId,
+      targetEnvName: g.target_env_name,
+      version: item.version,
+      detail: `activation=${activation}`,
+    });
+    ackedCount += 1;
+  }
+
+  for (const item of report.deleted ?? []) {
+    if (!item?.grant_id) continue;
+    const g = ownsGrant(item.grant_id);
+    if (!g) continue;
+    if (g.status === "revoked" || g.status === "expired") {
+      db.run(
+        "UPDATE secret_grants SET synced_version = 0, last_error = NULL, last_synced_at = ?1, updated_at = ?1 WHERE grant_id = ?2",
+        [now, g.grant_id],
+      );
+      recordSecretAudit({
+        networkId,
+        actorId: nodeId,
+        actorKind: "node",
+        action: "grant_revoke_ack",
+        vaultKey: g.vault_key,
+        targetType: "node",
+        targetId: nodeId,
+        targetEnvName: g.target_env_name,
+        version: 0,
+      });
+      ackedCount += 1;
+    }
+  }
+
+  for (const item of report.failed ?? []) {
+    if (!item?.grant_id) continue;
+    const g = ownsGrant(item.grant_id);
+    if (!g) continue;
+    const errText = typeof item.error === "string" && item.error.trim() ? item.error.trim().slice(0, 160) : "sync_failed";
+    db.run(
+      "UPDATE secret_grants SET last_error = ?1, updated_at = ?2 WHERE grant_id = ?3",
+      [errText, now, g.grant_id],
+    );
+    ackedCount += 1;
+  }
+
+  return { ok: true as const, acked: ackedCount };
+}

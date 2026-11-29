@@ -22,10 +22,59 @@ export function readIndependentNodeEnv(nodeDir: string): Record<string, string> 
       || typeof v !== 'string' || !v || Buffer.byteLength(v) > 8192 || v.includes('\\0'))) throw Error('invalid_node_secret_state');
   return { ...s.values };
 }
+export interface VaultGrantLocalEntry {
+  grant_id: string;
+  vault_key: string;
+  version: number;
+  fingerprint?: string | null;
+  value: string;
+}
+
+/**
+ * ANet Hub Phase 2 — physically isolated vault grant cache (`vault-grants.json`).
+ * Hub rotation / revocation ONLY mutates this file and NEVER touches `node-secrets.json`
+ * or `scoped-secrets.json`.
+ */
+export function readVaultGrantsRecords(nodeDir: string): Record<string, VaultGrantLocalEntry> {
+  const path = join(nodeDir, 'vault-grants.json');
+  if (!existsSync(path)) return {};
+  const s = scopedSecretJson(path), config = scopedSecretJson(join(nodeDir, 'config.json'));
+  if (s.schema !== 1 || !s.node_id || !s.network_id || config.node_id !== s.node_id || config.network_id !== s.network_id
+    || !s.grants || typeof s.grants !== 'object' || Array.isArray(s.grants)
+    || Object.keys(s.grants).length > 128) throw Error('invalid_vault_grants_state');
+  const out: Record<string, VaultGrantLocalEntry> = {};
+  for (const [envName, raw] of Object.entries(s.grants as Record<string, any>)) {
+    if (!validScopedSecretKey(envName) || !raw || typeof raw !== 'object' || Array.isArray(raw)
+      || typeof raw.grant_id !== 'string' || !raw.grant_id || raw.grant_id.length > 120
+      || typeof raw.vault_key !== 'string' || !validScopedSecretKey(raw.vault_key)
+      || !Number.isSafeInteger(raw.version) || raw.version < 1
+      || typeof raw.value !== 'string' || !raw.value || Buffer.byteLength(raw.value) > 8192 || raw.value.includes('\0')) {
+      throw Error('invalid_vault_grants_state');
+    }
+    out[envName] = {
+      grant_id: raw.grant_id,
+      vault_key: raw.vault_key,
+      version: raw.version,
+      ...(typeof raw.fingerprint === 'string' ? { fingerprint: raw.fingerprint } : {}),
+      value: raw.value,
+    };
+  }
+  return out;
+}
+
+export function readVaultGrantsEnv(nodeDir: string): Record<string, string> {
+  const records = readVaultGrantsRecords(nodeDir);
+  const env: Record<string, string> = {};
+  for (const [k, rec] of Object.entries(records)) env[k] = rec.value;
+  return env;
+}
+
 export function readScopedNodeEnv(nodeDir: string): Record<string, string> {
+  const grants = readVaultGrantsEnv(nodeDir);
   const own = readIndependentNodeEnv(nodeDir);
+  const baseOwn = { ...grants, ...own };
   const marker = join(nodeDir, 'secrets-source.json');
-  if (!existsSync(marker)) return own;
+  if (!existsSync(marker)) return baseOwn;
   const ref = scopedSecretJson(marker), config = scopedSecretJson(join(nodeDir, 'config.json'));
   if (ref.schema !== 1 || typeof ref.daemon_dir !== 'string' || !ref.node_id || !ref.network_id
     || config.node_id !== ref.node_id || config.network_id !== ref.network_id) throw Error('secret_scope_mismatch');
@@ -33,7 +82,7 @@ export function readScopedNodeEnv(nodeDir: string): Record<string, string> {
   // exist. Legacy Daemons without a private store must not block plain startup.
   // Once a store exists, every directory/identity/permission guard below applies.
   const path = join(ref.daemon_dir, 'scoped-secrets.json');
-  if (!existsSync(path)) return own;
+  if (!existsSync(path)) return baseOwn;
   const dir = lstatSync(ref.daemon_dir);
   if (!dir.isDirectory() || realpathSync(ref.daemon_dir) !== resolve(ref.daemon_dir)
     || (process.getuid && dir.uid !== process.getuid()) || (process.platform !== 'win32' && (dir.mode & 0o022))) throw Error('unsafe_secret_directory');
@@ -53,5 +102,6 @@ export function readScopedNodeEnv(nodeDir: string): Record<string, string> {
   const env = { ...s.defaults, ...(s.nodes[ref.node_id] ?? {}) };
   if (Object.entries(env).some(([k,v]) => !validScopedSecretKey(k)
     || typeof v !== 'string' || !v || Buffer.byteLength(v) > 8192 || v.includes('\0'))) throw Error('invalid_secret_state');
-  return { ...env, ...own };
+  // Precedence: Daemon defaults < Daemon child override < ANet Hub Vault Grants < Node local manual override.
+  return { ...env, ...grants, ...own };
 }

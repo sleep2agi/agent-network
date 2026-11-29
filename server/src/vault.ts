@@ -117,16 +117,45 @@ export function decryptSecret(enc: EncryptedSecret): string {
 
 // ── DB ops ───────────────────────────────────────────────────────────
 
-export function vaultUpsert(networkId: string, key: string, plaintext: string): void {
+/** Short irreversible fingerprint (first 6 hex chars of SHA-256) for rotation verification; never exposes value. */
+export function secretValueFingerprint(plaintext: string): string {
+  return createHash("sha256").update(plaintext, "utf8").digest("hex").slice(0, 6);
+}
+
+export function vaultUpsert(networkId: string, key: string, plaintext: string): { version: number; fingerprint: string } {
   const enc = encryptSecret(plaintext);
+  const fingerprint = secretValueFingerprint(plaintext);
   const now = Date.now();
   db.run(
-    `INSERT INTO network_secrets (network_id, key, ciphertext, iv, tag, created_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+    `INSERT INTO network_secrets (network_id, key, ciphertext, iv, tag, version, fingerprint, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)
      ON CONFLICT(network_id, key) DO UPDATE SET
-       ciphertext = ?3, iv = ?4, tag = ?5, updated_at = ?6`,
-    [networkId, key, enc.ciphertext, enc.iv, enc.tag, now],
+       ciphertext = ?3, iv = ?4, tag = ?5,
+       version = COALESCE(network_secrets.version, 1) + 1,
+       fingerprint = ?6,
+       updated_at = ?7`,
+    [networkId, key, enc.ciphertext, enc.iv, enc.tag, fingerprint, now],
   );
+  const row = db.get<{ version: number; fingerprint: string | null }>(
+    "SELECT version, fingerprint FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+    networkId, key,
+  );
+  return { version: Number(row?.version ?? 1), fingerprint: row?.fingerprint ?? fingerprint };
+}
+
+/** Metadata-only lookup for a vault key (NEVER selects ciphertext/iv/tag and never touches master key). */
+export function vaultGetMeta(networkId: string, key: string): { key: string; version: number; fingerprint: string | null; updated_at: number | null } | null {
+  const row = db.get<{ key: string; version: number | null; fingerprint: string | null; updated_at: number | null }>(
+    "SELECT key, version, fingerprint, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+    networkId, key,
+  );
+  if (!row) return null;
+  return {
+    key: row.key,
+    version: Number(row.version ?? 1),
+    fingerprint: row.fingerprint ?? null,
+    updated_at: row.updated_at !== null && row.updated_at !== undefined ? Number(row.updated_at) : null,
+  };
 }
 
 /** Returns the decrypted plaintext, or null if no row.
