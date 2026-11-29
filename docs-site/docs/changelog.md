@@ -1,5 +1,13 @@
 # 更新日志
 
+## 客户端 0.2.641 {#client-0-2-641}
+
+- **密钥**：在客户端即可一键切换 Hub 密钥的授权与分发。切换凭据只保存在内存中；高敏密钥通过 X25519 信封传输，不写入磁盘。
+- **接管会话**：接管已有会话时，只列出与该会话在同一台机器上且在线的 Daemon，避免选错机器。
+- **手机分享**：在 Android 或 iOS 上打开已下载的 PPTX、图片或语音时，系统分享面板显示文件原本的中文名，不再显示缓存名。
+
+[下载客户端](/download) · [查看 0.2.641 原始发布说明](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.641)
+
 ## 未发布：antigravity（agy）节点加固：通用空闲超时 / 运行时标签 / 版本基线逃生口（2026-11-21）
 
 - 新增通用空闲超时开关 `ACP_IDLE_TIMEOUT_MS` / `flags.acpIdleTimeoutMs`，grok 与 antigravity 共用；历史键 `GROK_ACP_TIMEOUT_MS` / `flags.grokAcpTimeoutMs` 继续兼容。antigravity 的默认值由 5 分钟提高到 15 分钟（真机：一条 7.5 分钟的长文任务被判 idle 超时失败）。启动横幅会打印实际生效的值与来源键。
