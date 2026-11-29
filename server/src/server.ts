@@ -5389,7 +5389,13 @@ return Bun.serve({
       }
       const result = requestNodeSecrets(
         { userId: restAuth!.userId ?? null, isNode: false, networkId },
-        nodeId, action, body?.key, body?.value, body?.revision,
+        nodeId,
+        action,
+        body?.key,
+        body?.value,
+        body?.revision,
+        body?.from_vault === true,
+        typeof body?.vault_key === "string" ? body.vault_key : undefined,
       );
       if (result.ok) {
         const target = db.get<{ alias: string }>("SELECT alias FROM nodes WHERE node_id = ?1 AND network_id = ?2", nodeId, networkId);
@@ -5401,6 +5407,8 @@ return Bun.serve({
       }
       if (!result.ok) {
         const status = result.error === "secret_admin_required" ? 403
+          : result.error === "vault_key_missing" ? 404
+          : result.error === "vault_master_key_missing" || result.error === "vault_master_key_invalid" || result.error === "vault_decrypt_failed" ? 503
           : result.error === "node_secrets_upgrade_required" ? 409
           : result.error === "secret_store_busy" || result.error === "secret_queue_busy" ? 409
           : 400;

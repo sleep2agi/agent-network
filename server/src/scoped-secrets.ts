@@ -6,7 +6,7 @@ import { providerScanTargets } from './daemon-provider-snapshots';
 import { validScopedSecretKey } from './shared/scoped-secret-contract';
 import { observeSecretWrite, transportOf } from './env-transport-gate.js';
 import { secretTransportVerdict } from './env-transport-policy.js';
-import { vaultGet } from './vault';
+import { vaultGet, VaultError } from './vault';
 export const SECRET_ACTIVATION_STATES = ['next_start', 'hot_applied', 'hot_pending_idle', 'shadowed'] as const;
 export type SecretActivation = (typeof SECRET_ACTIVATION_STATES)[number];
 const isValidSecretActivation = (v: unknown): v is SecretActivation =>
@@ -53,19 +53,40 @@ function nodeSupported(network: string, node: string) {
 // 调用方（必须是 owner/admin）只提供键名。读侧仍然拿不到任何明文：
 //   · getScopedSecrets 只回 status/snapshot/error
 //   · 节点 ack 回来的 snapshot 里只有 {key, source}，没有值
-export function requestNodeSecrets(h: Human, node: string, action: Request['action'], key?: string, value?: string, revision?: number, fromVault?: boolean) {
+/** Resolve a write-only Vault secret for one-way put injection (supports optional alias mapping vaultKey -> key). */
+function resolveVaultPutValue(
+  networkId: string,
+  action: Request['action'],
+  key: string | undefined,
+  value: string | undefined,
+  fromVault: boolean | undefined,
+  vaultKey: string | undefined,
+): { ok: true; value: string | undefined } | { ok: false; error: string } {
+  if (!fromVault) {
+    if (vaultKey !== undefined) return denied('invalid_secret_input');
+    return { ok: true, value };
+  }
+  if (action !== 'put') return denied('invalid_secret_input');
+  if (value !== undefined) return denied('invalid_secret_input');
+  if (!validScopedSecretKey(key)) return denied('invalid_secret_input');
+  const sourceKey = vaultKey ?? key!;
+  if (!validScopedSecretKey(sourceKey)) return denied('invalid_secret_input');
+  try {
+    const resolved = vaultGet(networkId, sourceKey);
+    if (typeof resolved !== 'string' || !resolved) return denied('vault_key_missing');
+    return { ok: true, value: resolved };
+  } catch (e) {
+    if (e instanceof VaultError) return denied(e.code);
+    throw e;
+  }
+}
+
+export function requestNodeSecrets(h: Human, node: string, action: Request['action'], key?: string, value?: string, revision?: number, fromVault?: boolean, vaultKey?: string) {
   const refusal = authorize(h); if (refusal) return refusal;
   if (!nodeSupported(h.networkId!, node)) return denied('node_secrets_upgrade_required');
-  // from_vault 只在 put 上有意义：list/delete 没有值可推。
-  if (fromVault && action !== 'put') return denied('invalid_secret_input');
-  if (fromVault && value !== undefined) return denied('invalid_secret_input');
-  if (fromVault) {
-    if (!validScopedSecretKey(key)) return denied('invalid_secret_input');
-    // 保险库里没有这个名字 ⇒ 明确说「没有」，不要回一个看起来成功的请求。
-    const fromVaultValue = vaultGet(h.networkId!, key!);
-    if (typeof fromVaultValue !== 'string' || !fromVaultValue) return denied('vault_key_missing');
-    value = fromVaultValue;
-  }
+  const resolved = resolveVaultPutValue(h.networkId!, action, key, value, fromVault, vaultKey);
+  if (!resolved.ok) return resolved;
+  value = resolved.value;
   if (action === 'reload') {
     if (value !== undefined || (key !== undefined && !validScopedSecretKey(key))) return denied('invalid_secret_input');
   } else if (action !== 'list' && (!validScopedSecretKey(key) || !Number.isSafeInteger(revision) || revision! < 0
@@ -114,10 +135,13 @@ export function ackNodeSecrets(d: Daemon, id: string, snapshot: any, failed = fa
   r.status = failed ? 'failed' : 'succeeded'; if (failed) r.error = 'secret_operation_unavailable'; delete r.value;
   return { ok: true, status: r.status };
 }
-export function requestScopedSecrets(h: Human, daemon: string, node: string | null, action: Request['action'], key?: string, value?: string, revision?: number) {
+export function requestScopedSecrets(h: Human, daemon: string, node: string | null, action: Request['action'], key?: string, value?: string, revision?: number, fromVault?: boolean, vaultKey?: string) {
   const refusal = authorize(h); if (refusal) return refusal;
   if (!daemonSupported(h.networkId!, daemon)) return denied('scoped_secrets_upgrade_required');
   if (node !== null && !providerScanTargets(h.networkId!, daemon).some(t => t.node_id === node)) return denied('secret_target_not_bound');
+  const resolved = resolveVaultPutValue(h.networkId!, action, key, value, fromVault, vaultKey);
+  if (!resolved.ok) return resolved;
+  value = resolved.value;
   if (action !== 'list' && (!validScopedSecretKey(key)
     || !Number.isSafeInteger(revision) || revision! < 0 || (action === 'put' && (typeof value !== 'string' || !value || Buffer.byteLength(value) > 8192 || value.includes('\0'))))) return denied('invalid_secret_input');
   expire();
@@ -126,7 +150,7 @@ export function requestScopedSecrets(h: Human, daemon: string, node: string | nu
     const transport = transportOf(h.networkId!, daemon);
     const verdict = secretTransportVerdict(transport);
     if (verdict) return denied(verdict);
-    observeSecretWrite(h.networkId!, daemon, `secret_${action}`);
+    observeSecretWrite(h.networkId!, daemon, `secret_${action}${fromVault ? '_from_vault' : ''}`);
   }
   if ([...requests.values()].some(r => r.network_id === h.networkId && r.daemon_node_id === daemon && r.status === 'pending')) return denied('secret_store_busy');
   if (requests.size >= 1000) return denied('secret_queue_busy');
