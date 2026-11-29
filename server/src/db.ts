@@ -1074,7 +1074,8 @@ db.exec(`
 `);
 try { db.exec("ALTER TABLE network_secrets ADD COLUMN version INTEGER NOT NULL DEFAULT 1"); } catch {}
 try { db.exec("ALTER TABLE network_secrets ADD COLUMN fingerprint TEXT"); } catch {}
-// ANet Hub Phase 2 — declarative persistent secret grants & value-free audit logs.
+try { db.exec("ALTER TABLE network_secrets ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"); } catch {}
+// ANet Hub Phase 2/3 — declarative persistent secret grants & value-free audit logs.
 db.exec(`
   CREATE TABLE IF NOT EXISTS secret_grants (
     grant_id        TEXT PRIMARY KEY,
@@ -1083,6 +1084,7 @@ db.exec(`
     target_type     TEXT NOT NULL CHECK (target_type IN ('node', 'daemon')),
     target_id       TEXT NOT NULL,
     target_env_name TEXT NOT NULL,
+    delivery_mode   TEXT,
     status          TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired')),
     synced_version  INTEGER NOT NULL DEFAULT 0,
     last_activation TEXT,
@@ -1112,6 +1114,7 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_secret_audit_net_created ON secret_audit_logs(network_id, created_at DESC);
 `);
+try { db.exec("ALTER TABLE secret_grants ADD COLUMN delivery_mode TEXT"); } catch {}
 // probe_results — connectivity matrix history. v3 R3 lock: error_label
 // is HUB-DERIVED ONLY from (status, raw_status_code) — daemon CANNOT
 // submit arbitrary error string. status enum mirrors ProbeAckPayload.

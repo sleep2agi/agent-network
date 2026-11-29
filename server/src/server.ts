@@ -53,7 +53,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
-import { createSecretGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant } from "./secret-grants.js";
+import { createSecretGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, updateSecretDeliveryMode } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -5092,8 +5092,8 @@ return Bun.serve({
             keys: rows.map(r => ({ key: r.key, updated_at: r.updated_at ?? null })),
           }));
         }
-        const rows = db.all<{ key: string; version: number | null; fingerprint: string | null; updated_at: number | string | null }>(
-          "SELECT key, version, fingerprint, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
+        const rows = db.all<{ key: string; version: number | null; fingerprint: string | null; delivery_mode: string | null; updated_at: number | string | null }>(
+          "SELECT key, version, fingerprint, delivery_mode, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
         const counts = grantCountsByVaultKey(networkId);
         return withCors(req, Response.json({
           ok: true, network_id: networkId,
@@ -5104,6 +5104,7 @@ return Bun.serve({
               updated_at: r.updated_at ?? null,
               version: Number(r.version ?? 1),
               fingerprint: r.fingerprint ?? null,
+              delivery_mode: r.delivery_mode === "memory_only" ? "memory_only" : "disk_0600",
               active_grants_count: c?.active ?? 0,
               synced_grants_count: c?.synced ?? 0,
             };
@@ -5373,14 +5374,37 @@ return Bun.serve({
       }));
     }
 
-    // ── ANet Hub Phase 2: declarative persistent secret grants & value-free audit logs ──
+    // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy & value-free audit logs ──
     const secretGrantDelete = url.pathname.match(/^\/api\/secrets\/grants\/([^/]+)$/);
-    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || url.pathname === "/api/secrets/audit") {
+    const secretPolicyPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/policy$/);
+    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || secretPolicyPatch || url.pathname === "/api/secrets/audit") {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
       const human = { userId: restAuth.userId ?? null, isNode: false, networkId };
+
+      if (secretPolicyPatch && req.method === "PATCH") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        const vaultKey = decodeURIComponent(secretPolicyPatch[1]);
+        const res = updateSecretDeliveryMode(human, vaultKey, body?.delivery_mode);
+        if (!res.ok) {
+          const status = res.error === "secret_admin_required" ? 403 : res.error === "vault_key_missing" ? 404 : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", vault_key: vaultKey, version: res.version, delivery_mode: res.delivery_mode }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          key: res.key,
+          version: res.version,
+          delivery_mode: res.delivery_mode,
+          notified_count: res.notify_aliases.length,
+        }));
+      }
 
       if (url.pathname === "/api/secrets/grants" && req.method === "GET") {
         const res = listSecretGrants(human, {

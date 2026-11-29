@@ -14,7 +14,8 @@ import { validScopedSecretKey } from "./shared/scoped-secret-contract.js";
 import { observeSecretWrite, transportOf } from "./env-transport-gate.js";
 import { secretTransportVerdict } from "./env-transport-policy.js";
 import { SECRET_ACTIVATION_STATES, type SecretActivation } from "./scoped-secrets.js";
-import { VaultError, vaultGet, vaultGetMeta } from "./vault.js";
+import { isValidEnvelopePublicKey, sealSecretForNode, type SealedSecretEnvelope } from "./secret-envelope.js";
+import { isValidSecretDeliveryMode, VaultError, vaultGet, vaultGetMeta, vaultSetDeliveryMode, type SecretDeliveryMode } from "./vault.js";
 
 export type GrantTargetType = "node" | "daemon";
 export type GrantStatus = "active" | "revoked" | "expired";
@@ -137,6 +138,7 @@ export interface SecretGrantProjection {
   target_id: string;
   target_alias: string | null;
   target_env_name: string;
+  delivery_mode: SecretDeliveryMode;
   status: GrantStatus;
   vault_version: number;
   vault_fingerprint: string | null;
@@ -169,10 +171,14 @@ function computeSyncState(row: {
 }
 
 function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] {
-  const secretRows = db.all<{ key: string; version: number | null; fingerprint: string | null }>(
-    "SELECT key, version, fingerprint FROM network_secrets WHERE network_id = ?1", networkId,
+  const secretRows = db.all<{ key: string; version: number | null; fingerprint: string | null; delivery_mode: string | null }>(
+    "SELECT key, version, fingerprint, delivery_mode FROM network_secrets WHERE network_id = ?1", networkId,
   );
-  const metaByKey = new Map(secretRows.map(r => [r.key, { version: Number(r.version ?? 1), fingerprint: r.fingerprint ?? null }]));
+  const metaByKey = new Map(secretRows.map(r => [r.key, {
+    version: Number(r.version ?? 1),
+    fingerprint: r.fingerprint ?? null,
+    delivery_mode: (r.delivery_mode === "memory_only" ? "memory_only" : "disk_0600") as SecretDeliveryMode,
+  }]));
   const nodeRows = db.all<{ node_id: string; alias: string; config_snapshot: string | null }>(
     "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
   );
@@ -188,6 +194,9 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
     const syncedVersion = Number(r.synced_version ?? 0);
     const nodeInfo = nodeById.get(r.target_id);
     const status = r.status as GrantStatus;
+    const effectiveMode: SecretDeliveryMode = (r.delivery_mode === "memory_only" || meta?.delivery_mode === "memory_only")
+      ? "memory_only"
+      : "disk_0600";
     return {
       grant_id: r.grant_id,
       network_id: r.network_id,
@@ -196,6 +205,7 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
       target_id: r.target_id,
       target_alias: nodeInfo?.alias ?? null,
       target_env_name: r.target_env_name,
+      delivery_mode: effectiveMode,
       status,
       vault_version: vaultVersion,
       vault_fingerprint: meta?.fingerprint ?? null,
@@ -254,6 +264,7 @@ export function createSecretGrants(
     target_env_name?: string;
     targets: Array<{ target_type: GrantTargetType; target_id: string }>;
     ttl_seconds?: number | null;
+    delivery_mode?: SecretDeliveryMode | null;
   },
 ) {
   const refusal = authorizeHuman(h);
@@ -266,6 +277,10 @@ export function createSecretGrants(
   if (!validScopedSecretKey(vaultKey) || !validScopedSecretKey(targetEnvName)) {
     return denied("invalid_secret_input");
   }
+  if (input.delivery_mode !== undefined && input.delivery_mode !== null && !isValidSecretDeliveryMode(input.delivery_mode)) {
+    return denied("invalid_delivery_mode");
+  }
+  const requestedDeliveryMode: SecretDeliveryMode | null = input.delivery_mode ?? null;
   if (!Array.isArray(input?.targets) || input.targets.length === 0 || input.targets.length > MAX_GRANTS_PER_BATCH) {
     return denied("invalid_grant_targets");
   }
@@ -302,12 +317,12 @@ export function createSecretGrants(
       return denied("target_not_a_daemon", { target_id: targetId });
     }
 
-    const existing = db.get<{ grant_id: string; vault_key: string; status: string; synced_version: number }>(
-      `SELECT grant_id, vault_key, status, synced_version FROM secret_grants
+    const existing = db.get<{ grant_id: string; vault_key: string; status: string; synced_version: number; delivery_mode: string | null }>(
+      `SELECT grant_id, vault_key, status, synced_version, delivery_mode FROM secret_grants
         WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4`,
       networkId, t.target_type, targetId, targetEnvName,
     );
-    const keepSynced = existing && existing.status === "active" && existing.vault_key === vaultKey
+    const keepSynced = existing && existing.status === "active" && existing.vault_key === vaultKey && (existing.delivery_mode ?? null) === requestedDeliveryMode
       ? Number(existing.synced_version ?? 0)
       : 0;
     const grantId = existing?.grant_id ?? `sgr_${randomUUID()}`;
@@ -315,17 +330,17 @@ export function createSecretGrants(
     if (existing) {
       db.run(
         `UPDATE secret_grants
-            SET vault_key = ?1, status = 'active', synced_version = ?2, last_error = NULL,
-                granted_by = ?3, expires_at = ?4, updated_at = ?5
-          WHERE grant_id = ?6`,
-        [vaultKey, keepSynced, h.userId!, expiresAt, now, grantId],
+            SET vault_key = ?1, delivery_mode = ?2, status = 'active', synced_version = ?3, last_error = NULL,
+                granted_by = ?4, expires_at = ?5, updated_at = ?6
+          WHERE grant_id = ?7`,
+        [vaultKey, requestedDeliveryMode, keepSynced, h.userId!, expiresAt, now, grantId],
       );
     } else {
       db.run(
         `INSERT INTO secret_grants
-          (grant_id, network_id, vault_key, target_type, target_id, target_env_name, status, synced_version, granted_by, expires_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 0, ?7, ?8, ?9, ?9)`,
-        [grantId, networkId, vaultKey, t.target_type, targetId, targetEnvName, h.userId!, expiresAt, now],
+          (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0, ?8, ?9, ?10, ?10)`,
+        [grantId, networkId, vaultKey, t.target_type, targetId, targetEnvName, requestedDeliveryMode, h.userId!, expiresAt, now],
       );
     }
     createdIds.push(grantId);
@@ -480,21 +495,60 @@ export function listSecretAuditLogs(h: Human, filters: { vault_key?: string; lim
   return { ok: true as const, network_id: networkId, logs: rows };
 }
 
+export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMode: unknown) {
+  const refusal = authorizeHuman(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  if (!validScopedSecretKey(vaultKey)) return denied("invalid_secret_input");
+  if (!isValidSecretDeliveryMode(deliveryMode)) return denied("invalid_delivery_mode");
+  const updated = vaultSetDeliveryMode(networkId, vaultKey, deliveryMode);
+  if (!updated) return denied("vault_key_missing");
+  recordSecretAudit({
+    networkId,
+    actorId: h.userId,
+    actorKind: "human",
+    action: "secret_policy_update",
+    vaultKey,
+    version: updated.version,
+    detail: `delivery_mode=${deliveryMode}`,
+  });
+  const notifyAliases = collectActiveGrantAliasesForVaultKey(networkId, vaultKey);
+  return {
+    ok: true as const,
+    network_id: networkId,
+    key: vaultKey,
+    version: updated.version,
+    delivery_mode: updated.delivery_mode,
+    notify_aliases: notifyAliases,
+  };
+}
+
 export interface LocalGrantSummary {
   grant_id: string;
   env_name: string;
   version: number;
+  delivery_mode?: SecretDeliveryMode;
 }
 
 /**
  * Node-facing reconciliation pull (token-bound to caller's own nodeId).
  * Computes minimal diff between desired active grants (direct node + inherited daemon)
  * and the node's reported `local_state`. Decrypts ONLY keys that need upsert.
+ * When `opts.grantPubkey` (X25519 SPKI base64) is supplied, each upsert is sealed
+ * end-to-end with X25519 + HKDF-SHA256 + AES-256-GCM (omitting plaintext `value`).
  */
-export function syncSecretGrantsForNode(caller: NodeCaller, localState: LocalGrantSummary[] = []) {
+export function syncSecretGrantsForNode(
+  caller: NodeCaller,
+  localState: LocalGrantSummary[] = [],
+  opts: { grantPubkey?: string } = {},
+) {
   if (!caller.ok) return denied(caller.error);
   if (!Array.isArray(localState) || localState.length > MAX_LOCAL_STATE_ITEMS) {
     return denied("invalid_local_state");
+  }
+  const useEnvelope = opts.grantPubkey !== undefined;
+  if (useEnvelope && !isValidEnvelopePublicKey(opts.grantPubkey)) {
+    return denied("invalid_envelope_public_key");
   }
   const { networkId, nodeId } = caller;
   expireElapsedSecretGrants(networkId);
@@ -506,17 +560,18 @@ export function syncSecretGrantsForNode(caller: NodeCaller, localState: LocalGra
       grant_id: typeof item.grant_id === "string" ? item.grant_id : "",
       env_name: item.env_name,
       version: Number.isSafeInteger(item.version) && item.version >= 0 ? item.version : 0,
+      ...(isValidSecretDeliveryMode(item.delivery_mode) ? { delivery_mode: item.delivery_mode } : {}),
     });
   }
 
   // Resolve effective active grants for this node:
   // Direct node grants take precedence over inherited daemon grants for the same env_name.
   const parentDaemonId = resolveNodeParentDaemon(networkId, nodeId);
-  const effectiveByEnv = new Map<string, { grant_id: string; vault_key: string; target_env_name: string; target_type: GrantTargetType }>();
+  const effectiveByEnv = new Map<string, { grant_id: string; vault_key: string; target_env_name: string; target_type: GrantTargetType; delivery_mode?: string | null }>();
 
   if (parentDaemonId) {
     const daemonGrants = db.all<any>(
-      `SELECT grant_id, vault_key, target_env_name, target_type FROM secret_grants
+      `SELECT grant_id, vault_key, target_env_name, target_type, delivery_mode FROM secret_grants
         WHERE network_id = ?1 AND target_type = 'daemon' AND target_id = ?2 AND status = 'active'`,
       networkId, parentDaemonId,
     );
@@ -525,7 +580,7 @@ export function syncSecretGrantsForNode(caller: NodeCaller, localState: LocalGra
     }
   }
   const nodeGrants = db.all<any>(
-    `SELECT grant_id, vault_key, target_env_name, target_type FROM secret_grants
+    `SELECT grant_id, vault_key, target_env_name, target_type, delivery_mode FROM secret_grants
       WHERE network_id = ?1 AND target_type = 'node' AND target_id = ?2 AND status = 'active'`,
     networkId, nodeId,
   );
@@ -540,28 +595,41 @@ export function syncSecretGrantsForNode(caller: NodeCaller, localState: LocalGra
     }
   }
 
-  const neededUpserts: Array<{ grant_id: string; vault_key: string; env_name: string; version: number; fingerprint: string | null }> = [];
+  const neededUpserts: Array<{ grant_id: string; vault_key: string; env_name: string; version: number; fingerprint: string | null; delivery_mode: SecretDeliveryMode }> = [];
   for (const [envName, grant] of effectiveByEnv) {
     const meta = vaultGetMeta(networkId, grant.vault_key);
     if (!meta) {
-      // Vault key was deleted while grant existed -> clean up local copy if present.
       const local = localByEnv.get(envName);
       if (local) deletes.push({ grant_id: local.grant_id || grant.grant_id, env_name: envName });
       continue;
     }
+    const effectiveMode: SecretDeliveryMode = (grant.delivery_mode === "memory_only" || meta.delivery_mode === "memory_only")
+      ? "memory_only"
+      : "disk_0600";
     const local = localByEnv.get(envName);
-    if (!local || local.grant_id !== grant.grant_id || local.version < meta.version) {
+    const modeChanged = local?.delivery_mode !== undefined && local.delivery_mode !== effectiveMode;
+    if (!local || local.grant_id !== grant.grant_id || local.version < meta.version || modeChanged) {
       neededUpserts.push({
         grant_id: grant.grant_id,
         vault_key: grant.vault_key,
         env_name: envName,
         version: meta.version,
         fingerprint: meta.fingerprint,
+        delivery_mode: effectiveMode,
       });
     }
   }
 
-  const upserts: Array<{ grant_id: string; vault_key: string; env_name: string; version: number; fingerprint: string | null; value: string }> = [];
+  const upserts: Array<{
+    grant_id: string;
+    vault_key: string;
+    env_name: string;
+    version: number;
+    fingerprint: string | null;
+    delivery_mode: SecretDeliveryMode;
+    value?: string;
+    sealed?: SealedSecretEnvelope;
+  }> = [];
   if (neededUpserts.length > 0) {
     const transport = transportOf(networkId, nodeId);
     const verdict = secretTransportVerdict(transport);
@@ -582,14 +650,20 @@ export function syncSecretGrantsForNode(caller: NodeCaller, localState: LocalGra
       try {
         const value = vaultGet(networkId, item.vault_key);
         if (typeof value !== "string" || !value) continue;
-        upserts.push({ ...item, value });
+        if (useEnvelope && opts.grantPubkey) {
+          const ctx = `${networkId}|${nodeId}|${item.grant_id}|${item.version}`;
+          const sealed = sealSecretForNode(value, opts.grantPubkey, ctx);
+          upserts.push({ ...item, sealed });
+        } else {
+          upserts.push({ ...item, value });
+        }
       } catch (e) {
         if (e instanceof VaultError) return denied(e.code);
         throw e;
       }
     }
     if (upserts.length > 0) {
-      observeSecretWrite(networkId, nodeId, "secret_grants_sync_from_vault");
+      observeSecretWrite(networkId, nodeId, useEnvelope ? "secret_grants_sync_sealed_from_vault" : "secret_grants_sync_from_vault");
     }
   }
 
@@ -604,6 +678,7 @@ export function syncSecretGrantsForNode(caller: NodeCaller, localState: LocalGra
       targetId: nodeId,
       targetEnvName: u.env_name,
       version: u.version,
+      detail: `${u.delivery_mode}${u.sealed ? "+x25519" : ""}`,
     });
   }
   for (const d of deletes) {
@@ -624,6 +699,7 @@ export function syncSecretGrantsForNode(caller: NodeCaller, localState: LocalGra
     ok: true as const,
     network_id: networkId,
     node_id: nodeId,
+    sealed: useEnvelope,
     upserts,
     deletes,
   };
