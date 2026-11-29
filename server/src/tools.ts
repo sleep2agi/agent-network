@@ -82,6 +82,8 @@ import {
   vaultUpsert, vaultGet, vaultListKeys, vaultDelete,
   VaultError,
 } from "./vault.js";
+import { observeSecretWrite, transportOf } from "./env-transport-gate.js";
+import { secretTransportVerdict } from "./env-transport-policy.js";
 import { MAX_REMOTE_UPLOAD_BYTES, stripHostLocalPathsForCrossHostSafe, validateAttachments } from "./uploads.js";
 import {
   validateBaseUrl as _validateBaseUrl,
@@ -5127,12 +5129,21 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
       if (action === 'secret_read') return providerReply(getScopedSecrets(human, id));
       if (action === 'node_secret_list' || action === 'node_secret_put' || action === 'node_secret_delete' || action === 'node_secret_reload') {
-        const input = provider as { key?: string; value?: string; from_vault?: boolean } | undefined;
+        const input = provider as { key?: string; value?: string; from_vault?: boolean; vault_key?: string } | undefined;
         const mappedAction = action === 'node_secret_list' ? 'list'
           : action === 'node_secret_put' ? 'put'
           : action === 'node_secret_delete' ? 'delete'
           : 'reload';
-        const result = requestNodeSecrets(human, id, mappedAction, input?.key, input?.value, revision, input?.from_vault === true);
+        const result = requestNodeSecrets(
+          human,
+          id,
+          mappedAction,
+          input?.key,
+          input?.value,
+          revision,
+          input?.from_vault === true,
+          typeof input?.vault_key === 'string' ? input.vault_key : undefined,
+        );
         if (result.ok) {
           const target = db.get<{ alias: string }>('SELECT alias FROM nodes WHERE node_id=?1 AND network_id=?2', id, human.networkId!);
           if (target) pushEvent(target.alias, { type: 'node_secrets', request_id: result.request_id }, human.networkId!);
@@ -5140,8 +5151,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return providerReply(result);
       }
       if (action === 'secret_list' || action === 'secret_put' || action === 'secret_delete') {
-        const input = provider as { node_id?: string | null; key?: string; value?: string } | undefined;
-        const result = requestScopedSecrets(human, id, input?.node_id ?? null, action === 'secret_list' ? 'list' : action === 'secret_put' ? 'put' : 'delete', input?.key, input?.value, revision);
+        const input = provider as { node_id?: string | null; key?: string; value?: string; from_vault?: boolean; vault_key?: string } | undefined;
+        const result = requestScopedSecrets(
+          human,
+          id,
+          input?.node_id ?? null,
+          action === 'secret_list' ? 'list' : action === 'secret_put' ? 'put' : 'delete',
+          input?.key,
+          input?.value,
+          revision,
+          input?.from_vault === true,
+          typeof input?.vault_key === 'string' ? input.vault_key : undefined,
+        );
         if (result.ok) {
           const target = db.get<{ alias: string }>('SELECT alias FROM nodes WHERE node_id=?1 AND network_id=?2', id, human.networkId!);
           if (target) pushEvent(target.alias, { type: 'scoped_secrets', request_id: result.request_id }, human.networkId!);
@@ -5543,23 +5564,40 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "runtime_not_in_local_allowlist", runtime: node_spec.runtime, allowed: daemonAllowedRuntimes }) }] };
       }
 
-      // §4.4.7 — env_refs strict (7-step gate) + resolve to env_blob.
+      // §4.4.7 — env_refs strict (7-step gate) + resolve to env_blob from ANet Hub Vault.
+      // Security gate: only human owner/admin tokens may inject vault secrets (never node tokens),
+      // and vaultGet is only invoked when env_refs is non-empty (preserving F2 lazy vault gate).
       let envBlob: Record<string, string> = {};
       const envRefs = (node_spec as any).env_refs;
+      const envRefsNetId = daemon.network_id || effectiveNetId || "default";
+      if (Array.isArray(envRefs) && envRefs.length > 0) {
+        if (callerTokenIsNetwork) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "user_token_required", message: "vault env_refs injection requires a human owner/admin token" }) }] };
+        }
+        const transport = transportOf(envRefsNetId, daemon_node_id);
+        const verdict = secretTransportVerdict(transport);
+        if (verdict) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: verdict }) }] };
+        }
+      }
       try {
         envBlob = validateEnvRefs(envRefs, {
-          callerNetworkId: effectiveNetId || "default",
+          callerNetworkId: envRefsNetId,
           daemonAllowList,
-          networkSecretsGet: (_net: string, _key: string) => undefined, // P1: no vault yet — see note below
+          networkSecretsGet: (net: string, key: string) => {
+            const v = vaultGet(net, key);
+            return typeof v === "string" && v.length > 0 ? v : undefined;
+          },
         });
       } catch (e) {
+        if (e instanceof VaultError) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: e.code, message: e.message }) }] };
+        }
         return validationFailReply(e);
       }
-      // P1 NOTE — network_secrets vault is RFC §4.4 / §2.4 future
-      // work. For now if dashboard sends env_refs we'll reject as
-      // not-in-vault (above). When the vault lands, replace the
-      // `networkSecretsGet: () => undefined` line with the real DB
-      // lookup; nothing else in this tool needs to change.
+      if (Object.keys(envBlob).length > 0) {
+        observeSecretWrite(envRefsNetId, daemon_node_id, "create_node_env_refs_from_vault");
+      }
 
       // Single-flight per (daemon, child_name): partial unique index
       // uniq_ncr_inflight already prevents racing INSERT, but we
