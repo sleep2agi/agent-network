@@ -36,8 +36,9 @@ No changes, build or native process launch in that checkout.
 - `GET /api/session/active` returns `{data:{[nativeSessionId]:{type:"running"}}}`.
   Absence is **unknown**, not proof of idle or no bridge owner.
 
-These are source-derived API adapters tested against a controlled HTTP Server,
-**not upstream-native binary/TUI acceptance**. Linux only; no macOS/Windows claim.
+The read contract is also tested against a stock Linux OpenCode 2.0.22 binary
+over HTTP. See [the #5124 report](../tests/report-test5124-source-directory.txt).
+This is not TUI or macOS/Windows acceptance.
 
 ## Private operator registration (not client input)
 
@@ -167,6 +168,21 @@ for queue/poll. Responses have `cache-control:no-store`.
    mapping, but the UI must label them **binding unknown / candidate**, not
    "confirmed free". Neither activity nor this process-local snapshot excludes
    external writers or establishes a durable Server incarnation/ownership lease.
+
+## Selection semantics
+
+- **Existing project / new session:** use the selected project's authorized
+  workdir on the same Server and create a fresh Session with no copied history.
+- **Existing session / attach:** reuse that Session's workdir and exact native
+  Session ID, without cloning or creating it. A separate write grant and an
+  exclusive ANet binding are required; an occupied or uncertain binding must
+  not silently fall back to creating or cloning a Session.
+- **Fork:** a separate managed-source operation. Session fork creates a distinct
+  Session ID with copied context in the same workdir; it does not attach the
+  child to the original Session or copy the filesystem. A directory result is
+  not a managed-source fork authorization.
+
+Workdir reuse is not filesystem or credential isolation.
 
 Only exact whitelisted fields leave the daemon. No raw URL, filesystem directory,
 native project/Session ID, cursor, credential, profile or auth header reaches the

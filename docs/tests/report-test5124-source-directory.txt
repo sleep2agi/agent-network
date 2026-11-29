@@ -1,0 +1,21 @@
+#5124 / #4821 — Native HTTP source-directory verification
+
+Base: 12b56a8. Bun 1.3.14; Linux Docker --network none. Stock OpenCode CLI 2.0.22
+SHA256: 32cf5aa0a69a650e36277e3315d189835ddc79fb9aa1d0aef5025be5af5ad122.
+
+Mount the stock ELF and the current server/src, agent-node/src and contracts
+into the isolated dependency image anet-4150-native-project:local. Run from
+/work/server with TEST5124_OPENCODE_BINARY=/tool/opencode:
+
+    bun test src/session-source-directory-http.test.ts
+
+18 pass / 0 fail / 192 assertions. The opt-in case uses real Hub REST, the
+actual directory worker, and real OpenCode Basic-authenticated HTTP. It compares
+scoped project/session titles and relationships, checks that private IDs and
+paths don't leave the daemon, and verifies 403 for source/daemon node tokens.
+An authorized scope with no project returns [], []; a real project with no
+session returns that project and sessions: []. The separate controlled HTTP
+cases exercise security, pagination and failure handling.
+
+No production access, new API, version bump, release pipeline change, or
+desktop/attach/fork acceptance is claimed by this test.
