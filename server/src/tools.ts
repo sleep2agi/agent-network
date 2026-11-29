@@ -4414,6 +4414,24 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     },
   );
 
+  function projectAppliedVariant(nodeId: string, patchJson: unknown, applyMode: unknown): void {
+    if (applyMode !== "hot" || typeof patchJson !== "string") return;
+    let patch: any;
+    try { patch = JSON.parse(patchJson); } catch { return; }
+    if (!patch || typeof patch !== "object" || !Object.prototype.hasOwnProperty.call(patch, "modelVariant")) return;
+    const raw = patch.modelVariant;
+    const variant = typeof raw === "string" && raw !== "default" ? raw : null;
+    const row = db.get<{ config_snapshot: string | null }>("SELECT config_snapshot FROM nodes WHERE node_id = ?1", nodeId);
+    let snapshot: any = {};
+    if (row?.config_snapshot) {
+      try { snapshot = JSON.parse(row.config_snapshot); } catch { return; }
+    }
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return;
+    if (snapshot.modelVariant === variant) return;
+    snapshot.modelVariant = variant;
+    db.run("UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2", [JSON.stringify(snapshot), nodeId]);
+  }
+
   server.tool(
     "ack_config_update",
     "Node acknowledges a config update — applied / rejected / restarting / timeout.",
@@ -4443,7 +4461,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, ignored: "alias_unknown" }) }] };
       }
       const update = db.get<any>(
-        "SELECT update_id, node_id, status FROM node_config_updates WHERE update_id = ?1",
+        "SELECT update_id, node_id, status, patch_json, apply_mode FROM node_config_updates WHERE update_id = ?1",
         updateId,
       );
       if (!update || update.node_id !== node.node_id) {
@@ -4463,6 +4481,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           [ackedAt, nextRev, updateId],
         );
         db.run(`UPDATE nodes SET config_revision = ?1 WHERE node_id = ?2`, [nextRev, node.node_id]);
+        // #4823 —— 节点 ack applied 前已经回读过档位（hot 路径），这里立刻把它写进
+        // config_snapshot。否则 GET /api/nodes/:id/config 要等下一次心跳（实测约 90–100s）
+        // 才会变：客户端重开后看到的还是旧档位，像是「没切成功」。下一次心跳仍以节点自报为准覆盖。
+        projectAppliedVariant(node.node_id, update.patch_json, update.apply_mode);
       } else {
         db.run(
           `UPDATE node_config_updates SET status = ?1, acked_at = ?2, error = ?3 WHERE update_id = ?4`,
