@@ -138,7 +138,7 @@ describe("pending-upload-sweeper", () => {
       uploadsRoot: join(tmpdir(), "nonexistent-pending-upload-gc-dir"),
       olderThanHours: 24,
     });
-    expect(missing).toEqual({ scanned: 0, deleted: 0, ids: [], ageHours: 24 });
+    expect(missing).toEqual({ scanned: 0, deleted: 0, remoteDeleted: 0, remoteFailed: 0, ids: [], ageHours: 24 });
 
     const { root, indexDir } = makeUploadsFixture();
     const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
@@ -146,7 +146,7 @@ describe("pending-upload-sweeper", () => {
     const p2 = writeIndex(indexDir, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", { uploaded_at: "2026-11-20T00:00:00.000Z" });
 
     const disabled = await sweepStalePendingUploads({ uploadsRoot: root, nowMs, olderThanHours: 0 });
-    expect(disabled).toEqual({ scanned: 0, deleted: 0, ids: [], ageHours: 0 });
+    expect(disabled).toEqual({ scanned: 0, deleted: 0, remoteDeleted: 0, remoteFailed: 0, ids: [], ageHours: 0 });
     expect(existsSync(p1)).toBe(true);
     expect(existsSync(p2)).toBe(true);
 
@@ -160,5 +160,43 @@ describe("pending-upload-sweeper", () => {
     expect(capped.deleted).toBe(1);
     expect(capped.ids.length).toBe(1);
     expect([existsSync(p1), existsSync(p2)].filter(Boolean).length).toBe(1);
+  });
+
+  test("deletes remote S3/OSS orphans before unlinking local index, retries transient 5xx, and handles 403/concurrent-ready safely", async () => {
+    const { root, indexDir } = makeUploadsFixture();
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+    const idOk = "10101010101010101010101010101010";
+    const id502 = "20202020202020202020202020202020";
+    const id403 = "30303030303030303030303030303030";
+    const idRace = "40404040404040404040404040404040";
+    const pOk = writeIndex(indexDir, idOk, { uploaded_at: "2026-11-20T00:00:00.000Z" });
+    const p502 = writeIndex(indexDir, id502, { uploaded_at: "2026-11-20T00:00:00.000Z" });
+    const p403 = writeIndex(indexDir, id403, { uploaded_at: "2026-11-20T00:00:00.000Z" });
+    const pRace = writeIndex(indexDir, idRace, { uploaded_at: "2026-11-20T00:00:00.000Z" });
+
+    const r = await sweepStalePendingUploads({
+      uploadsRoot: root,
+      nowMs,
+      olderThanHours: 24,
+      deleteRemoteObject: async (entry) => {
+        if (entry.file_id === idOk) return { ok: true, deleted: true, status: 204 };
+        if (entry.file_id === id502) return { ok: false, nonRetryable: false, status: 502, error: "storage_delete_http_502" };
+        if (entry.file_id === id403) return { ok: false, nonRetryable: true, status: 403, error: "storage_delete_forbidden" };
+        if (entry.file_id === idRace) {
+          // Simulate concurrent completion flipping status to ready mid-flight
+          writeIndex(indexDir, idRace, { status: "ready", uploaded_at: "2026-11-20T00:00:00.000Z" });
+          return { ok: true, deleted: false, skipped: true };
+        }
+        return { ok: true, deleted: false };
+      },
+    });
+
+    expect(r.remoteDeleted).toBe(1);
+    expect(r.remoteFailed).toBe(2);
+    expect(r.deleted).toBe(2); // idOk + id403 (nonRetryable cleans local index)
+    expect(existsSync(pOk)).toBe(false);
+    expect(existsSync(p403)).toBe(false);
+    expect(existsSync(p502)).toBe(true); // transient 502 kept for next sweep retry
+    expect(existsSync(pRace)).toBe(true); // concurrently completed entry never unlinked
   });
 });

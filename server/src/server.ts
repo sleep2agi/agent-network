@@ -136,6 +136,7 @@ import {
 import {
   StorageSsrfError,
   completeStorageUpload,
+  deleteExternalStorageObject,
   deleteNetworkStorageConfig,
   isAwsEc2Hostname,
   parseStorageCallerCloud,
@@ -6726,7 +6727,12 @@ return Bun.serve({
         return withCors(req, res);
       }
       const directAuthCtx = resolveRequestAuth(req, { allowQueryToken: false });
-      const resolved = resolveStorageDownload(entry.network_id, entry.storage, resolveCallerStorageRoute(req, url, directAuthCtx));
+      const resolved = resolveStorageDownload(
+        entry.network_id,
+        entry.storage,
+        resolveCallerStorageRoute(req, url, directAuthCtx),
+        { filename: entry.name || `${fileId}${entry.ext || ""}` },
+      );
       if (!resolved.ok) {
         return withCors(req, Response.json({ ok: false, error: resolved.error, message: resolved.message }, { status: resolved.status }));
       }
@@ -6812,7 +6818,12 @@ return Bun.serve({
       //   transparent authenticated stream proxy through Hub with automatic accelerate -> regional retry.
       if (entry.storage) {
         const fileAuthCtx = resolveRequestAuth(req, { allowQueryToken: false });
-        const resolved = resolveStorageDownload(entry.network_id, entry.storage, resolveCallerStorageRoute(req, url, fileAuthCtx));
+        const resolved = resolveStorageDownload(
+          entry.network_id,
+          entry.storage,
+          resolveCallerStorageRoute(req, url, fileAuthCtx),
+          { filename: entry.name || `${fileId}${entry.ext || ""}` },
+        );
         if (!resolved.ok) {
           return withCors(req, Response.json({ ok: false, error: resolved.error, message: resolved.message }, { status: resolved.status }));
         }
@@ -9310,10 +9321,12 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   const sweepPendingUploads = () => {
     if (pendingUploadGcRunning) return;
     pendingUploadGcRunning = true;
-    void sweepStalePendingUploads()
+    void sweepStalePendingUploads({
+      deleteRemoteObject: (entry) => deleteExternalStorageObject(entry.network_id, entry.storage),
+    })
       .then((r) => {
-        if (r.deleted > 0) {
-          console.log(`[commhub pending-upload-gc] removed ${r.deleted} orphaned pending index file(s) older than ${r.ageHours}h (scanned=${r.scanned})`);
+        if (r.deleted > 0 || r.remoteFailed > 0) {
+          console.log(`[commhub pending-upload-gc] removed ${r.deleted} orphaned pending index file(s) older than ${r.ageHours}h (scanned=${r.scanned}, remoteDeleted=${r.remoteDeleted}, remoteFailed=${r.remoteFailed})`);
         }
       })
       .catch((e: any) => {

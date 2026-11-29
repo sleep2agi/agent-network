@@ -23,6 +23,7 @@ import {
   getUploadsRoot,
   isPathInsideUploadsRoot,
   validateIndexEntry,
+  type RemoteStorageIndexMeta,
 } from "./uploads.js";
 
 export const PENDING_UPLOAD_GC_HOURS_ENV = "COMMHUB_PENDING_UPLOAD_GC_HOURS";
@@ -30,9 +31,26 @@ export const PENDING_UPLOAD_GC_HOURS_DEFAULT = 24;
 export const PENDING_UPLOAD_GC_MAX_DELETES_DEFAULT = 500;
 const DEFAULT_CHUNK_SIZE = 200;
 
+export type PendingUploadRemoteDeleteOutcome = {
+  ok: boolean;
+  deleted?: boolean;
+  skipped?: boolean;
+  nonRetryable?: boolean;
+  status?: number;
+  error?: string;
+};
+
+export type PendingUploadRemoteDeleter = (entry: {
+  file_id: string;
+  network_id?: string;
+  storage: RemoteStorageIndexMeta;
+}) => Promise<PendingUploadRemoteDeleteOutcome>;
+
 export type PendingUploadSweepResult = {
   scanned: number;
   deleted: number;
+  remoteDeleted: number;
+  remoteFailed: number;
   ids: string[];
   ageHours: number;
 };
@@ -51,10 +69,11 @@ export async function sweepStalePendingUploads(opts: {
   maxDeletes?: number;
   dryRun?: boolean;
   chunkSize?: number;
+  deleteRemoteObject?: PendingUploadRemoteDeleter;
 } = {}): Promise<PendingUploadSweepResult> {
   const ageHours = opts.olderThanHours ?? readPendingUploadGcHours();
   if (!(ageHours > 0)) {
-    return { scanned: 0, deleted: 0, ids: [], ageHours: 0 };
+    return { scanned: 0, deleted: 0, remoteDeleted: 0, remoteFailed: 0, ids: [], ageHours: 0 };
   }
 
   const root = opts.uploadsRoot ?? getUploadsRoot();
@@ -63,7 +82,7 @@ export async function sweepStalePendingUploads(opts: {
   try {
     names = readdirSync(indexDir);
   } catch (e: any) {
-    if (e?.code === "ENOENT") return { scanned: 0, deleted: 0, ids: [], ageHours };
+    if (e?.code === "ENOENT") return { scanned: 0, deleted: 0, remoteDeleted: 0, remoteFailed: 0, ids: [], ageHours };
     throw e;
   }
 
@@ -74,6 +93,8 @@ export async function sweepStalePendingUploads(opts: {
 
   let scanned = 0;
   let deleted = 0;
+  let remoteDeleted = 0;
+  let remoteFailed = 0;
   const ids: string[] = [];
 
   for (let i = 0; i < names.length; i++) {
@@ -120,6 +141,39 @@ export async function sweepStalePendingUploads(opts: {
       continue;
     }
 
+    if (opts.deleteRemoteObject) {
+      let rem: PendingUploadRemoteDeleteOutcome;
+      try {
+        rem = await opts.deleteRemoteObject({
+          file_id: fileId,
+          network_id: parsed.network_id,
+          storage: parsed.storage,
+        });
+      } catch (e: any) {
+        rem = { ok: false, nonRetryable: false, error: e?.message ? String(e.message) : "remote_delete_threw" };
+      }
+      if (rem.ok) {
+        if (rem.deleted) remoteDeleted++;
+      } else {
+        remoteFailed++;
+        // Transient error (5xx / network timeout): keep `.index/<id>.json` so the next hourly
+        // sweep retries remote deletion instead of permanently leaking the S3 orphan object.
+        // Non-retryable permission error (e.g. 401/403 IAM without DeleteObject): still unlink
+        // the stale local index so local GC never wedges indefinitely.
+        if (!rem.nonRetryable) continue;
+      }
+
+      // Re-verify still `pending` after async remote call before unlinking local index.
+      try {
+        const latest = JSON.parse(readFileSync(fullPath, "utf8"));
+        if (!validateIndexEntry(latest) || latest.file_id !== fileId || latest.status !== "pending") {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+    }
+
     try {
       unlinkSync(fullPath);
       deleted++;
@@ -129,5 +183,5 @@ export async function sweepStalePendingUploads(opts: {
     }
   }
 
-  return { scanned, deleted, ids, ageHours };
+  return { scanned, deleted, remoteDeleted, remoteFailed, ids, ageHours };
 }
