@@ -102,6 +102,7 @@ import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSy
 import { dirname as pathDirname, join as pathJoin } from "path";
 import { startRetentionSweeper } from "./retention.js";
 import { sweepEmptyNodeRows } from "./empty-node-sweeper.js";
+import { sweepStalePendingUploads } from "./pending-upload-sweeper.js";
 import { versionStats } from "./version-stats.js";
 import { startStaleSessionSweeper } from "./stale-sweeper.js";
 import { scanNodeFailureAlerts, scanModelAuthBlockedNodes } from "./node-failure-alert.js";
@@ -9303,6 +9304,29 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   const ackedSweepTimer = setInterval(timedJob("acked-sweep", ackedSweep), 60 * 1000);
   const emptyNodeGcTimer = setInterval(timedJob("empty-node-gc", sweepEmptyNodes), 24 * 60 * 60 * 1000);
 
+  // Orphaned external direct-upload `.index/<file_id>.json` (`status: "pending"`, >24h) GC.
+  // Runs async-chunked so scanning large `.index/` directories never stalls the event loop.
+  let pendingUploadGcRunning = false;
+  const sweepPendingUploads = () => {
+    if (pendingUploadGcRunning) return;
+    pendingUploadGcRunning = true;
+    void sweepStalePendingUploads()
+      .then((r) => {
+        if (r.deleted > 0) {
+          console.log(`[commhub pending-upload-gc] removed ${r.deleted} orphaned pending index file(s) older than ${r.ageHours}h (scanned=${r.scanned})`);
+        }
+      })
+      .catch((e: any) => {
+        console.log(`[commhub pending-upload-gc] sweep failed: ${e?.message ?? e}`);
+      })
+      .finally(() => {
+        pendingUploadGcRunning = false;
+      });
+  };
+  const pendingUploadGcBootTimer = setTimeout(sweepPendingUploads, 60 * 1000);
+  (pendingUploadGcBootTimer as any)?.unref?.();
+  const pendingUploadGcTimer = setInterval(timedJob("pending-upload-gc", sweepPendingUploads), 60 * 60 * 1000);
+
   // #2614 —— 事件循环停顿监测。放这里是因为 startHub() 才是“真的在跑一个 Hub”
   // 的入口（测试用 bootServer() 不会背这个 timer）。停顿日志与
   // `[commhub retention]` / `[commhub slow-sql]` 共用前缀族，便于一次 grep 出
@@ -9444,6 +9468,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   // server would still hang on live intervals it cannot reach.
   (retentionSweeperTimer as any)?.unref?.();
   (emptyNodeGcTimer as any)?.unref?.();
+  (pendingUploadGcTimer as any)?.unref?.();
   (eventLoopLagTimer as any)?.unref?.();
   (aliasBaselineTimer as any)?.unref?.();
   (staleSweeperTimer as any)?.unref?.();
@@ -9457,6 +9482,9 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   function shutdown() {
     console.log("[commhub] shutting down...");
     clearInterval(retentionSweeperTimer);
+    clearInterval(emptyNodeGcTimer);
+    clearTimeout(pendingUploadGcBootTimer);
+    clearInterval(pendingUploadGcTimer);
     clearInterval(eventLoopLagTimer);
     clearInterval(aliasBaselineTimer);
     clearTimeout(deferredBackfillTimer);
