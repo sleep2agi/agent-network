@@ -7168,9 +7168,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         for (const alias of notifyAliases) {
           pushEvent(alias, { type: "secret_grants_sync", vault_key: key, version: upserted.version }, net);
         }
-        return { content: [{ type: "text" as const, text: JSON.stringify({
-          ok: true, key, version: upserted.version, fingerprint: upserted.fingerprint, notified_targets: notifyAliases.length,
-        }) }] };
+        // Keep exact { ok, key } write-receipt contract (pinned by provider-tools-shape).
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, key }) }] };
       } catch (e) {
         return probeFailReply(e);
       }

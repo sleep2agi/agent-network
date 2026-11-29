@@ -5080,8 +5080,18 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: true, network_id: networkId, reviewer, skills: db.all(sql, networkId) }));
       }
       if (hubCatalog === "secrets") {
-        // Keys, versions, 6-char fingerprints, timestamps, and grant counts only.
-        // The ciphertext columns are NEVER selected, so a secret value cannot leak.
+        // Default response stays strictly { key, updated_at } (pinned by hub-catalog-read-http).
+        // Pass ?include_grants=1 to opt into version, 6-char fingerprint, and grant sync counts.
+        // The ciphertext columns are NEVER selected in either mode.
+        const includeGrants = url.searchParams.get("include_grants") === "1";
+        if (!includeGrants) {
+          const rows = db.all<{ key: string; updated_at: number | string | null }>(
+            "SELECT key, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
+          return withCors(req, Response.json({
+            ok: true, network_id: networkId,
+            keys: rows.map(r => ({ key: r.key, updated_at: r.updated_at ?? null })),
+          }));
+        }
         const rows = db.all<{ key: string; version: number | null; fingerprint: string | null; updated_at: number | string | null }>(
           "SELECT key, version, fingerprint, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
         const counts = grantCountsByVaultKey(networkId);
