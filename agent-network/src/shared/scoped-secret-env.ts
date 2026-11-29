@@ -27,7 +27,30 @@ export interface VaultGrantLocalEntry {
   vault_key: string;
   version: number;
   fingerprint?: string | null;
+  delivery_mode?: 'disk_0600' | 'memory_only';
   value: string;
+}
+
+// ANet Hub Phase 3 — pure-RAM in-process store for `memory_only` high-sensitivity grants.
+// Values here NEVER touch disk (even if the host disk is snapshotted or leaked).
+const memoryVaultGrantsByDir = new Map<string, Record<string, VaultGrantLocalEntry>>();
+
+export function readMemoryVaultGrantsRecords(nodeDir: string): Record<string, VaultGrantLocalEntry> {
+  const rec = memoryVaultGrantsByDir.get(resolve(nodeDir));
+  return rec ? { ...rec } : {};
+}
+
+export function setMemoryVaultGrantsRecords(nodeDir: string, records: Record<string, VaultGrantLocalEntry>): void {
+  const key = resolve(nodeDir);
+  if (Object.keys(records).length === 0) memoryVaultGrantsByDir.delete(key);
+  else memoryVaultGrantsByDir.set(key, { ...records });
+}
+
+export function readMemoryVaultGrantsEnv(nodeDir: string): Record<string, string> {
+  const records = readMemoryVaultGrantsRecords(nodeDir);
+  const env: Record<string, string> = {};
+  for (const [k, rec] of Object.entries(records)) env[k] = rec.value;
+  return env;
 }
 
 /**
@@ -56,6 +79,7 @@ export function readVaultGrantsRecords(nodeDir: string): Record<string, VaultGra
       vault_key: raw.vault_key,
       version: raw.version,
       ...(typeof raw.fingerprint === 'string' ? { fingerprint: raw.fingerprint } : {}),
+      delivery_mode: 'disk_0600',
       value: raw.value,
     };
   }
@@ -63,9 +87,11 @@ export function readVaultGrantsRecords(nodeDir: string): Record<string, VaultGra
 }
 
 export function readVaultGrantsEnv(nodeDir: string): Record<string, string> {
-  const records = readVaultGrantsRecords(nodeDir);
+  const disk = readVaultGrantsRecords(nodeDir);
+  const mem = readMemoryVaultGrantsRecords(nodeDir);
   const env: Record<string, string> = {};
-  for (const [k, rec] of Object.entries(records)) env[k] = rec.value;
+  for (const [k, rec] of Object.entries(disk)) env[k] = rec.value;
+  for (const [k, rec] of Object.entries(mem)) env[k] = rec.value;
   return env;
 }
 

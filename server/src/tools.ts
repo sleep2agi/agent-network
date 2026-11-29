@@ -5200,12 +5200,23 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     "pull_daemon_provider_snapshots", "Provider/secret pull.", { accept_writes: z.boolean().optional(), accept_applications: z.boolean().optional(), accept_logins: z.boolean().optional(), accept_local_discovery: z.boolean().optional(), accept_collections: z.boolean().optional(), accept_secrets: z.boolean().optional(), accept_node_secrets: z.boolean().optional(), local_grants: z.unknown().optional() },
     async ({ accept_writes, accept_applications, accept_logins, accept_local_discovery, accept_collections, accept_secrets, accept_node_secrets, local_grants }) => {
       const caller = resolveCallerDaemonTokenBound();
-      if (Array.isArray(local_grants)) {
+      if (local_grants !== undefined) {
         if (!caller.ok) return providerReply({ ok: false, error: caller.error });
-        return providerReply(syncSecretGrantsForNode(
-          { ok: true, networkId: caller.networkId, nodeId: caller.daemonNodeId, alias: caller.daemonAlias },
-          local_grants,
-        ));
+        const state = Array.isArray(local_grants)
+          ? local_grants
+          : (local_grants && typeof local_grants === "object" && Array.isArray((local_grants as any).state))
+            ? (local_grants as any).state
+            : null;
+        const pubkey = (local_grants && typeof local_grants === "object" && !Array.isArray(local_grants) && typeof (local_grants as any).pubkey === "string")
+          ? (local_grants as any).pubkey
+          : undefined;
+        if (state !== null) {
+          return providerReply(syncSecretGrantsForNode(
+            { ok: true, networkId: caller.networkId, nodeId: caller.daemonNodeId, alias: caller.daemonAlias },
+            state,
+            ...(pubkey !== undefined ? [{ grantPubkey: pubkey }] : []),
+          ));
+        }
       }
       if (accept_node_secrets) return providerReply(pullNodeSecrets(caller));
       const result = pullProviderSnapshots(caller, accept_writes, accept_applications, accept_logins, accept_local_discovery, accept_collections);

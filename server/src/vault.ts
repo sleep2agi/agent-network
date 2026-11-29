@@ -143,10 +143,16 @@ export function vaultUpsert(networkId: string, key: string, plaintext: string): 
   return { version: Number(row?.version ?? 1), fingerprint: row?.fingerprint ?? fingerprint };
 }
 
+export type SecretDeliveryMode = "disk_0600" | "memory_only";
+
+export function isValidSecretDeliveryMode(v: unknown): v is SecretDeliveryMode {
+  return v === "disk_0600" || v === "memory_only";
+}
+
 /** Metadata-only lookup for a vault key (NEVER selects ciphertext/iv/tag and never touches master key). */
-export function vaultGetMeta(networkId: string, key: string): { key: string; version: number; fingerprint: string | null; updated_at: number | null } | null {
-  const row = db.get<{ key: string; version: number | null; fingerprint: string | null; updated_at: number | null }>(
-    "SELECT key, version, fingerprint, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+export function vaultGetMeta(networkId: string, key: string): { key: string; version: number; fingerprint: string | null; delivery_mode: SecretDeliveryMode; updated_at: number | null } | null {
+  const row = db.get<{ key: string; version: number | null; fingerprint: string | null; delivery_mode: string | null; updated_at: number | null }>(
+    "SELECT key, version, fingerprint, delivery_mode, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
     networkId, key,
   );
   if (!row) return null;
@@ -154,8 +160,21 @@ export function vaultGetMeta(networkId: string, key: string): { key: string; ver
     key: row.key,
     version: Number(row.version ?? 1),
     fingerprint: row.fingerprint ?? null,
+    delivery_mode: row.delivery_mode === "memory_only" ? "memory_only" : "disk_0600",
     updated_at: row.updated_at !== null && row.updated_at !== undefined ? Number(row.updated_at) : null,
   };
+}
+
+/** Update delivery_mode policy on a vault key and bump version so nodes immediately re-sync (evicting disk cache when upgraded to memory_only). */
+export function vaultSetDeliveryMode(networkId: string, key: string, deliveryMode: SecretDeliveryMode): { version: number; delivery_mode: SecretDeliveryMode } | null {
+  const existing = vaultGetMeta(networkId, key);
+  if (!existing) return null;
+  const nextVersion = existing.version + 1;
+  db.run(
+    "UPDATE network_secrets SET delivery_mode = ?1, version = ?2, updated_at = ?3 WHERE network_id = ?4 AND key = ?5",
+    [deliveryMode, nextVersion, Date.now(), networkId, key],
+  );
+  return { version: nextVersion, delivery_mode: deliveryMode };
 }
 
 /** Returns the decrypted plaintext, or null if no row.
