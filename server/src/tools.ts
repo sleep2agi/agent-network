@@ -5678,11 +5678,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       name: z.string().min(1).max(256),
       copy_session: z.boolean().optional(),
       copy_secrets: z.boolean().optional(),
+      copy_skills: z.boolean().optional(),
+      copy_rules: z.boolean().optional(),
       workdir_policy: z.enum(["new_empty", "share_source"]).optional(),
       daemon_node_id: z.string().min(1).max(200).optional(),
       network_id: z.string().max(200).optional(),
     },
-    async ({ source_node_id, name, copy_session, copy_secrets, workdir_policy, daemon_node_id, network_id: clientNetId }) => {
+    async ({ source_node_id, name, copy_session, copy_secrets, copy_skills, copy_rules, workdir_policy, daemon_node_id, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "write");
       const callerRole = enforceUserId && effectiveNetId
@@ -5797,6 +5799,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const departmentNotice = deptDecision.notice;
       const cloneDept = deptDecision.department;
 
+      const effectiveCopySkills = copy_skills !== false;
+      const effectiveCopyRules = copy_rules !== false;
       const cloneMeta = {
         source_node_id,
         source_alias: facts.alias,
@@ -5804,6 +5808,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         inherit_department: placeableInSrcDept,
         copy_session: decision.copySession,
         copy_secrets: decision.copySecrets,
+        copy_skills: effectiveCopySkills,
+        copy_rules: effectiveCopyRules,
         workdir_policy: decision.workdirPolicy,
         // 白名单原样复制，但源节点自己的 alias 必须换成新节点的（负责人 2026-11-19）。
         channels: rewriteCloneChannels(decision.channels, facts.alias, decision.name),
@@ -5842,6 +5848,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           runtime: decision.runtime,
           copy_session: decision.copySession,
           copy_secrets: decision.copySecrets,
+          copy_skills: effectiveCopySkills,
+          copy_rules: effectiveCopyRules,
           workdir_policy: decision.workdirPolicy,
           session_mode: decision.sessionContract.mode,
         },
@@ -5854,6 +5862,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           child_name: decision.name,
           copy_session: decision.copySession,
           ...(copy_secrets !== undefined ? { copy_secrets: decision.copySecrets } : {}),
+          ...(copy_skills !== undefined ? { copy_skills: effectiveCopySkills } : {}),
+          ...(copy_rules !== undefined ? { copy_rules: effectiveCopyRules } : {}),
           workdir_policy: decision.workdirPolicy,
           session_contract: decision.sessionContract,
           ...(cloneDept ? { department_id: cloneDept } : {}),

@@ -70,6 +70,9 @@ const RUNTIME_LABEL_ALIASES: Readonly<Record<string, string>> = {
   "opencode-sdk": "opencode-cli",
   opencode: "opencode-cli",
   "antigravity-sdk": "antigravity-acp",
+  antigravity: "antigravity-acp",
+  "antigravity-cli": "antigravity-acp",
+  agy: "antigravity-acp",
 };
 
 export interface CloneSourceFacts {
@@ -149,6 +152,13 @@ export function sessionContractForRuntime(runtime: string): SessionContract {
       mode: "id_aliased",
       runtime,
       detail: "OpenCode sessions live in the OpenCode server, not in the node directory. The daemon copies the session id so session/load addresses that same server session. That is not a private deep copy: both nodes share one server-side transcript. There is no local transcript to fork.",
+    };
+  }
+  if (runtime === "antigravity-acp") {
+    return {
+      mode: "unsupported",
+      runtime,
+      detail: "Antigravity (agy) has no independent session fork API. The cloned node starts a fresh session and receives a conversation handoff summary instead of reusing the source conversation id.",
     };
   }
   return {
