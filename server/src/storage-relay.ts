@@ -37,7 +37,8 @@ export const STORAGE_PROVIDERS = ["modelscope", "oss", "s3"] as const;
 export const DEFAULT_MODELSCOPE_ENDPOINT = "https://www.modelscope.cn";
 export const DEFAULT_MODELSCOPE_REVISION = "master";
 export const DEFAULT_STORAGE_PREFIX = "anet-files";
-export const PRESIGN_TTL_SECONDS = 900; // 15 minutes
+export const PRESIGN_TTL_SECONDS = 900; // 15 minutes (PUT uploads)
+export const PRESIGN_DOWNLOAD_TTL_SECONDS = 300; // 5 minutes (GET downloads — tighter Bearer URL window)
 
 export const STORAGE_WRITE_ERROR_CODES = [
   "invalid_provider",
@@ -1683,7 +1684,7 @@ function resolveS3OrOssTarget(
  */
 export function signObjectStoragePresignedUrl(params: {
   provider: "oss" | "s3";
-  method: "PUT" | "GET" | "HEAD";
+  method: "PUT" | "GET" | "HEAD" | "DELETE";
   bucket: string;
   region: string;
   endpoint?: string;
@@ -2684,11 +2685,40 @@ export async function completeStorageUpload(
   return lastFailure;
 }
 
+/** Build a hardened RFC 5987 `Content-Disposition: attachment` value for S3/OSS
+ *  `response-content-disposition` query overrides. Forces download (preventing
+ *  inline browser execution of HTML/SVG attachments) and preserves UTF-8 names
+ *  while stripping CR/LF, NUL, control bytes, and path separators. */
+export function buildAttachmentContentDisposition(filename?: string): string {
+  const raw = (filename ?? "")
+    .replace(/\0/g, "")
+    .replace(/[\r\n\x00-\x1f\x7f]/g, "")
+    .trim();
+  const base = raw.split(/[\\/]/).filter(Boolean).pop()?.trim() ?? "";
+  if (!base) return "attachment";
+
+  const ascii = base
+    .replace(/[^\x20-\x7e]/g, "_")
+    .replace(/["\\;]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim() || "download";
+  if (ascii === base) {
+    return `attachment; filename="${ascii}"`;
+  }
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeRfc3986(base)}`;
+}
+
+export type ResolveDownloadOptions = {
+  filename?: string;
+  ttlSeconds?: number;
+};
+
 /** Resolve authenticated/presigned direct download URL for an authorized download request (never unauthenticated public_base_url). */
 export function resolveStorageDownload(
   networkId: string | undefined,
   storage: RemoteStorageIndexMeta,
   routeOpts: StorageRouteOptions = {},
+  downloadOpts: ResolveDownloadOptions = {},
 ): ResolveDownloadResult {
   if (!networkId) {
     return { ok: false, status: 503, error: "storage_network_missing", message: "远程文件缺少网络归属" };
@@ -2705,6 +2735,11 @@ export function resolveStorageDownload(
     if (!loaded.ok) return loaded;
     return { ok: false, status: 503, error: "storage_not_configured", message: "当前网络存储配置已清除，无法读取远程文件" };
   }
+
+  const downloadTtl = Math.max(
+    60,
+    Math.min(downloadOpts.ttlSeconds ?? PRESIGN_DOWNLOAD_TTL_SECONDS, PRESIGN_TTL_SECONDS),
+  );
 
   if (storage.provider === "modelscope") {
     const token = cfg.secrets.token || "";
@@ -2729,7 +2764,7 @@ export function resolveStorageDownload(
         Authorization: `Bearer ${token}`,
         Cookie: `m_session_id=${token}`,
       },
-      expires_in: PRESIGN_TTL_SECONDS,
+      expires_in: downloadTtl,
     };
   }
 
@@ -2752,6 +2787,9 @@ export function resolveStorageDownload(
   const effectiveRoute: StorageEffectiveRoute | undefined = accelConfigured
     ? (preferRegional ? "regional" : "accelerate")
     : undefined;
+  const dispositionQuery: ReadonlyArray<readonly [string, string]> = [
+    ["response-content-disposition", buildAttachmentContentDisposition(downloadOpts.filename)],
+  ];
 
   const signedGetUrl = signObjectStoragePresignedUrl({
     provider: storage.provider,
@@ -2760,10 +2798,11 @@ export function resolveStorageDownload(
     region: storage.region || cfg.region,
     endpoint: primaryEndpoint,
     objectKey: storage.object_key,
+    extraQuery: dispositionQuery,
     accessKeyId: ak,
     accessKeySecret: sk,
     sessionToken: cfg.secrets.session_token,
-    expiresSeconds: PRESIGN_TTL_SECONDS,
+    expiresSeconds: downloadTtl,
   });
   const fallbackUrl = accelConfigured
     ? signObjectStoragePresignedUrl({
@@ -2773,10 +2812,11 @@ export function resolveStorageDownload(
         region: storage.region || cfg.region,
         endpoint: fallbackEndpoint,
         objectKey: storage.object_key,
+        extraQuery: dispositionQuery,
         accessKeyId: ak,
         accessKeySecret: sk,
         sessionToken: cfg.secrets.session_token,
-        expiresSeconds: PRESIGN_TTL_SECONDS,
+        expiresSeconds: downloadTtl,
       })
     : undefined;
   return {
@@ -2786,6 +2826,116 @@ export function resolveStorageDownload(
     ...(fallbackUrl ? { fallback_url: fallbackUrl } : {}),
     ...(effectiveRoute ? { route: effectiveRoute } : {}),
     headers: {},
-    expires_in: PRESIGN_TTL_SECONDS,
+    expires_in: downloadTtl,
   };
+}
+
+export type DeleteExternalObjectResult = {
+  ok: boolean;
+  deleted: boolean;
+  skipped?: boolean;
+  nonRetryable?: boolean;
+  status?: number;
+  error?: string;
+};
+
+/** Best-effort signed DELETE for orphaned `pending` S3/OSS objects (>24h).
+ *  Strictly matches bucket/endpoint via `runtimeMatchesStorageMeta` and enforces
+ *  the full `#3919` SSRF pipeline (`safeStorageFetch`). Treats 200/204/404 as clean
+ *  success, marks 401/403 as non-retryable permission failure so local index GC
+ *  never wedges, and leaves transient 5xx/network errors retryable. */
+export async function deleteExternalStorageObject(
+  networkId: string | undefined,
+  storage: RemoteStorageIndexMeta,
+  fetchFn: typeof fetch = fetch,
+  ssrfOpts: SafeStorageUrlOptions = {},
+): Promise<DeleteExternalObjectResult> {
+  if (storage.provider !== "s3" && storage.provider !== "oss") {
+    return { ok: true, deleted: false, skipped: true };
+  }
+  if (!networkId || !storage.object_key) {
+    return { ok: true, deleted: false, skipped: true, error: "storage_metadata_incomplete" };
+  }
+
+  const loaded = readActiveNetworkStorageConfig(networkId, { requireEnabled: false });
+  const hubDefault = readHubManagedStorageConfig();
+  let cfg: ActiveStorageRuntimeConfig | null = loaded.ok ? loaded.config : null;
+  if ((!cfg || !runtimeMatchesStorageMeta(cfg, storage)) && hubDefault && runtimeMatchesStorageMeta(hubDefault.config, storage)) {
+    cfg = { ...hubDefault.config, network_id: networkId };
+  }
+  if (!cfg || !runtimeMatchesStorageMeta(cfg, storage)) {
+    return { ok: true, deleted: false, skipped: true, error: "storage_not_configured" };
+  }
+
+  const ak = cfg.secrets.access_key_id || "";
+  const sk = cfg.secrets.access_key_secret || "";
+  if (!ak || !sk) {
+    return { ok: true, deleted: false, skipped: true, error: "storage_credential_missing" };
+  }
+
+  const effectiveEp = storage.endpoint || cfg.endpoint;
+  if (effectiveEp) {
+    const epCheck = validateStorageUrl(effectiveEp, "invalid_endpoint", ssrfOpts);
+    if (!epCheck.ok) {
+      return { ok: false, deleted: false, nonRetryable: true, error: "storage_ssrf_blocked" };
+    }
+  }
+  const deleteEndpoints = isObjectStorageAccelerateEndpoint(storage.provider, effectiveEp)
+    ? [effectiveEp, ""]
+    : [effectiveEp];
+  const fetchOpts: SafeStorageFetchOptions = { ...ssrfOpts, fetchFn };
+
+  let lastFailure: DeleteExternalObjectResult = {
+    ok: false,
+    deleted: false,
+    nonRetryable: false,
+    error: "storage_delete_failed",
+  };
+
+  for (let i = 0; i < deleteEndpoints.length; i++) {
+    const deleteUrl = signObjectStoragePresignedUrl({
+      provider: storage.provider,
+      method: "DELETE",
+      bucket: storage.bucket || cfg.bucket,
+      region: storage.region || cfg.region,
+      endpoint: deleteEndpoints[i],
+      objectKey: storage.object_key,
+      accessKeyId: ak,
+      accessKeySecret: sk,
+      sessionToken: cfg.secrets.session_token,
+      expiresSeconds: 120,
+    });
+
+    try {
+      const res = await safeStorageFetch(deleteUrl, { method: "DELETE", signal: AbortSignal.timeout(15_000) }, fetchOpts);
+      if (res.status === 200 || res.status === 204 || res.status === 404) {
+        return { ok: true, deleted: res.status !== 404, status: res.status };
+      }
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, deleted: false, nonRetryable: true, status: res.status, error: "storage_delete_forbidden" };
+      }
+      lastFailure = {
+        ok: false,
+        deleted: false,
+        nonRetryable: false,
+        status: res.status,
+        error: `storage_delete_http_${res.status}`,
+      };
+      if (i + 1 < deleteEndpoints.length) continue;
+      return lastFailure;
+    } catch (e: any) {
+      if (e instanceof StorageSsrfError) {
+        return { ok: false, deleted: false, nonRetryable: true, error: e.code };
+      }
+      lastFailure = {
+        ok: false,
+        deleted: false,
+        nonRetryable: false,
+        error: e?.message ? String(e.message) : "storage_delete_error",
+      };
+      if (i + 1 < deleteEndpoints.length) continue;
+      return lastFailure;
+    }
+  }
+  return lastFailure;
 }

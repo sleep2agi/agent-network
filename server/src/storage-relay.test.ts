@@ -228,7 +228,14 @@ beforeAll(async () => {
         if (req.method === "GET") {
           const existing = s3Objects.get(url.pathname);
           if (!existing) return new Response("not found", { status: 404 });
-          return new Response(existing, { status: 200, headers: { "Content-Length": String(existing.byteLength) } });
+          const hdrs: Record<string, string> = { "Content-Length": String(existing.byteLength) };
+          const rcd = url.searchParams.get("response-content-disposition");
+          if (rcd) hdrs["Content-Disposition"] = rcd;
+          return new Response(existing, { status: 200, headers: hdrs });
+        }
+        if (req.method === "DELETE") {
+          const existed = s3Objects.delete(url.pathname);
+          return new Response(null, { status: existed ? 204 : 404 });
         }
       }
 
@@ -2354,6 +2361,164 @@ describe("Storage Relay SSRF Hardening (#5719)", () => {
         if (savedEnv[k] === undefined) delete process.env[k];
         else process.env[k] = savedEnv[k];
       }
+      await fetch(`${hubBase}/api/storage/config?network_id=${ownerNetworkId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+    }
+  });
+
+  test("GET presign forces response-content-disposition=attachment (RFC 5987) with 300s TTL, and deleteExternalStorageObject removes remote S3 orphans", async () => {
+    const {
+      PRESIGN_DOWNLOAD_TTL_SECONDS,
+      buildAttachmentContentDisposition,
+      deleteExternalStorageObject,
+    } = await import("./storage-relay.js");
+
+    // 1. Unit checks on buildAttachmentContentDisposition (CR/LF/quote/path-sep defense + RFC 5987 UTF-8)
+    expect(buildAttachmentContentDisposition("")).toBe("attachment");
+    expect(buildAttachmentContentDisposition("report.pdf")).toBe('attachment; filename="report.pdf"');
+    expect(buildAttachmentContentDisposition("../../evil\r\nX-Injected: 1/中文汇报.pptx")).toContain('filename*=UTF-8\'\'');
+    expect(buildAttachmentContentDisposition("../../evil\r\nX-Injected: 1/中文汇报.pptx")).not.toMatch(/[\r\n]/);
+    expect(buildAttachmentContentDisposition("../../evil\r\nX-Injected: 1/中文汇报.pptx")).not.toContain("..");
+
+    // 2. Configure S3 mock on ownerNetworkId and verify GET presign carries response-content-disposition + 300s TTL
+    const cfgRes = await fetch(`${hubBase}/api/storage/config`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        network_id: ownerNetworkId,
+        provider: "s3",
+        bucket: "anet-p1-sec-test",
+        region: "us-west-2",
+        endpoint: mockProviderBase,
+        access_key_id: "AKIAUNITTESTEXAMPLE",
+        access_key_secret: "UnitTestSecretKey123456",
+        max_file_bytes: 50 * 1024 * 1024,
+      }),
+    });
+    expect(cfgRes.status).toBe(200);
+
+    try {
+      const htmlPayload = Buffer.from("<html><script>alert(1)</script></html>");
+      const sha = createHash("sha256").update(htmlPayload).digest("hex");
+      const pre: any = await fetch(`${hubBase}/api/uploads/presign`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          network_id: ownerNetworkId,
+          name: "测试页.html",
+          mime: "text/html",
+          size: htmlPayload.length,
+          sha256: sha,
+        }),
+      }).then((r) => r.json());
+      expect(pre.ok).toBe(true);
+      expect(pre.mode).toBe("direct");
+
+      const putRes = await fetch(pre.upload.url, { method: "PUT", body: htmlPayload });
+      expect(putRes.status).toBe(200);
+      const compRes = await fetch(`${hubBase}/api/uploads/complete`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ file_id: pre.file_id }),
+      });
+      expect(compRes.status).toBe(200);
+
+      // /api/files/:id/direct returns tightened 300s TTL and signed response-content-disposition=attachment
+      const direct: any = await fetch(`${hubBase}/api/files/${pre.file_id}/direct`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      }).then((r) => r.json());
+      expect(direct.ok).toBe(true);
+      expect(direct.expires_in).toBe(PRESIGN_DOWNLOAD_TTL_SECONDS);
+      expect(direct.expires_in).toBe(300);
+      const parsedDirect = new URL(direct.url);
+      expect(parsedDirect.searchParams.get("X-Amz-Expires")).toBe("300");
+      expect(parsedDirect.searchParams.get("response-content-disposition")).toContain("attachment;");
+      expect(parsedDirect.searchParams.get("response-content-disposition")).toContain("filename*=UTF-8''");
+
+      // /api/files/:id 302 redirect Location also enforces attachment disposition
+      const redir = await fetch(`${hubBase}/api/files/${pre.file_id}`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+        redirect: "manual",
+      });
+      expect(redir.status).toBe(302);
+      const locUrl = new URL(redir.headers.get("Location")!);
+      expect(locUrl.searchParams.get("response-content-disposition")).toContain("attachment;");
+      expect(locUrl.searchParams.get("X-Amz-Expires")).toBe("300");
+
+      // 3. Remote orphan DELETE: presign an abandoned upload, PUT bytes, never complete, then deleteExternalStorageObject
+      const orphanBytes = Buffer.from("abandoned-s3-orphan-payload");
+      const orphanSha = createHash("sha256").update(orphanBytes).digest("hex");
+      const orphanPre: any = await fetch(`${hubBase}/api/uploads/presign`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          network_id: ownerNetworkId,
+          name: "orphan.bin",
+          mime: "application/octet-stream",
+          size: orphanBytes.length,
+          sha256: orphanSha,
+        }),
+      }).then((r) => r.json());
+      expect(orphanPre.ok).toBe(true);
+      expect((await fetch(orphanPre.upload.url, { method: "PUT", body: orphanBytes })).status).toBe(200);
+      const orphanPath = new URL(orphanPre.upload.url).pathname;
+      const objectKey = orphanPath.replace(/^\/anet-p1-sec-test\//, "");
+      expect(s3Objects.has(orphanPath)).toBe(true);
+
+      const del1 = await deleteExternalStorageObject(
+        ownerNetworkId,
+        {
+          provider: "s3",
+          bucket: "anet-p1-sec-test",
+          region: "us-west-2",
+          endpoint: mockProviderBase,
+          object_key: objectKey,
+          sha256: orphanSha,
+        },
+        fetch,
+        { allowLoopback: true },
+      );
+      expect(del1.ok).toBe(true);
+      expect(del1.deleted).toBe(true);
+      expect(s3Objects.has(orphanPath)).toBe(false);
+
+      // Second delete on already-absent object returns ok:true, deleted:false (404 idempotent)
+      const del2 = await deleteExternalStorageObject(
+        ownerNetworkId,
+        {
+          provider: "s3",
+          bucket: "anet-p1-sec-test",
+          region: "us-west-2",
+          endpoint: mockProviderBase,
+          object_key: objectKey,
+          sha256: orphanSha,
+        },
+        fetch,
+        { allowLoopback: true },
+      );
+      expect(del2.ok).toBe(true);
+      expect(del2.deleted).toBe(false);
+      expect(del2.status).toBe(404);
+
+      // Mismatched bucket is safely skipped (never deletes from wrong bucket)
+      const delMismatch = await deleteExternalStorageObject(
+        ownerNetworkId,
+        {
+          provider: "s3",
+          bucket: "some-other-bucket",
+          region: "us-west-2",
+          endpoint: mockProviderBase,
+          object_key: objectKey,
+          sha256: orphanSha,
+        },
+        fetch,
+        { allowLoopback: true },
+      );
+      expect(delMismatch.ok).toBe(true);
+      expect(delMismatch.skipped).toBe(true);
+    } finally {
       await fetch(`${hubBase}/api/storage/config?network_id=${ownerNetworkId}`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${ownerToken}` },
