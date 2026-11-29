@@ -166,6 +166,34 @@ test("variant-capable model update persists private ack policy across lost capab
   expect((await rpc("ack_config_update", { update_id: queued.update_id, status: "rejected", error: "test_complete" })).ok).toBe(true);
 });
 
+test("#4823 applied variant ack shows on GET config before the next heartbeat", async () => {
+  const nodeId = `node_bc_${STAMP}`;
+  expect((await report({ config_snapshot: { model: "fixture/model", modelVariant: "max", opencode_variant_config_capable: true, flags: { opencodeGeneration: "v2" } } })).ok).toBe(true);
+  const readCfg = async () => (await (await fetch(`${BASE}/api/nodes/${nodeId}/config?network_id=${NET}`, { headers: auth(utok) })).json()) as any;
+  const setVariant = async (modelVariant: string | null, ack: "applied" | "rejected") => {
+    const before = await readCfg();
+    const queued = await rpc("update_node_config", { node_id: nodeId, base_revision: before.config_revision, patch: { modelVariant } }, utok);
+    expect(queued.ok).toBe(true);
+    const pulled = await rpc("get_config_update", {});
+    expect(pulled.update.update_id).toBe(queued.update_id);
+    expect((await rpc("ack_config_update", { update_id: queued.update_id, status: ack, ...(ack === "rejected" ? { error: "variant_catalog" } : {}) })).ok).toBe(true);
+    return readCfg();
+  };
+  expect((await readCfg()).modelVariant).toBe("max");
+  // No heartbeat between ack and read: the hub must already show the new value.
+  expect(await setVariant("high", "applied")).toMatchObject({ modelVariant: "high", last_update: { status: "applied" } });
+  // A rejected ack never touches the shown value.
+  expect(await setVariant("low", "rejected")).toMatchObject({ modelVariant: "high", last_update: { status: "rejected" } });
+  // Clearing ("default" or null) shows null.
+  expect((await setVariant("default", "applied")).modelVariant).toBeNull();
+  // Other snapshot fields survive.
+  const snap = JSON.parse(db.get<{ config_snapshot: string }>("SELECT config_snapshot FROM nodes WHERE node_id = ?1", nodeId)!.config_snapshot);
+  expect(snap).toMatchObject({ model: "fixture/model", opencode_variant_config_capable: true, flags: { opencodeGeneration: "v2" } });
+  // The next heartbeat is still the source of truth.
+  expect((await report({ config_snapshot: { model: "fixture/model", modelVariant: "max", opencode_variant_config_capable: true } })).ok).toBe(true);
+  expect((await readCfg()).modelVariant).toBe("max");
+});
+
 // Needs the TEST-ONLY OpenCode build at /tool/opencode (only in the V2 test image).
 test.skipIf(!existsSync("/tool/opencode"))("TEST-ONLY real Hub HTTP and owned runtime variant via explicit node dispatch", async () => {
   const { openVettedOpenCodeCopresence } = await import("../../agent-node/src/runtime/opencode-copresence/runtime.js");
