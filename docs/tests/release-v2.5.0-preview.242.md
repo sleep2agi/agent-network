@@ -13,8 +13,13 @@
 npm install -g @sleep2agi/agent-node@2.5.0-preview.242 @sleep2agi/agent-network@2.3.0-preview.278
 ```
 
-## Verify
+## Upgrade
+
+已装旧版的机器：
 
 ```bash
+npm install -g @sleep2agi/agent-node@2.5.0-preview.242
 anet pair   # 应显示 agent-network 2.3.0-preview.278 / agent-node 2.5.0-preview.242
 ```
+
+不需要重启 Hub；节点进程重启后生效。旧版（≤ .241）无需特殊步骤，回复附件逻辑向后兼容。
