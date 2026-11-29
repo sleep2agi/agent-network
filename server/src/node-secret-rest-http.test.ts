@@ -187,4 +187,49 @@ describe("GET /api/nodes/:id/secrets/:request_id", () => {
     const r = await get(`/api/nodes/${CAPABLE}/secrets/nsk_does_not_exist?network_id=${net}`, ownerToken);
     expect(r.status).toBe(404);
   });
+
+  test("ANet Hub Phase 1: POST /api/nodes/:id/secrets supports from_vault + vault_key alias mapping without echoing values", async () => {
+    const { vaultUpsert, vaultDelete, _resetVaultKeyForTest } = await import("./vault.js");
+    const { pullNodeSecrets, ackNodeSecrets } = await import("./scoped-secrets.js");
+    process.env.ANET_HUB_SECRET_VAULT_KEY = "66".repeat(32);
+    _resetVaultKeyForTest();
+    const secretVal = "rest-vault-secret-never-echo-xyz";
+    vaultUpsert(net, "PROD_REST_PAT", secretVal);
+    try {
+      // Missing key -> 404 vault_key_missing
+      const missing = await post(`/api/nodes/${CAPABLE}/secrets?network_id=${net}`, ownerToken, {
+        action: "put", key: "NO_SUCH_KEY", from_vault: true, revision: 0,
+      });
+      expect(missing.status).toBe(404);
+      expect(missing.body.error).toBe("vault_key_missing");
+
+      // Valid from_vault + alias mapping (PROD_REST_PAT -> GITHUB_TOKEN)
+      const created = await post(`/api/nodes/${CAPABLE}/secrets?network_id=${net}`, ownerToken, {
+        action: "put", key: "GITHUB_TOKEN", from_vault: true, vault_key: "PROD_REST_PAT", revision: 0,
+      });
+      expect(created.status).toBe(200);
+      expect(JSON.stringify(created.body)).not.toContain(secretVal);
+      const rid = created.body.request_id as string;
+
+      const pulled = pullNodeSecrets({ ok: true, networkId: net, daemonNodeId: CAPABLE, daemonAlias: CAPABLE }) as any;
+      const req = pulled.requests.find((x: any) => x.request_id === rid);
+      expect(req?.key).toBe("GITHUB_TOKEN");
+      expect(req?.value).toBe(secretVal);
+
+      const acked = ackNodeSecrets(
+        { ok: true, networkId: net, daemonNodeId: CAPABLE, daemonAlias: CAPABLE },
+        rid,
+        { network_id: net, daemon_node_id: null, node_id: CAPABLE, revision: 1, activation: "hot_applied", keys: [{ key: "GITHUB_TOKEN", source: "node" }] },
+      );
+      expect(acked.ok).toBe(true);
+
+      const done = await get(`/api/nodes/${CAPABLE}/secrets/${rid}?network_id=${net}`, ownerToken);
+      expect(done.status).toBe(200);
+      expect(done.body.status).toBe("succeeded");
+      expect(done.body.snapshot.activation).toBe("hot_applied");
+      expect(JSON.stringify(done.body)).not.toContain(secretVal);
+    } finally {
+      vaultDelete(net, "PROD_REST_PAT");
+    }
+  });
 });
