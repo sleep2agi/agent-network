@@ -6777,12 +6777,12 @@ function think(
       }
       if (RUNTIME === "opencode") {
         // #1879 ③ —— 把 taskId 带进去，排队项才有归属。
-        const opencodeTask = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-        return await processWithOpencode(opencodeTask, from, images, evidence, taskId);
+        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+        return await processWithOpencode(task, from, images, evidence, taskId);
       }
       if (RUNTIME === "codex-app-server") {
-        const codexTask = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-        return await processWithCodexAppServer(codexTask, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
+        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+        return await processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
       }
       return await processWithClaude(task, from, images, evidence);
     } finally {
@@ -6799,8 +6799,8 @@ function think(
   if (RUNTIME === "codex-app-server") {
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
-    const codexTask = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-    return processWithCodexAppServer(codexTask, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn)
+    task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn)
       .finally(() => {
         if (stopTurn) activeStopTurns.delete(stopTurn);
         decrementInFlight();
