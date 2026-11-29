@@ -4867,12 +4867,11 @@ async function processWithOpencode(
   taskId?: string | null,
 ): Promise<string> {
   debug(`[${OPENCODE_PROCESS_BUNDLE_MARKER}] dispatch`);
-  const promptTask = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
   if (opencodeMode === "copresence") {
     const runtime = await ensureOpencodeCopresenceRuntime();
     // #1879 ③ —— 归属：这条排队项是谁的（task id + 提交者）。
     const queueOwner = { taskId: taskId ?? null, sender: _from || null };
-    const outcome = await runtime.submit(promptTask, currentOpencodeTimeout().valueMs, _from, {
+    const outcome = await runtime.submit(task, currentOpencodeTimeout().valueMs, _from, {
       onSubmitted: evidence?.submitted,
       onConsumed: evidence?.consumed,
       onCapacityRetry: reportCapacityRetry,
@@ -4989,7 +4988,7 @@ async function processWithOpencode(
   // readable safe-preset explanation.
   const { withOpenCodeFreeTierHint } = await import("./runtime/opencode-provider-error");
   const outcome = await opencodeThink(opencodeRuntimeSession, {
-    prompt: promptTask,
+    prompt: task,
     cwd: process.cwd(),
     workDir: NODE_DIR,
     sessionId: opencodeRuntimeSession.sessionId,
@@ -5277,10 +5276,9 @@ async function processWithCodexAppServer(
 
   let lastActivityHeartbeatAt = Date.now();
   let followUpOwnerTurnId: string | undefined;
-  const promptTask = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
   const outcome = await codexAppServerThink(session, {
     taskId: taskId || `local-${Date.now()}`,
-    text: promptTask,
+    text: task,
     from: _from,
     steerIfExternalTurn,
     // This flag comes from isInteractiveDashboardTask at inbox admission.
@@ -6779,10 +6777,12 @@ function think(
       }
       if (RUNTIME === "opencode") {
         // #1879 ③ —— 把 taskId 带进去，排队项才有归属。
-        return await processWithOpencode(task, from, images, evidence, taskId);
+        const opencodeTask = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+        return await processWithOpencode(opencodeTask, from, images, evidence, taskId);
       }
       if (RUNTIME === "codex-app-server") {
-        return await processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
+        const codexTask = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+        return await processWithCodexAppServer(codexTask, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
       }
       return await processWithClaude(task, from, images, evidence);
     } finally {
@@ -6799,7 +6799,8 @@ function think(
   if (RUNTIME === "codex-app-server") {
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
-    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn)
+    const codexTask = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+    return processWithCodexAppServer(codexTask, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn)
       .finally(() => {
         if (stopTurn) activeStopTurns.delete(stopTurn);
         decrementInFlight();
