@@ -1065,10 +1065,52 @@ db.exec(`
     ciphertext   BLOB NOT NULL,
     iv           BLOB NOT NULL,
     tag          BLOB NOT NULL,
-    created_at   INTEGER NOT NULL,
-    updated_at   INTEGER NOT NULL,
+    version      INTEGER NOT NULL DEFAULT 1,
+    fingerprint  TEXT,
+    created_at   BIGINT NOT NULL,
+    updated_at   BIGINT NOT NULL,
     PRIMARY KEY (network_id, key)
   );
+`);
+try { db.exec("ALTER TABLE network_secrets ADD COLUMN version INTEGER NOT NULL DEFAULT 1"); } catch {}
+try { db.exec("ALTER TABLE network_secrets ADD COLUMN fingerprint TEXT"); } catch {}
+// ANet Hub Phase 2 — declarative persistent secret grants & value-free audit logs.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS secret_grants (
+    grant_id        TEXT PRIMARY KEY,
+    network_id      TEXT NOT NULL,
+    vault_key       TEXT NOT NULL,
+    target_type     TEXT NOT NULL CHECK (target_type IN ('node', 'daemon')),
+    target_id       TEXT NOT NULL,
+    target_env_name TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired')),
+    synced_version  INTEGER NOT NULL DEFAULT 0,
+    last_activation TEXT,
+    last_error      TEXT,
+    granted_by      TEXT NOT NULL,
+    expires_at      BIGINT,
+    created_at      BIGINT NOT NULL,
+    updated_at      BIGINT NOT NULL,
+    last_synced_at  BIGINT,
+    UNIQUE(network_id, target_type, target_id, target_env_name)
+  );
+  CREATE INDEX IF NOT EXISTS idx_secret_grants_net_key ON secret_grants(network_id, vault_key);
+  CREATE INDEX IF NOT EXISTS idx_secret_grants_target ON secret_grants(network_id, target_type, target_id);
+  CREATE TABLE IF NOT EXISTS secret_audit_logs (
+    audit_id        TEXT PRIMARY KEY,
+    network_id      TEXT NOT NULL,
+    actor_id        TEXT,
+    actor_kind      TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    vault_key       TEXT NOT NULL,
+    target_type     TEXT,
+    target_id       TEXT,
+    target_env_name TEXT,
+    version         INTEGER,
+    detail          TEXT,
+    created_at      BIGINT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_secret_audit_net_created ON secret_audit_logs(network_id, created_at DESC);
 `);
 // probe_results — connectivity matrix history. v3 R3 lock: error_label
 // is HUB-DERIVED ONLY from (status, raw_status_code) — daemon CANNOT

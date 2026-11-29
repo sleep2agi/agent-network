@@ -2355,7 +2355,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...turnControlCapabilities(),
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
-      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? { node_secrets_capable: true } : {}),
+      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? { node_secrets_capable: true, secret_grants_capable: true } : {}),
       ...(secretsHotCapable() ? { secrets_hot_capable: true } : {}),
       ...(variantReadback && variantSession?.isRunning ? { opencode_variant_config_capable: true } : {}),
       // Agent (Build) hot switch: advertised only when this process actually has
@@ -8809,6 +8809,10 @@ async function connectSSE() {
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
                   onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
                 })).catch(()=>warn('[node-secrets] module unavailable'));
+                import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
+                  callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                  onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
+                })).catch(()=>warn('[vault-grants] module unavailable'));
               }
               if (fileConfig.role === "host_supervisor") {
                 import('./runtime/scoped-secrets.js').then(({ reconcileScopedSecrets }) => reconcileScopedSecrets({
@@ -9102,6 +9106,12 @@ async function connectSSE() {
                 callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
                 onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
               })).catch(()=>warn('[node-secrets] module unavailable'));
+            }
+            if (ev.type === 'secret_grants_sync' && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
+              import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
+                callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
+              })).catch(()=>warn('[vault-grants] module unavailable'));
             }
             if (ev.type === 'node_secrets_reload' && hotSecretsController) {
               const reloadAction = ev.action === 'delete' ? 'delete' : 'put';

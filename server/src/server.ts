@@ -53,6 +53,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
+import { createSecretGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -5079,14 +5080,24 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: true, network_id: networkId, reviewer, skills: db.all(sql, networkId) }));
       }
       if (hubCatalog === "secrets") {
-        // Keys and timestamps only. The ciphertext columns are not selected at
-        // all, so a future "just add the value for convenience" edit has to
-        // change this query on purpose instead of leaking by accident.
-        const rows = db.all<{ key: string; updated_at: number | string | null }>(
-          "SELECT key, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
+        // Keys, versions, 6-char fingerprints, timestamps, and grant counts only.
+        // The ciphertext columns are NEVER selected, so a secret value cannot leak.
+        const rows = db.all<{ key: string; version: number | null; fingerprint: string | null; updated_at: number | string | null }>(
+          "SELECT key, version, fingerprint, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
+        const counts = grantCountsByVaultKey(networkId);
         return withCors(req, Response.json({
           ok: true, network_id: networkId,
-          keys: rows.map(r => ({ key: r.key, updated_at: r.updated_at ?? null })),
+          keys: rows.map(r => {
+            const c = counts.get(r.key);
+            return {
+              key: r.key,
+              updated_at: r.updated_at ?? null,
+              version: Number(r.version ?? 1),
+              fingerprint: r.fingerprint ?? null,
+              active_grants_count: c?.active ?? 0,
+              synced_grants_count: c?.synced ?? 0,
+            };
+          }),
         }));
       }
       const providers = readHubProviders({ userId: restAuth.userId ?? null, isNode: false, networkId });
@@ -5350,6 +5361,70 @@ return Bun.serve({
         ok: true, network_id: networkId, since: new Date(sinceMs).toISOString(),
         total: rows.reduce((n, r) => n + r.hits, 0), rows,
       }));
+    }
+
+    // ── ANet Hub Phase 2: declarative persistent secret grants & value-free audit logs ──
+    const secretGrantDelete = url.pathname.match(/^\/api\/secrets\/grants\/([^/]+)$/);
+    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || url.pathname === "/api/secrets/audit") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      const networkId = singleNetworkId(restScope);
+      if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      const human = { userId: restAuth.userId ?? null, isNode: false, networkId };
+
+      if (url.pathname === "/api/secrets/grants" && req.method === "GET") {
+        const res = listSecretGrants(human, {
+          vault_key: url.searchParams.get("key") || undefined,
+          target_id: url.searchParams.get("target_id") || undefined,
+          include_inactive: url.searchParams.get("include_inactive") === "1",
+        });
+        return withCors(req, Response.json(res, { status: res.ok ? 200 : res.error === "secret_admin_required" ? 403 : 400 }));
+      }
+      if (url.pathname === "/api/secrets/grants" && req.method === "POST") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        const res = createSecretGrants(human, body);
+        if (!res.ok) {
+          const status = res.error === "secret_admin_required" ? 403
+            : res.error === "vault_key_missing" || res.error === "target_node_not_found" ? 404
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", vault_key: body?.vault_key }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          grants: res.grants,
+          notified_count: res.notify_aliases.length,
+          legacy_targets: res.legacy_targets,
+        }));
+      }
+      if (secretGrantDelete && req.method === "DELETE") {
+        const grantId = decodeURIComponent(secretGrantDelete[1]);
+        const res = revokeSecretGrant(human, grantId);
+        if (!res.ok) {
+          const status = res.error === "secret_admin_required" ? 403 : res.error === "grant_not_found" ? 404 : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", grant_id: grantId, action: "revoke" }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          grant: res.grant,
+          notified_count: res.notify_aliases.length,
+        }));
+      }
+      if (url.pathname === "/api/secrets/audit" && req.method === "GET") {
+        const rawLimit = Number(url.searchParams.get("limit") ?? 50);
+        const res = listSecretAuditLogs(human, {
+          vault_key: url.searchParams.get("key") || undefined,
+          limit: Number.isFinite(rawLimit) ? rawLimit : 50,
+        });
+        return withCors(req, Response.json(res, { status: res.ok ? 200 : res.error === "secret_admin_required" ? 403 : 400 }));
+      }
     }
 
     // ── #1491 E1: the node-secret write lane over REST ──
@@ -5623,10 +5698,11 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
+        const grantsCap = new Set<string>();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
           try {
@@ -5637,11 +5713,12 @@ return Bun.serve({
                 const snap = JSON.parse(r.config_snapshot || "{}");
                 if (snap?.node_secrets_capable === true) nodeCap.add(r.node_id);
                 if (snap?.secrets_hot_capable === true) hotCap.add(r.node_id);
+                if (snap?.secret_grants_capable === true) grantsCap.add(r.node_id);
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -5701,6 +5778,7 @@ return Bun.serve({
           logs_capable: s.logs_capable === 1,
           ...(s.node_id && nodeSecretsCapable.has(s.node_id) ? { node_secrets_capable: true } : {}),
           ...(s.node_id && secretsHotCapable.has(s.node_id) ? { secrets_hot_capable: true } : {}),
+          ...(s.node_id && secretGrantsCapable.has(s.node_id) ? { secret_grants_capable: true } : {}),
           model: s.model ?? null,
           runtime: normalizeRuntime(s.agent),
           host: {
