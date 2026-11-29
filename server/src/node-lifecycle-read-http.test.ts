@@ -70,9 +70,26 @@ test("public errors redact free text for granted viewers on every projection", a
       "copresence_adopt_v2",
       // 负控：带后缀/路径/空白的形状仍必须清成 lifecycle_error（只精确放行这一串）。
       "copresence_adopt_v2: /private/fixture", "copresence_adopt_v2x", " copresence_adopt_v2",
+      // 参数化环境变量不可复现码：仅放行大写键名逗号列表（绝不含值或路径），让运维/用户看到具体缺哪个键。
+      "adopt_env_not_reproducible:HOME",
+      "adopt_env_not_reproducible:API_KEY,PATH",
+      "adopt_env_not_reproducible:ANET_LAUNCHED_BY_CLI_VERSION",
+      // 负控：空键、多余逗号、赋值/路径/小写/超长必须退化成 lifecycle_error。
+      "adopt_env_not_reproducible",
+      "adopt_env_not_reproducible:",
+      "adopt_env_not_reproducible:,HOME",
+      "adopt_env_not_reproducible:HOME,",
+      "adopt_env_not_reproducible:HOME,,PATH",
+      "adopt_env_not_reproducible:API_KEY=secret",
+      "adopt_env_not_reproducible:HOME /private/fixture",
+      "adopt_env_not_reproducible:lower",
+      "adopt_env_not_reproducible:" + "A".repeat(1000),
     ]) {
       const publicCodes = ["adopt_start_timeout", "adopted_node_delete_unsupported", "adopt_codex_readopt_required", "adopt_stop_receipt_changed", "opencode_tui_session_mismatch",
         "copresence_adopt_v2",
+        "adopt_env_not_reproducible:HOME",
+        "adopt_env_not_reproducible:API_KEY,PATH",
+        "adopt_env_not_reproducible:ANET_LAUNCHED_BY_CLI_VERSION",
         "adopt_codex_external_start_unproven", "adopt_codex_launch_failed", "adopt_codex_launch_timeout",
         "adopt_codex_port_unproven", "adopt_codex_start_superseded", "adopt_codex_binding_generation_unproven",
         "adopt_codex_start_evidence_missing", "adopt_codex_start_evidence_changed",
