@@ -7,7 +7,7 @@
 //   4. 严格排他锁 (.vault-grants.lock, 0600) + 原子写盘 (atomicWriteJson) + 单调版本防倒退；
 //   5. 向上游仅汇报 { grant_id, env_name, version, delivery_mode } 摘要与 activation 状态，绝不回传、不打日志任何密钥明文；
 //   6. 连接旧版 Hub 时（不支持 local_grants）静默降级无报错。
-import { closeSync, existsSync, openSync, unlinkSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteJson } from './config-apply.js';
 import {
@@ -71,9 +71,64 @@ export function listLocalVaultGrantState(
   return [...merged.values()].sort((a, b) => a.env_name.localeCompare(b.env_name));
 }
 
+const DEFAULT_LOCK_STALE_MS = 30_000;
+
+function isPidDead(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e: any) {
+    // EPERM means process exists but owned by another user; ESRCH means dead.
+    return e?.code === 'ESRCH';
+  }
+}
+
+function isLockStale(lockPath: string, staleMs: number): boolean {
+  try {
+    const raw = readFileSync(lockPath, 'utf8').trim();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { pid?: unknown; created_at?: unknown };
+        if (typeof parsed.pid === 'number' && isPidDead(parsed.pid)) return true;
+        if (typeof parsed.created_at === 'number' && Date.now() - parsed.created_at > staleMs) return true;
+        return false;
+      } catch {
+        // Malformed lock content (e.g. truncated crash write): fall back to mtime check.
+      }
+    }
+    const st = statSync(lockPath);
+    return Date.now() - st.mtimeMs > staleMs;
+  } catch (e: any) {
+    return e?.code === 'ENOENT';
+  }
+}
+
+function acquireVaultGrantsLock(lockPath: string, staleMs = DEFAULT_LOCK_STALE_MS): number {
+  const payload = JSON.stringify({ pid: process.pid, created_at: Date.now() });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeFileSync(fd, payload, 'utf8');
+      } catch { /* best-effort metadata inside lock file */ }
+      return fd;
+    } catch (e: any) {
+      if (e?.code !== 'EEXIST') throw e;
+      if (attempt === 0 && isLockStale(lockPath, staleMs)) {
+        try { unlinkSync(lockPath); } catch { /* raced with another cleaner */ }
+        continue;
+      }
+      throw Error('vault_grants_lock_busy');
+    }
+  }
+  throw Error('vault_grants_lock_busy');
+}
+
 export function operateVaultGrants(
   nodeDir: string,
   diff: { upserts?: VaultGrantUpsertWire[]; deletes?: VaultGrantDeleteWire[] },
+  opts: { lockStaleMs?: number } = {},
 ): VaultGrantApplySummary {
   const config = scopedSecretJson(join(nodeDir, 'config.json'));
   if (!config?.node_id || !config?.network_id) throw Error('invalid_node_identity');
@@ -85,7 +140,7 @@ export function operateVaultGrants(
   }
 
   const lock = join(nodeDir, '.vault-grants.lock');
-  const fd = openSync(lock, 'wx', 0o600);
+  const fd = acquireVaultGrantsLock(lock, opts.lockStaleMs ?? DEFAULT_LOCK_STALE_MS);
   try {
     const diskGrants: Record<string, VaultGrantLocalEntry> = { ...readVaultGrantsRecords(nodeDir) };
     const memGrants: Record<string, VaultGrantLocalEntry> = { ...readMemoryVaultGrantsRecords(nodeDir) };
@@ -200,6 +255,49 @@ type ReconcileDeps = {
 
 const running = new Map<string, { again: boolean; promise: Promise<void> }>();
 const legacyArraySyncScopes = new Set<string>();
+const pendingIdleAcks = new Map<string, {
+  applied: Array<{ grant_id: string; env_name: string; version: number }>;
+  deleted: Array<{ grant_id: string; env_name: string }>;
+}>();
+
+/**
+ * Called right after `hotSecretsController.flushPendingOnIdle()` succeeds so previously
+ * deferred (`hot_pending_idle`) upserts & deletions upgrade on the Hub to `hot_applied`.
+ */
+export async function flushPendingVaultGrantAcks(deps: {
+  callCommHub: (name: string, args: Record<string, unknown>) => Promise<any>;
+  networkId: string;
+  nodeId: string;
+  warn: (text: string) => void;
+}): Promise<boolean> {
+  const scopeKey = JSON.stringify([deps.networkId, deps.nodeId]);
+  const queued = pendingIdleAcks.get(scopeKey);
+  if (!queued || (queued.applied.length === 0 && queued.deleted.length === 0)) return false;
+  pendingIdleAcks.delete(scopeKey);
+  try {
+    await deps.callCommHub('ack_daemon_provider_snapshot', {
+      request_id: 'sgr_ack',
+      snapshot: {
+        applied: queued.applied.map(a => ({ ...a, activation: 'hot_applied' as const })),
+        deleted: queued.deleted.map(d => ({ ...d, activation: 'hot_applied' as const })),
+      },
+    });
+    return true;
+  } catch {
+    // Re-queue on transient failure without clobbering items added while awaiting.
+    const current = pendingIdleAcks.get(scopeKey);
+    if (current) {
+      pendingIdleAcks.set(scopeKey, {
+        applied: [...queued.applied, ...current.applied],
+        deleted: [...queued.deleted, ...current.deleted],
+      });
+    } else {
+      pendingIdleAcks.set(scopeKey, queued);
+    }
+    deps.warn('[vault-grants] deferred idle ack unconfirmed');
+    return false;
+  }
+}
 
 export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
   const scopeKey = JSON.stringify([deps.networkId, deps.nodeId]);
@@ -222,8 +320,10 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
 
       const keypair = deps.envelopeKeypair ?? getProcessEnvelopeKeypair();
       let syncRes: any;
+      let usedLegacyArrayFallback = false;
       try {
         if (legacyArraySyncScopes.has(scopeKey)) {
+          usedLegacyArrayFallback = true;
           syncRes = await deps.callCommHub('pull_daemon_provider_snapshots', {
             local_grants: localState,
           });
@@ -239,6 +339,7 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
             });
             if (fallback?.ok && (Array.isArray(fallback.upserts) || Array.isArray(fallback.deletes))) {
               legacyArraySyncScopes.add(scopeKey);
+              usedLegacyArrayFallback = true;
               syncRes = fallback;
             }
           }
@@ -252,7 +353,9 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
       const deletes: VaultGrantDeleteWire[] = Array.isArray(syncRes.deletes) ? syncRes.deletes : [];
       if (rawUpserts.length === 0 && deletes.length === 0) return;
 
-      // Unseal X25519-encrypted envelopes in RAM before applying.
+      // Unseal X25519 envelopes in RAM before applying.
+      // P2-9: When Phase 3 Hub advertised `sealed: true` (non-fallback path), refuse unsealed plaintext upserts.
+      const requireSealed = !usedLegacyArrayFallback && syncRes.sealed === true;
       const decryptFailed: Array<{ grant_id: string; env_name: string; error: string }> = [];
       const upserts: VaultGrantUpsertWire[] = [];
       for (const up of rawUpserts) {
@@ -268,6 +371,12 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
               error: 'envelope_decrypt_failed',
             });
           }
+        } else if (requireSealed) {
+          decryptFailed.push({
+            grant_id: String(up?.grant_id ?? ''),
+            env_name: String(up?.env_name ?? ''),
+            error: 'envelope_required',
+          });
         } else {
           upserts.push(up);
         }
@@ -276,13 +385,30 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
       let summary: VaultGrantApplySummary;
       try {
         summary = operateVaultGrants(deps.nodeDir, { upserts, deletes });
-      } catch {
-        deps.warn('[vault-grants] failed to persist synced grants');
+      } catch (e: any) {
+        const errCode = typeof e?.message === 'string' && e.message.trim() ? e.message.trim().slice(0, 80) : 'vault_grants_persist_failed';
+        deps.warn(`[vault-grants] failed to persist synced grants: ${errCode}`);
+        // P1-4: Actively report persistence / lock failure back to Hub instead of silently dropping!
+        const persistFailed = [
+          ...decryptFailed,
+          ...upserts.map(u => ({ grant_id: String(u.grant_id ?? ''), env_name: String(u.env_name ?? ''), error: errCode })),
+          ...deletes.map(d => ({ grant_id: String(d.grant_id ?? ''), env_name: String(d.env_name ?? ''), error: errCode })),
+        ].filter(x => x.grant_id);
+        if (persistFailed.length > 0) {
+          await deps.callCommHub('ack_daemon_provider_snapshot', {
+            request_id: 'sgr_ack',
+            snapshot: { applied: [], deleted: [], failed: persistFailed },
+          }).catch(() => deps.warn('[vault-grants] failed-ack unconfirmed'));
+        }
         return;
       }
       const allFailed = [...decryptFailed, ...summary.failed];
 
       const ackApplied: Array<{ grant_id: string; env_name: string; version: number; activation: SecretActivation }> = [];
+      const ackDeleted: Array<{ grant_id: string; env_name: string; activation: SecretActivation }> = [];
+      const idleQueue = pendingIdleAcks.get(scopeKey) ?? { applied: [], deleted: [] };
+      let idleQueued = false;
+
       for (const item of summary.applied) {
         let activation: SecretActivation = 'next_start';
         if (deps.onSecretChanged) {
@@ -290,26 +416,47 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
             const act = await deps.onSecretChanged({ action: 'put', key: item.env_name });
             if (isValidSecretActivation(act)) activation = act;
           } catch {
-            deps.warn('[vault-grants] hot activation unconfirmed; using next_start');
+            deps.warn('[vault-grants] hot activation failed; reporting failure');
+            allFailed.push({ grant_id: item.grant_id, env_name: item.env_name, error: 'hot_apply_failed' });
+            continue;
           }
+        }
+        if (activation === 'hot_pending_idle') {
+          idleQueue.applied = idleQueue.applied.filter(a => a.grant_id !== item.grant_id);
+          idleQueue.deleted = idleQueue.deleted.filter(d => d.grant_id !== item.grant_id);
+          idleQueue.applied.push({ grant_id: item.grant_id, env_name: item.env_name, version: item.version });
+          idleQueued = true;
         }
         ackApplied.push({ ...item, activation });
       }
       for (const item of summary.deleted) {
+        let activation: SecretActivation = 'next_start';
         if (deps.onSecretChanged) {
           try {
-            await deps.onSecretChanged({ action: 'delete', key: item.env_name });
+            const act = await deps.onSecretChanged({ action: 'delete', key: item.env_name });
+            if (isValidSecretActivation(act)) activation = act;
           } catch {
-            deps.warn('[vault-grants] hot delete unconfirmed');
+            // P1-2: Do NOT falsely ACK deletion when runtime process cleanup threw!
+            deps.warn('[vault-grants] hot delete failed; reporting failure');
+            allFailed.push({ grant_id: item.grant_id, env_name: item.env_name, error: 'hot_delete_failed' });
+            continue;
           }
         }
+        if (activation === 'hot_pending_idle') {
+          idleQueue.applied = idleQueue.applied.filter(a => a.grant_id !== item.grant_id);
+          idleQueue.deleted = idleQueue.deleted.filter(d => d.grant_id !== item.grant_id);
+          idleQueue.deleted.push({ grant_id: item.grant_id, env_name: item.env_name });
+          idleQueued = true;
+        }
+        ackDeleted.push({ ...item, activation });
       }
+      if (idleQueued) pendingIdleAcks.set(scopeKey, idleQueue);
 
       await deps.callCommHub('ack_daemon_provider_snapshot', {
         request_id: 'sgr_ack',
         snapshot: {
           applied: ackApplied,
-          deleted: summary.deleted,
+          deleted: ackDeleted,
           ...(allFailed.length > 0 ? { failed: allFailed } : {}),
         },
       }).catch(() => deps.warn('[vault-grants] ack unconfirmed'));

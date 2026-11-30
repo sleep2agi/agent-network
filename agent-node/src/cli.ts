@@ -7020,7 +7020,12 @@ async function processTask(
     if (activeTurnDepth === 0) {
       activeTurnTask = null;
       if (hotSecretsController?.hasPending()) {
-        await hotSecretsController.flushPendingOnIdle().catch(() => {});
+        const flushed = await hotSecretsController.flushPendingOnIdle().catch(() => false);
+        if (flushed && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
+          await import('./runtime/vault-grants.js')
+            .then(({ flushPendingVaultGrantAcks }) => flushPendingVaultGrantAcks({ callCommHub, networkId: NETWORK_ID, nodeId: NODE_ID, warn }))
+            .catch(() => {});
+        }
       }
       await reportStatus("idle").catch(() => {});
     } else if (activeTurnTask) {

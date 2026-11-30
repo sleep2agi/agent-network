@@ -53,7 +53,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
-import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, updateSecretDeliveryMode } from "./secret-grants.js";
+import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -5395,9 +5395,14 @@ return Bun.serve({
       if (secretVaultDelete && req.method === "DELETE") {
         let vaultKey: string;
         try { vaultKey = decodeURIComponent(secretVaultDelete[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
-        const res = deleteNetworkSecretWithGrants(human, vaultKey);
+        let res: ReturnType<typeof deleteNetworkSecretWithGrants>;
+        try {
+          res = deleteNetworkSecretWithGrants(human, vaultKey);
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "secret_delete_failed" }, { status: 500 }));
+        }
         if (!res.ok) {
-          const status = res.error === "secret_admin_required" ? 403
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403
             : res.error === "vault_key_missing" ? 404
             : res.error === "vault_key_in_use_by_provider" ? 409
             : 400;
@@ -5421,7 +5426,7 @@ return Bun.serve({
         const vaultKey = decodeURIComponent(secretPolicyPatch[1]);
         const res = updateSecretDeliveryMode(human, vaultKey, body?.delivery_mode);
         if (!res.ok) {
-          const status = res.error === "secret_admin_required" ? 403 : res.error === "vault_key_missing" ? 404 : 400;
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403 : res.error === "vault_key_missing" ? 404 : 400;
           return withCors(req, Response.json(res, { status }));
         }
         for (const alias of res.notify_aliases) {
@@ -9343,6 +9348,22 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   };
   const ackedSweepTimer = setInterval(timedJob("acked-sweep", ackedSweep), 60 * 1000);
   const emptyNodeGcTimer = setInterval(timedJob("empty-node-gc", sweepEmptyNodes), 24 * 60 * 60 * 1000);
+
+  // ANet Hub Phase 2/3 — proactive TTL expiry sweep + SSE push for elapsed secret grants.
+  const secretGrantTtlSweep = () => {
+    try {
+      const { notices } = sweepExpiredSecretGrants();
+      for (const n of notices) {
+        try {
+          pushEvent(n.alias, { type: "secret_grants_sync", grant_id: n.grantId, vault_key: n.vaultKey, action: "expire" }, n.networkId);
+        } catch {}
+      }
+    } catch (e: any) {
+      console.log(`[commhub secret-grants-ttl] sweep failed: ${e?.message ?? e}`);
+    }
+  };
+  const secretGrantTtlSweepTimer = setInterval(timedJob("secret-grants-ttl", secretGrantTtlSweep), 30 * 1000);
+  secretGrantTtlSweepTimer.unref?.();
 
   // Orphaned external direct-upload `.index/<file_id>.json` (`status: "pending"`, >24h) GC.
   // Runs async-chunked so scanning large `.index/` directories never stalls the event loop.

@@ -1113,6 +1113,25 @@ db.exec(`
     created_at      BIGINT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_secret_audit_net_created ON secret_audit_logs(network_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS network_secret_tombstones (
+    network_id   TEXT NOT NULL,
+    key          TEXT NOT NULL,
+    last_version INTEGER NOT NULL DEFAULT 1,
+    deleted_at   BIGINT NOT NULL,
+    PRIMARY KEY (network_id, key)
+  );
+  CREATE TABLE IF NOT EXISTS secret_grant_node_states (
+    grant_id        TEXT NOT NULL,
+    node_id         TEXT NOT NULL,
+    network_id      TEXT NOT NULL,
+    synced_version  INTEGER NOT NULL DEFAULT 0,
+    last_activation TEXT,
+    last_error      TEXT,
+    last_synced_at  BIGINT,
+    updated_at      BIGINT NOT NULL,
+    PRIMARY KEY (grant_id, node_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_secret_grant_node_states_net_grant ON secret_grant_node_states(network_id, grant_id);
 `);
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN delivery_mode TEXT"); } catch {}
 // probe_results — connectivity matrix history. v3 R3 lock: error_label

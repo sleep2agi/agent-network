@@ -126,21 +126,30 @@ export function vaultUpsert(networkId: string, key: string, plaintext: string): 
   const enc = encryptSecret(plaintext);
   const fingerprint = secretValueFingerprint(plaintext);
   const now = Date.now();
+  // Preserve monotonic version across delete + recreate via version tombstones (P1-1).
+  const tomb = db.get<{ last_version: number }>(
+    "SELECT last_version FROM network_secret_tombstones WHERE network_id = ?1 AND key = ?2",
+    networkId, key,
+  );
+  const initialVersion = tomb ? Math.max(1, Number(tomb.last_version) + 1) : 1;
   db.run(
     `INSERT INTO network_secrets (network_id, key, ciphertext, iv, tag, version, fingerprint, created_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
      ON CONFLICT(network_id, key) DO UPDATE SET
        ciphertext = ?3, iv = ?4, tag = ?5,
-       version = COALESCE(network_secrets.version, 1) + 1,
-       fingerprint = ?6,
-       updated_at = ?7`,
-    [networkId, key, enc.ciphertext, enc.iv, enc.tag, fingerprint, now],
+       version = CASE
+         WHEN COALESCE(network_secrets.version, 1) + 1 > ?6 THEN COALESCE(network_secrets.version, 1) + 1
+         ELSE ?6
+       END,
+       fingerprint = ?7,
+       updated_at = ?8`,
+    [networkId, key, enc.ciphertext, enc.iv, enc.tag, initialVersion, fingerprint, now],
   );
   const row = db.get<{ version: number; fingerprint: string | null }>(
     "SELECT version, fingerprint FROM network_secrets WHERE network_id = ?1 AND key = ?2",
     networkId, key,
   );
-  return { version: Number(row?.version ?? 1), fingerprint: row?.fingerprint ?? fingerprint };
+  return { version: Number(row?.version ?? initialVersion), fingerprint: row?.fingerprint ?? fingerprint };
 }
 
 export type SecretDeliveryMode = "disk_0600" | "memory_only";
@@ -202,8 +211,24 @@ export function vaultListKeys(networkId: string): string[] {
 }
 
 export function vaultDelete(networkId: string, key: string): boolean {
+  const existing = db.get<{ version: number | null }>(
+    "SELECT version FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+    networkId, key,
+  );
   const r: any = db.run("DELETE FROM network_secrets WHERE network_id = ?1 AND key = ?2", [networkId, key]);
-  return (r?.changes ?? 0) > 0;
+  const deleted = (r?.changes ?? 0) > 0;
+  if (deleted) {
+    const prevVer = Math.max(1, Number(existing?.version ?? 1));
+    db.run(
+      `INSERT INTO network_secret_tombstones (network_id, key, last_version, deleted_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(network_id, key) DO UPDATE SET
+         last_version = CASE WHEN excluded.last_version > network_secret_tombstones.last_version THEN excluded.last_version ELSE network_secret_tombstones.last_version END,
+         deleted_at = excluded.deleted_at`,
+      [networkId, key, prevVer, Date.now()],
+    );
+  }
+  return deleted;
 }
 
 /** Test/diagnostic: fingerprint of master key (sha256 hex first 8) so

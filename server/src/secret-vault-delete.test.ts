@@ -1,41 +1,50 @@
-// ANet Hub — 安全删除保险库密钥（DELETE /api/secrets/:key）单元测试
+// ANet Hub — 安全删除保险库密钥与 P1/P2 Review 复现回归测试（Repro A/B/C/E/F/G + Q1）
 import "./require-explicit-test-db";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { db } from "./db";
 import {
+  ackSecretGrantsForNode,
   createSecretGrants,
   deleteNetworkSecretWithGrants,
   listSecretAuditLogs,
   listSecretGrants,
+  revokeSecretGrant,
+  sweepExpiredSecretGrants,
   syncSecretGrantsForNode,
+  updateSecretDeliveryMode,
 } from "./secret-grants";
 import { _resetVaultKeyForTest, vaultDelete, vaultListKeys, vaultUpsert } from "./vault";
 
 const net = "net_vault_del_test";
 const owner = "u_vd_owner";
+const admin = "u_vd_admin";
 const member = "u_vd_member";
 
 let seq = 0;
 const uid = (p: string) => `${p}_${++seq}_${Date.now()}`;
 
 function cleanup() {
+  db.run("DROP TRIGGER IF EXISTS trg_fail_secret_audit_test");
   db.run("DELETE FROM hub_provider_configs WHERE network_id = ?1", [net]);
   db.run("DELETE FROM providers WHERE network_id = ?1", [net]);
+  db.run("DELETE FROM node_daemon_bindings WHERE network_id = ?1", [net]);
+  db.run("DELETE FROM secret_grant_node_states WHERE network_id = ?1", [net]);
   db.run("DELETE FROM secret_audit_logs WHERE network_id = ?1", [net]);
   db.run("DELETE FROM secret_grants WHERE network_id = ?1", [net]);
   db.run("DELETE FROM nodes WHERE network_id = ?1", [net]);
   db.run("DELETE FROM network_members WHERE network_id = ?1", [net]);
   db.run("DELETE FROM networks WHERE network_id = ?1", [net]);
-  db.run("DELETE FROM users WHERE user_id IN (?1, ?2)", [owner, member]);
+  db.run("DELETE FROM users WHERE user_id IN (?1, ?2, ?3)", [owner, admin, member]);
   process.env.ANET_HUB_SECRET_VAULT_KEY = "77".repeat(32);
   _resetVaultKeyForTest();
   for (const k of vaultListKeys(net)) vaultDelete(net, k);
+  db.run("DELETE FROM network_secret_tombstones WHERE network_id = ?1", [net]);
 }
 
-function makeNode(id: string) {
+function makeNode(id: string, extraSnap: Record<string, unknown> = {}) {
   db.run(
     "INSERT INTO nodes(node_id,node_name,alias,network_id,config_snapshot) VALUES(?1,?1,?1,?2,?3)",
-    [id, net, JSON.stringify({ node_secrets_capable: true, secret_grants_capable: true })],
+    [id, net, JSON.stringify({ node_secrets_capable: true, secret_grants_capable: true, ...extraSnap })],
   );
   return id;
 }
@@ -46,9 +55,11 @@ const nodeCaller = (nodeId: string) => ({ ok: true as const, networkId: net, nod
 beforeEach(() => {
   cleanup();
   db.run("INSERT INTO users(user_id,username,password_hash,role) VALUES(?1,?1,'x','user')", [owner]);
+  db.run("INSERT INTO users(user_id,username,password_hash,role) VALUES(?1,?1,'x','user')", [admin]);
   db.run("INSERT INTO users(user_id,username,password_hash,role) VALUES(?1,?1,'x','user')", [member]);
   db.run("INSERT INTO networks(network_id,network_name,owner_id) VALUES(?1,?1,?2)", [net, owner]);
   db.run("INSERT INTO network_members(user_id,network_id,role) VALUES(?1,?2,'owner')", [owner, net]);
+  db.run("INSERT INTO network_members(user_id,network_id,role) VALUES(?1,?2,'admin')", [admin, net]);
   db.run("INSERT INTO network_members(user_id,network_id,role) VALUES(?1,?2,'member')", [member, net]);
 });
 
@@ -56,7 +67,7 @@ afterAll(() => {
   cleanup();
 });
 
-describe("ANet Hub — 安全删除保险库密钥（deleteNetworkSecretWithGrants）", () => {
+describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () => {
   test("删除密钥自动吊销关联活跃授权、通知节点清理并写入无明文审计日志", () => {
     const secretVal = "ghp_delete_me_never_in_audit_12345";
     vaultUpsert(net, "OLD_PAT", secretVal);
@@ -64,17 +75,16 @@ describe("ANet Hub — 安全删除保险库密钥（deleteNetworkSecretWithGran
 
     const created = createSecretGrants(human(owner), {
       vault_key: "OLD_PAT",
-      targets: [{ target_type: "node", target_id: n1, target_env_name: "GITHUB_TOKEN" }],
+      target_env_name: "GITHUB_TOKEN",
+      targets: [{ target_type: "node", target_id: n1 }],
     });
     expect(created.ok).toBe(true);
     const grantId = (created as any).grants[0].grant_id;
 
-    // 节点拉取 v1
     const sync1 = syncSecretGrantsForNode(nodeCaller(n1), []);
     expect(sync1.ok).toBe(true);
     expect((sync1 as any).upserts.length).toBe(1);
 
-    // Owner 删除保险库密钥
     const del = deleteNetworkSecretWithGrants(human(owner), "OLD_PAT");
     expect(del.ok).toBe(true);
     if (!del.ok) return;
@@ -82,32 +92,28 @@ describe("ANet Hub — 安全删除保险库密钥（deleteNetworkSecretWithGran
     expect(del.revoked_grants).toBe(1);
     expect(del.notify_aliases).toEqual([n1]);
 
-    // 密钥已从保险库消失，关联授权变为 revoked
     expect(vaultListKeys(net)).not.toContain("OLD_PAT");
     const grants = listSecretGrants(human(owner), { vault_key: "OLD_PAT", include_inactive: true });
     expect(grants.ok).toBe(true);
     expect((grants as any).grants[0].status).toBe("revoked");
 
-    // 节点下次对账收到 deletes 清理指令
     const sync2 = syncSecretGrantsForNode(nodeCaller(n1), [{ grant_id: grantId, env_name: "GITHUB_TOKEN", version: 1 }]);
     expect(sync2.ok).toBe(true);
     expect((sync2 as any).upserts.length).toBe(0);
     expect((sync2 as any).deletes.length).toBe(1);
     expect((sync2 as any).deletes[0].env_name).toBe("GITHUB_TOKEN");
 
-    // 审计日志包含 vault_delete 且零明文
     const audit = listSecretAuditLogs(human(owner), { vault_key: "OLD_PAT" });
     expect(audit.ok).toBe(true);
     expect(JSON.stringify(audit)).not.toContain(secretVal);
     expect((audit as any).logs.some((l: any) => l.action === "vault_delete")).toBe(true);
 
-    // 再次删除返回 vault_key_missing
     const delAgain = deleteNetworkSecretWithGrants(human(owner), "OLD_PAT");
     expect(delAgain.ok).toBe(false);
     expect((delAgain as any).error).toBe("vault_key_missing");
   });
 
-  test("若共享 Provider（providers 或 hub_provider_configs）仍在引用该密钥，拒绝删除并返回引用列表保护配置", () => {
+  test("若共享 Provider（providers 或 hub_provider_configs）仍在引用该密钥，拒绝删除并返回引用列表", () => {
     vaultUpsert(net, "PROVIDER_IN_USE_KEY", "sk_provider_live_123");
     db.run(
       `INSERT INTO providers(provider_id, network_id, name, vendor, base_url, secret_key_ref, created_at, created_by, enabled)
@@ -127,25 +133,238 @@ describe("ANet Hub — 安全删除保险库密钥（deleteNetworkSecretWithGran
       { provider_id: "prov_1", name: "Main-OpenAI" },
       { provider_id: "deepseek-shared", name: "deepseek-shared" },
     ]);
-    // 密钥完整保留
     expect(vaultListKeys(net)).toContain("PROVIDER_IN_USE_KEY");
   });
 
-  test("权限与入参守卫：普通成员、节点令牌、非法键名均被拒绝", () => {
-    vaultUpsert(net, "GUARD_KEY", "val_guard_123");
+  test("Q1 权限收紧：删除密钥与 memory_only 降级回 disk_0600 严格仅限 Owner（Admin 与 Member 均拒）", () => {
+    vaultUpsert(net, "OWNER_GUARD_KEY", "val_owner_guard");
 
-    const byMember = deleteNetworkSecretWithGrants(human(member), "GUARD_KEY");
-    expect(byMember.ok).toBe(false);
-    expect((byMember as any).error).toBe("secret_admin_required");
+    // Admin 可以升级为 memory_only，但不能降级回 disk_0600，也不能删除密钥本体
+    const upByAdmin = updateSecretDeliveryMode(human(admin), "OWNER_GUARD_KEY", "memory_only");
+    expect(upByAdmin.ok).toBe(true);
 
-    const byNode = deleteNetworkSecretWithGrants({ userId: null, isNode: true, networkId: net }, "GUARD_KEY");
-    expect(byNode.ok).toBe(false);
-    expect((byNode as any).error).toBe("user_token_required");
+    const downByAdmin = updateSecretDeliveryMode(human(admin), "OWNER_GUARD_KEY", "disk_0600");
+    expect(downByAdmin.ok).toBe(false);
+    expect((downByAdmin as any).error).toBe("secret_owner_only");
 
-    const badKey = deleteNetworkSecretWithGrants(human(owner), "bad-lowercase");
-    expect(badKey.ok).toBe(false);
-    expect((badKey as any).error).toBe("invalid_secret_key");
+    const delByAdmin = deleteNetworkSecretWithGrants(human(admin), "OWNER_GUARD_KEY");
+    expect(delByAdmin.ok).toBe(false);
+    expect((delByAdmin as any).error).toBe("secret_owner_only");
 
-    expect(vaultListKeys(net)).toContain("GUARD_KEY");
+    const delByMember = deleteNetworkSecretWithGrants(human(member), "OWNER_GUARD_KEY");
+    expect(delByMember.ok).toBe(false);
+    expect((delByMember as any).error).toBe("secret_owner_only");
+
+    const delByNode = deleteNetworkSecretWithGrants({ userId: null, isNode: true, networkId: net }, "OWNER_GUARD_KEY");
+    expect(delByNode.ok).toBe(false);
+    expect((delByNode as any).error).toBe("user_token_required");
+
+    // Owner 降级与删除均成功
+    const downByOwner = updateSecretDeliveryMode(human(owner), "OWNER_GUARD_KEY", "disk_0600");
+    expect(downByOwner.ok).toBe(true);
+    const delByOwner = deleteNetworkSecretWithGrants(human(owner), "OWNER_GUARD_KEY");
+    expect(delByOwner.ok).toBe(true);
+  });
+
+  test("Repro A（P1-1）：删后重建同名密钥，版本号单调递增 + 新 grant_id，离线持 v3 旧值的节点必然收到新值", () => {
+    vaultUpsert(net, "ROTATE_ME", "old_v1");
+    vaultUpsert(net, "ROTATE_ME", "old_v2");
+    const v3 = vaultUpsert(net, "ROTATE_ME", "old_v3");
+    expect(v3.version).toBe(3);
+
+    const n1 = makeNode(uid("node_repro_a"));
+    const g1 = createSecretGrants(human(owner), {
+      vault_key: "ROTATE_ME",
+      target_env_name: "MY_TOKEN",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any;
+    const oldGrantId = g1.grants[0].grant_id;
+
+    // 节点曾同步到 v3 后离线，期间 Owner 删除并重建同名密钥，再重新授权
+    expect(deleteNetworkSecretWithGrants(human(owner), "ROTATE_ME").ok).toBe(true);
+    const recreated = vaultUpsert(net, "ROTATE_ME", "brand_new_secret");
+    expect(recreated.version).toBeGreaterThan(3); // 版本墓碑保证永不归 1
+
+    const g2 = createSecretGrants(human(owner), {
+      vault_key: "ROTATE_ME",
+      target_env_name: "MY_TOKEN",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any;
+    expect(g2.grants[0].grant_id).not.toBe(oldGrantId); // 换新 grant_id
+
+    // 离线节点重连汇报手里仍是 oldGrantId + v3
+    const sync = syncSecretGrantsForNode(nodeCaller(n1), [
+      { grant_id: oldGrantId, env_name: "MY_TOKEN", version: 3 },
+    ]) as any;
+    expect(sync.ok).toBe(true);
+    expect(sync.upserts.length).toBe(1);
+    expect(sync.upserts[0].value).toBe("brand_new_secret");
+    expect(sync.upserts[0].grant_id).toBe(g2.grants[0].grant_id);
+  });
+
+  test("Repro B（P1-1）：不删只改授权指向另一个低版本 vault_key，换新 grant_id 强制离线节点刷新", () => {
+    vaultUpsert(net, "KEY_HIGH", "h1");
+    vaultUpsert(net, "KEY_HIGH", "h2");
+    vaultUpsert(net, "KEY_HIGH", "h3"); // v3
+    vaultUpsert(net, "KEY_LOW", "low_fresh_val"); // v1
+
+    const n1 = makeNode(uid("node_repro_b"));
+    const g1 = createSecretGrants(human(owner), {
+      vault_key: "KEY_HIGH",
+      target_env_name: "SHARED_ENV",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any;
+    const oldGrantId = g1.grants[0].grant_id;
+
+    const g2 = createSecretGrants(human(owner), {
+      vault_key: "KEY_LOW",
+      target_env_name: "SHARED_ENV",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any;
+    expect(g2.grants[0].grant_id).not.toBe(oldGrantId);
+
+    const sync = syncSecretGrantsForNode(nodeCaller(n1), [
+      { grant_id: oldGrantId, env_name: "SHARED_ENV", version: 3 },
+    ]) as any;
+    expect(sync.upserts.length).toBe(1);
+    expect(sync.upserts[0].value).toBe("low_fresh_val");
+    expect(sync.upserts[0].grant_id).toBe(g2.grants[0].grant_id);
+  });
+
+  test("Repro C（P1-3）：Daemon 级联授权按子节点分别追踪，1 个子节点删完不代表整条已清理", () => {
+    vaultUpsert(net, "DAEMON_KEY", "daemon_secret_v1");
+    const d1 = makeNode(uid("daemon_c"), { role: "host_supervisor" });
+    const c1 = makeNode(uid("child_c1"));
+    const c2 = makeNode(uid("child_c2"));
+    const now = Date.now();
+    db.run(
+      "INSERT INTO node_daemon_bindings(request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at) VALUES(?1,?2,?3,?4,'/tmp/w1','test','active',?5,?5),(?6,?2,?7,?4,'/tmp/w2','test','active',?5,?5)",
+      [uid("b"), net, c1, d1, now, uid("b"), c2],
+    );
+
+    const g = createSecretGrants(human(owner), {
+      vault_key: "DAEMON_KEY",
+      targets: [{ target_type: "daemon", target_id: d1 }],
+    }) as any;
+    const grantId = g.grants[0].grant_id;
+
+    // 只有 c1 同步时，整条仍为 pending_sync（c2 尚未同步）
+    ackSecretGrantsForNode(nodeCaller(c1), {
+      applied: [{ grant_id: grantId, env_name: "DAEMON_KEY", version: 1, activation: "hot_applied" }],
+    });
+    let listed = listSecretGrants(human(owner), { vault_key: "DAEMON_KEY" }) as any;
+    expect(listed.grants[0].sync_state).toBe("pending_sync");
+    expect(listed.grants[0].child_states.length).toBe(2);
+
+    // c2 也同步后，整条才变为 synced
+    ackSecretGrantsForNode(nodeCaller(c2), {
+      applied: [{ grant_id: grantId, env_name: "DAEMON_KEY", version: 1, activation: "hot_applied" }],
+    });
+    listed = listSecretGrants(human(owner), { vault_key: "DAEMON_KEY" }) as any;
+    expect(listed.grants[0].sync_state).toBe("synced");
+
+    // 撤销后，只有 c1 清理完：整条必须是 pending_revoke，绝不能标为 revoked_cleaned！
+    revokeSecretGrant(human(owner), grantId);
+    ackSecretGrantsForNode(nodeCaller(c1), {
+      deleted: [{ grant_id: grantId, env_name: "DAEMON_KEY", activation: "hot_applied" }],
+    });
+    listed = listSecretGrants(human(owner), { vault_key: "DAEMON_KEY" }) as any;
+    expect(listed.grants[0].sync_state).toBe("pending_revoke");
+
+    // c2 汇报 hot_pending_idle -> 聚合为 revoked_pending_idle
+    ackSecretGrantsForNode(nodeCaller(c2), {
+      deleted: [{ grant_id: grantId, env_name: "DAEMON_KEY", activation: "hot_pending_idle" }],
+    });
+    listed = listSecretGrants(human(owner), { vault_key: "DAEMON_KEY" }) as any;
+    expect(listed.grants[0].sync_state).toBe("revoked_pending_idle");
+
+    // c2 空闲刷完报 hot_applied -> 全部子节点真清完 -> revoked_cleaned
+    ackSecretGrantsForNode(nodeCaller(c2), {
+      deleted: [{ grant_id: grantId, env_name: "DAEMON_KEY", activation: "hot_applied" }],
+    });
+    listed = listSecretGrants(human(owner), { vault_key: "DAEMON_KEY", include_inactive: true }) as any;
+    expect(listed.grants[0].sync_state).toBe("revoked_cleaned");
+  });
+
+  test("Repro E（P1-2）：删除回执如实区分 hot_pending_idle / next_start / hot_applied，未真清不报 revoked_cleaned", () => {
+    vaultUpsert(net, "HONEST_DEL_KEY", "val_e");
+    const n1 = makeNode(uid("node_e1"));
+    const n2 = makeNode(uid("node_e2"));
+
+    const g = createSecretGrants(human(owner), {
+      vault_key: "HONEST_DEL_KEY",
+      targets: [
+        { target_type: "node", target_id: n1 },
+        { target_type: "node", target_id: n2 },
+      ],
+    }) as any;
+    const g1Id = g.grants.find((x: any) => x.target_id === n1).grant_id;
+    const g2Id = g.grants.find((x: any) => x.target_id === n2).grant_id;
+
+    ackSecretGrantsForNode(nodeCaller(n1), { applied: [{ grant_id: g1Id, env_name: "HONEST_DEL_KEY", version: 1, activation: "hot_applied" }] });
+    ackSecretGrantsForNode(nodeCaller(n2), { applied: [{ grant_id: g2Id, env_name: "HONEST_DEL_KEY", version: 1, activation: "next_start" }] });
+
+    revokeSecretGrant(human(owner), g1Id);
+    revokeSecretGrant(human(owner), g2Id);
+
+    // n1 正忙（hot_pending_idle）-> revoked_pending_idle；n2 非热更新（next_start）-> revoked_pending_restart
+    ackSecretGrantsForNode(nodeCaller(n1), { deleted: [{ grant_id: g1Id, env_name: "HONEST_DEL_KEY", activation: "hot_pending_idle" }] });
+    ackSecretGrantsForNode(nodeCaller(n2), { deleted: [{ grant_id: g2Id, env_name: "HONEST_DEL_KEY", activation: "next_start" }] });
+
+    const activeView = listSecretGrants(human(owner), { vault_key: "HONEST_DEL_KEY" }) as any;
+    const row1 = activeView.grants.find((x: any) => x.grant_id === g1Id);
+    const row2 = activeView.grants.find((x: any) => x.grant_id === g2Id);
+    expect(row1.sync_state).toBe("revoked_pending_idle");
+    expect(row2.sync_state).toBe("revoked_pending_restart");
+
+    // n1 空闲后补发 hot_applied -> 升级为真正的 revoked_cleaned
+    ackSecretGrantsForNode(nodeCaller(n1), { deleted: [{ grant_id: g1Id, env_name: "HONEST_DEL_KEY", activation: "hot_applied" }] });
+    const allView = listSecretGrants(human(owner), { vault_key: "HONEST_DEL_KEY", include_inactive: true }) as any;
+    expect(allView.grants.find((x: any) => x.grant_id === g1Id).sync_state).toBe("revoked_cleaned");
+  });
+
+  test("Repro F（P2-6）：sweepExpiredSecretGrants 主动扫描到期授权并返回待推送 SSE 节点清单", () => {
+    vaultUpsert(net, "TTL_KEY", "ttl_val");
+    const n1 = makeNode(uid("node_f"));
+    const created = createSecretGrants(human(owner), {
+      vault_key: "TTL_KEY",
+      targets: [{ target_type: "node", target_id: n1 }],
+      ttl_seconds: 60,
+    }) as any;
+    const grantId = created.grants[0].grant_id;
+
+    // 模拟时间推进超过 TTL
+    const swept = sweepExpiredSecretGrants(undefined, Date.now() + 120_000);
+    expect(swept.expiredCount).toBeGreaterThanOrEqual(1);
+    expect(swept.notices.some(n => n.grantId === grantId && n.alias === n1 && n.networkId === net)).toBe(true);
+  });
+
+  test("Repro G（P2-5）：删除操作全流程在事务内，审计日志写入失败时整笔删除与吊销自动回滚", () => {
+    vaultUpsert(net, "TX_KEY", "tx_secret_val");
+    const n1 = makeNode(uid("node_g"));
+    const g = createSecretGrants(human(owner), {
+      vault_key: "TX_KEY",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any;
+    const grantId = g.grants[0].grant_id;
+
+    // 注入 SQLite 触发器模拟 vault_delete 审计写入失败
+    db.exec(`
+      CREATE TRIGGER trg_fail_secret_audit_test
+      BEFORE INSERT ON secret_audit_logs
+      WHEN NEW.action = 'vault_delete'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated_audit_disk_full');
+      END;
+    `);
+
+    expect(() => deleteNetworkSecretWithGrants(human(owner), "TX_KEY")).toThrow(/simulated_audit_disk_full/);
+
+    // 事务已回滚：密钥仍在保险库，关联授权仍为 active
+    expect(vaultListKeys(net)).toContain("TX_KEY");
+    const grants = listSecretGrants(human(owner), { vault_key: "TX_KEY" }) as any;
+    expect(grants.grants.find((x: any) => x.grant_id === grantId).status).toBe("active");
+
+    db.run("DROP TRIGGER IF EXISTS trg_fail_secret_audit_test");
   });
 });

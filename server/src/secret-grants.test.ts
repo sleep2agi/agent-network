@@ -26,6 +26,8 @@ let seq = 0;
 const uid = (p: string) => `${p}_${++seq}_${Date.now()}`;
 
 function cleanup() {
+  db.run("DELETE FROM network_secret_tombstones WHERE network_id = ?1", [net]);
+  db.run("DELETE FROM secret_grant_node_states WHERE network_id = ?1", [net]);
   db.run("DELETE FROM secret_audit_logs WHERE network_id = ?1", [net]);
   db.run("DELETE FROM secret_grants WHERE network_id = ?1", [net]);
   db.run("DELETE FROM node_daemon_bindings WHERE network_id = ?1", [net]);
@@ -158,7 +160,7 @@ describe("ANet Hub Phase 2 — 声明式授权、离线补发、全网轮换、�
     expect(syncDel.deletes).toEqual([{ grant_id: grantId, env_name: "GITHUB_TOKEN" }]);
 
     ackSecretGrantsForNode(nodeCaller(nodeId), {
-      deleted: [{ grant_id: grantId, env_name: "GITHUB_TOKEN" }],
+      deleted: [{ grant_id: grantId, env_name: "GITHUB_TOKEN", activation: "hot_applied" }],
     });
     const listedCleaned = listSecretGrants(human(owner), { vault_key: VAULT_KEY, include_inactive: true }) as any;
     expect(listedCleaned.grants[0].sync_state).toBe("revoked_cleaned");

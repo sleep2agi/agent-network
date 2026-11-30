@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { readIndependentNodeEnv, readMemoryVaultGrantsEnv, readScopedNodeEnv, readVaultGrantsEnv, setMemoryVaultGrantsRecords } from '../shared/scoped-secret-env.js';
 import { collectSecretKeys } from '../node-secret-keys.js';
 import { generateNodeEnvelopeKeypair, sealSecretForNode } from './secret-envelope.js';
-import { listLocalVaultGrantState, operateVaultGrants, reconcileVaultGrants } from './vault-grants.js';
+import { flushPendingVaultGrantAcks, listLocalVaultGrantState, operateVaultGrants, reconcileVaultGrants } from './vault-grants.js';
 
 const temps: string[] = [];
 function makeNodeDir(nodeId = 'n_vg_1', networkId = 'net_vg_1') {
@@ -193,5 +193,95 @@ describe('ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步', (
     expect(Array.isArray(seenPayloads[0])).toBe(false);
     expect(Array.isArray(seenPayloads[1])).toBe(true);
     expect(readVaultGrantsEnv(dir).API_TOKEN).toBe('p2-compat-val');
+  });
+
+  test('Repro D（P1-4）：崩溃遗留死锁（死亡 PID 或超时）可自动回收，活锁冲突则向 Hub 明确回报 failed ACK', async () => {
+    const { dir, nodeId, networkId } = makeNodeDir('n_lock_repro', 'net_lock_repro');
+    const lockPath = join(dir, '.vault-grants.lock');
+
+    // 1. 写入死亡 PID 的遗留锁 -> 自动回收并完成写入
+    writeFileSync(lockPath, JSON.stringify({ pid: 99999999, created_at: Date.now() }), { mode: 0o600 });
+    const ok = operateVaultGrants(dir, {
+      upserts: [{ grant_id: 'sgr_l1', vault_key: 'K1', env_name: 'K1', version: 1, value: 'recovered-after-crash' }],
+    });
+    expect(ok.applied.length).toBe(1);
+    expect(readVaultGrantsEnv(dir).K1).toBe('recovered-after-crash');
+    expect(existsSync(lockPath)).toBe(false);
+
+    // 2. 写入当前活进程 PID 的新鲜锁 -> 拒绝覆盖且 reconcileVaultGrants 主动回报 failed 给 Hub
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, created_at: Date.now() }), { mode: 0o600 });
+    let ackPayload: any = null;
+    await reconcileVaultGrants({
+      nodeDir: dir, nodeId, networkId, warn: () => {},
+      callCommHub: async (name, args) => {
+        if (name === 'pull_daemon_provider_snapshots') {
+          return { ok: true, deletes: [{ grant_id: 'sgr_l1', env_name: 'K1' }], upserts: [] };
+        }
+        if (name === 'ack_daemon_provider_snapshot') {
+          ackPayload = args.snapshot;
+          return { ok: true, acked: 1 };
+        }
+        return { ok: true };
+      },
+    });
+    expect(ackPayload?.failed?.length).toBe(1);
+    expect(ackPayload.failed[0].error).toBe('vault_grants_lock_busy');
+  });
+
+  test('Repro E（P1-2）+ P2-9：删除携带真实 activation、忙碌延迟空闲后补发 hot_applied、onSecretChanged 抛错不虚假 ACK、sealed 通道拒收明文', async () => {
+    const { dir, nodeId, networkId } = makeNodeDir('n_repro_e', 'net_repro_e');
+    operateVaultGrants(dir, {
+      upserts: [
+        { grant_id: 'sgr_e1', vault_key: 'K1', env_name: 'K1', version: 1, value: 'v1' },
+        { grant_id: 'sgr_e2', vault_key: 'K2', env_name: 'K2', version: 1, value: 'v2' },
+      ],
+    });
+
+    const acks: any[] = [];
+    await reconcileVaultGrants({
+      nodeDir: dir, nodeId, networkId, warn: () => {},
+      onSecretChanged: async ({ key }) => {
+        if (key === 'K1') return 'hot_pending_idle';
+        throw new Error('child_kill_failed');
+      },
+      callCommHub: async (name, args) => {
+        if (name === 'pull_daemon_provider_snapshots') {
+          return {
+            ok: true,
+            sealed: true,
+            upserts: [
+              // P2-9: sealed=true 响应里混入未加密明文 -> 必须拒收 envelope_required
+              { grant_id: 'sgr_plain_bad', vault_key: 'BAD', env_name: 'BAD', version: 1, value: 'unsealed-downgrade' },
+            ],
+            deletes: [
+              { grant_id: 'sgr_e1', env_name: 'K1' },
+              { grant_id: 'sgr_e2', env_name: 'K2' },
+            ],
+          };
+        }
+        if (name === 'ack_daemon_provider_snapshot') {
+          acks.push(args.snapshot);
+          return { ok: true, acked: 1 };
+        }
+        return { ok: true };
+      },
+    });
+
+    expect(acks.length).toBe(1);
+    expect(acks[0].deleted).toEqual([{ grant_id: 'sgr_e1', env_name: 'K1', activation: 'hot_pending_idle' }]);
+    expect(acks[0].failed.some((f: any) => f.grant_id === 'sgr_e2' && f.error === 'hot_delete_failed')).toBe(true);
+    expect(acks[0].failed.some((f: any) => f.grant_id === 'sgr_plain_bad' && f.error === 'envelope_required')).toBe(true);
+    expect(readVaultGrantsEnv(dir).BAD).toBeUndefined();
+
+    // 空闲刷完后自动补发 hot_applied 确认
+    const flushed = await flushPendingVaultGrantAcks({
+      networkId, nodeId, warn: () => {},
+      callCommHub: async (name, args) => {
+        if (name === 'ack_daemon_provider_snapshot') acks.push(args.snapshot);
+        return { ok: true };
+      },
+    });
+    expect(flushed).toBe(true);
+    expect(acks[1].deleted).toEqual([{ grant_id: 'sgr_e1', env_name: 'K1', activation: 'hot_applied' }]);
   });
 });
