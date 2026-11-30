@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -39,6 +40,94 @@ import { nodeDirNameFor } from "../shared/node-name.js";
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
 const SESSION = "11111111-2222-4333-8444-555555555555";
+
+test.each(["claude-root", "codex-root", "codex-dangling", "grok-root"])("Fork vendor layout: %s", (layout) => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-vendor-"));
+  try {
+    const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+    const external = join(home, "dotfiles");
+    mkdirSync(external);
+    const vendor = join(home, layout.startsWith("claude") ? ".claude" : layout.startsWith("codex") ? ".codex" : ".grok");
+    const runtime = layout.startsWith("claude") ? "claude-agent-sdk" : layout.startsWith("codex") ? "codex-sdk" : "grok-build-cli";
+    let file: string;
+    if (layout === "claude-root") {
+      symlinkSync(external, vendor, "dir");
+      file = claudeTranscriptPath(home, sourceWorkdir, SESSION);
+    } else {
+      mkdirSync(vendor);
+      const sessions = join(vendor, "sessions");
+      if (layout === "codex-dangling") {
+        mkdirSync(sessions);
+        symlinkSync(join(home, "missing"), join(sessions, "0000"), "dir");
+      } else symlinkSync(external, sessions, "dir");
+      file = runtime === "codex-sdk" ? join(sessions, "2026", "01", "01", `rollout-1-${SESSION}.jsonl`)
+        : join(sessions, encodeURIComponent(sourceWorkdir), SESSION, "chat_history.jsonl");
+    }
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, '{"turn":1}\n');
+    expect(copySessionTranscript({ runtime, sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home })).toBe(true);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("Fork can read config through a search-only Linux ancestor", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "clone-search-only-"));
+  const ancestor = join(root, "search-only"), daemon = join(ancestor, "daemon");
+  try {
+    const profile = join(daemon, ".anet", "nodes", "source");
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, "config.json"), '{"node_id":"expected"}');
+    chmodSync(ancestor, 0o311);
+    expect(verifyCloneSource(daemon, "source", "expected").config.node_id).toBe("expected");
+  } finally { chmodSync(ancestor, 0o700); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Fork copies same-owner hard-linked transcripts and instructions, but rejects a linked config", () => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-hardlinked-"));
+  try {
+    const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+    const profile = join(sourceWorkdir, ".anet", "nodes", "source");
+    const from = claudeTranscriptPath(home, sourceWorkdir, SESSION);
+    mkdirSync(profile, { recursive: true });
+    mkdirSync(targetWorkdir);
+    mkdirSync(join(from, ".."), { recursive: true });
+    writeFileSync(from, '{"turn":1}\n');
+    linkSync(from, join(home, "backup.jsonl"));
+    const rules = join(sourceWorkdir, "CLAUDE.md");
+    writeFileSync(rules, "rules\n");
+    linkSync(rules, join(home, "backup.md"));
+    const config = join(profile, "config.json");
+    writeFileSync(config, '{"node_id":"expected"}');
+    linkSync(config, join(home, "backup-config.json"));
+    expect(() => verifyCloneSource(sourceWorkdir, "source", "expected")).toThrow("source_path_unsafe");
+    expect([copySessionTranscript({ runtime: "claude-agent-sdk", sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: profile, targetNodeDir: targetWorkdir, home }), seedCloneInstructions(sourceWorkdir, targetWorkdir)])
+      .toEqual([true, ["CLAUDE.md"]]);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform !== "linux")("Grok skips auxiliary FIFO, link and incomplete JSONL, but rejects incomplete main history", () => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-grok-aux-"));
+  try {
+    const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+    const dir = (cwd: string) => join(home, ".grok", "sessions", encodeURIComponent(cwd), SESSION);
+    const from = dir(sourceWorkdir);
+    mkdirSync(from, { recursive: true });
+    expect(Bun.spawnSync(["mkfifo", join(from, "fifo")]).exitCode).toBe(0);
+    symlinkSync("absent", join(from, "link"));
+    writeFileSync(join(from, "aux.jsonl"), '{"incomplete":true}');
+    writeFileSync(join(from, "chat_history.jsonl"), '{"complete":true}\n');
+    let warnings = 0;
+    const args = { runtime: "grok-build-cli", sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home, warn: () => { warnings++; } };
+    expect(copySessionTranscript(args)).toBe(true);
+    expect(warnings).toBe(3);
+    expect(readFileSync(join(dir(targetWorkdir), "chat_history.jsonl"), "utf8")).toBe('{"complete":true}\n');
+    for (const name of ["fifo", "link", "aux.jsonl"]) expect(existsSync(join(dir(targetWorkdir), name))).toBe(false);
+    writeFileSync(join(from, "chat_history.jsonl"), '{"incomplete":true}');
+    expect(copySessionTranscript({ ...args, targetWorkdir: join(home, "other") })).toBe(false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
 
 test("workdir: new empty sibling, unless the source lives in the daemon cwd", () => {
   const beside = planCloneWorkdir({

@@ -36,7 +36,7 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { childDirNameForCreate } from "./child-dir-name.js";
 import { assertWorkdirAllowed, assertWorkdirAscii, prepareChildWorkdir, recordChildWorkdir, WorkdirError } from "./child-workdir.js";
-import { assertClonePath, readCloneFile, sameCloneFile, sameClonePath, streamCloneSnapshot } from "./clone-source-proof.js";
+import { assertClonePath, readCloneFile, readCloneInstructions, sameCloneFile, sameClonePath, streamCloneSnapshot } from "./clone-source-proof.js";
 import { isValidNodeName, nodeDirNameFor, NODE_FOLDER_RE } from "../shared/node-name.js";
 import { atomicWriteJson } from "./config-apply.js";
 import { writeCopresenceYoloToCodexHome } from "./codex-copresence-yolo.js";
@@ -247,7 +247,7 @@ export function seedCloneInstructions(sourceWorkdir: string, targetWorkdir: stri
     if (existsSync(to)) continue;
     try {
       assertClonePath(targetWorkdir, true);
-      let data = readCloneFile(from, SEED_MAX_BYTES);
+      let data = readCloneInstructions(from, SEED_MAX_BYTES);
       // Adjust just the heading, before creating the destination file.
       if (rename && rename.from && rename.to && rename.from !== rename.to) {
         const lines = data.toString("utf8").split("\n");
@@ -490,6 +490,7 @@ const SESSION_FAILURES = {
   unsafe_source: "The session file or its directory is unsafe. Restore it as a regular file in a local directory and retry Fork.",
   destination_conflict: "The destination session already exists and is not owned by this request. Choose a new destination and retry Fork.",
   too_large: "The session exceeds the supported file size. Start a shorter session and retry Fork.",
+  incomplete_jsonl: "The session has no complete history line. Wait for the source to finish writing and retry Fork.",
   read_or_write: "The session could not be copied. Check file permissions and free disk space, then retry Fork.",
 } as const;
 type SessionFailure = keyof typeof SESSION_FAILURES;
@@ -513,7 +514,8 @@ function copyFilePrivate(from: string, to: string, copies: SessionCopies, create
     catch (e: any) {
       throw new SessionCopyError(e?.code === "ENOENT" || e?.message === "source_changed_since_registration" ? "source_changed"
         : e?.code === "ELOOP" || e?.code === "ENOTDIR" || e?.message === "source_path_unsafe" ? "unsafe_source"
-        : e?.code === "EFBIG" || e?.message === "session_size_unsupported" ? "too_large" : "read_or_write");
+        : e?.code === "EFBIG" || e?.message === "session_size_unsupported" ? "too_large"
+        : e?.message === "session_no_complete_lines" ? "incomplete_jsonl" : "read_or_write");
     }
     const installed = fstatSync(fd, { bigint: true });
     closeSync(fd);
@@ -555,18 +557,30 @@ function removeOwnedCloneEntry(path: string, identity: BigIntStats): void {
   } catch { /* Refuse to remove a missing, changed, unsafe, or non-empty entry. */ }
 }
 
-function copyDirNoSymlink(from: string, to: string, copies: SessionCopies, created?: Map<string, BigIntStats>): number {
+function copyDirNoSymlink(from: string, to: string, copies: SessionCopies, warn: () => void, created?: Map<string, BigIntStats>): number {
   let n = 0;
   assertClonePath(from, true);
   for (const name of readdirSync(from)) {
     if (!cloneFileAllowed(name)) continue;
     const a = join(from, name);
     const b = join(to, name);
-    const child = lstatSync(a);
-    if (child.isDirectory()) n += copyDirNoSymlink(a, b, copies, created);
-    else if (child.isFile()) {
-      if (copyFilePrivate(a, b, copies, created)) n += 1;
-    } else throw new SessionCopyError("unsafe_source");
+    if (lstatSync(a, { throwIfNoEntry: false })?.isDirectory()) {
+      n += copyDirNoSymlink(a, b, copies, warn, created);
+      continue;
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (!lstatSync(a).isFile()) { warn(); break; }
+        if (copyFilePrivate(a, b, copies, created)) n += 1;
+        break;
+      } catch (e: any) {
+        if (e instanceof SessionCopyError && e.reason === "incomplete_jsonl" && name.toLowerCase() !== "chat_history.jsonl") {
+          warn(); break;
+        }
+        if (e?.code !== "ENOENT" && !(e instanceof SessionCopyError && e.reason === "source_changed")) throw e;
+        if (attempt === 3) throw new SessionCopyError("source_changed");
+      }
+    }
   }
   return n;
 }
@@ -593,7 +607,7 @@ function findCloneRollout(dir: string, suffix: string, depth = 0): string | unde
     const path = join(dir, entry.name);
     if (depth === 3) {
       if (entry.name.startsWith("rollout-") && entry.name.endsWith(suffix)) return path;
-    } else if (entry.isDirectory() || entry.isSymbolicLink()) {
+    } else if (entry.isDirectory()) {
       // Do not turn an unreadable or linked traversal into a missing session.
       if (!sessionSourceExists(path, true)) throw new SessionCopyError("source_changed");
       const hit = findCloneRollout(path, suffix, depth + 1);
@@ -611,7 +625,20 @@ type SessionCopyInput = {
   targetNodeDir: string;
   home: string;
   copies?: SessionCopies;
+  warn?: () => void;
 };
+
+/** Only the explicitly selected home vendor roots may be resolved through links. */
+function vendorSessionRoot(path: string): string | undefined {
+  try {
+    const canonical = realpathSync.native(path);
+    assertClonePath(canonical, true);
+    return canonical;
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return undefined;
+    throw e;
+  }
+}
 
 export function copySessionTranscript(input: SessionCopyInput): boolean {
   try { return copySessionTranscriptChecked(input); } catch { return false; }
@@ -623,15 +650,18 @@ function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<str
   const copies = input.copies ?? new Map();
   const home = realpathSync.native(input.home);
   if (input.runtime === "claude-agent-sdk" || input.runtime === "claude-code-cli") {
-    const from = claudeTranscriptPath(home, input.sourceWorkdir, input.sessionId);
-    const to = claudeTranscriptPath(home, input.targetWorkdir, input.sessionId);
+    const root = vendorSessionRoot(join(home, ".claude", "projects"));
+    if (!root) return false;
+    const from = join(root, encodeCwd(input.sourceWorkdir), `${input.sessionId}.jsonl`);
+    const to = join(root, encodeCwd(input.targetWorkdir), `${input.sessionId}.jsonl`);
     if (!sessionSourceExists(from, false)) return false;
     return same || copyFilePrivate(from, to, copies, created);
   }
   if (input.runtime === "codex-sdk" || input.runtime === "codex-app-server") {
-    const homes = [join(input.sourceNodeDir, "codex-home"), join(home, ".codex")];
-    for (const home of homes) {
-      const sessionsRoot = join(home, "sessions");
+    const roots = [join(input.sourceNodeDir, "codex-home", "sessions"), join(home, ".codex", "sessions")];
+    for (const [i, path] of roots.entries()) {
+      const sessionsRoot = i === 0 ? path : vendorSessionRoot(path);
+      if (!sessionsRoot) continue;
       if (!sessionSourceExists(sessionsRoot, true)) continue;
       const file = findCloneRollout(sessionsRoot, `-${input.sessionId}.jsonl`);
       if (!file) continue;
@@ -643,10 +673,12 @@ function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<str
     return false;
   }
   if (input.runtime === "grok-build-acp" || input.runtime === "grok-build-cli") {
-    const from = join(home, ".grok", "sessions", encodeURIComponent(resolve(input.sourceWorkdir)), input.sessionId);
-    const to = join(home, ".grok", "sessions", encodeURIComponent(resolve(input.targetWorkdir)), input.sessionId);
+    const root = vendorSessionRoot(join(home, ".grok", "sessions"));
+    if (!root) return false;
+    const from = join(root, encodeURIComponent(resolve(input.sourceWorkdir)), input.sessionId);
+    const to = join(root, encodeURIComponent(resolve(input.targetWorkdir)), input.sessionId);
     if (!sessionSourceExists(from, true)) return false;
-    return same || copyDirNoSymlink(from, to, copies, created) > 0;
+    return same || copyDirNoSymlink(from, to, copies, input.warn ?? (() => {}), created) > 0;
   }
   return false;
 }
@@ -851,10 +883,12 @@ export async function handleCloneNodeDoorbell(
     verified = verifyCloneSource(deps.workDir, alias, sourceNodeId);
   } catch (e: any) {
     const msg = ["source_identity_mismatch", "source_path_unsafe", "source_changed_since_registration", "source_os_unsupported"].includes(e?.message)
-      ? e.message : e?.code === "ELOOP" || e?.code === "ENOTDIR" ? "source_path_unsafe" : "source_config_missing";
+      ? e.message : e?.code === "EACCES" || e?.code === "EPERM" ? "source_permission_denied"
+        : e?.code === "ELOOP" || e?.code === "ENOTDIR" ? "source_path_unsafe" : "source_config_missing";
     deps.warn(`[clone-node] ${msg}`);
     const hint = typeof sourceNodeId !== "string" || !sourceNodeId.trim() ? "Upgrade the Hub to a version that sends the source node ID, then retry Fork."
       : msg === "source_os_unsupported" ? "This drive is not supported. Move the source node to a local NTFS drive and re-register it."
+      : msg === "source_permission_denied" ? "Allow the daemon account to traverse source directories and read the source configuration, then retry Fork."
       : "Check the source node configuration and re-register the source before retrying Fork.";
     await deps.callCommHub("ack_create_request", {
       request_id, status: "failed", error: `${msg}: ${hint}`,
@@ -936,7 +970,7 @@ export async function handleCloneNodeDoorbell(
     try {
       transcriptFound = copySessionTranscriptChecked({ runtime, sessionId: picked.id, sourceWorkdir,
         targetWorkdir: childWorkDir, sourceNodeDir, targetNodeDir: childDir, home,
-        copies: sessionCopiesFor(request_id) }, created);
+        copies: sessionCopiesFor(request_id), warn: () => deps.warn("[clone-node] Skipped an unsupported Grok session file.") }, created);
     } catch (e) {
       cleanup();
       const reason = e instanceof SessionCopyError ? e.reason : "read_or_write";

@@ -26,7 +26,7 @@ export function assertClonePath(path: string, directory: boolean): BigIntStats {
   return leaf;
 }
 
-export function withCloneFile<T>(path: string, use: (fd: number, opened: BigIntStats) => T, privateFile = false): T {
+function withCloneFile<T>(path: string, use: (fd: number, opened: BigIntStats) => T, privateFile = false, allowOwnedLinks = false): T {
   if (privateFile && process.platform === "win32") throw Error("source_secret_permissions_unverified");
   const before = assertClonePath(path, false);
   const parents: number[] = [];
@@ -34,7 +34,8 @@ export function withCloneFile<T>(path: string, use: (fd: number, opened: BigIntS
   try {
     let openPath = path;
     if (process.platform === "linux") {
-      const dirFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+      const O_PATH = 0o10000000; // Linux: pin ancestors without requiring directory read permission.
+      const dirFlags = O_PATH | constants.O_DIRECTORY | constants.O_NOFOLLOW;
       parents.push(openSync("/", dirFlags));
       for (const part of dirname(path).split(sep).filter(Boolean)) {
         parents.push(openSync(`/proc/self/fd/${parents.at(-1)}/${part}`, dirFlags));
@@ -43,14 +44,16 @@ export function withCloneFile<T>(path: string, use: (fd: number, opened: BigIntS
     }
     fd = openSync(openPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     const opened = fstatSync(fd, { bigint: true });
-    if (!opened.isFile() || opened.nlink !== 1n ||
+    if (!opened.isFile() || opened.nlink < 1n || (!allowOwnedLinks && opened.nlink !== 1n) ||
+        (allowOwnedLinks && process.getuid && opened.uid !== BigInt(process.getuid())) ||
         (privateFile && ((opened.mode & 0o077n) !== 0n || Number(opened.uid) !== process.getuid?.()))) throw Error("source_path_unsafe");
     if (opened.uid !== before.uid || !sameCloneFile(before, opened) ||
         !sameCloneFile(opened, assertClonePath(path, false))) throw Error("source_changed_since_registration");
     if (process.platform === "linux" && realpathSync.native(`/proc/self/fd/${fd}`) !== path) throw Error("source_path_unsafe");
     const result = use(fd, opened);
     const after = fstatSync(fd, { bigint: true });
-    if (!sameCloneFile(after, assertClonePath(path, false)) || !sameCloneFile(after, opened) || after.nlink !== 1n || after.uid !== opened.uid)
+    if (!sameCloneFile(after, assertClonePath(path, false)) || !sameCloneFile(after, opened) || after.nlink < 1n ||
+        (!allowOwnedLinks && after.nlink !== 1n) || after.uid !== opened.uid)
       throw Error("source_changed_since_registration");
     return result;
   } finally {
@@ -61,6 +64,14 @@ export function withCloneFile<T>(path: string, use: (fd: number, opened: BigIntS
 
 /** Config/registry/secret state must not change while being read. */
 export function readCloneFile(path: string, maxBytes: number, privateFile = false): Buffer {
+  return readStable(path, maxBytes, privateFile, false);
+}
+
+export function readCloneInstructions(path: string, maxBytes: number): Buffer {
+  return readStable(path, maxBytes, false, true);
+}
+
+function readStable(path: string, maxBytes: number, privateFile: boolean, allowOwnedLinks: boolean): Buffer {
   return withCloneFile(path, (fd, opened) => {
     if (opened.size > BigInt(maxBytes)) throw Error("source_path_unsafe");
     const data = Buffer.allocUnsafe(Number(opened.size) + 1);
@@ -74,13 +85,12 @@ export function readCloneFile(path: string, maxBytes: number, privateFile = fals
     if (BigInt(length) !== opened.size || after.ctimeNs !== opened.ctimeNs || after.mtimeNs !== opened.mtimeNs)
       throw Error("source_changed_since_registration");
     return data.subarray(0, length);
-  }, privateFile);
+  }, privateFile, allowOwnedLinks);
 }
 
 /** Fixed-length snapshot of append-only vendor state, with bounded memory. */
 export function streamCloneSnapshot(path: string, out: number, jsonl: boolean): void {
   withCloneFile(path, (fd, opened) => {
-    if (process.getuid && opened.uid !== BigInt(process.getuid())) throw Error("source_path_unsafe");
     const buf = Buffer.allocUnsafe(256 * 1024);
     let offset = 0n;
     let complete = 0n;
@@ -105,5 +115,5 @@ export function streamCloneSnapshot(path: string, out: number, jsonl: boolean): 
       if (complete > BigInt(Number.MAX_SAFE_INTEGER)) throw Error("session_size_unsupported");
       ftruncateSync(out, Number(complete));
     }
-  });
+  }, false, true);
 }
