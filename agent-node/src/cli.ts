@@ -19,9 +19,15 @@ import {
 } from "./runtime/opencode-v2-native-provider";
 import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
 import {
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+  ANET_MANAGED_NODE_ID_ENV,
+  clearActiveTurnMarker,
   countLiveOrphanManagedChildren,
+  markActiveTurnStarted,
   reclaimOrphanManagedChildren,
 } from "./runtime/managed-child-registry";
+import { getProcessBootId } from "./runtime/vault-grants";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -725,6 +731,7 @@ let opencodeSkippedProviders: SkippedOpenCodeV2Provider[] = [];
 let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
 let vaultSyncBootState: "synced" | "offline_fallback" | "timeout_fallback" | null = null;
 let prestartSecretRevoked = false;
+let preStartRuntimePhase = true;
 let bootOuterEnvKeys: ReadonlySet<string> = new Set();
 let bootShadowedSecretKeys: ReadonlySet<string> = new Set();
 const initialManagedSecretKeys = new Set<string>();
@@ -740,6 +747,15 @@ try {
     initialEnvKeys: bootOuterEnvKeys,
     configEnv: fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env : null,
   });
+  // Stamp non-secret node/boot ownership markers AFTER capturing bootOuterEnvKeys
+  // so every owned child (resident or per-turn: claude-agent-sdk, antigravity-acp,
+  // grok-build-acp, codex, opencode) carries verifiable /proc/<pid>/environ provenance
+  // for fail-closed SIGKILL orphan verification without polluting secret shadowing.
+  if (fileConfig.role !== "host_supervisor") {
+    if (fileConfig.node_id) process.env[ANET_MANAGED_NODE_ID_ENV] = String(fileConfig.node_id);
+    process.env[ANET_MANAGED_BOOT_ID_ENV] = getProcessBootId();
+    if (nodeSecretsDir) process.env[ANET_MANAGED_NODE_DIR_ENV] = nodeSecretsDir;
+  }
 } catch (e: any) {
   console.error(`[agent-node] ${e?.message || e}`);
   process.exit(1);
@@ -3332,6 +3348,7 @@ function restoreStatusAfterStartGate(prev: { status: string; task?: string }): v
 async function ensureCodexAppServerSession(): Promise<
   import("./runtime/codex-app-server/runtime").CodexAppServerRuntimeSession
 > {
+  preStartRuntimePhase = false;
   const { openCodexAppServerRuntime } = await import("./runtime/codex-app-server/runtime");
   const existingSession = codexAppServerSessionManager.current();
   if (existingSession && !existingSession.isRunning) {
@@ -5166,6 +5183,7 @@ async function processWithOpencode(
 async function ensureOpencodeCopresenceRuntime(): Promise<
   import("./runtime/opencode-copresence/runtime").OpenCodeCopresenceSession
 > {
+  preStartRuntimePhase = false;
   if (opencodeCopresenceSession?.isRunning) return opencodeCopresenceSession;
   if (fileConfig.sourceDelivery && opencodeCopresenceSession) throw Error("source_resume_no_reopen_rotation_required");
   if (opencodeBorrowedCli && opencodeCopresenceSession) {
@@ -5607,6 +5625,8 @@ async function processWithAntigravity(
     onSubmitted: evidence?.submitted,
     onConsumed: evidence?.consumed,
     onStderr: (line) => { observeInteractivePrompt(line); debug(`[agy-stderr] ${line}`); },
+    nodeDir: nodeSecretsDir || NODE_DIR || undefined,
+    warn,
   });
 
   const recordAgyModel = (result: { effectiveModel?: string; modelSource?: "readback" | "set_model" | "argv" | "default" }) => {
@@ -5856,6 +5876,8 @@ async function processWithGrok(
         defaultMs: 15000,
       }).valueMs,
       onSession: (newSessionId) => writebackGrokSession(newSessionId),
+      nodeDir: nodeSecretsDir || NODE_DIR || undefined,
+      warn,
       onEvent: (event, state) => {
         // #1917 ① — the ACP session/update stream is the activity signal the
         // node log never showed. `onEvent` hands us the raw notification and
@@ -6943,6 +6965,7 @@ function think(
     // #142 — track in-flight task count for per-agent telemetry. thinkQueue
     // serializes so the counter is mostly 0 or 1, but the increment/decrement
     // pattern is still correct under future concurrency changes.
+    preStartRuntimePhase = false;
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
     try {
@@ -7100,6 +7123,16 @@ async function processTask(
   log(`→ processing [${RUNTIME}]${images?.length ? ` +${images.length} image(s)` : ""}${taskLogSuffix}`);
   // #668 — 上报的正文必须和 tasks.content 全字相等，hub 才会把这行标成 running
   // 并写 started_at。200 字预览对不上长任务。
+  if (activeTurnDepth === 0 && fileConfig.role !== "host_supervisor") {
+    const activeTurnDir = nodeSecretsDir || NODE_DIR;
+    if (activeTurnDir) {
+      markActiveTurnStarted(activeTurnDir, {
+        runtime: RUNTIME,
+        nodeId: fileConfig.node_id ? String(fileConfig.node_id) : undefined,
+        warn,
+      });
+    }
+  }
   activeTurnDepth++;
   activeTurnTask = hubStatusTask(runtimeTask); // board668-inflight-task
   await reportStatus("working", activeTurnTask).catch(() => {});
@@ -7198,6 +7231,10 @@ async function processTask(
     activeTurnDepth = Math.max(0, activeTurnDepth - 1);
     if (activeTurnDepth === 0) {
       activeTurnTask = null;
+      if (fileConfig.role !== "host_supervisor") {
+        const activeTurnDir = nodeSecretsDir || NODE_DIR;
+        if (activeTurnDir) clearActiveTurnMarker(activeTurnDir, undefined, warn);
+      }
       if (hotSecretsController?.hasPending()) {
         const flushed = await hotSecretsController.flushPendingOnIdle().catch(() => false);
         if (flushed && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
@@ -9626,7 +9663,12 @@ if (Object.keys(sourceLanes).length > 0
 if (fileConfig.role !== "host_supervisor") {
   const managedChildDir = nodeSecretsDir || NODE_DIR;
   if (managedChildDir) {
-    await reclaimOrphanManagedChildren(managedChildDir, { log, warn }).catch((e: any) => {
+    if (!process.env[ANET_MANAGED_NODE_DIR_ENV]) process.env[ANET_MANAGED_NODE_DIR_ENV] = managedChildDir;
+    await reclaimOrphanManagedChildren(managedChildDir, {
+      nodeId: fileConfig.node_id ? String(fileConfig.node_id) : undefined,
+      log,
+      warn,
+    }).catch((e: any) => {
       warn(`[managed-children] startup orphan check failed: ${e?.message || e}`);
     });
   }
@@ -9658,9 +9700,13 @@ if (
       hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
       onSecretChanged: hotSecretsController
         ? async (info) => {
-            const act = await hotSecretsController.applyBeforeRuntimeStart(info, {
-              liveOrphanChildren: countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
-            });
+            // Repro JA/JB: Once pre-start phase ends (timeout or any runtime spawn begins),
+            // NEVER report pre-start `hot_applied`; fall back to live `applyAfterPersist`.
+            const act = preStartRuntimePhase
+              ? await hotSecretsController.applyBeforeRuntimeStart(info, {
+                  liveOrphanChildren: countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+                })
+              : await hotSecretsController.applyAfterPersist(info);
             if (info.action === "delete" && info.key && !process.env[info.key]) {
               prestartSecretRevoked = true;
               const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
@@ -9690,7 +9736,11 @@ if (
     vaultSyncBootState = "offline_fallback";
     warn("[vault-grants] pre-start sync unavailable; booting with existing disk grants");
     void reportStatus("idle").catch(() => {});
+  } finally {
+    preStartRuntimePhase = false;
   }
+} else {
+  preStartRuntimePhase = false;
 }
 
 // Subscribe before the human TUI starts. Lazy-on-first-task attachment can

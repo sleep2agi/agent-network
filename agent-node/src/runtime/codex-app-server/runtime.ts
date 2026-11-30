@@ -28,7 +28,13 @@ import { nodeRolloutGuard, OWNED_APPSERVER_POINT_AT_NEWER_CODEX } from "../codex
 import { describeMissingOrdinalFailure, PAGINATED_ROLLOUT_MIN_CODEX, probeCodexVersionCached } from "../codex-rollout-history-guard";
 import { resolveTimeoutEnvMs } from "./timeout-env";
 import { verifyProcessTreeCodexHome, type ProcReader } from "../../codex-home-enforce";
-import { registerManagedChild, unregisterManagedChild } from "../managed-child-registry";
+import {
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+  registerManagedChild,
+  unregisterManagedChild,
+} from "../managed-child-registry";
+import { getProcessBootId } from "../vault-grants";
 import {
   CAPACITY_RETRY_EXHAUSTED_TEXT,
   CAPACITY_RETRY_LIMIT,
@@ -266,6 +272,10 @@ export async function openCodexAppServerRuntime(opts: {
           ? { ...process.env, [COMMHUB_MCP_TOKEN_ENV]: opts.commhubToken }
           : { ...process.env };
         if (opts.codexHome) childEnv.CODEX_HOME = opts.codexHome;
+        if (opts.nodeDir) {
+          if (!childEnv[ANET_MANAGED_NODE_DIR_ENV]) childEnv[ANET_MANAGED_NODE_DIR_ENV] = opts.nodeDir;
+          if (!childEnv[ANET_MANAGED_BOOT_ID_ENV]) childEnv[ANET_MANAGED_BOOT_ID_ENV] = getProcessBootId();
+        }
         log(`[codex-app-server] spawning ${binary} ${spawnArgs.join(" ")}${wireCommhub ? " (+commhub MCP)" : ""}`);
         proc = spawn(binary, spawnArgs, {
           stdio: ["ignore", "pipe", "pipe"],
@@ -276,11 +286,12 @@ export async function openCodexAppServerRuntime(opts: {
               kind: "codex-app-server",
               pid: proc.pid,
               detached: false,
+              warn,
             })
           : null;
         proc.once("exit", () => {
           if (opts.nodeDir && managedCodexRecord) {
-            unregisterManagedChild(opts.nodeDir, managedCodexRecord.pid, managedCodexRecord.startTicks);
+            unregisterManagedChild(opts.nodeDir, managedCodexRecord.pid, managedCodexRecord.startTicks, warn);
           }
         });
         proc.stderr?.on("data", (d) =>

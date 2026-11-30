@@ -78,6 +78,10 @@ export interface GrokAcpTurnOptions {
   binary?: string;
   /** ACP 子进程的 argv（默认 `grok agent stdio`）；agy 传 ["acp"]。 */
   argv?: string[];
+  /** Node state dir for registering owned per-turn ACP child PID (SIGKILL orphan reclamation). */
+  nodeDir?: string;
+  /** Optional warning sink for managed-child persistence diagnostics. */
+  warn?: (msg: string) => void;
   /**
    * 运行时标签，只用于错误文案（`grok` / `antigravity`）。默认 `grok`；
    * agy 这条链必须传 `antigravity`，否则报错会把人指向 `~/.grok/sessions/`
@@ -314,7 +318,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
   if (opts.onStderr) client.on("stderr", onStderr);
 
   try {
-    client.start({ cwd: opts.cwd, env: childEnv, binary: opts.binary, model: opts.model, argv: opts.argv });
+    client.start({ cwd: opts.cwd, env: childEnv, binary: opts.binary, model: opts.model, argv: opts.argv, nodeDir: opts.nodeDir, warn: opts.warn });
 
     // #205 RFC-021 Path A — request Grok backend tools (X search, video
     // gen, web search/fetch) via _meta capability hint. ACP spec has no
