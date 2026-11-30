@@ -28,7 +28,6 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   unlinkSync,
   writeFileSync,
   type BigIntStats,
@@ -52,6 +51,7 @@ import {
 import { writeCreatedOpencodeProfile } from "./opencode-create-profile.js";
 import { validScopedSecretKey } from "../shared/scoped-secret-contract.js";
 import { parseWindowsAclProbe, readWindowsAcl } from "../shared/private-file.js";
+import { renameOverExistingSync } from "../shared/windows-rename-retry.js";
 
 /** Same rule as agent-network/src/project-key.ts encodeCwd (claude-code's project dir). */
 export function encodeCwd(cwd: string): string {
@@ -504,7 +504,7 @@ function copyFilePrivate(from: string, to: string, copies: SessionCopies): boole
       if (!own || !previous.isFile() || previous.nlink !== 1n || previous.uid !== own.uid ||
           previous.mtimeNs !== own.mtimeNs || previous.ctimeNs !== own.ctimeNs || !sameCloneFile(own, previous)) return false;
       if (process.getuid && (parent.uid !== BigInt(process.getuid()) || (parent.mode & 0o022n) !== 0n)) return false;
-      renameSync(temp, to);
+      renameOverExistingSync(temp, to);
       temp = undefined;
     } else {
       linkSync(temp, to); // Atomic no-clobber publication of a new file.
