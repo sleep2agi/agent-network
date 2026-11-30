@@ -6,7 +6,7 @@ import { parseDbTimestampMs } from "./db-timestamp.js";
 import { activeNodeTokenIds } from "./node-token-identity.js";
 
 type Node = { node_id: string; alias: string; network_id: string; owner_user_id: string | null; hostname: string | null; config_snapshot: string | null };
-type Binding = { request_id: string; network_id: string; node_id: string; daemon_node_id: string; workdir: string; requested_by: string; status: string; error: string | null; binding_mode?: string | null };
+type Binding = { request_id: string; network_id: string; node_id: string; daemon_node_id: string; workdir: string; requested_by: string; status: string; error: string | null; binding_mode?: string | null; created_at: number; updated_at: number };
 export type BindingMode = "lifecycle" | "registration_only";
 export const ADOPT_REGISTRATION_ONLY = "adopt_registration_only";
 export function readBindingMode(value: unknown): BindingMode {
@@ -89,7 +89,7 @@ export function requestAdopt(ctx: Human, args: { node_id: string; daemon_node_id
   const refused = daemonReady(daemon, node);
   if (refused) return fail(refused);
   const now = Date.now();
-  const binding: Binding = { ...args, request_id: `adopt_${uuidv4()}`, network_id: node.network_id, requested_by: ctx.userId, status: "pending", error: null };
+  const binding: Binding = { ...args, request_id: `adopt_${uuidv4()}`, network_id: node.network_id, requested_by: ctx.userId, status: "pending", error: null, created_at: now, updated_at: now };
   const inserted = db.transaction(() => {
     const result = db.run(`INSERT INTO node_daemon_bindings(request_id,network_id,node_id,daemon_node_id,workdir,requested_by,status,created_at,updated_at)
       VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?7) ON CONFLICT DO NOTHING`,
@@ -114,7 +114,10 @@ export function getAdopt(caller: Daemon, requestId: string) {
   if (binding.status !== "pending") return fail("request_not_pending");
   const node = db.get<Node>("SELECT * FROM nodes WHERE node_id=?1 AND network_id=?2", binding.node_id, binding.network_id);
   if (!node) return fail("node_not_found");
-  return { ok: true, ...binding, binding_mode: readBindingMode(binding.binding_mode), alias: node.alias };
+  // Keep the daemon pull contract stable. Registration-mode negotiation is a
+  // separate wire change; database columns must not leak into this response.
+  const { request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, error, created_at, updated_at } = binding;
+  return { ok: true, request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, error, created_at, updated_at, alias: node.alias };
 }
 export function ackAdopt(caller: Daemon, args: { request_id: string; status: "adopted" | "refused"; error?: string; binding_mode?: BindingMode }) {
   if (!caller.ok) return fail(caller.error);

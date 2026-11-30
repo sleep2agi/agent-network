@@ -46,7 +46,9 @@ test("unbound node_ cannot use an explicitly supplied daemon (witnessed red on m
 test("two-phase binding, daemon-bound pull, controllable map, adopted delete refused", async () => {
   const r = await request(); expect(r.ok).toBe(true);
   expect(await call(handlers().stop_node, { child_node_id: CHILD, daemon_node_id: DAEMON, network_id: NET })).toMatchObject({ ok: false });
-  expect(await call(handlers("daemon").get_adopt_request, { request_id: r.request_id })).toMatchObject({ ok: true, node_id: CHILD, alias: "adoption-child", workdir: "/workspace/project" });
+  const pulled = await call(handlers("daemon").get_adopt_request, { request_id: r.request_id });
+  expect(pulled).toMatchObject({ ok: true, node_id: CHILD, alias: "adoption-child", workdir: "/workspace/project" });
+  expect(Object.keys(pulled).sort()).toEqual(["alias", "created_at", "daemon_node_id", "error", "network_id", "node_id", "ok", "request_id", "requested_by", "status", "updated_at", "workdir"]);
   expect(await call(handlers().get_adopt_request, { request_id: r.request_id })).toMatchObject({ ok: false });
   expect(await call(handlers("daemon").ack_adopt_request, { request_id: r.request_id, status: "adopted" })).toMatchObject({ ok: true });
   expect((await call(handlers("daemon").list_my_children)).children).toContainEqual({ child_node_id: CHILD, alias: "adoption-child", lifecycle_state: "active", managed: "adopted", binding_request_id: r.request_id });
