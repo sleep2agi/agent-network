@@ -9,7 +9,7 @@
 // 少了 ②，这个计数就退化成「过期了多少条」——而那是另一个更没用的数。
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { db } from "./db.js";
-import { neverConsumedExpiryCounters, noteNeverConsumedExpiry, resetNeverConsumedExpiryCountersForTest } from "./expiry-counters.js";
+import { neverConsumedExpiryCounters, noteNeverConsumedExpiry, persistentNeverConsumedExpiries, resetNeverConsumedExpiryCountersForTest } from "./expiry-counters.js";
 import { patrolExpiredTasks } from "./server.js";
 
 const NET = "net_expiry_cnt";
@@ -24,6 +24,7 @@ function seedTask(id: string, opts: { toName: string; consumed: boolean; expired
 }
 
 function cleanup() {
+  try { db.run("DELETE FROM task_late_replies WHERE network_id = ?1", [NET]); } catch {}
   try { db.run("DELETE FROM tasks WHERE network_id = ?1", [NET]); } catch {}
 }
 
@@ -283,5 +284,157 @@ describe("2026-11-16 内存计数只数「最后一次回复之后」的那几�
     expect(c.recent_at?.tma.length).toBe(16);
     expect(c.recent_at?.tma[15]).toBe(iso(NOW + 19 * 1000));
     expect(c.last_at.tma).toBe(iso(NOW + 19 * 1000));
+  });
+});
+
+describe("#5893 现场复现：纳管 task_late_replies + cancel_task/expired-hygiene 解除内存假锁", () => {
+  const NOW = Date.parse("2026-11-30T19:46:00.000Z");
+  const sqlite = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 19);
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const memAt = (alias: string, times: number[]) => ({
+    since: "2026-11-30T12:00:00.000Z",
+    total: times.length,
+    by_node: { [alias]: times.length },
+    last_at: { [alias]: iso(times[times.length - 1]) },
+    recent_at: { [alias]: times.map(iso) },
+  });
+
+  test("🔴 复现①：连续 3 条巡检过期锁闸后，节点发 task_late_replies(replied) ⇒ 立即清闸放行", () => {
+    seedTask("t_5893_lr_1", { toName: "tma-live", consumed: false });
+    seedTask("t_5893_lr_2", { toName: "tma-live", consumed: false });
+    seedTask("t_5893_lr_3", { toName: "tma-live", consumed: false });
+    patrolExpiredTasks();
+
+    const before = neverConsumeGate({
+      alias: "tma-live",
+      counters: neverConsumedExpiryCounters(),
+      force: false,
+      forceAllowed: false,
+      persistent: persistentNeverConsumedExpiries(db, "tma-live", NET),
+    });
+    expect(before.ok).toBe(false);
+
+    // 节点迟到回复（即使与 patrolExpiredTasks 在同一秒内，SQLite datetime('now') 截断毫秒也能清闸）
+    db.run(
+      `INSERT INTO task_late_replies (late_reply_id, inbox_id, task_id, network_id, from_node_id, thread_id, turn_id, status, result)
+       VALUES ('lr_5893_1', 'inb_5893_1', 't_5893_lr_1', ?1, 'n_tma', 'th_1', 'turn_1', 'replied', 'done late')`,
+      [NET],
+    );
+
+    const after = neverConsumeGate({
+      alias: "tma-live",
+      counters: neverConsumedExpiryCounters(),
+      force: false,
+      forceAllowed: false,
+      persistent: persistentNeverConsumedExpiries(db, "tma-live", NET),
+    });
+    expect(after.ok).toBe(true);
+  });
+
+  test("🔴 复现②：连续 3 条巡检过期后被 cancel_task/expired-hygiene 清理至 <3 ⇒ 解除内存假锁立即放行", () => {
+    seedTask("t_5893_hyg_1", { toName: "tma-hygiene", consumed: false });
+    seedTask("t_5893_hyg_2", { toName: "tma-hygiene", consumed: false });
+    seedTask("t_5893_hyg_3", { toName: "tma-hygiene", consumed: false });
+    patrolExpiredTasks();
+
+    const locked = neverConsumeGate({
+      alias: "tma-hygiene",
+      counters: neverConsumedExpiryCounters(),
+      force: false,
+      forceAllowed: false,
+      persistent: persistentNeverConsumedExpiries(db, "tma-hygiene", NET),
+    });
+    expect(locked.ok).toBe(false);
+
+    // 模拟 cancel_task / expired-hygiene 把过期行取消掉，DB 未取消过期行归零（< 3）
+    db.run(
+      `UPDATE tasks SET status = 'cancelled', result = 'expired-hygiene', completed_at = datetime('now')
+        WHERE network_id = ?1 AND to_name = 'tma-hygiene' AND status = 'expired'`,
+      [NET],
+    );
+
+    const unlocked = neverConsumeGate({
+      alias: "tma-hygiene",
+      counters: neverConsumedExpiryCounters(),
+      force: false,
+      forceAllowed: false,
+      persistent: persistentNeverConsumedExpiries(db, "tma-hygiene", NET),
+    });
+    expect(unlocked.ok).toBe(true);
+  });
+
+  test("🔴 负例：4 条过期仅取消 1 条（DB 仍剩 3 条未取消且无回复）⇒ 仍严格拒发 target_never_consumes", () => {
+    seedTask("t_5893_neg_1", { toName: "tma-dead", consumed: false });
+    seedTask("t_5893_neg_2", { toName: "tma-dead", consumed: false });
+    seedTask("t_5893_neg_3", { toName: "tma-dead", consumed: false });
+    seedTask("t_5893_neg_4", { toName: "tma-dead", consumed: false });
+    patrolExpiredTasks();
+
+    db.run(
+      `UPDATE tasks SET status = 'cancelled', result = 'expired-hygiene', completed_at = datetime('now')
+        WHERE task_id = 't_5893_neg_1'`,
+    );
+
+    const r = neverConsumeGate({
+      alias: "tma-dead",
+      counters: neverConsumedExpiryCounters(),
+      force: false,
+      forceAllowed: false,
+      persistent: persistentNeverConsumedExpiries(db, "tma-dead", NET),
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toBe("target_never_consumes");
+      expect(r.expiries).toBe(3);
+    }
+  });
+
+  test("清理边界后只新增 1 次过期 ⇒ 放行；清理边界后再连续过期 3 次 ⇒ 再次拒发", () => {
+    const m = 60_000;
+    const cancelAt = sqlite(NOW - 30 * m);
+
+    const oneAfter = neverConsumeGate({
+      alias: "tma",
+      counters: memAt("tma", [NOW - 60 * m, NOW - 50 * m, NOW - 40 * m, NOW - 10 * m]),
+      force: false,
+      forceAllowed: true,
+      now: NOW,
+      persistent: { expiries: 1, last_at: sqlite(NOW - 10 * m), last_reply_at: null, last_cancelled_at: cancelAt },
+    });
+    expect(oneAfter.ok).toBe(true);
+
+    const threeAfter = neverConsumeGate({
+      alias: "tma",
+      counters: memAt("tma", [NOW - 60 * m, NOW - 20 * m, NOW - 15 * m, NOW - 10 * m]),
+      force: false,
+      forceAllowed: true,
+      now: NOW,
+      persistent: { expiries: 3, last_at: sqlite(NOW - 10 * m), last_reply_at: null, last_cancelled_at: cancelAt },
+    });
+    expect(threeAfter.ok).toBe(false);
+    if (!threeAfter.ok) expect(threeAfter.expiries).toBe(3);
+  });
+
+  test("SQLite 整秒边界与毫秒级内存时间戳：同秒清理放行，次秒起新增过期继续计数", () => {
+    const sec = Date.parse("2026-11-30T19:46:00.000Z");
+    const sameSec = neverConsumeGate({
+      alias: "tma",
+      counters: memAt("tma", [sec + 100, sec + 300, sec + 650]),
+      force: false,
+      forceAllowed: true,
+      now: sec + 900,
+      persistent: { expiries: 0, last_at: null, last_reply_at: null, last_cancelled_at: "2026-11-30 19:46:00" },
+    });
+    expect(sameSec.ok).toBe(true);
+
+    const nextSec = neverConsumeGate({
+      alias: "tma",
+      counters: memAt("tma", [sec + 1000, sec + 2000, sec + 3000]),
+      force: false,
+      forceAllowed: true,
+      now: sec + 5000,
+      persistent: { expiries: 0, last_at: null, last_reply_at: null, last_cancelled_at: "2026-11-30 19:46:00" },
+    });
+    expect(nextSec.ok).toBe(false);
   });
 });
