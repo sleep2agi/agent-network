@@ -14,7 +14,13 @@ import { join } from "node:path";
 import { createHotSecretController } from "./hot-secrets";
 import { LAUNCH_HEALTH_FILE } from "./opencode-copresence/launcher-health";
 import { sealSecretForNode } from "./secret-envelope";
-import { operateVaultGrants, preStartSyncVaultGrants, reconcileVaultGrants } from "./vault-grants";
+import {
+  operateVaultGrants,
+  preStartSyncVaultGrants,
+  readRevokedVaultKeyNames,
+  reconcileVaultGrants,
+  REVOKED_VAULT_KEYS_FILE,
+} from "./vault-grants";
 
 const FAKE_V2 = join(import.meta.dir, "opencode-copresence", "fixtures", "fake-opencode-v2.ts");
 const AGENT_NODE_ENTRY = join(import.meta.dir, "..", "cli.ts");
@@ -472,4 +478,230 @@ describe("pre-start vault-grants sync before resident serve (P1 ③)", () => {
       expect(activations).toEqual(["hot_applied"]);
     }
   }, 15_000);
+
+  test("Item 3: timeout AFTER operateVaultGrants persists does NOT abort; routes callbacks via applyAfterPersist and completes ACK", async () => {
+    const mkd = (nodeId: string) => {
+      const d = mkdtempSync(join(tmpdir(), "p1-post-persist-"));
+      dirs.push(d);
+      writeFileSync(join(d, "config.json"), JSON.stringify({ node_id: nodeId, network_id: "net_pp" }), { mode: 0o600 });
+      return d;
+    };
+
+    // Case A (hot-capable runtime, e.g. claude/codex):
+    // Hub answers fast -> operateVaultGrants persists grant v1 -> slow callback pushes past timeoutMs.
+    // Startup unblocks with "timeout", remaining/straddling callback runs via applyAfterPersist
+    // updating live env immediately, AND Hub receives the ACK (grant does NOT stick in pending_sync!).
+    {
+      const nodeId = "node_pp_hot";
+      const d = mkd(nodeId);
+      const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+      const ctrl = createHotSecretController({
+        nodeDir: d,
+        env,
+        shadowedKeys: new Set(),
+        initialManagedKeys: [],
+        hotCapable: true,
+        isBusy: () => false,
+      });
+      const acks: any[] = [];
+      const postTimeoutKeys: string[] = [];
+      const hub = async (name: string, args: Record<string, unknown>) => {
+        if (name === "pull_daemon_provider_snapshots") {
+          return {
+            ok: true,
+            sealed: false,
+            upserts: [
+              { grant_id: "g_pp_1", vault_key: "K1", env_name: "ZZ_PP_K1", version: 1, value: "NEW_VAL_1" },
+              { grant_id: "g_pp_2", vault_key: "K2", env_name: "ZZ_PP_K2", version: 1, value: "NEW_VAL_2" },
+            ],
+            deletes: [],
+            revoked_env_names: [],
+          };
+        }
+        if (name === "ack_daemon_provider_snapshot") {
+          acks.push(args.snapshot);
+        }
+        return { ok: true };
+      };
+
+      const outcome = await preStartSyncVaultGrants({
+        callCommHub: hub,
+        nodeDir: d,
+        nodeId,
+        networkId: "net_pp",
+        warn: () => {},
+        timeoutMs: 200,
+        onSecretChanged: async (info) => {
+          // Simulate slow first pre-start callback straddling past 200ms timeout AFTER persist.
+          await new Promise((r) => setTimeout(r, 320));
+          return ctrl.applyBeforeRuntimeStart(info);
+        },
+        onSecretChangedAfterTimeout: async (info) => {
+          if (info.key) postTimeoutKeys.push(info.key);
+          return ctrl.applyAfterPersist(info);
+        },
+      });
+      expect(outcome).toBe("timeout");
+      // Disk was already persisted before timeout.
+      expect(existsSync(join(d, "vault-grants.json"))).toBe(true);
+
+      // Wait for background post-persist callbacks + ACK to settle.
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline && acks.length === 0) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(acks.length).toBe(1);
+      // Both keys ran through live applyAfterPersist and updated live env immediately!
+      expect(postTimeoutKeys).toEqual(["ZZ_PP_K1", "ZZ_PP_K2"]);
+      expect(env.ZZ_PP_K1).toBe("NEW_VAL_1");
+      expect(env.ZZ_PP_K2).toBe("NEW_VAL_2");
+      expect(acks[0].applied).toEqual([
+        { grant_id: "g_pp_1", env_name: "ZZ_PP_K1", version: 1, delivery_mode: "disk_0600", activation: "hot_applied" },
+        { grant_id: "g_pp_2", env_name: "ZZ_PP_K2", version: 1, delivery_mode: "disk_0600", activation: "hot_applied" },
+      ]);
+    }
+
+    // Case B (non-hot-capable resident runtime, e.g. opencode serve already booting after timeout):
+    // Straddling callback + subsequent callback MUST NOT falsely report pre-start `hot_applied`;
+    // both route through applyAfterPersist (`next_start`) AND Hub receives the ACK!
+    {
+      const nodeId = "node_pp_cold";
+      const d = mkd(nodeId);
+      const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+      const ctrl = createHotSecretController({
+        nodeDir: d,
+        env,
+        shadowedKeys: new Set(),
+        initialManagedKeys: [],
+        hotCapable: false,
+        isBusy: () => false,
+      });
+      const acks: any[] = [];
+      const hub = async (name: string, args: Record<string, unknown>) => {
+        if (name === "pull_daemon_provider_snapshots") {
+          return {
+            ok: true,
+            sealed: false,
+            upserts: [
+              { grant_id: "g_cold_1", vault_key: "C1", env_name: "ZZ_COLD_1", version: 1, value: "COLD_VAL_1" },
+            ],
+            deletes: [],
+            revoked_env_names: [],
+          };
+        }
+        if (name === "ack_daemon_provider_snapshot") {
+          acks.push(args.snapshot);
+        }
+        return { ok: true };
+      };
+      const outcome = await preStartSyncVaultGrants({
+        callCommHub: hub,
+        nodeDir: d,
+        nodeId,
+        networkId: "net_pp",
+        warn: () => {},
+        timeoutMs: 200,
+        onSecretChanged: async (info) => {
+          await new Promise((r) => setTimeout(r, 320));
+          return ctrl.applyBeforeRuntimeStart(info);
+        },
+        onSecretChangedAfterTimeout: async (info) => ctrl.applyAfterPersist(info),
+      });
+      expect(outcome).toBe("timeout");
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline && acks.length === 0) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(acks.length).toBe(1);
+      expect(acks[0].applied).toEqual([
+        { grant_id: "g_cold_1", env_name: "ZZ_COLD_1", version: 1, delivery_mode: "disk_0600", activation: "next_start" },
+      ]);
+    }
+  }, 15_000);
+
+  test("revoked_env_names vs revoked-vault-keys.json precedence: Hub authoritative online, local cache offline, re-grant clears both, typo stays excluded", async () => {
+    const nodeId = "node_rev_prec";
+    const d = mkdtempSync(join(tmpdir(), "p1-rev-prec-"));
+    dirs.push(d);
+    writeFileSync(join(d, "config.json"), JSON.stringify({ node_id: nodeId, network_id: "net_rev" }), { mode: 0o600 });
+
+    const observedInMemory = new Set<string>();
+    const replaceObserved = (names: string[]) => {
+      observedInMemory.clear();
+      for (const k of names) observedInMemory.add(k);
+    };
+
+    // 1. Offline revocation of memory_only grant (upserts=[], deletes=[], Hub returns revoked_env_names=["ZZ_REV_KEY"]):
+    //    Hub is authoritative -> persists revoked-vault-keys.json AND updates in-memory set!
+    const out1 = await preStartSyncVaultGrants({
+      callCommHub: async () => ({
+        ok: true,
+        sealed: false,
+        upserts: [],
+        deletes: [],
+        revoked_env_names: ["ZZ_REV_KEY"],
+      }),
+      nodeDir: d,
+      nodeId,
+      networkId: "net_rev",
+      warn: () => {},
+      onRevokedEnvNames: replaceObserved,
+    });
+    expect(out1).toBe("synced");
+    expect(readRevokedVaultKeyNames(d)).toEqual(["ZZ_REV_KEY"]);
+    expect([...observedInMemory]).toEqual(["ZZ_REV_KEY"]);
+    expect(observedInMemory.has("ZZ_TYPO_NEVER_GRANTED")).toBe(false);
+
+    // 2. Subsequent offline boot (Hub unreachable) -> local revoked-vault-keys.json fallback is preserved!
+    const out2 = await preStartSyncVaultGrants({
+      callCommHub: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      nodeDir: d,
+      nodeId,
+      networkId: "net_rev",
+      warn: () => {},
+      onRevokedEnvNames: replaceObserved,
+    });
+    expect(out2).toBe("unreachable");
+    expect(readRevokedVaultKeyNames(d)).toEqual(["ZZ_REV_KEY"]);
+    expect([...observedInMemory]).toEqual(["ZZ_REV_KEY"]);
+
+    // 3. Legacy Hub without revoked_env_names field (undefined) -> preserves local revoked-vault-keys.json!
+    await reconcileVaultGrants({
+      callCommHub: async () => ({ ok: true, sealed: false, upserts: [], deletes: [] }),
+      nodeDir: d,
+      nodeId,
+      networkId: "net_rev",
+      warn: () => {},
+      onRevokedEnvNames: replaceObserved,
+    });
+    expect(readRevokedVaultKeyNames(d)).toEqual(["ZZ_REV_KEY"]);
+
+    // 4. Online re-grant: Hub returns revoked_env_names=[] (even with zero or non-zero diff) ->
+    //    Hub clears BOTH revoked-vault-keys.json (file removed) AND in-memory set!
+    const out4 = await preStartSyncVaultGrants({
+      callCommHub: async (name) => {
+        if (name === "pull_daemon_provider_snapshots") {
+          return {
+            ok: true,
+            sealed: false,
+            upserts: [{ grant_id: "g_regrant", vault_key: "ZZ_REV_KEY", env_name: "ZZ_REV_KEY", version: 2, value: "REGRANTED" }],
+            deletes: [],
+            revoked_env_names: [],
+          };
+        }
+        return { ok: true };
+      },
+      nodeDir: d,
+      nodeId,
+      networkId: "net_rev",
+      warn: () => {},
+      onRevokedEnvNames: replaceObserved,
+    });
+    expect(out4).toBe("synced");
+    expect(readRevokedVaultKeyNames(d)).toEqual([]);
+    expect(existsSync(join(d, REVOKED_VAULT_KEYS_FILE))).toBe(false);
+    expect([...observedInMemory]).toEqual([]);
+  });
 });

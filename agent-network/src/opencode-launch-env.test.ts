@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  ANET_MANAGED_CHILD_ENV_KEYS,
   hardenOpencodeAgentNodeEnv,
   OPENCODE_AGENT_NODE_LOADER_ENV_KEYS,
+  stripAnetManagedChildEnv,
 } from "./opencode-launch-env";
 
 describe("hardenOpencodeAgentNodeEnv", () => {
@@ -45,5 +47,27 @@ describe("hardenOpencodeAgentNodeEnv", () => {
     expect(env.Bun_Preload).toBeUndefined();
     expect(env.PATH).toBe("C:\\Program Files\\nodejs");
     expect(env.LANG).toBe("en_US.UTF-8");
+  });
+
+  test("strips inherited outer ANET_MANAGED_* ownership markers (including mixed case) without mutating source", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      LANG: "C.UTF-8",
+      ANET_MANAGED_NODE_ID: "node_outer",
+      ANET_MANAGED_BOOT_ID: "boot_outer",
+      anet_managed_node_dir: "/outer/node",
+    };
+    const hardened = hardenOpencodeAgentNodeEnv(source, "/trusted/bin");
+    const stripped = stripAnetManagedChildEnv(source);
+    for (const env of [hardened, stripped]) {
+      for (const k of ANET_MANAGED_CHILD_ENV_KEYS) {
+        expect(env[k], k).toBeUndefined();
+      }
+      expect(env.anet_managed_node_dir).toBeUndefined();
+      expect(env.LANG).toBe("C.UTF-8");
+    }
+    expect(source.ANET_MANAGED_NODE_ID).toBe("node_outer");
+    expect(source.ANET_MANAGED_BOOT_ID).toBe("boot_outer");
+    expect(source.anet_managed_node_dir).toBe("/outer/node");
   });
 });

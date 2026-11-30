@@ -76,9 +76,7 @@ import {
 } from "../capacity-retry";
 import { readLinuxProcessGroupIdentity } from "./process-group";
 import {
-  ANET_MANAGED_BOOT_ID_ENV,
   ANET_MANAGED_NODE_DIR_ENV,
-  ANET_MANAGED_NODE_ID_ENV,
   registerManagedChild,
   unregisterManagedChild,
 } from "../managed-child-registry";
@@ -514,9 +512,10 @@ export async function openVettedOpenCodeV2Copresence(
     ...opts.env,
     OPENCODE_SERVER_USERNAME: USERNAME,
     OPENCODE_SERVER_PASSWORD: password,
-    ...(!shared && process.env[ANET_MANAGED_NODE_ID_ENV] ? { [ANET_MANAGED_NODE_ID_ENV]: process.env[ANET_MANAGED_NODE_ID_ENV] } : {}),
-    ...(!shared && process.env[ANET_MANAGED_BOOT_ID_ENV] ? { [ANET_MANAGED_BOOT_ID_ENV]: process.env[ANET_MANAGED_BOOT_ID_ENV] } : {}),
-    ...(!shared && (process.env[ANET_MANAGED_NODE_DIR_ENV] || opts.workDir) ? { [ANET_MANAGED_NODE_DIR_ENV]: process.env[ANET_MANAGED_NODE_DIR_ENV] || opts.workDir } : {}),
+    ...(!shared ? {
+      ...(opts.workDir ? { [ANET_MANAGED_NODE_DIR_ENV]: opts.workDir } : {}),
+      ...(opts.managedChildEnv ?? {}),
+    } : {}),
   };
   const child = shared ? undefined : spawn(opts.binary, backend.serveArgs({ hostname: "127.0.0.1", port: port! }), {
     cwd: opts.cwd,

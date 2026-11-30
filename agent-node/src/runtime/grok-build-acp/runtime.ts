@@ -80,6 +80,8 @@ export interface GrokAcpTurnOptions {
   argv?: string[];
   /** Node state dir for registering owned per-turn ACP child PID (SIGKILL orphan reclamation). */
   nodeDir?: string;
+  /** Explicit `ANET_MANAGED_*` ownership markers for the spawned ACP child process. */
+  managedChildEnv?: Record<string, string>;
   /** Optional warning sink for managed-child persistence diagnostics. */
   warn?: (msg: string) => void;
   /**
@@ -282,7 +284,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
   // set a tight `timeoutMs` still get a coherent (≤ timeoutMs) deadline.
   const handshakeTimeoutMs = opts.handshakeTimeoutMs ?? Math.min(45_000, timeoutMs);
   const drainMs = opts.drainMs ?? 15_000;
-  const childEnv = { ...process.env, ...opts.env };
+  const childEnv = { ...process.env, ...opts.env, ...(opts.managedChildEnv ?? {}) };
   const client = new GrokAcpClient(opts.runtimeLabel ?? "grok");
   const state = newGrokTurnState(opts.sessionId);
   let acceptingPromptUpdates = false;

@@ -20,8 +20,11 @@ import {
   readManagedChildren,
   reclaimOrphanManagedChildren,
   registerManagedChild,
+  scrubAnetManagedChildEnv,
   unregisterManagedChild,
 } from "./managed-child-registry";
+import { minimalEnv } from "./create-node-daemon";
+import { execTmux } from "../tmux";
 
 function isAlive(pid: number): boolean {
   try {
@@ -598,4 +601,165 @@ describe("managed-child-registry & SIGKILL orphan reclamation (P1 ③ / ④b / p
     unregisterManagedChild(dir, childPid);
     expect(countLiveOrphanManagedChildren(dir, "boot_new_check")).toBe(0);
   });
+
+  test("Item 2: inner nodes launched via tmux and setsid from outer node survive outer mid-turn SIGKILL + restart, and outer converges cleanly", async () => {
+    if (process.platform !== "linux") return;
+    const outerNodeId = "node_outer_nested_test";
+    const outerBootId = "boot_outer_nested_1";
+    const outerDir = makeNodeDir("mc-outer-nested-", outerNodeId);
+    const binDir = mkdtempSync(join(tmpdir(), "mc-nested-bin-"));
+    const tmuxTmpDir = mkdtempSync(join(tmpdir(), "mc-nested-tmux-"));
+    chmodSync(tmuxTmpDir, 0o700);
+    dirs.push(binDir, tmuxTmpDir);
+    const fakeClaude = writeExecutableStub(binDir, "claude");
+
+    // 1. Start outer node mid-turn (SIGKILLed parent with surviving owned `claude` child carrying outer ANET_MANAGED_*).
+    const { childPid: outerClaudePid } = await spawnSigkilledParentWithOrphan({
+      nodeDir: outerDir,
+      nodeId: outerNodeId,
+      bootId: outerBootId,
+      childBin: fakeClaude,
+      childArgs: ["--output-format", "stream-json", "--input-format", "stream-json"],
+      detached: false,
+      activeTurnRuntime: "claude",
+    });
+    rawPids.push(outerClaudePid);
+    expect(isAlive(outerClaudePid)).toBe(true);
+
+    // Simulated polluted outer environment containing outer's ANET_MANAGED_* markers.
+    const outerPollutedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      [ANET_MANAGED_NODE_ID_ENV]: outerNodeId,
+      [ANET_MANAGED_BOOT_ID_ENV]: outerBootId,
+      [ANET_MANAGED_NODE_DIR_ENV]: outerDir,
+    };
+
+    // Daemon child `minimalEnv` MUST never forward ANET_MANAGED_* from parentEnv or extra.
+    const daemonChildEnv = minimalEnv(
+      {
+        [ANET_MANAGED_NODE_ID_ENV]: outerNodeId,
+        [ANET_MANAGED_BOOT_ID_ENV]: outerBootId,
+        [ANET_MANAGED_NODE_DIR_ENV]: outerDir,
+      },
+      "linux",
+      outerPollutedEnv,
+    );
+    expect(daemonChildEnv[ANET_MANAGED_NODE_ID_ENV]).toBeUndefined();
+    expect(daemonChildEnv[ANET_MANAGED_BOOT_ID_ENV]).toBeUndefined();
+    expect(daemonChildEnv[ANET_MANAGED_NODE_DIR_ENV]).toBeUndefined();
+
+    // Helper script simulating an inner agent-node spawning its own owned `claude` runtime child
+    // (scrubbing any inherited ANET_MANAGED_* at boot and passing only its own markers to its child).
+    const writeInnerNodeScript = (scriptPath: string, pidOutPath: string, innerNodeId: string, innerBootId: string, innerDir: string) => {
+      writeFileSync(
+        scriptPath,
+        `
+        const { spawn } = require("node:child_process");
+        const { writeFileSync } = require("node:fs");
+        const child = spawn(${JSON.stringify(fakeClaude)}, ["--output-format", "stream-json", "--input-format", "stream-json"], {
+          stdio: "ignore",
+          env: {
+            ...process.env,
+            ${ANET_MANAGED_NODE_ID_ENV}: ${JSON.stringify(innerNodeId)},
+            ${ANET_MANAGED_BOOT_ID_ENV}: ${JSON.stringify(innerBootId)},
+            ${ANET_MANAGED_NODE_DIR_ENV}: ${JSON.stringify(innerDir)},
+          },
+        });
+        writeFileSync(${JSON.stringify(pidOutPath)}, JSON.stringify({ nodePid: process.pid, claudePid: child.pid }));
+        setInterval(() => {}, 1000);
+        `,
+        { mode: 0o700 },
+      );
+    };
+
+    const innerTmuxDir = makeNodeDir("mc-inner-tmux-", "node_inner_tmux");
+    const innerSetsidDir = makeNodeDir("mc-inner-setsid-", "node_inner_setsid");
+    const innerTmuxScript = join(innerTmuxDir, "inner-tmux.cjs");
+    const innerTmuxOut = join(innerTmuxDir, "pids.json");
+    writeInnerNodeScript(innerTmuxScript, innerTmuxOut, "node_inner_tmux", "boot_inner_tmux_1", innerTmuxDir);
+
+    const innerSetsidScript = join(innerSetsidDir, "inner-setsid.cjs");
+    const innerSetsidOut = join(innerSetsidDir, "pids.json");
+    writeInnerNodeScript(innerSetsidScript, innerSetsidOut, "node_inner_setsid", "boot_inner_setsid_1", innerSetsidDir);
+
+    const tmuxSess = `mc_nested_${process.pid}_${Date.now()}`;
+    const tmuxEnv: NodeJS.ProcessEnv = { ...outerPollutedEnv, TMUX_TMPDIR: tmuxTmpDir };
+    let innerTmuxPids: { nodePid: number; claudePid: number } | null = null;
+    let innerSetsidPids: { nodePid: number; claudePid: number } | null = null;
+
+    try {
+      // 2a. Launch inner node 1 via real `tmux` through `execTmux` (strips outer ANET_MANAGED_* before starting tmux server).
+      execTmux(
+        ["new-session", "-d", "-s", tmuxSess, `${process.execPath} ${innerTmuxScript}`],
+        { env: tmuxEnv, stdio: "pipe" },
+      );
+
+      // 2b. Launch inner node 2 via real `setsid` through launcher env scrubbing.
+      const scrubbedSetsidEnv: NodeJS.ProcessEnv = { ...outerPollutedEnv };
+      scrubAnetManagedChildEnv(scrubbedSetsidEnv);
+      const setsidLauncher = spawn("setsid", [process.execPath, innerSetsidScript], {
+        env: scrubbedSetsidEnv,
+        detached: true,
+        stdio: "ignore",
+      });
+      setsidLauncher.unref();
+
+      const waitForFile = async (p: string) => {
+        const deadline = Date.now() + 8_000;
+        while (Date.now() < deadline) {
+          if (existsSync(p)) {
+            const txt = readFileSync(p, "utf8").trim();
+            if (txt) return JSON.parse(txt) as { nodePid: number; claudePid: number };
+          }
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        throw new Error(`timed out waiting for ${p}`);
+      };
+
+      innerTmuxPids = await waitForFile(innerTmuxOut);
+      innerSetsidPids = await waitForFile(innerSetsidOut);
+      rawPids.push(innerTmuxPids.nodePid, innerTmuxPids.claudePid, innerSetsidPids.nodePid, innerSetsidPids.claudePid);
+
+      expect(isAlive(innerTmuxPids.nodePid)).toBe(true);
+      expect(isAlive(innerTmuxPids.claudePid)).toBe(true);
+      expect(isAlive(innerSetsidPids.nodePid)).toBe(true);
+      expect(isAlive(innerSetsidPids.claudePid)).toBe(true);
+
+      // Verify neither inner node nor its runtime child carries outer's ANET_MANAGED_BOOT_ID in /proc/<pid>/environ.
+      for (const pid of [innerTmuxPids.nodePid, innerTmuxPids.claudePid, innerSetsidPids.nodePid, innerSetsidPids.claudePid]) {
+        const envRaw = readFileSync(`/proc/${pid}/environ`, "utf8");
+        expect(envRaw.includes(outerBootId)).toBe(false);
+        expect(envRaw.includes(`${ANET_MANAGED_NODE_ID_ENV}=${outerNodeId}`)).toBe(false);
+      }
+
+      // 3. Restart outer node and run orphan reclamation!
+      const warnings: string[] = [];
+      const res = await reclaimOrphanManagedChildren(outerDir, {
+        currentBootId: "boot_outer_nested_2",
+        nodeId: outerNodeId,
+        graceMs: 1_000,
+        warn: (m) => warnings.push(m),
+      });
+
+      // Outer's own mid-turn `claude` child WAS reclaimed!
+      expect(res.reclaimed.map((r) => r.pid)).toEqual([outerClaudePid]);
+      expect(isAlive(outerClaudePid)).toBe(false);
+
+      // BOTH inner nodes (tmux + setsid) and their `claude` children MUST remain alive!
+      expect(isAlive(innerTmuxPids.nodePid)).toBe(true);
+      expect(isAlive(innerTmuxPids.claudePid)).toBe(true);
+      expect(isAlive(innerSetsidPids.nodePid)).toBe(true);
+      expect(isAlive(innerSetsidPids.claudePid)).toBe(true);
+
+      // Outer node MUST converge cleanly (zero stillAlive, zero unresolved active turns)!
+      expect(res.stillAlive).toEqual([]);
+      expect(res.unresolvedActiveTurns).toBe(0);
+      expect(countLiveOrphanManagedChildren(outerDir, "boot_outer_nested_2")).toBe(0);
+      expect(readActiveTurnMarkers(outerDir)).toEqual([]);
+    } finally {
+      try {
+        execTmux(["kill-session", "-t", `=${tmuxSess}`], { env: { PATH: process.env.PATH, TMUX_TMPDIR: tmuxTmpDir }, stdio: "pipe" });
+      } catch { /* session already exited */ }
+    }
+  }, 15_000);
 });

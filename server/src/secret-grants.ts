@@ -1592,7 +1592,10 @@ export function syncSecretGrantsForNode(
     sealed: useEnvelope,
     upserts,
     deletes,
-    ...(revokedEnvNames.length > 0 ? { revoked_env_names: revokedEnvNames } : {}),
+    // Always return an array (including `[]`) so modern nodes can authoritatively
+    // reconcile and clear stale local `revoked-vault-keys.json` cache after re-grant,
+    // while `undefined` preserves legacy-Hub fallback behavior.
+    revoked_env_names: revokedEnvNames,
   };
 }
 

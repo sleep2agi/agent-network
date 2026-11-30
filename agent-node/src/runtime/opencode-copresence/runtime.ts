@@ -35,9 +35,6 @@ import {
   type LinuxProcessGroupIdentity,
 } from "./process-group";
 import {
-  ANET_MANAGED_BOOT_ID_ENV,
-  ANET_MANAGED_NODE_DIR_ENV,
-  ANET_MANAGED_NODE_ID_ENV,
   registerManagedChild,
   unregisterManagedChild,
 } from "../managed-child-registry";
@@ -284,6 +281,8 @@ export interface OpenVettedOpenCodeCopresenceOptions {
   startupTimeoutMs?: number;
   /** V1 only: optional immutable identity enables private session checkpoints. */
   checkpoint?: V1CheckpointIdentity;
+  /** Explicit `ANET_MANAGED_*` markers injected ONLY into owned `opencode serve` children (never borrowed/shared). */
+  managedChildEnv?: Record<string, string>;
   sessionId?: string;
   newSession?: boolean;
   /** An independently owned V2 server. Closing this node must not stop it. */
@@ -316,6 +315,8 @@ export interface OpenOpenCodeCopresenceOptions {
   launchBase?: string;
   title?: string;
   commhubMcpUrl?: string;
+  /** Explicit `ANET_MANAGED_*` markers injected ONLY into owned `opencode serve` children (never borrowed/shared). */
+  managedChildEnv?: Record<string, string>;
   commhubToken?: string;
   commhubAlias?: string;
   startupTimeoutMs?: number;
@@ -867,9 +868,7 @@ export async function openVettedOpenCodeCopresence(
       ...opts.env,
       OPENCODE_SERVER_USERNAME: USERNAME,
       OPENCODE_SERVER_PASSWORD: password,
-      ...(process.env[ANET_MANAGED_NODE_ID_ENV] ? { [ANET_MANAGED_NODE_ID_ENV]: process.env[ANET_MANAGED_NODE_ID_ENV] } : {}),
-      ...(process.env[ANET_MANAGED_BOOT_ID_ENV] ? { [ANET_MANAGED_BOOT_ID_ENV]: process.env[ANET_MANAGED_BOOT_ID_ENV] } : {}),
-      ...(process.env[ANET_MANAGED_NODE_DIR_ENV] ? { [ANET_MANAGED_NODE_DIR_ENV]: process.env[ANET_MANAGED_NODE_DIR_ENV] } : {}),
+      ...(opts.managedChildEnv ?? {}),
     };
     checkpoint = opts.checkpoint && !opts.newSession
       ? readV1Checkpoint(opts.workDir, opts.checkpoint, opts.sessionId) : undefined;
@@ -1549,6 +1548,7 @@ export async function openOpenCodeCopresenceRuntime(
       newSession: opts.newSession,
       sharedServer: opts.sharedServer,
       sharedMcpUrl: sharedMcp?.url,
+      ...(opts.sharedServer ? {} : { managedChildEnv: opts.managedChildEnv }),
       resumeSessionId: opts.resumeSessionId,
       reconcileResumedModel: opts.reconcileResumedModel,
       tmuxRespawn: opts.tmuxRespawn,

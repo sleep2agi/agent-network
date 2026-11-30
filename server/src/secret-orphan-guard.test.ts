@@ -76,5 +76,16 @@ describe("P1 ③ / ④b Hub orphan-child fail-closed guard", () => {
     const syncAfterReap = syncSecretGrantsForNode(nc, [], { bootId: "boot_sigkill_2", hasLiveOrphanChild: false }) as any;
     expect((listSecretGrants(h, { target_id: nodeId, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_cleaned");
     expect(syncAfterReap.revoked_env_names).toEqual(["ORPHAN_TEST_KEY"]);
+
+    // Re-granting the same env_name MUST clear it from `revoked_env_names` and return an explicit `[]`
+    // so modern nodes can authoritatively clear local `revoked-vault-keys.json`.
+    const regranted = createSecretGrants(h, {
+      vault_key: "ORPHAN_TEST_KEY",
+      targets: [{ target_type: "node", target_id: nodeId }],
+    }) as any;
+    expect(regranted.ok).toBe(true);
+    const syncAfterRegrant = syncSecretGrantsForNode(nc, [], { bootId: "boot_sigkill_3", hasLiveOrphanChild: false }) as any;
+    expect(syncAfterRegrant.ok).toBe(true);
+    expect(syncAfterRegrant.revoked_env_names).toEqual([]);
   });
 });

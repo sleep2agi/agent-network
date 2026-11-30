@@ -57,6 +57,20 @@ import { getProcessBootId } from "./vault-grants.js";
 export const ANET_MANAGED_NODE_ID_ENV = "ANET_MANAGED_NODE_ID";
 export const ANET_MANAGED_BOOT_ID_ENV = "ANET_MANAGED_BOOT_ID";
 export const ANET_MANAGED_NODE_DIR_ENV = "ANET_MANAGED_NODE_DIR";
+export const ANET_MANAGED_CHILD_ENV_KEYS = [
+  ANET_MANAGED_NODE_ID_ENV,
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+] as const;
+
+const MANAGED_CHILD_ENV_KEY_SET = new Set(ANET_MANAGED_CHILD_ENV_KEYS.map((k) => k.toUpperCase()));
+
+/** Remove any inherited `ANET_MANAGED_*` ownership markers from an env object (case-insensitive). */
+export function scrubAnetManagedChildEnv(env: NodeJS.ProcessEnv): void {
+  for (const key of Object.keys(env)) {
+    if (MANAGED_CHILD_ENV_KEY_SET.has(key.toUpperCase())) delete env[key];
+  }
+}
 
 export const MANAGED_CHILDREN_FILE = "managed-children.json";
 export const ACTIVE_TURN_FILE = "active-turn.json";
@@ -558,7 +572,7 @@ export function registerManagedChild(
   const ownerPid = input.ownerPid ?? process.pid;
   const ownerStartTicks = input.ownerStartTicks ?? readManagedChildIdentity(ownerPid)?.startTicks;
   const hostBootId = input.hostBootId ?? readHostBootId();
-  const nodeId = input.nodeId ?? process.env[ANET_MANAGED_NODE_ID_ENV] ?? readNodeIdFromConfig(nodeDir);
+  const nodeId = input.nodeId ?? readNodeIdFromConfig(nodeDir);
   const record: ManagedChildRecord = {
     kind: input.kind,
     pid: identity.pid,
@@ -670,7 +684,7 @@ export function markActiveTurnStarted(
   const ownerPid = input.ownerPid ?? process.pid;
   const ownerStartTicks = input.ownerStartTicks ?? readManagedChildIdentity(ownerPid)?.startTicks;
   const hostBootId = input.hostBootId ?? readHostBootId();
-  const nodeId = input.nodeId ?? process.env[ANET_MANAGED_NODE_ID_ENV] ?? readNodeIdFromConfig(nodeDir);
+  const nodeId = input.nodeId ?? readNodeIdFromConfig(nodeDir);
   const { turns: existing, unreadable } = readActiveTurnsDetailed(nodeDir);
   if (unreadable) {
     registryWriteFailedDirs.add(normDir(nodeDir));
@@ -988,7 +1002,7 @@ export async function reclaimOrphanManagedChildren(
   if (!nodeDir) return { reclaimed: [], stillAlive: [], unresolvedActiveTurns: 0 };
   const currentBootId = opts.currentBootId ?? getProcessBootId();
   const currentHostBootId = opts.currentHostBootId ?? readHostBootId();
-  const expectedNodeId = opts.nodeId ?? process.env[ANET_MANAGED_NODE_ID_ENV] ?? readNodeIdFromConfig(nodeDir);
+  const expectedNodeId = opts.nodeId ?? readNodeIdFromConfig(nodeDir);
   const graceMs = Math.max(50, opts.graceMs ?? 1_500);
   const readId = opts.readIdentity ?? readManagedChildIdentity;
   const sendSignal = opts.signalTarget ?? defaultSignal;
@@ -1191,7 +1205,7 @@ export function countLiveOrphanManagedChildren(
   if (turnsUnreadable) {
     live += 1;
   } else if (turns.length > 0) {
-    const expectedNodeId = process.env[ANET_MANAGED_NODE_ID_ENV] ?? readNodeIdFromConfig(nodeDir);
+    const expectedNodeId = readNodeIdFromConfig(nodeDir);
     let prunedAny = false;
     const keptTurns: ActiveTurnRecord[] = [];
     for (const turn of turns) {

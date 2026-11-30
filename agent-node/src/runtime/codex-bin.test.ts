@@ -95,11 +95,15 @@ describe("#1969 codex binary selection", () => {
     const seen: any[] = [];
     class FakeCodex { constructor(opts: any) { seen.push(opts); } }
     const cfg = { model_auto_compact_token_limit: 1 };
+    const env = { ANET_MANAGED_NODE_ID: "node_1", ANET_MANAGED_BOOT_ID: "boot_1" };
     createCodex(FakeCodex as any, cfg, { path: v155, version: "0.155.1", source: "path", skipped: [] });
     createCodex(FakeCodex as any, cfg, { version: "0.133.0", source: "bundled", skipped: [] });
+    createCodex(FakeCodex as any, cfg, { version: "0.133.0", source: "bundled", skipped: [] }, env);
     expect(seen[0]).toEqual({ config: cfg, codexPathOverride: v155 });
     expect(seen[1]).toEqual({ config: cfg });
     expect("codexPathOverride" in seen[1]).toBe(false);
+    expect("env" in seen[1]).toBe(false);
+    expect(seen[2]).toEqual({ config: cfg, env });
   });
 
   test("startup log line has path, version and source", () => {
@@ -113,7 +117,7 @@ describe("#1969 codex binary selection", () => {
     const src = readFileSync(join(import.meta.dir, "..", "cli.ts"), "utf8");
     const code = src.split("\n").filter((l) => !/^\s*(\/\/|\*)/.test(l)).join("\n");
     expect(code).not.toMatch(/new\s+(sdkMod\.)?Codex\s*\(/);
-    expect((code.match(/createCodex\((sdkMod\.)?Codex, CODEX_CONFIG, getCodexBinResolution\(\)\)/g) ?? []).length).toBe(3);
+    expect((code.match(/createCodex\((sdkMod\.)?Codex, CODEX_CONFIG, getCodexBinResolution\(\)(?:,\s*buildLiveOwnedChildEnv\(\))?\)/g) ?? []).length).toBe(3);
   });
 });
 

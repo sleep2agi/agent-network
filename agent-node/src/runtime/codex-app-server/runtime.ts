@@ -196,6 +196,8 @@ export async function openCodexAppServerRuntime(opts: {
   codexHome?: string;
   /** Node state directory for persisting owned child PID identity (SIGKILL orphan reclamation). */
   nodeDir?: string;
+  /** Explicit `ANET_MANAGED_*` markers injected ONLY into owned `codex app-server` spawns. */
+  managedChildEnv?: Record<string, string>;
   /** Test seam for the /proc check. */
   procReader?: ProcReader;
   procPlatform?: string;
@@ -272,6 +274,7 @@ export async function openCodexAppServerRuntime(opts: {
           ? { ...process.env, [COMMHUB_MCP_TOKEN_ENV]: opts.commhubToken }
           : { ...process.env };
         if (opts.codexHome) childEnv.CODEX_HOME = opts.codexHome;
+        if (opts.managedChildEnv) Object.assign(childEnv, opts.managedChildEnv);
         if (opts.nodeDir) {
           if (!childEnv[ANET_MANAGED_NODE_DIR_ENV]) childEnv[ANET_MANAGED_NODE_DIR_ENV] = opts.nodeDir;
           if (!childEnv[ANET_MANAGED_BOOT_ID_ENV]) childEnv[ANET_MANAGED_BOOT_ID_ENV] = getProcessBootId();

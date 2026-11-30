@@ -169,13 +169,26 @@ export function formatCodexBinLog(r: CodexBinResolution): string {
   return `[codex] binary: ${where} (${r.version ?? "unknown"}) source=${r.source}`;
 }
 
-/** Constructor options for `new Codex(...)`: config plus the override when chosen. */
-export function codexConstructorOptions<C>(config: C, r: CodexBinResolution): { config: C; codexPathOverride?: string } {
-  return r.path ? { config, codexPathOverride: r.path } : { config };
+/** Constructor options for `new Codex(...)`: config plus the override and optional child env when chosen. */
+export function codexConstructorOptions<C>(
+  config: C,
+  r: CodexBinResolution,
+  env?: Record<string, string>,
+): { config: C; codexPathOverride?: string; env?: Record<string, string> } {
+  return {
+    config,
+    ...(r.path ? { codexPathOverride: r.path } : {}),
+    ...(env ? { env } : {}),
+  };
 }
 
 /** Seam used by every call site so tests can prove the override reaches the SDK. */
 // Returns `any` on purpose: cli.ts loads the SDK dynamically and treats `Codex` as `any`.
-export function createCodex<C>(Ctor: new (opts: { config: C; codexPathOverride?: string }) => any, config: C, r: CodexBinResolution): any {
-  return new Ctor(codexConstructorOptions(config, r));
+export function createCodex<C>(
+  Ctor: new (opts: { config: C; codexPathOverride?: string; env?: Record<string, string> }) => any,
+  config: C,
+  r: CodexBinResolution,
+  env?: Record<string, string>,
+): any {
+  return new Ctor(codexConstructorOptions(config, r, env));
 }

@@ -649,6 +649,11 @@ export function minimalEnv(
   }
   const filtered: Record<string, string> = {};
   const fixedKeys = fixedEnvKeysFor(platform);
+  const managedChildKeys = new Set([
+    "ANET_MANAGED_NODE_ID",
+    "ANET_MANAGED_BOOT_ID",
+    "ANET_MANAGED_NODE_DIR",
+  ]);
   for (const [k, v] of Object.entries(extra)) {
     if (isReservedEnvKey(k)) {
       throw new Error(`minimalEnv: reserved env key ${k} reached fork (denylist gap — investigate)`);
@@ -656,6 +661,7 @@ export function minimalEnv(
     if (fixedKeys.has(k)) {
       throw new Error(`minimalEnv: fixed env key ${k} reached fork`);
     }
+    if (managedChildKeys.has(k.toUpperCase())) continue;
     filtered[k] = v;
   }
   const home = resolveChildHome(parentEnv, platform);

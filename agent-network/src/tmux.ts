@@ -96,10 +96,32 @@ export interface TmuxInvocation {
   isolation: TmuxIsolation | null;
 }
 
+const MANAGED_CHILD_ENV_KEYS = new Set([
+  "ANET_MANAGED_NODE_ID",
+  "ANET_MANAGED_BOOT_ID",
+  "ANET_MANAGED_NODE_DIR",
+]);
+
+function hasManagedChildEnv(env: TmuxEnv): boolean {
+  for (const key of Object.keys(env)) {
+    if (MANAGED_CHILD_ENV_KEYS.has(key.toUpperCase()) && env[key] !== undefined) return true;
+  }
+  return false;
+}
+
+function stripManagedChildEnvInPlace(env: TmuxEnv): void {
+  for (const key of Object.keys(env)) {
+    if (MANAGED_CHILD_ENV_KEYS.has(key.toUpperCase())) delete env[key];
+  }
+}
+
 /**
  * Pure argv/env builder. Throws TmuxKillServerRefused for kill-server.
  * `env` is the env the child would otherwise get (the caller's `options.env`,
  * else process.env); isolation is decided from it.
+ * Inherited `ANET_MANAGED_*` markers are always stripped before spawning tmux
+ * so a tmux server or pane spawned from inside a managed runtime never carries
+ * an outer node's crash-reclamation identity.
  */
 export function buildTmuxInvocation(
   args: readonly string[],
@@ -109,13 +131,20 @@ export function buildTmuxInvocation(
   if (isKillServer(args)) throw new TmuxKillServerRefused(args);
   const base = env ?? process.env;
   const isolation = resolveTmuxIsolation(base, uid);
-  if (!isolation) return { file: "tmux", args: [...args], env, isolation: null };
+  const stripManaged = hasManagedChildEnv(base);
+  if (!isolation && !stripManaged) return { file: "tmux", args: [...args], env, isolation: null };
   const childEnv: TmuxEnv = { ...base };
-  if (socketOfTmuxVar(base.TMUX) !== isolation.socket) {
+  stripManagedChildEnvInPlace(childEnv);
+  if (isolation && socketOfTmuxVar(base.TMUX) !== isolation.socket) {
     delete childEnv.TMUX;
     delete childEnv.TMUX_PANE;
   }
-  return { file: "tmux", args: ["-S", isolation.socket, ...args], env: childEnv, isolation };
+  return {
+    file: "tmux",
+    args: isolation ? ["-S", isolation.socket, ...args] : [...args],
+    env: childEnv,
+    isolation,
+  };
 }
 
 /**

@@ -109,6 +109,24 @@ function writeRevokedVaultKeyNames(nodeDir: string, keys: ReadonlySet<string>): 
   }
 }
 
+/**
+ * Authoritatively reconcile local `revoked-vault-keys.json` against the Hub's
+ * `revoked_env_names` snapshot (online truth). Passing `[]` clears the local cache
+ * (e.g. after all previously revoked keys were re-granted). Offline/timeout syncs
+ * MUST NOT call this so the local cache remains available as an offline fallback.
+ */
+export function reconcileRevokedVaultKeyNames(nodeDir: string, hubRevokedNames: readonly string[]): string[] {
+  const normalized = [
+    ...new Set(
+      hubRevokedNames.filter((k): k is string => typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k)),
+    ),
+  ].sort().slice(0, MAX_REVOKED_KEY_NAMES);
+  if (nodeDir) {
+    writeRevokedVaultKeyNames(nodeDir, new Set(normalized));
+  }
+  return normalized;
+}
+
 export function getProcessBootId(): string {
   return PROCESS_BOOT_ID;
 }
@@ -327,7 +345,15 @@ type ReconcileDeps = {
   retryDelaysMs?: readonly number[];
   /** When returning true, Hub must NOT auto-converge prior revoked grants to `revoked_cleaned`. */
   hasLiveOrphanChild?: () => boolean;
+  /** Called with Hub's authoritative revoked key list (including `[]`) whenever Hub returns `revoked_env_names`. */
+  onRevokedEnvNames?: (names: string[]) => void;
   onSecretChanged?: (info: { action: 'put' | 'delete'; key?: string }) => Promise<SecretActivation> | SecretActivation;
+  /**
+   * Used by `preStartSyncVaultGrants` when timeout fires AFTER `operateVaultGrants`
+   * has already persisted to disk/RAM: remaining (and straddling) callbacks switch to
+   * live `applyAfterPersist` instead of aborting or claiming pre-start `hot_applied`.
+   */
+  onSecretChangedAfterTimeout?: (info: { action: 'put' | 'delete'; key?: string }) => Promise<SecretActivation> | SecretActivation;
 };
 
 export type VaultGrantsSyncOutcome = 'synced' | 'unreachable' | 'timeout' | 'skipped';
@@ -339,6 +365,8 @@ type PendingFailedCallback =
 type RunningReconcileState = {
   again: boolean;
   aborted: boolean;
+  persisted: boolean;
+  timedOutAfterPersist: boolean;
   deps: ReconcileDeps;
   promise: Promise<void>;
 };
@@ -431,6 +459,8 @@ function reconcileVaultGrantsInternal(
   const state: RunningReconcileState = {
     again: false,
     aborted: false,
+    persisted: false,
+    timedOutAfterPersist: false,
     deps,
     promise: Promise.resolve(),
   };
@@ -439,6 +469,8 @@ function reconcileVaultGrantsInternal(
     do {
       if (state.aborted) return;
       state.again = false;
+      state.persisted = false;
+      state.timedOutAfterPersist = false;
       const curDeps = state.deps;
       const bootId = curDeps.bootId ?? PROCESS_BOOT_ID;
       let needsRetry = false;
@@ -492,9 +524,16 @@ function reconcileVaultGrantsInternal(
       if (!syncRes?.ok || (!Array.isArray(syncRes.upserts) && !Array.isArray(syncRes.deletes))) return;
       const rawUpserts: VaultGrantUpsertWire[] = Array.isArray(syncRes.upserts) ? syncRes.upserts : [];
       const deletes: VaultGrantDeleteWire[] = Array.isArray(syncRes.deletes) ? syncRes.deletes : [];
+      const hubRevokedEnvNames: string[] | null = Array.isArray(syncRes.revoked_env_names)
+        ? syncRes.revoked_env_names.filter((x: unknown): x is string => typeof x === 'string' && x.length > 0)
+        : null;
 
       const queuedCallbacks = pendingFailedCallbacks.get(scopeKey) ?? [];
       if (rawUpserts.length === 0 && deletes.length === 0 && queuedCallbacks.length === 0) {
+        if (hubRevokedEnvNames !== null) {
+          const normalized = reconcileRevokedVaultKeyNames(curDeps.nodeDir, hubRevokedEnvNames);
+          state.deps.onRevokedEnvNames?.(normalized);
+        }
         clearRetrySchedule(scopeKey);
         return;
       }
@@ -564,6 +603,13 @@ function reconcileVaultGrantsInternal(
         }
       }
       if (state.aborted) return;
+      // Grants are now persisted to disk/RAM (or already persisted in a prior pass):
+      // a subsequent pre-start timeout MUST NOT abort remaining callbacks or drop ACK.
+      state.persisted = true;
+      if (hubRevokedEnvNames !== null) {
+        const normalized = reconcileRevokedVaultKeyNames(curDeps.nodeDir, hubRevokedEnvNames);
+        state.deps.onRevokedEnvNames?.(normalized);
+      }
       const allFailed = [...decryptFailed, ...summary.failed];
 
       const ackApplied: Array<{ grant_id: string; env_name: string; version: number; delivery_mode?: SecretDeliveryMode; activation: SecretActivation }> = [];
@@ -581,23 +627,49 @@ function reconcileVaultGrantsInternal(
       const replayDel = queuedCallbacks.filter((c): c is Extract<PendingFailedCallback, { action: 'delete' }> => c.action === 'delete' && !newGrantIds.has(c.grant_id));
       const nextFailedCallbacks: PendingFailedCallback[] = [];
 
+      const invokeSecretCallback = async (
+        action: 'put' | 'delete',
+        envName: string,
+      ): Promise<SecretActivation> => {
+        let activation: SecretActivation = 'next_start';
+        const startedAfterTimeout = state.timedOutAfterPersist;
+        const cb = startedAfterTimeout
+          ? (state.deps.onSecretChangedAfterTimeout ?? state.deps.onSecretChanged)
+          : state.deps.onSecretChanged;
+        if (!cb) return activation;
+        const act = await cb({ action, key: envName });
+        if (state.aborted) return activation;
+        if (isValidSecretActivation(act)) activation = act;
+        // If pre-start timeout fired WHILE this pre-start callback was awaiting,
+        // do not trust a stale pre-start `hot_applied` — switch to post-timeout live
+        // activation (`applyAfterPersist`) or fail closed to `next_start`.
+        if (!startedAfterTimeout && state.timedOutAfterPersist) {
+          const liveCb = state.deps.onSecretChangedAfterTimeout
+            ?? (state.deps.onSecretChanged !== cb ? state.deps.onSecretChanged : undefined);
+          if (liveCb && liveCb !== cb) {
+            const liveAct = await liveCb({ action, key: envName });
+            if (state.aborted) return activation;
+            activation = isValidSecretActivation(liveAct) ? liveAct : 'next_start';
+          } else if (activation === 'hot_applied') {
+            activation = 'next_start';
+          }
+        }
+        return activation;
+      };
+
       for (const item of [...replayPut, ...summary.applied]) {
         if (state.aborted) return;
         let activation: SecretActivation = 'next_start';
-        const cb = state.deps.onSecretChanged;
-        if (cb) {
-          try {
-            const act = await cb({ action: 'put', key: item.env_name });
-            if (state.aborted) return;
-            if (isValidSecretActivation(act)) activation = act;
-          } catch {
-            if (state.aborted) return;
-            curDeps.warn('[vault-grants] hot activation failed; reporting failure and scheduling retry');
-            allFailed.push({ grant_id: item.grant_id, env_name: item.env_name, error: 'hot_apply_failed' });
-            nextFailedCallbacks.push({ action: 'put', grant_id: item.grant_id, env_name: item.env_name, version: item.version, delivery_mode: item.delivery_mode });
-            needsRetry = true;
-            continue;
-          }
+        try {
+          activation = await invokeSecretCallback('put', item.env_name);
+          if (state.aborted) return;
+        } catch {
+          if (state.aborted) return;
+          curDeps.warn('[vault-grants] hot activation failed; reporting failure and scheduling retry');
+          allFailed.push({ grant_id: item.grant_id, env_name: item.env_name, error: 'hot_apply_failed' });
+          nextFailedCallbacks.push({ action: 'put', grant_id: item.grant_id, env_name: item.env_name, version: item.version, delivery_mode: item.delivery_mode });
+          needsRetry = true;
+          continue;
         }
         if (activation === 'hot_pending_idle') {
           idleQueue.applied = idleQueue.applied.filter(a => a.grant_id !== item.grant_id);
@@ -616,21 +688,17 @@ function reconcileVaultGrantsInternal(
       for (const item of [...replayDel, ...summary.deleted]) {
         if (state.aborted) return;
         let activation: SecretActivation = 'next_start';
-        const cb = state.deps.onSecretChanged;
-        if (cb) {
-          try {
-            const act = await cb({ action: 'delete', key: item.env_name });
-            if (state.aborted) return;
-            if (isValidSecretActivation(act)) activation = act;
-          } catch {
-            if (state.aborted) return;
-            // P1-2 & P1-3: Do NOT falsely ACK deletion when runtime process cleanup threw; queue for retry!
-            curDeps.warn('[vault-grants] hot delete failed; reporting failure and scheduling retry');
-            allFailed.push({ grant_id: item.grant_id, env_name: item.env_name, error: 'hot_delete_failed' });
-            nextFailedCallbacks.push({ action: 'delete', grant_id: item.grant_id, env_name: item.env_name });
-            needsRetry = true;
-            continue;
-          }
+        try {
+          activation = await invokeSecretCallback('delete', item.env_name);
+          if (state.aborted) return;
+        } catch {
+          if (state.aborted) return;
+          // P1-2 & P1-3: Do NOT falsely ACK deletion when runtime process cleanup threw; queue for retry!
+          curDeps.warn('[vault-grants] hot delete failed; reporting failure and scheduling retry');
+          allFailed.push({ grant_id: item.grant_id, env_name: item.env_name, error: 'hot_delete_failed' });
+          nextFailedCallbacks.push({ action: 'delete', grant_id: item.grant_id, env_name: item.env_name });
+          needsRetry = true;
+          continue;
         }
         // Fail-closed: if a prior-boot orphan resident child is still alive, never claim hot_applied cleanup.
         if (state.deps.hasLiveOrphanChild?.() === true && activation === 'hot_applied') {
@@ -649,7 +717,7 @@ function reconcileVaultGrantsInternal(
       if (nextFailedCallbacks.length > 0) pendingFailedCallbacks.set(scopeKey, nextFailedCallbacks);
       else pendingFailedCallbacks.delete(scopeKey);
 
-      await curDeps.callCommHub('ack_daemon_provider_snapshot', {
+      await state.deps.callCommHub('ack_daemon_provider_snapshot', {
         request_id: 'sgr_ack',
         snapshot: {
           boot_id: bootId,
@@ -659,7 +727,7 @@ function reconcileVaultGrantsInternal(
         },
       }).catch(() => curDeps.warn('[vault-grants] ack unconfirmed'));
 
-      if (needsRetry && !internalOpts.disableRetry && !state.aborted) {
+      if (needsRetry && (!internalOpts.disableRetry || state.timedOutAfterPersist) && !state.aborted) {
         scheduleRetryReconcile(scopeKey, state.deps);
       } else if (!needsRetry) {
         clearRetrySchedule(scopeKey);
@@ -687,27 +755,37 @@ const DEFAULT_PRESTART_SYNC_TIMEOUT_MS = 4_000;
  * Time-bounded startup pre-sync (P1 ③): reconcile vault-grants (both `disk_0600`
  * and `memory_only` X25519-sealed secrets) BEFORE spawning any resident runtime
  * subprocess (`opencode serve`, `codex app-server`, etc.).
- * If Hub is unreachable or exceeds `timeoutMs`, immediately aborts and detaches the
- * pre-start reconcile run so its late response can NEVER invoke `applyBeforeRuntimeStart`,
- * falsely ACK `hot_applied`, or poison a subsequent live SSE `reconcileVaultGrants` (Repro JA/JB).
+ * - If Hub is unreachable or exceeds `timeoutMs` BEFORE `operateVaultGrants` persists
+ *   to disk/RAM, immediately aborts and detaches the pre-start reconcile run so its
+ *   late response can NEVER invoke `applyBeforeRuntimeStart`, falsely ACK `hot_applied`,
+ *   or poison a subsequent live SSE `reconcileVaultGrants` (Repro JA/JB).
+ * - If `timeoutMs` fires AFTER `operateVaultGrants` has already persisted to disk/RAM,
+ *   unblocks startup (still returning `'timeout'`) WITHOUT aborting: remaining callbacks
+ *   switch to live `onSecretChangedAfterTimeout` (`applyAfterPersist`) and the ACK
+ *   completes normally so hot-capable runtimes update immediately and grants never stick
+ *   in `pending_sync`.
  */
 export async function preStartSyncVaultGrants(
-  deps: ReconcileDeps & { timeoutMs?: number; onRevokedEnvNames?: (names: string[]) => void },
+  deps: ReconcileDeps & { timeoutMs?: number },
 ): Promise<VaultGrantsSyncOutcome> {
   const timeoutMs = Math.max(200, Math.min(15_000, Number(deps.timeoutMs) || DEFAULT_PRESTART_SYNC_TIMEOUT_MS));
   const scopeKey = JSON.stringify([deps.networkId, deps.nodeId]);
   let pullSucceeded = false;
   let pullFailed = false;
   let timedOut = false;
-  let activeState: RunningReconcileState | null = null;
+  const activeStateRef: { current: RunningReconcileState | null } = { current: null };
+
+  const isAbortedForCall = () => Boolean(
+    activeStateRef.current?.aborted || (timedOut && !activeStateRef.current?.timedOutAfterPersist),
+  );
 
   const observedCallCommHub: ReconcileDeps['callCommHub'] = async (name, args) => {
-    if (timedOut || activeState?.aborted) {
+    if (isAbortedForCall()) {
       return { ok: false, error: 'prestart_sync_aborted' };
     }
     try {
       const res = await deps.callCommHub(name, args);
-      if (timedOut || activeState?.aborted) {
+      if (isAbortedForCall()) {
         return { ok: false, error: 'prestart_sync_aborted' };
       }
       if (name === 'pull_daemon_provider_snapshots') {
@@ -715,12 +793,6 @@ export async function preStartSyncVaultGrants(
           pullFailed = true;
         } else if (res && typeof res === 'object' && (res as any).ok === true) {
           pullSucceeded = true;
-          const revokedNames = Array.isArray((res as any).revoked_env_names)
-            ? (res as any).revoked_env_names.filter((x: unknown): x is string => typeof x === 'string' && x.length > 0)
-            : [];
-          if (revokedNames.length > 0) {
-            deps.onRevokedEnvNames?.(revokedNames);
-          }
         }
       }
       return res;
@@ -737,7 +809,7 @@ export async function preStartSyncVaultGrants(
       {
         disableRetry: true,
         onState: (st) => {
-          activeState = st;
+          activeStateRef.current = st;
         },
       },
     );
@@ -746,11 +818,16 @@ export async function preStartSyncVaultGrants(
       new Promise<void>((resolve) => {
         timer = setTimeout(() => {
           timedOut = true;
+          const activeState = activeStateRef.current;
           if (activeState) {
-            activeState.aborted = true;
-            activeState.again = false;
-            if (running.get(scopeKey) === activeState) {
-              running.delete(scopeKey);
+            if (activeState.persisted) {
+              activeState.timedOutAfterPersist = true;
+            } else {
+              activeState.aborted = true;
+              activeState.again = false;
+              if (running.get(scopeKey) === activeState) {
+                running.delete(scopeKey);
+              }
             }
           }
           resolve();
@@ -763,7 +840,11 @@ export async function preStartSyncVaultGrants(
   }
 
   if (timedOut) {
-    deps.warn(`[vault-grants] pre-start sync timed out after ${timeoutMs}ms; aborted pre-start reconcile and booting with existing disk grants`);
+    if (activeStateRef.current?.timedOutAfterPersist) {
+      deps.warn(`[vault-grants] pre-start sync timed out after ${timeoutMs}ms after persisting grants; continuing live activation and ACK in background`);
+    } else {
+      deps.warn(`[vault-grants] pre-start sync timed out after ${timeoutMs}ms; aborted pre-start reconcile and booting with existing disk grants`);
+    }
     return 'timeout';
   }
   if (pullSucceeded) return 'synced';
