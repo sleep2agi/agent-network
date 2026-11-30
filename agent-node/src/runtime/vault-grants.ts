@@ -633,9 +633,10 @@ function reconcileVaultGrantsInternal(
       ): Promise<SecretActivation> => {
         let activation: SecretActivation = 'next_start';
         const startedAfterTimeout = state.timedOutAfterPersist;
-        const cb = startedAfterTimeout
-          ? (state.deps.onSecretChangedAfterTimeout ?? state.deps.onSecretChanged)
-          : state.deps.onSecretChanged;
+        const resolveLiveCb = () =>
+          state.deps.onSecretChangedAfterTimeout
+            ?? (state.deps !== curDeps ? state.deps.onSecretChanged : undefined);
+        const cb = startedAfterTimeout ? resolveLiveCb() : state.deps.onSecretChanged;
         if (!cb) return activation;
         const act = await cb({ action, key: envName });
         if (state.aborted) return activation;
@@ -644,12 +645,13 @@ function reconcileVaultGrantsInternal(
         // do not trust a stale pre-start `hot_applied` — switch to post-timeout live
         // activation (`applyAfterPersist`) or fail closed to `next_start`.
         if (!startedAfterTimeout && state.timedOutAfterPersist) {
-          const liveCb = state.deps.onSecretChangedAfterTimeout
-            ?? (state.deps.onSecretChanged !== cb ? state.deps.onSecretChanged : undefined);
-          if (liveCb && liveCb !== cb) {
-            const liveAct = await liveCb({ action, key: envName });
-            if (state.aborted) return activation;
-            activation = isValidSecretActivation(liveAct) ? liveAct : 'next_start';
+          const liveCb = resolveLiveCb();
+          if (liveCb) {
+            if (liveCb !== cb) {
+              const liveAct = await liveCb({ action, key: envName });
+              if (state.aborted) return activation;
+              activation = isValidSecretActivation(liveAct) ? liveAct : 'next_start';
+            }
           } else if (activation === 'hot_applied') {
             activation = 'next_start';
           }
@@ -803,9 +805,10 @@ export async function preStartSyncVaultGrants(
   };
 
   let timer: ReturnType<typeof setTimeout> | null = null;
+  const prestartDeps: ReconcileDeps = { ...deps, callCommHub: observedCallCommHub };
   try {
     const syncPromise = reconcileVaultGrantsInternal(
-      { ...deps, callCommHub: observedCallCommHub },
+      prestartDeps,
       {
         disableRetry: true,
         onState: (st) => {
@@ -822,6 +825,15 @@ export async function preStartSyncVaultGrants(
           if (activeState) {
             if (activeState.persisted) {
               activeState.timedOutAfterPersist = true;
+              // Transition state.deps to unwrapped live deps (unless live SSE already replaced it)
+              // so subsequent grants, ACKs, and scheduled retries NEVER reuse pre-start callbacks.
+              if (activeState.deps === prestartDeps) {
+                activeState.deps = {
+                  ...deps,
+                  callCommHub: deps.callCommHub,
+                  onSecretChanged: deps.onSecretChangedAfterTimeout,
+                };
+              }
             } else {
               activeState.aborted = true;
               activeState.again = false;

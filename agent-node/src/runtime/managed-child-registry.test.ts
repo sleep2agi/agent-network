@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +24,7 @@ import {
   unregisterManagedChild,
 } from "./managed-child-registry";
 import { minimalEnv } from "./create-node-daemon";
-import { execTmux } from "../tmux";
+import { buildTmuxInvocation, execTmux } from "../tmux";
 
 function isAlive(pid: number): boolean {
   try {
@@ -684,24 +684,54 @@ describe("managed-child-registry & SIGKILL orphan reclamation (P1 ③ / ④b / p
 
     const tmuxSess = `mc_nested_${process.pid}_${Date.now()}`;
     const tmuxEnv: NodeJS.ProcessEnv = { ...outerPollutedEnv, TMUX_TMPDIR: tmuxTmpDir };
+    const tmuxAvailable = (() => {
+      try {
+        execTmux(["-V"], { stdio: "pipe" });
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    const setsidAvailable = spawnSync("setsid", ["--version"], { stdio: "ignore" }).error == null;
+
+    // 2a-pre: Even in minimal containers without the `tmux` binary, verify `buildTmuxInvocation`
+    // strips all 3 `ANET_MANAGED_*` keys before spawning a tmux server/session.
+    const tmuxInv = buildTmuxInvocation(
+      ["new-session", "-d", "-s", tmuxSess, `${process.execPath} ${innerTmuxScript}`],
+      tmuxEnv,
+    );
+    expect(tmuxInv.env?.[ANET_MANAGED_NODE_ID_ENV]).toBeUndefined();
+    expect(tmuxInv.env?.[ANET_MANAGED_BOOT_ID_ENV]).toBeUndefined();
+    expect(tmuxInv.env?.[ANET_MANAGED_NODE_DIR_ENV]).toBeUndefined();
+
     let innerTmuxPids: { nodePid: number; claudePid: number } | null = null;
     let innerSetsidPids: { nodePid: number; claudePid: number } | null = null;
 
     try {
-      // 2a. Launch inner node 1 via real `tmux` through `execTmux` (strips outer ANET_MANAGED_* before starting tmux server).
-      execTmux(
-        ["new-session", "-d", "-s", tmuxSess, `${process.execPath} ${innerTmuxScript}`],
-        { env: tmuxEnv, stdio: "pipe" },
-      );
+      // 2a. When `tmux` is installed on the host, launch inner node 1 via real isolated `tmux`
+      // through `execTmux` (strips outer ANET_MANAGED_* before starting tmux server).
+      if (tmuxAvailable) {
+        execTmux(
+          ["new-session", "-d", "-s", tmuxSess, `${process.execPath} ${innerTmuxScript}`],
+          { env: tmuxEnv, stdio: "pipe" },
+        );
+      }
 
-      // 2b. Launch inner node 2 via real `setsid` through launcher env scrubbing.
+      // 2b. Launch inner node 2 via real `setsid` (or direct detached setsid() syscall fallback)
+      // through launcher env scrubbing.
       const scrubbedSetsidEnv: NodeJS.ProcessEnv = { ...outerPollutedEnv };
       scrubAnetManagedChildEnv(scrubbedSetsidEnv);
-      const setsidLauncher = spawn("setsid", [process.execPath, innerSetsidScript], {
-        env: scrubbedSetsidEnv,
-        detached: true,
-        stdio: "ignore",
-      });
+      const setsidLauncher = setsidAvailable
+        ? spawn("setsid", [process.execPath, innerSetsidScript], {
+            env: scrubbedSetsidEnv,
+            detached: true,
+            stdio: "ignore",
+          })
+        : spawn(process.execPath, [innerSetsidScript], {
+            env: scrubbedSetsidEnv,
+            detached: true,
+            stdio: "ignore",
+          });
       setsidLauncher.unref();
 
       const waitForFile = async (p: string) => {
@@ -716,17 +746,24 @@ describe("managed-child-registry & SIGKILL orphan reclamation (P1 ③ / ④b / p
         throw new Error(`timed out waiting for ${p}`);
       };
 
-      innerTmuxPids = await waitForFile(innerTmuxOut);
+      if (tmuxAvailable) {
+        innerTmuxPids = await waitForFile(innerTmuxOut);
+        rawPids.push(innerTmuxPids.nodePid, innerTmuxPids.claudePid);
+        expect(isAlive(innerTmuxPids.nodePid)).toBe(true);
+        expect(isAlive(innerTmuxPids.claudePid)).toBe(true);
+      }
       innerSetsidPids = await waitForFile(innerSetsidOut);
-      rawPids.push(innerTmuxPids.nodePid, innerTmuxPids.claudePid, innerSetsidPids.nodePid, innerSetsidPids.claudePid);
-
-      expect(isAlive(innerTmuxPids.nodePid)).toBe(true);
-      expect(isAlive(innerTmuxPids.claudePid)).toBe(true);
+      rawPids.push(innerSetsidPids.nodePid, innerSetsidPids.claudePid);
       expect(isAlive(innerSetsidPids.nodePid)).toBe(true);
       expect(isAlive(innerSetsidPids.claudePid)).toBe(true);
 
       // Verify neither inner node nor its runtime child carries outer's ANET_MANAGED_BOOT_ID in /proc/<pid>/environ.
-      for (const pid of [innerTmuxPids.nodePid, innerTmuxPids.claudePid, innerSetsidPids.nodePid, innerSetsidPids.claudePid]) {
+      const innerCheckPids = [
+        ...(innerTmuxPids ? [innerTmuxPids.nodePid, innerTmuxPids.claudePid] : []),
+        innerSetsidPids.nodePid,
+        innerSetsidPids.claudePid,
+      ];
+      for (const pid of innerCheckPids) {
         const envRaw = readFileSync(`/proc/${pid}/environ`, "utf8");
         expect(envRaw.includes(outerBootId)).toBe(false);
         expect(envRaw.includes(`${ANET_MANAGED_NODE_ID_ENV}=${outerNodeId}`)).toBe(false);
@@ -745,9 +782,11 @@ describe("managed-child-registry & SIGKILL orphan reclamation (P1 ③ / ④b / p
       expect(res.reclaimed.map((r) => r.pid)).toEqual([outerClaudePid]);
       expect(isAlive(outerClaudePid)).toBe(false);
 
-      // BOTH inner nodes (tmux + setsid) and their `claude` children MUST remain alive!
-      expect(isAlive(innerTmuxPids.nodePid)).toBe(true);
-      expect(isAlive(innerTmuxPids.claudePid)).toBe(true);
+      // Inner nodes (tmux when installed + setsid) and their `claude` children MUST remain alive!
+      if (innerTmuxPids) {
+        expect(isAlive(innerTmuxPids.nodePid)).toBe(true);
+        expect(isAlive(innerTmuxPids.claudePid)).toBe(true);
+      }
       expect(isAlive(innerSetsidPids.nodePid)).toBe(true);
       expect(isAlive(innerSetsidPids.claudePid)).toBe(true);
 
@@ -757,9 +796,11 @@ describe("managed-child-registry & SIGKILL orphan reclamation (P1 ③ / ④b / p
       expect(countLiveOrphanManagedChildren(outerDir, "boot_outer_nested_2")).toBe(0);
       expect(readActiveTurnMarkers(outerDir)).toEqual([]);
     } finally {
-      try {
-        execTmux(["kill-session", "-t", `=${tmuxSess}`], { env: { PATH: process.env.PATH, TMUX_TMPDIR: tmuxTmpDir }, stdio: "pipe" });
-      } catch { /* session already exited */ }
+      if (tmuxAvailable) {
+        try {
+          execTmux(["kill-session", "-t", `=${tmuxSess}`], { env: { PATH: process.env.PATH, TMUX_TMPDIR: tmuxTmpDir }, stdio: "pipe" });
+        } catch { /* session already exited */ }
+      }
     }
   }, 15_000);
 });

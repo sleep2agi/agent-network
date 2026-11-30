@@ -709,9 +709,14 @@ const LAUNCHER_SECRET_HANDSHAKE = resolveLauncherSecretHandshake(RAW_LAUNCHER_SE
 const IS_RESPAWNED_GENERATION = LAUNCHER_SECRET_HANDSHAKE.isRespawnedGeneration;
 const missingRespawnSecretKeys = new Set<string>(LAUNCHER_SECRET_HANDSHAKE.missingRespawnSecretKeys);
 const knownRevokedSecretKeys = new Set<string>();
+let hubAuthoritativeRevokedNamesSynced = false;
 const replaceKnownRevokedSecretKeys = (names: readonly string[]) => {
   knownRevokedSecretKeys.clear();
   for (const k of names) knownRevokedSecretKeys.add(k);
+};
+const applyHubAuthoritativeRevokedKeys = (names: readonly string[]) => {
+  hubAuthoritativeRevokedNamesSynced = true;
+  replaceKnownRevokedSecretKeys(names);
 };
 const loadRevokedVaultKeyNames = async (dir: string): Promise<string[]> => {
   if (!dir) return [];
@@ -5300,12 +5305,13 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
         allowMissingProviderCredentials: false,
         allowedMissingProviderCredentialKeys: await (async () => {
-          // When online (`vaultSyncBootState === "synced"`), Hub's authoritative `revoked_env_names`
-          // has already synchronized both `revoked-vault-keys.json` and `knownRevokedSecretKeys`.
-          // When offline/timed-out, reload the local `revoked-vault-keys.json` fallback cache.
+          // When a modern Hub responded with authoritative `revoked_env_names` (including `[]`),
+          // both `revoked-vault-keys.json` and `knownRevokedSecretKeys` are already synchronized.
+          // When offline, timed out, skipped, or talking to a legacy Hub (`revoked_env_names` omitted),
+          // reload the local `revoked-vault-keys.json` fallback cache.
           // Both respawn and cold-start offline revocation degrade strictly for known revoked keys;
           // never-granted typo keys remain fail-closed.
-          if (nodeSecretsDir && vaultSyncBootState !== "synced") {
+          if (nodeSecretsDir && !hubAuthoritativeRevokedNamesSynced) {
             replaceKnownRevokedSecretKeys(await loadRevokedVaultKeyNames(nodeSecretsDir));
           }
           if (!IS_RESPAWNED_GENERATION && knownRevokedSecretKeys.size === 0) return undefined;
@@ -9094,7 +9100,7 @@ async function connectSSE() {
                   import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
                     callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
                     hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
-                    onRevokedEnvNames: replaceKnownRevokedSecretKeys,
+                    onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
                     onSecretChanged: hotSecretsController ? async (info) => {
                       const act = await hotSecretsController.applyAfterPersist(info);
                       if (info.key) {
@@ -9413,7 +9419,7 @@ async function connectSSE() {
                 import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
                   hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
-                  onRevokedEnvNames: replaceKnownRevokedSecretKeys,
+                  onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
                   onSecretChanged: hotSecretsController ? async (info) => {
                     const act = await hotSecretsController.applyAfterPersist(info);
                     if (info.key) {
@@ -9799,7 +9805,7 @@ if (
       warn,
       timeoutMs: effectivePrestartTimeoutMs,
       hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
-      onRevokedEnvNames: replaceKnownRevokedSecretKeys,
+      onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
       onSecretChanged: hotSecretsController
         ? async (info) => {
             // Repro JA/JB: Once pre-start phase ends (timeout or any runtime spawn begins),

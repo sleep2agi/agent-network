@@ -617,6 +617,60 @@ describe("pre-start vault-grants sync before resident serve (P1 ③)", () => {
         { grant_id: "g_cold_1", env_name: "ZZ_COLD_1", version: 1, delivery_mode: "disk_0600", activation: "next_start" },
       ]);
     }
+
+    // Subcase C: Multi-grant batch without onSecretChangedAfterTimeout — once timeout fires
+    // mid-batch during KEY_1, KEY_2 MUST NOT invoke pre-start onSecretChanged and BOTH fail closed to `next_start`.
+    {
+      const nodeId = "node_pp_multi_failclosed";
+      const d = mkdtempSync(join(tmpdir(), "p1-pp-multi-"));
+      dirs.push(d);
+      writeFileSync(join(d, "config.json"), JSON.stringify({ node_id: nodeId, network_id: "net_pp" }), { mode: 0o600 });
+      const acks: any[] = [];
+      const prestartInvoked: string[] = [];
+      const hub = async (name: string, args: Record<string, unknown>) => {
+        if (name === "pull_daemon_provider_snapshots") {
+          return {
+            ok: true,
+            sealed: false,
+            upserts: [
+              { grant_id: "g_m1", vault_key: "M1", env_name: "ZZ_M1", version: 1, value: "MV1" },
+              { grant_id: "g_m2", vault_key: "M2", env_name: "ZZ_M2", version: 1, value: "MV2" },
+            ],
+            deletes: [],
+            revoked_env_names: [],
+          };
+        }
+        if (name === "ack_daemon_provider_snapshot") {
+          acks.push(args.snapshot);
+        }
+        return { ok: true };
+      };
+      const outcome = await preStartSyncVaultGrants({
+        callCommHub: hub,
+        nodeDir: d,
+        nodeId,
+        networkId: "net_pp",
+        warn: () => {},
+        timeoutMs: 200,
+        onSecretChanged: async (info) => {
+          prestartInvoked.push(info.key ?? "");
+          await new Promise((r) => setTimeout(r, 320));
+          return "hot_applied";
+        },
+      });
+      expect(outcome).toBe("timeout");
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline && acks.length === 0) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(acks.length).toBe(1);
+      // KEY_2 never called the pre-start callback after timeout!
+      expect(prestartInvoked).toEqual(["ZZ_M1"]);
+      expect(acks[0].applied).toEqual([
+        { grant_id: "g_m1", env_name: "ZZ_M1", version: 1, delivery_mode: "disk_0600", activation: "next_start" },
+        { grant_id: "g_m2", env_name: "ZZ_M2", version: 1, delivery_mode: "disk_0600", activation: "next_start" },
+      ]);
+    }
   }, 15_000);
 
   test("revoked_env_names vs revoked-vault-keys.json precedence: Hub authoritative online, local cache offline, re-grant clears both, typo stays excluded", async () => {
