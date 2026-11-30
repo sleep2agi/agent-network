@@ -1,9 +1,11 @@
 import { db } from "./db.js";
 import { addAgentNetworkScope, type RestNetworkScope } from "./network-scope.js";
 import { forkRecoveryRequestSchema, publicForkResult } from "./codex-fork-contract.js";
+import { ADOPT_REGISTRATION_ONLY, readBindingMode, type BindingMode } from "./node-daemon-bindings.js";
 
 // Exact public codes only; daemon exception text must never reach node viewers.
 const publicLifecycleErrors = new Set([
+  ADOPT_REGISTRATION_ONLY,
   "codex_fork_confirmation_invalid", "codex_fork_recovery_unsupported", "codex_fork_cli_unsupported",
   "codex_fork_result_invalid", "codex_fork_outcome_unknown",
   "adopted_node_delete_unsupported", "adopt_codex_readopt_required", "adopt_stop_receipt_changed",
@@ -56,7 +58,7 @@ function publicLifecycleError(error: unknown): string | null {
   return "lifecycle_error";
 }
 
-type Adoption = { request_id: string; daemon_node_id: string; status: string; error: string | null };
+type Adoption = { request_id: string; daemon_node_id: string; status: string; error: string | null; binding_mode: BindingMode };
 export type LifecycleProjection = { managed: "created" | "adopted" | "none"; adoption: Adoption | null };
 const scopeNodes = (sql: string, params: any[], scope: RestNetworkScope) =>
   addAgentNetworkScope(sql, params, scope, { network: "n.network_id", nodeId: "n.node_id", alias: "n.alias" });
@@ -66,14 +68,14 @@ const scopeNodes = (sql: string, params: any[], scope: RestNetworkScope) =>
 export function lifecycleProjections(scope: RestNetworkScope): Map<string, LifecycleProjection> {
   const result = new Map<string, LifecycleProjection>();
   const bp: any[] = [];
-  const bindings = db.all<Adoption & { node_id: string }>(scopeNodes(
-    `SELECT b.node_id,b.request_id,b.daemon_node_id,b.status,b.error
+  const bindings = db.all<Omit<Adoption, "binding_mode"> & { node_id: string; binding_mode: string | null }>(scopeNodes(
+    `SELECT b.node_id,b.request_id,b.daemon_node_id,b.status,b.error,b.binding_mode
        FROM node_daemon_bindings b JOIN nodes n ON n.node_id=b.node_id AND n.network_id=b.network_id
       WHERE 1=1`, bp, scope) + " ORDER BY b.created_at DESC,b.request_id DESC", ...bp);
   for (const b of bindings) {
     let projection = result.get(b.node_id);
     if (!projection) {
-      projection = { managed: "none", adoption: { request_id: b.request_id, daemon_node_id: b.daemon_node_id, status: b.status, error: publicLifecycleError(b.error) } };
+      projection = { managed: "none", adoption: { request_id: b.request_id, daemon_node_id: b.daemon_node_id, status: b.status, error: publicLifecycleError(b.error), binding_mode: readBindingMode(b.binding_mode) } };
       result.set(b.node_id, projection);
     }
     if (b.status === "active") projection.managed = "adopted";
@@ -112,14 +114,14 @@ export function lifecycleRequestResponse(url: URL, scope: RestNetworkScope): Res
   }
   const params: any[] = [requestId ?? nodeId];
   const sql = scopeNodes(`SELECT r.request_id,r.${nodeColumn} AS node_id,r.network_id,r.daemon_node_id,
-      r.status,r.error,r.created_at,${kind === "adopt" ? "r.updated_at" : "r.acked_at,r.delivered_at"}
+      r.status,r.error,r.created_at,${kind === "adopt" ? "r.updated_at,r.binding_mode" : "r.acked_at,r.delivered_at"}
       ${kind === "start" ? ",r.fork_recovery_json,r.fork_result_json" : ""}
     FROM ${table} r JOIN nodes n ON n.node_id=r.${nodeColumn} AND n.network_id=r.network_id
     WHERE r.${requestId ? "request_id" : nodeColumn}=?1${kind === "stop" ? " AND r.action='stop'" : ""}`, params, scope);
   const row = db.get<Record<string, unknown>>(sql + " ORDER BY r.created_at DESC,r.request_id DESC LIMIT 1", ...params);
   if (!row && requestId) return fail("request_not_found", 404);
   if (!row) return Response.json({ ok: true, request: null });
-  const { fork_recovery_json, fork_result_json, ...publicRow } = row;
+  const { fork_recovery_json, fork_result_json, binding_mode, ...publicRow } = row;
   let confirmed: true | null = null;
   if (kind === "start" && typeof fork_recovery_json === "string") {
     try {
@@ -127,6 +129,7 @@ export function lifecycleRequestResponse(url: URL, scope: RestNetworkScope): Res
     } catch { /* damaged confirmation is unknown; keep any independently valid fork evidence */ }
   }
   return Response.json({ ok: true, request: { kind, ...publicRow, error: publicLifecycleError(row.error),
+    ...(kind === "adopt" ? { binding_mode: readBindingMode(binding_mode) } : {}),
     ...(kind === "start" && fork_recovery_json != null ? { fork_recovery: {
       requested: confirmed, result: publicForkResult(fork_result_json),
     } } : {}),
