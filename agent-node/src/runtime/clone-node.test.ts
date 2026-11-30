@@ -1204,3 +1204,25 @@ test("copyCloneSkills copies project skills without symlinks and Antigravity exp
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("share_source compares archive file identity and never replaces a different file", () => {
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-share-archive-"));
+  try {
+    const src = join(root, "source"), dst = join(root, "target");
+    mkdirSync(src);
+    mkdirSync(dst);
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    const from = claudeTranscriptPath(root, src, sessionId), to = claudeTranscriptPath(root, dst, sessionId);
+    mkdirSync(dirname(from), { recursive: true });
+    const body = '{"type":"user","marker":"source"}\n';
+    writeFileSync(from, body);
+    const input = { runtime: "claude-agent-sdk", sessionId, home: root, policy: "share_source" as const,
+      sourceWorkdir: src, sourceNodeDir: src, targetWorkdir: dst, targetNodeDir: dst };
+    expect(copySessionTranscript(input)).toBe(true);
+    expect(readFileSync(to, "utf8")).toBe(body);
+    writeFileSync(to, '{"type":"user","marker":"destination"}\n');
+    expect(copySessionTranscript(input)).toBe(false);
+    expect(readFileSync(to, "utf8")).toBe('{"type":"user","marker":"destination"}\n');
+    expect(copySessionTranscript({ ...input, targetWorkdir: src })).toBe(true);
+    expect(readFileSync(from, "utf8")).toBe(body);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

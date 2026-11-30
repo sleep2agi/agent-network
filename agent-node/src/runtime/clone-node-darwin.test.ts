@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { claudeTranscriptPath, copySessionTranscript, handleCloneNodeDoorbell, verifyCloneSource } from "./clone-node.js";
 import { assertClonePath } from "./clone-source-proof.js";
 import { _resetAnetBinAbsForTest } from "./create-node-daemon.js";
+import { checkNativeForkSession } from "./clone-native-session-fixture.js";
 
 const session = "11111111-2222-4333-8444-555555555555";
 const nodeId = "node_c2_fixture";
@@ -26,6 +27,22 @@ const native = test.skipIf(Boolean(skipReason));
 function seed(path: string, content: string, mode = 0o600) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content, { mode });
+}
+
+for (const archive of ["canonical", "registered"] as const) for (const policy of ["share_source", "new_empty"] as const) {
+  test.skipIf(process.platform !== "darwin")(`C2 native cwd: ${archive} ${policy}`, async () => {
+    const root = mkdtempSync("/private/tmp/clone-nfc-");
+    try {
+      const created = join(root, "Project-café");
+      mkdirSync(created);
+      const canonical = realpathSync.native(created);
+      const other = canonical.endsWith("é") ? "e\u0301" : "é";
+      const registered = join(root, `Project-caf${other}`);
+      expect(realpathSync.native(registered)).toBe(canonical);
+      await checkNativeForkSession(root, canonical, registered, archive, policy);
+      console.log(`[C2 native cwd] PASS ${archive} ${policy}`);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 }
 
 for (const [rootAlias, layout, policy] of [["/tmp", "managed", "new_empty"], ["/var", "adopted", "share_source"]] as const) {

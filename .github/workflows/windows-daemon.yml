@@ -64,6 +64,12 @@ jobs:
           else
             grep -Fx '[B5 native] NOT_RUN: scratch volume did not generate 8.3 names' "$log"
           fi
+          for archive in canonical registered; do
+            for policy in share_source new_empty; do
+              grep -Fx "[B5 native cwd] PASS $archive $policy" "$log" || \
+                grep -Fx "[B5 native cwd] NOT_RUN $archive $policy: scratch volume did not generate an 8.3 name" "$log"
+            done
+          done
       - name: Fork C2 and C3 on a native macOS filesystem
         if: matrix.os == 'macos-latest'
         shell: bash
@@ -79,6 +85,11 @@ jobs:
           grep -Fx '[C3 native] PASS /tmp Fork session' "$log"
           grep -Fx '[C3 native] PASS /var Fork session' "$log"
           grep -Fx '[C3 native] PASS nested symlink rejected' "$log"
+          for archive in canonical registered; do
+            for policy in share_source new_empty; do
+              grep -Fx "[C2 native cwd] PASS $archive $policy" "$log"
+            done
+          done
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: server
       - name: Child workdir registry on the native file system

@@ -384,7 +384,7 @@ export function verifyCloneSource(daemonWorkDir: string, alias: string, id: unkn
           if (!("snapshot" in parsed) || !/^NTFS$/i.test(parsed.snapshot.driveFormat)) throw Error("source_os_unsupported");
           if (parsed.snapshot.isReparsePoint) throw Error("source_path_unsafe");
         }
-        return { daemonRoot, workdir, nodeDir, configPath, config };
+        return { daemonRoot, workdir, registeredWorkdir, nodeDir, configPath, config };
       }
       mismatch = true;
     } catch (e: any) {
@@ -571,8 +571,15 @@ class SessionCopyError extends Error {
   constructor(readonly reason: SessionFailure) { super(reason); }
 }
 
-function copyFilePrivate(from: string, to: string, copies: SessionCopies, created?: Map<string, BigIntStats>): boolean {
+function copyFilePrivate(from: string, to: string, copies: SessionCopies, created?: Map<string, BigIntStats>, shareSource = false): boolean {
   if (!cloneFileAllowed(basename(from))) throw new SessionCopyError("unsafe_source");
+  if (shareSource && lstatSync(to, { bigint: true, throwIfNoEntry: false })) {
+    const source = assertClonePath(from, false);
+    try {
+      if (sameCloneFile(source, assertClonePath(to, false))) return true;
+    } catch { /* Existing but unsafe is still a conflict, never a write target. */ }
+    throw new SessionCopyError("destination_conflict");
+  }
   let temp: string | undefined;
   let tempIdentity: BigIntStats | undefined;
   let fd: number | undefined;
@@ -596,6 +603,7 @@ function copyFilePrivate(from: string, to: string, copies: SessionCopies, create
     if (!sameCloneFile(parent, assertClonePath(dirname(to), true))) throw new SessionCopyError("destination_conflict");
     const previous = lstatSync(to, { bigint: true, throwIfNoEntry: false });
     if (previous) {
+      if (shareSource) throw new SessionCopyError("destination_conflict");
       const own = copies.get(to);
       if (!own || !previous.isFile() || previous.nlink !== 1n || previous.uid !== own.uid ||
           previous.mtimeNs !== own.mtimeNs || previous.ctimeNs !== own.ctimeNs || !sameCloneFile(own, previous)) throw new SessionCopyError("destination_conflict");
@@ -630,7 +638,7 @@ function removeOwnedCloneEntry(path: string, identity: BigIntStats): void {
   } catch { /* Refuse to remove a missing, changed, unsafe, or non-empty entry. */ }
 }
 
-function copyDirNoSymlink(from: string, to: string, copies: SessionCopies, warn: () => void, created?: Map<string, BigIntStats>): number {
+function copyDirNoSymlink(from: string, to: string, copies: SessionCopies, warn: () => void, created?: Map<string, BigIntStats>, shareSource = false): number {
   let n = 0;
   assertClonePath(from, true);
   for (const name of readdirSync(from)) {
@@ -638,13 +646,13 @@ function copyDirNoSymlink(from: string, to: string, copies: SessionCopies, warn:
     const a = join(from, name);
     const b = join(to, name);
     if (lstatSync(a, { throwIfNoEntry: false })?.isDirectory()) {
-      n += copyDirNoSymlink(a, b, copies, warn, created);
+      n += copyDirNoSymlink(a, b, copies, warn, created, shareSource);
       continue;
     }
     for (let attempt = 0; ; attempt++) {
       try {
         if (!lstatSync(a).isFile()) { warn(); break; }
-        if (copyFilePrivate(a, b, copies, created)) n += 1;
+        if (copyFilePrivate(a, b, copies, created, shareSource)) n += 1;
         break;
       } catch (e: any) {
         if (e instanceof SessionCopyError && e.reason === "incomplete_jsonl" && name.toLowerCase() !== "chat_history.jsonl") {
@@ -711,7 +719,9 @@ type SessionCopyInput = {
   runtime: string;
   sessionId: string;
   sourceWorkdir: string;
+  registeredSourceWorkdir?: string;
   targetWorkdir: string;
+  policy?: "share_source" | "new_empty";
   sourceNodeDir: string;
   targetNodeDir: string;
   home: string;
@@ -736,9 +746,11 @@ export function copySessionTranscript(input: SessionCopyInput): boolean {
 }
 
 /** Native vendors key their archive by physical cwd. An absent target still has only a lexical spelling. */
-function darwinSessionCwd(cwd: string): string {
+function nativeSessionCwd(cwd: string): string {
   const path = resolve(cwd);
+  if (process.platform !== "darwin" && process.platform !== "win32") return cwd;
   if (!sessionSourceExists(path, true)) return path;
+  if (process.platform === "win32") return canonicalWindowsClonePath(path, true);
   const canonical = realpathSync.native(path);
   if (!sameCloneEntry(path, canonical)) throw new SessionCopyError("source_changed");
   assertClonePath(canonical, true);
@@ -750,28 +762,26 @@ function firstSessionSource(canonical: string, registered: string, directory: bo
   if (canonical !== registered && sessionSourceExists(registered, directory)) return registered;
 }
 
-function rejectDarwinArchiveCollision(from: string, to: string): void {
-  // Two distinct workdirs must not report a private copy when their archive
-  // keys resolve to the same object (e.g. a lossy Claude cwd encoding).
-  if (process.platform === "darwin" && sameCloneEntry(from, to)) throw new SessionCopyError("destination_conflict");
-}
-
 /** False means no source session file; failed attempts throw. */
-function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<string, BigIntStats>): boolean {
-  const same = sameCloneEntry(resolve(input.sourceWorkdir), resolve(input.targetWorkdir));
-  const darwin = process.platform === "darwin";
+function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<string, BigIntStats>, launchCwd?: string): boolean {
+  // Legacy callers of the fixture helper infer the policy; doorbells always
+  // pass it explicitly. Identity of cwd never decides whether to copy a file.
+  const shareSource = input.policy === "share_source" || (input.policy === undefined &&
+    sameCloneEntry(resolve(input.sourceWorkdir), resolve(input.targetWorkdir)));
+  const registered = input.registeredSourceWorkdir ?? input.sourceWorkdir;
+  // The doorbell supplies the exact spelling passed to spawn. Do not derive
+  // a second spelling for the target archive after choosing that cwd.
+  const targetCwd = () => launchCwd ?? nativeSessionCwd(input.targetWorkdir);
   const copies = input.copies ?? new Map();
   const home = realpathSync.native(input.home);
   if (input.runtime === "claude-agent-sdk" || input.runtime === "claude-code-cli") {
     const root = vendorSessionRoot(join(home, ".claude", "projects"));
     if (!root) return false;
     const archive = (cwd: string) => join(root, encodeCwd(cwd), `${input.sessionId}.jsonl`);
-    const from = firstSessionSource(archive(darwin ? darwinSessionCwd(input.sourceWorkdir) : input.sourceWorkdir), archive(input.sourceWorkdir), false);
+    const from = firstSessionSource(archive(nativeSessionCwd(input.sourceWorkdir)), archive(registered), false);
     if (!from) return false;
-    if (same && darwin) return true;
-    const to = archive(darwin ? darwinSessionCwd(input.targetWorkdir) : input.targetWorkdir);
-    rejectDarwinArchiveCollision(from, to);
-    return same || copyFilePrivate(from, to, copies, created);
+    const to = archive(targetCwd());
+    return copyFilePrivate(from, to, copies, created, shareSource);
   }
   if (input.runtime === "codex-sdk" || input.runtime === "codex-app-server") {
     const roots = [join(input.sourceNodeDir, "codex-home", "sessions"), join(home, ".codex", "sessions")];
@@ -790,8 +800,7 @@ function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<str
       const destHome = join(input.targetNodeDir, "codex-home");
       if (!sessionSourceExists(match.file, false)) throw new SessionCopyError("source_changed");
       const to = join(destHome, "sessions", ...match.parts);
-      rejectDarwinArchiveCollision(match.file, to);
-      return copyFilePrivate(match.file, to, copies, created);
+      return copyFilePrivate(match.file, to, copies, created, shareSource);
     }
     return false;
   }
@@ -799,12 +808,10 @@ function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<str
     const root = vendorSessionRoot(join(home, ".grok", "sessions"));
     if (!root) return false;
     const archive = (cwd: string) => join(root, encodeURIComponent(cwd), input.sessionId);
-    const from = firstSessionSource(archive(darwin ? darwinSessionCwd(input.sourceWorkdir) : resolve(input.sourceWorkdir)), archive(resolve(input.sourceWorkdir)), true);
+    const from = firstSessionSource(archive(nativeSessionCwd(resolve(input.sourceWorkdir))), archive(resolve(registered)), true);
     if (!from) return false;
-    if (same && darwin) return true;
-    const to = archive(darwin ? darwinSessionCwd(input.targetWorkdir) : resolve(input.targetWorkdir));
-    rejectDarwinArchiveCollision(from, to);
-    return same || copyDirNoSymlink(from, to, copies, input.warn ?? (() => {}), created) > 0;
+    const to = archive(resolve(targetCwd()));
+    return copyDirNoSymlink(from, to, copies, input.warn ?? (() => {}), created, shareSource) > 0;
   }
   return false;
 }
@@ -1055,7 +1062,13 @@ export async function handleCloneNodeDoorbell(
     }).catch(() => {});
     return;
   }
-  const { daemonRoot, workdir: sourceWorkdir, nodeDir: sourceNodeDir, config: source } = verified;
+  const { daemonRoot, workdir: provenSourceWorkdir, registeredWorkdir, nodeDir: sourceNodeDir, config: source } = verified;
+  let sourceWorkdir = provenSourceWorkdir;
+  try { sourceWorkdir = nativeSessionCwd(provenSourceWorkdir); }
+  catch {
+    await deps.callCommHub("ack_create_request", { request_id, status: "failed", error: "source_changed_since_registration: Check the source workdir and retry Fork." }).catch(() => {});
+    return;
+  }
   if (copySecrets && process.platform === "win32") {
     await deps.callCommHub("ack_create_request", {
       request_id, status: "failed", error: "source_secret_permissions_unverified: Windows file permissions could not be verified. Uncheck Copy secrets and retry Fork.",
@@ -1108,7 +1121,7 @@ export async function handleCloneNodeDoorbell(
       assertWorkdirAscii(childWorkDir, env);
       prepareCopyDirectory(childWorkDir, created);
       childWorkDir = prepareChildWorkdir(childWorkDir, childDirName, env);
-      if (process.platform === "win32") childWorkDir = canonicalWindowsClonePath(childWorkDir, true);
+      childWorkDir = nativeSessionCwd(childWorkDir);
     } catch (e: any) {
       cleanup();
       const msg = e instanceof WorkdirError && e.code === "workdir_not_ascii" ? "请选一个全英文的文件夹"
@@ -1155,9 +1168,9 @@ export async function handleCloneNodeDoorbell(
     if (copySession && picked && runtime !== "opencode-cli") {
       phase = "session_copy";
       try {
-        transcriptFound = copySessionTranscriptChecked({ runtime, sessionId: picked.id, sourceWorkdir,
+        transcriptFound = copySessionTranscriptChecked({ runtime, sessionId: picked.id, sourceWorkdir, registeredSourceWorkdir: registeredWorkdir, policy,
           targetWorkdir: childWorkDir, sourceNodeDir, targetNodeDir: childDir, home,
-          copies: sessionCopiesFor(request_id), warn: () => deps.warn("[clone-node] Skipped an unsupported Grok session file.") }, created);
+          copies: sessionCopiesFor(request_id), warn: () => deps.warn("[clone-node] Skipped an unsupported Grok session file.") }, created, childWorkDir);
       } catch (e) {
         cleanup();
         const reason = e instanceof SessionCopyError ? e.reason : "read_or_write";

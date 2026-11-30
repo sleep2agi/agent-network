@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { claudeTranscriptPath, copySessionTranscript, verifyCloneSource } from "./clone-node.js";
 import { assertClonePath } from "./clone-source-proof.js";
+import { checkNativeForkSession } from "./clone-native-session-fixture.js";
 
 const id = "node_shortname_fixture";
 const session = "11111111-2222-4333-8444-555555555555";
@@ -35,6 +36,25 @@ const nodeDir = (path: string) => join(path, ".anet", "nodes", "source");
 const config = (path: string) => seed(join(nodeDir(path), "config.json"), JSON.stringify({ node_id: id, session }));
 const register = (root: string, workdir: string, profile: string) => seed(join(root, ".anet", "child-workdirs.json"),
   JSON.stringify({ source: { adopted: true, node_id: id, workdir, nodeDir: profile } }));
+
+for (const archive of ["canonical", "registered"] as const) for (const policy of ["share_source", "new_empty"] as const) {
+  win(`B5 native cwd: ${archive} ${policy}`, async () => {
+    const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone83-cwd-"));
+    try {
+      const workdir = join(root, "LongWorkdirFixture");
+      mkdirSync(workdir);
+      const short = shortName(root, "LongWorkdirFixture");
+      if (!short) {
+        console.log(`[B5 native cwd] NOT_RUN ${archive} ${policy}: scratch volume did not generate an 8.3 name`);
+        return;
+      }
+      const canonical = realpathSync.native(workdir);
+      expect(realpathSync.native(short)).toBe(canonical);
+      await checkNativeForkSession(root, canonical, short, archive, policy);
+      console.log(`[B5 native cwd] PASS ${archive} ${policy}`);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
 
 win("B5 native: real 8.3 aliases select canonical paths and copy session bytes", () => scratch(root => {
   const workdir = join(root, "LongWorkdirFixture"), other = join(root, "OtherDirectoryFixture");
