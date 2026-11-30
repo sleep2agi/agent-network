@@ -18,7 +18,7 @@ Agent Network 有两个 npm 发布通道：
 
 - `anet -v` 顶行是 `@sleep2agi/agent-network` 的版本（形如 `anet v2.3.0-preview.N`），下面的 Components 列出 `agent-node`、`commhub-server`、dashboard 各自的版本。各包按需独立发版，hotfix 可以只升一个包。
 - 主仓 [GitHub releases](https://github.com/sleep2agi/agent-network/releases) 的 `v0.10.x` 等 tag 是 2026-06 之前的「bundle release」，最后一条是 2026-06-17 的 `v2.2.15`，不代表当前版本。变更请看[更新日志](/changelog)；桌面端安装包在 [agent-network-app releases](https://github.com/sleep2agi/agent-network-app/releases)。
-- 包版本与整体版本的对应矩阵见 [docs/version/](https://github.com/sleep2agi/agent-network/blob/main/docs/version/README.md)。
+- CLI `>= 2.3.0-preview.227`（如 `preview` 通道）可运行 `anet pair` 查看当前 CLI 与 `agent-node` 的精确配对命令；旧版或默认 `latest` 通道（无 `anet pair` 子命令）请用 `anet -v` 查看已装组件版本，或用 `npm view @sleep2agi/agent-network dist-tags`、`npm view @sleep2agi/agent-node dist-tags` 与[更新日志](/changelog)核对同通道版本（历史 bundle 版本矩阵已归档，不再维护）。
 
 ### CLI 与 agent-node 必须成对
 
