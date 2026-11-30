@@ -49,16 +49,18 @@ function lateReply(
   status: "replied" | "failed" | "cancelled",
   createdAt: string,
   networkId = NET,
+  fromNodeId = "n_test",
 ) {
   db.run(
     `INSERT INTO task_late_replies (late_reply_id, inbox_id, task_id, network_id, from_node_id, thread_id, turn_id, status, result, created_at)
-     VALUES (?1, ?2, ?3, ?4, 'n_test', 'th_1', ?5, ?6, 'late body', ?7)`,
-    [id, `inb_${id}`, taskId, networkId, `turn_${id}`, status, createdAt],
+     VALUES (?1, ?2, ?3, ?4, ?5, 'th_1', ?6, ?7, 'late body', ?8)`,
+    [id, `inb_${id}`, taskId, networkId, fromNodeId, `turn_${id}`, status, createdAt],
   );
 }
 
 function cleanup() {
   try { db.run("DELETE FROM task_late_replies WHERE network_id IN (?1, ?2)", [NET, NET_OTHER]); } catch {}
+  try { db.run("DELETE FROM nodes WHERE network_id IN (?1, ?2)", [NET, NET_OTHER]); } catch {}
   db.run("DELETE FROM tasks WHERE network_id IN (?1, ?2)", [NET, NET_OTHER]);
 }
 
@@ -237,7 +239,7 @@ describe("#5893 持久证据：纳管 task_late_replies 与 cancel_task/expired-
     expect(ev.expiries).toBe(3);
   });
 
-  test("混合 ISO ('T') 与 SQLite (' ') 时间戳时按实际时间比较，不被 ASCII 'T' > ' ' 误导", () => {
+  test("混合 ISO ('T') 与 SQLite (' ') 时间戳时按实际时间比较，且保留非零毫秒精度", () => {
     // 较旧的回复是 ISO 格式（18:00），较新的回复是 SQLite 空格格式（19:30）
     task("t_reply_iso_old", "replied", "2026-11-30T18:00:00.000Z", { result: "ok" });
     task("t_reply_sql_new", "replied", "2026-11-30 19:20:00", { result: "ok", completed_at: "2026-11-30 19:30:00" });
@@ -246,6 +248,44 @@ describe("#5893 持久证据：纳管 task_late_replies 与 cancel_task/expired-
 
     const ev = persistentNeverConsumedExpiries(db, ALIAS, NET, { now: NOW });
     expect(ev.last_reply_at).toBe("2026-11-30 19:30:00");
+    expect(ev.expiries).toBe(0);
+
+    // 同秒内 .100Z 回复之后 .900Z 才过期，不能因为截断到整秒而把过期吞掉
+    task("t_reply_ms", "replied", "2026-11-30T19:40:00.100Z", { result: "ok", completed_at: "2026-11-30T19:40:00.100Z" });
+    task("t_e_after_ms", "expired", "2026-11-30T19:35:00.000Z", { completed_at: "2026-11-30T19:40:00.900Z" });
+    const evMs = persistentNeverConsumedExpiries(db, ALIAS, NET, { now: NOW });
+    expect(evMs.last_reply_at).toBe("2026-11-30 19:40:00.100");
+    expect(evMs.expiries).toBe(1);
+  });
+
+  test("🔴 边界按过期转终态时刻 completed_at 判：早于回复入队但晚于回复才过期的 3 条仍须计入", () => {
+    task("t_e1", "expired", "2026-11-30 18:00:00", { completed_at: "2026-11-30 19:10:00" });
+    task("t_e2", "expired", "2026-11-30 18:05:00", { completed_at: "2026-11-30 19:20:00" });
+    task("t_e3", "expired", "2026-11-30 18:10:00", { completed_at: "2026-11-30 19:30:00" });
+    // 回复发生在 18:30（晚于 created_at，早于 3 条的 completed_at）
+    task("t_reply_mid", "replied", "2026-11-30 18:25:00", { result: "ok", completed_at: "2026-11-30 18:30:00" });
+
+    const ev = persistentNeverConsumedExpiries(db, ALIAS, NET, { now: NOW });
+    expect(ev.last_reply_at).toBe("2026-11-30 18:30:00");
+    expect(ev.expiries).toBe(3);
+  });
+
+  test("🔴 节点改名后历史任务仍挂旧 alias，但 task_late_replies 带稳定 from_node_id ⇒ 仍能识别存活", () => {
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, runtime, network_id)
+       VALUES ('n_renamed_5893', ?1, ?1, 'codex-app-server', ?2)`,
+      [ALIAS, NET],
+    );
+    // 改名前旧 alias 上的一条任务，后来由同一 node_id 发回迟到回复
+    task("t_old_alias", "expired", "2026-11-30 18:00:00", { toName: "legacy-alias-before-rename", completed_at: "2026-11-30 18:30:00" });
+    // 改名后新 alias 上先攒了 3 条过期
+    task("t_new_e1", "expired", "2026-11-30 18:40:00", { completed_at: "2026-11-30 19:00:00" });
+    task("t_new_e2", "expired", "2026-11-30 18:50:00", { completed_at: "2026-11-30 19:10:00" });
+    task("t_new_e3", "expired", "2026-11-30 18:55:00", { completed_at: "2026-11-30 19:20:00" });
+    lateReply("lr_renamed", "t_old_alias", "replied", "2026-11-30 19:40:00", NET, "n_renamed_5893");
+
+    const ev = persistentNeverConsumedExpiries(db, ALIAS, NET, { now: NOW });
+    expect(ev.last_reply_at).toBe("2026-11-30 19:40:00");
     expect(ev.expiries).toBe(0);
   });
 });

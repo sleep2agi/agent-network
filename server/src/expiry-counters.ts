@@ -118,8 +118,12 @@ export interface PersistentExpiryEvidence {
 export const NEVER_CONSUME_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
 
 function toSqliteUtc(ms: number): string {
-  return new Date(ms).toISOString().replace("T", " ").slice(0, 19);
+  const normalized = new Date(ms).toISOString().replace("T", " ").replace("Z", "");
+  return normalized.endsWith(".000") ? normalized.slice(0, -4) : normalized;
 }
+
+/** SQL 侧时间串规整：统一把 ISO 的 'T' / 'Z' / 尾随 '.000' 规整成可与 SQLite UTC 串一致比较的格式，同时保留非零毫秒精度。 */
+const sqlNormTime = (expr: string) => `REPLACE(REPLACE(RTRIM(${expr}, 'Z'), 'T', ' '), '.000', '')`;
 
 function pickNewerHubTime(a: string | null, b: string | null): string | null {
   if (!a) return b;
@@ -185,34 +189,67 @@ export function persistentNeverConsumedExpiries(
   const since = toSqliteUtc(sinceMs);
 
   // ① 最后一次成功回复（replied / completed 都算「还活着」的证据；含 task_late_replies）。
-  // 统一把前 19 位里的 'T' 规整成空格，避免表里混有 ISO（'...T...Z'）与 SQLite 串（'... ...'）时
-  // 因为 ASCII 'T' > ' ' 导致 MAX() 选到更旧的 ISO 行。
+  // 统一把 ISO 的 'T' / 'Z' / 尾随 '.000' 规整掉，保留非零毫秒精度，避免混用 ISO 与 SQLite 串时
+  // 因为 ASCII 'T' > ' ' 导致 MAX() 选到更旧的 ISO 行，也避免同秒毫秒级事件被截断折叠。
+  const normTaskTime = sqlNormTime("COALESCE(completed_at, created_at)");
+  const normLateTime = sqlNormTime("lr.created_at");
   const reply = networkId
     ? db.get<{ last: string | null }>(
-        `SELECT MAX(REPLACE(SUBSTR(COALESCE(completed_at, created_at), 1, 19), 'T', ' ')) AS last FROM tasks
+        `SELECT MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND network_id = ?2 AND status IN ('replied','completed')`,
         alias, networkId)
     : db.get<{ last: string | null }>(
-        `SELECT MAX(REPLACE(SUBSTR(COALESCE(completed_at, created_at), 1, 19), 'T', ' ')) AS last FROM tasks
+        `SELECT MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND status IN ('replied','completed')`,
         alias);
+  let nodeId: string | null = null;
+  try {
+    const nodeRow = networkId
+      ? db.get<{ node_id: string | null }>(
+          `SELECT node_id FROM nodes WHERE alias = ?1 AND network_id = ?2 LIMIT 1`,
+          alias, networkId)
+      : db.get<{ node_id: string | null }>(
+          `SELECT node_id FROM nodes WHERE alias = ?1 LIMIT 1`,
+          alias);
+    nodeId = nodeRow?.node_id ?? null;
+  } catch {
+    // 最小化单测夹具可能未建 nodes 表：安全退回仅按 tasks.to_name 匹配。
+    nodeId = null;
+  }
   let lateReplyLast: string | null = null;
   try {
     const late = networkId
-      ? db.get<{ last: string | null }>(
-          `SELECT MAX(REPLACE(SUBSTR(lr.created_at, 1, 19), 'T', ' ')) AS last
-             FROM task_late_replies lr
-             JOIN tasks t ON t.task_id = lr.task_id
-            WHERE t.to_name = ?1 AND t.network_id = ?2
-              AND lr.status IN ('replied','completed')`,
-          alias, networkId)
-      : db.get<{ last: string | null }>(
-          `SELECT MAX(REPLACE(SUBSTR(lr.created_at, 1, 19), 'T', ' ')) AS last
-             FROM task_late_replies lr
-             JOIN tasks t ON t.task_id = lr.task_id
-            WHERE t.to_name = ?1
-              AND lr.status IN ('replied','completed')`,
-          alias);
+      ? (nodeId
+          ? db.get<{ last: string | null }>(
+              `SELECT MAX(${normLateTime}) AS last
+                 FROM task_late_replies lr
+                 JOIN tasks t ON t.task_id = lr.task_id
+                WHERE t.network_id = ?2
+                  AND (t.to_name = ?1 OR lr.from_node_id = ?3)
+                  AND lr.status IN ('replied','completed')`,
+              alias, networkId, nodeId)
+          : db.get<{ last: string | null }>(
+              `SELECT MAX(${normLateTime}) AS last
+                 FROM task_late_replies lr
+                 JOIN tasks t ON t.task_id = lr.task_id
+                WHERE t.to_name = ?1 AND t.network_id = ?2
+                  AND lr.status IN ('replied','completed')`,
+              alias, networkId))
+      : (nodeId
+          ? db.get<{ last: string | null }>(
+              `SELECT MAX(${normLateTime}) AS last
+                 FROM task_late_replies lr
+                 JOIN tasks t ON t.task_id = lr.task_id
+                WHERE (t.to_name = ?1 OR lr.from_node_id = ?2)
+                  AND lr.status IN ('replied','completed')`,
+              alias, nodeId)
+          : db.get<{ last: string | null }>(
+              `SELECT MAX(${normLateTime}) AS last
+                 FROM task_late_replies lr
+                 JOIN tasks t ON t.task_id = lr.task_id
+                WHERE t.to_name = ?1
+                  AND lr.status IN ('replied','completed')`,
+              alias));
     lateReplyLast = late?.last ?? null;
   } catch {
     // 最小化/老旧单测夹具可能未建 task_late_replies 表：安全降级，不抛异常。
@@ -220,34 +257,35 @@ export function persistentNeverConsumedExpiries(
   }
   const lastReplyAt = pickNewerHubTime(reply?.last ?? null, lateReplyLast);
 
-  // ② 它之后仍「过期且无回复」的条数（统一按 SQLite UTC 字符串比较）
+  // ② 它之后仍「过期且无回复」的条数：以过期转终态时刻 COALESCE(completed_at, created_at)
+  // 与边界比较，避免「早于回复入队、晚于回复才过期」的真实失效在 Hub 重启后被漏判。
   const lastReplyMs = parseHubTime(lastReplyAt);
   const boundary = lastReplyMs !== null && lastReplyMs > sinceMs ? toSqliteUtc(lastReplyMs) : since;
   const row = networkId
     ? db.get<{ n: number; last: string | null }>(
-        `SELECT COUNT(*) AS n, MAX(REPLACE(SUBSTR(created_at, 1, 19), 'T', ' ')) AS last FROM tasks
+        `SELECT COUNT(*) AS n, MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND network_id = ?2 AND status = 'expired' AND result IS NULL
-            AND REPLACE(SUBSTR(created_at, 1, 19), 'T', ' ') > ?3
+            AND ${normTaskTime} > ?3
             -- #3271 后续 —— **诊断探针不算证据**：我自己派去测「它到底消不消费」的 probe，
             -- 过期后与「一条真活没人接」在表里同形；用它去证明节点不行，是自证。
             AND COALESCE(meta_json, '') NOT LIKE '%"probe"%'`,
         alias, networkId, boundary)
     : db.get<{ n: number; last: string | null }>(
-        `SELECT COUNT(*) AS n, MAX(REPLACE(SUBSTR(created_at, 1, 19), 'T', ' ')) AS last FROM tasks
+        `SELECT COUNT(*) AS n, MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND status = 'expired' AND result IS NULL
-            AND REPLACE(SUBSTR(created_at, 1, 19), 'T', ' ') > ?2
+            AND ${normTaskTime} > ?2
             AND COALESCE(meta_json, '') NOT LIKE '%"probe"%'`,
         alias, boundary);
 
   // ③ 最近一次过期清理/取消时刻（cancel_task / expired-hygiene），仅用于解除陈旧内存假锁。
   const cancelled = networkId
     ? db.get<{ last: string | null }>(
-        `SELECT MAX(REPLACE(SUBSTR(COALESCE(completed_at, created_at), 1, 19), 'T', ' ')) AS last FROM tasks
+        `SELECT MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND network_id = ?2
             AND (status = 'cancelled' OR (status = 'expired' AND result IS NOT NULL))`,
         alias, networkId)
     : db.get<{ last: string | null }>(
-        `SELECT MAX(REPLACE(SUBSTR(COALESCE(completed_at, created_at), 1, 19), 'T', ' ')) AS last FROM tasks
+        `SELECT MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1
             AND (status = 'cancelled' OR (status = 'expired' AND result IS NOT NULL))`,
         alias);
