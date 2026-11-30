@@ -1215,7 +1215,7 @@ export interface LocalGrantSummary {
 export function syncSecretGrantsForNode(
   caller: NodeCaller,
   localState: LocalGrantSummary[] = [],
-  opts: { grantPubkey?: string; bootId?: string } = {},
+  opts: { grantPubkey?: string; bootId?: string; hasLiveOrphanChild?: boolean } = {},
 ) {
   if (!caller.ok) return denied(caller.error);
   if (!Array.isArray(localState) || localState.length > MAX_LOCAL_STATE_ITEMS) {
@@ -1281,8 +1281,9 @@ export function syncSecretGrantsForNode(
   //   1. The node explicitly reported `launcher_secrets_delegated === true` (fail-closed: old CLI,
   //      pre-2026-11-10 CLI, bare spawn, and missing config_snapshot all stay un-converged), AND
   //   2. The node is NOT backed by an external longer-lived server (shared OpenCode / external codex app-server), AND
-  //   3. The grant was NOT last observed as `shadowed` by an outer shell/systemd environment.
-  if (bootId && topo.canAutoConvergeOnBoot) {
+  //   3. The grant was NOT last observed as `shadowed` by an outer shell/systemd environment, AND
+  //   4. The node has NOT reported a surviving prior-boot orphan resident child (`hasLiveOrphanChild`).
+  if (bootId && topo.canAutoConvergeOnBoot && !opts.hasLiveOrphanChild) {
     const nowBoot = Date.now();
     const pendingRestartStates = db.all<{
       grant_id: string;

@@ -75,6 +75,7 @@ import {
   pauseForCapacityRetry,
 } from "../capacity-retry";
 import { readLinuxProcessGroupIdentity } from "./process-group";
+import { registerManagedChild, unregisterManagedChild } from "../managed-child-registry";
 import { relaunchPreviousAttach, stopRecordedAttach } from "./attach-tui";
 import { resolve } from "path";
 import { installV2RegistryPlugin, waitForOpenCodeV2Commhub } from "./v2-readiness";
@@ -525,6 +526,19 @@ export async function openVettedOpenCodeV2Copresence(
     try { child.kill("SIGKILL"); } catch {}
     throw new Error("OpenCode v2 serve failed the detached process-group identity handshake");
   }
+  const managedServeRecord = child?.pid && !shared
+    ? registerManagedChild(opts.workDir, {
+        kind: "opencode-serve",
+        pid: child.pid,
+        detached: process.platform === "linux",
+        identity,
+      })
+    : null;
+  const clearManagedServe = () => {
+    if (managedServeRecord) {
+      unregisterManagedChild(opts.workDir, managedServeRecord.pid, managedServeRecord.startTicks);
+    }
+  };
 
   let closed = false;
   // #3166 —— 从粘滞布尔改成时间戳（理由见 openCodeV2SessionAlive）
@@ -1168,11 +1182,13 @@ export async function openVettedOpenCodeV2Copresence(
         rmSync(attachScriptPath, { force: true });
         if (identity) await stopProcessGroup(child as any, identity);
         else if (child) try { child.kill("SIGKILL"); } catch {}
+        clearManagedServe();
       },
     };
     child?.once("exit", (code, signal) => {
       clearLaunchHealth();
       clearCatalogEndpoint();
+      clearManagedServe();
       if (!closed) warn(`[opencode-copresence] v2 serve exited code=${code} signal=${signal}; next task must reopen`);
     });
     return session;
@@ -1182,6 +1198,7 @@ export async function openVettedOpenCodeV2Copresence(
     if (attachScriptWritten) rmSync(attachScriptPath, { force: true });
     if (identity) await stopProcessGroup(child as any, identity).catch(() => {});
     else if (child) try { child.kill("SIGKILL"); } catch {}
+    clearManagedServe();
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
       startupOutput: startupOutput.slice(-1_000),
     });

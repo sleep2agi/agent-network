@@ -18,6 +18,10 @@ import {
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
 import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
+import {
+  countLiveOrphanManagedChildren,
+  reclaimOrphanManagedChildren,
+} from "./runtime/managed-child-registry";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -719,6 +723,8 @@ if (nodeSecretsDir) {
 }
 let opencodeSkippedProviders: SkippedOpenCodeV2Provider[] = [];
 let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
+let vaultSyncBootState: "synced" | "offline_fallback" | "timeout_fallback" | null = null;
+let prestartSecretRevoked = false;
 let bootOuterEnvKeys: ReadonlySet<string> = new Set();
 let bootShadowedSecretKeys: ReadonlySet<string> = new Set();
 const initialManagedSecretKeys = new Set<string>();
@@ -2456,6 +2462,11 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
           } : {}),
           ...(unavailableModels.length > 0 ? { unavailable_models: unavailableModels } : {}),
           ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
+          ...(vaultSyncBootState ? { vault_sync_boot_state: vaultSyncBootState } : {}),
+          ...(() => {
+            const liveOrphans = countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR);
+            return liveOrphans > 0 ? { live_orphan_children: liveOrphans } : {};
+          })(),
         };
       })() : {}),
       ...(secretsHotCapable() ? { secrets_hot_capable: true } : {}),
@@ -3343,6 +3354,7 @@ async function ensureCodexAppServerSession(): Promise<
       commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`,
       commhubToken: AUTH_TOKEN || undefined,
       codexHome: NODE_CODEX_HOME,
+      nodeDir: nodeSecretsDir || NODE_DIR,
       shouldStartQueued: (task) => queuedRowStillPendingOnHub(task.taskId),
       ownedFollowUpAdapter: turnReceiptLedger ? codexOwnedFollowUpAdapter() : undefined,
       onThread: (threadId) => writebackCodexThread(threadId),
@@ -9001,8 +9013,14 @@ async function connectSSE() {
                 if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
                   import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
                     callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                    hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
                     onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
-                  })).catch(()=>warn('[vault-grants] module unavailable'));
+                  })).then(() => {
+                    if (vaultSyncBootState && vaultSyncBootState !== "synced") {
+                      vaultSyncBootState = "synced";
+                      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                    }
+                  }).catch(()=>warn('[vault-grants] module unavailable'));
                 }
               }
               if (fileConfig.role === "host_supervisor") {
@@ -9302,6 +9320,7 @@ async function connectSSE() {
               if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
                 import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                  hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
                   onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
                 })).catch(()=>warn('[vault-grants] module unavailable'));
               }
@@ -9807,17 +9826,83 @@ try {
   error(`[owner-schedule] startup refused: ${startupError?.message || startupError}`);
   process.exit(1);
 }
+// P1 ③ / ④b — Reclaim any surviving orphan resident child (`opencode serve` /
+// owned `codex app-server`) from a prior SIGKILLed boot, send initial
+// report_status (for transport & launcher_secrets_delegated topology), and
+// perform a time-bounded pre-start vault-grants sync BEFORE starting any
+// resident runtime subprocess or draining tasks.
+if (fileConfig.role !== "host_supervisor") {
+  const managedChildDir = nodeSecretsDir || NODE_DIR;
+  if (managedChildDir) {
+    await reclaimOrphanManagedChildren(managedChildDir, { log, warn }).catch((e: any) => {
+      warn(`[managed-children] startup orphan check failed: ${e?.message || e}`);
+    });
+  }
+}
+await Promise.race([
+  reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`)),
+  new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, 2_000);
+    t.unref?.();
+  }),
+]);
+if (
+  nodeSecretsDir
+  && fileConfig.node_id
+  && fileConfig.network_id
+  && fileConfig.role !== "host_supervisor"
+  && (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, "vault-grants.json")))
+) {
+  const prestartTimeoutMs = Number(process.env.ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS);
+  try {
+    const { preStartSyncVaultGrants } = await import("./runtime/vault-grants.js");
+    const outcome = await preStartSyncVaultGrants({
+      callCommHub,
+      nodeDir: nodeSecretsDir,
+      nodeId: NODE_ID,
+      networkId: NETWORK_ID,
+      warn,
+      timeoutMs: Number.isFinite(prestartTimeoutMs) && prestartTimeoutMs > 0 ? prestartTimeoutMs : 4_000,
+      hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+      onSecretChanged: hotSecretsController
+        ? async (info) => {
+            const act = await hotSecretsController.applyBeforeRuntimeStart(info, {
+              liveOrphanChildren: countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+            });
+            if (info.action === "delete" && info.key && !process.env[info.key]) {
+              prestartSecretRevoked = true;
+              const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
+              if (cfgEnv) {
+                for (const val of Object.values(cfgEnv)) {
+                  if (val && typeof val === "object" && (val as { _envRef?: unknown })._envRef === info.key) {
+                    missingRespawnSecretKeys.add(info.key);
+                  }
+                }
+              }
+            }
+            return act;
+          }
+        : undefined,
+    });
+    vaultSyncBootState = outcome === "synced"
+      ? "synced"
+      : outcome === "timeout"
+        ? "timeout_fallback"
+        : outcome === "unreachable"
+          ? "offline_fallback"
+          : null;
+    if (vaultSyncBootState !== null || prestartSecretRevoked) {
+      void reportStatus("idle").catch(() => {});
+    }
+  } catch {
+    vaultSyncBootState = "offline_fallback";
+    warn("[vault-grants] pre-start sync unavailable; booting with existing disk grants");
+    void reportStatus("idle").catch(() => {});
+  }
+}
 scheduleWorkInboxDrain();
 scheduleInformationalInboxDrain();
 commhubCompensation?.trigger("startup");
-// RFC-024 — fire a reportStatus immediately on startup so the
-// config_snapshot reaches the hub right after register(), instead of
-// waiting up to 3 minutes for the periodic timer below to fire. Hub
-// uses the snapshot to finalize pending restart-required updates via
-// `finalizePendingMatchingUpdates` — without this immediate post-
-// register report, dashboard would see `restarting` for up to 3min
-// after a restart instead of ✓ within a few seconds.
-reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`));
 
 // #3095 —— 启动时扫「上次进程没等到结果的」记录。
 //
