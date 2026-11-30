@@ -80,7 +80,7 @@ psql_admin -d postgres -c "CREATE ROLE anet_ladder LOGIN PASSWORD '$LADDER_PW'" 
   -c "CREATE ROLE anet_tester LOGIN PASSWORD '$TEST_PW'"
 for db in commhub commhub_noflag; do psql_admin -d postgres -c "CREATE DATABASE $db OWNER anet_ladder"; done
 # Adding a PG test = add ONE `run_pg_tests_rc <db> <file>` line below; its database is derived from those lines here (no shared list to edit).
-PG_TEST_DBS="$(grep -oE '^run_pg_tests_rc [a-z0-9_]+' "${BASH_SOURCE[0]}" | awk '{print $2}' | sort -u)"
+PG_TEST_DBS="$(grep -oE '^run_pg_(tests|script)_rc [a-z0-9_]+' "${BASH_SOURCE[0]}" | awk '{print $2}' | sort -u)"
 [ -n "$PG_TEST_DBS" ] || { echo "FAIL harness: no run_pg_tests_rc databases found in ${BASH_SOURCE[0]}"; exit 1; }
 for db in $PG_TEST_DBS; do psql_admin -d postgres -c "CREATE DATABASE $db OWNER anet_tester"; done
 LADDER_URL_BASE="postgres://anet_ladder:$LADDER_PW@127.0.0.1:$PG_PORT"
@@ -287,6 +287,21 @@ run_pg_tests_rc anet_group_msgs_test src/group-messages-http.test.ts
 run_pg_tests_rc anet_group_member_ev_test src/group-membership-events-http.test.ts
 # 任务到期提醒 + 到期筛选(#491/#492/#494):requirement_due_reminders 复合主键 + ON CONFLICT DO NOTHING 的 changes 去重、due_on 范围扫描、length(due_on) 分支的 overdue / due_within_days 条件 —— 在真 PostgreSQL 上。
 run_pg_tests_rc anet_due_reminders_test src/requirement-due-reminders-http.test.ts
+
+# #5431 PR-1: daemon_provider_snapshots (GET/POST /api/nodes/:id/provider-selection) 与
+# session_source_transports (POST /api/node-session-control/source/pull) 的 PG rowid 排序回归。
+run_pg_script_rc() {
+  local db=$1 script=$2 out rc=0
+  out="$(cd /work/server && env -u DATABASE_URL -u COMMHUB_DB \
+    NODE_ENV=test \
+    COMMHUB_TEST_PG_URL="postgres://anet_tester:$TEST_PW@127.0.0.1:$PG_PORT/$db" \
+    COMMHUB_PG_EXPERIMENTAL=1 \
+    bun "$script" 2>&1)" || rc=$?
+  printf '%s\n' "$out" | grep -E '^(PASS|FAIL|INFO|ROWID_TABLES_FAILED=)|^error:' || true
+  echo "[features] $script rc=$rc"
+  [ "$rc" -eq 0 ] || features_rc=1
+}
+run_pg_script_rc anet_rowid_tables_test "$SUITE_DIR/rowid-tables.ts"
 
 # RFC-039 S5: `commhub-server migrate-to-pg` end to end (seed on SQLite,
 # refusals, dry run, tamper → rollback, real copy, Hub on the copy to L5).
