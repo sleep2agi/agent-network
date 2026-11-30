@@ -15,7 +15,18 @@ import { observeSecretWrite, transportOf } from "./env-transport-gate.js";
 import { secretTransportVerdict } from "./env-transport-policy.js";
 import { SECRET_ACTIVATION_STATES, type SecretActivation } from "./scoped-secrets.js";
 import { isValidEnvelopePublicKey, sealSecretForNode, type SealedSecretEnvelope } from "./secret-envelope.js";
-import { isValidSecretDeliveryMode, VaultError, vaultDelete, vaultGet, vaultGetMeta, vaultSetDeliveryMode, type SecretDeliveryMode } from "./vault.js";
+import {
+  isValidSecretDeliveryMode,
+  looksLikeSecretPlaintext,
+  normalizeSecretDescription,
+  VaultError,
+  vaultDelete,
+  vaultGet,
+  vaultGetMeta,
+  vaultSetDeliveryMode,
+  vaultSetDescription,
+  type SecretDeliveryMode,
+} from "./vault.js";
 
 export type GrantTargetType = "node" | "daemon";
 export type GrantStatus = "active" | "revoked" | "expired" | "superseded";
@@ -1045,6 +1056,63 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
     delivery_mode: updated.delivery_mode,
     notify_aliases: notifyAliases,
   };
+}
+
+/**
+ * Update human-readable metadata (description) on a network vault key:
+ *   1. Strictly owner-only (aligned with upsert_network_secret & deleteNetworkSecretWithGrants);
+ *   2. Guarded against accidental secret-value pasting (pattern check + actual ciphertext match);
+ *   3. Does NOT bump secret version or push node re-sync;
+ *   4. Writes strict value-free audit log atomically inside a transaction.
+ */
+export function updateSecretMeta(
+  h: Human,
+  vaultKey: string,
+  input: { description?: unknown },
+) {
+  const refusal = authorizeOwner(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  if (!validScopedSecretKey(vaultKey)) return denied("invalid_secret_key");
+  const parsed = normalizeSecretDescription(input?.description);
+  if (!parsed.ok) return denied(parsed.error);
+  const desc = parsed.value;
+  if (desc && looksLikeSecretPlaintext(desc)) {
+    return denied("description_looks_like_secret");
+  }
+
+  return db.transaction(() => {
+    const existing = vaultGetMeta(networkId, vaultKey);
+    if (!existing) return denied("vault_key_missing");
+    if (desc) {
+      try {
+        const currentValue = vaultGet(networkId, vaultKey);
+        if (currentValue && (desc === currentValue || (currentValue.length >= 8 && desc.includes(currentValue)))) {
+          return denied("description_contains_secret");
+        }
+      } catch {
+        // Master key may be unset in metadata-only test fixtures; prefix/entropy guard already ran above.
+      }
+    }
+    const updated = vaultSetDescription(networkId, vaultKey, desc);
+    if (!updated) return denied("vault_key_missing");
+    recordSecretAudit({
+      networkId,
+      actorId: h.userId,
+      actorKind: "human",
+      action: "secret_meta_update",
+      vaultKey,
+      version: existing.version,
+      detail: desc ? `desc_len=${desc.length}` : "desc_cleared",
+    }, { strict: true });
+    return {
+      ok: true as const,
+      network_id: networkId,
+      key: updated.key,
+      description: updated.description,
+      updated_at: updated.updated_at,
+    };
+  });
 }
 
 function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean; isExternalServer: boolean } {

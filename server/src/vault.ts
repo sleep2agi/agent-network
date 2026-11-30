@@ -155,14 +155,61 @@ export function vaultUpsert(networkId: string, key: string, plaintext: string): 
 
 export type SecretDeliveryMode = "disk_0600" | "memory_only";
 
+export const MAX_SECRET_DESCRIPTION_LEN = 200;
+
 export function isValidSecretDeliveryMode(v: unknown): v is SecretDeliveryMode {
   return v === "disk_0600" || v === "memory_only";
 }
 
+export function normalizeSecretDescription(
+  raw: unknown,
+): { ok: true; value: string | null } | { ok: false; error: "invalid_secret_description" } {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  if (typeof raw !== "string") return { ok: false, error: "invalid_secret_description" };
+  const cleaned = raw.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+  if (!cleaned) return { ok: true, value: null };
+  if (cleaned.length > MAX_SECRET_DESCRIPTION_LEN) return { ok: false, error: "invalid_secret_description" };
+  return { ok: true, value: cleaned };
+}
+
+const SECRET_PREFIX_RE = /(?:^|[\s:=("'`])(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xai-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|xox[bpoas]-[A-Za-z0-9-]{16,}|(?:utok|ntok|dtok)_[A-Za-z0-9_-]{16,})/i;
+const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
+const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i;
+const LONG_SECRET_TOKEN_RE = /[A-Za-z0-9_-]{36,}/g;
+const LONG_HEX_SECRET_RE = /\b[0-9a-fA-F]{32,}\b/;
+
+/** Heuristic guard to prevent accidentally pasting a secret plaintext into the human-readable description field. */
+export function looksLikeSecretPlaintext(text: string): boolean {
+  if (!text) return false;
+  if (PEM_KEY_RE.test(text) || BEARER_TOKEN_RE.test(text) || SECRET_PREFIX_RE.test(text)) return true;
+  // Strip benign http(s) URLs before checking raw high-entropy tokens so console/doc links remain allowed.
+  const withoutUrls = text.replace(/https?:\/\/\S+/gi, " ");
+  if (LONG_HEX_SECRET_RE.test(withoutUrls)) return true;
+  for (const m of withoutUrls.matchAll(LONG_SECRET_TOKEN_RE)) {
+    const tok = m[0];
+    if (/[a-z]/.test(tok) && /[A-Z]/.test(tok) && /\d/.test(tok)) return true;
+  }
+  return false;
+}
+
 /** Metadata-only lookup for a vault key (NEVER selects ciphertext/iv/tag and never touches master key). */
-export function vaultGetMeta(networkId: string, key: string): { key: string; version: number; fingerprint: string | null; delivery_mode: SecretDeliveryMode; updated_at: number | null } | null {
-  const row = db.get<{ key: string; version: number | null; fingerprint: string | null; delivery_mode: string | null; updated_at: number | null }>(
-    "SELECT key, version, fingerprint, delivery_mode, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+export function vaultGetMeta(networkId: string, key: string): {
+  key: string;
+  version: number;
+  fingerprint: string | null;
+  delivery_mode: SecretDeliveryMode;
+  description: string | null;
+  updated_at: number | null;
+} | null {
+  const row = db.get<{
+    key: string;
+    version: number | null;
+    fingerprint: string | null;
+    delivery_mode: string | null;
+    description: string | null;
+    updated_at: number | null;
+  }>(
+    "SELECT key, version, fingerprint, delivery_mode, description, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
     networkId, key,
   );
   if (!row) return null;
@@ -171,8 +218,24 @@ export function vaultGetMeta(networkId: string, key: string): { key: string; ver
     version: Number(row.version ?? 1),
     fingerprint: row.fingerprint ?? null,
     delivery_mode: row.delivery_mode === "memory_only" ? "memory_only" : "disk_0600",
+    description: typeof row.description === "string" && row.description.trim() ? row.description : null,
     updated_at: row.updated_at !== null && row.updated_at !== undefined ? Number(row.updated_at) : null,
   };
+}
+
+/** Update human-readable metadata description ONLY (does NOT bump secret version or trigger node re-sync). */
+export function vaultSetDescription(
+  networkId: string,
+  key: string,
+  description: string | null,
+): { key: string; description: string | null; updated_at: number } | null {
+  const now = Date.now();
+  const r: any = db.run(
+    "UPDATE network_secrets SET description = ?1, updated_at = ?2 WHERE network_id = ?3 AND key = ?4",
+    [description, now, networkId, key],
+  );
+  if ((r?.changes ?? 0) <= 0) return null;
+  return { key, description, updated_at: now };
 }
 
 /** Update delivery_mode policy on a vault key and bump version so nodes immediately re-sync (evicting disk cache when upgraded to memory_only). */
