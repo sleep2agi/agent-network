@@ -47,7 +47,7 @@ describe("#status_reasons 值域 == 生产者集合", () => {
     for (const r of all) counts[r] = (counts[r] ?? 0) + 1;
     const vector = Object.entries(counts).sort().map(([k, v]) => `${k}=${v}`).join(" · ");
     expect(vector).toBe(
-      "db_unreadable=1 · license_unreadable=1",
+      "db_unreadable=1 · license_unreadable=1 · secret_grants_schema_degraded=1",
     );
     // 上面那条是**精确向量**：新增一类或某类多一处，都会让它红，
     // 而且失败信息里直接看得出是哪种（多了一个 `x=1` 还是某个变成 `=2`）。

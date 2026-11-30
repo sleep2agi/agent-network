@@ -1524,7 +1524,7 @@ export function statusFromReasons(reasons: readonly string[]): "ok" | "degraded"
  *    ⇒ 这份常量是**断言的靶子**，不是运行时唯一入口。
  *    两者的关系由 health-status-reasons.test.ts 断言（集合相等 + 生产者数 == 值数）。
  */
-export const STATUS_REASONS = ["db_unreadable", "license_unreadable"] as const;
+export const STATUS_REASONS = ["db_unreadable", "license_unreadable", "secret_grants_schema_degraded"] as const;
 
 export const HEALTH_FIELD_META: Readonly<Record<string, HealthFieldMeta>> = {
   // ── gauge：聚合 / 粗标签 ─────────────────────────────────────────────
