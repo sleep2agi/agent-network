@@ -35,7 +35,7 @@ import { normalizeSessionRuntime } from "./runtime-label.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod/v4";
 import { registerTools } from "./tools.js";
-import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBackfills, secretGrantsSchemaHealth } from "./db.js";
+import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBackfills, secretGrantsSchemaHealth, vaultSchemaHealth } from "./db.js";
 import { ensureNetworkRulesOnce, readNetworkRules, writeNetworkRules } from "./network-rules.js";
 import { deriveTeamRulesView } from "./team-rules-status.js";
 import { recentNodeIdentityConflicts } from "./node-identity-conflict.js";
@@ -1524,7 +1524,7 @@ export function statusFromReasons(reasons: readonly string[]): "ok" | "degraded"
  *    ⇒ 这份常量是**断言的靶子**，不是运行时唯一入口。
  *    两者的关系由 health-status-reasons.test.ts 断言（集合相等 + 生产者数 == 值数）。
  */
-export const STATUS_REASONS = ["db_unreadable", "license_unreadable", "secret_grants_schema_degraded"] as const;
+export const STATUS_REASONS = ["db_unreadable", "license_unreadable", "secret_grants_schema_degraded", "vault_schema_degraded"] as const;
 
 export const HEALTH_FIELD_META: Readonly<Record<string, HealthFieldMeta>> = {
   // ── gauge：聚合 / 粗标签 ─────────────────────────────────────────────
@@ -4100,6 +4100,7 @@ return Bun.serve({
       if (!dbReadable) statusReasons.push("db_unreadable");
       if (licenseQueryFailed) statusReasons.push("license_unreadable");
       if (!secretGrantsSchemaHealth.ok) statusReasons.push("secret_grants_schema_degraded");
+      if (!vaultSchemaHealth.ok) statusReasons.push("vault_schema_degraded");
       const body: Record<string, unknown> = {
         ok: true,
         // 200 是**承诺**（watchdog 契约），不等于「健康」。健康与否放在 body 里：

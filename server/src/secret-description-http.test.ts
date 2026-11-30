@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNetworkTokenForNode, register } from "./auth.js";
+import { vaultSchemaHealth } from "./db.js";
 import { _resetVaultKeyForTest, vaultUpsert } from "./vault.js";
 
 const DIR = mkdtempSync(join(tmpdir(), "anet-secret-desc-http-"));
@@ -176,6 +177,7 @@ describe("#4003 真 HTTP 回归（④ 成员不可见元数据、⑤ CB/CC/CD/CE
     });
     expect(upSame.body?.ok).toBe(false);
     expect(upSame.body?.error).toBe("description_contains_secret");
+    expect(upSame.body?.conflict_key).toBe("HTTP_DESC_A");
 
     // CE：主密钥丢失时写入非空描述返回 503，绝不静默放行
     try {
@@ -189,6 +191,23 @@ describe("#4003 真 HTTP 回归（④ 成员不可见元数据、⑤ CB/CC/CD/CE
     } finally {
       process.env.ANET_HUB_SECRET_VAULT_KEY = MASTER_KEY;
       _resetVaultKeyForTest();
+    }
+
+    // #5867 跟进 ③：vaultSchemaHealth 降级时真实 /health 返回 degraded + vault_schema_degraded
+    const hOk = await api(ownerToken, "GET", "/health");
+    expect(hOk.status).toBe(200);
+    expect(hOk.body?.status).toBe("ok");
+    expect(hOk.body?.status_reasons).toEqual([]);
+
+    const origHealthOk = vaultSchemaHealth.ok;
+    try {
+      vaultSchemaHealth.ok = false;
+      const hDeg = await api(ownerToken, "GET", "/health");
+      expect(hDeg.status).toBe(200);
+      expect(hDeg.body?.status).toBe("degraded");
+      expect(hDeg.body?.status_reasons).toContain("vault_schema_degraded");
+    } finally {
+      vaultSchemaHealth.ok = origHealthOk;
     }
   });
 });
