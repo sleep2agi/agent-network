@@ -65,14 +65,26 @@ describe("pre-start vault-grants sync before resident serve (P1 ③)", () => {
   const procs: ChildProcess[] = [];
 
   afterEach(async () => {
-    for (const p of procs.splice(0)) {
+    const runningProcs = procs.splice(0);
+    for (const p of runningProcs) {
       try { p.kill("SIGTERM"); } catch {}
     }
     await new Promise((r) => setTimeout(r, 250));
-    for (const p of procs) {
+    for (const p of runningProcs) {
       try { p.kill("SIGKILL"); } catch {}
     }
     for (const d of dirs.splice(0)) {
+      try {
+        const healthPath = join(d, "node", LAUNCH_HEALTH_FILE);
+        if (existsSync(healthPath)) {
+          const h = JSON.parse(readFileSync(healthPath, "utf8"));
+          const servePid = Number(h?.serve?.pid);
+          if (Number.isSafeInteger(servePid) && servePid > 1) {
+            try { process.kill(-servePid, "SIGKILL"); } catch {}
+            try { process.kill(servePid, "SIGKILL"); } catch {}
+          }
+        }
+      } catch {}
       rmSync(d, { recursive: true, force: true });
     }
   });
