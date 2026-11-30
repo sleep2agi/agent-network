@@ -20,7 +20,7 @@
 //      preservation, drive-letter-only path
 
 import { describe, expect, test } from "bun:test";
-import { encodeCwd } from "../src/project-key";
+import { claudeProjectKey, claudeProjectKeys, encodeCwd } from "../src/project-key";
 
 describe("encodeCwd (Windows P0)", () => {
   test("Windows: drive letter + backslashes → alnum-dash-underscore segment", () => {
@@ -97,5 +97,30 @@ describe("encodeCwd (Windows P0)", () => {
     // filesystem segment).
     expect(encodeCwd("///")).toBe("---");
     expect(encodeCwd("\\\\\\")).toBe("---");
+  });
+});
+
+describe("claudeProjectKey", () => {
+  // Every expected value is a directory name a real claude 2.1.333 created
+  // under an isolated HOME for that cwd (2026-12-01).
+  test("folds underscores, unlike encodeCwd", () => {
+    expect(claudeProjectKey("/tmp/p/with_under")).toBe("-tmp-p-with-under");
+    expect(encodeCwd("/tmp/p/with_under")).toBe("-tmp-p-with_under");
+  });
+
+  test("cuts at 200 characters and appends the hash of the original cwd", () => {
+    const key = claudeProjectKey(`/tmp/p/${"x".repeat(120)}/${"y".repeat(120)}`);
+    expect(key).toHaveLength(207);
+    expect(key).toEndWith("y-3hfmix");
+  });
+
+  test("leaves plain and non-ASCII paths as before", () => {
+    expect(claudeProjectKey("/tmp/p/plain")).toBe("-tmp-p-plain");
+    expect(claudeProjectKey("/tmp/p/中文目录")).toBe("-tmp-p-----");
+  });
+
+  test("searches Claude's key first and the old key second, without duplicates", () => {
+    expect(claudeProjectKeys("/tmp/p/with_under")).toEqual(["-tmp-p-with-under", "-tmp-p-with_under"]);
+    expect(claudeProjectKeys("/tmp/p/plain")).toEqual(["-tmp-p-plain"]);
   });
 });

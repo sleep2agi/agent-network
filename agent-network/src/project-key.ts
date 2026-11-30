@@ -28,3 +28,23 @@ export function encodeCwd(cwd: string): string {
   const t = cwd.replace(/[^a-zA-Z0-9\-_]/g, "-");
   return t === "" ? "unknown" : t;
 }
+
+// Session archives need Claude Code's own rule, which differs from encodeCwd:
+// `_` is folded too, and a key longer than 200 characters is cut and suffixed
+// with a hash of the original cwd. Measured with a real claude 2.1.333 writing
+// into an isolated HOME. encodeCwd stays as is: it names our own
+// ~/.claude/channels/commhub directories, which existing installs depend on.
+const CLAUDE_PROJECT_KEY_MAX = 200;
+
+export function claudeProjectKey(cwd: string): string {
+  const key = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+  if (key.length <= CLAUDE_PROJECT_KEY_MAX) return key;
+  let hash = 0;
+  for (let i = 0; i < cwd.length; i++) hash = ((hash << 5) - hash + cwd.charCodeAt(i)) | 0;
+  return `${key.slice(0, CLAUDE_PROJECT_KEY_MAX)}-${Math.abs(hash).toString(36)}`;
+}
+
+/** Keys to search for this cwd's sessions: what Claude writes, then the key older anet builds assumed. */
+export function claudeProjectKeys(cwd: string): string[] {
+  return [...new Set([claudeProjectKey(cwd), encodeCwd(cwd)])];
+}
