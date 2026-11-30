@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { db } from "./db.js";
 import { registerTools } from "./tools.js";
 import { buildControllableMap } from "./node-lifecycle-controllable.js";
+import { ackAdopt, activeBinding, adoptedCloneSourceRow, resolveLifecycleDaemon } from "./node-daemon-bindings.js";
 
 const NET = "net_adoption_test", USER = "u_adoption_test", CHILD = "n_adoption_child", DAEMON = "node_adoption_daemon";
 function cleanup() {
@@ -55,6 +56,8 @@ test("two-phase binding, daemon-bound pull, controllable map, adopted delete ref
 });
 test("adopted stop/start complete through existing protocol; revocation removes authority", async () => {
   await adopt(); const u = handlers(), d = handlers("daemon");
+  expect(activeBinding(CHILD)?.binding_mode).toBe("lifecycle");
+  expect(resolveLifecycleDaemon(CHILD)).toEqual({ daemon_node_id: DAEMON });
   const stop = await call(u.stop_node, { child_node_id: CHILD, network_id: NET }); expect(stop.ok).toBe(true);
   expect((await call(d.get_stop_request, { request_id: stop.request_id })).ok).toBe(true);
   expect((await call(d.ack_stop_request, { request_id: stop.request_id, status: "stopped" })).ok).toBe(true);
@@ -75,6 +78,34 @@ test("adopted stop/start complete through existing protocol; revocation removes 
   expect(unadopted.ok).toBe(true);
   expect((await call(d.list_my_children)).children).toHaveLength(0);
   expect((await call(u.stop_node, { child_node_id: CHILD, daemon_node_id: DAEMON, network_id: NET })).ok).toBe(false);
+});
+test("registration-only ACK persists fork authority without process authority", async () => {
+  const r = await request(); expect(r.ok).toBe(true);
+  const caller = { ok: true as const, daemonNodeId: DAEMON, networkId: NET };
+  const input = { request_id: r.request_id, status: "adopted" as const, binding_mode: "registration_only" as const };
+  expect(ackAdopt({ ...caller, networkId: "other-network" }, input)).toEqual({ ok: false, error: "request_not_found" });
+  expect(ackAdopt(caller, { ...input, status: "refused" })).toEqual({ ok: false, error: "adopt_binding_mode_invalid" });
+  expect(ackAdopt(caller, input)).toEqual({ ok: true, status: "active" });
+  expect(ackAdopt(caller, { ...input, binding_mode: "lifecycle" })).toEqual({ ok: false, error: "request_not_pending" });
+  expect(activeBinding(CHILD)?.binding_mode).toBe("registration_only");
+  expect(adoptedCloneSourceRow(CHILD, NET, "antigravity-sdk", "adoption-child")).toMatchObject({ daemon_node_id: DAEMON, runtime: "antigravity-sdk" });
+  expect(adoptedCloneSourceRow(CHILD, "other-network", "antigravity-sdk", "adoption-child")).toBeUndefined();
+  expect(resolveLifecycleDaemon(CHILD)).toEqual({ daemon_node_id: null, error: "adopt_registration_only" });
+
+  // The old MCP handlers cannot surface the new code yet, but must not enqueue
+  // either action, including when the caller supplies the bound daemon ID.
+  const u = handlers();
+  for (const daemon_node_id of [undefined, DAEMON]) {
+    const args = { child_node_id: CHILD, daemon_node_id, network_id: NET };
+    expect(await call(u.stop_node, args)).toMatchObject({ ok: false });
+    db.run("UPDATE nodes SET lifecycle_state='stopped' WHERE node_id=?1", CHILD);
+    expect(await call(u.start_node, args)).toMatchObject({ ok: false });
+    db.run("UPDATE nodes SET lifecycle_state='active' WHERE node_id=?1", CHILD);
+  }
+  expect(db.all("SELECT request_id FROM node_stop_requests WHERE network_id=?1", NET)).toHaveLength(0);
+  expect(db.all("SELECT request_id FROM node_start_requests WHERE network_id=?1", NET)).toHaveLength(0);
+  expect(await call(u.unadopt_node, { node_id: CHILD })).toMatchObject({ ok: true });
+  expect(adoptedCloneSourceRow(CHILD, NET, "antigravity-sdk", "adoption-child")).toBeUndefined();
 });
 test("pending cancellation cannot be resurrected; duplicate pending refuses", async () => {
   const r = await request(); expect(r.ok).toBe(true);

@@ -6,7 +6,13 @@ import { parseDbTimestampMs } from "./db-timestamp.js";
 import { activeNodeTokenIds } from "./node-token-identity.js";
 
 type Node = { node_id: string; alias: string; network_id: string; owner_user_id: string | null; hostname: string | null; config_snapshot: string | null };
-type Binding = { request_id: string; network_id: string; node_id: string; daemon_node_id: string; workdir: string; requested_by: string; status: string; error: string | null };
+type Binding = { request_id: string; network_id: string; node_id: string; daemon_node_id: string; workdir: string; requested_by: string; status: string; error: string | null; binding_mode?: string | null };
+export type BindingMode = "lifecycle" | "registration_only";
+export const ADOPT_REGISTRATION_ONLY = "adopt_registration_only";
+export function readBindingMode(value: unknown): BindingMode {
+  // An unknown persisted value must not grant process authority.
+  return value == null || value === "lifecycle" ? "lifecycle" : "registration_only";
+}
 type Human = { userId?: string | null; networkId?: string | null; isNode: boolean; canWrite: (networkId: string) => boolean };
 type Daemon = { ok: true; daemonNodeId: string; networkId: string } | { ok: false; error: string };
 const fail = (error: string) => ({ ok: false as const, error });
@@ -19,8 +25,9 @@ export function createdDaemon(nodeId: string): string | null {
   if (!nodeId.startsWith("node_")) return null;
   return db.get<{ daemon_node_id: string }>("SELECT daemon_node_id FROM node_create_requests WHERE request_id=?1", `cr_${nodeId.slice(5)}`)?.daemon_node_id ?? null;
 }
-export function activeBinding(nodeId: string): Binding | null {
-  return db.get<Binding>("SELECT * FROM node_daemon_bindings WHERE node_id=?1 AND status='active'", nodeId);
+export function activeBinding(nodeId: string): (Binding & { binding_mode: BindingMode }) | null {
+  const row = db.get<Binding>("SELECT * FROM node_daemon_bindings WHERE node_id=?1 AND status='active'", nodeId);
+  return row ? { ...row, binding_mode: readBindingMode(row.binding_mode) } : null;
 }
 /** clone_node source facts for an ADOPTED node (no succeeded create row).
  * Same shape as the create row clone_node reads; flags stay empty (the
@@ -31,8 +38,16 @@ export function adoptedCloneSourceRow(nodeId: string, networkId: string, runtime
   if (!b) return undefined;
   return { daemon_node_id: b.daemon_node_id, runtime: runtime || "", model: null, flags_json: "{}", child_name: alias };
 }
+/** Process authority only. Clone uses adoptedCloneSourceRow instead. */
+export function resolveLifecycleDaemon(nodeId: string): { daemon_node_id: string | null; error?: typeof ADOPT_REGISTRATION_ONLY } {
+  const creator = createdDaemon(nodeId);
+  if (creator) return { daemon_node_id: creator };
+  const adopted = activeBinding(nodeId);
+  if (adopted?.binding_mode === "registration_only") return { daemon_node_id: null, error: ADOPT_REGISTRATION_ONLY };
+  return { daemon_node_id: adopted?.daemon_node_id ?? null };
+}
 export function resolveManagedDaemon(nodeId: string): string | null {
-  return createdDaemon(nodeId) ?? activeBinding(nodeId)?.daemon_node_id ?? null;
+  return resolveLifecycleDaemon(nodeId).daemon_node_id;
 }
 function humanNode(ctx: Human, nodeId: string): Node | null {
   if (ctx.isNode || !ctx.userId) return null;
@@ -99,13 +114,15 @@ export function getAdopt(caller: Daemon, requestId: string) {
   if (binding.status !== "pending") return fail("request_not_pending");
   const node = db.get<Node>("SELECT * FROM nodes WHERE node_id=?1 AND network_id=?2", binding.node_id, binding.network_id);
   if (!node) return fail("node_not_found");
-  return { ok: true, ...binding, alias: node.alias };
+  return { ok: true, ...binding, binding_mode: readBindingMode(binding.binding_mode), alias: node.alias };
 }
-export function ackAdopt(caller: Daemon, args: { request_id: string; status: "adopted" | "refused"; error?: string }) {
+export function ackAdopt(caller: Daemon, args: { request_id: string; status: "adopted" | "refused"; error?: string; binding_mode?: BindingMode }) {
   if (!caller.ok) return fail(caller.error);
   if (db.transactionalFeaturesRefusal) return fail("atomic_transactions_required");
   const binding = daemonBinding(caller, args.request_id);
   if (!binding) return fail("request_not_found");
+  const mode = args.binding_mode;
+  if (mode !== undefined && (args.status !== "adopted" || (mode !== "lifecycle" && mode !== "registration_only"))) return fail("adopt_binding_mode_invalid");
   return db.transaction(() => {
     // Ownership/membership can change while local verification is in flight.
     if (args.status === "adopted") {
@@ -116,8 +133,8 @@ export function ackAdopt(caller: Daemon, args: { request_id: string; status: "ad
       const refusal = daemonReady(db.get<Node>("SELECT * FROM nodes WHERE node_id=?1", binding.daemon_node_id), node);
       if (refusal) return fail(refusal);
     }
-    const changed = db.run(`UPDATE node_daemon_bindings SET status=?1,error=?2,updated_at=?3 WHERE request_id=?4 AND status='pending'`,
-      [args.status === "adopted" ? "active" : "refused", args.error ?? null, Date.now(), args.request_id]);
+    const changed = db.run(`UPDATE node_daemon_bindings SET status=?1,error=?2,updated_at=?3,binding_mode=?4 WHERE request_id=?5 AND status='pending'`,
+      [args.status === "adopted" ? "active" : "refused", args.error ?? null, Date.now(), mode ?? null, args.request_id]);
     if (!changed.changes) return fail("request_not_pending");
     audit(binding, `adopt_${args.status}`, caller.daemonNodeId);
     return { ok: true, status: args.status === "adopted" ? "active" : "refused" };

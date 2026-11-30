@@ -2867,3 +2867,7 @@ db.exec(`
     updated_by      TEXT NOT NULL DEFAULT ''
   );
 `);
+
+// #5891: additive only. Old rows and old writers leave the mode NULL.
+try { db.exec("ALTER TABLE node_daemon_bindings ADD COLUMN binding_mode TEXT"); }
+catch (e) { if (!isDuplicateColumnError(e)) throw e; }
