@@ -296,9 +296,11 @@ import { formatInboxSkipLog } from "./inbox-skip-log";
 import { classifyInboundSkip, closeLowValueTask, closeSkippedTask, formatCloseOutcome, type HubToolCall } from "./inbox-skip-close";
 import { createSingleFlight } from "./util/single-flight";
 import {
+  captureAndScrubLauncherSecretHandshake,
   computeBootShadowedKeys,
   createHotSecretController,
   isHotSecretActivationSupported,
+  resolveLauncherSecretHandshake,
   terminateOwnedChildProcess,
   type HotSecretController,
 } from "./runtime/hot-secrets.js";
@@ -436,6 +438,9 @@ const INITIAL_OPENCODE_SAFE_BASE = process.env.ANET_OPENCODE_SAFE_BASE;
 // 之前读一次。profile 里的 env 不该能改「我是被哪个 anet CLI 起的」这句话的真假。
 // 形状不对/没有 ⇒ undefined ⇒ 心跳里**完全不出现**这一格（见 launched-by-cli-version.ts）。
 const INITIAL_LAUNCHED_BY_CLI_VERSION = readLaunchedByCliVersion(process.env);
+// Round 5 ④: Read launcher secret handshake env vars ONCE at boot and scrub them immediately
+// from process.env so nested children (daemon, scripts, tmux, old CLI) NEVER inherit them.
+const RAW_LAUNCHER_SECRET_HANDSHAKE = captureAndScrubLauncherSecretHandshake(process.env);
 
 // ── 参数解析 ──
 const argv = process.argv.slice(2);
@@ -694,6 +699,11 @@ applyDaemonExtraPath(fileConfig.daemonExtraPath);
 const nodeSecretsDir = configFilePath && basename(configFilePath) === "config.json"
   ? dirname(configFilePath)
   : "";
+const LAUNCHER_SECRET_HANDSHAKE = resolveLauncherSecretHandshake(RAW_LAUNCHER_SECRET_HANDSHAKE, fileConfig.node_id);
+const IS_RESPAWNED_GENERATION = LAUNCHER_SECRET_HANDSHAKE.isRespawnedGeneration;
+const missingRespawnSecretKeys = new Set<string>(LAUNCHER_SECRET_HANDSHAKE.missingRespawnSecretKeys);
+let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
+let bootOuterEnvKeys: ReadonlySet<string> = new Set();
 let bootShadowedSecretKeys: ReadonlySet<string> = new Set();
 const initialManagedSecretKeys = new Set<string>();
 try {
@@ -701,12 +711,18 @@ try {
     explicitConfigKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
     log: (line) => console.log(line),
   });
-  // #5675 PR-3 — capture startup shadowing keys (outer process.env + legacy secrets.env +
-  // config.json plain/cross-name env) BEFORE injecting node/daemon scoped secrets.
+  // #5675 PR-3 — capture startup outer env keys (before scoped secrets & config.env cross-name _envRef)
+  // and shadowing keys (outer process.env + legacy secrets.env + config.json plain/cross-name env).
+  bootOuterEnvKeys = new Set(Object.keys(process.env));
   bootShadowedSecretKeys = computeBootShadowedKeys({
-    initialEnvKeys: Object.keys(process.env),
+    initialEnvKeys: bootOuterEnvKeys,
     configEnv: fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env : null,
   });
+} catch (e: any) {
+  console.error(`[agent-node] ${e?.message || e}`);
+  process.exit(1);
+}
+try {
   const { readScopedNodeEnv } = await import('./shared/scoped-secret-env.js');
   const scopedEnv = nodeSecretsDir ? readScopedNodeEnv(nodeSecretsDir) : {};
   for (const [key, value] of Object.entries(scopedEnv)) {
@@ -716,8 +732,16 @@ try {
     }
   }
 } catch (e: any) {
-  console.error(`[agent-node] ${e?.message || e}`);
-  process.exit(1);
+  const errSummary = typeof e?.code === "string" && e.code
+    ? e.code
+    : (typeof e?.message === "string" && e.message.trim() ? e.message.trim().slice(0, 120) : "scoped_secret_read_failed");
+  if (IS_RESPAWNED_GENERATION) {
+    respawnScopedReadError = errSummary;
+    console.warn(`[agent-node] warning: failed to read scoped secrets on exit-75 respawn (${errSummary}); continuing online`);
+  } else {
+    console.error(`[agent-node] ${e?.message || e}`);
+    process.exit(1);
+  }
 }
 
 // Inject config.json `env` block into process.env, regardless of which load
@@ -750,6 +774,13 @@ if (fileConfig.env && typeof fileConfig.env === "object") {
       const refName = (v as any)._envRef;
       const refVal = process.env[refName];
       if (refVal === undefined || refVal === "") {
+        if (IS_RESPAWNED_GENERATION) {
+          // On exit-75 remote restart after a vault secret was revoked, stay online instead of
+          // exiting 1 and bricking the node; log key name only and surface missing key to Hub.
+          missingRespawnSecretKeys.add(refName);
+          console.warn(`[anet] warning: config.json env.${k} references missing secret "${refName}" after restart; continuing online without it`);
+          continue;
+        }
         // Don't silently fall through — that would let agent-node start with a
         // missing secret and fail mysteriously on the first LLM call. Fail
         // loud so the user sees the cause.
@@ -2234,13 +2265,19 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     : { status: rawStatus, task: hintedTask };
   // #672 — caller text and in-flight reports keep sessions.task. The hint
   // is published only once the task is no longer running (idle, no caller text).
-  const { status, task } = claudeAuthStatusReport({
+  const { status, task: baseTask } = claudeAuthStatusReport({
     status: gated.status,
     task: gated.task,
     callerTask: rawTask,
     inFlight: getInFlightCount(),
     loginDead: claudeLoginDead,
   });
+  const activeMissingSecretKeys = [...missingRespawnSecretKeys].filter((k) => !process.env[k]).sort();
+  const task = !baseTask && status === "idle" && getInFlightCount() === 0
+    ? (activeMissingSecretKeys.length > 0
+      ? `缺少密钥 ${activeMissingSecretKeys.join(", ")}`
+      : (respawnScopedReadError ? "密钥存储读取失败（节点保持在线等待恢复）" : baseTask))
+    : baseTask;
   const activeSessionId = resolveReportedSessionId({
     phase: "report_status",
     runtime: RUNTIME,
@@ -2356,7 +2393,19 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...turnControlCapabilities(),
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
-      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? { node_secrets_capable: true, secret_grants_capable: true } : {}),
+      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? {
+        node_secrets_capable: true,
+        secret_grants_capable: true,
+        ...(LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated
+          ? { launcher_secrets_delegated: true }
+          : {}),
+        ...((RUNTIME === "opencode" && (fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
+          || (RUNTIME === "codex-app-server" && ((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL))
+          ? { external_secret_server: true }
+          : {}),
+        ...(activeMissingSecretKeys.length > 0 ? { missing_secret_keys: activeMissingSecretKeys } : {}),
+        ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
+      } : {}),
       ...(secretsHotCapable() ? { secrets_hot_capable: true } : {}),
       ...(variantReadback && variantSession?.isRunning ? { opencode_variant_config_capable: true } : {}),
       // Agent (Build) hot switch: advertised only when this process actually has
@@ -3289,10 +3338,20 @@ const hotSecretsController: HotSecretController | null =
         nodeDir: nodeSecretsDir,
         env: process.env,
         shadowedKeys: bootShadowedSecretKeys,
+        outerEnvKeys: bootOuterEnvKeys,
+        configEnv: fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env : null,
         initialManagedKeys: initialManagedSecretKeys,
         hotCapable: secretsHotCapable(),
         isBusy: () => activeTurnDepth > 0 || !!activeTurnTask,
         onEnvApplied: async () => {
+          if (respawnScopedReadError || missingRespawnSecretKeys.size > 0) {
+            respawnScopedReadError = null;
+            for (const k of [...missingRespawnSecretKeys]) {
+              if (process.env[k]) missingRespawnSecretKeys.delete(k);
+            }
+            const clearWarning = lastReportedStatus.status === "idle" && !lastReportedStatus.task && missingRespawnSecretKeys.size === 0;
+            void reportStatus(lastReportedStatus.status, clearWarning ? "" : lastReportedStatus.task).catch(() => {});
+          }
           // 1. codex-sdk: drop cached Codex/Thread handle while preserving live thread id
           //    so the next turn creates a fresh Codex client inheriting updated process.env.
           if (RUNTIME === "codex") {
@@ -7020,7 +7079,12 @@ async function processTask(
     if (activeTurnDepth === 0) {
       activeTurnTask = null;
       if (hotSecretsController?.hasPending()) {
-        await hotSecretsController.flushPendingOnIdle().catch(() => {});
+        const flushed = await hotSecretsController.flushPendingOnIdle().catch(() => false);
+        if (flushed && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
+          await import('./runtime/vault-grants.js')
+            .then(({ flushPendingVaultGrantAcks }) => flushPendingVaultGrantAcks({ callCommHub, networkId: NETWORK_ID, nodeId: NODE_ID, warn }))
+            .catch(() => {});
+        }
       }
       await reportStatus("idle").catch(() => {});
     } else if (activeTurnTask) {

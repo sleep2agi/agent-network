@@ -35,7 +35,7 @@ import { normalizeSessionRuntime } from "./runtime-label.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod/v4";
 import { registerTools } from "./tools.js";
-import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBackfills } from "./db.js";
+import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBackfills, secretGrantsSchemaHealth } from "./db.js";
 import { ensureNetworkRulesOnce, readNetworkRules, writeNetworkRules } from "./network-rules.js";
 import { deriveTeamRulesView } from "./team-rules-status.js";
 import { recentNodeIdentityConflicts } from "./node-identity-conflict.js";
@@ -53,7 +53,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
-import { createSecretGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, updateSecretDeliveryMode } from "./secret-grants.js";
+import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -1524,7 +1524,7 @@ export function statusFromReasons(reasons: readonly string[]): "ok" | "degraded"
  *    ⇒ 这份常量是**断言的靶子**，不是运行时唯一入口。
  *    两者的关系由 health-status-reasons.test.ts 断言（集合相等 + 生产者数 == 值数）。
  */
-export const STATUS_REASONS = ["db_unreadable", "license_unreadable"] as const;
+export const STATUS_REASONS = ["db_unreadable", "license_unreadable", "secret_grants_schema_degraded"] as const;
 
 export const HEALTH_FIELD_META: Readonly<Record<string, HealthFieldMeta>> = {
   // ── gauge：聚合 / 粗标签 ─────────────────────────────────────────────
@@ -4099,6 +4099,7 @@ return Bun.serve({
       const statusReasons: string[] = [];
       if (!dbReadable) statusReasons.push("db_unreadable");
       if (licenseQueryFailed) statusReasons.push("license_unreadable");
+      if (!secretGrantsSchemaHealth.ok) statusReasons.push("secret_grants_schema_degraded");
       const body: Record<string, unknown> = {
         ok: true,
         // 200 是**承诺**（watchdog 契约），不等于「健康」。健康与否放在 body 里：
@@ -5376,15 +5377,49 @@ return Bun.serve({
       }));
     }
 
-    // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy & value-free audit logs ──
+    // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy, vault delete & value-free audit logs ──
     const secretGrantDelete = url.pathname.match(/^\/api\/secrets\/grants\/([^/]+)$/);
     const secretPolicyPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/policy$/);
-    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || secretPolicyPatch || url.pathname === "/api/secrets/audit") {
+    const secretVaultDelete = (
+      req.method === "DELETE"
+      && !secretGrantDelete
+      && url.pathname !== "/api/secrets/grants"
+      && url.pathname !== "/api/secrets/audit"
+    ) ? url.pathname.match(/^\/api\/secrets\/([^/]+)$/) : null;
+    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || secretPolicyPatch || secretVaultDelete || url.pathname === "/api/secrets/audit") {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
       const human = { userId: restAuth.userId ?? null, isNode: false, networkId };
+
+      if (secretVaultDelete && req.method === "DELETE") {
+        let vaultKey: string;
+        try { vaultKey = decodeURIComponent(secretVaultDelete[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        let res: ReturnType<typeof deleteNetworkSecretWithGrants>;
+        try {
+          res = deleteNetworkSecretWithGrants(human, vaultKey);
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "secret_delete_failed" }, { status: 500 }));
+        }
+        if (!res.ok) {
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403
+            : res.error === "vault_key_missing" ? 404
+            : res.error === "vault_key_in_use_by_provider" ? 409
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", vault_key: vaultKey, action: "vault_delete" }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          key: res.key,
+          revoked_grants: res.revoked_grants,
+          notified_count: res.notify_aliases.length,
+        }));
+      }
 
       if (secretPolicyPatch && req.method === "PATCH") {
         let body: any;
@@ -5392,7 +5427,7 @@ return Bun.serve({
         const vaultKey = decodeURIComponent(secretPolicyPatch[1]);
         const res = updateSecretDeliveryMode(human, vaultKey, body?.delivery_mode);
         if (!res.ok) {
-          const status = res.error === "secret_admin_required" ? 403 : res.error === "vault_key_missing" ? 404 : 400;
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403 : res.error === "vault_key_missing" ? 404 : 400;
           return withCors(req, Response.json(res, { status }));
         }
         for (const alias of res.notify_aliases) {
@@ -9314,6 +9349,22 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   };
   const ackedSweepTimer = setInterval(timedJob("acked-sweep", ackedSweep), 60 * 1000);
   const emptyNodeGcTimer = setInterval(timedJob("empty-node-gc", sweepEmptyNodes), 24 * 60 * 60 * 1000);
+
+  // ANet Hub Phase 2/3 — proactive TTL expiry sweep + SSE push for elapsed secret grants.
+  const secretGrantTtlSweep = () => {
+    try {
+      const { notices } = sweepExpiredSecretGrants();
+      for (const n of notices) {
+        try {
+          pushEvent(n.alias, { type: "secret_grants_sync", grant_id: n.grantId, vault_key: n.vaultKey, action: "expire" }, n.networkId);
+        } catch {}
+      }
+    } catch (e: any) {
+      console.log(`[commhub secret-grants-ttl] sweep failed: ${e?.message ?? e}`);
+    }
+  };
+  const secretGrantTtlSweepTimer = setInterval(timedJob("secret-grants-ttl", secretGrantTtlSweep), 30 * 1000);
+  secretGrantTtlSweepTimer.unref?.();
 
   // Orphaned external direct-upload `.index/<file_id>.json` (`status: "pending"`, >24h) GC.
   // Runs async-chunked so scanning large `.index/` directories never stalls the event loop.

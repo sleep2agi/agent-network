@@ -5551,9 +5551,20 @@ function createProfileFromOpts(id: string, opts: ReturnType<typeof parseOpts>): 
 // process.env and FATAL-fails the parent CLI when the referenced var is
 // missing — same UX as agent-node's own resolver, just earlier in the chain
 // so we don't fork into a crashing child.
-function resolveProfileEnv(profileEnv: Record<string, any> | undefined, home: string, dotenvMap?: Record<string, string>, scopedEnv?: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = Object.fromEntries(Object.entries(scopedEnv ?? {})
-    .filter(([key]) => !Object.hasOwn(process.env, key)));
+function resolveProfileEnv(
+  profileEnv: Record<string, any> | undefined,
+  home: string,
+  dotenvMap?: Record<string, string>,
+  scopedEnv?: Record<string, string>,
+  opts?: { includeScopedInEnv?: boolean; allowMissingEnvRefs?: boolean; missingRefsOut?: string[] },
+): Record<string, string> {
+  // For agent-node launches (default), do NOT pre-inject scopedEnv (vault-grants / node-secrets /
+  // daemon scoped-secrets) into childEnv: agent-node loads them itself after capturing
+  // bootShadowedSecretKeys, so hot rotation/revocation and exit-75 respawns work cleanly.
+  // Only non-agent-node direct spawns (e.g. claude-code-cli) opt in via includeScopedInEnv.
+  const out: Record<string, string> = opts?.includeScopedInEnv
+    ? Object.fromEntries(Object.entries(scopedEnv ?? {}).filter(([key]) => !Object.hasOwn(process.env, key)))
+    : {};
   if (!profileEnv || typeof profileEnv !== "object") return out;
   for (const [k, v] of Object.entries(profileEnv)) {
     if (typeof v === "string") {
@@ -5563,15 +5574,28 @@ function resolveProfileEnv(profileEnv: Record<string, any> | undefined, home: st
     if (v && typeof v === "object" && typeof (v as any)._envRef === "string") {
       const refName = (v as any)._envRef;
       // #193 envRef Option A — priority: explicit shell env > per-node
-      // .anet/nodes/<id>/.env file. Closes the wizard-create-then-start
-      // deadlock without forcing the user to manually `export` before start;
-      // existing shell env still wins, so prior-working setups don't change.
-      const refVal = process.env[refName] ?? dotenvMap?.[refName];
+      // .anet/nodes/<id>/.env file > scoped secret store.
+      const fromOuterOrDotenv = process.env[refName] ?? dotenvMap?.[refName];
+      const fromScoped = scopedEnv?.[refName];
+      const refVal = fromOuterOrDotenv ?? fromScoped;
       if (refVal === undefined || refVal === "") {
+        if (opts?.allowMissingEnvRefs) {
+          if (opts.missingRefsOut && !opts.missingRefsOut.includes(refName)) {
+            opts.missingRefsOut.push(refName);
+          }
+          console.warn(`[anet] warning: config.json env.${k} references missing secret "${refName}" on respawn; continuing without it`);
+          continue;
+        }
         console.error(`[anet] FATAL: config.json env.${k} references env var "${refName}" but it is not set in this shell or in .anet/nodes/<id>/.env.`);
         console.error(`[anet]        Fix: export ${refName}=<your-value>  then re-run anet node start`);
         console.error(`[anet]        (or restore .anet/nodes/<id>/.env from your secrets manager)`);
         process.exit(1);
+      }
+      if (!opts?.includeScopedInEnv && !fromOuterOrDotenv && fromScoped) {
+        // Delegate BOTH same-name ({ K: {_envRef: "K"} }) and cross-name ({ FOO: {_envRef: "K"} })
+        // references backed solely by scoped/vault secrets to agent-node so launcher childEnv never
+        // shadows them and hotSecretsController can rotate/revoke both K and derived aliases.
+        continue;
       }
       out[k] = refVal;
       continue;
@@ -5581,18 +5605,28 @@ function resolveProfileEnv(profileEnv: Record<string, any> | undefined, home: st
   return out;
 }
 
+// Reads ONLY .anet/nodes/<id>/.env (never scoped/vault secret stores).
+function loadRawNodeDotenv(nodeId: string): Record<string, string> {
+  const path = join(nodesDir(), nodeId, ".env");
+  repairPrivateFilePermissions(path);
+  if (!existsSync(path)) return {};
+  try {
+    return parseNodeDotenv(readFileSync(path, "utf-8"));
+  } catch { return {}; }
+}
+
+function loadRawOpencodeNodeDotenv(nodeId: string): Record<string, string> {
+  const raw = readOpencodePrivateProfileFile(join(nodesDir(), nodeId), ".env");
+  return raw === undefined ? {} : parseNodeDotenv(raw);
+}
+
 // #193 envRef Option A — read a node's per-node secret store from
 // .anet/nodes/<id>/.env (mode 600, gitignored). Parses KEY=VALUE lines, one
 // per line, no quotes, no shell expansion. Returns {} if the file is missing
 // or unreadable. Caller logs the *key count* — never the values.
 function loadNodeDotenv(nodeId: string): Record<string, string> {
   const scoped = readScopedNodeEnv(join(nodesDir(), nodeId));
-  const path = join(nodesDir(), nodeId, ".env");
-  repairPrivateFilePermissions(path);
-  if (!existsSync(path)) return scoped;
-  try {
-    return { ...scoped, ...parseNodeDotenv(readFileSync(path, "utf-8")) };
-  } catch { return scoped; }
+  return { ...scoped, ...loadRawNodeDotenv(nodeId) };
 }
 
 function parseNodeDotenv(raw: string): Record<string, string> {
@@ -5611,8 +5645,7 @@ function parseNodeDotenv(raw: string): Record<string, string> {
 
 function loadOpencodeNodeDotenv(nodeId: string): Record<string, string> {
   const scoped = readScopedNodeEnv(join(nodesDir(), nodeId));
-  const raw = readOpencodePrivateProfileFile(join(nodesDir(), nodeId), ".env");
-  return { ...scoped, ...(raw === undefined ? {} : parseNodeDotenv(raw)) };
+  return { ...scoped, ...loadRawOpencodeNodeDotenv(nodeId) };
 }
 
 // OpenCode stores the node secret file through the private-profile reader.
@@ -5730,7 +5763,8 @@ function rewritePlainSecretsToEnvRef(nodeId: string, profile: Profile): void {
     else mkdirSync(nodeDir, { recursive: true });
     // Creation is a fresh OpenCode boundary: never preserve old PATH,
     // NODE_OPTIONS, or ANET_* entries from a pre-existing dotenv.
-    const merged = isOpencode ? {} : loadNodeDotenv(nodeId);
+    // Never pull readScopedNodeEnv (vault-grants / node-secrets) into plaintext .env!
+    const merged = isOpencode ? {} : loadRawNodeDotenv(nodeId);
     for (const { refName, value } of rewrites) merged[refName] = value;
     const body = Object.entries(merged).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
     if (isOpencode) writeOpencodePrivateProfileFile(nodeDir, ".env", body);
@@ -7953,12 +7987,22 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // gitignored) so a wizard-create-then-start in a fresh shell works
     // without the user having to manually export the secret first. Priority
     // is process.env (explicit shell) > dotenv file (see resolveProfileEnv).
+    // Strip any inherited launcher-to-child secret handshake vars before capturing baseAgentEnv
+    // so a polluted parent shell / tmux server / nested node NEVER leaks them into this child.
+    delete env.ANET_SCOPED_SECRETS_DELEGATED;
+    delete env.ANET_RESPAWN_GENERATION;
+    delete env.ANET_RESPAWN_MISSING_SECRETS;
+    delete env.ANET_RESPAWN_SCOPED_ERROR;
+    const baseAgentEnv: NodeJS.ProcessEnv = { ...env };
     const _dotenvSDK = runtime === "opencode-cli"
-      ? loadOpencodeNodeDotenv(nodeId)
-      : loadNodeDotenv(nodeId);
+      ? loadRawOpencodeNodeDotenv(nodeId)
+      : loadRawNodeDotenv(nodeId);
     if (Object.keys(_dotenvSDK).length > 0) {
       console.log(`[anet] loaded ${Object.keys(_dotenvSDK).length} key(s) from .anet/nodes/${nodeId}/.env`);
     }
+    // X/Y fix: do NOT inject readScopedNodeEnv (vault-grants / node-secrets / daemon scoped-secrets)
+    // into childEnv; pass it only as _envRef fallback and delegate loading to agent-node so hot
+    // rotation/revocation and exit-75 restarts are never shadowed by stale launcher childEnv.
     Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvSDK, readScopedNodeEnv(join(nodesDir(), nodeId))));
 
     // #448 — CODEX_HOME for codex runtimes comes from this node's own config/dir,
@@ -8044,46 +8088,108 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // dashboard can show the remote-restart button enabled. Bare-spawn
     // agent-nodes (running outside `anet node start`) inherit the unset
     // env and default to `false` per buildConfigSnapshot.
-    const childEnv = runtime === "opencode-cli"
-      ? {
-        ...hardenOpencodeAgentNodeEnv(env, launcherPath),
-        ANET_CONFIG_UPDATE_CAPABLE: "1",
+    const readProfileNodeId = (): string => {
+      try {
+        const rawCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8"));
+        if (typeof rawCfg?.node_id === "string" && rawCfg.node_id.trim()) return rawCfg.node_id.trim();
+      } catch {}
+      return typeof (profile as any).node_id === "string" && (profile as any).node_id.trim()
+        ? (profile as any).node_id.trim()
+        : "";
+    };
+    const finalizeChildEnv = (srcEnv: NodeJS.ProcessEnv, boundNodeId: string): NodeJS.ProcessEnv => {
+      const built = runtime === "opencode-cli"
+        ? {
+          ...hardenOpencodeAgentNodeEnv(srcEnv, launcherPath),
+          ANET_CONFIG_UPDATE_CAPABLE: "1",
+        }
+        : runtime === "grok-build-cli"
+        ? buildGrokAgentNodeEnv(srcEnv)
+        : { ...srcEnv, ANET_CONFIG_UPDATE_CAPABLE: "1" };
+      if (runtime === "opencode-cli" && (profile as any).opencodeBorrowedV1 !== undefined) {
+        // Profile env must not replace the caller's one-shot launch nonce.
+        (built as NodeJS.ProcessEnv).ANET_BORROWED_V1_LAUNCH_ID = process.env.ANET_BORROWED_V1_LAUNCH_ID;
+        built.ANET_CONFIG_UPDATE_CAPABLE = "0";
       }
-      : runtime === "grok-build-cli"
-      ? buildGrokAgentNodeEnv(env)
-      : { ...env, ANET_CONFIG_UPDATE_CAPABLE: "1" };
-    if (runtime === "opencode-cli" && (profile as any).opencodeBorrowedV1 !== undefined) {
-      // Profile env must not replace the caller's one-shot launch nonce.
-      (childEnv as NodeJS.ProcessEnv).ANET_BORROWED_V1_LAUNCH_ID = process.env.ANET_BORROWED_V1_LAUNCH_ID;
-      childEnv.ANET_CONFIG_UPDATE_CAPABLE = "0";
-    }
-
-    // 2026-11-10 —— 让子进程如实知道「起它的是哪个 anet CLI」（见 launchedByCliVersionEnv）。
-    // 只写在这里（childEnv = 真实启动环境），不写进 AgentNodeLaunchPlan.probeEnv。
-    Object.assign(childEnv, launchedByCliVersionEnv());
-
-    // #1353 —— 把 daemon 的 anet 二进制 pin 传给子进程。
-    //
-    // 🔴 这是我 #1299 那次改动的一个错误假设的修正。当时我在 `prepareDaemonAnetBin()`
-    //    里往 `process.env` 上写这三个变量,注释还写着「daemon start/up 是
-    //    `prepareDaemonAnetBin(); await startCommand()`,同进程」—— **同进程是对的,
-    //    但 startCommand 会 spawn 一个 agent-node 子进程,而 childEnv 是从窄的
-    //    `env` 变量组的,不是 `process.env`。** 于是子进程一个都拿不到。
-    //
-    // 2026-08-28 真机实测(两台机器):`nohup anet daemon start <name>` 起来的
-    // daemon 进程环境里只有 `ANET_CONFIG_UPDATE_CAPABLE`,随后 create_node 一律
-    // 报 `anet_bin_unsafe_path: no ANET_BIN_ABS resolved`。
-    //
-    // 🔴 症状具有欺骗性:daemon 照常注册、在线、收 doorbell,hub 返回 ok:true + request_id,
-    //    失败只出现在 daemon 自己的日志里。我因此把一台残废的 daemon 报成「上线成功」。
-    //    「在线」和「能干活」是两件事。
-    //
-    // 只在 process.env 里确实有的时候才传 —— 它们只由 prepareDaemonAnetBin() 设置,
-    // 也就是只在 daemon 路径上存在,普通 `anet node start` 不受影响。
-    for (const k of ["ANET_BIN_ABS", "ANET_BIN_SHA256", "ANET_DAEMON_ALLOW_ENV_BIN", "ANET_DAEMON_ALLOW_NON_ROOT_BIN", "ANET_DAEMON_PATH_CONF"]) {
-      const v = process.env[k];
-      if (v !== undefined && (childEnv as any)[k] === undefined) (childEnv as any)[k] = v;
-    }
+      // Scrub any inherited handshake vars before setting this node's bound delegation token.
+      delete built.ANET_SCOPED_SECRETS_DELEGATED;
+      delete built.ANET_RESPAWN_GENERATION;
+      delete built.ANET_RESPAWN_MISSING_SECRETS;
+      delete built.ANET_RESPAWN_SCOPED_ERROR;
+      // Bind delegation strictly to this node's Hub node_id (no node_id -> leave unset, fail-closed)
+      // so polluted tmux/parent env cannot trick an old CLI child into claiming delegation.
+      if (boundNodeId) {
+        built.ANET_SCOPED_SECRETS_DELEGATED = boundNodeId;
+      }
+      Object.assign(built, launchedByCliVersionEnv());
+      for (const k of ["ANET_BIN_ABS", "ANET_BIN_SHA256", "ANET_DAEMON_ALLOW_ENV_BIN", "ANET_DAEMON_ALLOW_NON_ROOT_BIN", "ANET_DAEMON_PATH_CONF"]) {
+        const v = process.env[k];
+        if (v !== undefined && (built as any)[k] === undefined) (built as any)[k] = v;
+      }
+      return built;
+    };
+    const rebuildAgentChildEnv = (): NodeJS.ProcessEnv => {
+      const fresh: NodeJS.ProcessEnv = { ...baseAgentEnv };
+      let freshProfileEnv: Record<string, any> | undefined = profile.env as any;
+      try {
+        const rawCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8"));
+        if (rawCfg && typeof rawCfg.env === "object" && !Array.isArray(rawCfg.env)) freshProfileEnv = rawCfg.env;
+      } catch {}
+      let freshDotenv: Record<string, string> = {};
+      try {
+        freshDotenv = runtime === "opencode-cli"
+          ? loadRawOpencodeNodeDotenv(nodeId)
+          : loadRawNodeDotenv(nodeId);
+      } catch {}
+      let freshScoped: Record<string, string> = {};
+      let scopedReadError: string | null = null;
+      try {
+        freshScoped = readScopedNodeEnv(join(nodesDir(), nodeId));
+      } catch (err: any) {
+        scopedReadError = typeof err?.code === "string" && err.code
+          ? err.code
+          : (typeof err?.message === "string" && err.message.trim() ? err.message.trim().slice(0, 120) : "scoped_secret_read_failed");
+        console.warn(`[anet] warning: failed to read scoped secrets on exit-75 respawn (${scopedReadError}); continuing without them`);
+      }
+      const missingRefs: string[] = [];
+      Object.assign(
+        fresh,
+        resolveProfileEnv(freshProfileEnv, home, freshDotenv, freshScoped, {
+          allowMissingEnvRefs: true,
+          missingRefsOut: missingRefs,
+        }),
+      );
+      if (runtime === "codex-app-server" || runtime === "codex-sdk") {
+        let rawNodeCfg: Record<string, unknown> = {};
+        try { rawNodeCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8")); } catch {}
+        const applied = applyNodeCodexHome(fresh, resolveNodeCodexHome({ nodeDir: join(nodesDir(), nodeId), config: rawNodeCfg }));
+        expectedCodexHome = applied.codexHome;
+      }
+      if (runtime === "opencode-cli" && process.platform === "win32" && !opencodeLaunchIdentity) {
+        delete fresh.ANET_OPENCODE_BIN;
+        delete fresh.ANET_OPENCODE_VERSION;
+        delete fresh.ANET_OPENCODE_SAFE_BASE;
+      } else if (runtime === "opencode-cli" && opencodeLaunchIdentity) {
+        fresh.ANET_OPENCODE_BIN = opencodeLaunchIdentity.binary;
+        fresh.ANET_OPENCODE_VERSION = opencodeLaunchIdentity.version;
+        if (launcherOpencodeSafeBase === undefined) delete fresh.ANET_OPENCODE_SAFE_BASE;
+        else fresh.ANET_OPENCODE_SAFE_BASE = launcherOpencodeSafeBase;
+      }
+      if (runtime === "grok-build-cli") {
+        fresh.COMMHUB_TOKEN = "disabled-for-grok-cli-parent";
+        fresh.COMMHUB_AUTH_TOKEN = "disabled-for-grok-cli-parent";
+      }
+      const respawnNodeId = readProfileNodeId();
+      const built = finalizeChildEnv(fresh, respawnNodeId);
+      built.ANET_RESPAWN_GENERATION = respawnNodeId ? `${respawnNodeId}:${spawnAttempt}` : String(spawnAttempt);
+      if (missingRefs.length > 0) built.ANET_RESPAWN_MISSING_SECRETS = missingRefs.join(",");
+      else delete built.ANET_RESPAWN_MISSING_SECRETS;
+      if (scopedReadError) built.ANET_RESPAWN_SCOPED_ERROR = scopedReadError;
+      else delete built.ANET_RESPAWN_SCOPED_ERROR;
+      return built;
+    };
+    const childEnv = finalizeChildEnv(env, readProfileNodeId());
+    let spawnAttempt = 0;
     const pidFile = join(nodesDir(), nodeId, ".pid");
 
     // Sentinel code agent-node uses to request re-spawn. Must stay in
@@ -8152,8 +8258,11 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
         // Stable timer — child survives 30s → reset backoff to base.
         // Mirrors the connectFeishu supervisor pattern from PR #263.
         const stableTimer = setTimeout(() => ctrl.markStable(), 30_000);
+        // Rebuild env fresh on every exit-75 respawn so revoked/rotated secrets never linger in childEnv.
+        const runChildEnv = spawnAttempt === 0 ? childEnv : rebuildAgentChildEnv();
+        spawnAttempt += 1;
         const child = await spawnOwnedNodeChild(nodeId, launchGeneration, () => spawn(runCommand, runCommandArgs, {
-          env: childEnv,
+          env: runChildEnv,
           stdio: "inherit",
           shell: standaloneNow() || runCommand === process.execPath || runtime === "opencode-cli" ? false : process.platform === "win32",
         }));
@@ -8253,11 +8362,12 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // #125 fix (preview.3) — same envRef resolution as the agent-node spawn
     // path above, just for the claude-code-cli runtime branch.
     // #193 envRef Option A — also self-source the per-node .env.
-    const _dotenvCC = loadNodeDotenv(nodeId);
+    const _dotenvCC = loadRawNodeDotenv(nodeId);
     if (Object.keys(_dotenvCC).length > 0) {
       console.log(`[anet] loaded ${Object.keys(_dotenvCC).length} key(s) from .anet/nodes/${nodeId}/.env`);
     }
-    Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvCC, readScopedNodeEnv(join(nodesDir(), nodeId))));
+    // Direct claude-code-cli has no agent-node wrapper, so keep scoped secret injection enabled here.
+    Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvCC, readScopedNodeEnv(join(nodesDir(), nodeId)), { includeScopedInEnv: true }));
     // Fix 1 (#146 / RFC-018) — pin the commhub MCP server's resume_id to a
     // stable per-node value (node-server.ts:75 otherwise falls through to
     // randomUUID() at every start, orphaning the old session row on any
@@ -9104,11 +9214,18 @@ async function startCommand() {
       env: plan.probeEnv, timeout: 5000, maxBuffer: 131072, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
     });
     if (!sourceHelp.includes("ANET_CAPABILITY_SOURCE_RESUME_V1")) throw Error("source_resume_runtime_capability_required");
-    const env = { ...hardenOpencodeAgentNodeEnv(process.env, process.env.PATH),
+    const env: NodeJS.ProcessEnv = { ...hardenOpencodeAgentNodeEnv(process.env, process.env.PATH),
       ANET_OPENCODE_BIN: opencodeLaunchIdentity.binary, ANET_OPENCODE_VERSION: checked.version,
       ANET_OPENCODE_MODE: "copresence", ANET_CONFIG_UPDATE_CAPABLE: "0",
       ...launchedByCliVersionEnv(), // 2026-11-10 —— 这条私有 route 也是 CLI 起 agent-node
       ANET_SOURCE_RESUME_NONCE: nonce, ANET_SOURCE_RESUME_CONFIG: configPath };
+    delete env.ANET_SCOPED_SECRETS_DELEGATED;
+    delete env.ANET_RESPAWN_GENERATION;
+    delete env.ANET_RESPAWN_MISSING_SECRETS;
+    delete env.ANET_RESPAWN_SCOPED_ERROR;
+    if (typeof p.node_id === "string" && p.node_id.trim()) {
+      env.ANET_SCOPED_SECRETS_DELEGATED = p.node_id.trim();
+    }
     const child = spawn(plan.command, [...plan.argsPrefix, "--config", configPath,
       "--alias", p.alias, "--runtime", "opencode-cli", "--session", p.sessionId],
       { cwd: process.cwd(), env, stdio: "inherit", shell: false });
@@ -9232,7 +9349,8 @@ async function startCommand() {
       forkOnResumeFailure: opts["fork-on-resume-failure"] === "true",
       forkRecoveryRequestId,
       yes: opts.yes === "true",
-      configEnv: resolveProfileEnv(prof.env as any, homedir(), loadNodeDotenv(resolvedForCopresence.id), readScopedNodeEnv(join(nodesDir(), resolvedForCopresence.id))),
+      // Do NOT bake vault-grants into external codex app-server / TUI staging env; let agent-node bridge read vault-grants itself.
+      configEnv: resolveProfileEnv(prof.env as any, homedir(), loadRawNodeDotenv(resolvedForCopresence.id), readScopedNodeEnv(join(nodesDir(), resolvedForCopresence.id), { excludeVaultGrants: true }), { includeScopedInEnv: true }),
     });
     return;
   }

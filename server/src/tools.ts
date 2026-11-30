@@ -5232,11 +5232,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const pubkey = (local_grants && typeof local_grants === "object" && !Array.isArray(local_grants) && typeof (local_grants as any).pubkey === "string")
           ? (local_grants as any).pubkey
           : undefined;
+        const bootId = (local_grants && typeof local_grants === "object" && !Array.isArray(local_grants) && typeof (local_grants as any).boot_id === "string")
+          ? (local_grants as any).boot_id
+          : undefined;
         if (state !== null) {
           return providerReply(syncSecretGrantsForNode(
             { ok: true, networkId: caller.networkId, nodeId: caller.daemonNodeId, alias: caller.daemonAlias },
             state,
-            ...(pubkey !== undefined ? [{ grantPubkey: pubkey }] : []),
+            {
+              ...(pubkey !== undefined ? { grantPubkey: pubkey } : {}),
+              ...(bootId !== undefined ? { bootId } : {}),
+            },
           ));
         }
       }

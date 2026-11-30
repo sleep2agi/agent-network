@@ -15,11 +15,21 @@ import { observeSecretWrite, transportOf } from "./env-transport-gate.js";
 import { secretTransportVerdict } from "./env-transport-policy.js";
 import { SECRET_ACTIVATION_STATES, type SecretActivation } from "./scoped-secrets.js";
 import { isValidEnvelopePublicKey, sealSecretForNode, type SealedSecretEnvelope } from "./secret-envelope.js";
-import { isValidSecretDeliveryMode, VaultError, vaultGet, vaultGetMeta, vaultSetDeliveryMode, type SecretDeliveryMode } from "./vault.js";
+import { isValidSecretDeliveryMode, VaultError, vaultDelete, vaultGet, vaultGetMeta, vaultSetDeliveryMode, type SecretDeliveryMode } from "./vault.js";
 
 export type GrantTargetType = "node" | "daemon";
-export type GrantStatus = "active" | "revoked" | "expired";
-export type GrantSyncState = "synced" | "pending_sync" | "pending_revoke" | "revoked_cleaned" | "expired" | "shadowed" | "failed";
+export type GrantStatus = "active" | "revoked" | "expired" | "superseded";
+export type GrantSyncState =
+  | "synced"
+  | "pending_sync"
+  | "pending_revoke"
+  | "revoked_shadowed"
+  | "revoked_pending_idle"
+  | "revoked_pending_restart"
+  | "revoked_cleaned"
+  | "expired"
+  | "shadowed"
+  | "failed";
 
 type Human = { userId?: string | null; isNode: boolean; networkId: string | null };
 type NodeCaller = { ok: false; error: string } | { ok: true; networkId: string; nodeId: string; alias: string };
@@ -34,6 +44,14 @@ function authorizeHuman(h: Human) {
   if (!h.networkId) return denied("network_id_required");
   const role = getUserNetworkRole(h.userId, h.networkId);
   if (!role || !["owner", "admin"].includes(role)) return denied("secret_admin_required");
+  return null;
+}
+
+function authorizeOwner(h: Human) {
+  if (h.isNode || !h.userId) return denied("user_token_required");
+  if (!h.networkId) return denied("network_id_required");
+  const role = getUserNetworkRole(h.userId, h.networkId);
+  if (role !== "owner") return denied("secret_owner_only");
   return null;
 }
 
@@ -52,8 +70,8 @@ export function recordSecretAudit(entry: {
   targetEnvName?: string | null;
   version?: number | null;
   detail?: string | null;
-}): void {
-  try {
+}, opts: { strict?: boolean } = {}): void {
+  const write = () => {
     db.run(
       `INSERT INTO secret_audit_logs
         (audit_id, network_id, actor_id, actor_kind, action, vault_key, target_type, target_id, target_env_name, version, detail, created_at)
@@ -73,26 +91,66 @@ export function recordSecretAudit(entry: {
         Date.now(),
       ],
     );
-  } catch { /* audit write must never crash business path */ }
+  };
+  if (opts.strict) {
+    write();
+    return;
+  }
+  try {
+    write();
+  } catch { /* non-strict audit write must never crash read/sync path */ }
 }
 
-/** Expire any active grants whose TTL has elapsed. Returns expired count. */
-export function expireElapsedSecretGrants(networkId: string, now = Date.now()): number {
-  const rows = db.all<{ grant_id: string; vault_key: string; target_type: string; target_id: string; target_env_name: string }>(
-    `SELECT grant_id, vault_key, target_type, target_id, target_env_name
-       FROM secret_grants
-      WHERE network_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2`,
-    networkId, now,
-  );
-  if (rows.length === 0) return 0;
-  db.run(
-    `UPDATE secret_grants SET status = 'expired', updated_at = ?2
-      WHERE network_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2`,
-    [networkId, now],
-  );
+export interface ExpiredGrantNotice {
+  networkId: string;
+  alias: string;
+  grantId: string;
+  vaultKey: string;
+}
+
+/**
+ * Expire any active grants whose TTL has elapsed (for one network or all networks).
+ * Returns expired count and target aliases to proactively push `secret_grants_sync` SSE.
+ */
+export function sweepExpiredSecretGrants(networkId?: string, now = Date.now()): { expiredCount: number; notices: ExpiredGrantNotice[] } {
+  const rows = networkId
+    ? db.all<{ grant_id: string; network_id: string; vault_key: string; target_type: string; target_id: string; target_env_name: string }>(
+        `SELECT grant_id, network_id, vault_key, target_type, target_id, target_env_name
+           FROM secret_grants
+          WHERE network_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2`,
+        networkId, now,
+      )
+    : db.all<{ grant_id: string; network_id: string; vault_key: string; target_type: string; target_id: string; target_env_name: string }>(
+        `SELECT grant_id, network_id, vault_key, target_type, target_id, target_env_name
+           FROM secret_grants
+          WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?1`,
+        now,
+      );
+  if (rows.length === 0) return { expiredCount: 0, notices: [] };
+  if (networkId) {
+    db.run(
+      `UPDATE secret_grants SET status = 'expired', updated_at = ?2
+        WHERE network_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2`,
+      [networkId, now],
+    );
+  } else {
+    db.run(
+      `UPDATE secret_grants SET status = 'expired', updated_at = ?1
+        WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?1`,
+      [now],
+    );
+  }
+  const notices: ExpiredGrantNotice[] = [];
+  const seenNotice = new Set<string>();
+  const addNotice = (net: string, alias: string, grantId: string, vaultKey: string) => {
+    const k = `${net}\0${alias}\0${grantId}`;
+    if (seenNotice.has(k)) return;
+    seenNotice.add(k);
+    notices.push({ networkId: net, alias, grantId, vaultKey });
+  };
   for (const r of rows) {
     recordSecretAudit({
-      networkId,
+      networkId: r.network_id,
       actorId: null,
       actorKind: "system",
       action: "grant_expire",
@@ -102,8 +160,21 @@ export function expireElapsedSecretGrants(networkId: string, now = Date.now()): 
       targetEnvName: r.target_env_name,
       detail: `grant=${r.grant_id}`,
     });
+    if (r.target_type === "node") {
+      const n = db.get<{ alias: string }>("SELECT alias FROM nodes WHERE network_id = ?1 AND node_id = ?2", r.network_id, r.target_id);
+      if (n?.alias) addNotice(r.network_id, n.alias, r.grant_id, r.vault_key);
+    } else if (r.target_type === "daemon") {
+      for (const ch of resolveDaemonChildren(r.network_id, r.target_id)) {
+        if (ch.alias) addNotice(r.network_id, ch.alias, r.grant_id, r.vault_key);
+      }
+    }
   }
-  return rows.length;
+  return { expiredCount: rows.length, notices };
+}
+
+/** Backwards-compatible wrapper returning expired count for a single network. */
+export function expireElapsedSecretGrants(networkId: string, now = Date.now()): number {
+  return sweepExpiredSecretGrants(networkId, now).expiredCount;
 }
 
 function resolveDaemonChildren(networkId: string, daemonId: string): Array<{ node_id: string; alias: string; grants_capable: boolean }> {
@@ -130,6 +201,16 @@ function resolveNodeParentDaemon(networkId: string, nodeId: string): string | nu
   return ownership.get(nodeId) ?? null;
 }
 
+export interface SecretGrantNodeStateProjection {
+  node_id: string;
+  alias: string | null;
+  synced_version: number;
+  sync_state: GrantSyncState;
+  last_activation: string | null;
+  last_error: string | null;
+  last_synced_at: number | null;
+}
+
 export interface SecretGrantProjection {
   grant_id: string;
   network_id: string;
@@ -152,23 +233,71 @@ export interface SecretGrantProjection {
   created_at: number;
   updated_at: number;
   last_synced_at: number | null;
+  child_states?: SecretGrantNodeStateProjection[];
 }
 
 function computeSyncState(row: {
   status: GrantStatus;
   vault_version: number;
   synced_version: number;
+  dispatched_version?: number;
+  effective_delivery_mode?: SecretDeliveryMode;
+  synced_delivery_mode?: string | null;
   last_activation: string | null;
   last_error: string | null;
 }): GrantSyncState {
-  if (row.status === "expired") return row.synced_version > 0 ? "pending_revoke" : "expired";
-  if (row.status === "revoked") return row.synced_version > 0 ? "pending_revoke" : "revoked_cleaned";
   if (row.last_error) return "failed";
+  if (row.status === "expired" || row.status === "revoked" || row.status === "superseded") {
+    if (row.synced_version > 0 || (row.dispatched_version ?? 0) > 0) return "pending_revoke";
+    if (row.last_activation === "shadowed") return "revoked_shadowed";
+    if (row.last_activation === "hot_pending_idle") return "revoked_pending_idle";
+    if (row.last_activation === "next_start") return "revoked_pending_restart";
+    return row.status === "expired" ? "expired" : "revoked_cleaned";
+  }
   if (row.synced_version >= row.vault_version && row.vault_version > 0) {
+    if (row.synced_delivery_mode && row.effective_delivery_mode && row.synced_delivery_mode !== row.effective_delivery_mode) {
+      return "pending_sync";
+    }
     return row.last_activation === "shadowed" ? "shadowed" : "synced";
   }
   return "pending_sync";
 }
+
+function isGrantStillActionable(syncState: GrantSyncState): boolean {
+  return (
+    syncState === "pending_revoke"
+    || syncState === "revoked_shadowed"
+    || syncState === "revoked_pending_idle"
+    || syncState === "revoked_pending_restart"
+    || syncState === "failed"
+  );
+}
+
+const REVOKE_SEVERITY: Record<GrantSyncState, number> = {
+  failed: 7,
+  pending_revoke: 6,
+  revoked_shadowed: 5,
+  revoked_pending_idle: 4,
+  revoked_pending_restart: 3,
+  shadowed: 2,
+  pending_sync: 1,
+  synced: 1,
+  expired: 0,
+  revoked_cleaned: 0,
+};
+
+const ACTIVE_SEVERITY: Record<GrantSyncState, number> = {
+  failed: 4,
+  pending_sync: 3,
+  shadowed: 2,
+  synced: 1,
+  pending_revoke: 0,
+  revoked_shadowed: 0,
+  revoked_pending_idle: 0,
+  revoked_pending_restart: 0,
+  revoked_cleaned: 0,
+  expired: 0,
+};
 
 function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] {
   const secretRows = db.all<{ key: string; version: number | null; fingerprint: string | null; delivery_mode: string | null }>(
@@ -188,15 +317,147 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
     return [n.node_id, { alias: n.alias, capable }];
   }));
 
-  return rows.map(r => {
+  const stateRows = db.all<{
+    grant_id: string;
+    node_id: string;
+    synced_version: number;
+    dispatched_version: number;
+    synced_delivery_mode: string | null;
+    last_activation: string | null;
+    last_error: string | null;
+    last_synced_at: number | null;
+  }>(
+    "SELECT grant_id, node_id, synced_version, dispatched_version, synced_delivery_mode, last_activation, last_error, last_synced_at FROM secret_grant_node_states WHERE network_id = ?1",
+    networkId,
+  );
+  const statesByGrant = new Map<string, Map<string, typeof stateRows[number]>>();
+  for (const st of stateRows) {
+    let m = statesByGrant.get(st.grant_id);
+    if (!m) { m = new Map(); statesByGrant.set(st.grant_id, m); }
+    m.set(st.node_id, st);
+  }
+
+  const projectOne = (r: any): SecretGrantProjection => {
     const meta = metaByKey.get(r.vault_key);
     const vaultVersion = meta?.version ?? 0;
-    const syncedVersion = Number(r.synced_version ?? 0);
     const nodeInfo = nodeById.get(r.target_id);
     const status = r.status as GrantStatus;
     const effectiveMode: SecretDeliveryMode = (r.delivery_mode === "memory_only" || meta?.delivery_mode === "memory_only")
       ? "memory_only"
       : "disk_0600";
+
+    const grantStates = statesByGrant.get(r.grant_id);
+
+    if (r.target_type === "daemon") {
+      const currentChildren = resolveDaemonChildren(networkId, r.target_id);
+      const childIds = new Set<string>(currentChildren.map(c => c.node_id));
+      if (grantStates) {
+        for (const nid of grantStates.keys()) childIds.add(nid);
+      }
+
+      const childProjections: SecretGrantNodeStateProjection[] = [];
+      for (const cid of childIds) {
+        const st = grantStates?.get(cid);
+        const cVer = st ? Number(st.synced_version ?? 0) : 0;
+        const cDisp = st ? Number(st.dispatched_version ?? 0) : 0;
+        const cMode = st?.synced_delivery_mode ?? null;
+        const cAct = st?.last_activation ?? null;
+        const cErr = st?.last_error ?? null;
+        const cSyncAt = st?.last_synced_at !== null && st?.last_synced_at !== undefined ? Number(st.last_synced_at) : null;
+        // For revoked/expired/superseded daemon grants, children that never had a state row were never synced or dispatched.
+        if (status !== "active" && !st) continue;
+        childProjections.push({
+          node_id: cid,
+          alias: nodeById.get(cid)?.alias ?? null,
+          synced_version: cVer,
+          sync_state: computeSyncState({
+            status,
+            vault_version: vaultVersion,
+            synced_version: cVer,
+            dispatched_version: cDisp,
+            effective_delivery_mode: effectiveMode,
+            synced_delivery_mode: cMode,
+            last_activation: cAct,
+            last_error: cErr,
+          }),
+          last_activation: cAct,
+          last_error: cErr,
+          last_synced_at: cSyncAt,
+        });
+      }
+
+      let aggSyncState: GrantSyncState;
+      let aggSyncedVersion: number;
+      let aggActivation: string | null = r.last_activation ?? null;
+      let aggError: string | null = r.last_error ?? null;
+      let aggLastSyncedAt: number | null = r.last_synced_at !== null && r.last_synced_at !== undefined ? Number(r.last_synced_at) : null;
+
+      if (childProjections.length === 0) {
+        aggSyncedVersion = Number(r.synced_version ?? 0);
+        aggSyncState = computeSyncState({
+          status,
+          vault_version: vaultVersion,
+          synced_version: aggSyncedVersion,
+          dispatched_version: Number(r.dispatched_version ?? 0),
+          effective_delivery_mode: effectiveMode,
+          synced_delivery_mode: r.synced_delivery_mode ?? null,
+          last_activation: aggActivation,
+          last_error: aggError,
+        });
+      } else if (status === "active") {
+        aggSyncedVersion = Math.min(...childProjections.map(c => c.synced_version));
+        const worst = childProjections.reduce((a, b) => ACTIVE_SEVERITY[b.sync_state] > ACTIVE_SEVERITY[a.sync_state] ? b : a);
+        aggSyncState = worst.sync_state;
+        aggActivation = worst.last_activation;
+        aggError = worst.last_error;
+        const syncTimes = childProjections.map(c => c.last_synced_at).filter((t): t is number => t !== null);
+        aggLastSyncedAt = syncTimes.length > 0 ? Math.max(...syncTimes) : aggLastSyncedAt;
+      } else {
+        aggSyncedVersion = Math.max(...childProjections.map(c => c.synced_version));
+        const worst = childProjections.reduce((a, b) => REVOKE_SEVERITY[b.sync_state] > REVOKE_SEVERITY[a.sync_state] ? b : a);
+        aggSyncState = worst.sync_state;
+        aggActivation = worst.last_activation;
+        aggError = worst.last_error;
+        const syncTimes = childProjections.map(c => c.last_synced_at).filter((t): t is number => t !== null);
+        aggLastSyncedAt = syncTimes.length > 0 ? Math.max(...syncTimes) : aggLastSyncedAt;
+      }
+
+      return {
+        grant_id: r.grant_id,
+        network_id: r.network_id,
+        vault_key: r.vault_key,
+        target_type: "daemon" as const,
+        target_id: r.target_id,
+        target_alias: nodeInfo?.alias ?? null,
+        target_env_name: r.target_env_name,
+        delivery_mode: effectiveMode,
+        status,
+        vault_version: vaultVersion,
+        vault_fingerprint: meta?.fingerprint ?? null,
+        synced_version: aggSyncedVersion,
+        sync_state: aggSyncState,
+        last_activation: aggActivation,
+        last_error: aggError,
+        node_grants_capable: nodeInfo?.capable ?? false,
+        granted_by: r.granted_by,
+        expires_at: r.expires_at !== null && r.expires_at !== undefined ? Number(r.expires_at) : null,
+        created_at: Number(r.created_at),
+        updated_at: Number(r.updated_at),
+        last_synced_at: aggLastSyncedAt,
+        child_states: childProjections,
+      };
+    }
+
+    const st = grantStates?.get(r.target_id);
+    const syncedVersion = st ? Number(st.synced_version ?? 0) : Number(r.synced_version ?? 0);
+    const dispatchedVersion = st ? Number(st.dispatched_version ?? 0) : Number(r.dispatched_version ?? 0);
+    const syncedDeliveryMode = st ? (st.synced_delivery_mode ?? null) : (r.synced_delivery_mode ?? null);
+    const lastActivation = st ? (st.last_activation ?? null) : (r.last_activation ?? null);
+    const lastError = st ? (st.last_error ?? null) : (r.last_error ?? null);
+    const lastSyncedAt = st
+      ? (st.last_synced_at !== null && st.last_synced_at !== undefined ? Number(st.last_synced_at) : null)
+      : (r.last_synced_at !== null && r.last_synced_at !== undefined ? Number(r.last_synced_at) : null);
+
     return {
       grant_id: r.grant_id,
       network_id: r.network_id,
@@ -214,19 +475,58 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
         status,
         vault_version: vaultVersion,
         synced_version: syncedVersion,
-        last_activation: r.last_activation ?? null,
-        last_error: r.last_error ?? null,
+        dispatched_version: dispatchedVersion,
+        effective_delivery_mode: effectiveMode,
+        synced_delivery_mode: syncedDeliveryMode,
+        last_activation: lastActivation,
+        last_error: lastError,
       }),
-      last_activation: r.last_activation ?? null,
-      last_error: r.last_error ?? null,
+      last_activation: lastActivation,
+      last_error: lastError,
       node_grants_capable: nodeInfo?.capable ?? false,
       granted_by: r.granted_by,
       expires_at: r.expires_at !== null && r.expires_at !== undefined ? Number(r.expires_at) : null,
       created_at: Number(r.created_at),
       updated_at: Number(r.updated_at),
-      last_synced_at: r.last_synced_at !== null && r.last_synced_at !== undefined ? Number(r.last_synced_at) : null,
+      last_synced_at: lastSyncedAt,
     };
-  });
+  };
+
+  const projected = rows.map(projectOne);
+
+  // Repro H invariant: if an earlier superseded/revoked grant on the SAME (target_type, target_id, target_env_name)
+  // still holds uncleaned state on a node, NEVER claim a newer revoked/expired grant for that same slot is `revoked_cleaned`.
+  const inactiveProjections = projected.filter(g => g.status !== "active");
+  if (inactiveProjections.length > 0) {
+    const slotWorst = new Map<string, GrantSyncState>();
+    const considerSlot = (g: SecretGrantProjection) => {
+      if (g.status === "active" || !isGrantStillActionable(g.sync_state)) return;
+      const slot = `${g.target_type}:${g.target_id}:${g.target_env_name}`;
+      const cur = slotWorst.get(slot);
+      if (!cur || REVOKE_SEVERITY[g.sync_state] > REVOKE_SEVERITY[cur]) {
+        slotWorst.set(slot, g.sync_state);
+      }
+    };
+    const seenIds = new Set(projected.map(p => p.grant_id));
+    for (const g of projected) considerSlot(g);
+    const supersededPeers = db.all<any>(
+      "SELECT * FROM secret_grants WHERE network_id = ?1 AND status = 'superseded'",
+      networkId,
+    );
+    for (const peer of supersededPeers) {
+      if (seenIds.has(peer.grant_id)) continue;
+      considerSlot(projectOne(peer));
+    }
+    for (const g of inactiveProjections) {
+      const slot = `${g.target_type}:${g.target_id}:${g.target_env_name}`;
+      const worst = slotWorst.get(slot);
+      if (worst && REVOKE_SEVERITY[worst] > REVOKE_SEVERITY[g.sync_state]) {
+        g.sync_state = worst;
+      }
+    }
+  }
+
+  return projected;
 }
 
 export function listSecretGrants(
@@ -247,14 +547,16 @@ export function listSecretGrants(
     params.push(filters.target_id);
     clauses.push(`target_id = ?${params.length}`);
   }
-  if (!filters.include_inactive) {
-    clauses.push("(status = 'active' OR synced_version > 0)");
-  }
   const rows = db.all<any>(
-    `SELECT * FROM secret_grants WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC, grant_id ASC`,
+    `SELECT * FROM secret_grants WHERE ${clauses.join(" AND ")}
+      ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC, grant_id ASC`,
     ...params,
   );
-  return { ok: true as const, network_id: networkId, grants: projectGrants(networkId, rows) };
+  const projected = projectGrants(networkId, rows);
+  const grants = filters.include_inactive
+    ? projected
+    : projected.filter(g => g.status === "active" || isGrantStillActionable(g.sync_state));
+  return { ok: true as const, network_id: networkId, grants };
 }
 
 export function createSecretGrants(
@@ -317,25 +619,35 @@ export function createSecretGrants(
       return denied("target_not_a_daemon", { target_id: targetId });
     }
 
-    const existing = db.get<{ grant_id: string; vault_key: string; status: string; synced_version: number; delivery_mode: string | null }>(
-      `SELECT grant_id, vault_key, status, synced_version, delivery_mode FROM secret_grants
-        WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4`,
+    const activeExisting = db.get<{ grant_id: string; vault_key: string; delivery_mode: string | null }>(
+      `SELECT grant_id, vault_key, delivery_mode FROM secret_grants
+        WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4 AND status = 'active'`,
       networkId, t.target_type, targetId, targetEnvName,
     );
-    const keepSynced = existing && existing.status === "active" && existing.vault_key === vaultKey && (existing.delivery_mode ?? null) === requestedDeliveryMode
-      ? Number(existing.synced_version ?? 0)
-      : 0;
-    const grantId = existing?.grant_id ?? `sgr_${randomUUID()}`;
+    // P1-1 + Repro H/I invariant:
+    //   - Updating an already-active grant for the SAME vault_key reuses grant_id and NEVER erases
+    //     synced_version or secret_grant_node_states (delivery_mode mismatch is tracked via synced_delivery_mode).
+    //   - Reactivating after revoke/expire OR repointing to a different vault_key marks prior rows `superseded`
+    //     (preserving their per-node uncleaned states until overwritten or deleted) and mints a fresh grant_id.
+    const sameActiveGrant = activeExisting && activeExisting.vault_key === vaultKey;
+    const grantId = sameActiveGrant ? activeExisting.grant_id : `sgr_${randomUUID()}`;
 
-    if (existing) {
+    if (sameActiveGrant) {
       db.run(
         `UPDATE secret_grants
-            SET vault_key = ?1, delivery_mode = ?2, status = 'active', synced_version = ?3, last_error = NULL,
-                granted_by = ?4, expires_at = ?5, updated_at = ?6
-          WHERE grant_id = ?7`,
-        [vaultKey, requestedDeliveryMode, keepSynced, h.userId!, expiresAt, now, grantId],
+            SET delivery_mode = ?1, status = 'active', last_error = NULL,
+                granted_by = ?2, expires_at = ?3, updated_at = ?4
+          WHERE grant_id = ?5`,
+        [requestedDeliveryMode, h.userId!, expiresAt, now, grantId],
       );
     } else {
+      db.run(
+        `UPDATE secret_grants
+            SET status = 'superseded', updated_at = ?5
+          WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4
+            AND status IN ('active', 'revoked', 'expired')`,
+        [networkId, t.target_type, targetId, targetEnvName, now],
+      );
       db.run(
         `INSERT INTO secret_grants
           (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
@@ -432,6 +744,84 @@ export function revokeSecretGrant(h: Human, grantId: string) {
   };
 }
 
+/**
+ * Safely delete a network vault secret:
+ *   1. Strictly requires human OWNER token (aligned with upsert_network_secret);
+ *   2. Inside a single atomic DB transaction:
+ *      - Refuses (409) if any shared Provider (`providers` or `hub_provider_configs`) still references this key;
+ *      - Revokes all active `secret_grants` for this key;
+ *      - Deletes the ciphertext row while preserving its monotonic version tombstone (`network_secret_tombstones`);
+ *      - Writes a strict (non-swallowed) value-free audit log (`vault_delete`) — audit failure rolls back the delete;
+ *   3. Returns affected target aliases for immediate SSE cleanup push.
+ */
+export function deleteNetworkSecretWithGrants(h: Human, vaultKey: string) {
+  const refusal = authorizeOwner(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  if (!validScopedSecretKey(vaultKey)) return denied("invalid_secret_key");
+
+  return db.transaction(() => {
+    const meta = vaultGetMeta(networkId, vaultKey);
+    if (!meta) return denied("vault_key_missing");
+
+    const refs = db.all<{ provider_id: string; name: string }>(
+      "SELECT provider_id, name FROM providers WHERE network_id = ?1 AND secret_key_ref = ?2 ORDER BY name",
+      networkId, vaultKey,
+    );
+    const cfgRefs = db.all<{ provider_id: string }>(
+      "SELECT provider_id FROM hub_provider_configs WHERE network_id = ?1 AND secret_key_ref = ?2 ORDER BY provider_id",
+      networkId, vaultKey,
+    );
+    const seen = new Set(refs.map(r => r.provider_id));
+    const combined = [
+      ...refs.map(r => ({ provider_id: r.provider_id, name: r.name })),
+      ...cfgRefs.filter(r => !seen.has(r.provider_id)).map(r => ({ provider_id: r.provider_id, name: r.provider_id })),
+    ];
+    if (combined.length > 0) {
+      return {
+        ok: false as const,
+        error: "vault_key_in_use_by_provider" as const,
+        providers: combined,
+      };
+    }
+
+    const notifyAliases = collectActiveGrantAliasesForVaultKey(networkId, vaultKey);
+    const now = Date.now();
+    const activeCountRow = db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM secret_grants WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
+      networkId, vaultKey,
+    );
+    const revokedGrants = Number(activeCountRow?.n ?? 0);
+
+    if (revokedGrants > 0) {
+      db.run(
+        "UPDATE secret_grants SET status = 'revoked', updated_at = ?3 WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
+        [networkId, vaultKey, now],
+      );
+    }
+    const deleted = vaultDelete(networkId, vaultKey);
+    if (!deleted) return denied("vault_key_missing");
+
+    recordSecretAudit({
+      networkId,
+      actorId: h.userId,
+      actorKind: "human",
+      action: "vault_delete",
+      vaultKey,
+      version: meta.version,
+      detail: revokedGrants > 0 ? `revoked_grants=${revokedGrants}` : null,
+    }, { strict: true });
+
+    return {
+      ok: true as const,
+      network_id: networkId,
+      key: vaultKey,
+      revoked_grants: revokedGrants,
+      notify_aliases: notifyAliases,
+    };
+  });
+}
+
 /** Collect all online/known target aliases that currently hold an active grant for `vaultKey` (for rotation fan-out). */
 export function collectActiveGrantAliasesForVaultKey(networkId: string, vaultKey: string): string[] {
   expireElapsedSecretGrants(networkId);
@@ -456,21 +846,16 @@ export function collectActiveGrantAliasesForVaultKey(networkId: string, vaultKey
 /** Per-key grant counts for enriching GET /api/secrets (strictly names & counts, zero values). */
 export function grantCountsByVaultKey(networkId: string): Map<string, { active: number; synced: number }> {
   expireElapsedSecretGrants(networkId);
-  const grants = db.all<{ vault_key: string; synced_version: number }>(
-    "SELECT vault_key, synced_version FROM secret_grants WHERE network_id = ?1 AND status = 'active'",
+  const rows = db.all<any>(
+    "SELECT * FROM secret_grants WHERE network_id = ?1 AND status = 'active'",
     networkId,
   );
-  const versions = new Map(
-    db.all<{ key: string; version: number | null }>(
-      "SELECT key, version FROM network_secrets WHERE network_id = ?1", networkId,
-    ).map(r => [r.key, Number(r.version ?? 1)]),
-  );
+  const projected = projectGrants(networkId, rows);
   const out = new Map<string, { active: number; synced: number }>();
-  for (const g of grants) {
+  for (const g of projected) {
     const cur = out.get(g.vault_key) ?? { active: 0, synced: 0 };
     cur.active += 1;
-    const v = versions.get(g.vault_key) ?? 1;
-    if (Number(g.synced_version ?? 0) >= v) cur.synced += 1;
+    if (g.sync_state === "synced") cur.synced += 1;
     out.set(g.vault_key, cur);
   }
   return out;
@@ -501,6 +886,13 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
   const networkId = h.networkId!;
   if (!validScopedSecretKey(vaultKey)) return denied("invalid_secret_input");
   if (!isValidSecretDeliveryMode(deliveryMode)) return denied("invalid_delivery_mode");
+  const existing = vaultGetMeta(networkId, vaultKey);
+  if (!existing) return denied("vault_key_missing");
+  // Q1: Downgrading a secret from high-sensitivity memory_only back to disk_0600 is OWNER-ONLY.
+  if (existing.delivery_mode === "memory_only" && deliveryMode === "disk_0600") {
+    const ownerRefusal = authorizeOwner(h);
+    if (ownerRefusal) return ownerRefusal;
+  }
   const updated = vaultSetDeliveryMode(networkId, vaultKey, deliveryMode);
   if (!updated) return denied("vault_key_missing");
   recordSecretAudit({
@@ -523,6 +915,31 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
   };
 }
 
+function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean } {
+  const row = db.get<{ config_snapshot: string | null }>(
+    "SELECT config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+    networkId, nodeId,
+  );
+  if (!row?.config_snapshot) return { canAutoConvergeOnBoot: false };
+  try {
+    const snap = JSON.parse(row.config_snapshot) as Record<string, any>;
+    // Fail-closed (Repro AA / AB): ONLY auto-converge on boot_id change when the node explicitly
+    // advertises `launcher_secrets_delegated === true` (set strictly when ANET_SCOPED_SECRETS_DELEGATED=1)
+    // AND is NOT backed by an external long-lived server.
+    if (snap.launcher_secrets_delegated !== true) return { canAutoConvergeOnBoot: false };
+    const flags = (snap.flags && typeof snap.flags === "object") ? snap.flags as Record<string, any> : {};
+    const isExternalSecretServer = snap.external_secret_server === true
+      || Boolean(flags.opencodeSharedServerUrl)
+      || Boolean(flags.opencodeBorrowedV1)
+      || Boolean(flags.codexAppServerUrl)
+      || Boolean(snap.opencodeSharedServerUrl)
+      || Boolean(snap.codexAppServerUrl);
+    return { canAutoConvergeOnBoot: !isExternalSecretServer };
+  } catch {
+    return { canAutoConvergeOnBoot: false };
+  }
+}
+
 export interface LocalGrantSummary {
   grant_id: string;
   env_name: string;
@@ -540,7 +957,7 @@ export interface LocalGrantSummary {
 export function syncSecretGrantsForNode(
   caller: NodeCaller,
   localState: LocalGrantSummary[] = [],
-  opts: { grantPubkey?: string } = {},
+  opts: { grantPubkey?: string; bootId?: string } = {},
 ) {
   if (!caller.ok) return denied(caller.error);
   if (!Array.isArray(localState) || localState.length > MAX_LOCAL_STATE_ITEMS) {
@@ -550,14 +967,18 @@ export function syncSecretGrantsForNode(
   if (useEnvelope && !isValidEnvelopePublicKey(opts.grantPubkey)) {
     return denied("invalid_envelope_public_key");
   }
+  const bootId = typeof opts.bootId === "string" && opts.bootId.trim() ? opts.bootId.trim().slice(0, 128) : null;
   const { networkId, nodeId } = caller;
   expireElapsedSecretGrants(networkId);
 
   const localByEnv = new Map<string, LocalGrantSummary>();
+  const localGrantIds = new Set<string>();
   for (const item of localState) {
     if (!item || typeof item.env_name !== "string" || !validScopedSecretKey(item.env_name)) continue;
+    const gid = typeof item.grant_id === "string" ? item.grant_id : "";
+    if (gid) localGrantIds.add(gid);
     localByEnv.set(item.env_name, {
-      grant_id: typeof item.grant_id === "string" ? item.grant_id : "",
+      grant_id: gid,
       env_name: item.env_name,
       version: Number.isSafeInteger(item.version) && item.version >= 0 ? item.version : 0,
       ...(isValidSecretDeliveryMode(item.delivery_mode) ? { delivery_mode: item.delivery_mode } : {}),
@@ -586,6 +1007,100 @@ export function syncSecretGrantsForNode(
   );
   for (const g of nodeGrants) {
     effectiveByEnv.set(g.target_env_name, g);
+  }
+
+  // P1-2 (Repro K) + Repro X/Y/AA/AB fail-closed guards + P2-Q:
+  // When a node reconnects with a NEW process boot_id and its local state no longer holds
+  // a revoked/expired/superseded grant, converge pending restart/idle/lost-ACK states to `revoked_cleaned`
+  // ONLY IF:
+  //   1. The node explicitly reported `launcher_secrets_delegated === true` (fail-closed: old CLI,
+  //      pre-2026-11-10 CLI, bare spawn, and missing config_snapshot all stay un-converged), AND
+  //   2. The node is NOT backed by an external longer-lived server (shared OpenCode / external codex app-server), AND
+  //   3. The grant was NOT last observed as `shadowed` by an outer shell/systemd environment.
+  const topo = nodeSecretTopology(networkId, nodeId);
+  if (bootId && topo.canAutoConvergeOnBoot) {
+    const nowBoot = Date.now();
+    const pendingRestartStates = db.all<{
+      grant_id: string;
+      vault_key: string;
+      target_type: string;
+      target_env_name: string;
+      status: string;
+      synced_version: number;
+      dispatched_version: number;
+      synced_delivery_mode: string | null;
+      last_activation: string | null;
+      boot_id: string | null;
+    }>(
+      `SELECT st.grant_id, g.vault_key, g.target_type, g.target_env_name, g.status,
+              st.synced_version, st.dispatched_version, st.synced_delivery_mode, st.last_activation, st.boot_id
+         FROM secret_grant_node_states st
+         JOIN secret_grants g ON g.grant_id = st.grant_id
+        WHERE st.network_id = ?1 AND st.node_id = ?2
+          AND g.status IN ('revoked', 'expired', 'superseded')`,
+      networkId, nodeId,
+    );
+    for (const st of pendingRestartStates) {
+      if (st.boot_id === bootId) continue;
+      if (st.last_activation === "shadowed") continue;
+      if (localGrantIds.has(st.grant_id)) continue;
+      const localEnv = localByEnv.get(st.target_env_name);
+      const localHeldByOtherActiveGrant = Boolean(
+        localEnv?.grant_id
+        && localEnv.grant_id !== st.grant_id
+        && effectiveByEnv.get(st.target_env_name)?.grant_id === localEnv.grant_id,
+      );
+      if (localEnv && !localHeldByOtherActiveGrant && st.status !== "superseded") continue;
+
+      const isPendingRestartOrIdle = Number(st.synced_version) === 0
+        && Number(st.dispatched_version) === 0
+        && (st.last_activation === "next_start" || st.last_activation === "hot_pending_idle");
+      const isPendingRevokeRestarted = Number(st.synced_version) > 0 || Number(st.dispatched_version) > 0;
+
+      if (!isPendingRestartOrIdle && !isPendingRevokeRestarted) continue;
+
+      db.run(
+        `UPDATE secret_grant_node_states
+            SET synced_version = 0, dispatched_version = 0, last_activation = 'hot_applied', last_error = NULL,
+                boot_id = ?1, last_synced_at = ?2, updated_at = ?2
+          WHERE grant_id = ?3 AND node_id = ?4`,
+        [bootId, nowBoot, st.grant_id, nodeId],
+      );
+      if (st.target_type === "node") {
+        db.run(
+          `UPDATE secret_grants
+              SET synced_version = 0, dispatched_version = 0, last_activation = 'hot_applied', last_error = NULL,
+                  boot_id = ?1, last_synced_at = ?2, updated_at = ?2
+            WHERE grant_id = ?3`,
+          [bootId, nowBoot, st.grant_id],
+        );
+      } else {
+        const remaining = db.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM secret_grant_node_states WHERE grant_id = ?1 AND (synced_version > 0 OR dispatched_version > 0)",
+          st.grant_id,
+        );
+        if (Number(remaining?.n ?? 0) === 0) {
+          db.run(
+            "UPDATE secret_grants SET synced_version = 0, dispatched_version = 0, last_error = NULL, last_synced_at = ?1, updated_at = ?1 WHERE grant_id = ?2",
+            [nowBoot, st.grant_id],
+          );
+        }
+      }
+      recordSecretAudit({
+        networkId,
+        actorId: nodeId,
+        actorKind: "node",
+        action: "grant_revoke_ack",
+        vaultKey: st.vault_key,
+        targetType: "node",
+        targetId: nodeId,
+        targetEnvName: st.target_env_name,
+        version: 0,
+        detail: isPendingRevokeRestarted
+          ? (st.synced_delivery_mode === "memory_only" ? "activation=memory_only_restart_confirmed" : "activation=lost_ack_restart_confirmed")
+          : "activation=restart_confirmed",
+      });
+    }
   }
 
   const deletes: Array<{ grant_id: string; env_name: string }> = [];
@@ -667,6 +1182,32 @@ export function syncSecretGrantsForNode(
     }
   }
 
+  // P1-S: Record dispatched_version BEFORE returning secret values to the node so that even if the
+  // node's apply ACK is lost and the grant is revoked while offline, Hub still knows the secret left
+  // the vault and reports `pending_revoke` rather than falsely reporting `revoked_cleaned`.
+  if (upserts.length > 0) {
+    const nowDispatch = Date.now();
+    for (const u of upserts) {
+      db.run(
+        `INSERT INTO secret_grant_node_states
+          (grant_id, node_id, network_id, synced_version, dispatched_version, synced_delivery_mode, last_activation, last_error, boot_id, last_synced_at, updated_at)
+         VALUES (?1, ?2, ?3, 0, ?4, ?5, NULL, NULL, ?6, NULL, ?7)
+         ON CONFLICT(grant_id, node_id) DO UPDATE SET
+           dispatched_version = CASE WHEN secret_grant_node_states.dispatched_version < ?4 THEN ?4 ELSE secret_grant_node_states.dispatched_version END,
+           boot_id = COALESCE(?6, secret_grant_node_states.boot_id),
+           updated_at = ?7`,
+        [u.grant_id, nodeId, networkId, u.version, u.delivery_mode, bootId, nowDispatch],
+      );
+      db.run(
+        `UPDATE secret_grants
+            SET dispatched_version = CASE WHEN dispatched_version < ?1 THEN ?1 ELSE dispatched_version END,
+                updated_at = ?2
+          WHERE grant_id = ?3`,
+        [u.version, nowDispatch, u.grant_id],
+      );
+    }
+  }
+
   for (const u of upserts) {
     recordSecretAudit({
       networkId,
@@ -708,14 +1249,16 @@ export function syncSecretGrantsForNode(
 export function ackSecretGrantsForNode(
   caller: NodeCaller,
   report: {
-    applied?: Array<{ grant_id: string; env_name: string; version: number; activation?: string }>;
-    deleted?: Array<{ grant_id: string; env_name: string }>;
+    boot_id?: string;
+    applied?: Array<{ grant_id: string; env_name: string; version: number; activation?: string; delivery_mode?: string }>;
+    deleted?: Array<{ grant_id: string; env_name: string; activation?: string }>;
     failed?: Array<{ grant_id: string; env_name: string; error: string }>;
   },
 ) {
   if (!caller.ok) return denied(caller.error);
   const { networkId, nodeId } = caller;
   const parentDaemonId = resolveNodeParentDaemon(networkId, nodeId);
+  const bootId = typeof report?.boot_id === "string" && report.boot_id.trim() ? report.boot_id.trim().slice(0, 128) : null;
   const now = Date.now();
 
   const ownsGrant = (grantId: string) => {
@@ -730,15 +1273,78 @@ export function ackSecretGrantsForNode(
   for (const item of report.applied ?? []) {
     if (!item?.grant_id || !Number.isSafeInteger(item.version) || item.version < 1) continue;
     const g = ownsGrant(item.grant_id);
-    if (!g) continue;
+    if (!g || g.status !== "active") continue;
     const activation: SecretActivation = isValidActivation(item.activation) ? item.activation : "next_start";
+    const meta = vaultGetMeta(networkId, g.vault_key);
+    const effectiveMode: SecretDeliveryMode = isValidSecretDeliveryMode(item.delivery_mode)
+      ? item.delivery_mode
+      : (g.delivery_mode === "memory_only" || meta?.delivery_mode === "memory_only" ? "memory_only" : "disk_0600");
     db.run(
-      `UPDATE secret_grants
-          SET synced_version = CASE WHEN synced_version < ?1 THEN ?1 ELSE synced_version END,
-              last_activation = ?2, last_error = NULL, last_synced_at = ?3, updated_at = ?3
-        WHERE grant_id = ?4 AND status = 'active'`,
-      [item.version, activation, now, g.grant_id],
+      `INSERT INTO secret_grant_node_states
+        (grant_id, node_id, network_id, synced_version, dispatched_version, synced_delivery_mode, last_activation, last_error, boot_id, last_synced_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, NULL, ?7, ?8, ?8)
+       ON CONFLICT(grant_id, node_id) DO UPDATE SET
+         synced_version = CASE WHEN secret_grant_node_states.synced_version < ?4 THEN ?4 ELSE secret_grant_node_states.synced_version END,
+         dispatched_version = CASE WHEN secret_grant_node_states.dispatched_version < ?4 THEN ?4 ELSE secret_grant_node_states.dispatched_version END,
+         synced_delivery_mode = ?5,
+         last_activation = ?6,
+         last_error = NULL,
+         boot_id = COALESCE(?7, secret_grant_node_states.boot_id),
+         last_synced_at = ?8,
+         updated_at = ?8`,
+      [g.grant_id, nodeId, networkId, item.version, effectiveMode, activation, bootId, now],
     );
+    if (g.target_type === "node") {
+      db.run(
+        `UPDATE secret_grants
+            SET synced_version = CASE WHEN synced_version < ?1 THEN ?1 ELSE synced_version END,
+                dispatched_version = CASE WHEN dispatched_version < ?1 THEN ?1 ELSE dispatched_version END,
+                synced_delivery_mode = ?2, last_activation = ?3, last_error = NULL,
+                boot_id = COALESCE(?4, boot_id), last_synced_at = ?5, updated_at = ?5
+          WHERE grant_id = ?6 AND status = 'active'`,
+        [item.version, effectiveMode, activation, bootId, now, g.grant_id],
+      );
+    } else {
+      db.run(
+        `UPDATE secret_grants
+            SET synced_version = CASE WHEN synced_version < ?1 THEN ?1 ELSE synced_version END,
+                dispatched_version = CASE WHEN dispatched_version < ?1 THEN ?1 ELSE dispatched_version END,
+                synced_delivery_mode = ?2, last_synced_at = ?3, updated_at = ?3
+          WHERE grant_id = ?4 AND status = 'active'`,
+        [item.version, effectiveMode, now, g.grant_id],
+      );
+    }
+    // P2-U: Overwriting target_env_name with a new active grant cleans ANY prior inactive
+    // (superseded, revoked, or expired) grant on this node for the same env_name,
+    // including node <-> daemon grant crossovers.
+    const priorInactiveRows = db.all<{ grant_id: string; target_type: string }>(
+      `SELECT st.grant_id, sg.target_type
+         FROM secret_grant_node_states st
+         JOIN secret_grants sg ON sg.grant_id = st.grant_id
+        WHERE st.network_id = ?1 AND st.node_id = ?2
+          AND sg.target_env_name = ?3 AND sg.status IN ('revoked', 'expired', 'superseded') AND sg.grant_id != ?4`,
+      networkId, nodeId, g.target_env_name, g.grant_id,
+    );
+    for (const old of priorInactiveRows) {
+      db.run(
+        `UPDATE secret_grant_node_states
+            SET synced_version = 0, dispatched_version = 0, last_activation = ?1, last_error = NULL,
+                boot_id = COALESCE(?2, boot_id), last_synced_at = ?3, updated_at = ?3
+          WHERE grant_id = ?4 AND node_id = ?5`,
+        [activation, bootId, now, old.grant_id, nodeId],
+      );
+      if (old.target_type === "node") {
+        db.run(
+          "UPDATE secret_grants SET synced_version = 0, dispatched_version = 0, last_activation = ?1, last_error = NULL, boot_id = COALESCE(?2, boot_id), last_synced_at = ?3, updated_at = ?3 WHERE grant_id = ?4",
+          [activation, bootId, now, old.grant_id],
+        );
+      } else {
+        const rem = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM secret_grant_node_states WHERE grant_id = ?1 AND (synced_version > 0 OR dispatched_version > 0)", old.grant_id);
+        if (Number(rem?.n ?? 0) === 0) {
+          db.run("UPDATE secret_grants SET synced_version = 0, dispatched_version = 0, last_error = NULL, last_synced_at = ?1, updated_at = ?1 WHERE grant_id = ?2", [now, old.grant_id]);
+        }
+      }
+    }
     recordSecretAudit({
       networkId,
       actorId: nodeId,
@@ -758,11 +1364,48 @@ export function ackSecretGrantsForNode(
     if (!item?.grant_id) continue;
     const g = ownsGrant(item.grant_id);
     if (!g) continue;
-    if (g.status === "revoked" || g.status === "expired") {
+    if (g.status === "revoked" || g.status === "expired" || g.status === "superseded") {
+      // P1-2: Never falsely claim `revoked_cleaned` when the secret may still live in process.env!
+      // Only `hot_applied` (or a confirmed restart under a new boot_id) proves process env cleanup;
+      // missing activation (older .241 node) defaults conservatively to `next_start` (revoked_pending_restart).
+      const activation: SecretActivation = isValidActivation(item.activation) ? item.activation : "next_start";
       db.run(
-        "UPDATE secret_grants SET synced_version = 0, last_error = NULL, last_synced_at = ?1, updated_at = ?1 WHERE grant_id = ?2",
-        [now, g.grant_id],
+        `INSERT INTO secret_grant_node_states
+          (grant_id, node_id, network_id, synced_version, dispatched_version, last_activation, last_error, boot_id, last_synced_at, updated_at)
+         VALUES (?1, ?2, ?3, 0, 0, ?4, NULL, ?5, ?6, ?6)
+         ON CONFLICT(grant_id, node_id) DO UPDATE SET
+           synced_version = 0,
+           dispatched_version = 0,
+           last_activation = ?4,
+           last_error = NULL,
+           boot_id = COALESCE(?5, secret_grant_node_states.boot_id),
+           last_synced_at = ?6,
+           updated_at = ?6`,
+        [g.grant_id, nodeId, networkId, activation, bootId, now],
       );
+      if (g.target_type === "node") {
+        db.run(
+          "UPDATE secret_grants SET synced_version = 0, dispatched_version = 0, last_activation = ?1, last_error = NULL, boot_id = COALESCE(?2, boot_id), last_synced_at = ?3, updated_at = ?3 WHERE grant_id = ?4",
+          [activation, bootId, now, g.grant_id],
+        );
+      } else {
+        // P1-3: Only clear parent daemon grant synced_version/dispatched_version once EVERY child node state has cleared!
+        const remaining = db.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM secret_grant_node_states WHERE grant_id = ?1 AND (synced_version > 0 OR dispatched_version > 0)",
+          g.grant_id,
+        );
+        if (Number(remaining?.n ?? 0) === 0) {
+          db.run(
+            "UPDATE secret_grants SET synced_version = 0, dispatched_version = 0, last_error = NULL, last_synced_at = ?1, updated_at = ?1 WHERE grant_id = ?2",
+            [now, g.grant_id],
+          );
+        } else {
+          db.run(
+            "UPDATE secret_grants SET last_synced_at = ?1, updated_at = ?1 WHERE grant_id = ?2",
+            [now, g.grant_id],
+          );
+        }
+      }
       recordSecretAudit({
         networkId,
         actorId: nodeId,
@@ -773,6 +1416,7 @@ export function ackSecretGrantsForNode(
         targetId: nodeId,
         targetEnvName: g.target_env_name,
         version: 0,
+        detail: `activation=${activation}`,
       });
       ackedCount += 1;
     }
@@ -784,9 +1428,29 @@ export function ackSecretGrantsForNode(
     if (!g) continue;
     const errText = typeof item.error === "string" && item.error.trim() ? item.error.trim().slice(0, 160) : "sync_failed";
     db.run(
+      `INSERT INTO secret_grant_node_states
+        (grant_id, node_id, network_id, synced_version, last_activation, last_error, last_synced_at, updated_at)
+       VALUES (?1, ?2, ?3, 0, NULL, ?4, NULL, ?5)
+       ON CONFLICT(grant_id, node_id) DO UPDATE SET
+         last_error = ?4,
+         updated_at = ?5`,
+      [g.grant_id, nodeId, networkId, errText, now],
+    );
+    db.run(
       "UPDATE secret_grants SET last_error = ?1, updated_at = ?2 WHERE grant_id = ?3",
       [errText, now, g.grant_id],
     );
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "grant_sync_failed",
+      vaultKey: g.vault_key,
+      targetType: "node",
+      targetId: nodeId,
+      targetEnvName: g.target_env_name,
+      detail: errText,
+    });
     ackedCount += 1;
   }
 

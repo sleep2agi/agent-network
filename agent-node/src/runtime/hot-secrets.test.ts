@@ -16,9 +16,11 @@ import { join } from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  captureAndScrubLauncherSecretHandshake,
   computeBootShadowedKeys,
   createHotSecretController,
   isHotSecretActivationSupported,
+  resolveLauncherSecretHandshake,
   terminateOwnedChildProcess,
 } from './hot-secrets.js';
 import { operateNodeSecrets, reconcileNodeSecrets } from './node-secrets.js';
@@ -204,6 +206,124 @@ describe('#5675 PR-3 shadowing, managedSecretKeys deletion, and busy deferral', 
     // Outer & untracked keys were NEVER deleted
     expect(env.SYSTEM_OUTER_KEY).toBe('must-stay-outer');
     expect(env.UNTRACKED_RUNTIME_KEY).toBe('must-stay-untracked');
+  });
+
+  test('Repro AD (P1-②): cross-name _envRef derived aliases rotate/revoke with source key, and return shadowed when outer-shadowed', async () => {
+    // 1) Controllable derived alias & multi-hop chain: { ZZ_FOO: {_envRef:"ZZ_K"}, ZZ_BAR: {_envRef:"ZZ_FOO"} }
+    const { dir, nodeId, networkId } = makeNodeDir('derived-alias-ok');
+    const cfgEnv = {
+      ZZ_FOO: { _envRef: 'ZZ_K' },
+      ZZ_BAR: { _envRef: 'ZZ_FOO' },
+    };
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ node_id: nodeId, network_id: networkId, env: cfgEnv }), { mode: 0o600 });
+    putSecretToDisk(dir, nodeId, networkId, 'ZZ_K', 'secret-v1', 0);
+
+    const shadowed = computeBootShadowedKeys({ initialEnvKeys: ['PATH'], configEnv: cfgEnv });
+    const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', ZZ_K: 'secret-v1', ZZ_FOO: 'secret-v1', ZZ_BAR: 'secret-v1' };
+    // Intentionally omit configEnv/outerEnvKeys from deps to verify automatic fallback via WeakMap + config.json
+    const ctrl = createHotSecretController({
+      nodeDir: dir,
+      env,
+      shadowedKeys: shadowed,
+      initialManagedKeys: ['ZZ_K'],
+      hotCapable: true,
+      isBusy: () => false,
+    });
+
+    // Direct write targeting ZZ_FOO itself is still shadowed by config.env cross-ref
+    expect(await ctrl.applyAfterPersist({ action: 'put', key: 'ZZ_FOO' })).toBe('shadowed');
+
+    // Rotate ZZ_K -> updates ZZ_K, ZZ_FOO, and ZZ_BAR
+    putSecretToDisk(dir, nodeId, networkId, 'ZZ_K', 'secret-v2', 1);
+    expect(await ctrl.applyAfterPersist({ action: 'put', key: 'ZZ_K' })).toBe('hot_applied');
+    expect(env.ZZ_K).toBe('secret-v2');
+    expect(env.ZZ_FOO).toBe('secret-v2');
+    expect(env.ZZ_BAR).toBe('secret-v2');
+
+    // Revoke ZZ_K -> deletes ZZ_K, ZZ_FOO, and ZZ_BAR
+    deleteSecretFromDisk(dir, nodeId, networkId, 'ZZ_K', 2);
+    expect(await ctrl.applyAfterPersist({ action: 'delete', key: 'ZZ_K' })).toBe('hot_applied');
+    expect(env.ZZ_K).toBeUndefined();
+    expect(env.ZZ_FOO).toBeUndefined();
+    expect(env.ZZ_BAR).toBeUndefined();
+
+    // 2) Outer-shadowed derived alias (e.g. old launcher pre-baked ZZ_FOO into childEnv or shell exported ZZ_FOO)
+    const { dir: dir2, nodeId: n2, networkId: net2 } = makeNodeDir('derived-alias-shadowed');
+    const cfgEnv2 = { ZZ_FOO: { _envRef: 'ZZ_K' } };
+    writeFileSync(join(dir2, 'config.json'), JSON.stringify({ node_id: n2, network_id: net2, env: cfgEnv2 }), { mode: 0o600 });
+    putSecretToDisk(dir2, n2, net2, 'ZZ_K', 'secret-old', 0);
+
+    const shadowed2 = computeBootShadowedKeys({ initialEnvKeys: ['PATH', 'ZZ_FOO'], configEnv: cfgEnv2 });
+    const env2: NodeJS.ProcessEnv = { PATH: '/usr/bin', ZZ_K: 'secret-old', ZZ_FOO: 'secret-old' };
+    const ctrl2 = createHotSecretController({
+      nodeDir: dir2,
+      env: env2,
+      shadowedKeys: shadowed2,
+      initialManagedKeys: ['ZZ_K'],
+      hotCapable: true,
+      isBusy: () => false,
+    });
+
+    deleteSecretFromDisk(dir2, n2, net2, 'ZZ_K', 1);
+    expect(await ctrl2.applyAfterPersist({ action: 'delete', key: 'ZZ_K' })).toBe('shadowed');
+    expect(ctrl2.isShadowed('ZZ_K')).toBe(true);
+    expect(env2.ZZ_FOO).toBe('secret-old');
+  });
+
+  test('Round 5 ④: launcher secret handshake is scrubbed from process.env and strictly bound to node_id', () => {
+    // 1) Old launcher + inherited DELEGATED=1 (or another node's ID) -> NOT delegated, AND scrubbed from env
+    const inheritedEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      ANET_SCOPED_SECRETS_DELEGATED: '1',
+      ANET_RESPAWN_GENERATION: '1',
+      ANET_RESPAWN_MISSING_SECRETS: 'ZZ_K',
+      ANET_RESPAWN_SCOPED_ERROR: 'err_old',
+    };
+    const rawOld = captureAndScrubLauncherSecretHandshake(inheritedEnv);
+    expect(inheritedEnv.ANET_SCOPED_SECRETS_DELEGATED).toBeUndefined();
+    expect(inheritedEnv.ANET_RESPAWN_GENERATION).toBeUndefined();
+    expect(inheritedEnv.ANET_RESPAWN_MISSING_SECRETS).toBeUndefined();
+    expect(inheritedEnv.ANET_RESPAWN_SCOPED_ERROR).toBeUndefined();
+    expect(inheritedEnv.PATH).toBe('/usr/bin');
+
+    const resOld = resolveLauncherSecretHandshake(rawOld, 'node_this');
+    expect(resOld.launcherSecretsDelegated).toBe(false);
+    expect(resOld.isRespawnedGeneration).toBe(false);
+    expect(resOld.missingRespawnSecretKeys).toEqual([]);
+    expect(resOld.respawnScopedReadError).toBeNull();
+
+    // 2) Polluted tmux server carrying another node's node_id -> NOT delegated, NOT respawn
+    const pollutedEnv: NodeJS.ProcessEnv = {
+      ANET_SCOPED_SECRETS_DELEGATED: 'node_other',
+      ANET_RESPAWN_GENERATION: 'node_other:2',
+      ANET_RESPAWN_MISSING_SECRETS: 'ZZ_K',
+    };
+    const rawPolluted = captureAndScrubLauncherSecretHandshake(pollutedEnv);
+    expect(pollutedEnv.ANET_SCOPED_SECRETS_DELEGATED).toBeUndefined();
+    const resPolluted = resolveLauncherSecretHandshake(rawPolluted, 'node_this');
+    expect(resPolluted.launcherSecretsDelegated).toBe(false);
+    expect(resPolluted.isRespawnedGeneration).toBe(false);
+
+    // 3) Missing node_id -> fail-closed (never delegated)
+    const rawNoId = captureAndScrubLauncherSecretHandshake({ ANET_SCOPED_SECRETS_DELEGATED: 'node_this' });
+    expect(resolveLauncherSecretHandshake(rawNoId, '').launcherSecretsDelegated).toBe(false);
+    expect(resolveLauncherSecretHandshake(rawNoId, undefined).launcherSecretsDelegated).toBe(false);
+
+    // 4) Matching node_id -> delegated + respawn recognized + env scrubbed
+    const validEnv: NodeJS.ProcessEnv = {
+      ANET_SCOPED_SECRETS_DELEGATED: 'node_this',
+      ANET_RESPAWN_GENERATION: 'node_this:1',
+      ANET_RESPAWN_MISSING_SECRETS: 'ZZ_K,ZZ_M',
+      ANET_RESPAWN_SCOPED_ERROR: 'EACCES',
+    };
+    const rawValid = captureAndScrubLauncherSecretHandshake(validEnv);
+    expect(validEnv.ANET_SCOPED_SECRETS_DELEGATED).toBeUndefined();
+    expect(validEnv.ANET_RESPAWN_GENERATION).toBeUndefined();
+    const resValid = resolveLauncherSecretHandshake(rawValid, 'node_this');
+    expect(resValid.launcherSecretsDelegated).toBe(true);
+    expect(resValid.isRespawnedGeneration).toBe(true);
+    expect(resValid.missingRespawnSecretKeys).toEqual(['ZZ_K', 'ZZ_M']);
+    expect(resValid.respawnScopedReadError).toBe('EACCES');
   });
 
   test('unsupported runtime (e.g. opencode) still reports "shadowed" for shadowed keys and "next_start" for normal keys', async () => {
