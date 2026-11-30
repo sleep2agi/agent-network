@@ -2,6 +2,7 @@
 // Codex/OpenCode honesty, rename collision on disk.
 import { expect, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -39,7 +40,7 @@ import {
 import { skillRootsForRuntime } from "./node-skills.js";
 import { readScopedNodeEnv } from "../shared/scoped-secret-env.js";
 import { nodeDirNameFor } from "../shared/node-name.js";
-import { writeOpencodeRuntimeBinding } from "../shared/opencode-runtime-binding.js";
+import { OPENCODE_RUNTIME_BINDINGS_DIRECTORY } from "../shared/opencode-runtime-binding.js";
 
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
@@ -132,7 +133,11 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
       if (fault !== "bin" && fault !== "detail missing pin") put(pin, `ANET_BIN_ABS=${bin}\n`);
       if (fault === "detail stale binding") {
         mkdirSync(child, { recursive: true, mode: 0o700 });
-        writeOpencodeRuntimeBinding(child, home);
+        // Seed a pre-existing binding without exercising the writer's directory fchmod on Windows.
+        const projectRoot = realpathSync(target), nodeId = "cloned";
+        const key = createHash("sha256").update(JSON.stringify([projectRoot, nodeId])).digest("hex");
+        put(join(home, ".anet", OPENCODE_RUNTIME_BINDINGS_DIRECTORY, `${key}.json`),
+          JSON.stringify({ schemaVersion: 1, runtime: "opencode-cli", projectRoot, nodeId }) + "\n");
       }
       process.env.HOME = home;
       process.env.ANET_DAEMON_PATH_CONF = pin;
