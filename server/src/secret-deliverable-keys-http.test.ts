@@ -222,6 +222,47 @@ describe("P1 ②: OpenCode deliverable secret keys + active pending_restart stat
     const listSynced = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${ocV2.nodeId}`);
     expect(listSynced.body?.grants?.[0]?.sync_state).toBe("synced");
     expect(grantCountsByVaultKey(networkId).get("PROVIDER_API_KEY")).toEqual({ active: 1, synced: 1 });
+
+    // 7. Revoke -> restart (revoked_cleaned) -> re-grant on online node (`next_start`):
+    //    must show ONLY the new active grant as `pending_restart` and NEVER resurrect the
+    //    already-cleaned historical revoked grant back into `revoked_pending_restart`.
+    const rev = await api(ownerToken, "DELETE", `/api/secrets/grants/${grantId}?network_id=${networkId}`);
+    expect(rev.status).toBe(200);
+    await mcpCall(ocV2.token, "ack_daemon_provider_snapshot", {
+      request_id: "sgr_ack",
+      snapshot: {
+        boot_id: "ocv2_boot_2",
+        deleted: [{ grant_id: grantId, env_name: "PROVIDER_API_KEY", activation: "next_start" }],
+      },
+    });
+    await mcpCall(ocV2.token, "pull_daemon_provider_snapshots", {
+      local_grants: { boot_id: "ocv2_boot_3", state: [] },
+    });
+    const cleanedList = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${ocV2.nodeId}&include_inactive=1`);
+    expect(cleanedList.body?.grants?.find((g: any) => g.grant_id === grantId)?.sync_state).toBe("revoked_cleaned");
+
+    const regrant = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "PROVIDER_API_KEY",
+      targets: [{ target_type: "node", target_id: ocV2.nodeId }],
+    });
+    expect(regrant.status).toBe(200);
+    const grantId2 = regrant.body.grants[0].grant_id as string;
+    await mcpCall(ocV2.token, "pull_daemon_provider_snapshots", {
+      local_grants: { boot_id: "ocv2_boot_3", state: [] },
+    });
+    await mcpCall(ocV2.token, "ack_daemon_provider_snapshot", {
+      request_id: "sgr_ack",
+      snapshot: {
+        boot_id: "ocv2_boot_3",
+        applied: [{ grant_id: grantId2, env_name: "PROVIDER_API_KEY", version: 1, activation: "next_start" }],
+      },
+    });
+    const afterRegrantActive = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${ocV2.nodeId}`);
+    expect(afterRegrantActive.body?.grants?.map((g: any) => ({ id: g.grant_id, state: g.sync_state }))).toEqual([
+      { id: grantId2, state: "pending_restart" },
+    ]);
+    const afterRegrantAll = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${ocV2.nodeId}&include_inactive=1`);
+    expect(afterRegrantAll.body?.grants?.find((g: any) => g.grant_id === grantId)?.sync_state).toBe("revoked_cleaned");
   });
 
   test("daemon-level grant for non-provider key does not deliver to or mark synced an OpenCode V2 child", async () => {

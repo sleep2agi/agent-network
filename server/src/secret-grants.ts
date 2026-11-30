@@ -1638,14 +1638,19 @@ export function ackSecretGrantsForNode(
       );
     }
     // P2-U: Overwriting target_env_name with a new active grant cleans ANY prior inactive
-    // (superseded, revoked, or expired) grant on this node for the same env_name,
-    // including node <-> daemon grant crossovers.
+    // (superseded, revoked, or expired) grant on this node for the same env_name that is
+    // still uncleaned, including node <-> daemon grant crossovers.
+    // Never overwrite an already-cleaned (`synced_version = 0`, `dispatched_version = 0`,
+    // `last_activation = 'hot_applied'` or NULL) historical grant with `next_start`, or
+    // re-granting a previously cleaned key on an OpenCode node would resurrect it into
+    // `revoked_pending_restart`.
     const priorInactiveRows = db.all<{ grant_id: string; target_type: string }>(
       `SELECT st.grant_id, sg.target_type
          FROM secret_grant_node_states st
          JOIN secret_grants sg ON sg.grant_id = st.grant_id
         WHERE st.network_id = ?1 AND st.node_id = ?2
-          AND sg.target_env_name = ?3 AND sg.status IN ('revoked', 'expired', 'superseded') AND sg.grant_id != ?4`,
+          AND sg.target_env_name = ?3 AND sg.status IN ('revoked', 'expired', 'superseded') AND sg.grant_id != ?4
+          AND (st.synced_version > 0 OR st.dispatched_version > 0 OR (st.last_activation IS NOT NULL AND st.last_activation != 'hot_applied'))`,
       networkId, nodeId, g.target_env_name, g.grant_id,
     );
     for (const old of priorInactiveRows) {
