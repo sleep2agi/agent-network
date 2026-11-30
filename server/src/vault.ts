@@ -68,7 +68,7 @@ export function vaultStatusForBoot(): { configured: boolean; tablesHaveData: boo
 export function _resetVaultKeyForTest(): void { _masterKey = null; _bootBannerShown = false; }
 
 export class VaultError extends Error {
-  constructor(public code: string, msg: string) {
+  constructor(public code: string, msg: string, public detail?: Record<string, unknown>) {
     super(`${code}: ${msg}`);
     this.name = "VaultError";
   }
@@ -122,24 +122,35 @@ export function secretValueFingerprint(plaintext: string): string {
   return createHash("sha256").update(plaintext, "utf8").digest("hex").slice(0, 6);
 }
 
+/** Only tolerate legacy test fixtures missing network_secrets.description; all other DB errors fail closed. */
+export function isMissingDescriptionColumnError(err: unknown): boolean {
+  const code = (err as any)?.code;
+  const msg = String((err as any)?.message ?? err ?? "");
+  if (code === "42703" && /\bdescription\b/i.test(msg)) return true;
+  return /no such column:\s*description\b/i.test(msg)
+    || /column\s+"?description"?\s+does not exist/i.test(msg);
+}
+
 export function vaultUpsert(networkId: string, key: string, plaintext: string): { version: number; fingerprint: string } {
   // P1-⑤ Repro CC: Reject saving a secret value that matches ANY existing key description in this network
   // (prevents pre-seeding a description with a secret value and then rotating/saving the secret to match it).
   try {
-    const descRows = db.all<{ description: string | null }>(
-      "SELECT description FROM network_secrets WHERE network_id = ?1 AND description IS NOT NULL AND description != ''",
+    const descRows = db.all<{ key: string; description: string | null }>(
+      "SELECT key, description FROM network_secrets WHERE network_id = ?1 AND description IS NOT NULL AND description != ''",
       networkId,
     );
     for (const row of descRows) {
       if (row.description && descriptionMatchesSecretValue(row.description, plaintext)) {
         throw new VaultError(
           "description_contains_secret",
-          "An existing key description in this network matches this secret value; clear or edit the description before saving.",
+          `An existing key description (${row.key}) in this network matches this secret value; clear or edit the description before saving.`,
+          { conflict_key: row.key },
         );
       }
     }
   } catch (e) {
     if (e instanceof VaultError) throw e;
+    if (!isMissingDescriptionColumnError(e)) throw e;
     // Older test fixtures without description column fall through safely.
   }
   const enc = encryptSecret(plaintext);
@@ -180,9 +191,10 @@ export function isValidSecretDeliveryMode(v: unknown): v is SecretDeliveryMode {
   return v === "disk_0600" || v === "memory_only";
 }
 
-// P2-⑦ (Repro CH): Strip C0/C1 control characters and Unicode bidi override/isolate/BOM formatting characters
-// so spoofed RTL text (e.g. U+202E) and raw control bytes are never persisted in descriptions.
-const UNSAFE_DESCRIPTION_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+// P2-⑦ (Repro CH) + follow-up #1: Strip C0/C1 control characters, soft hyphen (U+00AD),
+// zero-width/word-joiner characters (U+200B..U+200D, U+2060), and Unicode bidi override/isolate/BOM chars.
+// Note: accidental-paste guard only (does not claim to defeat deliberate obfuscation by an owner).
+const UNSAFE_DESCRIPTION_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
 
 export function normalizeSecretDescription(
   raw: unknown,

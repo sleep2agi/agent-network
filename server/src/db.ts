@@ -1060,23 +1060,62 @@ db.exec(`
 // ANET_HUB_SECRET_VAULT_KEY env (lazy gate in vault.ts).
 db.exec(`
   CREATE TABLE IF NOT EXISTS network_secrets (
-    network_id   TEXT NOT NULL,
-    key          TEXT NOT NULL,
-    ciphertext   BLOB NOT NULL,
-    iv           BLOB NOT NULL,
-    tag          BLOB NOT NULL,
-    version      INTEGER NOT NULL DEFAULT 1,
-    fingerprint  TEXT,
-    created_at   BIGINT NOT NULL,
-    updated_at   BIGINT NOT NULL,
+    network_id             TEXT NOT NULL,
+    key                    TEXT NOT NULL,
+    ciphertext             BLOB NOT NULL,
+    iv                     BLOB NOT NULL,
+    tag                    BLOB NOT NULL,
+    version                INTEGER NOT NULL DEFAULT 1,
+    fingerprint            TEXT,
+    delivery_mode          TEXT NOT NULL DEFAULT 'disk_0600',
+    description            TEXT,
+    description_updated_at BIGINT,
+    created_at             BIGINT NOT NULL,
+    updated_at             BIGINT NOT NULL,
     PRIMARY KEY (network_id, key)
   );
 `);
-try { db.exec("ALTER TABLE network_secrets ADD COLUMN version INTEGER NOT NULL DEFAULT 1"); } catch {}
-try { db.exec("ALTER TABLE network_secrets ADD COLUMN fingerprint TEXT"); } catch {}
-try { db.exec("ALTER TABLE network_secrets ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"); } catch {}
-try { db.exec("ALTER TABLE network_secrets ADD COLUMN description TEXT"); } catch {}
-try { db.exec("ALTER TABLE network_secrets ADD COLUMN description_updated_at BIGINT"); } catch {}
+export const vaultSchemaHealth: { ok: boolean; errors: string[] } = { ok: true, errors: [] };
+function isDuplicateColumnError(err: unknown): boolean {
+  const code = (err as any)?.code;
+  const msg = String((err as any)?.message ?? err ?? "");
+  return code === "42701" || /duplicate column name|already exists/i.test(msg);
+}
+function noteVaultSchemaError(step: string, err: unknown): void {
+  const msg = `${step}: ${(err as any)?.message ?? String(err)}`;
+  vaultSchemaHealth.ok = false;
+  vaultSchemaHealth.errors.push(msg);
+  console.error(`[commhub db] network_secrets schema error (${msg})`);
+}
+for (const [col, ddl] of [
+  ["version", "ALTER TABLE network_secrets ADD COLUMN version INTEGER NOT NULL DEFAULT 1"],
+  ["fingerprint", "ALTER TABLE network_secrets ADD COLUMN fingerprint TEXT"],
+  ["delivery_mode", "ALTER TABLE network_secrets ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"],
+  ["description", "ALTER TABLE network_secrets ADD COLUMN description TEXT"],
+  ["description_updated_at", "ALTER TABLE network_secrets ADD COLUMN description_updated_at BIGINT"],
+] as const) {
+  try {
+    db.exec(ddl);
+  } catch (e) {
+    if (!isDuplicateColumnError(e)) noteVaultSchemaError(`add_column_${col}`, e);
+  }
+}
+export function checkVaultSchemaColumns(
+  targetDb: { get: <T = any>(sql: string, ...params: any[]) => T | undefined } = db,
+): { ok: boolean; error?: string } {
+  try {
+    targetDb.get(
+      "SELECT version, fingerprint, delivery_mode, description, description_updated_at FROM network_secrets WHERE 1 = 0",
+    );
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: (e as any)?.message ?? String(e) };
+  }
+}
+const vaultSchemaProbe = checkVaultSchemaColumns(db);
+if (!vaultSchemaProbe.ok) {
+  noteVaultSchemaError("columns_probe", vaultSchemaProbe.error);
+}
 // ANet Hub Phase 2/3 — declarative persistent secret grants & value-free audit logs.
 export const secretGrantsSchemaHealth: { ok: boolean; errors: string[] } = { ok: true, errors: [] };
 function noteSecretGrantsSchemaError(step: string, err: unknown): void {

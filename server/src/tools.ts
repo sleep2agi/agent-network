@@ -7169,7 +7169,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: e.code, ...(e.detail || {}) }) }] };
     }
     if (e instanceof VaultError) {
-      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: e.code, message: e.message }) }] };
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: e.code, ...(e.detail || {}), message: e.message }) }] };
     }
     throw e;
   };

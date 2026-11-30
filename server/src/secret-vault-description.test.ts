@@ -1,14 +1,17 @@
 // ANet Hub — 保险库密钥描述元数据（PATCH /api/secrets/:key/meta）权限、防误贴护栏与无轮换回归测试
 import "./require-explicit-test-db";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { db } from "./db";
+import { Database } from "bun:sqlite";
+import { checkVaultSchemaColumns, db, vaultSchemaHealth } from "./db";
 import { listSecretAuditLogs, updateSecretMeta } from "./secret-grants";
 import {
   _resetVaultKeyForTest,
+  isMissingDescriptionColumnError,
   looksLikeSecretPlaintext,
   MAX_SECRET_DESCRIPTION_LEN,
   normalizeSecretDescription,
   vaultDelete,
+  VaultError,
   vaultGetMeta,
   vaultListKeys,
   vaultUpsert,
@@ -224,6 +227,84 @@ describe("ANet Hub — 保险库密钥用途描述", () => {
     } finally {
       process.env.ANET_HUB_SECRET_VAULT_KEY = savedMaster;
       _resetVaultKeyForTest();
+    }
+  });
+
+  test("#5867 跟进 ①②③：零宽/软连字符过滤、vaultUpsert 窄化 catch 与 conflict_key、network_secrets schema 探测", () => {
+    vaultUpsert(net, "HUB_FOLLOW_A", "secret_token_alpha_999");
+
+    // ① 零宽字符（U+200B/200C/200D/2060）与软连字符（U+00AD）一并滤除，插入密钥值中也能拦住
+    expect(normalizeSecretDescription("正常\u200B零宽\u00AD软连\u2060说明")).toEqual({ ok: true, value: "正常零宽软连说明" });
+    expect(updateSecretMeta(human(owner), "HUB_FOLLOW_A", {
+      description: "备注 secret_\u200Btoken_\u00ADalpha_999 别删",
+    })).toEqual({ ok: false, error: "description_contains_secret" });
+
+    // ② vaultUpsert 反向碰撞携带 conflict_key，且仅放过「缺 description 列」错误，其它 DB 异常一律 fail-closed 抛错
+    expect((updateSecretMeta(human(owner), "HUB_FOLLOW_A", { description: "next_rotated_value_5544" }) as any).ok).toBe(true);
+    let caught: unknown;
+    try {
+      vaultUpsert(net, "HUB_FOLLOW_B", "next_rotated_value_5544");
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(VaultError);
+    expect((caught as VaultError).code).toBe("description_contains_secret");
+    expect((caught as VaultError).detail?.conflict_key).toBe("HUB_FOLLOW_A");
+
+    expect(isMissingDescriptionColumnError(new Error("SQLITE_ERROR: no such column: description"))).toBe(true);
+    expect(isMissingDescriptionColumnError({ code: "42703", message: 'column "description" does not exist' })).toBe(true);
+    expect(isMissingDescriptionColumnError(new Error("SQLITE_ERROR: no such column: other_col"))).toBe(false);
+    expect(isMissingDescriptionColumnError(new Error("SQLITE_BUSY: database is locked"))).toBe(false);
+    expect(isMissingDescriptionColumnError(new Error("SQLITE_IOERR: disk I/O error"))).toBe(false);
+
+    const origAll = db.all;
+    try {
+      (db as any).all = () => { throw new Error("SQLITE_IOERR: simulated disk error"); };
+      expect(() => vaultUpsert(net, "HUB_FOLLOW_IO", "brand_new_secret_112233")).toThrow(/SQLITE_IOERR/);
+      expect(vaultGetMeta(net, "HUB_FOLLOW_IO")).toBeNull();
+
+      (db as any).all = () => { throw new Error("no such column: description"); };
+      const fallbackRes = vaultUpsert(net, "HUB_FOLLOW_LEGACY", "legacy_fixture_secret_112233");
+      expect(fallbackRes.version).toBe(1);
+    } finally {
+      (db as any).all = origAll;
+    }
+
+    // ③ network_secrets schema 探测：正常主库健康；缺 description / description_updated_at 的旧表必须报 ok=false
+    expect(vaultSchemaHealth.ok).toBe(true);
+    expect(checkVaultSchemaColumns(db).ok).toBe(true);
+
+    const legacySqlite = new Database(":memory:");
+    try {
+      legacySqlite.exec(`
+        CREATE TABLE network_secrets (
+          network_id TEXT NOT NULL,
+          key TEXT NOT NULL,
+          ciphertext BLOB NOT NULL,
+          iv BLOB NOT NULL,
+          tag BLOB NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1,
+          fingerprint TEXT,
+          delivery_mode TEXT NOT NULL DEFAULT 'disk_0600',
+          created_at BIGINT NOT NULL,
+          updated_at BIGINT NOT NULL,
+          PRIMARY KEY (network_id, key)
+        );
+      `);
+      const fakeDb = { get: (sql: string) => legacySqlite.query(sql).get() as any };
+      const missing = checkVaultSchemaColumns(fakeDb);
+      expect(missing.ok).toBe(false);
+      expect(missing.error).toMatch(/description/i);
+
+      legacySqlite.exec("ALTER TABLE network_secrets ADD COLUMN description TEXT");
+      const stillMissing = checkVaultSchemaColumns(fakeDb);
+      expect(stillMissing.ok).toBe(false);
+      expect(stillMissing.error).toMatch(/description_updated_at/i);
+
+      legacySqlite.exec("ALTER TABLE network_secrets ADD COLUMN description_updated_at BIGINT");
+      expect(checkVaultSchemaColumns(fakeDb)).toEqual({ ok: true });
+    } finally {
+      legacySqlite.close();
     }
   });
 });
