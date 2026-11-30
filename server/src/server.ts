@@ -53,7 +53,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
-import { createSecretGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, updateSecretDeliveryMode } from "./secret-grants.js";
+import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, updateSecretDeliveryMode } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -5376,15 +5376,44 @@ return Bun.serve({
       }));
     }
 
-    // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy & value-free audit logs ──
+    // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy, vault delete & value-free audit logs ──
     const secretGrantDelete = url.pathname.match(/^\/api\/secrets\/grants\/([^/]+)$/);
     const secretPolicyPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/policy$/);
-    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || secretPolicyPatch || url.pathname === "/api/secrets/audit") {
+    const secretVaultDelete = (
+      req.method === "DELETE"
+      && !secretGrantDelete
+      && url.pathname !== "/api/secrets/grants"
+      && url.pathname !== "/api/secrets/audit"
+    ) ? url.pathname.match(/^\/api\/secrets\/([^/]+)$/) : null;
+    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || secretPolicyPatch || secretVaultDelete || url.pathname === "/api/secrets/audit") {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
       const human = { userId: restAuth.userId ?? null, isNode: false, networkId };
+
+      if (secretVaultDelete && req.method === "DELETE") {
+        let vaultKey: string;
+        try { vaultKey = decodeURIComponent(secretVaultDelete[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        const res = deleteNetworkSecretWithGrants(human, vaultKey);
+        if (!res.ok) {
+          const status = res.error === "secret_admin_required" ? 403
+            : res.error === "vault_key_missing" ? 404
+            : res.error === "vault_key_in_use_by_provider" ? 409
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", vault_key: vaultKey, action: "vault_delete" }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          key: res.key,
+          revoked_grants: res.revoked_grants,
+          notified_count: res.notify_aliases.length,
+        }));
+      }
 
       if (secretPolicyPatch && req.method === "PATCH") {
         let body: any;

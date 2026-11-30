@@ -15,7 +15,7 @@ import { observeSecretWrite, transportOf } from "./env-transport-gate.js";
 import { secretTransportVerdict } from "./env-transport-policy.js";
 import { SECRET_ACTIVATION_STATES, type SecretActivation } from "./scoped-secrets.js";
 import { isValidEnvelopePublicKey, sealSecretForNode, type SealedSecretEnvelope } from "./secret-envelope.js";
-import { isValidSecretDeliveryMode, VaultError, vaultGet, vaultGetMeta, vaultSetDeliveryMode, type SecretDeliveryMode } from "./vault.js";
+import { isValidSecretDeliveryMode, VaultError, vaultDelete, vaultGet, vaultGetMeta, vaultSetDeliveryMode, type SecretDeliveryMode } from "./vault.js";
 
 export type GrantTargetType = "node" | "daemon";
 export type GrantStatus = "active" | "revoked" | "expired";
@@ -429,6 +429,79 @@ export function revokeSecretGrant(h: Human, grantId: string) {
     ok: true as const,
     grant: projectGrants(networkId, [updated])[0],
     notify_aliases: [...notifyAliases],
+  };
+}
+
+/**
+ * Safely delete a network vault secret:
+ *   1. Strictly requires human owner/admin token;
+ *   2. Refuses (409) if any shared Provider still references this vault key (`providers.secret_key_ref`);
+ *   3. Revokes all active `secret_grants` for this key, removes the ciphertext row, records value-free
+ *      audit log (`vault_delete`), and returns affected node aliases for immediate SSE cleanup push.
+ */
+export function deleteNetworkSecretWithGrants(h: Human, vaultKey: string) {
+  const refusal = authorizeHuman(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  if (!validScopedSecretKey(vaultKey)) return denied("invalid_secret_key");
+
+  const meta = vaultGetMeta(networkId, vaultKey);
+  if (!meta) return denied("vault_key_missing");
+
+  const refs = db.all<{ provider_id: string; name: string }>(
+    "SELECT provider_id, name FROM providers WHERE network_id = ?1 AND secret_key_ref = ?2 ORDER BY name",
+    networkId, vaultKey,
+  );
+  const cfgRefs = db.all<{ provider_id: string }>(
+    "SELECT provider_id FROM hub_provider_configs WHERE network_id = ?1 AND secret_key_ref = ?2 ORDER BY provider_id",
+    networkId, vaultKey,
+  );
+  const seen = new Set(refs.map(r => r.provider_id));
+  const combined = [
+    ...refs.map(r => ({ provider_id: r.provider_id, name: r.name })),
+    ...cfgRefs.filter(r => !seen.has(r.provider_id)).map(r => ({ provider_id: r.provider_id, name: r.provider_id })),
+  ];
+  if (combined.length > 0) {
+    return {
+      ok: false as const,
+      error: "vault_key_in_use_by_provider" as const,
+      providers: combined,
+    };
+  }
+
+  const notifyAliases = collectActiveGrantAliasesForVaultKey(networkId, vaultKey);
+  const now = Date.now();
+  const activeCountRow = db.get<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM secret_grants WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
+    networkId, vaultKey,
+  );
+  const revokedGrants = Number(activeCountRow?.n ?? 0);
+
+  if (revokedGrants > 0) {
+    db.run(
+      "UPDATE secret_grants SET status = 'revoked', updated_at = ?3 WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
+      [networkId, vaultKey, now],
+    );
+  }
+  const deleted = vaultDelete(networkId, vaultKey);
+  if (!deleted) return denied("vault_key_missing");
+
+  recordSecretAudit({
+    networkId,
+    actorId: h.userId,
+    actorKind: "human",
+    action: "vault_delete",
+    vaultKey,
+    version: meta.version,
+    detail: revokedGrants > 0 ? `revoked_grants=${revokedGrants}` : null,
+  });
+
+  return {
+    ok: true as const,
+    network_id: networkId,
+    key: vaultKey,
+    revoked_grants: revokedGrants,
+    notify_aliases: notifyAliases,
   };
 }
 
