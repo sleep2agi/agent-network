@@ -17,13 +17,21 @@ export interface AdoptedChild {
   /** The node's own Hub URL, proven at adoption to be the daemon's Hub (proveSameHubByToken). */
   proven_hub?: string;
 }
-export function readWorkdirRegistry(root: string): Record<string, unknown> {
+/** Node reports synthetic mode bits and no uid on Windows (`lstat().mode & 0o022` is never 0 there,
+ * `process.getuid` does not exist), so an owner/mode check can only ever say "unsafe". */
+const ownerCheckable = (platform: NodeJS.Platform) => platform !== "win32";
+
+export function readWorkdirRegistry(root: string, platform: NodeJS.Platform = process.platform): Record<string, unknown> {
   const path = join(root, ".anet", "child-workdirs.json");
   if (!existsSync(path)) return Object.create(null);
   const st = lstatSync(path);
-  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o022) || st.uid !== process.getuid?.()) throw Error("adopt_registry_unsafe");
+  if (!st.isFile() || st.isSymbolicLink()) throw Error("adopt_registry_unsafe");
+  if (ownerCheckable(platform) && ((st.mode & 0o022) || st.uid !== process.getuid?.())) throw Error("adopt_registry_unsafe");
   const value = JSON.parse(readFileSync(path, "utf8"));
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("adopt_registry_invalid");
+  // Adopted entries can make the daemon launch a recorded command line. Adoption is Linux-only, so
+  // without an owner check only the plain `alias -> workdir` strings this daemon writes are accepted.
+  if (!ownerCheckable(platform) && Object.values(value).some((entry) => typeof entry !== "string")) throw Error("adopt_registry_unsafe");
   return Object.assign(Object.create(null), value);
 }
 export function adoptedChild(root: string, alias: string): AdoptedChild | null {
