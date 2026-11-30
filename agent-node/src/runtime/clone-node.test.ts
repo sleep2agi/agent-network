@@ -8,6 +8,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -57,11 +58,16 @@ test.each(["claude-root", "codex-root", "codex-dangling", "grok-root"])("Fork ve
       mkdirSync(vendor);
       const sessions = join(vendor, "sessions");
       if (layout === "codex-dangling") {
-        mkdirSync(sessions);
-        symlinkSync(join(home, "missing"), join(sessions, "0000"), "dir");
-      } else symlinkSync(external, sessions, "dir");
-      file = runtime === "codex-sdk" ? join(sessions, "2026", "01", "01", `rollout-1-${SESSION}.jsonl`)
-        : join(sessions, encodeURIComponent(sourceWorkdir), SESSION, "chat_history.jsonl");
+        for (const year of ["2025", "2026"]) mkdirSync(join(sessions, year), { recursive: true });
+        // Use enumeration order, not lexical order: the old DFS returns as soon as it finds a rollout.
+        const [first, second] = readdirSync(sessions, { withFileTypes: true });
+        symlinkSync(join(home, "missing"), join(sessions, first!.name, "01"), "dir");
+        file = join(sessions, second!.name, "01", "01", `rollout-1-${SESSION}.jsonl`);
+      } else {
+        symlinkSync(external, sessions, "dir");
+        file = runtime === "codex-sdk" ? join(sessions, "2026", "01", "01", `rollout-1-${SESSION}.jsonl`)
+          : join(sessions, encodeURIComponent(sourceWorkdir), SESSION, "chat_history.jsonl");
+      }
     }
     mkdirSync(join(file, ".."), { recursive: true });
     writeFileSync(file, '{"turn":1}\n');
