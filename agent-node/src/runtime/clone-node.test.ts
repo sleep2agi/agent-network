@@ -13,6 +13,7 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -70,11 +71,16 @@ function forkSnapshot(root: string): unknown {
 
 for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config", "codex_config", "secrets_source",
   "copy_secrets", "secrets_env", "bin", "workdir_registry", "fork_start", "share_source", "existing_scoped_entry",
-  "opencode_binding", "non_ascii_parent", "after_spawn"]) {
-  test(`Fork transaction: ${fault}`, async () => {
+  "opencode_binding", "non_ascii_parent", "after_spawn", "review stale success", "review stale share success", "review stale rollback", "review adopted conflict",
+  "review cwd success", "review cwd rollback", "review config claude", "review config codex", "review config opencode",
+  "review redact", "review private parent", "review replaced config", "review registry edit", "review scoped edit",
+  "review no pid", "review publish collision", "review source directory"]) {
+  test.skipIf(!process.getuid && ["review private parent", "review scoped edit"].includes(fault))(`Fork transaction: ${fault}`, async () => {
     const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-transaction-"));
     const home = join(root, "home"), daemon = join(home, "daemon");
-    const source = fault === "non_ascii_parent" ? join(home, "中文", "source") : join(home, "source");
+    const cwd = fault.startsWith("review cwd") || fault === "review config codex";
+    const share = fault.startsWith("review cwd") || ["share_source", "review stale share success", "review config claude", "review config opencode", "review private parent", "review source directory"].includes(fault);
+    const source = cwd ? daemon : fault === "non_ascii_parent" ? join(home, "中文", "source") : join(home, "source");
     const srcDir = join(source, ".anet", "nodes", "source");
     const daemonDir = join(daemon, ".anet", "nodes", "daemon");
     const envKeys = ["HOME", "ANET_DAEMON_PATH_CONF", "ANET_BIN_ABS", "ANET_DAEMON_STRICT_ROOT_BIN"];
@@ -83,8 +89,18 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeFileSync(path, body, { mode: 0o600 });
     };
-    const runtime = fault === "codex_config" ? "codex-app-server" : fault === "opencode_binding" ? "opencode-cli" : "claude-agent-sdk";
+    const runtime = ["codex_config", "review config codex"].includes(fault) ? "codex-app-server"
+      : ["opencode_binding", "review config opencode"].includes(fault) ? "opencode-cli" : "claude-agent-sdk";
     const canCopySecrets = process.platform !== "win32";
+    const registry = join(daemon, ".anet", "child-workdirs.json"), scoped = join(daemonDir, "scoped-secrets.json");
+    const target = share ? source : cwd ? join(daemon, "clone-work", "cloned") : join(home, "source-2");
+    const child = join(target, ".anet", "nodes", "cloned"), cfg = join(child, "config.json");
+    const foreign = '{"fixture":"foreign edit"}\n';
+    const original = JSON.stringify({ source, unrelated: join(home, "keep"), cloned: fault === "review adopted conflict"
+      ? { adopted: true, node_id: "old", workdir: join(home, "old"), nodeDir: join(home, "old", ".anet", "nodes", "cloned") }
+      : fault.startsWith("review stale") || fault.startsWith("review cwd") ? join(home, "old") : undefined }) + "\n";
+    let publish: ReturnType<typeof spyOn> | undefined;
+    let probe: ReturnType<typeof spyOn> | undefined;
     try {
       put(join(srcDir, "config.json"), JSON.stringify({ node_id: "node_source", alias: "source", runtime,
         session: SESSION, token: SOURCE_TOKEN, network_id: "net_fixture", ...(fault === "codex_config" ? { codexCopresence: true } : {}) }));
@@ -93,7 +109,16 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
       put(join(daemonDir, "scoped-secrets.json"), JSON.stringify({ schema: 1, revision: 17, network_id: "net_fixture",
         daemon_node_id: "node_daemon", nodes: { node_source: { SCOPED_KEY: "fixture-value" }, node_other: { OTHER_KEY: "keep" },
           ...(fault === "existing_scoped_entry" ? { node_transaction: { KEEP_KEY: "keep" } } : {}) } }) + "\n");
-      put(join(daemon, ".anet", "child-workdirs.json"), JSON.stringify({ source, unrelated: join(home, "keep") }) + "\n");
+      put(registry, original);
+      if (fault.startsWith("review config")) {
+        mkdirSync(child, { recursive: true, mode: 0o700 });
+        if (fault === "review config opencode") mkdirSync(cfg);
+        else put(cfg, fault === "review config claude" ? '{"alias":"cloned"}' : '{bad json');
+      }
+      if (fault === "review private parent") {
+        mkdirSync(child, { recursive: true, mode: 0o700 });
+        chmodSync(child, 0o775);
+      }
       put(claudeTranscriptPath(home, source, SESSION), '{"type":"user"}\n');
       put(join(source, "AGENTS.md"), "# source\n");
       put(join(source, ".agents", "skills", "fixture", "SKILL.md"), "fixture\n");
@@ -109,6 +134,28 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
       delete process.env.ANET_DAEMON_STRICT_ROOT_BIN;
       _resetAnetBinAbsForTest();
       const before = forkSnapshot(root);
+      const success = fault.startsWith("review ") && fault.endsWith(" success");
+      let registrationBeforeRollback: unknown = null;
+      let configProbes = 0;
+      let verificationProbes = 0;
+      if (fault === "review source directory") {
+        const orig = lstatSync;
+        probe = spyOn(await import("node:fs"), "lstatSync").mockImplementation(((path: string, ...args: any[]) => {
+          if (path === join(srcDir, "config.json")) configProbes++;
+          return (orig as (...args: any[]) => any)(path, ...args);
+        }) as typeof orig);
+        verifyCloneSource(daemon, "source", "node_source");
+        verificationProbes = configProbes;
+        configProbes = 0;
+      }
+      if (fault === "review publish collision") {
+        const fs = await import("node:fs");
+        const orig = realpathSync.native;
+        publish = spyOn(realpathSync, "native").mockImplementation(((path: string, ...args: any[]) => {
+          if (path === child && !existsSync(cfg) && readdirSync(child).some(n => n.endsWith(".tmp"))) put(cfg, foreign);
+          return (orig as (...args: any[]) => any)(path, ...args);
+        }) as typeof fs.realpathSync.native);
+      }
       const acks: Record<string, unknown>[] = [];
       let starts = 0;
       const stage = fault === "share_source" || fault === "existing_scoped_entry" || (fault === "copy_secrets" && !canCopySecrets) ? "secrets_env"
@@ -118,20 +165,71 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
         log: () => {}, warn: () => {}, serializeEnvLocal: serializeEnvLocalDaemon,
         callCommHub: async (tool, args) => {
           if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }
-          return { ok: true, child_token: NEW_TOKEN, node_spec: { name: "cloned" }, env_blob: { EXTRA: "fixture" },
+          return { ok: true, child_token: NEW_TOKEN, node_spec: { name: fault === "review source directory" ? "source" : "cloned" }, env_blob: { EXTRA: "fixture" },
             clone: { source_node_id: "node_source", source_alias: "source", copy_session: true, copy_secrets: canCopySecrets,
-              workdir_policy: fault === "share_source" ? "share_source" : "new_empty" } };
+              workdir_policy: share || fault === "review source directory" ? "share_source" : "new_empty" } };
         },
         spawnChild: () => {
           starts++;
+          if (success) return { pid: process.pid, unref() {} } as ReturnType<typeof spawn>;
+          if (fault === "review no pid") return { unref() {} } as ReturnType<typeof spawn>;
           if (fault !== "after_spawn") throw Error("injected fork_start");
           // Simulate failure after the launcher gave us a PID, without starting a process.
           return { pid: process.pid, unref: () => { throw Error("injected post-spawn"); } } as ReturnType<typeof spawn>;
         },
+        capabilityCheckMs: 0,
       }, reached => {
+        if (reached === "workdir_registry" && ["review stale rollback", "review cwd rollback"].includes(fault)) {
+          registrationBeforeRollback = JSON.parse(readFileSync(registry, "utf8")).cloned;
+          throw Error("fixture stop after registration");
+        }
+        if (reached === "workdir_registry" && fault === "review registry edit") {
+          put(registry, foreign);
+          throw Error("fixture stop after registry edit");
+        }
+        if (reached === "copy_secrets" && fault === "review scoped edit") {
+          put(scoped, foreign);
+          throw Error("fixture stop after scoped edit");
+        }
+        if (reached === "write_config" && fault === "review replaced config") {
+          put(join(root, "replacement"), foreign);
+          renameSync(join(root, "replacement"), cfg);
+          throw Error("fixture stop after config replacement");
+        }
+        if (reached === "write_config" && fault === "review redact") {
+          throw Object.assign(Error(`permission denied: ${cfg}`), { code: "EACCES" });
+        }
         if (fault !== "bin" && fault !== "fork_start" && reached === stage) throw Error(`injected ${reached}`);
       });
       expect(acks).toHaveLength(1);
+      if (fault.startsWith("review ")) {
+        expect(String(acks[0]?.error ?? "")).not.toContain(root);
+        expect(starts).toBe(success || fault === "review no pid" ? 1 : 0);
+        expect(existsSync(join(daemonDir, ".scoped-secrets.lock"))).toBe(false);
+        if (success) {
+          expect(acks[0]?.status).toBe("started");
+          expect(JSON.parse(readFileSync(registry, "utf8")).cloned).toBe(cwd ? undefined : target);
+        } else if (fault.startsWith("review config") || fault === "review source directory") {
+          expect(acks[0]).toMatchObject({ status: "rejected", error: "node_name_conflict: Choose a new name for the Fork." });
+          if (fault === "review source directory") { expect(verificationProbes).toBeGreaterThan(0); expect(configProbes).toBe(verificationProbes); }
+          expect(forkSnapshot(root)).toEqual(before);
+        } else {
+          expect(acks[0]?.status).toBe("failed");
+          if (fault.endsWith("rollback")) {
+            expect(registrationBeforeRollback).toBe(cwd ? undefined : target);
+            expect(String(acks[0]?.error)).toStartWith("workdir_registry: Fork could not");
+          }
+          if (fault === "review adopted conflict") expect(String(acks[0]?.error)).toContain("adopt_registry_conflict");
+          if (fault === "review private parent") expect(String(acks[0]?.error)).toContain("Make the folder writable only by you");
+          if (fault === "review redact") expect(String(acks[0]?.error)).toStartWith("write_config: EACCES:");
+          if (fault === "review registry edit") expect(readFileSync(registry, "utf8")).toBe(foreign);
+          else expect(readFileSync(registry, "utf8")).toBe(original);
+          if (fault === "review scoped edit") expect(readFileSync(scoped, "utf8")).toBe(foreign);
+          if (["review publish collision", "review replaced config"].includes(fault)) expect(readFileSync(cfg, "utf8")).toBe(foreign);
+          else if (!["review registry edit", "review scoped edit"].includes(fault)) expect(forkSnapshot(root)).toEqual(before);
+        }
+        return;
+      }
       if (fault === "non_ascii_parent") {
         expect(acks[0]).toMatchObject({ status: "rejected", error: "validate: 请选一个全英文的文件夹" });
       } else {
@@ -140,11 +238,14 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
         expect(String(acks[0]?.error)).toStartWith(`${prefix}:`);
       }
       expect(starts).toBe(fault === "after_spawn" || fault === "fork_start" ? 1 : 0);
+      expect(existsSync(join(daemonDir, ".scoped-secrets.lock"))).toBe(false);
       if (fault === "after_spawn") {
         expect(existsSync(join(home, "source-2", ".anet", "nodes", "cloned", "config.json"))).toBe(true);
         expect(forkSnapshot(root)).not.toEqual(before);
       } else expect(forkSnapshot(root)).toEqual(before);
     } finally {
+      publish?.mockRestore();
+      probe?.mockRestore();
       for (const key of envKeys) {
         if (env[key] === undefined) delete process.env[key];
         else process.env[key] = env[key];
@@ -154,6 +255,22 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
     }
   }, 20_000);
 }
+
+test.skipIf(process.platform === "win32")("Fork rejects an adopted profile under a different POSIX parent even with matching ID", () => {
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-adopted-parent-"));
+  try {
+    const workdir = join(root, "source"), expected = join(workdir, ".anet", "nodes");
+    const nodeDir = join(root, "other", ".anet", "nodes", "source");
+    mkdirSync(expected, { recursive: true, mode: 0o700 });
+    mkdirSync(nodeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(nodeDir, "config.json"), '{"node_id":"expected"}', { mode: 0o600 });
+    mkdirSync(join(root, ".anet"), { mode: 0o700 });
+    writeFileSync(join(root, ".anet", "child-workdirs.json"), JSON.stringify({
+      source: { adopted: true, node_id: "expected", workdir, nodeDir },
+    }), { mode: 0o600 });
+    expect(() => verifyCloneSource(root, "source", "expected")).toThrow("source_path_unsafe");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("Grok retries a transient missing file once it reappears", () => {
   const home = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-grok-retry-"));
@@ -357,7 +474,7 @@ test("Fork copies same-owner hard-linked transcripts and instructions, but rejec
     const profile = join(sourceWorkdir, ".anet", "nodes", "source");
     const from = claudeTranscriptPath(home, sourceWorkdir, SESSION);
     mkdirSync(profile, { recursive: true });
-    mkdirSync(targetWorkdir);
+    mkdirSync(targetWorkdir, { mode: 0o700 });
     mkdirSync(join(from, ".."), { recursive: true });
     writeFileSync(from, '{"turn":1}\n');
     linkSync(from, join(home, "backup.jsonl"));
@@ -430,7 +547,7 @@ test("seedCloneInstructions copies only AGENTS.md / CLAUDE.md, never symlinks or
   const root = mkdtempSync(join(tmpdir(), "clone-seed-"));
   try {
     const src = join(root, "src"), dst = join(root, "dst");
-    mkdirSync(src); mkdirSync(dst);
+    mkdirSync(src, { mode: 0o700 }); mkdirSync(dst, { mode: 0o700 });
     writeFileSync(join(src, "AGENTS.md"), "agents");
     writeFileSync(join(root, "secret.txt"), "secret");
     symlinkSync(join(root, "secret.txt"), join(src, "CLAUDE.md"));
@@ -443,11 +560,11 @@ test("seedCloneInstructions copies only AGENTS.md / CLAUDE.md, never symlinks or
     expect(readFileSync(join(dst, "AGENTS.md"), "utf8")).toBe("agents");
     expect(seedCloneInstructions(src, src)).toEqual([]);
     // Heading equal to the source name is renamed; anything else stays verbatim.
-    const dst2 = join(root, "dst2"); mkdirSync(dst2);
+    const dst2 = join(root, "dst2"); mkdirSync(dst2, { mode: 0o700 });
     writeFileSync(join(src, "AGENTS.md"), "# 源节点\n\n你的工作提 PR 到 # 源节点 的仓库\n");
     expect(seedCloneInstructions(src, dst2, { from: "源节点", to: "新节点" })).toEqual(["AGENTS.md"]);
     expect(readFileSync(join(dst2, "AGENTS.md"), "utf8")).toBe("# 新节点\n\n你的工作提 PR 到 # 源节点 的仓库\n");
-    const dst3 = join(root, "dst3"); mkdirSync(dst3);
+    const dst3 = join(root, "dst3"); mkdirSync(dst3, { mode: 0o700 });
     writeFileSync(join(src, "AGENTS.md"), "# 别的标题\n");
     seedCloneInstructions(src, dst3, { from: "源节点", to: "新节点" });
     expect(readFileSync(join(dst3, "AGENTS.md"), "utf8")).toBe("# 别的标题\n");

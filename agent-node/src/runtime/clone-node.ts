@@ -26,7 +26,6 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
-  readFileSync,
   readlinkSync,
   realpathSync,
   rmdirSync,
@@ -206,25 +205,43 @@ function writeNewCloneFile(path: string, body: string | Buffer, created?: CloneC
 
 function recordCloneRegistry(workDir: string, alias: string, workdir: string, created: CloneCreated,
   finish: ((commit: boolean) => void)[]): void {
-  const path = join(realpathSync.native(workDir), ".anet", "child-workdirs.json");
+  const daemonRoot = realpathSync.native(workDir);
+  const path = join(daemonRoot, ".anet", "child-workdirs.json");
   const prior = lstatSync(path, { throwIfNoEntry: false });
   const original = prior ? readCloneFile(path, 4 * 1024 * 1024, process.platform !== "win32").toString("utf8") : undefined;
   const entries = original === undefined ? {} : JSON.parse(original);
-  if (Object.hasOwn(entries, alias)) {
-    if (entries[alias] === workdir) return;
-    throw Error("adopt_registry_conflict");
-  }
-  if (sameCloneEntry(resolve(workdir), resolve(workDir))) return;
+  const recorded = Object.hasOwn(entries, alias);
+  if (recorded && typeof entries[alias] !== "string") throw Error("adopt_registry_conflict");
+  const useDaemonCwd = sameCloneEntry(resolve(workdir), daemonRoot);
+  if (useDaemonCwd ? !recorded : entries[alias] === workdir) return;
+  if (useDaemonCwd) delete entries[alias];
+  else entries[alias] = workdir;
   prepareCopyDirectory(dirname(path), created);
-  recordChildWorkdir(workDir, alias, workdir);
+  recordChildWorkdir(daemonRoot, alias, useDaemonCwd ? daemonRoot : workdir);
   const installed = assertClonePath(path, false);
-  const expected = JSON.stringify({ ...entries, [alias]: workdir }, null, 2) + "\n";
+  const expected = JSON.stringify(entries, null, 2) + "\n";
   finish.push(commit => {
     if (commit || !sameCloneFile(installed, assertClonePath(path, false)) ||
         readCloneFile(path, 4 * 1024 * 1024, process.platform !== "win32").toString("utf8") !== expected) return;
     if (original === undefined) removeOwnedCloneEntry(path, installed);
     else atomicWritePrivateText(path, original);
   });
+}
+
+function forkFailureDetail(error: unknown): string {
+  if (error instanceof WorkdirError) {
+    if (error.code === "workdir_not_ascii") return "请选一个全英文的文件夹";
+    return /^[a-z_]+$/.test(error.code) ? `${error.code}: Choose another folder and retry Fork.` : "Choose another folder and retry Fork.";
+  }
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,39}$/.test(code)) {
+    return `${code}: Check folder permissions or choose another folder, then retry Fork.`;
+  }
+  switch (error instanceof Error ? error.message : undefined) {
+    case "clone_parent_not_private": return "clone_parent_not_private: Make the folder writable only by you, or choose another name and retry Fork.";
+    case "adopt_registry_conflict": return "adopt_registry_conflict: Choose a name not used by an adopted node and retry Fork.";
+    default: return "Fork could not finish. Check folder permissions or choose another name and retry.";
+  }
 }
 
 function copySkillTreeBounded(
@@ -935,8 +952,8 @@ export function copyClonedNodeSecrets(input: {
         };
         nodeSecretsCopied = keys.length;
       }
-    } catch (e: any) {
-      warn(`[clone-node] node-secrets.json copy skipped: ${e?.message || e}`);
+    } catch (e: unknown) {
+      warn(`[clone-node] node-secrets.json copy skipped: ${forkFailureDetail(e)}`);
     }
     if (pending) {
       const path = join(input.targetNodeDir, "node-secrets.json");
@@ -1000,9 +1017,9 @@ export function copyClonedNodeSecrets(input: {
             }
           }
         }
-      } catch (e: any) {
+      } catch (e: unknown) {
         if (input.transaction && (writing || fd === null)) throw Error("could not update child scoped secrets");
-        warn(`[clone-node] daemon scoped-secrets copy skipped: ${e?.message || e}`);
+        warn(`[clone-node] daemon scoped-secrets copy skipped: ${forkFailureDetail(e)}`);
       } finally {
         if (fd !== null) {
           try { closeSync(fd); } catch { /* ignore */ }
@@ -1015,8 +1032,8 @@ export function copyClonedNodeSecrets(input: {
   // 3. Legacy <sourceNodeDir>/secrets.env
   try {
     legacyEnv = readLegacySecretsEnvFile(input.sourceNodeDir);
-  } catch (e: any) {
-    warn(`[clone-node] legacy secrets.env copy skipped: ${e?.message || e}`);
+  } catch (e: unknown) {
+    warn(`[clone-node] legacy secrets.env copy skipped: ${forkFailureDetail(e)}`);
   }
 
   return { nodeSecretsCopied, daemonScopedCopied, legacyEnv };
@@ -1100,6 +1117,25 @@ export async function handleCloneNodeDoorbell(
   }
   let childWorkDir = disk.workdir;
   const childDirName = childDirNameForCreate(req.node_spec.name, policy === "new_empty" ? childWorkDir : sourceWorkdir);
+  const rejectNameConflict = () => deps.callCommHub("ack_create_request", {
+    request_id, status: "rejected", error: "node_name_conflict: Choose a new name for the Fork.",
+  }).catch(() => {});
+  const plannedChildDir = join(childWorkDir, ".anet", "nodes", childDirName);
+  if (policy === "share_source" && sameCloneEntry(plannedChildDir, sourceNodeDir)) {
+    await rejectNameConflict();
+    return;
+  }
+  try {
+    // lstat also sees corrupt, unreadable and dangling-link configs, and never
+    // parses an existing profile to decide whether it can be overwritten.
+    if (lstatSync(join(plannedChildDir, "config.json"), { throwIfNoEntry: false })) {
+      await rejectNameConflict();
+      return;
+    }
+  } catch {
+    await rejectNameConflict(); // Cannot prove absence; do not start copying.
+    return;
+  }
   const created = new Map<string, BigIntStats>();
   const finish: ((commit: boolean) => void)[] = [];
   const finishShared = (commit: boolean) => {
@@ -1122,11 +1158,10 @@ export async function handleCloneNodeDoorbell(
       prepareCopyDirectory(childWorkDir, created);
       childWorkDir = prepareChildWorkdir(childWorkDir, childDirName, env);
       childWorkDir = nativeSessionCwd(childWorkDir);
-    } catch (e: any) {
+    } catch (e: unknown) {
       cleanup();
-      const msg = e instanceof WorkdirError && e.code === "workdir_not_ascii" ? "请选一个全英文的文件夹"
-        : e instanceof WorkdirError ? e.message : `workdir_invalid:${e?.message || e}`;
-      deps.warn(`[clone-node] ${msg} (${disk.workdirReason})`);
+      const msg = forkFailureDetail(e);
+      deps.warn(`[clone-node] validate: ${msg}`);
       await deps.callCommHub("ack_create_request", {
         request_id, status: "rejected", error: `validate: ${msg}`.slice(0, 800),
       }).catch(() => {});
@@ -1136,25 +1171,6 @@ export async function handleCloneNodeDoorbell(
   deps.log(`[clone-node] workdir ${childWorkDir} — ${disk.workdirReason}`);
 
   const childDir = join(childWorkDir, ".anet", "nodes", childDirName);
-  if (policy === "share_source" && sameCloneEntry(childDir, sourceNodeDir)) {
-    cleanup();
-    await deps.callCommHub("ack_create_request", {
-      request_id, status: "rejected", error: "node_name_conflict: Choose a new name for the Fork.",
-    }).catch(() => {});
-    return;
-  }
-  try {
-    const prev = JSON.parse(readFileSync(join(childDir, "config.json"), "utf-8"));
-    const existingAlias = prev?.alias ?? prev?.node_name;
-    if (existingAlias !== undefined && existingAlias !== req.node_spec.name) {
-      cleanup();
-      const msg = `node_name_conflict: ${childDirName} already holds "${String(existingAlias).slice(0, 80)}"`;
-      await deps.callCommHub("ack_create_request", {
-        request_id, status: "rejected", error: msg.slice(0, 800),
-      }).catch(() => {});
-      return;
-    }
-  } catch { /* no config yet */ }
 
   let phase = "prepare";
   const next = (stage: string) => { afterStageForTest?.(phase); phase = stage; };
@@ -1305,10 +1321,10 @@ export async function handleCloneNodeDoorbell(
     try { child.stderr?.destroy(); } catch { /* ok */ }
     child.unref();
     if (childPid > 0) process.kill(childPid, 0);
-  } catch (e: any) {
+  } catch (e: unknown) {
     if (!spawned) cleanup();
     await deps.callCommHub("ack_create_request", {
-      request_id, status: "failed", error: `${phase}: ${phase === "secrets_env" ? "could not write child environment" : e?.message || e}`.slice(0, 800),
+      request_id, status: "failed", error: `${phase}: ${forkFailureDetail(e)}`,
     }).catch(() => {});
     return;
   }
@@ -1316,8 +1332,8 @@ export async function handleCloneNodeDoorbell(
     try {
       const { recordSpawnedChild } = await import("./stop-daemon.js");
       recordSpawnedChild(nodeId, req.node_spec.name, childPid);
-    } catch (e: any) {
-      deps.warn(`[clone-node] childrenMap record failed: ${e?.message || e}`);
+    } catch (e: unknown) {
+      deps.warn(`[clone-node] childrenMap record failed: ${forkFailureDetail(e)}`);
     }
   }
   const waitMs = deps.capabilityCheckMs ?? 5_000;
@@ -1338,5 +1354,5 @@ export async function handleCloneNodeDoorbell(
   }
   await deps.callCommHub("ack_create_request", {
     request_id, status: "started", child_pid: childPid,
-  }).catch((e: any) => deps.warn(`[clone-node] ack failed: ${e?.message || e}`));
+  }).catch((e: unknown) => deps.warn(`[clone-node] ack failed: ${forkFailureDetail(e)}`));
 }
