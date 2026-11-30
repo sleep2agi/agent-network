@@ -2,6 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteJson } from "./config-apply.js";
 import type { CodexStartInputs } from "./adopt-codex-start-inputs.js";
+import { proveRegistrationPath } from "./adopt-registration-path.js";
 
 export interface AdoptedChild {
   adopted: true;
@@ -9,7 +10,9 @@ export interface AdoptedChild {
   node_id: string;
   workdir: string;
   nodeDir: string;
-  launch_mode: "bare" | "tmux";
+  launch_mode?: "bare" | "tmux";
+  binding_mode?: "registration_only";
+  configPath?: string;
   codex_v2?: { version: 1; layout: "native" | "external-appserver"; socket: string; marker: string; config_hash: string; start_inputs?: CodexStartInputs };
   /** OpenCode V2 co-presence: registered for source reads (fork); daemon start/stop not yet supported. */
   opencode_v2?: { version: 1; config_hash: string };
@@ -21,7 +24,8 @@ export function readWorkdirRegistry(root: string): Record<string, unknown> {
   const path = join(root, ".anet", "child-workdirs.json");
   if (!existsSync(path)) return Object.create(null);
   const st = lstatSync(path);
-  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o022) || st.uid !== process.getuid?.()) throw Error("adopt_registry_unsafe");
+  if (process.platform === "win32" || process.platform === "darwin") proveRegistrationPath(path, false);
+  else if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o022) || st.uid !== process.getuid?.()) throw Error("adopt_registry_unsafe");
   const value = JSON.parse(readFileSync(path, "utf8"));
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("adopt_registry_invalid");
   return Object.assign(Object.create(null), value);
@@ -30,14 +34,17 @@ export function adoptedChild(root: string, alias: string): AdoptedChild | null {
   const entry = readWorkdirRegistry(root)[alias] as Partial<AdoptedChild> | undefined;
   if (!entry || typeof entry !== "object" || entry.adopted !== true) return null;
   if (typeof entry.node_id !== "string" || typeof entry.workdir !== "string" || typeof entry.nodeDir !== "string" ||
-      typeof entry.request_id !== "string" || !["bare", "tmux"].includes(entry.launch_mode || "")) throw Error("adopt_registry_entry_invalid");
+      typeof entry.request_id !== "string" || (entry.binding_mode === "registration_only"
+        ? typeof entry.configPath !== "string" || entry.launch_mode !== undefined
+        : !["bare", "tmux"].includes(entry.launch_mode || ""))) throw Error("adopt_registry_entry_invalid");
   return entry as AdoptedChild;
 }
 export function writeAdoptedChild(root: string, alias: string, entry: AdoptedChild): void {
   const path = join(root, ".anet");
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const st = lstatSync(path);
-  if (!st.isDirectory() || st.isSymbolicLink() || (st.mode & 0o022) || st.uid !== process.getuid?.()) throw Error("adopt_registry_unsafe");
+  if (entry.binding_mode === "registration_only") proveRegistrationPath(path, true);
+  else if (!st.isDirectory() || st.isSymbolicLink() || (st.mode & 0o022) || st.uid !== process.getuid?.()) throw Error("adopt_registry_unsafe");
   const entries = readWorkdirRegistry(root);
   const prior = entries[alias] as any;
   if (prior !== undefined && (prior?.adopted !== true || prior.request_id !== entry.request_id)) throw Error("adopt_registry_conflict");

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { minimalEnv } from "./create-node-daemon.js";
 import { loadNodeSecrets, parseSecretsEnv } from "../node-secrets.js";
 import { CommHubError } from "../reply-reliability.js";
-import { proveSameHubByToken, verifyAdoptionLocalIdentity, verifyAdoptionProcess, withProvenHub, type AdoptionIdentityOptions, type AdoptionLocalIdentity } from "./adopt-local-identity.js";
+import { proveSameHubByToken, verifyAdoptionLocalIdentity, verifyAdoptionProcess, verifyRegistrationIdentity, withProvenHub, type AdoptionIdentityOptions, type AdoptionLocalIdentity } from "./adopt-local-identity.js";
 import { readAdoptionPid, readAdoptionProc, type AdoptionProc } from "./adopt-proc.js";
 import { adoptedChild, forgetAdoptedChild, readWorkdirRegistry, writeAdoptedChild } from "./adopt-registry.js";
 import { readCodexScope } from "./adopt-codex-scope.js";
@@ -78,9 +78,22 @@ async function adopt(requestId: string, deps: AdoptDaemonDeps): Promise<void> {
   let registered = false;
   let alias = "";
   let staleStopped: {path:string; ino:number; mtimeMs:number} | undefined;
+  const registration = process.platform === "win32" || process.platform === "darwin";
   try {
-    if (process.platform !== "linux") throw Error("adopt_platform_unsupported");
+    if (process.platform !== "linux" && !registration) throw Error("adopt_platform_unsupported");
     if (req.request_id !== requestId) throw Error("adopt_request_mismatch");
+    if (registration) {
+      // Old MCP schemas strip the ACK field. Require explicit pull negotiation;
+      // receiving an ordinary lifecycle/default mode does not prove support.
+      if (req.registration_only_supported !== true) throw Error("adopt_registration_protocol_required");
+      const identity = verifyRegistrationIdentity(req, { ...deps, home: deps.home || process.env.USERPROFILE || "" });
+      await proveSameHubByToken(identity, req, deps.hubUrl, deps.fetchImpl);
+      const checked = verifyRegistrationIdentity(req, { ...deps, home: deps.home || process.env.USERPROFILE || "" }, identity.configPath);
+      if (!isDeepStrictEqual(identity, checked)) throw Error("adopt_identity_changed");
+      alias = identity.alias;
+      writeAdoptedChild(deps.workDir, alias, { adopted: true, request_id: requestId, node_id: identity.nodeId,
+        workdir: identity.workdir, nodeDir: identity.nodeDir, configPath: identity.configPath, binding_mode: "registration_only" });
+    } else {
     let provenHub: string | undefined;
     try {
       verifyAdoptionLocalIdentity(req, { ...deps, allowCodexV2: true, allowOpenCodeV2: true });
@@ -139,6 +152,7 @@ async function adopt(requestId: string, deps: AdoptDaemonDeps): Promise<void> {
     writeAdoptedChild(deps.workDir, alias, { adopted: true, request_id: requestId, ...hubField,
       node_id: identity.nodeId, nodeDir: identity.nodeDir, workdir: identity.workdir, launch_mode: mode });
     }
+    }
     registered = true;
   } catch (e: any) {
     // Do not expose filesystem paths or secrets from parser/OS error messages.
@@ -153,7 +167,8 @@ async function adopt(requestId: string, deps: AdoptDaemonDeps): Promise<void> {
     // Unknown transport outcome keeps the local evidence. It grants no authority:
     // lifecycle commands still require a current Hub binding before any action.
     try {
-      const ack = await deps.callCommHub("ack_adopt_request", { request_id: requestId, status: "adopted" });
+      const ack = await deps.callCommHub("ack_adopt_request", { request_id: requestId, status: "adopted",
+        ...(registration ? { binding_mode: "registration_only" } : {}) });
       if (!ack?.ok) {
         forgetAdoptedChild(deps.workDir, alias, requestId);
         throw new Error("adopt_ack_rejected");

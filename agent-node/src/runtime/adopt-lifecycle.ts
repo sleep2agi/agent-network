@@ -38,6 +38,7 @@ async function handle(req: AdoptLifecycleRequest, deps: AdoptDaemonDeps): Promis
   try {
     if (!entry || !bound || entry.node_id !== req.child_node_id) throw Error("adopt_active_binding_required");
     if (req.action === "delete") throw Error("adopted_node_delete_unsupported");
+    if (entry.binding_mode === "registration_only") throw Error("adopt_registration_only");
     const bindingRequestId = live.children.find((c: any) => c.managed === "adopted" && c.child_node_id === req.child_node_id && c.alias === req.child_alias)?.binding_request_id;
     result = await operate(req, entry, deps, bindingRequestId);
   } catch (e: any) {

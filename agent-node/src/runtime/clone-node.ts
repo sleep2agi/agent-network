@@ -34,6 +34,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { adoptedChild } from "./adopt-registry.js";
+import { verifyRegistrationIdentity } from "./adopt-local-identity.js";
 import { childDirNameForCreate, resolveChildDirName } from "./child-dir-name.js";
 import { childWorkDirFor, prepareChildWorkdir, recordChildWorkdir, WorkdirError } from "./child-workdir.js";
 import { atomicWriteJson } from "./config-apply.js";
@@ -679,7 +680,7 @@ export function copyClonedNodeSecrets(input: {
 
 export async function handleCloneNodeDoorbell(
   event: { request_id: string },
-  deps: CreateNodeDeps,
+  deps: CreateNodeDeps & { adoptRoots?: readonly string[] },
 ): Promise<void> {
   const { request_id } = event;
   const req = await deps.callCommHub("get_create_request", { request_id, expect_clone: true }) as ClonePull;
@@ -697,17 +698,47 @@ export async function handleCloneNodeDoorbell(
   const policy = req.clone.workdir_policy === "share_source" ? "share_source" : "new_empty";
   const copySession = req.clone.copy_session !== false;
   const copySecrets = req.clone.copy_secrets === true;
-  const sourceWorkdir = sourceWorkdirFor(deps.workDir, alias);
-  const nodesRoot = join(sourceWorkdir, ".anet", "nodes");
-  const sourceDirName = resolveChildDirName(nodesRoot, alias);
-  const sourceNodeDir = sourceDirName ? join(nodesRoot, sourceDirName) : "";
-  const sourceCfgPath = sourceNodeDir ? join(sourceNodeDir, "config.json") : "";
+  let sourceWorkdir: string;
+  let sourceNodeDir: string;
   let source: Record<string, unknown> = {};
+  // Opt in at the CLI wiring point, which must supply the current roots, not a
+  // copy persisted at adoption. Existing Linux lifecycle clones are unchanged.
+  const verifyRegistration = deps.adoptRoots !== undefined && (process.platform === "win32" || process.platform === "darwin");
+  let adoptedSource = false;
   try {
-    source = JSON.parse(readFileSync(sourceCfgPath, "utf-8"));
+    const live = verifyRegistration ? await deps.callCommHub("list_my_children", {}) : null;
+    if (verifyRegistration && (!live?.ok || !Array.isArray(live.children))) throw Error("adopt_binding_unavailable");
+    const adopted = verifyRegistration ? live.children.filter((c: any) => c?.managed === "adopted" &&
+      (c.alias === alias || c.child_node_id === req.clone!.source_node_id)) : [];
+    if (verifyRegistration && !adopted.length && adoptedChild(deps.workDir, alias)) throw Error("adopt_active_binding_required");
+    if (adopted.length) {
+      adoptedSource = true;
+      const entry = adoptedChild(deps.workDir, alias);
+      const networkId = deps.providerScope?.networkId;
+      if (adopted.length !== 1 || !networkId || req.network_id !== networkId || !entry?.configPath ||
+          entry.binding_mode !== "registration_only" || !req.clone.source_node_id ||
+          req.clone.source_node_id !== entry.node_id || adopted[0].alias !== alias ||
+          adopted[0].child_node_id !== entry.node_id || adopted[0].binding_request_id !== entry.request_id)
+        throw Error("adopt_active_binding_required");
+      const identity = verifyRegistrationIdentity({ node_id: entry.node_id, alias, network_id: networkId, workdir: entry.workdir }, {
+        home: resolveChildHome(process.env, process.platform), hubUrl: deps.hubUrl, networkId,
+        adoptRoots: deps.adoptRoots ?? [], uid: process.getuid?.() ?? -1, daemonEnv: process.env,
+      }, entry.configPath);
+      if (identity.nodeDir !== entry.nodeDir) throw Error("adopt_identity_changed");
+      sourceWorkdir = identity.workdir;
+      sourceNodeDir = identity.nodeDir;
+      source = identity.config;
+    } else {
+      sourceWorkdir = verifyRegistration ? childWorkDirFor(deps.workDir, alias) : sourceWorkdirFor(deps.workDir, alias);
+      const nodesRoot = join(sourceWorkdir, ".anet", "nodes");
+      const sourceDirName = resolveChildDirName(nodesRoot, alias);
+      sourceNodeDir = sourceDirName ? join(nodesRoot, sourceDirName) : "";
+      source = JSON.parse(readFileSync(sourceNodeDir ? join(sourceNodeDir, "config.json") : "", "utf-8"));
+    }
   } catch (e: any) {
-    const msg = `source_config_missing:${alias}`;
-    deps.warn(`[clone-node] ${msg} (${e?.message || e})`);
+    const msg = adoptedSource || verifyRegistration && /^adopt_/.test(e?.message ?? "")
+      ? "adopt_clone_source_unverified" : `source_config_missing:${alias}`;
+    deps.warn(`[clone-node] ${msg}`);
     await deps.callCommHub("ack_create_request", {
       request_id, status: "failed", error: msg,
     }).catch(() => {});

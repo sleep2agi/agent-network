@@ -1,7 +1,8 @@
 // Board #626: read-only local evidence. No signaling, spawn or config writes.
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { assertWorkdirAllowed } from "./child-workdir.js";
+import { normalizeRegistrationPath, proveRegistrationPath, registrationPathInRoots } from "./adopt-registration-path.js";
 import { LAUNCHED_BY_CLI_VERSION_ENV, readLaunchedByCliVersion } from "../launched-by-cli-version.js";
 
 export interface AdoptionIdentityRequest {
@@ -105,6 +106,49 @@ export function verifyAdoptionLocalIdentity(req: AdoptionIdentityRequest, opts: 
         (config.opencodeMode === "copresence" && !(opts.allowOpenCodeV2 && openCodeV2)) ||
         (config.codexCopresence && !(opts.allowCodexV2 && config.runtime === "codex-app-server"))) refuse("copresence_adopt_v2");
     matches.push({ workdir, nodeDir, configPath, nodeId: req.node_id, alias: req.alias, config });
+  }
+  if (matches.length !== 1) refuse(matches.length ? "adopt_identity_ambiguous" : "adopt_identity_not_found");
+  return matches[0];
+}
+
+/** Non-Linux proof does not inspect a running process. Exact configPath is
+ * required on replay; a replacement profile is never discovered by alias. */
+export function verifyRegistrationIdentity(req: AdoptionIdentityRequest,
+  opts: AdoptionIdentityOptions, expectedConfigPath?: string): AdoptionLocalIdentity {
+  const platform = process.platform;
+  if (platform !== "win32" && platform !== "darwin") refuse("adopt_platform_unsupported");
+  if (opts.daemonEnv.ANET_NODE_MARKER !== undefined) refuse("daemon_has_node_marker");
+  if (!opts.adoptRoots.length) refuse("adopt_roots_not_configured");
+  if (!req.alias || /[\x00-\x1f\x7f/\\]/.test(req.alias) || req.alias === "." || req.alias === ".." || req.alias.startsWith("-")) refuse("adopt_alias_invalid");
+  if (!req.node_id || !req.network_id || req.network_id !== opts.networkId) refuse("adopt_network_mismatch");
+  if (!normalizeRegistrationPath(req.workdir, platform)) refuse("adopt_workdir_not_absolute");
+  if (!registrationPathInRoots(req.workdir, opts.adoptRoots, platform)) refuse("adopt_workdir_outside_roots");
+  const workdir = proveRegistrationPath(req.workdir, true);
+  const roots = opts.adoptRoots.filter(root => registrationPathInRoots(req.workdir, [root], platform)).map(root => proveRegistrationPath(root, true));
+  if (!registrationPathInRoots(workdir, roots, platform)) refuse("adopt_workdir_outside_roots");
+  assertWorkdirAllowed(workdir, { home: opts.home, platform });
+  const nodes = proveRegistrationPath(join(workdir, ".anet", "nodes"), true);
+  const matches: AdoptionLocalIdentity[] = [];
+  const paths = expectedConfigPath ? [expectedConfigPath] : readdirSync(nodes).map(entry => join(nodes, entry, "config.json"));
+  for (const path of paths) {
+    if (basename(path) !== "config.json" || dirname(dirname(path)) !== nodes) refuse("adopt_identity_changed");
+    let checked: string;
+    let config: Record<string, unknown>;
+    try {
+      checked = proveRegistrationPath(path, false);
+      config = JSON.parse(readFileSync(checked, "utf8"));
+    } catch (error: any) {
+      if (!expectedConfigPath && error?.code === "ENOENT") continue;
+      throw error;
+    }
+    if (expectedConfigPath && checked !== expectedConfigPath) refuse("adopt_identity_changed");
+    if (config?.node_id !== req.node_id) continue;
+    const names = [config.alias, config.node_name].filter(v => v !== undefined);
+    if (!names.length || names.some(v => v !== req.alias)) refuse("adopt_alias_mismatch");
+    if (config.role === "host_supervisor") refuse("cannot_adopt_daemon");
+    if (config.network_id !== req.network_id) refuse("adopt_config_network_mismatch");
+    if (!acceptedHubs(opts).has(canonicalHub(config.hub))) refuse("adopt_hub_mismatch");
+    matches.push({ workdir, nodeDir: dirname(checked), configPath: checked, nodeId: req.node_id, alias: req.alias, config });
   }
   if (matches.length !== 1) refuse(matches.length ? "adopt_identity_ambiguous" : "adopt_identity_not_found");
   return matches[0];

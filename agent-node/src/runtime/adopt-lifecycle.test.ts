@@ -28,6 +28,20 @@ test("inferred tmux launch_mode without live evidence cannot start", async () =>
   await handleAdoptedLifecycle({ request_id: "start_fixture", child_node_id: "n_fixture", child_alias: "fixture", action: "start" }, f.deps);
   expect(f.calls.at(-1).args.error).toBe("adopt_start_evidence_missing");
 });
+test("registration-only entries never reach process control", async () => {
+  const f = fixture();
+  const { launch_mode, ...entry } = adoptedChild(f.deps.workDir, "fixture")!;
+  expect(launch_mode).toBe("tmux");
+  writeFileSync(join(f.deps.workDir, ".anet", "child-workdirs.json"), JSON.stringify({ fixture: {
+    ...entry, binding_mode: "registration_only", configPath: join(entry.nodeDir, "config.json"),
+  } }));
+  for (const action of ["start", "stop"] as const) {
+    expect(await handleAdoptedLifecycle({ request_id: `${action}_fixture`, child_node_id: "n_fixture", child_alias: "fixture", action }, f.deps)).toBe(true);
+    expect(f.calls.at(-1)).toEqual({ name: `ack_${action}_request`, args: {
+      request_id: `${action}_fixture`, status: `${action}_failed`, error: "adopt_registration_only",
+    } });
+  }
+});
 test("default tmux socket is refused before any command", () => {
   expect(() => privateSocket(`/tmp/tmux-${process.getuid!()}/default`, process.getuid!())).toThrow("adopt_explicit_private_socket_required");
 });
