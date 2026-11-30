@@ -3,7 +3,7 @@
 > **历史归档说明（已停止维护）**：本页记录的是 2026-08-14 之前的「bundle 整体版本」快照（`v0.10.15` / `v0.11.0` 等），**不代表当前发布版本**。
 > 当前 Agent Network 已改为各 npm 包按需独立发版，请以以下实时入口为准：
 > - **npm 发布通道**：`npm view @sleep2agi/agent-network dist-tags` 查看当前 `latest` / `preview`（`@sleep2agi/agent-node`、`@sleep2agi/commhub-server` 同理）
-> - **CLI 与 agent-node 精确配对**：运行 `anet pair` 获取当前 CLI 要求的精确配对命令
+> - **CLI 与 agent-node 精确配对**：CLI `>= 2.3.0-preview.227`（如 `preview` 通道）运行 `anet pair` 获取精确配对命令；旧版或默认 `latest` 通道请用 `anet -v` 查看已装组件版本，或用 `npm view @sleep2agi/agent-network dist-tags` / `npm view @sleep2agi/agent-node dist-tags` 核对同通道版本
 > - **变更与升级指南**：见 [更新日志（`/changelog`）](../../docs-site/docs/changelog.md) 与 [升级指南 · 发布通道与版本号](../../docs-site/docs/guide/upgrade.md#channels)
 > - **桌面端安装包**：见 [agent-network-app Releases](https://github.com/sleep2agi/agent-network-app/releases)
 

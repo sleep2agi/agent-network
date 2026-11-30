@@ -19,7 +19,7 @@ Reading version numbers:
 
 - The top line of `anet -v` is the `@sleep2agi/agent-network` version (like `anet v2.3.0-preview.N`); the Components below list `agent-node`, `commhub-server` and the dashboard. Packages ship independently, so a hotfix can bump just one of them.
 - Tags such as `v0.10.x` in the main repo's [GitHub releases](https://github.com/sleep2agi/agent-network/releases) are pre-2026-06 "bundle releases"; the last one is `v2.2.15` from 2026-06-17 and does not reflect current versions. See the [Changelog](/en/changelog) for changes; desktop installers are at [agent-network-app releases](https://github.com/sleep2agi/agent-network-app/releases).
-- To inspect the exact CLI ↔ `agent-node` pairing command, run `anet pair`; current per-package channel versions come from `npm view @sleep2agi/agent-network dist-tags` (same for `agent-node` and `commhub-server`) and the [Changelog](/en/changelog) (the legacy bundle version matrix is archived and no longer maintained).
+- On CLI `>= 2.3.0-preview.227` (for example, the `preview` channel), run `anet pair` to inspect the exact CLI ↔ `agent-node` pairing command; on older CLI builds or the default `latest` channel (which does not include `anet pair`), check installed component versions with `anet -v`, or compare same-channel versions via `npm view @sleep2agi/agent-network dist-tags`, `npm view @sleep2agi/agent-node dist-tags`, and the [Changelog](/en/changelog) (the legacy bundle version matrix is archived and no longer maintained).
 
 ### CLI and agent-node must be installed together
 
