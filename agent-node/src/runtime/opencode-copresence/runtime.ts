@@ -332,6 +332,8 @@ export interface OpenOpenCodeCopresenceOptions {
   /** When true (exit-75 restart), skip OpenCode V2 native providers whose declared
    * credentials are missing instead of aborting startup. */
   allowMissingProviderCredentials?: boolean;
+  /** Optional per-key allowlist of revoked provider credential env names that may be skipped on cold start. */
+  allowedMissingProviderCredentialKeys?: ReadonlySet<string>;
   /** Invoked when one or more OpenCode V2 native providers were skipped on restart due to missing keys. */
   onSkippedNativeProviders?: (skipped: readonly import("../opencode-v2-native-provider").SkippedOpenCodeV2Provider[]) => void;
 }
@@ -1473,6 +1475,7 @@ export async function openOpenCodeCopresenceRuntime(
         parentEnv: process.env,
         configEnvKeys: opts.providerEnvKeys ?? [],
         allowMissingCredentials: opts.allowMissingProviderCredentials === true,
+        allowedMissingCredentialKeys: opts.allowedMissingProviderCredentialKeys,
       });
       if (wired.skippedProviders.length > 0) {
         const desc = wired.skippedProviders

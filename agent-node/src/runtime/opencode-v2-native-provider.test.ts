@@ -202,4 +202,41 @@ describe("OpenCode V2 native provider passthrough", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("allowedMissingCredentialKeys skips only explicitly revoked keys on cold start and still fails closed on never-granted keys", () => {
+    const dir = join(tmpdir(), `oc-v2-provider-${process.pid}-allowset`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { mode: 0o700 });
+    try {
+      writeConfig(dir, {
+        providers: {
+          revoked: { env: ["REVOKED_KEY"], models: { "rev-m": { name: "Rev" } } },
+          healthy: { env: ["HEALTHY_KEY"], models: { "ok-m": { name: "Ok" } } },
+        },
+      });
+      const childEnv: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: "{}" };
+      const res = wireOpenCodeV2NativeProviders(childEnv, {
+        workDir: dir,
+        parentEnv: { HEALTHY_KEY: SECRET },
+        configEnvKeys: ["REVOKED_KEY", "HEALTHY_KEY"],
+        allowMissingCredentials: false,
+        allowedMissingCredentialKeys: new Set(["REVOKED_KEY"]),
+      });
+      expect(res.wiredProviders).toEqual(["healthy"]);
+      expect(res.skippedProviders.map((s) => s.providerId)).toEqual(["revoked"]);
+      expect(childEnv.HEALTHY_KEY).toBe(SECRET);
+      expect(childEnv.REVOKED_KEY).toBeUndefined();
+
+      // Unlisted missing key still fails closed on cold start.
+      expect(() => wireOpenCodeV2NativeProviders({ OPENCODE_CONFIG_CONTENT: "{}" }, {
+        workDir: dir,
+        parentEnv: {},
+        configEnvKeys: ["REVOKED_KEY", "HEALTHY_KEY"],
+        allowMissingCredentials: false,
+        allowedMissingCredentialKeys: new Set(["REVOKED_KEY"]),
+      })).toThrow(/HEALTHY_KEY.*not set/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

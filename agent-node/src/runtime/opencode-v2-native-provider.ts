@@ -103,6 +103,12 @@ export interface WireOpenCodeV2NativeProvidersOptions {
    * env names) ALWAYS remain fail-closed.
    */
   allowMissingCredentials?: boolean;
+  /**
+   * Optional per-key allowlist of revoked/expired credential env names that may be
+   * skipped even on a cold boot (e.g. cold `stop && start` after revoking a provider key),
+   * while any never-granted missing key still fails closed (`exit 1`).
+   */
+  allowedMissingCredentialKeys?: ReadonlySet<string>;
 }
 
 export interface SkippedOpenCodeV2Provider {
@@ -210,7 +216,7 @@ export function wireOpenCodeV2NativeProviders(
       }
       const value = opts.parentEnv[name];
       if (typeof value !== "string" || value.length === 0) {
-        if (!opts.allowMissingCredentials) {
+        if (!opts.allowMissingCredentials && !opts.allowedMissingCredentialKeys?.has(name)) {
           throw new Error(
             `OpenCode V2 provider ${providerId} references ${name}, but that variable is not set for this process.`,
           );

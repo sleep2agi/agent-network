@@ -5234,6 +5234,9 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       throw new Error("OpenCode copresence server exited while opening");
     }
     opencodeCopresenceSession = opened;
+    if (opencodeSkippedProviders.length > 0 && !activeTurnTask) {
+      void reportStatus("idle").catch(() => {});
+    }
     void sessionControlBridge?.register();
     if (OPENCODE_GENERATION === "v2") void pollOpencodeSessionModel();
     // #5123 —— 启动恢复：配置里存过档位就尽力应用一次（best-effort，绝不阻断启动；
