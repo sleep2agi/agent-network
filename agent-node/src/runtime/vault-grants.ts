@@ -75,7 +75,9 @@ export function listLocalVaultGrantState(
 const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [5_000, 15_000, 35_000];
 const PROCESS_BOOT_ID: string = randomUUID();
-const MAX_REVOKED_KEY_NAMES = 64;
+// No 64-key truncation: dropping tail names on authoritative replace would break OpenCode
+// restart degradation for keys beyond index 64. Only treat extreme counts as truncated/merge-only.
+const REVOKED_KEY_AUTHORITATIVE_CAP = 4096;
 export const REVOKED_VAULT_KEYS_FILE = 'revoked-vault-keys.json';
 const REVOKED_KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
@@ -89,7 +91,7 @@ export function readRevokedVaultKeyNames(nodeDir: string): string[] {
     const filtered: string[] = (parsed.keys as unknown[]).filter(
       (k): k is string => typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k),
     );
-    return [...new Set<string>(filtered)].sort().slice(0, MAX_REVOKED_KEY_NAMES);
+    return [...new Set<string>(filtered)].sort();
   } catch {
     return [];
   }
@@ -97,7 +99,7 @@ export function readRevokedVaultKeyNames(nodeDir: string): string[] {
 
 function writeRevokedVaultKeyNames(nodeDir: string, keys: ReadonlySet<string>): void {
   const path = join(nodeDir, REVOKED_VAULT_KEYS_FILE);
-  const sorted = [...keys].filter((k) => REVOKED_KEY_NAME_RE.test(k)).sort().slice(0, MAX_REVOKED_KEY_NAMES);
+  const sorted = [...keys].filter((k) => REVOKED_KEY_NAME_RE.test(k)).sort();
   try {
     if (sorted.length === 0) {
       if (existsSync(path)) unlinkSync(path);
@@ -109,18 +111,53 @@ function writeRevokedVaultKeyNames(nodeDir: string, keys: ReadonlySet<string>): 
   }
 }
 
+export interface ReconcileRevokedVaultKeyNamesOptions {
+  /** Env names deleted in the same sync response — ALWAYS retained locally even if Hub omitted them. */
+  preserveKeys?: Iterable<string>;
+  /** Env names actively applied in the same sync response — cleared from local revoked cache. */
+  removeKeys?: Iterable<string>;
+  /** When true (or when Hub's list hits the safety cap), merge instead of authoritatively replacing local cache. */
+  truncated?: boolean;
+}
+
 /**
- * Authoritatively reconcile local `revoked-vault-keys.json` against the Hub's
- * `revoked_env_names` snapshot (online truth). Passing `[]` clears the local cache
- * (e.g. after all previously revoked keys were re-granted). Offline/timeout syncs
- * MUST NOT call this so the local cache remains available as an offline fallback.
+ * Reconcile local `revoked-vault-keys.json` against the Hub's `revoked_env_names` snapshot:
+ * - Normal non-truncated response: authoritative replace with `hubRevokedNames`, ALWAYS retaining
+ *   any `preserveKeys` deleted in the same sync response (defense-in-depth against incomplete Hub lists),
+ *   and clearing any `removeKeys` actively applied in the same response.
+ * - Truncated response (`truncated === true` or hitting safety cap): merge with existing disk entries
+ *   instead of dropping tail names.
+ * - Passing `[]` (with no `preserveKeys` and not truncated) clears the local cache (e.g. after re-grant).
+ * - Offline/timeout syncs MUST NOT call this so the local cache remains available as an offline fallback.
  */
-export function reconcileRevokedVaultKeyNames(nodeDir: string, hubRevokedNames: readonly string[]): string[] {
-  const normalized = [
-    ...new Set(
-      hubRevokedNames.filter((k): k is string => typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k)),
-    ),
-  ].sort().slice(0, MAX_REVOKED_KEY_NAMES);
+export function reconcileRevokedVaultKeyNames(
+  nodeDir: string,
+  hubRevokedNames: readonly string[],
+  opts: ReconcileRevokedVaultKeyNamesOptions = {},
+): string[] {
+  const validHub = hubRevokedNames.filter(
+    (k): k is string => typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k),
+  );
+  const isTruncated = Boolean(opts.truncated) || validHub.length >= REVOKED_KEY_AUTHORITATIVE_CAP;
+  const merged = new Set<string>(isTruncated && nodeDir ? readRevokedVaultKeyNames(nodeDir) : []);
+  for (const k of validHub) merged.add(k);
+  const activeApplied = new Set<string>();
+  if (opts.removeKeys) {
+    for (const k of opts.removeKeys) {
+      if (typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k)) {
+        activeApplied.add(k);
+        merged.delete(k);
+      }
+    }
+  }
+  if (opts.preserveKeys) {
+    for (const k of opts.preserveKeys) {
+      if (typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k) && !activeApplied.has(k)) {
+        merged.add(k);
+      }
+    }
+  }
+  const normalized = [...merged].sort();
   if (nodeDir) {
     writeRevokedVaultKeyNames(nodeDir, new Set(normalized));
   }
@@ -367,6 +404,7 @@ type RunningReconcileState = {
   aborted: boolean;
   persisted: boolean;
   timedOutAfterPersist: boolean;
+  disableRetry: boolean;
   deps: ReconcileDeps;
   promise: Promise<void>;
 };
@@ -451,8 +489,10 @@ function reconcileVaultGrantsInternal(
   const existing = running.get(scopeKey);
   if (existing && !existing.aborted) {
     // Always refresh `existing.deps` to the newest live caller so a trailing coalesced
-    // pass or retry never inherits stale pre-start callbacks (Repro JB).
+    // pass or retry never inherits stale pre-start callbacks (Repro JB), and re-enable
+    // retry scheduling whenever a live (non-disableRetry) caller joins.
     existing.deps = deps;
+    if (!internalOpts.disableRetry) existing.disableRetry = false;
     existing.again = true;
     return existing.promise;
   }
@@ -461,6 +501,7 @@ function reconcileVaultGrantsInternal(
     aborted: false,
     persisted: false,
     timedOutAfterPersist: false,
+    disableRetry: Boolean(internalOpts.disableRetry),
     deps,
     promise: Promise.resolve(),
   };
@@ -527,11 +568,14 @@ function reconcileVaultGrantsInternal(
       const hubRevokedEnvNames: string[] | null = Array.isArray(syncRes.revoked_env_names)
         ? syncRes.revoked_env_names.filter((x: unknown): x is string => typeof x === 'string' && x.length > 0)
         : null;
+      const hubRevokedTruncated = syncRes.revoked_env_names_truncated === true;
 
       const queuedCallbacks = pendingFailedCallbacks.get(scopeKey) ?? [];
       if (rawUpserts.length === 0 && deletes.length === 0 && queuedCallbacks.length === 0) {
         if (hubRevokedEnvNames !== null) {
-          const normalized = reconcileRevokedVaultKeyNames(curDeps.nodeDir, hubRevokedEnvNames);
+          const normalized = reconcileRevokedVaultKeyNames(curDeps.nodeDir, hubRevokedEnvNames, {
+            truncated: hubRevokedTruncated,
+          });
           state.deps.onRevokedEnvNames?.(normalized);
         }
         clearRetrySchedule(scopeKey);
@@ -596,7 +640,7 @@ function reconcileVaultGrantsInternal(
               snapshot: { boot_id: bootId, applied: [], deleted: [], failed: persistFailed },
             }).catch(() => curDeps.warn('[vault-grants] failed-ack unconfirmed'));
           }
-          if (!internalOpts.disableRetry && !state.aborted) {
+          if (!state.disableRetry && !state.aborted) {
             scheduleRetryReconcile(scopeKey, state.deps);
           }
           return;
@@ -607,7 +651,18 @@ function reconcileVaultGrantsInternal(
       // a subsequent pre-start timeout MUST NOT abort remaining callbacks or drop ACK.
       state.persisted = true;
       if (hubRevokedEnvNames !== null) {
-        const normalized = reconcileRevokedVaultKeyNames(curDeps.nodeDir, hubRevokedEnvNames);
+        // Defense-in-depth (Layer 2): ALWAYS retain env names deleted in this same response
+        // even if Hub's `revoked_env_names` omitted them, and only clear keys actively applied.
+        const preserveKeys = new Set<string>([
+          ...deletes.map((d) => d.env_name),
+          ...summary.deleted.map((d) => d.env_name),
+        ]);
+        const removeKeys = new Set<string>(summary.applied.map((a) => a.env_name));
+        const normalized = reconcileRevokedVaultKeyNames(curDeps.nodeDir, hubRevokedEnvNames, {
+          preserveKeys,
+          removeKeys,
+          truncated: hubRevokedTruncated,
+        });
         state.deps.onRevokedEnvNames?.(normalized);
       }
       const allFailed = [...decryptFailed, ...summary.failed];
@@ -729,7 +784,7 @@ function reconcileVaultGrantsInternal(
         },
       }).catch(() => curDeps.warn('[vault-grants] ack unconfirmed'));
 
-      if (needsRetry && (!internalOpts.disableRetry || state.timedOutAfterPersist) && !state.aborted) {
+      if (needsRetry && !state.disableRetry && !state.aborted) {
         scheduleRetryReconcile(scopeKey, state.deps);
       } else if (!needsRetry) {
         clearRetrySchedule(scopeKey);
@@ -825,6 +880,7 @@ export async function preStartSyncVaultGrants(
           if (activeState) {
             if (activeState.persisted) {
               activeState.timedOutAfterPersist = true;
+              activeState.disableRetry = false;
               // Transition state.deps to unwrapped live deps (unless live SSE already replaced it)
               // so subsequent grants, ACKs, and scheduled retries NEVER reuse pre-start callbacks.
               if (activeState.deps === prestartDeps) {

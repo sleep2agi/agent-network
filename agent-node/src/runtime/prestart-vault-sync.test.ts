@@ -757,5 +757,159 @@ describe("pre-start vault-grants sync before resident serve (P1 ③)", () => {
     expect(readRevokedVaultKeyNames(d)).toEqual([]);
     expect(existsSync(join(d, REVOKED_VAULT_KEYS_FILE))).toBe(false);
     expect([...observedInMemory]).toEqual([]);
+
+    // 5. Node Layer 2 defense-in-depth: even if an older/incomplete Hub returns `revoked_env_names: []`
+    //    in the SAME response as `deletes: [{ env_name: "ZZ_REV_KEY" }]`, the deleted key MUST stay
+    //    in both `revoked-vault-keys.json` and `onRevokedEnvNames`.
+    const out5 = await preStartSyncVaultGrants({
+      callCommHub: async (name) => {
+        if (name === "pull_daemon_provider_snapshots") {
+          return {
+            ok: true,
+            sealed: false,
+            upserts: [],
+            deletes: [{ grant_id: "g_regrant", env_name: "ZZ_REV_KEY" }],
+            revoked_env_names: [],
+          };
+        }
+        return { ok: true };
+      },
+      nodeDir: d,
+      nodeId,
+      networkId: "net_rev",
+      warn: () => {},
+      onRevokedEnvNames: replaceObserved,
+    });
+    expect(out5).toBe("synced");
+    expect(readRevokedVaultKeyNames(d)).toEqual(["ZZ_REV_KEY"]);
+    expect([...observedInMemory]).toEqual(["ZZ_REV_KEY"]);
+
+    // 6. >64 revoked keys (70 keys) MUST NOT be truncated at 64, and `revoked_env_names_truncated: true`
+    //    MUST merge with existing disk cache instead of dropping tail names.
+    const bulk70 = Array.from({ length: 70 }, (_, i) => `ZZ_BULK_${String(i).padStart(2, "0")}`);
+    const out6 = await preStartSyncVaultGrants({
+      callCommHub: async () => ({
+        ok: true,
+        sealed: false,
+        upserts: [],
+        deletes: [],
+        revoked_env_names: bulk70,
+      }),
+      nodeDir: d,
+      nodeId,
+      networkId: "net_rev",
+      warn: () => {},
+      onRevokedEnvNames: replaceObserved,
+    });
+    expect(out6).toBe("synced");
+    expect(readRevokedVaultKeyNames(d).length).toBe(70);
+    expect(readRevokedVaultKeyNames(d)).toContain("ZZ_BULK_69");
+    expect(observedInMemory.has("ZZ_BULK_69")).toBe(true);
+
+    // Truncated Hub snapshot only carries first 2 keys -> MUST merge and keep ZZ_BULK_69!
+    await reconcileVaultGrants({
+      callCommHub: async () => ({
+        ok: true,
+        sealed: false,
+        upserts: [],
+        deletes: [],
+        revoked_env_names: ["ZZ_BULK_00", "ZZ_EXTRA_TRUNC"],
+        revoked_env_names_truncated: true,
+      }),
+      nodeDir: d,
+      nodeId,
+      networkId: "net_rev",
+      warn: () => {},
+      onRevokedEnvNames: replaceObserved,
+    });
+    const afterTrunc = readRevokedVaultKeyNames(d);
+    expect(afterTrunc.length).toBe(71);
+    expect(afterTrunc).toContain("ZZ_BULK_69");
+    expect(afterTrunc).toContain("ZZ_EXTRA_TRUNC");
   });
+
+  test("post-persist timeout + SSE coalesced again pass still schedules retry when pass 2 callback throws", async () => {
+    const nodeId = "node_pp_again_retry";
+    const d = mkdtempSync(join(tmpdir(), "p1-pp-again-"));
+    dirs.push(d);
+    writeFileSync(join(d, "config.json"), JSON.stringify({ node_id: nodeId, network_id: "net_pp" }), { mode: 0o600 });
+
+    const acks: any[] = [];
+    let pullCalls = 0;
+    let sseCbCalls = 0;
+    const hub = async (name: string, args: Record<string, unknown>) => {
+      if (name === "pull_daemon_provider_snapshots") {
+        pullCalls += 1;
+        if (pullCalls === 1) {
+          return {
+            ok: true,
+            sealed: false,
+            upserts: [{ grant_id: "g_p1", vault_key: "K1", env_name: "ZZ_P1", version: 1, value: "V1" }],
+            deletes: [],
+            revoked_env_names: [],
+          };
+        }
+        if (pullCalls === 2) {
+          return {
+            ok: true,
+            sealed: false,
+            upserts: [{ grant_id: "g_p2", vault_key: "K2", env_name: "ZZ_P2", version: 1, value: "V2" }],
+            deletes: [],
+            revoked_env_names: [],
+          };
+        }
+        return { ok: true, sealed: false, upserts: [], deletes: [], revoked_env_names: [] };
+      }
+      if (name === "ack_daemon_provider_snapshot") {
+        acks.push(args.snapshot);
+      }
+      return { ok: true };
+    };
+
+    let releasePrestartCb!: () => void;
+    const prestartCbGate = new Promise<void>((r) => { releasePrestartCb = r; });
+
+    const outcome = await preStartSyncVaultGrants({
+      callCommHub: hub,
+      nodeDir: d,
+      nodeId,
+      networkId: "net_pp",
+      warn: () => {},
+      timeoutMs: 200,
+      retryDelaysMs: [40, 80],
+      onSecretChanged: async () => {
+        await prestartCbGate;
+        return "hot_applied";
+      },
+      onSecretChangedAfterTimeout: async () => "hot_applied",
+    });
+    expect(outcome).toBe("timeout");
+
+    // While pass 1 is still finishing in background after post-persist timeout, live SSE joins -> `again = true`!
+    const ssePromise = reconcileVaultGrants({
+      callCommHub: hub,
+      nodeDir: d,
+      nodeId,
+      networkId: "net_pp",
+      warn: () => {},
+      retryDelaysMs: [40, 80],
+      onSecretChanged: async (info) => {
+        if (info.key === "ZZ_P2") {
+          sseCbCalls += 1;
+          if (sseCbCalls === 1) throw new Error("transient_pass2_failure");
+        }
+        return "hot_applied";
+      },
+    });
+    releasePrestartCb();
+    await ssePromise;
+
+    // Pass 2 failed on ZZ_P2; because state.disableRetry was cleared, a retry pass MUST run and ACK ZZ_P2!
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline && !acks.some((a) => Array.isArray(a.applied) && a.applied.some((x: any) => x.grant_id === "g_p2" && x.activation === "hot_applied"))) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(sseCbCalls).toBe(2);
+    expect(acks.some((a) => Array.isArray(a.applied) && a.applied.some((x: any) => x.grant_id === "g_p2" && x.activation === "hot_applied"))).toBe(true);
+  }, 15_000);
 });

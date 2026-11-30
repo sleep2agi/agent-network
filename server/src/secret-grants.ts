@@ -1564,6 +1564,16 @@ export function syncSecretGrantsForNode(
     });
   }
 
+  // Build the complete list of env names previously granted/delivered to this node that are no
+  // longer effective:
+  //   1. Revoked/expired grants targeting this node or its current parent daemon.
+  //   2. Any grant ever delivered to this node (`secret_grant_node_states`), so unadopt from a
+  //      daemon (even while the daemon grant remains `active`, or if revoked after unadopt),
+  //      daemon reassignment, or superseded grants remain covered across subsequent restarts.
+  //   3. Any env name emitted in `deletes` during this sync (e.g. external server or missing vault key).
+  // Do not truncate at 64: dropping tail names on authoritative node replace would break OpenCode
+  // restart degradation. Only guard extreme payloads and signal `revoked_env_names_truncated`.
+  const MAX_HUB_REVOKED_ENV_NAMES = 4096;
   const revokedRows = parentDaemonId
     ? db.all<{ target_env_name: string }>(
         `SELECT DISTINCT target_env_name FROM secret_grants
@@ -1579,11 +1589,23 @@ export function syncSecretGrantsForNode(
             AND target_type = 'node' AND target_id = ?2`,
         networkId, nodeId,
       );
-  const revokedEnvNames = [...new Set(
-    revokedRows
-      .map((r) => r.target_env_name)
-      .filter((name) => typeof name === "string" && name.length > 0 && !effectiveByEnv.has(name)),
-  )].sort().slice(0, 64);
+  const deliveredHistoryRows = db.all<{ target_env_name: string }>(
+    `SELECT DISTINCT g.target_env_name
+       FROM secret_grant_node_states st
+       JOIN secret_grants g ON g.grant_id = st.grant_id
+      WHERE st.network_id = ?1 AND st.node_id = ?2`,
+    networkId, nodeId,
+  );
+  const deletedEnvNames = new Set(deletes.map((d) => d.env_name));
+  const allRevokedEnvNames = [...new Set([
+    ...revokedRows.map((r) => r.target_env_name),
+    ...deliveredHistoryRows.map((r) => r.target_env_name),
+    ...deletedEnvNames,
+  ].filter((name) => typeof name === "string" && name.length > 0 && (!effectiveByEnv.has(name) || deletedEnvNames.has(name))))].sort();
+  const revokedEnvNamesTruncated = allRevokedEnvNames.length > MAX_HUB_REVOKED_ENV_NAMES;
+  const revokedEnvNames = revokedEnvNamesTruncated
+    ? allRevokedEnvNames.slice(0, MAX_HUB_REVOKED_ENV_NAMES)
+    : allRevokedEnvNames;
 
   return {
     ok: true as const,
@@ -1596,6 +1618,7 @@ export function syncSecretGrantsForNode(
     // reconcile and clear stale local `revoked-vault-keys.json` cache after re-grant,
     // while `undefined` preserves legacy-Hub fallback behavior.
     revoked_env_names: revokedEnvNames,
+    ...(revokedEnvNamesTruncated ? { revoked_env_names_truncated: true } : {}),
   };
 }
 
