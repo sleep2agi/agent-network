@@ -47,6 +47,18 @@ jobs:
         working-directory: agent-network
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: agent-node
+      - name: Fork C2 on a case-insensitive native macOS filesystem
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/clone-c2-native.log"
+          bun test agent-node/src/runtime/clone-node-darwin.test.ts 2>&1 | tee "$log"
+          grep -Fx '[C2 native] PASS adopted spelling' "$log"
+          grep -Fx '[C2 native] PASS identity negatives' "$log"
+          grep -Fx '[C2 native] PASS claude-agent-sdk archives' "$log"
+          grep -Fx '[C2 native] PASS grok-build-cli archives' "$log"
+          grep -Fx '[C2 native] PASS Codex ancestor identity' "$log"
+          grep -Fx '[C2 native] PASS archive collision' "$log"
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: server
       - name: Child workdir registry on the native file system

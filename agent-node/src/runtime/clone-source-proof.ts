@@ -12,6 +12,20 @@ export function sameClonePath(a: string, b: string): boolean {
   return process.platform === "win32" ? normalize(a).toLowerCase() === normalize(b).toLowerCase() : a === b;
 }
 
+/** APFS decides which spellings resolve to the same entry. Never fold or normalize names here. */
+export function sameCloneEntry(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (process.platform !== "darwin") return sameClonePath(a, b);
+  try {
+    const left = lstatSync(a, { bigint: true });
+    const right = lstatSync(b, { bigint: true });
+    return !left.isSymbolicLink() && !right.isSymbolicLink() &&
+      (left.mode & 0o170000n) === (right.mode & 0o170000n) && sameCloneFile(left, right);
+  } catch {
+    return false;
+  }
+}
+
 /** Do not silently canonicalize a recorded path after it has moved. */
 export function assertClonePath(path: string, directory: boolean): BigIntStats {
   if (!isAbsolute(path) || normalize(path) !== path || (process.platform === "win32" && !safeWindowsPath(path))) throw Error("source_path_unsafe");
@@ -22,7 +36,7 @@ export function assertClonePath(path: string, directory: boolean): BigIntStats {
     if (!st.isDirectory() || st.isSymbolicLink()) throw Error("source_path_unsafe");
     if (dirname(parent) === parent) break;
   }
-  if (!sameClonePath(realpathSync.native(path), path)) throw Error("source_path_unsafe");
+  if (!sameCloneEntry(realpathSync.native(path), path)) throw Error("source_path_unsafe");
   return leaf;
 }
 

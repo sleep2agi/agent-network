@@ -36,7 +36,7 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { childDirNameForCreate } from "./child-dir-name.js";
 import { assertWorkdirAllowed, assertWorkdirAscii, prepareChildWorkdir, recordChildWorkdir, WorkdirError } from "./child-workdir.js";
-import { assertClonePath, readCloneFile, readCloneInstructions, sameCloneFile, sameClonePath, streamCloneSnapshot } from "./clone-source-proof.js";
+import { assertClonePath, readCloneFile, readCloneInstructions, sameCloneEntry, sameCloneFile, streamCloneSnapshot } from "./clone-source-proof.js";
 import { isValidNodeName, nodeDirNameFor, NODE_FOLDER_RE } from "../shared/node-name.js";
 import { atomicWriteJson } from "./config-apply.js";
 import { writeCopresenceYoloToCodexHome } from "./codex-copresence-yolo.js";
@@ -289,7 +289,7 @@ export function verifyCloneSource(daemonWorkDir: string, alias: string, id: unkn
   if (typeof workdir !== "string") throw Error("source_config_missing");
   assertClonePath(workdir, true);
   const root = join(workdir, ".anet", "nodes");
-  if (adopted && (typeof entry.nodeDir !== "string" || !sameClonePath(dirname(entry.nodeDir), root))) throw Error("source_path_unsafe");
+  if (adopted && (typeof entry.nodeDir !== "string" || !sameCloneEntry(dirname(entry.nodeDir), root))) throw Error("source_path_unsafe");
   const derived = nodeDirNameFor(alias);
   // Match resolveChildDirName's order, without its unchecked config reads.
   const names = derived === alias ? [alias] : [alias, ...(NODE_FOLDER_RE.test(basename(workdir)) ? [basename(workdir)] : []), derived];
@@ -603,9 +603,14 @@ function sessionSourceExists(path: string, directory: boolean): boolean {
 }
 
 type CloneRollout = { file: string; parts: string[] };
+type RolloutAncestor = string | BigIntStats;
+
+function rolloutAncestor(dir: string): RolloutAncestor {
+  return process.platform === "darwin" ? lstatSync(dir, { bigint: true }) : dir;
+}
 
 function findCloneRollout(dir: string, suffix: string, followArchives: boolean, links: { seen: boolean },
-  parts: string[] = [], ancestors: string[] = [dir]): CloneRollout | undefined {
+  parts: string[] = [], ancestors: RolloutAncestor[] = [rolloutAncestor(dir)]): CloneRollout | undefined {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
     if (parts.length === 3) {
@@ -619,9 +624,12 @@ function findCloneRollout(dir: string, suffix: string, followArchives: boolean, 
       try { next = realpathSync.native(path); } catch { continue; }
       if (!lstatSync(next, { throwIfNoEntry: false })?.isDirectory()) continue;
     } else if (!entry.isDirectory()) continue;
-    if (ancestors.some(ancestor => sameClonePath(ancestor, next))) continue;
+    const identity = rolloutAncestor(next);
+    if (ancestors.some(ancestor => typeof identity === "string" ?
+      typeof ancestor === "string" && sameCloneEntry(ancestor, identity) :
+      typeof ancestor !== "string" && sameCloneFile(ancestor, identity))) continue;
     if (!sessionSourceExists(next, true)) throw new SessionCopyError("source_changed");
-    const hit = findCloneRollout(next, suffix, followArchives, links, [...parts, entry.name], [...ancestors, next]);
+    const hit = findCloneRollout(next, suffix, followArchives, links, [...parts, entry.name], [...ancestors, identity]);
     if (hit) return hit;
   }
 }
@@ -654,17 +662,42 @@ export function copySessionTranscript(input: SessionCopyInput): boolean {
   try { return copySessionTranscriptChecked(input); } catch { return false; }
 }
 
+/** Native vendors key their archive by physical cwd. An absent target still has only a lexical spelling. */
+function darwinSessionCwd(cwd: string): string {
+  const path = resolve(cwd);
+  if (!sessionSourceExists(path, true)) return path;
+  const canonical = realpathSync.native(path);
+  if (!sameCloneEntry(path, canonical)) throw new SessionCopyError("source_changed");
+  assertClonePath(canonical, true);
+  return canonical;
+}
+
+function firstSessionSource(canonical: string, registered: string, directory: boolean): string | undefined {
+  if (sessionSourceExists(canonical, directory)) return canonical;
+  if (canonical !== registered && sessionSourceExists(registered, directory)) return registered;
+}
+
+function rejectDarwinArchiveCollision(from: string, to: string): void {
+  // Two distinct workdirs must not report a private copy when their archive
+  // keys resolve to the same object (e.g. a lossy Claude cwd encoding).
+  if (process.platform === "darwin" && sameCloneEntry(from, to)) throw new SessionCopyError("destination_conflict");
+}
+
 /** False means no source session file; failed attempts throw. */
 function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<string, BigIntStats>): boolean {
-  const same = sameClonePath(resolve(input.sourceWorkdir), resolve(input.targetWorkdir));
+  const same = sameCloneEntry(resolve(input.sourceWorkdir), resolve(input.targetWorkdir));
+  const darwin = process.platform === "darwin";
   const copies = input.copies ?? new Map();
   const home = realpathSync.native(input.home);
   if (input.runtime === "claude-agent-sdk" || input.runtime === "claude-code-cli") {
     const root = vendorSessionRoot(join(home, ".claude", "projects"));
     if (!root) return false;
-    const from = join(root, encodeCwd(input.sourceWorkdir), `${input.sessionId}.jsonl`);
-    const to = join(root, encodeCwd(input.targetWorkdir), `${input.sessionId}.jsonl`);
-    if (!sessionSourceExists(from, false)) return false;
+    const archive = (cwd: string) => join(root, encodeCwd(cwd), `${input.sessionId}.jsonl`);
+    const from = firstSessionSource(archive(darwin ? darwinSessionCwd(input.sourceWorkdir) : input.sourceWorkdir), archive(input.sourceWorkdir), false);
+    if (!from) return false;
+    if (same && darwin) return true;
+    const to = archive(darwin ? darwinSessionCwd(input.targetWorkdir) : input.targetWorkdir);
+    rejectDarwinArchiveCollision(from, to);
     return same || copyFilePrivate(from, to, copies, created);
   }
   if (input.runtime === "codex-sdk" || input.runtime === "codex-app-server") {
@@ -683,16 +716,21 @@ function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<str
       if (!match) continue;
       const destHome = join(input.targetNodeDir, "codex-home");
       if (!sessionSourceExists(match.file, false)) throw new SessionCopyError("source_changed");
-      return copyFilePrivate(match.file, join(destHome, "sessions", ...match.parts), copies, created);
+      const to = join(destHome, "sessions", ...match.parts);
+      rejectDarwinArchiveCollision(match.file, to);
+      return copyFilePrivate(match.file, to, copies, created);
     }
     return false;
   }
   if (input.runtime === "grok-build-acp" || input.runtime === "grok-build-cli") {
     const root = vendorSessionRoot(join(home, ".grok", "sessions"));
     if (!root) return false;
-    const from = join(root, encodeURIComponent(resolve(input.sourceWorkdir)), input.sessionId);
-    const to = join(root, encodeURIComponent(resolve(input.targetWorkdir)), input.sessionId);
-    if (!sessionSourceExists(from, true)) return false;
+    const archive = (cwd: string) => join(root, encodeURIComponent(cwd), input.sessionId);
+    const from = firstSessionSource(archive(darwin ? darwinSessionCwd(input.sourceWorkdir) : resolve(input.sourceWorkdir)), archive(resolve(input.sourceWorkdir)), true);
+    if (!from) return false;
+    if (same && darwin) return true;
+    const to = archive(darwin ? darwinSessionCwd(input.targetWorkdir) : resolve(input.targetWorkdir));
+    rejectDarwinArchiveCollision(from, to);
     return same || copyDirNoSymlink(from, to, copies, input.warn ?? (() => {}), created) > 0;
   }
   return false;
