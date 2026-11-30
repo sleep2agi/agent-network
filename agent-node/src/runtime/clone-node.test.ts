@@ -20,7 +20,6 @@ import {
   buildClonedConfig,
   claudeTranscriptPath,
   cloneHubUrl,
-  copyClonedNodeSecrets,
   copyCloneSkills,
   copySessionTranscript,
   encodeCwd,
@@ -29,7 +28,7 @@ import {
   planCloneWorkdir,
   planSessionCopy,
   seedCloneInstructions,
-  sourceWorkdirFor,
+  verifyCloneSource,
 } from "./clone-node.js";
 import { skillRootsForRuntime } from "./node-skills.js";
 import { readScopedNodeEnv } from "../shared/scoped-secret-env.js";
@@ -94,20 +93,103 @@ test("seedCloneInstructions copies only AGENTS.md / CLAUDE.md, never symlinks or
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("sourceWorkdirFor finds an adopted child's workdir (object registry entry)", () => {
+test("adopted clone uses exactly the recorded config, requires request ID and refuses missing bindings", () => {
   const root = mkdtempSync(join(tmpdir(), "clone-adopted-"));
   try {
     const daemon = join(root, "daemon");
+    const workdir = join(root, "project");
+    const nodeDir = join(workdir, ".anet", "nodes", "recorded-dir");
+    mkdirSync(nodeDir, { recursive: true });
+    const configPath = join(nodeDir, "config.json");
+    writeFileSync(configPath, JSON.stringify({ node_id: "n_1" }));
     mkdirSync(join(daemon, ".anet"), { recursive: true, mode: 0o700 });
     writeFileSync(join(daemon, ".anet", "child-workdirs.json"), JSON.stringify({
-      "adopted-one": { adopted: true, node_id: "n_1", workdir: "/srv/ws/client-oe", nodeDir: "/srv/ws/client-oe/.anet/nodes/adopted-one",
+      "adopted-one": { adopted: true, node_id: "n_1", workdir, nodeDir,
         request_id: "adopt_1", launch_mode: "tmux" },
       "made-one": join(root, "made"),
     }), { mode: 0o600 });
     mkdirSync(join(root, "made"));
-    expect(sourceWorkdirFor(daemon, "adopted-one")).toBe("/srv/ws/client-oe");
-    expect(sourceWorkdirFor(daemon, "made-one")).toBe(join(root, "made"));
-    expect(sourceWorkdirFor(daemon, "unknown")).toBe(daemon);
+    expect(verifyCloneSource(daemon, "adopted-one", "n_1").configPath).toBe(configPath);
+    expect(() => verifyCloneSource(daemon, "adopted-one", undefined)).toThrow("source_identity_mismatch");
+    expect(() => verifyCloneSource(daemon, "adopted-one", "n_other")).toThrow("source_identity_mismatch");
+    expect(() => verifyCloneSource(daemon, "unknown", "n_1")).toThrow("source_config_missing");
+    writeFileSync(configPath, "{}");
+    expect(() => verifyCloneSource(daemon, "adopted-one", "n_1")).toThrow("source_identity_mismatch");
+    rmSync(configPath);
+    const other = join(root, "other.json");
+    writeFileSync(other, JSON.stringify({ node_id: "n_1" }));
+    symlinkSync(other, configPath);
+    expect(() => verifyCloneSource(daemon, "adopted-one", "n_1")).toThrow("source_path_unsafe");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an ancestor symlink or missing registered config never falls back to an alias profile", () => {
+  const root = mkdtempSync(join(tmpdir(), "clone-bound-source-"));
+  try {
+    const daemon = join(root, "daemon"), actual = join(root, "actual"), link = join(root, "link");
+    const alias = "source";
+    for (const workdir of [daemon, actual]) {
+      const dir = join(workdir, ".anet", "nodes", alias);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "config.json"), JSON.stringify({ node_id: "node_source" }));
+    }
+    symlinkSync(actual, link, "dir");
+    recordChildWorkdir(daemon, alias, link);
+    expect(() => verifyCloneSource(daemon, alias, "node_source")).toThrow("source_path_unsafe");
+    recordChildWorkdir(daemon, alias, join(root, "gone"));
+    expect(() => verifyCloneSource(daemon, alias, "node_source")).toThrow();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("clone rejects a missing or mismatched request identity before creating a target", async () => {
+  const root = mkdtempSync(join(tmpdir(), "clone-id-required-"));
+  try {
+    const daemon = join(root, "daemon"), source = join(root, "source");
+    const profile = join(source, ".anet", "nodes", "source");
+    mkdirSync(profile, { recursive: true });
+    recordChildWorkdir(daemon, "source", source);
+    writeFileSync(join(profile, "config.json"), JSON.stringify({ node_id: "node_source" }));
+    writeFileSync(join(profile, "secrets.env"), "FIXTURE=not-copied\n", { mode: 0o600 });
+    for (const source_node_id of [undefined, "node_other"]) {
+      const acks: Record<string, unknown>[] = [];
+      await handleCloneNodeDoorbell({ request_id: "cr_no_target" }, {
+        callCommHub: async (tool, args) => {
+          if (tool === "get_create_request") return { ok: true, child_token: NEW_TOKEN,
+            node_spec: { name: "no-target", runtime: "claude-agent-sdk" },
+            clone: { source_node_id, source_alias: "source", copy_secrets: true, workdir_policy: "share_source" } };
+          if (tool !== "ack_create_request") throw Error(tool);
+          acks.push(args);
+          return { ok: true };
+        },
+        workDir: daemon, hubUrl: "https://hub.example", log: () => {}, warn: () => {},
+        serializeEnvLocal: serializeEnvLocalDaemon,
+      });
+      expect(acks).toEqual([{ request_id: "cr_no_target", status: "failed", error: "source_identity_mismatch" }]);
+      expect(existsSync(join(source, ".anet", "nodes", "no-target"))).toBe(false);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("skill and session copies omit sensitive runtime state at any depth", () => {
+  const root = mkdtempSync(join(tmpdir(), "clone-copy-boundary-"));
+  try {
+    const source = join(root, "from"), target = join(root, "to");
+    const names = ["vault-grants.json", "token", "revoked-vault-keys.json", "managed-children.json", "active-turn.json", "secrets.env"];
+    const session = (cwd: string) => join(root, ".grok", "sessions", encodeURIComponent(cwd), "session");
+    for (const dir of [join(source, ".claude", "skills"), session(source)]) {
+      mkdirSync(join(dir, "nested"), { recursive: true });
+      writeFileSync(join(dir, "nested", "allowed.md"), "ordinary fixture");
+      for (const name of names) writeFileSync(join(dir, "nested", name), "excluded fixture");
+    }
+    symlinkSync(join(source, ".claude"), join(source, ".codex"), "dir");
+    expect(copyCloneSkills(source, target)).toContain(".claude/skills");
+    expect(existsSync(join(target, ".codex", "skills"))).toBe(false);
+    expect(copySessionTranscript({ runtime: "grok-build-cli", sessionId: "session", sourceWorkdir: source,
+      targetWorkdir: target, sourceNodeDir: source, targetNodeDir: target, home: root })).toBe(true);
+    for (const dir of [join(target, ".claude", "skills"), session(target)]) {
+      expect(existsSync(join(dir, "nested", "allowed.md"))).toBe(true);
+      for (const name of names) expect(existsSync(join(dir, "nested", name))).toBe(false);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -316,7 +398,7 @@ test("doorbell refuses when the target directory already holds another alias", a
   mkdirSync(home, { recursive: true });
   mkdirSync(join(srcWd, ".anet", "nodes", "src-child"), { recursive: true });
   writeFileSync(join(srcWd, ".anet", "nodes", "src-child", "config.json"), JSON.stringify({
-    alias: "src-child", node_name: "src-child", runtime: "claude-agent-sdk", token: SOURCE_TOKEN,
+    node_id: "node_src", alias: "src-child", node_name: "src-child", runtime: "claude-agent-sdk", token: SOURCE_TOKEN,
   }));
   recordChildWorkdir(daemon, "src-child", srcWd);
   const taken = join(srcWd, ".anet", "nodes", "cloned-child");
@@ -332,7 +414,7 @@ test("doorbell refuses when the target directory already holds another alias", a
           return {
             ok: true, child_token: NEW_TOKEN,
             node_spec: { name: "cloned-child", runtime: "claude-agent-sdk" },
-            clone: { source_alias: "src-child", copy_session: false, workdir_policy: "share_source" },
+            clone: { source_node_id: "node_src", source_alias: "src-child", copy_session: false, workdir_policy: "share_source" },
           };
         }
         if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }

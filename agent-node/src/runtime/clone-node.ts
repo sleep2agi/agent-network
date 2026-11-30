@@ -17,12 +17,8 @@
 
 import { spawn } from "node:child_process";
 import {
-  chmodSync,
   closeSync,
-  constants as fsConstants,
-  copyFileSync,
   existsSync,
-  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -33,9 +29,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { adoptedChild } from "./adopt-registry.js";
-import { childDirNameForCreate, resolveChildDirName } from "./child-dir-name.js";
-import { childWorkDirFor, prepareChildWorkdir, recordChildWorkdir, WorkdirError } from "./child-workdir.js";
+import { childDirNameForCreate } from "./child-dir-name.js";
+import { prepareChildWorkdir, recordChildWorkdir, WorkdirError } from "./child-workdir.js";
+import { assertClonePath, readCloneFile } from "./clone-source-proof.js";
+import { isValidNodeName } from "../shared/node-name.js";
 import { atomicWriteJson } from "./config-apply.js";
 import { findCodexRolloutFile } from "./codex-thread-size-check.js";
 import { writeCopresenceYoloToCodexHome } from "./codex-copresence-yolo.js";
@@ -48,7 +45,6 @@ import {
   type CreateNodeDeps,
 } from "./create-node-daemon.js";
 import { writeCreatedOpencodeProfile } from "./opencode-create-profile.js";
-import { readIndependentNodeEnv, scopedSecretJson } from "../shared/scoped-secret-env.js";
 import { validScopedSecretKey } from "../shared/scoped-secret-contract.js";
 
 /** Same rule as agent-network/src/project-key.ts encodeCwd (claude-code's project dir). */
@@ -158,6 +154,21 @@ export const CLONE_SKILL_DIRS = [
 const SKILL_FILE_MAX_BYTES = 1024 * 1024;
 const SKILL_TOTAL_MAX_BYTES = 10 * 1024 * 1024;
 const SKILL_TOTAL_MAX_FILES = 500;
+const NEVER_COPY = new Set(["vault-grants.json", "token", "revoked-vault-keys.json", "managed-children.json",
+  "active-turn.json", "auth.json", ".anet-copresence.env", "node-secrets.json", "secrets.env", "config.json"]);
+const VENDOR_FILE_MAX = 64 * 1024 * 1024;
+function cloneFileAllowed(name: string): boolean { return !NEVER_COPY.has(name.toLowerCase()); }
+
+function prepareCopyDirectory(path: string): void {
+  if (dirname(path) !== path) {
+    try { assertClonePath(dirname(path), true); } catch (e: any) {
+      if (e?.code !== "ENOENT") throw e;
+      prepareCopyDirectory(dirname(path));
+    }
+  }
+  try { mkdirSync(path, { mode: 0o700 }); } catch (e: any) { if (e?.code !== "EEXIST") throw e; }
+  assertClonePath(path, true);
+}
 
 function copySkillTreeBounded(
   from: string,
@@ -165,12 +176,12 @@ function copySkillTreeBounded(
   budget: { files: number; bytes: number },
 ): number {
   let st;
-  try { st = lstatSync(from); } catch { return 0; }
+  try { st = assertClonePath(from, true); } catch { return 0; }
   if (!st.isDirectory() || st.isSymbolicLink()) return 0;
-  mkdirSync(to, { recursive: true, mode: 0o700 });
+  try { prepareCopyDirectory(to); } catch { return 0; }
   let copied = 0;
   for (const name of readdirSync(from)) {
-    if (name === ".git" || name === "node_modules" || name === "auth.json") continue;
+    if (name === ".git" || name === "node_modules" || !cloneFileAllowed(name)) continue;
     if (budget.files <= 0 || budget.bytes <= 0) break;
     const a = join(from, name);
     const b = join(to, name);
@@ -183,10 +194,10 @@ function copySkillTreeBounded(
       if (child.size > SKILL_FILE_MAX_BYTES || child.size > budget.bytes) continue;
       if (existsSync(b)) continue;
       try {
-        copyFileSync(a, b, fsConstants.COPYFILE_EXCL);
-        chmodSync(b, 0o600);
+        const data = readCloneFile(a, Math.min(SKILL_FILE_MAX_BYTES, budget.bytes));
+        writeFileSync(b, data, { flag: "wx", mode: 0o600 });
         budget.files -= 1;
-        budget.bytes -= child.size;
+        budget.bytes -= data.length;
         copied += 1;
       } catch { /* skip unreadable or racing files */ }
     }
@@ -222,32 +233,42 @@ export function seedCloneInstructions(sourceWorkdir: string, targetWorkdir: stri
     try { st = lstatSync(from); } catch { continue; }
     if (!st.isFile() || st.isSymbolicLink() || st.size > SEED_MAX_BYTES) continue;
     if (existsSync(to)) continue;
-    try { copyFileSync(from, to, fsConstants.COPYFILE_EXCL); chmodSync(to, 0o600); copied.push(name); } catch { continue; }
-    // vdev 2026-11-11：fork 出来的 8号 读 AGENTS.md 第一行仍是「# TMA客户端欧6号」。只改**恰好是**
-    // 源节点名的那一行标题，其余逐字节不动。
-    if (rename && rename.from && rename.to && rename.from !== rename.to) {
-      try {
-        const text = readFileSync(to, "utf8");
-        const lines = text.split("\n");
+    try {
+      assertClonePath(targetWorkdir, true);
+      let data = readCloneFile(from, SEED_MAX_BYTES);
+      // Adjust just the heading, before creating the destination file.
+      if (rename && rename.from && rename.to && rename.from !== rename.to) {
+        const lines = data.toString("utf8").split("\n");
         const i = lines.findIndex((l) => l.trim().length > 0);
         if (i >= 0 && lines[i].replace(/\r$/, "").trim() === `# ${rename.from}`) {
           lines[i] = lines[i].replace(`# ${rename.from}`, `# ${rename.to}`);
-          writeFileSync(to, lines.join("\n"), { mode: 0o600 });
+          data = Buffer.from(lines.join("\n"));
         }
-      } catch { /* keep the verbatim copy */ }
-    }
+      }
+      writeFileSync(to, data, { flag: "wx", mode: 0o600 });
+      copied.push(name);
+    } catch { continue; }
   }
   return copied;
 }
 
 /** Workdir of a source child: daemon-created entries are plain strings in the
  * registry; adopted ones are objects (`adopted: true`, `workdir`). */
-export function sourceWorkdirFor(daemonWorkDir: string, alias: string): string {
-  try {
-    const entry = adoptedChild(daemonWorkDir, alias);
-    if (entry?.workdir) return entry.workdir;
-  } catch { /* malformed adopted entry: fall back to the plain registry */ }
-  return childWorkDirFor(daemonWorkDir, alias);
+export function verifyCloneSource(daemonWorkDir: string, alias: string, id: unknown) {
+  if (typeof id !== "string" || !id.trim() || !isValidNodeName(alias)) throw Error("source_identity_mismatch");
+  const registry = JSON.parse(readCloneFile(join(daemonWorkDir, ".anet", "child-workdirs.json"), 4 * 1024 * 1024, true).toString("utf8"));
+  const entry = registry && Object.hasOwn(registry, alias) ? registry[alias] : null;
+  const workdir = typeof entry === "string" ? entry : entry?.workdir;
+  if (typeof workdir !== "string") throw Error("source_config_missing");
+  assertClonePath(workdir, true);
+  const root = join(workdir, ".anet", "nodes");
+  const nodeDir = typeof entry === "string" ? join(root, childDirNameForCreate(alias, workdir)) : entry.nodeDir;
+  if (typeof nodeDir !== "string" || dirname(nodeDir) !== root) throw Error("source_path_unsafe");
+  if (typeof entry !== "string" && (entry.adopted !== true || entry.node_id !== id)) throw Error("source_identity_mismatch");
+  const configPath = join(nodeDir, "config.json");
+  const config = JSON.parse(readCloneFile(configPath, 4 * 1024 * 1024).toString("utf8"));
+  if (config?.node_id !== id) throw Error("source_identity_mismatch");
+  return { workdir, nodeDir, configPath, config };
 }
 
 function sessionField(runtime: string, source: Record<string, unknown>): { field: string; id: string } | null {
@@ -405,22 +426,23 @@ export function buildClonedConfig(input: {
 }
 
 function copyFilePrivate(from: string, to: string): boolean {
-  let st;
-  try { st = lstatSync(from); } catch { return false; }
-  if (!st.isFile() || st.isSymbolicLink()) return false;
-  mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
-  copyFileSync(from, to);
-  return true;
+  if (!cloneFileAllowed(basename(from))) return false;
+  try {
+    const data = readCloneFile(from, VENDOR_FILE_MAX);
+    prepareCopyDirectory(dirname(to));
+    writeFileSync(to, data, { flag: "wx", mode: 0o600 });
+    return true;
+  } catch { return false; }
 }
 
 function copyDirNoSymlink(from: string, to: string): number {
   let n = 0;
   let st;
-  try { st = lstatSync(from); } catch { return 0; }
+  try { st = assertClonePath(from, true); } catch { return 0; }
   if (!st.isDirectory() || st.isSymbolicLink()) return 0;
-  mkdirSync(to, { recursive: true, mode: 0o700 });
+  try { prepareCopyDirectory(to); } catch { return 0; }
   for (const name of readdirSync(from)) {
-    if (name === "auth.json" || name === ".anet-copresence.env") continue;
+    if (!cloneFileAllowed(name)) continue;
     const a = join(from, name);
     const b = join(to, name);
     let child;
@@ -428,8 +450,7 @@ function copyDirNoSymlink(from: string, to: string): number {
     if (child.isSymbolicLink()) continue;
     if (child.isDirectory()) n += copyDirNoSymlink(a, b);
     else if (child.isFile()) {
-      copyFileSync(a, b);
-      n += 1;
+      if (copyFilePrivate(a, b)) n += 1;
     }
   }
   return n;
@@ -530,23 +551,7 @@ function filterClonedSecretMap(raw: Record<string, unknown>): Record<string, str
 function readLegacySecretsEnvFile(nodeDir: string): Record<string, string> {
   const path = join(nodeDir, "secrets.env");
   if (!existsSync(path)) return {};
-  const before = lstatSync(path);
-  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
-  let text = "";
-  try {
-    const st = fstatSync(fd);
-    if (
-      !st.isFile() || before.isSymbolicLink() || st.nlink !== 1 || st.dev !== before.dev || st.ino !== before.ino
-      || st.size > 256 * 1024
-      || (process.getuid && st.uid !== process.getuid())
-      || (process.platform !== "win32" && (st.mode & 0o077))
-    ) {
-      throw new Error("unsafe_legacy_secrets_env");
-    }
-    text = readFileSync(fd, "utf8");
-  } finally {
-    closeSync(fd);
-  }
+  const text = readCloneFile(path, 256 * 1024, true).toString("utf8");
   const raw: Record<string, string> = {};
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -581,7 +586,7 @@ export interface CopyClonedSecretsResult {
 export function copyClonedNodeSecrets(input: {
   sourceNodeDir: string;
   targetNodeDir: string;
-  sourceNodeId?: string | null;
+  sourceNodeId: string;
   targetNodeId: string;
   networkId: string;
   daemonDir?: string | null;
@@ -597,18 +602,9 @@ export function copyClonedNodeSecrets(input: {
   const srcNodeSecretsPath = join(input.sourceNodeDir, "node-secrets.json");
   if (existsSync(srcNodeSecretsPath) && input.networkId) {
     try {
-      let ownValues: Record<string, string> = {};
-      try {
-        ownValues = readIndependentNodeEnv(input.sourceNodeDir);
-      } catch {
-        const s = scopedSecretJson(srcNodeSecretsPath);
-        if (
-          s?.schema === 1 && s?.values && typeof s.values === "object" && !Array.isArray(s.values)
-          && (!input.sourceNodeId || s.node_id === input.sourceNodeId)
-        ) {
-          ownValues = s.values as Record<string, string>;
-        }
-      }
+      const s = JSON.parse(readCloneFile(srcNodeSecretsPath, 4 * 1024 * 1024, true).toString("utf8"));
+      const ownValues = s?.schema === 1 && s.node_id === input.sourceNodeId && s.network_id === input.networkId &&
+        s.values && typeof s.values === "object" && !Array.isArray(s.values) ? s.values : {};
       const filtered = filterClonedSecretMap(ownValues);
       const keys = Object.keys(filtered);
       if (keys.length > 0 && keys.length <= 128) {
@@ -635,7 +631,7 @@ export function copyClonedNodeSecrets(input: {
       let fd: number | null = null;
       try {
         fd = openSync(lockPath, "wx", 0o600);
-        const s = scopedSecretJson(storePath);
+        const s = JSON.parse(readCloneFile(storePath, 4 * 1024 * 1024, true).toString("utf8"));
         if (
           s?.schema === 1
           && s.network_id === input.networkId
@@ -697,22 +693,21 @@ export async function handleCloneNodeDoorbell(
   const policy = req.clone.workdir_policy === "share_source" ? "share_source" : "new_empty";
   const copySession = req.clone.copy_session !== false;
   const copySecrets = req.clone.copy_secrets === true;
-  const sourceWorkdir = sourceWorkdirFor(deps.workDir, alias);
-  const nodesRoot = join(sourceWorkdir, ".anet", "nodes");
-  const sourceDirName = resolveChildDirName(nodesRoot, alias);
-  const sourceNodeDir = sourceDirName ? join(nodesRoot, sourceDirName) : "";
-  const sourceCfgPath = sourceNodeDir ? join(sourceNodeDir, "config.json") : "";
-  let source: Record<string, unknown> = {};
+  const sourceNodeId = req.clone.source_node_id;
+  let verified: ReturnType<typeof verifyCloneSource>;
   try {
-    source = JSON.parse(readFileSync(sourceCfgPath, "utf-8"));
+    if (!sourceNodeId) throw Error("source_identity_mismatch");
+    verified = verifyCloneSource(deps.workDir, alias, sourceNodeId);
   } catch (e: any) {
-    const msg = `source_config_missing:${alias}`;
-    deps.warn(`[clone-node] ${msg} (${e?.message || e})`);
+    const msg = ["source_identity_mismatch", "source_path_unsafe", "source_changed_since_registration", "source_os_unsupported"].includes(e?.message)
+      ? e.message : e?.code === "ELOOP" || e?.code === "ENOTDIR" ? "source_path_unsafe" : "source_config_missing";
+    deps.warn(`[clone-node] ${msg}`);
     await deps.callCommHub("ack_create_request", {
       request_id, status: "failed", error: msg,
     }).catch(() => {});
     return;
   }
+  const { workdir: sourceWorkdir, nodeDir: sourceNodeDir, config: source } = verified;
   if (source.role === "host_supervisor") {
     await deps.callCommHub("ack_create_request", {
       request_id, status: "rejected", error: "cannot_clone_daemon",
@@ -877,9 +872,7 @@ export async function handleCloneNodeDoorbell(
   }
 
   let mergedEnvBlob: Record<string, string> = {};
-  if (copySecrets) {
-    const sourceNodeId = req.clone.source_node_id
-      || (typeof source.node_id === "string" ? source.node_id : null);
+  if (copySecrets && sourceNodeId) {
     const copiedSecrets = copyClonedNodeSecrets({
       sourceNodeDir,
       targetNodeDir: childDir,
