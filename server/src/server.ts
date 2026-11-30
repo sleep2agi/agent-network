@@ -8755,9 +8755,19 @@ return Bun.serve({
           launched_by_cli_version: launchedByCliVersion,
           ...(() => {
             const unsupported = vaultGrantUnsupportedReason(parsedSnapshot);
+            const rawDeliverable = parsedSnapshot?.secret_grants_deliverable_keys;
+            const restricted = Array.isArray(rawDeliverable);
+            const cleanedDeliverable = restricted
+              ? [...new Set(rawDeliverable.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k)))].sort().slice(0, 64)
+              : null;
+            const zeroDeliverable = cleanedDeliverable !== null && cleanedDeliverable.length === 0;
             return {
-              secret_grants_capable: unsupported === null,
+              secret_grants_capable: unsupported === null && !zeroDeliverable,
               ...(unsupported === "external_secret_server_unsupported" ? { external_secret_server: true } : {}),
+              ...(restricted ? { secret_grants_restricted: true } : {}),
+              ...(cleanedDeliverable !== null && canViewSecretMeta(r)
+                ? { secret_grants_deliverable_keys: cleanedDeliverable }
+                : {}),
             };
           })(),
           ...(() => {

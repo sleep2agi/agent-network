@@ -17,6 +17,7 @@ import {
   unavailableModelsForSkippedProviders,
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
+import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -2434,9 +2435,17 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
         const externalSecretServer = isExternalSecretServer();
+        const opencodeDeliverableKeys = RUNTIME === "opencode" && !externalSecretServer
+          ? collectOpenCodeDeliverableSecretKeys({
+              generation: OPENCODE_GENERATION === "v2" ? "v2" : "v1",
+              workDir: NODE_DIR,
+              configEnv: fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env : null,
+            })
+          : undefined;
         return {
           node_secrets_capable: true,
           ...(!externalSecretServer ? { secret_grants_capable: true } : {}),
+          ...(opencodeDeliverableKeys !== undefined ? { secret_grants_deliverable_keys: opencodeDeliverableKeys } : {}),
           ...(LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated
             ? { launcher_secrets_delegated: true }
             : {}),
