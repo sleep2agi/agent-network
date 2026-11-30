@@ -52,7 +52,7 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then export TMPDIR=/private/tmp; fi
           bun test agent-node/src/runtime/clone-node.test.ts
-      - name: Fork C2 on a case-insensitive native macOS filesystem
+      - name: Fork C2 and C3 on a native macOS filesystem
         if: matrix.os == 'macos-latest'
         shell: bash
         run: |
@@ -64,6 +64,9 @@ jobs:
           grep -Fx '[C2 native] PASS grok-build-cli archives' "$log"
           grep -Fx '[C2 native] PASS Codex ancestor identity' "$log"
           grep -Fx '[C2 native] PASS archive collision' "$log"
+          grep -Fx '[C3 native] PASS /tmp Fork session' "$log"
+          grep -Fx '[C3 native] PASS /var Fork session' "$log"
+          grep -Fx '[C3 native] PASS nested symlink rejected' "$log"
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: server
       - name: Child workdir registry on the native file system

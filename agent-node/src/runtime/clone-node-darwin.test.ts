@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { claudeTranscriptPath, copySessionTranscript, verifyCloneSource } from "./clone-node.js";
+import { claudeTranscriptPath, copySessionTranscript, handleCloneNodeDoorbell, verifyCloneSource } from "./clone-node.js";
+import { assertClonePath } from "./clone-source-proof.js";
+import { _resetAnetBinAbsForTest } from "./create-node-daemon.js";
 
 const session = "11111111-2222-4333-8444-555555555555";
 const nodeId = "node_c2_fixture";
@@ -24,6 +27,98 @@ function seed(path: string, content: string, mode = 0o600) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content, { mode });
 }
+
+for (const [rootAlias, layout, policy] of [["/tmp", "managed", "new_empty"], ["/var", "adopted", "share_source"]] as const) {
+  test.skipIf(process.platform !== "darwin")(`C3 native: registered ${rootAlias} Fork preserves the session`, async () => {
+    // /var/folders is an actual macOS user temp directory, not a simulated alias.
+    const parent = rootAlias === "/tmp" ? "/private/tmp"
+      : realpathSync.native(execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).trim());
+    expect(parent.startsWith(rootAlias === "/tmp" ? "/private/tmp" : "/private/var/folders/")).toBe(true);
+    const disk = mkdtempSync(join(parent, "clone-c3-"));
+    const home = mkdtempSync("/private/tmp/clone-c3-home-");
+    const keys = ["HOME", "ANET_DAEMON_PATH_CONF", "ANET_BIN_ABS", "ANET_DAEMON_STRICT_ROOT_BIN"] as const;
+    const saved = keys.map(key => process.env[key]);
+    try {
+      const source = join(disk, "project");
+      const sourceProfile = join(source, ".anet", "nodes", "source");
+      const registered = source.slice("/private".length);
+      const daemon = join(home, "daemon");
+      seed(join(sourceProfile, "config.json"), JSON.stringify({ node_id: nodeId, alias: "source",
+        runtime: "claude-agent-sdk", session, token: "ntok_source_fixture" }));
+      seed(join(daemon, ".anet", "child-workdirs.json"), JSON.stringify({ source: layout === "managed" ? registered : {
+        adopted: true, node_id: nodeId, workdir: registered, nodeDir: sourceProfile.slice("/private".length),
+      } }));
+      const transcript = '{"type":"user","marker":"C3 native fixture"}\n';
+      seed(claudeTranscriptPath(home, source, session), transcript);
+      expect(existsSync(claudeTranscriptPath(home, registered, session))).toBe(false);
+      const bin = join(home, "bin", "anet.cjs");
+      seed(join(home, "package.json"), JSON.stringify({ name: "@sleep2agi/agent-network", bin: { anet: "bin/anet.cjs" } }));
+      seed(bin, "#!/usr/bin/env node\n// anet 的 bin 入口垫片\n// PARSE_FLOOR\n", 0o700);
+      const pin = join(home, "path.conf");
+      seed(pin, `ANET_BIN_ABS=${bin}\n`);
+      process.env.HOME = home;
+      process.env.ANET_DAEMON_PATH_CONF = pin;
+      delete process.env.ANET_BIN_ABS;
+      delete process.env.ANET_DAEMON_STRICT_ROOT_BIN;
+      _resetAnetBinAbsForTest();
+      const acks: Record<string, unknown>[] = [];
+      const launches: string[] = [];
+      await handleCloneNodeDoorbell({ request_id: "cr_c3_native" }, {
+        workDir: daemon, hubUrl: "http://127.0.0.1:9", log: () => {}, warn: () => {},
+        serializeEnvLocal: () => "", capabilityCheckMs: 0,
+        callCommHub: async (tool, args) => {
+          if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }
+          expect(tool).toBe("get_create_request");
+          return { ok: true, child_token: "ntok_child_fixture", node_spec: { name: "forked" }, clone: {
+            source_alias: "source", source_node_id: nodeId, workdir_policy: policy, copy_session: true,
+          } };
+        },
+        // Native filesystem regression; no real daemon, CLI or Hub is started.
+        spawnChild: (_bin, _args, opts) => {
+          launches.push(opts.cwd);
+          return { pid: process.pid, unref() {} } as ReturnType<NonNullable<Parameters<typeof handleCloneNodeDoorbell>[1]["spawnChild"]>>;
+        },
+      });
+      const target = policy === "share_source" ? source : join(disk, "project-2");
+      expect(acks).toEqual([{ request_id: "cr_c3_native", status: "started", child_pid: process.pid }]);
+      expect(launches).toEqual([target]);
+      expect(JSON.parse(readFileSync(join(target, ".anet", "nodes", "forked", "config.json"), "utf8")).session).toBe(session);
+      expect(readFileSync(claudeTranscriptPath(home, target, session), "utf8")).toBe(transcript);
+      console.log(`[C3 native] PASS ${rootAlias} Fork session`);
+    } finally {
+      keys.forEach((key, i) => {
+        const value = saved[i];
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      });
+      _resetAnetBinAbsForTest();
+      rmSync(home, { recursive: true, force: true });
+      rmSync(disk, { recursive: true, force: true });
+    }
+  });
+}
+
+test.skipIf(process.platform !== "darwin")("C3 native: a user symlink under /tmp is still rejected", () => {
+  const disk = mkdtempSync("/private/tmp/clone-c3-link-");
+  try {
+    const source = join(disk, "real");
+    const profile = join(source, ".anet", "nodes", "source");
+    seed(join(profile, "config.json"), JSON.stringify({ node_id: nodeId }));
+    // Generic validation, used for targets and session files, must not pick up
+    // the registry-only exception.
+    expect(() => assertClonePath(source.slice("/private".length), true)).toThrow("source_path_unsafe");
+    const link = join(disk, "user-link");
+    symlinkSync(source, link);
+    const registry = join(disk, ".anet", "child-workdirs.json");
+    seed(registry, JSON.stringify({ source: link.slice("/private".length) }));
+    expect(() => verifyCloneSource(disk, "source", nodeId)).toThrow("source_path_unsafe");
+    // A canonical workdir must not make a linked adopted nodeDir acceptable either.
+    seed(registry, JSON.stringify({ source: { adopted: true, node_id: nodeId, workdir: source,
+      nodeDir: join(link, ".anet", "nodes", "source").slice("/private".length) } }));
+    expect(() => verifyCloneSource(disk, "source", nodeId)).toThrow("source_path_unsafe");
+    console.log("[C3 native] PASS nested symlink rejected");
+  } finally { rmSync(disk, { recursive: true, force: true }); }
+});
 
 native("C2 native: adopted case, Unicode and ancestor spelling", () => scratch(home => {
   const nativeRoot = join(home, "Ancestor", "中文café", ".anet", "nodes");

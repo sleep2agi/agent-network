@@ -27,6 +27,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmdirSync,
   unlinkSync,
@@ -316,6 +317,19 @@ export function seedCloneInstructions(sourceWorkdir: string, targetWorkdir: stri
   return copied;
 }
 
+/** Translate only the two root-owned macOS aliases at the registry boundary.
+ * The remaining path is left untouched for the normal no-symlink proof. */
+function registeredClonePath(path: string): string {
+  if (process.platform !== "darwin") return path;
+  const root = path === "/tmp" || path.startsWith("/tmp/") ? "/tmp"
+    : path === "/var" || path.startsWith("/var/") ? "/var" : undefined;
+  if (root === undefined) return path;
+  const expected = `private${root}`;
+  const st = lstatSync(root);
+  if (!st.isSymbolicLink() || st.uid !== 0 || readlinkSync(root) !== expected) throw Error("source_path_unsafe");
+  return `/${expected}${path.slice(root.length)}`;
+}
+
 /** Workdir of a source child: daemon-created entries are plain strings in the
  * registry; adopted ones are objects (`adopted: true`, `workdir`). */
 export function verifyCloneSource(daemonWorkDir: string, alias: string, id: unknown) {
@@ -337,16 +351,18 @@ export function verifyCloneSource(daemonWorkDir: string, alias: string, id: unkn
   const entry = recorded ? registry[alias] : undefined;
   const adopted = recorded && typeof entry !== "string";
   if (adopted && (entry?.adopted !== true || entry.node_id !== id)) throw Error("source_identity_mismatch");
-  const workdir = !recorded ? daemonRoot : adopted ? entry.workdir : entry;
-  if (typeof workdir !== "string") throw Error("source_config_missing");
+  const registeredWorkdir = !recorded ? daemonRoot : adopted ? entry.workdir : entry;
+  if (typeof registeredWorkdir !== "string") throw Error("source_config_missing");
+  const workdir = recorded ? registeredClonePath(registeredWorkdir) : registeredWorkdir;
   assertClonePath(workdir, true);
   const root = join(workdir, ".anet", "nodes");
-  if (adopted && (typeof entry.nodeDir !== "string" || !sameCloneEntry(dirname(entry.nodeDir), root))) throw Error("source_path_unsafe");
+  const adoptedNodeDir = adopted && typeof entry.nodeDir === "string" ? registeredClonePath(entry.nodeDir) : undefined;
+  if (adopted && (adoptedNodeDir === undefined || !sameCloneEntry(dirname(adoptedNodeDir), root))) throw Error("source_path_unsafe");
   const derived = nodeDirNameFor(alias);
   // Match resolveChildDirName's order, without its unchecked config reads.
   const names = derived === alias ? [alias] : [alias, ...(NODE_FOLDER_RE.test(basename(workdir)) ? [basename(workdir)] : []), derived];
   let mismatch = false;
-  for (const nodeDir of adopted ? [entry.nodeDir as string] : [...new Set(names)].map(name => join(root, name))) {
+  for (const nodeDir of adoptedNodeDir === undefined ? [...new Set(names)].map(name => join(root, name)) : [adoptedNodeDir]) {
     const configPath = join(nodeDir, "config.json");
     try {
       assertClonePath(nodeDir, true);
