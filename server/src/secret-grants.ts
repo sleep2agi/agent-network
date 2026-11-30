@@ -183,29 +183,41 @@ export type VaultGrantUnsupportedReason =
   | "secret_grants_not_capable";
 
 /**
- * Capability-based check for whether a regular (non-daemon) node can receive vault grants.
- * Does NOT rely on a hardcoded runtime denylist (production uses `claude-code`, `tmwork-opencode-plugin`,
- * `dsh`, etc., none of which run agent-node or advertise `secret_grants_capable: true`):
- *   1. External/shared long-lived servers (`external_secret_server` / shared OpenCode / borrowed V1 /
- *      external `codexAppServerUrl`) are rejected even if an older/spoofed snapshot sets `secret_grants_capable`.
- *   2. Any regular node that has not advertised `secret_grants_capable === true` is rejected (including
- *      non-agent-node runtimes and older pre-Phase-2 agent-nodes that cannot sync or revoke grants).
+ * Explicit-marker check for external/shared long-lived servers (shared OpenCode,
+ * borrowed V1, external Codex app-server). Returns `false` for missing snapshots,
+ * snapshots omitting `secret_grants_capable`, or corrupt JSON — so sync/ack/display
+ * never misclassify an online agent-node as unsupported and wipe its live keys
+ * (Repro EA / EB / EC).
+ */
+export function isExplicitExternalSecretServer(
+  snap: Record<string, any> | null | undefined,
+): boolean {
+  const s = snap && typeof snap === "object" ? snap : {};
+  const flags = (s.flags && typeof s.flags === "object") ? s.flags as Record<string, any> : {};
+  return Boolean(
+    s.external_secret_server === true
+    || flags.opencodeSharedServerUrl
+    || flags.opencodeBorrowedV1
+    || flags.codexAppServerUrl
+    || s.opencodeSharedServerUrl
+    || s.codexAppServerUrl,
+  );
+}
+
+/**
+ * Strict capability gate used ONLY for grant creation (`createSecretGrants`) and
+ * capability projection (`/api/nodes`, `/api/status`):
+ *   1. Explicit external/shared long-lived servers are rejected even if an older/spoofed snapshot sets `secret_grants_capable`.
+ *   2. Any regular node that has not advertised `secret_grants_capable === true` is rejected (automatically blocking
+ *      `claude-code`, `tmwork-opencode-plugin`, `dsh`, and older pre-Phase-2 agent-nodes without a hardcoded denylist).
  */
 export function vaultGrantUnsupportedReason(
   snap: Record<string, any> | null | undefined,
 ): VaultGrantUnsupportedReason | null {
-  const s = snap && typeof snap === "object" ? snap : {};
-  const flags = (s.flags && typeof s.flags === "object") ? s.flags as Record<string, any> : {};
-  if (
-    s.external_secret_server === true
-    || Boolean(flags.opencodeSharedServerUrl)
-    || Boolean(flags.opencodeBorrowedV1)
-    || Boolean(flags.codexAppServerUrl)
-    || Boolean(s.opencodeSharedServerUrl)
-    || Boolean(s.codexAppServerUrl)
-  ) {
+  if (isExplicitExternalSecretServer(snap)) {
     return "external_secret_server_unsupported";
   }
+  const s = snap && typeof snap === "object" ? snap : {};
   if (s.secret_grants_capable !== true) {
     return "secret_grants_not_capable";
   }
@@ -400,8 +412,11 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
   const nodeById = new Map(nodeRows.map(n => {
     let snap: any = null;
     try { snap = JSON.parse(n.config_snapshot ?? "{}"); } catch {}
-    const unsupported = vaultGrantUnsupportedReason(snap) !== null;
-    return [n.node_id, { alias: n.alias, capable: !unsupported, unsupported }];
+    return [n.node_id, {
+      alias: n.alias,
+      capable: vaultGrantUnsupportedReason(snap) === null,
+      externalServer: isExplicitExternalSecretServer(snap),
+    }];
   }));
 
   const stateRows = db.all<{
@@ -466,7 +481,7 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
             synced_delivery_mode: cMode,
             last_activation: cAct,
             last_error: cErr,
-            target_unsupported: nodeById.get(cid)?.unsupported === true,
+            target_unsupported: nodeById.get(cid)?.externalServer === true,
           }),
           last_activation: cAct,
           last_error: cErr,
@@ -568,7 +583,7 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
         synced_delivery_mode: syncedDeliveryMode,
         last_activation: lastActivation,
         last_error: lastError,
-        target_unsupported: r.target_type === "node" && nodeInfo?.unsupported === true,
+        target_unsupported: r.target_type === "node" && nodeInfo?.externalServer === true,
       }),
       last_activation: lastActivation,
       last_error: lastError,
@@ -1032,23 +1047,23 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
   };
 }
 
-function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean; unsupportedReason: VaultGrantUnsupportedReason | null } {
+function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean; isExternalServer: boolean } {
   const row = db.get<{ config_snapshot: string | null }>(
     "SELECT config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
     networkId, nodeId,
   );
-  if (!row) return { canAutoConvergeOnBoot: false, unsupportedReason: "secret_grants_not_capable" };
+  if (!row) return { canAutoConvergeOnBoot: false, isExternalServer: false };
   let snap: Record<string, any> | null = null;
   if (row.config_snapshot) {
     try { snap = JSON.parse(row.config_snapshot) as Record<string, any>; } catch { snap = null; }
   }
-  const unsupportedReason = vaultGrantUnsupportedReason(snap);
+  const isExternalServer = isExplicitExternalSecretServer(snap);
   if (!snap || snap.launcher_secrets_delegated !== true) {
-    return { canAutoConvergeOnBoot: false, unsupportedReason };
+    return { canAutoConvergeOnBoot: false, isExternalServer };
   }
   return {
-    canAutoConvergeOnBoot: unsupportedReason === null,
-    unsupportedReason,
+    canAutoConvergeOnBoot: !isExternalServer,
+    isExternalServer,
   };
 }
 
@@ -1099,14 +1114,15 @@ export function syncSecretGrantsForNode(
 
   // Resolve effective active grants for this node:
   // Direct node grants take precedence over inherited daemon grants for the same env_name.
-  // #5867: Nodes running an external secret server (Codex copresence / shared OpenCode) or
-  // direct claude-code-cli do NOT receive upserts (cannot apply vault grants), while any stale
-  // local entries still receive `deletes` so old files clean up cleanly.
+  // #5867 + Repro EA/EB/EC: Only explicit external-server markers suppress upserts and emit
+  // deletes during sync. A node invoking sync with its own node token is already a live agent-node:
+  // missing/corrupt snapshots or a snapshot omitting `secret_grants_capable` MUST NOT wipe its keys
+  // or block initial daemon-grant delivery before its first heartbeat.
   const topo = nodeSecretTopology(networkId, nodeId);
   const parentDaemonId = resolveNodeParentDaemon(networkId, nodeId);
   const effectiveByEnv = new Map<string, { grant_id: string; vault_key: string; target_env_name: string; target_type: GrantTargetType; delivery_mode?: string | null }>();
 
-  if (!topo.unsupportedReason) {
+  if (!topo.isExternalServer) {
     if (parentDaemonId) {
       const daemonGrants = db.all<any>(
         `SELECT grant_id, vault_key, target_env_name, target_type, delivery_mode FROM secret_grants
@@ -1391,7 +1407,7 @@ export function ackSecretGrantsForNode(
   for (const item of report.applied ?? []) {
     if (!item?.grant_id || !Number.isSafeInteger(item.version) || item.version < 1) continue;
     const g = ownsGrant(item.grant_id);
-    if (!g || g.status !== "active" || callerTopo.unsupportedReason !== null) continue;
+    if (!g || g.status !== "active" || callerTopo.isExternalServer) continue;
     const activation: SecretActivation = isValidActivation(item.activation) ? item.activation : "next_start";
     const meta = vaultGetMeta(networkId, g.vault_key);
     const effectiveMode: SecretDeliveryMode = isValidSecretDeliveryMode(item.delivery_mode)
@@ -1482,11 +1498,10 @@ export function ackSecretGrantsForNode(
     if (!item?.grant_id) continue;
     const g = ownsGrant(item.grant_id);
     if (!g) continue;
-    // Handle delete ACK for inactive grants AND for active grants whose node has since become
-    // unsupported (Repro BA: Hub itself sent `deletes` during sync because the node switched to
-    // an external server or lost `secret_grants_capable`).
+    // Handle delete ACK for inactive grants AND for active grants whose node explicitly switched
+    // to an external secret server (Repro BA: Hub itself sent `deletes` during sync).
     const isInactive = g.status === "revoked" || g.status === "expired" || g.status === "superseded";
-    const isUnsupportedActive = g.status === "active" && callerTopo.unsupportedReason !== null;
+    const isUnsupportedActive = g.status === "active" && callerTopo.isExternalServer;
     if (isInactive || isUnsupportedActive) {
       // P1-2: Never falsely claim `revoked_cleaned` when the secret may still live in process.env!
       // Only `hot_applied` (or a confirmed restart under a new boot_id) proves process env cleanup;
@@ -1540,7 +1555,7 @@ export function ackSecretGrantsForNode(
         targetEnvName: g.target_env_name,
         version: 0,
         detail: isUnsupportedActive
-          ? `activation=${activation};reason=${callerTopo.unsupportedReason}`
+          ? `activation=${activation};reason=external_secret_server_unsupported`
           : `activation=${activation}`,
       });
       ackedCount += 1;

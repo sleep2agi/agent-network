@@ -865,4 +865,54 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
     expect(swept.expiredCount).toBeGreaterThanOrEqual(1);
     expect(swept.notices.map(n => n.alias)).toContain(nChildBb3);
   });
+
+  test("Repro EA / EB / EC / 损坏 JSON：建授权严守能力门禁，但 sync/ack/显示仅在明确外置标志时按不支持处理", () => {
+    vaultUpsert(net, "REPRO_E_KEY", "val_e_1");
+    const nE = makeNode(uid("node_e"), { launcher_secrets_delegated: true });
+    const gE = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_E_KEY",
+      target_env_name: "ENV_E",
+      targets: [{ target_type: "node", target_id: nE }],
+    }) as any).grants[0].grant_id;
+    syncSecretGrantsForNode(nodeCaller(nE), [], { bootId: "e1" });
+    ackSecretGrantsForNode(nodeCaller(nE), {
+      boot_id: "e1",
+      applied: [{ grant_id: gE, env_name: "ENV_E", version: 1, activation: "hot_applied" }],
+    });
+
+    // EA (NULL) / EB (snapshot omitting secret_grants_capable) / 损坏 JSON 均不得返回 deletes，也不得改判 unsupported
+    for (const snapVal of [null, JSON.stringify({ model: "gpt-5" }), "{broken-json"]) {
+      db.run("UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2", [snapVal, nE]);
+      const syncRes = syncSecretGrantsForNode(nodeCaller(nE), [
+        { grant_id: gE, env_name: "ENV_E", version: 1 },
+      ], { bootId: "e1" }) as any;
+      expect(syncRes.ok).toBe(true);
+      expect(syncRes.deletes).toEqual([]);
+      expect((listSecretGrants(human(owner), { target_id: nE }) as any).grants[0].sync_state).toBe("synced");
+    }
+
+    // EC：Daemon 子节点无 config_snapshot（心跳尚未到），首次 sync 必须收到 Daemon 授权 upserts 并能 ACK 成功
+    const dEc = makeNode(uid("daemon_ec"), { role: "host_supervisor" });
+    const cEc = uid("child_ec");
+    db.run("INSERT INTO nodes(node_id,node_name,alias,network_id,config_snapshot) VALUES(?1,?1,?1,?2,NULL)", [cEc, net]);
+    db.run(
+      `INSERT INTO node_daemon_bindings (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp', ?5, 'active', 1, 1)`,
+      [uid("req_ec"), net, cEc, dEc, owner],
+    );
+    const dgEc = createSecretGrants(human(owner), {
+      vault_key: "REPRO_E_KEY",
+      target_env_name: "ENV_EC",
+      targets: [{ target_type: "daemon", target_id: dEc }],
+    }) as any;
+    expect(dgEc.ok).toBe(true);
+    const syncEc = syncSecretGrantsForNode(nodeCaller(cEc), [], { bootId: "ec1" }) as any;
+    expect(syncEc.upserts.length).toBe(1);
+    const ackEc = ackSecretGrantsForNode(nodeCaller(cEc), {
+      boot_id: "ec1",
+      applied: [{ grant_id: dgEc.grants[0].grant_id, env_name: "ENV_EC", version: 1, activation: "hot_applied" }],
+    }) as any;
+    expect(ackEc.acked).toBe(1);
+    expect((listSecretGrants(human(owner), { target_id: dEc }) as any).grants[0].sync_state).toBe("synced");
+  });
 });

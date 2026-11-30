@@ -397,4 +397,109 @@ describe("#5867 真 HTTP + 真 MCP report_status 回归（字段保留、权限�
     expect(revoked.body?.ok).toBe(true);
     expect(revoked.body?.notified_count).toBeGreaterThanOrEqual(1);
   });
+
+  test("P1 Repro EA / EB（真 report_status）/ EC / 损坏 JSON：缺失或不含能力位的快照在 sync/ack/显示中绝不误删密钥或阻断首次下发", async () => {
+    // ── EB（真 report_status）：先带 secret_grants_capable: true 建授权并 synced，再上报一份不带该字段的真 report_status ──
+    const eb = makeRealNode("reproeb", "claude-sdk");
+    expect(await reportStatus(eb.token, eb.nodeId, eb.alias, {
+      node_secrets_capable: true,
+      secret_grants_capable: true,
+      launcher_secrets_delegated: true,
+    })).toBe(200);
+    const createdEb = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "SECRET_VIS_KEY",
+      target_env_name: "ENV_HTTP_EB",
+      targets: [{ target_type: "node", target_id: eb.nodeId }],
+    });
+    expect(createdEb.status).toBe(200);
+    const gEb = createdEb.body.grants[0].grant_id as string;
+
+    const pullEb1 = await mcpCall(eb.token, "pull_daemon_provider_snapshots", {
+      local_grants: { boot_id: "eb_1", state: [] },
+    });
+    expect(pullEb1.body?.upserts?.length).toBe(1);
+    const ackEb1 = await mcpCall(eb.token, "ack_daemon_provider_snapshot", {
+      request_id: "sgr_ack",
+      snapshot: {
+        boot_id: "eb_1",
+        applied: [{ grant_id: gEb, env_name: "ENV_HTTP_EB", version: 1, activation: "hot_applied" }],
+      },
+    });
+    expect(ackEb1.body?.acked).toBe(1);
+
+    // 另一进程/副本发送一份不含 secret_grants_capable 的真 report_status（覆盖 config_snapshot）
+    expect(await reportStatus(eb.token, eb.nodeId, eb.alias, { model: "claude/sonnet" })).toBe(200);
+
+    // EB：sync 绝不返回 deletes，原密钥保留；GET /api/secrets/grants 沿用 synced（绝不误报 unsupported）
+    const pullEb2 = await mcpCall(eb.token, "pull_daemon_provider_snapshots", {
+      local_grants: { boot_id: "eb_1", state: [{ grant_id: gEb, env_name: "ENV_HTTP_EB", version: 1 }] },
+    });
+    expect(pullEb2.body?.ok).toBe(true);
+    expect(pullEb2.body?.deletes).toEqual([]);
+    const listEb = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${eb.nodeId}`);
+    expect(listEb.body?.grants?.[0]?.sync_state).toBe("synced");
+
+    // ── EA：Hub 上该节点 config_snapshot 为 NULL -> sync 不删密钥且显示沿用 synced ──
+    db.run("UPDATE nodes SET config_snapshot = NULL WHERE node_id = ?1", [eb.nodeId]);
+    const pullEa = await mcpCall(eb.token, "pull_daemon_provider_snapshots", {
+      local_grants: { boot_id: "eb_1", state: [{ grant_id: gEb, env_name: "ENV_HTTP_EB", version: 1 }] },
+    });
+    expect(pullEa.body?.ok).toBe(true);
+    expect(pullEa.body?.deletes).toEqual([]);
+    const listEa = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${eb.nodeId}`);
+    expect(listEa.body?.grants?.[0]?.sync_state).toBe("synced");
+
+    // ── 损坏 JSON 快照：同样不删密钥、不报 unsupported ──
+    db.run("UPDATE nodes SET config_snapshot = '{corrupt-json' WHERE node_id = ?1", [eb.nodeId]);
+    const pullCorrupt = await mcpCall(eb.token, "pull_daemon_provider_snapshots", {
+      local_grants: { boot_id: "eb_1", state: [{ grant_id: gEb, env_name: "ENV_HTTP_EB", version: 1 }] },
+    });
+    expect(pullCorrupt.body?.ok).toBe(true);
+    expect(pullCorrupt.body?.deletes).toEqual([]);
+    const listCorrupt = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${eb.nodeId}`);
+    expect(listCorrupt.body?.grants?.[0]?.sync_state).toBe("synced");
+
+    // ── EC：Daemon 托管新建子节点，在第一条 report_status 心跳到达前（config_snapshot 仍为 NULL）先走 sync + ack -> 必须拿到 upserts 且 ACK 成功 ──
+    const ecDaemon = makeRealNode("reproec_d", "host_supervisor");
+    expect(await reportStatus(ecDaemon.token, ecDaemon.nodeId, ecDaemon.alias, {
+      role: "host_supervisor",
+      node_secrets_capable: true,
+      secret_grants_capable: true,
+    })).toBe(200);
+    const ecChild = makeRealNode("reproec_c", "opencode-sdk");
+    // 刻意不给 ecChild 发 report_status，并显式确认其 config_snapshot 为 NULL
+    db.run("UPDATE nodes SET config_snapshot = NULL WHERE node_id = ?1", [ecChild.nodeId]);
+    db.run(
+      `INSERT INTO node_daemon_bindings (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp', ?5, 'active', 1, 1)`,
+      [`req_ec_http_${stamp}`, networkId, ecChild.nodeId, ecDaemon.nodeId, ownerId],
+    );
+    const createdEc = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "SECRET_VIS_KEY",
+      target_env_name: "ENV_HTTP_EC",
+      targets: [{ target_type: "daemon", target_id: ecDaemon.nodeId }],
+    });
+    expect(createdEc.status).toBe(200);
+    const gEc = createdEc.body.grants[0].grant_id as string;
+
+    const pullEc = await mcpCall(ecChild.token, "pull_daemon_provider_snapshots", {
+      local_grants: { boot_id: "ec_1", state: [] },
+    });
+    expect(pullEc.body?.ok).toBe(true);
+    expect(pullEc.body?.upserts?.length).toBe(1);
+    expect(pullEc.body?.upserts?.[0]?.grant_id).toBe(gEc);
+
+    const ackEc = await mcpCall(ecChild.token, "ack_daemon_provider_snapshot", {
+      request_id: "sgr_ack",
+      snapshot: {
+        boot_id: "ec_1",
+        applied: [{ grant_id: gEc, env_name: "ENV_HTTP_EC", version: 1, activation: "hot_applied" }],
+      },
+    });
+    expect(ackEc.body?.acked).toBe(1);
+
+    const listEc = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${ecDaemon.nodeId}`);
+    const ecGrant = (listEc.body?.grants ?? []).find((x: any) => x.grant_id === gEc);
+    expect(ecGrant?.sync_state).toBe("synced");
+  });
 });
