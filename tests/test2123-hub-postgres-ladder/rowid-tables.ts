@@ -233,15 +233,37 @@ try {
     JSON.stringify(regDaemon),
   );
 
-  const pullRes = await callTransport("/pull", {
-    expected: { node_id: daemonNodeId, network_id: networkId },
-    capability: SOURCE_FORK_CAPABILITY,
-    instance_id: instanceId,
-  });
+  // Capture the exact order in which `/pull` visits and settles rows from
+  // `session-source-transport.ts:338` (`ORDER BY rowid`). If the production
+  // query lost `ORDER BY rowid` or sorted by `request_id`, `reqSecond`
+  // (`srcf_0000...`) would be visited before `reqFirst` (`srcf_ffff...`).
+  const visitedByPull: string[] = [];
+  const origRun = db.run.bind(db);
+  (db as any).run = (sql: string, params?: any) => {
+    if (sql.includes("UPDATE session_source_transports SET state=") && Array.isArray(params) && typeof params[1] === "string") {
+      visitedByPull.push(params[1]);
+    }
+    return origRun(sql, params);
+  };
+  let pullRes: { status: number; body: any };
+  try {
+    pullRes = await callTransport("/pull", {
+      expected: { node_id: daemonNodeId, network_id: networkId },
+      capability: SOURCE_FORK_CAPABILITY,
+      instance_id: instanceId,
+    });
+  } finally {
+    (db as any).run = origRun;
+  }
   check(
     "POST /api/node-session-control/source/pull executes ORDER BY rowid cleanly",
     pullRes.status === 200 && (pullRes.body as any)?.ok === true,
     JSON.stringify(pullRes),
+  );
+  check(
+    "production /pull handler visits rows in insertion FIFO order (rowid ASC, not request_id)",
+    JSON.stringify(visitedByPull) === JSON.stringify([reqFirst, reqSecond]),
+    `visited=${JSON.stringify(visitedByPull)} want=${JSON.stringify([reqFirst, reqSecond])}`,
   );
 
   const settledStates = db.all<{ request_id: string; state: string }>(

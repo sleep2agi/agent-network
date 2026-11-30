@@ -79,10 +79,10 @@ ALLOWLIST: dict[str, AllowEntry] = {
         reason="A: SQLite-only batched retention delete (db.dialect !== 'sqlite' returns early)",
     ),
     "server/src/migrate-sqlite-to-pg.ts": AllowEntry(
-        max_hits=5,
+        max_hits=7,
         kind="A",
         b_tables=(),
-        reason="A: offline SQLite->PG migrator reading implicit SQLite rowid into PG rowid BIGSERIAL",
+        reason="A: offline SQLite->PG migrator reading implicit SQLite rowid into PG rowid BIGSERIAL (lines 201/202 have 2 matches each)",
     ),
     "server/src/side-thread.ts": AllowEntry(
         max_hits=2,
@@ -206,14 +206,16 @@ def strip_ts_comments(source: str) -> str:
 
 
 def find_rowid_lines(source: str) -> list[tuple[int, str]]:
-    """返回源码中所有非注释命中 `rowid` 的 (1-based 行号, 原行文本)。"""
+    """返回源码中所有非注释命中 `rowid` 的 (1-based 行号, 原行文本)，同一行命中多次按次数计。"""
     raw_lines = source.splitlines()
     stripped_lines = strip_ts_comments(source).splitlines()
     hits: list[tuple[int, str]] = []
     for idx, clean_line in enumerate(stripped_lines):
-        if ROWID_RE.search(clean_line):
+        matches = ROWID_RE.findall(clean_line)
+        if matches:
             raw_text = raw_lines[idx].strip() if idx < len(raw_lines) else clean_line.strip()
-            hits.append((idx + 1, raw_text))
+            for _ in matches:
+                hits.append((idx + 1, raw_text))
     return hits
 
 
@@ -379,7 +381,7 @@ def selftest() -> int:
     check("🔴 新增未登记文件的 rowid ⇒ 判红", r_new.ok, False)
     check("报错点名新文件", any("new-feature.ts:1" in e for e in r_new.errors), True)
 
-    # 负例 2：白名单文件内新增超上限的 rowid ⇒ 必判红
+    # 负例 2：白名单文件内新增超上限的 rowid（含同一行追加第二处）⇒ 必判红
     bad_grew = {
         **valid_files,
         "server/src/mod.ts": (
@@ -390,6 +392,13 @@ def selftest() -> int:
     r_grew = evaluate(bad_grew, mini_allow)
     check("🔴 白名单文件 rowid 超上限 ⇒ 判红", r_grew.ok, False)
     check("报错说明超上限", any("found 2 > max 1" in e for e in r_grew.errors), True)
+
+    bad_same_line = {
+        **valid_files,
+        "server/src/mod.ts": 'const a = "SELECT * FROM inbox ORDER BY rowid"; const b = "SELECT * FROM tasks ORDER BY rowid";\n',
+    }
+    r_same_line = evaluate(bad_same_line, mini_allow)
+    check("🔴 同一行追加第二处 rowid 不能绕过上限 ⇒ 判红", r_same_line.ok, False)
 
     # 负例 3：B 类表未进 PG rowid BIGSERIAL 集合 ⇒ 必判红
     bad_missing_pg = {
@@ -431,7 +440,7 @@ def run() -> int:
     total_cap = sum(e.max_hits for e in ALLOWLIST.values())
     print(
         f"server-rowid-ratchet: scanned {len(files)} file(s); "
-        f"non-comment rowid lines = {total_hits} (cap {total_cap}); "
+        f"non-comment rowid occurrences = {total_hits} (cap {total_cap}); "
         f"PG rowid BIGSERIAL tables = {sorted(res.pg_rowid_tables)}"
     )
 

@@ -293,6 +293,7 @@ run_pg_tests_rc anet_due_reminders_test src/requirement-due-reminders-http.test.
 run_pg_script_rc() {
   local db=$1 script=$2 out rc=0
   out="$(cd /work/server && env -u DATABASE_URL -u COMMHUB_DB \
+    NODE_ENV=test \
     COMMHUB_TEST_PG_URL="postgres://anet_tester:$TEST_PW@127.0.0.1:$PG_PORT/$db" \
     COMMHUB_PG_EXPERIMENTAL=1 \
     bun "$script" 2>&1)" || rc=$?
