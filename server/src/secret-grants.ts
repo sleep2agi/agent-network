@@ -177,15 +177,47 @@ export function expireElapsedSecretGrants(networkId: string, now = Date.now()): 
   return sweepExpiredSecretGrants(networkId, now).expiredCount;
 }
 
+export type VaultGrantUnsupportedReason =
+  | "external_secret_server_unsupported"
+  | "claude_code_cli_unsupported";
+
+export function vaultGrantUnsupportedReason(
+  snap: Record<string, any> | null | undefined,
+  runtime?: string | null,
+): VaultGrantUnsupportedReason | null {
+  const s = snap && typeof snap === "object" ? snap : {};
+  const flags = (s.flags && typeof s.flags === "object") ? s.flags as Record<string, any> : {};
+  if (
+    s.external_secret_server === true
+    || Boolean(flags.opencodeSharedServerUrl)
+    || Boolean(flags.opencodeBorrowedV1)
+    || Boolean(flags.codexAppServerUrl)
+    || Boolean(s.opencodeSharedServerUrl)
+    || Boolean(s.codexAppServerUrl)
+  ) {
+    return "external_secret_server_unsupported";
+  }
+  const rt = String(runtime ?? s.runtime ?? "").trim().toLowerCase();
+  if (rt === "claude-code-cli") {
+    return "claude_code_cli_unsupported";
+  }
+  return null;
+}
+
 function resolveDaemonChildren(networkId: string, daemonId: string): Array<{ node_id: string; alias: string; grants_capable: boolean }> {
   const ownership = buildControllableMap(
     db.all<{ request_id: string; daemon_node_id: string }>("SELECT request_id, daemon_node_id FROM node_create_requests WHERE network_id = ?1", networkId),
     db.all<{ node_id: string; daemon_node_id: string }>("SELECT node_id, daemon_node_id FROM node_daemon_bindings WHERE network_id = ?1 AND status = 'active'", networkId),
   );
-  return db.all<{ node_id: string; alias: string; config_snapshot: string | null }>(
-    "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
+  return db.all<{ node_id: string; alias: string; runtime: string | null; config_snapshot: string | null }>(
+    "SELECT node_id, alias, runtime, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
   )
     .filter(n => ownership.get(n.node_id) === daemonId && typeof n.alias === "string")
+    .filter(n => {
+      let snap: any = null;
+      try { snap = JSON.parse(n.config_snapshot ?? "{}"); } catch {}
+      return vaultGrantUnsupportedReason(snap, n.runtime) === null;
+    })
     .map(n => {
       let capable = false;
       try { capable = JSON.parse(n.config_snapshot ?? "{}").secret_grants_capable === true; } catch {}
@@ -602,13 +634,16 @@ export function createSecretGrants(
   const notifyAliases = new Set<string>();
   const legacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string }> = [];
 
+  // Pre-validate every target atomically before inserting any grants so invalid or unsupported
+  // targets (e.g. external Codex / shared OpenCode / claude-code-cli) fail cleanly without partial writes.
+  const validatedTargets: Array<{ target_type: GrantTargetType; target_id: string; nodeRow: { node_id: string; alias: string; runtime: string | null; config_snapshot: string | null }; snap: any }> = [];
   for (const t of input.targets) {
     if (!t || (t.target_type !== "node" && t.target_type !== "daemon") || typeof t.target_id !== "string" || !t.target_id.trim()) {
       return denied("invalid_grant_targets");
     }
     const targetId = t.target_id.trim();
-    const nodeRow = db.get<{ node_id: string; alias: string; config_snapshot: string | null }>(
-      "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+    const nodeRow = db.get<{ node_id: string; alias: string; runtime: string | null; config_snapshot: string | null }>(
+      "SELECT node_id, alias, runtime, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
       networkId, targetId,
     );
     if (!nodeRow) return denied("target_node_not_found", { target_id: targetId });
@@ -618,6 +653,21 @@ export function createSecretGrants(
     if (t.target_type === "daemon" && snap.role !== "host_supervisor") {
       return denied("target_not_a_daemon", { target_id: targetId });
     }
+    if (t.target_type === "node") {
+      const unsupportedReason = vaultGrantUnsupportedReason(snap, nodeRow.runtime);
+      if (unsupportedReason) {
+        return denied("grant_target_unsupported", {
+          target_id: targetId,
+          alias: nodeRow.alias,
+          reason: unsupportedReason,
+        });
+      }
+    }
+    validatedTargets.push({ target_type: t.target_type, target_id: targetId, nodeRow, snap });
+  }
+
+  for (const { target_type, target_id: targetId, nodeRow, snap } of validatedTargets) {
+    const t = { target_type, target_id: targetId };
 
     const activeExisting = db.get<{ grant_id: string; vault_key: string; delivery_mode: string | null }>(
       `SELECT grant_id, vault_key, delivery_mode FROM secret_grants
@@ -915,29 +965,24 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
   };
 }
 
-function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean } {
-  const row = db.get<{ config_snapshot: string | null }>(
-    "SELECT config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean; unsupportedReason: VaultGrantUnsupportedReason | null } {
+  const row = db.get<{ runtime: string | null; config_snapshot: string | null }>(
+    "SELECT runtime, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
     networkId, nodeId,
   );
-  if (!row?.config_snapshot) return { canAutoConvergeOnBoot: false };
-  try {
-    const snap = JSON.parse(row.config_snapshot) as Record<string, any>;
-    // Fail-closed (Repro AA / AB): ONLY auto-converge on boot_id change when the node explicitly
-    // advertises `launcher_secrets_delegated === true` (set strictly when ANET_SCOPED_SECRETS_DELEGATED=1)
-    // AND is NOT backed by an external long-lived server.
-    if (snap.launcher_secrets_delegated !== true) return { canAutoConvergeOnBoot: false };
-    const flags = (snap.flags && typeof snap.flags === "object") ? snap.flags as Record<string, any> : {};
-    const isExternalSecretServer = snap.external_secret_server === true
-      || Boolean(flags.opencodeSharedServerUrl)
-      || Boolean(flags.opencodeBorrowedV1)
-      || Boolean(flags.codexAppServerUrl)
-      || Boolean(snap.opencodeSharedServerUrl)
-      || Boolean(snap.codexAppServerUrl);
-    return { canAutoConvergeOnBoot: !isExternalSecretServer };
-  } catch {
-    return { canAutoConvergeOnBoot: false };
+  if (!row) return { canAutoConvergeOnBoot: false, unsupportedReason: null };
+  let snap: Record<string, any> | null = null;
+  if (row.config_snapshot) {
+    try { snap = JSON.parse(row.config_snapshot) as Record<string, any>; } catch { snap = null; }
   }
+  const unsupportedReason = vaultGrantUnsupportedReason(snap, row.runtime);
+  if (!snap || snap.launcher_secrets_delegated !== true) {
+    return { canAutoConvergeOnBoot: false, unsupportedReason };
+  }
+  return {
+    canAutoConvergeOnBoot: unsupportedReason === null,
+    unsupportedReason,
+  };
 }
 
 export interface LocalGrantSummary {
@@ -987,26 +1032,32 @@ export function syncSecretGrantsForNode(
 
   // Resolve effective active grants for this node:
   // Direct node grants take precedence over inherited daemon grants for the same env_name.
+  // #5867: Nodes running an external secret server (Codex copresence / shared OpenCode) or
+  // direct claude-code-cli do NOT receive upserts (cannot apply vault grants), while any stale
+  // local entries still receive `deletes` so old files clean up cleanly.
+  const topo = nodeSecretTopology(networkId, nodeId);
   const parentDaemonId = resolveNodeParentDaemon(networkId, nodeId);
   const effectiveByEnv = new Map<string, { grant_id: string; vault_key: string; target_env_name: string; target_type: GrantTargetType; delivery_mode?: string | null }>();
 
-  if (parentDaemonId) {
-    const daemonGrants = db.all<any>(
+  if (!topo.unsupportedReason) {
+    if (parentDaemonId) {
+      const daemonGrants = db.all<any>(
+        `SELECT grant_id, vault_key, target_env_name, target_type, delivery_mode FROM secret_grants
+          WHERE network_id = ?1 AND target_type = 'daemon' AND target_id = ?2 AND status = 'active'`,
+        networkId, parentDaemonId,
+      );
+      for (const g of daemonGrants) {
+        effectiveByEnv.set(g.target_env_name, g);
+      }
+    }
+    const nodeGrants = db.all<any>(
       `SELECT grant_id, vault_key, target_env_name, target_type, delivery_mode FROM secret_grants
-        WHERE network_id = ?1 AND target_type = 'daemon' AND target_id = ?2 AND status = 'active'`,
-      networkId, parentDaemonId,
+        WHERE network_id = ?1 AND target_type = 'node' AND target_id = ?2 AND status = 'active'`,
+      networkId, nodeId,
     );
-    for (const g of daemonGrants) {
+    for (const g of nodeGrants) {
       effectiveByEnv.set(g.target_env_name, g);
     }
-  }
-  const nodeGrants = db.all<any>(
-    `SELECT grant_id, vault_key, target_env_name, target_type, delivery_mode FROM secret_grants
-      WHERE network_id = ?1 AND target_type = 'node' AND target_id = ?2 AND status = 'active'`,
-    networkId, nodeId,
-  );
-  for (const g of nodeGrants) {
-    effectiveByEnv.set(g.target_env_name, g);
   }
 
   // P1-2 (Repro K) + Repro X/Y/AA/AB fail-closed guards + P2-Q:
@@ -1017,7 +1068,6 @@ export function syncSecretGrantsForNode(
   //      pre-2026-11-10 CLI, bare spawn, and missing config_snapshot all stay un-converged), AND
   //   2. The node is NOT backed by an external longer-lived server (shared OpenCode / external codex app-server), AND
   //   3. The grant was NOT last observed as `shadowed` by an outer shell/systemd environment.
-  const topo = nodeSecretTopology(networkId, nodeId);
   if (bootId && topo.canAutoConvergeOnBoot) {
     const nowBoot = Date.now();
     const pendingRestartStates = db.all<{

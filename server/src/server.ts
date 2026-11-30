@@ -5784,7 +5784,7 @@ return Bun.serve({
                 const snap = JSON.parse(r.config_snapshot || "{}");
                 if (snap?.node_secrets_capable === true) nodeCap.add(r.node_id);
                 if (snap?.secrets_hot_capable === true) hotCap.add(r.node_id);
-                if (snap?.secret_grants_capable === true) grantsCap.add(r.node_id);
+                if (snap?.secret_grants_capable === true && snap?.external_secret_server !== true) grantsCap.add(r.node_id);
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
@@ -8529,6 +8529,17 @@ return Bun.serve({
         const role = netRoles.get(r.network_id);
         return role === "owner" || role === "admin";
       };
+      // #5867: Secret key names (such as missing_secret_keys after an exit-75 restart) are strictly
+      // owner/admin-only — regular members, viewers, and node tokens never receive them.
+      const callerIsHuman = restAuth ? isHumanToken(restAuth.tokenId) : false;
+      const canViewSecretMeta = (r: Record<string, any>): boolean => {
+        if (!restAuth || restAuth.networkId || !callerIsHuman) return false;
+        if (isAdmin) return true;
+        if (!r.network_id) return false;
+        if (!netRoles.has(r.network_id)) netRoles.set(r.network_id, getUserNetworkRole(restAuth.userId, r.network_id));
+        const role = netRoles.get(r.network_id);
+        return role === "owner" || role === "admin";
+      };
       const management = lifecycleUser ? lifecycleProjections(restScope) : null;
       // #5125 —— 逐行判定「这个人能不能看这台节点的工作目录」。
       // 口径比 canUserManageNode 更严：那一层是「不额外拦没有授权的人」，这里必须**默认拒绝**——
@@ -8713,6 +8724,23 @@ return Bun.serve({
           opencode_mode: opencodeMode,
           opencode_server: opencodeServer,
           launched_by_cli_version: launchedByCliVersion,
+          ...(() => {
+            const flags = (parsedSnapshot?.flags && typeof parsedSnapshot.flags === "object") ? parsedSnapshot.flags : {};
+            const isExt = parsedSnapshot?.external_secret_server === true
+              || Boolean(flags.opencodeSharedServerUrl)
+              || Boolean(flags.opencodeBorrowedV1)
+              || Boolean(flags.codexAppServerUrl)
+              || Boolean(parsedSnapshot?.opencodeSharedServerUrl)
+              || Boolean(parsedSnapshot?.codexAppServerUrl);
+            return isExt ? { external_secret_server: true } : {};
+          })(),
+          ...(() => {
+            if (!canViewSecretMeta(r)) return {};
+            const rawMissing = parsedSnapshot?.missing_secret_keys;
+            if (!Array.isArray(rawMissing)) return {};
+            const cleaned = rawMissing.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 64);
+            return cleaned.length > 0 ? { missing_secret_keys: cleaned } : {};
+          })(),
           lifecycle_controllable,
           lifecycle_daemon_node_id: controllable.get(r.node_id) ?? null,
           ...(management ? (management.get(r.node_id) ?? { managed: "none", adoption: null }) : {}),

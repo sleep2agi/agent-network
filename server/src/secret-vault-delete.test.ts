@@ -555,11 +555,10 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
       secret_grants_capable: true,
       launched_by_cli_version: "0.9.0-preview.314",
     });
-    // 2) 外置长寿服务（external_secret_server: true，如共享 OpenCode / 外置 codex app-server）
+    // 2) 外置长寿服务（历史已授权节点后改为 external_secret_server: true，如共享 OpenCode / 外置 codex app-server）
     const nExtSrv = makeNode(uid("node_ext_srv"), {
       secret_grants_capable: true,
       launcher_secrets_delegated: true,
-      external_secret_server: true,
     });
     // 3) 吊销时上报 shadowed（外层环境变量遮蔽）
     const nShadow = makeNode(uid("node_shadow"), {
@@ -577,6 +576,11 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
       target_env_name: "ENV_XY_2",
       targets: [{ target_type: "node", target_id: nExtSrv }],
     }) as any).grants[0].grant_id;
+    // 授权建立后节点切到外置长寿服务（新授权会直接被 #5867 拒绝，此处验证历史遗留授权仍不误收敛）
+    db.run(
+      "UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2",
+      [JSON.stringify({ node_secrets_capable: true, launcher_secrets_delegated: true, external_secret_server: true }), nExtSrv],
+    );
     const gSh = (createSecretGrants(human(owner), {
       vault_key: "REPRO_XY_KEY",
       target_env_name: "ENV_XY_3",
@@ -680,5 +684,85 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
     syncSecretGrantsForNode(nodeCaller(nAB), [], { bootId: "b2" });
     expect((listSecretGrants(human(owner), { target_id: nAA, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
     expect((listSecretGrants(human(owner), { target_id: nAB, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
+  });
+
+  test("#5867 (a)：外置/共享服务节点与 claude-code-cli 直跑节点原子拒绝授权，且不通过 daemon 继承误下发 upserts", () => {
+    vaultUpsert(net, "HARDEN_5867_KEY", "val_5867_1");
+    const nValid = makeNode(uid("node_valid_5867"), { launcher_secrets_delegated: true });
+    const nExtFlag = makeNode(uid("node_ext_flag"), { external_secret_server: true });
+    const nCodexExt = makeNode(uid("node_codex_ext"), { flags: { codexAppServerUrl: "ws://127.0.0.1:4500" } });
+    const nOcShared = makeNode(uid("node_oc_shared"), { flags: { opencodeSharedServerUrl: "http://127.0.0.1:4096" } });
+    const nOcBorrowed = makeNode(uid("node_oc_borrowed"), { flags: { opencodeBorrowedV1: true } });
+    const nClaudeCli = uid("node_claude_cli");
+    db.run(
+      "INSERT INTO nodes(node_id,node_name,alias,network_id,runtime,config_snapshot) VALUES(?1,?1,?1,?2,'claude-code-cli',?3)",
+      [nClaudeCli, net, JSON.stringify({ node_secrets_capable: true, secret_grants_capable: true })],
+    );
+
+    // 1) 每个不支持节点都必须拒绝并携带准确 reason
+    for (const [id, wantReason] of [
+      [nExtFlag, "external_secret_server_unsupported"],
+      [nCodexExt, "external_secret_server_unsupported"],
+      [nOcShared, "external_secret_server_unsupported"],
+      [nOcBorrowed, "external_secret_server_unsupported"],
+      [nClaudeCli, "claude_code_cli_unsupported"],
+    ] as const) {
+      const res = createSecretGrants(human(owner), {
+        vault_key: "HARDEN_5867_KEY",
+        target_env_name: "ENV_5867",
+        targets: [{ target_type: "node", target_id: id }],
+      }) as any;
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe("grant_target_unsupported");
+      expect(res.target_id).toBe(id);
+      expect(res.reason).toBe(wantReason);
+    }
+
+    // 2) 混合有效目标与不支持目标必须原子失败（零部分写入）
+    const mixed = createSecretGrants(human(owner), {
+      vault_key: "HARDEN_5867_KEY",
+      target_env_name: "ENV_5867",
+      targets: [
+        { target_type: "node", target_id: nValid },
+        { target_type: "node", target_id: nCodexExt },
+      ],
+    }) as any;
+    expect(mixed.ok).toBe(false);
+    expect(mixed.error).toBe("grant_target_unsupported");
+    expect((listSecretGrants(human(owner), { vault_key: "HARDEN_5867_KEY", include_inactive: true }) as any).grants).toEqual([]);
+
+    // 3) Daemon 级授权不能误通知或向不支持子节点下发 upserts，但仍能下发 deletes 清理历史残留
+    const daemonId = makeNode(uid("daemon_5867"), { role: "host_supervisor" });
+    db.run(
+      `INSERT INTO node_daemon_bindings (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp', ?5, 'active', 1, 1),
+              (?6, ?2, ?7, ?4, '/tmp', ?5, 'active', 1, 1),
+              (?8, ?2, ?9, ?4, '/tmp', ?5, 'active', 1, 1)`,
+      [uid("req_v"), net, nValid, daemonId, owner, uid("req_ext"), nCodexExt, uid("req_cli"), nClaudeCli],
+    );
+    const dg = createSecretGrants(human(owner), {
+      vault_key: "HARDEN_5867_KEY",
+      target_env_name: "ENV_5867_D",
+      targets: [{ target_type: "daemon", target_id: daemonId }],
+    }) as any;
+    expect(dg.ok).toBe(true);
+    expect(dg.notify_aliases).toContain(nValid);
+    expect(dg.notify_aliases).not.toContain(nCodexExt);
+    expect(dg.notify_aliases).not.toContain(nClaudeCli);
+
+    const syncValid = syncSecretGrantsForNode(nodeCaller(nValid), []) as any;
+    expect(syncValid.upserts.length).toBe(1);
+
+    const syncExt = syncSecretGrantsForNode(nodeCaller(nCodexExt), [
+      { grant_id: "g_stale_ext", env_name: "ENV_5867_D", version: 1 },
+    ]) as any;
+    expect(syncExt.upserts).toEqual([]);
+    expect(syncExt.deletes).toEqual([{ grant_id: "g_stale_ext", env_name: "ENV_5867_D" }]);
+
+    const syncCli = syncSecretGrantsForNode(nodeCaller(nClaudeCli), [
+      { grant_id: "g_stale_cli", env_name: "ENV_5867_D", version: 1 },
+    ]) as any;
+    expect(syncCli.upserts).toEqual([]);
+    expect(syncCli.deletes).toEqual([{ grant_id: "g_stale_cli", env_name: "ENV_5867_D" }]);
   });
 });
