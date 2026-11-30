@@ -2,7 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { wireOpenCodeV2NativeProviders } from "./opencode-v2-native-provider";
+import {
+  formatSkippedProviderTurnError,
+  unavailableModelsForSkippedProviders,
+  wireOpenCodeV2NativeProviders,
+} from "./opencode-v2-native-provider";
 
 const SECRET = "sk-test-provider-value";
 
@@ -117,6 +121,83 @@ describe("OpenCode V2 native provider passthrough", () => {
       });
       expect(child.DEEPSEEK_API_KEY).toBeUndefined();
       expect(JSON.parse(child.OPENCODE_CONFIG_CONTENT!).providers).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("first start fails closed on missing key; restart degrade skips only missing provider and keeps healthy providers", () => {
+    const dir = join(tmpdir(), `oc-v2-provider-${process.pid}-degrade`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { mode: 0o700 });
+    try {
+      writeConfig(dir, {
+        providers: {
+          primary: {
+            name: "Primary",
+            env: ["PRIMARY_API_KEY", "PRIMARY_PARTIAL_KEY"],
+            models: { "primary-model": { name: "primary-model" } },
+          },
+          backup: {
+            name: "Backup",
+            env: ["BACKUP_API_KEY"],
+            models: { "backup-model": { name: "backup-model" } },
+          },
+        },
+      });
+      const firstStartChild: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: "{}" };
+      expect(() => wireOpenCodeV2NativeProviders(firstStartChild, {
+        workDir: dir,
+        parentEnv: { PRIMARY_PARTIAL_KEY: "partial-only", BACKUP_API_KEY: SECRET },
+        configEnvKeys: ["PRIMARY_API_KEY", "PRIMARY_PARTIAL_KEY", "BACKUP_API_KEY"],
+      })).toThrow(/references PRIMARY_API_KEY, but that variable is not set/);
+      expect(firstStartChild.BACKUP_API_KEY).toBeUndefined();
+
+      const restartChild: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: "{}" };
+      const res = wireOpenCodeV2NativeProviders(restartChild, {
+        workDir: dir,
+        parentEnv: { PRIMARY_PARTIAL_KEY: "partial-only", BACKUP_API_KEY: SECRET },
+        configEnvKeys: ["PRIMARY_API_KEY", "PRIMARY_PARTIAL_KEY", "BACKUP_API_KEY"],
+        allowMissingCredentials: true,
+      });
+      expect(res.wiredProviders).toEqual(["backup"]);
+      expect(res.skippedProviders).toEqual([
+        { providerId: "primary", missingEnvKeys: ["PRIMARY_API_KEY"], modelIds: ["primary-model"] },
+      ]);
+      // Healthy provider wired; broken provider omitted completely (no partial credentials leaked!)
+      expect(restartChild.BACKUP_API_KEY).toBe(SECRET);
+      expect(restartChild.PRIMARY_API_KEY).toBeUndefined();
+      expect(restartChild.PRIMARY_PARTIAL_KEY).toBeUndefined();
+      const inline = JSON.parse(restartChild.OPENCODE_CONFIG_CONTENT!);
+      expect(Object.keys(inline.providers)).toEqual(["backup"]);
+      expect(unavailableModelsForSkippedProviders(res.skippedProviders, "primary/primary-model")).toEqual([
+        "primary/primary-model",
+      ]);
+
+      const errPrimary = formatSkippedProviderTurnError("primary/primary-model", res.skippedProviders);
+      expect(errPrimary).not.toBeNull();
+      expect(errPrimary!.userReplyText).toContain("primary/primary-model");
+      expect(errPrimary!.userReplyText).toContain("缺少所需密钥");
+      expect(errPrimary!.userReplyText).not.toContain("PRIMARY_API_KEY");
+      expect(errPrimary!.userReplyText).not.toContain(SECRET);
+      expect(formatSkippedProviderTurnError("backup/backup-model", res.skippedProviders)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("security checks still fail closed even when allowMissingCredentials is true", () => {
+    const dir = join(tmpdir(), `oc-v2-provider-${process.pid}-degrade-sec`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { mode: 0o700 });
+    try {
+      writeConfig(dir, { providers: { custom: { env: ["UNDECLARED_KEY"] } } });
+      expect(() => wireOpenCodeV2NativeProviders({ OPENCODE_CONFIG_CONTENT: "{}" }, {
+        workDir: dir,
+        parentEnv: {},
+        configEnvKeys: [],
+        allowMissingCredentials: true,
+      })).toThrow(/not a config\.json env key/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

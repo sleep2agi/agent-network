@@ -8767,6 +8767,15 @@ return Bun.serve({
             const cleaned = rawMissing.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 64);
             return cleaned.length > 0 ? { missing_secret_keys: cleaned } : {};
           })(),
+          ...(() => {
+            const rawUnavail = parsedSnapshot?.unavailable_models;
+            if (!Array.isArray(rawUnavail)) return {};
+            const cleaned = rawUnavail
+              .filter((m: unknown) => typeof m === "string" && /^[A-Za-z0-9._:/@*-]{1,128}$/.test(m.trim()))
+              .map((m: string) => m.trim())
+              .slice(0, 32);
+            return cleaned.length > 0 ? { unavailable_models: cleaned } : {};
+          })(),
           lifecycle_controllable,
           lifecycle_daemon_node_id: controllable.get(r.node_id) ?? null,
           ...(management ? (management.get(r.node_id) ?? { managed: "none", adoption: null }) : {}),

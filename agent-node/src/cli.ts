@@ -12,6 +12,11 @@
  */
 
 import { opencodeModelEffectiveSnapshot } from "./opencode-model-effective";
+import {
+  formatSkippedProviderTurnError,
+  unavailableModelsForSkippedProviders,
+  type SkippedOpenCodeV2Provider,
+} from "./runtime/opencode-v2-native-provider";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -702,6 +707,7 @@ const nodeSecretsDir = configFilePath && basename(configFilePath) === "config.js
 const LAUNCHER_SECRET_HANDSHAKE = resolveLauncherSecretHandshake(RAW_LAUNCHER_SECRET_HANDSHAKE, fileConfig.node_id);
 const IS_RESPAWNED_GENERATION = LAUNCHER_SECRET_HANDSHAKE.isRespawnedGeneration;
 const missingRespawnSecretKeys = new Set<string>(LAUNCHER_SECRET_HANDSHAKE.missingRespawnSecretKeys);
+let opencodeSkippedProviders: SkippedOpenCodeV2Provider[] = [];
 let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
 let bootOuterEnvKeys: ReadonlySet<string> = new Set();
 let bootShadowedSecretKeys: ReadonlySet<string> = new Set();
@@ -2280,11 +2286,14 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     loginDead: claudeLoginDead,
   });
   const activeMissingSecretKeys = [...missingRespawnSecretKeys].filter((k) => !process.env[k]).sort();
+  const unavailableModels = unavailableModelsForSkippedProviders(opencodeSkippedProviders, opencodeEffectiveModel || MODEL);
   // #5867: Keep exact missing secret key names OUT of sessions.task (visible to normal members/viewers);
   // surface a key-name-free status message here and publish exact names only in admin-gated config_snapshot.
   const task = !baseTask && status === "idle" && getInFlightCount() === 0
-    ? (activeMissingSecretKeys.length > 0
-      ? "缺少运行所需密钥（请联系管理员重新授权）"
+    ? (activeMissingSecretKeys.length > 0 || unavailableModels.length > 0
+      ? (unavailableModels.length > 0
+        ? `缺少运行所需密钥，模型 ${unavailableModels.join("、")} 暂不可用（请联系管理员重新授权）`
+        : "缺少运行所需密钥（请联系管理员重新授权）")
       : (respawnScopedReadError ? "密钥存储读取失败（节点保持在线等待恢复）" : baseTask))
     : baseTask;
   const activeSessionId = resolveReportedSessionId({
@@ -2412,6 +2421,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
             : {}),
           ...(externalSecretServer ? { external_secret_server: true } : {}),
           ...(activeMissingSecretKeys.length > 0 ? { missing_secret_keys: activeMissingSecretKeys } : {}),
+          ...(unavailableModels.length > 0 ? { unavailable_models: unavailableModels } : {}),
           ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
         };
       })() : {}),
@@ -4950,6 +4960,22 @@ async function processWithOpencode(
   debug(`[${OPENCODE_PROCESS_BUNDLE_MARKER}] dispatch`);
   if (opencodeMode === "copresence") {
     const runtime = await ensureOpencodeCopresenceRuntime();
+    if (opencodeSkippedProviders.length > 0) {
+      let activeModel: string | undefined = opencodeEffectiveModel || MODEL;
+      try {
+        const sel = await (runtime as any)?.selectedSessionModel?.(runtime.sessionId);
+        if (sel && typeof sel.providerID === "string" && typeof sel.id === "string" && sel.providerID && sel.id) {
+          activeModel = `${sel.providerID}/${sel.id}`;
+        }
+      } catch { /* fall back to cached effective / configured model */ }
+      const skippedErr = formatSkippedProviderTurnError(activeModel, opencodeSkippedProviders);
+      if (skippedErr) {
+        const err: any = new Error(skippedErr.userReplyText);
+        err.code = "opencode_provider_secret_missing";
+        err.userReplyText = skippedErr.userReplyText;
+        throw err;
+      }
+    }
     // #1879 ③ —— 归属：这条排队项是谁的（task id + 提交者）。
     const queueOwner = { taskId: taskId ?? null, sender: _from || null };
     const outcome = await runtime.submit(task, currentOpencodeTimeout().valueMs, _from, {
@@ -5153,6 +5179,7 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
         nonce: process.env.ANET_SOURCE_RESUME_NONCE, binary: INITIAL_OPENCODE_BIN!, model: MODEL,
         expectedVersion: fileConfig.sourceDelivery.expected_version, sessionId: opencodeSessionId!, newSession: NEW_SESSION, nodeId: NODE_ID });
     }
+    opencodeSkippedProviders = [];
     const opened = sourceOpened ?? await openOpenCodeCopresenceRuntime({
       // #543 — V1 nodes pass the V1 backend, i.e. exactly the pre-#543 default.
       backend: opencodeBackendFor(OPENCODE_GENERATION ?? "v1"),
@@ -5171,6 +5198,20 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       ...(borrowed ? { borrowedV1: borrowed } : {
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`, commhubToken: AUTH_TOKEN, commhubAlias: ALIAS,
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
+        allowMissingProviderCredentials: IS_RESPAWNED_GENERATION,
+        onSkippedNativeProviders: (skipped) => {
+          opencodeSkippedProviders = [...skipped];
+          const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
+          for (const entry of skipped) {
+            for (const envKey of entry.missingEnvKeys) {
+              const rawRef = cfgEnv && cfgEnv[envKey] && typeof cfgEnv[envKey] === "object"
+                ? (cfgEnv[envKey] as { _envRef?: unknown })._envRef
+                : undefined;
+              const rootKey = typeof rawRef === "string" && rawRef.trim() ? rawRef.trim() : envKey;
+              missingRespawnSecretKeys.add(rootKey);
+            }
+          }
+        },
         sharedServer,
         resumeSessionId: opencodeSessionId,
         reconcileResumedModel: reconcileDecision,

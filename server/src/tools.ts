@@ -1109,6 +1109,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         launcher_secrets_delegated: z.boolean().optional().catch(undefined),
         external_secret_server: z.boolean().optional().catch(undefined),
         missing_secret_keys: z.array(z.string()).optional().catch(undefined),
+        unavailable_models: z.array(z.string()).optional().catch(undefined),
         respawn_secret_read_error: z.string().optional().catch(undefined),
         // RFC-026 §9.3 / #338 PR3 — daemon self-declare nested under
         // `daemon_capabilities` (canonical shape per existing hub reads
@@ -8201,6 +8202,14 @@ export function trustedConfigSnapshotForNode(
       .slice(0, 64);
     if (cleaned.length > 0) copy.missing_secret_keys = cleaned;
     else delete copy.missing_secret_keys;
+  }
+  if (Array.isArray(copy.unavailable_models)) {
+    const cleaned = copy.unavailable_models
+      .filter((m): m is string => typeof m === "string" && /^[A-Za-z0-9._:/@*-]{1,128}$/.test(m.trim()))
+      .map((m) => m.trim())
+      .slice(0, 32);
+    if (cleaned.length > 0) copy.unavailable_models = cleaned;
+    else delete copy.unavailable_models;
   }
   if (typeof copy.respawn_secret_read_error === "string") {
     const trimmed = copy.respawn_secret_read_error.trim().slice(0, 120);
