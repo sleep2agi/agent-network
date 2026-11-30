@@ -39,6 +39,7 @@ import {
 import { skillRootsForRuntime } from "./node-skills.js";
 import { readScopedNodeEnv } from "../shared/scoped-secret-env.js";
 import { nodeDirNameFor } from "../shared/node-name.js";
+import { writeOpencodeRuntimeBinding } from "../shared/opencode-runtime-binding.js";
 
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
@@ -74,12 +75,13 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
   "opencode_binding", "non_ascii_parent", "after_spawn", "review stale success", "review stale share success", "review stale rollback", "review adopted conflict",
   "review cwd success", "review cwd rollback", "review config claude", "review config codex", "review config opencode",
   "review redact", "review private parent", "review replaced config", "review registry edit", "review scoped edit",
-  "review no pid", "review publish collision", "review source directory"]) {
-  test.skipIf(!process.getuid && ["review private parent", "review scoped edit"].includes(fault))(`Fork transaction: ${fault}`, async () => {
+  "review no pid", "review publish collision", "review source directory", "detail missing pin", "detail writable bin",
+  "detail stale binding", "detail secrets_env", "detail copy_secrets", "detail write_config", "detail local warn"]) {
+  test.skipIf(!process.getuid && ["review private parent", "review scoped edit", "detail writable bin", "detail copy_secrets"].includes(fault))(`Fork transaction: ${fault}`, async () => {
     const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-transaction-"));
     const home = join(root, "home"), daemon = join(home, "daemon");
     const cwd = fault.startsWith("review cwd") || fault === "review config codex";
-    const share = fault.startsWith("review cwd") || ["share_source", "review stale share success", "review config claude", "review config opencode", "review private parent", "review source directory"].includes(fault);
+    const share = fault.startsWith("review cwd") || ["share_source", "review stale share success", "review config claude", "review config opencode", "review private parent", "review source directory", "detail stale binding"].includes(fault);
     const source = cwd ? daemon : fault === "non_ascii_parent" ? join(home, "中文", "source") : join(home, "source");
     const srcDir = join(source, ".anet", "nodes", "source");
     const daemonDir = join(daemon, ".anet", "nodes", "daemon");
@@ -90,7 +92,7 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
       writeFileSync(path, body, { mode: 0o600 });
     };
     const runtime = ["codex_config", "review config codex"].includes(fault) ? "codex-app-server"
-      : ["opencode_binding", "review config opencode"].includes(fault) ? "opencode-cli" : "claude-agent-sdk";
+      : ["opencode_binding", "review config opencode", "detail stale binding"].includes(fault) ? "opencode-cli" : "claude-agent-sdk";
     const canCopySecrets = process.platform !== "win32";
     const registry = join(daemon, ".anet", "child-workdirs.json"), scoped = join(daemonDir, "scoped-secrets.json");
     const target = share ? source : cwd ? join(daemon, "clone-work", "cloned") : join(home, "source-2");
@@ -124,10 +126,14 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
       put(join(source, ".agents", "skills", "fixture", "SKILL.md"), "fixture\n");
       const bin = join(root, "pkg", "bin", "anet.cjs");
       put(bin, "#!/usr/bin/env node\n// anet 的 bin 入口垫片\n// PARSE_FLOOR\n");
-      chmodSync(bin, 0o755);
+      chmodSync(bin, fault === "detail writable bin" ? 0o777 : 0o755);
       put(join(root, "pkg", "package.json"), JSON.stringify({ name: "@sleep2agi/agent-network", bin: { anet: "bin/anet.cjs" } }));
       const pin = join(root, "path.conf");
-      if (fault !== "bin") put(pin, `ANET_BIN_ABS=${bin}\n`);
+      if (fault !== "bin" && fault !== "detail missing pin") put(pin, `ANET_BIN_ABS=${bin}\n`);
+      if (fault === "detail stale binding") {
+        mkdirSync(child, { recursive: true, mode: 0o700 });
+        writeOpencodeRuntimeBinding(child, home);
+      }
       process.env.HOME = home;
       process.env.ANET_DAEMON_PATH_CONF = pin;
       delete process.env.ANET_BIN_ABS;
@@ -157,12 +163,15 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
         }) as typeof fs.realpathSync.native);
       }
       const acks: Record<string, unknown>[] = [];
+      const warnings: string[] = [];
+      const canary = "fixture-only-fake-key-for-fork-warning";
+      const sensitive = ["detail secrets_env", "detail copy_secrets", "detail write_config"].includes(fault);
       let starts = 0;
       const stage = fault === "share_source" || fault === "existing_scoped_entry" || (fault === "copy_secrets" && !canCopySecrets) ? "secrets_env"
         : fault === "opencode_binding" ? "write_config" : fault;
       await handleCloneNodeDoorbell({ request_id: "cr_transaction" }, {
         workDir: daemon, hubUrl: "https://hub.example", providerScope: { alias: "daemon", daemonId: "node_daemon", networkId: "net_fixture" },
-        log: () => {}, warn: () => {}, serializeEnvLocal: serializeEnvLocalDaemon,
+        log: () => {}, warn: msg => warnings.push(msg), serializeEnvLocal: serializeEnvLocalDaemon,
         callCommHub: async (tool, args) => {
           if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }
           return { ok: true, child_token: NEW_TOKEN, node_spec: { name: fault === "review source directory" ? "source" : "cloned" }, env_blob: { EXTRA: "fixture" },
@@ -179,6 +188,8 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
         },
         capabilityCheckMs: 0,
       }, reached => {
+        if (sensitive && fault === `detail ${reached}`) throw Error(`synthetic exception: ${canary}`);
+        if (fault === "detail local warn" && reached === "workdir_registry") throw Error("local fixture registry cause");
         if (reached === "workdir_registry" && ["review stale rollback", "review cwd rollback"].includes(fault)) {
           registrationBeforeRollback = JSON.parse(readFileSync(registry, "utf8")).cloned;
           throw Error("fixture stop after registration");
@@ -202,6 +213,30 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
         if (fault !== "bin" && fault !== "fork_start" && reached === stage) throw Error(`injected ${reached}`);
       });
       expect(acks).toHaveLength(1);
+      if (fault.startsWith("detail ")) {
+        expect(acks[0]?.status).toBe("failed");
+        expect(starts).toBe(0);
+        const ack = String(acks[0]?.error);
+        if (fault === "detail missing pin" || fault === "detail writable bin") {
+          expect(ack).toStartWith("bin: anet_bin_unsafe_path:");
+          expect(ack).toContain("Fix:");
+          expect(ack).toContain(fault === "detail missing pin" ? pin : bin);
+        } else if (fault === "detail stale binding") {
+          expect(ack).toBe("write_config: Choose a new name for the Fork.");
+        } else if (sensitive) {
+          const stage = fault.slice("detail ".length);
+          expect(ack).toStartWith(`${stage}:`);
+          expect(ack).not.toContain(canary);
+          expect(warnings.join("\n")).not.toContain(canary);
+          expect(warnings).toContain(`[clone-node] ${stage}: Fork could not write private node state.`);
+        } else {
+          expect(ack).toContain("local daemon log");
+          expect(ack).not.toContain("local fixture registry cause");
+          expect(warnings).toContain("[clone-node] workdir_registry: local fixture registry cause");
+        }
+        expect(forkSnapshot(root)).toEqual(before);
+        return;
+      }
       if (fault.startsWith("review ")) {
         expect(String(acks[0]?.error ?? "")).not.toContain(root);
         expect(starts).toBe(success || fault === "review no pid" ? 1 : 0);
@@ -222,6 +257,7 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
           if (fault === "review adopted conflict") expect(String(acks[0]?.error)).toContain("adopt_registry_conflict");
           if (fault === "review private parent") expect(String(acks[0]?.error)).toContain("Make the folder writable only by you");
           if (fault === "review redact") expect(String(acks[0]?.error)).toStartWith("write_config: EACCES:");
+          if (fault === "review no pid") expect(acks[0]?.error).toBe("fork_start: The launcher did not start. Check that anet can run, then retry Fork.");
           if (fault === "review registry edit") expect(readFileSync(registry, "utf8")).toBe(foreign);
           else expect(readFileSync(registry, "utf8")).toBe(original);
           if (fault === "review scoped edit") expect(readFileSync(scoped, "utf8")).toBe(foreign);

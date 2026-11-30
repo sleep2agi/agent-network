@@ -228,7 +228,15 @@ function recordCloneRegistry(workDir: string, alias: string, workdir: string, cr
   });
 }
 
-function forkFailureDetail(error: unknown): string {
+function forkFailureDetail(error: unknown, phase?: string): string {
+  const message = error instanceof Error ? error.message : undefined;
+  // The trusted CLI pin diagnostic is intentionally actionable, like create_node.
+  if (phase === "bin" && message?.startsWith("anet_bin_unsafe_path:")) return message;
+  if (phase === "fork_start" && message === "child process was not created") {
+    return "The launcher did not start. Check that anet can run, then retry Fork.";
+  }
+  if (phase === "write_config" && (message === "OpenCode Fork refuses an existing node config" ||
+      message === "OpenCode Fork refuses an existing runtime binding")) return "Choose a new name for the Fork.";
   if (error instanceof WorkdirError) {
     if (error.code === "workdir_not_ascii") return "请选一个全英文的文件夹";
     return /^[a-z_]+$/.test(error.code) ? `${error.code}: Choose another folder and retry Fork.` : "Choose another folder and retry Fork.";
@@ -237,10 +245,10 @@ function forkFailureDetail(error: unknown): string {
   if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,39}$/.test(code)) {
     return `${code}: Check folder permissions or choose another folder, then retry Fork.`;
   }
-  switch (error instanceof Error ? error.message : undefined) {
+  switch (message) {
     case "clone_parent_not_private": return "clone_parent_not_private: Make the folder writable only by you, or choose another name and retry Fork.";
     case "adopt_registry_conflict": return "adopt_registry_conflict: Choose a name not used by an adopted node and retry Fork.";
-    default: return "Fork could not finish. Check folder permissions or choose another name and retry.";
+    default: return "Fork could not finish. Check the [clone-node] line in the local daemon log, then retry Fork.";
   }
 }
 
@@ -1323,8 +1331,12 @@ export async function handleCloneNodeDoorbell(
     if (childPid > 0) process.kill(childPid, 0);
   } catch (e: unknown) {
     if (!spawned) cleanup();
+    const sensitive = phase === "secrets_env" || phase === "copy_secrets" || phase === "write_config";
+    const localDetail = sensitive ? "Fork could not write private node state."
+      : e instanceof Error ? e.message : typeof e === "string" ? e : "Unknown error.";
+    deps.warn(`[clone-node] ${phase}: ${localDetail}`);
     await deps.callCommHub("ack_create_request", {
-      request_id, status: "failed", error: `${phase}: ${forkFailureDetail(e)}`,
+      request_id, status: "failed", error: `${phase}: ${forkFailureDetail(e, phase)}`,
     }).catch(() => {});
     return;
   }
