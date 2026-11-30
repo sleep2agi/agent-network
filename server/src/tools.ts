@@ -1103,6 +1103,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         secrets_hot_capable: z.boolean().optional(),
         // ANet Hub Phase 2 — node supports persistent secret_grants sync (vault-grants.json).
         secret_grants_capable: z.boolean().optional(),
+        // P1 ② — when present (e.g. OpenCode V1/V2), restricts vault grants to the exact
+        // env var names that can actually reach the runtime's child process. Empty array []
+        // means restricted to zero deliverable keys (distinct from omitted = unrestricted).
+        // Uses z.unknown().optional() to keep tools/list compact; sanitized in trustedConfigSnapshotForNode.
+        secret_grants_deliverable_keys: z.unknown().optional(),
         // #5867 / #4001 — preserve secret-topology & missing-key diagnostics through Zod object parsing
         // (unknown keys are otherwise silently stripped). `.catch(undefined)` prevents a malformed field
         // from ever rejecting the node's heartbeat; bounds are enforced in trustedConfigSnapshotForNode.
@@ -8226,6 +8231,16 @@ export function trustedConfigSnapshotForNode(
       .slice(0, 32);
     if (cleaned.length > 0) copy.unavailable_models = cleaned;
     else delete copy.unavailable_models;
+  }
+  if (Array.isArray(copy.secret_grants_deliverable_keys)) {
+    const cleaned = [...new Set(
+      copy.secret_grants_deliverable_keys
+        .filter((k): k is string => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k)),
+    )].sort().slice(0, 64);
+    // Preserve empty [] — it explicitly encodes "restricted to 0 deliverable keys" (e.g. OpenCode V1).
+    copy.secret_grants_deliverable_keys = cleaned;
+  } else {
+    delete copy.secret_grants_deliverable_keys;
   }
   if (typeof copy.respawn_secret_read_error === "string") {
     const trimmed = copy.respawn_secret_read_error.trim().slice(0, 120);
