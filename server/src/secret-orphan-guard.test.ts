@@ -73,7 +73,8 @@ describe("P1 ③ / ④b Hub orphan-child fail-closed guard", () => {
     expect((listSecretGrants(h, { target_id: nodeId, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
 
     // Once the orphan is actually terminated (hasLiveOrphanChild=false) -> converges to revoked_cleaned!
-    syncSecretGrantsForNode(nc, [], { bootId: "boot_sigkill_2", hasLiveOrphanChild: false });
+    const syncAfterReap = syncSecretGrantsForNode(nc, [], { bootId: "boot_sigkill_2", hasLiveOrphanChild: false }) as any;
     expect((listSecretGrants(h, { target_id: nodeId, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_cleaned");
+    expect(syncAfterReap.revoked_env_names).toEqual(["ORPHAN_TEST_KEY"]);
   });
 });

@@ -8767,6 +8767,21 @@ return Bun.serve({
             const cleaned = rawMissing.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 64);
             return cleaned.length > 0 ? { missing_secret_keys: cleaned } : {};
           })(),
+          ...(() => {
+            const state = parsedSnapshot?.vault_sync_boot_state;
+            const validState = state === "synced" || state === "offline_fallback" || state === "timeout_fallback"
+              ? state
+              : undefined;
+            const liveOrphans = typeof parsedSnapshot?.live_orphan_children === "number"
+              && Number.isInteger(parsedSnapshot.live_orphan_children)
+              && parsedSnapshot.live_orphan_children > 0
+              ? Math.min(64, parsedSnapshot.live_orphan_children)
+              : undefined;
+            return {
+              ...(validState ? { vault_sync_boot_state: validState } : {}),
+              ...(liveOrphans ? { live_orphan_children: liveOrphans } : {}),
+            };
+          })(),
           lifecycle_controllable,
           lifecycle_daemon_node_id: controllable.get(r.node_id) ?? null,
           ...(management ? (management.get(r.node_id) ?? { managed: "none", adoption: null }) : {}),

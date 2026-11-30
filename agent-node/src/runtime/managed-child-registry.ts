@@ -20,16 +20,61 @@
 //    the registry and is returned in `stillAlive` so the node reports `has_live_orphan_child`
 //    and refuses to claim `revoked_cleaned`.
 
+import { execFileSync } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteJson } from "./config-apply.js";
 import { LAUNCH_HEALTH_FILE, readLiveProcess } from "./opencode-copresence/launcher-health.js";
 import {
-  readProcessGroupIdentity,
   sameLinuxProcessGroupIdentity,
   type LinuxProcessGroupIdentity,
 } from "./opencode-copresence/process-group.js";
 import { getProcessBootId } from "./vault-grants.js";
+
+/**
+ * Read `(pid, pgrp, startTicks)` for an owned managed child.
+ * Unlike `readProcessGroupIdentity` (which rejects `pgrp <= 1` because its caller
+ * always group-kills `-pgrp`), non-detached children inside containers routinely
+ * inherit `pgrp === 1` while having `pid > 1`. We accept `pgrp >= 1` here and
+ * strictly guard `-pgrp` signaling with `rec.detached && rec.pgrp === rec.pid && rec.pgrp > 1`.
+ */
+export function readManagedChildIdentity(pid: number): LinuxProcessGroupIdentity | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const close = stat.lastIndexOf(")");
+      if (close < 0) return undefined;
+      const fields = stat.slice(close + 2).trim().split(/\s+/);
+      const pgrp = Number(fields[2]);
+      const startTicks = fields[19];
+      if (!Number.isSafeInteger(pgrp) || pgrp < 1 || !/^\d+$/.test(startTicks ?? "")) return undefined;
+      return { pid, pgrp, startTicks };
+    } catch {
+      return undefined;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const raw = execFileSync("ps", ["-o", "pgid=,lstart=", "-p", String(pid)], {
+        encoding: "utf8",
+        env: { ...process.env, LC_ALL: "C" },
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const line = raw.split("\n").map((l) => l.trim()).filter(Boolean)[0];
+      if (!line) return undefined;
+      const m = /^(\d+)\s+(.+)$/.exec(line);
+      if (!m) return undefined;
+      const pgrp = Number(m[1]);
+      const startTicks = m[2].trim();
+      if (!Number.isSafeInteger(pgrp) || pgrp < 1 || startTicks.length === 0) return undefined;
+      return { pid, pgrp, startTicks };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 export const MANAGED_CHILDREN_FILE = "managed-children.json";
 
@@ -56,7 +101,7 @@ function isValidRecord(r: unknown): r is ManagedChildRecord {
   const o = r as Record<string, unknown>;
   return (o.kind === "opencode-serve" || o.kind === "codex-app-server")
     && typeof o.pid === "number" && Number.isSafeInteger(o.pid) && o.pid > 1
-    && typeof o.pgrp === "number" && Number.isSafeInteger(o.pgrp) && o.pgrp > 1
+    && typeof o.pgrp === "number" && Number.isSafeInteger(o.pgrp) && o.pgrp >= 1
     && typeof o.startTicks === "string" && o.startTicks.length > 0 && o.startTicks.length <= 64
     && typeof o.detached === "boolean"
     && typeof o.ownerBootId === "string" && o.ownerBootId.length > 0 && o.ownerBootId.length <= 128
@@ -129,7 +174,7 @@ export function registerManagedChild(
   },
 ): ManagedChildRecord | null {
   if (!nodeDir || !Number.isSafeInteger(input.pid) || input.pid <= 1) return null;
-  const identity = input.identity ?? readProcessGroupIdentity(input.pid);
+  const identity = input.identity ?? readManagedChildIdentity(input.pid);
   if (!identity) return null;
   const record: ManagedChildRecord = {
     kind: input.kind,
@@ -184,7 +229,7 @@ function readLegacyOpencodeLaunchHealthOrphan(
   // Only treat as orphan if the owning bridge is dead while its owned serve still lives.
   const liveBridge = readLiveProcess(bridgePid);
   if (liveBridge && liveBridge.ticks === bridgeTicks) return null;
-  const serveId = readProcessGroupIdentity(servePid);
+  const serveId = readManagedChildIdentity(servePid);
   if (!serveId || serveId.startTicks !== serveTicks) return null;
   const key = `${serveId.pid}:${serveId.startTicks}`;
   if (knownKeys.has(key)) return null;
@@ -251,7 +296,7 @@ export async function reclaimOrphanManagedChildren(
   if (!nodeDir) return { reclaimed: [], stillAlive: [] };
   const currentBootId = opts.currentBootId ?? getProcessBootId();
   const graceMs = Math.max(50, opts.graceMs ?? 1_500);
-  const readId = opts.readIdentity ?? readProcessGroupIdentity;
+  const readId = opts.readIdentity ?? readManagedChildIdentity;
   const sendSignal = opts.signalTarget ?? defaultSignal;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
@@ -279,7 +324,7 @@ export async function reclaimOrphanManagedChildren(
       continue;
     }
 
-    const target = rec.detached && rec.pgrp === rec.pid ? -rec.pgrp : rec.pid;
+    const target = rec.detached && rec.pgrp === rec.pid && rec.pgrp > 1 ? -rec.pgrp : rec.pid;
     let signalFailed = false;
     try {
       sendSignal(target, "SIGTERM");
@@ -310,7 +355,18 @@ export async function reclaimOrphanManagedChildren(
     }
   }
 
-  writeManagedChildren(nodeDir, kept);
+  // Re-read before persisting so any entry registered concurrently under `currentBootId`
+  // during async SIGTERM/SIGKILL waits is never clobbered.
+  const latest = readManagedChildren(nodeDir);
+  const stillAliveKeys = new Set(stillAlive.map((r) => `${r.pid}:${r.startTicks}`));
+  const mergedKept: ManagedChildRecord[] = [...stillAlive];
+  for (const r of latest) {
+    if (r.ownerBootId === currentBootId) {
+      const k = `${r.pid}:${r.startTicks}`;
+      if (!stillAliveKeys.has(k)) mergedKept.push(r);
+    }
+  }
+  writeManagedChildren(nodeDir, mergedKept);
   return { reclaimed, stillAlive };
 }
 
@@ -318,7 +374,7 @@ export async function reclaimOrphanManagedChildren(
 export function countLiveOrphanManagedChildren(
   nodeDir: string,
   currentBootId: string = getProcessBootId(),
-  readIdentity: (pid: number) => LinuxProcessGroupIdentity | undefined = readProcessGroupIdentity,
+  readIdentity: (pid: number) => LinuxProcessGroupIdentity | undefined = readManagedChildIdentity,
 ): number {
   if (!nodeDir) return 0;
   let live = 0;

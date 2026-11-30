@@ -1448,6 +1448,27 @@ export function syncSecretGrantsForNode(
     });
   }
 
+  const revokedRows = parentDaemonId
+    ? db.all<{ target_env_name: string }>(
+        `SELECT DISTINCT target_env_name FROM secret_grants
+          WHERE network_id = ?1
+            AND status IN ('revoked', 'expired')
+            AND ((target_type = 'node' AND target_id = ?2) OR (target_type = 'daemon' AND target_id = ?3))`,
+        networkId, nodeId, parentDaemonId,
+      )
+    : db.all<{ target_env_name: string }>(
+        `SELECT DISTINCT target_env_name FROM secret_grants
+          WHERE network_id = ?1
+            AND status IN ('revoked', 'expired')
+            AND target_type = 'node' AND target_id = ?2`,
+        networkId, nodeId,
+      );
+  const revokedEnvNames = [...new Set(
+    revokedRows
+      .map((r) => r.target_env_name)
+      .filter((name) => typeof name === "string" && name.length > 0 && !effectiveByEnv.has(name)),
+  )].sort().slice(0, 64);
+
   return {
     ok: true as const,
     network_id: networkId,
@@ -1455,6 +1476,7 @@ export function syncSecretGrantsForNode(
     sealed: useEnvelope,
     upserts,
     deletes,
+    ...(revokedEnvNames.length > 0 ? { revoked_env_names: revokedEnvNames } : {}),
   };
 }
 
