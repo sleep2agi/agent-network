@@ -103,11 +103,55 @@ export interface PersistentExpiryEvidence {
   expiries: number;
   /** 这些过期里最近的一条（用于读数，不用于时效判断）。 */
   last_at: string | null;
-  /** 该节点最后一次成功回复的时间；null = 从来没有回复过（那才是真正的「从未消费」）。 */
+  /** 该节点最后一次成功回复的时间（含 task_late_replies）；null = 从来没有回复过（那才是真正的「从未消费」）。 */
   last_reply_at: string | null;
+  /**
+   * #5893 —— 该节点最近一次被 cancel_task / expired-hygiene 清理过期行的时刻
+   * （`tasks` 中 `status = 'cancelled'` 或 `status = 'expired' AND result IS NOT NULL` 的最新 `COALESCE(completed_at, created_at)`）。
+   * 仅用来给进程内内存计数器 `recent_at` / `last_at` 划清「清理边界」：
+   * 当 DB 中未取消过期行已被清到 `< limit` 时，清理之前留在内存里的旧时间戳不再继续锁死活节点 2 小时；
+   * 若 DB 中仍有 `>= limit` 条未取消过期行，`fromDb >= limit` 仍会严格拒发。
+   */
+  last_cancelled_at?: string | null;
 }
 
 export const NEVER_CONSUME_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
+
+function toSqliteUtc(ms: number): string {
+  const normalized = new Date(ms).toISOString().replace("T", " ").replace("Z", "");
+  return normalized.endsWith(".000") ? normalized.slice(0, -4) : normalized;
+}
+
+/** SQL 侧时间串规整：统一把 ISO 的 'T' / 'Z' / 尾随 '.000' 规整成可与 SQLite UTC 串一致比较的格式，同时保留非零毫秒精度。 */
+const sqlNormTime = (expr: string) => `REPLACE(REPLACE(RTRIM(${expr}, 'Z'), 'T', ' '), '.000', '')`;
+
+function pickNewerHubTime(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  const msA = parseHubTime(a);
+  const msB = parseHubTime(b);
+  if (msA !== null && msB !== null) return msB > msA ? b : a;
+  if (msB !== null) return b;
+  if (msA !== null) return a;
+  return b > a ? b : a;
+}
+
+const SQLITE_WHOLE_SECOND_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/;
+
+/**
+ * 判断一条内存过期时刻 `memMs`（毫秒级）是否不晚于 DB 里的边界时刻 `boundaryRaw`（回复或取消）。
+ * SQLite `datetime('now')` 只精确到整秒（丢弃毫秒），同一秒内先后发生「巡检标 expired → 立刻
+ * cancel_task / task_late_replies」时，整秒字符串解析出的 ms 会比同秒的 `Date.now()` 小最多 999ms。
+ * 因此当 `boundaryRaw` 为无小数的 SQLite 整秒字符串时按整秒比较；带小数或 ISO 串时按精确毫秒比较。
+ */
+function isAtOrBeforeBoundary(memMs: number, boundaryRaw: string | null | undefined): boolean {
+  const boundaryMs = parseHubTime(boundaryRaw);
+  if (boundaryMs === null) return false;
+  if (typeof boundaryRaw === "string" && SQLITE_WHOLE_SECOND_RE.test(boundaryRaw)) {
+    return Math.floor(memMs / 1000) * 1000 <= boundaryMs;
+  }
+  return memMs <= boundaryMs;
+}
 
 /**
  * #3271 🔴 2026-10-31 第二次修正 —— 判据的**语义**错了，不只是寿命。
@@ -128,6 +172,12 @@ export const NEVER_CONSUME_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
  *
  * 这也让固定 TTL 变得不必要：DB 这条路自带边界（回复时间），
  * 而固定 TTL 是凭直觉定的 —— 实测那台节点的故障节律是「天」，我给的是「2 小时」。
+ *
+ * #5893 2026-11-30 修正 —— 纳管迟到回复（`task_late_replies`）与清理边界（`last_cancelled_at`）：
+ *   ① 节点超时后通过 `task_late_replies`（`status IN ('replied','completed')`）回传的结果同样是
+ *      真实存活证据，必须与 `tasks` 回复取较新值作为 `last_reply_at`。
+ *   ② 运维或 `expired-hygiene` 通过 `cancel_task` 清理过期行后，DB 中 `expiries` 已降到阈值以下，
+ *      同时返回 `last_cancelled_at` 让闸清掉清理时刻之前留在内存桶里的旧过期时间戳，避免误锁 2 小时。
  */
 export function persistentNeverConsumedExpiries(
   db: { get<T = any>(sql: string, ...params: any[]): T | null },
@@ -135,43 +185,116 @@ export function persistentNeverConsumedExpiries(
   networkId: string | null,
   opts: { now?: number; lookbackMs?: number } = {},
 ): PersistentExpiryEvidence {
-  const since = new Date((opts.now ?? Date.now()) - (opts.lookbackMs ?? NEVER_CONSUME_LOOKBACK_MS))
-    .toISOString().replace("T", " ").slice(0, 19);
+  const sinceMs = (opts.now ?? Date.now()) - (opts.lookbackMs ?? NEVER_CONSUME_LOOKBACK_MS);
+  const since = toSqliteUtc(sinceMs);
 
-  // ① 最后一次成功回复（replied / completed 都算「还活着」的证据）
+  // ① 最后一次成功回复（replied / completed 都算「还活着」的证据；含 task_late_replies）。
+  // 统一把 ISO 的 'T' / 'Z' / 尾随 '.000' 规整掉，保留非零毫秒精度，避免混用 ISO 与 SQLite 串时
+  // 因为 ASCII 'T' > ' ' 导致 MAX() 选到更旧的 ISO 行，也避免同秒毫秒级事件被截断折叠。
+  const normTaskTime = sqlNormTime("COALESCE(completed_at, created_at)");
+  const normLateTime = sqlNormTime("lr.created_at");
   const reply = networkId
     ? db.get<{ last: string | null }>(
-        `SELECT MAX(COALESCE(completed_at, created_at)) AS last FROM tasks
+        `SELECT MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND network_id = ?2 AND status IN ('replied','completed')`,
         alias, networkId)
     : db.get<{ last: string | null }>(
-        `SELECT MAX(COALESCE(completed_at, created_at)) AS last FROM tasks
+        `SELECT MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND status IN ('replied','completed')`,
         alias);
-  const lastReplyAt = reply?.last ?? null;
+  let nodeId: string | null = null;
+  try {
+    const nodeRow = networkId
+      ? db.get<{ node_id: string | null }>(
+          `SELECT node_id FROM nodes WHERE alias = ?1 AND network_id = ?2 LIMIT 1`,
+          alias, networkId)
+      : db.get<{ node_id: string | null }>(
+          `SELECT node_id FROM nodes WHERE alias = ?1 LIMIT 1`,
+          alias);
+    nodeId = nodeRow?.node_id ?? null;
+  } catch {
+    // 最小化单测夹具可能未建 nodes 表：安全退回仅按 tasks.to_name 匹配。
+    nodeId = null;
+  }
+  let lateReplyLast: string | null = null;
+  try {
+    const late = networkId
+      ? (nodeId
+          ? db.get<{ last: string | null }>(
+              `SELECT MAX(${normLateTime}) AS last
+                 FROM task_late_replies lr
+                 JOIN tasks t ON t.task_id = lr.task_id
+                WHERE t.network_id = ?2
+                  AND (t.to_name = ?1 OR lr.from_node_id = ?3)
+                  AND lr.status IN ('replied','completed')`,
+              alias, networkId, nodeId)
+          : db.get<{ last: string | null }>(
+              `SELECT MAX(${normLateTime}) AS last
+                 FROM task_late_replies lr
+                 JOIN tasks t ON t.task_id = lr.task_id
+                WHERE t.to_name = ?1 AND t.network_id = ?2
+                  AND lr.status IN ('replied','completed')`,
+              alias, networkId))
+      : (nodeId
+          ? db.get<{ last: string | null }>(
+              `SELECT MAX(${normLateTime}) AS last
+                 FROM task_late_replies lr
+                 JOIN tasks t ON t.task_id = lr.task_id
+                WHERE (t.to_name = ?1 OR lr.from_node_id = ?2)
+                  AND lr.status IN ('replied','completed')`,
+              alias, nodeId)
+          : db.get<{ last: string | null }>(
+              `SELECT MAX(${normLateTime}) AS last
+                 FROM task_late_replies lr
+                 JOIN tasks t ON t.task_id = lr.task_id
+                WHERE t.to_name = ?1
+                  AND lr.status IN ('replied','completed')`,
+              alias));
+    lateReplyLast = late?.last ?? null;
+  } catch {
+    // 最小化/老旧单测夹具可能未建 task_late_replies 表：安全降级，不抛异常。
+    lateReplyLast = null;
+  }
+  const lastReplyAt = pickNewerHubTime(reply?.last ?? null, lateReplyLast);
 
-  // ② 它之后仍「过期且无回复」的条数
-  const boundary = lastReplyAt && lastReplyAt > since ? lastReplyAt : since;
+  // ② 它之后仍「过期且无回复」的条数：以过期转终态时刻 COALESCE(completed_at, created_at)
+  // 与边界比较，避免「早于回复入队、晚于回复才过期」的真实失效在 Hub 重启后被漏判。
+  const lastReplyMs = parseHubTime(lastReplyAt);
+  const boundary = lastReplyMs !== null && lastReplyMs > sinceMs ? toSqliteUtc(lastReplyMs) : since;
   const row = networkId
     ? db.get<{ n: number; last: string | null }>(
-        `SELECT COUNT(*) AS n, MAX(created_at) AS last FROM tasks
+        `SELECT COUNT(*) AS n, MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND network_id = ?2 AND status = 'expired' AND result IS NULL
-            AND created_at > ?3
+            AND ${normTaskTime} > ?3
             -- #3271 后续 —— **诊断探针不算证据**：我自己派去测「它到底消不消费」的 probe，
             -- 过期后与「一条真活没人接」在表里同形；用它去证明节点不行，是自证。
             AND COALESCE(meta_json, '') NOT LIKE '%"probe"%'`,
         alias, networkId, boundary)
     : db.get<{ n: number; last: string | null }>(
-        `SELECT COUNT(*) AS n, MAX(created_at) AS last FROM tasks
+        `SELECT COUNT(*) AS n, MAX(${normTaskTime}) AS last FROM tasks
           WHERE to_name = ?1 AND status = 'expired' AND result IS NULL
-            AND created_at > ?2
+            AND ${normTaskTime} > ?2
             AND COALESCE(meta_json, '') NOT LIKE '%"probe"%'`,
         alias, boundary);
+
+  // ③ 最近一次过期清理/取消时刻（cancel_task / expired-hygiene），仅用于解除陈旧内存假锁。
+  const cancelled = networkId
+    ? db.get<{ last: string | null }>(
+        `SELECT MAX(${normTaskTime}) AS last FROM tasks
+          WHERE to_name = ?1 AND network_id = ?2
+            AND (status = 'cancelled' OR (status = 'expired' AND result IS NOT NULL))`,
+        alias, networkId)
+    : db.get<{ last: string | null }>(
+        `SELECT MAX(${normTaskTime}) AS last FROM tasks
+          WHERE to_name = ?1
+            AND (status = 'cancelled' OR (status = 'expired' AND result IS NOT NULL))`,
+        alias);
 
   return {
     expiries: Number(row?.n ?? 0),
     last_at: row?.last ?? null,
     last_reply_at: lastReplyAt,
+    last_cancelled_at: cancelled?.last ?? null,
   };
 }
 
@@ -198,15 +321,23 @@ export function neverConsumeGate(input: {
   // 但内存桶只有 count + lastAt，没有回复边界 ⇒ 闸继续拒发直到 2 小时 TTL 或 Hub 重启。
   // 有人为此重启了 Hub。回复本身就是「它活着」的证据：最后一次回复晚于内存里最近一次过期
   // ⇒ 那些内存计数全部发生在恢复之前，不再算数。
+  //
+  // 2026-11-30 (#5893) —— 同样适用于 `cancel_task` / `expired-hygiene` 清理边界（`last_cancelled_at`）：
+  // 清理之前攒进内存桶的过期时间戳不再在 DB 已被清到 `< limit` 后继续锁死节点 2 小时；
+  // 若 DB 里仍有 `>= limit` 条未取消过期行，下面的 `fromDb >= limit` 仍会严格拒发。
   const memLastAt = parseHubTime(input.counters.last_at?.[input.alias]);
-  const lastReplyAt = parseHubTime(input.persistent?.last_reply_at ?? undefined);
-  const memorySupersededByReply = memLastAt !== null && lastReplyAt !== null && lastReplyAt >= memLastAt;
-  // 2026-11-16 —— 只比「最近一次」不够：回复之后哪怕再过期一条，回复之前攒的也会全部复活。
-  // 有逐条时刻时，只数**晚于最后一次回复**的那几条（与 DB 证据同一条边界）。
+  const lastReplyRaw = input.persistent?.last_reply_at ?? null;
+  const lastCancelledRaw = input.persistent?.last_cancelled_at ?? null;
+  const hasMemoryBoundary = parseHubTime(lastReplyRaw) !== null || parseHubTime(lastCancelledRaw) !== null;
+  const isSupersededByDbBoundary = (t: number): boolean =>
+    isAtOrBeforeBoundary(t, lastReplyRaw) || isAtOrBeforeBoundary(t, lastCancelledRaw);
+  const memorySuperseded = memLastAt !== null && isSupersededByDbBoundary(memLastAt);
+  // 2026-11-16 —— 只比「最近一次」不够：回复/清理之后哪怕再过期一条，之前攒的也会全部复活。
+  // 有逐条时刻时，只数**晚于最后一次回复与清理边界**的那几条。
   const recent = input.counters.recent_at?.[input.alias];
-  const fromMemory = memorySupersededByReply ? 0
-    : recent && lastReplyAt !== null
-      ? recent.map(parseHubTime).filter((t): t is number => t !== null && t > lastReplyAt).length
+  const fromMemory = memorySuperseded ? 0
+    : recent && hasMemoryBoundary
+      ? recent.map(parseHubTime).filter((t): t is number => t !== null && !isSupersededByDbBoundary(t)).length
       : (input.counters.by_node[input.alias] ?? 0);
   const fromDb = input.persistent?.expiries ?? 0;
   const expiries = Math.max(fromMemory, fromDb);
