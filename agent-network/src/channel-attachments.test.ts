@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_BODY_IDLE_TIMEOUT_MS,
   appendChannelAttachmentPaths,
   channelAttachmentCacheDir,
+  downloadChannelAttachments,
   downloadChannelImageAttachments,
   readableAttachmentsFromInbox,
 } from "./channel-attachments";
@@ -187,5 +189,228 @@ describe("Claude channel attachments", () => {
     expect(fetches).toBe(0);
     expect(result.paths).toEqual([]);
     expect(result.failures[0]?.code).toBe("no_download_identity");
+  });
+
+  // #5783: per-chunk body idle timeout prevents mid-stream hangs after response headers arrive.
+  test("aborts, cancels reader, cleans temp file, and fails clearly when Hub body stalls mid-stream (#5783)", async () => {
+    expect(DEFAULT_BODY_IDLE_TIMEOUT_MS).toBeGreaterThanOrEqual(5_000);
+    const root = mkdtempSync(join(tmpdir(), "channel-attachment-idle-stall-"));
+    roots.push(root);
+    const cacheDir = channelAttachmentCacheDir(root, "stall-node");
+    let cancelledReason: unknown = null;
+    let signalAborted = false;
+
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Uint8Array.from([0x89, 0x50, 0x4e, 0x47]));
+        // Never enqueue another chunk and never close.
+      },
+      cancel(reason) {
+        cancelledReason = reason ?? "cancelled";
+      },
+    });
+
+    const startedAt = Date.now();
+    const result = await downloadChannelAttachments({
+      meta: { attachments: [{ type: "image", file_id: "file_stall_5783", name: "stall.png", mime: "image/png" }] },
+    }, {
+      hubUrl: "http://hub.invalid",
+      authToken: "ntok_test",
+      cacheDir,
+      fetchTimeoutMs: 2_000,
+      bodyIdleTimeoutMs: 40,
+      fetch: (async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/direct")) return new Response("not found", { status: 404 });
+        init?.signal?.addEventListener("abort", () => { signalAborted = true; });
+        return new Response(stalledStream, { status: 200, headers: { "content-type": "image/png" } });
+      }) as typeof fetch,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result.paths).toEqual([]);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0]?.code).toBe("fetch_failed");
+    expect(result.failures[0]?.message).toContain("timed out");
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(signalAborted).toBe(true);
+    expect(cancelledReason).toBe("body_idle_timeout");
+    expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([]);
+  });
+
+  test("falls back from stalled direct primary and regional fallback to Hub ?proxy=1 with zero temp residue (#5783)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "channel-attachment-idle-fallback-"));
+    roots.push(root);
+    const cacheDir = channelAttachmentCacheDir(root, "fallback-node");
+    const payload = new TextEncoder().encode("recovered-from-hub-proxy-body");
+    const attempts: string[] = [];
+    const cancelled: string[] = [];
+    const aborted: string[] = [];
+
+    const makeStalledStream = (label: string, withFirstChunk: boolean) => new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (withFirstChunk) controller.enqueue(new TextEncoder().encode("partial-"));
+      },
+      cancel() {
+        cancelled.push(label);
+      },
+    });
+
+    const result = await downloadChannelAttachments({
+      meta: { attachments: [{ type: "file", file_id: "file_fb_5783", name: "report.txt", mime: "text/plain" }] },
+    }, {
+      hubUrl: "http://hub.invalid",
+      authToken: "ntok_test",
+      cacheDir,
+      fetchTimeoutMs: 2_000,
+      bodyIdleTimeoutMs: 35,
+      fetch: (async (input, init) => {
+        const url = String(input);
+        attempts.push(url);
+        if (url === "http://hub.invalid/api/files/file_fb_5783/direct") {
+          return new Response(JSON.stringify({
+            ok: true,
+            mode: "direct",
+            url: "https://primary.storage.invalid/object",
+            fallback_url: "https://regional.storage.invalid/object",
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url === "https://primary.storage.invalid/object") {
+          init?.signal?.addEventListener("abort", () => { aborted.push("primary"); });
+          return new Response(makeStalledStream("primary", true), { status: 200 });
+        }
+        if (url === "https://regional.storage.invalid/object") {
+          init?.signal?.addEventListener("abort", () => { aborted.push("regional"); });
+          return new Response(makeStalledStream("regional", false), { status: 200 });
+        }
+        if (url === "http://hub.invalid/api/files/file_fb_5783?proxy=1") {
+          return new Response(payload, { status: 200, headers: { "content-type": "text/plain" } });
+        }
+        return new Response("unexpected", { status: 500 });
+      }) as typeof fetch,
+    });
+
+    expect(result.failures).toEqual([]);
+    expect(result.paths).toHaveLength(1);
+    expect(readFileSync(result.paths[0]!, "utf8")).toBe("recovered-from-hub-proxy-body");
+    expect(attempts).toEqual([
+      "http://hub.invalid/api/files/file_fb_5783/direct",
+      "https://primary.storage.invalid/object",
+      "https://regional.storage.invalid/object",
+      "http://hub.invalid/api/files/file_fb_5783?proxy=1",
+    ]);
+    expect(cancelled).toEqual(["primary", "regional"]);
+    expect(aborted).toEqual(["primary", "regional"]);
+    expect(readdirSync(cacheDir)).toEqual(["file_fb_5783.txt"]);
+  });
+
+  test("resets per-chunk idle timer on continuous slow streams whose total duration exceeds bodyIdleTimeoutMs (#5783)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "channel-attachment-slow-stream-"));
+    roots.push(root);
+    const cacheDir = channelAttachmentCacheDir(root, "slow-node");
+    const parts = ["chunk-1|", "chunk-2|", "chunk-3|", "chunk-4|", "chunk-5"];
+
+    // 5 chunks spaced 25ms apart (~125ms total) > bodyIdleTimeoutMs (70ms), but each inter-chunk gap < 70ms.
+    const slowStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        for (const part of parts) {
+          await new Promise((r) => setTimeout(r, 25));
+          controller.enqueue(new TextEncoder().encode(part));
+        }
+        controller.close();
+      },
+    });
+
+    const result = await downloadChannelAttachments({
+      meta: { attachments: [{ type: "file", file_id: "file_slow_5783", name: "notes.md", mime: "text/markdown" }] },
+    }, {
+      hubUrl: "http://hub.invalid",
+      authToken: "ntok_test",
+      cacheDir,
+      fetchTimeoutMs: 2_000,
+      bodyIdleTimeoutMs: 70,
+      fetch: (async (input) => {
+        if (String(input).endsWith("/direct")) return new Response("not found", { status: 404 });
+        return new Response(slowStream, { status: 200, headers: { "content-type": "text/markdown" } });
+      }) as typeof fetch,
+    });
+
+    expect(result.failures).toEqual([]);
+    expect(result.paths).toHaveLength(1);
+    expect(readFileSync(result.paths[0]!, "utf8")).toBe(parts.join(""));
+    expect(readdirSync(cacheDir)).toEqual(["file_slow_5783.md"]);
+  });
+
+  test("clears all scheduled timers with zero dangling handles after both success and idle timeout (#5783)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "channel-attachment-timers-"));
+    roots.push(root);
+    const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+      const handle = origSetTimeout((...cbArgs: any[]) => {
+        activeTimers.delete(handle);
+        fn(...cbArgs);
+      }, ms, ...args);
+      activeTimers.add(handle);
+      return handle;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle?: ReturnType<typeof setTimeout>) => {
+      if (handle !== undefined) activeTimers.delete(handle);
+      return origClearTimeout(handle);
+    }) as typeof clearTimeout;
+
+    try {
+      // 1) Normal multi-chunk download leaves zero active timers.
+      const okStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("part-a"));
+          controller.enqueue(new TextEncoder().encode("part-b"));
+          controller.close();
+        },
+      });
+      const okRes = await downloadChannelAttachments({
+        meta: { attachments: [{ type: "file", file_id: "file_tmr_ok_5783", name: "ok.txt", mime: "text/plain" }] },
+      }, {
+        hubUrl: "http://hub.invalid",
+        authToken: "ntok_test",
+        cacheDir: channelAttachmentCacheDir(root, "timer-ok"),
+        fetchTimeoutMs: 5_000,
+        bodyIdleTimeoutMs: 5_000,
+        fetch: (async (input) => {
+          if (String(input).endsWith("/direct")) return new Response("not found", { status: 404 });
+          return new Response(okStream, { status: 200 });
+        }) as typeof fetch,
+      });
+      expect(okRes.failures).toEqual([]);
+      expect(okRes.paths).toHaveLength(1);
+      expect(activeTimers.size).toBe(0);
+
+      // 2) Stalled stream timeout also leaves zero active timers.
+      const stallStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("partial"));
+        },
+      });
+      const failRes = await downloadChannelAttachments({
+        meta: { attachments: [{ type: "file", file_id: "file_tmr_fail_5783", name: "fail.txt", mime: "text/plain" }] },
+      }, {
+        hubUrl: "http://hub.invalid",
+        authToken: "ntok_test",
+        cacheDir: channelAttachmentCacheDir(root, "timer-fail"),
+        fetchTimeoutMs: 5_000,
+        bodyIdleTimeoutMs: 30,
+        fetch: (async (input) => {
+          if (String(input).endsWith("/direct")) return new Response("not found", { status: 404 });
+          return new Response(stallStream, { status: 200 });
+        }) as typeof fetch,
+      });
+      expect(failRes.paths).toEqual([]);
+      expect(failRes.failures[0]?.code).toBe("fetch_failed");
+      expect(activeTimers.size).toBe(0);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   });
 });
