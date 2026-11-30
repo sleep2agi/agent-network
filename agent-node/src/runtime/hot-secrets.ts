@@ -23,7 +23,12 @@
 // 5. Secret values NEVER enter logs, warnings, errors, or Hub reports (key names only).
 
 import type { ChildProcess } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { readScopedNodeEnv } from '../shared/scoped-secret-env.js';
+
+const COMPUTED_OUTER_KEYS = new WeakMap<ReadonlySet<string>, ReadonlySet<string>>();
+const COMPUTED_CONFIG_ENV = new WeakMap<ReadonlySet<string>, Record<string, unknown>>();
 
 export const SECRET_ACTIVATION_STATES = [
   'next_start',
@@ -89,7 +94,8 @@ export function computeBootShadowedKeys(opts: {
   initialEnvKeys: Iterable<string>;
   configEnv?: Record<string, unknown> | null;
 }): Set<string> {
-  const shadowed = new Set<string>(opts.initialEnvKeys);
+  const outer = new Set<string>(opts.initialEnvKeys);
+  const shadowed = new Set<string>(outer);
   if (opts.configEnv && typeof opts.configEnv === 'object' && !Array.isArray(opts.configEnv)) {
     for (const [k, v] of Object.entries(opts.configEnv)) {
       if (typeof v === 'string') {
@@ -98,8 +104,76 @@ export function computeBootShadowedKeys(opts: {
         if ((v as any)._envRef !== k) shadowed.add(k);
       }
     }
+    COMPUTED_CONFIG_ENV.set(shadowed, opts.configEnv);
   }
+  COMPUTED_OUTER_KEYS.set(shadowed, outer);
   return shadowed;
+}
+
+function readConfigEnvFallback(nodeDir: string): Record<string, unknown> | null {
+  try {
+    const raw = JSON.parse(readFileSync(join(nodeDir, 'config.json'), 'utf8'));
+    if (raw && typeof raw.env === 'object' && !Array.isArray(raw.env)) return raw.env as Record<string, unknown>;
+  } catch { /* ignore unreadable/absent config.json */ }
+  return null;
+}
+
+/**
+ * Given config.env, return all cross-name `_envRef` target keys transitively derived from `sourceKey`.
+ * Example: `{ ZZ_FOO: { _envRef: "ZZ_K" }, ZZ_BAR: { _envRef: "ZZ_FOO" } }` -> `["ZZ_FOO", "ZZ_BAR"]`.
+ */
+export function collectDerivedEnvRefTargets(
+  configEnv: Record<string, unknown> | null | undefined,
+  sourceKey: string,
+): string[] {
+  if (!configEnv || typeof configEnv !== 'object' || Array.isArray(configEnv)) return [];
+  const edges = new Map<string, string[]>();
+  for (const [targetKey, val] of Object.entries(configEnv)) {
+    if (val && typeof val === 'object' && typeof (val as any)._envRef === 'string') {
+      const refName = (val as any)._envRef;
+      if (refName && refName !== targetKey) {
+        let list = edges.get(refName);
+        if (!list) { list = []; edges.set(refName, list); }
+        list.push(targetKey);
+      }
+    }
+  }
+  const out: string[] = [];
+  const visited = new Set<string>([sourceKey]);
+  const queue: string[] = [sourceKey];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const next of edges.get(cur) ?? []) {
+      if (visited.has(next)) continue;
+      visited.add(next);
+      out.push(next);
+      queue.push(next);
+    }
+  }
+  return out;
+}
+
+function resolveRootEnvRefSource(
+  configEnv: Record<string, unknown> | null | undefined,
+  targetKey: string,
+): string | null {
+  if (!configEnv || typeof configEnv !== 'object' || Array.isArray(configEnv)) return null;
+  let cur = targetKey;
+  const visited = new Set<string>([targetKey]);
+  let foundRef = false;
+  while (true) {
+    const val = configEnv[cur];
+    if (val && typeof val === 'object' && typeof (val as any)._envRef === 'string') {
+      const refName = (val as any)._envRef;
+      if (!refName || refName === cur) return foundRef ? cur : null;
+      if (visited.has(refName)) return null; // cycle
+      visited.add(refName);
+      foundRef = true;
+      cur = refName;
+      continue;
+    }
+    return foundRef ? cur : null;
+  }
 }
 
 /**
@@ -154,6 +228,10 @@ export interface HotSecretControllerDeps {
   initialManagedKeys: Iterable<string>;
   hotCapable: boolean;
   isBusy: () => boolean;
+  /** Optional config.json `env` block; falls back to computeBootShadowedKeys metadata or `<nodeDir>/config.json`. */
+  configEnv?: Record<string, unknown> | null;
+  /** Optional startup outer env keys (before config.env cross-name _envRef expansion). */
+  outerEnvKeys?: ReadonlySet<string>;
   /** Defaults to readScopedNodeEnv(nodeDir) — reads real persisted 0600 store from disk. */
   readMergedEnv?: (nodeDir: string) => Record<string, string>;
   /**
@@ -179,14 +257,44 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
   const readMerged = deps.readMergedEnv ?? readScopedNodeEnv;
   const log = deps.log ?? (() => {});
   const warn = deps.warn ?? (() => {});
+  const effectiveConfigEnv = deps.configEnv !== undefined
+    ? deps.configEnv
+    : (COMPUTED_CONFIG_ENV.get(deps.shadowedKeys) ?? readConfigEnvFallback(deps.nodeDir));
+  const outerKeys: ReadonlySet<string> = deps.outerEnvKeys
+    ?? COMPUTED_OUTER_KEYS.get(deps.shadowedKeys)
+    ?? deps.shadowedKeys;
+
+  // Build map of controllable derived `_envRef` aliases: targetKey -> rootSourceKey.
+  const derivedTargets = new Map<string, string>();
+  const managedDerivedKeys = new Set<string>();
+  if (effectiveConfigEnv && typeof effectiveConfigEnv === 'object' && !Array.isArray(effectiveConfigEnv)) {
+    for (const targetKey of Object.keys(effectiveConfigEnv)) {
+      const rootSource = resolveRootEnvRefSource(effectiveConfigEnv, targetKey);
+      if (!rootSource || rootSource === targetKey) continue;
+      derivedTargets.set(targetKey, rootSource);
+      if (!outerKeys.has(targetKey) && (managedKeys.has(rootSource) || (!outerKeys.has(rootSource) && Object.prototype.hasOwnProperty.call(deps.env, targetKey)))) {
+        managedDerivedKeys.add(targetKey);
+      }
+    }
+  }
+
+  const hasBlockedDerivedAlias = (sourceKey: string): boolean => {
+    for (const aliasKey of collectDerivedEnvRefTargets(effectiveConfigEnv, sourceKey)) {
+      if (outerKeys.has(aliasKey)) return true;
+    }
+    return false;
+  };
 
   let pendingApply = false;
+  const pendingDeletedKeys = new Set<string>();
   let syncChain: Promise<void> = Promise.resolve();
 
-  const syncEnvNow = (): Promise<void> => {
+  const syncEnvNow = (explicitDeletedKeys?: ReadonlySet<string>): Promise<void> => {
     const run = syncChain.then(async () => {
       const merged = readMerged(deps.nodeDir);
       const changed: string[] = [];
+      const removedSources = new Set<string>(explicitDeletedKeys ?? []);
+      for (const k of pendingDeletedKeys) removedSources.add(k);
 
       // 1. Apply added/updated keys that are NOT shadowed by startup env/config.
       for (const [k, v] of Object.entries(merged)) {
@@ -202,6 +310,7 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
       //    Outer / system / config.json env keys are NEVER touched.
       for (const k of [...managedKeys]) {
         if (!Object.prototype.hasOwnProperty.call(merged, k)) {
+          removedSources.add(k);
           if (!deps.shadowedKeys.has(k) && Object.prototype.hasOwnProperty.call(deps.env, k)) {
             delete deps.env[k];
             changed.push(k);
@@ -210,7 +319,29 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
         }
       }
 
+      // 3. Repro AD (P1-②): Propagate rotations & revocations to controllable derived `_envRef` aliases
+      //    (e.g. `{ ZZ_FOO: { _envRef: "ZZ_K" } }`) whose target is NOT shadowed by outer startup env.
+      for (const [targetKey, rootSource] of derivedTargets) {
+        if (outerKeys.has(targetKey)) continue;
+        if (deps.shadowedKeys.has(rootSource)) continue;
+        if (Object.prototype.hasOwnProperty.call(merged, rootSource)) {
+          const nextVal = merged[rootSource];
+          if (deps.env[targetKey] !== nextVal) {
+            deps.env[targetKey] = nextVal;
+            changed.push(targetKey);
+          }
+          managedDerivedKeys.add(targetKey);
+        } else if (managedDerivedKeys.has(targetKey) || removedSources.has(rootSource)) {
+          if (Object.prototype.hasOwnProperty.call(deps.env, targetKey)) {
+            delete deps.env[targetKey];
+            changed.push(targetKey);
+          }
+          managedDerivedKeys.delete(targetKey);
+        }
+      }
+
       pendingApply = false;
+      pendingDeletedKeys.clear();
 
       if (changed.length > 0 && deps.onEnvApplied) {
         await deps.onEnvApplied(changed);
@@ -228,9 +359,10 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
 
   return {
     async applyAfterPersist(req: HotSecretApplyRequest): Promise<SecretActivation> {
-      // 1. Shadowed check FIRST: even after a full restart, startup env/config would still win.
-      if (req.key && deps.shadowedKeys.has(req.key)) {
-        log(`[hot-secrets] key=${req.key} shadowed by startup env/config`);
+      // 1. Shadowed check FIRST: even after a full restart, startup env/config (or an outer-shadowed
+      //    derived `_envRef` alias) would still hold the stale value.
+      if (req.key && (deps.shadowedKeys.has(req.key) || hasBlockedDerivedAlias(req.key))) {
+        log(`[hot-secrets] key=${req.key} shadowed by startup env/config or derived alias`);
         return 'shadowed';
       }
       // 2. Runtime capability gate.
@@ -240,12 +372,14 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
       // 3. Busy gate: defer without disturbing the in-flight turn.
       if (deps.isBusy()) {
         pendingApply = true;
+        if (req.action === 'delete' && req.key) pendingDeletedKeys.add(req.key);
         log(`[hot-secrets] deferred until idle${req.key ? ` key=${req.key}` : ''}`);
         return 'hot_pending_idle';
       }
       // 4. Idle: apply immediately in-process + cycle any owned resident child.
       try {
-        await syncEnvNow();
+        const deleted = req.action === 'delete' && req.key ? new Set<string>([req.key]) : undefined;
+        await syncEnvNow(deleted);
         return 'hot_applied';
       } catch {
         warn('[hot-secrets] hot apply failed; fallback to next_start');
@@ -269,7 +403,7 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
     },
 
     isShadowed(key: string): boolean {
-      return deps.shadowedKeys.has(key);
+      return deps.shadowedKeys.has(key) || hasBlockedDerivedAlias(key);
     },
 
     managedKeysSnapshot(): string[] {

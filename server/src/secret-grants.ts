@@ -915,16 +915,18 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
   };
 }
 
-function nodeSecretTopology(networkId: string, nodeId: string): { isOldLauncher: boolean; isExternalSecretServer: boolean } {
+function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean } {
   const row = db.get<{ config_snapshot: string | null }>(
     "SELECT config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
     networkId, nodeId,
   );
-  if (!row?.config_snapshot) return { isOldLauncher: false, isExternalSecretServer: false };
+  if (!row?.config_snapshot) return { canAutoConvergeOnBoot: false };
   try {
     const snap = JSON.parse(row.config_snapshot) as Record<string, any>;
-    const launchedByCli = typeof snap.launched_by_cli_version === "string" && snap.launched_by_cli_version.trim().length > 0;
-    const isOldLauncher = launchedByCli && snap.launcher_secrets_delegated !== true;
+    // Fail-closed (Repro AA / AB): ONLY auto-converge on boot_id change when the node explicitly
+    // advertises `launcher_secrets_delegated === true` (set strictly when ANET_SCOPED_SECRETS_DELEGATED=1)
+    // AND is NOT backed by an external long-lived server.
+    if (snap.launcher_secrets_delegated !== true) return { canAutoConvergeOnBoot: false };
     const flags = (snap.flags && typeof snap.flags === "object") ? snap.flags as Record<string, any> : {};
     const isExternalSecretServer = snap.external_secret_server === true
       || Boolean(flags.opencodeSharedServerUrl)
@@ -932,9 +934,9 @@ function nodeSecretTopology(networkId: string, nodeId: string): { isOldLauncher:
       || Boolean(flags.codexAppServerUrl)
       || Boolean(snap.opencodeSharedServerUrl)
       || Boolean(snap.codexAppServerUrl);
-    return { isOldLauncher, isExternalSecretServer };
+    return { canAutoConvergeOnBoot: !isExternalSecretServer };
   } catch {
-    return { isOldLauncher: false, isExternalSecretServer: false };
+    return { canAutoConvergeOnBoot: false };
   }
 }
 
@@ -1007,15 +1009,16 @@ export function syncSecretGrantsForNode(
     effectiveByEnv.set(g.target_env_name, g);
   }
 
-  // P1-2 (Repro K) + Repro X/Y guards + P2-Q:
+  // P1-2 (Repro K) + Repro X/Y/AA/AB fail-closed guards + P2-Q:
   // When a node reconnects with a NEW process boot_id and its local state no longer holds
   // a revoked/expired/superseded grant, converge pending restart/idle/lost-ACK states to `revoked_cleaned`
   // ONLY IF:
-  //   1. The node is NOT running under an old CLI launcher (which kept a stale childEnv across exit-75 respawn), AND
+  //   1. The node explicitly reported `launcher_secrets_delegated === true` (fail-closed: old CLI,
+  //      pre-2026-11-10 CLI, bare spawn, and missing config_snapshot all stay un-converged), AND
   //   2. The node is NOT backed by an external longer-lived server (shared OpenCode / external codex app-server), AND
   //   3. The grant was NOT last observed as `shadowed` by an outer shell/systemd environment.
   const topo = nodeSecretTopology(networkId, nodeId);
-  if (bootId && !topo.isOldLauncher && !topo.isExternalSecretServer) {
+  if (bootId && topo.canAutoConvergeOnBoot) {
     const nowBoot = Date.now();
     const pendingRestartStates = db.all<{
       grant_id: string;

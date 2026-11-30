@@ -5556,7 +5556,7 @@ function resolveProfileEnv(
   home: string,
   dotenvMap?: Record<string, string>,
   scopedEnv?: Record<string, string>,
-  opts?: { includeScopedInEnv?: boolean },
+  opts?: { includeScopedInEnv?: boolean; allowMissingEnvRefs?: boolean; missingRefsOut?: string[] },
 ): Record<string, string> {
   // For agent-node launches (default), do NOT pre-inject scopedEnv (vault-grants / node-secrets /
   // daemon scoped-secrets) into childEnv: agent-node loads them itself after capturing
@@ -5579,13 +5579,22 @@ function resolveProfileEnv(
       const fromScoped = scopedEnv?.[refName];
       const refVal = fromOuterOrDotenv ?? fromScoped;
       if (refVal === undefined || refVal === "") {
+        if (opts?.allowMissingEnvRefs) {
+          if (opts.missingRefsOut && !opts.missingRefsOut.includes(refName)) {
+            opts.missingRefsOut.push(refName);
+          }
+          console.warn(`[anet] warning: config.json env.${k} references missing secret "${refName}" on respawn; continuing without it`);
+          continue;
+        }
         console.error(`[anet] FATAL: config.json env.${k} references env var "${refName}" but it is not set in this shell or in .anet/nodes/<id>/.env.`);
         console.error(`[anet]        Fix: export ${refName}=<your-value>  then re-run anet node start`);
         console.error(`[anet]        (or restore .anet/nodes/<id>/.env from your secrets manager)`);
         process.exit(1);
       }
-      if (!opts?.includeScopedInEnv && refName === k && !fromOuterOrDotenv && fromScoped) {
-        // Let agent-node resolve same-name _envRef from its own private secret store without shadowing.
+      if (!opts?.includeScopedInEnv && !fromOuterOrDotenv && fromScoped) {
+        // Delegate BOTH same-name ({ K: {_envRef: "K"} }) and cross-name ({ FOO: {_envRef: "K"} })
+        // references backed solely by scoped/vault secrets to agent-node so launcher childEnv never
+        // shadows them and hotSecretsController can rotate/revoke both K and derived aliases.
         continue;
       }
       out[k] = refVal;
@@ -8104,14 +8113,35 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
         const rawCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8"));
         if (rawCfg && typeof rawCfg.env === "object" && !Array.isArray(rawCfg.env)) freshProfileEnv = rawCfg.env;
       } catch {}
-      const freshDotenv = runtime === "opencode-cli"
-        ? loadRawOpencodeNodeDotenv(nodeId)
-        : loadRawNodeDotenv(nodeId);
-      Object.assign(fresh, resolveProfileEnv(freshProfileEnv, home, freshDotenv, readScopedNodeEnv(join(nodesDir(), nodeId))));
+      let freshDotenv: Record<string, string> = {};
+      try {
+        freshDotenv = runtime === "opencode-cli"
+          ? loadRawOpencodeNodeDotenv(nodeId)
+          : loadRawNodeDotenv(nodeId);
+      } catch {}
+      let freshScoped: Record<string, string> = {};
+      let scopedReadError: string | null = null;
+      try {
+        freshScoped = readScopedNodeEnv(join(nodesDir(), nodeId));
+      } catch (err: any) {
+        scopedReadError = typeof err?.code === "string" && err.code
+          ? err.code
+          : (typeof err?.message === "string" && err.message.trim() ? err.message.trim().slice(0, 120) : "scoped_secret_read_failed");
+        console.warn(`[anet] warning: failed to read scoped secrets on exit-75 respawn (${scopedReadError}); continuing without them`);
+      }
+      const missingRefs: string[] = [];
+      Object.assign(
+        fresh,
+        resolveProfileEnv(freshProfileEnv, home, freshDotenv, freshScoped, {
+          allowMissingEnvRefs: true,
+          missingRefsOut: missingRefs,
+        }),
+      );
       if (runtime === "codex-app-server" || runtime === "codex-sdk") {
         let rawNodeCfg: Record<string, unknown> = {};
         try { rawNodeCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8")); } catch {}
-        applyNodeCodexHome(fresh, resolveNodeCodexHome({ nodeDir: join(nodesDir(), nodeId), config: rawNodeCfg }));
+        const applied = applyNodeCodexHome(fresh, resolveNodeCodexHome({ nodeDir: join(nodesDir(), nodeId), config: rawNodeCfg }));
+        expectedCodexHome = applied.codexHome;
       }
       if (runtime === "opencode-cli" && process.platform === "win32" && !opencodeLaunchIdentity) {
         delete fresh.ANET_OPENCODE_BIN;
@@ -8127,7 +8157,13 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
         fresh.COMMHUB_TOKEN = "disabled-for-grok-cli-parent";
         fresh.COMMHUB_AUTH_TOKEN = "disabled-for-grok-cli-parent";
       }
-      return finalizeChildEnv(fresh);
+      const built = finalizeChildEnv(fresh);
+      built.ANET_RESPAWN_GENERATION = String(spawnAttempt);
+      if (missingRefs.length > 0) built.ANET_RESPAWN_MISSING_SECRETS = missingRefs.join(",");
+      else delete built.ANET_RESPAWN_MISSING_SECRETS;
+      if (scopedReadError) built.ANET_RESPAWN_SCOPED_ERROR = scopedReadError;
+      else delete built.ANET_RESPAWN_SCOPED_ERROR;
+      return built;
     };
     const childEnv = finalizeChildEnv(env);
     let spawnAttempt = 0;

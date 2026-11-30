@@ -465,11 +465,11 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
     expect(listed.grants[0].sync_state).toBe("pending_revoke");
   });
 
-  test("Repro K（P1-②）：boot_id 变化且本地无记录时，revoked_pending_restart / revoked_pending_idle / memory_only 重启自动收敛；同进程重连不误收", () => {
+  test("Repro K（P1-②）：委托新启动器 boot_id 变化且本地无记录时自动收敛；同进程重连不误收", () => {
     vaultUpsert(net, "REPRO_K_KEY", "val_k_1");
-    const nRestart = makeNode(uid("node_k_restart"));
-    const nBusy = makeNode(uid("node_k_busy"));
-    const nMem = makeNode(uid("node_k_mem"));
+    const nRestart = makeNode(uid("node_k_restart"), { secret_grants_capable: true, launcher_secrets_delegated: true });
+    const nBusy = makeNode(uid("node_k_busy"), { secret_grants_capable: true, launcher_secrets_delegated: true });
+    const nMem = makeNode(uid("node_k_mem"), { secret_grants_capable: true, launcher_secrets_delegated: true });
 
     const gR = (createSecretGrants(human(owner), {
       vault_key: "REPRO_K_KEY",
@@ -645,5 +645,40 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
     ackSecretGrantsForNode(nodeCaller(childId), { boot_id: "bu1", applied: [{ grant_id: gDaemon, env_name: "ENV_U", version: 1, activation: "hot_applied" }] });
     const allU = listSecretGrants(human(owner), { target_id: childId, include_inactive: true }) as any;
     expect(allU.grants.find((x: any) => x.grant_id === gNode)?.sync_state).toBe("revoked_cleaned");
+  });
+
+  test("Repro AA & AB（fail-closed）：缺少 launcher_secrets_delegated 或无 config_snapshot 的节点，换 boot_id 绝不自动收敛", () => {
+    vaultUpsert(net, "REPRO_AA_KEY", "val_aa_1");
+    // AA: 无 launched_by_cli_version 也无 launcher_secrets_delegated（如早于 2026-11-10 的旧 CLI 或裸起）
+    const nAA = makeNode(uid("node_aa"), { secret_grants_capable: true });
+    // AB: config_snapshot 为 NULL
+    const nAB = uid("node_ab");
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, network_id, config_snapshot) VALUES (?1, ?2, ?2, ?3, NULL)`,
+      [nAB, nAB, net],
+    );
+
+    const gAA = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_AA_KEY",
+      target_env_name: "ENV_AA",
+      targets: [{ target_type: "node", target_id: nAA }],
+    }) as any).grants[0].grant_id;
+    const gAB = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_AA_KEY",
+      target_env_name: "ENV_AB",
+      targets: [{ target_type: "node", target_id: nAB }],
+    }) as any).grants[0].grant_id;
+
+    ackSecretGrantsForNode(nodeCaller(nAA), { boot_id: "b1", applied: [{ grant_id: gAA, env_name: "ENV_AA", version: 1, activation: "next_start" }] });
+    ackSecretGrantsForNode(nodeCaller(nAB), { boot_id: "b1", applied: [{ grant_id: gAB, env_name: "ENV_AB", version: 1, activation: "next_start" }] });
+    deleteNetworkSecretWithGrants(human(owner), "REPRO_AA_KEY");
+    ackSecretGrantsForNode(nodeCaller(nAA), { boot_id: "b1", deleted: [{ grant_id: gAA, env_name: "ENV_AA", activation: "next_start" }] });
+    ackSecretGrantsForNode(nodeCaller(nAB), { boot_id: "b1", deleted: [{ grant_id: gAB, env_name: "ENV_AB", activation: "next_start" }] });
+
+    // 即使换新 boot_id = "b2" 且本地清单为空，仍保持 revoked_pending_restart，绝不误收敛为 revoked_cleaned
+    syncSecretGrantsForNode(nodeCaller(nAA), [], { bootId: "b2" });
+    syncSecretGrantsForNode(nodeCaller(nAB), [], { bootId: "b2" });
+    expect((listSecretGrants(human(owner), { target_id: nAA, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
+    expect((listSecretGrants(human(owner), { target_id: nAB, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
   });
 });
