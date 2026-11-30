@@ -59,7 +59,6 @@ test("public errors redact free text for granted viewers on every projection", a
       "not_my_child: daemon has no local record of fixture-node (fixture-id) — no children-map entry and no config at /private/fixture/fixture-node/config.json; refusing to signal processes by alias.",
       "bin: ENOENT: /private/fixture/bin/anet on fixture-host",
       "adopt_unknown_secret", "adopt_start_timeout: /private/fixture", "", "adopt_start_timeout", null,
-      "adopt_registration_only", "adopt_registration_only: /private/fixture",
       "adopted_node_delete_unsupported", "adopt_codex_readopt_required", "adopt_stop_receipt_changed",
       "adopt_codex_external_start_unproven", "adopt_codex_launch_failed", "adopt_codex_launch_timeout",
       "adopt_codex_port_unproven", "adopt_codex_start_superseded", "adopt_codex_binding_generation_unproven",
@@ -87,7 +86,7 @@ test("public errors redact free text for granted viewers on every projection", a
       "adopt_env_not_reproducible:" + "A".repeat(1000),
     ]) {
       const publicCodes = ["adopt_start_timeout", "adopted_node_delete_unsupported", "adopt_codex_readopt_required", "adopt_stop_receipt_changed", "opencode_tui_session_mismatch",
-        "copresence_adopt_v2", "adopt_registration_only",
+        "copresence_adopt_v2",
         "adopt_env_not_reproducible:HOME",
         "adopt_env_not_reproducible:API_KEY,PATH",
         "adopt_env_not_reproducible:ANET_LAUNCHED_BY_CLI_VERSION",
@@ -155,24 +154,12 @@ test("adopt query preserves all persisted states, request id and bounded project
     // 2026-10-31 —— #3214：外层与 request 的键集都由真实调用给出（此前只断言了值）
     expect(Object.keys(r.body).sort()).toEqual(["ok", "request"]);
     expect(Object.keys(r.body.request).sort()).toEqual([
-      "binding_mode", "created_at", "daemon_node_id", "error", "kind", "network_id",
+      "created_at", "daemon_node_id", "error", "kind", "network_id",
       "node_id", "request_id", "status", "updated_at",
     ]);
-    expect(r.body.request).toMatchObject({ kind: "adopt", status, request_id: `adopt_read_${status}`, binding_mode: "lifecycle" });
+    expect(r.body.request).toMatchObject({ kind: "adopt", status, request_id: `adopt_read_${status}` });
     expect(r.body.request.workdir).toBeUndefined();
     expect(r.body.request.requested_by).toBeUndefined();
-  }
-});
-test("adoption mode is projected without changing the adopted classification", async () => {
-  db.run("UPDATE node_daemon_bindings SET binding_mode='registration_only' WHERE request_id='adopt_read_active'");
-  try {
-    const r = await get(query("adopt", `node_id=${ids.active}`));
-    expect(r.status).toBe(200);
-    expect(r.body.request).toMatchObject({ binding_mode: "registration_only", status: "active" });
-    const nodes = (await get(`/api/nodes?network_id=${a.network_id}`)).body.nodes;
-    expect(nodes.find((n: any) => n.node_id === ids.active)).toMatchObject({ managed: "adopted", adoption: { binding_mode: "registration_only" } });
-  } finally {
-    db.run("UPDATE node_daemon_bindings SET binding_mode=NULL WHERE request_id='adopt_read_active'");
   }
 });
 test("start/stop returns daemon failure codes; node selector returns latest, not success fiction", async () => {
