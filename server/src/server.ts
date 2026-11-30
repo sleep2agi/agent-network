@@ -53,7 +53,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
-import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode } from "./secret-grants.js";
+import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, vaultGrantUnsupportedReason } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -5784,7 +5784,7 @@ return Bun.serve({
                 const snap = JSON.parse(r.config_snapshot || "{}");
                 if (snap?.node_secrets_capable === true) nodeCap.add(r.node_id);
                 if (snap?.secrets_hot_capable === true) hotCap.add(r.node_id);
-                if (snap?.secret_grants_capable === true && snap?.external_secret_server !== true) grantsCap.add(r.node_id);
+                if (vaultGrantUnsupportedReason(snap) === null) grantsCap.add(r.node_id);
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
@@ -8725,14 +8725,11 @@ return Bun.serve({
           opencode_server: opencodeServer,
           launched_by_cli_version: launchedByCliVersion,
           ...(() => {
-            const flags = (parsedSnapshot?.flags && typeof parsedSnapshot.flags === "object") ? parsedSnapshot.flags : {};
-            const isExt = parsedSnapshot?.external_secret_server === true
-              || Boolean(flags.opencodeSharedServerUrl)
-              || Boolean(flags.opencodeBorrowedV1)
-              || Boolean(flags.codexAppServerUrl)
-              || Boolean(parsedSnapshot?.opencodeSharedServerUrl)
-              || Boolean(parsedSnapshot?.codexAppServerUrl);
-            return isExt ? { external_secret_server: true } : {};
+            const unsupported = vaultGrantUnsupportedReason(parsedSnapshot);
+            return {
+              secret_grants_capable: unsupported === null,
+              ...(unsupported === "external_secret_server_unsupported" ? { external_secret_server: true } : {}),
+            };
           })(),
           ...(() => {
             if (!canViewSecretMeta(r)) return {};

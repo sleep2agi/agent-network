@@ -906,39 +906,39 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     "report_status",
     "Report status; returns inbox_count.",
     {
-      resume_id: z.string().min(1).max(200),
-      alias: z.string().min(1).max(200),
+      resume_id: z.string().min(1).max(200).describe("Session UUID"),
+      alias: z.string().min(1).max(200).describe("Session alias for dispatch"),
       status: z.enum(["working", "idle", "blocked", "error", "waiting_input", "offline"]),
-      task: z.string().max(TASK_CONTENT_MAX).optional(),
-      output: z.string().max(50000).optional(),
-      score: z.number().min(0).max(10).optional(),
-      progress: z.number().min(0).max(100).optional(),
-      server: z.string().max(200).optional(),
-      hostname: z.string().max(200).optional(),
-      agent: z.string().max(100).optional(),
-      project_dir: z.string().max(1000).optional(),
+      task: z.string().max(TASK_CONTENT_MAX).optional().describe("Task (200 chars stored)"),
+      output: z.string().max(50000).optional().describe("Recent output (4k stored)"),
+      score: z.number().min(0).max(10).optional().describe("Self-score 1-10"),
+      progress: z.number().min(0).max(100).optional().describe("Progress 0-100"),
+      server: z.string().max(200).optional().describe("Server identifier"),
+      hostname: z.string().max(200).optional().describe("Agent hostname"),
+      agent: z.string().max(100).optional().describe("Agent type"),
+      project_dir: z.string().max(1000).optional().describe("Agent working directory"),
       // #1198 — OS account the process runs as (platform identity only; no env fallback).
-      os_user: z.string().min(1).max(256).optional(),
+      os_user: z.string().min(1).max(256).optional().describe("OS account"),
       // #1474 — names of the env keys this node actually has. Never values; the
       // node-side collector parses and drops them. Capped at 50 * 64 chars so a
       // pathological secrets.env cannot grow this row without bound.
-      secret_keys: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/)).max(50).optional(),
+      secret_keys: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/)).max(50).optional().describe("Env key names only"),
       // #1510 — how the node reaches this hub. Reported by the node because only
       // it knows the last hop. Reporting only; no write path reads it yet.
-      env_transport: z.enum(["loopback", "https", "plain"]).optional(),
-      version: z.string().max(100).optional(),
+      env_transport: z.enum(["loopback", "https", "plain"]).optional().describe("Hub link kind"),
+      version: z.string().max(100).optional().describe("Agent version"),
       // 2026-10-31 —— #3294：**字节标识**。40 位 hex；也接受 12 位前缀（CI 里截过的那种）。
       // 与 version 分开：version 是标签，build_commit 是「哪一份字节」。
-      build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional(),
-      tmux_name: z.string().max(200).optional(),
+      build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional().describe("Build commit (hex)"),
+      tmux_name: z.string().max(200).optional().describe("tmux session name"),
       // V2 fields
-      node_id: z.string().max(200).optional(),
-      session_id: z.string().max(200).optional(),
-      config_path: z.string().max(1000).optional(),
-      channels: z.string().max(2000).optional(),
-      model: z.string().max(200).optional(),
-      node_name: z.string().max(200).optional(),
-      network_id: z.string().max(200).optional(),
+      node_id: z.string().max(200).optional().describe("Stable node identifier"),
+      session_id: z.string().max(200).optional().describe("Runtime session/thread ID"),
+      config_path: z.string().max(1000).optional().describe("Config file path"),
+      channels: z.string().max(2000).optional().describe("JSON array of channels"),
+      model: z.string().max(200).optional().describe("AI model name"),
+      node_name: z.string().max(200).optional().describe("Node display name"),
+      network_id: z.string().max(200).optional().describe("Network id"),
       // ╭─ 🔴 往 report_status 里加字段之前先读这一段(#1545 实测,zod 4.3.6)─────────╮
       // │ **这份 schema 的子对象一半严一半松,而后果完全不同。**
       // │
@@ -980,7 +980,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         disk_total_gb: z.number().nullable().optional(),
         disk_used_gb: z.number().nullable().optional(),
         disk_avail_gb: z.number().nullable().optional(),
-      }).optional().describe("Host"),
+      }).optional().describe("Host telemetry"),
       process_telemetry: z.object({
         rss_bytes: z.number().nullable().optional(),
         rss_mb: z.number().nullable().optional(),
@@ -988,7 +988,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         cpu_pct: z.number().nullable().optional(),
         uptime_seconds: z.number().nullable().optional(),
         in_flight_count: z.number().nullable().optional(),
-      }).optional().describe("Process"),
+      }).optional().describe("Process telemetry"),
       external_schedules: z.object({
         observed_at: z.string().datetime({ offset: true }).max(64),
         schedules: z.array(z.object({
@@ -1105,11 +1105,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         secret_grants_capable: z.boolean().optional(),
         // #5867 / #4001 — preserve secret-topology & missing-key diagnostics through Zod object parsing
         // (unknown keys are otherwise silently stripped). `.catch(undefined)` prevents a malformed field
-        // from ever rejecting the node's heartbeat.
+        // from ever rejecting the node's heartbeat; bounds are enforced in trustedConfigSnapshotForNode.
         launcher_secrets_delegated: z.boolean().optional().catch(undefined),
         external_secret_server: z.boolean().optional().catch(undefined),
-        missing_secret_keys: z.array(z.string().max(128)).max(64).optional().catch(undefined),
-        respawn_secret_read_error: z.string().max(120).optional().catch(undefined),
+        missing_secret_keys: z.array(z.string()).optional().catch(undefined),
+        respawn_secret_read_error: z.string().optional().catch(undefined),
         // RFC-026 §9.3 / #338 PR3 — daemon self-declare nested under
         // `daemon_capabilities` (canonical shape per existing hub reads
         // at tools.ts:2010/2075 — PR1/PR2 placed these top-level, hub
@@ -1219,7 +1219,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           // #622 —— 逐 runtime 实测就绪度。收得宽、坏了只丢这一格(见 runtime-readiness.ts)。
           runtime_readiness: runtimeReadinessSchema,
         }).optional(),
-      }).optional().describe("Config snapshot"),
+      }).optional().describe("RFC-024 — masked node config snapshot"),
       // app#225 follow-up — the reporting process answers the `rules_file`
       // doorbell (agent-node, and the claude-code channel server node-server).
       // Top-level instead of config_snapshot: claude-code sessions usually have
@@ -8194,6 +8194,19 @@ export function trustedConfigSnapshotForNode(
 ): unknown | null | undefined {
   if (!snapshot || typeof snapshot !== "object") return snapshot;
   const copy = { ...(snapshot as Record<string, unknown>) };
+  // #5867: Sanitize secret-diagnostics bounds on write (schema stays lean so tools/list wire size stays minimal).
+  if (Array.isArray(copy.missing_secret_keys)) {
+    const cleaned = copy.missing_secret_keys
+      .filter((k): k is string => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k))
+      .slice(0, 64);
+    if (cleaned.length > 0) copy.missing_secret_keys = cleaned;
+    else delete copy.missing_secret_keys;
+  }
+  if (typeof copy.respawn_secret_read_error === "string") {
+    const trimmed = copy.respawn_secret_read_error.trim().slice(0, 120);
+    if (trimmed) copy.respawn_secret_read_error = trimmed;
+    else delete copy.respawn_secret_read_error;
+  }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(
       "SELECT bound_node_id FROM api_tokens WHERE token_id = ?1",

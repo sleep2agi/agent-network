@@ -29,6 +29,7 @@ export type GrantSyncState =
   | "revoked_cleaned"
   | "expired"
   | "shadowed"
+  | "unsupported"
   | "failed";
 
 type Human = { userId?: string | null; isNode: boolean; networkId: string | null };
@@ -164,8 +165,8 @@ export function sweepExpiredSecretGrants(networkId?: string, now = Date.now()): 
       const n = db.get<{ alias: string }>("SELECT alias FROM nodes WHERE network_id = ?1 AND node_id = ?2", r.network_id, r.target_id);
       if (n?.alias) addNotice(r.network_id, n.alias, r.grant_id, r.vault_key);
     } else if (r.target_type === "daemon") {
-      for (const ch of resolveDaemonChildren(r.network_id, r.target_id)) {
-        if (ch.alias) addNotice(r.network_id, ch.alias, r.grant_id, r.vault_key);
+      for (const alias of resolveDaemonNotifyAliasesForCleanup(r.network_id, r.target_id, r.grant_id)) {
+        addNotice(r.network_id, alias, r.grant_id, r.vault_key);
       }
     }
   }
@@ -179,11 +180,19 @@ export function expireElapsedSecretGrants(networkId: string, now = Date.now()): 
 
 export type VaultGrantUnsupportedReason =
   | "external_secret_server_unsupported"
-  | "claude_code_cli_unsupported";
+  | "secret_grants_not_capable";
 
+/**
+ * Capability-based check for whether a regular (non-daemon) node can receive vault grants.
+ * Does NOT rely on a hardcoded runtime denylist (production uses `claude-code`, `tmwork-opencode-plugin`,
+ * `dsh`, etc., none of which run agent-node or advertise `secret_grants_capable: true`):
+ *   1. External/shared long-lived servers (`external_secret_server` / shared OpenCode / borrowed V1 /
+ *      external `codexAppServerUrl`) are rejected even if an older/spoofed snapshot sets `secret_grants_capable`.
+ *   2. Any regular node that has not advertised `secret_grants_capable === true` is rejected (including
+ *      non-agent-node runtimes and older pre-Phase-2 agent-nodes that cannot sync or revoke grants).
+ */
 export function vaultGrantUnsupportedReason(
   snap: Record<string, any> | null | undefined,
-  runtime?: string | null,
 ): VaultGrantUnsupportedReason | null {
   const s = snap && typeof snap === "object" ? snap : {};
   const flags = (s.flags && typeof s.flags === "object") ? s.flags as Record<string, any> : {};
@@ -197,32 +206,71 @@ export function vaultGrantUnsupportedReason(
   ) {
     return "external_secret_server_unsupported";
   }
-  const rt = String(runtime ?? s.runtime ?? "").trim().toLowerCase();
-  if (rt === "claude-code-cli") {
-    return "claude_code_cli_unsupported";
+  if (s.secret_grants_capable !== true) {
+    return "secret_grants_not_capable";
   }
   return null;
 }
 
-function resolveDaemonChildren(networkId: string, daemonId: string): Array<{ node_id: string; alias: string; grants_capable: boolean }> {
+function resolveDaemonChildren(
+  networkId: string,
+  daemonId: string,
+  opts: { includeUnsupported?: boolean } = {},
+): Array<{ node_id: string; alias: string; grants_capable: boolean }> {
   const ownership = buildControllableMap(
     db.all<{ request_id: string; daemon_node_id: string }>("SELECT request_id, daemon_node_id FROM node_create_requests WHERE network_id = ?1", networkId),
     db.all<{ node_id: string; daemon_node_id: string }>("SELECT node_id, daemon_node_id FROM node_daemon_bindings WHERE network_id = ?1 AND status = 'active'", networkId),
   );
-  return db.all<{ node_id: string; alias: string; runtime: string | null; config_snapshot: string | null }>(
-    "SELECT node_id, alias, runtime, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
+  return db.all<{ node_id: string; alias: string; config_snapshot: string | null }>(
+    "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
   )
     .filter(n => ownership.get(n.node_id) === daemonId && typeof n.alias === "string")
     .filter(n => {
+      if (opts.includeUnsupported) return true;
       let snap: any = null;
       try { snap = JSON.parse(n.config_snapshot ?? "{}"); } catch {}
-      return vaultGrantUnsupportedReason(snap, n.runtime) === null;
+      return vaultGrantUnsupportedReason(snap) === null;
     })
     .map(n => {
-      let capable = false;
-      try { capable = JSON.parse(n.config_snapshot ?? "{}").secret_grants_capable === true; } catch {}
-      return { node_id: n.node_id, alias: n.alias, grants_capable: capable };
+      let snap: any = null;
+      try { snap = JSON.parse(n.config_snapshot ?? "{}"); } catch {}
+      return { node_id: n.node_id, alias: n.alias, grants_capable: vaultGrantUnsupportedReason(snap) === null };
     });
+}
+
+/**
+ * Repro BB: Revocation / deletion / expiry notifications for a daemon grant MUST reach BOTH:
+ *   - all current daemon children (including ones that later became unsupported/external), AND
+ *   - any node that holds a `secret_grant_node_states` row for this grant (even if unbound or reconfigured).
+ */
+function resolveDaemonNotifyAliasesForCleanup(networkId: string, daemonId: string, grantId?: string): string[] {
+  const aliases = new Set<string>();
+  const childNodeIds = new Set<string>();
+  for (const ch of resolveDaemonChildren(networkId, daemonId, { includeUnsupported: true })) {
+    childNodeIds.add(ch.node_id);
+    if (ch.alias) aliases.add(ch.alias);
+  }
+  const stateNodes = grantId
+    ? db.all<{ node_id: string }>(
+        "SELECT DISTINCT node_id FROM secret_grant_node_states WHERE network_id = ?1 AND grant_id = ?2",
+        networkId, grantId,
+      )
+    : db.all<{ node_id: string }>(
+        `SELECT DISTINCT st.node_id
+           FROM secret_grant_node_states st
+           JOIN secret_grants sg ON sg.grant_id = st.grant_id
+          WHERE st.network_id = ?1 AND sg.target_type = 'daemon' AND sg.target_id = ?2`,
+        networkId, daemonId,
+      );
+  for (const st of stateNodes) {
+    if (childNodeIds.has(st.node_id)) continue;
+    const n = db.get<{ alias: string | null }>(
+      "SELECT alias FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+      networkId, st.node_id,
+    );
+    if (n?.alias) aliases.add(n.alias);
+  }
+  return [...aliases];
 }
 
 function resolveNodeParentDaemon(networkId: string, nodeId: string): string | null {
@@ -277,6 +325,7 @@ function computeSyncState(row: {
   synced_delivery_mode?: string | null;
   last_activation: string | null;
   last_error: string | null;
+  target_unsupported?: boolean;
 }): GrantSyncState {
   if (row.last_error) return "failed";
   if (row.status === "expired" || row.status === "revoked" || row.status === "superseded") {
@@ -286,6 +335,9 @@ function computeSyncState(row: {
     if (row.last_activation === "next_start") return "revoked_pending_restart";
     return row.status === "expired" ? "expired" : "revoked_cleaned";
   }
+  // Repro BA: Never falsely report `synced` (or `pending_sync`) on an active grant once its target
+  // node has become unsupported (e.g. switched to external server or lost `secret_grants_capable`).
+  if (row.target_unsupported) return "unsupported";
   if (row.synced_version >= row.vault_version && row.vault_version > 0) {
     if (row.synced_delivery_mode && row.effective_delivery_mode && row.synced_delivery_mode !== row.effective_delivery_mode) {
       return "pending_sync";
@@ -311,6 +363,7 @@ const REVOKE_SEVERITY: Record<GrantSyncState, number> = {
   revoked_shadowed: 5,
   revoked_pending_idle: 4,
   revoked_pending_restart: 3,
+  unsupported: 2,
   shadowed: 2,
   pending_sync: 1,
   synced: 1,
@@ -319,7 +372,8 @@ const REVOKE_SEVERITY: Record<GrantSyncState, number> = {
 };
 
 const ACTIVE_SEVERITY: Record<GrantSyncState, number> = {
-  failed: 4,
+  failed: 5,
+  unsupported: 4,
   pending_sync: 3,
   shadowed: 2,
   synced: 1,
@@ -344,9 +398,10 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
     "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
   );
   const nodeById = new Map(nodeRows.map(n => {
-    let capable = false;
-    try { capable = JSON.parse(n.config_snapshot ?? "{}").secret_grants_capable === true; } catch {}
-    return [n.node_id, { alias: n.alias, capable }];
+    let snap: any = null;
+    try { snap = JSON.parse(n.config_snapshot ?? "{}"); } catch {}
+    const unsupported = vaultGrantUnsupportedReason(snap) !== null;
+    return [n.node_id, { alias: n.alias, capable: !unsupported, unsupported }];
   }));
 
   const stateRows = db.all<{
@@ -411,6 +466,7 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
             synced_delivery_mode: cMode,
             last_activation: cAct,
             last_error: cErr,
+            target_unsupported: nodeById.get(cid)?.unsupported === true,
           }),
           last_activation: cAct,
           last_error: cErr,
@@ -512,6 +568,7 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
         synced_delivery_mode: syncedDeliveryMode,
         last_activation: lastActivation,
         last_error: lastError,
+        target_unsupported: r.target_type === "node" && nodeInfo?.unsupported === true,
       }),
       last_activation: lastActivation,
       last_error: lastError,
@@ -654,7 +711,7 @@ export function createSecretGrants(
       return denied("target_not_a_daemon", { target_id: targetId });
     }
     if (t.target_type === "node") {
-      const unsupportedReason = vaultGrantUnsupportedReason(snap, nodeRow.runtime);
+      const unsupportedReason = vaultGrantUnsupportedReason(snap);
       if (unsupportedReason) {
         return denied("grant_target_unsupported", {
           target_id: targetId,
@@ -781,8 +838,8 @@ export function revokeSecretGrant(h: Human, grantId: string) {
     const n = db.get<{ alias: string }>("SELECT alias FROM nodes WHERE network_id = ?1 AND node_id = ?2", networkId, row.target_id);
     if (n?.alias) notifyAliases.add(n.alias);
   } else if (row.target_type === "daemon") {
-    for (const ch of resolveDaemonChildren(networkId, row.target_id)) {
-      if (ch.alias) notifyAliases.add(ch.alias);
+    for (const alias of resolveDaemonNotifyAliasesForCleanup(networkId, row.target_id, grantId)) {
+      notifyAliases.add(alias);
     }
   }
 
@@ -835,7 +892,7 @@ export function deleteNetworkSecretWithGrants(h: Human, vaultKey: string) {
       };
     }
 
-    const notifyAliases = collectActiveGrantAliasesForVaultKey(networkId, vaultKey);
+    const notifyAliases = collectActiveGrantAliasesForVaultKey(networkId, vaultKey, { forCleanup: true });
     const now = Date.now();
     const activeCountRow = db.get<{ n: number }>(
       "SELECT COUNT(*) AS n FROM secret_grants WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
@@ -872,11 +929,15 @@ export function deleteNetworkSecretWithGrants(h: Human, vaultKey: string) {
   });
 }
 
-/** Collect all online/known target aliases that currently hold an active grant for `vaultKey` (for rotation fan-out). */
-export function collectActiveGrantAliasesForVaultKey(networkId: string, vaultKey: string): string[] {
+/** Collect all online/known target aliases that currently hold an active grant for `vaultKey` (for rotation/cleanup fan-out). */
+export function collectActiveGrantAliasesForVaultKey(
+  networkId: string,
+  vaultKey: string,
+  opts: { forCleanup?: boolean } = {},
+): string[] {
   expireElapsedSecretGrants(networkId);
-  const rows = db.all<{ target_type: string; target_id: string }>(
-    "SELECT target_type, target_id FROM secret_grants WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
+  const rows = db.all<{ grant_id: string; target_type: string; target_id: string }>(
+    "SELECT grant_id, target_type, target_id FROM secret_grants WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
     networkId, vaultKey,
   );
   const aliases = new Set<string>();
@@ -885,8 +946,14 @@ export function collectActiveGrantAliasesForVaultKey(networkId: string, vaultKey
       const n = db.get<{ alias: string }>("SELECT alias FROM nodes WHERE network_id = ?1 AND node_id = ?2", networkId, r.target_id);
       if (n?.alias) aliases.add(n.alias);
     } else if (r.target_type === "daemon") {
-      for (const ch of resolveDaemonChildren(networkId, r.target_id)) {
-        if (ch.alias) aliases.add(ch.alias);
+      if (opts.forCleanup) {
+        for (const alias of resolveDaemonNotifyAliasesForCleanup(networkId, r.target_id, r.grant_id)) {
+          aliases.add(alias);
+        }
+      } else {
+        for (const ch of resolveDaemonChildren(networkId, r.target_id)) {
+          if (ch.alias) aliases.add(ch.alias);
+        }
       }
     }
   }
@@ -954,7 +1021,7 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
     version: updated.version,
     detail: `delivery_mode=${deliveryMode}`,
   });
-  const notifyAliases = collectActiveGrantAliasesForVaultKey(networkId, vaultKey);
+  const notifyAliases = collectActiveGrantAliasesForVaultKey(networkId, vaultKey, { forCleanup: true });
   return {
     ok: true as const,
     network_id: networkId,
@@ -966,16 +1033,16 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
 }
 
 function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean; unsupportedReason: VaultGrantUnsupportedReason | null } {
-  const row = db.get<{ runtime: string | null; config_snapshot: string | null }>(
-    "SELECT runtime, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+  const row = db.get<{ config_snapshot: string | null }>(
+    "SELECT config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
     networkId, nodeId,
   );
-  if (!row) return { canAutoConvergeOnBoot: false, unsupportedReason: null };
+  if (!row) return { canAutoConvergeOnBoot: false, unsupportedReason: "secret_grants_not_capable" };
   let snap: Record<string, any> | null = null;
   if (row.config_snapshot) {
     try { snap = JSON.parse(row.config_snapshot) as Record<string, any>; } catch { snap = null; }
   }
-  const unsupportedReason = vaultGrantUnsupportedReason(snap, row.runtime);
+  const unsupportedReason = vaultGrantUnsupportedReason(snap);
   if (!snap || snap.launcher_secrets_delegated !== true) {
     return { canAutoConvergeOnBoot: false, unsupportedReason };
   }
@@ -1319,11 +1386,12 @@ export function ackSecretGrantsForNode(
     return null;
   };
 
+  const callerTopo = nodeSecretTopology(networkId, nodeId);
   let ackedCount = 0;
   for (const item of report.applied ?? []) {
     if (!item?.grant_id || !Number.isSafeInteger(item.version) || item.version < 1) continue;
     const g = ownsGrant(item.grant_id);
-    if (!g || g.status !== "active") continue;
+    if (!g || g.status !== "active" || callerTopo.unsupportedReason !== null) continue;
     const activation: SecretActivation = isValidActivation(item.activation) ? item.activation : "next_start";
     const meta = vaultGetMeta(networkId, g.vault_key);
     const effectiveMode: SecretDeliveryMode = isValidSecretDeliveryMode(item.delivery_mode)
@@ -1414,7 +1482,12 @@ export function ackSecretGrantsForNode(
     if (!item?.grant_id) continue;
     const g = ownsGrant(item.grant_id);
     if (!g) continue;
-    if (g.status === "revoked" || g.status === "expired" || g.status === "superseded") {
+    // Handle delete ACK for inactive grants AND for active grants whose node has since become
+    // unsupported (Repro BA: Hub itself sent `deletes` during sync because the node switched to
+    // an external server or lost `secret_grants_capable`).
+    const isInactive = g.status === "revoked" || g.status === "expired" || g.status === "superseded";
+    const isUnsupportedActive = g.status === "active" && callerTopo.unsupportedReason !== null;
+    if (isInactive || isUnsupportedActive) {
       // P1-2: Never falsely claim `revoked_cleaned` when the secret may still live in process.env!
       // Only `hot_applied` (or a confirmed restart under a new boot_id) proves process env cleanup;
       // missing activation (older .241 node) defaults conservatively to `next_start` (revoked_pending_restart).
@@ -1466,7 +1539,9 @@ export function ackSecretGrantsForNode(
         targetId: nodeId,
         targetEnvName: g.target_env_name,
         version: 0,
-        detail: `activation=${activation}`,
+        detail: isUnsupportedActive
+          ? `activation=${activation};reason=${callerTopo.unsupportedReason}`
+          : `activation=${activation}`,
       });
       ackedCount += 1;
     }

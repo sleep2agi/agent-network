@@ -211,27 +211,42 @@ describe("ANet Hub Phase 2 — 声明式授权、离线补发、全网轮换、�
     expect(afterExp.deletes).toEqual([{ grant_id: dGrant.grants[0].grant_id, env_name: "GITHUB_TOKEN" }]);
   });
 
-  test("安全隔离 & 渐进兼容：member/isNode 拒写、跨节点不可偷拉/偷 ACK、旧节点标 legacy_targets", () => {
+  test("安全隔离 & 能力门禁：member/isNode 拒写、未报 secret_grants_capable 的普通节点拒授、旧 Daemon 标 legacy_targets、跨节点不可偷拉/偷 ACK", () => {
     vaultUpsert(net, VAULT_KEY, VAL_V1);
     const nodeA = makeNode(uid("n_a"));
     const nodeB = makeNode(uid("n_b"));
     const legacyNode = makeNode(uid("n_legacy"), { grantsCapable: false });
+    const legacyDaemon = makeNode(uid("d_legacy"), { isDaemon: true, grantsCapable: false });
 
     expect((createSecretGrants(human(member), { vault_key: VAULT_KEY, targets: [{ target_type: "node", target_id: nodeA }] }) as any).error)
       .toBe("secret_admin_required");
     expect((createSecretGrants({ userId: owner, isNode: true, networkId: net }, { vault_key: VAULT_KEY, targets: [{ target_type: "node", target_id: nodeA }] }) as any).error)
       .toBe("user_token_required");
 
-    const res = createSecretGrants(human(owner), {
+    // #5867 P1-①：没有上报 secret_grants_capable=true 的普通节点（含 claude-code / 插件 / 未升级老节点）
+    // 必须直接拒绝授权，不再写入无法追踪或撤销的 secret_grants 行（混合提交零部分写入）。
+    const refused = createSecretGrants(human(owner), {
       vault_key: VAULT_KEY,
       targets: [
         { target_type: "node", target_id: nodeA },
         { target_type: "node", target_id: legacyNode },
       ],
     }) as any;
+    expect(refused.ok).toBe(false);
+    expect(refused.error).toBe("grant_target_unsupported");
+    expect(refused.reason).toBe("secret_grants_not_capable");
+    expect(refused.target_id).toBe(legacyNode);
+
+    const res = createSecretGrants(human(owner), {
+      vault_key: VAULT_KEY,
+      targets: [
+        { target_type: "node", target_id: nodeA },
+        { target_type: "daemon", target_id: legacyDaemon },
+      ],
+    }) as any;
     expect(res.ok).toBe(true);
     expect(res.notify_aliases).toEqual([nodeA]);
-    expect(res.legacy_targets.map((t: any) => t.target_id)).toEqual([legacyNode]);
+    expect(res.legacy_targets.map((t: any) => t.target_id)).toEqual([legacyDaemon]);
 
     // 节点 B 不能拉到节点 A 的密钥，也不能替节点 A 做 ACK
     const syncB = syncSecretGrantsForNode(nodeCaller(nodeB), []) as any;

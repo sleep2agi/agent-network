@@ -2248,6 +2248,13 @@ function reportTokenUsage(model: string | undefined, input: number | undefined, 
       ? { cache_read_tokens: Math.round(opts.cacheReadTokens) } : {}),
   }).catch((e: any) => debug(`[token-usage] report failed: ${e?.message || e}`));
 }
+// #5867: Single source of truth for whether this node talks to an external/shared
+// long-lived runtime server (shared OpenCode / borrowed V1 / external Codex app-server)
+// whose process env is outside agent-node's vault-grant lifecycle.
+const isExternalSecretServer = (): boolean =>
+  (RUNTIME === "opencode" && Boolean(fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
+  || (RUNTIME === "codex-app-server" && Boolean((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL));
+
 const reportStatus = async (rawStatus: string, rawTask?: string) => {
   // #667 — idle with nothing running writes the warning, or omits task.
   // Register, not this path, sends "" once to clear a leftover warning.
@@ -2396,8 +2403,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
-        const externalSecretServer = (RUNTIME === "opencode" && Boolean(fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
-          || (RUNTIME === "codex-app-server" && Boolean((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL));
+        const externalSecretServer = isExternalSecretServer();
         return {
           node_secrets_capable: true,
           ...(!externalSecretServer ? { secret_grants_capable: true } : {}),
@@ -8893,9 +8899,7 @@ async function connectSSE() {
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
                   onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
                 })).catch(()=>warn('[node-secrets] module unavailable'));
-                const isExternalServer = (RUNTIME === "opencode" && Boolean(fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
-                  || (RUNTIME === "codex-app-server" && Boolean((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL));
-                if (!isExternalServer || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
+                if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
                   import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
                     callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
                     onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
@@ -9196,9 +9200,7 @@ async function connectSSE() {
               })).catch(()=>warn('[node-secrets] module unavailable'));
             }
             if (ev.type === 'secret_grants_sync' && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
-              const isExternalServer = (RUNTIME === "opencode" && Boolean(fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
-                || (RUNTIME === "codex-app-server" && Boolean((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL));
-              if (!isExternalServer || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
+              if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
                 import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
                   onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
