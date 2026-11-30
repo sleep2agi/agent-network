@@ -35,6 +35,10 @@ import {
   type LinuxProcessGroupIdentity,
 } from "./process-group";
 import {
+  registerManagedChild,
+  unregisterManagedChild,
+} from "../managed-child-registry";
+import {
   attachRecordPath,
   relaunchPreviousAttach,
   renderAttachRecordShell,
@@ -277,6 +281,8 @@ export interface OpenVettedOpenCodeCopresenceOptions {
   startupTimeoutMs?: number;
   /** V1 only: optional immutable identity enables private session checkpoints. */
   checkpoint?: V1CheckpointIdentity;
+  /** Explicit `ANET_MANAGED_*` markers injected ONLY into owned `opencode serve` children (never borrowed/shared). */
+  managedChildEnv?: Record<string, string>;
   sessionId?: string;
   newSession?: boolean;
   /** An independently owned V2 server. Closing this node must not stop it. */
@@ -309,6 +315,8 @@ export interface OpenOpenCodeCopresenceOptions {
   launchBase?: string;
   title?: string;
   commhubMcpUrl?: string;
+  /** Explicit `ANET_MANAGED_*` markers injected ONLY into owned `opencode serve` children (never borrowed/shared). */
+  managedChildEnv?: Record<string, string>;
   commhubToken?: string;
   commhubAlias?: string;
   startupTimeoutMs?: number;
@@ -860,6 +868,7 @@ export async function openVettedOpenCodeCopresence(
       ...opts.env,
       OPENCODE_SERVER_USERNAME: USERNAME,
       OPENCODE_SERVER_PASSWORD: password,
+      ...(opts.managedChildEnv ?? {}),
     };
     checkpoint = opts.checkpoint && !opts.newSession
       ? readV1Checkpoint(opts.workDir, opts.checkpoint, opts.sessionId) : undefined;
@@ -886,8 +895,19 @@ export async function openVettedOpenCodeCopresence(
       try { child.kill("SIGKILL"); } catch {}
       throw new Error("OpenCode serve failed the detached process-group identity handshake");
     }
-
+    registerManagedChild(opts.workDir, {
+      kind: "opencode-serve",
+      pid: child.pid,
+      detached: process.platform === "linux",
+      identity,
+      warn,
+    });
   }
+  const clearManagedServe = () => {
+    if (child?.pid && !borrowed) {
+      unregisterManagedChild(opts.workDir, child.pid, identity?.startTicks, warn);
+    }
+  };
   let closed = false;
   let queue = Promise.resolve();
   const attachScriptPath = borrowed ? "" : join(opts.workDir, "opencode-attach.sh");
@@ -1249,9 +1269,11 @@ export async function openVettedOpenCodeCopresence(
         rmSync(attachScriptPath, { force: true });
         if (identity) await stopProcessGroup(child!, identity);
         else try { child!.kill("SIGKILL"); } catch {}
+        clearManagedServe();
       },
     };
     child?.once("exit", (code, signal) => {
+      clearManagedServe();
       if (!closed) warn(`[opencode-copresence] serve exited code=${code} signal=${signal}; next task must reopen`);
     });
     return session;
@@ -1260,6 +1282,7 @@ export async function openVettedOpenCodeCopresence(
     rmSync(attachScriptPath, { force: true });
     if (identity) await stopProcessGroup(child!, identity).catch(() => {});
     else try { child!.kill("SIGKILL"); } catch {}
+    clearManagedServe();
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
       startupOutput: startupOutput.slice(-1_000),
     });
@@ -1525,6 +1548,7 @@ export async function openOpenCodeCopresenceRuntime(
       newSession: opts.newSession,
       sharedServer: opts.sharedServer,
       sharedMcpUrl: sharedMcp?.url,
+      ...(opts.sharedServer ? {} : { managedChildEnv: opts.managedChildEnv }),
       resumeSessionId: opts.resumeSessionId,
       reconcileResumedModel: opts.reconcileResumedModel,
       tmuxRespawn: opts.tmuxRespawn,

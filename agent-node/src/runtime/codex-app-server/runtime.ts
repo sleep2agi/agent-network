@@ -29,6 +29,13 @@ import { describeMissingOrdinalFailure, PAGINATED_ROLLOUT_MIN_CODEX, probeCodexV
 import { resolveTimeoutEnvMs } from "./timeout-env";
 import { verifyProcessTreeCodexHome, type ProcReader } from "../../codex-home-enforce";
 import {
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+  registerManagedChild,
+  unregisterManagedChild,
+} from "../managed-child-registry";
+import { getProcessBootId } from "../vault-grants";
+import {
   CAPACITY_RETRY_EXHAUSTED_TEXT,
   CAPACITY_RETRY_LIMIT,
   CAPACITY_RETRY_SIDE_EFFECT_TEXT,
@@ -187,6 +194,10 @@ export async function openCodexAppServerRuntime(opts: {
    * launcher that spawned that server checks it).
    */
   codexHome?: string;
+  /** Node state directory for persisting owned child PID identity (SIGKILL orphan reclamation). */
+  nodeDir?: string;
+  /** Explicit `ANET_MANAGED_*` markers injected ONLY into owned `codex app-server` spawns. */
+  managedChildEnv?: Record<string, string>;
   /** Test seam for the /proc check. */
   procReader?: ProcReader;
   procPlatform?: string;
@@ -263,10 +274,28 @@ export async function openCodexAppServerRuntime(opts: {
           ? { ...process.env, [COMMHUB_MCP_TOKEN_ENV]: opts.commhubToken }
           : { ...process.env };
         if (opts.codexHome) childEnv.CODEX_HOME = opts.codexHome;
+        if (opts.managedChildEnv) Object.assign(childEnv, opts.managedChildEnv);
+        if (opts.nodeDir) {
+          if (!childEnv[ANET_MANAGED_NODE_DIR_ENV]) childEnv[ANET_MANAGED_NODE_DIR_ENV] = opts.nodeDir;
+          if (!childEnv[ANET_MANAGED_BOOT_ID_ENV]) childEnv[ANET_MANAGED_BOOT_ID_ENV] = getProcessBootId();
+        }
         log(`[codex-app-server] spawning ${binary} ${spawnArgs.join(" ")}${wireCommhub ? " (+commhub MCP)" : ""}`);
         proc = spawn(binary, spawnArgs, {
           stdio: ["ignore", "pipe", "pipe"],
           env: childEnv,
+        });
+        const managedCodexRecord = opts.nodeDir && proc.pid
+          ? registerManagedChild(opts.nodeDir, {
+              kind: "codex-app-server",
+              pid: proc.pid,
+              detached: false,
+              warn,
+            })
+          : null;
+        proc.once("exit", () => {
+          if (opts.nodeDir && managedCodexRecord) {
+            unregisterManagedChild(opts.nodeDir, managedCodexRecord.pid, managedCodexRecord.startTicks, warn);
+          }
         });
         proc.stderr?.on("data", (d) =>
           log(`[codex-app-server stderr] ${String(d).trim().slice(0, 300)}`),

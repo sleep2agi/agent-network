@@ -709,6 +709,15 @@ const LAUNCHER_SECRET_HANDSHAKE = resolveLauncherSecretHandshake(RAW_LAUNCHER_SE
 const IS_RESPAWNED_GENERATION = LAUNCHER_SECRET_HANDSHAKE.isRespawnedGeneration;
 const missingRespawnSecretKeys = new Set<string>(LAUNCHER_SECRET_HANDSHAKE.missingRespawnSecretKeys);
 const knownRevokedSecretKeys = new Set<string>();
+let hubAuthoritativeRevokedNamesSynced = false;
+const replaceKnownRevokedSecretKeys = (names: readonly string[]) => {
+  knownRevokedSecretKeys.clear();
+  for (const k of names) knownRevokedSecretKeys.add(k);
+};
+const applyHubAuthoritativeRevokedKeys = (names: readonly string[]) => {
+  hubAuthoritativeRevokedNamesSynced = true;
+  replaceKnownRevokedSecretKeys(names);
+};
 const loadRevokedVaultKeyNames = async (dir: string): Promise<string[]> => {
   if (!dir) return [];
   const mod = await import("./runtime/vault-grants.js");
@@ -719,9 +728,61 @@ if (nodeSecretsDir) {
 }
 let opencodeSkippedProviders: SkippedOpenCodeV2Provider[] = [];
 let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
+let vaultSyncBootState: "synced" | "offline_fallback" | "timeout_fallback" | null = null;
+let prestartSecretRevoked = false;
+let preStartRuntimePhase = true;
 let bootOuterEnvKeys: ReadonlySet<string> = new Set();
 let bootShadowedSecretKeys: ReadonlySet<string> = new Set();
 const initialManagedSecretKeys = new Set<string>();
+const {
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+  ANET_MANAGED_NODE_ID_ENV,
+  clearActiveTurnMarker,
+  countLiveOrphanManagedChildren,
+  markActiveTurnStarted,
+  reclaimOrphanManagedChildren,
+  scrubAnetManagedChildEnv,
+} = await import("./runtime/managed-child-registry.js");
+const { getProcessBootId } = await import("./runtime/vault-grants.js");
+
+// Scrub any inherited outer node's ANET_MANAGED_* ownership markers BEFORE capturing
+// bootOuterEnvKeys or spawning any child, and NEVER stamp them onto agent-node's own
+// global process.env (so non-managed long-lived children like tmux / daemon children
+// never inherit them). Pass ownedManagedChildEnv() explicitly ONLY to owned runtime children.
+scrubAnetManagedChildEnv(process.env);
+function ownedManagedChildEnv(): Record<string, string> {
+  if (fileConfig.role === "host_supervisor") return {};
+  const dir = nodeSecretsDir || NODE_DIR;
+  return {
+    ...(fileConfig.node_id ? { [ANET_MANAGED_NODE_ID_ENV]: String(fileConfig.node_id) } : {}),
+    [ANET_MANAGED_BOOT_ID_ENV]: getProcessBootId(),
+    ...(dir ? { [ANET_MANAGED_NODE_DIR_ENV]: dir } : {}),
+  };
+}
+function buildLiveOwnedChildEnv(): Record<string, string> {
+  const managed = ownedManagedChildEnv();
+  const keys = () => [
+    ...new Set([...Object.keys(process.env), ...Object.keys(managed)]),
+  ].filter((k) => (Object.prototype.hasOwnProperty.call(managed, k) ? managed[k] !== undefined : process.env[k] !== undefined));
+  return new Proxy({} as Record<string, string>, {
+    ownKeys: () => keys(),
+    getOwnPropertyDescriptor: (_t, prop) => {
+      if (typeof prop !== "string") return undefined;
+      const val = Object.prototype.hasOwnProperty.call(managed, prop) ? managed[prop] : process.env[prop];
+      return val !== undefined ? { enumerable: true, configurable: true, value: val } : undefined;
+    },
+    get: (_t, prop) => {
+      if (typeof prop !== "string") return undefined;
+      return Object.prototype.hasOwnProperty.call(managed, prop) ? managed[prop] : process.env[prop];
+    },
+    has: (_t, prop) => {
+      if (typeof prop !== "string") return false;
+      return (Object.prototype.hasOwnProperty.call(managed, prop) && managed[prop] !== undefined) || process.env[prop] !== undefined;
+    },
+  });
+}
+
 try {
   loadNodeSecrets(nodeSecretsDir, process.env, {
     explicitConfigKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
@@ -2456,6 +2517,11 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
           } : {}),
           ...(unavailableModels.length > 0 ? { unavailable_models: unavailableModels } : {}),
           ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
+          ...(vaultSyncBootState ? { vault_sync_boot_state: vaultSyncBootState } : {}),
+          ...(() => {
+            const liveOrphans = countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR);
+            return liveOrphans > 0 ? { live_orphan_children: liveOrphans } : {};
+          })(),
         };
       })() : {}),
       ...(secretsHotCapable() ? { secrets_hot_capable: true } : {}),
@@ -3024,7 +3090,7 @@ function buildCodexWakeDeps(): CodexWakeDeps {
     guardResume: codexSdkResumeRefusal,
     newCodex: async () => {
       const sdkMod = await loadCodexSdkModule();
-      return createCodex(sdkMod.Codex, CODEX_CONFIG, getCodexBinResolution());
+      return createCodex(sdkMod.Codex, CODEX_CONFIG, getCodexBinResolution(), buildLiveOwnedChildEnv());
     },
     // #534 — same builder as the normal-task start/resume and retry paths, so
     // a wake honours the operator's sandbox/approval flags and model.
@@ -3321,6 +3387,7 @@ function restoreStatusAfterStartGate(prev: { status: string; task?: string }): v
 async function ensureCodexAppServerSession(): Promise<
   import("./runtime/codex-app-server/runtime").CodexAppServerRuntimeSession
 > {
+  preStartRuntimePhase = false;
   const { openCodexAppServerRuntime } = await import("./runtime/codex-app-server/runtime");
   const existingSession = codexAppServerSessionManager.current();
   if (existingSession && !existingSession.isRunning) {
@@ -3343,6 +3410,8 @@ async function ensureCodexAppServerSession(): Promise<
       commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`,
       commhubToken: AUTH_TOKEN || undefined,
       codexHome: NODE_CODEX_HOME,
+      nodeDir: nodeSecretsDir || NODE_DIR,
+      managedChildEnv: ownedManagedChildEnv(),
       shouldStartQueued: (task) => queuedRowStillPendingOnHub(task.taskId),
       ownedFollowUpAdapter: turnReceiptLedger ? codexOwnedFollowUpAdapter() : undefined,
       onThread: (threadId) => writebackCodexThread(threadId),
@@ -4004,6 +4073,7 @@ async function processWithClaude(
     },
   };
   const budget = currentMaxBudget();  // RFC-024 — re-read per think for hot-apply
+  Object.assign(options.env, ownedManagedChildEnv());
   if (budget > 0) options.maxBudgetUsd = budget;
   // #130 hotfix — intern-s2-preview emits Anthropic-spec `tool_use` content
   // blocks only when biased by a system prompt; the default tool_choice:auto
@@ -4583,7 +4653,7 @@ async function processWithCodex(
   }
 
   if (!codexThread) {
-    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution());
+    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution(), buildLiveOwnedChildEnv());
     const codexModel = resolveCodexModel(MODEL);
     // #149 (Vincent 5448) — yolo flags now read from config.json `flags` block
     // (written by anet wizard for codex-sdk runtime), fall back to hardcoded
@@ -4735,7 +4805,7 @@ async function processWithCodex(
       return `执行出错: 线程 rollout 混用了 codex 版本(缺 ordinal),无法恢复;原文件未改动。见节点日志 [codex] 行与 board #734。`;
     }
     log(`codex thread error: ${e.message}, 重建`);
-    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution());
+    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution(), buildLiveOwnedChildEnv());
     // #534 — the rebuild used to hard-code danger-full-access + never, so a
     // read-only / workspace-write node silently got full access on retry.
     codexThread = rebuildCodexSdkThread(codex, fileConfig?.flags, resolveCodexModel(MODEL));
@@ -4772,7 +4842,7 @@ async function ensureCodexStdio(): Promise<import("./runtime/codex-stdio-client"
     codexStdioThreadId = null;
   });
   client.on("error", (err: Error) => log(`[codex-stdio] subprocess error: ${err.message}`));
-  client.start({ cwd: process.cwd() });
+  client.start({ cwd: process.cwd(), env: ownedManagedChildEnv() });
   await client.request("initialize", { clientInfo: { name: "anet/agent-node", version: AGENT_NODE_VERSION } });
   codexStdio = client;
   return client;
@@ -5154,6 +5224,7 @@ async function processWithOpencode(
 async function ensureOpencodeCopresenceRuntime(): Promise<
   import("./runtime/opencode-copresence/runtime").OpenCodeCopresenceSession
 > {
+  preStartRuntimePhase = false;
   if (opencodeCopresenceSession?.isRunning) return opencodeCopresenceSession;
   if (fileConfig.sourceDelivery && opencodeCopresenceSession) throw Error("source_resume_no_reopen_rotation_required");
   if (opencodeBorrowedCli && opencodeCopresenceSession) {
@@ -5230,14 +5301,20 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       newSession: NEW_SESSION,
       ...(borrowed ? { borrowedV1: borrowed } : {
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`, commhubToken: AUTH_TOKEN, commhubAlias: ALIAS,
+        managedChildEnv: ownedManagedChildEnv(),
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
         allowMissingProviderCredentials: false,
         allowedMissingProviderCredentialKeys: await (async () => {
-          if (!IS_RESPAWNED_GENERATION) return undefined;
-          // Refresh from disk in case a revocation landed right before respawn; expand `_envRef` aliases.
-          if (nodeSecretsDir) {
-            for (const k of await loadRevokedVaultKeyNames(nodeSecretsDir)) knownRevokedSecretKeys.add(k);
+          // When a modern Hub responded with authoritative `revoked_env_names` (including `[]`),
+          // both `revoked-vault-keys.json` and `knownRevokedSecretKeys` are already synchronized.
+          // When offline, timed out, skipped, or talking to a legacy Hub (`revoked_env_names` omitted),
+          // reload the local `revoked-vault-keys.json` fallback cache.
+          // Both respawn and cold-start offline revocation degrade strictly for known revoked keys;
+          // never-granted typo keys remain fail-closed.
+          if (nodeSecretsDir && !hubAuthoritativeRevokedNamesSynced) {
+            replaceKnownRevokedSecretKeys(await loadRevokedVaultKeyNames(nodeSecretsDir));
           }
+          if (!IS_RESPAWNED_GENERATION && knownRevokedSecretKeys.size === 0) return undefined;
           const allowed = new Set<string>();
           const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
           for (const key of knownRevokedSecretKeys) {
@@ -5595,6 +5672,9 @@ async function processWithAntigravity(
     onSubmitted: evidence?.submitted,
     onConsumed: evidence?.consumed,
     onStderr: (line) => { observeInteractivePrompt(line); debug(`[agy-stderr] ${line}`); },
+    nodeDir: nodeSecretsDir || NODE_DIR || undefined,
+    managedChildEnv: ownedManagedChildEnv(),
+    warn,
   });
 
   const recordAgyModel = (result: { effectiveModel?: string; modelSource?: "readback" | "set_model" | "argv" | "default" }) => {
@@ -5844,6 +5924,9 @@ async function processWithGrok(
         defaultMs: 15000,
       }).valueMs,
       onSession: (newSessionId) => writebackGrokSession(newSessionId),
+      nodeDir: nodeSecretsDir || NODE_DIR || undefined,
+      managedChildEnv: ownedManagedChildEnv(),
+      warn,
       onEvent: (event, state) => {
         // #1917 ① — the ACP session/update stream is the activity signal the
         // node log never showed. `onEvent` hands us the raw notification and
@@ -6931,6 +7014,7 @@ function think(
     // #142 — track in-flight task count for per-agent telemetry. thinkQueue
     // serializes so the counter is mostly 0 or 1, but the increment/decrement
     // pattern is still correct under future concurrency changes.
+    preStartRuntimePhase = false;
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
     try {
@@ -7088,6 +7172,16 @@ async function processTask(
   log(`→ processing [${RUNTIME}]${images?.length ? ` +${images.length} image(s)` : ""}${taskLogSuffix}`);
   // #668 — 上报的正文必须和 tasks.content 全字相等，hub 才会把这行标成 running
   // 并写 started_at。200 字预览对不上长任务。
+  if (activeTurnDepth === 0 && fileConfig.role !== "host_supervisor") {
+    const activeTurnDir = nodeSecretsDir || NODE_DIR;
+    if (activeTurnDir) {
+      markActiveTurnStarted(activeTurnDir, {
+        runtime: RUNTIME,
+        nodeId: fileConfig.node_id ? String(fileConfig.node_id) : undefined,
+        warn,
+      });
+    }
+  }
   activeTurnDepth++;
   activeTurnTask = hubStatusTask(runtimeTask); // board668-inflight-task
   await reportStatus("working", activeTurnTask).catch(() => {});
@@ -7186,6 +7280,10 @@ async function processTask(
     activeTurnDepth = Math.max(0, activeTurnDepth - 1);
     if (activeTurnDepth === 0) {
       activeTurnTask = null;
+      if (fileConfig.role !== "host_supervisor") {
+        const activeTurnDir = nodeSecretsDir || NODE_DIR;
+        if (activeTurnDir) clearActiveTurnMarker(activeTurnDir, undefined, warn);
+      }
       if (hotSecretsController?.hasPending()) {
         const flushed = await hotSecretsController.flushPendingOnIdle().catch(() => false);
         if (flushed && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
@@ -9001,8 +9099,26 @@ async function connectSSE() {
                 if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
                   import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
                     callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
-                    onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
-                  })).catch(()=>warn('[vault-grants] module unavailable'));
+                    hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+                    onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
+                    onSecretChanged: hotSecretsController ? async (info) => {
+                      const act = await hotSecretsController.applyAfterPersist(info);
+                      if (info.key) {
+                        if (info.action === "put") {
+                          knownRevokedSecretKeys.delete(info.key);
+                          missingRespawnSecretKeys.delete(info.key);
+                        } else if (info.action === "delete") {
+                          knownRevokedSecretKeys.add(info.key);
+                        }
+                      }
+                      return act;
+                    } : undefined,
+                  })).then(() => {
+                    if (vaultSyncBootState && vaultSyncBootState !== "synced") {
+                      vaultSyncBootState = "synced";
+                      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                    }
+                  }).catch(()=>warn('[vault-grants] module unavailable'));
                 }
               }
               if (fileConfig.role === "host_supervisor") {
@@ -9302,7 +9418,20 @@ async function connectSSE() {
               if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
                 import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
-                  onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
+                  hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+                  onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
+                  onSecretChanged: hotSecretsController ? async (info) => {
+                    const act = await hotSecretsController.applyAfterPersist(info);
+                    if (info.key) {
+                      if (info.action === "put") {
+                        knownRevokedSecretKeys.delete(info.key);
+                        missingRespawnSecretKeys.delete(info.key);
+                      } else if (info.action === "delete") {
+                        knownRevokedSecretKeys.add(info.key);
+                      }
+                    }
+                    return act;
+                  } : undefined,
                 })).catch(()=>warn('[vault-grants] module unavailable'));
               }
             }
@@ -9598,6 +9727,128 @@ if (Object.keys(sourceLanes).length > 0
   }
 }
 
+// P1 ③ / ④b — Reclaim any surviving orphan resident child (`opencode serve` /
+// owned `codex app-server`) from a prior SIGKILLed boot, send initial
+// report_status (for transport & launcher_secrets_delegated topology), and
+// perform a time-bounded pre-start vault-grants sync BEFORE starting ANY
+// resident runtime subprocess (`codex app-server` / receipt recovery /
+// `sideThreads` / `opencode serve`) or draining tasks.
+if (fileConfig.role !== "host_supervisor") {
+  const managedChildDir = nodeSecretsDir || NODE_DIR;
+  if (managedChildDir) {
+    const tOrphan = Date.now();
+    log("[startup] checking prior-boot orphan managed children...");
+    await reclaimOrphanManagedChildren(managedChildDir, {
+      nodeId: fileConfig.node_id ? String(fileConfig.node_id) : undefined,
+      log,
+      warn,
+    }).catch((e: any) => {
+      warn(`[managed-children] startup orphan check failed: ${e?.message || e}`);
+    });
+    log(`[startup] orphan managed child check done (${Date.now() - tOrphan}ms; live_orphans=${countLiveOrphanManagedChildren(managedChildDir)})`);
+  }
+}
+{
+  const tReport = Date.now();
+  let initialReportTimedOut = false;
+  log("[startup] waiting for initial report_status (timeout=2000ms)...");
+  await Promise.race([
+    reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`)),
+    new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        initialReportTimedOut = true;
+        resolve();
+      }, 2_000);
+      t.unref?.();
+    }),
+  ]);
+  log(`[startup] initial report_status ${initialReportTimedOut ? "timed out (continuing)" : "completed"} (${Date.now() - tReport}ms)`);
+}
+if (
+  nodeSecretsDir
+  && fileConfig.node_id
+  && fileConfig.network_id
+  && fileConfig.role !== "host_supervisor"
+  && (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, "vault-grants.json")))
+) {
+  const prestartTimeoutMs = Number(process.env.ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS);
+  const effectivePrestartTimeoutMs = Number.isFinite(prestartTimeoutMs) && prestartTimeoutMs > 0 ? prestartTimeoutMs : 4_000;
+  const tPrestart = Date.now();
+  log(`[startup] waiting for pre-start vault-grants sync (timeout=${effectivePrestartTimeoutMs}ms)...`);
+  const recordPrestartSecretState = (info: { action: "put" | "delete"; key?: string }) => {
+    if (!info.key) return;
+    if (info.action === "put") {
+      knownRevokedSecretKeys.delete(info.key);
+      missingRespawnSecretKeys.delete(info.key);
+    } else if (info.action === "delete") {
+      knownRevokedSecretKeys.add(info.key);
+      if (!process.env[info.key]) {
+        prestartSecretRevoked = true;
+        const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
+        if (cfgEnv) {
+          for (const val of Object.values(cfgEnv)) {
+            if (val && typeof val === "object" && (val as { _envRef?: unknown })._envRef === info.key) {
+              missingRespawnSecretKeys.add(info.key);
+            }
+          }
+        }
+      }
+    }
+  };
+  try {
+    const { preStartSyncVaultGrants } = await import("./runtime/vault-grants.js");
+    const outcome = await preStartSyncVaultGrants({
+      callCommHub,
+      nodeDir: nodeSecretsDir,
+      nodeId: NODE_ID,
+      networkId: NETWORK_ID,
+      warn,
+      timeoutMs: effectivePrestartTimeoutMs,
+      hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+      onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
+      onSecretChanged: hotSecretsController
+        ? async (info) => {
+            // Repro JA/JB: Once pre-start phase ends (timeout or any runtime spawn begins),
+            // NEVER report pre-start `hot_applied`; fall back to live `applyAfterPersist`.
+            const act = preStartRuntimePhase
+              ? await hotSecretsController.applyBeforeRuntimeStart(info, {
+                  liveOrphanChildren: countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+                })
+              : await hotSecretsController.applyAfterPersist(info);
+            recordPrestartSecretState(info);
+            return act;
+          }
+        : undefined,
+      onSecretChangedAfterTimeout: hotSecretsController
+        ? async (info) => {
+            const act = await hotSecretsController.applyAfterPersist(info);
+            recordPrestartSecretState(info);
+            return act;
+          }
+        : undefined,
+    });
+    log(`[startup] pre-start vault-grants sync finished: outcome=${outcome} (${Date.now() - tPrestart}ms)`);
+    vaultSyncBootState = outcome === "synced"
+      ? "synced"
+      : outcome === "timeout"
+        ? "timeout_fallback"
+        : outcome === "unreachable"
+          ? "offline_fallback"
+          : null;
+    if (vaultSyncBootState !== null || prestartSecretRevoked) {
+      void reportStatus("idle").catch(() => {});
+    }
+  } catch {
+    vaultSyncBootState = "offline_fallback";
+    warn(`[vault-grants] pre-start sync unavailable (${Date.now() - tPrestart}ms); booting with existing disk grants`);
+    void reportStatus("idle").catch(() => {});
+  } finally {
+    preStartRuntimePhase = false;
+  }
+} else {
+  preStartRuntimePhase = false;
+}
+
 // Subscribe before the human TUI starts. Lazy-on-first-task attachment can
 // miss the TUI's turn/started notification; relying on thread/read to recover
 // that in-progress turn is not portable across Windows Codex builds.
@@ -9758,6 +10009,7 @@ if (sideThreadsEnabled) {
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`,
         commhubToken: AUTH_TOKEN || undefined,
         codexHome: NODE_CODEX_HOME,
+        nodeDir: nodeSecretsDir || NODE_DIR,
         startGate: ownedSpawnStartGate(),
         log: (message) => log(`[side-thread-owned] ${message}`),
         warn: (message) => warn(`[side-thread-owned] ${message}`),
@@ -9810,14 +10062,6 @@ try {
 scheduleWorkInboxDrain();
 scheduleInformationalInboxDrain();
 commhubCompensation?.trigger("startup");
-// RFC-024 — fire a reportStatus immediately on startup so the
-// config_snapshot reaches the hub right after register(), instead of
-// waiting up to 3 minutes for the periodic timer below to fire. Hub
-// uses the snapshot to finalize pending restart-required updates via
-// `finalizePendingMatchingUpdates` — without this immediate post-
-// register report, dashboard would see `restarting` for up to 3min
-// after a restart instead of ✓ within a few seconds.
-reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`));
 
 // #3095 —— 启动时扫「上次进程没等到结果的」记录。
 //

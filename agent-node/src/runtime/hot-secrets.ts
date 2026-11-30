@@ -323,6 +323,17 @@ export interface HotSecretControllerDeps {
 
 export interface HotSecretController {
   applyAfterPersist(req: HotSecretApplyRequest): Promise<SecretActivation>;
+  /**
+   * Apply a secret change during startup pre-sync BEFORE any resident runtime child
+   * (e.g. `opencode serve`, `codex app-server`) has spawned. Keeps `managedKeys` and
+   * derived `_envRef` aliases in sync even for non-hot-capable runtimes.
+   * When `opts.liveOrphanChildren` is true, deletions still update `process.env` but
+   * return `'next_start'` so Hub never falsely converges to `revoked_cleaned`.
+   */
+  applyBeforeRuntimeStart(
+    req: HotSecretApplyRequest,
+    opts?: { liveOrphanChildren?: boolean },
+  ): Promise<SecretActivation>;
   flushPendingOnIdle(): Promise<boolean>;
   hasPending(): boolean;
   isShadowed(key: string): boolean;
@@ -460,6 +471,27 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
         return 'hot_applied';
       } catch {
         warn('[hot-secrets] hot apply failed; fallback to next_start');
+        return 'next_start';
+      }
+    },
+
+    async applyBeforeRuntimeStart(
+      req: HotSecretApplyRequest,
+      opts?: { liveOrphanChildren?: boolean },
+    ): Promise<SecretActivation> {
+      if (req.key && (deps.shadowedKeys.has(req.key) || hasBlockedDerivedAlias(req.key))) {
+        log(`[hot-secrets] pre-start key=${req.key} shadowed by startup env/config or derived alias`);
+        return 'shadowed';
+      }
+      try {
+        const deleted = req.action === 'delete' && req.key ? new Set<string>([req.key]) : undefined;
+        await syncEnvNow(deleted);
+        if (req.action === 'delete' && opts?.liveOrphanChildren) {
+          return 'next_start';
+        }
+        return 'hot_applied';
+      } catch {
+        warn('[hot-secrets] pre-start env sync failed; fallback to next_start');
         return 'next_start';
       }
     },

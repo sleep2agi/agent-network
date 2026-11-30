@@ -78,6 +78,12 @@ export interface GrokAcpTurnOptions {
   binary?: string;
   /** ACP 子进程的 argv（默认 `grok agent stdio`）；agy 传 ["acp"]。 */
   argv?: string[];
+  /** Node state dir for registering owned per-turn ACP child PID (SIGKILL orphan reclamation). */
+  nodeDir?: string;
+  /** Explicit `ANET_MANAGED_*` ownership markers for the spawned ACP child process. */
+  managedChildEnv?: Record<string, string>;
+  /** Optional warning sink for managed-child persistence diagnostics. */
+  warn?: (msg: string) => void;
   /**
    * 运行时标签，只用于错误文案（`grok` / `antigravity`）。默认 `grok`；
    * agy 这条链必须传 `antigravity`，否则报错会把人指向 `~/.grok/sessions/`
@@ -278,7 +284,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
   // set a tight `timeoutMs` still get a coherent (≤ timeoutMs) deadline.
   const handshakeTimeoutMs = opts.handshakeTimeoutMs ?? Math.min(45_000, timeoutMs);
   const drainMs = opts.drainMs ?? 15_000;
-  const childEnv = { ...process.env, ...opts.env };
+  const childEnv = { ...process.env, ...opts.env, ...(opts.managedChildEnv ?? {}) };
   const client = new GrokAcpClient(opts.runtimeLabel ?? "grok");
   const state = newGrokTurnState(opts.sessionId);
   let acceptingPromptUpdates = false;
@@ -314,7 +320,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
   if (opts.onStderr) client.on("stderr", onStderr);
 
   try {
-    client.start({ cwd: opts.cwd, env: childEnv, binary: opts.binary, model: opts.model, argv: opts.argv });
+    client.start({ cwd: opts.cwd, env: childEnv, binary: opts.binary, model: opts.model, argv: opts.argv, nodeDir: opts.nodeDir, warn: opts.warn });
 
     // #205 RFC-021 Path A — request Grok backend tools (X search, video
     // gen, web search/fetch) via _meta capability hint. ACP spec has no

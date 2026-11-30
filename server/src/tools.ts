@@ -1117,6 +1117,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         missing_secret_key_reasons: z.unknown().optional(),
         unavailable_models: z.unknown().optional(),
         respawn_secret_read_error: z.string().optional().catch(undefined),
+        // P1 ③/④b — compact z.unknown().optional() keeps tools/list within wire ceiling;
+        // exact bounds/values are enforced in trustedConfigSnapshotForNode.
+        vault_sync_boot_state: z.unknown().optional(),
+        live_orphan_children: z.unknown().optional(),
         // RFC-026 §9.3 / #338 PR3 — daemon self-declare nested under
         // `daemon_capabilities` (canonical shape per existing hub reads
         // at tools.ts:2010/2075 — PR1/PR2 placed these top-level, hub
@@ -5249,6 +5253,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const bootId = (local_grants && typeof local_grants === "object" && !Array.isArray(local_grants) && typeof (local_grants as any).boot_id === "string")
           ? (local_grants as any).boot_id
           : undefined;
+        const hasLiveOrphanChild = Boolean(
+          local_grants && typeof local_grants === "object" && !Array.isArray(local_grants)
+          && (local_grants as any).has_live_orphan_child === true,
+        );
         if (state !== null) {
           return providerReply(syncSecretGrantsForNode(
             { ok: true, networkId: caller.networkId, nodeId: caller.daemonNodeId, alias: caller.daemonAlias },
@@ -5256,6 +5264,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             {
               ...(pubkey !== undefined ? { grantPubkey: pubkey } : {}),
               ...(bootId !== undefined ? { bootId } : {}),
+              ...(hasLiveOrphanChild ? { hasLiveOrphanChild: true } : {}),
             },
           ));
         }
@@ -8246,6 +8255,23 @@ export function trustedConfigSnapshotForNode(
     const trimmed = copy.respawn_secret_read_error.trim().slice(0, 120);
     if (trimmed) copy.respawn_secret_read_error = trimmed;
     else delete copy.respawn_secret_read_error;
+  }
+  if (
+    copy.vault_sync_boot_state !== "synced"
+    && copy.vault_sync_boot_state !== "offline_fallback"
+    && copy.vault_sync_boot_state !== "timeout_fallback"
+  ) {
+    delete copy.vault_sync_boot_state;
+  }
+  if (
+    typeof copy.live_orphan_children === "number"
+    && Number.isInteger(copy.live_orphan_children)
+    && copy.live_orphan_children >= 0
+    && copy.live_orphan_children <= 64
+  ) {
+    // valid
+  } else {
+    delete copy.live_orphan_children;
   }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(

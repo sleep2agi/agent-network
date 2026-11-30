@@ -95,6 +95,36 @@ describe("#505 buildTmuxInvocation", () => {
     const inv = buildTmuxInvocation(args, {}, 1000);
     expect(inv.args).not.toBe(args);
   });
+
+  test("strips inherited ANET_MANAGED_* ownership markers with and without isolation", () => {
+    const base = {
+      PATH: "/bin",
+      ANET_MANAGED_NODE_ID: "node_outer",
+      ANET_MANAGED_BOOT_ID: "boot_outer",
+      anet_managed_node_dir: "/outer/dir",
+    };
+    const plain = buildTmuxInvocation(["new-session", "-d", "-s", "inner"], base, 1000);
+    expect(plain.isolation).toBeNull();
+    expect(plain.args).toEqual(["new-session", "-d", "-s", "inner"]);
+    expect(plain.env).not.toBe(base);
+    expect(plain.env!.ANET_MANAGED_NODE_ID).toBeUndefined();
+    expect(plain.env!.ANET_MANAGED_BOOT_ID).toBeUndefined();
+    expect(plain.env!.anet_managed_node_dir).toBeUndefined();
+    expect(plain.env!.PATH).toBe("/bin");
+    // caller's env is untouched
+    expect(base.ANET_MANAGED_NODE_ID).toBe("node_outer");
+
+    const isolated = buildTmuxInvocation(
+      ["new-session", "-d", "-s", "inner"],
+      { ...base, TMUX: PARENT_TMUX, TMUX_TMPDIR: "/tmp/iso" },
+      1000,
+    );
+    expect(isolated.args).toEqual(["-S", "/tmp/iso/tmux-1000/default", "new-session", "-d", "-s", "inner"]);
+    expect(isolated.env!.TMUX).toBeUndefined();
+    expect(isolated.env!.ANET_MANAGED_NODE_ID).toBeUndefined();
+    expect(isolated.env!.ANET_MANAGED_BOOT_ID).toBeUndefined();
+    expect(isolated.env!.anet_managed_node_dir).toBeUndefined();
+  });
 });
 
 describe("#505 kill-server is refused", () => {

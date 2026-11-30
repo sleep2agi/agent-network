@@ -127,7 +127,11 @@ import {
   validateAgentNodePackageEntrypoint,
 } from "../src/opencode-agent-node-pair";
 import { siblingAgentNodeEntrypoint } from "../src/sibling-agent-node";
-import { hardenOpencodeAgentNodeEnv } from "../src/opencode-launch-env";
+import {
+  deleteAnetManagedChildEnvInPlace,
+  hardenOpencodeAgentNodeEnv,
+  stripAnetManagedChildEnv,
+} from "../src/opencode-launch-env";
 import {
   clearOpencodeAuthJson,
   findOpencodePreset,
@@ -893,7 +897,7 @@ async function ensureLocalHubRunning(hub: string): Promise<void> {
     try {
       const child = spawn(process.execPath, reinvokeArgv(["hub", "start", "--port", hubPort], false), {
         cwd: process.cwd(), detached: true, windowsHide: true,
-        stdio: ["ignore", fd, fd], env: { ...process.env },
+        stdio: ["ignore", fd, fd], env: stripAnetManagedChildEnv(process.env),
       });
       child.unref();
     } catch (e) {
@@ -1017,7 +1021,7 @@ async function windowsManagedProcess(
   let child;
   try {
     child = spawn(command, argv, {
-      cwd: process.cwd(), env, detached: true, windowsHide: true,
+      cwd: process.cwd(), env: stripAnetManagedChildEnv(env), detached: true, windowsHide: true,
       stdio: ["ignore", fd, fd], shell,
     });
     child.unref();
@@ -1334,7 +1338,7 @@ async function startWindowsCodexCopresence(
     );
     const tui = spawn(opts.codexBin, tuiArgs, {
       cwd: process.cwd(),
-      env: { ...process.env, ...codexCopresenceStageEnv(opts.configEnv, { CODEX_HOME: opts.codexHome, ANET_NODE_MARKER: marker }) },
+      env: stripAnetManagedChildEnv({ ...process.env, ...codexCopresenceStageEnv(opts.configEnv, { CODEX_HOME: opts.codexHome, ANET_NODE_MARKER: marker }) }),
       stdio: "inherit", windowsHide: false, shell: true,
     });
     await new Promise<void>((resolve, reject) => {
@@ -7987,12 +7991,14 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // gitignored) so a wizard-create-then-start in a fresh shell works
     // without the user having to manually export the secret first. Priority
     // is process.env (explicit shell) > dotenv file (see resolveProfileEnv).
-    // Strip any inherited launcher-to-child secret handshake vars before capturing baseAgentEnv
-    // so a polluted parent shell / tmux server / nested node NEVER leaks them into this child.
+    // Strip any inherited launcher-to-child secret handshake vars and outer managed-child
+    // ownership markers before capturing baseAgentEnv so a polluted parent shell / tmux
+    // server / nested node NEVER leaks them into this child.
     delete env.ANET_SCOPED_SECRETS_DELEGATED;
     delete env.ANET_RESPAWN_GENERATION;
     delete env.ANET_RESPAWN_MISSING_SECRETS;
     delete env.ANET_RESPAWN_SCOPED_ERROR;
+    deleteAnetManagedChildEnvInPlace(env);
     const baseAgentEnv: NodeJS.ProcessEnv = { ...env };
     const _dotenvSDK = runtime === "opencode-cli"
       ? loadRawOpencodeNodeDotenv(nodeId)
@@ -8111,11 +8117,12 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
         (built as NodeJS.ProcessEnv).ANET_BORROWED_V1_LAUNCH_ID = process.env.ANET_BORROWED_V1_LAUNCH_ID;
         built.ANET_CONFIG_UPDATE_CAPABLE = "0";
       }
-      // Scrub any inherited handshake vars before setting this node's bound delegation token.
+      // Scrub any inherited handshake vars and outer managed-child markers before setting this node's bound delegation token.
       delete built.ANET_SCOPED_SECRETS_DELEGATED;
       delete built.ANET_RESPAWN_GENERATION;
       delete built.ANET_RESPAWN_MISSING_SECRETS;
       delete built.ANET_RESPAWN_SCOPED_ERROR;
+      deleteAnetManagedChildEnvInPlace(built);
       // Bind delegation strictly to this node's Hub node_id (no node_id -> leave unset, fail-closed)
       // so polluted tmux/parent env cannot trick an old CLI child into claiming delegation.
       if (boundNodeId) {
@@ -8359,6 +8366,9 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // COMMHUB_NODE_ID when we don't have a canonical value; prevents the
     // node-server.js stdio child from inheriting A's node_id when starting B.
     if (!profile.node_id) delete (env as Record<string, unknown>).COMMHUB_NODE_ID;
+    // Strip inherited outer managed-child markers so a claude-code-cli node started from inside
+    // another node never carries the outer node's crash-reclamation identity.
+    deleteAnetManagedChildEnvInPlace(env);
     // #125 fix (preview.3) — same envRef resolution as the agent-node spawn
     // path above, just for the claude-code-cli runtime branch.
     // #193 envRef Option A — also self-source the per-node .env.
@@ -9223,6 +9233,7 @@ async function startCommand() {
     delete env.ANET_RESPAWN_GENERATION;
     delete env.ANET_RESPAWN_MISSING_SECRETS;
     delete env.ANET_RESPAWN_SCOPED_ERROR;
+    deleteAnetManagedChildEnvInPlace(env);
     if (typeof p.node_id === "string" && p.node_id.trim()) {
       env.ANET_SCOPED_SECRETS_DELEGATED = p.node_id.trim();
     }
@@ -11156,7 +11167,7 @@ async function serverCommand() {
         console.log(`  ${formatHubVersionBanner(hubVersion)}`);
         for (const w of hubVersion.warnings) console.error(`\n  ⚠️  ${w}\n`);
         console.log(`  Starting embedded CommHub Server on port ${port} (bind ${host})...`);
-        child = spawn(process.execPath, decided.args, { env, stdio: "inherit" });
+        child = spawn(process.execPath, decided.args, { env: stripAnetManagedChildEnv(env), stdio: "inherit" });
       } else {
       const hubVersionResolved = resolveHubServerVersion({
         explicit: versionFlag || null,
@@ -11633,9 +11644,10 @@ async function serverCommand() {
     // take 30-60s on cold caches. Users mistook the silence for a hang and
     // killed the spawn. Surface the expectation up-front.
     console.log(`[anet] note: first launch compiles Next.js routes — expect 30-60s before http://${dashHost}:${dashPort} responds.`);
+    const dashEnv = stripAnetManagedChildEnv(env);
     const dashChild = globalOptIn
-      ? spawn(globalBinary!, [], { env, stdio: "inherit" })
-      : spawnLauncher("npx", ["-y", `@sleep2agi/agent-network-dashboard@${tag}`], { env, stdio: "inherit" });
+      ? spawn(globalBinary!, [], { env: dashEnv, stdio: "inherit" })
+      : spawnLauncher("npx", ["-y", `@sleep2agi/agent-network-dashboard@${tag}`], { env: dashEnv, stdio: "inherit" });
     dashChild.on("error", () => {
       if (globalOptIn) console.error(`[anet] Failed to start explicit global Dashboard: ${globalBinary}`);
       else {

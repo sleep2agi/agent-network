@@ -1215,7 +1215,7 @@ export interface LocalGrantSummary {
 export function syncSecretGrantsForNode(
   caller: NodeCaller,
   localState: LocalGrantSummary[] = [],
-  opts: { grantPubkey?: string; bootId?: string } = {},
+  opts: { grantPubkey?: string; bootId?: string; hasLiveOrphanChild?: boolean } = {},
 ) {
   if (!caller.ok) return denied(caller.error);
   if (!Array.isArray(localState) || localState.length > MAX_LOCAL_STATE_ITEMS) {
@@ -1281,8 +1281,9 @@ export function syncSecretGrantsForNode(
   //   1. The node explicitly reported `launcher_secrets_delegated === true` (fail-closed: old CLI,
   //      pre-2026-11-10 CLI, bare spawn, and missing config_snapshot all stay un-converged), AND
   //   2. The node is NOT backed by an external longer-lived server (shared OpenCode / external codex app-server), AND
-  //   3. The grant was NOT last observed as `shadowed` by an outer shell/systemd environment.
-  if (bootId && topo.canAutoConvergeOnBoot) {
+  //   3. The grant was NOT last observed as `shadowed` by an outer shell/systemd environment, AND
+  //   4. The node has NOT reported a surviving prior-boot orphan resident child (`hasLiveOrphanChild`).
+  if (bootId && topo.canAutoConvergeOnBoot && !opts.hasLiveOrphanChild) {
     const nowBoot = Date.now();
     const pendingRestartStates = db.all<{
       grant_id: string;
@@ -1563,6 +1564,49 @@ export function syncSecretGrantsForNode(
     });
   }
 
+  // Build the complete list of env names previously granted/delivered to this node that are no
+  // longer effective:
+  //   1. Revoked/expired grants targeting this node or its current parent daemon.
+  //   2. Any grant ever delivered to this node (`secret_grant_node_states`), so unadopt from a
+  //      daemon (even while the daemon grant remains `active`, or if revoked after unadopt),
+  //      daemon reassignment, or superseded grants remain covered across subsequent restarts.
+  //   3. Any env name emitted in `deletes` during this sync (e.g. external server or missing vault key).
+  // Do not truncate at 64: dropping tail names on authoritative node replace would break OpenCode
+  // restart degradation. Only guard extreme payloads and signal `revoked_env_names_truncated`.
+  const MAX_HUB_REVOKED_ENV_NAMES = 4096;
+  const revokedRows = parentDaemonId
+    ? db.all<{ target_env_name: string }>(
+        `SELECT DISTINCT target_env_name FROM secret_grants
+          WHERE network_id = ?1
+            AND status IN ('revoked', 'expired')
+            AND ((target_type = 'node' AND target_id = ?2) OR (target_type = 'daemon' AND target_id = ?3))`,
+        networkId, nodeId, parentDaemonId,
+      )
+    : db.all<{ target_env_name: string }>(
+        `SELECT DISTINCT target_env_name FROM secret_grants
+          WHERE network_id = ?1
+            AND status IN ('revoked', 'expired')
+            AND target_type = 'node' AND target_id = ?2`,
+        networkId, nodeId,
+      );
+  const deliveredHistoryRows = db.all<{ target_env_name: string }>(
+    `SELECT DISTINCT g.target_env_name
+       FROM secret_grant_node_states st
+       JOIN secret_grants g ON g.grant_id = st.grant_id
+      WHERE st.network_id = ?1 AND st.node_id = ?2`,
+    networkId, nodeId,
+  );
+  const deletedEnvNames = new Set(deletes.map((d) => d.env_name));
+  const allRevokedEnvNames = [...new Set([
+    ...revokedRows.map((r) => r.target_env_name),
+    ...deliveredHistoryRows.map((r) => r.target_env_name),
+    ...deletedEnvNames,
+  ].filter((name) => typeof name === "string" && name.length > 0 && (!effectiveByEnv.has(name) || deletedEnvNames.has(name))))].sort();
+  const revokedEnvNamesTruncated = allRevokedEnvNames.length > MAX_HUB_REVOKED_ENV_NAMES;
+  const revokedEnvNames = revokedEnvNamesTruncated
+    ? allRevokedEnvNames.slice(0, MAX_HUB_REVOKED_ENV_NAMES)
+    : allRevokedEnvNames;
+
   return {
     ok: true as const,
     network_id: networkId,
@@ -1570,6 +1614,11 @@ export function syncSecretGrantsForNode(
     sealed: useEnvelope,
     upserts,
     deletes,
+    // Always return an array (including `[]`) so modern nodes can authoritatively
+    // reconcile and clear stale local `revoked-vault-keys.json` cache after re-grant,
+    // while `undefined` preserves legacy-Hub fallback behavior.
+    revoked_env_names: revokedEnvNames,
+    ...(revokedEnvNamesTruncated ? { revoked_env_names_truncated: true } : {}),
   };
 }
 
