@@ -146,10 +146,17 @@ beforeEach(() => {
   // 于是本文件的下一条用例第一次派发就被拒（我第一次只清在循环里，正是漏了这个）。
   // 本文件测的是过期通知，不是那道闸 ⇒ 每条用例前清零。
   resetNeverConsumedExpiryCountersForTest();
-  // 每条用例自己的数据:上一条留下的开着的任务不许算进「前面还有几个」,也不许被这一次巡检过期。
-  db.run("UPDATE tasks SET status = 'replied', completed_at = datetime('now') WHERE network_id = ?1 AND status IN ('created', 'delivered', 'acked', 'running')", [NET]);
-  db.run("DELETE FROM inbox WHERE network_id = ?1 AND id LIKE 'exp_%'", [NET]);
-  db.run("DELETE FROM user_inbox WHERE network_id = ?1 AND kind = ?2", [NET, KIND]);
+  // 每条用例彻底隔离测试网络下的任务与通知记录：
+  // 1) 上一条留下的未结束任务不许算进「前面还有几个」，也不许被这一次巡检过期；
+  // 2) #5893 (PR #4020) 让 persistentNeverConsumedExpiries 按 COALESCE(completed_at, created_at) > last_reply_at
+  //    统计库内未取消过期行；若只把未结束任务标为 replied 而不删前序用例残留的 expired 行，
+  //    一旦用例 2→3 跨过 1 秒边界，用例 6 的节点令牌派单会被硬闸拒为 409 target_never_consumes。
+  db.run("DELETE FROM tasks WHERE network_id = ?1", [NET]);
+  db.run("DELETE FROM task_events WHERE network_id = ?1", [NET]);
+  db.run("DELETE FROM task_late_replies WHERE network_id = ?1", [NET]);
+  db.run("DELETE FROM task_terminal_events WHERE network_id = ?1", [NET]);
+  db.run("DELETE FROM inbox WHERE network_id = ?1", [NET]);
+  db.run("DELETE FROM user_inbox WHERE network_id = ?1", [NET]);
 });
 
 afterAll(() => {
