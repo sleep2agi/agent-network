@@ -37,7 +37,7 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { childDirNameForCreate } from "./child-dir-name.js";
 import { assertWorkdirAllowed, assertWorkdirAscii, prepareChildWorkdir, recordChildWorkdir, WorkdirError } from "./child-workdir.js";
-import { assertClonePath, readCloneFile, readCloneInstructions, sameCloneEntry, sameCloneFile, streamCloneSnapshot } from "./clone-source-proof.js";
+import { assertClonePath, canonicalWindowsClonePath, readCloneFile, readCloneInstructions, sameCloneEntry, sameCloneFile, streamCloneSnapshot } from "./clone-source-proof.js";
 import { isValidNodeName, nodeDirNameFor, NODE_FOLDER_RE } from "../shared/node-name.js";
 import { atomicWriteJson, atomicWritePrivateText } from "./config-apply.js";
 import { mergeCopresenceYoloIntoToml } from "./codex-copresence-yolo.js";
@@ -353,19 +353,24 @@ export function verifyCloneSource(daemonWorkDir: string, alias: string, id: unkn
   if (adopted && (entry?.adopted !== true || entry.node_id !== id)) throw Error("source_identity_mismatch");
   const registeredWorkdir = !recorded ? daemonRoot : adopted ? entry.workdir : entry;
   if (typeof registeredWorkdir !== "string") throw Error("source_config_missing");
-  const workdir = recorded ? registeredClonePath(registeredWorkdir) : registeredWorkdir;
-  assertClonePath(workdir, true);
+  const workdir = canonicalWindowsClonePath(recorded ? registeredClonePath(registeredWorkdir) : registeredWorkdir, true);
   const root = join(workdir, ".anet", "nodes");
   const adoptedNodeDir = adopted && typeof entry.nodeDir === "string" ? registeredClonePath(entry.nodeDir) : undefined;
-  if (adopted && (adoptedNodeDir === undefined || !sameCloneEntry(dirname(adoptedNodeDir), root))) throw Error("source_path_unsafe");
+  if (adopted) {
+    if (adoptedNodeDir === undefined) throw Error("source_path_unsafe");
+    const parent = dirname(adoptedNodeDir);
+    if (process.platform === "win32"
+      ? !sameCloneFile(assertClonePath(parent, true), assertClonePath(root, true))
+      : !sameCloneEntry(parent, root)) throw Error("source_path_unsafe");
+  }
   const derived = nodeDirNameFor(alias);
   // Match resolveChildDirName's order, without its unchecked config reads.
   const names = derived === alias ? [alias] : [alias, ...(NODE_FOLDER_RE.test(basename(workdir)) ? [basename(workdir)] : []), derived];
   let mismatch = false;
-  for (const nodeDir of adoptedNodeDir === undefined ? [...new Set(names)].map(name => join(root, name)) : [adoptedNodeDir]) {
-    const configPath = join(nodeDir, "config.json");
+  for (const candidate of adoptedNodeDir === undefined ? [...new Set(names)].map(name => join(root, name)) : [adoptedNodeDir]) {
     try {
-      assertClonePath(nodeDir, true);
+      const nodeDir = canonicalWindowsClonePath(candidate, true);
+      const configPath = join(nodeDir, "config.json");
       const read = () => JSON.parse(readCloneFile(configPath, 4 * 1024 * 1024).toString("utf8"));
       let config;
       try { config = read(); } catch (e: any) {
@@ -1103,6 +1108,7 @@ export async function handleCloneNodeDoorbell(
       assertWorkdirAscii(childWorkDir, env);
       prepareCopyDirectory(childWorkDir, created);
       childWorkDir = prepareChildWorkdir(childWorkDir, childDirName, env);
+      if (process.platform === "win32") childWorkDir = canonicalWindowsClonePath(childWorkDir, true);
     } catch (e: any) {
       cleanup();
       const msg = e instanceof WorkdirError && e.code === "workdir_not_ascii" ? "请选一个全英文的文件夹"

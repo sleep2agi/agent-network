@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, normalize, parse, sep } from "node:path"
 function safeWindowsPath(path: string): boolean {
   const root = parse(path).root;
   return /^[a-z]:\\$/i.test(root) && path.slice(root.length).split("\\").every(part =>
-    !/[:<>"|?*\x00-\x1f]|[. ]$|~[0-9]+(?:\.|$)|^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(part));
+    !/[:<>"|?*\x00-\x1f]|[. ]$|^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(part));
 }
 
 export const sameCloneFile = (a: BigIntStats, b: BigIntStats) => a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
@@ -26,18 +26,50 @@ export function sameCloneEntry(a: string, b: string): boolean {
   }
 }
 
+function noLinkEntry(path: string, directory: boolean): BigIntStats {
+  const entry = lstatSync(path, { bigint: true });
+  if (entry.isSymbolicLink() || (directory ? !entry.isDirectory() : !entry.isFile())) throw Error("source_path_unsafe");
+  return entry;
+}
+
 /** Do not silently canonicalize a recorded path after it has moved. */
-export function assertClonePath(path: string, directory: boolean): BigIntStats {
+function proveClonePath(path: string, directory: boolean): { leaf: BigIntStats; canonical: string } {
   if (!isAbsolute(path) || normalize(path) !== path || (process.platform === "win32" && !safeWindowsPath(path))) throw Error("source_path_unsafe");
-  const leaf = lstatSync(path, { bigint: true });
-  if (leaf.isSymbolicLink() || (directory ? !leaf.isDirectory() : !leaf.isFile())) throw Error("source_path_unsafe");
+  const leaf = noLinkEntry(path, directory);
+  const windowsAncestors = process.platform === "win32" ? new Map<string, BigIntStats>() : undefined;
   for (let parent = dirname(path); ; parent = dirname(parent)) {
-    const st = lstatSync(parent);
-    if (!st.isDirectory() || st.isSymbolicLink()) throw Error("source_path_unsafe");
+    const entry = noLinkEntry(parent, true);
+    windowsAncestors?.set(parent, entry);
     if (dirname(parent) === parent) break;
   }
-  if (!sameCloneEntry(realpathSync.native(path), path)) throw Error("source_path_unsafe");
-  return leaf;
+  const canonical = realpathSync.native(path);
+  if (process.platform === "win32") {
+    if (!safeWindowsPath(canonical) || normalize(canonical) !== canonical) throw Error("source_path_unsafe");
+    if (canonical !== path) {
+      // NTFS short names are aliases, not links. Prove identity at each
+      // component on both spellings before trusting the long spelling.
+      if (!sameCloneFile(leaf, noLinkEntry(canonical, directory))) throw Error("source_path_unsafe");
+      for (let a = dirname(path), b = dirname(canonical); ; a = dirname(a), b = dirname(b)) {
+        const before = windowsAncestors?.get(a);
+        if (!before || !sameCloneFile(before, noLinkEntry(a, true)) ||
+            !sameCloneFile(before, noLinkEntry(b, true))) throw Error("source_path_unsafe");
+        const atRoot = dirname(a) === a;
+        if (atRoot !== (dirname(b) === b)) throw Error("source_path_unsafe");
+        if (atRoot) break;
+      }
+      if (!sameCloneFile(leaf, noLinkEntry(path, directory))) throw Error("source_path_unsafe");
+    }
+  } else if (!sameCloneEntry(canonical, path)) throw Error("source_path_unsafe");
+  return { leaf, canonical };
+}
+
+export function assertClonePath(path: string, directory: boolean): BigIntStats {
+  return proveClonePath(path, directory).leaf;
+}
+
+export function canonicalWindowsClonePath(path: string, directory: boolean): string {
+  const proof = proveClonePath(path, directory);
+  return process.platform === "win32" ? proof.canonical : path;
 }
 
 function withCloneFile<T>(path: string, use: (fd: number, opened: BigIntStats) => T, privateFile = false, allowOwnedLinks = false): T {

@@ -470,7 +470,7 @@ test("adopted clone uses exactly the recorded config, requires request ID and re
       "made-one": join(root, "made"),
     }), { mode: 0o600 });
     mkdirSync(join(root, "made"));
-    expect(verifyCloneSource(daemon, "adopted-one", "n_1").configPath).toBe(configPath);
+    expect(verifyCloneSource(daemon, "adopted-one", "n_1").configPath).toBe(process.platform === "win32" ? realpathSync.native(configPath) : configPath);
     expect(() => verifyCloneSource(daemon, "adopted-one", undefined)).toThrow("source_identity_mismatch");
     expect(() => verifyCloneSource(daemon, "adopted-one", "n_other")).toThrow("source_identity_mismatch");
     expect(() => verifyCloneSource(daemon, "unknown", "n_1")).toThrow("source_config_missing");

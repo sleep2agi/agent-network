@@ -52,6 +52,18 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then export TMPDIR=/private/tmp; fi
           bun test agent-node/src/runtime/clone-node.test.ts
+      - name: Fork B5 on native Windows
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/clone-b5-native.log"
+          bun test agent-node/src/runtime/clone-node-windows-shortname.test.ts 2>&1 | tee "$log"
+          grep -Fx '[B5 native] PASS junction, mismatched identity and unsafe syntax rejected' "$log"
+          if grep -Fx '[B5 native] PASS real 8.3 path and session bytes' "$log"; then
+            grep -Fx '[B5 native] PASS wrong short-name directory rejected' "$log"
+          else
+            grep -Fx '[B5 native] NOT_RUN: scratch volume did not generate 8.3 names' "$log"
+          fi
       - name: Fork C2 and C3 on a native macOS filesystem
         if: matrix.os == 'macos-latest'
         shell: bash
