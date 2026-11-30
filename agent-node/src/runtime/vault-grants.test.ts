@@ -1,6 +1,6 @@
 // ANet Hub Phase 2 — 节点侧 vault-grants.json 物理隔离、优先级合并、单调版本与优雅降级测试
 import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readIndependentNodeEnv, readMemoryVaultGrantsEnv, readScopedNodeEnv, readVaultGrantsEnv, setMemoryVaultGrantsRecords } from '../shared/scoped-secret-env.js';
@@ -112,7 +112,7 @@ describe('ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步', (
     expect(calls.map(c => c.name)).toEqual(['pull_daemon_provider_snapshots', 'ack_daemon_provider_snapshot']);
     expect(JSON.stringify(calls[1].args)).not.toContain(secretVal);
     expect(calls[1].args.request_id).toBe('sgr_ack');
-    expect(calls[1].args.snapshot.applied[0]).toEqual({ grant_id: 'sgr_9', env_name: 'PAT', version: 3, activation: 'hot_applied' });
+    expect(calls[1].args.snapshot.applied[0]).toEqual({ grant_id: 'sgr_9', env_name: 'PAT', version: 3, delivery_mode: 'disk_0600', activation: 'hot_applied' });
     expect(listLocalVaultGrantState(dir)).toEqual([{ grant_id: 'sgr_9', env_name: 'PAT', version: 3, delivery_mode: 'disk_0600' }]);
 
     // 连接不支持 local_grants 的老 Hub：静默降级，不抛错、不坏本地状态
@@ -283,5 +283,94 @@ describe('ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步', (
     });
     expect(flushed).toBe(true);
     expect(acks[1].deleted).toEqual([{ grant_id: 'sgr_e1', env_name: 'K1', activation: 'hot_applied' }]);
+  });
+
+  test('Repro D3（P1-③）：同 PID 容器重启不同 boot_id 直接判死锁；活锁冲突与 hot_delete_failed 均带退避重试直至收敛', async () => {
+    // 1) 同 PID + 不同 boot_id 锁（容器重启 PID 复用）立即回收，无需等 30s
+    const { dir: dir1 } = makeNodeDir('node_d3_boot', 'net_d3');
+    operateVaultGrants(dir1, {
+      upserts: [{ grant_id: 'sgr_d3_1', vault_key: 'K', env_name: 'K', version: 1, value: 'v1' }],
+    }, { bootId: 'boot_old' });
+    writeFileSync(join(dir1, '.vault-grants.lock'), JSON.stringify({ pid: process.pid, boot_id: 'boot_old', created_at: Date.now() }), { mode: 0o600 });
+    const res1 = operateVaultGrants(dir1, { deletes: [{ grant_id: 'sgr_d3_1', env_name: 'K' }] }, { bootId: 'boot_new' });
+    expect(res1.deleted.length).toBe(1);
+    expect(existsSync(join(dir1, 'vault-grants.json'))).toBe(false);
+
+    // 2) 无 boot_id 的短期锁冲突 -> 先报 failed ACK，随后退避重试在锁解锁后自动清掉磁盘文件
+    const { dir: dir2 } = makeNodeDir('node_d3_retry', 'net_d3');
+    operateVaultGrants(dir2, {
+      upserts: [{ grant_id: 'sgr_d3_2', vault_key: 'K2', env_name: 'K2', version: 1, value: 'v2' }],
+    });
+    const lock2 = join(dir2, '.vault-grants.lock');
+    writeFileSync(lock2, JSON.stringify({ pid: process.pid, created_at: Date.now() }), { mode: 0o600 });
+    const acks2: any[] = [];
+    const pulls2: any[] = [];
+    await reconcileVaultGrants({
+      nodeDir: dir2,
+      nodeId: 'node_d3_retry',
+      networkId: 'net_d3',
+      bootId: 'boot_retry_1',
+      retryDelaysMs: [40, 80],
+      warn: () => {},
+      callCommHub: async (name, args) => {
+        if (name === 'pull_daemon_provider_snapshots') {
+          pulls2.push(args.local_grants);
+          const local = (args.local_grants as any).state as any[];
+          return { ok: true, upserts: [], deletes: local.map(x => ({ grant_id: x.grant_id, env_name: x.env_name })) };
+        }
+        if (name === 'ack_daemon_provider_snapshot') {
+          acks2.push(args.snapshot);
+          return { ok: true, acked: 1 };
+        }
+        return { ok: true };
+      },
+    });
+    expect(acks2.length).toBe(1);
+    expect(acks2[0].failed[0].error).toBe('vault_grants_lock_busy');
+    expect(acks2[0].boot_id).toBe('boot_retry_1');
+    expect(pulls2[0].boot_id).toBe('boot_retry_1');
+    // 模拟持锁者释放锁，等待退避重试触发
+    unlinkSync(lock2);
+    await new Promise(r => setTimeout(r, 120));
+    expect(existsSync(join(dir2, 'vault-grants.json'))).toBe(false);
+    expect(acks2.length).toBeGreaterThanOrEqual(2);
+    expect(acks2[acks2.length - 1].deleted[0].grant_id).toBe('sgr_d3_2');
+
+    // 3) hot_delete_failed：磁盘已删无差异，但退避重试会重放失败回调直至 hot_applied 收敛
+    const { dir: dir3 } = makeNodeDir('node_d3_hot', 'net_d3');
+    operateVaultGrants(dir3, {
+      upserts: [{ grant_id: 'sgr_d3_3', vault_key: 'K3', env_name: 'K3', version: 1, value: 'v3' }],
+    });
+    let cbAttempts = 0;
+    const acks3: any[] = [];
+    await reconcileVaultGrants({
+      nodeDir: dir3,
+      nodeId: 'node_d3_hot',
+      networkId: 'net_d3',
+      bootId: 'boot_hot_1',
+      retryDelaysMs: [40, 80],
+      warn: () => {},
+      onSecretChanged: async () => {
+        cbAttempts += 1;
+        if (cbAttempts === 1) throw new Error('transient_recycle_error');
+        return 'hot_applied';
+      },
+      callCommHub: async (name, args) => {
+        if (name === 'pull_daemon_provider_snapshots') {
+          const local = (args.local_grants as any).state as any[];
+          return { ok: true, upserts: [], deletes: local.map(x => ({ grant_id: x.grant_id, env_name: x.env_name })) };
+        }
+        if (name === 'ack_daemon_provider_snapshot') {
+          acks3.push(args.snapshot);
+          return { ok: true, acked: 1 };
+        }
+        return { ok: true };
+      },
+    });
+    expect(acks3[0].failed[0].error).toBe('hot_delete_failed');
+    expect(existsSync(join(dir3, 'vault-grants.json'))).toBe(false);
+    await new Promise(r => setTimeout(r, 120));
+    expect(cbAttempts).toBe(2);
+    expect(acks3[acks3.length - 1].deleted).toEqual([{ grant_id: 'sgr_d3_3', env_name: 'K3', activation: 'hot_applied' }]);
   });
 });

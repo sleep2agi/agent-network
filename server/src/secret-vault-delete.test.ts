@@ -13,7 +13,7 @@ import {
   syncSecretGrantsForNode,
   updateSecretDeliveryMode,
 } from "./secret-grants";
-import { _resetVaultKeyForTest, vaultDelete, vaultListKeys, vaultUpsert } from "./vault";
+import { _resetVaultKeyForTest, vaultDelete, vaultGetMeta, vaultListKeys, vaultSetDeliveryMode, vaultUpsert } from "./vault";
 
 const net = "net_vault_del_test";
 const owner = "u_vd_owner";
@@ -366,5 +366,158 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
     expect(grants.grants.find((x: any) => x.grant_id === grantId).status).toBe("active");
 
     db.run("DROP TRIGGER IF EXISTS trg_fail_secret_audit_test");
+  });
+
+  test("Repro H & J（P1-①）：离线节点撤销→重授→再撤销不误报 revoked_cleaned；旧清理回执不伤新 active 授权", () => {
+    vaultUpsert(net, "REPRO_H_KEY", "val_h_1");
+    const n1 = makeNode(uid("node_h"));
+
+    // 1. 建授权并同步
+    const g1 = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_H_KEY",
+      target_env_name: "ENV_H",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any).grants[0].grant_id;
+    ackSecretGrantsForNode(nodeCaller(n1), {
+      boot_id: "boot_h1",
+      applied: [{ grant_id: g1, env_name: "ENV_H", version: 1, activation: "hot_applied" }],
+    });
+
+    // 2. 离线撤销 -> pending_revoke -> 重新授权（旧行标 superseded 绝不删！）-> 再撤销
+    revokeSecretGrant(human(owner), g1);
+    const g2 = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_H_KEY",
+      target_env_name: "ENV_H",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any).grants[0].grant_id;
+    expect(g2).not.toBe(g1);
+
+    // Repro J：若在 g2 active 时收到旧 g1 的迟到清理回执，只清 g1，绝不把 g2 标非 active，且 active 排首位
+    const lateAck = ackSecretGrantsForNode(nodeCaller(n1), {
+      boot_id: "boot_h1",
+      deleted: [{ grant_id: g1, env_name: "ENV_H", activation: "hot_applied" }],
+    }) as any;
+    expect(lateAck.acked).toBe(1);
+    const afterJ = listSecretGrants(human(owner), { vault_key: "REPRO_H_KEY", include_inactive: true }) as any;
+    expect(afterJ.grants[0].grant_id).toBe(g2);
+    expect(afterJ.grants[0].status).toBe("active");
+
+    // 现在测 Repro H 完整路径（用独立节点 n2）：同步 -> 撤销 -> 重授 -> 再撤销，全过程绝不出现 revoked_cleaned
+    const n2 = makeNode(uid("node_h2"));
+    const h1 = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_H_KEY",
+      target_env_name: "ENV_H2",
+      targets: [{ target_type: "node", target_id: n2 }],
+    }) as any).grants[0].grant_id;
+    ackSecretGrantsForNode(nodeCaller(n2), {
+      boot_id: "boot_h2",
+      applied: [{ grant_id: h1, env_name: "ENV_H2", version: 1, activation: "hot_applied" }],
+    });
+    revokeSecretGrant(human(owner), h1);
+    const h2 = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_H_KEY",
+      target_env_name: "ENV_H2",
+      targets: [{ target_type: "node", target_id: n2 }],
+    }) as any).grants[0].grant_id;
+    revokeSecretGrant(human(owner), h2);
+
+    const allH = listSecretGrants(human(owner), { target_id: n2, include_inactive: true }) as any;
+    const defaultH = listSecretGrants(human(owner), { target_id: n2 }) as any;
+    expect(allH.grants.some((x: any) => x.sync_state === "revoked_cleaned")).toBe(false);
+    expect(defaultH.grants.length).toBeGreaterThanOrEqual(1);
+
+    // 节点上线后 Hub 仍下发删 h1；节点确认 hot_applied 后两条全部收敛为 revoked_cleaned
+    const sync = syncSecretGrantsForNode(nodeCaller(n2), [{ grant_id: h1, env_name: "ENV_H2", version: 1 }], { bootId: "boot_h2" }) as any;
+    expect(sync.deletes.length).toBe(1);
+    ackSecretGrantsForNode(nodeCaller(n2), {
+      boot_id: "boot_h2",
+      deleted: [{ grant_id: h1, env_name: "ENV_H2", activation: "hot_applied" }],
+    });
+    const allCleaned = listSecretGrants(human(owner), { target_id: n2, include_inactive: true }) as any;
+    expect(allCleaned.grants.every((x: any) => x.sync_state === "revoked_cleaned")).toBe(true);
+  });
+
+  test("Repro I（P1-①）：已同步授权改为 memory_only 后离线撤销，保留节点持值事实，绝不误报 revoked_cleaned", () => {
+    vaultUpsert(net, "REPRO_I_KEY", "val_i_1");
+    const n1 = makeNode(uid("node_i"));
+    const g1 = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_I_KEY",
+      target_env_name: "ENV_I",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any).grants[0].grant_id;
+    ackSecretGrantsForNode(nodeCaller(n1), {
+      boot_id: "boot_i1",
+      applied: [{ grant_id: g1, env_name: "ENV_I", version: 1, activation: "hot_applied" }],
+    });
+
+    // 改为 memory_only（不清空 synced_version，而是用 synced_delivery_mode 标示需重发）
+    const upgraded = createSecretGrants(human(owner), {
+      vault_key: "REPRO_I_KEY",
+      target_env_name: "ENV_I",
+      delivery_mode: "memory_only",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any;
+    expect(upgraded.grants[0].sync_state).toBe("pending_sync");
+
+    // 节点离线期间撤销 -> 磁盘仍有旧值 -> 必须是 pending_revoke，绝非 revoked_cleaned
+    revokeSecretGrant(human(owner), g1);
+    const listed = listSecretGrants(human(owner), { target_id: n1, include_inactive: true }) as any;
+    expect(listed.grants[0].sync_state).toBe("pending_revoke");
+  });
+
+  test("Repro K（P1-②）：boot_id 变化且本地无记录时，revoked_pending_restart / revoked_pending_idle / memory_only 重启自动收敛；同进程重连不误收", () => {
+    vaultUpsert(net, "REPRO_K_KEY", "val_k_1");
+    const nRestart = makeNode(uid("node_k_restart"));
+    const nBusy = makeNode(uid("node_k_busy"));
+    const nMem = makeNode(uid("node_k_mem"));
+
+    const gR = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_K_KEY",
+      target_env_name: "ENV_KR",
+      targets: [{ target_type: "node", target_id: nRestart }],
+    }) as any).grants[0].grant_id;
+    const gB = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_K_KEY",
+      target_env_name: "ENV_KB",
+      targets: [{ target_type: "node", target_id: nBusy }],
+    }) as any).grants[0].grant_id;
+    const gM = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_K_KEY",
+      target_env_name: "ENV_KM",
+      delivery_mode: "memory_only",
+      targets: [{ target_type: "node", target_id: nMem }],
+    }) as any).grants[0].grant_id;
+
+    ackSecretGrantsForNode(nodeCaller(nRestart), { boot_id: "boot_1", applied: [{ grant_id: gR, env_name: "ENV_KR", version: 1, activation: "next_start" }] });
+    ackSecretGrantsForNode(nodeCaller(nBusy), { boot_id: "boot_1", applied: [{ grant_id: gB, env_name: "ENV_KB", version: 1, activation: "hot_applied" }] });
+    ackSecretGrantsForNode(nodeCaller(nMem), { boot_id: "boot_1", applied: [{ grant_id: gM, env_name: "ENV_KM", version: 1, delivery_mode: "memory_only", activation: "hot_applied" }] });
+
+    deleteNetworkSecretWithGrants(human(owner), "REPRO_K_KEY");
+    ackSecretGrantsForNode(nodeCaller(nRestart), { boot_id: "boot_1", deleted: [{ grant_id: gR, env_name: "ENV_KR", activation: "next_start" }] });
+    ackSecretGrantsForNode(nodeCaller(nBusy), { boot_id: "boot_1", deleted: [{ grant_id: gB, env_name: "ENV_KB", activation: "hot_pending_idle" }] });
+
+    // 同进程 SSE 重连（boot_id 未变）绝不误判为已重启清理
+    syncSecretGrantsForNode(nodeCaller(nRestart), [], { bootId: "boot_1" });
+    syncSecretGrantsForNode(nodeCaller(nBusy), [], { bootId: "boot_1" });
+    syncSecretGrantsForNode(nodeCaller(nMem), [], { bootId: "boot_1" });
+    expect((listSecretGrants(human(owner), { target_id: nRestart, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
+    expect((listSecretGrants(human(owner), { target_id: nBusy, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_idle");
+    expect((listSecretGrants(human(owner), { target_id: nMem, include_inactive: true }) as any).grants[0].sync_state).toBe("pending_revoke");
+
+    // 真实重启后带上新 boot_id = "boot_2" 且本地清单为空 -> 三者全部收敛为 revoked_cleaned
+    syncSecretGrantsForNode(nodeCaller(nRestart), [], { bootId: "boot_2" });
+    syncSecretGrantsForNode(nodeCaller(nBusy), [], { bootId: "boot_2" });
+    syncSecretGrantsForNode(nodeCaller(nMem), [], { bootId: "boot_2" });
+    expect((listSecretGrants(human(owner), { target_id: nRestart, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_cleaned");
+    expect((listSecretGrants(human(owner), { target_id: nBusy, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_cleaned");
+    expect((listSecretGrants(human(owner), { target_id: nMem, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_cleaned");
+  });
+
+  test("Repro L（P2-④）：memory_only 密钥删后重建自动沿用高敏纯内存策略", () => {
+    vaultUpsert(net, "REPRO_L_KEY", "val_l_1");
+    vaultSetDeliveryMode(net, "REPRO_L_KEY", "memory_only");
+    deleteNetworkSecretWithGrants(human(owner), "REPRO_L_KEY");
+    vaultUpsert(net, "REPRO_L_KEY", "val_l_2");
+    expect(vaultGetMeta(net, "REPRO_L_KEY")?.delivery_mode).toBe("memory_only");
   });
 });
