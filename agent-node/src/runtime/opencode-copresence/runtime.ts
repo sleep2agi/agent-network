@@ -34,7 +34,13 @@ import {
   signalExactLinuxProcessGroup,
   type LinuxProcessGroupIdentity,
 } from "./process-group";
-import { registerManagedChild, unregisterManagedChild } from "../managed-child-registry";
+import {
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+  ANET_MANAGED_NODE_ID_ENV,
+  registerManagedChild,
+  unregisterManagedChild,
+} from "../managed-child-registry";
 import {
   attachRecordPath,
   relaunchPreviousAttach,
@@ -854,6 +860,9 @@ export async function openVettedOpenCodeCopresence(
       ...opts.env,
       OPENCODE_SERVER_USERNAME: USERNAME,
       OPENCODE_SERVER_PASSWORD: password,
+      ...(process.env[ANET_MANAGED_NODE_ID_ENV] ? { [ANET_MANAGED_NODE_ID_ENV]: process.env[ANET_MANAGED_NODE_ID_ENV] } : {}),
+      ...(process.env[ANET_MANAGED_BOOT_ID_ENV] ? { [ANET_MANAGED_BOOT_ID_ENV]: process.env[ANET_MANAGED_BOOT_ID_ENV] } : {}),
+      ...(process.env[ANET_MANAGED_NODE_DIR_ENV] ? { [ANET_MANAGED_NODE_DIR_ENV]: process.env[ANET_MANAGED_NODE_DIR_ENV] } : {}),
     };
     checkpoint = opts.checkpoint && !opts.newSession
       ? readV1Checkpoint(opts.workDir, opts.checkpoint, opts.sessionId) : undefined;
@@ -885,11 +894,12 @@ export async function openVettedOpenCodeCopresence(
       pid: child.pid,
       detached: process.platform === "linux",
       identity,
+      warn,
     });
   }
   const clearManagedServe = () => {
     if (child?.pid && !borrowed) {
-      unregisterManagedChild(opts.workDir, child.pid, identity?.startTicks);
+      unregisterManagedChild(opts.workDir, child.pid, identity?.startTicks, warn);
     }
   };
   let closed = false;

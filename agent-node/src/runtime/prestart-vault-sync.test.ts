@@ -9,9 +9,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHotSecretController } from "./hot-secrets";
 import { LAUNCH_HEALTH_FILE } from "./opencode-copresence/launcher-health";
 import { sealSecretForNode } from "./secret-envelope";
+import { operateVaultGrants, preStartSyncVaultGrants, reconcileVaultGrants } from "./vault-grants";
 
 const FAKE_V2 = join(import.meta.dir, "opencode-copresence", "fixtures", "fake-opencode-v2.ts");
 const AGENT_NODE_ENTRY = join(import.meta.dir, "..", "cli.ts");
@@ -341,4 +344,120 @@ describe("pre-start vault-grants sync before resident serve (P1 ③)", () => {
       hub.stop(true);
     }
   }, 25_000);
+
+  test("Repro JA/JB/JC: timed-out pre-start sync aborts late response and NEVER lets subsequent SSE reconcile inherit applyBeforeRuntimeStart", async () => {
+    const mkd = () => {
+      const d = mkdtempSync(join(tmpdir(), "p3-jajb-"));
+      chmodSync(d, 0o700);
+      writeFileSync(join(d, "config.json"), JSON.stringify({ node_id: "node_jajb", network_id: "net_jajb" }), { mode: 0o600 });
+      dirs.push(d);
+      return d;
+    };
+
+    const makeSlowHub = (delayMs: number) => {
+      const acks: any[] = [];
+      return {
+        acks,
+        hub: async (name: string, args: any) => {
+          if (name === "pull_daemon_provider_snapshots") {
+            await new Promise((r) => setTimeout(r, delayMs));
+            const has = (args.local_grants?.state?.length ?? 0) > 0;
+            return { ok: true, upserts: [], deletes: has ? [{ grant_id: "g1", env_name: "ZZ_K" }] : [] };
+          }
+          if (name === "ack_daemon_provider_snapshot") {
+            acks.push(args.snapshot);
+          }
+          return { ok: true };
+        },
+      };
+    };
+
+    // JA: Hub answers after timeout -> pre-start run is aborted; late response drops silently (NO hot_applied!).
+    {
+      const d = mkd();
+      operateVaultGrants(d, { upserts: [{ grant_id: "g1", vault_key: "K", env_name: "ZZ_K", version: 1, value: "OLD" }] });
+      const env: NodeJS.ProcessEnv = { ZZ_K: "OLD", PATH: process.env.PATH };
+      const ctrl = createHotSecretController({
+        nodeDir: d,
+        env,
+        shadowedKeys: new Set(),
+        initialManagedKeys: ["ZZ_K"],
+        hotCapable: false,
+        isBusy: () => false,
+      });
+      const h = makeSlowHub(550);
+      const outcome = await preStartSyncVaultGrants({
+        callCommHub: h.hub,
+        nodeDir: d,
+        nodeId: "node_ja",
+        networkId: "net_jajb",
+        warn: () => {},
+        timeoutMs: 200,
+        onSecretChanged: (info) => ctrl.applyBeforeRuntimeStart(info),
+      });
+      expect(outcome).toBe("timeout");
+      await new Promise((r) => setTimeout(r, 700));
+      const activations = h.acks.flatMap((x) => x.deleted ?? []).map((x: any) => x.activation);
+      expect(activations).not.toContain("hot_applied");
+      expect(env.ZZ_K).toBe("OLD");
+    }
+
+    // JB: First live SSE reconcileVaultGrants right after timeout MUST use applyAfterPersist (`next_start`), NEVER stale pre-start deps!
+    {
+      const d = mkd();
+      operateVaultGrants(d, { upserts: [{ grant_id: "g1", vault_key: "K", env_name: "ZZ_K", version: 1, value: "OLD" }] });
+      const env: NodeJS.ProcessEnv = { ZZ_K: "OLD", PATH: process.env.PATH };
+      const ctrl = createHotSecretController({
+        nodeDir: d,
+        env,
+        shadowedKeys: new Set(),
+        initialManagedKeys: ["ZZ_K"],
+        hotCapable: false,
+        isBusy: () => false,
+      });
+      const h = makeSlowHub(450);
+      const base = { callCommHub: h.hub, nodeDir: d, nodeId: "node_jb", networkId: "net_jajb", warn: () => {} };
+      const outcome = await preStartSyncVaultGrants({
+        ...base,
+        timeoutMs: 200,
+        onSecretChanged: (info) => ctrl.applyBeforeRuntimeStart(info),
+      });
+      expect(outcome).toBe("timeout");
+      await reconcileVaultGrants({
+        ...base,
+        onSecretChanged: (info) => ctrl.applyAfterPersist(info),
+      });
+      const activations = h.acks.flatMap((x) => x.deleted ?? []).map((x: any) => x.activation);
+      expect(activations).toEqual(["next_start"]);
+    }
+
+    // JC: Fast Hub completes inside timeout -> returns "synced" and removes env.ZZ_K before runtime start.
+    {
+      const d = mkd();
+      operateVaultGrants(d, { upserts: [{ grant_id: "g1", vault_key: "K", env_name: "ZZ_K", version: 1, value: "OLD" }] });
+      const env: NodeJS.ProcessEnv = { ZZ_K: "OLD" };
+      const ctrl = createHotSecretController({
+        nodeDir: d,
+        env,
+        shadowedKeys: new Set(),
+        initialManagedKeys: ["ZZ_K"],
+        hotCapable: false,
+        isBusy: () => false,
+      });
+      const h = makeSlowHub(10);
+      const outcome = await preStartSyncVaultGrants({
+        callCommHub: h.hub,
+        nodeDir: d,
+        nodeId: "node_jc",
+        networkId: "net_jajb",
+        warn: () => {},
+        timeoutMs: 2_000,
+        onSecretChanged: (info) => ctrl.applyBeforeRuntimeStart(info),
+      });
+      expect(outcome).toBe("synced");
+      expect(env.ZZ_K).toBeUndefined();
+      const activations = h.acks.flatMap((x) => x.deleted ?? []).map((x: any) => x.activation);
+      expect(activations).toEqual(["hot_applied"]);
+    }
+  }, 15_000);
 });

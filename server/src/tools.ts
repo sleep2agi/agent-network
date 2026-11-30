@@ -1110,8 +1110,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         external_secret_server: z.boolean().optional().catch(undefined),
         missing_secret_keys: z.array(z.string()).optional().catch(undefined),
         respawn_secret_read_error: z.string().optional().catch(undefined),
-        vault_sync_boot_state: z.enum(["synced", "offline_fallback", "timeout_fallback"]).optional().catch(undefined),
-        live_orphan_children: z.number().int().min(0).max(64).optional().catch(undefined),
+        // P1 ③/④b — compact z.unknown().optional() keeps tools/list within wire ceiling;
+        // exact bounds/values are enforced in trustedConfigSnapshotForNode.
+        vault_sync_boot_state: z.unknown().optional(),
+        live_orphan_children: z.unknown().optional(),
         // RFC-026 §9.3 / #338 PR3 — daemon self-declare nested under
         // `daemon_capabilities` (canonical shape per existing hub reads
         // at tools.ts:2010/2075 — PR1/PR2 placed these top-level, hub
@@ -8213,6 +8215,23 @@ export function trustedConfigSnapshotForNode(
     const trimmed = copy.respawn_secret_read_error.trim().slice(0, 120);
     if (trimmed) copy.respawn_secret_read_error = trimmed;
     else delete copy.respawn_secret_read_error;
+  }
+  if (
+    copy.vault_sync_boot_state !== "synced"
+    && copy.vault_sync_boot_state !== "offline_fallback"
+    && copy.vault_sync_boot_state !== "timeout_fallback"
+  ) {
+    delete copy.vault_sync_boot_state;
+  }
+  if (
+    typeof copy.live_orphan_children === "number"
+    && Number.isInteger(copy.live_orphan_children)
+    && copy.live_orphan_children >= 0
+    && copy.live_orphan_children <= 64
+  ) {
+    // valid
+  } else {
+    delete copy.live_orphan_children;
   }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(

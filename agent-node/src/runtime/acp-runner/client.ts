@@ -9,6 +9,7 @@ import { withWindowsChildPath } from "../../shared/windows-child-env.js";
 import { EventEmitter } from "events";
 import { readFileSync, writeFileSync } from "fs";
 import { basename, relative, resolve } from "path";
+import { registerManagedChild, unregisterManagedChild } from "../managed-child-registry.js";
 
 export interface JsonRpcRequest<P = unknown> {
   jsonrpc: "2.0";
@@ -90,7 +91,7 @@ export class GrokAcpClient extends EventEmitter {
     return this.lastIncomingAt;
   }
 
-  start(opts: { cwd?: string; env?: NodeJS.ProcessEnv; binary?: string; model?: string; argv?: string[] } = {}): void {
+  start(opts: { cwd?: string; env?: NodeJS.ProcessEnv; binary?: string; model?: string; argv?: string[]; nodeDir?: string; warn?: (msg: string) => void } = {}): void {
     if (this.child) throw new Error(`${this.runtimeLabel} ACP client already started`);
     this.cwd = resolve(opts.cwd ?? process.cwd());
     const bin = opts.binary ?? "grok";
@@ -103,6 +104,19 @@ export class GrokAcpClient extends EventEmitter {
       env: withWindowsChildPath({ ...process.env, ...opts.env }),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const managedAcpRecord = opts.nodeDir && this.child.pid
+      ? registerManagedChild(opts.nodeDir, {
+          kind: "acp-turn-child",
+          pid: this.child.pid,
+          detached: false,
+          warn: opts.warn,
+        })
+      : null;
+    const clearManagedAcp = () => {
+      if (opts.nodeDir && managedAcpRecord) {
+        unregisterManagedChild(opts.nodeDir, managedAcpRecord.pid, managedAcpRecord.startTicks, opts.warn);
+      }
+    };
 
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
@@ -110,12 +124,14 @@ export class GrokAcpClient extends EventEmitter {
     this.child.stderr.on("data", (chunk: string) => this.emit("stderr", chunk));
     this.child.on("exit", (code, signal) => {
       this.closed = true;
+      clearManagedAcp();
       this.emit("exit", { code, signal });
       for (const [, p] of this.pending) p.reject(new Error(`${this.runtimeLabel} ACP child exited (code=${code} signal=${signal})`));
       this.pending.clear();
     });
     this.child.on("error", (err) => {
       this.closed = true;
+      clearManagedAcp();
       this.spawnError = err;
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
