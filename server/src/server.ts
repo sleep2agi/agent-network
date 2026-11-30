@@ -53,7 +53,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
-import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, vaultGrantUnsupportedReason } from "./secret-grants.js";
+import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, updateSecretMeta, vaultGrantUnsupportedReason } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -5083,10 +5083,14 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: true, network_id: networkId, reviewer, skills: db.all(sql, networkId) }));
       }
       if (hubCatalog === "secrets") {
-        // Default response stays strictly { key, updated_at } (pinned by hub-catalog-read-http).
-        // Pass ?include_grants=1 to opt into version, 6-char fingerprint, and grant sync counts.
+        // Default response (and ALL responses for plain members / viewers) stays strictly
+        // { key, updated_at } (pinned by hub-catalog-read-http).
+        // P1-④: Extended metadata (description, description_updated_at, version, 6-char fingerprint,
+        // delivery_mode, active/synced grant counts) is strictly owner/admin-only (human tokens).
         // The ciphertext columns are NEVER selected in either mode.
-        const includeGrants = url.searchParams.get("include_grants") === "1";
+        const includeGrants = url.searchParams.get("include_grants") === "1"
+          && reviewer
+          && isHumanToken(restAuth.tokenId);
         if (!includeGrants) {
           const rows = db.all<{ key: string; updated_at: number | string | null }>(
             "SELECT key, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
@@ -5095,8 +5099,8 @@ return Bun.serve({
             keys: rows.map(r => ({ key: r.key, updated_at: r.updated_at ?? null })),
           }));
         }
-        const rows = db.all<{ key: string; version: number | null; fingerprint: string | null; delivery_mode: string | null; updated_at: number | string | null }>(
-          "SELECT key, version, fingerprint, delivery_mode, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
+        const rows = db.all<{ key: string; version: number | null; fingerprint: string | null; delivery_mode: string | null; description: string | null; description_updated_at: number | string | null; updated_at: number | string | null }>(
+          "SELECT key, version, fingerprint, delivery_mode, description, description_updated_at, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
         const counts = grantCountsByVaultKey(networkId);
         return withCors(req, Response.json({
           ok: true, network_id: networkId,
@@ -5108,6 +5112,8 @@ return Bun.serve({
               version: Number(r.version ?? 1),
               fingerprint: r.fingerprint ?? null,
               delivery_mode: r.delivery_mode === "memory_only" ? "memory_only" : "disk_0600",
+              description: typeof r.description === "string" && r.description.trim() ? r.description : null,
+              description_updated_at: r.description_updated_at ?? null,
               active_grants_count: c?.active ?? 0,
               synced_grants_count: c?.synced ?? 0,
             };
@@ -5377,21 +5383,43 @@ return Bun.serve({
       }));
     }
 
-    // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy, vault delete & value-free audit logs ──
+    // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy, metadata description, vault delete & value-free audit logs ──
     const secretGrantDelete = url.pathname.match(/^\/api\/secrets\/grants\/([^/]+)$/);
     const secretPolicyPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/policy$/);
+    const secretMetaPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/meta$/);
     const secretVaultDelete = (
       req.method === "DELETE"
       && !secretGrantDelete
       && url.pathname !== "/api/secrets/grants"
       && url.pathname !== "/api/secrets/audit"
     ) ? url.pathname.match(/^\/api\/secrets\/([^/]+)$/) : null;
-    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || secretPolicyPatch || secretVaultDelete || url.pathname === "/api/secrets/audit") {
+    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || secretPolicyPatch || secretMetaPatch || secretVaultDelete || url.pathname === "/api/secrets/audit") {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
       const human = { userId: restAuth.userId ?? null, isNode: false, networkId };
+
+      if (secretMetaPatch && req.method === "PATCH") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        let vaultKey: string;
+        try { vaultKey = decodeURIComponent(secretMetaPatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        let res: ReturnType<typeof updateSecretMeta>;
+        try {
+          res = updateSecretMeta(human, vaultKey, { description: body?.description });
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "secret_meta_update_failed" }, { status: 500 }));
+        }
+        if (!res.ok) {
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403
+            : res.error === "vault_key_missing" ? 404
+            : res.error === "vault_master_key_missing" || res.error === "vault_master_key_invalid" || res.error === "vault_decrypt_failed" || res.error === "secret_leak_check_unavailable" ? 503
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        return withCors(req, Response.json(res));
+      }
 
       if (secretVaultDelete && req.method === "DELETE") {
         let vaultKey: string;

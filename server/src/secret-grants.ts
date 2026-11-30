@@ -15,7 +15,20 @@ import { observeSecretWrite, transportOf } from "./env-transport-gate.js";
 import { secretTransportVerdict } from "./env-transport-policy.js";
 import { SECRET_ACTIVATION_STATES, type SecretActivation } from "./scoped-secrets.js";
 import { isValidEnvelopePublicKey, sealSecretForNode, type SealedSecretEnvelope } from "./secret-envelope.js";
-import { isValidSecretDeliveryMode, VaultError, vaultDelete, vaultGet, vaultGetMeta, vaultSetDeliveryMode, type SecretDeliveryMode } from "./vault.js";
+import {
+  descriptionMatchesSecretValue,
+  isValidSecretDeliveryMode,
+  looksLikeSecretPlaintext,
+  normalizeSecretDescription,
+  VaultError,
+  vaultDelete,
+  vaultGet,
+  vaultGetMeta,
+  vaultListKeys,
+  vaultSetDeliveryMode,
+  vaultSetDescription,
+  type SecretDeliveryMode,
+} from "./vault.js";
 
 export type GrantTargetType = "node" | "daemon";
 export type GrantStatus = "active" | "revoked" | "expired" | "superseded";
@@ -1045,6 +1058,71 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
     delivery_mode: updated.delivery_mode,
     notify_aliases: notifyAliases,
   };
+}
+
+/**
+ * Update human-readable metadata (description) on a network vault key:
+ *   1. Strictly owner-only (aligned with upsert_network_secret & deleteNetworkSecretWithGrants);
+ *   2. Guarded against accidental secret-value pasting: heuristic check + whitespace-normalized comparison
+ *      against ALL vault secrets in this network (Repro CB/CD); fails closed if decryption fails (Repro CE);
+ *   3. Does NOT bump secret version, updated_at, or push node re-sync (uses description_updated_at, Repro CF);
+ *   4. Writes strict value-free audit log atomically inside a transaction.
+ */
+export function updateSecretMeta(
+  h: Human,
+  vaultKey: string,
+  input: { description?: unknown },
+) {
+  const refusal = authorizeOwner(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  if (!validScopedSecretKey(vaultKey)) return denied("invalid_secret_key");
+  const parsed = normalizeSecretDescription(input?.description);
+  if (!parsed.ok) return denied(parsed.error);
+  const desc = parsed.value;
+  if (desc && looksLikeSecretPlaintext(desc)) {
+    return denied("description_looks_like_secret");
+  }
+
+  return db.transaction(() => {
+    const existing = vaultGetMeta(networkId, vaultKey);
+    if (!existing) return denied("vault_key_missing");
+    if (desc) {
+      // P1-⑤ Repro CB/CD/CE: Compare normalized description against EVERY secret in this network,
+      // and fail closed if the vault cannot be decrypted (never silently bypass leak detection).
+      const allKeys = vaultListKeys(networkId);
+      for (const k of allKeys) {
+        let secretVal: string | null;
+        try {
+          secretVal = vaultGet(networkId, k);
+        } catch (e) {
+          return denied(e instanceof VaultError ? e.code : "secret_leak_check_unavailable");
+        }
+        if (secretVal && descriptionMatchesSecretValue(desc, secretVal)) {
+          return denied("description_contains_secret");
+        }
+      }
+    }
+    const updated = vaultSetDescription(networkId, vaultKey, desc);
+    if (!updated) return denied("vault_key_missing");
+    recordSecretAudit({
+      networkId,
+      actorId: h.userId,
+      actorKind: "human",
+      action: "secret_meta_update",
+      vaultKey,
+      version: existing.version,
+      detail: desc ? `desc_len=${desc.length}` : "desc_cleared",
+    }, { strict: true });
+    return {
+      ok: true as const,
+      network_id: networkId,
+      key: updated.key,
+      description: updated.description,
+      description_updated_at: updated.description_updated_at,
+      updated_at: updated.updated_at,
+    };
+  });
 }
 
 function nodeSecretTopology(networkId: string, nodeId: string): { canAutoConvergeOnBoot: boolean; isExternalServer: boolean } {
