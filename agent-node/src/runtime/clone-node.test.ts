@@ -8,6 +8,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
+  statSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -32,6 +34,7 @@ import {
 } from "./clone-node.js";
 import { skillRootsForRuntime } from "./node-skills.js";
 import { readScopedNodeEnv } from "../shared/scoped-secret-env.js";
+import { nodeDirNameFor } from "../shared/node-name.js";
 
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
@@ -164,7 +167,8 @@ test("clone rejects a missing or mismatched request identity before creating a t
         workDir: daemon, hubUrl: "https://hub.example", log: () => {}, warn: () => {},
         serializeEnvLocal: serializeEnvLocalDaemon,
       });
-      expect(acks).toEqual([{ request_id: "cr_no_target", status: "failed", error: "source_identity_mismatch" }]);
+      expect(acks).toEqual([{ request_id: "cr_no_target", status: "failed", error: expect.stringContaining("source_identity_mismatch:") }]);
+      expect(String(acks[0]?.error)).toContain(source_node_id ? "re-register" : "Upgrade the Hub");
       expect(existsSync(join(source, ".anet", "nodes", "no-target"))).toBe(false);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -174,11 +178,13 @@ test("skill and session copies omit sensitive runtime state at any depth", () =>
   const root = mkdtempSync(join(tmpdir(), "clone-copy-boundary-"));
   try {
     const source = join(root, "from"), target = join(root, "to");
-    const names = ["vault-grants.json", "token", "revoked-vault-keys.json", "managed-children.json", "active-turn.json", "secrets.env"];
+    const names = ["vault-grants.json", "token", "revoked-vault-keys.json", "managed-children.json", "active-turn.json", "secrets.env",
+      "opencode-attach.sh", "opencode-attach.sh.tmp-fixture", ".opencode-attach.sh.tmp-x", ".vault-grants.lock", "vault-grants.json.tmp-fixture"];
     const session = (cwd: string) => join(root, ".grok", "sessions", encodeURIComponent(cwd), "session");
     for (const dir of [join(source, ".claude", "skills"), session(source)]) {
       mkdirSync(join(dir, "nested"), { recursive: true });
       writeFileSync(join(dir, "nested", "allowed.md"), "ordinary fixture");
+      writeFileSync(join(dir, "nested", "config.json"), "{}");
       for (const name of names) writeFileSync(join(dir, "nested", name), "excluded fixture");
     }
     symlinkSync(join(source, ".claude"), join(source, ".codex"), "dir");
@@ -188,9 +194,87 @@ test("skill and session copies omit sensitive runtime state at any depth", () =>
       targetWorkdir: target, sourceNodeDir: source, targetNodeDir: target, home: root })).toBe(true);
     for (const dir of [join(target, ".claude", "skills"), session(target)]) {
       expect(existsSync(join(dir, "nested", "allowed.md"))).toBe(true);
+      expect(existsSync(join(dir, "nested", "config.json"))).toBe(true);
       for (const name of names) expect(existsSync(join(dir, "nested", name))).toBe(false);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("cwd-only source through canonical daemon root checks legacy candidates by ID", () => {
+  const root = mkdtempSync(join(tmpdir(), "clone-cwd-source-"));
+  try {
+    const daemon = join(root, "workspace"), link = join(root, "daemon-link"), alias = "通信鸽";
+    const nodes = join(daemon, ".anet", "nodes");
+    for (const name of [alias, "workspace", nodeDirNameFor(alias)]) {
+      const dir = join(nodes, name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "config.json"), JSON.stringify({ node_id: name === "workspace" ? "other" : "expected" }));
+    }
+    symlinkSync(daemon, link, "dir");
+    expect(verifyCloneSource(link, alias, "expected").nodeDir).toBe(join(nodes, alias));
+    writeFileSync(join(nodes, alias, "config.json"), "{}");
+    expect(verifyCloneSource(link, alias, "expected").nodeDir).toBe(join(nodes, nodeDirNameFor(alias)));
+    expect(() => verifyCloneSource(link, alias, "wrong")).toThrow("source_identity_mismatch");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("large snapshots omit an incomplete JSONL tail and only retry files owned by this request", () => {
+  const home = mkdtempSync(join(tmpdir(), "clone-large-session-"));
+  try {
+    const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+    const from = claudeTranscriptPath(home, sourceWorkdir, SESSION), to = claudeTranscriptPath(home, targetWorkdir, SESSION);
+    mkdirSync(join(from, ".."), { recursive: true });
+    const line = '{"record":true}\n';
+    const full = line.repeat(Math.ceil(70 * 1024 * 1024 / line.length));
+    writeFileSync(from, full + '{"partial":');
+    const copies = new Map();
+    const args = { runtime: "claude-agent-sdk", sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home, copies };
+    expect(copySessionTranscript(args)).toBe(true);
+    expect(statSync(to).size).toBe(full.length);
+    writeFileSync(from, line + line);
+    expect(copySessionTranscript(args)).toBe(true);
+    expect(readFileSync(to, "utf8")).toBe(line + line);
+    expect(copySessionTranscript({ ...args, copies: new Map() })).toBe(false);
+    rmSync(to);
+    const unrelated = join(home, "unrelated");
+    writeFileSync(unrelated, "leave intact");
+    symlinkSync(unrelated, to);
+    expect(copySessionTranscript(args)).toBe(false);
+    expect(readFileSync(unrelated, "utf8")).toBe("leave intact");
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("Claude snapshot succeeds while a separate process is appending JSONL", async () => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-live-session-"));
+  const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+  const from = claudeTranscriptPath(home, sourceWorkdir, SESSION), to = claudeTranscriptPath(home, targetWorkdir, SESSION);
+  mkdirSync(join(from, ".."), { recursive: true });
+  writeFileSync(from, '{"initial":true}\n'.repeat(1024 * 1024));
+  const writer = Bun.spawn([process.execPath, "-e", `
+    const { appendFileSync } = require('node:fs');
+    const append = () => appendFileSync(process.argv[1], '{"appended":true}\\n');
+    append();
+    console.log('ready');
+    setInterval(append, 1);
+  `, from], { stdout: "pipe", stderr: "inherit" });
+  try {
+    const ready = writer.stdout.getReader();
+    expect(new TextDecoder().decode((await ready.read()).value)).toContain("ready");
+    const startSize = statSync(from).size;
+    expect(copySessionTranscript({ runtime: "claude-agent-sdk", sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home })).toBe(true);
+    const endSize = statSync(from).size;
+    const snapshot = readFileSync(to);
+    expect(endSize).toBeGreaterThan(startSize);
+    expect(snapshot.length).toBeGreaterThanOrEqual(startSize);
+    expect(snapshot.length).toBeLessThanOrEqual(endSize);
+    expect(snapshot.at(-1)).toBe(10);
+  } finally {
+    writer.kill();
+    await writer.exited;
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("session copy is per runtime and does not pretend a missing transcript was forked", () => {

@@ -1,25 +1,33 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
-import { basename, dirname, isAbsolute, normalize, sep } from "node:path";
+import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, openSync, readSync, realpathSync, writeSync, type BigIntStats } from "node:fs";
+import { basename, dirname, isAbsolute, normalize, parse, sep } from "node:path";
 
-const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino;
+function safeWindowsPath(path: string): boolean {
+  const root = parse(path).root;
+  return /^[a-z]:\\$/i.test(root) && path.slice(root.length).split("\\").every(part =>
+    !/[:<>"|?*\x00-\x1f]|[. ]$|~[0-9]+(?:\.|$)|^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(part));
+}
+
+export const sameCloneFile = (a: BigIntStats, b: BigIntStats) => a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+export function sameClonePath(a: string, b: string): boolean {
+  return process.platform === "win32" ? normalize(a).toLowerCase() === normalize(b).toLowerCase() : a === b;
+}
 
 /** Do not silently canonicalize a recorded path after it has moved. */
-export function assertClonePath(path: string, directory: boolean): Stats {
-  if (!isAbsolute(path) || normalize(path) !== path) throw Error("source_path_unsafe");
-  const leaf = lstatSync(path);
+export function assertClonePath(path: string, directory: boolean): BigIntStats {
+  if (!isAbsolute(path) || normalize(path) !== path || (process.platform === "win32" && !safeWindowsPath(path))) throw Error("source_path_unsafe");
+  const leaf = lstatSync(path, { bigint: true });
   if (leaf.isSymbolicLink() || (directory ? !leaf.isDirectory() : !leaf.isFile())) throw Error("source_path_unsafe");
   for (let parent = dirname(path); ; parent = dirname(parent)) {
     const st = lstatSync(parent);
     if (!st.isDirectory() || st.isSymbolicLink()) throw Error("source_path_unsafe");
     if (dirname(parent) === parent) break;
   }
-  if (realpathSync.native(path) !== path) throw Error("source_path_unsafe");
+  if (!sameClonePath(realpathSync.native(path), path)) throw Error("source_path_unsafe");
   return leaf;
 }
 
-/** Read via the verified descriptor, not by reopening the pathname. */
-export function readCloneFile(path: string, maxBytes: number, privateFile = false): Buffer {
-  if (!constants.O_NOFOLLOW) throw Error("source_os_unsupported");
+export function withCloneFile<T>(path: string, use: (fd: number, opened: BigIntStats) => T, privateFile = false): T {
+  if (privateFile && process.platform === "win32") throw Error("source_secret_permissions_unverified");
   const before = assertClonePath(path, false);
   const parents: number[] = [];
   let fd: number | undefined;
@@ -33,25 +41,69 @@ export function readCloneFile(path: string, maxBytes: number, privateFile = fals
       }
       openPath = `/proc/self/fd/${parents.at(-1)}/${basename(path)}`;
     }
-    fd = openSync(openPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.nlink !== 1 || !same(before, opened) || opened.size > maxBytes ||
-        (privateFile && ((opened.mode & 0o077) !== 0 || opened.uid !== process.getuid?.()))) throw Error("source_path_unsafe");
+    fd = openSync(openPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.nlink !== 1n ||
+        (privateFile && ((opened.mode & 0o077n) !== 0n || Number(opened.uid) !== process.getuid?.()))) throw Error("source_path_unsafe");
+    if (opened.uid !== before.uid || !sameCloneFile(before, opened) ||
+        !sameCloneFile(opened, assertClonePath(path, false))) throw Error("source_changed_since_registration");
     if (process.platform === "linux" && realpathSync.native(`/proc/self/fd/${fd}`) !== path) throw Error("source_path_unsafe");
-    const data = Buffer.allocUnsafe(opened.size + 1);
+    const result = use(fd, opened);
+    const after = fstatSync(fd, { bigint: true });
+    if (!sameCloneFile(after, assertClonePath(path, false)) || !sameCloneFile(after, opened) || after.nlink !== 1n || after.uid !== opened.uid)
+      throw Error("source_changed_since_registration");
+    return result;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    for (const parent of parents.reverse()) closeSync(parent);
+  }
+}
+
+/** Config/registry/secret state must not change while being read. */
+export function readCloneFile(path: string, maxBytes: number, privateFile = false): Buffer {
+  return withCloneFile(path, (fd, opened) => {
+    if (opened.size > BigInt(maxBytes)) throw Error("source_path_unsafe");
+    const data = Buffer.allocUnsafe(Number(opened.size) + 1);
     let length = 0;
     while (length < data.length) {
       const count = readSync(fd, data, length, data.length - length, null);
       if (!count) break;
       length += count;
     }
-    const after = fstatSync(fd);
-    if (!same(after, assertClonePath(path, false)) || !same(after, opened) || length !== opened.size ||
-        after.ctimeMs !== opened.ctimeMs || after.mtimeMs !== opened.mtimeMs || after.nlink !== 1)
+    const after = fstatSync(fd, { bigint: true });
+    if (BigInt(length) !== opened.size || after.ctimeNs !== opened.ctimeNs || after.mtimeNs !== opened.mtimeNs)
       throw Error("source_changed_since_registration");
     return data.subarray(0, length);
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-    for (const parent of parents.reverse()) closeSync(parent);
-  }
+  }, privateFile);
+}
+
+/** Fixed-length snapshot of append-only vendor state, with bounded memory. */
+export function streamCloneSnapshot(path: string, out: number, jsonl: boolean): void {
+  withCloneFile(path, (fd, opened) => {
+    if (process.getuid && opened.uid !== BigInt(process.getuid())) throw Error("source_path_unsafe");
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    let offset = 0n;
+    let complete = 0n;
+    while (offset < opened.size) {
+      const remaining = opened.size - offset;
+      const count = readSync(fd, buf, 0, remaining < BigInt(buf.length) ? Number(remaining) : buf.length, null);
+      if (!count) throw Error("source_changed_since_registration");
+      if (jsonl) {
+        const newline = buf.subarray(0, count).lastIndexOf(10);
+        if (newline >= 0) complete = offset + BigInt(newline + 1);
+      }
+      for (let written = 0; written < count;) {
+        const n = writeSync(out, buf, written, count - written, null);
+        if (!n) throw Error("session_write_failed");
+        written += n;
+      }
+      offset += BigInt(count);
+    }
+    if (fstatSync(fd, { bigint: true }).size < opened.size) throw Error("source_changed_since_registration");
+    if (jsonl && complete !== offset) {
+      if (complete === 0n) throw Error("session_no_complete_lines");
+      if (complete > BigInt(Number.MAX_SAFE_INTEGER)) throw Error("session_size_unsupported");
+      ftruncateSync(out, Number(complete));
+    }
+  });
 }
