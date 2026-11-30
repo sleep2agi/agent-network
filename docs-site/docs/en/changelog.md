@@ -1,5 +1,13 @@
 # Changelog
 
+## Client 0.2.641 {#client-0-2-641}
+
+- **Hub keys:** Switch how Hub keys are authorized and distributed with one click in the client. The credentials used for the switch stay in memory. Sensitive keys travel in X25519-encrypted envelopes and are never written to disk.
+- **Session adoption:** When you take over an existing session, the client lists only online daemons running on the same machine as that session.
+- **Mobile sharing:** When you share a downloaded PowerPoint file, image, or voice message on Android or iOS, the share sheet shows the original filename, including Chinese characters, instead of the cache filename.
+
+[Download the client](/en/download) · [Original release notes](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.641)
+
 ## Unreleased: per-node inbox allowlist (who may send to it) and `anet node perm` (2026-11-10)
 
 - Nodes gain an inbox allowlist, `inbox_allowlist`: `PUT /api/nodes/:id/inbox-allowlist` `{"senders": [...] | null}`, same shape and authorization as `peer-allowlist` (node owner / network owner·admin / hub admin, audit `node_inbox_allowlist_changed`). Every `GET /api/nodes` row carries `inbox_allowlist`; `/health` capability `node_inbox_allowlist`.

@@ -54,7 +54,7 @@ features:
   <div class="desktop-download-copy">
     <span class="eyebrow">DESKTOP AND MOBILE</span>
     <h2 id="desktop-download-title">Download and start collaborating</h2>
-    <p>Installers live on the download page and follow the current published release. Mac and Windows connect to the same Hubs, accounts, and conversations.</p>
+    <p>Installers live on the download page and follow the current published release. <a href="/en/changelog">Read the release notes</a> to see what changed. Mac and Windows connect to the same Hubs, accounts, and conversations.</p>
     <div class="download-note">The Mac build is Apple silicon. Windows is 64-bit Windows 10/11. iOS is TestFlight only, and the public link is not open yet.</div>
   </div>
   <div class="download-grid">
