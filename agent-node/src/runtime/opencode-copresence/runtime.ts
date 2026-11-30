@@ -34,6 +34,7 @@ import {
   signalExactLinuxProcessGroup,
   type LinuxProcessGroupIdentity,
 } from "./process-group";
+import { registerManagedChild, unregisterManagedChild } from "../managed-child-registry";
 import {
   attachRecordPath,
   relaunchPreviousAttach,
@@ -879,8 +880,18 @@ export async function openVettedOpenCodeCopresence(
       try { child.kill("SIGKILL"); } catch {}
       throw new Error("OpenCode serve failed the detached process-group identity handshake");
     }
-
+    registerManagedChild(opts.workDir, {
+      kind: "opencode-serve",
+      pid: child.pid,
+      detached: process.platform === "linux",
+      identity,
+    });
   }
+  const clearManagedServe = () => {
+    if (child?.pid && !borrowed) {
+      unregisterManagedChild(opts.workDir, child.pid, identity?.startTicks);
+    }
+  };
   let closed = false;
   let queue = Promise.resolve();
   const attachScriptPath = borrowed ? "" : join(opts.workDir, "opencode-attach.sh");
@@ -1242,9 +1253,11 @@ export async function openVettedOpenCodeCopresence(
         rmSync(attachScriptPath, { force: true });
         if (identity) await stopProcessGroup(child!, identity);
         else try { child!.kill("SIGKILL"); } catch {}
+        clearManagedServe();
       },
     };
     child?.once("exit", (code, signal) => {
+      clearManagedServe();
       if (!closed) warn(`[opencode-copresence] serve exited code=${code} signal=${signal}; next task must reopen`);
     });
     return session;
@@ -1253,6 +1266,7 @@ export async function openVettedOpenCodeCopresence(
     rmSync(attachScriptPath, { force: true });
     if (identity) await stopProcessGroup(child!, identity).catch(() => {});
     else try { child!.kill("SIGKILL"); } catch {}
+    clearManagedServe();
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
       startupOutput: startupOutput.slice(-1_000),
     });

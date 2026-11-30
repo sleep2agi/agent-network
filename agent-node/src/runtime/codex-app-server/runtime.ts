@@ -28,6 +28,7 @@ import { nodeRolloutGuard, OWNED_APPSERVER_POINT_AT_NEWER_CODEX } from "../codex
 import { describeMissingOrdinalFailure, PAGINATED_ROLLOUT_MIN_CODEX, probeCodexVersionCached } from "../codex-rollout-history-guard";
 import { resolveTimeoutEnvMs } from "./timeout-env";
 import { verifyProcessTreeCodexHome, type ProcReader } from "../../codex-home-enforce";
+import { registerManagedChild, unregisterManagedChild } from "../managed-child-registry";
 import {
   CAPACITY_RETRY_EXHAUSTED_TEXT,
   CAPACITY_RETRY_LIMIT,
@@ -187,6 +188,8 @@ export async function openCodexAppServerRuntime(opts: {
    * launcher that spawned that server checks it).
    */
   codexHome?: string;
+  /** Node state directory for persisting owned child PID identity (SIGKILL orphan reclamation). */
+  nodeDir?: string;
   /** Test seam for the /proc check. */
   procReader?: ProcReader;
   procPlatform?: string;
@@ -267,6 +270,18 @@ export async function openCodexAppServerRuntime(opts: {
         proc = spawn(binary, spawnArgs, {
           stdio: ["ignore", "pipe", "pipe"],
           env: childEnv,
+        });
+        const managedCodexRecord = opts.nodeDir && proc.pid
+          ? registerManagedChild(opts.nodeDir, {
+              kind: "codex-app-server",
+              pid: proc.pid,
+              detached: false,
+            })
+          : null;
+        proc.once("exit", () => {
+          if (opts.nodeDir && managedCodexRecord) {
+            unregisterManagedChild(opts.nodeDir, managedCodexRecord.pid, managedCodexRecord.startTicks);
+          }
         });
         proc.stderr?.on("data", (d) =>
           log(`[codex-app-server stderr] ${String(d).trim().slice(0, 300)}`),

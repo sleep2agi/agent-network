@@ -1110,6 +1110,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         external_secret_server: z.boolean().optional().catch(undefined),
         missing_secret_keys: z.array(z.string()).optional().catch(undefined),
         respawn_secret_read_error: z.string().optional().catch(undefined),
+        vault_sync_boot_state: z.enum(["synced", "offline_fallback", "timeout_fallback"]).optional().catch(undefined),
+        live_orphan_children: z.number().int().min(0).max(64).optional().catch(undefined),
         // RFC-026 §9.3 / #338 PR3 — daemon self-declare nested under
         // `daemon_capabilities` (canonical shape per existing hub reads
         // at tools.ts:2010/2075 — PR1/PR2 placed these top-level, hub
@@ -5242,6 +5244,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const bootId = (local_grants && typeof local_grants === "object" && !Array.isArray(local_grants) && typeof (local_grants as any).boot_id === "string")
           ? (local_grants as any).boot_id
           : undefined;
+        const hasLiveOrphanChild = Boolean(
+          local_grants && typeof local_grants === "object" && !Array.isArray(local_grants)
+          && (local_grants as any).has_live_orphan_child === true,
+        );
         if (state !== null) {
           return providerReply(syncSecretGrantsForNode(
             { ok: true, networkId: caller.networkId, nodeId: caller.daemonNodeId, alias: caller.daemonAlias },
@@ -5249,6 +5255,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             {
               ...(pubkey !== undefined ? { grantPubkey: pubkey } : {}),
               ...(bootId !== undefined ? { bootId } : {}),
+              ...(hasLiveOrphanChild ? { hasLiveOrphanChild: true } : {}),
             },
           ));
         }

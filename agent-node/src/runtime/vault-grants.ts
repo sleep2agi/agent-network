@@ -273,8 +273,12 @@ type ReconcileDeps = {
   envelopeKeypair?: NodeEnvelopeKeypair;
   bootId?: string;
   retryDelaysMs?: readonly number[];
+  /** When returning true, Hub must NOT auto-converge prior revoked grants to `revoked_cleaned`. */
+  hasLiveOrphanChild?: () => boolean;
   onSecretChanged?: (info: { action: 'put' | 'delete'; key?: string }) => Promise<SecretActivation> | SecretActivation;
 };
+
+export type VaultGrantsSyncOutcome = 'synced' | 'unreachable' | 'timeout' | 'skipped';
 
 type PendingFailedCallback =
   | { action: 'put'; grant_id: string; env_name: string; version: number; delivery_mode: SecretDeliveryMode }
@@ -374,6 +378,7 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
       }
 
       const keypair = deps.envelopeKeypair ?? getProcessEnvelopeKeypair();
+      const liveOrphan = deps.hasLiveOrphanChild?.() === true;
       let syncRes: any;
       let usedLegacyArrayFallback = false;
       try {
@@ -384,7 +389,12 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
           });
         } else {
           syncRes = await deps.callCommHub('pull_daemon_provider_snapshots', {
-            local_grants: { state: localState, pubkey: keypair.publicKeyB64, boot_id: bootId },
+            local_grants: {
+              state: localState,
+              pubkey: keypair.publicKeyB64,
+              boot_id: bootId,
+              ...(liveOrphan ? { has_live_orphan_child: true } : {}),
+            },
           });
           // Progressive backward compatibility: a Phase 2 Hub only recognizes plain array `local_grants`
           // and falls through to provider snapshot pull (no upserts/deletes) on an object payload.
@@ -532,6 +542,10 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
             continue;
           }
         }
+        // Fail-closed: if a prior-boot orphan resident child is still alive, never claim hot_applied cleanup.
+        if (deps.hasLiveOrphanChild?.() === true && activation === 'hot_applied') {
+          activation = 'next_start';
+        }
         if (activation === 'hot_pending_idle') {
           idleQueue.applied = idleQueue.applied.filter(a => a.grant_id !== item.grant_id);
           idleQueue.deleted = idleQueue.deleted.filter(d => d.grant_id !== item.grant_id);
@@ -565,4 +579,67 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
 
   running.set(scopeKey, state);
   return state.promise;
+}
+
+const DEFAULT_PRESTART_SYNC_TIMEOUT_MS = 4_000;
+
+/**
+ * Time-bounded startup pre-sync (P1 ③): reconcile vault-grants (both `disk_0600`
+ * and `memory_only` X25519-sealed secrets) BEFORE spawning any resident runtime
+ * subprocess (`opencode serve`, `codex app-server`, etc.).
+ * If Hub is unreachable or exceeds `timeoutMs`, degrades gracefully to the existing
+ * on-disk `vault-grants.json` and returns `'unreachable'` / `'timeout'` so the caller
+ * can surface boot sync status without hanging startup.
+ */
+export async function preStartSyncVaultGrants(
+  deps: ReconcileDeps & { timeoutMs?: number },
+): Promise<VaultGrantsSyncOutcome> {
+  const timeoutMs = Math.max(200, Math.min(15_000, Number(deps.timeoutMs) || DEFAULT_PRESTART_SYNC_TIMEOUT_MS));
+  let pullSucceeded = false;
+  let pullFailed = false;
+  const observedCallCommHub: ReconcileDeps['callCommHub'] = async (name, args) => {
+    try {
+      const res = await deps.callCommHub(name, args);
+      if (name === 'pull_daemon_provider_snapshots') {
+        if (res && typeof res === 'object' && (res as any).ok === false) {
+          pullFailed = true;
+        } else if (res && typeof res === 'object' && (res as any).ok === true) {
+          pullSucceeded = true;
+        }
+      }
+      return res;
+    } catch (err) {
+      if (name === 'pull_daemon_provider_snapshots') pullFailed = true;
+      throw err;
+    }
+  };
+
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const syncPromise = reconcileVaultGrants({ ...deps, callCommHub: observedCallCommHub });
+    await Promise.race([
+      syncPromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  if (timedOut) {
+    deps.warn(`[vault-grants] pre-start sync timed out after ${timeoutMs}ms; booting with existing disk grants`);
+    return 'timeout';
+  }
+  if (pullSucceeded) return 'synced';
+  if (pullFailed) {
+    deps.warn('[vault-grants] pre-start sync could not reach Hub; booting with existing disk grants');
+    return 'unreachable';
+  }
+  return 'skipped';
 }

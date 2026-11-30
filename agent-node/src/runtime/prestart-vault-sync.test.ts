@@ -1,0 +1,344 @@
+// Real-process verification for P1 ③:
+// 1. Offline-revoked key on disk `vault-grants.json` is deleted BEFORE `opencode serve` spawns,
+//    so the very first online serve NEVER inherits the revoked secret and Hub gets `hot_applied` immediately.
+// 2. Offline-granted `memory_only` X25519-sealed secret is pulled BEFORE `opencode serve` spawns,
+//    reaches `/proc/<servePid>/environ` on first boot, and NEVER writes `vault-grants.json` to disk.
+// 3. Slow/hanging Hub times out cleanly within `ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS`, boots from
+//    existing disk grants, and reports `vault_sync_boot_state: "timeout_fallback"`.
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawn, type ChildProcess } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+import { LAUNCH_HEALTH_FILE } from "./opencode-copresence/launcher-health";
+import { sealSecretForNode } from "./secret-envelope";
+
+const FAKE_V2 = join(import.meta.dir, "opencode-copresence", "fixtures", "fake-opencode-v2.ts");
+const AGENT_NODE_ENTRY = join(import.meta.dir, "..", "cli.ts");
+
+function readProcEnvironMap(pid: number): Record<string, string> | null {
+  try {
+    const raw = readFileSync(`/proc/${pid}/environ`);
+    const out: Record<string, string> = {};
+    for (const part of raw.toString("utf8").split("\0")) {
+      const idx = part.indexOf("=");
+      if (idx > 0) out[part.slice(0, idx)] = part.slice(idx + 1);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function setupNodeFixture(prefix: string, nodeId: string, providers: Record<string, unknown>, configEnv: Record<string, unknown>) {
+  const userRoot = `/run/user/${process.getuid!()}`;
+  mkdirSync(userRoot, { recursive: true, mode: 0o700 });
+  const root = mkdtempSync(join(userRoot, prefix));
+  chmodSync(root, 0o700);
+  const nodeDir = join(root, "node");
+  const projectDir = join(root, "project");
+  const pkgRoot = join(root, "node_modules", "@opencode", "cli");
+  mkdirSync(join(nodeDir, ".config", "opencode"), { recursive: true, mode: 0o700 });
+  mkdirSync(projectDir, { recursive: true, mode: 0o700 });
+  mkdirSync(join(pkgRoot, "bin"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({
+    name: "@opencode/cli",
+    version: "2.0.22",
+    bin: { opencode: "./bin/opencode.exe", opencode2: "./bin/opencode.exe" },
+  }), { mode: 0o600 });
+  const fakeBin = join(pkgRoot, "bin", "opencode.exe");
+  copyFileSync(FAKE_V2, fakeBin);
+  chmodSync(fakeBin, 0o700);
+
+  const ocPath = join(nodeDir, ".config", "opencode", "opencode.json");
+  writeFileSync(ocPath, JSON.stringify({ providers }), { mode: 0o600 });
+  chmodSync(ocPath, 0o600);
+
+  return { root, nodeDir, projectDir, fakeBin, configPath: join(nodeDir, "config.json"), nodeId };
+}
+
+describe("pre-start vault-grants sync before resident serve (P1 ③)", () => {
+  const dirs: string[] = [];
+  const procs: ChildProcess[] = [];
+
+  afterEach(async () => {
+    for (const p of procs.splice(0)) {
+      try { p.kill("SIGTERM"); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    for (const p of procs) {
+      try { p.kill("SIGKILL"); } catch {}
+    }
+    for (const d of dirs.splice(0)) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("offline-revoked key is wiped before serve spawns AND offline memory_only key enters serve without disk write", async () => {
+    if (process.platform !== "linux" || typeof process.getuid !== "function") return;
+    const nodeId = "node_p3_prestart_1";
+    const netId = "net_p3_prestart_1";
+    const f = setupNodeFixture(
+      "oc-p3-sync-",
+      nodeId,
+      {
+        stub: {
+          name: "Stub",
+          package: "@opencode/ai/providers/openai-compatible",
+          env: ["P3_MEM_KEY"],
+          models: { "stub-model": { name: "stub-model" } },
+        },
+      },
+      { P3_MEM_KEY: { _envRef: "P3_MEM_KEY" } },
+    );
+    dirs.push(f.root);
+
+    // Seed stale revoked key on disk `vault-grants.json` (simulates offline revoke while node was down)
+    const staleSecret = `stale_revoked_${randomBytes(8).toString("hex")}`;
+    const memSecret = `mem_only_live_${randomBytes(8).toString("hex")}`;
+    writeFileSync(join(f.nodeDir, "vault-grants.json"), JSON.stringify({
+      schema: 1,
+      node_id: nodeId,
+      network_id: netId,
+      updated_at: Date.now() - 60_000,
+      grants: {
+        COLORTERM: { grant_id: "sgr_stale_1", vault_key: "COLORTERM", version: 1, delivery_mode: "disk_0600", value: staleSecret },
+      },
+    }), { mode: 0o600 });
+
+    const acks: any[] = [];
+    const snapshots: any[] = [];
+    let pullCount = 0;
+    const BunGlobal: any = (globalThis as any).Bun;
+    const hub = BunGlobal.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req: Request) {
+        const url = new URL(req.url);
+        if (url.pathname === "/mcp" && req.method === "POST") {
+          const body: any = await req.json();
+          if (body?.method === "initialize") {
+            return Response.json({
+              jsonrpc: "2.0", id: body.id,
+              result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fake-hub", version: "1" } },
+            });
+          }
+          if (body?.method === "tools/call") {
+            const name = body.params?.name;
+            const args = body.params?.arguments ?? {};
+            if (name === "report_status" && args.config_snapshot) {
+              snapshots.push(args.config_snapshot);
+            }
+            if (name === "pull_daemon_provider_snapshots" && args.local_grants) {
+              pullCount += 1;
+              const lg = args.local_grants;
+              const localState: any[] = Array.isArray(lg) ? lg : (lg.state ?? []);
+              const pubkey: string | undefined = !Array.isArray(lg) ? lg.pubkey : undefined;
+              const hasStale = localState.some((x) => x.env_name === "COLORTERM");
+              const hasMem = localState.some((x) => x.env_name === "P3_MEM_KEY");
+              const upserts = !hasMem && pubkey ? [{
+                grant_id: "sgr_mem_1",
+                vault_key: "P3_MEM_KEY",
+                env_name: "P3_MEM_KEY",
+                version: 1,
+                delivery_mode: "memory_only",
+                sealed: sealSecretForNode(memSecret, pubkey, `${netId}|${nodeId}|sgr_mem_1|1`),
+              }] : [];
+              const deletes = hasStale ? [{ grant_id: "sgr_stale_1", env_name: "COLORTERM" }] : [];
+              return Response.json({
+                jsonrpc: "2.0", id: body.id,
+                result: { content: [{ type: "text", text: JSON.stringify({ ok: true, sealed: true, upserts, deletes }) }] },
+              });
+            }
+            if (name === "ack_daemon_provider_snapshot" && args.request_id === "sgr_ack") {
+              acks.push(args.snapshot);
+            }
+            return Response.json({
+              jsonrpc: "2.0", id: body.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: {} });
+        }
+        if (url.pathname === "/events") {
+          return new Response("event: ping\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    try {
+      writeFileSync(f.configPath, JSON.stringify({
+        node_id: nodeId,
+        network_id: netId,
+        alias: "p3-sync-node",
+        runtime: "opencode-cli",
+        model: "stub/stub-model",
+        opencodeGeneration: "v2",
+        hub: `http://127.0.0.1:${hub.port}`,
+        token: "ntok_p3_sync",
+        flags: { opencodeUnsafeTools: true },
+        env: { P3_MEM_KEY: {} },
+      }), { mode: 0o600 });
+
+      const child = spawn(process.execPath, [AGENT_NODE_ENTRY, "--config", f.configPath, "--alias", "p3-sync-node", "--runtime", "opencode-cli"], {
+        cwd: f.projectDir,
+        env: {
+          PATH: process.env.PATH,
+          HOME: f.root,
+          ANET_OPENCODE_BIN: f.fakeBin,
+          ANET_OPENCODE_VERSION: "2.0.22",
+          ANET_OPENCODE_MODE: "copresence",
+          ANET_SCOPED_SECRETS_DELEGATED: nodeId,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      procs.push(child);
+      let logs = "";
+      child.stdout?.on("data", (d) => { logs += String(d); });
+      child.stderr?.on("data", (d) => { logs += String(d); });
+
+      const healthFile = join(f.nodeDir, LAUNCH_HEALTH_FILE);
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline && !existsSync(healthFile) && child.exitCode === null) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (!existsSync(healthFile)) {
+        throw new Error(`opencode serve did not start (exit=${child.exitCode}); logs:\n${logs}`);
+      }
+
+      const health = JSON.parse(readFileSync(healthFile, "utf8"));
+      const servePid = Number(health?.serve?.pid);
+      expect(servePid).toBeGreaterThan(1);
+      const serveEnv = readProcEnvironMap(servePid)!;
+      // 1) Offline-revoked key NEVER reached the very first serve process, and disk file is gone!
+      expect(serveEnv.COLORTERM).toBeUndefined();
+      expect(existsSync(join(f.nodeDir, "vault-grants.json"))).toBe(false);
+      // 2) Offline memory_only key reached the very first serve process without touching disk!
+      expect(serveEnv.P3_MEM_KEY).toBe(memSecret);
+      expect(pullCount).toBeGreaterThan(0);
+      // 3) Pre-start ACK reported `hot_applied` for both delete and memory_only upsert immediately!
+      expect(acks.length).toBeGreaterThan(0);
+      expect(acks[0].deleted).toEqual([{ grant_id: "sgr_stale_1", env_name: "COLORTERM", activation: "hot_applied" }]);
+      expect(acks[0].applied).toEqual([{ grant_id: "sgr_mem_1", env_name: "P3_MEM_KEY", version: 1, delivery_mode: "memory_only", activation: "hot_applied" }]);
+      expect(snapshots.some((s) => s.vault_sync_boot_state === "synced")).toBe(true);
+    } finally {
+      hub.stop(true);
+    }
+  }, 25_000);
+
+  test("hanging Hub times out bounded pre-start sync, boots with disk grants, and reports timeout_fallback", async () => {
+    if (process.platform !== "linux" || typeof process.getuid !== "function") return;
+    const nodeId = "node_p3_timeout_1";
+    const netId = "net_p3_timeout_1";
+    const f = setupNodeFixture(
+      "oc-p3-to-",
+      nodeId,
+      {
+        stub: {
+          name: "Stub",
+          package: "@opencode/ai/providers/openai-compatible",
+          env: ["P3_DISK_KEY"],
+          models: { "stub-model": { name: "stub-model" } },
+        },
+      },
+      { P3_DISK_KEY: { _envRef: "P3_DISK_KEY" } },
+    );
+    dirs.push(f.root);
+
+    const diskSecret = `disk_fallback_${randomBytes(8).toString("hex")}`;
+    writeFileSync(join(f.nodeDir, "vault-grants.json"), JSON.stringify({
+      schema: 1,
+      node_id: nodeId,
+      network_id: netId,
+      updated_at: Date.now(),
+      grants: {
+        P3_DISK_KEY: { grant_id: "sgr_disk_1", vault_key: "P3_DISK_KEY", version: 1, delivery_mode: "disk_0600", value: diskSecret },
+      },
+    }), { mode: 0o600 });
+
+    const snapshots: any[] = [];
+    const BunGlobal: any = (globalThis as any).Bun;
+    const hub = BunGlobal.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req: Request) {
+        const url = new URL(req.url);
+        if (url.pathname === "/mcp" && req.method === "POST") {
+          const body: any = await req.json();
+          if (body?.method === "initialize") {
+            return Response.json({
+              jsonrpc: "2.0", id: body.id,
+              result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "fake-hub", version: "1" } },
+            });
+          }
+          if (body?.method === "tools/call") {
+            const name = body.params?.name;
+            const args = body.params?.arguments ?? {};
+            if (name === "report_status" && args.config_snapshot) {
+              snapshots.push(args.config_snapshot);
+            }
+            if (name === "pull_daemon_provider_snapshots" && args.local_grants) {
+              // Deliberately hang longer than ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS
+              await new Promise((r) => setTimeout(r, 3_000));
+              return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: false, error: "slow" }) }] } });
+            }
+            return Response.json({
+              jsonrpc: "2.0", id: body.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: body?.id ?? 1, result: {} });
+        }
+        if (url.pathname === "/events") {
+          return new Response("event: ping\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    try {
+      writeFileSync(f.configPath, JSON.stringify({
+        node_id: nodeId,
+        network_id: netId,
+        alias: "p3-to-node",
+        runtime: "opencode-cli",
+        model: "stub/stub-model",
+        opencodeGeneration: "v2",
+        hub: `http://127.0.0.1:${hub.port}`,
+        token: "ntok_p3_to",
+        flags: { opencodeUnsafeTools: true },
+        env: { P3_DISK_KEY: { _envRef: "P3_DISK_KEY" } },
+      }), { mode: 0o600 });
+
+      const child = spawn(process.execPath, [AGENT_NODE_ENTRY, "--config", f.configPath, "--alias", "p3-to-node", "--runtime", "opencode-cli"], {
+        cwd: f.projectDir,
+        env: {
+          PATH: process.env.PATH,
+          HOME: f.root,
+          ANET_OPENCODE_BIN: f.fakeBin,
+          ANET_OPENCODE_VERSION: "2.0.22",
+          ANET_OPENCODE_MODE: "copresence",
+          ANET_SCOPED_SECRETS_DELEGATED: nodeId,
+          ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS: "350",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      procs.push(child);
+
+      const healthFile = join(f.nodeDir, LAUNCH_HEALTH_FILE);
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline && !existsSync(healthFile) && child.exitCode === null) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(existsSync(healthFile)).toBe(true);
+      const health = JSON.parse(readFileSync(healthFile, "utf8"));
+      const serveEnv = readProcEnvironMap(Number(health.serve.pid))!;
+      // Booted from existing disk grant without hanging!
+      expect(serveEnv.P3_DISK_KEY).toBe(diskSecret);
+      expect(snapshots.some((s) => s.vault_sync_boot_state === "timeout_fallback")).toBe(true);
+    } finally {
+      hub.stop(true);
+    }
+  }, 25_000);
+});
