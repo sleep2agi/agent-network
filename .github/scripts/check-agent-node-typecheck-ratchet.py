@@ -81,12 +81,66 @@ def count_errors(output: str) -> int:
 
 ERR_LINE_RE = re.compile(r"^(\S.*?)\((\d+),(\d+)\): error (TS\d+): (.*)$")
 
+# #5380 / #5889 —— tsc 打印字符串字面量联合类型（如 '"grep" | "web_search" | ...' 或
+# "'b' | 'a'"）时，成员顺序依赖模块图访问顺序与内部 type.id 分配，并不稳定。
+# 在提取身份与加载基线时对两侧走同一归一化函数，把连续的字符串字面量联合成员按字面量值字典序排序，
+# 同时避免误改非联合竖线（||、命令管道、Operator '|'）以及绑定优先级更高的交集/数组片段（& / []）。
+DOUBLE_QUOTED_STR = r'"(?:\\.|[^"\\\n])*"'
+SINGLE_QUOTED_STR = r"'(?:\\.|[^'\\\n])*'"
+DOUBLE_QUOTED_STR_RE = re.compile(DOUBLE_QUOTED_STR)
+SINGLE_QUOTED_STR_RE = re.compile(SINGLE_QUOTED_STR)
+LITERAL_UNION_RE = re.compile(
+    rf"(?P<dq>(?<!\w){DOUBLE_QUOTED_STR}(?:\s*\|\s*{DOUBLE_QUOTED_STR})+)"
+    rf"|(?P<sq>(?<!\w){SINGLE_QUOTED_STR}(?:\s*\|\s*{SINGLE_QUOTED_STR})+)"
+)
+
+
+def _has_unsafe_union_boundary(text: str, start: int, end: int) -> bool:
+    """交集 `&`、逻辑或 `||`、数组后缀 `[]`、属性/三元 `:`/`?` 或紧贴标识符字符时不重写，避免改变语义。"""
+    before = text[:start].rstrip()
+    if before.endswith(("&", "||")):
+        return True
+    if end < len(text) and (text[end].isalnum() or text[end] == "_"):
+        return True
+    after = text[end:].lstrip()
+    if after.startswith(("&", "||", "[", ":", "?")):
+        return True
+    return False
+
+
+def normalize_literal_unions(msg: str) -> str:
+    """把诊断消息中连续的字符串字面量联合片段（双引号或单引号）按字面量值字典序归一化。"""
+    def _replace(match: re.Match[str]) -> str:
+        if _has_unsafe_union_boundary(msg, match.start(), match.end()):
+            return match.group(0)
+        token_re = DOUBLE_QUOTED_STR_RE if match.group("dq") is not None else SINGLE_QUOTED_STR_RE
+        members = token_re.findall(match.group(0))
+        if len(members) < 2:
+            return match.group(0)
+        return " | ".join(sorted(members, key=lambda lit: lit[1:-1]))
+
+    return LITERAL_UNION_RE.sub(_replace, msg)
+
+
+def normalize_message(msg: str) -> str:
+    return normalize_literal_unions(re.sub(r"\s+", " ", msg).strip())
+
+
+def normalize_identity(ident: str) -> str:
+    """对 `文件|TS码|消息` 身份串的消息段执行与 fingerprint 相同的归一化。"""
+    parts = ident.split("|", 2)
+    if len(parts) != 3:
+        return normalize_message(ident)
+    rel, code, msg = parts
+    return f"{rel}|{code}|{normalize_message(msg)}"
+
 
 def fingerprint(line: str, root: Path) -> str | None:
-    """从一行 tsc 输出取**身份**：`相对路径|TS码|消息`（丢掉行列号）。
+    """从一行 tsc 输出取**身份**：`相对路径|TS码|消息`（丢掉行列号，归一化字符串字面量联合顺序）。
 
     丢行列号是为了让「文件里别处加了几行」不触发重写基线；
-    保留消息是为了分清同一文件同一码的多个错误（child-env.ts 有 4 条 TS2365）。
+    保留消息是为了分清同一文件同一码的多个错误（child-env.ts 有 4 条 TS2365）；
+    归一化字面量联合顺序是为了让 tsc 模块访问顺序漂移不制造假「新增身份」（#5380/#5889）。
     """
     m = ERR_LINE_RE.match(line.strip())
     if not m:
@@ -96,7 +150,7 @@ def fingerprint(line: str, root: Path) -> str | None:
         rel = str(Path(path).resolve().relative_to(root))
     except ValueError:
         rel = path
-    return f"{rel}|{code}|{re.sub(r'\\s+', ' ', msg).strip()}"
+    return f"{rel}|{code}|{normalize_message(msg)}"
 
 
 def fingerprints(output: str, root: Path) -> list[str]:
@@ -105,6 +159,21 @@ def fingerprints(output: str, root: Path) -> list[str]:
         fp = fingerprint(line, root)
         if fp:
             out.append(fp)
+    return out
+
+
+def parse_baseline_text(text: str) -> dict[str, int]:
+    """解析基线文本并对每条身份执行与 tsc 输出侧相同的归一化（同身份合并计数）。"""
+    out: dict[str, int] = {}
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if "\t" not in ln:
+            raise ValueError(f"基线行缺少条数（应为 `身份<TAB>n`）：{ln!r}")
+        ident, n = ln.rsplit("\t", 1)
+        norm = normalize_identity(ident)
+        out[norm] = out.get(norm, 0) + int(n)
     return out
 
 
@@ -117,16 +186,7 @@ def load_baseline(path: Path) -> dict[str, int] | None:
     """
     if not path.exists():
         return None
-    out: dict[str, int] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        ln = raw.strip()
-        if not ln or ln.startswith("#"):
-            continue
-        if "\t" not in ln:
-            raise ValueError(f"基线行缺少条数（应为 `身份<TAB>n`）：{ln!r}")
-        ident, n = ln.rsplit("\t", 1)
-        out[ident] = int(n)
-    return out
+    return parse_baseline_text(path.read_text(encoding="utf-8"))
 
 
 def count_by_identity(items: list[str]) -> dict[str, int]:
@@ -236,6 +296,120 @@ def selftest() -> int:
         "/repo/agent-node/src/a.ts(200,1): error TS1234: Type 'x' is not assignable.", root)] if f])
     dd = diff_sets(dup, base)
     check("同一身份多一份 ⇒ added 为空但 grew 有值", (len(dd["added"]), len(dd["grew"])), (0, 1))
+
+    print("selftest — 联合类型成员归一化(#5380 / #5889)")
+    # ① 双引号联合（TS2345 parameter of type —— #5380 现场）
+    ts2345_a = (
+        "/repo/agent-node/src/runtime/grok-build-cli.ts(10,5): error TS2345: "
+        "Argument of type 'string' is not assignable to parameter of type "
+        "'\"grep\" | \"web_search\" | \"read_file\" | \"list_dir\" | \"web_fetch\"'."
+    )
+    ts2345_b = (
+        "/repo/agent-node/src/runtime/grok-build-cli.ts(99,8): error TS2345: "
+        "Argument of type 'string' is not assignable to parameter of type "
+        "'\"web_search\" | \"grep\" | \"read_file\" | \"web_fetch\" | \"list_dir\"'."
+    )
+    check("双引号 TS2345 联合成员乱序 ⇒ 同一身份",
+          fingerprint(ts2345_a, root), fingerprint(ts2345_b, root))
+    check("双引号 TS2345 按字面量字典序归一化",
+          fingerprint(ts2345_a, root),
+          "agent-node/src/runtime/grok-build-cli.ts|TS2345|"
+          "Argument of type 'string' is not assignable to parameter of type "
+          "'\"grep\" | \"list_dir\" | \"read_file\" | \"web_fetch\" | \"web_search\"'.")
+
+    # ② 双引号联合（TS2367 This comparison appears to be unintentional —— #5889 现场）
+    ts2367_base_text = (
+        "agent-node/src/runtime/side-thread/domain.ts|TS2367|"
+        "This comparison appears to be unintentional because the types "
+        "'\"running\" | \"failed\" | \"ready\" | \"cancelled\" | \"completed\"' "
+        "and '\"purged\"' have no overlap.\t1\n"
+    )
+    ts2367_now_line = (
+        "/repo/agent-node/src/runtime/side-thread/domain.ts(42,9): error TS2367: "
+        "This comparison appears to be unintentional because the types "
+        "'\"ready\" | \"completed\" | \"running\" | \"cancelled\" | \"failed\"' "
+        "and '\"purged\"' have no overlap."
+    )
+    ts2367_base = parse_baseline_text(ts2367_base_text)
+    ts2367_now = count_by_identity([f for f in [fingerprint(ts2367_now_line, root)] if f])
+    ts2367_diff = diff_sets(ts2367_now, ts2367_base)
+    check("双引号 TS2367 基线与重排输出等价（0 added / 0 removed）",
+          (len(ts2367_diff["added"]), len(ts2367_diff["removed"])), (0, 0))
+
+    # ③ Argument of type 两侧同时含联合 + 单引号联合乱序等价
+    arg_two_a = (
+        "Argument of type '\"b\" | \"a\"' is not assignable to parameter of type '\"d\" | \"c\"'."
+    )
+    arg_two_b = (
+        "Argument of type '\"a\" | \"b\"' is not assignable to parameter of type '\"c\" | \"d\"'."
+    )
+    check("Argument of type 两侧双引号联合各自独立排序",
+          normalize_message(arg_two_a), normalize_message(arg_two_b))
+    check("单引号联合成员乱序等价",
+          normalize_message("Argument of type 'beta' | 'alpha' is not assignable to parameter of type 'gamma'."),
+          normalize_message("Argument of type 'alpha' | 'beta' is not assignable to parameter of type 'gamma'."))
+    check("双引号包单引号联合同样归一化",
+          normalize_message("Argument of type \"'b' | 'a'\""),
+          "Argument of type \"'a' | 'b'\"")
+    check("英文撇号不破坏后续单引号联合",
+          normalize_message("It's not assignable to 'b' | 'a'."),
+          "It's not assignable to 'a' | 'b'.")
+    check("字面量内部含竖线或转义引号时不拆裂",
+          normalize_message("Type '\"b|x\" | \"a\\\"q\"' is not assignable."),
+          "Type '\"a\\\"q\" | \"b|x\"' is not assignable.")
+    check("混合联合中仅排序连续字面量片段，保留非字面量成员",
+          normalize_message("Type 'CreateNodesBlockedReason | \"z\" | \"a\" | undefined'"),
+          "Type 'CreateNodesBlockedReason | \"a\" | \"z\" | undefined'")
+
+    # ④ 既有基线若含两种顺序的历史行，加载时合并条数而不丢数
+    merged_base = parse_baseline_text(
+        "agent-node/src/x.ts|TS2345|Argument of type '\"b\" | \"a\"'.\t1\n"
+        "agent-node/src/x.ts|TS2345|Argument of type '\"a\" | \"b\"'.\t2\n"
+    )
+    check("历史基线不同顺序的同一联合合并计数",
+          merged_base, {"agent-node/src/x.ts|TS2345|Argument of type '\"a\" | \"b\"'.": 3})
+
+    # ⑤ 正负护栏：真新增联合成员必判红；真缺失成员必判差/降
+    added_member_line = (
+        "/repo/agent-node/src/runtime/side-thread/domain.ts(42,9): error TS2367: "
+        "This comparison appears to be unintentional because the types "
+        "'\"ready\" | \"completed\" | \"running\" | \"cancelled\" | \"failed\" | \"paused\"' "
+        "and '\"purged\"' have no overlap."
+    )
+    d_added_member = diff_sets(
+        count_by_identity([f for f in [fingerprint(added_member_line, root)] if f]),
+        ts2367_base,
+    )
+    check("🔴 真新增联合成员 ⇒ 必须判红（added=1）", len(d_added_member["added"]), 1)
+
+    removed_member_line = (
+        "/repo/agent-node/src/runtime/side-thread/domain.ts(42,9): error TS2367: "
+        "This comparison appears to be unintentional because the types "
+        "'\"ready\" | \"completed\" | \"running\" | \"failed\"' "
+        "and '\"purged\"' have no overlap."
+    )
+    d_removed_member = diff_sets(
+        count_by_identity([f for f in [fingerprint(removed_member_line, root)] if f]),
+        ts2367_base,
+    )
+    check("🔴 真缺失联合成员 ⇒ 原基线身份进入 removed（不误判等价）",
+          (len(d_removed_member["removed"]), len(d_removed_member["added"])), (1, 1))
+    d_fixed_union = diff_sets({}, ts2367_base)
+    check("整条联合错误修复 ⇒ added=0 且 removed=1（判降）",
+          (len(d_fixed_union["added"]), len(d_fixed_union["removed"])), (0, 1))
+
+    # ⑥ 非联合竖线与高优先级语法不误伤
+    untouched_samples = [
+        "Argument of type 'string | null' is not assignable to parameter of type 'string'.",
+        "Argument of type 'Stats | BigIntStats | undefined' is not assignable to parameter of type '{ dev: number; ino: number; }'.",
+        "Operator '|' cannot be applied to types 'number | bigint' and 'number'.",
+        "Try \"b\" || \"a\" instead of echo \"b\" | grep \"a\".",
+        "Type 'Foo & \"b\" | \"a\"' is not assignable.",
+        "Type '\"b\" | \"a\" & Foo' is not assignable.",
+        "Type '\"b\" | \"a\"[]' is not assignable.",
+    ]
+    for sample in untouched_samples:
+        check(f"非联合/高优先级竖线不误改: {sample[:42]}", normalize_message(sample), sample)
 
     print(f"\nselftest: {'PASS' if fails == 0 else f'FAIL ({fails})'}")
     return 1 if fails else 0
