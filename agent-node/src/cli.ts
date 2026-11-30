@@ -17,7 +17,6 @@ import {
   unavailableModelsForSkippedProviders,
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
-import { readRevokedVaultKeyNames } from "./runtime/vault-grants";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -708,7 +707,15 @@ const nodeSecretsDir = configFilePath && basename(configFilePath) === "config.js
 const LAUNCHER_SECRET_HANDSHAKE = resolveLauncherSecretHandshake(RAW_LAUNCHER_SECRET_HANDSHAKE, fileConfig.node_id);
 const IS_RESPAWNED_GENERATION = LAUNCHER_SECRET_HANDSHAKE.isRespawnedGeneration;
 const missingRespawnSecretKeys = new Set<string>(LAUNCHER_SECRET_HANDSHAKE.missingRespawnSecretKeys);
-const knownRevokedSecretKeys = new Set<string>(nodeSecretsDir ? readRevokedVaultKeyNames(nodeSecretsDir) : []);
+const knownRevokedSecretKeys = new Set<string>();
+const loadRevokedVaultKeyNames = async (dir: string): Promise<string[]> => {
+  if (!dir) return [];
+  const mod = await import("./runtime/vault-grants.js");
+  return mod.readRevokedVaultKeyNames(dir);
+};
+if (nodeSecretsDir) {
+  for (const k of await loadRevokedVaultKeyNames(nodeSecretsDir)) knownRevokedSecretKeys.add(k);
+}
 let opencodeSkippedProviders: SkippedOpenCodeV2Provider[] = [];
 let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
 let bootOuterEnvKeys: ReadonlySet<string> = new Set();
@@ -5216,11 +5223,11 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`, commhubToken: AUTH_TOKEN, commhubAlias: ALIAS,
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
         allowMissingProviderCredentials: false,
-        allowedMissingProviderCredentialKeys: (() => {
+        allowedMissingProviderCredentialKeys: await (async () => {
           if (!IS_RESPAWNED_GENERATION) return undefined;
           // Refresh from disk in case a revocation landed right before respawn; expand `_envRef` aliases.
           if (nodeSecretsDir) {
-            for (const k of readRevokedVaultKeyNames(nodeSecretsDir)) knownRevokedSecretKeys.add(k);
+            for (const k of await loadRevokedVaultKeyNames(nodeSecretsDir)) knownRevokedSecretKeys.add(k);
           }
           const allowed = new Set<string>();
           const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;

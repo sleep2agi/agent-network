@@ -86,9 +86,10 @@ export function readRevokedVaultKeyNames(nodeDir: string): string[] {
   try {
     const parsed = scopedSecretJson(path);
     if (!parsed || parsed.schema !== 1 || !Array.isArray(parsed.keys)) return [];
-    return [...new Set(
-      parsed.keys.filter((k: unknown): k is string => typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k)),
-    )].sort().slice(0, MAX_REVOKED_KEY_NAMES);
+    const filtered: string[] = (parsed.keys as unknown[]).filter(
+      (k): k is string => typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k),
+    );
+    return [...new Set<string>(filtered)].sort().slice(0, MAX_REVOKED_KEY_NAMES);
   } catch {
     return [];
   }
