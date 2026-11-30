@@ -15,7 +15,7 @@
 //   OpenCode — id only, labeled id_aliased (server-side session, not a fork).
 // auth.json, secrets.env, and the source ntok_ are never copied.
 
-import { spawn } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -1295,7 +1295,7 @@ export async function handleCloneNodeDoorbell(
     const child = launch(anetBin, ["node", "start", childDirName], launchOptions);
     childPid = child.pid || -1;
     if (childPid < 1) {
-      child.once?.("error", () => {});
+      if (child instanceof ChildProcess) child.once("error", () => {});
       throw Error("child process was not created");
     }
     spawned = true;

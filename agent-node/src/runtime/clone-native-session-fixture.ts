@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -23,9 +23,9 @@ export async function checkNativeForkSession(root: string, canonical: string, re
   const from = claudeTranscriptPath(home, archive === "canonical" ? canonical : registered, session);
   const canonicalArchive = claudeTranscriptPath(home, canonical, session);
   const legacyArchive = claudeTranscriptPath(home, registered, session);
-  expect(legacyArchive).not.toBe(canonicalArchive);
+  assert.notEqual(legacyArchive, canonicalArchive);
   seed(from, transcript);
-  expect(existsSync(from === legacyArchive ? canonicalArchive : legacyArchive)).toBe(false);
+  assert.equal(existsSync(from === legacyArchive ? canonicalArchive : legacyArchive), false);
   const before = lstatSync(from, { bigint: true });
   const bin = join(home, "bin", "anet.cjs");
   seed(join(home, "package.json"), JSON.stringify({ name: "@sleep2agi/agent-network", bin: { anet: "bin/anet.cjs" } }));
@@ -52,7 +52,7 @@ export async function checkNativeForkSession(root: string, canonical: string, re
       serializeEnvLocal: () => "", capabilityCheckMs: 0,
       callCommHub: async (tool, args) => {
         if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }
-        expect(tool).toBe("get_create_request");
+        assert.equal(tool, "get_create_request");
         return { ok: true, child_token: "ntok_child_fixture", node_spec: { name: "forked" }, clone: {
           source_alias: "source", source_node_id: sourceId, workdir_policy: policy, copy_session: true,
         } };
@@ -65,20 +65,20 @@ export async function checkNativeForkSession(root: string, canonical: string, re
         return { pid: process.pid, unref() {} } as ReturnType<NonNullable<Parameters<typeof handleCloneNodeDoorbell>[1]["spawnChild"]>>;
       },
     });
-    expect(acks).toEqual([{ request_id: requestId, status: "started", child_pid: process.pid }]);
-    expect(launches).toHaveLength(1);
+    assert.deepEqual(acks, [{ request_id: requestId, status: "started", child_pid: process.pid }]);
+    assert.equal(launches.length, 1);
     const { cwd, observed } = launches[0];
-    expect(observed).toBe(cwd);
-    if (policy === "share_source") expect(cwd).toBe(canonical);
-    else { expect(cwd).not.toBe(canonical); expect(dirname(cwd)).toBe(dirname(canonical)); }
+    assert.equal(observed, cwd);
+    if (policy === "share_source") assert.equal(cwd, canonical);
+    else { assert.notEqual(cwd, canonical); assert.equal(dirname(cwd), dirname(canonical)); }
     const target = claudeTranscriptPath(home, observed, session);
-    expect(readFileSync(target, "utf8")).toBe(transcript);
+    assert.equal(readFileSync(target, "utf8"), transcript);
     const dest = lstatSync(target, { bigint: true });
-    if (from === target) expect([dest.dev, dest.ino]).toEqual([before.dev, before.ino]);
-    else expect([dest.dev, dest.ino]).not.toEqual([before.dev, before.ino]);
+    if (from === target) assert.deepEqual([dest.dev, dest.ino], [before.dev, before.ino]);
+    else assert.notDeepEqual([dest.dev, dest.ino], [before.dev, before.ino]);
     const after = lstatSync(from, { bigint: true });
-    expect([after.dev, after.ino, after.mtimeNs, after.ctimeNs]).toEqual([before.dev, before.ino, before.mtimeNs, before.ctimeNs]);
-    expect(readFileSync(from, "utf8")).toBe(transcript);
+    assert.deepEqual([after.dev, after.ino, after.mtimeNs, after.ctimeNs], [before.dev, before.ino, before.mtimeNs, before.ctimeNs]);
+    assert.equal(readFileSync(from, "utf8"), transcript);
   } finally {
     setEnv(saved);
     _resetAnetBinAbsForTest();

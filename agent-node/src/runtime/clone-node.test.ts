@@ -156,7 +156,7 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
 }
 
 test("Grok retries a transient missing file once it reappears", () => {
-  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-grok-retry-"));
+  const home = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-grok-retry-"));
   const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
   const session = (cwd: string) => join(home, ".grok", "sessions", encodeURIComponent(cwd), SESSION);
   const from = join(session(sourceWorkdir), "state.json");
@@ -533,7 +533,7 @@ test("clone rejects a missing or mismatched request identity before creating a t
 });
 
 test("skill and session copies omit sensitive runtime state at any depth", () => {
-  const root = mkdtempSync(join(tmpdir(), "clone-copy-boundary-"));
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-copy-boundary-"));
   try {
     const source = join(root, "from"), target = join(root, "to");
     const names = ["vault-grants.json", "token", "revoked-vault-keys.json", "managed-children.json", "active-turn.json", "secrets.env",
@@ -559,7 +559,7 @@ test("skill and session copies omit sensitive runtime state at any depth", () =>
 });
 
 test("cwd-only source through canonical daemon root checks legacy candidates by ID", () => {
-  const root = mkdtempSync(join(tmpdir(), "clone-cwd-source-"));
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-cwd-source-"));
   try {
     const daemon = join(root, "workspace"), link = join(root, "daemon-link"), alias = "通信鸽";
     const nodes = join(daemon, ".anet", "nodes");
@@ -636,7 +636,9 @@ test("Claude snapshot succeeds while a separate process is appending JSONL", asy
 });
 
 test("failed session copies ACK before spawn, remove only request-created entries, and redact paths", async () => {
-  const root = mkdtempSync(join(realpathSync(tmpdir()), "clone-session-ack-"));
+  // Archive keys must use the same physical cwd as the Fork handler. A short
+  // TEMP alias here would seed the collision under the wrong destination key.
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-session-ack-"));
   const daemon = join(root, "daemon"), source = join(root, "source"), target = join(root, "source-2");
   const profile = join(source, ".anet", "nodes", "source");
   const home = join(root, "home");
@@ -789,7 +791,7 @@ test("Claude transcript is copied into the new cwd key; Codex rollout is copied 
 });
 
 test("doorbell writes the clone with the new token and the copied Claude session", async () => {
-  const root = mkdtempSync(join(tmpdir(), "clone938-door-"));
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone938-door-"));
   const home = join(root, "home");
   const daemon = join(root, "daemon");
   const srcWd = join(root, "srcproj");

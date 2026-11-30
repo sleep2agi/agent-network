@@ -199,8 +199,17 @@ for (const runtime of ["claude-agent-sdk", "grok-build-cli"]) {
     const after = lstatSync(key(sourceCanonical), { bigint: true });
     expect([after.ino, after.ctimeNs]).toEqual([before.ino, before.ctimeNs]);
     expect(readFileSync(key(sourceCanonical), "utf8")).toBe('{"body":"canonical"}\n');
-    rmSync(key(sourceCanonical));
-    rmSync(key(targetCanonical));
+    if (runtime === "grok-build-cli") {
+      // Grok looks up a session directory, not the individual chat file.
+      // Removing just chat_history.jsonl would leave the canonical session present.
+      rmSync(dirname(key(sourceCanonical)), { recursive: true });
+      rmSync(dirname(key(targetCanonical)), { recursive: true });
+      expect(existsSync(dirname(key(sourceCanonical)))).toBe(false);
+    } else {
+      rmSync(key(sourceCanonical));
+      rmSync(key(targetCanonical));
+    }
+    expect(readFileSync(key(registered), "utf8")).toBe('{"body":"legacy"}\n');
     expect(copySessionTranscript(args)).toBe(true);
     expect(readFileSync(key(targetCanonical), "utf8")).toBe('{"body":"legacy"}\n');
     console.log(`[C2 native] PASS ${runtime} archives`);
