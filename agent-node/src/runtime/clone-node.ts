@@ -1286,13 +1286,13 @@ export async function handleCloneNodeDoorbell(
 
     next("bin");
     const anetBin = getAnetBinAbs();
-    const env = daemonChildCliEnv(deps.hubUrl);
+    const launchOptions = { cwd: childWorkDir, env: daemonChildCliEnv(deps.hubUrl) };
     next("workdir_registry");
     recordCloneRegistry(deps.workDir, req.node_spec.name, childWorkDir, created, finish);
     next("fork_start");
     const launch = deps.spawnChild ?? ((bin: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) =>
       spawn(bin, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "ignore", "ignore"], detached: true }));
-    const child = launch(anetBin, ["node", "start", childDirName], { cwd: childWorkDir, env });
+    const child = launch(anetBin, ["node", "start", childDirName], launchOptions);
     childPid = child.pid || -1;
     if (childPid < 1) {
       child.once?.("error", () => {});

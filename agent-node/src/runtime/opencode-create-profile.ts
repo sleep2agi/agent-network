@@ -24,7 +24,7 @@ export function writeCreatedOpencodeProfile(
     || !config.node_id || typeof config.alias !== "string" || !config.alias) {
     throw new Error("OpenCode creation requires an explicit node identity");
   }
-  prepareOpencodeNodeForProfileWrite(nodeDir);
+  prepareOpencodeNodeForProfileWrite(nodeDir, transaction?.prepareDirectory);
   assertOpencodeNodeStateUntracked(nodeDir);
   const binding = readOpencodeRuntimeBinding(nodeDir, bindingHome);
   const previous = readOpencodePrivateProfileFile(nodeDir, "config.json");
