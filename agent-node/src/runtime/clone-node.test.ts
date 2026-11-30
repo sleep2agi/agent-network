@@ -277,6 +277,62 @@ test("Claude snapshot succeeds while a separate process is appending JSONL", asy
   }
 });
 
+test("failed session copies ACK before spawn, remove only request-created entries, and redact paths", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "clone-session-ack-"));
+  const daemon = join(root, "daemon"), source = join(root, "source"), target = join(root, "source-2");
+  const profile = join(source, ".anet", "nodes", "source");
+  const home = join(root, "home");
+  const from = claudeTranscriptPath(home, source, SESSION), to = claudeTranscriptPath(home, target, SESSION);
+  const other = join(root, "secret-looking-file");
+  const previousHome = process.env.HOME;
+  try {
+    process.env.HOME = home;
+    mkdirSync(profile, { recursive: true });
+    mkdirSync(join(from, ".."), { recursive: true });
+    writeFileSync(join(profile, "config.json"), JSON.stringify({ node_id: "source-id", runtime: "claude-agent-sdk", session: SESSION }));
+    recordChildWorkdir(daemon, "source", source);
+    let spawned = false;
+    const acks: Record<string, unknown>[] = [];
+    const run = () => handleCloneNodeDoorbell({ request_id: "cr_failed_copy" }, {
+      callCommHub: async (tool, args) => {
+        if (tool === "get_create_request") return { ok: true, child_token: NEW_TOKEN, node_spec: { name: "forked" },
+          clone: { source_node_id: "source-id", source_alias: "source", copy_session: true } };
+        acks.push(args);
+        return { ok: true };
+      }, workDir: daemon, hubUrl: "http://127.0.0.1:9", log: () => {}, warn: () => {},
+      serializeEnvLocal: serializeEnvLocalDaemon, spawnChild: () => { spawned = true; throw Error("unexpected launch"); },
+    });
+    writeFileSync(other, "keep intact");
+    symlinkSync(other, from);
+    // No existing working directory: source-2 is the first free sibling.
+    await run();
+    expect(acks.pop()).toMatchObject({ status: "failed", error: expect.stringContaining("session_copy_failed:unsafe_source:") });
+    expect(existsSync(target)).toBe(false);
+    rmSync(from);
+    writeFileSync(from, '{"first":true}\n');
+    mkdirSync(join(to, ".."), { recursive: true });
+    writeFileSync(to, "foreign destination");
+    await run();
+    const ack = acks.pop();
+    expect(ack).toMatchObject({ status: "failed", error: expect.stringContaining("session_copy_failed:destination_conflict:") });
+    expect(String(ack?.error)).not.toContain(root);
+    expect(String(ack?.error)).not.toContain("secret-looking-file");
+    expect(readFileSync(to, "utf8")).toBe("foreign destination");
+    expect(readFileSync(other, "utf8")).toBe("keep intact");
+    expect(existsSync(target)).toBe(false);
+    expect(spawned).toBe(false);
+    expect(acks).toHaveLength(0);
+    rmSync(from);
+    expect(copySessionTranscript({ runtime: "claude-agent-sdk", sessionId: SESSION, sourceWorkdir: source,
+      targetWorkdir: target, sourceNodeDir: profile, targetNodeDir: target, home })).toBe(false);
+    expect(readFileSync(to, "utf8")).toBe("foreign destination");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("session copy is per runtime and does not pretend a missing transcript was forked", () => {
   expect(planSessionCopy({
     runtime: "claude-agent-sdk", copySession: true, sessionId: SESSION, transcriptFound: true, field: "session",
