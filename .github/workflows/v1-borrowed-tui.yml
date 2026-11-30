@@ -50,31 +50,68 @@ jobs:
       - name: Two actual interactive native TUIs on original sessions and own lifecycle
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           # #2398 —— 这条 job 是**已知的时序 flake**：一晚三次在三个互不相干的 PR 上红、
           # 同一提交重跑即绿（断言：TUI 渲染完成后 attach 的 Unicode 目录/会话身份）。
-          # 这里只做**有界重试一次**（最多 2 次），并逐次留下日志；
+          # 这里只做**有界重试一次**（最多 2 次），并逐次留下日志与 Step Summary，
+          # 第一次失败必须在结果（warning 标注 + Step Summary + artifact）里清晰可见；
           # **没有**放宽任何断言、没有跳过任何检查 —— 真缺陷仍然会让两次都红。
           # 真修（把固定等待换成可观测就绪判据）单独排期，见 #2398。
+          # 注：GitHub Actions `shell: bash` 默认带 `-e -o pipefail`，此前漏了 `set +e`，
+          # 导致 attempt 1 失败时整步直接退出、从未执行到 attempt 2；显式 `set +e` 后由末尾 `exit "$rc"` 控制退出码。
           rc=1
           attempt=0
+          ver="${{ matrix.version }}"
+          attempt1_rc=""
+          attempt2_rc=""
           for attempt in 1 2; do
+            log_file="report-test1226-tui-${ver}.attempt${attempt}.txt"
             echo "::group::attempt ${attempt}/2"
             docker run --rm --init --network none -e EXPECTED_SOURCE_COMMIT=${{ github.sha }} v1-borrowed-tui-test 2>&1 \
-              | tee "report-test1226-tui-${{ matrix.version }}.attempt${attempt}.txt"
+              | tee "$log_file"
             rc=${PIPESTATUS[0]}
             echo "::endgroup::"
+            if [ "$attempt" -eq 1 ]; then
+              attempt1_rc="$rc"
+            else
+              attempt2_rc="$rc"
+            fi
             if [ "$rc" -eq 0 ]; then break; fi
             if [ "$attempt" -lt 2 ]; then
-              echo "::warning::attempt ${attempt} failed rc=${rc}; retrying once (known timing flake, #2398)"
+              fail_line="$(grep -m1 -E 'FAIL |error:|AssertionError|timed out' "$log_file" 2>/dev/null | tr '\r\n' '  ' | head -c 200 || true)"
+              echo "::warning title=native-tui (${ver}) attempt 1 failed (rc=${rc})::attempt 1 failed rc=${rc}${fail_line:+ — ${fail_line}}; retrying once (known timing flake, #2398)"
               docker image prune -f >/dev/null 2>&1 || true
               sleep 5
             fi
           done
-          cp "report-test1226-tui-${{ matrix.version }}.attempt${attempt}.txt" "report-test1226-tui-${{ matrix.version }}.txt" 2>/dev/null || true
+          cp "report-test1226-tui-${ver}.attempt${attempt}.txt" "report-test1226-tui-${ver}.txt" 2>/dev/null || true
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### native-tui (${ver}) attempt summary"
+              echo ""
+              echo "| Attempt | Exit Code | Result |"
+              echo "|---:|---:|---|"
+              echo "| 1 | \`${attempt1_rc}\` | $([ "$attempt1_rc" = "0" ] && echo "PASS" || echo "FAIL") |"
+              if [ -n "$attempt2_rc" ]; then
+                echo "| 2 | \`${attempt2_rc}\` | $([ "$attempt2_rc" = "0" ] && echo "PASS (recovered on retry)" || echo "FAIL") |"
+              fi
+              if [ "$attempt1_rc" != "0" ] && [ "$rc" -eq 0 ]; then
+                echo ""
+                echo "> ⚠️ **Flaky pass**: attempt 1 failed (\`rc=${attempt1_rc}\`) and passed on retry attempt 2. See \`report-test1226-tui-${ver}.attempt1.txt\` in the uploaded artifact."
+                a1_snippet="$(grep -E 'FAIL |error:|AssertionError|timed out' "report-test1226-tui-${ver}.attempt1.txt" 2>/dev/null | head -n 5 || true)"
+                if [ -n "$a1_snippet" ]; then
+                  echo ""
+                  echo '```text'
+                  echo "$a1_snippet"
+                  echo '```'
+                fi
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
           exit "$rc"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: TEST-ONLY-v1-borrowed-tui-${{ matrix.version }}-${{ github.sha }}
-          path: report-test1226-tui-${{ matrix.version }}.txt
+          path: report-test1226-tui-${{ matrix.version }}*.txt
