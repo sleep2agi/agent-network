@@ -373,4 +373,57 @@ describe('ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步', (
     expect(cbAttempts).toBe(2);
     expect(acks3[acks3.length - 1].deleted).toEqual([{ grant_id: 'sgr_d3_3', env_name: 'K3', activation: 'hot_applied' }]);
   });
+
+  test('Repro V（P2）：重试耗尽后停止高频重试；新事件触发重放并在新 Hub 差异到达时重置退避预算', async () => {
+    const { dir } = makeNodeDir('node_v', 'net_v');
+    operateVaultGrants(dir, {
+      upserts: [{ grant_id: 'sgr_v1', vault_key: 'KV', env_name: 'KV', version: 1, value: 'v1' }],
+    });
+    let calls = 0;
+    let shouldFail = true;
+    const acks: any[] = [];
+    let hubPhase: 'delete_v1' | 'idle' | 'upsert_v2' = 'delete_v1';
+    const deps = {
+      nodeDir: dir,
+      nodeId: 'node_v',
+      networkId: 'net_v',
+      bootId: 'boot_v1',
+      retryDelaysMs: [15, 15, 15],
+      warn: () => {},
+      onSecretChanged: async () => {
+        calls += 1;
+        if (shouldFail) throw new Error('transient_err');
+        return 'hot_applied' as const;
+      },
+      callCommHub: async (name: string, args: any) => {
+        if (name === 'pull_daemon_provider_snapshots') {
+          if (hubPhase === 'delete_v1') {
+            hubPhase = 'idle';
+            return { ok: true, upserts: [], deletes: [{ grant_id: 'sgr_v1', env_name: 'KV' }] };
+          }
+          if (hubPhase === 'upsert_v2') {
+            hubPhase = 'idle';
+            return { ok: true, upserts: [{ grant_id: 'sgr_v2', vault_key: 'KV2', env_name: 'KV2', version: 1, value: 'v2' }], deletes: [] };
+          }
+          return { ok: true, upserts: [], deletes: [] };
+        }
+        if (name === 'ack_daemon_provider_snapshot') {
+          acks.push(args.snapshot);
+          return { ok: true, acked: 1 };
+        }
+        return { ok: true };
+      },
+    };
+    await reconcileVaultGrants(deps);
+    await new Promise(r => setTimeout(r, 180));
+    expect(calls).toBe(4); // 首次 + 3 次退避重试后停止
+
+    // 新 Hub 差异到达后重置重试预算，并在恢复后收敛
+    hubPhase = 'upsert_v2';
+    await reconcileVaultGrants(deps);
+    shouldFail = false;
+    await new Promise(r => setTimeout(r, 120));
+    expect(calls).toBeGreaterThan(5);
+    expect(acks[acks.length - 1].deleted).toEqual([{ grant_id: 'sgr_v1', env_name: 'KV', activation: 'hot_applied' }]);
+  });
 });

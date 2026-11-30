@@ -95,8 +95,11 @@ export function readVaultGrantsEnv(nodeDir: string): Record<string, string> {
   return env;
 }
 
-export function readScopedNodeEnv(nodeDir: string): Record<string, string> {
-  const grants = readVaultGrantsEnv(nodeDir);
+export function readScopedNodeEnv(
+  nodeDir: string,
+  opts: { excludeVaultGrants?: boolean } = {},
+): Record<string, string> {
+  const grants = opts.excludeVaultGrants ? {} : readVaultGrantsEnv(nodeDir);
   const own = readIndependentNodeEnv(nodeDir);
   const baseOwn = { ...grants, ...own };
   const marker = join(nodeDir, 'secrets-source.json');

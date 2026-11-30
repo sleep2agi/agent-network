@@ -1076,6 +1076,13 @@ try { db.exec("ALTER TABLE network_secrets ADD COLUMN version INTEGER NOT NULL D
 try { db.exec("ALTER TABLE network_secrets ADD COLUMN fingerprint TEXT"); } catch {}
 try { db.exec("ALTER TABLE network_secrets ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"); } catch {}
 // ANet Hub Phase 2/3 — declarative persistent secret grants & value-free audit logs.
+export const secretGrantsSchemaHealth: { ok: boolean; errors: string[] } = { ok: true, errors: [] };
+function noteSecretGrantsSchemaError(step: string, err: unknown): void {
+  const msg = `${step}: ${(err as any)?.message ?? String(err)}`;
+  secretGrantsSchemaHealth.ok = false;
+  secretGrantsSchemaHealth.errors.push(msg);
+  console.error(`[commhub db] secret_grants schema error (${msg})`);
+}
 db.exec(`
   CREATE TABLE IF NOT EXISTS secret_grants (
     grant_id             TEXT PRIMARY KEY,
@@ -1087,6 +1094,7 @@ db.exec(`
     delivery_mode        TEXT,
     status               TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired', 'superseded')),
     synced_version       INTEGER NOT NULL DEFAULT 0,
+    dispatched_version   INTEGER NOT NULL DEFAULT 0,
     synced_delivery_mode TEXT,
     last_activation      TEXT,
     last_error           TEXT,
@@ -1127,6 +1135,7 @@ db.exec(`
     node_id              TEXT NOT NULL,
     network_id           TEXT NOT NULL,
     synced_version       INTEGER NOT NULL DEFAULT 0,
+    dispatched_version   INTEGER NOT NULL DEFAULT 0,
     synced_delivery_mode TEXT,
     last_activation      TEXT,
     last_error           TEXT,
@@ -1138,12 +1147,15 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_secret_grant_node_states_net_grant ON secret_grant_node_states(network_id, grant_id);
 `);
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN delivery_mode TEXT"); } catch {}
+try { db.exec("ALTER TABLE secret_grants ADD COLUMN dispatched_version INTEGER NOT NULL DEFAULT 0"); } catch {}
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN synced_delivery_mode TEXT"); } catch {}
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN boot_id TEXT"); } catch {}
+try { db.exec("ALTER TABLE secret_grant_node_states ADD COLUMN dispatched_version INTEGER NOT NULL DEFAULT 0"); } catch {}
 try { db.exec("ALTER TABLE secret_grant_node_states ADD COLUMN synced_delivery_mode TEXT"); } catch {}
 try { db.exec("ALTER TABLE secret_grant_node_states ADD COLUMN boot_id TEXT"); } catch {}
 try { db.exec("ALTER TABLE network_secret_tombstones ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"); } catch {}
 // Migrate legacy secret_grants schema (table-level UNIQUE + 3-status CHECK) to partial active-only UNIQUE + 'superseded' status.
+// NOTE FOR OPS ROLLBACK: once 'superseded' rows exist, rolling back to <=0.9.0-preview.314 requires restoring the pre-upgrade DB backup together with the binary.
 if (db.dialect === "sqlite") {
   try {
     const tbl = db.get<{ sql: string | null }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'secret_grants'");
@@ -1160,6 +1172,7 @@ if (db.dialect === "sqlite") {
             delivery_mode        TEXT,
             status               TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired', 'superseded')),
             synced_version       INTEGER NOT NULL DEFAULT 0,
+            dispatched_version   INTEGER NOT NULL DEFAULT 0,
             synced_delivery_mode TEXT,
             last_activation      TEXT,
             last_error           TEXT,
@@ -1172,12 +1185,12 @@ if (db.dialect === "sqlite") {
           );
           INSERT INTO secret_grants_v2 (
             grant_id, network_id, vault_key, target_type, target_id, target_env_name,
-            delivery_mode, status, synced_version, synced_delivery_mode, last_activation,
+            delivery_mode, status, synced_version, dispatched_version, synced_delivery_mode, last_activation,
             last_error, boot_id, granted_by, expires_at, created_at, updated_at, last_synced_at
           )
           SELECT
             grant_id, network_id, vault_key, target_type, target_id, target_env_name,
-            delivery_mode, status, synced_version, synced_delivery_mode, last_activation,
+            delivery_mode, status, synced_version, dispatched_version, synced_delivery_mode, last_activation,
             last_error, boot_id, granted_by, expires_at, created_at, updated_at, last_synced_at
           FROM secret_grants;
           DROP TABLE secret_grants;
@@ -1187,7 +1200,9 @@ if (db.dialect === "sqlite") {
         `);
       });
     }
-  } catch {}
+  } catch (e) {
+    noteSecretGrantsSchemaError("sqlite_migrate", e);
+  }
 } else {
   try {
     const uCons = db.all<{ conname: string }>(
@@ -1198,11 +1213,15 @@ if (db.dialect === "sqlite") {
     }
     db.exec("ALTER TABLE secret_grants DROP CONSTRAINT IF EXISTS secret_grants_status_check");
     db.exec("ALTER TABLE secret_grants ADD CONSTRAINT secret_grants_status_check CHECK (status IN ('active', 'revoked', 'expired', 'superseded'))");
-  } catch {}
+  } catch (e) {
+    noteSecretGrantsSchemaError("postgres_migrate", e);
+  }
 }
 try {
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_secret_grants_active_unique ON secret_grants(network_id, target_type, target_id, target_env_name) WHERE status = 'active'");
-} catch {}
+} catch (e) {
+  noteSecretGrantsSchemaError("active_unique_index", e);
+}
 // probe_results — connectivity matrix history. v3 R3 lock: error_label
 // is HUB-DERIVED ONLY from (status, raw_status_code) — daemon CANNOT
 // submit arbitrary error string. status enum mirrors ProbeAckPayload.

@@ -520,4 +520,130 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
     vaultUpsert(net, "REPRO_L_KEY", "val_l_2");
     expect(vaultGetMeta(net, "REPRO_L_KEY")?.delivery_mode).toBe("memory_only");
   });
+
+  test("Repro S（P1）：下发密钥后 apply ACK 丢失，离线撤销仍保留 pending_revoke 且默认列表可见", () => {
+    vaultUpsert(net, "REPRO_S_KEY", "val_s_1");
+    const n1 = makeNode(uid("node_s"), { secret_grants_capable: true, launcher_secrets_delegated: true });
+    const g1 = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_S_KEY",
+      target_env_name: "ENV_S",
+      targets: [{ target_type: "node", target_id: n1 }],
+    }) as any).grants[0].grant_id;
+
+    // 节点拉取拿走了明文/密文，但 apply ACK 丢失
+    const sync = syncSecretGrantsForNode(nodeCaller(n1), [], { bootId: "boot_s1" }) as any;
+    expect(sync.upserts.length).toBe(1);
+
+    // 离线撤销：Hub 已记录 dispatched_version > 0，必须报 pending_revoke 且留在默认列表
+    revokeSecretGrant(human(owner), g1);
+    const allS = listSecretGrants(human(owner), { target_id: n1, include_inactive: true }) as any;
+    const shownS = listSecretGrants(human(owner), { target_id: n1 }) as any;
+    expect(allS.grants[0].sync_state).toBe("pending_revoke");
+    expect(shownS.grants.length).toBe(1);
+
+    // 同进程重连不误收敛；确认 delete ACK 后才收敛为 revoked_cleaned
+    syncSecretGrantsForNode(nodeCaller(n1), [], { bootId: "boot_s1" });
+    expect((listSecretGrants(human(owner), { target_id: n1, include_inactive: true }) as any).grants[0].sync_state).toBe("pending_revoke");
+    ackSecretGrantsForNode(nodeCaller(n1), { boot_id: "boot_s1", deleted: [{ grant_id: g1, env_name: "ENV_S", activation: "hot_applied" }] });
+    expect((listSecretGrants(human(owner), { target_id: n1, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_cleaned");
+  });
+
+  test("Repro X/Y Hub 防护（P1）：旧 CLI 启动器与外置长寿服务不因 boot_id 变化误收敛；revoked_shadowed 留在默认列表", () => {
+    vaultUpsert(net, "REPRO_XY_KEY", "val_xy_1");
+    // 1) 旧 CLI 启动器（有 launched_by_cli_version 但无 launcher_secrets_delegated: true）
+    const nOldCli = makeNode(uid("node_old_cli"), {
+      secret_grants_capable: true,
+      launched_by_cli_version: "0.9.0-preview.314",
+    });
+    // 2) 外置长寿服务（external_secret_server: true，如共享 OpenCode / 外置 codex app-server）
+    const nExtSrv = makeNode(uid("node_ext_srv"), {
+      secret_grants_capable: true,
+      launcher_secrets_delegated: true,
+      external_secret_server: true,
+    });
+    // 3) 吊销时上报 shadowed（外层环境变量遮蔽）
+    const nShadow = makeNode(uid("node_shadow"), {
+      secret_grants_capable: true,
+      launcher_secrets_delegated: true,
+    });
+
+    const gOld = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_XY_KEY",
+      target_env_name: "ENV_XY_1",
+      targets: [{ target_type: "node", target_id: nOldCli }],
+    }) as any).grants[0].grant_id;
+    const gExt = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_XY_KEY",
+      target_env_name: "ENV_XY_2",
+      targets: [{ target_type: "node", target_id: nExtSrv }],
+    }) as any).grants[0].grant_id;
+    const gSh = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_XY_KEY",
+      target_env_name: "ENV_XY_3",
+      targets: [{ target_type: "node", target_id: nShadow }],
+    }) as any).grants[0].grant_id;
+
+    ackSecretGrantsForNode(nodeCaller(nOldCli), { boot_id: "b1", applied: [{ grant_id: gOld, env_name: "ENV_XY_1", version: 1, activation: "next_start" }] });
+    ackSecretGrantsForNode(nodeCaller(nExtSrv), { boot_id: "b1", applied: [{ grant_id: gExt, env_name: "ENV_XY_2", version: 1, activation: "next_start" }] });
+    ackSecretGrantsForNode(nodeCaller(nShadow), { boot_id: "b1", applied: [{ grant_id: gSh, env_name: "ENV_XY_3", version: 1, activation: "shadowed" }] });
+
+    deleteNetworkSecretWithGrants(human(owner), "REPRO_XY_KEY");
+    ackSecretGrantsForNode(nodeCaller(nOldCli), { boot_id: "b1", deleted: [{ grant_id: gOld, env_name: "ENV_XY_1", activation: "next_start" }] });
+    ackSecretGrantsForNode(nodeCaller(nExtSrv), { boot_id: "b1", deleted: [{ grant_id: gExt, env_name: "ENV_XY_2", activation: "next_start" }] });
+    ackSecretGrantsForNode(nodeCaller(nShadow), { boot_id: "b1", deleted: [{ grant_id: gSh, env_name: "ENV_XY_3", activation: "shadowed" }] });
+
+    // 换新 boot_id = "b2"（如旧 CLI exit-75 远程重启或外置服务未重启）— 三者均绝不误收敛为 revoked_cleaned！
+    syncSecretGrantsForNode(nodeCaller(nOldCli), [], { bootId: "b2" });
+    syncSecretGrantsForNode(nodeCaller(nExtSrv), [], { bootId: "b2" });
+    syncSecretGrantsForNode(nodeCaller(nShadow), [], { bootId: "b2" });
+
+    expect((listSecretGrants(human(owner), { target_id: nOldCli, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
+    expect((listSecretGrants(human(owner), { target_id: nExtSrv, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
+    const shadowAll = listSecretGrants(human(owner), { target_id: nShadow, include_inactive: true }) as any;
+    const shadowDefault = listSecretGrants(human(owner), { target_id: nShadow }) as any;
+    expect(shadowAll.grants[0].sync_state).toBe("revoked_shadowed");
+    expect(shadowDefault.grants.length).toBe(1);
+    expect(shadowDefault.grants[0].sync_state).toBe("revoked_shadowed");
+  });
+
+  test("Repro Q & U（P2）：新启动器丢失删除 ACK 后重启可收敛；node 授权被 daemon 授权接管后自动清理旧 revoked 授权", () => {
+    vaultUpsert(net, "REPRO_QU_KEY", "val_qu_1");
+    // Q: 托管新启动器（launcher_secrets_delegated: true）删盘但丢 ACK，同 boot_id 不收，新 boot_id 收敛
+    const nQ = makeNode(uid("node_q"), { secret_grants_capable: true, launched_by_cli_version: "0.9.0-preview.315", launcher_secrets_delegated: true });
+    const gQ = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_QU_KEY",
+      target_env_name: "ENV_Q",
+      targets: [{ target_type: "node", target_id: nQ }],
+    }) as any).grants[0].grant_id;
+    ackSecretGrantsForNode(nodeCaller(nQ), { boot_id: "bq1", applied: [{ grant_id: gQ, env_name: "ENV_Q", version: 1, delivery_mode: "disk_0600", activation: "hot_applied" }] });
+    revokeSecretGrant(human(owner), gQ);
+    syncSecretGrantsForNode(nodeCaller(nQ), [], { bootId: "bq1" });
+    expect((listSecretGrants(human(owner), { target_id: nQ, include_inactive: true }) as any).grants[0].sync_state).toBe("pending_revoke");
+    syncSecretGrantsForNode(nodeCaller(nQ), [], { bootId: "bq2" });
+    expect((listSecretGrants(human(owner), { target_id: nQ, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_cleaned");
+
+    // U: node 授权撤销后同一环境变量由 daemon 授权接管，子节点确认新授权 hot_applied 后旧 node 授权收敛为 revoked_cleaned
+    const daemonId = makeNode(uid("daemon_u"), { role: "host_supervisor", secret_grants_capable: true });
+    const childId = makeNode(uid("child_u"), { secret_grants_capable: true, launcher_secrets_delegated: true });
+    db.run(
+      `INSERT INTO node_daemon_bindings (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp', ?5, 'active', 1, 1)`,
+      [uid("req_u"), net, childId, daemonId, owner],
+    );
+    const gNode = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_QU_KEY",
+      target_env_name: "ENV_U",
+      targets: [{ target_type: "node", target_id: childId }],
+    }) as any).grants[0].grant_id;
+    ackSecretGrantsForNode(nodeCaller(childId), { boot_id: "bu1", applied: [{ grant_id: gNode, env_name: "ENV_U", version: 1, activation: "hot_applied" }] });
+    const gDaemon = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_QU_KEY",
+      target_env_name: "ENV_U",
+      targets: [{ target_type: "daemon", target_id: daemonId }],
+    }) as any).grants[0].grant_id;
+    revokeSecretGrant(human(owner), gNode);
+    ackSecretGrantsForNode(nodeCaller(childId), { boot_id: "bu1", applied: [{ grant_id: gDaemon, env_name: "ENV_U", version: 1, activation: "hot_applied" }] });
+    const allU = listSecretGrants(human(owner), { target_id: childId, include_inactive: true }) as any;
+    expect(allU.grants.find((x: any) => x.grant_id === gNode)?.sync_state).toBe("revoked_cleaned");
+  });
 });

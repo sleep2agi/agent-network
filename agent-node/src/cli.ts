@@ -2356,7 +2356,17 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...turnControlCapabilities(),
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
-      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? { node_secrets_capable: true, secret_grants_capable: true } : {}),
+      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? {
+        node_secrets_capable: true,
+        secret_grants_capable: true,
+        ...(!INITIAL_LAUNCHED_BY_CLI_VERSION || process.env.ANET_SCOPED_SECRETS_DELEGATED === "1"
+          ? { launcher_secrets_delegated: true }
+          : {}),
+        ...((RUNTIME === "opencode" && (fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
+          || (RUNTIME === "codex-app-server" && ((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL))
+          ? { external_secret_server: true }
+          : {}),
+      } : {}),
       ...(secretsHotCapable() ? { secrets_hot_capable: true } : {}),
       ...(variantReadback && variantSession?.isRunning ? { opencode_variant_config_capable: true } : {}),
       // Agent (Build) hot switch: advertised only when this process actually has

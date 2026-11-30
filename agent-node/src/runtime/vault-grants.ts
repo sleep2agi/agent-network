@@ -412,6 +412,13 @@ export function reconcileVaultGrants(deps: ReconcileDeps): Promise<void> {
         clearRetrySchedule(scopeKey);
         return;
       }
+      // P2-V: When a brand-new Hub diff arrives after a prior retry cycle exhausted, reset retry budget.
+      if (rawUpserts.length > 0 || deletes.length > 0) {
+        const prevRetry = retryBackoff.get(scopeKey);
+        if (prevRetry && !prevRetry.timer && prevRetry.attempt > 0) {
+          prevRetry.attempt = 0;
+        }
+      }
 
       // Unseal X25519 envelopes in RAM before applying.
       // P2-9: When Phase 3 Hub advertised `sealed: true` (non-fallback path), refuse unsealed plaintext upserts.

@@ -35,7 +35,7 @@ import { normalizeSessionRuntime } from "./runtime-label.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod/v4";
 import { registerTools } from "./tools.js";
-import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBackfills } from "./db.js";
+import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBackfills, secretGrantsSchemaHealth } from "./db.js";
 import { ensureNetworkRulesOnce, readNetworkRules, writeNetworkRules } from "./network-rules.js";
 import { deriveTeamRulesView } from "./team-rules-status.js";
 import { recentNodeIdentityConflicts } from "./node-identity-conflict.js";
@@ -4099,6 +4099,7 @@ return Bun.serve({
       const statusReasons: string[] = [];
       if (!dbReadable) statusReasons.push("db_unreadable");
       if (licenseQueryFailed) statusReasons.push("license_unreadable");
+      if (!secretGrantsSchemaHealth.ok) statusReasons.push("secret_grants_schema_degraded");
       const body: Record<string, unknown> = {
         ok: true,
         // 200 是**承诺**（watchdog 契约），不等于「健康」。健康与否放在 body 里：
