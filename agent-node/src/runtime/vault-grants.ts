@@ -74,7 +74,7 @@ export function listLocalVaultGrantState(
 
 const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [5_000, 15_000, 35_000];
-const PROCESS_BOOT_ID = randomUUID();
+const PROCESS_BOOT_ID: string = randomUUID();
 
 export function getProcessBootId(): string {
   return PROCESS_BOOT_ID;
@@ -124,7 +124,7 @@ function isLockStale(lockPath: string, staleMs: number, currentBootId: string): 
 function acquireVaultGrantsLock(
   lockPath: string,
   staleMs = DEFAULT_LOCK_STALE_MS,
-  bootId = PROCESS_BOOT_ID,
+  bootId: string = PROCESS_BOOT_ID,
 ): number {
   const payload = JSON.stringify({ pid: process.pid, boot_id: bootId, created_at: Date.now() });
   for (let attempt = 0; attempt < 2; attempt++) {
