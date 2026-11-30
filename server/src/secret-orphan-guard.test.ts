@@ -480,4 +480,58 @@ describe("P1 ③ / ④b Hub orphan-child fail-closed guard", () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("revoked_env_names retains env name across 2nd zero-diff sync when grant is active but vault key is missing", () => {
+    const childId = uid("missing_vault_node");
+    const h = { userId: owner, isNode: false, networkId: net };
+    const nc = { ok: true as const, networkId: net, nodeId: childId, alias: childId };
+    const key = "ORPHAN_ACTIVE_NO_VAULT_KEY";
+
+    db.run(
+      "INSERT INTO nodes (node_id, network_id, node_name, alias, owner_user_id, config_snapshot) VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+      [childId, net, childId, owner, JSON.stringify({ secret_grants_capable: true, launcher_secrets_delegated: true })],
+    );
+
+    vaultUpsert(net, key, `val_${randomBytes(8).toString("hex")}`);
+    const gr = createSecretGrants(h, {
+      vault_key: key,
+      target_env_name: key,
+      targets: [{ target_type: "node", target_id: childId }],
+    });
+    expect(gr.ok).toBe(true);
+    const grantId = (gr as any).grants[0].grant_id as string;
+
+    // Boot 0: node receives and ACKs the active grant
+    const s0 = syncSecretGrantsForNode(nc, [], { bootId: "boot_mv_0" });
+    expect(s0.ok).toBe(true);
+    expect((s0 as any).upserts.map((u: any) => u.env_name)).toContain(key);
+    ackSecretGrantsForNode(nc, {
+      boot_id: "boot_mv_0",
+      applied: [{ grant_id: grantId, env_name: key, version: 1, activation: "hot_applied", delivery_mode: "disk_0600" }],
+    });
+
+    // Simulate out-of-band DB deletion of vault entry while secret_grants row stays status='active'
+    db.run("DELETE FROM network_secrets WHERE network_id = ?1 AND key = ?2", [net, key]);
+
+    // Boot 1 (node still reports local key): Hub emits deletes=[key] AND revoked_env_names=[key]
+    const s1 = syncSecretGrantsForNode(nc, [{ grant_id: grantId, env_name: key, version: 1, delivery_mode: "disk_0600" }], { bootId: "boot_mv_1" });
+    expect(s1.ok).toBe(true);
+    expect((s1 as any).deletes.map((d: any) => d.env_name)).toEqual([key]);
+    expect((s1 as any).revoked_env_names).toEqual([key]);
+
+    // Boot 2 (zero diff — node local is now empty): Hub MUST STILL include key in revoked_env_names
+    // because the active grant has no backing vault entry!
+    const s2 = syncSecretGrantsForNode(nc, [], { bootId: "boot_mv_2" });
+    expect(s2.ok).toBe(true);
+    expect((s2 as any).deletes).toEqual([]);
+    expect((s2 as any).upserts).toEqual([]);
+    expect((s2 as any).revoked_env_names).toEqual([key]);
+
+    // Restoring the vault key makes the active grant backed again -> clears key from revoked_env_names
+    vaultUpsert(net, key, `restored_${randomBytes(8).toString("hex")}`);
+    const s3 = syncSecretGrantsForNode(nc, [], { bootId: "boot_mv_3" });
+    expect(s3.ok).toBe(true);
+    expect((s3 as any).upserts.map((u: any) => u.env_name)).toContain(key);
+    expect((s3 as any).revoked_env_names).not.toContain(key);
+  });
 });

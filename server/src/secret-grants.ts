@@ -1432,6 +1432,7 @@ export function syncSecretGrantsForNode(
   }
 
   const neededUpserts: Array<{ grant_id: string; vault_key: string; env_name: string; version: number; fingerprint: string | null; delivery_mode: SecretDeliveryMode }> = [];
+  const effectiveWithVaultEnvNames = new Set<string>();
   for (const [envName, grant] of effectiveByEnv) {
     const meta = vaultGetMeta(networkId, grant.vault_key);
     if (!meta) {
@@ -1439,6 +1440,7 @@ export function syncSecretGrantsForNode(
       if (local) deletes.push({ grant_id: local.grant_id || grant.grant_id, env_name: envName });
       continue;
     }
+    effectiveWithVaultEnvNames.add(envName);
     // P1 ④ (Repro KB): `deliverableKeys` only prevents Hub from delivering new/updated
     // secrets to an OpenCode node that cannot pass them to its runtime. It MUST NEVER
     // emit `deletes` for an active grant already held by the node (a transient empty
@@ -1601,7 +1603,7 @@ export function syncSecretGrantsForNode(
     ...revokedRows.map((r) => r.target_env_name),
     ...deliveredHistoryRows.map((r) => r.target_env_name),
     ...deletedEnvNames,
-  ].filter((name) => typeof name === "string" && name.length > 0 && (!effectiveByEnv.has(name) || deletedEnvNames.has(name))))].sort();
+  ].filter((name) => typeof name === "string" && name.length > 0 && (!effectiveWithVaultEnvNames.has(name) || deletedEnvNames.has(name))))].sort();
   const revokedEnvNamesTruncated = allRevokedEnvNames.length > MAX_HUB_REVOKED_ENV_NAMES;
   const revokedEnvNames = revokedEnvNamesTruncated
     ? allRevokedEnvNames.slice(0, MAX_HUB_REVOKED_ENV_NAMES)
