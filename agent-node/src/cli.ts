@@ -296,9 +296,11 @@ import { formatInboxSkipLog } from "./inbox-skip-log";
 import { classifyInboundSkip, closeLowValueTask, closeSkippedTask, formatCloseOutcome, type HubToolCall } from "./inbox-skip-close";
 import { createSingleFlight } from "./util/single-flight";
 import {
+  captureAndScrubLauncherSecretHandshake,
   computeBootShadowedKeys,
   createHotSecretController,
   isHotSecretActivationSupported,
+  resolveLauncherSecretHandshake,
   terminateOwnedChildProcess,
   type HotSecretController,
 } from "./runtime/hot-secrets.js";
@@ -436,6 +438,9 @@ const INITIAL_OPENCODE_SAFE_BASE = process.env.ANET_OPENCODE_SAFE_BASE;
 // 之前读一次。profile 里的 env 不该能改「我是被哪个 anet CLI 起的」这句话的真假。
 // 形状不对/没有 ⇒ undefined ⇒ 心跳里**完全不出现**这一格（见 launched-by-cli-version.ts）。
 const INITIAL_LAUNCHED_BY_CLI_VERSION = readLaunchedByCliVersion(process.env);
+// Round 5 ④: Read launcher secret handshake env vars ONCE at boot and scrub them immediately
+// from process.env so nested children (daemon, scripts, tmux, old CLI) NEVER inherit them.
+const RAW_LAUNCHER_SECRET_HANDSHAKE = captureAndScrubLauncherSecretHandshake(process.env);
 
 // ── 参数解析 ──
 const argv = process.argv.slice(2);
@@ -694,14 +699,10 @@ applyDaemonExtraPath(fileConfig.daemonExtraPath);
 const nodeSecretsDir = configFilePath && basename(configFilePath) === "config.json"
   ? dirname(configFilePath)
   : "";
-const IS_RESPAWNED_GENERATION = Number(process.env.ANET_RESPAWN_GENERATION ?? "0") > 0;
-const missingRespawnSecretKeys = new Set<string>(
-  (process.env.ANET_RESPAWN_MISSING_SECRETS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s)),
-);
-let respawnScopedReadError: string | null = process.env.ANET_RESPAWN_SCOPED_ERROR?.trim() || null;
+const LAUNCHER_SECRET_HANDSHAKE = resolveLauncherSecretHandshake(RAW_LAUNCHER_SECRET_HANDSHAKE, fileConfig.node_id);
+const IS_RESPAWNED_GENERATION = LAUNCHER_SECRET_HANDSHAKE.isRespawnedGeneration;
+const missingRespawnSecretKeys = new Set<string>(LAUNCHER_SECRET_HANDSHAKE.missingRespawnSecretKeys);
+let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
 let bootOuterEnvKeys: ReadonlySet<string> = new Set();
 let bootShadowedSecretKeys: ReadonlySet<string> = new Set();
 const initialManagedSecretKeys = new Set<string>();
@@ -2395,7 +2396,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? {
         node_secrets_capable: true,
         secret_grants_capable: true,
-        ...(process.env.ANET_SCOPED_SECRETS_DELEGATED === "1"
+        ...(LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated
           ? { launcher_secrets_delegated: true }
           : {}),
         ...((RUNTIME === "opencode" && (fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))

@@ -105,11 +105,13 @@ describe("Repro X/Y + Round 4 ①②: anet launcher delegates scoped/vault secre
     }
   });
 
-  test("real launcher (`anet node start`) survives exit-75 respawn after secret deletion across empty, same-name _envRef, cross-name _envRef, and broken store permissions", () => {
+  test("real launcher (`anet node start`) survives exit-75 respawn after secret deletion across empty, same-name _envRef, cross-name _envRef, broken store permissions, and polluted parent handshake env", () => {
     const runRealLauncherScenario = (opts: {
       configEnv?: Record<string, unknown>;
       seedVaultGrant: boolean;
       onFirstRun: "delete_grant" | "break_store_perms" | "none";
+      nodeIdInConfig?: string | null;
+      extraParentEnv?: Record<string, string>;
     }) => {
       const tmpRoot = mkdtempSync(join(tmpdir(), "anet-real-launcher-"));
       try {
@@ -123,12 +125,13 @@ describe("Repro X/Y + Round 4 ①②: anet launcher delegates scoped/vault secre
         chmodSync(nodeDir, 0o700);
         mkdirSync(binDir, { recursive: true });
 
+        const hubNodeId = opts.nodeIdInConfig === undefined ? "node_real_e2e" : opts.nodeIdInConfig;
         writeFileSync(join(homeDir, ".anet", "config.json"), JSON.stringify({ hub: "http://127.0.0.1:1" }), { mode: 0o600 });
         writeFileSync(
           join(nodeDir, "config.json"),
           JSON.stringify({
             id: nodeId,
-            node_id: "node_real_e2e",
+            ...(hubNodeId ? { node_id: hubNodeId } : {}),
             network_id: "net_real_e2e",
             alias: "real-launcher-test",
             runtime: "claude-agent-sdk",
@@ -186,6 +189,7 @@ process.exit(0);
           env: {
             PATH: `${binDir}:${process.env.PATH ?? ""}`,
             HOME: homeDir,
+            ...(opts.extraParentEnv ?? {}),
           },
           encoding: "utf8",
           timeout: 15_000,
@@ -200,12 +204,37 @@ process.exit(0);
       }
     };
 
-    // 1) Empty config.env
-    const rEmpty = runRealLauncherScenario({ seedVaultGrant: true, onFirstRun: "delete_grant" });
+    // 1) Empty config.env (also verifies delegation is bound to node_id and polluted parent handshake vars are scrubbed)
+    const rEmpty = runRealLauncherScenario({
+      seedVaultGrant: true,
+      onFirstRun: "delete_grant",
+      extraParentEnv: {
+        ANET_SCOPED_SECRETS_DELEGATED: "1",
+        ANET_RESPAWN_GENERATION: "node_other:9",
+        ANET_RESPAWN_MISSING_SECRETS: "LEAKED_KEY",
+        ANET_RESPAWN_SCOPED_ERROR: "leaked_err",
+      },
+    });
     expect(rEmpty.status).toBe(0);
     expect(rEmpty.runs.length).toBe(2);
-    expect(rEmpty.runs[0]).toMatchObject({ run: 1, hasK: false, hasFoo: false, delegated: "1", respawnGen: null });
-    expect(rEmpty.runs[1]).toMatchObject({ run: 2, hasK: false, hasFoo: false, delegated: "1", respawnGen: "1", missingSecrets: null });
+    expect(rEmpty.runs[0]).toMatchObject({
+      run: 1,
+      hasK: false,
+      hasFoo: false,
+      delegated: "node_real_e2e",
+      respawnGen: null,
+      missingSecrets: null,
+      scopedErr: null,
+    });
+    expect(rEmpty.runs[1]).toMatchObject({
+      run: 2,
+      hasK: false,
+      hasFoo: false,
+      delegated: "node_real_e2e",
+      respawnGen: "node_real_e2e:1",
+      missingSecrets: null,
+      scopedErr: null,
+    });
 
     // 2) Same-name _envRef: { ZZ_K: { _envRef: "ZZ_K" } } -> survives exit-75 after secret deletion!
     const rSame = runRealLauncherScenario({
@@ -215,8 +244,8 @@ process.exit(0);
     });
     expect(rSame.status).toBe(0);
     expect(rSame.runs.length).toBe(2);
-    expect(rSame.runs[0]).toMatchObject({ run: 1, hasK: false, delegated: "1" });
-    expect(rSame.runs[1]).toMatchObject({ run: 2, hasK: false, delegated: "1", respawnGen: "1", missingSecrets: "ZZ_K" });
+    expect(rSame.runs[0]).toMatchObject({ run: 1, hasK: false, delegated: "node_real_e2e" });
+    expect(rSame.runs[1]).toMatchObject({ run: 2, hasK: false, delegated: "node_real_e2e", respawnGen: "node_real_e2e:1", missingSecrets: "ZZ_K" });
     expect(rSame.stderr).not.toContain("DUMMY_TEST_VAL");
 
     // 3) Cross-name _envRef: { ZZ_FOO: { _envRef: "ZZ_K" } } -> neither ZZ_K nor ZZ_FOO baked in, survives exit-75!
@@ -227,8 +256,8 @@ process.exit(0);
     });
     expect(rCross.status).toBe(0);
     expect(rCross.runs.length).toBe(2);
-    expect(rCross.runs[0]).toMatchObject({ run: 1, hasK: false, hasFoo: false, delegated: "1" });
-    expect(rCross.runs[1]).toMatchObject({ run: 2, hasK: false, hasFoo: false, delegated: "1", respawnGen: "1", missingSecrets: "ZZ_K" });
+    expect(rCross.runs[0]).toMatchObject({ run: 1, hasK: false, hasFoo: false, delegated: "node_real_e2e" });
+    expect(rCross.runs[1]).toMatchObject({ run: 2, hasK: false, hasFoo: false, delegated: "node_real_e2e", respawnGen: "node_real_e2e:1", missingSecrets: "ZZ_K" });
     expect(rCross.stderr).not.toContain("DUMMY_TEST_VAL");
 
     // 4) readScopedNodeEnv throws on exit-75 respawn (e.g. bad 0644 permissions) -> still spawns run 2!
@@ -240,23 +269,43 @@ process.exit(0);
     expect(rBroken.status).toBe(0);
     expect(rBroken.runs.length).toBe(2);
     expect(rBroken.runs[1].hasK).toBe(false);
-    expect(rBroken.runs[1].respawnGen).toBe("1");
+    expect(rBroken.runs[1].respawnGen).toBe("node_real_e2e:1");
     expect(Boolean(rBroken.runs[1].scopedErr)).toBe(true);
     expect(rBroken.runs[1].missingSecrets).toBe("ZZ_K");
 
-    // 5) Negative control: initial manual `anet node start` with missing _envRef STILL fails loud (exit 1 FATAL)
+    // 5) Node initially missing node_id: inherited DELEGATED=1 & RESPAWN=1 are scrubbed;
+    //    delegated token is strictly bound to the node's own minted node_id (never "1")
+    const rNoNodeId = runRealLauncherScenario({
+      seedVaultGrant: false,
+      onFirstRun: "none",
+      nodeIdInConfig: null,
+      extraParentEnv: { ANET_SCOPED_SECRETS_DELEGATED: "1", ANET_RESPAWN_GENERATION: "1" },
+    });
+    expect(rNoNodeId.status).toBe(0);
+    expect(rNoNodeId.runs[0].delegated).not.toBe("1");
+    expect(typeof rNoNodeId.runs[0].delegated === "string" && rNoNodeId.runs[0].delegated.startsWith("n_")).toBe(true);
+    expect(rNoNodeId.runs[0].respawnGen).toBeNull();
+
+    // 6) Negative control: nested first start with missing _envRef STILL FATALs even if parent env has polluted ANET_RESPAWN_*
     const rManualMissing = runRealLauncherScenario({
       configEnv: { ZZ_K: { _envRef: "ZZ_K" } },
       seedVaultGrant: false,
       onFirstRun: "none",
+      extraParentEnv: {
+        ANET_SCOPED_SECRETS_DELEGATED: "1",
+        ANET_RESPAWN_GENERATION: "node_real_e2e:1",
+        ANET_RESPAWN_MISSING_SECRETS: "ZZ_K",
+      },
     });
     expect(rManualMissing.status).toBe(1);
     expect(rManualMissing.runs.length).toBe(0);
     expect(rManualMissing.stderr).toContain("FATAL");
-  }, 30_000);
+  }, 45_000);
 
-  test("launcher sets ANET_SCOPED_SECRETS_DELEGATED=1 and rebuilds env on every exit-75 respawn", () => {
-    expect(cliSrc).toContain('built.ANET_SCOPED_SECRETS_DELEGATED = "1"');
+  test("launcher binds ANET_SCOPED_SECRETS_DELEGATED to node_id, scrubs inherited handshake vars, and rebuilds env on exit-75", () => {
+    expect(cliSrc).toContain("built.ANET_SCOPED_SECRETS_DELEGATED = boundNodeId");
+    expect(cliSrc).toContain("delete built.ANET_SCOPED_SECRETS_DELEGATED;");
+    expect(cliSrc).toContain("delete env.ANET_SCOPED_SECRETS_DELEGATED;");
     expect(cliSrc).toContain("const rebuildAgentChildEnv =");
     expect(cliSrc).toContain("const runChildEnv = spawnAttempt === 0 ? childEnv : rebuildAgentChildEnv();");
     expect(cliSrc).toContain("loadRawNodeDotenv");

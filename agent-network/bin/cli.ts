@@ -7987,6 +7987,12 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // gitignored) so a wizard-create-then-start in a fresh shell works
     // without the user having to manually export the secret first. Priority
     // is process.env (explicit shell) > dotenv file (see resolveProfileEnv).
+    // Strip any inherited launcher-to-child secret handshake vars before capturing baseAgentEnv
+    // so a polluted parent shell / tmux server / nested node NEVER leaks them into this child.
+    delete env.ANET_SCOPED_SECRETS_DELEGATED;
+    delete env.ANET_RESPAWN_GENERATION;
+    delete env.ANET_RESPAWN_MISSING_SECRETS;
+    delete env.ANET_RESPAWN_SCOPED_ERROR;
     const baseAgentEnv: NodeJS.ProcessEnv = { ...env };
     const _dotenvSDK = runtime === "opencode-cli"
       ? loadRawOpencodeNodeDotenv(nodeId)
@@ -8082,7 +8088,16 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // dashboard can show the remote-restart button enabled. Bare-spawn
     // agent-nodes (running outside `anet node start`) inherit the unset
     // env and default to `false` per buildConfigSnapshot.
-    const finalizeChildEnv = (srcEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
+    const readProfileNodeId = (): string => {
+      try {
+        const rawCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8"));
+        if (typeof rawCfg?.node_id === "string" && rawCfg.node_id.trim()) return rawCfg.node_id.trim();
+      } catch {}
+      return typeof (profile as any).node_id === "string" && (profile as any).node_id.trim()
+        ? (profile as any).node_id.trim()
+        : "";
+    };
+    const finalizeChildEnv = (srcEnv: NodeJS.ProcessEnv, boundNodeId: string): NodeJS.ProcessEnv => {
       const built = runtime === "opencode-cli"
         ? {
           ...hardenOpencodeAgentNodeEnv(srcEnv, launcherPath),
@@ -8096,9 +8111,16 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
         (built as NodeJS.ProcessEnv).ANET_BORROWED_V1_LAUNCH_ID = process.env.ANET_BORROWED_V1_LAUNCH_ID;
         built.ANET_CONFIG_UPDATE_CAPABLE = "0";
       }
-      // Signal to agent-node that this CLI delegated scoped/vault secret loading to agent-node
-      // (did not pre-bake vault-grants into childEnv and rebuilds env fresh on exit-75 respawn).
-      built.ANET_SCOPED_SECRETS_DELEGATED = "1";
+      // Scrub any inherited handshake vars before setting this node's bound delegation token.
+      delete built.ANET_SCOPED_SECRETS_DELEGATED;
+      delete built.ANET_RESPAWN_GENERATION;
+      delete built.ANET_RESPAWN_MISSING_SECRETS;
+      delete built.ANET_RESPAWN_SCOPED_ERROR;
+      // Bind delegation strictly to this node's Hub node_id (no node_id -> leave unset, fail-closed)
+      // so polluted tmux/parent env cannot trick an old CLI child into claiming delegation.
+      if (boundNodeId) {
+        built.ANET_SCOPED_SECRETS_DELEGATED = boundNodeId;
+      }
       Object.assign(built, launchedByCliVersionEnv());
       for (const k of ["ANET_BIN_ABS", "ANET_BIN_SHA256", "ANET_DAEMON_ALLOW_ENV_BIN", "ANET_DAEMON_ALLOW_NON_ROOT_BIN", "ANET_DAEMON_PATH_CONF"]) {
         const v = process.env[k];
@@ -8157,15 +8179,16 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
         fresh.COMMHUB_TOKEN = "disabled-for-grok-cli-parent";
         fresh.COMMHUB_AUTH_TOKEN = "disabled-for-grok-cli-parent";
       }
-      const built = finalizeChildEnv(fresh);
-      built.ANET_RESPAWN_GENERATION = String(spawnAttempt);
+      const respawnNodeId = readProfileNodeId();
+      const built = finalizeChildEnv(fresh, respawnNodeId);
+      built.ANET_RESPAWN_GENERATION = respawnNodeId ? `${respawnNodeId}:${spawnAttempt}` : String(spawnAttempt);
       if (missingRefs.length > 0) built.ANET_RESPAWN_MISSING_SECRETS = missingRefs.join(",");
       else delete built.ANET_RESPAWN_MISSING_SECRETS;
       if (scopedReadError) built.ANET_RESPAWN_SCOPED_ERROR = scopedReadError;
       else delete built.ANET_RESPAWN_SCOPED_ERROR;
       return built;
     };
-    const childEnv = finalizeChildEnv(env);
+    const childEnv = finalizeChildEnv(env, readProfileNodeId());
     let spawnAttempt = 0;
     const pidFile = join(nodesDir(), nodeId, ".pid");
 
@@ -9191,12 +9214,18 @@ async function startCommand() {
       env: plan.probeEnv, timeout: 5000, maxBuffer: 131072, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
     });
     if (!sourceHelp.includes("ANET_CAPABILITY_SOURCE_RESUME_V1")) throw Error("source_resume_runtime_capability_required");
-    const env = { ...hardenOpencodeAgentNodeEnv(process.env, process.env.PATH),
+    const env: NodeJS.ProcessEnv = { ...hardenOpencodeAgentNodeEnv(process.env, process.env.PATH),
       ANET_OPENCODE_BIN: opencodeLaunchIdentity.binary, ANET_OPENCODE_VERSION: checked.version,
       ANET_OPENCODE_MODE: "copresence", ANET_CONFIG_UPDATE_CAPABLE: "0",
-      ANET_SCOPED_SECRETS_DELEGATED: "1",
       ...launchedByCliVersionEnv(), // 2026-11-10 —— 这条私有 route 也是 CLI 起 agent-node
       ANET_SOURCE_RESUME_NONCE: nonce, ANET_SOURCE_RESUME_CONFIG: configPath };
+    delete env.ANET_SCOPED_SECRETS_DELEGATED;
+    delete env.ANET_RESPAWN_GENERATION;
+    delete env.ANET_RESPAWN_MISSING_SECRETS;
+    delete env.ANET_RESPAWN_SCOPED_ERROR;
+    if (typeof p.node_id === "string" && p.node_id.trim()) {
+      env.ANET_SCOPED_SECRETS_DELEGATED = p.node_id.trim();
+    }
     const child = spawn(plan.command, [...plan.argsPrefix, "--config", configPath,
       "--alias", p.alias, "--runtime", "opencode-cli", "--session", p.sessionId],
       { cwd: process.cwd(), env, stdio: "inherit", shell: false });

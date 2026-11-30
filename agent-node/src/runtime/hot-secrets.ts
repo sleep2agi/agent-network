@@ -30,6 +30,83 @@ import { readScopedNodeEnv } from '../shared/scoped-secret-env.js';
 const COMPUTED_OUTER_KEYS = new WeakMap<ReadonlySet<string>, ReadonlySet<string>>();
 const COMPUTED_CONFIG_ENV = new WeakMap<ReadonlySet<string>, Record<string, unknown>>();
 
+export interface RawLauncherSecretHandshake {
+  delegatedNodeId: string;
+  respawnGeneration: string;
+  respawnMissingSecrets: string;
+  respawnScopedError: string;
+}
+
+export interface ResolvedLauncherSecretHandshake {
+  launcherSecretsDelegated: boolean;
+  isRespawnedGeneration: boolean;
+  missingRespawnSecretKeys: string[];
+  respawnScopedReadError: string | null;
+}
+
+/**
+ * Read launcher-to-child secret handshake env vars ONCE at agent-node boot and immediately
+ * scrub them from `env` (`process.env`) so nested child processes (daemons, scripts, tmux,
+ * nested `anet node start` using an older CLI) NEVER inherit them.
+ */
+export function captureAndScrubLauncherSecretHandshake(env: NodeJS.ProcessEnv): RawLauncherSecretHandshake {
+  const raw: RawLauncherSecretHandshake = {
+    delegatedNodeId: typeof env.ANET_SCOPED_SECRETS_DELEGATED === 'string' ? env.ANET_SCOPED_SECRETS_DELEGATED.trim() : '',
+    respawnGeneration: typeof env.ANET_RESPAWN_GENERATION === 'string' ? env.ANET_RESPAWN_GENERATION.trim() : '',
+    respawnMissingSecrets: typeof env.ANET_RESPAWN_MISSING_SECRETS === 'string' ? env.ANET_RESPAWN_MISSING_SECRETS : '',
+    respawnScopedError: typeof env.ANET_RESPAWN_SCOPED_ERROR === 'string' ? env.ANET_RESPAWN_SCOPED_ERROR.trim() : '',
+  };
+  delete env.ANET_SCOPED_SECRETS_DELEGATED;
+  delete env.ANET_RESPAWN_GENERATION;
+  delete env.ANET_RESPAWN_MISSING_SECRETS;
+  delete env.ANET_RESPAWN_SCOPED_ERROR;
+  return raw;
+}
+
+/**
+ * Bind launcher handshake strictly to THIS node's Hub `node_id`:
+ * - Missing `node_id` -> never delegated (fail-closed).
+ * - Polluted `ANET_SCOPED_SECRETS_DELEGATED=1` or another node's `node_id` -> never delegated.
+ * - Polluted `ANET_RESPAWN_GENERATION=1` or another node's `<other_id>:1` -> never suppresses first-start FATAL.
+ */
+export function resolveLauncherSecretHandshake(
+  raw: RawLauncherSecretHandshake,
+  nodeId: string | null | undefined,
+): ResolvedLauncherSecretHandshake {
+  const boundId = typeof nodeId === 'string' ? nodeId.trim() : '';
+  const launcherSecretsDelegated = Boolean(boundId && raw.delegatedNodeId === boundId);
+
+  let isRespawnedGeneration = false;
+  if (raw.respawnGeneration) {
+    const colonIdx = raw.respawnGeneration.lastIndexOf(':');
+    if (colonIdx > 0) {
+      const genNodeId = raw.respawnGeneration.slice(0, colonIdx).trim();
+      const genNum = Number(raw.respawnGeneration.slice(colonIdx + 1));
+      isRespawnedGeneration = Boolean(boundId && genNodeId === boundId && Number.isFinite(genNum) && genNum > 0);
+    } else if (!boundId) {
+      const genNum = Number(raw.respawnGeneration);
+      isRespawnedGeneration = Number.isFinite(genNum) && genNum > 0;
+    }
+  }
+
+  const missingRespawnSecretKeys = isRespawnedGeneration
+    ? raw.respawnMissingSecrets
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s))
+    : [];
+  const respawnScopedReadError = isRespawnedGeneration && raw.respawnScopedError
+    ? raw.respawnScopedError
+    : null;
+
+  return {
+    launcherSecretsDelegated,
+    isRespawnedGeneration,
+    missingRespawnSecretKeys,
+    respawnScopedReadError,
+  };
+}
+
 export const SECRET_ACTIVATION_STATES = [
   'next_start',
   'hot_applied',
