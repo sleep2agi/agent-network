@@ -1103,6 +1103,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         secrets_hot_capable: z.boolean().optional(),
         // ANet Hub Phase 2 — node supports persistent secret_grants sync (vault-grants.json).
         secret_grants_capable: z.boolean().optional(),
+        // #5867 / #4001 — preserve secret-topology & missing-key diagnostics through Zod object parsing
+        // (unknown keys are otherwise silently stripped). `.catch(undefined)` prevents a malformed field
+        // from ever rejecting the node's heartbeat; bounds are enforced in trustedConfigSnapshotForNode.
+        launcher_secrets_delegated: z.boolean().optional().catch(undefined),
+        external_secret_server: z.boolean().optional().catch(undefined),
+        missing_secret_keys: z.array(z.string()).optional().catch(undefined),
+        respawn_secret_read_error: z.string().optional().catch(undefined),
         // RFC-026 §9.3 / #338 PR3 — daemon self-declare nested under
         // `daemon_capabilities` (canonical shape per existing hub reads
         // at tools.ts:2010/2075 — PR1/PR2 placed these top-level, hub
@@ -8187,6 +8194,19 @@ export function trustedConfigSnapshotForNode(
 ): unknown | null | undefined {
   if (!snapshot || typeof snapshot !== "object") return snapshot;
   const copy = { ...(snapshot as Record<string, unknown>) };
+  // #5867: Sanitize secret-diagnostics bounds on write (schema stays lean so tools/list wire size stays minimal).
+  if (Array.isArray(copy.missing_secret_keys)) {
+    const cleaned = copy.missing_secret_keys
+      .filter((k): k is string => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k))
+      .slice(0, 64);
+    if (cleaned.length > 0) copy.missing_secret_keys = cleaned;
+    else delete copy.missing_secret_keys;
+  }
+  if (typeof copy.respawn_secret_read_error === "string") {
+    const trimmed = copy.respawn_secret_read_error.trim().slice(0, 120);
+    if (trimmed) copy.respawn_secret_read_error = trimmed;
+    else delete copy.respawn_secret_read_error;
+  }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(
       "SELECT bound_node_id FROM api_tokens WHERE token_id = ?1",

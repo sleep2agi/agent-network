@@ -2248,6 +2248,13 @@ function reportTokenUsage(model: string | undefined, input: number | undefined, 
       ? { cache_read_tokens: Math.round(opts.cacheReadTokens) } : {}),
   }).catch((e: any) => debug(`[token-usage] report failed: ${e?.message || e}`));
 }
+// #5867: Single source of truth for whether this node talks to an external/shared
+// long-lived runtime server (shared OpenCode / borrowed V1 / external Codex app-server)
+// whose process env is outside agent-node's vault-grant lifecycle.
+const isExternalSecretServer = (): boolean =>
+  (RUNTIME === "opencode" && Boolean(fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
+  || (RUNTIME === "codex-app-server" && Boolean((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL));
+
 const reportStatus = async (rawStatus: string, rawTask?: string) => {
   // #667 — idle with nothing running writes the warning, or omits task.
   // Register, not this path, sends "" once to clear a leftover warning.
@@ -2273,9 +2280,11 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     loginDead: claudeLoginDead,
   });
   const activeMissingSecretKeys = [...missingRespawnSecretKeys].filter((k) => !process.env[k]).sort();
+  // #5867: Keep exact missing secret key names OUT of sessions.task (visible to normal members/viewers);
+  // surface a key-name-free status message here and publish exact names only in admin-gated config_snapshot.
   const task = !baseTask && status === "idle" && getInFlightCount() === 0
     ? (activeMissingSecretKeys.length > 0
-      ? `缺少密钥 ${activeMissingSecretKeys.join(", ")}`
+      ? "缺少运行所需密钥（请联系管理员重新授权）"
       : (respawnScopedReadError ? "密钥存储读取失败（节点保持在线等待恢复）" : baseTask))
     : baseTask;
   const activeSessionId = resolveReportedSessionId({
@@ -2393,19 +2402,19 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...turnControlCapabilities(),
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
-      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? {
-        node_secrets_capable: true,
-        secret_grants_capable: true,
-        ...(LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated
-          ? { launcher_secrets_delegated: true }
-          : {}),
-        ...((RUNTIME === "opencode" && (fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
-          || (RUNTIME === "codex-app-server" && ((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL))
-          ? { external_secret_server: true }
-          : {}),
-        ...(activeMissingSecretKeys.length > 0 ? { missing_secret_keys: activeMissingSecretKeys } : {}),
-        ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
-      } : {}),
+      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
+        const externalSecretServer = isExternalSecretServer();
+        return {
+          node_secrets_capable: true,
+          ...(!externalSecretServer ? { secret_grants_capable: true } : {}),
+          ...(LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated
+            ? { launcher_secrets_delegated: true }
+            : {}),
+          ...(externalSecretServer ? { external_secret_server: true } : {}),
+          ...(activeMissingSecretKeys.length > 0 ? { missing_secret_keys: activeMissingSecretKeys } : {}),
+          ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
+        };
+      })() : {}),
       ...(secretsHotCapable() ? { secrets_hot_capable: true } : {}),
       ...(variantReadback && variantSession?.isRunning ? { opencode_variant_config_capable: true } : {}),
       // Agent (Build) hot switch: advertised only when this process actually has
@@ -8890,10 +8899,12 @@ async function connectSSE() {
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
                   onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
                 })).catch(()=>warn('[node-secrets] module unavailable'));
-                import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
-                  callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
-                  onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
-                })).catch(()=>warn('[vault-grants] module unavailable'));
+                if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
+                  import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
+                    callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                    onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
+                  })).catch(()=>warn('[vault-grants] module unavailable'));
+                }
               }
               if (fileConfig.role === "host_supervisor") {
                 import('./runtime/scoped-secrets.js').then(({ reconcileScopedSecrets }) => reconcileScopedSecrets({
@@ -9189,10 +9200,12 @@ async function connectSSE() {
               })).catch(()=>warn('[node-secrets] module unavailable'));
             }
             if (ev.type === 'secret_grants_sync' && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
-              import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
-                callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
-                onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
-              })).catch(()=>warn('[vault-grants] module unavailable'));
+              if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
+                import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
+                  callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                  onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
+                })).catch(()=>warn('[vault-grants] module unavailable'));
+              }
             }
             if (ev.type === 'node_secrets_reload' && hotSecretsController) {
               const reloadAction = ev.action === 'delete' ? 'delete' : 'put';

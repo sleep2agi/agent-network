@@ -254,7 +254,12 @@ describe("bytes per role (#476 ceilings stay meaningful per role)", () => {
   // 2026-11-24 — request_secret（admin 需求：要密钥弹加密卡片，不让人把值贴进聊天）是 node 工具的
   // **新功能**，描述已压到一句、参数只给 key 写说明，实测 node 64,888 B（+~440 B）。user 不变（不列给人）。
   // 抬 node 上限到 65,300（余量 412 B）、all 到 90,300（实测 89,902，余量 398 B）；#476 ratchet 的例外写明原因。
-  const CEILINGS = { node: 65_300, user: 60_500, all: 90_300 } as const;
+  // 2026-11-30 — #5867 fixes report_status config_snapshot silently stripping 4 secret-diagnostics fields
+  // (`launcher_secrets_delegated`, `external_secret_server`, `missing_secret_keys`, `respawn_secret_read_error`).
+  // Node-only schema addition (user unchanged 60,023 B); existing LLM-facing report_status descriptions
+  // stay untouched (claude-code calls report_status directly). Measured delta: +203 B
+  // (node 65,178 -> 65,381 B; all 90,223 -> 90,426 B). Budget only this measured addition (~170 B margin).
+  const CEILINGS = { node: 65_550, user: 60_500, all: 90_600 } as const;
   const MARGIN_FLOOR = 100;
   test("node / user / all", async () => {
     const node = await listTools(T.node_normal);

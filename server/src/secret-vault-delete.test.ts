@@ -555,11 +555,10 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
       secret_grants_capable: true,
       launched_by_cli_version: "0.9.0-preview.314",
     });
-    // 2) 外置长寿服务（external_secret_server: true，如共享 OpenCode / 外置 codex app-server）
+    // 2) 外置长寿服务（历史已授权节点后改为 external_secret_server: true，如共享 OpenCode / 外置 codex app-server）
     const nExtSrv = makeNode(uid("node_ext_srv"), {
       secret_grants_capable: true,
       launcher_secrets_delegated: true,
-      external_secret_server: true,
     });
     // 3) 吊销时上报 shadowed（外层环境变量遮蔽）
     const nShadow = makeNode(uid("node_shadow"), {
@@ -577,6 +576,11 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
       target_env_name: "ENV_XY_2",
       targets: [{ target_type: "node", target_id: nExtSrv }],
     }) as any).grants[0].grant_id;
+    // 授权建立后节点切到外置长寿服务（新授权会直接被 #5867 拒绝，此处验证历史遗留授权仍不误收敛）
+    db.run(
+      "UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2",
+      [JSON.stringify({ node_secrets_capable: true, launcher_secrets_delegated: true, external_secret_server: true }), nExtSrv],
+    );
     const gSh = (createSecretGrants(human(owner), {
       vault_key: "REPRO_XY_KEY",
       target_env_name: "ENV_XY_3",
@@ -651,12 +655,8 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
     vaultUpsert(net, "REPRO_AA_KEY", "val_aa_1");
     // AA: 无 launched_by_cli_version 也无 launcher_secrets_delegated（如早于 2026-11-10 的旧 CLI 或裸起）
     const nAA = makeNode(uid("node_aa"), { secret_grants_capable: true });
-    // AB: config_snapshot 为 NULL
-    const nAB = uid("node_ab");
-    db.run(
-      `INSERT INTO nodes (node_id, node_name, alias, network_id, config_snapshot) VALUES (?1, ?2, ?2, ?3, NULL)`,
-      [nAB, nAB, net],
-    );
+    // AB: 授权后 config_snapshot 缺失（变为 NULL）
+    const nAB = makeNode(uid("node_ab"), { secret_grants_capable: true });
 
     const gAA = (createSecretGrants(human(owner), {
       vault_key: "REPRO_AA_KEY",
@@ -671,6 +671,7 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
 
     ackSecretGrantsForNode(nodeCaller(nAA), { boot_id: "b1", applied: [{ grant_id: gAA, env_name: "ENV_AA", version: 1, activation: "next_start" }] });
     ackSecretGrantsForNode(nodeCaller(nAB), { boot_id: "b1", applied: [{ grant_id: gAB, env_name: "ENV_AB", version: 1, activation: "next_start" }] });
+    db.run("UPDATE nodes SET config_snapshot = NULL WHERE node_id = ?1", [nAB]);
     deleteNetworkSecretWithGrants(human(owner), "REPRO_AA_KEY");
     ackSecretGrantsForNode(nodeCaller(nAA), { boot_id: "b1", deleted: [{ grant_id: gAA, env_name: "ENV_AA", activation: "next_start" }] });
     ackSecretGrantsForNode(nodeCaller(nAB), { boot_id: "b1", deleted: [{ grant_id: gAB, env_name: "ENV_AB", activation: "next_start" }] });
@@ -680,5 +681,238 @@ describe("ANet Hub — 安全删除保险库密钥与 Review P1/P2 回归", () =
     syncSecretGrantsForNode(nodeCaller(nAB), [], { bootId: "b2" });
     expect((listSecretGrants(human(owner), { target_id: nAA, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
     expect((listSecretGrants(human(owner), { target_id: nAB, include_inactive: true }) as any).grants[0].sync_state).toBe("revoked_pending_restart");
+  });
+
+  test("#5867 P1-①②③（能力门禁 + Repro BA + Repro BB）：按 secret_grants_capable 判不支持、切外置后报 unsupported 且可清理、撤销/删除/到期仍通知已变外置子节点", () => {
+    vaultUpsert(net, "HARDEN_5867_KEY", "val_5867_1");
+    const nValid = makeNode(uid("node_valid_5867"), { launcher_secrets_delegated: true });
+    const nExtFlag = makeNode(uid("node_ext_flag"), { external_secret_server: true });
+    const nCodexExt = makeNode(uid("node_codex_ext"), { flags: { codexAppServerUrl: "ws://127.0.0.1:4500" } });
+    const nOcShared = makeNode(uid("node_oc_shared"), { flags: { opencodeSharedServerUrl: "http://127.0.0.1:4096" } });
+    const nOcBorrowed = makeNode(uid("node_oc_borrowed"), { flags: { opencodeBorrowedV1: true } });
+
+    // 生产真实无 agent-node 的 runtime（无 secret_grants_capable）：claude-code / tmwork-opencode-plugin / dsh
+    const mkIncapable = (rt: string) => {
+      const id = uid(`node_${rt.replace(/[^a-z0-9]/g, "_")}`);
+      db.run(
+        "INSERT INTO nodes(node_id,node_name,alias,network_id,runtime,config_snapshot) VALUES(?1,?1,?1,?2,?3,?4)",
+        [id, net, rt, JSON.stringify({})],
+      );
+      return id;
+    };
+    const nClaudeCode = mkIncapable("claude-code");
+    const nTmPlugin = mkIncapable("tmwork-opencode-plugin");
+    const nDsh = mkIncapable("dsh");
+
+    // 1) 每个不支持节点都必须拒绝并携带准确 reason
+    for (const [id, wantReason] of [
+      [nExtFlag, "external_secret_server_unsupported"],
+      [nCodexExt, "external_secret_server_unsupported"],
+      [nOcShared, "external_secret_server_unsupported"],
+      [nOcBorrowed, "external_secret_server_unsupported"],
+      [nClaudeCode, "secret_grants_not_capable"],
+      [nTmPlugin, "secret_grants_not_capable"],
+      [nDsh, "secret_grants_not_capable"],
+    ] as const) {
+      const res = createSecretGrants(human(owner), {
+        vault_key: "HARDEN_5867_KEY",
+        target_env_name: "ENV_5867",
+        targets: [{ target_type: "node", target_id: id }],
+      }) as any;
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe("grant_target_unsupported");
+      expect(res.target_id).toBe(id);
+      expect(res.reason).toBe(wantReason);
+    }
+
+    // 2) 混合有效目标与不支持目标必须原子失败（零部分写入）
+    const mixed = createSecretGrants(human(owner), {
+      vault_key: "HARDEN_5867_KEY",
+      target_env_name: "ENV_5867",
+      targets: [
+        { target_type: "node", target_id: nValid },
+        { target_type: "node", target_id: nClaudeCode },
+      ],
+    }) as any;
+    expect(mixed.ok).toBe(false);
+    expect(mixed.error).toBe("grant_target_unsupported");
+    expect((listSecretGrants(human(owner), { vault_key: "HARDEN_5867_KEY", include_inactive: true }) as any).grants).toEqual([]);
+
+    // 3) Repro BA：节点先 synced，后切换为外置服务 -> 立即报 unsupported（绝不报 synced），删完回执后 synced_version 归零且仍报 unsupported
+    const nBa = makeNode(uid("node_ba"), { launcher_secrets_delegated: true });
+    const gBa = (createSecretGrants(human(owner), {
+      vault_key: "HARDEN_5867_KEY",
+      target_env_name: "ENV_BA",
+      targets: [{ target_type: "node", target_id: nBa }],
+    }) as any).grants[0].grant_id;
+    syncSecretGrantsForNode(nodeCaller(nBa), [], { bootId: "ba1" });
+    ackSecretGrantsForNode(nodeCaller(nBa), {
+      boot_id: "ba1",
+      applied: [{ grant_id: gBa, env_name: "ENV_BA", version: 1, activation: "hot_applied" }],
+    });
+    expect((listSecretGrants(human(owner), { target_id: nBa }) as any).grants[0].sync_state).toBe("synced");
+
+    // 节点变成外置服务
+    db.run(
+      "UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2",
+      [JSON.stringify({ node_secrets_capable: true, external_secret_server: true }), nBa],
+    );
+    expect((listSecretGrants(human(owner), { target_id: nBa }) as any).grants[0].sync_state).toBe("unsupported");
+
+    const syncBa = syncSecretGrantsForNode(nodeCaller(nBa), [
+      { grant_id: gBa, env_name: "ENV_BA", version: 1 },
+    ], { bootId: "ba2" }) as any;
+    expect(syncBa.upserts).toEqual([]);
+    expect(syncBa.deletes).toEqual([{ grant_id: gBa, env_name: "ENV_BA" }]);
+
+    const ackBa = ackSecretGrantsForNode(nodeCaller(nBa), {
+      boot_id: "ba2",
+      deleted: [{ grant_id: gBa, env_name: "ENV_BA", activation: "next_start" }],
+    }) as any;
+    expect(ackBa.acked).toBe(1);
+    const afterBa = (listSecretGrants(human(owner), { target_id: nBa }) as any).grants[0];
+    expect(afterBa.sync_state).toBe("unsupported");
+    expect(afterBa.synced_version).toBe(0);
+
+    // 4) Repro BB：子节点先收到 Daemon 授权、后变外置 -> 撤销 / 删除 / 到期通知绝不漏掉该子节点
+    const daemonId = makeNode(uid("daemon_5867"), { role: "host_supervisor" });
+    const nChildBb = makeNode(uid("child_bb"), { launcher_secrets_delegated: true });
+    db.run(
+      `INSERT INTO node_daemon_bindings (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp', ?5, 'active', 1, 1),
+              (?6, ?2, ?7, ?4, '/tmp', ?5, 'active', 1, 1),
+              (?8, ?2, ?9, ?4, '/tmp', ?5, 'active', 1, 1)`,
+      [uid("req_bb"), net, nChildBb, daemonId, owner, uid("req_ext"), nCodexExt, uid("req_cc"), nClaudeCode],
+    );
+    // 建授权时只通知具备能力的子节点（不通知外置/无能力节点）
+    const dg = createSecretGrants(human(owner), {
+      vault_key: "HARDEN_5867_KEY",
+      target_env_name: "ENV_BB",
+      targets: [{ target_type: "daemon", target_id: daemonId }],
+    }) as any;
+    expect(dg.ok).toBe(true);
+    expect(dg.notify_aliases).toEqual([nChildBb]);
+    const gDaemonId = dg.grants[0].grant_id;
+
+    // 子节点同步并 ACK
+    expect((syncSecretGrantsForNode(nodeCaller(nChildBb), []) as any).upserts.length).toBe(1);
+    ackSecretGrantsForNode(nodeCaller(nChildBb), {
+      boot_id: "bb1",
+      applied: [{ grant_id: gDaemonId, env_name: "ENV_BB", version: 1, activation: "hot_applied" }],
+    });
+
+    // 子节点变成外置服务 -> 撤销该 Daemon 授权必须仍通知 nChildBb
+    db.run(
+      "UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2",
+      [JSON.stringify({ node_secrets_capable: true, external_secret_server: true }), nChildBb],
+    );
+    const revBb = revokeSecretGrant(human(owner), gDaemonId) as any;
+    expect(revBb.ok).toBe(true);
+    expect(revBb.notify_aliases).toContain(nChildBb);
+
+    // 再验证：到期扫描与删除密钥路径同样包含已变外置的有状态子节点
+    vaultUpsert(net, "HARDEN_BB_DEL", "val_bb_del");
+    const nChildBb2 = makeNode(uid("child_bb2"), { launcher_secrets_delegated: true });
+    const daemonId2 = makeNode(uid("daemon_bb2"), { role: "host_supervisor" });
+    db.run(
+      `INSERT INTO node_daemon_bindings (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp', ?5, 'active', 1, 1)`,
+      [uid("req_bb2"), net, nChildBb2, daemonId2, owner],
+    );
+    const dg2 = createSecretGrants(human(owner), {
+      vault_key: "HARDEN_BB_DEL",
+      target_env_name: "ENV_BB2",
+      targets: [{ target_type: "daemon", target_id: daemonId2 }],
+      ttl_seconds: 60,
+    }) as any;
+    ackSecretGrantsForNode(nodeCaller(nChildBb2), {
+      boot_id: "bb2",
+      applied: [{ grant_id: dg2.grants[0].grant_id, env_name: "ENV_BB2", version: 1, activation: "hot_applied" }],
+    });
+    db.run(
+      "UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2",
+      [JSON.stringify({ node_secrets_capable: true, external_secret_server: true }), nChildBb2],
+    );
+    // 验证 deleteNetworkSecretWithGrants 包含 nChildBb2
+    const delBb2 = deleteNetworkSecretWithGrants(human(owner), "HARDEN_BB_DEL") as any;
+    expect(delBb2.ok).toBe(true);
+    expect(delBb2.notify_aliases).toContain(nChildBb2);
+
+    // 验证 sweepExpiredSecretGrants 包含已变外置的有状态子节点
+    vaultUpsert(net, "HARDEN_BB_EXP", "val_bb_exp");
+    const nChildBb3 = makeNode(uid("child_bb3"), { launcher_secrets_delegated: true });
+    const daemonId3 = makeNode(uid("daemon_bb3"), { role: "host_supervisor" });
+    db.run(
+      `INSERT INTO node_daemon_bindings (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp', ?5, 'active', 1, 1)`,
+      [uid("req_bb3"), net, nChildBb3, daemonId3, owner],
+    );
+    const dg3 = createSecretGrants(human(owner), {
+      vault_key: "HARDEN_BB_EXP",
+      target_env_name: "ENV_BB3",
+      targets: [{ target_type: "daemon", target_id: daemonId3 }],
+      ttl_seconds: 60,
+    }) as any;
+    ackSecretGrantsForNode(nodeCaller(nChildBb3), {
+      boot_id: "bb3",
+      applied: [{ grant_id: dg3.grants[0].grant_id, env_name: "ENV_BB3", version: 1, activation: "hot_applied" }],
+    });
+    db.run(
+      "UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2",
+      [JSON.stringify({ node_secrets_capable: true, external_secret_server: true }), nChildBb3],
+    );
+    const swept = sweepExpiredSecretGrants(net, Date.now() + 120_000);
+    expect(swept.expiredCount).toBeGreaterThanOrEqual(1);
+    expect(swept.notices.map(n => n.alias)).toContain(nChildBb3);
+  });
+
+  test("Repro EA / EB / EC / 损坏 JSON：建授权严守能力门禁，但 sync/ack/显示仅在明确外置标志时按不支持处理", () => {
+    vaultUpsert(net, "REPRO_E_KEY", "val_e_1");
+    const nE = makeNode(uid("node_e"), { launcher_secrets_delegated: true });
+    const gE = (createSecretGrants(human(owner), {
+      vault_key: "REPRO_E_KEY",
+      target_env_name: "ENV_E",
+      targets: [{ target_type: "node", target_id: nE }],
+    }) as any).grants[0].grant_id;
+    syncSecretGrantsForNode(nodeCaller(nE), [], { bootId: "e1" });
+    ackSecretGrantsForNode(nodeCaller(nE), {
+      boot_id: "e1",
+      applied: [{ grant_id: gE, env_name: "ENV_E", version: 1, activation: "hot_applied" }],
+    });
+
+    // EA (NULL) / EB (snapshot omitting secret_grants_capable) / 损坏 JSON 均不得返回 deletes，也不得改判 unsupported
+    for (const snapVal of [null, JSON.stringify({ model: "gpt-5" }), "{broken-json"]) {
+      db.run("UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2", [snapVal, nE]);
+      const syncRes = syncSecretGrantsForNode(nodeCaller(nE), [
+        { grant_id: gE, env_name: "ENV_E", version: 1 },
+      ], { bootId: "e1" }) as any;
+      expect(syncRes.ok).toBe(true);
+      expect(syncRes.deletes).toEqual([]);
+      expect((listSecretGrants(human(owner), { target_id: nE }) as any).grants[0].sync_state).toBe("synced");
+    }
+
+    // EC：Daemon 子节点无 config_snapshot（心跳尚未到），首次 sync 必须收到 Daemon 授权 upserts 并能 ACK 成功
+    const dEc = makeNode(uid("daemon_ec"), { role: "host_supervisor" });
+    const cEc = uid("child_ec");
+    db.run("INSERT INTO nodes(node_id,node_name,alias,network_id,config_snapshot) VALUES(?1,?1,?1,?2,NULL)", [cEc, net]);
+    db.run(
+      `INSERT INTO node_daemon_bindings (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp', ?5, 'active', 1, 1)`,
+      [uid("req_ec"), net, cEc, dEc, owner],
+    );
+    const dgEc = createSecretGrants(human(owner), {
+      vault_key: "REPRO_E_KEY",
+      target_env_name: "ENV_EC",
+      targets: [{ target_type: "daemon", target_id: dEc }],
+    }) as any;
+    expect(dgEc.ok).toBe(true);
+    const syncEc = syncSecretGrantsForNode(nodeCaller(cEc), [], { bootId: "ec1" }) as any;
+    expect(syncEc.upserts.length).toBe(1);
+    const ackEc = ackSecretGrantsForNode(nodeCaller(cEc), {
+      boot_id: "ec1",
+      applied: [{ grant_id: dgEc.grants[0].grant_id, env_name: "ENV_EC", version: 1, activation: "hot_applied" }],
+    }) as any;
+    expect(ackEc.acked).toBe(1);
+    expect((listSecretGrants(human(owner), { target_id: dEc }) as any).grants[0].sync_state).toBe("synced");
   });
 });
