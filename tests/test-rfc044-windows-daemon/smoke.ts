@@ -1,17 +1,33 @@
 // Real Hub + packaged CLI/agent-node + real Claude SDK, only the model HTTP is a stub.
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, readdirSync, existsSync, unlinkSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, readdirSync, existsSync, unlinkSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, win32 } from "node:path";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { executables, isolateForkClient } from "./fork-network";
+import { forkKey, forkModel, forkTurns, releaseBusy } from "./fork-turns";
 
 const exec = promisify(execFile);
 const source = resolve(import.meta.dir, "../..");
-const root = mkdtempSync(join(tmpdir(), "anet-rfc044-private "));
-const home = join(root, "app-home"), cloud = join(root, "cloud-home"), work = join(root, "workspace");
+const forkMode = process.argv.includes("--fork-turns");
+const evidence = forkMode ? process.env.RFC044_FORK_REPORT : undefined;
+if (forkMode) {
+  assert(process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted" && evidence,
+    "Fork fixture requires a disposable hosted runner and an evidence path");
+  writeFileSync(evidence, `Fork CI ${process.platform} commit=${process.env.GITHUB_SHA ?? "unknown"}\n`, { mode: 0o600 });
+}
+function forkLog(line: string) {
+  if (evidence) appendFileSync(evidence, line + "\n");
+  console.log(line);
+}
+const root = mkdtempSync(join(forkMode ? realpathSync.native(process.env.RUNNER_TEMP!) : tmpdir(), "anet-rfc044-private "));
+let home = join(root, forkMode && process.platform === "darwin" ? "app-homé" : "app-home");
+const cloud = join(root, "cloud-home"), work = join(root, "workspace");
 const prefix = join(root, "prefix", "node_modules", "@sleep2agi");
 for (const path of [home, cloud, work, prefix]) mkdirSync(path, { recursive: true });
+if (forkMode) home = realpathSync.native(home);
 process.env.COMMHUB_DB = join(root, "hub.db");
 process.env.COMMHUB_NODE_PERMISSIONS = "enforce";
 process.env.HOME = home;
@@ -43,6 +59,7 @@ writeFileSync(sentinel, "CLOUD-CONFIG-MUST-NOT-BE-READ-OR-WRITTEN");
 let vendorHits = 0;
 const reply = "WINDOWS_SDK_FIRST_REPLY";
 const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+  if (forkMode) return forkModel(req);
   const url = new URL(req.url);
   if (req.method !== "POST" || !url.pathname.startsWith("/v1/messages")) return Response.json({ ok: true });
   const body = await req.json() as any;
@@ -64,13 +81,14 @@ const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
 const { bootServer } = await import("../../server/src/server.js");
 const hub = bootServer({ port: 0, hostname: "127.0.0.1" });
 const base = `http://127.0.0.1:${hub.port}`;
-const env = { ...process.env, HOME: home, USERPROFILE: home,
+const env: NodeJS.ProcessEnv = { ...(forkMode ? { SystemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT, LANG: "C.UTF-8" } : process.env), HOME: home, USERPROFILE: home,
   PATH: process.platform === "win32"
     ? [dirname(node), win32.join(process.env.SystemRoot!, "System32"), win32.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0")].join(";")
     : `${dirname(node)}:/usr/bin:/bin:/usr/sbin:/sbin` };
 if (process.platform === "win32") { env.HOMEDRIVE = home.slice(0, 2); env.HOMEPATH = home.slice(2); }
 for (const key of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_OAUTH|OPENAI_API_KEY)/.test(key)) delete env[key];
 let daemon: ReturnType<typeof spawn> | undefined;
+let launchDaemon = (args: string[]) => ({ file: node, args });
 let token = "", net = "";
 let launchStartedAt = 0;
 const cloudCase = process.env.RFC044_CLOUD_CONFIG_CASE;
@@ -83,7 +101,7 @@ function assertGlobalUnchanged() {
   else assert.deepEqual(readFileSync(globalConfig), originalGlobal, "user global config bytes must not change");
 }
 async function mcp(name: string, args: Record<string, unknown>) {
-  const response = await fetch(`${base}/mcp`, { method: "POST", headers: {
+  const response = await fetch(`${base}/mcp`, { method: "POST", ...(forkMode ? { signal: AbortSignal.timeout(10000) } : {}), headers: {
     Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
   }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { ...args, network_id: net } } }) });
   const text = await response.text();
@@ -109,7 +127,30 @@ function stopTree(pid: number) {
   } catch {}
 }
 try {
-  if (process.platform === "win32") {
+  let codex: string | undefined;
+  if (forkMode) {
+    for (const key of ["TMPDIR", "TEMP", "TMP", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"]) {
+      const dir = join(root, `isolated-${key.toLowerCase()}`);
+      mkdirSync(dir, { mode: 0o700 });
+      env[key] = dir;
+    }
+    const payload = process.env.RFC044_CODEX_NATIVE;
+    if (payload && existsSync(payload)) {
+      codex = join(runtimeDir, process.platform === "win32" ? "codex.exe" : "codex");
+      cpSync(payload, codex);
+      if (process.platform !== "win32") chmodSync(codex, 0o700);
+    }
+    launchDaemon = await isolateForkClient({ root, node, binaries: process.platform === "win32" ? executables(root) : [], env,
+      model: vendor.port!, hub: hub.port, log: forkLog });
+    if (codex) {
+      const version = launchDaemon(["-e", `const r=require('node:child_process').spawnSync(process.argv[1], ['--version'], {encoding:'utf8'}); if(r.status===0) process.stdout.write(r.stdout);`, codex]);
+      let valid = false;
+      try { valid = /^codex-cli 0\.133\.0\s*$/.test((await exec(version.file, version.args, { env, encoding: "utf8", timeout: 8000, windowsHide: true })).stdout); } catch {}
+      if (!valid) codex = undefined;
+    }
+    forkLog(`runtime: Node ${process.version}, Bun ${Bun.version}, Codex ${codex ? "0.133.0" : "NOT_RUN (no valid pinned native executable)"}`);
+  }
+  if (!forkMode && process.platform === "win32") {
     // Exercise the product child-env builder, not the runner's developer PATH.
     // This boundary probe precedes (and is not a substitute for) the SDK reply.
     const { minimalEnv } = await import("../../agent-node/src/runtime/create-node-daemon.js");
@@ -143,12 +184,13 @@ try {
     }
   }
   const response = await fetch(`${base}/api/auth/register`, { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: `rfc044_${Date.now()}`, password: "RFC044Smoke123!" }) });
+    body: JSON.stringify({ username: `rfc044_${Date.now()}`, password: forkMode ? `Fixture!${randomUUID()}` : "RFC044Smoke123!" }) });
   const login = await response.json() as any;
   assert(login.ok, JSON.stringify(login)); token = login.token; net = login.network_id;
   writeFileSync(join(home, ".anet", "config.json"), JSON.stringify({ hub: base, token, network_id: net }), { mode: 0o600 });
   launchStartedAt = Date.now();
-  const init = await exec(node, [cli, "daemon", "init", "local-daemon", "--force"], { cwd: work, env, timeout: 30_000 });
+  const initCommand = launchDaemon([cli, "daemon", "init", "local-daemon", "--force"]);
+  const init = await exec(initCommand.file, initCommand.args, { cwd: work, env, timeout: 30_000 });
   assert.match(init.stdout, /host_supervisor/);
   const daemonConfig = JSON.parse(readFileSync(join(work, ".anet", "nodes", "local-daemon", "config.json"), "utf8"));
   // Exercise the user's actual HOME, not an unrelated cloud-home sentinel.
@@ -161,12 +203,34 @@ try {
     originalGlobal = existsSync(globalConfig) ? readFileSync(globalConfig) : undefined;
   }
   if (process.platform === "win32") assert.deepEqual(daemonConfig.runtimes_supported, ["claude-agent-sdk"]);
-  daemon = spawn(node, [cli, "daemon", "start", "local-daemon"], { cwd: work, env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
-  daemon.stdout?.on("data", data => process.stdout.write(data)); daemon.stderr?.on("data", data => process.stderr.write(data));
+  if (forkMode) {
+    const dir = join(work, ".anet", "nodes", "local-daemon");
+    const defaults = { ANTHROPIC_API_KEY: forkKey, ANTHROPIC_BASE_URL: `http://127.0.0.1:${vendor.port}`,
+      OPENAI_API_KEY: forkKey, OPENAI_BASE_URL: `http://127.0.0.1:${vendor.port}/v1` };
+    daemonConfig.runtimes_supported = codex ? ["claude-agent-sdk", "codex-sdk"] : ["claude-agent-sdk"];
+    daemonConfig.allowed_secret_keys = Object.keys(defaults);
+    if (codex) daemonConfig.daemonExtraPath = [runtimeDir];
+    writeFileSync(join(dir, "config.json"), JSON.stringify(daemonConfig), { mode: 0o600 });
+    writeFileSync(join(dir, "scoped-secrets.json"), JSON.stringify({ schema: 1, revision: 0, network_id: net,
+      daemon_node_id: daemonConfig.node_id, defaults, nodes: {} }), { mode: 0o600 });
+    const pin = join(root, "path.conf");
+    writeFileSync(pin, `ANET_BIN_ABS=${cli}\n`, { mode: 0o600 });
+    env.ANET_DAEMON_PATH_CONF = pin;
+  }
+  const daemonCommand = launchDaemon([cli, "daemon", "start", "local-daemon"]);
+  daemon = spawn(daemonCommand.file, daemonCommand.args, { cwd: work, env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+  if (forkMode) { daemon.stdout?.resume(); daemon.stderr?.resume(); }
+  else { daemon.stdout?.on("data", data => process.stdout.write(data)); daemon.stderr?.on("data", data => process.stderr.write(data)); }
   await wait(async () => {
     const { session } = await mcp("get_session_status", { alias: "local-daemon" });
     return session?.node_id === daemonConfig.node_id && session.status === "idle" ? session : null;
   }, "daemon online");
+  if (forkMode) {
+    const { db } = await import("../../server/src/db.js");
+    await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, systemRoot: env.SystemRoot, log: forkLog,
+      createStatus: id => db.get<{status: string; error: string | null}>("SELECT status, error FROM node_create_requests WHERE request_id = ?1", id),
+      stopStatus: id => db.get<{status: string}>("SELECT status FROM node_stop_requests WHERE request_id = ?1", id)?.status ?? null });
+  } else {
   // Local on-disk secret path only, no secret value passes through Hub.
   const childDir = join(work, ".anet", "nodes", "first-agent");
   mkdirSync(childDir, { recursive: true });
@@ -210,7 +274,14 @@ try {
   console.log(JSON.stringify({ platform: process.platform, stopped: true, stop_ms: stopElapsed }));
   if (process.platform === "win32") assert(stopElapsed <= 15_000, `Windows stop exceeded 15 seconds: ${stopElapsed}ms`);
   assertGlobalUnchanged();
+  }
 } catch (error) {
+  if (forkMode) {
+    // Do not emit subprocess stderr, assertion operands, request bodies or config contents.
+    const frames = error instanceof Error ? error.stack?.split("\n").filter(line => /^\s+at /.test(line)) : [];
+    forkLog(`FAIL: see last stage; ${frames?.slice(0, 5).map(line => line.replace(root, "[scratch]")).join("\n") ?? "no stack"}`);
+    throw Error("native Fork regression failed; see structured Fork evidence");
+  }
   // Native SDK/bootstrap errors must be actionable, including a missing git
   // dependency. Emit only bounded logs, never the credential-bearing config.
   for (const name of ["local-daemon", "first-agent"]) {
@@ -226,6 +297,7 @@ try {
   }
   throw error;
 } finally {
+  if (forkMode) releaseBusy();
   // Only handles/receipts from this disposable workspace, never name-based kills.
   try {
     for (const name of readdirSync(join(work, ".anet", "nodes"))) {

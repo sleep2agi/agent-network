@@ -34,9 +34,13 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -97,6 +101,37 @@ jobs:
       - run: bun tests/test-rfc044-windows-daemon/build.ts
       - name: Real local Hub to daemon to Claude SDK with model HTTP stub
         run: bun tests/test-rfc044-windows-daemon/smoke.ts
+      - name: Prepare pinned Codex CLI for native Fork turns
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/anet-fork-codex"
+          mkdir -p "$prefix"
+          if npm install --prefix "$prefix" --ignore-scripts --save-exact --no-audit --no-fund --fetch-retries=0 @openai/codex@0.133.0; then
+            native=$(find "$prefix/node_modules/@openai" -type f \( -name codex -o -name codex.exe \) -print -quit)
+            if [[ -n "$native" ]]; then
+              printf 'RFC044_CODEX_NATIVE=%s\n' "$(node -e 'console.log(require("path").resolve(process.argv[1]))' "$native")" >> "$GITHUB_ENV"
+            fi
+          else
+            echo 'Codex preflight: NOT_RUN if pinned npm artifact cannot be resolved'
+          fi
+      - name: Real native Fork turns with loopback model only
+        shell: bash
+        timeout-minutes: 12
+        env:
+          RFC044_FORK_REPORT: ${{ runner.temp }}/anet-fork-turns.log
+        run: |
+          printf 'Fork harness startup on %s\n' "$RUNNER_OS" > "$RFC044_FORK_REPORT"
+          rc=0
+          bun tests/test-rfc044-windows-daemon/smoke.ts --fork-turns >/dev/null 2>&1 || rc=$?
+          cat "$RFC044_FORK_REPORT"
+          exit "$rc"
+      - name: Upload redacted native Fork evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-fork-turns-${{ matrix.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/anet-fork-turns.log
+          if-no-files-found: ignore
   linux-smoke:
     name: Linux daemon SDK regression (Docker)
     needs: paths

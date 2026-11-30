@@ -1,0 +1,245 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
+import { randomUUID } from "node:crypto";
+
+export const forkKey = `sk-ci-${randomUUID()}`;
+const seen = new Map<string, { marker: boolean; at: number }[]>();
+const turns = new Map<string, { marker: string; busy: boolean }>();
+let codexHits = 0;
+let release: (() => void) | undefined;
+export function releaseBusy() { release?.(); }
+
+export async function forkModel(req: Request): Promise<Response> {
+  const path = new URL(req.url).pathname;
+  if (path === "/fixture-health") return new Response("OK");
+  const keys = [req.headers.get("x-api-key"), req.headers.get("authorization")?.replace(/^Bearer /i, "")].filter(Boolean);
+  if (!keys.length || keys.some(key => key !== forkKey)) return new Response(null, { status: 401 });
+  if (path === "/v1/responses") codexHits++;
+  if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 10 });
+  if (req.method !== "POST") return Response.json({ object: "list", data: [] });
+  if (path !== "/v1/messages" && path !== "/v1/responses") return new Response(null, { status: 404 });
+  const body = await req.json() as { model: string; stream?: boolean };
+  const text = JSON.stringify(body);
+  const turn = [...turns.keys()].reverse().find(id => text.includes(id));
+  if (turn) {
+    const item = turns.get(turn)!;
+    seen.set(turn, [...(seen.get(turn) ?? []), { marker: text.includes(item.marker), at: Date.now() }]);
+  }
+  const reply = `FIXTURE_REPLY_${turn ?? "aux"}`;
+  const id = `fixture_${randomUUID()}`;
+  const message = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null,
+    stop_sequence: null, usage: { input_tokens: 10, output_tokens: 4 } };
+  const part = { type: "output_text", text: reply, annotations: [] };
+  const output = { id: `msg_${id}`, type: "message", role: "assistant", status: "completed", content: [part] };
+  const response = { id: `resp_${id}`, object: "response", status: "completed", model: body.model, output: [output],
+    usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 } };
+  if (!body.stream) return Response.json(path === "/v1/messages"
+    ? { ...message, stop_reason: "end_turn", content: [{ type: "text", text: reply }] } : response);
+  return new Response(new ReadableStream({ async start(controller) {
+    const send = (type: string, value: object) => controller.enqueue(new TextEncoder().encode(
+      `event: ${type}\ndata: ${JSON.stringify({ ...value, type })}\n\n`));
+    if (path === "/v1/messages") {
+      send("message_start", { message });
+      send("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+      if (turn && turns.get(turn)?.busy) {
+        send("content_block_delta", { index: 0, delta: { type: "text_delta", text: "streaming " } });
+        const released = await new Promise<boolean>(resolve => {
+          const deadline = setTimeout(() => { release = undefined; resolve(false); }, 90000);
+          release = () => { clearTimeout(deadline); release = undefined; resolve(true); };
+        });
+        if (!released) { controller.close(); return; }
+      }
+      send("content_block_delta", { index: 0, delta: { type: "text_delta", text: reply } });
+      send("content_block_stop", { index: 0 });
+      send("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 4 } });
+      send("message_stop", {});
+    } else {
+      send("response.created", { response: { ...response, status: "in_progress", output: [] } });
+      send("response.output_item.added", { output_index: 0, item: { ...output, status: "in_progress", content: [] } });
+      send("response.content_part.added", { output_index: 0, content_index: 0, item_id: output.id, part: { ...part, text: "" } });
+      send("response.output_text.delta", { output_index: 0, content_index: 0, item_id: output.id, delta: reply });
+      send("response.output_text.done", { output_index: 0, content_index: 0, item_id: output.id, text: reply });
+      send("response.content_part.done", { output_index: 0, content_index: 0, item_id: output.id, part });
+      send("response.output_item.done", { output_index: 0, item: output });
+      send("response.completed", { response });
+    }
+    controller.close();
+  } }), { headers: { "Content-Type": "text/event-stream" } });
+}
+
+type Mcp = (name: string, args: Record<string, unknown>) => Promise<any>;
+type Wait = <T>(read: () => Promise<T | null | false>, label: string, ms?: number) => Promise<T>;
+const manifests = ["session", "resume", "sessionId", "codexThreadId"];
+const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+const nodeDir = (cwd: string, name: string) => join(cwd, ".anet", "nodes", name);
+const cfg = (cwd: string, name: string) => join(nodeDir(cwd, name), "config.json");
+function session(cwd: string, alias: string, codex: boolean) {
+  const config = read(cfg(cwd, alias));
+  const key = (codex ? ["codexThreadId", "session"] : manifests.slice(0, 3)).find(k =>
+    typeof config[k] === "string" && /^[a-f0-9-]{36}$/i.test(config[k]));
+  return key ? { key, id: config[key] as string } : null;
+}
+function archive(home: string, cwd: string, alias: string, codex: boolean, id: string) {
+  const root = codex ? join(nodeDir(cwd, alias), "codex-home", "sessions") : join(home, ".claude", "projects");
+  try {
+    const found = readdirSync(root, { recursive: true }).map(String).find(p =>
+      codex ? p.endsWith(`-${id}.jsonl`) : basename(p) === `${id}.jsonl`);
+    return found ? join(root, found) : undefined;
+  }
+  catch { return undefined; }
+}
+
+export async function forkTurns(input: {
+  mcp: Mcp; wait: Wait; daemonId: string; work: string; home: string; codex?: string;
+  systemRoot?: string; log: (event: string) => void;
+  createStatus: (id: string) => { status: string; error: string | null } | null;
+  stopStatus: (id: string) => string | null;
+}) {
+  const { mcp, wait, daemonId, work, home, log } = input;
+  const registry = join(work, ".anet", "child-workdirs.json");
+  const send = async (alias: string, marker: string, source: boolean, busy = false) => {
+    const turn = `TURN_${randomUUID()}`;
+    turns.set(turn, { marker, busy });
+    const result = await mcp("send_task", { alias, task: `${turn}. Reply normally, no tools.${source ? ` Remember ${marker}.` : ""}` });
+    assert(result.ok && (result.task_id ?? result.message_id), "Hub dispatch rejected");
+    return { turn, task: result.task_id ?? result.message_id };
+  };
+  const status = async (task: string) => { const result = await mcp("get_task", { task_id: task }); return result.task ?? result; };
+  const reply = async (sent: { turn: string; task: string }, codex: boolean) => wait(async () => {
+    const row = await status(sent.task);
+    if (["failed", "cancelled", "replied"].includes(row.status)) {
+      if (codex && codexHits === 0 && /not logged in|login required|please (?:log|sign) in|codex login/i.test(String(row.result ?? row.error ?? ""))) {
+        throw new CodexLogin();
+      }
+      assert.equal(row.status, "replied", "Hub task did not reply");
+      assert(String(row.result).includes(`FIXTURE_REPLY_${sent.turn}`), "Hub reply not from the matching loopback model turn");
+      return true;
+    }
+    return null;
+  }, "model turn reply", 45000);
+  const online = async (alias: string) => wait(async () => {
+    const { session } = await mcp("get_session_status", { alias });
+    return session?.node_id && session.status === "idle" ? session : null;
+  }, "node registration", 35000);
+  async function cell(label: string, policy: "new_empty" | "share_source", copy: boolean, codex = false, spelling = false, busy = false) {
+    log(`${label}: START`);
+    const alias = `src-${label}`, childName = `dst-${label}`;
+    let cwd = work;
+    let registered: string | undefined;
+    if (spelling) {
+      cwd = join((process.platform === "darwin" ? home : dirname(work)), "LongFixtureProject");
+      mkdirSync(cwd, { mode: 0o700 });
+      cwd = realpathSync.native(cwd);
+      if (process.platform === "win32") {
+        const name = basename(cwd);
+        const shortName = () => basename(execFileSync(join(input.systemRoot!, "System32", "cmd.exe"),
+          ["/d", "/c", `for %I in (${name}) do @echo %~sI`], { cwd: dirname(cwd), encoding: "utf8", timeout: 5000 }).trim());
+        let short = shortName();
+        if (!/~\d+$/i.test(short)) {
+          try { execFileSync(join(input.systemRoot!, "System32", "fsutil.exe"), ["file", "setshortname", cwd, "LONGFI~1"], { stdio: "ignore", timeout: 5000 }); } catch {}
+          short = shortName();
+        }
+        if (!/~\d+$/i.test(short)) { log(`${label}: NOT_RUN (scratch volume did not expose an 8.3 alias)`); return; }
+        registered = join(dirname(cwd), short);
+      } else {
+        registered = cwd === cwd.normalize("NFD") ? cwd.normalize("NFC") : cwd.normalize("NFD");
+        assert.notEqual(registered, cwd, "NFC/NFD fixture did not differ");
+      }
+      const a = statSync(cwd, { bigint: true }), b = statSync(registered, { bigint: true });
+      assert(a.ino !== 0n && a.ino === b.ino && a.dev === b.dev, "alternate spelling did not resolve to source identity");
+    }
+    const created = await mcp("create_node", { daemon_node_id: daemonId,
+      node_spec: { name: alias, runtime: codex ? "codex-sdk" : "claude-agent-sdk", channels: [],
+        model: codex ? "gpt-5.4" : "claude-sonnet-4-5", ...(spelling ? { workdir: cwd } : {}) } });
+    assert(created.ok && created.request_id, "source create rejected");
+    log(`${label}: source create accepted`);
+    const source = await online(alias);
+    const marker = `CANARY_${randomUUID()}`;
+    const seeded = await send(alias, marker, true);
+    await reply(seeded, codex);
+    assert(seen.get(seeded.turn)?.some(x => x.marker), "source request lacks canary");
+    const original = await wait(async () => session(cwd, alias, codex), "source session config key", 15000);
+    const file = await wait(async () => {
+      const path = archive(home, cwd, alias, codex, original.id);
+      return path && readFileSync(path, "utf8").includes(marker) ? path : null;
+    }, "CLI source archive with canary", 15000);
+    const rel = relative(codex ? nodeDir(cwd, alias) : join(home, ".claude", "projects"), file);
+    // Log only the structure of the real key: replace the temporary home and session identifier.
+    const encode = (path: string) => path.replace(/[^a-zA-Z0-9-_]/g, "-");
+    const bucket = dirname(rel);
+    const spellingKey = codex ? "node-local-rollout" : bucket === encode(cwd) ? "canonical" :
+      registered && bucket === encode(registered) ? "registered" : "other-native";
+    log(`${label}: source config_key=${original.key}; archive_key=${spellingKey}; bucket_sha256=${new Bun.CryptoHasher("sha256").update(bucket).digest("hex")}`);
+    if (registered) {
+      const entries = read(registry);
+      entries[alias] = registered;
+      writeFileSync(registry, JSON.stringify(entries) + "\n", { mode: 0o600 });
+    }
+    const before = statSync(file).size;
+    const busyTask = busy ? await send(alias, marker, false, true) : undefined;
+    if (busyTask) await wait(async () => Boolean(release && seen.has(busyTask.turn) && statSync(file).size > before), "busy source stream and archive growth", 20000);
+    const requested = Date.now();
+    const fork = await mcp("clone_node", { source_node_id: source.node_id, daemon_node_id: daemonId, name: childName,
+      copy_session: copy, copy_secrets: false, copy_skills: false, copy_rules: false, workdir_policy: policy });
+    assert(fork.ok && fork.request_id, "Hub Fork rejected");
+    await wait(async () => {
+      const state = input.createStatus(fork.request_id);
+      if (state && ["failed", "rejected", "runtime_capability_check_failed"].includes(state.status)) {
+        throw Error("daemon Fork failed");
+      }
+      return state?.status === "succeeded" ? true : null;
+    }, "Fork Hub registration", 35000);
+    const child = await online(childName);
+    assert.notEqual(child.node_id, source.node_id, "Fork reused source node ID");
+    const target = policy === "share_source" ? cwd : join(work, "clone-work", childName);
+    const resumed = session(target, childName, codex);
+    if (copy) assert.equal(resumed?.id, original.id, "Fork lost the source session before the first child turn");
+    else assert.notEqual(resumed?.id, original.id, "copy_session=false reused the source session ID");
+    if (busyTask) {
+      const active = await status(busyTask.task);
+      const at = seen.get(busyTask.turn)?.[0]?.at;
+      assert(release && at && at <= requested && !["replied", "failed", "cancelled"].includes(active.status), "source no longer busy at Fork registration");
+    }
+    const sent = await send(childName, marker, false);
+    await reply(sent, codex);
+    const requests = seen.get(sent.turn) ?? [];
+    assert(requests.length && (copy ? requests.some(x => x.marker) : requests.every(x => !x.marker)), "child model input canary expectation failed");
+    if (busyTask) { assert(release, "busy stream expired before child reply"); releaseBusy(); await reply(busyTask, false); }
+    if (process.platform === "win32" && label === "claude-negative") {
+      const refused = await mcp("clone_node", { source_node_id: source.node_id, daemon_node_id: daemonId,
+        name: "dst-secret-refused", copy_session: false, copy_secrets: true, workdir_policy: "share_source" });
+      assert(refused.ok && refused.request_id, "secret-refusal request did not reach daemon");
+      await wait(async () => {
+        const row = input.createStatus(refused.request_id);
+        if (row?.status === "succeeded") throw Error("Windows Fork unexpectedly copied secrets");
+        return row?.status === "failed" && row.error?.startsWith("source_secret_permissions_unverified:") ? true : null;
+      }, "Windows explicit secret copy refusal", 20000);
+      log("claude-windows-explicit-secrets: PASS (daemon rejected copy_secrets=true)");
+    }
+    for (const node_id of [child.node_id, source.node_id]) {
+      const stopped = await mcp("stop_node", { node_id });
+      assert(stopped.ok && stopped.request_id, "Hub stop rejected");
+      await wait(async () => input.stopStatus(stopped.request_id) === "stopped" ? true : null, "stop acknowledgement", 30000);
+    }
+    log(`${label}: PASS (${policy}, copy_session=${copy}, source and distinct child registered, child Hub reply, canary=${copy})`);
+  }
+  log("grok: NOT_RUN (no approved pinned login-free loopback artifact)");
+  await cell("claude-negative", "new_empty", false);
+  await cell("claude-new", "new_empty", true);
+  await cell("claude-share", "share_source", true);
+  await cell("claude-spelling", "share_source", true, false, true);
+  await cell("claude-busy", "new_empty", true, false, false, true);
+  if (!input.codex) { log("codex: NOT_RUN (pinned @openai/codex@0.133.0 native npm binary unavailable)"); return; }
+  try {
+    await cell("codex-negative", "new_empty", false, true);
+    await cell("codex-new", "new_empty", true, true);
+    await cell("codex-share", "share_source", true, true);
+  } catch (error) {
+    if (!(error instanceof CodexLogin)) throw error;
+    log("codex: NOT_RUN (isolated runtime requested login; no matching model request reached stub)");
+  }
+}
+
+class CodexLogin extends Error {}
