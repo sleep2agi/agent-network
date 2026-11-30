@@ -18,16 +18,6 @@ import {
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
 import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
-import {
-  ANET_MANAGED_BOOT_ID_ENV,
-  ANET_MANAGED_NODE_DIR_ENV,
-  ANET_MANAGED_NODE_ID_ENV,
-  clearActiveTurnMarker,
-  countLiveOrphanManagedChildren,
-  markActiveTurnStarted,
-  reclaimOrphanManagedChildren,
-} from "./runtime/managed-child-registry";
-import { getProcessBootId } from "./runtime/vault-grants";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -735,6 +725,17 @@ let preStartRuntimePhase = true;
 let bootOuterEnvKeys: ReadonlySet<string> = new Set();
 let bootShadowedSecretKeys: ReadonlySet<string> = new Set();
 const initialManagedSecretKeys = new Set<string>();
+const {
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+  ANET_MANAGED_NODE_ID_ENV,
+  clearActiveTurnMarker,
+  countLiveOrphanManagedChildren,
+  markActiveTurnStarted,
+  reclaimOrphanManagedChildren,
+} = await import("./runtime/managed-child-registry.js");
+const { getProcessBootId } = await import("./runtime/vault-grants.js");
+
 try {
   loadNodeSecrets(nodeSecretsDir, process.env, {
     explicitConfigKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
