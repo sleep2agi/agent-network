@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   countLiveOrphanManagedChildren,
+  readManagedChildIdentity,
   readManagedChildren,
   reclaimOrphanManagedChildren,
   registerManagedChild,
   unregisterManagedChild,
 } from "./managed-child-registry";
-import { readProcessGroupIdentity } from "./opencode-copresence/process-group";
 
 function isAlive(pid: number): boolean {
   try {
@@ -105,14 +105,20 @@ describe("managed-child-registry & SIGKILL orphan reclamation (P1 ③ / ④b)", 
     const dir = mkdtempSync(join(tmpdir(), "mc-pid-reuse-"));
     dirs.push(dir);
 
-    const selfId = readProcessGroupIdentity(process.pid);
-    expect(selfId).toBeDefined();
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: false,
+      stdio: "ignore",
+    });
+    children.push(bystander);
+    const pid = bystander.pid!;
+    const realId = readManagedChildIdentity(pid);
+    expect(realId).toBeDefined();
     registerManagedChild(dir, {
       kind: "codex-app-server",
-      pid: process.pid,
+      pid,
       detached: false,
       ownerBootId: "boot_old_reuse",
-      identity: { pid: process.pid, pgrp: selfId!.pgrp, startTicks: "999999999999999" },
+      identity: { pid, pgrp: realId!.pgrp, startTicks: "999999999999999" },
     });
 
     const signaled: number[] = [];
@@ -124,6 +130,37 @@ describe("managed-child-registry & SIGKILL orphan reclamation (P1 ③ / ④b)", 
     expect(res.reclaimed).toEqual([]);
     expect(res.stillAlive).toEqual([]);
     expect(readManagedChildren(dir)).toEqual([]);
+  });
+
+  test("container child with pgrp === 1 is registered and signaled by exact PID (never -1)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mc-pgrp1-"));
+    dirs.push(dir);
+
+    const rec = registerManagedChild(dir, {
+      kind: "codex-app-server",
+      pid: 4242,
+      detached: false,
+      ownerBootId: "boot_docker_1",
+      identity: { pid: 4242, pgrp: 1, startTicks: "123456" },
+    });
+    expect(rec).not.toBeNull();
+    expect(rec!.pgrp).toBe(1);
+
+    let alive = true;
+    const signaled: Array<{ target: number; sig: string }> = [];
+    const res = await reclaimOrphanManagedChildren(dir, {
+      currentBootId: "boot_docker_2",
+      graceMs: 50,
+      readIdentity: (p) => (alive && p === 4242 ? { pid: 4242, pgrp: 1, startTicks: "123456" } : undefined),
+      signalTarget: (target, sig) => {
+        signaled.push({ target, sig });
+        if (target === 4242) alive = false;
+      },
+      sleep: async () => {},
+    });
+    expect(signaled).toEqual([{ target: 4242, sig: "SIGTERM" }]);
+    expect(res.reclaimed.map((r) => r.pid)).toEqual([4242]);
+    expect(res.stillAlive).toEqual([]);
   });
 
   test("surviving unkillable orphan stays in registry and surfaces in stillAlive / countLiveOrphanManagedChildren", async () => {

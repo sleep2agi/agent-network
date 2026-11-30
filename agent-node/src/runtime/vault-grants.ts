@@ -644,7 +644,7 @@ const DEFAULT_PRESTART_SYNC_TIMEOUT_MS = 4_000;
  * can surface boot sync status without hanging startup.
  */
 export async function preStartSyncVaultGrants(
-  deps: ReconcileDeps & { timeoutMs?: number },
+  deps: ReconcileDeps & { timeoutMs?: number; onRevokedEnvNames?: (names: string[]) => void },
 ): Promise<VaultGrantsSyncOutcome> {
   const timeoutMs = Math.max(200, Math.min(15_000, Number(deps.timeoutMs) || DEFAULT_PRESTART_SYNC_TIMEOUT_MS));
   let pullSucceeded = false;
@@ -657,6 +657,12 @@ export async function preStartSyncVaultGrants(
           pullFailed = true;
         } else if (res && typeof res === 'object' && (res as any).ok === true) {
           pullSucceeded = true;
+          const revokedNames = Array.isArray((res as any).revoked_env_names)
+            ? (res as any).revoked_env_names.filter((x: unknown): x is string => typeof x === 'string' && x.length > 0)
+            : [];
+          if (revokedNames.length > 0) {
+            deps.onRevokedEnvNames?.(revokedNames);
+          }
         }
       }
       return res;

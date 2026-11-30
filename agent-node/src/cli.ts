@@ -9617,6 +9617,82 @@ if (Object.keys(sourceLanes).length > 0
   }
 }
 
+// P1 ③ / ④b — Reclaim any surviving orphan resident child (`opencode serve` /
+// owned `codex app-server`) from a prior SIGKILLed boot, send initial
+// report_status (for transport & launcher_secrets_delegated topology), and
+// perform a time-bounded pre-start vault-grants sync BEFORE starting ANY
+// resident runtime subprocess (`codex app-server` / receipt recovery /
+// `sideThreads` / `opencode serve`) or draining tasks.
+if (fileConfig.role !== "host_supervisor") {
+  const managedChildDir = nodeSecretsDir || NODE_DIR;
+  if (managedChildDir) {
+    await reclaimOrphanManagedChildren(managedChildDir, { log, warn }).catch((e: any) => {
+      warn(`[managed-children] startup orphan check failed: ${e?.message || e}`);
+    });
+  }
+}
+await Promise.race([
+  reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`)),
+  new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, 2_000);
+    t.unref?.();
+  }),
+]);
+if (
+  nodeSecretsDir
+  && fileConfig.node_id
+  && fileConfig.network_id
+  && fileConfig.role !== "host_supervisor"
+  && (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, "vault-grants.json")))
+) {
+  const prestartTimeoutMs = Number(process.env.ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS);
+  try {
+    const { preStartSyncVaultGrants } = await import("./runtime/vault-grants.js");
+    const outcome = await preStartSyncVaultGrants({
+      callCommHub,
+      nodeDir: nodeSecretsDir,
+      nodeId: NODE_ID,
+      networkId: NETWORK_ID,
+      warn,
+      timeoutMs: Number.isFinite(prestartTimeoutMs) && prestartTimeoutMs > 0 ? prestartTimeoutMs : 4_000,
+      hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+      onSecretChanged: hotSecretsController
+        ? async (info) => {
+            const act = await hotSecretsController.applyBeforeRuntimeStart(info, {
+              liveOrphanChildren: countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+            });
+            if (info.action === "delete" && info.key && !process.env[info.key]) {
+              prestartSecretRevoked = true;
+              const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
+              if (cfgEnv) {
+                for (const val of Object.values(cfgEnv)) {
+                  if (val && typeof val === "object" && (val as { _envRef?: unknown })._envRef === info.key) {
+                    missingRespawnSecretKeys.add(info.key);
+                  }
+                }
+              }
+            }
+            return act;
+          }
+        : undefined,
+    });
+    vaultSyncBootState = outcome === "synced"
+      ? "synced"
+      : outcome === "timeout"
+        ? "timeout_fallback"
+        : outcome === "unreachable"
+          ? "offline_fallback"
+          : null;
+    if (vaultSyncBootState !== null || prestartSecretRevoked) {
+      void reportStatus("idle").catch(() => {});
+    }
+  } catch {
+    vaultSyncBootState = "offline_fallback";
+    warn("[vault-grants] pre-start sync unavailable; booting with existing disk grants");
+    void reportStatus("idle").catch(() => {});
+  }
+}
+
 // Subscribe before the human TUI starts. Lazy-on-first-task attachment can
 // miss the TUI's turn/started notification; relying on thread/read to recover
 // that in-progress turn is not portable across Windows Codex builds.
@@ -9777,6 +9853,7 @@ if (sideThreadsEnabled) {
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`,
         commhubToken: AUTH_TOKEN || undefined,
         codexHome: NODE_CODEX_HOME,
+        nodeDir: nodeSecretsDir || NODE_DIR,
         startGate: ownedSpawnStartGate(),
         log: (message) => log(`[side-thread-owned] ${message}`),
         warn: (message) => warn(`[side-thread-owned] ${message}`),
@@ -9825,80 +9902,6 @@ try {
 } catch (startupError: any) {
   error(`[owner-schedule] startup refused: ${startupError?.message || startupError}`);
   process.exit(1);
-}
-// P1 ③ / ④b — Reclaim any surviving orphan resident child (`opencode serve` /
-// owned `codex app-server`) from a prior SIGKILLed boot, send initial
-// report_status (for transport & launcher_secrets_delegated topology), and
-// perform a time-bounded pre-start vault-grants sync BEFORE starting any
-// resident runtime subprocess or draining tasks.
-if (fileConfig.role !== "host_supervisor") {
-  const managedChildDir = nodeSecretsDir || NODE_DIR;
-  if (managedChildDir) {
-    await reclaimOrphanManagedChildren(managedChildDir, { log, warn }).catch((e: any) => {
-      warn(`[managed-children] startup orphan check failed: ${e?.message || e}`);
-    });
-  }
-}
-await Promise.race([
-  reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`)),
-  new Promise<void>((resolve) => {
-    const t = setTimeout(resolve, 2_000);
-    t.unref?.();
-  }),
-]);
-if (
-  nodeSecretsDir
-  && fileConfig.node_id
-  && fileConfig.network_id
-  && fileConfig.role !== "host_supervisor"
-  && (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, "vault-grants.json")))
-) {
-  const prestartTimeoutMs = Number(process.env.ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS);
-  try {
-    const { preStartSyncVaultGrants } = await import("./runtime/vault-grants.js");
-    const outcome = await preStartSyncVaultGrants({
-      callCommHub,
-      nodeDir: nodeSecretsDir,
-      nodeId: NODE_ID,
-      networkId: NETWORK_ID,
-      warn,
-      timeoutMs: Number.isFinite(prestartTimeoutMs) && prestartTimeoutMs > 0 ? prestartTimeoutMs : 4_000,
-      hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
-      onSecretChanged: hotSecretsController
-        ? async (info) => {
-            const act = await hotSecretsController.applyBeforeRuntimeStart(info, {
-              liveOrphanChildren: countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
-            });
-            if (info.action === "delete" && info.key && !process.env[info.key]) {
-              prestartSecretRevoked = true;
-              const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
-              if (cfgEnv) {
-                for (const val of Object.values(cfgEnv)) {
-                  if (val && typeof val === "object" && (val as { _envRef?: unknown })._envRef === info.key) {
-                    missingRespawnSecretKeys.add(info.key);
-                  }
-                }
-              }
-            }
-            return act;
-          }
-        : undefined,
-    });
-    vaultSyncBootState = outcome === "synced"
-      ? "synced"
-      : outcome === "timeout"
-        ? "timeout_fallback"
-        : outcome === "unreachable"
-          ? "offline_fallback"
-          : null;
-    if (vaultSyncBootState !== null || prestartSecretRevoked) {
-      void reportStatus("idle").catch(() => {});
-    }
-  } catch {
-    vaultSyncBootState = "offline_fallback";
-    warn("[vault-grants] pre-start sync unavailable; booting with existing disk grants");
-    void reportStatus("idle").catch(() => {});
-  }
 }
 scheduleWorkInboxDrain();
 scheduleInformationalInboxDrain();
