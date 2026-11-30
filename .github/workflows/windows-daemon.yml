@@ -47,6 +47,11 @@ jobs:
         working-directory: agent-network
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: agent-node
+      - name: Run Fork regression suite on native Windows and macOS
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then export TMPDIR=/private/tmp; fi
+          bun test agent-node/src/runtime/clone-node.test.ts
       - name: Fork C2 on a case-insensitive native macOS filesystem
         if: matrix.os == 'macos-latest'
         shell: bash

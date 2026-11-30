@@ -6,6 +6,7 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -371,10 +372,16 @@ function assertPrivateBindingFile(
   }
 }
 
-function atomicWriteBinding(path: string, body: string): void {
+export interface NewRuntimeBindingTransaction {
+  prepareDirectory(path: string): void;
+  recordFile(path: string, identity: import("node:fs").BigIntStats): void;
+}
+
+function atomicWriteBinding(path: string, body: string, transaction?: NewRuntimeBindingTransaction): void {
   const parent = dirname(path);
   assertOwnerControlledDirectory(parent, "runtime bindings directory", 0o700);
   const before = assertPrivateBindingFile(path, "binding file");
+  if (transaction && before) throw new Error("OpenCode Fork refuses an existing runtime binding");
   const temp = join(parent, `.${basename(path)}.${randomBytes(12).toString("hex")}.tmp`);
   let fd: number | undefined;
   try {
@@ -401,7 +408,12 @@ function atomicWriteBinding(path: string, body: string): void {
       || (before && current && !sameIdentity(before, current))) {
       throw new Error("OpenCode runtime binding target changed before atomic rename");
     }
-    renameOverExistingSync(temp, path);
+    if (transaction) {
+      const identity = lstatSync(temp, { bigint: true });
+      linkSync(temp, path);
+      transaction.recordFile(path, identity);
+      unlinkSync(temp);
+    } else renameOverExistingSync(temp, path);
     assertPrivateBindingFile(path, "binding file");
 
     const parentFd = openSync(
@@ -422,15 +434,20 @@ function atomicWriteBinding(path: string, body: string): void {
 export function writeOpencodeRuntimeBinding(
   nodeWorkDir: string,
   homeDirectory = homedir(),
+  transaction?: NewRuntimeBindingTransaction,
 ): string {
   const binding = expectedBinding(nodeWorkDir);
   const probe = unvalidatedBindingProbe(binding, homeDirectory);
   // Refuse before bindingRoot() can mkdir any project-overlapping state.
   assertBindingRootDisjoint(probe.canonicalPlannedRoot, binding.projectRoot);
+  if (transaction) {
+    assertOwnerControlledDirectory(realpathSync(resolve(homeDirectory)), "HOME");
+    transaction.prepareDirectory(probe.canonicalPlannedRoot);
+  }
   const root = bindingRoot(homeDirectory, true);
   assertBindingRootDisjoint(realpathSync(root), binding.projectRoot);
   const path = join(root, `${bindingKey(binding)}.json`);
-  atomicWriteBinding(path, `${JSON.stringify(binding, null, 2)}\n`);
+  atomicWriteBinding(path, `${JSON.stringify(binding, null, 2)}\n`, transaction);
   return path;
 }
 

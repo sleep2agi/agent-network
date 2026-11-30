@@ -6,6 +6,7 @@ import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -17,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { _resetAnetBinAbsForTest, serializeEnvLocalDaemon } from "./create-node-daemon.js";
 import { recordChildWorkdir } from "./child-workdir.js";
 import {
@@ -41,6 +42,118 @@ import { nodeDirNameFor } from "../shared/node-name.js";
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
 const SESSION = "11111111-2222-4333-8444-555555555555";
+
+test("non-ASCII source basename uses the ASCII node folder and numbered fallbacks", () => {
+  const parent = resolve("fixture-parent");
+  const newName = "中文节点";
+  const folder = nodeDirNameFor(newName);
+  const used = new Set<string>();
+  const pick = () => planCloneWorkdir({ policy: "new_empty", sourceWorkdir: join(parent, "中文项目-2"),
+    daemonWorkdir: resolve("fixture-daemon"), newName, taken: path => used.has(path) }).workdir;
+  for (const name of [folder, `${folder}-2`, `${folder}-3`]) {
+    const expected = join(parent, name);
+    expect(pick()).toBe(expected);
+    used.add(expected);
+  }
+});
+
+// Compare the whole fixture tree, including shared stores and empty directories.
+// Shared JSON is allowed an atomic rewrite, so inode and mtime are not part of
+// this snapshot. Modes, names, kinds and bytes must match exactly.
+function forkSnapshot(root: string): unknown {
+  return readdirSync(root).sort().map(name => {
+    const path = join(root, name);
+    const st = lstatSync(path);
+    return [name, st.mode, st.isDirectory() ? forkSnapshot(path) : readFileSync(path).toString("base64")];
+  });
+}
+
+for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config", "codex_config", "secrets_source",
+  "copy_secrets", "secrets_env", "bin", "workdir_registry", "fork_start", "share_source", "existing_scoped_entry",
+  "opencode_binding", "non_ascii_parent", "after_spawn"]) {
+  test(`Fork transaction: ${fault}`, async () => {
+    const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-transaction-"));
+    const home = join(root, "home"), daemon = join(home, "daemon");
+    const source = fault === "non_ascii_parent" ? join(home, "中文", "source") : join(home, "source");
+    const srcDir = join(source, ".anet", "nodes", "source");
+    const daemonDir = join(daemon, ".anet", "nodes", "daemon");
+    const envKeys = ["HOME", "ANET_DAEMON_PATH_CONF", "ANET_BIN_ABS", "ANET_DAEMON_STRICT_ROOT_BIN"];
+    const env = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+    const put = (path: string, body: string) => {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      writeFileSync(path, body, { mode: 0o600 });
+    };
+    const runtime = fault === "codex_config" ? "codex-app-server" : fault === "opencode_binding" ? "opencode-cli" : "claude-agent-sdk";
+    const canCopySecrets = process.platform !== "win32";
+    try {
+      put(join(srcDir, "config.json"), JSON.stringify({ node_id: "node_source", alias: "source", runtime,
+        session: SESSION, token: SOURCE_TOKEN, network_id: "net_fixture", ...(fault === "codex_config" ? { codexCopresence: true } : {}) }));
+      put(join(srcDir, "node-secrets.json"), JSON.stringify({ schema: 1, node_id: "node_source", network_id: "net_fixture", values: { FIXTURE_KEY: "fixture-value" } }));
+      put(join(srcDir, "secrets.env"), "LEGACY_KEY=fixture\n");
+      put(join(daemonDir, "scoped-secrets.json"), JSON.stringify({ schema: 1, revision: 17, network_id: "net_fixture",
+        daemon_node_id: "node_daemon", nodes: { node_source: { SCOPED_KEY: "fixture-value" }, node_other: { OTHER_KEY: "keep" },
+          ...(fault === "existing_scoped_entry" ? { node_transaction: { KEEP_KEY: "keep" } } : {}) } }) + "\n");
+      put(join(daemon, ".anet", "child-workdirs.json"), JSON.stringify({ source, unrelated: join(home, "keep") }) + "\n");
+      put(claudeTranscriptPath(home, source, SESSION), '{"type":"user"}\n');
+      put(join(source, "AGENTS.md"), "# source\n");
+      put(join(source, ".agents", "skills", "fixture", "SKILL.md"), "fixture\n");
+      const bin = join(root, "pkg", "bin", "anet.cjs");
+      put(bin, "#!/usr/bin/env node\n// anet 的 bin 入口垫片\n// PARSE_FLOOR\n");
+      chmodSync(bin, 0o755);
+      put(join(root, "pkg", "package.json"), JSON.stringify({ name: "@sleep2agi/agent-network", bin: { anet: "bin/anet.cjs" } }));
+      const pin = join(root, "path.conf");
+      if (fault !== "bin") put(pin, `ANET_BIN_ABS=${bin}\n`);
+      process.env.HOME = home;
+      process.env.ANET_DAEMON_PATH_CONF = pin;
+      delete process.env.ANET_BIN_ABS;
+      delete process.env.ANET_DAEMON_STRICT_ROOT_BIN;
+      _resetAnetBinAbsForTest();
+      const before = forkSnapshot(root);
+      const acks: Record<string, unknown>[] = [];
+      let starts = 0;
+      const stage = fault === "share_source" || fault === "existing_scoped_entry" || (fault === "copy_secrets" && !canCopySecrets) ? "secrets_env"
+        : fault === "opencode_binding" ? "write_config" : fault;
+      await handleCloneNodeDoorbell({ request_id: "cr_transaction" }, {
+        workDir: daemon, hubUrl: "https://hub.example", providerScope: { alias: "daemon", daemonId: "node_daemon", networkId: "net_fixture" },
+        log: () => {}, warn: () => {}, serializeEnvLocal: serializeEnvLocalDaemon,
+        callCommHub: async (tool, args) => {
+          if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }
+          return { ok: true, child_token: NEW_TOKEN, node_spec: { name: "cloned" }, env_blob: { EXTRA: "fixture" },
+            clone: { source_node_id: "node_source", source_alias: "source", copy_session: true, copy_secrets: canCopySecrets,
+              workdir_policy: fault === "share_source" ? "share_source" : "new_empty" } };
+        },
+        spawnChild: () => {
+          starts++;
+          if (fault !== "after_spawn") throw Error("injected fork_start");
+          // Simulate failure after the launcher gave us a PID, without starting a process.
+          return { pid: process.pid, unref: () => { throw Error("injected post-spawn"); } } as ReturnType<typeof spawn>;
+        },
+      }, reached => {
+        if (fault !== "bin" && fault !== "fork_start" && reached === stage) throw Error(`injected ${reached}`);
+      });
+      expect(acks).toHaveLength(1);
+      if (fault === "non_ascii_parent") {
+        expect(acks[0]).toMatchObject({ status: "rejected", error: "validate: 请选一个全英文的文件夹" });
+      } else {
+        const prefix = fault === "after_spawn" ? "fork_start" : stage;
+        expect(acks[0]?.status).toBe("failed");
+        expect(String(acks[0]?.error)).toStartWith(`${prefix}:`);
+      }
+      expect(starts).toBe(fault === "after_spawn" || fault === "fork_start" ? 1 : 0);
+      if (fault === "after_spawn") {
+        expect(existsSync(join(home, "source-2", ".anet", "nodes", "cloned", "config.json"))).toBe(true);
+        expect(forkSnapshot(root)).not.toEqual(before);
+      } else expect(forkSnapshot(root)).toEqual(before);
+    } finally {
+      for (const key of envKeys) {
+        if (env[key] === undefined) delete process.env[key];
+        else process.env[key] = env[key];
+      }
+      _resetAnetBinAbsForTest();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+}
 
 test("Grok retries a transient missing file once it reappears", () => {
   const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-grok-retry-"));
@@ -66,6 +179,7 @@ test("Grok retries a transient missing file once it reappears", () => {
   } finally { lookup.mockRestore(); rmSync(home, { recursive: true, force: true }); }
 });
 
+// Windows: no POSIX UID or chown fixture; NTFS ACL coverage is separate.
 test.skipIf(!process.getuid)("Fork rejects transcripts and instructions from a different UID", () => {
   const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-owner-check-"));
   const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
@@ -122,6 +236,7 @@ test.each(["profile-root", "profile-date", "home-rollout"])("Fork rejects a Code
   }
 });
 
+// Windows: chmod(000) does not remove read access under NTFS ACLs.
 test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("Fork reports source permission denied rather than missing config", async () => {
   const workDir = mkdtempSync(join(realpathSync(tmpdir()), "clone-config-permission-"));
   const profile = join(workDir, ".anet", "nodes", "source");
@@ -222,6 +337,7 @@ test.each(["claude-root", "codex-root", "codex-dangling", "grok-root"])("Fork ve
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+// Windows: this exercises Linux O_PATH and POSIX execute-only traversal.
 test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("Fork can read config through a search-only Linux ancestor", () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "clone-search-only-"));
   const ancestor = join(root, "search-only"), daemon = join(ancestor, "daemon");
@@ -258,6 +374,7 @@ test("Fork copies same-owner hard-linked transcripts and instructions, but rejec
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+// Windows: the fixture uses mkfifo and Linux FIFO semantics, not named pipes.
 test.skipIf(process.platform !== "linux")("Grok skips auxiliary FIFO, link and incomplete JSONL, but rejects incomplete main history", () => {
   const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-grok-aux-"));
   try {
@@ -283,30 +400,30 @@ test.skipIf(process.platform !== "linux")("Grok skips auxiliary FIFO, link and i
 
 test("workdir: new empty sibling, unless the source lives in the daemon cwd", () => {
   const beside = planCloneWorkdir({
-    policy: "new_empty", sourceWorkdir: "/srv/proj/src-child", daemonWorkdir: "/srv/daemon", newName: "cloned-child",
+    policy: "new_empty", sourceWorkdir: resolve("/srv/proj/src-child"), daemonWorkdir: resolve("/srv/daemon"), newName: "cloned-child",
   });
-  expect(beside.workdir).toBe("/srv/proj/cloned-child");
+  expect(beside.workdir).toBe(resolve("/srv/proj/cloned-child"));
   expect(beside.workdirReason).toContain("same root");
   const forced = planCloneWorkdir({
-    policy: "new_empty", sourceWorkdir: "/srv/daemon", daemonWorkdir: "/srv/daemon", newName: "cloned-child",
+    policy: "new_empty", sourceWorkdir: resolve("/srv/daemon"), daemonWorkdir: resolve("/srv/daemon"), newName: "cloned-child",
   });
-  expect(forced.workdir).toBe("/srv/daemon/clone-work/cloned-child");
+  expect(forced.workdir).toBe(resolve("/srv/daemon/clone-work/cloned-child"));
   expect(forced.workdirReason).toContain("clone-work");
   const shared = planCloneWorkdir({
-    policy: "share_source", sourceWorkdir: "/srv/proj/src-child", daemonWorkdir: "/srv/daemon", newName: "cloned-child",
+    policy: "share_source", sourceWorkdir: resolve("/srv/proj/src-child"), daemonWorkdir: resolve("/srv/daemon"), newName: "cloned-child",
   });
-  expect(shared.workdir).toBe("/srv/proj/src-child");
+  expect(shared.workdir).toBe(resolve("/srv/proj/src-child"));
 });
 
 test("workdir: with a disk probe the clone takes the next free `<source folder>-N`", () => {
-  const used = new Set(["/srv/ws/client-oe-2", "/srv/ws/client-oe-3"]);
+  const used = new Set([resolve("/srv/ws/client-oe-2"), resolve("/srv/ws/client-oe-3")]);
   const plan = (sourceWorkdir: string) => planCloneWorkdir({
     policy: "new_empty", sourceWorkdir, daemonWorkdir: "/srv/daemon", newName: "客户端欧7号", taken: (p) => used.has(p),
   }).workdir;
-  expect(plan("/srv/ws/client-oe")).toBe("/srv/ws/client-oe-4");
+  expect(plan("/srv/ws/client-oe")).toBe(resolve("/srv/ws/client-oe-4"));
   // A source that is itself `-N` counts from its stem, not `-2-2`.
-  expect(plan("/srv/ws/client-oe-2")).toBe("/srv/ws/client-oe-4");
-  expect(plan("/srv/ws/docs")).toBe("/srv/ws/docs-2");
+  expect(plan("/srv/ws/client-oe-2")).toBe(resolve("/srv/ws/client-oe-4"));
+  expect(plan("/srv/ws/docs")).toBe(resolve("/srv/ws/docs-2"));
 });
 
 test("seedCloneInstructions copies only AGENTS.md / CLAUDE.md, never symlinks or existing files", () => {
@@ -735,7 +852,7 @@ test("doorbell writes the clone with the new token and the copied Claude session
       warn: () => {},
       serializeEnvLocal: serializeEnvLocalDaemon,
       spawnChild: () => {
-        const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore", detached: true });
         sleepPid = child.pid ?? 0;
         return child;
       },
@@ -962,43 +1079,50 @@ test("copyClonedNodeSecrets + doorbell clones agy node with node-secrets.json, d
       warn: (m) => logs.push(`WARN:${m}`),
       serializeEnvLocal: serializeEnvLocalDaemon,
       spawnChild: () => {
-        const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore", detached: true });
         if (child.pid) pids.push(child.pid);
         return child;
       },
       capabilityCheckMs: 20,
     });
 
-    expect(acks[0]?.status).toBe("started");
     const dstDir = join(srcWd, ".anet", "nodes", "agy-copy");
-    const dstCfg = JSON.parse(readFileSync(join(dstDir, "config.json"), "utf8"));
-    expect(dstCfg.runtime).toBe("antigravity-acp");
-    expect(dstCfg.token).toBe(NEW_TOKEN);
-    expect(dstCfg.network_id).toBe("net_agy");
+    if (process.platform === "win32") {
+      expect(acks[0]?.status).toBe("failed");
+      expect(String(acks[0]?.error)).toStartWith("source_secret_permissions_unverified:");
+      expect(existsSync(dstDir)).toBe(false);
+      expect(pids).toHaveLength(0);
+    } else {
+      expect(acks[0]?.status).toBe("started");
+      const dstCfg = JSON.parse(readFileSync(join(dstDir, "config.json"), "utf8"));
+      expect(dstCfg.runtime).toBe("antigravity-acp");
+      expect(dstCfg.token).toBe(NEW_TOKEN);
+      expect(dstCfg.network_id).toBe("net_agy");
 
-    // End-to-end readback using real production readScopedNodeEnv!
-    const loadedEnv = readScopedNodeEnv(dstDir);
-    expect(loadedEnv).toEqual({
-      DAEMON_SHARED_KEY: "shared-val",
-      DASHSCOPE_API_KEY: "sk-dashscope-from-daemon-scope",
-      GITHUB_TOKEN: "ghp_cloned_node_secret",
-    });
-    expect(loadedEnv.COMMHUB_TOKEN).toBeUndefined();
-    expect(loadedEnv.ANET_TOKEN).toBeUndefined();
+      // End-to-end readback using real production readScopedNodeEnv!
+      const loadedEnv = readScopedNodeEnv(dstDir);
+      expect(loadedEnv).toEqual({
+        DAEMON_SHARED_KEY: "shared-val",
+        DASHSCOPE_API_KEY: "sk-dashscope-from-daemon-scope",
+        GITHUB_TOKEN: "ghp_cloned_node_secret",
+      });
+      expect(loadedEnv.COMMHUB_TOKEN).toBeUndefined();
+      expect(loadedEnv.ANET_TOKEN).toBeUndefined();
 
-    // Legacy secrets.env copied cleanly without tokens
-    const legacyOut = readFileSync(join(dstDir, "secrets.env"), "utf8");
-    expect(legacyOut).toContain("LEGACY_KEY");
-    expect(legacyOut).toContain("legacy-val");
-    expect(legacyOut).not.toContain(SOURCE_TOKEN);
-    expect(legacyOut).not.toContain("ntok_leak");
+      // Legacy secrets.env copied cleanly without tokens
+      const legacyOut = readFileSync(join(dstDir, "secrets.env"), "utf8");
+      expect(legacyOut).toContain("LEGACY_KEY");
+      expect(legacyOut).toContain("legacy-val");
+      expect(legacyOut).not.toContain(SOURCE_TOKEN);
+      expect(legacyOut).not.toContain("ntok_leak");
 
-    // Logs must never leak secret values
-    const joinedLogs = logs.join("\n");
-    expect(joinedLogs).toContain("copied secrets: node_secrets=1, daemon_scoped=1, legacy_env=1");
-    expect(joinedLogs).not.toContain("sk-dashscope-from-daemon-scope");
-    expect(joinedLogs).not.toContain("ghp_cloned_node_secret");
-    expect(joinedLogs).not.toContain("legacy-val");
+      // Logs must never leak secret values
+      const joinedLogs = logs.join("\n");
+      expect(joinedLogs).toContain("copied secrets: node_secrets=1, daemon_scoped=1, legacy_env=1");
+      expect(joinedLogs).not.toContain("sk-dashscope-from-daemon-scope");
+      expect(joinedLogs).not.toContain("ghp_cloned_node_secret");
+      expect(joinedLogs).not.toContain("legacy-val");
+    }
 
     // 2. copy_secrets=false: STILL binds secrets-source.json (daemon defaults), does NOT copy source per-node secrets
     await handleCloneNodeDoorbell({ request_id: "cr_agy_no_sec" }, {
@@ -1031,7 +1155,7 @@ test("copyClonedNodeSecrets + doorbell clones agy node with node-secrets.json, d
       warn: () => {},
       serializeEnvLocal: serializeEnvLocalDaemon,
       spawnChild: () => {
-        const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore", detached: true });
         if (child.pid) pids.push(child.pid);
         return child;
       },
