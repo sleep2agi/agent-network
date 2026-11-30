@@ -120,6 +120,8 @@ export interface SkippedOpenCodeV2Provider {
 export interface WireOpenCodeV2NativeProvidersResult {
   wiredProviders: string[];
   skippedProviders: SkippedOpenCodeV2Provider[];
+  /** All credential env var names declared across `providers.*.env` (wired or skipped; never values). */
+  declaredCredentialEnvNames: string[];
 }
 
 function declaredModelIds(raw: Record<string, unknown>): string[] {
@@ -174,7 +176,11 @@ export function wireOpenCodeV2NativeProviders(
   childEnv: NodeJS.ProcessEnv,
   opts: WireOpenCodeV2NativeProvidersOptions,
 ): WireOpenCodeV2NativeProvidersResult {
-  const empty: WireOpenCodeV2NativeProvidersResult = { wiredProviders: [], skippedProviders: [] };
+  const empty: WireOpenCodeV2NativeProvidersResult = {
+    wiredProviders: [],
+    skippedProviders: [],
+    declaredCredentialEnvNames: [],
+  };
   const text = readPrivateConfig(join(opts.workDir, ".config", "opencode", "opencode.json"));
   if (text === undefined) return empty;
   let parsed: unknown;
@@ -190,6 +196,7 @@ export function wireOpenCodeV2NativeProviders(
   const wiredProvidersObj: Record<string, unknown> = {};
   const wiredProviders: string[] = [];
   const skippedProviders: SkippedOpenCodeV2Provider[] = [];
+  const declaredCredentialEnvNameSet = new Set<string>();
 
   for (const [providerId, raw] of Object.entries(parsed.providers)) {
     if (!PROVIDER_ID.test(providerId)) throw new Error("OpenCode V2 provider id is not a native id");
@@ -206,6 +213,7 @@ export function wireOpenCodeV2NativeProviders(
       if (raw.settings.baseURL !== undefined) assertBaseUrl(raw.settings.baseURL);
     }
     const envNames = credentialNames(raw, providerId);
+    for (const name of envNames) declaredCredentialEnvNameSet.add(name);
     const resolvedCredentials: Array<[string, string]> = [];
     const missingEnvKeys: string[] = [];
     for (const name of envNames) {
@@ -248,5 +256,9 @@ export function wireOpenCodeV2NativeProviders(
     inline.providers = { ...current, ...wiredProvidersObj };
   }
   childEnv.OPENCODE_CONFIG_CONTENT = JSON.stringify(inline);
-  return { wiredProviders, skippedProviders };
+  return {
+    wiredProviders,
+    skippedProviders,
+    declaredCredentialEnvNames: [...declaredCredentialEnvNameSet].sort(),
+  };
 }

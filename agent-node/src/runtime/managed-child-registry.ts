@@ -44,9 +44,14 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  unlinkSync,
 } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { atomicWriteJson } from "./config-apply.js";
+import {
+  ATTACH_CLEAN_ENV,
+  countLiveLegacyAttachTuis,
+} from "./opencode-copresence/attach-tui.js";
 import { LAUNCH_HEALTH_FILE, readLiveProcess } from "./opencode-copresence/launcher-health.js";
 import {
   sameLinuxProcessGroupIdentity,
@@ -1161,9 +1166,27 @@ export async function reclaimOrphanManagedChildren(
   return { reclaimed, stillAlive, unresolvedActiveTurns };
 }
 
+export interface CountLiveOrphanManagedChildrenOptions {
+  /** Whether to scan same-uid `/proc` on Linux for untracked concurrent legacy attach TUIs (default: true). */
+  scanProcForLegacyAttach?: boolean;
+  /** Throttle interval (ms) for dynamically re-checking `staleAttachCleanupBlockedDirs` (default: 2000ms). */
+  staleAttachRecheckIntervalMs?: number;
+  /** Optional clock override (test seam). */
+  now?: () => number;
+  /** Optional stale `.tmp-*` mtime threshold override (default: 60000ms). */
+  staleTmpAgeMs?: number;
+  /** Test seams forwarded to stale-attach re-check. */
+  readLiveProc?: (pid: number) => { pid: number; ticks: string } | undefined;
+  readCmdline?: (pid: number) => string | undefined;
+  unlinkFile?: (path: string) => void;
+  ancestorPids?: ReadonlySet<number>;
+  warn?: (msg: string) => void;
+}
+
 /**
  * Live check (zero signaling) of whether any prior-boot orphan child, unresolved
- * mid-turn crash marker, or registry persistence failure exists.
+ * mid-turn crash marker, stale attach launcher block, live legacy attach TUI, or
+ * registry persistence failure exists.
  * Returns >= 1 whenever Hub MUST NOT auto-converge prior revoked grants to `revoked_cleaned`.
  */
 export function countLiveOrphanManagedChildren(
@@ -1171,6 +1194,7 @@ export function countLiveOrphanManagedChildren(
   currentBootId: string = getProcessBootId(),
   readIdentity: (pid: number) => LinuxProcessGroupIdentity | undefined = readManagedChildIdentity,
   currentHostBootId: string | undefined = readHostBootId(),
+  opts: CountLiveOrphanManagedChildrenOptions = {},
 ): number {
   if (!nodeDir) return 0;
   let live = 0;
@@ -1246,5 +1270,517 @@ export function countLiveOrphanManagedChildren(
     }
   }
 
+  const dirKey = normDir(nodeDir);
+  const blockedEntry = staleAttachCleanupBlockedDirs.get(dirKey);
+  if (blockedEntry) {
+    const nowMs = opts.now?.() ?? Date.now();
+    const recheckInterval = opts.staleAttachRecheckIntervalMs ?? DEFAULT_STALE_ATTACH_RECHECK_INTERVAL_MS;
+    if (nowMs - blockedEntry.lastRecheckAt >= recheckInterval) {
+      cleanupStaleAttachScripts(nodeDir, {
+        currentBootId,
+        currentHostBootId,
+        skip: blockedEntry.skip,
+        recheck: true,
+        now: opts.now,
+        staleTmpAgeMs: opts.staleTmpAgeMs,
+        readIdentity,
+        readLiveProc: opts.readLiveProc,
+        readCmdline: opts.readCmdline,
+        unlinkFile: opts.unlinkFile,
+        ancestorPids: opts.ancestorPids,
+        scanProcForLegacyAttach: false,
+        warn: opts.warn,
+      });
+    }
+    if (staleAttachCleanupBlockedDirs.has(dirKey)) {
+      live += 1;
+    }
+  }
+
+  const liveLegacyTuis = countLiveLegacyAttachTuis(nodeDir, {
+    scanProc: opts.scanProcForLegacyAttach,
+    warn: opts.warn,
+  });
+  if (liveLegacyTuis > 0) {
+    live += liveLegacyTuis;
+  }
+
   return live;
+}
+
+const ATTACH_SCRIPT_FILE = "opencode-attach.sh";
+/** Strict match for temp files produced by `writeAttachScript` (`${path}.tmp-${pid}-${16hex}`). */
+const ATTACH_SCRIPT_TMP_STRICT_RE = /^opencode-attach\.sh\.tmp-([1-9]\d*)-([0-9a-f]{16})$/;
+const DEFAULT_ATTACH_TMP_STALE_MS = 60_000;
+const DEFAULT_STALE_ATTACH_RECHECK_INTERVAL_MS = 2_000;
+const staleAttachCleanupBlockedDirs = new Map<string, { lastRecheckAt: number; skip?: boolean }>();
+
+export interface CleanupStaleAttachScriptsOptions {
+  currentBootId?: string;
+  currentHostBootId?: string;
+  /** Skip completely (e.g., borrowed V1 or host_supervisor). */
+  skip?: boolean;
+  /** When true (runtime re-check), never remove an active clean V2 attach script written by this boot. */
+  recheck?: boolean;
+  /** Whether to scan `/proc` for legacy attach TUIs during this call (default: true). */
+  scanProcForLegacyAttach?: boolean;
+  /** Optional clock override (test seam). */
+  now?: () => number;
+  /** Age threshold (ms) after which an unmatched `.tmp-<pid>-<16hex>` writer is treated as stale (default: 60000ms). */
+  staleTmpAgeMs?: number;
+  /** Override ancestor PID exemption set for `.pid` owner checks (test seam). */
+  ancestorPids?: ReadonlySet<number>;
+  readIdentity?: (pid: number) => LinuxProcessGroupIdentity | undefined;
+  readLiveProc?: (pid: number) => { pid: number; ticks: string } | undefined;
+  readCmdline?: (pid: number) => string | undefined;
+  unlinkFile?: (path: string) => void;
+  log?: (msg: string) => void;
+  warn?: (msg: string) => void;
+}
+
+export interface CleanupStaleAttachScriptsResult {
+  removed: string[];
+  skippedLiveOwner: boolean;
+  blocked: boolean;
+  liveLegacyTuis: number;
+}
+
+function readProcessPpidOs(pid: number): number | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  if (process.platform === "linux") return readLinuxProcPpid(pid);
+  if (process.platform === "darwin") {
+    try {
+      const raw = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
+        encoding: "utf8",
+        env: { ...process.env, LC_ALL: "C" },
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 3_000,
+      }).trim();
+      const ppid = Number(raw);
+      return Number.isSafeInteger(ppid) && ppid >= 0 ? ppid : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Walk the ancestor PID chain of `startPid` (up to `maxDepth` hops) so intermediate
+ * launcher wrappers (`anet node start` -> shell/bun/tmux -> `agent-node`, or daemon ->
+ * wrapper -> `agent-node`) written into `<nodeDir>/.pid` are never mistaken for a
+ * competing live prior owner. Never includes PID 1 or init/subreapers, and never
+ * includes sibling processes.
+ */
+export function collectProcessAncestorPids(
+  startPid: number = process.pid,
+  maxDepth: number = 32,
+): Set<number> {
+  const ancestors = new Set<number>();
+  if (!Number.isSafeInteger(startPid) || startPid <= 1) return ancestors;
+  ancestors.add(startPid);
+  let cur = startPid;
+  for (let depth = 0; depth < maxDepth; depth++) {
+    const ppid = readProcessPpidOs(cur);
+    if (ppid === undefined) {
+      if (cur === process.pid && Number.isSafeInteger(process.ppid) && process.ppid > 1 && !isLinuxInitOrSubreaperParent(process.ppid)) {
+        ancestors.add(process.ppid);
+      }
+      break;
+    }
+    if (ppid <= 1 || ancestors.has(ppid)) break;
+    if (isLinuxInitOrSubreaperParent(ppid)) break;
+    ancestors.add(ppid);
+    cur = ppid;
+  }
+  return ancestors;
+}
+
+function defaultReadLiveProcForAttach(pid: number): { pid: number; ticks: string } | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  if (process.platform === "linux") return readLiveProcess(pid);
+  return isPidAliveOs(pid) ? { pid, ticks: "" } : undefined;
+}
+
+function defaultReadCmdlineForOwner(pid: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  if (process.platform === "linux") {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
+    } catch {
+      return undefined;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const raw = execFileSync("ps", ["-o", "command=", "-p", String(pid)], {
+        encoding: "utf8",
+        env: { ...process.env, LC_ALL: "C" },
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 3_000,
+      }).trim();
+      return raw.length > 0 ? raw : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+const ATTACH_LAUNCHER_HEADER = "#!/usr/bin/env bash\nset -eu\n";
+
+function isGeneratedAttachLauncherContent(content: string): boolean {
+  if (!content.startsWith(ATTACH_LAUNCHER_HEADER)) return false;
+  return (
+    content.includes("OPENCODE_SERVER_USERNAME=")
+    || content.includes("ANET_OPENCODE_ATTACH_GEN=")
+    || content.includes("opencode-attach.json")
+  );
+}
+
+/** True for empty/truncated or full generated attach script tmp files (never unrelated user text). */
+function isGeneratedAttachTmpContent(content: string): boolean {
+  if (content.length === 0) return true;
+  if (content.length < ATTACH_LAUNCHER_HEADER.length && ATTACH_LAUNCHER_HEADER.startsWith(content)) {
+    return true;
+  }
+  if (content.startsWith(ATTACH_LAUNCHER_HEADER)) {
+    // Allow partially written header/export lines from a mid-write crash (e.g. ENOSPC / SIGKILL).
+    return (
+      isGeneratedAttachLauncherContent(content)
+      || content.includes("export ")
+      || content.includes("__anet_env=")
+      || content.includes("--anet-attach-scrubbed")
+    );
+  }
+  return false;
+}
+
+/** True when `content` is a clean-env (`exec /usr/bin/env -i`) V2 attach script written by the hardened launcher. */
+function isCleanV2AttachLauncherContent(content: string): boolean {
+  return (
+    isGeneratedAttachLauncherContent(content)
+    && content.includes(`export ${ATTACH_CLEAN_ENV}='1'`)
+    && content.includes("--anet-attach-scrubbed")
+    && content.includes("/usr/bin/env -i")
+  );
+}
+
+function isAgentNodeCommandLine(cmd: string | undefined): boolean {
+  return typeof cmd === "string" && /agent-node|@sleep2agi\/agent-node|\banet\b/i.test(cmd);
+}
+
+function readAttachScriptFileSafe(
+  full: string,
+  expectedStat: { dev: number; ino: number },
+): { status: "ok"; content: string } | { status: "missing" } | { status: "blocked"; reason: string } {
+  try {
+    const fd = openSync(full, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== expectedStat.dev || opened.ino !== expectedStat.ino || opened.size > 256 * 1024) {
+        return { status: "blocked", reason: "changed or oversized attach script" };
+      }
+      return { status: "ok", content: readFileSync(fd, "utf8") };
+    } finally {
+      try { closeSync(fd); } catch {}
+    }
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return { status: "missing" };
+    return { status: "blocked", reason: e?.code || "err" };
+  }
+}
+
+function hasLivePriorNodeOwnerForAttach(
+  nodeDir: string,
+  currentBootId: string,
+  currentHostBootId: string | undefined,
+  readId: (pid: number) => LinuxProcessGroupIdentity | undefined,
+  readLiveProcFn: (pid: number) => { pid: number; ticks: string } | undefined,
+  readCmdlineFn: (pid: number) => string | undefined,
+  ancestorPids: ReadonlySet<number>,
+): { alive: boolean; reason?: string } {
+  const { records, unreadable: registryUnreadable } = readManagedChildrenDetailed(nodeDir);
+  if (registryUnreadable) {
+    return { alive: true, reason: "managed-children registry unreadable" };
+  }
+  for (const rec of records) {
+    if (rec.ownerBootId === currentBootId) continue;
+    if (currentHostBootId && rec.hostBootId && rec.hostBootId !== currentHostBootId) continue;
+    if (rec.ownerPid !== process.pid && isOwnerProcessStillAlive(rec.ownerPid, rec.ownerStartTicks, readId)) {
+      return { alive: true, reason: `managed-children owner pid=${rec.ownerPid} still alive` };
+    }
+  }
+
+  const { turns, unreadable: turnsUnreadable } = readActiveTurnsDetailed(nodeDir);
+  if (turnsUnreadable) {
+    return { alive: true, reason: "active-turn registry unreadable" };
+  }
+  for (const turn of turns) {
+    if (turn.ownerBootId === currentBootId) continue;
+    if (currentHostBootId && turn.hostBootId && turn.hostBootId !== currentHostBootId) continue;
+    if (turn.ownerPid !== process.pid && isOwnerProcessStillAlive(turn.ownerPid, turn.ownerStartTicks, readId)) {
+      return { alive: true, reason: `active-turn owner pid=${turn.ownerPid} still alive` };
+    }
+  }
+
+  // Check opencode-launch-health.json bridge identity (regular file, no symlinks).
+  const healthPath = join(nodeDir, LAUNCH_HEALTH_FILE);
+  try {
+    const st = lstatSync(healthPath);
+    if (!st.isSymbolicLink() && st.isFile() && st.size <= 16_384 && (!process.getuid || st.uid === process.getuid())) {
+      const fd = openSync(healthPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+      try {
+        const parsed = JSON.parse(readFileSync(fd, "utf8"));
+        const bPid = Number(parsed?.bridge?.pid);
+        const bTicks = typeof parsed?.bridge?.ticks === "string" ? parsed.bridge.ticks : undefined;
+        if (Number.isSafeInteger(bPid) && bPid > 1 && bPid !== process.pid && bTicks) {
+          const live = readLiveProcFn(bPid);
+          if (live && live.ticks === bTicks) {
+            return { alive: true, reason: `launch-health bridge pid=${bPid} still alive` };
+          }
+        }
+      } finally {
+        try { closeSync(fd); } catch {}
+      }
+    }
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") {
+      return { alive: true, reason: `launch-health unreadable (${e?.code || "err"})` };
+    }
+  }
+
+  // Check `<nodeDir>/.pid` if another live agent-node/anet process owns it (exempting
+  // our own ancestor wrapper chain so `anet node start`, daemon wrappers, and tmux
+  // bridges never trip false live-owner blocks).
+  const pidPath = join(nodeDir, ".pid");
+  try {
+    const st = lstatSync(pidPath);
+    if (!st.isSymbolicLink() && st.isFile() && st.size <= 64 && (!process.getuid || st.uid === process.getuid())) {
+      const fd = openSync(pidPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+      try {
+        const raw = readFileSync(fd, "utf8").trim();
+        const pid = /^\d+$/.test(raw) ? Number(raw) : 0;
+        if (pid > 1 && !ancestorPids.has(pid)) {
+          const live = readLiveProcFn(pid);
+          if (live) {
+            const cmd = readCmdlineFn(pid) ?? "";
+            if (!cmd || isAgentNodeCommandLine(cmd)) {
+              return { alive: true, reason: `.pid owner pid=${pid} still alive` };
+            }
+          }
+        }
+      } finally {
+        try { closeSync(fd); } catch {}
+      }
+    }
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") {
+      return { alive: true, reason: `.pid unreadable (${e?.code || "err"})` };
+    }
+  }
+
+  return { alive: false };
+}
+
+/**
+ * Startup cleanup (and throttled runtime re-check) for stale `opencode-attach.sh`
+ * and strict `opencode-attach.sh.tmp-<pid>-<16hex>` files BEFORE `preStartSyncVaultGrants`.
+ *
+ * Boundaries:
+ * - Skipped for borrowed V1 / host_supervisor (`opts.skip === true`).
+ * - Runs for ALL other runtimes (so a node switched away from OpenCode still cleans old scripts).
+ * - Only deletes when prior owner is confirmed dead; never touches scripts while prior owner is alive.
+ * - Regular files owned by current UID only; never follows symlinks; never deletes unowned user scripts
+ *   or misspelled `.tmp-*` filenames that do not match `tmp-<pid>-<16hex>`.
+ * - Stale `.tmp-<pid>-<16hex>` whose mtime > 1 min and whose PID is NOT a verified `agent-node`/`anet`
+ *   process is cleaned (prevents PID reuse by unrelated `node` processes from blocking forever).
+ * - Never throws/prevents node startup on failure; instead logs without secret names/values and
+ *   blocks `revoked_cleaned` convergence via `countLiveOrphanManagedChildren` (re-checked dynamically).
+ * - Also snapshots any confirmed-alive legacy (pre-whitelist) attach TUI into
+ *   `opencode-attach.legacy.json` without killing the user's tmux/window.
+ */
+export function cleanupStaleAttachScripts(
+  nodeDir: string,
+  opts: CleanupStaleAttachScriptsOptions = {},
+): CleanupStaleAttachScriptsResult {
+  if (!nodeDir || opts.skip) {
+    return { removed: [], skippedLiveOwner: false, blocked: false, liveLegacyTuis: 0 };
+  }
+  const key = normDir(nodeDir);
+  const nowMs = opts.now?.() ?? Date.now();
+  const staleTmpAgeMs = opts.staleTmpAgeMs ?? DEFAULT_ATTACH_TMP_STALE_MS;
+  const currentBootId = opts.currentBootId ?? getProcessBootId();
+  const currentHostBootId = opts.currentHostBootId ?? readHostBootId();
+  const readId = opts.readIdentity ?? readManagedChildIdentity;
+  const readLiveProcFn = opts.readLiveProc ?? defaultReadLiveProcForAttach;
+  const readCmdlineFn = opts.readCmdline ?? defaultReadCmdlineForOwner;
+  const doUnlink = opts.unlinkFile ?? ((p: string) => unlinkSync(p));
+  const ancestorPids = opts.ancestorPids ?? collectProcessAncestorPids(process.pid);
+
+  const liveLegacyTuis = opts.recheck
+    ? 0
+    : countLiveLegacyAttachTuis(nodeDir, {
+        snapshotToLegacy: true,
+        scanProc: opts.scanProcForLegacyAttach,
+        warn: opts.warn,
+      });
+  if (liveLegacyTuis > 0) {
+    opts.warn?.(`[managed-children] detected ${liveLegacyTuis} live legacy attach TUI process(es); blocking revoked_cleaned convergence until exited or relaunched`);
+  }
+
+  let entries: string[];
+  try {
+    entries = readdirSync(nodeDir);
+  } catch (e: any) {
+    if (e?.code === "ENOENT") {
+      staleAttachCleanupBlockedDirs.delete(key);
+      return { removed: [], skippedLiveOwner: false, blocked: false, liveLegacyTuis };
+    }
+    staleAttachCleanupBlockedDirs.set(key, { lastRecheckAt: nowMs, skip: opts.skip });
+    opts.warn?.(`[managed-children] failed to inspect node directory for stale attach scripts (${e?.code || "err"}); blocking revoked_cleaned convergence`);
+    return { removed: [], skippedLiveOwner: false, blocked: true, liveLegacyTuis };
+  }
+
+  const candidates = entries.filter((name) => name === ATTACH_SCRIPT_FILE || ATTACH_SCRIPT_TMP_STRICT_RE.test(name));
+  if (candidates.length === 0) {
+    staleAttachCleanupBlockedDirs.delete(key);
+    return { removed: [], skippedLiveOwner: false, blocked: false, liveLegacyTuis };
+  }
+
+  const myUid = process.getuid?.();
+
+  // During a runtime re-check, if a new clean V2 session has ALREADY overwritten
+  // `opencode-attach.sh` and no matching `.tmp-<pid>-<16hex>` remains, clear the
+  // stale-attach block immediately without touching the active clean launcher.
+  if (opts.recheck && candidates.length === 1 && candidates[0] === ATTACH_SCRIPT_FILE) {
+    const full = join(nodeDir, ATTACH_SCRIPT_FILE);
+    try {
+      const st = lstatSync(full);
+      if (!st.isSymbolicLink() && st.isFile() && (myUid === undefined || st.uid === myUid)) {
+        const inspected = readAttachScriptFileSafe(full, st);
+        if (inspected.status === "ok" && (isCleanV2AttachLauncherContent(inspected.content) || !isGeneratedAttachLauncherContent(inspected.content))) {
+          staleAttachCleanupBlockedDirs.delete(key);
+          return { removed: [], skippedLiveOwner: false, blocked: false, liveLegacyTuis };
+        }
+      }
+    } catch (e: any) {
+      if (e?.code === "ENOENT") {
+        staleAttachCleanupBlockedDirs.delete(key);
+        return { removed: [], skippedLiveOwner: false, blocked: false, liveLegacyTuis };
+      }
+    }
+  }
+
+  const ownerCheck = hasLivePriorNodeOwnerForAttach(
+    nodeDir,
+    currentBootId,
+    currentHostBootId,
+    readId,
+    readLiveProcFn,
+    readCmdlineFn,
+    ancestorPids,
+  );
+  if (ownerCheck.alive) {
+    staleAttachCleanupBlockedDirs.set(key, { lastRecheckAt: nowMs, skip: opts.skip });
+    opts.warn?.(`[managed-children] skipping stale attach launcher cleanup (${ownerCheck.reason}); blocking revoked_cleaned convergence`);
+    return { removed: [], skippedLiveOwner: true, blocked: true, liveLegacyTuis };
+  }
+
+  const removed: string[] = [];
+  let blocked = false;
+
+  for (const name of candidates) {
+    const full = join(nodeDir, name);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch (e: any) {
+      if (e?.code === "ENOENT") continue;
+      blocked = true;
+      opts.warn?.(`[managed-children] failed to stat stale attach launcher (${e?.code || "err"}); blocking revoked_cleaned convergence`);
+      continue;
+    }
+
+    if (st.isSymbolicLink() || !st.isFile()) {
+      blocked = true;
+      opts.warn?.(`[managed-children] refusing to remove non-regular or symlink attach path (${name}); blocking revoked_cleaned convergence`);
+      continue;
+    }
+    if (myUid !== undefined && st.uid !== myUid) {
+      blocked = true;
+      opts.warn?.(`[managed-children] refusing to remove attach path owned by another uid (${name}); blocking revoked_cleaned convergence`);
+      continue;
+    }
+
+    if (name === ATTACH_SCRIPT_FILE) {
+      const inspected = readAttachScriptFileSafe(full, st);
+      if (inspected.status === "missing") continue;
+      if (inspected.status === "blocked") {
+        blocked = true;
+        opts.warn?.(`[managed-children] failed to inspect attach script (${inspected.reason}); blocking revoked_cleaned convergence`);
+        continue;
+      }
+      if (!isGeneratedAttachLauncherContent(inspected.content)) {
+        // User-authored or unrelated file not managed by agent-node -> do not touch.
+        opts.log?.(`[managed-children] leaving unmanaged ${name} untouched`);
+        continue;
+      }
+      if (opts.recheck && isCleanV2AttachLauncherContent(inspected.content)) {
+        // Active clean V2 script already replaced the legacy one -> leave in place and do not block.
+        continue;
+      }
+    } else {
+      const m = ATTACH_SCRIPT_TMP_STRICT_RE.exec(name);
+      if (!m) continue;
+      const writerPid = Number(m[1]);
+      if (Number.isSafeInteger(writerPid) && writerPid > 1 && writerPid !== process.pid) {
+        const liveWriter = readLiveProcFn(writerPid);
+        if (liveWriter) {
+          const cmd = readCmdlineFn(writerPid);
+          const ageMs = nowMs - st.mtimeMs;
+          const verifiedAgentNode = isAgentNodeCommandLine(cmd);
+          if (verifiedAgentNode || ageMs <= staleTmpAgeMs) {
+            blocked = true;
+            opts.warn?.(`[managed-children] active writer pid=${writerPid} owns ${name}; skipping cleanup and blocking revoked_cleaned convergence`);
+            continue;
+          }
+          // mtime > 1 minute AND writer identity does not match agent-node/anet -> PID reuse; safe to clean.
+        }
+      }
+      const inspectedTmp = readAttachScriptFileSafe(full, st);
+      if (inspectedTmp.status === "missing") continue;
+      if (inspectedTmp.status === "blocked") {
+        blocked = true;
+        opts.warn?.(`[managed-children] failed to inspect attach tmp file (${inspectedTmp.reason}); blocking revoked_cleaned convergence`);
+        continue;
+      }
+      if (!isGeneratedAttachTmpContent(inspectedTmp.content)) {
+        opts.log?.(`[managed-children] leaving unmanaged ${name} untouched`);
+        continue;
+      }
+    }
+
+    try {
+      doUnlink(full);
+      removed.push(name);
+    } catch (e: any) {
+      if (e?.code === "ENOENT") continue;
+      blocked = true;
+      opts.warn?.(`[managed-children] failed to remove stale attach file ${name} (${e?.code || "err"}); blocking revoked_cleaned convergence`);
+    }
+  }
+
+  if (removed.length > 0) {
+    opts.log?.(`[managed-children] removed ${removed.length} stale attach launcher file(s) from previous boot`);
+  }
+  if (blocked) staleAttachCleanupBlockedDirs.set(key, { lastRecheckAt: nowMs, skip: opts.skip });
+  else staleAttachCleanupBlockedDirs.delete(key);
+
+  return { removed, skippedLiveOwner: false, blocked, liveLegacyTuis };
+}
+
+export function resetStaleAttachCleanupBlockedForTest(nodeDir?: string): void {
+  if (nodeDir) staleAttachCleanupBlockedDirs.delete(normDir(nodeDir));
+  else staleAttachCleanupBlockedDirs.clear();
 }

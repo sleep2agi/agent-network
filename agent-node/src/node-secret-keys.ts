@@ -41,7 +41,7 @@ function readRegularFileSafe(path: string): string | null {
   }
 }
 
-export function collectSecretKeys(nodeDir: string | undefined | null): string[] {
+export function collectAllSecretKeyNames(nodeDir: string | undefined | null): string[] {
   if (!nodeDir) return [];
   const keys = new Set<string>();
   const addKey = (key: string) => {
@@ -91,7 +91,11 @@ export function collectSecretKeys(nodeDir: string | undefined | null): string[] 
     // Ignore missing/unverified daemon scoped-secrets store; never break callers.
   }
 
-  return [...keys].sort().slice(0, SECRET_KEYS_MAX);
+  return [...keys].sort();
+}
+
+export function collectSecretKeys(nodeDir: string | undefined | null): string[] {
+  return collectAllSecretKeyNames(nodeDir).slice(0, SECRET_KEYS_MAX);
 }
 
 /**
