@@ -667,7 +667,10 @@ export async function openVettedOpenCodeV2Copresence(
     const windows = process.platform === "win32";
     if (!windows) {
       writeAttachScript(backend, attachScriptPath, opts.binary, opts.env, url, password, sessionId, opts.cwd, opts.workDir,
-        opts.sharedServer?.passwordFile);
+        opts.sharedServer?.passwordFile, {
+          excludedEnvNames: opts.attachExcludedEnvNames,
+          outerEnv: opts.attachOuterEnv,
+        });
       attachScriptWritten = true;
     }
     if (!windows) try {

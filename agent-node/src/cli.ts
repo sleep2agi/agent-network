@@ -88,6 +88,7 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, join, isAbsolute, resolve } from "path";
 import { loadNodeSecrets, runNodeSecretProbeIfRequested } from "./node-secrets.js";
 import {
+  collectAllSecretKeyNames,
   collectSecretKeys,
   createSecretKeysHintTracker,
   formatConfiguredSecretKeysGuidance,
@@ -738,19 +739,61 @@ const {
   ANET_MANAGED_BOOT_ID_ENV,
   ANET_MANAGED_NODE_DIR_ENV,
   ANET_MANAGED_NODE_ID_ENV,
+  cleanupStaleAttachScripts,
   clearActiveTurnMarker,
   countLiveOrphanManagedChildren,
   markActiveTurnStarted,
   reclaimOrphanManagedChildren,
   scrubAnetManagedChildEnv,
 } = await import("./runtime/managed-child-registry.js");
-const { getProcessBootId } = await import("./runtime/vault-grants.js");
+const { getProcessBootId, listLocalVaultGrantState } = await import("./runtime/vault-grants.js");
+const {
+  collectConfigEnvAttachExclusions,
+  hasInMemoryLegacyAttachBlock,
+  legacyAttachRecordPath,
+} = await import("./runtime/opencode-copresence/attach-tui.js");
 
 // Scrub any inherited outer node's ANET_MANAGED_* ownership markers BEFORE capturing
-// bootOuterEnvKeys or spawning any child, and NEVER stamp them onto agent-node's own
-// global process.env (so non-managed long-lived children like tmux / daemon children
-// never inherit them). Pass ownedManagedChildEnv() explicitly ONLY to owned runtime children.
+// startupOuterEnv / bootOuterEnvKeys or spawning any child, and NEVER stamp them onto
+// agent-node's own global process.env (so non-managed long-lived children like tmux /
+// daemon children never inherit them). Pass ownedManagedChildEnv() explicitly ONLY to
+// owned runtime children.
 scrubAnetManagedChildEnv(process.env);
+// Capture startup outer env BEFORE loadNodeSecrets / readScopedNodeEnv / config.env /
+// vault-grants injection so V2 opencode-attach.sh can safely fall back to basic outer UI
+// vars if a secret/provider name collides with the attach allowlist.
+const startupOuterEnv: Readonly<NodeJS.ProcessEnv> = { ...process.env };
+const seenVaultSecretKeys = new Set<string>();
+function collectAttachExcludedEnvNames(): Set<string> {
+  const excluded = collectConfigEnvAttachExclusions(
+    fileConfig.env && typeof fileConfig.env === "object"
+      ? (fileConfig.env as Record<string, unknown>)
+      : null,
+  );
+  const dir = nodeSecretsDir || NODE_DIR;
+  if (dir) {
+    for (const k of collectAllSecretKeyNames(dir)) excluded.add(k);
+    try {
+      for (const g of listLocalVaultGrantState(dir)) {
+        if (g.env_name) excluded.add(g.env_name);
+      }
+    } catch { /* fail-safe: local vault store unreadable */ }
+  }
+  for (const k of initialManagedSecretKeys) excluded.add(k);
+  for (const k of knownRevokedSecretKeys) excluded.add(k);
+  for (const k of missingRespawnSecretKeys) excluded.add(k);
+  for (const k of seenVaultSecretKeys) excluded.add(k);
+  return excluded;
+}
+function shouldScanProcForLegacyAttach(dir: string): boolean {
+  if (!dir) return false;
+  return (
+    knownRevokedSecretKeys.size > 0
+    || prestartSecretRevoked
+    || hasInMemoryLegacyAttachBlock(dir)
+    || existsSync(legacyAttachRecordPath(dir))
+  );
+}
 function ownedManagedChildEnv(): Record<string, string> {
   if (fileConfig.role === "host_supervisor") return {};
   const dir = nodeSecretsDir || NODE_DIR;
@@ -2519,7 +2562,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
           ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
           ...(vaultSyncBootState ? { vault_sync_boot_state: vaultSyncBootState } : {}),
           ...(() => {
-            const liveOrphans = countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR);
+            const targetDir = nodeSecretsDir || NODE_DIR;
+            const liveOrphans = countLiveOrphanManagedChildren(targetDir, undefined, undefined, undefined, {
+              scanProcForLegacyAttach: shouldScanProcForLegacyAttach(targetDir),
+            });
             return liveOrphans > 0 ? { live_orphan_children: liveOrphans } : {};
           })(),
         };
@@ -5303,6 +5349,8 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`, commhubToken: AUTH_TOKEN, commhubAlias: ALIAS,
         managedChildEnv: ownedManagedChildEnv(),
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
+        attachExcludedEnvNames: collectAttachExcludedEnvNames(),
+        attachOuterEnv: LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated ? startupOuterEnv : undefined,
         allowMissingProviderCredentials: false,
         allowedMissingProviderCredentialKeys: await (async () => {
           // When a modern Hub responded with authoritative `revoked_env_names` (including `[]`),
@@ -9104,6 +9152,7 @@ async function connectSSE() {
                     onSecretChanged: hotSecretsController ? async (info) => {
                       const act = await hotSecretsController.applyAfterPersist(info);
                       if (info.key) {
+                        seenVaultSecretKeys.add(info.key);
                         if (info.action === "put") {
                           knownRevokedSecretKeys.delete(info.key);
                           missingRespawnSecretKeys.delete(info.key);
@@ -9423,6 +9472,7 @@ async function connectSSE() {
                   onSecretChanged: hotSecretsController ? async (info) => {
                     const act = await hotSecretsController.applyAfterPersist(info);
                     if (info.key) {
+                      seenVaultSecretKeys.add(info.key);
                       if (info.action === "put") {
                         knownRevokedSecretKeys.delete(info.key);
                         missingRespawnSecretKeys.delete(info.key);
@@ -9745,7 +9795,15 @@ if (fileConfig.role !== "host_supervisor") {
     }).catch((e: any) => {
       warn(`[managed-children] startup orphan check failed: ${e?.message || e}`);
     });
-    log(`[startup] orphan managed child check done (${Date.now() - tOrphan}ms; live_orphans=${countLiveOrphanManagedChildren(managedChildDir)})`);
+    // Clean any stale `opencode-attach.sh` / `opencode-attach.sh.tmp-*` from a prior crashed
+    // boot BEFORE `report_status` and `preStartSyncVaultGrants` (also covers nodes switched away
+    // from OpenCode to another runtime; never touches borrowed V1 or live-owner scripts).
+    cleanupStaleAttachScripts(managedChildDir, {
+      skip: Boolean(opencodeBorrowedCli || (fileConfig as any).opencodeBorrowedV1),
+      log,
+      warn,
+    });
+    log(`[startup] orphan managed child check done (${Date.now() - tOrphan}ms; live_orphans=${countLiveOrphanManagedChildren(managedChildDir, undefined, undefined, undefined, { scanProcForLegacyAttach: shouldScanProcForLegacyAttach(managedChildDir) })})`);
   }
 }
 {
@@ -9777,6 +9835,7 @@ if (
   log(`[startup] waiting for pre-start vault-grants sync (timeout=${effectivePrestartTimeoutMs}ms)...`);
   const recordPrestartSecretState = (info: { action: "put" | "delete"; key?: string }) => {
     if (!info.key) return;
+    seenVaultSecretKeys.add(info.key);
     if (info.action === "put") {
       knownRevokedSecretKeys.delete(info.key);
       missingRespawnSecretKeys.delete(info.key);
