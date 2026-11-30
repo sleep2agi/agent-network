@@ -602,17 +602,27 @@ function sessionSourceExists(path: string, directory: boolean): boolean {
   }
 }
 
-function findCloneRollout(dir: string, suffix: string, depth = 0): string | undefined {
+type CloneRollout = { file: string; parts: string[] };
+
+function findCloneRollout(dir: string, suffix: string, followArchives: boolean, links: { seen: boolean },
+  parts: string[] = [], ancestors: string[] = [dir]): CloneRollout | undefined {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
-    if (depth === 3) {
-      if (entry.name.startsWith("rollout-") && entry.name.endsWith(suffix)) return path;
-    } else if (entry.isDirectory()) {
-      // Do not turn an unreadable or linked traversal into a missing session.
-      if (!sessionSourceExists(path, true)) throw new SessionCopyError("source_changed");
-      const hit = findCloneRollout(path, suffix, depth + 1);
-      if (hit) return hit;
+    if (parts.length === 3) {
+      if (entry.name.startsWith("rollout-") && entry.name.endsWith(suffix)) return { file: path, parts: [...parts, entry.name] };
+      continue;
     }
+    let next = path;
+    if (entry.isSymbolicLink()) {
+      links.seen = true;
+      if (!followArchives) continue;
+      try { next = realpathSync.native(path); } catch { continue; }
+      if (!lstatSync(next, { throwIfNoEntry: false })?.isDirectory()) continue;
+    } else if (!entry.isDirectory()) continue;
+    if (ancestors.some(ancestor => sameClonePath(ancestor, next))) continue;
+    if (!sessionSourceExists(next, true)) throw new SessionCopyError("source_changed");
+    const hit = findCloneRollout(next, suffix, followArchives, links, [...parts, entry.name], [...ancestors, next]);
+    if (hit) return hit;
   }
 }
 
@@ -663,12 +673,17 @@ function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<str
       const sessionsRoot = i === 0 ? path : vendorSessionRoot(path);
       if (!sessionsRoot) continue;
       if (!sessionSourceExists(sessionsRoot, true)) continue;
-      const file = findCloneRollout(sessionsRoot, `-${input.sessionId}.jsonl`);
-      if (!file) continue;
-      const rel = file.slice(sessionsRoot.length).replace(/^[/\\]+/, "");
+      const links = { seen: false };
+      const suffix = `-${input.sessionId}.jsonl`;
+      let match = findCloneRollout(sessionsRoot, suffix, false, links);
+      if (!match && links.seen) {
+        if (i === 0) throw new SessionCopyError("unsafe_source");
+        match = findCloneRollout(sessionsRoot, suffix, true, links);
+      }
+      if (!match) continue;
       const destHome = join(input.targetNodeDir, "codex-home");
-      if (!sessionSourceExists(file, false)) throw new SessionCopyError("source_changed");
-      return copyFilePrivate(file, join(destHome, "sessions", rel), copies, created);
+      if (!sessionSourceExists(match.file, false)) throw new SessionCopyError("source_changed");
+      return copyFilePrivate(match.file, join(destHome, "sessions", ...match.parts), copies, created);
     }
     return false;
   }

@@ -1,6 +1,6 @@
 // Hub #938 — daemon clone: new token, session transcript copied for Claude,
 // Codex/OpenCode honesty, rename collision on disk.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
 import {
   chmodSync,
@@ -41,6 +41,152 @@ import { nodeDirNameFor } from "../shared/node-name.js";
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
 const SESSION = "11111111-2222-4333-8444-555555555555";
+
+test("Grok retries a transient missing file once it reappears", () => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-grok-retry-"));
+  const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+  const session = (cwd: string) => join(home, ".grok", "sessions", encodeURIComponent(cwd), SESSION);
+  const from = join(session(sourceWorkdir), "state.json");
+  const native = realpathSync.native;
+  let misses = 0;
+  const lookup = spyOn(realpathSync, "native").mockImplementation(((path: string, ...args: any[]) => {
+    if (path === from && misses === 0) {
+      misses++;
+      throw Object.assign(Error("fixture: transient file lookup"), { code: "ENOENT" });
+    }
+    return (native as (...args: any[]) => any)(path, ...args);
+  }) as typeof native);
+  try {
+    mkdirSync(session(sourceWorkdir), { recursive: true });
+    writeFileSync(from, '{}\n');
+    expect(copySessionTranscript({ runtime: "grok-build-cli", sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home })).toBe(true);
+    expect(misses).toBe(1);
+    expect(readFileSync(join(session(targetWorkdir), "state.json"), "utf8")).toBe('{}\n');
+  } finally { lookup.mockRestore(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test.skipIf(!process.getuid)("Fork rejects transcripts and instructions from a different UID", () => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-owner-check-"));
+  const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+  const from = claudeTranscriptPath(home, sourceWorkdir, SESSION);
+  const uid = process.getuid!();
+  const owner = spyOn(process, "getuid").mockReturnValue(uid === 0 ? 1000 : 0);
+  try {
+    mkdirSync(join(from, ".."), { recursive: true });
+    mkdirSync(sourceWorkdir);
+    mkdirSync(targetWorkdir);
+    writeFileSync(from, '{}\n');
+    writeFileSync(join(sourceWorkdir, "CLAUDE.md"), "rules\n");
+    const copied = copySessionTranscript({ runtime: "claude-agent-sdk", sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home });
+    expect([copied, seedCloneInstructions(sourceWorkdir, targetWorkdir)]).toEqual([false, []]);
+  } finally { owner.mockRestore(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test.each(["profile-root", "profile-date", "home-rollout"])("Fork rejects a Codex symlink at %s before spawn", async (layout) => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-codex-policy-"));
+  const oldHome = process.env.HOME;
+  const workDir = join(home, "daemon");
+  const profile = join(workDir, ".anet", "nodes", "source");
+  const name = `rollout-1-${SESSION}.jsonl`;
+  try {
+    process.env.HOME = home;
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, "config.json"), JSON.stringify({ node_id: "expected", runtime: "codex-sdk", session: SESSION }));
+    const linked = layout === "profile-root" ? join(profile, "codex-home", "sessions")
+      : layout === "profile-date" ? join(profile, "codex-home", "sessions", "2026")
+        : join(home, ".codex", "sessions", "2026", "11", "30", name);
+    const target = join(home, "archive");
+    mkdirSync(join(linked, ".."), { recursive: true });
+    if (layout === "home-rollout") writeFileSync(target, '{}\n');
+    else {
+      const daily = join(target, ...(layout === "profile-root" ? ["2026", "11", "30"] : ["11", "30"]));
+      mkdirSync(daily, { recursive: true });
+      writeFileSync(join(daily, name), '{}\n');
+    }
+    symlinkSync(target, linked, layout === "home-rollout" ? "file" : "dir");
+    const acks: Record<string, unknown>[] = [];
+    await handleCloneNodeDoorbell({ request_id: `cr_${layout}` }, {
+      callCommHub: async (tool, args) => {
+        if (tool === "get_create_request") return { ok: true, child_token: NEW_TOKEN, node_spec: { name: "forked" },
+          clone: { source_node_id: "expected", source_alias: "source", copy_session: true, workdir_policy: "share_source" } };
+        acks.push(args); return { ok: true };
+      }, workDir, hubUrl: "http://127.0.0.1:9", log: () => {}, warn: () => {}, serializeEnvLocal: serializeEnvLocalDaemon,
+    });
+    expect(acks).toEqual([{ request_id: `cr_${layout}`, status: "failed", error: expect.stringContaining("session_copy_failed:unsafe_source:") }]);
+    expect(existsSync(join(workDir, ".anet", "nodes", "forked"))).toBe(false);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("Fork reports source permission denied rather than missing config", async () => {
+  const workDir = mkdtempSync(join(realpathSync(tmpdir()), "clone-config-permission-"));
+  const profile = join(workDir, ".anet", "nodes", "source");
+  try {
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, "config.json"), '{"node_id":"expected"}', { mode: 0 });
+    const acks: Record<string, unknown>[] = [];
+    await handleCloneNodeDoorbell({ request_id: "cr_permission" }, {
+      callCommHub: async (tool, args) => {
+        if (tool === "get_create_request") return { ok: true, child_token: NEW_TOKEN, node_spec: { name: "forked" },
+          clone: { source_node_id: "expected", source_alias: "source" } };
+        acks.push(args); return { ok: true };
+      }, workDir, hubUrl: "http://127.0.0.1:9", log: () => {}, warn: () => {}, serializeEnvLocal: serializeEnvLocalDaemon,
+    });
+    expect(acks).toEqual([{ request_id: "cr_permission", status: "failed", error: expect.stringContaining("source_permission_denied:") }]);
+  } finally { rmSync(workDir, { recursive: true, force: true }); }
+});
+
+test.each([0, 1, 2])("Fork finds Codex rollout through a home archive link at depth %i", (depth) => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-codex-archive-"));
+  try {
+    const sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+    const dates = ["2026", "11", "30"];
+    const root = join(home, ".codex", "sessions");
+    const parent = join(root, ...dates.slice(0, depth));
+    const archive = join(home, "archive");
+    const name = `rollout-1-${SESSION}.jsonl`;
+    mkdirSync(parent, { recursive: true });
+    mkdirSync(join(archive, ...dates.slice(depth + 1)), { recursive: true });
+    symlinkSync(archive, join(parent, dates[depth]!), "dir");
+    writeFileSync(join(archive, ...dates.slice(depth + 1), name), '{"archived":true}\n');
+    const dest = join(targetWorkdir, "codex-home", "sessions", ...dates, name);
+    expect(copySessionTranscript({ runtime: "codex-sdk", sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home })).toBe(true);
+    expect(readFileSync(dest, "utf8")).toBe('{"archived":true}\n');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("Fork prefers an ordinary Codex rollout and skips archive loops", () => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-codex-order-"));
+  try {
+    const root = join(home, ".codex", "sessions"), sourceWorkdir = join(home, "source"), targetWorkdir = join(home, "target");
+    const dates = ["2025", "2026"];
+    mkdirSync(root, { recursive: true });
+    for (const year of dates) mkdirSync(join(root, year));
+    const [first, second] = readdirSync(root, { withFileTypes: true });
+    const archive = join(home, "archive"), regular = join(root, second!.name, "11", "30");
+    const file = `rollout-1-${SESSION}.jsonl`;
+    mkdirSync(archive);
+    mkdirSync(regular, { recursive: true });
+    symlinkSync(archive, join(root, first!.name, "11"), "dir");
+    symlinkSync(root, join(root, "loop"), "dir");
+    mkdirSync(join(archive, "30"));
+    writeFileSync(join(archive, "30", file), '{"archive":true}\n');
+    writeFileSync(join(regular, file), '{"regular":true}\n');
+    const args = { runtime: "codex-sdk", sessionId: SESSION, sourceWorkdir, targetWorkdir,
+      sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home };
+    expect(copySessionTranscript(args)).toBe(true);
+    expect(readFileSync(join(targetWorkdir, "codex-home", "sessions", second!.name, "11", "30", file), "utf8"))
+      .toBe('{"regular":true}\n');
+    rmSync(join(regular, file));
+    expect(copySessionTranscript({ ...args, targetNodeDir: join(home, "fallback") })).toBe(true);
+    expect(copySessionTranscript({ ...args, sessionId: "absent" })).toBe(false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
 
 test.each(["claude-root", "codex-root", "codex-dangling", "grok-root"])("Fork vendor layout: %s", (layout) => {
   const home = mkdtempSync(join(realpathSync(tmpdir()), "clone-vendor-"));
