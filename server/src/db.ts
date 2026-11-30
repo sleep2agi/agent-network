@@ -1076,6 +1076,7 @@ try { db.exec("ALTER TABLE network_secrets ADD COLUMN version INTEGER NOT NULL D
 try { db.exec("ALTER TABLE network_secrets ADD COLUMN fingerprint TEXT"); } catch {}
 try { db.exec("ALTER TABLE network_secrets ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"); } catch {}
 try { db.exec("ALTER TABLE network_secrets ADD COLUMN description TEXT"); } catch {}
+try { db.exec("ALTER TABLE network_secrets ADD COLUMN description_updated_at BIGINT"); } catch {}
 // ANet Hub Phase 2/3 — declarative persistent secret grants & value-free audit logs.
 export const secretGrantsSchemaHealth: { ok: boolean; errors: string[] } = { ok: true, errors: [] };
 function noteSecretGrantsSchemaError(step: string, err: unknown): void {

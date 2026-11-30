@@ -16,6 +16,7 @@ import { secretTransportVerdict } from "./env-transport-policy.js";
 import { SECRET_ACTIVATION_STATES, type SecretActivation } from "./scoped-secrets.js";
 import { isValidEnvelopePublicKey, sealSecretForNode, type SealedSecretEnvelope } from "./secret-envelope.js";
 import {
+  descriptionMatchesSecretValue,
   isValidSecretDeliveryMode,
   looksLikeSecretPlaintext,
   normalizeSecretDescription,
@@ -23,6 +24,7 @@ import {
   vaultDelete,
   vaultGet,
   vaultGetMeta,
+  vaultListKeys,
   vaultSetDeliveryMode,
   vaultSetDescription,
   type SecretDeliveryMode,
@@ -1061,8 +1063,9 @@ export function updateSecretDeliveryMode(h: Human, vaultKey: string, deliveryMod
 /**
  * Update human-readable metadata (description) on a network vault key:
  *   1. Strictly owner-only (aligned with upsert_network_secret & deleteNetworkSecretWithGrants);
- *   2. Guarded against accidental secret-value pasting (pattern check + actual ciphertext match);
- *   3. Does NOT bump secret version or push node re-sync;
+ *   2. Guarded against accidental secret-value pasting: heuristic check + whitespace-normalized comparison
+ *      against ALL vault secrets in this network (Repro CB/CD); fails closed if decryption fails (Repro CE);
+ *   3. Does NOT bump secret version, updated_at, or push node re-sync (uses description_updated_at, Repro CF);
  *   4. Writes strict value-free audit log atomically inside a transaction.
  */
 export function updateSecretMeta(
@@ -1085,13 +1088,19 @@ export function updateSecretMeta(
     const existing = vaultGetMeta(networkId, vaultKey);
     if (!existing) return denied("vault_key_missing");
     if (desc) {
-      try {
-        const currentValue = vaultGet(networkId, vaultKey);
-        if (currentValue && (desc === currentValue || (currentValue.length >= 8 && desc.includes(currentValue)))) {
+      // P1-⑤ Repro CB/CD/CE: Compare normalized description against EVERY secret in this network,
+      // and fail closed if the vault cannot be decrypted (never silently bypass leak detection).
+      const allKeys = vaultListKeys(networkId);
+      for (const k of allKeys) {
+        let secretVal: string | null;
+        try {
+          secretVal = vaultGet(networkId, k);
+        } catch (e) {
+          return denied(e instanceof VaultError ? e.code : "secret_leak_check_unavailable");
+        }
+        if (secretVal && descriptionMatchesSecretValue(desc, secretVal)) {
           return denied("description_contains_secret");
         }
-      } catch {
-        // Master key may be unset in metadata-only test fixtures; prefix/entropy guard already ran above.
       }
     }
     const updated = vaultSetDescription(networkId, vaultKey, desc);
@@ -1110,6 +1119,7 @@ export function updateSecretMeta(
       network_id: networkId,
       key: updated.key,
       description: updated.description,
+      description_updated_at: updated.description_updated_at,
       updated_at: updated.updated_at,
     };
   });

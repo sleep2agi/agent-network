@@ -123,6 +123,25 @@ export function secretValueFingerprint(plaintext: string): string {
 }
 
 export function vaultUpsert(networkId: string, key: string, plaintext: string): { version: number; fingerprint: string } {
+  // P1-⑤ Repro CC: Reject saving a secret value that matches ANY existing key description in this network
+  // (prevents pre-seeding a description with a secret value and then rotating/saving the secret to match it).
+  try {
+    const descRows = db.all<{ description: string | null }>(
+      "SELECT description FROM network_secrets WHERE network_id = ?1 AND description IS NOT NULL AND description != ''",
+      networkId,
+    );
+    for (const row of descRows) {
+      if (row.description && descriptionMatchesSecretValue(row.description, plaintext)) {
+        throw new VaultError(
+          "description_contains_secret",
+          "An existing key description in this network matches this secret value; clear or edit the description before saving.",
+        );
+      }
+    }
+  } catch (e) {
+    if (e instanceof VaultError) throw e;
+    // Older test fixtures without description column fall through safely.
+  }
   const enc = encryptSecret(plaintext);
   const fingerprint = secretValueFingerprint(plaintext);
   const now = Date.now();
@@ -161,15 +180,44 @@ export function isValidSecretDeliveryMode(v: unknown): v is SecretDeliveryMode {
   return v === "disk_0600" || v === "memory_only";
 }
 
+// P2-⑦ (Repro CH): Strip C0/C1 control characters and Unicode bidi override/isolate/BOM formatting characters
+// so spoofed RTL text (e.g. U+202E) and raw control bytes are never persisted in descriptions.
+const UNSAFE_DESCRIPTION_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
 export function normalizeSecretDescription(
   raw: unknown,
 ): { ok: true; value: string | null } | { ok: false; error: "invalid_secret_description" } {
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== "string") return { ok: false, error: "invalid_secret_description" };
-  const cleaned = raw.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+  const cleaned = raw
+    .replace(UNSAFE_DESCRIPTION_CHARS_RE, "")
+    .replace(/[\r\n\t\u00A0]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim();
   if (!cleaned) return { ok: true, value: null };
   if (cleaned.length > MAX_SECRET_DESCRIPTION_LEN) return { ok: false, error: "invalid_secret_description" };
   return { ok: true, value: cleaned };
+}
+
+/** Normalize both description and secret plaintext symmetrically for leak comparison (Repro CD: multiline values). */
+export function normalizeForSecretComparison(text: string): string {
+  return text
+    .replace(UNSAFE_DESCRIPTION_CHARS_RE, "")
+    .replace(/[\s\u00A0]+/g, " ")
+    .trim();
+}
+
+export function descriptionMatchesSecretValue(desc: string, secretValue: string): boolean {
+  if (!desc || !secretValue) return false;
+  const normDesc = normalizeForSecretComparison(desc);
+  const normVal = normalizeForSecretComparison(secretValue);
+  if (!normDesc || !normVal) return false;
+  if (normDesc === normVal) return true;
+  if (normVal.length >= 8 && normDesc.includes(normVal)) return true;
+  const compactDesc = normDesc.replace(/ /g, "");
+  const compactVal = normVal.replace(/ /g, "");
+  if (compactVal.length >= 8 && compactDesc.includes(compactVal)) return true;
+  return false;
 }
 
 const SECRET_PREFIX_RE = /(?:^|[\s:=("'`])(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xai-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|xox[bpoas]-[A-Za-z0-9-]{16,}|(?:utok|ntok|dtok)_[A-Za-z0-9_-]{16,})/i;
@@ -199,6 +247,7 @@ export function vaultGetMeta(networkId: string, key: string): {
   fingerprint: string | null;
   delivery_mode: SecretDeliveryMode;
   description: string | null;
+  description_updated_at: number | null;
   updated_at: number | null;
 } | null {
   const row = db.get<{
@@ -207,9 +256,10 @@ export function vaultGetMeta(networkId: string, key: string): {
     fingerprint: string | null;
     delivery_mode: string | null;
     description: string | null;
+    description_updated_at: number | null;
     updated_at: number | null;
   }>(
-    "SELECT key, version, fingerprint, delivery_mode, description, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+    "SELECT key, version, fingerprint, delivery_mode, description, description_updated_at, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
     networkId, key,
   );
   if (!row) return null;
@@ -219,23 +269,34 @@ export function vaultGetMeta(networkId: string, key: string): {
     fingerprint: row.fingerprint ?? null,
     delivery_mode: row.delivery_mode === "memory_only" ? "memory_only" : "disk_0600",
     description: typeof row.description === "string" && row.description.trim() ? row.description : null,
+    description_updated_at: row.description_updated_at !== null && row.description_updated_at !== undefined ? Number(row.description_updated_at) : null,
     updated_at: row.updated_at !== null && row.updated_at !== undefined ? Number(row.updated_at) : null,
   };
 }
 
-/** Update human-readable metadata description ONLY (does NOT bump secret version or trigger node re-sync). */
+/** Update human-readable metadata description ONLY (does NOT bump secret version, updated_at, or trigger node re-sync). */
 export function vaultSetDescription(
   networkId: string,
   key: string,
   description: string | null,
-): { key: string; description: string | null; updated_at: number } | null {
+): { key: string; description: string | null; description_updated_at: number; updated_at: number | null } | null {
+  const existing = db.get<{ updated_at: number | null }>(
+    "SELECT updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+    networkId, key,
+  );
+  if (!existing) return null;
   const now = Date.now();
   const r: any = db.run(
-    "UPDATE network_secrets SET description = ?1, updated_at = ?2 WHERE network_id = ?3 AND key = ?4",
+    "UPDATE network_secrets SET description = ?1, description_updated_at = ?2 WHERE network_id = ?3 AND key = ?4",
     [description, now, networkId, key],
   );
   if ((r?.changes ?? 0) <= 0) return null;
-  return { key, description, updated_at: now };
+  return {
+    key,
+    description,
+    description_updated_at: now,
+    updated_at: existing.updated_at !== null && existing.updated_at !== undefined ? Number(existing.updated_at) : null,
+  };
 }
 
 /** Update delivery_mode policy on a vault key and bump version so nodes immediately re-sync (evicting disk cache when upgraded to memory_only). */

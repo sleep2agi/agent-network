@@ -157,4 +157,73 @@ describe("ANet Hub — 保险库密钥用途描述", () => {
     expect(() => updateSecretMeta(human(owner), "HUB_ROLLBACK_KEY", { description: "不应落库" })).toThrow();
     expect(vaultGetMeta(net, "HUB_ROLLBACK_KEY")?.description).toBeNull();
   });
+
+  test("P1-⑤ Repro CB/CC/CD/CE + P2-⑥⑦ Repro CF/CH：跨密钥检查、upsert 反查、多行空白归一、解密失败拒绝、独立 description_updated_at 与控制/双向字符过滤", async () => {
+    vaultUpsert(net, "HUB_KEY_A", "alpha_secret_value_001");
+    vaultUpsert(net, "HUB_KEY_B", "beta_multiline_line1\nbeta_multiline_line2");
+
+    // CF：改描述更新 description_updated_at，绝不改动密钥本体 updated_at
+    const beforeMeta = vaultGetMeta(net, "HUB_KEY_A")!;
+    expect(beforeMeta.updated_at).toBeTruthy();
+    expect(beforeMeta.description_updated_at).toBeNull();
+    await new Promise(r => setTimeout(r, 15));
+    const updA = updateSecretMeta(human(owner), "HUB_KEY_A", { description: "主账号说明" }) as any;
+    expect(updA.ok).toBe(true);
+    expect(updA.updated_at).toBe(beforeMeta.updated_at);
+    expect(updA.description_updated_at).toBeGreaterThan(beforeMeta.updated_at!);
+    const afterMeta = vaultGetMeta(net, "HUB_KEY_A")!;
+    expect(afterMeta.updated_at).toBe(beforeMeta.updated_at);
+    expect(afterMeta.description_updated_at).toBe(updA.description_updated_at);
+
+    // CB：把另一个密钥（HUB_KEY_B）的值写进 HUB_KEY_A 的描述 -> 拒绝
+    expect(updateSecretMeta(human(owner), "HUB_KEY_A", {
+      description: "beta_multiline_line1 beta_multiline_line2",
+    })).toEqual({ ok: false, error: "description_contains_secret" });
+
+    // CD：含换行密钥值粘贴进描述（换行被折叠或移除空白） -> 均拒绝
+    expect(updateSecretMeta(human(owner), "HUB_KEY_B", {
+      description: "备注 beta_multiline_line1\nbeta_multiline_line2 别删",
+    })).toEqual({ ok: false, error: "description_contains_secret" });
+    expect(updateSecretMeta(human(owner), "HUB_KEY_B", {
+      description: "beta_multiline_line1beta_multiline_line2",
+    })).toEqual({ ok: false, error: "description_contains_secret" });
+
+    // CC：先写描述、后把同网络密钥 upsert 为同一值 -> 拒绝，且原密钥不被覆盖
+    expect((updateSecretMeta(human(owner), "HUB_KEY_A", { description: "planned_next_secret_7788" }) as any).ok).toBe(true);
+    expect(() => vaultUpsert(net, "HUB_KEY_A", "planned_next_secret_7788")).toThrow(/description_contains_secret/);
+    expect(() => vaultUpsert(net, "HUB_KEY_C", "planned_next_secret_7788")).toThrow(/description_contains_secret/);
+    expect(vaultGetMeta(net, "HUB_KEY_A")?.version).toBe(1);
+    expect(vaultGetMeta(net, "HUB_KEY_C")).toBeNull();
+
+    // CH：控制字符与双向文字符（U+202E / U+2066 / U+200E / \x00 / \x1B / \x7F / BOM）全部滤除
+    const bidiRes = updateSecretMeta(human(owner), "HUB_KEY_A", {
+      description: "\uFEFF正常\u202E反转\u2066隔离\u2069文本\u0000\u0007\u001B\u007F说明",
+    }) as any;
+    expect(bidiRes.ok).toBe(true);
+    expect(bidiRes.description).toBe("正常反转隔离文本说明");
+
+    // CE：主密钥缺失或换错主密钥导致解密失败 -> 写入非空描述直接拒绝（绝不静默放行），清空描述允许
+    const savedMaster = process.env.ANET_HUB_SECRET_VAULT_KEY;
+    try {
+      delete process.env.ANET_HUB_SECRET_VAULT_KEY;
+      _resetVaultKeyForTest();
+      expect(updateSecretMeta(human(owner), "HUB_KEY_A", { description: "无主密钥时不可跳过防泄漏检查" })).toEqual({
+        ok: false,
+        error: "vault_master_key_missing",
+      });
+
+      process.env.ANET_HUB_SECRET_VAULT_KEY = "99".repeat(32);
+      _resetVaultKeyForTest();
+      expect(updateSecretMeta(human(owner), "HUB_KEY_A", { description: "错主密钥时不可跳过防泄漏检查" })).toEqual({
+        ok: false,
+        error: "vault_decrypt_failed",
+      });
+
+      // 清空描述不涉及明文泄漏风险，仍可操作
+      expect((updateSecretMeta(human(owner), "HUB_KEY_A", { description: "" }) as any).ok).toBe(true);
+    } finally {
+      process.env.ANET_HUB_SECRET_VAULT_KEY = savedMaster;
+      _resetVaultKeyForTest();
+    }
+  });
 });
