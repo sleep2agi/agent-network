@@ -8763,9 +8763,34 @@ return Bun.serve({
           ...(() => {
             if (!canViewSecretMeta(r)) return {};
             const rawMissing = parsedSnapshot?.missing_secret_keys;
-            if (!Array.isArray(rawMissing)) return {};
-            const cleaned = rawMissing.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 64);
-            return cleaned.length > 0 ? { missing_secret_keys: cleaned } : {};
+            const cleaned = Array.isArray(rawMissing)
+              ? rawMissing.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 64)
+              : [];
+            const rawReasons = parsedSnapshot?.missing_secret_key_reasons;
+            const cleanedReasons: Record<string, "revoked" | "never_set"> = {};
+            if (rawReasons && typeof rawReasons === "object" && !Array.isArray(rawReasons)) {
+              let count = 0;
+              for (const [k, v] of Object.entries(rawReasons as Record<string, unknown>)) {
+                if (count >= 64) break;
+                if (/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) && (v === "revoked" || v === "never_set")) {
+                  cleanedReasons[k] = v;
+                  count += 1;
+                }
+              }
+            }
+            return {
+              ...(cleaned.length > 0 ? { missing_secret_keys: cleaned } : {}),
+              ...(Object.keys(cleanedReasons).length > 0 ? { missing_secret_key_reasons: cleanedReasons } : {}),
+            };
+          })(),
+          ...(() => {
+            const rawUnavail = parsedSnapshot?.unavailable_models;
+            if (!Array.isArray(rawUnavail)) return {};
+            const cleaned = rawUnavail
+              .filter((m: unknown) => typeof m === "string" && /^[A-Za-z0-9._:/@*-]{1,128}$/.test(m.trim()))
+              .map((m: string) => m.trim())
+              .slice(0, 32);
+            return cleaned.length > 0 ? { unavailable_models: cleaned } : {};
           })(),
           lifecycle_controllable,
           lifecycle_daemon_node_id: controllable.get(r.node_id) ?? null,

@@ -329,6 +329,13 @@ export interface OpenOpenCodeCopresenceOptions {
   /** config.json env key names. OpenCode V2 forwards a provider credential
    * only when its native `providers.*.env` entry names one of these. */
   providerEnvKeys?: readonly string[];
+  /** When true (exit-75 restart), skip OpenCode V2 native providers whose declared
+   * credentials are missing instead of aborting startup. */
+  allowMissingProviderCredentials?: boolean;
+  /** Optional per-key allowlist of revoked provider credential env names that may be skipped on cold start. */
+  allowedMissingProviderCredentialKeys?: ReadonlySet<string>;
+  /** Invoked when one or more OpenCode V2 native providers were skipped on restart due to missing keys. */
+  onSkippedNativeProviders?: (skipped: readonly import("../opencode-v2-native-provider").SkippedOpenCodeV2Provider[]) => void;
 }
 
 /** Handle to the workspace instructions file this generation wrote, so
@@ -1463,11 +1470,20 @@ export async function openOpenCodeCopresenceRuntime(
     wireOpenCodeDefaultModel(childEnv, model);
     if (backend.generation === "v2") {
       const { wireOpenCodeV2NativeProviders } = await import("../opencode-v2-native-provider");
-      wireOpenCodeV2NativeProviders(childEnv, {
+      const wired = wireOpenCodeV2NativeProviders(childEnv, {
         workDir,
         parentEnv: process.env,
         configEnvKeys: opts.providerEnvKeys ?? [],
+        allowMissingCredentials: opts.allowMissingProviderCredentials === true,
+        allowedMissingCredentialKeys: opts.allowedMissingProviderCredentialKeys,
       });
+      if (wired.skippedProviders.length > 0) {
+        const desc = wired.skippedProviders
+          .map((s) => `${s.providerId}(missing=${s.missingEnvKeys.join(",")})`)
+          .join("; ");
+        opts.warn?.(`[opencode-copresence] skipped V2 provider(s) due to missing credentials on restart: ${desc}`);
+        opts.onSkippedNativeProviders?.(wired.skippedProviders);
+      }
     }
     if (opts.commhubMcpUrl || opts.commhubToken) {
       if (!opts.commhubMcpUrl || !opts.commhubToken) {

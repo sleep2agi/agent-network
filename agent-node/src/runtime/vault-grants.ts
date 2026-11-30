@@ -75,6 +75,39 @@ export function listLocalVaultGrantState(
 const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [5_000, 15_000, 35_000];
 const PROCESS_BOOT_ID: string = randomUUID();
+const MAX_REVOKED_KEY_NAMES = 64;
+export const REVOKED_VAULT_KEYS_FILE = 'revoked-vault-keys.json';
+const REVOKED_KEY_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+/** Read the 0600 list of env var names previously revoked from this node's vault grants (names only, never values). */
+export function readRevokedVaultKeyNames(nodeDir: string): string[] {
+  if (!nodeDir) return [];
+  const path = join(nodeDir, REVOKED_VAULT_KEYS_FILE);
+  try {
+    const parsed = scopedSecretJson(path);
+    if (!parsed || parsed.schema !== 1 || !Array.isArray(parsed.keys)) return [];
+    const filtered: string[] = (parsed.keys as unknown[]).filter(
+      (k): k is string => typeof k === 'string' && REVOKED_KEY_NAME_RE.test(k),
+    );
+    return [...new Set<string>(filtered)].sort().slice(0, MAX_REVOKED_KEY_NAMES);
+  } catch {
+    return [];
+  }
+}
+
+function writeRevokedVaultKeyNames(nodeDir: string, keys: ReadonlySet<string>): void {
+  const path = join(nodeDir, REVOKED_VAULT_KEYS_FILE);
+  const sorted = [...keys].filter((k) => REVOKED_KEY_NAME_RE.test(k)).sort().slice(0, MAX_REVOKED_KEY_NAMES);
+  try {
+    if (sorted.length === 0) {
+      if (existsSync(path)) unlinkSync(path);
+      return;
+    }
+    atomicWriteJson(path, { schema: 1, updated_at: Date.now(), keys: sorted });
+  } catch {
+    /* best-effort metadata: never fail grant persistence */
+  }
+}
 
 export function getProcessBootId(): string {
   return PROCESS_BOOT_ID;
@@ -254,6 +287,25 @@ export function operateVaultGrants(
           grants: diskGrants,
         });
         readVaultGrantsRecords(nodeDir);
+      }
+    }
+
+    if (deleted.length > 0 || applied.length > 0) {
+      const revokedSet = new Set<string>(readRevokedVaultKeyNames(nodeDir));
+      let revokedChanged = false;
+      for (const d of deleted) {
+        if (REVOKED_KEY_NAME_RE.test(d.env_name) && !revokedSet.has(d.env_name)) {
+          revokedSet.add(d.env_name);
+          revokedChanged = true;
+        }
+      }
+      for (const a of applied) {
+        if (revokedSet.delete(a.env_name)) {
+          revokedChanged = true;
+        }
+      }
+      if (revokedChanged) {
+        writeRevokedVaultKeyNames(nodeDir, revokedSet);
       }
     }
 

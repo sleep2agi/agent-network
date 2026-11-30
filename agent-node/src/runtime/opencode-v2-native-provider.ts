@@ -95,6 +95,77 @@ export interface WireOpenCodeV2NativeProvidersOptions {
   parentEnv: NodeJS.ProcessEnv;
   /** Keys present in the node config.json `env` object. */
   configEnvKeys: readonly string[];
+  /**
+   * When true (exit-75 restart after a secret was revoked), providers whose declared
+   * credentials are missing from `parentEnv` are skipped instead of throwing so the
+   * node stays online and other healthy providers keep working. Security/config
+   * invariants (0600 file, pinned package, baseURL, configEnvKeys allowlist, reserved
+   * env names) ALWAYS remain fail-closed.
+   */
+  allowMissingCredentials?: boolean;
+  /**
+   * Optional per-key allowlist of revoked/expired credential env names that may be
+   * skipped even on a cold boot (e.g. cold `stop && start` after revoking a provider key),
+   * while any never-granted missing key still fails closed (`exit 1`).
+   */
+  allowedMissingCredentialKeys?: ReadonlySet<string>;
+}
+
+export interface SkippedOpenCodeV2Provider {
+  providerId: string;
+  missingEnvKeys: string[];
+  modelIds: string[];
+}
+
+export interface WireOpenCodeV2NativeProvidersResult {
+  wiredProviders: string[];
+  skippedProviders: SkippedOpenCodeV2Provider[];
+}
+
+function declaredModelIds(raw: Record<string, unknown>): string[] {
+  if (!isPlainRecord(raw.models)) return [];
+  return Object.keys(raw.models)
+    .filter((id) => typeof id === "string" && id.trim().length > 0 && id.length <= 128)
+    .sort();
+}
+
+/** Format the unavailable model identifiers (`provider/model` or `provider/*`) for reporting. */
+export function unavailableModelsForSkippedProviders(
+  skipped: readonly SkippedOpenCodeV2Provider[],
+  configuredModel?: string,
+): string[] {
+  if (skipped.length === 0) return [];
+  const configuredParts = typeof configuredModel === "string" && configuredModel.includes("/")
+    ? [configuredModel.slice(0, configuredModel.indexOf("/")), configuredModel.slice(configuredModel.indexOf("/") + 1)]
+    : null;
+  const out = new Set<string>();
+  for (const entry of skipped) {
+    if (entry.modelIds.length > 0) {
+      for (const m of entry.modelIds) out.add(`${entry.providerId}/${m}`);
+    } else if (configuredParts && configuredParts[0] === entry.providerId && configuredParts[1]) {
+      out.add(`${entry.providerId}/${configuredParts[1]}`);
+    } else {
+      out.add(`${entry.providerId}/*`);
+    }
+  }
+  return [...out].sort();
+}
+
+/** Return a plain-language user error when `activeModel` belongs to a skipped provider, else null. */
+export function formatSkippedProviderTurnError(
+  activeModel: string | undefined,
+  skipped: readonly SkippedOpenCodeV2Provider[],
+): { providerId: string; userReplyText: string } | null {
+  if (!activeModel || skipped.length === 0) return null;
+  const slash = activeModel.indexOf("/");
+  if (slash <= 0) return null;
+  const providerId = activeModel.slice(0, slash);
+  const hit = skipped.find((s) => s.providerId === providerId);
+  if (!hit) return null;
+  return {
+    providerId,
+    userReplyText: `当前模型（${activeModel}）缺少所需密钥，暂时不可用；请联系管理员重新授权该密钥并重启节点，或切换其他可用模型。`,
+  };
 }
 
 /** Merge native `providers` into the V2 inline config and copy the named
@@ -102,19 +173,24 @@ export interface WireOpenCodeV2NativeProvidersOptions {
 export function wireOpenCodeV2NativeProviders(
   childEnv: NodeJS.ProcessEnv,
   opts: WireOpenCodeV2NativeProvidersOptions,
-): void {
+): WireOpenCodeV2NativeProvidersResult {
+  const empty: WireOpenCodeV2NativeProvidersResult = { wiredProviders: [], skippedProviders: [] };
   const text = readPrivateConfig(join(opts.workDir, ".config", "opencode", "opencode.json"));
-  if (text === undefined) return;
+  if (text === undefined) return empty;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     throw new Error("OpenCode V2 provider config is not JSON");
   }
-  if (!isPlainRecord(parsed) || parsed.providers === undefined) return;
+  if (!isPlainRecord(parsed) || parsed.providers === undefined) return empty;
   if (!isPlainRecord(parsed.providers)) throw new Error("OpenCode V2 providers must be an object");
 
   const allowed = new Set(opts.configEnvKeys);
+  const wiredProvidersObj: Record<string, unknown> = {};
+  const wiredProviders: string[] = [];
+  const skippedProviders: SkippedOpenCodeV2Provider[] = [];
+
   for (const [providerId, raw] of Object.entries(parsed.providers)) {
     if (!PROVIDER_ID.test(providerId)) throw new Error("OpenCode V2 provider id is not a native id");
     if (!isPlainRecord(raw)) throw new Error(`OpenCode V2 provider ${providerId} must be an object`);
@@ -129,7 +205,10 @@ export function wireOpenCodeV2NativeProviders(
       if (!isPlainRecord(raw.settings)) throw new Error(`OpenCode V2 provider ${providerId} settings must be an object`);
       if (raw.settings.baseURL !== undefined) assertBaseUrl(raw.settings.baseURL);
     }
-    for (const name of credentialNames(raw, providerId)) {
+    const envNames = credentialNames(raw, providerId);
+    const resolvedCredentials: Array<[string, string]> = [];
+    const missingEnvKeys: string[] = [];
+    for (const name of envNames) {
       if (!allowed.has(name)) {
         throw new Error(
           `OpenCode V2 provider ${providerId} references ${name}, which is not a config.json env key. Refusing to forward it.`,
@@ -137,17 +216,37 @@ export function wireOpenCodeV2NativeProviders(
       }
       const value = opts.parentEnv[name];
       if (typeof value !== "string" || value.length === 0) {
-        throw new Error(
-          `OpenCode V2 provider ${providerId} references ${name}, but that variable is not set for this process.`,
-        );
+        if (!opts.allowMissingCredentials && !opts.allowedMissingCredentialKeys?.has(name)) {
+          throw new Error(
+            `OpenCode V2 provider ${providerId} references ${name}, but that variable is not set for this process.`,
+          );
+        }
+        missingEnvKeys.push(name);
+      } else {
+        resolvedCredentials.push([name, value]);
       }
+    }
+    if (missingEnvKeys.length > 0) {
+      skippedProviders.push({
+        providerId,
+        missingEnvKeys: [...new Set(missingEnvKeys)].sort(),
+        modelIds: declaredModelIds(raw),
+      });
+      continue;
+    }
+    for (const [name, value] of resolvedCredentials) {
       childEnv[name] = value;
     }
+    wiredProvidersObj[providerId] = raw;
+    wiredProviders.push(providerId);
   }
 
   const inline = JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT ?? "{}");
   if (!isPlainRecord(inline)) throw new Error("OpenCode V2 inline config is not an object");
   const current = isPlainRecord(inline.providers) ? inline.providers : {};
-  inline.providers = { ...current, ...parsed.providers };
+  if (wiredProviders.length > 0 || Object.keys(current).length > 0) {
+    inline.providers = { ...current, ...wiredProvidersObj };
+  }
   childEnv.OPENCODE_CONFIG_CONTENT = JSON.stringify(inline);
+  return { wiredProviders, skippedProviders };
 }
