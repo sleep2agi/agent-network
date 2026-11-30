@@ -62,16 +62,44 @@ describe("collectOpenCodeDeliverableSecretKeys (P1 ②)", () => {
     })).toEqual(["DIRECT_LLM_KEY", "TEAM_OPENAI_KEY"]);
   });
 
-  test("fails closed to [] on symlink or non-0600 opencode.json", () => {
+  test("returns undefined (omit field, Repro KA) on missing, half-written, symlink, or non-0600 opencode.json", () => {
     const dir = mkdtempSync(join(tmpdir(), "oc-deliv-sec-"));
     dirs.push(dir);
-    writeOpencodeJson(dir, { providers: { stub: { env: ["V2_API_KEY"] } } }, 0o644);
+    const configEnv = { V2_API_KEY: { _envRef: "V2_API_KEY" } };
+
+    // Missing file for a moment
     expect(collectOpenCodeDeliverableSecretKeys({
       generation: "v2",
       workDir: dir,
-      configEnv: { V2_API_KEY: { _envRef: "V2_API_KEY" } },
+      configEnv,
+    })).toBeUndefined();
+
+    // Non-0600 permissions (0644)
+    const p = writeOpencodeJson(dir, { providers: { stub: { env: ["V2_API_KEY"] } } }, 0o644);
+    expect(collectOpenCodeDeliverableSecretKeys({
+      generation: "v2",
+      workDir: dir,
+      configEnv,
+    })).toBeUndefined();
+
+    // Half-written / truncated JSON (0600)
+    writeFileSync(p, '{"providers":{"stub":', { mode: 0o600 });
+    chmodSync(p, 0o600);
+    expect(collectOpenCodeDeliverableSecretKeys({
+      generation: "v2",
+      workDir: dir,
+      configEnv,
+    })).toBeUndefined();
+
+    // Valid complete 0600 JSON with zero providers -> explicit []
+    writeOpencodeJson(dir, { providers: {} }, 0o600);
+    expect(collectOpenCodeDeliverableSecretKeys({
+      generation: "v2",
+      workDir: dir,
+      configEnv,
     })).toEqual([]);
 
+    // Symlink -> undefined
     const dir2 = mkdtempSync(join(tmpdir(), "oc-deliv-sym-"));
     dirs.push(dir2);
     const outside = join(dir2, "outside.json");
@@ -81,8 +109,8 @@ describe("collectOpenCodeDeliverableSecretKeys (P1 ②)", () => {
     expect(collectOpenCodeDeliverableSecretKeys({
       generation: "v2",
       workDir: dir2,
-      configEnv: { V2_API_KEY: { _envRef: "V2_API_KEY" } },
-    })).toEqual([]);
+      configEnv,
+    })).toBeUndefined();
   });
 
   test("real-process: OpenCode V2 agent-node reports secret_grants_deliverable_keys in report_status", async () => {

@@ -1106,7 +1106,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // P1 ② — when present (e.g. OpenCode V1/V2), restricts vault grants to the exact
         // env var names that can actually reach the runtime's child process. Empty array []
         // means restricted to zero deliverable keys (distinct from omitted = unrestricted).
-        secret_grants_deliverable_keys: z.array(z.string()).optional().catch(undefined),
+        // Uses z.unknown().optional() to keep tools/list compact; sanitized in trustedConfigSnapshotForNode.
+        secret_grants_deliverable_keys: z.unknown().optional(),
         // #5867 / #4001 — preserve secret-topology & missing-key diagnostics through Zod object parsing
         // (unknown keys are otherwise silently stripped). `.catch(undefined)` prevents a malformed field
         // from ever rejecting the node's heartbeat; bounds are enforced in trustedConfigSnapshotForNode.
@@ -8238,6 +8239,8 @@ export function trustedConfigSnapshotForNode(
     )].sort().slice(0, 64);
     // Preserve empty [] — it explicitly encodes "restricted to 0 deliverable keys" (e.g. OpenCode V1).
     copy.secret_grants_deliverable_keys = cleaned;
+  } else {
+    delete copy.secret_grants_deliverable_keys;
   }
   if (typeof copy.respawn_secret_read_error === "string") {
     const trimmed = copy.respawn_secret_read_error.trim().slice(0, 120);

@@ -1261,7 +1261,6 @@ export function syncSecretGrantsForNode(
         networkId, parentDaemonId,
       );
       for (const g of daemonGrants) {
-        if (topo.deliverableKeys !== null && !topo.deliverableKeys.has(g.target_env_name)) continue;
         effectiveByEnv.set(g.target_env_name, g);
       }
     }
@@ -1271,7 +1270,6 @@ export function syncSecretGrantsForNode(
       networkId, nodeId,
     );
     for (const g of nodeGrants) {
-      if (topo.deliverableKeys !== null && !topo.deliverableKeys.has(g.target_env_name)) continue;
       effectiveByEnv.set(g.target_env_name, g);
     }
   }
@@ -1392,6 +1390,7 @@ export function syncSecretGrantsForNode(
       if (st.boot_id === bootId) continue;
       if (Number(st.synced_version) <= 0) continue;
       if (!effectiveByEnv.has(st.target_env_name)) continue;
+      if (topo.deliverableKeys !== null && !topo.deliverableKeys.has(st.target_env_name)) continue;
       const localEnv = localByEnv.get(st.target_env_name);
       if (!localEnv || localEnv.grant_id !== st.grant_id || localEnv.version < Number(st.synced_version)) continue;
 
@@ -1437,6 +1436,13 @@ export function syncSecretGrantsForNode(
     if (!meta) {
       const local = localByEnv.get(envName);
       if (local) deletes.push({ grant_id: local.grant_id || grant.grant_id, env_name: envName });
+      continue;
+    }
+    // P1 ④ (Repro KB): `deliverableKeys` only prevents Hub from delivering new/updated
+    // secrets to an OpenCode node that cannot pass them to its runtime. It MUST NEVER
+    // emit `deletes` for an active grant already held by the node (a transient empty
+    // `deliverableKeys` report cannot wipe an active in-use secret).
+    if (topo.deliverableKeys !== null && !topo.deliverableKeys.has(envName)) {
       continue;
     }
     const effectiveMode: SecretDeliveryMode = (grant.delivery_mode === "memory_only" || meta.delivery_mode === "memory_only")
@@ -1694,11 +1700,9 @@ export function ackSecretGrantsForNode(
     if (!g) continue;
     // Handle delete ACK for inactive grants AND for active grants whose node explicitly switched
     // to an external secret server (Repro BA: Hub itself sent `deletes` during sync).
+    // Never accept delete ACK for an active grant solely due to `deliverableKeys` mismatch (Repro KB).
     const isInactive = g.status === "revoked" || g.status === "expired" || g.status === "superseded";
-    const isUnsupportedActive = g.status === "active" && (
-      callerTopo.isExternalServer
-      || (callerTopo.deliverableKeys !== null && !callerTopo.deliverableKeys.has(g.target_env_name))
-    );
+    const isUnsupportedActive = g.status === "active" && callerTopo.isExternalServer;
     if (isInactive || isUnsupportedActive) {
       // P1-2: Never falsely claim `revoked_cleaned` when the secret may still live in process.env!
       // Only `hot_applied` (or a confirmed restart under a new boot_id) proves process env cleanup;

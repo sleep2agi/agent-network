@@ -97,25 +97,30 @@ export interface CollectOpenCodeDeliverableSecretKeysOptions {
 
 /**
  * Returns the sorted unique list of env var names that a vault grant can
- * actually deliver into this OpenCode node's `opencode serve` subprocess.
- * Fails closed to `[]` for V1 or missing/unsafe/invalid `opencode.json`.
+ * actually deliver into this OpenCode node's `opencode serve` subprocess,
+ * or `undefined` when OpenCode V2's `opencode.json` is transiently missing,
+ * half-written/unparseable, a symlink, or has unsafe permissions (Repro KA:
+ * distinguish "cannot read right now -> omit field" from explicit `[]`).
+ * OpenCode V1 always returns `[]` because V1 forwards no provider/custom secrets.
  */
 export function collectOpenCodeDeliverableSecretKeys(
   opts: CollectOpenCodeDeliverableSecretKeysOptions,
-): string[] {
+): string[] | undefined {
   if (opts.generation !== "v2") return [];
-  const configEnv = isPlainRecord(opts.configEnv) ? opts.configEnv : null;
-  if (!configEnv) return [];
 
   const text = readPrivateOpencodeJson(join(opts.workDir, ".config", "opencode", "opencode.json"));
-  if (text === undefined) return [];
+  if (text === undefined) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return [];
+    return undefined;
   }
-  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.providers)) return [];
+  if (!isPlainRecord(parsed)) return undefined;
+  if (parsed.providers !== undefined && !isPlainRecord(parsed.providers)) return undefined;
+
+  const configEnv = isPlainRecord(opts.configEnv) ? opts.configEnv : null;
+  if (!configEnv || !isPlainRecord(parsed.providers)) return [];
 
   const out = new Set<string>();
   for (const [providerId, raw] of Object.entries(parsed.providers)) {

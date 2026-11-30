@@ -304,4 +304,133 @@ describe("P1 ②: OpenCode deliverable secret keys + active pending_restart stat
     expect(pull.body?.ok).toBe(true);
     expect(pull.body?.upserts).toEqual([]);
   });
+
+  test("Repro KB: empty or narrowed deliverableKeys stops new deliveries but NEVER emits deletes for active in-use keys", async () => {
+    const ocV2 = makeRealNode("ocv2kb", "opencode-cli");
+
+    // 1. Node advertises PROVIDER_API_KEY and syncs it normally
+    const rep1 = await mcpCall(ocV2.token, "report_status", {
+      resume_id: `r_${ocV2.alias}`,
+      alias: ocV2.alias,
+      status: "idle",
+      env_transport: "loopback",
+      node_id: ocV2.nodeId,
+      agent: ocV2.runtime,
+      config_snapshot: {
+        secret_grants_capable: true,
+        launcher_secrets_delegated: true,
+        secret_grants_deliverable_keys: ["PROVIDER_API_KEY"],
+      },
+    });
+    expect(rep1.status).toBe(200);
+
+    const granted = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "PROVIDER_API_KEY",
+      targets: [{ target_type: "node", target_id: ocV2.nodeId }],
+    });
+    expect(granted.status).toBe(200);
+    const grantId = granted.body.grants[0].grant_id as string;
+
+    const pullInit = await mcpCall(ocV2.token, "pull_daemon_provider_snapshots", {
+      local_grants: { boot_id: "kb_b1", state: [] },
+    });
+    expect(pullInit.body?.upserts?.length).toBe(1);
+    await mcpCall(ocV2.token, "ack_daemon_provider_snapshot", {
+      request_id: "sgr_ack",
+      snapshot: {
+        boot_id: "kb_b1",
+        applied: [{ grant_id: grantId, env_name: "PROVIDER_API_KEY", version: 1, activation: "hot_applied" }],
+      },
+    });
+
+    // 2. Suppose node reports secret_grants_deliverable_keys: [] (worst-case KB scenario)
+    const repEmpty = await mcpCall(ocV2.token, "report_status", {
+      resume_id: `r_${ocV2.alias}`,
+      alias: ocV2.alias,
+      status: "idle",
+      env_transport: "loopback",
+      node_id: ocV2.nodeId,
+      agent: ocV2.runtime,
+      config_snapshot: {
+        secret_grants_capable: true,
+        launcher_secrets_delegated: true,
+        secret_grants_deliverable_keys: [],
+      },
+    });
+    expect(repEmpty.status).toBe(200);
+
+    // Next sync MUST NOT emit deletes for the active in-use grant!
+    const pullAfterEmpty = await mcpCall(ocV2.token, "pull_daemon_provider_snapshots", {
+      local_grants: {
+        boot_id: "kb_b1",
+        state: [{ grant_id: grantId, env_name: "PROVIDER_API_KEY", version: 1 }],
+      },
+    });
+    expect(pullAfterEmpty.body?.ok).toBe(true);
+    expect(pullAfterEmpty.body?.deletes).toEqual([]);
+    expect(pullAfterEmpty.body?.upserts).toEqual([]);
+
+    // Even if the secret rotates to v2 while deliverableKeys=[], Hub stops delivering the new version
+    // AND still does NOT wipe the active key.
+    vaultUpsert(networkId, "PROVIDER_API_KEY", "sk-provider-secret-p2-v2");
+    const pullAfterRotate = await mcpCall(ocV2.token, "pull_daemon_provider_snapshots", {
+      local_grants: {
+        boot_id: "kb_b1",
+        state: [{ grant_id: grantId, env_name: "PROVIDER_API_KEY", version: 1 }],
+      },
+    });
+    expect(pullAfterRotate.body?.ok).toBe(true);
+    expect(pullAfterRotate.body?.deletes).toEqual([]);
+    expect(pullAfterRotate.body?.upserts).toEqual([]);
+
+    // 3. When node omits secret_grants_deliverable_keys (transient KA read error),
+    //    existing grant remains healthy and receives the v2 rotation cleanly.
+    const repOmitted = await mcpCall(ocV2.token, "report_status", {
+      resume_id: `r_${ocV2.alias}`,
+      alias: ocV2.alias,
+      status: "idle",
+      env_transport: "loopback",
+      node_id: ocV2.nodeId,
+      agent: ocV2.runtime,
+      config_snapshot: {
+        secret_grants_capable: true,
+        launcher_secrets_delegated: true,
+      },
+    });
+    expect(repOmitted.status).toBe(200);
+    const pullAfterOmit = await mcpCall(ocV2.token, "pull_daemon_provider_snapshots", {
+      local_grants: {
+        boot_id: "kb_b1",
+        state: [{ grant_id: grantId, env_name: "PROVIDER_API_KEY", version: 1 }],
+      },
+    });
+    expect(pullAfterOmit.body?.ok).toBe(true);
+    expect(pullAfterOmit.body?.deletes).toEqual([]);
+    expect(pullAfterOmit.body?.upserts?.length).toBe(1);
+    expect(pullAfterOmit.body?.upserts?.[0]?.version).toBe(2);
+
+    // 4. Explicit revocation STILL deletes cleanly even if deliverableKeys=[]
+    await mcpCall(ocV2.token, "report_status", {
+      resume_id: `r_${ocV2.alias}`,
+      alias: ocV2.alias,
+      status: "idle",
+      env_transport: "loopback",
+      node_id: ocV2.nodeId,
+      agent: ocV2.runtime,
+      config_snapshot: {
+        secret_grants_capable: true,
+        launcher_secrets_delegated: true,
+        secret_grants_deliverable_keys: [],
+      },
+    });
+    const rev = await api(ownerToken, "DELETE", `/api/secrets/grants/${grantId}?network_id=${networkId}`);
+    expect(rev.status).toBe(200);
+    const pullAfterRevoke = await mcpCall(ocV2.token, "pull_daemon_provider_snapshots", {
+      local_grants: {
+        boot_id: "kb_b1",
+        state: [{ grant_id: grantId, env_name: "PROVIDER_API_KEY", version: 2 }],
+      },
+    });
+    expect(pullAfterRevoke.body?.deletes).toEqual([{ grant_id: grantId, env_name: "PROVIDER_API_KEY" }]);
+  });
 });
