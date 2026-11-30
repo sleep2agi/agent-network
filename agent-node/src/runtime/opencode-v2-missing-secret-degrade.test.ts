@@ -15,6 +15,7 @@ import {
 } from "./opencode-v2-native-provider";
 import { openOpenCodeCopresenceRuntime, type OpenCodeCopresenceSession } from "./opencode-copresence/runtime";
 import { LAUNCH_HEALTH_FILE } from "./opencode-copresence/launcher-health";
+import { operateVaultGrants, readRevokedVaultKeyNames } from "./vault-grants";
 
 const FAKE_V2 = join(import.meta.dir, "opencode-copresence", "fixtures", "fake-opencode-v2.ts");
 
@@ -122,7 +123,33 @@ describe("OpenCode V2 real-process missing-secret restart degrade (P1 ①)", () 
       tmuxRunner: () => { throw new Error("tmux unused"); },
     })).rejects.toThrow(/P1_PRIMARY_SECRET/);
 
-    // 2. Restart degrade (allowMissingProviderCredentials=true): stays online, skips only `primary`
+    // 2. Record P1_PRIMARY_SECRET as revoked via vault-grants (upsert -> delete)
+    writeFileSync(join(workDir, "config.json"), JSON.stringify({ node_id: "node_p1_1", network_id: "net_p1_1" }), { mode: 0o600 });
+    operateVaultGrants(workDir, {
+      upserts: [{ grant_id: "g_pri", vault_key: "P1_PRIMARY_SECRET", env_name: "P1_PRIMARY_SECRET", version: 1, value: "sk-old-revoked" }],
+    });
+    operateVaultGrants(workDir, {
+      deletes: [{ grant_id: "g_pri", env_name: "P1_PRIMARY_SECRET" }],
+    });
+    const revokedKeys = new Set(readRevokedVaultKeyNames(workDir));
+    expect([...revokedKeys]).toEqual(["P1_PRIMARY_SECRET"]);
+
+    // 2b. Never-revoked typo key MUST NOT be silently skipped even when revoked allowlist is active!
+    await expect(openOpenCodeCopresenceRuntime({
+      backend: OPENCODE_V2_BACKEND,
+      cwd: projectDir,
+      workDir,
+      model: "primary/primary-model",
+      unsafeTools: true,
+      binary: fakeBin,
+      expectedVersion: "2.0.22",
+      providerEnvKeys: ["P1_PRIMARY_SECRET", "P1_BACKUP_SECRET"],
+      allowMissingProviderCredentials: false,
+      allowedMissingProviderCredentialKeys: new Set(["UNRELATED_REVOKED_KEY"]),
+      tmuxRunner: () => { throw new Error("tmux unused"); },
+    })).rejects.toThrow(/P1_PRIMARY_SECRET/);
+
+    // 2c. Restart degrade with revoked allowlist: stays online, skips only `primary` (revoked)
     let skipped: SkippedOpenCodeV2Provider[] = [];
     const session = await openOpenCodeCopresenceRuntime({
       backend: OPENCODE_V2_BACKEND,
@@ -133,7 +160,8 @@ describe("OpenCode V2 real-process missing-secret restart degrade (P1 ①)", () 
       binary: fakeBin,
       expectedVersion: "2.0.22",
       providerEnvKeys: ["P1_PRIMARY_SECRET", "P1_BACKUP_SECRET"],
-      allowMissingProviderCredentials: true,
+      allowMissingProviderCredentials: false,
+      allowedMissingProviderCredentialKeys: revokedKeys,
       onSkippedNativeProviders: (list) => { skipped = [...list]; },
       tmuxRunner: () => { throw new Error("tmux unused"); },
     });

@@ -1109,7 +1109,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         launcher_secrets_delegated: z.boolean().optional().catch(undefined),
         external_secret_server: z.boolean().optional().catch(undefined),
         missing_secret_keys: z.array(z.string()).optional().catch(undefined),
-        unavailable_models: z.array(z.string()).optional().catch(undefined),
+        missing_secret_key_reasons: z.unknown().optional(),
+        unavailable_models: z.unknown().optional(),
         respawn_secret_read_error: z.string().optional().catch(undefined),
         // RFC-026 §9.3 / #338 PR3 — daemon self-declare nested under
         // `daemon_capabilities` (canonical shape per existing hub reads
@@ -8202,6 +8203,21 @@ export function trustedConfigSnapshotForNode(
       .slice(0, 64);
     if (cleaned.length > 0) copy.missing_secret_keys = cleaned;
     else delete copy.missing_secret_keys;
+  }
+  if (copy.missing_secret_key_reasons && typeof copy.missing_secret_key_reasons === "object" && !Array.isArray(copy.missing_secret_key_reasons)) {
+    const cleanedReasons: Record<string, "revoked" | "never_set"> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(copy.missing_secret_key_reasons as Record<string, unknown>)) {
+      if (count >= 64) break;
+      if (/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) && (v === "revoked" || v === "never_set")) {
+        cleanedReasons[k] = v;
+        count += 1;
+      }
+    }
+    if (count > 0) copy.missing_secret_key_reasons = cleanedReasons;
+    else delete copy.missing_secret_key_reasons;
+  } else if ("missing_secret_key_reasons" in copy) {
+    delete copy.missing_secret_key_reasons;
   }
   if (Array.isArray(copy.unavailable_models)) {
     const cleaned = copy.unavailable_models

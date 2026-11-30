@@ -17,6 +17,7 @@ import {
   unavailableModelsForSkippedProviders,
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
+import { readRevokedVaultKeyNames } from "./runtime/vault-grants";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -707,6 +708,7 @@ const nodeSecretsDir = configFilePath && basename(configFilePath) === "config.js
 const LAUNCHER_SECRET_HANDSHAKE = resolveLauncherSecretHandshake(RAW_LAUNCHER_SECRET_HANDSHAKE, fileConfig.node_id);
 const IS_RESPAWNED_GENERATION = LAUNCHER_SECRET_HANDSHAKE.isRespawnedGeneration;
 const missingRespawnSecretKeys = new Set<string>(LAUNCHER_SECRET_HANDSHAKE.missingRespawnSecretKeys);
+const knownRevokedSecretKeys = new Set<string>(nodeSecretsDir ? readRevokedVaultKeyNames(nodeSecretsDir) : []);
 let opencodeSkippedProviders: SkippedOpenCodeV2Provider[] = [];
 let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
 let bootOuterEnvKeys: ReadonlySet<string> = new Set();
@@ -2286,14 +2288,26 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     loginDead: claudeLoginDead,
   });
   const activeMissingSecretKeys = [...missingRespawnSecretKeys].filter((k) => !process.env[k]).sort();
+  const missingSecretKeyReasons: Record<string, "revoked" | "never_set"> = {};
+  for (const k of activeMissingSecretKeys) {
+    missingSecretKeyReasons[k] = knownRevokedSecretKeys.has(k) ? "revoked" : "never_set";
+  }
+  const hasRevokedMissingKey = activeMissingSecretKeys.some((k) => missingSecretKeyReasons[k] === "revoked");
+  const hasNeverSetMissingKey = activeMissingSecretKeys.some((k) => missingSecretKeyReasons[k] === "never_set");
   const unavailableModels = unavailableModelsForSkippedProviders(opencodeSkippedProviders, opencodeEffectiveModel || MODEL);
   // #5867: Keep exact missing secret key names OUT of sessions.task (visible to normal members/viewers);
   // surface a key-name-free status message here and publish exact names only in admin-gated config_snapshot.
   const task = !baseTask && status === "idle" && getInFlightCount() === 0
     ? (activeMissingSecretKeys.length > 0 || unavailableModels.length > 0
       ? (unavailableModels.length > 0
-        ? `缺少运行所需密钥，模型 ${unavailableModels.join("、")} 暂不可用（请联系管理员重新授权）`
-        : "缺少运行所需密钥（请联系管理员重新授权）")
+        ? (hasRevokedMissingKey && !hasNeverSetMissingKey
+          ? `密钥已被吊销，模型 ${unavailableModels.join("、")} 暂不可用（请联系管理员重新授权）`
+          : `缺少运行所需密钥，模型 ${unavailableModels.join("、")} 暂不可用（请联系管理员重新授权）`)
+        : (hasNeverSetMissingKey && !hasRevokedMissingKey
+          ? "缺少从未配置过的运行密钥（请检查节点配置或联系管理员授权）"
+          : (hasRevokedMissingKey && !hasNeverSetMissingKey
+            ? "运行所需密钥已被吊销（请联系管理员重新授权）"
+            : "缺少运行所需密钥（含已吊销与未配置项，请联系管理员处理）")))
       : (respawnScopedReadError ? "密钥存储读取失败（节点保持在线等待恢复）" : baseTask))
     : baseTask;
   const activeSessionId = resolveReportedSessionId({
@@ -2420,7 +2434,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
             ? { launcher_secrets_delegated: true }
             : {}),
           ...(externalSecretServer ? { external_secret_server: true } : {}),
-          ...(activeMissingSecretKeys.length > 0 ? { missing_secret_keys: activeMissingSecretKeys } : {}),
+          ...(activeMissingSecretKeys.length > 0 ? {
+            missing_secret_keys: activeMissingSecretKeys,
+            missing_secret_key_reasons: missingSecretKeyReasons,
+          } : {}),
           ...(unavailableModels.length > 0 ? { unavailable_models: unavailableModels } : {}),
           ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
         };
@@ -5198,7 +5215,29 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       ...(borrowed ? { borrowedV1: borrowed } : {
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`, commhubToken: AUTH_TOKEN, commhubAlias: ALIAS,
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
-        allowMissingProviderCredentials: IS_RESPAWNED_GENERATION,
+        allowMissingProviderCredentials: false,
+        allowedMissingProviderCredentialKeys: (() => {
+          if (!IS_RESPAWNED_GENERATION) return undefined;
+          // Refresh from disk in case a revocation landed right before respawn; expand `_envRef` aliases.
+          if (nodeSecretsDir) {
+            for (const k of readRevokedVaultKeyNames(nodeSecretsDir)) knownRevokedSecretKeys.add(k);
+          }
+          const allowed = new Set<string>();
+          const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
+          for (const key of knownRevokedSecretKeys) {
+            if (!process.env[key]) {
+              allowed.add(key);
+              if (cfgEnv) {
+                for (const [aliasKey, val] of Object.entries(cfgEnv)) {
+                  if (val && typeof val === "object" && (val as { _envRef?: unknown })._envRef === key) {
+                    allowed.add(aliasKey);
+                  }
+                }
+              }
+            }
+          }
+          return allowed.size > 0 ? allowed : undefined;
+        })(),
         onSkippedNativeProviders: (skipped) => {
           opencodeSkippedProviders = [...skipped];
           const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
