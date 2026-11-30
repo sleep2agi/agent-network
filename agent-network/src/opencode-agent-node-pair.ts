@@ -295,7 +295,7 @@ export function resolveAgentNodePackageEntrypointFromPath(
         forbiddenRoots,
       );
     } catch (error: any) {
-      errors.push(String(error?.message ?? error).replace(/[\r\n]+/g, " ").slice(0, 200));
+      errors.push(String(error?.message ?? error).replace(/[\r\n]+/g, " ").slice(0, 500));
     }
   }
   throw new Error(

@@ -390,4 +390,43 @@ describe("preview version comparison and the newer-agent-node hint", () => {
     expect(agentNodeVersionRejectionMessage("2.5.0"))
       .toBe("resolved agent-node package is not a preview-channel candidate");
   });
+
+  test("resolveAgentNodePackageEntrypointFromPath preserves full newer-version hint without 200-char truncation", () => {
+    if (process.platform !== "linux" || process.getuid === undefined) {
+      return;
+    }
+    const userRoot = `/run/user/${process.getuid()}`;
+    mkdirSync(userRoot, { recursive: true, mode: 0o700 });
+    chmodSync(userRoot, 0o700);
+    const base = mkdtempSync(join(userRoot, "opencode-agent-node-newer-"));
+    try {
+      const pinned = OPENCODE_AGENT_NODE_VERSION;
+      const newer = bumpPreviewNumber(pinned, 1);
+      const pkgRoot = join(base, "global", "node_modules", "@sleep2agi", "agent-node");
+      const dist = join(pkgRoot, "dist");
+      mkdirSync(dist, { recursive: true, mode: 0o755 });
+      const entry = join(dist, "cli.js");
+      writeFileSync(entry, "#!/usr/bin/env node\n", { mode: 0o755 });
+      writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({
+        name: "@sleep2agi/agent-node",
+        version: newer,
+        publishConfig: { tag: "preview" },
+        bin: { "agent-node": "dist/cli.js" },
+      }), { mode: 0o644 });
+      const binDir = join(base, "global", "bin");
+      mkdirSync(binDir, { recursive: true, mode: 0o755 });
+      symlinkSync(entry, join(binDir, "agent-node"));
+
+      const thrown = messageOf(() => resolveAgentNodePackageEntrypointFromPath(
+        binDir,
+        OPENCODE_AGENT_NODE_SPEC,
+        pinned,
+      ));
+      expect(thrown).toContain(`newer than the pinned ${pinned}`);
+      expect(thrown).toContain(`either install @sleep2agi/agent-node@${pinned}`);
+      expect(thrown).toContain(`upgrade agent-network to the release paired with ${newer}`);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
