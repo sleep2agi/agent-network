@@ -47,6 +47,7 @@ import {
   resolveChildHome,
   type CreateNodeDeps,
 } from "./create-node-daemon.js";
+import { daemonCliLaunch } from "./daemon-cli-launch.js";
 import { writeCreatedOpencodeProfile } from "./opencode-create-profile.js";
 import { validScopedSecretKey } from "../shared/scoped-secret-contract.js";
 import { parseWindowsAclProbe, readWindowsAcl } from "../shared/private-file.js";
@@ -1316,7 +1317,8 @@ export async function handleCloneNodeDoorbell(
     next("fork_start");
     const launch = deps.spawnChild ?? ((bin: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) =>
       spawn(bin, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "ignore", "ignore"], detached: true }));
-    const child = launch(anetBin, ["node", "start", childDirName], launchOptions);
+    const plan = daemonCliLaunch(anetBin, ["node", "start", childDirName]);
+    const child = launch(plan.command, plan.args, launchOptions);
     childPid = child.pid || -1;
     if (childPid < 1) {
       if (child instanceof ChildProcess) child.once("error", () => {});

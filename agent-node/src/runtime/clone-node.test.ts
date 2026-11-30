@@ -77,7 +77,7 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
   "review cwd success", "review cwd rollback", "review config claude", "review config codex", "review config opencode",
   "review redact", "review private parent", "review replaced config", "review registry edit", "review scoped edit",
   "review no pid", "review publish collision", "review source directory", "detail missing pin", "detail writable bin",
-  "detail stale binding", "detail secrets_env", "detail copy_secrets", "detail write_config", "detail local warn"]) {
+  "detail stale binding", "detail secrets_env", "detail copy_secrets", "detail write_config", "detail local warn", "review Windows launch success"]) {
   test.skipIf(!process.getuid && ["review private parent", "review scoped edit", "detail writable bin", "detail copy_secrets"].includes(fault))(`Fork transaction: ${fault}`, async () => {
     const root = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-transaction-"));
     const home = join(root, "home"), daemon = join(home, "daemon");
@@ -104,6 +104,7 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
       : fault.startsWith("review stale") || fault.startsWith("review cwd") ? join(home, "old") : undefined }) + "\n";
     let publish: ReturnType<typeof spyOn> | undefined;
     let probe: ReturnType<typeof spyOn> | undefined;
+    let launchPlan: ReturnType<typeof spyOn> | undefined;
     try {
       put(join(srcDir, "config.json"), JSON.stringify({ node_id: "node_source", alias: "source", runtime,
         session: SESSION, token: SOURCE_TOKEN, network_id: "net_fixture", ...(fault === "codex_config" ? { codexCopresence: true } : {}) }));
@@ -146,6 +147,14 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
       _resetAnetBinAbsForTest();
       const before = forkSnapshot(root);
       const success = fault.startsWith("review ") && fault.endsWith(" success");
+      const windowsLaunch = fault === "review Windows launch success";
+      if (windowsLaunch) {
+        const cliLaunch = await import("./daemon-cli-launch.js");
+        const nativeLaunch = cliLaunch.daemonCliLaunch;
+        launchPlan = spyOn(cliLaunch, "daemonCliLaunch").mockImplementation(
+          (command: string, args: string[]) => nativeLaunch(command, args, "win32", process.execPath));
+      }
+      let launched: { command: string; args: string[] } | undefined;
       let registrationBeforeRollback: unknown = null;
       let configProbes = 0;
       let verificationProbes = 0;
@@ -183,7 +192,8 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
             clone: { source_node_id: "node_source", source_alias: "source", copy_session: true, copy_secrets: canCopySecrets,
               workdir_policy: share || fault === "review source directory" ? "share_source" : "new_empty" } };
         },
-        spawnChild: () => {
+        spawnChild: (command, args) => {
+          launched = { command, args };
           starts++;
           if (success) return { pid: process.pid, unref() {} } as ReturnType<typeof spawn>;
           if (fault === "review no pid") return { unref() {} } as ReturnType<typeof spawn>;
@@ -247,6 +257,7 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
         expect(starts).toBe(success || fault === "review no pid" ? 1 : 0);
         expect(existsSync(join(daemonDir, ".scoped-secrets.lock"))).toBe(false);
         if (success) {
+          if (windowsLaunch) expect(launched).toEqual({ command: process.execPath, args: [bin, "node", "start", "cloned"] });
           expect(acks[0]?.status).toBe("started");
           expect(JSON.parse(readFileSync(registry, "utf8")).cloned).toBe(cwd ? undefined : target);
         } else if (fault.startsWith("review config") || fault === "review source directory") {
@@ -285,6 +296,7 @@ for (const fault of ["session_copy", "seed_rules", "copy_skills", "write_config"
         expect(forkSnapshot(root)).not.toEqual(before);
       } else expect(forkSnapshot(root)).toEqual(before);
     } finally {
+      launchPlan?.mockRestore();
       publish?.mockRestore();
       probe?.mockRestore();
       for (const key of envKeys) {
