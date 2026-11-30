@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { claudeTranscriptPath, copySessionTranscript, verifyCloneSource } from "./clone-node.js";
@@ -104,7 +104,7 @@ win("B5 native: reject mismatched canonical identity, junction ancestors and uns
     expect(lstatSync(junction).isSymbolicLink()).toBe(true);
     register(root, source, nodeDir(junction));
     expect(() => verifyCloneSource(root, "source", id)).toThrow("source_path_unsafe");
-  } finally { rmSync(junction); }
+  } finally { rmdirSync(junction); }
   for (const path of [source + ":data", source + ".", source + " ", join(root, "NUL.txt"), "\\\\server\\share\\folder", "\\\\?\\" + source]) {
     expect(() => assertClonePath(path, true)).toThrow("source_path_unsafe");
   }
