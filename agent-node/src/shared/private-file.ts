@@ -48,6 +48,7 @@ const nameOf = (sid: string) => (SID_NAMES[sid] ? `${SID_NAMES[sid]} (${sid})` :
 
 /** The probe. The path arrives in an environment variable and is only ever used as a literal. */
 export const WINDOWS_ACL_PROBE = [
+  "$env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules')",
   "$ErrorActionPreference = 'Stop'",
   "$p = $env:ANET_PRIVATE_FILE_PATH",
   "$item = Get-Item -LiteralPath $p -Force",

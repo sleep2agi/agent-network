@@ -35,6 +35,7 @@ const judgeRaw = (raw: string) => {
 };
 const refused = (reason: string, detail: string) => ({ ok: false, reason, detail, currentUserSid: ME });
 
+
 describe("real Windows 11 probe output", () => {
   test("a tightened file (you + SYSTEM + Administrators) is private", () => {
     expect(judgeRaw(REAL_TIGHTENED)).toEqual({ ok: true });
@@ -96,6 +97,7 @@ describe("judgeWindowsAcl", () => {
 
 describe("the probe itself", () => {
   test("takes the path from the environment and only as a literal; reports SIDs, not names", () => {
+    expect(WINDOWS_ACL_PROBE.split("\n")[0]).toBe("$env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules')");
     expect(WINDOWS_ACL_PROBE).toContain("$p = $env:ANET_PRIVATE_FILE_PATH");
     expect(WINDOWS_ACL_PROBE.match(/-LiteralPath \$p/g)?.length).toBe(2);
     expect(WINDOWS_ACL_PROBE).not.toMatch(/-Path\b/);
