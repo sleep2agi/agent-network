@@ -137,15 +137,6 @@ function clearProvider(provider: AccountProviderKind): void {
   s.updatedAt = 0;
 }
 
-export function setAccountQuotaIdentity(provider: AccountProviderKind, rawAccountId: string | null): void {
-  const s = stateFor(provider, "none");
-  const next = rawAccountId ? String(rawAccountId).trim() || null : null;
-  if (s.rawAccountId !== next) {
-    clearProvider(provider);
-    s.rawAccountId = next;
-    s.everHadEvidence = true; // 有过账号信息 ⇒ 以后每次都要报（哪怕窗口空）
-  }
-}
 
 function mergeInto(state: ProviderState, incoming: QuotaWindow[], now: number): void {
   // 合并前先丢过期旧窗口：否则旧 resets_at / exhausted 会被带进新读数（第 5 轮 ③-2）。
@@ -166,6 +157,11 @@ export function ingestClaudeProviderMessage(message: unknown, now: Date = new Da
     if ((message as Record<string, unknown>).type !== "rate_limit_event") return false;
     const mapped = claudeRateLimitEventToWindows(message, now);
     if (mapped.length === 0) return false;
+    // 官方注释：这个事件只给 claude.ai 订阅用户。
+    //   · 当前是 api_key ⇒ 忽略，不改 loginState；
+    //   · 当前是 unknown（AccountInfo 字段缺失）⇒ 切到 claude 并标 logged_in。
+    if (activeClaudeProvider === "api_key") return false;
+    if (activeClaudeProvider === "unknown") activeClaudeProvider = "claude";
     const provider = activeClaudeProvider;
     const state = stateFor(provider, "claude_rate_limit_event");
     state.source = "claude_rate_limit_event";
@@ -223,17 +219,6 @@ export function ingestClaudeAccountInfo(info: unknown): boolean {
 }
 
 /** 登录态变化（登出清窗口与账号痕迹；不覆盖读数来源）。 */
-export function setAccountQuotaLoginState(provider: AccountProviderKind, loginState: AccountLoginState): void {
-  const s = stateFor(provider, "none");
-  s.loginState = loginState;
-  s.everHadEvidence = true;
-  if (loginState === "logged_out") {
-    s.windows = [];
-    s.rawAccountId = null;
-    s.accountEmail = null;
-    s.updatedAt = 0;
-  }
-}
 
 /** 说明 2：用**当前时间** vs resets_at；account 档无 resets_at 24 小时后过期。 */
 export function windowExpired(w: QuotaWindow, nowMs: number): boolean {
@@ -309,6 +294,8 @@ export function resetAccountQuotaCollectorForTests(): void {
   activeClaudeProvider = "claude";
   accountInfoSeen = false;
   firstNullDelivered = false;
+  pendingNullToken = null;
+  nullTokenSeq = 0;
 }
 
 export { accountFingerprint as __accountFingerprintForTests };

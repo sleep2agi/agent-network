@@ -2451,9 +2451,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? opencodeCopresenceSession : undefined;
   const variantReadback = variantSession?.variantConfigReadback
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
-  const heartbeatQuota = accountQuotaSnapshotForHeartbeat(RUNTIME, {
-    identity: { serverUrl: COMMHUB_URL, networkId: NETWORK_ID },
-  });
+  const snapshotSent = !configApplyDraining;
+  const heartbeatQuota = snapshotSent
+    ? accountQuotaSnapshotForHeartbeat(RUNTIME, { identity: { serverUrl: COMMHUB_URL, networkId: NETWORK_ID } })
+    : { field: {} };
   const heartbeatResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
@@ -2527,7 +2528,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     // #448 —— 分层健康(codex-app-server);旧 Hub 静默丢弃该键,不会拒整份上报。
     // #594 —— 上报用 reportedNodeHealth()(多带 codex_login);上面的 model_auth 闸门仍只看监视器那份。
     ...(reportedNodeHealth() ? { health: reportedNodeHealth() } : {}),
-    config_snapshot: configApplyDraining ? undefined : {
+    config_snapshot: snapshotSent ? {
       // #5910 —— 账号登录态 + 5h/周窗口（只读遥测；没有读数就不出现）。
       // #5910 —— 账号额度（只读遥测）：身份要带进快照，双网络时才能找到各自的盐。
       ...heartbeatQuota.field,
@@ -2629,12 +2630,13 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #4150-Build — the agent this node's bound session currently uses.
       ...(reportedAgentCurrent ? { opencode_agent_current: reportedAgentCurrent.agent } : {}),
       ...(catalogEndpoint ? { opencode_server: catalogEndpoint.url } : {}),
-    },
+    } : undefined,
   });
   // #5910 —— 心跳返回体同样带盐；记在内存里（不落盘、不进日志）。
   noteAccountQuotaReportResult(heartbeatResult, { serverUrl: COMMHUB_URL, networkId: NETWORK_ID });
   // 首次 null 的送达确认绑定这一次请求（register / draining 不带快照的上报不确认）。
-  confirmAccountQuotaSnapshotDelivered(heartbeatQuota.nullToken, heartbeatResult?.ok === true);
+  // 不带快照（draining）的这次上报不生成 token、也不确认送达。
+  confirmAccountQuotaSnapshotDelivered(snapshotSent ? heartbeatQuota.nullToken : undefined, heartbeatResult?.ok === true);
   return heartbeatResult;
 };
 // #672 — flip the dot now, without a task string. The sentence is written
@@ -4280,12 +4282,17 @@ async function processWithClaude(
                 accountInfoAsked = true;
                 const q: any = messages as any;
                 if (typeof q?.accountInfo === "function") {
+                  let timer: ReturnType<typeof setTimeout> | undefined;
                   void Promise.race([
                     q.accountInfo(),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error("accountInfo timeout")), 3000)),
+                    new Promise((_, reject) => {
+                      timer = setTimeout(() => reject(new Error("accountInfo timeout")), 3000);
+                      (timer as any)?.unref?.();
+                    }),
                   ]).then((info: unknown) => {
                     try { ingestClaudeAccountInfo(info); } catch { /* 只读遥测，失败忽略 */ }
-                  }).catch(() => { /* 失败忽略；节点保持 unknown */ });
+                  }).catch(() => { /* 失败忽略；节点保持 unknown */ })
+                    .finally(() => { if (timer) clearTimeout(timer); });
                 }
               }
               claudeSessionId = m.session_id;

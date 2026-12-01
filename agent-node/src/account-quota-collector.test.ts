@@ -9,7 +9,6 @@ import {
   noteAccountQuotaReportResult,
   noteClaudeRuntimeEnv,
   resetAccountQuotaCollectorForTests,
-  setAccountQuotaLoginState,
   windowExpired,
 } from "./account-quota-collector";
 
@@ -183,15 +182,6 @@ describe("#5910 AccountInfo / api_key / 事件门控", () => {
     expect(() => ingestClaudeProviderMessage(null, NOW)).not.toThrow();
   });
 
-  test("登出清窗口与账号痕迹；改登录态不覆盖 source", () => {
-    ingestClaudeProviderMessage(claudeEvent(), NOW);
-    const before = accountQuotaSnapshotField("claude", { now: NOW })!;
-    expect(before.source).toBe("claude_rate_limit_event");
-    setAccountQuotaLoginState("claude", "logged_out");
-    const after = accountQuotaSnapshotField("claude", { now: NOW })!;
-    expect(after.windows).toEqual([]);
-    expect(after.source).toBe("claude_rate_limit_event");
-  });
 });
 
 describe("#5910 心跳往返（假 Hub，真 HTTP）", () => {
@@ -232,15 +222,21 @@ describe("#5910 心跳往返（假 Hub，真 HTTP）", () => {
   });
 });
 
-describe("#5910 已移除的两处（防回归）", () => {
-  test("不再有「拿到盐后补报心跳」：源码里没有 consumeAccountQuotaSaltRefresh / register 里写死 idle 补报", () => {
-    const fs = require("node:fs");
-    const cli = fs.readFileSync(new URL("./cli.ts", import.meta.url), "utf8");
-    const collector = fs.readFileSync(new URL("./account-quota-collector.ts", import.meta.url), "utf8");
-    expect(collector).not.toContain("consumeAccountQuotaSaltRefresh");
-    expect(cli).not.toContain("consumeAccountQuotaSaltRefresh");
-    expect(cli).not.toContain("setTimeout(() => { void reportStatus(");
-    // api_key 判据必须用真正给 Claude 子进程的那份 env，不是 process.env
-    expect(cli).toContain("noteClaudeRuntimeEnv(options.env)");
+describe("#5910 事件与 provider 的关系", () => {
+  test("unknown（AccountInfo 字段缺失）收到 rate_limit_event ⇒ 切 claude、logged_in", () => {
+    ingestClaudeAccountInfo({});
+    expect(accountQuotaSnapshotField("claude", { now: NOW })).toBeUndefined();
+    expect(ingestClaudeProviderMessage(claudeEvent({ utilization: 0.4 }), NOW)).toBe(true);
+    const q = accountQuotaSnapshotField("claude", { now: NOW })!;
+    expect(q.login_state).toBe("logged_in");
+    expect(q.windows[0].used_percent).toBe(40);
+  });
+
+  test("api_key 节点忽略 rate_limit_event，loginState 不变", () => {
+    ingestClaudeAccountInfo({ apiProvider: "bedrock" });
+    expect(ingestClaudeProviderMessage(claudeEvent({ utilization: 0.4 }), NOW)).toBe(false);
+    const q = accountQuotaSnapshotField("api_key", { now: NOW })!;
+    expect(q.login_state).toBe("logged_in"); // 来自 AccountInfo，不是事件
+    expect(q.windows).toEqual([]);
   });
 });

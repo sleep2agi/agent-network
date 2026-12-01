@@ -23,6 +23,8 @@ async function main() {
 
   const WORK = mkdtempSync(join(tmpdir(), "aq-chain-"));
   const HOME = join(WORK, "home");
+  const HOME2 = join(WORK, "home2");
+  mkdirSync(HOME2, { recursive: true });
   const APP = join(WORK, "app");
   mkdirSync(HOME, { recursive: true });
   mkdirSync(join(APP, "node_modules"), { recursive: true });
@@ -43,6 +45,7 @@ async function main() {
 
   const reports: any[] = [];
   let taskDelivered = false;
+  let replyAt = 0;
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -61,6 +64,10 @@ async function main() {
           return ok({ ok: true, messages: [{ id: "msg-1", type: "task", content: "say hi", task_id: "task-1", from: "admin", from_session: "human:admin", priority: "normal", created_at: new Date().toISOString() }] });
         }
         return ok({ ok: true, messages: [] });
+      }
+      if (name === "send_reply" || name === "send_peer_reply") {
+        replyAt = Date.now();
+        return ok({ ok: true });
       }
       if (name === "get_task") {
         return ok({ ok: true, task: { task_id: "task-1", status: "delivered", content: "say hi", from: "admin" } });
@@ -117,12 +124,49 @@ async function main() {
       console.log(log.split("\n").filter(Boolean).slice(-12).join("\n"));
     }
     check("之后的心跳带指纹", sawFingerprint, `reports=${reports.length}`);
+    check("本轮结束时有回复", replyAt > 0);
   } finally {
     try { proc.kill("SIGTERM"); } catch {}
     await Bun.sleep(300);
     try { proc.kill("SIGKILL"); } catch {}
-    server.stop(true);
     writeFileSync(nodeLog, log);
+  }
+
+  // ④ accountInfo 永不返回：本轮不能被拖慢/挂住。
+  taskDelivered = false;
+  replyAt = 0;
+  const t0 = Date.now();
+  const slow = spawn("bun", ["cli.js", "--alias", "chain-node", "--config", cfg], {
+    cwd: APP,
+    env: {
+      ...process.env,
+      HOME: HOME2,
+      COMMHUB_URL: hub,
+      COMMHUB_TOKEN: "ntok_chain_fixture",
+      ANET_NETWORK_ID: "net_chain_fixture",
+      MODEL: "claude-sonnet-4-6",
+      ANET_STATUS_HEARTBEAT_MS: "700",
+      ANET_STATUS_HEARTBEAT_JITTER_MS: "0",
+      AQ_CHAIN_ACCOUNT_INFO: "never",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let slowLog = "";
+  slow.stdout.on("data", (b) => { slowLog += String(b); });
+  slow.stderr.on("data", (b) => { slowLog += String(b); });
+  try {
+    const until = Date.now() + 30_000;
+    while (Date.now() < until && replyAt === 0) await Bun.sleep(100);
+    check("accountInfo 永不返回时本轮仍按时结束", replyAt > 0 && Date.now() - t0 < 20_000, `elapsed=${Date.now() - t0}ms`);
+    if (!(replyAt > 0 && Date.now() - t0 < 10_000)) {
+      console.log("---- slow run log tail ----");
+      console.log(slowLog.split("\n").filter(Boolean).slice(0, 25).join("\n"));
+    }
+  } finally {
+    try { slow.kill("SIGTERM"); } catch {}
+    await Bun.sleep(300);
+    try { slow.kill("SIGKILL"); } catch {}
+    writeFileSync(join(WORK, "node2.log"), slowLog);
   }
 
   // 盐不得出现在 HOME 与全部日志里。
@@ -134,9 +178,24 @@ async function main() {
       else if (e.isFile()) { try { if (readFileSync(p, "utf8").includes(SALT)) leaks++; } catch {} }
     }
   };
-  scan(WORK);
+  scan(HOME);
+  scan(join(WORK, "home2"));
+  for (const f of ["node.log", "node2.log"]) if (existsSync(join(WORK, f))) { try { if (readFileSync(join(WORK, f), "utf8").includes(SALT)) leaks++; } catch {} }
   check("HOME 与日志里 0 命中盐", leaks === 0, `leaks=${leaks}`);
+  let emailLeaks = 0;
+  const scanEmail = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) scanEmail(p);
+      else if (e.isFile()) { try { if (readFileSync(p, "utf8").includes("chain@example.com")) emailLeaks++; } catch {} }
+    }
+  };
+  scanEmail(HOME);
+  scanEmail(join(WORK, "home2"));
+  for (const f of ["node.log", "node2.log"]) if (existsSync(join(WORK, f))) { try { if (readFileSync(join(WORK, f), "utf8").includes("chain@example.com")) emailLeaks++; } catch {} }
+  check("HOME 与日志里 0 命中 AccountInfo email 原文", emailLeaks === 0, `leaks=${emailLeaks}`);
 
+  server.stop(true);
   if (FAILS.length) { console.log(`RESULT FAIL ${FAILS.length}`); process.exit(1); }
   console.log("RESULT PASS account-quota-chain");
   rmSync(WORK, { recursive: true, force: true });
