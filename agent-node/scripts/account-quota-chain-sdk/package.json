@@ -1,0 +1,5 @@
+{
+  "name": "@anthropic-ai/claude-agent-sdk",
+  "version": "0.0.0-chain-fixture",
+  "main": "index.js"
+}

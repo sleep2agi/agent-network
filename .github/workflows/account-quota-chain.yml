@@ -1,0 +1,49 @@
+name: account quota chain
+
+# #5910 Node 半整链（负责人 2026-12-01）：真 agent-node 进程（dist/cli.js）+ 假 Hub（127.0.0.1 随机端口）
+# + 假 Claude SDK（fixture 包，不起真 CLI、不碰登录）+ 独立 HOME。
+# 断言假 Hub 收到的 report_status：首次 null → 事件后完整对象带窗口 → 之后带指纹；结束时 HOME 与日志 0 命中盐。
+on:
+  pull_request:
+    paths:
+      - "agent-node/src/account-quota*.ts"
+      - "agent-node/src/cli.ts"
+      - "agent-node/scripts/account-quota-chain*"
+      - ".github/workflows/account-quota-chain.yml"
+  push:
+    branches: [main]
+    paths:
+      - "agent-node/src/account-quota*.ts"
+      - "agent-node/src/cli.ts"
+      - "agent-node/scripts/account-quota-chain*"
+      - ".github/workflows/account-quota-chain.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chain:
+    name: real agent-node vs fake Hub (fake Claude SDK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.3.14
+      - name: Install agent-node deps
+        run: |
+          set -euo pipefail
+          cd agent-node
+          bun install --frozen-lockfile
+      - name: Build dist/cli.js
+        run: |
+          set -euo pipefail
+          cd agent-node
+          bun run build
+      - name: Run the chain
+        run: |
+          set -euo pipefail
+          cd agent-node
+          bun scripts/account-quota-chain.ts
