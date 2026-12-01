@@ -1,13 +1,17 @@
-// #5910 Node 半整链：真 agent-node 进程（dist/cli.js）+ 假 Hub + 假 Claude SDK。
-// 断言假 Hub 收到的 report_status：首次 null → 事件后完整对象带窗口 → 之后带指纹；
-// 结束对 HOME 与全部日志搜盐 0 命中。
-import { spawn, spawnSync } from "node:child_process";
+// #5910 Node 半整链：真 agent-node 进程（dist/cli.js，用 node 跑）+ 假 Hub + 假 Claude SDK。
+// 断言假 Hub 收到的 report_status：
+//   第一段：首次带快照的上报是 null → 之后完整窗口 → 再之后带指纹（按 reports 下标）；
+//   第二段（accountInfo 永不返回）：本轮照常结束、进程仍活着且后续心跳继续，SIGTERM 后 2s 内退出。
+// 结束对 HOME 与全部日志搜盐 / email 原文，0 命中；扫描器自带自检。
+// 子进程只带白名单 env，不继承本机真节点/生产凭据。
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dir, "..");
 const SALT = "d".repeat(64);
+const EMAIL = "chain@example.com";
 const FAILS: string[] = [];
 function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
@@ -24,8 +28,35 @@ function childEnv(home: string, extra: Record<string, string> = {}): NodeJS.Proc
   return { ...env, ...extra };
 }
 
+/** 递归扫描：返回命中数与读不了的文件数（读不了必须算失败，不能吞）。 */
+function scan(roots: string[], needle: string): { hits: number; errors: number } {
+  let hits = 0;
+  let errors = 0;
+  const walk = (p: string) => {
+    let entries;
+    try { entries = readdirSync(p, { withFileTypes: true }); } catch { errors++; return; }
+    for (const e of entries) {
+      const full = join(p, e.name);
+      if (e.isDirectory()) { walk(full); continue; }
+      if (!e.isFile()) continue;
+      let text: string;
+      try { text = readFileSync(full, "utf8"); } catch { errors++; continue; }
+      if (text.includes(needle)) hits++;
+    }
+  };
+  for (const r of roots) if (existsSync(r)) walk(r);
+  return { hits, errors };
+}
+
+function waitExit(proc: ChildProcess, ms: number): Promise<boolean> {
+  if (proc.exitCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const t = setTimeout(() => resolve(false), ms);
+    proc.once("exit", () => { clearTimeout(t); resolve(true); });
+  });
+}
+
 async function main() {
-  // dist 不存在就先 build（CI 也会先跑 build；本地直接可跑）。
   if (!existsSync(join(ROOT, "dist", "cli.js"))) {
     const b = spawnSync("bun", ["run", "build"], { cwd: ROOT, stdio: "inherit" });
     if (b.status !== 0) throw new Error("bun run build failed");
@@ -34,12 +65,11 @@ async function main() {
   const WORK = mkdtempSync(join(tmpdir(), "aq-chain-"));
   const HOME = join(WORK, "home");
   const HOME2 = join(WORK, "home2");
-  mkdirSync(HOME2, { recursive: true });
   const APP = join(WORK, "app");
   mkdirSync(HOME, { recursive: true });
+  mkdirSync(HOME2, { recursive: true });
   mkdirSync(join(APP, "node_modules"), { recursive: true });
   cpSync(join(ROOT, "dist", "cli.js"), join(APP, "cli.js"));
-  // 把 agent-node 的 node_modules 逐个软链过去，再把 @anthropic-ai 换成「假 SDK + 真平台包」。
   for (const entry of readdirSync(join(ROOT, "node_modules"))) {
     if (entry === "@anthropic-ai") continue;
     try { symlinkSync(join(ROOT, "node_modules", entry), join(APP, "node_modules", entry)); } catch {}
@@ -92,121 +122,114 @@ async function main() {
     hub, token: "ntok_chain_fixture", network_id: "net_chain_fixture",
     flags: { dangerouslySkipPermissions: true },
   }));
-  const nodeLog = join(WORK, "node.log");
-  const proc = spawn("node", ["cli.js", "--alias", "chain-node", "--config", cfg], {
-    cwd: APP,
-    env: childEnv(HOME, {
-      COMMHUB_URL: hub,
-      COMMHUB_TOKEN: "ntok_chain_fixture",
-      ANET_NETWORK_ID: "net_chain_fixture",
-      MODEL: "claude-sonnet-4-6",
-      ANET_STATUS_HEARTBEAT_MS: "700",
-      ANET_STATUS_HEARTBEAT_JITTER_MS: "0",
-    }),
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let log = "";
-  proc.stdout.on("data", (b) => { log += String(b); });
-  proc.stderr.on("data", (b) => { log += String(b); });
 
-  const deadline = Date.now() + 45_000;
-  let sawNull = false, sawWindows = false, sawFingerprint = false;
+  const start = (home: string, extra: Record<string, string>) => {
+    const proc = spawn("node", ["cli.js", "--alias", "chain-node", "--config", cfg], {
+      cwd: APP,
+      env: childEnv(home, {
+        COMMHUB_URL: hub,
+        COMMHUB_TOKEN: "ntok_chain_fixture",
+        ANET_NETWORK_ID: "net_chain_fixture",
+        MODEL: "claude-sonnet-4-6",
+        ANET_STATUS_HEARTBEAT_MS: "700",
+        ANET_STATUS_HEARTBEAT_JITTER_MS: "0",
+        ...extra,
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let log = "";
+    proc.stdout.on("data", (b) => { log += String(b); });
+    proc.stderr.on("data", (b) => { log += String(b); });
+    return { proc, log: () => log };
+  };
+
+  // ── 第一段：正常 accountInfo ───────────────────────────────
+  const first = start(HOME, {});
+  const nodeLog = join(WORK, "node.log");
+  let firstLog = "";
   try {
-    while (Date.now() < deadline) {
-      for (const r of reports) {
-        const snap = r?.config_snapshot;
-        if (!snap) continue;
-        if (snap.account_quota === null) sawNull = true;
-        if (snap.account_quota && Array.isArray(snap.account_quota.windows) && snap.account_quota.windows.some((w: any) => w.used_percent === 60)) sawWindows = true;
-        if (snap.account_quota && /^[0-9a-f]{16}$/.test(String(snap.account_quota.account_fingerprint ?? ""))) sawFingerprint = true;
-      }
-      if (sawNull && sawWindows && sawFingerprint) break;
-      await Bun.sleep(200);
-    }
-    check("事件后心跳带完整窗口（5h 60%）", sawWindows);
-    check("之后的心跳带指纹", sawFingerprint, `reports=${reports.length}`);
-    check("本轮结束时有回复", replyAt > 0);
-    // 顺序：第一份带快照的上报必须是 null，且必须先于任何窗口。
+    const deadline = Date.now() + 45_000;
+    while (Date.now() < deadline && replyAt === 0) await Bun.sleep(100);
+    // 再等一轮心跳，确保窗口/指纹都上过报
+    await Bun.sleep(1_600);
     const snaps = reports.filter((r) => r?.config_snapshot && "account_quota" in r.config_snapshot);
     const firstSnap = snaps[0];
     check("第一份带快照的上报是 account_quota: null", firstSnap?.config_snapshot?.account_quota === null, `snapshots=${snaps.length}`);
     const nullIdx = reports.indexOf(firstSnap);
     const firstWindowIdx = reports.findIndex((r) => Array.isArray(r?.config_snapshot?.account_quota?.windows) && r.config_snapshot.account_quota.windows.length > 0);
-    check("null 出现在任何窗口之前", nullIdx >= 0 && firstWindowIdx > nullIdx, `null@${nullIdx} window@${firstWindowIdx}`);
+    const firstFpIdx = reports.findIndex((r) => /^[0-9a-f]{16}$/.test(String(r?.config_snapshot?.account_quota?.account_fingerprint ?? "")));
+    check("顺序：null → 窗口 → 指纹（按 reports 下标）", nullIdx >= 0 && firstWindowIdx > nullIdx && firstFpIdx > firstWindowIdx, `null@${nullIdx} window@${firstWindowIdx} fp@${firstFpIdx}`);
+    const windowsOk = firstWindowIdx >= 0 && reports[firstWindowIdx].config_snapshot.account_quota.windows.some((w: any) => w.used_percent === 60);
+    check("事件后心跳带完整窗口（5h 60%）", windowsOk);
+    check("本轮结束时有回复", replyAt > 0);
   } finally {
-    try { proc.kill("SIGTERM"); } catch {}
-    await Bun.sleep(300);
-    try { proc.kill("SIGKILL"); } catch {}
-    writeFileSync(nodeLog, log);
+    first.proc.kill("SIGTERM");
+    await waitExit(first.proc, 5_000);
+    if (first.proc.exitCode === null) first.proc.kill("SIGKILL");
+    writeFileSync(nodeLog, first.log());
+    firstLog = first.log();
   }
 
-  // ④ accountInfo 永不返回：本轮不能被拖慢/挂住。
+  // ── 第二段：accountInfo 永不返回 ────────────────────────────
+  reports.length = 0;
   taskDelivered = false;
   replyAt = 0;
   const t0 = Date.now();
-  const slow = spawn("node", ["cli.js", "--alias", "chain-node", "--config", cfg], {
-    cwd: APP,
-    env: childEnv(HOME2, {
-      COMMHUB_URL: hub,
-      COMMHUB_TOKEN: "ntok_chain_fixture",
-      ANET_NETWORK_ID: "net_chain_fixture",
-      MODEL: "claude-sonnet-4-6",
-      ANET_STATUS_HEARTBEAT_MS: "700",
-      ANET_STATUS_HEARTBEAT_JITTER_MS: "0",
-      AQ_CHAIN_ACCOUNT_INFO: "never",
-    }),
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const slow = start(HOME2, { AQ_CHAIN_ACCOUNT_INFO: "never" });
+  const slowLogPath = join(WORK, "node2.log");
   let slowLog = "";
-  slow.stdout.on("data", (b) => { slowLog += String(b); });
-  slow.stderr.on("data", (b) => { slowLog += String(b); });
   try {
     const until = Date.now() + 30_000;
     while (Date.now() < until && replyAt === 0) await Bun.sleep(100);
-    check("accountInfo 永不返回时本轮仍按时结束", replyAt > 0 && Date.now() - t0 < 20_000, `elapsed=${Date.now() - t0}ms`);
-    if (!(replyAt > 0 && Date.now() - t0 < 10_000)) {
-      console.log("---- slow run log tail ----");
-      const tail = slowLog.split("\n").filter(Boolean).slice(0, 25).join("\n");
-      console.log(tail.includes(SALT) || tail.includes("chain@example.com") ? "(node log tail withheld: contains salt/email)" : tail);
-    }
+    const turnMs = Date.now() - t0;
+    check("accountInfo 永不返回时本轮仍按时结束", replyAt > 0 && turnMs < 20_000, `elapsed=${turnMs}ms`);
+
+    // 本轮结束后进程还活着、心跳还在来
+    const reportsAtTurnEnd = reports.length;
+    await Bun.sleep(2_500);
+    const alive = slow.proc.exitCode === null && !slow.proc.killed;
+    check("本轮结束后进程仍活着，且后续心跳继续", alive && reports.length > reportsAtTurnEnd, `reports ${reportsAtTurnEnd}→${reports.length}`);
+
+    // SIGTERM 后 2s 内退出（验证 accountInfo 定时器 unref / clearTimeout）
+    const termAt = Date.now();
+    slow.proc.kill("SIGTERM");
+    const exited = await waitExit(slow.proc, 2_000);
+    const exitMs = Date.now() - termAt;
+    check("SIGTERM 后 2s 内退出", exited && exitMs < 2_000, `exit=${exitMs}ms`);
+    if (!exited) slow.proc.kill("SIGKILL");
   } finally {
-    try { slow.kill("SIGTERM"); } catch {}
-    await Bun.sleep(300);
-    try { slow.kill("SIGKILL"); } catch {}
-    writeFileSync(join(WORK, "node2.log"), slowLog);
+    if (slow.proc.exitCode === null) slow.proc.kill("SIGKILL");
+    writeFileSync(slowLogPath, slow.log());
+    slowLog = slow.log();
   }
 
-  // 盐不得出现在 HOME 与全部日志里。
-  // 先自检扫描器：写一个盐进去必须扫得到，再删掉。
-  const selfCheck = join(HOME, "leak-selfcheck.txt");
-  writeFileSync(selfCheck, SALT);
-  const selfCheckFound = readFileSync(selfCheck, "utf8").includes(SALT);
-  rmSync(selfCheck, { force: true });
-  check("泄漏扫描自检（写进去的盐能扫到）", selfCheckFound);
-  let leaks = 0;
-  const scan = (dir: string) => {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      const p = join(dir, e.name);
-      if (e.isDirectory()) scan(p);
-      else if (e.isFile()) { try { if (readFileSync(p, "utf8").includes(SALT)) leaks++; } catch {} }
+  // ── 泄漏扫描：自检 + 正式扫描 ───────────────────────────────
+  const selfDir = join(HOME, "selfcheck");
+  mkdirSync(selfDir, { recursive: true });
+  const selfFile = join(selfDir, "leak-selfcheck.txt");
+  writeFileSync(selfFile, `${SALT}\n${EMAIL}\n`);
+  const selfSalt = scan([selfDir], SALT);
+  const selfEmail = scan([selfDir], EMAIL);
+  check("泄漏扫描自检：盐命中 1", selfSalt.hits === 1 && selfSalt.errors === 0, `hits=${selfSalt.hits} errors=${selfSalt.errors}`);
+  check("泄漏扫描自检：email 命中 1", selfEmail.hits === 1 && selfEmail.errors === 0, `hits=${selfEmail.hits} errors=${selfEmail.errors}`);
+  rmSync(selfDir, { recursive: true, force: true });
+
+  const roots = [HOME, HOME2, nodeLog, slowLogPath];
+  const saltScan = scan(roots, SALT);
+  check("HOME 与日志里 0 命中盐（读失败也算红）", saltScan.hits === 0 && saltScan.errors === 0, `hits=${saltScan.hits} errors=${saltScan.errors}`);
+  const emailScan = scan(roots, EMAIL);
+  check("HOME 与日志里 0 命中 email 原文（读失败也算红）", emailScan.hits === 0 && emailScan.errors === 0, `hits=${emailScan.hits} errors=${emailScan.errors}`);
+
+  // 失败时的日志尾部：先过同一扫描，含盐/邮箱就不打印。
+  if (FAILS.length) {
+    const unsafe = `${firstLog}\n${slowLog}`;
+    if (unsafe.includes(SALT) || unsafe.includes(EMAIL)) {
+      console.log("(node log tail withheld: contains salt/email)");
+    } else {
+      console.log("---- node2.log tail ----");
+      console.log(slowLog.split("\n").filter(Boolean).slice(0, 25).join("\n"));
     }
-  };
-  scan(HOME);
-  scan(join(WORK, "home2"));
-  for (const f of ["node.log", "node2.log"]) if (existsSync(join(WORK, f))) { try { if (readFileSync(join(WORK, f), "utf8").includes(SALT)) leaks++; } catch {} }
-  check("HOME 与日志里 0 命中盐", leaks === 0, `leaks=${leaks}`);
-  let emailLeaks = 0;
-  const scanEmail = (dir: string) => {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      const p = join(dir, e.name);
-      if (e.isDirectory()) scanEmail(p);
-      else if (e.isFile()) { try { if (readFileSync(p, "utf8").includes("chain@example.com")) emailLeaks++; } catch {} }
-    }
-  };
-  scanEmail(HOME);
-  scanEmail(join(WORK, "home2"));
-  for (const f of ["node.log", "node2.log"]) if (existsSync(join(WORK, f))) { try { if (readFileSync(join(WORK, f), "utf8").includes("chain@example.com")) emailLeaks++; } catch {} }
-  check("HOME 与日志里 0 命中 AccountInfo email 原文", emailLeaks === 0, `leaks=${emailLeaks}`);
+  }
 
   server.stop(true);
   if (FAILS.length) { console.log(`RESULT FAIL ${FAILS.length}`); process.exit(1); }
