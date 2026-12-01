@@ -154,6 +154,8 @@ async function main() {
 
     const cfgA = join(WORK, "config-a.json");
     const nodeA = launch(HOME, ntA!, netA, aliasA, cfgA);
+    await Bun.sleep(2_000);
+    check("节点 A 进程没有立刻退出", nodeA.p.exitCode === null, `exit=${nodeA.p.exitCode} log=${nodeA.log().split("\n").filter(Boolean).slice(0, 3).join(" | ").slice(0, 300)}`);
     nodeALog = nodeA.log();
     try {
       // 等节点出现在 /api/nodes
