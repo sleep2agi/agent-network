@@ -9,12 +9,22 @@ const exec = promisify(execFile);
 
 export const forkKey = `sk-ci-${randomUUID()}`;
 const seen = new Map<string, { marker: boolean; at: number }[]>();
-const turns = new Map<string, { marker: string; busy: boolean }>();
+type BusyStream = { openedAt: number; release: () => void };
+type BusyTurn = {
+  pending: Set<BusyStream>; first?: BusyStream; opened: number; released: number;
+  closed: number; timedOut: number; requests: number; releaseAt?: number; lastByteAt?: number;
+};
+const turns = new Map<string, { marker: string; busy?: BusyTurn }>();
 let codexHits = 0;
 type AuthCounts = Record<"NONE" | "MATCH" | "MISMATCH", number>;
 let codexAuthCounts: AuthCounts | undefined;
-let release: (() => void) | undefined;
-export function releaseBusy() { release?.(); }
+export function releaseBusy() {
+  for (const { busy } of turns.values()) {
+    if (!busy) continue;
+    busy.releaseAt ??= performance.now();
+    for (const stream of busy.pending) stream.release();
+  }
+}
 
 export async function forkModel(req: Request): Promise<Response> {
   const path = new URL(req.url).pathname;
@@ -27,13 +37,21 @@ export async function forkModel(req: Request): Promise<Response> {
   if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 10 });
   if (req.method !== "POST") return Response.json({ object: "list", data: [] });
   if (path !== "/v1/messages" && path !== "/v1/responses") return new Response(null, { status: 404 });
-  const body = await req.json() as { model: string; stream?: boolean };
+  const body = await req.json() as { model: string; stream?: boolean; messages?: { role: string; content: unknown }[] };
   const text = JSON.stringify(body);
   const turn = [...turns.keys()].reverse().find(id => text.includes(id));
   if (turn) {
     const item = turns.get(turn)!;
     seen.set(turn, [...(seen.get(turn) ?? []), { marker: text.includes(item.marker), at: Date.now() }]);
   }
+  // History, title and summary calls may quote the marker. Only a standalone
+  // dispatched task line in the final user message can open a busy stream.
+  const lastUser = Array.isArray(body.messages) ? body.messages.findLast(message => message.role === "user")?.content : undefined;
+  const userText = typeof lastUser === "string" ? [lastUser] : Array.isArray(lastUser)
+    ? lastUser.filter(block => block?.type === "text" && typeof block.text === "string").map(block => block.text as string) : [];
+  const busy = path === "/v1/messages" && turn ? turns.get(turn)?.busy : undefined;
+  if (busy) busy.requests++;
+  const hold = busy && userText.some(part => part.split(/\r?\n/).some(line => line.trim() === `${turn}. Reply normally, no tools.`)) ? busy : undefined;
   const reply = `FIXTURE_REPLY_${turn ?? "aux"}`;
   const id = `fixture_${randomUUID()}`;
   const message = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null,
@@ -44,19 +62,41 @@ export async function forkModel(req: Request): Promise<Response> {
     usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 } };
   if (!body.stream) return Response.json(path === "/v1/messages"
     ? { ...message, stop_reason: "end_turn", content: [{ type: "text", text: reply }] } : response);
-  return new Response(new ReadableStream({ async start(controller) {
+  let clientClosed = false;
+  let finished = false;
+  let cancelHold: (() => void) | undefined;
+  const disconnected = () => {
+    if (finished || clientClosed || !cancelHold || !hold) return;
+    clientClosed = true;
+    hold.closed++;
+    cancelHold();
+  };
+  return new Response(new ReadableStream({ cancel: disconnected, async start(controller) {
     const send = (type: string, value: object) => controller.enqueue(new TextEncoder().encode(
       `event: ${type}\ndata: ${JSON.stringify({ ...value, type })}\n\n`));
     if (path === "/v1/messages") {
       send("message_start", { message });
       send("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
-      if (turn && turns.get(turn)?.busy) {
+      if (hold) {
+        hold.opened++;
         send("content_block_delta", { index: 0, delta: { type: "text_delta", text: "streaming " } });
         const released = await new Promise<boolean>(resolve => {
-          const deadline = setTimeout(() => { release = undefined; resolve(false); }, 90000);
-          release = () => { clearTimeout(deadline); release = undefined; resolve(true); };
+          const finish = (ok: boolean) => { clearTimeout(deadline); hold.pending.delete(stream); resolve(ok); };
+          const stream = { openedAt: performance.now(), release: () => { hold.released++; finish(true); } };
+          const deadline = setTimeout(() => { hold.timedOut++; finish(false); }, 90000);
+          hold.first ??= stream;
+          hold.pending.add(stream);
+          cancelHold = () => finish(false);
+          req.signal.addEventListener("abort", disconnected, { once: true });
+          if (req.signal.aborted) disconnected();
+          else if (hold.releaseAt !== undefined) stream.release();
         });
-        if (!released) { controller.close(); return; }
+        if (!released || clientClosed) {
+          finished = true;
+          req.signal.removeEventListener("abort", disconnected);
+          if (!clientClosed) controller.close();
+          return;
+        }
       }
       send("content_block_delta", { index: 0, delta: { type: "text_delta", text: reply } });
       send("content_block_stop", { index: 0 });
@@ -73,6 +113,9 @@ export async function forkModel(req: Request): Promise<Response> {
       send("response.completed", { response });
     }
     controller.close();
+    finished = true;
+    if (hold) hold.lastByteAt = performance.now();
+    req.signal.removeEventListener("abort", disconnected);
   } }), { headers: { "Content-Type": "text/event-stream" } });
 }
 
@@ -210,7 +253,7 @@ export async function forkTurns(input: {
   }
   const send = async (alias: string, marker: string, source: boolean, busy = false) => {
     const turn = `TURN_${randomUUID()}`;
-    turns.set(turn, { marker, busy });
+    turns.set(turn, { marker, busy: busy ? { pending: new Set(), opened: 0, released: 0, closed: 0, timedOut: 0, requests: 0 } : undefined });
     const result = await mcp("send_task", { alias, task: `${turn}. Reply normally, no tools.${source ? ` Remember ${marker}.` : ""}` });
     assert(result.ok && (result.task_id ?? result.message_id), "Hub dispatch rejected");
     return { turn, task: result.task_id ?? result.message_id };
@@ -323,53 +366,87 @@ export async function forkTurns(input: {
       writeFileSync(registry, JSON.stringify(entries) + "\n", { mode: 0o600 });
     }
     const before = statSync(file).size;
+    const pidFile = join(nodeDir(cwd, alias), ".pid");
+    const readPid = () => {
+      try {
+        const text = readFileSync(pidFile, "utf8").trim();
+        return /^[1-9]\d{0,8}$/.test(text) ? Number(text) : undefined;
+      } catch { return undefined; }
+    };
+    const pid = busy ? readPid() : undefined;
+    const sourceAlive = () => {
+      if (!pid || pid <= 1 || readPid() !== pid) return false;
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    };
     const busyTask = busy ? await send(alias, marker, false, true) : undefined;
-    if (busyTask) await wait(async () => Boolean(release && seen.has(busyTask.turn) && statSync(file).size > before), "busy source stream and archive growth", 20000);
-    const requested = Date.now();
-    const fork = await mcp("clone_node", { source_node_id: source.node_id, daemon_node_id: daemonId, name: childName,
-      copy_session: copy, copy_secrets: false, copy_skills: false, copy_rules: false, workdir_policy: policy });
-    if (!fork.ok || !fork.request_id) {
-      const error = fork.error;
-      log(`${label}: hub_fork_error=${typeof error === "string" && /^[a-z_]+$/.test(error) && hubForkErrors.has(error) ? error : "UNKNOWN"}`);
-    }
-    assert(fork.ok && fork.request_id, "Hub Fork rejected");
-    await wait(async () => {
-      const state = input.createStatus(fork.request_id);
-      if (state && daemonForkStatuses.has(state.status)) {
-        const code = daemonForkErrorCode(state.error);
-        const detail = volumeProbeDetail(state.error);
-        log(`${label}: daemon_fork_status=${state.status}; daemon_fork_error=${code}${detail ? `; volume_probe=${detail}` : ""}`);
-        throw Error("daemon Fork failed");
+    const streams = busyTask ? turns.get(busyTask.turn)!.busy! : undefined;
+    const mainPending = () => Boolean(streams?.first && streams.pending.has(streams.first));
+    let releaseSize: number | undefined;
+    const forkAndTurn = async () => {
+      if (streams) await wait(async () => mainPending() && sourceAlive() && statSync(file).size > before, "busy source stream and archive growth", 20000);
+      const requested = performance.now();
+      const fork = await mcp("clone_node", { source_node_id: source.node_id, daemon_node_id: daemonId, name: childName,
+        copy_session: copy, copy_secrets: false, copy_skills: false, copy_rules: false, workdir_policy: policy });
+      if (!fork.ok || !fork.request_id) {
+        const error = fork.error;
+        log(`${label}: hub_fork_error=${typeof error === "string" && /^[a-z_]+$/.test(error) && hubForkErrors.has(error) ? error : "UNKNOWN"}`);
       }
-      return state?.status === "succeeded" ? true : null;
-    }, "Fork Hub registration", 35000);
-    const child = await online(childName);
-    assert.notEqual(child.node_id, source.node_id, "Fork reused source node ID");
-    const target = policy === "share_source" ? cwd : join(work, "clone-work", childName);
-    const resumed = session(target, childName, codex);
-    if (copy) assert.equal(resumed?.id, original.id, "Fork lost the source session before the first child turn");
-    else assert.notEqual(resumed?.id, original.id, "copy_session=false reused the source session ID");
-    let childProvider: "GLOBAL_HOME" | "NODE_CODEX_HOME" = "GLOBAL_HOME";
-    if (codex) {
-      // A copied rollout creates node-local CODEX_HOME, but Fork does not copy
-      // config.toml. Seed only the fixture endpoint, after checking the resume ID.
-      const childHome = join(nodeDir(target, childName), "codex-home");
-      if (copy) assert(existsSync(childHome), "Fork did not create the rollout home");
-      if (existsSync(childHome)) {
-        seedCodexProvider(childHome);
-        childProvider = "NODE_CODEX_HOME";
+      assert(fork.ok && fork.request_id, "Hub Fork rejected");
+      await wait(async () => {
+        const state = input.createStatus(fork.request_id);
+        if (state && daemonForkStatuses.has(state.status)) {
+          const code = daemonForkErrorCode(state.error);
+          const detail = volumeProbeDetail(state.error);
+          log(`${label}: daemon_fork_status=${state.status}; daemon_fork_error=${code}${detail ? `; volume_probe=${detail}` : ""}`);
+          throw Error("daemon Fork failed");
+        }
+        return state?.status === "succeeded" ? true : null;
+      }, "Fork Hub registration", 35000);
+      const child = await online(childName);
+      assert.notEqual(child.node_id, source.node_id, "Fork reused source node ID");
+      const target = policy === "share_source" ? cwd : join(work, "clone-work", childName);
+      const resumed = session(target, childName, codex);
+      if (copy) assert.equal(resumed?.id, original.id, "Fork lost the source session before the first child turn");
+      else assert.notEqual(resumed?.id, original.id, "copy_session=false reused the source session ID");
+      let childProvider: "GLOBAL_HOME" | "NODE_CODEX_HOME" = "GLOBAL_HOME";
+      if (codex) {
+        // A copied rollout creates node-local CODEX_HOME, but Fork does not copy
+        // config.toml. Seed only the fixture endpoint, after checking the resume ID.
+        const childHome = join(nodeDir(target, childName), "codex-home");
+        if (copy) assert(existsSync(childHome), "Fork did not create the rollout home");
+        if (existsSync(childHome)) {
+          seedCodexProvider(childHome);
+          childProvider = "NODE_CODEX_HOME";
+        }
       }
-    }
-    if (busyTask) {
-      const active = await status(busyTask.task);
-      const at = seen.get(busyTask.turn)?.[0]?.at;
-      assert(release && at && at <= requested && !["replied", "failed", "cancelled"].includes(active.status), "source no longer busy at Fork registration");
-    }
-    const sent = codex ? await codexTurn(label, "child", childProvider, childName, marker) : await send(childName, marker, false);
-    if (!codex) await reply(sent);
-    const requests = seen.get(sent.turn) ?? [];
-    assert(requests.length && (copy ? requests.some(x => x.marker) : requests.every(x => !x.marker)), "child model input canary expectation failed");
-    if (busyTask) { assert(release, "busy stream expired before child reply"); releaseBusy(); await reply(busyTask); }
+      if (busyTask) {
+        const active = await status(busyTask.task);
+        assert(mainPending() && sourceAlive() && streams!.first!.openedAt <= requested && !["replied", "failed", "cancelled"].includes(active.status), "source no longer busy at Fork registration");
+      }
+      const sent = codex ? await codexTurn(label, "child", childProvider, childName, marker) : await send(childName, marker, false);
+      if (!codex) await reply(sent);
+      const requests = seen.get(sent.turn) ?? [];
+      assert(requests.length && (copy ? requests.some(x => x.marker) : requests.every(x => !x.marker)), "child model input canary expectation failed");
+      if (busyTask) {
+        assert(mainPending() && sourceAlive(), "main busy stream expired before child reply");
+        releaseSize = statSync(file).size;
+        releaseBusy();
+        await reply(busyTask);
+      }
+      return child;
+    };
+    const child = await forkAndTurn().finally(async () => {
+      if (!busyTask || !streams) return;
+      const [task, session] = await Promise.all([
+        status(busyTask.task).then(row => row?.status).catch(() => undefined),
+        mcp("get_session_status", { alias }).then(row => row?.session?.node_id === source.node_id ? row.session.status : undefined).catch(() => undefined),
+      ]);
+      const allow = (value: unknown, permitted: string[]) => typeof value === "string" && permitted.includes(value) ? value : "UNKNOWN";
+      let grew = false;
+      try { grew = releaseSize !== undefined && statSync(file).size > releaseSize; } catch { /* file missing */ }
+      const ms = streams.releaseAt === undefined || streams.lastByteAt === undefined ? "NONE" : Math.round(streams.lastByteAt - streams.releaseAt);
+      log(`${label}: busy_streams_opened=${streams.opened}; busy_streams_released=${streams.released}; busy_streams_closed_by_client=${streams.closed}; busy_streams_timed_out=${streams.timedOut}; busy_turn_requests=${streams.requests}; release_to_last_byte_enqueued_ms=${ms}; task_status=${allow(task, ["created", "delivered", "acked", "running", "replied", "failed", "cancelled", "expired"])}; source_session_status=${allow(session, ["idle", "working", "blocked", "error", "waiting_input", "offline"])}; source_alive=${sourceAlive() ? "YES" : "NO"}; transcript_grew_after_release=${grew ? "YES" : "NO"}`);
+    });
     if (process.platform === "win32" && label === "claude-negative") {
       const refused = await mcp("clone_node", { source_node_id: source.node_id, daemon_node_id: daemonId,
         name: "dst-secret-refused", copy_session: false, copy_secrets: true, workdir_policy: "share_source" });
@@ -417,10 +494,13 @@ export async function forkTurns(input: {
   await cell("claude-underscore", "share_source", true, false, false, false, "underscore");
   await cell("claude-long", "share_source", true, false, false, false, "long");
   await cell("claude-spelling", "share_source", true, false, true);
-  await cell("claude-busy", "new_empty", true, false, false, true);
+  const busyLabels = Array.from({ length: 5 }, (_, i) => `claude-busy-${i + 1}`);
+  for (const label of busyLabels) await cell(label, "new_empty", true, false, false, true);
+  assert(busyLabels.every(label => passed.has(label)), "native Claude busy Fork requires 5/5 PASS");
+  log("claude-busy: PASS 5/5");
   if (windows) {
     const required = ["claude-windows-explicit-secrets", "claude-negative", "claude-new", "claude-share", "claude-underscore",
-      "claude-spelling", "claude-busy", "codex-windows-create-refusal"];
+      "claude-spelling", ...busyLabels, "codex-windows-create-refusal"];
     if (!windowsLongMaxPath) required.push("claude-long");
     const missing = required.filter(label => !passed.has(label));
     if (missing.length) log(`windows-fork-required: FAIL; missing=${missing.join(",")}`);
