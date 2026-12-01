@@ -7,7 +7,7 @@ import { dirname, join, resolve, win32 } from "node:path";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { executables, isolateForkClient } from "./fork-network";
-import { forkKey, forkModel, forkTurns, releaseBusy } from "./fork-turns";
+import { forkKey, forkModel, forkTurns, prepareWindowsSpelling, releaseBusy } from "./fork-turns";
 import { codexSdkEvidence, installCodexEvidence } from "./codex-evidence";
 
 const exec = promisify(execFile);
@@ -189,6 +189,7 @@ function stopTree(pid: number) {
 }
 try {
   let codex: string | undefined;
+  let windowsSpelling: ReturnType<typeof prepareWindowsSpelling> | undefined;
   if (forkMode) {
     for (const key of ["TMPDIR", "TEMP", "TMP", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"]) {
       const dir = join(root, `isolated-${key.toLowerCase()}`);
@@ -248,6 +249,7 @@ try {
         await aclEvidence("before_full", sample, command, fullProbeEnv);
       }
     }
+    if (process.platform === "win32") windowsSpelling = prepareWindowsSpelling(work, env.SystemRoot!, forkLog);
     launchDaemon = await isolateForkClient({ root, node, binaries: process.platform === "win32" ? executables(root) : [], env,
       model: vendor.port!, hub: hub.port, log: forkLog });
     if (process.platform === "win32") {
@@ -413,7 +415,7 @@ try {
   }, "daemon online");
   if (forkMode) {
     const { db } = await import("../../server/src/db.js");
-    await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, systemRoot: env.SystemRoot, log: forkLog,
+    await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, windowsSpelling, log: forkLog,
       observeCodexNegative: process.platform === "darwin" ? () => {
         const file = join(root, "codex-sdk-evidence.private");
         installCodexEvidence(join(prefix, "agent-node"), file);

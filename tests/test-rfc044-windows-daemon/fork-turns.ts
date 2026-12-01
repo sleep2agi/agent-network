@@ -119,9 +119,56 @@ function archive(home: string, cwd: string, alias: string, codex: boolean, id: s
   catch { return undefined; }
 }
 
+type SpellingFixture = { cwd: string; registered: string; dev: bigint; ino: bigint };
+function spellingTrace(log: (event: string) => void) {
+  const start = (stage: string) => log(`claude-spelling: stage=${stage}`);
+  const fail = (stage: string, error: unknown) => {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    const safe = code === "ERR_ASSERTION" ? "ASSERT" : code && ["ETIMEDOUT", "ENOENT", "EACCES", "EPERM"].includes(code) ? code : "OTHER";
+    log(`claude-spelling: stage=${stage}; failure=${safe}`);
+  };
+  function step<T>(stage: string, fn: () => T): T {
+    start(stage);
+    try { return fn(); } catch (error) { fail(stage, error); throw error; }
+  }
+  return { start, fail, step };
+}
+
+function checkSpellingIdentity(trace: ReturnType<typeof spellingTrace>, cwd: string, registered: string, original?: SpellingFixture) {
+  const [a, b] = trace.step("STAT", () => [statSync(cwd, { bigint: true }), statSync(registered, { bigint: true })] as const);
+  trace.step("IDENTITY", () => {
+    assert(a.isDirectory() && b.isDirectory() && a.dev !== 0n && a.ino !== 0n && a.ino === b.ino && a.dev === b.dev);
+    if (original) assert(a.dev === original.dev && a.ino === original.ino, "source identity changed during Fork turn");
+  });
+  return { cwd, registered, dev: a.dev, ino: a.ino };
+}
+
+export function prepareWindowsSpelling(work: string, systemRoot: string, log: (event: string) => void): SpellingFixture | null {
+  const trace = spellingTrace(log);
+  const project = join(dirname(work), "LongFixtureProject");
+  trace.step("MKDIR", () => mkdirSync(project, { mode: 0o700 }));
+  const cwd = trace.step("REALPATH", () => realpathSync.native(project));
+  const system32 = join(systemRoot, "System32");
+  const shortName = () => basename(execFileSync(join(system32, "cmd.exe"),
+    ["/d", "/c", `for %I in (${basename(cwd)}) do @echo %~sI`], {
+      cwd: dirname(cwd), encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+    }).trim());
+  let short = trace.step("SHORT_1", shortName);
+  if (!/~\d+$/i.test(short)) {
+    try {
+      trace.step("SETSHORT", () => execFileSync(join(system32, "fsutil.exe"), ["file", "setshortname", cwd, "LONGFI~1"], { stdio: "ignore", timeout: 5000 }));
+    } catch (error) {
+      // A nonzero exit can mean short-name creation is unavailable; a timeout is a failed probe.
+      if (typeof (error as { status?: unknown } | undefined)?.status !== "number" || (error as NodeJS.ErrnoException).code === "ETIMEDOUT") throw error;
+    }
+    short = trace.step("SHORT_2", shortName);
+  }
+  return /~\d+$/i.test(short) ? checkSpellingIdentity(trace, cwd, join(dirname(cwd), short)) : null;
+}
+
 export async function forkTurns(input: {
   mcp: Mcp; wait: Wait; daemonId: string; work: string; home: string; codex?: string;
-  systemRoot?: string; log: (event: string) => void;
+  windowsSpelling?: SpellingFixture | null; log: (event: string) => void;
   observeCodexNegative?: () => () => void;
   createStatus: (id: string) => { status: string; error: string | null } | null;
   stopStatus: (id: string) => string | null;
@@ -159,17 +206,8 @@ export async function forkTurns(input: {
     let cwd = work;
     let registered: string | undefined;
     const traceSpelling = spelling && process.platform === "win32";
-    const stageStart = (stage: string) => { if (traceSpelling) log(`${label}: stage=${stage}`); };
-    const stageFail = (stage: string, error: unknown) => {
-      if (!traceSpelling) return;
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      const safe = code === "ERR_ASSERTION" ? "ASSERT" : code && ["ETIMEDOUT", "ENOENT", "EACCES", "EPERM"].includes(code) ? code : "OTHER";
-      log(`${label}: stage=${stage}; failure=${safe}`);
-    };
-    function step<T>(stage: string, fn: () => T): T {
-      stageStart(stage);
-      try { return fn(); } catch (error) { stageFail(stage, error); throw error; }
-    }
+    const trace = traceSpelling ? spellingTrace(log) : undefined;
+    const windowsSpelling = traceSpelling ? input.windowsSpelling : undefined;
     if (project) {
       cwd = join(work, project === "long" ? "p".repeat(Math.max(16, 205 - work.length)) : "with_under");
       if (project === "long" && process.platform === "win32") {
@@ -183,32 +221,25 @@ export async function forkTurns(input: {
       assert(project === "long" ? cwd.length > 200 : basename(cwd).includes("_"), "archive key fixture not exercised");
     }
     if (spelling) {
-      cwd = join((process.platform === "darwin" ? home : dirname(work)), "LongFixtureProject");
-      step("MKDIR", () => mkdirSync(cwd, { mode: 0o700 }));
-      cwd = step("REALPATH", () => realpathSync.native(cwd));
-      if (process.platform === "win32") {
-        const name = basename(cwd);
-        const shortName = () => basename(execFileSync(join(input.systemRoot!, "System32", "cmd.exe"),
-          ["/d", "/c", `for %I in (${name}) do @echo %~sI`], { cwd: dirname(cwd), encoding: "utf8", timeout: 5000 }).trim());
-        let short = step("SHORT_1", shortName);
-        if (!/~\d+$/i.test(short)) {
-          try { step("SETSHORT", () => execFileSync(join(input.systemRoot!, "System32", "fsutil.exe"), ["file", "setshortname", cwd, "LONGFI~1"], { stdio: "ignore", timeout: 5000 })); } catch {}
-          short = step("SHORT_2", shortName);
-        }
-        if (!/~\d+$/i.test(short)) { log(`${label}: NOT_RUN (scratch volume did not expose an 8.3 alias)`); return; }
-        registered = join(dirname(cwd), short);
+      if (traceSpelling) {
+        assert.notEqual(windowsSpelling, undefined, "Windows spelling preflight did not run");
+        if (windowsSpelling === null) { log(`${label}: NOT_RUN (scratch volume did not expose an 8.3 alias)`); return; }
+        ({ cwd, registered } = windowsSpelling!);
       } else {
+        cwd = join((process.platform === "darwin" ? home : dirname(work)), "LongFixtureProject");
+        mkdirSync(cwd, { mode: 0o700 });
+        cwd = realpathSync.native(cwd);
         registered = cwd === cwd.normalize("NFD") ? cwd.normalize("NFC") : cwd.normalize("NFD");
         assert.notEqual(registered, cwd, "NFC/NFD fixture did not differ");
+        const a = statSync(cwd, { bigint: true }), b = statSync(registered, { bigint: true });
+        assert(a.ino !== 0n && a.ino === b.ino && a.dev === b.dev, "alternate spelling did not resolve to source identity");
       }
-      const [a, b] = step("STAT", () => [statSync(cwd, { bigint: true }), statSync(registered!, { bigint: true })] as const);
-      step("IDENTITY", () => assert(a.ino !== 0n && a.ino === b.ino && a.dev === b.dev, "alternate spelling did not resolve to source identity"));
     }
-    stageStart("MCP_CREATE");
+    trace?.start("MCP_CREATE");
     const created = await mcp("create_node", { daemon_node_id: daemonId,
       node_spec: { name: alias, runtime: codex ? "codex-sdk" : "claude-agent-sdk", channels: [],
         model: codex ? "gpt-5.4" : "claude-sonnet-4-5", ...(spelling || project ? { workdir: cwd } : {}) } }).catch(error => {
-      stageFail("MCP_CREATE", error);
+      trace?.fail("MCP_CREATE", error);
       throw error;
     });
     if (traceSpelling && (!created.ok || !created.request_id)) {
@@ -291,6 +322,10 @@ export async function forkTurns(input: {
       const stopped = await mcp("stop_node", { node_id });
       assert(stopped.ok && stopped.request_id, "Hub stop rejected");
       await wait(async () => input.stopStatus(stopped.request_id) === "stopped" ? true : null, "stop acknowledgement", 30000);
+    }
+    if (trace && windowsSpelling) {
+      checkSpellingIdentity(trace, windowsSpelling.cwd, windowsSpelling.registered, windowsSpelling);
+      log(`${label}: post_turn_identity=PASS`);
     }
     log(`${label}: PASS (${policy}, copy_session=${copy}, source and distinct child registered, child Hub reply, canary=${copy})`);
   }
