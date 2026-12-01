@@ -496,13 +496,34 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     expect(r2).toMatchObject({ ok: false, error: "batch_in_progress" });
     expect(r3.ok).toBe(true);
     expect(r3.summary.created).toBe(1);
-    // 结束后锁已释放，再次发起可正常执行
+    // 结束了锁已释放，再次发起可正常执行
     const rAfter = await createSecretGrantsBatch(human(owner, net), {
       vault_keys: ["LCK_K_0"],
       targets: [{ target_type: "node", target_id: nLock }],
     }) as any;
     expect(rAfter.ok).toBe(true);
     expect(rAfter.summary.unchanged).toBe(1);
+
+    // 7) 事件循环分片让出验证：200 格批量授权期间必须多次让出事件循环（每 20 格或 50ms setImmediate）
+    const yKeys = Array.from({ length: 20 }, (_, i) => `YLD_K_${i}`);
+    for (const k of yKeys) vaultUpsert(net, k, `yld_val_${k}_123`);
+    const yNodes = Array.from({ length: 10 }, (_, i) => makeNode(uid(`n_yld_${i}`)));
+    let yieldFinished = false;
+    let eventLoopTicksDuringBatch = 0;
+    const tickPump = () => {
+      if (yieldFinished) return;
+      eventLoopTicksDuringBatch++;
+      setImmediate(tickPump);
+    };
+    setImmediate(tickPump);
+    const yRes = await createSecretGrantsBatch(human(owner, net), {
+      vault_keys: yKeys,
+      targets: yNodes.map(id => ({ target_type: "node" as const, target_id: id })),
+    }).finally(() => { yieldFinished = true; }) as any;
+    expect(yRes.ok).toBe(true);
+    expect(yRes.summary.created).toBe(200);
+    // 200 格按每 20 格让出一次，至少应经历 >= 5 次事件循环轮转（若去掉 setImmediate 让出则为 0）
+    expect(eventLoopTicksDuringBatch).toBeGreaterThanOrEqual(5);
   });
 
   test("上限校验、同网并发锁 409、跨网并发允许、以及跨网络强隔离（不改 B 网任何行）", async () => {

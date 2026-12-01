@@ -333,11 +333,25 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
     expect(batchOtherNet.status).toBe(200);
     expect(batchOtherNet.body.summary.created).toBe(1);
 
-    // 验证 /health p99 <= 300ms
-    expect(healthLatenciesMs.length).toBeGreaterThan(0);
+    // 验证 /health 延迟：记录并在日志输出 200 格并发期间的 p50 / p99 / max（SQLite 与 PG 各一组）
+    expect(healthLatenciesMs.length).toBeGreaterThanOrEqual(2);
     const sorted = [...healthLatenciesMs].sort((a, b) => a - b);
-    const p99 = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.99) - 1)];
+    const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))];
+    const p50 = pct(0.5);
+    const p99 = pct(0.99);
+    const max = sorted[sorted.length - 1];
+    console.log(
+      `[batch-200-health][${dbMod.db.dialect}] samples=${sorted.length} p50=${p50.toFixed(2)}ms p99=${p99.toFixed(2)}ms max=${max.toFixed(2)}ms`,
+    );
     expect(p99).toBeLessThanOrEqual(300);
+
+    // 确认 finally 已释放同网锁：结束后再次发同网请求应 200（不再 409）
+    const afterLockRelease = await api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: [keys20[0]],
+      targets: [{ target_type: "node", target_id: nodes10[0] }],
+    });
+    expect(afterLockRelease.status).toBe(200);
+    expect(afterLockRelease.body.summary.unchanged).toBe(1);
   }, 30_000);
 
   test("真库唯一索引竞态重试（PG 23505 独立第二连接 / SQLite SQLITE_CONSTRAINT_UNIQUE）与真实 503 schema 降级", async () => {
