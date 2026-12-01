@@ -123,6 +123,71 @@ export function sanitizeExt(filename: string | undefined | null): string {
   return match ? "." + match[1].toLowerCase() : "";
 }
 
+const MIME_TO_EXT: Record<string, string> = {
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/png": ".png",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "image/heic": ".heic",
+  "image/heif": ".heif",
+  "image/svg+xml": ".svg",
+  "image/bmp": ".bmp",
+  "image/avif": ".avif",
+  "application/pdf": ".pdf",
+  "text/plain": ".txt",
+  "text/markdown": ".md",
+  "text/csv": ".csv",
+  "text/html": ".html",
+  "application/json": ".json",
+  "application/zip": ".zip",
+  "application/gzip": ".gz",
+  "audio/mpeg": ".mp3",
+  "audio/mp4": ".m4a",
+  "audio/m4a": ".m4a",
+  "audio/x-m4a": ".m4a",
+  "audio/ogg": ".ogg",
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+  "audio/webm": ".webm",
+  "video/mp4": ".mp4",
+  "video/quicktime": ".mov",
+  "video/webm": ".webm",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+};
+
+/** Derive a safe leading-dot file extension from a MIME type (e.g. "image/jpeg; charset=binary" → ".jpg"). */
+export function extFromMime(mime: string | undefined | null): string {
+  if (!mime || typeof mime !== "string") return "";
+  const base = mime.split(";")[0]?.trim().toLowerCase() ?? "";
+  return MIME_TO_EXT[base] ?? "";
+}
+
+/** Resolve original filename + safe ASCII fallback (`<file_id><ext>`) for download Content-Disposition.
+ *  Falls back to MIME-derived extension when both `ext` and original filename lack one (#5916). */
+export function resolveDownloadFilename(entry: {
+  file_id: string;
+  name?: string | null;
+  ext?: string | null;
+  mime?: string | null;
+}): { originalName: string; fallbackName: string; displayName: string; ext: string } {
+  const cleanedRaw = typeof entry.name === "string"
+    ? entry.name.replace(/\0/g, "").replace(/[\r\n\x00-\x1f\x7f]/g, "").trim()
+    : "";
+  const originalName = cleanedRaw.split(/[\\/]/).filter(Boolean).pop()?.trim() ?? "";
+  const storedExt = isValidExtToken(entry.ext) && entry.ext ? entry.ext : "";
+  const ext = storedExt || sanitizeExt(originalName) || extFromMime(entry.mime);
+  const fallbackName = `${entry.file_id}${ext}`;
+  return {
+    originalName,
+    fallbackName,
+    displayName: originalName || fallbackName,
+    ext,
+  };
+}
+
 // YYYY-MM-DD bucket string regex — matches what getDateBucket produces
 // and what an index entry's `date_bucket` field is validated against.
 const DATE_BUCKET_REGEX = /^\d{4}-\d{2}-\d{2}$/;

@@ -2686,30 +2686,48 @@ export async function completeStorageUpload(
 }
 
 /** Build a hardened RFC 5987 `Content-Disposition: attachment` value for S3/OSS
- *  `response-content-disposition` query overrides. Forces download (preventing
- *  inline browser execution of HTML/SVG attachments) and preserves UTF-8 names
- *  while stripping CR/LF, NUL, control bytes, and path separators. */
-export function buildAttachmentContentDisposition(filename?: string): string {
+ *  `response-content-disposition` query overrides and local/proxy responses (#5916).
+ *  Forces download (preventing inline browser execution of HTML/SVG attachments)
+ *  and preserves UTF-8 / spaced / quoted names via `filename*=UTF-8''...` while
+ *  using `fallbackFilename` (e.g. `<id>.<ext>`) as the ASCII `filename="..."` fallback. */
+export function buildAttachmentContentDisposition(filename?: string, fallbackFilename?: string): string {
   const raw = (filename ?? "")
     .replace(/\0/g, "")
     .replace(/[\r\n\x00-\x1f\x7f]/g, "")
     .trim();
   const base = raw.split(/[\\/]/).filter(Boolean).pop()?.trim() ?? "";
-  if (!base) return "attachment";
-
-  const ascii = base
-    .replace(/[^\x20-\x7e]/g, "_")
+  const safeFallback = (fallbackFilename ?? "")
+    .replace(/\0/g, "")
+    .replace(/[\r\n\x00-\x1f\x7f]/g, "")
+    .split(/[\\/]/)
+    .filter(Boolean)
+    .pop()
+    ?.replace(/[^\x21-\x7e]/g, "_")
     .replace(/["\\;]/g, "_")
-    .replace(/\s+/g, " ")
-    .trim() || "download";
-  if (ascii === base) {
-    return `attachment; filename="${ascii}"`;
+    .trim() ?? "";
+
+  if (!base) {
+    return safeFallback ? `attachment; filename="${safeFallback}"` : "attachment";
   }
+
+  // Pure safe ASCII token-friendly name (no spaces, quotes, backslashes, semicolons, or non-ASCII).
+  if (/^[\x21-\x7e]+$/.test(base) && !/["\\;]/.test(base)) {
+    return `attachment; filename="${base}"`;
+  }
+
+  const ascii = safeFallback
+    || base
+      .replace(/[^\x20-\x7e]/g, "_")
+      .replace(/["\\;]/g, "_")
+      .replace(/\s+/g, " ")
+      .trim()
+    || "download";
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeRfc3986(base)}`;
 }
 
 export type ResolveDownloadOptions = {
   filename?: string;
+  fallbackFilename?: string;
   ttlSeconds?: number;
 };
 
@@ -2788,7 +2806,7 @@ export function resolveStorageDownload(
     ? (preferRegional ? "regional" : "accelerate")
     : undefined;
   const dispositionQuery: ReadonlyArray<readonly [string, string]> = [
-    ["response-content-disposition", buildAttachmentContentDisposition(downloadOpts.filename)],
+    ["response-content-disposition", buildAttachmentContentDisposition(downloadOpts.filename, downloadOpts.fallbackFilename)],
   ];
 
   const signedGetUrl = signObjectStoragePresignedUrl({
