@@ -23,6 +23,7 @@
 import { spawnSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { win32 } from "node:path";
+import { withWindowsChildPath } from "./windows-child-env.js";
 
 export type PrivateFileVerdict =
   | { ok: true }
@@ -141,7 +142,7 @@ export function judgeWindowsAcl(s: WindowsAclSnapshot): PrivateFileVerdict {
   return { ok: true };
 }
 
-export type WindowsAclReader = (path: string) => { raw: string } | { error: string };
+export type WindowsAclReader = (path: string) => { raw: string } | { error: string; diagnostic?: string };
 
 /**
  * Runs the probe. The script is passed base64-encoded and the path in an environment variable,
@@ -152,15 +153,25 @@ export const readWindowsAcl: WindowsAclReader = (path) => {
   const root = process.env.SystemRoot ?? process.env.windir;
   const powershell = root && win32.isAbsolute(root)
     ? win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
+  // Node passes only one of case-insensitive duplicate env keys on Windows.
+  const env = { ...process.env, PATH: process.env.PATH, ANET_PRIVATE_FILE_PATH: path };
+  for (const key of Object.keys(env)) if (key !== "PATH" && /^path$/i.test(key)) delete (env as NodeJS.ProcessEnv)[key];
   const run = spawnSync(powershell, [
     "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(WINDOWS_ACL_PROBE, "utf16le").toString("base64"),
   ], {
-    env: { ...process.env, ANET_PRIVATE_FILE_PATH: path }, encoding: "utf8", timeout: 20_000,
+    env: withWindowsChildPath(env, { systemRoot: root }), encoding: "utf8", timeout: 20_000,
     windowsHide: true, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
   });
   // Only an error code or exit status is reported: never the command line or its output.
-  if (run.error) return { error: `the access list could not be read (${String((run.error as NodeJS.ErrnoException).code ?? "command failed")})` };
-  if (run.status !== 0) return { error: `the access list could not be read (exit ${run.status})` };
+  if (run.error) {
+    const code = (run.error as NodeJS.ErrnoException).code ?? "";
+    const diagnostic = ["ENOENT", "EACCES", "EPERM", "ETIMEDOUT", "ENOBUFS"].includes(code) ? `SPAWN_${code}` : "SPAWN_OTHER";
+    return { error: `the access list could not be read (${diagnostic})`, diagnostic };
+  }
+  if (run.status !== 0) {
+    const diagnostic = run.status === null ? "NO_EXIT_STATUS" : `EXIT_${run.status >>> 0}`;
+    return { error: `the access list could not be read (${diagnostic})`, diagnostic };
+  }
   return { raw: String(run.stdout) };
 };
 

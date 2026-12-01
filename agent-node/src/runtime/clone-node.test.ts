@@ -59,6 +59,15 @@ test("Windows Fork distinguishes unavailable drive proof from a proven unsupport
   expect(() => assertWindowsCloneSourceVolume(snapshot("NTFS", true))).toThrow(/^source_path_unsafe$/);
   expect(() => assertWindowsCloneSourceVolume(snapshot("NTFS", false, true))).toThrow(/^source_path_unsafe$/);
   expect(() => assertWindowsCloneSourceVolume(snapshot("ntfs"))).not.toThrow();
+  const detail = (probe: Parameters<typeof assertWindowsCloneSourceVolume>[0]) => {
+    try { assertWindowsCloneSourceVolume(probe); }
+    catch (error) { return (error as { diagnostic?: string }).diagnostic; }
+  };
+  expect(detail({ error: "private detail", diagnostic: "SPAWN_ENOENT" })).toBe("SPAWN_ENOENT");
+  expect(detail({ error: "private detail", diagnostic: "EXIT_1" })).toBe("EXIT_1");
+  expect(detail({ error: "private detail", diagnostic: "SPAWN_EPERM: private detail" })).toBe("UNKNOWN");
+  expect(detail({ raw: "private detail" })).toBe("PARSE");
+  expect(detail(snapshot(" "))).toBe("NO_FORMAT");
 });
 
 test("Claude archive keys match the verified Claude 2.1.333 vectors", () => {
