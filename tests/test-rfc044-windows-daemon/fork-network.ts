@@ -23,7 +23,7 @@ export async function isolateForkClient(input: {
   assert(model !== hub && model !== 9200 && hub !== 9200);
   let profile: string | undefined;
   const command = (args: string[]) => profile
-    ? { file: "/usr/bin/sandbox-exec", args: ["-f", profile, node, ...args] }
+    ? { file: "/usr/bin/sandbox-exec", args: ["-D", `FORK_SCRATCH=${root}`, "-f", profile, node, ...args] }
     : { file: node, args };
   // Yield to the smoke process: its Hub and model handler serve these probes.
   const probe = async (host: string, port: number, http: boolean) => {
@@ -73,11 +73,13 @@ export async function isolateForkClient(input: {
       `(deny network-outbound network-bind network-inbound)\n` +
       `(allow network-outbound (remote ip "localhost:*"))\n` +
       `(allow network-bind network-inbound (local ip "localhost:*"))\n` +
+      `(allow network-bind network-inbound (local unix-socket (subpath (param "FORK_SCRATCH"))))\n` +
+      `(allow network-outbound (remote unix-socket (subpath (param "FORK_SCRATCH"))))\n` +
       `(deny network-outbound (remote ip "localhost:9200"))\n` +
       `(deny network-bind network-inbound (local ip "localhost:9200"))\n` +
       `(deny process-exec (literal "/usr/bin/security"))\n` +
       `(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))\n`);
-    await exec("/usr/bin/sandbox-exec", ["-f", seatbelt, "/usr/bin/true"], { env, timeout: 5000 });
+    await exec("/usr/bin/sandbox-exec", ["-D", `FORK_SCRATCH=${root}`, "-f", seatbelt, "/usr/bin/true"], { env, timeout: 5000 });
     profile = seatbelt;
   }
   assert.equal(await probe(external, 443, false), "UNREACHABLE", "external negative control");

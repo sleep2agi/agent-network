@@ -85,6 +85,20 @@ function expectedClaudeBucket(cwd: string) {
 }
 const hubForkErrors = new Set(["runtime_invalid", "source_node_not_found", "source_not_found", "daemon_not_found",
   "no_host_supervisor_daemon", "runtime_not_supported", "forbidden", "node_name_conflict", "permission_denied"]);
+const daemonForkStatuses = new Set(["failed", "rejected", "runtime_capability_check_failed"]);
+const daemonForkErrors = new Set(["get_failed", "source_identity_mismatch", "source_path_unsafe", "source_changed_since_registration",
+  "source_os_unsupported", "source_permission_denied", "source_config_missing", "source_secret_permissions_unverified",
+  "cannot_clone_daemon", "runtime_not_in_local_allowlist", "node_name_conflict", "validate", "session_copy_failed", "prepare",
+  "seed_rules", "copy_skills", "write_config", "codex_config", "secrets_source", "copy_secrets", "secrets_env", "bin", "workdir_registry", "fork_start"]);
+function daemonForkErrorCode(error: unknown): string {
+  if (typeof error !== "string") return "UNKNOWN";
+  const prefix = error.split(":", 1)[0]!;
+  if (daemonForkErrors.has(prefix)) return prefix;
+  if (/^clone child died within [0-9]{1,9}ms$/.test(error)) return "child_exited_during_capability_check";
+  if (error === "No available Fork folder. Choose another node name and retry.") return "no_available_fork_folder";
+  if (error === "refusing to write the source token") return "source_token_refused";
+  return "UNKNOWN";
+}
 function session(cwd: string, alias: string, codex: boolean) {
   const config = read(cfg(cwd, alias));
   const key = (codex ? ["codexThreadId", "session"] : manifests.slice(0, 3)).find(k =>
@@ -213,7 +227,8 @@ export async function forkTurns(input: {
     assert(fork.ok && fork.request_id, "Hub Fork rejected");
     await wait(async () => {
       const state = input.createStatus(fork.request_id);
-      if (state && ["failed", "rejected", "runtime_capability_check_failed"].includes(state.status)) {
+      if (state && daemonForkStatuses.has(state.status)) {
+        log(`${label}: daemon_fork_status=${state.status}; daemon_fork_error=${daemonForkErrorCode(state.error)}`);
         throw Error("daemon Fork failed");
       }
       return state?.status === "succeeded" ? true : null;

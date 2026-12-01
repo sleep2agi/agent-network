@@ -268,9 +268,12 @@ try {
     writeFileSync(pin, `ANET_BIN_ABS=${cli}\n`, { mode: 0o600 });
     env.ANET_DAEMON_PATH_CONF = pin;
     if (process.platform === "darwin") {
-      const diagnostic = launchDaemon(["-e", `
+      const probeArgs = ["-e", `
         const cp = require('node:child_process'), net = require('node:net'), path = require('node:path');
         const ps = cp.spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 3000 });
+        const psResult = [ps.status === 0 && Boolean(ps.stdout?.trim()), ps.status, ps.signal,
+          ps.error ? 'SPAWN_ERROR' : /sysctl/i.test(ps.stderr ?? '') ? 'SYSCTL' :
+            /operation not permitted|permission denied/i.test(ps.stderr ?? '') ? 'PERMISSION' : ps.stderr?.trim() ? 'OTHER' : 'NONE'];
         async function probe(socket) {
           const server = net.createServer(client => client.end());
           const code = error => ['EACCES', 'EPERM', 'ENAMETOOLONG', 'EINVAL', 'ECONNREFUSED', 'ENOENT'].includes(error?.code) ? error.code : 'OTHER';
@@ -288,14 +291,25 @@ try {
         }
         (async () => {
           const deep = path.join(process.env.TMPDIR, 'native-start-probe.sock');
-          console.log(JSON.stringify([ps.status === 0 && Boolean(ps.stdout?.trim()), Buffer.byteLength(deep) >= 104,
-            await probe('native-start-probe.sock'), await probe(deep)]));
-        })().catch(() => process.exit(1));`]);
+          console.log(JSON.stringify(process.argv[1] === 'ps-only' ? [psResult] :
+            [psResult, Buffer.byteLength(deep) >= 104, await probe(path.resolve('native-start-probe.sock')), await probe(deep)]));
+        })().catch(() => process.exit(1));`];
+      const diagnostic = launchDaemon(probeArgs);
+      const safePs = (value: unknown) => {
+        if (!Array.isArray(value)) return "UNKNOWN";
+        const [ok, status, signal, kind] = value;
+        const safeSignal = ["SIGTERM", "SIGKILL", "SIGABRT", "SIGSEGV", "SIGBUS", "SIGILL"].includes(signal) ? signal : signal === null ? "none" : "UNKNOWN";
+        return `${ok === true ? "PASS" : "FAIL"}/${Number.isInteger(status) ? status : "none"}/${safeSignal}/${["SPAWN_ERROR", "SYSCTL", "PERMISSION", "OTHER", "NONE"].includes(kind) ? kind : "UNKNOWN"}`;
+      };
+      try {
+        const { stdout } = await exec(node, [...probeArgs, "ps-only"], { cwd: root, env, timeout: 5000, maxBuffer: 4096 });
+        forkLog(`macOS startup control: ps_birth=${safePs(JSON.parse(stdout)[0])}`);
+      } catch { forkLog("macOS startup control: PROBE_FAILED"); }
       try {
         const { stdout } = await exec(diagnostic.file, diagnostic.args, { cwd: root, env, timeout: 8000, maxBuffer: 4096 });
-        const [ps, longTmp, relativeSocket, tmpSocket] = JSON.parse(stdout);
+        const [ps, longTmp, scratchSocket, tmpSocket] = JSON.parse(stdout);
         const socketResult = (value: unknown) => typeof value === "string" && /^(PASS|(BIND|CONNECT)_(EACCES|EPERM|ENAMETOOLONG|EINVAL|ECONNREFUSED|ENOENT|OTHER))$/.test(value) ? value : "UNKNOWN";
-        forkLog(`macOS startup probe: ps_birth=${ps === true ? "PASS" : "FAIL"}; tmp_socket_ge_104_bytes=${longTmp === true}; relative_uds=${socketResult(relativeSocket)}; tmp_uds=${socketResult(tmpSocket)}`);
+        forkLog(`macOS startup probe: ps_birth=${safePs(ps)}; tmp_socket_ge_104_bytes=${longTmp === true}; scratch_uds=${socketResult(scratchSocket)}; tmp_uds=${socketResult(tmpSocket)}`);
       } catch { forkLog("macOS startup probe: PROBE_FAILED"); }
     }
   }
