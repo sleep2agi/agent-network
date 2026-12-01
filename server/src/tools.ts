@@ -6097,12 +6097,20 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           return (typeof m === "number" && m > 0) ? m : 20;
         } catch { return 20; }
       })();
+      // A finished request only holds a slot while its node still exists: the
+      // request row outlives a deleted node, and counting it forever made a
+      // host refuse every create after 20 lifetime creates.
       const childCount = db.get<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM node_create_requests WHERE daemon_node_id = ?1 AND status IN ('pending', 'delivered', 'succeeded')`,
+        `SELECT (SELECT COUNT(*) FROM node_create_requests
+                  WHERE daemon_node_id = ?1 AND (status IN ('pending', 'delivered')
+                    OR (status = 'succeeded' AND child_node_id IS NULL)))
+              + (SELECT COUNT(DISTINCT r.child_node_id) FROM node_create_requests r
+                  JOIN nodes n ON n.node_id = r.child_node_id
+                  WHERE r.daemon_node_id = ?1 AND r.status = 'succeeded') AS n`,
         daemon_node_id,
       )?.n || 0;
       if (childCount >= maxChildren) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "daemon_max_children", current: childCount, max: maxChildren }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "daemon_max_children", current: childCount, max: maxChildren, message: `这台机器上已有 ${childCount} 个节点，上限是 ${maxChildren} 个。删掉不用的节点，或换一台机器再试。` }) }] };
       }
 
       // §2.5 step 2 + §4.4 F1 — mint child-ntok + stash env_blob in
