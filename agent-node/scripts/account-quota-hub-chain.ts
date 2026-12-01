@@ -99,6 +99,8 @@ async function main() {
     stdio: ["ignore", "pipe", "pipe"],
   });
   let hubLogText = "";
+  let nodeALog = "";
+  let nodeBLog = "";
   hub.stdout.on("data", (b) => { hubLogText += String(b); });
   hub.stderr.on("data", (b) => { hubLogText += String(b); });
 
@@ -116,7 +118,8 @@ async function main() {
     const netA = regA.body?.network_id as string;
     check("网络 A 注册 ok", regA.status === 200 && !!tokenA && !!netA, `status=${regA.status}`);
 
-    const mintA = await api(hubBase, tokenA, "POST", "/api/auth/node-token", { network_id: netA, node_name: `hub-chain-a-${Date.now()}`, node_id: `n_hub_a_${Date.now()}` });
+    const aliasA = `hub-chain-a-${Date.now()}`;
+    const mintA = await api(hubBase, tokenA, "POST", "/api/auth/node-token", { network_id: netA, node_name: aliasA });
     const ntA = mintA.body?.token as string;
     check("网络 A 节点令牌 ok", mintA.status === 200 && !!ntA, `status=${mintA.status}`);
 
@@ -136,9 +139,9 @@ async function main() {
       return { p, log: () => log };
     };
 
-    const aliasA = `hub-chain-a-${Date.now()}`;
     const cfgA = join(WORK, "config-a.json");
     const nodeA = launch(HOME, ntA!, netA, aliasA, cfgA);
+    nodeALog = nodeA.log();
     try {
       // 等节点出现在 /api/nodes
       const seen = await waitFor(async () => {
@@ -167,13 +170,14 @@ async function main() {
       const regB = await api(hubBase, null, "POST", "/api/auth/register", { username: `chainB_${Date.now()}`, password: "ChainB_Passw0rd!7" });
       const tokenB = regB.body?.token as string;
       const netB = regB.body?.network_id as string;
-      const mintB = await api(hubBase, tokenB, "POST", "/api/auth/node-token", { network_id: netB, node_name: `hub-chain-b-${Date.now()}`, node_id: `n_hub_b_${Date.now()}` });
+      const aliasB = `hub-chain-b-${Date.now()}`;
+      const mintB = await api(hubBase, tokenB, "POST", "/api/auth/node-token", { network_id: netB, node_name: aliasB, node_id: `n_hub_b_${Date.now()}` });
       const ntB = mintB.body?.token as string;
       check("网络 B 注册 + 节点令牌 ok", regB.status === 200 && mintB.status === 200 && !!ntB);
 
-      const aliasB = `hub-chain-b-${Date.now()}`;
       const cfgB = join(WORK, "config-b.json");
       const nodeB = launch(HOME2, ntB!, netB, aliasB, cfgB);
+      nodeBLog = nodeB.log();
       try {
         const seenB = await waitFor(async () => {
           const r = await api(hubBase, tokenB, "GET", `/api/nodes?network_id=${netB}`);
@@ -205,15 +209,21 @@ async function main() {
         };
         console.log("DASHBOARD_FIELDS_JSON " + JSON.stringify(masked));
       } finally {
+        nodeBLog = nodeB.log();
         await stop(nodeB.p);
       }
     } finally {
+      nodeALog = nodeA.log();
       await stop(nodeA.p);
     }
   } finally {
     await stop(hub);
     writeFileSync(hubLog, hubLogText);
     if (FAILS.length) {
+      console.log("---- node A log tail ----");
+      console.log((nodeALog || "").split("\n").filter(Boolean).slice(-15).join("\n"));
+      console.log("---- node B log tail ----");
+      console.log((nodeBLog || "").split("\n").filter(Boolean).slice(-15).join("\n"));
       console.log("---- hub.log tail ----");
       console.log(hubLogText.split("\n").filter(Boolean).slice(-20).join("\n"));
     }
