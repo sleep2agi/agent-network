@@ -6,9 +6,14 @@
  *      (`GET /api/files/:id/direct`, HEAD fallback for legacy Hubs) → emits
  *      structured `attachments` (`{ type: "file", file_id, name, mime, size }`)
  *      and replaces raw path references with readable text.
- *   2. Local file paths in text (markdown links, inline code, or bare paths)
+ *   2. Local file paths in text (Markdown link/image syntax `[name](path)` /
+ *      `![name](path)` ONLY — backticks and bare paths are never auto-uploaded)
  *      restricted strictly to the node working directory + existing controlled
- *      upload roots, rejecting all symlinks and out-of-root paths → reads via
+ *      upload roots, with an unconditional sensitive-path hard deny-list
+ *      (`.anet/`, `.git/`, `.ssh/`, `.gnupg/`, dot-prefixed entries, `*.env`,
+ *      `*secret*`, `*token*`, `*credential*`, `*.pem`, `*.key`, `id_rsa*`,
+ *      `node-secrets.json`, `scoped-secrets.json`, `.anet/.../config.json`)
+ *      and rejecting all symlinks and out-of-root paths → reads via
  *      O_NOFOLLOW + same-fd bounded read, uploads via existing storage relay /
  *      `/api/upload`, attaches with original filename.
  *   3. Extensionless filenames are completed from MIME (and local extensionless
@@ -224,7 +229,37 @@ export function resolveBuiltinUploadRoots(opts: {
 
 export type SafeLocalFileRead =
   | { ok: true; bytes: Buffer; size: number; realPath: string; name: string; mime: string }
-  | { ok: false; error: "invalid_path" | "not_found" | "symlink" | "outside_roots" | "not_regular" | "empty" | "too_large" | "read_failed"; message: string };
+  | { ok: false; error: "invalid_path" | "sensitive_denied" | "not_found" | "symlink" | "outside_roots" | "not_regular" | "empty" | "too_large" | "read_failed"; message: string };
+
+const DENIED_PATH_SEGMENTS = new Set([".anet", ".git", ".ssh", ".gnupg"]);
+const DENIED_BASENAMES = new Set(["node-secrets.json", "scoped-secrets.json"]);
+
+/**
+ * Unconditional hard deny-list for local auto-upload (independent of allowed roots).
+ * Any match on any path component or basename rejects immediately before reading/uploading.
+ */
+export function isSensitiveDeniedPath(filePath: string): boolean {
+  if (!filePath || typeof filePath !== "string") return true;
+  const segments = filePath.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0) return true;
+
+  let underAnet = false;
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (lower === ".anet") underAnet = true;
+    if (DENIED_PATH_SEGMENTS.has(lower)) return true;
+    if (seg.startsWith(".")) return true;
+  }
+
+  const base = segments[segments.length - 1]!.toLowerCase();
+  if (DENIED_BASENAMES.has(base)) return true;
+  if (underAnet && base === "config.json") return true;
+  if (base === ".env" || base.endsWith(".env") || /\.env\.[^/\\]+$/.test(base)) return true;
+  if (base.includes("secret") || base.includes("token") || base.includes("credential")) return true;
+  if (base.endsWith(".pem") || base.endsWith(".key")) return true;
+  if (base.startsWith("id_rsa")) return true;
+  return false;
+}
 
 function isStrictlyInsideRoot(candidate: string, root: string): boolean {
   const rel = relative(root, candidate);
@@ -269,6 +304,9 @@ export function readSafeLocalFile(
     return { ok: false, error: "invalid_path", message: "absolute path required" };
   }
   const absPath = resolve(trimmed);
+  if (isSensitiveDeniedPath(trimmed) || isSensitiveDeniedPath(absPath)) {
+    return { ok: false, error: "sensitive_denied", message: "sensitive or dotfile path denied" };
+  }
 
   let leafStat;
   try {
@@ -294,6 +332,9 @@ export function readSafeLocalFile(
     realPath = realpathSync(absPath);
   } catch {
     return { ok: false, error: "not_found", message: "cannot resolve realpath" };
+  }
+  if (isSensitiveDeniedPath(realPath)) {
+    return { ok: false, error: "sensitive_denied", message: "sensitive or dotfile realpath denied" };
   }
 
   let matchedRoot: { raw: string; real: string } | null = null;
@@ -428,8 +469,11 @@ function trimTrailingPunct(raw: string): string {
 }
 
 /**
- * Scan reply text for `/api/files/<id>` references and local file path candidates
- * (markdown links/images, inline backtick spans, and bare paths), skipping fenced code blocks.
+ * Scan reply text for:
+ * - `/api/files/<id>` references (Markdown links/images, inline backticks, and bare paths),
+ * - local file path candidates ONLY in explicit Markdown link/image syntax `[name](path)` / `![name](path)`
+ *   (backticks and bare local paths are never matched to avoid accidentally uploading referenced config/secret files).
+ * Fenced code blocks are skipped.
  */
 export function scanReplyAttachmentRefs(
   text: string,
@@ -448,7 +492,7 @@ export function scanReplyAttachmentRefs(
     found.push(m);
   };
 
-  // 1. Markdown links & images: `![label](target)` or `[label](target)`
+  // 1. Markdown links & images: `![label](target)` or `[label](target)` — accepts both Hub file IDs and local paths.
   const mdRe = /!?\[([^\]\n]{0,200})\]\(([^()\s]+)\)/g;
   let m: RegExpExecArray | null;
   while ((m = mdRe.exec(text)) !== null && found.length < maxScan) {
@@ -468,7 +512,7 @@ export function scanReplyAttachmentRefs(
     }
   }
 
-  // 2. Inline backtick code spans: `` `/api/files/<id>` `` or `` `/work/a.png` ``
+  // 2. Inline backtick code spans: ONLY `/api/files/<id>` (never local file paths).
   const codeRe = /`([^`\n]{2,512})`/g;
   while ((m = codeRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
@@ -478,15 +522,10 @@ export function scanReplyAttachmentRefs(
     const fileId = extractHubFileId(inner, opts.hubUrl);
     if (fileId) {
       push({ kind: "hub_file", start, end, raw: m[0], fileId, wrappedInBackticks: true });
-      continue;
-    }
-    const localPath = parseLocalTarget(inner, windows);
-    if (localPath && (windows || localPath.split("/").filter(Boolean).length >= 2)) {
-      push({ kind: "local_path", start, end, raw: m[0], path: localPath, wrappedInBackticks: true });
     }
   }
 
-  // 3. Bare `/api/files/<id>` or `${hubOrigin}/api/files/<id>`
+  // 3. Bare `/api/files/<id>` or `${hubOrigin}/api/files/<id>` (never bare local file paths).
   const bareHubRe = /(https?:\/\/[^\s<>()[\]"'`]+)?\/api\/files\/([A-Za-z0-9_-]{8,64})(?:\?[^#\s<>()[\]"'`]*)?(?![/A-Za-z0-9_-])/g;
   while ((m = bareHubRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
@@ -497,23 +536,6 @@ export function scanReplyAttachmentRefs(
     const fileId = extractHubFileId(cleaned, opts.hubUrl);
     if (fileId) {
       push({ kind: "hub_file", start, end, raw: cleaned, fileId });
-    }
-  }
-
-  // 4. Bare `file:///...`, Unix multi-segment `/a/b`, or Windows `C:\a\b` paths
-  const bareLocalRe = windows
-    ? /(?:^|[^A-Za-z0-9_./\\-])((?:file:\/\/\/[^\s<>()[\]"'`，。、；！？「」『』【】（）《》〈〉]+|(?:\/?[A-Za-z]:[\\/])[^\s<>()[\]"'`，。、；！？「」『』【】（）《》〈〉]+))/g
-    : /(?:^|[^A-Za-z0-9_./\\-])((?:file:\/\/\/[^\s<>()[\]"'`，。、；！？「」『』【】（）《》〈〉]+|\/[^\s<>()[\]"'`/，。、；！？「」『』【】（）《》〈〉]+\/[^\s<>()[\]"'`，。、；！？「」『』【】（）《》〈〉]+))/g;
-  while ((m = bareLocalRe.exec(text)) !== null && found.length < maxScan) {
-    const candidateRaw = trimTrailingPunct(m[1]);
-    if (!candidateRaw) continue;
-    const start = m.index + m[0].indexOf(m[1]);
-    const end = start + candidateRaw.length;
-    if (overlaps(start, end, taken)) continue;
-    if (candidateRaw.startsWith("/api/") || candidateRaw.startsWith("//")) continue;
-    const localPath = parseLocalTarget(candidateRaw, windows);
-    if (localPath) {
-      push({ kind: "local_path", start, end, raw: candidateRaw, path: localPath });
     }
   }
 

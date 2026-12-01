@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import {
   ensureFilenameExtension,
   fetchHubFileMetadata,
+  isSensitiveDeniedPath,
   prepareBuiltinReplyAttachments,
   readSafeLocalFile,
   resolveBuiltinUploadRoots,
@@ -26,6 +27,11 @@ const fakeHome = join(sandbox, "home");
 
 mkdirSync(workDir, { recursive: true });
 mkdirSync(join(workDir, "sub"), { recursive: true });
+mkdirSync(join(workDir, ".anet", "nodes", "x"), { recursive: true });
+mkdirSync(join(workDir, ".git"), { recursive: true });
+mkdirSync(join(workDir, ".ssh"), { recursive: true });
+mkdirSync(join(workDir, ".gnupg"), { recursive: true });
+mkdirSync(join(workDir, ".hidden"), { recursive: true });
 mkdirSync(cacheDir, { recursive: true });
 mkdirSync(outsideDir, { recursive: true });
 mkdirSync(fakeHome, { recursive: true });
@@ -36,8 +42,24 @@ const workNoExtPng = join(workDir, "capture_01");
 const workNoExtJson = join(workDir, "summary_data");
 const workEmpty = join(workDir, "empty.txt");
 const cacheImg = join(cacheDir, "cached.jpg");
-const outsideSecret = join(outsideDir, "secret.txt");
-const homeSecret = join(fakeHome, "id_rsa");
+const outsideSecret = join(outsideDir, "note.txt");
+const homeNote = join(fakeHome, "plain.txt");
+
+// Sensitive fixtures inside workDir (even though workDir is an allowed root!)
+const anetConfig = join(workDir, ".anet", "nodes", "x", "config.json");
+const dotEnv = join(workDir, ".env");
+const secretsEnv = join(workDir, "secrets.env");
+const nodeSecretsJson = join(workDir, "node-secrets.json");
+const scopedSecretsJson = join(workDir, "scoped-secrets.json");
+const tokenFile = join(workDir, "api_token.json");
+const credFile = join(workDir, "aws_credentials.txt");
+const pemFile = join(workDir, "server.pem");
+const keyFile = join(workDir, "private.key");
+const idRsaFile = join(workDir, "id_rsa");
+const gitHead = join(workDir, ".git", "HEAD");
+const sshConfig = join(workDir, ".ssh", "config");
+const gnupgFile = join(workDir, ".gnupg", "trustdb.gpg");
+const hiddenPdf = join(workDir, ".hidden", "report.pdf");
 
 writeFileSync(workPdf, PDF_BYTES);
 writeFileSync(workPng, PNG_BYTES);
@@ -45,8 +67,23 @@ writeFileSync(workNoExtPng, PNG_BYTES);
 writeFileSync(workNoExtJson, JSON.stringify({ ok: true }));
 writeFileSync(workEmpty, "");
 writeFileSync(cacheImg, JPEG_BYTES);
-writeFileSync(outsideSecret, "top-secret");
-writeFileSync(homeSecret, "private-key");
+writeFileSync(outsideSecret, "outside-content");
+writeFileSync(homeNote, "home-content");
+
+writeFileSync(anetConfig, '{"token":"ntok_fake"}');
+writeFileSync(dotEnv, "SECRET=1\n");
+writeFileSync(secretsEnv, "API_KEY=1\n");
+writeFileSync(nodeSecretsJson, '{"k":"v"}');
+writeFileSync(scopedSecretsJson, '{"k":"v"}');
+writeFileSync(tokenFile, '{"token":"x"}');
+writeFileSync(credFile, "cred=1");
+writeFileSync(pemFile, "-----BEGIN CERTIFICATE-----");
+writeFileSync(keyFile, "-----BEGIN PRIVATE KEY-----");
+writeFileSync(idRsaFile, "-----BEGIN OPENSSH PRIVATE KEY-----");
+writeFileSync(gitHead, "ref: refs/heads/main\n");
+writeFileSync(sshConfig, "Host *\n");
+writeFileSync(gnupgFile, "gpg");
+writeFileSync(hiddenPdf, PDF_BYTES);
 
 const symlinkEscape = join(workDir, "escape.txt");
 const symlinkInternal = join(workDir, "alias.pdf");
@@ -186,15 +223,15 @@ describe("#5916 /api/files/<id> → Hub metadata → attachments", () => {
   });
 });
 
-describe("#5916 local path auto-upload + extension completion + security gates", () => {
-  test("uploads bare, backticked, markdown, and file:// paths under cwd & allowed roots with original filenames", async () => {
+describe("#5916 local path auto-upload (Markdown links/images only) + extension completion + security gates", () => {
+  test("uploads Markdown links/images under cwd & allowed roots with original filenames and deduplicates", async () => {
     const uploadedNames: Array<{ name: string; mime: string; size: number }> = [];
     let seq = 0;
 
     const text = [
-      `报告已生成：${workPdf}，截图见 \`${workPng}\`。`,
+      `报告已生成：[测试报告](${workPdf})，截图见 ![桌面截图](${workPng})。`,
       `缓存图：[缓存照片](${pathToFileURL(cacheImg).href})`,
-      `重复路径不重复传：${workPdf}`,
+      `重复链接不重复传：[再看报告](${workPdf})`,
     ].join("\n");
 
     const res = await prepareBuiltinReplyAttachments(text, {
@@ -216,15 +253,95 @@ describe("#5916 local path auto-upload + extension completion + security gates",
       { name: "cached.jpg", mime: "image/jpeg", size: JPEG_BYTES.byteLength },
     ]);
     expect(res.attachments.map((a) => a.name)).toEqual(["report.pdf", "shot.png", "cached.jpg"]);
-    expect(res.text).toContain("报告已生成：report.pdf，截图见 shot.png。");
+    expect(res.text).toContain("报告已生成：测试报告，截图见 桌面截图。");
     expect(res.text).toContain("缓存图：缓存照片");
-    expect(res.text).toContain("重复路径不重复传：report.pdf");
+    expect(res.text).toContain("重复链接不重复传：再看报告");
     expect(res.text).not.toContain(workDir);
+  });
+
+  test("NEVER uploads local paths in backticks or bare text (even for safe files in cwd)", async () => {
+    let uploadCalls = 0;
+    const text = [
+      `反引号里的配置 \`.anet/nodes/x/config.json\` 和 \`${anetConfig}\``,
+      `裸写的 secrets.env 和 ${secretsEnv}`,
+      `反引号和裸写的普通文件 \`${workPdf}\` 与 ${workPng}`,
+    ].join("\n");
+
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async () => {
+        uploadCalls += 1;
+        return { type: "file", file_id: "should_not_happen", name: "x", mime: "text/plain", size: 1 };
+      },
+    });
+
+    expect(uploadCalls).toBe(0);
+    expect(res.uploaded).toBe(0);
+    expect(res.attachments).toEqual([]);
+    expect(res.text).toBe(text);
+  });
+
+  test("hard deny-list blocks secrets, dotfiles, .anet/.git/.ssh/.gnupg even via Markdown links inside allowed roots", async () => {
+    const deniedPaths = [
+      anetConfig,
+      dotEnv,
+      secretsEnv,
+      nodeSecretsJson,
+      scopedSecretsJson,
+      tokenFile,
+      credFile,
+      pemFile,
+      keyFile,
+      idRsaFile,
+      gitHead,
+      sshConfig,
+      gnupgFile,
+      hiddenPdf,
+    ];
+    for (const p of deniedPaths) {
+      expect(isSensitiveDeniedPath(p)).toBe(true);
+      expect(readSafeLocalFile(p, [workDir, join(workDir, ".anet", "nodes", "x")])).toMatchObject({
+        ok: false,
+        error: "sensitive_denied",
+      });
+    }
+
+    let uploadCalls = 0;
+    const text = [
+      `不要上传 [env](${dotEnv})`,
+      `不要上传 [cfg](${anetConfig})`,
+      `不要上传 [sec](${secretsEnv})`,
+      `不要上传 [ns](${nodeSecretsJson})`,
+      `不要上传 [ss](${scopedSecretsJson})`,
+      `不要上传 [tok](${tokenFile})`,
+      `不要上传 [cred](${credFile})`,
+      `不要上传 [pem](${pemFile})`,
+      `不要上传 [key](${keyFile})`,
+      `不要上传 [rsa](${idRsaFile})`,
+      `不要上传 [hidden](${hiddenPdf})`,
+    ].join("\n");
+
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir, join(workDir, ".anet", "nodes", "x")],
+      uploadBytes: async () => {
+        uploadCalls += 1;
+        return { type: "file", file_id: "should_not_happen", name: "x", mime: "text/plain", size: 1 };
+      },
+    });
+
+    expect(uploadCalls).toBe(0);
+    expect(res.uploaded).toBe(0);
+    expect(res.attachments).toEqual([]);
+    expect(res.text).toBe(text);
   });
 
   test("completes missing extension for extensionless local files using sniffed MIME", async () => {
     const seen: Array<{ name: string; mime: string }> = [];
-    const text = `无后缀图 ${workNoExtPng} 和无后缀数据 ${workNoExtJson}`;
+    const text = `无后缀图 ![截图](${workNoExtPng}) 和无后缀数据 [数据](${workNoExtJson})`;
     const res = await prepareBuiltinReplyAttachments(text, {
       hubUrl: "https://hub.example.test",
       authToken: "ntok_test",
@@ -242,12 +359,12 @@ describe("#5916 local path auto-upload + extension completion + security gates",
     ]);
     expect(res.attachments[0].name).toBe("capture_01.png");
     expect(res.attachments[1].name).toBe("summary_data.json");
-    expect(res.text).toBe("无后缀图 capture_01.png 和无后缀数据 summary_data.json");
+    expect(res.text).toBe("无后缀图 截图 和无后缀数据 数据");
   });
 
   test("rejects out-of-root paths, traversal, leaf symlinks, and intermediate symlink dirs without uploading", async () => {
     let uploadCalls = 0;
-    const traversal = join(workDir, "..", "outside", "secret.txt");
+    const traversal = join(workDir, "..", "outside", "note.txt");
     const viaSymlinkDir = join(symlinkDir, "shot.png");
 
     expect(readSafeLocalFile(outsideSecret, [workDir])).toMatchObject({ ok: false, error: "outside_roots" });
@@ -258,11 +375,11 @@ describe("#5916 local path auto-upload + extension completion + security gates",
     expect(readSafeLocalFile(workEmpty, [workDir])).toMatchObject({ ok: false, error: "empty" });
     expect(readSafeLocalFile(`${workPdf}\0.png`, [workDir])).toMatchObject({ ok: false, error: "invalid_path" });
 
-    // Default roots include cwd + controlled upload roots, NOT raw homedir()
+    // Built-in roots include cwd + controlled upload roots, NOT raw homedir()
     const defaultRoots = resolveBuiltinUploadRoots({ cwd: workDir, home: fakeHome, alias: "pigeon3" });
-    expect(readSafeLocalFile(homeSecret, defaultRoots)).toMatchObject({ ok: false, error: "outside_roots" });
+    expect(readSafeLocalFile(homeNote, defaultRoots)).toMatchObject({ ok: false, error: "outside_roots" });
 
-    const text = `越界 ${outsideSecret} 软链逃逸 ${symlinkEscape} 内部软链 ${symlinkInternal} 目录软链 ${viaSymlinkDir}`;
+    const text = `越界 [out](${outsideSecret}) 软链逃逸 [esc](${symlinkEscape}) 内部软链 [in](${symlinkInternal}) 目录软链 [dir](${viaSymlinkDir})`;
     const res = await prepareBuiltinReplyAttachments(text, {
       hubUrl: "https://hub.example.test",
       authToken: "ntok_test",
@@ -306,7 +423,7 @@ describe("#5916 Hub unavailable / timeout / zero-overhead degradation", () => {
       throw new Error("ECONNREFUSED");
     }) as unknown as typeof fetch;
 
-    const text = `引用 /api/files/1625b2bc12345678 以及本地 ${workPdf}`;
+    const text = `引用 /api/files/1625b2bc12345678 以及本地 [报告](${workPdf})`;
     const res = await prepareBuiltinReplyAttachments(text, {
       hubUrl: "https://hub.example.test",
       authToken: "ntok_test",
@@ -374,7 +491,8 @@ describe("#5916 Hub unavailable / timeout / zero-overhead degradation", () => {
     ]);
   });
 
-  test("scanReplyAttachmentRefs ignores slash commands and non-path tokens", () => {
+  test("scanReplyAttachmentRefs ignores slash commands, bare local paths, and backticked local paths", () => {
     expect(scanReplyAttachmentRefs("用 /plan 或 /compact 即可，别用 /api/status")).toEqual([]);
+    expect(scanReplyAttachmentRefs("看 `.anet/nodes/x/config.json` 或 /home/u/work/a.png 或 secrets.env")).toEqual([]);
   });
 });
