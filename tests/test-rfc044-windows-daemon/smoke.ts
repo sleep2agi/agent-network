@@ -191,8 +191,38 @@ try {
       cpSync(payload, codex);
       if (process.platform !== "win32") chmodSync(codex, 0o700);
     }
+    const aclScript = join(root, "windows-acl-evidence.js");
+    const aclConfig = join(work, "config.json");
+    async function aclEvidence(stage: string, command: { file: string; args: string[] }, childEnv: NodeJS.ProcessEnv) {
+      const start = performance.now();
+      let result = { ms: 0, code: "OTHER", bytes: 0 };
+      try {
+        const { stdout } = await exec(command.file, command.args, { env: childEnv, timeout: 24000, maxBuffer: 4096, windowsHide: true });
+        const { ms, code, bytes } = JSON.parse(stdout);
+        if (Number.isInteger(ms) && ms >= 0 && ms <= 24000 && Number.isInteger(bytes) && bytes >= 0 && bytes <= 262144 &&
+          typeof code === "string" && /^(?:OK|ETIMEDOUT|ENOENT|EACCES|EPERM|ENOBUFS|OTHER|EXIT_[0-9]{1,10}|PARSE_(?:EMPTY|JSON|SID|FIELDS|ACE)|DRIVE_EMPTY)$/.test(code)) {
+          result = { ms, code, bytes };
+        }
+      } catch { result.ms = Math.round(performance.now() - start); }
+      forkLog(`windows_acl: stage=${stage}; ms=${result.ms}; code=${result.code}; bytes=${result.bytes}`);
+    }
+    if (process.platform === "win32") {
+      const bundle = await Bun.build({ entrypoints: [join(import.meta.dir, "windows-acl-evidence.ts")], target: "node", format: "cjs" });
+      assert(bundle.success && bundle.outputs.length === 1, "Windows ACL evidence build failed");
+      writeFileSync(aclScript, await bundle.outputs[0]!.text(), { mode: 0o600 });
+      writeFileSync(aclConfig, "{}\n", { mode: 0o600, flag: "wx" });
+      const command = launchDaemon([aclScript, aclConfig]);
+      const fullProbeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+        !/(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|CREDENTIAL|AUTH|COOKIE)/i.test(key)));
+      await aclEvidence("before_full", command, fullProbeEnv);
+      await aclEvidence("before_minimal", command, env);
+    }
     launchDaemon = await isolateForkClient({ root, node, binaries: process.platform === "win32" ? executables(root) : [], env,
       model: vendor.port!, hub: hub.port, log: forkLog });
+    if (process.platform === "win32") {
+      await aclEvidence("after_isolation", launchDaemon([aclScript, aclConfig]), env);
+      unlinkSync(aclConfig);
+    }
     if (codex) {
       const version = launchDaemon(["-e", `const r=require('node:child_process').spawnSync(process.argv[1], ['--version'], {encoding:'utf8'}); if(r.status===0) process.stdout.write(r.stdout);`, codex]);
       let valid = false;

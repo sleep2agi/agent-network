@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, readdirSync, rmdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 
@@ -78,6 +78,7 @@ export async function isolateForkClient(input: {
       `(deny network-outbound (remote ip "localhost:9200"))\n` +
       `(deny network-bind network-inbound (local ip "localhost:9200"))\n` +
       `(deny process-exec (literal "/usr/bin/security"))\n` +
+      `(allow process-exec* (literal "/bin/ps") (with no-sandbox))\n` +
       `(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))\n`);
     await exec("/usr/bin/sandbox-exec", ["-D", `FORK_SCRATCH=${root}`, "-f", seatbelt, "/usr/bin/true"], { env, timeout: 5000 });
     profile = seatbelt;
@@ -89,6 +90,19 @@ export async function isolateForkClient(input: {
   assert.equal(await probe("127.0.0.1", hub, false), "CONNECTED", "loopback Hub positive control");
   log("network: loopback Hub TCP reachable after isolation");
   if (profile) {
+    const outside = mkdtempSync(join(dirname(root), "uds-"));
+    try {
+      const args = ["-e", `
+        const server = require('node:net').createServer();
+        server.once('error', e => console.log(['EPERM', 'EACCES'].includes(e.code) ? 'DENIED' : 'OTHER'));
+        server.listen(process.argv[1], () => server.close(() => console.log('BOUND')));
+      `, join(outside, "s")];
+      const opts = { env, encoding: "utf8" as const, timeout: 5000 };
+      assert.equal((await exec(node, args, opts)).stdout.trim(), "BOUND", "outside scratch UDS control");
+      const sandbox = command(args);
+      assert.equal((await exec(sandbox.file, sandbox.args, opts)).stdout.trim(), "DENIED", "outside scratch UDS must be denied");
+      log("network: outside scratch UDS bind denied after successful control");
+    } finally { rmdirSync(outside); }
     const { file, args } = command(["-e", `
       const server = require('node:http').createServer((_, res) => res.end('loopback'));
       server.once('error', () => process.exit(1));

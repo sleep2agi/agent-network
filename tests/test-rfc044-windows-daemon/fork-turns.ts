@@ -92,12 +92,16 @@ const daemonForkErrors = new Set(["get_failed", "source_identity_mismatch", "sou
   "seed_rules", "copy_skills", "write_config", "codex_config", "secrets_source", "copy_secrets", "secrets_env", "bin", "workdir_registry", "fork_start"]);
 function daemonForkErrorCode(error: unknown): string {
   if (typeof error !== "string") return "UNKNOWN";
+  if (volumeProbeDetail(error)) return "source_volume_probe_failed";
   const prefix = error.split(":", 1)[0]!;
   if (daemonForkErrors.has(prefix)) return prefix;
   if (/^clone child died within [0-9]{1,9}ms$/.test(error)) return "child_exited_during_capability_check";
   if (error === "No available Fork folder. Choose another node name and retry.") return "no_available_fork_folder";
   if (error === "refusing to write the source token") return "source_token_refused";
   return "UNKNOWN";
+}
+function volumeProbeDetail(error: string | null): string | undefined {
+  return /^source_volume_probe_failed \((ENOENT|EACCES|EPERM|ETIMEDOUT|ENOBUFS|OTHER|EXIT_[0-9]{1,10}|PARSE_(?:EMPTY|JSON|SID|FIELDS|ACE)|DRIVE_EMPTY)\): /.exec(error ?? "")?.[1];
 }
 function session(cwd: string, alias: string, codex: boolean) {
   const config = read(cfg(cwd, alias));
@@ -229,9 +233,7 @@ export async function forkTurns(input: {
       const state = input.createStatus(fork.request_id);
       if (state && daemonForkStatuses.has(state.status)) {
         const code = daemonForkErrorCode(state.error);
-        const detail = code === "source_volume_probe_failed"
-          ? /^source_volume_probe_failed: (SPAWN_(?:ENOENT|EACCES|EPERM|ETIMEDOUT|ENOBUFS|OTHER)|EXIT_[0-9]{1,10}|NO_EXIT_STATUS|PARSE|NO_FORMAT|UNKNOWN): /.exec(state.error ?? "")?.[1] ?? "UNKNOWN"
-          : undefined;
+        const detail = volumeProbeDetail(state.error);
         log(`${label}: daemon_fork_status=${state.status}; daemon_fork_error=${code}${detail ? `; volume_probe=${detail}` : ""}`);
         throw Error("daemon Fork failed");
       }
