@@ -165,9 +165,16 @@ export function extFromMime(mime: string | undefined | null): string {
   return MIME_TO_EXT[base] ?? "";
 }
 
+function toWellFormedUnicode(str: string): string {
+  const fn = (str as unknown as { toWellFormed?: () => string }).toWellFormed;
+  if (typeof fn === "function") return fn.call(str);
+  return str.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
 /** Resolve original filename + safe ASCII fallback (`<file_id><ext>`) for download Content-Disposition.
  *  Falls back to MIME-derived extension when both `ext` and original filename lack one, and appends
- *  the resolved extension to an extensionless original filename so saved files never lose their suffix (#5916). */
+ *  the resolved extension to an extensionless original filename (except bare `text/plain`, so files
+ *  like Makefile/Dockerfile/LICENSE keep their original name while unnamed `text/plain` still gets `.txt`) (#5916). */
 export function resolveDownloadFilename(entry: {
   file_id: string;
   name?: string | null;
@@ -175,12 +182,14 @@ export function resolveDownloadFilename(entry: {
   mime?: string | null;
 }): { originalName: string; fallbackName: string; displayName: string; ext: string } {
   const cleanedRaw = typeof entry.name === "string"
-    ? entry.name.replace(/\0/g, "").replace(/[\r\n\x00-\x1f\x7f]/g, "").trim()
+    ? toWellFormedUnicode(entry.name).replace(/\0/g, "").replace(/[\r\n\x00-\x1f\x7f]/g, "").trim()
     : "";
   const rawName = cleanedRaw.split(/[\\/]/).filter(Boolean).pop()?.trim() ?? "";
   const storedExt = isValidExtToken(entry.ext) && entry.ext ? entry.ext : "";
+  const mimeBase = typeof entry.mime === "string" ? entry.mime.split(";")[0]?.trim().toLowerCase() ?? "" : "";
   const ext = storedExt || sanitizeExt(rawName) || extFromMime(entry.mime);
-  const originalName = rawName && !sanitizeExt(rawName) && ext ? `${rawName}${ext}` : rawName;
+  const shouldAppendExt = Boolean(rawName && !sanitizeExt(rawName) && ext && (storedExt || mimeBase !== "text/plain"));
+  const originalName = shouldAppendExt ? `${rawName}${ext}` : rawName;
   const fallbackName = `${entry.file_id}${ext}`;
   return {
     originalName,

@@ -1561,9 +1561,16 @@ function hmacSha256(key: string | Buffer, data: string): Buffer {
   return createHmac("sha256", key).update(data, "utf8").digest();
 }
 
+/** Replace lone UTF-16 surrogates with U+FFFD so encodeURIComponent never throws URIError (#5916). */
+function toWellFormedUnicode(str: string): string {
+  const fn = (str as unknown as { toWellFormed?: () => string }).toWellFormed;
+  if (typeof fn === "function") return fn.call(str);
+  return str.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
 /** RFC 3986 percent-encoding required by AWS SigV4 & Aliyun OSS V4. */
 function encodeRfc3986(str: string): string {
-  return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return encodeURIComponent(toWellFormedUnicode(str)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 function encodeObjectKeyPath(objectKey: string): string {
@@ -2691,12 +2698,12 @@ export async function completeStorageUpload(
  *  and preserves UTF-8 / spaced / quoted names via `filename*=UTF-8''...` while
  *  using `fallbackFilename` (e.g. `<id>.<ext>`) as the ASCII `filename="..."` fallback. */
 export function buildAttachmentContentDisposition(filename?: string, fallbackFilename?: string): string {
-  const raw = (filename ?? "")
+  const raw = toWellFormedUnicode(filename ?? "")
     .replace(/\0/g, "")
     .replace(/[\r\n\x00-\x1f\x7f]/g, "")
     .trim();
   const base = raw.split(/[\\/]/).filter(Boolean).pop()?.trim() ?? "";
-  const safeFallback = (fallbackFilename ?? "")
+  const safeFallback = toWellFormedUnicode(fallbackFilename ?? "")
     .replace(/\0/g, "")
     .replace(/[\r\n\x00-\x1f\x7f]/g, "")
     .split(/[\\/]/)
@@ -2710,9 +2717,14 @@ export function buildAttachmentContentDisposition(filename?: string, fallbackFil
     return safeFallback ? `attachment; filename="${safeFallback}"` : "attachment";
   }
 
-  // Pure safe ASCII token-friendly name (no spaces, quotes, backslashes, semicolons, or non-ASCII).
-  if (/^[\x21-\x7e]+$/.test(base) && !/["\\;]/.test(base)) {
-    return `attachment; filename="${base}"`;
+  // Pure printable ASCII without quotes / backslash / semicolon: preserve original name in `filename="..."`
+  // (including spaces such as "my report.pdf" / "Screenshot 2026-12-01 at 10.00.00.png" so filename=-only
+  // clients like curl -OJ keep the human filename instead of falling back to `<id>.<ext>`).
+  if (/^[\x20-\x7e]+$/.test(base) && !/["\\;]/.test(base)) {
+    if (!base.includes(" ")) {
+      return `attachment; filename="${base}"`;
+    }
+    return `attachment; filename="${base}"; filename*=UTF-8''${encodeRfc3986(base)}`;
   }
 
   const ascii = safeFallback

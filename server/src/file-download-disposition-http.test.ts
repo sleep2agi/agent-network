@@ -176,6 +176,39 @@ describe("#5916 file download Content-Disposition unit", () => {
     expect(buildAttachmentContentDisposition(asciiNoExt.originalName, asciiNoExt.fallbackName))
       .toBe('attachment; filename="report.png"');
   });
+
+  test("Case D: text/plain 有原名（Makefile/Dockerfile/LICENSE）不补 .txt，无原名仍兜底 <id>.txt", () => {
+    const fid = "e1b2c3d4e5f67890e1b2c3d4e5f67890";
+    for (const name of ["Makefile", "Dockerfile", "LICENSE"]) {
+      const r = resolveDownloadFilename({ file_id: fid, name, ext: "", mime: "text/plain" });
+      expect(r.originalName).toBe(name);
+      expect(r.displayName).toBe(name);
+      expect(buildAttachmentContentDisposition(r.originalName, r.fallbackName)).toBe(`attachment; filename="${name}"`);
+    }
+    const noName = resolveDownloadFilename({ file_id: fid, name: "", ext: "", mime: "text/plain" });
+    expect(noName.originalName).toBe("");
+    expect(noName.fallbackName).toBe(`${fid}.txt`);
+    expect(buildAttachmentContentDisposition(noName.originalName, noName.fallbackName)).toBe(`attachment; filename="${fid}.txt"`);
+  });
+
+  test("Case C (unit): 带空格的纯 ASCII 文件名 filename= 保留原名，不退化成 id", () => {
+    const fid = "f1b2c3d4e5f67890f1b2c3d4e5f67890";
+    const cd1 = buildAttachmentContentDisposition("my report.pdf", `${fid}.pdf`);
+    expect(cd1).toContain('filename="my report.pdf"');
+    expect(cd1).not.toContain(fid);
+    const cd2 = buildAttachmentContentDisposition("Screenshot 2026-12-01 at 10.00.00.png", `${fid}.png`);
+    expect(cd2).toContain('filename="Screenshot 2026-12-01 at 10.00.00.png"');
+    expect(cd2).not.toContain(fid);
+  });
+
+  test("Case A/B (unit): 孤立 UTF-16 代理项替换成 U+FFFD，绝不抛 URIError", () => {
+    const fid = "01b2c3d4e5f6789001b2c3d4e5f67890";
+    const broken = `${"a".repeat(254)}\uD83D`;
+    const cd = buildAttachmentContentDisposition(broken, `${fid}.png`);
+    expect(cd).toContain(`filename="${fid}.png"`);
+    expect(cd).toContain("filename*=UTF-8''");
+    expect(cd).toContain("%EF%BF%BD");
+  });
 });
 
 describe("#5916 real local Hub HTTP verification (local fallback + S3 presign 302)", () => {
@@ -292,5 +325,110 @@ describe("#5916 real local Hub HTTP verification (local fallback + S3 presign 30
       expect(proxyRes.status).toBe(200);
       expect(proxyRes.headers.get("Content-Disposition")).toBe(wantCd);
     }
+  });
+
+  test("Case A: 真 Hub POST /api/upload 上传 254×a+😀.png，GET/HEAD/?proxy=1/302 均成功不 500", async () => {
+    const emojiName = `${"a".repeat(254)}😀.png`;
+    const form = new FormData();
+    form.append("file", new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], emojiName, { type: "image/png" }));
+    const up = await fetch(`${hubBase}/api/upload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+      body: form,
+    });
+    expect(up.status).toBe(200);
+    const upJson: any = await up.json();
+    expect(upJson.ok).toBe(true);
+    const uploadedId = String(upJson.file_id);
+
+    const getRes = await fetch(`${hubBase}/api/files/${uploadedId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(getRes.status).toBe(200);
+    const getCd = getRes.headers.get("Content-Disposition") ?? "";
+    expect(getCd).toContain(`filename="${uploadedId}.png"`);
+    expect(getCd).toContain("filename*=UTF-8''");
+    expect(getCd).toContain("%EF%BF%BD");
+
+    const headRes = await fetch(`${hubBase}/api/files/${uploadedId}`, {
+      method: "HEAD",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("Content-Disposition")).toBe(getCd);
+
+    // 同一孤立代理项经 S3 预签名 302 + ?proxy=1 也绝不抛错
+    const s3BrokenId = writeS3IndexedFile({ name: emojiName.slice(0, 255), ext: ".png", mime: "image/png", content: "emoji-s3" });
+    const redir = await fetch(`${hubBase}/api/files/${s3BrokenId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+      redirect: "manual",
+    });
+    expect(redir.status).toBe(302);
+    const loc = new URL(redir.headers.get("Location")!);
+    const rcd = loc.searchParams.get("response-content-disposition") ?? "";
+    expect(rcd).toContain(`filename="${s3BrokenId}.png"`);
+    expect(rcd).toContain("%EF%BF%BD");
+
+    const proxyRes = await fetch(`${hubBase}/api/files/${s3BrokenId}?proxy=1`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(proxyRes.status).toBe(200);
+    expect(proxyRes.headers.get("Content-Disposition")).toBe(rcd);
+  });
+
+  test("Case B: 历史索引含孤立代理项，GET/HEAD 下载均返回 200 且不抛 URIError", async () => {
+    const legacyBrokenId = writeLocalIndexedFile({ name: "legacy-\uD83D-file.png", ext: ".png", mime: "image/png", content: "legacy-bytes" });
+    const res = await fetch(`${hubBase}/api/files/${legacyBrokenId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Disposition")).toBe(
+      `attachment; filename="${legacyBrokenId}.png"; filename*=UTF-8''legacy-%EF%BF%BD-file.png`,
+    );
+    const head = await fetch(`${hubBase}/api/files/${legacyBrokenId}`, {
+      method: "HEAD",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Content-Disposition")).toBe(res.headers.get("Content-Disposition"));
+  });
+
+  test("Case C & D (HTTP): my report.pdf 各分支 filename= 用原名；Makefile+text/plain 不补 .txt", async () => {
+    // Local fallback
+    const spacedLocalId = writeLocalIndexedFile({ name: "my report.pdf", ext: ".pdf", mime: "application/pdf", content: "pdf" });
+    const localSpacedRes = await fetch(`${hubBase}/api/files/${spacedLocalId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(localSpacedRes.status).toBe(200);
+    const wantSpaced = 'attachment; filename="my report.pdf"; filename*=UTF-8\'\'my%20report.pdf';
+    expect(localSpacedRes.headers.get("Content-Disposition")).toBe(wantSpaced);
+
+    // S3 302 + HEAD + ?proxy=1
+    const spacedS3Id = writeS3IndexedFile({ name: "my report.pdf", ext: ".pdf", mime: "application/pdf", content: "pdf-s3" });
+    const redir = await fetch(`${hubBase}/api/files/${spacedS3Id}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+      redirect: "manual",
+    });
+    expect(redir.status).toBe(302);
+    expect(new URL(redir.headers.get("Location")!).searchParams.get("response-content-disposition")).toBe(wantSpaced);
+    const headRes = await fetch(`${hubBase}/api/files/${spacedS3Id}`, {
+      method: "HEAD",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("Content-Disposition")).toBe(wantSpaced);
+    const proxyRes = await fetch(`${hubBase}/api/files/${spacedS3Id}?proxy=1`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(proxyRes.status).toBe(200);
+    expect(proxyRes.headers.get("Content-Disposition")).toBe(wantSpaced);
+
+    // Makefile + text/plain
+    const makefileId = writeLocalIndexedFile({ name: "Makefile", ext: "", mime: "text/plain", content: "all:\n\techo ok\n" });
+    const mkRes = await fetch(`${hubBase}/api/files/${makefileId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(mkRes.status).toBe(200);
+    expect(mkRes.headers.get("Content-Disposition")).toBe('attachment; filename="Makefile"');
   });
 });
