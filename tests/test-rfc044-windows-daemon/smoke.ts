@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { executables, isolateForkClient } from "./fork-network";
 import { forkKey, forkModel, forkTurns, prepareWindowsSpelling, releaseBusy } from "./fork-turns";
-import { codexSdkEvidence, installCodexEvidence } from "./codex-evidence";
+import { codexSdkEvidence, installCodexEvidence, runCodexControls } from "./codex-evidence";
 
 const exec = promisify(execFile);
 const source = resolve(import.meta.dir, "../..");
@@ -59,11 +59,18 @@ const sentinel = join(cloud, ".anet", "config.json");
 writeFileSync(sentinel, "CLOUD-CONFIG-MUST-NOT-BE-READ-OR-WRITTEN");
 let vendorHits = 0;
 let codexRequests: { models: number; responses: number; other: number; last: number | null } | undefined;
+function countCodexRequests() {
+  const tally = codexRequests = { models: 0, responses: 0, other: 0, last: null };
+  return () => {
+    codexRequests = undefined;
+    return `models=${tally.models}; responses=${tally.responses}; other=${tally.other}; last_http=${tally.last ?? "NONE"}`;
+  };
+}
 const reply = "WINDOWS_SDK_FIRST_REPLY";
 const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   if (forkMode) {
     const tally = codexRequests;
-    if (!tally) return forkModel(req);
+    if (!tally || req.headers.get("x-anet-codex-models-probe") === "1") return forkModel(req);
     const path = new URL(req.url).pathname;
     tally[path === "/v1/models" ? "models" : path === "/v1/responses" ? "responses" : "other"]++;
     const response = await forkModel(req);
@@ -415,18 +422,30 @@ try {
   }, "daemon online");
   if (forkMode) {
     const { db } = await import("../../server/src/db.js");
-    await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, windowsSpelling, log: forkLog,
-      observeCodexNegative: process.platform === "darwin" ? () => {
+    let codexObserved = false;
+    try {
+      await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, windowsSpelling, log: forkLog,
+      observeCodexNegative: process.platform === "darwin" ? async () => {
         const file = join(root, "codex-sdk-evidence.private");
-        installCodexEvidence(join(prefix, "agent-node"), file);
-        const tally = codexRequests = { models: 0, responses: 0, other: 0, last: null };
+        installCodexEvidence(join(prefix, "agent-node"), file, vendor.port!);
+        codexObserved = true;
+        const count = countCodexRequests();
         return () => {
-          codexRequests = undefined;
-          forkLog(`codex-negative: models=${tally.models}; responses=${tally.responses}; other=${tally.other}; last_http=${tally.last ?? "NONE"}; ${codexSdkEvidence(file)}`);
+          const observed = codexSdkEvidence(file);
+          forkLog(`codex-negative: ${count()}; ${observed.summary}`);
+          forkLog(`codex-negative models_probe: ${observed.models}`);
+          for (const summary of observed.diagnostics) forkLog(`codex-negative sdk_error: ${summary}`);
         };
       } : undefined,
       createStatus: id => db.get<{status: string; error: string | null}>("SELECT status, error FROM node_create_requests WHERE request_id = ?1", id),
       stopStatus: id => db.get<{status: string}>("SELECT status FROM node_stop_requests WHERE request_id = ?1", id)?.status ?? null });
+    } finally {
+      if (codexObserved && codex) {
+        try {
+          await runCodexControls({ root, codex, key: forkKey, sandbox: launchDaemon([]), model: forkModel, log: forkLog });
+        } catch { forkLog("codex-control: codes=OTHER"); }
+      }
+    }
   } else {
   // Local on-disk secret path only, no secret value passes through Hub.
   const childDir = join(work, ".anet", "nodes", "first-agent");

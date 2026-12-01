@@ -169,7 +169,7 @@ export function prepareWindowsSpelling(work: string, systemRoot: string, log: (e
 export async function forkTurns(input: {
   mcp: Mcp; wait: Wait; daemonId: string; work: string; home: string; codex?: string;
   windowsSpelling?: SpellingFixture | null; log: (event: string) => void;
-  observeCodexNegative?: () => () => void;
+  observeCodexNegative?: () => Promise<() => void>;
   createStatus: (id: string) => { status: string; error: string | null } | null;
   stopStatus: (id: string) => string | null;
 }) {
@@ -339,7 +339,7 @@ export async function forkTurns(input: {
   await cell("claude-busy", "new_empty", true, false, false, true);
   if (!input.codex) { log("codex: NOT_RUN (pinned @openai/codex@0.133.0 native npm binary unavailable)"); return; }
   try {
-    const report = input.observeCodexNegative?.();
+    const report = await input.observeCodexNegative?.();
     try { await cell("codex-negative", "new_empty", false, true); }
     finally { report?.(); }
     await cell("codex-new", "new_empty", true, true);
