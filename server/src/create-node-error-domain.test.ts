@@ -112,7 +112,38 @@ describe("#3309 create_node 错误值域：三条「这台 daemon 现在不能�
     expect(r.error).toBe("daemon_max_children");
     expect(r.current).toBe(1);
     expect(r.max).toBe(1);
-    expectKeys(r, ["ok", "error", "current", "max"]);
+    expect(String(r.message)).toContain("删掉不用的节点");
+    expectKeys(r, ["ok", "error", "current", "max", "message"]);
+  });
+
+  const done = (id: string, child: string | null) => db.run(
+    `INSERT INTO node_create_requests (request_id, daemon_node_id, child_name, child_node_id, network_id, runtime, model,
+                                        flags_json, env_keys, status, created_at, created_by_token)
+     VALUES (?1, ?2, ?1, ?3, ?4, 'opencode-cli', NULL, '{}', '[]', 'succeeded', ?5, 'tok_seed')`,
+    [id, DAEMON, child, NET, Date.now()],
+  );
+  const addNode = (id: string, state: string) => db.run(
+    `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, model, channels, hostname, created_at, updated_at, lifecycle_state)
+     VALUES (?1, ?1, ?1, ?2, 'opencode-cli', 'm', '[]', 'host-cn', datetime('now'), datetime('now'), ?3)`, [id, NET, state]);
+
+  test("节点删掉后名额还回来：只剩历史记录的不占上限", async () => {
+    seed({ runtimes_supported: ["opencode-cli"], max_concurrent_children: 3 });
+    for (let i = 0; i < 25; i++) done(`cr_cn_gone_${i}`, `n_cn_gone_${i}`);
+    expect((await callCreate(OWNER)).error).not.toBe("daemon_max_children");
+  });
+
+  test("还在的节点（含停掉的）占名额；同一节点两条记录只算一个；没回填 id 的也算", async () => {
+    seed({ runtimes_supported: ["opencode-cli"], max_concurrent_children: 3 });
+    addNode("n_cn_a", "active"); addNode("n_cn_b", "stopped");
+    done("cr_cn_a1", "n_cn_a"); done("cr_cn_a2", "n_cn_a"); done("cr_cn_b", "n_cn_b"); done("cr_cn_gone", "n_cn_gone");
+    expect((await callCreate(OWNER, { name: "cn-err-fits" })).ok).toBe(true);
+    db.run("DELETE FROM node_create_requests WHERE child_name = 'cn-err-fits'");
+    done("cr_cn_null", null);
+    const r = await callCreate(OWNER);
+    expect(r.error).toBe("daemon_max_children");
+    expect(r.current).toBe(3);
+    db.run("DELETE FROM nodes WHERE node_id = 'n_cn_b'");
+    expect((await callCreate(OWNER)).ok).toBe(true);
   });
 
   test("三条的载荷都没有 code 字段（现状，不是契约）", async () => {
