@@ -1073,3 +1073,115 @@ describe("#5916 r34 review fixes (fence depth/containers, inline vs HTML comment
     expect(rBonus.text).toBe(`转义 \\[不传](${workPdf}) 与 <pre>[不传2](${workPdf})</pre> 与 \\\\[要传](/api/files/r34b000000000001)`);
   });
 });
+
+describe("#5916 r37 review fixes (multi-paragraph HTML comment, list-tab fence, closing-fence indent)", () => {
+  test("r37 #1a: closed multi-paragraph HTML comment excludes links across blank lines; unclosed stops at blank line", async () => {
+    const tClosed = `<!--\n\n[不传1](${workPdf})\n\n\`code\`\n\n[不传2](${workPdf})\n\n-->\n\n[要传](${workPdf})`;
+    const rClosed = await prepareBuiltinReplyAttachments(tClosed, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r37c000000000001", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(rClosed.uploaded).toBe(1);
+    expect(rClosed.text).toBe(`<!--\n\n[不传1](${workPdf})\n\n\`code\`\n\n[不传2](${workPdf})\n\n-->\n\n[要传](/api/files/r37c000000000001)`);
+
+    // Unclosed `<!--` with no later `-->` still stops at the paragraph's blank line.
+    const tUnclosed = `<!--\n[不传](${workPdf})\n\n[要传](${workPdf})`;
+    const rUnclosed = await prepareBuiltinReplyAttachments(tUnclosed, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r37c000000000002", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(rUnclosed.uploaded).toBe(1);
+    expect(rUnclosed.text).toBe(`<!--\n[不传](${workPdf})\n\n[要传](/api/files/r37c000000000002)`);
+  });
+
+  test("r37 #1b: repeated unclosed <!--\\n\\n (120KB vs 240KB) scans linearly (<1s, doubling <=3x)", () => {
+    const unit = "<!--\n\n";
+    // Warm up JIT once before measuring.
+    scanReplyAttachmentRefs(unit.repeat(1_000));
+    const s1 = unit.repeat(20_000); // 120KB
+    const s2 = unit.repeat(40_000); // 240KB
+    const reps = 5;
+    let t1 = Infinity;
+    let t2 = Infinity;
+    for (let i = 0; i < reps; i++) {
+      const a0 = performance.now();
+      scanReplyAttachmentRefs(s1);
+      t1 = Math.min(t1, performance.now() - a0);
+      const b0 = performance.now();
+      scanReplyAttachmentRefs(s2);
+      t2 = Math.min(t2, performance.now() - b0);
+    }
+    expect(t2).toBeLessThan(1_000);
+    expect(t2 / Math.max(t1, 1)).toBeLessThanOrEqual(3);
+  });
+
+  test("r37 #2: list-item fence opened after tab (-\\t```) uses 4-column tab stops", async () => {
+    let uploads = 0;
+    const excludedCases = [
+      `-\t\`\`\`\n\t[不传](${workPdf})\n\t\`\`\``,
+      `-\t\`\`\`\n    [不传](${workPdf})\n    \`\`\``,
+      `1.\t\`\`\`\n    [不传](${workPdf})\n    \`\`\``,
+    ];
+    for (const text of excludedCases) {
+      expect(scanReplyAttachmentRefs(text)).toEqual([]);
+      const res = await prepareBuiltinReplyAttachments(text, {
+        hubUrl: "https://hub.example.test",
+        authToken: "ntok_test",
+        allowedRoots: [workDir],
+        uploadBytes: async () => { uploads += 1; return null; },
+      });
+      expect(res.uploaded).toBe(0);
+      expect(res.text).toBe(text);
+    }
+    expect(uploads).toBe(0);
+
+    // After closing fence (or under-indented line), following links still upload.
+    const tAfter = `-\t\`\`\`\n\t[不传](${workPdf})\n\t\`\`\`\n\n[要传](${workPdf})`;
+    const rAfter = await prepareBuiltinReplyAttachments(tAfter, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r37t000000000001", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(rAfter.uploaded).toBe(1);
+    expect(rAfter.text).toBe(`-\t\`\`\`\n\t[不传](${workPdf})\n\t\`\`\`\n\n[要传](/api/files/r37t000000000001)`);
+  });
+
+  test("r37 #3: closing fence indented >3 spaces beyond container content column cannot close fence", async () => {
+    let uploads = 0;
+    const notClosedCases = [
+      `\`\`\`\n    \`\`\`\n[不传](${workPdf})\n\`\`\``,
+      `\`\`\`\n\t\`\`\`\n[不传](${workPdf})\n\`\`\``,
+      `> \`\`\`\n>     \`\`\`\n> [不传](${workPdf})\n> \`\`\``,
+      `- \`\`\`\n      \`\`\`\n  [不传](${workPdf})\n  \`\`\``,
+      `-\t\`\`\`\n        \`\`\`\n    [不传](${workPdf})\n    \`\`\``,
+    ];
+    for (const text of notClosedCases) {
+      expect(scanReplyAttachmentRefs(text)).toEqual([]);
+      const res = await prepareBuiltinReplyAttachments(text, {
+        hubUrl: "https://hub.example.test",
+        authToken: "ntok_test",
+        allowedRoots: [workDir],
+        uploadBytes: async () => { uploads += 1; return null; },
+      });
+      expect(res.uploaded).toBe(0);
+      expect(res.text).toBe(text);
+    }
+    expect(uploads).toBe(0);
+
+    // A closing fence indented <=3 spaces beyond container content column DOES close it.
+    const tClosed3 = `\`\`\`\n   \`\`\`\n[要传](${workPdf})`;
+    const rClosed3 = await prepareBuiltinReplyAttachments(tClosed3, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r37i000000000001", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(rClosed3.uploaded).toBe(1);
+    expect(rClosed3.text).toBe("```\n   ```\n[要传](/api/files/r37i000000000001)");
+  });
+});

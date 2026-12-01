@@ -845,11 +845,11 @@ function parseLinePrefix(line: string): ParsedLinePrefix {
   }
   const posAfterQuotes = pos;
 
-  // 2. Measure indentation after blockquote prefix.
+  // 2. Measure indentation after blockquote prefix (4-column tab stops per CommonMark).
   let p = posAfterQuotes;
   let indentAfterQuotes = 0;
   while (p < n && (line[p] === " " || line[p] === "\t")) {
-    indentAfterQuotes += line[p] === "\t" ? 4 : 1;
+    indentAfterQuotes += line[p] === "\t" ? (4 - (indentAfterQuotes % 4)) : 1;
     p += 1;
   }
   const firstNonSpace = p;
@@ -883,13 +883,13 @@ function parseLinePrefix(line: string): ParsedLinePrefix {
     if (afterMarker !== -1) {
       hasListMarker = true;
       let q = afterMarker;
-      let postCols = 0;
+      let col = indentAfterQuotes + markerCols;
       while (q < n && (line[q] === " " || line[q] === "\t")) {
-        postCols += line[q] === "\t" ? 4 : 1;
+        col += line[q] === "\t" ? (4 - (col % 4)) : 1;
         q += 1;
       }
       contentPos = q;
-      contentIndent = indentAfterQuotes + markerCols + postCols;
+      contentIndent = col;
     }
   }
 
@@ -945,9 +945,12 @@ function isClosingFence(line: string, startPos: number, ch: "`" | "~", minLen: n
  *   - When `quoteDepth > 0` and a line drops to fewer `>` markers, the blockquote container (and fence) ends before that line.
  *   - When opened inside a list item and a non-blank line has indentation `< listContentIndent`, the list item (and fence) ends before that line.
  *   - Plain unclosed fences (`quoteDepth === 0`, `listContentIndent === null`) extend to EOF.
- * - Note: 4-space indented code blocks are intentionally not excluded because list-item continuations
- *   in agent replies routinely indent Markdown links by 4 spaces and cannot be reliably distinguished
- *   without a full CommonMark AST parser.
+ * - Known intentional non-goals (documented trade-offs without a full CommonMark AST parser):
+ *   1) 4-space indented code blocks are not excluded (overlaps with list-item continuations);
+ *   2) unclosed `<pre>` blocks only span to the next blank line, not across paragraphs;
+ *   3) links immediately following `\!` or `` \` `` are not specially handled;
+ *   4) a stray single backtick inside an HTML comment or `<pre>` may pair with a later backtick
+ *      in the same paragraph and suppress a subsequent link.
  */
 function fencedRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
@@ -984,9 +987,10 @@ function fencedRanges(text: string): Array<[number, number]> {
         ranges.push([inFence.start, inFence.prevLineEnd]);
         inFence = null;
       } else if (
-        // Exact same blockquote depth + no list marker + closing fence marker.
+        // Exact same blockquote depth + no list marker + indent <= 3 beyond container content column + closing fence marker.
         prefix.quoteDepth === inFence.quoteDepth
         && !prefix.hasListMarker
+        && prefix.indentAfterQuotes - (inFence.listContentIndent ?? 0) <= 3
         && isClosingFence(line, prefix.firstNonSpace, inFence.ch, inFence.len)
       ) {
         ranges.push([inFence.start, lineEnd]);
@@ -1183,22 +1187,25 @@ function scanInlineCodeSpans(
 /**
  * Strictly O(N) HTML comment (`<!-- ... -->`) and `<pre>...</pre>` scanner run AFTER
  * fenced code & inline code spans so `` `<!--` `` inside inline code is ignored.
- * An unclosed `<!--` only spans to the end of its paragraph (next blank line).
+ * If a closing `-->` exists later in the text, the comment spans across blank lines to it;
+ * only when no `-->` exists anywhere after `<!--` does it stop at the paragraph's blank line.
  */
 function scanHtmlAndPreExcluded(
   text: string,
   afterCode: ReadonlyArray<[number, number]>,
 ): Array<[number, number]> {
   let nextComment = text.indexOf("<!--");
+  const lastCommentClose = nextComment !== -1 ? text.lastIndexOf("-->") : -1;
   const lower = text.includes("<") ? text.toLowerCase() : "";
   let nextPre = lower ? lower.indexOf("<pre") : -1;
   if (nextComment === -1 && nextPre === -1) return [];
 
   const ranges: Array<[number, number]> = [];
   let gapStart = 0;
+  let skipUntil = 0;
   for (let ci = 0; ci <= afterCode.length; ci++) {
     const gapEnd = ci < afterCode.length ? afterCode[ci]![0] : text.length;
-    let pos = gapStart;
+    let pos = Math.max(gapStart, skipUntil);
     while (pos < gapEnd) {
       if (nextComment !== -1 && nextComment < pos) nextComment = text.indexOf("<!--", pos);
       if (nextPre !== -1 && nextPre < pos) nextPre = lower.indexOf("<pre", pos);
@@ -1208,10 +1215,15 @@ function scanHtmlAndPreExcluded(
 
       if (validComment && (!validPre || nextComment < nextPre)) {
         const commentIdx = nextComment;
-        const blankEnd = nextBlankLineOffset(text, commentIdx + 4, text.length);
-        const closeIdx = text.indexOf("-->", commentIdx + 4);
-        const end = closeIdx !== -1 && closeIdx < blankEnd ? closeIdx + 3 : blankEnd;
+        let end: number;
+        if (lastCommentClose >= commentIdx + 4) {
+          const closeIdx = text.indexOf("-->", commentIdx + 4);
+          end = closeIdx !== -1 ? closeIdx + 3 : nextBlankLineOffset(text, commentIdx + 4, text.length);
+        } else {
+          end = nextBlankLineOffset(text, commentIdx + 4, text.length);
+        }
         ranges.push([commentIdx, end]);
+        if (end > skipUntil) skipUntil = end;
         pos = end;
       } else {
         const preIdx = nextPre;
@@ -1223,6 +1235,7 @@ function scanHtmlAndPreExcluded(
             const closePre = lower.indexOf("</pre>", openClose + 1);
             const end = closePre !== -1 ? closePre + 6 : nextBlankLineOffset(text, openClose + 1, text.length);
             ranges.push([preIdx, end]);
+            if (end > skipUntil) skipUntil = end;
             pos = end;
             continue;
           }
