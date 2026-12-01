@@ -36,6 +36,9 @@ function setup(query: Query) {
     MODEL: "", RUNTIME: "claude", claudeSessionId: "", claudeLoginDead: false,
     formatAttemptOutcome: noop, reportTokenUsage: noop, debug: noop,
     log: (line: string) => logs.push(line),
+    // #5910 —— 消息循环里多了一次只读采集（不参与结果）；这个切片在 new Function 里跑，
+    // 必须把这个符号显式喂进来，否则整条 claude 路径会报 "is not defined"。
+    ingestClaudeProviderMessage: () => false,
     // Keep the production retry loop, but don't sleep if the regression reappears.
     setTimeout: (run: () => void) => queueMicrotask(run),
   };
