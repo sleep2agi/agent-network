@@ -224,6 +224,8 @@ async function main() {
 
       const cfgB = join(WORK, "config-b.json");
       const nodeB = launch(APP_B, HOME2, ntB!, netB, aliasB, cfgB, nodeIdB);
+      await Bun.sleep(2_000);
+      check("节点 B 进程没有立刻退出", nodeB.p.exitCode === null, `exit=${nodeB.p.exitCode} log=${nodeB.log().split("\n").filter(Boolean).slice(0, 3).join(" | ").slice(0, 300)}`);
       nodeBLog = nodeB.log();
       try {
         const seenB = await waitFor(async () => {
@@ -233,6 +235,10 @@ async function main() {
         check("节点 B 报到", seenB);
         const taskB = await postTaskWhenRoutable(hubBase, tokenB, netB, aliasB);
         check("任务 B 派发成功", taskB.status === 200 && !!taskB.body?.message_id, `status=${taskB.status}`);
+        if (taskB.status !== 200) {
+          console.log("---- B log (task 404) ----");
+          console.log(nodeB.log().split("\n").filter(Boolean).slice(-20).join("\n"));
+        }
         const bOk = await waitFor(async () => {
           const r = await api(hubBase, tokenB, "GET", `/api/nodes?network_id=${netB}`);
           const row = (r.body?.nodes ?? []).find((n: any) => n.alias === aliasB);
