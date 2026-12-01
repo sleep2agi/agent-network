@@ -136,8 +136,8 @@ async function main() {
     const ntA = mintA.body?.token as string;
     check("网络 A 节点令牌 ok", mintA.status === 200 && !!ntA, `status=${mintA.status}`);
 
-    const launch = (home: string, token: string, net: string, alias: string, cfgPath: string) => {
-      writeFileSync(cfgPath, JSON.stringify({ runtime: "claude-agent-sdk", model: "claude-sonnet-4-6", hub: hubBase, token, network_id: net, flags: { dangerouslySkipPermissions: true } }));
+    const launch = (home: string, token: string, net: string, alias: string, cfgPath: string, nodeId: string) => {
+      writeFileSync(cfgPath, JSON.stringify({ runtime: "claude-agent-sdk", model: "claude-sonnet-4-6", hub: hubBase, token, network_id: net, node_id: nodeId, flags: { dangerouslySkipPermissions: true } }));
       const p = spawn("node", ["cli.js", "--alias", alias, "--config", cfgPath], {
         cwd: APP,
         env: childEnv(home, {
@@ -153,7 +153,7 @@ async function main() {
     };
 
     const cfgA = join(WORK, "config-a.json");
-    const nodeA = launch(HOME, ntA!, netA, aliasA, cfgA);
+    const nodeA = launch(HOME, ntA!, netA, aliasA, cfgA, nodeIdA);
     await Bun.sleep(2_000);
     check("节点 A 进程没有立刻退出", nodeA.p.exitCode === null, `exit=${nodeA.p.exitCode} log=${nodeA.log().split("\n").filter(Boolean).slice(0, 3).join(" | ").slice(0, 300)}`);
     nodeALog = nodeA.log();
@@ -185,7 +185,7 @@ async function main() {
         try {
           const { Database } = await import("bun:sqlite");
           const db = new Database(join(WORK, "db", "hub.db"));
-          const dbRow: any = db.query("SELECT alias,status,updated_at,account_quota,substr(config_snapshot,1,200) AS snap FROM nodes WHERE alias = ?1").get(aliasA);
+          const dbRow: any = db.query("SELECT alias,updated_at,account_quota,substr(config_snapshot,1,200) AS snap FROM nodes WHERE alias = ?1").get(aliasA);
           console.log("DB row:", JSON.stringify({ ...dbRow, account_quota: dbRow?.account_quota ? "SET" : null }).slice(0, 700));
         } catch (e: any) { console.log("DB read failed:", String(e?.message ?? e)); }
         console.log("---- A log (quota missing) ----");
@@ -205,12 +205,13 @@ async function main() {
       const tokenB = regB.body?.token as string;
       const netB = regB.body?.network_id as string;
       const aliasB = `hub-chain-b-${Date.now()}`;
-      const mintB = await api(hubBase, tokenB, "POST", "/api/auth/node-token", { network_id: netB, node_name: aliasB, node_id: `n_hub_b_${Date.now()}` });
+      const nodeIdB = `n_hub_b_${Date.now()}`;
+      const mintB = await api(hubBase, tokenB, "POST", "/api/auth/node-token", { network_id: netB, node_name: aliasB, node_id: nodeIdB });
       const ntB = mintB.body?.token as string;
       check("网络 B 注册 + 节点令牌 ok", regB.status === 200 && mintB.status === 200 && !!ntB);
 
       const cfgB = join(WORK, "config-b.json");
-      const nodeB = launch(HOME2, ntB!, netB, aliasB, cfgB);
+      const nodeB = launch(HOME2, ntB!, netB, aliasB, cfgB, nodeIdB);
       nodeBLog = nodeB.log();
       try {
         const seenB = await waitFor(async () => {
