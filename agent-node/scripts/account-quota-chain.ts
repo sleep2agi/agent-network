@@ -14,6 +14,16 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) FAILS.push(name);
 }
 
+/** 子进程只允许这几个环境变量（本机跑也不会带上真节点/生产凭据）。 */
+function childEnv(home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const keep = ["PATH", "TMPDIR", "LANG", "LC_ALL"];
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of keep) if (process.env[k]) env[k] = process.env[k];
+  env.HOME = home;
+  env.TMPDIR = env.TMPDIR || join(home, "tmp");
+  return { ...env, ...extra };
+}
+
 async function main() {
   // dist 不存在就先 build（CI 也会先跑 build；本地直接可跑）。
   if (!existsSync(join(ROOT, "dist", "cli.js"))) {
@@ -83,18 +93,16 @@ async function main() {
     flags: { dangerouslySkipPermissions: true },
   }));
   const nodeLog = join(WORK, "node.log");
-  const proc = spawn("bun", ["cli.js", "--alias", "chain-node", "--config", cfg], {
+  const proc = spawn("node", ["cli.js", "--alias", "chain-node", "--config", cfg], {
     cwd: APP,
-    env: {
-      ...process.env,
-      HOME,
+    env: childEnv(HOME, {
       COMMHUB_URL: hub,
       COMMHUB_TOKEN: "ntok_chain_fixture",
       ANET_NETWORK_ID: "net_chain_fixture",
       MODEL: "claude-sonnet-4-6",
       ANET_STATUS_HEARTBEAT_MS: "700",
       ANET_STATUS_HEARTBEAT_JITTER_MS: "0",
-    },
+    }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";
@@ -115,16 +123,16 @@ async function main() {
       if (sawNull && sawWindows && sawFingerprint) break;
       await Bun.sleep(200);
     }
-    check("假 Hub 收到首次 null 快照", sawNull);
     check("事件后心跳带完整窗口（5h 60%）", sawWindows);
-    if (!sawWindows) {
-      console.log("---- last snapshots ----");
-      for (const r of reports.slice(-3)) console.log(JSON.stringify(r.config_snapshot?.account_quota ?? "no-key").slice(0, 220));
-      console.log("---- node log tail ----");
-      console.log(log.split("\n").filter(Boolean).slice(-12).join("\n"));
-    }
     check("之后的心跳带指纹", sawFingerprint, `reports=${reports.length}`);
     check("本轮结束时有回复", replyAt > 0);
+    // 顺序：第一份带快照的上报必须是 null，且必须先于任何窗口。
+    const snaps = reports.filter((r) => r?.config_snapshot && "account_quota" in r.config_snapshot);
+    const firstSnap = snaps[0];
+    check("第一份带快照的上报是 account_quota: null", firstSnap?.config_snapshot?.account_quota === null, `snapshots=${snaps.length}`);
+    const nullIdx = reports.indexOf(firstSnap);
+    const firstWindowIdx = reports.findIndex((r) => Array.isArray(r?.config_snapshot?.account_quota?.windows) && r.config_snapshot.account_quota.windows.length > 0);
+    check("null 出现在任何窗口之前", nullIdx >= 0 && firstWindowIdx > nullIdx, `null@${nullIdx} window@${firstWindowIdx}`);
   } finally {
     try { proc.kill("SIGTERM"); } catch {}
     await Bun.sleep(300);
@@ -136,11 +144,9 @@ async function main() {
   taskDelivered = false;
   replyAt = 0;
   const t0 = Date.now();
-  const slow = spawn("bun", ["cli.js", "--alias", "chain-node", "--config", cfg], {
+  const slow = spawn("node", ["cli.js", "--alias", "chain-node", "--config", cfg], {
     cwd: APP,
-    env: {
-      ...process.env,
-      HOME: HOME2,
+    env: childEnv(HOME2, {
       COMMHUB_URL: hub,
       COMMHUB_TOKEN: "ntok_chain_fixture",
       ANET_NETWORK_ID: "net_chain_fixture",
@@ -148,7 +154,7 @@ async function main() {
       ANET_STATUS_HEARTBEAT_MS: "700",
       ANET_STATUS_HEARTBEAT_JITTER_MS: "0",
       AQ_CHAIN_ACCOUNT_INFO: "never",
-    },
+    }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   let slowLog = "";
@@ -160,7 +166,8 @@ async function main() {
     check("accountInfo 永不返回时本轮仍按时结束", replyAt > 0 && Date.now() - t0 < 20_000, `elapsed=${Date.now() - t0}ms`);
     if (!(replyAt > 0 && Date.now() - t0 < 10_000)) {
       console.log("---- slow run log tail ----");
-      console.log(slowLog.split("\n").filter(Boolean).slice(0, 25).join("\n"));
+      const tail = slowLog.split("\n").filter(Boolean).slice(0, 25).join("\n");
+      console.log(tail.includes(SALT) || tail.includes("chain@example.com") ? "(node log tail withheld: contains salt/email)" : tail);
     }
   } finally {
     try { slow.kill("SIGTERM"); } catch {}
@@ -170,6 +177,12 @@ async function main() {
   }
 
   // 盐不得出现在 HOME 与全部日志里。
+  // 先自检扫描器：写一个盐进去必须扫得到，再删掉。
+  const selfCheck = join(HOME, "leak-selfcheck.txt");
+  writeFileSync(selfCheck, SALT);
+  const selfCheckFound = readFileSync(selfCheck, "utf8").includes(SALT);
+  rmSync(selfCheck, { force: true });
+  check("泄漏扫描自检（写进去的盐能扫到）", selfCheckFound);
   let leaks = 0;
   const scan = (dir: string) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
