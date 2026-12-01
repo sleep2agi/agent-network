@@ -80,21 +80,27 @@ async function main() {
   const WORK = mkdtempSync(join(tmpdir(), "aq-hub-chain-"));
   const HOME = join(WORK, "home");
   const HOME2 = join(WORK, "home2");
-  const APP = join(WORK, "app");
-  for (const d of [HOME, HOME2, join(APP, "node_modules"), join(WORK, "uploads"), join(WORK, "db")]) mkdirSync(d, { recursive: true });
-  cpSync(join(ROOT, "dist", "cli.js"), join(APP, "cli.js"));
-  for (const entry of readdirSync(join(ROOT, "node_modules"))) {
-    if (entry === "@anthropic-ai") continue;
-    try { symlinkSync(join(ROOT, "node_modules", entry), join(APP, "node_modules", entry)); } catch {}
-  }
-  const antDir = join(APP, "node_modules", "@anthropic-ai");
-  mkdirSync(antDir, { recursive: true });
-  cpSync(join(ROOT, "scripts", "account-quota-chain-sdk"), join(antDir, "claude-agent-sdk"), { recursive: true });
-  const realAnt = join(ROOT, "node_modules", "@anthropic-ai");
-  for (const entry of readdirSync(realAnt)) {
-    if (entry === "claude-agent-sdk") continue;
-    try { symlinkSync(join(realAnt, entry), join(antDir, entry)); } catch {}
-  }
+  for (const d of [HOME, HOME2, join(WORK, "uploads"), join(WORK, "db")]) mkdirSync(d, { recursive: true });
+  // 每个节点独立的应用目录（cli 的实例锁在 cwd 下的 agent-node.lock）。
+  const prepareApp = (dir: string) => {
+    mkdirSync(join(dir, "node_modules"), { recursive: true });
+    cpSync(join(ROOT, "dist", "cli.js"), join(dir, "cli.js"));
+    for (const entry of readdirSync(join(ROOT, "node_modules"))) {
+      if (entry === "@anthropic-ai") continue;
+      try { symlinkSync(join(ROOT, "node_modules", entry), join(dir, "node_modules", entry)); } catch {}
+    }
+    const antDir = join(dir, "node_modules", "@anthropic-ai");
+    mkdirSync(antDir, { recursive: true });
+    cpSync(join(ROOT, "scripts", "account-quota-chain-sdk"), join(antDir, "claude-agent-sdk"), { recursive: true });
+    const realAnt = join(ROOT, "node_modules", "@anthropic-ai");
+    for (const entry of readdirSync(realAnt)) {
+      if (entry === "claude-agent-sdk") continue;
+      try { symlinkSync(join(realAnt, entry), join(antDir, entry)); } catch {}
+    }
+    return dir;
+  };
+  const APP_A = prepareApp(join(WORK, "app-a"));
+  const APP_B = prepareApp(join(WORK, "app-b"));
 
   const port = await freePort();
   const hubBase = `http://127.0.0.1:${port}`;
@@ -136,10 +142,10 @@ async function main() {
     const ntA = mintA.body?.token as string;
     check("网络 A 节点令牌 ok", mintA.status === 200 && !!ntA, `status=${mintA.status}`);
 
-    const launch = (home: string, token: string, net: string, alias: string, cfgPath: string, nodeId: string) => {
+    const launch = (appDir: string, home: string, token: string, net: string, alias: string, cfgPath: string, nodeId: string) => {
       writeFileSync(cfgPath, JSON.stringify({ runtime: "claude-agent-sdk", model: "claude-sonnet-4-6", hub: hubBase, token, network_id: net, node_id: nodeId, flags: { dangerouslySkipPermissions: true } }));
       const p = spawn("node", ["cli.js", "--alias", alias, "--config", cfgPath], {
-        cwd: APP,
+        cwd: appDir,
         env: childEnv(home, {
           COMMHUB_URL: hubBase, COMMHUB_TOKEN: token, ANET_NETWORK_ID: net, MODEL: "claude-sonnet-4-6",
           ANET_STATUS_HEARTBEAT_MS: "700", ANET_STATUS_HEARTBEAT_JITTER_MS: "0",
@@ -153,7 +159,7 @@ async function main() {
     };
 
     const cfgA = join(WORK, "config-a.json");
-    const nodeA = launch(HOME, ntA!, netA, aliasA, cfgA, nodeIdA);
+    const nodeA = launch(APP_A, HOME, ntA!, netA, aliasA, cfgA, nodeIdA);
     await Bun.sleep(2_000);
     check("节点 A 进程没有立刻退出", nodeA.p.exitCode === null, `exit=${nodeA.p.exitCode} log=${nodeA.log().split("\n").filter(Boolean).slice(0, 3).join(" | ").slice(0, 300)}`);
     nodeALog = nodeA.log();
@@ -192,6 +198,12 @@ async function main() {
         console.log(nodeA.log().split("\n").filter(Boolean).slice(-20).join("\n"));
       }
 
+      const fpOk = await waitFor(async () => {
+        const r = await api(hubBase, tokenA, "GET", `/api/nodes?network_id=${netA}`);
+        const row = (r.body?.nodes ?? []).find((n: any) => n.alias === aliasA);
+        return /^[0-9a-f]{16}$/.test(String(row?.account_quota?.account_fingerprint ?? ""));
+      }, 20_000);
+      check("指纹随后补上（AccountInfo 晚到）", fpOk);
       const rA = await api(hubBase, tokenA, "GET", `/api/nodes?network_id=${netA}`);
       const rowA = (rA.body?.nodes ?? []).find((n: any) => n.alias === aliasA);
       const qA = rowA?.account_quota;
@@ -211,7 +223,7 @@ async function main() {
       check("网络 B 注册 + 节点令牌 ok", regB.status === 200 && mintB.status === 200 && !!ntB);
 
       const cfgB = join(WORK, "config-b.json");
-      const nodeB = launch(HOME2, ntB!, netB, aliasB, cfgB, nodeIdB);
+      const nodeB = launch(APP_B, HOME2, ntB!, netB, aliasB, cfgB, nodeIdB);
       nodeBLog = nodeB.log();
       try {
         const seenB = await waitFor(async () => {
