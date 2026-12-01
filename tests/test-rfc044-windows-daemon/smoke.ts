@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { executables, isolateForkClient } from "./fork-network";
 import { forkKey, forkModel, forkTurns, releaseBusy } from "./fork-turns";
+import { codexSdkEvidence, installCodexEvidence } from "./codex-evidence";
 
 const exec = promisify(execFile);
 const source = resolve(import.meta.dir, "../..");
@@ -57,9 +58,18 @@ mkdirSync(join(cloud, ".anet"), { recursive: true });
 const sentinel = join(cloud, ".anet", "config.json");
 writeFileSync(sentinel, "CLOUD-CONFIG-MUST-NOT-BE-READ-OR-WRITTEN");
 let vendorHits = 0;
+let codexRequests: { models: number; responses: number; other: number; last: number | null } | undefined;
 const reply = "WINDOWS_SDK_FIRST_REPLY";
 const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
-  if (forkMode) return forkModel(req);
+  if (forkMode) {
+    const tally = codexRequests;
+    if (!tally) return forkModel(req);
+    const path = new URL(req.url).pathname;
+    tally[path === "/v1/models" ? "models" : path === "/v1/responses" ? "responses" : "other"]++;
+    const response = await forkModel(req);
+    tally.last = response.status;
+    return response;
+  }
   const url = new URL(req.url);
   if (req.method !== "POST" || !url.pathname.startsWith("/v1/messages")) return Response.json({ ok: true });
   const body = await req.json() as any;
@@ -192,8 +202,9 @@ try {
       if (process.platform !== "win32") chmodSync(codex, 0o700);
     }
     const aclScript = join(root, "windows-acl-evidence.js");
+    const aclControlScript = join(root, "windows-acl-control.js");
     const aclConfig = join(work, "config.json");
-    async function aclEvidence(stage: string, command: { file: string; args: string[] }, childEnv: NodeJS.ProcessEnv) {
+    async function aclEvidence(stage: string, sample: number, command: { file: string; args: string[] }, childEnv: NodeJS.ProcessEnv) {
       const start = performance.now();
       let result = { ms: 0, code: "OTHER", bytes: 0 };
       try {
@@ -204,23 +215,45 @@ try {
           result = { ms, code, bytes };
         }
       } catch { result.ms = Math.round(performance.now() - start); }
-      forkLog(`windows_acl: stage=${stage}; ms=${result.ms}; code=${result.code}; bytes=${result.bytes}`);
+      forkLog(`windows_acl: stage=${stage}; sample=${sample}; ms=${result.ms}; code=${result.code}; bytes=${result.bytes}`);
     }
     if (process.platform === "win32") {
-      const bundle = await Bun.build({ entrypoints: [join(import.meta.dir, "windows-acl-evidence.ts")], target: "node", format: "cjs" });
-      assert(bundle.success && bundle.outputs.length === 1, "Windows ACL evidence build failed");
-      writeFileSync(aclScript, await bundle.outputs[0]!.text(), { mode: 0o600 });
+      const options = { entrypoints: [join(import.meta.dir, "windows-acl-evidence.ts")], target: "node" as const, format: "cjs" as const };
+      // Build the control from exactly the same probe and runner, minus one line.
+      let controlPatched = false;
+      const control = { name: "remove-acl-module-prelude", setup(build: import("bun").PluginBuilder) {
+        build.onLoad({ filter: /[/\\]agent-node[/\\]src[/\\]shared[/\\]private-file\.ts$/ }, async ({ path }) => {
+          const source = await Bun.file(path).text();
+          const line = /^  "\$env:PSModulePath=\[IO\.Path\]::Combine\(\$PSHOME,'Modules'\)",\r?\n/gm;
+          assert.equal([...source.matchAll(line)].length, 1, "Windows ACL control prelude mismatch");
+          controlPatched = true;
+          return { contents: source.replace(line, ""), loader: "ts" };
+        });
+      } };
+      for (const [script, plugins] of [[aclScript, []], [aclControlScript, [control]]] as const) {
+        const bundle = await Bun.build({ ...options, plugins: [...plugins] });
+        assert(bundle.success && bundle.outputs.length === 1, "Windows ACL evidence build failed");
+        writeFileSync(script, await bundle.outputs[0]!.text(), { mode: 0o600 });
+      }
+      assert(controlPatched, "Windows ACL control did not load the probe");
       writeFileSync(aclConfig, "{}\n", { mode: 0o600, flag: "wx" });
       const command = launchDaemon([aclScript, aclConfig]);
       const fullProbeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
         !/(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|CREDENTIAL|AUTH|COOKIE)/i.test(key)));
-      await aclEvidence("before_full", command, fullProbeEnv);
-      await aclEvidence("before_minimal", command, env);
+      for (let sample = 1; sample <= 3; sample++) {
+        const baseline = () => aclEvidence("before_minimal_control", sample, launchDaemon([aclControlScript, aclConfig]), env);
+        if (sample % 2) await baseline();
+        await aclEvidence("before_minimal", sample, command, env);
+        if (!(sample % 2)) await baseline();
+        await aclEvidence("before_full", sample, command, fullProbeEnv);
+      }
     }
     launchDaemon = await isolateForkClient({ root, node, binaries: process.platform === "win32" ? executables(root) : [], env,
       model: vendor.port!, hub: hub.port, log: forkLog });
     if (process.platform === "win32") {
-      await aclEvidence("after_isolation", launchDaemon([aclScript, aclConfig]), env);
+      for (let sample = 1; sample <= 3; sample++) {
+        await aclEvidence("after_isolation", sample, launchDaemon([aclScript, aclConfig]), env);
+      }
       unlinkSync(aclConfig);
     }
     if (codex) {
@@ -381,6 +414,15 @@ try {
   if (forkMode) {
     const { db } = await import("../../server/src/db.js");
     await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, systemRoot: env.SystemRoot, log: forkLog,
+      observeCodexNegative: process.platform === "darwin" ? () => {
+        const file = join(root, "codex-sdk-evidence.private");
+        installCodexEvidence(join(prefix, "agent-node"), file);
+        const tally = codexRequests = { models: 0, responses: 0, other: 0, last: null };
+        return () => {
+          codexRequests = undefined;
+          forkLog(`codex-negative: models=${tally.models}; responses=${tally.responses}; other=${tally.other}; last_http=${tally.last ?? "NONE"}; ${codexSdkEvidence(file)}`);
+        };
+      } : undefined,
       createStatus: id => db.get<{status: string; error: string | null}>("SELECT status, error FROM node_create_requests WHERE request_id = ?1", id),
       stopStatus: id => db.get<{status: string}>("SELECT status FROM node_stop_requests WHERE request_id = ?1", id)?.status ?? null });
   } else {

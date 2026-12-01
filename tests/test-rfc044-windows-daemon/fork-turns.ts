@@ -122,6 +122,7 @@ function archive(home: string, cwd: string, alias: string, codex: boolean, id: s
 export async function forkTurns(input: {
   mcp: Mcp; wait: Wait; daemonId: string; work: string; home: string; codex?: string;
   systemRoot?: string; log: (event: string) => void;
+  observeCodexNegative?: () => () => void;
   createStatus: (id: string) => { status: string; error: string | null } | null;
   stopStatus: (id: string) => string | null;
 }) {
@@ -157,6 +158,18 @@ export async function forkTurns(input: {
     const alias = `src-${label}`, childName = `dst-${label}`;
     let cwd = work;
     let registered: string | undefined;
+    const traceSpelling = spelling && process.platform === "win32";
+    const stageStart = (stage: string) => { if (traceSpelling) log(`${label}: stage=${stage}`); };
+    const stageFail = (stage: string, error: unknown) => {
+      if (!traceSpelling) return;
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      const safe = code === "ERR_ASSERTION" ? "ASSERT" : code && ["ETIMEDOUT", "ENOENT", "EACCES", "EPERM"].includes(code) ? code : "OTHER";
+      log(`${label}: stage=${stage}; failure=${safe}`);
+    };
+    function step<T>(stage: string, fn: () => T): T {
+      stageStart(stage);
+      try { return fn(); } catch (error) { stageFail(stage, error); throw error; }
+    }
     if (project) {
       cwd = join(work, project === "long" ? "p".repeat(Math.max(16, 205 - work.length)) : "with_under");
       if (project === "long" && process.platform === "win32") {
@@ -171,16 +184,16 @@ export async function forkTurns(input: {
     }
     if (spelling) {
       cwd = join((process.platform === "darwin" ? home : dirname(work)), "LongFixtureProject");
-      mkdirSync(cwd, { mode: 0o700 });
-      cwd = realpathSync.native(cwd);
+      step("MKDIR", () => mkdirSync(cwd, { mode: 0o700 }));
+      cwd = step("REALPATH", () => realpathSync.native(cwd));
       if (process.platform === "win32") {
         const name = basename(cwd);
         const shortName = () => basename(execFileSync(join(input.systemRoot!, "System32", "cmd.exe"),
           ["/d", "/c", `for %I in (${name}) do @echo %~sI`], { cwd: dirname(cwd), encoding: "utf8", timeout: 5000 }).trim());
-        let short = shortName();
+        let short = step("SHORT_1", shortName);
         if (!/~\d+$/i.test(short)) {
-          try { execFileSync(join(input.systemRoot!, "System32", "fsutil.exe"), ["file", "setshortname", cwd, "LONGFI~1"], { stdio: "ignore", timeout: 5000 }); } catch {}
-          short = shortName();
+          try { step("SETSHORT", () => execFileSync(join(input.systemRoot!, "System32", "fsutil.exe"), ["file", "setshortname", cwd, "LONGFI~1"], { stdio: "ignore", timeout: 5000 })); } catch {}
+          short = step("SHORT_2", shortName);
         }
         if (!/~\d+$/i.test(short)) { log(`${label}: NOT_RUN (scratch volume did not expose an 8.3 alias)`); return; }
         registered = join(dirname(cwd), short);
@@ -188,12 +201,20 @@ export async function forkTurns(input: {
         registered = cwd === cwd.normalize("NFD") ? cwd.normalize("NFC") : cwd.normalize("NFD");
         assert.notEqual(registered, cwd, "NFC/NFD fixture did not differ");
       }
-      const a = statSync(cwd, { bigint: true }), b = statSync(registered, { bigint: true });
-      assert(a.ino !== 0n && a.ino === b.ino && a.dev === b.dev, "alternate spelling did not resolve to source identity");
+      const [a, b] = step("STAT", () => [statSync(cwd, { bigint: true }), statSync(registered!, { bigint: true })] as const);
+      step("IDENTITY", () => assert(a.ino !== 0n && a.ino === b.ino && a.dev === b.dev, "alternate spelling did not resolve to source identity"));
     }
+    stageStart("MCP_CREATE");
     const created = await mcp("create_node", { daemon_node_id: daemonId,
       node_spec: { name: alias, runtime: codex ? "codex-sdk" : "claude-agent-sdk", channels: [],
-        model: codex ? "gpt-5.4" : "claude-sonnet-4-5", ...(spelling || project ? { workdir: cwd } : {}) } });
+        model: codex ? "gpt-5.4" : "claude-sonnet-4-5", ...(spelling || project ? { workdir: cwd } : {}) } }).catch(error => {
+      stageFail("MCP_CREATE", error);
+      throw error;
+    });
+    if (traceSpelling && (!created.ok || !created.request_id)) {
+      const code = created.error;
+      log(`${label}: stage=MCP_CREATE; failure=ASSERT; hub_error=${typeof code === "string" && code.length >= 1 && code.length <= 40 && !/[^a-z0-9_]/.test(code) ? code : "UNKNOWN"}`);
+    }
     assert(created.ok && created.request_id, "source create rejected");
     log(`${label}: source create accepted`);
     const source = await online(alias);
@@ -283,7 +304,9 @@ export async function forkTurns(input: {
   await cell("claude-busy", "new_empty", true, false, false, true);
   if (!input.codex) { log("codex: NOT_RUN (pinned @openai/codex@0.133.0 native npm binary unavailable)"); return; }
   try {
-    await cell("codex-negative", "new_empty", false, true);
+    const report = input.observeCodexNegative?.();
+    try { await cell("codex-negative", "new_empty", false, true); }
+    finally { report?.(); }
     await cell("codex-new", "new_empty", true, true);
     await cell("codex-share", "share_source", true, true);
   } catch (error) {
