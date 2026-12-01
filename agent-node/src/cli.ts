@@ -189,7 +189,7 @@ import {
 } from "./reply-reliability";
 import { isTelemetrySchemaRejection, withoutOptionalTelemetry } from "./register-telemetry-fallback";
 import { resolveAcpIdleTimeout, resolveGrokAcpTimeout } from "./runtime/grok-build-acp/timeout-resolve";
-import { attachLocalFileLinks } from "./runtime/reply-file-links";
+import { prepareBuiltinReplyAttachments, REPLY_ATTACHMENTS_BUDGET_MS, type ReplyFileAttachment } from "./runtime/reply-attachments";
 import { claudeAttemptsDetail, codexTimeoutDetail } from "./runtime/sdk-timeout-detail";
 import { compactionPressure } from "./runtime/compaction-pressure";
 import {
@@ -2663,34 +2663,20 @@ const ackMessage = async (id: string) => {
 // "we need to escalate to the retry-queue" — the prior fire-and-forget
 // shape resolved to undefined in both cases and silently lost reply
 // failures (see #168 paste from designer-poster incident 2026-05-21).
-/** 回复前把本机文件链接上传(优先外部存储直传,未配置时回落 Hub /api/upload);根目录 = 节点 cwd + 家目录。任何异常都不阻断回复。 */
-async function prepareReplyAttachments(text: string): Promise<{ text: string; attachments: Array<{ type: "file"; file_id: string; name: string; mime: string; size: number }>; uploaded: number; failed: number }> {
+/** #5916 —— 回复发出前的内置轻量附件处理：`/api/files/<id>` 查 Hub 元数据转附件，本机允许目录路径自动上传，无后缀按 mime 补全；失败/超时(2s)静默降级为纯文字。 */
+async function prepareReplyAttachments(text: string): Promise<{ text: string; attachments: ReplyFileAttachment[]; resolved: number; uploaded: number; failed: number; timedOut: boolean }> {
   try {
-    const { probeHubStorageUploadLimit, uploadBufferViaStorageRelay } = await import("./runtime/direct-storage");
-    const maxBytes = AUTH_TOKEN
-      ? await probeHubStorageUploadLimit({ hubUrl: COMMHUB_URL, authToken: AUTH_TOKEN })
-      : undefined;
-    return await attachLocalFileLinks(text, {
-      roots: [process.cwd(), homedir()],
-      maxBytes,
-      upload: async (f) => {
-        const { readFileSync } = await import("node:fs");
-        const bytes = new Uint8Array(readFileSync(f.realPath));
-        const uploaded = await uploadBufferViaStorageRelay({
-          hubUrl: COMMHUB_URL,
-          authToken: AUTH_TOKEN,
-          bytes,
-          name: f.name,
-          mime: f.mime,
-          timeoutMs: 120_000,
-        });
-        if (!uploaded.ok) throw new Error(uploaded.message || uploaded.error);
-        return { file_id: uploaded.file_id, name: f.name, mime: f.mime, size: f.size };
-      },
+    return await prepareBuiltinReplyAttachments(text, {
+      hubUrl: COMMHUB_URL,
+      authToken: AUTH_TOKEN,
+      cwd: process.cwd(),
+      alias: ALIAS || undefined,
+      nodeDir: NODE_DIR || undefined,
+      budgetMs: REPLY_ATTACHMENTS_BUDGET_MS,
     });
   } catch (e: any) {
     warn(`[reply-files] skipped: ${e?.message ?? e}`);
-    return { text, attachments: [], uploaded: 0, failed: 0 };
+    return { text, attachments: [], resolved: 0, uploaded: 0, failed: 0, timedOut: false };
   }
 }
 
@@ -2705,12 +2691,14 @@ async function sendReply(
   // viewer would see as an orphaned reply from a non-existent sender).
   const fromAlias = await liveAlias();
 
-  // 2026-09-14 —— 回复里指向本机文件的链接自动上传成附件(见 runtime/reply-file-links.ts 顶部的真机案例)。
+  // #5916 —— 回复发出前统一处理正文中的 `/api/files/<id>` 与本机路径（零配置、2s 上限、失败降级纯文字）。
   // 有附件时只能走 send_reply(send_peer_reply 没有 attachments 字段)。
   const prepared = await prepareReplyAttachments(message);
   message = prepared.text;
   const attachments = prepared.attachments;
-  if (prepared.uploaded || prepared.failed) log(`[reply-files] uploaded=${prepared.uploaded} failed=${prepared.failed}`);
+  if (prepared.resolved || prepared.uploaded || prepared.failed || prepared.timedOut) {
+    log(`[reply-files] resolved=${prepared.resolved} uploaded=${prepared.uploaded} failed=${prepared.failed}${prepared.timedOut ? " timedOut=true" : ""}`);
+  }
 
   const result = taskId && attachments.length === 0
     ? await sendPeerReplyCompatible({ target, text: message, taskId, failed, fromAlias }, {
@@ -5153,17 +5141,20 @@ async function processWithOpencode(
       onLateReply: (payload) => {
         if (!taskId) return;
         log(`[${OPENCODE_PROCESS_BUNDLE_MARKER}] late reply for ${taskId}: ${payload.status} (${payload.replyText.length} chars)`);
-        void callCommHub("send_reply", {
-          in_reply_to: taskId,
-          ...(_from ? { alias: _from } : {}),
-          text: payload.replyText,
-          status: payload.status,
-          thread_id: payload.threadId,
-          turn_id: payload.turnId,
-        }, 0).then((response: any) => {
+        void (async () => {
+          const prepared = await prepareReplyAttachments(payload.replyText);
+          const response: any = await callCommHub("send_reply", {
+            in_reply_to: taskId,
+            ...(_from ? { alias: _from } : {}),
+            text: prepared.text,
+            status: payload.status,
+            thread_id: payload.threadId,
+            turn_id: payload.turnId,
+            ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
+          }, 0);
           if (response?.ok === false) warn(`[late-reply] hub refused: ${response?.error ?? "?"}`);
           else clearLateReplyRecord(NODE_DIR, taskId);
-        }).catch((error: any) => {
+        })().catch((error: any) => {
           warn(`[late-reply] delivery failed: ${error?.message ?? error}`);
         });
       },
@@ -10168,15 +10159,17 @@ async function recoverLateResult(rec: { sessionId: string; turnId: string }): Pr
           const text = recovered ?? `[迟到结果] 节点在等待这一轮期间重启（${rec.armedAt || "时间未知"}），结果没有自动回传。` +
             `这一轮可能已经在节点 TUI 里跑完，请到该节点查看；如需结果请重发或直接询问节点负责人。`;
           if (recovered) log(`[late-reply] recovered content for ${rec.taskId} from session history`);
+          const prepared = recovered ? await prepareReplyAttachments(text) : { text, attachments: [] };
           return callCommHub("send_reply", {
             in_reply_to: rec.taskId,
             // #4529 —— 显式带回收件人：任务行若已被清理，Hub 反查 from_name 会落空
             // （reply_target_unresolved），补发就静默丢了。旧记录没有 to ⇒ 不传，行为不变。
             ...(rec.to ? { alias: rec.to } : {}),
-            text,
+            text: prepared.text,
             status: recovered ? "replied" : "failed",
             thread_id: rec.threadId,
             turn_id: rec.turnId,
+            ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
           }, 0).then((response: any) => {
           if (response?.ok === false) {
             warn(`[late-reply] startup notice refused: ${response?.error ?? "?"}`);

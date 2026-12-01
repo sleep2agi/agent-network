@@ -34,6 +34,11 @@ import {
   defaultControlledUploadRoots,
   uploadControlledLocalFile,
 } from "./controlled-upload";
+import {
+  prepareBuiltinReplyAttachments,
+  REPLY_ATTACHMENTS_BUDGET_MS,
+  type PrepareBuiltinReplyAttachmentsOptions,
+} from "./runtime/reply-attachments";
 
 
 interface CallToolContent { type: "text"; text: string }
@@ -168,6 +173,44 @@ export async function forwardToCommhub(
 
 const OUTBOUND_FROM_TOOLS = new Set(["send_task", "send_message", "send_reply"]);
 
+export async function enrichSendReplyArgsWithAttachments(
+  args: unknown,
+  opts: Omit<PrepareBuiltinReplyAttachmentsOptions, "existingAttachmentIds">,
+): Promise<unknown> {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  const obj = args as Record<string, unknown>;
+  if (typeof obj.text !== "string" || !obj.text) return args;
+
+  const existingRaw = Array.isArray(obj.attachments)
+    ? obj.attachments
+    : (obj.meta && typeof obj.meta === "object" && !Array.isArray(obj.meta) && Array.isArray((obj.meta as any).attachments))
+      ? (obj.meta as any).attachments
+      : [];
+  const existingIds = new Set<string>();
+  for (const item of existingRaw) {
+    if (item && typeof item === "object" && typeof (item as any).file_id === "string") {
+      existingIds.add((item as any).file_id);
+    }
+  }
+
+  try {
+    const prepared = await prepareBuiltinReplyAttachments(obj.text, {
+      ...opts,
+      existingAttachmentIds: existingIds,
+      budgetMs: opts.budgetMs ?? REPLY_ATTACHMENTS_BUDGET_MS,
+    });
+    if (prepared.attachments.length === 0 && prepared.text === obj.text) return args;
+    const mergedAttachments = [...existingRaw, ...prepared.attachments];
+    return {
+      ...obj,
+      text: prepared.text,
+      ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
+    };
+  } catch {
+    return args;
+  }
+}
+
 export function injectAgentFromSession(toolName: string, args: unknown, agentAlias?: string): unknown {
   const alias = agentAlias?.trim();
   if (!alias || !OUTBOUND_FROM_TOOLS.has(toolName)) return args ?? {};
@@ -253,7 +296,18 @@ export async function createCommhubSdkMcpServer(
           attachments: z.any().optional().describe("[{type:\"file\", file_id, name?, mime?, size?}] from upload_file"),
           meta: z.any().optional(),
         },
-        fwd("send_reply"),
+        async (args: unknown) => {
+          const alias = await resolveAlias();
+          const enriched = await enrichSendReplyArgsWithAttachments(args, {
+            hubUrl,
+            authToken: token || "",
+            cwd: process.cwd(),
+            alias,
+            nodeDir: process.env.ANET_NODE_DIR || undefined,
+            budgetMs: REPLY_ATTACHMENTS_BUDGET_MS,
+          });
+          return forwardToCommhub(hubUrl, token, "send_reply", injectAgentFromSession("send_reply", enriched, alias));
+        },
       ),
       tool(
         "upload_file",
