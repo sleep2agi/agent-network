@@ -8905,6 +8905,7 @@
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::上限校验、同网并发锁 409、跨网并发允许、以及跨网络强隔离（不改 B 网任何行）": 1,
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::单格短事务原子回滚、格内重查角色/密钥/能力/.317 策略钩子、20s 截止与并发锁": 1,
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::基础矩阵、去重、已有同源 unchanged 不改有效期/存储方式/不审/不推 SSE/不触 legacy、异源冲突跳过": 1,
+  "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::已解绑的 node_daemon_bindings（status != 'active'）不触发继承/冲突，也不接收宿主机批量通知": 1,
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::补充条 #1 — Node 与 Daemon 继承一致性：Daemon 同源→unchanged+inherited，Daemon 异源→conflict_source:daemon（绝不插节点覆盖）": 1,
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::补充条 #2 — 已到期 active 授权：入口 sweep 不丢通知；格内到期事务内转 expired 再建新授权": 1,
   "server/src/secret-grants.test.ts::ANet Hub Phase 2 — 声明式授权、离线补发、全网轮换、秒级吊销与审计::Daemon 级联授权继承 + 节点直授覆盖 + TTL 自动过期清理": 1,
@@ -18645,6 +18646,7 @@
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::上限校验、同网并发锁 409、跨网并发允许、以及跨网络强隔离（不改 B 网任何行）",
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::单格短事务原子回滚、格内重查角色/密钥/能力/.317 策略钩子、20s 截止与并发锁",
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::基础矩阵、去重、已有同源 unchanged 不改有效期/存储方式/不审/不推 SSE/不触 legacy、异源冲突跳过",
+  "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::已解绑的 node_daemon_bindings（status != 'active'）不触发继承/冲突，也不接收宿主机批量通知",
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::补充条 #1 — Node 与 Daemon 继承一致性：Daemon 同源→unchanged+inherited，Daemon 异源→conflict_source:daemon（绝不插节点覆盖）",
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::补充条 #2 — 已到期 active 授权：入口 sweep 不丢通知；格内到期事务内转 expired 再建新授权",
   "server/src/secret-grants.test.ts::ANet Hub Phase 2 — 声明式授权、离线补发、全网轮换、秒级吊销与审计::Daemon 级联授权继承 + 节点直授覆盖 + TTL 自动过期清理",
@@ -19480,7 +19482,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "259f1c5ce6d1ef319f8d04f1b9b91683fa8fede1",
+  "commit": "79a82fa00611ed1acfbff9910d126f4a12ce91d1",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

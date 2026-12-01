@@ -791,4 +791,62 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     expect(resCrossBind.ok).toBe(true);
     expect(resCrossBind.results[0]).toMatchObject({ ok: true, created: true });
   });
+
+  test("已解绑的 node_daemon_bindings（status != 'active'）不触发继承/冲突，也不接收宿主机批量通知", async () => {
+    vaultUpsert(net, "KEY_UNBOUND_SAME", "val_ub_same_111");
+    vaultUpsert(net, "KEY_UNBOUND_DIFF", "val_ub_diff_222");
+    vaultUpsert(net, "KEY_UNBOUND_ALT", "val_ub_alt_333");
+    vaultUpsert(net, "KEY_UNBOUND_NOTIFY", "val_ub_notify_444");
+
+    const dHost = makeNode(uid("d_ub_host"), { isDaemon: true });
+    const nUnbound = makeNode(uid("n_ub_revoked"));
+    const nActiveChild = makeNode(uid("n_ub_active"));
+
+    // nActiveChild 为有效绑定（status='active'）；nUnbound 为已解绑历史记录（status='revoked'）
+    bindChild(dHost, nActiveChild, net, owner);
+    db.run(
+      `INSERT INTO node_daemon_bindings
+        (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, '/tmp/batch-unbound', ?5, 'revoked', ?6, ?6)`,
+      [uid("bind_revoked"), net, nUnbound, dHost, owner, Date.now()],
+    );
+
+    // 宿主机 dHost 上存在同名 active 授权（KEY_UNBOUND_SAME）和异源占用（KEY_UNBOUND_ALT -> KEY_UNBOUND_DIFF）
+    expect((createSecretGrants(human(owner, net), {
+      vault_key: "KEY_UNBOUND_SAME",
+      targets: [{ target_type: "daemon", target_id: dHost }],
+    }) as any).ok).toBe(true);
+    expect((createSecretGrants(human(owner, net), {
+      vault_key: "KEY_UNBOUND_ALT",
+      target_env_name: "KEY_UNBOUND_DIFF",
+      targets: [{ target_type: "daemon", target_id: dHost }],
+    }) as any).ok).toBe(true);
+
+    // 1) 盯死 resolveNodeParentDaemon 的 status = 'active'：已解绑节点照常新建，不算继承也不算冲突
+    const resNode = await createSecretGrantsBatch(human(owner, net), {
+      vault_keys: ["KEY_UNBOUND_SAME", "KEY_UNBOUND_DIFF"],
+      targets: [{ target_type: "node", target_id: nUnbound }],
+    }) as any;
+    expect(resNode.ok).toBe(true);
+    expect(resNode.summary).toEqual({
+      total: 2, created: 2, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0,
+    });
+    expect(resNode.results[0]).toMatchObject({ vault_key: "KEY_UNBOUND_SAME", ok: true, created: true });
+    expect(resNode.results[1]).toMatchObject({ vault_key: "KEY_UNBOUND_DIFF", ok: true, created: true });
+
+    // 2) 盯死 resolveDaemonChildren 的 status = 'active'：给 dHost 批量授权只通知在绑子节点，不通知已解绑节点
+    const notified: string[] = [];
+    const resDaemon = await createSecretGrantsBatch(
+      human(owner, net),
+      {
+        vault_keys: ["KEY_UNBOUND_NOTIFY"],
+        targets: [{ target_type: "daemon", target_id: dHost }],
+      },
+      { onFlushNotify: aliases => notified.push(...aliases) },
+    ) as any;
+    expect(resDaemon.ok).toBe(true);
+    expect(resDaemon.summary.created).toBe(1);
+    expect(notified).toContain(nActiveChild);
+    expect(notified).not.toContain(nUnbound);
+  });
 });
