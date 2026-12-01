@@ -160,6 +160,22 @@ describe("#5916 file download Content-Disposition unit", () => {
     expect(buildAttachmentContentDisposition(resolved.originalName, resolved.fallbackName))
       .toBe(`attachment; filename="${fid}.jpg"`);
   });
+
+  test("原名无后缀但 mime/ext 可得：将扩展名补到 originalName 与 displayName", () => {
+    const fid = "d1b2c3d4e5f67890d1b2c3d4e5f67890";
+    const zhNoExt = resolveDownloadFilename({ file_id: fid, name: "截图", ext: "", mime: "image/png" });
+    expect(zhNoExt.originalName).toBe("截图.png");
+    expect(zhNoExt.displayName).toBe("截图.png");
+    expect(zhNoExt.fallbackName).toBe(`${fid}.png`);
+    expect(buildAttachmentContentDisposition(zhNoExt.originalName, zhNoExt.fallbackName))
+      .toBe(`attachment; filename="${fid}.png"; filename*=UTF-8''${encodeURIComponent("截图.png")}`);
+
+    const asciiNoExt = resolveDownloadFilename({ file_id: fid, name: "report", ext: "", mime: "image/png" });
+    expect(asciiNoExt.originalName).toBe("report.png");
+    expect(asciiNoExt.displayName).toBe("report.png");
+    expect(buildAttachmentContentDisposition(asciiNoExt.originalName, asciiNoExt.fallbackName))
+      .toBe('attachment; filename="report.png"');
+  });
 });
 
 describe("#5916 real local Hub HTTP verification (local fallback + S3 presign 302)", () => {
@@ -184,6 +200,13 @@ describe("#5916 real local Hub HTTP verification (local fallback + S3 presign 30
     const rMimeOnly = await fetch(`${hubBase}/api/files/${mimeOnlyId}`, { headers: { Authorization: `Bearer ${ownerToken}` } });
     expect(rMimeOnly.status).toBe(200);
     expect(rMimeOnly.headers.get("Content-Disposition")).toBe(`attachment; filename="${mimeOnlyId}.jpg"`);
+
+    const zhNoExtId = writeLocalIndexedFile({ name: "截图", ext: "", mime: "image/png", content: "png-no-ext" });
+    const rZhNoExt = await fetch(`${hubBase}/api/files/${zhNoExtId}`, { headers: { Authorization: `Bearer ${ownerToken}` } });
+    expect(rZhNoExt.status).toBe(200);
+    expect(rZhNoExt.headers.get("Content-Disposition")).toBe(
+      `attachment; filename="${zhNoExtId}.png"; filename*=UTF-8''${encodeURIComponent("截图.png")}`,
+    );
   });
 
   test("S3 预签名 302 跳转 + HEAD + ?proxy=1：三类文件名均携带签名 response-content-disposition", async () => {
@@ -224,6 +247,13 @@ describe("#5916 real local Hub HTTP verification (local fallback + S3 presign 30
         ext: "",
         mime: "image/jpeg",
         expected: (id: string) => `attachment; filename="${id}.jpg"`,
+      },
+      {
+        label: "原名无后缀但有 mime",
+        name: "截图",
+        ext: "",
+        mime: "image/png",
+        expected: (id: string) => `attachment; filename="${id}.png"; filename*=UTF-8''${encodeURIComponent("截图.png")}`,
       },
     ];
 

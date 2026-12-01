@@ -166,7 +166,8 @@ export function extFromMime(mime: string | undefined | null): string {
 }
 
 /** Resolve original filename + safe ASCII fallback (`<file_id><ext>`) for download Content-Disposition.
- *  Falls back to MIME-derived extension when both `ext` and original filename lack one (#5916). */
+ *  Falls back to MIME-derived extension when both `ext` and original filename lack one, and appends
+ *  the resolved extension to an extensionless original filename so saved files never lose their suffix (#5916). */
 export function resolveDownloadFilename(entry: {
   file_id: string;
   name?: string | null;
@@ -176,9 +177,10 @@ export function resolveDownloadFilename(entry: {
   const cleanedRaw = typeof entry.name === "string"
     ? entry.name.replace(/\0/g, "").replace(/[\r\n\x00-\x1f\x7f]/g, "").trim()
     : "";
-  const originalName = cleanedRaw.split(/[\\/]/).filter(Boolean).pop()?.trim() ?? "";
+  const rawName = cleanedRaw.split(/[\\/]/).filter(Boolean).pop()?.trim() ?? "";
   const storedExt = isValidExtToken(entry.ext) && entry.ext ? entry.ext : "";
-  const ext = storedExt || sanitizeExt(originalName) || extFromMime(entry.mime);
+  const ext = storedExt || sanitizeExt(rawName) || extFromMime(entry.mime);
+  const originalName = rawName && !sanitizeExt(rawName) && ext ? `${rawName}${ext}` : rawName;
   const fallbackName = `${entry.file_id}${ext}`;
   return {
     originalName,
