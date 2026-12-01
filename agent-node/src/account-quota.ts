@@ -136,17 +136,6 @@ export function unixSecondsToIso(seconds: unknown): string | null {
   return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
-/**
- * Codex 用 `windowDurationMins` 区分窗口（4 号实测）。只认两档，其它值不猜：
- * 约 300 分钟 → 5h；约 10080 分钟 → week。容差 ±10%（避免 288/10080 这类换算误差）。
- */
-export function codexWindowKind(minutes: unknown): QuotaWindowKind | null {
-  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return null;
-  if (Math.abs(minutes - 300) <= 30) return "5h";
-  if (Math.abs(minutes - 10080) <= 1008) return "week";
-  return null;
-}
-
 function normalizeKind(kind: unknown): QuotaWindowKind | null {
   if (kind === "5h" || kind === "week" || kind === "account") return kind;
   return null;
@@ -294,47 +283,6 @@ function laterObservedAt(a: string, b: string): string {
   return Date.parse(a) >= Date.parse(b) ? a : b;
 }
 
-/**
- * Codex 官方结构化读数（`account/rateLimits/read` 与 rollout `token_count.rate_limits` 同形）：
- * `{ primary: { used_percent, windowDurationMins, resets_at|resets_in_seconds }, secondary: {…} }`
- * → primary 5h / secondary 本周；只认 0..100 的 used_percent，其它值整窗丢弃。
- * ⚠️ 字段名来源：任务卡 `#5910` 的采集原则 + 4 号的静态核实；**我本人没有拿到官方类型定义或
- * 脱敏样例**，`used_percent` 与 `windowDurationMins/resets_in_seconds` 混用了两种命名 — 这一条
- * 在拿到样例前按「没验」处理（负责人 2026-12-01 第 3 轮）。
- */
-export function codexRateLimitsToWindows(rateLimits: unknown, now: Date = new Date()): QuotaWindow[] {
-  if (!rateLimits || typeof rateLimits !== "object") return [];
-  const root = rateLimits as Record<string, unknown>;
-  const observedAt = new Date(Math.floor(now.getTime() / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const out: QuotaWindow[] = [];
-  const mapping: Array<[unknown, QuotaWindowKind]> = [[root.primary, "5h"], [root.secondary, "week"]];
-  for (const [slot, fallbackKind] of mapping) {
-    if (!slot || typeof slot !== "object") continue;
-    const w = slot as Record<string, unknown>;
-    // 有 windowDurationMins 就按它判档（4 号实测）；给了但判不出（未知档位）就整窗丢弃，不猜。
-    const durationGiven = typeof w.windowDurationMins === "number";
-    const byDuration = durationGiven ? codexWindowKind(w.windowDurationMins) : null;
-    if (durationGiven && byDuration === null) continue;
-    const kind = byDuration ?? fallbackKind;
-    const used = w.used_percent;
-    if (typeof used !== "number" || !Number.isFinite(used) || used < 0 || used > 100) continue;
-    const resetsAt = isCalendarStableIso(w.resets_at)
-      ? toSecondIso(w.resets_at)
-      // `resets_in_seconds` 是**相对**剩余秒数（官方 rollout 的形状），不是 epoch：按 now 推。
-      : typeof w.resets_in_seconds === "number" && Number.isFinite(w.resets_in_seconds) && w.resets_in_seconds >= 0
-        ? unixSecondsToIso(Math.floor(now.getTime() / 1000) + w.resets_in_seconds)
-        : unixSecondsToIso(w.resets_at);
-    out.push({
-      kind,
-      used_percent: Math.round(used * 10) / 10,
-      resets_at: resetsAt,
-      status: used >= 100 ? "exhausted" : "ok",
-      observed_at: observedAt,
-    });
-  }
-  return out;
-}
-
 /** Claude 的 rate_limit_type → 窗口档位：只认 5 小时与 7 天，其余（如 7 天 Opus 子限额）不映射。 */
 const CLAUDE_RATE_LIMIT_KIND: Record<string, QuotaWindowKind> = {
   five_hour: "5h",
@@ -359,11 +307,12 @@ export function claudeRateLimitEventToWindows(event: unknown, now: Date = new Da
     usedPercent = utilizationToPercent(r.utilization);
     if (usedPercent === null) return [];
   }
-  const resetsRaw = r.resetsAt ?? r.resets_at;
-  const resetsAt = isCalendarStableIso(resetsRaw)
-    ? toSecondIso(resetsRaw)
-    : unixSecondsToIso(typeof resetsRaw === "string" && /^\d+$/.test(resetsRaw) ? Number(resetsRaw) : resetsRaw);
-  const rejected = r.status === "rejected" || r.status === "exceeded" || r.status === "exhausted";
+  // 类型定义里只有 allowed / allowed_warning / rejected 三个值；不认其它拼写（不为猜的形状留分支）。
+  const statusRaw = r.status;
+  if (statusRaw !== undefined && statusRaw !== "allowed" && statusRaw !== "allowed_warning" && statusRaw !== "rejected") return [];
+  // resetsAt 类型只写 number（单位没写）；以样例为准按 epoch 秒处理，字符串不接受。
+  const resetsAt = unixSecondsToIso(r.resetsAt);
+  const rejected = statusRaw === "rejected";
   return [{
     kind,
     used_percent: usedPercent,

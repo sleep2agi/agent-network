@@ -18,7 +18,7 @@ import {
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
 import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
-import { accountQuotaApiKeyMode, accountQuotaSnapshotSpread, consumeAccountQuotaSaltRefresh, ingestClaudeProviderMessage, noteAccountQuotaReportResult } from "./account-quota-collector.js";
+import { accountQuotaSnapshotSpread, confirmAccountQuotaSnapshotDelivered, consumeAccountQuotaSaltRefresh, ingestClaudeProviderMessage, noteAccountQuotaReportResult } from "./account-quota-collector.js";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -2271,6 +2271,7 @@ const register = async () => {
   }
   // #5910 —— 每网络盐随返回体下发；记在内存里，下一次心跳用它算指纹。
   noteAccountQuotaReportResult(result, { serverUrl: COMMHUB_URL, networkId: NETWORK_ID });
+  confirmAccountQuotaSnapshotDelivered(result?.ok === true);
   // #5910 说明 b —— 之前没盐、已有读数（指纹只能是 null）⇒ 拿到盐后补报一次同 status 的心跳。
   if (consumeAccountQuotaSaltRefresh()) setTimeout(() => { void reportStatus("idle").catch(() => {}); }, 0);
   // Server is authoritative: if it told us a canonical alias different
@@ -2528,7 +2529,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ...(reportedNodeHealth() ? { health: reportedNodeHealth() } : {}),
     config_snapshot: configApplyDraining ? undefined : {
       // #5910 —— 账号登录态 + 5h/周窗口（只读遥测；没有读数就不出现）。
-      ...accountQuotaSnapshotSpread(RUNTIME, { apiKeyMode: accountQuotaApiKeyMode() }),
+      ...accountQuotaSnapshotSpread(RUNTIME),
       // #5125 续 —— 上报本节点的工作目录（Hub 的 fork 向导要显示「与源节点共用目录」）。
       // 放快照顶层而不是 flags：flags 参与 config content-match，加键会让旧 Hub 的比对漂移。
       ...workdirSnapshotField(process.cwd()),
@@ -2631,6 +2632,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
   });
   // #5910 —— 心跳返回体同样带盐；记在内存里（不落盘、不进日志）。
   noteAccountQuotaReportResult(heartbeatResult, { serverUrl: COMMHUB_URL, networkId: NETWORK_ID });
+  confirmAccountQuotaSnapshotDelivered(heartbeatResult?.ok === true);
   // #5910 说明 b —— 盐到手后补报一次（同 status），让 fingerprint 从 null 变成实值。
   if (consumeAccountQuotaSaltRefresh()) setTimeout(() => { void reportStatus(resolveReportedStatus(status)).catch(() => {}); }, 0);
   return heartbeatResult;

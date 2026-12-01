@@ -6,8 +6,6 @@ import {
   buildAccountQuota,
   capAccountQuotaBytes,
   claudeRateLimitEventToWindows,
-  codexRateLimitsToWindows,
-  codexWindowKind,
   maskAccountEmail,
   mergeWindowReadings,
   normalizeWindow,
@@ -83,15 +81,6 @@ describe("实测形状转换（4 号补遗）", () => {
     expect(unixSecondsToIso(1796100000)).toBe("2026-12-01T04:40:00Z");
     expect(unixSecondsToIso(0)).toBeNull();
     expect(unixSecondsToIso("1796100000")).toBeNull();
-  });
-  test("Codex windowDurationMins → kind，只认两档，其它不猜", () => {
-    expect(codexWindowKind(300)).toBe("5h");
-    expect(codexWindowKind(288)).toBe("5h");
-    expect(codexWindowKind(10080)).toBe("week");
-    expect(codexWindowKind(10000)).toBe("week");
-    expect(codexWindowKind(3300)).toBeNull();
-    expect(codexWindowKind(0)).toBeNull();
-    expect(codexWindowKind(undefined)).toBeNull();
   });
 });
 
@@ -308,17 +297,4 @@ describe("#5910 盐与两种采集读数（Node 侧）", () => {
     expect(claudeRateLimitEventToWindows(null)).toEqual([]);
   });
 
-  test("Codex rate_limits：primary→5h、secondary→week，未知时长整窗丢弃", () => {
-    const at = new Date("2026-12-01T03:00:00Z");
-    const ws = codexRateLimitsToWindows({
-      primary: { used_percent: 12.34, windowDurationMins: 300, resets_in_seconds: 1800 },
-      secondary: { used_percent: 100, windowDurationMins: 10080, resets_at: "2026-12-05T00:00:00Z" },
-    }, at);
-    expect(ws.map((w) => [w.kind, w.used_percent, w.status])).toEqual([["5h", 12.3, "ok"], ["week", 100, "exhausted"]]);
-    expect(ws[0].resets_at).toBe("2026-12-01T03:30:00Z");
-    const dropped = codexRateLimitsToWindows({ primary: { used_percent: 5, windowDurationMins: 60 } }, at);
-    expect(dropped).toEqual([]);
-    const badPct = codexRateLimitsToWindows({ primary: { used_percent: 999, windowDurationMins: 300 } }, at);
-    expect(badPct).toEqual([]);
-  });
 });
