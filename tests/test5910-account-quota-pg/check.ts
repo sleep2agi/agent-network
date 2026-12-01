@@ -229,16 +229,20 @@ async function main() {
   check("b) 老库此时没有 account_quota 列（证明是 PR 之前的形态）", !hasColumn("anet_quota_b_test", "nodes", "account_quota"));
   sql("anet_quota_b_test", `INSERT INTO networks(network_id,network_name,owner_id) VALUES('net_old','old-net','u_old')`);
   sql("anet_quota_b_test", `INSERT INTO nodes(node_id,node_name,network_id,alias,created_at,updated_at) VALUES('n_old','old-node','net_old','old-alias',now(),now())`);
-  const oldCols = "node_id,node_name,network_id,alias,created_at,updated_at";
-  const beforeRow = sql("anet_quota_b_test", `SELECT row_to_json(t)::text FROM (SELECT ${oldCols} FROM nodes WHERE node_id='n_old') t`);
+  // 「整行老列」= 加列**之前** information_schema 里的全部列（不是手挑 6 列）。
+  const oldNodesCols = sql("anet_quota_b_test", "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name='nodes'");
+  const oldNetworksCols = sql("anet_quota_b_test", "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name='networks'");
+  const beforeRow = sql("anet_quota_b_test", `SELECT row_to_json(t)::text FROM (SELECT ${oldNodesCols} FROM nodes WHERE node_id='n_old') t`);
+  const beforeNet = sql("anet_quota_b_test", `SELECT row_to_json(t)::text FROM (SELECT ${oldNetworksCols} FROM networks WHERE network_id='net_old') t`);
 
   const migrated = await startHub(NEW_DIR, "anet_quota_b_test", NEW_PORT, "migrate");
   check("b) 新代码在老库上启动 ok（加列）", true);
   check("b) 加列后 nodes.account_quota 存在", hasColumn("anet_quota_b_test", "nodes", "account_quota"));
   check("b) 加列后 networks.quota_salt 存在", hasColumn("anet_quota_b_test", "networks", "quota_salt"));
-  check("b) 老网络行还在", sql("anet_quota_b_test", `SELECT network_name FROM networks WHERE network_id='net_old'`) === "old-net");
-  const afterRow = sql("anet_quota_b_test", `SELECT row_to_json(t)::text FROM (SELECT ${oldCols} FROM nodes WHERE node_id='n_old') t`);
-  check("b) 整行老列没变", afterRow === beforeRow, afterRow.slice(0, 120));
+  const afterRow = sql("anet_quota_b_test", `SELECT row_to_json(t)::text FROM (SELECT ${oldNodesCols} FROM nodes WHERE node_id='n_old') t`);
+  const afterNet = sql("anet_quota_b_test", `SELECT row_to_json(t)::text FROM (SELECT ${oldNetworksCols} FROM networks WHERE network_id='net_old') t`);
+  check("b) nodes 整行老列没变", afterRow === beforeRow, `cols=${oldNodesCols.split(",").length}`);
+  check("b) networks 整行老列没变", afterNet === beforeNet, `cols=${oldNetworksCols.split(",").length}`);
   await migrated.stop();
 
   // ── c) 再启动一次不报错，且日志里没有建表/加列错误 ------------------

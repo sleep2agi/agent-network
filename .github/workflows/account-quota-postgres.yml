@@ -15,6 +15,8 @@ on:
       - "server/src/db.ts"
       - "server/src/db-adapter.ts"
       - "server/src/pg-worker.ts"
+      - "server/src/pg-*.ts"
+      - "server/src/empty-node-sweeper.ts"
       - "server/src/account-quota-store.ts"
       - "server/src/account-quota-store.test.ts"
       - "server/src/account-quota-http.test.ts"
@@ -28,6 +30,8 @@ on:
       - "server/src/db.ts"
       - "server/src/db-adapter.ts"
       - "server/src/pg-worker.ts"
+      - "server/src/pg-*.ts"
+      - "server/src/empty-node-sweeper.ts"
       - "server/src/account-quota-store.ts"
       - "server/src/tools.ts"
       - "server/src/server.ts"
@@ -44,15 +48,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e1148760b0b11c390a56381ad16ebd13914f8d
 
       - name: Build the isolated PostgreSQL suite image
         run: |
           set -euo pipefail
           docker build \
             --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
-            --cache-from type=gha,scope=test5910-account-quota-pg \
-            --cache-to type=gha,mode=min,scope=test5910-account-quota-pg \
             -t anet-test5910-account-quota-pg \
             -f tests/test5910-account-quota-pg/Dockerfile .
 
@@ -76,7 +78,7 @@ jobs:
 
       - name: Upload the suite log artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: test5910-account-quota-pg-log
           path: artifacts/

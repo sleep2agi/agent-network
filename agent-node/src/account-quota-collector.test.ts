@@ -5,6 +5,7 @@ import {
   currentAccountQuotaHubSalt,
   ingestClaudeProviderMessage,
   ingestCodexRateLimits,
+  consumeAccountQuotaSaltRefresh,
   noteAccountQuotaReportResult,
   resetAccountQuotaCollectorForTests,
   setAccountQuotaIdentity,
@@ -181,5 +182,22 @@ describe("#5910 假 Hub 心跳（真 HTTP 往返，不是字面量对象）", ()
     } finally {
       server.stop(true);
     }
+  });
+});
+
+describe("#5910 说明 b：拿到盐后补报一次", () => {
+  test("之前没盐、已有读数 ⇒ 返回一次 true（之后 false）", () => {
+    ingestClaudeProviderMessage(claudeEvent(), NOW);
+    noteAccountQuotaReportResult({ quota_salt: SALT }, ID);
+    expect(consumeAccountQuotaSaltRefresh()).toBe(true);
+    expect(consumeAccountQuotaSaltRefresh()).toBe(false);
+  });
+
+  test("没有读数时不补报；已经有盐时也不补报", () => {
+    noteAccountQuotaReportResult({ quota_salt: SALT }, ID);
+    expect(consumeAccountQuotaSaltRefresh()).toBe(false);
+    ingestClaudeProviderMessage(claudeEvent(), NOW);
+    noteAccountQuotaReportResult({ quota_salt: SALT }, ID);
+    expect(consumeAccountQuotaSaltRefresh()).toBe(false);
   });
 });

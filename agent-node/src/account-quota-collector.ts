@@ -43,6 +43,8 @@ const states = new Map<AccountProviderKind, ProviderState>();
 let salt: { value: string; key: string } | null = null;
 /** 进程内是否已经有过一次「带快照的上报」（说明 4：只有第一次允许明确报 null）。 */
 let firstSnapshotSent = false;
+/** 盐到手后是否需要补报一次（说明 b）。 */
+let saltRefreshPending = false;
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -60,9 +62,30 @@ function identityKey(identity: QuotaHubIdentity): string {
 export function noteAccountQuotaReportResult(result: unknown, identity?: QuotaHubIdentity | null): void {
   const key = identity ? identityKey(identity) : null;
   if (key && salt && salt.key !== key) salt = null;
+  const hadSalt = !!salt;
   const raw = result && typeof result === "object" ? (result as Record<string, unknown>).quota_salt : undefined;
   const value = acceptHubAccountSalt(raw);
-  if (value && key) salt = { value, key };
+  if (value && key) {
+    salt = { value, key };
+    // 说明 b：之前没有盐、但已经有读数（fingerprint 只能是 null）⇒ 拿到盐后补报一次。
+    if (!hadSalt && anyProviderHasReadings()) saltRefreshPending = true;
+  }
+}
+
+/** 是否有任何 provider 已经采到读数（决定「拿到盐后要不要补报」）。 */
+function anyProviderHasReadings(): boolean {
+  for (const s of states.values()) if (s.windows.length > 0) return true;
+  return false;
+}
+
+/**
+ * 取一次「需要补报」的信号：拿到盐之前已经有读数，指纹报的是 null。
+ * 调用方拿到 true 后**补报一次**（同 status），之后就为 false。
+ */
+export function consumeAccountQuotaSaltRefresh(): boolean {
+  if (!saltRefreshPending) return false;
+  saltRefreshPending = false;
+  return true;
 }
 
 export function currentAccountQuotaHubSalt(): string | null {
@@ -242,4 +265,5 @@ export function resetAccountQuotaCollectorForTests(): void {
   states.clear();
   salt = null;
   firstSnapshotSent = false;
+  saltRefreshPending = false;
 }

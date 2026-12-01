@@ -18,7 +18,7 @@ import {
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
 import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
-import { accountQuotaApiKeyMode, accountQuotaSnapshotSpread, ingestClaudeProviderMessage, noteAccountQuotaReportResult } from "./account-quota-collector.js";
+import { accountQuotaApiKeyMode, accountQuotaSnapshotSpread, consumeAccountQuotaSaltRefresh, ingestClaudeProviderMessage, noteAccountQuotaReportResult } from "./account-quota-collector.js";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -2271,6 +2271,8 @@ const register = async () => {
   }
   // #5910 —— 每网络盐随返回体下发；记在内存里，下一次心跳用它算指纹。
   noteAccountQuotaReportResult(result, { serverUrl: COMMHUB_URL, networkId: NETWORK_ID });
+  // #5910 说明 b —— 之前没盐、已有读数（指纹只能是 null）⇒ 拿到盐后补报一次同 status 的心跳。
+  if (consumeAccountQuotaSaltRefresh()) setTimeout(() => { void reportStatus("idle").catch(() => {}); }, 0);
   // Server is authoritative: if it told us a canonical alias different
   // from what we just sent, treat that as a snapshot update so the
   // resolver doesn't wait another 30 s to reflect it.
@@ -2629,6 +2631,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
   });
   // #5910 —— 心跳返回体同样带盐；记在内存里（不落盘、不进日志）。
   noteAccountQuotaReportResult(heartbeatResult, { serverUrl: COMMHUB_URL, networkId: NETWORK_ID });
+  // #5910 说明 b —— 盐到手后补报一次（同 status），让 fingerprint 从 null 变成实值。
+  if (consumeAccountQuotaSaltRefresh()) setTimeout(() => { void reportStatus(resolveReportedStatus(status)).catch(() => {}); }, 0);
   return heartbeatResult;
 };
 // #672 — flip the dot now, without a task string. The sentence is written

@@ -99,5 +99,30 @@ if ! grep -qE 'distinct=([2-9]|[1-9][0-9]+)( |$)' "$mut_log"; then
   echo "FAIL mutation: 「同一个盐」红了但 distinct<2（不是并发覆盖造成的）"
   exit 1
 fi
+# 红必须是「并发覆盖」而不是「连接/栅栏没跑起来」：5 轮都得 ready=20 且 connections=20。
+rounds_ok=$(grep -cE 'ready=20 connections=20' "$mut_log" || true)
+if [ "$rounds_ok" -ne 5 ]; then
+  echo "FAIL mutation: 变异日志里只有 $rounds_ok/5 轮 ready=20 connections=20，红的成因不是并发"
+  exit 1
+fi
 echo "PASS mutation: 去掉 AND quota_salt IS NULL → 「同一个盐」变红且 distinct≥2"
+
+# 盐不得出现在任何日志/产物里：把库里所有非空 quota_salt 逐个在整个 artifacts 目录里搜，0 命中才过。
+# 只输出命中条数，不打印盐本身。
+if [ -n "${ARTIFACT_DIR:-}" ]; then
+  leaks=0
+  for db in anet_quota_b_test anet_quota_salt_test anet_quota_saltmut_test; do
+    while IFS= read -r s; do
+      [ -n "$s" ] || continue
+      hits=$(grep -rF -- "$s" "$ARTIFACT_DIR" 2>/dev/null | wc -l | tr -d ' ')
+      leaks=$((leaks + hits))
+    done < <(PGPASSWORD="$PG_PW" "$TEST5910_PSQL" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$db" -tAc "SELECT quota_salt FROM networks WHERE quota_salt IS NOT NULL" 2>/dev/null)
+  done
+  if [ "$leaks" -ne 0 ]; then
+    echo "FAIL leak: artifacts 里找到 $leaks 处盐值（不打印盐本身）"
+    exit 1
+  fi
+  echo "PASS leak: artifacts 全目录 0 命中盐值"
+fi
+
 echo "ALL PASS test5910-account-quota-pg"
