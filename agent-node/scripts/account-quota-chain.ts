@@ -74,6 +74,7 @@ async function main() {
   const APP = join(WORK, "app");
   mkdirSync(HOME, { recursive: true });
   mkdirSync(HOME2, { recursive: true });
+  mkdirSync(join(WORK, "home3"), { recursive: true });
   mkdirSync(join(APP, "node_modules"), { recursive: true });
   cpSync(join(ROOT, "dist", "cli.js"), join(APP, "cli.js"));
   for (const entry of readdirSync(join(ROOT, "node_modules"))) {
@@ -164,7 +165,7 @@ async function main() {
     const nullIdx = reports.indexOf(firstSnap);
     const firstWindowIdx = reports.findIndex((r) => Array.isArray(r?.config_snapshot?.account_quota?.windows) && r.config_snapshot.account_quota.windows.length > 0);
     const firstFpIdx = reports.findIndex((r) => /^[0-9a-f]{16}$/.test(String(r?.config_snapshot?.account_quota?.account_fingerprint ?? "")));
-    check("顺序：null → 窗口 → 指纹（按 reports 下标）", nullIdx >= 0 && firstWindowIdx > nullIdx && firstFpIdx > firstWindowIdx, `null@${nullIdx} window@${firstWindowIdx} fp@${firstFpIdx}`);
+    check("顺序：null → 窗口 → 指纹（同一条上报可以有窗口+指纹）", nullIdx >= 0 && firstWindowIdx > nullIdx && firstFpIdx >= firstWindowIdx, `null@${nullIdx} window@${firstWindowIdx} fp@${firstFpIdx}`);
     const windowsOk = firstWindowIdx >= 0 && reports[firstWindowIdx].config_snapshot.account_quota.windows.some((w: any) => w.used_percent === 60);
     check("事件后心跳带完整窗口（5h 60%）", windowsOk);
     check("本轮结束时有回复", replyAt > 0);
@@ -194,7 +195,7 @@ async function main() {
     const reportsAtTurnEnd = reports.length;
     await Bun.sleep(2_500);
     const alive = slow.proc.exitCode === null && !slow.proc.killed;
-    check("本轮结束后进程仍活着，且后续心跳继续", alive && reports.length > reportsAtTurnEnd, `reports ${reportsAtTurnEnd}→${reports.length}`);
+    check("本轮结束后进程仍活着，且又收到 ≥2 次心跳", alive && reports.length - reportsAtTurnEnd >= 2, `reports ${reportsAtTurnEnd}→${reports.length}`);
 
     // SIGTERM 后 2s 内退出（验证 accountInfo 定时器 unref / clearTimeout）
     const termAt = Date.now();
@@ -207,6 +208,21 @@ async function main() {
     if (slow.proc.exitCode === null) slow.proc.kill("SIGKILL");
     writeFileSync(slowLogPath, slow.log());
     slowLog = slow.log();
+  }
+
+  // ── 第三段：accountInfo 发出后 1s 内 SIGTERM（验证 timer 不拖退出）──
+  const early = start(join(WORK, "home3"), { AQ_CHAIN_ACCOUNT_INFO: "never" });
+  try {
+    await Bun.sleep(1_000);
+    const termAt2 = Date.now();
+    early.proc.kill("SIGTERM");
+    const exited2 = await waitExit(early.proc, 2_000);
+    const exitMs2 = Date.now() - termAt2;
+    check("accountInfo 发出后 1s 内 SIGTERM，2s 内退出", exited2 && exitMs2 < 2_000, `exit=${exitMs2}ms`);
+    if (!exited2) early.proc.kill("SIGKILL");
+  } finally {
+    if (early.proc.exitCode === null) early.proc.kill("SIGKILL");
+    writeFileSync(join(WORK, "node3.log"), early.log());
   }
 
   // ── 泄漏扫描：自检 + 正式扫描 ───────────────────────────────
