@@ -67,7 +67,7 @@ function countCodexRequests() {
   };
 }
 const reply = "WINDOWS_SDK_FIRST_REPLY";
-const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 120, async fetch(req) {
   if (forkMode) {
     const tally = codexRequests;
     if (!tally) return forkModel(req);
@@ -96,7 +96,9 @@ const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   return new Response(events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "Content-Type": "text/event-stream" } });
 } });
 const { bootServer } = await import("../../server/src/server.js");
+// bootServer already sets idleTimeout: 255 for Hub SSE.
 const hub = bootServer({ port: 0, hostname: "127.0.0.1" });
+let idle10Vendor: ReturnType<typeof Bun.serve> | undefined;
 const base = `http://127.0.0.1:${hub.port}`;
 const env: NodeJS.ProcessEnv = { ...(forkMode ? { SystemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT, LANG: "C.UTF-8" } : process.env), HOME: home, USERPROFILE: home,
   PATH: process.platform === "win32"
@@ -412,6 +414,17 @@ try {
     const file = join(root, "codex-sdk-evidence.private");
     let instrumented = false;
     await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, windowsSpelling, modelPort: vendor.port!, log: forkLog,
+      prepareBusyIdle10: process.platform === "win32" ? () => {
+        // Only after the 20 formal samples have stopped their nodes. Route the
+        // new, isolated control node to a separate server under the same firewall.
+        idle10Vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 10, fetch: req => forkModel(req, true) });
+        assert(idle10Vendor.port && idle10Vendor.port !== 9200, "invalid idle-10 control port");
+        const file = join(work, ".anet", "nodes", "local-daemon", "scoped-secrets.json");
+        const scoped = JSON.parse(readFileSync(file, "utf8"));
+        scoped.defaults.ANTHROPIC_BASE_URL = `http://127.0.0.1:${idle10Vendor.port}`;
+        scoped.revision++;
+        writeFileSync(file, JSON.stringify(scoped), { mode: 0o600 });
+      } : undefined,
       observeCodex: process.platform === "darwin" ? label => {
         if (!instrumented) {
           installCodexEvidence(join(prefix, "agent-node"), file);
@@ -507,6 +520,6 @@ try {
     }
   } catch {}
   if (daemon?.pid) stopTree(daemon.pid);
-  hub.stop(true); vendor.stop(true);
+  hub.stop(true); vendor.stop(true); idle10Vendor?.stop(true);
   console.log(`Evidence workspace: ${root}`);
 }
