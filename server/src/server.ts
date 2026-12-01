@@ -5513,17 +5513,33 @@ return Bun.serve({
       if (secretGrantBatch && req.method === "POST") {
         let body: any;
         try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
-        const res = await createSecretGrantsBatch(human, body, {
-          onFlushNotify: (aliases) => {
-            for (const alias of aliases) {
-              pushEvent(alias, { type: "secret_grants_sync", action: "batch_grant" }, networkId);
-            }
-          },
-        });
+        let res: Awaited<ReturnType<typeof createSecretGrantsBatch>>;
+        try {
+          res = await createSecretGrantsBatch(human, body, {
+            onFlushNotify: (aliases) => {
+              for (const alias of aliases) {
+                pushEvent(alias, { type: "secret_grants_sync", action: "batch_grant" }, networkId);
+              }
+            },
+          });
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "secret_batch_failed", network_id: networkId }, { status: 500 }));
+        }
         if (!res.ok) {
+          if (res.error === "secret_batch_failed" && "results" in res) {
+            return withCors(req, Response.json({
+              ok: false,
+              error: "secret_batch_failed",
+              network_id: res.network_id,
+              summary: res.summary,
+              results: res.results,
+              notified_count: res.notify_aliases.length,
+            }, { status: 500 }));
+          }
           const status = res.error === "secret_admin_required" || res.error === "user_token_required" ? 403
             : res.error === "batch_in_progress" ? 409
             : res.error === "secret_grants_schema_degraded" ? 503
+            : res.error === "secret_batch_failed" ? 500
             : 400;
           return withCors(req, Response.json(res, { status }));
         }
@@ -5533,7 +5549,6 @@ return Bun.serve({
           summary: res.summary,
           results: res.results,
           notified_count: res.notify_aliases.length,
-          legacy_targets: res.legacy_targets,
         }));
       }
       if (url.pathname === "/api/secrets/grants" && req.method === "GET") {
@@ -5549,7 +5564,7 @@ return Bun.serve({
         try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
         const res = createSecretGrants(human, body);
         if (!res.ok) {
-          const status = res.error === "secret_admin_required" ? 403
+          const status = res.error === "secret_admin_required" || res.error === "secret_owner_only" ? 403
             : res.error === "vault_key_missing" || res.error === "target_node_not_found" ? 404
             : 400;
           return withCors(req, Response.json(res, { status }));

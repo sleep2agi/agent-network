@@ -162,6 +162,34 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
     });
     expect(overProd.status).toBe(400);
     expect(overProd.body?.error).toBe("batch_limit_exceeded");
+    const aliasDenied = await api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: ["BHTTP_K1"], target_env_name: "CUSTOM_ALIAS", targets: [{ target_type: "node", target_id: nChild }],
+    });
+    expect(aliasDenied.status).toBe(400);
+    expect(aliasDenied.body?.error).toBe("batch_alias_not_supported");
+
+    // 审查项 5：路由异常兜底 500 secret_batch_failed + 完整 summary/results + 锁自动释放
+    const origAll = dbMod.db.all.bind(dbMod.db);
+    try {
+      (dbMod.db as any).all = (sql: string, ...args: any[]) => {
+        if (sql.includes("expires_at <= ?2")) throw new Error("simulated_sweep_db_boom");
+        return origAll(sql, ...args);
+      };
+      const fatalHttp = await api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+        vault_keys: ["BHTTP_K1"], targets: [{ target_type: "node", target_id: nChild }],
+      });
+      expect(fatalHttp.status).toBe(500);
+      expect(fatalHttp.body).toMatchObject({
+        ok: false,
+        error: "secret_batch_failed",
+        summary: { total: 1, created: 0, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 1 },
+      });
+      expect(fatalHttp.body.results).toEqual([
+        { vault_key: "BHTTP_K1", target_type: "node", target_id: nChild, ok: false, error: "not_attempted" },
+      ]);
+    } finally {
+      (dbMod.db as any).all = origAll;
+    }
 
     // 预置 Daemon 授权（同源 BHTTP_K1 + 异源 BHTTP_ALT->BHTTP_CONF）与网络 B 授权
     expect((await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
@@ -203,8 +231,10 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
     expect(batch.body.results.find((r: any) => r.vault_key === "BHTTP_CONF" && r.target_id === nChild)).toMatchObject({
       ok: false, error: "target_env_conflict", conflict_vault_key: "BHTTP_ALT", conflict_source: "daemon",
     });
-    // legacy_targets 不包含 unchanged 的 BHTTP_K1
-    expect((batch.body.legacy_targets as any[]).map(x => x.vault_key).sort()).toEqual(["BHTTP_CONF", "BHTTP_K2"]);
+    // legacy 仅在逐格结果上标 legacy:true（不再返回顶层 legacy_targets），且不包含 unchanged 的 BHTTP_K1
+    expect(batch.body).not.toHaveProperty("legacy_targets");
+    expect((batch.body.results as any[]).filter(r => r.legacy === true).map(r => r.vault_key).sort()).toEqual(["BHTTP_CONF", "BHTTP_K2"]);
+    expect((batch.body.results as any[]).find(r => r.vault_key === "BHTTP_K1" && r.target_id === dLegacy)?.legacy).toBeUndefined();
     // 网络 B 整表丝毫未变
     expect(dbMod.db.all<any>("SELECT * FROM secret_grants WHERE network_id = ?1 ORDER BY grant_id", networkBId)).toEqual(beforeNetBRows);
 
@@ -280,48 +310,102 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
     expect(synced.upserts.map((u: any) => u.vault_key).sort()).toEqual(["SSE_K1", "SSE_K2", "SSE_K3"]);
   });
 
-  test("200 格批量压测：/health p99 <= 300ms + 同网并发 409 batch_in_progress + 跨网并发 200", async () => {
+  test("400 节点（4 台机器 × 100 真实归属子节点）200 格压测：独立进程 /health（样本 ≥ 20，输出 p50/p99/max）+ 同网 409 + 跨网 200", async () => {
     const keys20 = Array.from({ length: 20 }, (_, i) => `PERF_K_${i}`);
     for (const k of keys20) vaultMod.vaultUpsert(networkId, k, `perf_val_${k}_123456`);
-    const nodes10 = Array.from({ length: 10 }, (_, i) => makeNode(uid(`n_perf_${i}`)));
+
+    // 真实规模夹具：4 台机器（daemon）+ 400 个真实归属子节点（每台 100 个，每节点 ~6KB 快照）
+    const pad6k = "x".repeat(5800);
+    const daemons4: string[] = [];
+    const sampleNodes10: string[] = [];
+    const nowSeed = Date.now();
+    dbMod.db.transaction(() => {
+      for (let d = 0; d < 4; d++) {
+        const dId = uid(`d_perf_${d}`);
+        daemons4.push(dId);
+        dbMod.db.run(
+          "INSERT INTO nodes(node_id,node_name,alias,network_id,config_snapshot) VALUES(?1,?1,?1,?2,?3)",
+          [dId, networkId, JSON.stringify({ role: "host_supervisor", scoped_secrets_capable: true, secret_grants_capable: true, pad: pad6k })],
+        );
+        for (let c = 0; c < 100; c++) {
+          const cId = uid(`n_perf_${d}_${c}`);
+          dbMod.db.run(
+            "INSERT INTO nodes(node_id,node_name,alias,network_id,config_snapshot) VALUES(?1,?1,?1,?2,?3)",
+            [cId, networkId, JSON.stringify({ node_secrets_capable: true, secret_grants_capable: true, pad: pad6k })],
+          );
+          dbMod.db.run(
+            `INSERT INTO node_daemon_bindings
+              (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, '/tmp/perf400', ?5, 'active', ?6, ?6)`,
+            [uid(`bind_p_${d}_${c}`), networkId, cId, dId, ownerUserId, nowSeed],
+          );
+          if (sampleNodes10.length < 10 && c < 3) sampleNodes10.push(cId);
+        }
+      }
+    });
+    expect(daemons4).toHaveLength(4);
+    expect(sampleNodes10).toHaveLength(10);
 
     vaultMod.vaultUpsert(networkBId, "PERF_NETB_K", "perf_netb_val_123456");
     const nodeNetB = makeNode(uid("n_perf_netb"), { networkId: networkBId });
 
-    // 启动 200 格批量授权的同时，持续探针 /health 并立刻发第 2 个同网批量（期望 409）和 1 个跨网批量（期望 200）
-    let done = false;
-    const healthLatenciesMs: number[] = [];
-    const batch1Promise = api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
-      vault_keys: keys20,
-      targets: nodes10.map(id => ({ target_type: "node", target_id: id })),
-    }).finally(() => { done = true; });
+    // 启动独立外部子进程持续向 /health 发探针（不与 Hub 共用事件循环，避免卡顿时探针自身停转导致样本偏少）
+    const stopFile = join(DIR, `probe-stop-${stamp}`);
+    const probeScript = `
+      import { existsSync } from "node:fs";
+      const url = process.env.PROBE_URL!;
+      const stop = process.env.STOP_FILE!;
+      const samples = [];
+      const worker = async () => {
+        while (!existsSync(stop)) {
+          const t0 = performance.now();
+          const r = await fetch(url);
+          const dt = performance.now() - t0;
+          if (!r.ok) throw new Error("health status " + r.status);
+          samples.push(dt);
+          await Bun.sleep(2);
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+      console.log(JSON.stringify(samples));
+    `;
+    const probeProc = Bun.spawn(["bun", "-e", probeScript], {
+      env: { ...process.env, PROBE_URL: `${base}/health`, STOP_FILE: stopFile },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
 
-    // 让 batch1 进入 chunk 循环后再发起同网 409 & 跨网 200 & /health 探针
-    const probeLoop = (async () => {
-      while (!done) {
-        const t0 = performance.now();
-        const r = await fetch(`${base}/health`);
-        const dt = performance.now() - t0;
-        expect(r.status).toBe(200);
-        healthLatenciesMs.push(dt);
-        await Bun.sleep(5);
-      }
-    })();
-
-    // 同时发两笔同网 200 格批量（必有一笔 200、另一笔确定命中 409 batch_in_progress）+ 1 笔跨网 200
+    // 等独立探针进程启动就绪
+    await Bun.sleep(80);
+    const tBatch0 = performance.now();
+    // 同时发两笔同网 200 格批量（20 键 × [8 绑定节点 + 2 台各含 100 真实归属子节点的机器] = 200 格，覆盖节点与机器双路径）+ 1 笔跨网 200
+    const mixedTargets10 = [
+      ...sampleNodes10.slice(0, 8).map(id => ({ target_type: "node" as const, target_id: id })),
+      ...daemons4.slice(0, 2).map(id => ({ target_type: "daemon" as const, target_id: id })),
+    ];
     const [batch1, batch2SameNet, batchOtherNet] = await Promise.all([
-      batch1Promise,
       api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
         vault_keys: keys20,
-        targets: nodes10.map(id => ({ target_type: "node", target_id: id })),
+        targets: mixedTargets10,
+      }),
+      api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+        vault_keys: keys20,
+        targets: mixedTargets10,
       }),
       api(ownerBToken, "POST", `/api/secrets/grants/batch?network_id=${networkBId}`, {
         vault_keys: ["PERF_NETB_K"],
         targets: [{ target_type: "node", target_id: nodeNetB }],
       }),
     ]);
+    const batchMs = performance.now() - tBatch0;
 
-    await probeLoop;
+    // 停掉独立探针进程并收回样本
+    await Bun.write(stopFile, "1");
+    const probeStdout = await new Response(probeProc.stdout).text();
+    const probeStderr = await new Response(probeProc.stderr).text();
+    const probeExit = await probeProc.exited;
+    expect(probeExit).toBe(0);
+    if (probeStderr.trim()) console.error("[probe-stderr]", probeStderr);
 
     const pair = [batch1, batch2SameNet].sort((a, b) => a.status - b.status);
     expect(pair[0].status).toBe(200);
@@ -333,26 +417,27 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
     expect(batchOtherNet.status).toBe(200);
     expect(batchOtherNet.body.summary.created).toBe(1);
 
-    // 验证 /health 延迟：记录并在日志输出 200 格并发期间的 p50 / p99 / max（SQLite 与 PG 各一组）
-    expect(healthLatenciesMs.length).toBeGreaterThanOrEqual(2);
+    // 验证独立进程 /health 延迟：样本数必须 >= 20，打印 p50 / p99 / max（SQLite 与 PG 各一组）
+    const healthLatenciesMs = JSON.parse(probeStdout.trim()) as number[];
+    expect(healthLatenciesMs.length).toBeGreaterThanOrEqual(20);
     const sorted = [...healthLatenciesMs].sort((a, b) => a - b);
     const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))];
     const p50 = pct(0.5);
     const p99 = pct(0.99);
     const max = sorted[sorted.length - 1];
     console.log(
-      `[batch-200-health][${dbMod.db.dialect}] samples=${sorted.length} p50=${p50.toFixed(2)}ms p99=${p99.toFixed(2)}ms max=${max.toFixed(2)}ms`,
+      `[batch-200-health-ext][${dbMod.db.dialect}] nodes=400 daemons=4 children_per_daemon=100 batch_ms=${batchMs.toFixed(1)}ms samples=${sorted.length} p50=${p50.toFixed(2)}ms p99=${p99.toFixed(2)}ms max=${max.toFixed(2)}ms`,
     );
     expect(p99).toBeLessThanOrEqual(300);
 
     // 确认 finally 已释放同网锁：结束后再次发同网请求应 200（不再 409）
     const afterLockRelease = await api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
       vault_keys: [keys20[0]],
-      targets: [{ target_type: "node", target_id: nodes10[0] }],
+      targets: [{ target_type: "node", target_id: sampleNodes10[0] }],
     });
     expect(afterLockRelease.status).toBe(200);
     expect(afterLockRelease.body.summary.unchanged).toBe(1);
-  }, 30_000);
+  }, 60_000);
 
   test("真库唯一索引竞态重试（PG 23505 独立第二连接 / SQLite SQLITE_CONSTRAINT_UNIQUE）与真实 503 schema 降级", async () => {
     vaultMod.vaultUpsert(networkId, "RACE_K1", "race_val_111");

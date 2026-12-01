@@ -12,8 +12,10 @@ import { db } from "./db";
 import {
   createSecretGrants,
   createSecretGrantsBatch,
+  isSecretGrantUniqueConstraintError,
   listSecretAuditLogs,
   listSecretGrants,
+  setSecretGrantPolicyCheckForTest,
   syncSecretGrantsForNode,
 } from "./secret-grants";
 import { _resetVaultKeyForTest, vaultDelete, vaultListKeys, vaultUpsert } from "./vault";
@@ -29,6 +31,7 @@ let seq = 0;
 const uid = (p: string) => `${p}_${++seq}_${Date.now()}`;
 
 function cleanup() {
+  setSecretGrantPolicyCheckForTest(null);
   db.run("DROP TRIGGER IF EXISTS trg_fail_batch_grant_audit");
   for (const n of [net, netB]) {
     db.run("DELETE FROM network_secret_tombstones WHERE network_id = ?1", [n]);
@@ -172,9 +175,13 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     const auditAfter = (listSecretAuditLogs(human(owner), { vault_key: "KEY_EXIST", limit: 100 }) as any).logs.length;
     expect(auditAfter).toBe(auditBefore);
 
-    // 补充条 #3：legacy_targets 仅包含新创建的 (KEY_NEW, legacyDaemon) 和 (KEY_CONFLICT, legacyDaemon)，绝不包含 unchanged 的 KEY_EXIST
-    const legKeys = (res.legacy_targets as any[]).filter(t => t.target_id === legacyDaemon).map(t => t.vault_key).sort();
+    // 补充条 #3：不返回顶层 legacy_targets；仅新创建的 legacyDaemon 格带 legacy:true，unchanged 格不带 legacy:true
+    expect(res).not.toHaveProperty("legacy_targets");
+    const legKeys = (res.results as any[]).filter(r => r.target_id === legacyDaemon && r.legacy === true).map(r => r.vault_key).sort();
     expect(legKeys).toEqual(["KEY_CONFLICT", "KEY_NEW"]);
+    const legUnchanged = (res.results as any[]).find(r => r.target_id === legacyDaemon && r.vault_key === "KEY_EXIST");
+    expect(legUnchanged).toMatchObject({ ok: true, unchanged: true });
+    expect(legUnchanged.legacy).toBeUndefined();
 
     // 校验冲突格：conflict_vault_key === KEY_ALT, conflict_source === "node"，原授权未被覆盖
     const conflictCell = res.results.find((r: any) => r.vault_key === "KEY_CONFLICT" && r.target_id === n1);
@@ -204,7 +211,8 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     expect(noop.ok).toBe(true);
     expect(noop.summary).toEqual({ total: 2, created: 0, unchanged: 2, conflicts: 0, failed: 0, not_attempted: 0 });
     expect(noop.notify_aliases).toEqual([]);
-    expect(noop.legacy_targets).toEqual([]);
+    expect(noop).not.toHaveProperty("legacy_targets");
+    expect((noop.results as any[]).some(r => r.legacy === true)).toBe(false);
   });
 
   test("补充条 #1 — Node 与 Daemon 继承一致性：Daemon 同源→unchanged+inherited，Daemon 异源→conflict_source:daemon（绝不插节点覆盖）", async () => {
@@ -298,21 +306,37 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     }) as any;
     db.run("UPDATE secret_grants SET expires_at = ?1 WHERE grant_id = ?2", [Date.now() - 5000, gSweep.grants[0].grant_id]);
 
-    // 2) 格内才到期的授权（入口 sweep 时尚未到期，执行到该格时已到期）
+    // 2) 格内才到期的直接授权（入口 sweep 时尚未到期，执行到该格时已到期）
     const gMid = createSecretGrants(human(owner), {
       vault_key: "KEY_OTHER",
       target_env_name: "KEY_EXP_MID",
       targets: [{ target_type: "node", target_id: nMid }],
       ttl_seconds: 60,
     }) as any;
-    // 在进入该格之前把 expires_at 调成过去，模拟入口 sweep 与格内之间的到期竞态
+
+    // 3) 格内才到期的机器（Daemon）授权：入口 sweep 时尚未到期，进入子节点格前到期 -> 必须转 expired、通知兄弟子节点、并为子节点新建节点授权
+    vaultUpsert(net, "KEY_DAEMON_MID_EXP", "val_dmidexp_444");
+    const dMidExp = makeNode(uid("d_mid_exp"), { isDaemon: true });
+    const nChildExp = makeNode(uid("n_cexp"));
+    const nChildSibling = makeNode(uid("n_csib"));
+    bindChild(dMidExp, nChildExp);
+    bindChild(dMidExp, nChildSibling);
+    const gDaemonMid = createSecretGrants(human(owner), {
+      vault_key: "KEY_OTHER",
+      target_env_name: "KEY_DAEMON_MID_EXP",
+      targets: [{ target_type: "daemon", target_id: dMidExp }],
+      ttl_seconds: 60,
+    }) as any;
+    expect(gDaemonMid.ok).toBe(true);
+
     const res = await createSecretGrantsBatch(
       human(owner),
       {
-        vault_keys: ["KEY_EXP_SWEEP", "KEY_EXP_MID"],
+        vault_keys: ["KEY_EXP_SWEEP", "KEY_EXP_MID", "KEY_DAEMON_MID_EXP"],
         targets: [
           { target_type: "node", target_id: nSweep },
           { target_type: "node", target_id: nMid },
+          { target_type: "node", target_id: nChildExp },
         ],
       },
       {
@@ -320,20 +344,31 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
           if (vaultKey === "KEY_EXP_MID" && targetId === nMid) {
             db.run("UPDATE secret_grants SET expires_at = ?1 WHERE grant_id = ?2", [Date.now() - 1000, gMid.grants[0].grant_id]);
           }
+          if (vaultKey === "KEY_DAEMON_MID_EXP" && targetId === nChildExp) {
+            db.run("UPDATE secret_grants SET expires_at = ?1 WHERE grant_id = ?2", [Date.now() - 1000, gDaemonMid.grants[0].grant_id]);
+          }
         },
       },
     ) as any;
 
     expect(res.ok).toBe(true);
-    // 两个到期槽位都被正常新授（不报冲突也不报unchanged），且旧行状态转为 expired/superseded
+    // 直接授权到期槽位被正常新授
     const c1 = res.results.find((r: any) => r.vault_key === "KEY_EXP_SWEEP" && r.target_id === nSweep);
     const c2 = res.results.find((r: any) => r.vault_key === "KEY_EXP_MID" && r.target_id === nMid);
+    const c3 = res.results.find((r: any) => r.vault_key === "KEY_DAEMON_MID_EXP" && r.target_id === nChildExp);
     expect(c1).toMatchObject({ ok: true, created: true });
     expect(c2).toMatchObject({ ok: true, created: true });
+    expect(c3).toMatchObject({ ok: true, created: true });
     expect(c1.grant_id).not.toBe(gSweep.grants[0].grant_id);
     expect(c2.grant_id).not.toBe(gMid.grants[0].grant_id);
+    expect(c3.grant_id).not.toBe(gDaemonMid.grants[0].grant_id);
+    // 机器授权行本身必须已转为 expired，且同机器下未在 batch 目标里的兄弟子节点也收到清理通知
+    const daemonRowAfter = db.get<{ status: string }>("SELECT status FROM secret_grants WHERE grant_id = ?1", gDaemonMid.grants[0].grant_id);
+    expect(daemonRowAfter?.status).toBe("expired");
     expect(res.notify_aliases).toContain(nSweep);
     expect(res.notify_aliases).toContain(nMid);
+    expect(res.notify_aliases).toContain(nChildExp);
+    expect(res.notify_aliases).toContain(nChildSibling);
   });
 
   test("单格短事务原子回滚、格内重查角色/密钥/能力/.317 策略钩子、20s 截止与并发锁", async () => {
@@ -368,7 +403,7 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     // (KEY_1, nOk) created, (KEY_1, nDeliv) created, (KEY_3, nOk) created;
     // (KEY_2, nOk) audit rollback -> failed; (KEY_2, nDeliv) & (KEY_3, nDeliv) not deliverable -> failed; nExt x3 unsupported -> failed
     expect(resTx.results.find((r: any) => r.vault_key === "KEY_1" && r.target_id === nOk)).toMatchObject({ ok: true, created: true });
-    expect(resTx.results.find((r: any) => r.vault_key === "KEY_2" && r.target_id === nOk)).toMatchObject({ ok: false });
+    expect(resTx.results.find((r: any) => r.vault_key === "KEY_2" && r.target_id === nOk)).toMatchObject({ ok: false, error: "grant_write_failed" });
     expect(resTx.results.find((r: any) => r.vault_key === "KEY_3" && r.target_id === nOk)).toMatchObject({ ok: true, created: true });
     expect(resTx.results.find((r: any) => r.vault_key === "KEY_1" && r.target_id === nDeliv)).toMatchObject({ ok: true, created: true });
     expect(resTx.results.find((r: any) => r.vault_key === "KEY_3" && r.target_id === nDeliv)).toMatchObject({ ok: false, error: "grant_key_not_deliverable" });
@@ -376,23 +411,59 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     // KEY_2 未落库（回滚证实）
     expect(db.get("SELECT 1 FROM secret_grants WHERE network_id = ?1 AND vault_key = 'KEY_2' AND status = 'active'", net)).toBeNull();
 
-    // 2) .317 owner_only 单入口策略钩子（默认放行，注入钩子可按格拦截）
-    const nPol = makeNode(uid("n_pol"));
-    const resPol = await createSecretGrantsBatch(
-      human(admin),
-      { vault_keys: ["KEY_1", "KEY_2"], targets: [{ target_type: "node", target_id: nPol }] },
-      {
-        policyCheck: ({ vaultKey }) =>
-          vaultKey === "KEY_2"
-            ? { allow: false, error: "secret_owner_only", message: "高敏密钥仅网络所有者可授权" }
-            : { allow: true },
-      },
-    ) as any;
-    expect(resPol.ok).toBe(true);
-    expect(resPol.results.find((r: any) => r.vault_key === "KEY_1")).toMatchObject({ ok: true, created: true });
-    expect(resPol.results.find((r: any) => r.vault_key === "KEY_2")).toMatchObject({ ok: false, error: "secret_owner_only" });
+    // 2) .317 owner_only 单入口策略钩子：单把 createSecretGrants 与批量 createSecretGrantsBatch 共用同一入口，被拒均 0 写入
+    const nPol1 = makeNode(uid("n_pol1"));
+    const nPol2 = makeNode(uid("n_pol2"));
+    try {
+      // 只通过全局单入口注入拒绝策略（不靠批量传参），验证单把与批量同时受控
+      setSecretGrantPolicyCheckForTest(({ vaultKey, targetId }) => {
+        if (vaultKey === "KEY_2" && targetId === nPol2) {
+          return { allow: false, error: "secret_owner_only", message: "高敏密钥仅网络所有者可授权" };
+        }
+        return { allow: true };
+      });
+      // 单把多目标：第 2 个目标被策略拒 -> 整批先校验、零写入（连 nPol1 都不写）
+      const singleDenied = createSecretGrants(human(admin), {
+        vault_key: "KEY_2",
+        targets: [
+          { target_type: "node", target_id: nPol1 },
+          { target_type: "node", target_id: nPol2 },
+        ],
+      }) as any;
+      expect(singleDenied).toMatchObject({ ok: false, error: "secret_owner_only" });
+      expect(db.all("SELECT 1 FROM secret_grants WHERE network_id = ?1 AND target_id IN (?2, ?3)", net, nPol1, nPol2)).toHaveLength(0);
 
-    // 3) 格内重查角色与密钥：中途 admin 被降级为 member + KEY_3 被删 -> 后续格立刻拒绝
+      // 批量：被拒格（KEY_2, nPol2）0 写入，允许格正常落库；全拒策略下批量 0 写入
+      const resPol = await createSecretGrantsBatch(human(admin), {
+        vault_keys: ["KEY_1", "KEY_2"],
+        targets: [{ target_type: "node", target_id: nPol2 }],
+      }) as any;
+      expect(resPol.ok).toBe(true);
+      expect(resPol.results.find((r: any) => r.vault_key === "KEY_1")).toMatchObject({ ok: true, created: true });
+      expect(resPol.results.find((r: any) => r.vault_key === "KEY_2")).toMatchObject({ ok: false, error: "secret_owner_only" });
+      expect(db.get("SELECT 1 FROM secret_grants WHERE network_id = ?1 AND vault_key = 'KEY_2' AND target_id = ?2", net, nPol2)).toBeNull();
+
+      setSecretGrantPolicyCheckForTest(() => ({ allow: false, error: "secret_owner_only" }));
+      const nPolDenyAll = makeNode(uid("n_pol_all"));
+      const singleDenyAll = createSecretGrants(human(owner), {
+        vault_key: "KEY_1",
+        targets: [{ target_type: "node", target_id: nPolDenyAll }],
+      }) as any;
+      const batchDenyAll = await createSecretGrantsBatch(human(owner), {
+        vault_keys: ["KEY_1", "KEY_2"],
+        targets: [{ target_type: "node", target_id: nPolDenyAll }],
+      }) as any;
+      expect(singleDenyAll).toMatchObject({ ok: false, error: "secret_owner_only" });
+      expect(batchDenyAll.ok).toBe(true);
+      expect(batchDenyAll.summary.created).toBe(0);
+      expect(batchDenyAll.summary.failed).toBe(2);
+      expect(db.all("SELECT 1 FROM secret_grants WHERE network_id = ?1 AND target_id = ?2", net, nPolDenyAll)).toHaveLength(0);
+    } finally {
+      setSecretGrantPolicyCheckForTest(null);
+    }
+
+    // 3) 格内重查角色、密钥与目标节点：
+    //    3a) 中途 admin 被降级为 member -> 后续格立刻返回 secret_admin_required
     const nMid = makeNode(uid("n_mid"));
     let seen = 0;
     const resDemote = await createSecretGrantsBatch(
@@ -412,6 +483,70 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     expect(resDemote.results[1]).toMatchObject({ ok: false, error: "secret_admin_required" });
     expect(resDemote.results[2]).toMatchObject({ ok: false, error: "secret_admin_required" });
     db.run("UPDATE network_members SET role = 'admin' WHERE user_id = ?1 AND network_id = ?2", [admin, net]);
+
+    //    3b) 中途删除密钥 -> 正好返回 vault_key_missing；中途删除目标节点 -> 正好返回 target_node_not_found
+    vaultUpsert(net, "KEY_MID_DEL", "val_mid_del_555");
+    const nMidKeep = makeNode(uid("n_mid_keep"));
+    const nMidDel = makeNode(uid("n_mid_del"));
+    const resMidDel = await createSecretGrantsBatch(
+      human(owner),
+      {
+        vault_keys: ["KEY_1", "KEY_MID_DEL"],
+        targets: [
+          { target_type: "node", target_id: nMidKeep },
+          { target_type: "node", target_id: nMidDel },
+        ],
+      },
+      {
+        onBeforeCellForTest: ({ vaultKey, targetId }) => {
+          if (vaultKey === "KEY_1" && targetId === nMidDel) {
+            db.run("DELETE FROM nodes WHERE network_id = ?1 AND node_id = ?2", [net, nMidDel]);
+          }
+          if (vaultKey === "KEY_MID_DEL" && targetId === nMidKeep) {
+            vaultDelete(net, "KEY_MID_DEL");
+          }
+        },
+      },
+    ) as any;
+    expect(resMidDel.ok).toBe(true);
+    expect(resMidDel.results.find((r: any) => r.vault_key === "KEY_1" && r.target_id === nMidKeep)).toMatchObject({ ok: true, created: true });
+    expect(resMidDel.results.find((r: any) => r.vault_key === "KEY_1" && r.target_id === nMidDel)).toMatchObject({ ok: false, error: "target_node_not_found" });
+    expect(resMidDel.results.find((r: any) => r.vault_key === "KEY_MID_DEL" && r.target_id === nMidKeep)).toMatchObject({ ok: false, error: "vault_key_missing" });
+    expect(resMidDel.results.find((r: any) => r.vault_key === "KEY_MID_DEL" && r.target_id === nMidDel)).toMatchObject({ ok: false, error: "vault_key_missing" });
+
+    //    3c) 循环内未预期异常：返回 ok:false, error:secret_batch_failed + 已完成 results/summary + 其余 not_attempted + 释放锁 + 推送已完成通知
+    const nFatal = makeNode(uid("n_fatal"));
+    const flushedOnFatal: string[] = [];
+    const resFatal = await createSecretGrantsBatch(
+      human(owner),
+      { vault_keys: ["KEY_1", "KEY_2", "KEY_3"], targets: [{ target_type: "node", target_id: nFatal }] },
+      {
+        onBeforeCellForTest: ({ vaultKey }) => {
+          if (vaultKey === "KEY_2") throw new Error("simulated_fatal_loop_boom");
+        },
+        onFlushNotify: (aliases) => flushedOnFatal.push(...aliases),
+      },
+    ) as any;
+    expect(resFatal.ok).toBe(false);
+    expect(resFatal.error).toBe("secret_batch_failed");
+    expect(resFatal.summary).toEqual({ total: 3, created: 1, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 2 });
+    expect(resFatal.results[0]).toMatchObject({ vault_key: "KEY_1", ok: true, created: true });
+    expect(resFatal.results[1]).toMatchObject({ vault_key: "KEY_2", ok: false, error: "not_attempted" });
+    expect(resFatal.results[2]).toMatchObject({ vault_key: "KEY_3", ok: false, error: "not_attempted" });
+    expect(flushedOnFatal).toContain(nFatal);
+    // 锁必须已释放，后续批量请求正常执行
+    const afterFatal = await createSecretGrantsBatch(human(owner), {
+      vault_keys: ["KEY_2"], targets: [{ target_type: "node", target_id: nFatal }],
+    }) as any;
+    expect(afterFatal.ok).toBe(true);
+    expect(afterFatal.summary.created).toBe(1);
+
+    //    3d) 仅识别 UNIQUE 约束错误，不误把 NOT NULL / FOREIGN KEY / 宽泛 SQLITE_CONSTRAINT 当唯一索引竞态重试
+    expect(isSecretGrantUniqueConstraintError({ code: "23505" })).toBe(true);
+    expect(isSecretGrantUniqueConstraintError({ code: "SQLITE_CONSTRAINT_UNIQUE" })).toBe(true);
+    expect(isSecretGrantUniqueConstraintError({ code: "SQLITE_CONSTRAINT_NOTNULL", message: "NOT NULL constraint failed" })).toBe(false);
+    expect(isSecretGrantUniqueConstraintError({ code: "SQLITE_CONSTRAINT_FOREIGNKEY", message: "FOREIGN KEY constraint failed" })).toBe(false);
+    expect(isSecretGrantUniqueConstraintError({ code: "SQLITE_CONSTRAINT", message: "CHECK constraint failed" })).toBe(false);
 
     // 4) 超时截止：前 1 格成功，后续标记 not_attempted，且已提交格的 notify_aliases 仍在 finally 返回
     const nDead = makeNode(uid("n_dead"));
@@ -575,6 +710,66 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
     expect((await createSecretGrantsBatch(human(owner, net), { vault_keys: keys21, targets: targets10 }) as any).error)
       .toBe("batch_limit_exceeded");
     expect((await createSecretGrantsBatch(human(owner, net), { vault_keys: ["SHARED_KEY"], target_env_name: "ALIAS", targets: [{ target_type: "node", target_id: nA }] } as any) as any).error)
-      .toBe("invalid_batch_request");
+      .toBe("batch_alias_not_supported");
+
+    // 审查项 3：机器授权查询 + resolveNodeParentDaemon 两个查询（node_create_requests / node_daemon_bindings）的跨网络隔离
+    vaultUpsert(net, "KEY_X_DAEMON", "val_xdaemon_111");
+    vaultUpsert(net, "KEY_X_REQ", "val_xreq_222");
+    vaultUpsert(net, "KEY_X_BIND", "val_xbind_333");
+    vaultUpsert(net, "KEY_X_EVIL", "val_xevil_444");
+
+    const dNetA = makeNode(uid("d_xnet_a"), { networkId: net, isDaemon: true });
+    const nChildOfDA = makeNode(uid("n_xnet_child"), { networkId: net });
+    bindChild(dNetA, nChildOfDA, net, owner);
+
+    // 3a) 在 B 网插入一条同 target_id = dNetA 的机器授权，覆盖 KEY_X_DAEMON 槽位 -> A 网子节点绝不受 B 网同 id 机器授权影响
+    db.run(
+      `INSERT INTO secret_grants (grant_id, network_id, vault_key, target_type, target_id, target_env_name, status, granted_by, created_at, updated_at)
+       VALUES (?1, ?2, 'KEY_B_EVIL', 'daemon', ?3, 'KEY_X_DAEMON', 'active', ?4, ?5, ?5)`,
+      [uid("sgr_xnet_d"), netB, dNetA, ownerB, Date.now()],
+    );
+
+    // 3b) 在 A 网给 dNetA 预置 KEY_X_REQ 与 KEY_X_BIND 的异源授权；
+    //     然后在 B 网分别通过 node_create_requests 与 node_daemon_bindings 把两个 A 网独立节点挂到 dNetA 下
+    expect((createSecretGrants(human(owner, net), {
+      vault_key: "KEY_X_EVIL", target_env_name: "KEY_X_REQ", targets: [{ target_type: "daemon", target_id: dNetA }],
+    }) as any).ok).toBe(true);
+    expect((createSecretGrants(human(owner, net), {
+      vault_key: "KEY_X_EVIL", target_env_name: "KEY_X_BIND", targets: [{ target_type: "daemon", target_id: dNetA }],
+    }) as any).ok).toBe(true);
+
+    const reqSuffix = `xreq_${++seq}_${Date.now()}`;
+    const nUnboundByReq = makeNode(`node_${reqSuffix}`, { networkId: net });
+    const nUnboundByBind = makeNode(uid("node_xbind"), { networkId: net });
+
+    // B 网 node_create_requests（request_id = cr_<reqSuffix> 映射到 node_<reqSuffix>）
+    db.run(
+      `INSERT INTO node_create_requests (request_id, daemon_node_id, child_name, network_id, runtime, flags_json, env_keys, status, created_at, created_by_token)
+       VALUES (?1, ?2, ?3, ?4, 'codex', '{}', '[]', 'done', ?5, 'tok_test')`,
+      [`cr_${reqSuffix}`, dNetA, `child_${reqSuffix}`, netB, Date.now()],
+    );
+    // B 网 node_daemon_bindings（node_id = nUnboundByBind 指向 dNetA）
+    bindChild(dNetA, nUnboundByBind, netB, ownerB);
+
+    const resCrossDaemon = await createSecretGrantsBatch(human(owner, net), {
+      vault_keys: ["KEY_X_DAEMON"],
+      targets: [{ target_type: "node", target_id: nChildOfDA }],
+    }) as any;
+    expect(resCrossDaemon.ok).toBe(true);
+    expect(resCrossDaemon.results[0]).toMatchObject({ ok: true, created: true });
+
+    const resCrossReq = await createSecretGrantsBatch(human(owner, net), {
+      vault_keys: ["KEY_X_REQ"],
+      targets: [{ target_type: "node", target_id: nUnboundByReq }],
+    }) as any;
+    expect(resCrossReq.ok).toBe(true);
+    expect(resCrossReq.results[0]).toMatchObject({ ok: true, created: true });
+
+    const resCrossBind = await createSecretGrantsBatch(human(owner, net), {
+      vault_keys: ["KEY_X_BIND"],
+      targets: [{ target_type: "node", target_id: nUnboundByBind }],
+    }) as any;
+    expect(resCrossBind.ok).toBe(true);
+    expect(resCrossBind.results[0]).toMatchObject({ ok: true, created: true });
   });
 });

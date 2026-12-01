@@ -76,16 +76,24 @@ export type SecretGrantPolicyCheck = (ctx: {
 /**
  * Single-entry policy hook reserved for .317 owner_only enforcement.
  * Defaults to allow-all until admin confirms the .317 policy rules.
+ * Shared by BOTH single `createSecretGrants` and batch `createSecretGrantsBatch` via `applySingleSecretGrantCell`.
  */
 export const DEFAULT_SECRET_GRANT_POLICY_CHECK: SecretGrantPolicyCheck = () => ({ allow: true });
+
+let activeSecretGrantPolicyCheck: SecretGrantPolicyCheck = DEFAULT_SECRET_GRANT_POLICY_CHECK;
+
+/** Test-only helper to swap the single-entry .317 policy hook for both single and batch grant paths. */
+export function setSecretGrantPolicyCheckForTest(fn: SecretGrantPolicyCheck | null): void {
+  activeSecretGrantPolicyCheck = fn ?? DEFAULT_SECRET_GRANT_POLICY_CHECK;
+}
 
 const activeBatchNetworks = new Set<string>();
 
 export function isSecretGrantUniqueConstraintError(err: unknown): boolean {
   const code = String((err as any)?.code ?? (err as any)?.errno ?? "");
   const msg = String((err as any)?.message ?? err ?? "");
-  if (code === "23505" || code === "SQLITE_CONSTRAINT_UNIQUE" || code === "SQLITE_CONSTRAINT") return true;
-  return /UNIQUE constraint failed.*secret_grants|duplicate key value violates unique constraint/i.test(msg);
+  if (code === "23505" || code === "SQLITE_CONSTRAINT_UNIQUE") return true;
+  return /UNIQUE constraint failed|duplicate key value violates unique constraint/i.test(msg);
 }
 
 const denied = (error: string, extra?: Record<string, unknown>) => ({ ok: false as const, error, ...(extra ?? {}) });
@@ -355,10 +363,18 @@ function resolveDaemonNotifyAliasesForCleanup(networkId: string, daemonId: strin
 }
 
 function resolveNodeParentDaemon(networkId: string, nodeId: string): string | null {
-  const ownership = buildControllableMap(
-    db.all<{ request_id: string; daemon_node_id: string }>("SELECT request_id, daemon_node_id FROM node_create_requests WHERE network_id = ?1", networkId),
-    db.all<{ node_id: string; daemon_node_id: string }>("SELECT node_id, daemon_node_id FROM node_daemon_bindings WHERE network_id = ?1 AND status = 'active'", networkId),
+  const expectedReqId = nodeId.startsWith("node_") && nodeId.length > 5 ? `cr_${nodeId.slice(5)}` : null;
+  const createRows = expectedReqId
+    ? db.all<{ request_id: string; daemon_node_id: string }>(
+        "SELECT request_id, daemon_node_id FROM node_create_requests WHERE network_id = ?1 AND request_id = ?2",
+        networkId, expectedReqId,
+      )
+    : [];
+  const bindingRows = db.all<{ node_id: string; daemon_node_id: string }>(
+    "SELECT node_id, daemon_node_id FROM node_daemon_bindings WHERE network_id = ?1 AND node_id = ?2 AND status = 'active'",
+    networkId, nodeId,
   );
+  const ownership = buildControllableMap(createRows, bindingRows);
   return ownership.get(nodeId) ?? null;
 }
 
@@ -825,10 +841,12 @@ function collectNewGrantSideEffects(
 /**
  * Shared single-cell secret grant write used by both legacy `createSecretGrants` (`mode: "overwrite"`)
  * and batch `createSecretGrantsBatch` (`mode: "batch_preserve"`).
+ * Enforces the single-entry `.317` `policyCheck` at entry for BOTH modes.
  */
 function applySingleSecretGrantCell(params: {
   networkId: string;
   actorUserId: string;
+  actorRole: string;
   vaultKey: string;
   vaultVersion: number;
   targetEnvName: string;
@@ -837,6 +855,7 @@ function applySingleSecretGrantCell(params: {
   expiresAt: number | null;
   now: number;
   mode: "overwrite" | "batch_preserve";
+  policyCheck?: SecretGrantPolicyCheck;
   strictAudit?: boolean;
   onBeforeInsert?: () => void;
 }):
@@ -851,14 +870,16 @@ function applySingleSecretGrantCell(params: {
     }
   | {
       ok: false;
-      error: "target_env_conflict";
-      conflict_vault_key: string;
-      conflict_source: GrantTargetType;
+      error: string;
+      message?: string;
+      conflict_vault_key?: string;
+      conflict_source?: GrantTargetType;
       notifyAliases: string[];
     } {
   const {
     networkId,
     actorUserId,
+    actorRole,
     vaultKey,
     vaultVersion,
     targetEnvName,
@@ -867,11 +888,30 @@ function applySingleSecretGrantCell(params: {
     expiresAt,
     now,
     mode,
+    policyCheck,
     strictAudit = false,
     onBeforeInsert,
   } = params;
   const { target_type, target_id: targetId, nodeRow } = target;
   const notifyAliases = new Set<string>();
+
+  // Single-entry .317 policy gate: runs at the very top of applySingleSecretGrantCell for BOTH single and batch modes.
+  const policyDecision = (policyCheck ?? activeSecretGrantPolicyCheck)({
+    networkId,
+    actorUserId,
+    actorRole,
+    vaultKey,
+    targetType: target_type,
+    targetId,
+  });
+  if (!policyDecision.allow) {
+    return {
+      ok: false,
+      error: policyDecision.error,
+      ...(policyDecision.message ? { message: policyDecision.message } : {}),
+      notifyAliases: [],
+    };
+  }
 
   let activeExisting = db.get<{ grant_id: string; vault_key: string; delivery_mode: string | null; expires_at: number | null }>(
     `SELECT grant_id, vault_key, delivery_mode, expires_at FROM secret_grants
@@ -1087,10 +1127,13 @@ export function createSecretGrants(
     ttl_seconds?: number | null;
     delivery_mode?: SecretDeliveryMode | null;
   },
+  opts: { policyCheck?: SecretGrantPolicyCheck } = {},
 ) {
   const refusal = authorizeHuman(h);
   if (refusal) return refusal;
   const networkId = h.networkId!;
+  const actorRole = getUserNetworkRole(h.userId!, networkId) ?? "";
+  const effectivePolicy = opts.policyCheck ?? activeSecretGrantPolicyCheck;
   const vaultKey = typeof input?.vault_key === "string" ? input.vault_key.trim() : "";
   const targetEnvName = typeof input?.target_env_name === "string" && input.target_env_name.trim()
     ? input.target_env_name.trim()
@@ -1121,8 +1164,8 @@ export function createSecretGrants(
   const notifyAliases = new Set<string>();
   const legacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string }> = [];
 
-  // Pre-validate every target atomically before inserting any grants so invalid or unsupported
-  // targets (e.g. external Codex / shared OpenCode / claude-code-cli) fail cleanly without partial writes.
+  // Pre-validate every target AND run the shared .317 policy gate atomically before inserting any grants
+  // so invalid, unsupported, or policy-denied targets fail cleanly with zero partial writes.
   const validatedTargets: ValidatedGrantTarget[] = [];
   for (const t of input.targets) {
     if (!t || (t.target_type !== "node" && t.target_type !== "daemon") || typeof t.target_id !== "string" || !t.target_id.trim()) {
@@ -1131,6 +1174,20 @@ export function createSecretGrants(
     const targetId = t.target_id.trim();
     const v = validateGrantTargetInNetwork(networkId, t.target_type, targetId, targetEnvName);
     if (!v.ok) return v.refusal;
+    const policyDecision = effectivePolicy({
+      networkId,
+      actorUserId: h.userId!,
+      actorRole,
+      vaultKey,
+      targetType: t.target_type,
+      targetId,
+    });
+    if (!policyDecision.allow) {
+      return denied(policyDecision.error, {
+        target_id: targetId,
+        ...(policyDecision.message ? { message: policyDecision.message } : {}),
+      });
+    }
     validatedTargets.push(v.target);
   }
 
@@ -1138,6 +1195,7 @@ export function createSecretGrants(
     const cell = applySingleSecretGrantCell({
       networkId,
       actorUserId: h.userId!,
+      actorRole,
       vaultKey,
       vaultVersion: meta.version,
       targetEnvName,
@@ -1146,12 +1204,17 @@ export function createSecretGrants(
       expiresAt,
       now,
       mode: "overwrite",
+      policyCheck: effectivePolicy,
     });
-    if (cell.ok) {
-      createdIds.push(cell.grantId);
-      for (const alias of cell.notifyAliases) notifyAliases.add(alias);
-      if (cell.legacyTarget) legacyTargets.push(cell.legacyTarget);
+    if (!cell.ok) {
+      return denied(cell.error, {
+        target_id: target.target_id,
+        ...(cell.message ? { message: cell.message } : {}),
+      });
     }
+    createdIds.push(cell.grantId);
+    for (const alias of cell.notifyAliases) notifyAliases.add(alias);
+    if (cell.legacyTarget) legacyTargets.push(cell.legacyTarget);
   }
 
   const placeholders = createdIds.map((_, i) => `?${i + 2}`).join(",");
@@ -1227,7 +1290,7 @@ export async function createSecretGrantsBatch(
     return denied("invalid_batch_request");
   }
   if (input.target_env_name !== undefined && input.target_env_name !== null) {
-    return denied("invalid_batch_request", { message: "批量授权不支持自定义环境变量别名" });
+    return denied("batch_alias_not_supported", { message: "批量授权不支持自定义环境变量别名" });
   }
   if (!Array.isArray(input.vault_keys) || input.vault_keys.length === 0) {
     return denied("invalid_secret_input");
@@ -1287,14 +1350,13 @@ export async function createSecretGrantsBatch(
   }
   activeBatchNetworks.add(networkId);
 
-  const policyCheck = opts.policyCheck ?? DEFAULT_SECRET_GRANT_POLICY_CHECK;
+  const policyCheck = opts.policyCheck ?? activeSecretGrantPolicyCheck;
   const deadlineMs = opts.deadlineMs ?? DEFAULT_BATCH_DEADLINE_MS;
   const startedAt = Date.now();
   let lastYieldAt = startedAt;
   let sinceYield = 0;
 
   const notifyAliases = new Set<string>();
-  const legacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string; vault_key: string }> = [];
   const results: BatchSecretGrantCellResult[] = [];
   const summary = { total: 0, created: 0, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0 };
 
@@ -1306,6 +1368,20 @@ export async function createSecretGrantsBatch(
   }
   summary.total = allCells.length;
 
+  const markRemainingNotAttempted = () => {
+    for (let j = results.length; j < allCells.length; j++) {
+      const rem = allCells[j];
+      results.push({
+        vault_key: rem.vaultKey,
+        target_type: rem.targetType,
+        target_id: rem.targetId,
+        ok: false,
+        error: "not_attempted",
+      });
+      summary.not_attempted++;
+    }
+  };
+
   try {
     // Sweep elapsed active grants before starting cell loop and keep every cleanup SSE notice.
     const swept = sweepExpiredSecretGrants(networkId);
@@ -1316,17 +1392,7 @@ export async function createSecretGrantsBatch(
     for (let idx = 0; idx < allCells.length; idx++) {
       const cell = allCells[idx];
       if (Date.now() - startedAt >= deadlineMs) {
-        for (let j = idx; j < allCells.length; j++) {
-          const rem = allCells[j];
-          results.push({
-            vault_key: rem.vaultKey,
-            target_type: rem.targetType,
-            target_id: rem.targetId,
-            ok: false,
-            error: "not_attempted",
-          });
-          summary.not_attempted++;
-        }
+        markRemainingNotAttempted();
         break;
       }
 
@@ -1354,24 +1420,10 @@ export async function createSecretGrantsBatch(
             if (!validated.ok) {
               return validated.refusal;
             }
-            const decision = policyCheck({
-              networkId,
-              actorUserId: h.userId,
-              actorRole: role,
-              vaultKey: cell.vaultKey,
-              targetType: cell.targetType,
-              targetId: cell.targetId,
-            });
-            if (!decision.allow) {
-              return {
-                ok: false as const,
-                error: decision.error,
-                ...(decision.message ? { message: decision.message } : {}),
-              };
-            }
             return applySingleSecretGrantCell({
               networkId,
               actorUserId: h.userId,
+              actorRole: role,
               vaultKey: cell.vaultKey,
               vaultVersion: meta.version,
               targetEnvName: cell.vaultKey,
@@ -1380,6 +1432,7 @@ export async function createSecretGrantsBatch(
               expiresAt,
               now: cellNow,
               mode: "batch_preserve",
+              policyCheck,
               strictAudit: true,
               onBeforeInsert: opts.onBeforeInsertForTest
                 ? () => opts.onBeforeInsertForTest!({ ...cell, attempt })
@@ -1393,9 +1446,6 @@ export async function createSecretGrantsBatch(
 
           if (txOut.ok) {
             if (txOut.created) {
-              if (txOut.legacyTarget) {
-                legacyTargets.push({ ...txOut.legacyTarget, vault_key: cell.vaultKey });
-              }
               cellResult = {
                 vault_key: cell.vaultKey,
                 target_type: cell.targetType,
@@ -1419,7 +1469,7 @@ export async function createSecretGrantsBatch(
               summary.unchanged++;
             }
           } else {
-            const errCode = String((txOut as any).error ?? "grant_cell_failed");
+            const errCode = String((txOut as any).error ?? "grant_write_failed");
             if (errCode === "target_env_conflict") {
               cellResult = {
                 vault_key: cell.vaultKey,
@@ -1458,7 +1508,7 @@ export async function createSecretGrantsBatch(
             target_type: cell.targetType,
             target_id: cell.targetId,
             ok: false,
-            error: "grant_cell_write_failed",
+            error: "grant_write_failed",
           };
           summary.failed++;
           break;
@@ -1481,7 +1531,16 @@ export async function createSecretGrantsBatch(
       summary,
       results,
       notify_aliases: [...notifyAliases],
-      legacy_targets: legacyTargets,
+    };
+  } catch {
+    markRemainingNotAttempted();
+    return {
+      ok: false as const,
+      error: "secret_batch_failed",
+      network_id: networkId,
+      summary,
+      results,
+      notify_aliases: [...notifyAliases],
     };
   } finally {
     activeBatchNetworks.delete(networkId);

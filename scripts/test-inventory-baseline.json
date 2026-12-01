@@ -8899,7 +8899,7 @@
   "server/src/secret-echo-negative-control.test.ts::#2149 负控：注入的假秘密不得被回显::无效 token 打 MCP ⇒ 错误信封里没有 token 原值": 1,
   "server/src/secret-echo-negative-control.test.ts::#2149 负控：注入的假秘密不得被回显::未知路由 + 无效 token ⇒ 先 401（鉴权在路由匹配之前），回显里没有 token 原值": 1,
   "server/src/secret-echo-negative-control.test.ts::#2149 负控：注入的假秘密不得被回显::节点令牌打需要 user token 的端点 ⇒ 403 的回显里没有令牌原值": 1,
-  "server/src/secret-grants-batch-http.test.ts::#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）::200 格批量压测：/health p99 <= 300ms + 同网并发 409 batch_in_progress + 跨网并发 200": 1,
+  "server/src/secret-grants-batch-http.test.ts::#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）::400 节点（4 台机器 × 100 真实归属子节点）200 格压测：独立进程 /health（样本 ≥ 20，输出 p50/p99/max）+ 同网 409 + 跨网 200": 1,
   "server/src/secret-grants-batch-http.test.ts::#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）::权限边界、参数上限校验与完整矩阵（新增/同源保留/Daemon 继承与冲突/legacy/跨网隔离）": 1,
   "server/src/secret-grants-batch-http.test.ts::#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）::真库唯一索引竞态重试（PG 23505 独立第二连接 / SQLite SQLITE_CONSTRAINT_UNIQUE）与真实 503 schema 降级": 1,
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::上限校验、同网并发锁 409、跨网并发允许、以及跨网络强隔离（不改 B 网任何行）": 1,
@@ -18639,7 +18639,7 @@
   "server/src/secret-echo-negative-control.test.ts::#2149 负控：注入的假秘密不得被回显::无效 token 打 MCP ⇒ 错误信封里没有 token 原值",
   "server/src/secret-echo-negative-control.test.ts::#2149 负控：注入的假秘密不得被回显::未知路由 + 无效 token ⇒ 先 401（鉴权在路由匹配之前），回显里没有 token 原值",
   "server/src/secret-echo-negative-control.test.ts::#2149 负控：注入的假秘密不得被回显::节点令牌打需要 user token 的端点 ⇒ 403 的回显里没有令牌原值",
-  "server/src/secret-grants-batch-http.test.ts::#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）::200 格批量压测：/health p99 <= 300ms + 同网并发 409 batch_in_progress + 跨网并发 200",
+  "server/src/secret-grants-batch-http.test.ts::#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）::400 节点（4 台机器 × 100 真实归属子节点）200 格压测：独立进程 /health（样本 ≥ 20，输出 p50/p99/max）+ 同网 409 + 跨网 200",
   "server/src/secret-grants-batch-http.test.ts::#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）::权限边界、参数上限校验与完整矩阵（新增/同源保留/Daemon 继承与冲突/legacy/跨网隔离）",
   "server/src/secret-grants-batch-http.test.ts::#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）::真库唯一索引竞态重试（PG 23505 独立第二连接 / SQLite SQLITE_CONSTRAINT_UNIQUE）与真实 503 schema 降级",
   "server/src/secret-grants-batch.test.ts::#5924 PR B — 批量密钥授权（createSecretGrantsBatch）::上限校验、同网并发锁 409、跨网并发允许、以及跨网络强隔离（不改 B 网任何行）",
@@ -19480,7 +19480,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "94e8314cd39def7bc75113e39b15dc1e64b920d7",
+  "commit": "259f1c5ce6d1ef319f8d04f1b9b91683fa8fede1",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
