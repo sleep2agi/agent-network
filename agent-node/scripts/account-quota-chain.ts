@@ -5,7 +5,7 @@
 // 结束对 HOME 与全部日志搜盐 / email 原文，0 命中；扫描器自带自检。
 // 子进程只带白名单 env，不继承本机真节点/生产凭据。
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,16 +32,22 @@ function childEnv(home: string, extra: Record<string, string> = {}): NodeJS.Proc
 function scan(roots: string[], needle: string): { hits: number; errors: number } {
   let hits = 0;
   let errors = 0;
+  const walkFile = (p: string) => {
+    let text: string;
+    try { text = readFileSync(p, "utf8"); } catch { errors++; return; }
+    if (text.includes(needle)) hits++;
+  };
   const walk = (p: string) => {
+    let st;
+    try { st = statSync(p); } catch { errors++; return; }
+    if (st.isFile()) { walkFile(p); return; }
     let entries;
     try { entries = readdirSync(p, { withFileTypes: true }); } catch { errors++; return; }
     for (const e of entries) {
       const full = join(p, e.name);
       if (e.isDirectory()) { walk(full); continue; }
       if (!e.isFile()) continue;
-      let text: string;
-      try { text = readFileSync(full, "utf8"); } catch { errors++; continue; }
-      if (text.includes(needle)) hits++;
+      walkFile(full);
     }
   };
   for (const r of roots) if (existsSync(r)) walk(r);

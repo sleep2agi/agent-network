@@ -15,10 +15,12 @@ function fakeQuery(_args) {
     await wait(100);
     yield { type: "result", subtype: "success", result: "chain ok", usage: { input_tokens: 1, output_tokens: 1 }, total_cost_usd: 0.0001, num_turns: 1 };
   })();
-  gen.accountInfo = async () =>
-    process.env.AQ_CHAIN_ACCOUNT_INFO === "never"
-      ? new Promise(() => {}) // 永不返回：验证不阻塞本轮
-      : { email: "chain@example.com", organization: "ChainOrg" };
+  gen.accountInfo = async () => {
+    if (process.env.AQ_CHAIN_ACCOUNT_INFO === "never") return new Promise(() => {});
+    // 模拟真实 SDK：账号信息比第一条额度事件晚到，指纹应在窗口之后才出现。
+    await wait(1200);
+    return { email: "chain@example.com", organization: "ChainOrg" };
+  };
   return gen;
 }
 
