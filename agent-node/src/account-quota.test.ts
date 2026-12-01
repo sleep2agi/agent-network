@@ -196,13 +196,23 @@ describe("mergeWindowReadings（同一进程：以新事件为准）", () => {
     expect(mergeWindowReadings(old, fresh).used_percent).toBe(5);
     expect(mergeWindowReadings(old, fresh).resets_at).toBe(fresh.resets_at);
   });
-  test("新事件没带百分比 ⇒ 沿用旧的；status 用新的", () => {
-    const older = win({ used_percent: 90, resets_at: null, observed_at: iso(-30), status: "ok" });
-    const newer = win({ used_percent: null, resets_at: null, observed_at: iso(0), status: "exhausted" });
+  test("同窗口（resets ≤2 分钟、都不是 exhausted）：新事件没带百分比 ⇒ 沿用旧的；status 用新的", () => {
+    const older = win({ used_percent: 90, resets_at: iso(60), observed_at: iso(-30), status: "ok" });
+    const newer = win({ used_percent: null, resets_at: iso(61), observed_at: iso(0), status: "ok" });
     const merged = mergeWindowReadings(older, newer);
     expect(merged.used_percent).toBe(90);
-    expect(merged.status).toBe("exhausted");
+    expect(merged.status).toBe("ok");
     expect(merged.observed_at).toBe(iso(0));
+  });
+
+  test("不是同一窗口（缺 resets / 差 >2 分钟）⇒ 不沿用旧百分比", () => {
+    const older = win({ used_percent: 90, resets_at: null, observed_at: iso(-30), status: "ok" });
+    const newer = win({ used_percent: null, resets_at: null, observed_at: iso(0), status: "ok" });
+    expect(mergeWindowReadings(older, newer).used_percent).toBeNull();
+    const a = win({ used_percent: 90, resets_at: iso(60), observed_at: iso(-30) });
+    const b = win({ used_percent: null, resets_at: iso(600), observed_at: iso(0) });
+    expect(mergeWindowReadings(a, b).used_percent).toBeNull();
+    expect(mergeWindowReadings(a, b).resets_at).toBe(iso(600));
   });
 });
 

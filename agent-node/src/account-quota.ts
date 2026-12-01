@@ -237,21 +237,22 @@ export function buildAccountQuota(input: BuildAccountQuotaInput): AccountQuota |
  * 跨节点「取更重/取较高」是 Hub 侧的事，不在本函数里。
  */
 export function mergeWindowReadings(a: QuotaWindow, b: QuotaWindow): QuotaWindow {
+  // 只有「两边 resets_at 都有且相差 ≤2 分钟、且新旧都不是 exhausted」才算同一窗口，
+  // 才允许沿用旧百分比 / 旧重置时间；否则一律以新事件为准（没带就是 null）。
+  const aReset = a.resets_at ? Date.parse(a.resets_at) : NaN;
+  const bReset = b.resets_at ? Date.parse(b.resets_at) : NaN;
+  const sameWindow = Number.isFinite(aReset) && Number.isFinite(bReset)
+    && Math.abs(aReset - bReset) / 60000 <= 2
+    && a.status !== "exhausted" && b.status !== "exhausted";
   return {
     kind: b.kind,
-    used_percent: b.used_percent ?? a.used_percent,
-    resets_at: b.resets_at ?? a.resets_at,
+    used_percent: b.used_percent ?? (sameWindow ? a.used_percent : null),
+    resets_at: b.resets_at ?? (sameWindow ? a.resets_at : null),
     status: b.status,
     observed_at: laterObservedAt(a.observed_at, b.observed_at),
   };
 }
 
-function maxPercent(a: number | null, b: number | null): number | null {
-  if (a === null && b === null) return null;
-  if (a === null) return b;
-  if (b === null) return a;
-  return Math.max(a, b);
-}
 
 
 function laterObservedAt(a: string, b: string): string {
@@ -266,7 +267,7 @@ const CLAUDE_RATE_LIMIT_KIND: Record<string, QuotaWindowKind> = {
 
 /**
  * Claude SDK 的 `rate_limit_event`：
- * `{ rate_limit_info: { status, rateLimitType, utilization (0..1), resetsAt (ISO 或 epoch 秒) } }`。
+ * `{ rate_limit_info: { status, rateLimitType, utilization (0..1), resetsAt (number) } }`。
  * `status: rejected`（已触发限额）→ exhausted；其余 → ok；utilization 越界 → 整窗丢弃。
  */
 export function claudeRateLimitEventToWindows(event: unknown, now: Date = new Date()): QuotaWindow[] {

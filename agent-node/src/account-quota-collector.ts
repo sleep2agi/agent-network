@@ -1,7 +1,7 @@
 // #5910 PR1 —— 账号额度的**进程内采集状态**（Node 侧接线用，只做 Claude）。
 //
 // 行为以 PR #4037 正文的「四条说明」为准（负责人 2026-12-01 第 5 轮已把 5 处意见并入）：
-//   1. 盐按 (serverUrl, networkId) 分开存；合法值才写，换 Hub/网络才清；拿到盐后补报一次。
+//   1. 盐按 (serverUrl, networkId) 分开存；合法值才写，换 Hub/网络才清。
 //   2. 过期用**当前时间** vs resets_at；account 档无 resets_at 24 小时后过期；
 //      有过读数之后每次带快照都报完整对象（过期窗口剔除、空了 `windows: []`），
 //      只有「从没有过证据」且首次 null 已成功送达之后才省略。
@@ -51,8 +51,8 @@ let activeClaudeProvider: AccountProviderKind = "claude";
 let accountInfoSeen = false;
 /** 首次「明确 null」是否已经成功送达；失败就下次再报。 */
 let firstNullDelivered = false;
-let firstNullPending = false;
-let saltRefreshPending = false;
+let nullTokenSeq = 0;
+let pendingNullToken: number | null = null;
 
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -70,18 +70,10 @@ function identityKey(identity: QuotaHubIdentity): string {
 export function noteAccountQuotaReportResult(result: unknown, identity?: QuotaHubIdentity | null): void {
   if (!identity) return;
   const key = identityKey(identity);
-  const had = salts.has(key);
   const raw = result && typeof result === "object" ? (result as Record<string, unknown>).quota_salt : undefined;
   const value = acceptHubAccountSalt(raw);
   if (!value) return;
   salts.set(key, value);
-  // 说明 b —— 之前没盐、且已经有读数（那次指纹只能是 null）⇒ 拿到盐后补报一次。
-  if (!had && anyProviderHasReadings()) saltRefreshPending = true;
-}
-
-function anyProviderHasReadings(): boolean {
-  for (const s of states.values()) if (s.windows.length > 0) return true;
-  return false;
 }
 
 export function currentAccountQuotaHubSalt(identity?: QuotaHubIdentity | null): string | null {
@@ -90,12 +82,6 @@ export function currentAccountQuotaHubSalt(identity?: QuotaHubIdentity | null): 
   return null;
 }
 
-/** 取一次「需要补报」的信号（拿到盐之前已有读数）。 */
-export function consumeAccountQuotaSaltRefresh(): boolean {
-  if (!saltRefreshPending) return false;
-  saltRefreshPending = false;
-  return true;
-}
 
 /** 只做 Claude；其余 runtime（opencode / grok / codex / agy）不猜 provider。 */
 export function accountQuotaProviderForRuntime(runtime: string | null | undefined): AccountProviderKind | null {
@@ -218,7 +204,10 @@ export function ingestClaudeAccountInfo(info: unknown): boolean {
   const isApiKey = !!apiKeySource || (!!apiProvider && apiProvider !== "firstParty");
   const provider: AccountProviderKind = isApiKey ? "api_key" : (email || i.subscriptionType ? "claude" : "unknown");
   if (provider !== activeClaudeProvider) {
+    // provider 变了：旧 provider 的窗口与账号痕迹一起清掉（不跨 provider 复用指纹）。
     clearProvider(activeClaudeProvider);
+    const old = states.get(activeClaudeProvider);
+    if (old) { old.rawAccountId = null; old.accountEmail = null; }
     activeClaudeProvider = provider;
   }
   const state = stateFor(provider, "none");
@@ -269,7 +258,7 @@ function liveWindows(state: ProviderState, nowMs: number): QuotaWindow[] {
  */
 export function accountQuotaSnapshotField(
   provider: AccountProviderKind,
-  opts: { now?: Date } = {},
+  opts: { now?: Date; identity?: QuotaHubIdentity | null } = {},
 ): AccountQuota | undefined {
   const state = states.get(provider);
   if (!state || !state.everHadEvidence) return undefined;
@@ -279,7 +268,7 @@ export function accountQuotaSnapshotField(
     loginState: state.loginState,
     rawAccountId: state.rawAccountId,
     accountEmail: state.accountEmail,
-    networkSalt: currentAccountQuotaHubSalt(),
+    networkSalt: currentAccountQuotaHubSalt(opts.identity ?? null),
     windows: liveWindows(state, now.getTime()),
     source: state.source,
     now: state.updatedAt > 0 ? new Date(state.updatedAt) : now,
@@ -287,29 +276,29 @@ export function accountQuotaSnapshotField(
 }
 
 /**
- * 心跳里直接摊开用（说明 2/5）：
- *   · 有过证据 ⇒ 每次都给完整对象（过期窗口已剔除，空了 `windows: []`）；
- *   · 从没有过证据 ⇒ 只报一次 `account_quota: null`（不支持 runtime 也报），
- *     且以 `report_status` 返回 ok 为准；失败就下次再报。
+ * 心跳用（说明 2/5）：返回 `field` 直接摊进 `config_snapshot`；
+ * 如果是「首次明确 null」，另给一个 `nullToken`，只有**同一次请求**返回 ok 才能确认送达。
  */
-export function accountQuotaSnapshotSpread(
+export function accountQuotaSnapshotForHeartbeat(
   runtime: string | null | undefined,
-  opts: { now?: Date } = {},
-): { account_quota?: AccountQuota | null } {
+  opts: { now?: Date; identity?: QuotaHubIdentity | null } = {},
+): { field: { account_quota?: AccountQuota | null }; nullToken?: number } {
   const provider = accountQuotaProviderForRuntime(runtime);
-  const value = provider ? accountQuotaSnapshotField(provider, { now: opts.now }) : undefined;
-  if (value) return { account_quota: value };
+  const value = provider ? accountQuotaSnapshotField(provider, opts) : undefined;
+  if (value) return { field: { account_quota: value } };
   if (!firstNullDelivered) {
-    firstNullPending = true;
-    return { account_quota: null };
+    const token = ++nullTokenSeq;
+    pendingNullToken = token;
+    return { field: { account_quota: null }, nullToken: token };
   }
-  return {};
+  return { field: {} };
 }
 
-/** 首次 null 是否送达：只有 `report_status` 返回 ok 才算（失败下次再报）。 */
-export function confirmAccountQuotaSnapshotDelivered(ok: boolean): void {
-  if (!firstNullPending || !ok) return;
-  firstNullPending = false;
+/** 首次 null 的送达确认：绑定那一次请求的 token；失败或 token 不符都不算送达。 */
+export function confirmAccountQuotaSnapshotDelivered(token: number | null | undefined, ok: boolean): void {
+  if (token == null || !ok) return;
+  if (pendingNullToken !== token) return;
+  pendingNullToken = null;
   firstNullDelivered = true;
 }
 
@@ -320,8 +309,6 @@ export function resetAccountQuotaCollectorForTests(): void {
   activeClaudeProvider = "claude";
   accountInfoSeen = false;
   firstNullDelivered = false;
-  firstNullPending = false;
-  saltRefreshPending = false;
 }
 
 export { accountFingerprint as __accountFingerprintForTests };
