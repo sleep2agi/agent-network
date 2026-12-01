@@ -34,7 +34,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 50 || 25 }}
     permissions:
       contents: read
     steps:
@@ -142,7 +142,7 @@ jobs:
           fi
       - name: Real native Fork turns with loopback model only
         shell: bash
-        timeout-minutes: 12
+        timeout-minutes: ${{ matrix.os == 'windows-latest' && 35 || 12 }}
         env:
           RFC044_FORK_REPORT: ${{ runner.temp }}/anet-fork-turns.log
         run: |

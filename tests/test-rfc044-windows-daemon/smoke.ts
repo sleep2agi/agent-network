@@ -224,6 +224,7 @@ try {
       } catch { result.ms = Math.round(performance.now() - start); }
       forkLog(`windows_acl: stage=${stage}; sample=${sample}; ms=${result.ms}; code=${result.code}; bytes=${result.bytes}; runtime=${result.runtime}`);
       assert.equal(result.runtime, "NODE", "Windows ACL Node execution unconfirmed");
+      return result;
     }
     if (process.platform === "win32") {
       const options = { entrypoints: [join(import.meta.dir, "windows-acl-evidence.ts")], target: "node" as const, format: "cjs" as const };
@@ -234,10 +235,13 @@ try {
       const command = launchDaemon([aclScript, aclConfig]);
       const fullProbeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
         !/(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|CREDENTIAL|AUTH|COOKIE)/i.test(key)));
-      for (let sample = 1; sample <= 3; sample++) {
-        await aclEvidence("before_minimal", sample, command, env);
-        await aclEvidence("before_full", sample, command, fullProbeEnv);
+      const minimal = [];
+      for (let sample = 1; sample <= 20; sample++) {
+        minimal.push(await aclEvidence("before_minimal", sample, command, env));
+        if (sample <= 3) await aclEvidence("before_full", sample, command, fullProbeEnv);
       }
+      const max = Math.max(...minimal.map(result => result.ms));
+      forkLog(`windows_acl_minimal_summary: samples=${minimal.length}; first_ms=${minimal[0]!.ms}; max_ms=${max}; over_15000=${max > 15000 ? "YES" : "NO"}`);
     }
     if (process.platform === "win32") windowsSpelling = await prepareWindowsSpelling(work, env.SystemRoot!, forkLog);
     launchDaemon = await isolateForkClient({ root, node, binaries: process.platform === "win32" ? executables(root) : [], env,

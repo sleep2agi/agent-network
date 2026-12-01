@@ -12,7 +12,8 @@ const seen = new Map<string, { marker: boolean; at: number }[]>();
 type BusyStream = { openedAt: number; release: () => void };
 type BusyTurn = {
   pending: Set<BusyStream>; first?: BusyStream; opened: number; released: number;
-  closed: number; timedOut: number; requests: number; releaseAt?: number; lastByteAt?: number;
+  closed: number; timedOut: number; requests: number; aux: number; releaseAt?: number; lastByteAt?: number;
+  legacy?: { slot?: BusyStream };
 };
 const turns = new Map<string, { marker: string; busy?: BusyTurn }>();
 let codexHits = 0;
@@ -51,7 +52,14 @@ export async function forkModel(req: Request): Promise<Response> {
     ? lastUser.filter(block => block?.type === "text" && typeof block.text === "string").map(block => block.text as string) : [];
   const busy = path === "/v1/messages" && turn ? turns.get(turn)?.busy : undefined;
   if (busy) busy.requests++;
-  const hold = busy && userText.some(part => part.split(/\r?\n/).some(line => line.trim() === `${turn}. Reply normally, no tools.`)) ? busy : undefined;
+  const mainRequest = userText.some(part => part.split(/\r?\n/).some(line => line.trim() === `${turn}. Reply normally, no tools.`));
+  if (path === "/v1/messages" && body.stream) {
+    // A child turn can be the newest marker while also carrying the busy marker in history.
+    for (const [id, item] of turns) {
+      if (item.busy && text.includes(id) && !(id === turn && mainRequest)) item.busy.aux++;
+    }
+  }
+  const hold = busy && (mainRequest || busy.legacy) ? busy : undefined;
   const reply = `FIXTURE_REPLY_${turn ?? "aux"}`;
   const id = `fixture_${randomUUID()}`;
   const message = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null,
@@ -86,6 +94,7 @@ export async function forkModel(req: Request): Promise<Response> {
           const deadline = setTimeout(() => { hold.timedOut++; finish(false); }, 90000);
           hold.first ??= stream;
           hold.pending.add(stream);
+          if (hold.legacy) hold.legacy.slot = stream;
           cancelHold = () => finish(false);
           req.signal.addEventListener("abort", disconnected, { once: true });
           if (req.signal.aborted) disconnected();
@@ -251,9 +260,10 @@ export async function forkTurns(input: {
       "unexpected fixture Codex provider already set");
     writeFileSync(file, `${selection}${prior}\n${provider}`, { mode: 0o600 });
   }
-  const send = async (alias: string, marker: string, source: boolean, busy = false) => {
+  const send = async (alias: string, marker: string, source: boolean, busy = false, oldSlot = false) => {
     const turn = `TURN_${randomUUID()}`;
-    turns.set(turn, { marker, busy: busy ? { pending: new Set(), opened: 0, released: 0, closed: 0, timedOut: 0, requests: 0 } : undefined });
+    turns.set(turn, { marker, busy: busy ? { pending: new Set(), opened: 0, released: 0, closed: 0, timedOut: 0, requests: 0, aux: 0,
+      legacy: oldSlot ? {} : undefined } : undefined });
     const result = await mcp("send_task", { alias, task: `${turn}. Reply normally, no tools.${source ? ` Remember ${marker}.` : ""}` });
     assert(result.ok && (result.task_id ?? result.message_id), "Hub dispatch rejected");
     return { turn, task: result.task_id ?? result.message_id };
@@ -378,7 +388,8 @@ export async function forkTurns(input: {
       if (!pid || pid <= 1 || readPid() !== pid) return false;
       try { process.kill(pid, 0); return true; } catch { return false; }
     };
-    const busyTask = busy ? await send(alias, marker, false, true) : undefined;
+    const oldSlot = label === "busy-old-slot";
+    const busyTask = busy ? await send(alias, marker, false, true, oldSlot) : undefined;
     const streams = busyTask ? turns.get(busyTask.turn)!.busy! : undefined;
     const mainPending = () => Boolean(streams?.first && streams.pending.has(streams.first));
     let releaseSize: number | undefined;
@@ -430,8 +441,34 @@ export async function forkTurns(input: {
       if (busyTask) {
         assert(mainPending() && sourceAlive(), "main busy stream expired before child reply");
         releaseSize = statSync(file).size;
-        releaseBusy();
-        await reply(busyTask);
+        if (streams!.legacy) {
+          const state = streams!;
+          const legacy = state.legacy!;
+          // Inject one auxiliary request into the same fake model handler. The
+          // old fixture matched the entire body and retained only the last slot.
+          assert.equal(state.opened, 1, "old-slot control requires one natural source stream before injection");
+          const aux = await forkModel(new Request("http://127.0.0.1/v1/messages", {
+            method: "POST", headers: { "x-api-key": forkKey },
+            body: JSON.stringify({ model: "fixture", stream: true, messages: [{ role: "user", content: `Summarize ${busyTask.turn}` }] }),
+          }));
+          assert.equal(state.opened, 2);
+          assert(legacy.slot && legacy.slot !== state.first && mainPending());
+          state.releaseAt = performance.now();
+          legacy.slot.release();
+          assert((await aux.text()).includes("event: message_stop"), "old-slot auxiliary did not finish");
+          // Observe the real Hub source task, without retrying it. An early
+          // terminal state is NOT a successful reproduction.
+          const active = new Set(["created", "delivered", "acked", "running"]);
+          while (performance.now() - state.releaseAt < 45000) {
+            assert(mainPending() && active.has((await status(busyTask.task)).status), "old-slot source ended before 45 seconds");
+            await Bun.sleep(250);
+          }
+          assert(mainPending() && sourceAlive() && active.has((await status(busyTask.task)).status), "old-slot source did not remain blocked");
+          log("busy-old-slot: REPRODUCED_SOURCE_PENDING_45S");
+        } else {
+          releaseBusy();
+          await reply(busyTask);
+        }
       }
       return child;
     };
@@ -445,7 +482,11 @@ export async function forkTurns(input: {
       let grew = false;
       try { grew = releaseSize !== undefined && statSync(file).size > releaseSize; } catch { /* file missing */ }
       const ms = streams.releaseAt === undefined || streams.lastByteAt === undefined ? "NONE" : Math.round(streams.lastByteAt - streams.releaseAt);
-      log(`${label}: busy_streams_opened=${streams.opened}; busy_streams_released=${streams.released}; busy_streams_closed_by_client=${streams.closed}; busy_streams_timed_out=${streams.timedOut}; busy_turn_requests=${streams.requests}; release_to_last_byte_enqueued_ms=${ms}; task_status=${allow(task, ["created", "delivered", "acked", "running", "replied", "failed", "cancelled", "expired"])}; source_session_status=${allow(session, ["idle", "working", "blocked", "error", "waiting_input", "offline"])}; source_alive=${sourceAlive() ? "YES" : "NO"}; transcript_grew_after_release=${grew ? "YES" : "NO"}`);
+      log(`${label}: busy_streams_opened=${streams.opened}; busy_streams_released=${streams.released}; busy_streams_closed_by_client=${streams.closed}; busy_streams_timed_out=${streams.timedOut}; busy_turn_requests=${streams.requests}; aux_turn_requests=${streams.aux}; release_to_last_byte_enqueued_ms=${ms}; task_status=${allow(task, ["created", "delivered", "acked", "running", "replied", "failed", "cancelled", "expired"])}; source_session_status=${allow(session, ["idle", "working", "blocked", "error", "waiting_input", "offline"])}; source_alive=${sourceAlive() ? "YES" : "NO"}; transcript_grew_after_release=${grew ? "YES" : "NO"}`);
+      if (oldSlot) {
+        log(`busy-old-slot: primary_pending_at_observation_end=${mainPending() ? "YES" : "NO"}`);
+        releaseBusy(); // Cleanup only after the original blocked-state evidence is recorded.
+      }
     });
     if (process.platform === "win32" && label === "claude-negative") {
       const refused = await mcp("clone_node", { source_node_id: source.node_id, daemon_node_id: daemonId,
@@ -494,11 +535,16 @@ export async function forkTurns(input: {
   await cell("claude-underscore", "share_source", true, false, false, false, "underscore");
   await cell("claude-long", "share_source", true, false, false, false, "long");
   await cell("claude-spelling", "share_source", true, false, true);
-  const busyLabels = Array.from({ length: 5 }, (_, i) => `claude-busy-${i + 1}`);
+  const busyLabels = Array.from({ length: windows ? 20 : 5 }, (_, i) => `claude-busy-${i + 1}`);
   for (const label of busyLabels) await cell(label, "new_empty", true, false, false, true);
-  assert(busyLabels.every(label => passed.has(label)), "native Claude busy Fork requires 5/5 PASS");
-  log("claude-busy: PASS 5/5");
+  assert(busyLabels.every(label => passed.has(label)), "native Claude busy Fork requires every sample to pass");
+  log(`claude-busy: PASS ${busyLabels.length}/${busyLabels.length}`);
   if (windows) {
+    try { await cell("busy-old-slot", "new_empty", true, false, false, true); }
+    catch (error) {
+      log("busy-old-slot: CONTROL_FAILED");
+      throw error;
+    }
     const required = ["claude-windows-explicit-secrets", "claude-negative", "claude-new", "claude-share", "claude-underscore",
       "claude-spelling", ...busyLabels, "codex-windows-create-refusal"];
     if (!windowsLongMaxPath) required.push("claude-long");
