@@ -17,7 +17,7 @@ import { requestScopedSecrets, getScopedSecrets, pullScopedSecrets, ackScopedSec
 import { ackSecretGrantsForNode, collectActiveGrantAliasesForVaultKey, recordSecretAudit, syncSecretGrantsForNode } from './secret-grants.js';
 import { adoptedCloneSourceRow, requestAdopt, getAdopt, ackAdopt, unadopt, resolveManagedDaemon, activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { runtimeReadinessSchema } from "./runtime-readiness.js";
-import { canWriteAndIssueSalt, decideAccountQuotaWrite, newQuotaSalt, sanitizeAccountQuota, takeAccountQuota, type TakenQuota } from "./account-quota-store.js";
+import { canWriteAndIssueSalt, decideAccountQuotaWrite, ensureNetworkQuotaSaltWith, sanitizeAccountQuota, takeAccountQuota, type TakenQuota } from "./account-quota-store.js";
 import { adoptionCandidatesReportSchema } from "./adoption-candidates.js";
 import { forkRecoveryRequestSchema, forkRecoveryResultSchema, publicForkResult } from "./codex-fork-contract.js";
 import { lockNodeAlias } from "./node-token-ownership.js";
@@ -8339,20 +8339,7 @@ export function trustedConfigSnapshotWithQuota(
  * 两边读到的都是同一个值（后写的不覆盖）。
  */
 export function ensureNetworkQuotaSalt(networkId: string | null | undefined): string | null {
-  if (!networkId) return null;
-  try {
-    // 先 SELECT：盐通常已存在，避免每条带快照的心跳都去抢 networks 的写锁（SQLite 下匹配 0 行的
-    // UPDATE 也会拿写锁，被占时直接 database is locked）。只有确实为 NULL 才 UPDATE。
-    const existing = db.get<{ quota_salt: string | null }>(
-      "SELECT quota_salt FROM networks WHERE network_id = ?1", networkId,
-    );
-    if (existing?.quota_salt) return existing.quota_salt;
-    db.run("UPDATE networks SET quota_salt = ?1 WHERE network_id = ?2 AND quota_salt IS NULL", [newQuotaSalt(), networkId]);
-    const row = db.get<{ quota_salt: string | null }>("SELECT quota_salt FROM networks WHERE network_id = ?1", networkId);
-    return row?.quota_salt ?? null;
-  } catch {
-    return null;
-  }
+  return ensureNetworkQuotaSaltWith(db, networkId);
 }
 
 export function upsertNodeWithSec1Guard(input: UpsertNodeWithSec1GuardInput): UpsertNodeOutcome {

@@ -199,6 +199,32 @@ export function newQuotaSalt(): string {
   return randomBytes(32).toString("hex");
 }
 
+/** 唯一一句「并发首次生成盐」的 SQL：`WHERE … IS NULL` 让后写的 UPDATE 变成 0 行。 */
+export const ISSUE_SALT_SQL = "UPDATE networks SET quota_salt = ?1 WHERE network_id = ?2 AND quota_salt IS NULL";
+
+/**
+ * 懒生成每网络盐（**吃 db 的版本**，便于在 PostgreSQL 上用多个独立连接并发验证同一句 SQL）。
+ * 先 SELECT 再 UPDATE：盐通常已存在，避免每个心跳都抢 networks 的写锁（SQLite 下匹配 0 行的
+ * UPDATE 也会拿写锁，被占时直接 database is locked）。只有确实为 NULL 才写。
+ */
+export function ensureNetworkQuotaSaltWith(
+  db: { get<T = unknown>(sql: string, ...params: any[]): T | undefined; run(sql: string, ...params: any[]): unknown },
+  networkId: string | null | undefined,
+): string | null {
+  if (!networkId) return null;
+  try {
+    const existing = db.get<{ quota_salt: string | null }>(
+      "SELECT quota_salt FROM networks WHERE network_id = ?1", networkId,
+    );
+    if (existing?.quota_salt) return existing.quota_salt;
+    db.run(ISSUE_SALT_SQL, [newQuotaSalt(), networkId]);
+    const row = db.get<{ quota_salt: string | null }>("SELECT quota_salt FROM networks WHERE network_id = ?1", networkId);
+    return row?.quota_salt ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** 写入 + 发盐的联合判据（抽成纯函数，便于直接喂四种调用方断言）。 */
 export function canWriteAndIssueSalt(input: {
   isNodeToken: boolean;
