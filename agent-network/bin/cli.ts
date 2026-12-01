@@ -107,7 +107,7 @@ import { PassThrough } from "stream";
 import { checkbox, confirm, select } from "@inquirer/prompts";
 import { ensureGitignoreRule, ensureGitignoreRules } from "../src/gitignore-writeback";
 import { superviseChild } from "../src/supervise-child";
-import { encodeCwd } from "../src/project-key";
+import { claudeProjectKeys, encodeCwd } from "../src/project-key";
 import { buildOpencodeSmokeEnv } from "../src/opencode-smoke-env";
 import {
   OPENCODE_AGENT_NODE_SPEC,
@@ -2591,11 +2591,11 @@ const DEFAULT_SKILL_CATALOG_URL = "https://www.anet.sh/skillhub/catalog.json";
 
 function sessionFileExists(uuid: string, cwd: string = process.cwd()): boolean {
   if (!uuid) return false;
-  return existsSync(join(homedir(), ".claude", "projects", encodeCwd(cwd), `${uuid}.jsonl`));
+  return claudeProjectDirs(cwd).some((dir) => existsSync(join(dir, `${uuid}.jsonl`)));
 }
 
-function claudeProjectDir(cwd: string = process.cwd()): string {
-  return join(homedir(), ".claude", "projects", encodeCwd(cwd));
+function claudeProjectDirs(cwd: string = process.cwd()): string[] {
+  return claudeProjectKeys(cwd).map((key) => join(homedir(), ".claude", "projects", key));
 }
 
 interface ClaudeSessionInfo { id: string; mtimeMs: number; sizeBytes: number; summary: string; }
@@ -2669,22 +2669,20 @@ function copresenceCreateOptTruthy(v: string | boolean | undefined): boolean {
 // belong to this directory. Newest first. Shared by `anet session ls` and the
 // `anet node create` resume picker (#115).
 function listClaudeSessions(cwd: string = process.cwd()): ClaudeSessionInfo[] {
-  const dir = claudeProjectDir(cwd);
-  if (!existsSync(dir)) return [];
-  const out: ClaudeSessionInfo[] = [];
-  for (const f of readdirSync(dir)) {
-    if (!f.endsWith(".jsonl")) continue;
-    const full = join(dir, f);
-    let st;
-    try { st = statSync(full); } catch { continue; }
-    out.push({
-      id: f.replace(/\.jsonl$/, ""),
-      mtimeMs: st.mtimeMs,
-      sizeBytes: st.size,
-      summary: parseSessionSummary(full),
-    });
+  const out = new Map<string, ClaudeSessionInfo>();
+  for (const dir of claudeProjectDirs(cwd)) {
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".jsonl")) continue;
+      const id = f.replace(/\.jsonl$/, "");
+      if (out.has(id)) continue; // Claude's own key comes first.
+      const full = join(dir, f);
+      let st;
+      try { st = statSync(full); } catch { continue; }
+      out.set(id, { id, mtimeMs: st.mtimeMs, sizeBytes: st.size, summary: parseSessionSummary(full) });
+    }
   }
-  return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return [...out.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
 // #115 — `anet node create` resume picker. Returns a session id to bind, or
