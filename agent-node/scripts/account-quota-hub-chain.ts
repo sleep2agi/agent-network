@@ -119,7 +119,8 @@ async function main() {
     check("网络 A 注册 ok", regA.status === 200 && !!tokenA && !!netA, `status=${regA.status}`);
 
     const aliasA = `hub-chain-a-${Date.now()}`;
-    const mintA = await api(hubBase, tokenA, "POST", "/api/auth/node-token", { network_id: netA, node_name: aliasA });
+    const nodeIdA = `n_hub_a_${Date.now()}`;
+    const mintA = await api(hubBase, tokenA, "POST", "/api/auth/node-token", { network_id: netA, node_name: aliasA, node_id: nodeIdA });
     const ntA = mintA.body?.token as string;
     check("网络 A 节点令牌 ok", mintA.status === 200 && !!ntA, `status=${mintA.status}`);
 
@@ -149,6 +150,10 @@ async function main() {
         return (r.body?.nodes ?? []).some((n: any) => n.alias === aliasA);
       }, 45_000);
       check("节点 A 报到并出现在 /api/nodes", seen);
+      if (!seen) {
+        console.log("---- A log (live) ----");
+        console.log(nodeA.log().split("\n").filter(Boolean).slice(-20).join("\n"));
+      }
 
       await api(hubBase, tokenA, "POST", "/api/task", { alias: aliasA, task: "say hi", priority: "normal", network_id: netA });
       const quotaOk = await waitFor(async () => {
@@ -157,6 +162,10 @@ async function main() {
         return !!row?.account_quota?.windows?.length;
       }, 60_000);
       check("Hub 落库 account_quota 有窗口", quotaOk);
+      if (!quotaOk) {
+        console.log("---- A log (quota missing) ----");
+        console.log(nodeA.log().split("\n").filter(Boolean).slice(-20).join("\n"));
+      }
 
       const rA = await api(hubBase, tokenA, "GET", `/api/nodes?network_id=${netA}`);
       const rowA = (rA.body?.nodes ?? []).find((n: any) => n.alias === aliasA);
