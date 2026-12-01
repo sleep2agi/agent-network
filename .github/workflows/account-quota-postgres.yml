@@ -1,0 +1,75 @@
+name: account quota postgres
+
+# #5910 PR1 —— 账号额度列的**独立** PostgreSQL 验收 job。
+#
+# 为什么不放 qa.yml 的 hub-orphan-gates 矩阵：那个 job 要 `changes.full == 'true'`
+# （PR 上只有打 full-qa 标签才会开），而这套断言必须在每次碰到下面这些文件时都跑。
+#
+# 覆盖（负责人 2026-12-01 指定 a–f）：
+#   a 空库启动 / b main 老库加列且整行老列不变 / c 重复启动无建表错误 /
+#   d 真 HTTP report_status 四种写入 + 盐一致 / e 5 个新网络 × 20 个独立 PgAdapter
+#   并发首次生成盐（起跑栅栏 + pg_stat_activity=20，变异必须红）/ f 老代码回滚 + 再起新代码仍可写。
+on:
+  pull_request:
+    paths:
+      - "server/src/db.ts"
+      - "server/src/db-adapter.ts"
+      - "server/src/pg-worker.ts"
+      - "server/src/account-quota-store.ts"
+      - "server/src/account-quota-store.test.ts"
+      - "server/src/account-quota-http.test.ts"
+      - "server/src/tools.ts"
+      - "server/src/server.ts"
+      - "tests/test5910-account-quota-pg/**"
+      - ".github/workflows/account-quota-postgres.yml"
+  push:
+    branches: [main]
+    paths:
+      - "server/src/db.ts"
+      - "server/src/db-adapter.ts"
+      - "server/src/pg-worker.ts"
+      - "server/src/account-quota-store.ts"
+      - "server/src/tools.ts"
+      - "server/src/server.ts"
+      - "tests/test5910-account-quota-pg/**"
+      - ".github/workflows/account-quota-postgres.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  account-quota-postgres:
+    name: account quota postgres (Docker, isolated PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the isolated PostgreSQL suite image
+        run: |
+          set -euo pipefail
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --cache-from type=gha,scope=test5910-account-quota-pg \
+            --cache-to type=gha,mode=min,scope=test5910-account-quota-pg \
+            -t anet-test5910-account-quota-pg \
+            -f tests/test5910-account-quota-pg/Dockerfile .
+
+      # 镜像里自带临时 PostgreSQL（127.0.0.1、临时 HOME），不连任何外部服务。
+      # 日志里不打印盐：只有 distinct 数与长度。
+      - name: Run a–f + the salt mutation
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          docker run --rm -e ARTIFACT_DIR=/artifacts \
+            -v "$PWD/artifacts:/artifacts" \
+            anet-test5910-account-quota-pg 2>&1 | tee artifacts/test5910.log
+
+      - name: Upload the suite log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test5910-account-quota-pg-log
+          path: artifacts/
+          if-no-files-found: warn

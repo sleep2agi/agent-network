@@ -1,62 +1,44 @@
-// #5910 —— 一条独立连接上的盐生成探针（供并发首次生成用例使用）。
-// 用 psql 做适配器：每个进程持有自己的连接，不导入 db.ts（避免每个进程跑一遍建表 DDL），
-// 只调用 product 代码里的 ensureNetworkQuotaSaltWith 那一句 SQL。
-import { spawnSync } from "node:child_process";
+// #5910 —— 一个独立进程里开**一个真 PgAdapter**（worker_thread + 保留连接），
+// 调 product 代码的 ensureNetworkQuotaSaltWith；起跑栅栏保证 20 个进程都连上并读到 NULL 再放行。
+//
+// 不导入 db.ts（那会跑建表 DDL）；只导入 db-adapter.ts 与 account-quota-store.ts。
+// 输出里**没有盐本身**：只打印 sha256 与长度，父进程比对。
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
 
-const { TEST5910_PSQL: PSQL, TEST5910_PG_PORT: PORT, TEST5910_PG_USER: USER, TEST5910_NEW_DIR: NEW_DIR, AQ_DB: DB, AQ_NET: NET, AQ_ITER: ITER } = process.env as Record<string, string>;
+const { TEST5910_NEW_DIR: NEW_DIR, AQ_NET: NET, AQ_BARRIER: BARRIER, AQ_INDEX: INDEX } = process.env as Record<string, string>;
 
-const lit = (v: unknown): string => (v === null || v === undefined ? "NULL" : `'${String(v).replace(/'/g, "''")}'`);
+const [{ createAdapter }, mod] = await Promise.all([
+  import(`${NEW_DIR}/src/db-adapter.ts`),
+  import(`${NEW_DIR}/src/account-quota-store.ts`),
+]);
 
-function runSql(q: string): string {
-  const r = spawnSync(PSQL, ["-h", "127.0.0.1", "-p", PORT, "-U", USER, "-d", DB, "-tAc", q], {
-    env: { ...process.env, PGPASSWORD: process.env.PGPASSWORD! },
-    encoding: "utf8",
-  });
-  if (r.status !== 0) throw new Error(`psql: ${r.stderr}`);
-  return r.stdout.trim();
-}
+const db = createAdapter();
+const readyFile = join(BARRIER, `ready-${INDEX}`);
+const goFile = join(BARRIER, "go");
+const pause = new Int32Array(new SharedArrayBuffer(4));
 
-/** 把 `?N` 换成 SQL 字面量（本用例的参数只有网络 id 和 64 位 hex，全部由本文件生成）。 */
-function bind(q: string, params: any[]): string {
-  return q.replace(/\?(\d+)/g, (_, n) => {
-    const v = params[Number(n) - 1];
-    if (v === undefined) throw new Error(`missing param ?${n}`);
-    return lit(v);
-  });
-}
-
-// 与 db 适配器一致：既接受 `run(sql, a, b)` 也接受 `run(sql, [a, b])`。
-const flatten = (params: any[]): any[] => (params.length === 1 && Array.isArray(params[0]) ? params[0] : params);
-
+let firstGet = true;
 const adapter = {
   get<T>(q: string, ...params: any[]): T | undefined {
-    params = flatten(params);
-    const out = runSql(`SELECT row_to_json(t)::text FROM (${bind(q, params)}) t`);
-    return out ? (JSON.parse(out) as T) : undefined;
+    const v = db.get<T>(q, ...params);
+    if (firstGet) {
+      firstGet = false;
+      // 先把「已经连上并读到 NULL」报告给父进程，然后原地等放行信号。
+      writeFileSync(readyFile, "1");
+      const deadline = Date.now() + 120_000;
+      while (!existsSync(goFile) && Date.now() < deadline) Atomics.wait(pause, 0, 0, 10);
+    }
+    return v;
   },
   run(q: string, ...params: any[]): unknown {
-    runSql(bind(q, flatten(params)));
-    return undefined;
+    return db.run(q, ...params);
   },
 };
 
-const mod = await import(`${NEW_DIR}/src/account-quota-store.ts`);
-if (process.env.AQ_DEBUG) {
-  try {
-    console.log("debug get:", JSON.stringify(adapter.get("SELECT quota_salt FROM networks WHERE network_id = ?1", NET)));
-    adapter.run("UPDATE networks SET quota_salt = 'deadbeef' WHERE network_id = ?1 AND quota_salt IS NULL", NET);
-    console.log("debug after update:", JSON.stringify(adapter.get("SELECT quota_salt FROM networks WHERE network_id = ?1", NET)));
-  } catch (e: any) {
-    console.log("debug error:", e?.message);
-  }
-}
-const values: Array<string | null> = [];
-for (let i = 0; i < Number(ITER || 1); i++) {
-  try {
-    values.push(mod.ensureNetworkQuotaSaltWith(adapter, NET));
-  } catch (e: any) {
-    console.error("prober direct error:", e?.message);
-    process.exit(2);
-  }
-}
-console.log(JSON.stringify({ values }));
+const salt = mod.ensureNetworkQuotaSaltWith(adapter, NET);
+console.log(JSON.stringify({
+  sha: salt ? createHash("sha256").update(salt).digest("hex") : "",
+  len: salt ? salt.length : 0,
+}));
