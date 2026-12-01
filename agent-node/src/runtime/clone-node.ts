@@ -367,18 +367,18 @@ function registeredClonePath(path: string): string {
 
 /** Workdir of a source child: daemon-created entries are plain strings in the
  * registry; adopted ones are objects (`adopted: true`, `workdir`). */
-const WINDOWS_VOLUME_PROBE_CODE = /^(?:SPAWN_(?:ENOENT|EACCES|EPERM|ETIMEDOUT|ENOBUFS|OTHER)|EXIT_[0-9]{1,10}|NO_EXIT_STATUS|PARSE|NO_FORMAT|UNKNOWN)$/;
+const WINDOWS_VOLUME_PROBE_CODE = /^(?:ENOENT|EACCES|EPERM|ETIMEDOUT|ENOBUFS|OTHER|EXIT_[0-9]{1,10}|PARSE_(?:EMPTY|JSON|SID|FIELDS|ACE)|DRIVE_EMPTY)$/;
 class WindowsVolumeProbeError extends Error {
   constructor(readonly diagnostic: string) { super("source_volume_probe_failed"); }
 }
 export function assertWindowsCloneSourceVolume(probe: ReturnType<typeof readWindowsAcl>): void {
   if ("error" in probe) {
     const code = probe.diagnostic ?? "";
-    throw new WindowsVolumeProbeError(WINDOWS_VOLUME_PROBE_CODE.test(code) ? code : "UNKNOWN");
+    throw new WindowsVolumeProbeError(WINDOWS_VOLUME_PROBE_CODE.test(code) ? code : "OTHER");
   }
   const parsed = parseWindowsAclProbe(probe.raw);
-  if (!("snapshot" in parsed)) throw new WindowsVolumeProbeError("PARSE");
-  if (!parsed.snapshot.driveFormat.trim()) throw new WindowsVolumeProbeError("NO_FORMAT");
+  if (!("snapshot" in parsed)) throw new WindowsVolumeProbeError(parsed.diagnostic);
+  if (!parsed.snapshot.driveFormat.trim()) throw new WindowsVolumeProbeError("DRIVE_EMPTY");
   if (parsed.snapshot.isReparsePoint || parsed.snapshot.isDirectory) throw Error("source_path_unsafe");
   if (!/^NTFS$/i.test(parsed.snapshot.driveFormat.trim())) throw Error("source_os_unsupported");
 }
@@ -1108,7 +1108,7 @@ export async function handleCloneNodeDoorbell(
       : msg === "source_permission_denied" ? "Allow the daemon account to traverse source directories and read the source configuration, then retry Fork."
       : "Check the source node configuration and re-register the source before retrying Fork.";
     await deps.callCommHub("ack_create_request", {
-      request_id, status: "failed", error: `${msg}: ${e instanceof WindowsVolumeProbeError ? `${e.diagnostic}: ` : ""}${hint}`,
+      request_id, status: "failed", error: `${msg}${e instanceof WindowsVolumeProbeError ? ` (${e.diagnostic})` : ""}: ${hint}`,
     }).catch(() => {});
     return;
   }

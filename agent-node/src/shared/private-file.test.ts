@@ -57,15 +57,15 @@ describe("parseWindowsAclProbe", () => {
     expect(judgeRaw(one)).toEqual({ ok: true });
   });
   test("anything that cannot be read is an error, never a guess", () => {
-    expect(parseWindowsAclProbe("")).toEqual({ error: "no access list was returned" });
-    expect(parseWindowsAclProbe("Get-Acl : Access is denied")).toEqual({ error: "the access list could not be read" });
-    expect(parseWindowsAclProbe("[]")).toEqual({ error: "the access list could not be read" });
-    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), currentUserSid: "vansin" }))).toEqual({ error: "the current Windows user could not be identified" });
-    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), ownerSid: "" }))).toEqual({ error: "the file's owner could not be identified" });
-    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), driveFormat: undefined }))).toEqual({ error: "the access list could not be read" });
+    expect(parseWindowsAclProbe("")).toEqual({ error: "no access list was returned", diagnostic: "PARSE_EMPTY" });
+    expect(parseWindowsAclProbe("Get-Acl : Access is denied")).toEqual({ error: "the access list could not be read", diagnostic: "PARSE_JSON" });
+    expect(parseWindowsAclProbe("[]")).toEqual({ error: "the access list could not be read", diagnostic: "PARSE_FIELDS" });
+    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), currentUserSid: "vansin" }))).toEqual({ error: "the current Windows user could not be identified", diagnostic: "PARSE_SID" });
+    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), ownerSid: "" }))).toEqual({ error: "the file's owner could not be identified", diagnostic: "PARSE_SID" });
+    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), driveFormat: undefined }))).toEqual({ error: "the access list could not be read", diagnostic: "PARSE_FIELDS" });
     // An entry that names nobody must not be skipped: it might be the one that opens the file.
-    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), access: [ace(ME), ace("")] }))).toEqual({ error: "the access list could not be read" });
-    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), access: [ace(ME), "BUILTIN\\Users"] }))).toEqual({ error: "the access list could not be read" });
+    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), access: [ace(ME), ace("")] }))).toEqual({ error: "the access list could not be read", diagnostic: "PARSE_ACE" });
+    expect(parseWindowsAclProbe(JSON.stringify({ ...snap(), access: [ace(ME), "BUILTIN\\Users"] }))).toEqual({ error: "the access list could not be read", diagnostic: "PARSE_ACE" });
   });
 });
 
