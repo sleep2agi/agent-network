@@ -25,6 +25,7 @@ import { _resetAnetBinAbsForTest, serializeEnvLocalDaemon } from "./create-node-
 import { recordChildWorkdir } from "./child-workdir.js";
 import {
   buildClonedConfig,
+  assertWindowsCloneSourceVolume,
   claudeTranscriptPath,
   claudeProjectKey,
   cloneHubUrl,
@@ -46,6 +47,19 @@ import { OPENCODE_RUNTIME_BINDINGS_DIRECTORY } from "../shared/opencode-runtime-
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
 const SESSION = "11111111-2222-4333-8444-555555555555";
+
+test("Windows Fork distinguishes unavailable drive proof from a proven unsupported drive", () => {
+  const snapshot = (driveFormat: string, isReparsePoint = false, isDirectory = false) => ({ raw: JSON.stringify({
+    currentUserSid: "S-1-5-18", ownerSid: "S-1-5-18", isReparsePoint, isDirectory, protected: false, driveFormat, access: [],
+  }) });
+  expect(() => assertWindowsCloneSourceVolume({ error: "probe failed with private detail" })).toThrow(/^source_volume_probe_failed$/);
+  expect(() => assertWindowsCloneSourceVolume({ raw: "bad JSON" })).toThrow(/^source_volume_probe_failed$/);
+  expect(() => assertWindowsCloneSourceVolume(snapshot(" "))).toThrow(/^source_volume_probe_failed$/);
+  expect(() => assertWindowsCloneSourceVolume(snapshot("exFAT"))).toThrow(/^source_os_unsupported$/);
+  expect(() => assertWindowsCloneSourceVolume(snapshot("NTFS", true))).toThrow(/^source_path_unsafe$/);
+  expect(() => assertWindowsCloneSourceVolume(snapshot("NTFS", false, true))).toThrow(/^source_path_unsafe$/);
+  expect(() => assertWindowsCloneSourceVolume(snapshot("ntfs"))).not.toThrow();
+});
 
 test("Claude archive keys match the verified Claude 2.1.333 vectors", () => {
   expect(claudeProjectKey("/tmp/p/with_under")).toBe("-tmp-p-with-under");

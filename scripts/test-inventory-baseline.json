@@ -3304,6 +3304,7 @@
   "agent-node/src/runtime/clone-node.test.ts::Fork prefers an ordinary Codex rollout and skips archive loops": 1,
   "agent-node/src/runtime/clone-node.test.ts::Grok retries a transient missing file once it reappears": 1,
   "agent-node/src/runtime/clone-node.test.ts::OpenCode shared-serve clone keeps the shared serve and uses the daemon's Hub URL (vdev 2026-11-11)": 1,
+  "agent-node/src/runtime/clone-node.test.ts::Windows Fork distinguishes unavailable drive proof from a proven unsupported drive": 1,
   "agent-node/src/runtime/clone-node.test.ts::adopted clone uses exactly the recorded config, requires request ID and refuses missing bindings": 1,
   "agent-node/src/runtime/clone-node.test.ts::an ancestor symlink or missing registered config never falls back to an alias profile": 1,
   "agent-node/src/runtime/clone-node.test.ts::buildClonedConfig keeps the new token and only the session id the plan allows": 1,
@@ -13040,6 +13041,7 @@
   "agent-node/src/runtime/clone-node.test.ts::Fork prefers an ordinary Codex rollout and skips archive loops",
   "agent-node/src/runtime/clone-node.test.ts::Grok retries a transient missing file once it reappears",
   "agent-node/src/runtime/clone-node.test.ts::OpenCode shared-serve clone keeps the shared serve and uses the daemon's Hub URL (vdev 2026-11-11)",
+  "agent-node/src/runtime/clone-node.test.ts::Windows Fork distinguishes unavailable drive proof from a proven unsupported drive",
   "agent-node/src/runtime/clone-node.test.ts::adopted clone uses exactly the recorded config, requires request ID and refuses missing bindings",
   "agent-node/src/runtime/clone-node.test.ts::an ancestor symlink or missing registered config never falls back to an alias profile",
   "agent-node/src/runtime/clone-node.test.ts::buildClonedConfig keeps the new token and only the session id the plan allows",
@@ -19472,7 +19474,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "f5ee599812dd3e5e88f55abe477b3255984146c0",
+  "commit": "3f53ed5798a48884012b5ac885b1626fe502edd8",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

@@ -367,6 +367,13 @@ function registeredClonePath(path: string): string {
 
 /** Workdir of a source child: daemon-created entries are plain strings in the
  * registry; adopted ones are objects (`adopted: true`, `workdir`). */
+export function assertWindowsCloneSourceVolume(probe: ReturnType<typeof readWindowsAcl>): void {
+  const parsed = "raw" in probe ? parseWindowsAclProbe(probe.raw) : probe;
+  if (!("snapshot" in parsed) || !parsed.snapshot.driveFormat.trim()) throw Error("source_volume_probe_failed");
+  if (parsed.snapshot.isReparsePoint || parsed.snapshot.isDirectory) throw Error("source_path_unsafe");
+  if (!/^NTFS$/i.test(parsed.snapshot.driveFormat.trim())) throw Error("source_os_unsupported");
+}
+
 export function verifyCloneSource(daemonWorkDir: string, alias: string, id: unknown) {
   if (typeof id !== "string" || !id.trim() || !isValidNodeName(alias)) throw Error("source_identity_mismatch");
   const daemonRoot = realpathSync.native(daemonWorkDir);
@@ -413,12 +420,7 @@ export function verifyCloneSource(daemonWorkDir: string, alias: string, id: unkn
         config = read();
       }
       if (config?.node_id === id) {
-        if (process.platform === "win32") {
-          const probe = readWindowsAcl(configPath);
-          const parsed = "raw" in probe ? parseWindowsAclProbe(probe.raw) : probe;
-          if (!("snapshot" in parsed) || !/^NTFS$/i.test(parsed.snapshot.driveFormat)) throw Error("source_os_unsupported");
-          if (parsed.snapshot.isReparsePoint) throw Error("source_path_unsafe");
-        }
+        if (process.platform === "win32") assertWindowsCloneSourceVolume(readWindowsAcl(configPath));
         return { daemonRoot, workdir, registeredWorkdir, nodeDir, configPath, config };
       }
       mismatch = true;
@@ -1087,12 +1089,13 @@ export async function handleCloneNodeDoorbell(
     if (typeof sourceNodeId !== "string" || !sourceNodeId.trim()) throw Error("source_identity_mismatch");
     verified = verifyCloneSource(deps.workDir, alias, sourceNodeId);
   } catch (e: any) {
-    const msg = ["source_identity_mismatch", "source_path_unsafe", "source_changed_since_registration", "source_os_unsupported"].includes(e?.message)
+    const msg = ["source_identity_mismatch", "source_path_unsafe", "source_changed_since_registration", "source_os_unsupported", "source_volume_probe_failed"].includes(e?.message)
       ? e.message : e?.code === "EACCES" || e?.code === "EPERM" ? "source_permission_denied"
         : e?.code === "ELOOP" || e?.code === "ENOTDIR" ? "source_path_unsafe" : "source_config_missing";
     deps.warn(`[clone-node] ${msg}`);
     const hint = typeof sourceNodeId !== "string" || !sourceNodeId.trim() ? "Upgrade the Hub to a version that sends the source node ID, then retry Fork."
       : msg === "source_os_unsupported" ? "This drive is not supported. Move the source node to a local NTFS drive and re-register it."
+      : msg === "source_volume_probe_failed" ? "The daemon could not verify the Windows source drive. Check that Windows PowerShell runs under the daemon account and that account can read the source configuration and its permissions, then retry Fork."
       : msg === "source_permission_denied" ? "Allow the daemon account to traverse source directories and read the source configuration, then retry Fork."
       : "Check the source node configuration and re-register the source before retrying Fork.";
     await deps.callCommHub("ack_create_request", {
