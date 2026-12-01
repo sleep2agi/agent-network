@@ -287,6 +287,25 @@ describe("#5924 PR B — 批量密钥授权（createSecretGrantsBatch）", () =>
       "KEY_FRESH:KEY_FRESH",
       "KEY_INHERITED:KEY_INHERITED",
     ]);
+
+    // 批量授予机器（Daemon）时：延后合并解析出的通知列表必须包含本网归属子节点，且绝不把跨网错绑节点纳入通知
+    vaultUpsert(net, "KEY_DAEMON_NOTIFY", "val_dnotify_555");
+    const foreignNode = makeNode(uid("n_foreign_notify"), { networkId: netB });
+    // 即使本网绑定表被异常塞入一条指向 B 网 node_id 的脏行，resolveDaemonChildren 也必须靠 nodes.network_id 拦住
+    bindChild(daemonId, foreignNode, net);
+    const daemonNotified: string[] = [];
+    const dBatch = await createSecretGrantsBatch(
+      human(owner),
+      {
+        vault_keys: ["KEY_DAEMON_NOTIFY"],
+        targets: [{ target_type: "daemon", target_id: daemonId }],
+      },
+      { onFlushNotify: aliases => daemonNotified.push(...aliases) },
+    ) as any;
+    expect(dBatch.ok).toBe(true);
+    expect(dBatch.summary.created).toBe(1);
+    expect(daemonNotified).toContain(childId);
+    expect(daemonNotified).not.toContain(foreignNode);
   });
 
   test("补充条 #2 — 已到期 active 授权：入口 sweep 不丢通知；格内到期事务内转 expired 再建新授权", async () => {

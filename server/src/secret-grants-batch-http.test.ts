@@ -5,7 +5,7 @@
 //   4) 真库唯一索引竞态重试（PostgreSQL 23505 via 独立第二连接 / SQLite SQLITE_CONSTRAINT_UNIQUE）
 //   5) 真实 503 secret_grants_schema_degraded：在库初始化前预埋重复 active 行，真实拉起 Hub 令唯一索引建失败（非手动改布尔值）
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -350,11 +350,17 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
     const nodeNetB = makeNode(uid("n_perf_netb"), { networkId: networkBId });
 
     // 启动独立外部子进程持续向 /health 发探针（不与 Hub 共用事件循环，避免卡顿时探针自身停转导致样本偏少）
+    const readyFile = join(DIR, `probe-ready-${stamp}`);
     const stopFile = join(DIR, `probe-stop-${stamp}`);
     const probeScript = `
       import { existsSync } from "node:fs";
       const url = process.env.PROBE_URL!;
+      const ready = process.env.READY_FILE!;
       const stop = process.env.STOP_FILE!;
+      // 先完成 1 次预热 /health（消除子进程冷启动与 TCP 建连抖动），再写入 ready 文件开始采样
+      const warm = await fetch(url);
+      if (!warm.ok) throw new Error("warm health status " + warm.status);
+      await Bun.write(ready, "1");
       const samples = [];
       const worker = async () => {
         while (!existsSync(stop)) {
@@ -370,13 +376,17 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
       console.log(JSON.stringify(samples));
     `;
     const probeProc = Bun.spawn(["bun", "-e", probeScript], {
-      env: { ...process.env, PROBE_URL: `${base}/health`, STOP_FILE: stopFile },
+      env: { ...process.env, PROBE_URL: `${base}/health`, READY_FILE: readyFile, STOP_FILE: stopFile },
       stdout: "pipe",
       stderr: "pipe",
     });
 
-    // 等独立探针进程启动就绪
-    await Bun.sleep(80);
+    // 等独立探针进程完成预热后再发压测请求
+    const readyDeadline = Date.now() + 10_000;
+    while (!existsSync(readyFile) && Date.now() < readyDeadline) {
+      await Bun.sleep(10);
+    }
+    expect(existsSync(readyFile)).toBe(true);
     const tBatch0 = performance.now();
     // 同时发两笔同网 200 格批量（20 键 × [8 绑定节点 + 2 台各含 100 真实归属子节点的机器] = 200 格，覆盖节点与机器双路径）+ 1 笔跨网 200
     const mixedTargets10 = [

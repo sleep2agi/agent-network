@@ -57,8 +57,8 @@ export const MAX_BATCH_VAULT_KEYS = 50;
 export const MAX_BATCH_TARGETS = 100;
 export const MAX_BATCH_CELLS = 200;
 export const DEFAULT_BATCH_DEADLINE_MS = 20_000;
-const BATCH_YIELD_EVERY_CELLS = 20;
-const BATCH_YIELD_EVERY_MS = 50;
+const BATCH_YIELD_EVERY_CELLS = 10;
+const BATCH_YIELD_EVERY_MS = 20;
 
 export type SecretGrantPolicyDecision =
   | { allow: true }
@@ -310,21 +310,32 @@ function resolveDaemonChildren(
     db.all<{ request_id: string; daemon_node_id: string }>("SELECT request_id, daemon_node_id FROM node_create_requests WHERE network_id = ?1", networkId),
     db.all<{ node_id: string; daemon_node_id: string }>("SELECT node_id, daemon_node_id FROM node_daemon_bindings WHERE network_id = ?1 AND status = 'active'", networkId),
   );
-  return db.all<{ node_id: string; alias: string; config_snapshot: string | null }>(
-    "SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1", networkId,
-  )
-    .filter(n => ownership.get(n.node_id) === daemonId && typeof n.alias === "string")
-    .filter(n => {
-      if (opts.includeUnsupported) return true;
+  const childIds: string[] = [];
+  for (const [nodeId, ownerDaemonId] of ownership) {
+    if (ownerDaemonId === daemonId) childIds.push(nodeId);
+  }
+  if (childIds.length === 0) return [];
+
+  const out: Array<{ node_id: string; alias: string; grants_capable: boolean }> = [];
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < childIds.length; i += CHUNK_SIZE) {
+    const chunk = childIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map((_, idx) => `?${idx + 2}`).join(",");
+    const rows = db.all<{ node_id: string; alias: string | null; config_snapshot: string | null }>(
+      `SELECT node_id, alias, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id IN (${placeholders})`,
+      networkId,
+      ...chunk,
+    );
+    for (const n of rows) {
+      if (typeof n.alias !== "string") continue;
       let snap: any = null;
       try { snap = JSON.parse(n.config_snapshot ?? "{}"); } catch {}
-      return vaultGrantUnsupportedReason(snap) === null;
-    })
-    .map(n => {
-      let snap: any = null;
-      try { snap = JSON.parse(n.config_snapshot ?? "{}"); } catch {}
-      return { node_id: n.node_id, alias: n.alias, grants_capable: vaultGrantUnsupportedReason(snap) === null };
-    });
+      const grantsCapable = vaultGrantUnsupportedReason(snap) === null;
+      if (!opts.includeUnsupported && !grantsCapable) continue;
+      out.push({ node_id: n.node_id, alias: n.alias, grants_capable: grantsCapable });
+    }
+  }
+  return out;
 }
 
 /**
@@ -822,7 +833,8 @@ function collectNewGrantSideEffects(
   networkId: string,
   target: ValidatedGrantTarget,
   notifyAliases: Set<string>,
-): { isLegacy: boolean } {
+  opts: { deferDaemonChildren?: boolean } = {},
+): { isLegacy: boolean; deferredDaemonId?: string } {
   const { target_type, target_id: targetId, nodeRow, snap } = target;
   if (target_type === "node") {
     if (snap.secret_grants_capable === true) {
@@ -830,6 +842,9 @@ function collectNewGrantSideEffects(
       return { isLegacy: false };
     }
     return { isLegacy: true };
+  }
+  if (opts.deferDaemonChildren) {
+    return { isLegacy: snap.secret_grants_capable !== true, deferredDaemonId: targetId };
   }
   const children = resolveDaemonChildren(networkId, targetId);
   for (const ch of children) {
@@ -857,6 +872,7 @@ function applySingleSecretGrantCell(params: {
   mode: "overwrite" | "batch_preserve";
   policyCheck?: SecretGrantPolicyCheck;
   strictAudit?: boolean;
+  deferDaemonChildren?: boolean;
   onBeforeInsert?: () => void;
 }):
   | {
@@ -866,6 +882,7 @@ function applySingleSecretGrantCell(params: {
       unchanged?: boolean;
       inherited?: boolean;
       notifyAliases: string[];
+      deferredDaemonId?: string;
       legacyTarget?: { target_type: GrantTargetType; target_id: string; alias: string };
     }
   | {
@@ -890,6 +907,7 @@ function applySingleSecretGrantCell(params: {
     mode,
     policyCheck,
     strictAudit = false,
+    deferDaemonChildren = false,
     onBeforeInsert,
   } = params;
   const { target_type, target_id: targetId, nodeRow } = target;
@@ -1053,12 +1071,13 @@ function applySingleSecretGrantCell(params: {
       detail: expiresAt ? `ttl_until=${new Date(expiresAt).toISOString()}` : null,
     }, { strict: strictAudit });
 
-    const side = collectNewGrantSideEffects(networkId, target, notifyAliases);
+    const side = collectNewGrantSideEffects(networkId, target, notifyAliases, { deferDaemonChildren });
     return {
       ok: true,
       grantId,
       created: true,
       notifyAliases: [...notifyAliases],
+      ...(side.deferredDaemonId ? { deferredDaemonId: side.deferredDaemonId } : {}),
       ...(side.isLegacy ? { legacyTarget: { target_type, target_id: targetId, alias: nodeRow.alias } } : {}),
     };
   }
@@ -1266,7 +1285,7 @@ export interface BatchSecretGrantOptions {
  *     daemon inheritance (`resolveNodeParentDaemon`), and `.317` single-entry policy hook;
  *   - Preserves existing same-key grants untouched (never alters TTL/delivery_mode, never audits, never triggers legacy push);
  *   - Retries once on SQLite unique constraint / PostgreSQL 23505 race;
- *   - Yields via `setImmediate` every 20 cells or 50ms, honors 20s deadline (`not_attempted`), and flushes SSE once per alias in `finally`.
+ *   - Yields via `setTimeout(0)` every 10 cells or 20ms so HTTP I/O (e.g. `/health`) is never starved, honors 20s deadline (`not_attempted`), and flushes SSE once per alias in `finally`.
  */
 export async function createSecretGrantsBatch(
   h: Human,
@@ -1357,8 +1376,20 @@ export async function createSecretGrantsBatch(
   let sinceYield = 0;
 
   const notifyAliases = new Set<string>();
+  const notifyDaemonIds = new Set<string>();
   const results: BatchSecretGrantCellResult[] = [];
   const summary = { total: 0, created: 0, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0 };
+
+  const resolveDeferredDaemonNotifications = () => {
+    if (notifyDaemonIds.size === 0) return;
+    const pending = [...notifyDaemonIds];
+    notifyDaemonIds.clear();
+    for (const daemonId of pending) {
+      for (const ch of resolveDaemonChildren(networkId, daemonId)) {
+        if (ch.grants_capable && ch.alias) notifyAliases.add(ch.alias);
+      }
+    }
+  };
 
   const allCells: Array<{ vaultKey: string; targetType: GrantTargetType; targetId: string }> = [];
   for (const vaultKey of dedupedKeys) {
@@ -1434,6 +1465,7 @@ export async function createSecretGrantsBatch(
               mode: "batch_preserve",
               policyCheck,
               strictAudit: true,
+              deferDaemonChildren: true,
               onBeforeInsert: opts.onBeforeInsertForTest
                 ? () => opts.onBeforeInsertForTest!({ ...cell, attempt })
                 : undefined,
@@ -1442,6 +1474,9 @@ export async function createSecretGrantsBatch(
 
           if ("notifyAliases" in txOut && Array.isArray(txOut.notifyAliases)) {
             for (const alias of txOut.notifyAliases) notifyAliases.add(alias);
+          }
+          if ("deferredDaemonId" in txOut && typeof txOut.deferredDaemonId === "string") {
+            notifyDaemonIds.add(txOut.deferredDaemonId);
           }
 
           if (txOut.ok) {
@@ -1519,12 +1554,13 @@ export async function createSecretGrantsBatch(
 
       sinceYield++;
       if (sinceYield >= BATCH_YIELD_EVERY_CELLS || Date.now() - lastYieldAt >= BATCH_YIELD_EVERY_MS) {
-        await new Promise<void>(r => setImmediate(r));
+        await new Promise<void>(r => setTimeout(r, 0));
         sinceYield = 0;
         lastYieldAt = Date.now();
       }
     }
 
+    resolveDeferredDaemonNotifications();
     return {
       ok: true as const,
       network_id: networkId,
@@ -1534,6 +1570,7 @@ export async function createSecretGrantsBatch(
     };
   } catch {
     markRemainingNotAttempted();
+    try { resolveDeferredDaemonNotifications(); } catch {}
     return {
       ok: false as const,
       error: "secret_batch_failed",
@@ -1544,6 +1581,7 @@ export async function createSecretGrantsBatch(
     };
   } finally {
     activeBatchNetworks.delete(networkId);
+    try { resolveDeferredDaemonNotifications(); } catch {}
     if (opts.onFlushNotify && notifyAliases.size > 0) {
       try { opts.onFlushNotify([...notifyAliases]); } catch {}
     }
