@@ -1,19 +1,25 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  canonicalizeRealPath,
+  deliverReplyWithAttachments,
   ensureFilenameExtension,
   fetchHubFileMetadata,
+  hasUnsafeWindowsPath,
+  HUB_MAX_ATTACHMENTS,
   isSensitiveDeniedPath,
   prepareBuiltinReplyAttachments,
   readSafeLocalFile,
+  REPLY_ATTACHMENTS_MAX_SCAN,
   resolveBuiltinUploadRoots,
   scanReplyAttachmentRefs,
   sniffMimeFromBytes,
 } from "./reply-attachments";
-import { enrichSendReplyArgsWithAttachments } from "../commhub-mcp";
+import { enrichSendReplyArgsWithAttachments, forwardSendReplyWithAttachmentFallback } from "../commhub-mcp";
+import { probeHubStorageUploadLimit } from "./direct-storage";
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
 const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
@@ -21,31 +27,57 @@ const PDF_BYTES = Buffer.from("%PDF-1.4 sample content\n", "utf-8");
 
 const sandbox = mkdtempSync(join(tmpdir(), "anet-builtin-att-"));
 const workDir = join(sandbox, "work");
-const cacheDir = join(sandbox, "cache");
-const outsideDir = join(sandbox, "outside");
 const fakeHome = join(sandbox, "home");
+const desktopDir = join(fakeHome, "Desktop");
+const grokImagesDir = join(fakeHome, ".grok", "images");
+const grokSessionsDir = join(fakeHome, ".grok", "sessions");
+const anetCacheDir = join(fakeHome, ".anet", "cache", "attachments", "pigeon3");
+const customNodeDir = join(sandbox, "custom-node-state");
+const outsideDir = join(sandbox, "outside");
 
-mkdirSync(workDir, { recursive: true });
-mkdirSync(join(workDir, "sub"), { recursive: true });
-mkdirSync(join(workDir, ".anet", "nodes", "x"), { recursive: true });
-mkdirSync(join(workDir, ".git"), { recursive: true });
-mkdirSync(join(workDir, ".ssh"), { recursive: true });
-mkdirSync(join(workDir, ".gnupg"), { recursive: true });
-mkdirSync(join(workDir, ".hidden"), { recursive: true });
-mkdirSync(cacheDir, { recursive: true });
-mkdirSync(outsideDir, { recursive: true });
-mkdirSync(fakeHome, { recursive: true });
+for (const d of [
+  workDir,
+  join(workDir, "sub"),
+  join(workDir, ".anet", "nodes", "x"),
+  join(workDir, ".git"),
+  join(workDir, ".ssh"),
+  join(workDir, ".gnupg"),
+  join(workDir, ".hidden"),
+  join(workDir, "secrets"),
+  join(workDir, "credentials"),
+  join(workDir, "passwords"),
+  join(workDir, "apikeys"),
+  desktopDir,
+  grokImagesDir,
+  join(grokImagesDir, ".hidden"),
+  grokSessionsDir,
+  anetCacheDir,
+  customNodeDir,
+  outsideDir,
+]) {
+  mkdirSync(d, { recursive: true });
+}
 
 const workPdf = join(workDir, "report.pdf");
 const workPng = join(workDir, "sub", "shot.png");
+const workSpaceZhPdf = join(workDir, "中文 报告.pdf");
 const workNoExtPng = join(workDir, "capture_01");
 const workNoExtJson = join(workDir, "summary_data");
+const workTokenizerMd = join(workDir, "tokenizer.md");
 const workEmpty = join(workDir, "empty.txt");
-const cacheImg = join(cacheDir, "cached.jpg");
-const outsideSecret = join(outsideDir, "note.txt");
-const homeNote = join(fakeHome, "plain.txt");
+const desktopPdf = join(desktopDir, "r.pdf");
+const grokImgPng = join(grokImagesDir, "poster.png");
+const grokImgHiddenPng = join(grokImagesDir, ".hidden", "sneak.png");
+const grokImgSecretPng = join(grokImagesDir, "secret_poster.png");
+const grokSessionJson = join(grokSessionsDir, "session.json");
+const grokSessionPdf = join(grokSessionsDir, "export.pdf");
+const anetCacheJpg = join(anetCacheDir, "cached.jpg");
+const anetCacheTxt = join(anetCacheDir, "notes.txt");
+const customNodeFile = join(customNodeDir, "state.txt");
+const customConfigFile = join(workDir, "my-node-settings.json");
+const outsideNote = join(outsideDir, "note.txt");
 
-// Sensitive fixtures inside workDir (even though workDir is an allowed root!)
+// Sensitive fixtures inside workDir
 const anetConfig = join(workDir, ".anet", "nodes", "x", "config.json");
 const dotEnv = join(workDir, ".env");
 const secretsEnv = join(workDir, "secrets.env");
@@ -56,6 +88,15 @@ const credFile = join(workDir, "aws_credentials.txt");
 const pemFile = join(workDir, "server.pem");
 const keyFile = join(workDir, "private.key");
 const idRsaFile = join(workDir, "id_rsa");
+const idEd25519File = join(workDir, "id_ed25519");
+const idEcdsaFile = join(workDir, "id_ecdsa");
+const authJsonFile = join(workDir, "auth.json");
+const appDbFile = join(workDir, "app.db");
+const sqliteFile = join(workDir, "hub.sqlite3");
+const walletDatFile = join(workDir, "wallet.dat");
+const serviceAccountFile = join(workDir, "service-account-prod.json");
+const secretsDirFile = join(workDir, "secrets", "a.txt");
+const credentialsDirFile = join(workDir, "credentials", "a.txt");
 const gitHead = join(workDir, ".git", "HEAD");
 const sshConfig = join(workDir, ".ssh", "config");
 const gnupgFile = join(workDir, ".gnupg", "trustdb.gpg");
@@ -63,12 +104,22 @@ const hiddenPdf = join(workDir, ".hidden", "report.pdf");
 
 writeFileSync(workPdf, PDF_BYTES);
 writeFileSync(workPng, PNG_BYTES);
+writeFileSync(workSpaceZhPdf, PDF_BYTES);
 writeFileSync(workNoExtPng, PNG_BYTES);
 writeFileSync(workNoExtJson, JSON.stringify({ ok: true }));
+writeFileSync(workTokenizerMd, "# Tokenizer design notes\n");
 writeFileSync(workEmpty, "");
-writeFileSync(cacheImg, JPEG_BYTES);
-writeFileSync(outsideSecret, "outside-content");
-writeFileSync(homeNote, "home-content");
+writeFileSync(desktopPdf, PDF_BYTES);
+writeFileSync(grokImgPng, PNG_BYTES);
+writeFileSync(grokImgHiddenPng, PNG_BYTES);
+writeFileSync(grokImgSecretPng, PNG_BYTES);
+writeFileSync(grokSessionJson, '{"session":1}');
+writeFileSync(grokSessionPdf, PDF_BYTES);
+writeFileSync(anetCacheJpg, JPEG_BYTES);
+writeFileSync(anetCacheTxt, "plain text");
+writeFileSync(customNodeFile, "node-state");
+writeFileSync(customConfigFile, '{"token":"ntok_custom"}');
+writeFileSync(outsideNote, "outside-content");
 
 writeFileSync(anetConfig, '{"token":"ntok_fake"}');
 writeFileSync(dotEnv, "SECRET=1\n");
@@ -80,15 +131,29 @@ writeFileSync(credFile, "cred=1");
 writeFileSync(pemFile, "-----BEGIN CERTIFICATE-----");
 writeFileSync(keyFile, "-----BEGIN PRIVATE KEY-----");
 writeFileSync(idRsaFile, "-----BEGIN OPENSSH PRIVATE KEY-----");
+writeFileSync(idEd25519File, "ed25519");
+writeFileSync(idEcdsaFile, "ecdsa");
+writeFileSync(authJsonFile, '{"auth":"x"}');
+writeFileSync(appDbFile, "SQLite format 3");
+writeFileSync(sqliteFile, "SQLite format 3");
+writeFileSync(walletDatFile, "wallet");
+writeFileSync(serviceAccountFile, '{"type":"service_account"}');
+writeFileSync(secretsDirFile, "s");
+writeFileSync(credentialsDirFile, "c");
 writeFileSync(gitHead, "ref: refs/heads/main\n");
 writeFileSync(sshConfig, "Host *\n");
 writeFileSync(gnupgFile, "gpg");
 writeFileSync(hiddenPdf, PDF_BYTES);
 
+// Symlinks and hardlink
 const symlinkEscape = join(workDir, "escape.txt");
 const symlinkInternal = join(workDir, "alias.pdf");
 const symlinkDir = join(workDir, "linked_sub");
-symlinkSync(outsideSecret, symlinkEscape);
+const hardlinkSource = join(workDir, "hl-orig.pdf");
+const hardlinkCopy = join(workDir, "hl-copy.pdf");
+writeFileSync(hardlinkSource, PDF_BYTES);
+linkSync(hardlinkSource, hardlinkCopy);
+symlinkSync(outsideNote, symlinkEscape);
 symlinkSync(workPdf, symlinkInternal);
 symlinkSync(join(workDir, "sub"), symlinkDir);
 
@@ -96,403 +161,570 @@ afterAll(() => {
   try { rmSync(sandbox, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
-describe("#5916 ensureFilenameExtension + sniffMimeFromBytes", () => {
-  test("appends extension from mime when filename has no extension", () => {
-    expect(ensureFilenameExtension("1625b2bc", "image/jpeg")).toBe("1625b2bc.jpg");
-    expect(ensureFilenameExtension("screenshot", "image/png")).toBe("screenshot.png");
-    expect(ensureFilenameExtension("report", "application/pdf; charset=binary")).toBe("report.pdf");
-    expect(ensureFilenameExtension("notes", "text/plain; charset=utf-8")).toBe("notes.txt");
-  });
-
-  test("preserves existing extension and leaves unknown/octet-stream unchanged", () => {
-    expect(ensureFilenameExtension("photo.webp", "image/jpeg")).toBe("photo.webp");
-    expect(ensureFilenameExtension("blob", "application/octet-stream")).toBe("blob");
-    expect(ensureFilenameExtension("raw", "application/x-unknown")).toBe("raw");
-  });
-
-  test("sniffs magic bytes and UTF-8 JSON/text for extensionless files", () => {
-    expect(sniffMimeFromBytes(PNG_BYTES, "capture_01")).toBe("image/png");
-    expect(sniffMimeFromBytes(JPEG_BYTES, "raw_img")).toBe("image/jpeg");
-    expect(sniffMimeFromBytes(PDF_BYTES, "doc")).toBe("application/pdf");
-    expect(sniffMimeFromBytes(Buffer.from('{"a":1}'), "data")).toBe("application/json");
-    expect(sniffMimeFromBytes(Buffer.from("hello plain text\n"), "readme")).toBe("text/plain");
-  });
-});
-
-describe("#5916 /api/files/<id> → Hub metadata → attachments", () => {
-  test("resolves bare, backticked, markdown, and same-origin Hub /api/files/<id> once each and leaves readable text", async () => {
-    const fetchedIds: string[] = [];
-    const mockFetch = (async (input: any) => {
-      const url = String(input);
-      const m = /\/api\/files\/([^/]+)\/direct$/.exec(url);
-      expect(m).toBeTruthy();
-      const id = m![1];
-      fetchedIds.push(id);
-      if (id === "1625b2bc12345678") {
-        return new Response(JSON.stringify({
-          ok: true,
-          mode: "direct",
-          file_id: id,
-          name: "1625b2bc12345678",
-          mime: "image/jpeg",
-          size: 4321,
-        }), { status: 200, headers: { "Content-Type": "application/json" } });
-      }
-      if (id === "abcdef1234567890") {
-        return new Response(JSON.stringify({
-          ok: true,
-          mode: "hub",
-          file_id: id,
-          name: "design.pdf",
-          mime: "application/pdf",
-          size: 9876,
-        }), { status: 200, headers: { "Content-Type": "application/json" } });
-      }
-      return new Response(JSON.stringify({ ok: false, error: "not_found" }), {
-        status: 404,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
-
-    const text = [
-      "看截图 `/api/files/1625b2bc12345678`，再次引用 /api/files/1625b2bc12345678。",
-      "文档见 [设计稿](https://hub.example.test/api/files/abcdef1234567890?proxy=1)。",
-      "外站不管 https://other.example.test/api/files/9999999999999999。",
-      "```",
-      "/api/files/cccccccccccccccc",
-      "```",
-    ].join("\n");
-
-    const res = await prepareBuiltinReplyAttachments(text, {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir],
-      fetch: mockFetch,
-    });
-
-    expect(res.timedOut).toBe(false);
-    expect(res.resolved).toBe(2);
-    expect(res.uploaded).toBe(0);
-    // Deduplicated: each unique file_id fetched exactly once; foreign host & fenced code never fetched.
-    expect(fetchedIds.sort()).toEqual(["1625b2bc12345678", "abcdef1234567890"]);
-    expect(res.attachments).toEqual([
-      { type: "file", file_id: "1625b2bc12345678", name: "1625b2bc12345678.jpg", mime: "image/jpeg", size: 4321 },
-      { type: "file", file_id: "abcdef1234567890", name: "design.pdf", mime: "application/pdf", size: 9876 },
-    ]);
-    // Raw /api/files/<id> replaced by readable text; foreign URL & fenced code preserved.
-    expect(res.text).toContain("看截图 1625b2bc12345678.jpg，再次引用 1625b2bc12345678.jpg。");
-    expect(res.text).toContain("文档见 设计稿。");
-    expect(res.text).toContain("https://other.example.test/api/files/9999999999999999");
-    expect(res.text).toContain("/api/files/cccccccccccccccc");
-  });
-
-  test("falls back to HEAD /api/files/:id on legacy Hub without /direct endpoint", async () => {
-    const calls: string[] = [];
-    const mockFetch = (async (input: any, init?: any) => {
-      const url = String(input);
-      calls.push(`${init?.method || "GET"} ${url}`);
-      if (url.endsWith("/direct")) {
-        return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } });
-      }
-      return new Response(null, {
-        status: 200,
-        headers: {
-          "Content-Type": "image/png",
-          "Content-Length": "512",
-          "Content-Disposition": 'attachment; filename="legacy_shot"',
-        },
-      });
-    }) as unknown as typeof fetch;
-
-    const meta = await fetchHubFileMetadata("1234567890abcdef", {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      fetch: mockFetch,
-    });
-    expect(meta).toEqual({
-      type: "file",
-      file_id: "1234567890abcdef",
-      name: "legacy_shot.png",
-      mime: "image/png",
-      size: 512,
-    });
-    expect(calls).toEqual([
-      "GET https://hub.example.test/api/files/1234567890abcdef/direct",
-      "HEAD https://hub.example.test/api/files/1234567890abcdef",
-    ]);
-  });
-});
-
-describe("#5916 local path auto-upload (Markdown links/images only) + extension completion + security gates", () => {
-  test("uploads Markdown links/images under cwd & allowed roots with original filenames and deduplicates", async () => {
-    const uploadedNames: Array<{ name: string; mime: string; size: number }> = [];
-    let seq = 0;
-
-    const text = [
-      `报告已生成：[测试报告](${workPdf})，截图见 ![桌面截图](${workPng})。`,
-      `缓存图：[缓存照片](${pathToFileURL(cacheImg).href})`,
-      `重复链接不重复传：[再看报告](${workPdf})`,
-    ].join("\n");
-
-    const res = await prepareBuiltinReplyAttachments(text, {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir, cacheDir],
-      uploadBytes: async (file) => {
-        uploadedNames.push({ name: file.name, mime: file.mime, size: file.size });
-        const id = `up0000000000000${++seq}`;
-        return { type: "file", file_id: id, name: file.name, mime: file.mime, size: file.size };
-      },
-    });
-
-    expect(res.uploaded).toBe(3);
-    expect(res.failed).toBe(0);
-    expect(uploadedNames).toEqual([
-      { name: "report.pdf", mime: "application/pdf", size: PDF_BYTES.byteLength },
-      { name: "shot.png", mime: "image/png", size: PNG_BYTES.byteLength },
-      { name: "cached.jpg", mime: "image/jpeg", size: JPEG_BYTES.byteLength },
-    ]);
-    expect(res.attachments.map((a) => a.name)).toEqual(["report.pdf", "shot.png", "cached.jpg"]);
-    expect(res.text).toContain("报告已生成：测试报告，截图见 桌面截图。");
-    expect(res.text).toContain("缓存图：缓存照片");
-    expect(res.text).toContain("重复链接不重复传：再看报告");
-    expect(res.text).not.toContain(workDir);
-  });
-
-  test("NEVER uploads local paths in backticks or bare text (even for safe files in cwd)", async () => {
-    let uploadCalls = 0;
-    const text = [
-      `反引号里的配置 \`.anet/nodes/x/config.json\` 和 \`${anetConfig}\``,
-      `裸写的 secrets.env 和 ${secretsEnv}`,
-      `反引号和裸写的普通文件 \`${workPdf}\` 与 ${workPng}`,
-    ].join("\n");
-
-    const res = await prepareBuiltinReplyAttachments(text, {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir],
-      uploadBytes: async () => {
-        uploadCalls += 1;
-        return { type: "file", file_id: "should_not_happen", name: "x", mime: "text/plain", size: 1 };
-      },
-    });
-
-    expect(uploadCalls).toBe(0);
-    expect(res.uploaded).toBe(0);
-    expect(res.attachments).toEqual([]);
-    expect(res.text).toBe(text);
-  });
-
-  test("hard deny-list blocks secrets, dotfiles, .anet/.git/.ssh/.gnupg even via Markdown links inside allowed roots", async () => {
-    const deniedPaths = [
-      anetConfig,
-      dotEnv,
-      secretsEnv,
-      nodeSecretsJson,
-      scopedSecretsJson,
-      tokenFile,
-      credFile,
-      pemFile,
-      keyFile,
-      idRsaFile,
-      gitHead,
-      sshConfig,
-      gnupgFile,
-      hiddenPdf,
-    ];
-    for (const p of deniedPaths) {
-      expect(isSensitiveDeniedPath(p)).toBe(true);
-      expect(readSafeLocalFile(p, [workDir, join(workDir, ".anet", "nodes", "x")])).toMatchObject({
-        ok: false,
-        error: "sensitive_denied",
-      });
-    }
-
-    let uploadCalls = 0;
-    const text = [
-      `不要上传 [env](${dotEnv})`,
-      `不要上传 [cfg](${anetConfig})`,
-      `不要上传 [sec](${secretsEnv})`,
-      `不要上传 [ns](${nodeSecretsJson})`,
-      `不要上传 [ss](${scopedSecretsJson})`,
-      `不要上传 [tok](${tokenFile})`,
-      `不要上传 [cred](${credFile})`,
-      `不要上传 [pem](${pemFile})`,
-      `不要上传 [key](${keyFile})`,
-      `不要上传 [rsa](${idRsaFile})`,
-      `不要上传 [hidden](${hiddenPdf})`,
-    ].join("\n");
-
-    const res = await prepareBuiltinReplyAttachments(text, {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir, join(workDir, ".anet", "nodes", "x")],
-      uploadBytes: async () => {
-        uploadCalls += 1;
-        return { type: "file", file_id: "should_not_happen", name: "x", mime: "text/plain", size: 1 };
-      },
-    });
-
-    expect(uploadCalls).toBe(0);
-    expect(res.uploaded).toBe(0);
-    expect(res.attachments).toEqual([]);
-    expect(res.text).toBe(text);
-  });
-
-  test("completes missing extension for extensionless local files using sniffed MIME", async () => {
-    const seen: Array<{ name: string; mime: string }> = [];
-    const text = `无后缀图 ![截图](${workNoExtPng}) 和无后缀数据 [数据](${workNoExtJson})`;
-    const res = await prepareBuiltinReplyAttachments(text, {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir],
-      uploadBytes: async (file) => {
-        seen.push({ name: file.name, mime: file.mime });
-        return { type: "file", file_id: `noext_${seen.length}abcdef`, name: file.name, mime: file.mime, size: file.size };
-      },
-    });
-
-    expect(res.uploaded).toBe(2);
-    expect(seen).toEqual([
-      { name: "capture_01.png", mime: "image/png" },
-      { name: "summary_data.json", mime: "application/json" },
-    ]);
-    expect(res.attachments[0].name).toBe("capture_01.png");
-    expect(res.attachments[1].name).toBe("summary_data.json");
-    expect(res.text).toBe("无后缀图 截图 和无后缀数据 数据");
-  });
-
-  test("rejects out-of-root paths, traversal, leaf symlinks, and intermediate symlink dirs without uploading", async () => {
-    let uploadCalls = 0;
-    const traversal = join(workDir, "..", "outside", "note.txt");
-    const viaSymlinkDir = join(symlinkDir, "shot.png");
-
-    expect(readSafeLocalFile(outsideSecret, [workDir])).toMatchObject({ ok: false, error: "outside_roots" });
-    expect(readSafeLocalFile(traversal, [workDir])).toMatchObject({ ok: false, error: "outside_roots" });
-    expect(readSafeLocalFile(symlinkEscape, [workDir])).toMatchObject({ ok: false, error: "symlink" });
-    expect(readSafeLocalFile(symlinkInternal, [workDir])).toMatchObject({ ok: false, error: "symlink" });
-    expect(readSafeLocalFile(viaSymlinkDir, [workDir])).toMatchObject({ ok: false, error: "symlink" });
-    expect(readSafeLocalFile(workEmpty, [workDir])).toMatchObject({ ok: false, error: "empty" });
-    expect(readSafeLocalFile(`${workPdf}\0.png`, [workDir])).toMatchObject({ ok: false, error: "invalid_path" });
-
-    // Built-in roots include cwd + controlled upload roots, NOT raw homedir()
-    const defaultRoots = resolveBuiltinUploadRoots({ cwd: workDir, home: fakeHome, alias: "pigeon3" });
-    expect(readSafeLocalFile(homeNote, defaultRoots)).toMatchObject({ ok: false, error: "outside_roots" });
-
-    const text = `越界 [out](${outsideSecret}) 软链逃逸 [esc](${symlinkEscape}) 内部软链 [in](${symlinkInternal}) 目录软链 [dir](${viaSymlinkDir})`;
-    const res = await prepareBuiltinReplyAttachments(text, {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir],
-      uploadBytes: async () => {
-        uploadCalls += 1;
-        return { type: "file", file_id: "should_not_happen", name: "x", mime: "text/plain", size: 1 };
-      },
-    });
-
-    expect(uploadCalls).toBe(0);
-    expect(res.uploaded).toBe(0);
-    expect(res.attachments).toEqual([]);
-    // Degrades to original plain text untouched
-    expect(res.text).toBe(text);
-  });
-});
-
-describe("#5916 Hub unavailable / timeout / zero-overhead degradation", () => {
-  test("fast path: plain text makes zero network or fs calls", async () => {
-    let calls = 0;
-    const res = await prepareBuiltinReplyAttachments("已完成任务，共修改 2 个文件，测试全绿。", {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir],
-      fetch: (async () => { calls += 1; return new Response(); }) as unknown as typeof fetch,
-    });
-    expect(calls).toBe(0);
-    expect(res).toEqual({
-      text: "已完成任务，共修改 2 个文件，测试全绿。",
-      attachments: [],
-      resolved: 0,
-      uploaded: 0,
-      failed: 0,
-      timedOut: false,
-    });
-  });
-
-  test("degrades silently to plain text when Hub is unreachable (500 / network error)", async () => {
-    const failingFetch = (async () => {
-      throw new Error("ECONNREFUSED");
-    }) as unknown as typeof fetch;
-
-    const text = `引用 /api/files/1625b2bc12345678 以及本地 [报告](${workPdf})`;
-    const res = await prepareBuiltinReplyAttachments(text, {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir],
-      fetch: failingFetch,
-    });
-
-    expect(res.timedOut).toBe(false);
-    expect(res.attachments).toEqual([]);
-    expect(res.text).toBe(text);
-  });
-
-  test("enforces hard latency budget and degrades to plain text when Hub hangs", async () => {
-    let aborted = false;
-    const hangingFetch = ((_input: any, init?: any) => new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => {
-        aborted = true;
-        reject(new Error("aborted"));
-      });
-    })) as unknown as typeof fetch;
-
+describe("#5916 Point 1 & 2: Separate budgets (2s meta / 120s upload / 0ms fast path) + dynamic Hub limit probe", () => {
+  test("Point 1: 2s budget applies ONLY to /api/files metadata; local upload outlives meta budget", async () => {
     const t0 = Date.now();
-    const text = "挂起测试 /api/files/1625b2bc12345678";
-    const res = await prepareBuiltinReplyAttachments(text, {
-      hubUrl: "https://hub.example.test",
-      authToken: "ntok_test",
-      allowedRoots: [workDir],
-      budgetMs: 120,
-      fetch: hangingFetch,
-    });
-    const elapsed = Date.now() - t0;
-
-    expect(res.timedOut).toBe(true);
-    expect(aborted).toBe(true);
-    expect(elapsed).toBeLessThan(1_000);
-    expect(res.attachments).toEqual([]);
-    expect(res.text).toBe(text);
-  });
-
-  test("enrichSendReplyArgsWithAttachments merges resolved attachments without duplicating existing file_ids", async () => {
-    const enriched: any = await enrichSendReplyArgsWithAttachments(
-      {
-        alias: "boss",
-        text: "旧图 /api/files/existing12345678 和新图 /api/files/newfile123456789",
-        attachments: [{ type: "file", file_id: "existing12345678", name: "old.png", mime: "image/png", size: 10 }],
-      },
+    const res = await prepareBuiltinReplyAttachments(
+      `慢元数据 /api/files/1625b2bc12345678 以及正常本地 [报告](${workPdf})`,
       {
         hubUrl: "https://hub.example.test",
         authToken: "ntok_test",
         allowedRoots: [workDir],
-        fetchMeta: async (id) => ({
-          type: "file",
-          file_id: id,
-          name: id === "existing12345678" ? "old.png" : "new_shot",
-          mime: "image/png",
-          size: 42,
+        metaBudgetMs: 80,
+        uploadTimeoutMs: 5_000,
+        fetchMeta: (_id, signal) => new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")));
         }),
+        uploadBytes: async (file) => {
+          await new Promise((r) => setTimeout(r, 140));
+          return { type: "file", file_id: "localup123456789", name: file.name, mime: file.mime, size: file.size };
+        },
       },
     );
+    const elapsed = Date.now() - t0;
 
-    expect(enriched.text).toBe("旧图 old.png 和新图 new_shot.png");
-    expect(enriched.attachments).toEqual([
-      { type: "file", file_id: "existing12345678", name: "old.png", mime: "image/png", size: 10 },
-      { type: "file", file_id: "newfile123456789", name: "new_shot.png", mime: "image/png", size: 42 },
+    // Metadata timed out at ~80ms and degraded silently; local upload took 140ms and still succeeded!
+    expect(res.timedOut).toBe(true);
+    expect(res.resolved).toBe(0);
+    expect(res.uploaded).toBe(1);
+    expect(res.text).toContain("/api/files/1625b2bc12345678");
+    expect(res.text).toContain("[报告](/api/files/localup123456789)");
+    expect(res.attachments).toEqual([
+      { type: "file", file_id: "localup123456789", name: "report.pdf", mime: "application/pdf", size: PDF_BYTES.byteLength },
+    ]);
+    expect(elapsed).toBeLessThan(2_000);
+  });
+
+  test("Point 1 fast path: plain text and metadata-only replies make 0 probeMaxBytes calls", async () => {
+    let probes = 0;
+    let fetches = 0;
+    const plain = await prepareBuiltinReplyAttachments("已完成任务，测试全绿。", {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      probeMaxBytes: async () => { probes += 1; return 100 * 1024 * 1024; },
+      fetch: (async () => { fetches += 1; return new Response(); }) as unknown as typeof fetch,
+    });
+    expect(probes).toBe(0);
+    expect(fetches).toBe(0);
+    expect(plain.text).toBe("已完成任务，测试全绿。");
+
+    const metaOnly = await prepareBuiltinReplyAttachments("看 /api/files/1625b2bc12345678", {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      probeMaxBytes: async () => { probes += 1; return 100 * 1024 * 1024; },
+      fetchMeta: async (id) => ({ type: "file", file_id: id, name: "pic.jpg", mime: "image/jpeg", size: 12 }),
+    });
+    expect(probes).toBe(0);
+    expect(metaOnly.resolved).toBe(1);
+  });
+
+  test("Point 2: probeMaxBytes raises upload limit beyond 12 MiB cap", async () => {
+    const bigPdf = join(workDir, "big-13mb.pdf");
+    const thirteenMb = Buffer.alloc(13 * 1024 * 1024, 0x41);
+    PDF_BYTES.copy(thirteenMb, 0);
+    writeFileSync(bigPdf, thirteenMb);
+
+    // Without probe (default 12 MiB cap) → rejected as too large
+    const rejected = await prepareBuiltinReplyAttachments(`[大文件](${bigPdf})`, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+    });
+    expect(rejected.uploaded).toBe(0);
+    expect(rejected.text).toContain("大文件(文件未上传:超过 12 MB 上限");
+
+    // With probeMaxBytes returning 20 MiB → uploaded cleanly
+    let probeCalled = 0;
+    const accepted = await prepareBuiltinReplyAttachments(`[大文件](${bigPdf})`, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      probeMaxBytes: async () => { probeCalled += 1; return 20 * 1024 * 1024; },
+      uploadBytes: async (f) => ({ type: "file", file_id: "bigup12345678901", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(probeCalled).toBe(1);
+    expect(accepted.uploaded).toBe(1);
+    expect(accepted.text).toBe("[大文件](/api/files/bigup12345678901)");
+    rmSync(bigPdf, { force: true });
+  });
+});
+
+describe("#5916 Point 3, 4, 5, 6, 7: Failure reasons, root scoping, scan cap 50, media dot-roots, link preservation", () => {
+  test("Point 3: local link failures annotate exact reason; sensitive deny gives generic reason without leaking rule; /api/files degrades silently", async () => {
+    const text = [
+      `[缺失](/nowhere/miss.pdf)`,
+      `[越界](${outsideNote})`,
+      `[超限](${workPdf})`,
+      `[密钥](${dotEnv})`,
+      `[上传挂](${workPng})`,
+      `[超时](${workNoExtPng})`,
+      `查不到 /api/files/deadbeef12345678`,
+    ].join("\n");
+
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      maxBytes: 15, // workPdf (24B) > 15B; workPng (12B) <= 15B; workNoExtPng (12B) <= 15B
+      uploadTimeoutMs: 60,
+      fetchMeta: async () => null,
+      uploadBytes: async (file, signal) => {
+        if (file.name === "shot.png") throw new Error("HTTP 502");
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      },
+    });
+
+    expect(res.text).toContain("缺失(文件未上传:文件不存在;路径 /nowhere/miss.pdf)");
+    expect(res.text).toContain(`越界(文件未上传:不在允许的目录内;路径 ${outsideNote})`);
+    expect(res.text).toContain(`超限(文件未上传:超过 15 字节上限;路径 ${workPdf})`);
+    expect(res.text).toContain(`密钥(文件未上传:出于安全没有上传;路径 ${dotEnv})`);
+    expect(res.text).not.toMatch(/deny|规则|dotfile|sensitive/i);
+    expect(res.text).toContain(`上传挂(文件未上传:上传失败(HTTP 502);路径 ${workPng})`);
+    expect(res.text).toContain(`超时(文件未上传:上传超时;路径 ${workNoExtPng})`);
+    // `/api/files` failure degrades silently (no 文件未上传)
+    expect(res.text).toContain("查不到 /api/files/deadbeef12345678");
+    expect(res.text).not.toContain("deadbeef12345678(文件未上传");
+  });
+
+  test("Point 4: sendReply (includeHome: true) allows ~/Desktop/r.pdf while blocking ~/.anet; MCP send_reply (includeHome: false) rejects ~/Desktop/r.pdf", async () => {
+    const sendReplyRoots = resolveBuiltinUploadRoots({ cwd: workDir, home: fakeHome, alias: "pigeon3", includeHome: true });
+    const mcpRoots = resolveBuiltinUploadRoots({ cwd: workDir, home: fakeHome, alias: "pigeon3", includeHome: false });
+
+    expect(readSafeLocalFile(desktopPdf, sendReplyRoots, 1024 * 1024, { home: fakeHome })).toMatchObject({ ok: true, name: "r.pdf" });
+    expect(readSafeLocalFile(desktopPdf, mcpRoots, 1024 * 1024, { home: fakeHome })).toMatchObject({ ok: false, error: "outside_roots" });
+
+    // MCP entry also does NOT include homedir
+    const mcpRes: any = await enrichSendReplyArgsWithAttachments(
+      { alias: "boss", text: `[桌面](${desktopPdf})` },
+      { hubUrl: "https://hub.example.test", authToken: "ntok_test", cwd: workDir, home: fakeHome, alias: "pigeon3" },
+    );
+    expect(mcpRes.attachments).toBeUndefined();
+    expect(mcpRes.text).toContain("桌面(文件未上传:不在允许的目录内");
+  });
+
+  test("Point 5 + reply-file-links parity: scan cap 50, failed links don't eat 6-upload quota, >6 annotated, Windows/spaces/Chinese names", async () => {
+    expect(REPLY_ATTACHMENTS_MAX_SCAN).toBe(50);
+    const thirtyLinks = Array.from({ length: 30 }, (_, i) => `[b${i}](/nowhere/b${i}.pdf)`).join(" ");
+    expect(scanReplyAttachmentRefs(thirtyLinks).length).toBe(30);
+
+    // 6 failed links + 2 good links (including %20 + Chinese filename) → both good upload!
+    const bad6 = Array.from({ length: 6 }, (_, i) => `[b${i}](/nowhere/b${i}.pdf)`).join(" ");
+    const encodedZh = workSpaceZhPdf.replace(/ /g, "%20");
+    const mixed = `${bad6} [好一](${workPdf}) [中文](${encodedZh})`;
+    let seq = 0;
+    const r1 = await prepareBuiltinReplyAttachments(mixed, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: `ok0000000000000${++seq}`, name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(r1.uploaded).toBe(2);
+    expect(r1.text).toContain("b0(文件未上传:文件不存在;路径 /nowhere/b0.pdf)");
+    expect(r1.text).toContain("[好一](/api/files/ok00000000000001)");
+    expect(r1.text).toContain("[中文](/api/files/ok00000000000002)");
+    expect(r1.attachments[1].name).toBe("中文 报告.pdf");
+
+    // 8 good links → 6 succeed, 7th & 8th annotated with 超过 6 个附件上限
+    const eight = Array.from({ length: 8 }, (_, i) => `[g${i}](${workPdf})`).join(" ");
+    const r2 = await prepareBuiltinReplyAttachments(eight, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "same000000000001", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(r2.text).toContain("[g5](/api/files/same000000000001)");
+    expect(r2.text).toContain(`g6(文件未上传:超过 6 个附件上限;路径 ${workPdf})`);
+    expect(r2.text).toContain(`g7(文件未上传:超过 6 个附件上限;路径 ${workPdf})`);
+
+    // Windows drive letters normalized in scan when windows=true
+    const winLinks = scanReplyAttachmentRefs(
+      `[a](C:/Users/u/r.pdf) [b](/D:/work/a%20b.png) [c](file:///E:/dir/x.txt)`,
+      { windows: true },
+    );
+    expect(winLinks.map((x) => (x.kind === "local_path" ? x.path : ""))).toEqual([
+      "C:\\Users\\u\\r.pdf",
+      "D:\\work\\a b.png",
+      "E:\\dir\\x.txt",
     ]);
   });
 
-  test("scanReplyAttachmentRefs ignores slash commands, bare local paths, and backticked local paths", () => {
-    expect(scanReplyAttachmentRefs("用 /plan 或 /compact 即可，别用 /api/status")).toEqual([]);
-    expect(scanReplyAttachmentRefs("看 `.anet/nodes/x/config.json` 或 /home/u/work/a.png 或 secrets.env")).toEqual([]);
+  test("Point 6: ~/.grok/images, ~/.grok/sessions, ~/.anet/cache/attachments allow media/PDF only & check dotfiles only below root", () => {
+    const roots = resolveBuiltinUploadRoots({ cwd: workDir, home: fakeHome, alias: "pigeon3", includeHome: true });
+    const opts = { home: fakeHome };
+
+    // Allowed media/PDF directly under the 3 roots
+    expect(readSafeLocalFile(grokImgPng, roots, 1024 * 1024, opts)).toMatchObject({ ok: true, name: "poster.png", mime: "image/png" });
+    expect(readSafeLocalFile(grokSessionPdf, roots, 1024 * 1024, opts)).toMatchObject({ ok: true, name: "export.pdf", mime: "application/pdf" });
+    expect(readSafeLocalFile(anetCacheJpg, roots, 1024 * 1024, opts)).toMatchObject({ ok: true, name: "cached.jpg", mime: "image/jpeg" });
+
+    // Non-media extensions under those 3 roots are refused
+    expect(readSafeLocalFile(grokSessionJson, roots, 1024 * 1024, opts)).toMatchObject({ ok: false, error: "disallowed_ext" });
+    expect(readSafeLocalFile(anetCacheTxt, roots, 1024 * 1024, opts)).toMatchObject({ ok: false, error: "disallowed_ext" });
+
+    // Dot-dir below the special root and sensitive names below the special root are STILL denied
+    expect(readSafeLocalFile(grokImgHiddenPng, roots, 1024 * 1024, opts)).toMatchObject({ ok: false, error: "sensitive_denied" });
+    expect(readSafeLocalFile(grokImgSecretPng, roots, 1024 * 1024, opts)).toMatchObject({ ok: false, error: "sensitive_denied" });
+  });
+
+  test("Point 7: replacements always keep [name](/api/files/<id>) link format (bare, backticked, and markdown)", async () => {
+    const text = "裸 /api/files/1625b2bc12345678 与反引号 `/api/files/1625b2bc12345678` 与链接 [1625b2bc12345678](/api/files/1625b2bc12345678)";
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      fetchMeta: async (id) => ({ type: "file", file_id: id, name: "1625b2bc12345678", mime: "image/jpeg", size: 42 }),
+    });
+    expect(res.text).toBe(
+      "裸 [1625b2bc12345678.jpg](/api/files/1625b2bc12345678) 与反引号 [1625b2bc12345678.jpg](/api/files/1625b2bc12345678) 与链接 [1625b2bc12345678.jpg](/api/files/1625b2bc12345678)",
+    );
+    expect(res.attachments).toEqual([
+      { type: "file", file_id: "1625b2bc12345678", name: "1625b2bc12345678.jpg", mime: "image/jpeg", size: 42 },
+    ]);
+  });
+});
+
+describe("#5916 Point 8–13: Inline code, bare boundaries, expanded deny list, nodeDir/configFilePath, hardlink, Windows ADS", () => {
+  test("Point 8: inline code span reserved first; `[x](/.../r.pdf)` is NEVER uploaded; only exact `/api/files/<id>` is handled", async () => {
+    let uploads = 0;
+    const text = `示例 \`[报告](${workPdf})\` 与 \`curl -o a https://hub.example.test/api/files/1625b2bc12345678\` 与 \`/api/files/abcdef1234567890\``;
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      fetchMeta: async (id) => ({ type: "file", file_id: id, name: "shot.png", mime: "image/png", size: 10 }),
+      uploadBytes: async () => { uploads += 1; return null; },
+    });
+    expect(uploads).toBe(0);
+    expect(res.text).toContain(`\`[报告](${workPdf})\``);
+    expect(res.text).toContain("`curl -o a https://hub.example.test/api/files/1625b2bc12345678`");
+    expect(res.text).toContain("[shot.png](/api/files/abcdef1234567890)");
+    expect(res.attachments.map((a) => a.file_id)).toEqual(["abcdef1234567890"]);
+  });
+
+  test("Point 9: bare relative /api/files/<id> requires whitespace/edge/CJK punctuation boundaries; bare full HTTP URL attaches without rewriting", async () => {
+    const text = [
+      "看/api/files/badleft12345678 应忽略",
+      "url=/api/files/badeq1234567890 应忽略",
+      "\"/api/files/badquote1234567\" 应忽略",
+      "好，/api/files/goodcjk12345678。",
+      "curl -o a https://hub.example.test/api/files/fullhttp12345678",
+    ].join("\n");
+
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      fetchMeta: async (id) => ({ type: "file", file_id: id, name: `${id}.png`, mime: "image/png", size: 10 }),
+    });
+
+    expect(res.attachments.map((a) => a.file_id).sort()).toEqual(["fullhttp12345678", "goodcjk12345678"]);
+    expect(res.text).toContain("看/api/files/badleft12345678 应忽略");
+    expect(res.text).toContain("url=/api/files/badeq1234567890 应忽略");
+    expect(res.text).toContain("\"/api/files/badquote1234567\" 应忽略");
+    expect(res.text).toContain("好，[goodcjk12345678.png](/api/files/goodcjk12345678)。");
+    // Bare full HTTP URL text MUST NOT be modified!
+    expect(res.text).toContain("curl -o a https://hub.example.test/api/files/fullhttp12345678");
+  });
+
+  test("Point 10: expanded deny list (keys/certs/db/sqlite/wallet/dirs/per-segment secrets) + word-boundary token (tokenizer.md allowed!)", () => {
+    const mustDeny = [
+      anetConfig, dotEnv, secretsEnv, nodeSecretsJson, scopedSecretsJson, tokenFile, credFile,
+      pemFile, keyFile, idRsaFile, idEd25519File, idEcdsaFile, authJsonFile, appDbFile,
+      sqliteFile, walletDatFile, serviceAccountFile, secretsDirFile, credentialsDirFile,
+      gitHead, sshConfig, gnupgFile, hiddenPdf,
+      "/w/password_list.txt", "/w/passwd", "/w/kubeconfig", "/w/a.p12", "/w/a.pfx",
+      "/w/a.jks", "/w/a.kdbx", "/w/a.ppk", "/w/apikey_prod.txt", "/w/hub.sqlite-wal",
+      "/w/passwords/doc.pdf", "/w/passwd/doc.pdf", "/w/apikeys/doc.pdf",
+      "/w/token.txt", "/w/tokens.json", "/w/my-token.txt", "/w/tokens/a.txt",
+      "/Users/u/AppData/Local/a.txt", "/Users/u/Library/Keychains/login.keychain",
+    ];
+    for (const p of mustDeny) {
+      expect(isSensitiveDeniedPath(p)).toBe(true);
+    }
+
+    // tokenizer.md MUST NOT be falsely blocked!
+    expect(isSensitiveDeniedPath(workTokenizerMd)).toBe(false);
+    expect(isSensitiveDeniedPath("/w/tokenization.pdf")).toBe(false);
+    expect(isSensitiveDeniedPath("/w/bpe-tokenizer.md")).toBe(false);
+    expect(readSafeLocalFile(workTokenizerMd, [workDir])).toMatchObject({ ok: true, name: "tokenizer.md" });
+  });
+
+  test("Point 11: nodeDir (non-.anet name + realpath) and configFilePath are unconditionally denied", () => {
+    const symlinkToNodeDir = join(sandbox, "node-link");
+    symlinkSync(customNodeDir, symlinkToNodeDir);
+    const viaReal = join(customNodeDir, "state.txt");
+    const viaLinkDir = join(symlinkToNodeDir, "state.txt");
+
+    expect(readSafeLocalFile(viaReal, [customNodeDir, sandbox], 1024 * 1024, { nodeDir: customNodeDir }))
+      .toMatchObject({ ok: false, error: "sensitive_denied", message: "出于安全没有上传" });
+    expect(readSafeLocalFile(viaLinkDir, [symlinkToNodeDir, sandbox], 1024 * 1024, { nodeDir: customNodeDir }))
+      .toMatchObject({ ok: false, error: "sensitive_denied", message: "出于安全没有上传" });
+    expect(readSafeLocalFile(customConfigFile, [workDir], 1024 * 1024, { configFilePath: customConfigFile }))
+      .toMatchObject({ ok: false, error: "sensitive_denied", message: "出于安全没有上传" });
+    rmSync(symlinkToNodeDir, { force: true });
+  });
+
+  test("Point 12: hardlink (fstat nlink > 1) is rejected with reason", async () => {
+    expect(readSafeLocalFile(hardlinkCopy, [workDir])).toMatchObject({
+      ok: false,
+      error: "hardlink",
+      message: "不允许硬链接",
+    });
+    const res = await prepareBuiltinReplyAttachments(`[硬链](${hardlinkCopy})`, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+    });
+    expect(res.uploaded).toBe(0);
+    expect(res.text).toContain(`硬链(文件未上传:不允许硬链接;路径 ${hardlinkCopy})`);
+  });
+
+  test("Point 13: Windows ADS colon, trailing dot/space rejected; canonicalizeRealPath uses realpathSync.native", () => {
+    expect(hasUnsafeWindowsPath("C:\\work\\a.txt:hidden", true)).toBe(true);
+    expect(hasUnsafeWindowsPath("C:\\work\\a.txt::$DATA", true)).toBe(true);
+    expect(hasUnsafeWindowsPath("C:\\work\\secrets.env.", true)).toBe(true);
+    expect(hasUnsafeWindowsPath("C:\\work\\secrets.env ", true)).toBe(true);
+    expect(hasUnsafeWindowsPath("C:\\work\\dir \\a.txt", true)).toBe(true);
+    expect(hasUnsafeWindowsPath("C:\\work\\dir.\\a.txt", true)).toBe(true);
+    expect(hasUnsafeWindowsPath("C:\\work\\report.pdf", true)).toBe(false);
+    // canonicalizeRealPath resolves real file cleanly
+    expect(canonicalizeRealPath(workPdf)).toBe(canonicalizeRealPath(symlinkInternal));
+  });
+
+  test("extensionless local file sniffs magic bytes/JSON and completes extension", async () => {
+    expect(ensureFilenameExtension("1625b2bc", "image/jpeg")).toBe("1625b2bc.jpg");
+    expect(sniffMimeFromBytes(PNG_BYTES, "capture_01")).toBe("image/png");
+    const seen: Array<{ name: string; mime: string }> = [];
+    const res = await prepareBuiltinReplyAttachments(
+      `![图](${workNoExtPng}) [数](${workNoExtJson})`,
+      {
+        hubUrl: "https://hub.example.test",
+        authToken: "ntok_test",
+        allowedRoots: [workDir],
+        uploadBytes: async (f) => {
+          seen.push({ name: f.name, mime: f.mime });
+          return { type: "file", file_id: `noext0000000000${seen.length}`, name: f.name, mime: f.mime, size: f.size };
+        },
+      },
+    );
+    expect(seen).toEqual([
+      { name: "capture_01.png", mime: "image/png" },
+      { name: "summary_data.json", mime: "application/json" },
+    ]);
+    expect(res.attachments.map((a) => a.name)).toEqual(["capture_01.png", "summary_data.json"]);
+  });
+
+  test("symlinks (escape, internal, symlink dir) are rejected without uploading", () => {
+    expect(readSafeLocalFile(symlinkEscape, [workDir])).toMatchObject({ ok: false, error: "symlink" });
+    expect(readSafeLocalFile(symlinkInternal, [workDir])).toMatchObject({ ok: false, error: "symlink" });
+    expect(readSafeLocalFile(join(symlinkDir, "shot.png"), [workDir])).toMatchObject({ ok: false, error: "symlink" });
+    expect(readSafeLocalFile(workEmpty, [workDir])).toMatchObject({ ok: false, error: "empty" });
+  });
+});
+
+describe("#5916 Point 14 & 15: redirect:manual, cap 20, size cap omit, and attachment-rejection retry", () => {
+  test("Point 14: fetchHubFileMetadata sends redirect:'manual' on both GET /direct and HEAD fallback and treats 3xx as not found", async () => {
+    const redirects: Array<string | undefined> = [];
+    const res302 = await fetchHubFileMetadata("1625b2bc12345678", {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_secret",
+      fetch: (async (_u: any, init?: any) => {
+        redirects.push(init?.redirect);
+        return new Response(null, { status: 302, headers: { Location: "https://evil.example/steal" } });
+      }) as unknown as typeof fetch,
+    });
+    expect(res302).toBeNull();
+    expect(redirects).toEqual(["manual"]);
+
+    // Legacy 404 on /direct → HEAD fallback also sets redirect:'manual' and treats 302 as null
+    const headRedirects: Array<string | undefined> = [];
+    const resHead302 = await fetchHubFileMetadata("1625b2bc12345678", {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_secret",
+      fetch: (async (u: any, init?: any) => {
+        headRedirects.push(init?.redirect);
+        if (String(u).endsWith("/direct")) return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } });
+        return new Response(null, { status: 302, headers: { Location: "https://s3.example/presigned" } });
+      }) as unknown as typeof fetch,
+    });
+    expect(resHead302).toBeNull();
+    expect(headRedirects).toEqual(["manual", "manual"]);
+  });
+
+  test("Point 15a: MCP existing + new attachments capped at 20 with existing priority; oversize metadata omits size", async () => {
+    const existing = Array.from({ length: 19 }, (_, i) => ({
+      type: "file",
+      file_id: `ex000000000000${String(i).padStart(2, "0")}`,
+      name: `e${i}.png`,
+      mime: "image/png",
+      size: 10,
+    }));
+
+    const enriched: any = await enrichSendReplyArgsWithAttachments(
+      {
+        alias: "boss",
+        text: "/api/files/new000000000001 /api/files/new000000000002 /api/files/new000000000003",
+        attachments: existing,
+      },
+      {
+        hubUrl: "https://hub.example.test",
+        authToken: "ntok_test",
+        cwd: workDir,
+        maxAttachmentSizeBytes: 1000,
+        fetchMeta: async (id) => ({ type: "file", file_id: id, name: `${id}.png`, mime: "image/png", size: 9999 }),
+      },
+    );
+
+    expect(enriched.attachments.length).toBe(HUB_MAX_ATTACHMENTS);
+    expect(enriched.attachments.slice(0, 19)).toEqual(existing);
+    // Oversize metadata (9999 > 1000) omits `size`
+    expect(enriched.attachments[19]).toEqual({
+      type: "file",
+      file_id: "new000000000001",
+      name: "new000000000001.png",
+      mime: "image/png",
+    });
+    expect("size" in enriched.attachments[19]).toBe(false);
+  });
+
+  test("Point 15b: MCP send_reply retries once with original args when Hub rejects attachments", async () => {
+    const forwarded: any[] = [];
+    const originalArgs = { alias: "boss", text: "图 /api/files/1625b2bc12345678" };
+    const result = await forwardSendReplyWithAttachmentFallback(
+      originalArgs,
+      {
+        hubUrl: "https://hub.example.test",
+        authToken: "ntok_test",
+        cwd: workDir,
+        fetchMeta: async (id) => ({ type: "file", file_id: id, name: "pic.jpg", mime: "image/jpeg", size: 12 }),
+      },
+      async (payload) => {
+        forwarded.push(payload);
+        if (forwarded.length === 1) {
+          return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: "bad_attachments", message: "size invalid" }) }] };
+        }
+        return { content: [{ type: "text", text: JSON.stringify({ ok: true, message_id: "m_retry_ok" }) }] };
+      },
+    );
+
+    expect(forwarded.length).toBe(2);
+    expect(forwarded[0].attachments?.length).toBe(1);
+    expect(forwarded[1]).toEqual(originalArgs);
+    expect(JSON.parse(result.content[0].text)).toEqual({ ok: true, message_id: "m_retry_ok" });
+  });
+});
+
+describe("#5916 cli.ts sendReply real end-to-end flow + wiring contract", () => {
+  test("real sendReply flow via deliverReplyWithAttachments against local mock Hub: uploads, resolves metadata, and falls back on bad_attachments", async () => {
+    const calls: Array<{ path: string; body?: any }> = [];
+    let rejectFirstWithAttachments = false;
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        calls.push({ path: `${req.method} ${url.pathname}` });
+        if (url.pathname === "/api/storage/config") {
+          return Response.json({ ok: true, enabled: false });
+        }
+        if (url.pathname === "/api/files/1625b2bc12345678/direct") {
+          return Response.json({
+            ok: true,
+            mode: "hub",
+            file_id: "1625b2bc12345678",
+            name: "1625b2bc12345678",
+            mime: "image/jpeg",
+            size: 2048,
+          });
+        }
+        if (url.pathname === "/api/uploads/presign") {
+          return Response.json({ ok: false, error: "not_configured" }, { status: 404 });
+        }
+        if (url.pathname === "/api/upload") {
+          return Response.json({
+            ok: true,
+            file_id: "uploaded12345678",
+            name: "r.pdf",
+            mime: "application/pdf",
+            size: PDF_BYTES.byteLength,
+          });
+        }
+        return Response.json({ ok: false }, { status: 404 });
+      },
+    });
+
+    try {
+      const hubUrl = `http://127.0.0.1:${server.port}`;
+      const sentPayloads: any[] = [];
+
+      const runSendReply = (rawMessage: string) => deliverReplyWithAttachments(
+        { target: "boss", message: rawMessage, taskId: "task_1", failed: false, fromAlias: "pigeon3" },
+        {
+          prepareAttachments: (text) => prepareBuiltinReplyAttachments(text, {
+            hubUrl,
+            authToken: "ntok_e2e",
+            cwd: workDir,
+            home: fakeHome,
+            alias: "pigeon3",
+            nodeDir: customNodeDir,
+            configFilePath: customConfigFile,
+            includeHome: true,
+            probeMaxBytes: () => probeHubStorageUploadLimit({ hubUrl, authToken: "ntok_e2e" }),
+          }),
+          sendWithAttachments: async (text, attachments) => {
+            sentPayloads.push({ kind: "with_att", text, attachments });
+            if (rejectFirstWithAttachments) {
+              rejectFirstWithAttachments = false;
+              throw new Error("bad_attachments: attachments[0].size exceeds cap");
+            }
+            return { route: "atomic" as const, payload: { ok: true, message_id: "msg_att" } };
+          },
+          sendWithoutAttachments: async (text) => {
+            sentPayloads.push({ kind: "plain", text });
+            return { route: "atomic" as const, payload: { ok: true, message_id: "msg_plain" } };
+          },
+        },
+      );
+
+      // 1) Happy path: resolves /api/files/<id> + uploads ~/Desktop/r.pdf + blocks configFilePath
+      const msg1 = `看图 /api/files/1625b2bc12345678 以及 [桌面报告](${desktopPdf}) 与 [配置](${customConfigFile})`;
+      const res1 = await runSendReply(msg1);
+      expect(res1.payload.message_id).toBe("msg_att");
+      expect(sentPayloads[0].kind).toBe("with_att");
+      expect(sentPayloads[0].text).toContain("[1625b2bc12345678.jpg](/api/files/1625b2bc12345678)");
+      expect(sentPayloads[0].text).toContain("[桌面报告](/api/files/uploaded12345678)");
+      expect(sentPayloads[0].text).toContain(`配置(文件未上传:出于安全没有上传;路径 ${customConfigFile})`);
+      expect(sentPayloads[0].attachments).toEqual([
+        { type: "file", file_id: "1625b2bc12345678", name: "1625b2bc12345678.jpg", mime: "image/jpeg", size: 2048 },
+        { type: "file", file_id: "uploaded12345678", name: "r.pdf", mime: "application/pdf", size: PDF_BYTES.byteLength },
+      ]);
+
+      // 2) Fallback path: Hub rejects attachments → retries once with ORIGINAL message without auto-attachments
+      rejectFirstWithAttachments = true;
+      const msg2 = "附图 /api/files/1625b2bc12345678";
+      const res2 = await runSendReply(msg2);
+      expect(res2.payload.message_id).toBe("msg_plain");
+      expect(sentPayloads[1].kind).toBe("with_att");
+      expect(sentPayloads[2]).toEqual({ kind: "plain", text: msg2 });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("cli.ts sendReply & prepareReplyAttachments wiring contract", () => {
+    const cliSrc = readFileSync(join(import.meta.dir, "..", "cli.ts"), "utf-8");
+    expect(cliSrc).toContain("deliverReplyWithAttachments(");
+    expect(cliSrc).toContain("includeHome: true");
+    expect(cliSrc).toContain("nodeDir: NODE_DIR || undefined");
+    expect(cliSrc).toContain("configFilePath: configFilePath || undefined");
+    expect(cliSrc).toContain("probeHubStorageUploadLimit");
+    expect(cliSrc).toContain("metaBudgetMs: REPLY_ATTACHMENTS_META_BUDGET_MS");
+    expect(cliSrc).toContain("uploadTimeoutMs: REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS");
+    expect(cliSrc).toContain("isAttachmentRejectionError");
   });
 });

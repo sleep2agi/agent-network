@@ -1,54 +1,79 @@
 /**
- * #5916 — Lightweight built-in reply attachment processor for agent-node.
+ * #5916 — Built-in reply attachment processor for agent-node.
  *
- * Runs at the unified outbound reply exit before `send_reply`:
- *   1. `/api/files/<id>` references in text → single metadata lookup on Hub
- *      (`GET /api/files/:id/direct`, HEAD fallback for legacy Hubs) → emits
- *      structured `attachments` (`{ type: "file", file_id, name, mime, size }`)
- *      and replaces raw path references with readable text.
- *   2. Local file paths in text (Markdown link/image syntax `[name](path)` /
- *      `![name](path)` ONLY — backticks and bare paths are never auto-uploaded)
- *      restricted strictly to the node working directory + existing controlled
- *      upload roots, with an unconditional sensitive-path hard deny-list
- *      (`.anet/`, `.git/`, `.ssh/`, `.gnupg/`, dot-prefixed entries, `*.env`,
- *      `*secret*`, `*token*`, `*credential*`, `*.pem`, `*.key`, `id_rsa*`,
- *      `node-secrets.json`, `scoped-secrets.json`, `.anet/.../config.json`)
- *      and rejecting all symlinks and out-of-root paths → reads via
- *      O_NOFOLLOW + same-fd bounded read, uploads via existing storage relay /
- *      `/api/upload`, attaches with original filename.
- *   3. Extensionless filenames are completed from MIME (and local extensionless
- *      files sniff magic bytes / UTF-8 text to infer MIME before upload).
- *   4. Zero config, zero new tools, zero prompt changes; any failure or timeout
- *      degrades silently to plain text without blocking or delaying a reply
- *      past the 2-second hard budget.
+ * Unified outbound attachment pipeline before `send_reply`:
+ *   1. `/api/files/<id>` references (Markdown links/images, exact inline-code
+ *      `/api/files/<id>`, bare relative paths bounded by whitespace/line edge/CJK
+ *      punctuation, and bare same-origin Hub HTTP URLs) → deduplicated Hub metadata
+ *      lookup (`GET /api/files/:id/direct` with `redirect:"manual"`, legacy HEAD
+ *      fallback) bounded by a 2s hard budget; failures degrade silently to plain text.
+ *      Rewrites relative/Markdown refs to `[name](/api/files/<id>)`; bare full HTTP
+ *      URLs attach metadata without rewriting text.
+ *   2. Local file paths (Markdown link/image syntax `[name](path)` / `![name](path)`
+ *      ONLY; inline code and bare text are never auto-uploaded) → validated against
+ *      allowed roots, unconditional sensitive-path hard deny-list, `nodeDir` /
+ *      `configFilePath` denial, Windows ADS / trailing dot-space / `realpathSync.native`
+ *      checks, symlink & hardlink (`fstat.nlink > 1`) rejection, and uploaded with
+ *      a 120s timeout + Hub-probed size limit. Failed local links are annotated inline
+ *      in main's `label(文件未上传:原因;路径 ...)` format (denied sensitive paths use
+ *      a generic `出于安全没有上传` reason without disclosing rule details).
+ *   3. Extensionless filenames are completed from MIME (local extensionless files
+ *      sniff magic bytes / UTF-8 JSON/text before upload).
+ *   4. Zero config, zero new tools, zero prompt changes; plain-text replies take the
+ *      0ms / 0-I/O fast path; attachment-rejected `send_reply` retries once with the
+ *      original text without auto-attachments so replies are never dropped.
  */
 
-import { lstatSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  readlinkSync,
+  realpathSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CONTROLLED_UPLOAD_MAX_BYTES,
+  CONTROLLED_UPLOAD_READ_CHUNK,
   defaultControlledUploadRoots,
   normalizeUploadName,
-  openFstatBoundedReadControlledFile,
 } from "../controlled-upload";
 import { uploadBufferViaStorageRelay } from "./direct-storage";
 import { decodeLinkPath, mimeFor, normalizeWin32Path } from "./reply-file-links";
 
-export const REPLY_ATTACHMENTS_BUDGET_MS = 2_000;
+/** Hard total latency budget for `/api/files/<id>` metadata lookups only. */
+export const REPLY_ATTACHMENTS_META_BUDGET_MS = 2_000;
+/** Legacy alias kept for compatibility. */
+export const REPLY_ATTACHMENTS_BUDGET_MS = REPLY_ATTACHMENTS_META_BUDGET_MS;
+/** Per-file upload timeout matching main's 120s upload path. */
+export const REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS = 120_000;
+/** Max succeeded local file uploads per reply (failed links do not consume quota). */
 export const REPLY_ATTACHMENTS_MAX_COUNT = 6;
-export const REPLY_ATTACHMENTS_MAX_SCAN = 24;
+/** Max link scan cap matching #3820/#3821. */
+export const REPLY_ATTACHMENTS_MAX_SCAN = 50;
+/** Fallback single-file size cap when Hub storage limit is not probed. */
 export const REPLY_ATTACHMENTS_MAX_BYTES = CONTROLLED_UPLOAD_MAX_BYTES;
+/** Hub `validateAttachments` hard array cap. */
+export const HUB_MAX_ATTACHMENTS = 20;
+/** Hub `validateAttachments` max `size` field ceiling (`MAX_REMOTE_UPLOAD_BYTES`). */
+export const HUB_ATTACHMENT_MAX_SIZE_BYTES = 500 * 1024 * 1024;
 
 const FILE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const SAFE_EXT_RE = /\.[A-Za-z0-9]{1,16}$/;
+const TOKEN_WORD_RE = /(?:^|[_\-.])tokens?(?=$|[_\-.0-9])/i;
+const BARE_BOUNDARY_RE = /[\s，。、；：！？「」『』【】（）《》〈〉]/;
 
 export interface ReplyFileAttachment {
   type: "file";
   file_id: string;
   name: string;
   mime: string;
-  size: number;
+  size?: number;
 }
 
 const MIME_TO_EXT: Record<string, string> = {
@@ -85,15 +110,36 @@ const EXTRA_EXT_TO_MIME: Record<string, string> = {
   ".bmp": "image/bmp",
   ".svg": "image/svg+xml",
   ".heic": "image/heic",
+  ".heif": "image/heif",
   ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
   ".xml": "application/xml",
   ".gz": "application/gzip",
   ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".m4v": "video/mp4",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
   ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
+  ".aac": "audio/aac",
+  ".opus": "audio/opus",
   ".log": "text/plain",
   ".yaml": "text/plain",
   ".yml": "text/plain",
 };
+
+/** Extensions permitted inside the 3 media/cache dot-roots (`~/.grok/images`, `~/.grok/sessions`, `~/.anet/cache/attachments`). */
+const MEDIA_AND_PDF_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".heic", ".heif", ".avif", ".ico", ".tif", ".tiff",
+  ".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi",
+  ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus",
+  ".pdf",
+]);
 
 export function normalizeMime(mime: string | undefined | null): string {
   if (!mime || typeof mime !== "string") return "application/octet-stream";
@@ -201,24 +247,57 @@ export function sniffMimeFromBytes(bytes: Uint8Array, name?: string): string {
   return "application/octet-stream";
 }
 
+/** Use `realpathSync.native` when available (expands Windows 8.3 short names). */
+export function canonicalizeRealPath(filePath: string): string {
+  const nativeFn = (realpathSync as typeof realpathSync & { native?: (p: string) => string }).native;
+  return typeof nativeFn === "function" ? nativeFn(filePath) : realpathSync(filePath);
+}
+
+/**
+ * Windows-specific path hygiene:
+ * - Reject Alternate Data Streams (`:` anywhere outside the leading drive letter `C:`).
+ * - Reject any path segment ending with `.` or space (Windows strips trailing dots/spaces).
+ */
+export function hasUnsafeWindowsPath(filePath: string, isWin: boolean = process.platform === "win32"): boolean {
+  if (!isWin || !filePath) return false;
+  const remainder = filePath.replace(/^\/?[A-Za-z]:/, "");
+  if (remainder.includes(":")) return true;
+  for (const seg of remainder.split(/[\\/]+/)) {
+    if (!seg || seg === "." || seg === "..") continue;
+    if (/[. ]$/.test(seg)) return true;
+  }
+  return false;
+}
+
+export function defaultMediaOnlyRoots(home: string = homedir()): string[] {
+  return [
+    join(home, ".grok", "images"),
+    join(home, ".grok", "sessions"),
+    join(home, ".anet", "cache", "attachments"),
+  ];
+}
+
 export function resolveBuiltinUploadRoots(opts: {
   cwd?: string;
   home?: string;
   alias?: string;
-  nodeDir?: string;
   env?: NodeJS.ProcessEnv;
+  /** `true` for cli.ts `sendReply` / late replies (keeps cwd + homedir); `false` for MCP `send_reply`. */
+  includeHome?: boolean;
 } = {}): string[] {
   const cwd = opts.cwd ?? process.cwd();
+  const home = opts.home ?? homedir();
+  // Intentionally omit `nodeDir` here (nodeDir is unconditionally hard-denied anyway).
   const controlled = defaultControlledUploadRoots({
-    home: opts.home,
+    home,
     alias: opts.alias,
-    nodeDir: opts.nodeDir,
     cwd,
     env: opts.env,
   });
+  const candidates = opts.includeHome ? [cwd, home, ...controlled] : [cwd, ...controlled];
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const r of [cwd, ...controlled]) {
+  for (const r of candidates) {
     const trimmed = r?.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
@@ -227,48 +306,99 @@ export function resolveBuiltinUploadRoots(opts: {
   return out;
 }
 
+export type SafeLocalFileError =
+  | "invalid_path"
+  | "sensitive_denied"
+  | "not_found"
+  | "symlink"
+  | "hardlink"
+  | "outside_roots"
+  | "disallowed_ext"
+  | "not_regular"
+  | "empty"
+  | "too_large"
+  | "read_failed";
+
 export type SafeLocalFileRead =
   | { ok: true; bytes: Buffer; size: number; realPath: string; name: string; mime: string }
-  | { ok: false; error: "invalid_path" | "sensitive_denied" | "not_found" | "symlink" | "outside_roots" | "not_regular" | "empty" | "too_large" | "read_failed"; message: string };
+  | { ok: false; error: SafeLocalFileError; message: string };
 
-const DENIED_PATH_SEGMENTS = new Set([".anet", ".git", ".ssh", ".gnupg"]);
-const DENIED_BASENAMES = new Set(["node-secrets.json", "scoped-secrets.json"]);
+const DENIED_PATH_SEGMENTS = new Set([".anet", ".git", ".ssh", ".gnupg", "appdata"]);
+const DENIED_SEGMENT_SUBSTRINGS = ["secret", "credential", "password", "passwd", "apikey"];
+const DENIED_BASENAMES = new Set([
+  "node-secrets.json",
+  "scoped-secrets.json",
+  "auth.json",
+  "wallet.dat",
+  "kubeconfig",
+  "passwd",
+]);
+const DENIED_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".ppk", ".db"];
 
 /**
  * Unconditional hard deny-list for local auto-upload (independent of allowed roots).
- * Any match on any path component or basename rejects immediately before reading/uploading.
+ * - Per-segment: `.anet`, `.git`, `.ssh`, `.gnupg`, `AppData`, `Library/Keychains`,
+ *   dot-prefixed dirs/files, `*secret*`, `*credential*`, `*password*`, `*passwd*`,
+ *   `*apikey*`, word-boundary `token`/`tokens`/`*_token*`/`*-token*` (does NOT
+ *   flag `tokenizer.md`).
+ * - Basename: `*.env` (`.env*`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`,
+ *   `*.kdbx`, `*.ppk`, `*.db`, `*.sqlite*`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`,
+ *   `service-account*.json`, `node-secrets.json`, `scoped-secrets.json`,
+ *   `auth.json`, `wallet.dat`, `kubeconfig`, `passwd`, `.anet/.../config.json`.
  */
 export function isSensitiveDeniedPath(filePath: string): boolean {
   if (!filePath || typeof filePath !== "string") return true;
-  const segments = filePath.split(/[\\/]+/).filter(Boolean);
+  const cleaned = filePath.replace(/^\/?[A-Za-z]:/, "");
+  const segments = cleaned.split(/[\\/]+/).filter(Boolean);
   if (segments.length === 0) return true;
 
   let underAnet = false;
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
     const lower = seg.toLowerCase();
     if (lower === ".anet") underAnet = true;
     if (DENIED_PATH_SEGMENTS.has(lower)) return true;
     if (seg.startsWith(".")) return true;
+    if (lower === "library" && segments[i + 1]?.toLowerCase() === "keychains") return true;
+    for (const sub of DENIED_SEGMENT_SUBSTRINGS) {
+      if (lower.includes(sub)) return true;
+    }
+    if (TOKEN_WORD_RE.test(seg)) return true;
   }
 
   const base = segments[segments.length - 1]!.toLowerCase();
   if (DENIED_BASENAMES.has(base)) return true;
   if (underAnet && base === "config.json") return true;
   if (base === ".env" || base.endsWith(".env") || /\.env\.[^/\\]+$/.test(base)) return true;
-  if (base.includes("secret") || base.includes("token") || base.includes("credential")) return true;
-  if (base.endsWith(".pem") || base.endsWith(".key")) return true;
-  if (base.startsWith("id_rsa")) return true;
+  for (const ext of DENIED_EXTENSIONS) {
+    if (base.endsWith(ext)) return true;
+  }
+  if (/\.sqlite(?:[^/\\]*)$/i.test(base)) return true;
+  if (base.startsWith("id_rsa") || base.startsWith("id_ed25519") || base.startsWith("id_ecdsa")) return true;
+  if (/^service-account.*\.json$/i.test(base)) return true;
   return false;
 }
 
-function isStrictlyInsideRoot(candidate: string, root: string): boolean {
-  const rel = relative(root, candidate);
+function normCompare(p: string, isWin: boolean): string {
+  return isWin ? p.toLowerCase() : p;
+}
+
+function isSameOrInsideDir(candidate: string, dir: string, isWin: boolean): boolean {
+  const c = normCompare(candidate, isWin);
+  const d = normCompare(dir, isWin);
+  if (c === d) return true;
+  const rel = relative(d, c);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-/**
- * Check that no path component strictly below `baseRoot` down to `fullPath` is a symlink.
- */
+function isStrictlyInsideRoot(candidate: string, root: string, isWin: boolean): boolean {
+  const c = normCompare(candidate, isWin);
+  const r = normCompare(root, isWin);
+  const rel = relative(r, c);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Check that no path component strictly below `baseRoot` down to `fullPath` is a symlink. */
 function hasSymlinkComponentBelowRoot(fullPath: string, baseRoot: string): boolean {
   const rel = relative(baseRoot, fullPath);
   if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return true;
@@ -285,101 +415,263 @@ function hasSymlinkComponentBelowRoot(fullPath: string, baseRoot: string): boole
   return false;
 }
 
+function collectResolvedPaths(raw?: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const out = new Set<string>();
+  const abs = resolve(raw.trim());
+  out.add(abs);
+  try { out.add(canonicalizeRealPath(abs)); } catch { /* may not exist yet */ }
+  return [...out];
+}
+
+function isUnderDeniedTargets(
+  candidate: string,
+  deniedDirs: readonly string[],
+  deniedFiles: readonly string[],
+  isWin: boolean,
+): boolean {
+  for (const d of deniedDirs) {
+    if (isSameOrInsideDir(candidate, d, isWin)) return true;
+  }
+  const cNorm = normCompare(candidate, isWin);
+  for (const f of deniedFiles) {
+    if (cNorm === normCompare(f, isWin)) return true;
+  }
+  return false;
+}
+
+function formatTooLargeReason(maxBytes: number): string {
+  if (maxBytes >= 1024 * 1024) return `超过 ${Math.round(maxBytes / 1024 / 1024)} MB 上限`;
+  return `超过 ${maxBytes} 字节上限`;
+}
+
+export interface ReadSafeLocalFileOptions {
+  home?: string;
+  nodeDir?: string;
+  configFilePath?: string;
+  mediaOnlyRoots?: readonly string[];
+  windows?: boolean;
+}
+
 /**
  * Strictly validate and read a local file inside `allowedRoots`:
- * - Rejects NUL bytes, non-absolute paths, symlinks (leaf or intermediate under root),
- *   out-of-root paths / `..` traversals, non-regular files, empty files, and files > maxBytes.
- * - Uses `openFstatBoundedReadControlledFile` (`O_NOFOLLOW` + same-fd `fstat` + bounded read).
+ * - Unconditionally denies `nodeDir` (raw + realpath), `configFilePath` (raw + realpath),
+ *   sensitive/secret/dotfile paths, Windows ADS & trailing dot/space.
+ * - For the 3 media/cache roots (`~/.grok/images`, `~/.grok/sessions`, `~/.anet/cache/attachments`),
+ *   dot-dir checks apply only below the root and only image/video/audio/PDF extensions are allowed.
+ * - Rejects symlinks (leaf + intermediate + `O_NOFOLLOW`) and hard links (`fstat.nlink > 1`).
+ * - Same-fd `openSync(O_NOFOLLOW)` → `fstatSync(fd)` → bounded `readSync(fd)`.
  */
 export function readSafeLocalFile(
   rawPath: string,
   allowedRoots: readonly string[],
   maxBytes: number = REPLY_ATTACHMENTS_MAX_BYTES,
+  opts: ReadSafeLocalFileOptions = {},
 ): SafeLocalFileRead {
+  const isWin = opts.windows ?? (process.platform === "win32");
   if (!rawPath || typeof rawPath !== "string" || rawPath.includes("\0")) {
-    return { ok: false, error: "invalid_path", message: "invalid or NUL path" };
+    return { ok: false, error: "invalid_path", message: "路径无效" };
   }
   const trimmed = rawPath.trim();
-  if (!trimmed || !isAbsolute(trimmed)) {
-    return { ok: false, error: "invalid_path", message: "absolute path required" };
+  if (!trimmed || !(isWin ? win32 : posix).isAbsolute(trimmed)) {
+    return { ok: false, error: "invalid_path", message: "路径无效" };
   }
+  if (hasUnsafeWindowsPath(trimmed, isWin)) {
+    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
+  }
+
   const absPath = resolve(trimmed);
-  if (isSensitiveDeniedPath(trimmed) || isSensitiveDeniedPath(absPath)) {
-    return { ok: false, error: "sensitive_denied", message: "sensitive or dotfile path denied" };
+  if (hasUnsafeWindowsPath(absPath, isWin)) {
+    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
+  }
+
+  // Unconditional nodeDir & configFilePath denial (independent of directory name).
+  const deniedDirs = collectResolvedPaths(opts.nodeDir);
+  const deniedFiles = collectResolvedPaths(opts.configFilePath);
+  if (isUnderDeniedTargets(absPath, deniedDirs, deniedFiles, isWin)) {
+    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
+  }
+
+  const mediaRootsRaw = opts.mediaOnlyRoots ?? defaultMediaOnlyRoots(opts.home);
+  const resolvedMediaRoots: Array<{ raw: string; real: string }> = [];
+  for (const mr of mediaRootsRaw) {
+    if (!mr) continue;
+    const rawAbs = resolve(mr);
+    let real = rawAbs;
+    try { real = canonicalizeRealPath(rawAbs); } catch { /* root may not exist */ }
+    resolvedMediaRoots.push({ raw: rawAbs, real });
+  }
+
+  const allowedSet = new Set<string>();
+  const resolvedAllowed: Array<{ raw: string; real: string; isMediaOnly: boolean }> = [];
+  for (const r of allowedRoots) {
+    if (!r) continue;
+    try {
+      const rootAbs = resolve(r);
+      const rootReal = canonicalizeRealPath(rootAbs);
+      const key = normCompare(rootReal, isWin);
+      if (allowedSet.has(key)) continue;
+      allowedSet.add(key);
+      const isMediaOnly = resolvedMediaRoots.some((mr) => isSameOrInsideDir(rootReal, mr.real, isWin));
+      resolvedAllowed.push({ raw: rootAbs, real: rootReal, isMediaOnly });
+    } catch {
+      /* ignore non-existent roots */
+    }
+  }
+  // Check media-only roots BEFORE broader roots (like homedir) so `~/.grok/images/a.png`
+  // matches `~/.grok/images` rather than `homedir`.
+  resolvedAllowed.sort((a, b) => Number(b.isMediaOnly) - Number(a.isMediaOnly) || b.real.length - a.real.length);
+
+  // Pre-stat sensitive check so sensitive non-existent paths never act as an existence oracle.
+  const preMediaMatch = resolvedAllowed.find((r) =>
+    r.isMediaOnly && (isStrictlyInsideRoot(absPath, r.raw, isWin) || isStrictlyInsideRoot(absPath, r.real, isWin)));
+  if (preMediaMatch) {
+    const base = isStrictlyInsideRoot(absPath, preMediaMatch.raw, isWin) ? preMediaMatch.raw : preMediaMatch.real;
+    const rel = relative(base, absPath);
+    if (isSensitiveDeniedPath(rel)) {
+      return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
+    }
+  } else if (isSensitiveDeniedPath(trimmed) || isSensitiveDeniedPath(absPath)) {
+    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
   }
 
   let leafStat;
   try {
     leafStat = lstatSync(absPath);
   } catch {
-    return { ok: false, error: "not_found", message: "file not found" };
+    return { ok: false, error: "not_found", message: "文件不存在" };
   }
   if (leafStat.isSymbolicLink()) {
-    return { ok: false, error: "symlink", message: "symlink rejected" };
+    return { ok: false, error: "symlink", message: "不允许软链接" };
   }
   if (!leafStat.isFile()) {
-    return { ok: false, error: "not_regular", message: "not a regular file" };
+    return { ok: false, error: "not_regular", message: "不是普通文件" };
+  }
+  if (typeof leafStat.nlink === "number" && leafStat.nlink > 1) {
+    return { ok: false, error: "hardlink", message: "不允许硬链接" };
   }
   if (leafStat.size <= 0) {
-    return { ok: false, error: "empty", message: "empty file" };
+    return { ok: false, error: "empty", message: "空文件" };
   }
   if (leafStat.size > maxBytes) {
-    return { ok: false, error: "too_large", message: "file exceeds size limit" };
+    return { ok: false, error: "too_large", message: formatTooLargeReason(maxBytes) };
   }
 
   let realPath: string;
   try {
-    realPath = realpathSync(absPath);
+    realPath = canonicalizeRealPath(absPath);
   } catch {
-    return { ok: false, error: "not_found", message: "cannot resolve realpath" };
+    return { ok: false, error: "not_found", message: "文件不存在" };
   }
-  if (isSensitiveDeniedPath(realPath)) {
-    return { ok: false, error: "sensitive_denied", message: "sensitive or dotfile realpath denied" };
+  if (hasUnsafeWindowsPath(realPath, isWin) || isUnderDeniedTargets(realPath, deniedDirs, deniedFiles, isWin)) {
+    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
   }
 
-  let matchedRoot: { raw: string; real: string } | null = null;
-  for (const r of allowedRoots) {
-    if (!r) continue;
-    try {
-      const rootAbs = resolve(r);
-      const rootReal = realpathSync(rootAbs);
-      if (isStrictlyInsideRoot(realPath, rootReal)) {
-        matchedRoot = { raw: rootAbs, real: rootReal };
-        break;
-      }
-    } catch {
-      /* ignore non-existent roots */
-    }
-  }
+  const matchedRoot = resolvedAllowed.find((r) => isStrictlyInsideRoot(realPath, r.real, isWin));
   if (!matchedRoot) {
-    return { ok: false, error: "outside_roots", message: "path outside allowed upload roots" };
+    return { ok: false, error: "outside_roots", message: "不在允许的目录内" };
   }
 
   // Reject symlink directories anywhere below the matched root (and external symlinks into root).
-  const checkBase = isStrictlyInsideRoot(absPath, matchedRoot.raw)
+  const checkBase = isStrictlyInsideRoot(absPath, matchedRoot.raw, isWin)
     ? matchedRoot.raw
-    : isStrictlyInsideRoot(absPath, matchedRoot.real)
+    : isStrictlyInsideRoot(absPath, matchedRoot.real, isWin)
       ? matchedRoot.real
       : null;
   if (!checkBase || hasSymlinkComponentBelowRoot(absPath, checkBase)) {
-    return { ok: false, error: "symlink", message: "symlink component rejected" };
+    return { ok: false, error: "symlink", message: "不允许软链接" };
   }
 
-  const read = openFstatBoundedReadControlledFile(realPath, [matchedRoot.real], maxBytes);
-  if (!read.ok) {
-    if (read.error === "path_symlink") return { ok: false, error: "symlink", message: read.message };
-    if (read.error === "path_untrusted") return { ok: false, error: "outside_roots", message: read.message };
-    if (read.error === "payload_too_large") return { ok: false, error: "too_large", message: read.message };
-    if (read.error === "path_empty") return { ok: false, error: "empty", message: read.message };
-    if (read.error === "path_not_regular") return { ok: false, error: "not_regular", message: read.message };
-    if (read.error === "path_not_found") return { ok: false, error: "not_found", message: read.message };
-    return { ok: false, error: "read_failed", message: read.message };
+  if (matchedRoot.isMediaOnly) {
+    const relReal = relative(matchedRoot.real, realPath);
+    if (isSensitiveDeniedPath(relReal)) {
+      return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
+    }
+    const ext = extname(realPath).toLowerCase();
+    if (!MEDIA_AND_PDF_EXTS.has(ext)) {
+      return { ok: false, error: "disallowed_ext", message: "文件类型不允许" };
+    }
+  } else if (isSensitiveDeniedPath(realPath)) {
+    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
   }
 
-  const rawName = basename(realPath);
-  const mime = sniffMimeFromBytes(read.bytes, rawName);
-  const name = ensureFilenameExtension(rawName, mime);
-  return { ok: true, bytes: read.bytes, size: read.size, realPath, name, mime };
+  // Same-fd O_NOFOLLOW + fstat(fd) (including nlink > 1 hardlink gate) + bounded read.
+  const openFlags =
+    fsConstants.O_RDONLY
+    | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0)
+    | (typeof (fsConstants as any).O_CLOEXEC === "number" ? (fsConstants as any).O_CLOEXEC : 0);
+
+  let fd: number;
+  try {
+    fd = openSync(realPath, openFlags);
+  } catch (e: any) {
+    const msg = e?.message ?? String(e);
+    if (e?.code === "ELOOP" || /symlink|ELOOP/i.test(msg)) {
+      return { ok: false, error: "symlink", message: "不允许软链接" };
+    }
+    return { ok: false, error: "not_found", message: "文件不存在" };
+  }
+
+  try {
+    try {
+      const viaProc = readlinkSync(`/proc/self/fd/${fd}`);
+      if (viaProc && !isStrictlyInsideRoot(viaProc, matchedRoot.real, isWin)) {
+        return { ok: false, error: "outside_roots", message: "不在允许的目录内" };
+      }
+    } catch { /* non-Linux or restricted /proc */ }
+
+    const st = fstatSync(fd);
+    if ((st as any).isSymbolicLink?.() === true) {
+      return { ok: false, error: "symlink", message: "不允许软链接" };
+    }
+    if (!st.isFile()) {
+      return { ok: false, error: "not_regular", message: "不是普通文件" };
+    }
+    if (typeof st.nlink === "number" && st.nlink > 1) {
+      return { ok: false, error: "hardlink", message: "不允许硬链接" };
+    }
+    if (st.size <= 0) {
+      return { ok: false, error: "empty", message: "空文件" };
+    }
+    if (st.size > maxBytes) {
+      return { ok: false, error: "too_large", message: formatTooLargeReason(maxBytes) };
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunk = Buffer.alloc(Math.min(CONTROLLED_UPLOAD_READ_CHUNK, maxBytes));
+    while (total < maxBytes) {
+      const toRead = Math.min(chunk.length, maxBytes - total);
+      let n: number;
+      try {
+        n = readSync(fd, chunk, 0, toRead, total);
+      } catch {
+        return { ok: false, error: "read_failed", message: "无法读取" };
+      }
+      if (n === 0) break;
+      chunks.push(Buffer.from(chunk.subarray(0, n)));
+      total += n;
+    }
+    if (total >= maxBytes) {
+      const probe = Buffer.alloc(1);
+      let extra = 0;
+      try { extra = readSync(fd, probe, 0, 1, total); } catch { extra = 0; }
+      if (extra > 0) {
+        return { ok: false, error: "too_large", message: formatTooLargeReason(maxBytes) };
+      }
+    }
+    if (total <= 0) {
+      return { ok: false, error: "empty", message: "空文件" };
+    }
+
+    const bytes = Buffer.concat(chunks, total);
+    const rawName = basename(realPath);
+    const mime = sniffMimeFromBytes(bytes, rawName);
+    const name = ensureFilenameExtension(rawName, mime);
+    return { ok: true, bytes, size: total, realPath, name, mime };
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
 }
 
 export type ReplyTokenMatch =
@@ -390,7 +682,8 @@ export type ReplyTokenMatch =
     raw: string;
     fileId: string;
     label?: string;
-    wrappedInBackticks?: boolean;
+    /** `true` for bare full `http(s)://` URLs: attach metadata ONLY, never rewrite text. */
+    noRewrite?: boolean;
   }
   | {
     kind: "local_path";
@@ -399,7 +692,6 @@ export type ReplyTokenMatch =
     raw: string;
     path: string;
     label?: string;
-    wrappedInBackticks?: boolean;
   };
 
 function hubOriginOf(hubUrl?: string): string | null {
@@ -407,10 +699,11 @@ function hubOriginOf(hubUrl?: string): string | null {
   try { return new URL(hubUrl).origin.toLowerCase(); } catch { return null; }
 }
 
-/** Extract a Hub file_id if `target` is `/api/files/<id>` or `${hubOrigin}/api/files/<id>` (optional `?proxy=1`). */
-export function extractHubFileId(target: string, hubUrl?: string): string | null {
+/** Extract a Hub file_id if `target` is `/api/files/<id>` or `${hubOrigin}/api/files/<id>` (optional `?query`). */
+export function extractHubFileId(target: string, hubUrl?: string): { fileId: string; isFullUrl: boolean } | null {
   const trimmed = target.trim();
   let pathPart: string | null = null;
+  let isFullUrl = false;
   if (trimmed.startsWith("/api/files/")) {
     pathPart = trimmed;
   } else if (/^https?:\/\//i.test(trimmed)) {
@@ -420,6 +713,7 @@ export function extractHubFileId(target: string, hubUrl?: string): string | null
       const u = new URL(trimmed);
       if (u.origin.toLowerCase() !== expectedOrigin) return null;
       pathPart = `${u.pathname}${u.search}`;
+      isFullUrl = true;
     } catch {
       return null;
     }
@@ -428,13 +722,13 @@ export function extractHubFileId(target: string, hubUrl?: string): string | null
   const m = /^\/api\/files\/([A-Za-z0-9_-]{8,64})(?:\?[^#\s]*)?$/.exec(pathPart);
   if (!m) return null;
   const id = m[1];
-  return FILE_ID_RE.test(id) ? id : null;
+  return FILE_ID_RE.test(id) ? { fileId: id, isFullUrl } : null;
 }
 
 function parseLocalTarget(target: string, windows: boolean): string | null {
   let path: string | null = null;
   const win = normalizeWin32Path(target, windows ? "win32" : process.platform);
-  if (win) path = win;
+  if (win) path = decodeLinkPath(win);
   else if (/^file:\/\/\/[^/\\]/i.test(target)) {
     try { path = fileURLToPath(target, { windows }); } catch { return null; }
     if (windows) path = normalizeWin32Path(path, "win32") ?? path;
@@ -464,16 +758,21 @@ function overlaps(start: number, end: number, taken: ReadonlyArray<[number, numb
   return false;
 }
 
-function trimTrailingPunct(raw: string): string {
-  return raw.replace(/[.,;:!?)'"」】）》>。，、；：！？]+$/, "");
+function isBareBoundaryChar(ch: string | undefined): boolean {
+  return ch === undefined || BARE_BOUNDARY_RE.test(ch);
 }
 
 /**
- * Scan reply text for:
- * - `/api/files/<id>` references (Markdown links/images, inline backticks, and bare paths),
- * - local file path candidates ONLY in explicit Markdown link/image syntax `[name](path)` / `![name](path)`
- *   (backticks and bare local paths are never matched to avoid accidentally uploading referenced config/secret files).
- * Fenced code blocks are skipped.
+ * Scan reply text for attachment references (strict priority to avoid mis-parsing):
+ *   1. Fenced code blocks reserved first (skipped).
+ *   2. Inline backtick code spans reserved SECOND so `` `[x](/.../r.pdf)` `` is NEVER
+ *      parsed as a Markdown link; only an inline span whose ENTIRE trimmed content is
+ *      a single `/api/files/<id>` is handled.
+ *   3. Markdown links/images (`[name](target)` / `![name](target)`): handles BOTH
+ *      `/api/files/<id>` and local paths (the ONLY syntax allowed for local uploads).
+ *   4. Bare same-origin `http(s)://hub/api/files/<id>`: attach metadata ONLY (`noRewrite: true`).
+ *   5. Bare relative `/api/files/<id>`: only when bounded on BOTH sides by start/end of
+ *      string, whitespace, or Chinese punctuation; rewritten to `[filename](/api/files/<id>)`.
  */
 export function scanReplyAttachmentRefs(
   text: string,
@@ -492,18 +791,35 @@ export function scanReplyAttachmentRefs(
     found.push(m);
   };
 
-  // 1. Markdown links & images: `![label](target)` or `[label](target)` — accepts both Hub file IDs and local paths.
-  const mdRe = /!?\[([^\]\n]{0,200})\]\(([^()\s]+)\)/g;
+  // 1. Reserve ALL inline backtick code spans BEFORE scanning Markdown or bare refs.
+  const codeRe = /`([^`\n]+)`/g;
   let m: RegExpExecArray | null;
+  while ((m = codeRe.exec(text)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (overlaps(start, end, taken)) continue;
+    const inner = m[1].trim();
+    const hub = extractHubFileId(inner, opts.hubUrl);
+    if (hub && found.length < maxScan) {
+      // Exact inline `/api/files/<id>` rewrites to link; exact inline full HTTP URL attaches without rewrite.
+      push({ kind: "hub_file", start, end, raw: m[0], fileId: hub.fileId, noRewrite: hub.isFullUrl });
+    } else {
+      // Reserve non-matching inline code span so Markdown/bare scanners never peek inside it.
+      taken.push([start, end]);
+    }
+  }
+
+  // 2. Markdown links & images: `![label](target)` or `[label](target)`
+  const mdRe = /!?\[([^\]\n]{0,200})\]\(([^()\s]+)\)/g;
   while ((m = mdRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
     const end = start + m[0].length;
     if (overlaps(start, end, taken)) continue;
     const label = m[1];
     const target = m[2];
-    const fileId = extractHubFileId(target, opts.hubUrl);
-    if (fileId) {
-      push({ kind: "hub_file", start, end, raw: m[0], fileId, label });
+    const hub = extractHubFileId(target, opts.hubUrl);
+    if (hub) {
+      push({ kind: "hub_file", start, end, raw: m[0], fileId: hub.fileId, label });
       continue;
     }
     const localPath = parseLocalTarget(target, windows);
@@ -512,30 +828,31 @@ export function scanReplyAttachmentRefs(
     }
   }
 
-  // 2. Inline backtick code spans: ONLY `/api/files/<id>` (never local file paths).
-  const codeRe = /`([^`\n]{2,512})`/g;
-  while ((m = codeRe.exec(text)) !== null && found.length < maxScan) {
+  // 3. Bare full same-origin HTTP(S) Hub URLs: attach ONLY, never rewrite text.
+  const bareFullHubRe = /https?:\/\/[^\s<>()[\]"'`，。、；：！？「」『』【】（）《》〈〉]+\/api\/files\/([A-Za-z0-9_-]{8,64})(?:\?[^#\s<>()[\]"'`，。、；：！？「」『』【】（）《》〈〉]*)?(?![/A-Za-z0-9_-])/g;
+  while ((m = bareFullHubRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
-    const end = start + m[0].length;
+    const raw = m[0].replace(/[.,;:!?)'"]+$/, "");
+    const end = start + raw.length;
     if (overlaps(start, end, taken)) continue;
-    const inner = m[1].trim();
-    const fileId = extractHubFileId(inner, opts.hubUrl);
-    if (fileId) {
-      push({ kind: "hub_file", start, end, raw: m[0], fileId, wrappedInBackticks: true });
+    const hub = extractHubFileId(raw, opts.hubUrl);
+    if (hub && hub.isFullUrl) {
+      push({ kind: "hub_file", start, end, raw, fileId: hub.fileId, noRewrite: true });
     }
   }
 
-  // 3. Bare `/api/files/<id>` or `${hubOrigin}/api/files/<id>` (never bare local file paths).
-  const bareHubRe = /(https?:\/\/[^\s<>()[\]"'`]+)?\/api\/files\/([A-Za-z0-9_-]{8,64})(?:\?[^#\s<>()[\]"'`]*)?(?![/A-Za-z0-9_-])/g;
-  while ((m = bareHubRe.exec(text)) !== null && found.length < maxScan) {
+  // 4. Bare relative `/api/files/<id>`: strictly bounded by start/end, whitespace, or CJK punctuation.
+  const bareRelHubRe = /\/api\/files\/([A-Za-z0-9_-]{8,64})(?:\?[^#\s<>()[\]"'`，。、；：！？「」『』【】（）《》〈〉]*)?/g;
+  while ((m = bareRelHubRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
-    if (start > 0 && /[A-Za-z0-9_.-]/.test(text[start - 1])) continue;
-    const cleaned = trimTrailingPunct(m[0]);
-    const end = start + cleaned.length;
+    const end = start + m[0].length;
     if (overlaps(start, end, taken)) continue;
-    const fileId = extractHubFileId(cleaned, opts.hubUrl);
-    if (fileId) {
-      push({ kind: "hub_file", start, end, raw: cleaned, fileId });
+    const prevChar = start > 0 ? text[start - 1] : undefined;
+    const nextChar = end < text.length ? text[end] : undefined;
+    if (!isBareBoundaryChar(prevChar) || !isBareBoundaryChar(nextChar)) continue;
+    const hub = extractHubFileId(m[0], opts.hubUrl);
+    if (hub && !hub.isFullUrl) {
+      push({ kind: "hub_file", start, end, raw: m[0], fileId: hub.fileId });
     }
   }
 
@@ -555,26 +872,44 @@ function parseContentDispositionFilename(header: string | null): string | null {
   return bare ? bare[1] : null;
 }
 
+function sanitizeAttachmentSize(rawSize: unknown, maxSizeBytes: number): number | undefined {
+  if (typeof rawSize !== "number" || !Number.isFinite(rawSize) || rawSize < 0) return undefined;
+  if (rawSize > maxSizeBytes) return undefined;
+  return rawSize;
+}
+
 /**
  * Fetch metadata for an existing Hub file_id without downloading file bytes.
- * Uses `GET /api/files/:id/direct` (returns JSON `{ ok, file_id, name, mime, size }`),
- * falling back to `HEAD /api/files/:id` only on legacy Hubs without `/direct`.
+ * Both requests set `redirect: "manual"` and treat 3xx as not found to prevent
+ * Bearer token leakage across redirects.
  */
 export async function fetchHubFileMetadata(
   fileId: string,
-  opts: { hubUrl: string; authToken: string; fetch?: typeof fetch; signal?: AbortSignal },
+  opts: {
+    hubUrl: string;
+    authToken: string;
+    fetch?: typeof fetch;
+    signal?: AbortSignal;
+    maxAttachmentSizeBytes?: number;
+  },
 ): Promise<ReplyFileAttachment | null> {
   if (!FILE_ID_RE.test(fileId) || !opts.hubUrl?.trim() || !opts.authToken?.trim()) return null;
   const hubBase = opts.hubUrl.replace(/\/+$/, "");
   const fetchFn = opts.fetch ?? fetch;
   const headers = { Authorization: `Bearer ${opts.authToken}` };
+  const maxSize = opts.maxAttachmentSizeBytes ?? HUB_ATTACHMENT_MAX_SIZE_BYTES;
 
   try {
     const res = await fetchFn(`${hubBase}/api/files/${encodeURIComponent(fileId)}/direct`, {
       method: "GET",
       headers,
+      redirect: "manual",
       signal: opts.signal,
     });
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      return null;
+    }
     const ct = (res.headers.get("Content-Type") || "").toLowerCase();
     if (res.ok && ct.includes("application/json")) {
       const body: any = await res.json();
@@ -582,13 +917,12 @@ export async function fetchHubFileMetadata(
         const mime = normalizeMime(body.mime);
         const rawName = typeof body.name === "string" && body.name.trim() ? body.name.trim() : fileId;
         const name = ensureFilenameExtension(rawName, mime, fileId);
-        const size = typeof body.size === "number" && Number.isFinite(body.size) && body.size >= 0 ? body.size : 0;
-        return { type: "file", file_id: fileId, name, mime, size };
+        const size = sanitizeAttachmentSize(body.size, maxSize);
+        return { type: "file", file_id: fileId, name, mime, ...(size !== undefined ? { size } : {}) };
       }
       return null;
     }
 
-    // Genuine 404/401/403 JSON error from modern Hub → don't retry with HEAD.
     if (ct.includes("application/json")) {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
       if (res.status === 401 || res.status === 403 || res.status === 404) return null;
@@ -596,20 +930,24 @@ export async function fetchHubFileMetadata(
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
     }
 
-    // Legacy Hub without `/api/files/:id/direct` route → lightweight HEAD fallback.
+    // Legacy Hub without `/api/files/:id/direct` route → lightweight HEAD fallback (also redirect: "manual").
     if (res.status === 404 || res.status === 405 || res.status === 501) {
       const head = await fetchFn(`${hubBase}/api/files/${encodeURIComponent(fileId)}`, {
         method: "HEAD",
         headers,
+        redirect: "manual",
         signal: opts.signal,
       });
-      if (!head.ok) return null;
+      if (head.type === "opaqueredirect" || (head.status >= 300 && head.status < 400) || !head.ok) {
+        try { await head.body?.cancel?.(); } catch { /* ignore */ }
+        return null;
+      }
       const mime = normalizeMime(head.headers.get("Content-Type"));
       const cdName = parseContentDispositionFilename(head.headers.get("Content-Disposition"));
       const name = ensureFilenameExtension(cdName || fileId, mime, fileId);
-      const len = Number(head.headers.get("Content-Length"));
-      const size = Number.isFinite(len) && len >= 0 ? len : 0;
-      return { type: "file", file_id: fileId, name, mime, size };
+      const rawLen = head.headers.get("Content-Length");
+      const size = rawLen !== null && rawLen.trim() !== "" ? sanitizeAttachmentSize(Number(rawLen), maxSize) : undefined;
+      return { type: "file", file_id: fileId, name, mime, ...(size !== undefined ? { size } : {}) };
     }
     return null;
   } catch {
@@ -624,15 +962,31 @@ export interface PrepareBuiltinReplyAttachmentsOptions {
   home?: string;
   alias?: string;
   nodeDir?: string;
+  configFilePath?: string;
   env?: NodeJS.ProcessEnv;
+  /** `true` for cli.ts `sendReply` / late replies (cwd + homedir); `false` for MCP `send_reply`. */
+  includeHome?: boolean;
   allowedRoots?: readonly string[];
+  mediaOnlyRoots?: readonly string[];
+  /** Explicit max upload size in bytes; if omitted and `probeMaxBytes` is supplied, probed lazily only when local links exist. */
   maxBytes?: number;
+  probeMaxBytes?: () => Promise<number | undefined>;
+  /** Max `size` value allowed on Hub attachment metadata (default 500 MiB). */
+  maxAttachmentSizeBytes?: number;
+  /** Max succeeded local file uploads per reply (default 6). */
   maxCount?: number;
+  /** Max total new attachments allowed in this call (default 20, Hub cap). */
+  maxTotalAttachments?: number;
+  /** Hard budget in ms for `/api/files/<id>` metadata lookups ONLY (default 2000ms). */
+  metaBudgetMs?: number;
+  /** Alias for `metaBudgetMs` (backwards-compatible). */
   budgetMs?: number;
+  /** Per-file upload timeout in ms (default 120000ms). */
+  uploadTimeoutMs?: number;
   windows?: boolean;
   existingAttachmentIds?: ReadonlySet<string>;
   fetch?: typeof fetch;
-  /** Test seam overrides (default uses real Hub endpoints). */
+  /** Test seam overrides. */
   fetchMeta?: (fileId: string, signal: AbortSignal) => Promise<ReplyFileAttachment | null>;
   uploadBytes?: (
     file: { bytes: Uint8Array; name: string; mime: string; size: number },
@@ -649,24 +1003,37 @@ export interface PrepareBuiltinReplyAttachmentsResult {
   timedOut: boolean;
 }
 
-function readableReplacement(ref: ReplyTokenMatch, attachment: ReplyFileAttachment): string {
+function linkReplacement(ref: ReplyTokenMatch, attachment: ReplyFileAttachment): string {
   const label = ref.label?.trim();
-  if (label && !label.includes("/api/files/") && label !== attachment.file_id) {
-    // If label itself looks like a raw absolute path, prefer the clean filename.
-    if (!label.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(label) && !label.startsWith("file:///")) {
-      return label;
-    }
-  }
-  return attachment.name;
+  const useLabel = label
+    && !label.includes("/api/files/")
+    && label !== attachment.file_id
+    && !label.startsWith("/")
+    && !/^[A-Za-z]:[\\/]/.test(label)
+    && !label.startsWith("file:///");
+  const display = useLabel ? label : attachment.name;
+  return `[${display}](/api/files/${attachment.file_id})`;
+}
+
+function formatLocalFailure(ref: Extract<ReplyTokenMatch, { kind: "local_path" }>, reason: string): string {
+  const displayLabel = ref.label?.trim() || basename(ref.path) || ref.path;
+  return `${displayLabel}(文件未上传:${reason};路径 ${ref.path})`;
+}
+
+function isAbortOrTimeoutError(e: any): boolean {
+  const name = e?.name ?? "";
+  const msg = String(e?.message ?? e ?? "");
+  return name === "AbortError" || name === "TimeoutError" || /\b(aborted|timeout|timed out)\b/i.test(msg);
 }
 
 /**
  * Unified outbound reply attachment resolver:
- * - Fast path: if text has no `/api/files/<id>` and no local path candidates, returns
+ * - Fast path: if text has no `/api/files/<id>` and no local Markdown links, returns
  *   immediately in 0ms with zero network or filesystem I/O.
- * - Resolves `/api/files/<id>` via Hub metadata and uploads safe local files within a
- *   hard `budgetMs` (default 2000ms) deadline.
- * - Any error or timeout silently degrades affected references to plain text.
+ * - Phase 1 (`/api/files/<id>`): deduplicated parallel Hub metadata lookups bounded
+ *   strictly by `metaBudgetMs` (default 2000ms); failures degrade silently.
+ * - Phase 2 (local Markdown links): lazy Hub upload-limit probe + strict security gates
+ *   + 120s per-file upload timeout; failures annotate inline (`文件未上传:原因;路径 ...`).
  */
 export async function prepareBuiltinReplyAttachments(
   text: string,
@@ -681,104 +1048,86 @@ export async function prepareBuiltinReplyAttachments(
     return { text, attachments: [], resolved: 0, uploaded: 0, failed: 0, timedOut: false };
   }
 
-  const maxCount = Math.max(0, opts.maxCount ?? REPLY_ATTACHMENTS_MAX_COUNT);
-  const maxBytes = opts.maxBytes ?? REPLY_ATTACHMENTS_MAX_BYTES;
-  const budgetMs = Math.max(50, opts.budgetMs ?? REPLY_ATTACHMENTS_BUDGET_MS);
-  const allowedRoots = opts.allowedRoots ?? resolveBuiltinUploadRoots({
-    cwd: opts.cwd,
-    home: opts.home,
-    alias: opts.alias,
-    nodeDir: opts.nodeDir,
-    env: opts.env,
-  });
+  const maxLocalUploads = Math.max(0, opts.maxCount ?? REPLY_ATTACHMENTS_MAX_COUNT);
+  const maxTotalAttachments = Math.max(0, Math.min(HUB_MAX_ATTACHMENTS, opts.maxTotalAttachments ?? HUB_MAX_ATTACHMENTS));
+  const metaBudgetMs = Math.max(50, opts.metaBudgetMs ?? opts.budgetMs ?? REPLY_ATTACHMENTS_META_BUDGET_MS);
+  const uploadTimeoutMs = Math.max(50, opts.uploadTimeoutMs ?? REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS);
+  const maxAttachmentSizeBytes = opts.maxAttachmentSizeBytes ?? HUB_ATTACHMENT_MAX_SIZE_BYTES;
+  const home = opts.home ?? homedir();
 
-  const ac = new AbortController();
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const deadlinePromise = new Promise<"timeout">((resolveTimeout) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      ac.abort();
-      resolveTimeout("timeout");
-    }, budgetMs);
-    (timer as unknown as { unref?: () => void })?.unref?.();
-  });
+  const hubRefsById = new Map<string, Extract<ReplyTokenMatch, { kind: "hub_file" }>[]>();
+  const localRefs: Extract<ReplyTokenMatch, { kind: "local_path" }>[] = [];
+  for (const ref of refs) {
+    if (ref.kind === "hub_file") {
+      const list = hubRefsById.get(ref.fileId);
+      if (list) list.push(ref);
+      else hubRefsById.set(ref.fileId, [ref]);
+    } else {
+      localRefs.push(ref);
+    }
+  }
 
-  const baseFetch = opts.fetch ?? fetch;
-  const budgetedFetch: typeof fetch = ((input: any, init?: any) => {
-    return baseFetch(input, { ...init, signal: ac.signal });
-  }) as typeof fetch;
-
-  const fetchMeta = opts.fetchMeta ?? ((fileId: string, signal: AbortSignal) =>
-    fetchHubFileMetadata(fileId, {
-      hubUrl: opts.hubUrl,
-      authToken: opts.authToken,
-      fetch: opts.fetch,
-      signal,
-    }));
-
-  const uploadBytes = opts.uploadBytes ?? (async (file, _signal) => {
-    if (!opts.hubUrl?.trim() || !opts.authToken?.trim()) return null;
-    const uploaded = await uploadBufferViaStorageRelay({
-      hubUrl: opts.hubUrl,
-      authToken: opts.authToken,
-      bytes: file.bytes,
-      name: file.name,
-      mime: file.mime,
-      fetch: budgetedFetch,
-      timeoutMs: budgetMs,
-    });
-    if (!uploaded.ok) return null;
-    const mime = normalizeMime(uploaded.mime || file.mime);
-    const name = ensureFilenameExtension(uploaded.name || file.name, mime, file.name);
-    const size = typeof uploaded.size === "number" && uploaded.size >= 0 ? uploaded.size : file.size;
-    return { type: "file", file_id: uploaded.file_id, name, mime, size };
-  });
-
-  const resolvedByRef = new Map<ReplyTokenMatch, ReplyFileAttachment>();
+  const replacements = new Map<ReplyTokenMatch, string>();
   const attachedById = new Map<string, ReplyFileAttachment>();
   const existingIds = opts.existingAttachmentIds ?? new Set<string>();
   let resolvedCount = 0;
   let uploadedCount = 0;
   let failedCount = 0;
+  let metaTimedOut = false;
 
   const recordAttachment = (att: ReplyFileAttachment, source: "hub" | "local"): boolean => {
     if (attachedById.has(att.file_id) || existingIds.has(att.file_id)) return true;
-    if (attachedById.size >= maxCount) return false;
+    if (attachedById.size >= maxTotalAttachments) return false;
     attachedById.set(att.file_id, att);
     if (source === "hub") resolvedCount += 1;
     else uploadedCount += 1;
     return true;
   };
 
-  const work = (async () => {
-    // Phase 1: Deduplicated parallel Hub metadata lookups for `/api/files/<id>` refs.
-    const hubRefsById = new Map<string, ReplyTokenMatch[]>();
-    for (const ref of refs) {
-      if (ref.kind !== "hub_file") continue;
-      const list = hubRefsById.get(ref.fileId);
-      if (list) list.push(ref);
-      else hubRefsById.set(ref.fileId, [ref]);
-    }
-    const uniqueIds = [...hubRefsById.keys()].slice(0, maxCount);
-    await Promise.all(uniqueIds.map(async (fileId) => {
-      if (ac.signal.aborted) return;
+  // Phase 1: `/api/files/<id>` metadata lookups ONLY (strict 2s hard budget; silent degrade on fail/timeout).
+  if (hubRefsById.size > 0) {
+    const metaAc = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const deadlinePromise = new Promise<"timeout">((resolveTimeout) => {
+      timer = setTimeout(() => {
+        metaTimedOut = true;
+        metaAc.abort();
+        resolveTimeout("timeout");
+      }, metaBudgetMs);
+      (timer as unknown as { unref?: () => void })?.unref?.();
+    });
+
+    const fetchMeta = opts.fetchMeta ?? ((fileId: string, signal: AbortSignal) =>
+      fetchHubFileMetadata(fileId, {
+        hubUrl: opts.hubUrl,
+        authToken: opts.authToken,
+        fetch: opts.fetch,
+        signal,
+        maxAttachmentSizeBytes,
+      }));
+
+    const uniqueIds = [...hubRefsById.keys()].slice(0, HUB_MAX_ATTACHMENTS);
+    const metaWork = Promise.all(uniqueIds.map(async (fileId) => {
+      if (metaAc.signal.aborted) return;
       try {
-        const meta = await fetchMeta(fileId, ac.signal);
+        const meta = await fetchMeta(fileId, metaAc.signal);
         if (!meta) {
           failedCount += 1;
           return;
         }
+        const size = sanitizeAttachmentSize(meta.size, maxAttachmentSizeBytes);
         const normalized: ReplyFileAttachment = {
           type: "file",
           file_id: meta.file_id || fileId,
           name: ensureFilenameExtension(meta.name || fileId, meta.mime, fileId),
           mime: normalizeMime(meta.mime),
-          size: typeof meta.size === "number" && Number.isFinite(meta.size) && meta.size >= 0 ? meta.size : 0,
+          ...(size !== undefined ? { size } : {}),
         };
         if (recordAttachment(normalized, "hub")) {
           for (const ref of hubRefsById.get(fileId) ?? []) {
-            resolvedByRef.set(ref, normalized);
+            if (!ref.noRewrite) {
+              replacements.set(ref, linkReplacement(ref, normalized));
+            }
           }
         }
       } catch {
@@ -786,68 +1135,149 @@ export async function prepareBuiltinReplyAttachments(
       }
     }));
 
-    // Phase 2: Safe local file validation + deduplicated upload (respecting remaining slots & budget).
-    const uploadedByRealPath = new Map<string, ReplyFileAttachment>();
-    const checkedFailedPaths = new Set<string>();
-    for (const ref of refs) {
-      if (ref.kind !== "local_path") continue;
-      if (ac.signal.aborted) break;
-      if (checkedFailedPaths.has(ref.path)) continue;
+    try {
+      await Promise.race([metaWork, deadlinePromise]);
+    } catch {
+      /* degrade silently */
+    } finally {
+      if (timer) clearTimeout(timer);
+      metaAc.abort();
+    }
+  }
 
-      const safe = readSafeLocalFile(ref.path, allowedRoots, maxBytes);
-      if (!safe.ok) {
-        checkedFailedPaths.add(ref.path);
+  // Phase 2: Local Markdown links/images (lazy size-limit probe, 120s upload timeout, inline failure reasons).
+  if (localRefs.length > 0) {
+    let effectiveMaxBytes = opts.maxBytes;
+    if (effectiveMaxBytes === undefined && opts.probeMaxBytes) {
+      try { effectiveMaxBytes = await opts.probeMaxBytes(); } catch { effectiveMaxBytes = undefined; }
+    }
+    const maxBytes = effectiveMaxBytes ?? REPLY_ATTACHMENTS_MAX_BYTES;
+    const allowedRoots = opts.allowedRoots ?? resolveBuiltinUploadRoots({
+      cwd: opts.cwd,
+      home,
+      alias: opts.alias,
+      env: opts.env,
+      includeHome: opts.includeHome,
+    });
+
+    const uploadOne = async (
+      file: { bytes: Uint8Array; name: string; mime: string; size: number },
+    ): Promise<{ ok: true; att: ReplyFileAttachment } | { ok: false; reason: string }> => {
+      const upAc = new AbortController();
+      let upTimedOut = false;
+      const upTimer = setTimeout(() => {
+        upTimedOut = true;
+        upAc.abort();
+      }, uploadTimeoutMs);
+      (upTimer as unknown as { unref?: () => void })?.unref?.();
+
+      const baseFetch = opts.fetch ?? fetch;
+      const timedFetch: typeof fetch = ((input: any, init?: any) =>
+        baseFetch(input, { ...init, signal: upAc.signal })) as typeof fetch;
+
+      try {
+        if (opts.uploadBytes) {
+          const uploaded = await Promise.race([
+            opts.uploadBytes(file, upAc.signal),
+            new Promise<null>((_, reject) => {
+              upAc.signal.addEventListener("abort", () => reject(new Error("upload timeout")), { once: true });
+            }),
+          ]);
+          if (!uploaded) return { ok: false, reason: upTimedOut ? "上传超时" : "上传失败(无返回)" };
+          const mime = normalizeMime(uploaded.mime || file.mime);
+          const name = ensureFilenameExtension(uploaded.name || file.name, mime, file.name);
+          const size = sanitizeAttachmentSize(uploaded.size ?? file.size, maxAttachmentSizeBytes);
+          return { ok: true, att: { type: "file", file_id: uploaded.file_id, name, mime, ...(size !== undefined ? { size } : {}) } };
+        }
+
+        if (!opts.hubUrl?.trim() || !opts.authToken?.trim()) {
+          return { ok: false, reason: "上传失败(未配置 Hub 凭据)" };
+        }
+        const uploaded = await uploadBufferViaStorageRelay({
+          hubUrl: opts.hubUrl,
+          authToken: opts.authToken,
+          bytes: file.bytes,
+          name: file.name,
+          mime: file.mime,
+          fetch: timedFetch,
+          timeoutMs: uploadTimeoutMs,
+        });
+        if (!uploaded.ok) {
+          if (upTimedOut || isAbortOrTimeoutError(uploaded.message)) {
+            return { ok: false, reason: "上传超时" };
+          }
+          return { ok: false, reason: `上传失败(${uploaded.message || uploaded.error})` };
+        }
+        const mime = normalizeMime(uploaded.mime || file.mime);
+        const name = ensureFilenameExtension(uploaded.name || file.name, mime, file.name);
+        const size = sanitizeAttachmentSize(uploaded.size ?? file.size, maxAttachmentSizeBytes);
+        return { ok: true, att: { type: "file", file_id: uploaded.file_id, name, mime, ...(size !== undefined ? { size } : {}) } };
+      } catch (e: any) {
+        if (upTimedOut || isAbortOrTimeoutError(e)) return { ok: false, reason: "上传超时" };
+        return { ok: false, reason: `上传失败(${e?.message ?? e})` };
+      } finally {
+        clearTimeout(upTimer);
+        upAc.abort();
+      }
+    };
+
+    const uploadedByRealPath = new Map<string, ReplyFileAttachment>();
+    let succeededLocalLinks = 0;
+
+    for (const ref of localRefs) {
+      if (succeededLocalLinks >= maxLocalUploads) {
         failedCount += 1;
+        replacements.set(ref, formatLocalFailure(ref, `超过 ${maxLocalUploads} 个附件上限`));
+        continue;
+      }
+
+      const safe = readSafeLocalFile(ref.path, allowedRoots, maxBytes, {
+        home,
+        nodeDir: opts.nodeDir,
+        configFilePath: opts.configFilePath,
+        mediaOnlyRoots: opts.mediaOnlyRoots,
+        windows: opts.windows,
+      });
+      if (!safe.ok) {
+        failedCount += 1;
+        replacements.set(ref, formatLocalFailure(ref, safe.message));
         continue;
       }
 
       const cached = uploadedByRealPath.get(safe.realPath);
       if (cached) {
-        resolvedByRef.set(ref, cached);
+        succeededLocalLinks += 1;
+        replacements.set(ref, linkReplacement(ref, cached));
         continue;
       }
-      if (attachedById.size >= maxCount) break;
-
-      try {
-        const uploaded = await uploadBytes(
-          { bytes: new Uint8Array(safe.bytes), name: safe.name, mime: safe.mime, size: safe.size },
-          ac.signal,
-        );
-        if (!uploaded) {
-          failedCount += 1;
-          continue;
-        }
-        const normalized: ReplyFileAttachment = {
-          type: "file",
-          file_id: uploaded.file_id,
-          name: ensureFilenameExtension(uploaded.name || safe.name, uploaded.mime || safe.mime, safe.name),
-          mime: normalizeMime(uploaded.mime || safe.mime),
-          size: typeof uploaded.size === "number" && Number.isFinite(uploaded.size) && uploaded.size >= 0 ? uploaded.size : safe.size,
-        };
-        if (recordAttachment(normalized, "local")) {
-          uploadedByRealPath.set(safe.realPath, normalized);
-          resolvedByRef.set(ref, normalized);
-        }
-      } catch {
+      if (attachedById.size >= maxTotalAttachments) {
         failedCount += 1;
+        replacements.set(ref, formatLocalFailure(ref, `超过 ${maxTotalAttachments} 个附件上限`));
+        continue;
+      }
+
+      const res = await uploadOne({ bytes: new Uint8Array(safe.bytes), name: safe.name, mime: safe.mime, size: safe.size });
+      if (!res.ok) {
+        failedCount += 1;
+        replacements.set(ref, formatLocalFailure(ref, res.reason));
+        continue;
+      }
+
+      if (recordAttachment(res.att, "local")) {
+        uploadedByRealPath.set(safe.realPath, res.att);
+        succeededLocalLinks += 1;
+        replacements.set(ref, linkReplacement(ref, res.att));
+      } else {
+        failedCount += 1;
+        replacements.set(ref, formatLocalFailure(ref, `超过 ${maxTotalAttachments} 个附件上限`));
       }
     }
-  })();
-
-  try {
-    await Promise.race([work, deadlinePromise]);
-  } catch {
-    /* degrade silently */
-  } finally {
-    if (timer) clearTimeout(timer);
-    ac.abort();
   }
 
-  // Rewrite only successfully resolved/uploaded spans from right to left so offsets stay valid.
+  // Apply replacements from right to left so string offsets remain valid.
   let outText = text;
-  const succeededRefs = [...resolvedByRef.entries()].sort((a, b) => b[0].start - a[0].start);
-  for (const [ref, att] of succeededRefs) {
-    const replacement = readableReplacement(ref, att);
+  const edits = [...replacements.entries()].sort((a, b) => b[0].start - a[0].start);
+  for (const [ref, replacement] of edits) {
     outText = outText.slice(0, ref.start) + replacement + outText.slice(ref.end);
   }
 
@@ -857,6 +1287,71 @@ export async function prepareBuiltinReplyAttachments(
     resolved: resolvedCount,
     uploaded: uploadedCount,
     failed: failedCount,
-    timedOut,
+    timedOut: metaTimedOut,
   };
+}
+
+/** True iff an error thrown by `callCommHub("send_reply", ...)` indicates Hub rejected attachments. */
+export function isAttachmentRejectionError(err: unknown): boolean {
+  if (!err) return false;
+  const e = err as any;
+  if (e?.error === "bad_attachments") return true;
+  const msg = typeof e === "string" ? e : String(e?.message ?? "");
+  return /bad_attachments|too many attachments|attachments\[\d+\]/i.test(msg);
+}
+
+/** True iff an MCP tool result from `forwardToCommhub("send_reply", ...)` rejected attachments. */
+export function isAttachmentRejectionMcpResult(result: unknown): boolean {
+  if (!result || typeof result !== "object") return false;
+  const content = (result as any).content;
+  if (!Array.isArray(content)) return false;
+  for (const item of content) {
+    const text = typeof item?.text === "string" ? item.text : "";
+    if (!text) continue;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.ok === false && parsed?.error === "bad_attachments") return true;
+    } catch { /* non-JSON text */ }
+    if (/bad_attachments|too many attachments|attachments\[\d+\]/i.test(text)) return true;
+  }
+  return false;
+}
+
+/**
+ * Unified `sendReply` delivery seam (wired directly by `cli.ts`'s `sendReply`):
+ * - Runs `prepareAttachments(originalMessage)` first.
+ * - If attachments were added and `sendWithAttachments` throws an attachment rejection
+ *   error (`bad_attachments`), strips the auto-attached metadata and retries ONCE with
+ *   the original message so a reply is never dropped.
+ */
+export async function deliverReplyWithAttachments<T>(
+  input: {
+    target: string;
+    message: string;
+    taskId?: string;
+    failed: boolean;
+    fromAlias: string;
+  },
+  deps: {
+    prepareAttachments: (text: string) => Promise<PrepareBuiltinReplyAttachmentsResult>;
+    sendWithoutAttachments: (text: string) => Promise<T>;
+    sendWithAttachments: (text: string, attachments: ReplyFileAttachment[]) => Promise<T>;
+    onPrepared?: (prepared: PrepareBuiltinReplyAttachmentsResult) => void;
+    onAttachmentFallback?: (err: unknown) => void;
+  },
+): Promise<T> {
+  const prepared = await deps.prepareAttachments(input.message);
+  deps.onPrepared?.(prepared);
+
+  if (prepared.attachments.length === 0) {
+    return deps.sendWithoutAttachments(prepared.text);
+  }
+
+  try {
+    return await deps.sendWithAttachments(prepared.text, prepared.attachments);
+  } catch (err) {
+    if (!isAttachmentRejectionError(err)) throw err;
+    deps.onAttachmentFallback?.(err);
+    return deps.sendWithoutAttachments(input.message);
+  }
 }

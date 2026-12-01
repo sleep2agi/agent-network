@@ -189,7 +189,14 @@ import {
 } from "./reply-reliability";
 import { isTelemetrySchemaRejection, withoutOptionalTelemetry } from "./register-telemetry-fallback";
 import { resolveAcpIdleTimeout, resolveGrokAcpTimeout } from "./runtime/grok-build-acp/timeout-resolve";
-import { prepareBuiltinReplyAttachments, REPLY_ATTACHMENTS_BUDGET_MS, type ReplyFileAttachment } from "./runtime/reply-attachments";
+import {
+  deliverReplyWithAttachments,
+  isAttachmentRejectionError,
+  prepareBuiltinReplyAttachments,
+  REPLY_ATTACHMENTS_META_BUDGET_MS,
+  REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
+  type PrepareBuiltinReplyAttachmentsResult,
+} from "./runtime/reply-attachments";
 import { claudeAttemptsDetail, codexTimeoutDetail } from "./runtime/sdk-timeout-detail";
 import { compactionPressure } from "./runtime/compaction-pressure";
 import {
@@ -2663,16 +2670,25 @@ const ackMessage = async (id: string) => {
 // "we need to escalate to the retry-queue" — the prior fire-and-forget
 // shape resolved to undefined in both cases and silently lost reply
 // failures (see #168 paste from designer-poster incident 2026-05-21).
-/** #5916 —— 回复发出前的内置轻量附件处理：`/api/files/<id>` 查 Hub 元数据转附件，本机允许目录路径自动上传，无后缀按 mime 补全；失败/超时(2s)静默降级为纯文字。 */
-async function prepareReplyAttachments(text: string): Promise<{ text: string; attachments: ReplyFileAttachment[]; resolved: number; uploaded: number; failed: number; timedOut: boolean }> {
+/** #5916 —— 回复发出前的内置附件处理：`/api/files/<id>` 查 Hub 元数据（2s 预算，失败静默降级），本机 Markdown 链接自动上传（保留 cwd+家目录与 120s/动态上限，受硬拒绝名单与 nodeDir/configFilePath 保护）。 */
+async function prepareReplyAttachments(text: string): Promise<PrepareBuiltinReplyAttachmentsResult> {
   try {
     return await prepareBuiltinReplyAttachments(text, {
       hubUrl: COMMHUB_URL,
       authToken: AUTH_TOKEN,
       cwd: process.cwd(),
+      home: homedir(),
       alias: ALIAS || undefined,
       nodeDir: NODE_DIR || undefined,
-      budgetMs: REPLY_ATTACHMENTS_BUDGET_MS,
+      configFilePath: configFilePath || undefined,
+      includeHome: true,
+      metaBudgetMs: REPLY_ATTACHMENTS_META_BUDGET_MS,
+      uploadTimeoutMs: REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
+      probeMaxBytes: async () => {
+        if (!AUTH_TOKEN) return undefined;
+        const { probeHubStorageUploadLimit } = await import("./runtime/direct-storage");
+        return probeHubStorageUploadLimit({ hubUrl: COMMHUB_URL, authToken: AUTH_TOKEN });
+      },
     });
   } catch (e: any) {
     warn(`[reply-files] skipped: ${e?.message ?? e}`);
@@ -2691,40 +2707,52 @@ async function sendReply(
   // viewer would see as an orphaned reply from a non-existent sender).
   const fromAlias = await liveAlias();
 
-  // #5916 —— 回复发出前统一处理正文中的 `/api/files/<id>` 与本机路径（零配置、2s 上限、失败降级纯文字）。
-  // 有附件时只能走 send_reply(send_peer_reply 没有 attachments 字段)。
-  const prepared = await prepareReplyAttachments(message);
-  message = prepared.text;
-  const attachments = prepared.attachments;
-  if (prepared.resolved || prepared.uploaded || prepared.failed || prepared.timedOut) {
-    log(`[reply-files] resolved=${prepared.resolved} uploaded=${prepared.uploaded} failed=${prepared.failed}${prepared.timedOut ? " timedOut=true" : ""}`);
-  }
-
-  const result = taskId && attachments.length === 0
-    ? await sendPeerReplyCompatible({ target, text: message, taskId, failed, fromAlias }, {
-      sendAtomic: (args) => callCommHub("send_peer_reply", {
-        alias: args.target,
-        text: args.text,
-        from_session: args.fromAlias,
-        in_reply_to: args.taskId,
-        status: args.failed ? "failed" : "replied",
-      }, 0),
-      sendLegacyReply: (args) => callCommHub("send_reply", {
-        alias: args.target,
-        text: args.text,
-        from_session: args.fromAlias,
-        in_reply_to: args.taskId,
-        status: args.failed ? "failed" : "replied",
-      }),
-    }, peerReplyCapabilityCache)
-    : { route: "atomic" as const, payload: await callCommHub("send_reply", {
-      alias: target,
-      text: message,
-      from_session: fromAlias,
-      ...(taskId ? { in_reply_to: taskId } : {}),
-      status: failed ? "failed" : "replied",
-      ...(attachments.length ? { attachments } : {}),
-    }) };
+  // #5916 —— 统一经 deliverReplyWithAttachments 发出：有附件走 send_reply，若 Hub 因附件拒收则去掉自动附加部分用原文重试一次，绝不丢回复。
+  const result = await deliverReplyWithAttachments(
+    { target, message, taskId, failed, fromAlias },
+    {
+      prepareAttachments: (raw) => prepareReplyAttachments(raw),
+      onPrepared: (prepared) => {
+        if (prepared.resolved || prepared.uploaded || prepared.failed || prepared.timedOut) {
+          log(`[reply-files] resolved=${prepared.resolved} uploaded=${prepared.uploaded} failed=${prepared.failed}${prepared.timedOut ? " timedOut=true" : ""}`);
+        }
+      },
+      onAttachmentFallback: (err: any) => {
+        warn(`[reply-files] send_reply rejected attachments (${err?.message ?? err}); retrying with original text`);
+      },
+      sendWithoutAttachments: (text) => taskId
+        ? sendPeerReplyCompatible({ target, text, taskId, failed, fromAlias }, {
+          sendAtomic: (args) => callCommHub("send_peer_reply", {
+            alias: args.target,
+            text: args.text,
+            from_session: args.fromAlias,
+            in_reply_to: args.taskId,
+            status: args.failed ? "failed" : "replied",
+          }, 0),
+          sendLegacyReply: (args) => callCommHub("send_reply", {
+            alias: args.target,
+            text: args.text,
+            from_session: args.fromAlias,
+            in_reply_to: args.taskId,
+            status: args.failed ? "failed" : "replied",
+          }),
+        }, peerReplyCapabilityCache)
+        : callCommHub("send_reply", {
+          alias: target,
+          text,
+          from_session: fromAlias,
+          status: failed ? "failed" : "replied",
+        }).then((payload) => ({ route: "atomic" as const, payload })),
+      sendWithAttachments: (text, attachments) => callCommHub("send_reply", {
+        alias: target,
+        text,
+        from_session: fromAlias,
+        ...(taskId ? { in_reply_to: taskId } : {}),
+        status: failed ? "failed" : "replied",
+        attachments,
+      }).then((payload) => ({ route: "atomic" as const, payload })),
+    },
+  );
   // callCommHub now throws on every failure shape (transport, JSON-RPC
   // error envelope, MCP isError, app-level ok:false). Reaching here means
   // the server accepted the reply. Surface the message id so the caller
@@ -5143,15 +5171,30 @@ async function processWithOpencode(
         log(`[${OPENCODE_PROCESS_BUNDLE_MARKER}] late reply for ${taskId}: ${payload.status} (${payload.replyText.length} chars)`);
         void (async () => {
           const prepared = await prepareReplyAttachments(payload.replyText);
-          const response: any = await callCommHub("send_reply", {
+          const baseArgs = {
             in_reply_to: taskId,
             ...(_from ? { alias: _from } : {}),
-            text: prepared.text,
             status: payload.status,
             thread_id: payload.threadId,
             turn_id: payload.turnId,
-            ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
-          }, 0);
+          };
+          let response: any;
+          try {
+            response = await callCommHub("send_reply", {
+              ...baseArgs,
+              text: prepared.text,
+              ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
+            }, 0);
+            if (prepared.attachments.length && response?.ok === false && response?.error === "bad_attachments") {
+              response = await callCommHub("send_reply", { ...baseArgs, text: payload.replyText }, 0);
+            }
+          } catch (err) {
+            if (prepared.attachments.length && isAttachmentRejectionError(err)) {
+              response = await callCommHub("send_reply", { ...baseArgs, text: payload.replyText }, 0);
+            } else {
+              throw err;
+            }
+          }
           if (response?.ok === false) warn(`[late-reply] hub refused: ${response?.error ?? "?"}`);
           else clearLateReplyRecord(NODE_DIR, taskId);
         })().catch((error: any) => {
@@ -10160,17 +10203,34 @@ async function recoverLateResult(rec: { sessionId: string; turnId: string }): Pr
             `这一轮可能已经在节点 TUI 里跑完，请到该节点查看；如需结果请重发或直接询问节点负责人。`;
           if (recovered) log(`[late-reply] recovered content for ${rec.taskId} from session history`);
           const prepared = recovered ? await prepareReplyAttachments(text) : { text, attachments: [] };
-          return callCommHub("send_reply", {
+          const baseArgs = {
             in_reply_to: rec.taskId,
             // #4529 —— 显式带回收件人：任务行若已被清理，Hub 反查 from_name 会落空
             // （reply_target_unresolved），补发就静默丢了。旧记录没有 to ⇒ 不传，行为不变。
             ...(rec.to ? { alias: rec.to } : {}),
-            text: prepared.text,
             status: recovered ? "replied" : "failed",
             thread_id: rec.threadId,
             turn_id: rec.turnId,
-            ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
-          }, 0).then((response: any) => {
+          };
+          const sendAttempt = async (): Promise<any> => {
+            try {
+              const res: any = await callCommHub("send_reply", {
+                ...baseArgs,
+                text: prepared.text,
+                ...(prepared.attachments.length ? { attachments: prepared.attachments } : {}),
+              }, 0);
+              if (prepared.attachments.length && res?.ok === false && res?.error === "bad_attachments") {
+                return callCommHub("send_reply", { ...baseArgs, text }, 0);
+              }
+              return res;
+            } catch (err) {
+              if (prepared.attachments.length && isAttachmentRejectionError(err)) {
+                return callCommHub("send_reply", { ...baseArgs, text }, 0);
+              }
+              throw err;
+            }
+          };
+          return sendAttempt().then((response: any) => {
           if (response?.ok === false) {
             warn(`[late-reply] startup notice refused: ${response?.error ?? "?"}`);
             // #4529 收尾：`reply_target_unresolved` 表示这条记录**永远**补不上 ——

@@ -35,10 +35,14 @@ import {
   uploadControlledLocalFile,
 } from "./controlled-upload";
 import {
+  HUB_MAX_ATTACHMENTS,
+  isAttachmentRejectionMcpResult,
   prepareBuiltinReplyAttachments,
-  REPLY_ATTACHMENTS_BUDGET_MS,
+  REPLY_ATTACHMENTS_META_BUDGET_MS,
+  REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
   type PrepareBuiltinReplyAttachmentsOptions,
 } from "./runtime/reply-attachments";
+import { probeHubStorageUploadLimit } from "./runtime/direct-storage";
 
 
 interface CallToolContent { type: "text"; text: string }
@@ -186,8 +190,10 @@ export async function enrichSendReplyArgsWithAttachments(
     : (obj.meta && typeof obj.meta === "object" && !Array.isArray(obj.meta) && Array.isArray((obj.meta as any).attachments))
       ? (obj.meta as any).attachments
       : [];
+  const keptExisting = existingRaw.slice(0, HUB_MAX_ATTACHMENTS);
+  const remainingSlots = Math.max(0, HUB_MAX_ATTACHMENTS - keptExisting.length);
   const existingIds = new Set<string>();
-  for (const item of existingRaw) {
+  for (const item of keptExisting) {
     if (item && typeof item === "object" && typeof (item as any).file_id === "string") {
       existingIds.add((item as any).file_id);
     }
@@ -196,11 +202,19 @@ export async function enrichSendReplyArgsWithAttachments(
   try {
     const prepared = await prepareBuiltinReplyAttachments(obj.text, {
       ...opts,
+      includeHome: false,
       existingAttachmentIds: existingIds,
-      budgetMs: opts.budgetMs ?? REPLY_ATTACHMENTS_BUDGET_MS,
+      maxTotalAttachments: remainingSlots,
+      metaBudgetMs: opts.metaBudgetMs ?? opts.budgetMs ?? REPLY_ATTACHMENTS_META_BUDGET_MS,
+      uploadTimeoutMs: opts.uploadTimeoutMs ?? REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
+      probeMaxBytes: opts.probeMaxBytes ?? (
+        opts.maxBytes === undefined && opts.hubUrl && opts.authToken
+          ? () => probeHubStorageUploadLimit({ hubUrl: opts.hubUrl, authToken: opts.authToken, fetch: opts.fetch })
+          : undefined
+      ),
     });
     if (prepared.attachments.length === 0 && prepared.text === obj.text) return args;
-    const mergedAttachments = [...existingRaw, ...prepared.attachments];
+    const mergedAttachments = [...keptExisting, ...prepared.attachments].slice(0, HUB_MAX_ATTACHMENTS);
     return {
       ...obj,
       text: prepared.text,
@@ -209,6 +223,19 @@ export async function enrichSendReplyArgsWithAttachments(
   } catch {
     return args;
   }
+}
+
+export async function forwardSendReplyWithAttachmentFallback<T>(
+  args: unknown,
+  opts: Omit<PrepareBuiltinReplyAttachmentsOptions, "existingAttachmentIds">,
+  forward: (payload: unknown) => Promise<T>,
+): Promise<T> {
+  const enriched = await enrichSendReplyArgsWithAttachments(args, opts);
+  const first = await forward(enriched);
+  if (enriched !== args && isAttachmentRejectionMcpResult(first)) {
+    return forward(args);
+  }
+  return first;
 }
 
 export function injectAgentFromSession(toolName: string, args: unknown, agentAlias?: string): unknown {
@@ -298,15 +325,21 @@ export async function createCommhubSdkMcpServer(
         },
         async (args: unknown) => {
           const alias = await resolveAlias();
-          const enriched = await enrichSendReplyArgsWithAttachments(args, {
-            hubUrl,
-            authToken: token || "",
-            cwd: process.cwd(),
-            alias,
-            nodeDir: process.env.ANET_NODE_DIR || undefined,
-            budgetMs: REPLY_ATTACHMENTS_BUDGET_MS,
-          });
-          return forwardToCommhub(hubUrl, token, "send_reply", injectAgentFromSession("send_reply", enriched, alias));
+          return forwardSendReplyWithAttachmentFallback(
+            args,
+            {
+              hubUrl,
+              authToken: token || "",
+              cwd: process.cwd(),
+              alias,
+              nodeDir: process.env.ANET_NODE_DIR || undefined,
+              configFilePath: process.env.ANET_CONFIG_PATH || undefined,
+              includeHome: false,
+              metaBudgetMs: REPLY_ATTACHMENTS_META_BUDGET_MS,
+              uploadTimeoutMs: REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
+            },
+            (payload) => forwardToCommhub(hubUrl, token, "send_reply", injectAgentFromSession("send_reply", payload, alias)),
+          );
         },
       ),
       tool(
