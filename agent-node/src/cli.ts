@@ -18,7 +18,7 @@ import {
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
 import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
-import { accountQuotaSnapshotSpread, confirmAccountQuotaSnapshotDelivered, consumeAccountQuotaSaltRefresh, ingestClaudeProviderMessage, noteAccountQuotaReportResult } from "./account-quota-collector.js";
+import { accountQuotaSnapshotSpread, confirmAccountQuotaSnapshotDelivered, consumeAccountQuotaSaltRefresh, ingestClaudeProviderMessage, noteAccountQuotaReportResult, noteClaudeRuntimeEnv } from "./account-quota-collector.js";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -2529,7 +2529,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ...(reportedNodeHealth() ? { health: reportedNodeHealth() } : {}),
     config_snapshot: configApplyDraining ? undefined : {
       // #5910 —— 账号登录态 + 5h/周窗口（只读遥测；没有读数就不出现）。
-      ...accountQuotaSnapshotSpread(RUNTIME),
+      ...(() => { noteClaudeRuntimeEnv(); return accountQuotaSnapshotSpread(RUNTIME); })(),
       // #5125 续 —— 上报本节点的工作目录（Hub 的 fork 向导要显示「与源节点共用目录」）。
       // 放快照顶层而不是 flags：flags 参与 config content-match，加键会让旧 Hub 的比对漂移。
       ...workdirSnapshotField(process.cwd()),

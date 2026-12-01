@@ -47,6 +47,8 @@ const states = new Map<AccountProviderKind, ProviderState>();
 const salts = new Map<string, string>();
 /** Claude runtime 当前用的是订阅账号还是 API Key（由 AccountInfo 决定，默认 claude）。 */
 let activeClaudeProvider: AccountProviderKind = "claude";
+/** AccountInfo 是权威来源；一旦拿到，env 兜底不再改判。 */
+let accountInfoSeen = false;
 /** 首次「明确 null」是否已经成功送达；失败就下次再报。 */
 let firstNullDelivered = false;
 let firstNullPending = false;
@@ -100,6 +102,38 @@ export function accountQuotaProviderForRuntime(runtime: string | null | undefine
   return String(runtime ?? "").startsWith("claude") ? activeClaudeProvider : null;
 }
 
+/**
+ * Claude 子进程实际拿到的 env（config.json 的 env 已注入 process.env）里，是否明显是 API Key / 第三方端点。
+ * 只看 Anthropic 相关变量；`ANTHROPIC_BASE_URL` 指向非 api.anthropic.com 视为第三方端点。
+ */
+export function accountQuotaEnvSuggestsApiKey(env: NodeJS.ProcessEnv = process.env): boolean {
+  const nonEmpty = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+  if (nonEmpty(env.ANTHROPIC_API_KEY)) return true;
+  if (nonEmpty(env.ANTHROPIC_AUTH_TOKEN)) return true;
+  const base = typeof env.ANTHROPIC_BASE_URL === "string" ? env.ANTHROPIC_BASE_URL.trim() : "";
+  if (!base) return false;
+  try {
+    return new URL(base).hostname !== "api.anthropic.com";
+  } catch {
+    return true;
+  }
+}
+
+/** 没有 AccountInfo 时的兜底：env 指向 API Key / 第三方端点 ⇒ 改报 api_key（并清掉订阅账号的旧窗口）。 */
+export function noteClaudeRuntimeEnv(env: NodeJS.ProcessEnv = process.env): void {
+  if (accountInfoSeen) return;
+  if (!accountQuotaEnvSuggestsApiKey(env)) return;
+  if (activeClaudeProvider !== "api_key") {
+    clearProvider(activeClaudeProvider);
+    activeClaudeProvider = "api_key";
+  }
+  // 已经知道是 API Key：要能报出 provider（不是「还没读到」）。
+  const state = stateFor("api_key", "none");
+  state.everHadEvidence = true;
+  state.loginState = "unknown";
+  state.windows = [];
+}
+
 function stateFor(provider: AccountProviderKind, source: AccountQuotaSource): ProviderState {
   let s = states.get(provider);
   if (!s) {
@@ -128,6 +162,8 @@ export function setAccountQuotaIdentity(provider: AccountProviderKind, rawAccoun
 }
 
 function mergeInto(state: ProviderState, incoming: QuotaWindow[], now: number): void {
+  // 合并前先丢过期旧窗口：否则旧 resets_at / exhausted 会被带进新读数（第 5 轮 ③-2）。
+  state.windows = state.windows.filter((w) => !windowExpired(w, now));
   for (const w of incoming) {
     const idx = state.windows.findIndex((cur) => cur.kind === w.kind);
     if (idx === -1) state.windows.push(w);
@@ -178,6 +214,7 @@ export function ingestClaudeAccountInfo(info: unknown): boolean {
   const org = typeof i.organization === "string" && i.organization.trim() ? i.organization.trim() : null;
   const apiKeySource = typeof i.apiKeySource === "string" && i.apiKeySource.trim() ? i.apiKeySource.trim() : null;
   const apiProvider = typeof i.apiProvider === "string" && i.apiProvider.trim() ? i.apiProvider.trim() : null;
+  accountInfoSeen = true;
   const isApiKey = !!apiKeySource || (!!apiProvider && apiProvider !== "firstParty");
   const provider: AccountProviderKind = isApiKey ? "api_key" : (email || i.subscriptionType ? "claude" : "unknown");
   if (provider !== activeClaudeProvider) {
@@ -185,8 +222,11 @@ export function ingestClaudeAccountInfo(info: unknown): boolean {
     activeClaudeProvider = provider;
   }
   const state = stateFor(provider, "none");
+  const nextId = email ? `${email.toLowerCase()}|${org ?? ""}` : null;
+  // 账号标识变了 ⇒ 先清窗口（不跨账号合并）。
+  if (state.rawAccountId !== null && nextId !== null && state.rawAccountId !== nextId) clearProvider(provider);
   state.accountEmail = email;
-  state.rawAccountId = email ? `${email.toLowerCase()}|${org ?? ""}` : null;
+  state.rawAccountId = nextId;
   state.loginState = provider === "unknown" ? "unknown" : "logged_in";
   state.everHadEvidence = true;
   state.updatedAt = Date.now();
@@ -278,6 +318,7 @@ export function resetAccountQuotaCollectorForTests(): void {
   states.clear();
   salts.clear();
   activeClaudeProvider = "claude";
+  accountInfoSeen = false;
   firstNullDelivered = false;
   firstNullPending = false;
   saltRefreshPending = false;

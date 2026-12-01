@@ -9,7 +9,6 @@ import {
   ingestClaudeProviderMessage,
   noteAccountQuotaReportResult,
   resetAccountQuotaCollectorForTests,
-  setAccountQuotaIdentity,
   setAccountQuotaLoginState,
   windowExpired,
 } from "./account-quota-collector";
@@ -95,9 +94,9 @@ describe("#5910 说明 b：过期与「完整对象」", () => {
 });
 
 describe("#5910 说明 c：合并与身份", () => {
-  test("同一窗口（resets 差 ≤2 分钟）合并：status 取更重、百分比取较高", () => {
+  test("同一窗口：新事件为准（rejected 不带百分比 → status=exhausted、沿用 90）", () => {
     ingestClaudeProviderMessage(claudeEvent({ utilization: 0.9, resetsAt: 1796110000 }), NOW);
-    ingestClaudeProviderMessage(claudeEvent({ status: "rejected", resetsAt: 1796110060 }), new Date("2026-12-01T03:05:00Z"));
+    ingestClaudeProviderMessage(claudeEvent({ status: "rejected", utilization: null, resetsAt: 1796110060 }), new Date("2026-12-01T03:05:00Z"));
     const w = accountQuotaSnapshotField("claude", { now: NOW })!.windows[0];
     expect(w.status).toBe("exhausted");
     expect(w.used_percent).toBe(90);
@@ -111,12 +110,31 @@ describe("#5910 说明 c：合并与身份", () => {
     expect(w.resets_at).toBe("2026-12-01T10:13:20Z");
   });
 
-  test("换账号先清窗口", () => {
-    setAccountQuotaIdentity("claude", "a@example.com|org");
+  test("换账号（AccountInfo 里的 email 变了）先清窗口", () => {
+    ingestClaudeAccountInfo({ email: "a@example.com", organization: "org" });
     ingestClaudeProviderMessage(claudeEvent(), NOW);
     expect(accountQuotaSnapshotField("claude", { now: NOW })!.windows).toHaveLength(1);
-    setAccountQuotaIdentity("claude", "b@example.com|org");
+    ingestClaudeAccountInfo({ email: "b@example.com", organization: "org" });
     expect(accountQuotaSnapshotField("claude", { now: NOW })!.windows).toEqual([]);
+  });
+
+  test("新事件为准：rejected 之后 allowed（带百分比）⇒ status 回到 ok、用新百分比", () => {
+    ingestClaudeProviderMessage(claudeEvent({ status: "rejected", utilization: null }), new Date("2026-12-01T03:00:00Z"));
+    ingestClaudeProviderMessage(claudeEvent({ utilization: 0.2 }), new Date("2026-12-01T03:05:00Z"));
+    const w = accountQuotaSnapshotField("claude", { now: new Date("2026-12-01T03:06:00Z") })!.windows[0];
+    expect(w.status).toBe("ok");
+    expect(w.used_percent).toBe(20);
+  });
+
+  test("合并前先丢过期旧窗口：新事件不带 resets 时不继承过期的重置时间与 exhausted", () => {
+    // resets = 2026-12-01T05:00:00Z
+    ingestClaudeProviderMessage(claudeEvent({ status: "rejected", utilization: 1, resetsAt: 1796101200 }), new Date("2026-12-01T03:00:00Z"));
+    expect(accountQuotaSnapshotField("claude", { now: new Date("2026-12-01T05:30:00Z") })!.windows).toEqual([]);
+    ingestClaudeProviderMessage(claudeEvent({ utilization: 0.3 }), new Date("2026-12-01T05:30:00Z"));
+    const w = accountQuotaSnapshotField("claude", { now: new Date("2026-12-01T05:31:00Z") })!.windows[0];
+    expect(w.status).toBe("ok");
+    expect(w.used_percent).toBe(30);
+    expect(w.resets_at).toBeNull();
   });
 });
 
@@ -163,5 +181,79 @@ describe("#5910 说明 d/e：只收 Claude 事件、api_key 判据", () => {
     expect(after.windows).toEqual([]);
     expect(after.account_fingerprint).toBeNull();
     expect(after.source).toBe("claude_rate_limit_event");
+  });
+});
+
+describe("#5910 api_key 的 env 兜底（只看 Anthropic 变量）", () => {
+  test("OPENAI_API_KEY 不算；ANTHROPIC_AUTH_TOKEN / 第三方 BASE_URL 才算", async () => {
+    const { accountQuotaEnvSuggestsApiKey, noteClaudeRuntimeEnv } = await import("./account-quota-collector");
+    expect(accountQuotaEnvSuggestsApiKey({ OPENAI_API_KEY: "sk-x" } as any)).toBe(false);
+    expect(accountQuotaEnvSuggestsApiKey({ ANTHROPIC_API_KEY: "sk-x" } as any)).toBe(true);
+    expect(accountQuotaEnvSuggestsApiKey({ ANTHROPIC_AUTH_TOKEN: "tok" } as any)).toBe(true);
+    expect(accountQuotaEnvSuggestsApiKey({ ANTHROPIC_BASE_URL: "https://api.anthropic.com" } as any)).toBe(false);
+    expect(accountQuotaEnvSuggestsApiKey({ ANTHROPIC_BASE_URL: "https://proxy.example.com/v1" } as any)).toBe(true);
+    // 一旦 AccountInfo 说清楚，env 兜底不再改判
+    resetAccountQuotaCollectorForTests();
+    ingestClaudeAccountInfo({ email: "a@example.com" });
+    noteClaudeRuntimeEnv({ ANTHROPIC_API_KEY: "sk-x" } as any);
+    expect(accountQuotaSnapshotSpread("claude", { now: NOW }).account_quota?.provider).toBe("claude");
+  });
+});
+
+describe("#5910 心跳往返（假 Hub，真 HTTP）", () => {
+  test("第一次：null 快照 → 假 Hub 返回 ok → 省略；有读数后：完整对象 + 盐写回", async () => {
+    let lastBody: any = null;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        lastBody = await req.json();
+        return Response.json({ ok: true, quota_salt: SALT });
+      },
+    });
+    try {
+      const url = `http://127.0.0.1:${server.port}`;
+      const identity = { serverUrl: url, networkId: "net_hb" };
+      const heartbeat = async (status: string) => {
+        const snapshot = accountQuotaSnapshotSpread("claude", { now: NOW });
+        const res = await (await fetch(`${url}/mcp`, { method: "POST", body: JSON.stringify({ status, config_snapshot: snapshot }) })).json();
+        noteAccountQuotaReportResult(res, identity);
+        confirmAccountQuotaSnapshotDelivered(res.ok === true);
+        return res;
+      };
+
+      await heartbeat("idle");
+      expect(lastBody.config_snapshot.account_quota).toBeNull();
+      expect(currentAccountQuotaHubSalt(identity)).toBe(SALT);
+
+      await heartbeat("idle");
+      expect("account_quota" in lastBody.config_snapshot).toBe(false);
+
+      ingestClaudeProviderMessage(claudeEvent({ utilization: 0.6 }), NOW);
+      await heartbeat("working");
+      expect(lastBody.status).toBe("working");
+      expect(lastBody.config_snapshot.account_quota.windows[0].used_percent).toBe(60);
+      // 有读数之后每次都是完整对象（过期后 windows=[]，但仍出现）
+      const after = accountQuotaSnapshotSpread("claude", { now: new Date("2026-12-02T00:00:00Z") });
+      expect(after.account_quota).toBeTruthy();
+      expect((after.account_quota as any).windows).toEqual([]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("补报只取一次；失败不循环", () => {
+    ingestClaudeProviderMessage(claudeEvent(), NOW);
+    noteAccountQuotaReportResult({ quota_salt: SALT }, ID);
+    expect(consumeAccountQuotaSaltRefresh()).toBe(true);
+    expect(consumeAccountQuotaSaltRefresh()).toBe(false);
+    // 「失败」不会把标记重新置真：只能等下一次拿到新盐/新读数
+    expect(consumeAccountQuotaSaltRefresh()).toBe(false);
+  });
+
+  test("env 兜底只在没有 AccountInfo 时生效", async () => {
+    const { noteClaudeRuntimeEnv } = await import("./account-quota-collector");
+    noteClaudeRuntimeEnv({ ANTHROPIC_BASE_URL: "https://proxy.example.com" } as any);
+    expect(accountQuotaSnapshotSpread("claude", { now: NOW }).account_quota?.provider).toBe("api_key");
   });
 });

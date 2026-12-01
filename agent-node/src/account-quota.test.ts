@@ -183,31 +183,26 @@ describe("buildAccountQuota", () => {
   });
 });
 
-describe("mergeWindowReadings（协议 §3 合并口径）", () => {
-  test("resets_at 相差 ≤2 分钟 ⇒ 取较高 used_percent", () => {
+describe("mergeWindowReadings（同一进程：以新事件为准）", () => {
+  test("新事件带百分比 ⇒ 用新的百分比与 status", () => {
     const a = win({ used_percent: 30, resets_at: iso(60) });
     const b = win({ used_percent: 70, resets_at: iso(61) });
     expect(mergeWindowReadings(a, b).used_percent).toBe(70);
-    expect(mergeWindowReadings(b, a).used_percent).toBe(70);
+    expect(mergeWindowReadings(b, a).used_percent).toBe(30);
   });
-  test("resets_at 相差 >2 分钟 ⇒ 取更晚那条（旧窗口丢弃，不相加不取中间）", () => {
+  test("不同 resets 也以新事件为准（跨节点口径归 Hub，不在本函数）", () => {
     const old = win({ used_percent: 95, resets_at: iso(10) });
     const fresh = win({ used_percent: 5, resets_at: iso(120) });
-    expect(mergeWindowReadings(old, fresh)).toEqual(fresh);
-    expect(mergeWindowReadings(fresh, old)).toEqual(fresh);
+    expect(mergeWindowReadings(old, fresh).used_percent).toBe(5);
+    expect(mergeWindowReadings(old, fresh).resets_at).toBe(fresh.resets_at);
   });
-  test("任一侧缺 resets_at ⇒ 无法证明是同一窗口，但同 kind 仍按协议合并：百分比取较高、observed_at 取较新", () => {
-    // 负责人 2026-12-01 第 3 轮：allowed 0.9 → rejected（不带 utilization）不能把 90% 洗回 10%。
-    const older = win({ used_percent: 90, resets_at: null, observed_at: iso(-30) });
-    const newer = win({ used_percent: 10, resets_at: null, observed_at: iso(0) });
+  test("新事件没带百分比 ⇒ 沿用旧的；status 用新的", () => {
+    const older = win({ used_percent: 90, resets_at: null, observed_at: iso(-30), status: "ok" });
+    const newer = win({ used_percent: null, resets_at: null, observed_at: iso(0), status: "exhausted" });
     const merged = mergeWindowReadings(older, newer);
     expect(merged.used_percent).toBe(90);
+    expect(merged.status).toBe("exhausted");
     expect(merged.observed_at).toBe(iso(0));
-  });
-  test("同百分比同 resets_at ⇒ 取 observed_at 较新那条", () => {
-    const a = win({ observed_at: iso(-5) });
-    const b = win({ observed_at: iso(0) });
-    expect(mergeWindowReadings(a, b)).toEqual(b);
   });
 });
 

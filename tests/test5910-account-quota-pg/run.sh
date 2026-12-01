@@ -107,24 +107,52 @@ if [ "$rounds_ok" -ne 5 ]; then
 fi
 echo "PASS mutation: 去掉 AND quota_salt IS NULL → 「同一个盐」变红且 distinct≥2"
 
-# 盐不得出现在任何日志/产物里：把库里所有非空 quota_salt 逐个在整个 artifacts 目录里搜，0 命中才过。
-# 只输出命中条数，不打印盐本身。
+# 盐不得出现在任何日志/产物里（负责人 2026-12-01 第 5 轮：先拷贝再扫、个数必须对、加自检）。
 if [ -n "${ARTIFACT_DIR:-}" ]; then
-  leaks=0
+  mkdir -p "$ARTIFACT_DIR"
+  salts_file="$WORK/salts.txt"
+  : > "$salts_file"
   for db in anet_quota_b_test anet_quota_salt_test anet_quota_saltmut_test; do
-    while IFS= read -r s; do
-      [ -n "$s" ] || continue
-      # 没有命中时 grep 退出码是 1：在 `set -o pipefail` 下必须显式兜住，否则整步直接失败。
-      hits=$(grep -rF -- "$s" "$ARTIFACT_DIR" 2>/dev/null | wc -l || true)
-      hits=$(printf '%s' "$hits" | tr -d ' ')
-      leaks=$((leaks + hits))
-    done < <(PGPASSWORD="$PG_PW" "$TEST5910_PSQL" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$db" -tAc "SELECT quota_salt FROM networks WHERE quota_salt IS NOT NULL" 2>/dev/null)
+    PGPASSWORD="$PG_PW" "$TEST5910_PSQL" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$db" \
+      -tAc "SELECT quota_salt FROM networks WHERE quota_salt IS NOT NULL" >> "$salts_file" 2>>"$WORK/psql-salt.err" || true
   done
-  if [ "$leaks" -ne 0 ]; then
-    echo "FAIL leak: artifacts 里找到 $leaks 处盐值（不打印盐本身）"
+  salt_count=$(grep -c . "$salts_file" || true)
+  echo "salt values collected: $salt_count"
+  if [ "$salt_count" -eq 0 ]; then
+    echo "FAIL leak: 一个盐都没取到（psql 报错见 $WORK/psql-salt.err），不能算 0 命中"
     exit 1
   fi
-  echo "PASS leak: artifacts 全目录 0 命中盐值"
+
+  # 先拷贝再扫：cleanup 在 EXIT 才拷，扫描时目录几乎是空的（第 5 轮 ②）。
+  cp -f "$WORK"/*.log "$ARTIFACT_DIR"/ 2>/dev/null || true
+  cp -f "$PGSOCK/pg.log" "$ARTIFACT_DIR"/test5910-pg.log 2>/dev/null || true
+  # 让外层 `| tee artifacts/test5910.log` 落盘（扫描目录就是挂载进去的 host artifacts）。
+  sleep 2
+
+  # 自检：写入一个盐到临时文件，必须扫得到，再删掉（证明扫描面不是空的）。
+  one_salt=$(head -n 1 "$salts_file")
+  selfcheck="$ARTIFACT_DIR/leak-selfcheck.txt"
+  printf '%s' "$one_salt" > "$selfcheck"
+  if ! grep -rFq -- "$one_salt" "$ARTIFACT_DIR" "$WORK"; then
+    echo "FAIL leak: 自检失败（写进去的盐都扫不到，扫描范围有问题）"
+    exit 1
+  fi
+  rm -f "$selfcheck"
+
+  leaks=0
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    hits=$(grep -rF -- "$s" "$ARTIFACT_DIR" "$WORK" 2>/dev/null | wc -l || true)
+    hits=$(printf '%s' "$hits" | tr -d ' ')
+    leaks=$((leaks + hits))
+  done < "$salts_file"
+  if [ "$leaks" -ne 0 ]; then
+    echo "FAIL leak: artifacts/logs 里找到 $leaks 处盐值（不打印盐本身）"
+    exit 1
+  fi
+  # 只留盐的 sha256 清单（盐本身不落盘），方便日后核对同一性。
+  ( while IFS= read -r s; do [ -n "$s" ] && printf '%s' "$s" | sha256sum | cut -d' ' -f1; done < "$salts_file" ) > "$ARTIFACT_DIR/salt-sha256.txt"
+  echo "PASS leak: artifacts 全目录 + 运行日志 0 命中盐值（扫了 $salt_count 个盐，自检通过）"
 fi
 
 echo "ALL PASS test5910-account-quota-pg"

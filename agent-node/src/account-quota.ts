@@ -229,41 +229,21 @@ export function buildAccountQuota(input: BuildAccountQuotaInput): AccountQuota |
 }
 
 /**
- * 两条窗口读数合并（多节点 / 多事件按 kind 累积；协议 §3 + 负责人 2026-12-01 第 3 轮）：
- *   - 选「底座」：`resets_at` 相差 ≤2 分钟 ⇒ 同一窗口，取较高 used_percent 那条；
- *     相差 >2 分钟 ⇒ 取 `resets_at` 更晚那条；任一侧缺失 ⇒ 取 `observed_at` 更新的那条；
- *   - 叠加字段：`status` 取**更重**（exhausted > ok > unknown），`used_percent` 取**较高**的非空值，
- *     `observed_at` 取**较新**；`exhausted` 且没有百分比时保持 null（不补 100）。
+ * 同一进程内的窗口合并：**以新事件为准**（负责人 2026-12-01 第 5 轮更正）。
+ *   - `status` 用新的（官方中途放宽后不能一直显示用完）；
+ *   - 新事件带百分比就用新的，没带就沿用旧的；
+ *   - `resets_at` 用新的，新事件没给才沿用旧的（调用方已先丢掉过期窗口）；
+ *   - `observed_at` 取较新那条。
+ * 跨节点「取更重/取较高」是 Hub 侧的事，不在本函数里。
  */
 export function mergeWindowReadings(a: QuotaWindow, b: QuotaWindow): QuotaWindow {
-  const aReset = a.resets_at ? Date.parse(a.resets_at) : NaN;
-  const bReset = b.resets_at ? Date.parse(b.resets_at) : NaN;
-  let base: QuotaWindow;
-  if (Number.isFinite(aReset) && Number.isFinite(bReset)) {
-    const gapMin = Math.abs(aReset - bReset) / 60000;
-    if (gapMin > 2) {
-      // 不同窗口：旧窗口整体丢弃，不把两轮读数混在一起。
-      return aReset > bReset ? a : b;
-    }
-    base = pickHigher(a, b);
-  } else {
-    base = Date.parse(a.observed_at) >= Date.parse(b.observed_at) ? a : b;
-  }
   return {
-    kind: base.kind,
-    // 同一窗口：只有一边有百分比时保留那个值；两边都没有就是 null。
-    used_percent: maxPercent(a.used_percent, b.used_percent),
-    resets_at: base.resets_at ?? a.resets_at ?? b.resets_at,
-    status: heavierStatus(a.status, b.status),
+    kind: b.kind,
+    used_percent: b.used_percent ?? a.used_percent,
+    resets_at: b.resets_at ?? a.resets_at,
+    status: b.status,
     observed_at: laterObservedAt(a.observed_at, b.observed_at),
   };
-}
-
-function pickHigher(a: QuotaWindow, b: QuotaWindow): QuotaWindow {
-  const aPct = a.used_percent ?? -1;
-  const bPct = b.used_percent ?? -1;
-  if (aPct === bPct) return Date.parse(a.observed_at) >= Date.parse(b.observed_at) ? a : b;
-  return aPct > bPct ? a : b;
 }
 
 function maxPercent(a: number | null, b: number | null): number | null {
@@ -273,11 +253,6 @@ function maxPercent(a: number | null, b: number | null): number | null {
   return Math.max(a, b);
 }
 
-const STATUS_RANK: Record<QuotaWindowStatus, number> = { unknown: 0, ok: 1, exhausted: 2 };
-
-function heavierStatus(a: QuotaWindowStatus, b: QuotaWindowStatus): QuotaWindowStatus {
-  return STATUS_RANK[a] >= STATUS_RANK[b] ? a : b;
-}
 
 function laterObservedAt(a: string, b: string): string {
   return Date.parse(a) >= Date.parse(b) ? a : b;
