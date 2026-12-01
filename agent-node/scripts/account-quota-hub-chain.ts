@@ -180,7 +180,14 @@ async function main() {
       if (!quotaOk) {
         const r = await api(hubBase, tokenA, "GET", `/api/nodes?network_id=${netA}`);
         const row = (r.body?.nodes ?? []).find((n: any) => n.alias === aliasA);
-        console.log("A row:", JSON.stringify({ status: row?.status, task: row?.task, updated_at: row?.updated_at, has_quota: !!row?.account_quota }));
+        console.log("A row keys:", Object.keys(row ?? {}).join(","));
+        console.log("A row raw:", JSON.stringify(row ?? null).slice(0, 900));
+        try {
+          const { Database } = await import("bun:sqlite");
+          const db = new Database(join(WORK, "db", "hub.db"));
+          const dbRow: any = db.query("SELECT alias,status,updated_at,account_quota,substr(config_snapshot,1,200) AS snap FROM nodes WHERE alias = ?1").get(aliasA);
+          console.log("DB row:", JSON.stringify({ ...dbRow, account_quota: dbRow?.account_quota ? "SET" : null }).slice(0, 700));
+        } catch (e: any) { console.log("DB read failed:", String(e?.message ?? e)); }
         console.log("---- A log (quota missing) ----");
         console.log(nodeA.log().split("\n").filter(Boolean).slice(-20).join("\n"));
       }
