@@ -228,7 +228,11 @@ export async function forkTurns(input: {
     await wait(async () => {
       const state = input.createStatus(fork.request_id);
       if (state && daemonForkStatuses.has(state.status)) {
-        log(`${label}: daemon_fork_status=${state.status}; daemon_fork_error=${daemonForkErrorCode(state.error)}`);
+        const code = daemonForkErrorCode(state.error);
+        const detail = code === "source_volume_probe_failed"
+          ? /^source_volume_probe_failed: (SPAWN_(?:ENOENT|EACCES|EPERM|ETIMEDOUT|ENOBUFS|OTHER)|EXIT_[0-9]{1,10}|NO_EXIT_STATUS|PARSE|NO_FORMAT|UNKNOWN): /.exec(state.error ?? "")?.[1] ?? "UNKNOWN"
+          : undefined;
+        log(`${label}: daemon_fork_status=${state.status}; daemon_fork_error=${code}${detail ? `; volume_probe=${detail}` : ""}`);
         throw Error("daemon Fork failed");
       }
       return state?.status === "succeeded" ? true : null;

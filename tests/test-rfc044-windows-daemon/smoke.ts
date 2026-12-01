@@ -268,6 +268,27 @@ try {
     writeFileSync(pin, `ANET_BIN_ABS=${cli}\n`, { mode: 0o600 });
     env.ANET_DAEMON_PATH_CONF = pin;
     if (process.platform === "darwin") {
+      const binary = join(root, "darwin-birth-probe");
+      let compiled = false;
+      try {
+        await exec("/usr/bin/clang", ["-Wall", "-Wextra", "-Werror", join(import.meta.dir, "darwin-birth-probe.c"), "-o", binary],
+          { cwd: root, env, timeout: 15000 });
+        compiled = true;
+      } catch { forkLog("macOS libproc: COMPILE_FAILED"); }
+      if (compiled) {
+        // Reuse the exact sandbox invocation, substituting only the leaf executable.
+        const sandboxed = launchDaemon([]);
+        for (const [label, file, args] of [["control", binary, []],
+          ["sandboxed", sandboxed.file, [...sandboxed.args.slice(0, -1), binary]]] as const) {
+          try {
+            await exec(file, [...args], { cwd: root, env, timeout: 5000 });
+            forkLog(`macOS libproc ${label}: PASS`);
+          } catch (error) {
+            const code = (error as { code?: unknown })?.code;
+            forkLog(`macOS libproc ${label}: ${typeof code === "number" && Number.isInteger(code) ? `EXIT_${code}` : "EXEC_FAILED"}`);
+          }
+        }
+      }
       const probeArgs = ["-e", `
         const cp = require('node:child_process'), net = require('node:net'), path = require('node:path');
         const ps = cp.spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 3000 });
