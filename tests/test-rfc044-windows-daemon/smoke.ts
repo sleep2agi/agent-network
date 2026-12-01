@@ -110,7 +110,7 @@ let daemon: ReturnType<typeof spawn> | undefined;
 let daemonSpawnFailed = false;
 let daemonOnlineState = "NO_SESSION";
 const daemonStages = new Set<string>();
-const waitLabels = new Set(["daemon online", "model turn reply", "node registration", "source session config key",
+const waitLabels = new Set(["daemon online", "Hub daemon child limit", "model turn reply", "node registration", "source session config key",
   "CLI source archive with canary", "busy source stream and archive growth", "Fork Hub registration",
   "Windows explicit secret copy refusal", "stop acknowledgement"]);
 function captureDaemonStages(stream: NodeJS.ReadableStream | null) {
@@ -320,6 +320,7 @@ try {
     const defaults = { ANTHROPIC_API_KEY: forkKey, ANTHROPIC_BASE_URL: `http://127.0.0.1:${vendor.port}`,
       OPENAI_API_KEY: forkKey, OPENAI_BASE_URL: `http://127.0.0.1:${vendor.port}/v1` };
     if (process.platform === "darwin") daemonConfig.runtimes_supported = codex ? ["claude-agent-sdk", "codex-sdk"] : ["claude-agent-sdk"];
+    daemonConfig.max_concurrent_children = 200;
     daemonConfig.allowed_secret_keys = Object.keys(defaults);
     if (codex) daemonConfig.daemonExtraPath = [runtimeDir];
     writeFileSync(join(dir, "config.json"), JSON.stringify(daemonConfig), { mode: 0o600 });
@@ -411,6 +412,13 @@ try {
   }, "daemon online");
   if (forkMode) {
     const { db } = await import("../../server/src/db.js");
+    // Read the same isolated Hub snapshot as create_node; never edit Hub rows.
+    await wait(async () => {
+      const row = db.get<{ config_snapshot: string | null }>(
+        "SELECT config_snapshot FROM nodes WHERE node_id = ?1 AND network_id = ?2", daemonConfig.node_id, net);
+      return Boolean(row?.config_snapshot && JSON.parse(row.config_snapshot)?.daemon_capabilities?.max_concurrent_children === 200);
+    }, "Hub daemon child limit");
+    forkLog("Hub daemon child limit: PASS; max_concurrent_children=200");
     const file = join(root, "codex-sdk-evidence.private");
     let instrumented = false;
     await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, windowsSpelling, modelPort: vendor.port!, log: forkLog,

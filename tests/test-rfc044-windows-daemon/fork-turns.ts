@@ -136,6 +136,7 @@ export async function forkModel(req: Request, idle10 = false): Promise<Response>
 
 type Mcp = (name: string, args: Record<string, unknown>) => Promise<any>;
 type Wait = <T>(read: () => Promise<T | null | false>, label: string, ms?: number) => Promise<T>;
+const safeCreateError = (code: unknown) => typeof code === "string" && code.length >= 1 && code.length <= 40 && !/[^a-z0-9_]/.test(code) ? code : "UNKNOWN";
 const manifests = ["session", "resume", "sessionId", "codexThreadId"];
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
 const nodeDir = (cwd: string, name: string) => join(cwd, ".anet", "nodes", name);
@@ -252,6 +253,16 @@ export async function forkTurns(input: {
   stopStatus: (id: string) => string | null;
 }) {
   const { mcp, wait, daemonId, work, home, log } = input;
+  async function createNode(label: string, node_spec: Record<string, unknown>) {
+    let result;
+    try { result = await mcp("create_node", { daemon_node_id: daemonId, node_spec }); }
+    catch (error) {
+      log(`${label}: stage=MCP_CREATE; failure=${windowsProbeCode(error)}; hub_error=UNKNOWN`);
+      throw error;
+    }
+    if (!result?.ok || !result.request_id) log(`${label}: stage=MCP_CREATE; failure=ASSERT; hub_error=${safeCreateError(result?.error)}`);
+    return result;
+  }
   const windows = process.platform === "win32";
   const passed = new Set<string>();
   let windowsLongMaxPath = false;
@@ -309,8 +320,7 @@ export async function forkTurns(input: {
     assert(input.prepareBusyIdle10, "missing idle-10 control listener");
     input.prepareBusyIdle10();
     const alias = "src-busy-idle10";
-    const created = await mcp("create_node", { daemon_node_id: daemonId,
-      node_spec: { name: alias, runtime: "claude-agent-sdk", channels: [], model: "claude-sonnet-4-5" } });
+    const created = await createNode("busy-idle10", { name: alias, runtime: "claude-agent-sdk", channels: [], model: "claude-sonnet-4-5" });
     assert(created.ok && created.request_id, "idle-10 control source rejected");
     const source = await online(alias);
     const sent = await send(alias, `CANARY_${randomUUID()}`, false, true, true);
@@ -384,16 +394,8 @@ export async function forkTurns(input: {
     // Fork without one instead uses the fresh HOME's default .codex directory.
     if (codex) seedCodexProvider(join(nodeDir(cwd, alias), "codex-home"));
     trace?.start("MCP_CREATE");
-    const created = await mcp("create_node", { daemon_node_id: daemonId,
-      node_spec: { name: alias, runtime: codex ? "codex-sdk" : "claude-agent-sdk", channels: [],
-        model: codex ? "gpt-5.4" : "claude-sonnet-4-5", ...(spelling || project ? { workdir: cwd } : {}) } }).catch(error => {
-      trace?.fail("MCP_CREATE", error);
-      throw error;
-    });
-    if (traceSpelling && (!created.ok || !created.request_id)) {
-      const code = created.error;
-      log(`${label}: stage=MCP_CREATE; failure=ASSERT; hub_error=${typeof code === "string" && code.length >= 1 && code.length <= 40 && !/[^a-z0-9_]/.test(code) ? code : "UNKNOWN"}`);
-    }
+    const created = await createNode(label, { name: alias, runtime: codex ? "codex-sdk" : "claude-agent-sdk", channels: [],
+      model: codex ? "gpt-5.4" : "claude-sonnet-4-5", ...(spelling || project ? { workdir: cwd } : {}) });
     assert(created.ok && created.request_id, "source create rejected");
     log(`${label}: source create accepted`);
     const source = await online(alias);
@@ -534,8 +536,8 @@ export async function forkTurns(input: {
     log("codex: NOT_RUN (product does not support codex-sdk on Windows)");
     const result = await mcp("create_node", { daemon_node_id: daemonId,
       node_spec: { name: "src-codex-unsupported", runtime: "codex-sdk", channels: [], model: "gpt-5.4" } });
-    const code = result.error === "runtime_not_in_local_allowlist" ? "runtime_not_in_local_allowlist" : "UNKNOWN";
-    if (result.ok !== false || result.request_id || code === "UNKNOWN") {
+    const code = safeCreateError(result.error);
+    if (result.ok !== false || result.request_id || code !== "runtime_not_in_local_allowlist") {
       log(`codex-windows-create-refusal: FAIL; hub_error=${code}; accepted=${result.ok === true || Boolean(result.request_id) ? "YES" : "NO"}`);
       throw Error("Windows Hub did not reject codex-sdk with the expected runtime error");
     }
