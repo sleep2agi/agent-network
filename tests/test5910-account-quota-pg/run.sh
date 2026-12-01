@@ -114,7 +114,9 @@ if [ -n "${ARTIFACT_DIR:-}" ]; then
   for db in anet_quota_b_test anet_quota_salt_test anet_quota_saltmut_test; do
     while IFS= read -r s; do
       [ -n "$s" ] || continue
-      hits=$(grep -rF -- "$s" "$ARTIFACT_DIR" 2>/dev/null | wc -l | tr -d ' ')
+      # 没有命中时 grep 退出码是 1：在 `set -o pipefail` 下必须显式兜住，否则整步直接失败。
+      hits=$(grep -rF -- "$s" "$ARTIFACT_DIR" 2>/dev/null | wc -l || true)
+      hits=$(printf '%s' "$hits" | tr -d ' ')
       leaks=$((leaks + hits))
     done < <(PGPASSWORD="$PG_PW" "$TEST5910_PSQL" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$db" -tAc "SELECT quota_salt FROM networks WHERE quota_salt IS NOT NULL" 2>/dev/null)
   done
