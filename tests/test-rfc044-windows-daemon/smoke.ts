@@ -203,26 +203,27 @@ try {
       mkdirSync(dir, { mode: 0o700 });
       env[key] = dir;
     }
-    const payload = process.env.RFC044_CODEX_NATIVE;
+    const payload = process.platform === "darwin" ? process.env.RFC044_CODEX_NATIVE : undefined;
     if (payload && existsSync(payload)) {
-      codex = join(runtimeDir, process.platform === "win32" ? "codex.exe" : "codex");
+      codex = join(runtimeDir, "codex");
       cpSync(payload, codex);
-      if (process.platform !== "win32") chmodSync(codex, 0o700);
+      chmodSync(codex, 0o700);
     }
     const aclScript = join(root, "windows-acl-evidence.js");
     const aclConfig = join(work, "config.json");
     async function aclEvidence(stage: string, sample: number, command: { file: string; args: string[] }, childEnv: NodeJS.ProcessEnv) {
       const start = performance.now();
-      let result = { ms: 0, code: "OTHER", bytes: 0 };
+      let result = { runtime: "UNCONFIRMED", ms: 0, code: "OTHER", bytes: 0 };
       try {
         const { stdout } = await exec(command.file, command.args, { env: childEnv, timeout: 24000, maxBuffer: 4096, windowsHide: true });
-        const { ms, code, bytes } = JSON.parse(stdout);
-        if (Number.isInteger(ms) && ms >= 0 && ms <= 24000 && Number.isInteger(bytes) && bytes >= 0 && bytes <= 262144 &&
+        const { runtime, ms, code, bytes } = JSON.parse(stdout);
+        if (runtime === "NODE" && Number.isInteger(ms) && ms >= 0 && ms <= 24000 && Number.isInteger(bytes) && bytes >= 0 && bytes <= 262144 &&
           typeof code === "string" && /^(?:OK|ETIMEDOUT|ENOENT|EACCES|EPERM|ENOBUFS|OTHER|EXIT_[0-9]{1,10}|PARSE_(?:EMPTY|JSON|SID|FIELDS|ACE)|DRIVE_EMPTY)$/.test(code)) {
-          result = { ms, code, bytes };
+          result = { runtime, ms, code, bytes };
         }
       } catch { result.ms = Math.round(performance.now() - start); }
-      forkLog(`windows_acl: stage=${stage}; sample=${sample}; ms=${result.ms}; code=${result.code}; bytes=${result.bytes}`);
+      forkLog(`windows_acl: stage=${stage}; sample=${sample}; ms=${result.ms}; code=${result.code}; bytes=${result.bytes}; runtime=${result.runtime}`);
+      assert.equal(result.runtime, "NODE", "Windows ACL Node execution unconfirmed");
     }
     if (process.platform === "win32") {
       const options = { entrypoints: [join(import.meta.dir, "windows-acl-evidence.ts")], target: "node" as const, format: "cjs" as const };
@@ -312,7 +313,7 @@ try {
     const dir = join(work, ".anet", "nodes", "local-daemon");
     const defaults = { ANTHROPIC_API_KEY: forkKey, ANTHROPIC_BASE_URL: `http://127.0.0.1:${vendor.port}`,
       OPENAI_API_KEY: forkKey, OPENAI_BASE_URL: `http://127.0.0.1:${vendor.port}/v1` };
-    daemonConfig.runtimes_supported = codex ? ["claude-agent-sdk", "codex-sdk"] : ["claude-agent-sdk"];
+    if (process.platform === "darwin") daemonConfig.runtimes_supported = codex ? ["claude-agent-sdk", "codex-sdk"] : ["claude-agent-sdk"];
     daemonConfig.allowed_secret_keys = Object.keys(defaults);
     if (codex) daemonConfig.daemonExtraPath = [runtimeDir];
     writeFileSync(join(dir, "config.json"), JSON.stringify(daemonConfig), { mode: 0o600 });

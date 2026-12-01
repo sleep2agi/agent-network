@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -159,13 +159,6 @@ export async function prepareWindowsSpelling(work: string, systemRoot: string, l
   const cwd = trace.step("REALPATH", () => realpathSync.native(project));
   const system32 = join(systemRoot, "System32");
   const cmd = join(system32, "cmd.exe");
-  const start = performance.now();
-  let code = "OK";
-  try {
-    execFileSync(cmd, ["/d", "/c", "exit", "0"], { timeout: 5000, stdio: "ignore", windowsHide: true });
-  } catch (error) { code = windowsProbeCode(error); }
-  log(`claude-spelling: sync_control; ms=${Math.round(performance.now() - start)}; code=${code}`);
-
   async function step<T>(stage: string, run: () => Promise<T>) {
     trace.start(stage);
     try { return await run(); } catch (error) { trace.fail(stage, error); throw error; }
@@ -196,6 +189,9 @@ export async function forkTurns(input: {
   stopStatus: (id: string) => string | null;
 }) {
   const { mcp, wait, daemonId, work, home, log } = input;
+  const windows = process.platform === "win32";
+  const passed = new Set<string>();
+  let windowsLongMaxPath = false;
   const registry = join(work, ".anet", "child-workdirs.json");
   function seedCodexBase(dir: string) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -245,7 +241,11 @@ export async function forkTurns(input: {
         // The bundled provider is not guaranteed to opt into Win32 long paths.
         const longest = Math.max(join(nodeDir(cwd, childName), "config.json").length,
           join(home, ".claude", "projects", expectedClaudeBucket(cwd), `${"a".repeat(36)}.jsonl`).length);
-        if (longest >= 260) { log(`${label}: NOT_RUN (required config or transcript path exceeds the classic Win32 MAX_PATH limit)`); return; }
+        if (longest >= 260) {
+          windowsLongMaxPath = true;
+          log(`${label}: NOT_RUN (required config or transcript path exceeds the classic Win32 MAX_PATH limit)`);
+          return;
+        }
       }
       mkdirSync(cwd, { mode: 0o700 });
       cwd = realpathSync.native(cwd);
@@ -358,6 +358,7 @@ export async function forkTurns(input: {
         return row?.status === "failed" && row.error?.startsWith("source_secret_permissions_unverified:") ? true : null;
       }, "Windows explicit secret copy refusal", 20000);
       log("claude-windows-explicit-secrets: PASS (daemon rejected copy_secrets=true)");
+      passed.add("claude-windows-explicit-secrets");
     }
     for (const node_id of [child.node_id, source.node_id]) {
       const stopped = await mcp("stop_node", { node_id });
@@ -368,11 +369,26 @@ export async function forkTurns(input: {
       checkSpellingIdentity(trace, windowsSpelling.cwd, windowsSpelling.registered, windowsSpelling);
       log(`${label}: post_turn_identity=PASS`);
     }
-    const pass = () => log(`${label}: PASS (${policy}, copy_session=${copy}, source and distinct child registered, child Hub reply, canary=${copy})`);
+    const pass = () => {
+      passed.add(label);
+      log(`${label}: PASS (${policy}, copy_session=${copy}, source and distinct child registered, child Hub reply, canary=${copy})`);
+    };
     if (codex) return pass;
     pass();
   }
   log("grok: NOT_RUN (no approved pinned login-free loopback artifact)");
+  if (windows) {
+    log("codex: NOT_RUN (product does not support codex-sdk on Windows)");
+    const result = await mcp("create_node", { daemon_node_id: daemonId,
+      node_spec: { name: "src-codex-unsupported", runtime: "codex-sdk", channels: [], model: "gpt-5.4" } });
+    const code = result.error === "runtime_not_in_local_allowlist" ? "runtime_not_in_local_allowlist" : "UNKNOWN";
+    if (result.ok !== false || result.request_id || code === "UNKNOWN") {
+      log(`codex-windows-create-refusal: FAIL; hub_error=${code}; accepted=${result.ok === true || Boolean(result.request_id) ? "YES" : "NO"}`);
+      throw Error("Windows Hub did not reject codex-sdk with the expected runtime error");
+    }
+    log(`codex-windows-create-refusal: PASS; hub_error=${code}`);
+    passed.add("codex-windows-create-refusal");
+  }
   await cell("claude-negative", "new_empty", false);
   await cell("claude-new", "new_empty", true);
   await cell("claude-share", "share_source", true);
@@ -380,6 +396,16 @@ export async function forkTurns(input: {
   await cell("claude-long", "share_source", true, false, false, false, "long");
   await cell("claude-spelling", "share_source", true, false, true);
   await cell("claude-busy", "new_empty", true, false, false, true);
+  if (windows) {
+    const required = ["claude-windows-explicit-secrets", "claude-negative", "claude-new", "claude-share", "claude-underscore",
+      "claude-spelling", "claude-busy", "codex-windows-create-refusal"];
+    if (!windowsLongMaxPath) required.push("claude-long");
+    const missing = required.filter(label => !passed.has(label));
+    if (missing.length) log(`windows-fork-required: FAIL; missing=${missing.join(",")}`);
+    assert.equal(missing.length, 0, "Windows Fork required cases did not all pass");
+    log("windows-fork-required: PASS");
+    return;
+  }
   if (!input.codex) { log("codex: NOT_RUN (pinned @openai/codex@0.133.0 native npm binary unavailable)"); return; }
   assert(Number.isInteger(input.modelPort) && input.modelPort > 0 && input.modelPort <= 65535 && input.modelPort !== 9200);
   seedCodexBase(join(home, ".codex"));

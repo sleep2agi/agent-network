@@ -50,7 +50,32 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: agent-network
       - run: npm ci --ignore-scripts --no-audit --no-fund
+        if: matrix.os != 'windows-latest'
         working-directory: agent-node
+      - name: Install Windows fixture dependencies without Codex
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        working-directory: agent-node
+        run: |
+          prefix=$(mktemp -d "$RUNNER_TEMP/anet-windows-deps.XXXXXX")
+          node - "$prefix" <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const prefix = process.argv[2];
+          const manifest = require('./package.json');
+          const lock = require('./package-lock.json');
+          for (const name of ['@openai/codex', '@openai/codex-sdk']) {
+            delete manifest.optionalDependencies[name];
+            delete lock.packages[''].optionalDependencies[name];
+          }
+          for (const key of Object.keys(lock.packages)) {
+            if (/^node_modules\/@openai\/codex(?:-|$)/.test(key)) delete lock.packages[key];
+          }
+          fs.writeFileSync(path.join(prefix, 'package.json'), JSON.stringify(manifest));
+          fs.writeFileSync(path.join(prefix, 'package-lock.json'), JSON.stringify(lock));
+          JS
+          npm ci --prefix "$prefix" --ignore-scripts --no-audit --no-fund
+          mv "$prefix/node_modules" ./node_modules
       - name: Run Fork regression suite on native Windows and macOS
         shell: bash
         run: |
@@ -102,6 +127,7 @@ jobs:
       - name: Real local Hub to daemon to Claude SDK with model HTTP stub
         run: bun tests/test-rfc044-windows-daemon/smoke.ts
       - name: Prepare pinned Codex CLI for native Fork turns
+        if: matrix.os == 'macos-latest'
         shell: bash
         run: |
           prefix="$RUNNER_TEMP/anet-fork-codex"
