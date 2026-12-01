@@ -18,6 +18,7 @@ import {
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
 import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
+import { accountQuotaSnapshotSpread, ingestClaudeProviderMessage, noteAccountQuotaReportResult } from "./account-quota-collector.js";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -2268,6 +2269,8 @@ const register = async () => {
     warn(`[register] hub 拒了可选遥测字段(${e instanceof Error ? e.message : String(e)})；去掉遥测重试一次`);
     result = await callCommHub("report_status", withoutOptionalTelemetry(payload));
   }
+  // #5910 —— 每网络盐随返回体下发；记在内存里，下一次心跳用它算指纹。
+  noteAccountQuotaReportResult(result);
   // Server is authoritative: if it told us a canonical alias different
   // from what we just sent, treat that as a snapshot update so the
   // resolver doesn't wait another 30 s to reflect it.
@@ -2448,7 +2451,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? opencodeCopresenceSession : undefined;
   const variantReadback = variantSession?.variantConfigReadback
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
-  return callCommHub("report_status", {
+  const heartbeatResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
     // 我是怎么连到 Hub 的(loopback / https / plain)：Hub 的传输闸门靠这一格判
@@ -2522,6 +2525,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     // #594 —— 上报用 reportedNodeHealth()(多带 codex_login);上面的 model_auth 闸门仍只看监视器那份。
     ...(reportedNodeHealth() ? { health: reportedNodeHealth() } : {}),
     config_snapshot: configApplyDraining ? undefined : {
+      // #5910 —— 账号登录态 + 5h/周窗口（只读遥测；没有读数就不出现）。
+      ...accountQuotaSnapshotSpread(RUNTIME),
       // #5125 续 —— 上报本节点的工作目录（Hub 的 fork 向导要显示「与源节点共用目录」）。
       // 放快照顶层而不是 flags：flags 参与 config content-match，加键会让旧 Hub 的比对漂移。
       ...workdirSnapshotField(process.cwd()),
@@ -2622,6 +2627,9 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(catalogEndpoint ? { opencode_server: catalogEndpoint.url } : {}),
     },
   });
+  // #5910 —— 心跳返回体同样带盐；记在内存里（不落盘、不进日志）。
+  noteAccountQuotaReportResult(heartbeatResult);
+  return heartbeatResult;
 };
 // #672 — flip the dot now, without a task string. The sentence is written
 // by the idle report after this turn, when nothing is in flight.
@@ -4231,6 +4239,8 @@ async function processWithClaude(
           for await (const message of messages) {
             evidence?.consumed();
             const m = message as any;
+            // #5910 —— 只读：把官方 rate_limit_event 的窗口读数记进进程内状态（不落盘、不进日志）。
+            ingestClaudeProviderMessage(m);
             if (m.type === "stream_event" && m.event?.type === "content_block_delta"
                 && m.event.delta?.type === "text_delta" && typeof m.event.delta.text === "string") {
               stoppedPartial += m.event.delta.text;
