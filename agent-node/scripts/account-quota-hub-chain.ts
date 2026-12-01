@@ -51,6 +51,18 @@ async function api(base: string, token: string | null, method: string, path: str
   return { status: res.status, body: json };
 }
 
+
+async function postTaskWhenRoutable(base: string, token: string, net: string, alias: string): Promise<any> {
+  const end = Date.now() + 45_000;
+  let last: any = null;
+  while (Date.now() < end) {
+    last = await api(base, token, "POST", "/api/task", { alias, task: "say hi", priority: "normal", network_id: net });
+    if (last.status === 200 && last.body?.message_id) return last;
+    await Bun.sleep(500);
+  }
+  return last;
+}
+
 async function waitFor(fn: () => Promise<boolean>, ms: number) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -155,7 +167,7 @@ async function main() {
         console.log(nodeA.log().split("\n").filter(Boolean).slice(-20).join("\n"));
       }
 
-      const taskA = await api(hubBase, tokenA, "POST", "/api/task", { alias: aliasA, task: "say hi", priority: "normal", network_id: netA });
+      const taskA = await postTaskWhenRoutable(hubBase, tokenA, netA, aliasA);
       check("任务 A 派发成功", taskA.status === 200 && !!taskA.body?.message_id, `status=${taskA.status} body=${JSON.stringify(taskA.body).slice(0, 160)}`);
       const quotaOk = await waitFor(async () => {
         const r = await api(hubBase, tokenA, "GET", `/api/nodes?network_id=${netA}`);
@@ -197,7 +209,7 @@ async function main() {
           return (r.body?.nodes ?? []).some((n: any) => n.alias === aliasB);
         }, 45_000);
         check("节点 B 报到", seenB);
-        const taskB = await api(hubBase, tokenB, "POST", "/api/task", { alias: aliasB, task: "say hi", priority: "normal", network_id: netB });
+        const taskB = await postTaskWhenRoutable(hubBase, tokenB, netB, aliasB);
         check("任务 B 派发成功", taskB.status === 200 && !!taskB.body?.message_id, `status=${taskB.status}`);
         const bOk = await waitFor(async () => {
           const r = await api(hubBase, tokenB, "GET", `/api/nodes?network_id=${netB}`);
