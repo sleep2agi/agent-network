@@ -50,7 +50,7 @@ function scan(roots: string[], needle: string): { hits: number; errors: number }
       walkFile(full);
     }
   };
-  for (const r of roots) if (existsSync(r)) walk(r);
+  for (const r of roots) walk(r); // 不存在的 root 也要算 errors（walk 会 catch 到）
   return { hits, errors };
 }
 
@@ -197,7 +197,7 @@ async function main() {
     const alive = slow.proc.exitCode === null && !slow.proc.killed;
     check("本轮结束后进程仍活着，且又收到 ≥2 次心跳", alive && reports.length - reportsAtTurnEnd >= 2, `reports ${reportsAtTurnEnd}→${reports.length}`);
 
-    // SIGTERM 后 2s 内退出（验证 accountInfo 定时器 unref / clearTimeout）
+    // SIGTERM 后 2s 内退出（只证明能正常退出，验不到 unref）
     const termAt = Date.now();
     slow.proc.kill("SIGTERM");
     const exited = await waitExit(slow.proc, 2_000);
