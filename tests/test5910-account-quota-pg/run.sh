@@ -151,6 +151,13 @@ if [ -n "${ARTIFACT_DIR:-}" ]; then
     echo "FAIL leak: artifacts/logs 里找到 $leaks 处盐值（不打印盐本身）"
     exit 1
   fi
+  # 容器退出后 workflow 还要再扫一次外层 tee 的 test5910.log；把这次要扫的盐交给它，
+  # 放在 artifacts 之外、扫描后立刻删除（不上传、不长期落盘）。
+  if [ -n "${SCAN_INPUT_DIR:-}" ]; then
+    mkdir -p "$SCAN_INPUT_DIR"
+    cp -f "$salts_file" "$SCAN_INPUT_DIR/salts.txt"
+    chmod 600 "$SCAN_INPUT_DIR/salts.txt"
+  fi
   # 只留盐的 sha256 清单（盐本身不落盘），方便日后核对同一性。
   ( while IFS= read -r s; do [ -n "$s" ] && printf '%s' "$s" | sha256sum | cut -d' ' -f1; done < "$salts_file" ) > "$ARTIFACT_DIR/salt-sha256.txt"
   echo "PASS leak: artifacts 全目录 + 运行日志 0 命中盐值（扫了 $salt_count 个盐，自检通过）"

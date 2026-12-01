@@ -64,8 +64,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          docker run --rm -e ARTIFACT_DIR=/artifacts \
+          mkdir -p artifacts .scan-input
+          docker run --rm -e ARTIFACT_DIR=/artifacts -e SCAN_INPUT_DIR=/scan-input \
             -v "$PWD/artifacts:/artifacts" \
+            -v "$PWD/.scan-input:/scan-input" \
             anet-test5910-account-quota-pg 2>&1 | tee artifacts/test5910.log
 
       # 容器以 root 写 /artifacts（postgres 初始化需要 root），upload-artifact 以 runner 用户读，
@@ -75,6 +77,29 @@ jobs:
         run: |
           mkdir -p artifacts
           sudo chown -R "$(id -u):$(id -g)" artifacts || true
+
+      # 容器退出后单独再扫一次外层 tee 的 test5910.log（容器内扫的是运行中的同一目录，
+      # 最后几行可能还没 flush）。扫描用的盐由容器写到 artifacts 之外，扫完立刻删除。
+      - name: Scan the tee log once more after the container exits
+        if: always()
+        run: |
+          set -euo pipefail
+          salts="$PWD/.scan-input/salts.txt"
+          if [ ! -s "$salts" ]; then
+            echo "FAIL: no scan-input salts file (the in-container scan cannot be trusted)"; exit 1
+          fi
+          count=$(grep -c . "$salts" || true)
+          echo "salts to scan: $count"
+          if [ "$count" -eq 0 ]; then echo "FAIL: zero salts"; exit 1; fi
+          leaks=0
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            hit=$(grep -cF -- "$s" artifacts/test5910.log 2>/dev/null || true)
+            leaks=$((leaks + ${hit:-0}))
+          done < "$salts"
+          rm -f "$salts"; rmdir "$(dirname "$salts")" 2>/dev/null || true
+          if [ "$leaks" -ne 0 ]; then echo "FAIL: tee log contains $leaks salt occurrence(s)"; exit 1; fi
+          echo "PASS: post-exit tee log scan found 0 salts (scanned $count)"
 
       - name: Upload the suite log artifact
         if: always()
