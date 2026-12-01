@@ -53,10 +53,19 @@ import { validScopedSecretKey } from "../shared/scoped-secret-contract.js";
 import { parseWindowsAclProbe, readWindowsAcl } from "../shared/private-file.js";
 import { renameOverExistingSync } from "../shared/windows-rename-retry.js";
 
-/** Same rule as agent-network/src/project-key.ts encodeCwd (claude-code's project dir). */
+/** Legacy ANet archive key, retained for source lookup only. */
 export function encodeCwd(cwd: string): string {
   const t = cwd.replace(/[^a-zA-Z0-9\-_]/g, "-");
   return t === "" ? "unknown" : t;
+}
+
+const CLAUDE_PROJECT_KEY_MAX = 200;
+export function claudeProjectKey(cwd: string): string {
+  const key = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+  if (key.length <= CLAUDE_PROJECT_KEY_MAX) return key;
+  let hash = 0;
+  for (let i = 0; i < cwd.length; i++) hash = ((hash << 5) - hash + cwd.charCodeAt(i)) | 0;
+  return `${key.slice(0, CLAUDE_PROJECT_KEY_MAX)}-${Math.abs(hash).toString(36)}`;
 }
 
 const SECRET_KEY_RX = /(_TOKEN|_KEY|_SECRET|AUTH|PASSWORD)$/i;
@@ -693,7 +702,7 @@ function copyDirNoSymlink(from: string, to: string, copies: SessionCopies, warn:
 }
 
 export function claudeTranscriptPath(home: string, cwd: string, sessionId: string): string {
-  return join(home, ".claude", "projects", encodeCwd(cwd), `${sessionId}.jsonl`);
+  return join(home, ".claude", "projects", claudeProjectKey(cwd), `${sessionId}.jsonl`);
 }
 
 function sessionSourceExists(path: string, directory: boolean): boolean {
@@ -803,10 +812,13 @@ function copySessionTranscriptChecked(input: SessionCopyInput, created?: Map<str
   if (input.runtime === "claude-agent-sdk" || input.runtime === "claude-code-cli") {
     const root = vendorSessionRoot(join(home, ".claude", "projects"));
     if (!root) return false;
-    const archive = (cwd: string) => join(root, encodeCwd(cwd), `${input.sessionId}.jsonl`);
-    const from = firstSessionSource(archive(nativeSessionCwd(input.sourceWorkdir)), archive(registered), false);
+    const archive = (key: string) => join(root, key, `${input.sessionId}.jsonl`);
+    const canonical = nativeSessionCwd(input.sourceWorkdir);
+    const sourceKeys = new Set([claudeProjectKey(canonical), claudeProjectKey(registered),
+      encodeCwd(canonical), encodeCwd(registered)]);
+    const from = [...sourceKeys].map(archive).find(path => sessionSourceExists(path, false));
     if (!from) return false;
-    const to = archive(targetCwd());
+    const to = archive(claudeProjectKey(targetCwd()));
     return copyFilePrivate(from, to, copies, created, shareSource);
   }
   if (input.runtime === "codex-sdk" || input.runtime === "codex-app-server") {

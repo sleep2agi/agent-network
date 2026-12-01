@@ -26,6 +26,7 @@ import { recordChildWorkdir } from "./child-workdir.js";
 import {
   buildClonedConfig,
   claudeTranscriptPath,
+  claudeProjectKey,
   cloneHubUrl,
   copyCloneSkills,
   copySessionTranscript,
@@ -45,6 +46,50 @@ import { OPENCODE_RUNTIME_BINDINGS_DIRECTORY } from "../shared/opencode-runtime-
 const SOURCE_TOKEN = "ntok_source_SHOULD_NOT_COPY";
 const NEW_TOKEN = "ntok_clone_minted_new";
 const SESSION = "11111111-2222-4333-8444-555555555555";
+
+test("Claude archive keys match the verified Claude 2.1.333 vectors", () => {
+  expect(claudeProjectKey("/tmp/p/with_under")).toBe("-tmp-p-with-under");
+  expect(encodeCwd("/tmp/p/with_under")).toBe("-tmp-p-with_under");
+  const long = claudeProjectKey(`/tmp/p/${"x".repeat(120)}/${"y".repeat(120)}`);
+  expect(long.length).toBe(207);
+  expect(long.endsWith("y-3hfmix")).toBe(true);
+  expect(claudeProjectKey("/tmp/p/plain")).toBe("-tmp-p-plain");
+  expect(claudeProjectKey("/tmp/p/中文目录")).toBe("-tmp-p-----");
+});
+
+test("Claude Fork prefers both native archive keys before legacy keys and writes only the native key", () => {
+  const home = mkdtempSync(join(realpathSync.native(tmpdir()), "clone-key-priority-"));
+  try {
+    const sourceWorkdir = join(home, "canonical_source");
+    const registeredSourceWorkdir = join(home, "registered_source");
+    const targetWorkdir = join(home, "target_under");
+    mkdirSync(sourceWorkdir);
+    const legacy = (cwd: string) => join(home, ".claude", "projects", encodeCwd(cwd), `${SESSION}.jsonl`);
+    const paths = [claudeTranscriptPath(home, sourceWorkdir, SESSION), claudeTranscriptPath(home, registeredSourceWorkdir, SESSION),
+      legacy(sourceWorkdir), legacy(registeredSourceWorkdir)];
+    const contents = paths.map((path, index) => {
+      mkdirSync(dirname(path), { recursive: true });
+      const data = JSON.stringify({ index }) + "\n";
+      writeFileSync(path, data);
+      return data;
+    });
+    const target = claudeTranscriptPath(home, targetWorkdir, SESSION);
+    const input = { runtime: "claude-agent-sdk", sessionId: SESSION, sourceWorkdir, registeredSourceWorkdir,
+      targetWorkdir, sourceNodeDir: sourceWorkdir, targetNodeDir: targetWorkdir, home };
+    for (const [index, path] of paths.entries()) {
+      expect(copySessionTranscript({ ...input, policy: "new_empty" })).toBe(true);
+      expect(readFileSync(target, "utf8")).toBe(contents[index]!);
+      expect(existsSync(legacy(targetWorkdir))).toBe(false);
+      rmSync(target);
+      rmSync(path);
+    }
+    writeFileSync(legacy(sourceWorkdir), contents[2]!);
+    const share = { ...input, targetWorkdir: sourceWorkdir, policy: "share_source" as const };
+    expect(copySessionTranscript(share)).toBe(true);
+    expect(statSync(paths[0]!, { bigint: true }).ino).not.toBe(statSync(legacy(sourceWorkdir), { bigint: true }).ino);
+    expect(copySessionTranscript(share)).toBe(true);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
 
 test("non-ASCII source basename uses the ASCII node folder and numbered fallbacks", () => {
   const parent = resolve("fixture-parent");
