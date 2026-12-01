@@ -156,7 +156,7 @@ if [ -n "${ARTIFACT_DIR:-}" ]; then
   if [ -n "${SCAN_INPUT_DIR:-}" ]; then
     mkdir -p "$SCAN_INPUT_DIR"
     cp -f "$salts_file" "$SCAN_INPUT_DIR/salts.txt"
-    chmod 600 "$SCAN_INPUT_DIR/salts.txt"
+    chmod 644 "$SCAN_INPUT_DIR/salts.txt"
   fi
   # 只留盐的 sha256 清单（盐本身不落盘），方便日后核对同一性。
   ( while IFS= read -r s; do [ -n "$s" ] && printf '%s' "$s" | sha256sum | cut -d' ' -f1; done < "$salts_file" ) > "$ARTIFACT_DIR/salt-sha256.txt"
