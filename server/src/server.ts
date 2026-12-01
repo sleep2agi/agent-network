@@ -5798,11 +5798,13 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
         const grantsCap = new Set<string>();
+        const agyLoginCap = new Set<string>();
+        const agyState = new Map<string, "logged_in" | "needs_login" | "unknown">();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
           try {
@@ -5814,11 +5816,15 @@ return Bun.serve({
                 if (snap?.node_secrets_capable === true) nodeCap.add(r.node_id);
                 if (snap?.secrets_hot_capable === true) hotCap.add(r.node_id);
                 if (vaultGrantUnsupportedReason(snap) === null) grantsCap.add(r.node_id);
+                if (snap?.agy_login_capable === true) agyLoginCap.add(r.node_id);
+                if (snap?.agy_login_state === "logged_in" || snap?.agy_login_state === "needs_login" || snap?.agy_login_state === "unknown") {
+                  agyState.set(r.node_id, snap.agy_login_state);
+                }
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -5879,6 +5885,8 @@ return Bun.serve({
           ...(s.node_id && nodeSecretsCapable.has(s.node_id) ? { node_secrets_capable: true } : {}),
           ...(s.node_id && secretsHotCapable.has(s.node_id) ? { secrets_hot_capable: true } : {}),
           ...(s.node_id && secretGrantsCapable.has(s.node_id) ? { secret_grants_capable: true } : {}),
+          ...(s.node_id && agyLoginCapable.has(s.node_id) ? { agy_login_capable: true } : {}),
+          ...(s.node_id && agyLoginState.has(s.node_id) ? { agy_login_state: agyLoginState.get(s.node_id) } : {}),
           model: s.model ?? null,
           runtime: normalizeRuntime(s.agent),
           host: {
@@ -7942,6 +7950,7 @@ return Bun.serve({
         ...(Array.isArray(snapshot.opencode_agents) ? { agents: snapshot.opencode_agents } : {}),
         opencode_variant_config_capable: snapshot.opencode_variant_config_capable === true,
         ...(snapshot.agy_hot_model_capable === true ? { agy_hot_model_capable: true } : {}),
+        ...(snapshot.agy_login_capable === true ? { agy_login_capable: true } : {}),
         flags: snapshot.flags ?? {},
         config_update_capable: snapshot.config_update_capable ?? false,
         // null = 这个节点从来没有被下发过配置（与「下发过但还没终局」是两件事）
@@ -8722,6 +8731,7 @@ return Bun.serve({
           agy_login_state: parsedSnapshot?.agy_login_state === "logged_in" || parsedSnapshot?.agy_login_state === "needs_login"
             ? parsedSnapshot.agy_login_state
             : (parsedSnapshot?.agy_login_state === "unknown" ? "unknown" : null),
+          agy_login_capable: parsedSnapshot?.agy_login_capable === true ? true : null,
           agy_hot_model_capable: parsedSnapshot?.agy_hot_model_capable === true ? true : null,
           // 「CLI 在等一个选项」：与 workdir **同一套权限**。
           // 2026-11-22 review：codex_trust / claude_trust 的真实文本常带目录路径

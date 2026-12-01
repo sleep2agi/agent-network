@@ -1935,7 +1935,16 @@ function observeInteractivePrompt(line: string): void {
 function rulesFileDeps() {
   return {
     callCommHub, runtime: RUNTIME, workDir: process.cwd(), log, warn,
-    ...(agyLoginManager ? { agyLogin: agyLoginManager } : {}),
+    ...(agyLoginManager ? {
+      agyLogin: agyLoginManager,
+      onAgyLoginSuccess: async () => {
+        // 切号 / 登录成功后：清掉旧账号绑定的 agySessionId，立刻强制重探 agy models + 登录态，
+        // 并马上上报心跳快照，让 App 端秒级看到最新的 agy_login_state 与模型列表。
+        clearAgySession("agy_login_switched");
+        if (agyCatalogCache) await agyCatalogCache.forceRefresh();
+        await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      },
+    } : {}),
     logsTail: (raw: string | undefined) => tailNodeLogs(
       PRIVATE_LOG_DIR,
       parseLogsTailParams(raw),

@@ -119,6 +119,8 @@ export interface ProcessRulesFileDeps {
     submit(loginId: string, code: string): Promise<{ ok: true } | { ok: false; reason: string }>;
     cancel(loginId?: string): boolean;
   };
+  /** agy 登录/切号成功后的回调：立即清旧账号会话、强制重探 agy models 并刷新上报快照。 */
+  onAgyLoginSuccess?: () => void | Promise<void>;
 }
 
 /** 一次门铃最多处理这么多条，防止 hub 侧异常堆积把节点拖进死循环。 */
@@ -235,6 +237,11 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
         const parsed = JSON.parse(String(req.content || "{}"));
         const r = await deps.agyLogin.submit(String(parsed.login_id || ""), String(parsed.code || ""));
         if (!r.ok) throw new Error(`agy login submit failed: ${r.reason}`);
+        try {
+          await deps.onAgyLoginSuccess?.();
+        } catch (refreshErr: any) {
+          deps.warn(`[agy-login] post-login refresh failed: ${String(refreshErr?.message || refreshErr).slice(0, 200)}`);
+        }
         await deps.callCommHub("ack_rules_file_request", {
           request_id: req.request_id,
           status: "done",
