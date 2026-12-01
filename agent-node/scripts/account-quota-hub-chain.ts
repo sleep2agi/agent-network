@@ -155,7 +155,8 @@ async function main() {
         console.log(nodeA.log().split("\n").filter(Boolean).slice(-20).join("\n"));
       }
 
-      await api(hubBase, tokenA, "POST", "/api/task", { alias: aliasA, task: "say hi", priority: "normal", network_id: netA });
+      const taskA = await api(hubBase, tokenA, "POST", "/api/task", { alias: aliasA, task: "say hi", priority: "normal", network_id: netA });
+      check("任务 A 派发成功", taskA.status === 200 && !!taskA.body?.message_id, `status=${taskA.status} body=${JSON.stringify(taskA.body).slice(0, 160)}`);
       const quotaOk = await waitFor(async () => {
         const r = await api(hubBase, tokenA, "GET", `/api/nodes?network_id=${netA}`);
         const row = (r.body?.nodes ?? []).find((n: any) => n.alias === aliasA);
@@ -163,6 +164,9 @@ async function main() {
       }, 60_000);
       check("Hub 落库 account_quota 有窗口", quotaOk);
       if (!quotaOk) {
+        const r = await api(hubBase, tokenA, "GET", `/api/nodes?network_id=${netA}`);
+        const row = (r.body?.nodes ?? []).find((n: any) => n.alias === aliasA);
+        console.log("A row:", JSON.stringify({ status: row?.status, task: row?.task, updated_at: row?.updated_at, has_quota: !!row?.account_quota }));
         console.log("---- A log (quota missing) ----");
         console.log(nodeA.log().split("\n").filter(Boolean).slice(-20).join("\n"));
       }
@@ -193,7 +197,8 @@ async function main() {
           return (r.body?.nodes ?? []).some((n: any) => n.alias === aliasB);
         }, 45_000);
         check("节点 B 报到", seenB);
-        await api(hubBase, tokenB, "POST", "/api/task", { alias: aliasB, task: "say hi", priority: "normal", network_id: netB });
+        const taskB = await api(hubBase, tokenB, "POST", "/api/task", { alias: aliasB, task: "say hi", priority: "normal", network_id: netB });
+        check("任务 B 派发成功", taskB.status === 200 && !!taskB.body?.message_id, `status=${taskB.status}`);
         const bOk = await waitFor(async () => {
           const r = await api(hubBase, tokenB, "GET", `/api/nodes?network_id=${netB}`);
           const row = (r.body?.nodes ?? []).find((n: any) => n.alias === aliasB);
