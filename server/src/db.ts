@@ -522,6 +522,12 @@ for (const ddl of [
   // admin 2026-11-15:节点「职责介绍」—— 给其他节点 / 人看的「我负责什么、能干什么」(AGENTS.md 是给自己看的)。
   // 和 display_name / team 一样走 PUT /api/nodes/:id/attrs,受 attrs_revision 乐观锁保护。
   `ALTER TABLE nodes ADD COLUMN description TEXT`,
+  // #5910 PR1 —— 账号登录态与窗口额度。**独立列**，不留在 config_snapshot 里：
+  //   · config_snapshot 每次上报整块覆盖，防抖补报不带该键就会被冲掉；
+  //   · config_snapshot 有多个读取口（list_host_supervisors、/api/nodes/:id/config、/api/status），
+  //     混在里面以后谁多投影一个键就绕过可见范围。
+  // 语义：NULL = 从未上报 / 已显式清空；写入走 tools.ts 的 decideAccountQuotaWrite。
+  `ALTER TABLE nodes ADD COLUMN account_quota TEXT`,
 ]) {
   try {
     db.exec(ddl);
@@ -710,6 +716,7 @@ db.exec(`
 `);
 
 // ── V3: networks table ──
+// #5910 PR1 的每网络盐 `networks.quota_salt` 见下方 V3.13 的 ALTER（SQL 字符串里不能写 JS 注释）。
 db.exec(`
   CREATE TABLE IF NOT EXISTS networks (
     network_id    TEXT PRIMARY KEY,
@@ -1529,6 +1536,11 @@ db.exec(`
 // ── V3.13: networks visibility + max_members ──
 try { db.exec("ALTER TABLE networks ADD COLUMN visibility TEXT DEFAULT 'private'"); } catch {}
 try { db.exec("ALTER TABLE networks ADD COLUMN max_members INTEGER DEFAULT 50"); } catch {}
+// #5910 PR1 —— 账号指纹的每网络盐。懒生成（首次 report_status 时），不轮换；
+// 只在 report_status 返回体给节点，绝不进日志/审计/任何列表或导出。
+try { db.exec("ALTER TABLE networks ADD COLUMN quota_salt TEXT"); } catch (e: any) {
+  if (!/duplicate column|already exists/i.test(e?.message || "")) throw e;
+}
 
 // ── V3.13: users plan field ──
 try { db.exec("ALTER TABLE users ADD COLUMN plan TEXT DEFAULT 'free'"); } catch {}

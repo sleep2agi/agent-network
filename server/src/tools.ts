@@ -17,6 +17,7 @@ import { requestScopedSecrets, getScopedSecrets, pullScopedSecrets, ackScopedSec
 import { ackSecretGrantsForNode, collectActiveGrantAliasesForVaultKey, recordSecretAudit, syncSecretGrantsForNode } from './secret-grants.js';
 import { adoptedCloneSourceRow, requestAdopt, getAdopt, ackAdopt, unadopt, resolveManagedDaemon, activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { runtimeReadinessSchema } from "./runtime-readiness.js";
+import { canWriteAndIssueSalt, decideAccountQuotaWrite, newQuotaSalt, sanitizeAccountQuota, takeAccountQuota, type TakenQuota } from "./account-quota-store.js";
 import { adoptionCandidatesReportSchema } from "./adoption-candidates.js";
 import { forkRecoveryRequestSchema, forkRecoveryResultSchema, publicForkResult } from "./codex-fork-contract.js";
 import { lockNodeAlias } from "./node-token-ownership.js";
@@ -909,16 +910,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       resume_id: z.string().min(1).max(200).describe("Session UUID"),
       alias: z.string().min(1).max(200).describe("Session alias for dispatch"),
       status: z.enum(["working", "idle", "blocked", "error", "waiting_input", "offline"]),
-      task: z.string().max(TASK_CONTENT_MAX).optional().describe("Task (200 chars stored)"),
-      output: z.string().max(50000).optional().describe("Recent output (4k stored)"),
-      score: z.number().min(0).max(10).optional().describe("Self-score 1-10"),
-      progress: z.number().min(0).max(100).optional().describe("Progress 0-100"),
-      server: z.string().max(200).optional().describe("Server identifier"),
-      hostname: z.string().max(200).optional().describe("Agent hostname"),
-      agent: z.string().max(100).optional().describe("Agent type"),
-      project_dir: z.string().max(1000).optional().describe("Agent working directory"),
+      task: z.string().max(TASK_CONTENT_MAX).optional().describe("Task"),
+      output: z.string().max(50000).optional().describe("Recent output"),
+      score: z.number().min(0).max(10).optional().describe("Score"),
+      progress: z.number().min(0).max(100).optional().describe("Progress"),
+      server: z.string().max(200).optional().describe("Server"),
+      hostname: z.string().max(200).optional().describe("Host"),
+      agent: z.string().max(100).optional().describe("Agent"),
+      project_dir: z.string().max(1000).optional().describe("Workdir"),
       // #1198 — OS account the process runs as (platform identity only; no env fallback).
-      os_user: z.string().min(1).max(256).optional().describe("OS account"),
+      os_user: z.string().min(1).max(256).optional().describe("OS user"),
       // #1474 — names of the env keys this node actually has. Never values; the
       // node-side collector parses and drops them. Capped at 50 * 64 chars so a
       // pathological secrets.env cannot grow this row without bound.
@@ -926,18 +927,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // #1510 — how the node reaches this hub. Reported by the node because only
       // it knows the last hop. Reporting only; no write path reads it yet.
       env_transport: z.enum(["loopback", "https", "plain"]).optional().describe("Hub link kind"),
-      version: z.string().max(100).optional().describe("Agent version"),
+      version: z.string().max(100).optional().describe("Version"),
       // 2026-10-31 —— #3294：**字节标识**。40 位 hex；也接受 12 位前缀（CI 里截过的那种）。
       // 与 version 分开：version 是标签，build_commit 是「哪一份字节」。
       build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional().describe("Build commit (hex)"),
       tmux_name: z.string().max(200).optional().describe("tmux session name"),
       // V2 fields
-      node_id: z.string().max(200).optional().describe("Stable node identifier"),
+      node_id: z.string().max(200).optional().describe("Node id"),
       session_id: z.string().max(200).optional().describe("Runtime session/thread ID"),
-      config_path: z.string().max(1000).optional().describe("Config file path"),
+      config_path: z.string().max(1000).optional().describe("Config path"),
       channels: z.string().max(2000).optional().describe("JSON array of channels"),
-      model: z.string().max(200).optional().describe("AI model name"),
-      node_name: z.string().max(200).optional().describe("Node display name"),
+      model: z.string().max(200).optional().describe("Model"),
+      node_name: z.string().max(200).optional().describe("Display name"),
       network_id: z.string().max(200).optional().describe("Network id"),
       // ╭─ 🔴 往 report_status 里加字段之前先读这一段(#1545 实测,zod 4.3.6)─────────╮
       // │ **这份 schema 的子对象一半严一半松,而后果完全不同。**
@@ -1037,6 +1038,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           detected_at: z.string().max(40),
         }).optional().catch(undefined),
         model: z.string().max(200).optional().nullable(),
+        // #5910 PR1 —— 账号登录态与窗口额度（形状在 account-quota-store.ts 严格校验；
+        // 这里只放行，避免 zod 静默剥掉。Hub 会把它从快照里取出、存 nodes.account_quota）。
+        account_quota: z.unknown().optional().catch(undefined),
         model_effective: z.string().max(401).optional(),
         modelVariant: z.string().max(200).nullable().optional(),
         flags: z.record(z.string(), z.unknown()).optional(),
@@ -1634,6 +1638,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // identity_mismatch must not leave this session pointing at the other row.
       // #3585 —— 这一格只做判定，不改变控制流；写入仍在下面的 if (node_id) 里。
       const configSnapshotRejected = cfgSnap != null && !node_id;
+      let quotaSaltForReply: string | null = null;
       if (node_id) {
         try {
           const nodeRuntime = ag?.includes(":") ? ag.split(":")[1] + "-sdk" : ag ?? null;
@@ -1654,6 +1659,32 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           });
           if (upserted.result === "refused" && upserted.reason === "identity_mismatch") {
             db.run("UPDATE sessions SET node_id = NULL WHERE resume_id = ?1 AND node_id = ?2", [resume_id, node_id]);
+          }
+          // #5910 PR1 —— 账号额度独立列。判据：节点令牌 + 令牌已绑定该 node_id（首次绑定的写入在上面 upsert 里完成）。
+          // 语义：键不存在=不改；显式 null=清；坏值=只丢这格、旧值不动、心跳照常（report_status 仍返回 ok）。
+          if (cfgSnap != null && upserted.result !== "refused") {
+            const taken = takeAccountQuota(cfgSnap);
+            const boundRow = callerTokenId
+              ? db.get<{ bound_node_id: string | null }>("SELECT bound_node_id FROM api_tokens WHERE token_id = ?1", callerTokenId)
+              : null;
+            const decision = decideAccountQuotaWrite({
+              isNodeToken: callerTokenIsNetwork,
+              tokenBoundNodeId: boundRow?.bound_node_id ?? null,
+              reportedNodeId: node_id,
+              taken,
+            });
+            if (decision.write) {
+              try {
+                db.run("UPDATE nodes SET account_quota = ?1 WHERE node_id = ?2", [decision.nextColumn, node_id]);
+              } catch { /* 列缺失等异常不影响心跳 */ }
+            }
+            if (canWriteAndIssueSalt({
+              isNodeToken: callerTokenIsNetwork,
+              tokenBoundNodeId: boundRow?.bound_node_id ?? null,
+              reportedNodeId: node_id,
+            })) {
+              quotaSaltForReply = ensureNetworkQuotaSalt(effectiveNetId ?? null);
+            }
           }
         } catch {}
       }
@@ -1678,6 +1709,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
               // 以前是静默丢弃 + 200 ok，调用方以为报上去了（能力声明丢失 ⇒ 客户端入口永远是灰的）。
               // 仍不整条失败：在线状态/心跳照常更新，只拒这一个字段。
               ...(configSnapshotRejected ? { config_snapshot: "rejected (node_id required)" } : {}),
+              // #5910 PR1 —— 只在 report_status 返回体里下发每网络盐（不落日志/审计/列表）。
+              ...(quotaSaltForReply ? { quota_salt: quotaSaltForReply } : {}),
               inbox_count: row?.cnt ?? 0,
             }),
           },
@@ -8211,8 +8244,22 @@ export function trustedConfigSnapshotForNode(
   callerTokenId: string | null | undefined,
   nodeId: string,
 ): unknown | null | undefined {
-  if (!snapshot || typeof snapshot !== "object") return snapshot;
-  const copy = { ...(snapshot as Record<string, unknown>) };
+  return trustedConfigSnapshotWithQuota(snapshot, callerTokenId, nodeId).snapshot;
+}
+
+/**
+ * #5910 PR1 —— 同 `trustedConfigSnapshotForNode`，但**先把 `account_quota` 取出来再从快照里删掉**。
+ * 该列独立存 `nodes.account_quota`，不进 `config_snapshot`：快照每次上报整块覆盖，
+ * 混在里面会被防抖补报冲掉，也会让快照的多个读取口绕过可见范围。
+ */
+export function trustedConfigSnapshotWithQuota(
+  snapshot: unknown | null | undefined,
+  callerTokenId: string | null | undefined,
+  nodeId: string,
+): { snapshot: unknown | null | undefined; taken: TakenQuota } {
+  const taken = takeAccountQuota(snapshot);
+  if (!snapshot || typeof snapshot !== "object") return { snapshot, taken };
+  const copy = { ...(taken.snapshot ?? {}) };
   // #5867: Sanitize secret-diagnostics bounds on write (schema stays lean so tools/list wire size stays minimal).
   if (Array.isArray(copy.missing_secret_keys)) {
     const cleaned = copy.missing_secret_keys
@@ -8283,7 +8330,29 @@ export function trustedConfigSnapshotForNode(
     )
     : null;
   if (token?.bound_node_id !== nodeId) delete copy.peer_reply_inbox_capable;
-  return copy;
+  return { snapshot: copy, taken };
+}
+
+/**
+ * #5910 PR1 —— 每网络盐：懒生成、不轮换。
+ * `UPDATE … WHERE quota_salt IS NULL` 先写再读回，两个并发首次请求只有一个能写成功，
+ * 两边读到的都是同一个值（后写的不覆盖）。
+ */
+export function ensureNetworkQuotaSalt(networkId: string | null | undefined): string | null {
+  if (!networkId) return null;
+  try {
+    // 先 SELECT：盐通常已存在，避免每条带快照的心跳都去抢 networks 的写锁（SQLite 下匹配 0 行的
+    // UPDATE 也会拿写锁，被占时直接 database is locked）。只有确实为 NULL 才 UPDATE。
+    const existing = db.get<{ quota_salt: string | null }>(
+      "SELECT quota_salt FROM networks WHERE network_id = ?1", networkId,
+    );
+    if (existing?.quota_salt) return existing.quota_salt;
+    db.run("UPDATE networks SET quota_salt = ?1 WHERE network_id = ?2 AND quota_salt IS NULL", [newQuotaSalt(), networkId]);
+    const row = db.get<{ quota_salt: string | null }>("SELECT quota_salt FROM networks WHERE network_id = ?1", networkId);
+    return row?.quota_salt ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function upsertNodeWithSec1Guard(input: UpsertNodeWithSec1GuardInput): UpsertNodeOutcome {
