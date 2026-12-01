@@ -7,7 +7,7 @@
 //   4. 传输门禁（secretTransportVerdict）在解密下发前拦截不安全明文传输策略；
 //   5. 渐进双轨兼容：不干扰老节点 node-secrets.json / scoped-secrets.json，未设主密钥时管理建授权不崩、仅拉取明文时优雅返回 vault_master_key_missing。
 import { randomUUID } from "node:crypto";
-import { db } from "./db.js";
+import { db, secretGrantsSchemaHealth } from "./db.js";
 import { getUserNetworkRole } from "./auth.js";
 import { buildControllableMap } from "./node-lifecycle-controllable.js";
 import { validScopedSecretKey } from "./shared/scoped-secret-contract.js";
@@ -53,6 +53,40 @@ type NodeCaller = { ok: false; error: string } | { ok: true; networkId: string; 
 
 const MAX_GRANTS_PER_BATCH = 100;
 const MAX_LOCAL_STATE_ITEMS = 256;
+export const MAX_BATCH_VAULT_KEYS = 50;
+export const MAX_BATCH_TARGETS = 100;
+export const MAX_BATCH_CELLS = 200;
+export const DEFAULT_BATCH_DEADLINE_MS = 20_000;
+const BATCH_YIELD_EVERY_CELLS = 20;
+const BATCH_YIELD_EVERY_MS = 50;
+
+export type SecretGrantPolicyDecision =
+  | { allow: true }
+  | { allow: false; error: string; message?: string };
+
+export type SecretGrantPolicyCheck = (ctx: {
+  networkId: string;
+  actorUserId: string;
+  actorRole: string;
+  vaultKey: string;
+  targetType: GrantTargetType;
+  targetId: string;
+}) => SecretGrantPolicyDecision;
+
+/**
+ * Single-entry policy hook reserved for .317 owner_only enforcement.
+ * Defaults to allow-all until admin confirms the .317 policy rules.
+ */
+export const DEFAULT_SECRET_GRANT_POLICY_CHECK: SecretGrantPolicyCheck = () => ({ allow: true });
+
+const activeBatchNetworks = new Set<string>();
+
+export function isSecretGrantUniqueConstraintError(err: unknown): boolean {
+  const code = String((err as any)?.code ?? (err as any)?.errno ?? "");
+  const msg = String((err as any)?.message ?? err ?? "");
+  if (code === "23505" || code === "SQLITE_CONSTRAINT_UNIQUE" || code === "SQLITE_CONSTRAINT") return true;
+  return /UNIQUE constraint failed.*secret_grants|duplicate key value violates unique constraint/i.test(msg);
+}
 
 const denied = (error: string, extra?: Record<string, unknown>) => ({ ok: false as const, error, ...(extra ?? {}) });
 
@@ -715,6 +749,335 @@ export function listSecretGrants(
   return { ok: true as const, network_id: networkId, grants };
 }
 
+type ValidatedGrantTarget = {
+  target_type: GrantTargetType;
+  target_id: string;
+  nodeRow: { node_id: string; alias: string; runtime: string | null; config_snapshot: string | null };
+  snap: any;
+};
+
+function validateGrantTargetInNetwork(
+  networkId: string,
+  targetType: GrantTargetType,
+  targetId: string,
+  targetEnvName: string,
+): { ok: true; target: ValidatedGrantTarget } | { ok: false; refusal: ReturnType<typeof denied> } {
+  const nodeRow = db.get<{ node_id: string; alias: string; runtime: string | null; config_snapshot: string | null }>(
+    "SELECT node_id, alias, runtime, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+    networkId, targetId,
+  );
+  if (!nodeRow) return { ok: false, refusal: denied("target_node_not_found", { target_id: targetId }) };
+
+  let snap: any = {};
+  try { snap = JSON.parse(nodeRow.config_snapshot ?? "{}"); } catch {}
+  if (targetType === "daemon" && snap.role !== "host_supervisor") {
+    return { ok: false, refusal: denied("target_not_a_daemon", { target_id: targetId }) };
+  }
+  if (targetType === "node") {
+    const unsupportedReason = vaultGrantUnsupportedReason(snap);
+    if (unsupportedReason) {
+      return {
+        ok: false,
+        refusal: denied("grant_target_unsupported", {
+          target_id: targetId,
+          alias: nodeRow.alias,
+          reason: unsupportedReason,
+        }),
+      };
+    }
+    const deliverableKeys = deliverableSecretKeysOf(snap);
+    if (deliverableKeys !== null && !deliverableKeys.has(targetEnvName)) {
+      return {
+        ok: false,
+        refusal: denied("grant_key_not_deliverable", {
+          target_id: targetId,
+          alias: nodeRow.alias,
+          target_env_name: targetEnvName,
+          deliverable_secret_keys: [...deliverableKeys].sort(),
+          message: "这个节点只能用模型服务商的密钥",
+        }),
+      };
+    }
+  }
+  return { ok: true, target: { target_type: targetType, target_id: targetId, nodeRow, snap } };
+}
+
+function collectNewGrantSideEffects(
+  networkId: string,
+  target: ValidatedGrantTarget,
+  notifyAliases: Set<string>,
+): { isLegacy: boolean } {
+  const { target_type, target_id: targetId, nodeRow, snap } = target;
+  if (target_type === "node") {
+    if (snap.secret_grants_capable === true) {
+      if (nodeRow.alias) notifyAliases.add(nodeRow.alias);
+      return { isLegacy: false };
+    }
+    return { isLegacy: true };
+  }
+  const children = resolveDaemonChildren(networkId, targetId);
+  for (const ch of children) {
+    if (ch.grants_capable && ch.alias) notifyAliases.add(ch.alias);
+  }
+  return { isLegacy: snap.secret_grants_capable !== true };
+}
+
+/**
+ * Shared single-cell secret grant write used by both legacy `createSecretGrants` (`mode: "overwrite"`)
+ * and batch `createSecretGrantsBatch` (`mode: "batch_preserve"`).
+ */
+function applySingleSecretGrantCell(params: {
+  networkId: string;
+  actorUserId: string;
+  vaultKey: string;
+  vaultVersion: number;
+  targetEnvName: string;
+  target: ValidatedGrantTarget;
+  requestedDeliveryMode: SecretDeliveryMode | null;
+  expiresAt: number | null;
+  now: number;
+  mode: "overwrite" | "batch_preserve";
+  strictAudit?: boolean;
+  onBeforeInsert?: () => void;
+}):
+  | {
+      ok: true;
+      grantId: string;
+      created: boolean;
+      unchanged?: boolean;
+      inherited?: boolean;
+      notifyAliases: string[];
+      legacyTarget?: { target_type: GrantTargetType; target_id: string; alias: string };
+    }
+  | {
+      ok: false;
+      error: "target_env_conflict";
+      conflict_vault_key: string;
+      conflict_source: GrantTargetType;
+      notifyAliases: string[];
+    } {
+  const {
+    networkId,
+    actorUserId,
+    vaultKey,
+    vaultVersion,
+    targetEnvName,
+    target,
+    requestedDeliveryMode,
+    expiresAt,
+    now,
+    mode,
+    strictAudit = false,
+    onBeforeInsert,
+  } = params;
+  const { target_type, target_id: targetId, nodeRow } = target;
+  const notifyAliases = new Set<string>();
+
+  let activeExisting = db.get<{ grant_id: string; vault_key: string; delivery_mode: string | null; expires_at: number | null }>(
+    `SELECT grant_id, vault_key, delivery_mode, expires_at FROM secret_grants
+      WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4 AND status = 'active'`,
+    networkId, target_type, targetId, targetEnvName,
+  );
+
+  if (mode === "batch_preserve") {
+    // Expire elapsed direct active grant inside this cell transaction (without dropping cleanup notice).
+    if (activeExisting && activeExisting.expires_at !== null && activeExisting.expires_at !== undefined && Number(activeExisting.expires_at) <= now) {
+      const expRes = db.run(
+        `UPDATE secret_grants SET status = 'expired', updated_at = ?2
+          WHERE network_id = ?1 AND grant_id = ?3 AND status = 'active'`,
+        [networkId, now, activeExisting.grant_id],
+      );
+      if ((expRes?.changes ?? 0) > 0) {
+        recordSecretAudit({
+          networkId,
+          actorId: null,
+          actorKind: "system",
+          action: "grant_expire",
+          vaultKey: activeExisting.vault_key,
+          targetType: target_type,
+          targetId,
+          targetEnvName,
+          detail: `grant=${activeExisting.grant_id}`,
+        }, { strict: strictAudit });
+        if (target_type === "node") {
+          if (nodeRow.alias) notifyAliases.add(nodeRow.alias);
+        } else {
+          for (const alias of resolveDaemonNotifyAliasesForCleanup(networkId, targetId, activeExisting.grant_id)) {
+            notifyAliases.add(alias);
+          }
+        }
+      }
+      activeExisting = null;
+    }
+
+    if (activeExisting) {
+      if (activeExisting.vault_key === vaultKey) {
+        return {
+          ok: true,
+          grantId: activeExisting.grant_id,
+          created: false,
+          unchanged: true,
+          notifyAliases: [...notifyAliases],
+        };
+      }
+      return {
+        ok: false,
+        error: "target_env_conflict",
+        conflict_vault_key: activeExisting.vault_key,
+        conflict_source: target_type,
+        notifyAliases: [...notifyAliases],
+      };
+    }
+
+    // Node vs Daemon inheritance check using the exact same resolveNodeParentDaemon helper as syncSecretGrantsForNode.
+    if (target_type === "node") {
+      const parentDaemonId = resolveNodeParentDaemon(networkId, targetId);
+      if (parentDaemonId) {
+        let daemonActive = db.get<{ grant_id: string; vault_key: string; expires_at: number | null }>(
+          `SELECT grant_id, vault_key, expires_at FROM secret_grants
+            WHERE network_id = ?1 AND target_type = 'daemon' AND target_id = ?2 AND target_env_name = ?3 AND status = 'active'`,
+          networkId, parentDaemonId, targetEnvName,
+        );
+        if (daemonActive && daemonActive.expires_at !== null && daemonActive.expires_at !== undefined && Number(daemonActive.expires_at) <= now) {
+          const expDaemon = db.run(
+            `UPDATE secret_grants SET status = 'expired', updated_at = ?2
+              WHERE network_id = ?1 AND grant_id = ?3 AND status = 'active'`,
+            [networkId, now, daemonActive.grant_id],
+          );
+          if ((expDaemon?.changes ?? 0) > 0) {
+            recordSecretAudit({
+              networkId,
+              actorId: null,
+              actorKind: "system",
+              action: "grant_expire",
+              vaultKey: daemonActive.vault_key,
+              targetType: "daemon",
+              targetId: parentDaemonId,
+              targetEnvName,
+              detail: `grant=${daemonActive.grant_id}`,
+            }, { strict: strictAudit });
+            for (const alias of resolveDaemonNotifyAliasesForCleanup(networkId, parentDaemonId, daemonActive.grant_id)) {
+              notifyAliases.add(alias);
+            }
+          }
+          daemonActive = null;
+        }
+        if (daemonActive) {
+          if (daemonActive.vault_key === vaultKey) {
+            return {
+              ok: true,
+              grantId: daemonActive.grant_id,
+              created: false,
+              unchanged: true,
+              inherited: true,
+              notifyAliases: [...notifyAliases],
+            };
+          }
+          return {
+            ok: false,
+            error: "target_env_conflict",
+            conflict_vault_key: daemonActive.vault_key,
+            conflict_source: "daemon",
+            notifyAliases: [...notifyAliases],
+          };
+        }
+      }
+    }
+
+    // Batch insert path: supersede only inactive prior rows (never overwrite active rows; rely on active unique index).
+    const grantId = `sgr_${randomUUID()}`;
+    db.run(
+      `UPDATE secret_grants
+          SET status = 'superseded', updated_at = ?5
+        WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4
+          AND status IN ('revoked', 'expired')`,
+      [networkId, target_type, targetId, targetEnvName, now],
+    );
+    if (onBeforeInsert) onBeforeInsert();
+    db.run(
+      `INSERT INTO secret_grants
+        (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0, ?8, ?9, ?10, ?10)`,
+      [grantId, networkId, vaultKey, target_type, targetId, targetEnvName, requestedDeliveryMode, actorUserId, expiresAt, now],
+    );
+    recordSecretAudit({
+      networkId,
+      actorId: actorUserId,
+      actorKind: "human",
+      action: "grant_create",
+      vaultKey,
+      targetType: target_type,
+      targetId,
+      targetEnvName,
+      version: vaultVersion,
+      detail: expiresAt ? `ttl_until=${new Date(expiresAt).toISOString()}` : null,
+    }, { strict: strictAudit });
+
+    const side = collectNewGrantSideEffects(networkId, target, notifyAliases);
+    return {
+      ok: true,
+      grantId,
+      created: true,
+      notifyAliases: [...notifyAliases],
+      ...(side.isLegacy ? { legacyTarget: { target_type, target_id: targetId, alias: nodeRow.alias } } : {}),
+    };
+  }
+
+  // Legacy single-grant overwrite path (createSecretGrants — preserves exact existing semantics).
+  // P1-1 + Repro H/I invariant:
+  //   - Updating an already-active grant for the SAME vault_key reuses grant_id and NEVER erases
+  //     synced_version or secret_grant_node_states (delivery_mode mismatch is tracked via synced_delivery_mode).
+  //   - Reactivating after revoke/expire OR repointing to a different vault_key marks prior rows `superseded`
+  //     (preserving their per-node uncleaned states until overwritten or deleted) and mints a fresh grant_id.
+  const sameActiveGrant = activeExisting && activeExisting.vault_key === vaultKey;
+  const grantId = sameActiveGrant ? activeExisting!.grant_id : `sgr_${randomUUID()}`;
+
+  if (sameActiveGrant) {
+    db.run(
+      `UPDATE secret_grants
+          SET delivery_mode = ?1, status = 'active', last_error = NULL,
+              granted_by = ?2, expires_at = ?3, updated_at = ?4
+        WHERE grant_id = ?5`,
+      [requestedDeliveryMode, actorUserId, expiresAt, now, grantId],
+    );
+  } else {
+    db.run(
+      `UPDATE secret_grants
+          SET status = 'superseded', updated_at = ?5
+        WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4
+          AND status IN ('active', 'revoked', 'expired')`,
+      [networkId, target_type, targetId, targetEnvName, now],
+    );
+    db.run(
+      `INSERT INTO secret_grants
+        (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0, ?8, ?9, ?10, ?10)`,
+      [grantId, networkId, vaultKey, target_type, targetId, targetEnvName, requestedDeliveryMode, actorUserId, expiresAt, now],
+    );
+  }
+  recordSecretAudit({
+    networkId,
+    actorId: actorUserId,
+    actorKind: "human",
+    action: "grant_create",
+    vaultKey,
+    targetType: target_type,
+    targetId,
+    targetEnvName,
+    version: vaultVersion,
+    detail: expiresAt ? `ttl_until=${new Date(expiresAt).toISOString()}` : null,
+  });
+
+  const side = collectNewGrantSideEffects(networkId, target, notifyAliases);
+  return {
+    ok: true,
+    grantId,
+    created: !sameActiveGrant,
+    notifyAliases: [...notifyAliases],
+    ...(side.isLegacy ? { legacyTarget: { target_type, target_id: targetId, alias: nodeRow.alias } } : {}),
+  };
+}
+
 export function createSecretGrants(
   h: Human,
   input: {
@@ -760,113 +1123,34 @@ export function createSecretGrants(
 
   // Pre-validate every target atomically before inserting any grants so invalid or unsupported
   // targets (e.g. external Codex / shared OpenCode / claude-code-cli) fail cleanly without partial writes.
-  const validatedTargets: Array<{ target_type: GrantTargetType; target_id: string; nodeRow: { node_id: string; alias: string; runtime: string | null; config_snapshot: string | null }; snap: any }> = [];
+  const validatedTargets: ValidatedGrantTarget[] = [];
   for (const t of input.targets) {
     if (!t || (t.target_type !== "node" && t.target_type !== "daemon") || typeof t.target_id !== "string" || !t.target_id.trim()) {
       return denied("invalid_grant_targets");
     }
     const targetId = t.target_id.trim();
-    const nodeRow = db.get<{ node_id: string; alias: string; runtime: string | null; config_snapshot: string | null }>(
-      "SELECT node_id, alias, runtime, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
-      networkId, targetId,
-    );
-    if (!nodeRow) return denied("target_node_not_found", { target_id: targetId });
-
-    let snap: any = {};
-    try { snap = JSON.parse(nodeRow.config_snapshot ?? "{}"); } catch {}
-    if (t.target_type === "daemon" && snap.role !== "host_supervisor") {
-      return denied("target_not_a_daemon", { target_id: targetId });
-    }
-    if (t.target_type === "node") {
-      const unsupportedReason = vaultGrantUnsupportedReason(snap);
-      if (unsupportedReason) {
-        return denied("grant_target_unsupported", {
-          target_id: targetId,
-          alias: nodeRow.alias,
-          reason: unsupportedReason,
-        });
-      }
-      const deliverableKeys = deliverableSecretKeysOf(snap);
-      if (deliverableKeys !== null && !deliverableKeys.has(targetEnvName)) {
-        return denied("grant_key_not_deliverable", {
-          target_id: targetId,
-          alias: nodeRow.alias,
-          target_env_name: targetEnvName,
-          deliverable_secret_keys: [...deliverableKeys].sort(),
-          message: "这个节点只能用模型服务商的密钥",
-        });
-      }
-    }
-    validatedTargets.push({ target_type: t.target_type, target_id: targetId, nodeRow, snap });
+    const v = validateGrantTargetInNetwork(networkId, t.target_type, targetId, targetEnvName);
+    if (!v.ok) return v.refusal;
+    validatedTargets.push(v.target);
   }
 
-  for (const { target_type, target_id: targetId, nodeRow, snap } of validatedTargets) {
-    const t = { target_type, target_id: targetId };
-
-    const activeExisting = db.get<{ grant_id: string; vault_key: string; delivery_mode: string | null }>(
-      `SELECT grant_id, vault_key, delivery_mode FROM secret_grants
-        WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4 AND status = 'active'`,
-      networkId, t.target_type, targetId, targetEnvName,
-    );
-    // P1-1 + Repro H/I invariant:
-    //   - Updating an already-active grant for the SAME vault_key reuses grant_id and NEVER erases
-    //     synced_version or secret_grant_node_states (delivery_mode mismatch is tracked via synced_delivery_mode).
-    //   - Reactivating after revoke/expire OR repointing to a different vault_key marks prior rows `superseded`
-    //     (preserving their per-node uncleaned states until overwritten or deleted) and mints a fresh grant_id.
-    const sameActiveGrant = activeExisting && activeExisting.vault_key === vaultKey;
-    const grantId = sameActiveGrant ? activeExisting.grant_id : `sgr_${randomUUID()}`;
-
-    if (sameActiveGrant) {
-      db.run(
-        `UPDATE secret_grants
-            SET delivery_mode = ?1, status = 'active', last_error = NULL,
-                granted_by = ?2, expires_at = ?3, updated_at = ?4
-          WHERE grant_id = ?5`,
-        [requestedDeliveryMode, h.userId!, expiresAt, now, grantId],
-      );
-    } else {
-      db.run(
-        `UPDATE secret_grants
-            SET status = 'superseded', updated_at = ?5
-          WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4
-            AND status IN ('active', 'revoked', 'expired')`,
-        [networkId, t.target_type, targetId, targetEnvName, now],
-      );
-      db.run(
-        `INSERT INTO secret_grants
-          (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0, ?8, ?9, ?10, ?10)`,
-        [grantId, networkId, vaultKey, t.target_type, targetId, targetEnvName, requestedDeliveryMode, h.userId!, expiresAt, now],
-      );
-    }
-    createdIds.push(grantId);
-    recordSecretAudit({
+  for (const target of validatedTargets) {
+    const cell = applySingleSecretGrantCell({
       networkId,
-      actorId: h.userId,
-      actorKind: "human",
-      action: "grant_create",
+      actorUserId: h.userId!,
       vaultKey,
-      targetType: t.target_type,
-      targetId,
+      vaultVersion: meta.version,
       targetEnvName,
-      version: meta.version,
-      detail: expiresAt ? `ttl_until=${new Date(expiresAt).toISOString()}` : null,
+      target,
+      requestedDeliveryMode,
+      expiresAt,
+      now,
+      mode: "overwrite",
     });
-
-    if (t.target_type === "node") {
-      if (snap.secret_grants_capable === true) {
-        if (nodeRow.alias) notifyAliases.add(nodeRow.alias);
-      } else {
-        legacyTargets.push({ target_type: "node", target_id: targetId, alias: nodeRow.alias });
-      }
-    } else {
-      const children = resolveDaemonChildren(networkId, targetId);
-      for (const ch of children) {
-        if (ch.grants_capable && ch.alias) notifyAliases.add(ch.alias);
-      }
-      if (snap.secret_grants_capable !== true) {
-        legacyTargets.push({ target_type: "daemon", target_id: targetId, alias: nodeRow.alias });
-      }
+    if (cell.ok) {
+      createdIds.push(cell.grantId);
+      for (const alias of cell.notifyAliases) notifyAliases.add(alias);
+      if (cell.legacyTarget) legacyTargets.push(cell.legacyTarget);
     }
   }
 
@@ -882,6 +1166,329 @@ export function createSecretGrants(
     notify_aliases: [...notifyAliases],
     legacy_targets: legacyTargets,
   };
+}
+
+export interface BatchSecretGrantCellResult {
+  vault_key: string;
+  target_type: GrantTargetType;
+  target_id: string;
+  ok: boolean;
+  created?: boolean;
+  unchanged?: boolean;
+  inherited?: boolean;
+  legacy?: boolean;
+  grant_id?: string;
+  error?: string;
+  message?: string;
+  conflict_vault_key?: string;
+  conflict_source?: GrantTargetType;
+  reason?: string;
+}
+
+export interface BatchSecretGrantOptions {
+  policyCheck?: SecretGrantPolicyCheck;
+  deadlineMs?: number;
+  onFlushNotify?: (aliases: string[]) => void;
+  onBeforeCellForTest?: (cell: { vaultKey: string; targetType: GrantTargetType; targetId: string }) => void;
+  onBeforeInsertForTest?: (cell: { vaultKey: string; targetType: GrantTargetType; targetId: string; attempt: number }) => void;
+  onUniqueConflictRetryForTest?: (cell: { vaultKey: string; targetType: GrantTargetType; targetId: string }) => void;
+}
+
+/**
+ * Batch secret grants (#5924 PR B — POST /api/secrets/grants/batch):
+ *   - Reuses existing `secretGrantsSchemaHealth` (503 if active unique index degraded);
+ *   - Enforces limits (1..50 keys, 1..100 targets, product <= 200) and per-network concurrency lock (409);
+ *   - Sweeps expired grants via `sweepExpiredSecretGrants` (never drops notices) + re-checks expiry inside each cell tx;
+ *   - Executes each cell in a short transaction, re-checking caller role, secret existence, target capability,
+ *     daemon inheritance (`resolveNodeParentDaemon`), and `.317` single-entry policy hook;
+ *   - Preserves existing same-key grants untouched (never alters TTL/delivery_mode, never audits, never triggers legacy push);
+ *   - Retries once on SQLite unique constraint / PostgreSQL 23505 race;
+ *   - Yields via `setImmediate` every 20 cells or 50ms, honors 20s deadline (`not_attempted`), and flushes SSE once per alias in `finally`.
+ */
+export async function createSecretGrantsBatch(
+  h: Human,
+  input: {
+    vault_keys: string[];
+    targets: Array<{ target_type: GrantTargetType; target_id: string }>;
+    ttl_seconds?: number | null;
+    delivery_mode?: SecretDeliveryMode | null;
+    target_env_name?: unknown;
+  },
+  opts: BatchSecretGrantOptions = {},
+) {
+  const refusal = authorizeHuman(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+
+  if (!secretGrantsSchemaHealth.ok) {
+    return denied("secret_grants_schema_degraded", { message: "密钥授权索引异常，暂不能批量授权" });
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return denied("invalid_batch_request");
+  }
+  if (input.target_env_name !== undefined && input.target_env_name !== null) {
+    return denied("invalid_batch_request", { message: "批量授权不支持自定义环境变量别名" });
+  }
+  if (!Array.isArray(input.vault_keys) || input.vault_keys.length === 0) {
+    return denied("invalid_secret_input");
+  }
+  if (!Array.isArray(input.targets) || input.targets.length === 0) {
+    return denied("invalid_grant_targets");
+  }
+  if (
+    input.vault_keys.length > MAX_BATCH_VAULT_KEYS
+    || input.targets.length > MAX_BATCH_TARGETS
+    || input.vault_keys.length * input.targets.length > MAX_BATCH_CELLS
+  ) {
+    return denied("batch_limit_exceeded", {
+      message: `单次批量授权最多 ${MAX_BATCH_VAULT_KEYS} 个密钥、${MAX_BATCH_TARGETS} 个目标，总数不超过 ${MAX_BATCH_CELLS} 项`,
+    });
+  }
+  if (input.delivery_mode !== undefined && input.delivery_mode !== null && !isValidSecretDeliveryMode(input.delivery_mode)) {
+    return denied("invalid_delivery_mode");
+  }
+  const requestedDeliveryMode: SecretDeliveryMode | null = input.delivery_mode ?? null;
+
+  let expiresAt: number | null = null;
+  if (input.ttl_seconds !== undefined && input.ttl_seconds !== null) {
+    if (typeof input.ttl_seconds !== "number" || !Number.isFinite(input.ttl_seconds) || input.ttl_seconds < 60 || input.ttl_seconds > 365 * 86400) {
+      return denied("invalid_grant_ttl");
+    }
+    expiresAt = Date.now() + Math.trunc(input.ttl_seconds) * 1000;
+  }
+
+  const dedupedKeys: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const rawKey of input.vault_keys) {
+    const k = typeof rawKey === "string" ? rawKey.trim() : "";
+    if (!validScopedSecretKey(k)) return denied("invalid_secret_input");
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      dedupedKeys.push(k);
+    }
+  }
+
+  const dedupedTargets: Array<{ target_type: GrantTargetType; target_id: string }> = [];
+  const seenTargets = new Set<string>();
+  for (const t of input.targets) {
+    if (!t || (t.target_type !== "node" && t.target_type !== "daemon") || typeof t.target_id !== "string" || !t.target_id.trim()) {
+      return denied("invalid_grant_targets");
+    }
+    const targetId = t.target_id.trim();
+    const sig = `${t.target_type}:${targetId}`;
+    if (!seenTargets.has(sig)) {
+      seenTargets.add(sig);
+      dedupedTargets.push({ target_type: t.target_type, target_id: targetId });
+    }
+  }
+
+  if (activeBatchNetworks.has(networkId)) {
+    return denied("batch_in_progress", { message: "当前网络正在执行批量授权，请稍后再试" });
+  }
+  activeBatchNetworks.add(networkId);
+
+  const policyCheck = opts.policyCheck ?? DEFAULT_SECRET_GRANT_POLICY_CHECK;
+  const deadlineMs = opts.deadlineMs ?? DEFAULT_BATCH_DEADLINE_MS;
+  const startedAt = Date.now();
+  let lastYieldAt = startedAt;
+  let sinceYield = 0;
+
+  const notifyAliases = new Set<string>();
+  const legacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string; vault_key: string }> = [];
+  const results: BatchSecretGrantCellResult[] = [];
+  const summary = { total: 0, created: 0, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0 };
+
+  const allCells: Array<{ vaultKey: string; targetType: GrantTargetType; targetId: string }> = [];
+  for (const vaultKey of dedupedKeys) {
+    for (const target of dedupedTargets) {
+      allCells.push({ vaultKey, targetType: target.target_type, targetId: target.target_id });
+    }
+  }
+  summary.total = allCells.length;
+
+  try {
+    // Sweep elapsed active grants before starting cell loop and keep every cleanup SSE notice.
+    const swept = sweepExpiredSecretGrants(networkId);
+    for (const n of swept.notices) {
+      if (n.alias) notifyAliases.add(n.alias);
+    }
+
+    for (let idx = 0; idx < allCells.length; idx++) {
+      const cell = allCells[idx];
+      if (Date.now() - startedAt >= deadlineMs) {
+        for (let j = idx; j < allCells.length; j++) {
+          const rem = allCells[j];
+          results.push({
+            vault_key: rem.vaultKey,
+            target_type: rem.targetType,
+            target_id: rem.targetId,
+            ok: false,
+            error: "not_attempted",
+          });
+          summary.not_attempted++;
+        }
+        break;
+      }
+
+      if (opts.onBeforeCellForTest) {
+        opts.onBeforeCellForTest(cell);
+      }
+
+      let cellResult: BatchSecretGrantCellResult | null = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const txOut = db.transaction(() => {
+            const cellNow = Date.now();
+            if (h.isNode || !h.userId) {
+              return { ok: false as const, error: "user_token_required" };
+            }
+            const role = getUserNetworkRole(h.userId, networkId);
+            if (role !== "owner" && role !== "admin") {
+              return { ok: false as const, error: "secret_admin_required" };
+            }
+            const meta = vaultGetMeta(networkId, cell.vaultKey);
+            if (!meta) {
+              return { ok: false as const, error: "vault_key_missing" };
+            }
+            const validated = validateGrantTargetInNetwork(networkId, cell.targetType, cell.targetId, cell.vaultKey);
+            if (!validated.ok) {
+              return validated.refusal;
+            }
+            const decision = policyCheck({
+              networkId,
+              actorUserId: h.userId,
+              actorRole: role,
+              vaultKey: cell.vaultKey,
+              targetType: cell.targetType,
+              targetId: cell.targetId,
+            });
+            if (!decision.allow) {
+              return {
+                ok: false as const,
+                error: decision.error,
+                ...(decision.message ? { message: decision.message } : {}),
+              };
+            }
+            return applySingleSecretGrantCell({
+              networkId,
+              actorUserId: h.userId,
+              vaultKey: cell.vaultKey,
+              vaultVersion: meta.version,
+              targetEnvName: cell.vaultKey,
+              target: validated.target,
+              requestedDeliveryMode,
+              expiresAt,
+              now: cellNow,
+              mode: "batch_preserve",
+              strictAudit: true,
+              onBeforeInsert: opts.onBeforeInsertForTest
+                ? () => opts.onBeforeInsertForTest!({ ...cell, attempt })
+                : undefined,
+            });
+          });
+
+          if ("notifyAliases" in txOut && Array.isArray(txOut.notifyAliases)) {
+            for (const alias of txOut.notifyAliases) notifyAliases.add(alias);
+          }
+
+          if (txOut.ok) {
+            if (txOut.created) {
+              if (txOut.legacyTarget) {
+                legacyTargets.push({ ...txOut.legacyTarget, vault_key: cell.vaultKey });
+              }
+              cellResult = {
+                vault_key: cell.vaultKey,
+                target_type: cell.targetType,
+                target_id: cell.targetId,
+                ok: true,
+                created: true,
+                grant_id: txOut.grantId,
+                ...(txOut.legacyTarget ? { legacy: true } : {}),
+              };
+              summary.created++;
+            } else {
+              cellResult = {
+                vault_key: cell.vaultKey,
+                target_type: cell.targetType,
+                target_id: cell.targetId,
+                ok: true,
+                unchanged: true,
+                ...(txOut.inherited ? { inherited: true } : {}),
+                grant_id: txOut.grantId,
+              };
+              summary.unchanged++;
+            }
+          } else {
+            const errCode = String((txOut as any).error ?? "grant_cell_failed");
+            if (errCode === "target_env_conflict") {
+              cellResult = {
+                vault_key: cell.vaultKey,
+                target_type: cell.targetType,
+                target_id: cell.targetId,
+                ok: false,
+                error: "target_env_conflict",
+                conflict_vault_key: (txOut as any).conflict_vault_key,
+                conflict_source: (txOut as any).conflict_source,
+              };
+              summary.conflicts++;
+            } else {
+              cellResult = {
+                vault_key: cell.vaultKey,
+                target_type: cell.targetType,
+                target_id: cell.targetId,
+                ok: false,
+                error: errCode,
+                ...((txOut as any).message ? { message: (txOut as any).message } : {}),
+                ...((txOut as any).reason ? { reason: (txOut as any).reason } : {}),
+              };
+              summary.failed++;
+            }
+          }
+          break;
+        } catch (err) {
+          if (attempt === 1 && isSecretGrantUniqueConstraintError(err)) {
+            // Concurrent writer won the active unique index (SQLite unique / PG 23505): retry once in a fresh tx.
+            if (opts.onUniqueConflictRetryForTest) {
+              opts.onUniqueConflictRetryForTest(cell);
+            }
+            continue;
+          }
+          cellResult = {
+            vault_key: cell.vaultKey,
+            target_type: cell.targetType,
+            target_id: cell.targetId,
+            ok: false,
+            error: "grant_cell_write_failed",
+          };
+          summary.failed++;
+          break;
+        }
+      }
+
+      if (cellResult) results.push(cellResult);
+
+      sinceYield++;
+      if (sinceYield >= BATCH_YIELD_EVERY_CELLS || Date.now() - lastYieldAt >= BATCH_YIELD_EVERY_MS) {
+        await new Promise<void>(r => setImmediate(r));
+        sinceYield = 0;
+        lastYieldAt = Date.now();
+      }
+    }
+
+    return {
+      ok: true as const,
+      network_id: networkId,
+      summary,
+      results,
+      notify_aliases: [...notifyAliases],
+      legacy_targets: legacyTargets,
+    };
+  } finally {
+    activeBatchNetworks.delete(networkId);
+    if (opts.onFlushNotify && notifyAliases.size > 0) {
+      try { opts.onFlushNotify([...notifyAliases]); } catch {}
+    }
+  }
 }
 
 export function revokeSecretGrant(h: Human, grantId: string) {

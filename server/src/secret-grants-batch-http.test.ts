@@ -1,0 +1,520 @@
+// #5924 PR B — POST /api/secrets/grants/batch 真 HTTP 集成测试（SQLite & PostgreSQL 通用）：
+//   1) 权限（401 / 403 member/viewer/node / owner/admin 200 / 跨网 403）与参数/上限校验（400）
+//   2) 真实 HTTP 矩阵：新增 + 同源保留 + Daemon 继承同源/异源冲突 + legacy 仅新增触发 + 跨网络强隔离
+//   3) 真实 200 格批量授权并发压测：/health p99 <= 300ms + 同网并发 409 batch_in_progress + 跨网并发 200
+//   4) 真库唯一索引竞态重试（PostgreSQL 23505 via 独立第二连接 / SQLite SQLITE_CONSTRAINT_UNIQUE）
+//   5) 真实 503 secret_grants_schema_degraded：在库初始化前预埋重复 active 行，真实拉起 Hub 令唯一索引建失败（非手动改布尔值）
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Database } from "bun:sqlite";
+import { SQL } from "bun";
+
+const DIR = mkdtempSync(join(tmpdir(), "anet-secret-batch-http-"));
+process.env.COMMHUB_DB ||= join(DIR, "commhub.db");
+const MASTER_KEY = "88".repeat(32);
+process.env.ANET_HUB_SECRET_VAULT_KEY = MASTER_KEY;
+
+const stamp = `${process.pid}_${Date.now()}`;
+const PW = "SecretBatchHttpPassw0rd!9";
+let hub: any;
+let base = "";
+let networkId = "";
+let ownerToken = "";
+let ownerUserId = "";
+let adminToken = "";
+let memberToken = "";
+let viewerToken = "";
+let nodeToken = "";
+let networkBId = "";
+let ownerBToken = "";
+let ownerBUserId = "";
+let dbMod: typeof import("./db.js");
+let vaultMod: typeof import("./vault.js");
+let grantsMod: typeof import("./secret-grants.js");
+
+let seq = 0;
+const uid = (p: string) => `${p}_${++seq}_${stamp}`;
+
+async function api(token: string, method: string, path: string, body?: unknown) {
+  const r = await fetch(`${base}${path}`, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      "Content-Type": "application/json",
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await r.text();
+  let json: any = null;
+  try { json = text ? JSON.parse(text) : null; } catch {}
+  return { status: r.status, body: json, text };
+}
+
+function makeNode(
+  id: string,
+  opts: { networkId?: string; grantsCapable?: boolean; isDaemon?: boolean; externalServer?: boolean } = {},
+) {
+  const nId = opts.networkId ?? networkId;
+  dbMod.db.run(
+    "INSERT INTO nodes(node_id,node_name,alias,network_id,config_snapshot) VALUES(?1,?1,?1,?2,?3)",
+    [id, nId, JSON.stringify({
+      ...(opts.isDaemon ? { role: "host_supervisor", scoped_secrets_capable: true } : { node_secrets_capable: true }),
+      ...(opts.grantsCapable !== false ? { secret_grants_capable: true } : {}),
+      ...(opts.externalServer ? { external_secret_server: true } : {}),
+    })],
+  );
+  return id;
+}
+
+function bindChild(daemonId: string, childId: string, nId = networkId, by = ownerUserId) {
+  dbMod.db.run(
+    `INSERT INTO node_daemon_bindings
+      (request_id, network_id, node_id, daemon_node_id, workdir, requested_by, status, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, '/tmp/bhttp', ?5, 'active', ?6, ?6)`,
+    [uid("bind"), nId, childId, daemonId, by, Date.now()],
+  );
+}
+
+beforeAll(async () => {
+  dbMod = await import("./db.js");
+  vaultMod = await import("./vault.js");
+  grantsMod = await import("./secret-grants.js");
+  const authMod = await import("./auth.js");
+  vaultMod._resetVaultKeyForTest();
+
+  const owner = authMod.register(`sbh_owner_${stamp}`, PW, undefined, "SBH Owner");
+  expect(owner.ok).toBe(true);
+  ownerToken = owner.token!;
+  ownerUserId = owner.user!.user_id;
+  networkId = owner.network_id!;
+  nodeToken = authMod.createNetworkTokenForNode(ownerUserId, networkId, `sbh-node-${stamp}`, `n_sbh_${stamp}`).token!;
+
+  const ownerB = authMod.register(`sbh_owner_b_${stamp}`, PW, undefined, "SBH Owner B");
+  expect(ownerB.ok).toBe(true);
+  ownerBToken = ownerB.token!;
+  ownerBUserId = ownerB.user!.user_id;
+  networkBId = ownerB.network_id!;
+
+  const serverMod: any = await import("./server.js");
+  hub = serverMod.bootServer({ port: 0, hostname: "127.0.0.1" });
+  base = `http://127.0.0.1:${hub.port}`;
+
+  const mkUser = async (role: "admin" | "member" | "viewer") => {
+    const username = `sbh_${role}_${stamp}`;
+    const c = await api(ownerToken, "POST", "/api/admin/users", { username, password: PW, network_id: networkId, role });
+    expect(c.status).toBe(200);
+    const l = await api("", "POST", "/api/auth/login", { username, password: PW });
+    expect(l.status).toBe(200);
+    return l.body.token as string;
+  };
+  adminToken = await mkUser("admin");
+  memberToken = await mkUser("member");
+  viewerToken = await mkUser("viewer");
+}, 30_000);
+
+afterAll(() => {
+  process.env.ANET_HUB_SECRET_VAULT_KEY = MASTER_KEY;
+  try { vaultMod?._resetVaultKeyForTest(); } catch {}
+  try { hub?.stop?.(true); } catch {}
+  try { rmSync(DIR, { recursive: true, force: true }); } catch {}
+});
+
+describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
+  test("权限边界、参数上限校验与完整矩阵（新增/同源保留/Daemon 继承与冲突/legacy/跨网隔离）", async () => {
+    vaultMod.vaultUpsert(networkId, "BHTTP_K1", "bhttp_val_111");
+    vaultMod.vaultUpsert(networkId, "BHTTP_K2", "bhttp_val_222");
+    vaultMod.vaultUpsert(networkId, "BHTTP_ALT", "bhttp_val_alt_333");
+    vaultMod.vaultUpsert(networkId, "BHTTP_CONF", "bhttp_val_conf_444");
+    vaultMod.vaultUpsert(networkBId, "BHTTP_K1", "bhttp_net_b_val_999");
+
+    const dParent = makeNode(uid("d_http"), { isDaemon: true });
+    const nChild = makeNode(uid("n_http_child"));
+    bindChild(dParent, nChild);
+    const dLegacy = makeNode(uid("d_http_leg"), { isDaemon: true, grantsCapable: false });
+    const nNetB = makeNode(uid("n_http_b"), { networkId: networkBId });
+
+    // 权限校验
+    expect((await api("", "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: ["BHTTP_K1"], targets: [{ target_type: "node", target_id: nChild }],
+    })).status).toBe(401);
+    for (const tok of [memberToken, viewerToken]) {
+      const r = await api(tok, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+        vault_keys: ["BHTTP_K1"], targets: [{ target_type: "node", target_id: nChild }],
+      });
+      expect(r.status).toBe(403);
+      expect(r.body?.error).toBe("secret_admin_required");
+    }
+    expect((await api(nodeToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: ["BHTTP_K1"], targets: [{ target_type: "node", target_id: nChild }],
+    })).status).toBe(403);
+    // 跨网权限拒绝（ownerB 访问 networkId -> 403）
+    expect((await api(ownerBToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: ["BHTTP_K1"], targets: [{ target_type: "node", target_id: nChild }],
+    })).status).toBe(403);
+
+    // 上限与参数校验（400）
+    const overProd = await api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: Array.from({ length: 21 }, (_, i) => `OV_${i}`),
+      targets: Array.from({ length: 10 }, (_, i) => ({ target_type: "node", target_id: `ov_${i}` })),
+    });
+    expect(overProd.status).toBe(400);
+    expect(overProd.body?.error).toBe("batch_limit_exceeded");
+
+    // 预置 Daemon 授权（同源 BHTTP_K1 + 异源 BHTTP_ALT->BHTTP_CONF）与网络 B 授权
+    expect((await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "BHTTP_K1", targets: [{ target_type: "daemon", target_id: dParent }],
+    })).status).toBe(200);
+    expect((await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "BHTTP_ALT", target_env_name: "BHTTP_CONF", targets: [{ target_type: "daemon", target_id: dParent }],
+    })).status).toBe(200);
+    expect((await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "BHTTP_K1", targets: [{ target_type: "daemon", target_id: dLegacy }],
+    })).status).toBe(200);
+    expect((await api(ownerBToken, "POST", `/api/secrets/grants?network_id=${networkBId}`, {
+      vault_key: "BHTTP_K1", targets: [{ target_type: "node", target_id: nNetB }],
+    })).status).toBe(200);
+    const beforeNetBRows = dbMod.db.all<any>("SELECT * FROM secret_grants WHERE network_id = ?1 ORDER BY grant_id", networkBId);
+
+    // Admin 执行批量授权
+    const batch = await api(adminToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: ["BHTTP_K1", "BHTTP_K2", "BHTTP_CONF"],
+      targets: [
+        { target_type: "node", target_id: nChild },
+        { target_type: "daemon", target_id: dLegacy },
+        { target_type: "node", target_id: nNetB },
+      ],
+    });
+    expect(batch.status).toBe(200);
+    expect(batch.body.ok).toBe(true);
+    expect(batch.body.summary).toEqual({
+      total: 9,
+      created: 3,      // (BHTTP_K2, nChild), (BHTTP_K2, dLegacy), (BHTTP_CONF, dLegacy)
+      unchanged: 2,    // (BHTTP_K1, nChild inherited), (BHTTP_K1, dLegacy direct)
+      conflicts: 1,    // (BHTTP_CONF, nChild via daemon)
+      failed: 3,       // nNetB x 3 -> target_node_not_found
+      not_attempted: 0,
+    });
+    expect(batch.body.results.find((r: any) => r.vault_key === "BHTTP_K1" && r.target_id === nChild)).toMatchObject({
+      ok: true, unchanged: true, inherited: true,
+    });
+    expect(batch.body.results.find((r: any) => r.vault_key === "BHTTP_CONF" && r.target_id === nChild)).toMatchObject({
+      ok: false, error: "target_env_conflict", conflict_vault_key: "BHTTP_ALT", conflict_source: "daemon",
+    });
+    // legacy_targets 不包含 unchanged 的 BHTTP_K1
+    expect((batch.body.legacy_targets as any[]).map(x => x.vault_key).sort()).toEqual(["BHTTP_CONF", "BHTTP_K2"]);
+    // 网络 B 整表丝毫未变
+    expect(dbMod.db.all<any>("SELECT * FROM secret_grants WHERE network_id = ?1 ORDER BY grant_id", networkBId)).toEqual(beforeNetBRows);
+
+    // 真实 SSE 节点通知去重：同一节点批量授 3 个密钥，真实 /events/:alias 只收到 1 次 secret_grants_sync (action=batch_grant)
+    const liveAlias = `sbh-live-${stamp}`;
+    const liveNodeId = uid("n_sse_live");
+    const authMod = await import("./auth.js");
+    const liveTokRes = authMod.createNetworkTokenForNode(ownerUserId, networkId, liveAlias, liveNodeId);
+    expect(liveTokRes.ok).toBe(true);
+    const liveNodeTok = liveTokRes.token!;
+    dbMod.db.run(
+      `INSERT INTO nodes(node_id,node_name,alias,network_id,config_snapshot) VALUES(?1,?2,?2,?3,?4)
+       ON CONFLICT(node_id) DO UPDATE SET alias = ?2, config_snapshot = ?4`,
+      [liveNodeId, liveAlias, networkId, JSON.stringify({ node_secrets_capable: true, secret_grants_capable: true })],
+    );
+    vaultMod.vaultUpsert(networkId, "SSE_K1", "sse_val_111");
+    vaultMod.vaultUpsert(networkId, "SSE_K2", "sse_val_222");
+    vaultMod.vaultUpsert(networkId, "SSE_K3", "sse_val_333");
+
+    const ac = new AbortController();
+    const sseResp = await fetch(`${base}/events/${encodeURIComponent(liveAlias)}`, {
+      headers: { Authorization: `Bearer ${liveNodeTok}` },
+      signal: ac.signal,
+    });
+    expect(sseResp.status).toBe(200);
+    const receivedEvents: any[] = [];
+    const reader = sseResp.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = "";
+    const readPump = (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          sseBuf += decoder.decode(value, { stream: true });
+          const lines = sseBuf.split("\n");
+          sseBuf = lines.pop() ?? "";
+          for (const line of lines) {
+            if (line.startsWith("data:")) {
+              try {
+                const ev = JSON.parse(line.slice(5).trim());
+                if (ev?.type === "secret_grants_sync") receivedEvents.push(ev);
+              } catch {}
+            }
+          }
+        }
+      } catch {}
+    })();
+
+    await Bun.sleep(50);
+    const sseBatch = await api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: ["SSE_K1", "SSE_K2", "SSE_K3"],
+      targets: [{ target_type: "node", target_id: liveNodeId }],
+    });
+    expect(sseBatch.status).toBe(200);
+    expect(sseBatch.body.summary.created).toBe(3);
+    expect(sseBatch.body.notified_count).toBe(1);
+
+    const waitDeadline = Date.now() + 3000;
+    while (receivedEvents.length === 0 && Date.now() < waitDeadline) {
+      await Bun.sleep(25);
+    }
+    await Bun.sleep(100);
+    ac.abort();
+    await readPump;
+
+    expect(receivedEvents).toHaveLength(1);
+    expect(receivedEvents[0]).toMatchObject({ type: "secret_grants_sync", action: "batch_grant" });
+
+    // 节点收到 SSE 后调用 sync 一次性拉齐 3 个密钥
+    const synced = grantsMod.syncSecretGrantsForNode({ ok: true, networkId, nodeId: liveNodeId, alias: liveAlias }, []) as any;
+    expect(synced.ok).toBe(true);
+    expect(synced.upserts.map((u: any) => u.vault_key).sort()).toEqual(["SSE_K1", "SSE_K2", "SSE_K3"]);
+  });
+
+  test("200 格批量压测：/health p99 <= 300ms + 同网并发 409 batch_in_progress + 跨网并发 200", async () => {
+    const keys20 = Array.from({ length: 20 }, (_, i) => `PERF_K_${i}`);
+    for (const k of keys20) vaultMod.vaultUpsert(networkId, k, `perf_val_${k}_123456`);
+    const nodes10 = Array.from({ length: 10 }, (_, i) => makeNode(uid(`n_perf_${i}`)));
+
+    vaultMod.vaultUpsert(networkBId, "PERF_NETB_K", "perf_netb_val_123456");
+    const nodeNetB = makeNode(uid("n_perf_netb"), { networkId: networkBId });
+
+    // 启动 200 格批量授权的同时，持续探针 /health 并立刻发第 2 个同网批量（期望 409）和 1 个跨网批量（期望 200）
+    let done = false;
+    const healthLatenciesMs: number[] = [];
+    const batch1Promise = api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: keys20,
+      targets: nodes10.map(id => ({ target_type: "node", target_id: id })),
+    }).finally(() => { done = true; });
+
+    // 让 batch1 进入 chunk 循环后再发起同网 409 & 跨网 200 & /health 探针
+    const probeLoop = (async () => {
+      while (!done) {
+        const t0 = performance.now();
+        const r = await fetch(`${base}/health`);
+        const dt = performance.now() - t0;
+        expect(r.status).toBe(200);
+        healthLatenciesMs.push(dt);
+        await Bun.sleep(5);
+      }
+    })();
+
+    // 同时发两笔同网 200 格批量（必有一笔 200、另一笔确定命中 409 batch_in_progress）+ 1 笔跨网 200
+    const [batch1, batch2SameNet, batchOtherNet] = await Promise.all([
+      batch1Promise,
+      api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+        vault_keys: keys20,
+        targets: nodes10.map(id => ({ target_type: "node", target_id: id })),
+      }),
+      api(ownerBToken, "POST", `/api/secrets/grants/batch?network_id=${networkBId}`, {
+        vault_keys: ["PERF_NETB_K"],
+        targets: [{ target_type: "node", target_id: nodeNetB }],
+      }),
+    ]);
+
+    await probeLoop;
+
+    const pair = [batch1, batch2SameNet].sort((a, b) => a.status - b.status);
+    expect(pair[0].status).toBe(200);
+    expect(pair[0].body.summary).toEqual({
+      total: 200, created: 200, unchanged: 0, conflicts: 0, failed: 0, not_attempted: 0,
+    });
+    expect(pair[1].status).toBe(409);
+    expect(pair[1].body?.error).toBe("batch_in_progress");
+    expect(batchOtherNet.status).toBe(200);
+    expect(batchOtherNet.body.summary.created).toBe(1);
+
+    // 验证 /health p99 <= 300ms
+    expect(healthLatenciesMs.length).toBeGreaterThan(0);
+    const sorted = [...healthLatenciesMs].sort((a, b) => a - b);
+    const p99 = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.99) - 1)];
+    expect(p99).toBeLessThanOrEqual(300);
+  }, 30_000);
+
+  test("真库唯一索引竞态重试（PG 23505 独立第二连接 / SQLite SQLITE_CONSTRAINT_UNIQUE）与真实 503 schema 降级", async () => {
+    vaultMod.vaultUpsert(networkId, "RACE_K1", "race_val_111");
+    vaultMod.vaultUpsert(networkId, "RACE_K2", "race_val_222");
+    vaultMod.vaultUpsert(networkId, "RACE_OTHER", "race_val_other_333");
+    const nRace = makeNode(uid("n_pg_race"));
+
+    const pgUrl = process.env.COMMHUB_TEST_PG_URL;
+    const isPg = dbMod.db.dialect === "postgres" && !!pgUrl;
+    const pgConn2 = isPg ? new SQL(pgUrl!) : null;
+    let raceRetryCount = 0;
+    try {
+      const raceRes = await grantsMod.createSecretGrantsBatch(
+        { userId: ownerUserId, isNode: false, networkId },
+        {
+          vault_keys: ["RACE_K1", "RACE_K2"],
+          targets: [{ target_type: "node", target_id: nRace }],
+        },
+        {
+          onBeforeInsertForTest: ({ vaultKey, targetId, attempt }) => {
+            if (attempt !== 1) return;
+            const now = Date.now();
+            const winnerKey = vaultKey === "RACE_K1" ? "RACE_K1" : "RACE_OTHER";
+            const gid = `sgr_db_race_${vaultKey}_${now}`;
+            if (isPg && pgConn2) {
+              // 在真 PG 上通过独立第二连接同步提交一条同槽 active 行，触发真 23505
+              const helper = Bun.spawnSync([
+                "bun", "-e",
+                `import { SQL } from "bun";
+                 const s = new SQL(process.env.PG_URL!);
+                 await s\`INSERT INTO secret_grants (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
+                          VALUES (\${process.env.GID}, \${process.env.NET}, \${process.env.WKEY}, 'node', \${process.env.TID}, \${process.env.TENV}, NULL, 'active', 0, \${process.env.BY}, NULL, \${Number(process.env.NOW)}, \${Number(process.env.NOW)})\`;
+                 await s.close();`,
+              ], {
+                env: { ...process.env, PG_URL: pgUrl!, GID: gid, NET: networkId, WKEY: winnerKey, TID: targetId, TENV: vaultKey, BY: ownerUserId, NOW: String(now) },
+              });
+              expect(helper.exitCode).toBe(0);
+            } else {
+              dbMod.db.run(
+                `INSERT INTO secret_grants (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'node', ?4, ?5, NULL, 'active', 0, ?6, NULL, ?7, ?7)`,
+                [gid, networkId, winnerKey, targetId, vaultKey, ownerUserId, now],
+              );
+            }
+          },
+          onUniqueConflictRetryForTest: ({ vaultKey, targetId }) => {
+            raceRetryCount++;
+            if (!isPg) {
+              const now = Date.now();
+              const winnerKey = vaultKey === "RACE_K1" ? "RACE_K1" : "RACE_OTHER";
+              dbMod.db.run(
+                `INSERT INTO secret_grants (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'node', ?4, ?5, NULL, 'active', 0, ?6, NULL, ?7, ?7)`,
+                [`sgr_sqlite_win_${vaultKey}_${now}`, networkId, winnerKey, targetId, vaultKey, ownerUserId, now],
+              );
+            }
+          },
+        },
+      ) as any;
+
+      expect(raceRetryCount).toBe(2);
+      expect(raceRes.ok).toBe(true);
+      expect(raceRes.results.find((r: any) => r.vault_key === "RACE_K1")).toMatchObject({ ok: true, unchanged: true });
+      expect(raceRes.results.find((r: any) => r.vault_key === "RACE_K2")).toMatchObject({
+        ok: false,
+        error: "target_env_conflict",
+        conflict_vault_key: "RACE_OTHER",
+        conflict_source: "node",
+      });
+    } finally {
+      if (pgConn2) await pgConn2.close();
+    }
+
+    // 真实 503 测试（仅 SQLite 子进程：库初始化前预埋两条同槽 active 行，真实令 CREATE UNIQUE INDEX idx_secret_grants_active_unique 失败）
+    const dupDir = mkdtempSync(join(tmpdir(), "anet-dup-idx-503-"));
+    const dupDbPath = join(dupDir, "dup.db");
+    const preDb = new Database(dupDbPath);
+    try {
+      const now = Date.now();
+      preDb.exec(`
+        CREATE TABLE secret_grants (
+          grant_id             TEXT PRIMARY KEY,
+          network_id           TEXT NOT NULL,
+          vault_key            TEXT NOT NULL,
+          target_type          TEXT NOT NULL CHECK (target_type IN ('node', 'daemon')),
+          target_id            TEXT NOT NULL,
+          target_env_name      TEXT NOT NULL,
+          delivery_mode        TEXT,
+          status               TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired', 'superseded')),
+          synced_version       INTEGER NOT NULL DEFAULT 0,
+          dispatched_version   INTEGER NOT NULL DEFAULT 0,
+          synced_delivery_mode TEXT,
+          last_activation      TEXT,
+          last_error           TEXT,
+          boot_id              TEXT,
+          granted_by           TEXT NOT NULL,
+          expires_at           BIGINT,
+          created_at           BIGINT NOT NULL,
+          updated_at           BIGINT NOT NULL,
+          last_synced_at       BIGINT
+        );
+      `);
+      preDb.run(
+        `INSERT INTO secret_grants (grant_id, network_id, vault_key, target_type, target_id, target_env_name, status, granted_by, created_at, updated_at)
+         VALUES ('dup_1', 'net_dup', 'K1', 'node', 'n_dup', 'K1', 'active', 'u_dup', ?1, ?1),
+                ('dup_2', 'net_dup', 'K2', 'node', 'n_dup', 'K1', 'active', 'u_dup', ?1, ?1)`,
+        [now],
+      );
+    } finally {
+      preDb.close();
+    }
+
+    const freePort = await new Promise<number>((res, rej) => {
+      const srv = createServer();
+      srv.on("error", rej);
+      srv.listen(0, "127.0.0.1", () => {
+        const a = srv.address();
+        if (!a || typeof a === "string") { srv.close(); rej(new Error("no port")); return; }
+        const p = a.port;
+        srv.close(() => res(p));
+      });
+    });
+
+    const childEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined) childEnv[k] = v;
+    delete childEnv.NODE_ENV;
+    delete childEnv.DATABASE_URL;
+    delete childEnv.COMMHUB_TEST_PG_URL;
+    childEnv.COMMHUB_SERVER = "1";
+    childEnv.COMMHUB_DB = dupDbPath;
+    childEnv.HOST = "127.0.0.1";
+    childEnv.PORT = String(freePort);
+    childEnv.ANET_HUB_SECRET_VAULT_KEY = MASTER_KEY;
+    childEnv.COMMHUB_UPLOADS_DIR = join(dupDir, "uploads");
+
+    const proc = Bun.spawn(["bun", "src/index.ts"], {
+      cwd: join(import.meta.dir, ".."),
+      env: childEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const dupBase = `http://127.0.0.1:${freePort}`;
+    try {
+      let up = false;
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline && proc.exitCode === null) {
+        try {
+          const h = await fetch(`${dupBase}/health`);
+          if (h.ok) { up = true; break; }
+        } catch {}
+        await Bun.sleep(150);
+      }
+      expect(up).toBe(true);
+      const health = await (await fetch(`${dupBase}/health`)).json() as any;
+      expect(health.status).toBe("degraded");
+      expect(health.status_reasons).toContain("secret_grants_schema_degraded");
+
+      const reg = await (await fetch(`${dupBase}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: `dup_owner_${stamp}`, password: PW }),
+      })).json() as any;
+      expect(reg.ok).toBe(true);
+
+      const batch503 = await fetch(`${dupBase}/api/secrets/grants/batch?network_id=${reg.network_id}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${reg.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ vault_keys: ["K1"], targets: [{ target_type: "node", target_id: "n_x" }] }),
+      });
+      const body503 = await batch503.json() as any;
+      expect(batch503.status).toBe(503);
+      expect(body503.error).toBe("secret_grants_schema_degraded");
+    } finally {
+      try { proc.kill("SIGTERM"); } catch {}
+      await proc.exited.catch(() => {});
+      try { rmSync(dupDir, { recursive: true, force: true }); } catch {}
+    }
+  }, 30_000);
+});

@@ -289,6 +289,8 @@ run_pg_tests_rc anet_group_member_ev_test src/group-membership-events-http.test.
 run_pg_tests_rc anet_due_reminders_test src/requirement-due-reminders-http.test.ts
 # #5924 PR A: 保险库密钥分组(network_secrets.group_name、PATCH /api/secrets/:key/group、typed NULL 绑定、真 MCP upsert 反查)—— 在真 PostgreSQL 上。
 run_pg_tests_rc anet_secret_group_test src/secret-group-http.test.ts
+# #5924 PR B: 批量密钥授权(POST /api/secrets/grants/batch、200 格 /health p99、409 并发锁、PG 23505 重试、真实 SSE 通知、跨网隔离)—— 在真 PostgreSQL 上。
+run_pg_tests_rc anet_secret_batch_test src/secret-grants-batch-http.test.ts
 
 # #5431 PR-1: daemon_provider_snapshots (GET/POST /api/nodes/:id/provider-selection) 与
 # session_source_transports (POST /api/node-session-control/source/pull) 的 PG rowid 排序回归。

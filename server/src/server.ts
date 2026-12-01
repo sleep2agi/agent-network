@@ -53,7 +53,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
-import { createSecretGrants, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, updateSecretGroup, updateSecretMeta, vaultGrantUnsupportedReason } from "./secret-grants.js";
+import { createSecretGrants, createSecretGrantsBatch, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, updateSecretGroup, updateSecretMeta, vaultGrantUnsupportedReason } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -5386,17 +5386,19 @@ return Bun.serve({
     }
 
     // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy, metadata description, vault delete & value-free audit logs ──
-    const secretGrantDelete = url.pathname.match(/^\/api\/secrets\/grants\/([^/]+)$/);
+    const secretGrantBatch = url.pathname === "/api/secrets/grants/batch";
+    const secretGrantDelete = !secretGrantBatch ? url.pathname.match(/^\/api\/secrets\/grants\/([^/]+)$/) : null;
     const secretPolicyPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/policy$/);
     const secretMetaPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/meta$/);
     const secretGroupPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/group$/);
     const secretVaultDelete = (
       req.method === "DELETE"
+      && !secretGrantBatch
       && !secretGrantDelete
       && url.pathname !== "/api/secrets/grants"
       && url.pathname !== "/api/secrets/audit"
     ) ? url.pathname.match(/^\/api\/secrets\/([^/]+)$/) : null;
-    if (url.pathname === "/api/secrets/grants" || secretGrantDelete || secretPolicyPatch || secretMetaPatch || secretGroupPatch || secretVaultDelete || url.pathname === "/api/secrets/audit") {
+    if (url.pathname === "/api/secrets/grants" || secretGrantBatch || secretGrantDelete || secretPolicyPatch || secretMetaPatch || secretGroupPatch || secretVaultDelete || url.pathname === "/api/secrets/audit") {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
@@ -5508,6 +5510,32 @@ return Bun.serve({
         }));
       }
 
+      if (secretGrantBatch && req.method === "POST") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        const res = await createSecretGrantsBatch(human, body, {
+          onFlushNotify: (aliases) => {
+            for (const alias of aliases) {
+              pushEvent(alias, { type: "secret_grants_sync", action: "batch_grant" }, networkId);
+            }
+          },
+        });
+        if (!res.ok) {
+          const status = res.error === "secret_admin_required" || res.error === "user_token_required" ? 403
+            : res.error === "batch_in_progress" ? 409
+            : res.error === "secret_grants_schema_degraded" ? 503
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          summary: res.summary,
+          results: res.results,
+          notified_count: res.notify_aliases.length,
+          legacy_targets: res.legacy_targets,
+        }));
+      }
       if (url.pathname === "/api/secrets/grants" && req.method === "GET") {
         const res = listSecretGrants(human, {
           vault_key: url.searchParams.get("key") || undefined,
