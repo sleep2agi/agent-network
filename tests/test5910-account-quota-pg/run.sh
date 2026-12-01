@@ -133,7 +133,7 @@ if [ -n "${ARTIFACT_DIR:-}" ]; then
   one_salt=$(head -n 1 "$salts_file")
   selfcheck="$ARTIFACT_DIR/leak-selfcheck.txt"
   printf '%s' "$one_salt" > "$selfcheck"
-  if ! grep -rFq -- "$one_salt" "$ARTIFACT_DIR" "$WORK"; then
+  if ! grep -rFq -- "$one_salt" "$ARTIFACT_DIR" "$WORK"/*.log; then
     echo "FAIL leak: 自检失败（写进去的盐都扫不到，扫描范围有问题）"
     exit 1
   fi
@@ -142,7 +142,8 @@ if [ -n "${ARTIFACT_DIR:-}" ]; then
   leaks=0
   while IFS= read -r s; do
     [ -n "$s" ] || continue
-    hits=$(grep -rF -- "$s" "$ARTIFACT_DIR" "$WORK" 2>/dev/null | wc -l || true)
+    # 只扫产物目录与运行日志；$WORK/salts.txt 是盐的来源清单，不能算泄漏。
+    hits=$(grep -rF -- "$s" "$ARTIFACT_DIR" "$WORK"/*.log 2>/dev/null | wc -l || true)
     hits=$(printf '%s' "$hits" | tr -d ' ')
     leaks=$((leaks + hits))
   done < "$salts_file"
