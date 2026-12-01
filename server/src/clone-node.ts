@@ -47,6 +47,7 @@
 
 import {
   FLAG_KEYS,
+  RUNTIMES,
   validateFlagValue,
   validateFlagsForRuntime,
   validateModel,
@@ -61,10 +62,10 @@ export type CloneWorkdirPolicy = typeof CLONE_WORKDIR_POLICIES[number];
 const SECRET_VALUE_RX = /^(sk-|utok_|ntok_|atok_|ak-|gsk_|key-|Bearer\s)/i;
 
 /**
- * 节点自报的 runtime **标签** → daemon 能创建的 runtime 名。
+ * 无歧义的节点自报 runtime **标签** → daemon 能创建的唯一 runtime 名。
  *
- * 只做这一件事：把「运行时把自己的实现名写进 nodes.runtime」这种情况归一，
- * 不改变可创建 runtime 的集合（集合仍由 create-node-validate 的白名单决定）。
+ * 仅收录一对一映射，不把有歧义的标签（如 claude-sdk / grok-sdk）放进来靠猜，
+ * 也不改变可创建 runtime 集合（集合仍由 create-node-validate 的白名单决定）。
  */
 const RUNTIME_LABEL_ALIASES: Readonly<Record<string, string>> = {
   "opencode-sdk": "opencode-cli",
@@ -73,13 +74,118 @@ const RUNTIME_LABEL_ALIASES: Readonly<Record<string, string>> = {
   antigravity: "antigravity-acp",
   "antigravity-cli": "antigravity-acp",
   agy: "antigravity-acp",
+  "codex-app-server-sdk": "codex-app-server",
+  "grok-build-cli-sdk": "grok-build-cli",
 };
+
+/** 有歧义的自报标签：缺少 snapshot.runtime 与 succeeded createRow 时一律拒，不猜。 */
+const AMBIGUOUS_RUNTIME_LABELS: Readonly<Record<string, readonly string[]>> = {
+  "claude-sdk": ["claude-agent-sdk", "claude-code-cli"],
+  "grok-sdk": ["grok-build-acp", "grok-build-cli"],
+};
+
+type RuntimeFamily = "claude" | "codex" | "grok" | "opencode" | "antigravity";
+
+function runtimeFamily(raw: string | null | undefined): RuntimeFamily | null {
+  if (!raw) return null;
+  const v = raw.trim().toLowerCase();
+  if (!v) return null;
+  if (v === "claude-agent-sdk" || v === "claude-code-cli" || v === "claude-sdk" || v === "claude") return "claude";
+  if (v === "codex-sdk" || v === "codex-app-server" || v === "codex-app-server-sdk" || v === "codex") return "codex";
+  if (v === "grok-build-acp" || v === "grok-build-cli" || v === "grok-sdk" || v === "grok-build-cli-sdk" || v === "grok") return "grok";
+  if (v === "opencode-cli" || v === "opencode-sdk" || v === "opencode") return "opencode";
+  if (v === "antigravity-acp" || v === "antigravity-sdk" || v === "antigravity" || v === "antigravity-cli" || v === "agy") return "antigravity";
+  return null;
+}
+
+function isCanonicalRuntime(raw: string): boolean {
+  return (RUNTIMES as readonly string[]).includes(raw);
+}
+
+function resolveRuntimeChoice(input: {
+  nodeId: string;
+  snapRuntime: string | null;
+  succeededCreateRuntime: string | null;
+  nodeLabel: string | null;
+}): { runtime: string | null; runtimeError: { error: string; detail: Record<string, unknown> } | null } {
+  const { nodeId, snapRuntime, succeededCreateRuntime, nodeLabel } = input;
+
+  // 1. Explicit runtime in live config_snapshot takes highest precedence.
+  if (snapRuntime) {
+    const ambiguous = AMBIGUOUS_RUNTIME_LABELS[snapRuntime];
+    if (ambiguous) {
+      return {
+        runtime: null,
+        runtimeError: {
+          error: "source_runtime_ambiguous",
+          detail: {
+            source_node_id: nodeId,
+            reported_runtime: snapRuntime,
+            candidates: [...ambiguous],
+            hint: `源节点 config_snapshot 仅上报了有歧义的 runtime 标签 "${snapRuntime}"（可能是 ${ambiguous.join(" 或 ")}），Hub 拒绝猜测。请升级/重启源节点上报精确 runtime（${ambiguous.join(" / ")}），或在目标机器通过 daemon 重新创建后再 Fork。`,
+          },
+        },
+      };
+    }
+    return { runtime: RUNTIME_LABEL_ALIASES[snapRuntime] ?? snapRuntime, runtimeError: null };
+  }
+
+  // 2. Succeeded daemon create_node row records the exact runtime the daemon built,
+  //    provided the live node's reported label does not contradict it.
+  if (succeededCreateRuntime) {
+    if (nodeLabel) {
+      const createFam = runtimeFamily(succeededCreateRuntime);
+      const labelFam = runtimeFamily(nodeLabel);
+      const unambiguousLabel = isCanonicalRuntime(nodeLabel)
+        ? nodeLabel
+        : (RUNTIME_LABEL_ALIASES[nodeLabel] ?? null);
+      const familyMismatch = !createFam || !labelFam || createFam !== labelFam;
+      const concreteMismatch = unambiguousLabel !== null && unambiguousLabel !== succeededCreateRuntime;
+      if (familyMismatch || concreteMismatch) {
+        return {
+          runtime: null,
+          runtimeError: {
+            error: "source_runtime_mismatch",
+            detail: {
+              source_node_id: nodeId,
+              created_runtime: succeededCreateRuntime,
+              reported_runtime: nodeLabel,
+              hint: `源节点建节点记录为 "${succeededCreateRuntime}"，但节点当前上报标签为 "${nodeLabel}"，两者不一致，Hub 拒绝静默沿用旧记录。请核对源节点本机 config.json 的 runtime 并重启上报后再 Fork。`,
+            },
+          },
+        };
+      }
+    }
+    return { runtime: succeededCreateRuntime, runtimeError: null };
+  }
+
+  // 3. No snapshot.runtime and no succeeded create row: accept canonical runtime or
+  //    strictly unambiguous alias; refuse ambiguous labels with an actionable hint.
+  if (!nodeLabel) return { runtime: null, runtimeError: null };
+  const ambiguous = AMBIGUOUS_RUNTIME_LABELS[nodeLabel];
+  if (ambiguous) {
+    return {
+      runtime: null,
+      runtimeError: {
+        error: "source_runtime_ambiguous",
+        detail: {
+          source_node_id: nodeId,
+          reported_runtime: nodeLabel,
+          candidates: [...ambiguous],
+          hint: `源节点仅上报了有歧义的 runtime 标签 "${nodeLabel}"（可能是 ${ambiguous.join(" 或 ")}），且无 daemon 建节点记录，Hub 拒绝猜测。请升级/重启源节点以在 config_snapshot 中上报精确 runtime，或在目标机器通过 daemon 重新创建该节点（指定 ${ambiguous.join(" / ")}）后再 Fork。`,
+        },
+      },
+    };
+  }
+  return { runtime: RUNTIME_LABEL_ALIASES[nodeLabel] ?? nodeLabel, runtimeError: null };
+}
 
 export interface CloneSourceFacts {
   nodeId: string;
   alias: string;
   role: string | null;
   runtime: string | null;
+  runtimeError?: { error: string; detail: Record<string, unknown> } | null;
   model: string | null;
   flags: Record<string, unknown>;
   channels: unknown;
@@ -209,6 +315,8 @@ function readRole(snapshot: unknown): string | null {
 export function factsFromRows(input: {
   node: { node_id: string; alias: string | null; node_name?: string | null; runtime?: string | null; model?: string | null; channels?: string | null; config_snapshot?: string | null };
   createRow: { daemon_node_id: string; runtime: string; model: string | null; flags_json: string; child_name: string } | null;
+  /** True only when createRow came from a succeeded node_create_requests row (false for adopted bindings). Defaults to Boolean(createRow). */
+  hasSucceededCreateRow?: boolean;
   existingNames: readonly string[];
   inflightNames: readonly string[];
 }): CloneSourceFacts {
@@ -225,13 +333,18 @@ export function factsFromRows(input: {
   const snapFlags = snap.flags && typeof snap.flags === "object" && !Array.isArray(snap.flags)
     ? snap.flags as Record<string, unknown>
     : {};
-  const reported = (typeof snap.runtime === "string" && snap.runtime) ? snap.runtime
-    : (input.node.runtime || input.createRow?.runtime || null);
-  // nodes.runtime 是运行中节点自报的**标签**，不等于 daemon 能创建的 runtime 名。
-  // 不归一就会把这类节点一律拒成 runtime_invalid（vdev 2026-11-11、agy 2026-11-23 各实测一次）：
-  //   - OpenCode 节点报 "opencode-sdk" / "opencode"，可创建的是 "opencode-cli"
-  //   - agy 节点报 "antigravity-sdk"（ACP SDK 名），可创建的是 "antigravity-acp"（#3829）
-  const runtime = reported ? (RUNTIME_LABEL_ALIASES[reported] ?? reported) : reported;
+  const snapRuntime = typeof snap.runtime === "string" && snap.runtime.trim() ? snap.runtime.trim() : null;
+  const hasSucceeded = input.hasSucceededCreateRow ?? Boolean(input.createRow);
+  const succeededCreateRuntime = hasSucceeded && input.createRow?.runtime?.trim() ? input.createRow.runtime.trim() : null;
+  const nodeLabel = typeof input.node.runtime === "string" && input.node.runtime.trim()
+    ? input.node.runtime.trim()
+    : (!hasSucceeded && input.createRow?.runtime?.trim() ? input.createRow.runtime.trim() : null);
+  const { runtime, runtimeError } = resolveRuntimeChoice({
+    nodeId: input.node.node_id,
+    snapRuntime,
+    succeededCreateRuntime,
+    nodeLabel,
+  });
   const model = (typeof snap.model === "string" || snap.model === null) ? (snap.model as string | null)
     : (input.node.model ?? input.createRow?.model ?? null);
   const channels = Array.isArray(snap.channels) ? snap.channels
@@ -241,6 +354,7 @@ export function factsFromRows(input: {
     alias: input.node.alias || input.node.node_name || input.createRow?.child_name || "",
     role: readRole(snap),
     runtime,
+    runtimeError,
     model,
     flags: { ...createFlags, ...snapFlags },
     channels,
@@ -286,6 +400,9 @@ export function decideClone(source: CloneSourceFacts, ask: CloneAsk): CloneDecis
   }
   if (source.inflightNames.includes(name)) {
     return { ok: false, error: "node_name_conflict", detail: { name, reason: "inflight_create" } };
+  }
+  if (source.runtimeError) {
+    return { ok: false, error: source.runtimeError.error, detail: source.runtimeError.detail };
   }
   if (!source.runtime) {
     return { ok: false, error: "source_runtime_unknown", detail: { source_node_id: source.nodeId } };
