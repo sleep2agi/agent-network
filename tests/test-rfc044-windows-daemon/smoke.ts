@@ -272,7 +272,7 @@ try {
         const cp = require('node:child_process'), net = require('node:net'), path = require('node:path');
         const ps = cp.spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 3000 });
         const psResult = [ps.status === 0 && Boolean(ps.stdout?.trim()), ps.status, ps.signal,
-          ps.error ? 'SPAWN_ERROR' : /sysctl/i.test(ps.stderr ?? '') ? 'SYSCTL' :
+          ps.error ? ['EACCES', 'EPERM', 'ENOENT', 'ETIMEDOUT', 'ENOTSUP'].includes(ps.error.code) ? 'SPAWN_' + ps.error.code : 'SPAWN_OTHER' : /sysctl/i.test(ps.stderr ?? '') ? 'SYSCTL' :
             /operation not permitted|permission denied/i.test(ps.stderr ?? '') ? 'PERMISSION' : ps.stderr?.trim() ? 'OTHER' : 'NONE'];
         async function probe(socket) {
           const server = net.createServer(client => client.end());
@@ -299,7 +299,7 @@ try {
         if (!Array.isArray(value)) return "UNKNOWN";
         const [ok, status, signal, kind] = value;
         const safeSignal = ["SIGTERM", "SIGKILL", "SIGABRT", "SIGSEGV", "SIGBUS", "SIGILL"].includes(signal) ? signal : signal === null ? "none" : "UNKNOWN";
-        return `${ok === true ? "PASS" : "FAIL"}/${Number.isInteger(status) ? status : "none"}/${safeSignal}/${["SPAWN_ERROR", "SYSCTL", "PERMISSION", "OTHER", "NONE"].includes(kind) ? kind : "UNKNOWN"}`;
+        return `${ok === true ? "PASS" : "FAIL"}/${Number.isInteger(status) ? status : "none"}/${safeSignal}/${["SPAWN_EACCES", "SPAWN_EPERM", "SPAWN_ENOENT", "SPAWN_ETIMEDOUT", "SPAWN_ENOTSUP", "SPAWN_OTHER", "SYSCTL", "PERMISSION", "OTHER", "NONE"].includes(kind) ? kind : "UNKNOWN"}`;
       };
       try {
         const { stdout } = await exec(node, [...probeArgs, "ps-only"], { cwd: root, env, timeout: 5000, maxBuffer: 4096 });

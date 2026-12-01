@@ -87,7 +87,7 @@ const hubForkErrors = new Set(["runtime_invalid", "source_node_not_found", "sour
   "no_host_supervisor_daemon", "runtime_not_supported", "forbidden", "node_name_conflict", "permission_denied"]);
 const daemonForkStatuses = new Set(["failed", "rejected", "runtime_capability_check_failed"]);
 const daemonForkErrors = new Set(["get_failed", "source_identity_mismatch", "source_path_unsafe", "source_changed_since_registration",
-  "source_os_unsupported", "source_permission_denied", "source_config_missing", "source_secret_permissions_unverified",
+  "source_os_unsupported", "source_volume_probe_failed", "source_permission_denied", "source_config_missing", "source_secret_permissions_unverified",
   "cannot_clone_daemon", "runtime_not_in_local_allowlist", "node_name_conflict", "validate", "session_copy_failed", "prepare",
   "seed_rules", "copy_skills", "write_config", "codex_config", "secrets_source", "copy_secrets", "secrets_env", "bin", "workdir_registry", "fork_start"]);
 function daemonForkErrorCode(error: unknown): string {
