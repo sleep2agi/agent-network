@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   ACCOUNT_QUOTA_MAX_BYTES,
+  acceptHubAccountSalt,
   accountFingerprint,
   buildAccountQuota,
   capAccountQuotaBytes,
+  claudeRateLimitEventToWindows,
+  codexRateLimitsToWindows,
   codexWindowKind,
   maskAccountEmail,
   mergeWindowReadings,
@@ -128,7 +131,7 @@ describe("buildAccountQuota", () => {
       loginState: "logged_in",
       rawAccountId: "acct-1",
       accountEmail: "vansin@example.invalid",
-      networkSalt: "salt-A",
+      networkSalt: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
       windows: [win(), win({ kind: "week", used_percent: 80 })],
       source: "claude_rate_limit_event",
       now: NOW,
@@ -247,7 +250,7 @@ describe("严格 ISO 与掩码域名（负责人 2026-12-01 必改 1/2）", () =
   test("登出 ⇒ 指纹 null、掩码 ***、窗口清空", () => {
     const q = buildAccountQuota({
       provider: "claude", loginState: "logged_out", rawAccountId: "acct-1",
-      accountEmail: "vansin@example.invalid", networkSalt: "salt-A",
+      accountEmail: "vansin@example.invalid", networkSalt: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
       windows: [win()], source: "claude_rate_limit_event", now: NOW,
     })!;
     expect(q.account_fingerprint).toBeNull();
@@ -260,5 +263,59 @@ describe("非法日历日期（2026-02-30 会被 Date.parse 滚成 03-02）", ()
   test("滚过的日期一律拒绝", () => {
     expect(normalizeWindow(win({ observed_at: "2026-02-30T03:00:00Z" }))).toBeNull();
     expect(normalizeWindow(win({ resets_at: "2026-02-30T03:00:00Z" }))?.resets_at).toBeNull();
+  });
+});
+
+describe("#5910 盐与两种采集读数（Node 侧）", () => {
+  const SALT = "a".repeat(64);
+
+  test("Hub 盐只认 64 位小写 hex；其它一律当没有（fingerprint 为 null）", () => {
+    expect(acceptHubAccountSalt(SALT)).toBe(SALT);
+    for (const bad of [SALT.toUpperCase(), "a".repeat(63), "a".repeat(65), "", null, undefined, 42, "z".repeat(64)]) {
+      expect(acceptHubAccountSalt(bad as any)).toBeNull();
+      const q = buildAccountQuota({
+        provider: "claude", loginState: "logged_in", rawAccountId: "acct-1",
+        accountEmail: "ab@example.com", networkSalt: bad as any,
+        windows: [{ kind: "5h", used_percent: 10, observed_at: "2026-12-01T03:00:00Z" }],
+      });
+      expect(q?.account_fingerprint).toBeNull();
+    }
+  });
+
+  test("Claude rate_limit_event：five_hour 0..1 → 百分比，rejected → exhausted", () => {
+    const at = new Date("2026-12-01T03:00:00Z");
+    const [w] = claudeRateLimitEventToWindows({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "allowed", rateLimitType: "five_hour", utilization: 0.425, resetsAt: 1796108400 },
+    }, at);
+    expect(w.kind).toBe("5h");
+    expect(w.used_percent).toBe(42.5);
+    expect(w.status).toBe("ok");
+    expect(w.resets_at).toBe("2026-12-01T07:00:00Z");
+    const [rej] = claudeRateLimitEventToWindows({
+      rate_limit_info: { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
+    }, at);
+    expect(rej.kind).toBe("week");
+    expect(rej.status).toBe("exhausted");
+  });
+
+  test("Claude：未知档位 / 越界 utilization 整窗丢弃", () => {
+    expect(claudeRateLimitEventToWindows({ rate_limit_info: { rateLimitType: "seven_day_opus", utilization: 0.5 } })).toEqual([]);
+    expect(claudeRateLimitEventToWindows({ rate_limit_info: { rateLimitType: "five_hour", utilization: 1.5 } })).toEqual([]);
+    expect(claudeRateLimitEventToWindows(null)).toEqual([]);
+  });
+
+  test("Codex rate_limits：primary→5h、secondary→week，未知时长整窗丢弃", () => {
+    const at = new Date("2026-12-01T03:00:00Z");
+    const ws = codexRateLimitsToWindows({
+      primary: { used_percent: 12.34, windowDurationMins: 300, resets_in_seconds: 1800 },
+      secondary: { used_percent: 100, windowDurationMins: 10080, resets_at: "2026-12-05T00:00:00Z" },
+    }, at);
+    expect(ws.map((w) => [w.kind, w.used_percent, w.status])).toEqual([["5h", 12.3, "ok"], ["week", 100, "exhausted"]]);
+    expect(ws[0].resets_at).toBe("2026-12-01T03:30:00Z");
+    const dropped = codexRateLimitsToWindows({ primary: { used_percent: 5, windowDurationMins: 60 } }, at);
+    expect(dropped).toEqual([]);
+    const badPct = codexRateLimitsToWindows({ primary: { used_percent: 999, windowDurationMins: 300 } }, at);
+    expect(badPct).toEqual([]);
   });
 });

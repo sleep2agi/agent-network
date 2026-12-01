@@ -73,6 +73,14 @@ export function maskAccountEmail(email: string | null | undefined): string {
 }
 
 /**
+ * Hub 下发的盐只认 **64 位小写 hex**（`newQuotaSalt()` 的形状）。其它任何值一律当没有：
+ * 拿一个不合法的盐去算指纹会把「不可关联」变成可猜（例如盐为空串时 HMAC 退化成公开前缀）。
+ */
+export function acceptHubAccountSalt(raw: unknown): string | null {
+  return typeof raw === "string" && /^[0-9a-f]{64}$/.test(raw) ? raw : null;
+}
+
+/**
  * 账号指纹：`HMAC-SHA256(每网络盐, provider + ':' + rawAccountId)` 取前 16 hex。
  * 盐由 Hub 随 `report_status` 返回体下发（每网络懒生成、不轮换），因此同一账号在不同网络得到
  * 不同指纹 —— 跨网络不可关联。原始账号标识**永不外发**。
@@ -222,7 +230,7 @@ export function buildAccountQuota(input: BuildAccountQuotaInput): AccountQuota |
     provider,
     account_fingerprint: loginState === "logged_out"
       ? null
-      : accountFingerprint(provider, input.rawAccountId, input.networkSalt),
+      : accountFingerprint(provider, input.rawAccountId, acceptHubAccountSalt(input.networkSalt)),
     account_masked: loginState === "logged_out" ? "***" : maskAccountEmail(input.accountEmail),
     windows: effectiveWindows,
     source: input.source ?? "none",
@@ -255,6 +263,82 @@ function pickHigher(a: QuotaWindow, b: QuotaWindow): QuotaWindow {
   const bPct = b.used_percent ?? -1;
   if (aPct === bPct) return Date.parse(a.observed_at) >= Date.parse(b.observed_at) ? a : b;
   return aPct > bPct ? a : b;
+}
+
+/**
+ * Codex 官方结构化读数（`account/rateLimits/read` 与 rollout `token_count.rate_limits` 同形）：
+ * `{ primary: { used_percent, windowDurationMins, resets_at|resets_in_seconds }, secondary: {…} }`
+ * → primary 5h / secondary 本周；只认 0..100 的 used_percent，其它值整窗丢弃。
+ */
+export function codexRateLimitsToWindows(rateLimits: unknown, now: Date = new Date()): QuotaWindow[] {
+  if (!rateLimits || typeof rateLimits !== "object") return [];
+  const root = rateLimits as Record<string, unknown>;
+  const observedAt = new Date(Math.floor(now.getTime() / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const out: QuotaWindow[] = [];
+  const mapping: Array<[unknown, QuotaWindowKind]> = [[root.primary, "5h"], [root.secondary, "week"]];
+  for (const [slot, fallbackKind] of mapping) {
+    if (!slot || typeof slot !== "object") continue;
+    const w = slot as Record<string, unknown>;
+    // 有 windowDurationMins 就按它判档（4 号实测）；给了但判不出（未知档位）就整窗丢弃，不猜。
+    const durationGiven = typeof w.windowDurationMins === "number";
+    const byDuration = durationGiven ? codexWindowKind(w.windowDurationMins) : null;
+    if (durationGiven && byDuration === null) continue;
+    const kind = byDuration ?? fallbackKind;
+    const used = w.used_percent;
+    if (typeof used !== "number" || !Number.isFinite(used) || used < 0 || used > 100) continue;
+    const resetsAt = isCalendarStableIso(w.resets_at)
+      ? toSecondIso(w.resets_at)
+      // `resets_in_seconds` 是**相对**剩余秒数（官方 rollout 的形状），不是 epoch：按 now 推。
+      : typeof w.resets_in_seconds === "number" && Number.isFinite(w.resets_in_seconds) && w.resets_in_seconds >= 0
+        ? unixSecondsToIso(Math.floor(now.getTime() / 1000) + w.resets_in_seconds)
+        : unixSecondsToIso(w.resets_at);
+    out.push({
+      kind,
+      used_percent: Math.round(used * 10) / 10,
+      resets_at: resetsAt,
+      status: used >= 100 ? "exhausted" : "ok",
+      observed_at: observedAt,
+    });
+  }
+  return out;
+}
+
+/** Claude 的 rate_limit_type → 窗口档位：只认 5 小时与 7 天，其余（如 7 天 Opus 子限额）不映射。 */
+const CLAUDE_RATE_LIMIT_KIND: Record<string, QuotaWindowKind> = {
+  five_hour: "5h",
+  seven_day: "week",
+};
+
+/**
+ * Claude SDK 的 `rate_limit_event`：
+ * `{ rate_limit_info: { status, rateLimitType, utilization (0..1), resetsAt (ISO 或 epoch 秒) } }`。
+ * `status: rejected`（已触发限额）→ exhausted；其余 → ok；utilization 越界 → 整窗丢弃。
+ */
+export function claudeRateLimitEventToWindows(event: unknown, now: Date = new Date()): QuotaWindow[] {
+  if (!event || typeof event !== "object") return [];
+  const info = (event as Record<string, unknown>).rate_limit_info;
+  if (!info || typeof info !== "object") return [];
+  const r = info as Record<string, unknown>;
+  const kind = CLAUDE_RATE_LIMIT_KIND[String(r.rateLimitType ?? "")];
+  if (!kind) return [];
+  const observedAt = new Date(Math.floor(now.getTime() / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  let usedPercent: number | null = null;
+  if (r.utilization !== undefined && r.utilization !== null) {
+    usedPercent = utilizationToPercent(r.utilization);
+    if (usedPercent === null) return [];
+  }
+  const resetsRaw = r.resetsAt ?? r.resets_at;
+  const resetsAt = isCalendarStableIso(resetsRaw)
+    ? toSecondIso(resetsRaw)
+    : unixSecondsToIso(typeof resetsRaw === "string" && /^\d+$/.test(resetsRaw) ? Number(resetsRaw) : resetsRaw);
+  const rejected = r.status === "rejected" || r.status === "exceeded" || r.status === "exhausted";
+  return [{
+    kind,
+    used_percent: usedPercent,
+    resets_at: resetsAt,
+    status: rejected ? "exhausted" : usedPercent === null ? "unknown" : "ok",
+    observed_at: observedAt,
+  }];
 }
 
 /** 展示层：窗口 kind 的人话标签（界面不出现 5h/week/account 这些内部词）。 */
