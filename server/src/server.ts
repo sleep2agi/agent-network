@@ -5413,7 +5413,11 @@ return Bun.serve({
           || !Object.prototype.hasOwnProperty.call(body, "group_name")
           || Object.keys(body).some(k => k !== "group_name")
         ) {
-          return withCors(req, Response.json({ ok: false, error: "invalid_group_name" }, { status: 400 }));
+          return withCors(req, Response.json({
+            ok: false,
+            error: "invalid_group_name",
+            message: "分组名格式不对，请只传入 group_name 字段",
+          }, { status: 400 }));
         }
         let vaultKey: string;
         try { vaultKey = decodeURIComponent(secretGroupPatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }

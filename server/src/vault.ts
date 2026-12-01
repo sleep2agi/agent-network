@@ -182,7 +182,8 @@ export function vaultUpsert(networkId: string, key: string, plaintext: string): 
   } catch (e) {
     if (e instanceof VaultError) throw e;
     if (!isMissingGroupNameColumnError(e) && !(descColMissing && isMissingDescriptionColumnError(e))) throw e;
-    // Older test fixtures without group_name column fall through safely.
+    // Legacy unit-test fixtures that predate the description/group_name columns fall through safely;
+    // unreachable in production where db.ts runs ALTER TABLE migrations + checkVaultSchemaColumns at boot.
   }
   const enc = encryptSecret(plaintext);
   const fingerprint = secretValueFingerprint(plaintext);
@@ -223,20 +224,31 @@ export function isValidSecretDeliveryMode(v: unknown): v is SecretDeliveryMode {
   return v === "disk_0600" || v === "memory_only";
 }
 
-// #5924 PR A: Reject (never silently strip) C0/C1 control chars (incl. \t/\n/\r), soft hyphen,
-// zero-width/word-joiner/BOM chars, and Unicode bidi control/override/isolate chars in group names.
-const FORBIDDEN_GROUP_NAME_CHARS_RE = /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/;
+// #5924 PR A: Reject (never silently strip) Unicode control (Cc), format/invisible/ZWJ/bidi/tag (Cf),
+// lone surrogate (Cs), line/paragraph separator (Zl/Zp), and Hangul filler chars in group names.
+const FORBIDDEN_GROUP_NAME_CHARS_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0]/u;
+
+const GROUP_NAME_INVALID_TYPE_MSG = "分组名格式不对，请填写文字或留空";
+const GROUP_NAME_FORBIDDEN_CHAR_MSG = "分组名不能包含换行、不可见字符或复合表情（如家庭表情），请换用普通文字或单个图标";
+const GROUP_NAME_TOO_LONG_MSG = "分组名最多 40 个字，请缩短后再试";
 
 export function normalizeSecretGroupName(
   raw: unknown,
-): { ok: true; value: string | null } | { ok: false; error: "invalid_group_name" | "group_name_too_long" } {
+): { ok: true; value: string | null } | { ok: false; error: "invalid_group_name" | "group_name_too_long"; message: string } {
   if (raw === null) return { ok: true, value: null };
-  if (typeof raw !== "string") return { ok: false, error: "invalid_group_name" };
-  if (FORBIDDEN_GROUP_NAME_CHARS_RE.test(raw)) return { ok: false, error: "invalid_group_name" };
+  if (typeof raw !== "string") return { ok: false, error: "invalid_group_name", message: GROUP_NAME_INVALID_TYPE_MSG };
+  // Check lone surrogates and forbidden classes BEFORE .normalize("NFC") so ill-formed UTF-16
+  // never reaches normalization or PostgreSQL UTF-8 text binding.
+  if (!raw.isWellFormed() || FORBIDDEN_GROUP_NAME_CHARS_RE.test(raw)) {
+    return { ok: false, error: "invalid_group_name", message: GROUP_NAME_FORBIDDEN_CHAR_MSG };
+  }
   const normalized = raw.normalize("NFC").trim();
   if (!normalized) return { ok: true, value: null };
+  if (FORBIDDEN_GROUP_NAME_CHARS_RE.test(normalized)) {
+    return { ok: false, error: "invalid_group_name", message: GROUP_NAME_FORBIDDEN_CHAR_MSG };
+  }
   if ([...normalized].length > MAX_SECRET_GROUP_NAME_LEN) {
-    return { ok: false, error: "group_name_too_long" };
+    return { ok: false, error: "group_name_too_long", message: GROUP_NAME_TOO_LONG_MSG };
   }
   return { ok: true, value: normalized };
 }

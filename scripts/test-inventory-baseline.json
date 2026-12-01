@@ -8905,6 +8905,7 @@
   "server/src/secret-group-http.test.ts::#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）::独立端点 PATCH /group 与 PATCH /meta 互不覆盖；严格 body 校验；大小写敏感；清空支持 null 与空白": 1,
   "server/src/secret-group-http.test.ts::#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）::真 HTTP + 真 MCP 防泄漏、反向检查、主密钥缺失 503、删后重建不复活分组与 schema 探针": 1,
   "server/src/secret-group-http.test.ts::#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）::读写权限边界：写仅 Owner（401/403/404/400）；读仅 Owner/Admin 且需 include_grants=1，绝不泄露给 Member/Viewer/默认模式/节点": 1,
+  "server/src/secret-group-http.test.ts::#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）::跨网络隔离：两个网络同名密钥，PATCH A 不改 B 的 group_name 及整行，GET 各看各的，跨网操作 403": 1,
   "server/src/secret-orphan-guard.test.ts::P1 ③ / ④b Hub orphan-child fail-closed guard::boot_id change with hasLiveOrphanChild=true keeps revoked_pending_restart; once orphan dies it converges to revoked_cleaned": 1,
   "server/src/secret-orphan-guard.test.ts::P1 ③ / ④b Hub orphan-child fail-closed guard::real Hub + real agent-node OpenCode V2: memory_only + disk_0600 0-hit across 4 moments (with positive control) AND live legacy attach TUI blocks revoked_cleaned until exited": 1,
   "server/src/secret-orphan-guard.test.ts::P1 ③ / ④b Hub orphan-child fail-closed guard::real Hub syncSecretGrantsForNode + unadopt + real agent-node OpenCode V2 survives TWO consecutive restarts and still fails closed on never-granted typo": 1,
@@ -8956,6 +8957,7 @@
   "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::normalizeSecretGroupName：NFC、去首尾空白、40 Unicode 码点上限、大小写敏感，且严格拒绝控制/零宽/双向字符（绝不静默删掉）": 1,
   "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::原子事务与 schema 探针：审计失败整笔回滚；旧表缺 group_name 列时 checkVaultSchemaColumns 报不健康": 1,
   "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::权限隔离：仅 Owner 可改分组，Admin / Member / Node 拒绝；缺失或非法 key 返回对应错误": 1,
+  "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::跨网络隔离：两个网络同名密钥，修改 A 的分组绝不改动 B 的 group_name 或整行任意列，反向防泄漏检查也不跨网误杀": 1,
   "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::防误贴护栏：启发式拦截、跨密钥明文比对、主密钥缺失 fail-closed 与 vaultUpsert 反向检查（含 narrow catch）": 1,
   "server/src/send-dedup-request-id.test.ts::MCP send_task dedup key selection::#212 guard: same text WITHOUT a request id is still deduped": 1,
   "server/src/send-dedup-request-id.test.ts::MCP send_task dedup key selection::different text with the same request id -> 1 row, idempotency_conflict": 1,
@@ -18635,6 +18637,7 @@
   "server/src/secret-group-http.test.ts::#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）::独立端点 PATCH /group 与 PATCH /meta 互不覆盖；严格 body 校验；大小写敏感；清空支持 null 与空白",
   "server/src/secret-group-http.test.ts::#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）::真 HTTP + 真 MCP 防泄漏、反向检查、主密钥缺失 503、删后重建不复活分组与 schema 探针",
   "server/src/secret-group-http.test.ts::#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）::读写权限边界：写仅 Owner（401/403/404/400）；读仅 Owner/Admin 且需 include_grants=1，绝不泄露给 Member/Viewer/默认模式/节点",
+  "server/src/secret-group-http.test.ts::#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）::跨网络隔离：两个网络同名密钥，PATCH A 不改 B 的 group_name 及整行，GET 各看各的，跨网操作 403",
   "server/src/secret-orphan-guard.test.ts::P1 ③ / ④b Hub orphan-child fail-closed guard::boot_id change with hasLiveOrphanChild=true keeps revoked_pending_restart; once orphan dies it converges to revoked_cleaned",
   "server/src/secret-orphan-guard.test.ts::P1 ③ / ④b Hub orphan-child fail-closed guard::real Hub + real agent-node OpenCode V2: memory_only + disk_0600 0-hit across 4 moments (with positive control) AND live legacy attach TUI blocks revoked_cleaned until exited",
   "server/src/secret-orphan-guard.test.ts::P1 ③ / ④b Hub orphan-child fail-closed guard::real Hub syncSecretGrantsForNode + unadopt + real agent-node OpenCode V2 survives TWO consecutive restarts and still fails closed on never-granted typo",
@@ -18686,6 +18689,7 @@
   "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::normalizeSecretGroupName：NFC、去首尾空白、40 Unicode 码点上限、大小写敏感，且严格拒绝控制/零宽/双向字符（绝不静默删掉）",
   "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::原子事务与 schema 探针：审计失败整笔回滚；旧表缺 group_name 列时 checkVaultSchemaColumns 报不健康",
   "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::权限隔离：仅 Owner 可改分组，Admin / Member / Node 拒绝；缺失或非法 key 返回对应错误",
+  "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::跨网络隔离：两个网络同名密钥，修改 A 的分组绝不改动 B 的 group_name 或整行任意列，反向防泄漏检查也不跨网误杀",
   "server/src/secret-vault-group.test.ts::#5924 PR A — 保险库密钥分组（group_name）::防误贴护栏：启发式拦截、跨密钥明文比对、主密钥缺失 fail-closed 与 vaultUpsert 反向检查（含 narrow catch）",
   "server/src/send-dedup-request-id.test.ts::MCP send_task dedup key selection::#212 guard: same text WITHOUT a request id is still deduped",
   "server/src/send-dedup-request-id.test.ts::MCP send_task dedup key selection::different text with the same request id -> 1 row, idempotency_conflict",
@@ -19460,7 +19464,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "d8b1050d36453311e4687bcf6701ab139df29734",
+  "commit": "bf1deda9ee9a6b90e536895ffb28e8f3b3c2da16",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

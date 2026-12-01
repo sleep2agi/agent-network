@@ -17,31 +17,38 @@ import {
 } from "./vault";
 
 const net = "net_vault_group_test";
+const netB = "net_vault_group_test_b";
 const owner = "u_vgrp_owner";
+const ownerB = "u_vgrp_owner_b";
 const admin = "u_vgrp_admin";
 const member = "u_vgrp_member";
 
 function cleanup() {
   db.run("DROP TRIGGER IF EXISTS trg_fail_secret_group_audit");
-  db.run("DELETE FROM secret_audit_logs WHERE network_id = ?1", [net]);
-  db.run("DELETE FROM network_members WHERE network_id = ?1", [net]);
-  db.run("DELETE FROM networks WHERE network_id = ?1", [net]);
-  db.run("DELETE FROM users WHERE user_id IN (?1, ?2, ?3)", [owner, admin, member]);
+  db.run("DELETE FROM secret_audit_logs WHERE network_id IN (?1, ?2)", [net, netB]);
+  db.run("DELETE FROM network_members WHERE network_id IN (?1, ?2)", [net, netB]);
+  db.run("DELETE FROM networks WHERE network_id IN (?1, ?2)", [net, netB]);
+  db.run("DELETE FROM users WHERE user_id IN (?1, ?2, ?3, ?4)", [owner, ownerB, admin, member]);
   process.env.ANET_HUB_SECRET_VAULT_KEY = "77".repeat(32);
   _resetVaultKeyForTest();
-  for (const k of vaultListKeys(net)) vaultDelete(net, k);
-  db.run("DELETE FROM network_secret_tombstones WHERE network_id = ?1", [net]);
+  for (const n of [net, netB]) {
+    for (const k of vaultListKeys(n)) vaultDelete(n, k);
+    db.run("DELETE FROM network_secret_tombstones WHERE network_id = ?1", [n]);
+  }
 }
 
-const human = (userId: string) => ({ userId, isNode: false, networkId: net });
+const human = (userId: string, networkId = net) => ({ userId, isNode: false, networkId });
 
 beforeEach(() => {
   cleanup();
   db.run("INSERT INTO users(user_id,username,password_hash,role) VALUES(?1,?1,'x','user')", [owner]);
+  db.run("INSERT INTO users(user_id,username,password_hash,role) VALUES(?1,?1,'x','user')", [ownerB]);
   db.run("INSERT INTO users(user_id,username,password_hash,role) VALUES(?1,?1,'x','user')", [admin]);
   db.run("INSERT INTO users(user_id,username,password_hash,role) VALUES(?1,?1,'x','user')", [member]);
   db.run("INSERT INTO networks(network_id,network_name,owner_id) VALUES(?1,?1,?2)", [net, owner]);
+  db.run("INSERT INTO networks(network_id,network_name,owner_id) VALUES(?1,?1,?2)", [netB, ownerB]);
   db.run("INSERT INTO network_members(user_id,network_id,role) VALUES(?1,?2,'owner')", [owner, net]);
+  db.run("INSERT INTO network_members(user_id,network_id,role) VALUES(?1,?2,'owner')", [ownerB, netB]);
   db.run("INSERT INTO network_members(user_id,network_id,role) VALUES(?1,?2,'admin')", [admin, net]);
   db.run("INSERT INTO network_members(user_id,network_id,role) VALUES(?1,?2,'member')", [member, net]);
 });
@@ -57,32 +64,52 @@ describe("#5924 PR A — 保险库密钥分组（group_name）", () => {
 
     // 非字符串一律拒绝（包括 undefined，防止缺字段时被误清空）
     for (const bad of [undefined, 123, true, {}, []]) {
-      expect(normalizeSecretGroupName(bad)).toEqual({ ok: false, error: "invalid_group_name" });
+      const r = normalizeSecretGroupName(bad) as any;
+      expect(r.ok).toBe(false);
+      expect(r.error).toBe("invalid_group_name");
+      expect(typeof r.message).toBe("string");
+      expect(r.message.length).toBeGreaterThan(0);
     }
 
-    // NFC 规范化 + 去首尾普通空格 + 大小写敏感
+    // NFC 规范化 + 去首尾普通空格 + 大小写敏感 + 全角半角不拦（由 App 相近组名提示兜住）
     expect(normalizeSecretGroupName("  Cafe\u0301 组  ")).toEqual({ ok: true, value: "Caf\u00e9 组" });
     expect(normalizeSecretGroupName("GitHub")).toEqual({ ok: true, value: "GitHub" });
     expect(normalizeSecretGroupName("github")).toEqual({ ok: true, value: "github" });
+    expect(normalizeSecretGroupName("ＧｉｔＨｕｂ")).toEqual({ ok: true, value: "ＧｉｔＨｕｂ" });
 
     // 40 个 Unicode code point（含 astral emoji：UTF-16 长度为 80，但码点数为 40）
     const exactly40Emoji = "🔑".repeat(40);
     expect(exactly40Emoji.length).toBe(80);
     expect(normalizeSecretGroupName(exactly40Emoji)).toEqual({ ok: true, value: exactly40Emoji });
-    expect(normalizeSecretGroupName("🔑".repeat(41))).toEqual({ ok: false, error: "group_name_too_long" });
+    const overEmoji = normalizeSecretGroupName("🔑".repeat(41)) as any;
+    expect(overEmoji.ok).toBe(false);
+    expect(overEmoji.error).toBe("group_name_too_long");
+    expect(typeof overEmoji.message).toBe("string");
 
     const exactly40Cjk = "分".repeat(40);
     expect(normalizeSecretGroupName(exactly40Cjk)).toEqual({ ok: true, value: exactly40Cjk });
-    expect(normalizeSecretGroupName("分".repeat(41))).toEqual({ ok: false, error: "group_name_too_long" });
+    const overCjk = normalizeSecretGroupName("分".repeat(41)) as any;
+    expect(overCjk.ok).toBe(false);
+    expect(overCjk.error).toBe("group_name_too_long");
 
-    // 控制字符 / 零宽字符 / 软连字符 / 双向文字符：必须直接拒绝（绝不静默剥离）
-    for (const badChar of [
-      "\u0000", "\u0007", "\t", "\n", "\r", "\u001B", "\u007F", "\u0085",
-      "\u00AD", "\u061C", "\u200B", "\u200C", "\u200D", "\u200E", "\u200F",
-      "\u202A", "\u202E", "\u2060", "\u2066", "\u2069", "\uFEFF",
-    ]) {
-      expect(normalizeSecretGroupName(`AI${badChar}模型`)).toEqual({ ok: false, error: "invalid_group_name" });
-      expect(normalizeSecretGroupName(`${badChar}AI模型`)).toEqual({ ok: false, error: "invalid_group_name" });
+    // 按 Unicode 类别拒绝（绝不静默剥离），每类至少一个用例，且返回人话提示：
+    const forbiddenByClass: Array<{ cls: string; samples: string[] }> = [
+      { cls: "Cc", samples: ["AI\u0000组", "AI\u0007组", "\tAI", "AI\n组", "AI\r组", "AI\u001B组", "AI\u007F组", "AI\u0085组"] },
+      { cls: "Cf", samples: ["AI\u00AD组", "AI\u061C组", "AI\u180E组", "AI\u200B组", "AI\u200C组", "AI\u200D组", "研发👨‍👩‍👧‍👦组", "AI\u200E组", "AI\u202E组", "AI\u2060组", "AI\u2061组", "AI\u2062组", "AI\u2063组", "AI\u2064组", "AI\u2066组", "AI\u2069组", "\uFEFFAI", `AI${"\u{E0041}"}组`] },
+      { cls: "Cs", samples: ["AI\uD800组", "AI\uDC00组", "\uD800", "\uDC00"] },
+      { cls: "Zl", samples: ["AI\u2028组", "\u2028AI"] },
+      { cls: "Zp", samples: ["AI\u2029组", "\u2029AI"] },
+      { cls: "HangulFillers", samples: ["AI\u115F组", "AI\u1160组", "AI\u3164组", "AI\uFFA0组"] },
+    ];
+    for (const { samples } of forbiddenByClass) {
+      for (const sample of samples) {
+        const res = normalizeSecretGroupName(sample) as any;
+        expect(res.ok).toBe(false);
+        expect(res.error).toBe("invalid_group_name");
+        expect(typeof res.message).toBe("string");
+        expect(res.message).toContain("分组名");
+        expect(res.message).not.toMatch(/surrogate|\\p\{|ZWJ/i);
+      }
     }
   });
 
@@ -309,5 +336,44 @@ describe("#5924 PR A — 保险库密钥分组（group_name）", () => {
     } finally {
       legacySqlite.close();
     }
+  });
+
+  test("跨网络隔离：两个网络同名密钥，修改 A 的分组绝不改动 B 的 group_name 或整行任意列，反向防泄漏检查也不跨网误杀", () => {
+    vaultUpsert(net, "SHARED_CROSS_KEY", "cross_secret_net_a_111");
+    vaultUpsert(netB, "SHARED_CROSS_KEY", "cross_secret_net_b_222");
+    expect((updateSecretMeta(human(ownerB, netB), "SHARED_CROSS_KEY", { description: "网络B说明" }) as any).ok).toBe(true);
+    expect((updateSecretGroup(human(ownerB, netB), "SHARED_CROSS_KEY", { group_name: "网络B原组" }) as any).ok).toBe(true);
+
+    const readFullRow = (networkId: string, key: string) => {
+      const row = db.get<any>(
+        `SELECT network_id, key, ciphertext, iv, tag, version, fingerprint, delivery_mode,
+                description, description_updated_at, group_name, created_at, updated_at
+           FROM network_secrets WHERE network_id = ?1 AND key = ?2`,
+        networkId, key,
+      );
+      expect(row).toBeTruthy();
+      return {
+        ...row,
+        ciphertext: Buffer.from(row.ciphertext).toString("hex"),
+        iv: Buffer.from(row.iv).toString("hex"),
+        tag: Buffer.from(row.tag).toString("hex"),
+      };
+    };
+
+    const beforeRowB = readFullRow(netB, "SHARED_CROSS_KEY");
+
+    // 修改并清空网络 A 同名密钥的分组
+    expect((updateSecretGroup(human(owner, net), "SHARED_CROSS_KEY", { group_name: "网络A新组" }) as any).ok).toBe(true);
+    expect(vaultGetMeta(net, "SHARED_CROSS_KEY")?.group_name).toBe("网络A新组");
+    expect(readFullRow(netB, "SHARED_CROSS_KEY")).toEqual(beforeRowB);
+
+    expect((updateSecretGroup(human(owner, net), "SHARED_CROSS_KEY", { group_name: null }) as any).ok).toBe(true);
+    expect(vaultGetMeta(net, "SHARED_CROSS_KEY")?.group_name).toBeNull();
+    expect(readFullRow(netB, "SHARED_CROSS_KEY")).toEqual(beforeRowB);
+
+    // 网络 A 的分组名绝不干扰网络 B 的 vaultUpsert 反向防泄漏检查
+    expect((updateSecretGroup(human(owner, net), "SHARED_CROSS_KEY", { group_name: "shared_label_only_in_a" }) as any).ok).toBe(true);
+    expect(vaultUpsert(netB, "OTHER_NET_B_KEY", "shared_label_only_in_a").version).toBe(1);
+    expect(readFullRow(netB, "SHARED_CROSS_KEY")).toEqual(beforeRowB);
   });
 });

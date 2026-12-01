@@ -1193,7 +1193,7 @@ export function updateSecretGroup(
   const networkId = h.networkId!;
   if (!validScopedSecretKey(vaultKey)) return denied("invalid_secret_key");
   const parsed = normalizeSecretGroupName(input?.group_name);
-  if (!parsed.ok) return denied(parsed.error);
+  if (!parsed.ok) return denied(parsed.error, { message: parsed.message });
   const groupName = parsed.value;
   if (groupName && looksLikeSecretPlaintext(groupName)) {
     return denied("group_name_looks_like_secret");

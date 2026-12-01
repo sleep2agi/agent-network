@@ -16,6 +16,8 @@ let hub: any;
 let base = "";
 let networkId = "";
 let ownerToken = "";
+let networkBId = "";
+let ownerBToken = "";
 let adminToken = "";
 let memberToken = "";
 let viewerToken = "";
@@ -88,6 +90,11 @@ beforeAll(async () => {
   ownerToken = owner.token!;
   networkId = owner.network_id!;
   nodeToken = authMod.createNetworkTokenForNode(owner.user!.user_id, networkId, `sgh-node-${stamp}`, `n_sgh_${stamp}`).token!;
+
+  const ownerB = authMod.register(`sgh_owner_b_${stamp}`, PW, undefined, "SGH Owner B");
+  expect(ownerB.ok).toBe(true);
+  ownerBToken = ownerB.token!;
+  networkBId = ownerB.network_id!;
 
   const serverMod: any = await import("./server.js");
   hub = serverMod.bootServer({ port: 0, hostname: "127.0.0.1" });
@@ -177,17 +184,35 @@ describe("#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）",
     expect(badJson.status).toBe(400);
     expect(badJson.body?.error).toBe("invalid JSON");
 
-    // 控制字符 / 双向字符 / 零宽字符必须 400 拒绝（绝不静默删掉），超 40 码点必须 400 group_name_too_long
-    for (const badVal of ["AI\u202E模型", "AI\u200B模型", "AI\u0007模型", "AI\n模型", "\tAI"]) {
+    // 按 Unicode 类别拒绝（Cc/Cf/Cs/Zl/Zp/Hangul filler，含家庭 emoji 与 JSON 转义孤立代理项），绝不静默删掉也绝不 500
+    for (const badVal of [
+      "AI\u0007模型", "AI\n模型", "\tAI",                    // Cc
+      "AI\u202E模型", "AI\u200B模型", "AI\u180E模型",         // Cf
+      "AI\u2061模型", "AI\u2064模型", `AI${"\u{E0041}"}模型`,  // Cf
+      "研发👨‍👩‍👧‍👦组",                                          // Cf (ZWJ 复合表情)
+      "AI\u2028模型",                                          // Zl
+      "AI\u2029模型",                                          // Zp
+      "AI\u115F模型", "AI\u1160模型", "AI\u3164模型", "AI\uFFA0模型", // Hangul fillers
+    ]) {
       const r = await api(ownerToken, "PATCH", `/api/secrets/HTTP_GRP_A/group?network_id=${networkId}`, { group_name: badVal });
       expect(r.status).toBe(400);
       expect(r.body?.error).toBe("invalid_group_name");
+      expect(typeof r.body?.message).toBe("string");
+      expect(r.body.message).toContain("分组名");
+    }
+    // 孤立代理项（经原始 JSON 转义送达，PG 若未拦截直接写库会因无效 UTF-8 报 500；必须稳定 400）
+    for (const rawLone of ['{"group_name":"AI\\ud800模型"}', '{"group_name":"AI\\udc00模型"}']) {
+      const r = await rawApi(ownerToken, "PATCH", `/api/secrets/HTTP_GRP_A/group?network_id=${networkId}`, rawLone);
+      expect(r.status).toBe(400);
+      expect(r.body?.error).toBe("invalid_group_name");
+      expect(typeof r.body?.message).toBe("string");
     }
     const tooLong = await api(ownerToken, "PATCH", `/api/secrets/HTTP_GRP_A/group?network_id=${networkId}`, {
       group_name: "🔑".repeat(41),
     });
     expect(tooLong.status).toBe(400);
     expect(tooLong.body?.error).toBe("group_name_too_long");
+    expect(typeof tooLong.body?.message).toBe("string");
 
     // 上述非法请求均未污染原分组
     const stillUnchanged = await api(ownerToken, "GET", `/api/secrets?network_id=${networkId}&include_grants=1`);
@@ -322,5 +347,70 @@ describe("#5924 PR A 真 HTTP + 真 MCP 回归（SQLite & PostgreSQL 通用）",
     // 6) 当前后端（SQLite 或真实 PostgreSQL）schema 探针健康
     expect(dbMod.vaultSchemaHealth.ok).toBe(true);
     expect(dbMod.checkVaultSchemaColumns(dbMod.db)).toEqual({ ok: true });
+  });
+
+  test("跨网络隔离：两个网络同名密钥，PATCH A 不改 B 的 group_name 及整行，GET 各看各的，跨网操作 403", async () => {
+    vaultMod.vaultUpsert(networkId, "HTTP_CROSS_SHARED", "http_cross_a_secret_001");
+    vaultMod.vaultUpsert(networkBId, "HTTP_CROSS_SHARED", "http_cross_b_secret_002");
+
+    expect((await api(ownerBToken, "PATCH", `/api/secrets/HTTP_CROSS_SHARED/meta?network_id=${networkBId}`, {
+      description: "网络B专属说明",
+    })).status).toBe(200);
+    expect((await api(ownerBToken, "PATCH", `/api/secrets/HTTP_CROSS_SHARED/group?network_id=${networkBId}`, {
+      group_name: "网络B原组",
+    })).status).toBe(200);
+
+    const readFullRow = (netId: string, key: string) => {
+      const row = dbMod.db.get<any>(
+        `SELECT network_id, key, ciphertext, iv, tag, version, fingerprint, delivery_mode,
+                description, description_updated_at, group_name, created_at, updated_at
+           FROM network_secrets WHERE network_id = ?1 AND key = ?2`,
+        netId, key,
+      );
+      expect(row).toBeTruthy();
+      return {
+        ...row,
+        ciphertext: Buffer.from(row.ciphertext).toString("hex"),
+        iv: Buffer.from(row.iv).toString("hex"),
+        tag: Buffer.from(row.tag).toString("hex"),
+      };
+    };
+
+    const beforeRowB = readFullRow(networkBId, "HTTP_CROSS_SHARED");
+
+    // 改网络 A 的同名密钥分组，再清空
+    const patchA = await api(ownerToken, "PATCH", `/api/secrets/HTTP_CROSS_SHARED/group?network_id=${networkId}`, {
+      group_name: "网络A新组",
+    });
+    expect(patchA.status).toBe(200);
+    expect(readFullRow(networkBId, "HTTP_CROSS_SHARED")).toEqual(beforeRowB);
+
+    // GET 各看各的
+    const listA = await api(ownerToken, "GET", `/api/secrets?network_id=${networkId}&include_grants=1`);
+    const listB = await api(ownerBToken, "GET", `/api/secrets?network_id=${networkBId}&include_grants=1`);
+    expect(listA.status).toBe(200);
+    expect(listB.status).toBe(200);
+    expect((listA.body.keys as any[]).find(k => k.key === "HTTP_CROSS_SHARED")?.group_name).toBe("网络A新组");
+    expect((listB.body.keys as any[]).find(k => k.key === "HTTP_CROSS_SHARED")?.group_name).toBe("网络B原组");
+
+    // 清空网络 A 后，网络 B 整行仍丝毫未变
+    const clearA = await api(ownerToken, "PATCH", `/api/secrets/HTTP_CROSS_SHARED/group?network_id=${networkId}`, {
+      group_name: null,
+    });
+    expect(clearA.status).toBe(200);
+    expect(readFullRow(networkBId, "HTTP_CROSS_SHARED")).toEqual(beforeRowB);
+
+    // 跨网络写/读越权均被拒（ownerB 为普通用户非 Hub 超管，对网络 A 读/写均 403；owner 对网络 B 写也 403）
+    const crossPatchAtoB = await api(ownerToken, "PATCH", `/api/secrets/HTTP_CROSS_SHARED/group?network_id=${networkBId}`, {
+      group_name: "越权篡改",
+    });
+    expect(crossPatchAtoB.status).toBe(403);
+    const crossPatchBtoA = await api(ownerBToken, "PATCH", `/api/secrets/HTTP_CROSS_SHARED/group?network_id=${networkId}`, {
+      group_name: "越权篡改",
+    });
+    expect(crossPatchBtoA.status).toBe(403);
+    const crossGetBtoA = await api(ownerBToken, "GET", `/api/secrets?network_id=${networkId}&include_grants=1`);
+    expect(crossGetBtoA.status).toBe(403);
+    expect(readFullRow(networkBId, "HTTP_CROSS_SHARED")).toEqual(beforeRowB);
   });
 });
