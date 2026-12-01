@@ -167,7 +167,8 @@ async function saltScenario(db: string, migratePort: number) {
   const perNetwork: Array<{ distinct: number; len: number; connections: number }> = [];
   for (let round = 0; round < 5; round++) {
     const net = `net_salt_${round}_${stamp}_${Math.random().toString(36).slice(2, 6)}`;
-    sql(db, `INSERT INTO networks(network_id,network_name,owner_id) VALUES('${net}','salt-net','u_salt')`);
+    // networks 上有 (owner_id, network_name) 唯一约束：5 个网络必须用不同的名字。
+    sql(db, `INSERT INTO networks(network_id,network_name,owner_id) VALUES('${net}','salt-net-${round}-${stamp}','u_salt')`);
     const barrier = join(WORK, `barrier-${round}-${Date.now()}`);
     mkdirSync(barrier, { recursive: true });
 
@@ -243,7 +244,10 @@ async function main() {
   // ── c) 再启动一次不报错，且日志里没有建表/加列错误 ------------------
   const again = await startHub(NEW_DIR, "anet_quota_b_test", NEW_PORT, "restart");
   const restartLog = again.logs();
-  const badRestart = restartLog.split("\n").filter((l) => /error:|duplicate column|already exists|tuple concurrently updated|PG:\s/.test(l));
+  // 只看**建表/加列**这一类：PG 上还有与本 PR 无关的既有 SQLite 方言告警（julianday/datetime 等），
+  // 它们不能算这次迁移的错误，但 duplicate column / already exists / 并发建表必须为 0。
+  const badRestart = restartLog.split("\n").filter((l) =>
+    /duplicate column|already exists|tuple concurrently updated|CREATE TABLE|ALTER TABLE|relation .* does not exist/i.test(l));
   check("c) 已加列的库再启动一次 ok", true);
   check("c) 重启日志没有建表/加列错误", badRestart.length === 0, badRestart.slice(0, 3).join(" | "));
   await again.stop();

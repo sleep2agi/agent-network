@@ -66,7 +66,15 @@ jobs:
             -v "$PWD/artifacts:/artifacts" \
             anet-test5910-account-quota-pg 2>&1 | tee artifacts/test5910.log
 
-      - name: Upload the suite log
+      # 容器以 root 写 /artifacts（postgres 初始化需要 root），upload-artifact 以 runner 用户读，
+      # 不 chown 会 EACCES（第一次 CI 就是这样红的）。
+      - name: Make artifacts readable
+        if: always()
+        run: |
+          mkdir -p artifacts
+          sudo chown -R "$(id -u):$(id -g)" artifacts || true
+
+      - name: Upload the suite log artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
