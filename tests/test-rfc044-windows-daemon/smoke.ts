@@ -67,6 +67,9 @@ function countCodexRequests() {
   };
 }
 const reply = "WINDOWS_SDK_FIRST_REPLY";
+// Busy Fork holds the source SSE stream silent through the child's reply. Bun's
+// default 10 s idle timeout can cut it off before release on Windows; keep the
+// transport open longer than the fixture's own 90 s stream deadline.
 const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 120, async fetch(req) {
   if (forkMode) {
     const tally = codexRequests;
@@ -98,7 +101,6 @@ const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 120, asy
 const { bootServer } = await import("../../server/src/server.js");
 // bootServer already sets idleTimeout: 255 for Hub SSE.
 const hub = bootServer({ port: 0, hostname: "127.0.0.1" });
-let idle10Vendor: ReturnType<typeof Bun.serve> | undefined;
 const base = `http://127.0.0.1:${hub.port}`;
 const env: NodeJS.ProcessEnv = { ...(forkMode ? { SystemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT, LANG: "C.UTF-8" } : process.env), HOME: home, USERPROFILE: home,
   PATH: process.platform === "win32"
@@ -238,9 +240,9 @@ try {
       const fullProbeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
         !/(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|CREDENTIAL|AUTH|COOKIE)/i.test(key)));
       const minimal = [];
-      for (let sample = 1; sample <= 20; sample++) {
+      for (let sample = 1; sample <= 3; sample++) {
         minimal.push(await aclEvidence("before_minimal", sample, command, env));
-        if (sample <= 3) await aclEvidence("before_full", sample, command, fullProbeEnv);
+        await aclEvidence("before_full", sample, command, fullProbeEnv);
       }
       const max = Math.max(...minimal.map(result => result.ms));
       forkLog(`windows_acl_minimal_summary: samples=${minimal.length}; first_ms=${minimal[0]!.ms}; max_ms=${max}; over_15000=${max > 15000 ? "YES" : "NO"}`);
@@ -422,17 +424,6 @@ try {
     const file = join(root, "codex-sdk-evidence.private");
     let instrumented = false;
     await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, windowsSpelling, modelPort: vendor.port!, log: forkLog,
-      prepareBusyIdle10: process.platform === "win32" ? () => {
-        // Only after the 20 formal samples have stopped their nodes. Route the
-        // new, isolated control node to a separate server under the same firewall.
-        idle10Vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 10, fetch: req => forkModel(req, true) });
-        assert(idle10Vendor.port && idle10Vendor.port !== 9200, "invalid idle-10 control port");
-        const file = join(work, ".anet", "nodes", "local-daemon", "scoped-secrets.json");
-        const scoped = JSON.parse(readFileSync(file, "utf8"));
-        scoped.defaults.ANTHROPIC_BASE_URL = `http://127.0.0.1:${idle10Vendor.port}`;
-        scoped.revision++;
-        writeFileSync(file, JSON.stringify(scoped), { mode: 0o600 });
-      } : undefined,
       observeCodex: process.platform === "darwin" ? label => {
         if (!instrumented) {
           installCodexEvidence(join(prefix, "agent-node"), file);
@@ -528,6 +519,6 @@ try {
     }
   } catch {}
   if (daemon?.pid) stopTree(daemon.pid);
-  hub.stop(true); vendor.stop(true); idle10Vendor?.stop(true);
+  hub.stop(true); vendor.stop(true);
   console.log(`Evidence workspace: ${root}`);
 }

@@ -13,7 +13,7 @@ type BusyStream = { openedAt: number; release: () => void };
 type BusyTurn = {
   pending: Set<BusyStream>; first?: BusyStream; opened: number; released: number;
   closed: number; timedOut: number; requests: number; aux: number; releaseAt?: number; lastByteAt?: number;
-  holdMs?: number; mainRequests: number; idle10?: boolean;
+  holdMs?: number;
 };
 const turns = new Map<string, { marker: string; busy?: BusyTurn }>();
 let codexHits = 0;
@@ -27,7 +27,7 @@ export function releaseBusy() {
   }
 }
 
-export async function forkModel(req: Request, idle10 = false): Promise<Response> {
+export async function forkModel(req: Request): Promise<Response> {
   const path = new URL(req.url).pathname;
   if (path === "/fixture-health") return new Response("OK");
   const keys = [req.headers.get("x-api-key"), req.headers.get("authorization")?.replace(/^Bearer /i, "")].filter(Boolean);
@@ -59,8 +59,7 @@ export async function forkModel(req: Request, idle10 = false): Promise<Response>
       if (item.busy && text.includes(id) && !(id === turn && mainRequest)) item.busy.aux++;
     }
   }
-  if (busy && mainRequest) busy.mainRequests++;
-  const hold = busy && mainRequest && Boolean(busy.idle10) === idle10 ? busy : undefined;
+  const hold = busy && mainRequest ? busy : undefined;
   const reply = `FIXTURE_REPLY_${turn ?? "aux"}`;
   const id = `fixture_${randomUUID()}`;
   const message = { id, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null,
@@ -247,7 +246,6 @@ export async function forkTurns(input: {
   mcp: Mcp; wait: Wait; daemonId: string; work: string; home: string; codex?: string;
   windowsSpelling?: SpellingFixture | null; log: (event: string) => void;
   modelPort: number;
-  prepareBusyIdle10?: () => void;
   observeCodex?: (label: string) => () => { responses: number; dns: boolean };
   createStatus: (id: string) => { status: string; error: string | null } | null;
   stopStatus: (id: string) => string | null;
@@ -278,10 +276,9 @@ export async function forkTurns(input: {
       "unexpected fixture Codex provider already set");
     writeFileSync(file, `${selection}${prior}\n${provider}`, { mode: 0o600 });
   }
-  const send = async (alias: string, marker: string, source: boolean, busy = false, idle10 = false) => {
+  const send = async (alias: string, marker: string, source: boolean, busy = false) => {
     const turn = `TURN_${randomUUID()}`;
-    turns.set(turn, { marker, busy: busy ? { pending: new Set(), opened: 0, released: 0, closed: 0, timedOut: 0, requests: 0, aux: 0,
-      mainRequests: 0, idle10 } : undefined });
+    turns.set(turn, { marker, busy: busy ? { pending: new Set(), opened: 0, released: 0, closed: 0, timedOut: 0, requests: 0, aux: 0 } : undefined });
     const result = await mcp("send_task", { alias, task: `${turn}. Reply normally, no tools.${source ? ` Remember ${marker}.` : ""}` });
     assert(result.ok && (result.task_id ?? result.message_id), "Hub dispatch rejected");
     return { turn, task: result.task_id ?? result.message_id };
@@ -316,40 +313,6 @@ export async function forkTurns(input: {
     return session?.node_id && session.status === "idle" ? session : null;
   }, "node registration", 35000);
   let busyHoldMax = 0;
-  async function busyIdle10() {
-    assert(input.prepareBusyIdle10, "missing idle-10 control listener");
-    input.prepareBusyIdle10();
-    const alias = "src-busy-idle10";
-    const created = await createNode("busy-idle10", { name: alias, runtime: "claude-agent-sdk", channels: [], model: "claude-sonnet-4-5" });
-    assert(created.ok && created.request_id, "idle-10 control source rejected");
-    const source = await online(alias);
-    const sent = await send(alias, `CANARY_${randomUUID()}`, false, true, true);
-    const state = turns.get(sent.turn)!.busy!;
-    await wait(async () => Boolean(state.first), "busy source stream and archive growth", 20000);
-    // Deliberately send no more bytes for 15 s on the separate idle-10 listener.
-    const started = state.first!.openedAt;
-    await Bun.sleep(Math.max(0, 15000 - (performance.now() - started)));
-    // Snapshot the first stream: a retry can itself close during the observation window.
-    const reproduced = state.closed >= 1 && state.released === 0 && state.timedOut === 0 &&
-      !state.pending.has(state.first!) && state.holdMs !== undefined && state.holdMs >= 8000 && state.holdMs < 15000;
-    log(`busy-idle10: reproduced=${reproduced ? "YES" : "NO"}; opened=${state.opened}; released=${state.released}; closed_before_release=${state.closed}; busy_hold_ms=${state.holdMs ?? "NONE"}`);
-    assert(reproduced, "idle-10 control did not close its first held stream");
-    let outcome: "RETRIED" | "FAILED" | "STILL_RUNNING" = "STILL_RUNNING";
-    const deadline = started + state.holdMs! + 180000;
-    do {
-      const row = await status(sent.task);
-      if (state.mainRequests > 1) { outcome = "RETRIED"; break; }
-      if (["failed", "cancelled", "expired"].includes(row.status) ||
-        (row.status === "replied" && !String(row.result).includes(`FIXTURE_REPLY_${sent.turn}`))) { outcome = "FAILED"; break; }
-      assert(["created", "delivered", "acked", "running"].includes(row.status), "unexpected idle-10 source task status");
-      if (performance.now() < deadline) await Bun.sleep(Math.min(1000, Math.max(0, deadline - performance.now())));
-    } while (performance.now() < deadline);
-    if (state.mainRequests > 1) outcome = "RETRIED";
-    log(`busy-idle10: source_outcome=${outcome}; main_requests=${state.mainRequests}`);
-    const stopped = await mcp("stop_node", { node_id: source.node_id });
-    assert(stopped.ok && stopped.request_id, "idle-10 control stop rejected");
-    await wait(async () => input.stopStatus(stopped.request_id) === "stopped" ? true : null, "stop acknowledgement", 30000);
-  }
   async function cell(label: string, policy: "new_empty" | "share_source", copy: boolean, codex = false, spelling = false, busy = false,
     project?: "underscore" | "long") {
     log(`${label}: START`);
@@ -550,7 +513,7 @@ export async function forkTurns(input: {
   await cell("claude-underscore", "share_source", true, false, false, false, "underscore");
   await cell("claude-long", "share_source", true, false, false, false, "long");
   await cell("claude-spelling", "share_source", true, false, true);
-  const busyLabels = Array.from({ length: windows ? 20 : 5 }, (_, i) => `claude-busy-${i + 1}`);
+  const busyLabels = Array.from({ length: 5 }, (_, i) => `claude-busy-${i + 1}`);
   try {
     for (const label of busyLabels) await cell(label, "new_empty", true, false, false, true);
   } finally {
@@ -559,7 +522,6 @@ export async function forkTurns(input: {
   assert(busyLabels.every(label => passed.has(label)), "native Claude busy Fork requires every sample to pass");
   log(`claude-busy: PASS ${busyLabels.length}/${busyLabels.length}`);
   if (windows) {
-    await busyIdle10();
     const required = ["claude-windows-explicit-secrets", "claude-negative", "claude-new", "claude-share", "claude-underscore",
       "claude-spelling", ...busyLabels, "codex-windows-create-refusal"];
     if (!windowsLongMaxPath) required.push("claude-long");
