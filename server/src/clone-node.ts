@@ -102,6 +102,52 @@ function isCanonicalRuntime(raw: string): boolean {
   return (RUNTIMES as readonly string[]).includes(raw);
 }
 
+const AMBIGUOUS_NO_CREATE_HINT =
+  "这个节点不是通过本机管理进程建的，暂时不能 Fork。请在同一台机器用 App 新建一个节点，再把需要的内容交接过去。";
+const AMBIGUOUS_MISMATCH_HINT =
+  "节点类型和建立时的记录不一致，请在 App 里确认它的类型后重新建一个";
+
+function resolveAmbiguousLabel(input: {
+  nodeId: string;
+  label: string;
+  candidates: readonly string[];
+  succeededCreateRuntime: string | null;
+}): { runtime: string | null; runtimeError: { error: string; detail: Record<string, unknown> } | null } {
+  const { nodeId, label, candidates, succeededCreateRuntime } = input;
+  if (!succeededCreateRuntime) {
+    return {
+      runtime: null,
+      runtimeError: {
+        error: "source_runtime_ambiguous",
+        detail: {
+          source_node_id: nodeId,
+          reported_runtime: label,
+          candidates: [...candidates],
+          hint: AMBIGUOUS_NO_CREATE_HINT,
+        },
+      },
+    };
+  }
+  const createFam = runtimeFamily(succeededCreateRuntime);
+  const labelFam = runtimeFamily(label);
+  if (!createFam || !labelFam || createFam !== labelFam) {
+    return {
+      runtime: null,
+      runtimeError: {
+        error: "source_runtime_mismatch",
+        detail: {
+          source_node_id: nodeId,
+          created_runtime: succeededCreateRuntime,
+          reported_runtime: label,
+          candidates: [...candidates],
+          hint: AMBIGUOUS_MISMATCH_HINT,
+        },
+      },
+    };
+  }
+  return { runtime: succeededCreateRuntime, runtimeError: null };
+}
+
 function resolveRuntimeChoice(input: {
   nodeId: string;
   snapRuntime: string | null;
@@ -114,70 +160,35 @@ function resolveRuntimeChoice(input: {
   if (snapRuntime) {
     const ambiguous = AMBIGUOUS_RUNTIME_LABELS[snapRuntime];
     if (ambiguous) {
-      return {
-        runtime: null,
-        runtimeError: {
-          error: "source_runtime_ambiguous",
-          detail: {
-            source_node_id: nodeId,
-            reported_runtime: snapRuntime,
-            candidates: [...ambiguous],
-            hint: `源节点 config_snapshot 仅上报了有歧义的 runtime 标签 "${snapRuntime}"（可能是 ${ambiguous.join(" 或 ")}），Hub 拒绝猜测。请升级/重启源节点上报精确 runtime（${ambiguous.join(" / ")}），或在目标机器通过 daemon 重新创建后再 Fork。`,
-          },
-        },
-      };
+      return resolveAmbiguousLabel({ nodeId, label: snapRuntime, candidates: ambiguous, succeededCreateRuntime });
     }
     return { runtime: RUNTIME_LABEL_ALIASES[snapRuntime] ?? snapRuntime, runtimeError: null };
   }
 
-  // 2. Succeeded daemon create_node row records the exact runtime the daemon built,
-  //    provided the live node's reported label does not contradict it.
-  if (succeededCreateRuntime) {
-    if (nodeLabel) {
-      const createFam = runtimeFamily(succeededCreateRuntime);
-      const labelFam = runtimeFamily(nodeLabel);
-      const unambiguousLabel = isCanonicalRuntime(nodeLabel)
-        ? nodeLabel
-        : (RUNTIME_LABEL_ALIASES[nodeLabel] ?? null);
-      const familyMismatch = !createFam || !labelFam || createFam !== labelFam;
-      const concreteMismatch = unambiguousLabel !== null && unambiguousLabel !== succeededCreateRuntime;
-      if (familyMismatch || concreteMismatch) {
-        return {
-          runtime: null,
-          runtimeError: {
-            error: "source_runtime_mismatch",
-            detail: {
-              source_node_id: nodeId,
-              created_runtime: succeededCreateRuntime,
-              reported_runtime: nodeLabel,
-              hint: `源节点建节点记录为 "${succeededCreateRuntime}"，但节点当前上报标签为 "${nodeLabel}"，两者不一致，Hub 拒绝静默沿用旧记录。请核对源节点本机 config.json 的 runtime 并重启上报后再 Fork。`,
-            },
-          },
-        };
-      }
+  // 2. Unambiguous live label (canonical runtime or 1-to-1 alias) is trusted directly,
+  //    matching main's behavior so a node whose local config switched runtimes is never newly refused.
+  if (nodeLabel) {
+    if (isCanonicalRuntime(nodeLabel)) {
+      return { runtime: nodeLabel, runtimeError: null };
     }
-    return { runtime: succeededCreateRuntime, runtimeError: null };
+    if (nodeLabel in RUNTIME_LABEL_ALIASES) {
+      return { runtime: RUNTIME_LABEL_ALIASES[nodeLabel], runtimeError: null };
+    }
+
+    // 3. Only ambiguous labels (claude-sdk / grok-sdk) consult succeeded createRow:
+    //    same family → use createRow.runtime; different family or no createRow → refuse with human hint.
+    const ambiguous = AMBIGUOUS_RUNTIME_LABELS[nodeLabel];
+    if (ambiguous) {
+      return resolveAmbiguousLabel({ nodeId, label: nodeLabel, candidates: ambiguous, succeededCreateRuntime });
+    }
+
+    // Unsupported/unknown labels (tmwork-opencode-plugin, claude-code, dsh, ...) fall through
+    // to validateRuntime() → runtime_invalid, matching main.
+    return { runtime: nodeLabel, runtimeError: null };
   }
 
-  // 3. No snapshot.runtime and no succeeded create row: accept canonical runtime or
-  //    strictly unambiguous alias; refuse ambiguous labels with an actionable hint.
-  if (!nodeLabel) return { runtime: null, runtimeError: null };
-  const ambiguous = AMBIGUOUS_RUNTIME_LABELS[nodeLabel];
-  if (ambiguous) {
-    return {
-      runtime: null,
-      runtimeError: {
-        error: "source_runtime_ambiguous",
-        detail: {
-          source_node_id: nodeId,
-          reported_runtime: nodeLabel,
-          candidates: [...ambiguous],
-          hint: `源节点仅上报了有歧义的 runtime 标签 "${nodeLabel}"（可能是 ${ambiguous.join(" 或 ")}），且无 daemon 建节点记录，Hub 拒绝猜测。请升级/重启源节点以在 config_snapshot 中上报精确 runtime，或在目标机器通过 daemon 重新创建该节点（指定 ${ambiguous.join(" / ")}）后再 Fork。`,
-        },
-      },
-    };
-  }
-  return { runtime: RUNTIME_LABEL_ALIASES[nodeLabel] ?? nodeLabel, runtimeError: null };
+  // 4. No live label reported yet: fall back to succeeded createRow if present.
+  return { runtime: succeededCreateRuntime, runtimeError: null };
 }
 
 export interface CloneSourceFacts {

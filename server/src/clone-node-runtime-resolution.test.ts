@@ -1,12 +1,17 @@
 // #5891 — clone_node runtime resolution:
 //   1. snapshot.runtime (explicit live config_snapshot)
-//   2. succeeded node_create_requests.runtime (when consistent with reported label)
-//   3. unambiguous label alias only (never guess ambiguous labels like claude-sdk / grok-sdk)
-// Cross-family mismatches (e.g. createRow=claude vs node.runtime=codex) are refused.
+//   2. unambiguous live label (canonical runtime or 1-to-1 alias) — never newly refuses cases main accepts
+//   3. ambiguous live label (claude-sdk / grok-sdk) → consult succeeded createRow:
+//      same family → use createRow.runtime; different family or no createRow → refuse with human hint
 import { describe, expect, test } from "bun:test";
 import { decideClone, factsFromRows, ValidationError } from "./clone-node.js";
+import { RUNTIMES } from "./create-node-validate.js";
 
 const DAEMON = "node_daemon_rt_matrix";
+const EXPECTED_AMBIGUOUS_HINT =
+  "这个节点不是通过本机管理进程建的，暂时不能 Fork。请在同一台机器用 App 新建一个节点，再把需要的内容交接过去。";
+const EXPECTED_MISMATCH_HINT =
+  "节点类型和建立时的记录不一致，请在 App 里确认它的类型后重新建一个";
 
 function createRowFor(runtime: string) {
   return {
@@ -85,7 +90,7 @@ describe("clone_node runtime resolution matrix (label × createRow × snapshot)"
       if (r.ok) expect(r.runtime).toBe(c.snapRuntime);
     });
 
-    test(`${c.label}: without snapshot + with succeeded createRow → uses createRow.runtime (${c.createRuntime})`, () => {
+    test(`${c.label}: without snapshot + with succeeded createRow → resolves to ${c.createRuntime}`, () => {
       const r = decideFor({ nodeRuntime: c.label, createRuntime: c.createRuntime, hasSucceededCreateRow: true, snapRuntime: null });
       expect(r.ok).toBe(true);
       if (r.ok) expect(r.runtime).toBe(c.createRuntime);
@@ -97,14 +102,8 @@ describe("clone_node runtime resolution matrix (label × createRow × snapshot)"
         expect(r.ok).toBe(true);
         if (r.ok) expect(r.runtime).toBe(c.unambiguousTarget);
       });
-
-      test(`${c.label}: adopted node (no succeeded createRow) without snapshot → normalizes unambiguous alias to ${c.unambiguousTarget}`, () => {
-        const r = decideFor({ nodeRuntime: c.label, hasSucceededCreateRow: false, snapRuntime: null });
-        expect(r.ok).toBe(true);
-        if (r.ok) expect(r.runtime).toBe(c.unambiguousTarget);
-      });
     } else {
-      test(`${c.label}: without snapshot + without createRow → refused as ambiguous with actionable hint (never guessed)`, () => {
+      test(`${c.label}: without snapshot + without createRow → refused as ambiguous with human hint`, () => {
         const r = decideFor({ nodeRuntime: c.label, createRuntime: null, snapRuntime: null });
         expect(r.ok).toBe(false);
         if (!r.ok) {
@@ -112,30 +111,21 @@ describe("clone_node runtime resolution matrix (label × createRow × snapshot)"
           expect(r.detail?.reported_runtime).toBe(c.label);
           expect(Array.isArray(r.detail?.candidates)).toBe(true);
           expect((r.detail?.candidates as string[]).length).toBeGreaterThanOrEqual(2);
-          expect(typeof r.detail?.hint).toBe("string");
-          expect((r.detail?.hint as string).length).toBeGreaterThan(10);
-        }
-      });
-
-      test(`${c.label}: adopted node (no succeeded createRow) without snapshot → refused as ambiguous (never guessed)`, () => {
-        const r = decideFor({ nodeRuntime: c.label, hasSucceededCreateRow: false, snapRuntime: null });
-        expect(r.ok).toBe(false);
-        if (!r.ok) {
-          expect(r.error).toBe("source_runtime_ambiguous");
-          expect(r.detail?.reported_runtime).toBe(c.label);
-          expect(typeof r.detail?.hint).toBe("string");
+          expect(r.detail?.hint).toBe(EXPECTED_AMBIGUOUS_HINT);
+          expect(String(r.detail?.hint)).not.toContain("config_snapshot");
+          expect(String(r.detail?.hint)).not.toContain("Hub 拒绝猜测");
         }
       });
     }
   }
 
-  test("grok-sdk with succeeded createRow=grok-build-cli resolves to grok-build-cli (proving createRow disambiguates acp vs cli)", () => {
+  test("grok-sdk with succeeded createRow=grok-build-cli resolves to grok-build-cli (createRow disambiguates acp vs cli)", () => {
     const r = decideFor({ nodeRuntime: "grok-sdk", createRuntime: "grok-build-cli", hasSucceededCreateRow: true, snapRuntime: null });
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.runtime).toBe("grok-build-cli");
   });
 
-  test("claude-sdk with succeeded createRow=claude-code-cli resolves to claude-code-cli (proving createRow disambiguates sdk vs cli)", () => {
+  test("claude-sdk with succeeded createRow=claude-code-cli resolves to claude-code-cli (createRow disambiguates sdk vs cli)", () => {
     const r = decideFor({ nodeRuntime: "claude-sdk", createRuntime: "claude-code-cli", hasSucceededCreateRow: true, snapRuntime: null });
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.runtime).toBe("claude-code-cli");
@@ -147,46 +137,139 @@ describe("clone_node runtime resolution matrix (label × createRow × snapshot)"
     if (r.ok) expect(r.runtime).toBe("claude-agent-sdk");
   });
 
-  test("ambiguous label inside snapshot.runtime without createRow is still refused as ambiguous", () => {
+  test("ambiguous label inside snapshot.runtime without createRow is refused as ambiguous", () => {
     const r = decideFor({ nodeRuntime: "grok-sdk", createRuntime: null, snapRuntime: "grok-sdk" });
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error).toBe("source_runtime_ambiguous");
+    if (!r.ok) {
+      expect(r.error).toBe("source_runtime_ambiguous");
+      expect(r.detail?.hint).toBe(EXPECTED_AMBIGUOUS_HINT);
+    }
   });
 });
 
-describe("clone_node runtime resolution — cross-family mismatch refusal", () => {
-  const mismatches: Array<[string, string]> = [
-    ["claude-agent-sdk", "codex-sdk"],
-    ["claude-agent-sdk", "codex-app-server-sdk"],
+describe("clone_node runtime resolution — unambiguous live label beats stale createRow (no new refusals vs main)", () => {
+  test("createRow=codex-sdk + label=opencode-sdk succeeds as opencode-cli (matches main baseline)", () => {
+    // On main, factsFromRows read node.runtime ("opencode-sdk") before createRow.runtime ("codex-sdk")
+    // and normalized it to "opencode-cli". This branch must preserve that exact outcome.
+    const r = decideFor({ nodeRuntime: "opencode-sdk", createRuntime: "codex-sdk", hasSucceededCreateRow: true, snapRuntime: null });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.runtime).toBe("opencode-cli");
+  });
+
+  test("createRow=codex-sdk + label=codex-app-server-sdk succeeds as codex-app-server", () => {
+    const r = decideFor({ nodeRuntime: "codex-app-server-sdk", createRuntime: "codex-sdk", hasSucceededCreateRow: true, snapRuntime: null });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.runtime).toBe("codex-app-server");
+  });
+
+  test("createRow=grok-build-acp + label=grok-build-cli-sdk succeeds as grok-build-cli", () => {
+    const r = decideFor({ nodeRuntime: "grok-build-cli-sdk", createRuntime: "grok-build-acp", hasSucceededCreateRow: true, snapRuntime: null });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.runtime).toBe("grok-build-cli");
+  });
+
+  test("createRow=claude-agent-sdk + canonical label=codex-sdk succeeds as codex-sdk (matches main baseline)", () => {
+    const r = decideFor({ nodeRuntime: "codex-sdk", createRuntime: "claude-agent-sdk", hasSucceededCreateRow: true, snapRuntime: null });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.runtime).toBe("codex-sdk");
+  });
+
+  test("null reported label with succeeded createRow uses createRow.runtime", () => {
+    const r = decideFor({ nodeRuntime: null, createRuntime: "claude-agent-sdk", hasSucceededCreateRow: true, snapRuntime: null });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.runtime).toBe("claude-agent-sdk");
+  });
+});
+
+describe("clone_node runtime resolution — ambiguous label + cross-family createRow still refused", () => {
+  const crossFamilyAmbiguous: Array<[string, string]> = [
+    ["codex-sdk", "claude-sdk"],
     ["codex-app-server", "claude-sdk"],
-    ["grok-build-acp", "opencode-sdk"],
-    ["opencode-cli", "antigravity-sdk"],
-    ["claude-agent-sdk", "grok-build-cli-sdk"],
-    ["claude-agent-sdk", "tmwork-opencode-plugin"],
-    ["claude-agent-sdk", "claude-code"],
-    ["claude-agent-sdk", "dsh"],
-    ["grok-build-acp", "grok-build-cli-sdk"],
-    ["codex-sdk", "codex-app-server-sdk"],
+    ["opencode-cli", "claude-sdk"],
+    ["claude-agent-sdk", "grok-sdk"],
+    ["codex-sdk", "grok-sdk"],
+    ["opencode-cli", "grok-sdk"],
   ];
 
-  for (const [created, reported] of mismatches) {
-    test(`refuses mismatch createRow=${created} vs reported=${reported} (never silently falls back to old createRow)`, () => {
+  for (const [created, reported] of crossFamilyAmbiguous) {
+    test(`refuses ambiguous reported=${reported} vs cross-family createRow=${created}`, () => {
       const r = decideFor({ nodeRuntime: reported, createRuntime: created, hasSucceededCreateRow: true, snapRuntime: null });
       expect(r.ok).toBe(false);
       if (!r.ok) {
         expect(r.error).toBe("source_runtime_mismatch");
         expect(r.detail?.created_runtime).toBe(created);
         expect(r.detail?.reported_runtime).toBe(reported);
-        expect(typeof r.detail?.hint).toBe("string");
+        expect(Array.isArray(r.detail?.candidates)).toBe(true);
+        expect(r.detail?.hint).toBe(EXPECTED_MISMATCH_HINT);
+        expect(String(r.detail?.hint)).not.toContain("config_snapshot");
+        expect(String(r.detail?.hint)).not.toContain("Hub 拒绝猜测");
       }
     });
   }
+});
 
-  test("null reported label with succeeded createRow uses createRow.runtime (no false mismatch before first heartbeat)", () => {
-    const r = decideFor({ nodeRuntime: null, createRuntime: "claude-agent-sdk", hasSucceededCreateRow: true, snapRuntime: null });
-    expect(r.ok).toBe(true);
-    if (r.ok) expect(r.runtime).toBe("claude-agent-sdk");
-  });
+describe("clone_node runtime resolution — adopted (hasSucceededCreateRow=false) × every label parity vs main", () => {
+  // Cell-by-cell baseline comparison against main (dedd1e4e):
+  // Every cell where main succeeded MUST succeed with the identical runtime here.
+  const adoptedMatrix: Array<{
+    label: string | null;
+    mainOutcome: { ok: true; runtime: string } | { ok: false; kind: "runtime_invalid" | "source_runtime_unknown" };
+    expectedOutcome:
+      | { ok: true; runtime: string }
+      | { ok: false; kind: "source_runtime_ambiguous" | "runtime_invalid" | "source_runtime_unknown" };
+  }> = [
+    ...RUNTIMES.map((rt) => ({
+      label: rt,
+      mainOutcome: { ok: true as const, runtime: rt },
+      expectedOutcome: { ok: true as const, runtime: rt },
+    })),
+    { label: "opencode-sdk", mainOutcome: { ok: true, runtime: "opencode-cli" }, expectedOutcome: { ok: true, runtime: "opencode-cli" } },
+    { label: "opencode", mainOutcome: { ok: true, runtime: "opencode-cli" }, expectedOutcome: { ok: true, runtime: "opencode-cli" } },
+    { label: "antigravity-sdk", mainOutcome: { ok: true, runtime: "antigravity-acp" }, expectedOutcome: { ok: true, runtime: "antigravity-acp" } },
+    { label: "antigravity", mainOutcome: { ok: true, runtime: "antigravity-acp" }, expectedOutcome: { ok: true, runtime: "antigravity-acp" } },
+    { label: "antigravity-cli", mainOutcome: { ok: true, runtime: "antigravity-acp" }, expectedOutcome: { ok: true, runtime: "antigravity-acp" } },
+    { label: "agy", mainOutcome: { ok: true, runtime: "antigravity-acp" }, expectedOutcome: { ok: true, runtime: "antigravity-acp" } },
+    { label: "codex-app-server-sdk", mainOutcome: { ok: false, kind: "runtime_invalid" }, expectedOutcome: { ok: true, runtime: "codex-app-server" } },
+    { label: "grok-build-cli-sdk", mainOutcome: { ok: false, kind: "runtime_invalid" }, expectedOutcome: { ok: true, runtime: "grok-build-cli" } },
+    { label: "claude-sdk", mainOutcome: { ok: false, kind: "runtime_invalid" }, expectedOutcome: { ok: false, kind: "source_runtime_ambiguous" } },
+    { label: "grok-sdk", mainOutcome: { ok: false, kind: "runtime_invalid" }, expectedOutcome: { ok: false, kind: "source_runtime_ambiguous" } },
+    { label: "tmwork-opencode-plugin", mainOutcome: { ok: false, kind: "runtime_invalid" }, expectedOutcome: { ok: false, kind: "runtime_invalid" } },
+    { label: "claude-code", mainOutcome: { ok: false, kind: "runtime_invalid" }, expectedOutcome: { ok: false, kind: "runtime_invalid" } },
+    { label: "dsh", mainOutcome: { ok: false, kind: "runtime_invalid" }, expectedOutcome: { ok: false, kind: "runtime_invalid" } },
+    { label: null, mainOutcome: { ok: false, kind: "source_runtime_unknown" }, expectedOutcome: { ok: false, kind: "source_runtime_unknown" } },
+  ];
+
+  for (const row of adoptedMatrix) {
+    test(`adopted label=${String(row.label)}: preserves main success (${row.mainOutcome.ok ? row.mainOutcome.runtime : row.mainOutcome.kind}) → ${row.expectedOutcome.ok ? row.expectedOutcome.runtime : row.expectedOutcome.kind}`, () => {
+      if (row.mainOutcome.ok) {
+        expect(row.expectedOutcome.ok).toBe(true);
+        if (row.expectedOutcome.ok) expect(row.expectedOutcome.runtime).toBe(row.mainOutcome.runtime);
+      }
+      if (!row.expectedOutcome.ok && row.expectedOutcome.kind === "runtime_invalid") {
+        expect(() => decideFor({ nodeRuntime: row.label, hasSucceededCreateRow: false, snapRuntime: null })).toThrow(ValidationError);
+        try {
+          decideFor({ nodeRuntime: row.label, hasSucceededCreateRow: false, snapRuntime: null });
+        } catch (e: any) {
+          expect(e).toBeInstanceOf(ValidationError);
+          expect(e.code).toBe("runtime_invalid");
+        }
+        return;
+      }
+      const r = decideFor({ nodeRuntime: row.label, hasSucceededCreateRow: false, snapRuntime: null });
+      if (row.expectedOutcome.ok) {
+        expect(r.ok).toBe(true);
+        if (r.ok) expect(r.runtime).toBe(row.expectedOutcome.runtime);
+      } else {
+        expect(r.ok).toBe(false);
+        if (!r.ok) {
+          expect(r.error).toBe(row.expectedOutcome.kind);
+          if (row.expectedOutcome.kind === "source_runtime_ambiguous") {
+            expect(r.detail?.hint).toBe(EXPECTED_AMBIGUOUS_HINT);
+          }
+        }
+      }
+    });
+  }
 });
 
 describe("clone_node runtime resolution — unsupported labels still refused as before", () => {
@@ -195,6 +278,16 @@ describe("clone_node runtime resolution — unsupported labels still refused as 
       expect(() => decideFor({ nodeRuntime: bad, createRuntime: null, snapRuntime: null })).toThrow(ValidationError);
       try {
         decideFor({ nodeRuntime: bad, createRuntime: null, snapRuntime: null });
+      } catch (e: any) {
+        expect(e).toBeInstanceOf(ValidationError);
+        expect(e.code).toBe("runtime_invalid");
+      }
+    });
+
+    test(`unsupported label "${bad}" even with stale createRow still throws ValidationError(runtime_invalid) (never silently uses old createRow)`, () => {
+      expect(() => decideFor({ nodeRuntime: bad, createRuntime: "claude-agent-sdk", hasSucceededCreateRow: true, snapRuntime: null })).toThrow(ValidationError);
+      try {
+        decideFor({ nodeRuntime: bad, createRuntime: "claude-agent-sdk", hasSucceededCreateRow: true, snapRuntime: null });
       } catch (e: any) {
         expect(e).toBeInstanceOf(ValidationError);
         expect(e.code).toBe("runtime_invalid");

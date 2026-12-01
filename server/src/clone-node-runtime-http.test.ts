@@ -168,5 +168,5 @@ test("real Hub: adopted node with only nodes.runtime='claude-sdk' and no snapsho
   expect(cloned.ok).toBe(false);
   expect(cloned.error).toBe("source_runtime_ambiguous");
   expect(cloned.reported_runtime).toBe("claude-sdk");
-  expect(typeof cloned.hint).toBe("string");
+  expect(cloned.hint).toBe("这个节点不是通过本机管理进程建的，暂时不能 Fork。请在同一台机器用 App 新建一个节点，再把需要的内容交接过去。");
 });
