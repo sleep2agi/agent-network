@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
+
+const exec = promisify(execFile);
 
 export const forkKey = `sk-ci-${randomUUID()}`;
 const seen = new Map<string, { marker: boolean; at: number }[]>();
@@ -123,8 +126,7 @@ type SpellingFixture = { cwd: string; registered: string; dev: bigint; ino: bigi
 function spellingTrace(log: (event: string) => void) {
   const start = (stage: string) => log(`claude-spelling: stage=${stage}`);
   const fail = (stage: string, error: unknown) => {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    const safe = code === "ERR_ASSERTION" ? "ASSERT" : code && ["ETIMEDOUT", "ENOENT", "EACCES", "EPERM"].includes(code) ? code : "OTHER";
+    const safe = windowsProbeCode(error);
     log(`claude-spelling: stage=${stage}; failure=${safe}`);
   };
   function step<T>(stage: string, fn: () => T): T {
@@ -143,25 +145,44 @@ function checkSpellingIdentity(trace: ReturnType<typeof spellingTrace>, cwd: str
   return { cwd, registered, dev: a.dev, ino: a.ino };
 }
 
-export function prepareWindowsSpelling(work: string, systemRoot: string, log: (event: string) => void): SpellingFixture | null {
+function windowsProbeCode(error: unknown) {
+  const { code, killed, signal } = (error ?? {}) as { code?: string; killed?: boolean; signal?: string };
+  if (code === "ERR_ASSERTION") return "ASSERT";
+  if (killed && signal === "SIGTERM") return "ETIMEDOUT";
+  return code && ["ETIMEDOUT", "ENOENT", "EACCES", "EPERM"].includes(code) ? code : "OTHER";
+}
+
+export async function prepareWindowsSpelling(work: string, systemRoot: string, log: (event: string) => void): Promise<SpellingFixture | null> {
   const trace = spellingTrace(log);
   const project = join(dirname(work), "LongFixtureProject");
   trace.step("MKDIR", () => mkdirSync(project, { mode: 0o700 }));
   const cwd = trace.step("REALPATH", () => realpathSync.native(project));
   const system32 = join(systemRoot, "System32");
-  const shortName = () => basename(execFileSync(join(system32, "cmd.exe"),
-    ["/d", "/c", `for %I in (${basename(cwd)}) do @echo %~sI`], {
-      cwd: dirname(cwd), encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
-    }).trim());
-  let short = trace.step("SHORT_1", shortName);
+  const cmd = join(system32, "cmd.exe");
+  const start = performance.now();
+  let code = "OK";
+  try {
+    execFileSync(cmd, ["/d", "/c", "exit", "0"], { timeout: 5000, stdio: "ignore", windowsHide: true });
+  } catch (error) { code = windowsProbeCode(error); }
+  log(`claude-spelling: sync_control; ms=${Math.round(performance.now() - start)}; code=${code}`);
+
+  async function step<T>(stage: string, run: () => Promise<T>) {
+    trace.start(stage);
+    try { return await run(); } catch (error) { trace.fail(stage, error); throw error; }
+  }
+  const shortName = async () => basename((await exec(cmd,
+    ["/d", "/c", "for %I in (LongFixtureProject) do @echo %~sI"], {
+      cwd: dirname(cwd), encoding: "utf8", timeout: 5000, windowsHide: true, windowsVerbatimArguments: true,
+    })).stdout.trim());
+  let short = await step("SHORT_1", shortName);
   if (!/~\d+$/i.test(short)) {
     try {
-      trace.step("SETSHORT", () => execFileSync(join(system32, "fsutil.exe"), ["file", "setshortname", cwd, "LONGFI~1"], { stdio: "ignore", timeout: 5000 }));
+      await step("SETSHORT", () => exec(join(system32, "fsutil.exe"), ["file", "setshortname", cwd, "LONGFI~1"], { windowsHide: true, timeout: 5000 }));
     } catch (error) {
       // A nonzero exit can mean short-name creation is unavailable; a timeout is a failed probe.
-      if (typeof (error as { status?: unknown } | undefined)?.status !== "number" || (error as NodeJS.ErrnoException).code === "ETIMEDOUT") throw error;
+      if (typeof (error as { code?: unknown } | undefined)?.code !== "number" || windowsProbeCode(error) === "ETIMEDOUT") throw error;
     }
-    short = trace.step("SHORT_2", shortName);
+    short = await step("SHORT_2", shortName);
   }
   return /~\d+$/i.test(short) ? checkSpellingIdentity(trace, cwd, join(dirname(cwd), short)) : null;
 }
@@ -169,12 +190,22 @@ export function prepareWindowsSpelling(work: string, systemRoot: string, log: (e
 export async function forkTurns(input: {
   mcp: Mcp; wait: Wait; daemonId: string; work: string; home: string; codex?: string;
   windowsSpelling?: SpellingFixture | null; log: (event: string) => void;
-  observeCodexNegative?: () => Promise<() => void>;
+  modelPort: number;
+  observeCodex?: (label: string) => () => { responses: number; dns: boolean };
   createStatus: (id: string) => { status: string; error: string | null } | null;
   stopStatus: (id: string) => string | null;
 }) {
   const { mcp, wait, daemonId, work, home, log } = input;
   const registry = join(work, ".anet", "child-workdirs.json");
+  function seedCodexBase(dir: string) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, "config.toml");
+    const base = `openai_base_url = "http://127.0.0.1:${input.modelPort}/v1"`;
+    const prior = existsSync(file) ? readFileSync(file, "utf8") : "";
+    if (prior.startsWith(base + "\n")) return;
+    assert(!/^\s*openai_base_url\s*=/m.test(prior), "unexpected fixture Codex endpoint already set");
+    writeFileSync(file, `${base}\n${prior}`, { mode: 0o600 });
+  }
   const send = async (alias: string, marker: string, source: boolean, busy = false) => {
     const turn = `TURN_${randomUUID()}`;
     turns.set(turn, { marker, busy });
@@ -235,6 +266,9 @@ export async function forkTurns(input: {
         assert(a.ino !== 0n && a.ino === b.ino && a.dev === b.dev, "alternate spelling did not resolve to source identity");
       }
     }
+    // Create resolves an existing node-local CODEX_HOME at launch. A no-copy
+    // Fork without one instead uses the fresh HOME's default .codex directory.
+    if (codex) seedCodexBase(join(nodeDir(cwd, alias), "codex-home"));
     trace?.start("MCP_CREATE");
     const created = await mcp("create_node", { daemon_node_id: daemonId,
       node_spec: { name: alias, runtime: codex ? "codex-sdk" : "claude-agent-sdk", channels: [],
@@ -297,6 +331,13 @@ export async function forkTurns(input: {
     const resumed = session(target, childName, codex);
     if (copy) assert.equal(resumed?.id, original.id, "Fork lost the source session before the first child turn");
     else assert.notEqual(resumed?.id, original.id, "copy_session=false reused the source session ID");
+    if (codex) {
+      // A copied rollout creates node-local CODEX_HOME, but Fork does not copy
+      // config.toml. Seed only the fixture endpoint, after checking the resume ID.
+      const childHome = join(nodeDir(target, childName), "codex-home");
+      if (copy) assert(existsSync(childHome), "Fork did not create the rollout home");
+      if (existsSync(childHome)) seedCodexBase(childHome);
+    }
     if (busyTask) {
       const active = await status(busyTask.task);
       const at = seen.get(busyTask.turn)?.[0]?.at;
@@ -327,7 +368,9 @@ export async function forkTurns(input: {
       checkSpellingIdentity(trace, windowsSpelling.cwd, windowsSpelling.registered, windowsSpelling);
       log(`${label}: post_turn_identity=PASS`);
     }
-    log(`${label}: PASS (${policy}, copy_session=${copy}, source and distinct child registered, child Hub reply, canary=${copy})`);
+    const pass = () => log(`${label}: PASS (${policy}, copy_session=${copy}, source and distinct child registered, child Hub reply, canary=${copy})`);
+    if (codex) return pass;
+    pass();
   }
   log("grok: NOT_RUN (no approved pinned login-free loopback artifact)");
   await cell("claude-negative", "new_empty", false);
@@ -338,12 +381,24 @@ export async function forkTurns(input: {
   await cell("claude-spelling", "share_source", true, false, true);
   await cell("claude-busy", "new_empty", true, false, false, true);
   if (!input.codex) { log("codex: NOT_RUN (pinned @openai/codex@0.133.0 native npm binary unavailable)"); return; }
+  assert(Number.isInteger(input.modelPort) && input.modelPort > 0 && input.modelPort <= 65535 && input.modelPort !== 9200);
+  seedCodexBase(join(home, ".codex"));
+  async function codexCell(label: string, policy: "new_empty" | "share_source", copy: boolean) {
+    const report = input.observeCodex?.(label);
+    const before = codexHits;
+    let evidence: ReturnType<NonNullable<typeof report>> | undefined;
+    let pass: (() => void) | undefined;
+    try { pass = await cell(label, policy, copy, true); }
+    finally { evidence = report?.(); }
+    assert(codexHits > before && (!evidence || evidence.responses >= 1), "no loopback Codex Responses request");
+    assert(!evidence?.dns, "Codex SDK reported DNS failure");
+    assert(pass, "Codex case did not complete");
+    pass();
+  }
   try {
-    const report = await input.observeCodexNegative?.();
-    try { await cell("codex-negative", "new_empty", false, true); }
-    finally { report?.(); }
-    await cell("codex-new", "new_empty", true, true);
-    await cell("codex-share", "share_source", true, true);
+    await codexCell("codex-negative", "new_empty", false);
+    await codexCell("codex-new", "new_empty", true);
+    await codexCell("codex-share", "share_source", true);
   } catch (error) {
     if (!(error instanceof CodexLogin)) throw error;
     log("codex: NOT_RUN (isolated runtime requested login; no matching model request reached stub)");

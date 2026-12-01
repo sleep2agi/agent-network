@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { executables, isolateForkClient } from "./fork-network";
 import { forkKey, forkModel, forkTurns, prepareWindowsSpelling, releaseBusy } from "./fork-turns";
-import { codexSdkEvidence, installCodexEvidence, runCodexControls } from "./codex-evidence";
+import { codexSdkEvidence, installCodexEvidence } from "./codex-evidence";
 
 const exec = promisify(execFile);
 const source = resolve(import.meta.dir, "../..");
@@ -63,14 +63,14 @@ function countCodexRequests() {
   const tally = codexRequests = { models: 0, responses: 0, other: 0, last: null };
   return () => {
     codexRequests = undefined;
-    return `models=${tally.models}; responses=${tally.responses}; other=${tally.other}; last_http=${tally.last ?? "NONE"}`;
+    return tally;
   };
 }
 const reply = "WINDOWS_SDK_FIRST_REPLY";
 const vendor = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   if (forkMode) {
     const tally = codexRequests;
-    if (!tally || req.headers.get("x-anet-codex-models-probe") === "1") return forkModel(req);
+    if (!tally) return forkModel(req);
     const path = new URL(req.url).pathname;
     tally[path === "/v1/models" ? "models" : path === "/v1/responses" ? "responses" : "other"]++;
     const response = await forkModel(req);
@@ -196,7 +196,7 @@ function stopTree(pid: number) {
 }
 try {
   let codex: string | undefined;
-  let windowsSpelling: ReturnType<typeof prepareWindowsSpelling> | undefined;
+  let windowsSpelling: Awaited<ReturnType<typeof prepareWindowsSpelling>> | undefined;
   if (forkMode) {
     for (const key of ["TMPDIR", "TEMP", "TMP", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"]) {
       const dir = join(root, `isolated-${key.toLowerCase()}`);
@@ -210,7 +210,6 @@ try {
       if (process.platform !== "win32") chmodSync(codex, 0o700);
     }
     const aclScript = join(root, "windows-acl-evidence.js");
-    const aclControlScript = join(root, "windows-acl-control.js");
     const aclConfig = join(work, "config.json");
     async function aclEvidence(stage: string, sample: number, command: { file: string; args: string[] }, childEnv: NodeJS.ProcessEnv) {
       const start = performance.now();
@@ -227,36 +226,19 @@ try {
     }
     if (process.platform === "win32") {
       const options = { entrypoints: [join(import.meta.dir, "windows-acl-evidence.ts")], target: "node" as const, format: "cjs" as const };
-      // Build the control from exactly the same probe and runner, minus one line.
-      let controlPatched = false;
-      const control = { name: "remove-acl-module-prelude", setup(build: import("bun").PluginBuilder) {
-        build.onLoad({ filter: /[/\\]agent-node[/\\]src[/\\]shared[/\\]private-file\.ts$/ }, async ({ path }) => {
-          const source = await Bun.file(path).text();
-          const line = /^  "\$env:PSModulePath=\[IO\.Path\]::Combine\(\$PSHOME,'Modules'\)",\r?\n/gm;
-          assert.equal([...source.matchAll(line)].length, 1, "Windows ACL control prelude mismatch");
-          controlPatched = true;
-          return { contents: source.replace(line, ""), loader: "ts" };
-        });
-      } };
-      for (const [script, plugins] of [[aclScript, []], [aclControlScript, [control]]] as const) {
-        const bundle = await Bun.build({ ...options, plugins: [...plugins] });
-        assert(bundle.success && bundle.outputs.length === 1, "Windows ACL evidence build failed");
-        writeFileSync(script, await bundle.outputs[0]!.text(), { mode: 0o600 });
-      }
-      assert(controlPatched, "Windows ACL control did not load the probe");
+      const bundle = await Bun.build(options);
+      assert(bundle.success && bundle.outputs.length === 1, "Windows ACL evidence build failed");
+      writeFileSync(aclScript, await bundle.outputs[0]!.text(), { mode: 0o600 });
       writeFileSync(aclConfig, "{}\n", { mode: 0o600, flag: "wx" });
       const command = launchDaemon([aclScript, aclConfig]);
       const fullProbeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
         !/(?:TOKEN|SECRET|PASSWORD|API[_-]?KEY|CREDENTIAL|AUTH|COOKIE)/i.test(key)));
       for (let sample = 1; sample <= 3; sample++) {
-        const baseline = () => aclEvidence("before_minimal_control", sample, launchDaemon([aclControlScript, aclConfig]), env);
-        if (sample % 2) await baseline();
         await aclEvidence("before_minimal", sample, command, env);
-        if (!(sample % 2)) await baseline();
         await aclEvidence("before_full", sample, command, fullProbeEnv);
       }
     }
-    if (process.platform === "win32") windowsSpelling = prepareWindowsSpelling(work, env.SystemRoot!, forkLog);
+    if (process.platform === "win32") windowsSpelling = await prepareWindowsSpelling(work, env.SystemRoot!, forkLog);
     launchDaemon = await isolateForkClient({ root, node, binaries: process.platform === "win32" ? executables(root) : [], env,
       model: vendor.port!, hub: hub.port, log: forkLog });
     if (process.platform === "win32") {
@@ -422,30 +404,26 @@ try {
   }, "daemon online");
   if (forkMode) {
     const { db } = await import("../../server/src/db.js");
-    let codexObserved = false;
-    try {
-      await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, windowsSpelling, log: forkLog,
-      observeCodexNegative: process.platform === "darwin" ? async () => {
-        const file = join(root, "codex-sdk-evidence.private");
-        installCodexEvidence(join(prefix, "agent-node"), file, vendor.port!);
-        codexObserved = true;
+    const file = join(root, "codex-sdk-evidence.private");
+    let instrumented = false;
+    await forkTurns({ mcp, wait, work, home, daemonId: daemonConfig.node_id, codex, windowsSpelling, modelPort: vendor.port!, log: forkLog,
+      observeCodex: process.platform === "darwin" ? label => {
+        if (!instrumented) {
+          installCodexEvidence(join(prefix, "agent-node"), file);
+          instrumented = true;
+        }
+        writeFileSync(file, "", { mode: 0o600 });
         const count = countCodexRequests();
         return () => {
           const observed = codexSdkEvidence(file);
-          forkLog(`codex-negative: ${count()}; ${observed.summary}`);
-          forkLog(`codex-negative models_probe: ${observed.models}`);
-          for (const summary of observed.diagnostics) forkLog(`codex-negative sdk_error: ${summary}`);
+          const tally = count();
+          forkLog(`${label}: models=${tally.models}; responses=${tally.responses}; other=${tally.other}; last_http=${tally.last ?? "NONE"}; ${observed.summary}`);
+          for (const summary of observed.diagnostics) forkLog(`${label} sdk_error: ${summary}`);
+          return { responses: tally.responses, dns: [...observed.diagnostics].some(line => /(?:^codes=|,)DNS(?=,|;)/.test(line)) };
         };
       } : undefined,
       createStatus: id => db.get<{status: string; error: string | null}>("SELECT status, error FROM node_create_requests WHERE request_id = ?1", id),
       stopStatus: id => db.get<{status: string}>("SELECT status FROM node_stop_requests WHERE request_id = ?1", id)?.status ?? null });
-    } finally {
-      if (codexObserved && codex) {
-        try {
-          await runCodexControls({ root, codex, key: forkKey, sandbox: launchDaemon([]), model: forkModel, log: forkLog });
-        } catch { forkLog("codex-control: codes=OTHER"); }
-      }
-    }
   } else {
   // Local on-disk secret path only, no secret value passes through Hub.
   const childDir = join(work, ".anet", "nodes", "first-agent");
