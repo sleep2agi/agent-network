@@ -124,7 +124,7 @@ describe("门铃循环（#225 验收第 5 条：hub 塞路径也写不到别处�
     expect(logs).not.toContain("good-code");
   });
 
-  test("agy 登录：submit 成功后触发 onAgyLoginSuccess 刷新回调，且回调异常不阻断 ack done", async () => {
+  test("agy 登录：submit 成功后先 ack done 再异步触发 onAgyLoginSuccess 刷新回调，且回调异常不阻断 ack done", async () => {
     const d = await tmpDir();
     const order: string[] = [];
     const hub = fakeHub([
@@ -143,15 +143,18 @@ describe("门铃循环（#225 验收第 5 条：hub 塞路径也写不到别处�
       submit: async () => { order.push("submit"); return { ok: true as const }; },
       cancel: () => true,
     };
+    let resolveRefresh!: () => void;
+    const refreshDone = new Promise<void>(r => { resolveRefresh = r; });
     await processRulesFileRequests({
       ...wrappedHub,
       runtime: "antigravity",
       workDir: d,
       agyLogin,
-      onAgyLoginSuccess: async () => { order.push("refresh"); },
+      onAgyLoginSuccess: async () => { order.push("refresh"); resolveRefresh(); },
       ...quiet,
     });
-    expect(order).toEqual(["submit", "refresh", "ack"]);
+    await refreshDone;
+    expect(order).toEqual(["submit", "ack", "refresh"]);
 
     // 回调抛错时，仍正常 ack done，仅打 warn
     const warns: string[] = [];
@@ -167,6 +170,7 @@ describe("门铃循环（#225 验收第 5 条：hub 塞路径也写不到别处�
       log: () => {},
       warn: m => warns.push(m),
     });
+    await new Promise(r => setTimeout(r, 10));
     const ack2 = hub2.calls.find(c => c.method === "ack_rules_file_request")!.params;
     expect(ack2).toMatchObject({ request_id: "lg_warn", status: "done" });
     expect(warns.some(w => w.includes("post-login refresh failed"))).toBe(true);
