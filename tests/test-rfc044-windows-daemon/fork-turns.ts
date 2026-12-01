@@ -75,6 +75,16 @@ const manifests = ["session", "resume", "sessionId", "codexThreadId"];
 const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
 const nodeDir = (cwd: string, name: string) => join(cwd, ".anet", "nodes", name);
 const cfg = (cwd: string, name: string) => join(nodeDir(cwd, name), "config.json");
+// Independent oracle: the pinned CLI's observed bucket must match this rule.
+function expectedClaudeBucket(cwd: string) {
+  const key = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+  if (key.length <= 200) return key;
+  let hash = 0;
+  for (let i = 0; i < cwd.length; i++) hash = (Math.imul(31, hash) + cwd.charCodeAt(i)) | 0;
+  return `${key.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
+}
+const hubForkErrors = new Set(["runtime_invalid", "source_node_not_found", "source_not_found", "daemon_not_found",
+  "no_host_supervisor_daemon", "runtime_not_supported", "forbidden", "node_name_conflict", "permission_denied"]);
 function session(cwd: string, alias: string, codex: boolean) {
   const config = read(cfg(cwd, alias));
   const key = (codex ? ["codexThreadId", "session"] : manifests.slice(0, 3)).find(k =>
@@ -84,9 +94,9 @@ function session(cwd: string, alias: string, codex: boolean) {
 function archive(home: string, cwd: string, alias: string, codex: boolean, id: string) {
   const root = codex ? join(nodeDir(cwd, alias), "codex-home", "sessions") : join(home, ".claude", "projects");
   try {
-    const found = readdirSync(root, { recursive: true }).map(String).find(p =>
+    const found = readdirSync(root, { recursive: true }).map(String).filter(p =>
       codex ? p.endsWith(`-${id}.jsonl`) : basename(p) === `${id}.jsonl`);
-    return found ? join(root, found) : undefined;
+    return found.length === 1 ? join(root, found[0]!) : undefined;
   }
   catch { return undefined; }
 }
@@ -123,11 +133,24 @@ export async function forkTurns(input: {
     const { session } = await mcp("get_session_status", { alias });
     return session?.node_id && session.status === "idle" ? session : null;
   }, "node registration", 35000);
-  async function cell(label: string, policy: "new_empty" | "share_source", copy: boolean, codex = false, spelling = false, busy = false) {
+  async function cell(label: string, policy: "new_empty" | "share_source", copy: boolean, codex = false, spelling = false, busy = false,
+    project?: "underscore" | "long") {
     log(`${label}: START`);
     const alias = `src-${label}`, childName = `dst-${label}`;
     let cwd = work;
     let registered: string | undefined;
+    if (project) {
+      cwd = join(work, project === "long" ? "p".repeat(Math.max(16, 205 - work.length)) : "with_under");
+      if (project === "long" && process.platform === "win32") {
+        // The bundled provider is not guaranteed to opt into Win32 long paths.
+        const longest = Math.max(join(nodeDir(cwd, childName), "config.json").length,
+          join(home, ".claude", "projects", expectedClaudeBucket(cwd), `${"a".repeat(36)}.jsonl`).length);
+        if (longest >= 260) { log(`${label}: NOT_RUN (required config or transcript path exceeds the classic Win32 MAX_PATH limit)`); return; }
+      }
+      mkdirSync(cwd, { mode: 0o700 });
+      cwd = realpathSync.native(cwd);
+      assert(project === "long" ? cwd.length > 200 : basename(cwd).includes("_"), "archive key fixture not exercised");
+    }
     if (spelling) {
       cwd = join((process.platform === "darwin" ? home : dirname(work)), "LongFixtureProject");
       mkdirSync(cwd, { mode: 0o700 });
@@ -152,7 +175,7 @@ export async function forkTurns(input: {
     }
     const created = await mcp("create_node", { daemon_node_id: daemonId,
       node_spec: { name: alias, runtime: codex ? "codex-sdk" : "claude-agent-sdk", channels: [],
-        model: codex ? "gpt-5.4" : "claude-sonnet-4-5", ...(spelling ? { workdir: cwd } : {}) } });
+        model: codex ? "gpt-5.4" : "claude-sonnet-4-5", ...(spelling || project ? { workdir: cwd } : {}) } });
     assert(created.ok && created.request_id, "source create rejected");
     log(`${label}: source create accepted`);
     const source = await online(alias);
@@ -167,11 +190,11 @@ export async function forkTurns(input: {
     }, "CLI source archive with canary", 15000);
     const rel = relative(codex ? nodeDir(cwd, alias) : join(home, ".claude", "projects"), file);
     // Log only the structure of the real key: replace the temporary home and session identifier.
-    const encode = (path: string) => path.replace(/[^a-zA-Z0-9-_]/g, "-");
     const bucket = dirname(rel);
-    const spellingKey = codex ? "node-local-rollout" : bucket === encode(cwd) ? "canonical" :
-      registered && bucket === encode(registered) ? "registered" : "other-native";
+    const spellingKey = codex ? "node-local-rollout" : bucket === expectedClaudeBucket(cwd) ? "canonical" :
+      registered && bucket === expectedClaudeBucket(registered) ? "registered" : "other-native";
     log(`${label}: source config_key=${original.key}; archive_key=${spellingKey}; bucket_sha256=${new Bun.CryptoHasher("sha256").update(bucket).digest("hex")}`);
+    assert(spellingKey !== "other-native", "native Claude archive key mismatch");
     if (registered) {
       const entries = read(registry);
       entries[alias] = registered;
@@ -183,6 +206,10 @@ export async function forkTurns(input: {
     const requested = Date.now();
     const fork = await mcp("clone_node", { source_node_id: source.node_id, daemon_node_id: daemonId, name: childName,
       copy_session: copy, copy_secrets: false, copy_skills: false, copy_rules: false, workdir_policy: policy });
+    if (!fork.ok || !fork.request_id) {
+      const error = fork.error;
+      log(`${label}: hub_fork_error=${typeof error === "string" && /^[a-z_]+$/.test(error) && hubForkErrors.has(error) ? error : "UNKNOWN"}`);
+    }
     assert(fork.ok && fork.request_id, "Hub Fork rejected");
     await wait(async () => {
       const state = input.createStatus(fork.request_id);
@@ -229,6 +256,8 @@ export async function forkTurns(input: {
   await cell("claude-negative", "new_empty", false);
   await cell("claude-new", "new_empty", true);
   await cell("claude-share", "share_source", true);
+  await cell("claude-underscore", "share_source", true, false, false, false, "underscore");
+  await cell("claude-long", "share_source", true, false, false, false, "long");
   await cell("claude-spelling", "share_source", true, false, true);
   await cell("claude-busy", "new_empty", true, false, false, true);
   if (!input.codex) { log("codex: NOT_RUN (pinned @openai/codex@0.133.0 native npm binary unavailable)"); return; }

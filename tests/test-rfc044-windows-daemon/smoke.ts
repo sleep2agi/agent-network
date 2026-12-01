@@ -88,6 +88,40 @@ const env: NodeJS.ProcessEnv = { ...(forkMode ? { SystemRoot: process.env.System
 if (process.platform === "win32") { env.HOMEDRIVE = home.slice(0, 2); env.HOMEPATH = home.slice(2); }
 for (const key of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_OAUTH|OPENAI_API_KEY)/.test(key)) delete env[key];
 let daemon: ReturnType<typeof spawn> | undefined;
+let daemonSpawnFailed = false;
+let daemonOnlineState = "NO_SESSION";
+const daemonStages = new Set<string>();
+const waitLabels = new Set(["daemon online", "model turn reply", "node registration", "source session config key",
+  "CLI source archive with canary", "busy source stream and archive growth", "Fork Hub registration",
+  "Windows explicit secret copy refusal", "stop acknowledgement"]);
+function captureDaemonStages(stream: NodeJS.ReadableStream | null) {
+  const rules: Array<[RegExp, string]> = [
+    [/\[anet daemon\] using anet binary:/, "[daemon] BIN_PIN_VERIFIED"],
+    [/\[anet\] using the agent-node installed beside anet/, "[daemon] PAIRED_RUNTIME_SELECTED"],
+    [/NODE_START_CANCELLED_BY_CONCURRENT_STOP/, "[daemon] START_CANCELLED"],
+    [/NODE_CHILD_BIRTH_UNAVAILABLE|NODE_LIFECYCLE_BIRTH_UNAVAILABLE/, "[daemon] PROCESS_BIRTH_UNAVAILABLE"],
+    [/NODE_CHILD_PID_MISSING/, "[daemon] CHILD_PID_MISSING"],
+    [/anet_bin_unsafe_path:/, "[daemon] BIN_PIN_REJECTED"],
+    [/\[startup\] waiting for initial report_status/, "[startup] INITIAL_REPORT_STARTED"],
+    [/\[startup\] initial report_status timed out/, "[startup] INITIAL_REPORT_TIMED_OUT"],
+    [/\[startup\] initial report_status completed/, "[startup] INITIAL_REPORT_RETURNED"],
+    [/initial reportStatus failed:/, "[startup] INITIAL_REPORT_FAILED"],
+  ];
+  let partial = "";
+  const capture = (line: string) => {
+    for (const [pattern, code] of rules) if (pattern.test(line)) daemonStages.add(code);
+  };
+  stream?.on("data", (chunk: Buffer) => {
+    const lines = (partial + chunk.toString("utf8")).split("\n");
+    partial = lines.pop()!.slice(-2048);
+    for (const line of lines) capture(line);
+  });
+  stream?.on("end", () => { capture(partial); partial = ""; });
+}
+function daemonWaitFailure(label: string, reason: string): never {
+  forkLog(`wait: ${label}; reason=${reason}; exit=${daemon?.exitCode ?? "none"}; signal=${daemon?.signalCode ?? "none"}; daemon_online=${daemonOnlineState}`);
+  throw Error("Fork wait failed; see structured evidence");
+}
 let launchDaemon = (args: string[]) => ({ file: node, args });
 let token = "", net = "";
 let launchStartedAt = 0;
@@ -111,12 +145,29 @@ async function mcp(name: string, args: Record<string, unknown>) {
   return JSON.parse(wire.result.content[0].text);
 }
 async function wait<T>(read: () => Promise<T | null | false>, label: string, ms = 60_000): Promise<T> {
+  const safeLabel = waitLabels.has(label) ? label : "unknown stage";
+  if (forkMode) forkLog(`wait: ${safeLabel}`);
+  const checkDaemon = () => {
+    if (!forkMode || !daemon) return;
+    if (daemonSpawnFailed) daemonWaitFailure(safeLabel, "SPAWN_ERROR");
+    if (daemon.exitCode !== null || daemon.signalCode !== null) daemonWaitFailure(safeLabel, "DAEMON_EXITED");
+  };
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    const value = await read();
+    checkDaemon();
+    let value: T | null | false;
+    try { value = await read(); }
+    catch (error) {
+      checkDaemon();
+      if (forkMode) forkLog(`wait: ${safeLabel}; reason=READ_FAILED`);
+      throw error;
+    }
+    checkDaemon();
     if (value) return value;
     await Bun.sleep(250);
   }
+  checkDaemon();
+  if (forkMode) daemonWaitFailure(safeLabel, "TIMEOUT");
   throw Error(`timeout: ${label}; diagnostics in ${root}`);
 }
 function stopTree(pid: number) {
@@ -216,13 +267,50 @@ try {
     const pin = join(root, "path.conf");
     writeFileSync(pin, `ANET_BIN_ABS=${cli}\n`, { mode: 0o600 });
     env.ANET_DAEMON_PATH_CONF = pin;
+    if (process.platform === "darwin") {
+      const diagnostic = launchDaemon(["-e", `
+        const cp = require('node:child_process'), net = require('node:net'), path = require('node:path');
+        const ps = cp.spawnSync('/bin/ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 3000 });
+        async function probe(socket) {
+          const server = net.createServer(client => client.end());
+          const code = error => ['EACCES', 'EPERM', 'ENAMETOOLONG', 'EINVAL', 'ECONNREFUSED', 'ENOENT'].includes(error?.code) ? error.code : 'OTHER';
+          let bound = false;
+          try {
+            await new Promise((resolve, reject) => server.once('error', reject).listen(socket, resolve));
+            bound = true;
+            await new Promise((resolve, reject) => {
+              const client = net.createConnection(socket);
+              client.once('error', reject).once('connect', () => { client.destroy(); resolve(); });
+            });
+            return 'PASS';
+          } catch (error) { return (bound ? 'CONNECT_' : 'BIND_') + code(error); }
+          finally { if (bound) server.close(); }
+        }
+        (async () => {
+          const deep = path.join(process.env.TMPDIR, 'native-start-probe.sock');
+          console.log(JSON.stringify([ps.status === 0 && Boolean(ps.stdout?.trim()), Buffer.byteLength(deep) >= 104,
+            await probe('native-start-probe.sock'), await probe(deep)]));
+        })().catch(() => process.exit(1));`]);
+      try {
+        const { stdout } = await exec(diagnostic.file, diagnostic.args, { cwd: root, env, timeout: 8000, maxBuffer: 4096 });
+        const [ps, longTmp, relativeSocket, tmpSocket] = JSON.parse(stdout);
+        const socketResult = (value: unknown) => typeof value === "string" && /^(PASS|(BIND|CONNECT)_(EACCES|EPERM|ENAMETOOLONG|EINVAL|ECONNREFUSED|ENOENT|OTHER))$/.test(value) ? value : "UNKNOWN";
+        forkLog(`macOS startup probe: ps_birth=${ps === true ? "PASS" : "FAIL"}; tmp_socket_ge_104_bytes=${longTmp === true}; relative_uds=${socketResult(relativeSocket)}; tmp_uds=${socketResult(tmpSocket)}`);
+      } catch { forkLog("macOS startup probe: PROBE_FAILED"); }
+    }
   }
   const daemonCommand = launchDaemon([cli, "daemon", "start", "local-daemon"]);
   daemon = spawn(daemonCommand.file, daemonCommand.args, { cwd: work, env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
-  if (forkMode) { daemon.stdout?.resume(); daemon.stderr?.resume(); }
+  if (forkMode) {
+    daemon.once("error", () => { daemonSpawnFailed = true; });
+    captureDaemonStages(daemon.stdout);
+    captureDaemonStages(daemon.stderr);
+  }
   else { daemon.stdout?.on("data", data => process.stdout.write(data)); daemon.stderr?.on("data", data => process.stderr.write(data)); }
   await wait(async () => {
     const { session } = await mcp("get_session_status", { alias: "local-daemon" });
+    daemonOnlineState = !session?.node_id ? "NO_SESSION" : session.node_id !== daemonConfig.node_id ? "WRONG_IDENTITY" :
+      session.status !== "idle" ? "NOT_IDLE" : "IDLE";
     return session?.node_id === daemonConfig.node_id && session.status === "idle" ? session : null;
   }, "daemon online");
   if (forkMode) {
@@ -277,9 +365,9 @@ try {
   }
 } catch (error) {
   if (forkMode) {
-    // Do not emit subprocess stderr, assertion operands, request bodies or config contents.
-    const frames = error instanceof Error ? error.stack?.split("\n").filter(line => /^\s+at /.test(line)) : [];
-    forkLog(`FAIL: see last stage; ${frames?.slice(0, 5).map(line => line.replace(root, "[scratch]")).join("\n") ?? "no stack"}`);
+    // Evidence contains only fixed tokens, never subprocess lines or stack frames.
+    for (const line of daemonStages) forkLog(line);
+    forkLog("FAIL: see last structured stage");
     throw Error("native Fork regression failed; see structured Fork evidence");
   }
   // Native SDK/bootstrap errors must be actionable, including a missing git
