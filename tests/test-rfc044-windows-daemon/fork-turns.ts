@@ -11,6 +11,8 @@ export const forkKey = `sk-ci-${randomUUID()}`;
 const seen = new Map<string, { marker: boolean; at: number }[]>();
 const turns = new Map<string, { marker: string; busy: boolean }>();
 let codexHits = 0;
+type AuthCounts = Record<"NONE" | "MATCH" | "MISMATCH", number>;
+let codexAuthCounts: AuthCounts | undefined;
 let release: (() => void) | undefined;
 export function releaseBusy() { release?.(); }
 
@@ -18,7 +20,9 @@ export async function forkModel(req: Request): Promise<Response> {
   const path = new URL(req.url).pathname;
   if (path === "/fixture-health") return new Response("OK");
   const keys = [req.headers.get("x-api-key"), req.headers.get("authorization")?.replace(/^Bearer /i, "")].filter(Boolean);
-  if (!keys.length || keys.some(key => key !== forkKey)) return new Response(null, { status: 401 });
+  const auth = !keys.length ? "NONE" : keys.some(key => key !== forkKey) ? "MISMATCH" : "MATCH";
+  if (path === "/v1/responses" && codexAuthCounts) codexAuthCounts[auth]++;
+  if (auth !== "MATCH") return new Response(null, { status: 401 });
   if (path === "/v1/responses") codexHits++;
   if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 10 });
   if (req.method !== "POST") return Response.json({ object: "list", data: [] });
@@ -193,14 +197,16 @@ export async function forkTurns(input: {
   const passed = new Set<string>();
   let windowsLongMaxPath = false;
   const registry = join(work, ".anet", "child-workdirs.json");
-  function seedCodexBase(dir: string) {
+  function seedCodexProvider(dir: string) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, "config.toml");
-    const base = `openai_base_url = "http://127.0.0.1:${input.modelPort}/v1"`;
+    const selection = 'model_provider = "fork_local"\n';
+    const provider = ['[model_providers.fork_local]', 'name = "fork_local"',
+      `base_url = "http://127.0.0.1:${input.modelPort}/v1"`, 'env_key = "OPENAI_API_KEY"', 'wire_api = "responses"', ''].join("\n");
     const prior = existsSync(file) ? readFileSync(file, "utf8") : "";
-    if (prior.startsWith(base + "\n")) return;
-    assert(!/^\s*openai_base_url\s*=/m.test(prior), "unexpected fixture Codex endpoint already set");
-    writeFileSync(file, `${base}\n${prior}`, { mode: 0o600 });
+    assert(!/^\s*(?:openai_base_url|model_provider)\s*=|^\s*\[model_providers\.fork_local\]/m.test(prior),
+      "unexpected fixture Codex provider already set");
+    writeFileSync(file, `${selection}${prior}\n${provider}`, { mode: 0o600 });
   }
   const send = async (alias: string, marker: string, source: boolean, busy = false) => {
     const turn = `TURN_${randomUUID()}`;
@@ -210,18 +216,30 @@ export async function forkTurns(input: {
     return { turn, task: result.task_id ?? result.message_id };
   };
   const status = async (task: string) => { const result = await mcp("get_task", { task_id: task }); return result.task ?? result; };
-  const reply = async (sent: { turn: string; task: string }, codex: boolean) => wait(async () => {
+  const reply = async (sent: { turn: string; task: string }) => wait(async () => {
     const row = await status(sent.task);
     if (["failed", "cancelled", "replied"].includes(row.status)) {
-      if (codex && codexHits === 0 && /not logged in|login required|please (?:log|sign) in|codex login/i.test(String(row.result ?? row.error ?? ""))) {
-        throw new CodexLogin();
-      }
       assert.equal(row.status, "replied", "Hub task did not reply");
       assert(String(row.result).includes(`FIXTURE_REPLY_${sent.turn}`), "Hub reply not from the matching loopback model turn");
       return true;
     }
     return null;
   }, "model turn reply", 45000);
+  async function codexTurn(label: string, role: "source" | "child", provider: "GLOBAL_HOME" | "NODE_CODEX_HOME",
+    alias: string, marker: string) {
+    assert(!codexAuthCounts, "overlapping Codex auth observation");
+    const counts: AuthCounts = { NONE: 0, MATCH: 0, MISMATCH: 0 };
+    codexAuthCounts = counts;
+    try {
+      const sent = await send(alias, marker, role === "source");
+      await reply(sent);
+      assert(counts.MATCH >= 1 && counts.NONE === 0 && counts.MISMATCH === 0, "Codex fixture auth gate failed");
+      return sent;
+    } finally {
+      codexAuthCounts = undefined;
+      log(`${label}: role=${role}; provider=${provider}; key_source=DAEMON_DEFAULTS; auth_NONE=${counts.NONE}; auth_MATCH=${counts.MATCH}; auth_MISMATCH=${counts.MISMATCH}`);
+    }
+  }
   const online = async (alias: string) => wait(async () => {
     const { session } = await mcp("get_session_status", { alias });
     return session?.node_id && session.status === "idle" ? session : null;
@@ -268,7 +286,7 @@ export async function forkTurns(input: {
     }
     // Create resolves an existing node-local CODEX_HOME at launch. A no-copy
     // Fork without one instead uses the fresh HOME's default .codex directory.
-    if (codex) seedCodexBase(join(nodeDir(cwd, alias), "codex-home"));
+    if (codex) seedCodexProvider(join(nodeDir(cwd, alias), "codex-home"));
     trace?.start("MCP_CREATE");
     const created = await mcp("create_node", { daemon_node_id: daemonId,
       node_spec: { name: alias, runtime: codex ? "codex-sdk" : "claude-agent-sdk", channels: [],
@@ -284,8 +302,8 @@ export async function forkTurns(input: {
     log(`${label}: source create accepted`);
     const source = await online(alias);
     const marker = `CANARY_${randomUUID()}`;
-    const seeded = await send(alias, marker, true);
-    await reply(seeded, codex);
+    const seeded = codex ? await codexTurn(label, "source", "NODE_CODEX_HOME", alias, marker) : await send(alias, marker, true);
+    if (!codex) await reply(seeded);
     assert(seen.get(seeded.turn)?.some(x => x.marker), "source request lacks canary");
     const original = await wait(async () => session(cwd, alias, codex), "source session config key", 15000);
     const file = await wait(async () => {
@@ -331,23 +349,27 @@ export async function forkTurns(input: {
     const resumed = session(target, childName, codex);
     if (copy) assert.equal(resumed?.id, original.id, "Fork lost the source session before the first child turn");
     else assert.notEqual(resumed?.id, original.id, "copy_session=false reused the source session ID");
+    let childProvider: "GLOBAL_HOME" | "NODE_CODEX_HOME" = "GLOBAL_HOME";
     if (codex) {
       // A copied rollout creates node-local CODEX_HOME, but Fork does not copy
       // config.toml. Seed only the fixture endpoint, after checking the resume ID.
       const childHome = join(nodeDir(target, childName), "codex-home");
       if (copy) assert(existsSync(childHome), "Fork did not create the rollout home");
-      if (existsSync(childHome)) seedCodexBase(childHome);
+      if (existsSync(childHome)) {
+        seedCodexProvider(childHome);
+        childProvider = "NODE_CODEX_HOME";
+      }
     }
     if (busyTask) {
       const active = await status(busyTask.task);
       const at = seen.get(busyTask.turn)?.[0]?.at;
       assert(release && at && at <= requested && !["replied", "failed", "cancelled"].includes(active.status), "source no longer busy at Fork registration");
     }
-    const sent = await send(childName, marker, false);
-    await reply(sent, codex);
+    const sent = codex ? await codexTurn(label, "child", childProvider, childName, marker) : await send(childName, marker, false);
+    if (!codex) await reply(sent);
     const requests = seen.get(sent.turn) ?? [];
     assert(requests.length && (copy ? requests.some(x => x.marker) : requests.every(x => !x.marker)), "child model input canary expectation failed");
-    if (busyTask) { assert(release, "busy stream expired before child reply"); releaseBusy(); await reply(busyTask, false); }
+    if (busyTask) { assert(release, "busy stream expired before child reply"); releaseBusy(); await reply(busyTask); }
     if (process.platform === "win32" && label === "claude-negative") {
       const refused = await mcp("clone_node", { source_node_id: source.node_id, daemon_node_id: daemonId,
         name: "dst-secret-refused", copy_session: false, copy_secrets: true, workdir_policy: "share_source" });
@@ -408,7 +430,7 @@ export async function forkTurns(input: {
   }
   if (!input.codex) { log("codex: NOT_RUN (pinned @openai/codex@0.133.0 native npm binary unavailable)"); return; }
   assert(Number.isInteger(input.modelPort) && input.modelPort > 0 && input.modelPort <= 65535 && input.modelPort !== 9200);
-  seedCodexBase(join(home, ".codex"));
+  seedCodexProvider(join(home, ".codex"));
   async function codexCell(label: string, policy: "new_empty" | "share_source", copy: boolean) {
     const report = input.observeCodex?.(label);
     const before = codexHits;
@@ -421,14 +443,7 @@ export async function forkTurns(input: {
     assert(pass, "Codex case did not complete");
     pass();
   }
-  try {
-    await codexCell("codex-negative", "new_empty", false);
-    await codexCell("codex-new", "new_empty", true);
-    await codexCell("codex-share", "share_source", true);
-  } catch (error) {
-    if (!(error instanceof CodexLogin)) throw error;
-    log("codex: NOT_RUN (isolated runtime requested login; no matching model request reached stub)");
-  }
+  await codexCell("codex-negative", "new_empty", false);
+  await codexCell("codex-new", "new_empty", true);
+  await codexCell("codex-share", "share_source", true);
 }
-
-class CodexLogin extends Error {}
