@@ -62,6 +62,8 @@ export const REPLY_ATTACHMENTS_MAX_BYTES = CONTROLLED_UPLOAD_MAX_BYTES;
 export const HUB_MAX_ATTACHMENTS = 20;
 /** Hub `validateAttachments` max `size` field ceiling (`MAX_REMOTE_UPLOAD_BYTES`). */
 export const HUB_ATTACHMENT_MAX_SIZE_BYTES = 500 * 1024 * 1024;
+/** Hard text byte cap above which attachment scanning is skipped completely to protect heartbeat/latency. */
+export const REPLY_ATTACHMENTS_MAX_TEXT_BYTES = 256 * 1024;
 
 const FILE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const SAFE_EXT_RE = /\.[A-Za-z0-9]{1,16}$/;
@@ -803,16 +805,161 @@ function parseLocalTarget(target: string, windows: boolean): string | null {
   return path;
 }
 
+/** Fast check whether UTF-8 byte length exceeds `REPLY_ATTACHMENTS_MAX_TEXT_BYTES` (256 KiB). */
+export function exceedsTextScanLimit(text: string, maxTextBytes: number = REPLY_ATTACHMENTS_MAX_TEXT_BYTES): number | null {
+  if (text.length > maxTextBytes) return Buffer.byteLength(text, "utf8");
+  if (text.length * 3 <= maxTextBytes) return null;
+  const bytes = Buffer.byteLength(text, "utf8");
+  return bytes > maxTextBytes ? bytes : null;
+}
+
+interface ParsedLinePrefix {
+  quoteDepth: number;
+  posAfterQuotes: number;
+  firstNonSpace: number;
+  indentAfterQuotes: number;
+  isBlankAfterQuotes: boolean;
+  hasListMarker: boolean;
+  contentIndent: number;
+  contentPos: number;
+}
+
+/** Hand-written O(line.length) prefix parser (no nested-quantifier regex). */
+function parseLinePrefix(line: string): ParsedLinePrefix {
+  const n = line.length;
+  let pos = 0;
+  let quoteDepth = 0;
+
+  // 1. Count blockquote markers `>` with optional surrounding spaces/tabs.
+  while (pos < n) {
+    let p = pos;
+    while (p < n && (line[p] === " " || line[p] === "\t")) p += 1;
+    if (p < n && line[p] === ">") {
+      quoteDepth += 1;
+      pos = p + 1;
+      // Optional single space/tab right after `>` belongs to the blockquote marker.
+      if (pos < n && (line[pos] === " " || line[pos] === "\t")) pos += 1;
+      continue;
+    }
+    break;
+  }
+  const posAfterQuotes = pos;
+
+  // 2. Measure indentation after blockquote prefix.
+  let p = posAfterQuotes;
+  let indentAfterQuotes = 0;
+  while (p < n && (line[p] === " " || line[p] === "\t")) {
+    indentAfterQuotes += line[p] === "\t" ? 4 : 1;
+    p += 1;
+  }
+  const firstNonSpace = p;
+  const isBlankAfterQuotes = firstNonSpace >= n;
+
+  // 3. Detect bullet (`-`/`*`/`+` + space/tab) or ordered (`1.`/`1)` + space/tab) list marker.
+  let hasListMarker = false;
+  let contentPos = firstNonSpace;
+  let contentIndent = indentAfterQuotes;
+  if (!isBlankAfterQuotes) {
+    const ch = line[firstNonSpace]!;
+    let afterMarker = -1;
+    let markerCols = 0;
+    if ((ch === "-" || ch === "*" || ch === "+")
+      && firstNonSpace + 1 < n
+      && (line[firstNonSpace + 1] === " " || line[firstNonSpace + 1] === "\t")) {
+      afterMarker = firstNonSpace + 1;
+      markerCols = 1;
+    } else if (ch >= "0" && ch <= "9") {
+      let d = firstNonSpace;
+      while (d < n && d - firstNonSpace < 9 && line[d]! >= "0" && line[d]! <= "9") d += 1;
+      if (d > firstNonSpace
+        && d < n
+        && (line[d] === "." || line[d] === ")")
+        && d + 1 < n
+        && (line[d + 1] === " " || line[d + 1] === "\t")) {
+        afterMarker = d + 1;
+        markerCols = d - firstNonSpace + 1;
+      }
+    }
+    if (afterMarker !== -1) {
+      hasListMarker = true;
+      let q = afterMarker;
+      let postCols = 0;
+      while (q < n && (line[q] === " " || line[q] === "\t")) {
+        postCols += line[q] === "\t" ? 4 : 1;
+        q += 1;
+      }
+      contentPos = q;
+      contentIndent = indentAfterQuotes + markerCols + postCols;
+    }
+  }
+
+  return {
+    quoteDepth,
+    posAfterQuotes,
+    firstNonSpace,
+    indentAfterQuotes,
+    isBlankAfterQuotes,
+    hasListMarker,
+    contentIndent,
+    contentPos,
+  };
+}
+
+function parseOpeningFence(line: string, startPos: number): { ch: "`" | "~"; len: number } | null {
+  const n = line.length;
+  let p = startPos;
+  while (p < n && (line[p] === " " || line[p] === "\t")) p += 1;
+  if (p >= n) return null;
+  const ch = line[p]!;
+  if (ch !== "`" && ch !== "~") return null;
+  let end = p;
+  while (end < n && line[end] === ch) end += 1;
+  const len = end - p;
+  if (len < 3) return null;
+  if (ch === "`") {
+    for (let k = end; k < n; k++) {
+      if (line[k] === "`") return null;
+    }
+  }
+  return { ch, len };
+}
+
+function isClosingFence(line: string, startPos: number, ch: "`" | "~", minLen: number): boolean {
+  const n = line.length;
+  let p = startPos;
+  while (p < n && (line[p] === " " || line[p] === "\t")) p += 1;
+  if (p >= n || line[p] !== ch) return false;
+  let end = p;
+  while (end < n && line[end] === ch) end += 1;
+  if (end - p < minLen) return false;
+  for (let k = end; k < n; k++) {
+    if (line[k] !== " " && line[k] !== "\t") return false;
+  }
+  return true;
+}
+
 /**
- * Locate fenced code blocks (` ```...``` ` or `~~~...~~~`), including fences prefixed
- * by blockquotes (`>`) and/or list markers (`-`, `*`, `+`, `1.`), with unclosed fences
- * extending to EOF.
+ * Strictly O(N) CommonMark-aware fenced code block scanner (` ```...``` ` / `~~~...~~~`):
+ * - Tracks opening `quoteDepth` and optional `listContentIndent`:
+ *   - Closing fence MUST have the exact same `quoteDepth` and MUST NOT start with a list marker.
+ *   - When `quoteDepth > 0` and a line drops to fewer `>` markers, the blockquote container (and fence) ends before that line.
+ *   - When opened inside a list item and a non-blank line has indentation `< listContentIndent`, the list item (and fence) ends before that line.
+ *   - Plain unclosed fences (`quoteDepth === 0`, `listContentIndent === null`) extend to EOF.
+ * - Note: 4-space indented code blocks are intentionally not excluded because list-item continuations
+ *   in agent replies routinely indent Markdown links by 4 spaces and cannot be reliably distinguished
+ *   without a full CommonMark AST parser.
  */
 function fencedRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
-  const openRe = /^(?:[ \t]*>[ \t]?)*(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+)?[ \t]*(`{3,}|~{3,})([^\r\n]*)$/;
   let offset = 0;
-  let inFence: { start: number; ch: string; len: number } | null = null;
+  let inFence: {
+    start: number;
+    ch: "`" | "~";
+    len: number;
+    quoteDepth: number;
+    listContentIndent: number | null;
+    prevLineEnd: number;
+  } | null = null;
 
   while (offset <= text.length) {
     const nl = text.indexOf("\n", offset);
@@ -820,23 +967,53 @@ function fencedRanges(text: string): Array<[number, number]> {
     const rawLine = text.slice(offset, lineEnd);
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     const nextOffset = nl === -1 ? text.length + 1 : nl + 1;
+    const prefix = parseLinePrefix(line);
 
-    if (!inFence) {
-      const m = openRe.exec(line);
-      if (m) {
-        const marker = m[1]!;
-        const info = m[2] ?? "";
-        // Per CommonMark, backtick fence info strings cannot contain backticks (prevents matching ```` ```x``` ````).
-        if (marker[0] !== "`" || !info.includes("`")) {
-          inFence = { start: offset, ch: marker[0]!, len: marker.length };
-        }
-      }
-    } else {
-      const closeRe = new RegExp(`^(?:[ \\t]*>[ \\t]?)*[ \\t]*${inFence.ch === "`" ? "`" : "~"}{${inFence.len},}[ \\t]*$`);
-      if (closeRe.test(line)) {
+    if (inFence) {
+      // Container termination check 1: blockquote ended.
+      if (inFence.quoteDepth > 0 && prefix.quoteDepth < inFence.quoteDepth) {
+        ranges.push([inFence.start, inFence.prevLineEnd]);
+        inFence = null;
+      } else if (
+        // Container termination check 2: list item ended by a non-blank under-indented line.
+        inFence.listContentIndent !== null
+        && !prefix.isBlankAfterQuotes
+        && prefix.quoteDepth === inFence.quoteDepth
+        && prefix.indentAfterQuotes < inFence.listContentIndent
+      ) {
+        ranges.push([inFence.start, inFence.prevLineEnd]);
+        inFence = null;
+      } else if (
+        // Exact same blockquote depth + no list marker + closing fence marker.
+        prefix.quoteDepth === inFence.quoteDepth
+        && !prefix.hasListMarker
+        && isClosingFence(line, prefix.firstNonSpace, inFence.ch, inFence.len)
+      ) {
         ranges.push([inFence.start, lineEnd]);
         inFence = null;
+        if (nl === -1) break;
+        offset = nextOffset;
+        continue;
+      } else {
+        inFence.prevLineEnd = lineEnd;
+        if (nl === -1) break;
+        offset = nextOffset;
+        continue;
       }
+    }
+
+    // Outside fence (including lines that just terminated an earlier quote/list container):
+    const openPos = prefix.hasListMarker ? prefix.contentPos : prefix.firstNonSpace;
+    const opened = parseOpeningFence(line, openPos);
+    if (opened) {
+      inFence = {
+        start: offset,
+        ch: opened.ch,
+        len: opened.len,
+        quoteDepth: prefix.quoteDepth,
+        listContentIndent: prefix.hasListMarker ? prefix.contentIndent : null,
+        prevLineEnd: lineEnd,
+      };
     }
 
     if (nl === -1) break;
@@ -849,26 +1026,224 @@ function fencedRanges(text: string): Array<[number, number]> {
   return ranges;
 }
 
-/** Locate HTML comments (`<!-- ... -->`, or unclosed `<!--` to EOF) outside already-taken ranges. */
-function htmlCommentRanges(text: string, taken: ReadonlyArray<[number, number]>): Array<[number, number]> {
-  const ranges: Array<[number, number]> = [];
-  const re = /<!--[\s\S]*?(?:-->|$)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const start = m.index;
-    const end = start + m[0].length;
-    if (!overlaps(start, end, taken)) {
-      ranges.push([start, end]);
+function mergeSortedRanges(ranges: ReadonlyArray<[number, number]>): Array<[number, number]> {
+  if (ranges.length <= 1) return ranges.map(([s, e]) => [s, e]);
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const out: Array<[number, number]> = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const last = out[out.length - 1]!;
+    if (cur[0] <= last[1]) {
+      if (cur[1] > last[1]) last[1] = cur[1];
+    } else {
+      out.push([cur[0], cur[1]]);
     }
   }
+  return out;
+}
+
+/** O(log K) overlap check against a sorted, disjoint interval list. */
+function overlapsSorted(start: number, end: number, sorted: ReadonlyArray<[number, number]>): boolean {
+  let lo = 0;
+  let hi = sorted.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const [s, e] = sorted[mid]!;
+    if (end <= s) hi = mid - 1;
+    else if (start >= e) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+/** Find next blank line (`\n[ \t]*\r?\n`) starting at or after `from`, returning the index of the first `\n`, or `limit`. */
+function nextBlankLineOffset(text: string, from: number, limit: number): number {
+  let p = from;
+  while (p < limit) {
+    const nl = text.indexOf("\n", p);
+    if (nl === -1 || nl >= limit) return limit;
+    let k = nl + 1;
+    while (k < limit && (text[k] === " " || text[k] === "\t" || text[k] === "\r")) k += 1;
+    if (k < limit && text[k] === "\n") return nl;
+    p = nl + 1;
+  }
+  return limit;
+}
+
+/**
+ * Strictly O(N) CommonMark inline backtick code span scanner:
+ * - Walks non-fenced gaps split by blank lines.
+ * - Pre-indexes backtick runs by length per paragraph so every opening run finds its
+ *   exact N-backtick closer in O(1) amortized time (zero quadratic scans).
+ */
+function scanInlineCodeSpans(
+  text: string,
+  fenced: ReadonlyArray<[number, number]>,
+  hubUrl: string | undefined,
+  maxScan: number,
+): { codeExcluded: Array<[number, number]>; hubMatches: ReplyTokenMatch[] } {
+  const codeExcluded: Array<[number, number]> = [];
+  const hubMatches: ReplyTokenMatch[] = [];
+
+  const scanParagraph = (pStart: number, pEnd: number) => {
+    const runs: Array<{ start: number; end: number; len: number }> = [];
+    const byLen = new Map<number, number[]>();
+    let i = pStart;
+    while (i < pEnd) {
+      if (text[i] === "`") {
+        let j = i + 1;
+        while (j < pEnd && text[j] === "`") j += 1;
+        const len = j - i;
+        const runIdx = runs.length;
+        runs.push({ start: i, end: j, len });
+        const bucket = byLen.get(len);
+        if (bucket) bucket.push(runIdx);
+        else byLen.set(len, [runIdx]);
+        i = j;
+      } else {
+        i += 1;
+      }
+    }
+    if (runs.length < 2) return;
+
+    const bucketCursor = new Map<number, number>();
+    let rIdx = 0;
+    while (rIdx < runs.length) {
+      const open = runs[rIdx]!;
+      const bucket = byLen.get(open.len)!;
+      let c = bucketCursor.get(open.len) ?? 0;
+      while (c < bucket.length && bucket[c]! <= rIdx) c += 1;
+      bucketCursor.set(open.len, c);
+      if (c < bucket.length) {
+        const closeRunIdx = bucket[c]!;
+        const close = runs[closeRunIdx]!;
+        const spanStart = open.start;
+        const spanEnd = close.end;
+        codeExcluded.push([spanStart, spanEnd]);
+        const inner = text.slice(open.end, close.start).trim();
+        if (!inner.includes("\n") && hubMatches.length < maxScan) {
+          const hub = extractHubFileId(inner, hubUrl);
+          if (hub) {
+            hubMatches.push({
+              kind: "hub_file",
+              start: spanStart,
+              end: spanEnd,
+              raw: text.slice(spanStart, spanEnd),
+              fileId: hub.fileId,
+              noRewrite: hub.isFullUrl,
+            });
+          }
+        }
+        rIdx = closeRunIdx + 1;
+      } else {
+        rIdx += 1;
+      }
+    }
+  };
+
+  // Walk non-fenced gaps using a monotonic cursor + monotonic newline cursor (strictly O(N)).
+  let nextNl = text.indexOf("\n");
+  const findNextBlankInGap = (from: number, limit: number): number => {
+    while (nextNl !== -1 && nextNl < from) nextNl = text.indexOf("\n", from);
+    let nl = nextNl;
+    while (nl !== -1 && nl < limit) {
+      let k = nl + 1;
+      while (k < limit && (text[k] === " " || text[k] === "\t" || text[k] === "\r")) k += 1;
+      if (k < limit && text[k] === "\n") {
+        nextNl = nl;
+        return nl;
+      }
+      nl = text.indexOf("\n", nl + 1);
+      nextNl = nl;
+    }
+    return limit;
+  };
+
+  let gapStart = 0;
+  for (let fi = 0; fi <= fenced.length; fi++) {
+    const gapEnd = fi < fenced.length ? fenced[fi]![0] : text.length;
+    if (gapStart < gapEnd) {
+      let segStart = gapStart;
+      while (segStart < gapEnd) {
+        const blank = findNextBlankInGap(segStart, gapEnd);
+        scanParagraph(segStart, blank);
+        if (blank >= gapEnd) break;
+        // Skip past the blank line (`\n[ \t]*\r?\n`).
+        let next = blank + 1;
+        while (next < gapEnd && (text[next] === " " || text[next] === "\t" || text[next] === "\r")) next += 1;
+        segStart = next < gapEnd && text[next] === "\n" ? next + 1 : blank + 1;
+      }
+    }
+    if (fi < fenced.length) gapStart = fenced[fi]![1];
+  }
+
+  return { codeExcluded, hubMatches };
+}
+
+/**
+ * Strictly O(N) HTML comment (`<!-- ... -->`) and `<pre>...</pre>` scanner run AFTER
+ * fenced code & inline code spans so `` `<!--` `` inside inline code is ignored.
+ * An unclosed `<!--` only spans to the end of its paragraph (next blank line).
+ */
+function scanHtmlAndPreExcluded(
+  text: string,
+  afterCode: ReadonlyArray<[number, number]>,
+): Array<[number, number]> {
+  let nextComment = text.indexOf("<!--");
+  const lower = text.includes("<") ? text.toLowerCase() : "";
+  let nextPre = lower ? lower.indexOf("<pre") : -1;
+  if (nextComment === -1 && nextPre === -1) return [];
+
+  const ranges: Array<[number, number]> = [];
+  let gapStart = 0;
+  for (let ci = 0; ci <= afterCode.length; ci++) {
+    const gapEnd = ci < afterCode.length ? afterCode[ci]![0] : text.length;
+    let pos = gapStart;
+    while (pos < gapEnd) {
+      if (nextComment !== -1 && nextComment < pos) nextComment = text.indexOf("<!--", pos);
+      if (nextPre !== -1 && nextPre < pos) nextPre = lower.indexOf("<pre", pos);
+      const validComment = nextComment !== -1 && nextComment < gapEnd;
+      const validPre = nextPre !== -1 && nextPre < gapEnd;
+      if (!validComment && !validPre) break;
+
+      if (validComment && (!validPre || nextComment < nextPre)) {
+        const commentIdx = nextComment;
+        const blankEnd = nextBlankLineOffset(text, commentIdx + 4, text.length);
+        const closeIdx = text.indexOf("-->", commentIdx + 4);
+        const end = closeIdx !== -1 && closeIdx < blankEnd ? closeIdx + 3 : blankEnd;
+        ranges.push([commentIdx, end]);
+        pos = end;
+      } else {
+        const preIdx = nextPre;
+        // Verify `<pre>` or `<pre ...>` tag boundary.
+        const nextCh = lower[preIdx + 4];
+        if (nextCh === ">" || nextCh === " " || nextCh === "\t" || nextCh === "\n" || nextCh === "\r") {
+          const openClose = text.indexOf(">", preIdx + 4);
+          if (openClose !== -1) {
+            const closePre = lower.indexOf("</pre>", openClose + 1);
+            const end = closePre !== -1 ? closePre + 6 : nextBlankLineOffset(text, openClose + 1, text.length);
+            ranges.push([preIdx, end]);
+            pos = end;
+            continue;
+          }
+        }
+        pos = preIdx + 4;
+      }
+    }
+    if (ci < afterCode.length) gapStart = afterCode[ci]![1];
+  }
+
   return ranges;
 }
 
-function overlaps(start: number, end: number, taken: ReadonlyArray<[number, number]>): boolean {
-  for (const [s, e] of taken) {
-    if (start < e && end > s) return true;
+function isEscapedByBackslash(text: string, index: number): boolean {
+  let count = 0;
+  let p = index - 1;
+  while (p >= 0 && text[p] === "\\") {
+    count += 1;
+    p -= 1;
   }
-  return false;
+  return (count & 1) === 1;
 }
 
 function isBareBoundaryChar(ch: string | undefined): boolean {
@@ -876,103 +1251,57 @@ function isBareBoundaryChar(ch: string | undefined): boolean {
 }
 
 /**
- * Scan reply text for attachment references (strict CommonMark-aware priority):
- *   1. Fenced code blocks (including quote/list-prefixed and unclosed fences) & HTML comments reserved first.
- *   2. Inline backtick code spans (exact N-backtick open/close, can span lines, never crosses a blank line)
- *      reserved SECOND so `` `[x](path)` ``, `` `` `[x](path)` `` ``, and multi-line code spans are NEVER
- *      parsed as Markdown links; only an inline span whose ENTIRE trimmed content is a single `/api/files/<id>`
- *      (single-line) is handled.
- *   3. Markdown links/images (`[name](target)` / `![name](target)`): handles BOTH `/api/files/<id>` and
- *      local paths (preserving `!` for images).
- *   4. Bare same-origin `http(s)://hub/api/files/<id>`: attach metadata ONLY (`noRewrite: true`).
- *   5. Bare relative `/api/files/<id>`: bounded on BOTH sides by start/end, whitespace, or CJK punctuation.
+ * Scan reply text for attachment references (strictly linear O(N) & CommonMark-aware):
+ *   0. Hard 256 KiB cap: texts > `REPLY_ATTACHMENTS_MAX_TEXT_BYTES` skip scanning immediately.
+ *   1. Fenced code blocks (`fencedRanges`: exact quote depth, list indent termination, no list-marker close).
+ *   2. Inline backtick code spans (O(N) per-paragraph N-backtick matching; exact single-line `/api/files/<id>` handled).
+ *   3. HTML comments (`<!-- ... -->`, unclosed stops at blank line) & `<pre>...</pre>` AFTER inline code.
+ *   4. Markdown links/images (`[name](target)` / `![name](target)`, skipping backslash-escaped `\[name](target)`).
+ *   5. Bare same-origin `http(s)://hub/api/files/<id>` (attach metadata ONLY, `noRewrite: true`).
+ *   6. Bare relative `/api/files/<id>` bounded on both sides by start/end, whitespace, or CJK punctuation.
  */
 export function scanReplyAttachmentRefs(
   text: string,
-  opts: { hubUrl?: string; maxScan?: number; windows?: boolean } = {},
+  opts: { hubUrl?: string; maxScan?: number; maxTextBytes?: number; windows?: boolean } = {},
 ): ReplyTokenMatch[] {
   if (!text) return [];
+  if (exceedsTextScanLimit(text, opts.maxTextBytes) !== null) return [];
+
   const maxScan = opts.maxScan ?? REPLY_ATTACHMENTS_MAX_SCAN;
   const windows = opts.windows ?? (process.platform === "win32");
-  const taken: Array<[number, number]> = fencedRanges(text);
-  for (const r of htmlCommentRanges(text, taken)) taken.push(r);
-  const found: ReplyTokenMatch[] = [];
+
+  // 1. Fenced code blocks (sorted, disjoint).
+  const fenced = fencedRanges(text);
+
+  // 2. Inline backtick code spans (O(N), before HTML comments so `` `<!--` `` does not open a comment).
+  const { codeExcluded, hubMatches } = scanInlineCodeSpans(text, fenced, opts.hubUrl, maxScan);
+  const afterCode = mergeSortedRanges([...fenced, ...codeExcluded]);
+
+  // 3. HTML comments (unclosed ends at blank line) & `<pre>...</pre>` outside fenced/inline code.
+  const htmlExcluded = scanHtmlAndPreExcluded(text, afterCode);
+  const excluded = htmlExcluded.length > 0 ? mergeSortedRanges([...afterCode, ...htmlExcluded]) : afterCode;
+
+  const found: ReplyTokenMatch[] = [...hubMatches];
+  const matchedSpans: Array<[number, number]> = found.map((m) => [m.start, m.end]);
 
   const push = (m: ReplyTokenMatch) => {
     if (found.length >= maxScan) return;
-    if (overlaps(m.start, m.end, taken)) return;
-    taken.push([m.start, m.end]);
+    if (overlapsSorted(m.start, m.end, excluded)) return;
+    for (const [s, e] of matchedSpans) {
+      if (m.start < e && m.end > s) return;
+    }
+    matchedSpans.push([m.start, m.end]);
     found.push(m);
   };
 
-  // 1. Reserve ALL inline backtick code spans (exact N-open / N-close, may span lines without blank lines).
-  let idx = 0;
-  while (idx < text.length) {
-    // Jump past any already-taken range containing idx.
-    const enclosing = taken.find(([s, e]) => idx >= s && idx < e);
-    if (enclosing) {
-      idx = enclosing[1];
-      continue;
-    }
-    if (text[idx] !== "`") {
-      idx += 1;
-      continue;
-    }
-    let openEnd = idx;
-    while (openEnd < text.length && text[openEnd] === "`") openEnd += 1;
-    const tickLen = openEnd - idx;
-
-    // Search for matching exact `tickLen` run without crossing a blank line or taken range.
-    let j = openEnd;
-    let closeStart = -1;
-    let closeEnd = -1;
-    while (j < text.length) {
-      if (overlaps(j, j + 1, taken)) break;
-      if (text[j] === "\n") {
-        // Blank line (`\n[ \t]*\r?\n`) terminates inline code search.
-        let k = j + 1;
-        while (k < text.length && (text[k] === " " || text[k] === "\t" || text[k] === "\r")) k += 1;
-        if (k < text.length && text[k] === "\n") break;
-        j += 1;
-        continue;
-      }
-      if (text[j] === "`") {
-        let runEnd = j;
-        while (runEnd < text.length && text[runEnd] === "`") runEnd += 1;
-        if (runEnd - j === tickLen) {
-          closeStart = j;
-          closeEnd = runEnd;
-          break;
-        }
-        j = runEnd;
-        continue;
-      }
-      j += 1;
-    }
-
-    if (closeStart !== -1) {
-      const start = idx;
-      const end = closeEnd;
-      const inner = text.slice(openEnd, closeStart).trim();
-      const hub = !inner.includes("\n") ? extractHubFileId(inner, opts.hubUrl) : null;
-      if (hub && found.length < maxScan) {
-        push({ kind: "hub_file", start, end, raw: text.slice(start, end), fileId: hub.fileId, noRewrite: hub.isFullUrl });
-      } else {
-        taken.push([start, end]);
-      }
-      idx = closeEnd;
-    } else {
-      idx = openEnd;
-    }
-  }
-
-  // 2. Markdown links & images: `![label](target)` or `[label](target)`
+  // 4. Markdown links & images: `![label](target)` or `[label](target)`
   const mdRe = /(!?)\[([^\]\n]{0,200})\]\(([^()\s]+)\)/g;
   let m: RegExpExecArray | null;
   while ((m = mdRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
     const end = start + m[0].length;
-    if (overlaps(start, end, taken)) continue;
+    if (overlapsSorted(start, end, excluded)) continue;
+    if (isEscapedByBackslash(text, start)) continue;
     const isImage = m[1] === "!";
     const label = m[2];
     const target = m[3];
@@ -987,25 +1316,25 @@ export function scanReplyAttachmentRefs(
     }
   }
 
-  // 3. Bare full same-origin HTTP(S) Hub URLs: attach ONLY, never rewrite text.
+  // 5. Bare full same-origin HTTP(S) Hub URLs: attach ONLY, never rewrite text.
   const bareFullHubRe = /https?:\/\/[^\s<>()[\]"'`，。、；：！？「」『』【】（）《》〈〉]+\/api\/files\/([A-Za-z0-9_-]{8,64})(?:\?[^#\s<>()[\]"'`，。、；：！？「」『』【】（）《》〈〉]*)?(?![/A-Za-z0-9_-])/g;
   while ((m = bareFullHubRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
     const raw = m[0].replace(/[.,;:!?)'"]+$/, "");
     const end = start + raw.length;
-    if (overlaps(start, end, taken)) continue;
+    if (overlapsSorted(start, end, excluded)) continue;
     const hub = extractHubFileId(raw, opts.hubUrl);
     if (hub && hub.isFullUrl) {
       push({ kind: "hub_file", start, end, raw, fileId: hub.fileId, noRewrite: true });
     }
   }
 
-  // 4. Bare relative `/api/files/<id>`: strictly bounded by start/end, whitespace, or CJK punctuation.
+  // 6. Bare relative `/api/files/<id>`: strictly bounded by start/end, whitespace, or CJK punctuation.
   const bareRelHubRe = /\/api\/files\/([A-Za-z0-9_-]{8,64})(?:\?[^#\s<>()[\]"'`，。、；：！？「」『』【】（）《》〈〉]*)?/g;
   while ((m = bareRelHubRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
     const end = start + m[0].length;
-    if (overlaps(start, end, taken)) continue;
+    if (overlapsSorted(start, end, excluded)) continue;
     const prevChar = start > 0 ? text[start - 1] : undefined;
     const nextChar = end < text.length ? text[end] : undefined;
     if (!isBareBoundaryChar(prevChar) || !isBareBoundaryChar(nextChar)) continue;
@@ -1142,6 +1471,10 @@ export interface PrepareBuiltinReplyAttachmentsOptions {
   budgetMs?: number;
   /** Per-file upload timeout in ms (default 120000ms). */
   uploadTimeoutMs?: number;
+  /** Max UTF-8 text bytes to scan (default 256 KiB); larger texts skip scanning untouched. */
+  maxTextBytes?: number;
+  /** Optional logger invoked when scanning is skipped (e.g. text exceeds 256 KiB; never includes text body). */
+  onSkip?: (info: { reason: "text_too_large"; bytes: number; limitBytes: number }) => void;
   windows?: boolean;
   existingAttachmentIds?: ReadonlySet<string>;
   fetch?: typeof fetch;
@@ -1160,6 +1493,7 @@ export interface PrepareBuiltinReplyAttachmentsResult {
   uploaded: number;
   failed: number;
   timedOut: boolean;
+  skippedTooLarge?: boolean;
 }
 
 export function escapeMarkdownLinkText(text: string): string {
@@ -1207,7 +1541,18 @@ export async function prepareBuiltinReplyAttachments(
     return { text: text ?? "", attachments: [], resolved: 0, uploaded: 0, failed: 0, timedOut: false };
   }
 
-  const refs = scanReplyAttachmentRefs(text, { hubUrl: opts.hubUrl, windows: opts.windows });
+  const maxTextBytes = opts.maxTextBytes ?? REPLY_ATTACHMENTS_MAX_TEXT_BYTES;
+  const overBytes = exceedsTextScanLimit(text, maxTextBytes);
+  if (overBytes !== null) {
+    if (opts.onSkip) {
+      opts.onSkip({ reason: "text_too_large", bytes: overBytes, limitBytes: maxTextBytes });
+    } else {
+      console.warn(`[reply-files] skipped attachment scan: text_bytes=${overBytes} exceeds limit=${maxTextBytes}`);
+    }
+    return { text, attachments: [], resolved: 0, uploaded: 0, failed: 0, timedOut: false, skippedTooLarge: true };
+  }
+
+  const refs = scanReplyAttachmentRefs(text, { hubUrl: opts.hubUrl, maxTextBytes, windows: opts.windows });
   if (refs.length === 0) {
     return { text, attachments: [], resolved: 0, uploaded: 0, failed: 0, timedOut: false };
   }

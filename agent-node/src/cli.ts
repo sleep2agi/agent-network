@@ -2684,6 +2684,9 @@ async function prepareReplyAttachments(text: string): Promise<PrepareBuiltinRepl
       includeHome: true,
       metaBudgetMs: REPLY_ATTACHMENTS_META_BUDGET_MS,
       uploadTimeoutMs: REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
+      onSkip: ({ bytes, limitBytes }) => {
+        warn(`[reply-files] skipped attachment scan: text_bytes=${bytes} exceeds limit=${limitBytes}`);
+      },
       probeMaxBytes: async () => {
         if (!AUTH_TOKEN) return undefined;
         const { probeHubStorageUploadLimit } = await import("./runtime/direct-storage");

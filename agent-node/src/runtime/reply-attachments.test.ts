@@ -15,6 +15,7 @@ import {
   prepareBuiltinReplyAttachments,
   readSafeLocalFile,
   REPLY_ATTACHMENTS_MAX_SCAN,
+  REPLY_ATTACHMENTS_MAX_TEXT_BYTES,
   resolveBuiltinUploadRoots,
   scanReplyAttachmentRefs,
   sniffMimeFromBytes,
@@ -929,5 +930,146 @@ describe("#5916 r29 review fixes (6 items + zero-copy Buffer)", () => {
       _readFdPath: () => join(grokSessionsDir, "session.json"),
     });
     expect(swapToNonMedia).toMatchObject({ ok: false, error: "disallowed_ext", message: "文件类型不允许" });
+  });
+});
+
+describe("#5916 r34 review fixes (fence depth/containers, inline vs HTML comment, O(N) perf + 256KB cap)", () => {
+  test("r34 #1: closing fence requires exact quote depth and rejects list-prefixed lines", async () => {
+    let uploads = 0;
+    const cases = [
+      `\`\`\`\n> \`\`\`\n[x](${workPdf})\n\`\`\``,
+      `\`\`\`\n- \`\`\`\n[x](${workPdf})\n\`\`\``,
+      `> \`\`\`\n> > \`\`\`\n> [x](${workPdf})\n> \`\`\``,
+      `\`\`\`\n[未闭合无前缀](${workPdf})`,
+    ];
+    for (const text of cases) {
+      expect(scanReplyAttachmentRefs(text)).toEqual([]);
+      const res = await prepareBuiltinReplyAttachments(text, {
+        hubUrl: "https://hub.example.test",
+        authToken: "ntok_test",
+        allowedRoots: [workDir],
+        uploadBytes: async () => { uploads += 1; return null; },
+      });
+      expect(res.uploaded).toBe(0);
+      expect(res.text).toBe(text);
+    }
+    expect(uploads).toBe(0);
+  });
+
+  test("r34 #2a: blockquote ending closes an unclosed quoted fence so following links upload", async () => {
+    const text = `> \`\`\`\n> code\n\n[报告](${workPdf})`;
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r34q000000000001", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(res.uploaded).toBe(1);
+    expect(res.text).toBe("> ```\n> code\n\n[报告](/api/files/r34q000000000001)");
+  });
+
+  test("r34 #2b: under-indented non-blank line terminates a list-item fence so following links upload", async () => {
+    const text = `- \`\`\`\n  code\n\nafter\n\n[报告](${workPdf})`;
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r34l000000000001", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(res.uploaded).toBe(1);
+    expect(res.text).toBe("- ```\n  code\n\nafter\n\n[报告](/api/files/r34l000000000001)");
+  });
+
+  test("r34 #2c: inline code `<!--` does not open an HTML comment; unclosed <!-- stops at blank line", async () => {
+    const tInline = `行内代码写了 \`<!--\` 不吞正文，见 [报告](${workPdf})`;
+    const r1 = await prepareBuiltinReplyAttachments(tInline, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r34c000000000001", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(r1.uploaded).toBe(1);
+    expect(r1.text).toBe("行内代码写了 `<!--` 不吞正文，见 [报告](/api/files/r34c000000000001)");
+
+    const tUnclosed = `<!-- 未闭合注释 [不传](${workPdf})\n\n下一段 [要传](${workPdf})`;
+    const r2 = await prepareBuiltinReplyAttachments(tUnclosed, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r34c000000000002", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(r2.uploaded).toBe(1);
+    expect(r2.text).toBe(`<!-- 未闭合注释 [不传](${workPdf})\n\n下一段 [要传](/api/files/r34c000000000002)`);
+  });
+
+  const measureLinear = (makeInput: (size: number) => string, baseSize: number) => {
+    // Warm up JIT once before measuring.
+    scanReplyAttachmentRefs(makeInput(Math.min(baseSize, 1024)));
+    const s1 = makeInput(baseSize);
+    const s2 = makeInput(baseSize * 2);
+    const reps = 5;
+    let t1 = Infinity;
+    let t2 = Infinity;
+    for (let i = 0; i < reps; i++) {
+      const a0 = performance.now();
+      scanReplyAttachmentRefs(s1);
+      t1 = Math.min(t1, performance.now() - a0);
+      const b0 = performance.now();
+      scanReplyAttachmentRefs(s2);
+      t2 = Math.min(t2, performance.now() - b0);
+    }
+    return { t1, t2 };
+  };
+
+  test("r34 #3a: 64KB repeated `a` inline code scans linearly (<1s, doubling <=3x)", () => {
+    const { t1, t2 } = measureLinear((n) => "`a` ".repeat(n), 8_000); // 32KB vs 64KB
+    expect(t2).toBeLessThan(1_000);
+    // Floor denominator at 1ms so sub-millisecond jitter never flakes a ratio check.
+    expect(t2 / Math.max(t1, 1)).toBeLessThanOrEqual(3);
+  });
+
+  test("r34 #3b: 60KB repeated `> ` blockquote prefix scans linearly (<1s, doubling <=3x)", () => {
+    const { t1, t2 } = measureLinear((n) => "> ".repeat(n) + "x", 15_000); // 30KB vs 60KB
+    expect(t2).toBeLessThan(1_000);
+    expect(t2 / Math.max(t1, 1)).toBeLessThanOrEqual(3);
+  });
+
+  test("r34 #3c: 64KB repeated ``` fence lines scan linearly (<1s, doubling <=3x)", () => {
+    const { t1, t2 } = measureLinear((n) => "```\n".repeat(n), 8_000); // 32KB vs 64KB
+    expect(t2).toBeLessThan(1_000);
+    expect(t2 / Math.max(t1, 1)).toBeLessThanOrEqual(3);
+  });
+
+  test("r34 #3d + bonus: >256KB text skips scan & logs without body; escaped links and <pre> ignored", async () => {
+    const skippedLogs: Array<{ reason: string; bytes: number; limitBytes: number }> = [];
+    let uploads = 0;
+    const hugeText = `${"x".repeat(REPLY_ATTACHMENTS_MAX_TEXT_BYTES + 16)} [大文](${workPdf})`;
+    const rHuge = await prepareBuiltinReplyAttachments(hugeText, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      onSkip: (info) => skippedLogs.push(info),
+      uploadBytes: async () => { uploads += 1; return null; },
+    });
+    expect(uploads).toBe(0);
+    expect(rHuge.skippedTooLarge).toBe(true);
+    expect(rHuge.attachments).toEqual([]);
+    expect(rHuge.text).toBe(hugeText);
+    expect(skippedLogs).toEqual([{
+      reason: "text_too_large",
+      bytes: Buffer.byteLength(hugeText, "utf8"),
+      limitBytes: REPLY_ATTACHMENTS_MAX_TEXT_BYTES,
+    }]);
+
+    // Escaped link `\[x](path)` and `<pre>[x](path)</pre>` ignored; double-backslash `\\[x](path)` still uploads.
+    const tBonus = `转义 \\[不传](${workPdf}) 与 <pre>[不传2](${workPdf})</pre> 与 \\\\[要传](${workPdf})`;
+    const rBonus = await prepareBuiltinReplyAttachments(tBonus, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async (f) => ({ type: "file", file_id: "r34b000000000001", name: f.name, mime: f.mime, size: f.size }),
+    });
+    expect(rBonus.uploaded).toBe(1);
+    expect(rBonus.text).toBe(`转义 \\[不传](${workPdf}) 与 <pre>[不传2](${workPdf})</pre> 与 \\\\[要传](/api/files/r34b000000000001)`);
   });
 });
