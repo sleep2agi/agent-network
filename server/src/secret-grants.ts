@@ -20,6 +20,7 @@ import {
   isValidSecretDeliveryMode,
   looksLikeSecretPlaintext,
   normalizeSecretDescription,
+  normalizeSecretGroupName,
   VaultError,
   vaultDelete,
   vaultGet,
@@ -27,6 +28,7 @@ import {
   vaultListKeys,
   vaultSetDeliveryMode,
   vaultSetDescription,
+  vaultSetGroupName,
   type SecretDeliveryMode,
 } from "./vault.js";
 
@@ -1167,6 +1169,69 @@ export function updateSecretMeta(
       key: updated.key,
       description: updated.description,
       description_updated_at: updated.description_updated_at,
+      updated_at: updated.updated_at,
+    };
+  });
+}
+
+/**
+ * Update group_name on a network vault key (#5924 PR A):
+ *   1. Strictly owner-only (independent from PATCH /meta so rolling back never touches description);
+ *   2. Rejects (never strips) control/zero-width/bidi characters; NFC + trim, <= 40 Unicode code points;
+ *   3. Guarded against accidental secret pasting: heuristic + cross-key comparison against ALL vault secrets
+ *      in this network; fails closed if vault decryption fails (clearing to null stays allowed);
+ *   4. Does NOT bump version, updated_at, description, or description_updated_at;
+ *   5. Writes strict value-free audit log (`group_len=N` / `group_cleared`) atomically inside a transaction.
+ */
+export function updateSecretGroup(
+  h: Human,
+  vaultKey: string,
+  input: { group_name: unknown },
+) {
+  const refusal = authorizeOwner(h);
+  if (refusal) return refusal;
+  const networkId = h.networkId!;
+  if (!validScopedSecretKey(vaultKey)) return denied("invalid_secret_key");
+  const parsed = normalizeSecretGroupName(input?.group_name);
+  if (!parsed.ok) return denied(parsed.error);
+  const groupName = parsed.value;
+  if (groupName && looksLikeSecretPlaintext(groupName)) {
+    return denied("group_name_looks_like_secret");
+  }
+
+  return db.transaction(() => {
+    const existing = vaultGetMeta(networkId, vaultKey);
+    if (!existing) return denied("vault_key_missing");
+    if (groupName) {
+      const allKeys = vaultListKeys(networkId);
+      for (const k of allKeys) {
+        let secretVal: string | null;
+        try {
+          secretVal = vaultGet(networkId, k);
+        } catch (e) {
+          return denied(e instanceof VaultError ? e.code : "secret_leak_check_unavailable");
+        }
+        if (secretVal && descriptionMatchesSecretValue(groupName, secretVal)) {
+          return denied("group_name_contains_secret");
+        }
+      }
+    }
+    const updated = vaultSetGroupName(networkId, vaultKey, groupName);
+    if (!updated) return denied("vault_key_missing");
+    recordSecretAudit({
+      networkId,
+      actorId: h.userId,
+      actorKind: "human",
+      action: "secret_meta_update",
+      vaultKey,
+      version: existing.version,
+      detail: groupName ? `group_len=${[...groupName].length}` : "group_cleared",
+    }, { strict: true });
+    return {
+      ok: true as const,
+      network_id: networkId,
+      key: updated.key,
+      group_name: updated.group_name,
       updated_at: updated.updated_at,
     };
   });

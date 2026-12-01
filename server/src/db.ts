@@ -1070,6 +1070,7 @@ db.exec(`
     delivery_mode          TEXT NOT NULL DEFAULT 'disk_0600',
     description            TEXT,
     description_updated_at BIGINT,
+    group_name             TEXT,
     created_at             BIGINT NOT NULL,
     updated_at             BIGINT NOT NULL,
     PRIMARY KEY (network_id, key)
@@ -1093,6 +1094,7 @@ for (const [col, ddl] of [
   ["delivery_mode", "ALTER TABLE network_secrets ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"],
   ["description", "ALTER TABLE network_secrets ADD COLUMN description TEXT"],
   ["description_updated_at", "ALTER TABLE network_secrets ADD COLUMN description_updated_at BIGINT"],
+  ["group_name", "ALTER TABLE network_secrets ADD COLUMN group_name TEXT"],
 ] as const) {
   try {
     db.exec(ddl);
@@ -1101,11 +1103,11 @@ for (const [col, ddl] of [
   }
 }
 export function checkVaultSchemaColumns(
-  targetDb: { get: <T = any>(sql: string, ...params: any[]) => T | undefined } = db,
+  targetDb: { get: <T = any>(sql: string, ...params: any[]) => T | null | undefined } = db,
 ): { ok: boolean; error?: string } {
   try {
     targetDb.get(
-      "SELECT version, fingerprint, delivery_mode, description, description_updated_at FROM network_secrets WHERE 1 = 0",
+      "SELECT version, fingerprint, delivery_mode, description, description_updated_at, group_name FROM network_secrets WHERE 1 = 0",
     );
     return { ok: true };
   } catch (e) {

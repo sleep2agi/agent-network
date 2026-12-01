@@ -131,9 +131,19 @@ export function isMissingDescriptionColumnError(err: unknown): boolean {
     || /column\s+"?description"?\s+does not exist/i.test(msg);
 }
 
+/** Only tolerate legacy test fixtures missing network_secrets.group_name; all other DB errors fail closed. */
+export function isMissingGroupNameColumnError(err: unknown): boolean {
+  const code = (err as any)?.code;
+  const msg = String((err as any)?.message ?? err ?? "");
+  if (code === "42703" && /\bgroup_name\b/i.test(msg)) return true;
+  return /no such column:\s*group_name\b/i.test(msg)
+    || /column\s+"?group_name"?\s+does not exist/i.test(msg);
+}
+
 export function vaultUpsert(networkId: string, key: string, plaintext: string): { version: number; fingerprint: string } {
   // P1-⑤ Repro CC: Reject saving a secret value that matches ANY existing key description in this network
   // (prevents pre-seeding a description with a secret value and then rotating/saving the secret to match it).
+  let descColMissing = false;
   try {
     const descRows = db.all<{ key: string; description: string | null }>(
       "SELECT key, description FROM network_secrets WHERE network_id = ?1 AND description IS NOT NULL AND description != ''",
@@ -151,7 +161,28 @@ export function vaultUpsert(networkId: string, key: string, plaintext: string): 
   } catch (e) {
     if (e instanceof VaultError) throw e;
     if (!isMissingDescriptionColumnError(e)) throw e;
+    descColMissing = true;
     // Older test fixtures without description column fall through safely.
+  }
+  // #5924 PR A: Same back-check against existing key group_name values in this network.
+  try {
+    const groupRows = db.all<{ key: string; group_name: string | null }>(
+      "SELECT key, group_name FROM network_secrets WHERE network_id = ?1 AND group_name IS NOT NULL AND group_name != ''",
+      networkId,
+    );
+    for (const row of groupRows) {
+      if (row.group_name && descriptionMatchesSecretValue(row.group_name, plaintext)) {
+        throw new VaultError(
+          "group_name_contains_secret",
+          `An existing key group_name (${row.key}) in this network matches this secret value; clear or rename the group before saving.`,
+          { conflict_key: row.key },
+        );
+      }
+    }
+  } catch (e) {
+    if (e instanceof VaultError) throw e;
+    if (!isMissingGroupNameColumnError(e) && !(descColMissing && isMissingDescriptionColumnError(e))) throw e;
+    // Older test fixtures without group_name column fall through safely.
   }
   const enc = encryptSecret(plaintext);
   const fingerprint = secretValueFingerprint(plaintext);
@@ -186,9 +217,28 @@ export function vaultUpsert(networkId: string, key: string, plaintext: string): 
 export type SecretDeliveryMode = "disk_0600" | "memory_only";
 
 export const MAX_SECRET_DESCRIPTION_LEN = 200;
+export const MAX_SECRET_GROUP_NAME_LEN = 40;
 
 export function isValidSecretDeliveryMode(v: unknown): v is SecretDeliveryMode {
   return v === "disk_0600" || v === "memory_only";
+}
+
+// #5924 PR A: Reject (never silently strip) C0/C1 control chars (incl. \t/\n/\r), soft hyphen,
+// zero-width/word-joiner/BOM chars, and Unicode bidi control/override/isolate chars in group names.
+const FORBIDDEN_GROUP_NAME_CHARS_RE = /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/;
+
+export function normalizeSecretGroupName(
+  raw: unknown,
+): { ok: true; value: string | null } | { ok: false; error: "invalid_group_name" | "group_name_too_long" } {
+  if (raw === null) return { ok: true, value: null };
+  if (typeof raw !== "string") return { ok: false, error: "invalid_group_name" };
+  if (FORBIDDEN_GROUP_NAME_CHARS_RE.test(raw)) return { ok: false, error: "invalid_group_name" };
+  const normalized = raw.normalize("NFC").trim();
+  if (!normalized) return { ok: true, value: null };
+  if ([...normalized].length > MAX_SECRET_GROUP_NAME_LEN) {
+    return { ok: false, error: "group_name_too_long" };
+  }
+  return { ok: true, value: normalized };
 }
 
 // P2-⑦ (Repro CH) + follow-up #1: Strip C0/C1 control characters, soft hyphen (U+00AD),
@@ -260,6 +310,7 @@ export function vaultGetMeta(networkId: string, key: string): {
   delivery_mode: SecretDeliveryMode;
   description: string | null;
   description_updated_at: number | null;
+  group_name: string | null;
   updated_at: number | null;
 } | null {
   const row = db.get<{
@@ -269,9 +320,10 @@ export function vaultGetMeta(networkId: string, key: string): {
     delivery_mode: string | null;
     description: string | null;
     description_updated_at: number | null;
+    group_name: string | null;
     updated_at: number | null;
   }>(
-    "SELECT key, version, fingerprint, delivery_mode, description, description_updated_at, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+    "SELECT key, version, fingerprint, delivery_mode, description, description_updated_at, group_name, updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
     networkId, key,
   );
   if (!row) return null;
@@ -282,6 +334,7 @@ export function vaultGetMeta(networkId: string, key: string): {
     delivery_mode: row.delivery_mode === "memory_only" ? "memory_only" : "disk_0600",
     description: typeof row.description === "string" && row.description.trim() ? row.description : null,
     description_updated_at: row.description_updated_at !== null && row.description_updated_at !== undefined ? Number(row.description_updated_at) : null,
+    group_name: typeof row.group_name === "string" && row.group_name.trim() ? row.group_name : null,
     updated_at: row.updated_at !== null && row.updated_at !== undefined ? Number(row.updated_at) : null,
   };
 }
@@ -307,6 +360,29 @@ export function vaultSetDescription(
     key,
     description,
     description_updated_at: now,
+    updated_at: existing.updated_at !== null && existing.updated_at !== undefined ? Number(existing.updated_at) : null,
+  };
+}
+
+/** Update group_name ONLY (does NOT touch description, description_updated_at, version, updated_at, or trigger node re-sync). */
+export function vaultSetGroupName(
+  networkId: string,
+  key: string,
+  groupName: string | null,
+): { key: string; group_name: string | null; updated_at: number | null } | null {
+  const existing = db.get<{ updated_at: number | null }>(
+    "SELECT updated_at FROM network_secrets WHERE network_id = ?1 AND key = ?2",
+    networkId, key,
+  );
+  if (!existing) return null;
+  const r: any = db.run(
+    "UPDATE network_secrets SET group_name = ?1 WHERE network_id = ?2 AND key = ?3",
+    [groupName, networkId, key],
+  );
+  if ((r?.changes ?? 0) <= 0) return null;
+  return {
+    key,
+    group_name: groupName,
     updated_at: existing.updated_at !== null && existing.updated_at !== undefined ? Number(existing.updated_at) : null,
   };
 }

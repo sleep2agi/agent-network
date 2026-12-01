@@ -302,6 +302,11 @@ describe("ANet Hub — 保险库密钥用途描述", () => {
       expect(stillMissing.error).toMatch(/description_updated_at/i);
 
       legacySqlite.exec("ALTER TABLE network_secrets ADD COLUMN description_updated_at BIGINT");
+      const missingGroup = checkVaultSchemaColumns(fakeDb);
+      expect(missingGroup.ok).toBe(false);
+      expect(missingGroup.error).toMatch(/group_name/i);
+
+      legacySqlite.exec("ALTER TABLE network_secrets ADD COLUMN group_name TEXT");
       expect(checkVaultSchemaColumns(fakeDb)).toEqual({ ok: true });
     } finally {
       legacySqlite.close();
