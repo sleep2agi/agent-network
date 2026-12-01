@@ -5837,13 +5837,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "secret_admin_required", required_role: "admin", caller_role: callerRole }) }] };
       }
       const effectiveCopySecrets = copy_secrets !== undefined ? copy_secrets : isSecretAdmin;
-      const createRow = db.get<{ daemon_node_id: string; runtime: string; model: string | null; flags_json: string; child_name: string }>(
+      const succeededCreateRow = db.get<{ daemon_node_id: string; runtime: string; model: string | null; flags_json: string; child_name: string }>(
         `SELECT daemon_node_id, runtime, model, flags_json, child_name
            FROM node_create_requests
           WHERE child_node_id = ?1 AND network_id = ?2 AND status = 'succeeded'
           ORDER BY created_at DESC LIMIT 1`,
         source_node_id, source.network_id || effectiveNetId || "default",
-      ) ?? adoptedCloneSourceRow(source_node_id, source.network_id || effectiveNetId || "default", source.runtime ?? null, source.alias || source.node_name || "");
+      );
+      const createRow = succeededCreateRow
+        ?? adoptedCloneSourceRow(source_node_id, source.network_id || effectiveNetId || "default", source.runtime ?? null, source.alias || source.node_name || "");
       const net = source.network_id || effectiveNetId || "default";
       const nameRows = db.all<{ alias: string | null; node_name: string | null }>(
         `SELECT alias, node_name FROM nodes WHERE network_id = ?1`,
@@ -5863,6 +5865,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const facts = factsFromRows({
         node: source,
         createRow: createRow ?? null,
+        hasSucceededCreateRow: Boolean(succeededCreateRow),
         existingNames,
         inflightNames: inflight,
       });
