@@ -94,7 +94,8 @@ if ! grep -q '^FAIL e) 5 个网络 × 20 进程.*同一个盐' "$mut_log"; then
   echo "FAIL mutation: 红在别处（不是「同一个盐」那条），不算变红证据"
   exit 1
 fi
-if ! grep -qE 'distinct=[2-9]' "$mut_log"; then
+# distinct 可能是两位数（12/15…），正则要覆盖任意 ≥2 的整数。
+if ! grep -qE 'distinct=([2-9]|[1-9][0-9]+)( |$)' "$mut_log"; then
   echo "FAIL mutation: 「同一个盐」红了但 distinct<2（不是并发覆盖造成的）"
   exit 1
 fi
