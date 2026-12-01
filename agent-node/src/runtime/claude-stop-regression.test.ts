@@ -27,6 +27,7 @@ function setup(query: Query) {
   const stopReply = slice("  } catch (err: any) {", "    // #2028", "  const stopTurn = new UserStoppedTurn(taskId);");
   const state = slice("let currentClaudeAbort:", "// Only actual runtime", "let currentClaudeAbort:");
   const logs: string[] = [];
+  const ingested: unknown[] = [];
   const seams = {
     query, withTimeout, TimeoutError, startIdleWatchdog, isTurnAbort, capacityRetryDecision,
     claudeAuthRetryDecision, claudeThrownErrorDisposition, classifyRuntimeResult,
@@ -38,7 +39,7 @@ function setup(query: Query) {
     log: (line: string) => logs.push(line),
     // #5910 —— 消息循环里多了一次只读采集（不参与结果）；这个切片在 new Function 里跑，
     // 必须把这个符号显式喂进来，否则整条 claude 路径会报 "is not defined"。
-    ingestClaudeProviderMessage: () => false,
+    ingestClaudeProviderMessage: (m: unknown) => { ingested.push(m); return false; },
     // Keep the production retry loop, but don't sleep if the regression reappears.
     setTimeout: (run: () => void) => queueMicrotask(run),
   };
@@ -62,11 +63,12 @@ function setup(query: Query) {
     }
   `);
   const node = new Function(...Object.keys(seams), script + "\nreturn { run, task, interrupt };")(...Object.values(seams));
-  return { ...node, logs } as {
+  return { ...node, logs, ingested } as {
     run(): Promise<string>;
     task(turn: UserStoppedTurn): Promise<unknown>;
     interrupt(): Promise<{ ok: boolean; interrupted: boolean; reason?: string }>;
     logs: string[];
+    ingested: unknown[];
   };
 }
 
@@ -121,4 +123,17 @@ test("#5759 idle stop returns no_active_turn after Claude success, failure or us
     }
     expect(await node.interrupt()).toEqual({ ok: false, interrupted: false, reason: "no_active_turn" });
   }
+});
+
+test("#5910 真消息循环（假 SDK 迭代器）把 rate_limit_event 喂给采集", async () => {
+  const event = {
+    type: "rate_limit_event",
+    rate_limit_info: { status: "allowed", rateLimitType: "five_hour", utilization: 0.5 },
+  };
+  const node = setup(async function* () {
+    yield event;
+    yield { type: "result", subtype: "success", result: "ok" };
+  });
+  await node.task(new UserStoppedTurn("task"));
+  expect(node.ingested.some((m: any) => m?.type === "rate_limit_event")).toBe(true);
 });

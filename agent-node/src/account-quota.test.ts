@@ -207,10 +207,13 @@ describe("mergeWindowReadings（协议 §3 合并口径）", () => {
     expect(mergeWindowReadings(old, fresh)).toEqual(fresh);
     expect(mergeWindowReadings(fresh, old)).toEqual(fresh);
   });
-  test("任一侧缺 resets_at ⇒ 取 observed_at 较新那条", () => {
+  test("任一侧缺 resets_at ⇒ 无法证明是同一窗口，但同 kind 仍按协议合并：百分比取较高、observed_at 取较新", () => {
+    // 负责人 2026-12-01 第 3 轮：allowed 0.9 → rejected（不带 utilization）不能把 90% 洗回 10%。
     const older = win({ used_percent: 90, resets_at: null, observed_at: iso(-30) });
     const newer = win({ used_percent: 10, resets_at: null, observed_at: iso(0) });
-    expect(mergeWindowReadings(older, newer)).toEqual(newer);
+    const merged = mergeWindowReadings(older, newer);
+    expect(merged.used_percent).toBe(90);
+    expect(merged.observed_at).toBe(iso(0));
   });
   test("同百分比同 resets_at ⇒ 取 observed_at 较新那条", () => {
     const a = win({ observed_at: iso(-5) });

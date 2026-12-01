@@ -240,22 +240,34 @@ export function buildAccountQuota(input: BuildAccountQuotaInput): AccountQuota |
 }
 
 /**
- * 两条窗口读数合并（多节点 / 多事件按 kind 累积；协议 §3）：
- *   - `resets_at` 相差 ≤2 分钟 ⇒ 视为同一窗口，取**较高** used_percent（保守，宁可早提示）；
- *   - 相差 >2 分钟 ⇒ 取 `resets_at` **更晚**那条，旧窗口整体丢弃；
- *   - 任一侧 `resets_at` 缺失 ⇒ 取 `observed_at` 更新的那条。
+ * 两条窗口读数合并（多节点 / 多事件按 kind 累积；协议 §3 + 负责人 2026-12-01 第 3 轮）：
+ *   - 选「底座」：`resets_at` 相差 ≤2 分钟 ⇒ 同一窗口，取较高 used_percent 那条；
+ *     相差 >2 分钟 ⇒ 取 `resets_at` 更晚那条；任一侧缺失 ⇒ 取 `observed_at` 更新的那条；
+ *   - 叠加字段：`status` 取**更重**（exhausted > ok > unknown），`used_percent` 取**较高**的非空值，
+ *     `observed_at` 取**较新**；`exhausted` 且没有百分比时保持 null（不补 100）。
  */
 export function mergeWindowReadings(a: QuotaWindow, b: QuotaWindow): QuotaWindow {
   const aReset = a.resets_at ? Date.parse(a.resets_at) : NaN;
   const bReset = b.resets_at ? Date.parse(b.resets_at) : NaN;
+  let base: QuotaWindow;
   if (Number.isFinite(aReset) && Number.isFinite(bReset)) {
     const gapMin = Math.abs(aReset - bReset) / 60000;
-    if (gapMin <= 2) return pickHigher(a, b);
-    return aReset > bReset ? a : b;
+    if (gapMin > 2) {
+      // 不同窗口：旧窗口整体丢弃，不把两轮读数混在一起。
+      return aReset > bReset ? a : b;
+    }
+    base = pickHigher(a, b);
+  } else {
+    base = Date.parse(a.observed_at) >= Date.parse(b.observed_at) ? a : b;
   }
-  const aSeen = Date.parse(a.observed_at);
-  const bSeen = Date.parse(b.observed_at);
-  return aSeen >= bSeen ? a : b;
+  return {
+    kind: base.kind,
+    // 同一窗口：只有一边有百分比时保留那个值；两边都没有就是 null。
+    used_percent: maxPercent(a.used_percent, b.used_percent),
+    resets_at: base.resets_at ?? a.resets_at ?? b.resets_at,
+    status: heavierStatus(a.status, b.status),
+    observed_at: laterObservedAt(a.observed_at, b.observed_at),
+  };
 }
 
 function pickHigher(a: QuotaWindow, b: QuotaWindow): QuotaWindow {
@@ -265,10 +277,30 @@ function pickHigher(a: QuotaWindow, b: QuotaWindow): QuotaWindow {
   return aPct > bPct ? a : b;
 }
 
+function maxPercent(a: number | null, b: number | null): number | null {
+  if (a === null && b === null) return null;
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
+}
+
+const STATUS_RANK: Record<QuotaWindowStatus, number> = { unknown: 0, ok: 1, exhausted: 2 };
+
+function heavierStatus(a: QuotaWindowStatus, b: QuotaWindowStatus): QuotaWindowStatus {
+  return STATUS_RANK[a] >= STATUS_RANK[b] ? a : b;
+}
+
+function laterObservedAt(a: string, b: string): string {
+  return Date.parse(a) >= Date.parse(b) ? a : b;
+}
+
 /**
  * Codex 官方结构化读数（`account/rateLimits/read` 与 rollout `token_count.rate_limits` 同形）：
  * `{ primary: { used_percent, windowDurationMins, resets_at|resets_in_seconds }, secondary: {…} }`
  * → primary 5h / secondary 本周；只认 0..100 的 used_percent，其它值整窗丢弃。
+ * ⚠️ 字段名来源：任务卡 `#5910` 的采集原则 + 4 号的静态核实；**我本人没有拿到官方类型定义或
+ * 脱敏样例**，`used_percent` 与 `windowDurationMins/resets_in_seconds` 混用了两种命名 — 这一条
+ * 在拿到样例前按「没验」处理（负责人 2026-12-01 第 3 轮）。
  */
 export function codexRateLimitsToWindows(rateLimits: unknown, now: Date = new Date()): QuotaWindow[] {
   if (!rateLimits || typeof rateLimits !== "object") return [];

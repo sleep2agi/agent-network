@@ -1,10 +1,11 @@
 // #5910 PR1 —— 账号额度的**进程内采集状态**（Node 侧接线用）。
 //
-// 只做三件事：
-//   1. 把 runtime 事件里的读数（Claude `rate_limit_event` / Codex `rate_limits`）归一成窗口，
-//      按 kind 合并（协议 §3：同一窗口取较高 used_pct）；
-//   2. 记住 Hub 随 `report_status` 返回体下发的每网络盐（只认 64 位小写 hex）；
-//   3. 给心跳的 `config_snapshot.account_quota` 提供一个确定形状的字段。
+// 行为以 PR #4037 正文的「四条说明」为准：
+//   1. 盐只在拿到合法值时写；换 Hub / 换网络才清；无盐返回不动盐。
+//   2. 过期窗口不再上报；外层 observed_at 用读数时间，不用 now。
+//   3. 同窗口合并：status 取更重，百分比取较高，observed_at 取较新；exhausted 不补 100。
+//   4. 只收 `type === "rate_limit_event"`；ingest 外包 try/catch；进程第一次带快照的上报
+//      没读数就明确报 null（不支持的 runtime 也报）；账号变化先清窗口；API Key 报 api_key。
 //
 // 红线：不落盘、不进日志、不读任何登录文件；没有账号标识时 fingerprint 就是 null。
 
@@ -28,32 +29,89 @@ interface ProviderState {
   source: AccountQuotaSource;
   rawAccountId: string | null;
   accountEmail: string | null;
+  /** 最近一次合并读数的时刻（ms）—— 外层 observed_at 用它，不用 now。 */
   updatedAt: number;
 }
 
-const states = new Map<AccountProviderKind, ProviderState>();
-let hubSalt: string | null = null;
+export interface QuotaHubIdentity {
+  serverUrl: string;
+  networkId: string;
+}
 
-/** Hub 下发的盐：不是 64 位小写 hex 就当没有（fingerprint 会因此为 null）。 */
-export function setAccountQuotaHubSalt(raw: unknown): void {
-  hubSalt = acceptHubAccountSalt(raw);
+const states = new Map<AccountProviderKind, ProviderState>();
+/** 盐 + 它的来源；来源变了才清（说明 1）。 */
+let salt: { value: string; key: string } | null = null;
+/** 进程内是否已经有过一次「带快照的上报」（说明 4：只有第一次允许明确报 null）。 */
+let firstSnapshotSent = false;
+
+const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+function identityKey(identity: QuotaHubIdentity): string {
+  return `${identity.serverUrl}\n${identity.networkId}`;
+}
+
+/**
+ * `report_status` 的返回体带盐（每网络懒生成）。
+ *   · 合法盐 → 写入，并记住来源；
+ *   · 来源（Hub / 网络）变了 → 先清旧盐；
+ *   · 没有合法盐（draining / 老 Hub / 失败返回体）→ **不动**。
+ */
+export function noteAccountQuotaReportResult(result: unknown, identity?: QuotaHubIdentity | null): void {
+  const key = identity ? identityKey(identity) : null;
+  if (key && salt && salt.key !== key) salt = null;
+  const raw = result && typeof result === "object" ? (result as Record<string, unknown>).quota_salt : undefined;
+  const value = acceptHubAccountSalt(raw);
+  if (value && key) salt = { value, key };
 }
 
 export function currentAccountQuotaHubSalt(): string | null {
-  return hubSalt;
+  return salt?.value ?? null;
+}
+
+/** runtime → provider；apiKeyMode 时一律 api_key（说明 4）。 */
+export function accountQuotaProviderForRuntime(
+  runtime: string | null | undefined,
+  opts: { apiKeyMode?: boolean } = {},
+): AccountProviderKind | null {
+  if (opts.apiKeyMode) return "api_key";
+  const r = String(runtime ?? "");
+  if (r.startsWith("claude")) return "claude";
+  if (r.startsWith("codex")) return "codex";
+  if (r.includes("antigravity")) return "antigravity";
+  return null;
+}
+
+/** 用 API Key / 自定义 base URL 的节点不是订阅账号（说明 4）。 */
+export function accountQuotaApiKeyMode(env: NodeJS.ProcessEnv = process.env): boolean {
+  const has = (name: string) => {
+    const v = env[name];
+    return typeof v === "string" && v.trim().length > 0;
+  };
+  return has("ANTHROPIC_API_KEY") || has("OPENAI_API_KEY") || has("CODEX_API_KEY");
 }
 
 function stateFor(provider: AccountProviderKind, source: AccountQuotaSource): ProviderState {
   let s = states.get(provider);
   if (!s) {
-    s = { provider, loginState: "logged_in", windows: [], source, rawAccountId: null, accountEmail: null, updatedAt: 0 };
+    // 没有证据时一律 unknown（说明 4），不要默认成已登录。
+    s = { provider, loginState: "unknown", windows: [], source, rawAccountId: null, accountEmail: null, updatedAt: 0 };
     states.set(provider, s);
   }
-  s.source = source;
   return s;
 }
 
-/** 同一 kind 的读数按协议合并（≤2 分钟视为同一窗口取较高值）。 */
+/** 账号标识变化 ⇒ 先清窗口再记新值（说明 3/4）。 */
+export function setAccountQuotaIdentity(provider: AccountProviderKind, rawAccountId: string | null): void {
+  const s = stateFor(provider, "none");
+  const next = rawAccountId ? String(rawAccountId).trim() || null : null;
+  if (s.rawAccountId !== next) {
+    s.windows = [];
+    s.updatedAt = 0;
+  }
+  s.rawAccountId = next;
+}
+
 function mergeInto(state: ProviderState, incoming: QuotaWindow[], now: number): void {
   for (const w of incoming) {
     const idx = state.windows.findIndex((cur) => cur.kind === w.kind);
@@ -68,79 +126,120 @@ function mergeInto(state: ProviderState, incoming: QuotaWindow[], now: number): 
  * 事件本身说明账号是登录态；拿不到账号标识，所以 fingerprint 仍为 null。
  */
 export function ingestClaudeProviderMessage(message: unknown, now: Date = new Date()): boolean {
-  const mapped = claudeRateLimitEventToWindows(message, now);
-  if (mapped.length === 0) return false;
-  const state = stateFor("claude", "claude_rate_limit_event");
-  state.loginState = "logged_in";
-  mergeInto(state, mapped, now.getTime());
-  return true;
+  try {
+    if (!message || typeof message !== "object") return false;
+    if ((message as Record<string, unknown>).type !== "rate_limit_event") return false;
+    const mapped = claudeRateLimitEventToWindows(message, now);
+    if (mapped.length === 0) return false;
+    const state = stateFor("claude", "claude_rate_limit_event");
+    state.source = "claude_rate_limit_event";
+    state.loginState = "logged_in";
+    mergeInto(state, mapped, now.getTime());
+    return true;
+  } catch {
+    // 只读遥测：任何异常都不许打断消息循环（说明 4）。
+    return false;
+  }
 }
 
 /** Codex 的 `account/rateLimits/read` 结果或 rollout `token_count.rate_limits`（同形）。 */
 export function ingestCodexRateLimits(payload: unknown, now: Date = new Date()): boolean {
-  const mapped = codexRateLimitsToWindows(payload, now);
-  if (mapped.length === 0) return false;
-  const state = stateFor("codex", "codex_push");
-  state.loginState = "logged_in";
-  mergeInto(state, mapped, now.getTime());
-  return true;
-}
-
-/** 登录态变化（登出时清窗口，避免界面留着旧额度）。 */
-export function setAccountQuotaLoginState(provider: AccountProviderKind, loginState: AccountLoginState): void {
-  const state = stateFor(provider, "none");
-  state.loginState = loginState;
-  if (loginState === "logged_out") {
-    state.windows = [];
-    state.rawAccountId = null;
-    state.accountEmail = null;
+  try {
+    const mapped = codexRateLimitsToWindows(payload, now);
+    if (mapped.length === 0) return false;
+    const state = stateFor("codex", "codex_push");
+    state.source = "codex_push";
+    state.loginState = "logged_in";
+    mergeInto(state, mapped, now.getTime());
+    return true;
+  } catch {
+    return false;
   }
 }
 
+/** 登录态变化（登出清窗口与账号痕迹；不覆盖已有的读数来源）。 */
+export function setAccountQuotaLoginState(provider: AccountProviderKind, loginState: AccountLoginState): void {
+  const s = stateFor(provider, "none");
+  s.loginState = loginState;
+  if (loginState === "logged_out") {
+    s.windows = [];
+    s.rawAccountId = null;
+    s.accountEmail = null;
+    s.updatedAt = 0;
+  }
+}
+
+/** 说明 2：过期窗口不再上报。`resets_at` 已过 → 过期；为空按读数时间 + 窗口长度。 */
+export function windowExpired(w: QuotaWindow, nowMs: number): boolean {
+  if (w.resets_at) {
+    const reset = Date.parse(w.resets_at);
+    return Number.isFinite(reset) && reset <= nowMs;
+  }
+  const born = Date.parse(w.observed_at);
+  if (!Number.isFinite(born)) return true;
+  if (w.kind === "5h") return nowMs - born > FIVE_HOURS_MS;
+  if (w.kind === "week") return nowMs - born > WEEK_MS;
+  // account 档没有官方长度：不猜，只在 resets_at 缺失时继续保留。
+  return false;
+}
+
+function liveWindows(state: ProviderState, nowMs: number): QuotaWindow[] {
+  return state.windows.filter((w) => !windowExpired(w, nowMs));
+}
+
 /**
- * 心跳里 `config_snapshot.account_quota` 的值。没有读数 → undefined（不上报空块）。
- * 每个 runtime 只看自己的 provider，避免把 Claude 的窗口挂到 Codex 节点上。
+ * 该 provider 当下要上报的 `account_quota`（没有读数 → undefined）。
+ * 外层 `observed_at` 用读数时间（updatedAt），不是 now。
  */
-export function accountQuotaSnapshotField(provider: AccountProviderKind): AccountQuota | undefined {
+export function accountQuotaSnapshotField(
+  provider: AccountProviderKind,
+  opts: { now?: Date } = {},
+): AccountQuota | undefined {
   const state = states.get(provider);
   if (!state) return undefined;
-  if (state.windows.length === 0 && state.loginState === "unknown") return undefined;
+  const now = opts.now ?? new Date();
+  const windows = liveWindows(state, now.getTime());
+  // API Key 节点没有窗口，但要明确报出 provider（说明 4），不能让自己消失。
+  if (provider !== "api_key" && windows.length === 0 && state.loginState === "unknown") return undefined;
   return buildAccountQuota({
     provider,
     loginState: state.loginState,
     rawAccountId: state.rawAccountId,
     accountEmail: state.accountEmail,
-    networkSalt: hubSalt,
-    windows: state.windows,
+    networkSalt: salt?.value ?? null,
+    windows,
     source: state.source,
+    now: state.updatedAt > 0 ? new Date(state.updatedAt) : now,
   }) ?? undefined;
+}
+
+/**
+ * 心跳里直接摊开用（说明 4）：
+ *   · 进程**第一次**带快照的上报：没有读数就 `account_quota: null`（不支持 runtime 也报），
+ *     让 Hub 清掉重启前的旧账号；
+ *   · 之后：没有读数就省略（缺键 = 不变）。
+ */
+export function accountQuotaSnapshotSpread(
+  runtime: string | null | undefined,
+  opts: { apiKeyMode?: boolean; now?: Date } = {},
+): { account_quota?: AccountQuota | null } {
+  const provider = accountQuotaProviderForRuntime(runtime, { apiKeyMode: opts.apiKeyMode });
+  if (opts.apiKeyMode) {
+    const state = stateFor("api_key", "none");
+    state.loginState = "unknown";
+    state.windows = [];
+    state.rawAccountId = null;
+  }
+  const value = provider ? accountQuotaSnapshotField(provider, { now: opts.now }) : undefined;
+  const first = !firstSnapshotSent;
+  firstSnapshotSent = true;
+  if (value) return { account_quota: value };
+  return first ? { account_quota: null } : {};
 }
 
 /** 仅测试用：清空进程内状态。 */
 export function resetAccountQuotaCollectorForTests(): void {
   states.clear();
-  hubSalt = null;
-}
-
-/** runtime 字符串 → 额度 provider；不支持的 runtime 返回 null（不上报）。 */
-export function accountQuotaProviderForRuntime(runtime: string | null | undefined): AccountProviderKind | null {
-  const r = String(runtime ?? "");
-  if (r.startsWith("claude")) return "claude";
-  if (r.startsWith("codex")) return "codex";
-  if (r.includes("antigravity")) return "antigravity";
-  return null;
-}
-
-/** 心跳里直接摊开用：不支持 / 还没读数 → 空对象（旧 Hub 会静默丢弃未知键）。 */
-export function accountQuotaSnapshotSpread(runtime: string | null | undefined): { account_quota?: AccountQuota } {
-  const provider = accountQuotaProviderForRuntime(runtime);
-  if (!provider) return {};
-  const q = accountQuotaSnapshotField(provider);
-  return q ? { account_quota: q } : {};
-}
-
-/** `report_status` 的返回体里带盐（每网络懒生成）：记下来给下一次心跳算指纹。 */
-export function noteAccountQuotaReportResult(result: unknown): void {
-  if (!result || typeof result !== "object") return;
-  setAccountQuotaHubSalt((result as Record<string, unknown>).quota_salt);
+  salt = null;
+  firstSnapshotSent = false;
 }
