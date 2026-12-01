@@ -336,19 +336,39 @@ const DENIED_BASENAMES = new Set([
 const DENIED_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".ppk", ".db"];
 
 /**
- * Unconditional hard deny-list for local auto-upload (independent of allowed roots).
- * - Per-segment: `.anet`, `.git`, `.ssh`, `.gnupg`, `AppData`, `Library/Keychains`,
- *   dot-prefixed dirs/files, `*secret*`, `*credential*`, `*password*`, `*passwd*`,
- *   `*apikey*`, word-boundary `token`/`tokens`/`*_token*`/`*-token*` (does NOT
- *   flag `tokenizer.md`).
+ * Structural path-segment deny check applied across the ENTIRE path (except for the
+ * 3 media/cache dot-roots where dot-prefixed segments are checked strictly below the root):
+ * `.anet`, `.git`, `.ssh`, `.gnupg`, `AppData`, `Library/Keychains`, and any `.`-prefixed segment.
+ */
+export function hasDeniedWholePathSegment(filePath: string): boolean {
+  if (!filePath || typeof filePath !== "string") return true;
+  const cleaned = filePath.replace(/^\/?[A-Za-z]:/, "");
+  const segments = cleaned.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0) return true;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const lower = seg.toLowerCase();
+    if (DENIED_PATH_SEGMENTS.has(lower)) return true;
+    if (seg.startsWith(".")) return true;
+    if (lower === "library" && segments[i + 1]?.toLowerCase() === "keychains") return true;
+  }
+  return false;
+}
+
+/**
+ * Word-segment & sensitive-basename deny check applied ONLY below the matched root
+ * (so a working directory named `token-service` or `password-manager` is not mis-blocked):
+ * - Per-segment: `*secret*`, `*credential*`, `*password*`, `*passwd*`, `*apikey*`,
+ *   word-boundary `token`/`tokens`/`*_token*`/`*-token*` (does NOT flag `tokenizer.md`).
  * - Basename: `*.env` (`.env*`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`,
  *   `*.kdbx`, `*.ppk`, `*.db`, `*.sqlite*`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`,
  *   `service-account*.json`, `node-secrets.json`, `scoped-secrets.json`,
  *   `auth.json`, `wallet.dat`, `kubeconfig`, `passwd`, `.anet/.../config.json`.
  */
-export function isSensitiveDeniedPath(filePath: string): boolean {
-  if (!filePath || typeof filePath !== "string") return true;
-  const cleaned = filePath.replace(/^\/?[A-Za-z]:/, "");
+export function hasDeniedRelativePath(relPath: string): boolean {
+  if (!relPath || typeof relPath !== "string") return true;
+  const cleaned = relPath.replace(/^\/?[A-Za-z]:/, "");
   const segments = cleaned.split(/[\\/]+/).filter(Boolean);
   if (segments.length === 0) return true;
 
@@ -357,9 +377,6 @@ export function isSensitiveDeniedPath(filePath: string): boolean {
     const seg = segments[i]!;
     const lower = seg.toLowerCase();
     if (lower === ".anet") underAnet = true;
-    if (DENIED_PATH_SEGMENTS.has(lower)) return true;
-    if (seg.startsWith(".")) return true;
-    if (lower === "library" && segments[i + 1]?.toLowerCase() === "keychains") return true;
     for (const sub of DENIED_SEGMENT_SUBSTRINGS) {
       if (lower.includes(sub)) return true;
     }
@@ -377,6 +394,23 @@ export function isSensitiveDeniedPath(filePath: string): boolean {
   if (base.startsWith("id_rsa") || base.startsWith("id_ed25519") || base.startsWith("id_ecdsa")) return true;
   if (/^service-account.*\.json$/i.test(base)) return true;
   return false;
+}
+
+/**
+ * Unconditional hard deny-list check for a path (whole-path structural check + word/basename check).
+ * Inside `readSafeLocalFile`, word/basename rules are scoped strictly below the matched root via
+ * `isSensitiveDeniedForMatch` so a cwd named `token-service` or `password-manager` is allowed.
+ */
+export function isSensitiveDeniedPath(filePath: string): boolean {
+  return hasDeniedWholePathSegment(filePath) || hasDeniedRelativePath(filePath);
+}
+
+function isSensitiveDeniedForMatch(fullPath: string, relBelowRoot: string, isMediaOnly: boolean): boolean {
+  const wholeDenied = isMediaOnly
+    ? hasDeniedWholePathSegment(relBelowRoot)
+    : hasDeniedWholePathSegment(fullPath);
+  if (wholeDenied) return true;
+  return hasDeniedRelativePath(relBelowRoot);
 }
 
 function normCompare(p: string, isWin: boolean): string {
@@ -451,6 +485,41 @@ export interface ReadSafeLocalFileOptions {
   configFilePath?: string;
   mediaOnlyRoots?: readonly string[];
   windows?: boolean;
+  /** Internal test seam to simulate `/proc/self/fd/<fd>` resolution after open. */
+  _readFdPath?: (fd: number) => string | null;
+}
+
+/**
+ * Shared security validation run on BOTH pre-open `realPath` AND post-open
+ * `/proc/self/fd/<fd>` (`viaProc`) to close intermediate-directory swap TOCTOU.
+ */
+export function validateOpenedRealPath(
+  candidatePath: string,
+  matchedRoot: { real: string; isMediaOnly: boolean },
+  opts: {
+    deniedDirs: readonly string[];
+    deniedFiles: readonly string[];
+    isWin: boolean;
+  },
+): { ok: true } | { ok: false; error: SafeLocalFileError; message: string } {
+  if (hasUnsafeWindowsPath(candidatePath, opts.isWin)
+    || isUnderDeniedTargets(candidatePath, opts.deniedDirs, opts.deniedFiles, opts.isWin)) {
+    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
+  }
+  if (!isStrictlyInsideRoot(candidatePath, matchedRoot.real, opts.isWin)) {
+    return { ok: false, error: "outside_roots", message: "不在允许的目录内" };
+  }
+  const rel = relative(matchedRoot.real, candidatePath);
+  if (isSensitiveDeniedForMatch(candidatePath, rel, matchedRoot.isMediaOnly)) {
+    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
+  }
+  if (matchedRoot.isMediaOnly) {
+    const ext = extname(candidatePath).toLowerCase();
+    if (!MEDIA_AND_PDF_EXTS.has(ext)) {
+      return { ok: false, error: "disallowed_ext", message: "文件类型不允许" };
+    }
+  }
+  return { ok: true };
 }
 
 /**
@@ -522,16 +591,17 @@ export function readSafeLocalFile(
   // matches `~/.grok/images` rather than `homedir`.
   resolvedAllowed.sort((a, b) => Number(b.isMediaOnly) - Number(a.isMediaOnly) || b.real.length - a.real.length);
 
-  // Pre-stat sensitive check so sensitive non-existent paths never act as an existence oracle.
-  const preMediaMatch = resolvedAllowed.find((r) =>
-    r.isMediaOnly && (isStrictlyInsideRoot(absPath, r.raw, isWin) || isStrictlyInsideRoot(absPath, r.real, isWin)));
-  if (preMediaMatch) {
-    const base = isStrictlyInsideRoot(absPath, preMediaMatch.raw, isWin) ? preMediaMatch.raw : preMediaMatch.real;
-    const rel = relative(base, absPath);
-    if (isSensitiveDeniedPath(rel)) {
+  // Pre-stat sensitive check so sensitive non-existent paths never act as an existence oracle,
+  // while scoping word rules (secret/credential/password/passwd/apikey/token) strictly below the matched root.
+  const preMatch = resolvedAllowed.find((r) =>
+    isStrictlyInsideRoot(absPath, r.raw, isWin) || isStrictlyInsideRoot(absPath, r.real, isWin));
+  if (preMatch) {
+    const base = isStrictlyInsideRoot(absPath, preMatch.raw, isWin) ? preMatch.raw : preMatch.real;
+    const preRel = relative(base, absPath);
+    if (isSensitiveDeniedForMatch(absPath, preRel, preMatch.isMediaOnly)) {
       return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
     }
-  } else if (isSensitiveDeniedPath(trimmed) || isSensitiveDeniedPath(absPath)) {
+  } else if (hasDeniedWholePathSegment(trimmed) || hasDeniedWholePathSegment(absPath) || isSensitiveDeniedPath(absPath)) {
     return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
   }
 
@@ -582,20 +652,10 @@ export function readSafeLocalFile(
     return { ok: false, error: "symlink", message: "不允许软链接" };
   }
 
-  if (matchedRoot.isMediaOnly) {
-    const relReal = relative(matchedRoot.real, realPath);
-    if (isSensitiveDeniedPath(relReal)) {
-      return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
-    }
-    const ext = extname(realPath).toLowerCase();
-    if (!MEDIA_AND_PDF_EXTS.has(ext)) {
-      return { ok: false, error: "disallowed_ext", message: "文件类型不允许" };
-    }
-  } else if (isSensitiveDeniedPath(realPath)) {
-    return { ok: false, error: "sensitive_denied", message: "出于安全没有上传" };
-  }
+  const preOpenCheck = validateOpenedRealPath(realPath, matchedRoot, { deniedDirs, deniedFiles, isWin });
+  if (!preOpenCheck.ok) return preOpenCheck;
 
-  // Same-fd O_NOFOLLOW + fstat(fd) (including nlink > 1 hardlink gate) + bounded read.
+  // Same-fd O_NOFOLLOW + fstat(fd) (including nlink > 1 hardlink gate) + post-open viaProc re-check + bounded read.
   const openFlags =
     fsConstants.O_RDONLY
     | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0)
@@ -613,12 +673,14 @@ export function readSafeLocalFile(
   }
 
   try {
+    let viaProc: string | null = null;
     try {
-      const viaProc = readlinkSync(`/proc/self/fd/${fd}`);
-      if (viaProc && !isStrictlyInsideRoot(viaProc, matchedRoot.real, isWin)) {
-        return { ok: false, error: "outside_roots", message: "不在允许的目录内" };
-      }
+      viaProc = opts._readFdPath ? opts._readFdPath(fd) : readlinkSync(`/proc/self/fd/${fd}`);
     } catch { /* non-Linux or restricted /proc */ }
+    if (viaProc) {
+      const postOpenCheck = validateOpenedRealPath(viaProc, matchedRoot, { deniedDirs, deniedFiles, isWin });
+      if (!postOpenCheck.ok) return postOpenCheck;
+    }
 
     const st = fstatSync(fd);
     if ((st as any).isSymbolicLink?.() === true) {
@@ -682,6 +744,7 @@ export type ReplyTokenMatch =
     raw: string;
     fileId: string;
     label?: string;
+    isImage?: boolean;
     /** `true` for bare full `http(s)://` URLs: attach metadata ONLY, never rewrite text. */
     noRewrite?: boolean;
   }
@@ -692,6 +755,7 @@ export type ReplyTokenMatch =
     raw: string;
     path: string;
     label?: string;
+    isImage?: boolean;
   };
 
 function hubOriginOf(hubUrl?: string): string | null {
@@ -739,14 +803,63 @@ function parseLocalTarget(target: string, windows: boolean): string | null {
   return path;
 }
 
-/** Locate fenced code blocks (` ```...``` ` or `~~~...~~~`) so code snippets are never rewritten. */
+/**
+ * Locate fenced code blocks (` ```...``` ` or `~~~...~~~`), including fences prefixed
+ * by blockquotes (`>`) and/or list markers (`-`, `*`, `+`, `1.`), with unclosed fences
+ * extending to EOF.
+ */
 function fencedRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
-  const re = /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g;
+  const openRe = /^(?:[ \t]*>[ \t]?)*(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+)?[ \t]*(`{3,}|~{3,})([^\r\n]*)$/;
+  let offset = 0;
+  let inFence: { start: number; ch: string; len: number } | null = null;
+
+  while (offset <= text.length) {
+    const nl = text.indexOf("\n", offset);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const rawLine = text.slice(offset, lineEnd);
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const nextOffset = nl === -1 ? text.length + 1 : nl + 1;
+
+    if (!inFence) {
+      const m = openRe.exec(line);
+      if (m) {
+        const marker = m[1]!;
+        const info = m[2] ?? "";
+        // Per CommonMark, backtick fence info strings cannot contain backticks (prevents matching ```` ```x``` ````).
+        if (marker[0] !== "`" || !info.includes("`")) {
+          inFence = { start: offset, ch: marker[0]!, len: marker.length };
+        }
+      }
+    } else {
+      const closeRe = new RegExp(`^(?:[ \\t]*>[ \\t]?)*[ \\t]*${inFence.ch === "`" ? "`" : "~"}{${inFence.len},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        ranges.push([inFence.start, lineEnd]);
+        inFence = null;
+      }
+    }
+
+    if (nl === -1) break;
+    offset = nextOffset;
+  }
+
+  if (inFence) {
+    ranges.push([inFence.start, text.length]);
+  }
+  return ranges;
+}
+
+/** Locate HTML comments (`<!-- ... -->`, or unclosed `<!--` to EOF) outside already-taken ranges. */
+function htmlCommentRanges(text: string, taken: ReadonlyArray<[number, number]>): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const re = /<!--[\s\S]*?(?:-->|$)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    const start = m.index + m[1].length;
-    ranges.push([start, m.index + m[0].length]);
+    const start = m.index;
+    const end = start + m[0].length;
+    if (!overlaps(start, end, taken)) {
+      ranges.push([start, end]);
+    }
   }
   return ranges;
 }
@@ -763,16 +876,16 @@ function isBareBoundaryChar(ch: string | undefined): boolean {
 }
 
 /**
- * Scan reply text for attachment references (strict priority to avoid mis-parsing):
- *   1. Fenced code blocks reserved first (skipped).
- *   2. Inline backtick code spans reserved SECOND so `` `[x](/.../r.pdf)` `` is NEVER
- *      parsed as a Markdown link; only an inline span whose ENTIRE trimmed content is
- *      a single `/api/files/<id>` is handled.
- *   3. Markdown links/images (`[name](target)` / `![name](target)`): handles BOTH
- *      `/api/files/<id>` and local paths (the ONLY syntax allowed for local uploads).
+ * Scan reply text for attachment references (strict CommonMark-aware priority):
+ *   1. Fenced code blocks (including quote/list-prefixed and unclosed fences) & HTML comments reserved first.
+ *   2. Inline backtick code spans (exact N-backtick open/close, can span lines, never crosses a blank line)
+ *      reserved SECOND so `` `[x](path)` ``, `` `` `[x](path)` `` ``, and multi-line code spans are NEVER
+ *      parsed as Markdown links; only an inline span whose ENTIRE trimmed content is a single `/api/files/<id>`
+ *      (single-line) is handled.
+ *   3. Markdown links/images (`[name](target)` / `![name](target)`): handles BOTH `/api/files/<id>` and
+ *      local paths (preserving `!` for images).
  *   4. Bare same-origin `http(s)://hub/api/files/<id>`: attach metadata ONLY (`noRewrite: true`).
- *   5. Bare relative `/api/files/<id>`: only when bounded on BOTH sides by start/end of
- *      string, whitespace, or Chinese punctuation; rewritten to `[filename](/api/files/<id>)`.
+ *   5. Bare relative `/api/files/<id>`: bounded on BOTH sides by start/end, whitespace, or CJK punctuation.
  */
 export function scanReplyAttachmentRefs(
   text: string,
@@ -782,6 +895,7 @@ export function scanReplyAttachmentRefs(
   const maxScan = opts.maxScan ?? REPLY_ATTACHMENTS_MAX_SCAN;
   const windows = opts.windows ?? (process.platform === "win32");
   const taken: Array<[number, number]> = fencedRanges(text);
+  for (const r of htmlCommentRanges(text, taken)) taken.push(r);
   const found: ReplyTokenMatch[] = [];
 
   const push = (m: ReplyTokenMatch) => {
@@ -791,40 +905,85 @@ export function scanReplyAttachmentRefs(
     found.push(m);
   };
 
-  // 1. Reserve ALL inline backtick code spans BEFORE scanning Markdown or bare refs.
-  const codeRe = /`([^`\n]+)`/g;
-  let m: RegExpExecArray | null;
-  while ((m = codeRe.exec(text)) !== null) {
-    const start = m.index;
-    const end = start + m[0].length;
-    if (overlaps(start, end, taken)) continue;
-    const inner = m[1].trim();
-    const hub = extractHubFileId(inner, opts.hubUrl);
-    if (hub && found.length < maxScan) {
-      // Exact inline `/api/files/<id>` rewrites to link; exact inline full HTTP URL attaches without rewrite.
-      push({ kind: "hub_file", start, end, raw: m[0], fileId: hub.fileId, noRewrite: hub.isFullUrl });
+  // 1. Reserve ALL inline backtick code spans (exact N-open / N-close, may span lines without blank lines).
+  let idx = 0;
+  while (idx < text.length) {
+    // Jump past any already-taken range containing idx.
+    const enclosing = taken.find(([s, e]) => idx >= s && idx < e);
+    if (enclosing) {
+      idx = enclosing[1];
+      continue;
+    }
+    if (text[idx] !== "`") {
+      idx += 1;
+      continue;
+    }
+    let openEnd = idx;
+    while (openEnd < text.length && text[openEnd] === "`") openEnd += 1;
+    const tickLen = openEnd - idx;
+
+    // Search for matching exact `tickLen` run without crossing a blank line or taken range.
+    let j = openEnd;
+    let closeStart = -1;
+    let closeEnd = -1;
+    while (j < text.length) {
+      if (overlaps(j, j + 1, taken)) break;
+      if (text[j] === "\n") {
+        // Blank line (`\n[ \t]*\r?\n`) terminates inline code search.
+        let k = j + 1;
+        while (k < text.length && (text[k] === " " || text[k] === "\t" || text[k] === "\r")) k += 1;
+        if (k < text.length && text[k] === "\n") break;
+        j += 1;
+        continue;
+      }
+      if (text[j] === "`") {
+        let runEnd = j;
+        while (runEnd < text.length && text[runEnd] === "`") runEnd += 1;
+        if (runEnd - j === tickLen) {
+          closeStart = j;
+          closeEnd = runEnd;
+          break;
+        }
+        j = runEnd;
+        continue;
+      }
+      j += 1;
+    }
+
+    if (closeStart !== -1) {
+      const start = idx;
+      const end = closeEnd;
+      const inner = text.slice(openEnd, closeStart).trim();
+      const hub = !inner.includes("\n") ? extractHubFileId(inner, opts.hubUrl) : null;
+      if (hub && found.length < maxScan) {
+        push({ kind: "hub_file", start, end, raw: text.slice(start, end), fileId: hub.fileId, noRewrite: hub.isFullUrl });
+      } else {
+        taken.push([start, end]);
+      }
+      idx = closeEnd;
     } else {
-      // Reserve non-matching inline code span so Markdown/bare scanners never peek inside it.
-      taken.push([start, end]);
+      idx = openEnd;
     }
   }
 
   // 2. Markdown links & images: `![label](target)` or `[label](target)`
-  const mdRe = /!?\[([^\]\n]{0,200})\]\(([^()\s]+)\)/g;
+  const mdRe = /(!?)\[([^\]\n]{0,200})\]\(([^()\s]+)\)/g;
+  let m: RegExpExecArray | null;
   while ((m = mdRe.exec(text)) !== null && found.length < maxScan) {
     const start = m.index;
     const end = start + m[0].length;
     if (overlaps(start, end, taken)) continue;
-    const label = m[1];
-    const target = m[2];
+    const isImage = m[1] === "!";
+    const label = m[2];
+    const target = m[3];
     const hub = extractHubFileId(target, opts.hubUrl);
     if (hub) {
-      push({ kind: "hub_file", start, end, raw: m[0], fileId: hub.fileId, label });
+      push({ kind: "hub_file", start, end, raw: m[0], fileId: hub.fileId, label, isImage });
       continue;
     }
     const localPath = parseLocalTarget(target, windows);
     if (localPath) {
-      push({ kind: "local_path", start, end, raw: m[0], path: localPath, label });
+      push({ kind: "local_path", start, end, raw: m[0], path: localPath, label, isImage });
     }
   }
 
@@ -1003,6 +1162,10 @@ export interface PrepareBuiltinReplyAttachmentsResult {
   timedOut: boolean;
 }
 
+export function escapeMarkdownLinkText(text: string): string {
+  return text.replace(/[\\[\]]/g, "\\$&");
+}
+
 function linkReplacement(ref: ReplyTokenMatch, attachment: ReplyFileAttachment): string {
   const label = ref.label?.trim();
   const useLabel = label
@@ -1012,7 +1175,8 @@ function linkReplacement(ref: ReplyTokenMatch, attachment: ReplyFileAttachment):
     && !/^[A-Za-z]:[\\/]/.test(label)
     && !label.startsWith("file:///");
   const display = useLabel ? label : attachment.name;
-  return `[${display}](/api/files/${attachment.file_id})`;
+  const prefix = ref.isImage ? "!" : "";
+  return `${prefix}[${escapeMarkdownLinkText(display)}](/api/files/${attachment.file_id})`;
 }
 
 function formatLocalFailure(ref: Extract<ReplyTokenMatch, { kind: "local_path" }>, reason: string): string {
@@ -1256,7 +1420,7 @@ export async function prepareBuiltinReplyAttachments(
         continue;
       }
 
-      const res = await uploadOne({ bytes: new Uint8Array(safe.bytes), name: safe.name, mime: safe.mime, size: safe.size });
+      const res = await uploadOne({ bytes: safe.bytes, name: safe.name, mime: safe.mime, size: safe.size });
       if (!res.ok) {
         failedCount += 1;
         replacements.set(ref, formatLocalFailure(ref, res.reason));

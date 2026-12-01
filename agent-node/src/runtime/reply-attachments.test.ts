@@ -7,6 +7,7 @@ import {
   canonicalizeRealPath,
   deliverReplyWithAttachments,
   ensureFilenameExtension,
+  escapeMarkdownLinkText,
   fetchHubFileMetadata,
   hasUnsafeWindowsPath,
   HUB_MAX_ATTACHMENTS,
@@ -18,7 +19,11 @@ import {
   scanReplyAttachmentRefs,
   sniffMimeFromBytes,
 } from "./reply-attachments";
-import { enrichSendReplyArgsWithAttachments, forwardSendReplyWithAttachmentFallback } from "../commhub-mcp";
+import {
+  createCommhubSdkMcpServer,
+  enrichSendReplyArgsWithAttachments,
+  forwardSendReplyWithAttachmentFallback,
+} from "../commhub-mcp";
 import { probeHubStorageUploadLimit } from "./direct-storage";
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
@@ -716,7 +721,7 @@ describe("#5916 cli.ts sendReply real end-to-end flow + wiring contract", () => 
     }
   });
 
-  test("cli.ts sendReply & prepareReplyAttachments wiring contract", () => {
+  test("cli.ts sendReply & prepareReplyAttachments & createCommhubSdkMcpServer wiring contract", () => {
     const cliSrc = readFileSync(join(import.meta.dir, "..", "cli.ts"), "utf-8");
     expect(cliSrc).toContain("deliverReplyWithAttachments(");
     expect(cliSrc).toContain("includeHome: true");
@@ -726,5 +731,203 @@ describe("#5916 cli.ts sendReply real end-to-end flow + wiring contract", () => 
     expect(cliSrc).toContain("metaBudgetMs: REPLY_ATTACHMENTS_META_BUDGET_MS");
     expect(cliSrc).toContain("uploadTimeoutMs: REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS");
     expect(cliSrc).toContain("isAttachmentRejectionError");
+    expect(cliSrc).toMatch(/createCommhubSdkMcpServer\(commhubUrl,\s*commhubToken,\s*liveAlias,\s*\{\s*nodeDir:\s*NODE_DIR \|\| undefined,\s*configFilePath:\s*configFilePath \|\| undefined,\s*\}\)/);
+  });
+});
+
+describe("#5916 r29 review fixes (6 items + zero-copy Buffer)", () => {
+  test("r29 #1: real createCommhubSdkMcpServer enforces nodeDir & configFilePath without env vars", async () => {
+    const prevNodeDir = process.env.ANET_NODE_DIR;
+    const prevConfigPath = process.env.ANET_CONFIG_PATH;
+    delete process.env.ANET_NODE_DIR;
+    delete process.env.ANET_CONFIG_PATH;
+
+    const customNodeConfig = join(customNodeDir, "config.json");
+    writeFileSync(customNodeConfig, '{"token":"ntok_leaked_if_uploaded"}');
+
+    const uploadCalls: string[] = [];
+    const forwardedReplies: any[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/storage/config") {
+          return Response.json({ ok: true, enabled: false });
+        }
+        if (url.pathname === "/api/uploads/presign") {
+          return Response.json({ ok: false }, { status: 404 });
+        }
+        if (url.pathname === "/api/upload") {
+          uploadCalls.push(url.pathname);
+          return Response.json({ ok: true, file_id: "mcpup12345678901", name: "report.pdf", mime: "application/pdf", size: PDF_BYTES.byteLength });
+        }
+        if (url.pathname === "/mcp") {
+          const body: any = await req.json();
+          if (body?.method === "initialize") {
+            return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "mock" } } });
+          }
+          if (body?.method === "tools/call" && body?.params?.name === "send_reply") {
+            forwardedReplies.push(body.params.arguments);
+            return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, message_id: "m_mcp_ok" }) }] } });
+          }
+        }
+        return Response.json({ ok: false }, { status: 404 });
+      },
+    });
+
+    try {
+      const hubUrl = `http://127.0.0.1:${server.port}`;
+      const mcpCfg: any = await createCommhubSdkMcpServer(hubUrl, "ntok_test", "pigeon3", {
+        nodeDir: customNodeDir,
+        configFilePath: customConfigFile,
+        cwd: sandbox,
+      });
+      const sendReplyTool = mcpCfg.instance._registeredTools.send_reply;
+      expect(typeof sendReplyTool?.handler).toBe("function");
+
+      await sendReplyTool.handler({
+        alias: "boss",
+        text: `[节点配置](${customNodeConfig}) [自定义配置](${customConfigFile}) [报告](${workPdf})`,
+      }, {});
+
+      // Only workPdf uploaded; nodeDir/config.json and configFilePath blocked without env vars!
+      expect(uploadCalls.length).toBe(1);
+      expect(forwardedReplies.length).toBe(1);
+      expect(forwardedReplies[0].text).toContain(`节点配置(文件未上传:出于安全没有上传;路径 ${customNodeConfig})`);
+      expect(forwardedReplies[0].text).toContain(`自定义配置(文件未上传:出于安全没有上传;路径 ${customConfigFile})`);
+      expect(forwardedReplies[0].text).toContain("[报告](/api/files/mcpup12345678901)");
+      expect(forwardedReplies[0].attachments).toEqual([
+        { type: "file", file_id: "mcpup12345678901", name: "report.pdf", mime: "application/pdf", size: PDF_BYTES.byteLength },
+      ]);
+    } finally {
+      server.stop(true);
+      if (prevNodeDir !== undefined) process.env.ANET_NODE_DIR = prevNodeDir;
+      if (prevConfigPath !== undefined) process.env.ANET_CONFIG_PATH = prevConfigPath;
+    }
+  });
+
+  test("r29 #2: ignores double-backtick inline code, blockquote/list/unclosed fences, multiline inline code, and HTML comments", async () => {
+    let uploads = 0;
+    const text = [
+      `双反引号 \`\` \`[双反](${workPdf})\` \`\``,
+      `> \`\`\``,
+      `> [引用围栏](${workPdf})`,
+      `> \`\`\``,
+      `- \`\`\`md`,
+      `  [列表围栏](${workPdf})`,
+      `  \`\`\``,
+      `跨行 \`line1`,
+      `[跨行代码](${workPdf})\``,
+      `<!-- [注释里的](${workPdf}) -->`,
+      `未闭合围栏：`,
+      `> \`\`\``,
+      `> [未闭合](${workPdf})`,
+    ].join("\n");
+
+    expect(scanReplyAttachmentRefs(text)).toEqual([]);
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      uploadBytes: async () => { uploads += 1; return null; },
+    });
+    expect(uploads).toBe(0);
+    expect(res.text).toBe(text);
+
+    // Unclosed backtick does NOT swallow a link after a blank line; single-line exact `/api/files/<id>` still works.
+    const afterBlank = `\`unclosed\n\n[正常](${workPdf}) 与 \`/api/files/1625b2bc12345678\``;
+    const refs = scanReplyAttachmentRefs(afterBlank);
+    expect(refs.map((r) => r.kind)).toEqual(["local_path", "hub_file"]);
+  });
+
+  test("r29 #3: escapes \\, [, ] in Markdown link text so filenames like 报告[v2](终).pdf stay valid links", async () => {
+    expect(escapeMarkdownLinkText("报告[v2](终).pdf")).toBe("报告\\[v2\\](终).pdf");
+    expect(escapeMarkdownLinkText("a\\b[c]")).toBe("a\\\\b\\[c\\]");
+
+    const res = await prepareBuiltinReplyAttachments("看 /api/files/1625b2bc12345678", {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      fetchMeta: async (id) => ({ type: "file", file_id: id, name: "报告[v2](终).pdf", mime: "application/pdf", size: 99 }),
+    });
+    expect(res.text).toBe("看 [报告\\[v2\\](终).pdf](/api/files/1625b2bc12345678)");
+  });
+
+  test("r29 #4: preserves leading ! for Markdown image syntax ![x](path) and ![x](/api/files/...)", async () => {
+    let sawBuffer = false;
+    const text = `![本地图](${workPng}) 与 ![](${workNoExtPng}) 与 ![远端图](/api/files/1625b2bc12345678)`;
+    const res = await prepareBuiltinReplyAttachments(text, {
+      hubUrl: "https://hub.example.test",
+      authToken: "ntok_test",
+      allowedRoots: [workDir],
+      fetchMeta: async (id) => ({ type: "file", file_id: id, name: "remote.png", mime: "image/png", size: 20 }),
+      uploadBytes: async (file) => {
+        if (Buffer.isBuffer(file.bytes)) sawBuffer = true;
+        return { type: "file", file_id: `img_${file.name.replace(/\W/g, "")}12345`, name: file.name, mime: file.mime, size: file.size };
+      },
+    });
+
+    expect(sawBuffer).toBe(true);
+    expect(res.text).toBe(
+      "![本地图](/api/files/img_shotpng12345) 与 ![capture_01.png](/api/files/img_capture_01png12345) 与 ![远端图](/api/files/1625b2bc12345678)",
+    );
+  });
+
+  test("r29 #5: word rules only inspect path below matched root (cwd named token-service / password-manager allowed; dot-dirs/AppData/Keychains/nodeDir===cwd still blocked)", () => {
+    const tokenServiceCwd = join(fakeHome, "token-service");
+    const pwManagerCwd = join(fakeHome, "password-manager");
+    mkdirSync(join(tokenServiceCwd, "secrets"), { recursive: true });
+    mkdirSync(join(tokenServiceCwd, ".ssh"), { recursive: true });
+    mkdirSync(pwManagerCwd, { recursive: true });
+
+    const tsReport = join(tokenServiceCwd, "report.pdf");
+    const tsNestedSecret = join(tokenServiceCwd, "secrets", "a.txt");
+    const tsSsh = join(tokenServiceCwd, ".ssh", "id_rsa");
+    const pmReport = join(pwManagerCwd, "guide.pdf");
+    writeFileSync(tsReport, PDF_BYTES);
+    writeFileSync(tsNestedSecret, "s");
+    writeFileSync(tsSsh, "k");
+    writeFileSync(pmReport, PDF_BYTES);
+
+    const rootsTs = resolveBuiltinUploadRoots({ cwd: tokenServiceCwd, home: fakeHome, includeHome: true });
+    const rootsPm = resolveBuiltinUploadRoots({ cwd: pwManagerCwd, home: fakeHome, includeHome: true });
+
+    // Normal files inside token-service / password-manager succeed (cwd matched before home!)
+    expect(readSafeLocalFile(tsReport, rootsTs, 1024 * 1024, { home: fakeHome })).toMatchObject({ ok: true, name: "report.pdf" });
+    expect(readSafeLocalFile(pmReport, rootsPm, 1024 * 1024, { home: fakeHome })).toMatchObject({ ok: true, name: "guide.pdf" });
+
+    // Sensitive segments BELOW cwd still blocked
+    expect(readSafeLocalFile(tsNestedSecret, rootsTs, 1024 * 1024, { home: fakeHome })).toMatchObject({ ok: false, error: "sensitive_denied" });
+    expect(readSafeLocalFile(tsSsh, rootsTs, 1024 * 1024, { home: fakeHome })).toMatchObject({ ok: false, error: "sensitive_denied" });
+
+    // nodeDir === cwd rejects everything inside cwd
+    expect(readSafeLocalFile(tsReport, rootsTs, 1024 * 1024, { home: fakeHome, nodeDir: tokenServiceCwd })).toMatchObject({ ok: false, error: "sensitive_denied" });
+  });
+
+  test("r29 #6: post-open viaProc (/proc/self/fd) re-runs deny list, nodeDir, and media-extension checks", () => {
+    const roots = resolveBuiltinUploadRoots({ cwd: workDir, home: fakeHome, alias: "pigeon3", includeHome: true });
+
+    // Simulate mid-flight directory swap to .ssh inside root
+    const swapToSsh = readSafeLocalFile(workPdf, [workDir], 1024 * 1024, {
+      home: fakeHome,
+      _readFdPath: () => join(workDir, ".ssh", "id_rsa"),
+    });
+    expect(swapToSsh).toMatchObject({ ok: false, error: "sensitive_denied", message: "出于安全没有上传" });
+
+    // Simulate mid-flight swap into nodeDir
+    const swapToNodeDir = readSafeLocalFile(workPdf, [workDir, sandbox], 1024 * 1024, {
+      home: fakeHome,
+      nodeDir: customNodeDir,
+      _readFdPath: () => join(customNodeDir, "config.json"),
+    });
+    expect(swapToNodeDir).toMatchObject({ ok: false, error: "sensitive_denied", message: "出于安全没有上传" });
+
+    // Simulate mid-flight swap inside media-only root (~/.grok/sessions) to a non-media .json file
+    const swapToNonMedia = readSafeLocalFile(grokSessionPdf, roots, 1024 * 1024, {
+      home: fakeHome,
+      _readFdPath: () => join(grokSessionsDir, "session.json"),
+    });
+    expect(swapToNonMedia).toMatchObject({ ok: false, error: "disallowed_ext", message: "文件类型不允许" });
   });
 });

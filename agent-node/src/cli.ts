@@ -3981,7 +3981,10 @@ async function processWithClaude(
       // `liveAlias` is a Promise<string> wrapper around
       // `aliasResolver.refresh()`; cache hit is microseconds, miss is
       // one round-trip with 2.5 s budget.
-      mcpServers["commhub"] = await createCommhubSdkMcpServer(commhubUrl, commhubToken, liveAlias);
+      mcpServers["commhub"] = await createCommhubSdkMcpServer(commhubUrl, commhubToken, liveAlias, {
+        nodeDir: NODE_DIR || undefined,
+        configFilePath: configFilePath || undefined,
+      });
       hasInProcessCommhubServer = true;
     } catch (e: any) {
       log(`[claude] ⚠ commhub SDK MCP server init failed (${e?.message || e}); falling back to type:"http" (known-broken, see #102 smoke).`);

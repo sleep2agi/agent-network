@@ -247,6 +247,12 @@ export function injectAgentFromSession(toolName: string, args: unknown, agentAli
   return { ...base, from_session: alias };
 }
 
+export interface CreateCommhubSdkMcpServerOptions {
+  nodeDir?: string;
+  configFilePath?: string;
+  cwd?: string;
+}
+
 // Create the in-process SDK MCP server. The tool list is the agent-facing
 // subset of commhub's 17 tools — i.e. everything an LLM legitimately needs
 // to coordinate other agents. Excluded:
@@ -268,6 +274,7 @@ export async function createCommhubSdkMcpServer(
   // a long LLM turn that doesn't fire any sender-side commhub call
   // could read a permanently stale closure-captured alias.
   agentAliasOrGetter?: string | (() => string) | (() => Promise<string>),
+  serverOpts?: CreateCommhubSdkMcpServerOptions,
 ): Promise<McpSdkServerConfigWithInstance> {
   const { createSdkMcpServer, tool } = await import("@anthropic-ai/claude-agent-sdk");
   const resolveAlias = async (): Promise<string | undefined> => {
@@ -330,10 +337,10 @@ export async function createCommhubSdkMcpServer(
             {
               hubUrl,
               authToken: token || "",
-              cwd: process.cwd(),
+              cwd: serverOpts?.cwd ?? process.cwd(),
               alias,
-              nodeDir: process.env.ANET_NODE_DIR || undefined,
-              configFilePath: process.env.ANET_CONFIG_PATH || undefined,
+              nodeDir: serverOpts?.nodeDir || process.env.ANET_NODE_DIR || undefined,
+              configFilePath: serverOpts?.configFilePath || process.env.ANET_CONFIG_PATH || undefined,
               includeHome: false,
               metaBudgetMs: REPLY_ATTACHMENTS_META_BUDGET_MS,
               uploadTimeoutMs: REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
