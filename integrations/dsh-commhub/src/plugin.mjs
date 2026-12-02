@@ -72,7 +72,7 @@ export function apply(ctx, config) {
   }
   const client = createHubClient({ hub: cfg.hub, token: cfg.token, networkId: cfg.networkId, clientVersion: VERSION });
 
-  for (const spec of commhubToolSpecs(client, cfg.alias)) {
+  for (const spec of commhubToolSpecs(client, cfg.alias, { uploadRoots: cfg.uploadRoots })) {
     ctx.tools.register(defineTool({
       name: spec.name,
       description: spec.description,
