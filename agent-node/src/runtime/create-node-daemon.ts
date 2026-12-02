@@ -1676,7 +1676,10 @@ export async function handleCreateNodeDoorbell(
   if (opencodeCopresence) {
     // A still-running launcher is not proof of runtime readiness.
     const deadline = launchedAt + (deps.capabilityCheckMs === undefined ? OPENCODE_START_TIMEOUT_MS : FAIL_FAST_MS);
-    while (!launcherExit && !isLifecycleSuperseded() && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+    while (!launcherExit && Date.now() < deadline) {
+      if (isLifecycleSuperseded()) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
     if (isLifecycleSuperseded()) {
       deps.log(`[create-node] +${Date.now() - launchedAt}ms OpenCode capability check superseded for ${childNodeIdForMap}; skipping`);
       return;
@@ -1740,7 +1743,10 @@ export async function handleCreateNodeDoorbell(
       // #596 — a co-presence launcher that exited 0 after writing its identity
       // marker finished its job; that is a start, not a capability failure.
       if (codexCopresence) {
-        for (let i = 0; i < 10 && !launcherExit && !isLifecycleSuperseded(); i++) await new Promise(r => setTimeout(r, 50));
+        for (let i = 0; i < 10 && !launcherExit; i++) {
+          if (isLifecycleSuperseded()) break;
+          await new Promise(r => setTimeout(r, 50));
+        }
         if (isLifecycleSuperseded()) {
           deps.log(`[create-node] +${Date.now() - launchedAt}ms Codex capability check superseded for ${childNodeIdForMap}; skipping`);
           return;
