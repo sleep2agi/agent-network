@@ -34,9 +34,13 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -46,7 +50,75 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: agent-network
       - run: npm ci --ignore-scripts --no-audit --no-fund
+        if: matrix.os != 'windows-latest'
         working-directory: agent-node
+      - name: Install Windows fixture dependencies without Codex
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        working-directory: agent-node
+        run: |
+          prefix=$(mktemp -d "$RUNNER_TEMP/anet-windows-deps.XXXXXX")
+          node - "$prefix" <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const prefix = process.argv[2];
+          const manifest = require('./package.json');
+          const lock = require('./package-lock.json');
+          for (const name of ['@openai/codex', '@openai/codex-sdk']) {
+            delete manifest.optionalDependencies[name];
+            delete lock.packages[''].optionalDependencies[name];
+          }
+          for (const key of Object.keys(lock.packages)) {
+            if (/^node_modules\/@openai\/codex(?:-|$)/.test(key)) delete lock.packages[key];
+          }
+          fs.writeFileSync(path.join(prefix, 'package.json'), JSON.stringify(manifest));
+          fs.writeFileSync(path.join(prefix, 'package-lock.json'), JSON.stringify(lock));
+          JS
+          npm ci --prefix "$prefix" --ignore-scripts --no-audit --no-fund
+          mv "$prefix/node_modules" ./node_modules
+      - name: Run Fork regression suite on native Windows and macOS
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then export TMPDIR=/private/tmp; fi
+          bun test agent-node/src/runtime/clone-node.test.ts
+      - name: Fork B5 on native Windows
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/clone-b5-native.log"
+          bun test agent-node/src/runtime/clone-node-windows-shortname.test.ts 2>&1 | tee "$log"
+          grep -Fx '[B5 native] PASS junction, mismatched identity and unsafe syntax rejected' "$log"
+          if grep -Fx '[B5 native] PASS real 8.3 path and session bytes' "$log"; then
+            grep -Fx '[B5 native] PASS wrong short-name directory rejected' "$log"
+          else
+            grep -Fx '[B5 native] NOT_RUN: scratch volume did not generate 8.3 names' "$log"
+          fi
+          for archive in canonical registered; do
+            for policy in share_source new_empty; do
+              grep -Fx "[B5 native cwd] PASS $archive $policy" "$log" || \
+                grep -Fx "[B5 native cwd] NOT_RUN $archive $policy: scratch volume did not generate an 8.3 name" "$log"
+            done
+          done
+      - name: Fork C2 and C3 on a native macOS filesystem
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/clone-c2-native.log"
+          bun test agent-node/src/runtime/clone-node-darwin.test.ts 2>&1 | tee "$log"
+          grep -Fx '[C2 native] PASS adopted spelling' "$log"
+          grep -Fx '[C2 native] PASS identity negatives' "$log"
+          grep -Fx '[C2 native] PASS claude-agent-sdk archives' "$log"
+          grep -Fx '[C2 native] PASS grok-build-cli archives' "$log"
+          grep -Fx '[C2 native] PASS Codex ancestor identity' "$log"
+          grep -Fx '[C2 native] PASS archive collision' "$log"
+          grep -Fx '[C3 native] PASS /tmp Fork session' "$log"
+          grep -Fx '[C3 native] PASS /var Fork session' "$log"
+          grep -Fx '[C3 native] PASS nested symlink rejected' "$log"
+          for archive in canonical registered; do
+            for policy in share_source new_empty; do
+              grep -Fx "[C2 native cwd] PASS $archive $policy" "$log"
+            done
+          done
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: server
       - name: Child workdir registry on the native file system
@@ -54,6 +126,38 @@ jobs:
       - run: bun tests/test-rfc044-windows-daemon/build.ts
       - name: Real local Hub to daemon to Claude SDK with model HTTP stub
         run: bun tests/test-rfc044-windows-daemon/smoke.ts
+      - name: Prepare pinned Codex CLI for native Fork turns
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/anet-fork-codex"
+          mkdir -p "$prefix"
+          if npm install --prefix "$prefix" --ignore-scripts --save-exact --no-audit --no-fund --fetch-retries=0 @openai/codex@0.133.0; then
+            native=$(find "$prefix/node_modules/@openai" -type f \( -name codex -o -name codex.exe \) -print -quit)
+            if [[ -n "$native" ]]; then
+              printf 'RFC044_CODEX_NATIVE=%s\n' "$(node -e 'console.log(require("path").resolve(process.argv[1]))' "$native")" >> "$GITHUB_ENV"
+            fi
+          else
+            echo 'Codex preflight: NOT_RUN if pinned npm artifact cannot be resolved'
+          fi
+      - name: Real native Fork turns with loopback model only
+        shell: bash
+        timeout-minutes: 12
+        env:
+          RFC044_FORK_REPORT: ${{ runner.temp }}/anet-fork-turns.log
+        run: |
+          printf 'Fork harness startup on %s\n' "$RUNNER_OS" > "$RFC044_FORK_REPORT"
+          rc=0
+          bun tests/test-rfc044-windows-daemon/smoke.ts --fork-turns >/dev/null 2>&1 || rc=$?
+          cat "$RFC044_FORK_REPORT"
+          exit "$rc"
+      - name: Upload redacted native Fork evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-fork-turns-${{ matrix.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/anet-fork-turns.log
+          if-no-files-found: ignore
   linux-smoke:
     name: Linux daemon SDK regression (Docker)
     needs: paths

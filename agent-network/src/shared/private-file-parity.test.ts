@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseWindowsAclProbe, WINDOWS_ACL_PROBE } from "./private-file";
 
 // #3812 —— "is this secret file private to the current user" must give the same answer whether
 // `anet` (this package) or agent-node asks. The two packages cannot import each other, so the
@@ -15,6 +16,9 @@ describe("#3812 the private-file module is byte-identical across packages", () =
     const theirs = readFileSync(join(AGENT_NODE, NAME), "utf8");
     expect(ours.length).toBeGreaterThan(500);
     expect(ours).toBe(theirs);
+    expect(WINDOWS_ACL_PROBE.split("\n")[0]).toBe("$env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules')");
+    expect(parseWindowsAclProbe("")).toMatchObject({ diagnostic: "PARSE_EMPTY" });
+    expect(parseWindowsAclProbe("not json")).toMatchObject({ diagnostic: "PARSE_JSON" });
   });
 
   test("depends on node builtins only — that is what makes the copy possible", () => {

@@ -276,12 +276,14 @@ function ensureSecureProfileAncestor(parent: string, name: string, label: string
   return path;
 }
 
-function ensurePrivateChildDirectory(root: string, parent: string, name: string, label: string): string {
+function ensurePrivateChildDirectory(root: string, parent: string, name: string, label: string,
+  prepareDirectory?: (path: string) => void): string {
   const path = join(parent, name);
   assertContained(root, path, label);
   assertPrivateDirectory(parent, `${label} parent`);
   let created = false;
-  if (!lstatIfPresent(path)) {
+  if (prepareDirectory) prepareDirectory(path);
+  else if (!lstatIfPresent(path)) {
     try {
       mkdirSync(path, { mode: 0o700 });
       created = true;
@@ -359,7 +361,7 @@ export type OpencodePrivateProfileFilename = "config.json" | ".env";
  * one component at a time. A pre-planted node-root/config/.env symlink is a
  * hard error before any secret-bearing write.
  */
-export function prepareOpencodeNodeForProfileWrite(nodeWorkDir: string): string {
+export function prepareOpencodeNodeForProfileWrite(nodeWorkDir: string, prepareDirectory?: (path: string) => void): string {
   if (nodeWorkDir.includes("\0")) throw new Error("OpenCode profile workDir contains a NUL byte");
   const workDir = resolve(nodeWorkDir);
   const nodesRoot = dirname(workDir);
@@ -394,7 +396,7 @@ export function prepareOpencodeNodeForProfileWrite(nodeWorkDir: string): string 
   // Create and validate the whole OpenCode tree now. This ensures a missing-
   // key manual `opencode auth login` inherits private roots instead of asking
   // upstream 1.18.1 to create them as 0755.
-  preparePresetState(workDir);
+  preparePresetState(workDir, prepareDirectory);
   return workDir;
 }
 
@@ -418,20 +420,22 @@ export function writeOpencodePrivateProfileFile(
 }
 
 /** Validate the complete credential/config tree before either writer mutates it. */
-function preparePresetState(nodeWorkDir: string): PreparedPresetState {
+function preparePresetState(nodeWorkDir: string, prepareDirectory?: (path: string) => void): PreparedPresetState {
   if (nodeWorkDir.includes("\0")) throw new Error("OpenCode preset workDir contains a NUL byte");
   const workDir = resolve(nodeWorkDir);
   assertPrivateDirectory(workDir, "node workDir");
 
-  const config = ensurePrivateChildDirectory(workDir, workDir, ".config", "config root");
-  const configOpencode = ensurePrivateChildDirectory(workDir, config, "opencode", "OpenCode config directory");
-  const local = ensurePrivateChildDirectory(workDir, workDir, ".local", "local state root");
-  const data = ensurePrivateChildDirectory(workDir, local, "share", "data root");
-  const dataOpencode = ensurePrivateChildDirectory(workDir, data, "opencode", "OpenCode data directory");
-  ensurePrivateChildDirectory(workDir, local, "state", "state root");
-  ensurePrivateChildDirectory(workDir, workDir, ".cache", "cache root");
-  ensurePrivateChildDirectory(workDir, workDir, ".runtime", "runtime root");
-  ensurePrivateChildDirectory(workDir, workDir, ".tmp", "temporary root");
+  const ensure = (parent: string, name: string, label: string) =>
+    ensurePrivateChildDirectory(workDir, parent, name, label, prepareDirectory);
+  const config = ensure(workDir, ".config", "config root");
+  const configOpencode = ensure(config, "opencode", "OpenCode config directory");
+  const local = ensure(workDir, ".local", "local state root");
+  const data = ensure(local, "share", "data root");
+  const dataOpencode = ensure(data, "opencode", "OpenCode data directory");
+  ensure(local, "state", "state root");
+  ensure(workDir, ".cache", "cache root");
+  ensure(workDir, ".runtime", "runtime root");
+  ensure(workDir, ".tmp", "temporary root");
   const configPath = join(configOpencode, "opencode.json");
   const authPath = join(dataOpencode, "auth.json");
   // Validate both targets up front. In particular, config creation must fail

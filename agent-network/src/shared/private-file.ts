@@ -48,6 +48,7 @@ const nameOf = (sid: string) => (SID_NAMES[sid] ? `${SID_NAMES[sid]} (${sid})` :
 
 /** The probe. The path arrives in an environment variable and is only ever used as a literal. */
 export const WINDOWS_ACL_PROBE = [
+  "$env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules')",
   "$ErrorActionPreference = 'Stop'",
   "$p = $env:ANET_PRIVATE_FILE_PATH",
   "$item = Get-Item -LiteralPath $p -Force",
@@ -84,17 +85,17 @@ export type WindowsAclSnapshot = {
  * Parses the probe's JSON exactly as Windows PowerShell 5.1 / PowerShell 7 print it: an optional
  * UTF-8 BOM, CRLF, and `access` as a single object when the list has one entry.
  */
-export function parseWindowsAclProbe(raw: string): { snapshot: WindowsAclSnapshot } | { error: string } {
+export function parseWindowsAclProbe(raw: string): { snapshot: WindowsAclSnapshot } | { error: string; diagnostic: string } {
   const text = String(raw ?? "").replace(/^﻿/, "").trim();
-  if (!text) return { error: "no access list was returned" };
+  if (!text) return { error: "no access list was returned", diagnostic: "PARSE_EMPTY" };
   let value: unknown;
-  try { value = JSON.parse(text); } catch { return { error: "the access list could not be read" }; }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "the access list could not be read" };
+  try { value = JSON.parse(text); } catch { return { error: "the access list could not be read", diagnostic: "PARSE_JSON" }; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "the access list could not be read", diagnostic: "PARSE_FIELDS" };
   const o = value as Record<string, unknown>;
-  if (typeof o.currentUserSid !== "string" || !SID.test(o.currentUserSid)) return { error: "the current Windows user could not be identified" };
-  if (typeof o.ownerSid !== "string" || !SID.test(o.ownerSid)) return { error: "the file's owner could not be identified" };
+  if (typeof o.currentUserSid !== "string" || !SID.test(o.currentUserSid)) return { error: "the current Windows user could not be identified", diagnostic: "PARSE_SID" };
+  if (typeof o.ownerSid !== "string" || !SID.test(o.ownerSid)) return { error: "the file's owner could not be identified", diagnostic: "PARSE_SID" };
   if (typeof o.isReparsePoint !== "boolean" || typeof o.isDirectory !== "boolean"
-    || typeof o.protected !== "boolean" || typeof o.driveFormat !== "string") return { error: "the access list could not be read" };
+    || typeof o.protected !== "boolean" || typeof o.driveFormat !== "string") return { error: "the access list could not be read", diagnostic: "PARSE_FIELDS" };
   const list = o.access === null || o.access === undefined ? [] : Array.isArray(o.access) ? o.access : [o.access];
   const access: WindowsAclEntry[] = [];
   for (const item of list) {
@@ -102,7 +103,7 @@ export function parseWindowsAclProbe(raw: string): { snapshot: WindowsAclSnapsho
     // An entry that names nobody, or is not an entry at all, cannot be judged: refuse, never guess.
     if (!e || typeof e !== "object" || Array.isArray(e) || typeof e.sid !== "string" || !SID.test(e.sid)
       || typeof e.type !== "string" || typeof e.rights !== "string" || typeof e.inherited !== "boolean") {
-      return { error: "the access list could not be read" };
+      return { error: "the access list could not be read", diagnostic: "PARSE_ACE" };
     }
     access.push({ sid: e.sid, type: e.type, rights: e.rights, inherited: e.inherited });
   }
@@ -141,7 +142,7 @@ export function judgeWindowsAcl(s: WindowsAclSnapshot): PrivateFileVerdict {
   return { ok: true };
 }
 
-export type WindowsAclReader = (path: string) => { raw: string } | { error: string };
+export type WindowsAclReader = (path: string) => { raw: string } | { error: string; diagnostic?: string };
 
 /**
  * Runs the probe. The script is passed base64-encoded and the path in an environment variable,
@@ -159,8 +160,15 @@ export const readWindowsAcl: WindowsAclReader = (path) => {
     windowsHide: true, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
   });
   // Only an error code or exit status is reported: never the command line or its output.
-  if (run.error) return { error: `the access list could not be read (${String((run.error as NodeJS.ErrnoException).code ?? "command failed")})` };
-  if (run.status !== 0) return { error: `the access list could not be read (exit ${run.status})` };
+  if (run.error) {
+    const code = (run.error as NodeJS.ErrnoException).code ?? "";
+    const diagnostic = ["ENOENT", "EACCES", "EPERM", "ETIMEDOUT", "ENOBUFS"].includes(code) ? code : "OTHER";
+    return { error: `the access list could not be read (${diagnostic})`, diagnostic };
+  }
+  if (run.status !== 0) {
+    const diagnostic = run.status === null ? "OTHER" : `EXIT_${run.status >>> 0}`;
+    return { error: `the access list could not be read (${diagnostic})`, diagnostic };
+  }
   return { raw: String(run.stdout) };
 };
 
