@@ -52,12 +52,70 @@ export interface ChildEntry {
 }
 const childrenMap = new Map<string, ChildEntry>();
 
+// #5943 — monotonic per-child lifecycle epoch. Incremented whenever a child
+// generation is recorded (create/start) or superseded by a valid stop/delete/start
+// doorbell. Lets an in-flight create_node +5s liveness check wake up and stand
+// down immediately instead of misreading an intentional stop/delete/start as
+// `runtime_capability_check_failed` (which would wipe the restarted PID from
+// childrenMap and cause Hub to revoke the child's ntok_).
+const childLifecycleEpochs = new Map<string, number>();
+const childLifecycleWaiters = new Map<string, Set<() => void>>();
+
+export function getChildLifecycleEpoch(child_node_id: string): number {
+  return childLifecycleEpochs.get(child_node_id) ?? 0;
+}
+
+export function bumpChildLifecycleEpoch(child_node_id: string): number {
+  const next = (childLifecycleEpochs.get(child_node_id) ?? 0) + 1;
+  childLifecycleEpochs.set(child_node_id, next);
+  const waiters = childLifecycleWaiters.get(child_node_id);
+  if (waiters) {
+    childLifecycleWaiters.delete(child_node_id);
+    for (const wake of waiters) {
+      try { wake(); } catch { /* best-effort */ }
+    }
+  }
+  return next;
+}
+
+/** Wait up to `ms` milliseconds, or return early with `{ superseded: true }`
+ *  as soon as `child_node_id`'s lifecycle epoch advances past `expectedEpoch`. */
+export function waitForTimeoutOrLifecycleChange(
+  child_node_id: string,
+  expectedEpoch: number,
+  ms: number,
+): Promise<{ superseded: boolean }> {
+  if (getChildLifecycleEpoch(child_node_id) !== expectedEpoch) {
+    return Promise.resolve({ superseded: true });
+  }
+  return new Promise<{ superseded: boolean }>((resolve) => {
+    let settled = false;
+    let waiters = childLifecycleWaiters.get(child_node_id);
+    if (!waiters) {
+      waiters = new Set();
+      childLifecycleWaiters.set(child_node_id, waiters);
+    }
+    const finish = (superseded: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      waiters!.delete(onBump);
+      if (waiters!.size === 0) childLifecycleWaiters.delete(child_node_id);
+      resolve({ superseded });
+    };
+    const onBump = () => finish(true);
+    waiters.add(onBump);
+    const timer = setTimeout(() => finish(getChildLifecycleEpoch(child_node_id) !== expectedEpoch), ms);
+  });
+}
+
 /** Called by create-node-daemon after a successful spawn. Idempotent
  *  — re-recording an existing child_node_id overwrites (e.g. on rename
  *  cycle). The hub-side state machine already prevents duplicate
- *  create dispatches for the same alias. */
-export function recordSpawnedChild(child_node_id: string, alias: string, pid: number): void {
+ *  create dispatches for the same alias. Returns the child's new lifecycle epoch. */
+export function recordSpawnedChild(child_node_id: string, alias: string, pid: number): number {
   childrenMap.set(child_node_id, { pid, started_at: Date.now(), child_node_id, alias });
+  return bumpChildLifecycleEpoch(child_node_id);
 }
 
 /** #1293 — undo a `recordSpawnedChild` when the spawn turns out not to
@@ -69,7 +127,8 @@ export function recordSpawnedChild(child_node_id: string, alias: string, pid: nu
  *     提前记录必须配一个移除,否则能力检查失败时会在 map 里留一条**死条目**,
  *     而 handleStopDoorbell 会照着它去 signal 一个已经不存在的 pid。
  *  返回是否真的删掉了一条 —— 调用方可以据此判断「我记过吗」,而不是假设。 */
-export function forgetSpawnedChild(child_node_id: string): boolean {
+export function forgetSpawnedChild(child_node_id: string, expectedPid?: number): boolean {
+  if (expectedPid !== undefined) return forgetSpawnedChildIfPid(child_node_id, expectedPid);
   return childrenMap.delete(child_node_id);
 }
 
@@ -87,7 +146,16 @@ export function forgetSpawnedChildIfPid(child_node_id: string, pid: number): boo
 /** Test-only helper — clears the map so test suites can isolate. NOT
  *  exposed via cli; daemon runtime never wants to drop its tracking
  *  state mid-flight. */
-export function _resetChildrenMapForTest(): void { childrenMap.clear(); }
+export function _resetChildrenMapForTest(): void {
+  childrenMap.clear();
+  childLifecycleEpochs.clear();
+  for (const waiters of childLifecycleWaiters.values()) {
+    for (const wake of waiters) {
+      try { wake(); } catch { /* best-effort */ }
+    }
+  }
+  childLifecycleWaiters.clear();
+}
 
 /** Read-only access for diagnostics. */
 export function getChildrenSnapshot(): ChildEntry[] {
@@ -415,6 +483,8 @@ export async function handleStopDoorbell(
       if (!cfg || !lstatSync(cfg).isFile() || lstatSync(cfg).isSymbolicLink()) throw Error("missing local config");
       local = JSON.parse(readFileSync(cfg, "utf8"));
       if (local.node_id !== child_node_id || local.runtime !== "claude-agent-sdk") throw Error("local node identity/runtime mismatch");
+      // #5943 — supersede any in-flight create_node +5s liveness check before stopping.
+      bumpChildLifecycleEpoch(child_node_id);
       deps.log(`[stop-daemon] request=${request_id} Windows SDK local identity verified; delegating to CLI (budget=${DAEMON_CLI_STOP_TIMEOUT_MS}ms)`);
       const run = deps.stopCopresenceNode ?? ((alias: string, cwd: string) => stopCopresenceChild(alias, cwd,
         message => deps.log(`[stop-daemon] request=${request_id} CLI: ${message}`)));
@@ -430,7 +500,7 @@ export async function handleStopDoorbell(
     const backup = action === "delete" && delete_config && childDirName
       ? moveWorkdirToTrash(childDirName, workdirRoot, deletedRoot, deps, ensureDir, chmod, renameDir) : null;
     forgetIfDeleted(backup);
-    childrenMap.delete(child_node_id);
+    if (entry) forgetSpawnedChildIfPid(child_node_id, entry.pid);
     await deps.callCommHub("ack_stop_request", { request_id, status: "stopped", exit_signal: "taskkill", ...(backup ? { backup_path: backup } : {}) })
       .then(() => deps.log(`[stop-daemon] request=${request_id} Windows SDK stop ack accepted`))
       .catch((e: any) => deps.warn(`[stop-daemon] request=${request_id} failed acknowledgment: ${tailText(e?.message || e)}`));
@@ -471,6 +541,8 @@ export async function handleStopDoorbell(
         .catch((e: any) => { deps.warn(`[stop-daemon] ack failed: ${e?.message || e}`); });
       return;
     }
+    // #5943 — supersede any in-flight create_node +5s liveness check before teardown.
+    bumpChildLifecycleEpoch(child_node_id);
     // #596 — a co-presence child's starter has exited by design, so landing here
     // with a live TUI/app-server/bridge is the NORMAL case for it. Tear it down
     // by identity before the sweep / the trash move (the marker lives in the dir).
@@ -565,6 +637,10 @@ export async function handleStopDoorbell(
       throw e;
     }
   };
+  // #5943 — supersede any in-flight create_node +5s liveness check BEFORE signaling
+  // the process group so an intentional stop/delete within 5s can never race into
+  // `runtime_capability_check_failed`.
+  bumpChildLifecycleEpoch(child_node_id);
   let exit_signal: string = "UNKNOWN";
   const fullOpenCodeStop = managedOpenCodeCopresence(workdirRoot, entryDirName, child_node_id);
   try {
@@ -663,7 +739,7 @@ export async function handleStopDoorbell(
     dropResurrectedWorkdir(workdirRoot, childDirName, deps);
   }
 
-  childrenMap.delete(child_node_id);
+  forgetSpawnedChildIfPid(child_node_id, entry.pid);
   deps.log(`[stop-daemon] dropped from children map child_node_id=${child_node_id}, sending ack action=${action}`);
 
   await deps.callCommHub("ack_stop_request", {
