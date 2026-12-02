@@ -195,3 +195,112 @@ describe("board #637 startup puts the file into the child env", () => {
     expect(refused.out).not.toContain(FILE_SENTINEL);
   });
 });
+
+describe("#5944 same-name _envRef in config.json backed by secrets.env", () => {
+  function runNodeForKey(home: string, nodeDir: string, probeKey: string, extraEnv: NodeJS.ProcessEnv): {
+    status: number | null;
+    out: string;
+    child: { value: string | null; argv: string[] } | null;
+    argv: string[];
+  } {
+    const probeOut = join(home, `probe-${probeKey}.json`);
+    rmSync(probeOut, { force: true });
+    const cli = join(import.meta.dir, "cli.ts");
+    const config = join(nodeDir, "config.json");
+    const argv = [cli, "--config", config, "--alias", "demo-node"];
+    const child = spawnSync(process.execPath, argv, {
+      cwd: home,
+      env: {
+        ...extraEnv,
+        HOME: home,
+        PATH: process.env.PATH || "/usr/bin",
+        ANET_NODE_SECRET_PROBE: "1",
+        ANET_NODE_SECRET_PROBE_OUT: probeOut,
+        ANET_NODE_SECRET_PROBE_KEY: probeKey,
+      },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    let parsed: { value: string | null; argv: string[] } | null = null;
+    try {
+      parsed = JSON.parse(readFileSync(probeOut, "utf8"));
+    } catch { /* refused before probe */ }
+    return {
+      status: child.status,
+      out: `${child.stdout || ""}\n${child.stderr || ""}`,
+      child: parsed,
+      argv,
+    };
+  }
+
+  test("same-name _envRef resolves from secrets.env without FATAL and never leaks secret in logs/argv", () => {
+    const home = scratch("envref-same");
+    const nodeDir = join(home, "proj", ".anet", "nodes", "demo-node");
+    mkdirSync(nodeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(nodeDir, "config.json"), JSON.stringify({
+      node_id: "n_demo_5944",
+      node_name: "demo-node",
+      alias: "demo-node",
+      runtime: "opencode-cli",
+      model: "demo/demo-model",
+      env: { [KEY]: { _envRef: KEY } },
+      hub: "http://127.0.0.1:9",
+      token: "ntok_demo_placeholder",
+    }), { mode: 0o600 });
+    writeFileSync(join(nodeDir, NODE_SECRETS_FILE_NAME), `${KEY}="${FILE_SENTINEL}"\n`, { mode: 0o600 });
+
+    const ran = runNodeForKey(home, nodeDir, KEY, {});
+    expect(ran.status).toBe(0);
+    expect(ran.child?.value).toBe(FILE_SENTINEL);
+    expect(ran.out).toContain(`loaded=${KEY}`);
+    expect(ran.out).not.toContain(FILE_SENTINEL);
+    expect(ran.argv.join(" ")).not.toContain(FILE_SENTINEL);
+    expect((ran.child?.argv || []).join(" ")).not.toContain(FILE_SENTINEL);
+
+    // Outer process.env still wins over secrets.env even with same-name _envRef
+    const outerWins = runNodeForKey(home, nodeDir, KEY, { [KEY]: PROCESS_SENTINEL });
+    expect(outerWins.status).toBe(0);
+    expect(outerWins.child?.value).toBe(PROCESS_SENTINEL);
+    expect(outerWins.out).toContain(`kept-from-process=${KEY}`);
+    expect(outerWins.out).not.toContain(FILE_SENTINEL);
+    expect(outerWins.out).not.toContain(PROCESS_SENTINEL);
+  });
+
+  test("plain literal and cross-name _envRef precedence stays locked", () => {
+    const home = scratch("envref-cross-plain");
+    const nodeDir = join(home, "proj", ".anet", "nodes", "demo-node");
+    mkdirSync(nodeDir, { recursive: true, mode: 0o700 });
+    const PLAIN_KEY = "PLAIN_CFG_KEY";
+    const CROSS_ALIAS = "CROSS_TARGET_KEY";
+    const PLAIN_VAL = "plain-config-wins-value";
+    writeFileSync(join(nodeDir, "config.json"), JSON.stringify({
+      node_id: "n_demo_5944_cross",
+      node_name: "demo-node",
+      alias: "demo-node",
+      runtime: "claude-agent-sdk",
+      env: {
+        [PLAIN_KEY]: PLAIN_VAL,
+        [CROSS_ALIAS]: { _envRef: KEY },
+      },
+      hub: "http://127.0.0.1:9",
+      token: "ntok_demo_placeholder",
+    }), { mode: 0o600 });
+    writeFileSync(
+      join(nodeDir, NODE_SECRETS_FILE_NAME),
+      `${KEY}="${FILE_SENTINEL}"\n${PLAIN_KEY}="file-plain-should-lose"\n${CROSS_ALIAS}="file-alias-should-lose"\n`,
+      { mode: 0o600 },
+    );
+
+    const crossRun = runNodeForKey(home, nodeDir, CROSS_ALIAS, {});
+    expect(crossRun.status).toBe(0);
+    expect(crossRun.child?.value).toBe(FILE_SENTINEL);
+    expect(crossRun.out).toContain(`kept-from-config=${CROSS_ALIAS}`);
+    expect(crossRun.out).not.toContain(FILE_SENTINEL);
+
+    const plainRun = runNodeForKey(home, nodeDir, PLAIN_KEY, {});
+    expect(plainRun.status).toBe(0);
+    expect(plainRun.child?.value).toBe(PLAIN_VAL);
+    expect(plainRun.out).toContain(`kept-from-config=${CROSS_ALIAS},${PLAIN_KEY}`);
+    expect(plainRun.out).not.toContain(FILE_SENTINEL);
+  });
+});

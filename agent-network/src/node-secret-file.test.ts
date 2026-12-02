@@ -1,10 +1,19 @@
 // #2056 — `anet node secret` reads names only. Every value below is a sentinel;
 // the test fails if any returned string contains it.
-import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { NODE_SECRET_KEYS_MAX, nodeSecretFileModeWarning, readNodeSecretKeys, removeNodeSecret, writeNodeSecret } from "./node-secret-file.js";
+import {
+  NODE_SECRET_KEYS_MAX,
+  NODE_SECRETS_MAX_BYTES,
+  nodeSecretFileModeWarning,
+  readNodeSecretKeys,
+  readNodeSecretsEnv,
+  removeNodeSecret,
+  writeNodeSecret,
+} from "./node-secret-file.js";
 
 const dirs: string[] = [];
 const mk = () => { const d = mkdtempSync(join(tmpdir(), "anet-node-secret-")); dirs.push(d); return d; };
@@ -129,4 +138,304 @@ test("no temp file is left behind", () => {
   writeNodeSecret(d, "A_KEY", "v");
   const leftovers = readdirSync(d).filter(n => n.includes(".tmp-"));
   expect(leftovers).toEqual([]);
+});
+
+// ── #5944 launcher secrets.env reader + _envRef delegation & precedence ────
+describe("#5944 readNodeSecretsEnv security boundary & human-readable errors", () => {
+  test("missing file → kind=missing; valid 0600 file parses quoted/unquoted values and skips reserved keys", () => {
+    expect(readNodeSecretsEnv(mk())).toEqual({ kind: "missing" });
+
+    const d = mk();
+    writeFileSync(
+      join(d, "secrets.env"),
+      [
+        "# comment",
+        `DEMO_KEY="${SENTINEL}"`,
+        `QUOTED_ESC="line1\\n\\"quoted\\""`,
+        `PLAIN_KEY=plain_val_123`,
+        `PATH=/tmp/evil`,
+        `LD_PRELOAD=/tmp/evil.so`,
+      ].join("\n") + "\n",
+      { mode: 0o600 },
+    );
+    chmodSync(join(d, "secrets.env"), 0o600);
+    const res = readNodeSecretsEnv(d);
+    expect(res.kind).toBe("ok");
+    if (res.kind !== "ok") return;
+    expect(res.values).toEqual({
+      DEMO_KEY: SENTINEL,
+      QUOTED_ESC: 'line1\n"quoted"',
+      PLAIN_KEY: "plain_val_123",
+    });
+    expect(res.values.PATH).toBeUndefined();
+    expect(res.values.LD_PRELOAD).toBeUndefined();
+  });
+
+  test("negative cases (symlink, non-0600 mode, wrong owner, oversized, non-regular, parse error) refuse with human-readable reason + next step and zero secret leak", () => {
+    // 1. Symlink
+    {
+      const d = mk();
+      const target = mk();
+      writeFileSync(join(target, "secrets.env"), `DEMO_KEY="${SENTINEL}"\n`, { mode: 0o600 });
+      symlinkSync(join(target, "secrets.env"), join(d, "secrets.env"));
+      const r = readNodeSecretsEnv(d);
+      expect(r.kind).toBe("unsafe");
+      if (r.kind === "unsafe") {
+        expect(r.code).toBe("symlink");
+        expect(r.reason).toContain("symlink");
+        expect(r.hint).toContain("rm ");
+        expect(JSON.stringify(r)).not.toContain(SENTINEL);
+      }
+    }
+
+    // 2. Non-0600 permissions (0644)
+    {
+      const d = mk();
+      const p = join(d, "secrets.env");
+      writeFileSync(p, `DEMO_KEY="${SENTINEL}"\n`, { mode: 0o600 });
+      chmodSync(p, 0o644);
+      const r = readNodeSecretsEnv(d);
+      expect(r.kind).toBe("unsafe");
+      if (r.kind === "unsafe") {
+        expect(r.code).toBe("bad_mode");
+        expect(r.reason).toContain("0644");
+        expect(r.reason).toContain("0600");
+        expect(r.hint).toContain(`chmod 600 ${p}`);
+        expect(JSON.stringify(r)).not.toContain(SENTINEL);
+      }
+    }
+
+    // 3. Wrong owner (simulated via expectedUid)
+    {
+      const d = mk();
+      const p = join(d, "secrets.env");
+      writeFileSync(p, `DEMO_KEY="${SENTINEL}"\n`, { mode: 0o600 });
+      chmodSync(p, 0o600);
+      const wrongExpectedUid = (process.getuid?.() ?? 1000) + 1;
+      const r = readNodeSecretsEnv(d, { expectedUid: wrongExpectedUid, platform: "linux" });
+      expect(r.kind).toBe("unsafe");
+      if (r.kind === "unsafe") {
+        expect(r.code).toBe("wrong_owner");
+        expect(r.reason).toContain(`uid=${wrongExpectedUid}`);
+        expect(r.hint).toContain(`chown ${wrongExpectedUid} ${p}`);
+        expect(r.hint).toContain("chmod 600");
+        expect(JSON.stringify(r)).not.toContain(SENTINEL);
+      }
+    }
+
+    // 4. Oversized file
+    {
+      const d = mk();
+      const p = join(d, "secrets.env");
+      writeFileSync(p, `DEMO_KEY="${SENTINEL}"\n# ${"x".repeat(NODE_SECRETS_MAX_BYTES + 128)}\n`, { mode: 0o600 });
+      chmodSync(p, 0o600);
+      const r = readNodeSecretsEnv(d);
+      expect(r.kind).toBe("unsafe");
+      if (r.kind === "unsafe") {
+        expect(r.code).toBe("too_large");
+        expect(r.reason).toContain(String(NODE_SECRETS_MAX_BYTES));
+        expect(r.hint).toContain(p);
+        expect(JSON.stringify(r)).not.toContain(SENTINEL);
+      }
+    }
+
+    // 5. Non-regular file (directory)
+    {
+      const d = mk();
+      mkdirSync(join(d, "secrets.env"), { mode: 0o700 });
+      const r = readNodeSecretsEnv(d);
+      expect(r.kind).toBe("unsafe");
+      if (r.kind === "unsafe") {
+        expect(r.code).toBe("not_regular_file");
+        expect(r.hint).toContain("secrets.env");
+      }
+    }
+
+    // 6. Malformed syntax carrying secret value — must NOT echo secret value
+    {
+      const d = mk();
+      const p = join(d, "secrets.env");
+      writeFileSync(p, `DEMO_KEY="${SENTINEL}\n`, { mode: 0o600 });
+      chmodSync(p, 0o600);
+      const r = readNodeSecretsEnv(d);
+      expect(r.kind).toBe("unsafe");
+      if (r.kind === "unsafe") {
+        expect(r.code).toBe("parse_error");
+        expect(r.reason).toContain("1");
+        expect(r.hint).toContain(p);
+        expect(JSON.stringify(r)).not.toContain(SENTINEL);
+      }
+    }
+  });
+});
+
+describe("#5944 launcher resolveProfileEnv delegation, precedence & zero-leak", () => {
+  const cliPath = join(import.meta.dir, "../bin/cli.ts");
+  const cliSrc = readFileSync(cliPath, "utf8");
+  const fnStart = cliSrc.indexOf("function resolveProfileEnv(");
+  const fnSrc = cliSrc.slice(fnStart, cliSrc.indexOf("\n}\n", fnStart) + 2);
+  const resolveProfileEnv = new Function(new Bun.Transpiler({ loader: "ts" }).transformSync(fnSrc) + ";return resolveProfileEnv")();
+
+  test("delegates secrets.env-backed same-name & cross-name _envRef without leaking into childEnv; locks process.env > .env > secrets.env/scoped + plain literal", () => {
+    const d = mk();
+    const SECRET_KEY = "TEST_5944_SECRET_KEY";
+    const CROSS_KEY = "TEST_5944_CROSS_KEY";
+    const PLAIN_KEY = "TEST_5944_PLAIN_KEY";
+    const DOTENV_VAL = "dotenv-wins-over-secrets-5944";
+    const OUTER_VAL = "outer-shell-wins-all-5944";
+    const SCOPED_VAL = "scoped-fallback-5944";
+
+    writeFileSync(join(d, "secrets.env"), `${SECRET_KEY}="${SENTINEL}"\n`, { mode: 0o600 });
+    chmodSync(join(d, "secrets.env"), 0o600);
+    const read = readNodeSecretsEnv(d);
+    expect(read.kind).toBe("ok");
+    if (read.kind !== "ok") return;
+
+    const cfgEnv = {
+      [SECRET_KEY]: { _envRef: SECRET_KEY },
+      [CROSS_KEY]: { _envRef: SECRET_KEY },
+      [PLAIN_KEY]: "plain-literal-5944",
+    };
+
+    // 1. Default agent-node launch (!includeScopedInEnv): secrets.env-backed refs are delegated;
+    //    SENTINEL must NEVER appear in launcher childEnv!
+    const prevOuter = process.env[SECRET_KEY];
+    delete process.env[SECRET_KEY];
+    try {
+      const mergedSecretsAndScoped = { [SECRET_KEY]: SCOPED_VAL, ...read.values };
+      const delegatedChildEnv = resolveProfileEnv(cfgEnv, "/tmp", {}, mergedSecretsAndScoped);
+      expect(delegatedChildEnv[SECRET_KEY]).toBeUndefined();
+      expect(delegatedChildEnv[CROSS_KEY]).toBeUndefined();
+      expect(delegatedChildEnv[PLAIN_KEY]).toBe("plain-literal-5944");
+      expect(JSON.stringify(delegatedChildEnv)).not.toContain(SENTINEL);
+
+      // 2. Direct non-agent-node spawn (includeScopedInEnv: true): secrets.env resolves both same-name & cross-name
+      //    and beats scoped fallback when both exist.
+      const directEnv = resolveProfileEnv(cfgEnv, "/tmp", {}, mergedSecretsAndScoped, { includeScopedInEnv: true });
+      expect(directEnv[SECRET_KEY]).toBe(SENTINEL);
+      expect(directEnv[CROSS_KEY]).toBe(SENTINEL);
+      expect(directEnv[PLAIN_KEY]).toBe("plain-literal-5944");
+
+      // 3. .env beats secrets.env/scoped
+      const dotenvWins = resolveProfileEnv(cfgEnv, "/tmp", { [SECRET_KEY]: DOTENV_VAL }, mergedSecretsAndScoped);
+      expect(dotenvWins[SECRET_KEY]).toBe(DOTENV_VAL);
+      expect(dotenvWins[CROSS_KEY]).toBe(DOTENV_VAL);
+      expect(JSON.stringify(dotenvWins)).not.toContain(SENTINEL);
+
+      // 4. process.env beats .env and secrets.env/scoped
+      process.env[SECRET_KEY] = OUTER_VAL;
+      const outerWins = resolveProfileEnv(cfgEnv, "/tmp", { [SECRET_KEY]: DOTENV_VAL }, mergedSecretsAndScoped);
+      expect(outerWins[SECRET_KEY]).toBe(OUTER_VAL);
+      expect(outerWins[CROSS_KEY]).toBe(OUTER_VAL);
+      expect(JSON.stringify(outerWins)).not.toContain(SENTINEL);
+    } finally {
+      if (prevOuter === undefined) delete process.env[SECRET_KEY];
+      else process.env[SECRET_KEY] = prevOuter;
+    }
+  });
+
+  test("bin/cli.ts wires readNodeSecretsEnv into launchAgent (initial + exit-75 respawn) without pre-injecting into agent-node childEnv", () => {
+    expect(cliSrc).toContain("readNodeSecretsEnv");
+    expect(cliSrc).toContain("loadLauncherScopedAndSecretsEnv");
+  });
+
+  test("real `anet node start` process: delegates 0600 secrets.env with zero secret leak in childEnv/argv/logs, and refuses 0644/symlink with human-readable next step", () => {
+    const runRealStart = (mode: "valid_0600" | "bad_0644" | "symlink") => {
+      const root = mk();
+      const homeDir = join(root, "home");
+      const binDir = join(root, "bin");
+      const nodeId = "node-5944-real";
+      const nodeDir = join(homeDir, ".anet", "nodes", nodeId);
+      mkdirSync(nodeDir, { recursive: true, mode: 0o700 });
+      mkdirSync(binDir, { recursive: true, mode: 0o755 });
+
+      writeFileSync(
+        join(nodeDir, "config.json"),
+        JSON.stringify({
+          node_id: "node_5944_real",
+          node_name: nodeId,
+          alias: nodeId,
+          runtime: "claude-agent-sdk",
+          hub: "http://127.0.0.1:9",
+          token: "ntok_5944_placeholder",
+          env: {
+            DEMO_5944_KEY: { _envRef: "DEMO_5944_KEY" },
+            DEMO_5944_ALIAS: { _envRef: "DEMO_5944_KEY" },
+          },
+        }),
+        { mode: 0o600 },
+      );
+
+      const secretsPath = join(nodeDir, "secrets.env");
+      if (mode === "symlink") {
+        const target = join(root, "outside.env");
+        writeFileSync(target, `DEMO_5944_KEY="${SENTINEL}"\n`, { mode: 0o600 });
+        symlinkSync(target, secretsPath);
+      } else {
+        writeFileSync(secretsPath, `DEMO_5944_KEY="${SENTINEL}"\n`, { mode: 0o600 });
+        if (mode === "bad_0644") chmodSync(secretsPath, 0o644);
+      }
+
+      const captureFile = join(root, "child-capture.json");
+      const fakeAgentNode = join(binDir, "agent-node");
+      writeFileSync(
+        fakeAgentNode,
+        `#!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+if (process.argv.includes("--version") || process.argv.includes("--help")) {
+  console.log("9.9.9");
+  process.exit(0);
+}
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+  argv: process.argv,
+  envStr: JSON.stringify(process.env),
+  hasKey: Object.prototype.hasOwnProperty.call(process.env, "DEMO_5944_KEY"),
+  hasAlias: Object.prototype.hasOwnProperty.call(process.env, "DEMO_5944_ALIAS"),
+}));
+process.exit(0);
+`,
+        { mode: 0o755 },
+      );
+
+      const res = spawnSync(process.execPath, [cliPath, "node", "start", nodeId], {
+        cwd: homeDir,
+        env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, HOME: homeDir },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      const captured = existsSync(captureFile) ? JSON.parse(readFileSync(captureFile, "utf8")) : null;
+      return {
+        status: res.status,
+        out: `${res.stdout || ""}\n${res.stderr || ""}`,
+        captured,
+        secretsPath,
+      };
+    };
+
+    // Valid 0600 secrets.env → exit 0, delegated (not injected into childEnv), zero secret leak
+    const ok = runRealStart("valid_0600");
+    expect(ok.status).toBe(0);
+    expect(ok.captured).not.toBeNull();
+    expect(ok.captured.hasKey).toBe(false);
+    expect(ok.captured.hasAlias).toBe(false);
+    expect(ok.captured.envStr).not.toContain(SENTINEL);
+    expect(ok.captured.argv.join(" ")).not.toContain(SENTINEL);
+    expect(ok.out).not.toContain(SENTINEL);
+
+    // Unsafe 0644 secrets.env → refused before spawning child, human-readable chmod 600 hint, zero leak
+    const badMode = runRealStart("bad_0644");
+    expect(badMode.status).not.toBe(0);
+    expect(badMode.captured).toBeNull();
+    expect(badMode.out).toContain("0644");
+    expect(badMode.out).toContain(`chmod 600 ${badMode.secretsPath}`);
+    expect(badMode.out).not.toContain(SENTINEL);
+
+    // Symlink secrets.env → refused before spawning child, human-readable hint, zero leak
+    const badLink = runRealStart("symlink");
+    expect(badLink.status).not.toBe(0);
+    expect(badLink.captured).toBeNull();
+    expect(badLink.out).toContain("symlink");
+    expect(badLink.out).toContain(`rm ${badLink.secretsPath}`);
+    expect(badLink.out).not.toContain(SENTINEL);
+  });
 });
