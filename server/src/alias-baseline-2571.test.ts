@@ -197,8 +197,74 @@ describe("#2571 alias p99 baseline", () => {
     expect(upsert!.pgSql).toMatch(/EXTRACT\s*\(\s*EPOCH\s+FROM/i);
     expect(upsert!.pgSql).toMatch(/\)\s+AS\s+base\b/i);
     expect(upsert!.pgSql).toMatch(/\)\s+AS\s+ranked\b/i);
+    // 两个时间戳端点（active_at 与 delivered_at）都必须显式按 UTC 解释无时区文本，不依赖 PG 会话时区
+    expect(upsert!.pgSql.match(/AT\s+TIME\s+ZONE\s+'UTC'/gi)?.length ?? 0).toBeGreaterThanOrEqual(2);
+    // 防止正则里误用 `?` 被 sqliteToPostgres 替换成多余的 `$4+` 占位符
+    expect(upsert!.pgSql).not.toMatch(/\$(?:[4-9]|[1-9]\d+)\b/);
     for (let i = 1; i <= upsert!.params.length; i++) {
       expect(upsert!.pgSql).toMatch(new RegExp(`\\$${i}\\b`));
+    }
+  });
+
+  test("#5936 混合无时区 UTC 文本与带 Z/偏移 ISO（含夏令时切换边界）在非 UTC 会话时区下与 SQLite 一致", () => {
+    const springNow = new Date("2026-03-09T00:00:00.000Z");
+    const fallNow = new Date("2026-11-02T00:00:00.000Z");
+    const springAlias = `bl-tz-spring-${stamp}`;
+    const fallAlias = `bl-tz-fall-${stamp}`;
+
+    // 2026-03-08 02:30:00 UTC 落在 America/New_York 春季夏令时跳变窗口；
+    // 2026-11-01 01:30:00 UTC 落在秋季夏令时回拨重影窗口。
+    // 每条样本真实耗时严格为 10 秒，混合：
+    //   0) 无时区 UTC 文本 → 带 Z ISO
+    //   1) 带 Z ISO → 无时区 UTC 文本
+    //   2) 无时区 UTC 文本 → 显式 +08:00 ISO
+    //   3) 无时区 UTC 文本 → 无时区 UTC 文本
+    const seedMixedBatch = (alias: string, baseUtcMs: number) => {
+      for (let i = 0; i < BASELINE_MIN_SAMPLES; i++) {
+        const startMs = baseUtcMs + i * 60_000;
+        const endMs = startMs + 10_000;
+        const startPlain = new Date(startMs).toISOString().slice(0, 19).replace("T", " ");
+        const endPlain = new Date(endMs).toISOString().slice(0, 19).replace("T", " ");
+        const startZ = new Date(startMs).toISOString();
+        const endZ = new Date(endMs).toISOString();
+        const endPlus08 = `${new Date(endMs + 8 * 3600_000).toISOString().slice(0, 19)}+08:00`;
+
+        const mode = i % 4;
+        const deliveredAt = mode === 1 ? startZ : startPlain;
+        const startedAt = mode === 0 ? endZ : mode === 1 ? endPlain : mode === 2 ? endPlus08 : endPlain;
+
+        db.run(
+          `INSERT INTO tasks (task_id, from_name, to_name, status, content, delivered_at, started_at, completed_at, created_at, network_id)
+           VALUES (?1, 'sender', ?2, 'replied', 'tz-dst-fixture', ?3, ?4, ?5, ?6, ?7)`,
+          [`bl-tz-${alias}-${i}-${stamp}`, alias, deliveredAt, startedAt, endPlain, startPlain, NET],
+        );
+      }
+    };
+
+    seedMixedBatch(springAlias, Date.parse("2026-03-08T02:20:00.000Z"));
+    seedMixedBatch(fallAlias, Date.parse("2026-11-01T01:20:00.000Z"));
+
+    const verifyAt = (alias: string, now: Date) => {
+      refreshAliasBaseline(now);
+      const row = aliasBaseline(alias, NET);
+      expect(row).not.toBeNull();
+      expect(row!.samples).toBe(BASELINE_MIN_SAMPLES);
+      expect(row!.p99Seconds).toBe(10);
+    };
+
+    if (db.dialect === "postgres") {
+      try {
+        for (const tz of ["Asia/Shanghai", "America/New_York"]) {
+          db.exec(`SET TIME ZONE '${tz}'`);
+          verifyAt(springAlias, springNow);
+          verifyAt(fallAlias, fallNow);
+        }
+      } finally {
+        db.exec("SET TIME ZONE 'UTC'");
+      }
+    } else {
+      verifyAt(springAlias, springNow);
+      verifyAt(fallAlias, fallNow);
     }
   });
 });
