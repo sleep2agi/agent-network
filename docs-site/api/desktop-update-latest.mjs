@@ -100,6 +100,16 @@ const useBrowserDownloadUrls = (manifest, release) => {
   return { ...manifest, platforms };
 };
 
+const toTauriManifest = (manifest) => {
+  const sanitized = {
+    version: manifest.version,
+    platforms: manifest.platforms,
+  };
+  if (typeof manifest.pub_date === 'string') sanitized.pub_date = manifest.pub_date;
+  if (typeof manifest.notes === 'string') sanitized.notes = manifest.notes;
+  return sanitized;
+};
+
 const fetchJson = async (fetchImpl, url, headers = {}) => {
   const response = await fetchImpl(url, { headers, redirect: 'follow' });
   if (!response.ok) throw new Error(`${url} returned ${response.status}`);
@@ -125,7 +135,7 @@ export const resolveDesktopUpdate = async (fetchImpl = fetch) => {
   } catch (error) {
     const manifest = await fetchJson(fetchImpl, DESKTOP_UPDATE_FALLBACK_URL);
     if (!validManifest(manifest, manifest.version, { assets: Object.values(manifest.platforms ?? {}).map((entry) => ({ name: String(entry?.url ?? '').slice(String(entry?.url ?? '').lastIndexOf('/') + 1) })) })) throw error;
-    return { manifest, source: 'fallback' };
+    return { manifest: toTauriManifest(manifest), source: 'fallback' };
   }
 };
 

@@ -23,5 +23,27 @@
       "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_x64_en-US.msi"
     }
   },
-  "notes": "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.\n\nWhat's new in 0.2.654:\n\n- 修复：聊天页底部切换模型时，偶尔会绑到旧的会话信息、或读取失败后再点「重试」没反应；现在每次打开都按当前会话重新读取，读取中不再让停止按钮和工具栏闪一下，提示也改成了大白话。\n- 改进：音频附件卡片更紧凑，长文件名中间省略、保留扩展名；下载后主按钮变成「在文件夹中显示」，保存位置和失败原因直接显示在卡片下方；手机上分享用分享图标。\n\nWhat's new in 0.2.653:\n\n- 改进：手机 / 平板的「服务器 → 操作」里新增「密钥授权」与「密钥库」，在手机上也能看密钥授权情况、进密钥库管理（桌面端仍从左侧栏进入）。\n- 修复：这些服务器子页的系统返回键统一回到「服务器」，并顺手修掉从 Hub Provider 页返回会跳到 Agent 列表的问题。\n\nWhat's new in 0.2.652:\n\n- 改进：切换 Tab 不再丢搜索词与选中的会话，回来接着看；组织和定时任务切过去不用再等白屏。\n- 改进：机器定时页把「未上报计划的节点」收进次级分组，顶部只按已上报计划条数统计，不再全是 0 看着像坏了。\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases"
+  "notes": "macOS (Apple Silicon) and Windows (x64) installers are attached; Ubuntu 24.04 (amd64) is included only when its installer is listed in this release. Signing status is version-specific — check it against the build itself, not against this paragraph.\n\nWhat's new in 0.2.654:\n\n- 修复：聊天页底部切换模型时，偶尔会绑到旧的会话信息、或读取失败后再点「重试」没反应；现在每次打开都按当前会话重新读取，读取中不再让停止按钮和工具栏闪一下，提示也改成了大白话。\n- 改进：音频附件卡片更紧凑，长文件名中间省略、保留扩展名；下载后主按钮变成「在文件夹中显示」，保存位置和失败原因直接显示在卡片下方；手机上分享用分享图标。\n\nWhat's new in 0.2.653:\n\n- 改进：手机 / 平板的「服务器 → 操作」里新增「密钥授权」与「密钥库」，在手机上也能看密钥授权情况、进密钥库管理（桌面端仍从左侧栏进入）。\n- 修复：这些服务器子页的系统返回键统一回到「服务器」，并顺手修掉从 Hub Provider 页返回会跳到 Agent 列表的问题。\n\nWhat's new in 0.2.652:\n\n- 改进：切换 Tab 不再丢搜索词与选中的会话，回来接着看；组织和定时任务切过去不用再等白屏。\n- 改进：机器定时页把「未上报计划的节点」收进次级分组，顶部只按已上报计划条数统计，不再全是 0 看着像坏了。\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "downloads": [
+    {
+      "name": "ANet_0.2.654_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_aarch64.dmg",
+      "size": 35891098
+    },
+    {
+      "name": "ANet_0.2.654_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_x64-setup.exe",
+      "size": 36631452
+    },
+    {
+      "name": "ANet_0.2.654_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_x64_en-US.msi",
+      "size": 50565120
+    },
+    {
+      "name": "Agent.Network_0.2.654_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/Agent.Network_0.2.654_android-universal.apk",
+      "size": 90420327
+    }
+  ]
 }
