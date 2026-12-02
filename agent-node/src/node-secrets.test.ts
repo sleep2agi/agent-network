@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadNodeSecrets, NODE_SECRETS_FILE_NAME, parseSecretsEnv } from "./node-secrets.js";
 import { serializeEnvLocalDaemon, writeChildSecretsEnv } from "./runtime/create-node-daemon.js";
+import { operateVaultGrants } from "./runtime/vault-grants.js";
 
 const FILE_SENTINEL = "board637-fake-key-value-9f3c";
 const PROCESS_SENTINEL = "board637-process-wins-1a2b";
@@ -302,5 +303,51 @@ describe("#5944 same-name _envRef in config.json backed by secrets.env", () => {
     expect(plainRun.child?.value).toBe(PLAIN_VAL);
     expect(plainRun.out).toContain(`kept-from-config=${CROSS_ALIAS},${PLAIN_KEY}`);
     expect(plainRun.out).not.toContain(FILE_SENTINEL);
+  });
+
+  test("same-name key in secrets.env wins over vault-grants.json in agent-node (both unreferenced and same-name _envRef)", () => {
+    const VAULT_LOSING_SENTINEL = "board5944-vault-should-lose-7e8f";
+    const VAULT_ONLY_KEY = "DEMO_VAULT_ONLY_5944";
+    const VAULT_ONLY_SENTINEL = "board5944-vault-only-value-4c5d";
+
+    for (const [label, withEnvRef] of [["unreferenced", false], ["same-name-envref", true]] as const) {
+      const home = scratch(`secrets-over-vault-${label}`);
+      const nodeDir = join(home, "proj", ".anet", "nodes", "demo-node");
+      mkdirSync(nodeDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(nodeDir, "config.json"), JSON.stringify({
+        node_id: `n_demo_5944_prio_${label}`,
+        network_id: "net_5944_prio",
+        node_name: "demo-node",
+        alias: "demo-node",
+        runtime: "opencode-cli",
+        model: "demo/demo-model",
+        ...(withEnvRef ? { env: { [KEY]: { _envRef: KEY } } } : {}),
+        hub: "http://127.0.0.1:9",
+        token: "ntok_demo_placeholder",
+      }), { mode: 0o600 });
+      chmodSync(join(nodeDir, "config.json"), 0o600);
+
+      writeFileSync(join(nodeDir, NODE_SECRETS_FILE_NAME), `${KEY}="${FILE_SENTINEL}"\n`, { mode: 0o600 });
+      chmodSync(join(nodeDir, NODE_SECRETS_FILE_NAME), 0o600);
+
+      operateVaultGrants(nodeDir, {
+        upserts: [
+          { grant_id: "g_same", vault_key: KEY, env_name: KEY, version: 1, value: VAULT_LOSING_SENTINEL },
+          { grant_id: "g_only", vault_key: VAULT_ONLY_KEY, env_name: VAULT_ONLY_KEY, version: 1, value: VAULT_ONLY_SENTINEL },
+        ],
+      });
+
+      const sameRun = runNodeForKey(home, nodeDir, KEY, {});
+      expect(sameRun.status).toBe(0);
+      expect(sameRun.child?.value).toBe(FILE_SENTINEL);
+      expect(sameRun.out).toContain(`loaded=${KEY}`);
+      expect(sameRun.out).not.toContain(FILE_SENTINEL);
+      expect(sameRun.out).not.toContain(VAULT_LOSING_SENTINEL);
+
+      const vaultOnlyRun = runNodeForKey(home, nodeDir, VAULT_ONLY_KEY, {});
+      expect(vaultOnlyRun.status).toBe(0);
+      expect(vaultOnlyRun.child?.value).toBe(VAULT_ONLY_SENTINEL);
+      expect(vaultOnlyRun.out).not.toContain(VAULT_ONLY_SENTINEL);
+    }
   });
 });

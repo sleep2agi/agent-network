@@ -5624,12 +5624,14 @@ function loadRawOpencodeNodeDotenv(nodeId: string): Record<string, string> {
 
 // #5944 — Merge scoped secret stores (`vault-grants.json` / `node-secrets.json` /
 // `scoped-secrets.json`) with per-node `secrets.env` (0600, written by daemon
-// `create_node` env_refs and `anet node secret set`) for launcher `_envRef`
-// validation/delegation. Precedence matches agent-node: process.env > .env >
-// secrets.env > scoped/vault-grants. Never pre-injected into agent-node childEnv.
+// `create_node` env_refs and `anet node secret set`) for agent-node launcher
+// `_envRef` validation/delegation ONLY (initial start + exit-75 respawn).
+// Precedence matches agent-node (`agent-node/src/cli.ts:829-869`): process.env >
+// .env > secrets.env > scoped/vault-grants. Never pre-injected into agent-node
+// childEnv, and never wired into claude-code-cli or codex copresence.
 function loadLauncherScopedAndSecretsEnv(
   nodeDir: string,
-  opts?: { excludeVaultGrants?: boolean; allowUnsafeSecrets?: boolean },
+  opts?: { allowUnsafeSecrets?: boolean },
 ): Record<string, string> {
   const secretsRead = readNodeSecretsEnv(nodeDir);
   let secretsValues: Record<string, string> = {};
@@ -5644,7 +5646,7 @@ function loadLauncherScopedAndSecretsEnv(
       process.exit(1);
     }
   }
-  const scoped = readScopedNodeEnv(nodeDir, opts?.excludeVaultGrants ? { excludeVaultGrants: true } : undefined);
+  const scoped = readScopedNodeEnv(nodeDir);
   return { ...scoped, ...secretsValues };
 }
 
@@ -8400,8 +8402,8 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     if (Object.keys(_dotenvCC).length > 0) {
       console.log(`[anet] loaded ${Object.keys(_dotenvCC).length} key(s) from .anet/nodes/${nodeId}/.env`);
     }
-    // Direct claude-code-cli has no agent-node wrapper, so keep scoped/secrets.env injection enabled here.
-    Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvCC, loadLauncherScopedAndSecretsEnv(join(nodesDir(), nodeId)), { includeScopedInEnv: true }));
+    // Direct claude-code-cli has no agent-node wrapper, so keep scoped secret injection enabled here.
+    Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvCC, readScopedNodeEnv(join(nodesDir(), nodeId)), { includeScopedInEnv: true }));
     // Fix 1 (#146 / RFC-018) — pin the commhub MCP server's resume_id to a
     // stable per-node value (node-server.ts:75 otherwise falls through to
     // randomUUID() at every start, orphaning the old session row on any
@@ -9385,7 +9387,7 @@ async function startCommand() {
       forkRecoveryRequestId,
       yes: opts.yes === "true",
       // Do NOT bake vault-grants into external codex app-server / TUI staging env; let agent-node bridge read vault-grants itself.
-      configEnv: resolveProfileEnv(prof.env as any, homedir(), loadRawNodeDotenv(resolvedForCopresence.id), loadLauncherScopedAndSecretsEnv(join(nodesDir(), resolvedForCopresence.id), { excludeVaultGrants: true }), { includeScopedInEnv: true }),
+      configEnv: resolveProfileEnv(prof.env as any, homedir(), loadRawNodeDotenv(resolvedForCopresence.id), readScopedNodeEnv(join(nodesDir(), resolvedForCopresence.id), { excludeVaultGrants: true }), { includeScopedInEnv: true }),
     });
     return;
   }

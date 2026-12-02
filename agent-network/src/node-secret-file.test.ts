@@ -14,6 +14,8 @@ import {
   removeNodeSecret,
   writeNodeSecret,
 } from "./node-secret-file.js";
+import { PAIRED_AGENT_NODE_VERSION } from "./opencode-agent-node-pair.js";
+import { readScopedNodeEnv } from "./shared/scoped-secret-env.js";
 
 const dirs: string[] = [];
 const mk = () => { const d = mkdtempSync(join(tmpdir(), "anet-node-secret-")); dirs.push(d); return d; };
@@ -334,9 +336,349 @@ describe("#5944 launcher resolveProfileEnv delegation, precedence & zero-leak", 
     }
   });
 
-  test("bin/cli.ts wires readNodeSecretsEnv into launchAgent (initial + exit-75 respawn) without pre-injecting into agent-node childEnv", () => {
+  test("bin/cli.ts wires loadLauncherScopedAndSecretsEnv ONLY into agent-node launchAgent (initial + exit-75 respawn), never claude-code-cli or copresence", () => {
     expect(cliSrc).toContain("readNodeSecretsEnv");
     expect(cliSrc).toContain("loadLauncherScopedAndSecretsEnv");
+    // Definition + launchAgent initial + launchAgent exit-75 respawn = exactly 3 occurrences
+    expect(cliSrc.match(/\bloadLauncherScopedAndSecretsEnv\s*\(/g)).toHaveLength(3);
+    // claude-code-cli direct launch stays on readScopedNodeEnv
+    expect(cliSrc).toContain(
+      "Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvCC, readScopedNodeEnv(join(nodesDir(), nodeId)), { includeScopedInEnv: true }));",
+    );
+    // copresence configEnv stays on readScopedNodeEnv(..., { excludeVaultGrants: true })
+    expect(cliSrc).toContain(
+      "configEnv: resolveProfileEnv(prof.env as any, homedir(), loadRawNodeDotenv(resolvedForCopresence.id), readScopedNodeEnv(join(nodesDir(), resolvedForCopresence.id), { excludeVaultGrants: true }), { includeScopedInEnv: true }),",
+    );
+  });
+
+  test("loadLauncherScopedAndSecretsEnv locks same-name precedence: secrets.env beats vault-grants while preserving vault-only keys", () => {
+    const loaderStart = cliSrc.indexOf("function loadLauncherScopedAndSecretsEnv(");
+    const loaderSrc = cliSrc.slice(loaderStart, cliSrc.indexOf("\n}\n", loaderStart) + 2);
+    const loadLauncherScopedAndSecretsEnv = new Function(
+      "readNodeSecretsEnv",
+      "readScopedNodeEnv",
+      new Bun.Transpiler({ loader: "ts" }).transformSync(loaderSrc) + ";return loadLauncherScopedAndSecretsEnv",
+    )(readNodeSecretsEnv, readScopedNodeEnv) as (nodeDir: string, opts?: { allowUnsafeSecrets?: boolean }) => Record<string, string>;
+
+    const d = mk();
+    chmodSync(d, 0o700);
+    const SHARED_KEY = "SHARED_5944_PRIORITY_KEY";
+    const VAULT_ONLY_KEY = "VAULT_ONLY_5944_KEY";
+    const SECRETS_VAL = "secrets-env-wins-over-vault-5944";
+    const VAULT_VAL = "vault-grant-should-lose-5944";
+    const VAULT_ONLY_VAL = "vault-only-still-loads-5944";
+
+    writeFileSync(
+      join(d, "config.json"),
+      JSON.stringify({ node_id: "node_5944_prio", network_id: "net_5944_prio" }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(d, "vault-grants.json"),
+      JSON.stringify({
+        schema: 1,
+        node_id: "node_5944_prio",
+        network_id: "net_5944_prio",
+        grants: {
+          [SHARED_KEY]: { grant_id: "g_shared", vault_key: SHARED_KEY, version: 1, value: VAULT_VAL },
+          [VAULT_ONLY_KEY]: { grant_id: "g_only", vault_key: VAULT_ONLY_KEY, version: 1, value: VAULT_ONLY_VAL },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(join(d, "secrets.env"), `${SHARED_KEY}="${SECRETS_VAL}"\n`, { mode: 0o600 });
+    chmodSync(join(d, "config.json"), 0o600);
+    chmodSync(join(d, "vault-grants.json"), 0o600);
+    chmodSync(join(d, "secrets.env"), 0o600);
+
+    const merged = loadLauncherScopedAndSecretsEnv(d);
+    expect(merged[SHARED_KEY]).toBe(SECRETS_VAL);
+    expect(merged[VAULT_ONLY_KEY]).toBe(VAULT_ONLY_VAL);
+  });
+
+  test("regression (#5944 review ①): claude-code-cli direct launch matches main and never leaks unreferenced secrets.env keys", () => {
+    if (process.platform === "win32") return;
+    const root = mk();
+    const homeDir = join(root, "home");
+    const binDir = join(root, "bin");
+    const nodeId = "node-5944-cc";
+    const nodeDir = join(homeDir, ".anet", "nodes", nodeId);
+    mkdirSync(nodeDir, { recursive: true, mode: 0o700 });
+    chmodSync(join(homeDir, ".anet"), 0o700);
+    chmodSync(join(homeDir, ".anet", "nodes"), 0o700);
+    chmodSync(nodeDir, 0o700);
+    mkdirSync(binDir, { recursive: true, mode: 0o755 });
+
+    writeFileSync(
+      join(nodeDir, "config.json"),
+      JSON.stringify({
+        id: nodeId,
+        node_id: "node_5944_cc",
+        network_id: "net_5944_cc",
+        alias: nodeId,
+        runtime: "claude-code-cli",
+        channels: [],
+        flags: {},
+        hub: "http://127.0.0.1:9",
+        token: "ntok_5944_cc_placeholder",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(nodeDir, "vault-grants.json"),
+      JSON.stringify({
+        schema: 1,
+        node_id: "node_5944_cc",
+        network_id: "net_5944_cc",
+        grants: {
+          VAULT_CC_KEY: { grant_id: "g_cc", vault_key: "VAULT_CC_KEY", version: 1, value: "vault-cc-val-5944" },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(nodeDir, "node-secrets.json"),
+      JSON.stringify({
+        schema: 1,
+        node_id: "node_5944_cc",
+        network_id: "net_5944_cc",
+        revision: 1,
+        values: { DEMO_NODE_SECRET_CC_KEY: "node-secret-cc-val-5944" },
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(nodeDir, "secrets.env"),
+      `UNREFERENCED_SECRETS_ENV_KEY="${SENTINEL}"\n`,
+      { mode: 0o600 },
+    );
+    chmodSync(join(nodeDir, "config.json"), 0o600);
+    chmodSync(join(nodeDir, "vault-grants.json"), 0o600);
+    chmodSync(join(nodeDir, "node-secrets.json"), 0o600);
+    chmodSync(join(nodeDir, "secrets.env"), 0o600);
+
+    const captureFile = join(root, "claude-env.json");
+    writeFileSync(
+      join(binDir, "claude"),
+      `#!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+if (process.argv.includes("--help") || process.argv.includes("--version")) {
+  console.log("claude 2.2.0 --session-id");
+  process.exit(0);
+}
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+  hasUnreferenced: Object.prototype.hasOwnProperty.call(process.env, "UNREFERENCED_SECRETS_ENV_KEY"),
+  vaultCcVal: process.env.VAULT_CC_KEY ?? null,
+  nodeSecretCcVal: process.env.DEMO_NODE_SECRET_CC_KEY ?? null,
+  envStr: JSON.stringify(process.env),
+}));
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+
+    // Run `anet node start <nodeId>` under a real PTY so claude-code-cli passes its TTY preflight.
+    const ptyRunner = [
+      "import errno, os, pty, select, sys",
+      "pid, fd = pty.fork()",
+      "if pid == 0:",
+      "    os.execvp(sys.argv[1], sys.argv[1:])",
+      "out = bytearray()",
+      "while True:",
+      "    r, _, _ = select.select([fd], [], [], 0.2)",
+      "    if r:",
+      "        try:",
+      "            chunk = os.read(fd, 4096)",
+      "            if not chunk: break",
+      "            out.extend(chunk)",
+      "        except OSError as e:",
+      "            if e.errno == errno.EIO: break",
+      "            raise",
+      "    wpid, status = os.waitpid(pid, os.WNOHANG)",
+      "    if wpid == pid:",
+      "        sys.stdout.buffer.write(out)",
+      "        sys.exit(os.waitstatus_to_exitcode(status))",
+      "_, status = os.waitpid(pid, 0)",
+      "sys.stdout.buffer.write(out)",
+      "sys.exit(os.waitstatus_to_exitcode(status))",
+    ].join("\n");
+
+    const res = spawnSync("python3", ["-c", ptyRunner, process.execPath, cliPath, "node", "start", nodeId], {
+      cwd: homeDir,
+      env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, HOME: homeDir },
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+
+    expect(res.status).toBe(0);
+    expect(existsSync(captureFile)).toBe(true);
+    const captured = JSON.parse(readFileSync(captureFile, "utf8"));
+    expect(captured.hasUnreferenced).toBe(false);
+    expect(captured.envStr).not.toContain(SENTINEL);
+    expect(captured.vaultCcVal).toBe("vault-cc-val-5944");
+    expect(captured.nodeSecretCcVal).toBe("node-secret-cc-val-5944");
+  });
+
+  test("regression (#5944 review ①): codex copresence configEnv staging matches main and never bakes unreferenced secrets.env or vault-grants", async () => {
+    if (process.platform !== "linux" || process.getuid === undefined) return;
+    const root = mk();
+    const homeDir = join(root, "home");
+    const binDir = join(root, "bin");
+    const nodeId = "node-5944-copres";
+    const nodeDir = join(homeDir, ".anet", "nodes", nodeId);
+    const codexHome = join(nodeDir, "codex-home");
+    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+    chmodSync(join(homeDir, ".anet"), 0o700);
+    chmodSync(join(homeDir, ".anet", "nodes"), 0o700);
+    chmodSync(nodeDir, 0o700);
+    mkdirSync(binDir, { recursive: true, mode: 0o755 });
+
+    // Local stub hub answering /health so ensureLocalHubRunning returns immediately.
+    const stubHub = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } }),
+    });
+
+    // Safe non-world-writable paired agent-node stub under /run/user/<uid>.
+    const userRoot = `/run/user/${process.getuid()}`;
+    mkdirSync(userRoot, { recursive: true, mode: 0o700 });
+    chmodSync(userRoot, 0o700);
+    const pkgBase = mkdtempSync(join(userRoot, "anet-5944-copres-pkg-"));
+    try {
+      const pkgDir = join(pkgBase, "node_modules", "@sleep2agi", "agent-node");
+      const pkgDist = join(pkgDir, "dist");
+      mkdirSync(pkgDist, { recursive: true, mode: 0o755 });
+      const pkgEntry = join(pkgDist, "cli.js");
+      writeFileSync(
+        join(pkgDir, "package.json"),
+        JSON.stringify({
+          name: "@sleep2agi/agent-node",
+          version: PAIRED_AGENT_NODE_VERSION,
+          publishConfig: { tag: "preview" },
+          bin: { "agent-node": "dist/cli.js" },
+        }),
+        { mode: 0o644 },
+      );
+      writeFileSync(
+        pkgEntry,
+        `#!/usr/bin/env node\nconsole.log("--runtime claude-agent-sdk | codex-sdk | codex-app-server");\n`,
+        { mode: 0o755 },
+      );
+
+      writeFileSync(
+        join(nodeDir, "config.json"),
+        JSON.stringify({
+          id: nodeId,
+          node_id: "node_5944_copres",
+          network_id: "net_5944_copres",
+          alias: nodeId,
+          runtime: "codex-app-server",
+          channels: [],
+          flags: {},
+          hub: `http://127.0.0.1:${stubHub.port}`,
+          token: "ntok_5944_copres_placeholder",
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(codexHome, "auth.json"),
+        JSON.stringify({ OPENAI_API_KEY: "sk-dummy-login-5944" }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(nodeDir, "vault-grants.json"),
+        JSON.stringify({
+          schema: 1,
+          node_id: "node_5944_copres",
+          network_id: "net_5944_copres",
+          grants: {
+            VAULT_COPRES_KEY: { grant_id: "g_cp", vault_key: "VAULT_COPRES_KEY", version: 1, value: "vault-copres-val-5944" },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(nodeDir, "node-secrets.json"),
+        JSON.stringify({
+          schema: 1,
+          node_id: "node_5944_copres",
+          network_id: "net_5944_copres",
+          revision: 1,
+          values: { DEMO_NODE_SECRET_COPRES_KEY: "node-secret-copres-val-5944" },
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(
+        join(nodeDir, "secrets.env"),
+        `UNREFERENCED_SECRETS_ENV_KEY="${SENTINEL}"\n`,
+        { mode: 0o600 },
+      );
+      chmodSync(join(nodeDir, "config.json"), 0o600);
+      chmodSync(join(nodeDir, "vault-grants.json"), 0o600);
+      chmodSync(join(nodeDir, "node-secrets.json"), 0o600);
+      chmodSync(join(nodeDir, "secrets.env"), 0o600);
+
+      writeFileSync(
+        join(binDir, "codex"),
+        `#!/bin/sh\necho "codex-cli 0.200.0"\n`,
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(binDir, "bunx"),
+        `#!/bin/sh\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      const stagedCapture = join(root, "copresence-staged.env");
+      writeFileSync(
+        join(binDir, "tmux"),
+        `#!/usr/bin/env bun
+import { copyFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+const args = process.argv.slice(2);
+if (args.includes("-V")) {
+  console.log("tmux 3.4");
+  process.exit(0);
+}
+if (args.includes("has-session")) {
+  process.exit(1);
+}
+if (args.includes("new-session")) {
+  const staged = join(${JSON.stringify(codexHome)}, ".anet-copresence.env");
+  if (existsSync(staged)) copyFileSync(staged, ${JSON.stringify(stagedCapture)});
+  process.exit(1);
+}
+process.exit(0);
+`,
+        { mode: 0o755 },
+      );
+
+      const proc = Bun.spawn(
+        [process.execPath, cliPath, "node", "start", nodeId, "--copresence", "--no-inherit-codex-home"],
+        {
+          cwd: homeDir,
+          env: {
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+            HOME: homeDir,
+            ANET_AGENT_NODE_BIN: pkgEntry,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      await proc.exited;
+
+      expect(existsSync(stagedCapture)).toBe(true);
+      const stagedEnvText = readFileSync(stagedCapture, "utf8");
+      expect(stagedEnvText).toContain("export DEMO_NODE_SECRET_COPRES_KEY='node-secret-copres-val-5944'");
+      expect(stagedEnvText).not.toContain("VAULT_COPRES_KEY");
+      expect(stagedEnvText).not.toContain("vault-copres-val-5944");
+      expect(stagedEnvText).not.toContain("UNREFERENCED_SECRETS_ENV_KEY");
+      expect(stagedEnvText).not.toContain(SENTINEL);
+    } finally {
+      stubHub.stop(true);
+      rmSync(pkgBase, { recursive: true, force: true });
+    }
   });
 
   test("real `anet node start` process: delegates 0600 secrets.env with zero secret leak in childEnv/argv/logs, and refuses 0644/symlink with human-readable next step", () => {
