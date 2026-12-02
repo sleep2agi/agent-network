@@ -13,6 +13,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { db } from "./db.js";
+import { sqliteToPostgres } from "./db-adapter.js";
 import {
   ALIAS_BASELINE_TABLE,
   BASELINE_MIN_SAMPLES,
@@ -158,5 +159,46 @@ describe("#2571 alias p99 baseline", () => {
     }
     refreshAliasBaseline(NOW);
     expect(aliasBaseline(alias, NET)).toBeNull();
+  });
+
+  test("#5936 PostgreSQL 方言下 refreshAliasBaseline 不发出 julianday / 2-arg MAX / 无别名子查询，且所有绑定参数均被引用", () => {
+    const captured: Array<{ pgSql: string; params: unknown[] }> = [];
+    const origRun = db.run.bind(db);
+    const origExec = db.exec.bind(db);
+    const origGet = db.get.bind(db);
+    const origDialect = db.dialect;
+
+    Object.defineProperty(db, "dialect", { value: "postgres", configurable: true, writable: true });
+    (db as any).exec = (sql: string) => {
+      if (origDialect === "postgres") return origExec(sql);
+    };
+    (db as any).run = (sql: string, params?: unknown[]) => {
+      captured.push({ pgSql: sqliteToPostgres(sql), params: params ?? [] });
+      if (origDialect === "postgres") return origRun(sql, params);
+      return { changes: 0 };
+    };
+    (db as any).get = (sql: string, ...params: unknown[]) => {
+      if (origDialect === "postgres") return origGet(sql, ...params);
+      return { n: 0 };
+    };
+    try {
+      refreshAliasBaseline(NOW);
+    } finally {
+      Object.defineProperty(db, "dialect", { value: origDialect, configurable: true, writable: true });
+      (db as any).run = origRun;
+      (db as any).exec = origExec;
+      (db as any).get = origGet;
+    }
+
+    const upsert = captured.find((c) => /INSERT\s+INTO\s+alias_latency_baseline/i.test(c.pgSql));
+    expect(upsert).toBeDefined();
+    expect(upsert!.pgSql).not.toMatch(/\bjulianday\s*\(/i);
+    expect(upsert!.pgSql).not.toMatch(/\bMAX\s*\([^,)]+,/i);
+    expect(upsert!.pgSql).toMatch(/EXTRACT\s*\(\s*EPOCH\s+FROM/i);
+    expect(upsert!.pgSql).toMatch(/\)\s+AS\s+base\b/i);
+    expect(upsert!.pgSql).toMatch(/\)\s+AS\s+ranked\b/i);
+    for (let i = 1; i <= upsert!.params.length; i++) {
+      expect(upsert!.pgSql).toMatch(new RegExp(`\\$${i}\\b`));
+    }
   });
 });
