@@ -103,7 +103,7 @@ assert.equal(dynamic.platforms.find((platform) => platform.id === 'linux').asset
 assert.equal(dynamic.platforms.find((platform) => platform.id === 'macos').assets[0].name, 'Agent.Network_0.2.226_aarch64.dmg');
 assert.equal(calls.length, 2); // desktop release + independent Android channel
 
-const fallbackManifest = {
+const legacyFallbackManifest = {
   version: '0.2.33-3',
   pub_date: '2026-01-01T00:00:00.000Z',
   platforms: {
@@ -113,18 +113,90 @@ const fallbackManifest = {
     'bogus': { url: 'https://api.github.com/repos/sleep2agi/agent-network-app/releases/assets/569210828' },
   },
 };
-assert.deepEqual(catalogFromUrls(Object.values(fallbackManifest.platforms).map((entry) => entry.url), '0.2.33-3').map((asset) => asset.kind), ['nsis', 'deb']);
+assert.deepEqual(catalogFromUrls(Object.values(legacyFallbackManifest.platforms).map((entry) => entry.url), '0.2.33-3').map((asset) => asset.kind), ['nsis', 'deb']);
 
-const fallbackFetch = async (url) => {
+const legacyFallbackFetch = async (url) => {
   if (String(url).includes('/releases?')) return { ok: false, status: 502 };
+  if (String(url).includes('/android/')) return { ok: false, status: 404 };
   assert.match(String(url), /fallback\.json$/);
-  return { ok: true, json: async () => fallbackManifest };
+  return { ok: true, json: async () => legacyFallbackManifest };
 };
-const fallback = await resolveDesktopDownloads(fallbackFetch);
-assert.equal(fallback.source, 'fallback');
-assert.equal(fallback.version, '0.2.33-3');
-assert.deepEqual(fallback.platforms.find((platform) => platform.id === 'macos').assets, []);
-assert.equal(fallback.platforms.find((platform) => platform.id === 'linux').assets[0].kind, 'deb');
+const legacyFallback = await resolveDesktopDownloads(legacyFallbackFetch);
+assert.equal(legacyFallback.source, 'fallback');
+assert.equal(legacyFallback.version, '0.2.33-3');
+assert.deepEqual(legacyFallback.platforms.find((platform) => platform.id === 'macos').assets, []);
+assert.equal(legacyFallback.platforms.find((platform) => platform.id === 'linux').assets[0].kind, 'deb');
+
+// #5956: fallback.json carries real release installers in `downloads` so macOS DMG is preserved
+// while `platforms` keeps `.app.tar.gz` for Tauri updater.
+const fallbackManifestWithDownloads = {
+  version: '0.2.654',
+  pub_date: '2026-12-02T02:39:19Z',
+  platforms: {
+    'darwin-aarch64': {
+      signature: 'mac-sig',
+      url: 'https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_aarch64.app.tar.gz',
+    },
+    'windows-x86_64': {
+      signature: 'win-sig',
+      url: 'https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_x64-setup.exe',
+    },
+  },
+  downloads: [
+    {
+      name: 'ANet_0.2.654_x64_en-US.msi',
+      url: 'https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_x64_en-US.msi',
+      size: 50565120,
+    },
+    {
+      name: 'ANet_0.2.654_aarch64.dmg',
+      url: 'https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_aarch64.dmg',
+      size: 35891098,
+    },
+    {
+      name: 'ANet_0.2.654_x64-setup.exe',
+      url: 'https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_x64-setup.exe',
+      size: 36631452,
+    },
+    // Non-installers / non-public URLs must still be ignored and never synthesized.
+    {
+      name: 'ANet_0.2.654_aarch64.app.tar.gz',
+      url: 'https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_aarch64.app.tar.gz',
+      size: 36520897,
+    },
+    {
+      name: '569210828',
+      url: 'https://api.github.com/repos/sleep2agi/agent-network-app/releases/assets/569210828',
+      size: 123,
+    },
+  ],
+};
+const fallbackWithDownloadsFetch = async (url) => {
+  if (String(url).includes('/releases?')) return { ok: false, status: 502 };
+  if (String(url).includes('/android/')) return { ok: false, status: 404 };
+  assert.match(String(url), /fallback\.json$/);
+  return { ok: true, json: async () => fallbackManifestWithDownloads };
+};
+const fallbackWithDownloads = await resolveDesktopDownloads(fallbackWithDownloadsFetch);
+assert.equal(fallbackWithDownloads.source, 'fallback');
+assert.equal(fallbackWithDownloads.version, '0.2.654');
+const fallbackMacAssets = fallbackWithDownloads.platforms.find((platform) => platform.id === 'macos').assets;
+assert.equal(fallbackMacAssets.length, 1);
+assert.deepEqual(fallbackMacAssets[0], {
+  platform: 'macos',
+  kind: 'dmg',
+  role: 'install',
+  name: 'ANet_0.2.654_aarch64.dmg',
+  architecture: 'arm64',
+  version: '0.2.654',
+  bytes: 35891098,
+  url: 'https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.654/ANet_0.2.654_aarch64.dmg',
+  mirrorUrl: 'https://modelscope.cn/datasets/SmartFlowAI/agent-network-releases/resolve/master/desktop/0.2.654/ANet_0.2.654_aarch64.dmg',
+});
+const fallbackWinAssets = fallbackWithDownloads.platforms.find((platform) => platform.id === 'windows').assets;
+assert.deepEqual(fallbackWinAssets.map((asset) => asset.kind), ['nsis', 'msi']);
+assert.equal(fallbackWinAssets[0].bytes, 36631452);
+assert.equal(fallbackWinAssets[1].bytes, 50565120);
 
 const handlerSource = fs.readFileSync(new URL('../api/desktop-downloads.mjs', import.meta.url), 'utf8');
 assert.match(handlerSource, /selectDesktopRelease/);

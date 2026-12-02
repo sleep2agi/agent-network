@@ -86,16 +86,42 @@ const assetRecord = (releaseTag, version, asset) => {
   };
 };
 
-const kindRank = { dmg: 0, nsis: 0, deb: 0, apk: 0, hap: 0, ipa: 0, msi: 1, appimage: 1 };
+export const kindRank = { dmg: 0, nsis: 0, deb: 0, apk: 0, hap: 0, ipa: 0, msi: 1, appimage: 1 };
 
-export const catalogFromRelease = (release, version) => (release?.assets ?? [])
+const sortInstallAssets = (assets) => assets.sort((left, right) => (
+  PLATFORM_ORDER.indexOf(left.platform) - PLATFORM_ORDER.indexOf(right.platform)
+  || (kindRank[left.kind] ?? 9) - (kindRank[right.kind] ?? 9)
+  || left.name.localeCompare(right.name)
+));
+
+export const catalogFromRelease = (release, version) => sortInstallAssets((release?.assets ?? [])
   .map((asset) => assetRecord(release.tag_name, version, asset))
-  .filter(Boolean)
-  .sort((left, right) => (
-    PLATFORM_ORDER.indexOf(left.platform) - PLATFORM_ORDER.indexOf(right.platform)
-    || (kindRank[left.kind] ?? 9) - (kindRank[right.kind] ?? 9)
-    || left.name.localeCompare(right.name)
-  ));
+  .filter(Boolean));
+
+export const catalogFromFallbackDownloads = (downloads, version) => {
+  if (!Array.isArray(downloads)) return [];
+  const seen = new Set();
+  const assets = [];
+  for (const entry of downloads) {
+    const direct = publicGithubDownloadUrl(entry?.url);
+    if (!direct) continue;
+    const urlName = decodeURIComponent(direct.split('/').pop() ?? '');
+    const name = typeof entry?.name === 'string' && entry.name.trim()
+      ? entry.name.split('/').pop()
+      : urlName;
+    if (!name || seen.has(name)) continue;
+    if (urlName && urlName !== name) continue;
+    const record = assetRecord(`desktop-v${version}`, version, {
+      name,
+      size: entry?.size,
+      browser_download_url: direct,
+    });
+    if (!record) continue;
+    seen.add(name);
+    assets.push(record);
+  }
+  return sortInstallAssets(assets);
+};
 
 export const catalogFromUrls = (urls, version) => {
   const seen = new Set();
@@ -113,7 +139,7 @@ export const catalogFromUrls = (urls, version) => {
     seen.add(filename);
     assets.push(record);
   }
-  return assets;
+  return sortInstallAssets(assets);
 };
 
 export const groupPlatforms = (assets) => PLATFORM_ORDER.map((id) => ({
@@ -147,10 +173,13 @@ const resolveDesktopCatalog = async (fetchImpl = fetch) => {
     const manifest = await fetchJson(fetchImpl, DESKTOP_UPDATE_FALLBACK_URL);
     const version = manifest?.version;
     if (typeof version !== 'string') throw error;
-    const assets = catalogFromUrls(
-      Object.values(manifest.platforms ?? {}).map((entry) => entry?.url),
-      version,
-    );
+    const fromDownloads = catalogFromFallbackDownloads(manifest.downloads, version);
+    const assets = fromDownloads.length > 0
+      ? fromDownloads
+      : catalogFromUrls(
+          Object.values(manifest.platforms ?? {}).map((entry) => entry?.url),
+          version,
+        );
     if (assets.length === 0) throw error;
     return {
       version,

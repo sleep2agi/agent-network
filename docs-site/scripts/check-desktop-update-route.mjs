@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { classifyInstallAsset } from '../api/desktop-downloads.mjs';
 
 const config = JSON.parse(
   await readFile(new URL('../vercel.json', import.meta.url), 'utf8'),
@@ -61,6 +62,59 @@ for (const [platform, entry] of Object.entries(fallback.platforms ?? {})) {
     `${platform}: url must point at the desktop-v${fallback.version} release, got ${url}`,
   );
 }
+
+// #5956: fallback.json must also list real release installers in `downloads` so
+// /api/desktop-downloads keeps macOS DMG when falling back from GitHub API.
+assert.ok(
+  Array.isArray(fallback.downloads) && fallback.downloads.length > 0,
+  'fallback.json must include a non-empty downloads array',
+);
+const seenDownloads = new Set();
+for (const entry of fallback.downloads) {
+  const name = entry?.name ?? '';
+  const url = entry?.url ?? '';
+  const urlFile = assetName(url);
+  assert.ok(
+    typeof name === 'string' && name.length > 0,
+    `downloads entry must have a non-empty name, got ${JSON.stringify(entry)}`,
+  );
+  assert.ok(!seenDownloads.has(name), `downloads contains duplicate asset ${name}`);
+  seenDownloads.add(name);
+  assert.ok(
+    !/^\d+$/.test(name) && !/^\d+$/.test(urlFile),
+    `downloads[${name}]: must not use a numeric release asset id (${url})`,
+  );
+  assert.ok(
+    !/\.app\.tar\.gz$/i.test(name) && !/\.tar\.gz$/i.test(name),
+    `downloads[${name}]: must not list updater archive (.tar.gz)`,
+  );
+  assert.ok(
+    classifyInstallAsset(name) !== null,
+    `downloads[${name}]: must be a recognized installable asset`,
+  );
+  assert.ok(
+    /^https:\/\/github\.com\/[^/]+\/[^/]+\/releases\/download\//.test(url),
+    `downloads[${name}]: url must be a public github.com download link, got ${url || '(empty)'}`,
+  );
+  assert.ok(
+    url.endsWith(`/releases/download/desktop-v${fallback.version}/${name}`),
+    `downloads[${name}]: url must point at desktop-v${fallback.version}/${name}, got ${url}`,
+  );
+  assert.ok(
+    name.includes(fallback.version),
+    `downloads[${name}]: filename does not carry version ${fallback.version}`,
+  );
+  if (entry.size !== undefined) {
+    assert.ok(
+      typeof entry.size === 'number' && entry.size > 0,
+      `downloads[${name}]: size must be a positive number, got ${entry.size}`,
+    );
+  }
+}
+assert.ok(
+  fallback.downloads.some((entry) => classifyInstallAsset(entry?.name)?.platform === 'macos' && /\.dmg$/i.test(entry?.name ?? '')),
+  `fallback.json downloads must include a macOS .dmg installer for ${fallback.version}`,
+);
 
 await import('./desktop-update-dynamic.test.mjs');
 console.log(`desktop updater dynamic route with ${fallback.version} fallback ok`);

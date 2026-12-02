@@ -105,9 +105,29 @@ assert.equal(publicResult.manifest.platforms['windows-x86_64'].url,
 const fallbackFetch = async (url) => {
   if (url.includes('/releases?')) return { ok: false, status: 502 };
   assert.match(url, /fallback\.json$/);
-  return { ok: true, json: async () => manifest('0.2.33-3') };
+  return {
+    ok: true,
+    json: async () => ({
+      ...manifest('0.2.33-3'),
+      pub_date: '2026-12-02T02:39:19Z',
+      notes: 'release notes',
+      downloads: [
+        {
+          name: 'ANet_0.2.33-3_aarch64.dmg',
+          url: 'https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.33-3/ANet_0.2.33-3_aarch64.dmg',
+          size: 35891098,
+        },
+      ],
+    }),
+  };
 };
-assert.equal((await resolveDesktopUpdate(fallbackFetch)).source, 'fallback');
+const fallbackResult = await resolveDesktopUpdate(fallbackFetch);
+assert.equal(fallbackResult.source, 'fallback');
+assert.deepEqual(
+  Object.keys(fallbackResult.manifest).sort(),
+  ['notes', 'platforms', 'pub_date', 'version'],
+);
+assert.equal('downloads' in fallbackResult.manifest, false);
 
 const mismatchFetch = async (url) => {
   if (url.includes('/releases?')) return { ok: true, json: async () => [release('desktop-v0.2.33-3')] };
