@@ -797,12 +797,12 @@ describe("#5943 create_node liveness check superseded by stop/start within fail-
     await new Promise(r => setTimeout(r, 450));
 
     expect(createAcks.some(a => a.status === "runtime_capability_check_failed")).toBe(false);
-    expect(createAcks).toEqual([]);
+    expect(createAcks).toEqual([{ request_id: requestId, status: "started", child_pid: p1 }]);
     expect(getChildrenSnapshot().find(c => c.child_node_id === childNodeId)?.pid).toBe(p2);
     expect(pidAlive(p2)).toBe(true);
   });
 
-  test("stop-only within liveness window wakes create promptly and does not ack runtime_capability_check_failed", async () => {
+  test("stop-only within liveness window wakes create promptly and acks started instead of runtime_capability_check_failed", async () => {
     const requestId = "cr_t5943stoponly";
     const childNodeId = "node_t5943stoponly";
     const alias = "race-child-stoponly";
@@ -865,10 +865,10 @@ describe("#5943 create_node liveness check superseded by stop/start within fail-
     await createP;
     const elapsed = Date.now() - startedAt;
     expect(elapsed).toBeLessThan(2000);
-    expect(createAcks).toEqual([]);
+    expect(createAcks).toEqual([{ request_id: requestId, status: "started", child_pid: p1 }]);
   });
 
-  test("delete within liveness window does not ack runtime_capability_check_failed", async () => {
+  test("delete within liveness window acks started (never runtime_capability_check_failed)", async () => {
     const requestId = "cr_t5943delete";
     const childNodeId = "node_t5943delete";
     const alias = "race-child-del";
@@ -900,7 +900,7 @@ describe("#5943 create_node liveness check superseded by stop/start within fail-
       },
     });
 
-    await waitForRecordedPid(childNodeId);
+    const p1 = await waitForRecordedPid(childNodeId);
 
     const stopAcks: Record<string, any>[] = [];
     await handleStopDoorbell({ request_id: "sr_t5943delete" }, {
@@ -927,7 +927,134 @@ describe("#5943 create_node liveness check superseded by stop/start within fail-
     expect(stopAcks.at(-1)?.status).toBe("stopped");
 
     await createP;
-    expect(createAcks).toEqual([]);
+    expect(createAcks).toEqual([{ request_id: requestId, status: "started", child_pid: p1 }]);
+  });
+
+  test("two rapid stop -> start -> stop rounds within 5s never corrupt childrenMap or ack runtime_capability_check_failed", async () => {
+    const requestId = "cr_t5943tworounds";
+    const childNodeId = "node_t5943tworounds";
+    const alias = "race-child-2rounds";
+    const createAcks: Record<string, any>[] = [];
+    const startedAt = Date.now();
+
+    const createP = handleCreateNodeDoorbell({ request_id: requestId }, {
+      callCommHub: async (tool, args) => {
+        if (tool === "get_create_request") {
+          return {
+            ok: true,
+            request_id: requestId,
+            node_spec: { name: alias, runtime: "claude-agent-sdk" },
+            child_token: "ntok_t5943_2rounds",
+          };
+        }
+        if (tool === "ack_create_request") { createAcks.push(args); return { ok: true }; }
+        throw new Error(`unexpected create tool ${tool}`);
+      },
+      workDir,
+      hubUrl: "http://127.0.0.1:9",
+      log: () => {},
+      warn: () => {},
+      serializeEnvLocal: serializeEnvLocalDaemon,
+      capabilityCheckMs: 5000,
+      spawnChild: () => {
+        const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+        if (child.pid) killPids.push(child.pid);
+        return child;
+      },
+    });
+
+    const p1 = await waitForRecordedPid(childNodeId);
+    expect(pidAlive(p1)).toBe(true);
+
+    const doStop = async (reqId: string) => {
+      const acks: Record<string, any>[] = [];
+      await handleStopDoorbell({ request_id: reqId }, {
+        workDir,
+        callCommHub: async (tool, args) => {
+          if (tool === "get_stop_request") {
+            return {
+              ok: true,
+              request_id: reqId,
+              child_node_id: childNodeId,
+              child_alias: alias,
+              action: "stop",
+              delete_config: false,
+              grace_seconds: 2,
+              force: false,
+            };
+          }
+          acks.push(args);
+          return { ok: true };
+        },
+        log: () => {},
+        warn: () => {},
+      });
+      return acks;
+    };
+
+    const doStart = async (reqId: string) => {
+      const acks: Record<string, any>[] = [];
+      let newPid = -1;
+      await handleStartDoorbell({ request_id: reqId }, {
+        workDir,
+        callCommHub: async (tool, args) => {
+          if (tool === "get_start_request") {
+            return {
+              ok: true,
+              request_id: reqId,
+              child_node_id: childNodeId,
+              child_alias: alias,
+            };
+          }
+          acks.push(args);
+          return { ok: true };
+        },
+        log: () => {},
+        warn: () => {},
+        spawnChild: (() => {
+          const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+          if (child.pid) {
+            newPid = child.pid;
+            killPids.push(child.pid);
+          }
+          return child;
+        }) as any,
+      });
+      return { acks, pid: newPid };
+    };
+
+    // Round 1: stop -> start
+    const stop1Acks = await doStop("sr_t5943_2r_1");
+    expect(stop1Acks.at(-1)?.status).toBe("stopped");
+    expect(pidAlive(p1)).toBe(false);
+    expect(getChildrenSnapshot().find(c => c.child_node_id === childNodeId)).toBeUndefined();
+
+    const start1 = await doStart("str_t5943_2r_1");
+    expect(start1.acks.at(-1)?.status).toBe("started");
+    expect(start1.pid).toBeGreaterThan(0);
+    expect(start1.pid).not.toBe(p1);
+    expect(getChildrenSnapshot().find(c => c.child_node_id === childNodeId)?.pid).toBe(start1.pid);
+    expect(pidAlive(start1.pid)).toBe(true);
+
+    // Round 2: stop -> start -> stop (still well within original 5s window)
+    const stop2Acks = await doStop("sr_t5943_2r_2");
+    expect(stop2Acks.at(-1)?.status).toBe("stopped");
+    expect(pidAlive(start1.pid)).toBe(false);
+    expect(getChildrenSnapshot().find(c => c.child_node_id === childNodeId)).toBeUndefined();
+
+    // Let original create settle and confirm a subsequent generation stays intact
+    await createP;
+    expect(Date.now() - startedAt).toBeLessThan(3000);
+    expect(createAcks).toEqual([{ request_id: requestId, status: "started", child_pid: p1 }]);
+
+    const start2 = await doStart("str_t5943_2r_2");
+    expect(start2.acks.at(-1)?.status).toBe("started");
+    expect(start2.pid).toBeGreaterThan(0);
+    expect(start2.pid).not.toBe(p1);
+    expect(start2.pid).not.toBe(start1.pid);
+    expect(getChildrenSnapshot().find(c => c.child_node_id === childNodeId)?.pid).toBe(start2.pid);
+    expect(pidAlive(start2.pid)).toBe(true);
+    expect(createAcks.some(a => a.status === "runtime_capability_check_failed")).toBe(false);
   });
 
   test("negative control: unprompted early crash still acks runtime_capability_check_failed and rolls back childrenMap", async () => {

@@ -1645,10 +1645,18 @@ export async function handleCreateNodeDoorbell(
   // create generation while the +5s liveness check is pending, stand down
   // immediately instead of reporting a bogus `runtime_capability_check_failed`
   // (which would wipe the restarted PID from childrenMap and cause Hub to revoke
-  // the child's ntok_).
+  // the child's ntok_). Since the child process already passed post-spawn kill-0
+  // and was stopped/restarted/deleted intentionally, still send the idempotent
+  // `status: "started"` ack (never mutating childrenMap or reaping newer generations).
   const isLifecycleSuperseded = (): boolean =>
     createEpoch !== null && stopDaemonMod !== null
     && stopDaemonMod.getChildLifecycleEpoch(childNodeIdForMap) !== createEpoch;
+  const ackSupersededCreate = async (stage: string): Promise<void> => {
+    deps.log(`[create-node] +${Date.now() - launchedAt}ms ${stage} superseded by newer lifecycle action for ${childNodeIdForMap}; acking 'started' without capability fail-fast`);
+    await deps.callCommHub("ack_create_request", {
+      request_id, status: "started", child_pid: childPid,
+    }).catch((e: any) => deps.warn(`[create-node] superseded started ack failed: ${e?.message || e}`));
+  };
 
   // RFC-026 §9.3 D2 / #338 PR3 — capability fail-fast.
   // Survives-5-seconds is the real "started" signal: the existing kill-0
@@ -1667,7 +1675,7 @@ export async function handleCreateNodeDoorbell(
   if (createEpoch !== null && stopDaemonMod !== null) {
     const waited = await stopDaemonMod.waitForTimeoutOrLifecycleChange(childNodeIdForMap, createEpoch, FAIL_FAST_MS);
     if (waited.superseded) {
-      deps.log(`[create-node] +${Date.now() - launchedAt}ms capability check superseded by newer lifecycle action for ${childNodeIdForMap}; skipping post-spawn check`);
+      await ackSupersededCreate("capability check");
       return;
     }
   } else {
@@ -1681,7 +1689,7 @@ export async function handleCreateNodeDoorbell(
       await new Promise(r => setTimeout(r, 50));
     }
     if (isLifecycleSuperseded()) {
-      deps.log(`[create-node] +${Date.now() - launchedAt}ms OpenCode capability check superseded for ${childNodeIdForMap}; skipping`);
+      await ackSupersededCreate("OpenCode capability check");
       return;
     }
     const ex = launcherExit as { code: number | null; signal: NodeJS.Signals | null } | null;
@@ -1689,7 +1697,7 @@ export async function handleCreateNodeDoorbell(
       ? await waitForLaunchHealth(childDir, childCfgPath, launchedAt, deadline)
       : inspectLaunchHealth(childDir, childCfgPath, launchedAt);
     if (isLifecycleSuperseded()) {
-      deps.log(`[create-node] +${Date.now() - launchedAt}ms OpenCode capability check superseded after health check for ${childNodeIdForMap}; skipping`);
+      await ackSupersededCreate("OpenCode capability check (post-health)");
       return;
     }
     const { forgetSpawnedChildIfPid, recordSpawnedChild } = stopDaemonMod ?? await import("./stop-daemon.js");
@@ -1728,7 +1736,7 @@ export async function handleCreateNodeDoorbell(
   let stillAlive = false;
   if (childPid > 0) {
     if (isLifecycleSuperseded()) {
-      deps.log(`[create-node] +${Date.now() - launchedAt}ms capability check superseded before kill-0 for ${childNodeIdForMap}; skipping`);
+      await ackSupersededCreate("capability check (pre-kill-0)");
       return;
     }
     try {
@@ -1737,7 +1745,7 @@ export async function handleCreateNodeDoorbell(
       deps.log(`[create-node] +${FAIL_FAST_MS}ms capability check OK: pid=${childPid} still alive`);
     } catch (kerr: any) {
       if (isLifecycleSuperseded()) {
-        deps.log(`[create-node] +${Date.now() - launchedAt}ms capability check superseded for ${childNodeIdForMap}; ignoring exit of old pid=${childPid}`);
+        await ackSupersededCreate(`capability check (old pid=${childPid} exited)`);
         return;
       }
       // #596 — a co-presence launcher that exited 0 after writing its identity
@@ -1748,7 +1756,7 @@ export async function handleCreateNodeDoorbell(
           await new Promise(r => setTimeout(r, 50));
         }
         if (isLifecycleSuperseded()) {
-          deps.log(`[create-node] +${Date.now() - launchedAt}ms Codex capability check superseded for ${childNodeIdForMap}; skipping`);
+          await ackSupersededCreate("Codex capability check");
           return;
         }
         const ex = launcherExit as { code: number | null; signal: NodeJS.Signals | null } | null;
@@ -1813,11 +1821,6 @@ export async function handleCreateNodeDoorbell(
     }
   }
   void stillAlive;
-
-  if (isLifecycleSuperseded()) {
-    deps.log(`[create-node] +${Date.now() - launchedAt}ms capability check superseded before started ack for ${childNodeIdForMap}; skipping`);
-    return;
-  }
 
   // Step 4 — ack 'started' (success path; hub flips to 'succeeded' on
   // child's first report_status content-match)
