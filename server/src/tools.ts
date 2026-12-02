@@ -2180,14 +2180,22 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     }
   );
 
+  // #5945 — Optional `network_id` disambiguates same-alias nodes across multi-network user tokens.
+  // Legacy callers omitting `network_id` keep existing `resolveReadScope(undefined)` semantics:
+  //   - node token (`ntok`): strictly bound to `enforceNetworkId` (client `network_id` cannot escape);
+  //   - single-network user token: auto-resolves to that sole network;
+  //   - multi-network user token without `network_id`: queries across authorized networks (compat).
   server.tool(
     "get_session_status",
-    "Get detailed status of a specific session by alias; profile.description = its role.",
-    { alias: z.string().min(1).max(200).describe("Session alias") },
-    async ({ alias }) => {
-      const readScope = resolveReadScope(null);
+    "Session status; profile.description = role.",
+    {
+      alias: z.string().min(1).max(200),
+      network_id: z.string().max(200).optional(),
+    },
+    async ({ alias, network_id: netId }) => {
+      const readScope = resolveReadScope(netId);
       if (readScope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: readScope.denied }) }] };
-      console.log(`[${ts()}] hub → get_session_status: ${alias}`);
+      console.log(`[${ts()}] hub → get_session_status: ${alias}${readScope.networkId ? " net=" + readScope.networkId.slice(0, 12) : ""}`);
       const sessionParams: any[] = [alias];
       let sessionSql = "SELECT * FROM sessions WHERE alias = ?1";
       sessionSql = addAgentNetworkScope(sessionSql, sessionParams, readScope, { alias: "alias", nodeId: "node_id" });
