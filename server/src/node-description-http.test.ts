@@ -123,6 +123,7 @@ describe("node description is visible to other nodes", () => {
 describe("#5945 get_session_status network_id isolation and legacy compatibility", () => {
   const sharedAlias = `shared-node-${stamp}`;
   const onlyInBAlias = `only-b-node-${stamp}`;
+  const uniqueInBAlias = `unique-b-node-${stamp}`;
   const onlyInCAlias = `only-c-node-${stamp}`;
   let multiUserToken = "";
   let singleNetBUserToken = "";
@@ -132,6 +133,7 @@ describe("#5945 get_session_status network_id isolation and legacy compatibility
   let nodeA: Node;
   let nodeB: Node;
   let nodeOnlyB: Node;
+  let nodeUniqueB: Node;
   let nodeOnlyC: Node;
 
   beforeAll(async () => {
@@ -187,7 +189,10 @@ describe("#5945 get_session_status network_id isolation and legacy compatibility
 
     nodeA = await seedNode(multi.user!.user_id, netA, sharedAlias, "a", "working", "task-in-netA", "desc-in-netA");
     nodeB = await seedNode(multi.user!.user_id, netB, sharedAlias, "b", "blocked", "task-in-netB", "desc-in-netB");
+    // Also seed the same sharedAlias in unauthorized netC to verify ambiguity never leaks netC.
+    await seedNode(outsider.user!.user_id, netC, sharedAlias, "c_shared", "working", "task-in-netC", "desc-in-netC");
     nodeOnlyB = await seedNode(multi.user!.user_id, netB, onlyInBAlias, "onlyb", "working", "task-only-B", "desc-only-B");
+    nodeUniqueB = await seedNode(multi.user!.user_id, netB, uniqueInBAlias, "uniq_b", "working", "task-uniq-B", "desc-uniq-B");
     nodeOnlyC = await seedNode(outsider.user!.user_id, netC, onlyInCAlias, "onlyc", "working", "task-only-C", "desc-only-C");
 
     // Seed distinct inbox_pending counts & completions per network for sharedAlias.
@@ -199,6 +204,27 @@ describe("#5945 get_session_status network_id isolation and legacy compatibility
     expect((await tool(nodeA.token, "report_completion", { alias: sharedAlias, task: "comp-netA", result: "doneA", network_id: netA })).ok).toBe(true);
     expect((await tool(nodeB.token, "report_completion", { alias: sharedAlias, task: "comp-netB-1", result: "doneB1", network_id: netB })).ok).toBe(true);
     expect((await tool(nodeB.token, "report_completion", { alias: sharedAlias, task: "comp-netB-2", result: "doneB2", network_id: netB })).ok).toBe(true);
+
+    // Seed uniqueInBAlias in netB (1 real inbox + 1 completion), PLUS cross-network & wrong-node_id contamination traps:
+    // - stale inbox + completion under netA with the same alias (no session in netA);
+    // - stale inbox under netB with a DIFFERENT node_id.
+    expect((await tool(multiUserToken, "send_task", { alias: uniqueInBAlias, task: "uniqb-msg-1", network_id: netB })).ok).toBe(true);
+    expect((await tool(nodeUniqueB.token, "report_completion", { alias: uniqueInBAlias, task: "comp-uniqB", result: "doneUniqB", network_id: netB })).ok).toBe(true);
+    db.run(
+      `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, acked, network_id)
+       VALUES (?1, ?2, ?3, 'task', 'normal', 'stale-in-netA', 'hub', 0, ?4)`,
+      [`stale_inbox_a_${stamp}`, uniqueInBAlias, `n_old_a_${stamp}`, netA],
+    );
+    db.run(
+      `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, acked, network_id)
+       VALUES (?1, ?2, ?3, 'task', 'normal', 'stale-other-node-in-netB', 'hub', 0, ?4)`,
+      [`stale_inbox_b_other_${stamp}`, uniqueInBAlias, `n_other_b_${stamp}`, netB],
+    );
+    db.run(
+      `INSERT INTO completions (id, session_name, task, result, network_id)
+       VALUES (?1, ?2, 'stale-comp-netA', 'oldA', ?3)`,
+      [`stale_comp_a_${stamp}`, uniqueInBAlias, netA],
+    );
   }, 30_000);
 
   test("multi-network user token with explicit network_id targets the exact network without cross-network bleed", async () => {
@@ -252,8 +278,31 @@ describe("#5945 get_session_status network_id isolation and legacy compatibility
     expect(foreignOnly.recent_completions).toEqual([]);
   });
 
-  test("legacy callers omitting network_id: single-network auto-resolves, node token stays bound, multi-network stays within authorized nets", async () => {
-    // Single-network user token automatically resolves to netB.
+  test("legacy callers omitting network_id: ambiguous multi-network returns error+networks; unique-network scopes counts to that session; single-net & node tokens unchanged", async () => {
+    // 1) Multi-network user token omitting network_id when alias exists in >1 readable network → ambiguity error listing ONLY authorized networks (never netC).
+    const ambig = await tool(multiUserToken, "get_session_status", { alias: sharedAlias });
+    expect(ambig.ok).toBe(false);
+    expect(ambig.error).toBe("这个名字在多个网络里都有，请带上 network_id");
+    expect(Array.isArray(ambig.networks)).toBe(true);
+    expect(ambig.networks.map((n: any) => n.network_id).sort()).toEqual([netA, netB].sort());
+    for (const item of ambig.networks) {
+      expect(typeof item.network_id).toBe("string");
+      expect(typeof item.name).toBe("string");
+      expect(item.name.length).toBeGreaterThan(0);
+    }
+    expect(ambig.networks.some((n: any) => n.network_id === netC)).toBe(false);
+
+    // 2) Multi-network user token omitting network_id when alias exists in ONLY ONE readable network (netB):
+    // returns normally AND scopes inbox_pending & recent_completions strictly to netB (+ session.node_id), ignoring netA/other-node rows.
+    const uniqueRes = await tool(multiUserToken, "get_session_status", { alias: uniqueInBAlias });
+    expect(uniqueRes.ok).toBe(true);
+    expect(uniqueRes.session?.network_id).toBe(netB);
+    expect(uniqueRes.session?.node_id).toBe(nodeUniqueB.nodeId);
+    expect(uniqueRes.profile?.description).toBe("desc-uniq-B");
+    expect(uniqueRes.inbox_pending).toBe(1);
+    expect(uniqueRes.recent_completions.map((c: any) => c.task)).toEqual(["comp-uniqB"]);
+
+    // 3) Single-network user token omitting network_id automatically resolves to netB.
     const singleRes = await tool(singleNetBUserToken, "get_session_status", { alias: sharedAlias });
     expect(singleRes.ok).toBe(true);
     expect(singleRes.session?.network_id).toBe(netB);
@@ -261,18 +310,13 @@ describe("#5945 get_session_status network_id isolation and legacy compatibility
     expect(singleRes.profile?.description).toBe("desc-in-netB");
     expect(singleRes.inbox_pending).toBe(5);
 
-    // Node token omitting network_id stays bound to netA.
+    // 4) Node token omitting network_id stays bound to netA.
     const nodeRes = await tool(nodeA.token, "get_session_status", { alias: sharedAlias });
     expect(nodeRes.ok).toBe(true);
     expect(nodeRes.session?.network_id).toBe(netA);
     expect(nodeRes.session?.node_id).toBe(nodeA.nodeId);
 
-    // Multi-network user token omitting network_id keeps legacy compatibility (resolves within user's authorized networks only).
-    const multiRes = await tool(multiUserToken, "get_session_status", { alias: sharedAlias });
-    expect(multiRes.ok).toBe(true);
-    expect([netA, netB]).toContain(multiRes.session?.network_id);
-
-    // Unauthorized network netC is never visible even when omitting network_id.
+    // 5) Unauthorized network netC is never visible even when omitting network_id.
     const noLeakC = await tool(multiUserToken, "get_session_status", { alias: onlyInCAlias });
     expect(noLeakC.ok).toBe(true);
     expect(noLeakC.session ?? null).toBeNull();

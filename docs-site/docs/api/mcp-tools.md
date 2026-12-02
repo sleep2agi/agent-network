@@ -860,6 +860,7 @@ send_task({
 | 参数 | 类型 | 必需 | 说明 |
 |------|------|:----:|------|
 | `alias` | string | &check; | Session 别名 |
+| `network_id` | string | | 可选；当同一个 `alias` 存在于多个可读网络时，用于指定目标网络（节点 token 仍严格绑定自身网络，单网络用户 token 不传自动解析） |
 
 **返回值**：
 
@@ -888,8 +889,22 @@ send_task({
 }
 ```
 
+当使用跨多网络的用户 token 且未传 `network_id`、该 `alias` 在多个有权读的网络中都存在时，返回歧义错误（仅列出调用者有权读的网络）：
+
+```json
+{
+  "ok": false,
+  "error": "这个名字在多个网络里都有，请带上 network_id",
+  "networks": [
+    { "network_id": "net_a", "name": "研发网" },
+    { "network_id": "net_b", "name": "测试网" }
+  ]
+}
+```
+
 ::: tip 返回值形状
 - `session` 走 `SELECT * FROM sessions`（[`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 搜 `SELECT * FROM sessions WHERE alias = ?1`），完整 sessions 行（同 [`get_all_status`](#get-all-status) 的 session 行，**含 `model` 列** —— 见 get_all_status 说明）；alias 不存在时 `session` 为 `null` 但 `ok` 仍为 `true`
+- 找到唯一 `session` 后，`inbox_pending` 与 `recent_completions` 均按该 `session` 的 `network_id`（`inbox` 有 `node_id` 时同步按 `node_id`）过滤，不会跨网合计
 - `recent_completions` 走 `SELECT * FROM completions ... LIMIT 5`（[`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 搜 `SELECT * FROM completions WHERE session_name = ?1`），完整 9 列 completion 行（`id` / `session_name` / `task` / `result` / `artifacts` / `score` / `duration_minutes` / `network_id` / `completed_at`），按 `completed_at` 倒序最多 5 条
 :::
 
