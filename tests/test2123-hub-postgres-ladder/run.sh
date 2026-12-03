@@ -287,6 +287,8 @@ run_pg_tests_rc anet_group_msgs_test src/group-messages-http.test.ts
 run_pg_tests_rc anet_group_member_ev_test src/group-membership-events-http.test.ts
 # 任务到期提醒 + 到期筛选(#491/#492/#494):requirement_due_reminders 复合主键 + ON CONFLICT DO NOTHING 的 changes 去重、due_on 范围扫描、length(due_on) 分支的 overdue / due_within_days 条件 —— 在真 PostgreSQL 上。
 run_pg_tests_rc anet_due_reminders_test src/requirement-due-reminders-http.test.ts
+# #5924 PR A: 保险库密钥分组(network_secrets.group_name、PATCH /api/secrets/:key/group、typed NULL 绑定、真 MCP upsert 反查)—— 在真 PostgreSQL 上。
+run_pg_tests_rc anet_secret_group_test src/secret-group-http.test.ts
 
 # #5431 PR-1: daemon_provider_snapshots (GET/POST /api/nodes/:id/provider-selection) 与
 # session_source_transports (POST /api/node-session-control/source/pull) 的 PG rowid 排序回归。
