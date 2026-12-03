@@ -7,7 +7,9 @@ import SelectionReporter from './SelectionReporter.vue'
 import HomeFx from './components/HomeFx.vue'
 
 const { Layout } = DefaultTheme
-const { lang } = useData()
+const { lang, page } = useData()
+// 下载页自己就是下载入口，底部再放一条「下载客户端」是重复的。
+const onDownloadPage = () => /(^|\/)download\.md$/.test(page.value.relativePath)
 </script>
 
 <template>
@@ -19,7 +21,7 @@ const { lang } = useData()
       <HeroLive :lang="lang.startsWith('en') ? 'en' : 'zh'" />
     </template>
     <template #layout-bottom>
-      <p class="site-download-foot">
+      <p v-if="!onDownloadPage()" class="site-download-foot">
         <a :href="lang.startsWith('en') ? '/en/download' : '/download'">{{ lang.startsWith('en') ? 'Download the app' : '下载客户端' }}</a>
       </p>
       <SelectionReporter />
