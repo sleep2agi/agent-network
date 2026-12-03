@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,8 +42,126 @@ const { sendHumanDm } = await import("./human-dm.js");
 const { addManualMember, createDepartmentGroup } = await import("./department-groups.js");
 const { createDepartment } = await import("./departments.js");
 const { sendGroupMessage } = await import("./group-messages.js");
-const { createPushRelay } = await import("../../push-relay/src/relay.js");
 const { startHub } = await import("./server.js");
+
+type MockRelayDelivery = {
+  token: string;
+  apns_env: string;
+  bundle_id: string;
+  notification: {
+    kind: string;
+    network_id: string;
+    conversation_id: string;
+    sender_name: string;
+    message_id: string;
+    task_id?: string;
+    unread: number;
+    locale: string;
+    sound_enabled?: boolean;
+  };
+};
+
+type MockRelayOptions = {
+  configured?: boolean;
+  sendStatus?: () => number;
+  onTarget?: (
+    target: { device_token: string; apns_env: string },
+    body: Record<string, unknown>,
+  ) => { device_token: string; status: "sent" | "invalid_token" | "retryable" | "rejected"; reason?: string; apns_id?: string };
+};
+
+/**
+ * Self-contained local HTTP mock push relay (zero dependency on ../push-relay so
+ * Dockerized `server/` unit CI runs cleanly without mounting top-level push-relay/).
+ * Verifies real Ed25519 hub registration & request signatures + zero-body contract.
+ */
+function startMockPushRelay(opts: MockRelayOptions = {}) {
+  const hubs = new Map<string, crypto.KeyObject>();
+  const delivered: MockRelayDelivery[] = [];
+  const rawBodies: string[] = [];
+  let sendAttempts = 0;
+
+  const srv = Bun.serve({
+    port: 0,
+    async fetch(req: Request): Promise<Response> {
+      const url = new URL(req.url);
+      if (url.pathname === "/v1/hubs/register" && req.method === "POST") {
+        const body = (await req.json()) as { hub_id?: string; public_key_pem?: string };
+        if (!body.hub_id || !body.public_key_pem) {
+          return Response.json({ ok: false, error: "bad_register" }, { status: 400 });
+        }
+        hubs.set(body.hub_id, crypto.createPublicKey(body.public_key_pem));
+        return Response.json({ ok: true, hub_id: body.hub_id, configured: opts.configured !== false }, { status: 201 });
+      }
+
+      if (url.pathname === "/v1/apns/send" && req.method === "POST") {
+        sendAttempts++;
+        if (opts.configured === false) {
+          return Response.json(
+            { ok: false, error: "push_not_configured", message: "推送中转尚未配置 Apple APNs 密钥" },
+            { status: 503 },
+          );
+        }
+        const forcedStatus = opts.sendStatus?.();
+        if (forcedStatus && forcedStatus !== 200) {
+          return Response.json({ ok: false, error: `forced_${forcedStatus}` }, { status: forcedStatus });
+        }
+
+        const rawBody = await req.text();
+        rawBodies.push(rawBody);
+
+        // Verify real Ed25519 signature over METHOD\nPATH\nTIMESTAMP\nSHA256(BODY)
+        const hubId = req.headers.get("x-anet-hub-id") ?? "";
+        const ts = req.headers.get("x-anet-timestamp") ?? "";
+        const sig = req.headers.get("x-anet-signature") ?? "";
+        const pub = hubs.get(hubId);
+        if (!pub) return Response.json({ ok: false, error: "unknown_hub_id" }, { status: 401 });
+        const bodyHash = crypto.createHash("sha256").update(rawBody, "utf8").digest("hex");
+        const signingMsg = `POST\n/v1/apns/send\n${ts}\n${bodyHash}`;
+        const validSig = crypto.verify(null, Buffer.from(signingMsg, "utf8"), pub, Buffer.from(sig, "base64"));
+        if (!validSig) return Response.json({ ok: false, error: "invalid_signature" }, { status: 401 });
+
+        const parsed = JSON.parse(rawBody) as {
+          bundle_id: string;
+          notification: MockRelayDelivery["notification"] & Record<string, unknown>;
+          targets: Array<{ device_token: string; apns_env: string }>;
+        };
+        // Enforce zero-content boundary on the wire
+        for (const forbidden of ["body", "content", "message", "preview"]) {
+          if (forbidden in parsed || forbidden in parsed.notification) {
+            return Response.json({ ok: false, error: "unexpected_content_field" }, { status: 400 });
+          }
+        }
+
+        const results = parsed.targets.map((t) => {
+          if (opts.onTarget) return opts.onTarget(t, parsed as unknown as Record<string, unknown>);
+          delivered.push({
+            token: t.device_token,
+            apns_env: t.apns_env,
+            bundle_id: parsed.bundle_id,
+            notification: parsed.notification,
+          });
+          return { device_token: t.device_token, status: "sent" as const, apns_id: `apns-${delivered.length}` };
+        });
+        return Response.json({ ok: true, results }, { status: 200 });
+      }
+
+      return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+    },
+  });
+
+  return {
+    url: `http://127.0.0.1:${srv.port}`,
+    delivered,
+    rawBodies,
+    getSendAttempts: () => sendAttempts,
+    close: () => {
+      try {
+        srv.stop(true);
+      } catch {}
+    },
+  };
+}
 
 const TOKEN_1 = "1".repeat(64);
 const TOKEN_2 = "2".repeat(64);
@@ -144,114 +263,99 @@ describe("Hub iOS APNs remote push (#5966)", () => {
     expect(reg.json.show_preview).toBe(false);
   });
 
-  test("end-to-end Hub -> push-relay dispatch on DM, group, and human reply (zero message body leaves Hub; agent-to-agent never pushes)", async () => {
-    const delivered: Array<{ token: string; payload: Record<string, unknown> }> = [];
-    const relay = createPushRelay({
-      transport: {
-        async send(req) {
-          delivered.push({ token: req.deviceToken, payload: req.payload });
-          return { device_token: req.deviceToken, status: "sent", apns_id: "apns-ok" };
-        },
-        close() {},
-      },
-      logger: () => {},
-    });
+  test("end-to-end Hub -> mock HTTP relay dispatch on DM, group, and human reply (Ed25519 signed; zero message body leaves Hub; agent-to-agent never pushes)", async () => {
+    const relay = startMockPushRelay();
+    try {
+      __PUSH_DISPATCHER_INTERNALS_FOR_TEST.configure({
+        enabled: true,
+        relayUrl: relay.url,
+        retryDelaysMs: [1, 1],
+      });
 
-    const rawRelayBodies: string[] = [];
-    __PUSH_DISPATCHER_INTERNALS_FOR_TEST.configure({
-      enabled: true,
-      relayUrl: "http://relay.local",
-      retryDelaysMs: [1, 1],
-      fetchFn: (async (url: string | URL | Request, init?: RequestInit) => {
-        if (String(url).endsWith("/v1/apns/send") && typeof init?.body === "string") {
-          rawRelayBodies.push(init.body);
-        }
-        return relay.fetch(new Request(String(url), init));
-      }) as typeof fetch,
-    });
+      // Register Bob (normal) and Carol (muted group later)
+      await api("PUT", "/api/push/devices", bob.token, {
+        platform: "ios",
+        device_token: TOKEN_1,
+        device_id: "bob-iphone",
+        network_id: netId,
+      });
 
-    // Register Bob (normal) and Carol (muted group later)
-    await api("PUT", "/api/push/devices", bob.token, {
-      platform: "ios",
-      device_token: TOKEN_1,
-      device_id: "bob-iphone",
-      network_id: netId,
-    });
+      // 1. Human DM Alice -> Bob
+      const dm = sendHumanDm({
+        networkId: netId,
+        sender: { userId: alice.userId, username: alice.username },
+        toUserId: bob.userId,
+        message: "SUPER_SECRET_DM_BODY_DO_NOT_LEAK",
+      });
+      expect(dm.ok).toBe(true);
+      await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
+      expect(relay.delivered.length).toBe(1);
+      expect(relay.delivered[0].token).toBe(TOKEN_1);
+      expect(relay.delivered[0].notification.sender_name).toBe("alice_push");
+      expect(relay.delivered[0].notification.kind).toBe("human_dm");
+      expect(relay.delivered[0].notification.conversation_id).toBe(alice.userId);
+      expect(relay.delivered[0].notification.unread).toBeGreaterThanOrEqual(1);
+      // Zero message body in relay wire payload!
+      expect(relay.rawBodies.join("\n")).not.toContain("SUPER_SECRET_DM_BODY_DO_NOT_LEAK");
 
-    // 1. Human DM Alice -> Bob
-    const dm = sendHumanDm({
-      networkId: netId,
-      sender: { userId: alice.userId, username: alice.username },
-      toUserId: bob.userId,
-      message: "SUPER_SECRET_DM_BODY_DO_NOT_LEAK",
-    });
-    expect(dm.ok).toBe(true);
-    await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
-    expect(delivered.length).toBe(1);
-    expect(delivered[0].token).toBe(TOKEN_1);
-    expect((delivered[0].payload.aps as any).alert.body).toBe("你有 1 条新消息（来自 alice_push）");
-    expect(delivered[0].payload.kind).toBe("human_dm");
-    expect(delivered[0].payload.conversation_id).toBe(alice.userId);
-    // Zero message body in relay wire payload!
-    expect(rawRelayBodies.join("\n")).not.toContain("SUPER_SECRET_DM_BODY_DO_NOT_LEAK");
+      // 2. Group message: Alice, Bob, Carol in group; Carol mutes the group
+      const dept = createDepartment(netId, alice.userId, { name: "CoreTeamDept" });
+      if (!dept.ok) throw new Error("dept create failed");
+      const grp = createDepartmentGroup(netId, dept.department.id, alice.userId, { name: "CoreTeam" });
+      expect(grp.ok).toBe(true);
+      if (!grp.ok) throw new Error("group create failed");
+      const groupId = (grp.group as any).id ?? (grp.group as any).group_id;
+      addManualMember(netId, groupId, alice.userId);
+      addManualMember(netId, groupId, bob.userId);
+      addManualMember(netId, groupId, carol.userId);
 
-    // 2. Group message: Alice, Bob, Carol in group; Carol mutes the group
-    const dept = createDepartment(netId, alice.userId, { name: "CoreTeamDept" });
-    if (!dept.ok) throw new Error("dept create failed");
-    const grp = createDepartmentGroup(netId, dept.department.id, alice.userId, { name: "CoreTeam" });
-    expect(grp.ok).toBe(true);
-    if (!grp.ok) throw new Error("group create failed");
-    const groupId = (grp.group as any).id ?? (grp.group as any).group_id;
-    addManualMember(netId, groupId, alice.userId);
-    addManualMember(netId, groupId, bob.userId);
-    addManualMember(netId, groupId, carol.userId);
+      await api("PUT", "/api/push/devices", carol.token, {
+        platform: "ios",
+        device_token: TOKEN_2,
+        device_id: "carol-iphone",
+        network_id: netId,
+        muted_groups: [groupId],
+      });
 
-    await api("PUT", "/api/push/devices", carol.token, {
-      platform: "ios",
-      device_token: TOKEN_2,
-      device_id: "carol-iphone",
-      network_id: netId,
-      muted_groups: [groupId],
-    });
+      const gm = sendGroupMessage({
+        networkId: netId,
+        groupId,
+        sender: { userId: alice.userId, username: alice.username },
+        message: "GROUP_SECRET_BODY_DO_NOT_LEAK",
+      });
+      expect(gm.ok).toBe(true);
+      await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
+      // Only Bob receives group push (Alice is sender, Carol muted group)
+      expect(relay.delivered.length).toBe(2);
+      expect(relay.delivered[1].token).toBe(TOKEN_1);
+      expect(relay.delivered[1].notification.kind).toBe("group_message");
+      expect(relay.delivered[1].notification.conversation_id).toBe(groupId);
+      expect(relay.rawBodies.join("\n")).not.toContain("GROUP_SECRET_BODY_DO_NOT_LEAK");
 
-    const gm = sendGroupMessage({
-      networkId: netId,
-      groupId,
-      sender: { userId: alice.userId, username: alice.username },
-      message: "GROUP_SECRET_BODY_DO_NOT_LEAK",
-    });
-    expect(gm.ok).toBe(true);
-    await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
-    // Only Bob receives group push (Alice is sender, Carol muted group)
-    expect(delivered.length).toBe(2);
-    expect(delivered[1].token).toBe(TOKEN_1);
-    expect(delivered[1].payload.kind).toBe("group_message");
-    expect(delivered[1].payload.conversation_id).toBe(groupId);
-    expect(rawRelayBodies.join("\n")).not.toContain("GROUP_SECRET_BODY_DO_NOT_LEAK");
-
-    // 3. Agent reply to human pushes; agent-to-agent NEVER pushes
-    notifyAgentReplyPush({
-      networkId: netId,
-      recipientAlias: bob.username,
-      recipientIsAgent: false,
-      fromAgent: "通信鸽2号",
-      messageId: "rep_human_1",
-      taskId: "task_1",
-    });
-    notifyAgentReplyPush({
-      networkId: netId,
-      recipientAlias: "通信鸽3号",
-      recipientIsAgent: true,
-      fromAgent: "通信鸽2号",
-      messageId: "rep_agent_1",
-      taskId: "task_2",
-    });
-    await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
-    expect(delivered.length).toBe(3);
-    expect(delivered[2].payload.kind).toBe("agent_reply");
-    expect(delivered[2].payload.task_id).toBe("task_1");
-
-    relay.close();
+      // 3. Agent reply to human pushes; agent-to-agent NEVER pushes
+      notifyAgentReplyPush({
+        networkId: netId,
+        recipientAlias: bob.username,
+        recipientIsAgent: false,
+        fromAgent: "通信鸽2号",
+        messageId: "rep_human_1",
+        taskId: "task_1",
+      });
+      notifyAgentReplyPush({
+        networkId: netId,
+        recipientAlias: "通信鸽3号",
+        recipientIsAgent: true,
+        fromAgent: "通信鸽2号",
+        messageId: "rep_agent_1",
+        taskId: "task_2",
+      });
+      await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
+      expect(relay.delivered.length).toBe(3);
+      expect(relay.delivered[2].notification.kind).toBe("agent_reply");
+      expect(relay.delivered[2].notification.task_id).toBe("task_1");
+    } finally {
+      relay.close();
+    }
   });
 
   test("account switch atomically rebinds token on same phone; logout, session revoke, and password change cascade unbind", async () => {
@@ -317,45 +421,112 @@ describe("Hub iOS APNs remote push (#5966)", () => {
   });
 
   test("automatically prunes invalid APNs tokens (BadDeviceToken / Unregistered)", async () => {
-    const relay = createPushRelay({
-      transport: {
-        async send(req) {
-          if (req.deviceToken === TOKEN_BAD) {
-            return { device_token: req.deviceToken, status: "invalid_token", reason: "Unregistered" };
-          }
-          return { device_token: req.deviceToken, status: "sent", apns_id: "ok-1" };
-        },
-        close() {},
+    const relay = startMockPushRelay({
+      onTarget(t) {
+        if (t.device_token === TOKEN_BAD) {
+          return { device_token: t.device_token, status: "invalid_token", reason: "Unregistered" };
+        }
+        return { device_token: t.device_token, status: "sent", apns_id: "ok-1" };
       },
-      logger: () => {},
     });
+    try {
+      __PUSH_DISPATCHER_INTERNALS_FOR_TEST.configure({
+        enabled: true,
+        relayUrl: relay.url,
+        retryDelaysMs: [1],
+      });
 
-    __PUSH_DISPATCHER_INTERNALS_FOR_TEST.configure({
-      enabled: true,
-      relayUrl: "http://relay.local",
-      retryDelaysMs: [1],
-      fetchFn: ((url: string | URL | Request, init?: RequestInit) =>
-        relay.fetch(new Request(String(url), init))) as typeof fetch,
+      await api("PUT", "/api/push/devices", bob.token, { platform: "ios", device_token: TOKEN_1 });
+      await api("PUT", "/api/push/devices", bob.token, { platform: "ios", device_token: TOKEN_BAD });
+      expect(listAllPushDevicesForUser(bob.userId).length).toBe(2);
+
+      notifyDesktopMessagePush({
+        networkId: netId,
+        targetUserId: bob.userId,
+        targetUsername: bob.username,
+        fromSession: "通信鸽2号",
+        messageId: "msg_prune_1",
+      });
+      await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
+
+      const left = listAllPushDevicesForUser(bob.userId);
+      expect(left.length).toBe(1);
+      expect(left[0].device_token).toBe(TOKEN_1);
+      expect(getPushStatus().stats.invalid_pruned).toBe(1);
+    } finally {
+      relay.close();
+    }
+  });
+
+  test("retries transient relay 5xx/429 with backoff and opens circuit breaker on sustained outage", async () => {
+    let transientCalls = 0;
+    const relay = startMockPushRelay({
+      sendStatus() {
+        transientCalls++;
+        if (transientCalls <= 2) return 503; // fail first 2 attempts, succeed on 3rd
+        return 200;
+      },
     });
+    try {
+      __PUSH_DISPATCHER_INTERNALS_FOR_TEST.configure({
+        enabled: true,
+        relayUrl: relay.url,
+        retryDelaysMs: [1, 1],
+        circuitFailThreshold: 3,
+        circuitOpenMs: 60_000,
+        logger: () => {},
+      });
+      await api("PUT", "/api/push/devices", bob.token, { platform: "ios", device_token: TOKEN_1 });
+      notifyDesktopMessagePush({
+        networkId: netId,
+        targetUserId: bob.userId,
+        fromSession: "通信鸽2号",
+        messageId: "msg_retry_ok",
+      });
+      await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
+      expect(relay.getSendAttempts()).toBe(3);
+      expect(getPushStatus().stats.sent).toBe(1);
+      expect(getPushStatus().circuit_open).toBe(false);
+    } finally {
+      relay.close();
+    }
 
-    await api("PUT", "/api/push/devices", bob.token, { platform: "ios", device_token: TOKEN_1 });
-    await api("PUT", "/api/push/devices", bob.token, { platform: "ios", device_token: TOKEN_BAD });
-    expect(listAllPushDevicesForUser(bob.userId).length).toBe(2);
+    // Sustained 500 outage opens circuit breaker after threshold (3) and skips outbound call while open
+    __PUSH_DISPATCHER_INTERNALS_FOR_TEST.reset();
+    const brokenRelay = startMockPushRelay({ sendStatus: () => 500 });
+    try {
+      __PUSH_DISPATCHER_INTERNALS_FOR_TEST.configure({
+        enabled: true,
+        relayUrl: brokenRelay.url,
+        retryDelaysMs: [1, 1], // 3 attempts -> hits threshold 3 and opens circuit
+        circuitFailThreshold: 3,
+        circuitOpenMs: 60_000,
+        logger: () => {},
+      });
+      notifyDesktopMessagePush({
+        networkId: netId,
+        targetUserId: bob.userId,
+        fromSession: "通信鸽2号",
+        messageId: "msg_trip_breaker",
+      });
+      await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
+      expect(brokenRelay.getSendAttempts()).toBe(3);
+      expect(getPushStatus().circuit_open).toBe(true);
+      expect(getPushStatus().status).toBe("degraded");
+      expect(getPushStatus().message).toContain("推送中转暂时不可用");
 
-    notifyDesktopMessagePush({
-      networkId: netId,
-      targetUserId: bob.userId,
-      targetUsername: bob.username,
-      fromSession: "通信鸽2号",
-      messageId: "msg_prune_1",
-    });
-    await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
-
-    const left = listAllPushDevicesForUser(bob.userId);
-    expect(left.length).toBe(1);
-    expect(left[0].device_token).toBe(TOKEN_1);
-    expect(getPushStatus().stats.invalid_pruned).toBe(1);
-    relay.close();
+      // Next message while circuit is open makes zero additional HTTP calls
+      notifyDesktopMessagePush({
+        networkId: netId,
+        targetUserId: bob.userId,
+        fromSession: "通信鸽2号",
+        messageId: "msg_while_open",
+      });
+      await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
+      expect(brokenRelay.getSendAttempts()).toBe(3);
+    } finally {
+      brokenRelay.close();
+    }
   });
 
   test("respects NotifySettings (muted_agents, group_notifications=false, quiet_hours overnight) and desktop-active hook", async () => {
@@ -447,40 +618,41 @@ describe("Hub iOS APNs remote push (#5966)", () => {
   });
 
   test("surfaces human-readable status & next steps on push_not_configured and unreachable relay", async () => {
-    const relayUnconfigured = createPushRelay({ apnsConfig: null, transport: null, logger: () => {} });
+    const relayUnconfigured = startMockPushRelay({ configured: false });
     const warnings: string[] = [];
-    __PUSH_DISPATCHER_INTERNALS_FOR_TEST.configure({
-      enabled: true,
-      relayUrl: "http://relay.local",
-      retryDelaysMs: [1],
-      logger: (_lvl, msg) => warnings.push(msg),
-      fetchFn: ((url: string | URL | Request, init?: RequestInit) =>
-        relayUnconfigured.fetch(new Request(String(url), init))) as typeof fetch,
-    });
+    try {
+      __PUSH_DISPATCHER_INTERNALS_FOR_TEST.configure({
+        enabled: true,
+        relayUrl: relayUnconfigured.url,
+        retryDelaysMs: [1],
+        logger: (_lvl, msg) => warnings.push(msg),
+      });
 
-    await api("PUT", "/api/push/devices", bob.token, { platform: "ios", device_token: TOKEN_1 });
-    notifyDesktopMessagePush({
-      networkId: netId,
-      targetUserId: bob.userId,
-      fromSession: "通信鸽2号",
-      messageId: "msg_unconf",
-    });
-    await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
+      await api("PUT", "/api/push/devices", bob.token, { platform: "ios", device_token: TOKEN_1 });
+      notifyDesktopMessagePush({
+        networkId: netId,
+        targetUserId: bob.userId,
+        fromSession: "通信鸽2号",
+        messageId: "msg_unconf",
+      });
+      await __PUSH_DISPATCHER_INTERNALS_FOR_TEST.flush();
 
-    const st = getPushStatus();
-    expect(st.status).toBe("unconfigured");
-    expect(st.message).toContain("尚未配置 Apple APNs 密钥");
-    expect(st.message).toContain("消息收发不受影响");
-    expect(st.message).toContain("ANET_PUSH_ENABLED=0");
-    expect(warnings.some((w) => w.includes("消息收发不受影响"))).toBe(true);
+      const st = getPushStatus();
+      expect(st.status).toBe("unconfigured");
+      expect(st.message).toContain("尚未配置 Apple APNs 密钥");
+      expect(st.message).toContain("消息收发不受影响");
+      expect(st.message).toContain("ANET_PUSH_ENABLED=0");
+      expect(warnings.some((w) => w.includes("消息收发不受影响"))).toBe(true);
 
-    // HTTP /api/push/status exposes the same human-readable guidance & data boundary notice
-    const httpSt = await api("GET", "/api/push/status", bob.token);
-    expect(httpSt.status).toBe(200);
-    expect(httpSt.json.status).toBe("unconfigured");
-    expect(httpSt.json.message).toContain("消息收发不受影响");
-    expect(httpSt.json.data_boundary_notice).toContain("ANET_PUSH_ENABLED=0");
-    relayUnconfigured.close();
+      // HTTP /api/push/status exposes the same human-readable guidance & data boundary notice
+      const httpSt = await api("GET", "/api/push/status", bob.token);
+      expect(httpSt.status).toBe(200);
+      expect(httpSt.json.status).toBe("unconfigured");
+      expect(httpSt.json.message).toContain("消息收发不受影响");
+      expect(httpSt.json.data_boundary_notice).toContain("ANET_PUSH_ENABLED=0");
+    } finally {
+      relayUnconfigured.close();
+    }
   });
 
   test("bounded queue coalesces burst messages, evicts on overflow, and sweeps >90d stale tokens", () => {
