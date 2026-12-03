@@ -476,20 +476,43 @@ export function computeUserUnreadBadge(
   }
   if (total < limit) {
     try {
+      // PostgreSQL's planner turns a 3-table join with `g.seq > COALESCE(r.last_read_seq, 0)`
+      // + outer LIMIT into a Hash Join + Seq Scan over chat_group_messages (~211 ms on 100k msgs).
+      // CROSS JOIN LATERAL with inner LIMIT forces a Nested Loop + Index Scan on
+      // idx_chat_group_messages_group(group_id, seq) in a single round-trip (~0.6–1.6 ms).
+      // SQLite does not support LATERAL and already chooses SEARCH on idx_chat_group_messages_group.
+      const grpSql =
+        db.dialect === "postgres"
+          ? `SELECT COUNT(*) AS cnt FROM (
+               SELECT 1
+               FROM chat_group_members m
+               LEFT JOIN chat_group_reads r ON r.group_id = m.group_id AND r.user_id = m.user_id
+               CROSS JOIN LATERAL (
+                 SELECT 1 FROM chat_group_messages g
+                 WHERE g.group_id = m.group_id
+                   AND g.seq > COALESCE(r.last_read_seq, 0)
+                   AND g.sender_user_id != ?1
+                   AND g.created_at >= m.joined_at
+                 LIMIT ?3
+               ) AS g_lat
+               WHERE m.network_id = ?2 AND m.user_id = ?1
+               LIMIT ?3
+             ) AS grp_cap`
+          : `SELECT COUNT(*) AS cnt FROM (
+               SELECT 1
+               FROM chat_group_members m
+               LEFT JOIN chat_group_reads r ON r.group_id = m.group_id AND r.user_id = m.user_id
+               JOIN chat_group_messages g
+                 ON g.group_id = m.group_id
+                AND g.seq > COALESCE(r.last_read_seq, 0)
+               WHERE m.network_id = ?2
+                 AND m.user_id = ?1
+                 AND g.sender_user_id != ?1
+                 AND g.created_at >= m.joined_at
+               LIMIT ?3
+             ) AS grp_cap`;
       const grp = db.get<{ cnt: number | string }>(
-        `SELECT COUNT(*) AS cnt FROM (
-           SELECT 1
-           FROM chat_group_members m
-           LEFT JOIN chat_group_reads r ON r.group_id = m.group_id AND r.user_id = m.user_id
-           JOIN chat_group_messages g
-             ON g.group_id = m.group_id
-            AND g.seq > COALESCE(r.last_read_seq, 0)
-           WHERE m.network_id = ?2
-             AND m.user_id = ?1
-             AND g.sender_user_id != ?1
-             AND g.created_at >= m.joined_at
-           LIMIT ?3
-         ) AS grp_cap`,
+        grpSql,
         userId,
         networkId,
         limit - total,
