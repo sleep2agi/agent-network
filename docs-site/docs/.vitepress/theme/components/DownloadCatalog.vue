@@ -44,6 +44,7 @@ const currentPlatform = ref('')
 
 const copy = computed(() => zh.value ? {
   title: '下载 Agent Network',
+  titleLead: '下载 ',
   lead: '在电脑和手机上，随时和你的 Agent 对话、派活、看进度。',
   loading: '正在读取最新版本…',
   error: '暂时读不到最新版本，可以先去 GitHub 下载。',
@@ -69,6 +70,7 @@ const copy = computed(() => zh.value ? {
   released: '发布于',
 } : {
   title: 'Download Agent Network',
+  titleLead: 'Download ',
   lead: 'Talk to your agents, hand out work and follow progress from your computer or phone.',
   loading: 'Looking up the latest version…',
   error: 'The latest version is unavailable right now. You can download it from GitHub.',
@@ -191,9 +193,11 @@ onMounted(async () => {
 </script>
 
 <template>
+  <div class="dl-stage">
+  <div class="dl-glow" aria-hidden="true" />
   <div class="dl" :data-download-catalog="lang">
     <header class="dl-hero">
-      <h1 class="dl-title">{{ copy.title }}</h1>
+      <h1 class="dl-title">{{ copy.titleLead }}<span class="dl-mark">Agent Network</span></h1>
       <p class="dl-lead">{{ copy.lead }}</p>
 
       <div class="dl-hero-action" aria-live="polite">
@@ -282,10 +286,49 @@ onMounted(async () => {
       <span class="download-cli"><a :href="withBase(`${guideBase}/guide/install`)">{{ copy.cli }} →</a></span>
     </footer>
   </div>
+  </div>
 </template>
 
 <style scoped>
+/* 视觉跟 B站（blueleap.pro）「蓝色发光」主题（admin 2026-12-03）：
+   暖瓷白画布 + 纯白卡片细描边 + 右上角天蓝光晕 + 标题下天蓝荧光笔 + 天蓝渐变主按钮。
+   不用紫色渐变、卡片顶部彩条、大黑块和深钴蓝实心按钮。 */
+.dl-stage {
+  --dl-canvas: #f7f7f5;
+  --dl-card: #ffffff;
+  --dl-border: rgba(24, 24, 27, 0.09);
+  --dl-border-strong: rgba(14, 165, 233, 0.55);
+  --dl-glow: rgba(56, 189, 248, 0.24);
+  --dl-mark: linear-gradient(90deg, rgba(56, 189, 248, 0.34) 0%, rgba(96, 165, 250, 0.26) 55%, rgba(125, 211, 252, 0.2) 100%);
+  --dl-accent: #0284c7;
+  --dl-btn: linear-gradient(135deg, #0ea5e9 0%, #3b82f6 100%);
+  --dl-btn-hover: linear-gradient(135deg, #0284c7 0%, #2563eb 100%);
+  --dl-btn-shadow: 0 8px 24px -10px rgba(14, 165, 233, 0.65);
+  position: relative;
+  overflow: hidden;
+  background: var(--dl-canvas);
+}
+.dark .dl-stage {
+  --dl-canvas: var(--vp-c-bg);
+  --dl-card: #18181b;
+  --dl-border: rgba(255, 255, 255, 0.1);
+  --dl-border-strong: rgba(56, 189, 248, 0.4);
+  --dl-glow: rgba(56, 189, 248, 0.11);
+  --dl-mark: linear-gradient(90deg, rgba(56, 189, 248, 0.45) 0%, rgba(96, 165, 250, 0.35) 55%, rgba(125, 211, 252, 0.25) 100%);
+  --dl-accent: #7dd3fc;
+  --dl-btn-shadow: 0 8px 28px -12px rgba(56, 189, 248, 0.55);
+}
+.dl-glow {
+  position: absolute;
+  top: -260px;
+  right: -220px;
+  width: 980px;
+  height: 760px;
+  background: radial-gradient(closest-side, var(--dl-glow), transparent);
+  pointer-events: none;
+}
 .dl {
+  position: relative;
   --dl-radius: 14px;
   max-width: 1040px;
   margin: 0 auto;
@@ -301,6 +344,13 @@ onMounted(async () => {
   line-height: 1.1;
   letter-spacing: -0.035em;
   color: var(--vp-c-text-1);
+}
+.dl-mark {
+  background-image: var(--dl-mark);
+  background-repeat: no-repeat;
+  background-position: 0 92%;
+  background-size: 100% 42%;
+  padding: 0 0.08em;
 }
 .dl-lead {
   max-width: 34em;
@@ -336,7 +386,7 @@ onMounted(async () => {
   text-decoration-color: var(--vp-c-divider);
   text-underline-offset: 3px;
 }
-.dl-quiet-link:hover { color: var(--vp-c-brand-1); }
+.dl-quiet-link:hover { color: var(--dl-accent); }
 
 /* ---------- Buttons ---------- */
 .dl-btn {
@@ -346,20 +396,20 @@ onMounted(async () => {
   gap: 8px;
   min-height: 40px;
   padding: 0 18px;
-  border: 1px solid var(--vp-button-brand-bg);
+  border: 0;
   border-radius: 10px;
-  background: var(--vp-button-brand-bg);
-  color: var(--vp-button-brand-text);
+  background: var(--dl-btn);
+  color: #fff;
+  box-shadow: var(--dl-btn-shadow);
   font-size: 0.9rem;
   font-weight: 600;
   text-decoration: none;
   white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 .dl-btn:hover {
-  border-color: var(--vp-button-brand-hover-bg);
-  background: var(--vp-button-brand-hover-bg);
-  color: var(--vp-button-brand-text);
+  background: var(--dl-btn-hover);
+  color: #fff;
 }
 .dl-btn-lg {
   min-height: 52px;
@@ -369,19 +419,21 @@ onMounted(async () => {
 }
 .dl-btn-icon { width: 20px; height: 20px; }
 .dl-btn-ghost {
-  border-color: var(--vp-c-divider);
-  background: var(--vp-c-bg);
+  border: 1px solid var(--dl-border);
+  background: var(--dl-card);
   color: var(--vp-c-text-1);
+  box-shadow: none;
 }
 .dl-btn-ghost:hover {
-  border-color: var(--vp-c-brand-1);
-  background: var(--vp-c-bg);
-  color: var(--vp-c-brand-1);
+  border-color: var(--dl-border-strong);
+  background: var(--dl-card);
+  color: var(--dl-accent);
 }
 .dl-btn-wait,
 .dl-btn-wait:hover {
-  border-color: var(--vp-c-divider);
-  background: var(--vp-c-bg-soft);
+  box-shadow: none;
+  border: 1px solid var(--dl-border);
+  background: var(--dl-card);
   color: var(--vp-c-text-2);
   cursor: progress;
 }
@@ -407,14 +459,14 @@ onMounted(async () => {
   flex-direction: column;
   min-width: 0;
   padding: 20px;
-  border: 1px solid var(--vp-c-divider);
+  border: 1px solid var(--dl-border);
   border-radius: var(--dl-radius);
-  background: var(--vp-c-bg);
+  background: var(--dl-card);
 }
-.dl-card-current { border-color: var(--vp-c-brand-1); }
+.dl-card-current { border-color: var(--dl-border-strong); box-shadow: 0 10px 30px -18px rgba(14, 165, 233, 0.45); }
 .dl-card-head { display: flex; align-items: center; gap: 10px; }
 .dl-device { flex: none; width: 22px; height: 22px; color: var(--vp-c-text-2); }
-.dl-card-current .dl-device { color: var(--vp-c-brand-1); }
+.dl-card-current .dl-device { color: var(--dl-accent); }
 .dl-card-title {
   margin: 0;
   padding: 0;
@@ -456,7 +508,7 @@ onMounted(async () => {
   text-decoration-color: var(--vp-c-divider);
   text-underline-offset: 3px;
 }
-.dl-card-links a:hover { color: var(--vp-c-brand-1); }
+.dl-card-links a:hover { color: var(--dl-accent); }
 .dl-soon-line {
   margin: 16px 0 0;
   color: var(--vp-c-text-2);
@@ -468,8 +520,8 @@ onMounted(async () => {
 /* ---------- Help + footer ---------- */
 .dl-help {
   margin-top: 40px;
-  border-top: 1px solid var(--vp-c-divider);
-  border-bottom: 1px solid var(--vp-c-divider);
+  border-top: 1px solid var(--dl-border);
+  border-bottom: 1px solid var(--dl-border);
 }
 .dl-help summary {
   padding: 16px 0;
@@ -498,7 +550,7 @@ onMounted(async () => {
   font-size: 0.8125rem;
 }
 .dl-foot a { color: var(--vp-c-text-2); text-decoration: none; }
-.dl-foot a:hover { color: var(--vp-c-brand-1); }
+.dl-foot a:hover { color: var(--dl-accent); }
 .dl-foot-release { font-variant-numeric: tabular-nums; }
 
 @media (max-width: 860px) {
