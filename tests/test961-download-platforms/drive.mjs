@@ -47,7 +47,9 @@ try {
     await page.goto(origin + (language === 'zh' ? '/download' : '/en/download'));
     await page.locator('.download-recommendation a').waitFor();
     assert.ok((await page.locator('.download-recommendation a').getAttribute('href')).includes(platform === 'android' ? '/android/' : '0.2.245/'));
-    assert.ok((await page.locator('.download-recommendation').innerText()).includes(platform === 'macos' ? 'Apple Silicon' : platform === 'windows' ? 'x64' : '0.2.245'));
+    assert.ok((await page.locator('.download-recommendation').innerText()).includes(platform === 'macos' ? (language === 'zh' ? 'Apple 芯片' : 'Apple Silicon') : platform === 'windows' ? 'x64' : '0.2.245'));
+    // 中文页默认国内镜像，英文页默认 GitHub（安卓只有镜像）。
+    assert.ok((await page.locator('.download-recommendation a').getAttribute('href')).startsWith(language === 'zh' || platform === 'android' ? 'https://modelscope.cn/' : 'https://github.com/'));
     assert.equal(await page.locator('#linux a').count(), 0);
     assert.equal(await page.locator('#android a[href*="github.com"]').count(), 0);
     assert.equal(await page.locator('.download-cli a').count(), 1);
