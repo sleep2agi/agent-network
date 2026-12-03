@@ -197,7 +197,7 @@ export function getPushStatus(): PushStatusSnapshot {
   const nowMs = cfg.now();
   const circuitOpen = circuitOpenUntilMs > nowMs;
   const dataBoundaryNotice =
-    "仅经官方中转发送发送方展示名、未读数与会话 ID，消息正文绝不出 Hub；管理员可设置 ANET_PUSH_ENABLED=0 一键关闭推送。";
+    "仅经官方中转发送展示名、未读数与会话 ID，消息正文绝不出 Hub；管理员可设置 ANET_PUSH_ENABLED=0 一键关闭推送。";
 
   if (!cfg.enabled) {
     return {

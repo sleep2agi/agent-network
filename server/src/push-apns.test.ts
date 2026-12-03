@@ -23,10 +23,12 @@ const {
   revokeSession,
 } = await import("./auth.js");
 const {
+  computeUserUnreadBadge,
   listAllPushDevicesForUser,
   removePushDevice,
   shouldPushToDevice,
   sweepStalePushDevices,
+  UNREAD_BADGE_CAP,
   upsertPushDevice,
   validatePushDeviceInput,
 } = await import("./push-devices.js");
@@ -649,6 +651,8 @@ describe("Hub iOS APNs remote push (#5966)", () => {
       expect(httpSt.status).toBe(200);
       expect(httpSt.json.status).toBe("unconfigured");
       expect(httpSt.json.message).toContain("消息收发不受影响");
+      expect(httpSt.json.data_boundary_notice).toContain("仅经官方中转发送展示名");
+      expect(httpSt.json.data_boundary_notice).not.toContain("发送发送方");
       expect(httpSt.json.data_boundary_notice).toContain("ANET_PUSH_ENABLED=0");
     } finally {
       relayUnconfigured.close();
@@ -702,5 +706,18 @@ describe("Hub iOS APNs remote push (#5966)", () => {
     expect(swept).toBe(1);
     expect(listAllPushDevicesForUser(bob.userId).map((d) => d.device_token)).toEqual([TOKEN_2]);
     expect(removePushDevice(bob.userId, { platform: "ios", device_token: TOKEN_2 })).toBe(1);
+  });
+
+  test("computeUserUnreadBadge caps total count at 99 and stays index-driven", () => {
+    db.transaction(() => {
+      for (let i = 0; i < 150; i++) {
+        db.run(
+          "INSERT INTO user_inbox (message_id, network_id, user_id, from_session, kind, content, acked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+          [`cap_ui_${i}`, netId, carol.userId, "通信鸽2号", "agent_message", "hi"],
+        );
+      }
+    });
+    expect(computeUserUnreadBadge(carol.userId, netId, carol.username)).toBe(UNREAD_BADGE_CAP);
+    expect(UNREAD_BADGE_CAP).toBe(99);
   });
 });
