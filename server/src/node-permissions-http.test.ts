@@ -867,6 +867,32 @@ describe("#2969 REST 写白名单", () => {
     db.run("UPDATE nodes SET rest_allowlist = NULL WHERE node_id = ?1", [node.nN.id]);
   });
 
+  test("广播：普通节点默认被拒（MCP 不列、调用也拒、REST 也拒，开关 off 照拒）；人发的照常，且收件行不要求回复", async () => {
+    process.env.COMMHUB_NODE_PERMISSIONS = "off";
+    try {
+      const m = await mcp(node.nN.token, "broadcast", { message: `node bc ${stamp}` });
+      expect(m.reason).toBe("broadcast_not_granted");
+      expect(m.hint).toContain("send_peer_reply");
+      const r = await call(node.nN.token, "POST", "/api/broadcast", { message: `node bc ${stamp}`, network_id: net });
+      expect(r.status).toBe(403);
+      expect(r.body.reason).toBe("broadcast_not_granted");
+    } finally { delete process.env.COMMHUB_NODE_PERMISSIONS; }
+    expect(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM inbox WHERE content = ?1", `node bc ${stamp}`)!.n).toBe(0);
+    // 主人放开（接口白名单里写 broadcast）⇒ 这一台能发
+    db.run("UPDATE nodes SET tool_allowlist = ?1 WHERE node_id = ?2", [JSON.stringify(["broadcast"]), node.nN.id]);
+    try {
+      const ok = await mcp(node.nN.token, "broadcast", { message: `granted bc ${stamp}` });
+      expect(ok.ok).toBe(true);
+      expect(ok.recipients).toBeGreaterThan(0);
+    } finally { db.run("UPDATE nodes SET tool_allowlist = NULL WHERE node_id = ?1", [node.nN.id]); }
+    // 人发的广播照常，收件行 requires_response='none'
+    const u = await call(user.boss.token, "POST", `/api/broadcast?network_id=${net}`, { message: `human bc ${stamp}`, network_id: net });
+    expect(u.body.ok).toBe(true);
+    const rows = db.all<{ requires_response: string | null }>("SELECT requires_response FROM inbox WHERE content = ?1", `human bc ${stamp}`);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(new Set(rows.map(x => x.requires_response))).toEqual(new Set(["none"]));
+  });
+
   test("HTTP：用户令牌不受 REST 白名单影响（只对节点令牌生效）", async () => {
     db.run("UPDATE nodes SET rest_allowlist = ?1 WHERE node_id = ?2", [JSON.stringify(["POST /api/task"]), node.nN.id]);
     const r = await call(user.boss.token, "POST", `/api/requirements`, { name: `rest-allow-user-${stamp}`, network_id: net });

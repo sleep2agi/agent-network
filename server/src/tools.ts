@@ -3918,7 +3918,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "broadcast",
-    "Send a message to multiple sessions.",
+    "Notify every node; no reply expected. Nodes need owner opt-in.",
     {
       message: z.string().min(1).max(10000),
       filter_server: z.string().max(200).optional(),

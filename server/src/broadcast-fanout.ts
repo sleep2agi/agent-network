@@ -80,9 +80,11 @@ export async function enqueueBroadcast(
         const netId = effectiveNetId ?? t.network_id ?? null;
         if (!deps.isActive(t.alias, netId)) continue;
         const id = crypto.randomUUID();
+        // requires_response='none'：广播是通知，不是派活。列默认值是 'reply'，
+        // 不显式写就等于让几百个收件人都被要求回一句（2026-12-04 的惊群）。
         db.run(
-          `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, network_id)
-           VALUES (?1, ?2, ?3, 'broadcast', 'normal', ?4, ?5, ?6)`,
+          `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, network_id, requires_response)
+           VALUES (?1, ?2, ?3, 'broadcast', 'normal', ?4, ?5, ?6, 'none')`,
           [id, t.alias, t.node_id ?? null, message, fromSession, netId],
         );
         ids.push(id);

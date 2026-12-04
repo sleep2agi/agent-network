@@ -38,11 +38,14 @@ export type NodePermissionReason =
   /** #2969 续 —— 主人在这个节点的 REST 白名单里没有列这条写路由。 */
   | "rest_not_allowed"
   /** 收件白名单 —— **目标**节点的主人设了收件白名单，发件人不在名单上。判的是收件方，不是调用方。 */
-  | "sender_not_allowed";
+  | "sender_not_allowed"
+  /** 节点默认不能全网广播：一条广播会唤醒网络里每个节点（2026-12-04 一个节点用 broadcast
+   *  回单个对端，30 分钟内 3 次×499 个收件箱、全部要求回复）。主人显式放开才行。 */
+  | "broadcast_not_granted";
 
 /** 显式模式的原因:不看开关,永远拒。 */
 // 白名单和 readonly/restricted 同类：**主人主动设的，设了就立刻生效**，不看开关。
-const MODE_REASONS: ReadonlySet<NodePermissionReason> = new Set(["mode_readonly", "mode_restricted_not_assigned", "peer_not_allowed", "tool_not_allowed", "rest_not_allowed", "sender_not_allowed"]);
+const MODE_REASONS: ReadonlySet<NodePermissionReason> = new Set(["mode_readonly", "mode_restricted_not_assigned", "peer_not_allowed", "tool_not_allowed", "rest_not_allowed", "sender_not_allowed", "broadcast_not_granted"]);
 
 // #2969 —— 节点级对端白名单：JSON 数组（alias 或 node_id）；NULL = 不限制。
 // 只增不改：旧代码不读这一列；设为 NULL 时行为与现在完全一致。
@@ -311,6 +314,7 @@ const HINTS: Record<NodePermissionReason, string> = {
   unbound_token: "this token does not resolve to a node (usually the node was renamed and the token was not); rename or bind the token, or issue a node-bound token",
   rest_not_allowed: "this node is limited to an explicit REST write allowlist; this route is not on it — ask the node's owner to add it, or clear the allowlist",
   sender_not_allowed: "the target node only accepts tasks and messages from an explicit inbox allowlist and you are not on it — ask the target node's owner to add you (alias, node_id, or user:<username>), or clear its inbox allowlist",
+  broadcast_not_granted: "nodes can't broadcast to the whole network by default, because one broadcast wakes every node. To answer one node use send_peer_reply; to reach a few nodes use send_task for each. If this node really needs to broadcast, its owner can add \"broadcast\" to the node's tool allowlist",
 };
 
 export function nodePermissionDeniedBody(reason: NodePermissionReason, route: string): { ok: false; error: "node_permission_denied"; reason: NodePermissionReason; route: string; hint: string } {
@@ -404,7 +408,18 @@ export function broadcastVerdict(id: NodeIdentity): Verdict {
   if (id.mode === "readonly") return { reason: "mode_readonly" };
   if (id.mode === "restricted") return { reason: "mode_restricted_not_assigned" };
   if (!id.ownerUserId) return { reason: "owner_unknown" };
+  // 节点默认不能广播（与开关无关，见 MODE_REASONS）。
+  // 放开的两条路，都由人做：
+  //   ① 主人把 "broadcast" 写进这个节点的接口白名单（只放这一台）；
+  //   ② Hub 运维设 ANET_NODE_BROADCAST=allow（整台 Hub 恢复旧行为）。
+  // 人（用户令牌）发广播不经过这里，照旧可用。
+  if (!nodeBroadcastAllowed(id)) return { reason: "broadcast_not_granted" };
   return null;
+}
+
+export function nodeBroadcastAllowed(id: Pick<NodeIdentity, "toolAllowlist">, env: Record<string, string | undefined> = process.env): boolean {
+  if ((env.ANET_NODE_BROADCAST ?? "").trim().toLowerCase() === "allow") return true;
+  return Array.isArray(id.toolAllowlist) && id.toolAllowlist.includes("broadcast");
 }
 
 // ── 收件白名单(接收侧) ──

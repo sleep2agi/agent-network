@@ -64,7 +64,27 @@ describe("#2969 对端白名单", () => {
 
   test("设了白名单 ⇒ 不能广播（广播的收件人是任意对端）", () => {
     expect(mod.broadcastVerdict(id(["alice"]))).toEqual({ reason: "peer_not_allowed" });
-    expect(mod.broadcastVerdict(id(null))).toBeNull();
+    // 2026-12-04 —— 没设白名单的节点默认也不能广播（broadcast_not_granted），见下一组。
+    expect(mod.broadcastVerdict(id(null))).toEqual({ reason: "broadcast_not_granted" });
+  });
+
+  test("节点广播默认拒；主人在接口白名单里写 broadcast 或 Hub 设 ANET_NODE_BROADCAST=allow 才放行", () => {
+    expect(mod.broadcastVerdict(id(null, "normal", null))).toEqual({ reason: "broadcast_not_granted" });
+    expect(mod.broadcastVerdict(id(null, "normal", ["send_task"]))).toEqual({ reason: "broadcast_not_granted" });
+    expect(mod.broadcastVerdict(id(null, "normal", ["send_task", "broadcast"]))).toBeNull();
+    expect(mod.nodeBroadcastAllowed({ toolAllowlist: null }, { ANET_NODE_BROADCAST: "allow" })).toBe(true);
+    expect(mod.nodeBroadcastAllowed({ toolAllowlist: null }, { ANET_NODE_BROADCAST: "ALLOW " })).toBe(true);
+    expect(mod.nodeBroadcastAllowed({ toolAllowlist: null }, { ANET_NODE_BROADCAST: "1" })).toBe(false);
+    expect(mod.nodeBroadcastAllowed({ toolAllowlist: null }, {})).toBe(false);
+    // 显式原因：开关为 off 也照拒
+    const saved = process.env.COMMHUB_NODE_PERMISSIONS;
+    process.env.COMMHUB_NODE_PERMISSIONS = "off";
+    try {
+      expect(mod.nodeDecide(id(null), "mcp:broadcast", { reason: "broadcast_not_granted" })).toBe(true);
+    } finally {
+      if (saved === undefined) delete process.env.COMMHUB_NODE_PERMISSIONS;
+      else process.env.COMMHUB_NODE_PERMISSIONS = saved;
+    }
   });
 
   test("正常模式下的人类专属写操作，开关为 off 时仍放行（对照，防止把一切都变显式）", () => {
