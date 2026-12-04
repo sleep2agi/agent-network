@@ -10,7 +10,7 @@
 // server.ts or tools.ts.
 
 import { db } from "./db.js";
-import { getUserNetworkRole } from "./auth.js";
+import { getEffectiveNetworkRole } from "./auth.js";
 import { isAgentRestricted, restrictedNetworkIds, usernameIsAgentAlias, visibleAgents } from "./agent-access.js";
 
 export type RestNetworkScope = {
@@ -23,7 +23,7 @@ export type RestNetworkScope = {
   agentRestriction?: { userId: string; username: string; networkIds: string[] };
 };
 
-type ScopeAuthCtx = { userId: string; networkId: string | null; username?: string | null };
+type ScopeAuthCtx = { userId: string; networkId: string | null; username?: string | null; isNodeChild?: boolean };
 
 function usernameOf(userId: string, known?: string | null): string {
   if (known) return known;
@@ -62,7 +62,7 @@ export function resolveRestNetworkScope(requested: string | null, authCtx: Scope
   if (isAdmin) return { networkId: requested || null, networkIds: null };
 
   if (requested) {
-    const role = getUserNetworkRole(authCtx.userId, requested);
+    const role = getEffectiveNetworkRole(authCtx, requested);
     if (!role) return { networkId: null, networkIds: [], denied: "access denied to requested network" };
     return withAgentRestriction({ networkId: requested, networkIds: null }, authCtx);
   }
@@ -291,10 +291,10 @@ export function canRestWriteNodeSecurity(
 }
 
 /** 旧的「成员且不是 viewer」判据,不看 Agent 授权。只给人类侧写入用。 */
-export function canRestWriteNetworkAsHuman(authCtx: { userId: string; networkId: string | null } | null, networkId: string | null, isAdmin: boolean): boolean {
+export function canRestWriteNetworkAsHuman(authCtx: { userId: string; networkId: string | null; isNodeChild?: boolean } | null, networkId: string | null, isAdmin: boolean): boolean {
   if (!authCtx) return true; // legacy global token or open dev mode
   if (isAdmin) return true;
   if (!networkId) return false;
-  const role = getUserNetworkRole(authCtx.userId, networkId);
+  const role = getEffectiveNetworkRole(authCtx, networkId);
   return !!role && role !== "viewer";
 }
