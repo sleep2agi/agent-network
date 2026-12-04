@@ -2869,3 +2869,42 @@ db.exec(`
     updated_by      TEXT NOT NULL DEFAULT ''
   );
 `);
+
+// #5966: iOS APNs remote push device registrations & Hub relay Ed25519 identity.
+// Common SQLite/PostgreSQL DDL (additive only, ISO UTC text timestamps, no rowid dependency).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS user_push_devices (
+    device_key       TEXT PRIMARY KEY,
+    user_id          TEXT NOT NULL,
+    session_token_id TEXT,
+    network_id       TEXT,
+    platform         TEXT NOT NULL,
+    device_token     TEXT NOT NULL,
+    bundle_id        TEXT NOT NULL,
+    apns_env         TEXT NOT NULL DEFAULT 'production',
+    device_id        TEXT NOT NULL DEFAULT '',
+    show_preview     INTEGER NOT NULL DEFAULT 0,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    locale           TEXT NOT NULL DEFAULT 'zh-CN',
+    prefs_json       TEXT NOT NULL DEFAULT '{}',
+    last_seen_at     TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_user_push_devices_token
+    ON user_push_devices(platform, device_token);
+  CREATE INDEX IF NOT EXISTS idx_user_push_devices_user
+    ON user_push_devices(user_id, enabled);
+  CREATE INDEX IF NOT EXISTS idx_user_push_devices_session
+    ON user_push_devices(session_token_id);
+
+  CREATE TABLE IF NOT EXISTS push_relay_identity (
+    id              INTEGER PRIMARY KEY,
+    hub_id          TEXT NOT NULL,
+    public_key_pem  TEXT NOT NULL,
+    private_key_pem TEXT NOT NULL,
+    registered_url  TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+  );
+`);

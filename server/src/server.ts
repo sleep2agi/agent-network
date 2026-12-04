@@ -40,6 +40,8 @@ import { ensureNetworkRulesOnce, readNetworkRules, writeNetworkRules } from "./n
 import { deriveTeamRulesView } from "./team-rules-status.js";
 import { recentNodeIdentityConflicts } from "./node-identity-conflict.js";
 import { createSSEStream, createNetworkObserverStream, createUserEventStream, pushEvent, pushNetworkObserverEvent, getSSEStats, PRINTABLE_OBSERVER_KEY_PREFIX, closeUserStreamsInNetwork, getUserPresence, onUserPresenceChange, pushUserEventToNetwork } from "./push.js";
+import { removePushDevice, sweepStalePushDevices, upsertPushDevice, validatePushDeviceInput } from "./push-devices.js";
+import { getPushStatus, recordDesktopActivity } from "./push-dispatcher.js";
 import { enterMcpInflight, leaveMcpInflight, getMcpInflightStats } from "./mcp-inflight.js";
 import { eventLoopStats, startEventLoopLagMonitor } from "./event-loop-lag.js";
 import { aliasBaselineRefreshState, refreshAliasBaseline } from "./alias-baseline.js";
@@ -3146,6 +3148,81 @@ return Bun.serve({
       return withCors(req, Response.json({ ...result, ...(result.ok ? { was_current: self } : {}) }, { status: result.ok ? 200 : 404 }));
     }
 
+    // ── #5966: iOS APNs push device registration, unbinding & status ──
+    // User tokens only (ntok_ rejected with 403, matching /api/auth/sessions).
+    if (url.pathname === "/api/push/devices" && req.method === "PUT") {
+      const token = requestToken(req, { allowQueryToken: false });
+      if (!token) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      const resolved = resolveToken(token);
+      if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401 }));
+      if (isNodeCredential(resolved)) return userTokenRequired(req);
+      let rawBody: unknown;
+      try {
+        rawBody = await req.json();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 }));
+      }
+      const parsed = validatePushDeviceInput(rawBody);
+      if (!parsed.ok) return withCors(req, Response.json({ ok: false, error: parsed.error }, { status: 400 }));
+      if (parsed.value.network_id && !getUserNetworkRole(resolved.user.user_id, parsed.value.network_id)) {
+        return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
+      }
+      const saved = upsertPushDevice(resolved.user.user_id, resolved.tokenId ?? null, parsed.value);
+      const pushStatus = getPushStatus();
+      return withCors(req, Response.json({
+        ok: true,
+        device_key: saved.device_key,
+        push_enabled: pushStatus.enabled,
+        show_preview: saved.show_preview,
+        status: pushStatus.status,
+        message: pushStatus.message,
+      }));
+    }
+
+    if (url.pathname === "/api/push/devices" && req.method === "DELETE") {
+      const token = requestToken(req, { allowQueryToken: false });
+      if (!token) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      const resolved = resolveToken(token);
+      if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401 }));
+      if (isNodeCredential(resolved)) return userTokenRequired(req);
+      let body: Record<string, unknown> = {};
+      try {
+        const text = await req.text();
+        if (text.trim()) {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 }));
+      }
+      const platform = typeof body.platform === "string" ? body.platform : url.searchParams.get("platform") ?? "ios";
+      const deviceToken = typeof body.device_token === "string" ? body.device_token : url.searchParams.get("device_token") ?? undefined;
+      const deviceId = typeof body.device_id === "string" ? body.device_id : url.searchParams.get("device_id") ?? undefined;
+      if (!deviceToken && !deviceId) {
+        return withCors(req, Response.json({ ok: false, error: "device_token or device_id required" }, { status: 400 }));
+      }
+      const removed = removePushDevice(resolved.user.user_id, { platform, device_token: deviceToken, device_id: deviceId });
+      return withCors(req, Response.json({ ok: true, removed }));
+    }
+
+    if ((url.pathname === "/api/push/capabilities" || url.pathname === "/api/push/status") && req.method === "GET") {
+      const token = requestToken(req, { allowQueryToken: false });
+      if (!token) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      const resolved = resolveToken(token);
+      if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401 }));
+      if (isNodeCredential(resolved)) return userTokenRequired(req);
+      const status = getPushStatus();
+      return withCors(req, Response.json({
+        ok: true,
+        ios_apns: status.ios_apns,
+        enabled: status.enabled,
+        status: status.status,
+        message: status.message,
+        data_boundary_notice: status.data_boundary_notice,
+        ...(url.pathname === "/api/push/status" ? { queue_depth: status.queue_depth, circuit_open: status.circuit_open, stats: status.stats } : {}),
+      }));
+    }
+
     // ── V3: Network management ──
     if (url.pathname === "/api/networks" && req.method === "GET") {
       const token = req.headers.get("Authorization")?.replace("Bearer ", "") || url.searchParams.get("token");
@@ -4314,6 +4391,10 @@ return Bun.serve({
     // Resolve network scope for REST queries — enforce isolation
     // Token-bound networkId takes precedence (ntok_ → forced), then query param
     const restAuth = resolveRequestAuth(req);
+    if (restAuth && !restAuth.networkId) {
+      const clientHdr = (req.headers.get("x-anet-client") ?? "").trim().toLowerCase();
+      if (clientHdr === "desktop" || clientHdr === "web") recordDesktopActivity(restAuth.userId);
+    }
     // Hub 管理员身份只随用户令牌;节点令牌即使由管理员签发也不是管理员(见 isNodeCredential)。
     const isAdmin = !!(restAuth?.username && !restAuth.networkId && db.get<any>("SELECT role FROM users WHERE username = ?1", restAuth.username)?.role === "admin");
     const restScope = resolveRestNetworkScope(url.searchParams.get("network_id"), restAuth, isAdmin);
@@ -9782,6 +9863,11 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   }).catch((e: any) => {
     console.warn(`[rfc-028 vault] boot banner skipped (${e?.message || e})`);
   });
+
+  // #5966: prune stale iOS push device tokens (> 90d) every 6 hours (non-blocking)
+  setInterval(() => {
+    try { sweepStalePushDevices(90); } catch {}
+  }, 6 * 3600 * 1000).unref?.();
 
   startedHub = { server, startedAt: new Date().toISOString() };
   return server;
