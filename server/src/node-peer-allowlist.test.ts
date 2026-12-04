@@ -72,10 +72,16 @@ describe("#2969 对端白名单", () => {
     expect(mod.broadcastVerdict(id(null, "normal", null))).toEqual({ reason: "broadcast_not_granted" });
     expect(mod.broadcastVerdict(id(null, "normal", ["send_task"]))).toEqual({ reason: "broadcast_not_granted" });
     expect(mod.broadcastVerdict(id(null, "normal", ["send_task", "broadcast"]))).toBeNull();
-    expect(mod.nodeBroadcastAllowed({ toolAllowlist: null }, { ANET_NODE_BROADCAST: "allow" })).toBe(true);
-    expect(mod.nodeBroadcastAllowed({ toolAllowlist: null }, { ANET_NODE_BROADCAST: "ALLOW " })).toBe(true);
-    expect(mod.nodeBroadcastAllowed({ toolAllowlist: null }, { ANET_NODE_BROADCAST: "1" })).toBe(false);
-    expect(mod.nodeBroadcastAllowed({ toolAllowlist: null }, {})).toBe(false);
+    const bare = { toolAllowlist: null, nodeId: "n_self", aliases: ["self-alias"] };
+    expect(mod.nodeBroadcastAllowed(bare, { ANET_NODE_BROADCAST: "allow" })).toBe(true);
+    expect(mod.nodeBroadcastAllowed(bare, { ANET_NODE_BROADCAST: "ALLOW " })).toBe(true);
+    expect(mod.nodeBroadcastAllowed(bare, { ANET_NODE_BROADCAST: "1" })).toBe(false);
+    expect(mod.nodeBroadcastAllowed(bare, {})).toBe(false);
+    // 名单：按 node_id 或 alias 命中，别的节点不受影响
+    expect(mod.nodeBroadcastAllowed(bare, { ANET_NODE_BROADCAST: "n_other, n_self" })).toBe(true);
+    expect(mod.nodeBroadcastAllowed(bare, { ANET_NODE_BROADCAST: "门户鸽,self-alias" })).toBe(true);
+    expect(mod.nodeBroadcastAllowed(bare, { ANET_NODE_BROADCAST: "n_other,门户鸽" })).toBe(false);
+    expect(mod.nodeBroadcastAllowed({ ...bare, nodeId: null, aliases: [] }, { ANET_NODE_BROADCAST: "n_self" })).toBe(false);
     // 显式原因：开关为 off 也照拒
     const saved = process.env.COMMHUB_NODE_PERMISSIONS;
     process.env.COMMHUB_NODE_PERMISSIONS = "off";

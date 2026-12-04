@@ -314,7 +314,7 @@ const HINTS: Record<NodePermissionReason, string> = {
   unbound_token: "this token does not resolve to a node (usually the node was renamed and the token was not); rename or bind the token, or issue a node-bound token",
   rest_not_allowed: "this node is limited to an explicit REST write allowlist; this route is not on it — ask the node's owner to add it, or clear the allowlist",
   sender_not_allowed: "the target node only accepts tasks and messages from an explicit inbox allowlist and you are not on it — ask the target node's owner to add you (alias, node_id, or user:<username>), or clear its inbox allowlist",
-  broadcast_not_granted: "nodes can't broadcast to the whole network by default, because one broadcast wakes every node. To answer one node use send_peer_reply; to reach a few nodes use send_task for each. If this node really needs to broadcast, its owner can add \"broadcast\" to the node's tool allowlist",
+  broadcast_not_granted: "nodes can't broadcast to the whole network by default, because one broadcast wakes every node. To answer one node use send_peer_reply; to reach a few nodes use send_task for each. If this node really needs to broadcast (e.g. release notices), ask the Hub operator to add it to ANET_NODE_BROADCAST, or, if the node already has a tool allowlist, add \"broadcast\" to it",
 };
 
 export function nodePermissionDeniedBody(reason: NodePermissionReason, route: string): { ok: false; error: "node_permission_denied"; reason: NodePermissionReason; route: string; hint: string } {
@@ -410,15 +410,20 @@ export function broadcastVerdict(id: NodeIdentity): Verdict {
   if (!id.ownerUserId) return { reason: "owner_unknown" };
   // 节点默认不能广播（与开关无关，见 MODE_REASONS）。
   // 放开的两条路，都由人做：
-  //   ① 主人把 "broadcast" 写进这个节点的接口白名单（只放这一台）；
-  //   ② Hub 运维设 ANET_NODE_BROADCAST=allow（整台 Hub 恢复旧行为）。
+  //   ① Hub 运维把这个节点写进 ANET_NODE_BROADCAST（node_id 或 alias，逗号分隔；allow = 全部）；
+  //   ② 节点本来就有接口白名单的，主人把 "broadcast" 加进去。
   // 人（用户令牌）发广播不经过这里，照旧可用。
   if (!nodeBroadcastAllowed(id)) return { reason: "broadcast_not_granted" };
   return null;
 }
 
-export function nodeBroadcastAllowed(id: Pick<NodeIdentity, "toolAllowlist">, env: Record<string, string | undefined> = process.env): boolean {
-  if ((env.ANET_NODE_BROADCAST ?? "").trim().toLowerCase() === "allow") return true;
+export function nodeBroadcastAllowed(id: Pick<NodeIdentity, "toolAllowlist" | "nodeId" | "aliases">, env: Record<string, string | undefined> = process.env): boolean {
+  // ANET_NODE_BROADCAST：`allow` = 全部节点（旧行为）；否则是逗号分隔的 node_id / alias 名单。
+  // 名单是给「发布锁 / 发布预告」这类正当通知用的（生产上 TMA门户欧、数字化门户欧、通信欧 都这么用）。
+  const entries = (env.ANET_NODE_BROADCAST ?? "").split(",").map(x => x.trim()).filter(Boolean);
+  if (entries.some(x => x.toLowerCase() === "allow")) return true;
+  if (entries.length && ((id.nodeId && entries.includes(id.nodeId)) || id.aliases.some(a => entries.includes(a)))) return true;
+  // 已有接口白名单的节点：主人把 broadcast 加进去即可（没有白名单的别这么做 —— 写 ["broadcast"] 会把其它工具全挡掉）。
   return Array.isArray(id.toolAllowlist) && id.toolAllowlist.includes("broadcast");
 }
 
