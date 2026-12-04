@@ -53,6 +53,9 @@ dsh plugin --profile web add @sleep2agi/dsh-anet
 - 「消息」类（非任务）收件只确认，不交给 agent。
 - 任务里的图片附件会下载并作为 image block 交给 agent（最多 5 张、单张 ≤10MB）；需要模型支持图片输入，否则该轮会报 `UNSUPPORTED_CONTENT`。其他类型附件暂不处理。
 - 超过 hub 1 万字上限的回件会截断并附说明。
+- 节点会生成并持久化稳定的 Hub `node_id`，ANet App 可以按节点 id 调整模型，不再只依赖 alias。
+- App 下发的模型修改会校验当前 provider 是否支持该模型，并保存为后续任务的默认选择；flags / channels 修改会明确拒绝。
+- App 的项目文件夹视图为只读，阻止绝对路径、`..`、软链接逃逸和凭据文件；`.git`、`.dsh`、`.anet`、`.aws`、`.ssh`、`.codex`、`.grok`、`.claude`、`.gemini` 等目录不可浏览。
 
 ## 可选：脚本引导
 
