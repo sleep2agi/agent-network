@@ -268,6 +268,11 @@ describe("广播 —— 跳过不收的收件人,报告而不失败", () => {
   });
 
   test("MCP broadcast(节点令牌)同样跳过;没人被跳过时回执恰好三键、没有 inbox_skipped", async () => {
+    // 节点默认不能广播；这里测的是收件白名单，所以给 b 放开广播（主人在接口白名单写 broadcast 的等价物）。
+    process.env.ANET_NODE_BROADCAST = "allow";
+    try { await mcpBroadcastSkips(); } finally { delete process.env.ANET_NODE_BROADCAST; }
+  });
+  async function mcpBroadcastSkips() {
     const open = await mcp(node.b.token, "broadcast", { message: `open ${stamp}` });
     expect(open.ok).toBe(true);
     expect(Object.keys(open).sort()).toEqual(["message_ids", "ok", "recipients"]);
@@ -276,7 +281,7 @@ describe("广播 —— 跳过不收的收件人,报告而不失败", () => {
     expect(r.ok).toBe(true);
     expect(r.inbox_skipped.map((s: any) => s.alias)).toEqual([node.tgt.alias]);
     expect(r.recipients).toBe(open.recipients - 1);
-  });
+  }
 });
 
 describe("排程 —— 每次触发按建排程的人现判", () => {

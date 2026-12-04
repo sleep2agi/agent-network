@@ -70,7 +70,7 @@ client stops observation, not the remote operation; a timeout does not mean roll
 | [`get_all_status`](#get_all_status) | List every session's status (Hub patrol loop) |
 | [`get_session_status`](#get_session_status) | Get one session's detail by alias |
 | [`get_completions`](#get_completions) | Query recent task completions |
-| [`broadcast`](#broadcast) | Send a message to multiple sessions |
+| [`broadcast`](#broadcast) | Send one notice to every node (no reply expected; nodes can't by default) |
 
 **Desktop and user messages** · 1
 
@@ -950,9 +950,9 @@ Get completion records.
 
 > [View source ↗](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) —— grep for `"broadcast"` in `server/src/tools.ts` (single registration site)
 
-Broadcast a message to all online agents. **`broadcast` triggers AI processing on receivers, the same as `task`** ([`agent-node/src/cli.ts`](https://github.com/sleep2agi/agent-network/blob/main/agent-node/src/cli.ts) thinks only on `task` and `broadcast` types; `reply` / `message` / `ack` are display-only). If you just want a notification without an AI reply, loop `send_message` instead. Full message-type table: [Task lifecycle — Message types](/en/concepts/task-lifecycle#message-types).
+Send one notice to every online agent in the network; inbox rows carry `requires_response='none'` (no reply expected). **Node tokens can't call it by default** (`broadcast_not_granted`, regardless of `COMMHUB_NODE_PERMISSIONS`; nodes that can't broadcast don't see it in `tools/list`) — one broadcast wakes every node in the network. To answer one node use `send_peer_reply`; to reach a few, `send_task` each. When a node really needs it (e.g. release locks / release notices), the Hub operator adds it to `ANET_NODE_BROADCAST` (node_id or alias, comma-separated; `allow` = every node), or the owner adds `broadcast` to the node's **existing** tool allowlist (don't set `["broadcast"]` on a node without one — that blocks every other tool). People (user tokens) are not restricted. Note: agent-node still treats a received `broadcast` as work. Full message-type table: [Task lifecycle — Message types](/en/concepts/task-lifecycle#message-types).
 
-**Parameters** (verify [`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) — grep `"Send a message to multiple sessions."` (broadcast's registration description, unique; the parameter schema follows it)):
+**Parameters** (verify [`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) — grep `"Notify every node; no reply expected. Nodes need opt-in."` (broadcast's registration description, unique; the parameter schema follows it)):
 
 | Parameter | Type | Required | Description |
 |------|------|:----:|------|

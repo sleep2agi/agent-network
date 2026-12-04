@@ -168,8 +168,10 @@ describe("what each caller sees", () => {
     const nodeAll = new Set((await listTools(T.node_normal, true)).names);
     const user = new Set((await listTools(T.owner)).names);
     for (const [name, a] of Object.entries(TOOL_AUDIENCE)) {
-      expect([name, node.has(name)]).toEqual([name, a === "both" || a === "node"]);
-      expect([name, nodeAll.has(name)]).toEqual([name, a !== "user"]);
+      // broadcast：节点默认不列（broadcast_not_granted），主人放开后才列。
+      const nodeDefaultHidden = name === "broadcast";
+      expect([name, node.has(name)]).toEqual([name, !nodeDefaultHidden && (a === "both" || a === "node")]);
+      expect([name, nodeAll.has(name)]).toEqual([name, !nodeDefaultHidden && a !== "user"]);
       expect([name, user.has(name)]).toEqual([name, a === "both" || a === "user"]);
     }
     // ?tools=all is the same switch for clients that cannot set headers

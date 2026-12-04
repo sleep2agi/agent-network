@@ -94,6 +94,8 @@ function nodeHidden(name: string, verdictFor: (cls: string) => Verdict): boolean
   const v = verdictFor(cls);
   if (!v) return false;
   if (v.reason === "mode_readonly" || v.reason === "mode_restricted_not_assigned") return true;
+  // 节点默认不能广播：直接不列，模型看不到就不会拿它去「回复」单个对端（2026-12-04 惊群）。
+  if (v.reason === "broadcast_not_granted") return true;
   return nodePermissionsFlag() === "enforce";
 }
 
