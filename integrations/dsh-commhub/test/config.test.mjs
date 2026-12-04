@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, delimiter } from "node:path";
 import { resolveConfig } from "../src/config.mjs";
 
 const env = { ANET_HUB: "http://127.0.0.1:9300", ANET_ALIAS: "dsh-a", ANET_NODE_TOKEN: "ntok_abc" };
@@ -36,4 +36,11 @@ test("tokenFile must be private (0600)", () => {
 
 test("unknown config keys are refused", () => {
   assert.throws(() => resolveConfig({ hubb: "x" }, env), /unknown config key/);
+});
+
+test("upload roots default to cwd and can be supplied by config or env", () => {
+  assert.deepEqual(resolveConfig({}, env).uploadRoots, [process.cwd()]);
+  assert.deepEqual(resolveConfig({ uploadRoots: ["/work/a", "/work/b"] }, env).uploadRoots, ["/work/a", "/work/b"]);
+  assert.deepEqual(resolveConfig({}, { ...env, ANET_UPLOAD_ROOTS: ["/work/a", "/work/b"].join(delimiter) }).uploadRoots, ["/work/a", "/work/b"]);
+  assert.throws(() => resolveConfig({ uploadRoots: [] }, env), /uploadRoots must be an array/);
 });
