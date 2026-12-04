@@ -64,7 +64,17 @@ import {
   validateOpenCodeV2ProviderModel,
   ValidationError,
 } from "./create-node-validate.js";
-import { grantLevelForTarget } from "./node-grants.js";
+import { deleteNodeGrants, grantLevelForTarget, hasAnyGrant } from "./node-grants.js";
+import {
+  adoptOrphanChildrenOfDeletedNode,
+  auditDelegatedLifecycle,
+  authorizeDelegatedCreateOrClone,
+  authorizeDelegatedDelete,
+  authorizeDelegatedStartStopRestart,
+  checkNodeCreateHourlyRateLimit,
+  resolveLifecycleCaller,
+  type LifecycleDenial,
+} from "./node-lifecycle-grants.js";
 import {
   putPendingEnvBlob,
   takePendingEnvBlob,
@@ -318,7 +328,20 @@ function guardNodePermissionTools(server: McpServer, tokenId: string, networkId:
         return target ? dispatchVerdict(id, target) : null;
       }
       case "broadcast": return broadcastVerdict(id);
-      case "node_write": return writeVerdict(id, name);
+      case "node_write": {
+        // #5975: restricted 节点若已获显式 node_lifecycle / node_delete 授权，交由工具内生命周期闸判定
+        // （只读模式 readonly 仍在此强拦，绝不放行；restricted 建出的子节点自动落为 restricted）。
+        if (id.mode === "restricted" && id.nodeId) {
+          if (name === "delete_node" && hasAnyGrant(networkId, id.nodeId, "node_delete")) return null;
+          if (
+            (name === "create_node" || name === "clone_node" || name === "start_node" || name === "stop_node" || name === "restart_node")
+            && hasAnyGrant(networkId, id.nodeId, "node_lifecycle")
+          ) {
+            return null;
+          }
+        }
+        return writeVerdict(id, name);
+      }
       case "human_only": return humanOnlyVerdict(id, name);
       default: return null; // always / read / requirements(按卡判)/ 没归类的(test 保证没有)
     }
@@ -451,6 +474,23 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     return denial ? { content: [{ type: "text" as const, text: JSON.stringify(denial) }] } : null;
   };
 
+  // #5975 红线 ①：节点建出的子节点令牌（role='node_child' 或带 delegated_from_node_id）绝不继承人类 owner/admin 角色，最高封顶为 member。
+  const callerIsNodeChild = (): boolean => memoRequest(server, "callerIsNodeChild", () => {
+    if (!callerTokenIsNetwork || !callerTokenId) return false;
+    const row = db.get<{ role: string | null; delegated_from_node_id: string | null }>(
+      "SELECT role, delegated_from_node_id FROM api_tokens WHERE token_id = ?1",
+      callerTokenId,
+    );
+    return row?.role === "node_child" || !!row?.delegated_from_node_id;
+  });
+  const callerNetworkRole = (netId: string | null | undefined): string | null => {
+    if (!enforceUserId || !netId) return null;
+    const raw = getUserNetworkRole(enforceUserId, netId);
+    if (!raw) return null;
+    if (callerIsNodeChild() && (raw === "owner" || raw === "admin")) return "member";
+    return raw;
+  };
+
   // Check write access — delegates to the shared canRestWriteNetwork so MCP
   // and REST cannot drift again (#517). isAdmin=false: MCP has no admin
   // bypass today; keep behavior identical to before the extraction.
@@ -523,7 +563,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   const canManageDepartments = (netId: string | null): boolean => {
     if (!netId) return false;
     if (!enforceUserId) return canWrite(netId); // legacy open mode
-    const role = getUserNetworkRole(enforceUserId, netId);
+    const role = callerNetworkRole(netId);
     return role === "owner" || role === "admin";
   };
   const deptFail = (result: any) =>
@@ -4583,11 +4623,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   // user identity on the connection) keeps canWrite's allow-all semantics.
   const canReadNodeLogs = (nodeId: string, networkId: string): boolean => {
     if (!enforceUserId) return true;
-    const role = getUserNetworkRole(enforceUserId, networkId);
+    const role = callerNetworkRole(networkId);
     if (role === "owner" || role === "admin") return true;
     if (nodeId.startsWith("session:")) return false;
-    const row = db.get<{ owner_user_id: string | null }>("SELECT owner_user_id FROM nodes WHERE node_id = ?1", nodeId);
-    return !!row?.owner_user_id && row.owner_user_id === enforceUserId;
+    const row = db.get<{ owner_user_id: string | null; created_by_grant_by: string | null }>(
+      "SELECT owner_user_id, created_by_grant_by FROM nodes WHERE node_id = ?1",
+      nodeId,
+    );
+    return (!!row?.owner_user_id && row.owner_user_id === enforceUserId)
+      || (!!row?.created_by_grant_by && row.created_by_grant_by === enforceUserId);
   };
 
   const enqueueRulesFileRequest = (
@@ -5057,6 +5101,47 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!sec1Ok) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "cross_network_node" }) }] };
       }
+      const restartMeta = db.get<{ lifecycle_state: string | null; department_id: string | null; created_by_node_id: string | null; created_by_grant_by: string | null }>(
+        "SELECT lifecycle_state, department_id, created_by_node_id, created_by_grant_by FROM nodes WHERE node_id = ?1",
+        nodeId,
+      );
+      const restartNetId = node.network_id || effectiveNetId || "default";
+      const restartCaller = resolveLifecycleCaller({
+        callerTokenIsNetwork,
+        callerTokenId,
+        callerAlias,
+        enforceUserId,
+        networkId: restartNetId,
+      });
+      const restartAuth = authorizeDelegatedStartStopRestart({
+        caller: restartCaller,
+        networkId: restartNetId,
+        operation: "restart",
+        target: {
+          node_id: nodeId,
+          department_id: restartMeta?.department_id ?? null,
+          created_by_node_id: restartMeta?.created_by_node_id ?? null,
+        },
+      });
+      if (!restartAuth.ok) {
+        if (restartCaller.kind === "node") {
+          auditDelegatedLifecycle({
+            action: "node_delegated_lifecycle_denied",
+            networkId: restartNetId,
+            actorNodeId: restartCaller.nodeId,
+            actorAlias: restartCaller.alias,
+            grantedByUserId: null,
+            grantCapability: "node_lifecycle",
+            operation: "restart",
+            targetId: nodeId,
+            targetAlias: node.alias,
+            departmentId: restartMeta?.department_id ?? null,
+            outcome: "denied",
+            reason: restartAuth.error,
+          });
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify(restartAuth) }] };
+      }
       // board #627: a binding proves stop/start authority, not an exit-75
       // supervisor. No verified adopted-wrapper capability exists in this
       // protocol; a self-reported config_update_capable flag is not proof.
@@ -5073,10 +5158,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // 只对 active 节点生效。stopped 节点的进程已死、任务不可能正在跑，其
       // unacked 行是 stop 留下的尸体；restart_node 在 stopped 节点上是把
       // lifecycle 翻回 active 的出口，不能用尸体行把这条路堵死。
-      // lifecycle_state 需单独取：resolveTargetNode 的 SELECT 不含该列。
-      const restartLifecycle = db.get<{ lifecycle_state: string | null }>(
-        "SELECT lifecycle_state FROM nodes WHERE node_id = ?1", nodeId,
-      )?.lifecycle_state ?? null;
+      const restartLifecycle = restartMeta?.lifecycle_state ?? null;
       if (restartLifecycle === "active") {
         const busyCount = countInFlightTasks(node.alias, node.network_id);
         if (busyCount > 0) {
@@ -5124,6 +5206,26 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           `UPDATE nodes SET lifecycle_state = 'active' WHERE node_id = ?1`,
           [nodeId],
         );
+        if (restartAuth.mode === "delegated_node") {
+          auditDelegatedLifecycle({
+            action: "node_delegated_restart_node",
+            networkId,
+            actorNodeId: restartAuth.delegated.actorNodeId,
+            actorAlias: restartAuth.delegated.actorAlias,
+            grantedByUserId: restartAuth.delegated.grantedByUserId,
+            grantedByUsername: restartAuth.delegated.grantedByUsername,
+            grantCapability: "node_lifecycle",
+            grantScopeKind: restartAuth.delegated.grantScopeKind,
+            grantScopeId: restartAuth.delegated.grantScopeId,
+            operation: "restart",
+            targetId: nodeId,
+            targetAlias: node.alias,
+            departmentId: restartMeta?.department_id ?? null,
+            requestId: updateId,
+            outcome: "dispatched",
+            strict: true,
+          });
+        }
       });
       pushEvent(node.alias, { type: "restart", update_id: updateId }, networkId);
       return {
@@ -5350,9 +5452,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // Use the resolved scope's networkId (the verified one), not the
       // unchecked clientNetId.
       const scopedNetId = readScope.networkId ?? null;
-      const callerRole = enforceUserId && scopedNetId
-        ? getUserNetworkRole(enforceUserId, scopedNetId)
-        : null;
+      const callerRole = scopedNetId ? callerNetworkRole(scopedNetId) : null;
       // Network-bound tokens get full telemetry within their bound network
       // (already gate-locked by enforceNetworkId path of resolveReadScope).
       const isPrivileged = callerRole === "admin" || callerRole === "owner" || (!enforceUserId);
@@ -5477,13 +5577,50 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "write");
 
+      const departmentForChild = typeof requestedDepartment === "string" && requestedDepartment.trim() ? requestedDepartment.trim() : null;
+      const createCaller = resolveLifecycleCaller({
+        callerTokenIsNetwork,
+        callerTokenId,
+        callerAlias,
+        enforceUserId,
+        networkId: effectiveNetId,
+      });
+      const createAuth = authorizeDelegatedCreateOrClone({
+        caller: createCaller,
+        networkId: effectiveNetId || "default",
+        requestedDepartmentId: departmentForChild,
+        runtime: node_spec.runtime,
+        envRefs: (node_spec as any).env_refs,
+      });
+      if (!createAuth.ok) {
+        if (createCaller.kind === "node") {
+          auditDelegatedLifecycle({
+            action: "node_delegated_lifecycle_denied",
+            networkId: effectiveNetId || "default",
+            actorNodeId: createCaller.nodeId,
+            actorAlias: createCaller.alias,
+            grantedByUserId: null,
+            grantCapability: "node_lifecycle",
+            operation: "create",
+            targetId: null,
+            targetAlias: node_spec.name,
+            daemonNodeId: daemon_node_id,
+            departmentId: departmentForChild,
+            outcome: "denied",
+            reason: createAuth.error,
+          });
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify(createAuth) }] };
+      }
+
       // §4.1.1 — admin+ for create_node (creating a node = pulling new
-      // resource + burning API quota, one level above edit single flag)
-      const callerRole = enforceUserId && effectiveNetId
-        ? getUserNetworkRole(enforceUserId, effectiveNetId)
-        : null;
-      if (callerRole !== "admin" && callerRole !== "owner") {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_create_node", required_role: "admin", caller_role: callerRole }) }] };
+      // resource + burning API quota, one level above edit single flag).
+      // #5975: delegated_node 已通过 node_lifecycle·edit 授权闸校验，不再要求人类 admin/owner。
+      if (createAuth.mode !== "delegated_node") {
+        const callerRole = callerNetworkRole(effectiveNetId);
+        if (callerRole !== "admin" && callerRole !== "owner") {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_create_node", required_role: "admin", caller_role: callerRole }) }] };
+        }
       }
 
       // Daemon must exist + must be in caller's network + must be
@@ -5715,7 +5852,6 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const childTokenId = generateId("tok");
       const networkIdForChild = daemon.network_id || effectiveNetId || "default";
       // 2026-11-14:部门必须在新节点所在的网络里存在;在派单之前拒,不留半成品请求。
-      const departmentForChild = typeof requestedDepartment === "string" && requestedDepartment.trim() ? requestedDepartment.trim() : null;
       if (departmentForChild && !db.get("SELECT 1 AS x FROM network_departments WHERE network_id = ?1 AND department_id = ?2", networkIdForChild, departmentForChild)) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "department_not_found", department_id: departmentForChild }) }] };
       }
@@ -5726,33 +5862,112 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!enforceUserId) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "auth_required" }) }] };
       }
-      db.run(
-        `INSERT INTO api_tokens (token_id, token_hash, user_id, network_id, name, scope, role, request_id, node_identity_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2)`,
-        [childTokenId, hashToken(childToken), enforceUserId, networkIdForChild, `node:${node_spec.name}`, "network", "child", requestId]
-      );
-
-      putPendingEnvBlob({
-        request_id: requestId,
-        daemon_node_id,
-        env_blob: envBlob,
-        child_token: childToken,
-        child_token_id: childTokenId,
-      });
-
       // Write metadata-only row. env_blob field deliberately ABSENT
       // from the schema (see db.ts CREATE TABLE) — F1 lock.
       const envKeys = Object.keys(envBlob);
-      db.run(
-        `INSERT INTO node_create_requests
-           (request_id, daemon_node_id, child_name, network_id, runtime, model, flags_json, env_keys, status, child_token_id, created_at, created_by_token, workdir, department_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?11, ?12, ?13)`,
-        [
-          requestId, daemon_node_id, node_spec.name, networkIdForChild,
-          node_spec.runtime, node_spec.model ?? null, JSON.stringify(node_spec.flags || {}),
-          JSON.stringify(envKeys), childTokenId, Date.now(), callerTokenId || "unknown",
-          requestedWorkdir, departmentForChild,
-        ],
-      );
+      const createdAtMs = Date.now();
+      const isDelegatedCreate = createAuth.mode === "delegated_node";
+      const insertCreateRows = () => {
+        db.run(
+          `INSERT INTO api_tokens (token_id, token_hash, user_id, network_id, name, scope, role, request_id, node_identity_epoch, delegated_from_node_id)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2, ?9)`,
+          [
+            childTokenId, hashToken(childToken), enforceUserId, networkIdForChild,
+            `node:${node_spec.name}`, "network",
+            isDelegatedCreate ? "node_child" : "child",
+            requestId,
+            isDelegatedCreate ? createAuth.delegated.actorNodeId : null,
+          ],
+        );
+        db.run(
+          `INSERT INTO node_create_requests
+             (request_id, daemon_node_id, child_name, network_id, runtime, model, flags_json, env_keys, status, child_token_id, created_at, created_by_token, workdir, department_id,
+              created_by_node_id, created_by_node_alias, created_by_grant_by, child_permission_mode)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
+          [
+            requestId, daemon_node_id, node_spec.name, networkIdForChild,
+            node_spec.runtime, node_spec.model ?? null, JSON.stringify(node_spec.flags || {}),
+            JSON.stringify(envKeys), childTokenId, createdAtMs, callerTokenId || "unknown",
+            requestedWorkdir, departmentForChild,
+            isDelegatedCreate ? createAuth.delegated.actorNodeId : null,
+            isDelegatedCreate ? createAuth.delegated.actorAlias : null,
+            isDelegatedCreate ? createAuth.delegated.grantedByUserId : null,
+            isDelegatedCreate ? createAuth.delegated.childPermissionMode : null,
+          ],
+        );
+      };
+      if (isDelegatedCreate) {
+        // #5975 红线 ①③④：每小时限流 + role='node_child' 令牌 + 谱系元数据 + 审计同事务原子提交。
+        let rateLimitDenial: LifecycleDenial | null = null;
+        try {
+          db.transaction(() => {
+            const rl = checkNodeCreateHourlyRateLimit(createAuth.delegated.actorNodeId, createdAtMs);
+            if (!rl.ok) {
+              rateLimitDenial = rl;
+              throw new Error("__ANET_CREATE_RATE_LIMITED__");
+            }
+            insertCreateRows();
+            auditDelegatedLifecycle({
+              action: "node_delegated_create_node",
+              networkId: networkIdForChild,
+              actorNodeId: createAuth.delegated.actorNodeId,
+              actorAlias: createAuth.delegated.actorAlias,
+              grantedByUserId: createAuth.delegated.grantedByUserId,
+              grantedByUsername: createAuth.delegated.grantedByUsername,
+              grantCapability: "node_lifecycle",
+              grantScopeKind: createAuth.delegated.grantScopeKind,
+              grantScopeId: createAuth.delegated.grantScopeId,
+              operation: "create",
+              targetId: `node_${requestId.slice(3)}`,
+              targetAlias: node_spec.name,
+              daemonNodeId: daemon_node_id,
+              departmentId: departmentForChild,
+              requestId,
+              outcome: "dispatched",
+              strict: true,
+            });
+          });
+        } catch (e: any) {
+          if (rateLimitDenial) {
+            auditDelegatedLifecycle({
+              action: "node_delegated_lifecycle_denied",
+              networkId: networkIdForChild,
+              actorNodeId: createAuth.delegated.actorNodeId,
+              actorAlias: createAuth.delegated.actorAlias,
+              grantedByUserId: createAuth.delegated.grantedByUserId,
+              grantedByUsername: createAuth.delegated.grantedByUsername,
+              grantCapability: "node_lifecycle",
+              grantScopeKind: createAuth.delegated.grantScopeKind,
+              grantScopeId: createAuth.delegated.grantScopeId,
+              operation: "create",
+              targetId: null,
+              targetAlias: node_spec.name,
+              daemonNodeId: daemon_node_id,
+              departmentId: departmentForChild,
+              outcome: "denied",
+              reason: (rateLimitDenial as LifecycleDenial).error,
+            });
+            return { content: [{ type: "text" as const, text: JSON.stringify(rateLimitDenial) }] };
+          }
+          throw e;
+        }
+        putPendingEnvBlob({
+          request_id: requestId,
+          daemon_node_id,
+          env_blob: envBlob,
+          child_token: childToken,
+          child_token_id: childTokenId,
+        });
+      } else {
+        insertCreateRows();
+        putPendingEnvBlob({
+          request_id: requestId,
+          daemon_node_id,
+          env_blob: envBlob,
+          child_token: childToken,
+          child_token_id: childTokenId,
+        });
+      }
 
       // SSE doorbell — daemon will pull via get_create_request.
       // Payload carries ONLY request_id (no secret); daemon current
@@ -5805,9 +6020,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ source_node_id, name, copy_session, copy_secrets, copy_skills, copy_rules, workdir_policy, daemon_node_id, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "write");
-      const callerRole = enforceUserId && effectiveNetId
-        ? getUserNetworkRole(enforceUserId, effectiveNetId)
-        : null;
+      const callerRole = callerNetworkRole(effectiveNetId);
       const isSecretAdmin = callerRole === "admin" || callerRole === "owner";
       const { row: source, sec1Ok } = resolveTargetNode(source_node_id, effectiveNetId);
       if (!source) {
@@ -5816,27 +6029,65 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!sec1Ok) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "cross_network_node" }) }] };
       }
+      const gateNet = source.network_id || effectiveNetId || "default";
+      const srcDeptForGate = db.get<{ department_id: string | null }>(
+        "SELECT department_id FROM nodes WHERE node_id = ?1 AND network_id = ?2",
+        source_node_id, gateNet,
+      )?.department_id ?? null;
+      const cloneCaller = resolveLifecycleCaller({
+        callerTokenIsNetwork,
+        callerTokenId,
+        callerAlias,
+        enforceUserId,
+        networkId: gateNet,
+      });
+      const cloneAuth = authorizeDelegatedCreateOrClone({
+        caller: cloneCaller,
+        networkId: gateNet,
+        requestedDepartmentId: srcDeptForGate,
+        runtime: source.runtime ?? null,
+        isClone: true,
+        copySecrets: copy_secrets,
+      });
+      if (!cloneAuth.ok) {
+        if (cloneCaller.kind === "node") {
+          auditDelegatedLifecycle({
+            action: "node_delegated_lifecycle_denied",
+            networkId: gateNet,
+            actorNodeId: cloneCaller.nodeId,
+            actorAlias: cloneCaller.alias,
+            grantedByUserId: null,
+            grantCapability: "node_lifecycle",
+            operation: "clone",
+            targetId: source_node_id,
+            targetAlias: name,
+            daemonNodeId: daemon_node_id ?? null,
+            departmentId: srcDeptForGate,
+            outcome: "denied",
+            reason: cloneAuth.error,
+          });
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify(cloneAuth) }] };
+      }
       // #4826 fork 权限（负责人 2026-11-19 定）：
       //   owner/admin → 任意节点；
       //   部门负责人 → **只能 fork 源节点部门在自己 managedDepartmentIds 里的节点**；
       //   源节点没有部门 ⇒ 只有 owner/admin 能 fork；其余人一律 403。
-      // 🔴 不能为了「让某条分支走得到」而放宽：放宽等于任意部门负责人可 fork 别的部门的节点，
-      //    再勾 copy_session=true 就把别人的对话历史 / 权限模式 / 白名单整套复制走（越权 + 数据泄露）。
-      if (!isSecretAdmin) {
-        const forbidden = { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_create_node", required_role: "admin", caller_role: callerRole }) }] };
-        const gateNet = source.network_id || effectiveNetId || "default";
-        const srcDeptForGate = db.get<{ department_id: string | null }>(
-          "SELECT department_id FROM nodes WHERE node_id = ?1 AND network_id = ?2",
-          source_node_id, gateNet,
-        )?.department_id ?? null;
-        if (!enforceUserId || !srcDeptForGate) return forbidden;
-        if (!managedDepartmentIds(gateNet, enforceUserId).includes(srcDeptForGate)) return forbidden;
+      // #5975: delegated_node 已通过 node_lifecycle·edit 授权范围校验且强制禁 copy_secrets。
+      if (cloneAuth.mode !== "delegated_node") {
+        if (!isSecretAdmin) {
+          const forbidden = { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_create_node", required_role: "admin", caller_role: callerRole }) }] };
+          if (!enforceUserId || !srcDeptForGate) return forbidden;
+          if (!managedDepartmentIds(gateNet, enforceUserId).includes(srcDeptForGate)) return forbidden;
+        }
+        // 复制源节点专属密钥与密钥管理权限对齐：仅 owner/admin 允许。
+        if (copy_secrets === true && !isSecretAdmin) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "secret_admin_required", required_role: "admin", caller_role: callerRole }) }] };
+        }
       }
-      // 复制源节点专属密钥与密钥管理权限对齐：仅 owner/admin 允许。
-      if (copy_secrets === true && !isSecretAdmin) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "secret_admin_required", required_role: "admin", caller_role: callerRole }) }] };
-      }
-      const effectiveCopySecrets = copy_secrets !== undefined ? copy_secrets : isSecretAdmin;
+      const effectiveCopySecrets = cloneAuth.mode === "delegated_node"
+        ? false
+        : (copy_secrets !== undefined ? copy_secrets : isSecretAdmin);
       const succeededCreateRow = db.get<{ daemon_node_id: string; runtime: string; model: string | null; flags_json: string; child_name: string }>(
         `SELECT daemon_node_id, runtime, model, flags_json, child_name
            FROM node_create_requests
@@ -5899,12 +6150,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // #4826 部门归属（负责人 2026-11-19）：默认跟随源节点部门；
       // 但操作者若在源节点部门没有建节点权限，**不能静默继承** —— 落 null 并在结果里明确提示。
       // 判定口径：owner/admin 任何部门都可；部门负责人（含子部门）只能放自己管的部门。
-      const srcDeptRow = db.get<{ department_id: string | null }>(
-        "SELECT department_id FROM nodes WHERE node_id = ?1 AND network_id = ?2",
-        source_node_id, net,
-      );
-      const srcDept = srcDeptRow?.department_id ?? null;
-      const placeableInSrcDept = !srcDept
+      const srcDept = srcDeptForGate;
+      const placeableInSrcDept = cloneAuth.mode === "delegated_node"
+        || !srcDept
         || callerRole === "owner" || callerRole === "admin"
         || managedDepartmentIds(net, enforceUserId).includes(srcDept);
       // 提示里要给**部门名字**（用户看不懂 department_id）；查不到名字才退回 id。
@@ -5914,9 +6162,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             net, srcDept,
           )?.name || srcDept)
         : null;
-      const deptDecision = decideCloneDepartment({
-        srcDept, srcDeptName, role: callerRole ?? null, managesSourceDept: placeableInSrcDept && (callerRole !== "owner" && callerRole !== "admin"),
-      });
+      const deptDecision = cloneAuth.mode === "delegated_node"
+        ? { department: srcDept, notice: null }
+        : decideCloneDepartment({
+            srcDept, srcDeptName, role: callerRole ?? null, managesSourceDept: placeableInSrcDept && (callerRole !== "owner" && callerRole !== "admin"),
+          });
       const departmentNotice = deptDecision.notice;
       const cloneDept = deptDecision.department;
 
@@ -5935,27 +6185,107 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // 白名单原样复制，但源节点自己的 alias 必须换成新节点的（负责人 2026-11-19）。
         channels: rewriteCloneChannels(decision.channels, facts.alias, decision.name),
       };
-      db.run(
-        `INSERT INTO api_tokens (token_id, token_hash, user_id, network_id, name, scope, role, request_id, node_identity_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2)`,
-        [childTokenId, hashToken(childToken), enforceUserId, networkIdForChild, `node:${decision.name}`, "network", "child", requestId],
-      );
-      putPendingEnvBlob({
-        request_id: requestId,
-        daemon_node_id: decision.daemonNodeId,
-        env_blob: {},
-        child_token: childToken,
-        child_token_id: childTokenId,
-      });
-      db.run(
-        `INSERT INTO node_create_requests
-           (request_id, daemon_node_id, child_name, network_id, runtime, model, flags_json, env_keys, status, child_token_id, created_at, created_by_token, clone_json, department_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', 'pending', ?8, ?9, ?10, ?11, ?12)`,
-        [
-          requestId, decision.daemonNodeId, decision.name, networkIdForChild,
-          decision.runtime, decision.model, JSON.stringify(decision.flags),
-          childTokenId, Date.now(), callerTokenId || "unknown", JSON.stringify(cloneMeta), cloneDept,
-        ],
-      );
+      const cloneCreatedAtMs = Date.now();
+      const isDelegatedClone = cloneAuth.mode === "delegated_node";
+      const insertCloneRows = () => {
+        db.run(
+          `INSERT INTO api_tokens (token_id, token_hash, user_id, network_id, name, scope, role, request_id, node_identity_epoch, delegated_from_node_id)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2, ?9)`,
+          [
+            childTokenId, hashToken(childToken), enforceUserId, networkIdForChild,
+            `node:${decision.name}`, "network",
+            isDelegatedClone ? "node_child" : "child",
+            requestId,
+            isDelegatedClone ? cloneAuth.delegated.actorNodeId : null,
+          ],
+        );
+        db.run(
+          `INSERT INTO node_create_requests
+             (request_id, daemon_node_id, child_name, network_id, runtime, model, flags_json, env_keys, status, child_token_id, created_at, created_by_token, clone_json, department_id,
+              created_by_node_id, created_by_node_alias, created_by_grant_by, child_permission_mode)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', 'pending', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`,
+          [
+            requestId, decision.daemonNodeId, decision.name, networkIdForChild,
+            decision.runtime, decision.model, JSON.stringify(decision.flags),
+            childTokenId, cloneCreatedAtMs, callerTokenId || "unknown", JSON.stringify(cloneMeta), cloneDept,
+            isDelegatedClone ? cloneAuth.delegated.actorNodeId : null,
+            isDelegatedClone ? cloneAuth.delegated.actorAlias : null,
+            isDelegatedClone ? cloneAuth.delegated.grantedByUserId : null,
+            isDelegatedClone ? cloneAuth.delegated.childPermissionMode : null,
+          ],
+        );
+      };
+      if (isDelegatedClone) {
+        let rateLimitDenial: LifecycleDenial | null = null;
+        try {
+          db.transaction(() => {
+            const rl = checkNodeCreateHourlyRateLimit(cloneAuth.delegated.actorNodeId, cloneCreatedAtMs);
+            if (!rl.ok) {
+              rateLimitDenial = rl;
+              throw new Error("__ANET_CREATE_RATE_LIMITED__");
+            }
+            insertCloneRows();
+            auditDelegatedLifecycle({
+              action: "node_delegated_clone_node",
+              networkId: networkIdForChild,
+              actorNodeId: cloneAuth.delegated.actorNodeId,
+              actorAlias: cloneAuth.delegated.actorAlias,
+              grantedByUserId: cloneAuth.delegated.grantedByUserId,
+              grantedByUsername: cloneAuth.delegated.grantedByUsername,
+              grantCapability: "node_lifecycle",
+              grantScopeKind: cloneAuth.delegated.grantScopeKind,
+              grantScopeId: cloneAuth.delegated.grantScopeId,
+              operation: "clone",
+              targetId: `node_${requestId.slice(3)}`,
+              targetAlias: decision.name,
+              daemonNodeId: decision.daemonNodeId,
+              departmentId: cloneDept,
+              requestId,
+              outcome: "dispatched",
+              strict: true,
+            });
+          });
+        } catch (e: any) {
+          if (rateLimitDenial) {
+            auditDelegatedLifecycle({
+              action: "node_delegated_lifecycle_denied",
+              networkId: networkIdForChild,
+              actorNodeId: cloneAuth.delegated.actorNodeId,
+              actorAlias: cloneAuth.delegated.actorAlias,
+              grantedByUserId: cloneAuth.delegated.grantedByUserId,
+              grantedByUsername: cloneAuth.delegated.grantedByUsername,
+              grantCapability: "node_lifecycle",
+              grantScopeKind: cloneAuth.delegated.grantScopeKind,
+              grantScopeId: cloneAuth.delegated.grantScopeId,
+              operation: "clone",
+              targetId: source_node_id,
+              targetAlias: decision.name,
+              daemonNodeId: decision.daemonNodeId,
+              departmentId: cloneDept,
+              outcome: "denied",
+              reason: (rateLimitDenial as LifecycleDenial).error,
+            });
+            return { content: [{ type: "text" as const, text: JSON.stringify(rateLimitDenial) }] };
+          }
+          throw e;
+        }
+        putPendingEnvBlob({
+          request_id: requestId,
+          daemon_node_id: decision.daemonNodeId,
+          env_blob: {},
+          child_token: childToken,
+          child_token_id: childTokenId,
+        });
+      } else {
+        insertCloneRows();
+        putPendingEnvBlob({
+          request_id: requestId,
+          daemon_node_id: decision.daemonNodeId,
+          env_blob: {},
+          child_token: childToken,
+          child_token_id: childTokenId,
+        });
+      }
       pushEvent(daemon.alias, { type: "clone_node", request_id: requestId }, networkIdForChild);
       auditCreateNode({
         action: "clone_node_dispatch_attempted",
@@ -6383,7 +6713,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       return { ok: false, error: "forbidden_cross_tenant", message: scope.denied };
     }
     const nodeQ: any[] = [args.child_node_id];
-    let nodeSql = `SELECT node_id, alias, network_id, lifecycle_state, config_snapshot, runtimes_supported
+    let nodeSql = `SELECT node_id, alias, network_id, lifecycle_state, config_snapshot, runtimes_supported,
+      owner_user_id, department_id, created_by_node_id, created_by_grant_by
       FROM nodes WHERE node_id = ?1`;
     nodeSql = addReadScope(nodeSql, nodeQ, scope);
     const node = db.get<{
@@ -6392,6 +6723,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       network_id: string;
       lifecycle_state: string | null;
       config_snapshot: string | null;
+      owner_user_id: string | null;
+      department_id: string | null;
+      created_by_node_id: string | null;
+      created_by_grant_by: string | null;
     }>(nodeSql, ...nodeQ);
     if (!node) return { ok: false, error: "forbidden_cross_tenant", message: "node not found in your networks" };
 
@@ -6401,35 +6736,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       return { ok: false, error: "permission_denied", message: "viewer role cannot stop/delete nodes" };
     }
 
-    // §4.2 D6 — delete refuses targets whose role is host_supervisor.
-    // Stop is allowed against any node per RFC table (host_supervisor's
-    // stop is functionally a no-op anyway: the daemon's children_map
-    // only tracks its child nodes, never the daemon itself).
-    //
-    // PR1 SF-4 (#345 review) — fail-CLOSED on role read. The first cut
-    // parsed config_snapshot and treated parse-fail / missing-field as
-    // role=null which slipped through the gate. A daemon row with a
-    // corrupt snapshot would then be deletable via delete_node. Fix:
-    // - read role via two independent paths (snapshot.role + the
-    //   indexed `runtimes_supported` column whose presence ≈ daemon)
-    // - if EITHER path indicates host_supervisor → refuse
-    // - if snapshot parsed but role missing AND the node has any
-    //   daemon-shape evidence (non-null runtimes_supported column,
-    //   present in any node_create_requests as daemon_node_id) →
-    //   refuse defensively. The defense-in-depth daemon-side
-    //   children_map miss is the second layer; the hub gate must
-    //   itself fail-closed when role is ambiguous.
+    // §4.2 D6 — detect daemon/host_supervisor fail-closed BEFORE #5975 delegated delete check
+    // so delegated nodes receive the exact cannot_delete_daemon_via_delete_node denial + audit.
+    let isDaemonTarget = false;
+    let snapshotParseFailed = false;
     if (args.action === "delete") {
       let role: string | null = null;
-      let snapshotParseFailed = false;
       try {
         const snap = node.config_snapshot ? JSON.parse(node.config_snapshot) : null;
         role = typeof snap?.role === "string" ? snap.role : null;
       } catch { snapshotParseFailed = true; }
       const ambiguous = snapshotParseFailed || (role == null);
-      // Independent corroborating check: nodes flagged as daemons by
-      // create_node dispatchers will show up as daemon_node_id in
-      // node_create_requests. Costs one indexed query.
       let looksLikeDaemon = false;
       if (ambiguous) {
         const m = db.get<{ n: number }>(
@@ -6438,14 +6755,72 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         );
         if ((m?.n ?? 0) > 0) looksLikeDaemon = true;
       }
-      if (role === "host_supervisor" || (ambiguous && looksLikeDaemon)) {
-        return {
-          ok: false, error: "cannot_delete_daemon_via_delete_node",
-          message: snapshotParseFailed
-            ? "node config_snapshot unreadable; node is referenced as a daemon — refuse delete defensively (use delete_daemon path)"
-            : "host_supervisor daemons must be removed via the dedicated delete_daemon path (RFC-027.5)",
-        };
+      isDaemonTarget = role === "host_supervisor" || (ambiguous && looksLikeDaemon);
+    }
+
+    // #5975 — 节点代理启停与删除授权检查（实时查 DB、不缓存、全量写审计）。
+    const opCaller = resolveLifecycleCaller({
+      callerTokenIsNetwork,
+      callerTokenId,
+      callerAlias,
+      enforceUserId,
+      networkId: node.network_id,
+    });
+    const opAuth = args.action === "stop"
+      ? authorizeDelegatedStartStopRestart({
+          caller: opCaller,
+          networkId: node.network_id,
+          operation: "stop",
+          target: {
+            node_id: node.node_id,
+            department_id: node.department_id,
+            created_by_node_id: node.created_by_node_id,
+          },
+        })
+      : authorizeDelegatedDelete({
+          caller: opCaller,
+          networkId: node.network_id,
+          target: {
+            node_id: node.node_id,
+            alias: node.alias,
+            department_id: node.department_id,
+            owner_user_id: node.owner_user_id,
+            created_by_node_id: node.created_by_node_id,
+            isDaemon: isDaemonTarget,
+          },
+        });
+    if (!opAuth.ok) {
+      if (opCaller.kind === "node") {
+        auditDelegatedLifecycle({
+          action: "node_delegated_lifecycle_denied",
+          networkId: node.network_id,
+          actorNodeId: opCaller.nodeId,
+          actorAlias: opCaller.alias,
+          grantedByUserId: null,
+          grantCapability: args.action === "delete" ? "node_delete" : "node_lifecycle",
+          operation: args.action,
+          targetId: node.node_id,
+          targetAlias: node.alias,
+          daemonNodeId: args.daemon_node_id || null,
+          departmentId: node.department_id,
+          outcome: "denied",
+          reason: opAuth.error,
+        });
       }
+      return opAuth;
+    }
+
+    if (args.action === "delete" && isDaemonTarget) {
+      return {
+        ok: false, error: "cannot_delete_daemon_via_delete_node",
+        message: snapshotParseFailed
+          ? "node config_snapshot unreadable; node is referenced as a daemon — refuse delete defensively (use delete_daemon path)"
+          : "host_supervisor daemons must be removed via the dedicated delete_daemon path (RFC-027.5)",
+      };
+    }
+
+    if (!args.daemon_node_id) {
+      return explainUnresolvableDaemon(args.child_node_id);
     }
 
     // delete_node confirm_alias gate: dashboard's二次确认 input must
@@ -6646,6 +7021,27 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           detail: { in_flight_count: inFlight, child_alias: node.alias },
         });
       }
+      if (opAuth.mode === "delegated_node") {
+        auditDelegatedLifecycle({
+          action: args.action === "stop" ? "node_delegated_stop_node" : "node_delegated_delete_node",
+          networkId: node.network_id,
+          actorNodeId: opAuth.delegated.actorNodeId,
+          actorAlias: opAuth.delegated.actorAlias,
+          grantedByUserId: opAuth.delegated.grantedByUserId,
+          grantedByUsername: opAuth.delegated.grantedByUsername,
+          grantCapability: args.action === "delete" ? "node_delete" : "node_lifecycle",
+          grantScopeKind: opAuth.delegated.grantScopeKind,
+          grantScopeId: opAuth.delegated.grantScopeId,
+          operation: args.action,
+          targetId: node.node_id,
+          targetAlias: node.alias,
+          daemonNodeId: args.daemon_node_id,
+          departmentId: node.department_id,
+          requestId,
+          outcome: "dispatched",
+          strict: true,
+        });
+      }
       });   // end db.transaction
     } catch (e: any) {
       return { ok: false, error: "dispatch_tx_failed", message: e?.message || String(e) };
@@ -6680,12 +7076,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!idArg.ok) return { content: [{ type: "text" as const, text: JSON.stringify(idArg) }] };
       const child_node_id = idArg.node_id;
       const resolved = daemon_node_id ?? resolveDaemonForChild(child_node_id);
-      if (!resolved) {
+      if (!resolved && !callerTokenIsNetwork) {
         return { content: [{ type: "text" as const,
           text: JSON.stringify(explainUnresolvableDaemon(child_node_id)) }] };
       }
       const r = dispatchStopOrDelete(
-        { action: "stop", child_node_id, daemon_node_id: resolved, force: force ?? false,
+        { action: "stop", child_node_id, daemon_node_id: resolved ?? "", force: force ?? false,
           grace_seconds: grace_seconds ?? 10, delete_config: false },
         clientNetId,
       );
@@ -6710,12 +7106,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!idArg.ok) return { content: [{ type: "text" as const, text: JSON.stringify(idArg) }] };
       const child_node_id = idArg.node_id;
       const resolved = daemon_node_id ?? resolveDaemonForChild(child_node_id);
-      if (!resolved) {
+      if (!resolved && !callerTokenIsNetwork) {
         return { content: [{ type: "text" as const,
           text: JSON.stringify(explainUnresolvableDaemon(child_node_id)) }] };
       }
       const r = dispatchStopOrDelete(
-        { action: "delete", child_node_id, daemon_node_id: resolved, force: force ?? false,
+        { action: "delete", child_node_id, daemon_node_id: resolved ?? "", force: force ?? false,
           grace_seconds: grace_seconds ?? 10, delete_config: delete_config ?? true, confirm_alias },
         clientNetId,
       );
@@ -6837,6 +7233,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             // Validate the frozen token's immutable identity; legacy requests
             // resolve only credentials belonging to this node before deleting it.
             revokeNodeTokens(row.child_node_id, row.network_id, row.child_token_id);
+            // #5975 补充要求 1（防孤儿）：若被删节点曾代理创建子节点，先将其未归属人类的子节点归属到网络 owner/admin，再删行与清授权。
+            adoptOrphanChildrenOfDeletedNode(row.child_node_id, row.network_id);
+            deleteNodeGrants(row.child_node_id);
             db.run(`DELETE FROM nodes WHERE node_id = ?1`, [row.child_node_id]);
             // Same as REST DELETE /api/nodes/:id: without this the sessions row
             // stays "offline" and /api/status lists the deleted node forever.
@@ -6897,7 +7296,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!idArg.ok) return { content: [{ type: "text" as const, text: JSON.stringify(idArg) }] };
       const child_node_id = idArg.node_id;
       const resolvedDaemonId = daemon_node_id ?? resolveDaemonForChild(child_node_id);
-      if (!resolvedDaemonId) {
+      if (!resolvedDaemonId && !callerTokenIsNetwork) {
         return { content: [{ type: "text" as const, text: JSON.stringify({
           ok: false, error: "daemon_not_resolvable",
           message: "no create request maps this child to a daemon",
@@ -6906,11 +7305,54 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const scope = resolveReadScope(clientNetId);
       if (scope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "forbidden_cross_tenant" }) }] };
       const q: any[] = [child_node_id];
-      const child = db.get<{ node_id: string; alias: string; network_id: string; lifecycle_state: string | null }>(
-        addReadScope(`SELECT node_id, alias, network_id, lifecycle_state FROM nodes WHERE node_id = ?1`, q, scope), ...q,
+      const child = db.get<{ node_id: string; alias: string; network_id: string; lifecycle_state: string | null; department_id: string | null; created_by_node_id: string | null; created_by_grant_by: string | null }>(
+        addReadScope(`SELECT node_id, alias, network_id, lifecycle_state, department_id, created_by_node_id, created_by_grant_by FROM nodes WHERE node_id = ?1`, q, scope), ...q,
       );
       if (!child) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "forbidden_cross_tenant" }) }] };
       if (!canWrite(child.network_id)) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "permission_denied" }) }] };
+      const startCaller = resolveLifecycleCaller({
+        callerTokenIsNetwork,
+        callerTokenId,
+        callerAlias,
+        enforceUserId,
+        networkId: child.network_id,
+      });
+      const startAuth = authorizeDelegatedStartStopRestart({
+        caller: startCaller,
+        networkId: child.network_id,
+        operation: "start",
+        target: {
+          node_id: child.node_id,
+          department_id: child.department_id,
+          created_by_node_id: child.created_by_node_id,
+        },
+      });
+      if (!startAuth.ok) {
+        if (startCaller.kind === "node") {
+          auditDelegatedLifecycle({
+            action: "node_delegated_lifecycle_denied",
+            networkId: child.network_id,
+            actorNodeId: startCaller.nodeId,
+            actorAlias: startCaller.alias,
+            grantedByUserId: null,
+            grantCapability: "node_lifecycle",
+            operation: "start",
+            targetId: child.node_id,
+            targetAlias: child.alias,
+            daemonNodeId: resolvedDaemonId ?? null,
+            departmentId: child.department_id,
+            outcome: "denied",
+            reason: startAuth.error,
+          });
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify(startAuth) }] };
+      }
+      if (!resolvedDaemonId) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({
+          ok: false, error: "daemon_not_resolvable",
+          message: "no create request maps this child to a daemon",
+        }) }] };
+      }
       if (fork_recovery !== undefined) {
         const fail = (error: string) => ({ content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error }) }] });
         if (!forkRecoveryRequestSchema.safeParse(fork_recovery).success) return fail("codex_fork_confirmation_invalid");
@@ -7002,6 +7444,27 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             detail: { child_node_id: child.node_id, child_alias: child.alias, daemon_node_id: daemon.node_id,
               lifecycle_state_before: priorState, lifecycle_state_after: "starting", ts_request: now },
           });
+          if (startAuth.mode === "delegated_node") {
+            auditDelegatedLifecycle({
+              action: "node_delegated_start_node",
+              networkId: child.network_id,
+              actorNodeId: startAuth.delegated.actorNodeId,
+              actorAlias: startAuth.delegated.actorAlias,
+              grantedByUserId: startAuth.delegated.grantedByUserId,
+              grantedByUsername: startAuth.delegated.grantedByUsername,
+              grantCapability: "node_lifecycle",
+              grantScopeKind: startAuth.delegated.grantScopeKind,
+              grantScopeId: startAuth.delegated.grantScopeId,
+              operation: "start",
+              targetId: child.node_id,
+              targetAlias: child.alias,
+              daemonNodeId: daemon.node_id,
+              departmentId: child.department_id,
+              requestId,
+              outcome: "dispatched",
+              strict: true,
+            });
+          }
         });
       } catch (e: any) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "dispatch_tx_failed", message: e?.message || String(e) }) }] };
@@ -7205,9 +7668,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ key, value, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "write");
-      const callerRole = enforceUserId && effectiveNetId
-        ? getUserNetworkRole(enforceUserId, effectiveNetId)
-        : null;
+      const callerRole = callerNetworkRole(effectiveNetId);
       if (callerRole !== "owner") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "secret_owner_only", required_role: "owner", caller_role: callerRole }) }] };
       }
@@ -7278,9 +7739,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ name, vendor, base_url, secret_key_ref, models, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "write");
-      const callerRole = enforceUserId && effectiveNetId
-        ? getUserNetworkRole(enforceUserId, effectiveNetId)
-        : null;
+      const callerRole = callerNetworkRole(effectiveNetId);
       if (callerRole !== "admin" && callerRole !== "owner") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_provider", required_role: "admin", caller_role: callerRole }) }] };
       }
@@ -7363,9 +7822,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const { provider_id, network_id: clientNetId, patch } = args;
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "write");
-      const callerRole = enforceUserId && effectiveNetId
-        ? getUserNetworkRole(enforceUserId, effectiveNetId)
-        : null;
+      const callerRole = callerNetworkRole(effectiveNetId);
       if (callerRole !== "admin" && callerRole !== "owner") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_provider", required_role: "admin", caller_role: callerRole }) }] };
       }
@@ -7558,9 +8015,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ provider_id, model_name, daemon_node_id, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "write");
-      const callerRole = enforceUserId && effectiveNetId
-        ? getUserNetworkRole(enforceUserId, effectiveNetId)
-        : null;
+      const callerRole = callerNetworkRole(effectiveNetId);
       if (callerRole !== "admin" && callerRole !== "owner") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_probe", required_role: "admin", caller_role: callerRole }) }] };
       }
@@ -8304,9 +8759,10 @@ function upsertNodeIdentity(input: UpsertNodeWithSec1GuardInput): UpsertNodeOutc
   // RFC-036 — when a token was minted with a node_id binding, a heartbeat may
   // report only that exact node. Legacy unbound ntok rows remain compatible,
   // but they can never consume owner-gated schedule intents.
+  let boundNodeChild = false;
   if (input.callerTokenId) {
-    const token = db.get<{ bound_node_id: string | null; user_id: string; network_id: string | null; node_identity_epoch: number; name: string }>(
-      "SELECT bound_node_id, user_id, network_id, node_identity_epoch, name FROM api_tokens WHERE token_id = ?1",
+    const token = db.get<{ bound_node_id: string | null; user_id: string; network_id: string | null; node_identity_epoch: number; name: string; role: string | null }>(
+      "SELECT bound_node_id, user_id, network_id, node_identity_epoch, name, role FROM api_tokens WHERE token_id = ?1",
       input.callerTokenId,
     );
     if (token?.bound_node_id && token.bound_node_id !== input.node_id) {
@@ -8315,6 +8771,7 @@ function upsertNodeIdentity(input: UpsertNodeWithSec1GuardInput): UpsertNodeOutc
     if (token?.network_id && _norm(token.network_id) !== _norm(callerNet)) {
       return { result: "refused", reason: "cross_network", existingNet: existing?.network_id ?? null, callerNet };
     }
+    boundNodeChild = token?.role === "node_child" && !!token.bound_node_id && token.bound_node_id === input.node_id;
     // New name-only node tokens bind once, at their first registration. General
     // tokens renamed by report_status are deliberately NOT upgraded to epoch 2.
     if (token?.node_identity_epoch === 2 && !token.bound_node_id) {
@@ -8326,7 +8783,7 @@ function upsertNodeIdentity(input: UpsertNodeWithSec1GuardInput): UpsertNodeOutc
       }
     }
   }
-  if (existing?.owner_user_id && input.callerUserId !== existing.owner_user_id) {
+  if (existing?.owner_user_id && !boundNodeChild && input.callerUserId !== existing.owner_user_id) {
     return { result: "refused", reason: "owner_mismatch", existingNet: existing.network_id, callerNet };
   }
   // A node_id copied into another node's config (or a hand-backfilled id that

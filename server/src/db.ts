@@ -522,6 +522,11 @@ for (const ddl of [
   // admin 2026-11-15:节点「职责介绍」—— 给其他节点 / 人看的「我负责什么、能干什么」(AGENTS.md 是给自己看的)。
   // 和 display_name / team 一样走 PUT /api/nodes/:id/attrs,受 attrs_revision 乐观锁保护。
   `ALTER TABLE nodes ADD COLUMN description TEXT`,
+  // #5975: 节点代理创建的子节点谱系与授权人记录（NULL = 人类/人工创建，非 NULL = 节点创建）。
+  // owner_user_id 对节点创建的子节点初始为 NULL；创建者节点被删除时自动归属网络 owner/admin 防孤儿。
+  `ALTER TABLE nodes ADD COLUMN created_by_node_id TEXT`,
+  `ALTER TABLE nodes ADD COLUMN created_by_node_alias TEXT`,
+  `ALTER TABLE nodes ADD COLUMN created_by_grant_by TEXT`,
 ]) {
   try {
     db.exec(ddl);
@@ -764,6 +769,8 @@ for (const ddl of [
   // #711 不绑网络的用户令牌分两类:'login' = 浏览器 / app 的登录会话;'cli' = anet 命令行登录、
   // POST /api/auth/tokens 建的具名脚本令牌。只用于展示和 keep_cli_tokens 那条显式保留路径;节点 / 网络令牌(network_id 非空)不填。
   "ALTER TABLE api_tokens ADD COLUMN kind TEXT",
+  // #5975: 节点代理创建的子节点令牌锚点（配合 role='node_child' 彻底切断子节点借用人类 admin/owner 角色提权）。
+  "ALTER TABLE api_tokens ADD COLUMN delegated_from_node_id TEXT",
 ]) {
   try { db.exec(ddl); }
   catch (e: any) {
@@ -912,6 +919,20 @@ try {
 } catch (e: any) {
   if (!/duplicate column|already exists/i.test(e?.message || "")) throw e;
 }
+// #5975: 节点代理创建请求元数据（限流索引 + 首次注册落谱系与权限上限）。
+for (const ddl of [
+  `ALTER TABLE node_create_requests ADD COLUMN created_by_node_id TEXT`,
+  `ALTER TABLE node_create_requests ADD COLUMN created_by_node_alias TEXT`,
+  `ALTER TABLE node_create_requests ADD COLUMN created_by_grant_by TEXT`,
+  `ALTER TABLE node_create_requests ADD COLUMN child_permission_mode TEXT`,
+]) {
+  try {
+    db.exec(ddl);
+  } catch (e: any) {
+    if (!/duplicate column|already exists/i.test(e?.message || "")) throw e;
+  }
+}
+db.exec(`CREATE INDEX IF NOT EXISTS idx_ncr_creator_node_created ON node_create_requests(created_by_node_id, created_at)`);
 if (db.dialect === "sqlite" && db.atomicTransactions === true && db.transactionalFeaturesRefusal === null) {
   db.exec(sessionSourceCreateGuards);
 }
@@ -1303,6 +1324,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log(user_id);
   CREATE INDEX IF NOT EXISTS idx_audit_network ON audit_log(network_id);
+  CREATE INDEX IF NOT EXISTS idx_audit_net_action_created ON audit_log(network_id, action, created_at DESC);
 `);
 
 // SkillHub — immutable, network-scoped skill submissions. A (network, slug,
@@ -1916,6 +1938,8 @@ try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_network_from_created ON task
 // 生产 60ms（to_name 那边已有 idx_tasks_to_created，1.5ms）。补对称的一条。
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_from_created ON tasks(from_name, created_at, task_id)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_network ON nodes(network_id)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_created_by_node ON nodes(network_id, created_by_node_id)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_created_by_grant ON nodes(network_id, created_by_grant_by)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network ON inbox(network_id)"); } catch {}
 // #5614 —— `GET /api/messages`（App 回复未读 / 通知每 10 s 读一次，limit=300）是 2026-11-26 生产停顿窗口里
 // 耗时第一的路由（单次 ~650ms，5–9 秒停顿里出现 4–8 次）。原因：只有上面的单列索引，

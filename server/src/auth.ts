@@ -385,6 +385,7 @@ function lookupToken(token: string): { row: any; rejected?: undefined } | { row?
   const cutoff = idleCutoffOffset();
   const row = db.get<any>(
     `SELECT t.token_id, t.user_id, t.network_id, t.scope, t.name AS token_name,
+            t.role AS token_role, t.delegated_from_node_id,
             u.username, u.display_name, u.avatar_url, u.email, u.role,
             CASE WHEN t.network_id IS NULL THEN 1
                  WHEN EXISTS (SELECT 1 FROM network_members nm WHERE nm.network_id = t.network_id AND nm.user_id = t.user_id) THEN 1
@@ -422,7 +423,7 @@ export function tokenRejection(token: string | null | undefined): { reason: Toke
     : { reason: r.rejected, hint: "this token's owner only has access to granted Agents in this network, and network tokens need full Agent access; ask a network admin to set the owner's Agent access to all" };
 }
 
-export function resolveToken(token: string): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null } | null {
+export function resolveToken(token: string): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null; isNodeChild?: boolean } | null {
   const found = lookupToken(token);
   if (!found?.row) return null;
   const row = found.row;
@@ -433,8 +434,17 @@ export function resolveToken(token: string): { user: AuthUser; networkId: string
     [row.token_id, `-${LAST_USED_WRITE_INTERVAL_SECONDS} seconds`]
   );
 
+  // #5975 红线 ①：节点代理建出的子节点令牌（role='node_child' 或带 delegated_from_node_id）绝不继承人类 Hub admin 角色。
+  const isNodeChild = row.token_role === "node_child" || !!row.delegated_from_node_id;
   return {
-    user: { user_id: row.user_id, username: row.username, display_name: row.display_name, avatar_url: row.avatar_url, email: row.email, role: row.role },
+    user: {
+      user_id: row.user_id,
+      username: row.username,
+      display_name: row.display_name,
+      avatar_url: row.avatar_url,
+      email: row.email,
+      role: isNodeChild ? "user" : row.role,
+    },
     networkId: row.network_id,
     tokenId: row.token_id || null,
     // tokenName carries the binding identity. For node-scoped ntok_, it's
@@ -442,6 +452,7 @@ export function resolveToken(token: string): { user: AuthUser; networkId: string
     // from_session for any MCP send_task / send_message / etc, so peer
     // agents see who actually called them (not 'hub').
     tokenName: row.token_name || null,
+    ...(isNodeChild ? { isNodeChild: true } : {}),
   };
 }
 

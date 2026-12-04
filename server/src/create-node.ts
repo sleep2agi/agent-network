@@ -222,6 +222,39 @@ export function inheritCloneDepartment(requestId: string, childNodeId: string, n
   }
 }
 
+/** #5975: 节点代理创建的子节点首次注册时落血缘（created_by_node_id / alias / grant_by）、保持 owner_user_id=NULL 及权限模式上限。 */
+export function applyDelegatedCreatorLineage(requestId: string, childNodeId: string, networkId: string): void {
+  try {
+    const row = db.get<{
+      created_by_node_id: string | null;
+      created_by_node_alias: string | null;
+      created_by_grant_by: string | null;
+      child_permission_mode: string | null;
+    }>(
+      `SELECT created_by_node_id, created_by_node_alias, created_by_grant_by, child_permission_mode
+         FROM node_create_requests WHERE request_id = ?1`,
+      requestId,
+    );
+    if (!row?.created_by_node_id) return;
+    db.run(
+      `UPDATE nodes
+          SET owner_user_id = NULL,
+              created_by_node_id = ?2,
+              created_by_node_alias = ?3,
+              created_by_grant_by = ?4,
+              permission_mode = CASE
+                WHEN ?5 = 'restricted' THEN 'restricted'
+                ELSE COALESCE(permission_mode, 'normal')
+              END,
+              updated_at = datetime('now')
+        WHERE node_id = ?1 AND network_id = ?6`,
+      [childNodeId, row.created_by_node_id, row.created_by_node_alias, row.created_by_grant_by, row.child_permission_mode, networkId],
+    );
+  } catch (e: any) {
+    console.warn(`[commhub] delegated creator lineage apply failed: ${e?.message || e}`);
+  }
+}
+
 export function finalizeCreateOnFirstRegister(
   incoming: { node_id: string; alias: string; network_id: string | null },
 ): { finalized: number; matchedIds: string[] } {
@@ -246,6 +279,7 @@ export function finalizeCreateOnFirstRegister(
     matchedIds.push(row.request_id);
     applyRequestedDepartment(row.request_id, incoming.node_id, net);
     inheritCloneDepartment(row.request_id, incoming.node_id, net);
+    applyDelegatedCreatorLineage(row.request_id, incoming.node_id, net);
     console.log(`[commhub] ✓ create-node finalize: request=${row.request_id} child=${incoming.alias} (${incoming.node_id}) daemon=${row.daemon_node_id}`);
     auditCreateNode({
       action: "create_node_succeeded",

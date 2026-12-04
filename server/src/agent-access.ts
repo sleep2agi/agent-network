@@ -99,6 +99,7 @@ export function visibleAgents(userId: string, networkId: string): VisibleAgents 
   const messageNodeIds = new Set<string>();
   // RFC-038 §8:组授权展开成「该组此刻的成员节点」—— 每次现算,组里新加的节点下一次请求就可见。
   // 只并同网络、且 nodes 表里还在的节点;可对话取并集(直接授权或任一组给了就算)。
+  // #5975: 节点代理建出的子节点对授权人（created_by_grant_by）天然可见可管，合并在 groupGrantNodes 的 UNION ALL 中零额外查询。
   const grants: AgentGrant[] = [...listAgentGrants(networkId, userId), ...groupGrantNodes(networkId, userId), ...departmentGrantNodes(networkId, userId)];
   // #2133:所有授权节点的 alias 一次查完(原来每个节点单独查一次 nodes ∪ sessions:300 条授权 ≈ 300 次查询,
   // 而受限成员的每次 /api/status 轮询都走这里)。结果与原实现逐字一致:授权按上面数组的顺序,
@@ -147,7 +148,7 @@ export function visibleAgents(userId: string, networkId: string): VisibleAgents 
 export type AgentGroupGrant = { group_id: string; name: string; can_message: boolean };
 export type AgentGroup = { group_id: string; network_id: string; name: string; description: string | null; node_ids: string[]; member_count: number; granted_user_count: number; created_at: string; updated_at: string | null };
 
-/** 该成员被授权的组,展开成节点级授权(只取同网络、仍存在的节点)。 */
+/** 该成员被授权的组,展开成节点级授权(只取同网络、仍存在的节点)；同时并入 #5975 授权人代理创建的子节点（走 idx_nodes_created_by_grant）。 */
 function groupGrantNodes(networkId: string, userId: string): AgentGrant[] {
   return db.all<{ node_id: string; can_message: number }>(
     `SELECT m.node_id, g.can_message
@@ -155,7 +156,11 @@ function groupGrantNodes(networkId: string, userId: string): AgentGrant[] {
        JOIN agent_groups ag ON ag.group_id = g.group_id AND ag.network_id = g.network_id
        JOIN agent_group_members m ON m.group_id = g.group_id
        JOIN nodes n ON n.node_id = m.node_id AND n.network_id = g.network_id
-      WHERE g.network_id = ?1 AND g.user_id = ?2`,
+      WHERE g.network_id = ?1 AND g.user_id = ?2
+     UNION ALL
+     SELECT n.node_id, 1 AS can_message
+       FROM nodes n
+      WHERE n.network_id = ?1 AND n.created_by_grant_by = ?2`,
     networkId, userId,
   ).map((row) => ({ node_id: row.node_id, alias: null, can_message: row.can_message === 1 }));
 }

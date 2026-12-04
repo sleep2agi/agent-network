@@ -31,12 +31,16 @@ db.exec(`
     PRIMARY KEY (network_id, node_id, capability, scope_kind, scope_id)
   );
   CREATE INDEX IF NOT EXISTS idx_node_grants_node ON node_grants(node_id);
+  CREATE INDEX IF NOT EXISTS idx_node_grants_net_cap ON node_grants(network_id, capability, node_id);
 `);
 
 // rules（admin 2026-11-16「节点新增权限可以编辑其他人的 AGENTS.md 的管理权限」）：
 //   节点令牌写**别的节点**的规则文件（AGENTS.md / CLAUDE.md）必须有 rules·edit 覆盖目标；写自己的不需要。
 //   读照旧（read 类工具），人（用户令牌）不受影响。
-export const GRANT_CAPABILITIES = ["schedules", "board", "rules", "permissions"] as const;
+// #5975: 新增两档独立节点生命周期能力（均仅接受 edit，且绝不自动包含在部门/全网管理预设中）：
+//   node_lifecycle  允许创建与启停节点（create_node / clone_node / start_node / stop_node / restart_node）
+//   node_delete     允许删除节点（delete_node，默认关，独立授权）
+export const GRANT_CAPABILITIES = ["schedules", "board", "rules", "permissions", "node_lifecycle", "node_delete"] as const;
 // 第二期（board）：能力与判定 + requirements 读写判定已在同一个 PR 里一起上 ⇒ 现在开闸。
 export const GRANT_CAPABILITIES_PLANNED = [] as const;
 export type GrantCapability = (typeof GRANT_CAPABILITIES)[number];
@@ -81,7 +85,9 @@ export function parseNodeGrants(networkId: string, raw: unknown): GrantValidatio
     }
     const level = g.level ?? "edit";
     if (level !== "read" && level !== "edit") return { ok: false, error: "invalid_level", index: i, message: "level must be read or edit" };
-    if (capability === "permissions" && level !== "edit") return { ok: false, error: "invalid_level", index: i, message: "permissions only accepts edit" };
+    if ((capability === "permissions" || capability === "node_lifecycle" || capability === "node_delete") && level !== "edit") {
+      return { ok: false, error: "invalid_level", index: i, message: `${capability} only accepts edit` };
+    }
     const key = `${capability}|${kind}|${scopeId}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -152,6 +158,69 @@ export function grantLevelForTarget(
 /** 这个节点有没有任何该能力的授权（列表时决定要不要扫全网的计划）。 */
 export function hasAnyGrant(networkId: string, nodeId: string, capability: GrantCapability): boolean {
   return !!db.get("SELECT 1 AS ok FROM node_grants WHERE network_id = ?1 AND node_id = ?2 AND capability = ?3 LIMIT 1", networkId, nodeId, capability);
+}
+
+export type MatchedNodeGrant = {
+  capability: GrantCapability;
+  scope_kind: GrantScopeKind;
+  scope_id: string;
+  level: GrantLevel;
+  granted_by: string | null;
+};
+
+/**
+ * 现查（不缓存）某节点在给定目标（节点或部门）上命中的最宽有效授权，并带出 granted_by 供审计落库。
+ * readonly 模式的节点 edit 降为 read。
+ */
+export function findEffectiveNodeGrant(
+  networkId: string,
+  nodeId: string,
+  capability: GrantCapability,
+  target: { kind: "node"; nodeId: string; departmentId?: string | null } | { kind: "department"; departmentId: string | null },
+  mode?: string | null,
+): MatchedNodeGrant | null {
+  const rows = db.all<{ scope_kind: GrantScopeKind; scope_id: string; level: GrantLevel; granted_by: string | null }>(
+    "SELECT scope_kind, scope_id, level, granted_by FROM node_grants WHERE network_id = ?1 AND node_id = ?2 AND capability = ?3 ORDER BY scope_kind, scope_id",
+    networkId, nodeId, capability,
+  );
+  if (!rows.length) return null;
+  let targetDept: string | null | undefined = target.kind === "department" ? target.departmentId : target.departmentId;
+  let best: MatchedNodeGrant | null = null;
+  for (const r of rows) {
+    let hit = false;
+    if (r.scope_kind === "network") {
+      hit = true;
+    } else if (r.scope_kind === "node") {
+      hit = target.kind === "node" && r.scope_id === target.nodeId;
+    } else if (r.scope_kind === "department") {
+      if (targetDept === undefined && target.kind === "node") {
+        targetDept = db.get<{ department_id: string | null }>(
+          "SELECT department_id FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+          networkId, target.nodeId,
+        )?.department_id ?? null;
+      }
+      hit = !!targetDept && departmentSubtree(networkId, r.scope_id).has(targetDept);
+    }
+    if (!hit) continue;
+    const effectiveLevel: GrantLevel = r.level === "edit" && mode === "readonly" ? "read" : r.level;
+    if (!best || (best.level !== "edit" && effectiveLevel === "edit")) {
+      best = { capability, scope_kind: r.scope_kind, scope_id: r.scope_id, level: effectiveLevel, granted_by: r.granted_by ?? null };
+      if (best.level === "edit") break;
+    }
+  }
+  return best;
+}
+
+/** 列出某节点在某能力下的全部授权行（用于区分「完全没开权限」vs「开了但超范围」）。 */
+export function listNodeGrantsForCapability(
+  networkId: string,
+  nodeId: string,
+  capability: GrantCapability,
+): Array<{ scope_kind: GrantScopeKind; scope_id: string; level: GrantLevel; granted_by: string | null }> {
+  return db.all<{ scope_kind: GrantScopeKind; scope_id: string; level: GrantLevel; granted_by: string | null }>(
+    "SELECT scope_kind, scope_id, level, granted_by FROM node_grants WHERE network_id = ?1 AND node_id = ?2 AND capability = ?3 ORDER BY scope_kind, scope_id",
+    networkId, nodeId, capability,
+  );
 }
 
 // ── 第二期：任务看板（board）─────────────────────────────────────────────
