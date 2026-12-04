@@ -182,6 +182,7 @@ import { neverConsumedExpiryCounters, noteNeverConsumedExpiry, neverConsumeGate,
 import { parentInferCounters } from "./parent-infer.js";
 import { authAbuseSnapshot, noteLoginIpRateLimited, noteLoginLocked, noteRegisterRateLimited } from "./auth-abuse-counters.js";
 import { legacyLicenseField, licenseStateOf } from "./license-state.js";
+import { readStoredAccountQuota } from "./account-quota-store.js";
 import { AVATAR_FIELD, avatarUrl, inspectAvatarImage, isMultipart, isValidAvatarVersion, MAX_AVATAR_BYTES, MAX_AVATAR_STORAGE_BYTES } from "./user-avatar-image.js";
 
 const PORT = resolvePort(process.env.PORT);
@@ -8492,7 +8493,8 @@ return Bun.serve({
                         network_id, created_at, updated_at,
                         config_snapshot, lifecycle_state, avatar_url,
                         display_name, team, tags, description, attrs_revision, permission_mode, owner_user_id,
-                        department_id, peer_allowlist, tool_allowlist, rest_allowlist, inbox_allowlist
+                        department_id, peer_allowlist, tool_allowlist, rest_allowlist, inbox_allowlist,
+                        account_quota
                  FROM nodes WHERE 1=1`;
       const params: any[] = [];
       sql = addAgentNetworkScope(sql, params, restScope, { alias: "alias", nodeId: "node_id" });
@@ -8678,6 +8680,16 @@ return Bun.serve({
         if (!departmentId) return false;                     // 无部门节点只归 owner/admin
         return allowed.has(departmentId);
       };
+      // #5910 PR1 —— account_quota 的可见性：与 workdir 同一套默认拒绝，但**额外排除 viewer**
+      // （v0.2 §4「viewer 一律 null」；workdir 的既有行为不动）。
+      // 说明：department-heads 的 eligibleLeader 已经排除 viewer，真正的漏口是
+      // **被授了部门 manage_nodes（user_grants）的 viewer** —— 那一类能过 canViewWorkdirFor。
+      const canViewAccountQuotaFor = (networkId: string | null, departmentId: string | null): boolean => {
+        if (!canViewWorkdirFor(networkId, departmentId)) return false;
+        if (!networkId || isAdmin) return true;
+        if (!workdirRoleCache.has(networkId)) workdirRoleCache.set(networkId, getUserNetworkRole(restAuth!.userId, networkId));
+        return workdirRoleCache.get(networkId) !== "viewer";
+      };
       const rows = rawRows.map(r => {
         let role: string | null = null;
         const canViewWorkdir = (row: Record<string, any>) => canViewWorkdirFor(row.network_id ?? null, row.department_id ?? null);
@@ -8807,6 +8819,14 @@ return Bun.serve({
           //（"Do you trust the files in this folder? <path>"），而 excerpt 只做 token 脱敏、
           // 不认路径 ⇒ 不裁剪就等于把 workdir 要保护的那类信息从另一条路漏出去。
           // 先按最严口径收（views 不够 ⇒ null），等真机确认提示文本确实不含路径再考虑放开。
+          // #5910 PR1 —— 账号登录态与窗口额度。与 workdir **同一套默认拒绝**口径：
+          // owner/admin 可见；member 只在其管辖部门子树内可见；viewer / 节点令牌 / legacy master ⇒ null。
+          // 没权限时字段就是 null，与「有没有数据」无关。MCP 列表工具、SSE、/api/status 都不带。
+          // 被授 manage_nodes 的 viewer 也不看这一格（v0.2 §4「viewer 一律 null」）；
+          // workdir 的既有行为不动，这里只对这一格显式排除。
+          account_quota: canViewAccountQuotaFor(r.network_id ?? null, r.department_id ?? null)
+            ? readStoredAccountQuota(r.account_quota ?? null)
+            : null,
           prompt_pending: (() => {
             if (!canViewWorkdir(r)) return null;
             const ip = parsedSnapshot?.interactive_prompt;

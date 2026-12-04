@@ -1,0 +1,110 @@
+name: account quota postgres
+
+# #5910 PR1 —— 账号额度列的**独立** PostgreSQL 验收 job。
+#
+# 为什么不放 qa.yml 的 hub-orphan-gates 矩阵：那个 job 要 `changes.full == 'true'`
+# （PR 上只有打 full-qa 标签才会开），而这套断言必须在每次碰到下面这些文件时都跑。
+#
+# 覆盖（负责人 2026-12-01 指定 a–f）：
+#   a 空库启动 / b main 老库加列且整行老列不变 / c 重复启动无建表错误 /
+#   d 真 HTTP report_status 四种写入 + 盐一致 / e 5 个新网络 × 20 个独立 PgAdapter
+#   并发首次生成盐（起跑栅栏 + pg_stat_activity=20，变异必须红）/ f 老代码回滚 + 再起新代码仍可写。
+on:
+  pull_request:
+    paths:
+      - "server/src/db.ts"
+      - "server/src/db-adapter.ts"
+      - "server/src/pg-worker.ts"
+      - "server/src/pg-*.ts"
+      - "server/src/empty-node-sweeper.ts"
+      - "server/src/account-quota-store.ts"
+      - "server/src/account-quota-store.test.ts"
+      - "server/src/account-quota-http.test.ts"
+      - "server/src/tools.ts"
+      - "server/src/server.ts"
+      - "tests/test5910-account-quota-pg/**"
+      - ".github/workflows/account-quota-postgres.yml"
+  push:
+    branches: [main]
+    paths:
+      - "server/src/db.ts"
+      - "server/src/db-adapter.ts"
+      - "server/src/pg-worker.ts"
+      - "server/src/pg-*.ts"
+      - "server/src/empty-node-sweeper.ts"
+      - "server/src/account-quota-store.ts"
+      - "server/src/tools.ts"
+      - "server/src/server.ts"
+      - "tests/test5910-account-quota-pg/**"
+      - ".github/workflows/account-quota-postgres.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  account-quota-postgres:
+    name: account quota postgres (Docker, isolated PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Build the isolated PostgreSQL suite image
+        run: |
+          set -euo pipefail
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            -t anet-test5910-account-quota-pg \
+            -f tests/test5910-account-quota-pg/Dockerfile .
+
+      # 镜像里自带临时 PostgreSQL（127.0.0.1、临时 HOME），不连任何外部服务。
+      # 日志里不打印盐：只有 distinct 数与长度。
+      - name: Run a–f + the salt mutation
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          mkdir -p artifacts .scan-input
+          docker run --rm -e ARTIFACT_DIR=/artifacts -e SCAN_INPUT_DIR=/scan-input \
+            -v "$PWD/artifacts:/artifacts" \
+            -v "$PWD/.scan-input:/scan-input" \
+            anet-test5910-account-quota-pg 2>&1 | tee artifacts/test5910.log
+
+      # 容器以 root 写 /artifacts（postgres 初始化需要 root），upload-artifact 以 runner 用户读，
+      # 不 chown 会 EACCES（第一次 CI 就是这样红的）。
+      - name: Make artifacts readable
+        if: always()
+        run: |
+          mkdir -p artifacts
+          sudo chown -R "$(id -u):$(id -g)" artifacts || true
+
+      # 容器退出后单独再扫一次外层 tee 的 test5910.log（容器内扫的是运行中的同一目录，
+      # 最后几行可能还没 flush）。扫描用的盐由容器写到 artifacts 之外，扫完立刻删除。
+      - name: Scan the tee log once more after the container exits
+        if: always()
+        run: |
+          set -euo pipefail
+          salts="$PWD/.scan-input/salts.txt"
+          if [ ! -s "$salts" ]; then
+            echo "FAIL: no scan-input salts file (the in-container scan cannot be trusted)"; exit 1
+          fi
+          count=$(grep -c . "$salts" || true)
+          echo "salts to scan: $count"
+          if [ "$count" -eq 0 ]; then echo "FAIL: zero salts"; exit 1; fi
+          leaks=0
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            hit=$(grep -cF -- "$s" artifacts/test5910.log 2>/dev/null || true)
+            leaks=$((leaks + ${hit:-0}))
+          done < "$salts"
+          rm -f "$salts"; rmdir "$(dirname "$salts")" 2>/dev/null || true
+          if [ "$leaks" -ne 0 ]; then echo "FAIL: tee log contains $leaks salt occurrence(s)"; exit 1; fi
+          echo "PASS: post-exit tee log scan found 0 salts (scanned $count)"
+
+      - name: Upload the suite log artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: test5910-account-quota-pg-log
+          path: artifacts/
+          if-no-files-found: warn

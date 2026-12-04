@@ -18,6 +18,7 @@ import {
   type SkippedOpenCodeV2Provider,
 } from "./runtime/opencode-v2-native-provider";
 import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
+import { accountQuotaSnapshotForHeartbeat, confirmAccountQuotaSnapshotDelivered, ingestClaudeAccountInfo, ingestClaudeProviderMessage, noteAccountQuotaReportResult, noteClaudeRuntimeEnv } from "./account-quota-collector.js";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
@@ -2268,6 +2269,8 @@ const register = async () => {
     warn(`[register] hub 拒了可选遥测字段(${e instanceof Error ? e.message : String(e)})；去掉遥测重试一次`);
     result = await callCommHub("report_status", withoutOptionalTelemetry(payload));
   }
+  // #5910 —— 每网络盐随返回体下发；记在内存里，下一次心跳用它算指纹。
+  noteAccountQuotaReportResult(result, { serverUrl: COMMHUB_URL, networkId: NETWORK_ID });
   // Server is authoritative: if it told us a canonical alias different
   // from what we just sent, treat that as a snapshot update so the
   // resolver doesn't wait another 30 s to reflect it.
@@ -2448,7 +2451,11 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? opencodeCopresenceSession : undefined;
   const variantReadback = variantSession?.variantConfigReadback
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
-  return callCommHub("report_status", {
+  const snapshotSent = !configApplyDraining;
+  const heartbeatQuota = snapshotSent
+    ? accountQuotaSnapshotForHeartbeat(RUNTIME, { identity: { serverUrl: COMMHUB_URL, networkId: NETWORK_ID } })
+    : { field: {} };
+  const heartbeatResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
     // 我是怎么连到 Hub 的(loopback / https / plain)：Hub 的传输闸门靠这一格判
@@ -2521,7 +2528,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     // #448 —— 分层健康(codex-app-server);旧 Hub 静默丢弃该键,不会拒整份上报。
     // #594 —— 上报用 reportedNodeHealth()(多带 codex_login);上面的 model_auth 闸门仍只看监视器那份。
     ...(reportedNodeHealth() ? { health: reportedNodeHealth() } : {}),
-    config_snapshot: configApplyDraining ? undefined : {
+    config_snapshot: snapshotSent ? {
+      // #5910 —— 账号登录态 + 5h/周窗口（只读遥测；没有读数就不出现）。
+      // #5910 —— 账号额度（只读遥测）：身份要带进快照，双网络时才能找到各自的盐。
+      ...heartbeatQuota.field,
       // #5125 续 —— 上报本节点的工作目录（Hub 的 fork 向导要显示「与源节点共用目录」）。
       // 放快照顶层而不是 flags：flags 参与 config content-match，加键会让旧 Hub 的比对漂移。
       ...workdirSnapshotField(process.cwd()),
@@ -2620,8 +2630,14 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #4150-Build — the agent this node's bound session currently uses.
       ...(reportedAgentCurrent ? { opencode_agent_current: reportedAgentCurrent.agent } : {}),
       ...(catalogEndpoint ? { opencode_server: catalogEndpoint.url } : {}),
-    },
+    } : undefined,
   });
+  // #5910 —— 心跳返回体同样带盐；记在内存里（不落盘、不进日志）。
+  noteAccountQuotaReportResult(heartbeatResult, { serverUrl: COMMHUB_URL, networkId: NETWORK_ID });
+  // 首次 null 的送达确认绑定这一次请求（register / draining 不带快照的上报不确认）。
+  // 不带快照（draining）的这次上报不生成 token、也不确认送达。
+  confirmAccountQuotaSnapshotDelivered(snapshotSent ? heartbeatQuota.nullToken : undefined, heartbeatResult?.ok === true);
+  return heartbeatResult;
 };
 // #672 — flip the dot now, without a task string. The sentence is written
 // by the idle report after this turn, when nothing is in flight.
@@ -4118,6 +4134,9 @@ async function processWithClaude(
       }] }],
     },
   };
+  // #5910 —— 只有 claude runtime 才判断 API Key；用**真正给子进程的那份 env**（options.env），
+  // 不是 process.env（后者可能带着被 claudeSdkChildEnv 剥掉的变量）。
+  if (RUNTIME.startsWith("claude")) noteClaudeRuntimeEnv(options.env);
   const budget = currentMaxBudget();  // RFC-024 — re-read per think for hot-apply
   Object.assign(options.env, ownedManagedChildEnv());
   if (budget > 0) options.maxBudgetUsd = budget;
@@ -4226,11 +4245,15 @@ async function processWithClaude(
         });
         try {
           const messages = query({ prompt, options });
+          // #5910 —— 同一个 query 只问一次账号信息；3s 超时、失败忽略、不阻塞消息循环、不进日志。
+          let accountInfoAsked = false;
           const resultTracker = createClaudeResultTracker<{ m: any; cls: NonNullable<ReturnType<typeof classifyRuntimeResult>> }>();
           evidence?.submitted();
           for await (const message of messages) {
             evidence?.consumed();
             const m = message as any;
+            // #5910 —— 只读：把官方 rate_limit_event 的窗口读数记进进程内状态（不落盘、不进日志）。
+            ingestClaudeProviderMessage(m);
             if (m.type === "stream_event" && m.event?.type === "content_block_delta"
                 && m.event.delta?.type === "text_delta" && typeof m.event.delta.text === "string") {
               stoppedPartial += m.event.delta.text;
@@ -4255,6 +4278,23 @@ async function processWithClaude(
               return authDecision.userText;
             }
             if (m.type === "system" && m.subtype === "init") {
+              if (!accountInfoAsked) {
+                accountInfoAsked = true;
+                const q: any = messages as any;
+                if (typeof q?.accountInfo === "function") {
+                  let timer: ReturnType<typeof setTimeout> | undefined;
+                  void Promise.race([
+                    q.accountInfo(),
+                    new Promise((_, reject) => {
+                      timer = setTimeout(() => reject(new Error("accountInfo timeout")), 3000);
+                      (timer as any)?.unref?.();
+                    }),
+                  ]).then((info: unknown) => {
+                    try { ingestClaudeAccountInfo(info); } catch { /* 只读遥测，失败忽略 */ }
+                  }).catch(() => { /* 失败忽略；节点保持 unknown */ })
+                    .finally(() => { if (timer) clearTimeout(timer); });
+                }
+              }
               claudeSessionId = m.session_id;
               log(`[claude] session=${m.session_id?.slice(0, 8)} model=${MODEL || "(account default)"} attempt=${attempt + 1}`);
               const modelNotice = modelInUseNotice(m, claudeModelLoggedSession);

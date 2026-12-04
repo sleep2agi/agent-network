@@ -21,9 +21,9 @@ import {
 
 const src = readFileSync(join(import.meta.dir, "cli.ts"), "utf8");
 
-/** 心跳上报对象里 `config_snapshot: configApplyDraining ? undefined : { … }` 那一段。 */
+/** 心跳上报对象里 `config_snapshot: snapshotSent ? { … } : undefined` 那一段。 */
 function heartbeatSnapshotRegion(): string {
-  const start = src.indexOf("config_snapshot: configApplyDraining");
+  const start = src.indexOf("config_snapshot: snapshotSent");
   expect(start).toBeGreaterThan(-1);
   // 该函数以 `// #672` 那段注释收尾（见 cli.ts），比数括号稳：snapshot 里全是嵌套字面量。
   const end = src.indexOf("// #672", start);
@@ -101,7 +101,7 @@ describe("接线：心跳 config_snapshot 里真的有这一格", () => {
   });
 
   test("不在顶层 —— 顶层 schema 不认它，会被静默丢弃", () => {
-    const topLevel = src.slice(0, src.indexOf("config_snapshot: configApplyDraining"));
+    const topLevel = src.slice(0, src.indexOf("config_snapshot: snapshotSent"));
     expect(topLevel).not.toContain("launched_by_cli_version");
   });
 

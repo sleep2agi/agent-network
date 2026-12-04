@@ -68,7 +68,12 @@ export function sweepEmptyNodeRows(
     const full = db.all<Record<string, unknown>>(
       `SELECT * FROM nodes WHERE node_id IN (${ids.map((_, i) => `?${i + 1}`).join(",")})`,
       ids,
-    );
+    ).map((row) => {
+      // #5910 PR1 —— `SELECT *` 现在会带出 `account_quota`（掩码邮箱 + 指纹）。删前留证不需要它，
+      // 且这里是**日志**：整体去掉这个键，避免账号信息进日志。
+      const { account_quota: _drop, ...rest } = row as Record<string, unknown>;
+      return rest;
+    });
     console.log(`[commhub empty-node-gc] deleting ${ids.length} placeholder node row(s): ${JSON.stringify(full)}`);
   } catch (e: any) {
     console.log(`[commhub empty-node-gc] backup dump failed, aborting: ${e?.message ?? e}`);

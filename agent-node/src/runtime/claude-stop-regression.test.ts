@@ -18,7 +18,7 @@ function slice(start: string, end: string, scope: string): string {
   return cli.slice(from, to);
 }
 
-type Query = (input: { options: { abortController: AbortController } }) => AsyncIterable<unknown>;
+type Query = (input: { options: { abortController: AbortController } }) => AsyncIterable<unknown> & { accountInfo?: () => Promise<unknown> };
 const noop = () => {};
 
 function setup(query: Query) {
@@ -27,6 +27,8 @@ function setup(query: Query) {
   const stopReply = slice("  } catch (err: any) {", "    // #2028", "  const stopTurn = new UserStoppedTurn(taskId);");
   const state = slice("let currentClaudeAbort:", "// Only actual runtime", "let currentClaudeAbort:");
   const logs: string[] = [];
+  const ingested: unknown[] = [];
+  const accountInfos: unknown[] = [];
   const seams = {
     query, withTimeout, TimeoutError, startIdleWatchdog, isTurnAbort, capacityRetryDecision,
     claudeAuthRetryDecision, claudeThrownErrorDisposition, classifyRuntimeResult,
@@ -34,8 +36,14 @@ function setup(query: Query) {
     claudeMessageShowsExecutedTool: () => false, isRateLimitOrQuotaError: () => false,
     currentClaudeTimeoutMs: () => 0, currentClaudeHardCapMs: () => 0, CLAUDE_MAX_RETRIES: 2,
     MODEL: "", RUNTIME: "claude", claudeSessionId: "", claudeLoginDead: false,
+    claudeModelLoggedSession: "", modelInUseNotice: () => null, writebackSession: () => {},
+    claudeSessionCostTotals: new Map(),
     formatAttemptOutcome: noop, reportTokenUsage: noop, debug: noop,
     log: (line: string) => logs.push(line),
+    // #5910 —— 消息循环里多了一次只读采集（不参与结果）；这个切片在 new Function 里跑，
+    // 必须把这个符号显式喂进来，否则整条 claude 路径会报 "is not defined"。
+    ingestClaudeProviderMessage: (m: unknown) => { ingested.push(m); return false; },
+    ingestClaudeAccountInfo: (info: unknown) => { accountInfos.push(info); return true; },
     // Keep the production retry loop, but don't sleep if the regression reappears.
     setTimeout: (run: () => void) => queueMicrotask(run),
   };
@@ -59,11 +67,13 @@ function setup(query: Query) {
     }
   `);
   const node = new Function(...Object.keys(seams), script + "\nreturn { run, task, interrupt };")(...Object.values(seams));
-  return { ...node, logs } as {
+  return { ...node, logs, ingested, accountInfos } as {
     run(): Promise<string>;
     task(turn: UserStoppedTurn): Promise<unknown>;
     interrupt(): Promise<{ ok: boolean; interrupted: boolean; reason?: string }>;
     logs: string[];
+    ingested: unknown[];
+    accountInfos: unknown[];
   };
 }
 
@@ -118,4 +128,51 @@ test("#5759 idle stop returns no_active_turn after Claude success, failure or us
     }
     expect(await node.interrupt()).toEqual({ ok: false, interrupted: false, reason: "no_active_turn" });
   }
+});
+
+test("#5910 真消息循环（假 SDK 迭代器）把 rate_limit_event 喂给采集", async () => {
+  const event = {
+    type: "rate_limit_event",
+    rate_limit_info: { status: "allowed", rateLimitType: "five_hour", utilization: 0.5 },
+  };
+  const node = setup(async function* () {
+    yield event;
+    yield { type: "result", subtype: "success", result: "ok" };
+  });
+  await node.task(new UserStoppedTurn("task"));
+  expect(node.ingested.some((m: any) => m?.type === "rate_limit_event")).toBe(true);
+});
+
+test("#5910 AccountInfo 接线：假 query 的 system/init 后只调一次 accountInfo，结果进采集", async () => {
+  let accountInfoCalls = 0;
+  const query: any = () => Object.assign(
+    (async function* () {
+      yield { type: "system", subtype: "init", session_id: "sess-1" };
+      yield { type: "result", subtype: "success", result: "ok" };
+    })(),
+    {
+      accountInfo: async () => {
+        accountInfoCalls += 1;
+        return { email: "a@example.com", organization: "org" };
+      },
+    },
+  );
+  const node = setup(query);
+  await node.task(new UserStoppedTurn("task"));
+  // 等宏任务把 Promise.race 的 then 跑完
+  await new Promise((r) => setTimeout(r, 10));
+  expect(accountInfoCalls).toBe(1);
+  expect(node.accountInfos[0]).toEqual({ email: "a@example.com", organization: "org" });
+});
+
+test("#5910 AccountInfo 失败/超时不影响本轮结果", async () => {
+  const query: any = () => Object.assign(
+    (async function* () {
+      yield { type: "system", subtype: "init", session_id: "sess-2" };
+      yield { type: "result", subtype: "success", result: "ok" };
+    })(),
+    { accountInfo: async () => { throw new Error("boom"); } },
+  );
+  const node = setup(query);
+  expect(await node.task(new UserStoppedTurn("task"))).toBe("ok");
 });
