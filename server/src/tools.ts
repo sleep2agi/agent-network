@@ -39,7 +39,7 @@ import { assertNodeActive } from "./lifecycle-guard.js";
 import { pendingInboxCount } from "./inbox-count.js";
 import { resolveInboxCaller } from "./inbox-caller.js";
 import { resolveUserTaskFromSession } from "./rest-identity.js";
-import { getUserNetworkRole, createNetworkTokenForNode } from "./auth.js";
+import { getUserNetworkRole, getEffectiveNetworkRole, isNodeChildTokenId, createNetworkTokenForNode } from "./auth.js";
 import { addAgentNetworkScope, addAgentTimelineScope, addNetworkScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, getUserNetworkIds, resolveRestNetworkScope, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
 import { canMessageAgent, restrictedNetworkIds, RESTRICTED_MEMBER_TOOLS, type AgentRef } from "./agent-access.js";
 import { listedToolFilter, scopeToolsList, type ToolCaller } from "./tool-audience.js";
@@ -446,7 +446,19 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   };
   // MCP-side auth context in the shape network-scope.ts helpers take.
   // null = legacy global-token / open-dev mode (unscoped, allow-all).
-  const mcpAuthCtx = enforceUserId ? { userId: enforceUserId, networkId: enforceNetworkId ?? null } : null;
+  // #5975 红线 ①：在鉴权源头统一构造 isNodeChild；全文件所有调用方角色判定一律经 callerNetworkRole →
+  // getEffectiveNetworkRole(mcpAuthCtx, netId)，node_child 令牌网络角色最高封顶为 member，绝不继承 owner/admin。
+  const mcpIsNodeChild = (): boolean => memoRequest(server, "callerIsNodeChild", () =>
+    callerTokenIsNetwork && callerTokenId ? isNodeChildTokenId(callerTokenId) : false);
+  const mcpAuthCtx = enforceUserId
+    ? {
+        userId: enforceUserId,
+        networkId: enforceNetworkId ?? null,
+        get isNodeChild() { return mcpIsNodeChild(); },
+      }
+    : null;
+  const callerNetworkRole = (netId: string | null | undefined): string | null =>
+    getEffectiveNetworkRole(mcpAuthCtx, netId);
 
   // If enforceNetworkId is set (ntok_), override any client-supplied
   // network_id. #517: for utok_ with no explicit network_id, fall back to
@@ -472,23 +484,6 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   const inboxDeniedReply = (netId: string | null, target: AgentRef, tool: string) => {
     const denial = inboxDenied(netId, target, inboxSender(), `mcp:${tool}`);
     return denial ? { content: [{ type: "text" as const, text: JSON.stringify(denial) }] } : null;
-  };
-
-  // #5975 红线 ①：节点建出的子节点令牌（role='node_child' 或带 delegated_from_node_id）绝不继承人类 owner/admin 角色，最高封顶为 member。
-  const callerIsNodeChild = (): boolean => memoRequest(server, "callerIsNodeChild", () => {
-    if (!callerTokenIsNetwork || !callerTokenId) return false;
-    const row = db.get<{ role: string | null; delegated_from_node_id: string | null }>(
-      "SELECT role, delegated_from_node_id FROM api_tokens WHERE token_id = ?1",
-      callerTokenId,
-    );
-    return row?.role === "node_child" || !!row?.delegated_from_node_id;
-  });
-  const callerNetworkRole = (netId: string | null | undefined): string | null => {
-    if (!enforceUserId || !netId) return null;
-    const raw = getUserNetworkRole(enforceUserId, netId);
-    if (!raw) return null;
-    if (callerIsNodeChild() && (raw === "owner" || raw === "admin")) return "member";
-    return raw;
   };
 
   // Check write access — delegates to the shared canRestWriteNetwork so MCP
@@ -537,7 +532,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       message = memberships.length === 0
         ? "user token has no network memberships; join or create a network first"
         : `user token spans ${memberships.length} networks; pass network_id explicitly (see /api/auth/me networks[].network_id)`;
-    } else if (enforceUserId && !getUserNetworkRole(enforceUserId, netId)) {
+    } else if (enforceUserId && !callerNetworkRole(netId)) {
       error = "access_denied";
       message = "access denied to requested network (not a member)";
     } else {
@@ -716,7 +711,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ network_id: clientNetId, include_pending, query, limit }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!effectiveNetId) return writeDeniedReply(effectiveNetId, "read");
-      const role = enforceUserId ? getUserNetworkRole(enforceUserId, effectiveNetId) : null;
+      const role = callerNetworkRole(effectiveNetId);
       if (enforceUserId && !role) return writeDeniedReply(effectiveNetId, "read");
       // An ntok_ belongs to a node even when it was minted by the network
       // owner. Never inherit the owner's review power through that token.
@@ -744,7 +739,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ skill_id, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!effectiveNetId) return writeDeniedReply(effectiveNetId, "read");
-      const role = enforceUserId ? getUserNetworkRole(enforceUserId, effectiveNetId) : null;
+      const role = callerNetworkRole(effectiveNetId);
       if (enforceUserId && !role) return writeDeniedReply(effectiveNetId, "read");
       const row = db.get<any>(
         `SELECT skill_id, slug, name, description, version, content, status,
@@ -773,7 +768,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ skill_id, decision, note, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (!effectiveNetId) return writeDeniedReply(effectiveNetId, "write");
-      const role = enforceUserId ? getUserNetworkRole(enforceUserId, effectiveNetId) : null;
+      const role = callerNetworkRole(effectiveNetId);
       if (callerTokenIsNetwork || (role !== "owner" && role !== "admin")) return skillHubReply({ ok: false, error: "skill_review_admin_required" });
       const row = db.get<any>(`SELECT status FROM skillhub_skills WHERE skill_id = ?1 AND network_id = ?2`, skill_id, effectiveNetId);
       if (!row) return skillHubReply({ ok: false, error: "skill_not_found" });
@@ -832,11 +827,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   const resolveReadScope = (clientNetId?: string | null): ReadScope => {
     if (!enforceUserId) return { networkId: clientNetId ?? null, networkIds: null };
     if (enforceNetworkId) {
-      const role = getUserNetworkRole(enforceUserId, enforceNetworkId);
+      const role = callerNetworkRole(enforceNetworkId);
       return role ? { networkId: enforceNetworkId, networkIds: null } : { networkId: null, networkIds: [], denied: "not a member of token network" };
     }
     if (clientNetId) {
-      const role = getUserNetworkRole(enforceUserId, clientNetId);
+      const role = callerNetworkRole(clientNetId);
       return role ? withRestriction({ networkId: clientNetId, networkIds: null }) : { networkId: null, networkIds: [], denied: "access denied to requested network" };
     }
     return withRestriction({ networkId: null, networkIds: getReadableNetworkIds() });
@@ -4175,9 +4170,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // to per-field validation. hub-side enforced (dashboard's UI
       // gate is not trusted; curl direct to /mcp is the attack
       // vector). See isAllowedToChangeFlag for the policy details.
-      const callerRole = enforceUserId && effectiveNetId
-        ? getUserNetworkRole(enforceUserId, effectiveNetId)
-        : null;
+      const callerRole = callerNetworkRole(effectiveNetId);
       const secCheck = isAllowedToChangeFlag(callerRole, flags);
       if (secCheck) {
         return {
@@ -7711,7 +7704,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const effectiveNetId = getNetworkId(clientNetId);
       if (!canWrite(effectiveNetId) && enforceUserId) {
         // viewer-level: allow if caller has any role in network
-        const role = getUserNetworkRole(enforceUserId, effectiveNetId || "default");
+        const role = callerNetworkRole(effectiveNetId || "default");
         if (!role) return writeDeniedReply(effectiveNetId, "read");
       }
       const keys = vaultListKeys(effectiveNetId || "default");
@@ -7941,7 +7934,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const effectiveNetId = getNetworkId(clientNetId);
       // viewer access: caller must be member of network (read access)
       if (enforceUserId) {
-        const role = getUserNetworkRole(enforceUserId, effectiveNetId || "default");
+        const role = callerNetworkRole(effectiveNetId || "default");
         if (!role) return writeDeniedReply(effectiveNetId, "read");
       }
       const providers = db.all<any>(
@@ -8080,7 +8073,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ provider_id, model_name, daemon_node_id, limit, network_id: clientNetId }) => {
       const effectiveNetId = getNetworkId(clientNetId);
       if (enforceUserId) {
-        const role = getUserNetworkRole(enforceUserId, effectiveNetId || "default");
+        const role = callerNetworkRole(effectiveNetId || "default");
         if (!role) return writeDeniedReply(effectiveNetId, "read");
       }
       const where: string[] = ["network_id = ?1"];
@@ -8175,7 +8168,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     },
     async (args: { network_id?: string }) => {
       const networkId = getNetworkId(args.network_id);
-      const role = enforceUserId && networkId ? getUserNetworkRole(enforceUserId, networkId) : null;
+      const role = callerNetworkRole(networkId);
       const result = callerTokenIsNetwork
         ? { ok: false, error: "user_token_required" }
         : !enforceUserId || !networkId || !["owner", "admin"].includes(role ?? "")

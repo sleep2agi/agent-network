@@ -148,7 +148,13 @@ export function visibleAgents(userId: string, networkId: string): VisibleAgents 
 export type AgentGroupGrant = { group_id: string; name: string; can_message: boolean };
 export type AgentGroup = { group_id: string; network_id: string; name: string; description: string | null; node_ids: string[]; member_count: number; granted_user_count: number; created_at: string; updated_at: string | null };
 
-/** 该成员被授权的组,展开成节点级授权(只取同网络、仍存在的节点)；同时并入 #5975 授权人代理创建的子节点（走 idx_nodes_created_by_grant）。 */
+/**
+ * 该成员被授权的组,展开成节点级授权(只取同网络、仍存在的节点)；同时并入 #5975 授权人代理创建的子节点
+ * （走 idx_nodes_created_by_grant）。
+ * 安全边界：只有能授出 node_grants 的人（网络 owner/admin、Hub 管理员、或部门负责人）才可能成为
+ * created_by_grant_by，普通受限成员无法调用 PUT /api/nodes/:id/grants，因此该 UNION ALL 不会扩大
+ * 受限成员的可见范围。
+ */
 function groupGrantNodes(networkId: string, userId: string): AgentGrant[] {
   return db.all<{ node_id: string; can_message: number }>(
     `SELECT m.node_id, g.can_message

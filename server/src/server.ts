@@ -74,7 +74,7 @@ import { broadcastVerdict, dispatchVerdict, filterBroadcastByInbox, humanOnlyVer
 import { validateAvatarUrl } from "./avatar-validate.js";
 import { narrowTags, parseStoredTags, validateDescription, validateScalarAttr } from "./node-attrs-validate.js";
 import { daemonDefaultWorkdirRoot } from "./create-node-validate.js";
-import { register, login, resolveToken, tokenRejection, isExpiredSessionToken, sessionIdleDays, listSessions, revokeSession, revokeOtherSessions, getUserNetworks, getUserAllNetworks, createNetwork, deleteNetwork, adminDeleteEmptyNetwork, renameNetwork, changePassword, issueUserToken, getUserTokenMeta, listTokens, createToken, revokeToken, getNetworkMembers, getNetworkHumans, getUserNetworkRole, addNetworkMember, adminCreateUser, listUsersWithMemberships, updateMemberRole, removeNetworkMember, createInvite, joinByInvite, createNetworkTokenForNode, type AuthUser } from "./auth.js";
+import { register, login, resolveToken, tokenRejection, isExpiredSessionToken, sessionIdleDays, listSessions, revokeSession, revokeOtherSessions, getUserNetworks, getUserAllNetworks, createNetwork, deleteNetwork, adminDeleteEmptyNetwork, renameNetwork, changePassword, issueUserToken, getUserTokenMeta, listTokens, createToken, revokeToken, getNetworkMembers, getNetworkHumans, getUserNetworkRole, getEffectiveNetworkRole, addNetworkMember, adminCreateUser, listUsersWithMemberships, updateMemberRole, removeNetworkMember, createInvite, joinByInvite, createNetworkTokenForNode, type AuthUser } from "./auth.js";
 import { abortRename, cleanupCommittedRenameSessions, commitRename, prepareRename, resolveCanonicalAlias } from "./rename.js";
 import { sharedSendDedup, buildDuplicateSendPayload } from "./send_dedup.js";
 import { clientRequestIdFromMeta, idempotentTaskId, idempotentTaskMatches, type StoredIdempotentTask } from "./task-idempotency.js";
@@ -729,11 +729,11 @@ function isActiveGrantorHuman(
   );
 }
 
-function userDeptScopeDenied(req: Request, restAuth: { userId?: string | null; networkId: string | null } | null, node: { network_id?: string | null; department_id?: string | null; created_by_grant_by?: string | null }): Response | null {
+function userDeptScopeDenied(req: Request, restAuth: { userId?: string | null; networkId: string | null; isNodeChild?: boolean } | null, node: { network_id?: string | null; department_id?: string | null; created_by_grant_by?: string | null }): Response | null {
   if (!restAuth?.userId || restAuth.networkId) return null;
   const netId = node.network_id;
   if (!netId) return null;
-  const role = getUserNetworkRole(restAuth.userId, netId);
+  const role = restCallerNetworkRole(restAuth, netId);
   // 2026-11-26（cc123）：管理员也要收窄 —— App 的「管理范围：仅某部门」卡片只对管理员显示，
   // 原来这里放行全部 admin，等于这项设置从来不生效。没有任何部门授权的管理员（默认）仍是全网。
   if (role === "owner") return null;
@@ -764,12 +764,27 @@ function requireTmuxAccess(req: Request, server?: any): Response | null {
 }
 
 // Extract user + network + token-binding identity from request token.
-function resolveRequestAuth(req: Request, options: RequestTokenOptions = {}): { userId: string; networkId: string | null; username: string; tokenName: string | null; tokenId: string | null } | null {
+// #5975 红线 ①：isNodeChild 在鉴权源头统一携带，供 restCallerNetworkRole / network-scope.ts 统一封顶。
+function resolveRequestAuth(req: Request, options: RequestTokenOptions = {}): { userId: string; networkId: string | null; username: string; tokenName: string | null; tokenId: string | null; isNodeChild: boolean } | null {
   const token = requestToken(req, options);
   if (!token) return null;
   const resolved = resolveToken(token);
   if (!resolved) return null;
-  return { userId: resolved.user.user_id, networkId: resolved.networkId, username: resolved.user.username, tokenName: resolved.tokenName, tokenId: resolved.tokenId };
+  return { userId: resolved.user.user_id, networkId: resolved.networkId, username: resolved.user.username, tokenName: resolved.tokenName, tokenId: resolved.tokenId, isNodeChild: !!resolved.isNodeChild };
+}
+
+function restCallerNetworkRole(
+  auth: { userId?: string | null; isNodeChild?: boolean } | null | undefined,
+  networkId: string | null | undefined,
+): string | null {
+  return getEffectiveNetworkRole(auth, networkId);
+}
+
+function resolvedCallerNetworkRole(
+  resolved: { user: { user_id: string }; isNodeChild?: boolean } | null | undefined,
+  networkId: string | null | undefined,
+): string | null {
+  return resolved ? getEffectiveNetworkRole({ userId: resolved.user.user_id, isNodeChild: resolved.isNodeChild }, networkId) : null;
 }
 
 function resolveSideThreadActor(req: Request, auth: ReturnType<typeof resolveRequestAuth>, isAdmin: boolean): SideThreadActor | null {
@@ -2515,7 +2530,7 @@ return Bun.serve({
       if (!authCtx) {
         return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 403 }));
       }
-      const observerRole = getUserNetworkRole(authCtx.userId, observedNetId);
+      const observerRole = restCallerNetworkRole(authCtx, observedNetId);
       if (!observerRole) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
@@ -2577,7 +2592,7 @@ return Bun.serve({
       if (!networkId) {
         return withCors(req, Response.json({ ok: false, error: "network_id required" }, { status: 400 }));
       }
-      const role = getUserNetworkRole(authCtx.userId, networkId);
+      const role = restCallerNetworkRole(authCtx, networkId);
       if (!role) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
@@ -2612,7 +2627,7 @@ return Bun.serve({
         if (!authCtx || !scopedNetId) {
           return withCors(req, Response.json({ ok: false, error: "network-scoped token required for SSE" }, { status: 403 }));
         }
-        const role = getUserNetworkRole(authCtx.userId, scopedNetId);
+        const role = restCallerNetworkRole(authCtx, scopedNetId);
         if (!role) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
         const session = db.get<any>(
           "SELECT 1 FROM sessions WHERE alias = ?1 AND network_id = ?2",
@@ -2680,7 +2695,7 @@ return Bun.serve({
           error: "network_id required (utok has no implicit network; pass ?network_id=<id>)"
         }, { status: 403 }));
       }
-      const utokRole = getUserNetworkRole(authCtx.userId, scopedNetId);
+      const utokRole = restCallerNetworkRole(authCtx, scopedNetId);
       if (!utokRole) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
@@ -3223,7 +3238,7 @@ return Bun.serve({
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       const netId = decodeURIComponent(networkRulesMatch[1]);
       const hubAdmin = resolved.user.role === "admin";
-      const role = getUserNetworkRole(resolved.user.user_id, netId);
+      const role = resolvedCallerNetworkRole(resolved, netId);
       ensureNetworkRulesOnce(db);
       if (req.method === "GET") {
         // A node token resolves to the human who created it, which may be a hub
@@ -3274,7 +3289,7 @@ return Bun.serve({
       const groupId = groupsMatch[2] ? decodeURIComponent(groupsMatch[2]) : null;
       const membersPath = !!groupsMatch[3];
       const hubAdmin = resolved.user.role === "admin";
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       // 受限成员(以及普通成员)看不到组列表:他们只需要看到最终能访问的 Agent。
       if (!hubAdmin && callerRole !== "owner" && callerRole !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
@@ -3341,7 +3356,7 @@ return Bun.serve({
       const netId = decodeURIComponent(taskGrantsMatch[1]);
       const targetUid = decodeURIComponent(taskGrantsMatch[2]);
       const hubAdmin = resolved.user.role === "admin";
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && callerRole !== "owner" && callerRole !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
       }
@@ -3384,7 +3399,7 @@ return Bun.serve({
       const netId = decodeURIComponent(grantsMatch[1]);
       const targetUid = decodeURIComponent(grantsMatch[2]);
       const hubAdmin = resolved.user.role === "admin";
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && callerRole !== "owner" && callerRole !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
       }
@@ -3450,7 +3465,7 @@ return Bun.serve({
       const notMember = () => withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       if (resolved.networkId && resolved.networkId !== netId) return notMember();
       const hubAdmin = isHubAdminCredential(resolved);
-      const role = resolved.networkId ? null : getUserNetworkRole(resolved.user.user_id, netId);
+      const role = resolved.networkId ? null : resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && !role && !resolved.networkId) return notMember();
       if (!db.get("SELECT 1 AS x FROM networks WHERE network_id = ?1", netId)) return withCors(req, Response.json({ ok: false, error: "network_not_found" }, { status: 404 }));
       const canManage = hubAdmin || (!resolved.networkId && (role === "owner" || role === "admin"));
@@ -3488,7 +3503,7 @@ return Bun.serve({
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       const netId = decodeURIComponent(humansMatch[1]);
       if (resolved.networkId && resolved.networkId !== netId) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
-      if (resolved.user.role !== "admin" && !getUserNetworkRole(resolved.user.user_id, netId)) {
+      if (resolved.user.role !== "admin" && !resolvedCallerNetworkRole(resolved, netId)) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
       const humans = getNetworkHumans(netId);
@@ -3513,7 +3528,7 @@ return Bun.serve({
       const netId = decodeURIComponent((deptMatch ?? memberDeptMatch ?? deptSubMatch ?? nodeDeptMatch)![1]);
       if (resolved.networkId && resolved.networkId !== netId) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       const hubAdmin = isHubAdminCredential(resolved);
-      const role = resolved.networkId ? null : getUserNetworkRole(resolved.user.user_id, netId);
+      const role = resolved.networkId ? null : resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && !role && !resolved.networkId) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       if (!db.get("SELECT 1 AS x FROM networks WHERE network_id = ?1", netId)) return withCors(req, Response.json({ ok: false, error: "network_not_found" }, { status: 404 }));
       const canManage = hubAdmin || (!resolved.networkId && (role === "owner" || role === "admin"));
@@ -3702,7 +3717,7 @@ return Bun.serve({
       if (resolved.networkId) return withCors(req, Response.json({ ok: false, error: "humans_only" }, { status: 403 }));
       const netId = decodeURIComponent(chatGroupsMatch[1]);
       const hubAdmin = isHubAdminCredential(resolved);
-      const role = getUserNetworkRole(resolved.user.user_id, netId);
+      const role = resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && !role) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       const canManage = hubAdmin || role === "owner" || role === "admin";
       const gid = chatGroupsMatch[2] ? decodeURIComponent(chatGroupsMatch[2]) : null;
@@ -3803,7 +3818,7 @@ return Bun.serve({
       const resolved = resolveToken(token);
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401 }));
       if (isNodeCredential(resolved)) return userTokenRequired(req);
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       if (!callerRole) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
 
       if (req.method === "GET" && !targetUid) {
@@ -3859,7 +3874,7 @@ return Bun.serve({
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401 }));
       if (isNodeCredential(resolved)) return userTokenRequired(req);
       const netId = url.pathname.split("/")[3];
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       if (!callerRole || !["owner", "admin"].includes(callerRole)) {
         return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
       }
@@ -3936,7 +3951,7 @@ return Bun.serve({
       const network = db.get<any>(`SELECT ${NETWORK_REST_SELECT} FROM networks WHERE network_id = ?1`, networkId);
       if (!network) return withCors(req, Response.json({ ok: false, error: "network not found" }, { status: 404 }));
       // Membership check: must be a member or system admin
-      const viewerRole = getUserNetworkRole(resolved.user.user_id, networkId);
+      const viewerRole = resolvedCallerNetworkRole(resolved, networkId);
       if (resolved.networkId && resolved.networkId !== networkId) {
         return withCors(req, Response.json({ ok: false, error: "access denied" }, { status: 403 }));
       }
@@ -4453,7 +4468,7 @@ return Bun.serve({
       const nodeRef = decodeURIComponent(permModeMatch[1]);
       const node = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; permission_mode: string | null; created_by_grant_by: string | null }>(
         "SELECT node_id, network_id, owner_user_id, permission_mode, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef);
-      const role = node?.network_id ? getUserNetworkRole(restAuth.userId, node.network_id) : null;
+      const role = node?.network_id ? restCallerNetworkRole(restAuth, node.network_id) : null;
       // 看不见这个节点(不在它的网络里)与不存在同一个 404。
       if (!node || !node.network_id || (delegated ? node.network_id !== restAuth.networkId : (!role && !isAdmin))) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       // 节点主人、网络 owner / admin、Hub 管理员及 #5975 授权人能改;部门负责人和别的成员不能(RFC-041 §2.3 / §2.4)。
@@ -4479,7 +4494,7 @@ return Bun.serve({
       const nodeRef = decodeURIComponent(providerSelMatch[1]);
       const node = db.get<{ node_id: string; network_id: string | null }>(
         "SELECT node_id, network_id FROM nodes WHERE node_id = ?1", nodeRef);
-      const role = node?.network_id ? getUserNetworkRole(restAuth.userId, node.network_id) : null;
+      const role = node?.network_id ? restCallerNetworkRole(restAuth, node.network_id) : null;
       if (!node || !node.network_id || (!role && !isAdmin)) {
         // 2026-10-31 —— 外部复核：「当一个选项对应两种修法相反的成因时，它不是选项，是问题的前半句。」
         // 这里 404 同时表示「不存在」与「不在你的可见范围」，两者修法相反（找对节点 vs 申请权限）。
@@ -4547,7 +4562,7 @@ return Bun.serve({
       const nodeRef = decodeURIComponent(providerSelMatch[1]);
       const node = db.get<{ node_id: string; network_id: string | null }>(
         "SELECT node_id, network_id FROM nodes WHERE node_id = ?1", nodeRef);
-      const role = node?.network_id ? getUserNetworkRole(restAuth.userId, node.network_id) : null;
+      const role = node?.network_id ? restCallerNetworkRole(restAuth, node.network_id) : null;
       if (!node || !node.network_id || (!role && !isAdmin)) {
         // 同 GET：404 同时表示「不存在」与「不可见」，两者修法相反，合并是故意的 ⇒ 只说明「有意合并」
         return withCors(req, Response.json({
@@ -4632,7 +4647,7 @@ return Bun.serve({
       const nodeRef3 = decodeURIComponent(toolAllowMatch[1]);
       const node3 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; tool_allowlist: string | null; created_by_grant_by: string | null }>(
         "SELECT node_id, network_id, owner_user_id, tool_allowlist, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef3);
-      const role3 = node3?.network_id ? getUserNetworkRole(restAuth.userId, node3.network_id) : null;
+      const role3 = node3?.network_id ? restCallerNetworkRole(restAuth, node3.network_id) : null;
       if (!node3 || !node3.network_id || (!role3 && !isAdmin)) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       if (!canRestWriteNodeSecurity(restAuth, node3.owner_user_id, role3, isAdmin) && !isActiveGrantorHuman(restAuth, node3.created_by_grant_by, role3, isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only the node's owner or a network owner/admin can change its tool allowlist" }, { status: 403 }));
@@ -4666,7 +4681,7 @@ return Bun.serve({
       const nodeRef4 = decodeURIComponent(restAllowMatch[1]);
       const node4 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; rest_allowlist: string | null; created_by_grant_by: string | null }>(
         "SELECT node_id, network_id, owner_user_id, rest_allowlist, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef4);
-      const role4 = node4?.network_id ? getUserNetworkRole(restAuth.userId, node4.network_id) : null;
+      const role4 = node4?.network_id ? restCallerNetworkRole(restAuth, node4.network_id) : null;
       if (!node4 || !node4.network_id || (!role4 && !isAdmin)) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       if (!canRestWriteNodeSecurity(restAuth, node4.owner_user_id, role4, isAdmin) && !isActiveGrantorHuman(restAuth, node4.created_by_grant_by, role4, isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only the node's owner or a network owner/admin can change its REST allowlist" }, { status: 403 }));
@@ -4707,7 +4722,7 @@ return Bun.serve({
       const nodeRef2 = decodeURIComponent(peerAllowMatch[1]);
       const node2 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; peer_allowlist: string | null; created_by_grant_by: string | null }>(
         "SELECT node_id, network_id, owner_user_id, peer_allowlist, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef2);
-      const role2 = node2?.network_id ? getUserNetworkRole(restAuth.userId, node2.network_id) : null;
+      const role2 = node2?.network_id ? restCallerNetworkRole(restAuth, node2.network_id) : null;
       if (!node2 || !node2.network_id || (!role2 && !isAdmin)) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       if (!canRestWriteNodeSecurity(restAuth, node2.owner_user_id, role2, isAdmin) && !isActiveGrantorHuman(restAuth, node2.created_by_grant_by, role2, isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only the node's owner or a network owner/admin can change its peer allowlist" }, { status: 403 }));
@@ -4726,7 +4741,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const ref = decodeURIComponent(nodeGrantsMatch[1]);
       const gnode = db.get<{ node_id: string; network_id: string | null }>("SELECT node_id, network_id FROM nodes WHERE node_id = ?1", ref);
-      const grole = gnode?.network_id ? getUserNetworkRole(restAuth.userId, gnode.network_id) : null;
+      const grole = gnode?.network_id ? restCallerNetworkRole(restAuth, gnode.network_id) : null;
       if (!gnode || !gnode.network_id || (!grole && !isAdmin)) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       if (req.method === "GET") {
         return withCors(req, Response.json({ ok: true, node_id: gnode.node_id, grants: listNodeGrants(gnode.network_id, gnode.node_id), capabilities: GRANT_CAPABILITIES }));
@@ -4762,7 +4777,7 @@ return Bun.serve({
       const anode = db.get<{ node_id: string; network_id: string | null; department_id: string | null; owner_user_id: string | null; created_by_grant_by: string | null }>(
         "SELECT node_id, network_id, department_id, owner_user_id, created_by_grant_by FROM nodes WHERE node_id = ?1", ref,
       );
-      const arole = anode?.network_id ? getUserNetworkRole(restAuth.userId, anode.network_id) : null;
+      const arole = anode?.network_id ? restCallerNetworkRole(restAuth, anode.network_id) : null;
       if (!anode || !anode.network_id || (!arole && !isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       }
@@ -4788,7 +4803,7 @@ return Bun.serve({
       if (!netId) {
         return withCors(req, Response.json({ ok: false, error: "network_id_required", message: "pass network_id explicitly" }, { status: 400 }));
       }
-      const arole = getUserNetworkRole(restAuth.userId, netId);
+      const arole = restCallerNetworkRole(restAuth, netId);
       if (!arole && !isAdmin) {
         return withCors(req, Response.json({ ok: false, error: "access_denied" }, { status: 403 }));
       }
@@ -4825,7 +4840,7 @@ return Bun.serve({
           capabilities: USER_GRANT_CAPABILITIES, scopes: USER_GRANT_SCOPES, levels: USER_GRANT_LEVELS,
         }));
       }
-      const actorRole = getUserNetworkRole(restAuth.userId, netId);
+      const actorRole = restCallerNetworkRole(restAuth, netId);
       const actorManaged = new Set(managedDepartmentIds(netId, restAuth.userId).flatMap(d => [...departmentSubtree(netId, d)]));
       let body: any;
       try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 })); }
@@ -4894,7 +4909,7 @@ return Bun.serve({
       const nodeRef5 = decodeURIComponent(inboxAllowMatch[1]);
       const node5 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; inbox_allowlist: string | null; created_by_grant_by: string | null }>(
         "SELECT node_id, network_id, owner_user_id, inbox_allowlist, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef5);
-      const role5 = node5?.network_id ? getUserNetworkRole(restAuth.userId, node5.network_id) : null;
+      const role5 = node5?.network_id ? restCallerNetworkRole(restAuth, node5.network_id) : null;
       if (!node5 || !node5.network_id || (delegated ? node5.network_id !== restAuth.networkId : (!role5 && !isAdmin))) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       if (delegated) {
         const reason = permissionManagementDenial(permissionCaller, node5.network_id, node5.node_id)
@@ -4913,7 +4928,7 @@ return Bun.serve({
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = decodeURIComponent(permReportMatch[1]);
-      const role = getUserNetworkRole(restAuth.userId, networkId);
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
       }
@@ -5030,7 +5045,7 @@ return Bun.serve({
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = decodeURIComponent(ledgerMatch[1]);
-      const role = getUserNetworkRole(restAuth.userId, networkId);
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
       }
@@ -5137,7 +5152,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && !role) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network member only" }, { status: 403 }));
       }
@@ -5212,7 +5227,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
       }
@@ -5260,7 +5275,7 @@ return Bun.serve({
       }
       const networkId = resolveRestWriteNetworkId(voiceScope, restAuth, isAdmin);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       const canManage = isAdmin || role === "owner" || role === "admin";
       const canUse = canManage || role === "member";
       if (req.method === "GET") {
@@ -5295,7 +5310,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = resolveRestWriteNetworkId(restScope, restAuth, isAdmin);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && !role) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network member only" }, { status: 403 }));
       }
@@ -5352,7 +5367,7 @@ return Bun.serve({
       }
       const networkId = resolveRestWriteNetworkId(storageScope, restAuth, isAdmin);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       const canManage = isAdmin || role === "owner" || role === "admin";
       if (req.method === "GET") {
         if (!isAdmin && !role) {
@@ -5417,7 +5432,7 @@ return Bun.serve({
       }
       const networkId = resolveRestWriteNetworkId(storageScope, restAuth, isAdmin);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       const canManage = isAdmin || role === "owner" || role === "admin";
       if (!canManage) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
@@ -5443,7 +5458,7 @@ return Bun.serve({
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = decodeURIComponent(envTransportLog[1]);
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
       }
@@ -5795,7 +5810,7 @@ return Bun.serve({
       if (req.method === "GET") {
         const dmNet = url.searchParams.get("network_id") || singleNetworkId(restScope);
         if (!dmNet) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-        if (!getUserNetworkRole(restAuth.userId, dmNet)) {
+        if (!restCallerNetworkRole(restAuth, dmNet)) {
           return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
         }
         if (url.pathname === "/api/dm/threads") {
@@ -7245,7 +7260,7 @@ return Bun.serve({
       if (restAuth?.networkId) {
         taskNetId = restAuth.networkId;
       } else if (body.network_id) {
-        if (restAuth && !isAdmin && !getUserNetworkRole(restAuth.userId, body.network_id)) {
+        if (restAuth && !isAdmin && !restCallerNetworkRole(restAuth, body.network_id)) {
           return reject(withCors(req, Response.json({ ok: false, error: "access denied to requested network" }, { status: 403 })));
         }
         taskNetId = body.network_id;
@@ -8394,7 +8409,7 @@ return Bun.serve({
       // Role for member-脱敏 (admin/owner = full host_telemetry, others = masked)
       let isPrivileged = false;
       if (restAuth?.userId) {
-        const role = getUserNetworkRole(restAuth.userId, effectiveNetId);
+        const role = restCallerNetworkRole(restAuth, effectiveNetId);
         isPrivileged = role === "admin" || role === "owner";
       } else {
         // Network-token caller (no user) — treat as privileged within its network
@@ -8777,7 +8792,7 @@ return Bun.serve({
         if (!restAuth || restAuth.networkId) return false;
         if (isAdmin || (r.owner_user_id && r.owner_user_id === restAuth.userId)) return true;
         if (!r.network_id) return false;
-        if (!netRoles.has(r.network_id)) netRoles.set(r.network_id, getUserNetworkRole(restAuth.userId, r.network_id));
+        if (!netRoles.has(r.network_id)) netRoles.set(r.network_id, restCallerNetworkRole(restAuth, r.network_id));
         const role = netRoles.get(r.network_id) ?? null;
         if (isActiveGrantorHuman(restAuth, r.created_by_grant_by, role, isAdmin)) return true;
         return role === "owner" || role === "admin";
@@ -8789,7 +8804,7 @@ return Bun.serve({
         if (!restAuth || restAuth.networkId || !callerIsHuman) return false;
         if (isAdmin) return true;
         if (!r.network_id) return false;
-        if (!netRoles.has(r.network_id)) netRoles.set(r.network_id, getUserNetworkRole(restAuth.userId, r.network_id));
+        if (!netRoles.has(r.network_id)) netRoles.set(r.network_id, restCallerNetworkRole(restAuth, r.network_id));
         const role = netRoles.get(r.network_id);
         return role === "owner" || role === "admin";
       };
@@ -8808,7 +8823,7 @@ return Bun.serve({
         const netId = networkId;
         if (!netId) return false;
         if (isAdmin) return true;
-        if (!workdirRoleCache.has(netId)) workdirRoleCache.set(netId, getUserNetworkRole(restAuth.userId, netId));
+        if (!workdirRoleCache.has(netId)) workdirRoleCache.set(netId, restCallerNetworkRole(restAuth, netId));
         const role = workdirRoleCache.get(netId);
         if (role === "owner") return true;
         if (!workdirScopeCache.has(netId)) workdirScopeCache.set(netId, userManageScope(netId, restAuth.userId));
@@ -9084,7 +9099,7 @@ return Bun.serve({
         if (!restAuth?.userId) return rows;
         const netIdForScope = singleNetworkId(restScope);
         if (!netIdForScope) return rows;
-        const role = getUserNetworkRole(restAuth.userId, netIdForScope);
+        const role = restCallerNetworkRole(restAuth, netIdForScope);
         // 管理员被授了「仅某部门」也收窄（见 userDeptScopeDenied 同日注释）；默认管理员没有部门授权，下面原样返回。
         if (role === "owner") return rows;
         const scope = userManageScope(netIdForScope, restAuth.userId);
@@ -9335,7 +9350,7 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "node_token_forbidden", message: "this endpoint is for humans (app wizard), not nodes" }, { status: 403 }));
       }
       // 权限只走这一个判定函数（会话标题与目录本身就是敏感信息）。
-      const viewerRole = restAuth.userId && target.network_id ? getUserNetworkRole(restAuth.userId, target.network_id) : null;
+      const viewerRole = restAuth.userId && target.network_id ? restCallerNetworkRole(restAuth, target.network_id) : null;
       const managesTarget = !!(restAuth.userId && target.network_id && target.department_id)
         && managedDepartmentIds(target.network_id, restAuth.userId).includes(target.department_id);
       const verdict = canListOpencodeSessions({
@@ -9390,7 +9405,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const row = getSessionRequest(db, decodeURIComponent(sessionReqMatch[1]));
       if (!row) return withCors(req, Response.json({ ok: false, error: "request_not_found" }, { status: 404 }));
-      const role = getUserNetworkRole(restAuth.userId ?? "", row.network_id);
+      const role = restCallerNetworkRole(restAuth, row.network_id);
       const isOwner = !!row.created_by && row.created_by === restAuth.userId;
       if (!isOwner && !(role === "owner" || role === "admin" || isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "request_not_found" }, { status: 404 }));

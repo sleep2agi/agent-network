@@ -767,6 +767,35 @@ export function getUserNetworkRole(userId: string, networkId: string): string | 
   return row?.role || null;
 }
 
+/**
+ * #5975 红线 ①：单一鉴权源头角色封顶 —— 节点代理创建的子节点令牌（role='node_child' 或带 delegated_from_node_id）
+ * 的网络角色最高只能到 member，绝不继承发起人/创建人的 owner/admin 角色。
+ */
+export function capNetworkRoleForCredential(role: string | null, isNodeChild: boolean): string | null {
+  if (!role) return null;
+  if (isNodeChild && (role === "owner" || role === "admin")) return "member";
+  return role;
+}
+
+/** 按凭证上下文查询有效网络角色（MCP 与 REST 统一出口；isNodeChild 时在源头封顶为 member）。 */
+export function getEffectiveNetworkRole(
+  cred: { userId?: string | null; isNodeChild?: boolean } | null | undefined,
+  networkId: string | null | undefined,
+): string | null {
+  if (!cred?.userId || !networkId) return null;
+  return capNetworkRoleForCredential(getUserNetworkRole(cred.userId, networkId), !!cred.isNodeChild);
+}
+
+/** 判断 tokenId 是否为节点代理创建的子节点令牌（供直调 registerTools 的单测与 MCP 源头统一判定）。 */
+export function isNodeChildTokenId(tokenId: string | null | undefined): boolean {
+  if (!tokenId) return false;
+  const row = db.get<{ role: string | null; delegated_from_node_id: string | null }>(
+    "SELECT role, delegated_from_node_id FROM api_tokens WHERE token_id = ?1",
+    tokenId,
+  );
+  return row?.role === "node_child" || !!row?.delegated_from_node_id;
+}
+
 const MEMBER_ROLES = new Set(["admin", "member", "viewer"]);
 
 /**

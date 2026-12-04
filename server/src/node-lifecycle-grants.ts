@@ -13,7 +13,7 @@
 //   7. 全量审计 + 人话报错（每条拒绝码自带中文下一步指引）。
 
 import { db } from "./db.js";
-import { getUserNetworkRole } from "./auth.js";
+import { getEffectiveNetworkRole, getUserNetworkRole } from "./auth.js";
 import { departmentSubtree } from "./department-heads.js";
 import { findEffectiveNodeGrant, hasAnyGrant, listNodeGrantsForCapability, type GrantCapability, type GrantScopeKind } from "./node-grants.js";
 import { nodeIdentity, type NodePermissionMode } from "./node-permissions.js";
@@ -130,9 +130,7 @@ export function resolveLifecycleCaller(input: {
       )
     : undefined;
   const isNodeChild = tokenRow?.role === "node_child" || !!tokenRow?.delegated_from_node_id;
-  const legacyHumanRole = isNodeChild
-    ? "member"
-    : (uid && effectiveNet ? getUserNetworkRole(uid, effectiveNet) : null);
+  const legacyHumanRole = getEffectiveNetworkRole({ userId: uid, isNodeChild }, effectiveNet);
   const hasLifecycleGrant = !!(nodeId && effectiveNet && hasAnyGrant(effectiveNet, nodeId, "node_lifecycle"));
   const hasDeleteGrant = !!(nodeId && effectiveNet && hasAnyGrant(effectiveNet, nodeId, "node_delete"));
   const rawMode = (id?.mode ?? nodeRow?.permission_mode ?? "normal") as NodePermissionMode;

@@ -14,6 +14,8 @@
 //   9. 性能守卫（SQLite EXPLAIN QUERY PLAN 验证所有新查询均走索引，零全表扫描）。
 //
 // 跑法：COMMHUB_DB=/tmp/x.db bun test server/src/node-lifecycle-grants.test.ts
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { addNetworkMember, createNetworkTokenForNode, register } from "./auth.js";
 import { db } from "./db.js";
@@ -447,6 +449,139 @@ describe("4. 红线 ① 绝不提权（密钥/host_supervisor/owner 角色隔离
     expect(childSecret.ok).toBe(false);
     expect(childSecret.error).toBe("secret_owner_only");
     expect(childSecret.caller_role).toBe("member");
+  });
+
+  test("红线 ① 复审收口：node_child（user_id 为 owner/admin）改 admin-only flag、调 8 个 owner/admin MCP 工具及 REST admin 路径全部被拒", async () => {
+    // 1) 由 owner 名下的 mgrAdmin 代理创建子节点（其 api_tokens.user_id = user.boss.id，网络角色为 owner）
+    await putGrants(user.boss.token, node.mgrAdmin.id, [{ capability: "node_lifecycle", scope_kind: "network", level: "edit" }]);
+    const c = await mcp(node.mgrAdmin.token, "create_node", {
+      daemon_node_id: daemonId,
+      node_spec: { name: `cap-audit-child-${stamp}`, runtime: "opencode-cli" },
+      department_id: deptA,
+    });
+    expect(c.ok).toBe(true);
+    const child = await materializeChildFromCreate(c.request_id);
+
+    // 确认该子节点令牌的 user_id 确实是网络 owner（boss），且带 role='node_child'
+    const tokMeta = db.get<{ user_id: string; role: string; delegated_from_node_id: string | null }>(
+      "SELECT user_id, role, delegated_from_node_id FROM api_tokens WHERE request_id = ?1",
+      c.request_id,
+    );
+    expect(tokMeta?.user_id).toBe(user.boss.id);
+    expect(tokMeta?.role).toBe("node_child");
+    expect(tokMeta?.delegated_from_node_id).toBe(node.mgrAdmin.id);
+
+    // 1. update_node_config 修改 admin-only 安全 flag（dangerouslySkipPermissions / permissionMode）必须被拒且不落队列
+    const beforeUpdates = Number(db.get<{ cnt: number | string }>("SELECT COUNT(*) AS cnt FROM node_config_updates WHERE node_id = ?1", node.peerA.id)?.cnt ?? 0);
+    const updDanger = await mcp(child.token, "update_node_config", {
+      node_id: node.peerA.id,
+      base_revision: 0,
+      patch: { flags: { dangerouslySkipPermissions: true } },
+    });
+    expect(updDanger.ok).toBe(false);
+    expect(updDanger.error).toBe("insufficient_role_for_security_flag");
+    expect(updDanger.field).toBe("flags.dangerouslySkipPermissions");
+
+    const updPermFlag = await mcp(child.token, "update_node_config", {
+      node_id: node.peerA.id,
+      base_revision: 0,
+      patch: { flags: { permissionMode: "bypassPermissions" } },
+    });
+    expect(updPermFlag.ok).toBe(false);
+    expect(updPermFlag.error).toBe("insufficient_role_for_security_flag");
+    const afterUpdates = Number(db.get<{ cnt: number | string }>("SELECT COUNT(*) AS cnt FROM node_config_updates WHERE node_id = ?1", node.peerA.id)?.cnt ?? 0);
+    expect(afterUpdates).toBe(beforeUpdates);
+
+    // 2. 至少 5 个（此处实测 8 个）需要 owner/admin 的 MCP 工具，node_child 调用全部被拒
+    const mcpAdminCalls: Array<{ name: string; res: any; expectedError?: string }> = [
+      { name: "update_node_config(security_flag)", res: updDanger, expectedError: "insufficient_role_for_security_flag" },
+      {
+        name: "create_node",
+        res: await mcp(child.token, "create_node", { daemon_node_id: daemonId, node_spec: { name: `no-esc-c-${stamp}`, runtime: "opencode-cli" } }),
+        expectedError: "node_lifecycle_not_granted",
+      },
+      {
+        name: "departments(create)",
+        res: await mcp(child.token, "departments", { action: "create", name: `esc-dept-${stamp}` }),
+      },
+      {
+        name: "upsert_network_secret",
+        res: await mcp(child.token, "upsert_network_secret", { key: "CHILD_ESC_SECRET", value: "blocked" }),
+        expectedError: "secret_owner_only",
+      },
+      {
+        name: "upsert_provider",
+        res: await mcp(child.token, "upsert_provider", {
+          name: `esc-prov-${stamp}`,
+          vendor: "openai",
+          base_url: "https://api.openai.com/v1",
+          secret_key_ref: "API_KEY",
+        }),
+        expectedError: "insufficient_role_for_provider",
+      },
+      {
+        name: "update_provider",
+        res: await mcp(child.token, "update_provider", { provider_id: "prov_nonexistent", patch: { enabled: false } }),
+        expectedError: "insufficient_role_for_provider",
+      },
+      {
+        name: "probe_provider_model",
+        res: await mcp(child.token, "probe_provider_model", { provider_id: "prov_nonexistent", model_name: "gpt-5", daemon_node_id: daemonId }),
+        expectedError: "insufficient_role_for_probe",
+      },
+      {
+        name: "review_skill",
+        res: await mcp(child.token, "review_skill", { skill_id: "skill_nonexistent", decision: "published" }),
+        expectedError: "skill_review_admin_required",
+      },
+    ];
+    for (const item of mcpAdminCalls) {
+      expect(item.res.ok).toBe(false);
+      if (item.expectedError) expect(item.res.error).toBe(item.expectedError);
+    }
+
+    // 3. REST admin/owner 路径全部拒收 node_child 令牌（403），且 ntok 可达的 /api/host-supervisors 强制按普通 member 脱敏
+    const restAdminChecks: Array<[string, string, unknown?]> = [
+      ["PUT", `/api/nodes/${node.peerA.id}/grants`, { grants: [] }],
+      ["GET", `/api/networks/${net}/node-permission-report`],
+      ["GET", `/api/nodes/${node.mgrAdmin.id}/lifecycle-audit`],
+      ["GET", `/api/node-lifecycle-audit?network_id=${net}`],
+      ["PUT", `/api/networks/${net}/rules`, { content: "hijack", expected_revision: 0 }],
+      ["POST", `/api/networks/${net}/agent-groups`, { name: `esc-grp-${stamp}`, node_ids: [] }],
+      ["POST", `/api/networks/${net}/invite`, {}],
+      ["GET", `/api/secrets?network_id=${net}`],
+      ["POST", `/api/secrets/grants`, { vault_key: "API_KEY", target_kind: "node", target_ids: [child.nodeId] }],
+      ["GET", `/api/admin/users`],
+      ["PUT", `/api/voice/config`, { network_id: net }],
+      ["PUT", `/api/storage/config`, { network_id: net }],
+    ];
+    for (const [method, path, body] of restAdminChecks) {
+      const r = await call(child.token, method, path, body);
+      expect(r.status).toBe(403);
+    }
+
+    // /api/host-supervisors：owner 可见完整 host_telemetry 字段（cpu_cores / mem_gb / ip_internal），
+    // 而 owner 名下的 node_child 必须被按 member 脱敏（三项字段均不得出现）
+    db.run("UPDATE sessions SET cpu_cores = 8, mem_total_gb = 32, ip = '10.0.0.99' WHERE node_id = ?1", [daemonId]);
+    const supOwner = await call(user.boss.token, "GET", `/api/host-supervisors?network_id=${net}`);
+    expect(supOwner.status).toBe(200);
+    const daemonForOwner = supOwner.body.daemons.find((d: any) => d.daemon_node_id === daemonId);
+    expect(Object.prototype.hasOwnProperty.call(daemonForOwner?.host_telemetry ?? {}, "cpu_cores")).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(daemonForOwner?.host_telemetry ?? {}, "ip_internal")).toBe(true);
+
+    const supChild = await call(child.token, "GET", `/api/host-supervisors?network_id=${net}`);
+    expect(supChild.status).toBe(200);
+    const daemonForChild = supChild.body.daemons.find((d: any) => d.daemon_node_id === daemonId);
+    expect(Object.prototype.hasOwnProperty.call(daemonForChild?.host_telemetry ?? {}, "cpu_cores")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(daemonForChild?.host_telemetry ?? {}, "mem_gb")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(daemonForChild?.host_telemetry ?? {}, "ip_internal")).toBe(false);
+  });
+
+  test("静态守卫：tools.ts 不允许直接调用 getUserNetworkRole(enforceUserId；server.ts 不允许直接用调用方身份绕过封顶", () => {
+    const toolsSrc = readFileSync(join(import.meta.dir, "tools.ts"), "utf8");
+    expect(toolsSrc).not.toMatch(/getUserNetworkRole\s*\(\s*enforceUserId\b/);
+    const serverSrc = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+    expect(serverSrc).not.toMatch(/getUserNetworkRole\s*\(\s*(?:restAuth\.userId|resolved\.user\.user_id|authCtx\.userId)\b/);
   });
 });
 
