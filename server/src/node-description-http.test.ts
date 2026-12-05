@@ -119,3 +119,207 @@ describe("node description is visible to other nodes", () => {
     expect(blank.profile.description).toBeNull();
   });
 });
+
+describe("#5945 get_session_status network_id isolation and legacy compatibility", () => {
+  const sharedAlias = `shared-node-${stamp}`;
+  const onlyInBAlias = `only-b-node-${stamp}`;
+  const uniqueInBAlias = `unique-b-node-${stamp}`;
+  const onlyInCAlias = `only-c-node-${stamp}`;
+  let multiUserToken = "";
+  let singleNetBUserToken = "";
+  let netA = "";
+  let netB = "";
+  let netC = "";
+  let nodeA: Node;
+  let nodeB: Node;
+  let nodeOnlyB: Node;
+  let nodeUniqueB: Node;
+  let nodeOnlyC: Node;
+
+  beforeAll(async () => {
+    const { addNetworkMember, createNetwork, createNetworkTokenForNode, register } = await import("./auth.js");
+
+    // Multi-network user owns netA (default) and netB (created).
+    const multi = register(`multi_5945_${stamp}`, "Multi5945!x");
+    expect(multi.ok).toBe(true);
+    multiUserToken = multi.token!;
+    netA = multi.network_id!;
+    const createdB = createNetwork(multi.user!.user_id, `netB-${stamp}`);
+    expect(createdB.ok).toBe(true);
+    netB = (createdB as any).network?.network_id ?? (createdB as any).network_id;
+    expect(typeof netB).toBe("string");
+
+    // Single-network user belongs ONLY to netB (for legacy auto-resolve check).
+    // Register creates a personal network; create a fresh member user and remove its own or use addNetworkMember?
+    // Wait: register() auto-creates a personal network, so remove that personal network or verify single-network membership!
+    const single = register(`single_5945_${stamp}`, "Single5945!x");
+    expect(single.ok).toBe(true);
+    singleNetBUserToken = single.token!;
+    const singleOwnNet = single.network_id!;
+    expect(addNetworkMember(netB, single.user!.user_id, "member", multi.user!.user_id, { agentAccess: "all" }).ok).toBe(true);
+    // Remove singleUser from its auto-created personal network so it belongs ONLY to netB.
+    db.run("DELETE FROM network_members WHERE user_id = ?1 AND network_id = ?2", [single.user!.user_id, singleOwnNet]);
+
+    // Unauthorized network netC owned by an unrelated user.
+    const outsider = register(`outsider_5945_${stamp}`, "Outsider5945!x");
+    expect(outsider.ok).toBe(true);
+    netC = outsider.network_id!;
+
+    const seedNode = async (ownerId: string, netId: string, alias: string, suffix: string, status: string, task: string, desc: string): Promise<Node> => {
+      const nodeId = `n_5945_${suffix}_${stamp}`;
+      const minted = createNetworkTokenForNode(ownerId, netId, alias, nodeId);
+      expect(minted.ok).toBe(true);
+      db.run(
+        `INSERT OR IGNORE INTO nodes (node_id, node_name, alias, runtime, network_id) VALUES (?1, ?2, ?2, 'claude-agent-sdk', ?3)`,
+        [nodeId, alias, netId],
+      );
+      db.run(`UPDATE nodes SET description = ?1 WHERE node_id = ?2`, [desc, nodeId]);
+      const rep = await tool(minted.token!, "report_status", {
+        resume_id: `sdk-${nodeId}`,
+        alias,
+        status,
+        task,
+        server: `srv-${suffix}`,
+        node_id: nodeId,
+        network_id: netId,
+      });
+      expect(rep.ok).toBe(true);
+      return { alias, nodeId, token: minted.token! };
+    };
+
+    nodeA = await seedNode(multi.user!.user_id, netA, sharedAlias, "a", "working", "task-in-netA", "desc-in-netA");
+    nodeB = await seedNode(multi.user!.user_id, netB, sharedAlias, "b", "blocked", "task-in-netB", "desc-in-netB");
+    // Also seed the same sharedAlias in unauthorized netC to verify ambiguity never leaks netC.
+    await seedNode(outsider.user!.user_id, netC, sharedAlias, "c_shared", "working", "task-in-netC", "desc-in-netC");
+    nodeOnlyB = await seedNode(multi.user!.user_id, netB, onlyInBAlias, "onlyb", "working", "task-only-B", "desc-only-B");
+    nodeUniqueB = await seedNode(multi.user!.user_id, netB, uniqueInBAlias, "uniq_b", "working", "task-uniq-B", "desc-uniq-B");
+    nodeOnlyC = await seedNode(outsider.user!.user_id, netC, onlyInCAlias, "onlyc", "working", "task-only-C", "desc-only-C");
+
+    // Seed distinct inbox_pending counts & completions per network for sharedAlias.
+    expect((await tool(multiUserToken, "send_task", { alias: sharedAlias, task: "a-msg-1", network_id: netA })).ok).toBe(true);
+    expect((await tool(multiUserToken, "send_task", { alias: sharedAlias, task: "a-msg-2", network_id: netA })).ok).toBe(true);
+    for (let i = 1; i <= 5; i++) {
+      expect((await tool(multiUserToken, "send_task", { alias: sharedAlias, task: `b-msg-${i}`, network_id: netB })).ok).toBe(true);
+    }
+    expect((await tool(nodeA.token, "report_completion", { alias: sharedAlias, task: "comp-netA", result: "doneA", network_id: netA })).ok).toBe(true);
+    expect((await tool(nodeB.token, "report_completion", { alias: sharedAlias, task: "comp-netB-1", result: "doneB1", network_id: netB })).ok).toBe(true);
+    expect((await tool(nodeB.token, "report_completion", { alias: sharedAlias, task: "comp-netB-2", result: "doneB2", network_id: netB })).ok).toBe(true);
+
+    // Seed uniqueInBAlias in netB (1 real inbox + 1 completion), PLUS cross-network & wrong-node_id contamination traps:
+    // - stale inbox + completion under netA with the same alias (no session in netA);
+    // - stale inbox under netB with a DIFFERENT node_id.
+    expect((await tool(multiUserToken, "send_task", { alias: uniqueInBAlias, task: "uniqb-msg-1", network_id: netB })).ok).toBe(true);
+    expect((await tool(nodeUniqueB.token, "report_completion", { alias: uniqueInBAlias, task: "comp-uniqB", result: "doneUniqB", network_id: netB })).ok).toBe(true);
+    db.run(
+      `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, acked, network_id)
+       VALUES (?1, ?2, ?3, 'task', 'normal', 'stale-in-netA', 'hub', 0, ?4)`,
+      [`stale_inbox_a_${stamp}`, uniqueInBAlias, `n_old_a_${stamp}`, netA],
+    );
+    db.run(
+      `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, acked, network_id)
+       VALUES (?1, ?2, ?3, 'task', 'normal', 'stale-other-node-in-netB', 'hub', 0, ?4)`,
+      [`stale_inbox_b_other_${stamp}`, uniqueInBAlias, `n_other_b_${stamp}`, netB],
+    );
+    db.run(
+      `INSERT INTO completions (id, session_name, task, result, network_id)
+       VALUES (?1, ?2, 'stale-comp-netA', 'oldA', ?3)`,
+      [`stale_comp_a_${stamp}`, uniqueInBAlias, netA],
+    );
+  }, 30_000);
+
+  test("multi-network user token with explicit network_id targets the exact network without cross-network bleed", async () => {
+    const rA = await tool(multiUserToken, "get_session_status", { alias: sharedAlias, network_id: netA });
+    expect(rA.ok).toBe(true);
+    expect(rA.session?.network_id).toBe(netA);
+    expect(rA.session?.node_id).toBe(nodeA.nodeId);
+    expect(rA.session?.server).toBe("srv-a");
+    expect(rA.profile?.description).toBe("desc-in-netA");
+    expect(rA.inbox_pending).toBe(2);
+    expect(rA.recent_completions.map((c: any) => c.task)).toEqual(["comp-netA"]);
+
+    const rB = await tool(multiUserToken, "get_session_status", { alias: sharedAlias, network_id: netB });
+    expect(rB.ok).toBe(true);
+    expect(rB.session?.network_id).toBe(netB);
+    expect(rB.session?.node_id).toBe(nodeB.nodeId);
+    expect(rB.session?.server).toBe("srv-b");
+    expect(rB.profile?.description).toBe("desc-in-netB");
+    expect(rB.inbox_pending).toBe(5);
+    expect(rB.recent_completions.map((c: any) => c.task).sort()).toEqual(["comp-netB-1", "comp-netB-2"]);
+  });
+
+  test("unauthorized network_id is denied (SEC-1) and non-existent alias in target network does not leak sibling network", async () => {
+    const denied = await tool(multiUserToken, "get_session_status", { alias: onlyInCAlias, network_id: netC });
+    expect(denied.ok).toBe(false);
+    expect(denied.error).toBe("access denied to requested network");
+
+    const missInA = await tool(multiUserToken, "get_session_status", { alias: onlyInBAlias, network_id: netA });
+    expect(missInA.ok).toBe(true);
+    expect(missInA.session ?? null).toBeNull();
+    expect(missInA.profile).toBeNull();
+    expect(missInA.inbox_pending).toBe(0);
+    expect(missInA.recent_completions).toEqual([]);
+  });
+
+  test("node token remains strictly bound to its own network even if a foreign network_id is passed", async () => {
+    // nodeA (bound to netA) passes netB: must stay pinned to netA, never leak netB's same-alias node.
+    const sameAlias = await tool(nodeA.token, "get_session_status", { alias: sharedAlias, network_id: netB });
+    expect(sameAlias.ok).toBe(true);
+    expect(sameAlias.session?.network_id).toBe(netA);
+    expect(sameAlias.session?.node_id).toBe(nodeA.nodeId);
+    expect(sameAlias.profile?.description).toBe("desc-in-netA");
+    expect(sameAlias.inbox_pending).toBe(2);
+
+    // nodeA (bound to netA) queries an alias that only exists in netB: must return empty, zero cross-network leak.
+    const foreignOnly = await tool(nodeA.token, "get_session_status", { alias: onlyInBAlias, network_id: netB });
+    expect(foreignOnly.ok).toBe(true);
+    expect(foreignOnly.session ?? null).toBeNull();
+    expect(foreignOnly.profile).toBeNull();
+    expect(foreignOnly.inbox_pending).toBe(0);
+    expect(foreignOnly.recent_completions).toEqual([]);
+  });
+
+  test("legacy callers omitting network_id: ambiguous multi-network returns error+networks; unique-network scopes counts to that session; single-net & node tokens unchanged", async () => {
+    // 1) Multi-network user token omitting network_id when alias exists in >1 readable network → ambiguity error listing ONLY authorized networks (never netC).
+    const ambig = await tool(multiUserToken, "get_session_status", { alias: sharedAlias });
+    expect(ambig.ok).toBe(false);
+    expect(ambig.error).toBe("这个名字在多个网络里都有，请带上 network_id");
+    expect(Array.isArray(ambig.networks)).toBe(true);
+    expect(ambig.networks.map((n: any) => n.network_id).sort()).toEqual([netA, netB].sort());
+    for (const item of ambig.networks) {
+      expect(typeof item.network_id).toBe("string");
+      expect(typeof item.name).toBe("string");
+      expect(item.name.length).toBeGreaterThan(0);
+    }
+    expect(ambig.networks.some((n: any) => n.network_id === netC)).toBe(false);
+
+    // 2) Multi-network user token omitting network_id when alias exists in ONLY ONE readable network (netB):
+    // returns normally AND scopes inbox_pending & recent_completions strictly to netB (+ session.node_id), ignoring netA/other-node rows.
+    const uniqueRes = await tool(multiUserToken, "get_session_status", { alias: uniqueInBAlias });
+    expect(uniqueRes.ok).toBe(true);
+    expect(uniqueRes.session?.network_id).toBe(netB);
+    expect(uniqueRes.session?.node_id).toBe(nodeUniqueB.nodeId);
+    expect(uniqueRes.profile?.description).toBe("desc-uniq-B");
+    expect(uniqueRes.inbox_pending).toBe(1);
+    expect(uniqueRes.recent_completions.map((c: any) => c.task)).toEqual(["comp-uniqB"]);
+
+    // 3) Single-network user token omitting network_id automatically resolves to netB.
+    const singleRes = await tool(singleNetBUserToken, "get_session_status", { alias: sharedAlias });
+    expect(singleRes.ok).toBe(true);
+    expect(singleRes.session?.network_id).toBe(netB);
+    expect(singleRes.session?.node_id).toBe(nodeB.nodeId);
+    expect(singleRes.profile?.description).toBe("desc-in-netB");
+    expect(singleRes.inbox_pending).toBe(5);
+
+    // 4) Node token omitting network_id stays bound to netA.
+    const nodeRes = await tool(nodeA.token, "get_session_status", { alias: sharedAlias });
+    expect(nodeRes.ok).toBe(true);
+    expect(nodeRes.session?.network_id).toBe(netA);
+    expect(nodeRes.session?.node_id).toBe(nodeA.nodeId);
+
+    // 5) Unauthorized network netC is never visible even when omitting network_id.
+    const noLeakC = await tool(multiUserToken, "get_session_status", { alias: onlyInCAlias });
+    expect(noLeakC.ok).toBe(true);
+    expect(noLeakC.session ?? null).toBeNull();
+    expect(noLeakC.profile).toBeNull();
+  });
+});

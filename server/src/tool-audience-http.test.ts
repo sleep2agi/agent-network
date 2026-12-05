@@ -261,7 +261,11 @@ describe("bytes per role (#476 ceilings stay meaningful per role)", () => {
   // Node-only schema addition (user unchanged 60,023 B); existing LLM-facing report_status descriptions
   // stay untouched (claude-code calls report_status directly). Measured delta: +203 B
   // (node 65,178 -> 65,381 B; all 90,223 -> 90,426 B). Budget only this measured addition (~170 B margin).
-  const CEILINGS = { node: 65_550, user: 60_500, all: 90_600 } as const;
+  // 2026-12-02 — #5945 adds optional `network_id` (with LLM-facing describe) to `get_session_status`
+  // without deleting `alias`'s describe or any other tool's description. Measured delta: +128 B
+  // (node 65,526 -> 65,654 B, +104 B over 65,550; all 90,571 -> 90,699 B, +99 B over 90,600;
+  // user 60,023 -> 60,151 B, still under 60,500). Budget only this measured +128 B addition.
+  const CEILINGS = { node: 65_680, user: 60_500, all: 90_730 } as const;
   const MARGIN_FLOOR = 100;
   test("node / user / all", async () => {
     const node = await listTools(T.node_normal);

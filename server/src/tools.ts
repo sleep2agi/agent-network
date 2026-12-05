@@ -2215,32 +2215,81 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     }
   );
 
+  // #5945 — Optional `network_id` disambiguates same-alias nodes across multi-network user tokens.
+  // When `network_id` is omitted:
+  //   - node token (`ntok`): strictly bound to `enforceNetworkId` (client `network_id` cannot escape);
+  //   - single-network user token: auto-resolves to that sole network;
+  //   - multi-network user token: if >1 readable network has a session with this alias, return an ambiguity
+  //     error listing only authorized networks; if unique, scope pending/recent strictly to that session's
+  //     network_id (and node_id for inbox) so counts never aggregate across networks.
   server.tool(
     "get_session_status",
     "Get detailed status of a specific session by alias; profile.description = its role.",
-    { alias: z.string().min(1).max(200).describe("Session alias") },
-    async ({ alias }) => {
-      const readScope = resolveReadScope(null);
+    {
+      alias: z.string().min(1).max(200).describe("Session alias"),
+      network_id: z.string().max(200).optional().describe("Optional. Which network, when the alias exists in more than one."),
+    },
+    async ({ alias, network_id: netId }) => {
+      const readScope = resolveReadScope(netId);
       if (readScope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: readScope.denied }) }] };
-      console.log(`[${ts()}] hub → get_session_status: ${alias}`);
+      console.log(`[${ts()}] hub → get_session_status: ${alias}${readScope.networkId ? " net=" + readScope.networkId.slice(0, 12) : ""}`);
       const sessionParams: any[] = [alias];
       let sessionSql = "SELECT * FROM sessions WHERE alias = ?1";
       sessionSql = addAgentNetworkScope(sessionSql, sessionParams, readScope, { alias: "alias", nodeId: "node_id" });
-      const session = db.get(sessionSql, ...sessionParams);
+      const matchedSessions = db.all<any>(sessionSql, ...sessionParams);
+      if (!readScope.networkId && matchedSessions.length > 1) {
+        const distinctNetIds = [...new Set(
+          matchedSessions.map((s: any) => s?.network_id).filter((id: unknown): id is string => typeof id === "string" && !!id),
+        )].sort();
+        if (distinctNetIds.length > 1) {
+          const placeholders = distinctNetIds.map((_, i) => `?${i + 1}`).join(", ");
+          const netRows = db.all<{ network_id: string; network_name: string }>(
+            `SELECT network_id, network_name FROM networks WHERE network_id IN (${placeholders})`,
+            ...distinctNetIds,
+          );
+          const nameById = new Map(netRows.map((r) => [r.network_id, r.network_name]));
+          const networks = distinctNetIds.map((id) => ({
+            network_id: id,
+            name: nameById.get(id) ?? id,
+          }));
+          return {
+            content: [{
+              type: "text" as const,
+              text: JSON.stringify({
+                ok: false,
+                error: "这个名字在多个网络里都有，请带上 network_id",
+                networks,
+              }),
+            }],
+          };
+        }
+      }
+      const session = matchedSessions[0] ?? null;
+
+      // Narrow inbox_pending and recent_completions to the resolved session's network_id
+      // (and node_id on inbox when present), preserving agentRestriction fail-closed semantics.
+      const sessionNetId = typeof session?.network_id === "string" && session.network_id ? session.network_id : null;
+      const sessionScope: ReadScope = sessionNetId
+        ? { ...readScope, networkId: sessionNetId, networkIds: null }
+        : readScope;
+      const sid = session?.node_id;
 
       const pendingParams: any[] = [alias];
       let pendingSql = "SELECT COUNT(*) as cnt FROM inbox WHERE session_name = ?1 AND acked = 0";
-      pendingSql = addReadScope(pendingSql, pendingParams, readScope);
+      pendingSql = addReadScope(pendingSql, pendingParams, sessionScope);
+      if (typeof sid === "string" && sid) {
+        pendingParams.push(sid);
+        pendingSql += ` AND (node_id = ?${pendingParams.length} OR node_id IS NULL)`;
+      }
       const pending = db.get<{ cnt: number }>(pendingSql, ...pendingParams);
 
       const recentParams: any[] = [alias];
       let recentSql = "SELECT * FROM completions WHERE session_name = ?1";
-      recentSql = addReadScope(recentSql, recentParams, readScope);
+      recentSql = addReadScope(recentSql, recentParams, sessionScope);
       recentSql += " ORDER BY completed_at DESC LIMIT 5";
       const recent = db.all(recentSql, ...recentParams);
 
       // admin 2026-11-15 —— 节点的「名片」:职责介绍整段 + 展示名 / 团队 / 标签(都是给别人看的,不是它自己的 AGENTS.md)。
-      const sid = (session as any)?.node_id;
       const node = typeof sid === "string" && sid
         ? db.get<any>("SELECT display_name, team, tags, description FROM nodes WHERE node_id = ?1", sid)
         : null;
