@@ -1630,15 +1630,33 @@ export async function handleCreateNodeDoorbell(
   // ("noop_not_my_child"), the hub never finalized state, and the
   // child process kept running. The fix is to mint the same string the
   // hub uses — request_id is in scope here.
+  let createEpoch: number | null = null;
+  let stopDaemonMod: typeof import("./stop-daemon.js") | null = null;
   if (childPid > 0 && typeof req.node_spec.name === "string") {
     try {
       const child_node_id = `node_${request_id.replace(/^cr_/, "")}`;
-      const { recordSpawnedChild } = await import("./stop-daemon.js");
-      recordSpawnedChild(child_node_id, req.node_spec.name, childPid);
+      stopDaemonMod = await import("./stop-daemon.js");
+      createEpoch = stopDaemonMod.recordSpawnedChild(child_node_id, req.node_spec.name, childPid);
     } catch (e: any) {
       deps.warn(`[create-node] childrenMap record failed (stop-daemon won't see this child): ${e?.message || e}`);
     }
   }
+  // #5943 — if a stop_node / delete_node / start_node doorbell supersedes this
+  // create generation while the +5s liveness check is pending, stand down
+  // immediately instead of reporting a bogus `runtime_capability_check_failed`
+  // (which would wipe the restarted PID from childrenMap and cause Hub to revoke
+  // the child's ntok_). Since the child process already passed post-spawn kill-0
+  // and was stopped/restarted/deleted intentionally, still send the idempotent
+  // `status: "started"` ack (never mutating childrenMap or reaping newer generations).
+  const isLifecycleSuperseded = (): boolean =>
+    createEpoch !== null && stopDaemonMod !== null
+    && stopDaemonMod.getChildLifecycleEpoch(childNodeIdForMap) !== createEpoch;
+  const ackSupersededCreate = async (stage: string): Promise<void> => {
+    deps.log(`[create-node] +${Date.now() - launchedAt}ms ${stage} superseded by newer lifecycle action for ${childNodeIdForMap}; acking 'started' without capability fail-fast`);
+    await deps.callCommHub("ack_create_request", {
+      request_id, status: "started", child_pid: childPid,
+    }).catch((e: any) => deps.warn(`[create-node] superseded started ack failed: ${e?.message || e}`));
+  };
 
   // RFC-026 §9.3 D2 / #338 PR3 — capability fail-fast.
   // Survives-5-seconds is the real "started" signal: the existing kill-0
@@ -1654,16 +1672,35 @@ export async function handleCreateNodeDoorbell(
   // request failed with the right reason (audit_log "daemon_capability_lied"
   // surfaces the gap between declaration and reality).
   const FAIL_FAST_MS = deps.capabilityCheckMs ?? 5_000;
-  await new Promise<void>(resolve => setTimeout(resolve, FAIL_FAST_MS));
+  if (createEpoch !== null && stopDaemonMod !== null) {
+    const waited = await stopDaemonMod.waitForTimeoutOrLifecycleChange(childNodeIdForMap, createEpoch, FAIL_FAST_MS);
+    if (waited.superseded) {
+      await ackSupersededCreate("capability check");
+      return;
+    }
+  } else {
+    await new Promise<void>(resolve => setTimeout(resolve, FAIL_FAST_MS));
+  }
   if (opencodeCopresence) {
     // A still-running launcher is not proof of runtime readiness.
     const deadline = launchedAt + (deps.capabilityCheckMs === undefined ? OPENCODE_START_TIMEOUT_MS : FAIL_FAST_MS);
-    while (!launcherExit && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+    while (!launcherExit && Date.now() < deadline) {
+      if (isLifecycleSuperseded()) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    if (isLifecycleSuperseded()) {
+      await ackSupersededCreate("OpenCode capability check");
+      return;
+    }
     const ex = launcherExit as { code: number | null; signal: NodeJS.Signals | null } | null;
     const health = successfulLauncherExit(ex)
       ? await waitForLaunchHealth(childDir, childCfgPath, launchedAt, deadline)
       : inspectLaunchHealth(childDir, childCfgPath, launchedAt);
-    const { forgetSpawnedChildIfPid, recordSpawnedChild } = await import("./stop-daemon.js");
+    if (isLifecycleSuperseded()) {
+      await ackSupersededCreate("OpenCode capability check (post-health)");
+      return;
+    }
+    const { forgetSpawnedChildIfPid, recordSpawnedChild } = stopDaemonMod ?? await import("./stop-daemon.js");
     forgetSpawnedChildIfPid(childNodeIdForMap, childPid);
     if (successfulLauncherExit(ex) && health.ok) {
       recordSpawnedChild(childNodeIdForMap, req.node_spec.name, health.bridgePid);
@@ -1698,19 +1735,34 @@ export async function handleCreateNodeDoorbell(
   }
   let stillAlive = false;
   if (childPid > 0) {
+    if (isLifecycleSuperseded()) {
+      await ackSupersededCreate("capability check (pre-kill-0)");
+      return;
+    }
     try {
       process.kill(childPid, 0);
       stillAlive = true;
       deps.log(`[create-node] +${FAIL_FAST_MS}ms capability check OK: pid=${childPid} still alive`);
     } catch (kerr: any) {
+      if (isLifecycleSuperseded()) {
+        await ackSupersededCreate(`capability check (old pid=${childPid} exited)`);
+        return;
+      }
       // #596 — a co-presence launcher that exited 0 after writing its identity
       // marker finished its job; that is a start, not a capability failure.
       if (codexCopresence) {
-        for (let i = 0; i < 10 && !launcherExit; i++) await new Promise(r => setTimeout(r, 50));
+        for (let i = 0; i < 10 && !launcherExit; i++) {
+          if (isLifecycleSuperseded()) break;
+          await new Promise(r => setTimeout(r, 50));
+        }
+        if (isLifecycleSuperseded()) {
+          await ackSupersededCreate("Codex capability check");
+          return;
+        }
         const ex = launcherExit as { code: number | null; signal: NodeJS.Signals | null } | null;
         const markerOnDisk = (() => { try { statSync(join(childDir, "copresence-identity.json")); return true; } catch { return false; } })();
         try {
-          const { forgetSpawnedChildIfPid } = await import("./stop-daemon.js");
+          const { forgetSpawnedChildIfPid } = stopDaemonMod ?? await import("./stop-daemon.js");
           forgetSpawnedChildIfPid(childNodeIdForMap, childPid);
         } catch { /* best-effort */ }
         const verdict = copresenceLauncherVerdict(ex, markerOnDisk);
@@ -1751,9 +1803,10 @@ export async function handleCreateNodeDoorbell(
       deps.warn(`[create-node] runtime_capability_check_failed: ${msg}`);
       // #1293:记录已经提前到 spawn 之后,这条失败路径必须把它撤掉,
       // 否则 map 里留一条指向已死 pid 的条目,stop doorbell 会去 signal 它。
+      // #5943:传 expectedPid=childPid 只撤自己 spawn 的条目,绝不误删重启后的新 PID。
       try {
-        const { forgetSpawnedChild } = await import("./stop-daemon.js");
-        const removed = forgetSpawnedChild(`node_${request_id.replace(/^cr_/, "")}`);
+        const { forgetSpawnedChild } = stopDaemonMod ?? await import("./stop-daemon.js");
+        const removed = forgetSpawnedChild(`node_${request_id.replace(/^cr_/, "")}`, childPid);
         deps.log(`[create-node] childrenMap rollback after capability failure: removed=${removed}`);
       } catch (e: any) {
         deps.warn(`[create-node] childrenMap rollback failed: ${e?.message || e}`);
@@ -1768,7 +1821,6 @@ export async function handleCreateNodeDoorbell(
     }
   }
   void stillAlive;
-
 
   // Step 4 — ack 'started' (success path; hub flips to 'succeeded' on
   // child's first report_status content-match)
