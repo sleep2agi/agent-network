@@ -41,10 +41,43 @@
 // process handle, a fetch reader, etc.). This keeps the helper free
 // of child_process / fetch-specific surface.
 
+export interface DeferNextAttemptOpts {
+  /**
+   * When true, an external `wakeController.wake()` may interrupt this deferred
+   * wait early (used for offline silent waits that should wake as soon as the
+   * network comes back). Default false — `#507` superseded backoffs stay
+   * non-interruptible so duplicate copies cannot flap.
+   */
+  interruptible?: boolean;
+}
+
 /**
- * Per-iteration controller passed into `runOnce`. Today exposes only
- * `markStable`; a future stop-the-current-iteration affordance would
- * be a sibling field on this interface.
+ * External wake signal for `superviseChild` (#5986). Calling `wake(reason)`
+ * interrupts an active backoff sleep (subject to `wakeJitterMs` anti-storm
+ * spread and non-interruptible `deferNextAttempt` floors).
+ */
+export interface SupervisorWakeController {
+  wake(reason?: string): void;
+  subscribe(listener: (reason?: string) => void): () => void;
+}
+
+export function createSupervisorWakeController(): SupervisorWakeController {
+  const listeners = new Set<(reason?: string) => void>();
+  return {
+    wake(reason?: string) {
+      for (const listener of [...listeners]) {
+        try { listener(reason); } catch { /* ignore */ }
+      }
+    },
+    subscribe(listener: (reason?: string) => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
+/**
+ * Per-iteration controller passed into `runOnce`.
  */
 export interface SupervisedIterationController {
   /**
@@ -61,7 +94,7 @@ export interface SupervisedIterationController {
    * reconnect would just steal it back and flap. Last call within an
    * iteration wins; the floor applies to one wait only.
    */
-  deferNextAttempt(minWaitMs: number): void;
+  deferNextAttempt(minWaitMs: number, opts?: DeferNextAttemptOpts): void;
 }
 
 export interface SuperviseChildOpts {
@@ -131,10 +164,28 @@ export interface SuperviseChildOpts {
   /** Called before sleeping with the resolved backoff (and the jittered wait). */
   onRetryWait?: (waitMs: number, backoffMs: number) => void;
   /**
-   * Sleep primitive — overridden by tests to skip real timers. Default
-   * uses `setTimeout`. Must respect `ms <= 0` as "no wait".
+   * Optional external wake controller (#5986). Calling `wake()` interrupts an
+   * active retry sleep (or expedites the sleep immediately after the current
+   * iteration finishes) unless a non-interruptible `deferNextAttempt` floor is
+   * active.
    */
-  sleep?: (ms: number) => Promise<void>;
+  wakeController?: SupervisorWakeController;
+  /**
+   * Anti-storm jitter window (ms) applied when an external `wake()` interrupts
+   * a retry sleep (`Math.floor(random() * wakeJitterMs)`, capped at the
+   * remaining backoff wait so `wake()` never extends a sleep). Default 0.
+   */
+  wakeJitterMs?: number;
+  /** Called when an external `wake()` interrupts or expedites a retry wait. */
+  onWake?: (reason: string | undefined, wakeWaitMs: number) => void;
+  /** Called when the supervisor enters (`true`) or leaves (`false`) inter-iteration sleep. */
+  onSleepStateChange?: (sleeping: boolean) => void;
+  /**
+   * Sleep primitive — overridden by tests to skip real timers. Default
+   * uses `setTimeout` and resolves early if `signal` aborts. Must respect
+   * `ms <= 0` as "no wait".
+   */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /**
    * Random source — overridden by tests for deterministic jitter.
    * Default `Math.random`.
@@ -144,8 +195,22 @@ export interface SuperviseChildOpts {
   now?: () => number;
 }
 
-const defaultSleep = (ms: number) =>
-  new Promise<void>((r) => setTimeout(r, Math.max(0, ms)));
+const defaultSleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (ms <= 0 || signal?.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 
 /**
  * Run the supervisor loop. Resolves when the shutdown gate triggers or
@@ -157,6 +222,7 @@ export async function superviseChild(opts: SuperviseChildOpts): Promise<void> {
   const maxDelayMs = opts.maxDelayMs ?? 30_000;
   const jitterRatio = opts.jitterRatio ?? 0.25;
   const firstRetrySpreadMs = opts.firstRetrySpreadMs ?? 0;
+  const wakeJitterMs = opts.wakeJitterMs ?? 0;
   const abandonAfterMs = opts.abandonAfterMs ?? Number.POSITIVE_INFINITY;
   const slowRetryAfterAbandonMs = opts.slowRetryAfterAbandonMs;
   const sleep = opts.sleep ?? defaultSleep;
@@ -168,63 +234,169 @@ export async function superviseChild(opts: SuperviseChildOpts): Promise<void> {
   let abandonNotified = false;
   let slowMode = false;
 
-  while (!opts.shutdownGate()) {
-    let stable = false;
-    let minNextWaitMs = 0;
-    const ctrl: SupervisedIterationController = {
-      deferNextAttempt(minWaitMs: number) {
-        minNextWaitMs = Number.isFinite(minWaitMs) && minWaitMs > 0 ? minWaitMs : 0;
-      },
-      markStable() {
-        if (stable) return;
-        stable = true;
-        delay = baseDelayMs;
-        downSince = null;
-        slowMode = false;
-        abandonNotified = false;
-      },
-    };
+  let phase: "idle" | "running" | "sleeping" | "waking" = "idle";
+  let currentSleepAbort: AbortController | null = null;
+  let currentSleepNonInterruptible = false;
+  let wokeCurrentSleep = false;
+  let wakeReason: string | undefined;
+  let pendingWakeDuringRun = false;
+  let pendingWakeReason: string | undefined;
 
-    try {
-      await opts.runOnce(ctrl);
-    } catch (err) {
-      opts.onError?.(err);
+  const unsubscribeWake = opts.wakeController?.subscribe((reason) => {
+    if (opts.shutdownGate()) {
+      currentSleepAbort?.abort();
+      return;
     }
+    if (phase === "sleeping") {
+      if (currentSleepNonInterruptible || wokeCurrentSleep) return;
+      wokeCurrentSleep = true;
+      wakeReason = reason;
+      currentSleepAbort?.abort();
+      return;
+    }
+    if (phase === "running") {
+      pendingWakeDuringRun = true;
+      pendingWakeReason = reason;
+    }
+  });
 
-    if (opts.shutdownGate()) break;
+  try {
+    while (!opts.shutdownGate()) {
+      let stable = false;
+      let minNextWaitMs = 0;
+      let minNextWaitInterruptible = false;
+      const ctrl: SupervisedIterationController = {
+        deferNextAttempt(minWaitMs: number, deferOpts?: DeferNextAttemptOpts) {
+          minNextWaitMs = Number.isFinite(minWaitMs) && minWaitMs > 0 ? minWaitMs : 0;
+          minNextWaitInterruptible = Boolean(deferOpts?.interruptible);
+        },
+        markStable() {
+          if (stable) return;
+          stable = true;
+          delay = baseDelayMs;
+          downSince = null;
+          slowMode = false;
+          abandonNotified = false;
+        },
+      };
 
-    if (!stable) {
-      if (downSince === null) downSince = now();
-      if (now() - downSince > abandonAfterMs) {
-        if (slowRetryAfterAbandonMs === undefined || slowRetryAfterAbandonMs <= 0) {
-          opts.onAbandon?.();
-          return;
+      pendingWakeDuringRun = false;
+      pendingWakeReason = undefined;
+      phase = "running";
+      try {
+        await opts.runOnce(ctrl);
+      } catch (err) {
+        opts.onError?.(err);
+      } finally {
+        phase = "idle";
+      }
+
+      if (opts.shutdownGate()) break;
+
+      if (!stable) {
+        if (downSince === null) downSince = now();
+        if (now() - downSince > abandonAfterMs) {
+          if (slowRetryAfterAbandonMs === undefined || slowRetryAfterAbandonMs <= 0) {
+            opts.onAbandon?.();
+            return;
+          }
+          // Milestone fires once per outage; the supervisor keeps probing.
+          if (!abandonNotified) {
+            opts.onAbandon?.();
+            abandonNotified = true;
+          }
+          slowMode = true;
         }
-        // Milestone fires once per outage; the supervisor keeps probing.
-        if (!abandonNotified) {
-          opts.onAbandon?.();
-          abandonNotified = true;
+      }
+
+      // Jittered sleep, then double the backoff (capped). The min 100 ms
+      // floor matches the pre-helper connectFeishu behaviour and avoids
+      // a hot-loop edge case if a caller sets baseDelayMs very small.
+      // Slow mode keeps a fixed cadence: the exponential backoff below must
+      // not shrink it back to seconds, otherwise a long outage turns into a
+      // hot reconnect loop against a hub that is still down.
+      const effectiveDelay = slowMode ? (slowRetryAfterAbandonMs as number) : delay;
+      const jitterDelta = jitterRatio > 0 ? effectiveDelay * jitterRatio * (random() * 2 - 1) : 0;
+      // #2363 —— 首次重连（刚从稳定态断开）额外摊开，避免全网同时重连形成尖峰；
+      // 后续指数退避不摊开，保证 Hub 长时间不可用时的重试仍然可预期。
+      const herdSpread = firstRetrySpreadMs > 0 && delay === baseDelayMs && !slowMode
+        ? Math.floor(random() * firstRetrySpreadMs)
+        : 0;
+      const waitMs = Math.max(100, Math.round(effectiveDelay + jitterDelta) + herdSpread, minNextWaitMs);
+      const nonInterruptibleFloor = minNextWaitMs > 0 && !minNextWaitInterruptible;
+
+      if (pendingWakeDuringRun && minNextWaitMs <= 0) {
+        const reason = pendingWakeReason;
+        pendingWakeDuringRun = false;
+        pendingWakeReason = undefined;
+        const wakeWaitMs = Math.min(waitMs, wakeJitterMs > 0 ? Math.floor(random() * wakeJitterMs) : 0);
+        opts.onWake?.(reason, wakeWaitMs);
+        opts.onRetryWait?.(wakeWaitMs, baseDelayMs);
+        if (wakeWaitMs > 0 && !opts.shutdownGate()) {
+          const wakeAbort = new AbortController();
+          currentSleepAbort = wakeAbort;
+          phase = "waking";
+          opts.onSleepStateChange?.(true);
+          try {
+            await sleep(wakeWaitMs, wakeAbort.signal);
+          } finally {
+            currentSleepAbort = null;
+            phase = "idle";
+            opts.onSleepStateChange?.(false);
+          }
         }
-        slowMode = true;
+        delay = baseDelayMs;
+        continue;
+      }
+
+      opts.onRetryWait?.(waitMs, delay);
+      const sleepStart = now();
+      const sleepAbort = new AbortController();
+      currentSleepAbort = sleepAbort;
+      currentSleepNonInterruptible = nonInterruptibleFloor;
+      wokeCurrentSleep = false;
+      wakeReason = undefined;
+      phase = "sleeping";
+      opts.onSleepStateChange?.(true);
+      try {
+        await sleep(waitMs, sleepAbort.signal);
+      } finally {
+        currentSleepAbort = null;
+        currentSleepNonInterruptible = false;
+        phase = "idle";
+        opts.onSleepStateChange?.(false);
+      }
+
+      if (opts.shutdownGate()) break;
+
+      if (wokeCurrentSleep) {
+        const elapsed = Math.max(0, now() - sleepStart);
+        const remaining = Math.max(0, waitMs - elapsed);
+        const rawWakeJitter = wakeJitterMs > 0 ? Math.floor(random() * wakeJitterMs) : 0;
+        const wakeWaitMs = Math.min(remaining, rawWakeJitter);
+        const reason = wakeReason;
+        wokeCurrentSleep = false;
+        wakeReason = undefined;
+        opts.onWake?.(reason, wakeWaitMs);
+        if (wakeWaitMs > 0 && !opts.shutdownGate()) {
+          const wakeAbort = new AbortController();
+          currentSleepAbort = wakeAbort;
+          phase = "waking";
+          opts.onSleepStateChange?.(true);
+          try {
+            await sleep(wakeWaitMs, wakeAbort.signal);
+          } finally {
+            currentSleepAbort = null;
+            phase = "idle";
+            opts.onSleepStateChange?.(false);
+          }
+        }
+        delay = baseDelayMs;
+      } else if (!slowMode) {
+        delay = Math.min(delay * 2, maxDelayMs);
       }
     }
-
-    // Jittered sleep, then double the backoff (capped). The min 100 ms
-    // floor matches the pre-helper connectFeishu behaviour and avoids
-    // a hot-loop edge case if a caller sets baseDelayMs very small.
-    // Slow mode keeps a fixed cadence: the exponential backoff below must
-    // not shrink it back to seconds, otherwise a long outage turns into a
-    // hot reconnect loop against a hub that is still down.
-    const effectiveDelay = slowMode ? (slowRetryAfterAbandonMs as number) : delay;
-    const jitterDelta = jitterRatio > 0 ? effectiveDelay * jitterRatio * (random() * 2 - 1) : 0;
-    // #2363 —— 首次重连（刚从稳定态断开）额外摊开，避免全网同时重连形成尖峰；
-    // 后续指数退避不摊开，保证 Hub 长时间不可用时的重试仍然可预期。
-    const herdSpread = firstRetrySpreadMs > 0 && delay === baseDelayMs && !slowMode
-      ? Math.floor(random() * firstRetrySpreadMs)
-      : 0;
-    const waitMs = Math.max(100, Math.round(effectiveDelay + jitterDelta) + herdSpread, minNextWaitMs);
-    opts.onRetryWait?.(waitMs, delay);
-    await sleep(waitMs);
-    if (!slowMode) delay = Math.min(delay * 2, maxDelayMs);
+  } finally {
+    unsubscribeWake?.();
   }
 }
