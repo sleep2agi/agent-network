@@ -34,6 +34,15 @@ import {
   defaultControlledUploadRoots,
   uploadControlledLocalFile,
 } from "./controlled-upload";
+import {
+  HUB_MAX_ATTACHMENTS,
+  isAttachmentRejectionMcpResult,
+  prepareBuiltinReplyAttachments,
+  REPLY_ATTACHMENTS_META_BUDGET_MS,
+  REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
+  type PrepareBuiltinReplyAttachmentsOptions,
+} from "./runtime/reply-attachments";
+import { probeHubStorageUploadLimit } from "./runtime/direct-storage";
 
 
 interface CallToolContent { type: "text"; text: string }
@@ -168,6 +177,67 @@ export async function forwardToCommhub(
 
 const OUTBOUND_FROM_TOOLS = new Set(["send_task", "send_message", "send_reply"]);
 
+export async function enrichSendReplyArgsWithAttachments(
+  args: unknown,
+  opts: Omit<PrepareBuiltinReplyAttachmentsOptions, "existingAttachmentIds">,
+): Promise<unknown> {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  const obj = args as Record<string, unknown>;
+  if (typeof obj.text !== "string" || !obj.text) return args;
+
+  const existingRaw = Array.isArray(obj.attachments)
+    ? obj.attachments
+    : (obj.meta && typeof obj.meta === "object" && !Array.isArray(obj.meta) && Array.isArray((obj.meta as any).attachments))
+      ? (obj.meta as any).attachments
+      : [];
+  const keptExisting = existingRaw.slice(0, HUB_MAX_ATTACHMENTS);
+  const remainingSlots = Math.max(0, HUB_MAX_ATTACHMENTS - keptExisting.length);
+  const existingIds = new Set<string>();
+  for (const item of keptExisting) {
+    if (item && typeof item === "object" && typeof (item as any).file_id === "string") {
+      existingIds.add((item as any).file_id);
+    }
+  }
+
+  try {
+    const prepared = await prepareBuiltinReplyAttachments(obj.text, {
+      ...opts,
+      includeHome: false,
+      existingAttachmentIds: existingIds,
+      maxTotalAttachments: remainingSlots,
+      metaBudgetMs: opts.metaBudgetMs ?? opts.budgetMs ?? REPLY_ATTACHMENTS_META_BUDGET_MS,
+      uploadTimeoutMs: opts.uploadTimeoutMs ?? REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
+      probeMaxBytes: opts.probeMaxBytes ?? (
+        opts.maxBytes === undefined && opts.hubUrl && opts.authToken
+          ? () => probeHubStorageUploadLimit({ hubUrl: opts.hubUrl, authToken: opts.authToken, fetch: opts.fetch })
+          : undefined
+      ),
+    });
+    if (prepared.attachments.length === 0 && prepared.text === obj.text) return args;
+    const mergedAttachments = [...keptExisting, ...prepared.attachments].slice(0, HUB_MAX_ATTACHMENTS);
+    return {
+      ...obj,
+      text: prepared.text,
+      ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
+    };
+  } catch {
+    return args;
+  }
+}
+
+export async function forwardSendReplyWithAttachmentFallback<T>(
+  args: unknown,
+  opts: Omit<PrepareBuiltinReplyAttachmentsOptions, "existingAttachmentIds">,
+  forward: (payload: unknown) => Promise<T>,
+): Promise<T> {
+  const enriched = await enrichSendReplyArgsWithAttachments(args, opts);
+  const first = await forward(enriched);
+  if (enriched !== args && isAttachmentRejectionMcpResult(first)) {
+    return forward(args);
+  }
+  return first;
+}
+
 export function injectAgentFromSession(toolName: string, args: unknown, agentAlias?: string): unknown {
   const alias = agentAlias?.trim();
   if (!alias || !OUTBOUND_FROM_TOOLS.has(toolName)) return args ?? {};
@@ -175,6 +245,12 @@ export function injectAgentFromSession(toolName: string, args: unknown, agentAli
     ? args as Record<string, unknown>
     : {};
   return { ...base, from_session: alias };
+}
+
+export interface CreateCommhubSdkMcpServerOptions {
+  nodeDir?: string;
+  configFilePath?: string;
+  cwd?: string;
 }
 
 // Create the in-process SDK MCP server. The tool list is the agent-facing
@@ -198,6 +274,7 @@ export async function createCommhubSdkMcpServer(
   // a long LLM turn that doesn't fire any sender-side commhub call
   // could read a permanently stale closure-captured alias.
   agentAliasOrGetter?: string | (() => string) | (() => Promise<string>),
+  serverOpts?: CreateCommhubSdkMcpServerOptions,
 ): Promise<McpSdkServerConfigWithInstance> {
   const { createSdkMcpServer, tool } = await import("@anthropic-ai/claude-agent-sdk");
   const resolveAlias = async (): Promise<string | undefined> => {
@@ -253,7 +330,24 @@ export async function createCommhubSdkMcpServer(
           attachments: z.any().optional().describe("[{type:\"file\", file_id, name?, mime?, size?}] from upload_file"),
           meta: z.any().optional(),
         },
-        fwd("send_reply"),
+        async (args: unknown) => {
+          const alias = await resolveAlias();
+          return forwardSendReplyWithAttachmentFallback(
+            args,
+            {
+              hubUrl,
+              authToken: token || "",
+              cwd: serverOpts?.cwd ?? process.cwd(),
+              alias,
+              nodeDir: serverOpts?.nodeDir || process.env.ANET_NODE_DIR || undefined,
+              configFilePath: serverOpts?.configFilePath || process.env.ANET_CONFIG_PATH || undefined,
+              includeHome: false,
+              metaBudgetMs: REPLY_ATTACHMENTS_META_BUDGET_MS,
+              uploadTimeoutMs: REPLY_ATTACHMENTS_UPLOAD_TIMEOUT_MS,
+            },
+            (payload) => forwardToCommhub(hubUrl, token, "send_reply", injectAgentFromSession("send_reply", payload, alias)),
+          );
+        },
       ),
       tool(
         "upload_file",
