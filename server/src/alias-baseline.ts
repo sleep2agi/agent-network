@@ -54,6 +54,16 @@ export function ensureAliasBaselineTable(): void {
 }
 
 /**
+ * #5936: PostgreSQL 时间戳统一按 UTC 解释，不依赖会话 TimeZone：
+ * - 带 `Z` 或显式偏移（`+08:00` / `-0500` / `+08`）的 ISO 文本保留原偏移直接 `CAST(... AS TIMESTAMPTZ)`；
+ * - 无时区文本（`YYYY-MM-DD HH:MM:SS`）用 `CAST(... AS TIMESTAMP) AT TIME ZONE 'UTC'` 强制按 UTC 解释；
+ * - 正则中用 `{0,1}` 替代 `?`，避免被 `sqliteToPostgres()` 误替换成 `$N` 占位符。
+ */
+function pgUtcTimestamptz(expr: string): string {
+  return `CASE WHEN (${expr}) ~* '(Z|:[0-9]{2}(\\.[0-9]+){0,1}[+-][0-9]{2}(:[0-9]{2}|[0-9]{2}){0,1})$' THEN CAST(${expr} AS TIMESTAMPTZ) ELSE CAST(${expr} AS TIMESTAMP) AT TIME ZONE 'UTC' END`;
+}
+
+/**
  * 重新计算基线。只统计**成功任务**（replied）且已经进过 runtime 的样本：
  * 失败/未开始的任务会把“没消费”混进“消费慢”，两者不是一回事。
  */
@@ -61,36 +71,70 @@ export function refreshAliasBaseline(now = new Date()): { rows: number } {
   ensureAliasBaselineTable();
   const iso = now.toISOString();
   const since = new Date(now.getTime() - BASELINE_WINDOW_DAYS * 86_400_000).toISOString();
-  const result = db.run(
-    `INSERT INTO ${ALIAS_BASELINE_TABLE} (alias, network_id, p99_seconds, samples, computed_at)
-     SELECT alias, network_id, CAST(seconds AS INTEGER), samples, ?2
-       FROM (
-         SELECT to_name AS alias,
-                network_id,
-                seconds,
-                samples,
-                ROW_NUMBER() OVER (PARTITION BY to_name, network_id ORDER BY seconds) AS rn,
-                CAST(samples * 0.99 AS INTEGER) AS p99_rank
-           FROM (
-             SELECT to_name,
-                    network_id,
-                    (julianday(COALESCE(started_at, runtime_submitted_at, completed_at)) - julianday(delivered_at)) * 86400.0 AS seconds,
-                    COUNT(*) OVER (PARTITION BY to_name, network_id) AS samples
-               FROM tasks
-              WHERE status = 'replied'
-                AND delivered_at IS NOT NULL
-                AND COALESCE(started_at, runtime_submitted_at, completed_at) IS NOT NULL
-                AND created_at >= ?1
-           )
-       )
-      WHERE samples >= ?3
-        AND rn = MAX(1, p99_rank)
-     ON CONFLICT(alias, network_id) DO UPDATE SET
-       p99_seconds = excluded.p99_seconds,
-       samples = excluded.samples,
-       computed_at = excluded.computed_at`,
-    [since, iso, BASELINE_MIN_SAMPLES],
-  );
+  // #5936: PostgreSQL 没有 SQLite 的 `julianday(...)` 和双参 `MAX(a, b)`，也要求
+  // FROM 子查询必须有别名；按方言输出标准 PG 表达式（`EXTRACT(EPOCH FROM ...)` +
+  // `pgUtcTimestamptz` 消除会话时区/夏令时依赖 + `TRUNC/FLOOR` 对齐向零截断），SQLite 路径保持不变。
+  const pgActiveExpr = "COALESCE(NULLIF(started_at, ''), NULLIF(runtime_submitted_at, ''), NULLIF(completed_at, ''))";
+  const sql = db.dialect === "postgres"
+    ? `INSERT INTO ${ALIAS_BASELINE_TABLE} (alias, network_id, p99_seconds, samples, computed_at)
+       SELECT alias, network_id, CAST(TRUNC(CAST(seconds AS NUMERIC)) AS BIGINT), samples, ?2
+         FROM (
+           SELECT to_name AS alias,
+                  network_id,
+                  seconds,
+                  samples,
+                  ROW_NUMBER() OVER (PARTITION BY to_name, network_id ORDER BY seconds) AS rn,
+                  CAST(FLOOR(samples * 0.99) AS BIGINT) AS p99_rank
+             FROM (
+               SELECT to_name,
+                      network_id,
+                      EXTRACT(EPOCH FROM (
+                        (${pgUtcTimestamptz(pgActiveExpr)})
+                        - (${pgUtcTimestamptz("delivered_at")})
+                      )) AS seconds,
+                      COUNT(*) OVER (PARTITION BY to_name, network_id) AS samples
+                 FROM tasks
+                WHERE status = 'replied'
+                  AND delivered_at IS NOT NULL
+                  AND delivered_at <> ''
+                  AND ${pgActiveExpr} IS NOT NULL
+                  AND created_at >= ?1
+             ) AS base
+         ) AS ranked
+        WHERE samples >= ?3
+          AND rn = CASE WHEN p99_rank > 1 THEN p99_rank ELSE 1 END
+       ON CONFLICT(alias, network_id) DO UPDATE SET
+         p99_seconds = excluded.p99_seconds,
+         samples = excluded.samples,
+         computed_at = excluded.computed_at`
+    : `INSERT INTO ${ALIAS_BASELINE_TABLE} (alias, network_id, p99_seconds, samples, computed_at)
+       SELECT alias, network_id, CAST(seconds AS INTEGER), samples, ?2
+         FROM (
+           SELECT to_name AS alias,
+                  network_id,
+                  seconds,
+                  samples,
+                  ROW_NUMBER() OVER (PARTITION BY to_name, network_id ORDER BY seconds) AS rn,
+                  CAST(samples * 0.99 AS INTEGER) AS p99_rank
+             FROM (
+               SELECT to_name,
+                      network_id,
+                      (julianday(COALESCE(started_at, runtime_submitted_at, completed_at)) - julianday(delivered_at)) * 86400.0 AS seconds,
+                      COUNT(*) OVER (PARTITION BY to_name, network_id) AS samples
+                 FROM tasks
+                WHERE status = 'replied'
+                  AND delivered_at IS NOT NULL
+                  AND COALESCE(started_at, runtime_submitted_at, completed_at) IS NOT NULL
+                  AND created_at >= ?1
+             ) AS base
+         ) AS ranked
+        WHERE samples >= ?3
+          AND rn = MAX(1, p99_rank)
+       ON CONFLICT(alias, network_id) DO UPDATE SET
+         p99_seconds = excluded.p99_seconds,
+         samples = excluded.samples,
+         computed_at = excluded.computed_at`;
+  const result = db.run(sql, [since, iso, BASELINE_MIN_SAMPLES]);
   // 窗口内没有样本的 alias（长期不活跃）不该继续用旧基线兜着。
   db.run(`DELETE FROM ${ALIAS_BASELINE_TABLE} WHERE computed_at < ?1`, [since]);
   const aliases = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ALIAS_BASELINE_TABLE}`)?.n ?? 0;
