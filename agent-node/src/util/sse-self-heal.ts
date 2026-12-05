@@ -29,11 +29,53 @@ import {
 
 export const DEFAULT_SSE_CONNECT_TIMEOUT_MS = 15_000;
 export const DEFAULT_SSE_READ_IDLE_TIMEOUT_MS = 90_000;
+export const SSE_READ_IDLE_TIMEOUT_ENV = "ANET_SSE_READ_IDLE_TIMEOUT_MS";
+export const MIN_SSE_READ_IDLE_TIMEOUT_MS = 5_000;
+export const MAX_SSE_READ_IDLE_TIMEOUT_MS = 24 * 60 * 60_000;
+export const MIN_ADAPTIVE_SSE_READ_IDLE_TIMEOUT_MS = 15_000;
+export const ADAPTIVE_SSE_KEEPALIVE_MULTIPLIER = 3;
 export const DEFAULT_SSE_MONITOR_INTERVAL_MS = 15_000;
 export const DEFAULT_SLEEP_JUMP_THRESHOLD_MS = 15_000;
 export const DEFAULT_SSE_WAKE_JITTER_MS = 3_000;
 export const DEFAULT_SSE_OFFLINE_FALLBACK_WAIT_MS = 5 * 60_000;
 export const DEFAULT_HEARTBEAT_NETWORK_GRACE_MS = 30_000;
+
+/**
+ * Parse `ANET_SSE_READ_IDLE_TIMEOUT_MS` into a safe positive timeout (ms).
+ * Returns `undefined` when unset or invalid (non-numeric, <= 0, < 5s, or > 24h
+ * to avoid 32-bit `setTimeout` overflow and hot reconnect loops).
+ */
+export function parseSseReadIdleTimeoutEnv(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  if (
+    !Number.isFinite(parsed)
+    || parsed < MIN_SSE_READ_IDLE_TIMEOUT_MS
+    || parsed > MAX_SSE_READ_IDLE_TIMEOUT_MS
+  ) {
+    return undefined;
+  }
+  return Math.round(parsed);
+}
+
+/**
+ * Derive an adaptive read-idle watchdog timeout from the Hub's `connected`
+ * frame `keepalive_ms` (`3 × keepalive_ms`, clamped to `[15s, 24h]`).
+ * Falls back cleanly to `fallbackMs` (default 90s) for older Hubs that omit
+ * `keepalive_ms` or send a non-positive/non-finite value.
+ */
+export function resolveAdaptiveReadIdleTimeoutMs(
+  keepaliveMs: unknown,
+  fallbackMs: number = DEFAULT_SSE_READ_IDLE_TIMEOUT_MS,
+): number {
+  if (typeof keepaliveMs !== "number" || !Number.isFinite(keepaliveMs) || keepaliveMs <= 0) {
+    return fallbackMs;
+  }
+  const scaled = Math.round(keepaliveMs * ADAPTIVE_SSE_KEEPALIVE_MULTIPLIER);
+  return Math.min(MAX_SSE_READ_IDLE_TIMEOUT_MS, Math.max(MIN_ADAPTIVE_SSE_READ_IDLE_TIMEOUT_MS, scaled));
+}
 
 export type SseWatchdogReason =
   | "connect_timeout"
@@ -177,6 +219,13 @@ export interface WatchedSseAttempt {
    * `: keepalive\n\n` comment frames).
    */
   readChunk(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<ReadableStreamReadResult<Uint8Array>>;
+  /**
+   * Update this attempt's read-idle watchdog timeout (e.g. after receiving Hub's
+   * `connected.keepalive_ms`). Immediately re-arms the single-shot timer if active.
+   */
+  updateReadIdleTimeout(timeoutMs: number): void;
+  /** Current effective read-idle timeout (ms) for this attempt. */
+  getReadIdleTimeoutMs(): number;
   /** Abort this attempt immediately (tears down hung connect or half-open reader). */
   abort(reason: SseWatchdogReason, detail?: string): void;
   /** Clear all timers and detach this attempt from the controller. Always call in `finally`. */
@@ -193,7 +242,14 @@ export type MonitorTickResult =
 export interface SseSelfHealOpts {
   hubUrl: string;
   connectTimeoutMs?: number;
+  /** Explicit numeric override (locks read-idle timeout; Hub `keepalive_ms` will not override). */
   readIdleTimeoutMs?: number;
+  /**
+   * Raw value of `ANET_SSE_READ_IDLE_TIMEOUT_MS` (parsed with validation).
+   * When valid, locks the read-idle timeout and takes precedence over Hub
+   * `connected.keepalive_ms`. Invalid non-empty values log a warning and fall back.
+   */
+  readIdleTimeoutEnv?: string;
   monitorIntervalMs?: number;
   sleepJumpThresholdMs?: number;
   offlineFallbackWaitMs?: number;
@@ -209,6 +265,12 @@ export interface SseSelfHealOpts {
   clearIntervalFn?: ClearIntervalLike;
   log?: (msg: string) => void;
   debug?: (msg: string) => void;
+  warn?: (msg: string) => void;
+}
+
+export interface SseConnectedInfo {
+  /** Hub-advertised SSE keepalive cadence in ms (from `connected` frame), if present. */
+  keepaliveMs?: unknown;
 }
 
 export interface SseSelfHealController {
@@ -224,10 +286,16 @@ export interface SseSelfHealController {
   isStopped(): boolean;
   /** Record whether `superviseChild` is currently sleeping between reconnect attempts. */
   setSleeping(sleeping: boolean): void;
-  /** Mark the current SSE attempt as connected (called on the SSE `connected` frame). */
-  markConnected(): void;
+  /**
+   * Mark the current SSE attempt as connected (called on the SSE `connected` frame).
+   * If `info.keepaliveMs` is present and no explicit env/option override locked the
+   * watchdog, adapts the active stream's read-idle timeout to `3 × keepaliveMs`.
+   */
+  markConnected(info?: SseConnectedInfo): void;
   /** True when an SSE attempt has received `connected` and has not ended yet. */
   isConnected(): boolean;
+  /** Effective read-idle watchdog timeout (ms) for the active attempt (or configured base). */
+  getEffectiveReadIdleTimeoutMs(): number;
   /** Create a fresh AbortController + connect/read watchdog scoped to one `runOnce` attempt. */
   beginAttempt(): WatchedSseAttempt;
   /**
@@ -264,7 +332,20 @@ function defaultAbortMessage(reason: SseWatchdogReason, timeoutMs?: number): str
 
 export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealController {
   const connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_SSE_CONNECT_TIMEOUT_MS;
-  const readIdleTimeoutMs = opts.readIdleTimeoutMs ?? DEFAULT_SSE_READ_IDLE_TIMEOUT_MS;
+  const log = opts.log ?? (() => {});
+  const debug = opts.debug ?? (() => {});
+  const warn = opts.warn ?? (() => {});
+
+  const envReadIdleTimeoutMs = parseSseReadIdleTimeoutEnv(opts.readIdleTimeoutEnv);
+  if (opts.readIdleTimeoutEnv !== undefined && opts.readIdleTimeoutEnv.trim() !== "" && envReadIdleTimeoutMs === undefined) {
+    warn(
+      `Invalid ${SSE_READ_IDLE_TIMEOUT_ENV}=${JSON.stringify(opts.readIdleTimeoutEnv)} `
+      + `(expected ${MIN_SSE_READ_IDLE_TIMEOUT_MS}..${MAX_SSE_READ_IDLE_TIMEOUT_MS}ms); falling back to adaptive/default (${DEFAULT_SSE_READ_IDLE_TIMEOUT_MS}ms)`,
+    );
+  }
+  const hasExplicitReadIdleTimeout = opts.readIdleTimeoutMs !== undefined || envReadIdleTimeoutMs !== undefined;
+  const baseReadIdleTimeoutMs = opts.readIdleTimeoutMs ?? envReadIdleTimeoutMs ?? DEFAULT_SSE_READ_IDLE_TIMEOUT_MS;
+
   const monitorIntervalMs = opts.monitorIntervalMs ?? DEFAULT_SSE_MONITOR_INTERVAL_MS;
   const sleepJumpThresholdMs = opts.sleepJumpThresholdMs ?? DEFAULT_SLEEP_JUMP_THRESHOLD_MS;
   const offlineFallbackWaitMs = opts.offlineFallbackWaitMs ?? DEFAULT_SSE_OFFLINE_FALLBACK_WAIT_MS;
@@ -277,8 +358,6 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
   const clearTimeoutFn = opts.clearTimeoutFn ?? defaultClearTimeout;
   const setIntervalFn = opts.setIntervalFn ?? defaultSetInterval;
   const clearIntervalFn = opts.clearIntervalFn ?? defaultClearInterval;
-  const log = opts.log ?? (() => {});
-  const debug = opts.debug ?? (() => {});
 
   const isLoopbackHub = isLoopbackHubUrl(opts.hubUrl);
   const wakeController = createSupervisorWakeController();
@@ -312,13 +391,16 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
 
     const nextNet = safeNetworkSnapshot();
 
-    // 1. Wall-clock jump (lid-close / OS sleep -> wake): elapsed exceeds
-    //    interval + threshold (default > 30s on a 15s tick). Ignore negative
-    //    elapsed (NTP backwards step).
+    // 1. Wall-clock jump (lid-close / OS sleep -> wake, or severe event-loop stall):
+    //    elapsed exceeds interval + threshold (default > 30s on a 15s tick).
+    //    Logged at INFO level so field debugging distinguishes sleep/wake & stalls
+    //    from ordinary network disconnects. Ignore negative elapsed (NTP step back).
     if (elapsed > monitorIntervalMs + sleepJumpThresholdMs) {
       if (nextNet) lastNet = nextNet;
       offlineLogged = false;
-      log(`SSE sleep/wake detected (clock jumped ${Math.round(elapsed / 1000)}s); refreshing stream`);
+      log(
+        `SSE wall-clock jump (sleep/wake or event-loop stall: +${Math.round(elapsed / 1000)}s over ${Math.round(monitorIntervalMs / 1000)}s tick); aborting stale stream and waking reconnect`,
+      );
       activeAttempt?.abort("wall_clock_jump");
       if (!isSuperseded()) {
         wakeController.wake("wall_clock_jump");
@@ -399,6 +481,7 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
     sseConnected = false;
 
     const abortController = new AbortController();
+    let attemptReadIdleTimeoutMs = baseReadIdleTimeoutMs;
     let connectTimer: TimerHandle | null = null;
     let readTimer: TimerHandle | null = null;
     let readTimerArmed = false;
@@ -426,7 +509,7 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
       const timeoutHint = reason === "connect_timeout"
         ? connectTimeoutMs
         : reason === "read_idle_timeout"
-          ? readIdleTimeoutMs
+          ? attemptReadIdleTimeoutMs
           : undefined;
       abortError = new SseWatchdogError(reason, detail ?? defaultAbortMessage(reason, timeoutHint));
       clearConnectTimer();
@@ -442,7 +525,7 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
     };
 
     const armReadTimer = () => {
-      if (disposed || abortController.signal.aborted || readIdleTimeoutMs <= 0) return;
+      if (disposed || abortController.signal.aborted || attemptReadIdleTimeoutMs <= 0) return;
       if (readTimer !== null) {
         clearTimeoutFn(readTimer);
       }
@@ -451,7 +534,17 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
         readTimer = null;
         readTimerArmed = false;
         abort("read_idle_timeout");
-      }, readIdleTimeoutMs);
+      }, attemptReadIdleTimeoutMs);
+    };
+
+    const updateReadIdleTimeout = (nextMs: number) => {
+      if (!Number.isFinite(nextMs) || nextMs <= 0) return;
+      const rounded = Math.round(nextMs);
+      if (rounded === attemptReadIdleTimeoutMs) return;
+      attemptReadIdleTimeoutMs = rounded;
+      if (readTimerArmed) {
+        armReadTimer();
+      }
     };
 
     const fetchWithTimeout = <T>(doFetch: (signal: AbortSignal) => Promise<T>): Promise<T> => {
@@ -549,6 +642,8 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
       },
       fetchWithTimeout,
       readChunk,
+      updateReadIdleTimeout,
+      getReadIdleTimeoutMs: () => attemptReadIdleTimeoutMs,
       abort,
       dispose,
     };
@@ -603,11 +698,19 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
       sseStarted = true;
       sseSleeping = sleeping;
     },
-    markConnected: () => {
+    markConnected: (info?: SseConnectedInfo) => {
       sseConnected = true;
       offlineLogged = false;
+      if (!hasExplicitReadIdleTimeout && activeAttempt && info?.keepaliveMs !== undefined) {
+        const adapted = resolveAdaptiveReadIdleTimeoutMs(info.keepaliveMs, baseReadIdleTimeoutMs);
+        if (adapted !== activeAttempt.getReadIdleTimeoutMs()) {
+          activeAttempt.updateReadIdleTimeout(adapted);
+          debug(`SSE read-idle watchdog adapted to ${adapted}ms (hub keepalive_ms=${info.keepaliveMs})`);
+        }
+      }
     },
     isConnected: () => sseConnected,
+    getEffectiveReadIdleTimeoutMs: () => activeAttempt?.getReadIdleTimeoutMs() ?? baseReadIdleTimeoutMs,
     beginAttempt,
     shouldSkipFetchForOffline,
     onHeartbeatSuccess,
