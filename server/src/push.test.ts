@@ -2,7 +2,9 @@ import { afterEach, expect, test, describe } from "bun:test";
 import { eventBus } from "./event_bus";
 import {
   __resetSSEClientsForTest,
+  createNetworkObserverStream,
   createSSEStream,
+  createUserEventStream,
   getSSEStats,
   pushEvent,
   __SSE_INTERNALS_FOR_TEST,
@@ -434,5 +436,41 @@ describe("getSSEStats — closed clients excluded", () => {
     const stats = getSSEStats();
     expect(stats.sessions["global:stats-mixed"]).toBe(1);
     expect(stats.total).toBe(1);
+  });
+});
+
+describe("connected frame advertises keepalive_ms (#5986)", () => {
+  async function readConnectedEvent(res: Response): Promise<Record<string, unknown>> {
+    const reader = res.body!.getReader();
+    try {
+      const { value } = await reader.read();
+      const text = new TextDecoder().decode(value);
+      const line = text.split("\n").find((l) => l.startsWith("data: "));
+      expect(line).toBeDefined();
+      return JSON.parse(line!.slice(6));
+    } finally {
+      await reader.cancel();
+    }
+  }
+
+  test("session, observer, and user SSE streams include keepalive_ms in connected frame", async () => {
+    const expected = __SSE_INTERNALS_FOR_TEST.KEEPALIVE_MS;
+    expect(typeof expected).toBe("number");
+    expect(expected).toBeGreaterThan(0);
+
+    const sessionEv = await readConnectedEvent(createSSEStream("node-keepalive", "net-ka"));
+    expect(sessionEv.type).toBe("connected");
+    expect(sessionEv.session).toBe("node-keepalive");
+    expect(sessionEv.keepalive_ms).toBe(expected);
+
+    const observerEv = await readConnectedEvent(createNetworkObserverStream("net-ka"));
+    expect(observerEv.type).toBe("connected");
+    expect(observerEv.observer).toBe(true);
+    expect(observerEv.keepalive_ms).toBe(expected);
+
+    const userEv = await readConnectedEvent(createUserEventStream("net-ka", "u_1"));
+    expect(userEv.type).toBe("connected");
+    expect(userEv.user).toBe(true);
+    expect(userEv.keepalive_ms).toBe(expected);
   });
 });

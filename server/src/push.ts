@@ -482,10 +482,13 @@ function createStreamForKey(
       if (client.node) enforceSingleNodeSubscriber(key, client);
 
       // Send initial connected frame through the backpressure guard so
-      // even the first byte respects the contract.
+      // even the first byte respects the contract. Advertise KEEPALIVE_MS
+      // (#5986) so clients can adapt their read-idle watchdog when a
+      // self-hosted Hub overrides ANET_SSE_KEEPALIVE_MS.
+      const connectedPayload = { ...initialEvent, keepalive_ms: KEEPALIVE_MS };
       tryEnqueueBytes(
         client,
-        encoder.encode(`data: ${JSON.stringify(initialEvent)}\n\n`),
+        encoder.encode(`data: ${JSON.stringify(connectedPayload)}\n\n`),
         { critical: true },
       );
 

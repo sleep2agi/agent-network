@@ -14,6 +14,12 @@ import {
   DEFAULT_SSE_READ_IDLE_TIMEOUT_MS,
   hasAddressOverlap,
   isLoopbackHubUrl,
+  MAX_SSE_READ_IDLE_TIMEOUT_MS,
+  MIN_ADAPTIVE_SSE_READ_IDLE_TIMEOUT_MS,
+  MIN_SSE_READ_IDLE_TIMEOUT_MS,
+  parseSseReadIdleTimeoutEnv,
+  resolveAdaptiveReadIdleTimeoutMs,
+  SSE_READ_IDLE_TIMEOUT_ENV,
   SseWatchdogError,
   type NetworkInterfacesMap,
 } from "./sse-self-heal";
@@ -432,8 +438,10 @@ describe("Sleep/wake wall-clock jump + network interface fingerprint monitor", (
     expect(ctrl.isStopped()).toBe(true);
   });
 
-  test("wall-clock jump (> interval + 15s) tears down active SSE and fires wake('wall_clock_jump')", async () => {
+  test("wall-clock jump (> interval + 15s) logs at INFO level with clear sleep/wake or stall wording, tears down active SSE, and wakes", async () => {
     const clock = makeClockHarness();
+    const infoLogs: string[] = [];
+    const debugLogs: string[] = [];
     const ctrl = createSseSelfHealController({
       hubUrl: "https://hub.anet.sh",
       networkInterfaces: () => WIFI_A,
@@ -442,6 +450,8 @@ describe("Sleep/wake wall-clock jump + network interface fingerprint monitor", (
       clearTimeoutFn: clock.clearTimeoutFn,
       setIntervalFn: clock.setIntervalFn,
       clearIntervalFn: clock.clearIntervalFn,
+      log: (m) => infoLogs.push(m),
+      debug: (m) => debugLogs.push(m),
     });
 
     const wakes: string[] = [];
@@ -455,6 +465,7 @@ describe("Sleep/wake wall-clock jump + network interface fingerprint monitor", (
     clock.advance(15_000);
     expect(ctrl.runMonitorTick().kind).toBe("noop");
     expect(wakes).toEqual([]);
+    expect(infoLogs).toEqual([]);
 
     // Simulate laptop lid close for 5 minutes (clock jumps 300s between ticks).
     clock.jumpWallClock(300_000);
@@ -463,6 +474,11 @@ describe("Sleep/wake wall-clock jump + network interface fingerprint monitor", (
     expect(wakes).toEqual(["wall_clock_jump"]);
     expect(attempt.signal.aborted).toBe(true);
     expect(manual.cancelled).toBe(true);
+
+    // Must be logged at INFO level (not debug) with explicit sleep/wake or event-loop stall wording.
+    expect(infoLogs.length).toBe(1);
+    expect(infoLogs[0]).toContain("wall-clock jump (sleep/wake or event-loop stall");
+    expect(debugLogs.some((m) => m.includes("wall-clock jump"))).toBe(false);
 
     let caught: unknown;
     try {
@@ -767,12 +783,161 @@ describe("cli.ts wiring (#5986)", () => {
     expect(body).toContain("sseSelfHeal.beginAttempt()");
     expect(body).toContain("attempt.fetchWithTimeout(");
     expect(body).toContain("attempt.readChunk(reader)");
-    expect(body).toContain("sseSelfHeal.markConnected()");
+    expect(body).toContain("sseSelfHeal.markConnected({ keepaliveMs: ev.keepalive_ms })");
     expect(body).toContain("attempt.dispose()");
+  });
+
+  test("cli.ts wires ANET_SSE_READ_IDLE_TIMEOUT_MS env override and INFO logger into sseSelfHeal", () => {
+    expect(cli).toContain("readIdleTimeoutEnv: process.env[SSE_READ_IDLE_TIMEOUT_ENV]");
+    expect(cli).toContain("const log = (msg: string) => _log(\"info\", 1, msg);");
+    const initStart = cli.indexOf("const sseSelfHeal = createSseSelfHealController(");
+    const initEnd = cli.indexOf("});", initStart);
+    expect(initStart).toBeGreaterThan(-1);
+    const initBlock = cli.slice(initStart, initEnd);
+    expect(initBlock).toContain("log,");
+    expect(initBlock).toContain("warn,");
   });
 
   test("reportStatus wakes SSE on non-offline success and shutdown stops sseSelfHeal", () => {
     expect(cli).toContain('if (rawStatus !== "offline") sseSelfHeal.onHeartbeatSuccess();');
     expect(cli).toContain("sseSelfHeal.stop();");
+  });
+});
+
+describe("Configurable & adaptive SSE read-idle watchdog (#5986 follow-up)", () => {
+  test("parseSseReadIdleTimeoutEnv validates positive range [5s, 24h] and rejects bad values", () => {
+    expect(parseSseReadIdleTimeoutEnv(undefined)).toBeUndefined();
+    expect(parseSseReadIdleTimeoutEnv("")).toBeUndefined();
+    expect(parseSseReadIdleTimeoutEnv("   ")).toBeUndefined();
+    expect(parseSseReadIdleTimeoutEnv("abc")).toBeUndefined();
+    expect(parseSseReadIdleTimeoutEnv("0")).toBeUndefined();
+    expect(parseSseReadIdleTimeoutEnv("-10000")).toBeUndefined();
+    expect(parseSseReadIdleTimeoutEnv(String(MIN_SSE_READ_IDLE_TIMEOUT_MS - 1))).toBeUndefined();
+    expect(parseSseReadIdleTimeoutEnv(String(MAX_SSE_READ_IDLE_TIMEOUT_MS + 1))).toBeUndefined();
+    expect(parseSseReadIdleTimeoutEnv("Infinity")).toBeUndefined();
+
+    expect(parseSseReadIdleTimeoutEnv(" 120000 ")).toBe(120_000);
+    expect(parseSseReadIdleTimeoutEnv(String(MIN_SSE_READ_IDLE_TIMEOUT_MS))).toBe(MIN_SSE_READ_IDLE_TIMEOUT_MS);
+    expect(parseSseReadIdleTimeoutEnv(String(MAX_SSE_READ_IDLE_TIMEOUT_MS))).toBe(MAX_SSE_READ_IDLE_TIMEOUT_MS);
+  });
+
+  test("resolveAdaptiveReadIdleTimeoutMs scales 3x keepalive_ms with floor/cap and falls back to 90s for old Hubs", () => {
+    expect(resolveAdaptiveReadIdleTimeoutMs(undefined)).toBe(DEFAULT_SSE_READ_IDLE_TIMEOUT_MS);
+    expect(resolveAdaptiveReadIdleTimeoutMs(null)).toBe(DEFAULT_SSE_READ_IDLE_TIMEOUT_MS);
+    expect(resolveAdaptiveReadIdleTimeoutMs("60000")).toBe(DEFAULT_SSE_READ_IDLE_TIMEOUT_MS);
+    expect(resolveAdaptiveReadIdleTimeoutMs(0)).toBe(DEFAULT_SSE_READ_IDLE_TIMEOUT_MS);
+    expect(resolveAdaptiveReadIdleTimeoutMs(-30_000)).toBe(DEFAULT_SSE_READ_IDLE_TIMEOUT_MS);
+    expect(resolveAdaptiveReadIdleTimeoutMs(Number.NaN)).toBe(DEFAULT_SSE_READ_IDLE_TIMEOUT_MS);
+
+    expect(resolveAdaptiveReadIdleTimeoutMs(30_000)).toBe(90_000);
+    expect(resolveAdaptiveReadIdleTimeoutMs(60_000)).toBe(180_000);
+    expect(resolveAdaptiveReadIdleTimeoutMs(120_000)).toBe(360_000);
+    expect(resolveAdaptiveReadIdleTimeoutMs(1_000)).toBe(MIN_ADAPTIVE_SSE_READ_IDLE_TIMEOUT_MS);
+    expect(resolveAdaptiveReadIdleTimeoutMs(1e12)).toBe(MAX_SSE_READ_IDLE_TIMEOUT_MS);
+  });
+
+  test("adapts active stream watchdog to 3x Hub connected.keepalive_ms (e.g. 60s -> 180s) without disconnecting at 90s", async () => {
+    const clock = makeClockHarness();
+    const ctrl = createSseSelfHealController({
+      hubUrl: "https://hub.anet.sh",
+      networkInterfaces: () => WIFI_A,
+      now: clock.now,
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+    });
+
+    const attempt = ctrl.beginAttempt();
+    const manual = makeManualReader();
+
+    // First chunk is the Hub's connected event advertising keepalive_ms = 60_000.
+    const firstRead = attempt.readChunk(manual.reader);
+    manual.pushText('data: {"type":"connected","keepalive_ms":60000}\n\n');
+    await firstRead;
+    ctrl.markConnected({ keepaliveMs: 60_000 });
+
+    expect(ctrl.getEffectiveReadIdleTimeoutMs()).toBe(180_000);
+    expect(attempt.getReadIdleTimeoutMs()).toBe(180_000);
+
+    // Must survive past the old hardcoded 90s and up to 179_999ms without aborting!
+    const idleRead = attempt.readChunk(manual.reader);
+    clock.advance(95_000);
+    await flush();
+    expect(attempt.signal.aborted).toBe(false);
+
+    clock.advance(84_999);
+    await flush();
+    expect(attempt.signal.aborted).toBe(false);
+
+    // Hits 180_000ms => aborts cleanly.
+    clock.advance(1);
+    let caught: unknown;
+    try {
+      await idleRead;
+    } catch (e) {
+      caught = e;
+    } finally {
+      attempt.dispose();
+    }
+    expect(caught).toBeInstanceOf(SseWatchdogError);
+    expect((caught as SseWatchdogError).reason).toBe("read_idle_timeout");
+    expect((caught as SseWatchdogError).message).toContain("180000ms");
+  });
+
+  test("explicit ANET_SSE_READ_IDLE_TIMEOUT_MS env overrides Hub keepalive_ms; invalid env warns and falls back", async () => {
+    const clock = makeClockHarness();
+    const ctrl = createSseSelfHealController({
+      hubUrl: "https://hub.anet.sh",
+      readIdleTimeoutEnv: "120000",
+      networkInterfaces: () => WIFI_A,
+      now: clock.now,
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+    });
+
+    const attempt = ctrl.beginAttempt();
+    const manual = makeManualReader();
+    const firstRead = attempt.readChunk(manual.reader);
+    manual.pushText('data: {"type":"connected","keepalive_ms":60000}\n\n');
+    await firstRead;
+    ctrl.markConnected({ keepaliveMs: 60_000 });
+
+    // Env override (120s) stays authoritative over Hub 3x60s=180s.
+    expect(ctrl.getEffectiveReadIdleTimeoutMs()).toBe(120_000);
+
+    const idleRead = attempt.readChunk(manual.reader);
+    clock.advance(119_999);
+    await flush();
+    expect(attempt.signal.aborted).toBe(false);
+    clock.advance(1);
+    let caught: unknown;
+    try {
+      await idleRead;
+    } catch (e) {
+      caught = e;
+    } finally {
+      attempt.dispose();
+    }
+    expect(caught).toBeInstanceOf(SseWatchdogError);
+    expect((caught as SseWatchdogError).reason).toBe("read_idle_timeout");
+    expect((caught as SseWatchdogError).message).toContain("120000ms");
+
+    // Invalid env logs a warning and falls back smoothly to Hub keepalive_ms / default 90s.
+    const warnings: string[] = [];
+    const fallbackCtrl = createSseSelfHealController({
+      hubUrl: "https://hub.anet.sh",
+      readIdleTimeoutEnv: "not-a-number",
+      networkInterfaces: () => WIFI_A,
+      warn: (m) => warnings.push(m),
+    });
+    expect(warnings.length).toBe(1);
+    expect(warnings[0]).toContain(SSE_READ_IDLE_TIMEOUT_ENV);
+    expect(fallbackCtrl.getEffectiveReadIdleTimeoutMs()).toBe(DEFAULT_SSE_READ_IDLE_TIMEOUT_MS);
+
+    const fallbackAttempt = fallbackCtrl.beginAttempt();
+    fallbackCtrl.markConnected({ keepaliveMs: undefined }); // older Hub without keepalive_ms
+    expect(fallbackCtrl.getEffectiveReadIdleTimeoutMs()).toBe(DEFAULT_SSE_READ_IDLE_TIMEOUT_MS);
+    fallbackCtrl.markConnected({ keepaliveMs: 50_000 }); // newer Hub adapts to 150s
+    expect(fallbackCtrl.getEffectiveReadIdleTimeoutMs()).toBe(150_000);
+    fallbackAttempt.dispose();
   });
 });

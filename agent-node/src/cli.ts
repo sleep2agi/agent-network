@@ -237,7 +237,7 @@ import { withTimeout, TimeoutError, resolveTimeoutMs } from "./util/timeout";
 import { startIdleWatchdog } from "./util/idle-guard";
 import { superviseChild } from "./util/supervise-child";
 import { buildNodeSseHeaders, formatSupersededError, generateInstanceId, parseSupersededFrame, SupersedeBackoff } from "./util/sse-node-identity";
-import { createSseSelfHealController } from "./util/sse-self-heal";
+import { createSseSelfHealController, SSE_READ_IDLE_TIMEOUT_ENV } from "./util/sse-self-heal";
 import {
   validateLocalPatch,
   computeApplyMode as computeConfigApplyMode,
@@ -1784,13 +1784,15 @@ const log = (msg: string) => _log("info", 1, msg);
 const debug = (msg: string) => _log("debug", 0, msg);
 const warn = (msg: string) => _log("warn", 2, msg);
 const error = (msg: string) => _log("error", 3, msg);
-// #5986 — SSE 断网/休眠低 CPU 秒级自愈控制器（15s 建连超时 + 90s keepalive 看门狗 +
+// #5986 — SSE 断网/休眠低 CPU 秒级自愈控制器（15s 建连超时 + 可配置/自适应 3×keepalive 看门狗 +
 // 15s unref() 休眠唤醒/网卡指纹检测 + 无网静默降耗 + 心跳反推联动）。
 const sseSelfHeal = createSseSelfHealController({
   hubUrl: COMMHUB_URL,
+  readIdleTimeoutEnv: process.env[SSE_READ_IDLE_TIMEOUT_ENV],
   isSuperseded: () => sseSupersede.inboxSuspended,
   log,
   debug,
+  warn,
 });
 // #1917 ③ — say it once, here, where the logger exists. An unreadable
 // log-level value must not stop a node from starting, but it must not be
@@ -9146,7 +9148,7 @@ async function connectSSE() {
             }
             if (ev.type === "connected") {
               log("SSE connected");
-              sseSelfHeal.markConnected();
+              sseSelfHeal.markConnected({ keepaliveMs: ev.keepalive_ms });
               sseSupersede.noteConnected(Date.now());
               // Connection is real — reset backoff + downtime counter.
               ctrl.markStable();
