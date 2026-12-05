@@ -2,23 +2,38 @@
 // + now so every test runs in microseconds — no real timers, no flake.
 
 import { describe, expect, test } from "bun:test";
-import { superviseChild } from "./supervise-child";
+import { createSupervisorWakeController, superviseChild } from "./supervise-child";
 
 /**
  * Fake clock + sleep + random. `tick(ms)` advances the clock and resolves
- * any pending sleeps whose deadline has elapsed.
+ * any pending sleeps whose deadline has elapsed. Respects `AbortSignal` so
+ * external `wake()` tests run deterministically with zero real timers.
  */
 function makeHarness(opts?: { jitterAt?: number }) {
   let nowMs = 0;
-  const pending: { deadline: number; resolve: () => void }[] = [];
+  const pending: { deadline: number; resolve: () => void; cleanup?: () => void }[] = [];
   return {
-    sleep: (ms: number) =>
+    sleep: (ms: number, signal?: AbortSignal) =>
       new Promise<void>((resolve) => {
-        if (ms <= 0) { resolve(); return; }
-        pending.push({ deadline: nowMs + ms, resolve });
+        if (ms <= 0 || signal?.aborted) { resolve(); return; }
+        const entry: { deadline: number; resolve: () => void; cleanup?: () => void } = {
+          deadline: nowMs + ms,
+          resolve,
+        };
+        if (signal) {
+          const onAbort = () => {
+            const idx = pending.indexOf(entry);
+            if (idx !== -1) pending.splice(idx, 1);
+            resolve();
+          };
+          entry.cleanup = () => signal.removeEventListener("abort", onAbort);
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        pending.push(entry);
       }),
     random: () => opts?.jitterAt ?? 0.5,
     now: () => nowMs,
+    pendingCount: () => pending.length,
     tick(ms: number) {
       nowMs += ms;
       // Resolve any sleep whose deadline has now passed.
@@ -26,6 +41,7 @@ function makeHarness(opts?: { jitterAt?: number }) {
       for (const r of ready) {
         const idx = pending.indexOf(r);
         if (idx !== -1) pending.splice(idx, 1);
+        r.cleanup?.();
         r.resolve();
       }
     },
@@ -33,6 +49,7 @@ function makeHarness(opts?: { jitterAt?: number }) {
       while (pending.length > 0) {
         const next = pending.shift()!;
         nowMs = Math.max(nowMs, next.deadline);
+        next.cleanup?.();
         next.resolve();
       }
     },
@@ -529,5 +546,252 @@ describe("superviseChild — defensive contract", () => {
     }, 0);
     await p.then(() => { resolved = true; });
     expect(resolved).toBe(true);
+  });
+});
+
+describe("superviseChild — external wakeController (#5986)", () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  test("wake() interrupts a 5-minute slow-retry sleep with anti-storm wakeJitterMs and resets backoff", async () => {
+    const h = makeHarness({ jitterAt: 0.5 }); // wakeJitterMs=3000 => 1500ms jitter
+    const wakeCtrl = createSupervisorWakeController();
+    const waits: number[] = [];
+    const wakes: Array<{ reason?: string; jitterMs: number }> = [];
+    let iterations = 0;
+    let stop = false;
+
+    const p = superviseChild({
+      label: "wake-slow",
+      shutdownGate: () => stop,
+      runOnce: async () => {
+        iterations++;
+        h.tick(100);
+      },
+      baseDelayMs: 1_000,
+      maxDelayMs: 10_000,
+      jitterRatio: 0,
+      abandonAfterMs: 2_000,
+      slowRetryAfterAbandonMs: 300_000,
+      wakeController: wakeCtrl,
+      wakeJitterMs: 3_000,
+      onRetryWait: (w) => waits.push(w),
+      onWake: (reason, jitterMs) => wakes.push({ reason, jitterMs }),
+      sleep: h.sleep,
+      random: h.random,
+      now: h.now,
+    });
+
+    // Advance until supervisor enters 300_000ms slow retry sleep.
+    for (let i = 0; i < 10 && !waits.includes(300_000); i++) {
+      h.tick(10_000);
+      await flush();
+    }
+    expect(waits.at(-1)).toBe(300_000);
+    const itersBeforeWake = iterations;
+
+    // Wake during the 5-minute sleep (only 5s elapsed out of 300s).
+    h.tick(5_000);
+    await flush();
+    expect(iterations).toBe(itersBeforeWake);
+
+    wakeCtrl.wake("network_restored");
+    await flush();
+    // Anti-storm jitter (1500ms) holds before running immediately.
+    expect(wakes).toEqual([{ reason: "network_restored", jitterMs: 1_500 }]);
+    expect(iterations).toBe(itersBeforeWake);
+
+    // After 1500ms jitter elapses, next iteration runs without waiting 295s!
+    stop = false;
+    h.tick(1_500);
+    await flush();
+    expect(iterations).toBe(itersBeforeWake + 1);
+
+    stop = true;
+    wakeCtrl.wake("shutdown");
+    h.drainAll();
+    await p;
+  });
+
+  test("wake() never extends a sleep beyond its remaining duration", async () => {
+    const h = makeHarness({ jitterAt: 0.99 }); // raw jitter = 2970ms
+    const wakeCtrl = createSupervisorWakeController();
+    const wakes: number[] = [];
+    let iterations = 0;
+
+    const p = superviseChild({
+      label: "wake-cap-remaining",
+      shutdownGate: () => iterations >= 2,
+      runOnce: async () => { iterations++; },
+      baseDelayMs: 5_000,
+      jitterRatio: 0,
+      wakeController: wakeCtrl,
+      wakeJitterMs: 3_000,
+      onWake: (_r, ms) => wakes.push(ms),
+      sleep: h.sleep,
+      random: h.random,
+      now: h.now,
+    });
+
+    await flush();
+    // 4600ms already elapsed => only 400ms remaining, less than 2970ms jitter.
+    h.tick(4_600);
+    await flush();
+    wakeCtrl.wake("heartbeat_ok");
+    await flush();
+    expect(wakes).toEqual([400]);
+
+    h.tick(400);
+    await flush();
+    await p;
+    expect(iterations).toBe(2);
+  });
+
+  test("multiple rapid wake() calls during one sleep coalesce into a single wake", async () => {
+    const h = makeHarness({ jitterAt: 0.5 });
+    const wakeCtrl = createSupervisorWakeController();
+    const wakes: string[] = [];
+    let iterations = 0;
+
+    const p = superviseChild({
+      label: "wake-coalesce",
+      shutdownGate: () => iterations >= 2,
+      runOnce: async () => { iterations++; },
+      baseDelayMs: 30_000,
+      jitterRatio: 0,
+      wakeController: wakeCtrl,
+      wakeJitterMs: 2_000,
+      onWake: (r) => wakes.push(r ?? ""),
+      sleep: h.sleep,
+      random: h.random,
+      now: h.now,
+    });
+
+    await flush();
+    wakeCtrl.wake("first");
+    wakeCtrl.wake("second");
+    wakeCtrl.wake("third");
+    await flush();
+    expect(wakes).toEqual(["first"]);
+
+    h.tick(1_000);
+    await flush();
+    await p;
+    expect(iterations).toBe(2);
+  });
+
+  test("wake() does NOT interrupt a non-interruptible deferNextAttempt (#507 superseded floor)", async () => {
+    const h = makeHarness({ jitterAt: 0 });
+    const wakeCtrl = createSupervisorWakeController();
+    const wakes: string[] = [];
+    let iterations = 0;
+
+    const p = superviseChild({
+      label: "superseded-protected",
+      shutdownGate: () => iterations >= 2,
+      runOnce: async (ctrl) => {
+        iterations++;
+        if (iterations === 1) ctrl.deferNextAttempt(30_000); // default interruptible: false
+      },
+      baseDelayMs: 1_000,
+      jitterRatio: 0,
+      wakeController: wakeCtrl,
+      wakeJitterMs: 1_000,
+      onWake: (r) => wakes.push(r ?? ""),
+      sleep: h.sleep,
+      random: h.random,
+      now: h.now,
+    });
+
+    await flush();
+    wakeCtrl.wake("heartbeat_ok");
+    h.tick(5_000);
+    await flush();
+    expect(wakes).toEqual([]);
+    expect(iterations).toBe(1);
+
+    h.tick(25_000);
+    await flush();
+    await p;
+    expect(iterations).toBe(2);
+  });
+
+  test("wake() DOES interrupt an interruptible deferNextAttempt (offline silent wait)", async () => {
+    const h = makeHarness({ jitterAt: 0.5 });
+    const wakeCtrl = createSupervisorWakeController();
+    const wakes: Array<{ reason?: string; ms: number }> = [];
+    const sleepStates: boolean[] = [];
+    let iterations = 0;
+
+    const p = superviseChild({
+      label: "offline-interruptible",
+      shutdownGate: () => iterations >= 2,
+      runOnce: async (ctrl) => {
+        iterations++;
+        if (iterations === 1) ctrl.deferNextAttempt(300_000, { interruptible: true });
+      },
+      baseDelayMs: 1_000,
+      jitterRatio: 0,
+      wakeController: wakeCtrl,
+      wakeJitterMs: 2_000,
+      onWake: (reason, ms) => wakes.push({ reason, ms }),
+      onSleepStateChange: (s) => sleepStates.push(s),
+      sleep: h.sleep,
+      random: h.random,
+      now: h.now,
+    });
+
+    await flush();
+    expect(sleepStates).toEqual([true]);
+
+    wakeCtrl.wake("network_restored");
+    await flush();
+    expect(wakes).toEqual([{ reason: "network_restored", ms: 1_000 }]);
+
+    h.tick(1_000);
+    await flush();
+    await p;
+    expect(iterations).toBe(2);
+    expect(sleepStates.at(-1)).toBe(false);
+  });
+
+  test("wake() fired during runOnce expedites the immediately following backoff wait", async () => {
+    const h = makeHarness({ jitterAt: 0.5 });
+    const wakeCtrl = createSupervisorWakeController();
+    const waits: number[] = [];
+    const wakes: Array<{ reason?: string; ms: number }> = [];
+    let iterations = 0;
+
+    const p = superviseChild({
+      label: "wake-during-run",
+      shutdownGate: () => iterations >= 2,
+      runOnce: async () => {
+        iterations++;
+        if (iterations === 1) {
+          // Simulates sleep/wake aborting an in-flight stream and waking immediately.
+          wakeCtrl.wake("wall_clock_jump");
+          throw new Error("aborted");
+        }
+      },
+      baseDelayMs: 30_000,
+      jitterRatio: 0,
+      wakeController: wakeCtrl,
+      wakeJitterMs: 3_000,
+      onError: () => {},
+      onRetryWait: (w) => waits.push(w),
+      onWake: (reason, ms) => wakes.push({ reason, ms }),
+      sleep: h.sleep,
+      random: h.random,
+      now: h.now,
+    });
+
+    await flush();
+    // Instead of sleeping 30_000ms, it sleeps only the 1_500ms wake jitter.
+    expect(wakes).toEqual([{ reason: "wall_clock_jump", ms: 1_500 }]);
+    expect(waits).toEqual([1_500]);
+
+    h.tick(1_500);
+    await flush();
+    await p;
+    expect(iterations).toBe(2);
   });
 });

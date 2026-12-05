@@ -237,6 +237,7 @@ import { withTimeout, TimeoutError, resolveTimeoutMs } from "./util/timeout";
 import { startIdleWatchdog } from "./util/idle-guard";
 import { superviseChild } from "./util/supervise-child";
 import { buildNodeSseHeaders, formatSupersededError, generateInstanceId, parseSupersededFrame, SupersedeBackoff } from "./util/sse-node-identity";
+import { createSseSelfHealController } from "./util/sse-self-heal";
 import {
   validateLocalPatch,
   computeApplyMode as computeConfigApplyMode,
@@ -1783,6 +1784,14 @@ const log = (msg: string) => _log("info", 1, msg);
 const debug = (msg: string) => _log("debug", 0, msg);
 const warn = (msg: string) => _log("warn", 2, msg);
 const error = (msg: string) => _log("error", 3, msg);
+// #5986 — SSE 断网/休眠低 CPU 秒级自愈控制器（15s 建连超时 + 90s keepalive 看门狗 +
+// 15s unref() 休眠唤醒/网卡指纹检测 + 无网静默降耗 + 心跳反推联动）。
+const sseSelfHeal = createSseSelfHealController({
+  hubUrl: COMMHUB_URL,
+  isSuperseded: () => sseSupersede.inboxSuspended,
+  log,
+  debug,
+});
 // #1917 ③ — say it once, here, where the logger exists. An unreadable
 // log-level value must not stop a node from starting, but it must not be
 // silent either: the operator who typed it is entitled to know it did
@@ -2448,7 +2457,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? opencodeCopresenceSession : undefined;
   const variantReadback = variantSession?.variantConfigReadback
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
-  return callCommHub("report_status", {
+  const reportResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
     // 我是怎么连到 Hub 的(loopback / https / plain)：Hub 的传输闸门靠这一格判
@@ -2622,6 +2631,9 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(catalogEndpoint ? { opencode_server: catalogEndpoint.url } : {}),
     },
   });
+  // #5986 — 心跳成功证明 Hub 可达：若 SSE 正处于断连退避态，立即唤醒重连。
+  if (rawStatus !== "offline") sseSelfHeal.onHeartbeatSuccess();
+  return reportResult;
 };
 // #672 — flip the dot now, without a task string. The sentence is written
 // by the idle report after this turn, when nothing is in flight.
@@ -9052,10 +9064,11 @@ async function connectSSE() {
   const sseUrl = `${COMMHUB_URL}/events/${encodeURIComponent(ALIAS)}`;
   const ABANDON_AFTER_MS = 60 * 60 * 1_000;  // 1h continuous failure → give up
   let firstConnect = true;
+  sseSelfHeal.startMonitor();
 
   await superviseChild({
     label: "sse",
-    shutdownGate: () => false,  // no in-process shutdown gate for SSE; abandon-after-1h is the bail
+    shutdownGate: () => sseSelfHeal.isStopped(),
     abandonAfterMs: ABANDON_AFTER_MS,
     // 1h 连续连不上 hub 之后不再永久放弃：降频重连（每 5 分钟一次）。
     // 放弃重连的节点仍然会上报心跳，Hub 上看着是在线的，但永远收不到新任务；
@@ -9069,11 +9082,26 @@ async function connectSSE() {
     // 367 个节点回到 Hub 的平均到达率就从 ~300/秒 降到 ~46/秒，而全量恢复仍在 10 秒内。
     // 后续指数退避（2/4/8/30s）不摊开，Hub 长时间不可用时的重试节奏不变。
     firstRetrySpreadMs: 8_000,
+    // #5986 —— 休眠唤醒 / 网卡恢复 / 心跳反推触发外部 wake 打断退避睡眠，
+    // 保留 0–3s 小抖动防止同网段节点在路由恢复瞬间同时打爆 Hub。
+    wakeController: sseSelfHeal.wakeController,
+    wakeJitterMs: sseSelfHeal.wakeJitterMs,
+    onWake: (reason, wakeWaitMs) => debug(`SSE wake (${reason ?? "external"}, jitter ${(wakeWaitMs / 1000).toFixed(2)}s)...`),
+    onSleepStateChange: (sleeping) => sseSelfHeal.setSleeping(sleeping),
     onError: (err: any) => warn(`SSE error: ${err?.message || err}`),
     runOnce: async (ctrl) => {
+      if (sseSelfHeal.shouldSkipFetchForOffline()) {
+        ctrl.deferNextAttempt(sseSelfHeal.offlineFallbackWaitMs, { interruptible: true });
+        return;
+      }
       debug(`SSE connecting: ${sseUrl}`);
-      const res = await fetch(sseUrl, { headers: buildNodeSseHeaders(AUTH_TOKEN, INSTANCE_ID) });
+      const attempt = sseSelfHeal.beginAttempt();
+      try {
+      const res = await attempt.fetchWithTimeout((signal) =>
+        fetch(sseUrl, { headers: buildNodeSseHeaders(AUTH_TOKEN, INSTANCE_ID), signal }),
+      );
       if (!res.ok || !res.body) {
+        try { await res.body?.cancel(); } catch {}
         if (res.status === 401) {
           if (reloadNodeToken()) {
             warn(`SSE 401: ntok_ 已刷新，正在用 .anet/nodes/${ALIAS}/config.json 里的新 token 重试`);
@@ -9095,7 +9123,7 @@ async function connectSSE() {
       let buffer = "";
       let supersededFrameSeen = false;
       while (!supersededFrameSeen) {
-        const { done, value } = await reader.read();
+        const { done, value } = await attempt.readChunk(reader);
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n"); buffer = lines.pop() || "";
@@ -9118,6 +9146,7 @@ async function connectSSE() {
             }
             if (ev.type === "connected") {
               log("SSE connected");
+              sseSelfHeal.markConnected();
               sseSupersede.noteConnected(Date.now());
               // Connection is real — reset backoff + downtime counter.
               ctrl.markStable();
@@ -9528,6 +9557,9 @@ async function connectSSE() {
       }
       if (supersededFrameSeen) {
         try { await reader.cancel(); } catch {}
+      }
+      } finally {
+        attempt.dispose();
       }
       // Stream ended cleanly — iteration done. If markStable already
       // fired (the "connected" event arrived at least once), the
@@ -10391,6 +10423,7 @@ let shuttingDown = false;
 const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
+  sseSelfHeal.stop();
   codexWatchdogStopping = true;
   ownerScheduleConsumer?.stop();
   stopRulesFilePolling();
