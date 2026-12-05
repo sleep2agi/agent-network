@@ -11,7 +11,14 @@ function fakeAgy(body = "ok"): string {
   writeFileSync(file, `#!/usr/bin/env node
 const mode = ${JSON.stringify(body)};
 if (mode === "no-url") { process.stdout.write("still starting...\\n"); setTimeout(() => {}, 60_000); return; }
-process.stdout.write("Open this link in a browser to log in with Google:\\n\\n  https://accounts.google.com/o/oauth2/auth?state=abc\\n\\nThen paste the authorization code, and press Enter:\\n");
+if (mode === "split-url") {
+  process.stdout.write("Open this link:\\n  https://accounts.google.com/o/oauth2/auth?client_id=test");
+  setTimeout(() => {
+    process.stdout.write("&state=split123&code_challenge=xyz\\nThen paste:\\n");
+  }, 20);
+} else {
+  process.stdout.write("Open this link in a browser to log in with Google:\\n\\n  https://accounts.google.com/o/oauth2/auth?state=abc\\n\\nThen paste the authorization code, and press Enter:\\n");
+}
 process.stdin.setEncoding("utf8");
 let buf = "";
 process.stdin.on("data", d => {
@@ -83,5 +90,14 @@ describe("agy login manager", () => {
     if (!b.ok) throw new Error("second start failed");
     await expect(m.submit(a.session.loginId, "good")).resolves.toEqual({ ok: false, reason: "expired" });
     await expect(m.submit(b.session.loginId, "good")).resolves.toEqual({ ok: true });
+  });
+
+  it("buffers stdout chunks so a split Google OAuth URL is never truncated", async () => {
+    const m = createAgyLoginManager({ binary: fakeAgy("split-url"), nextId: () => "Lsplit" });
+    const r = await m.start();
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.session.url).toBe("https://accounts.google.com/o/oauth2/auth?client_id=test&state=split123&code_challenge=xyz");
+    await expect(m.submit(r.session.loginId, "good")).resolves.toEqual({ ok: true });
   });
 });

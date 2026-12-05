@@ -49,7 +49,8 @@ interface Live {
   stderr: string;
 }
 
-const URL_RE = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/;
+// 必须看到 URL 后的空白/边界符才算完整，防止长 OAuth URL 跨 pipe chunk 被截断（丢 state/code_challenge）。
+const URL_COMPLETE_RE = /(https:\/\/accounts\.google\.com\/[^\s"'<>]+)(?=[\s"'<>])/;
 
 export function createAgyLoginManager(deps: AgyLoginManagerDeps = {}) {
   const binary = deps.binary ?? process.env.AGY_BIN ?? "agy";
@@ -101,12 +102,13 @@ export function createAgyLoginManager(deps: AgyLoginManagerDeps = {}) {
 
       const url = await new Promise<string | null>(resolve => {
         let settled = false;
+        let stdoutBuf = "";
         const done = (v: string | null) => { if (!settled) { settled = true; resolve(v); } };
         const timer = setTimeout(() => done(null), urlTimeoutMs);
         child.stdout.on("data", (buf: Buffer) => {
-          const text = buf.toString("utf8");
-          const m = text.match(URL_RE);
-          if (m) { clearTimeout(timer); done(m[0]); }
+          stdoutBuf = (stdoutBuf + buf.toString("utf8")).slice(-16_384);
+          const m = stdoutBuf.match(URL_COMPLETE_RE);
+          if (m) { clearTimeout(timer); done(m[1]); }
         });
         child.on("exit", () => { clearTimeout(timer); done(null); });
       });

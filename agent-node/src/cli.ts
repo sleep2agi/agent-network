@@ -1944,7 +1944,17 @@ function observeInteractivePrompt(line: string): void {
 function rulesFileDeps() {
   return {
     callCommHub, runtime: RUNTIME, workDir: process.cwd(), log, warn,
-    ...(agyLoginManager ? { agyLogin: agyLoginManager } : {}),
+    ...(agyLoginManager ? {
+      agyLogin: agyLoginManager,
+      onAgyLoginSuccess: async () => {
+        // 切号 / 登录成功后：先递增代际号防止在途旧账号回合把旧 sessionId 写回，再清掉旧账号
+        // 绑定的 agySessionId、立刻强制重探 agy models + 登录态并马上上报心跳快照。
+        agyLoginGeneration += 1;
+        clearAgySession("agy_login_switched");
+        if (agyCatalogCache) await agyCatalogCache.forceRefresh();
+        await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      },
+    } : {}),
     logsTail: (raw: string | undefined) => tailNodeLogs(
       PRIVATE_LOG_DIR,
       parseLogsTailParams(raw),
@@ -3252,6 +3262,8 @@ let grokSessionId: string | undefined = RUNTIME === "grok" ? (SESSION_ID || unde
 // 上下文」在运行期间成立，只是重启后重新开始。agySession 仍然写回 config，只用于
 // 观测/排查，不再作为 resume 源。
 let agySessionId: string | undefined = undefined;
+// 每次 agy acp --login 切号成功后递增：防止登录完成时仍在途的旧账号回合通过 onSession 把旧 sessionId 写回。
+let agyLoginGeneration = 0;
 // #1958 — model the ACP session actually ran with (readback from the agent),
 // and where that knowledge came from. Reported to the hub as `model` so the
 // dashboard shows the running model rather than the configured one.
@@ -5704,7 +5716,9 @@ async function processWithAntigravity(
   });
 
   const { runAgyAcpTurn } = await import("./runtime/antigravity-acp/runtime");
-  const runOnce = (sessionId?: string) => runAgyAcpTurn({
+  const runOnce = (sessionId?: string) => {
+    const attemptLoginGen = agyLoginGeneration;
+    return runAgyAcpTurn({
     prompt: buildGrokCommhubPrompt(task, from),
     cwd: process.cwd(),
     sessionId,
@@ -5728,14 +5742,20 @@ async function processWithAntigravity(
     // admin 2026-11-21「上一轮下一轮应该知道的吧」—— 真的不知道：这里原来没传 sessionId，
     // 每轮任务都是全新 session/new，agy 节点没有跨任务记忆，和 claude(claudeSessionId) /
     // grok ACP 模式(grokSessionId)不一致。续会话、写回同一份 config.json，和那两个一样的机制。
-    onSession: (newSessionId: string) => { agySessionId = newSessionId; writebackSession(newSessionId); },
+    // 若在途期间已完成切号（agyLoginGeneration 递增），忽略旧账号回合的 sessionId，避免覆盖新账号状态。
+    onSession: (newSessionId: string) => {
+      if (agyLoginGeneration !== attemptLoginGen) return;
+      agySessionId = newSessionId;
+      writebackSession(newSessionId);
+    },
     onSubmitted: evidence?.submitted,
     onConsumed: evidence?.consumed,
     onStderr: (line) => { observeInteractivePrompt(line); debug(`[agy-stderr] ${line}`); },
     nodeDir: nodeSecretsDir || NODE_DIR || undefined,
     managedChildEnv: ownedManagedChildEnv(),
     warn,
-  });
+    });
+  };
 
   const recordAgyModel = (result: { effectiveModel?: string; modelSource?: "readback" | "set_model" | "argv" | "default" }) => {
     if (result.effectiveModel !== agyEffectiveModel || result.modelSource !== agyModelSource) {
