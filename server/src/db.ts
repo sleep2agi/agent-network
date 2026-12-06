@@ -1342,6 +1342,7 @@ db.exec(`
     content           TEXT NOT NULL,
     content_hash      TEXT NOT NULL,
     status            TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'published', 'rejected', 'archived')),
+    auto_sync_network INTEGER NOT NULL DEFAULT 0,
     source_type       TEXT NOT NULL CHECK(source_type IN ('node', 'user')),
     source_alias      TEXT,
     created_by_user   TEXT,
@@ -1356,6 +1357,16 @@ db.exec(`
     ON skillhub_skills(network_id, status, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_skillhub_network_slug
     ON skillhub_skills(network_id, slug, version);
+`);
+// #5990 — Hub Skills full-network auto-sync flag (SQLite + PostgreSQL idempotent migration).
+try {
+  db.exec("ALTER TABLE skillhub_skills ADD COLUMN auto_sync_network INTEGER NOT NULL DEFAULT 0");
+} catch (e: any) {
+  if (!/duplicate column|already exists/i.test(e?.message || "")) throw e;
+}
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_skillhub_network_autosync
+    ON skillhub_skills(network_id, status, auto_sync_network, updated_at DESC);
 `);
 
 // 需求池。长期卡片，按 network 隔离。不是 tasks。

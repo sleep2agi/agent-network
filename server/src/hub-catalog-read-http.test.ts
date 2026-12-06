@@ -104,17 +104,20 @@ describe("GET /api/skills", () => {
   test("owner sees published skills and no content body", async () => {
     const r = await get(`/api/skills?network_id=${ownerNet}`, ownerToken);
     // 2026-10-31 —— #3214：这两个只读目录端点的**键集**从未被钉（只断言了内容）。
-    // 多一个键 = 又一处没人读的字段；少一个键 = 客户端拿不到分页/审核信息。
-    expect(Object.keys(r.body).sort()).toEqual(["network_id", "ok", "reviewer", "skills"]);
+    // #5990 升级后新增 pending_count / target_node_count / online_node_count 与每条的 auto_sync_network，继续钉死精确键集。
+    expect(Object.keys(r.body).sort()).toEqual([
+      "network_id", "ok", "online_node_count", "pending_count", "reviewer", "skills", "target_node_count",
+    ]);
     if ((r.body.skills as any[]).length > 0) {
       expect(Object.keys((r.body.skills as any[])[0]).sort()).toEqual([
-        "created_at", "description", "name", "review_note", "reviewed_at",
+        "auto_sync_network", "created_at", "description", "name", "review_note", "reviewed_at",
         "skill_id", "slug", "source_alias", "source_type", "status", "updated_at", "version",
       ]);
     }
     expect(r.status).toBe(200);
     expect(r.body.ok).toBe(true);
     expect(r.body.reviewer).toBe(true);
+    expect(r.body.pending_count).toBe(1);
     expect(r.body.network_id).toBe(ownerNet);
     const slugs = r.body.skills.map((s: any) => s.slug);
     expect(slugs).toContain("hc-published");

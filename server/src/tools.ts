@@ -65,6 +65,7 @@ import {
   ValidationError,
 } from "./create-node-validate.js";
 import { deleteNodeGrants, grantLevelForTarget, hasAnyGrant } from "./node-grants.js";
+import { formatSecretRejection, recordNodeSkillAckAudit, reviewSkillCore, scanSkillContentForSecrets, SKILL_CONTENT_MAX_BYTES, SKILL_SLUG_RE } from "./skillhub.js";
 import {
   adoptOrphanChildrenOfDeletedNode,
   auditDelegatedLifecycle,
@@ -641,11 +642,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     "submit_skill",
     "Submit an immutable SKILL.md version to the caller's network SkillHub. Node identity is token-bound. New submissions require review.",
     {
-      slug: z.string().min(2).max(80).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      slug: z.string().min(1).max(64).regex(SKILL_SLUG_RE),
       name: z.string().min(1).max(120),
       description: z.string().max(1000).optional(),
       version: z.string().min(1).max(40).regex(/^[0-9A-Za-z]+(?:[._-][0-9A-Za-z]+)*$/),
-      content: z.string().min(1).max(128 * 1024).refine(value => !value.includes("\0"), "content must not contain NUL bytes"),
+      content: z.string().min(1).max(SKILL_CONTENT_MAX_BYTES).refine(value => !value.includes("\0"), "content must not contain NUL bytes"),
       network_id: z.string().max(200).optional(),
     },
     async ({ slug, name, description, version, content, network_id: clientNetId }) => {
@@ -654,6 +655,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!effectiveNetId) return writeDeniedReply(effectiveNetId, "write");
       const sourceType = callerTokenIsNetwork ? "node" : "user";
       if (sourceType === "node" && !callerAlias) return skillHubReply({ ok: false, error: "node_identity_unbound" });
+      const contentBytes = Buffer.byteLength(content, "utf8");
+      if (contentBytes > SKILL_CONTENT_MAX_BYTES) {
+        return skillHubReply({ ok: false, error: "content_too_large", bytes: contentBytes, max_bytes: SKILL_CONTENT_MAX_BYTES });
+      }
+      const secretFindings = scanSkillContentForSecrets(content, description);
+      if (secretFindings.length > 0) {
+        return skillHubReply({ ok: false, ...formatSecretRejection(secretFindings) });
+      }
       const contentHash = createHash("sha256").update(content, "utf8").digest("hex");
       const existing = db.get<any>(
         `SELECT skill_id, content_hash, status FROM skillhub_skills
@@ -693,7 +702,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       db.run(
         `INSERT INTO audit_log (user_id, username, action, target_type, target_id, detail, network_id)
          VALUES (?1, ?2, 'skill_submit', 'skill', ?3, ?4, ?5)`,
-        [enforceUserId || null, callerAlias || null, skillId, JSON.stringify({ slug, version, source_type: sourceType }), effectiveNetId],
+        [enforceUserId || null, callerAlias || null, skillId, JSON.stringify({ skill_id: skillId, slug, version, source_type: sourceType }), effectiveNetId],
       );
       return skillHubReply({ ok: true, skill_id: skillId, status: "pending", source_type: sourceType, source_alias: callerAlias });
     },
@@ -769,22 +778,23 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const effectiveNetId = getNetworkId(clientNetId);
       if (!effectiveNetId) return writeDeniedReply(effectiveNetId, "write");
       const role = callerNetworkRole(effectiveNetId);
-      if (callerTokenIsNetwork || (role !== "owner" && role !== "admin")) return skillHubReply({ ok: false, error: "skill_review_admin_required" });
-      const row = db.get<any>(`SELECT status FROM skillhub_skills WHERE skill_id = ?1 AND network_id = ?2`, skill_id, effectiveNetId);
-      if (!row) return skillHubReply({ ok: false, error: "skill_not_found" });
-      if (row.status !== "pending") return skillHubReply({ ok: false, error: "skill_not_pending", status: row.status });
-      const updated = db.run(
-        `UPDATE skillhub_skills SET status = ?1, review_note = ?2, reviewed_by_user = ?3,
-         reviewed_at = datetime('now'), updated_at = datetime('now') WHERE skill_id = ?4 AND network_id = ?5 AND status = 'pending'`,
-        [decision, note?.trim() || null, enforceUserId || null, skill_id, effectiveNetId],
-      );
-      if (updated.changes !== 1) return skillHubReply({ ok: false, error: "skill_not_pending" });
-      db.run(
-        `INSERT INTO audit_log (user_id, username, action, target_type, target_id, detail, network_id)
-         VALUES (?1, ?2, 'skill_review', 'skill', ?3, ?4, ?5)`,
-        [enforceUserId || null, callerAlias || null, skill_id, JSON.stringify({ decision }), effectiveNetId],
-      );
-      return skillHubReply({ ok: true, skill_id, status: decision });
+      const res = reviewSkillCore({
+        networkId: effectiveNetId,
+        skillId: skill_id,
+        decision,
+        note,
+        userId: enforceUserId || null,
+        username: callerAlias || null,
+        reviewer: !callerTokenIsNetwork && (role === "owner" || role === "admin"),
+      });
+      if (!res.ok) {
+        return skillHubReply({
+          ok: false,
+          error: res.error,
+          ...(res.status ? { status: res.status } : {}),
+        });
+      }
+      return skillHubReply({ ok: true, skill_id: res.skill_id, status: res.status });
     },
   );
 
@@ -4568,6 +4578,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   // runtime's skills roots — node-skills.ts).
   const SKILL_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
   const isSkillsOp = (op: string) => op === "skills_list" || op === "skill_read";
+  // #5990 — Hub-driven managed skill install/uninstall ride the same rules_file doorbell.
+  const isSkillManageOp = (op: string) => op === "skill_install" || op === "skill_uninstall";
 
   // Project folder view — files_list / file_read ride the same queue + doorbell.
   // `content` carries a path RELATIVE to the node's work dir. The hub refuses
@@ -4941,7 +4953,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             request: {
               request_id: req.request_id,
               op: req.op,
-              ...(req.op === "write" || req.op === "skill_read" || isFilesOp(req.op) || isLogsOp(req.op) ? { content: req.content ?? "" } : {}),
+              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) ? { content: req.content ?? "" } : {}),
             },
           }),
         }],
@@ -5004,6 +5016,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           [Date.now(), requestId],
         );
       }
+      if (isSkillManageOp(req.op)) {
+        recordNodeSkillAckAudit({
+          networkId: enforceNetworkId,
+          nodeId: queueKey,
+          nodeAlias: callerAlias,
+          op: req.op as "skill_install" | "skill_uninstall",
+          requestId,
+          status,
+          slug: fileName ?? null,
+          error: status === "failed" ? (ackError || "node reported failure without a reason") : null,
+        });
+      }
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, request_id: requestId, status }) }] };
     },
   );
@@ -5022,7 +5046,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // SEC-1：结果行的网络必须等于调用方作用域，否则当不存在。
       // Project folder results: only the (user) token that asked may read them.
       // Run-log results: same rule — only the token that asked.
-      const foreignFilesRow = !!row && (isFilesOp(row.op) || isLogsOp(row.op) || isLoginOp(row.op)) && (callerTokenIsNetwork || row.created_by_token !== (callerTokenId || "unknown"));
+      const foreignFilesRow = !!row && (isFilesOp(row.op) || isLogsOp(row.op) || isLoginOp(row.op) || isSkillManageOp(row.op)) && (callerTokenIsNetwork || row.created_by_token !== (callerTokenId || "unknown"));
       if (!row || row.network_id !== (effectiveNetId || "default") || foreignFilesRow) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "request_not_found", request_id: requestId }) }] };
       }

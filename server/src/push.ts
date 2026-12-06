@@ -628,6 +628,55 @@ export function pushEvent(sessionName: string, event: Record<string, unknown>, n
   if (needPrune) pruneClosed(key);
 }
 
+/** #5990 — 推轻量门铃事件给某网络里所有在线节点会话 SSE 连接（排除 observer/user 通道）。
+ *  一次 UTF-8 编码共用所有连接（同 #2363），返回实际触达的会话数。 */
+export function pushEventToNetworkSessions(
+  networkId: string | null | undefined,
+  event: Record<string, unknown>,
+): number {
+  if (!networkId) return 0;
+  const prefix = `${networkId}:`;
+  const data = `data: ${JSON.stringify({ ...event, network_id: networkId })}\n\n`;
+  const bytes = SHARED_ENCODER.encode(data);
+  let deliveredSessions = 0;
+  const keysToPrune: string[] = [];
+
+  for (const [key, arr] of clients) {
+    if (!key.startsWith(prefix)) continue;
+    let sessionDelivered = false;
+    let needPrune = false;
+    for (const c of arr) {
+      if (c.closed) {
+        needPrune = true;
+        continue;
+      }
+      const result = tryEnqueueBytes(c, bytes);
+      if (result === "dead") {
+        needPrune = true;
+      } else if (result === "ok") {
+        sessionDelivered = true;
+      }
+    }
+    if (sessionDelivered) deliveredSessions++;
+    if (needPrune) keysToPrune.push(key);
+  }
+
+  for (const key of keysToPrune) pruneClosed(key);
+  return deliveredSessions;
+}
+
+/** #5990 — 统计某网络当前在线的节点会话数（至少有一条未关闭 SSE 连接的会话键，排除 observer/user 通道）。 */
+export function countNetworkSessionSubscribers(networkId: string | null | undefined): number {
+  if (!networkId) return 0;
+  const prefix = `${networkId}:`;
+  let count = 0;
+  for (const [key, arr] of clients) {
+    if (!key.startsWith(prefix)) continue;
+    if (arr.some((c) => !c.closed)) count++;
+  }
+  return count;
+}
+
 /** #461 — 推送网络级摘要事件给该网络的所有观察者连接。
  *
  *  Callers pass ROUTING METADATA ONLY (task_id / from / to / status /
