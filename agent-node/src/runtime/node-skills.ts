@@ -191,10 +191,60 @@ function pathIsUnder(child: string, parent: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+export type RuntimeSkillScope = "host_shared" | "node_isolated";
+export type SharedRuntimeId = "claude" | "grok" | "opencode" | "agy" | "codex";
+
 export interface TeamSkillDest {
   dir: string;
   label: string;
   machineWide: boolean;
+  runtimeId?: SharedRuntimeId;
+}
+
+export function sharedRuntimeId(runtime: string | null | undefined): SharedRuntimeId | null {
+  switch (runtime) {
+    case "claude":
+      return "claude";
+    case "grok":
+      return "grok";
+    case "opencode":
+      return "opencode";
+    case "codex":
+    case "codex-app-server":
+      return "codex";
+    case "antigravity":
+    case "antigravity-acp":
+    case "antigravity-sdk":
+    case "antigravity-cli":
+    case "agy":
+      return "agy";
+    default:
+      return null;
+  }
+}
+
+export function classifyRuntimeSkillScope(
+  runtime: string | null | undefined,
+  dests: readonly TeamSkillDest[],
+): { runtime_skill_scope: RuntimeSkillScope; shared_runtime: string | null } {
+  const sharedDests = dests.filter((d) => d.machineWide);
+  if (sharedDests.length === 0) {
+    return { runtime_skill_scope: "node_isolated", shared_runtime: null };
+  }
+  const seen = new Set<string>();
+  const runtimes: string[] = [];
+  for (const d of sharedDests) {
+    const id = d.runtimeId ?? sharedRuntimeId(runtime);
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      runtimes.push(id);
+    }
+  }
+  const fallback = sharedRuntimeId(runtime);
+  return {
+    runtime_skill_scope: "host_shared",
+    shared_runtime: runtimes.length > 0 ? runtimes.join(",") : fallback,
+  };
 }
 
 /** 每个运行时要链入的用户级目录列表。antigravity/agy 同时链入 ~/.agents/skills 与 ~/.gemini/skills；
@@ -203,19 +253,19 @@ export function teamSkillDests(runtime: string | null | undefined, ctx: SkillCon
   const home = ctx.home || os.homedir();
   switch (runtime) {
     case "claude":
-      return [{ dir: path.join(home, ".claude", "skills"), label: "~/.claude/skills", machineWide: true }];
+      return [{ dir: path.join(home, ".claude", "skills"), label: "~/.claude/skills", machineWide: true, runtimeId: "claude" }];
     case "grok":
-      return [{ dir: path.join(home, ".grok", "skills"), label: "~/.grok/skills", machineWide: true }];
+      return [{ dir: path.join(home, ".grok", "skills"), label: "~/.grok/skills", machineWide: true, runtimeId: "grok" }];
     case "opencode":
-      return [{ dir: path.join(home, ".config", "opencode", "skills"), label: "~/.config/opencode/skills", machineWide: true }];
+      return [{ dir: path.join(home, ".config", "opencode", "skills"), label: "~/.config/opencode/skills", machineWide: true, runtimeId: "opencode" }];
     case "codex":
     case "codex-app-server": {
       const dedicated = ctx.codexHome?.trim();
       const shared = path.join(home, ".codex", "skills");
-      if (!dedicated) return [{ dir: shared, label: "~/.codex/skills", machineWide: true }];
+      if (!dedicated) return [{ dir: shared, label: "~/.codex/skills", machineWide: true, runtimeId: "codex" }];
       const dir = path.join(dedicated, "skills");
       const machineWide = path.resolve(dir) === path.resolve(shared);
-      return [{ dir, label: machineWide ? "~/.codex/skills" : "$CODEX_HOME/skills", machineWide }];
+      return [{ dir, label: machineWide ? "~/.codex/skills" : "$CODEX_HOME/skills", machineWide, runtimeId: "codex" }];
     }
     case "antigravity":
     case "antigravity-acp":
@@ -223,8 +273,8 @@ export function teamSkillDests(runtime: string | null | undefined, ctx: SkillCon
     case "antigravity-cli":
     case "agy":
       return [
-        { dir: path.join(home, ".agents", "skills"), label: "~/.agents/skills", machineWide: true },
-        { dir: path.join(home, ".gemini", "skills"), label: "~/.gemini/skills", machineWide: true },
+        { dir: path.join(home, ".agents", "skills"), label: "~/.agents/skills", machineWide: true, runtimeId: "agy" },
+        { dir: path.join(home, ".gemini", "skills"), label: "~/.gemini/skills", machineWide: true, runtimeId: "agy" },
       ];
     default:
       return [];
@@ -708,6 +758,10 @@ export interface ManagedSkillInstallResult {
   origin: ManagedSkillOrigin;
   action: "installed" | "updated" | "unchanged";
   linked_dirs: string[];
+  /** 运行时技能目录是否同机共享："host_shared" 表示本机同运行时所有节点与本地 CLI 共用；"node_isolated" 表示仅节点隔离目录。 */
+  runtime_skill_scope: RuntimeSkillScope;
+  /** 仅当 runtime_skill_scope === "host_shared" 时非空，标识对应运行时（如 "claude" / "grok" / "opencode" / "agy" / "codex"）。 */
+  shared_runtime: string | null;
   warnings: string[];
 }
 
@@ -953,6 +1007,8 @@ export async function installManagedSkill(
     }
   }
 
+  const { runtime_skill_scope, shared_runtime } = classifyRuntimeSkillScope(opts.runtime, dests);
+
   return {
     ok: true,
     slug,
@@ -962,6 +1018,8 @@ export async function installManagedSkill(
     origin: finalOrigin,
     action,
     linked_dirs,
+    runtime_skill_scope,
+    shared_runtime,
     warnings,
   };
 }

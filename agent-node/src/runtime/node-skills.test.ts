@@ -833,7 +833,15 @@ describe("managed hub skills (#5991 security & runtime hot-link)", () => {
       ["u2", "done"],
     ]);
     const installed = JSON.parse(acks[0].content);
-    expect(installed).toMatchObject({ ok: true, slug: "fresh-skill", action: "installed", linked_dirs: ["~/.agents/skills", "~/.gemini/skills"] });
+    expect(installed).toMatchObject({
+      ok: true,
+      slug: "fresh-skill",
+      action: "installed",
+      origin: "install",
+      runtime_skill_scope: "host_shared",
+      shared_runtime: "agy",
+      linked_dirs: ["~/.agents/skills", "~/.gemini/skills"],
+    });
     expect(acks[1].error).toContain("已有同名技能");
     expect(acks[1].file_name).toBe("skills");
     expect(acks[2].error).toContain("invalid skill slug");
@@ -841,5 +849,103 @@ describe("managed hub skills (#5991 security & runtime hot-link)", () => {
     expect(JSON.parse(acks[3].content)).toMatchObject({ ok: true, slug: "fresh-skill", removed: true });
     expect(JSON.parse(acks[4].content)).toMatchObject({ ok: true, slug: "fresh-skill", removed: false });
     expect(await fs.readFile(path.join(home, ".agents", "skills", "taken-skill", "SKILL.md"), "utf8")).toBe("LOCAL\n");
+  });
+
+  test("runtime_skill_scope reports host_shared vs node_isolated across runtimes and CODEX_HOME", async () => {
+    const body = md("scope test");
+    const hash = sha256Hex(body);
+
+    const sharedCases: Array<{ runtime: string; expectedRuntime: string; codexHome?: string }> = [
+      { runtime: "claude", expectedRuntime: "claude" },
+      { runtime: "grok", expectedRuntime: "grok" },
+      { runtime: "opencode", expectedRuntime: "opencode" },
+      { runtime: "antigravity-acp", expectedRuntime: "agy" },
+      { runtime: "agy", expectedRuntime: "agy" },
+      { runtime: "codex", expectedRuntime: "codex" },
+    ];
+    for (const c of sharedCases) {
+      const work = await tmp("skills-scope-w-");
+      const home = await tmp("skills-scope-h-");
+      const r = await installManagedSkill(
+        { skill_id: "sk_s", slug: "scope-skill", version: "1.0.0", content: body, content_hash: hash },
+        { workDir: work, home, codexHome: c.codexHome },
+        { runtime: c.runtime },
+      );
+      expect(r.runtime_skill_scope).toBe("host_shared");
+      expect(r.shared_runtime).toBe(c.expectedRuntime);
+    }
+
+    // codex explicitly pointing at ~/.codex is still host_shared
+    const workSharedCodex = await tmp("skills-scope-w-");
+    const homeSharedCodex = await tmp("skills-scope-h-");
+    const rSharedCodex = await installManagedSkill(
+      { skill_id: "sk_sc", slug: "scope-skill", version: "1.0.0", content: body, content_hash: hash },
+      { workDir: workSharedCodex, home: homeSharedCodex, codexHome: path.join(homeSharedCodex, ".codex") },
+      { runtime: "codex" },
+    );
+    expect(rSharedCodex.runtime_skill_scope).toBe("host_shared");
+    expect(rSharedCodex.shared_runtime).toBe("codex");
+
+    // codex / codex-app-server with dedicated CODEX_HOME is node_isolated
+    for (const rt of ["codex", "codex-app-server"]) {
+      const work = await tmp("skills-iso-w-");
+      const home = await tmp("skills-iso-h-");
+      const dedicatedCodex = path.join(home, "isolated-codex-home");
+      const r = await installManagedSkill(
+        { skill_id: "sk_iso", slug: "scope-skill", version: "1.0.0", content: body, content_hash: hash },
+        { workDir: work, home, codexHome: dedicatedCodex },
+        { runtime: rt },
+      );
+      expect(r.runtime_skill_scope).toBe("node_isolated");
+      expect(r.shared_runtime).toBeNull();
+    }
+  });
+
+  test("doorbell skill_install always forces origin='install' even if payload passes origin='team_sync'", async () => {
+    const work = await tmp("skills-orig-w-");
+    const home = await tmp("skills-orig-h-");
+    const dedicatedCodex = path.join(home, "node-codex-home");
+    const body = md("forced install origin");
+    const hash = sha256Hex(body);
+    const queue = [
+      {
+        request_id: "force-1",
+        op: "skill_install",
+        content: JSON.stringify({
+          skill_id: "sk_forged",
+          slug: "forged-origin",
+          version: "1.0.0",
+          content: body,
+          content_hash: hash,
+          origin: "team_sync",
+        }),
+      },
+    ];
+    const acks: any[] = [];
+    await processRulesFileRequests({
+      callCommHub: async (method, params) => {
+        if (method === "get_rules_file_request") return { ok: true, request: queue.shift() ?? null };
+        acks.push(params);
+        return { ok: true };
+      },
+      runtime: "codex-app-server",
+      workDir: work,
+      home,
+      codexHome: dedicatedCodex,
+      log: () => {},
+      warn: () => {},
+    });
+    expect(acks.length).toBe(1);
+    expect(acks[0].status).toBe("done");
+    const result = JSON.parse(acks[0].content);
+    expect(result).toMatchObject({
+      ok: true,
+      slug: "forged-origin",
+      origin: "install",
+      runtime_skill_scope: "node_isolated",
+      shared_runtime: null,
+    });
+    const marker = await readManagedSkillMarker(path.join(teamSkillsDir({ workDir: work, home }), "forged-origin"));
+    expect(marker?.origin).toBe("install");
   });
 });

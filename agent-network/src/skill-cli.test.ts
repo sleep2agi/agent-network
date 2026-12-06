@@ -125,7 +125,21 @@ describe("anet skill CLI helpers (#5991)", () => {
     const inst = await installHubSkillFromCli(client, { networkId: "net_1", slug: "demo-skill", ctx });
     expect(inst.version).toBe("2.0.0");
     expect(inst.linked_dirs).toEqual(["~/.agents/skills", "~/.gemini/skills"]);
+    expect(inst.runtime_skill_scope).toBe("host_shared");
+    expect(inst.shared_runtime).toBe("agy");
     expect(await fs.readFile(path.join(teamSkillsDir(ctx), "demo-skill", "SKILL.md"), "utf8")).toBe(bodyV2);
+
+    // Install for codex with dedicated CODEX_HOME reports node_isolated
+    const isolatedCodex = path.join(home, "isolated-codex");
+    const instIso = await installHubSkillFromCli(client, {
+      networkId: "net_1",
+      slug: "demo-skill",
+      version: "2.0.0",
+      runtime: "codex",
+      ctx: { workDir: work, home, codexHome: isolatedCodex },
+    });
+    expect(instIso.runtime_skill_scope).toBe("node_isolated");
+    expect(instIso.shared_runtime).toBeNull();
 
     // Install pinned --version 1.0.0
     const instV1 = await installHubSkillFromCli(client, {
