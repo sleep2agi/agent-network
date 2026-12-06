@@ -109,6 +109,7 @@ describe("cli.ts 接线", () => {
     expect(lane).not.toContain("human_first");
   });
 
+  const execInterrupt = src.slice(src.indexOf("async function executeTurnInterrupt"), src.indexOf("async function executeLocalControl"));
   const handler = src.slice(src.indexOf("async function processControlInstruction"), src.indexOf("const handledControlIds = createHandledIds()"));
   test("a row already handled is only re-acked, never run or answered twice", () => {
     const guard = handler.slice(handler.indexOf("if (handledControlIds.has(msg.id))"), handler.indexOf("inflightMessageIds.add(msg.id)"));
@@ -121,14 +122,15 @@ describe("cli.ts 接线", () => {
   });
 
   test("grok in ACP mode uses the ACP cancel; modes without a stop path say so", () => {
-    expect(handler).toContain('(RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"))');
-    expect(handler).toContain('reason: "not_supported"');
+    expect(handler).toContain('await executeTurnInterrupt("interrupt")');
+    expect(execInterrupt).toContain('(RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"))');
+    expect(execInterrupt).toContain('reason: "not_supported"');
     expect(src).toContain('const acpInterrupt = RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp");');
   });
 
   test("all non-OpenCode interrupt paths emit interrupted:true/false matching App replyProvesInterrupted", () => {
-    expect(handler).toContain("{ ok: true as const, interrupted: true as const }");
-    expect(handler).toContain('{ ok: false as const, interrupted: false as const, reason: "no_active_turn" }');
-    expect(handler).toContain('{ ok: false as const, interrupted: false as const, reason: "not_supported" }');
+    expect(execInterrupt).toContain("{ ok: true as const, interrupted: true as const }");
+    expect(execInterrupt).toContain('{ ok: false as const, interrupted: false as const, reason: "no_active_turn" }');
+    expect(execInterrupt).toContain('{ ok: false as const, interrupted: false as const, reason: "not_supported" }');
   });
 });

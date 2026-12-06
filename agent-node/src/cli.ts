@@ -5813,7 +5813,9 @@ async function processWithAntigravity(
     onConsumed: evidence?.consumed,
     onStderr: (line) => {
       observeInteractivePrompt(line);
-      localStreamBus.emit("stdout", { stream: "stderr", text: line });
+      if (localStreamBus.hasSubscribers()) {
+        localStreamBus.emit("stdout", { stream: "stderr", text: line });
+      }
       debug(`[agy-stderr] ${line}`);
     },
     nodeDir: nodeSecretsDir || NODE_DIR || undefined,
@@ -6100,7 +6102,9 @@ async function processWithGrok(
       // a failure shape nobody has classified yet is never made quiet.
       onStderr: (line) => {
         observeInteractivePrompt(line);
-        localStreamBus.emit("stdout", { stream: "stderr", text: line });
+        if (localStreamBus.hasSubscribers()) {
+          localStreamBus.emit("stdout", { stream: "stderr", text: line });
+        }
         const emission = stderrAggregator.observe(line);
         if (!emission) return;
         if (emission.level === "warn") warn(emission.line);
@@ -7718,9 +7722,10 @@ async function executeTurnInterrupt(mode: "interrupt" | "stop" = "interrupt"): P
     ? [...activeStopTurns].filter(candidate => !!codexTurnId && candidate.codexTurnId === codexTurnId)
     : turn ? [turn] : [];
   const receipt = Promise.resolve().then(interrupt);
-  return owners.length
+  const out = owners.length
     ? (await Promise.all(owners.map(owner => owner.interrupt(() => receipt))))[0]
     : await receipt;
+  return out;
 }
 
 async function executeLocalControl(mode: "interrupt" | "stop"): Promise<LocalIpcControlResult> {
@@ -7758,43 +7763,7 @@ async function processControlInstruction(msg: any): Promise<void> {
       await ackMessage(msg.id);
       return;
     }
-    const claudeAbort = currentClaudeAbort;
-    const codexBridge = RUNTIME === "codex-app-server" ? codexAppServerSessionManager.current()?.bridge : undefined;
-    const codexTurnId = codexBridge?.getActiveTurnId();
-    const turn = activeStopTurns.size === 1 ? activeStopTurns.values().next().value : undefined;
-    const interrupt = async () => RUNTIME === "claude"
-      ? (claudeAbort && !claudeAbort.signal.aborted ? (claudeAbort.abort(userClaudeAbort), { ok: true as const, interrupted: true as const }) : { ok: false as const, interrupted: false as const, reason: "no_active_turn" })
-      : (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"))
-      ? cancelActiveAcpTurn()
-      : RUNTIME === "grok" || RUNTIME === "codex"
-      // 这些运行方式没有停止通道：如实说不支持，不借用 OpenCode 的通道去试。
-      ? { ok: false as const, interrupted: false as const, reason: "not_supported" }
-      : RUNTIME === "codex-app-server"
-      ? await (async () => {
-          // #5332 —— codex app-server 协议有 turn/interrupt；没有在飞会话就明确回 no_active_turn
-          if (!codexBridge) return { ok: false as const, interrupted: false as const, reason: "no_active_turn" };
-          return await codexBridge.interruptActiveTurn(codexTurnId);
-        })()
-      : await interruptCurrentTurn({
-        readEndpoint: () => {
-          const ep = readOpenCodeV2CatalogEndpoint(NODE_DIR) ?? readOpenCodeV2CatalogEndpoint(process.cwd());
-          if (ep) return { url: ep.url, authorization: ep.authorization };
-          // No record (never written on Windows): the node's own shared-Server configuration.
-          return sharedServerInterruptEndpoint(fileConfig, (passwordFile) => {
-            assertPrivateFile(passwordFile, "Shared OpenCode Server password file must be a private regular file");
-            return readFileSync(passwordFile, "utf8");
-          });
-        },
-        sessionId: () => opencodeSessionId ?? null,
-      });
-    // For Codex, bind to the runtime-confirmed turn, never a queued task.
-    const owners = RUNTIME === "codex-app-server"
-      ? [...activeStopTurns].filter(candidate => !!codexTurnId && candidate.codexTurnId === codexTurnId)
-      : turn ? [turn] : [];
-    const receipt = Promise.resolve().then(interrupt);
-    const out = owners.length
-      ? (await Promise.all(owners.map(owner => owner.interrupt(() => receipt))))[0]
-      : await receipt;
+    const out = await executeTurnInterrupt("interrupt");
     log(`[control] interrupt → ${JSON.stringify(out)}`);
     handledControlIds.add(msg.id);
     try {

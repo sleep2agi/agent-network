@@ -132,12 +132,20 @@ export interface LocalStreamBus {
   addKnownSecret(secret: string): void;
   /** 凭据热更新后重新拉取已知凭据集合。 */
   refreshRedactor(): void;
+  /** 当前是否存在活跃的本机 IPC 订阅者（零订阅时热路径可跳过脱敏与缓冲）。 */
+  hasSubscribers(): boolean;
   /** 脱敏 + 截断单段文本（供外部诊断/错误消息复用）。 */
   redactText(text: string, maxBytes?: number): string;
-  /** 发射一条实时过程事件（先脱敏、再截断、入环形缓冲并广播给全部订阅者）。 */
-  emit(kind: LocalIpcEventKind, data: Record<string, unknown>, taskId?: string | null): LocalIpcEventFrame;
-  /** 发射当前阶段变化事件（消除 ACP 等启动黑盒）。 */
-  emitPhase(phase: LocalIpcPhase, taskId?: string | null, detail?: string): LocalIpcEventFrame;
+  /**
+   * 发射一条实时过程事件：
+   * - `phase` / `turn_state` 低频生命周期事件始终入环形缓冲并更新状态快照；
+   * - 高频流事件（`text_delta` / `thinking` / `tool_start` / `tool_end` / `stdout`）
+   *   在**无订阅者时跳过脱敏、截断与缓冲**（仅轻量更新内存状态快照并返回 `null`），避免挤占服务端热路径；
+   *   有订阅者时执行「先全量脱敏 → 再 UTF-8 截断 → 入环形缓冲并广播」。
+   */
+  emit(kind: LocalIpcEventKind, data: Record<string, unknown>, taskId?: string | null): LocalIpcEventFrame | null;
+  /** 发射当前阶段变化事件（消除 ACP 等启动黑盒；无 detail 的重复阶段自动去重）。 */
+  emitPhase(phase: LocalIpcPhase, taskId?: string | null, detail?: string): LocalIpcEventFrame | null;
   /** 获取当前节点实时状态快照（供 `status` 命令返回）。 */
   snapshot(): LocalIpcStatusSnapshot;
   /** 返回环形缓冲中 `seq > afterSeq` 的历史事件（供 `subscribe` 断线续推）。 */
@@ -243,8 +251,15 @@ export function createLocalStreamBus(opts: LocalStreamBusOptions = {}): LocalStr
     kind: LocalIpcEventKind,
     data: Record<string, unknown>,
     taskId?: string | null,
-  ): LocalIpcEventFrame => {
+  ): LocalIpcEventFrame | null => {
     const resolvedTaskId = taskId !== undefined ? taskId : activeTaskId;
+    const isLifecycleEvent = kind === "phase" || kind === "turn_state";
+    // 热路径零开销保护：无本机订阅者时，高频流事件（text_delta / thinking / tool_* / stdout）
+    // 绝不跑脱敏正则、UTF-8 截断、JSON 序列化或环形缓冲分配，仅维护内存中的 phase/state 快照。
+    if (!isLifecycleEvent && listeners.size === 0) {
+      updateStateFromEvent(kind, data, resolvedTaskId ?? null);
+      return null;
+    }
     const sanitizedData = sanitizeEventData(data, redactor, LOCAL_IPC_EVENT_TEXT_MAX_BYTES);
     seq += 1;
     const frame: LocalIpcEventFrame = {
@@ -277,12 +292,19 @@ export function createLocalStreamBus(opts: LocalStreamBusOptions = {}): LocalStr
     refreshRedactor(): void {
       redactor = buildRedactor();
     },
+    hasSubscribers(): boolean {
+      return listeners.size > 0;
+    },
     redactText(text: string, maxBytesOverride = LOCAL_IPC_EVENT_TEXT_MAX_BYTES): string {
       return redactAndTruncateText(text, redactor, maxBytesOverride);
     },
     emit,
-    emitPhase(nextPhase: LocalIpcPhase, taskId?: string | null, detail?: string): LocalIpcEventFrame {
-      return emit("phase", { phase: nextPhase, ...(detail ? { detail } : {}) }, taskId);
+    emitPhase(nextPhase: LocalIpcPhase, taskId?: string | null, detail?: string): LocalIpcEventFrame | null {
+      const resolvedTaskId = taskId !== undefined ? taskId : activeTaskId;
+      if (!detail && phase === nextPhase && resolvedTaskId === activeTaskId && (nextPhase === "idle" || state === "working")) {
+        return null;
+      }
+      return emit("phase", detail ? { phase: nextPhase, detail } : { phase: nextPhase }, taskId);
     },
     snapshot(): LocalIpcStatusSnapshot {
       return {
@@ -307,6 +329,8 @@ export function createLocalStreamBus(opts: LocalStreamBusOptions = {}): LocalStr
   };
 }
 
+const MAPPER_EMPTY_DATA: Record<string, unknown> = Object.freeze({});
+
 /** 将 ACP `session/update`（非 replay）实时通知映射为标准 LocalStreamBus 事件。 */
 export function emitAcpUpdateToBus(
   bus: LocalStreamBus,
@@ -315,7 +339,12 @@ export function emitAcpUpdateToBus(
 ): void {
   if (!update || typeof update !== "object") return;
   const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+  const subscribed = bus.hasSubscribers();
   if (kind === "agent_thought_chunk") {
+    if (!subscribed) {
+      bus.emit("thinking", MAPPER_EMPTY_DATA, taskId);
+      return;
+    }
     const content = update.content as Record<string, unknown> | undefined;
     if (content?.type === "text" && typeof content.text === "string" && content.text) {
       bus.emit("thinking", { text: content.text }, taskId);
@@ -323,6 +352,10 @@ export function emitAcpUpdateToBus(
     return;
   }
   if (kind === "agent_message_chunk") {
+    if (!subscribed) {
+      bus.emit("text_delta", MAPPER_EMPTY_DATA, taskId);
+      return;
+    }
     const content = update.content as Record<string, unknown> | undefined;
     if (content?.type === "text" && typeof content.text === "string" && content.text) {
       bus.emit("text_delta", { text: content.text }, taskId);
@@ -330,6 +363,10 @@ export function emitAcpUpdateToBus(
     return;
   }
   if (kind === "tool_call") {
+    if (!subscribed) {
+      bus.emit("tool_start", MAPPER_EMPTY_DATA, taskId);
+      return;
+    }
     const callId = typeof update.toolCallId === "string" ? update.toolCallId : (typeof update.id === "string" ? update.id : "");
     const name = typeof update.title === "string" ? update.title : (typeof update.name === "string" ? update.name : "tool");
     const summary = typeof update.kind === "string" ? update.kind : "";
@@ -337,6 +374,7 @@ export function emitAcpUpdateToBus(
     return;
   }
   if (kind === "tool_call_update") {
+    if (!subscribed) return;
     const callId = typeof update.toolCallId === "string" ? update.toolCallId : (typeof update.id === "string" ? update.id : "");
     const name = typeof update.title === "string" ? update.title : (typeof update.name === "string" ? update.name : "tool");
     const status = typeof update.status === "string" ? update.status : "updated";
@@ -364,18 +402,31 @@ export function emitClaudeMessageToBus(
     bus.emitPhase("prompting", taskId);
     return;
   }
+  const subscribed = bus.hasSubscribers();
   if (m.type === "stream_event" && m.event?.type === "content_block_delta") {
     const delta = m.event.delta;
-    if (delta?.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
-      bus.emit("thinking", { text: delta.thinking }, taskId);
-    } else if (delta?.type === "text_delta" && typeof delta.text === "string" && delta.text) {
-      bus.emit("text_delta", { text: delta.text }, taskId);
+    if (delta?.type === "thinking_delta") {
+      if (!subscribed) {
+        bus.emit("thinking", MAPPER_EMPTY_DATA, taskId);
+      } else if (typeof delta.thinking === "string" && delta.thinking) {
+        bus.emit("thinking", { text: delta.thinking }, taskId);
+      }
+    } else if (delta?.type === "text_delta") {
+      if (!subscribed) {
+        bus.emit("text_delta", MAPPER_EMPTY_DATA, taskId);
+      } else if (typeof delta.text === "string" && delta.text) {
+        bus.emit("text_delta", { text: delta.text }, taskId);
+      }
     }
     return;
   }
   if (m.type === "assistant" && Array.isArray(m.message?.content)) {
     for (const block of m.message.content) {
       if (block?.type === "tool_use") {
+        if (!subscribed) {
+          bus.emit("tool_start", MAPPER_EMPTY_DATA, taskId);
+          return;
+        }
         const name = typeof block.name === "string" ? block.name : "tool";
         const callId = typeof block.id === "string" ? block.id : "";
         let summary = "";
@@ -388,6 +439,7 @@ export function emitClaudeMessageToBus(
     return;
   }
   if (m.type === "user" && Array.isArray(m.message?.content)) {
+    if (!subscribed) return;
     for (const block of m.message.content) {
       if (block?.type === "tool_result") {
         const callId = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
@@ -411,8 +463,13 @@ export function emitCodexEventToBus(
 ): void {
   if (!ev || typeof ev !== "object") return;
   const it = ev.item as any;
+  const subscribed = bus.hasSubscribers();
   if (ev.type === "item.started" && it) {
     if (it.type === "command_execution" || it.type === "mcp_tool_call") {
+      if (!subscribed) {
+        bus.emit("tool_start", MAPPER_EMPTY_DATA, taskId);
+        return;
+      }
       const name = it.type === "mcp_tool_call" ? `${it.server || "mcp"}/${it.tool || "tool"}` : "command";
       const summary = typeof it.command === "string" ? it.command : "";
       bus.emit("tool_start", { call_id: String(it.id ?? ""), name, ...(summary ? { summary } : {}) }, taskId);
@@ -421,9 +478,11 @@ export function emitCodexEventToBus(
   }
   if (ev.type === "item.completed" && it) {
     if (it.type === "reasoning" && typeof it.text === "string" && it.text) {
-      bus.emit("thinking", { text: it.text }, taskId);
+      bus.emit("thinking", subscribed ? { text: it.text } : MAPPER_EMPTY_DATA, taskId);
     } else if (it.type === "agent_message" && typeof it.text === "string" && it.text) {
-      bus.emit("text_delta", { text: it.text }, taskId);
+      bus.emit("text_delta", subscribed ? { text: it.text } : MAPPER_EMPTY_DATA, taskId);
+    } else if (!subscribed) {
+      return;
     } else if (it.type === "command_execution") {
       bus.emit("tool_end", {
         call_id: String(it.id ?? ""),
