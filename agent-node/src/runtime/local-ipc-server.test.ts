@@ -195,12 +195,13 @@ describe("local-ipc-server (#5995 v1 protocol & security)", () => {
         expect(disc.socket_dev).toBe(sockSt.dev);
         expect(disc.socket_ino).toBe(sockSt.ino);
 
-        // Emit events before subscribing (simulating Hub completely disconnected)
+        // Emit lifecycle + high-frequency events before subscribing (simulating Hub completely disconnected)
         bus.emit("turn_state", { state: "started" }, "task-offline");
         bus.emitPhase("spawning", "task-offline");
         bus.emitPhase("connecting", "task-offline");
         bus.emitPhase("loading_session", "task-offline");
-        bus.emit("stdout", { stream: "stderr", text: `leak attempt ${disc.token} and ntok_secret999` }, "task-offline");
+        // With 0 subscribed clients, high-frequency stdout skips redaction & buffering
+        expect(bus.emit("stdout", { stream: "stderr", text: "skipped before subscribe" }, "task-offline")).toBeNull();
 
         // Immediately connectable upon discovery file appearance
         const client = new NdjsonTestClient(disc.endpoint);
@@ -226,16 +227,17 @@ describe("local-ipc-server (#5995 v1 protocol & security)", () => {
         });
 
         client.send({ id: "sub1", cmd: "subscribe", after_seq: 0 });
-        await client.waitForFrameCount(8); // 1 sub ack + 5 replayed events
-        expect(client.frames[2]).toMatchObject({ id: "sub1", ok: true, subscribed: true, replay_from_seq: 1, latest_seq: 5 });
+        await client.waitForFrameCount(7); // 1 sub ack + 4 replayed lifecycle events
+        expect(client.frames[2]).toMatchObject({ id: "sub1", ok: true, subscribed: true, replay_from_seq: 1, latest_seq: 4 });
+
+        // Live stderr + thinking pushed in real time with full redaction (incl. IPC token)
+        bus.emit("stdout", { stream: "stderr", text: `leak attempt ${disc.token} and ntok_secret999` }, "task-offline");
+        bus.emit("thinking", { text: "live thought" }, "task-offline");
+        await client.waitForFrameCount(9);
         const stderrEvent = client.frames.find((f) => f.type === "event" && f.kind === "stdout");
         expect(stderrEvent.data.text).not.toContain(disc.token);
         expect(stderrEvent.data.text).not.toContain("ntok_secret999");
         expect(stderrEvent.data.text).toContain("[REDACTED]");
-
-        // Live event pushed in real time
-        bus.emit("thinking", { text: "live thought" }, "task-offline");
-        await client.waitForFrameCount(9);
         expect(client.frames[8]).toMatchObject({ type: "event", kind: "thinking", data: { text: "live thought" } });
 
         // interrupt & stop + unsupported command rejection
@@ -489,6 +491,63 @@ describe("local-ipc-server (#5995 v1 protocol & security)", () => {
       } finally {
         await reclaimed.stop();
         await new Promise<void>((resolve) => dummy.close(() => resolve()));
+      }
+    });
+
+    test("lazily attaches to LocalStreamBus only while >=1 IPC client is subscribed (preserves 0-subscriber fast path)", async () => {
+      const env = makeTempEnv("lipc-lazy-");
+      const bus = createLocalStreamBus();
+      const srv = await startLocalIpcServer({
+        nodeId: "n_lazy",
+        networkId: "net_1",
+        hubUrl: "https://hub.example.com",
+        runtime: "antigravity",
+        nodeDir: env.nodeDir,
+        home: env.home,
+        bus,
+        capabilities: () => ({ interrupt: true, stop: true, steer: false }),
+        onControl: async () => ({ ok: true, interrupted: true }),
+      });
+      try {
+        // Server listening with 0 clients: bus MUST have 0 subscribers so fast path stays active!
+        expect(bus.hasSubscribers()).toBe(false);
+        expect(bus.emit("text_delta", { text: "skipped-when-idle" }, "t-lazy")).toBeNull();
+
+        const disc = JSON.parse(readFileSync(srv.discoveryPath!, "utf8")) as LocalIpcDiscoveryRecord;
+        const c1 = new NdjsonTestClient(disc.endpoint);
+        await c1.waitConnected();
+        c1.send({ id: "a1", cmd: "auth", version: 1, node_id: "n_lazy", token: disc.token });
+        await c1.waitForFrameCount(1);
+        expect(c1.frames[0].ok).toBe(true);
+
+        // Authenticated but NOT subscribed yet: still 0 bus subscribers
+        expect(bus.hasSubscribers()).toBe(false);
+        expect(bus.emit("text_delta", { text: "still-skipped" }, "t-lazy")).toBeNull();
+
+        // After subscribe(after_seq): bus attaches immediately and live redacted deltas flow
+        c1.send({ id: "s1", cmd: "subscribe", after_seq: 0 });
+        await c1.waitForFrameCount(2);
+        expect(c1.frames[1]).toMatchObject({ id: "s1", ok: true, subscribed: true });
+        expect(bus.hasSubscribers()).toBe(true);
+
+        const emitted = bus.emit("text_delta", { text: "live ghp_1234567890abcdef1234567890abcdef1234" }, "t-lazy");
+        expect(emitted).not.toBeNull();
+        await c1.waitForFrameCount(3);
+        const ev = c1.frames[2];
+        expect(ev.kind).toBe("text_delta");
+        expect(String(ev.data.text)).toContain("[REDACTED]");
+        expect(String(ev.data.text)).not.toContain("ghp_1234567890");
+
+        // Disconnecting the last subscribed client detaches immediately and restores fast path
+        c1.close();
+        const deadline = Date.now() + 2000;
+        while (bus.hasSubscribers() && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(bus.hasSubscribers()).toBe(false);
+        expect(bus.emit("text_delta", { text: "skipped-after-disconnect" }, "t-lazy")).toBeNull();
+      } finally {
+        await srv.stop();
       }
     });
   }
