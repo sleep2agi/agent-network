@@ -17,6 +17,7 @@ import { wantsAllTools } from "./tool-audience.js";
 import { assertNodeHealthy, degradedLayers } from "./node-health-guard.js";
 import { deleteNodeGrants, GRANT_CAPABILITIES, grantsWithinManaged, listNodeGrants, parseNodeGrants, replaceNodeGrants } from "./node-grants.js";
 import { adoptOrphanChildrenOfDeletedNode, auditDelegatedLifecycle, listNodeLifecycleAudit, resolveLifecycleCaller } from "./node-lifecycle-grants.js";
+import { canManageNodeSkills, createSkillHttp, enqueueNodeSkillInstall, enqueueNodeSkillUninstall, findSkillNetwork, getNodeSkillRequestStatus, getSkillDetailHttp, listSkillsHttp, listTeamSkillsForNetwork, patchSkillHttp, resolveNodeSkillTarget, reviewSkillCore } from "./skillhub.js";
 import { readReportedWorkdir, workdirProjection } from "./node-workdir.js";
 import { createSessionRequest, findFreshResult, findOpenRequest, getSessionRequest, ensureSessionRequestsTable } from "./opencode-session-requests.js";
 import { userManageScope, canUserManageNode, USER_GRANT_CAPABILITIES, USER_GRANT_LEVELS, USER_GRANT_SCOPES, canGrantUserScope, listUserGrants, setUserGrant } from "./user-grants.js";
@@ -277,7 +278,8 @@ const SERVER_VERSION_SOURCE = RESOLVED_VERSION.source;
 // node_inbox_allowlist_dept:收件白名单认 dept:<department_id>(该部门及子部门里的节点和人)。
 // node_grants:节点管理授权 GET/PUT /api/nodes/:id/grants(能力 schedules × 范围 network/department/node × read/edit)。
 // node_lifecycle_grants(#5975):节点独立授权创建、启停与删除节点（node_lifecycle / node_delete 独立开关 + 血缘展示 + 审计接口 GET /api/nodes/:id/lifecycle-audit）。
-export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay"] as const;
+// skillhub_control(#5990):SkillHub HTTP 全读写/审核 + 按节点安装/卸载门铃 + GET /api/network/team-skills 全网同步。
+export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control"] as const;
 
 // In-memory log ring buffer — last N lines streamed via /api/server-logs.
 // Wraps console.log/info/warn/error so EVERY existing log call lands here
@@ -1343,7 +1345,7 @@ function corsHeaders(req: Request): Record<string, string> {
   const allowed = normalized && CORS_ORIGINS.includes(normalized) ? normalized : "";
   return {
     "Access-Control-Allow-Origin": allowed,
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, X-ANet-Caller-Cloud, X-ANet-Storage-Route",
     "Access-Control-Max-Age": "86400",
   };
@@ -5160,15 +5162,19 @@ return Bun.serve({
       if (hubCatalog === "skills") {
         // Pending submissions stay invisible to plain members even when they
         // ask: `include_pending` is a reviewer switch, not a client wish.
-        const includePending = url.searchParams.get("include_pending") === "1" && reviewer;
+        const incRaw = url.searchParams.get("include_pending");
+        const includePending = (incRaw === "1" || incRaw === "true") && reviewer;
+        const statusFilter = url.searchParams.get("status");
+        const query = url.searchParams.get("query");
         const rawLimit = Number(url.searchParams.get("limit") ?? 100);
-        const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 200) : 100;
-        let sql = `SELECT skill_id, slug, name, description, version, status, source_type, source_alias,
-                          created_at, updated_at, reviewed_at, review_note
-                     FROM skillhub_skills WHERE network_id = ?1`;
-        if (!includePending) sql += ` AND status = 'published'`;
-        sql += ` ORDER BY updated_at DESC LIMIT ${limit}`;
-        return withCors(req, Response.json({ ok: true, network_id: networkId, reviewer, skills: db.all(sql, networkId) }));
+        return withCors(req, Response.json(listSkillsHttp({
+          networkId,
+          reviewer,
+          includePending,
+          statusFilter,
+          query,
+          limit: rawLimit,
+        })));
       }
       if (hubCatalog === "secrets") {
         // Default response (and ALL responses for plain members / viewers) stays strictly
@@ -5214,6 +5220,225 @@ return Bun.serve({
         return withCors(req, Response.json(providers, { status: 403 }));
       }
       return withCors(req, Response.json({ ...providers, network_id: networkId }));
+    }
+
+    // ── #5990: SkillHub HTTP full CRUD/review, per-node install/uninstall, and Team Skills sync ──
+    if (url.pathname === "/api/skills" && req.method === "POST") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let body: any = null;
+      try { body = await req.json(); } catch { body = null; }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+      }
+      const queryNet = url.searchParams.get("network_id")?.trim() || null;
+      const bodyNet = typeof body.network_id === "string" && body.network_id.trim() ? body.network_id.trim() : null;
+      if (queryNet && bodyNet && queryNet !== bodyNet) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_mismatch" }, { status: 400 }));
+      }
+      const networkId = queryNet || bodyNet || singleNetworkId(restScope);
+      if (!networkId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      }
+      const role = restCallerNetworkRole(restAuth, networkId);
+      if (!isAdmin && !role) {
+        return withCors(req, Response.json({ ok: false, error: "access_denied", message: "not a member of requested network" }, { status: 403 }));
+      }
+      if (!isAdmin && role === "viewer") {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "viewer role cannot submit skills" }, { status: 403 }));
+      }
+      const reviewer = isAdmin || role === "owner" || role === "admin";
+      const result = createSkillHttp({
+        networkId,
+        userId: restAuth.userId!,
+        username: restAuth.username ?? null,
+        reviewer,
+        body,
+      });
+      const { httpStatus, ...payload } = result;
+      return withCors(req, Response.json(payload, { status: httpStatus }));
+    }
+
+    const skillItemMatch = url.pathname.match(/^\/api\/skills\/([^/]+)(\/review)?$/);
+    if (skillItemMatch) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let skillId: string;
+      try { skillId = decodeURIComponent(skillItemMatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "skill_not_found" }, { status: 404 })); }
+      const isReviewPath = !!skillItemMatch[2];
+
+      let body: any = null;
+      if (req.method === "POST" || req.method === "PATCH") {
+        try { body = await req.json(); } catch { body = null; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+      }
+
+      const queryNet = url.searchParams.get("network_id")?.trim() || null;
+      const bodyNet = body && typeof body.network_id === "string" && body.network_id.trim() ? body.network_id.trim() : null;
+      if (queryNet && bodyNet && queryNet !== bodyNet) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_mismatch" }, { status: 400 }));
+      }
+      let networkId = queryNet || bodyNet || singleNetworkId(restScope);
+      if (networkId) {
+        const explicitRole = restCallerNetworkRole(restAuth, networkId);
+        if (!isAdmin && !explicitRole) {
+          return withCors(req, Response.json({ ok: false, error: "access_denied", message: "not a member of requested network" }, { status: 403 }));
+        }
+      } else {
+        const foundNet = findSkillNetwork(skillId);
+        if (!foundNet) {
+          return withCors(req, Response.json({ ok: false, error: "skill_not_found" }, { status: 404 }));
+        }
+        const foundRole = restCallerNetworkRole(restAuth, foundNet);
+        if (!isAdmin && !foundRole) {
+          return withCors(req, Response.json({ ok: false, error: "skill_not_found" }, { status: 404 }));
+        }
+        networkId = foundNet;
+      }
+
+      const role = restCallerNetworkRole(restAuth, networkId);
+      const reviewer = isAdmin || role === "owner" || role === "admin";
+
+      if (!isReviewPath && req.method === "GET") {
+        const res = getSkillDetailHttp({ skillId, networkId, reviewer });
+        if (!res.ok) return withCors(req, Response.json({ ok: false, error: res.error }, { status: res.status }));
+        return withCors(req, Response.json(res));
+      }
+      if (isReviewPath && req.method === "POST") {
+        const res = reviewSkillCore({
+          networkId,
+          skillId,
+          decision: body.decision,
+          note: body.review_note !== undefined ? body.review_note : body.note,
+          userId: restAuth.userId ?? null,
+          username: restAuth.username ?? null,
+          reviewer,
+        });
+        if (!res.ok) {
+          return withCors(req, Response.json(
+            { ok: false, error: res.error, ...(res.status ? { status: res.status } : {}) },
+            { status: res.httpStatus },
+          ));
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: networkId,
+          skill_id: res.skill_id,
+          status: res.status,
+          review_note: res.skill.review_note,
+          reviewed_at: res.skill.reviewed_at,
+          skill: res.skill,
+        }));
+      }
+      if (!isReviewPath && req.method === "PATCH") {
+        const res = patchSkillHttp({
+          networkId,
+          skillId,
+          userId: restAuth.userId!,
+          username: restAuth.username ?? null,
+          reviewer,
+          body,
+        });
+        if (!res.ok) {
+          const { httpStatus, ...errPayload } = res;
+          return withCors(req, Response.json(errPayload, { status: httpStatus }));
+        }
+        return withCors(req, Response.json(res));
+      }
+      return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+    }
+
+    const nodeSkillActionMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/skills\/(install|uninstall)$/);
+    const nodeSkillReqMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/skills\/requests\/([^/]+)$/);
+    if (nodeSkillActionMatch || nodeSkillReqMatch) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let nodeRef: string;
+      try { nodeRef = decodeURIComponent((nodeSkillActionMatch || nodeSkillReqMatch)![1]); } catch {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      const requestedNet = url.searchParams.get("network_id")?.trim() || singleNetworkId(restScope);
+      const target = resolveNodeSkillTarget(nodeRef, requestedNet);
+      if (!target) {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      const role = restCallerNetworkRole(restAuth, target.network_id);
+      if (!isAdmin && !role) {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      if (!canManageNodeSkills({ userId: restAuth.userId!, isAdmin, networkRole: role, target })) {
+        return withCors(req, Response.json(
+          { ok: false, error: "permission_denied", message: "only network owners/admins or the node owner can manage node skills" },
+          { status: 403 },
+        ));
+      }
+
+      if (nodeSkillActionMatch) {
+        if (req.method !== "POST") {
+          return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+        }
+        let body: any = null;
+        try { body = await req.json(); } catch { body = null; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+        const action = nodeSkillActionMatch[2];
+        const res = action === "install"
+          ? enqueueNodeSkillInstall({
+              target,
+              userId: restAuth.userId!,
+              username: restAuth.username ?? null,
+              tokenId: restAuth.tokenId ?? null,
+              body,
+            })
+          : enqueueNodeSkillUninstall({
+              target,
+              userId: restAuth.userId!,
+              username: restAuth.username ?? null,
+              tokenId: restAuth.tokenId ?? null,
+              body,
+            });
+        if (!res.ok) {
+          const { httpStatus, ...errPayload } = res;
+          return withCors(req, Response.json(errPayload, { status: httpStatus }));
+        }
+        return withCors(req, Response.json(res));
+      }
+
+      if (nodeSkillReqMatch) {
+        if (req.method !== "GET") {
+          return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+        }
+        let requestId: string;
+        try { requestId = decodeURIComponent(nodeSkillReqMatch[2]); } catch {
+          return withCors(req, Response.json({ ok: false, error: "request_not_found" }, { status: 404 }));
+        }
+        const res = getNodeSkillRequestStatus({ target, requestId });
+        if (!res.ok) {
+          return withCors(req, Response.json({ ok: false, error: res.error }, { status: res.httpStatus }));
+        }
+        return withCors(req, Response.json(res));
+      }
+    }
+
+    if (url.pathname === "/api/network/team-skills") {
+      if (req.method !== "GET") {
+        return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+      }
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (!restAuth.networkId) {
+        return withCors(req, Response.json(
+          { ok: false, error: "node_token_required", message: "GET /api/network/team-skills requires a network-bound node token" },
+          { status: 403 },
+        ));
+      }
+      const reqNet = url.searchParams.get("network_id")?.trim();
+      if (reqNet && reqNet !== restAuth.networkId) {
+        return withCors(req, Response.json({ ok: false, error: "access_denied", message: "node token is bound to another network" }, { status: 403 }));
+      }
+      return withCors(req, Response.json(listTeamSkillsForNetwork(restAuth.networkId)));
     }
     // 2026-10-31 —— **写侧也必须有 HTTP 面**，否则「第一行」只能由会用 MCP 的人录入。
     //

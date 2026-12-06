@@ -65,6 +65,7 @@ import {
   ValidationError,
 } from "./create-node-validate.js";
 import { deleteNodeGrants, grantLevelForTarget, hasAnyGrant } from "./node-grants.js";
+import { reviewSkillCore } from "./skillhub.js";
 import {
   adoptOrphanChildrenOfDeletedNode,
   auditDelegatedLifecycle,
@@ -769,22 +770,23 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const effectiveNetId = getNetworkId(clientNetId);
       if (!effectiveNetId) return writeDeniedReply(effectiveNetId, "write");
       const role = callerNetworkRole(effectiveNetId);
-      if (callerTokenIsNetwork || (role !== "owner" && role !== "admin")) return skillHubReply({ ok: false, error: "skill_review_admin_required" });
-      const row = db.get<any>(`SELECT status FROM skillhub_skills WHERE skill_id = ?1 AND network_id = ?2`, skill_id, effectiveNetId);
-      if (!row) return skillHubReply({ ok: false, error: "skill_not_found" });
-      if (row.status !== "pending") return skillHubReply({ ok: false, error: "skill_not_pending", status: row.status });
-      const updated = db.run(
-        `UPDATE skillhub_skills SET status = ?1, review_note = ?2, reviewed_by_user = ?3,
-         reviewed_at = datetime('now'), updated_at = datetime('now') WHERE skill_id = ?4 AND network_id = ?5 AND status = 'pending'`,
-        [decision, note?.trim() || null, enforceUserId || null, skill_id, effectiveNetId],
-      );
-      if (updated.changes !== 1) return skillHubReply({ ok: false, error: "skill_not_pending" });
-      db.run(
-        `INSERT INTO audit_log (user_id, username, action, target_type, target_id, detail, network_id)
-         VALUES (?1, ?2, 'skill_review', 'skill', ?3, ?4, ?5)`,
-        [enforceUserId || null, callerAlias || null, skill_id, JSON.stringify({ decision }), effectiveNetId],
-      );
-      return skillHubReply({ ok: true, skill_id, status: decision });
+      const res = reviewSkillCore({
+        networkId: effectiveNetId,
+        skillId: skill_id,
+        decision,
+        note,
+        userId: enforceUserId || null,
+        username: callerAlias || null,
+        reviewer: !callerTokenIsNetwork && (role === "owner" || role === "admin"),
+      });
+      if (!res.ok) {
+        return skillHubReply({
+          ok: false,
+          error: res.error,
+          ...(res.status ? { status: res.status } : {}),
+        });
+      }
+      return skillHubReply({ ok: true, skill_id: res.skill_id, status: res.status });
     },
   );
 
@@ -4568,6 +4570,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   // runtime's skills roots — node-skills.ts).
   const SKILL_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
   const isSkillsOp = (op: string) => op === "skills_list" || op === "skill_read";
+  // #5990 — Hub-driven managed skill install/uninstall ride the same rules_file doorbell.
+  const isSkillManageOp = (op: string) => op === "skill_install" || op === "skill_uninstall";
 
   // Project folder view — files_list / file_read ride the same queue + doorbell.
   // `content` carries a path RELATIVE to the node's work dir. The hub refuses
@@ -4941,7 +4945,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             request: {
               request_id: req.request_id,
               op: req.op,
-              ...(req.op === "write" || req.op === "skill_read" || isFilesOp(req.op) || isLogsOp(req.op) ? { content: req.content ?? "" } : {}),
+              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) ? { content: req.content ?? "" } : {}),
             },
           }),
         }],
@@ -5022,7 +5026,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // SEC-1：结果行的网络必须等于调用方作用域，否则当不存在。
       // Project folder results: only the (user) token that asked may read them.
       // Run-log results: same rule — only the token that asked.
-      const foreignFilesRow = !!row && (isFilesOp(row.op) || isLogsOp(row.op) || isLoginOp(row.op)) && (callerTokenIsNetwork || row.created_by_token !== (callerTokenId || "unknown"));
+      const foreignFilesRow = !!row && (isFilesOp(row.op) || isLogsOp(row.op) || isLoginOp(row.op) || isSkillManageOp(row.op)) && (callerTokenIsNetwork || row.created_by_token !== (callerTokenId || "unknown"));
       if (!row || row.network_id !== (effectiveNetId || "default") || foreignFilesRow) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "request_not_found", request_id: requestId }) }] };
       }

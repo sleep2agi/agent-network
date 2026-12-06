@@ -56,11 +56,11 @@ export const LOGS_CONTENT_TTL_MS = 5 * 60 * 1000;
 
 export type NodeRequestSweepResult = { timedOut: number; purged: number; deleted: number };
 
-// `content` is only a file body for op=write. For skill_read / file_read it is
-// the skill name / relative path the requester asked for — audit metadata, kept.
+// `content` is only a file body for op=write and op=skill_install. For skill_read /
+// skill_uninstall / file_read it is the skill name / slug / relative path — audit metadata, kept.
 // For logs_tail it is the filter JSON, which may carry a user-typed grep — purged.
 const PURGE_SET =
-  "result_content = NULL, content = CASE WHEN op IN ('write', 'logs_tail') THEN NULL ELSE content END, content_purged_at = ?1";
+  "result_content = NULL, content = CASE WHEN op IN ('write', 'logs_tail', 'skill_install') THEN NULL ELSE content END, content_purged_at = ?1";
 
 function purgeWhere(where: string, params: (string | number)[], now: number): number {
   const r = db.run(
