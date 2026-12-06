@@ -843,7 +843,7 @@ describe("managed hub skills (#5991 security & runtime hot-link)", () => {
       linked_dirs: ["~/.agents/skills", "~/.gemini/skills"],
     });
     expect(acks[1].error).toContain("已有同名技能");
-    expect(acks[1].file_name).toBe("skills");
+    expect(acks[1].file_name).toBe("taken-skill");
     expect(acks[2].error).toContain("invalid skill slug");
     expect(acks[2].file_name).toBe("skills");
     expect(JSON.parse(acks[3].content)).toMatchObject({ ok: true, slug: "fresh-skill", removed: true });
@@ -947,5 +947,60 @@ describe("managed hub skills (#5991 security & runtime hot-link)", () => {
     });
     const marker = await readManagedSkillMarker(path.join(teamSkillsDir({ workDir: work, home }), "forged-origin"));
     expect(marker?.origin).toBe("install");
+  });
+
+  test("doorbell skill_install / skill_uninstall failed acks preserve valid slug and fallback to 'skills' only when slug is invalid", async () => {
+    const work = await tmp("skills-fslug-w-");
+    const home = await tmp("skills-fslug-h-");
+    const ctx = { workDir: work, home };
+    await skill(teamSkillsDir(ctx), "user-owned", "HANDWRITTEN\n");
+
+    const queue = [
+      {
+        request_id: "f-inst-valid",
+        op: "skill_install",
+        content: JSON.stringify({
+          skill_id: "sk_bad_hash",
+          slug: "valid-install-slug",
+          version: "1.0.0",
+          content: md("mismatch"),
+          content_hash: "0".repeat(64),
+        }),
+      },
+      {
+        request_id: "f-inst-badjson",
+        op: "skill_install",
+        content: "{not-json",
+      },
+      {
+        request_id: "f-uninst-valid",
+        op: "skill_uninstall",
+        content: JSON.stringify({ slug: "user-owned" }),
+      },
+      {
+        request_id: "f-uninst-invalid",
+        op: "skill_uninstall",
+        content: JSON.stringify({ slug: "bad_slug" }),
+      },
+    ];
+    const acks: any[] = [];
+    await processRulesFileRequests({
+      callCommHub: async (method, params) => {
+        if (method === "get_rules_file_request") return { ok: true, request: queue.shift() ?? null };
+        acks.push(params);
+        return { ok: true };
+      },
+      runtime: "claude",
+      workDir: work,
+      home,
+      log: () => {},
+      warn: () => {},
+    });
+    expect(acks.map((a) => [a.request_id, a.status, a.file_name])).toEqual([
+      ["f-inst-valid", "failed", "valid-install-slug"],
+      ["f-inst-badjson", "failed", "skills"],
+      ["f-uninst-valid", "failed", "user-owned"],
+      ["f-uninst-invalid", "failed", "skills"],
+    ]);
   });
 });

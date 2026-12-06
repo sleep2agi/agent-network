@@ -290,8 +290,12 @@ async function hubRequest<T = any>(
     });
     const body = (await res.json().catch(() => null)) as T | null;
     if (!res.ok) {
-      const msg = (body as any)?.error || (body as any)?.message || `HTTP ${res.status}`;
-      return { ok: false, status: res.status, body, error: String(msg) };
+      const errCode = typeof (body as any)?.error === "string" ? (body as any).error.trim() : "";
+      const errMsg = typeof (body as any)?.message === "string" ? (body as any).message.trim() : "";
+      const combined = errCode && errMsg && errMsg !== errCode
+        ? `${errCode}: ${errMsg}`
+        : errCode || errMsg || `HTTP ${res.status}`;
+      return { ok: false, status: res.status, body, error: combined };
     }
     return { ok: true, status: res.status, body };
   } catch (err: any) {

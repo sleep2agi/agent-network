@@ -12,7 +12,7 @@
 
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { installManagedSkill, readSkill, skillView, uninstallManagedSkill } from "./node-skills";
+import { installManagedSkill, isValidManagedSkillSlug, readSkill, skillView, uninstallManagedSkill } from "./node-skills";
 import { listNodeFiles, readNodeFile } from "./node-files";
 
 export const RULES_FILE_MAX_BYTES = 256 * 1024;
@@ -156,6 +156,7 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
     const req = pull?.request as RulesFileRequest | null | undefined;
     if (!req || typeof req.request_id !== "string") return handled;
     handled += 1;
+    let failedSkillSlug: string | null = null;
     try {
       if (req.op === "read") {
         const r = await readRulesFile(deps.workDir, deps.runtime);
@@ -203,6 +204,7 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
         } catch {
           throw new Error("skill_install payload must be valid JSON");
         }
+        if (isValidManagedSkillSlug(parsed.slug)) failedSkillSlug = parsed.slug;
         const r = await installManagedSkill(
           {
             skill_id: typeof parsed.skill_id === "string" ? parsed.skill_id : "",
@@ -249,6 +251,7 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           }
           slug = parsed.slug;
         }
+        if (isValidManagedSkillSlug(slug)) failedSkillSlug = slug;
         const r = await uninstallManagedSkill(
           slug,
           { workDir: deps.workDir, home: deps.home, codexHome: deps.codexHome ?? process.env.CODEX_HOME },
@@ -333,11 +336,13 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           status: "failed",
           file_name: req.op === "logs_tail"
             ? "logs"
-            : req.op === "skills_list" || req.op === "skill_read" || req.op === "skill_install" || req.op === "skill_uninstall"
-              ? "skills"
-              : req.op === "files_list" || req.op === "file_read"
-                ? "files"
-                : rulesFileNameForRuntime(deps.runtime),
+            : req.op === "skill_install" || req.op === "skill_uninstall"
+              ? (failedSkillSlug ?? "skills")
+              : req.op === "skills_list" || req.op === "skill_read"
+                ? "skills"
+                : req.op === "files_list" || req.op === "file_read"
+                  ? "files"
+                  : rulesFileNameForRuntime(deps.runtime),
           error: msg,
         });
       } catch (ackErr: any) {
