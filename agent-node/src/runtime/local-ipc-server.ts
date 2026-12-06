@@ -537,6 +537,33 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
     }
   };
 
+  let unsubscribeBus: (() => void) | null = null;
+  const detachBusSubscription = (): void => {
+    if (unsubscribeBus) {
+      const fn = unsubscribeBus;
+      unsubscribeBus = null;
+      fn();
+    }
+  };
+  const syncBusSubscription = (): void => {
+    let hasSubscribedClient = false;
+    for (const c of clients) {
+      if (!c.closed && c.authenticated && c.subscribed) {
+        hasSubscribedClient = true;
+        break;
+      }
+    }
+    if (hasSubscribedClient && !unsubscribeBus) {
+      unsubscribeBus = opts.bus.subscribe((frame) => {
+        for (const client of clients) {
+          deliverEventToClient(client, frame);
+        }
+      });
+    } else if (!hasSubscribedClient && unsubscribeBus) {
+      detachBusSubscription();
+    }
+  };
+
   const closeClient = (client: ConnectedClient): void => {
     if (client.closed) return;
     client.closed = true;
@@ -545,6 +572,7 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
       client.authTimer = null;
     }
     clients.delete(client);
+    syncBusSubscription();
     try {
       if (!client.socket.destroyed) client.socket.destroy();
     } catch {}
@@ -590,12 +618,6 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
     flushDroppedIfNeeded(client);
     writeFrame(client.socket, frame as unknown as Record<string, unknown>);
   };
-
-  const unsubscribeBus = opts.bus.subscribe((frame) => {
-    for (const client of clients) {
-      deliverEventToClient(client, frame);
-    }
-  });
 
   const handleParsedFrame = async (client: ConnectedClient, rawObj: unknown): Promise<void> => {
     if (client.closed) return;
@@ -667,6 +689,7 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
         : 0;
       const replay = opts.bus.replayAfter(afterSeq);
       client.subscribed = true;
+      syncBusSubscription();
       writeFrame(client.socket, {
         ...(id !== undefined ? { id } : {}),
         ok: true,
@@ -846,7 +869,7 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
     };
     writeDiscoveryFileAtomic(nodeDir, discoveryPath, record);
   } catch (err) {
-    unsubscribeBus();
+    detachBusSubscription();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     try {
       const st = lstatSync(socketPath);
@@ -867,7 +890,7 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopped = true;
-    unsubscribeBus();
+    detachBusSubscription();
     for (const client of [...clients]) closeClient(client);
     stopPromise = new Promise<void>((resolve) => {
       server.close(() => resolve());
