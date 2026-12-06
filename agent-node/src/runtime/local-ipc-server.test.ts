@@ -25,7 +25,10 @@ import {
 } from "./local-ipc-server";
 
 function makeTempEnv(prefix: string): { home: string; runDir: string; nodeDir: string } {
-  const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)));
+  // macOS 默认 os.tmpdir() realpath（/private/var/folders/.../T）长达 ~56B，
+  // 拼上 prefix + /.anet/run/<16hex>.sock 易超 103B sun_path 上限；darwin 测试固定落短路径 /tmp。
+  const tmpRoot = process.platform === "darwin" ? "/tmp" : os.tmpdir();
+  const base = realpathSync(mkdtempSync(path.join(tmpRoot, prefix)));
   const home = path.join(base, "h");
   const nodeDir = path.join(base, "n");
   mkdirSync(home, { recursive: true, mode: 0o700 });
