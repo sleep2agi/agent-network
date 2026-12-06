@@ -1737,6 +1737,7 @@ const AGENT_NODE_BUILD_COMMIT: string | undefined = buildCommitOfThisInstall();
 import { applyNodeCodexHome, resolveNodeCodexHome } from "./codex-home-enforce";
 import { applyReasoningEffortToCodexHome, isReasoningEffortValue } from "./runtime/codex-reasoning-effort.js";
 import { installTeamSkills } from "./runtime/node-skills";
+import { createTeamSkillsSyncController } from "./runtime/team-skills-sync";
 import { classifyModelAuthError, copresenceTmuxSession, createCodexHealthMonitor, describeModelAuthBlock, gateStatusOnModelAuth, healthIntervalFromEnv, ModelAuthTracker, probeAppServerWs, type NodeHealthReport } from "./runtime/codex-health";
 import { probeWindowsTuiHealth, readWindowsTuiIdentity } from "./runtime/windows-tui-health";
 import { systemdSupervisionSnapshot } from "./runtime/systemd-supervision-snapshot.js";
@@ -2063,6 +2064,19 @@ if (process.env.ANET_TEAM_RULES === "1" && NODE_ID) {
     warn(`[team-rules] injection failed (${e?.message ?? e}); continuing without it`);
   }
 }
+// #5991 — Hub 全网自动同步（team_skills）：启动时拉一次 + SSE `team_skills_updated` 抖动触发。
+// 老 Hub 返回 404 时静默降级；网络不可达或异常绝不阻塞启动。
+const teamSkillsSync = createTeamSkillsSyncController({
+  hubUrl: COMMHUB_URL,
+  token: () => AUTH_TOKEN,
+  runtime: RUNTIME,
+  ctx: { workDir: process.cwd(), codexHome: NODE_CODEX_HOME },
+  log,
+  warn,
+});
+void teamSkillsSync.syncNow().catch((e: any) => {
+  warn(`[team-skills] startup sync failed (${e?.message ?? e}); continuing without it`);
+});
 function adoptionDeps() {
   return { callCommHub, workDir: process.cwd(), home: process.env.HOME || "", hubUrl: COMMHUB_URL,
     networkId: NETWORK_ID, uid: process.getuid?.() ?? -1, daemonEnv: process.env,
@@ -9158,6 +9172,7 @@ async function connectSSE() {
                 // rather than waiting for the 3-min heartbeat.
                 log("re-registering after SSE reconnect");
                 register().catch((e) => warn(`re-register failed: ${e?.message || e}`));
+                teamSkillsSync.triggerWithJitter("sse-reconnect");
               }
               firstConnect = false;
               // Drain rows that may have arrived while SSE was disconnected.
@@ -9343,6 +9358,10 @@ async function connectSSE() {
         log(`[rules-file] doorbell received`);
         processRulesFileRequests(rulesFileDeps())
           .catch((e: any) => warn(`[rules-file] doorbell handler failed: ${e?.message || e}`));
+      }
+      if (ev.type === "team_skills_updated") {
+        log(`[team-skills] doorbell received`);
+        teamSkillsSync.triggerWithJitter("sse-doorbell");
       }
       if (ev.type === "restart") {
               log(`← SSE restart ${ev.update_id || ""}`);
@@ -10429,6 +10448,7 @@ const shutdown = async () => {
   codexWatchdogStopping = true;
   ownerScheduleConsumer?.stop();
   stopRulesFilePolling();
+  teamSkillsSync.stop();
   sideThreadNodeRuntime?.close();
   sideThreadOwnedSession?.client.close();
   sideThreadOwnedSession?.proc?.kill("SIGTERM");

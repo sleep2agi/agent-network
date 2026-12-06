@@ -12,7 +12,7 @@
 
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { readSkill, skillView } from "./node-skills";
+import { installManagedSkill, readSkill, skillView, uninstallManagedSkill } from "./node-skills";
 import { listNodeFiles, readNodeFile } from "./node-files";
 
 export const RULES_FILE_MAX_BYTES = 256 * 1024;
@@ -94,7 +94,7 @@ export interface RulesFileRequest {
   /** read/write = 规则文件;skills_list/skill_read = 只读技能(node-skills.ts),content 是技能名;
    *  files_list/file_read = 只读项目文件夹(node-files.ts),content 是相对工作目录的路径;
    *  logs_tail = 只读本节点运行日志(node-logs.ts),content 是过滤参数 JSON(没有路径)。 */
-  op: "read" | "write" | "skills_list" | "skill_read" | "files_list" | "file_read" | "logs_tail"
+  op: "read" | "write" | "skills_list" | "skill_read" | "skill_install" | "skill_uninstall" | "files_list" | "file_read" | "logs_tail"
     /** 2026-11-20 — agy 登录（handoff/agy-login-channel-design.md）。start 的 content 为空；
      *  submit 的 content 是 hub 转来的 {login_id, code}（授权码只进子进程 stdin，不写日志）。 */
     | "agy_login_start" | "agy_login_submit";
@@ -196,6 +196,67 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           content: JSON.stringify(r),
         });
         deps.log(`[skills] read ${r.path_rel} bytes=${Buffer.byteLength(r.content, "utf8")} (${req.request_id})`);
+      } else if (req.op === "skill_install") {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(String(req.content || "")) as Record<string, unknown>;
+        } catch {
+          throw new Error("skill_install payload must be valid JSON");
+        }
+        const r = await installManagedSkill(
+          {
+            skill_id: typeof parsed.skill_id === "string" ? parsed.skill_id : "",
+            slug: String(parsed.slug ?? ""),
+            version: typeof parsed.version === "string" ? parsed.version : undefined,
+            content: typeof parsed.content === "string" ? parsed.content : (parsed.content as any),
+            content_hash: typeof parsed.content_hash === "string"
+              ? parsed.content_hash
+              : typeof parsed.sha256 === "string"
+                ? parsed.sha256
+                : undefined,
+            origin: parsed.origin === "team_sync" ? "team_sync" : "install",
+          },
+          { workDir: deps.workDir, home: deps.home, codexHome: deps.codexHome ?? process.env.CODEX_HOME },
+          {
+            runtime: deps.runtime,
+            requireContentHash: true,
+            failOnRuntimeConflict: true,
+            say: { log: deps.log, warn: deps.warn },
+          },
+        );
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: r.slug,
+          exists: true,
+          content: JSON.stringify(r),
+        });
+        deps.log(`[skills] installed ${r.slug}@${r.version} action=${r.action} linked=${r.linked_dirs.join(",") || "none"} (${req.request_id})`);
+      } else if (req.op === "skill_uninstall") {
+        const raw = typeof req.content === "string" ? req.content.trim() : "";
+        let slug: unknown = raw;
+        if (raw.startsWith("{")) {
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(raw) as Record<string, unknown>;
+          } catch {
+            throw new Error("skill_uninstall payload must be valid JSON or slug");
+          }
+          slug = parsed.slug;
+        }
+        const r = await uninstallManagedSkill(
+          slug,
+          { workDir: deps.workDir, home: deps.home, codexHome: deps.codexHome ?? process.env.CODEX_HOME },
+          { runtime: deps.runtime },
+        );
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: r.slug,
+          exists: false,
+          content: JSON.stringify(r),
+        });
+        deps.log(`[skills] uninstalled ${r.slug} removed=${r.removed} unlinked=${r.unlinked_dirs.join(",") || "none"} (${req.request_id})`);
       } else if (req.op === "files_list") {
         // 根目录与 resolveRulesFilePath 相同(deps.workDir);边界全在 node-files.ts。
         const r = await listNodeFiles(deps.workDir, req.content);
@@ -265,7 +326,13 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
         await deps.callCommHub("ack_rules_file_request", {
           request_id: req.request_id,
           status: "failed",
-          file_name: req.op === "logs_tail" ? "logs" : req.op === "skills_list" || req.op === "skill_read" ? "skills" : req.op === "files_list" || req.op === "file_read" ? "files" : rulesFileNameForRuntime(deps.runtime),
+          file_name: req.op === "logs_tail"
+            ? "logs"
+            : req.op === "skills_list" || req.op === "skill_read" || req.op === "skill_install" || req.op === "skill_uninstall"
+              ? "skills"
+              : req.op === "files_list" || req.op === "file_read"
+                ? "files"
+                : rulesFileNameForRuntime(deps.runtime),
           error: msg,
         });
       } catch (ackErr: any) {

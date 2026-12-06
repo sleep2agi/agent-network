@@ -69,6 +69,16 @@ import { formatOfflineAges, parseHubTimestamp, summarizeOfflineAges } from "../s
 import { oneLineCell } from "../src/one-line-cell";
 import { padDisplayEnd } from "../src/display-width";
 import { formatMachineGroups, groupNodesByMachine, machineGroupsJson, parseNodeLsAllArgs, pickNetwork } from "../src/node-ls-all";
+import {
+  installHubSkillFromCli,
+  listHubSkills,
+  parseSkillInstallArgs,
+  parseSkillListArgs,
+  parseSkillSubmitArgs,
+  parseSkillUninstallArgs,
+  submitSkillToHub,
+  uninstallHubSkillFromCli,
+} from "../src/skill-cli";
 import { resolveExplicitCreateNetwork } from "../src/node-create-network";
 import { describeTarget as describeRemoteTarget, evaluateOutcome as evaluateRemoteOutcome, explainHubRefusal as explainRemoteHubRefusal, isRemoteInvocation, parseRemoteArgs, planRemote, precheck, resolveRemoteTarget, timeoutMessage as remoteTimeoutMessage, toolCall as remoteToolCall, type Observation as RemoteObservation, type RemoteVerb } from "../src/node-remote";
 import { parseCommhubToolResult } from "../src/commhub-response";
@@ -4905,12 +4915,89 @@ async function fetchSkillContent(entry: SkillCatalogEntry, catalogUrl: string): 
   return text;
 }
 
+async function resolveSkillHubContext(networkFlag?: string): Promise<{ hub: string; token: string; networkId: string } | null> {
+  const gc = loadGlobal();
+  const hub = (gc.hub || "").replace(/\/+$/, "");
+  const token = String(gc.token || "");
+  if (!hub || !token) {
+    console.error("[anet] Not logged in. Run: anet login");
+    markFailed();
+    return null;
+  }
+  if (token.startsWith("ntok_")) {
+    console.error("[anet] The saved login is a node token; skill Hub commands require a user login. Run: anet login");
+    markFailed();
+    return null;
+  }
+  const headers = { Authorization: `Bearer ${token}` };
+  let netsBody: any = null;
+  let netsStatus = 0;
+  let reachReason: string | undefined;
+  try {
+    const r = await fetch(`${hub}/api/networks`, { headers, signal: AbortSignal.timeout(20_000) });
+    netsStatus = r.status;
+    netsBody = await r.json().catch(() => null);
+    if (!r.ok || !Array.isArray(netsBody?.networks)) {
+      console.error(`[anet] Could not list your networks: HTTP ${r.status}${netsBody ? ` (${hubErrorText(netsBody)})` : ""}`);
+      if (r.status === 401) console.error("  Next: anet login");
+      markFailed();
+      return null;
+    }
+  } catch (e: any) {
+    reachReason = hubReachReason(e);
+    console.error(`[anet] Could not list your networks: ${reachReason}`);
+    markFailed();
+    return null;
+  }
+  const pick = pickNetwork(netsBody.networks, networkFlag ?? null, gc.network_id);
+  if (!pick.ok) {
+    console.error(`[anet] ${pick.error}`);
+    markFailed();
+    return null;
+  }
+  void netsStatus;
+  return { hub, token, networkId: pick.network.network_id };
+}
+
 async function skillCommand() {
   const sub = args[1];
+  const rest = args.slice(2);
   const verbose = args.includes("--verbose") || args.includes("-v");
   if (sub === "list" || sub === "ls") {
-    const { catalog } = await loadSkillCatalog(verbose);
+    const flags = parseSkillListArgs(rest);
+    if (flags.error) { console.error(`[anet] ${flags.error}`); markUsageError(); return; }
+    const gc = loadGlobal();
+    const usePublic = flags.publicOnly || Boolean(process.env.ANET_SKILL_CATALOG_URL?.trim()) || !gc.hub || !gc.token || String(gc.token).startsWith("ntok_");
+    if (!usePublic) {
+      const ctx = await resolveSkillHubContext(flags.network);
+      if (!ctx) return;
+      const listed = await listHubSkills({ hubUrl: ctx.hub, token: ctx.token }, { networkId: ctx.networkId, query: flags.query });
+      if (!listed.ok || !listed.body) {
+        console.error(`[anet] Could not list Hub skills: ${listed.error || `HTTP ${listed.status}`}`);
+        markFailed();
+        return;
+      }
+      const skills = [...listed.body.skills].sort((a, b) => (a.slug || "").localeCompare(b.slug || ""));
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, source: "hub", network_id: ctx.networkId, skills }, null, 2));
+        return;
+      }
+      if (skills.length === 0) {
+        console.log("No skills found.");
+        return;
+      }
+      for (const s of skills) {
+        const syncTag = s.auto_sync_network ? " [auto-sync]" : "";
+        console.log(`${s.slug}\t${s.name || ""}\t${s.version || ""}\t${s.status || "published"}${syncTag}\t${s.description || ""}`);
+      }
+      return;
+    }
+    const { catalog } = await loadSkillCatalog(flags.verbose);
     const skills = [...(catalog.skills || [])].sort((a, b) => (a.slug || "").localeCompare(b.slug || ""));
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, source: "public", skills }, null, 2));
+      return;
+    }
     if (skills.length === 0) {
       console.log("No skills found.");
       return;
@@ -4918,7 +5005,7 @@ async function skillCommand() {
     for (const s of skills) {
       console.log(`${s.slug}\t${s.name || ""}\t${s.description || ""}\t${s.version || ""}`);
     }
-    if (verbose) console.error(`[anet] Cache path: ${skillCachePath()}`);
+    if (flags.verbose) console.error(`[anet] Cache path: ${skillCachePath()}`);
     return;
   }
   if (sub === "show") {
@@ -4951,9 +5038,94 @@ async function skillCommand() {
     if (verbose) console.error(`[anet] Verified sha256: ${entry.content_sha256}`);
     return;
   }
+  if (sub === "install") {
+    const flags = parseSkillInstallArgs(rest);
+    if (flags.error) { console.error(`[anet] ${flags.error}`); markUsageError(); return; }
+    const ctx = await resolveSkillHubContext(flags.network);
+    if (!ctx) return;
+    try {
+      const result = await installHubSkillFromCli(
+        { hubUrl: ctx.hub, token: ctx.token },
+        {
+          networkId: ctx.networkId,
+          slug: flags.slug!,
+          version: flags.version,
+          runtime: flags.runtime,
+          ctx: { workDir: process.cwd(), home, codexHome: process.env.CODEX_HOME },
+        },
+      );
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      const linked = result.linked_dirs.length > 0 ? ` (linked: ${result.linked_dirs.join(", ")})` : "";
+      console.log(`Installed ${result.slug}@${result.version} [${result.action}] -> ~/.anet/skills/${result.slug}${linked}`);
+      for (const w of result.warnings) console.error(`[anet] Warning: ${w}`);
+    } catch (e: any) {
+      console.error(`[anet] ${e?.message || e}`);
+      markFailed();
+    }
+    return;
+  }
+  if (sub === "uninstall") {
+    const flags = parseSkillUninstallArgs(rest);
+    if (flags.error) { console.error(`[anet] ${flags.error}`); markUsageError(); return; }
+    try {
+      const result = await uninstallHubSkillFromCli({
+        slug: flags.slug!,
+        runtime: flags.runtime,
+        ctx: { workDir: process.cwd(), home, codexHome: process.env.CODEX_HOME },
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      if (!result.removed && result.unlinked_dirs.length === 0) {
+        console.log(`Skill not installed: ${result.slug}`);
+      } else {
+        const unlinked = result.unlinked_dirs.length > 0 ? ` (unlinked: ${result.unlinked_dirs.join(", ")})` : "";
+        console.log(`Uninstalled ${result.slug}${unlinked}`);
+      }
+    } catch (e: any) {
+      console.error(`[anet] ${e?.message || e}`);
+      markFailed();
+    }
+    return;
+  }
+  if (sub === "submit") {
+    const flags = parseSkillSubmitArgs(rest);
+    if (flags.error) { console.error(`[anet] ${flags.error}`); markUsageError(); return; }
+    const ctx = await resolveSkillHubContext(flags.network);
+    if (!ctx) return;
+    try {
+      const result = await submitSkillToHub(
+        { hubUrl: ctx.hub, token: ctx.token },
+        {
+          networkId: ctx.networkId,
+          filePath: flags.filePath!,
+          slug: flags.slug,
+          name: flags.name,
+          description: flags.description,
+          version: flags.version,
+        },
+      );
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Submitted ${result.slug}@${result.version} (status: ${result.status}${result.skill_id ? `, id: ${result.skill_id}` : ""})`);
+    } catch (e: any) {
+      console.error(`[anet] ${e?.message || e}`);
+      markFailed();
+    }
+    return;
+  }
   console.log(`Usage:
-  anet skill list [--verbose]
-  anet skill show <slug> [--verbose]`);
+  anet skill list [--json] [--public] [--verbose]
+  anet skill show <slug> [--verbose]
+  anet skill install <slug> [--version <v>] [--runtime <rt>] [--json]
+  anet skill uninstall <slug> [--runtime <rt>] [--json]
+  anet skill submit <path/to/SKILL.md> [--slug <slug>] [--name <name>] [--version <v>] [--json]`);
 }
 
 function printHelp() {
@@ -5107,8 +5279,11 @@ Other:
   anet network ls             List my networks
   anet network create <name>  Create a network
   anet network use <name>     Switch to a network
-  anet skill list             List public SkillHub skills
-  anet skill show <slug>      Print a skill's SKILL.md (sha256 verified)
+  anet skill list             List Hub (or public) SkillHub skills
+  anet skill show <slug>      Print a public skill's SKILL.md (sha256 verified)
+  anet skill install <slug>   Install a Hub skill into ~/.anet/skills and hot-link runtimes
+  anet skill uninstall <slug> Safely uninstall a Hub-managed skill
+  anet skill submit <file>    Submit a local SKILL.md to Hub SkillHub
   anet license                Show license status + limits
   anet activate <key>         Activate license key
   anet logs <name>            Show recent agent logs
