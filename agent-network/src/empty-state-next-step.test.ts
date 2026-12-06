@@ -42,12 +42,12 @@ describe("空状态给下一步", () => {
     expect(branch.slice(0, 400)).toContain("No tasks found.");
   });
 
-  it("🔴 没有真实下一步的地方**不编一个** —— anet skill 只有 list/ls/show", () => {
-    const skillFn = CODE.slice(CODE.indexOf("async function skillCommand()"), CODE.indexOf("async function skillCommand()") + 4000);
-    expect(/sub === "(install|add|pull)"/.test(skillFn)).toBe(false);
-    // 所以 "No skills found." 后面**不该**出现一条 anet skill 的安装建议
+  it("🔴 没有真实下一步的地方**不编一个** —— anet skill 没有 add/pull 子命令", () => {
+    const skillFn = CODE.slice(CODE.indexOf("async function skillCommand()"), CODE.indexOf("async function skillCommand()") + 6000);
+    expect(/sub === "(add|pull)"/.test(skillFn)).toBe(false);
+    // "No skills found." 后面不该出现不存在的 add/pull 安装建议
     const idx = CODE.indexOf('"No skills found."');
-    expect(/anet skill (install|add|pull)/.test(CODE.slice(idx, idx + 200))).toBe(false);
+    expect(/anet skill (add|pull)/.test(CODE.slice(idx, idx + 200))).toBe(false);
   });
 
   it("🔴 anet import 找不到 alias 时把可导入的真名列出来 —— 数据就在手边", () => {

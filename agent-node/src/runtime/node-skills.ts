@@ -20,7 +20,8 @@
 //    返回给 hub 的路径一律是相对显示形式(`.claude/skills/x/SKILL.md`、`~/.claude/skills/...`),
 //    不含本机绝对路径。
 
-import { promises as fs } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { promises as fs, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -28,6 +29,11 @@ export const SKILL_FILE_MAX_BYTES = 256 * 1024;
 export const SKILLS_LIST_MAX = 300;
 export const SKILL_DESCRIPTION_MAX = 300;
 const SKILL_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+/** Hub 托管技能的严格 slug 规则（#5989/#5991 红线：只允许小写字母、数字、连字符，拒绝 . / _ / .. / 路径分隔符）。 */
+export const MANAGED_SKILL_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+export const HUB_MANAGED_MARKER = ".anet-hub-managed.json";
+const MARKER_FILE_MAX_BYTES = 16 * 1024;
 
 export type SkillScope = "project" | "user" | "system";
 
@@ -50,12 +56,31 @@ export interface SkillSummary {
   scope: SkillScope;
   path_rel: string;
   description: string;
-  /** 只有团队技能才带。不写进 scope：旧客户端会把不认识的 scope 当成「项目」。 */
-  origin?: "team";
+  /** 团队同步技能带 "team"，Hub 单节点托管安装技能带 "hub"。不写进 scope：旧客户端会把不认识的 scope 当成「项目」。 */
+  origin?: "team" | "hub";
+}
+
+export type ManagedSkillOrigin = "install" | "team_sync";
+
+export interface ManagedSkillMarker {
+  skill_id: string;
+  slug: string;
+  version: string;
+  content_hash: string;
+  origin: ManagedSkillOrigin;
+  updated_at: string;
 }
 
 export function isValidSkillName(name: unknown): name is string {
   return typeof name === "string" && SKILL_NAME_RE.test(name) && name !== "." && name !== "..";
+}
+
+export function isValidManagedSkillSlug(slug: unknown): slug is string {
+  return typeof slug === "string" && MANAGED_SKILL_SLUG_RE.test(slug);
+}
+
+export function sha256Hex(content: string | Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
 }
 
 /** 按优先级(高 → 低)列出某运行时会加载技能的根目录。同名技能以先出现的为准。 */
@@ -106,6 +131,7 @@ export function skillRootsForRuntime(runtime: string | null | undefined, ctx: Sk
         u(".gemini/skills"),
         u(".agents/skills"),
         u(".claude/skills"),
+        u(".anet/skills"),
       ];
     default:
       return [];
@@ -165,33 +191,78 @@ function pathIsUnder(child: string, parent: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-/** 每个运行时只链进这一个用户级目录。codex 用本节点的 CODEX_HOME，没有专属目录才用 ~/.codex。 */
-export function teamSkillDest(runtime: string | null | undefined, ctx: SkillContext): { dir: string; label: string; machineWide: boolean } | null {
+export interface TeamSkillDest {
+  dir: string;
+  label: string;
+  machineWide: boolean;
+}
+
+/** 每个运行时要链入的用户级目录列表。antigravity/agy 同时链入 ~/.agents/skills 与 ~/.gemini/skills；
+ *  codex 用本节点的 CODEX_HOME，没有专属目录才用 ~/.codex。 */
+export function teamSkillDests(runtime: string | null | undefined, ctx: SkillContext): TeamSkillDest[] {
   const home = ctx.home || os.homedir();
   switch (runtime) {
     case "claude":
-      return { dir: path.join(home, ".claude", "skills"), label: "~/.claude/skills", machineWide: true };
+      return [{ dir: path.join(home, ".claude", "skills"), label: "~/.claude/skills", machineWide: true }];
     case "grok":
-      return { dir: path.join(home, ".grok", "skills"), label: "~/.grok/skills", machineWide: true };
+      return [{ dir: path.join(home, ".grok", "skills"), label: "~/.grok/skills", machineWide: true }];
     case "opencode":
-      return { dir: path.join(home, ".config", "opencode", "skills"), label: "~/.config/opencode/skills", machineWide: true };
+      return [{ dir: path.join(home, ".config", "opencode", "skills"), label: "~/.config/opencode/skills", machineWide: true }];
     case "codex":
     case "codex-app-server": {
       const dedicated = ctx.codexHome?.trim();
       const shared = path.join(home, ".codex", "skills");
-      if (!dedicated) return { dir: shared, label: "~/.codex/skills", machineWide: true };
+      if (!dedicated) return [{ dir: shared, label: "~/.codex/skills", machineWide: true }];
       const dir = path.join(dedicated, "skills");
       const machineWide = path.resolve(dir) === path.resolve(shared);
-      return { dir, label: machineWide ? "~/.codex/skills" : "$CODEX_HOME/skills", machineWide };
+      return [{ dir, label: machineWide ? "~/.codex/skills" : "$CODEX_HOME/skills", machineWide }];
     }
+    case "antigravity":
+    case "antigravity-acp":
+    case "antigravity-sdk":
+    case "antigravity-cli":
+    case "agy":
+      return [
+        { dir: path.join(home, ".agents", "skills"), label: "~/.agents/skills", machineWide: true },
+        { dir: path.join(home, ".gemini", "skills"), label: "~/.gemini/skills", machineWide: true },
+      ];
     default:
-      return null;
+      return [];
   }
+}
+
+/** 每个运行时的主用户级目录（兼容旧调用方）。多目录运行时（如 antigravity）请使用 teamSkillDests。 */
+export function teamSkillDest(runtime: string | null | undefined, ctx: SkillContext): TeamSkillDest | null {
+  return teamSkillDests(runtime, ctx)[0] ?? null;
+}
+
+/** 本机所有已知运行时的用户级技能目录（去重），供 CLI 安装/卸载时热链与清理使用。 */
+export function allKnownTeamSkillDests(ctx: SkillContext): TeamSkillDest[] {
+  const seen = new Set<string>();
+  const out: TeamSkillDest[] = [];
+  for (const rt of ["antigravity-acp", "claude", "codex", "grok", "opencode"]) {
+    for (const d of teamSkillDests(rt, ctx)) {
+      const key = path.resolve(d.dir);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(d);
+    }
+  }
+  return out;
 }
 
 function runtimeFamily(runtime: string | null | undefined): string {
   if (runtime === "codex" || runtime === "codex-app-server") return "codex";
   if (runtime === "claude" || runtime === "grok" || runtime === "opencode") return runtime;
+  if (
+    runtime === "antigravity" ||
+    runtime === "antigravity-acp" ||
+    runtime === "antigravity-sdk" ||
+    runtime === "antigravity-cli" ||
+    runtime === "agy"
+  ) {
+    return "antigravity";
+  }
   return "该运行时";
 }
 
@@ -259,10 +330,123 @@ export async function isOurTeamEntry(dest: string, teamDir: string): Promise<boo
   return (await ourEntrySource(dest, teamDir)) !== null;
 }
 
-async function skillOrigin(skillDir: string, fileReal: string, teamDir: string): Promise<"team" | undefined> {
-  if (await hasTeamCopyMarker(skillDir)) return "team";
+function isDeviceOrSpecial(st: Stats): boolean {
+  return st.isCharacterDevice() || st.isBlockDevice() || st.isFIFO() || st.isSocket();
+}
+
+async function assertNoSymlinkOrSpecial(p: string, expectedKind: "dir" | "file", label: string): Promise<Stats> {
+  const st = await fs.lstat(p);
+  if (st.isSymbolicLink()) throw new Error(`${label}: symlink is not allowed`);
+  if (isDeviceOrSpecial(st)) throw new Error(`${label}: device or special file is not allowed`);
+  if (expectedKind === "dir" && !st.isDirectory()) throw new Error(`${label}: expected a directory`);
+  if (expectedKind === "file" && !st.isFile()) throw new Error(`${label}: expected a regular file`);
+  return st;
+}
+
+async function assertTreeSafeNoSymlinkOrSpecial(dir: string, label: string, maxDepth = 8): Promise<void> {
+  if (maxDepth < 0) throw new Error(`${label}: directory nesting too deep`);
+  await assertNoSymlinkOrSpecial(dir, "dir", label);
+  const entries = await fs.readdir(dir);
+  for (const name of entries) {
+    const child = path.join(dir, name);
+    const st = await fs.lstat(child);
+    if (st.isSymbolicLink()) throw new Error(`${label}/${name}: symlink is not allowed`);
+    if (isDeviceOrSpecial(st)) throw new Error(`${label}/${name}: device or special file is not allowed`);
+    if (st.isDirectory()) {
+      await assertTreeSafeNoSymlinkOrSpecial(child, `${label}/${name}`, maxDepth - 1);
+    } else if (!st.isFile()) {
+      throw new Error(`${label}/${name}: unsupported file type`);
+    }
+  }
+}
+
+/** 严格不跟随软链接的递归删除：遇到软链接仅 unlink 链接本身，绝不删目标；遇到设备文件直接拒删。 */
+async function safeRemoveDirNoFollow(target: string, maxDepth = 16): Promise<void> {
+  if (maxDepth < 0) throw new Error("refusing to remove overly deep directory");
+  let st: Stats;
+  try {
+    st = await fs.lstat(target);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw err;
+  }
+  if (st.isSymbolicLink() || st.isFile()) {
+    await fs.unlink(target);
+    return;
+  }
+  if (isDeviceOrSpecial(st) || !st.isDirectory()) {
+    throw new Error("refusing to remove device or special file");
+  }
+  const entries = await fs.readdir(target);
+  for (const name of entries) {
+    const child = path.join(target, name);
+    const cst = await fs.lstat(child);
+    if (cst.isSymbolicLink() || cst.isFile()) {
+      await fs.unlink(child);
+    } else if (cst.isDirectory()) {
+      await safeRemoveDirNoFollow(child, maxDepth - 1);
+    } else {
+      throw new Error("refusing to remove device or special file inside skill directory");
+    }
+  }
+  await fs.rmdir(target);
+}
+
+/** 读取并校验托管目录的 `.anet-hub-managed.json` 标记；目录或标记为软链/非普通文件/格式非法均返回 null。 */
+export async function readManagedSkillMarker(skillDir: string): Promise<ManagedSkillMarker | null> {
+  try {
+    const dirSt = await fs.lstat(skillDir);
+    if (dirSt.isSymbolicLink() || isDeviceOrSpecial(dirSt) || !dirSt.isDirectory()) return null;
+    const markerPath = path.join(skillDir, HUB_MANAGED_MARKER);
+    const markerSt = await fs.lstat(markerPath);
+    if (markerSt.isSymbolicLink() || isDeviceOrSpecial(markerSt) || !markerSt.isFile()) return null;
+    if (markerSt.size > MARKER_FILE_MAX_BYTES) return null;
+    const raw = await fs.readFile(markerPath, "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (!isValidManagedSkillSlug(parsed.slug)) return null;
+    if (typeof parsed.content_hash !== "string" || !SHA256_HEX_RE.test(parsed.content_hash)) return null;
+    if (parsed.origin !== "install" && parsed.origin !== "team_sync") return null;
+    if (typeof parsed.version !== "string" || !parsed.version.trim()) return null;
+    if (typeof parsed.skill_id !== "string") return null;
+    if (typeof parsed.updated_at !== "string") return null;
+    return {
+      skill_id: parsed.skill_id,
+      slug: parsed.slug,
+      version: parsed.version,
+      content_hash: parsed.content_hash,
+      origin: parsed.origin,
+      updated_at: parsed.updated_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function listManagedSkills(ctx: SkillContext): Promise<ManagedSkillMarker[]> {
+  const teamDir = teamSkillsDir(ctx);
+  let entries: string[];
+  try {
+    entries = (await fs.readdir(teamDir)).sort();
+  } catch {
+    return [];
+  }
+  const out: ManagedSkillMarker[] = [];
+  for (const name of entries) {
+    if (!isValidManagedSkillSlug(name)) continue;
+    const marker = await readManagedSkillMarker(path.join(teamDir, name));
+    if (marker && marker.slug === name) out.push(marker);
+  }
+  return out;
+}
+
+async function skillOrigin(skillDir: string, fileReal: string, teamDir: string): Promise<"team" | "hub" | undefined> {
+  const marker = await readManagedSkillMarker(path.dirname(fileReal));
+  if (await hasTeamCopyMarker(skillDir)) return marker?.origin === "install" ? "hub" : "team";
   const teamReal = await realpathOrNull(teamDir);
-  if (teamReal && isInside(fileReal, teamReal)) return "team";
+  if (teamReal && isInside(fileReal, teamReal)) {
+    return marker?.origin === "install" ? "hub" : "team";
+  }
   return undefined;
 }
 
@@ -414,7 +598,7 @@ async function removeOurEntry(dest: string): Promise<void> {
     await fs.unlink(dest);
     return;
   }
-  await fs.rm(dest, { recursive: true, force: true });
+  await safeRemoveDirNoFollow(dest);
 }
 
 export interface TeamSkillSay {
@@ -430,56 +614,64 @@ function destNote(runtime: string | null | undefined, dest: { label: string; mac
 
 /** 启动时把 ~/.anet/skills/<name> 链进该运行时的用户级目录。同名且不是我们建的，不覆盖。 */
 export async function installTeamSkills(runtime: string | null | undefined, ctx: SkillContext, say: TeamSkillSay = { log() {}, warn() {} }): Promise<void> {
-  const dest = teamSkillDest(runtime, ctx);
-  if (!dest) return;
+  const dests = teamSkillDests(runtime, ctx);
+  if (dests.length === 0) return;
   const teamDir = teamSkillsDir(ctx);
   const sources = await teamSkillSources(teamDir);
-  if (sources.length === 0 && !(await pathExists(dest.dir))) return;
-  if (sources.length > 0) await fs.mkdir(dest.dir, { recursive: true });
-  const note = destNote(runtime, dest);
   const live = new Set(sources.map((s) => s.src));
-  for (const { name, src } of sources) {
-    const hiddenBy = await projectHasSkill(runtime, ctx, name);
-    if (hiddenBy) say.warn(`[skills] 团队技能 ${name} 被 ${hiddenBy}/${name} 挡住`);
-    const target = path.join(dest.dir, name);
-    try {
-      if (!(await pathExists(target))) {
+  const shadowedWarned = new Set<string>();
+  for (const dest of dests) {
+    if (sources.length === 0 && !(await pathExists(dest.dir))) continue;
+    if (sources.length > 0) await fs.mkdir(dest.dir, { recursive: true });
+    const note = destNote(runtime, dest);
+    for (const { name, src } of sources) {
+      if (!shadowedWarned.has(name)) {
+        const hiddenBy = await projectHasSkill(runtime, ctx, name);
+        if (hiddenBy) {
+          shadowedWarned.add(name);
+          say.warn(`[skills] 团队技能 ${name} 被 ${hiddenBy}/${name} 挡住`);
+        }
+      }
+      const target = path.join(dest.dir, name);
+      try {
+        if (!(await pathExists(target))) {
+          const kind = await placeTeamLink(src, target);
+          say.log(`[skills] 团队技能 ${name} 已${kind === "copied" ? "复制" : "链"}到 ${note}`);
+          continue;
+        }
+        if (!(await isOurTeamEntry(target, teamDir))) {
+          say.warn(`[skills] 团队技能 ${name} 未覆盖 ${dest.label}/${name}：目标已存在，且不是指向团队目录的链接`);
+          continue;
+        }
+        const pointed = await ourEntrySource(target, teamDir);
+        // 链接已经指向这份源:不用动。复制件(Windows 无权限建链接时的退路)每次启动按源刷新。
+        if (pointed === src && !(await hasTeamCopyMarker(target))) continue;
+        await removeOurEntry(target);
         const kind = await placeTeamLink(src, target);
         say.log(`[skills] 团队技能 ${name} 已${kind === "copied" ? "复制" : "链"}到 ${note}`);
-        continue;
+      } catch (err) {
+        // 同机多个节点同时启动：别人抢先建好 / 删掉了这一项。抢先建的就是同一个源，算成功；
+        // 其余这两种情况只跳过这一项，接着装下一项，不让整次安装中断。
+        if (!isRaceCode(err)) throw err;
+        if (await ourEntrySource(target, teamDir) === src) continue;
+        say.log(`[skills] 团队技能 ${name} 本次跳过：${(err as NodeJS.ErrnoException).code}（多个节点同时安装）`);
       }
-      if (!(await isOurTeamEntry(target, teamDir))) {
-        say.warn(`[skills] 团队技能 ${name} 未覆盖 ${dest.label}/${name}：目标已存在，且不是指向团队目录的链接`);
-        continue;
-      }
+    }
+    if (!(await pathExists(dest.dir))) continue;
+    for (const name of await fs.readdir(dest.dir).catch(() => [] as string[])) {
+      if (!isValidSkillName(name) || name.startsWith(".")) continue;
+      const target = path.join(dest.dir, name);
       const pointed = await ourEntrySource(target, teamDir);
-      // 链接已经指向这份源:不用动。复制件(Windows 无权限建链接时的退路)每次启动按源刷新。
-      if (pointed === src && !(await hasTeamCopyMarker(target))) continue;
-      await removeOurEntry(target);
-      const kind = await placeTeamLink(src, target);
-      say.log(`[skills] 团队技能 ${name} 已${kind === "copied" ? "复制" : "链"}到 ${note}`);
-    } catch (err) {
-      // 同机多个节点同时启动：别人抢先建好 / 删掉了这一项。抢先建的就是同一个源，算成功；
-      // 其余这两种情况只跳过这一项，接着装下一项，不让整次安装中断。
-      if (!isRaceCode(err)) throw err;
-      if (await ourEntrySource(target, teamDir) === src) continue;
-      say.log(`[skills] 团队技能 ${name} 本次跳过：${(err as NodeJS.ErrnoException).code}（多个节点同时安装）`);
+      if (!pointed) continue;
+      if (live.has(pointed) && await pathExists(pointed)) continue;
+      try {
+        await removeOurEntry(target);
+      } catch (err) {
+        if (isRaceCode(err)) continue; // 别的节点已经清掉了
+        throw err;
+      }
+      say.log(`[skills] 已移除失效的团队链接 ${dest.label}/${name}`);
     }
-  }
-  if (!(await pathExists(dest.dir))) return;
-  for (const name of await fs.readdir(dest.dir).catch(() => [] as string[])) {
-    if (!isValidSkillName(name) || name.startsWith(".")) continue;
-    const target = path.join(dest.dir, name);
-    const pointed = await ourEntrySource(target, teamDir);
-    if (!pointed) continue;
-    if (live.has(pointed) && await pathExists(pointed)) continue;
-    try {
-      await removeOurEntry(target);
-    } catch (err) {
-      if (isRaceCode(err)) continue; // 别的节点已经清掉了
-      throw err;
-    }
-    say.log(`[skills] 已移除失效的团队链接 ${dest.label}/${name}`);
   }
 }
 
@@ -488,17 +680,409 @@ function isRaceCode(err: unknown): boolean {
   return code === "EEXIST" || code === "ENOENT";
 }
 
+export interface ManagedSkillInstallInput {
+  skill_id?: string;
+  slug: string;
+  version?: string;
+  content: string;
+  content_hash?: string;
+  origin?: ManagedSkillOrigin;
+}
+
+export interface ManagedSkillInstallOptions {
+  runtime?: string | null;
+  linkDests?: TeamSkillDest[];
+  /** 默认 true：要求提供 64 位小写 hex sha256 并与落盘内容完全一致。 */
+  requireContentHash?: boolean;
+  /** 默认 true：目标 runtime 用户技能目录存在同名非托管技能时直接报错「已有同名技能」且不动磁盘。 */
+  failOnRuntimeConflict?: boolean;
+  say?: TeamSkillSay;
+}
+
+export interface ManagedSkillInstallResult {
+  ok: true;
+  slug: string;
+  skill_id: string;
+  version: string;
+  content_hash: string;
+  origin: ManagedSkillOrigin;
+  action: "installed" | "updated" | "unchanged";
+  linked_dirs: string[];
+  warnings: string[];
+}
+
+async function ensureSafeTeamDir(teamDir: string): Promise<string> {
+  try {
+    await assertNoSymlinkOrSpecial(teamDir, "dir", "~/.anet/skills");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    const parent = path.dirname(teamDir);
+    try {
+      const pst = await fs.lstat(parent);
+      if (isDeviceOrSpecial(pst) || (!pst.isDirectory() && !pst.isSymbolicLink())) {
+        throw new Error("~/.anet: expected a directory");
+      }
+    } catch (perr) {
+      if ((perr as NodeJS.ErrnoException)?.code !== "ENOENT") throw perr;
+    }
+    await fs.mkdir(teamDir, { recursive: true, mode: 0o755 });
+    await assertNoSymlinkOrSpecial(teamDir, "dir", "~/.anet/skills");
+  }
+  return fs.realpath(teamDir);
+}
+
+/**
+ * 安全托管安装技能到 ~/.anet/skills/<slug>/ 并热链入运行时用户技能目录。
+ *
+ * 硬红线（#5989/#5991）：
+ *   1. 严格校验 slug 为 ^[a-z0-9][a-z0-9-]{0,63}$，拒绝 .. / 路径分隔符 / . / _ / 符号链接 / 设备文件；
+ *   2. 限制 SKILL.md <= 256 KiB；先写入临时目录，复读校验 sha256(content_hash) 完全一致后再原子 rename；
+ *   3. 绝不覆盖用户手写技能：~/.anet/skills/<slug> 无托管标记或 runtime 目录已有同名非托管技能时一律不动并报「已有同名技能」；
+ *   4. 安装过程零脚本执行、不支持任何 install hook。
+ */
+export async function installManagedSkill(
+  input: ManagedSkillInstallInput,
+  ctx: SkillContext,
+  opts: ManagedSkillInstallOptions = {},
+): Promise<ManagedSkillInstallResult> {
+  if (!input || typeof input !== "object") throw new Error("invalid skill install payload");
+  const slug = input.slug;
+  if (!isValidManagedSkillSlug(slug)) {
+    throw new Error(`invalid skill slug: must match ${MANAGED_SKILL_SLUG_RE.source}`);
+  }
+  if (typeof input.content !== "string") {
+    throw new Error("skill content must be a string");
+  }
+  const bytes = Buffer.byteLength(input.content, "utf8");
+  if (bytes > SKILL_FILE_MAX_BYTES) {
+    throw new Error(`skill ${slug}: SKILL.md is ${bytes} bytes, over the ${SKILL_FILE_MAX_BYTES} byte limit`);
+  }
+  const computedHash = sha256Hex(input.content);
+  const providedHash = typeof input.content_hash === "string" ? input.content_hash.trim().toLowerCase() : "";
+  if (opts.requireContentHash !== false) {
+    if (!providedHash || !SHA256_HEX_RE.test(providedHash)) {
+      throw new Error("missing or invalid content_hash (expected 64-char sha256 hex)");
+    }
+  } else if (providedHash && !SHA256_HEX_RE.test(providedHash)) {
+    throw new Error("invalid content_hash (expected 64-char sha256 hex)");
+  }
+  if (providedHash && providedHash !== computedHash) {
+    throw new Error(`content_hash mismatch for ${slug}: expected ${providedHash}, got ${computedHash}`);
+  }
+  const verifiedHash = providedHash || computedHash;
+  const requestedOrigin: ManagedSkillOrigin = input.origin ?? "install";
+  if (requestedOrigin !== "install" && requestedOrigin !== "team_sync") {
+    throw new Error(`invalid managed skill origin: ${String(requestedOrigin)}`);
+  }
+  const version = typeof input.version === "string" && input.version.trim() ? input.version.trim() : "0.0.0";
+  const skillId = typeof input.skill_id === "string" ? input.skill_id.trim() : "";
+
+  const teamDir = teamSkillsDir(ctx);
+  const teamReal = await ensureSafeTeamDir(teamDir);
+  const targetDir = path.join(teamDir, slug);
+  if (path.dirname(targetDir) !== path.resolve(teamDir) || path.basename(targetDir) !== slug) {
+    throw new Error(`skill path escaped team skills directory: ${slug}`);
+  }
+
+  let existingMarker: ManagedSkillMarker | null = null;
+  let targetExists = false;
+  try {
+    await fs.lstat(targetDir);
+    targetExists = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+  if (targetExists) {
+    await assertTreeSafeNoSymlinkOrSpecial(targetDir, `~/.anet/skills/${slug}`);
+    existingMarker = await readManagedSkillMarker(targetDir);
+    if (!existingMarker || existingMarker.slug !== slug) {
+      throw new Error(`已有同名技能：~/.anet/skills/${slug} 已存在且非 Hub 托管目录，拒绝覆盖`);
+    }
+    const existingReal = await fs.realpath(targetDir);
+    if (!pathIsUnder(existingReal, teamReal)) {
+      throw new Error(`skill ${slug} resolves outside ~/.anet/skills`);
+    }
+  }
+
+  const dests = opts.linkDests ?? teamSkillDests(opts.runtime, ctx);
+  const conflicts: string[] = [];
+  for (const dest of dests) {
+    const destTarget = path.join(dest.dir, slug);
+    let dst: Stats | null = null;
+    try {
+      dst = await fs.lstat(destTarget);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+    if (!dst) continue;
+    if (isDeviceOrSpecial(dst)) {
+      throw new Error(`${dest.label}/${slug}: device or special file is not allowed`);
+    }
+    if (!(await isOurTeamEntry(destTarget, teamDir))) {
+      conflicts.push(`已有同名技能：${dest.label}/${slug} 已存在用户技能，未覆盖`);
+    }
+  }
+  if (conflicts.length > 0 && opts.failOnRuntimeConflict !== false) {
+    throw new Error(conflicts.join("；"));
+  }
+
+  // 若本节点之前已显式单节点安装（origin === "install"），全网同步更新内容时保留 "install"，
+  // 避免关闭全网同步时误删管理员手动指定安装到本节点的技能。
+  const finalOrigin: ManagedSkillOrigin = existingMarker?.origin === "install" ? "install" : requestedOrigin;
+  let action: "installed" | "updated" | "unchanged" = existingMarker ? "updated" : "installed";
+
+  let unchanged = false;
+  if (
+    existingMarker &&
+    existingMarker.content_hash === verifiedHash &&
+    existingMarker.version === version &&
+    existingMarker.origin === finalOrigin &&
+    existingMarker.skill_id === skillId
+  ) {
+    try {
+      const skillFile = path.join(targetDir, "SKILL.md");
+      await assertNoSymlinkOrSpecial(skillFile, "file", `~/.anet/skills/${slug}/SKILL.md`);
+      const existingBytes = await fs.readFile(skillFile);
+      if (sha256Hex(existingBytes) === verifiedHash) {
+        unchanged = true;
+        action = "unchanged";
+      }
+    } catch {
+      unchanged = false;
+    }
+  }
+
+  if (!unchanged) {
+    const nonce = `${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+    const stageDir = path.join(teamDir, `.tmp-${slug}-${nonce}`);
+    await fs.mkdir(stageDir, { mode: 0o755 });
+    let promoted = false;
+    try {
+      const stagedSkillFile = path.join(stageDir, "SKILL.md");
+      const stagedMarkerFile = path.join(stageDir, HUB_MANAGED_MARKER);
+      const marker: ManagedSkillMarker = {
+        skill_id: skillId,
+        slug,
+        version,
+        content_hash: verifiedHash,
+        origin: finalOrigin,
+        updated_at: new Date().toISOString(),
+      };
+      await fs.writeFile(stagedSkillFile, input.content, { encoding: "utf8", mode: 0o644 });
+      await fs.writeFile(stagedMarkerFile, `${JSON.stringify(marker, null, 2)}\n`, { encoding: "utf8", mode: 0o644 });
+
+      // 落盘后二次复读校验 sha256 与文件类型，确认完全一致后再原子 rename。
+      await assertNoSymlinkOrSpecial(stagedSkillFile, "file", `${slug}/SKILL.md`);
+      await assertNoSymlinkOrSpecial(stagedMarkerFile, "file", `${slug}/${HUB_MANAGED_MARKER}`);
+      const diskBytes = await fs.readFile(stagedSkillFile);
+      const diskHash = sha256Hex(diskBytes);
+      if (diskHash !== verifiedHash) {
+        throw new Error(`staged content_hash verification failed for ${slug}`);
+      }
+      const stageReal = await fs.realpath(stageDir);
+      if (!pathIsUnder(stageReal, teamReal)) {
+        throw new Error(`staged directory escaped ~/.anet/skills: ${slug}`);
+      }
+
+      if (!targetExists) {
+        await fs.rename(stageDir, targetDir);
+        promoted = true;
+      } else {
+        await assertNoSymlinkOrSpecial(targetDir, "dir", `~/.anet/skills/${slug}`);
+        const backupDir = path.join(teamDir, `.old-${slug}-${nonce}`);
+        await fs.rename(targetDir, backupDir);
+        try {
+          await fs.rename(stageDir, targetDir);
+          promoted = true;
+        } catch (renameErr) {
+          await fs.rename(backupDir, targetDir).catch(() => {});
+          throw renameErr;
+        }
+        await safeRemoveDirNoFollow(backupDir).catch(() => {});
+      }
+    } finally {
+      if (!promoted) {
+        await safeRemoveDirNoFollow(stageDir).catch(() => {});
+      }
+    }
+  }
+
+  const srcReal = await fs.realpath(targetDir);
+  if (!pathIsUnder(srcReal, teamReal)) {
+    throw new Error(`installed skill ${slug} escaped ~/.anet/skills`);
+  }
+
+  const say = opts.say ?? { log() {}, warn() {} };
+  const linked_dirs: string[] = [];
+  const warnings: string[] = [...conflicts];
+  const hiddenBy = opts.runtime ? await projectHasSkill(opts.runtime, ctx, slug) : null;
+  if (hiddenBy) {
+    const w = `团队技能 ${slug} 被 ${hiddenBy}/${slug} 挡住`;
+    warnings.push(w);
+    say.warn(`[skills] ${w}`);
+  }
+  for (const dest of dests) {
+    await fs.mkdir(dest.dir, { recursive: true });
+    const destTarget = path.join(dest.dir, slug);
+    try {
+      if (!(await pathExists(destTarget))) {
+        await placeTeamLink(srcReal, destTarget);
+        linked_dirs.push(dest.label);
+        continue;
+      }
+      if (!(await isOurTeamEntry(destTarget, teamDir))) {
+        const w = `已有同名技能：${dest.label}/${slug} 已存在用户技能，未覆盖`;
+        if (!warnings.includes(w)) warnings.push(w);
+        say.warn(`[skills] ${w}`);
+        continue;
+      }
+      const pointed = await ourEntrySource(destTarget, teamDir);
+      if (pointed === srcReal && !(await hasTeamCopyMarker(destTarget))) {
+        linked_dirs.push(dest.label);
+        continue;
+      }
+      await removeOurEntry(destTarget);
+      await placeTeamLink(srcReal, destTarget);
+      linked_dirs.push(dest.label);
+    } catch (err) {
+      if (isRaceCode(err) && (await ourEntrySource(destTarget, teamDir)) === srcReal) {
+        linked_dirs.push(dest.label);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  return {
+    ok: true,
+    slug,
+    skill_id: skillId,
+    version,
+    content_hash: verifiedHash,
+    origin: finalOrigin,
+    action,
+    linked_dirs,
+    warnings,
+  };
+}
+
+export interface ManagedSkillUninstallOptions {
+  runtime?: string | null;
+  /** 为 true 时同时清理本机所有已知运行时目录下的对应托管链接（CLI 用）。 */
+  allRuntimes?: boolean;
+  linkDests?: TeamSkillDest[];
+  /** 若指定，仅当托管标记的 origin 一致时才卸载（例如 team_sync 清理时不误删 install）。 */
+  expectedOrigin?: ManagedSkillOrigin;
+}
+
+export interface ManagedSkillUninstallResult {
+  ok: true;
+  slug: string;
+  removed: boolean;
+  unlinked_dirs: string[];
+  warnings: string[];
+  skipped_reason?: string;
+}
+
+/**
+ * 安全卸载 ~/.anet/skills/<slug> 及对应运行时托管链接。
+ *
+ * 硬红线（#5989/#5991）：
+ *   1. 只卸载带合法 `.anet-hub-managed.json` 标记的目录，绝不删用户手写技能；
+ *   2. 删除前用 lstat 校验，绝不跟随软链接（不删软链指向的目标）；
+ *   3. 运行时目录下仅移除指向 ~/.anet/skills 的托管链接/标记副本，绝不动用户手写技能。
+ */
+export async function uninstallManagedSkill(
+  slug: unknown,
+  ctx: SkillContext,
+  opts: ManagedSkillUninstallOptions = {},
+): Promise<ManagedSkillUninstallResult> {
+  if (!isValidManagedSkillSlug(slug)) {
+    throw new Error(`invalid skill slug: must match ${MANAGED_SKILL_SLUG_RE.source}`);
+  }
+  const teamDir = teamSkillsDir(ctx);
+  const targetDir = path.join(teamDir, slug);
+  if (path.dirname(targetDir) !== path.resolve(teamDir) || path.basename(targetDir) !== slug) {
+    throw new Error(`skill path escaped team skills directory: ${slug}`);
+  }
+
+  const dests = opts.linkDests ?? (opts.allRuntimes ? allKnownTeamSkillDests(ctx) : teamSkillDests(opts.runtime, ctx));
+  const sweepLinks = async (): Promise<string[]> => {
+    const unlinked: string[] = [];
+    for (const dest of dests) {
+      const destTarget = path.join(dest.dir, slug);
+      if (!(await pathExists(destTarget))) continue;
+      if (!(await isOurTeamEntry(destTarget, teamDir))) continue;
+      await removeOurEntry(destTarget);
+      unlinked.push(dest.label);
+    }
+    return unlinked;
+  };
+
+  let st: Stats | null = null;
+  try {
+    st = await fs.lstat(targetDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+
+  if (!st) {
+    const unlinked_dirs = await sweepLinks();
+    return { ok: true, slug, removed: false, unlinked_dirs, warnings: [] };
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`拒绝卸载符号链接：~/.anet/skills/${slug}`);
+  }
+  if (isDeviceOrSpecial(st) || !st.isDirectory()) {
+    throw new Error(`拒绝卸载非目录项：~/.anet/skills/${slug}`);
+  }
+
+  const marker = await readManagedSkillMarker(targetDir);
+  if (!marker || marker.slug !== slug) {
+    throw new Error(`~/.anet/skills/${slug} 不是 Hub 托管目录，拒绝删除用户手写技能`);
+  }
+  if (opts.expectedOrigin && marker.origin !== opts.expectedOrigin) {
+    return {
+      ok: true,
+      slug,
+      removed: false,
+      unlinked_dirs: [],
+      warnings: [],
+      skipped_reason: `origin_mismatch:${marker.origin}`,
+    };
+  }
+
+  const teamReal = await realpathOrNull(teamDir);
+  const targetReal = await realpathOrNull(targetDir);
+  if (!teamReal || !targetReal || !pathIsUnder(targetReal, teamReal)) {
+    throw new Error(`skill ${slug} resolves outside ~/.anet/skills`);
+  }
+
+  await safeRemoveDirNoFollow(targetDir);
+  const unlinked_dirs = await sweepLinks();
+  return { ok: true, slug, removed: true, unlinked_dirs, warnings: [] };
+}
+
 export async function teamSkillWarnings(runtime: string | null | undefined, ctx: SkillContext): Promise<string[]> {
-  const dest = teamSkillDest(runtime, ctx);
-  if (!dest) return [];
+  const dests = teamSkillDests(runtime, ctx);
+  if (dests.length === 0) return [];
   const teamDir = teamSkillsDir(ctx);
   const warnings: string[] = [];
-  for (const { name } of await teamSkillSources(teamDir)) {
-    const hiddenBy = await projectHasSkill(runtime, ctx, name);
-    if (hiddenBy) warnings.push(`团队技能 ${name} 被 ${hiddenBy}/${name} 挡住`);
-    const target = path.join(dest.dir, name);
-    if (await pathExists(target) && !(await isOurTeamEntry(target, teamDir))) {
-      warnings.push(`团队技能 ${name} 未覆盖 ${dest.label}/${name}：目标已存在，且不是指向团队目录的链接`);
+  const shadowedWarned = new Set<string>();
+  const sources = await teamSkillSources(teamDir);
+  for (const dest of dests) {
+    for (const { name } of sources) {
+      if (!shadowedWarned.has(name)) {
+        const hiddenBy = await projectHasSkill(runtime, ctx, name);
+        if (hiddenBy) {
+          shadowedWarned.add(name);
+          warnings.push(`团队技能 ${name} 被 ${hiddenBy}/${name} 挡住`);
+        }
+      }
+      const target = path.join(dest.dir, name);
+      if (await pathExists(target) && !(await isOurTeamEntry(target, teamDir))) {
+        warnings.push(`团队技能 ${name} 未覆盖 ${dest.label}/${name}：目标已存在，且不是指向团队目录的链接`);
+      }
     }
   }
   return warnings;
