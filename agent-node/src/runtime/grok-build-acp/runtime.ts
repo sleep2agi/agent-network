@@ -143,6 +143,12 @@ export interface GrokAcpTurnOptions {
   mcpServers?: AcpMcpServerEntry[];
   onSession?: (sessionId: string) => void | Promise<void>;
   onEvent?: (event: GrokAcpNotification, state: GrokTurnState) => void;
+  /** #5995 — 启动/握手各阶段回调，消除 ACP 启动黑盒。 */
+  onPhase?: (phase: "spawning" | "connecting" | "loading_session" | "setting_model" | "prompting") => void;
+  /** #5995 — 仅在 session/prompt 期间且非历史回放的 session/update 原始 update 对象。 */
+  onLiveUpdate?: (update: Record<string, unknown>) => void;
+  /** #5995 — 当用户发起 stop 时返回 true，阻止容量重试循环继续休眠重试。 */
+  shouldSuppressRetry?: () => boolean;
   /** Exact session/prompt request entered the ACP client. */
   onSubmitted?: () => void;
   /** Exact session/prompt response completed. Session-wide notifications alone are insufficient. */
@@ -300,6 +306,12 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
       }
     }
     reduceGrokAcpNotification(state, msg, { ignoreTurnUpdates: !acceptingPromptUpdates });
+    if (acceptingPromptUpdates && msg?.method === "session/update") {
+      const p: any = (msg as any)?.params;
+      if (p?._meta?.isReplay !== true && p?.update && typeof p.update === "object") {
+        opts.onLiveUpdate?.(p.update as Record<string, unknown>);
+      }
+    }
     opts.onEvent?.(msg, state);
   };
   client.on("notification", onNotification);
@@ -320,6 +332,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
   if (opts.onStderr) client.on("stderr", onStderr);
 
   try {
+    opts.onPhase?.("spawning");
     client.start({ cwd: opts.cwd, env: childEnv, binary: opts.binary, model: opts.model, argv: opts.argv, nodeDir: opts.nodeDir, warn: opts.warn });
 
     // #205 RFC-021 Path A — request Grok backend tools (X search, video
@@ -378,6 +391,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
     // all three handshake requests inherited the 300s prompt timeout, so
     // a wedged `initialize` would burn the full prompt window before the
     // operator saw a failure signal.
+    opts.onPhase?.("connecting");
     const init = await client.request<InitializeResponse>("initialize", initParams, handshakeTimeoutMs);
     const authMethod = selectAuthMethod(init, childEnv, opts.authMethodPreference, opts.runtimeLabel ?? "grok");
     await client.request("authenticate", { methodId: authMethod, meta: { headless: true } }, handshakeTimeoutMs);
@@ -395,6 +409,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
     const sessionExtra = _hintEnabled
       ? { _meta: { "x.ai/requestedBackendTools": BACKEND_TOOLS_HINT } }
       : {};
+    opts.onPhase?.("loading_session");
     const session = opts.sessionId
       ? await client.request<SessionResponse>("session/load", { sessionId: opts.sessionId, cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs)
       : await client.request<SessionResponse>("session/new", { cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs);
@@ -406,6 +421,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
     await opts.onSession?.(sessionId);
 
     // #1958 — pin the session to the configured model and verify the readback.
+    opts.onPhase?.("setting_model");
     const modelCheck = await applyConfiguredModel(client, sessionId, session, state, opts, handshakeTimeoutMs);
 
     // #211 — session/prompt is the only unbounded request in this flow
@@ -431,6 +447,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
         const activeTurn: ActiveAcpTurn = { client, sessionId, runtime: "acp" };
         setActiveAcpTurn(activeTurn);
         try {
+          opts.onPhase?.("prompting");
           const promptRequest = client.requestWithIdleTimeout("session/prompt", {
             sessionId,
             prompt: [{ type: "text", text: opts.prompt }],
@@ -443,6 +460,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
         opts.onConsumed?.();
         break;
       } catch (error) {
+        if (opts.shouldSuppressRetry?.()) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const decision = capacityRetryDecision(capacityRetries, message, state.toolCalls > toolsAtStart);
         if (decision.action !== "retry") {

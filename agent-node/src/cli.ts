@@ -1738,6 +1738,18 @@ import { applyNodeCodexHome, resolveNodeCodexHome } from "./codex-home-enforce";
 import { applyReasoningEffortToCodexHome, isReasoningEffortValue } from "./runtime/codex-reasoning-effort.js";
 import { installTeamSkills } from "./runtime/node-skills";
 import { createTeamSkillsSyncController } from "./runtime/team-skills-sync";
+import {
+  createLocalStreamBus,
+  emitAcpUpdateToBus,
+  emitClaudeMessageToBus,
+  emitCodexEventToBus,
+} from "./runtime/local-ipc-bus";
+import {
+  startLocalIpcServer,
+  type LocalIpcControlResult,
+  type LocalIpcErrorCode,
+  type LocalIpcServerHandle,
+} from "./runtime/local-ipc-server";
 import { classifyModelAuthError, copresenceTmuxSession, createCodexHealthMonitor, describeModelAuthBlock, gateStatusOnModelAuth, healthIntervalFromEnv, ModelAuthTracker, probeAppServerWs, type NodeHealthReport } from "./runtime/codex-health";
 import { probeWindowsTuiHealth, readWindowsTuiIdentity } from "./runtime/windows-tui-health";
 import { systemdSupervisionSnapshot } from "./runtime/systemd-supervision-snapshot.js";
@@ -1886,6 +1898,8 @@ let currentClaudeAbort: AbortController | null = null;
 const userClaudeAbort = Object.assign(new Error("Claude turn was interrupted"), { name: "AbortError" });
 // Only actual runtime executions enter this set, not tasks waiting on thinkQueue.
 const activeStopTurns = new Set<UserStoppedTurn>();
+// #5995 — 本机 IPC `stop` 命令置 true，打断当前在飞轮次并阻止该任务内部自动重试（绝不杀 agent-node 自身）。
+let suppressActiveTurnRetries = false;
 
 const agyCatalogCache = RUNTIME === "antigravity"
   ? (() => {
@@ -2077,6 +2091,40 @@ const teamSkillsSync = createTeamSkillsSyncController({
 void teamSkillsSync.syncNow().catch((e: any) => {
   warn(`[team-skills] startup sync failed (${e?.message ?? e}); continuing without it`);
 });
+// #5995 — 本机私有 IPC v1（macOS/Linux 0600 Unix socket + 0600 随机 token；Windows fail-closed）。
+// 完全不依赖 Hub SSE 连接状态：即使公网断连，本机实时过程流与停止/打断控制仍可用。
+const localStreamBus = createLocalStreamBus({
+  getKnownSecrets: () => [AUTH_TOKEN],
+  env: process.env,
+});
+let localIpcServer: LocalIpcServerHandle | null = null;
+if (NODE_ID && (nodeSecretsDir || NODE_DIR) && fileConfig.role !== "host_supervisor") {
+  void startLocalIpcServer({
+    nodeId: NODE_ID,
+    networkId: NETWORK_ID || null,
+    hubUrl: COMMHUB_URL,
+    runtime: RUNTIME,
+    nodeDir: nodeSecretsDir || NODE_DIR,
+    bus: localStreamBus,
+    capabilities: () => {
+      const caps = turnControlCapabilities();
+      return {
+        interrupt: caps.turn_interrupt_capable,
+        stop: caps.turn_interrupt_capable,
+        steer: caps.turn_steer_capable,
+      };
+    },
+    onControl: ({ mode }) => executeLocalControl(mode),
+    log,
+    warn,
+  })
+    .then((handle) => {
+      localIpcServer = handle;
+    })
+    .catch((e: any) => {
+      warn(`[local-ipc] startup skipped (${e?.message ?? e}); desktop falls back to Hub`);
+    });
+}
 function adoptionDeps() {
   return { callCommHub, workDir: process.cwd(), home: process.env.HOME || "", hubUrl: COMMHUB_URL,
     networkId: NETWORK_ID, uid: process.getuid?.() ?? -1, daemonEnv: process.env,
@@ -4255,10 +4303,12 @@ async function processWithClaude(
         try {
           const messages = query({ prompt, options });
           const resultTracker = createClaudeResultTracker<{ m: any; cls: NonNullable<ReturnType<typeof classifyRuntimeResult>> }>();
+          localStreamBus.emitPhase("spawning");
           evidence?.submitted();
           for await (const message of messages) {
             evidence?.consumed();
             const m = message as any;
+            emitClaudeMessageToBus(localStreamBus, m);
             if (m.type === "stream_event" && m.event?.type === "content_block_delta"
                 && m.event.delta?.type === "text_delta" && typeof m.event.delta.text === "string") {
               stoppedPartial += m.event.delta.text;
@@ -4542,6 +4592,10 @@ async function processWithClaude(
         break;
       }
 
+      if (suppressActiveTurnRetries) {
+        log(`[claude] stop requested; suppressing automatic retry`);
+        break;
+      }
       if (attempt < CLAUDE_MAX_RETRIES) {
         // Exponential backoff 4s, 8s + 0-1s jitter. Jitter spreads herd
         // retries across the vendor's recovering queue.
@@ -4780,13 +4834,16 @@ async function processWithCodex(
     // cancellation cleanly when the deadline fires.
     const outcome = await withTimeout(
       async (signal) => {
+        localStreamBus.emitPhase("connecting");
         const { events } = await codexThread.runStreamed(input, { signal });
+        localStreamBus.emitPhase("prompting");
         evidence?.submitted();
         let finalResponse = "";
         let usage: any = null;
         let itemCount = 0;
         for await (const ev of events) {
           evidence?.consumed();
+          emitCodexEventToBus(localStreamBus, ev);
           evSeen++;
           lastEvAt = Date.now();
           if (ev.type === "item.started") {
@@ -5619,6 +5676,8 @@ async function processWithCodexAppServer(
     interactiveDashboardTask: steerIfExternalTurn,
     log,
     onActivity: (event) => {
+      if (event.kind === "agent_delta") localStreamBus.emitPhase("streaming", taskId);
+      else if (event.kind === "item_started") localStreamBus.emitPhase("running_tool", taskId);
       if (!followUpOwnerTurnId || event.turnId === followUpOwnerTurnId)
         evidence?.activity({ taskId: event.taskId, threadId: session.bridge.getThreadId(), turnId: event.turnId });
       const now = Date.now();
@@ -5745,9 +5804,16 @@ async function processWithAntigravity(
     // 每轮任务都是全新 session/new，agy 节点没有跨任务记忆，和 claude(claudeSessionId) /
     // grok ACP 模式(grokSessionId)不一致。续会话、写回同一份 config.json，和那两个一样的机制。
     onSession: (newSessionId: string) => { agySessionId = newSessionId; writebackSession(newSessionId); },
+    onPhase: (phase) => localStreamBus.emitPhase(phase),
+    onLiveUpdate: (update) => emitAcpUpdateToBus(localStreamBus, update),
+    shouldSuppressRetry: () => suppressActiveTurnRetries,
     onSubmitted: evidence?.submitted,
     onConsumed: evidence?.consumed,
-    onStderr: (line) => { observeInteractivePrompt(line); debug(`[agy-stderr] ${line}`); },
+    onStderr: (line) => {
+      observeInteractivePrompt(line);
+      localStreamBus.emit("stdout", { stream: "stderr", text: line });
+      debug(`[agy-stderr] ${line}`);
+    },
     nodeDir: nodeSecretsDir || NODE_DIR || undefined,
     managedChildEnv: ownedManagedChildEnv(),
     warn,
@@ -5781,7 +5847,7 @@ async function processWithAntigravity(
     if (failedSession) {
       clearAgySession(`turn failed (${String(e?.message || e).slice(0, 80)})`);
     }
-    if (firstSessionId) {
+    if (firstSessionId && !suppressActiveTurnRetries) {
       warn(`[antigravity] resumed session failed (${e?.message || e}); retrying once with a fresh session`);
       const result = await runOnce(undefined);
       recordAgyModel(result);
@@ -6000,6 +6066,9 @@ async function processWithGrok(
         defaultMs: 15000,
       }).valueMs,
       onSession: (newSessionId) => writebackGrokSession(newSessionId),
+      onPhase: (phase) => localStreamBus.emitPhase(phase),
+      onLiveUpdate: (update) => emitAcpUpdateToBus(localStreamBus, update),
+      shouldSuppressRetry: () => suppressActiveTurnRetries,
       nodeDir: nodeSecretsDir || NODE_DIR || undefined,
       managedChildEnv: ownedManagedChildEnv(),
       warn,
@@ -6029,6 +6098,7 @@ async function processWithGrok(
       // a failure shape nobody has classified yet is never made quiet.
       onStderr: (line) => {
         observeInteractivePrompt(line);
+        localStreamBus.emit("stdout", { stream: "stderr", text: line });
         const emission = stderrAggregator.observe(line);
         if (!emission) return;
         if (emission.level === "warn") warn(emission.line);
@@ -7259,6 +7329,9 @@ async function processTask(
     }
   }
   activeTurnDepth++;
+  suppressActiveTurnRetries = false;
+  const turnStartedAt = Date.now();
+  localStreamBus.emit("turn_state", { state: "started" }, taskId);
   activeTurnTask = hubStatusTask(runtimeTask); // board668-inflight-task
   await reportStatus("working", activeTurnTask).catch(() => {});
 
@@ -7318,6 +7391,7 @@ async function processTask(
     debug,
   });
   const stopTurn = new UserStoppedTurn(taskId);
+  let wasInterrupted = false;
   try {
     // Every inbound network task must be visible in the shared Grok TUI. A2
     // delegation is intentionally human-only, so the legacy network-side
@@ -7326,7 +7400,10 @@ async function processTask(
       || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn);
   } catch (err: any) {
     const stopped = await stopTurn.reply(err);
-    if (stopped) return stopped;
+    if (stopped) {
+      wasInterrupted = true;
+      return stopped;
+    }
     // #2028 —— 保留结构化失败码：重放门按码判断，不靠被压平后的回复文本。
     runtimeFailureCode = typeof err?.code === "string" ? err.code : null;
     if (err?.code === "codex_task_skipped") {
@@ -7353,6 +7430,9 @@ async function processTask(
     error(`✗ ${err.message}`);
     }
   } finally {
+    const finalTurnState = wasInterrupted ? "interrupted" : failed ? "failed" : "completed";
+    localStreamBus.emit("turn_state", { state: finalTurnState, duration_ms: Date.now() - turnStartedAt }, taskId);
+    suppressActiveTurnRetries = false;
     activeTurnDepth = Math.max(0, activeTurnDepth - 1);
     if (activeTurnDepth === 0) {
       activeTurnTask = null;
@@ -7592,6 +7672,74 @@ async function ackAndRecordConsumed(msg: any, label: string): Promise<void> {
 // 串行 lane 会被正在跑的回合占住（await 整个 model turn），于是 interrupt 要等回合
 // 跑完才被取到 → interrupted:false（没东西可停了）。这里抽出来，让 SSE 侧在
 // 收到 control 事件时立刻并发调用，不等回合结束。
+/** #5332 / #5995 — Hub control=interrupt 与本机 IPC interrupt/stop 共用的底层打断执行器。 */
+async function executeTurnInterrupt(mode: "interrupt" | "stop" = "interrupt"): Promise<{
+  ok: boolean;
+  interrupted?: boolean;
+  reason?: string;
+  detail?: string;
+}> {
+  if (mode === "stop") {
+    suppressActiveTurnRetries = true;
+  }
+  const claudeAbort = currentClaudeAbort;
+  const codexBridge = RUNTIME === "codex-app-server" ? codexAppServerSessionManager.current()?.bridge : undefined;
+  const codexTurnId = codexBridge?.getActiveTurnId();
+  const turn = activeStopTurns.size === 1 ? activeStopTurns.values().next().value : undefined;
+  const interrupt = async () => RUNTIME === "claude"
+    ? (claudeAbort && !claudeAbort.signal.aborted ? (claudeAbort.abort(userClaudeAbort), { ok: true as const, interrupted: true as const }) : { ok: false as const, interrupted: false as const, reason: "no_active_turn" })
+    : (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"))
+    ? cancelActiveAcpTurn()
+    : RUNTIME === "grok" || RUNTIME === "codex"
+    // 这些运行方式没有停止通道：如实说不支持，不借用 OpenCode 的通道去试。
+    ? { ok: false as const, interrupted: false as const, reason: "not_supported" }
+    : RUNTIME === "codex-app-server"
+    ? await (async () => {
+        // #5332 —— codex app-server 协议有 turn/interrupt；没有在飞会话就明确回 no_active_turn
+        if (!codexBridge) return { ok: false as const, interrupted: false as const, reason: "no_active_turn" };
+        return await codexBridge.interruptActiveTurn(codexTurnId);
+      })()
+    : await interruptCurrentTurn({
+      readEndpoint: () => {
+        const ep = readOpenCodeV2CatalogEndpoint(NODE_DIR) ?? readOpenCodeV2CatalogEndpoint(process.cwd());
+        if (ep) return { url: ep.url, authorization: ep.authorization };
+        // No record (never written on Windows): the node's own shared-Server configuration.
+        return sharedServerInterruptEndpoint(fileConfig, (passwordFile) => {
+          assertPrivateFile(passwordFile, "Shared OpenCode Server password file must be a private regular file");
+          return readFileSync(passwordFile, "utf8");
+        });
+      },
+      sessionId: () => opencodeSessionId ?? null,
+    });
+  // For Codex, bind to the runtime-confirmed turn, never a queued task.
+  const owners = RUNTIME === "codex-app-server"
+    ? [...activeStopTurns].filter(candidate => !!codexTurnId && candidate.codexTurnId === codexTurnId)
+    : turn ? [turn] : [];
+  const receipt = Promise.resolve().then(interrupt);
+  return owners.length
+    ? (await Promise.all(owners.map(owner => owner.interrupt(() => receipt))))[0]
+    : await receipt;
+}
+
+async function executeLocalControl(mode: "interrupt" | "stop"): Promise<LocalIpcControlResult> {
+  const out = await executeTurnInterrupt(mode);
+  if (out.ok) {
+    return { ok: true, interrupted: Boolean(out.interrupted), reason: null };
+  }
+  const code: LocalIpcErrorCode = out.reason === "not_supported"
+    ? "not_supported"
+    : out.reason === "no_active_turn"
+      ? "no_active_turn"
+      : "internal_error";
+  return {
+    ok: false,
+    interrupted: false,
+    code,
+    reason: out.reason ?? code,
+    error: out.reason ?? "control command failed",
+  };
+}
+
 async function processControlInstruction(msg: any): Promise<void> {
   if (inflightMessageIds.has(msg.id)) return; // 并发路径与串行 fallback 竞态：只处理一次
   // 已经处理过的 control 行又被取到（串行通道在 ack 生效前就读到了它，或上次 ack 没成功）：
@@ -7608,46 +7756,7 @@ async function processControlInstruction(msg: any): Promise<void> {
       await ackMessage(msg.id);
       return;
     }
-    // #5332 —— claude：直接 abort 当前尝试（AbortController 已在 processWithClaude 里注册）。
-    // 没有在飞的尝试 ⇒ 明确回 no_active_turn，不假装成功。
-    // 统一附带 interrupted: boolean（与 OpenCode 回执契约对齐，供 App replyProvesInterrupted 判定）。
-    const claudeAbort = currentClaudeAbort;
-    const codexBridge = RUNTIME === "codex-app-server" ? codexAppServerSessionManager.current()?.bridge : undefined;
-    const codexTurnId = codexBridge?.getActiveTurnId();
-    const turn = activeStopTurns.size === 1 ? activeStopTurns.values().next().value : undefined;
-    const interrupt = async () => RUNTIME === "claude"
-      ? (claudeAbort && !claudeAbort.signal.aborted ? (claudeAbort.abort(userClaudeAbort), { ok: true as const, interrupted: true as const }) : { ok: false as const, interrupted: false as const, reason: "no_active_turn" })
-      : (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"))
-      ? cancelActiveAcpTurn()
-      : RUNTIME === "grok" || RUNTIME === "codex"
-      // 这些运行方式没有停止通道：如实说不支持，不借用 OpenCode 的通道去试。
-      ? { ok: false as const, interrupted: false as const, reason: "not_supported" }
-      : RUNTIME === "codex-app-server"
-      ? await (async () => {
-          // #5332 —— codex app-server 协议有 turn/interrupt；没有在飞会话就明确回 no_active_turn
-          if (!codexBridge) return { ok: false as const, interrupted: false as const, reason: "no_active_turn" };
-          return await codexBridge.interruptActiveTurn(codexTurnId);
-        })()
-      : await interruptCurrentTurn({
-        readEndpoint: () => {
-          const ep = readOpenCodeV2CatalogEndpoint(NODE_DIR) ?? readOpenCodeV2CatalogEndpoint(process.cwd());
-          if (ep) return { url: ep.url, authorization: ep.authorization };
-          // No record (never written on Windows): the node's own shared-Server configuration.
-          return sharedServerInterruptEndpoint(fileConfig, (passwordFile) => {
-            assertPrivateFile(passwordFile, "Shared OpenCode Server password file must be a private regular file");
-            return readFileSync(passwordFile, "utf8");
-          });
-        },
-        sessionId: () => opencodeSessionId ?? null,
-      });
-    // For Codex, bind to the runtime-confirmed turn, never a queued task.
-    const owners = RUNTIME === "codex-app-server"
-      ? [...activeStopTurns].filter(candidate => !!codexTurnId && candidate.codexTurnId === codexTurnId)
-      : turn ? [turn] : [];
-    const receipt = Promise.resolve().then(interrupt);
-    const out = owners.length
-      ? (await Promise.all(owners.map(owner => owner.interrupt(() => receipt))))[0]
-      : await receipt;
+    const out = await executeTurnInterrupt("interrupt");
     log(`[control] interrupt → ${JSON.stringify(out)}`);
     handledControlIds.add(msg.id);
     try {
@@ -10449,6 +10558,7 @@ const shutdown = async () => {
   ownerScheduleConsumer?.stop();
   stopRulesFilePolling();
   teamSkillsSync.stop();
+  await localIpcServer?.stop().catch(() => {});
   sideThreadNodeRuntime?.close();
   sideThreadOwnedSession?.client.close();
   sideThreadOwnedSession?.proc?.kill("SIGTERM");
