@@ -5060,6 +5060,11 @@ async function skillCommand() {
       }
       const linked = result.linked_dirs.length > 0 ? ` (linked: ${result.linked_dirs.join(", ")})` : "";
       console.log(`Installed ${result.slug}@${result.version} [${result.action}] -> ~/.anet/skills/${result.slug}${linked}`);
+      if (result.runtime_skill_scope === "host_shared" && result.shared_runtime) {
+        console.log(`Scope: host_shared (shared_runtime=${result.shared_runtime} — shared by all ${result.shared_runtime} nodes and local CLI on this machine)`);
+      } else {
+        console.log(`Scope: ${result.runtime_skill_scope}`);
+      }
       for (const w of result.warnings) console.error(`[anet] Warning: ${w}`);
     } catch (e: any) {
       console.error(`[anet] ${e?.message || e}`);

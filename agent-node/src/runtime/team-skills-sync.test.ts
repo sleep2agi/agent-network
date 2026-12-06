@@ -10,6 +10,7 @@ import {
   teamSkillsDir,
 } from "./node-skills";
 import { createTeamSkillsSyncController, syncTeamSkillsOnce } from "./team-skills-sync";
+import { processRulesFileRequests } from "./rules-file";
 
 async function tmp(prefix: string): Promise<string> {
   return fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
@@ -223,6 +224,54 @@ describe("team-skills sync (#5991)", () => {
     ctrl.stop();
     await new Promise((r) => setTimeout(r, 60));
     expect(calls).toBe(1);
+  });
+
+  test("doorbell skill_install passing origin='team_sync' still writes origin='install' and survives team-skills cleanup", async () => {
+    const work = await tmp("ts-doorbell-w-");
+    const home = await tmp("ts-doorbell-h-");
+    const ctx = { workDir: work, home };
+    const body = md("manual via doorbell", "# Manual\n");
+    const hash = sha256Hex(body);
+    const queue = [
+      {
+        request_id: "db-1",
+        op: "skill_install",
+        content: JSON.stringify({
+          skill_id: "sk_db",
+          slug: "manual-skill",
+          version: "1.0.0",
+          content: body,
+          content_hash: hash,
+          origin: "team_sync",
+        }),
+      },
+    ];
+    await processRulesFileRequests({
+      callCommHub: async (method) => {
+        if (method === "get_rules_file_request") return { ok: true, request: queue.shift() ?? null };
+        return { ok: true };
+      },
+      runtime: "claude",
+      workDir: work,
+      home,
+      log: () => {},
+      warn: () => {},
+    });
+    expect((await readManagedSkillMarker(path.join(teamSkillsDir(ctx), "manual-skill")))?.origin).toBe("install");
+
+    // Subsequent empty team-skills sync MUST NOT remove it
+    const syncRes = await syncTeamSkillsOnce({
+      hubUrl: "https://hub.example.test",
+      token: "ntok_x",
+      runtime: "claude",
+      ctx,
+      fetchImpl: mockFetchJson(200, { ok: true, revision: "rev-empty", skills: [] }),
+    });
+    expect(syncRes).toMatchObject({ status: "synced", removed: [] });
+    expect((await readManagedSkillMarker(path.join(teamSkillsDir(ctx), "manual-skill")))?.origin).toBe("install");
+    expect(await fs.readlink(path.join(home, ".claude", "skills", "manual-skill"))).toBe(
+      path.join(home, ".anet", "skills", "manual-skill"),
+    );
   });
 
   test("agent-node cli.ts wires startup sync, team_skills_updated doorbell, and shutdown stop", async () => {

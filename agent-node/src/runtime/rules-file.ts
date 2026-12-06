@@ -214,7 +214,10 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
               : typeof parsed.sha256 === "string"
                 ? parsed.sha256
                 : undefined,
-            origin: parsed.origin === "team_sync" ? "team_sync" : "install",
+            // 门铃按节点安装一律强制 origin="install"（忽略 payload 里任何 origin 字段），
+            // 防止下次全网同步清理 team_sync 时误删管理员手动安装的技能；
+            // 只有 team-skills-sync 主动拉取路径才写 origin="team_sync"。
+            origin: "install",
           },
           { workDir: deps.workDir, home: deps.home, codexHome: deps.codexHome ?? process.env.CODEX_HOME },
           {
@@ -231,7 +234,9 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           exists: true,
           content: JSON.stringify(r),
         });
-        deps.log(`[skills] installed ${r.slug}@${r.version} action=${r.action} linked=${r.linked_dirs.join(",") || "none"} (${req.request_id})`);
+        deps.log(
+          `[skills] installed ${r.slug}@${r.version} action=${r.action} scope=${r.runtime_skill_scope} linked=${r.linked_dirs.join(",") || "none"} (${req.request_id})`,
+        );
       } else if (req.op === "skill_uninstall") {
         const raw = typeof req.content === "string" ? req.content.trim() : "";
         let slug: unknown = raw;
