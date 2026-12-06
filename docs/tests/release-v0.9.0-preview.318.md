@@ -27,7 +27,7 @@ bun add -g @sleep2agi/commhub-server@0.9.0-preview.318
 
 ## 生产升级步骤（.316 → .318）
 
-1. 离线预装至 `/home/vansin/.commhub/runtime-0-9-0-preview-318` 并在独立临时端口完成 smoke test；
+1. 离线预装至 `~/.commhub/runtime-0-9-0-preview-318` 并在独立临时端口完成 smoke test；
 2. 执行 WAL 一致性全量备份（`VACUUM INTO backup-before-318-<TS>.db` + `PRAGMA quick_check`）；
-3. 备份 `/home/vansin/.local/bin/hub-daemon.sh`，将 `HUB_RUNTIME_DIR` 切换至 `runtime-0-9-0-preview-318`（保留 `runtime-0-9-0-preview-316` 为回滚目标）并重启 `commhub-hub`；
+3. 备份 `~/.local/bin/hub-daemon.sh`，将 `HUB_RUNTIME_DIR` 切换至 `runtime-0-9-0-preview-318`（保留 `runtime-0-9-0-preview-316` 为回滚目标）并重启 `commhub-hub`；
 4. 核验 `/health`、`event_loop.stall_count`、错误日志与实测接口。
