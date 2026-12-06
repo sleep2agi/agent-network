@@ -100,6 +100,8 @@ describe("secretReasonFor (pure deny rules)", () => {
     "auth.json", "codex/auth.json", "credentials", "aws/credentials.json", "store.p12", "cert.pfx",
     ".npmrc", "user.npmrc", ".netrc", ".git-credentials",
     ".anet/config.json", ".anet/nodes/demo-node/config.json", ".anet/config.json.bak-20260101",
+    ".anet/nodes/demo-node/secrets.env", ".anet/nodes/demo-node/vault-grants.json",
+    ".anet/nodes/demo-node/local-ipc.json", ".anet/nodes/demo-node/local-ipc.json.tmp-1",
     ".git", ".git/config", "sub/.git/HEAD",
     "codex-home", "nodes/x/codex-home/sessions/r.jsonl", ".codex/auth", ".grok/session.json", ".claude/settings.local.json",
     ".ssh/known_hosts", ".gnupg/pubring.kbx", ".aws/config",
@@ -107,6 +109,7 @@ describe("secretReasonFor (pure deny rules)", () => {
   const fine = [
     "README.md", "src/environment.ts", "src/env.ts", "keys.ts", "monkey.ts", "identity.md", "src/id.ts",
     "config.json", "configs/config.json", "app/config.json", ".anet/nodes/demo-node/run.log",
+    "local-ipc.json", "docs/vault-grants.json",
     "docs/credential-rotation.md", "node_modules/pkg/index.js", ".github/workflows/ci.yml", "package.json",
   ];
   for (const p of secret) test(`secret: ${p}`, () => expect(secretReasonFor(p)).toBe("secret"));
@@ -116,6 +119,9 @@ describe("secretReasonFor (pure deny rules)", () => {
     expect(secretReasonFor("notes.md", "/home/user/.claude/projects/p")).toBe("secret");
     expect(secretReasonFor("", "/home/user/.codex")).toBe("secret");
     expect(secretReasonFor("config.json", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
+    expect(secretReasonFor("secrets.env", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
+    expect(secretReasonFor("local-ipc.json", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
+    expect(secretReasonFor("vault-grants.json", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
     expect(secretReasonFor("run.log", "/srv/demo/.anet/nodes/demo-node")).toBeNull();
     // A work dir that happens to be named like a secret file is still browsable.
     expect(secretReasonFor("", "/srv/credentials-service")).toBeNull();
