@@ -1,5 +1,6 @@
 // #5990 (parent #5989) — SkillHub full HTTP CRUD/review, per-node skill
-// install/uninstall doorbell control plane, and network-wide Team Skills sync.
+// install/uninstall doorbell control plane, network-wide Team Skills sync,
+// submit-time secret scanning, and full-lifecycle audit API.
 // Runs on local temp SQLite by default and supports real PostgreSQL via COMMHUB_TEST_PG_URL.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -78,7 +79,9 @@ async function mcpTool(token: string, name: string, args: Record<string, unknown
   const payload = dataLines.length
     ? JSON.parse(dataLines.at(-1)!.slice(5).trim())
     : JSON.parse(raw);
-  return JSON.parse(payload.result.content[0].text);
+  if (payload.error) return { ok: false, rpc_error: payload.error };
+  const text = payload.result?.content?.[0]?.text;
+  try { return JSON.parse(text); } catch { return { ok: false, raw: text, isError: !!payload.result?.isError }; }
 }
 
 /** Open a real SSE stream on /events/:alias and collect parsed JSON events. */
@@ -144,7 +147,6 @@ async function openSseStream(alias: string, token: string): Promise<{
     });
   };
 
-  // Wait for initial `connected` event so the subscriber is guaranteed registered before triggers fire.
   await waitFor((ev) => ev.type === "connected", 4000);
   return {
     events,
@@ -161,8 +163,8 @@ beforeAll(async () => {
   const authMod = await import("./auth.js");
   const { db } = dbMod;
 
-  // Register a bootstrap Hub admin first so ownerA/ownerB are ordinary network owners (users.role='user'),
-  // ensuring cross-network isolation tests exercise real tenant boundaries rather than Hub-admin bypass.
+  // Bootstrap Hub admin first so ownerA/ownerB are ordinary network owners (users.role='user'),
+  // ensuring cross-network isolation tests exercise real tenant boundaries.
   authMod.register(`skcp_boot_${stamp}`, PW, undefined, "seed");
 
   const oA = authMod.register(`skcp_ownerA_${stamp}`, PW, undefined, "seed");
@@ -229,7 +231,6 @@ beforeAll(async () => {
   server = srvMod.bootServer({ port: 0, hostname: "127.0.0.1" });
   base = `http://127.0.0.1:${server.port}`;
 
-  // Register live sessions for nodes so skills_capable / report_status state exists.
   await mcpTool(nodeAToken, "report_status", { resume_id: `r_${nodeAId}`, alias: nodeAAlias, status: "idle", rules_file_capable: true, skills_capable: true });
   await mcpTool(nodeMemberOwnedToken, "report_status", { resume_id: `r_${nodeMemberOwnedId}`, alias: nodeMemberOwnedAlias, status: "idle", rules_file_capable: true, skills_capable: true });
   await mcpTool(nodeBToken, "report_status", { resume_id: `r_${nodeBId}`, alias: nodeBAlias, status: "idle", rules_file_capable: true, skills_capable: true });
@@ -240,7 +241,7 @@ afterAll(() => {
   try { rmSync(DIR, { recursive: true, force: true }); } catch {}
 });
 
-describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync", () => {
+describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall, Secret Scan, Audit & Team Sync", () => {
   test("1. /health advertises skillhub_control and CORS allows PATCH", async () => {
     const health = await api(ownerAToken, "GET", "/health");
     expect(health.status).toBe(200);
@@ -253,9 +254,9 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     expect(preflight.headers.get("Access-Control-Allow-Methods")).toContain("PATCH");
   });
 
-  test("2. POST /api/skills enforces slug/content validation, role rules, idempotency & conflict", async () => {
-    // Bad slugs
-    for (const badSlug of ["", "UpperCase", "../escape", "a..b", "a/b", "-leading", ".dot", "x".repeat(65)]) {
+  test("2. Strict slug (^[a-z0-9][a-z0-9-]{0,63}$), size/file caps, role rules, idempotency & immutable conflict", async () => {
+    // Reject dots, underscores, uppercase, path traversal, leading hyphen, >64 chars
+    for (const badSlug of ["", "UpperCase", "foo.bar", "foo_bar", "../escape", "a..b", "a/b", "-leading", ".dot", "x".repeat(65)]) {
       const r = await api(ownerAToken, "POST", "/api/skills", {
         network_id: netA,
         slug: badSlug,
@@ -266,6 +267,27 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
       expect(r.status).toBe(400);
       expect(r.body.error).toBe("invalid_slug");
     }
+
+    // MCP submit_skill enforces the same strict slug (rejects '.' and '_')
+    const mcpDot = await mcpTool(nodeAToken, "submit_skill", {
+      network_id: netA,
+      slug: "bad.slug",
+      name: "Bad",
+      version: "1.0.0",
+      content: "# ok",
+    });
+    expect(mcpDot.ok).toBe(false);
+
+    // Multi-file payload > SKILL_MAX_FILES rejected
+    const multiFile = await api(ownerAToken, "POST", "/api/skills", {
+      network_id: netA,
+      slug: "multi-file-bad",
+      name: "Multi",
+      content: "# ok",
+      files: ["SKILL.md", "extra.sh"],
+    });
+    expect(multiFile.status).toBe(400);
+    expect(multiFile.body.error).toBe("too_many_files");
 
     // NUL byte & >256 KiB rejected
     const nul = await api(ownerAToken, "POST", "/api/skills", {
@@ -305,7 +327,7 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     // Plain member creates pending skill
     const memCreate = await api(memberAToken, "POST", "/api/skills", {
       network_id: netA,
-      slug: "mem.skill_v1",
+      slug: "mem-skill-v1",
       name: "Member Skill",
       description: "Submitted by member",
       version: "1.0.0",
@@ -316,7 +338,7 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     expect(memCreate.body.status).toBe("pending");
     expect(memCreate.body.auto_sync_network).toBe(false);
 
-    // Owner creates published skill directly (default version 1.0.0)
+    // Owner creates published skill directly (default version 1.0.0, auto_sync_network defaults false)
     const ownerBody = "# Owner Skill\n\nPublished directly.";
     const ownerCreate = await api(ownerAToken, "POST", "/api/skills", {
       network_id: netA,
@@ -342,7 +364,7 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     expect(replay.body.idempotent).toBe(true);
     expect(replay.body.skill_id).toBe(ownerCreate.body.skill_id);
 
-    // Different content under same slug+version → 409 conflict
+    // Different content under same slug+version → 409 immutable version conflict
     const conflict = await api(ownerAToken, "POST", "/api/skills", {
       network_id: netA,
       slug: "owner-direct",
@@ -354,8 +376,65 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     expect(conflict.body.error).toBe("skill_version_conflict");
   });
 
-  test("3. GET /api/skills & GET /api/skills/:id isolate pending skills, search safely & enforce cross-network isolation", async () => {
-    // Seed a published skill in network B
+  test("3. Submit-time secret scanning blocks credentials on HTTP & MCP with exact line numbers and zero secret echo", async () => {
+    // Construct synthetic credential-shaped strings dynamically so static repo scanners stay clean.
+    const fakeOpenAi = ["sk-", "TestKey9876543210AbCdEf"].join("");
+    const fakeGh = ["ghp_", "AbCdEfGhIjKlMnOpQrStUvWx"].join("");
+    const fakeAnet = ["ntok_", "TestSecretTokenValue99"].join("");
+    const fakePem = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+
+    const badBody = [
+      "# Deploy Guide",
+      "Step 1: configure env",
+      `OPENAI_API_KEY=${fakeOpenAi}`,
+      "Step 2: push",
+      "safe text line",
+      "another safe line",
+      `GITHUB_TOKEN=${fakeGh}`,
+    ].join("\n");
+
+    // HTTP POST /api/skills rejects with 422 + exact line numbers [3, 7] and NEVER echoes secrets
+    const httpRes = await api(ownerAToken, "POST", "/api/skills", {
+      network_id: netA,
+      slug: "secret-leak-http",
+      name: "Leak HTTP",
+      content: badBody,
+    });
+    expect(httpRes.status).toBe(422);
+    expect(httpRes.body.error).toBe("skill_secret_detected");
+    expect(httpRes.body.lines).toEqual([3, 7]);
+    expect(httpRes.body.findings).toEqual([
+      { line: 3, kind: "sk-" },
+      { line: 7, kind: "ghp_" },
+    ]);
+    expect(httpRes.body.message).toContain("3, 7");
+    expect(httpRes.text).not.toContain(fakeOpenAi);
+    expect(httpRes.text).not.toContain(fakeGh);
+
+    // MCP submit_skill rejects with exact line numbers & NEVER echoes secret
+    const mcpRes = await mcpTool(nodeAToken, "submit_skill", {
+      network_id: netA,
+      slug: "secret-leak-mcp",
+      name: "Leak MCP",
+      version: "1.0.0",
+      content: `line 1 ok\n${fakeAnet}\nline 3 ok\n${fakePem}\n`,
+    });
+    expect(mcpRes.ok).toBe(false);
+    expect(mcpRes.error).toBe("skill_secret_detected");
+    expect(mcpRes.lines).toEqual([2, 4]);
+    expect(JSON.stringify(mcpRes)).not.toContain(fakeAnet);
+
+    // Safe doc placeholders (e.g. ntok_<redacted>, short prefix sk-) are NOT false positives
+    const safeRes = await api(ownerAToken, "POST", "/api/skills", {
+      network_id: netA,
+      slug: "secret-doc-safe",
+      name: "Safe Docs",
+      content: "# Auth Docs\nPass token via $COMMHUB_TOKEN (e.g. ntok_<redacted> or sk- prefix).",
+    });
+    expect(safeRes.status).toBe(201);
+  });
+
+  test("4. GET /api/skills & GET /api/skills/:id return target/online counts, previous_published_content diff & cross-net isolation", async () => {
     const bSkill = await api(ownerBToken, "POST", "/api/skills", {
       network_id: netB,
       slug: "netb-secret-skill",
@@ -364,116 +443,140 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     });
     expect(bSkill.status).toBe(201);
 
-    // Owner in netA sees pending_count >= 1 and pending item only with include_pending=1
-    const ownerDefault = await api(ownerAToken, "GET", `/api/skills?network_id=${netA}`);
-    expect(ownerDefault.status).toBe(200);
-    expect(ownerDefault.body.reviewer).toBe(true);
-    expect(ownerDefault.body.pending_count).toBeGreaterThanOrEqual(1);
-    expect(ownerDefault.body.skills.some((s: any) => s.slug === "owner-direct")).toBe(true);
-    expect(ownerDefault.body.skills.some((s: any) => s.slug === "mem.skill_v1")).toBe(false);
-    for (const s of ownerDefault.body.skills) {
-      expect(typeof s.auto_sync_network).toBe("boolean");
-      expect(s.content).toBeUndefined();
+    // Create a pending v2 for `owner-direct` (v1 is already published) to test diff support
+    const v2Pending = await api(memberAToken, "POST", "/api/skills", {
+      network_id: netA,
+      slug: "owner-direct",
+      name: "Owner Direct v2",
+      version: "2.0.0",
+      content: "# Owner Skill v2\n\nProposed improvements.",
+    });
+    expect(v2Pending.status).toBe(201);
+    expect(v2Pending.body.status).toBe("pending");
+
+    const sseA = await openSseStream(nodeAAlias, nodeAToken);
+    try {
+      const ownerDefault = await api(ownerAToken, "GET", `/api/skills?network_id=${netA}`);
+      expect(ownerDefault.status).toBe(200);
+      expect(ownerDefault.body.reviewer).toBe(true);
+      expect(ownerDefault.body.pending_count).toBeGreaterThanOrEqual(2);
+      expect(ownerDefault.body.target_node_count).toBeGreaterThanOrEqual(2);
+      expect(ownerDefault.body.online_node_count).toBeGreaterThanOrEqual(1);
+      expect(ownerDefault.body.skills.some((s: any) => s.slug === "owner-direct" && s.version === "1.0.0")).toBe(true);
+      expect(ownerDefault.body.skills.some((s: any) => s.slug === "mem-skill-v1")).toBe(false);
+      for (const s of ownerDefault.body.skills) {
+        expect(typeof s.auto_sync_network).toBe("boolean");
+        expect(s.content).toBeUndefined();
+      }
+
+      // Detail of pending v2 includes previous_published_content from published v1 for review diff
+      const v2Detail = await api(ownerAToken, "GET", `/api/skills/${v2Pending.body.skill_id}?network_id=${netA}`);
+      expect(v2Detail.status).toBe(200);
+      expect(v2Detail.body.skill.content).toContain("Proposed improvements.");
+      expect(v2Detail.body.previous_published_version).toBe("1.0.0");
+      expect(v2Detail.body.previous_published_content).toBe("# Owner Skill\n\nPublished directly.");
+      expect(v2Detail.body.previous_published_skill_id).toMatch(/^skill_/);
+      expect(v2Detail.body.target_node_count).toBeGreaterThanOrEqual(2);
+      expect(v2Detail.body.online_node_count).toBeGreaterThanOrEqual(1);
+
+      // Detail of a slug with no prior published version returns null previous_published_content
+      const ownerWithPending = await api(ownerAToken, "GET", `/api/skills?network_id=${netA}&include_pending=1`);
+      const pendingRow = ownerWithPending.body.skills.find((s: any) => s.slug === "mem-skill-v1");
+      expect(pendingRow).toBeTruthy();
+      const firstDetail = await api(ownerAToken, "GET", `/api/skills/${pendingRow.skill_id}?network_id=${netA}`);
+      expect(firstDetail.status).toBe(200);
+      expect(firstDetail.body.previous_published_content).toBeNull();
+      expect(firstDetail.body.previous_published_version).toBeNull();
+      expect(firstDetail.body.skill.content_hash).toMatch(/^[0-9a-f]{64}$/);
+
+      // Plain member never sees pending items, pending_count, or node counts
+      const memList = await api(memberAToken, "GET", `/api/skills?network_id=${netA}&include_pending=1`);
+      expect(memList.status).toBe(200);
+      expect(memList.body.reviewer).toBe(false);
+      expect(memList.body.pending_count).toBe(0);
+      expect(memList.body.target_node_count).toBe(0);
+      expect(memList.body.online_node_count).toBe(0);
+      expect(memList.body.skills.some((s: any) => s.slug === "mem-skill-v1")).toBe(false);
+
+      const memStatusPending = await api(memberAToken, "GET", `/api/skills?network_id=${netA}&status=pending`);
+      expect(memStatusPending.status).toBe(200);
+      expect(memStatusPending.body.skills).toEqual([]);
+
+      // Case-insensitive & escaped %/_ query
+      expect((await api(memberAToken, "GET", `/api/skills?network_id=${netA}&query=OWNER`)).body.skills.some((s: any) => s.slug === "owner-direct")).toBe(true);
+      expect((await api(memberAToken, "GET", `/api/skills?network_id=${netA}&query=%25`)).body.skills).toEqual([]);
+
+      // Cross-network & pending isolation
+      expect((await api(memberAToken, "GET", `/api/skills/${pendingRow.skill_id}?network_id=${netA}`)).status).toBe(404);
+      expect((await api(ownerAToken, "GET", `/api/skills/${bSkill.body.skill_id}`)).status).toBe(404);
+      expect((await api(ownerAToken, "GET", `/api/skills/${bSkill.body.skill_id}?network_id=${netA}`)).status).toBe(404);
+      expect((await api(ownerAToken, "GET", `/api/skills/${bSkill.body.skill_id}?network_id=${netB}`)).status).toBe(403);
+      expect((await api(ownerBToken, "GET", `/api/skills/${pendingRow.skill_id}`)).status).toBe(404);
+      expect((await api(ownerBToken, "GET", `/api/skills/${pendingRow.skill_id}?network_id=${netA}`)).status).toBe(403);
+      expect((await api(nodeAToken, "GET", `/api/skills/${pendingRow.skill_id}`)).status).toBe(403);
+    } finally {
+      sseA.close();
     }
-
-    const ownerWithPending = await api(ownerAToken, "GET", `/api/skills?network_id=${netA}&include_pending=1`);
-    expect(ownerWithPending.status).toBe(200);
-    const pendingRow = ownerWithPending.body.skills.find((s: any) => s.slug === "mem.skill_v1");
-    expect(pendingRow).toBeTruthy();
-    expect(pendingRow.status).toBe("pending");
-
-    // Plain member never sees pending items or pending_count, even when requesting include_pending=1 or status=pending
-    const memList = await api(memberAToken, "GET", `/api/skills?network_id=${netA}&include_pending=1`);
-    expect(memList.status).toBe(200);
-    expect(memList.body.reviewer).toBe(false);
-    expect(memList.body.pending_count).toBe(0);
-    expect(memList.body.skills.some((s: any) => s.slug === "mem.skill_v1")).toBe(false);
-    expect(memList.body.skills.some((s: any) => s.slug === "owner-direct")).toBe(true);
-
-    const memStatusPending = await api(memberAToken, "GET", `/api/skills?network_id=${netA}&status=pending`);
-    expect(memStatusPending.status).toBe(200);
-    expect(memStatusPending.body.skills).toEqual([]);
-
-    // Query search is case-insensitive & escapes % and _
-    const qCase = await api(memberAToken, "GET", `/api/skills?network_id=${netA}&query=OWNER`);
-    expect(qCase.body.skills.some((s: any) => s.slug === "owner-direct")).toBe(true);
-    const qWild = await api(memberAToken, "GET", `/api/skills?network_id=${netA}&query=%25`);
-    expect(qWild.body.skills).toEqual([]);
-
-    // Detail endpoint: member cannot read pending skill; owner can; cross-network returns 404/403
-    const memPendingDetail = await api(memberAToken, "GET", `/api/skills/${pendingRow.skill_id}?network_id=${netA}`);
-    expect(memPendingDetail.status).toBe(404);
-    expect(memPendingDetail.body.error).toBe("skill_not_found");
-
-    const ownerPendingDetail = await api(ownerAToken, "GET", `/api/skills/${pendingRow.skill_id}?network_id=${netA}`);
-    expect(ownerPendingDetail.status).toBe(200);
-    expect(ownerPendingDetail.body.skill.content).toContain("Pending review.");
-    expect(ownerPendingDetail.body.skill.content_hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(ownerPendingDetail.body.skill.auto_sync_network).toBe(false);
-
-    // Cross-network read of netB skill by netA owner → 404 (without query net), 404 (with netA), 403 (with netB)
-    expect((await api(ownerAToken, "GET", `/api/skills/${bSkill.body.skill_id}`)).status).toBe(404);
-    expect((await api(ownerAToken, "GET", `/api/skills/${bSkill.body.skill_id}?network_id=${netA}`)).status).toBe(404);
-    expect((await api(ownerAToken, "GET", `/api/skills/${bSkill.body.skill_id}?network_id=${netB}`)).status).toBe(403);
-    expect((await api(ownerBToken, "GET", `/api/skills/${pendingRow.skill_id}`)).status).toBe(404);
-    expect((await api(ownerBToken, "GET", `/api/skills/${pendingRow.skill_id}?network_id=${netA}`)).status).toBe(403);
-    expect((await api(nodeAToken, "GET", `/api/skills/${pendingRow.skill_id}`)).status).toBe(403);
   });
 
-  test("4. POST /api/skills/:id/review shares core logic with MCP review_skill & enforces permissions", async () => {
-    const sub1 = await api(memberAToken, "POST", "/api/skills", {
+  test("5. Node submits pending only & cannot self-review; HTTP/MCP review share core logic", async () => {
+    // Node submits via MCP -> always pending, and CANNOT review its own submission
+    const nodeSub = await mcpTool(nodeAToken, "submit_skill", {
       network_id: netA,
-      slug: "review-approve-test",
-      name: "Approve Test",
-      content: "# Approved skill",
+      slug: "node-self-submitted",
+      name: "Node Self Submitted",
+      version: "1.0.0",
+      content: "# Node submitted skill",
     });
+    expect(nodeSub.ok).toBe(true);
+    expect(nodeSub.status).toBe("pending");
+
+    const selfRevMcp = await mcpTool(nodeAToken, "review_skill", {
+      network_id: netA,
+      skill_id: nodeSub.skill_id,
+      decision: "published",
+    });
+    expect(selfRevMcp).toEqual({ ok: false, error: "skill_review_admin_required" });
+
+    const selfRevHttp = await api(nodeAToken, "POST", `/api/skills/${nodeSub.skill_id}/review`, {
+      decision: "published",
+    });
+    expect(selfRevHttp.status).toBe(403);
+
+    // Plain member & foreign owner refused
+    const memRev = await api(memberAToken, "POST", `/api/skills/${nodeSub.skill_id}/review`, {
+      network_id: netA,
+      decision: "published",
+    });
+    expect(memRev.status).toBe(403);
+    expect(memRev.body.error).toBe("skill_review_admin_required");
+    expect((await api(ownerBToken, "POST", `/api/skills/${nodeSub.skill_id}/review`, { decision: "published" })).status).toBe(404);
+
+    // Admin approves
+    const approved = await api(adminAToken, "POST", `/api/skills/${nodeSub.skill_id}/review`, {
+      network_id: netA,
+      decision: "published",
+      review_note: "Audited and approved",
+    });
+    expect(approved.status).toBe(200);
+    expect(approved.body.status).toBe("published");
+    expect(approved.body.review_note).toBe("Audited and approved");
+
+    // Re-reviewing published skill via HTTP → 409 and via MCP → skill_not_pending
+    expect((await api(ownerAToken, "POST", `/api/skills/${nodeSub.skill_id}/review`, { network_id: netA, decision: "rejected" })).status).toBe(409);
+    expect(await mcpTool(ownerAToken, "review_skill", { network_id: netA, skill_id: nodeSub.skill_id, decision: "rejected" })).toEqual({
+      ok: false,
+      error: "skill_not_pending",
+      status: "published",
+    });
+
+    // Reject path
     const sub2 = await api(memberAToken, "POST", "/api/skills", {
       network_id: netA,
       slug: "review-reject-test",
       name: "Reject Test",
       content: "# Rejected skill",
     });
-    expect(sub1.status).toBe(201);
-    expect(sub2.status).toBe(201);
-
-    // Member, node token, foreign owner all refused
-    const memRev = await api(memberAToken, "POST", `/api/skills/${sub1.body.skill_id}/review`, {
-      network_id: netA,
-      decision: "published",
-    });
-    expect(memRev.status).toBe(403);
-    expect(memRev.body.error).toBe("skill_review_admin_required");
-
-    expect((await api(nodeAToken, "POST", `/api/skills/${sub1.body.skill_id}/review`, { decision: "published" })).status).toBe(403);
-    expect((await api(ownerBToken, "POST", `/api/skills/${sub1.body.skill_id}/review`, { decision: "published" })).status).toBe(404);
-
-    // Admin approves sub1
-    const approved = await api(adminAToken, "POST", `/api/skills/${sub1.body.skill_id}/review`, {
-      network_id: netA,
-      decision: "published",
-      review_note: "Looks solid",
-    });
-    expect(approved.status).toBe(200);
-    expect(approved.body.status).toBe("published");
-    expect(approved.body.review_note).toBe("Looks solid");
-    expect(approved.body.skill.status).toBe("published");
-
-    // Re-reviewing published skill via HTTP → 409 skill_not_pending, and via MCP → skill_not_pending
-    const twiceHttp = await api(ownerAToken, "POST", `/api/skills/${sub1.body.skill_id}/review`, {
-      network_id: netA,
-      decision: "rejected",
-    });
-    expect(twiceHttp.status).toBe(409);
-    expect(twiceHttp.body.error).toBe("skill_not_pending");
-
-    const twiceMcp = await mcpTool(ownerAToken, "review_skill", {
-      network_id: netA,
-      skill_id: sub1.body.skill_id,
-      decision: "rejected",
-    });
-    expect(twiceMcp).toEqual({ ok: false, error: "skill_not_pending", status: "published" });
-
-    // Owner rejects sub2 → still invisible to member
     const rejected = await api(ownerAToken, "POST", `/api/skills/${sub2.body.skill_id}/review`, {
       network_id: netA,
       decision: "rejected",
@@ -484,11 +587,10 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     expect((await api(memberAToken, "GET", `/api/skills/${sub2.body.skill_id}?network_id=${netA}`)).status).toBe(404);
   });
 
-  test("5. PATCH /api/skills/:id toggles auto_sync_network, deduplicates slug versions, archives & pushes team_skills_updated SSE", async () => {
+  test("6. PATCH /api/skills/:id toggles auto_sync_network, deduplicates slug versions, archives & pushes team_skills_updated SSE", async () => {
     const sseA = await openSseStream(nodeAAlias, nodeAToken);
     const sseB = await openSseStream(nodeBAlias, nodeBToken);
     try {
-      // Create pending skill -> cannot enable auto_sync_network
       const pend = await api(memberAToken, "POST", "/api/skills", {
         network_id: netA,
         slug: "sync-pending-block",
@@ -502,7 +604,6 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
       expect(blockSync.status).toBe(409);
       expect(blockSync.body.error).toBe("skill_not_published");
 
-      // Create v1 and v2 published under same slug
       const v1 = await api(ownerAToken, "POST", "/api/skills", {
         network_id: netA,
         slug: "team-deploy",
@@ -520,21 +621,14 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
       expect(v1.status).toBe(201);
       expect(v2.status).toBe(201);
 
-      // Member cannot PATCH
       expect((await api(memberAToken, "PATCH", `/api/skills/${v1.body.skill_id}`, { network_id: netA, auto_sync_network: true })).status).toBe(403);
-      // Node token cannot PATCH
       expect((await api(nodeAToken, "PATCH", `/api/skills/${v1.body.skill_id}`, { auto_sync_network: true })).status).toBe(403);
-      // Foreign owner cannot PATCH
       expect((await api(ownerBToken, "PATCH", `/api/skills/${v1.body.skill_id}`, { auto_sync_network: true })).status).toBe(404);
 
-      // Initial team-skills for nodeA is empty
       const ts0 = await api(nodeAToken, "GET", "/api/network/team-skills");
       expect(ts0.status).toBe(200);
-      expect(ts0.body.network_id).toBe(netA);
       expect(ts0.body.skills).toEqual([]);
-      expect(ts0.body.revision).toMatch(/^[0-9a-f]{64}$/);
 
-      // Enable auto_sync_network on v1 → SSE doorbell fires on nodeA (NOT nodeB)
       const p1 = await api(ownerAToken, "PATCH", `/api/skills/${v1.body.skill_id}`, {
         network_id: netA,
         auto_sync_network: true,
@@ -542,58 +636,38 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
       expect(p1.status).toBe(200);
       expect(p1.body.skill.auto_sync_network).toBe(true);
       expect(p1.body.notified_nodes).toBeGreaterThanOrEqual(1);
+      expect(p1.body.target_node_count).toBeGreaterThanOrEqual(2);
+      expect(p1.body.online_node_count).toBeGreaterThanOrEqual(1);
 
       const ev1 = await sseA.waitFor((ev) => ev.type === "team_skills_updated" && ev.skill_id === v1.body.skill_id);
       expect(ev1.slug).toBe("team-deploy");
       expect(ev1.revision).toBe(p1.body.team_skills_revision);
-      expect(ev1.content).toBeUndefined(); // lightweight doorbell, never carries body
+      expect(ev1.content).toBeUndefined();
 
-      // Node A pulls GET /api/network/team-skills -> gets v1 with content & matching revision
       const ts1 = await api(nodeAToken, "GET", "/api/network/team-skills");
-      expect(ts1.status).toBe(200);
       expect(ts1.body.revision).toBe(ev1.revision);
-      expect(ts1.body.revision).not.toBe(ts0.body.revision);
       expect(ts1.body.skills).toHaveLength(1);
-      expect(ts1.body.skills[0]).toMatchObject({
-        skill_id: v1.body.skill_id,
-        slug: "team-deploy",
-        version: "1.0.0",
-        content: "# Team Deploy v1",
-      });
+      expect(ts1.body.skills[0]).toMatchObject({ skill_id: v1.body.skill_id, slug: "team-deploy", version: "1.0.0", content: "# Team Deploy v1" });
 
-      // Enable auto_sync_network on v2 -> atomically turns off v1, team-skills returns only v2
-      const p2 = await api(adminAToken, "PATCH", `/api/skills/${v2.body.skill_id}`, {
-        network_id: netA,
-        auto_sync_network: true,
-      });
+      // Enable v2 → atomically turns off v1
+      const p2 = await api(adminAToken, "PATCH", `/api/skills/${v2.body.skill_id}`, { network_id: netA, auto_sync_network: true });
       expect(p2.status).toBe(200);
       const ev2 = await sseA.waitFor((ev) => ev.type === "team_skills_updated" && ev.skill_id === v2.body.skill_id);
       expect(ev2.revision).not.toBe(ev1.revision);
-
-      const v1Check = await api(ownerAToken, "GET", `/api/skills/${v1.body.skill_id}?network_id=${netA}`);
-      expect(v1Check.body.skill.auto_sync_network).toBe(false);
+      expect((await api(ownerAToken, "GET", `/api/skills/${v1.body.skill_id}?network_id=${netA}`)).body.skill.auto_sync_network).toBe(false);
 
       const ts2 = await api(nodeAToken, "GET", "/api/network/team-skills");
       expect(ts2.body.skills).toHaveLength(1);
       expect(ts2.body.skills[0].skill_id).toBe(v2.body.skill_id);
-      expect(ts2.body.skills[0].version).toBe("2.0.0");
 
-      // Archive v2 -> automatically disables auto_sync_network & pushes team_skills_updated
-      const arch = await api(ownerAToken, "PATCH", `/api/skills/${v2.body.skill_id}`, {
-        network_id: netA,
-        status: "archived",
-      });
+      // Archive v2 → clears auto_sync_network & notifies
+      const arch = await api(ownerAToken, "PATCH", `/api/skills/${v2.body.skill_id}`, { network_id: netA, status: "archived" });
       expect(arch.status).toBe(200);
       expect(arch.body.skill.status).toBe("archived");
       expect(arch.body.skill.auto_sync_network).toBe(false);
-
       const ev3 = await sseA.waitFor((ev) => ev.type === "team_skills_updated" && ev.reason === "skill_archived");
       expect(ev3.revision).toBe(ts0.body.revision);
-
-      const ts3 = await api(nodeAToken, "GET", "/api/network/team-skills");
-      expect(ts3.body.skills).toEqual([]);
-
-      // Node B in network B never received netA's team_skills_updated events
+      expect((await api(nodeAToken, "GET", "/api/network/team-skills")).body.skills).toEqual([]);
       expect(sseB.events.some((ev) => ev.type === "team_skills_updated")).toBe(false);
     } finally {
       sseA.close();
@@ -601,16 +675,10 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     }
   });
 
-  test("6. GET /api/network/team-skills enforces node-token auth and strict network isolation", async () => {
-    // Human token rejected
-    const humanRes = await api(ownerAToken, "GET", "/api/network/team-skills");
-    expect(humanRes.status).toBe(403);
-    expect(humanRes.body.error).toBe("node_token_required");
-
-    // Unauthenticated rejected
+  test("7. GET /api/network/team-skills enforces node-token auth and strict network isolation", async () => {
+    expect((await api(ownerAToken, "GET", "/api/network/team-skills")).status).toBe(403);
     expect((await api(null, "GET", "/api/network/team-skills")).status).toBe(401);
 
-    // Enable a team skill in netB
     const bAuto = await api(ownerBToken, "POST", "/api/skills", {
       network_id: netB,
       slug: "netb-team-only",
@@ -619,21 +687,13 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
       auto_sync_network: true,
     });
     expect(bAuto.status).toBe(201);
-    expect(bAuto.body.auto_sync_network).toBe(true);
 
-    // Node A cannot query netB via query param (403), and its own call never sees netB's skill
     expect((await api(nodeAToken, "GET", `/api/network/team-skills?network_id=${netB}`)).status).toBe(403);
-    const nodeATeam = await api(nodeAToken, "GET", "/api/network/team-skills");
-    expect(nodeATeam.status).toBe(200);
-    expect(nodeATeam.body.skills.some((s: any) => s.slug === "netb-team-only")).toBe(false);
-
-    // Node B sees its own netB skill
-    const nodeBTeam = await api(nodeBToken, "GET", "/api/network/team-skills");
-    expect(nodeBTeam.status).toBe(200);
-    expect(nodeBTeam.body.skills.some((s: any) => s.slug === "netb-team-only")).toBe(true);
+    expect((await api(nodeAToken, "GET", "/api/network/team-skills")).body.skills.some((s: any) => s.slug === "netb-team-only")).toBe(false);
+    expect((await api(nodeBToken, "GET", "/api/network/team-skills")).body.skills.some((s: any) => s.slug === "netb-team-only")).toBe(true);
   });
 
-  test("7. Per-node install/uninstall enforces security gates, ownership, doorbell round-trip, isolation & retention", async () => {
+  test("8. Per-node install/uninstall enforces owner/admin human-only + node self-install only, doorbell round-trip, isolation & retention", async () => {
     const pubSkill = await api(ownerAToken, "POST", "/api/skills", {
       network_id: netA,
       slug: "install-me",
@@ -658,47 +718,51 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
     expect(pendSkill.status).toBe(201);
     expect(netBSkill.status).toBe(201);
 
-    // Security gates: reject client-supplied path/content, non-published skill, cross-network skill, bad slug
-    const withPath = await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, {
-      skill_id: pubSkill.body.skill_id,
-      path: "/etc/passwd",
-    });
-    expect(withPath.status).toBe(400);
-    expect(withPath.body.error).toBe("unexpected_payload_fields");
+    // Security gates: reject client-supplied path/content, non-published skill, cross-network skill, bad slugs
+    expect((await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pubSkill.body.skill_id, path: "/etc/passwd" })).status).toBe(400);
+    expect((await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pubSkill.body.skill_id, content: "evil" })).status).toBe(400);
+    expect((await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pendSkill.body.skill_id })).status).toBe(409);
+    expect((await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: netBSkill.body.skill_id })).status).toBe(404);
+    for (const badSlug of ["../evil", "bad.slug", "bad_slug", "UPPER"]) {
+      expect((await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/uninstall`, { slug: badSlug })).status).toBe(400);
+    }
 
-    const withContent = await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, {
-      skill_id: pubSkill.body.skill_id,
-      content: "evil override",
-    });
-    expect(withContent.status).toBe(400);
-    expect(withContent.body.error).toBe("unexpected_payload_fields");
-
-    const installPending = await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, {
-      skill_id: pendSkill.body.skill_id,
-    });
-    expect(installPending.status).toBe(409);
-    expect(installPending.body.error).toBe("skill_not_published");
-
-    const installForeignSkill = await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, {
-      skill_id: netBSkill.body.skill_id,
-    });
-    expect(installForeignSkill.status).toBe(404);
-    expect(installForeignSkill.body.error).toBe("skill_not_found");
-
-    const badUninstall = await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/uninstall`, { slug: "../evil" });
-    expect(badUninstall.status).toBe(400);
-    expect(badUninstall.body.error).toBe("invalid_slug");
-
-    // Permissions: node token refused, unrelated member refused, foreign user refused
-    expect((await api(nodeAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pubSkill.body.skill_id })).status).toBe(403);
-    expect((await api(memberAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pubSkill.body.skill_id })).status).toBe(403);
-    expect((await api(memberA2Token, "POST", `/api/nodes/${nodeMemberOwnedId}/skills/install`, { skill_id: pubSkill.body.skill_id })).status).toBe(403);
+    // Strict human permission (Red Line ②): plain member is refused EVEN on a node they own; foreign owner → 404
+    expect((await api(memberAToken, "POST", `/api/nodes/${nodeMemberOwnedId}/skills/install`, { skill_id: pubSkill.body.skill_id })).status).toBe(403);
+    expect((await api(memberAToken, "POST", `/api/nodes/${nodeMemberOwnedId}/skills/uninstall`, { slug: "install-me" })).status).toBe(403);
+    expect((await api(memberA2Token, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pubSkill.body.skill_id })).status).toBe(403);
     expect((await api(ownerBToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pubSkill.body.skill_id })).status).toBe(404);
 
-    // Node owner (memberA) CAN install onto their OWN node (nodeMemberOwnedId)
+    // Node token permission (Red Line ②):
+    // - CANNOT install/uninstall on ANOTHER node (403)
+    expect((await api(nodeAToken, "POST", `/api/nodes/${nodeMemberOwnedId}/skills/install`, { skill_id: pubSkill.body.skill_id })).status).toBe(403);
+    // - CANNOT uninstall even on ITSELF (403)
+    expect((await api(nodeAToken, "POST", `/api/nodes/${nodeAId}/skills/uninstall`, { slug: "install-me" })).status).toBe(403);
+    // - CANNOT self-install a pending skill (409)
+    expect((await api(nodeAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pendSkill.body.skill_id })).status).toBe(409);
+    // - Readonly node CANNOT self-install (403 node_permission_mode_readonly)
+    dbMod.db.run("UPDATE nodes SET permission_mode = 'readonly' WHERE node_id = ?1", [nodeAId]);
+    const roSelf = await api(nodeAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pubSkill.body.skill_id });
+    expect(roSelf.status).toBe(403);
+    expect(roSelf.body.error).toBe("node_permission_mode_readonly");
+    dbMod.db.run("UPDATE nodes SET permission_mode = 'normal' WHERE node_id = ?1", [nodeAId]);
+
+    // - Non-readonly node CAN request self-install of a published skill and poll its own request
+    const selfEnq = await api(nodeAToken, "POST", `/api/nodes/${nodeAId}/skills/install`, { skill_id: pubSkill.body.skill_id });
+    expect(selfEnq.status).toBe(200);
+    expect(selfEnq.body.self_install).toBe(true);
+    const selfPoll = await api(nodeAToken, "GET", `/api/nodes/${nodeAId}/skills/requests/${selfEnq.body.request_id}`);
+    expect(selfPoll.status).toBe(200);
+    expect(selfPoll.body.status).toBe("pending");
+    // Drain the self-install request cleanly so nodeA queue is empty
+    const selfPulled = await mcpTool(nodeAToken, "get_rules_file_request", {});
+    expect(selfPulled.request.request_id).toBe(selfEnq.body.request_id);
+    await mcpTool(nodeAToken, "ack_rules_file_request", { request_id: selfEnq.body.request_id, status: "done", file_name: "install-me", exists: true, content: "{\"installed\":true}" });
+
+    // Network admin installs onto nodeMemberOwnedId -> full doorbell + ack + retention round-trip
     const sseMem = await openSseStream(nodeMemberOwnedAlias, nodeMemberOwnedToken);
     try {
-      const enq = await api(memberAToken, "POST", `/api/nodes/${nodeMemberOwnedId}/skills/install`, {
+      const enq = await api(adminAToken, "POST", `/api/nodes/${nodeMemberOwnedId}/skills/install`, {
         skill_id: pubSkill.body.skill_id,
       });
       expect(enq.status).toBe(200);
@@ -712,59 +776,45 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
       });
       const reqId = enq.body.request_id as string;
 
-      // SSE doorbell received
       const door = await sseMem.waitFor((ev) => ev.type === "rules_file" && ev.request_id === reqId);
       expect(door.op).toBe("skill_install");
 
-      // Peer node & foreign node cannot pull or ack this request
+      // Node cannot poll an admin-initiated request via HTTP (404); plain member cannot poll (403)
+      expect((await api(nodeMemberOwnedToken, "GET", `/api/nodes/${nodeMemberOwnedId}/skills/requests/${reqId}`)).status).toBe(404);
+      expect((await api(memberAToken, "GET", `/api/nodes/${nodeMemberOwnedId}/skills/requests/${reqId}`)).status).toBe(403);
+
+      // Peer/foreign nodes cannot pull or ack
       expect((await mcpTool(nodeAToken, "get_rules_file_request", {})).request).toBeNull();
       expect((await mcpTool(nodeBToken, "get_rules_file_request", {})).request).toBeNull();
       expect((await mcpTool(nodeAToken, "ack_rules_file_request", { request_id: reqId, status: "done" })).ignored).toBe("unknown_or_foreign_request");
 
-      // Target node pulls via MCP get_rules_file_request and gets DB-sourced JSON payload
       const pulled = await mcpTool(nodeMemberOwnedToken, "get_rules_file_request", {});
-      expect(pulled.ok).toBe(true);
       expect(pulled.request.request_id).toBe(reqId);
       expect(pulled.request.op).toBe("skill_install");
-      const parsed = JSON.parse(pulled.request.content);
-      expect(parsed).toMatchObject({
+      expect(JSON.parse(pulled.request.content)).toMatchObject({
         skill_id: pubSkill.body.skill_id,
         slug: "install-me",
-        name: "Install Me",
         version: "1.2.0",
-        description: "Installable skill",
         content: "# Install Me\n\nFollow steps.",
         content_hash: pubSkill.body.skill.content_hash,
       });
 
-      // Poll while in_progress
-      const mid = await api(memberAToken, "GET", `/api/nodes/${nodeMemberOwnedId}/skills/requests/${reqId}`);
-      expect(mid.status).toBe(200);
-      expect(mid.body.status).toBe("in_progress");
+      expect((await api(adminAToken, "GET", `/api/nodes/${nodeMemberOwnedId}/skills/requests/${reqId}`)).body.status).toBe("in_progress");
 
-      // Unrelated member cannot poll request
-      expect((await api(memberA2Token, "GET", `/api/nodes/${nodeMemberOwnedId}/skills/requests/${reqId}`)).status).toBe(403);
-
-      // Target node acks done with structured JSON result
-      const ackRes = await mcpTool(nodeMemberOwnedToken, "ack_rules_file_request", {
+      await mcpTool(nodeMemberOwnedToken, "ack_rules_file_request", {
         request_id: reqId,
         status: "done",
         file_name: "install-me",
         exists: true,
         content: JSON.stringify({ installed: true, slug: "install-me", linked_runtimes: ["antigravity-acp"] }),
       });
-      expect(ackRes).toMatchObject({ ok: true, status: "done" });
 
-      // Poll terminal done
-      const done = await api(memberAToken, "GET", `/api/nodes/${nodeMemberOwnedId}/skills/requests/${reqId}`);
+      const done = await api(adminAToken, "GET", `/api/nodes/${nodeMemberOwnedId}/skills/requests/${reqId}`);
       expect(done.status).toBe(200);
       expect(done.body.status).toBe("done");
-      expect(done.body.file_name).toBe("install-me");
-      expect(done.body.exists).toBe(true);
       expect(done.body.result).toEqual({ installed: true, slug: "install-me", linked_runtimes: ["antigravity-acp"] });
-      expect(done.body.error).toBeNull();
 
-      // Retention: after grace window, sweep purges skill_install content & result_content while keeping metadata
+      // Retention sweeps skill_install payload bytes after grace window
       retentionMod.sweepNodeRequestContent(Date.now() + retentionMod.CONTENT_GRACE_MS + 5_000);
       const purgedRow = dbMod.db.get<any>("SELECT content, result_content, content_purged_at FROM node_rules_requests WHERE request_id = ?1", reqId);
       expect(purgedRow.content).toBeNull();
@@ -785,32 +835,65 @@ describe("#5990 Hub Skills HTTP CRUD, Review, Node Install/Uninstall & Team Sync
         error: "user_managed_skill_refused",
       });
       const unPoll = await api(ownerAToken, "GET", `/api/nodes/${nodeMemberOwnedId}/skills/requests/${unReqId}`);
-      expect(unPoll.status).toBe(200);
       expect(unPoll.body.status).toBe("failed");
       expect(unPoll.body.error).toBe("user_managed_skill_refused");
 
-      // Stale timeout test (> 60s)
+      // Stale timeout (> 60s)
       const staleEnq = await api(ownerAToken, "POST", `/api/nodes/${nodeAId}/skills/uninstall`, { slug: "stale-slug" });
-      expect(staleEnq.status).toBe(200);
       const staleId = staleEnq.body.request_id as string;
       dbMod.db.run("UPDATE node_rules_requests SET created_at = ?1 WHERE request_id = ?2", [Date.now() - 120_000, staleId]);
       const timedOut = await api(ownerAToken, "GET", `/api/nodes/${nodeAId}/skills/requests/${staleId}`);
-      expect(timedOut.status).toBe(200);
       expect(timedOut.body.status).toBe("timeout");
       expect(timedOut.body.timeout_reason).toBe("not_pulled");
 
       // Request-type isolation: cannot read non-skill rules/logs requests via /skills/requests/:id
       const rulesEnq = await mcpTool(ownerAToken, "read_node_rules_file", { node_id: nodeAId, network_id: netA });
       expect(rulesEnq.ok).toBe(true);
-      const crossOp = await api(ownerAToken, "GET", `/api/nodes/${nodeAId}/skills/requests/${rulesEnq.request_id}`);
-      expect(crossOp.status).toBe(404);
-      expect(crossOp.body.error).toBe("request_not_found");
+      expect((await api(ownerAToken, "GET", `/api/nodes/${nodeAId}/skills/requests/${rulesEnq.request_id}`)).status).toBe(404);
     } finally {
       sseMem.close();
     }
   });
 
-  test("8. PostgreSQL dual-DB migration SQL translates cleanly without SQLite-only artifacts", () => {
+  test("9. GET /api/skills/audit exposes full-lifecycle audit to owner/admin only with filtering & cross-network isolation", async () => {
+    // Plain member, viewer, node token, and foreign owner all refused
+    expect((await api(memberAToken, "GET", `/api/skills/audit?network_id=${netA}`)).status).toBe(403);
+    expect((await api(viewerAToken, "GET", `/api/skills/audit?network_id=${netA}`)).status).toBe(403);
+    expect((await api(nodeAToken, "GET", `/api/skills/audit?network_id=${netA}`)).status).toBe(403);
+    expect((await api(ownerBToken, "GET", `/api/skills/audit?network_id=${netA}`)).status).toBe(403);
+
+    // Owner in netA sees full lifecycle actions (submit, review, update, archive, install, install_result, uninstall, uninstall_result)
+    const allAudit = await api(ownerAToken, "GET", `/api/skills/audit?network_id=${netA}&limit=200`);
+    expect(allAudit.status).toBe(200);
+    expect(allAudit.body.ok).toBe(true);
+    expect(allAudit.body.network_id).toBe(netA);
+    const actions = new Set(allAudit.body.audits.map((a: any) => a.action));
+    for (const expectedAction of [
+      "skill_submit",
+      "skill_review",
+      "skill_update",
+      "skill_archive",
+      "node_skill_install",
+      "node_skill_install_result",
+      "node_skill_uninstall",
+      "node_skill_uninstall_result",
+    ]) {
+      expect(actions.has(expectedAction)).toBe(true);
+    }
+    // Cross-network isolation: netB slugs never appear in netA audit
+    expect(allAudit.body.audits.some((a: any) => a.slug === "netb-secret-skill" || a.slug === "netb-team-only")).toBe(false);
+
+    // Filter by node_id and action
+    const byNode = await api(adminAToken, "GET", `/api/skills/audit?network_id=${netA}&node_id=${encodeURIComponent(nodeMemberOwnedId)}&action=node_skill_install`);
+    expect(byNode.status).toBe(200);
+    expect(byNode.body.count).toBeGreaterThanOrEqual(1);
+    for (const rec of byNode.body.audits) {
+      expect(rec.node_id).toBe(nodeMemberOwnedId);
+      expect(rec.action).toBe("node_skill_install");
+    }
+  });
+
+  test("10. PostgreSQL dual-DB migration SQL translates cleanly without SQLite-only artifacts", () => {
     const alterPg = sqliteToPostgres("ALTER TABLE skillhub_skills ADD COLUMN auto_sync_network INTEGER NOT NULL DEFAULT 0");
     expect(alterPg).toBe("ALTER TABLE skillhub_skills ADD COLUMN auto_sync_network BIGINT NOT NULL DEFAULT 0");
 

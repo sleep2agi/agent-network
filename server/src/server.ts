@@ -17,7 +17,7 @@ import { wantsAllTools } from "./tool-audience.js";
 import { assertNodeHealthy, degradedLayers } from "./node-health-guard.js";
 import { deleteNodeGrants, GRANT_CAPABILITIES, grantsWithinManaged, listNodeGrants, parseNodeGrants, replaceNodeGrants } from "./node-grants.js";
 import { adoptOrphanChildrenOfDeletedNode, auditDelegatedLifecycle, listNodeLifecycleAudit, resolveLifecycleCaller } from "./node-lifecycle-grants.js";
-import { canManageNodeSkills, createSkillHttp, enqueueNodeSkillInstall, enqueueNodeSkillUninstall, findSkillNetwork, getNodeSkillRequestStatus, getSkillDetailHttp, listSkillsHttp, listTeamSkillsForNetwork, patchSkillHttp, resolveNodeSkillTarget, reviewSkillCore } from "./skillhub.js";
+import { canManageNodeSkills, createSkillHttp, enqueueNodeSkillInstall, enqueueNodeSkillUninstall, findSkillNetwork, getNodeSkillRequestStatus, getSkillDetailHttp, listSkillHubAudit, listSkillsHttp, listTeamSkillsForNetwork, patchSkillHttp, resolveNodeSkillTarget, reviewSkillCore } from "./skillhub.js";
 import { readReportedWorkdir, workdirProjection } from "./node-workdir.js";
 import { createSessionRequest, findFreshResult, findOpenRequest, getSessionRequest, ensureSessionRequestsTable } from "./opencode-session-requests.js";
 import { userManageScope, canUserManageNode, USER_GRANT_CAPABILITIES, USER_GRANT_LEVELS, USER_GRANT_SCOPES, canGrantUserScope, listUserGrants, setUserGrant } from "./user-grants.js";
@@ -5259,6 +5259,30 @@ return Bun.serve({
       return withCors(req, Response.json(payload, { status: httpStatus }));
     }
 
+    // #5990 红线 ⑤：SkillHub 全链路只读审计查询（仅 owner/admin 人类登录，须在 /api/skills/:skill_id 之前匹配）
+    if (url.pathname === "/api/skills/audit") {
+      if (req.method !== "GET") {
+        return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+      }
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      const networkId = singleNetworkId(restScope);
+      if (!networkId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      }
+      const role = restCallerNetworkRole(restAuth, networkId);
+      if (!isAdmin && role !== "owner" && role !== "admin") {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin required" }, { status: 403 }));
+      }
+      return withCors(req, Response.json(listSkillHubAudit({
+        networkId,
+        skillId: url.searchParams.get("skill_id"),
+        nodeId: url.searchParams.get("node_id"),
+        action: url.searchParams.get("action"),
+        limit: Number(url.searchParams.get("limit") ?? 50),
+      })));
+    }
+
     const skillItemMatch = url.pathname.match(/^\/api\/skills\/([^/]+)(\/review)?$/);
     if (skillItemMatch) {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
@@ -5354,13 +5378,79 @@ return Bun.serve({
     const nodeSkillReqMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/skills\/requests\/([^/]+)$/);
     if (nodeSkillActionMatch || nodeSkillReqMatch) {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
-      if (restAuth.networkId) return userTokenRequired(req);
       let nodeRef: string;
       try { nodeRef = decodeURIComponent((nodeSkillActionMatch || nodeSkillReqMatch)![1]); } catch {
         return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       }
-      const requestedNet = url.searchParams.get("network_id")?.trim() || singleNetworkId(restScope);
+      const isNodeCaller = !!restAuth.networkId;
+      const requestedNet = isNodeCaller
+        ? restAuth.networkId
+        : (url.searchParams.get("network_id")?.trim() || singleNetworkId(restScope));
       const target = resolveNodeSkillTarget(nodeRef, requestedNet);
+
+      if (isNodeCaller) {
+        // #5990 红线 ②：节点 token 严禁卸载、严禁给别的节点装/卸；仅允许非只读节点给自己发起「申请安装」并轮询该自装请求。
+        if (nodeSkillActionMatch && nodeSkillActionMatch[2] === "uninstall") {
+          return userTokenRequired(req);
+        }
+        const callerNode = nodeIdentity(restAuth.tokenId, restAuth.networkId);
+        const isSelfTarget = !!target && !!callerNode && target.network_id === restAuth.networkId && (
+          (callerNode.nodeId !== null && callerNode.nodeId === target.node_id)
+          || (target.node_id.startsWith("session:") && callerNode.aliases.includes(target.alias))
+        );
+        if (!isSelfTarget) {
+          return userTokenRequired(req);
+        }
+        if (nodeSkillActionMatch) {
+          if (req.method !== "POST") {
+            return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+          }
+          if (callerNode!.mode === "readonly") {
+            return withCors(req, Response.json(
+              { ok: false, error: "node_permission_mode_readonly", message: "readonly nodes cannot install skills" },
+              { status: 403 },
+            ));
+          }
+          let body: any = null;
+          try { body = await req.json(); } catch { body = null; }
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+          }
+          const res = enqueueNodeSkillInstall({
+            target: target!,
+            userId: null,
+            username: target!.alias,
+            tokenId: restAuth.tokenId ?? null,
+            actorType: "node",
+            body,
+          });
+          if (!res.ok) {
+            const { httpStatus, ...errPayload } = res;
+            return withCors(req, Response.json(errPayload, { status: httpStatus }));
+          }
+          return withCors(req, Response.json(res));
+        }
+        if (nodeSkillReqMatch) {
+          if (req.method !== "GET") {
+            return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+          }
+          let requestId: string;
+          try { requestId = decodeURIComponent(nodeSkillReqMatch[2]); } catch {
+            return withCors(req, Response.json({ ok: false, error: "request_not_found" }, { status: 404 }));
+          }
+          const res = getNodeSkillRequestStatus({
+            target: target!,
+            requestId,
+            requireOp: "skill_install",
+            requireCreatedByToken: restAuth.tokenId || "unknown",
+          });
+          if (!res.ok) {
+            return withCors(req, Response.json({ ok: false, error: res.error }, { status: res.httpStatus }));
+          }
+          return withCors(req, Response.json(res));
+        }
+      }
+
       if (!target) {
         return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       }
@@ -5368,9 +5458,10 @@ return Bun.serve({
       if (!isAdmin && !role) {
         return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       }
-      if (!canManageNodeSkills({ userId: restAuth.userId!, isAdmin, networkRole: role, target })) {
+      // #5990 红线 ②：人类侧按节点装/卸与轮询仅认 network owner/admin（或 Hub admin）。
+      if (!canManageNodeSkills({ isAdmin, networkRole: role })) {
         return withCors(req, Response.json(
-          { ok: false, error: "permission_denied", message: "only network owners/admins or the node owner can manage node skills" },
+          { ok: false, error: "permission_denied", message: "only network owners/admins can manage node skills" },
           { status: 403 },
         ));
       }
@@ -5391,6 +5482,7 @@ return Bun.serve({
               userId: restAuth.userId!,
               username: restAuth.username ?? null,
               tokenId: restAuth.tokenId ?? null,
+              actorType: "user",
               body,
             })
           : enqueueNodeSkillUninstall({

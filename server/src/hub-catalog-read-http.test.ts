@@ -104,8 +104,10 @@ describe("GET /api/skills", () => {
   test("owner sees published skills and no content body", async () => {
     const r = await get(`/api/skills?network_id=${ownerNet}`, ownerToken);
     // 2026-10-31 —— #3214：这两个只读目录端点的**键集**从未被钉（只断言了内容）。
-    // #5990 升级后新增 pending_count 与每条的 auto_sync_network，继续钉死精确键集。
-    expect(Object.keys(r.body).sort()).toEqual(["network_id", "ok", "pending_count", "reviewer", "skills"]);
+    // #5990 升级后新增 pending_count / target_node_count / online_node_count 与每条的 auto_sync_network，继续钉死精确键集。
+    expect(Object.keys(r.body).sort()).toEqual([
+      "network_id", "ok", "online_node_count", "pending_count", "reviewer", "skills", "target_node_count",
+    ]);
     if ((r.body.skills as any[]).length > 0) {
       expect(Object.keys((r.body.skills as any[])[0]).sort()).toEqual([
         "auto_sync_network", "created_at", "description", "name", "review_note", "reviewed_at",

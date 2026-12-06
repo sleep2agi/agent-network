@@ -65,7 +65,7 @@ import {
   ValidationError,
 } from "./create-node-validate.js";
 import { deleteNodeGrants, grantLevelForTarget, hasAnyGrant } from "./node-grants.js";
-import { reviewSkillCore } from "./skillhub.js";
+import { formatSecretRejection, recordNodeSkillAckAudit, reviewSkillCore, scanSkillContentForSecrets, SKILL_CONTENT_MAX_BYTES, SKILL_SLUG_RE } from "./skillhub.js";
 import {
   adoptOrphanChildrenOfDeletedNode,
   auditDelegatedLifecycle,
@@ -642,11 +642,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     "submit_skill",
     "Submit an immutable SKILL.md version to the caller's network SkillHub. Node identity is token-bound. New submissions require review.",
     {
-      slug: z.string().min(2).max(80).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      slug: z.string().min(1).max(64).regex(SKILL_SLUG_RE),
       name: z.string().min(1).max(120),
       description: z.string().max(1000).optional(),
       version: z.string().min(1).max(40).regex(/^[0-9A-Za-z]+(?:[._-][0-9A-Za-z]+)*$/),
-      content: z.string().min(1).max(128 * 1024).refine(value => !value.includes("\0"), "content must not contain NUL bytes"),
+      content: z.string().min(1).max(SKILL_CONTENT_MAX_BYTES).refine(value => !value.includes("\0"), "content must not contain NUL bytes"),
       network_id: z.string().max(200).optional(),
     },
     async ({ slug, name, description, version, content, network_id: clientNetId }) => {
@@ -655,6 +655,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!effectiveNetId) return writeDeniedReply(effectiveNetId, "write");
       const sourceType = callerTokenIsNetwork ? "node" : "user";
       if (sourceType === "node" && !callerAlias) return skillHubReply({ ok: false, error: "node_identity_unbound" });
+      const contentBytes = Buffer.byteLength(content, "utf8");
+      if (contentBytes > SKILL_CONTENT_MAX_BYTES) {
+        return skillHubReply({ ok: false, error: "content_too_large", bytes: contentBytes, max_bytes: SKILL_CONTENT_MAX_BYTES });
+      }
+      const secretFindings = scanSkillContentForSecrets(content, description);
+      if (secretFindings.length > 0) {
+        return skillHubReply({ ok: false, ...formatSecretRejection(secretFindings) });
+      }
       const contentHash = createHash("sha256").update(content, "utf8").digest("hex");
       const existing = db.get<any>(
         `SELECT skill_id, content_hash, status FROM skillhub_skills
@@ -694,7 +702,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       db.run(
         `INSERT INTO audit_log (user_id, username, action, target_type, target_id, detail, network_id)
          VALUES (?1, ?2, 'skill_submit', 'skill', ?3, ?4, ?5)`,
-        [enforceUserId || null, callerAlias || null, skillId, JSON.stringify({ slug, version, source_type: sourceType }), effectiveNetId],
+        [enforceUserId || null, callerAlias || null, skillId, JSON.stringify({ skill_id: skillId, slug, version, source_type: sourceType }), effectiveNetId],
       );
       return skillHubReply({ ok: true, skill_id: skillId, status: "pending", source_type: sourceType, source_alias: callerAlias });
     },
@@ -5007,6 +5015,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           "UPDATE node_rules_requests SET content = NULL, content_purged_at = ?1 WHERE request_id = ?2",
           [Date.now(), requestId],
         );
+      }
+      if (isSkillManageOp(req.op)) {
+        recordNodeSkillAckAudit({
+          networkId: enforceNetworkId,
+          nodeId: queueKey,
+          nodeAlias: callerAlias,
+          op: req.op as "skill_install" | "skill_uninstall",
+          requestId,
+          status,
+          slug: fileName ?? null,
+          error: status === "failed" ? (ackError || "node reported failure without a reason") : null,
+        });
       }
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, request_id: requestId, status }) }] };
     },

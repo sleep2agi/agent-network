@@ -665,6 +665,18 @@ export function pushEventToNetworkSessions(
   return deliveredSessions;
 }
 
+/** #5990 — 统计某网络当前在线的节点会话数（至少有一条未关闭 SSE 连接的会话键，排除 observer/user 通道）。 */
+export function countNetworkSessionSubscribers(networkId: string | null | undefined): number {
+  if (!networkId) return 0;
+  const prefix = `${networkId}:`;
+  let count = 0;
+  for (const [key, arr] of clients) {
+    if (!key.startsWith(prefix)) continue;
+    if (arr.some((c) => !c.closed)) count++;
+  }
+  return count;
+}
+
 /** #461 — 推送网络级摘要事件给该网络的所有观察者连接。
  *
  *  Callers pass ROUTING METADATA ONLY (task_id / from / to / status /
