@@ -6,9 +6,13 @@
 // the kernel's own estimate of reclaimable memory, which is what users care
 // about and is more accurate than freemem + buffers/cache heuristics).
 //
-// macOS/Win → node:os fallback (os.loadavg / os.totalmem / os.freemem). On
-// Windows os.loadavg() returns [0,0,0] — we keep it null in that case to
-// signal "unavailable" rather than a misleading zero.
+// macOS → `vm_stat` for available memory (free + inactive pages, the same
+// estimate psutil uses). os.freemem() on macOS counts only "Pages free", so a
+// 64 GB Mac with a warm file cache reported ~0.1 GB available (2026-12-06).
+//
+// Win (and macOS if vm_stat fails) → node:os fallback (os.loadavg /
+// os.totalmem / os.freemem). On Windows os.loadavg() returns [0,0,0] — we keep
+// it null in that case to signal "unavailable" rather than a misleading zero.
 //
 // Every field can be null independently — payload always contains the `host`
 // key with all fields present, so downstream aggregation logic doesn't need
@@ -82,6 +86,34 @@ function readLoadavg1Min(): number | null {
 
 interface MemStats { total: number | null; used: number | null; avail: number | null }
 
+/**
+ * Parse `vm_stat` output into available bytes (Pages free + Pages inactive).
+ * Inactive pages hold reclaimable file cache; "Pages free" alone excludes it.
+ * Returns null when the page size or either counter is missing.
+ */
+export function parseVmStatAvailableBytes(raw: string): number | null {
+  const pageSize = raw.match(/page size of (\d+) bytes/);
+  const count = (label: string): number | null => {
+    const m = raw.match(new RegExp(`^${label}:\\s+(\\d+)\\.?\\s*$`, "m"));
+    return m ? parseInt(m[1], 10) : null;
+  };
+  const free = count("Pages free");
+  const inactive = count("Pages inactive");
+  if (!pageSize || free == null || inactive == null) return null;
+  const size = parseInt(pageSize[1], 10);
+  if (!Number.isFinite(size) || size <= 0) return null;
+  return (free + inactive) * size;
+}
+
+function readDarwinAvailBytes(): number | null {
+  try {
+    const out = execFileSync("vm_stat", [], { encoding: "utf-8", timeout: 1000 });
+    return parseVmStatAvailableBytes(out);
+  } catch {
+    return null;
+  }
+}
+
 function readMemoryStats(): MemStats {
   if (osPlatform() === "linux") {
     try {
@@ -95,6 +127,16 @@ function readMemoryStats(): MemStats {
       const avail = parseKB("MemAvailable");
       if (total != null && avail != null && avail <= total) {
         return { total, used: total - avail, avail };
+      }
+    } catch { /* fall through to os.* */ }
+  }
+  if (osPlatform() === "darwin") {
+    try {
+      const total = osTotalmem();
+      const avail = readDarwinAvailBytes();
+      if (avail != null && total > 0) {
+        const clamped = Math.min(avail, total);
+        return { total, used: total - clamped, avail: clamped };
       }
     } catch { /* fall through to os.* */ }
   }
