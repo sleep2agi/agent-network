@@ -23,7 +23,7 @@ const noop = () => {};
 
 function setup(query: Query) {
   const attempts = slice("  let lastErr:", "\n// ═", "async function processWithClaude(");
-  const control = slice("    const claudeAbort =", "    log(`[control] interrupt", "async function processControlInstruction(");
+  const control = slice("  const claudeAbort =", "  return out;", "async function executeTurnInterrupt(");
   const stopReply = slice("  } catch (err: any) {", "    // #2028", "  const stopTurn = new UserStoppedTurn(taskId);");
   const state = slice("let currentClaudeAbort:", "// Only actual runtime", "let currentClaudeAbort:");
   const logs: string[] = [];
