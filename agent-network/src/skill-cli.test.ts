@@ -220,4 +220,26 @@ describe("anet skill CLI helpers (#5991)", () => {
       content: body,
     });
   });
+
+  test("submitSkillToHub surfaces Hub 422 skill_secret_detected together with message line hint", async () => {
+    const dir = await tmp("scli-sec-");
+    const file = path.join(dir, "SKILL.md");
+    await fs.writeFile(file, "---\nslug: secret-check\nname: Secret Check\n---\nline 1\n", "utf8");
+    const client = {
+      hubUrl: "https://hub.example.test",
+      token: "utok_user",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: "skill_secret_detected",
+            message: "第 5 行检测到疑似高熵密钥或凭据（已拦截提交，不回显原文）",
+          }),
+          { status: 422, headers: { "Content-Type": "application/json" } },
+        )) as typeof fetch,
+    };
+    await expect(
+      submitSkillToHub(client, { networkId: "net_1", filePath: file }),
+    ).rejects.toThrow("skill_secret_detected: 第 5 行检测到疑似高熵密钥或凭据（已拦截提交，不回显原文）");
+  });
 });
