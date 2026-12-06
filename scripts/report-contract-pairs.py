@@ -50,7 +50,7 @@ COPIED_BASELINE: dict[str, str] = {
     'codex-rollout-history-guard.ts': '5351fc8c3b8a',
     'external-schedule-contract.ts': 'a865578c968c',
     'host-telemetry.ts': '8e6946620adc',
-    'node-files.ts': '6b55dc786d9a',
+    'node-files.ts': '2beed113c5ea',
     'node-name.ts': '628328e729b1',
     'node-skills.ts': '77bb3ba24abb',
     'opencode-borrowed-launch-health.ts': '3e5ec8c197a2',

@@ -67,6 +67,10 @@ const SECRET_DIRS = new Set([".git", "codex-home", ".codex", ".grok", ".claude",
 /** 目录名:列出但不进入,不算凭据。 */
 const SKIPPED_DIRS = new Set(["node_modules"]);
 const SECRET_EXACT = new Set(["auth.json", ".npmrc", ".netrc", ".git-credentials"]);
+/** Files a node keeps next to its config under `.anet/`: the node token (config.json), its secrets
+ *  (secrets.env, vault-grants.json) and the local IPC token (local-ipc.json, #5995). Matched as
+ *  prefixes so editor/backup copies (config.json.bak, secrets.env~) stay hidden too. */
+const ANET_PRIVATE_FILES = ["config.json", "secrets.env", "vault-grants.json", "local-ipc.json"];
 
 const splitSegs = (p: string): string[] => p.split("/").filter((s) => s !== "" && s !== ".").map((s) => s.toLowerCase());
 
@@ -75,7 +79,7 @@ const splitSegs = (p: string): string[] => p.split("/").filter((s) => s !== "" &
  *   relPosix —— 相对工作目录(请求的路径,或 realpath 之后相对工作目录的路径)。
  *   rootAbs  —— 工作目录自身的绝对路径(posix);只作为「祖先目录」参与判定:工作目录本身
  *               就在 .claude/ .codex/ 之类里面时,里面的一切都算凭据;在 .anet/ 里面时
- *               config.json* 算凭据。工作目录自己的名字不参与文件名规则。
+ *               config.json* / secrets.env* / vault-grants.json* / local-ipc.json* 算凭据。工作目录自己的名字不参与文件名规则。
  * 任一祖先段(含末段)是凭据目录 → secret;末段按文件名规则判。大小写不敏感(macOS 默认不分大小写)。
  */
 export function secretReasonFor(relPosix: string, rootAbs = ""): "secret" | null {
@@ -91,7 +95,7 @@ export function secretReasonFor(relPosix: string, rootAbs = ""): "secret" | null
   if (base.startsWith("id_")) return "secret";
   if (base.startsWith("credentials")) return "secret";
   if (/\.(pem|key|p12|pfx)$/.test(base)) return "secret";
-  if (base.startsWith("config.json") && [...rootSegs, ...lower.slice(0, -1)].includes(".anet")) return "secret";
+  if (ANET_PRIVATE_FILES.some((name) => base.startsWith(name)) && [...rootSegs, ...lower.slice(0, -1)].includes(".anet")) return "secret";
   return null;
 }
 
