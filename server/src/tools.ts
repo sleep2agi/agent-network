@@ -137,6 +137,7 @@ import { parseHubTimestamp } from "./hub-timestamp";
 import { noteTerminalResultRead, purgeLogsResultNow, sweepNodeRequestContent } from "./node-request-retention.js";
 import { expireRulesFileRequest } from "./rules-file-timeout.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
+import { pushTaskStageEvent, type TaskStageInput } from "./task-stage-push.js";
 import { pollPacer } from "./poll-pacing.js";
 import { neverConsumedExpiryCounters, neverConsumeGate, persistentNeverConsumedExpiries } from "./expiry-counters.js";
 import { auditDepartment, createDepartment, deleteDepartment, listDepartments, setAgentDepartment, updateDepartment } from "./departments.js";
@@ -1663,13 +1664,30 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           runSql = addScope(runSql, runParams, effectiveNetId);
           const runResult = db.run(runSql, runParams);
           if (runResult.changes > 0) {
-            // Find task_id for logging
+            // Find task_id for logging + lightweight #5998 stage SSE (reusing this single query)
             const findParams: any[] = [effectiveAlias, task];
-            let findSql = "SELECT task_id FROM tasks WHERE to_name = ?1 AND content = ?2 AND status = 'running'";
+            let findSql = "SELECT task_id, from_name, to_name, runtime_submitted_at, consumed_at FROM tasks WHERE to_name = ?1 AND content = ?2 AND status = 'running'";
             findSql = addScope(findSql, findParams, effectiveNetId);
             findSql += " ORDER BY started_at DESC LIMIT 1";
-            const t = db.get<{ task_id: string }>(findSql, ...findParams);
-            if (t) logTaskEvent(t.task_id, null, "running", effectiveAlias);
+            const t = db.get<{
+              task_id: string;
+              from_name: string;
+              to_name: string;
+              runtime_submitted_at: string | null;
+              consumed_at: string | null;
+            }>(findSql, ...findParams);
+            if (t) {
+              logTaskEvent(t.task_id, null, "running", effectiveAlias);
+              pushTaskStageEvent({
+                networkId: effectiveNetId,
+                taskId: t.task_id,
+                from: t.from_name,
+                to: t.to_name,
+                status: "running",
+                runtimeSubmittedAt: t.runtime_submitted_at,
+                consumedAt: t.consumed_at,
+              });
+            }
           }
         } catch {}
       }
@@ -1902,13 +1920,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // the original row can have id == task_id but is already ACKed, while
       // the current row has a fresh transport id and the same logical task_id.
       const inboxTaskParams: any[] = [message_id, alias];
-      let inboxTaskSql = `SELECT id, type, requires_response, COALESCE(task_id, id) AS task_id
+      let inboxTaskSql = `SELECT id, type, requires_response, from_session, COALESCE(task_id, id) AS task_id
          FROM inbox
          WHERE session_name = ?2 AND acked = 0
            AND (id = ?1 OR (type = 'task' AND task_id = ?1))`;
       inboxTaskSql = addScope(inboxTaskSql, inboxTaskParams, effectiveNetId);
       inboxTaskSql += " ORDER BY created_at DESC LIMIT 1";
-      const inboxTask = db.get<{ id: string; type: string; requires_response: string | null; task_id: string }>(inboxTaskSql, ...inboxTaskParams);
+      const inboxTask = db.get<{ id: string; type: string; requires_response: string | null; from_session: string | null; task_id: string }>(inboxTaskSql, ...inboxTaskParams);
       if (!inboxTask) {
         return {
           content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "message not found or already acknowledged" }) }],
@@ -1941,7 +1959,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         let taskSql = "UPDATE tasks SET status = 'acked' WHERE task_id = ?1 AND status = 'delivered'";
         taskSql = addScope(taskSql, taskParams, effectiveNetId);
         const ackResult = db.run(taskSql, taskParams);
-        if (ackResult.changes > 0) logTaskEvent(inboxTask.task_id, "delivered", "acked", alias);
+        if (ackResult.changes > 0) {
+          logTaskEvent(inboxTask.task_id, "delivered", "acked", alias);
+          pushTaskStageEvent({
+            networkId: effectiveNetId,
+            taskId: inboxTask.task_id,
+            from: inboxTask.from_session,
+            to: alias,
+            status: "acked",
+            runtimeSubmittedAt: null,
+            consumedAt: null,
+          });
+        }
       } catch {}
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ ok: true }) }],
@@ -2010,6 +2039,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // Keep ownership preflight and every stamp in one SQLite transaction.
       // This closes the cross-process preflight→UPDATE race: no other writer
       // can reassign a task between the identity decision and the write.
+      const stagePushes: TaskStageInput[] = [];
       const outcome = db.transaction(() => {
         const canonicalCaller = resolveCanonicalAlias(enforceNetworkId, callerAlias).alias;
         const callerSession = db.get<{ node_id: string | null }>(
@@ -2019,8 +2049,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           enforceNetworkId,
           canonicalCaller,
         );
-        const rows = db.all<{ task_id: string; to_node_id: string | null; to_name: string; thread_id: string | null; turn_id: string | null }>(
-          `SELECT task_id, to_node_id, to_name, thread_id, turn_id FROM tasks
+        const rows = db.all<{
+          task_id: string;
+          from_name: string;
+          to_node_id: string | null;
+          to_name: string;
+          status: string;
+          runtime_submitted_at: string | null;
+          consumed_at: string | null;
+          thread_id: string | null;
+          turn_id: string | null;
+        }>(
+          `SELECT task_id, from_name, to_node_id, to_name, status, runtime_submitted_at, consumed_at, thread_id, turn_id FROM tasks
            WHERE network_id = ?1 AND task_id IN (${placeholders})`,
           enforceNetworkId,
           ...uniqueTaskIds,
@@ -2092,8 +2132,28 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           enforceNetworkId,
           ...uniqueTaskIds,
         );
+        for (const after of evidenceRows) {
+          const before = owned.get(after.task_id);
+          if (!before) continue;
+          if (before.runtime_submitted_at !== after.runtime_submitted_at || before.consumed_at !== after.consumed_at) {
+            stagePushes.push({
+              networkId: enforceNetworkId,
+              taskId: after.task_id,
+              from: before.from_name,
+              to: before.to_name,
+              status: before.status,
+              runtimeSubmittedAt: after.runtime_submitted_at,
+              consumedAt: after.consumed_at,
+            });
+          }
+        }
         return { ok: true as const, tasks: evidenceRows };
       });
+
+      // #5998 — emit lightweight task_stage SSE strictly AFTER transaction commit
+      if (outcome.ok && stagePushes.length > 0) {
+        for (const ev of stagePushes) pushTaskStageEvent(ev);
+      }
 
       return {
         content: [{
