@@ -40,7 +40,6 @@ import {
   openSync,
   readFileSync,
   realpathSync,
-  renameSync,
   unlinkSync,
   writeSync,
   type Stats,
@@ -48,6 +47,7 @@ import {
 import { createServer, type Server, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import type { LocalIpcEventFrame, LocalStreamBus } from "./local-ipc-bus";
 
 export const LOCAL_IPC_PROTOCOL_VERSION = 1;
@@ -394,7 +394,7 @@ function writeDiscoveryFileAtomic(nodeDir: string, discoveryPath: string, record
   closeSync(fd);
   try {
     chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, discoveryPath);
+    renameOverExistingSync(tmpPath, discoveryPath);
   } catch (err) {
     try { unlinkSync(tmpPath); } catch {}
     throw err;
