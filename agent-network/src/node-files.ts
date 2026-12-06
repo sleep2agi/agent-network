@@ -9,7 +9,7 @@
 //         (resolveInsideWorkDir)。列目录时软链接只报类型,不跟出去。
 //   🔴 3. 凭据类文件**永远不回内容**,连精确大小也不回(secretReasonFor,纯函数、有测试):
 //         .env*、*.pem、*.key、id_*、auth.json、credentials*、*.p12/*.pfx、.npmrc、.netrc、
-//         .git-credentials、.anet/ 下的 config.json、.git/ 内一切、各运行时会话库
+//         .git-credentials、.anet/ 下的 config.json* / local-ipc.json*、.git/ 内一切、各运行时会话库
 //         (codex-home/ .codex/ .grok/ .claude/)以及 .ssh/ .gnupg/ .aws/。
 //         判定同时看「请求的路径」和「realpath 之后的路径」,指向凭据的软链接也挡住。
 //   🔴 4. node_modules / .git 只列出目录本身,不往里走(no_descend)。
@@ -75,7 +75,7 @@ const splitSegs = (p: string): string[] => p.split("/").filter((s) => s !== "" &
  *   relPosix —— 相对工作目录(请求的路径,或 realpath 之后相对工作目录的路径)。
  *   rootAbs  —— 工作目录自身的绝对路径(posix);只作为「祖先目录」参与判定:工作目录本身
  *               就在 .claude/ .codex/ 之类里面时,里面的一切都算凭据;在 .anet/ 里面时
- *               config.json* 算凭据。工作目录自己的名字不参与文件名规则。
+ *               config.json* 与 local-ipc.json* 算凭据。工作目录自己的名字不参与文件名规则。
  * 任一祖先段(含末段)是凭据目录 → secret;末段按文件名规则判。大小写不敏感(macOS 默认不分大小写)。
  */
 export function secretReasonFor(relPosix: string, rootAbs = ""): "secret" | null {
@@ -91,7 +91,7 @@ export function secretReasonFor(relPosix: string, rootAbs = ""): "secret" | null
   if (base.startsWith("id_")) return "secret";
   if (base.startsWith("credentials")) return "secret";
   if (/\.(pem|key|p12|pfx)$/.test(base)) return "secret";
-  if (base.startsWith("config.json") && [...rootSegs, ...lower.slice(0, -1)].includes(".anet")) return "secret";
+  if ((base.startsWith("config.json") || base.startsWith("local-ipc.json")) && [...rootSegs, ...lower.slice(0, -1)].includes(".anet")) return "secret";
   return null;
 }
 

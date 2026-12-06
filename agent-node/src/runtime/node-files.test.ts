@@ -56,7 +56,10 @@ async function tree(): Promise<{ base: string; work: string }> {
   await w("work/.env.local", "LOCAL_TOKEN=also-secret\n");
   await w("work/config/app.key", "-----BEGIN PRIVATE KEY-----\n");
   await w("work/.anet/nodes/demo-node/config.json", '{"token":"ntok_secret"}');
+  await w("work/.anet/nodes/demo-node/local-ipc.json", '{"token":"ipc_secret_token"}');
+  await w("work/.anet/nodes/demo-node/local-ipc.json.tmp", '{"token":"ipc_secret_tmp"}');
   await w("work/.anet/nodes/demo-node/run.log", "hello log\n");
+  await w("work/local-ipc.json", '{"note":"ordinary project file outside .anet"}\n');
   await w("work/.git/HEAD", "ref: refs/heads/main\n");
   await w("work/node_modules/pkg/index.js", "module.exports = 1;\n");
   await w("work/big.log", "x".repeat(NODE_FILE_READ_MAX_BYTES + 1));
@@ -100,13 +103,16 @@ describe("secretReasonFor (pure deny rules)", () => {
     "auth.json", "codex/auth.json", "credentials", "aws/credentials.json", "store.p12", "cert.pfx",
     ".npmrc", "user.npmrc", ".netrc", ".git-credentials",
     ".anet/config.json", ".anet/nodes/demo-node/config.json", ".anet/config.json.bak-20260101",
+    ".anet/local-ipc.json", ".anet/nodes/demo-node/local-ipc.json", ".anet/nodes/demo-node/local-ipc.json.tmp",
+    ".anet/nodes/demo-node/local-ipc.json.12345.tmp", ".anet/nodes/demo-node/LOCAL-IPC.JSON",
     ".git", ".git/config", "sub/.git/HEAD",
     "codex-home", "nodes/x/codex-home/sessions/r.jsonl", ".codex/auth", ".grok/session.json", ".claude/settings.local.json",
     ".ssh/known_hosts", ".gnupg/pubring.kbx", ".aws/config",
   ];
   const fine = [
     "README.md", "src/environment.ts", "src/env.ts", "keys.ts", "monkey.ts", "identity.md", "src/id.ts",
-    "config.json", "configs/config.json", "app/config.json", ".anet/nodes/demo-node/run.log",
+    "config.json", "configs/config.json", "app/config.json",
+    "local-ipc.json", "configs/local-ipc.json", ".anet/nodes/demo-node/run.log",
     "docs/credential-rotation.md", "node_modules/pkg/index.js", ".github/workflows/ci.yml", "package.json",
   ];
   for (const p of secret) test(`secret: ${p}`, () => expect(secretReasonFor(p)).toBe("secret"));
@@ -116,6 +122,8 @@ describe("secretReasonFor (pure deny rules)", () => {
     expect(secretReasonFor("notes.md", "/home/user/.claude/projects/p")).toBe("secret");
     expect(secretReasonFor("", "/home/user/.codex")).toBe("secret");
     expect(secretReasonFor("config.json", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
+    expect(secretReasonFor("local-ipc.json", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
+    expect(secretReasonFor("local-ipc.json.tmp", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
     expect(secretReasonFor("run.log", "/srv/demo/.anet/nodes/demo-node")).toBeNull();
     // A work dir that happens to be named like a secret file is still browsable.
     expect(secretReasonFor("", "/srv/credentials-service")).toBeNull();
@@ -165,7 +173,14 @@ describe("listNodeFiles", () => {
     expect((await listNodeFiles(work, "src/lib")).entries.map((e) => e.name)).toEqual(["util.ts"]);
     expect((await listNodeFiles(work, "link-in")).entries.map((e) => e.name)).toEqual(["lib"]);
     const anet = await listNodeFiles(work, ".anet/nodes/demo-node");
-    expect(Object.fromEntries(anet.entries.map((e) => [e.name, e.hidden_reason ?? null]))).toEqual({ "config.json": "secret", "run.log": null });
+    expect(Object.fromEntries(anet.entries.map((e) => [e.name, e.hidden_reason ?? null]))).toEqual({
+      "config.json": "secret",
+      "local-ipc.json": "secret",
+      "local-ipc.json.tmp": "secret",
+      "run.log": null,
+    });
+    expect(anet.entries.find((e) => e.name === "local-ipc.json")?.size).toBeUndefined();
+    expect(anet.entries.find((e) => e.name === "local-ipc.json.tmp")?.size).toBeUndefined();
   });
 
   test("refuses ../, absolute, symlink-to-outside dir, .git and node_modules", async () => {
@@ -204,6 +219,10 @@ describe("readNodeFile", () => {
     expect(await readNodeFile(work, "README.md")).toMatchObject({ path: "README.md", name: "README.md", kind: "text", size: 7, content: "# demo\n" });
     expect(await readNodeFile(work, "link-in/lib/util.ts")).toMatchObject({ kind: "text", content: "export const x = 1;\n" });
     expect(await readNodeFile(work, ".anet/nodes/demo-node/run.log")).toMatchObject({ kind: "text" });
+    expect(await readNodeFile(work, "local-ipc.json")).toMatchObject({
+      kind: "text",
+      content: '{"note":"ordinary project file outside .anet"}\n',
+    });
   });
 
   test(".env is refused without being opened (it is mode 000 here), and without a size", async () => {
@@ -212,6 +231,18 @@ describe("readNodeFile", () => {
     expect(r).toEqual({ path: ".env", name: ".env", kind: "secret", hidden_reason: "secret" });
     expect(await readNodeFile(work, "config/app.key")).toMatchObject({ kind: "secret" });
     expect(await readNodeFile(work, ".anet/nodes/demo-node/config.json")).toMatchObject({ kind: "secret" });
+    expect(await readNodeFile(work, ".anet/nodes/demo-node/local-ipc.json")).toEqual({
+      path: ".anet/nodes/demo-node/local-ipc.json",
+      name: "local-ipc.json",
+      kind: "secret",
+      hidden_reason: "secret",
+    });
+    expect(await readNodeFile(work, ".anet/nodes/demo-node/local-ipc.json.tmp")).toEqual({
+      path: ".anet/nodes/demo-node/local-ipc.json.tmp",
+      name: "local-ipc.json.tmp",
+      kind: "secret",
+      hidden_reason: "secret",
+    });
     expect(await readNodeFile(work, ".git/HEAD")).toMatchObject({ kind: "secret" });
     // Existence is not revealed either.
     expect(await readNodeFile(work, ".env.missing")).toMatchObject({ kind: "secret" });
