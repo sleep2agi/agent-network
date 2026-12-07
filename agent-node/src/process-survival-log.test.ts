@@ -3,15 +3,21 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { formatLocalLogTime } from "./process-survival-log";
+import { parseLogChunk } from "./runtime/node-logs";
 
 const roots: string[] = [];
 afterEach(() => { while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true }); });
 
-function start(mode: string): { child: ChildProcessWithoutNullStreams; dir: string } {
+function start(
+  mode: string,
+  envOverrides?: Record<string, string>,
+): { child: ChildProcessWithoutNullStreams; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), "t705-survival-"));
   roots.push(dir);
   const child = spawn(process.execPath, [join(import.meta.dir, "process-survival-log.fixture.ts"), dir, mode], {
     stdio: ["ignore", "pipe", "pipe"],
+    ...(envOverrides ? { env: { ...process.env, ...envOverrides } } : {}),
   });
   return { child, dir };
 }
@@ -82,5 +88,49 @@ describe("agent-node process survival log", () => {
     const source = readFileSync(join(import.meta.dir, "cli.ts"), "utf8");
     expect(source).toContain('appendLine: GROK_EXECUTION_MODE === "cli"');
     expect(source).toContain("appendPrivateLogLine(PRIVATE_LOG_DIR");
+  });
+
+  test("#6000 — fatal/exit line prefixes use local timezone HH:MM:SS while keeping UTC date filenames", async () => {
+    const fixedIso = "2026-12-07T01:30:45.000Z";
+    const expectedUtcFile = "2026-12-07.log";
+
+    // UTC+8 (Asia/Shanghai): 01:30:45Z → local 09:30:45 in UTC-dated 2026-12-07.log
+    {
+      const { child, dir } = start("uncaught", {
+        TZ: "Asia/Shanghai",
+        SURVIVAL_FIXTURE_NOW_ISO: fixedIso,
+      });
+      expect(await ended(child)).toBe(1);
+      const log = readFileSync(join(dir, expectedUtcFile), "utf8");
+      expect(log).toContain("[09:30:45] [ERROR] [agent-node] [fatal] uncaughtException:");
+      expect(log).toContain("[09:30:45] [ERROR] [agent-node] [exit] code=1 reason=uncaughtException:");
+      expect(log).not.toContain("[01:30:45]");
+    }
+
+    // UTC-8 (America/Los_Angeles, PST in Dec): 01:30:45Z → local 17:30:45 in UTC-dated 2026-12-07.log
+    {
+      const { child, dir } = start("rejection", {
+        TZ: "America/Los_Angeles",
+        SURVIVAL_FIXTURE_NOW_ISO: fixedIso,
+      });
+      expect(await ended(child)).toBe(1);
+      const log = readFileSync(join(dir, expectedUtcFile), "utf8");
+      expect(log).toContain("[17:30:45] [ERROR] [agent-node] [fatal] unhandledRejection:");
+      expect(log).toContain("[17:30:45] [ERROR] [agent-node] [exit] code=1 reason=unhandledRejection:");
+      expect(log).not.toContain("[01:30:45]");
+    }
+
+    // Round-trip alignment with node-logs.ts#parseLogChunk in the current process timezone
+    const sampleDate = new Date(fixedIso);
+    const localPrefix = formatLocalLogTime(sampleDate);
+    expect(localPrefix).toBe(sampleDate.toTimeString().slice(0, 8));
+    const parsed = parseLogChunk(
+      expectedUtcFile,
+      `[${localPrefix}] [ERROR] [agent-node] [fatal] probe\n`,
+      0,
+    );
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].ts).toBe(sampleDate.getTime());
+    expect(parsed[0].level).toBe("error");
   });
 });

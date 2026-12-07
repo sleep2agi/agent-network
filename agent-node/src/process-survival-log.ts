@@ -28,6 +28,18 @@ function fullReason(value: unknown): string {
 }
 
 /**
+ * Local-timezone `HH:MM:SS` line-prefix timestamp matching `_log()` in `cli.ts`
+ * and `node-logs.ts#lineTimestamp` (which pairs a UTC `YYYY-MM-DD.log` filename
+ * with local-timezone line prefixes).
+ */
+export function formatLocalLogTime(date: Date): string {
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+/**
  * Last-resort diagnostics for a broken co-presence output pipe. EPIPE is
  * survivable and subsequent normal logger output goes only to the dated file.
  * Truly fatal events retain Node's stderr stack while stderr is healthy, and
@@ -46,14 +58,13 @@ export function installProcessSurvivalLog(options: ProcessSurvivalLogOptions): P
   let exitReason = "normal";
   let exiting = false;
 
-  const decorated = (level: "INFO" | "WARN" | "ERROR", event: "stream" | "fatal" | "exit", message: string) => {
-    const stamp = now().toISOString();
-    return `[${stamp.slice(11, 19)}] [${level.padEnd(5)}] [${alias}] [${event}] ${message}`;
-  };
-
-  const append = (line: string) => {
+  const record = (level: "INFO" | "WARN" | "ERROR", event: "stream" | "fatal" | "exit", message: string) => {
     try {
-      const date = now().toISOString().slice(0, 10);
+      // Sample one instant for both the UTC dated filename and the local-timezone
+      // HH:MM:SS line prefix so they align 1:1 with `_log()` and `node-logs.ts`.
+      const at = now();
+      const date = at.toISOString().slice(0, 10);
+      const line = `[${formatLocalLogTime(at)}] [${level.padEnd(5)}] [${alias}] [${event}] ${message}`;
       const safe = redact(line);
       if (options.appendLine) options.appendLine(date, safe);
       else {
@@ -71,7 +82,7 @@ export function installProcessSurvivalLog(options: ProcessSurvivalLogOptions): P
       else stderrBroken = true;
       if (!epipeRecorded) {
         epipeRecorded = true;
-        append(decorated("WARN", "stream", `${name} EPIPE; terminal output disabled, file logging continues`));
+        record("WARN", "stream", `${name} EPIPE; terminal output disabled, file logging continues`);
       }
       return;
     }
@@ -90,7 +101,7 @@ export function installProcessSurvivalLog(options: ProcessSurvivalLogOptions): P
     exiting = true;
     exitReason = `${kind}: ${oneLineReason(cause)}`;
     const detail = fullReason(cause);
-    append(decorated("ERROR", "fatal", `${kind}: ${detail}`));
+    record("ERROR", "fatal", `${kind}: ${detail}`);
     if (!stderrBroken) {
       try {
         writeSync(2, `${detail}\n`);
@@ -103,7 +114,7 @@ export function installProcessSurvivalLog(options: ProcessSurvivalLogOptions): P
   };
   process.on("uncaughtException", (cause) => fatal("uncaughtException", cause));
   process.on("unhandledRejection", (cause) => fatal("unhandledRejection", cause));
-  process.on("exit", (code) => append(decorated(code === 0 ? "INFO" : "ERROR", "exit", `code=${code} reason=${exitReason}`)));
+  process.on("exit", (code) => record(code === 0 ? "INFO" : "ERROR", "exit", `code=${code} reason=${exitReason}`));
 
   return { outputBroken: () => stdoutBroken || stderrBroken };
 }

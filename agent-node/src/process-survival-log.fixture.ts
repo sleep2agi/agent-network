@@ -2,7 +2,11 @@ import { installProcessSurvivalLog } from "./process-survival-log";
 
 const [logDir, mode] = process.argv.slice(2);
 if (!logDir || !mode) throw new Error("usage: fixture LOG_DIR MODE");
-installProcessSurvivalLog({ logDir });
+const fixedNowIso = process.env.SURVIVAL_FIXTURE_NOW_ISO;
+installProcessSurvivalLog({
+  logDir,
+  ...(fixedNowIso ? { now: () => new Date(fixedNowIso) } : {}),
+});
 
 if (mode === "epipe") {
   process.stdout.write("READY\n");
