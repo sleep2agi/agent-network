@@ -30,6 +30,13 @@ export const AGY_AUTH_METHOD_PREFERENCE = ["oauth-personal", "oauth-business", "
 /** #6005 — 默认空闲 15 分钟自动回收常驻 `agy acp` 子进程（支持 env 覆盖，0 = 关闭保活）。 */
 export const DEFAULT_AGY_WARM_IDLE_TTL_MS = DEFAULT_ACP_WARM_IDLE_TTL_MS;
 
+/**
+ * #6005 — 标准 ACP 的 `agy` 不发 Grok 专有的 `_x.ai/session/prompt_complete`；
+ * 默认保留 50ms 极短尾包安全窗口（较原 15s 快 300×，可接住 stdio 管道在 response 后微延迟到达的尾包），
+ * 并支持调用方通过 `opts.drainMs` 显式覆盖。
+ */
+export const DEFAULT_AGY_PROMPT_DRAIN_MS = 50;
+
 export function resolveAgyWarmIdleTtlMs(env: NodeJS.ProcessEnv = process.env): number {
   return resolveAcpWarmIdleTtlMs(env.ANET_AGY_WARM_IDLE_TTL_MS, DEFAULT_AGY_WARM_IDLE_TTL_MS);
 }
@@ -253,9 +260,8 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<GrokAcpTurnRe
     binary: opts.binary ?? agyBinary(),
     argv: [...AGY_ACP_ARGV],
     // agy 走标准 ACP（不发 Grok 专有的 `_x.ai/session/prompt_complete`）；
-    // session/prompt 返回前同一条 stdio 管道上的 session/update 已全部排空，
-    // 默认 drainMs=0，避免每轮白等 15 秒。
-    drainMs: opts.drainMs ?? 0,
+    // 默认保留 50ms 极短尾包安全窗口（替代原 15s 等待），接住微延迟尾包且支持 opts.drainMs 覆盖。
+    drainMs: opts.drainMs ?? DEFAULT_AGY_PROMPT_DRAIN_MS,
     // 2026-11-20：切模型是真的（负责人真机验证），但 agy 不发 model 事件，只能以
     // session/set_model 调用结果为准；不能再用「不读回、按 argv 记」那套。
     trustSetModelResult: true,

@@ -2,7 +2,7 @@ import { setActiveAcpTurn, clearActiveAcpTurn, cancelActiveAcpTurn, type ActiveA
 import { attachAcpUserReplyText } from "../acp-runner/user-error";
 import { acpPromptStopReason } from "../user-stopped-turn";
 import { GrokAcpClient, grokAgentStdioArgs } from "./client";
-import { computeAcpWarmContextKey, type AcpWarmSessionManager } from "./warm-session";
+import { AcpWarmSessionClosedError, computeAcpWarmContextKey, type AcpWarmSessionManager } from "./warm-session";
 import { newGrokTurnState, reduceGrokAcpNotification } from "./events";
 import type { GrokAcpNotification, GrokTurnState } from "./events";
 import {
@@ -300,8 +300,28 @@ class WarmTurnFallbackError extends Error {
   }
 }
 
+/**
+ * Redact potential secrets/tokens/URLs/local paths and clamp length before
+ * emitting a warm-fallback diagnostic cause to `onStderr`.
+ */
+export function sanitizeWarmFallbackCause(error: unknown, maxLen = 160): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "unknown error");
+  const redacted = raw
+    .replace(/\r?\n/g, " ")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:ntok|utok|ghp|gho|ghu|ghs|github_pat|xai|sk)_[A-Za-z0-9_-]{6,}\b/gi, "[REDACTED_TOKEN]")
+    .replace(/\b(token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, "[REDACTED_URL]")
+    .replace(/(?:[A-Za-z]:\\|\/(?:home|Users|private|var|tmp|etc|opt)\/)[^\s"'<>:,)]+/g, "[REDACTED_PATH]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!redacted) return "unknown error";
+  return redacted.length > maxLen ? `${redacted.slice(0, maxLen - 3)}...` : redacted;
+}
+
 function isNonRetryableWarmPromptError(error: unknown): boolean {
   if (error instanceof GrokModelMismatchError) return true;
+  if (error instanceof AcpWarmSessionClosedError) return true;
   const message = error instanceof Error ? error.message : String(error);
   if (
     message === CAPACITY_RETRY_EXHAUSTED_TEXT ||
@@ -323,6 +343,9 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
       return await runGrokAcpTurnCore(opts, warm, true);
     } catch (error) {
       if (error instanceof WarmTurnFallbackError) {
+        if (warm.isClosed()) {
+          throw new AcpWarmSessionClosedError();
+        }
         opts.onStderr?.(
           `[${opts.runtimeLabel ?? "grok"}] warm ACP session failed (${error.causeMessage}); falling back to cold restart`,
         );
@@ -427,6 +450,9 @@ async function runGrokAcpTurnCore(
       modelCheck = { effectiveModel: warmEntry.effectiveModel, modelSource: warmEntry.modelSource };
       await opts.onSession?.(sessionId);
     } else {
+      if (warm?.isClosed()) {
+        throw new AcpWarmSessionClosedError();
+      }
       opts.onPhase?.("spawning");
       client.start({ cwd: opts.cwd, env: childEnv, binary: opts.binary, model: opts.model, argv: opts.argv, nodeDir: opts.nodeDir, warn: opts.warn });
 
@@ -557,6 +583,9 @@ async function runGrokAcpTurnCore(
       ...(reusedWarm ? { reusedWarmSession: true } : {}),
     };
   } catch (error) {
+    if (error instanceof AcpWarmSessionClosedError) {
+      throw error;
+    }
     if (
       reusedWarm &&
       warm &&
@@ -565,8 +594,7 @@ async function runGrokAcpTurnCore(
       state.toolCalls === 0 &&
       !isNonRetryableWarmPromptError(error)
     ) {
-      const causeMessage = error instanceof Error ? error.message : String(error);
-      throw new WarmTurnFallbackError(causeMessage);
+      throw new WarmTurnFallbackError(sanitizeWarmFallbackCause(error));
     }
     throw attachAcpUserReplyText(error, opts.runtimeLabel ?? "grok");
   } finally {
@@ -593,8 +621,10 @@ async function runGrokAcpTurnCore(
 async function waitForPromptDrain(state: GrokTurnState, drainMs: number): Promise<void> {
   if (state.promptComplete || drainMs <= 0) return;
   const started = Date.now();
-  while (!state.promptComplete && Date.now() - started < drainMs) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  while (!state.promptComplete) {
+    const remaining = drainMs - (Date.now() - started);
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining)));
   }
 }
 

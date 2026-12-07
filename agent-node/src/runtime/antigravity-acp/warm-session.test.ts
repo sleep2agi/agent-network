@@ -3,9 +3,12 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cancelActiveAcpTurn } from "../acp-runner/active-turn";
-import { computeAcpWarmContextKey } from "../grok-build-acp/warm-session";
+import { sanitizeWarmFallbackCause } from "../grok-build-acp/runtime";
+import { AcpWarmSessionClosedError, computeAcpWarmContextKey } from "../grok-build-acp/warm-session";
 import {
+  AgyReplayOnlyError,
   createAgyWarmSessionManager,
+  DEFAULT_AGY_PROMPT_DRAIN_MS,
   DEFAULT_AGY_WARM_IDLE_TTL_MS,
   forgetAgyReplayEvidence,
   forgetAgySession,
@@ -31,7 +34,9 @@ const logFile = process.env.MOCK_LOG_FILE;
 const crashCounterFile = process.env.MOCK_CRASH_COUNTER_FILE || "";
 const crashOnPrompt = Number(process.env.MOCK_CRASH_ON_PROMPT || "0");
 const replayPrevious = process.env.MOCK_REPLAY_PREV === "1";
+const replayOnlyOnPrompt = Number(process.env.MOCK_REPLAY_ONLY_ON_PROMPT || "0");
 const slowPromptMs = Number(process.env.MOCK_SLOW_PROMPT_MS || "0");
+const trailingChunkDelayMs = Number(process.env.MOCK_TRAILING_CHUNK_DELAY_MS || "0");
 const emitStderrTag = process.env.MOCK_STDERR_TAG || "";
 const rl = readline.createInterface({ input: process.stdin });
 
@@ -128,10 +133,15 @@ rl.on("line", (line) => {
         },
       });
       const freshReply = "reply[" + promptText + "]@" + process.pid + "#" + promptSeqInProc;
-      const emittedText = replayPrevious && previousReplies.length > 0
-        ? previousReplies.join("") + freshReply
-        : freshReply;
-      previousReplies.push(freshReply);
+      const isReplayOnly = replayOnlyOnPrompt > 0 && promptSeqInProc === replayOnlyOnPrompt && previousReplies.length >= 2;
+      const emittedText = isReplayOnly
+        ? previousReplies.join("")
+        : (replayPrevious && previousReplies.length > 0
+            ? previousReplies.join("") + freshReply
+            : freshReply);
+      if (!isReplayOnly) {
+        previousReplies.push(freshReply);
+      }
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -144,6 +154,21 @@ rl.on("line", (line) => {
         },
       });
       send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+      if (trailingChunkDelayMs > 0) {
+        setTimeout(() => {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: activeSession,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: ":TRAILING_TAIL" },
+              },
+            },
+          });
+        }, trailingChunkDelayMs);
+      }
     };
     if (slowPromptMs > 0) {
       const timer = setTimeout(finish, slowPromptMs);
@@ -674,12 +699,221 @@ describe("antigravity-acp warm keep-alive (#6005)", () => {
     }
   });
 
-  test("cli.ts wires processWithAntigravity warmSession and shutdown/restart cleanup", () => {
+  test("6) close() while turn A is in-flight rejects queued turn B without spawning a new child (zero orphans)", async () => {
+    if (process.platform === "win32") return;
+    const cwd = mkdtempSync(join(tmpdir(), "agy-warm-close-queue-"));
+    const logFile = join(cwd, "mock.jsonl");
+    const fakeBin = writeMockAgyBinary(cwd);
+    const warmSession = createAgyWarmSessionManager({ idleTtlMs: 60_000 });
+    const sessionIds: string[] = [];
+
+    try {
+      let submittedA!: () => void;
+      const aSubmitted = new Promise<void>((resolve) => { submittedA = resolve; });
+
+      // Turn A is slow and in-flight
+      const turnAPromise = runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        prompt: "in-flight-A",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile, MOCK_SLOW_PROMPT_MS: "500" },
+        onSession: (id) => { sessionIds.push(id); },
+        onSubmitted: () => submittedA(),
+      });
+      await aSubmitted;
+
+      const spawnsBeforeClose = readLog(logFile).filter((e) => e.kind === "spawn");
+      expect(spawnsBeforeClose).toHaveLength(1);
+      const pidA = spawnsBeforeClose[0]!.pid;
+
+      // Turn B queues behind Turn A on the same warmSession
+      const turnBPromise = runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        prompt: "queued-B",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile, MOCK_SLOW_PROMPT_MS: "500" },
+      });
+
+      // Let Turn B enqueue on runExclusive, then trigger shutdown close()
+      await Bun.sleep(10);
+      await warmSession.close("signal shutdown");
+
+      // Turn A settles (rejected due to child closed) and Turn B MUST reject with AcpWarmSessionClosedError
+      await turnAPromise.catch(() => undefined);
+      let errB: unknown;
+      try {
+        await turnBPromise;
+      } catch (e) {
+        errB = e;
+      }
+      expect(errB).toBeInstanceOf(AcpWarmSessionClosedError);
+
+      // Post-close call is also rejected immediately before queuing
+      let errC: unknown;
+      try {
+        await runAgyAcpTurn({
+          cwd,
+          binary: fakeBin,
+          prompt: "after-close-C",
+          warmSession,
+          env: { MOCK_LOG_FILE: logFile },
+        });
+      } catch (e) {
+        errC = e;
+      }
+      expect(errC).toBeInstanceOf(AcpWarmSessionClosedError);
+
+      // Crucially: spawn count stayed 1 (queued Turn B never cold-spawned) and pidA exited cleanly
+      expect(readLog(logFile).filter((e) => e.kind === "spawn")).toHaveLength(1);
+      expect(await waitForPidExit(pidA)).toBe(true);
+    } finally {
+      await warmSession.close("test cleanup");
+      for (const sid of sessionIds) {
+        forgetAgySession(sid);
+        forgetAgyReplayEvidence(sid);
+      }
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("7) default 50ms drain buffer captures trailing session/update emitted 15ms after session/prompt response", async () => {
+    if (process.platform === "win32") return;
+    expect(DEFAULT_AGY_PROMPT_DRAIN_MS).toBe(50);
+    const cwd = mkdtempSync(join(tmpdir(), "agy-warm-trailing-"));
+    const logFile = join(cwd, "mock.jsonl");
+    const fakeBin = writeMockAgyBinary(cwd);
+    const warmSession = createAgyWarmSessionManager({ idleTtlMs: 60_000 });
+    const sessionIds: string[] = [];
+
+    try {
+      const liveChunks: string[] = [];
+      const res = await runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        prompt: "trailing-test",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile, MOCK_TRAILING_CHUNK_DELAY_MS: "15" },
+        onLiveUpdate: (u) => {
+          const content = u.content as { text?: string } | undefined;
+          if (u.sessionUpdate === "agent_message_chunk" && typeof content?.text === "string") {
+            liveChunks.push(content.text);
+          }
+        },
+      });
+      sessionIds.push(res.sessionId);
+      expect(res.replyText).toContain("reply[trailing-test]@");
+      expect(res.replyText).toEndWith(":TRAILING_TAIL");
+      expect(liveChunks).toContain(":TRAILING_TAIL");
+    } finally {
+      await warmSession.close("test cleanup");
+      for (const sid of sessionIds) {
+        forgetAgySession(sid);
+        forgetAgyReplayEvidence(sid);
+      }
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("8) AgyReplayOnlyError invalidates warm child immediately so next turn cold-starts fresh", async () => {
+    if (process.platform === "win32") return;
+    const cwd = mkdtempSync(join(tmpdir(), "agy-warm-replay-only-"));
+    const logFile = join(cwd, "mock.jsonl");
+    const fakeBin = writeMockAgyBinary(cwd);
+    const warmSession = createAgyWarmSessionManager({ idleTtlMs: 60_000 });
+    const sessionIds: string[] = [];
+
+    try {
+      const t1 = await runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        prompt: "r1",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile, MOCK_REPLAY_ONLY_ON_PROMPT: "3" },
+      });
+      sessionIds.push(t1.sessionId);
+      const pid1 = readLog(logFile).filter((e) => e.kind === "spawn")[0]!.pid;
+
+      const t2 = await runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        sessionId: t1.sessionId,
+        prompt: "r2",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile, MOCK_REPLAY_ONLY_ON_PROMPT: "3" },
+      });
+      expect(t2.reusedWarmSession).toBe(true);
+
+      // Prompt #3 emits exact concatenation of r1 + r2 with no new content -> AgyReplayOnlyError
+      let caught: unknown;
+      try {
+        await runAgyAcpTurn({
+          cwd,
+          binary: fakeBin,
+          sessionId: t1.sessionId,
+          prompt: "r3-replay-only",
+          warmSession,
+          env: { MOCK_LOG_FILE: logFile, MOCK_REPLAY_ONLY_ON_PROMPT: "3" },
+        });
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(AgyReplayOnlyError);
+      expect((caught as AgyReplayOnlyError).code).toBe("agy_replay_only_no_new_content");
+      // Warm instance must be destroyed and old child exited
+      expect(warmSession.hasWarmSession()).toBe(false);
+      expect(await waitForPidExit(pid1)).toBe(true);
+
+      // Next turn cold-starts a fresh child (spawn count = 2) and succeeds
+      const t4 = await runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        sessionId: undefined,
+        prompt: "r4-fresh",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile, MOCK_REPLAY_ONLY_ON_PROMPT: "3" },
+      });
+      sessionIds.push(t4.sessionId);
+      expect(t4.reusedWarmSession).toBeUndefined();
+      expect(t4.replyText).toContain("reply[r4-fresh]@");
+      expect(readLog(logFile).filter((e) => e.kind === "spawn")).toHaveLength(2);
+    } finally {
+      await warmSession.close("test cleanup");
+      for (const sid of sessionIds) {
+        forgetAgySession(sid);
+        forgetAgyReplayEvidence(sid);
+      }
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("sanitizeWarmFallbackCause redacts tokens, URLs, and local paths and clamps length", () => {
+    const raw = new Error(
+      "failed Bearer abc123XYZ token=mysecret99 ntok_supersecret123456 at https://example.com/mcp?tok=1 in /home/ubuntu/secret/config.json " +
+        "x".repeat(220),
+    );
+    const out = sanitizeWarmFallbackCause(raw);
+    expect(out).not.toContain("abc123XYZ");
+    expect(out).not.toContain("mysecret99");
+    expect(out).not.toContain("ntok_supersecret123456");
+    expect(out).not.toContain("https://example.com");
+    expect(out).not.toContain("/home/ubuntu/secret/config.json");
+    expect(out).toContain("Bearer [REDACTED]");
+    expect(out).toContain("[REDACTED_TOKEN]");
+    expect(out).toContain("[REDACTED_URL]");
+    expect(out).toContain("[REDACTED_PATH]");
+    expect(out.length).toBeLessThanOrEqual(160);
+  });
+
+  test("cli.ts wires processWithAntigravity warmSession, awaited hot-model invalidation, and settled shutdown/restart cleanup", () => {
     const cli = readFileSync(new URL("../../cli.ts", import.meta.url), "utf8");
     expect(cli).toContain("warmSession: getDefaultAgyWarmSession()");
-    expect(cli).toContain('await closeAntigravityWarmRuntime("signal shutdown")');
-    expect(cli).toContain('await closeAntigravityWarmRuntime("config restart")');
-    expect(cli).toContain('await closeAntigravityWarmRuntime("config restart_only")');
+    expect(cli).toContain('closeAntigravityWarmRuntime("signal shutdown")');
+    expect(cli).toContain('closeAntigravityWarmRuntime("config restart")');
+    expect(cli).toContain('closeAntigravityWarmRuntime("config restart_only")');
     expect(cli).toContain('invalidateAgyWarmSession("hot-secret-applied")');
+    expect(cli).toMatch(/await import\("\.\/runtime\/antigravity-acp\/runtime"\)\s*\.then\(\(m\) => m\.invalidateAgyWarmSession\("hot-model-update"\)\)/);
+    expect(cli).toMatch(/Promise\.allSettled\(\[\s*closeOpencodeRuntime\("signal shutdown"\),\s*closeAntigravityWarmRuntime\("signal shutdown"\)/);
   });
 });

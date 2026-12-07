@@ -6,6 +6,15 @@ import type { AcpMcpServerEntry, GrokModelSource } from "./runtime";
 /** Default idle keep-alive TTL for a warm ACP child process (15 minutes). */
 export const DEFAULT_ACP_WARM_IDLE_TTL_MS = 15 * 60_000;
 
+/** Thrown when a turn enters or dequeues on a closed `AcpWarmSessionManager` (shutdown). */
+export class AcpWarmSessionClosedError extends Error {
+  readonly code = "acp_warm_session_closed";
+  constructor(message = "ACP warm session manager is closed") {
+    super(message);
+    this.name = "AcpWarmSessionClosedError";
+  }
+}
+
 export interface AcpWarmSessionManagerOptions {
   /**
    * Idle timeout before an unused warm child is gracefully closed to reclaim memory.
@@ -171,12 +180,19 @@ export class AcpWarmSessionManager {
 
   /** Serialize turn execution on this manager so two turns never interleave on one client. */
   async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closed) {
+      throw new AcpWarmSessionClosedError();
+    }
     const prev = this.queue;
     let release!: () => void;
     this.queue = new Promise<void>((resolveQueue) => {
       release = resolveQueue;
     });
     await prev;
+    if (this.closed) {
+      release();
+      throw new AcpWarmSessionClosedError();
+    }
     this.activeTurnCount += 1;
     this.clearIdleTimer();
     try {

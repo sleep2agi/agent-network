@@ -8902,8 +8902,10 @@ async function processConfigUpdate(): Promise<void> {
         warn(`[config-apply] restart_only ack restarting failed (continuing to exit): ${ackErr?.message || ackErr}`);
       }
       await drainInFlightThink();
-      await closeOpencodeRuntime("config restart_only");
-      await closeAntigravityWarmRuntime("config restart_only");
+      await Promise.allSettled([
+        closeOpencodeRuntime("config restart_only"),
+        closeAntigravityWarmRuntime("config restart_only"),
+      ]);
       // 2026-10-31 —— 退出前写**持久标记**：退出码只有 8 bit、语义由接收方解释、且不持久。
       // wrapper 启动时读它，才知道「这次退出是按计划的」。
       writeRestartIntent(NODE_DIR, {
@@ -9129,7 +9131,7 @@ async function processConfigUpdate(): Promise<void> {
         // as model_effective while the new model awaits its next turn.
         agyEffectiveModel = undefined;
         agyModelSource = undefined;
-        void import("./runtime/antigravity-acp/runtime")
+        await import("./runtime/antigravity-acp/runtime")
           .then((m) => m.invalidateAgyWarmSession("hot-model-update"))
           .catch(() => undefined);
       }
@@ -9155,8 +9157,10 @@ async function processConfigUpdate(): Promise<void> {
       warn(`[config-apply] restart ack restarting failed (continuing to exit): ${ackErr?.message || ackErr}`);
     }
     await drainInFlightThink();
-    await closeOpencodeRuntime("config restart");
-    await closeAntigravityWarmRuntime("config restart");
+    await Promise.allSettled([
+      closeOpencodeRuntime("config restart"),
+      closeAntigravityWarmRuntime("config restart"),
+    ]);
     writeRestartIntent(NODE_DIR, {
       reason: "apply_restart",
       at: Date.now(),
@@ -10600,8 +10604,10 @@ const shutdown = async () => {
   log("shutting down...");
   await sourceForkWorker?.stop();
   await import('./runtime/daemon-provider-login.js').then(m => m.closeProviderLogins()).catch(() => {});
-  await closeOpencodeRuntime("signal shutdown");
-  await closeAntigravityWarmRuntime("signal shutdown");
+  await Promise.allSettled([
+    closeOpencodeRuntime("signal shutdown"),
+    closeAntigravityWarmRuntime("signal shutdown"),
+  ]);
   await grokCopresenceRuntimeSession?.close().catch((e: any) => {
     warn(`[grok-copresence] close failed: ${e?.message || e}`);
   });
