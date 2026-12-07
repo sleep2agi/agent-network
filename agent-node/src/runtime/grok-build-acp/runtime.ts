@@ -467,8 +467,8 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
         // the drain after the runtime has already ended this prompt.
         const activeTurn: ActiveAcpTurn = { client, sessionId, runtime: "acp" };
         setActiveAcpTurn(activeTurn);
-        acceptingPromptUpdates = true;
         try {
+          acceptingPromptUpdates = true;
           opts.onPhase?.("prompting");
           const promptRequest = client.requestWithIdleTimeout("session/prompt", {
             sessionId,
