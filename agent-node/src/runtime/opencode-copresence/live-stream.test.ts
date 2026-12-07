@@ -249,7 +249,12 @@ describe("OpenCode copresence live stream (#6004)", () => {
 
     const bus = createLocalStreamBus();
     const frames: Array<{ kind: string; data: Record<string, unknown> }> = [];
-    const unsub = bus.subscribe((f) => frames.push({ kind: f.kind, data: f.data }));
+    const unsub = bus.subscribe((f) => {
+      frames.push({ kind: f.kind, data: f.data });
+      if (f.kind === "text_delta" && f.data.text === "吐字") {
+        sseEventsDeliveredResolve();
+      }
+    });
 
     const tracker = createOpenCodeLiveStreamTracker({
       sessionId: "ses_sse",
@@ -313,8 +318,19 @@ describe("OpenCode copresence live stream (#6004)", () => {
     let entries: any[] = [];
     let sseRes: import("node:http").ServerResponse | null = null;
     let sseClosed = false;
+    let sseClosedResolve!: () => void;
+    const sseClosedPromise = new Promise<void>((r) => { sseClosedResolve = r; });
     let sseReadyResolve!: () => void;
     const sseReady = new Promise<void>((r) => { sseReadyResolve = r; });
+    let sseEventsDeliveredResolve!: () => void;
+    const sseEventsDelivered = new Promise<void>((r) => { sseEventsDeliveredResolve = r; });
+
+    const markSseClosed = () => {
+      if (!sseClosed) {
+        sseClosed = true;
+        sseClosedResolve();
+      }
+    };
 
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -337,7 +353,9 @@ describe("OpenCode copresence live stream (#6004)", () => {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
         res.write(`data: ${JSON.stringify({ type: "server.connected", properties: {} })}\n\n`);
         sseRes = res;
-        res.on("close", () => { sseClosed = true; });
+        req.on("close", markSseClosed);
+        res.on("close", markSseClosed);
+        req.socket?.on("close", markSseClosed);
         sseReadyResolve();
         return;
       }
@@ -355,6 +373,7 @@ describe("OpenCode copresence live stream (#6004)", () => {
           send({ type: "message.part.updated", properties: { part: { id: "prt_t", callID: "call_ls", sessionID: sid, messageID: "msg_AsstE2e1", type: "tool", tool: "bash", state: { status: "completed", output: "ok", time: { start: 100, end: 180 } } } } });
           send({ type: "message.part.updated", properties: { part: { id: "prt_txt", sessionID: sid, messageID: "msg_AsstE2e1", type: "text", text: "实时" } } });
           send({ type: "message.part.delta", properties: { sessionID: sid, messageID: "msg_AsstE2e1", partID: "prt_txt", field: "text", delta: "吐字" } });
+          await Promise.race([sseEventsDelivered, new Promise((r) => setTimeout(r, 2_000))]);
           // Populate V2 history with the completed turn (anonymous parts without part.id)
           entries = [
             { id: msgId, type: "user", text: "hi" },
@@ -392,7 +411,12 @@ describe("OpenCode copresence live stream (#6004)", () => {
 
     const bus = createLocalStreamBus();
     const frames: Array<{ kind: string; data: Record<string, unknown> }> = [];
-    const unsub = bus.subscribe((f) => frames.push({ kind: f.kind, data: f.data }));
+    const unsub = bus.subscribe((f) => {
+      frames.push({ kind: f.kind, data: f.data });
+      if (f.kind === "text_delta" && f.data.text === "吐字") {
+        sseEventsDeliveredResolve();
+      }
+    });
 
     const session = await openVettedOpenCodeV2Copresence({
       backend: OPENCODE_V2_BACKEND,
@@ -411,8 +435,8 @@ describe("OpenCode copresence live stream (#6004)", () => {
         onLiveEvent: (ev) => emitLiveStreamEventToBus(bus, ev, "task-v2-e2e"),
       });
       expect(outcome.replyText).toBe("实时吐字完成");
-      // Wait briefly for server to observe aborted SSE socket close
-      await new Promise((r) => setTimeout(r, 30));
+      // Wait for server to observe aborted SSE socket close (before finally ends sseRes)
+      await Promise.race([sseClosedPromise, new Promise((r) => setTimeout(r, 2_000))]);
       expect(sseClosed).toBe(true);
     } finally {
       unsub();
@@ -433,4 +457,64 @@ describe("OpenCode copresence live stream (#6004)", () => {
       duration_ms: 80,
     });
   }, 15_000);
+
+  test("startOpenCodeSseTap tears down an idle open SSE socket promptly on AbortSignal", async () => {
+    let openRes: import("node:http").ServerResponse | null = null;
+    let connectedResolve!: () => void;
+    const connected = new Promise<void>((r) => { connectedResolve = r; });
+    let closed = false;
+    let closedResolve!: () => void;
+    const closedPromise = new Promise<void>((r) => { closedResolve = r; });
+    const markClosed = () => {
+      if (!closed) {
+        closed = true;
+        closedResolve();
+      }
+    };
+
+    const server = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write(`data: ${JSON.stringify({ type: "server.connected" })}\n\n`);
+      openRes = res;
+      req.on("close", markClosed);
+      res.on("close", markClosed);
+      req.socket?.on("close", markClosed);
+      connectedResolve();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as { port: number };
+
+    const ac = new AbortController();
+    const received: unknown[] = [];
+    let receivedFirstResolve!: () => void;
+    const receivedFirst = new Promise<void>((r) => { receivedFirstResolve = r; });
+
+    const tapPromise = startOpenCodeSseTap({
+      url: `http://127.0.0.1:${port}`,
+      password: "pw",
+      paths: ["/api/event"],
+      onEvent: (ev) => {
+        received.push(ev);
+        receivedFirstResolve();
+      },
+      signal: ac.signal,
+    });
+
+    try {
+      await connected;
+      await receivedFirst;
+      expect(received).toEqual([{ type: "server.connected" }]);
+      ac.abort();
+      await Promise.race([
+        Promise.all([tapPromise, closedPromise]),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("SSE tap did not close on abort")), 2_000)),
+      ]);
+      expect(closed).toBe(true);
+    } finally {
+      ac.abort();
+      openRes?.end();
+      server.close();
+    }
+  });
 });

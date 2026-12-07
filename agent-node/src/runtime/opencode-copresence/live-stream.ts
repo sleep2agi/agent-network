@@ -18,6 +18,8 @@
 //   3. `reset()` wipes all per-turn offset tables and tool timers on turn
 //      completion, interrupt, timeout, error, or capacity retry.
 
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
 import type { LocalStreamLiveEvent } from "../local-ipc-bus";
 import { opencodeDirectoryHeader } from "./workspace-path";
 import type { OpenCodeV2Entry } from "./v2-session";
@@ -607,18 +609,100 @@ export interface OpenCodeSseTapOptions {
   signal: AbortSignal;
 }
 
+function tapSingleSsePath(
+  targetUrl: URL,
+  headers: Record<string, string>,
+  onEvent: (payload: unknown) => void,
+  signal: AbortSignal,
+): Promise<"fallback" | "done"> {
+  if (signal.aborted) return Promise.resolve("done");
+  const requestFn = targetUrl.protocol === "https:" ? httpsRequest : httpRequest;
+  return new Promise((resolve) => {
+    let settled = false;
+    let activeRes: IncomingMessage | null = null;
+    const finish = (outcome: "fallback" | "done") => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const onAbort = () => {
+      try { activeRes?.destroy(); } catch {}
+      try { req.destroy(); } catch {}
+      finish("done");
+    };
+    const req = requestFn(
+      targetUrl,
+      {
+        method: "GET",
+        headers: { ...headers, connection: "close" },
+        agent: false,
+      },
+      (res) => {
+        activeRes = res;
+        const status = res.statusCode ?? 0;
+        if (signal.aborted) {
+          res.destroy();
+          finish("done");
+          return;
+        }
+        if (status === 404 || status === 405) {
+          res.resume();
+          res.destroy();
+          finish("fallback");
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          res.destroy();
+          finish("done");
+          return;
+        }
+        const decoder = new TextDecoder();
+        const parser = createSseJsonParser(onEvent);
+        res.on("data", (chunk: Buffer | string) => {
+          if (signal.aborted) return;
+          const text = typeof chunk === "string"
+            ? chunk
+            : decoder.decode(chunk, { stream: true });
+          if (text) parser.push(text);
+        });
+        res.on("end", () => {
+          if (!signal.aborted) {
+            parser.push(decoder.decode());
+            parser.flush();
+          }
+          finish("done");
+        });
+        res.on("close", () => finish("done"));
+        res.on("error", () => finish("done"));
+      },
+    );
+    req.on("error", () => finish("done"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    req.end();
+  });
+}
+
 /**
  * Lightweight, best-effort per-turn SSE tap for OpenCode (`GET /api/event` or
- * `/event`). Connects once, streams decoded JSON events into `onEvent`, and
- * exits quietly on 404/405/disconnect/abort so the authoritative turn loop is
- * never disrupted.
+ * `/event`). Uses dedicated `node:http(s)` transport so `signal.abort()` tears
+ * down the underlying TCP socket immediately across Bun/Node versions without
+ * stalling in a pending `fetch()` stream read. Exits quietly on 404/405/error.
  */
 export function startOpenCodeSseTap(opts: OpenCodeSseTapOptions): Promise<void> {
   const auth = `Basic ${Buffer.from(`opencode:${opts.password}`).toString("base64")}`;
+  const baseUrl = opts.url.replace(/\/+$/, "");
   return (async () => {
     for (const path of opts.paths) {
       if (opts.signal.aborted) return;
       try {
+        const targetUrl = new URL(`${baseUrl}${path}`);
+        if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") return;
         const headers: Record<string, string> = {
           authorization: auth,
           accept: "text/event-stream",
@@ -626,34 +710,8 @@ export function startOpenCodeSseTap(opts: OpenCodeSseTapOptions): Promise<void> 
         if (opts.directory) {
           headers["x-opencode-directory"] = opencodeDirectoryHeader(opts.directory);
         }
-        const res = await fetch(`${opts.url}${path}`, {
-          method: "GET",
-          headers,
-          redirect: "error",
-          signal: opts.signal,
-        });
-        if (res.status === 404 || res.status === 405) {
-          try { await res.body?.cancel(); } catch {}
-          continue; // Try fallback path (e.g. /api/event -> /event)
-        }
-        if (!res.ok || !res.body) {
-          try { await res.body?.cancel(); } catch {}
-          return;
-        }
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        const parser = createSseJsonParser(opts.onEvent);
-        try {
-          while (!opts.signal.aborted) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) parser.push(decoder.decode(value, { stream: true }));
-          }
-          parser.push(decoder.decode());
-          parser.flush();
-        } finally {
-          try { await reader.cancel(); } catch {}
-        }
+        const outcome = await tapSingleSsePath(targetUrl, headers, opts.onEvent, opts.signal);
+        if (outcome === "fallback") continue;
         return;
       } catch {
         // Abort or transport drop: exit quietly; polling / final reply remains authoritative.
