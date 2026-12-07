@@ -1743,6 +1743,7 @@ import {
   emitAcpUpdateToBus,
   emitClaudeMessageToBus,
   emitCodexEventToBus,
+  emitLiveStreamEventToBus,
 } from "./runtime/local-ipc-bus";
 import {
   startLocalIpcServer,
@@ -5218,6 +5219,7 @@ async function processWithOpencode(
       onSubmitted: evidence?.submitted,
       onConsumed: evidence?.consumed,
       onCapacityRetry: reportCapacityRetry,
+      onLiveEvent: (ev) => emitLiveStreamEventToBus(localStreamBus, ev, taskId),
       // #1879 —— 选「排队」的第一半：等待期间把「在等、等了多久」持续报出去。
       // 节点会话行本来就带 task 文本，Hub/客户端的节点卡片直接显示它 ⇒ 不用翻日志，
       // 也不会被误读成「节点卡死」。30 分钟硬预算不变（那是在兜住合法的长构建）。
@@ -5604,6 +5606,7 @@ async function processWithOwnedFollowUpReplyOnly(entry: OwnedFollowUpReceiptEntr
     resumeOwnedFollowUp: entry, interactiveDashboardTask: true, log,
     onSubmitted: replyEvidence.submitted,
     onConsumed: () => replyEvidence.consumed({ threadId: entry.threadId, turnId: entry.ownerTurnId }),
+    onLiveEvent: (ev) => emitLiveStreamEventToBus(localStreamBus, ev, entry.taskId),
     onActivity: event => { if (event.turnId === entry.ownerTurnId) replyEvidence.activity({ taskId: entry.taskId, threadId: entry.threadId, turnId: event.turnId }); },
   });
   if (outcome.failed) codexModelAuth.noteError(outcome.replyText);
@@ -5677,6 +5680,7 @@ async function processWithCodexAppServer(
     // Keep queue audience explicit: generic bridge steering is not proof of a human request.
     interactiveDashboardTask: steerIfExternalTurn,
     log,
+    onLiveEvent: (ev) => emitLiveStreamEventToBus(localStreamBus, ev, taskId),
     onActivity: (event) => {
       if (event.kind === "agent_delta") localStreamBus.emitPhase("streaming", taskId);
       else if (event.kind === "item_started") localStreamBus.emitPhase("running_tool", taskId);

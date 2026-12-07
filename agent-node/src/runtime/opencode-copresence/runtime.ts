@@ -69,6 +69,11 @@ import {
 export { fetchOpenCodeJson } from "./http";
 import { importV1Checkpoint, readV1Checkpoint, verifyV1ImportedHistory, writeV1Checkpoint,
   type V1CheckpointIdentity } from "./v1-checkpoint";
+import {
+  createOpenCodeLiveStreamTracker,
+  startOpenCodeSseTap,
+  type OpenCodeLiveStreamEvent,
+} from "./live-stream";
 
 export { OPENCODE_DEFAULT_TASK_TIMEOUT_MS };
 
@@ -258,6 +263,11 @@ export interface OpenCodeCopresenceSession {
        * 调用方用它把「正在等哪一轮」落盘，这样进程重启后能知道自己错过了什么。
        */
       onLateReplyArmed?: (info: { threadId: string; turnId: string }) => void;
+      /**
+       * #6004 —— 实时过程流回调（thinking / text_delta / tool_start / tool_end），
+       * 由调用方转发到 localStreamBus；未提供时不打开 SSE 旁路，保持零额外请求。
+       */
+      onLiveEvent?: (event: OpenCodeLiveStreamEvent) => void;
     },
     /**
      * #1879 ③ —— 排队项的归属：这条任务是谁的（task id + 提交者）。
@@ -1251,6 +1261,7 @@ export async function openVettedOpenCodeCopresence(
        * 调用方用它把「正在等哪一轮」落盘，这样进程重启后能知道自己错过了什么。
        */
       onLateReplyArmed?: (info: { threadId: string; turnId: string }) => void;
+      onLiveEvent?: (event: OpenCodeLiveStreamEvent) => void;
         },
         /**
          * #1879 ③ —— 归属：排队项绑定 task 与提交者。
@@ -1322,6 +1333,9 @@ export async function openVettedOpenCodeCopresence(
           // custom suffix sorts after OpenCode's timestamp prefix and can make
           // a later user turn appear already answered. Generate the exact
           // ascending ID shape used by OpenCode 1.18.1 instead.
+          const liveTracker = evidence?.onLiveEvent
+            ? createOpenCodeLiveStreamTracker({ sessionId: created.id, onEvent: evidence.onLiveEvent })
+            : null;
           for (;;) {
           const messageId = createOpenCodeAscendingMessageId();
           if (deadline > 0 && Date.now() >= deadline) {
@@ -1343,6 +1357,17 @@ export async function openVettedOpenCodeCopresence(
           // "TimeoutError: The operation timed out" instead of the truthful
           // OpenCodeCopresenceTimeoutError (CI run 37127942901, test230).
           const turnSignal = turnTimeoutMs > 0 ? AbortSignal.timeout(turnTimeoutMs) : undefined;
+          const sseAbort = liveTracker ? new AbortController() : null;
+          if (liveTracker && sseAbort) {
+            liveTracker.beginTurn(messageId, { activeImmediately: true });
+            void startOpenCodeSseTap({
+              url,
+              password,
+              paths: ["/event"],
+              onEvent: (raw) => liveTracker.ingestSseEvent(raw),
+              signal: sseAbort.signal,
+            });
+          }
           try {
             message = await request(`/session/${created.id}/message`, {
               method: "POST",
@@ -1387,6 +1412,8 @@ export async function openVettedOpenCodeCopresence(
             if (borrowed) unknownWrite = true;
             throw error;
           } finally {
+            sseAbort?.abort();
+            liveTracker?.reset();
             // The body is fully read (or the request failed) by now; free the
             // per-turn connection pool. Bun's built-in `undici` shim has no
             // destroy(), hence the optional call.
@@ -1570,7 +1597,7 @@ export function wrapSharedCopresenceSession(
     ...(core.selectedSessionModel ? { selectedSessionModel: (id: string) => core.selectedSessionModel!(id) } : {}),
     ...(core.steer ? { steer: (prompt: string) => core.steer!(prompt) } : {}),
     notify: (message, timeoutMs, sender) => core.notify(message, timeoutMs, sender),
-    submit: (prompt, timeoutMs, sender, evidence) => core.submit(prompt, timeoutMs, sender, evidence),
+    submit: (prompt, timeoutMs, sender, evidence, owner) => core.submit(prompt, timeoutMs, sender, evidence, owner),
     async close(mode?: { restart?: boolean }) {
       await core.close(mode);
       await hooks.afterClose?.();

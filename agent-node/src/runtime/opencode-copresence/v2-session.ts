@@ -85,6 +85,7 @@ import { resolve } from "path";
 import { installV2RegistryPlugin, waitForOpenCodeV2Commhub } from "./v2-readiness";
 import { removeOpenCodeV2CatalogEndpoint, writeOpenCodeV2CatalogEndpoint } from "../opencode-v2-catalog-endpoint";
 import { createSessionBackgroundControl } from "./session-background";
+import { createOpenCodeLiveStreamTracker, startOpenCodeSseTap } from "./live-stream";
 
 const USERNAME = "opencode";
 const HISTORY_PAGE_LIMIT = 200;
@@ -1001,9 +1002,31 @@ export async function openVettedOpenCodeV2Copresence(
           let capacityRetries = 0;
           const visibleSender = normalizeNoticeSender(sender);
           const visiblePrompt = visibleSender ? `[来自 ${visibleSender}] ${prompt}` : prompt;
+          const liveTracker = evidence?.onLiveEvent
+            ? createOpenCodeLiveStreamTracker({ sessionId, onEvent: evidence.onLiveEvent })
+            : null;
           // "queue", never the default "steer": a human turn in progress
           // finishes first and our prompt starts its own segment.
           capacityAttempts: for (;;) {
+          const sseAbort = liveTracker ? new AbortController() : null;
+          let preSubmitEvents: unknown[] | null = liveTracker ? [] : null;
+          if (liveTracker && sseAbort) {
+            void startOpenCodeSseTap({
+              url,
+              password,
+              directory,
+              paths: ["/api/event", "/event"],
+              onEvent: (raw) => {
+                if (preSubmitEvents) {
+                  if (preSubmitEvents.length < 64) preSubmitEvents.push(raw);
+                } else {
+                  liveTracker.ingestSseEvent(raw);
+                }
+              },
+              signal: sseAbort.signal,
+            });
+          }
+          try {
           const accepted = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/prompt`, {
             method: "POST",
             body: JSON.stringify({ text: visiblePrompt, delivery: "queue" }),
@@ -1011,6 +1034,12 @@ export async function openVettedOpenCodeV2Copresence(
           const messageId = accepted?.data?.id;
           if (typeof messageId !== "string" || !/^msg_[A-Za-z0-9]+$/.test(messageId)) {
             throw new Error("OpenCode v2 prompt returned no message id");
+          }
+          if (liveTracker) {
+            liveTracker.beginTurn(messageId);
+            const buffered = preSubmitEvents ?? [];
+            preSubmitEvents = null;
+            for (const raw of buffered) liveTracker.ingestSseEvent(raw);
           }
           evidence?.onSubmitted?.();
           let delivered = false;
@@ -1038,8 +1067,10 @@ export async function openVettedOpenCodeV2Copresence(
               misses = 0;
               if (!delivered) {
                 delivered = true;
+                liveTracker?.markTurnActive();
                 evidence?.onConsumed?.();
               }
+              liveTracker?.ingestV2EntriesAfter(after);
               const verdict = openCodeV2TurnVerdict(after);
               if (verdict.state === "done") {
                 try {
@@ -1143,6 +1174,11 @@ export async function openVettedOpenCodeV2Copresence(
             });
           }
           throw new OpenCodeCopresenceTimeoutError("reply", budgetMs);
+          } finally {
+            preSubmitEvents = null;
+            sseAbort?.abort();
+            liveTracker?.reset();
+          }
           }
         });
         inFlight += 1;

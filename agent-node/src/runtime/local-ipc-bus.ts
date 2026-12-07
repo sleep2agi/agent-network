@@ -76,6 +76,13 @@ export function truncateUtf8Bytes(input: string, maxBytes: number): string {
   return `${acc}${TRUNCATED_SUFFIX}`;
 }
 
+const SENSITIVE_IPC_EXTRA_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  // HTTP/HTTPS/SOCKS URL embedded userinfo (e.g. proxy credentials)
+  [/([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^@\s/]+@/gi, "$1[REDACTED]@"],
+  // Sensitive credential file paths (Unix or Windows) — never expose secret store locations
+  [/(?:(?:[A-Za-z]:)?[\\/][^\s"'`<>|]*?)?(?:\.anet[\\/]nodes[\\/][^\s"'`<>|\\/]+[\\/](?:secrets\.env|node-secrets\.json|vault-grants\.json)|\.codex[\\/]auth\.json|\.ssh[\\/]id_[A-Za-z0-9._-]+)/gi, "[REDACTED_PATH]"],
+];
+
 /** 严格顺序：① 全量脱敏 → ② 截断至 ≤ maxBytes（默认 4 KiB）。 */
 export function redactAndTruncateText(
   raw: string,
@@ -83,7 +90,11 @@ export function redactAndTruncateText(
   maxBytes = LOCAL_IPC_EVENT_TEXT_MAX_BYTES,
 ): string {
   if (!raw) return "";
-  const redacted = redactor.redact(raw);
+  let redacted = redactor.redact(raw);
+  for (const [pattern, replacement] of SENSITIVE_IPC_EXTRA_PATTERNS) {
+    pattern.lastIndex = 0;
+    redacted = redacted.replace(pattern, replacement);
+  }
   return truncateUtf8Bytes(redacted, maxBytes);
 }
 
@@ -497,6 +508,60 @@ export function emitCodexEventToBus(
         status: String(it.status || "completed"),
       }, taskId);
     }
+  }
+}
+
+/** 归一化实时流事件（供 OpenCode 共存与 Codex App-Server 复用）。 */
+export type LocalStreamLiveEvent =
+  | { kind: "thinking"; text: string }
+  | { kind: "text_delta"; text: string }
+  | { kind: "tool_start"; callId: string; name: string; summary?: string }
+  | { kind: "tool_end"; callId: string; name: string; status: string; durationMs?: number; summary?: string };
+
+/**
+ * 将归一化实时流事件（OpenCode 共存 / Codex App-Server 等）映射为标准
+ * LocalStreamBus 事件，保持无订阅者零开销 fast-path 与全量脱敏管线。
+ */
+export function emitLiveStreamEventToBus(
+  bus: LocalStreamBus,
+  ev: LocalStreamLiveEvent | null | undefined,
+  taskId?: string | null,
+): void {
+  if (!ev || typeof ev !== "object") return;
+  const subscribed = bus.hasSubscribers();
+  if (ev.kind === "thinking") {
+    if (!ev.text) return;
+    bus.emit("thinking", subscribed ? { text: ev.text } : MAPPER_EMPTY_DATA, taskId);
+    return;
+  }
+  if (ev.kind === "text_delta") {
+    if (!ev.text) return;
+    bus.emit("text_delta", subscribed ? { text: ev.text } : MAPPER_EMPTY_DATA, taskId);
+    return;
+  }
+  if (ev.kind === "tool_start") {
+    if (!subscribed) {
+      bus.emit("tool_start", MAPPER_EMPTY_DATA, taskId);
+      return;
+    }
+    bus.emit("tool_start", {
+      call_id: ev.callId,
+      name: ev.name || "tool",
+      ...(ev.summary ? { summary: ev.summary } : {}),
+    }, taskId);
+    return;
+  }
+  if (ev.kind === "tool_end") {
+    if (!subscribed) return;
+    bus.emit("tool_end", {
+      call_id: ev.callId,
+      name: ev.name || "tool",
+      status: ev.status || "completed",
+      ...(typeof ev.durationMs === "number" && Number.isFinite(ev.durationMs)
+        ? { duration_ms: Math.max(0, Math.round(ev.durationMs)) }
+        : {}),
+      ...(ev.summary ? { summary: ev.summary } : {}),
+    }, taskId);
   }
 }
 
