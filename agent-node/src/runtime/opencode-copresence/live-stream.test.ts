@@ -21,12 +21,14 @@ describe("OpenCode copresence live stream (#6004)", () => {
     expect(computeIncrementalDelta("Hello", "Hello")).toBe("");
     expect(computeIncrementalDelta("Hello", "Hello world")).toBe(" world");
     expect(computeIncrementalDelta("Hello world", "Hello")).toBe("");
-    // Diverged rewrite emits the full suffix after LCP ("ab" -> "XYZ"), not dropping "X"
-    expect(computeIncrementalDelta("abc", "abXYZ")).toBe("XYZ");
-    expect(computeIncrementalDelta("abXYZ", "abXYZ!")).toBe("!");
+    // Non-prefix diverged rewrites return "" so append-only IPC streams never
+    // concatenate corrupted/duplicated text like "abcXYZ".
+    expect(computeIncrementalDelta("abc", "abXYZ")).toBe("");
+    expect(computeIncrementalDelta("abc", "abXYZ!")).toBe("");
+    expect(computeIncrementalDelta("abc", "abcDEF")).toBe("DEF");
   });
 
-  test("diverged cumulative rewrite emits full LCP suffix without duplicating on subsequent updates", () => {
+  test("diverged cumulative rewrite suppresses non-prefix deltas so append-only joinedText stays uncorrupted", () => {
     const events: OpenCodeLiveStreamEvent[] = [];
     const tracker = createOpenCodeLiveStreamTracker({
       sessionId: "ses_div",
@@ -41,6 +43,7 @@ describe("OpenCode copresence live stream (#6004)", () => {
       type: "message.part.updated",
       properties: { part: { id: "prt_1", sessionID: "ses_div", messageID: "msg_a_div", type: "text", text: "abc" } },
     });
+    // Non-prefix diverged snapshots must emit nothing and must NOT overwrite emitted prefix "abc"
     tracker.ingestSseEvent({
       type: "message.part.updated",
       properties: { part: { id: "prt_1", sessionID: "ses_div", messageID: "msg_a_div", type: "text", text: "abXYZ" } },
@@ -49,17 +52,26 @@ describe("OpenCode copresence live stream (#6004)", () => {
       type: "message.part.updated",
       properties: { part: { id: "prt_1", sessionID: "ses_div", messageID: "msg_a_div", type: "text", text: "abXYZ!" } },
     });
-    // Subsequent anonymous V2 history poll matching the rewritten full text must not duplicate
+    // Valid prefix continuation after ignored divergence resumes cleanly from "abc"
+    tracker.ingestSseEvent({
+      type: "message.part.updated",
+      properties: { part: { id: "prt_1", sessionID: "ses_div", messageID: "msg_a_div", type: "text", text: "abcDEF" } },
+    });
+    // Subsequent anonymous V2 history poll matching prefix extends cleanly without duplicating
     tracker.ingestV2EntriesAfter([
       { id: "msg_u_div", type: "user", text: "hi" },
-      { id: "msg_a_div", type: "assistant", content: [{ type: "text", text: "abXYZ!!" }], finish: "stop" },
+      { id: "msg_a_div", type: "assistant", content: [{ type: "text", text: "abcDEF!" }], finish: "stop" },
     ]);
     expect(events).toEqual([
       { kind: "text_delta", text: "abc" },
-      { kind: "text_delta", text: "XYZ" },
-      { kind: "text_delta", text: "!" },
+      { kind: "text_delta", text: "DEF" },
       { kind: "text_delta", text: "!" },
     ]);
+    const joinedText = events
+      .filter((e): e is Extract<OpenCodeLiveStreamEvent, { kind: "text_delta" }> => e.kind === "text_delta")
+      .map((e) => e.text)
+      .join("");
+    expect(joinedText).toBe("abcDEF!");
   });
 
   test("ingestV2EntriesAfter isolates queued human TUI history segments and activates only after our user turn (#6004)", () => {
@@ -655,4 +667,213 @@ describe("OpenCode copresence live stream (#6004)", () => {
       server.close();
     }
   });
+
+  test("end-to-end openVettedOpenCodeV2Copresence submit() isolates queued human TUI history and stray foreign-parent entries using real history slices (#6004)", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "anet-6004-v2queue-"));
+    const password = "pw-e2e-queue";
+    const expectedAuth = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+    const sid = "ses_QueueE2e01";
+    const ourUserMsgId = "msg_OurQueued01";
+    const humanUserEntry = { id: "msg_HumanUser01", type: "user", text: "human TUI task" };
+    const humanAsstEntry = {
+      id: "msg_HumanAsst01",
+      type: "assistant",
+      parentID: "msg_HumanUser01",
+      content: [
+        { type: "reasoning", text: "人类历史思考" },
+        { type: "tool", name: "bash" },
+        { type: "text", text: "人类历史正文" },
+      ],
+      finish: "stop",
+    };
+    const realUserEntry = { id: ourUserMsgId, type: "user", text: "[来自 admin] our queued prompt" };
+    const strayAsstEntry = {
+      id: "msg_StrayAsst01",
+      type: "assistant",
+      parentID: "msg_HumanUser01",
+      content: [
+        { type: "reasoning", text: "异源思考" },
+        { type: "tool", name: "grep" },
+        { type: "text", text: "异源正文" },
+      ],
+    };
+    const ourAsstPartial = {
+      id: "msg_OurAsst01",
+      type: "assistant",
+      parentID: ourUserMsgId,
+      content: [
+        { type: "reasoning", text: "本轮思考" },
+        { type: "tool", name: "read" },
+        { type: "text", text: "本轮" },
+      ],
+    };
+    const ourAsstFinal = {
+      id: "msg_OurAsst01",
+      type: "assistant",
+      parentID: ourUserMsgId,
+      content: [
+        { type: "reasoning", text: "本轮思考" },
+        { type: "tool", name: "read" },
+        { type: "text", text: "本轮完整回复" },
+      ],
+      finish: "stop",
+    };
+    const idleEntry = { id: "msg_IdleQueue01", type: "idle", outcome: "succeeded" };
+
+    let messagePollCount = 0;
+    let inInbox = false;
+    let framesObservedWhileQueued = -1;
+    let sseRes: import("node:http").ServerResponse | null = null;
+    let sseClosed = false;
+    let sseClosedResolve!: () => void;
+    const sseClosedPromise = new Promise<void>((r) => { sseClosedResolve = r; });
+    let sseReadyResolve!: () => void;
+    const sseReady = new Promise<void>((r) => { sseReadyResolve = r; });
+    const markSseClosed = () => {
+      if (!sseClosed) {
+        sseClosed = true;
+        sseClosedResolve();
+      }
+    };
+    const sendSse = (ev: unknown) => {
+      sseRes?.write(`data: ${JSON.stringify(ev)}\n\n`);
+    };
+
+    const bus = createLocalStreamBus();
+    const frames: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const unsub = bus.subscribe((f) => frames.push({ kind: f.kind, data: f.data }));
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.headers.authorization !== expectedAuth) {
+        res.statusCode = 401;
+        res.end("unauthorized");
+        return;
+      }
+      if (url.pathname === "/api/info") {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ version: "2.0.22", pid: process.pid }));
+        return;
+      }
+      if (url.pathname === "/api/session" && req.method === "POST") {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data: { id: sid, location: { directory: workDir }, model: { providerID: "stub", id: "m1" } } }));
+        return;
+      }
+      if (url.pathname === "/api/event" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write(`data: ${JSON.stringify({ type: "server.connected", properties: {} })}\n\n`);
+        sseRes = res;
+        req.on("close", markSseClosed);
+        res.on("close", markSseClosed);
+        req.socket?.on("close", markSseClosed);
+        sseReadyResolve();
+        return;
+      }
+      if (url.pathname === `/api/session/${sid}/prompt` && req.method === "POST") {
+        inInbox = true;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data: { id: ourUserMsgId } }));
+        void (async () => {
+          await sseReady;
+          // Emit human TUI live SSE events while our prompt is queued in /inbox
+          sendSse({ type: "message.updated", properties: { info: { id: "msg_HumanAsst01", sessionID: sid, role: "assistant", parentID: "msg_HumanUser01" } } });
+          sendSse({ type: "message.part.updated", properties: { part: { id: "prt_hr", sessionID: sid, messageID: "msg_HumanAsst01", type: "reasoning", text: "人类SSE思考" } } });
+          sendSse({ type: "message.part.updated", properties: { part: { id: "prt_ht", callID: "call_human_bash", sessionID: sid, messageID: "msg_HumanAsst01", type: "tool", tool: "bash", state: { status: "running", title: "human bash" } } } });
+          sendSse({ type: "message.part.updated", properties: { part: { id: "prt_hx", sessionID: sid, messageID: "msg_HumanAsst01", type: "text", text: "人类SSE正文" } } });
+        })();
+        return;
+      }
+      if (url.pathname === `/api/session/${sid}/inbox` && req.method === "GET") {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data: inInbox ? [{ id: ourUserMsgId }] : [] }));
+        return;
+      }
+      if (url.pathname === `/api/session/${sid}/message` && req.method === "GET") {
+        messagePollCount += 1;
+        res.setHeader("content-type", "application/json");
+        if (messagePollCount <= 2) {
+          // Polls 1 & 2: prompt still queued in /inbox; history only has human TUI turn
+          if (messagePollCount === 2) {
+            sendSse({ type: "message.part.delta", properties: { sessionID: sid, messageID: "msg_HumanAsst01", partID: "prt_hx", field: "text", delta: "（人类并发SSE）" } });
+          }
+          res.end(JSON.stringify({ data: [humanAsstEntry, humanUserEntry], cursor: { next: null } }));
+          return;
+        }
+        if (messagePollCount === 3) {
+          // Capture exact frame count observed across the entire queued phase before dequeueing
+          framesObservedWhileQueued = frames.length;
+          inInbox = false;
+          // Late human SSE event arriving right as our turn dequeues must remain blocked
+          sendSse({ type: "message.part.updated", properties: { part: { id: "prt_hx", sessionID: sid, messageID: "msg_HumanAsst01", type: "text", text: "人类迟到SSE" } } });
+          res.end(JSON.stringify({
+            data: [ourAsstPartial, strayAsstEntry, realUserEntry, humanAsstEntry, humanUserEntry],
+            cursor: { next: null },
+          }));
+          return;
+        }
+        res.end(JSON.stringify({
+          data: [idleEntry, ourAsstFinal, strayAsstEntry, realUserEntry, humanAsstEntry, humanUserEntry],
+          cursor: { next: null },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as { port: number };
+
+    const session = await openVettedOpenCodeV2Copresence({
+      backend: OPENCODE_V2_BACKEND,
+      binary: "",
+      env: {},
+      cwd: workDir,
+      workDir,
+      model: "stub/m1",
+      sharedServer: { url: `http://127.0.0.1:${port}`, password },
+      tmuxRunner: () => "",
+      tmuxRespawn: () => {},
+    });
+
+    try {
+      const outcome = await session.submit("our queued prompt", 10_000, "admin", {
+        onLiveEvent: (ev) => emitLiveStreamEventToBus(bus, ev, "task-v2-queue"),
+      });
+      expect(outcome.replyText).toBe("本轮完整回复");
+      await Promise.race([sseClosedPromise, new Promise((r) => setTimeout(r, 2_000))]);
+      expect(sseClosed).toBe(true);
+    } finally {
+      unsub();
+      await session.close();
+      sseRes?.end();
+      server.close();
+      rmSync(workDir, { recursive: true, force: true });
+    }
+
+    // Zero events during the entire queued phase
+    expect(framesObservedWhileQueued).toBe(0);
+    expect(messagePollCount).toBeGreaterThanOrEqual(4);
+
+    // Zero leakage of human TUI or stray foreign-parent entries anywhere in frames
+    const serialized = JSON.stringify(frames);
+    expect(serialized).not.toContain("人类");
+    expect(serialized).not.toContain("异源");
+    expect(serialized).not.toContain("bash");
+    expect(serialized).not.toContain("grep");
+
+    // Only our assistant turn streamed cleanly with exact joined thinking & text
+    const joinedThinking = frames.filter((f) => f.kind === "thinking").map((f) => f.data.text).join("");
+    const joinedText = frames.filter((f) => f.kind === "text_delta").map((f) => f.data.text).join("");
+    expect(joinedThinking).toBe("本轮思考");
+    expect(joinedText).toBe("本轮完整回复");
+    expect(frames.filter((f) => f.kind === "tool_start")).toHaveLength(1);
+    expect(frames.filter((f) => f.kind === "tool_end")).toHaveLength(1);
+    expect(frames.find((f) => f.kind === "tool_start")!.data.name).toBe("read");
+    expect(frames.find((f) => f.kind === "tool_end")!.data).toMatchObject({
+      name: "read",
+      status: "completed",
+    });
+  }, 15_000);
 });

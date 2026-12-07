@@ -30,8 +30,13 @@ const TOOL_PART_TYPES = new Set(["tool", "tool-call", "tool_call", "tool_use", "
 
 /**
  * Compute purely incremental text delta from an already-emitted prefix and a
- * newly observed cumulative string snapshot. Never re-emits previously sent
- * text, and ignores stale/shorter out-of-order snapshots.
+ * newly observed cumulative string snapshot.
+ *
+ * Downstream local IPC consumers are strictly append-only (`acc += delta`).
+ * Only strict prefix extensions (`incomingFull.startsWith(prevEmitted)`) emit a
+ * delta; stale/shorter snapshots and non-prefix diverged rewrites return `""`
+ * so the append-only live stream never receives corrupted or duplicated text
+ * (the authoritative final reply still lands on turn completion).
  */
 export function computeIncrementalDelta(prevEmitted: string, incomingFull: string): string {
   if (!incomingFull) return "";
@@ -39,18 +44,7 @@ export function computeIncrementalDelta(prevEmitted: string, incomingFull: strin
   if (incomingFull.startsWith(prevEmitted)) {
     return incomingFull.slice(prevEmitted.length);
   }
-  if (prevEmitted.startsWith(incomingFull)) {
-    return "";
-  }
-  // Rare diverged rewrite (e.g. "abc" → "abXYZ"): emit the new suffix after
-  // the longest common prefix ("XYZ") so rewritten characters are not dropped.
-  if (incomingFull.length <= prevEmitted.length) return "";
-  let lcp = 0;
-  const limit = Math.min(prevEmitted.length, incomingFull.length);
-  while (lcp < limit && prevEmitted.charCodeAt(lcp) === incomingFull.charCodeAt(lcp)) {
-    lcp += 1;
-  }
-  return incomingFull.slice(lcp);
+  return "";
 }
 
 function compactSummary(value: unknown): string | undefined {
@@ -424,6 +418,7 @@ export function createOpenCodeLiveStreamTracker(
         if (anchoredByUserEntry || turnActive) break;
         if (typeof entry.id === "string" && entry.id) {
           ignoredMessageIds.add(entry.id);
+          if (entry.type === "user") messageRoles.set(entry.id, "user");
         }
         continue;
       }
