@@ -76,6 +76,72 @@ export function truncateUtf8Bytes(input: string, maxBytes: number): string {
   return `${acc}${TRUNCATED_SUFFIX}`;
 }
 
+// Bounded scheme + non-overlapping userinfo classes guarantee strictly linear matching.
+const SENSITIVE_URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]{0,24}:\/\/)[^\s:@/]+:[^@\s/]+@/gi;
+
+// Unprefixed suffix matcher (zero variable-length prefix → O(n), zero backtracking).
+const SENSITIVE_PATH_SUFFIX_RE =
+  /(?:\.anet[\\/]nodes[\\/][^\s"'`<>|\\/]+[\\/](?:secrets\.env|node-secrets\.json|vault-grants\.json)|\.codex[\\/]auth\.json|\.ssh[\\/]id_[A-Za-z0-9._-]+)/gi;
+
+function isPathPrefixBoundary(ch: string): boolean {
+  return (
+    ch <= " "
+    || ch === '"'
+    || ch === "'"
+    || ch === "`"
+    || ch === "<"
+    || ch === ">"
+    || ch === "|"
+    || ch === "="
+    || ch === ","
+    || ch === ";"
+    || ch === "("
+    || ch === ")"
+    || ch === "["
+    || ch === "]"
+    || ch === "{"
+    || ch === "}"
+  );
+}
+
+/**
+ * Strictly O(n) sensitive credential path redactor (Unix & Windows).
+ * Matches only the anchored secret-store suffix first, then walks backwards
+ * within the current token to cover any leading directory/drive prefix without
+ * regex backtracking on long slash-heavy payloads.
+ */
+function redactSensitivePaths(text: string): string {
+  SENSITIVE_PATH_SUFFIX_RE.lastIndex = 0;
+  let match = SENSITIVE_PATH_SUFFIX_RE.exec(text);
+  if (!match) return text;
+  let out = "";
+  let lastCopied = 0;
+  while (match) {
+    let start = match.index;
+    const end = start + match[0].length;
+    if (start > lastCopied && (text[start - 1] === "/" || text[start - 1] === "\\")) {
+      while (start > lastCopied) {
+        const ch = text[start - 1]!;
+        if (isPathPrefixBoundary(ch)) break;
+        if (ch === ":") {
+          const isWinDrive =
+            start >= lastCopied + 2
+            && /[A-Za-z]/.test(text[start - 2]!)
+            && (text[start] === "\\" || text[start] === "/");
+          if (!isWinDrive) break;
+        }
+        start -= 1;
+      }
+    }
+    out += text.slice(lastCopied, start);
+    out += "[REDACTED_PATH]";
+    lastCopied = end;
+    match = SENSITIVE_PATH_SUFFIX_RE.exec(text);
+  }
+  out += text.slice(lastCopied);
+  return out;
+}
+
 /** 严格顺序：① 全量脱敏 → ② 截断至 ≤ maxBytes（默认 4 KiB）。 */
 export function redactAndTruncateText(
   raw: string,
@@ -83,7 +149,10 @@ export function redactAndTruncateText(
   maxBytes = LOCAL_IPC_EVENT_TEXT_MAX_BYTES,
 ): string {
   if (!raw) return "";
-  const redacted = redactor.redact(raw);
+  let redacted = redactor.redact(raw);
+  SENSITIVE_URL_USERINFO_RE.lastIndex = 0;
+  redacted = redacted.replace(SENSITIVE_URL_USERINFO_RE, "$1[REDACTED]@");
+  redacted = redactSensitivePaths(redacted);
   return truncateUtf8Bytes(redacted, maxBytes);
 }
 
@@ -497,6 +566,60 @@ export function emitCodexEventToBus(
         status: String(it.status || "completed"),
       }, taskId);
     }
+  }
+}
+
+/** 归一化实时流事件（供 OpenCode 共存与 Codex App-Server 复用）。 */
+export type LocalStreamLiveEvent =
+  | { kind: "thinking"; text: string }
+  | { kind: "text_delta"; text: string }
+  | { kind: "tool_start"; callId: string; name: string; summary?: string }
+  | { kind: "tool_end"; callId: string; name: string; status: string; durationMs?: number; summary?: string };
+
+/**
+ * 将归一化实时流事件（OpenCode 共存 / Codex App-Server 等）映射为标准
+ * LocalStreamBus 事件，保持无订阅者零开销 fast-path 与全量脱敏管线。
+ */
+export function emitLiveStreamEventToBus(
+  bus: LocalStreamBus,
+  ev: LocalStreamLiveEvent | null | undefined,
+  taskId?: string | null,
+): void {
+  if (!ev || typeof ev !== "object") return;
+  const subscribed = bus.hasSubscribers();
+  if (ev.kind === "thinking") {
+    if (!ev.text) return;
+    bus.emit("thinking", subscribed ? { text: ev.text } : MAPPER_EMPTY_DATA, taskId);
+    return;
+  }
+  if (ev.kind === "text_delta") {
+    if (!ev.text) return;
+    bus.emit("text_delta", subscribed ? { text: ev.text } : MAPPER_EMPTY_DATA, taskId);
+    return;
+  }
+  if (ev.kind === "tool_start") {
+    if (!subscribed) {
+      bus.emit("tool_start", MAPPER_EMPTY_DATA, taskId);
+      return;
+    }
+    bus.emit("tool_start", {
+      call_id: ev.callId,
+      name: ev.name || "tool",
+      ...(ev.summary ? { summary: ev.summary } : {}),
+    }, taskId);
+    return;
+  }
+  if (ev.kind === "tool_end") {
+    if (!subscribed) return;
+    bus.emit("tool_end", {
+      call_id: ev.callId,
+      name: ev.name || "tool",
+      status: ev.status || "completed",
+      ...(typeof ev.durationMs === "number" && Number.isFinite(ev.durationMs)
+        ? { duration_ms: Math.max(0, Math.round(ev.durationMs)) }
+        : {}),
+      ...(ev.summary ? { summary: ev.summary } : {}),
+    }, taskId);
   }
 }
 

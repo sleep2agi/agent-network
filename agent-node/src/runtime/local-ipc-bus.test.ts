@@ -5,6 +5,8 @@ import {
   emitAcpUpdateToBus,
   emitClaudeMessageToBus,
   emitCodexEventToBus,
+  emitLiveStreamEventToBus,
+  redactAndTruncateText,
   truncateUtf8Bytes,
 } from "./local-ipc-bus";
 
@@ -172,6 +174,10 @@ describe("local-ipc-bus redaction, truncation, ring buffer, and runtime mappers 
     emitAcpUpdateToBus(bus, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "acp-delta" } }, "t-hot");
     emitClaudeMessageToBus(bus, { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "claude-delta" } } }, "t-hot");
     emitCodexEventToBus(bus, { type: "item.completed", item: { id: "x", type: "agent_message", text: "codex-delta" } }, "t-hot");
+    emitLiveStreamEventToBus(bus, { kind: "thinking", text: "oc-think" }, "t-hot");
+    emitLiveStreamEventToBus(bus, { kind: "tool_start", callId: "t1", name: "bash", summary: "ls" }, "t-hot");
+    emitLiveStreamEventToBus(bus, { kind: "tool_end", callId: "t1", name: "bash", status: "completed", durationMs: 12 }, "t-hot");
+    emitLiveStreamEventToBus(bus, { kind: "text_delta", text: "oc-delta" }, "t-hot");
 
     expect(bus.snapshot().last_seq).toBe(seqAfterLifecycle);
     const kindsBeforeSub = bus.replayAfter(0).events.map((e) => e.kind);
@@ -234,5 +240,59 @@ describe("local-ipc-bus redaction, truncation, ring buffer, and runtime mappers 
     expect(kinds).toContain("text_delta");
     expect(kinds).toContain("turn_state");
     unsub();
+  });
+
+  test("emitLiveStreamEventToBus maps normalized events and redacts proxy userinfo and sensitive credential paths (#6004)", () => {
+    const bus = createLocalStreamBus();
+    const frames: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const unsub = bus.subscribe((f) => frames.push({ kind: f.kind, data: f.data }));
+
+    emitLiveStreamEventToBus(bus, { kind: "thinking", text: "checking http://alice:s3cr3t@10.0.0.1:8080" }, "t-live");
+    emitLiveStreamEventToBus(bus, {
+      kind: "tool_start",
+      callId: "c-live",
+      name: "read",
+      summary: "cat /srv/.anet/nodes/n1/secrets.env and /srv/demo/.ssh/id_ed25519",
+    }, "t-live");
+    emitLiveStreamEventToBus(bus, {
+      kind: "tool_end",
+      callId: "c-live",
+      name: "read",
+      status: "completed",
+      durationMs: 42.6,
+      summary: "loaded src/cli.ts",
+    }, "t-live");
+    emitLiveStreamEventToBus(bus, { kind: "text_delta", text: "ok" }, "t-live");
+    unsub();
+
+    expect(frames.map((f) => f.kind)).toEqual(["thinking", "tool_start", "tool_end", "text_delta"]);
+    expect(String(frames[0]!.data.text)).toBe("checking http://[REDACTED]@10.0.0.1:8080");
+    expect(String(frames[1]!.data.summary)).not.toContain("secrets.env");
+    expect(String(frames[1]!.data.summary)).not.toContain("id_ed25519");
+    expect(String(frames[1]!.data.summary)).toContain("[REDACTED_PATH]");
+    expect(frames[2]!.data).toMatchObject({ call_id: "c-live", name: "read", status: "completed", duration_ms: 43, summary: "loaded src/cli.ts" });
+    expect(frames[3]!.data).toEqual({ text: "ok" });
+  });
+
+  test("sensitive path and URL userinfo redaction runs in linear time on 100KB slash/char payloads without backtracking (#6004)", () => {
+    const bus = createLocalStreamBus();
+    const passthroughRedactor = { redact: (s: string) => s };
+    const slashPayload = `${"/".repeat(100_000)} ${"/a".repeat(50_000)} AUTH=/srv/demo/.codex/auth.json win=C:\\srv\\demo\\.anet\\nodes\\n2\\vault-grants.json rel=.ssh/id_rsa`;
+    const alphaPayload = `${"a".repeat(100_000)} socks5://bob:topSecret99@10.0.0.2:1080`;
+
+    const t0 = performance.now();
+    const outSlash = bus.redactText(slashPayload, 256 * 1024);
+    const outAlpha = redactAndTruncateText(alphaPayload, passthroughRedactor, 256 * 1024);
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(500);
+    expect(outSlash).not.toContain(".codex/auth.json");
+    expect(outSlash).not.toContain("vault-grants.json");
+    expect(outSlash).not.toContain("id_rsa");
+    expect(outSlash).toContain("AUTH=[REDACTED_PATH]");
+    expect(outSlash).toContain("win=[REDACTED_PATH]");
+    expect(outSlash).toContain("rel=[REDACTED_PATH]");
+    expect(outAlpha).not.toContain("topSecret99");
+    expect(outAlpha).toContain("socks5://[REDACTED]@10.0.0.2:1080");
   });
 });

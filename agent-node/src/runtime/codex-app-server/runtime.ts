@@ -42,6 +42,11 @@ import {
   capacityRetryDecision,
   pauseForCapacityRetry,
 } from "../capacity-retry";
+import {
+  CODEX_APPSERVER_STREAM_METHODS,
+  createCodexAppServerLiveStreamTracker,
+  type CodexAppServerLiveEvent,
+} from "./live-stream";
 
 export interface CodexAppServerRuntimeSession {
   client: CodexAppServerClient;
@@ -487,6 +492,8 @@ export function codexAppServerThink(
     steerIfExternalTurn?: boolean;
     /** Exact owned-turn progress; callers may relay a throttled Hub heartbeat. */
     onActivity?: (event: CodexAppServerTaskActivity) => void;
+    /** #6004 — real-time owned-turn thinking/text_delta/tool_start/tool_end stream for localStreamBus. */
+    onLiveEvent?: (event: CodexAppServerLiveEvent) => void;
     /** Exact body entered turn/start or turn/steer; FIFO admission is excluded. */
     onSubmitted?: (event: { taskId: string; turnId?: string; steered?: boolean }) => void;
     /** Exact task_started identity proof; queue admission alone is not enough. */
@@ -506,7 +513,7 @@ export function codexAppServerThink(
     ?? resolveCodexQueueTimeoutMs(process.env.ANET_QUEUE_TIMEOUT_MS, log, opts.interactiveDashboardTask === true);
   const queueTimeoutLabel = formatQueueTimeoutLabel(queueTimeoutMs);
   const reconciliationIntervalMs = opts.reconciliationIntervalMs ?? 5_000;
-  const { bridge } = session;
+  const { bridge, client } = session;
 
   return new Promise<CodexAppServerThinkResult>((resolve) => {
     let settled = false;
@@ -523,15 +530,54 @@ export function codexAppServerThink(
     let toolsRan = false;
     let acceptedFollowUpInput = false;
     const sideEffectTurns = new Set<string>();
+    const liveTracker = opts.onLiveEvent && typeof client?.on === "function"
+      ? createCodexAppServerLiveStreamTracker({
+          threadId: () => (typeof bridge.getThreadId === "function" ? bridge.getThreadId() : session.threadId) || "",
+          onEvent: opts.onLiveEvent,
+        })
+      : null;
+    if (liveTracker && opts.resumeOwnedFollowUp?.ownerTurnId) {
+      liveTracker.bindTurn(opts.resumeOwnedFollowUp.ownerTurnId);
+    }
+    const clientLiveHandlers: Array<readonly [string, (params: unknown) => void]> = [];
+    if (liveTracker) {
+      for (const method of CODEX_APPSERVER_STREAM_METHODS) {
+        const handler = (params: unknown) => {
+          try {
+            liveTracker.handleNotification(method, params);
+          } catch (error) {
+            log(`[codex-app-server] live stream callback failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        };
+        clientLiveHandlers.push([method, handler]);
+        client.on(method, handler);
+      }
+    }
+    const detachClientLiveHandlers = () => {
+      if (typeof client?.off === "function") {
+        for (const [method, handler] of clientLiveHandlers) {
+          client.off(method, handler);
+        }
+      }
+      clientLiveHandlers.length = 0;
+      liveTracker?.reset();
+    };
+    const onTurnRebound = (ev: { taskId?: string; toTurnId?: string }) => {
+      if (ev.taskId !== opts.taskId || typeof ev.toTurnId !== "string") return;
+      attemptTurnId = ev.toTurnId;
+      liveTracker?.bindTurn(ev.toTurnId);
+    };
     const finish = (r: CodexAppServerThinkResult) => {
       if (settled) return;
       settled = true;
+      detachClientLiveHandlers();
       bridge.detachOwnedFollowUp?.(opts.taskId);
       bridge.off("task_reply", onReply);
       bridge.off("task_skipped", onSkipped);
       bridge.off("task_error", onError);
       bridge.off("task_runtime_submitted", onSubmitted);
       bridge.off("task_started", onStarted);
+      bridge.off("task_turn_rebound", onTurnRebound);
       bridge.off("task_activity", onActivity);
       bridge.off("task_side_effect", onSideEffect);
       bridge.off("drain_deferred", onRequeued);
@@ -606,6 +652,7 @@ export function codexAppServerThink(
       if (capacityDecision.action === "retry") {
         capacityRetrying = true;
         capacityRetries += 1;
+        liveTracker?.reset();
         pauseDeadlinesForCapacityWait();
         log(`[codex-app-server] model at capacity; retry ${capacityDecision.attempt}/${CAPACITY_RETRY_LIMIT} in ${capacityDecision.waitMs}ms; same model, deadlines paused`);
         void pauseForCapacityRetry(capacityDecision, {
@@ -703,6 +750,7 @@ export function codexAppServerThink(
         attemptTurnId = ev.turnId;
         toolsRan = sideEffectTurns.has(ev.turnId);
       }
+      liveTracker?.bindTurn(ev.turnId);
       log(`[codex-app-server] task_started ${ev.taskId} turn=${ev.turnId}${ev.steered ? " (steered)" : ""}`);
       if (!consumedReported) {
         consumedReported = true;
@@ -716,6 +764,7 @@ export function codexAppServerThink(
     };
     const onActivity = (ev: CodexAppServerTaskActivity) => {
       if (ev.taskId !== opts.taskId || !timer) return;
+      if (typeof ev.turnId === "string" && ev.turnId) liveTracker?.bindTurn(ev.turnId);
       // Hot path: streamed deltas may arrive many times per second. Updating
       // one timestamp avoids clear/set timer churn and per-token log floods;
       // the existing timer checks the timestamp at the current deadline and
@@ -758,6 +807,7 @@ export function codexAppServerThink(
     bridge.on("task_error", onError);
     bridge.on("task_runtime_submitted", onSubmitted);
     bridge.on("task_started", onStarted);
+    bridge.on("task_turn_rebound", onTurnRebound);
     bridge.on("task_activity", onActivity);
     bridge.on("task_side_effect", onSideEffect);
     bridge.on("drain_deferred", onRequeued);
@@ -800,6 +850,7 @@ export function codexAppServerThink(
         // Compatibility fallback for bridge implementations predating the
         // task_started event. The real bridge emits before this continuation;
         // armResponseIdleTimer is idempotent, so both paths cannot double-arm.
+        if (r.started && r.turnId) liveTracker?.bindTurn(r.turnId);
         if (r.started) armResponseIdleTimer();
         if (!r.started) log(`[codex-app-server] task ${opts.taskId} queued (a turn is in flight)`);
         else if (r.steered) log(`[codex-app-server] task ${opts.taskId} steered into human turn ${r.turnId}`);

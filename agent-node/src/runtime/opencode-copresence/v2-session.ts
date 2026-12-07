@@ -85,6 +85,7 @@ import { resolve } from "path";
 import { installV2RegistryPlugin, waitForOpenCodeV2Commhub } from "./v2-readiness";
 import { removeOpenCodeV2CatalogEndpoint, writeOpenCodeV2CatalogEndpoint } from "../opencode-v2-catalog-endpoint";
 import { createSessionBackgroundControl } from "./session-background";
+import { createOpenCodeLiveStreamTracker, startOpenCodeSseTap } from "./live-stream";
 
 const USERNAME = "opencode";
 const HISTORY_PAGE_LIMIT = 200;
@@ -268,6 +269,8 @@ export function watchLateReply(deps: LateReplyWatcherDeps): Promise<void> {
 export interface OpenCodeV2Entry {
   id?: string;
   type?: string;
+  parentID?: string;
+  parentId?: string;
   text?: string;
   content?: Array<{ type?: string; text?: string }>;
   finish?: string;
@@ -463,6 +466,50 @@ export function openCodeV2SessionModelRef(body: unknown): string | undefined {
   return ref.length <= 200 ? ref : undefined;
 }
 
+interface V2HistoryReadResult {
+  /** Entries strictly after `messageId` (oldest first), or null when `messageId` is not in history yet. */
+  after: OpenCodeV2Entry[] | null;
+  /**
+   * Real chronological history slice observed from `GET /api/session/:id/message`
+   * (oldest first). Contains real pre-anchor entries + the real `messageId`
+   * entry + `after` when found, or the observed pre-anchor entries while still
+   * queued in `/inbox` so the live-stream tracker can poison human TUI IDs.
+   */
+  historySlice: OpenCodeV2Entry[];
+}
+
+async function readEntriesWithHistorySlice(
+  url: string,
+  password: string,
+  sessionId: string,
+  messageId: string,
+): Promise<V2HistoryReadResult> {
+  const newerFirst: OpenCodeV2Entry[] = [];
+  let path = `/api/session/${sessionId}/message?order=desc&limit=${HISTORY_PAGE_LIMIT}`;
+  for (let page = 0; page < HISTORY_MAX_PAGES; page++) {
+    const body = await fetchOpenCodeJson(url, password, path, {}, historyReadTimeoutMs());
+    const data: OpenCodeV2Entry[] = Array.isArray(body?.data) ? body.data : [];
+    for (let i = 0; i < data.length; i++) {
+      const entry = data[i]!;
+      if (entry?.id === messageId) {
+        const after = [...newerFirst].reverse();
+        const olderOnPage = data.slice(i + 1).reverse();
+        return {
+          after,
+          historySlice: [...olderOnPage, entry, ...after],
+        };
+      }
+      newerFirst.push(entry);
+    }
+    const next = body?.cursor?.next;
+    if (typeof next !== "string" || !next || data.length === 0) {
+      return { after: null, historySlice: newerFirst.reverse() };
+    }
+    path = `/api/session/${sessionId}/message?limit=${HISTORY_PAGE_LIMIT}&cursor=${encodeURIComponent(next)}`;
+  }
+  return { after: null, historySlice: newerFirst.reverse() };
+}
+
 /** Entries after `messageId` (oldest first), or null when `messageId` is not
  *  in the session history (yet). */
 async function readEntriesAfter(
@@ -471,20 +518,7 @@ async function readEntriesAfter(
   sessionId: string,
   messageId: string,
 ): Promise<OpenCodeV2Entry[] | null> {
-  const newerFirst: OpenCodeV2Entry[] = [];
-  let path = `/api/session/${sessionId}/message?order=desc&limit=${HISTORY_PAGE_LIMIT}`;
-  for (let page = 0; page < HISTORY_MAX_PAGES; page++) {
-    const body = await fetchOpenCodeJson(url, password, path, {}, historyReadTimeoutMs());
-    const data: OpenCodeV2Entry[] = Array.isArray(body?.data) ? body.data : [];
-    for (const entry of data) {
-      if (entry?.id === messageId) return newerFirst.reverse();
-      newerFirst.push(entry);
-    }
-    const next = body?.cursor?.next;
-    if (typeof next !== "string" || !next || data.length === 0) return null;
-    path = `/api/session/${sessionId}/message?limit=${HISTORY_PAGE_LIMIT}&cursor=${encodeURIComponent(next)}`;
-  }
-  return null;
+  return (await readEntriesWithHistorySlice(url, password, sessionId, messageId)).after;
 }
 
 async function inboxHas(url: string, password: string, sessionId: string, messageId: string): Promise<boolean> {
@@ -1001,9 +1035,31 @@ export async function openVettedOpenCodeV2Copresence(
           let capacityRetries = 0;
           const visibleSender = normalizeNoticeSender(sender);
           const visiblePrompt = visibleSender ? `[来自 ${visibleSender}] ${prompt}` : prompt;
+          const liveTracker = evidence?.onLiveEvent
+            ? createOpenCodeLiveStreamTracker({ sessionId, onEvent: evidence.onLiveEvent })
+            : null;
           // "queue", never the default "steer": a human turn in progress
           // finishes first and our prompt starts its own segment.
           capacityAttempts: for (;;) {
+          const sseAbort = liveTracker ? new AbortController() : null;
+          let preSubmitEvents: unknown[] | null = liveTracker ? [] : null;
+          if (liveTracker && sseAbort) {
+            void startOpenCodeSseTap({
+              url,
+              password,
+              directory,
+              paths: ["/api/event", "/event"],
+              onEvent: (raw) => {
+                if (preSubmitEvents) {
+                  if (preSubmitEvents.length < 64) preSubmitEvents.push(raw);
+                } else {
+                  liveTracker.ingestSseEvent(raw);
+                }
+              },
+              signal: sseAbort.signal,
+            });
+          }
+          try {
           const accepted = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/prompt`, {
             method: "POST",
             body: JSON.stringify({ text: visiblePrompt, delivery: "queue" }),
@@ -1011,6 +1067,12 @@ export async function openVettedOpenCodeV2Copresence(
           const messageId = accepted?.data?.id;
           if (typeof messageId !== "string" || !/^msg_[A-Za-z0-9]+$/.test(messageId)) {
             throw new Error("OpenCode v2 prompt returned no message id");
+          }
+          if (liveTracker) {
+            liveTracker.beginTurn(messageId);
+            const buffered = preSubmitEvents ?? [];
+            preSubmitEvents = null;
+            for (const raw of buffered) liveTracker.ingestSseEvent(raw);
           }
           evidence?.onSubmitted?.();
           let delivered = false;
@@ -1024,8 +1086,11 @@ export async function openVettedOpenCodeV2Copresence(
           while (Date.now() < deadline) {
             if (!session.isRunning) throw new Error("OpenCode v2 serve exited while the network turn was pending");
             let after: OpenCodeV2Entry[] | null = null;
+            let historySlice: OpenCodeV2Entry[] | null = null;
             try {
-              after = await readEntriesAfter(url, password, sessionId, messageId);
+              const read = await readEntriesWithHistorySlice(url, password, sessionId, messageId);
+              after = read.after;
+              historySlice = read.historySlice;
               readFailures = 0;
             } catch (error: any) {
               readFailures += 1;
@@ -1033,6 +1098,13 @@ export async function openVettedOpenCodeV2Copresence(
               if (readFailures === 1 || readFailures % 10 === 0) {
                 warn(`[opencode-copresence] v2 history read failed (will retry, #${readFailures}): ${error?.message ?? error}`);
               }
+            }
+            if (historySlice) {
+              // Feed the real chronological history slice (never synthesize a
+              // fake user anchor): while still queued this poisons observed
+              // human TUI message IDs without activating our turn; once our
+              // real user entry lands it activates at the real anchor.
+              liveTracker?.ingestV2EntriesAfter(historySlice);
             }
             if (after) {
               misses = 0;
@@ -1143,6 +1215,11 @@ export async function openVettedOpenCodeV2Copresence(
             });
           }
           throw new OpenCodeCopresenceTimeoutError("reply", budgetMs);
+          } finally {
+            preSubmitEvents = null;
+            sseAbort?.abort();
+            liveTracker?.reset();
+          }
           }
         });
         inFlight += 1;
