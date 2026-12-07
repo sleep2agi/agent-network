@@ -113,6 +113,8 @@ export interface ProcessRulesFileDeps {
   /** logs_tail 用:读本进程自己的日志并脱敏(agent-node 的 runtime/node-logs.ts,由 cli.ts 注入)。
    *  参数是 hub 转来的过滤 JSON;没有路径。缺省(例如 claude-code 通道进程)时 logs_tail 回 failed。 */
   logsTail?: (rawParams: string | undefined) => Promise<{ files: string[]; lines: unknown[]; matched: number }>;
+  /** 可选脱敏回调（cli.ts 注入 persistenceRedactor），轮询失败写告警前先过它。 */
+  redact?: (text: string) => string;
   /** agy 登录会话管理器（agy-login.ts 的 createAgyLoginManager()）；非 antigravity 节点不注入。 */
   agyLogin?: {
     start(): Promise<{ ok: true; session: { loginId: string; url: string; expiresAt: number } } | { ok: false; reason: string }>;
@@ -129,24 +131,199 @@ export const RULES_FILE_MAX_PER_DOORBELL = 8;
  * 返回处理条数（测试用）。
  */
 const activeDrains = new WeakMap<ProcessRulesFileDeps["callCommHub"], Promise<number>>();
+const pollResetters = new WeakMap<ProcessRulesFileDeps["callCommHub"], Set<() => void>>();
 
 /** Doorbells, reconnects and polling share one drain per authenticated client. */
 export function processRulesFileRequests(deps: ProcessRulesFileDeps): Promise<number> {
   const active = activeDrains.get(deps.callCommHub);
   if (active) return active;
-  const drain = drainRulesFileRequests(deps).finally(() => activeDrains.delete(deps.callCommHub));
+  const drain = drainRulesFileRequests(deps)
+    .then((handled) => {
+      const resetters = pollResetters.get(deps.callCommHub);
+      if (resetters) {
+        for (const reset of [...resetters]) reset();
+      }
+      return handled;
+    })
+    .finally(() => activeDrains.delete(deps.callCommHub));
   activeDrains.set(deps.callCommHub, drain);
   return drain;
 }
 
 export const RULES_FILE_POLL_MS = 15_000;
+export const RULES_FILE_POLL_MAX_BACKOFF_MS = 5 * 60_000;
 
-export function startRulesFilePolling(deps: ProcessRulesFileDeps, intervalMs = RULES_FILE_POLL_MS): () => void {
-  const timer = setInterval(() => {
-    void processRulesFileRequests(deps).catch(() => deps.warn("[rules-file] poll_failed"));
-  }, intervalMs);
-  timer.unref?.();
-  return () => clearInterval(timer);
+export interface RulesFilePollingOptions {
+  intervalMs?: number;
+  maxBackoffMs?: number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+}
+
+const POLL_ERROR_SCRUB_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(?:ntok|utok|atok|stok)_[A-Za-z0-9_-]{3,}\b/g, "[REDACTED]"],
+  [/\bghp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "[REDACTED]"],
+  [/\bxox[abprs]-[A-Za-z0-9-]{16,}\b/g, "[REDACTED]"],
+  [/\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]"],
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, "[REDACTED]"],
+  [/(\b(?:proxy-)?authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s,;'"}\]]+/gi, "$1[REDACTED]"],
+  [/(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{4,}/gi, "$1[REDACTED]"],
+  [/([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^@\s/]+@/gi, "$1[REDACTED]@"],
+  [/(\b[A-Za-z0-9_]*(?:token|secret|password|passwd|api_?key|auth)\s*[:=]\s*["']?)[^\s,;'"}\]]+/gi, "$1[REDACTED]"],
+  [/([?&](?:token|access_token|api_key|apikey|key|secret|password|auth)=)[^&\s]+/gi, "$1[REDACTED]"],
+  [/(^|[\s(:='"\[])(\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*)/g, "$1[REDACTED_PATH]"],
+  [/\b[A-Za-z]:\\(?:[^\s\\/:*?"<>|]+\\)*[^\s\\/:*?"<>|]*/g, "[REDACTED_PATH]"],
+];
+
+/** Self-contained redacted single-line summary for rules-file poll failures (parity-safe: zero extra imports). */
+export function formatRulesFilePollError(
+  err: unknown,
+  redact?: (text: string) => string,
+  maxLen = 160,
+): string {
+  let headline: string;
+  if (err instanceof Error) {
+    const name = err.name && err.name !== "Error" ? err.name : "Error";
+    headline = err.message ? `${name}: ${err.message}` : name;
+  } else if (typeof err === "string") {
+    headline = err;
+  } else if (err && typeof err === "object" && typeof (err as any).message === "string") {
+    headline = String((err as any).message);
+  } else {
+    headline = String(err);
+  }
+
+  const codes: string[] = [];
+  const seen = new Set<unknown>();
+  const queue: Array<{ node: unknown; depth: number }> = [{ node: err, depth: 0 }];
+  while (queue.length > 0) {
+    const { node, depth } = queue.shift()!;
+    if (!node || typeof node !== "object" || depth > 5 || seen.has(node)) continue;
+    seen.add(node);
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.code === "string" && rec.code.trim()) {
+      const c = rec.code.trim().toUpperCase();
+      if (!headline.toUpperCase().includes(c) && !codes.includes(c)) codes.push(c);
+    } else if (typeof rec.code === "number" && Number.isFinite(rec.code)) {
+      const c = String(rec.code);
+      if (!headline.includes(c) && !codes.includes(c)) codes.push(c);
+    }
+    if (rec.cause !== undefined) queue.push({ node: rec.cause, depth: depth + 1 });
+    if (Array.isArray(rec.errors)) {
+      for (const inner of rec.errors.slice(0, 4)) queue.push({ node: inner, depth: depth + 1 });
+    }
+  }
+
+  let text = codes.length > 0 ? `${headline} (${codes.slice(0, 2).join(", ")})` : headline;
+  if (redact) {
+    try {
+      text = redact(text);
+    } catch {
+      // Never let a custom redactor break poll warning emission.
+    }
+  }
+  for (const [pattern, replacement] of POLL_ERROR_SCRUB_PATTERNS) {
+    pattern.lastIndex = 0;
+    text = text.replace(pattern, replacement);
+  }
+  text = text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  if (!text) return "unknown error";
+  const cap = Math.max(32, maxLen);
+  return text.length > cap ? `${text.slice(0, cap - 1)}…` : text;
+}
+
+function formatPollInterval(ms: number): string {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+export function startRulesFilePolling(
+  deps: ProcessRulesFileDeps,
+  intervalOrOptions: number | RulesFilePollingOptions = RULES_FILE_POLL_MS,
+): () => void {
+  const opts: RulesFilePollingOptions =
+    typeof intervalOrOptions === "number" ? { intervalMs: intervalOrOptions } : intervalOrOptions;
+  const baseMs = Math.max(1, opts.intervalMs ?? RULES_FILE_POLL_MS);
+  const maxBackoffMs = Math.max(baseMs, opts.maxBackoffMs ?? RULES_FILE_POLL_MAX_BACKOFF_MS);
+  const setTimeoutFn = opts.setTimeout ?? setTimeout;
+  const clearTimeoutFn = opts.clearTimeout ?? clearTimeout;
+
+  let stopped = false;
+  let inFlight = false;
+  let consecutiveFailures = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeoutFn(timer);
+      timer = null;
+    }
+  };
+
+  const schedule = (delayMs: number) => {
+    clearTimer();
+    if (stopped) return;
+    timer = setTimeoutFn(() => {
+      timer = null;
+      void runTick();
+    }, delayMs);
+    (timer as any)?.unref?.();
+  };
+
+  const onDrainSuccess = () => {
+    if (stopped || consecutiveFailures === 0) return;
+    const prevStreak = consecutiveFailures;
+    consecutiveFailures = 0;
+    deps.log(
+      `[rules-file] poll recovered after ${prevStreak} failure(s); interval reset to ${formatPollInterval(baseMs)}`,
+    );
+    if (!inFlight) {
+      schedule(baseMs);
+    }
+  };
+
+  let resetters = pollResetters.get(deps.callCommHub);
+  if (!resetters) {
+    resetters = new Set();
+    pollResetters.set(deps.callCommHub, resetters);
+  }
+  resetters.add(onDrainSuccess);
+
+  const runTick = async () => {
+    if (stopped) return;
+    inFlight = true;
+    try {
+      await processRulesFileRequests(deps);
+      inFlight = false;
+      if (stopped) return;
+      consecutiveFailures = 0;
+      schedule(baseMs);
+    } catch (err) {
+      inFlight = false;
+      if (stopped) return;
+      consecutiveFailures += 1;
+      const nextDelayMs = Math.min(maxBackoffMs, baseMs * Math.pow(2, consecutiveFailures));
+      const summary = formatRulesFilePollError(err, deps.redact);
+      deps.warn(
+        `[rules-file] poll_failed (streak=${consecutiveFailures}, next=${formatPollInterval(nextDelayMs)}): ${summary}`,
+      );
+      schedule(nextDelayMs);
+    }
+  };
+
+  schedule(baseMs);
+
+  return () => {
+    stopped = true;
+    clearTimer();
+    const set = pollResetters.get(deps.callCommHub);
+    if (set) {
+      set.delete(onDrainSuccess);
+      if (set.size === 0) pollResetters.delete(deps.callCommHub);
+    }
+  };
 }
 
 async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<number> {

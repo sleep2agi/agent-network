@@ -37,7 +37,10 @@ for (const [name, api] of [["agent-node", node], ["channel", channel]] as const)
     }, 5);
     try { await Bun.sleep(50); } finally { stop(); }
     expect(calls).toBeGreaterThan(1);
-    expect(warnings).toEqual(["[rules-file] poll_failed"]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/^\[rules-file\] poll_failed \(streak=1, next=\d+(?:ms|s)\): /);
+    expect(warnings[0]).not.toContain("ntok_secret");
+    expect(warnings[0]).not.toContain("/private/path");
   });
 }
 

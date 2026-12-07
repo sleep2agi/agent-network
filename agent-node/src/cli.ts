@@ -100,6 +100,13 @@ import { hostname as osHostname, homedir } from "os";
 import { codexTuiAlignmentNotice } from "./codex-tui-alignment";
 import { packageRootFrom } from "./runtime/package-root";
 import { processRulesFileRequests, startRulesFilePolling } from "./runtime/rules-file";
+import {
+  createReconnectRegisterController,
+  formatSafeErrorSummary,
+  interruptibleSleep,
+  isPermanentHttpStatus,
+  registerWithStartupRetry,
+} from "./register-resilience";
 import { createAgyLoginManager } from "./runtime/agy-login";
 import { createLogRedactor, parseLogsTailParams, tailNodeLogs } from "./runtime/node-logs";
 import { chooseGrokBinary, grokBinaryPinToRecord, findVerifiedGrokCandidates, grokRecoveryHint } from "./runtime/grok-binary-pin";
@@ -1961,6 +1968,7 @@ function observeInteractivePrompt(line: string): void {
 function rulesFileDeps() {
   return {
     callCommHub, runtime: RUNTIME, workDir: process.cwd(), log, warn,
+    redact: (text: string) => persistenceRedactor.redactText(text).text,
     ...(agyLoginManager ? { agyLogin: agyLoginManager } : {}),
     logsTail: (raw: string | undefined) => tailNodeLogs(
       PRIVATE_LOG_DIR,
@@ -1985,15 +1993,21 @@ function rulesFileDeps() {
 // resulting TimeoutError falls into the retryable catch branch below.
 const CALL_COMMHUB_TIMEOUT_MS = 30_000;
 
+let startupRegisterSignal: AbortSignal | undefined;
+
 async function callCommHub(method: string, params: Record<string, unknown>, retries = 3) {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
   };
   if (AUTH_TOKEN) headers["Authorization"] = `Bearer ${AUTH_TOKEN}`;
+  const abortSignal = startupRegisterSignal;
 
   let lastErr: Error | undefined;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (abortSignal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     try {
       const res = await fetch(`${COMMHUB_URL}/mcp`, {
         method: "POST",
@@ -2004,13 +2018,20 @@ async function callCommHub(method: string, params: Record<string, unknown>, retr
           method: "tools/call",
           params: { name: method, arguments: params },
         }),
-        signal: AbortSignal.timeout(CALL_COMMHUB_TIMEOUT_MS),
+        ...(abortSignal && typeof AbortSignal.any === "function"
+          ? { signal: AbortSignal.any([AbortSignal.timeout(CALL_COMMHUB_TIMEOUT_MS), abortSignal]) }
+          : { signal: AbortSignal.timeout(CALL_COMMHUB_TIMEOUT_MS) }),
       });
       if (!res.ok) {
-        if (attempt < retries) {
+        // Permanent HTTP 4xx (except 408/429) must fail fast without sleeping
+        // through the 3-retry backoff window (~7s).
+        if (isPermanentHttpStatus(res.status)) {
+          throw new CommHubError(`callCommHub(${method}) HTTP ${res.status}`, { code: res.status });
+        }
+        if (attempt < retries && !abortSignal?.aborted) {
           lastErr = new Error(`HTTP ${res.status}`);
           debug(`callCommHub(${method}) HTTP ${res.status}, retrying...`);
-          await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+          await interruptibleSleep(1000 * Math.pow(2, attempt), abortSignal);
           continue;
         }
         throw new CommHubError(`callCommHub(${method}) HTTP ${res.status} after ${retries} retries`, { code: res.status });
@@ -2022,20 +2043,24 @@ async function callCommHub(method: string, params: Record<string, unknown>, retr
       if (classified.kind === "ok") return classified.payload;
       if (classified.kind === "appLevel") throw classified.error;
       // Retryable failure — backoff and try again.
-      if (attempt < retries) {
+      if (attempt < retries && !abortSignal?.aborted) {
         lastErr = classified.error;
         debug(`callCommHub(${method}) ${classified.error.message}, retrying...`);
-        await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+        await interruptibleSleep(1000 * Math.pow(2, attempt), abortSignal);
         continue;
       }
       throw classified.error;
     } catch (e: any) {
-      // App-level CommHubError is non-retryable; propagate immediately.
-      if (e instanceof CommHubError && e.appLevel) throw e;
+      // App-level CommHubError and permanent HTTP 4xx (except 408/429) are
+      // non-retryable; propagate immediately without retrying.
+      if (e instanceof CommHubError && (e.appLevel || (typeof e.code === "number" && isPermanentHttpStatus(e.code)))) {
+        throw e;
+      }
+      if (abortSignal?.aborted) throw e;
       lastErr = e;
       if (attempt < retries) {
         debug(`callCommHub(${method}) attempt ${attempt + 1} failed: ${e.message}, retrying...`);
-        await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+        await interruptibleSleep(1000 * Math.pow(2, attempt), abortSignal);
       }
     }
   }
@@ -2325,8 +2350,9 @@ const register = async () => {
     // #448 —— 分层健康;旧 Hub 静默丢弃该键。#594 —— 含 codex_login(若有)。
     ...(reportedNodeHealth() ? { health: reportedNodeHealth() } : {}),
   };
-  // 🔴 启动注册是 `await register()`（本文件底部、顶层、**无 catch**），所以这里
-  //    抛出什么都会让整个进程退出。#1225 实测到的那次就是这样：hub 的
+  // 🔴 启动注册经由 `registerWithStartupRetry`（见 register-resilience.ts）：
+  //    瞬时网络/代理/5xx/429 错误会指数退避重试，但永久性鉴权(401/403)或必需字段
+  //    -32602 契约错误仍然立刻抛出让进程快速失败。#1225 实测到的那次就是：hub 的
   //    `host.ip` 少了 `.nullable()`，一台没有非回环 IPv4 的机器上节点直接起不来。
   //    hub 与 agent-node 分开发版，谁先升都可能出现遥测字段形状对不上 ——
   //    一个纯展示用的字段不该有能力让节点起不来。
@@ -2347,8 +2373,15 @@ const register = async () => {
   if (typeof result?.alias === "string" && result.alias) {
     aliasResolver.set(result.alias);
   }
+  reconnectRegister.noteRegisterSucceeded();
   return result;
 };
+const reconnectRegister = createReconnectRegisterController({
+  register: () => register(),
+  log,
+  warn,
+  redact: (text) => persistenceRedactor.redactText(text).text,
+});
 // #672 — sticky for this process. Idle reports publish the sentence.
 // In-flight reports must not: sessions.task is the running description.
 let claudeLoginDead = false;
@@ -9287,7 +9320,7 @@ async function connectSSE() {
                 // register so dashboard `sessions` row repopulates immediately
                 // rather than waiting for the 3-min heartbeat.
                 log("re-registering after SSE reconnect");
-                register().catch((e) => warn(`re-register failed: ${e?.message || e}`));
+                reconnectRegister.trigger();
                 teamSkillsSync.triggerWithJitter("sse-reconnect");
               }
               firstConnect = false;
@@ -9300,7 +9333,7 @@ async function connectSSE() {
               // app#225 —— 断线/未连上期间桌面端可能已发起规则文件请求(hub 侧 60s 内
               // 仍 pending,门铃却没人听);连上后补拉一次,没有就是一次空拉。
               processRulesFileRequests(rulesFileDeps())
-                .catch((e: any) => warn(`[rules-file] connect catch-up failed: ${e?.message || e}`));
+                .catch((e: any) => warn(`[rules-file] connect catch-up failed: ${formatSafeErrorSummary(e, { redact: (text) => persistenceRedactor.redactText(text).text })}`));
               if (nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
                 import('./runtime/node-secrets.js').then(({reconcileNodeSecrets})=>reconcileNodeSecrets({
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
@@ -9473,7 +9506,7 @@ async function connectSSE() {
       if (ev.type === "rules_file") {
         log(`[rules-file] doorbell received`);
         processRulesFileRequests(rulesFileDeps())
-          .catch((e: any) => warn(`[rules-file] doorbell handler failed: ${e?.message || e}`));
+          .catch((e: any) => warn(`[rules-file] doorbell handler failed: ${formatSafeErrorSummary(e, { redact: (text) => persistenceRedactor.redactText(text).text })}`));
       }
       if (ev.type === "team_skills_updated") {
         log(`[team-skills] doorbell received`);
@@ -9696,6 +9729,7 @@ async function connectSSE() {
         try { await reader.cancel(); } catch {}
       }
       } finally {
+        reconnectRegister.cancel();
         attempt.dispose();
       }
       // Stream ended cleanly — iteration done. If markStable already
@@ -9890,7 +9924,40 @@ if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
     warn(`[codex] shared-login check skipped: ${e?.message || e}`);
   }
 }
-await register();
+// #6000 — Startup registration retries transient network/proxy/5xx/429 errors
+// with capped exponential backoff while keeping permanent 401/403 and required
+// schema (-32602) rejections fast-fail. Temporary signal handlers allow clean
+// shutdown before the main shutdown handler is installed further below.
+const startupRegisterAbort = new AbortController();
+const onStartupRegisterSignal = (sig: NodeJS.Signals) => {
+  warn(`[register] received ${sig} during startup registration; exiting cleanly`);
+  startupRegisterAbort.abort();
+};
+process.on("SIGINT", onStartupRegisterSignal);
+process.on("SIGTERM", onStartupRegisterSignal);
+process.on("SIGHUP", onStartupRegisterSignal);
+let startupRegisterResult;
+startupRegisterSignal = startupRegisterAbort.signal;
+try {
+  startupRegisterResult = await registerWithStartupRetry({
+    register: async () => {
+      return await register();
+    },
+    signal: startupRegisterAbort.signal,
+    log,
+    warn,
+    redact: (text) => persistenceRedactor.redactText(text).text,
+  });
+} finally {
+  startupRegisterSignal = undefined;
+  process.off("SIGINT", onStartupRegisterSignal);
+  process.off("SIGTERM", onStartupRegisterSignal);
+  process.off("SIGHUP", onStartupRegisterSignal);
+}
+if (!startupRegisterResult.ok) {
+  instanceLock?.release();
+  process.exit(0);
+}
 log("已注册到 CommHub");
 // Independent explicit directory/fork previews; directory-only never probes or
 // starts a launcher. Ordinary daemons do not poll either source queue.
@@ -10557,10 +10624,13 @@ if (RUNTIME === "codex" || RUNTIME === "grok" || RUNTIME === "codex-app-server")
 }
 
 let shuttingDown = false;
+const shutdownAbort = new AbortController();
 const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
+  shutdownAbort.abort();
   sseSelfHeal.stop();
+  reconnectRegister.cancel();
   codexWatchdogStopping = true;
   ownerScheduleConsumer?.stop();
   stopRulesFilePolling();
@@ -10614,9 +10684,26 @@ if (RUNTIME === "opencode" && opencodeMode === "copresence") {
   try {
     await ensureOpencodeCopresenceRuntime();
     if (fileConfig.sourceDelivery) {
-      await register(); // authenticated real child registration, not self-asserted health
-      const { publishSourceResumeHealth } = await import("./runtime/source-resume-launcher");
-      publishSourceResumeHealth(configFilePath, process.env.ANET_SOURCE_RESUME_NONCE!, opencodeSessionId!);
+      let copresenceRegisterResult;
+      startupRegisterSignal = shutdownAbort.signal;
+      try {
+        copresenceRegisterResult = await registerWithStartupRetry({
+          register: async () => {
+            return await register(); // authenticated real child registration, not self-asserted health
+          },
+          signal: shutdownAbort.signal,
+          isShuttingDown: () => shuttingDown,
+          log,
+          warn,
+          redact: (text) => persistenceRedactor.redactText(text).text,
+        });
+      } finally {
+        startupRegisterSignal = undefined;
+      }
+      if (copresenceRegisterResult.ok) {
+        const { publishSourceResumeHealth } = await import("./runtime/source-resume-launcher");
+        publishSourceResumeHealth(configFilePath, process.env.ANET_SOURCE_RESUME_NONCE!, opencodeSessionId!);
+      }
     }
   } catch (error: any) {
     console.error(`[${ALIAS}] OpenCode copresence startup failed: ${error?.message ?? error}`);
@@ -10624,9 +10711,11 @@ if (RUNTIME === "opencode" && opencodeMode === "copresence") {
     process.exit(1);
   }
 }
-for (const channel of TELEGRAM_CHANNELS) connectTelegram(channel);
-for (const channel of FEISHU_CHANNELS) void connectFeishu(channel);
-connectSSE();
+if (!shuttingDown) {
+  for (const channel of TELEGRAM_CHANNELS) connectTelegram(channel);
+  for (const channel of FEISHU_CHANNELS) void connectFeishu(channel);
+  connectSSE();
+}
 
 // #246 — opt-in telegram plugin watchdog. Reads
 // `fileConfig.telegram.watchdog === true` (default false). When enabled,

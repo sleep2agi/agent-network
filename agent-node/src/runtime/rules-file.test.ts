@@ -6,10 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import {
   RULES_FILE_MAX_BYTES,
+  RULES_FILE_POLL_MAX_BACKOFF_MS,
+  RULES_FILE_POLL_MS,
+  formatRulesFilePollError,
   processRulesFileRequests,
   readRulesFile,
   resolveRulesFilePath,
   rulesFileNameForRuntime,
+  startRulesFilePolling,
   writeRulesFile,
 } from "./rules-file";
 
@@ -136,5 +140,104 @@ describe("门铃循环（#225 验收第 5 条：hub 塞路径也写不到别处�
     const hub = fakeHub([]);
     expect(await processRulesFileRequests({ ...hub, runtime: "claude", workDir: await tmpDir(), ...quiet })).toBe(0);
     expect(hub.calls.map(c => c.method)).toEqual(["get_rules_file_request"]);
+  });
+});
+
+describe("轮询退避与脱敏错误摘要（#6000）", () => {
+  function fakeTimers() {
+    let nextId = 1;
+    const active = new Map<number, { fn: () => void; delayMs: number }>();
+    const delays: number[] = [];
+    const setTimeoutFn = ((fn: () => void, ms: number) => {
+      const id = nextId++;
+      delays.push(ms);
+      active.set(id, { fn, delayMs: ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const clearTimeoutFn = ((id: ReturnType<typeof setTimeout>) => {
+      active.delete(id as unknown as number);
+    }) as typeof clearTimeout;
+    const tick = async () => {
+      const first = active.entries().next().value as [number, { fn: () => void; delayMs: number }] | undefined;
+      if (!first) return false;
+      active.delete(first[0]);
+      first[1].fn();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      return true;
+    };
+    return { setTimeoutFn, clearTimeoutFn, active, delays, tick };
+  }
+
+  test("formatRulesFilePollError 保留根因 code 且彻底脱敏 token / Authorization / 代理口令 / 路径", () => {
+    const cause = Object.assign(new Error("connect ECONNRESET"), { code: "ECONNRESET" });
+    const fetchErr = new TypeError("fetch failed", { cause });
+    expect(formatRulesFilePollError(fetchErr)).toBe("TypeError: fetch failed (ECONNRESET)");
+
+    const leaky = new Error(
+      "HTTP 502 via http://bob:mySecretPass@10.0.0.1:8080 Authorization: Bearer tok_live_987654 ntok_secret /private/path/config.json",
+    );
+    const summary = formatRulesFilePollError(leaky);
+    expect(summary).not.toContain("mySecretPass");
+    expect(summary).not.toContain("tok_live_987654");
+    expect(summary).not.toContain("ntok_secret");
+    expect(summary).not.toContain("/private/path");
+    expect(summary).toContain("HTTP 502");
+  });
+
+  test("连续失败按指数退避到上限，任一次成功（含外部门铃补拉）立即恢复正常周期", async () => {
+    const timers = fakeTimers();
+    const warns: string[] = [];
+    const logs: string[] = [];
+    let shouldFail = true;
+
+    const callCommHub = async () => {
+      if (shouldFail) {
+        const cause = Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" });
+        throw new TypeError("fetch failed Authorization: Bearer secret_abc ntok_live123456", { cause });
+      }
+      return { ok: true, request: null };
+    };
+    const deps = {
+      callCommHub,
+      runtime: "codex",
+      workDir: ".",
+      log: (m: string) => logs.push(m),
+      warn: (m: string) => warns.push(m),
+    };
+
+    const stop = startRulesFilePolling(deps, {
+      intervalMs: RULES_FILE_POLL_MS,
+      maxBackoffMs: RULES_FILE_POLL_MAX_BACKOFF_MS,
+      setTimeout: timers.setTimeoutFn,
+      clearTimeout: timers.clearTimeoutFn,
+    });
+
+    try {
+      // Initial schedule = 15s, then 6 consecutive failures → 30s, 60s, 120s, 240s, 300s, 300s
+      for (let i = 0; i < 6; i++) {
+        expect(await timers.tick()).toBe(true);
+      }
+      expect(timers.delays).toEqual([15_000, 30_000, 60_000, 120_000, 240_000, 300_000, 300_000]);
+      expect(warns).toHaveLength(6);
+      expect(warns[0]).toContain("[rules-file] poll_failed (streak=1, next=30s):");
+      expect(warns[0]).toContain("ETIMEDOUT");
+      expect(warns.join("\n")).not.toContain("secret_abc");
+      expect(warns.join("\n")).not.toContain("ntok_live123456");
+
+      // External doorbell/reconnect drain succeeds while backed off → immediately resets to 15s!
+      shouldFail = false;
+      expect(await processRulesFileRequests(deps)).toBe(0);
+      expect(timers.delays.at(-1)).toBe(RULES_FILE_POLL_MS);
+      expect(logs.some((l) => l.includes("poll recovered after 6 failure(s)"))).toBe(true);
+
+      // Next scheduled poll succeeds and stays at 15s
+      expect(await timers.tick()).toBe(true);
+      expect(timers.delays.at(-1)).toBe(RULES_FILE_POLL_MS);
+    } finally {
+      stop();
+    }
+    expect(timers.active.size).toBe(0);
   });
 });
