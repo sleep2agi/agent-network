@@ -104,6 +104,7 @@ import {
   createReconnectRegisterController,
   formatSafeErrorSummary,
   interruptibleSleep,
+  isPermanentHttpStatus,
   registerWithStartupRetry,
 } from "./register-resilience";
 import { createAgyLoginManager } from "./runtime/agy-login";
@@ -2022,6 +2023,11 @@ async function callCommHub(method: string, params: Record<string, unknown>, retr
           : { signal: AbortSignal.timeout(CALL_COMMHUB_TIMEOUT_MS) }),
       });
       if (!res.ok) {
+        // Permanent HTTP 4xx (except 408/429) must fail fast without sleeping
+        // through the 3-retry backoff window (~7s).
+        if (isPermanentHttpStatus(res.status)) {
+          throw new CommHubError(`callCommHub(${method}) HTTP ${res.status}`, { code: res.status });
+        }
         if (attempt < retries && !abortSignal?.aborted) {
           lastErr = new Error(`HTTP ${res.status}`);
           debug(`callCommHub(${method}) HTTP ${res.status}, retrying...`);
@@ -2045,8 +2051,11 @@ async function callCommHub(method: string, params: Record<string, unknown>, retr
       }
       throw classified.error;
     } catch (e: any) {
-      // App-level CommHubError is non-retryable; propagate immediately.
-      if (e instanceof CommHubError && e.appLevel) throw e;
+      // App-level CommHubError and permanent HTTP 4xx (except 408/429) are
+      // non-retryable; propagate immediately without retrying.
+      if (e instanceof CommHubError && (e.appLevel || (typeof e.code === "number" && isPermanentHttpStatus(e.code)))) {
+        throw e;
+      }
       if (abortSignal?.aborted) throw e;
       lastErr = e;
       if (attempt < retries) {
@@ -10615,9 +10624,11 @@ if (RUNTIME === "codex" || RUNTIME === "grok" || RUNTIME === "codex-app-server")
 }
 
 let shuttingDown = false;
+const shutdownAbort = new AbortController();
 const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
+  shutdownAbort.abort();
   sseSelfHeal.stop();
   reconnectRegister.cancel();
   codexWatchdogStopping = true;
@@ -10673,9 +10684,26 @@ if (RUNTIME === "opencode" && opencodeMode === "copresence") {
   try {
     await ensureOpencodeCopresenceRuntime();
     if (fileConfig.sourceDelivery) {
-      await register(); // authenticated real child registration, not self-asserted health
-      const { publishSourceResumeHealth } = await import("./runtime/source-resume-launcher");
-      publishSourceResumeHealth(configFilePath, process.env.ANET_SOURCE_RESUME_NONCE!, opencodeSessionId!);
+      let copresenceRegisterResult;
+      startupRegisterSignal = shutdownAbort.signal;
+      try {
+        copresenceRegisterResult = await registerWithStartupRetry({
+          register: async () => {
+            return await register(); // authenticated real child registration, not self-asserted health
+          },
+          signal: shutdownAbort.signal,
+          isShuttingDown: () => shuttingDown,
+          log,
+          warn,
+          redact: (text) => persistenceRedactor.redactText(text).text,
+        });
+      } finally {
+        startupRegisterSignal = undefined;
+      }
+      if (copresenceRegisterResult.ok) {
+        const { publishSourceResumeHealth } = await import("./runtime/source-resume-launcher");
+        publishSourceResumeHealth(configFilePath, process.env.ANET_SOURCE_RESUME_NONCE!, opencodeSessionId!);
+      }
     }
   } catch (error: any) {
     console.error(`[${ALIAS}] OpenCode copresence startup failed: ${error?.message ?? error}`);
@@ -10683,9 +10711,11 @@ if (RUNTIME === "opencode" && opencodeMode === "copresence") {
     process.exit(1);
   }
 }
-for (const channel of TELEGRAM_CHANNELS) connectTelegram(channel);
-for (const channel of FEISHU_CHANNELS) void connectFeishu(channel);
-connectSSE();
+if (!shuttingDown) {
+  for (const channel of TELEGRAM_CHANNELS) connectTelegram(channel);
+  for (const channel of FEISHU_CHANNELS) void connectFeishu(channel);
+  connectSSE();
+}
 
 // #246 — opt-in telegram plugin watchdog. Reads
 // `fileConfig.telegram.watchdog === true` (default false). When enabled,

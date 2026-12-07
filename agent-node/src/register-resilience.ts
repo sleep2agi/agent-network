@@ -77,6 +77,9 @@ const EXTRA_SCRUB_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^@\s/]+@/gi, "$1[REDACTED]@"],
   // Query-string credentials
   [/([?&](?:token|access_token|api_key|apikey|key|secret|password|auth)=)[^&\s]+/gi, "$1[REDACTED]"],
+  // Strip absolute Unix and Windows filesystem paths (aligned with formatRulesFilePollError)
+  [/(^|[\s(:='"\[])(\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*)/g, "$1[REDACTED_PATH]"],
+  [/\b[A-Za-z]:[\\/](?:[^\s\\/:*?"<>|]+[\\/])*[^\s\\/:*?"<>|]*/g, "[REDACTED_PATH]"],
 ];
 
 function collectErrorChain(err: unknown, maxDepth = 6): unknown[] {
@@ -125,7 +128,12 @@ function isTransientHttpStatus(status: number): boolean {
   return status === 408 || status === 429 || (status >= 500 && status <= 599);
 }
 
-function isPermanentHttpStatus(status: number): boolean {
+/**
+ * Returns `true` for permanent HTTP 4xx statuses (all 4xx except 408 Request
+ * Timeout and 429 Too Many Requests) so callers such as `callCommHub` can
+ * fail fast without burning retry sleeps.
+ */
+export function isPermanentHttpStatus(status: number): boolean {
   return status >= 400 && status <= 499 && status !== 408 && status !== 429;
 }
 

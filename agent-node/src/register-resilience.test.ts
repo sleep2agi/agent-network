@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CommHubError } from "./reply-reliability";
 import {
@@ -10,6 +14,7 @@ import {
   computeBackoffDelayMs,
   createReconnectRegisterController,
   formatSafeErrorSummary,
+  isPermanentHttpStatus,
   isTransientRegisterError,
   registerWithStartupRetry,
 } from "./register-resilience";
@@ -113,6 +118,29 @@ describe("formatSafeErrorSummary", () => {
     expect(safe).not.toContain("my_key_999");
     expect(safe).not.toContain("\n");
     expect(safe).toContain("http://[REDACTED]@10.0.0.2:8080");
+  });
+
+  test("strips absolute Unix and Windows filesystem paths while keeping HTTP URLs readable", () => {
+    const err = new Error(
+      "failed reading /private/secret/node.json and F:\\anet_tmwork\\nodes\\n1\\config.json or C:/Users/alice/.anet/token.env calling https://hub.example.com/api/v1/mcp",
+    );
+    const safe = formatSafeErrorSummary(err, { maxLen: 260 });
+    expect(safe).not.toContain("/private/secret/node.json");
+    expect(safe).not.toContain("anet_tmwork");
+    expect(safe).not.toContain("Users/alice");
+    expect(safe).toContain("[REDACTED_PATH]");
+    expect(safe).toContain("https://hub.example.com/api/v1/mcp");
+  });
+});
+
+describe("isPermanentHttpStatus", () => {
+  test("marks non-408/429 4xx as permanent and keeps 408/429/5xx retryable", () => {
+    for (const s of [400, 401, 403, 404, 407, 422]) {
+      expect(isPermanentHttpStatus(s)).toBe(true);
+    }
+    for (const s of [200, 408, 429, 500, 502, 503, 504]) {
+      expect(isPermanentHttpStatus(s)).toBe(false);
+    }
   });
 });
 
@@ -397,4 +425,80 @@ describe("cli.ts #6000 resilience wiring", () => {
     const cancelMatches = cli.match(/reconnectRegister\.cancel\(\);/g) ?? [];
     expect(cancelMatches.length).toBeGreaterThanOrEqual(2);
   });
+
+  test("wires OpenCode copresence sourceDelivery startup registration through registerWithStartupRetry with shutdown abort", () => {
+    const start = cli.indexOf('if (RUNTIME === "opencode" && opencodeMode === "copresence")');
+    expect(start).toBeGreaterThan(-1);
+    const end = cli.indexOf("connectSSE();", start);
+    expect(end).toBeGreaterThan(start);
+    const block = cli.slice(start, end);
+    expect(block).toContain("if (fileConfig.sourceDelivery)");
+    expect(block).toContain("copresenceRegisterResult = await registerWithStartupRetry({");
+    expect(block).toContain("signal: shutdownAbort.signal");
+    expect(block).toContain("isShuttingDown: () => shuttingDown");
+    expect(block).toContain("if (copresenceRegisterResult.ok)");
+    expect(block).toContain("publishSourceResumeHealth(");
+    expect(cli).toContain("shutdownAbort.abort();");
+  });
+
+  test("callCommHub fails fast on permanent HTTP 4xx (excluding 408/429) without burning internal retries", () => {
+    const fnStart = cli.indexOf("async function callCommHub(");
+    const fnEnd = cli.indexOf("\n}", fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const body = cli.slice(fnStart, fnEnd);
+    expect(body).toContain("if (isPermanentHttpStatus(res.status))");
+    expect(body).toContain("isPermanentHttpStatus(e.code)");
+  });
+
+  test("real cli.ts fast-fails on HTTP 401/403 with zero extra retries (not waiting ~7s)", async () => {
+    for (const status of [401, 403] as const) {
+      let mcpRequests = 0;
+      const server = createServer((req, res) => {
+        if (req.url === "/mcp") mcpRequests += 1;
+        res.statusCode = status;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: false, error: `http_${status}` }));
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const { port } = server.address() as { port: number };
+      const sandbox = mkdtempSync(join(tmpdir(), `anet-6000-http${status}-`));
+      const fakeHome = mkdtempSync(join(tmpdir(), `anet-6000-home${status}-`));
+      try {
+        const t0 = Date.now();
+        const child = spawn(
+          process.execPath,
+          [join(import.meta.dir, "cli.ts"), "--alias", `t6000-http-${status}`, "--runtime", "claude-agent-sdk"],
+          {
+            cwd: sandbox,
+            env: {
+              PATH: process.env.PATH ?? "",
+              HOME: fakeHome,
+              COMMHUB_URL: `http://127.0.0.1:${port}`,
+              RUNTIME: "",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        const exitCode = await new Promise<number | null>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            try { child.kill("SIGKILL"); } catch {}
+            reject(new Error(`cli.ts timed out on HTTP ${status}`));
+          }, 10_000);
+          child.once("error", (err) => { clearTimeout(timer); reject(err); });
+          child.once("exit", (code) => { clearTimeout(timer); resolve(code); });
+        });
+        const elapsedMs = Date.now() - t0;
+        expect(exitCode).not.toBe(0);
+        // Zero internal callCommHub retries and zero startup retries → exactly 1 POST to /mcp!
+        expect(mcpRequests).toBe(1);
+        expect(elapsedMs).toBeLessThan(5_000);
+      } finally {
+        server.close();
+        rmSync(sandbox, { recursive: true, force: true });
+        rmSync(fakeHome, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });
