@@ -269,6 +269,8 @@ export function watchLateReply(deps: LateReplyWatcherDeps): Promise<void> {
 export interface OpenCodeV2Entry {
   id?: string;
   type?: string;
+  parentID?: string;
+  parentId?: string;
   text?: string;
   content?: Array<{ type?: string; text?: string }>;
   finish?: string;
@@ -1067,10 +1069,12 @@ export async function openVettedOpenCodeV2Copresence(
               misses = 0;
               if (!delivered) {
                 delivered = true;
-                liveTracker?.markTurnActive();
                 evidence?.onConsumed?.();
               }
-              liveTracker?.ingestV2EntriesAfter(after);
+              liveTracker?.ingestV2EntriesAfter([
+                { id: messageId, type: "user" },
+                ...after,
+              ]);
               const verdict = openCodeV2TurnVerdict(after);
               if (verdict.state === "done") {
                 try {

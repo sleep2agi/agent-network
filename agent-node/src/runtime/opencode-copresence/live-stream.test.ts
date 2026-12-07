@@ -21,7 +21,128 @@ describe("OpenCode copresence live stream (#6004)", () => {
     expect(computeIncrementalDelta("Hello", "Hello")).toBe("");
     expect(computeIncrementalDelta("Hello", "Hello world")).toBe(" world");
     expect(computeIncrementalDelta("Hello world", "Hello")).toBe("");
-    expect(computeIncrementalDelta("abc", "abXYZ")).toBe("YZ");
+    // Diverged rewrite emits the full suffix after LCP ("ab" -> "XYZ"), not dropping "X"
+    expect(computeIncrementalDelta("abc", "abXYZ")).toBe("XYZ");
+    expect(computeIncrementalDelta("abXYZ", "abXYZ!")).toBe("!");
+  });
+
+  test("diverged cumulative rewrite emits full LCP suffix without duplicating on subsequent updates", () => {
+    const events: OpenCodeLiveStreamEvent[] = [];
+    const tracker = createOpenCodeLiveStreamTracker({
+      sessionId: "ses_div",
+      onEvent: (ev) => events.push(ev),
+    });
+    tracker.beginTurn("msg_u_div", { activeImmediately: true });
+    tracker.ingestSseEvent({
+      type: "message.updated",
+      properties: { info: { id: "msg_a_div", sessionID: "ses_div", role: "assistant", parentID: "msg_u_div" } },
+    });
+    tracker.ingestSseEvent({
+      type: "message.part.updated",
+      properties: { part: { id: "prt_1", sessionID: "ses_div", messageID: "msg_a_div", type: "text", text: "abc" } },
+    });
+    tracker.ingestSseEvent({
+      type: "message.part.updated",
+      properties: { part: { id: "prt_1", sessionID: "ses_div", messageID: "msg_a_div", type: "text", text: "abXYZ" } },
+    });
+    tracker.ingestSseEvent({
+      type: "message.part.updated",
+      properties: { part: { id: "prt_1", sessionID: "ses_div", messageID: "msg_a_div", type: "text", text: "abXYZ!" } },
+    });
+    // Subsequent anonymous V2 history poll matching the rewritten full text must not duplicate
+    tracker.ingestV2EntriesAfter([
+      { id: "msg_u_div", type: "user", text: "hi" },
+      { id: "msg_a_div", type: "assistant", content: [{ type: "text", text: "abXYZ!!" }], finish: "stop" },
+    ]);
+    expect(events).toEqual([
+      { kind: "text_delta", text: "abc" },
+      { kind: "text_delta", text: "XYZ" },
+      { kind: "text_delta", text: "!" },
+      { kind: "text_delta", text: "!" },
+    ]);
+  });
+
+  test("ingestV2EntriesAfter isolates queued human TUI history segments and activates only after our user turn (#6004)", () => {
+    const events: OpenCodeLiveStreamEvent[] = [];
+    const tracker = createOpenCodeLiveStreamTracker({
+      sessionId: "ses_queue",
+      onEvent: (ev) => events.push(ev),
+    });
+    tracker.beginTurn("msg_our_u1");
+    expect(tracker.isTurnActive()).toBe(false);
+
+    // Poll 0: empty read never activates the turn
+    tracker.ingestV2EntriesAfter([]);
+    expect(tracker.isTurnActive()).toBe(false);
+
+    // Poll 1: our prompt is still queued behind an active human TUI turn.
+    // Preceding human assistant reasoning/tool/text must NOT emit or activate our turn.
+    tracker.ingestV2EntriesAfter([
+      {
+        id: "msg_human_a1",
+        type: "assistant",
+        content: [
+          { type: "reasoning", text: "人类TUI思考" },
+          { type: "tool", name: "bash" } as any,
+          { type: "text", text: "人类TUI正文" },
+        ],
+      },
+    ]);
+    expect(tracker.isTurnActive()).toBe(false);
+    expect(events).toEqual([]);
+
+    // Poll 2: human TUI output precedes our delivered user entry and our assistant reply
+    tracker.ingestV2EntriesAfter([
+      {
+        id: "msg_human_a1",
+        type: "assistant",
+        content: [
+          { type: "reasoning", text: "人类TUI思考" },
+          { type: "tool", name: "bash" } as any,
+          { type: "text", text: "人类TUI正文" },
+        ],
+        finish: "stop",
+      },
+      { id: "msg_our_u1", type: "user", text: "我们的任务" },
+      // Foreign parentID inside slice is still refused
+      {
+        id: "msg_foreign_a",
+        type: "assistant",
+        parentID: "msg_human_u0",
+        content: [{ type: "text", text: "FOREIGN_PARENT_LEAK" }],
+      },
+      {
+        id: "msg_our_a1",
+        type: "assistant",
+        parentID: "msg_our_u1",
+        content: [
+          { type: "reasoning", text: "本轮思考" },
+          { type: "tool", name: "read" } as any,
+          { type: "text", text: "本轮回复" },
+        ],
+        finish: "stop",
+      },
+      { id: "msg_idle_end", type: "idle", outcome: "succeeded" },
+      {
+        id: "msg_next_human_a",
+        type: "assistant",
+        content: [{ type: "text", text: "NEXT_HUMAN_LEAK" }],
+      },
+    ]);
+
+    expect(tracker.isTurnActive()).toBe(true);
+    // Late SSE frame for the preceding human assistant stays blocked
+    tracker.ingestSseEvent({
+      type: "message.part.updated",
+      properties: { part: { id: "p_h", sessionID: "ses_queue", messageID: "msg_human_a1", type: "text", text: "LATE_HUMAN_SSE" } },
+    });
+
+    expect(events).toEqual([
+      { kind: "thinking", text: "本轮思考" },
+      { kind: "tool_start", callId: "msg_our_a1:tool:1", name: "read" },
+      { kind: "tool_end", callId: "msg_our_a1:tool:1", name: "read", status: "completed", durationMs: 0 },
+      { kind: "text_delta", text: "本轮回复" },
+    ]);
   });
 
   test("deduplicates cumulative message.part.updated, incremental message.part.delta, and V2 history polls without double text", () => {
@@ -287,7 +408,7 @@ describe("OpenCode copresence live stream (#6004)", () => {
     expect(frames[1]!.data.text).toBe("reply ok");
   });
 
-  test("createSseJsonParser handles split chunks, CRLF, comments, and multi-line JSON", () => {
+  test("createSseJsonParser handles split chunks, CRLF, comments, multi-line JSON, and isolates callback errors", () => {
     const out: unknown[] = [];
     const parser = createSseJsonParser((ev) => out.push(ev));
     parser.push(": keepalive\r\n");
@@ -298,6 +419,23 @@ describe("OpenCode copresence live stream (#6004)", () => {
     parser.push('data: }\n\n');
     parser.flush();
     expect(out).toEqual([{ type: "a", n: 1 }, { type: "b" }]);
+
+    // Callback throwing on an event must not break subsequent single-line or multi-line SSE frames
+    const received: unknown[] = [];
+    let calls = 0;
+    const resilient = createSseJsonParser((ev) => {
+      calls += 1;
+      if (calls === 1 || calls === 3) throw new Error("boom");
+      received.push(ev);
+    });
+    expect(() => {
+      resilient.push('data: {"n":1}\n\n');
+      resilient.push('data: {"n":2}\n\n');
+      resilient.push('data: {\ndata: "n":3\ndata: }\n\n');
+      resilient.push('data: {\ndata: "n":4\ndata: }\n\n');
+      resilient.flush();
+    }).not.toThrow();
+    expect(received).toEqual([{ n: 2 }, { n: 4 }]);
   });
 
   test("cli.ts wires OpenCode copresence submit() onLiveEvent into localStreamBus", () => {

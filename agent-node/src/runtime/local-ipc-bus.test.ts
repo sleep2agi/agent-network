@@ -6,6 +6,7 @@ import {
   emitClaudeMessageToBus,
   emitCodexEventToBus,
   emitLiveStreamEventToBus,
+  redactAndTruncateText,
   truncateUtf8Bytes,
 } from "./local-ipc-bus";
 
@@ -271,5 +272,27 @@ describe("local-ipc-bus redaction, truncation, ring buffer, and runtime mappers 
     expect(String(frames[1]!.data.summary)).toContain("[REDACTED_PATH]");
     expect(frames[2]!.data).toMatchObject({ call_id: "c-live", name: "read", status: "completed", duration_ms: 43, summary: "loaded src/cli.ts" });
     expect(frames[3]!.data).toEqual({ text: "ok" });
+  });
+
+  test("sensitive path and URL userinfo redaction runs in linear time on 100KB slash/char payloads without backtracking (#6004)", () => {
+    const bus = createLocalStreamBus();
+    const passthroughRedactor = { redact: (s: string) => s };
+    const slashPayload = `${"/".repeat(100_000)} ${"/a".repeat(50_000)} AUTH=/srv/demo/.codex/auth.json win=C:\\srv\\demo\\.anet\\nodes\\n2\\vault-grants.json rel=.ssh/id_rsa`;
+    const alphaPayload = `${"a".repeat(100_000)} socks5://bob:topSecret99@10.0.0.2:1080`;
+
+    const t0 = performance.now();
+    const outSlash = bus.redactText(slashPayload, 256 * 1024);
+    const outAlpha = redactAndTruncateText(alphaPayload, passthroughRedactor, 256 * 1024);
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(500);
+    expect(outSlash).not.toContain(".codex/auth.json");
+    expect(outSlash).not.toContain("vault-grants.json");
+    expect(outSlash).not.toContain("id_rsa");
+    expect(outSlash).toContain("AUTH=[REDACTED_PATH]");
+    expect(outSlash).toContain("win=[REDACTED_PATH]");
+    expect(outSlash).toContain("rel=[REDACTED_PATH]");
+    expect(outAlpha).not.toContain("topSecret99");
+    expect(outAlpha).toContain("socks5://[REDACTED]@10.0.0.2:1080");
   });
 });

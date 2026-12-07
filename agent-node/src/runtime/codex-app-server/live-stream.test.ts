@@ -226,4 +226,174 @@ describe("Codex App-Server live stream (#6004)", () => {
     const body = cli.slice(fnStart, fnEnd);
     expect(body).toContain("onLiveEvent: (ev) => emitLiveStreamEventToBus(localStreamBus, ev, taskId)");
   });
+
+  test("bindTurn clears per-turn dedup state on task_turn_rebound so reused item/call IDs emit cleanly (#6004)", async () => {
+    const events: CodexAppServerLiveEvent[] = [];
+    let clock = 1_000;
+    const tracker = createCodexAppServerLiveStreamTracker({
+      threadId: () => "thr_rebound",
+      onEvent: (ev) => events.push(ev),
+      now: () => clock,
+    });
+
+    // Turn 1 emits named + unnamed reasoning/text deltas and a tool call
+    tracker.bindTurn("turn_1");
+    tracker.handleNotification("item/reasoning/summaryTextDelta", {
+      threadId: "thr_rebound",
+      turnId: "turn_1",
+      itemId: "rs_shared",
+      delta: "old-think",
+    });
+    tracker.handleNotification("item/reasoning/textDelta", {
+      threadId: "thr_rebound",
+      turnId: "turn_1",
+      delta: "old-unnamed-think",
+    });
+    tracker.handleNotification("item/agentMessage/delta", {
+      threadId: "thr_rebound",
+      turnId: "turn_1",
+      itemId: "am_shared",
+      delta: "old-text",
+    });
+    tracker.handleNotification("item/agentMessage/delta", {
+      threadId: "thr_rebound",
+      turnId: "turn_1",
+      delta: "old-unnamed-text",
+    });
+    clock = 1_100;
+    tracker.handleNotification("item/started", {
+      threadId: "thr_rebound",
+      turnId: "turn_1",
+      item: { id: "cmd_shared", type: "commandExecution", command: "old cmd" },
+    });
+    clock = 1_200;
+    tracker.handleNotification("item/completed", {
+      threadId: "thr_rebound",
+      turnId: "turn_1",
+      item: { id: "cmd_shared", type: "commandExecution", exitCode: 0, aggregatedOutput: "old ok" },
+    });
+
+    events.length = 0;
+
+    // Rebind to turn_2 (task_turn_rebound): all per-turn dedup state must reset
+    tracker.bindTurn("turn_2");
+    // Late turn_1 frames must be ignored
+    tracker.handleNotification("item/agentMessage/delta", {
+      threadId: "thr_rebound",
+      turnId: "turn_1",
+      itemId: "am_late",
+      delta: "LATE_OLD_TURN",
+    });
+
+    // turn_2 reuses the exact same item/call IDs and emits completed-only reasoning/text
+    tracker.handleNotification("item/completed", {
+      threadId: "thr_rebound",
+      turnId: "turn_2",
+      item: { id: "rs_shared", type: "reasoning", text: "new-think" },
+    });
+    clock = 2_000;
+    tracker.handleNotification("item/started", {
+      threadId: "thr_rebound",
+      turnId: "turn_2",
+      item: { id: "cmd_shared", type: "commandExecution", command: "new cmd" },
+    });
+    clock = 2_150;
+    tracker.handleNotification("item/completed", {
+      threadId: "thr_rebound",
+      turnId: "turn_2",
+      item: { id: "cmd_shared", type: "commandExecution", exitCode: 0, aggregatedOutput: "new ok" },
+    });
+    tracker.handleNotification("item/completed", {
+      threadId: "thr_rebound",
+      turnId: "turn_2",
+      item: { id: "am_shared", type: "agentMessage", text: "new-text" },
+    });
+
+    expect(events).toEqual([
+      { kind: "thinking", text: "new-think" },
+      { kind: "tool_start", callId: "cmd_shared", name: "command", summary: "new cmd" },
+      { kind: "tool_end", callId: "cmd_shared", name: "command", status: "completed", durationMs: 150, summary: "new ok" },
+      { kind: "text_delta", text: "new-text" },
+    ]);
+
+    // End-to-end codexAppServerThink task_turn_rebound propagation
+    const client = new EventEmitter();
+    const bridge = new EventEmitter() as any;
+    bridge.getThreadId = () => "thr_rb_e2e";
+    bridge.cancelQueuedTask = () => false;
+    bridge.reconcileActiveTurn = async () => ({ recovered: false, turnId: null });
+    bridge.submitTask = async ({ taskId }: { taskId: string }) => {
+      queueMicrotask(() => {
+        bridge.emit("task_started", { taskId, turnId: "turn_a", steered: false });
+        client.emit("item/agentMessage/delta", { threadId: "thr_rb_e2e", turnId: "turn_a", itemId: "m_same", delta: "first" });
+        bridge.emit("task_turn_rebound", { taskId, fromTurnId: "turn_a", toTurnId: "turn_b" });
+        client.emit("item/completed", {
+          threadId: "thr_rb_e2e",
+          turnId: "turn_b",
+          item: { id: "m_same", type: "agentMessage", text: "rebound-final" },
+        });
+        bridge.emit("task_reply", { taskId, text: "rebound-final" });
+      });
+      return { started: true, turnId: "turn_a" };
+    };
+    const session = { client, bridge, proc: null, threadId: "thr_rb_e2e", isRunning: true } as unknown as CodexAppServerRuntimeSession;
+    const bus = createLocalStreamBus();
+    const frames: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const unsub = bus.subscribe((f) => frames.push({ kind: f.kind, data: f.data }));
+    await codexAppServerThink(session, {
+      taskId: "task-rb",
+      text: "rebound test",
+      reconciliationIntervalMs: 0,
+      onLiveEvent: (ev) => emitLiveStreamEventToBus(bus, ev, "task-rb"),
+    });
+    unsub();
+
+    expect(frames.filter((f) => f.kind === "text_delta").map((f) => f.data.text)).toEqual(["first", "rebound-final"]);
+  });
+
+  test("threadId scope fails closed when expected threadId is empty or notification threadId is missing/mismatched (#6004)", () => {
+    const events: CodexAppServerLiveEvent[] = [];
+    let currentThreadId = "";
+    const tracker = createCodexAppServerLiveStreamTracker({
+      threadId: () => currentThreadId,
+      onEvent: (ev) => events.push(ev),
+    });
+    tracker.bindTurn("turn_scope");
+
+    // Empty expected threadId must NOT admit any notification (even with matching turnId)
+    tracker.handleNotification("item/agentMessage/delta", {
+      threadId: "thr_other",
+      turnId: "turn_scope",
+      itemId: "m1",
+      delta: "LEAK_UNBOUND_1",
+    });
+    tracker.handleNotification("item/agentMessage/delta", {
+      turnId: "turn_scope",
+      itemId: "m2",
+      delta: "LEAK_UNBOUND_2",
+    });
+    expect(events).toEqual([]);
+
+    // Once threadId is bound, missing or mismatched threadId is still rejected
+    currentThreadId = "thr_bound";
+    tracker.handleNotification("item/agentMessage/delta", {
+      turnId: "turn_scope",
+      itemId: "m3",
+      delta: "LEAK_NO_THREAD",
+    });
+    tracker.handleNotification("item/agentMessage/delta", {
+      threadId: "thr_other",
+      turnId: "turn_scope",
+      itemId: "m4",
+      delta: "LEAK_OTHER_THREAD",
+    });
+    tracker.handleNotification("item/agentMessage/delta", {
+      threadId: "thr_bound",
+      turnId: "turn_scope",
+      itemId: "m5",
+      delta: "ALLOWED",
+    });
+
+    expect(events).toEqual([{ kind: "text_delta", text: "ALLOWED" }]);
+  });
 });

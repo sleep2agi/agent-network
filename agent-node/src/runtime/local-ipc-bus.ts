@@ -76,12 +76,71 @@ export function truncateUtf8Bytes(input: string, maxBytes: number): string {
   return `${acc}${TRUNCATED_SUFFIX}`;
 }
 
-const SENSITIVE_IPC_EXTRA_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
-  // HTTP/HTTPS/SOCKS URL embedded userinfo (e.g. proxy credentials)
-  [/([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^@\s/]+@/gi, "$1[REDACTED]@"],
-  // Sensitive credential file paths (Unix or Windows) — never expose secret store locations
-  [/(?:(?:[A-Za-z]:)?[\\/][^\s"'`<>|]*?)?(?:\.anet[\\/]nodes[\\/][^\s"'`<>|\\/]+[\\/](?:secrets\.env|node-secrets\.json|vault-grants\.json)|\.codex[\\/]auth\.json|\.ssh[\\/]id_[A-Za-z0-9._-]+)/gi, "[REDACTED_PATH]"],
-];
+// Bounded scheme + non-overlapping userinfo classes guarantee strictly linear matching.
+const SENSITIVE_URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]{0,24}:\/\/)[^\s:@/]+:[^@\s/]+@/gi;
+
+// Unprefixed suffix matcher (zero variable-length prefix → O(n), zero backtracking).
+const SENSITIVE_PATH_SUFFIX_RE =
+  /(?:\.anet[\\/]nodes[\\/][^\s"'`<>|\\/]+[\\/](?:secrets\.env|node-secrets\.json|vault-grants\.json)|\.codex[\\/]auth\.json|\.ssh[\\/]id_[A-Za-z0-9._-]+)/gi;
+
+function isPathPrefixBoundary(ch: string): boolean {
+  return (
+    ch <= " "
+    || ch === '"'
+    || ch === "'"
+    || ch === "`"
+    || ch === "<"
+    || ch === ">"
+    || ch === "|"
+    || ch === "="
+    || ch === ","
+    || ch === ";"
+    || ch === "("
+    || ch === ")"
+    || ch === "["
+    || ch === "]"
+    || ch === "{"
+    || ch === "}"
+  );
+}
+
+/**
+ * Strictly O(n) sensitive credential path redactor (Unix & Windows).
+ * Matches only the anchored secret-store suffix first, then walks backwards
+ * within the current token to cover any leading directory/drive prefix without
+ * regex backtracking on long slash-heavy payloads.
+ */
+function redactSensitivePaths(text: string): string {
+  SENSITIVE_PATH_SUFFIX_RE.lastIndex = 0;
+  let match = SENSITIVE_PATH_SUFFIX_RE.exec(text);
+  if (!match) return text;
+  let out = "";
+  let lastCopied = 0;
+  while (match) {
+    let start = match.index;
+    const end = start + match[0].length;
+    if (start > lastCopied && (text[start - 1] === "/" || text[start - 1] === "\\")) {
+      while (start > lastCopied) {
+        const ch = text[start - 1]!;
+        if (isPathPrefixBoundary(ch)) break;
+        if (ch === ":") {
+          const isWinDrive =
+            start >= lastCopied + 2
+            && /[A-Za-z]/.test(text[start - 2]!)
+            && (text[start] === "\\" || text[start] === "/");
+          if (!isWinDrive) break;
+        }
+        start -= 1;
+      }
+    }
+    out += text.slice(lastCopied, start);
+    out += "[REDACTED_PATH]";
+    lastCopied = end;
+    match = SENSITIVE_PATH_SUFFIX_RE.exec(text);
+  }
+  out += text.slice(lastCopied);
+  return out;
+}
 
 /** 严格顺序：① 全量脱敏 → ② 截断至 ≤ maxBytes（默认 4 KiB）。 */
 export function redactAndTruncateText(
@@ -91,10 +150,9 @@ export function redactAndTruncateText(
 ): string {
   if (!raw) return "";
   let redacted = redactor.redact(raw);
-  for (const [pattern, replacement] of SENSITIVE_IPC_EXTRA_PATTERNS) {
-    pattern.lastIndex = 0;
-    redacted = redacted.replace(pattern, replacement);
-  }
+  SENSITIVE_URL_USERINFO_RE.lastIndex = 0;
+  redacted = redacted.replace(SENSITIVE_URL_USERINFO_RE, "$1[REDACTED]@");
+  redacted = redactSensitivePaths(redacted);
   return truncateUtf8Bytes(redacted, maxBytes);
 }
 

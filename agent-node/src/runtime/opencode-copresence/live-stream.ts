@@ -42,14 +42,15 @@ export function computeIncrementalDelta(prevEmitted: string, incomingFull: strin
   if (prevEmitted.startsWith(incomingFull)) {
     return "";
   }
-  // Rare diverged rewrite: only emit trailing new characters if the string grew.
+  // Rare diverged rewrite (e.g. "abc" → "abXYZ"): emit the new suffix after
+  // the longest common prefix ("XYZ") so rewritten characters are not dropped.
   if (incomingFull.length <= prevEmitted.length) return "";
   let lcp = 0;
   const limit = Math.min(prevEmitted.length, incomingFull.length);
   while (lcp < limit && prevEmitted.charCodeAt(lcp) === incomingFull.charCodeAt(lcp)) {
     lcp += 1;
   }
-  return incomingFull.slice(Math.max(lcp, prevEmitted.length));
+  return incomingFull.slice(lcp);
 }
 
 function compactSummary(value: unknown): string | undefined {
@@ -195,11 +196,17 @@ export function createOpenCodeLiveStreamTracker(
     newPartFull: string,
   ) => {
     if (!delta) return;
+    const prevPartBefore = emittedTextByPart.get(partKey) ?? "";
     emittedTextByPart.set(partKey, newPartFull);
     if (messageId) {
       const mk = `${messageId}:${kind}`;
       const prevMsgText = emittedTextByMessageKind.get(mk) ?? "";
-      emittedTextByMessageKind.set(mk, prevMsgText + delta);
+      emittedTextByMessageKind.set(
+        mk,
+        prevMsgText === prevPartBefore || (prevMsgText && newPartFull.startsWith(prevMsgText))
+          ? newPartFull
+          : `${prevMsgText}${delta}`,
+      );
     }
     opts.onEvent({
       kind: kind === "reasoning" ? "thinking" : "text_delta",
@@ -216,8 +223,7 @@ export function createOpenCodeLiveStreamTracker(
     const prev = emittedTextByPart.get(partKey) ?? "";
     const delta = computeIncrementalDelta(prev, fullText);
     if (!delta) return;
-    const updated = prev && fullText.startsWith(prev) ? fullText : `${prev}${delta}`;
-    emitTextDelta(kind, partKey, messageId, delta, updated);
+    emitTextDelta(kind, partKey, messageId, delta, fullText);
   };
 
   const handleToolPart = (
@@ -303,6 +309,7 @@ export function createOpenCodeLiveStreamTracker(
     let anonymousText = "";
     let hasAnonymousReasoning = false;
     let hasAnonymousText = false;
+    const pendingTools: Array<{ part: Record<string, any>; idx: number }> = [];
 
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i] as Record<string, any> | null | undefined;
@@ -338,7 +345,7 @@ export function createOpenCodeLiveStreamTracker(
         if (!hasExplicitCallId && sseToolMessageIds.has(entryId)) {
           continue;
         }
-        handleToolPart(part, `${entryId}:tool:${i}`, entryFinished, false, entryId);
+        pendingTools.push({ part, idx: i });
       }
     }
 
@@ -347,12 +354,13 @@ export function createOpenCodeLiveStreamTracker(
       const alreadyEmitted = emittedTextByMessageKind.get(mk) ?? "";
       const delta = computeIncrementalDelta(alreadyEmitted, anonymousReasoning);
       if (delta) {
-        const updated = alreadyEmitted && anonymousReasoning.startsWith(alreadyEmitted)
-          ? anonymousReasoning
-          : `${alreadyEmitted}${delta}`;
-        emittedTextByMessageKind.set(mk, updated);
+        emittedTextByMessageKind.set(mk, anonymousReasoning);
         opts.onEvent({ kind: "thinking", text: delta });
       }
+    }
+
+    for (const { part, idx } of pendingTools) {
+      handleToolPart(part, `${entryId}:tool:${idx}`, entryFinished, false, entryId);
     }
 
     if (hasAnonymousText) {
@@ -360,28 +368,92 @@ export function createOpenCodeLiveStreamTracker(
       const alreadyEmitted = emittedTextByMessageKind.get(mk) ?? "";
       const delta = computeIncrementalDelta(alreadyEmitted, anonymousText);
       if (delta) {
-        const updated = alreadyEmitted && anonymousText.startsWith(alreadyEmitted)
-          ? anonymousText
-          : `${alreadyEmitted}${delta}`;
-        emittedTextByMessageKind.set(mk, updated);
+        emittedTextByMessageKind.set(mk, anonymousText);
         opts.onEvent({ kind: "text_delta", text: delta });
       }
     }
   };
 
+  const getEntryParentId = (entry: OpenCodeV2Entry): string | undefined => {
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.parentID === "string" && raw.parentID) return raw.parentID;
+    if (typeof raw.parentId === "string" && raw.parentId) return raw.parentId;
+    return undefined;
+  };
+
   const ingestV2EntriesAfter = (after: readonly OpenCodeV2Entry[]) => {
     if (!submittedMessageId) return;
-    turnActive = true;
+
+    // Locate our exact submitted user entry when present in the history slice.
+    // Any entries before it belong to a preceding (e.g. human TUI) turn while
+    // our prompt was queued and must NEVER activate our turn or emit events.
+    let anchorIdx = -1;
     for (let i = 0; i < after.length; i++) {
+      const entry = after[i];
+      if (!entry || typeof entry !== "object") continue;
+      if (entry.id === submittedMessageId && (!entry.type || entry.type === "user")) {
+        anchorIdx = i;
+        break;
+      }
+    }
+
+    if (anchorIdx >= 0) {
+      for (let i = 0; i < anchorIdx; i++) {
+        const prev = after[i];
+        if (!prev || typeof prev !== "object") continue;
+        if (typeof prev.id === "string" && prev.id) {
+          ignoredMessageIds.add(prev.id);
+          if (prev.type === "user" || prev.type === "assistant") {
+            messageRoles.set(prev.id, prev.type);
+          }
+        }
+      }
+      turnActive = true;
+    }
+
+    const startIdx = anchorIdx >= 0 ? anchorIdx + 1 : 0;
+    const anchoredByUserEntry = anchorIdx >= 0;
+
+    for (let i = startIdx; i < after.length; i++) {
       const entry = after[i];
       if (!entry || typeof entry !== "object") continue;
       if (entry.type === "idle" || entry.type === "user") {
         // Strictly stop at our turn's boundary (matches openCodeV2TurnVerdict).
-        break;
+        // If our turn has not been anchored/activated yet, pre-turn idle/user
+        // entries are earlier history; mark and continue scanning.
+        if (anchoredByUserEntry || turnActive) break;
+        if (typeof entry.id === "string" && entry.id) {
+          ignoredMessageIds.add(entry.id);
+        }
+        continue;
       }
-      if (entry.type === "assistant") {
-        ingestAssistantEntry(entry, i);
+      if (entry.type !== "assistant") continue;
+
+      const entryId = typeof entry.id === "string" && entry.id ? entry.id : undefined;
+      const parentId = getEntryParentId(entry);
+
+      if (parentId) {
+        if (parentId !== submittedMessageId && !ownedAssistantMessageIds.has(parentId)) {
+          if (entryId) ignoredMessageIds.add(entryId);
+          continue;
+        }
+        turnActive = true;
+        if (entryId) {
+          ownedAssistantMessageIds.add(entryId);
+          ignoredMessageIds.delete(entryId);
+        }
+      } else if (entryId && ignoredMessageIds.has(entryId)) {
+        continue;
+      } else if (!anchoredByUserEntry) {
+        // Never treat unanchored assistant entries as our turn unless already
+        // proven owned by our turn (e.g. via SSE `message.updated` parentID).
+        if (!(entryId && ownedAssistantMessageIds.has(entryId))) {
+          if (entryId) ignoredMessageIds.add(entryId);
+          continue;
+        }
       }
+
+      ingestAssistantEntry(entry, i);
     }
   };
 
@@ -546,16 +618,27 @@ export function createSseJsonParser(onEvent: (payload: unknown) => void): {
   let lineBuffer = "";
   let dataLines: string[] = [];
 
+  const safeEmit = (payload: unknown) => {
+    try {
+      onEvent(payload);
+    } catch {
+      // Isolate downstream callback errors so SSE parsing and cleanup continue.
+    }
+  };
+
   const dispatchData = () => {
     if (dataLines.length === 0) return;
     const raw = dataLines.join("\n").trim();
     dataLines = [];
     if (!raw || raw === "[DONE]") return;
+    let parsed: unknown;
     try {
-      onEvent(JSON.parse(raw));
+      parsed = JSON.parse(raw);
     } catch {
       // Ignore malformed/keepalive SSE frames.
+      return;
     }
+    safeEmit(parsed);
   };
 
   const processLine = (rawLine: string) => {
@@ -571,13 +654,15 @@ export function createSseJsonParser(onEvent: (payload: unknown) => void): {
       // Fast-path single-line JSON `data: {...}` so we don't stall if a proxy
       // delays the trailing empty line.
       if (dataLines.length === 1 && value.trim().startsWith("{") && value.trim().endsWith("}")) {
+        let parsed: unknown;
         try {
-          const parsed = JSON.parse(value);
-          dataLines = [];
-          onEvent(parsed);
+          parsed = JSON.parse(value);
         } catch {
           // Multi-line JSON payload — wait for blank line.
+          return;
         }
+        dataLines = [];
+        safeEmit(parsed);
       }
     }
   };
@@ -662,15 +747,21 @@ function tapSingleSsePath(
         const parser = createSseJsonParser(onEvent);
         res.on("data", (chunk: Buffer | string) => {
           if (signal.aborted) return;
-          const text = typeof chunk === "string"
-            ? chunk
-            : decoder.decode(chunk, { stream: true });
-          if (text) parser.push(text);
+          try {
+            const text = typeof chunk === "string"
+              ? chunk
+              : decoder.decode(chunk, { stream: true });
+            if (text) parser.push(text);
+          } catch {
+            // Keep SSE tap resilient against unexpected decode/parser errors.
+          }
         });
         res.on("end", () => {
           if (!signal.aborted) {
-            parser.push(decoder.decode());
-            parser.flush();
+            try {
+              parser.push(decoder.decode());
+              parser.flush();
+            } catch {}
           }
           finish("done");
         });

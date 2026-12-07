@@ -223,8 +223,7 @@ export function createCodexAppServerLiveStreamTracker(
   const streamedAgentItems = new Set<string>();
   const toolsByCallId = new Map<string, TrackedCodexTool>();
 
-  const reset = () => {
-    boundTurnId = null;
+  const clearPerTurnState = () => {
     unnamedToolSeq = 0;
     unnamedReasoningDeltaSeen = false;
     unnamedAgentDeltaSeen = false;
@@ -233,15 +232,34 @@ export function createCodexAppServerLiveStreamTracker(
     toolsByCallId.clear();
   };
 
+  const reset = () => {
+    boundTurnId = null;
+    clearPerTurnState();
+  };
+
   const bindTurn = (turnId: string) => {
     if (!turnId) return;
+    if (boundTurnId !== null && boundTurnId !== turnId) {
+      // task_turn_rebound: switching to a new turnId must clear per-turn dedup
+      // maps & tool timers so reused item/call IDs or completed-only items in
+      // the rebound turn are never swallowed.
+      clearPerTurnState();
+    }
     boundTurnId = turnId;
   };
 
   const matchesScope = (params: Record<string, any>): boolean => {
     if (!boundTurnId) return false;
     const expectedThread = opts.threadId();
-    if (expectedThread && typeof params.threadId === "string" && params.threadId !== expectedThread) {
+    // Fail-closed: never admit notifications before threadId is bound, nor
+    // notifications missing or carrying a different threadId.
+    if (!expectedThread) return false;
+    const paramThreadId = typeof params.threadId === "string"
+      ? params.threadId
+      : typeof params.thread?.id === "string"
+        ? params.thread.id
+        : "";
+    if (!paramThreadId || paramThreadId !== expectedThread) {
       return false;
     }
     const turnId = typeof params.turnId === "string"
