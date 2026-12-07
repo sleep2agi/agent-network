@@ -1,0 +1,385 @@
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import type { GrokAcpClient } from "./client";
+import type { AcpMcpServerEntry, GrokModelSource } from "./runtime";
+
+/** Default idle keep-alive TTL for a warm ACP child process (15 minutes). */
+export const DEFAULT_ACP_WARM_IDLE_TTL_MS = 15 * 60_000;
+
+export interface AcpWarmSessionManagerOptions {
+  /**
+   * Idle timeout before an unused warm child is gracefully closed to reclaim memory.
+   * Set to `0` to disable keep-alive (close immediately after each turn).
+   */
+  idleTtlMs?: number;
+  /** Optional diagnostic callback invoked when an idle warm child is evicted. */
+  onIdleEvict?: (reason: string) => void;
+}
+
+export interface AcpWarmContextParams {
+  binary: string;
+  argv: readonly string[];
+  cwd?: string;
+  model?: string;
+  mcpServers?: readonly AcpMcpServerEntry[];
+  protocolVersion?: number | string;
+  authMethodPreference?: readonly string[];
+  backendToolsHintEnabled: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface AcpWarmSessionEntry {
+  readonly client: GrokAcpClient;
+  readonly sessionId: string;
+  readonly contextKey: string;
+  readonly effectiveModel?: string;
+  readonly modelSource: GrokModelSource;
+  alive: boolean;
+  /** Removes the warm manager's single exit/error listeners from `client`. */
+  detachLifecycle: () => void;
+  closePromise?: Promise<void>;
+}
+
+/**
+ * Parse an idle-TTL env override in milliseconds.
+ * - `0` explicitly disables keep-alive (immediate close after each turn).
+ * - Missing / blank / NaN / negative values fall back to `defaultMs`.
+ */
+export function resolveAcpWarmIdleTtlMs(
+  envValue?: string,
+  defaultMs = DEFAULT_ACP_WARM_IDLE_TTL_MS,
+): number {
+  if (envValue === undefined) return defaultMs;
+  const trimmed = envValue.trim();
+  if (!trimmed) return defaultMs;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return defaultMs;
+  return Math.floor(parsed);
+}
+
+/**
+ * Build an opaque SHA-256 fingerprint of all launch/session context inputs.
+ *
+ * Hashing avoids retaining or logging plaintext secrets (env vars, HTTP MCP
+ * bearer headers) while guaranteeing that any change to binary, argv, cwd,
+ * model, mcpServers, handshake options, or effective env invalidates the warm
+ * child and triggers a clean cold rebuild.
+ */
+export function computeAcpWarmContextKey(params: AcpWarmContextParams): string {
+  const hash = createHash("sha256");
+  const feed = (tag: string, value: string) => {
+    hash.update(tag);
+    hash.update("\0");
+    hash.update(String(value.length));
+    hash.update(":");
+    hash.update(value);
+    hash.update("\0");
+  };
+
+  feed("binary", params.binary);
+  feed("argv", JSON.stringify(params.argv));
+  feed("cwd", resolve(params.cwd ?? process.cwd()));
+  feed("model", params.model?.trim() ?? "");
+  feed("mcp", JSON.stringify(params.mcpServers ?? []));
+  const proto = params.protocolVersion ?? "1";
+  feed("proto", `${typeof proto}:${String(proto)}`);
+  feed("authPref", params.authMethodPreference ? JSON.stringify(params.authMethodPreference) : "");
+  feed("hint", params.backendToolsHintEnabled ? "1" : "0");
+
+  if (params.env) {
+    const keys = Object.keys(params.env).sort();
+    for (const key of keys) {
+      const value = params.env[key];
+      if (value === undefined) continue;
+      feed(`env:${key}`, value);
+    }
+  }
+  return hash.digest("hex");
+}
+
+function closeEntryOnce(entry: AcpWarmSessionEntry): Promise<void> {
+  if (!entry.closePromise) {
+    entry.alive = false;
+    entry.detachLifecycle();
+    entry.closePromise = entry.client.close().catch(() => undefined);
+  }
+  return entry.closePromise;
+}
+
+/**
+ * Single-instance warm ACP child & session manager (#6005).
+ *
+ * Keeps at most one live ACP child process warm between turns so consecutive
+ * messages on the same `(cwd, model, sessionId, mcpServers, env)` skip
+ * `spawn` / `initialize` / `authenticate` / `session/load` / `session/set_model`
+ * and go straight to `session/prompt`.
+ *
+ * Guarantees:
+ * - Concurrent turns on the same manager are serialized (never share one stdio
+ *   client simultaneously).
+ * - Context/session changes close the previous child before spawning a new one.
+ * - Idle TTL timer automatically closes the child after inactivity and never
+ *   fires mid-turn.
+ * - `invalidate()` evicts idle state (and prevents an in-flight turn from being
+ *   retained after completion); `close()` terminates both idle and in-flight
+ *   children on shutdown with zero orphans.
+ */
+export class AcpWarmSessionManager {
+  readonly idleTtlMs: number;
+  private readonly onIdleEvict?: (reason: string) => void;
+  private entry: AcpWarmSessionEntry | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private queue: Promise<void> = Promise.resolve();
+  private activeTurnCount = 0;
+  private inFlightClient: GrokAcpClient | null = null;
+  private generation = 0;
+  private closed = false;
+
+  constructor(opts: AcpWarmSessionManagerOptions = {}) {
+    const ttl = opts.idleTtlMs ?? DEFAULT_ACP_WARM_IDLE_TTL_MS;
+    this.idleTtlMs = Number.isFinite(ttl) && ttl >= 0 ? Math.floor(ttl) : DEFAULT_ACP_WARM_IDLE_TTL_MS;
+    this.onIdleEvict = opts.onIdleEvict;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  hasWarmSession(): boolean {
+    return Boolean(this.entry && this.entry.alive);
+  }
+
+  currentSessionId(): string | undefined {
+    return this.entry?.alive ? this.entry.sessionId : undefined;
+  }
+
+  currentGeneration(): number {
+    return this.generation;
+  }
+
+  /** Test inspection helper: listener counts on the currently held warm client. */
+  listenerCountsForTest(): { notification: number; stderr: number; exit: number; error: number } | null {
+    const client = this.entry?.client;
+    if (!client) return null;
+    return {
+      notification: client.listenerCount("notification"),
+      stderr: client.listenerCount("stderr"),
+      exit: client.listenerCount("exit"),
+      error: client.listenerCount("error"),
+    };
+  }
+
+  /** Serialize turn execution on this manager so two turns never interleave on one client. */
+  async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.queue;
+    let release!: () => void;
+    this.queue = new Promise<void>((resolveQueue) => {
+      release = resolveQueue;
+    });
+    await prev;
+    this.activeTurnCount += 1;
+    this.clearIdleTimer();
+    try {
+      return await fn();
+    } finally {
+      this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
+      if (this.activeTurnCount === 0 && this.entry && this.entry.alive && !this.closed && this.idleTtlMs > 0) {
+        this.armIdleTimer(this.entry);
+      }
+      release();
+    }
+  }
+
+  trackInFlight(client: GrokAcpClient): void {
+    this.inFlightClient = client;
+  }
+
+  clearInFlight(client: GrokAcpClient): void {
+    if (this.inFlightClient === client) this.inFlightClient = null;
+  }
+
+  /**
+   * Look up a healthy warm entry matching `(contextKey, requestedSessionId)`.
+   *
+   * - If `requestedSessionId` is undefined (caller wants a brand-new `session/new`),
+   *   any existing warm entry is closed and `null` is returned.
+   * - If an existing warm entry does not match or is dead, it is cleanly closed
+   *   before returning `null` so at most one child exists at a time.
+   */
+  async takeMatching(
+    contextKey: string,
+    requestedSessionId: string | undefined,
+  ): Promise<AcpWarmSessionEntry | null> {
+    this.clearIdleTimer();
+    const current = this.entry;
+    if (!current) return null;
+
+    if (
+      !this.closed &&
+      current.alive &&
+      requestedSessionId !== undefined &&
+      current.sessionId === requestedSessionId &&
+      current.contextKey === contextKey
+    ) {
+      return current;
+    }
+
+    this.entry = null;
+    await closeEntryOnce(current);
+    return null;
+  }
+
+  /**
+   * Retain a freshly created healthy ACP client/session after a cold turn.
+   * Returns `true` if retained (manager now owns closing it), or `false` if the
+   * caller's `finally` block should close it instead.
+   */
+  async storeNew(params: {
+    client: GrokAcpClient;
+    sessionId: string;
+    contextKey: string;
+    effectiveModel?: string;
+    modelSource: GrokModelSource;
+    turnGeneration: number;
+  }): Promise<boolean> {
+    if (this.closed || this.idleTtlMs <= 0 || params.turnGeneration !== this.generation) {
+      return false;
+    }
+
+    if (this.entry && this.entry.client !== params.client) {
+      const old = this.entry;
+      this.entry = null;
+      await closeEntryOnce(old);
+    }
+
+    const entry: AcpWarmSessionEntry = {
+      client: params.client,
+      sessionId: params.sessionId,
+      contextKey: params.contextKey,
+      effectiveModel: params.effectiveModel,
+      modelSource: params.modelSource,
+      alive: true,
+      detachLifecycle: () => undefined,
+    };
+
+    const onExit = () => {
+      entry.alive = false;
+      if (this.entry === entry && this.activeTurnCount === 0) {
+        this.clearIdleTimer();
+        this.entry = null;
+        entry.detachLifecycle();
+      }
+    };
+    const onError = () => {
+      entry.alive = false;
+      if (this.entry === entry && this.activeTurnCount === 0) {
+        this.clearIdleTimer();
+        this.entry = null;
+        entry.detachLifecycle();
+      }
+    };
+    params.client.on("exit", onExit);
+    params.client.on("error", onError);
+    entry.detachLifecycle = () => {
+      params.client.off("exit", onExit);
+      params.client.off("error", onError);
+    };
+
+    this.entry = entry;
+    return true;
+  }
+
+  /**
+   * Keep an existing reused warm entry alive after a turn.
+   * Returns `true` if retained, or `false` if the caller's `finally` block
+   * should discard and close it.
+   */
+  retainExisting(entry: AcpWarmSessionEntry, turnGeneration: number): boolean {
+    if (this.closed || this.idleTtlMs <= 0 || !entry.alive || turnGeneration !== this.generation) {
+      return false;
+    }
+    this.entry = entry;
+    return true;
+  }
+
+  /** Evict and cleanly close a specific entry (on error, cancel, or mismatch). */
+  async discard(entry: AcpWarmSessionEntry): Promise<void> {
+    if (this.entry === entry) {
+      this.clearIdleTimer();
+      this.entry = null;
+    }
+    await closeEntryOnce(entry);
+  }
+
+  /**
+   * Invalidate the warm state without permanently disabling the manager.
+   * - If idle: immediately closes the held warm child.
+   * - If a turn is in flight: bumps `generation` so that turn's child will be
+   *   closed when the turn completes instead of staying warm.
+   */
+  async invalidate(_reason?: string): Promise<void> {
+    this.generation += 1;
+    this.clearIdleTimer();
+    if (this.entry && this.activeTurnCount === 0) {
+      const old = this.entry;
+      this.entry = null;
+      await closeEntryOnce(old);
+    }
+  }
+
+  /**
+   * Permanently close the manager on shutdown: terminates both any idle warm
+   * child and any currently in-flight child so zero orphan processes remain.
+   */
+  async close(_reason?: string): Promise<void> {
+    this.closed = true;
+    this.generation += 1;
+    this.clearIdleTimer();
+    const pending: Promise<void>[] = [];
+    const closedClients = new Set<GrokAcpClient>();
+    if (this.entry) {
+      const old = this.entry;
+      this.entry = null;
+      closedClients.add(old.client);
+      pending.push(closeEntryOnce(old));
+    }
+    if (this.inFlightClient && !closedClients.has(this.inFlightClient)) {
+      const active = this.inFlightClient;
+      this.inFlightClient = null;
+      pending.push(active.close().catch(() => undefined));
+    } else {
+      this.inFlightClient = null;
+    }
+    await Promise.all(pending);
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private armIdleTimer(target: AcpWarmSessionEntry): void {
+    this.clearIdleTimer();
+    if (this.idleTtlMs <= 0 || this.closed) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      void this.evictIfIdle(target);
+    }, this.idleTtlMs);
+    this.idleTimer.unref?.();
+  }
+
+  private async evictIfIdle(target: AcpWarmSessionEntry): Promise<void> {
+    if (this.entry !== target || this.activeTurnCount > 0) return;
+    this.entry = null;
+    await closeEntryOnce(target);
+    this.onIdleEvict?.("idle_ttl");
+  }
+}
+
+export function createAcpWarmSessionManager(
+  opts: AcpWarmSessionManagerOptions = {},
+): AcpWarmSessionManager {
+  return new AcpWarmSessionManager(opts);
+}

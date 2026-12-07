@@ -14,15 +14,64 @@
 //     那个要配套传 key，我们目前没有接这条，选了也只会在另一处失败，不如一开始
 //     不选，让真正可用的方式先试。
 import { runGrokAcpTurn, type GrokAcpTurnOptions, type GrokAcpTurnResult } from "../grok-build-acp/runtime";
+import {
+  createAcpWarmSessionManager,
+  DEFAULT_ACP_WARM_IDLE_TTL_MS,
+  resolveAcpWarmIdleTtlMs,
+  type AcpWarmSessionManager,
+  type AcpWarmSessionManagerOptions,
+} from "../grok-build-acp/warm-session";
 import { agyBinary } from "./readiness";
 import { AGY_ACP_ARGV } from "./session";
 
 /** 导出供测试直接断言，不用拼 initialize 响应去跑真实握手。 */
 export const AGY_AUTH_METHOD_PREFERENCE = ["oauth-personal", "oauth-business", "agent-platform"] as const;
 
+/** #6005 — 默认空闲 15 分钟自动回收常驻 `agy acp` 子进程（支持 env 覆盖，0 = 关闭保活）。 */
+export const DEFAULT_AGY_WARM_IDLE_TTL_MS = DEFAULT_ACP_WARM_IDLE_TTL_MS;
+
+export function resolveAgyWarmIdleTtlMs(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveAcpWarmIdleTtlMs(env.ANET_AGY_WARM_IDLE_TTL_MS, DEFAULT_AGY_WARM_IDLE_TTL_MS);
+}
+
+export function createAgyWarmSessionManager(
+  opts: AcpWarmSessionManagerOptions = {},
+): AcpWarmSessionManager {
+  return createAcpWarmSessionManager({
+    ...opts,
+    idleTtlMs: opts.idleTtlMs ?? resolveAgyWarmIdleTtlMs(),
+  });
+}
+
+let defaultAgyWarmSession: AcpWarmSessionManager | null = null;
+
+/** 进程级默认热保活管理器（由 `cli.ts` `processWithAntigravity` 复用并在 `shutdown()` 关闭）。 */
+export function getDefaultAgyWarmSession(): AcpWarmSessionManager {
+  if (!defaultAgyWarmSession || defaultAgyWarmSession.isClosed()) {
+    defaultAgyWarmSession = createAgyWarmSessionManager();
+  }
+  return defaultAgyWarmSession;
+}
+
+/** 仅淘汰当前热实例（例如清会话 / 热密钥更新），管理器仍可供后续回合重建。 */
+export async function invalidateAgyWarmSession(reason?: string): Promise<void> {
+  if (!defaultAgyWarmSession) return;
+  await defaultAgyWarmSession.invalidate(reason);
+}
+
+/** 节点退出或计划重启时彻底关闭热保活子进程，零孤儿进程残留。 */
+export async function closeAgyWarmSession(reason?: string): Promise<void> {
+  const mgr = defaultAgyWarmSession;
+  defaultAgyWarmSession = null;
+  if (!mgr) return;
+  await mgr.close(reason);
+}
+
 export type AgyTurnOptions = Omit<GrokAcpTurnOptions, "argv" | "enforceModelReadback"> & {
   /** 测试/多版本并行用；默认 AGY_BIN 或 PATH 里的 agy。 */
   binary?: string;
+  /** #6005 — 置 true 时使用进程级默认热保活管理器（若已显式传 warmSession 则优先用前者）。 */
+  keepAlive?: boolean;
 };
 
 // agy 的 ACP 有一个真实行为（2026-11-22 真机，多个节点复现）：**每一轮回复都会把
@@ -194,13 +243,19 @@ export function forgetAgySession(sessionId: string | undefined): void {
 }
 
 export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<GrokAcpTurnResult> {
+  const warmSession = opts.warmSession ?? (opts.keepAlive ? getDefaultAgyWarmSession() : undefined);
   const result = await runGrokAcpTurn({
     ...opts,
+    warmSession,
     // 报错/日志里的运行时名必须是 antigravity：共用 ACP 客户端但不能共用文案，
     // 否则 agy 节点报错会写 "grok ACP ... ~/.grok/sessions/"（真机踩过）。
     runtimeLabel: opts.runtimeLabel ?? "antigravity",
     binary: opts.binary ?? agyBinary(),
     argv: [...AGY_ACP_ARGV],
+    // agy 走标准 ACP（不发 Grok 专有的 `_x.ai/session/prompt_complete`）；
+    // session/prompt 返回前同一条 stdio 管道上的 session/update 已全部排空，
+    // 默认 drainMs=0，避免每轮白等 15 秒。
+    drainMs: opts.drainMs ?? 0,
     // 2026-11-20：切模型是真的（负责人真机验证），但 agy 不发 model 事件，只能以
     // session/set_model 调用结果为准；不能再用「不读回、按 argv 记」那套。
     trustSetModelResult: true,
@@ -219,6 +274,8 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<GrokAcpTurnRe
   }
   if (replayOnly && result.stopReason !== "cancelled") {
     // 2026-11-23 —— 绝不能把旧回复当本轮结果发出去；判失败，让人重发/换会话。
+    // #6005 —— 同步清理卡在纯回放态的热实例，确保重试/下轮冷启新会话。
+    await warmSession?.invalidate("replay_only");
     opts.onStderr?.(`[antigravity] replay-only turn (${(result.replyText ?? "").length} chars of history, no new content) in session ${String(sessionId).slice(0, 8)}`);
     throw new AgyReplayOnlyError();
   }

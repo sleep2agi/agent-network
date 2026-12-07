@@ -3628,8 +3628,15 @@ const hotSecretsController: HotSecretController | null =
               await terminateOwnedChildProcess(ownedSide.proc);
             }
           }
-          // 3. claude-agent-sdk, grok-acp, antigravity-acp spawn per-turn child processes
-          //    inheriting process.env; claudeSessionId / grokSessionId / agySessionId remain intact.
+          // 3. antigravity-acp keeps a warm ACP child across turns (#6005); invalidate it
+          //    so the next turn spawns fresh with the updated process.env while keeping agySessionId.
+          if (RUNTIME === "antigravity") {
+            await import("./runtime/antigravity-acp/runtime")
+              .then((m) => m.invalidateAgyWarmSession("hot-secret-applied"))
+              .catch(() => undefined);
+          }
+          // 4. claude-agent-sdk, grok-acp spawn per-turn child processes
+          //    inheriting process.env; claudeSessionId / grokSessionId remain intact.
         },
         log,
         warn,
@@ -5739,6 +5746,15 @@ async function processWithCodexAppServer(
   return codexAppServerReplyOrThrow(outcome);
 }
 
+async function closeAntigravityWarmRuntime(reason: string): Promise<void> {
+  if (RUNTIME !== "antigravity") return;
+  await import("./runtime/antigravity-acp/runtime")
+    .then((m) => m.closeAgyWarmSession(reason))
+    .catch((e: any) => {
+      warn(`[antigravity] warm session close failed (${reason}): ${e?.message || e}`);
+    });
+}
+
 /**
  * Antigravity CLI（agy）—— 正常 ACP runtime 的回合执行。
  *
@@ -5780,7 +5796,11 @@ async function processWithAntigravity(
     nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
   });
 
-  const { runAgyAcpTurn } = await import("./runtime/antigravity-acp/runtime");
+  const {
+    runAgyAcpTurn,
+    getDefaultAgyWarmSession,
+    invalidateAgyWarmSession,
+  } = await import("./runtime/antigravity-acp/runtime");
   const runOnce = (sessionId?: string) => runAgyAcpTurn({
     prompt: buildGrokCommhubPrompt(task, from),
     cwd: process.cwd(),
@@ -5791,6 +5811,8 @@ async function processWithAntigravity(
     // `model: MODEL || undefined`，这里补齐同一行。
     model: MODEL || undefined,
     mcpServers,
+    // #6005 — 常驻热保活 `agy acp` 子进程与会话复用，消灭每轮 10–30s 冷启动。
+    warmSession: getDefaultAgyWarmSession(),
     // #agy-timeout —— 原来这里写死 300s（和 grok 一样），但真机上一条 7.5 分钟的
     // 长文任务直接被判 idle 超时。agy 的默认放宽到 15 分钟，同时支持通用开关
     // ACP_IDLE_TIMEOUT_MS / flags.acpIdleTimeoutMs（历史键 GROK_ACP_TIMEOUT_MS /
@@ -5851,6 +5873,7 @@ async function processWithAntigravity(
     if (failedSession) {
       clearAgySession(`turn failed (${String(e?.message || e).slice(0, 80)})`);
     }
+    await invalidateAgyWarmSession("turn failed");
     if (firstSessionId && !suppressActiveTurnRetries) {
       warn(`[antigravity] resumed session failed (${e?.message || e}); retrying once with a fresh session`);
       const result = await runOnce(undefined);
@@ -8880,6 +8903,7 @@ async function processConfigUpdate(): Promise<void> {
       }
       await drainInFlightThink();
       await closeOpencodeRuntime("config restart_only");
+      await closeAntigravityWarmRuntime("config restart_only");
       // 2026-10-31 —— 退出前写**持久标记**：退出码只有 8 bit、语义由接收方解释、且不持久。
       // wrapper 启动时读它，才知道「这次退出是按计划的」。
       writeRestartIntent(NODE_DIR, {
@@ -9105,6 +9129,9 @@ async function processConfigUpdate(): Promise<void> {
         // as model_effective while the new model awaits its next turn.
         agyEffectiveModel = undefined;
         agyModelSource = undefined;
+        void import("./runtime/antigravity-acp/runtime")
+          .then((m) => m.invalidateAgyWarmSession("hot-model-update"))
+          .catch(() => undefined);
       }
       applyDaemonExtraPath(fileConfig.daemonExtraPath);
       currentConfigRevision += 1;
@@ -9129,6 +9156,7 @@ async function processConfigUpdate(): Promise<void> {
     }
     await drainInFlightThink();
     await closeOpencodeRuntime("config restart");
+    await closeAntigravityWarmRuntime("config restart");
     writeRestartIntent(NODE_DIR, {
       reason: "apply_restart",
       at: Date.now(),
@@ -10573,6 +10601,7 @@ const shutdown = async () => {
   await sourceForkWorker?.stop();
   await import('./runtime/daemon-provider-login.js').then(m => m.closeProviderLogins()).catch(() => {});
   await closeOpencodeRuntime("signal shutdown");
+  await closeAntigravityWarmRuntime("signal shutdown");
   await grokCopresenceRuntimeSession?.close().catch((e: any) => {
     warn(`[grok-copresence] close failed: ${e?.message || e}`);
   });
