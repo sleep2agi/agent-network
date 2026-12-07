@@ -152,7 +152,11 @@ export interface GrokAcpTurnOptions {
   shouldSuppressRetry?: () => boolean;
   /** Exact session/prompt request entered the ACP client. */
   onSubmitted?: () => void;
-  /** Exact session/prompt response completed. Session-wide notifications alone are insufficient. */
+  /**
+   * #6007 — Triggered idempotently once the runtime enters active execution for
+   * this prompt (first live non-replay `session/update` thought/tool/message chunk,
+   * with fallback when `session/prompt` completes).
+   */
   onConsumed?: () => void;
   /** Board #656. Non-terminal progress while the same session and model are retried. */
   onCapacityRetry?: (attempt: number) => void | Promise<void>;
@@ -403,6 +407,12 @@ async function runGrokAcpTurnCore(
 
   // 握手期（acceptingPromptUpdates=false）收到的 assistant 文本 = session/load 回放出来的历史。
   let handshakeReplayText = "";
+  let consumedReported = false;
+  const reportConsumedOnce = () => {
+    if (consumedReported) return;
+    consumedReported = true;
+    opts.onConsumed?.();
+  };
   const onNotification = (msg: GrokAcpNotification) => {
     if (!acceptingPromptUpdates) {
       const p: any = (msg as any)?.params;
@@ -415,7 +425,19 @@ async function runGrokAcpTurnCore(
     if (acceptingPromptUpdates && msg?.method === "session/update") {
       const p: any = (msg as any)?.params;
       if (p?._meta?.isReplay !== true && p?.update && typeof p.update === "object") {
-        opts.onLiveUpdate?.(p.update as Record<string, unknown>);
+        const update = p.update as Record<string, unknown>;
+        const kind = update.sessionUpdate;
+        // #6007 — 首条非回放实时执行通知（思考/工具/正文）即证明运行时已进入执行，
+        // 立刻幂等触发 onConsumed，不再等到整轮 promptRequest 结束（可能长达 10+ 分钟）。
+        if (
+          kind === "agent_thought_chunk" ||
+          kind === "tool_call" ||
+          kind === "tool_call_update" ||
+          kind === "agent_message_chunk"
+        ) {
+          reportConsumedOnce();
+        }
+        opts.onLiveUpdate?.(update);
       }
     }
     opts.onEvent?.(msg, state);
@@ -503,7 +525,6 @@ async function runGrokAcpTurnCore(
     // the wait is not an idle timeout. Same session, same prompt, no model change.
     let promptResponse: unknown;
     let capacityRetries = 0;
-    acceptingPromptUpdates = true;
     for (;;) {
       const toolsAtStart = state.toolCalls;
       try {
@@ -512,6 +533,7 @@ async function runGrokAcpTurnCore(
         const activeTurn: ActiveAcpTurn = { client, sessionId, runtime: "acp" };
         setActiveAcpTurn(activeTurn);
         try {
+          acceptingPromptUpdates = true;
           opts.onPhase?.("prompting");
           const promptRequest = client.requestWithIdleTimeout("session/prompt", {
             sessionId,
@@ -522,9 +544,10 @@ async function runGrokAcpTurnCore(
         } finally {
           clearActiveAcpTurn(activeTurn);
         }
-        opts.onConsumed?.();
+        reportConsumedOnce();
         break;
       } catch (error) {
+        acceptingPromptUpdates = false;
         if (opts.shouldSuppressRetry?.()) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const decision = capacityRetryDecision(capacityRetries, message, state.toolCalls > toolsAtStart);

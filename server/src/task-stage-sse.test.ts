@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildTaskStagePayload, pushTaskStageEvent } from "./task-stage-push.js";
+import { buildTaskStagePayload, pushTaskStageEvent, sanitizeTaskStageDetail } from "./task-stage-push.js";
 
 const DIR = mkdtempSync(join(tmpdir(), "anet-task-stage-sse-"));
 if (!process.env.COMMHUB_TEST_PG_URL && !process.env.DATABASE_URL) {
@@ -526,5 +526,295 @@ describe("#5998 task_stage SSE push", () => {
     })).ok).toBe(true);
     expect((await mcpTool(nodeXToken, "mark_tasks_runtime_submitted", { task_ids: [taskId] })).ok).toBe(true);
     expect((await mcpTool(nodeXToken, "mark_tasks_consumed", { task_ids: [taskId] })).ok).toBe(true);
+  });
+
+  test("5. #6007 buildTaskStagePayload optional stage/detail/step_count/stage_updated_at & server-side sanitization", () => {
+    const built = buildTaskStagePayload({
+      networkId: "net_1",
+      taskId: "t_6007",
+      from: "alice",
+      to: "agent-x",
+      status: "running",
+      runtimeSubmittedAt: "2026-12-07 12:00:00",
+      consumedAt: "2026-12-07 12:00:01",
+      stage: "tool",
+      detail: "调用工具: run_command\nBearer secretTok999 ntok_secret123456 https://evil.example/a?t=1 /home/ubuntu/secret.key /srv/app/db.env /mnt/data/cred.json " + "长".repeat(150),
+      stepCount: 4,
+      stageUpdatedAt: "2026-12-07T12:00:05.000Z",
+    });
+    expect(built).toMatchObject({
+      type: "task_stage",
+      task_id: "t_6007",
+      status: "running",
+      stage: "tool",
+      step_count: 4,
+      stage_updated_at: "2026-12-07T12:00:05.000Z",
+    });
+    expect(built!.detail).toBeDefined();
+    expect(built!.detail!).not.toContain("\n");
+    expect(built!.detail!).not.toContain("secretTok999");
+    expect(built!.detail!).not.toContain("ntok_secret123456");
+    expect(built!.detail!).not.toContain("https://evil.example");
+    expect(built!.detail!).not.toContain("/home/ubuntu/secret.key");
+    expect(built!.detail!).not.toContain("/srv/app/db.env");
+    expect(built!.detail!).not.toContain("/mnt/data/cred.json");
+    expect(Array.from(built!.detail!).length).toBeLessThanOrEqual(120);
+    expect(sanitizeTaskStageDetail("   \n\t  ")).toBeUndefined();
+
+    // Invalid stage is ignored without breaking legacy fields
+    const invalidStage = buildTaskStagePayload({
+      taskId: "t_6007_bad",
+      from: "alice",
+      to: "agent-x",
+      status: "running",
+      stage: "evil_stage",
+    });
+    expect(invalidStage?.stage).toBeUndefined();
+  });
+
+  test("6. #6007 reportTaskStageMemory is strictly memory-only (ZERO DB writes, cached lookup after miss)", async () => {
+    const { clearTaskStageMemoryForTest, reportTaskStageMemory } = await import("./task-stage-memory.js");
+    clearTaskStageMemoryForTest();
+    let lookups = 0;
+    const pushed: Record<string, unknown>[] = [];
+    const lookupTask = () => {
+      lookups += 1;
+      return {
+        task_id: "t_mem_1",
+        network_id: "net_mem",
+        from_name: "alice",
+        to_name: "agent-x",
+        to_node_id: "node_mem_x",
+        status: "running",
+        runtime_submitted_at: "2026-12-07 12:00:00",
+        consumed_at: "2026-12-07 12:00:01",
+      };
+    };
+    const resolveCaller = () => ({ ok: true as const, kind: "node" as const, nodeId: "node_mem_x", alias: "agent-x", networkId: "net_mem" });
+    const pushDeps = {
+      pushToSession: (_s: string, ev: Record<string, unknown>) => { pushed.push(ev); },
+      pushToObserver: () => {},
+    };
+
+    let clock = 1_700_000_000_000;
+    for (let i = 1; i <= 10; i++) {
+      clock += 600;
+      const res = reportTaskStageMemory(
+        {
+          tokenId: "tok_mem_x",
+          networkId: "net_mem",
+          nodeToken: true,
+          taskId: "t_mem_1",
+          stage: i % 2 === 0 ? "tool" : "thinking",
+          detail: i % 2 === 0 ? `调用工具: step_${i}` : "正在思考…",
+          stepCount: i,
+        },
+        { now: () => clock, lookupTask, resolveCaller: resolveCaller as any, pushDeps },
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.step_count).toBe(i);
+    }
+    // Only 1 read-only lookup on cache miss; remaining 9 updates hit pure memory
+    expect(lookups).toBe(1);
+    expect(pushed).toHaveLength(10);
+    expect(pushed[9]).toMatchObject({
+      type: "task_stage",
+      task_id: "t_mem_1",
+      stage: "tool",
+      detail: "调用工具: step_10",
+      step_count: 10,
+    });
+
+    // Out-of-order stale step (e.g. delayed step 1 "starting" arriving after step 10 "tool")
+    // must be ignored without overwriting stage/detail or emitting a regressed SSE frame
+    clock += 1_000;
+    const staleRes = reportTaskStageMemory(
+      {
+        tokenId: "tok_mem_x",
+        networkId: "net_mem",
+        nodeToken: true,
+        taskId: "t_mem_1",
+        stage: "starting",
+        detail: "正在启动运行时…",
+        stepCount: 1,
+      },
+      { now: () => clock, lookupTask, resolveCaller: resolveCaller as any, pushDeps },
+    );
+    expect(staleRes.ok).toBe(true);
+    if (staleRes.ok) {
+      expect(staleRes.ignored).toBe(true);
+      expect(staleRes.stage).toBe("tool");
+      expect(staleRes.detail).toBe("调用工具: step_10");
+      expect(staleRes.step_count).toBe(10);
+    }
+    expect(pushed).toHaveLength(10);
+
+    // Rate-limit guard: burst flood beyond token bucket returns 429 without broadcasting
+    clearTaskStageMemoryForTest();
+    let floodClock = 1_700_000_500_000;
+    const floodPushed: Record<string, unknown>[] = [];
+    const floodPushDeps = {
+      pushToSession: (_s: string, ev: Record<string, unknown>) => { floodPushed.push(ev); },
+      pushToObserver: () => {},
+    };
+    const outcomes = [];
+    for (let i = 1; i <= 5; i++) {
+      outcomes.push(reportTaskStageMemory(
+        {
+          tokenId: "tok_mem_x",
+          networkId: "net_mem",
+          nodeToken: true,
+          taskId: "t_mem_1",
+          stage: "tool",
+          detail: `step_${i}`,
+          stepCount: i,
+        },
+        { now: () => floodClock, rateBurst: 3, rateRefillMs: 500, lookupTask, resolveCaller: resolveCaller as any, pushDeps: floodPushDeps },
+      ));
+    }
+    expect(outcomes.slice(0, 3).every((r) => r.ok)).toBe(true);
+    expect(outcomes[3]).toMatchObject({ ok: false, httpStatus: 429, error: "rate_limited" });
+    expect(outcomes[4]).toMatchObject({ ok: false, httpStatus: 429, error: "rate_limited" });
+    expect(floodPushed).toHaveLength(3);
+
+    // Refill after 500ms allows the next step through
+    floodClock += 500;
+    const recovered = reportTaskStageMemory(
+      {
+        tokenId: "tok_mem_x",
+        networkId: "net_mem",
+        nodeToken: true,
+        taskId: "t_mem_1",
+        stage: "responding",
+        detail: "正在生成回复…",
+        stepCount: 4,
+      },
+      { now: () => floodClock, rateBurst: 3, rateRefillMs: 500, lookupTask, resolveCaller: resolveCaller as any, pushDeps: floodPushDeps },
+    );
+    expect(recovered.ok).toBe(true);
+    expect(floodPushed).toHaveLength(4);
+  });
+
+  test("7. #6007 POST /api/tasks/:id/stage broadcasts SSE with zero DB writes, strict auth/ACL & terminal rejection", async () => {
+    const { db } = await import("./db.js");
+    const senderSub = await openSse(`/events/${encodeURIComponent(ownerAUsername)}?network_id=${netA}`, ownerAToken);
+    const adminObs = await openSse(`/events/network/${netA}`, adminAToken);
+    const grantedObs = await openSse(`/events/network/${netA}`, restrictedGrantedToken);
+    const noneObs = await openSse(`/events/network/${netA}`, restrictedNoneToken);
+    const foreignObs = await openSse(`/events/network/${netB}`, ownerBToken);
+
+    try {
+      const dispatch = await api(ownerAToken, "POST", "/api/task", {
+        alias: nodeXAlias,
+        task: `REMOTE-STAGE-PROMPT-${Date.now()}`,
+        network_id: netA,
+      });
+      expect([200, 202]).toContain(dispatch.status);
+      const taskId = dispatch.body.task_id as string;
+
+      expect((await mcpTool(nodeXToken, "ack_inbox", { alias: nodeXAlias, message_id: taskId })).ok).toBe(true);
+      expect((await mcpTool(nodeXToken, "report_status", {
+        resume_id: `r_${nodeXId}`, alias: nodeXAlias, node_id: nodeXId, status: "working", task: "working",
+      })).ok).toBe(true);
+      expect((await mcpTool(nodeXToken, "mark_tasks_consumed", { task_ids: [taskId] })).ok).toBe(true);
+      await senderSub.waitFor((e) => e.type === "task_stage" && e.task_id === taskId && typeof e.consumed_at === "string");
+
+      // Auth / validation negative controls
+      expect((await api(ownerAToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, { stage: "thinking" })).status).toBe(403);
+      expect((await api(nodeZToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, { stage: "thinking" })).status).toBe(403);
+      expect((await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, { stage: "not_a_stage" })).status).toBe(400);
+      expect((await api(nodeXToken, "POST", `/api/tasks/%ZZ/stage`, { stage: "thinking" })).status).toBe(400);
+      // Oversized payload (> 4096 bytes) rejected with 413
+      const oversized = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+        stage: "thinking",
+        detail: "x".repeat(5_000),
+      });
+      expect(oversized.status).toBe(413);
+      expect(oversized.body.error).toBe("payload_too_large");
+
+      // Spy on db.run to PROVE zero SQLite/PG writes during 5 stage updates
+      const origRun = db.run.bind(db) as (...args: any[]) => any;
+      let dbWriteCalls = 0;
+      (db as any).run = (...args: any[]) => {
+        dbWriteCalls += 1;
+        return origRun(...args);
+      };
+      try {
+        const steps: Array<{ stage: string; detail: string }> = [
+          { stage: "thinking", detail: "正在思考…" },
+          { stage: "tool", detail: "调用工具: run_command Bearer secretABC123 /home/ubuntu/x.txt" },
+          { stage: "tool", detail: "工具完成: run_command" },
+          { stage: "responding", detail: "正在生成回复…" },
+        ];
+        for (let i = 0; i < steps.length; i++) {
+          const r = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+            stage: steps[i]!.stage,
+            detail: steps[i]!.detail,
+            step_count: i + 1,
+          });
+          expect(r.status).toBe(200);
+          expect(r.body.ok).toBe(true);
+          expect(r.body.step_count).toBe(i + 1);
+        }
+        // Out-of-order delayed step_count=1 arriving after step_count=4 must be ignored with 0 DB writes
+        const delayed = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+          stage: "starting",
+          detail: "正在启动运行时…",
+          step_count: 1,
+        });
+        expect(delayed.status).toBe(200);
+        expect(delayed.body.ok).toBe(true);
+        expect(delayed.body.ignored).toBe(true);
+        expect(delayed.body.stage).toBe("responding");
+        expect(delayed.body.step_count).toBe(4);
+        expect(dbWriteCalls).toBe(0);
+      } finally {
+        (db as any).run = origRun;
+      }
+
+      // Sender, admin observer, and granted restricted member all receive extended SSE frames
+      const toolEv = await senderSub.waitFor(
+        (e) => e.type === "task_stage" && e.task_id === taskId && e.stage === "tool" && e.step_count === 2,
+      );
+      expect(toolEv.detail).toContain("调用工具: run_command");
+      expect(toolEv.detail).not.toContain("secretABC123");
+      expect(toolEv.detail).not.toContain("/home/ubuntu/x.txt");
+      expect(typeof toolEv.stage_updated_at).toBe("string");
+      expect(typeof toolEv.consumed_at).toBe("string");
+
+      const respEv = await adminObs.waitFor(
+        (e) => e.type === "task_stage" && e.task_id === taskId && e.stage === "responding" && e.step_count === 4,
+      );
+      expect(respEv.detail).toBe("正在生成回复…");
+      await grantedObs.waitFor(
+        (e) => e.type === "task_stage" && e.task_id === taskId && e.stage === "responding" && e.step_count === 4,
+      );
+
+      await new Promise((r) => setTimeout(r, 80));
+      // Delayed step_count=1 ("starting") must NEVER have been broadcast over SSE
+      expect(senderSub.events.some((e) => e.type === "task_stage" && e.task_id === taskId && e.stage === "starting")).toBe(false);
+      // Unauthorised and cross-network streams never receive stage events
+      expect(noneObs.events.some((e) => e.task_id === taskId)).toBe(false);
+      expect(foreignObs.events.some((e) => e.task_id === taskId)).toBe(false);
+
+      // After send_reply completes the task, cache is evicted and further stage updates return 409
+      const replyRes = await mcpTool(nodeXToken, "send_reply", {
+        in_reply_to: taskId,
+        text: "all done",
+      });
+      expect(replyRes.ok).toBe(true);
+      const afterDone = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+        stage: "responding",
+        detail: "late",
+      });
+      expect(afterDone.status).toBe(409);
+      expect(afterDone.body.error).toBe("task_stage_terminal");
+    } finally {
+      senderSub.close();
+      adminObs.close();
+      grantedObs.close();
+      noneObs.close();
+      foreignObs.close();
+    }
   });
 });

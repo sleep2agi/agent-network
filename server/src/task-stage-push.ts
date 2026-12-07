@@ -11,6 +11,50 @@
 
 import { pushEvent, pushNetworkObserverEvent } from "./push.js";
 
+export type TaskStagePhase = "starting" | "thinking" | "tool" | "responding";
+
+export const VALID_TASK_STAGE_PHASES: ReadonlySet<TaskStagePhase> = new Set([
+  "starting",
+  "thinking",
+  "tool",
+  "responding",
+]);
+
+export const TASK_STAGE_DETAIL_MAX_CHARS = 120;
+
+export function isValidTaskStagePhase(value: unknown): value is TaskStagePhase {
+  return typeof value === "string" && VALID_TASK_STAGE_PHASES.has(value as TaskStagePhase);
+}
+
+/**
+ * Defense-in-depth server-side sanitization for remote progress summaries (#6007):
+ * - Single-line plain text (strips newlines / control characters).
+ * - Redacts tokens, credentials, URLs, and local absolute filesystem paths.
+ * - Clamps to <= 120 Unicode characters (never splits surrogate pairs).
+ */
+export function sanitizeTaskStageDetail(
+  raw: unknown,
+  maxChars = TASK_STAGE_DETAIL_MAX_CHARS,
+): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const collapsed = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\u0000-\u001F\u007F]/g, "")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+    .replace(/\b(?:ntok|utok|ghp|gho|ghu|ghs|github_pat|xai|sk)[_-][A-Za-z0-9_-]{6,}\b/gi, "[REDACTED]")
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]")
+    .replace(/\b(token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, "[REDACTED_URL]")
+    .replace(/(?:[A-Za-z]:\\|\/(?:home|Users|root|srv|mnt|media|run|Volumes|private|var|tmp|etc|opt)\/)[^\s"'<>:,)]+/g, "[REDACTED_PATH]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!collapsed) return undefined;
+  const chars = Array.from(collapsed);
+  if (chars.length <= maxChars) return collapsed;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
+}
+
 export interface TaskStageInput {
   networkId?: string | null;
   taskId: string;
@@ -19,6 +63,14 @@ export interface TaskStageInput {
   status: string;
   runtimeSubmittedAt?: string | null;
   consumedAt?: string | null;
+  /** #6007 — Optional ephemeral remote progress stage (memory-only, never persisted to DB). */
+  stage?: TaskStagePhase | string | null;
+  /** #6007 — Optional sanitized single-line summary (<=120 chars). */
+  detail?: string | null;
+  /** #6007 — Optional monotonic step counter for this turn. */
+  stepCount?: number | null;
+  /** #6007 — Optional ISO 8601 UTC timestamp for this stage update. */
+  stageUpdatedAt?: string | null;
 }
 
 export interface TaskStagePayload {
@@ -29,11 +81,24 @@ export interface TaskStagePayload {
   status: string;
   runtime_submitted_at: string | null;
   consumed_at: string | null;
+  stage?: TaskStagePhase;
+  detail?: string;
+  step_count?: number;
+  stage_updated_at?: string;
 }
 
 export interface TaskStagePushDeps {
   pushToSession?: (sessionName: string, event: Record<string, unknown>, networkId?: string | null) => void;
   pushToObserver?: (networkId: string | null | undefined, event: Record<string, unknown>) => void;
+}
+
+type TaskStageSyncListener = (input: TaskStageInput, payload: TaskStagePayload) => void;
+const syncListeners = new Set<TaskStageSyncListener>();
+
+/** Internal hook so in-memory ephemeral stage cache stays aligned with DB-backed stage pushes. */
+export function onTaskStagePushed(listener: TaskStageSyncListener): () => void {
+  syncListeners.add(listener);
+  return () => { syncListeners.delete(listener); };
 }
 
 /** Build a strictly whitelisted metadata-only `task_stage` SSE payload. */
@@ -43,7 +108,8 @@ export function buildTaskStagePayload(input: TaskStageInput): TaskStagePayload |
   const to = typeof input.to === "string" ? input.to.trim() : "";
   const status = typeof input.status === "string" ? input.status.trim() : "";
   if (!taskId || !to || !status) return null;
-  return {
+
+  const payload: TaskStagePayload = {
     type: "task_stage",
     task_id: taskId,
     from,
@@ -52,10 +118,33 @@ export function buildTaskStagePayload(input: TaskStageInput): TaskStagePayload |
     runtime_submitted_at: typeof input.runtimeSubmittedAt === "string" && input.runtimeSubmittedAt ? input.runtimeSubmittedAt : null,
     consumed_at: typeof input.consumedAt === "string" && input.consumedAt ? input.consumedAt : null,
   };
+
+  if (isValidTaskStagePhase(input.stage)) {
+    payload.stage = input.stage;
+  }
+  const detail = sanitizeTaskStageDetail(input.detail);
+  if (detail) {
+    payload.detail = detail;
+  }
+  if (
+    typeof input.stepCount === "number" &&
+    Number.isInteger(input.stepCount) &&
+    input.stepCount >= 0 &&
+    input.stepCount <= 1_000_000
+  ) {
+    payload.step_count = input.stepCount;
+  }
+  if (typeof input.stageUpdatedAt === "string") {
+    const ts = input.stageUpdatedAt.trim();
+    if (ts.length > 0 && ts.length <= 64) {
+      payload.stage_updated_at = ts;
+    }
+  }
+  return payload;
 }
 
 /**
- * Push a metadata-only `task_stage` event after DB commit.
+ * Push a metadata-only `task_stage` event after DB commit (or in-memory progress update).
  * Swallows all sink errors so SSE issues never impact task state transitions.
  */
 export function pushTaskStageEvent(
@@ -64,6 +153,9 @@ export function pushTaskStageEvent(
 ): boolean {
   const payload = buildTaskStagePayload(input);
   if (!payload) return false;
+  for (const listener of syncListeners) {
+    try { listener(input, payload); } catch {}
+  }
   const pushToSession = deps.pushToSession ?? pushEvent;
   const pushToObserver = deps.pushToObserver ?? pushNetworkObserverEvent;
   const frame = payload as unknown as Record<string, unknown>;

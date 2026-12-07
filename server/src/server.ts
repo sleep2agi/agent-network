@@ -124,6 +124,7 @@ import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js"
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
+import { evictTaskStageMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { assertScheduledTaskBackendSupported, handleScheduledTaskRequest, startScheduledTaskScheduler } from "./scheduled-tasks.js";
 import { startDueReminderTimer } from "./requirement-due-reminders.js";
 import { clearNodeFromRequirements, conditionalJson, handleRequirementsRequest } from "./requirements.js";
@@ -2270,6 +2271,7 @@ export function patrolExpiredTasks(): void {
     if (expired.length > 0) {
       console.log(`[patrol] expired ${expired.length} stale task(s)`);
       for (const task of expired) {
+        evictTaskStageMemory(task.network_id, task.task_id);
         logTaskEvent(task.task_id, null, "expired", "patrol");
         // #3271 —— 只数「**从未取走**」那一批（consumed_at 为空）。
         // 取走过但没回报完成的（consumed_at < expires_at）不是「没人取」，把它们算进来，
@@ -2289,7 +2291,10 @@ export function patrolExpiredTasks(): void {
     const offlineDropped = expireDeliveredToOfflineTargets();
     if (offlineDropped.length > 0) {
       console.log(`[patrol] expired ${offlineDropped.length} task(s) queued to an offline target (#2668)`);
-      for (const task of offlineDropped) logTaskEvent(task.task_id, "delivered", "expired", "patrol");
+      for (const task of offlineDropped) {
+        evictTaskStageMemory(task.network_id, task.task_id);
+        logTaskEvent(task.task_id, "delivered", "expired", "patrol");
+      }
       const notices = notifyExpiredTasks(offlineDropped as any);
       if (notices.length > 0) console.log(`[patrol] sent ${notices.length} offline-expiry notice(s)`);
     }
@@ -2301,6 +2306,7 @@ export function patrolExpiredTasks(): void {
   // (task-stale-open.ts). Its own try: a failure here must not hide the TTL phase.
   try {
     const stale = expireStaleOpenTasks();
+    for (const task of stale) evictTaskStageMemory(task.network_id, task.task_id);
     if (stale.length > 0) console.log(`[patrol] closed ${stale.length} stale acked/running task(s) (#519)`);
   } catch (e: any) {
     console.error(`[patrol] stale-open phase failed: ${e?.message || e}`);
@@ -4341,6 +4347,76 @@ return Bun.serve({
       // ⇒ 探针还必须显式断言 200 而非 304（见 health-redaction 的对应用例）。
       healthRes.headers.set("Cache-Control", "no-store");
       return withCors(req, healthRes);
+    }
+
+    // ── REST: ephemeral remote task progress stage push (#6007, memory-only, ZERO DB writes) ──
+    // Handled before generic requireAuth/resolveRequestAuth so high-frequency progress updates
+    // never execute `UPDATE api_tokens SET last_used_at` on SQLite/PG.
+    const taskStageMatch = url.pathname.match(/^\/api\/tasks?\/([^/]+)\/stage$/);
+    if (taskStageMatch && req.method === "POST") {
+      const rawStageToken = requestToken(req, { allowQueryToken: false });
+      if (!rawStageToken) {
+        return withCors(req, Response.json({ ok: false, error: "auth_required" }, { status: 401 }));
+      }
+      const stageAuth = resolveToken(rawStageToken, { touchLastUsed: false });
+      if (!stageAuth) {
+        const rej = tokenRejection(rawStageToken);
+        return withCors(req, Response.json(
+          rej ? { ok: false, error: rej.reason, hint: rej.hint } : { ok: false, error: "auth_required" },
+          { status: 401 },
+        ));
+      }
+      if (!stageAuth.networkId || !stageAuth.tokenId) {
+        return withCors(req, Response.json({ ok: false, error: "node_token_required" }, { status: 403 }));
+      }
+      const TASK_STAGE_MAX_BODY_BYTES = 4_096;
+      const contentLenHeader = Number(req.headers.get("content-length") ?? "");
+      if (Number.isFinite(contentLenHeader) && contentLenHeader > TASK_STAGE_MAX_BODY_BYTES) {
+        return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        const rawBody = await req.text();
+        if (Buffer.byteLength(rawBody, "utf8") > TASK_STAGE_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+        }
+        const parsed = JSON.parse(rawBody);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+      }
+      let taskId = "";
+      try {
+        taskId = decodeURIComponent(taskStageMatch[1] ?? "");
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      const outcome = reportTaskStageMemory({
+        tokenId: stageAuth.tokenId,
+        networkId: stageAuth.networkId,
+        nodeToken: Boolean(stageAuth.networkId),
+        taskId,
+        stage: body.stage,
+        detail: body.detail,
+        stepCount: body.step_count,
+      });
+      if (!outcome.ok) {
+        return withCors(req, Response.json(
+          { ok: false, error: outcome.error, ...(outcome.task_id ? { task_id: outcome.task_id } : {}) },
+          { status: outcome.httpStatus },
+        ));
+      }
+      return withCors(req, Response.json({
+        ok: true,
+        ...(outcome.ignored ? { ignored: true } : {}),
+        task_id: outcome.task_id,
+        stage: outcome.stage,
+        ...(outcome.detail ? { detail: outcome.detail } : {}),
+        step_count: outcome.step_count,
+        stage_updated_at: outcome.stage_updated_at,
+      }));
     }
 
     // ── All REST /api endpoints require auth (if token configured) ──
@@ -9475,6 +9551,7 @@ return Bun.serve({
           { status: outcome.httpStatus },
         ));
       }
+      evictTaskStageMemory(taskNetId, taskId);
       return withCors(req, Response.json(outcome));
     }
 
