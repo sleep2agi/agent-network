@@ -124,6 +124,7 @@ import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js"
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
+import { evictTaskStageMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { assertScheduledTaskBackendSupported, handleScheduledTaskRequest, startScheduledTaskScheduler } from "./scheduled-tasks.js";
 import { startDueReminderTimer } from "./requirement-due-reminders.js";
 import { clearNodeFromRequirements, conditionalJson, handleRequirementsRequest } from "./requirements.js";
@@ -4341,6 +4342,66 @@ return Bun.serve({
       // ⇒ 探针还必须显式断言 200 而非 304（见 health-redaction 的对应用例）。
       healthRes.headers.set("Cache-Control", "no-store");
       return withCors(req, healthRes);
+    }
+
+    // ── REST: ephemeral remote task progress stage push (#6007, memory-only, ZERO DB writes) ──
+    // Handled before generic requireAuth/resolveRequestAuth so high-frequency progress updates
+    // never execute `UPDATE api_tokens SET last_used_at` on SQLite/PG.
+    const taskStageMatch = url.pathname.match(/^\/api\/tasks?\/([^/]+)\/stage$/);
+    if (taskStageMatch && req.method === "POST") {
+      const rawStageToken = requestToken(req, { allowQueryToken: false });
+      if (!rawStageToken) {
+        return withCors(req, Response.json({ ok: false, error: "auth_required" }, { status: 401 }));
+      }
+      const stageAuth = resolveToken(rawStageToken, { touchLastUsed: false });
+      if (!stageAuth) {
+        const rej = tokenRejection(rawStageToken);
+        return withCors(req, Response.json(
+          rej ? { ok: false, error: rej.reason, hint: rej.hint } : { ok: false, error: "auth_required" },
+          { status: 401 },
+        ));
+      }
+      if (!stageAuth.networkId || !stageAuth.tokenId) {
+        return withCors(req, Response.json({ ok: false, error: "node_token_required" }, { status: 403 }));
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        const parsed = await req.json();
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+      }
+      let taskId = "";
+      try {
+        taskId = decodeURIComponent(taskStageMatch[1] ?? "");
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      const outcome = reportTaskStageMemory({
+        tokenId: stageAuth.tokenId,
+        networkId: stageAuth.networkId,
+        nodeToken: Boolean(stageAuth.networkId),
+        taskId,
+        stage: body.stage,
+        detail: body.detail,
+        stepCount: body.step_count,
+      });
+      if (!outcome.ok) {
+        return withCors(req, Response.json(
+          { ok: false, error: outcome.error, ...(outcome.task_id ? { task_id: outcome.task_id } : {}) },
+          { status: outcome.httpStatus },
+        ));
+      }
+      return withCors(req, Response.json({
+        ok: true,
+        task_id: outcome.task_id,
+        stage: outcome.stage,
+        ...(outcome.detail ? { detail: outcome.detail } : {}),
+        step_count: outcome.step_count,
+        stage_updated_at: outcome.stage_updated_at,
+      }));
     }
 
     // ── All REST /api endpoints require auth (if token configured) ──
@@ -9475,6 +9536,7 @@ return Bun.serve({
           { status: outcome.httpStatus },
         ));
       }
+      evictTaskStageMemory(taskNetId, taskId);
       return withCors(req, Response.json(outcome));
     }
 

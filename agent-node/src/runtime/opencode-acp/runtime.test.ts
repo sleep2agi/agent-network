@@ -479,6 +479,70 @@ process.stdin.on("data", (chunk) => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("#6007 triggers onConsumed idempotently on first live session/update before prompt finishes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-early-consumed-"));
+    const launchBase = makeLaunchBase("early-consumed");
+    const workDir = join(root, "node");
+    const binary = makeStubBinary(launchBase, `
+      let buf = "";
+      process.stdin.on("data", (chunk) => {
+        buf += chunk;
+        while (buf.includes("\\n")) {
+          const idx = buf.indexOf("\\n");
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const req = JSON.parse(line);
+          if (req.method === "initialize") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} }) + "\\n");
+          } else if (req.method === "session/new") {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { sessionId: "ses_early" } }) + "\\n");
+          } else if (req.method === "session/prompt") {
+            setTimeout(() => {
+              process.stdout.write(JSON.stringify({
+                jsonrpc: "2.0", method: "session/update",
+                params: { sessionId: "ses_early", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } } },
+              }) + "\\n");
+            }, 10);
+            setTimeout(() => {
+              process.stdout.write(JSON.stringify({
+                jsonrpc: "2.0", method: "session/update",
+                params: { sessionId: "ses_early", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
+              }) + "\\n");
+              process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } }) + "\\n");
+            }, 100);
+          }
+        }
+      });
+    `);
+    let session: Awaited<ReturnType<typeof openOpencodeRuntime>> | null = null;
+    const evidence: string[] = [];
+    let finished = false;
+    let consumedEarly = false;
+    try {
+      mkdirSync(workDir, { mode: 0o700 });
+      session = await openOpencodeRuntime({ cwd: root, workDir, binary, launchBase });
+      const res = await opencodeThink(session, {
+        prompt: "early consume",
+        cwd: root,
+        workDir,
+        onSubmitted: () => evidence.push("submitted"),
+        onConsumed: () => {
+          evidence.push("consumed");
+          consumedEarly = !finished;
+        },
+      });
+      finished = true;
+      expect(res.replyText).toBe("ok");
+      expect(consumedEarly).toBe(true);
+      expect(evidence).toEqual(["submitted", "consumed"]);
+    } finally {
+      if (session?.client.isRunning) await session.client.stop("SIGKILL");
+      rmSync(launchBase, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("openOpencodeRuntime — opening lifecycle", () => {

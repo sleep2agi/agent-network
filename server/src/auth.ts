@@ -423,13 +423,13 @@ export function tokenRejection(token: string | null | undefined): { reason: Toke
     : { reason: r.rejected, hint: "this token's owner only has access to granted Agents in this network, and network tokens need full Agent access; ask a network admin to set the owner's Agent access to all" };
 }
 
-export function resolveToken(token: string): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null; isNodeChild?: boolean } | null {
+export function resolveToken(token: string, opts?: { touchLastUsed?: boolean }): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null; isNodeChild?: boolean } | null {
   const found = lookupToken(token);
   if (!found?.row) return null;
   const row = found.row;
 
-  // Update last_used(节流:见 LAST_USED_WRITE_INTERVAL_SECONDS)
-  db.run(
+  // Update last_used(节流:见 LAST_USED_WRITE_INTERVAL_SECONDS); #6007 memory-only stage push skips DB write.
+  if (opts?.touchLastUsed !== false) db.run(
     "UPDATE api_tokens SET last_used_at = datetime('now') WHERE token_id = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', ?2))",
     [row.token_id, `-${LAST_USED_WRITE_INTERVAL_SECONDS} seconds`]
   );

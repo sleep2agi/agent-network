@@ -1,3 +1,5 @@
+import type { RemoteTaskStageUpdate } from "./task-remote-stage";
+
 export type TaskRuntimeEvidenceLevel = "submitted" | "consumed";
 
 export interface TaskRuntimeContext {
@@ -21,6 +23,8 @@ export interface TaskRuntimeEvidenceReporterOptions {
   ) => Promise<unknown>;
   debug?: (message: string) => void;
   reportActivity?: (taskId: string, context: TaskRuntimeContext) => Promise<unknown>;
+  reportStage?: (update: RemoteTaskStageUpdate) => void;
+  disposeStage?: () => void;
   now?: () => number;
 }
 
@@ -31,6 +35,10 @@ export interface TaskRuntimeEvidenceReporter {
   consumed(context?: TaskRuntimeContext): void;
   /** Genuine activity for the already-consumed original turn, bounded to one report per 30 seconds. */
   activity(context: TaskRuntimeContext & { taskId: string }): void;
+  /** #6007 — Ephemeral throttled remote progress stage push (memory-only on Hub). */
+  reportStage?(update: RemoteTaskStageUpdate): void;
+  /** #6007 — Cancel any pending throttled stage timer when the turn finishes. */
+  dispose?(): void;
 }
 
 export function logicalTaskIdFromInbox(message: {
@@ -102,5 +110,7 @@ export function createTaskRuntimeEvidenceReporter(
         .catch(() => opts.debug?.(`[runtime-evidence] activity report failed task=${opts.taskId!.slice(0, 8)}`))
         .finally(() => { activityInFlight = false; });
     },
+    ...(opts.reportStage ? { reportStage: opts.reportStage } : {}),
+    ...(opts.disposeStage ? { dispose: opts.disposeStage } : {}),
   };
 }

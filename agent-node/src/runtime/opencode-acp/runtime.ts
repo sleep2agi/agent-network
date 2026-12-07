@@ -88,8 +88,14 @@ export interface OpencodeThinkOptions {
   warn?: (msg: string) => void;
   /** Exact session/prompt request was accepted by the runtime client. */
   onSubmitted?: () => void;
-  /** Exact session/prompt response completed; session notifications alone are insufficient. */
+  /**
+   * #6007 — Triggered idempotently once the runtime enters active execution for
+   * this prompt (first live non-replay `session/update` chunk, with fallback when
+   * `session/prompt` completes).
+   */
   onConsumed?: () => void;
+  /** #6007 — Live non-replay `session/update` object emitted during `session/prompt`. */
+  onLiveUpdate?: (update: Record<string, unknown>) => void;
   /** #383 rescue toggle. Falls through to the process env if unset. */
   disableThinkingOnlyRescue?: boolean;
   /** Board #656. Non-terminal progress. Same session and prompt are retried. */
@@ -380,8 +386,37 @@ export async function opencodeThink(
     });
   };
 
+  let promptInFlight = false;
+  let consumedReported = false;
+  const reportConsumedOnce = () => {
+    if (consumedReported) return;
+    consumedReported = true;
+    opts.onConsumed?.();
+  };
+
   const onNotification = (n: JsonRpcNotification) => {
     reduceOpencodeAcpNotification(state, n);
+    if (promptInFlight && n.method === "session/update") {
+      const p = n.params as Record<string, unknown> | undefined;
+      const meta = p?._meta as Record<string, unknown> | undefined;
+      const update = p?.update as Record<string, unknown> | undefined;
+      const kind = update?.sessionUpdate;
+      if (
+        meta?.isReplay !== true &&
+        update &&
+        typeof update === "object"
+      ) {
+        if (
+          kind === "agent_thought_chunk" ||
+          kind === "tool_call" ||
+          kind === "tool_call_update" ||
+          kind === "agent_message_chunk"
+        ) {
+          reportConsumedOnce();
+        }
+        opts.onLiveUpdate?.(update);
+      }
+    }
   };
   runtime.client.on("notification", onNotification);
 
@@ -394,15 +429,18 @@ export async function opencodeThink(
     for (;;) {
       const toolsAtStart = state.toolCalls;
       try {
+        promptInFlight = true;
         const request = runtime.client.requestWithIdleTimeout("session/prompt", {
           sessionId: runtime.sessionId,
           prompt: [{ type: "text", text: opts.prompt }],
         }, idleTimeoutMs);
         opts.onSubmitted?.();
         response = await request;
-        opts.onConsumed?.();
+        promptInFlight = false;
+        reportConsumedOnce();
         break;
       } catch (error: any) {
+        promptInFlight = false;
         const decision = capacityRetryDecision(
           capacityRetries,
           String(error?.message ?? error),

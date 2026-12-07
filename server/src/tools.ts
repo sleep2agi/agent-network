@@ -138,6 +138,7 @@ import { noteTerminalResultRead, purgeLogsResultNow, sweepNodeRequestContent } f
 import { expireRulesFileRequest } from "./rules-file-timeout.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { pushTaskStageEvent, type TaskStageInput } from "./task-stage-push.js";
+import { evictTaskStageMemory } from "./task-stage-memory.js";
 import { pollPacer } from "./poll-pacing.js";
 import { neverConsumedExpiryCounters, neverConsumeGate, persistentNeverConsumedExpiries } from "./expiry-counters.js";
 import { auditDepartment, createDepartment, deleteDepartment, listDepartments, setAgentDepartment, updateDepartment } from "./departments.js";
@@ -3187,6 +3188,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         }
         return { ok: true as const, replyLogged: false };
       });
+      if (replyOutcome.ok && replyOutcome.replyLogged && in_reply_to) {
+        evictTaskStageMemory(effectiveNetId, in_reply_to);
+      }
 
       if (!replyOutcome.ok) {
         const taskStatus = "taskStatus" in replyOutcome ? replyOutcome.taskStatus : undefined;
@@ -3754,7 +3758,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         }
         return updated;
       });
-      if (result.changes > 0) logTaskEvent(task_id, null, "cancelled", from_session, reason || undefined);
+      if (result.changes > 0) {
+        evictTaskStageMemory(effectiveNetId, task_id);
+        logTaskEvent(task_id, null, "cancelled", from_session, reason || undefined);
+      }
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ ok: result.changes > 0, task_id, cancelled: result.changes > 0 }) }],
       };

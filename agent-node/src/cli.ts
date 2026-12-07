@@ -150,6 +150,14 @@ import {
   logicalTaskIdFromInbox,
   type TaskRuntimeEvidenceReporter,
 } from "./task-runtime-evidence";
+import {
+  createTaskRemoteStageReporter,
+  postTaskStageToHub,
+  summarizeAcpUpdateForRemoteStage,
+  summarizeClaudeMessageForRemoteStage,
+  summarizeCodexEventForRemoteStage,
+  summarizePhaseForRemoteStage,
+} from "./task-remote-stage";
 import type { AgentGoal } from "./goals/types";
 import { extractExplicitDelegation } from "./explicit-delegation";
 import { maskedEnv } from "./secret-mask";
@@ -1900,6 +1908,8 @@ const userClaudeAbort = Object.assign(new Error("Claude turn was interrupted"), 
 let suppressActiveTurnRetries = false;
 // Only actual runtime executions enter this set, not tasks waiting on thinkQueue.
 const activeStopTurns = new Set<UserStoppedTurn>();
+// #6007 — 老版本 Hub 返回 404/405/501 时静默降级，避免后续回合重复请求或刷报错。
+let hubRemoteStageUnsupported = false;
 
 const agyCatalogCache = RUNTIME === "antigravity"
   ? (() => {
@@ -4311,6 +4321,10 @@ async function processWithClaude(
             if (typeof emitClaudeMessageToBus === "function" && typeof localStreamBus !== "undefined") {
               emitClaudeMessageToBus(localStreamBus, m);
             }
+            if (typeof summarizeClaudeMessageForRemoteStage === "function" && evidence?.reportStage) {
+              const stageUpdate = summarizeClaudeMessageForRemoteStage(m);
+              if (stageUpdate) evidence.reportStage(stageUpdate);
+            }
             if (m.type === "stream_event" && m.event?.type === "content_block_delta"
                 && m.event.delta?.type === "text_delta" && typeof m.event.delta.text === "string") {
               stoppedPartial += m.event.delta.text;
@@ -4846,6 +4860,10 @@ async function processWithCodex(
         for await (const ev of events) {
           evidence?.consumed();
           emitCodexEventToBus(localStreamBus, ev);
+          if (evidence?.reportStage) {
+            const stageUpdate = summarizeCodexEventForRemoteStage(ev);
+            if (stageUpdate) evidence.reportStage(stageUpdate);
+          }
           evSeen++;
           lastEvAt = Date.now();
           if (ev.type === "item.started") {
@@ -5340,6 +5358,11 @@ async function processWithOpencode(
     warn,
     onSubmitted: evidence?.submitted,
     onConsumed: evidence?.consumed,
+    onLiveUpdate: (update) => {
+      emitAcpUpdateToBus(localStreamBus, update);
+      const stageUpdate = summarizeAcpUpdateForRemoteStage(update);
+      if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+    },
     onCapacityRetry: reportCapacityRetry,
   }).catch((error: unknown) => { throw withOpenCodeFreeTierHint(error); });
 
@@ -5806,8 +5829,16 @@ async function processWithAntigravity(
     // 每轮任务都是全新 session/new，agy 节点没有跨任务记忆，和 claude(claudeSessionId) /
     // grok ACP 模式(grokSessionId)不一致。续会话、写回同一份 config.json，和那两个一样的机制。
     onSession: (newSessionId: string) => { agySessionId = newSessionId; writebackSession(newSessionId); },
-    onPhase: (phase) => localStreamBus.emitPhase(phase),
-    onLiveUpdate: (update) => emitAcpUpdateToBus(localStreamBus, update),
+    onPhase: (phase) => {
+      localStreamBus.emitPhase(phase);
+      const stageUpdate = summarizePhaseForRemoteStage(phase);
+      if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+    },
+    onLiveUpdate: (update) => {
+      emitAcpUpdateToBus(localStreamBus, update);
+      const stageUpdate = summarizeAcpUpdateForRemoteStage(update);
+      if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+    },
     shouldSuppressRetry: () => suppressActiveTurnRetries,
     onSubmitted: evidence?.submitted,
     onConsumed: evidence?.consumed,
@@ -6070,8 +6101,16 @@ async function processWithGrok(
         defaultMs: 15000,
       }).valueMs,
       onSession: (newSessionId) => writebackGrokSession(newSessionId),
-      onPhase: (phase) => localStreamBus.emitPhase(phase),
-      onLiveUpdate: (update) => emitAcpUpdateToBus(localStreamBus, update),
+      onPhase: (phase) => {
+        localStreamBus.emitPhase(phase);
+        const stageUpdate = summarizePhaseForRemoteStage(phase);
+        if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+      },
+      onLiveUpdate: (update) => {
+        emitAcpUpdateToBus(localStreamBus, update);
+        const stageUpdate = summarizeAcpUpdateForRemoteStage(update);
+        if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+      },
       shouldSuppressRetry: () => suppressActiveTurnRetries,
       nodeDir: nodeSecretsDir || NODE_DIR || undefined,
       managedChildEnv: ownedManagedChildEnv(),
@@ -7375,9 +7414,23 @@ async function processTask(
   let grokFailureCode: string | null = null;
   let grokFailureSubcode: string | null = null;
   let runtimeFailureCode: string | null = null;
+  const remoteStage = createTaskRemoteStageReporter({
+    taskId,
+    knownSecrets: [AUTH_TOKEN, fileConfig.token, globalConfig.token],
+    isUnsupported: () => hubRemoteStageUnsupported,
+    onUnsupported: () => { hubRemoteStageUnsupported = true; },
+    send: (payload) => postTaskStageToHub({
+      commhubUrl: COMMHUB_URL,
+      authToken: AUTH_TOKEN || undefined,
+      payload,
+    }),
+    debug,
+  });
   const runtimeEvidence = createTaskRuntimeEvidenceReporter({
     taskId,
     reportActivity: (exactTaskId, context) => callCommHub("mark_tasks_consumed", taskActivityPayload(exactTaskId, context), 0),
+    reportStage: (update) => remoteStage.report(update),
+    disposeStage: () => remoteStage.dispose(),
     report: (level, exactTaskId, context) => {
       commhubCompensation?.recordLifecycle(exactTaskId, level);
       return callCommHub(
@@ -7436,6 +7489,7 @@ async function processTask(
     error(`✗ ${err.message}`);
     }
   } finally {
+    runtimeEvidence.dispose?.();
     const finalTurnState = wasInterrupted ? "interrupted" : failed ? "failed" : "completed";
     localStreamBus.emit("turn_state", { state: finalTurnState, duration_ms: Date.now() - turnStartedAt }, taskId);
     suppressActiveTurnRetries = false;
