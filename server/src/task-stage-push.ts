@@ -46,7 +46,7 @@ export function sanitizeTaskStageDetail(
     .replace(/\b(?:AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]")
     .replace(/\b(token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
     .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, "[REDACTED_URL]")
-    .replace(/(?:[A-Za-z]:\\|\/(?:home|Users|root|private|var|tmp|etc|opt)\/)[^\s"'<>:,)]+/g, "[REDACTED_PATH]")
+    .replace(/(?:[A-Za-z]:\\|\/(?:home|Users|root|srv|mnt|media|run|Volumes|private|var|tmp|etc|opt)\/)[^\s"'<>:,)]+/g, "[REDACTED_PATH]")
     .replace(/\s+/g, " ")
     .trim();
   if (!collapsed) return undefined;

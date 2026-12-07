@@ -26,6 +26,8 @@ import {
 const ACTIVE_TASK_STATUSES = new Set(["created", "delivered", "acked", "running"]);
 const MAX_TRACKED_TASKS = 2_000;
 const ENTRY_TTL_MS = 30 * 60_000;
+export const TASK_STAGE_RATE_BURST = 6;
+export const TASK_STAGE_RATE_REFILL_MS = 500;
 
 export interface TaskStageMemoryEntry {
   taskId: string;
@@ -40,6 +42,8 @@ export interface TaskStageMemoryEntry {
   detail?: string;
   stepCount: number;
   stageUpdatedAt?: string;
+  rateTokens: number;
+  lastRateRefillAt: number;
   cachedAt: number;
 }
 
@@ -57,6 +61,7 @@ export type ReportTaskStageResult =
   | {
       ok: true;
       httpStatus: 200;
+      ignored?: boolean;
       task_id: string;
       stage: TaskStagePhase;
       detail?: string;
@@ -65,7 +70,7 @@ export type ReportTaskStageResult =
     }
   | {
       ok: false;
-      httpStatus: 400 | 403 | 404 | 409;
+      httpStatus: 400 | 403 | 404 | 409 | 429;
       error: string;
       task_id?: string;
     };
@@ -142,6 +147,8 @@ export function reportTaskStageMemory(
   input: ReportTaskStageInput,
   deps: {
     now?: () => number;
+    rateBurst?: number;
+    rateRefillMs?: number;
     pushDeps?: TaskStagePushDeps;
     lookupTask?: (networkId: string, taskId: string) => {
       task_id: string;
@@ -197,6 +204,7 @@ export function reportTaskStageMemory(
     if (!row) {
       return { ok: false, httpStatus: 404, error: "task_not_found", task_id: taskId };
     }
+    const rateBurst = Math.max(1, deps.rateBurst ?? TASK_STAGE_RATE_BURST);
     entry = {
       taskId: row.task_id,
       networkId: input.networkId,
@@ -207,6 +215,8 @@ export function reportTaskStageMemory(
       runtimeSubmittedAt: row.runtime_submitted_at ?? null,
       consumedAt: row.consumed_at ?? null,
       stepCount: 0,
+      rateTokens: rateBurst,
+      lastRateRefillAt: nowMs,
       cachedAt: nowMs,
     };
     if (ACTIVE_TASK_STATUSES.has(entry.status)) {
@@ -225,6 +235,18 @@ export function reportTaskStageMemory(
     return { ok: false, httpStatus: 409, error: "task_stage_terminal", task_id: taskId };
   }
 
+  // Per-task in-memory token bucket rate guard (zero DB writes)
+  const rateBurst = Math.max(1, deps.rateBurst ?? TASK_STAGE_RATE_BURST);
+  const rateRefillMs = Math.max(1, deps.rateRefillMs ?? TASK_STAGE_RATE_REFILL_MS);
+  const elapsedMs = Math.max(0, nowMs - entry.lastRateRefillAt);
+  const refilled = Math.min(rateBurst, entry.rateTokens + elapsedMs / rateRefillMs);
+  entry.lastRateRefillAt = nowMs;
+  if (refilled < 1) {
+    entry.rateTokens = refilled;
+    return { ok: false, httpStatus: 429, error: "rate_limited", task_id: taskId };
+  }
+  entry.rateTokens = refilled - 1;
+
   const incomingStep =
     typeof input.stepCount === "number" &&
     Number.isInteger(input.stepCount) &&
@@ -232,8 +254,24 @@ export function reportTaskStageMemory(
     input.stepCount <= 1_000_000
       ? input.stepCount
       : null;
+
+  // Out-of-order / stale step guard: never let a delayed lower-or-equal step_count
+  // overwrite a newer stage/detail or broadcast a regressed SSE frame with a newer timestamp.
+  if (incomingStep !== null && entry.stepCount > 0 && incomingStep <= entry.stepCount) {
+    return {
+      ok: true,
+      httpStatus: 200,
+      ignored: true,
+      task_id: entry.taskId,
+      stage: entry.stage ?? input.stage,
+      ...(entry.detail ? { detail: entry.detail } : {}),
+      step_count: entry.stepCount,
+      stage_updated_at: entry.stageUpdatedAt ?? new Date(nowMs).toISOString(),
+    };
+  }
+
   const nextStep = incomingStep !== null
-    ? Math.max(entry.stepCount, incomingStep)
+    ? incomingStep
     : entry.stepCount + 1;
 
   const detail = sanitizeTaskStageDetail(input.detail);

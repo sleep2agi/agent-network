@@ -31,6 +31,7 @@ export interface RemoteTaskStageWirePayload {
 export interface RemoteTaskStageSendResult {
   ok: boolean;
   status?: number;
+  error?: string;
 }
 
 export interface SanitizeRemoteStageOptions {
@@ -65,7 +66,7 @@ export function sanitizeRemoteStageDetail(
     .replace(/\b(?:AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]")
     .replace(/\b(token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
     .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, "[REDACTED_URL]")
-    .replace(/(?:[A-Za-z]:\\|\/(?:home|Users|root|private|var|tmp|etc|opt)\/)[^\s"'<>:,)]+/g, "[REDACTED_PATH]")
+    .replace(/(?:[A-Za-z]:\\|\/(?:home|Users|root|srv|mnt|media|run|Volumes|private|var|tmp|etc|opt)\/)[^\s"'<>:,)]+/g, "[REDACTED_PATH]")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -238,8 +239,14 @@ export interface TaskRemoteStageReporter {
   dispose(): void;
 }
 
-function isOldHubStatus(status: number | undefined): boolean {
-  return status === 404 || status === 405 || status === 501;
+function isOldHubStageUnsupported(res: RemoteTaskStageSendResult): boolean {
+  if (res.status === 405 || res.status === 501) return true;
+  // Distinguish old Hub route-missing 404 ({ error: "not_found" } / plain text) from
+  // new Hub task-level race 404 ({ ok: false, error: "task_not_found" }).
+  if (res.status === 404) {
+    return res.error !== "task_not_found";
+  }
+  return false;
 }
 
 /**
@@ -287,13 +294,13 @@ export function createTaskRemoteStageReporter(
     void opts
       .send(payload)
       .then((res) => {
-        if (!res.ok && isOldHubStatus(res.status)) {
+        if (!res.ok && isOldHubStageUnsupported(res)) {
           localUnsupported = true;
           clearTimer();
           pending = null;
           opts.onUnsupported?.();
           opts.debug?.(
-            `[remote-stage] hub returned HTTP ${res.status}; silently disabling remote stage updates for this process`,
+            `[remote-stage] hub returned HTTP ${res.status}${res.error ? ` (${res.error})` : ""}; silently disabling remote stage updates for this process`,
           );
         }
       })
@@ -379,5 +386,16 @@ export async function postTaskStageToHub(opts: {
       signal: AbortSignal.timeout(opts.timeoutMs ?? 2_000),
     },
   );
-  return { ok: res.ok, status: res.status };
+  let error: string | undefined;
+  if (!res.ok) {
+    try {
+      const parsed = (await res.json()) as { error?: unknown } | null;
+      if (parsed && typeof parsed.error === "string" && parsed.error.trim()) {
+        error = parsed.error.trim();
+      }
+    } catch {
+      // Non-JSON error body (e.g. legacy proxy/Hub plain-text 404)
+    }
+  }
+  return { ok: res.ok, status: res.status, ...(error ? { error } : {}) };
 }

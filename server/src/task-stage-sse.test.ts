@@ -538,7 +538,7 @@ describe("#5998 task_stage SSE push", () => {
       runtimeSubmittedAt: "2026-12-07 12:00:00",
       consumedAt: "2026-12-07 12:00:01",
       stage: "tool",
-      detail: "调用工具: run_command\nBearer secretTok999 ntok_secret123456 https://evil.example/a?t=1 /home/ubuntu/secret.key " + "长".repeat(150),
+      detail: "调用工具: run_command\nBearer secretTok999 ntok_secret123456 https://evil.example/a?t=1 /home/ubuntu/secret.key /srv/app/db.env /mnt/data/cred.json " + "长".repeat(150),
       stepCount: 4,
       stageUpdatedAt: "2026-12-07T12:00:05.000Z",
     });
@@ -556,6 +556,8 @@ describe("#5998 task_stage SSE push", () => {
     expect(built!.detail!).not.toContain("ntok_secret123456");
     expect(built!.detail!).not.toContain("https://evil.example");
     expect(built!.detail!).not.toContain("/home/ubuntu/secret.key");
+    expect(built!.detail!).not.toContain("/srv/app/db.env");
+    expect(built!.detail!).not.toContain("/mnt/data/cred.json");
     expect(Array.from(built!.detail!).length).toBeLessThanOrEqual(120);
     expect(sanitizeTaskStageDetail("   \n\t  ")).toBeUndefined();
 
@@ -594,7 +596,9 @@ describe("#5998 task_stage SSE push", () => {
       pushToObserver: () => {},
     };
 
+    let clock = 1_700_000_000_000;
     for (let i = 1; i <= 10; i++) {
+      clock += 600;
       const res = reportTaskStageMemory(
         {
           tokenId: "tok_mem_x",
@@ -605,7 +609,7 @@ describe("#5998 task_stage SSE push", () => {
           detail: i % 2 === 0 ? `调用工具: step_${i}` : "正在思考…",
           stepCount: i,
         },
-        { lookupTask, resolveCaller: resolveCaller as any, pushDeps },
+        { now: () => clock, lookupTask, resolveCaller: resolveCaller as any, pushDeps },
       );
       expect(res.ok).toBe(true);
       if (res.ok) expect(res.step_count).toBe(i);
@@ -620,6 +624,75 @@ describe("#5998 task_stage SSE push", () => {
       detail: "调用工具: step_10",
       step_count: 10,
     });
+
+    // Out-of-order stale step (e.g. delayed step 1 "starting" arriving after step 10 "tool")
+    // must be ignored without overwriting stage/detail or emitting a regressed SSE frame
+    clock += 1_000;
+    const staleRes = reportTaskStageMemory(
+      {
+        tokenId: "tok_mem_x",
+        networkId: "net_mem",
+        nodeToken: true,
+        taskId: "t_mem_1",
+        stage: "starting",
+        detail: "正在启动运行时…",
+        stepCount: 1,
+      },
+      { now: () => clock, lookupTask, resolveCaller: resolveCaller as any, pushDeps },
+    );
+    expect(staleRes.ok).toBe(true);
+    if (staleRes.ok) {
+      expect(staleRes.ignored).toBe(true);
+      expect(staleRes.stage).toBe("tool");
+      expect(staleRes.detail).toBe("调用工具: step_10");
+      expect(staleRes.step_count).toBe(10);
+    }
+    expect(pushed).toHaveLength(10);
+
+    // Rate-limit guard: burst flood beyond token bucket returns 429 without broadcasting
+    clearTaskStageMemoryForTest();
+    let floodClock = 1_700_000_500_000;
+    const floodPushed: Record<string, unknown>[] = [];
+    const floodPushDeps = {
+      pushToSession: (_s: string, ev: Record<string, unknown>) => { floodPushed.push(ev); },
+      pushToObserver: () => {},
+    };
+    const outcomes = [];
+    for (let i = 1; i <= 5; i++) {
+      outcomes.push(reportTaskStageMemory(
+        {
+          tokenId: "tok_mem_x",
+          networkId: "net_mem",
+          nodeToken: true,
+          taskId: "t_mem_1",
+          stage: "tool",
+          detail: `step_${i}`,
+          stepCount: i,
+        },
+        { now: () => floodClock, rateBurst: 3, rateRefillMs: 500, lookupTask, resolveCaller: resolveCaller as any, pushDeps: floodPushDeps },
+      ));
+    }
+    expect(outcomes.slice(0, 3).every((r) => r.ok)).toBe(true);
+    expect(outcomes[3]).toMatchObject({ ok: false, httpStatus: 429, error: "rate_limited" });
+    expect(outcomes[4]).toMatchObject({ ok: false, httpStatus: 429, error: "rate_limited" });
+    expect(floodPushed).toHaveLength(3);
+
+    // Refill after 500ms allows the next step through
+    floodClock += 500;
+    const recovered = reportTaskStageMemory(
+      {
+        tokenId: "tok_mem_x",
+        networkId: "net_mem",
+        nodeToken: true,
+        taskId: "t_mem_1",
+        stage: "responding",
+        detail: "正在生成回复…",
+        stepCount: 4,
+      },
+      { now: () => floodClock, rateBurst: 3, rateRefillMs: 500, lookupTask, resolveCaller: resolveCaller as any, pushDeps: floodPushDeps },
+    );
+    expect(recovered.ok).toBe(true);
+    expect(floodPushed).toHaveLength(4);
   });
 
   test("7. #6007 POST /api/tasks/:id/stage broadcasts SSE with zero DB writes, strict auth/ACL & terminal rejection", async () => {
@@ -651,6 +724,13 @@ describe("#5998 task_stage SSE push", () => {
       expect((await api(nodeZToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, { stage: "thinking" })).status).toBe(403);
       expect((await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, { stage: "not_a_stage" })).status).toBe(400);
       expect((await api(nodeXToken, "POST", `/api/tasks/%ZZ/stage`, { stage: "thinking" })).status).toBe(400);
+      // Oversized payload (> 4096 bytes) rejected with 413
+      const oversized = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+        stage: "thinking",
+        detail: "x".repeat(5_000),
+      });
+      expect(oversized.status).toBe(413);
+      expect(oversized.body.error).toBe("payload_too_large");
 
       // Spy on db.run to PROVE zero SQLite/PG writes during 5 stage updates
       const origRun = db.run.bind(db) as (...args: any[]) => any;
@@ -676,6 +756,17 @@ describe("#5998 task_stage SSE push", () => {
           expect(r.body.ok).toBe(true);
           expect(r.body.step_count).toBe(i + 1);
         }
+        // Out-of-order delayed step_count=1 arriving after step_count=4 must be ignored with 0 DB writes
+        const delayed = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+          stage: "starting",
+          detail: "正在启动运行时…",
+          step_count: 1,
+        });
+        expect(delayed.status).toBe(200);
+        expect(delayed.body.ok).toBe(true);
+        expect(delayed.body.ignored).toBe(true);
+        expect(delayed.body.stage).toBe("responding");
+        expect(delayed.body.step_count).toBe(4);
         expect(dbWriteCalls).toBe(0);
       } finally {
         (db as any).run = origRun;
@@ -700,6 +791,8 @@ describe("#5998 task_stage SSE push", () => {
       );
 
       await new Promise((r) => setTimeout(r, 80));
+      // Delayed step_count=1 ("starting") must NEVER have been broadcast over SSE
+      expect(senderSub.events.some((e) => e.type === "task_stage" && e.task_id === taskId && e.stage === "starting")).toBe(false);
       // Unauthorised and cross-network streams never receive stage events
       expect(noneObs.events.some((e) => e.task_id === taskId)).toBe(false);
       expect(foreignObs.events.some((e) => e.task_id === taskId)).toBe(false);

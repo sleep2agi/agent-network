@@ -17,7 +17,7 @@ describe("#6007 task remote stage sanitization & summarization", () => {
     const raw =
       "调用工具: run_command\nBearer secretTok123 ntok_abc12345678 ghp_deadbeef9999 " +
       "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345 " +
-      "api_key=my_api_secret https://hub.example.com/api?k=1 /home/ubuntu/private/key.pem /root/.ssh/id_rsa " +
+      "api_key=my_api_secret https://hub.example.com/api?k=1 /home/ubuntu/private/key.pem /root/.ssh/id_rsa /srv/app/db.env /mnt/data/cred.json " +
       "C:\\Users\\alice\\secret.txt myCustomSecretValue " +
       "这是一段非常长的测试摘要".repeat(20);
     const out = sanitizeRemoteStageDetail(raw, { knownSecrets: ["myCustomSecretValue"] });
@@ -30,6 +30,8 @@ describe("#6007 task remote stage sanitization & summarization", () => {
     expect(out).not.toContain("https://hub.example.com");
     expect(out).not.toContain("/home/ubuntu/private/key.pem");
     expect(out).not.toContain("/root/.ssh/id_rsa");
+    expect(out).not.toContain("/srv/app/db.env");
+    expect(out).not.toContain("/mnt/data/cred.json");
     expect(out).not.toContain("C:\\Users\\alice\\secret.txt");
     expect(out).not.toContain("myCustomSecretValue");
     expect(Array.from(out).length).toBeLessThanOrEqual(REMOTE_STAGE_DETAIL_MAX_CHARS);
@@ -170,12 +172,40 @@ describe("#6007 createTaskRemoteStageReporter throttling, dedup & old-Hub degrad
     expect(sent).toHaveLength(1);
   });
 
-  test("old Hub (404/405/501) degrades silently with one debug line and disables subsequent pushes", async () => {
+  test("old Hub (404 not_found / 405 / 501) degrades silently, while new Hub 404 task_not_found NEVER disables future tasks", async () => {
     let clock = 30_000;
     let calls = 0;
     let unsupportedFlag = false;
     const debugLogs: string[] = [];
 
+    // 1. New Hub race returning 404 { ok: false, error: "task_not_found" } must NOT disable future reports
+    const newHubReporter = createTaskRemoteStageReporter({
+      taskId: "task_raced_404",
+      minIntervalMs: 1,
+      now: () => clock,
+      isUnsupported: () => unsupportedFlag,
+      onUnsupported: () => { unsupportedFlag = true; },
+      debug: (m) => debugLogs.push(m),
+      send: async () => {
+        calls += 1;
+        return { ok: false, status: 404, error: "task_not_found" };
+      },
+    });
+    newHubReporter.report({ stage: "thinking", detail: "正在思考…" });
+    await Bun.sleep(10);
+    expect(calls).toBe(1);
+    expect(unsupportedFlag).toBe(false);
+    expect(debugLogs).toHaveLength(0);
+
+    clock += 5_000;
+    newHubReporter.report({ stage: "tool", detail: "调用工具: read_file" });
+    await Bun.sleep(10);
+    expect(calls).toBe(2);
+    expect(unsupportedFlag).toBe(false);
+    newHubReporter.dispose();
+
+    // 2. Old Hub returning 404 { ok: false, error: "not_found" } disables subsequent pushes cleanly
+    calls = 0;
     const reporter = createTaskRemoteStageReporter({
       taskId: "task_old_hub",
       minIntervalMs: 1,
@@ -185,7 +215,7 @@ describe("#6007 createTaskRemoteStageReporter throttling, dedup & old-Hub degrad
       debug: (m) => debugLogs.push(m),
       send: async () => {
         calls += 1;
-        return { ok: false, status: 404 };
+        return { ok: false, status: 404, error: "not_found" };
       },
     });
 
@@ -202,6 +232,28 @@ describe("#6007 createTaskRemoteStageReporter throttling, dedup & old-Hub degrad
     await Bun.sleep(10);
     expect(calls).toBe(1);
     reporter.dispose();
+  });
+
+  test("postTaskStageToHub extracts JSON error codes on 404 (task_not_found vs old Hub plain-text 404)", async () => {
+    const taskNotFound = await postTaskStageToHub({
+      commhubUrl: "http://127.0.0.1:9200",
+      authToken: "ntok_test_only",
+      payload: { taskId: "missing", stage: "thinking", stepCount: 1 },
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ ok: false, error: "task_not_found", task_id: "missing" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        })) as unknown as typeof fetch,
+    });
+    expect(taskNotFound).toEqual({ ok: false, status: 404, error: "task_not_found" });
+
+    const legacy404 = await postTaskStageToHub({
+      commhubUrl: "http://127.0.0.1:9200",
+      authToken: "ntok_test_only",
+      payload: { taskId: "legacy", stage: "thinking", stepCount: 1 },
+      fetchImpl: (async () => new Response("Not Found", { status: 404 })) as unknown as typeof fetch,
+    });
+    expect(legacy404).toEqual({ ok: false, status: 404 });
   });
 
   test("network failures are swallowed quietly and postTaskStageToHub formats the REST payload", async () => {
