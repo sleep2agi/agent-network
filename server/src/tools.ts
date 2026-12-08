@@ -1076,8 +1076,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         agy_models: z.array(z.string().max(200)).max(200).optional().catch(undefined),
         agy_login_state: z.enum(["logged_in", "needs_login", "unknown"]).optional().catch(undefined),
         agy_hot_model_capable: z.literal(true).optional().catch(undefined),
-        // #6022 —— agy 周额度与 5h 剩余额度快照（严格白名单净化；非法输入仅丢该格不拒心跳）
-        agy_quota: z.unknown().optional().transform((v) => sanitizeAgyQuota(v) ?? undefined).catch(undefined),
+        // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
+        // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）
+        agy_quota: z.unknown().optional(),
         // #5332 —— 回合控制能力位（客户端据此显不显示「停止 / 打断并发送 / 插话」）
         turn_interrupt_capable: z.boolean().optional().catch(undefined),
         turn_steer_capable: z.boolean().optional().catch(undefined),
@@ -8830,6 +8831,11 @@ export function trustedConfigSnapshotForNode(
     // valid
   } else {
     delete copy.live_orphan_children;
+  }
+  if ("agy_quota" in copy) {
+    const cleanQuota = sanitizeAgyQuota(copy.agy_quota);
+    if (cleanQuota) copy.agy_quota = cleanQuota;
+    else delete copy.agy_quota;
   }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { clearAllStatusCache } from "./all-status-cache.js";
-import { registerTools } from "./tools.js";
+import { registerTools, trustedConfigSnapshotForNode } from "./tools.js";
 
 const DIR = mkdtempSync(join(tmpdir(), "anet-agy-quota-"));
 process.env.COMMHUB_DB ||= join(DIR, "hub.db");
@@ -218,15 +218,18 @@ describe("#6022 sanitizeAgyQuota whitelist validator", () => {
 });
 
 describe("#6022 Hub report_status ingest & REST/MCP projections", () => {
-  test("report_status Zod schema preserves sanitized agy_quota and drops invalid payloads without rejecting heartbeat", () => {
+  test("report_status Zod schema preserves agy_quota and trustedConfigSnapshotForNode sanitizes/drops invalid payloads without rejecting heartbeat", () => {
     const schema = snapshotSchema();
     const okParsed = schema.parse({ agy_quota: { ...SAMPLE_QUOTA, leaked: "no" }, model: "gemini-4-neon-high" });
-    expect(okParsed.agy_quota).toEqual(SAMPLE_QUOTA);
-    expect(okParsed.model).toBe("gemini-4-neon-high");
+    const okTrusted = trustedConfigSnapshotForNode(okParsed, null, "node_agy_q1") as Record<string, unknown>;
+    expect(okTrusted.agy_quota).toEqual(SAMPLE_QUOTA);
+    expect(okTrusted.model).toBe("gemini-4-neon-high");
 
     const badParsed = schema.parse({ agy_quota: { status: "bogus", observed_at: "nope" }, model: "gemini-4-neon-high" });
-    expect(badParsed.agy_quota).toBeUndefined();
-    expect(badParsed.model).toBe("gemini-4-neon-high");
+    const badTrusted = trustedConfigSnapshotForNode(badParsed, null, "node_agy_q1") as Record<string, unknown>;
+    expect(badTrusted.agy_quota).toBeUndefined();
+    expect("agy_quota" in badTrusted).toBe(false);
+    expect(badTrusted.model).toBe("gemini-4-neon-high");
   });
 
   test("/api/nodes, /api/status (list + single-node), get_all_status, and get_session_status project agy_quota with legacy null fallback", async () => {
