@@ -115,11 +115,26 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
     expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", ".env.example")).toBe(false);
   });
 
-  test("normal code/doc files (TokenService.ts, password-reset.tsx, tokenizer.json, secret-guide.md, credentials.test.ts, secrets.test.ts) pass both inbound sanitization and outbound local transfer while explicit secrets stay blocked", () => {
+  test("normal code/doc/template files pass both inbound sanitization and outbound local transfer while explicit secrets and editor backups stay blocked", () => {
     const projectDir = join(workRoot, "proj-precision");
     mkdirSync(join(projectDir, "src"), { recursive: true });
 
-    for (const name of ["TokenService.ts", "password-reset.tsx", "tokenizer.json", "secret-guide.md", "my-tokens-demo.ts", "credentials.test.ts", "secrets.test.ts"]) {
+    for (const name of [
+      "TokenService.ts",
+      "password-reset.tsx",
+      "tokenizer.json",
+      "secret-guide.md",
+      "my-tokens-demo.ts",
+      "credentials.test.ts",
+      "secrets.test.ts",
+      "private-key-helper.ts",
+      ".env.example",
+      ".env.sample",
+      ".env.template",
+      ".envrc.example",
+      ".envrc.sample",
+      ".envrc.template",
+    ]) {
       const outPath = join(projectDir, "src", name);
       writeFileSync(outPath, `// ${name}\n`);
       expect(computeOutboundLocalRelPath(outPath, projectDir)).toMatchObject({ ok: true, relPath: `src/${name}` });
@@ -133,7 +148,33 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
       expect(kept[0]!.local_rel_path).toBe(stagedRel);
     }
 
-    for (const name of ["api_token.json", "token.txt", "db_password.txt", "user_passwd.csv", "secrets.yaml", "credentials.json", "app.secret", "token.json", "tokens.json", ".pgpass", "passwd", "id_ed25519", "key.jks"]) {
+    for (const name of [
+      ".env~",
+      "#.env#",
+      ".env.swp",
+      ".env.swo",
+      ".env.local~",
+      ".envrc.local",
+      "private_key.json",
+      "token.backup",
+      "passwords.txt",
+      "api_keys.json",
+      "api_token.json",
+      "token.txt",
+      "db_password.txt",
+      "user_passwd.csv",
+      "service-api-key.yaml",
+      "apikey.toml",
+      "secrets.yaml",
+      "credentials.json",
+      "app.secret",
+      "token.json",
+      "tokens.json",
+      ".pgpass",
+      "passwd",
+      "id_ed25519",
+      "key.jks",
+    ]) {
       const outPath = join(projectDir, name);
       writeFileSync(outPath, "sensitive\n");
       expect(computeOutboundLocalRelPath(outPath, projectDir)).toEqual({ ok: false, reason: "secret" });

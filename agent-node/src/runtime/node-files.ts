@@ -8,10 +8,13 @@
 //   🔴 2. 解析后取 realpath,必须仍在工作目录的 realpath 之内 —— 软链接逃不出去
 //         (resolveInsideWorkDir)。列目录时软链接只报类型,不跟出去。
 //   🔴 3. 凭据类文件**永远不回内容**,连精确大小也不回(secretReasonFor,纯函数、有测试):
-//         .env*、*.env、secrets.*、*.secret、*.secrets、token.json、tokens.json、.token、*.token、
-//         auth.json、credentials、credentials.*、.npmrc、.netrc、.pypirc、.pgpass、passwd、
-//         .git-credentials、*.pem、*.key、*.p12、*.pfx、*.jks、*.keystore、
-//         id_rsa*/id_ed25519*/id_ecdsa*/id_dsa*、.anet/ 下的 config.json*/secrets.env*/
+//         .env/.env.*/.envrc/.envrc.*/*.env(排除 .env/.envrc 的 example/sample/template 白名单)、
+//         *.secret、*.secrets、*.token、token.json、tokens.json、.token、auth.json、credentials、
+//         .npmrc/*.npmrc、.netrc/*.netrc、.pypirc、.pgpass、passwd、.git-credentials、
+//         *.pem、*.key、*.p12、*.pfx、*.jks、*.keystore、id_*、数据/配置/备份扩展名(含无扩展名) +
+//         整词凭据词段(secret/credential/token/password/passwd/apikey/privatekey/privkey 及相邻
+//         api+key(s)/private|priv+key(s))、以及剥离编辑器备份/交换包装(#...#/.#.../~/.swp/.swo/
+//         .bak/.old/.backup/.orig/.save)后的再判定、.anet/ 下的 config.json*/secrets.env*/
 //         vault-grants.json*/local-ipc.json*、.git/ 内一切、各运行时会话库
 //         (codex-home/ .codex/ .grok/ .claude/)以及 .ssh/ .gnupg/ .aws/。
 //         判定同时看「请求的路径」和「realpath 之后的路径」,指向凭据的软链接也挡住。
@@ -84,14 +87,21 @@ const SECRET_EXACT = new Set([
   "passwd",
 ]);
 /** 安全环境变量模板白名单(大小写不敏感),与 App Rust / node-files-secret-fixtures.json 1:1 对齐。 */
-const SAFE_ENV_TEMPLATES = new Set([".env.example", ".env.sample", ".env.template"]);
+const SAFE_ENV_TEMPLATES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".envrc.example",
+  ".envrc.sample",
+  ".envrc.template",
+]);
 /** Files a node keeps next to its config under `.anet/`: the node token (config.json), its secrets
  *  (secrets.env, vault-grants.json) and the local IPC token (local-ipc.json, #5995). Matched as
  *  prefixes so editor/backup copies (config.json.bak, secrets.env~) stay hidden too. */
 const ANET_PRIVATE_FILES = ["config.json", "secrets.env", "vault-grants.json", "local-ipc.json"];
 /** 剥离 `.anet/local-attachments/` 暂存文件名的 `<uuid>_<orig>` 前缀(兼容 32 位无横线与 36 位带横线 UUID)。 */
 const STAGED_UUID_PREFIX_RE = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_(.+)$/i;
-/** 凭据/数据/配置扩展名(明确排除 .ts/.tsx/.js/.jsx/.mjs/.cjs/.rs/.py/.go/.md 等源码与文档扩展名)。 */
+/** 凭据/数据/配置/备份扩展名(明确排除 .ts/.tsx/.js/.jsx/.mjs/.cjs/.rs/.py/.go/.md 等源码与文档扩展名)。 */
 const CREDENTIAL_DATA_EXTS = new Set([
   ".env",
   ".json",
@@ -108,8 +118,15 @@ const CREDENTIAL_DATA_EXTS = new Set([
   ".xml",
   ".bak",
   ".old",
+  ".backup",
+  ".orig",
+  ".save",
+  ".swp",
+  ".swo",
 ]);
-/** 凭据/数据文件或无扩展名文件的完整词段白名单关键词(同时识别相邻 `api` + `key`)。 */
+/** 剥离后可重新判定的常见备份扩展名(覆盖 auth.json.backup / server.pem.orig / .npmrc.bak 等)。 */
+const BACKUP_STRIP_EXTS = [".bak", ".old", ".backup", ".orig", ".save"] as const;
+/** 凭据/数据文件或无扩展名文件的完整词段关键词(同时识别相邻 `api`+`key(s)` 与 `private|priv`+`key(s)`)。 */
 const CREDENTIAL_WORD_TOKENS = new Set([
   "secret",
   "secrets",
@@ -118,8 +135,15 @@ const CREDENTIAL_WORD_TOKENS = new Set([
   "token",
   "tokens",
   "password",
+  "passwords",
   "passwd",
+  "passwds",
   "apikey",
+  "apikeys",
+  "privatekey",
+  "privatekeys",
+  "privkey",
+  "privkeys",
 ]);
 
 const splitSegs = (p: string): string[] => p.split(/[\\/]/).filter((s) => s !== "" && s !== ".").map((s) => s.toLowerCase());
@@ -147,15 +171,23 @@ function matchesCredentialDataFile(base: string): boolean {
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
     if (CREDENTIAL_WORD_TOKENS.has(w)) return true;
-    if (w === "api" && words[i + 1] === "key") return true;
+    const next = words[i + 1];
+    if (w === "api" && (next === "key" || next === "keys")) return true;
+    if ((w === "private" || w === "priv") && (next === "key" || next === "keys")) return true;
   }
   return false;
 }
 
-function matchesSecretBasename(base: string, parentHasAnet: boolean): boolean {
+function matchesSecretBasenameCore(base: string, parentHasAnet: boolean): boolean {
   if (SAFE_ENV_TEMPLATES.has(base)) return false;
-  // 1. 环境变量文件: .env / .env.* / .envrc / *.env
-  if (base === ".env" || base.startsWith(".env.") || base === ".envrc" || base.endsWith(".env")) return true;
+  // 1. 环境变量文件: .env / .env.* / .envrc / .envrc.* / *.env
+  if (
+    base === ".env" ||
+    base.startsWith(".env.") ||
+    base === ".envrc" ||
+    base.startsWith(".envrc.") ||
+    base.endsWith(".env")
+  ) return true;
   // 2. 明确密钥/凭据基名与专用扩展名
   if (SECRET_EXACT.has(base)) return true;
   if (base.endsWith(".secret") || base.endsWith(".secrets") || base.endsWith(".token")) return true;
@@ -164,8 +196,53 @@ function matchesSecretBasename(base: string, parentHasAnet: boolean): boolean {
   if (base.startsWith("id_")) return true;
   if (/\.(pem|key|p12|pfx|jks|keystore)$/.test(base)) return true;
   if (parentHasAnet && ANET_PRIVATE_FILES.some((name) => base.startsWith(name))) return true;
-  // 4. 凭据/数据扩展名(或无扩展名) + 完整词段匹配(排除源码/文档扩展名,避免误杀 credentials.test.ts / secrets.test.ts)
+  // 4. 凭据/数据/备份扩展名(或无扩展名) + 完整词段匹配(排除源码/文档扩展名,避免误杀 credentials.test.ts / secrets.test.ts / private-key-helper.ts)
   if (matchesCredentialDataFile(base)) return true;
+  return false;
+}
+
+/** 剥离常见编辑器自动保存/备份/交换文件包装(如 `#.env#`、`.#.env`、`.env~`、`..env.swp`、`auth.json.backup`),返回待复判的候选基名。 */
+function unwrapEditorBackupBasenames(base: string): string[] {
+  const candidates: string[] = [];
+  let cur = base;
+  if (cur.length > 2 && cur.startsWith("#") && cur.endsWith("#")) {
+    cur = cur.slice(1, -1);
+    candidates.push(cur);
+  }
+  if (cur.length > 2 && cur.startsWith(".#")) {
+    cur = cur.slice(2);
+    candidates.push(cur);
+  }
+  if (cur.length > 1 && cur.endsWith("~")) {
+    cur = cur.replace(/~+$/, "");
+    if (cur.length > 0) candidates.push(cur);
+  }
+  if (cur.endsWith(".swp") || cur.endsWith(".swo")) {
+    const withoutSwap = cur.slice(0, -4);
+    if (withoutSwap.length > 0) {
+      candidates.push(withoutSwap);
+      if (withoutSwap.startsWith(".") && withoutSwap.length > 1) {
+        candidates.push(withoutSwap.slice(1));
+      }
+      cur = withoutSwap;
+    }
+  }
+  for (const ext of BACKUP_STRIP_EXTS) {
+    if (cur.endsWith(ext) && cur.length > ext.length) {
+      const stripped = cur.slice(0, -ext.length);
+      candidates.push(stripped);
+      cur = stripped;
+      break;
+    }
+  }
+  return candidates;
+}
+
+function matchesSecretBasename(base: string, parentHasAnet: boolean): boolean {
+  if (matchesSecretBasenameCore(base, parentHasAnet)) return true;
+  for (const cand of unwrapEditorBackupBasenames(base)) {
+    if (matchesSecretBasenameCore(cand, parentHasAnet)) return true;
+  }
   return false;
 }
 
