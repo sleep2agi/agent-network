@@ -17,6 +17,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { isAbsolute } from "node:path";
 import { requireEnv } from "./env-required.js";
 import {
   defaultControlledUploadRoots,
@@ -34,7 +35,10 @@ const TOKEN = _env.token;
 const ALIAS = process.env.ANET_UPLOAD_ALIAS || process.env.COMMHUB_ALIAS || "";
 const NODE_DIR = process.env.ANET_NODE_DIR || "";
 const NODE_ID = process.env.ANET_NODE_ID || process.env.COMMHUB_NODE_ID || "";
-const PROJECT_DIR = process.env.ANET_PROJECT_DIR || process.cwd();
+// #6012 — Only emit local_rel_path when ANET_PROJECT_DIR is explicitly configured as an absolute path
+// (never blindly fall back to a potentially drifted process.cwd()).
+const RAW_PROJECT_DIR = (process.env.ANET_PROJECT_DIR || "").trim();
+const PROJECT_DIR = RAW_PROJECT_DIR && isAbsolute(RAW_PROJECT_DIR) ? RAW_PROJECT_DIR : "";
 const LOCAL_FILE_MODE = process.env.ANET_LOCAL_FILE_MODE === "local_only" ? "local_only" : undefined;
 
 const server = new Server(

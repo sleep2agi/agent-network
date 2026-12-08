@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import {
   computeOutboundLocalRelPath,
   isPathSecretAgainstRoots,
+  LOCAL_ATTACHMENT_MAX_BYTES,
   type LocalFileMode,
 } from "./local-attachment-path";
 
@@ -117,7 +118,11 @@ export function checkLocalFile(
   }
   let st; try { st = statSync(real); } catch { return { ok: false, reason: "无法读取" }; }
   if (!st.isFile()) return { ok: false, reason: "不是普通文件" };
+  if (typeof st.nlink === "number" && st.nlink > 1) return { ok: false, reason: "硬链接文件禁止作为附件发送" };
   if (st.size === 0) return { ok: false, reason: "空文件" };
+  if (st.size > LOCAL_ATTACHMENT_MAX_BYTES) {
+    return { ok: false, reason: `超过 ${Math.round(LOCAL_ATTACHMENT_MAX_BYTES / 1024 / 1024)} MB 本机附件上限` };
+  }
   const exceedsMaxBytes = st.size > maxBytes;
   if (exceedsMaxBytes && !opts?.allowOverMaxBytes) {
     return { ok: false, reason: `超过 ${Math.round(maxBytes / 1024 / 1024)} MB 上限` };
@@ -154,7 +159,13 @@ export interface ReplyAttachment {
   local_node_id?: string;
 }
 
-/** 把上传成功的链接目标换成 `/api/files/<id>`(桌面端按附件卡片渲染)；纯本机附件改写为无绝对路径、无报错的简洁标注；失败的在标签后注明原因。 */
+/** Blocker #6 — Extract only a sanitized basename for error annotations; never leak host absolute paths. */
+function safeErrorBasename(rawPath: string): string {
+  const seg = rawPath.split(/[\\/]/).filter(Boolean).pop() ?? "";
+  return seg.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 128);
+}
+
+/** 把上传成功的链接目标换成 `/api/files/<id>`(桌面端按附件卡片渲染)；纯本机附件改写为无绝对路径、无报错的简洁标注；失败的在标签后注明原因（仅保留脱敏文件名，绝不输出宿主机绝对路径）。 */
 export function rewriteReplyLinks(
   text: string,
   results: ReadonlyArray<{ link: LocalFileLink; uploaded?: UploadedFile; reason?: string }>,
@@ -182,7 +193,13 @@ export function rewriteReplyLinks(
       }
       attachments.push(att);
     } else {
-      out = out.replace(r.link.raw, `${r.link.label}(文件未上传:${r.reason ?? "未知原因"};路径 ${r.link.path})`);
+      const safeName = safeErrorBasename(r.link.path);
+      out = out.replace(
+        r.link.raw,
+        safeName
+          ? `${r.link.label}(文件未上传:${r.reason ?? "未知原因"};文件 ${safeName})`
+          : `${r.link.label}(文件未上传:${r.reason ?? "未知原因"})`,
+      );
     }
   }
   return { text: out, attachments };
@@ -218,17 +235,22 @@ export async function attachLocalFileLinks(
     const check = checkLocalFile(link.path, deps.roots, maxBytes, { allowOverMaxBytes: Boolean(projectDir) });
     if (!check.ok) { results.push({ link, reason: check.reason }); continue; }
 
-    // #6012 — Project-dir relative path check (strict realpath + zero symlink + credential denylist).
+    // #6012 — Project-dir relative path check (strict realpath + zero symlink/hardlink + credential denylist).
+    // Blocker #9 — Only emit local_rel_path / local_only when bound to a real non-empty nodeId.
     const localInfo = projectDir ? computeOutboundLocalRelPath(link.path, projectDir) : null;
     if (localInfo && !localInfo.ok && localInfo.reason === "secret") {
       results.push({ link, reason: "凭据或受保护文件禁止作为附件发送" });
       continue;
     }
-    const localRelPath = localInfo?.ok ? localInfo.relPath : undefined;
-    const localMeta = localRelPath
+    if (localInfo && !localInfo.ok && localInfo.reason === "hardlink") {
+      results.push({ link, reason: "硬链接文件禁止作为附件发送" });
+      continue;
+    }
+    const localRelPath = localInfo?.ok && nodeId ? localInfo.relPath : undefined;
+    const localMeta = localRelPath && nodeId
       ? {
           local_rel_path: localRelPath,
-          ...(nodeId ? { local_node_id: nodeId } : {}),
+          local_node_id: nodeId,
         }
       : {};
 

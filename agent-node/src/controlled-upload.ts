@@ -30,6 +30,7 @@ import { uploadBufferViaStorageRelay } from "./runtime/direct-storage";
 import {
   computeOutboundLocalRelPath,
   isPathSecretAgainstRoots,
+  LOCAL_ATTACHMENT_MAX_BYTES,
   type LocalFileMode,
 } from "./runtime/local-attachment-path";
 
@@ -283,6 +284,9 @@ export function openFstatBoundedReadControlledFile(
     if (!st.isFile()) {
       return { ok: false, error: "path_not_regular", message: "path is not a regular file" };
     }
+    if (typeof st.nlink === "number" && st.nlink > 1) {
+      return { ok: false, error: "path_untrusted", message: "hardlink paths are not allowed for upload" };
+    }
     if (st.size <= 0) {
       return { ok: false, error: "path_empty", message: "file is empty" };
     }
@@ -396,8 +400,18 @@ function inspectControlledLocalOnlyFile(
     if (!st.isFile()) {
       return { ok: false, error: "path_not_regular", message: "path is not a regular file" };
     }
+    if (typeof st.nlink === "number" && st.nlink > 1) {
+      return { ok: false, error: "path_untrusted", message: "hardlink paths are not allowed for upload" };
+    }
     if (st.size <= 0) {
       return { ok: false, error: "path_empty", message: "file is empty" };
+    }
+    if (st.size > LOCAL_ATTACHMENT_MAX_BYTES) {
+      return {
+        ok: false,
+        error: "payload_too_large",
+        message: `file exceeds ${LOCAL_ATTACHMENT_MAX_BYTES} byte local attachment limit (observed ${st.size})`,
+      };
     }
     return { ok: true, size: st.size, canonicalPath };
   } finally {
@@ -458,12 +472,20 @@ export async function uploadControlledLocalFile(
       message: "credential or protected file cannot be exposed as an attachment",
     };
   }
-  const localRelPath = localInfo?.ok ? localInfo.relPath : undefined;
+  if (localInfo && !localInfo.ok && localInfo.reason === "hardlink") {
+    return {
+      ok: false,
+      error: "path_untrusted",
+      message: "hardlink paths are not allowed for upload",
+    };
+  }
   const nodeId = deps.nodeId?.trim() || undefined;
-  const localMeta = localRelPath
+  // Blocker #9 — Only emit local_rel_path / local_only when bound to a real non-empty nodeId.
+  const localRelPath = localInfo?.ok && nodeId ? localInfo.relPath : undefined;
+  const localMeta = localRelPath && nodeId
     ? {
         local_rel_path: localRelPath,
-        ...(nodeId ? { local_node_id: nodeId } : {}),
+        local_node_id: nodeId,
       }
     : {};
 

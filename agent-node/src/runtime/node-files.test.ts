@@ -105,6 +105,8 @@ describe("secretReasonFor (pure deny rules)", () => {
     ".git", ".git/config", "sub/.git/HEAD",
     "codex-home", "nodes/x/codex-home/sessions/r.jsonl", ".codex/auth", ".grok/session.json", ".claude/settings.local.json",
     ".ssh/known_hosts", ".gnupg/pubring.kbx", ".aws/config",
+    "token.txt", "api_token.json", "db_password.txt", "my_passwd.bak", "my_secret.csv",
+    "keystore.jks", "app.keystore", "prod.env", ".pypirc",
   ];
   const fine = [
     "README.md", "src/environment.ts", "src/env.ts", "keys.ts", "monkey.ts", "identity.md", "src/id.ts",

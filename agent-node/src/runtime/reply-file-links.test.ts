@@ -67,7 +67,8 @@ describe("reply-file-links: rewrite + end-to-end", () => {
     const r = await attachLocalFileLinks(text, { roots: [root], upload: async (f) => ({ file_id: "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", name: f.name, mime: f.mime, size: f.size }) });
     expect(r.uploaded).toBe(1); expect(r.failed).toBe(1);
     expect(r.text).toContain("[下载报告](/api/files/f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1)");
-    expect(r.text).toContain("旧的(文件未上传:文件不存在;路径 /nowhere/old.pdf)");
+    expect(r.text).toContain("旧的(文件未上传:文件不存在;文件 old.pdf)");
+    expect(r.text).not.toContain("/nowhere/");
     expect(r.attachments).toEqual([{ type: "file", file_id: "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", name: "report.pdf", mime: "application/pdf", size: 7 }]);
   });
   test("upload throwing is reported inline, not thrown", async () => {

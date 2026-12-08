@@ -3,30 +3,39 @@
 //
 // Security invariants (aligned with node-files.ts & Tauri local_node_fs.rs):
 //   1. `local_rel_path` is ALWAYS a normalized POSIX relative path (never an
-//      absolute path, `~`, Windows drive prefix, backslash, NUL, or `..`).
+//      absolute path, `~`, Windows drive prefix, backslash, ASCII control char,
+//      or `..` traversal).
 //   2. Inbound local attachments are ONLY accepted strictly inside
 //      `<project_dir>/.anet/local-attachments/`, verified segment-by-segment
-//      with `lstat` (zero symlinks anywhere along the path) AND `realpath`
-//      containment inside `.anet/local-attachments`.
-//   3. Outbound `local_rel_path` is ONLY emitted for regular files whose
-//      segment-by-segment `lstat` & `realpath` stay strictly inside
-//      `<project_dir>` with zero symlink escape.
-//   4. Credential denylist (`secretReasonFor` from `node-files.ts`) blocks
-//      `.env*`, `secrets.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_*`,
-//      `credentials*`, `auth.json`, `.npmrc`, `.netrc`, `.git-credentials`,
+//      with `lstat` (zero symlinks anywhere along the path), `nlink === 1`
+//      (zero hardlink bypass), `size <= maxBytes` (default 200 MiB), mandatory
+//      `local_node_id === currentNodeId`, AND `realpath` containment.
+//   3. Outbound `local_rel_path` is ONLY emitted for regular non-hardlinked
+//      (`nlink === 1`) files whose segment-by-segment `lstat` & `realpath` stay
+//      strictly inside `<project_dir>` with zero symlink escape and `size <= 200 MiB`.
+//   4. Credential denylist (`secretReasonFor` from `node-files.ts`, 1:1 aligned
+//      with Rust `local_node_fs.rs`) blocks `.env*`, `*.env`, `secrets.env*`,
+//      `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_*`,
+//      `credentials*`, `auth.json`, `.pypirc`, `.npmrc`, `.netrc`,
+//      `.git-credentials`, `*secret*`, `*token*`, `*passwd*`, `*password*`,
 //      `.anet/.../config.json*`, `.anet/.../local-ipc.json*`,
 //      `.anet/.../vault-grants.json*`, `.git/`, `.ssh/`, `.gnupg/`, `.aws/`,
-//      `.codex/`, `.claude/`, `.grok/`, `codex-home/` on BOTH inbound and
-//      outbound paths (including `<uuid>_<secretName>` staged basenames).
+//      `.codex/`, `.claude/`, `.grok/` (including `.grok/sessions`), `codex-home/`
+//      on BOTH inbound and outbound paths (including `<uuid>_<secretName>`).
 //   5. Error strings NEVER leak host absolute paths.
 
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { NODE_FILE_PATH_MAX, normalizeNodeRelPath, secretReasonFor } from "./node-files";
 
 export const LOCAL_ATTACHMENTS_SUBDIR = ".anet/local-attachments";
+/** Hard upper bound (200 MiB) for local-only inbound/outbound attachments. */
+export const LOCAL_ATTACHMENT_MAX_BYTES = 200 * 1024 * 1024;
+/** Hard upper bound on inbound attachment array count (matches Hub validateAttachments). */
+export const LOCAL_ATTACHMENTS_MAX_COUNT = 20;
 export type LocalFileMode = "dual" | "local_only";
 
+const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const STAGED_UUID_PREFIX_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_(.+)$/i;
 const STAGED_HEX_PREFIX_RE = /^[0-9a-z_-]{6,64}_(.+)$/i;
 const ANET_PRIVATE_BASENAME_PREFIXES = [
@@ -35,6 +44,16 @@ const ANET_PRIVATE_BASENAME_PREFIXES = [
   "vault-grants.json",
   "local-ipc.json",
 ];
+const UNCONDITIONAL_SECRET_DIRS = new Set([
+  ".git",
+  "codex-home",
+  ".codex",
+  ".grok",
+  ".claude",
+  ".ssh",
+  ".gnupg",
+  ".aws",
+]);
 
 /** Convert a relative filesystem path (POSIX or Windows) into POSIX `/` separators. */
 export function toPosixRelPath(relPath: string): string {
@@ -44,11 +63,13 @@ export function toPosixRelPath(relPath: string): string {
 /**
  * Normalize & validate a client/node `local_rel_path` into a canonical POSIX
  * relative path. Rejects empty strings, absolute paths, `~`, Windows drive
- * letters, backslashes, NUL bytes, `..` segments, and overly long paths.
+ * letters, backslashes, ASCII control chars (`[\x00-\x1f\x7f]`), `..` segments,
+ * and overly long paths.
  */
 export function normalizeLocalRelPath(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   if (raw.length === 0 || raw.length > NODE_FILE_PATH_MAX) return null;
+  if (ASCII_CONTROL_RE.test(raw)) return null;
   try {
     const normalized = normalizeNodeRelPath(raw);
     return normalized.length > 0 ? normalized : null;
@@ -76,11 +97,12 @@ function isProtectedBasename(base: string): boolean {
 }
 
 /**
- * Credential denylist check aligned with `node-files.ts` / `local_node_fs.rs`.
+ * Credential denylist check aligned 1:1 with `node-files.ts` / Rust `local_node_fs.rs`.
  * Checks:
  *  - full normalized relative path (`relPosix`) with optional `rootAbsPosix`
  *  - staged `<uuid>_<origName>` filename suffix (so staged copies of `.env`,
- *    `secrets.env`, `config.json`, `id_rsa`, `*.pem`, `*.key` are also blocked)
+ *    `secrets.env`, `config.json`, `token.txt`, `*.jks`, `id_rsa`, `*.pem`,
+ *    `*.key` are also blocked)
  *  - optional client-supplied `displayName`
  */
 export function isSecretLocalAttachment(
@@ -113,6 +135,51 @@ function isStrictlyInsideDir(childReal: string, parentReal: string): boolean {
 }
 
 /**
+ * #6012 (Blocker #5 + #3) — Strictly validate and cap `meta.local_attachments`
+ * (the legacy Hub `.319` sibling field) BEFORE any filesystem access or prompt
+ * inclusion:
+ *  - hard cap at `LOCAL_ATTACHMENTS_MAX_COUNT` (20) items
+ *  - each entry must carry a valid normalized POSIX `local_rel_path` strictly
+ *    under `.anet/local-attachments/` and passing the credential denylist
+ *  - each entry MUST carry `local_node_id` strictly matching `expectedNodeId`
+ *  - `size` (when provided) must be finite `0 <= size <= LOCAL_ATTACHMENT_MAX_BYTES`
+ * Invalid entries are silently dropped without touching disk.
+ */
+export function sanitizeInboundLocalAttachments(
+  raw: unknown,
+  expectedNodeId: string | null | undefined,
+  maxCount = LOCAL_ATTACHMENTS_MAX_COUNT,
+  maxBytes = LOCAL_ATTACHMENT_MAX_BYTES,
+): Array<Record<string, unknown>> {
+  const expected = typeof expectedNodeId === "string" ? expectedNodeId.trim() : "";
+  if (!expected || !Array.isArray(raw) || raw.length === 0) return [];
+  const cap = Math.max(0, Math.min(maxCount, LOCAL_ATTACHMENTS_MAX_COUNT));
+  const out: Array<Record<string, unknown>> = [];
+  for (const item of raw) {
+    if (out.length >= cap) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const normalized = normalizeLocalRelPath(rec.local_rel_path);
+    if (!normalized || !isInboundLocalAttachmentRelPath(normalized)) continue;
+    const displayName = typeof rec.name === "string" ? rec.name : undefined;
+    if (isSecretLocalAttachment(normalized, "", displayName)) continue;
+    const claimedNode = typeof rec.local_node_id === "string" ? rec.local_node_id.trim() : "";
+    if (!claimedNode || claimedNode !== expected) continue;
+    if (rec.size !== undefined) {
+      if (typeof rec.size !== "number" || !Number.isFinite(rec.size) || rec.size < 0 || rec.size > maxBytes) {
+        continue;
+      }
+    }
+    out.push({
+      ...rec,
+      local_rel_path: normalized,
+      local_node_id: claimedNode,
+    });
+  }
+  return out;
+}
+
+/**
  * Resolve `localFileMode` from task metadata and/or environment.
  * Priority: explicit `taskMeta.local_file_mode` > `ANET_LOCAL_FILE_MODE` env > `"dual"`.
  */
@@ -135,6 +202,7 @@ export type InboundLocalResolveResult =
   | { ok: true; localPath: string; relPath: string; bytes: number }
   | { ok: false; kind: "security_reject"; code: "untrusted_local_path"; reason: string }
   | { ok: false; kind: "node_mismatch"; code: "untrusted_local_path"; reason: string }
+  | { ok: false; kind: "size_exceeded"; code: "size_exceeded"; reason: string }
   | { ok: false; kind: "missing"; code: "not_found"; reason: string };
 
 /**
@@ -142,11 +210,13 @@ export type InboundLocalResolveResult =
  * `<projectDir>/.anet/local-attachments/`.
  *
  * Security checks:
- *  - strict POSIX relative path (no `..`, absolute, drive, `\`, `\0`)
+ *  - strict POSIX relative path (no `..`, absolute, drive, `\`, control chars)
  *  - must be strictly inside `.anet/local-attachments/`
  *  - credential denylist (path + realpath + staged suffix + displayName)
- *  - optional `localNodeId` must match `expectedNodeId` when both are set
+ *  - MANDATORY `localNodeId` binding strictly equal to `expectedNodeId` (fail-closed)
  *  - segment-by-segment `lstatSync` rejects any symlink along the path or leaf
+ *  - hardlink guard (`nlink > 1` rejected to prevent `.env` hardlink bypass)
+ *  - size guard (`bytes <= maxBytes`, default 200 MiB)
  *  - `realpathSync` confirms strict containment under `.anet/local-attachments`
  *  - error strings NEVER include host absolute paths
  */
@@ -156,6 +226,7 @@ export function resolveInboundLocalAttachment(opts: {
   localNodeId?: string;
   expectedNodeId?: string;
   displayName?: string;
+  maxBytes?: number;
 }): InboundLocalResolveResult {
   const rel = normalizeLocalRelPath(opts.localRelPath);
   if (!rel) {
@@ -183,9 +254,26 @@ export function resolveInboundLocalAttachment(opts: {
     };
   }
 
+  // Blocker #9 — Mandatory node binding (fail-closed when either side is absent).
   const expectedNode = typeof opts.expectedNodeId === "string" ? opts.expectedNodeId.trim() : "";
   const claimedNode = typeof opts.localNodeId === "string" ? opts.localNodeId.trim() : "";
-  if (expectedNode && claimedNode && expectedNode !== claimedNode) {
+  if (!expectedNode) {
+    return {
+      ok: false,
+      kind: "security_reject",
+      code: "untrusted_local_path",
+      reason: "current node_id is required for local attachment resolution",
+    };
+  }
+  if (!claimedNode) {
+    return {
+      ok: false,
+      kind: "security_reject",
+      code: "untrusted_local_path",
+      reason: "local_node_id is required for local attachment resolution",
+    };
+  }
+  if (expectedNode !== claimedNode) {
     return {
       ok: false,
       kind: "node_mismatch",
@@ -193,6 +281,11 @@ export function resolveInboundLocalAttachment(opts: {
       reason: "local_node_id does not match current node",
     };
   }
+
+  const maxBytes =
+    typeof opts.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? Math.min(opts.maxBytes, LOCAL_ATTACHMENT_MAX_BYTES)
+      : LOCAL_ATTACHMENT_MAX_BYTES;
 
   let projectReal: string;
   try {
@@ -215,7 +308,7 @@ export function resolveInboundLocalAttachment(opts: {
     };
   }
 
-  // Segment-by-segment lstat check: zero symlinks anywhere under project_dir.
+  // Segment-by-segment lstat check: zero symlinks anywhere under project_dir, zero hardlinks on leaf.
   const segments = rel.split("/");
   let cur = projectReal;
   let leafSize = 0;
@@ -258,6 +351,23 @@ export function resolveInboundLocalAttachment(opts: {
           reason: "local attachment is not a regular file",
         };
       }
+      // Blocker #7 — Reject hardlinks (nlink > 1) to prevent `.env` → `.anet/local-attachments/..._photo.png` bypass.
+      if (typeof st.nlink === "number" && st.nlink > 1) {
+        return {
+          ok: false,
+          kind: "security_reject",
+          code: "untrusted_local_path",
+          reason: "hardlink rejected for local attachment",
+        };
+      }
+      if (st.size > maxBytes) {
+        return {
+          ok: false,
+          kind: "size_exceeded",
+          code: "size_exceeded",
+          reason: `local attachment size ${st.size} exceeds cap ${maxBytes} bytes`,
+        };
+      }
       leafSize = st.size;
     } else if (!st.isDirectory()) {
       return {
@@ -290,6 +400,34 @@ export function resolveInboundLocalAttachment(opts: {
       reason: "local_rel_path resolved outside controlled attachment root",
     };
   }
+  try {
+    const finalSt = statSync(fileReal);
+    if (typeof finalSt.nlink === "number" && finalSt.nlink > 1) {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "untrusted_local_path",
+        reason: "hardlink rejected for local attachment",
+      };
+    }
+    if (finalSt.size > maxBytes) {
+      return {
+        ok: false,
+        kind: "size_exceeded",
+        code: "size_exceeded",
+        reason: `local attachment size ${finalSt.size} exceeds cap ${maxBytes} bytes`,
+      };
+    }
+    leafSize = finalSt.size;
+  } catch {
+    return {
+      ok: false,
+      kind: "missing",
+      code: "not_found",
+      reason: "local attachment is no longer readable",
+    };
+  }
+
   const relReal = toPosixRelPath(path.relative(projectReal, fileReal));
   if (
     !isInboundLocalAttachmentRelPath(relReal) ||
@@ -308,12 +446,12 @@ export function resolveInboundLocalAttachment(opts: {
 
 export type OutboundLocalRelResult =
   | { ok: true; relPath: string; realPath: string }
-  | { ok: false; reason: "not_found" | "outside_project_dir" | "symlink" | "secret" | "not_regular" };
+  | { ok: false; reason: "not_found" | "outside_project_dir" | "symlink" | "hardlink" | "secret" | "not_regular" };
 
 /**
  * Compute a safe POSIX `local_rel_path` for an outbound file relative to
  * `projectDir`. Refuses files outside `projectDir`, symlinks along the path or
- * leaf, non-regular files, and credential denylist files.
+ * leaf, hardlinks (`nlink > 1`), non-regular files, and credential denylist files.
  */
 export function computeOutboundLocalRelPath(
   filePath: string,
@@ -326,13 +464,13 @@ export function computeOutboundLocalRelPath(
     return { ok: false, reason: "not_found" };
   }
 
-  // Check raw leaf symlink before realpath (prevents symlink inside projectDir
-  // from masquerading as a regular local_rel_path even if its target is also
-  // inside projectDir or outside).
   try {
     const rawLeaf = lstatSync(filePath);
     if (rawLeaf.isSymbolicLink()) return { ok: false, reason: "symlink" };
     if (!rawLeaf.isFile()) return { ok: false, reason: "not_regular" };
+    if (typeof rawLeaf.nlink === "number" && rawLeaf.nlink > 1) {
+      return { ok: false, reason: "hardlink" };
+    }
   } catch {
     return { ok: false, reason: "not_found" };
   }
@@ -351,8 +489,7 @@ export function computeOutboundLocalRelPath(
   const relPosix = normalizeLocalRelPath(toPosixRelPath(path.relative(projectReal, fileReal)));
   if (!relPosix) return { ok: false, reason: "outside_project_dir" };
 
-  // Also check raw path relative to projectDir (in case a parent dir inside
-  // projectDir was a symlink).
+  // Also check raw path relative to projectDir (in case a parent dir inside projectDir was a symlink).
   const resolvedInput = path.resolve(filePath);
   if (isStrictlyInsideDir(resolvedInput, projectReal)) {
     const rawRel = toPosixRelPath(path.relative(projectReal, resolvedInput));
@@ -368,7 +505,7 @@ export function computeOutboundLocalRelPath(
     }
   }
 
-  // Verify every segment from projectReal down to fileReal has zero symlinks.
+  // Verify every segment from projectReal down to fileReal has zero symlinks & leaf nlink === 1.
   let cur = projectReal;
   const segs = relPosix.split("/");
   for (let i = 0; i < segs.length; i++) {
@@ -376,8 +513,12 @@ export function computeOutboundLocalRelPath(
     try {
       const st = lstatSync(cur);
       if (st.isSymbolicLink()) return { ok: false, reason: "symlink" };
-      if (i === segs.length - 1 && !st.isFile()) return { ok: false, reason: "not_regular" };
-      if (i < segs.length - 1 && !st.isDirectory()) return { ok: false, reason: "not_regular" };
+      if (i === segs.length - 1) {
+        if (!st.isFile()) return { ok: false, reason: "not_regular" };
+        if (typeof st.nlink === "number" && st.nlink > 1) return { ok: false, reason: "hardlink" };
+      } else if (!st.isDirectory()) {
+        return { ok: false, reason: "not_regular" };
+      }
     } catch {
       return { ok: false, reason: "not_found" };
     }
@@ -392,28 +533,54 @@ export function computeOutboundLocalRelPath(
 }
 
 /**
- * Check whether an absolute file path matches the credential denylist relative
- * to any candidate root (or its own basename / `.anet` private file path).
- * Checks relative to each containing root so explicitly allowlisted media roots
- * (such as `~/.grok/images`) do not falsely block generated images, while still
- * blocking `.env*`, `secrets.env`, `*.pem`, `*.key`, `.anet/.../config.json*`,
- * `.ssh/`, `.git/`, etc.
+ * Only `~/.grok/images/<non-secret-file>` is an intentional generated-media
+ * exception inside `.grok/`. `.grok/sessions` and every other secret directory
+ * (`.codex`, `.claude`, `.ssh`, `.gnupg`, `.aws`, `.git`, `codex-home`) are
+ * ALWAYS blocked.
+ */
+function isAllowedGrokGeneratedImagePath(segsLower: readonly string[]): boolean {
+  const grokIdx = segsLower.lastIndexOf(".grok");
+  if (grokIdx < 0) return false;
+  // Must be `.../.grok/images/<file>` with no other secret dir anywhere in path.
+  if (segsLower[grokIdx + 1] !== "images") return false;
+  if (segsLower.length <= grokIdx + 2) return false;
+  for (let i = 0; i < segsLower.length; i++) {
+    if (i === grokIdx) continue;
+    if (UNCONDITIONAL_SECRET_DIRS.has(segsLower[i]!)) return false;
+  }
+  const base = segsLower[segsLower.length - 1]!;
+  return secretReasonFor(base, "") === null;
+}
+
+/**
+ * Check whether an absolute file path matches the credential denylist.
+ * Evaluates full path ancestors (including `.grok/sessions`, `.codex`, `.claude`,
+ * `.ssh`, `.gnupg`, `.aws`, `.git`, `codex-home`, `.anet/.../config.json*`) as
+ * well as basename rules aligned 1:1 with Rust `local_node_fs.rs`.
+ * Passing an allowlisted root like `~/.grok/sessions` NEVER weakens this check.
  */
 export function isPathSecretAgainstRoots(
   fileRealPath: string,
   roots: readonly string[],
 ): boolean {
   const fileRealPosix = toPosixRelPath(fileRealPath);
-  const base = fileRealPosix.split("/").pop() ?? "";
-  if (base && (secretReasonFor(base, "") !== null || base.toLowerCase().startsWith("secrets.env"))) return true;
-  // Always block `.anet` private files (config.json*, secrets.env*, vault-grants.json*, local-ipc.json*)
-  // regardless of which root was matched.
   const segsLower = fileRealPosix.split("/").filter(Boolean).map((s) => s.toLowerCase());
+  const base = segsLower[segsLower.length - 1] ?? "";
+  if (base && (secretReasonFor(base, "") !== null || base.startsWith("secrets.env"))) {
+    return true;
+  }
   if (
     segsLower.slice(0, -1).includes(".anet") &&
-    ANET_PRIVATE_BASENAME_PREFIXES.some((prefix) => base.toLowerCase().startsWith(prefix))
+    ANET_PRIVATE_BASENAME_PREFIXES.some((prefix) => base.startsWith(prefix))
   ) {
     return true;
+  }
+  // Check ALL ancestor directories on the real path (so `.grok/sessions`, `.ssh`, `.codex`,
+  // `.claude`, `.aws`, `.gnupg`, `.git`, `codex-home` cannot be bypassed even when a root points inside them).
+  if (segsLower.some((s) => UNCONDITIONAL_SECRET_DIRS.has(s))) {
+    if (!isAllowedGrokGeneratedImagePath(segsLower)) {
+      return true;
+    }
   }
   for (const r of roots) {
     let rootReal: string;
@@ -424,7 +591,9 @@ export function isPathSecretAgainstRoots(
     }
     if (isStrictlyInsideDir(fileRealPath, rootReal)) {
       const rel = toPosixRelPath(path.relative(rootReal, fileRealPath));
-      if (secretReasonFor(rel, "") !== null) return true;
+      if (secretReasonFor(rel, toPosixRelPath(rootReal)) !== null && !isAllowedGrokGeneratedImagePath(segsLower)) {
+        return true;
+      }
     }
   }
   return false;

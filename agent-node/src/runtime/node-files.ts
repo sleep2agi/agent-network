@@ -89,13 +89,14 @@ export function secretReasonFor(relPosix: string, rootAbs = ""): "secret" | null
   if (lower.length === 0) return null;
   for (const s of lower) if (SECRET_DIRS.has(s)) return "secret";
   const base = lower[lower.length - 1]!;
-  if (base.startsWith(".env")) return "secret";
-  if (SECRET_EXACT.has(base)) return "secret";
+  if (base.startsWith(".env") || base.endsWith(".env")) return "secret";
+  if (SECRET_EXACT.has(base) || base === ".pypirc") return "secret";
   if (base.endsWith(".npmrc") || base.endsWith(".netrc")) return "secret";
   if (base.startsWith("id_")) return "secret";
   if (base.startsWith("credentials")) return "secret";
-  if (/\.(pem|key|p12|pfx)$/.test(base)) return "secret";
+  if (/\.(pem|key|p12|pfx|jks|keystore)$/.test(base)) return "secret";
   if (ANET_PRIVATE_FILES.some((name) => base.startsWith(name)) && [...rootSegs, ...lower.slice(0, -1)].includes(".anet")) return "secret";
+  if (base.includes("secret") || base.includes("token") || base.includes("passwd") || base.includes("password")) return "secret";
   return null;
 }
 

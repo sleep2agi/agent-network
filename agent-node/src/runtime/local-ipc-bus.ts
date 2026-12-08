@@ -66,12 +66,13 @@ export function sanitizeLocalIpcAttachments(
     if (typeof item.name === "string" && item.name.length > 0) entry.name = item.name;
     if (typeof item.mime === "string" && item.mime.length > 0) entry.mime = item.mime;
     if (typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0) entry.size = item.size;
-    if (typeof item.local_rel_path === "string" && item.local_rel_path.length > 0) {
-      entry.local_rel_path = item.local_rel_path;
-    }
-    if (typeof item.local_only === "boolean") entry.local_only = item.local_only;
-    if (typeof item.local_node_id === "string" && item.local_node_id.length > 0) {
-      entry.local_node_id = item.local_node_id;
+    const relPath = typeof item.local_rel_path === "string" && item.local_rel_path.length > 0 ? item.local_rel_path : "";
+    const nodeId = typeof item.local_node_id === "string" && item.local_node_id.trim().length > 0 ? item.local_node_id.trim() : "";
+    // Blocker #9 — Never broadcast an unbound local_rel_path without a real local_node_id.
+    if (relPath && nodeId) {
+      entry.local_rel_path = relPath;
+      entry.local_node_id = nodeId;
+      if (typeof item.local_only === "boolean") entry.local_only = item.local_only;
     }
     if (!entry.file_id && !entry.local_rel_path) continue;
     out.push(entry);

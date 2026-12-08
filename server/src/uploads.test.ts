@@ -310,9 +310,16 @@ describe("validateAttachments", () => {
     }
   });
 
-  test("#6012 rejects unsafe local_rel_path or file_id-less non-local_only attachments", () => {
+  test("#6012 rejects unsafe local_rel_path, control chars, >200MB local_only, or file_id-less non-local_only attachments", () => {
     expect(validateAttachments([{ type: "file", local_rel_path: "reports/a.txt" }]).ok).toBe(false);
     expect(validateAttachments([{ type: "file", local_only: true }]).ok).toBe(false);
+    // > 200 MiB hard cap for local_only
+    expect(
+      validateAttachments([{ type: "file", local_only: true, local_rel_path: "videos/huge.mp4", size: 200 * 1024 * 1024 + 1 }]).ok,
+    ).toBe(false);
+    expect(
+      validateAttachments([{ type: "file", local_only: true, local_rel_path: "videos/max.mp4", size: 200 * 1024 * 1024 }]).ok,
+    ).toBe(true);
     for (const badPath of [
       "/etc/passwd",
       "../escape.txt",
@@ -321,6 +328,11 @@ describe("validateAttachments", () => {
       "reports\\a.txt",
       "~/a.txt",
       "a\0b.txt",
+      "a\nb.txt",
+      "a\rb.txt",
+      "a\tb.txt",
+      "a\x1fb.txt",
+      "a\x7fb.txt",
     ]) {
       expect(
         validateAttachments([{ type: "file", local_only: true, local_rel_path: badPath }]).ok,

@@ -84,6 +84,8 @@ export interface LocalIpcCapabilities {
   interrupt: boolean;
   stop: boolean;
   steer: boolean;
+  /** #6012 — indicates this agent-node supports local controlled `.anet/local-attachments/` and `local_rel_path`. */
+  localAttachments?: boolean;
 }
 
 export interface LocalIpcControlResult {
@@ -652,13 +654,17 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
         client.authTimer = null;
       }
       client.authenticated = true;
+      const caps = opts.capabilities();
       writeFrame(client.socket, {
         ...(id !== undefined ? { id } : {}),
         ok: true,
         version: LOCAL_IPC_PROTOCOL_VERSION,
         node_id: nodeId,
         runtime: opts.runtime,
-        capabilities: opts.capabilities(),
+        capabilities: {
+          ...caps,
+          localAttachments: caps.localAttachments ?? true,
+        },
       });
       return;
     }

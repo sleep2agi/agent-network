@@ -27,6 +27,7 @@
 // claude binary as a bundle asset, blowing up the published package size.
 // (The original cli.ts already uses `await import("@anthropic-ai/claude-agent-sdk")`
 // inside processWithClaude for the same reason — keep that pattern.)
+import { isAbsolute } from "node:path";
 import type { McpSdkServerConfigWithInstance, SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { renderTaskTrace, safeTaskTraceError, taskTraceEvent } from "./task-trace";
@@ -270,12 +271,14 @@ export async function createCommhubSdkMcpServer(
             : {};
           const alias = await resolveAlias();
           const nodeDir = opts?.nodeDir || process.env.ANET_NODE_DIR || undefined;
+          const rawProjectDir = (opts?.projectDir || process.env.ANET_PROJECT_DIR || "").trim();
+          const projectDir = rawProjectDir && isAbsolute(rawProjectDir) ? rawProjectDir : undefined;
           const result = await uploadControlledLocalFile(String(a.path ?? ""), {
             hubUrl,
             authToken: token || "",
             alias,
             nodeDir,
-            projectDir: opts?.projectDir || process.env.ANET_PROJECT_DIR || process.cwd(),
+            projectDir,
             nodeId: opts?.nodeId || process.env.ANET_NODE_ID || process.env.COMMHUB_NODE_ID || undefined,
             localFileMode: process.env.ANET_LOCAL_FILE_MODE === "local_only" ? "local_only" : undefined,
             allowedRoots: defaultControlledUploadRoots({

@@ -206,7 +206,12 @@ import {
 import { isTelemetrySchemaRejection, withoutOptionalTelemetry } from "./register-telemetry-fallback";
 import { resolveAcpIdleTimeout, resolveGrokAcpTimeout } from "./runtime/grok-build-acp/timeout-resolve";
 import { attachLocalFileLinks, type ReplyAttachment } from "./runtime/reply-file-links";
-import { resolveLocalFileMode, type LocalFileMode } from "./runtime/local-attachment-path";
+import {
+  LOCAL_ATTACHMENTS_MAX_COUNT,
+  resolveLocalFileMode,
+  sanitizeInboundLocalAttachments,
+  type LocalFileMode,
+} from "./runtime/local-attachment-path";
 import { claudeAttemptsDetail, codexTimeoutDetail } from "./runtime/sdk-timeout-detail";
 import { compactionPressure } from "./runtime/compaction-pressure";
 import {
@@ -2151,6 +2156,7 @@ if (NODE_ID && (nodeSecretsDir || NODE_DIR) && fileConfig.role !== "host_supervi
         interrupt: caps.turn_interrupt_capable,
         stop: caps.turn_interrupt_capable,
         steer: caps.turn_steer_capable,
+        localAttachments: true,
       };
     },
     onControl: ({ mode }) => executeLocalControl(mode),
@@ -7414,12 +7420,19 @@ function parseTaskMeta(msg: any): Record<string, unknown> | null {
 
 function collectInboundAttachmentDescriptors(meta: Record<string, unknown> | null): any[] {
   const combined: any[] = [];
-  if (Array.isArray(meta?.attachments)) combined.push(...meta.attachments);
-  // #6012 — Old Hub (.319) fallback: desktop client may stash local-only descriptors in meta.local_attachments.
-  if (Array.isArray(meta?.local_attachments)) combined.push(...meta.local_attachments);
+  if (Array.isArray(meta?.attachments)) {
+    combined.push(...meta.attachments.slice(0, LOCAL_ATTACHMENTS_MAX_COUNT));
+  }
+  // #6012 (Blocker #5 + #3) — Legacy Hub (.319) fallback: desktop client may place local-only descriptors
+  // in meta.local_attachments. Strictly cap at 20, validate POSIX `.anet/local-attachments/` path,
+  // mandatory `local_node_id === NODE_ID`, and `size <= 200 MiB` BEFORE touching the filesystem.
+  if (Array.isArray(meta?.local_attachments)) {
+    combined.push(...sanitizeInboundLocalAttachments(meta.local_attachments, NODE_ID));
+  }
   const seen = new Set<string>();
   const out: any[] = [];
   for (const a of combined) {
+    if (out.length >= LOCAL_ATTACHMENTS_MAX_COUNT) break;
     if (!a || typeof a !== "object" || Array.isArray(a)) continue;
     const hasRef =
       typeof a.file_id === "string"

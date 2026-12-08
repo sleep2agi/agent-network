@@ -391,11 +391,13 @@ export type TaskAttachment = {
   local_node_id?: string;
 };
 
+export const MAX_LOCAL_ONLY_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 const LOCAL_NODE_ID_REGEX = /^[A-Za-z0-9_.:-]{1,128}$/;
+const LOCAL_REL_PATH_CONTROL_RE = /[\x00-\x1f\x7f]/;
 
 function isValidLocalRelPath(raw: unknown): raw is string {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 1024) return false;
-  if (raw.includes("\0") || raw.includes("\\")) return false;
+  if (LOCAL_REL_PATH_CONTROL_RE.test(raw) || raw.includes("\\")) return false;
   if (raw.startsWith("/") || raw.startsWith("~") || /^[A-Za-z]:/.test(raw)) return false;
   const segs = raw.split("/").filter((s) => s !== "" && s !== ".");
   if (segs.length === 0 || segs.some((s) => s === "..")) return false;
@@ -472,7 +474,7 @@ export function validateAttachments(
       return { ok: false, error: `attachments[${i}].mime must be a string ≤ 100 chars` };
     }
     if (a.size !== undefined) {
-      const sizeLimit = isLocalOnlyWithoutFileId ? Number.MAX_SAFE_INTEGER : maxBytes;
+      const sizeLimit = isLocalOnlyWithoutFileId ? MAX_LOCAL_ONLY_ATTACHMENT_BYTES : maxBytes;
       if (typeof a.size !== "number" || !Number.isFinite(a.size) || a.size < 0 || a.size > sizeLimit) {
         return { ok: false, error: `attachments[${i}].size must be a non-negative number ≤ ${sizeLimit}` };
       }

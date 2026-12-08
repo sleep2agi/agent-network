@@ -53,6 +53,7 @@ import { probeDirectDownloadTarget } from "./direct-storage";
 import {
   isInboundLocalAttachmentRelPath,
   isSecretLocalAttachment,
+  LOCAL_ATTACHMENT_MAX_BYTES,
   normalizeLocalRelPath,
   resolveInboundLocalAttachment,
 } from "./local-attachment-path";
@@ -158,6 +159,9 @@ export async function resolveAttachmentToLocalPath(
 
   // Path 0 — #6012 controlled local direct attachment (.anet/local-attachments/...)
   if (typeof attachment.local_rel_path === "string" && attachment.local_rel_path.length > 0) {
+    const localMaxBytes = deps.maxBytes !== undefined
+      ? Math.min(deps.maxBytes, LOCAL_ATTACHMENT_MAX_BYTES)
+      : LOCAL_ATTACHMENT_MAX_BYTES;
     if (deps.projectDir) {
       const localRes = resolveInboundLocalAttachment({
         projectDir: deps.projectDir,
@@ -165,6 +169,7 @@ export async function resolveAttachmentToLocalPath(
         localNodeId: attachment.local_node_id,
         expectedNodeId: deps.nodeId,
         displayName: attachment.name,
+        maxBytes: localMaxBytes,
       });
       if (localRes.ok) {
         return {
@@ -175,8 +180,9 @@ export async function resolveAttachmentToLocalPath(
           source: "local",
         };
       }
-      if (localRes.kind === "security_reject") {
-        // Never fall through on path injection, symlink escape, or credential denylist hits.
+      if (localRes.kind === "security_reject" || localRes.kind === "size_exceeded") {
+        // Never fall through on path injection, symlink/hardlink escape, missing node_id,
+        // credential denylist hits, or size_exceeded.
         return { ok: false, code: localRes.code, error: localRes.reason };
       }
       // File missing on this host or staged on another node: fall back to Hub file_id if available.
@@ -184,12 +190,16 @@ export async function resolveAttachmentToLocalPath(
         return { ok: false, code: localRes.code, error: localRes.reason };
       }
     } else {
-      // Even without projectDir, reject malformed / outside-root / secret local_rel_path loudly.
+      // Even without projectDir, reject malformed / outside-root / secret / unbound local_rel_path loudly.
       const normalized = normalizeLocalRelPath(attachment.local_rel_path);
+      const claimedNode = typeof attachment.local_node_id === "string" ? attachment.local_node_id.trim() : "";
+      const expectedNode = typeof deps.nodeId === "string" ? deps.nodeId.trim() : "";
       if (
         !normalized ||
         !isInboundLocalAttachmentRelPath(normalized) ||
-        isSecretLocalAttachment(normalized, "", attachment.name)
+        isSecretLocalAttachment(normalized, "", attachment.name) ||
+        !claimedNode ||
+        !expectedNode
       ) {
         return {
           ok: false,

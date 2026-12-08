@@ -1,16 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   computeOutboundLocalRelPath,
   isInboundLocalAttachmentRelPath,
+  isPathSecretAgainstRoots,
   isSecretLocalAttachment,
+  LOCAL_ATTACHMENT_MAX_BYTES,
+  LOCAL_ATTACHMENTS_MAX_COUNT,
   LOCAL_ATTACHMENTS_SUBDIR,
   normalizeLocalRelPath,
   resolveInboundLocalAttachment,
   resolveLocalFileMode,
+  sanitizeInboundLocalAttachments,
   toPosixRelPath,
 } from "./local-attachment-path";
 import { resolveAttachmentToLocalPath } from "./fetch-attachment";
@@ -46,7 +50,7 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
     expect(isInboundLocalAttachmentRelPath("reports/photo.png")).toBe(false);
   });
 
-  test("rejects absolute, drive-prefixed, traversal, backslash, tilde, and NUL paths", () => {
+  test("rejects absolute, drive-prefixed, traversal, backslash, tilde, and ASCII control chars", () => {
     for (const bad of [
       "",
       "/etc/passwd",
@@ -56,18 +60,31 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
       ".anet/local-attachments/../../.env",
       ".anet/local-attachments/20261208\\a.png",
       ".anet/local-attachments/a\0b.png",
+      ".anet/local-attachments/a\nb.png",
+      ".anet/local-attachments/a\rb.png",
+      ".anet/local-attachments/a\tb.png",
+      ".anet/local-attachments/a\x7fb.png",
       "../outside.png",
     ]) {
       expect(normalizeLocalRelPath(bad)).toBeNull();
     }
   });
 
-  test("credential denylist blocks .env*, secrets.env, *.pem, *.key, .anet config.json, and staged copies", () => {
+  test("credential denylist 1:1 aligns with Rust local_node_fs.rs (token/password/secret/.jks/.keystore/.pypirc/*.env/.grok/sessions)", () => {
     for (const secretPath of [
       ".env",
       ".env.production",
+      "prod.env",
       "sub/.env.local",
       "secrets.env",
+      "token.txt",
+      "api_token.json",
+      "db_password.txt",
+      "user_passwd.csv",
+      "my_secret_notes.md",
+      "certs/trust.jks",
+      "certs/release.keystore",
+      ".pypirc",
       "tls/server.pem",
       "tls/private.key",
       ".anet/nodes/pigeon/config.json",
@@ -75,16 +92,53 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
       ".anet/nodes/pigeon/local-ipc.json",
       ".anet/nodes/pigeon/vault-grants.json",
       ".ssh/id_rsa",
+      ".grok/sessions/session.json",
       ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_.env",
       ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_secrets.env",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_token.txt",
       ".anet/local-attachments/20261208/abc12345_config.json",
       ".anet/local-attachments/20261208/abc12345_server.key",
+      ".anet/local-attachments/20261208/abc12345_release.jks",
     ]) {
       expect(isSecretLocalAttachment(secretPath)).toBe(true);
     }
     expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_photo.png")).toBe(false);
     expect(isSecretLocalAttachment("reports/README.md")).toBe(false);
     expect(isSecretLocalAttachment("docs/config-guide.md")).toBe(false);
+  });
+
+  test("Blocker #5 + #3: sanitizeInboundLocalAttachments enforces max 20 cap, mandatory node_id match, <=200MB, and valid rel path", () => {
+    const manyValid = Array.from({ length: 25 }, (_, i) => ({
+      type: "file",
+      name: `img_${i}.png`,
+      local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/abc_${i}.png`,
+      local_node_id: "n_self",
+      size: 1024,
+      local_only: true,
+    }));
+    const capped = sanitizeInboundLocalAttachments(manyValid, "n_self");
+    expect(capped).toHaveLength(LOCAL_ATTACHMENTS_MAX_COUNT);
+    expect(capped[0]!.local_rel_path).toBe(`${LOCAL_ATTACHMENTS_SUBDIR}/20261208/abc_0.png`);
+
+    // Filters out invalid entries BEFORE touching disk
+    const mixed = [
+      { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/ok.png`, local_node_id: "n_self", size: 500 },
+      // missing local_node_id → dropped
+      { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/no_node.png`, size: 500 },
+      // wrong local_node_id → dropped
+      { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/other_node.png`, local_node_id: "n_other", size: 500 },
+      // > 200 MiB → dropped
+      { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/too_big.bin`, local_node_id: "n_self", size: LOCAL_ATTACHMENT_MAX_BYTES + 1 },
+      // outside .anet/local-attachments/ → dropped
+      { local_rel_path: "reports/README.md", local_node_id: "n_self", size: 100 },
+      // credential file → dropped
+      { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/abc_token.txt`, local_node_id: "n_self", size: 100 },
+      // control char → dropped
+      { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/a\nb.png`, local_node_id: "n_self", size: 100 },
+    ];
+    expect(sanitizeInboundLocalAttachments(mixed, "n_self")).toEqual([mixed[0]]);
+    // Missing expectedNodeId → fail closed
+    expect(sanitizeInboundLocalAttachments(mixed, "")).toEqual([]);
   });
 
   test("resolveLocalFileMode prioritizes task meta over env and defaults to dual", () => {
@@ -137,7 +191,7 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
     expect(fetchCalls).toBe(0);
   });
 
-  test("supports >12 MiB local-only inbound file without Hub download", async () => {
+  test("supports >12 MiB local-only inbound file up to maxBytes and rejects files exceeding maxBytes", async () => {
     const projectDir = join(workRoot, "proj-big");
     const stagedDir = join(projectDir, ".anet", "local-attachments", "20261208");
     mkdirSync(stagedDir, { recursive: true });
@@ -146,15 +200,18 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
     writeFileSync(join(stagedDir, "big_13mb.pdf"), Buffer.alloc(bigSize, 0x41));
 
     let fetchCalls = 0;
+    const fakeFetch = (async () => { fetchCalls++; return new Response("", { status: 500 }); }) as any;
+
+    // Default inbound local cap (200 MiB) allows 13 MiB local-only file with zero Hub download
     const r = await resolveAttachmentToLocalPath(
-      { type: "file", name: "big.pdf", mime: "application/pdf", size: bigSize, local_rel_path: rel, local_only: true },
+      { type: "file", name: "big.pdf", mime: "application/pdf", size: bigSize, local_rel_path: rel, local_only: true, local_node_id: "n_big" },
       {
         hubUrl: "http://hub.test",
         authToken: "ntok_1",
         cacheDir: join(workRoot, "cache"),
         projectDir,
-        maxBytes: 12 * 1024 * 1024,
-        fetch: (async () => { fetchCalls++; return new Response("", { status: 500 }); }) as any,
+        nodeId: "n_big",
+        fetch: fakeFetch,
       },
     );
     expect(r.ok).toBe(true);
@@ -163,6 +220,107 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
       expect(r.source).toBe("local");
     }
     expect(fetchCalls).toBe(0);
+
+    // Explicit maxBytes cap is strictly enforced on inbound local disk read (prevents OOM)
+    const rOver = await resolveAttachmentToLocalPath(
+      { type: "file", name: "big.pdf", mime: "application/pdf", size: bigSize, local_rel_path: rel, local_only: true, local_node_id: "n_big" },
+      {
+        hubUrl: "http://hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "cache"),
+        projectDir,
+        nodeId: "n_big",
+        maxBytes: 4 * 1024 * 1024,
+        fetch: fakeFetch,
+      },
+    );
+    expect(rOver.ok).toBe(false);
+    if (!rOver.ok) expect(rOver.code).toBe("size_exceeded");
+    expect(fetchCalls).toBe(0);
+  });
+
+  test("Blocker #9: missing local_node_id or missing expectedNodeId fails closed without reading disk or calling Hub", async () => {
+    const projectDir = join(workRoot, "proj-node-bind");
+    const stagedDir = join(projectDir, ".anet", "local-attachments", "20261208");
+    mkdirSync(stagedDir, { recursive: true });
+    const rel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/bound.png`;
+    writeFileSync(join(stagedDir, "bound.png"), Buffer.from("PNG"));
+
+    let fetchCalls = 0;
+    const fakeFetch: typeof fetch = async () => { fetchCalls++; return new Response("nope", { status: 200 }); };
+
+    // Missing local_node_id on attachment
+    const rNoClaim = await resolveAttachmentToLocalPath(
+      { type: "file", name: "bound.png", mime: "image/png", local_rel_path: rel, local_only: true },
+      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "c1"), projectDir, nodeId: "n_self", fetch: fakeFetch },
+    );
+    expect(rNoClaim.ok).toBe(false);
+    if (!rNoClaim.ok) expect(rNoClaim.code).toBe("untrusted_local_path");
+
+    // Missing current nodeId in deps
+    const rNoSelf = await resolveAttachmentToLocalPath(
+      { type: "file", name: "bound.png", mime: "image/png", local_rel_path: rel, local_only: true, local_node_id: "n_self" },
+      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "c2"), projectDir, fetch: fakeFetch },
+    );
+    expect(rNoSelf.ok).toBe(false);
+    if (!rNoSelf.ok) expect(rNoSelf.code).toBe("untrusted_local_path");
+    expect(fetchCalls).toBe(0);
+  });
+
+  test("Blocker #7: rejects hardlink bypass (nlink > 1) on both inbound and outbound local attachments", async () => {
+    const projectDir = join(workRoot, "proj-hardlink");
+    const stagedDir = join(projectDir, ".anet", "local-attachments", "20261208");
+    mkdirSync(stagedDir, { recursive: true });
+    const envSecret = join(projectDir, ".env");
+    writeFileSync(envSecret, "TOP_SECRET=12345");
+    const hardlinkInbound = join(stagedDir, "abc12345_photo.png");
+    linkSync(envSecret, hardlinkInbound);
+
+    // Inbound hardlink rejected
+    const rIn = await resolveAttachmentToLocalPath(
+      {
+        type: "file",
+        name: "photo.png",
+        mime: "image/png",
+        local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/abc12345_photo.png`,
+        local_only: true,
+        local_node_id: "n_hl",
+      },
+      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "c_hl"), projectDir, nodeId: "n_hl" },
+    );
+    expect(rIn.ok).toBe(false);
+    if (!rIn.ok) {
+      expect(rIn.code).toBe("untrusted_local_path");
+      expect(rIn.error).toContain("hardlink");
+      expect(rIn.error).not.toContain(projectDir);
+    }
+
+    // Outbound hardlink rejected in computeOutboundLocalRelPath, reply-file-links, and controlled-upload
+    const hardlinkOutbound = join(projectDir, "innocent.txt");
+    linkSync(envSecret, hardlinkOutbound);
+    expect(computeOutboundLocalRelPath(hardlinkOutbound, projectDir)).toEqual({ ok: false, reason: "hardlink" });
+
+    let uploadCalls = 0;
+    const rOut = await attachLocalFileLinks(`[报告](${hardlinkOutbound})`, {
+      roots: [projectDir],
+      projectDir,
+      nodeId: "n_hl",
+      upload: async () => { uploadCalls++; return { file_id: "bad", name: "innocent.txt", mime: "text/plain", size: 10 }; },
+    });
+    expect(uploadCalls).toBe(0);
+    expect(rOut.attachments).toEqual([]);
+    expect(rOut.failed).toBe(1);
+    expect(rOut.text).not.toContain(projectDir);
+
+    const rCtrl = await uploadControlledLocalFile(hardlinkOutbound, {
+      hubUrl: "http://hub.test",
+      authToken: "ntok_1",
+      projectDir,
+      nodeId: "n_hl",
+      allowedRoots: [projectDir],
+    });
+    expect(rCtrl.ok).toBe(false);
+    if (!rCtrl.ok) expect(rCtrl.error).toBe("path_untrusted");
   });
 
   test("falls back to Hub file_id when local file is missing or belongs to another node_id", async () => {
@@ -180,9 +338,9 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
       return new Response(hubBytes, { status: 200, headers: { "Content-Length": String(hubBytes.length) } });
     };
 
-    // Missing locally → fallback to Hub
+    // Missing locally → fallback to Hub (with valid matching local_node_id)
     const rMissing = await resolveAttachmentToLocalPath(
-      { type: "file", file_id: "fallbackid1234", name: "missing.png", mime: "image/png", local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/absent.png` },
+      { type: "file", file_id: "fallbackid1234", name: "missing.png", mime: "image/png", local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/absent.png`, local_node_id: "n_b" },
       { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "cache1"), projectDir, nodeId: "n_b", fetch: fakeFetch },
     );
     expect(rMissing.ok).toBe(true);
@@ -239,13 +397,17 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
     ];
 
     for (const att of attacks) {
-      const r = await resolveAttachmentToLocalPath(att, {
-        hubUrl: "http://hub.test",
-        authToken: "ntok_1",
-        cacheDir: join(workRoot, "cache"),
-        projectDir,
-        fetch: fakeFetch,
-      });
+      const r = await resolveAttachmentToLocalPath(
+        { ...att, local_node_id: "n_sec" },
+        {
+          hubUrl: "http://hub.test",
+          authToken: "ntok_1",
+          cacheDir: join(workRoot, "cache"),
+          projectDir,
+          nodeId: "n_sec",
+          fetch: fakeFetch,
+        },
+      );
       expect(r.ok).toBe(false);
       if (!r.ok) {
         expect(r.code).toBe("untrusted_local_path");
@@ -415,9 +577,67 @@ describe("#6012 outbound reply-file-links & controlled-upload", () => {
     expect(uploadCalls).toBe(0);
     expect(res.attachments).toEqual([]);
     expect(res.failed).toBe(4);
+    // Blocker #6 — Rejected reply links NEVER leak host absolute paths
+    expect(res.text).not.toContain(projectDir);
+    expect(res.text).not.toContain(workRoot);
+    expect(res.text).toContain("文件 .env");
     expect(computeOutboundLocalRelPath(envFile, projectDir)).toEqual({ ok: false, reason: "secret" });
     expect(computeOutboundLocalRelPath(cfgFile, projectDir)).toEqual({ ok: false, reason: "secret" });
     expect(computeOutboundLocalRelPath(symInside, projectDir)).toEqual({ ok: false, reason: "symlink" });
+
+    // Blocker #8 — .grok/sessions is hard-blocked even when explicitly listed in allowedRoots,
+    // while ~/.grok/images/<normal.png> stays allowed for generated images.
+    const fakeHome = join(workRoot, "home-grok");
+    const grokSessions = join(fakeHome, ".grok", "sessions");
+    const grokImages = join(fakeHome, ".grok", "images");
+    mkdirSync(grokSessions, { recursive: true });
+    mkdirSync(grokImages, { recursive: true });
+    const sessionFile = join(grokSessions, "session.json");
+    const genImg = join(grokImages, "gen.png");
+    writeFileSync(sessionFile, "{\"auth\":\"secret\"}");
+    writeFileSync(genImg, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    expect(isPathSecretAgainstRoots(realpathSync(sessionFile), [grokSessions])).toBe(true);
+    expect(isPathSecretAgainstRoots(realpathSync(genImg), [grokImages])).toBe(false);
+
+    const grokSessionUpload = await uploadControlledLocalFile(sessionFile, {
+      hubUrl: "http://hub.test",
+      authToken: "ntok_1",
+      allowedRoots: [grokSessions],
+      nodeId: "n_pigeon2",
+      fetch: (async () => { throw new Error("must not upload .grok/sessions"); }) as any,
+    });
+    expect(grokSessionUpload.ok).toBe(false);
+    if (!grokSessionUpload.ok) expect(grokSessionUpload.error).toBe("path_untrusted");
+
+    // Outbound >200 MiB hard cap rejected on both reply-file-links and controlled-upload (sparse file = 0 disk cost)
+    const sparseOver = join(projectDir, "over200m.bin");
+    writeFileSync(sparseOver, Buffer.from("x"));
+    truncateSync(sparseOver, LOCAL_ATTACHMENT_MAX_BYTES + 1);
+    const overReply = await attachLocalFileLinks(`[超大](${sparseOver})`, {
+      roots: [projectDir],
+      projectDir,
+      nodeId: "n_pigeon2",
+      upload: async () => { throw new Error("must not upload >200MiB"); },
+    });
+    expect(overReply.attachments).toEqual([]);
+    expect(overReply.failed).toBe(1);
+    expect(overReply.text).not.toContain(projectDir);
+
+    const overCtrl = await uploadControlledLocalFile(sparseOver, {
+      hubUrl: "http://hub.test",
+      authToken: "ntok_1",
+      projectDir,
+      nodeId: "n_pigeon2",
+      allowedRoots: [projectDir],
+      localFileMode: "local_only",
+    });
+    expect(overCtrl.ok).toBe(false);
+    if (!overCtrl.ok) expect(overCtrl.error).toBe("payload_too_large");
+
+    // upload-file-mcp-stdio.ts must NOT blindly fall back to process.cwd()
+    const stdioSrc = readFileSync(join(import.meta.dir, "..", "upload-file-mcp-stdio.ts"), "utf8");
+    expect(stdioSrc).not.toContain("process.env.ANET_PROJECT_DIR || process.cwd()");
 
     // controlled-upload also blocks credential files and supports >maxBytes local_only inside projectDir
     const denied = await uploadControlledLocalFile(envFile, {
@@ -496,9 +716,15 @@ describe("#6012 local-ipc-server task_completed attachment passthrough", () => {
       },
     ]);
     expect("path" in out[0]!).toBe(false);
+    // Unbound local_rel_path (missing local_node_id) is dropped from IPC broadcast (Blocker #9)
+    expect(
+      sanitizeLocalIpcAttachments([
+        { type: "file", name: "unbound.mp4", local_rel_path: "videos/unbound.mp4", local_only: true },
+      ]),
+    ).toEqual([]);
   });
 
-  test("broadcasts task_completed with local_rel_path / local_only / local_node_id intact over Unix socket", async () => {
+  test("Blocker #2 + task_completed: hello advertises capabilities.localAttachments=true and broadcasts task_completed intact", async () => {
     if (process.platform === "win32") return;
     const ipcHome = mkdtempSync(join(tmpdir(), "anet-ipc-6012-"));
     const nodeDir = join(ipcHome, "node");
@@ -563,6 +789,10 @@ describe("#6012 local-ipc-server task_completed attachment passthrough", () => {
         });
         sock.on("error", (err) => { clearTimeout(timer); reject(err); });
       });
+
+      const hello = frames.find((f) => f.id === 1 && f.ok === true);
+      expect(hello).toBeDefined();
+      expect(hello.capabilities?.localAttachments).toBe(true);
 
       const ev = frames.find((f) => f.type === "event" && f.kind === "task_completed");
       expect(ev).toBeDefined();
