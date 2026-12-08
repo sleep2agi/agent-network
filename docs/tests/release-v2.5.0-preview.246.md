@@ -14,3 +14,17 @@
 
 - PR `#4088`（`c757dd48`）GitHub CI **38/38 全绿 / 52 skipped / 0 failure**；
 - `通信欧` 终审零 blocker 放行，本地 100 条定向单测（`antigravity` 23 / `grok-build-acp` 63 / `acp-runner` 14）与 `通信鸽2号` 148 条回归单测全过（含跨 `CURRENT_TASK_ID` Turn 2 `reusedWarmSession === true` + 仅 spawn 1 次 + 子进程无过期 `CURRENT_TASK_ID` 硬断言）。
+
+## Install
+
+```bash
+npm install -g @sleep2agi/agent-node@2.5.0-preview.246
+```
+
+## Upgrade
+
+```bash
+npm install -g @sleep2agi/agent-node@2.5.0-preview.246
+```
+
+按 `admin` 指定首批节点名单灰度升级并仅重启目标节点进程即可生效，向后兼容既有配置与会话，不触发全量节点升级。
