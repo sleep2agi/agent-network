@@ -7813,7 +7813,16 @@ return Bun.serve({
       const metaWithParent = body.parent_task_id
         ? { ...(mergedMeta && typeof mergedMeta === "object" ? mergedMeta : {}), parent_source: "explicit" }
         : mergedMeta;
-      const metaJson = normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin));
+      const targetOwnerRow = targetNodeId
+        ? db.get<{ owner_user_id: string | null }>("SELECT owner_user_id FROM nodes WHERE node_id = ?1", [targetNodeId])
+        : null;
+      const senderIsNodeOwner =
+        authOrigin !== "user"
+          ? false
+          : targetOwnerRow?.owner_user_id
+            ? restAuth?.userId === targetOwnerRow.owner_user_id
+            : undefined;
+      const metaJson = normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin, { senderIsNodeOwner }));
 
       // Client-request-id idempotency, mirroring the MCP `send_task` tool
       // (tools.ts). The app/Dashboard mint one `meta.client_request_id` per

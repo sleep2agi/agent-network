@@ -318,6 +318,59 @@ export function resolveLocalFileMode(
   return "dual";
 }
 
+export interface InboundTaskMessageLike {
+  type?: string;
+  from_session?: string;
+  meta?: unknown;
+  meta_json?: string | null;
+}
+
+function parseInboundMessageMeta(msg: InboundTaskMessageLike | null | undefined): Record<string, unknown> | null {
+  if (!msg || typeof msg !== "object") return null;
+  if (msg.meta && typeof msg.meta === "object" && !Array.isArray(msg.meta)) {
+    return msg.meta as Record<string, unknown>;
+  }
+  if (typeof msg.meta_json === "string" && msg.meta_json.length > 0) {
+    try {
+      const parsed = JSON.parse(msg.meta_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch { /* ignore malformed meta_json */ }
+  }
+  return null;
+}
+
+/**
+ * #6012 follow-up — Determine whether an inbound Hub task was authenticated as
+ * sent by this node's human owner (never trusting spoofable fields like
+ * `from_session`).
+ *
+ * Trust rules (fail-closed):
+ *  - Message type must be `task` or `broadcast` (never `reply` / `message`).
+ *  - Hub-stamped `meta.auth_origin` MUST equal `"user"` (Hub overwrites this
+ *    from token facts: peer agent `ntok_` always receives `"node"`, scheduler
+ *    receives `"hub_scheduler"`, unauthenticated receives `"legacy"`).
+ *  - When Hub also stamps `meta.sender_is_node_owner` (boolean, server-verified
+ *    against `nodes.owner_user_id`), it MUST equal `true` (rejecting non-owner
+ *    humans in multi-user networks). When absent (older Hub `.319` rolling
+ *    compat), server-stamped `auth_origin === "user"` suffices.
+ */
+export function isTrustedInboundLocalOwnerMessage(
+  msg: InboundTaskMessageLike | null | undefined,
+): boolean {
+  if (!msg || typeof msg !== "object") return false;
+  const msgType = msg.type ?? "task";
+  if (msgType !== "task" && msgType !== "broadcast") return false;
+  const meta = parseInboundMessageMeta(msg);
+  if (!meta) return false;
+  if (meta.auth_origin !== "user") return false;
+  if (typeof meta.sender_is_node_owner === "boolean") {
+    return meta.sender_is_node_owner === true;
+  }
+  return true;
+}
+
 export type InboundLocalResolveResult =
   | { ok: true; localPath: string; relPath: string; bytes: number }
   | { ok: false; kind: "security_reject"; code: "untrusted_local_path"; reason: string }
@@ -347,6 +400,10 @@ export function resolveInboundLocalAttachment(opts: {
   expectedNodeId?: string;
   displayName?: string;
   maxBytes?: number;
+  /** #6012 follow-up — true when Hub-authenticated sender is this node's human owner (fail-closed default: false). */
+  trustedOwnerSender?: boolean;
+  /** #6012 follow-up — optional check returning true iff `relPath` was previously issued in this node's own `reply-index.json`. */
+  isInOwnReplyIndex?: (relPath: string) => boolean;
 }): InboundLocalResolveResult {
   const rel = normalizeLocalRelPath(opts.localRelPath);
   if (!rel) {
@@ -399,6 +456,20 @@ export function resolveInboundLocalAttachment(opts: {
       kind: "node_mismatch",
       code: "untrusted_local_path",
       reason: "local_node_id does not match current node",
+    };
+  }
+
+  // #6012 follow-up — Trusted-source boundary (fail-closed BEFORE touching the target staging file on disk):
+  // Only allow local staging direct-read when the task came from this node's human owner OR
+  // the exact normalized `local_rel_path` was previously issued in this node's own `reply-index.json`.
+  const trustedByOwner = opts.trustedOwnerSender === true;
+  const trustedByReplyIndex = !trustedByOwner && opts.isInOwnReplyIndex?.(rel) === true;
+  if (!trustedByOwner && !trustedByReplyIndex) {
+    return {
+      ok: false,
+      kind: "security_reject",
+      code: "untrusted_local_path",
+      reason: "local_rel_path rejected: untrusted sender (requires node owner or own reply-index)",
     };
   }
 

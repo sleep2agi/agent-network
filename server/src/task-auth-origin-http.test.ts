@@ -10,6 +10,8 @@ let server: any;
 let base = "";
 let userToken = "";
 let userName = "";
+let otherUserToken = "";
+let otherUserName = "";
 let nodeToken = "";
 let networkId = "";
 const TARGET = `auth-origin-http-target-${process.pid}`;
@@ -29,6 +31,17 @@ beforeAll(async () => {
   userToken = registered.token!;
   networkId = registered.network_id!;
   const userId = db.get<{ user_id: string }>("SELECT user_id FROM users WHERE username = ?1", [username])!.user_id;
+  const otherUsername = `auth_origin_other_${Date.now()}`;
+  otherUserName = otherUsername;
+  const otherReg = register(otherUsername, "AuthOriginTest123!", undefined, "seed");
+  expect(otherReg.ok).toBe(true);
+  otherUserToken = otherReg.token!;
+  const otherUserId = db.get<{ user_id: string }>("SELECT user_id FROM users WHERE username = ?1", [otherUsername])!.user_id;
+  db.run(
+    `INSERT OR IGNORE INTO network_members (network_id, user_id, role, joined_at)
+     VALUES (?1, ?2, 'member', datetime('now'))`,
+    [networkId, otherUserId],
+  );
   const minted = createNetworkTokenForNode(userId, networkId, "auth-origin-node");
   expect(minted.ok).toBe(true);
   nodeToken = minted.token!;
@@ -38,9 +51,9 @@ beforeAll(async () => {
     [TARGET_RESUME_ID, TARGET, TARGET_NODE_ID, networkId],
   );
   db.run(
-    `INSERT INTO nodes (node_id, node_name, alias, network_id, created_at, updated_at, lifecycle_state)
-     VALUES (?1, ?2, ?2, ?3, datetime('now'), datetime('now'), 'active')`,
-    [TARGET_NODE_ID, TARGET, networkId],
+    `INSERT INTO nodes (node_id, node_name, alias, network_id, owner_user_id, created_at, updated_at, lifecycle_state)
+     VALUES (?1, ?2, ?2, ?3, ?4, datetime('now'), datetime('now'), 'active')`,
+    [TARGET_NODE_ID, TARGET, networkId, userId],
   );
   const mod: any = await import("./server.js");
   server = mod.bootServer({ port: 0, hostname: "127.0.0.1" });
@@ -52,7 +65,8 @@ afterAll(() => {
   try { rmSync(PRIVATE_DB_DIR, { recursive: true, force: true }); } catch {}
 });
 
-async function postTask(token: string, from: string, marker: string) {
+async function postTask(token: string, from: string, marker: string, extraMeta: Record<string, unknown> = {}) {
+  const suffix = marker.endsWith("user") ? "1" : marker.endsWith("other") ? "3" : "2";
   const response = await fetch(`${base}/api/task`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -63,8 +77,9 @@ async function postTask(token: string, from: string, marker: string) {
       task: marker,
       meta: {
         source: "dashboard-chat",
-        client_request_id: `dreq_${"a".repeat(31)}${marker.endsWith("user") ? "1" : "2"}`,
+        client_request_id: `dreq_${"a".repeat(31)}${suffix}`,
         auth_origin: "user",
+        ...extraMeta,
       },
     }),
   });
@@ -81,13 +96,21 @@ async function postTask(token: string, from: string, marker: string) {
 }
 
 describe("POST /api/task server-authenticated origin", () => {
-  test("user token stamps user even when the client supplied another fact", async () => {
-    const meta = await postTask(userToken, userName, "origin-user");
+  test("user token stamps user and sender_is_node_owner=true for the node owner", async () => {
+    const meta = await postTask(userToken, userName, "origin-user", { sender_is_node_owner: false });
     expect(meta.auth_origin).toBe("user");
+    expect(meta.sender_is_node_owner).toBe(true);
   });
 
-  test("node token cannot spoof Dashboard trust through REST metadata", async () => {
-    const meta = await postTask(nodeToken, "auth-origin-node", "origin-node");
+  test("non-owner human user cannot spoof sender_is_node_owner=true", async () => {
+    const meta = await postTask(otherUserToken, otherUserName, "origin-other", { sender_is_node_owner: true });
+    expect(meta.auth_origin).toBe("user");
+    expect(meta.sender_is_node_owner).toBe(false);
+  });
+
+  test("node token cannot spoof Dashboard trust or node ownership through REST metadata", async () => {
+    const meta = await postTask(nodeToken, "auth-origin-node", "origin-node", { sender_is_node_owner: true });
     expect(meta.auth_origin).toBe("node");
+    expect(meta.sender_is_node_owner).toBe(false);
   });
 });

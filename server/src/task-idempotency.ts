@@ -67,7 +67,12 @@ function logicalRequestMeta(value: string | null): unknown {
   // 不排除它会让幂等重放失败：第一次调用可能没有可推断的父任务（不带该字段），
   // 重放时上一条已经是 delivered（推断命中 ⇒ 带 parent_source:"inferred"），
   // 于是同一请求被判成 idempotency_conflict。test1210 抓到的就是这个。
-  const { auth_origin: _authOrigin, parent_source: _parentSource, ...logical } = parsed as Record<string, unknown>;
+  const {
+    auth_origin: _authOrigin,
+    parent_source: _parentSource,
+    sender_is_node_owner: _senderIsNodeOwner,
+    ...logical
+  } = parsed as Record<string, unknown>;
   return logical;
 }
 

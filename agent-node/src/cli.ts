@@ -207,6 +207,7 @@ import { isTelemetrySchemaRejection, withoutOptionalTelemetry } from "./register
 import { resolveAcpIdleTimeout, resolveGrokAcpTimeout } from "./runtime/grok-build-acp/timeout-resolve";
 import { attachLocalFileLinks, type ReplyAttachment } from "./runtime/reply-file-links";
 import {
+  isTrustedInboundLocalOwnerMessage,
   mergeInboundAttachmentDescriptors,
   resolveLocalFileMode,
   type LocalFileMode,
@@ -7443,7 +7444,10 @@ function collectInboundAttachmentDescriptors(meta: Record<string, unknown> | nul
  *  via Hub `/api/files/<id>`, then trusted host-local `path`. Drops attachments that fail to
  *  resolve (with sanitized warn, never exposing host absolute paths) so a partial failure
  *  doesn't crash the turn. */
-async function resolveAttachmentDescriptorsList(descriptors: readonly any[]): Promise<string[]> {
+async function resolveAttachmentDescriptorsList(
+  descriptors: readonly any[],
+  trustedLocalAttachmentSender = false,
+): Promise<string[]> {
   if (descriptors.length === 0) return [];
   const { resolveAttachmentToLocalPath } = await import("./runtime/fetch-attachment.js");
   // Cache lives under the user's home, keyed by alias — mirrors
@@ -7461,6 +7465,7 @@ async function resolveAttachmentDescriptorsList(descriptors: readonly any[]): Pr
         cacheDir,
         projectDir,
         nodeId: NODE_ID || undefined,
+        trustedLocalAttachmentSender,
       });
       if (r.ok) {
         const via = r.source === "local" ? "local direct" : r.cached ? "cache hit" : "fetched";
@@ -7489,7 +7494,10 @@ async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
       warn(`[attachment] refused ${dropped} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
     }
   }
-  return await resolveAttachmentDescriptorsList(resolvableAttachments);
+  return await resolveAttachmentDescriptorsList(
+    resolvableAttachments,
+    isTrustedInboundLocalOwnerMessage(msg),
+  );
 }
 
 async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
@@ -7497,7 +7505,10 @@ async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
   const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
   if (attachmentDescriptors.length === 0) return [];
   const extras = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
-  return await resolveAttachmentDescriptorsList(extras);
+  return await resolveAttachmentDescriptorsList(
+    extras,
+    isTrustedInboundLocalOwnerMessage(msg),
+  );
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.

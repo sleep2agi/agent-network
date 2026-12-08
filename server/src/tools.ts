@@ -2497,6 +2497,25 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (target.state === "not_found") return deliveryTargetReply(target)!;
       const inboxRefused = inboxDeniedReply(effectiveNetId, { alias: targetAlias, nodeId: target.session?.node_id ?? null }, "send_task");
       if (inboxRefused) return inboxRefused;
+      {
+        const resolvedTargetNodeId = target.session?.node_id ?? null;
+        const targetOwnerRow = resolvedTargetNodeId
+          ? db.get<{ owner_user_id: string | null }>("SELECT owner_user_id FROM nodes WHERE node_id = ?1", [resolvedTargetNodeId])
+          : null;
+        const senderIsNodeOwner =
+          authOrigin !== "user"
+            ? false
+            : targetOwnerRow?.owner_user_id
+              ? enforceUserId === targetOwnerRow.owner_user_id
+              : undefined;
+        if (metaJsonWithParent) {
+          try {
+            metaJsonWithParent = normalizeMetaJson(
+              stampTaskAuthOrigin(JSON.parse(metaJsonWithParent), authOrigin, { senderIsNodeOwner }),
+            );
+          } catch {}
+        }
+      }
 
       // Dashboard sends carry a random client_request_id inside meta. Derive
       // the task primary key from authenticated scope + that request id so a

@@ -8,6 +8,7 @@ import {
   isInboundLocalAttachmentRelPath,
   isPathSecretAgainstRoots,
   isSecretLocalAttachment,
+  isTrustedInboundLocalOwnerMessage,
   LOCAL_ATTACHMENT_MAX_BYTES,
   LOCAL_ATTACHMENTS_MAX_COUNT,
   LOCAL_ATTACHMENTS_SUBDIR,
@@ -19,6 +20,7 @@ import {
   toPosixRelPath,
 } from "./local-attachment-path";
 import {
+  hasOwnReplyIndexLocalRelPath,
   LOCAL_REPLY_INDEX_FILENAME,
   LOCAL_REPLY_INDEX_MAX_BYTES,
   LOCAL_REPLY_INDEX_MAX_TASKS,
@@ -175,7 +177,7 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
     // Case A: local_only without file_id
     const rLocalOnly = await resolveAttachmentToLocalPath(
       { type: "file", name: "photo.png", mime: "image/png", local_rel_path: rel, local_only: true, local_node_id: "n_local1" },
-      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "cache"), projectDir, nodeId: "n_local1", fetch: fakeFetch },
+      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "cache"), projectDir, nodeId: "n_local1", trustedLocalAttachmentSender: true, fetch: fakeFetch },
     );
     expect(rLocalOnly.ok).toBe(true);
     if (rLocalOnly.ok) {
@@ -188,7 +190,7 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
     // Case B: both file_id and local_rel_path → prefers local disk (zero Hub fetch)
     const rPreferLocal = await resolveAttachmentToLocalPath(
       { type: "file", file_id: "hubfile12345678", name: "photo.png", mime: "image/png", local_rel_path: rel, local_node_id: "n_local1" },
-      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "cache"), projectDir, nodeId: "n_local1", fetch: fakeFetch },
+      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "cache"), projectDir, nodeId: "n_local1", trustedLocalAttachmentSender: true, fetch: fakeFetch },
     );
     expect(rPreferLocal.ok).toBe(true);
     if (rPreferLocal.ok) {
@@ -218,6 +220,7 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
         cacheDir: join(workRoot, "cache"),
         projectDir,
         nodeId: "n_big",
+        trustedLocalAttachmentSender: true,
         fetch: fakeFetch,
       },
     );
@@ -237,6 +240,7 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
         cacheDir: join(workRoot, "cache"),
         projectDir,
         nodeId: "n_big",
+        trustedLocalAttachmentSender: true,
         maxBytes: 4 * 1024 * 1024,
         fetch: fakeFetch,
       },
@@ -293,7 +297,7 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
         local_only: true,
         local_node_id: "n_hl",
       },
-      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "c_hl"), projectDir, nodeId: "n_hl" },
+      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "c_hl"), projectDir, nodeId: "n_hl", trustedLocalAttachmentSender: true },
     );
     expect(rIn.ok).toBe(false);
     if (!rIn.ok) {
@@ -348,7 +352,7 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
     // Missing locally → fallback to Hub (with valid matching local_node_id)
     const rMissing = await resolveAttachmentToLocalPath(
       { type: "file", file_id: "fallbackid1234", name: "missing.png", mime: "image/png", local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/absent.png`, local_node_id: "n_b" },
-      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "cache1"), projectDir, nodeId: "n_b", fetch: fakeFetch },
+      { hubUrl: "http://hub.test", authToken: "ntok_1", cacheDir: join(workRoot, "cache1"), projectDir, nodeId: "n_b", trustedLocalAttachmentSender: true, fetch: fakeFetch },
     );
     expect(rMissing.ok).toBe(true);
     if (rMissing.ok) expect(rMissing.source).toBe("hub");
@@ -412,6 +416,7 @@ describe("#6012 inbound controlled local attachment direct-read", () => {
           cacheDir: join(workRoot, "cache"),
           projectDir,
           nodeId: "n_sec",
+          trustedLocalAttachmentSender: true,
           fetch: fakeFetch,
         },
       );
@@ -1080,5 +1085,284 @@ describe("#6012 round-3 P0/P1 closure (dedup merge, capability bit, reply-index.
     expect(r2.text).not.toContain("user:pass");
     expect(r2.text).not.toContain("hub.internal");
     expect(r2.text).not.toContain(projectDir);
+  });
+});
+
+describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () => {
+  test("isTrustedInboundLocalOwnerMessage accepts only Hub-authenticated owner human tasks and rejects spoofed peer/non-owner/scheduler messages", () => {
+    // 1. Upgraded Hub: authenticated node owner human task -> trusted
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "task",
+      from_session: "alice",
+      meta: { auth_origin: "user", sender_is_node_owner: true, source: "dashboard-chat" },
+    })).toBe(true);
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "broadcast",
+      from_session: "alice",
+      meta_json: JSON.stringify({ auth_origin: "user", sender_is_node_owner: true }),
+    })).toBe(true);
+
+    // 2. Older Hub (.319) compat: server-stamped auth_origin="user" (sender_is_node_owner omitted) -> trusted
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "task",
+      from_session: "alice",
+      meta: { auth_origin: "user", source: "dashboard-chat" },
+    })).toBe(true);
+
+    // 3. Non-owner human on upgraded Hub (sender_is_node_owner=false) -> rejected
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "task",
+      from_session: "colleague_bob",
+      meta: { auth_origin: "user", sender_is_node_owner: false, source: "dashboard-chat" },
+    })).toBe(false);
+
+    // 4. Peer agent (auth_origin="node") even if spoofing from_session="admin" & sender_is_node_owner=true -> rejected
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "task",
+      from_session: "admin",
+      meta: { auth_origin: "node", sender_is_node_owner: true, source: "dashboard-chat" },
+    })).toBe(false);
+
+    // 5. Hub scheduler, legacy, missing auth_origin, non-task types -> rejected
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "task",
+      from_session: "scheduler",
+      meta: { auth_origin: "hub_scheduler" },
+    })).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "task",
+      from_session: "admin",
+      meta: { auth_origin: "legacy" },
+    })).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "task",
+      from_session: "admin",
+      meta: { source: "dashboard-chat" },
+    })).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "reply",
+      from_session: "alice",
+      meta: { auth_origin: "user", sender_is_node_owner: true },
+    })).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "message",
+      from_session: "alice",
+      meta: { auth_origin: "user", sender_is_node_owner: true },
+    })).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage(null)).toBe(false);
+  });
+
+  test("allows owner human task directly, allows peer agent ONLY when path appeared in own reply-index.json, and hard-rejects untrusted peer agent WITHOUT touching disk", async () => {
+    const projectDir = join(workRoot, "proj-trust");
+    const stagedDir = join(projectDir, ".anet", "local-attachments", "20261208");
+    mkdirSync(stagedDir, { recursive: true });
+
+    const ownerOnlyRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/550e8400-e29b-41d4-a716-446655440000_owner_private.pdf`;
+    const ownerOnlyPath = join(stagedDir, "550e8400-e29b-41d4-a716-446655440000_owner_private.pdf");
+    writeFileSync(ownerOnlyPath, Buffer.from("%PDF-owner-private"));
+
+    const selfRepliedRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/660e8400-e29b-41d4-a716-446655440000_replied_chart.png`;
+    const selfRepliedPath = join(stagedDir, "660e8400-e29b-41d4-a716-446655440000_replied_chart.png");
+    writeFileSync(selfRepliedPath, Buffer.from("PNG-SELF-REPLIED"));
+
+    // Record ONLY selfRepliedRel in this node's own reply-index.json
+    const rec = recordLocalReplyAttachmentsIndex({
+      projectDir,
+      nodeId: "n_trust",
+      taskId: "task_prior_reply",
+      attachments: [
+        {
+          type: "image",
+          name: "replied_chart.png",
+          mime: "image/png",
+          size: 16,
+          local_rel_path: selfRepliedRel,
+          local_node_id: "n_trust",
+          local_only: true,
+        },
+      ],
+    });
+    expect(rec.ok).toBe(true);
+    expect(hasOwnReplyIndexLocalRelPath(projectDir, "n_trust", selfRepliedRel)).toBe(true);
+    expect(hasOwnReplyIndexLocalRelPath(projectDir, "n_other", selfRepliedRel)).toBe(false);
+    expect(hasOwnReplyIndexLocalRelPath(projectDir, "n_trust", ownerOnlyRel)).toBe(false);
+
+    let fetchCalls = 0;
+    const fakeFetch: typeof fetch = async () => {
+      fetchCalls++;
+      return new Response("should-not-fetch", { status: 200 });
+    };
+
+    // Case 1: Owner human task -> allowed to read ownerOnlyRel directly
+    const ownerMsg = {
+      type: "task",
+      from_session: "alice",
+      meta: { auth_origin: "user", sender_is_node_owner: true },
+    };
+    const rOwner = await resolveAttachmentToLocalPath(
+      { type: "file", name: "owner_private.pdf", mime: "application/pdf", local_rel_path: ownerOnlyRel, local_only: true, local_node_id: "n_trust" },
+      {
+        hubUrl: "http://hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_owner"),
+        projectDir,
+        nodeId: "n_trust",
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(ownerMsg),
+        fetch: fakeFetch,
+      },
+    );
+    expect(rOwner.ok).toBe(true);
+    if (rOwner.ok) {
+      expect(rOwner.localPath).toBe(realpathSync(ownerOnlyPath));
+      expect(rOwner.source).toBe("local");
+    }
+
+    // Case 2: Peer agent passing a path that appeared in THIS node's own reply-index.json -> allowed
+    const peerMsg = {
+      type: "task",
+      from_session: "peer_pigeon",
+      meta: { auth_origin: "node", sender_is_node_owner: false },
+    };
+    const rPeerReplied = await resolveAttachmentToLocalPath(
+      { type: "image", name: "replied_chart.png", mime: "image/png", local_rel_path: selfRepliedRel, local_only: true, local_node_id: "n_trust" },
+      {
+        hubUrl: "http://hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_peer_ok"),
+        projectDir,
+        nodeId: "n_trust",
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(peerMsg),
+        fetch: fakeFetch,
+      },
+    );
+    expect(rPeerReplied.ok).toBe(true);
+    if (rPeerReplied.ok) {
+      expect(rPeerReplied.localPath).toBe(realpathSync(selfRepliedPath));
+      expect(rPeerReplied.source).toBe("local");
+    }
+
+    // Case 3: Peer agent passing owner's staging path (NOT in reply-index.json) -> HARD REJECTED (even with file_id)
+    const rPeerBlocked = await resolveAttachmentToLocalPath(
+      { type: "file", file_id: "hubfile99999999", name: "owner_private.pdf", mime: "application/pdf", local_rel_path: ownerOnlyRel, local_node_id: "n_trust" },
+      {
+        hubUrl: "http://hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_peer_block"),
+        projectDir,
+        nodeId: "n_trust",
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(peerMsg),
+        fetch: fakeFetch,
+      },
+    );
+    expect(rPeerBlocked.ok).toBe(false);
+    if (!rPeerBlocked.ok) {
+      expect(rPeerBlocked.code).toBe("untrusted_local_path");
+      expect(rPeerBlocked.error).toContain("untrusted sender");
+      expect(rPeerBlocked.error).not.toContain(projectDir);
+      expect(rPeerBlocked.error).not.toContain(ownerOnlyRel);
+    }
+
+    // Case 4: Non-owner human user passing owner's staging path -> HARD REJECTED
+    const nonOwnerHumanMsg = {
+      type: "task",
+      from_session: "bob",
+      meta: { auth_origin: "user", sender_is_node_owner: false },
+    };
+    const rNonOwnerBlocked = await resolveAttachmentToLocalPath(
+      { type: "file", name: "owner_private.pdf", mime: "application/pdf", local_rel_path: ownerOnlyRel, local_only: true, local_node_id: "n_trust" },
+      {
+        hubUrl: "http://hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_nonowner_block"),
+        projectDir,
+        nodeId: "n_trust",
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(nonOwnerHumanMsg),
+        fetch: fakeFetch,
+      },
+    );
+    expect(rNonOwnerBlocked.ok).toBe(false);
+    if (!rNonOwnerBlocked.ok) {
+      expect(rNonOwnerBlocked.code).toBe("untrusted_local_path");
+    }
+
+    // Case 5: Zero target disk touch proof — untrusted peer passing a non-existent OR symlinked staging path
+    // returns untrusted_local_path (sender reject), NOT not_found / symlink, proving target path is never stat'd.
+    const symlinkTarget = join(workRoot, "outside-probe.txt");
+    writeFileSync(symlinkTarget, "probe");
+    const symRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/probe_sym.txt`;
+    symlinkSync(symlinkTarget, join(stagedDir, "probe_sym.txt"));
+    const nonExistentRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/does_not_exist.bin`;
+    const missingProjectDir = join(workRoot, "project-dir-does-not-exist");
+
+    for (const relProbe of [symRel, nonExistentRel]) {
+      const rProbe = resolveInboundLocalAttachment({
+        projectDir: missingProjectDir,
+        localRelPath: relProbe,
+        localNodeId: "n_trust",
+        expectedNodeId: "n_trust",
+        trustedOwnerSender: false,
+        isInOwnReplyIndex: () => false,
+      });
+      expect(rProbe.ok).toBe(false);
+      if (!rProbe.ok) {
+        expect(rProbe.kind).toBe("security_reject");
+        expect(rProbe.code).toBe("untrusted_local_path");
+        expect(rProbe.reason).toContain("untrusted sender");
+      }
+    }
+
+    // Case 6: Default call (trustedLocalAttachmentSender omitted) fails closed
+    const rDefaultFailClosed = await resolveAttachmentToLocalPath(
+      { type: "file", name: "owner_private.pdf", mime: "application/pdf", local_rel_path: ownerOnlyRel, local_only: true, local_node_id: "n_trust" },
+      {
+        hubUrl: "http://hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_default"),
+        projectDir,
+        nodeId: "n_trust",
+        fetch: fakeFetch,
+      },
+    );
+    expect(rDefaultFailClosed.ok).toBe(false);
+    if (!rDefaultFailClosed.ok) expect(rDefaultFailClosed.code).toBe("untrusted_local_path");
+    expect(fetchCalls).toBe(0);
+  });
+
+  test("hasOwnReplyIndexLocalRelPath rejects symlinked reply-index.json and never creates directories", () => {
+    const emptyProj = join(workRoot, "proj-no-anet");
+    mkdirSync(emptyProj, { recursive: true });
+    expect(hasOwnReplyIndexLocalRelPath(emptyProj, "n_x", `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/a.png`)).toBe(false);
+    // Must not have created .anet/
+    expect(() => statSync(join(emptyProj, ".anet"))).toThrow();
+
+    const symProj = join(workRoot, "proj-sym-idx");
+    const stagedDir = join(symProj, ".anet", "local-attachments");
+    mkdirSync(stagedDir, { recursive: true });
+    const fakeIndex = join(workRoot, "external-reply-index.json");
+    writeFileSync(
+      fakeIndex,
+      JSON.stringify({
+        version: 1,
+        node_id: "n_sym",
+        tasks: {
+          t1: {
+            updated_at: "2026-12-08T00:00:00Z",
+            attachments: [
+              {
+                type: "file",
+                name: "a.png",
+                mime: "image/png",
+                size: 10,
+                local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/a.png`,
+                local_node_id: "n_sym",
+                local_only: true,
+              },
+            ],
+          },
+        },
+      }),
+    );
+    symlinkSync(fakeIndex, join(stagedDir, LOCAL_REPLY_INDEX_FILENAME));
+    expect(hasOwnReplyIndexLocalRelPath(symProj, "n_sym", `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/a.png`)).toBe(false);
   });
 });
