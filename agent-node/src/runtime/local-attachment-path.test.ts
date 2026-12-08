@@ -463,7 +463,7 @@ describe("#6012 local-ipc-server task_completed attachment passthrough", () => {
         size: 2048,
         local_rel_path: "reports/chart.png",
         local_node_id: "n_local2",
-        path: "/home/secret/host/path/chart.png",
+        path: "/home/user/host/path/chart.png",
       },
       {
         type: "file",
