@@ -91,6 +91,36 @@ const SAFE_ENV_TEMPLATES = new Set([".env.example", ".env.sample", ".env.templat
 const ANET_PRIVATE_FILES = ["config.json", "secrets.env", "vault-grants.json", "local-ipc.json"];
 /** 剥离 `.anet/local-attachments/` 暂存文件名的 `<uuid>_<orig>` 前缀(兼容 32 位无横线与 36 位带横线 UUID)。 */
 const STAGED_UUID_PREFIX_RE = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_(.+)$/i;
+/** 凭据/数据/配置扩展名(明确排除 .ts/.tsx/.js/.jsx/.mjs/.cjs/.rs/.py/.go/.md 等源码与文档扩展名)。 */
+const CREDENTIAL_DATA_EXTS = new Set([
+  ".env",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".properties",
+  ".txt",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".bak",
+  ".old",
+]);
+/** 凭据/数据文件或无扩展名文件的完整词段白名单关键词(同时识别相邻 `api` + `key`)。 */
+const CREDENTIAL_WORD_TOKENS = new Set([
+  "secret",
+  "secrets",
+  "credential",
+  "credentials",
+  "token",
+  "tokens",
+  "password",
+  "passwd",
+  "apikey",
+]);
 
 const splitSegs = (p: string): string[] => p.split(/[\\/]/).filter((s) => s !== "" && s !== ".").map((s) => s.toLowerCase());
 
@@ -102,20 +132,40 @@ function isInsideLocalAttachments(rootSegs: readonly string[], parentSegs: reado
   return false;
 }
 
+function splitStemAndExt(base: string): { stem: string; ext: string | null } {
+  const dot = base.lastIndexOf(".");
+  if (dot > 0 && dot + 1 < base.length) {
+    return { stem: base.slice(0, dot), ext: base.slice(dot) };
+  }
+  return { stem: base, ext: null };
+}
+
+function matchesCredentialDataFile(base: string): boolean {
+  const { stem, ext } = splitStemAndExt(base);
+  if (ext !== null && !CREDENTIAL_DATA_EXTS.has(ext)) return false;
+  const words = stem.split(/[^a-z0-9]+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    if (CREDENTIAL_WORD_TOKENS.has(w)) return true;
+    if (w === "api" && words[i + 1] === "key") return true;
+  }
+  return false;
+}
+
 function matchesSecretBasename(base: string, parentHasAnet: boolean): boolean {
   if (SAFE_ENV_TEMPLATES.has(base)) return false;
   // 1. 环境变量文件: .env / .env.* / .envrc / *.env
   if (base === ".env" || base.startsWith(".env.") || base === ".envrc" || base.endsWith(".env")) return true;
-  // 2. 明确密钥/凭据文件名与精确前后缀模式
+  // 2. 明确密钥/凭据基名与专用扩展名
   if (SECRET_EXACT.has(base)) return true;
-  if (base.startsWith("secrets.") || base.endsWith(".secret") || base.endsWith(".secrets")) return true;
-  if (base.endsWith(".token")) return true;
+  if (base.endsWith(".secret") || base.endsWith(".secrets") || base.endsWith(".token")) return true;
   if (base.endsWith(".npmrc") || base.endsWith(".netrc")) return true;
-  if (base.startsWith("credentials.") || base.startsWith("credentials_") || base.startsWith("credentials-")) return true;
   // 3. 证书 / 私钥 / 节点机密文件
   if (base.startsWith("id_")) return true;
   if (/\.(pem|key|p12|pfx|jks|keystore)$/.test(base)) return true;
   if (parentHasAnet && ANET_PRIVATE_FILES.some((name) => base.startsWith(name))) return true;
+  // 4. 凭据/数据扩展名(或无扩展名) + 完整词段匹配(排除源码/文档扩展名,避免误杀 credentials.test.ts / secrets.test.ts)
+  if (matchesCredentialDataFile(base)) return true;
   return false;
 }
 

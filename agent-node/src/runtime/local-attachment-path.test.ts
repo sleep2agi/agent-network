@@ -121,7 +121,7 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
     mkdirSync(join(projectDir, "src"), { recursive: true });
     mkdirSync(stagedDir, { recursive: true });
 
-    for (const name of ["TokenService.ts", "password-reset.tsx", "tokenizer.json", "secret-guide.md", "my-tokens-demo.ts"]) {
+    for (const name of ["TokenService.ts", "password-reset.tsx", "tokenizer.json", "secret-guide.md", "my-tokens-demo.ts", "credentials.test.ts", "secrets.test.ts"]) {
       const outPath = join(projectDir, "src", name);
       writeFileSync(outPath, `// ${name}\n`);
       expect(computeOutboundLocalRelPath(outPath, projectDir)).toMatchObject({ ok: true, relPath: `src/${name}` });
@@ -138,7 +138,7 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
       expect(res.ok).toBe(true);
     }
 
-    for (const name of ["secrets.yaml", "app.secret", "token.json", "tokens.json", ".pgpass", "passwd", "id_ed25519", "key.jks"]) {
+    for (const name of ["api_token.json", "token.txt", "db_password.txt", "user_passwd.csv", "secrets.yaml", "credentials.json", "app.secret", "token.json", "tokens.json", ".pgpass", "passwd", "id_ed25519", "key.jks"]) {
       const outPath = join(projectDir, name);
       writeFileSync(outPath, "sensitive\n");
       expect(computeOutboundLocalRelPath(outPath, projectDir)).toEqual({ ok: false, reason: "secret" });
