@@ -60,7 +60,7 @@ beforeEach(() => { cleanup(); seed(); });
 afterAll(cleanup);
 
 describe("send_task durable idempotency", () => {
-  test("Hub stamps authenticated user origin and overrides client spoofing", async () => {
+  test("Hub stamps authenticated user origin and overrides client spoofing (ownerless target gets sender_is_node_owner=false)", async () => {
     const handler = sendTaskHandler();
     const sent = await call(handler, {
       alias: TARGET,
@@ -70,13 +70,35 @@ describe("send_task durable idempotency", () => {
         source: "dashboard-chat",
         client_request_id: "dreq_0123456789abcdef0123456789abcdef",
         auth_origin: "node",
+        sender_is_node_owner: true,
       },
     });
     expect(sent.ok).toBe(true);
     const task = db.get<{ meta_json: string }>("SELECT meta_json FROM tasks WHERE task_id = ?1", [sent.message_id]);
     const inbox = db.get<{ meta_json: string }>("SELECT meta_json FROM inbox WHERE id = ?1", [sent.message_id]);
     expect(JSON.parse(task!.meta_json).auth_origin).toBe("user");
+    expect(JSON.parse(task!.meta_json).sender_is_node_owner).toBe(false);
     expect(JSON.parse(inbox!.meta_json).auth_origin).toBe("user");
+    expect(JSON.parse(inbox!.meta_json).sender_is_node_owner).toBe(false);
+  });
+
+  test("MCP send_task stamps sender_is_node_owner=true only when target node owner_user_id matches caller", async () => {
+    db.run("UPDATE nodes SET owner_user_id = ?1 WHERE node_id = ?2", [USER, `id_${TARGET}`]);
+    const handler = sendTaskHandler();
+    const sent = await call(handler, {
+      alias: TARGET,
+      task: "owned node mcp task",
+      priority: "normal",
+      meta: {
+        source: "dashboard-chat",
+        client_request_id: "dreq_11111111222222223333333344444444",
+        sender_is_node_owner: false,
+      },
+    });
+    expect(sent.ok).toBe(true);
+    const inbox = db.get<{ meta_json: string }>("SELECT meta_json FROM inbox WHERE id = ?1", [sent.message_id]);
+    expect(JSON.parse(inbox!.meta_json).auth_origin).toBe("user");
+    expect(JSON.parse(inbox!.meta_json).sender_is_node_owner).toBe(true);
   });
 
   test("network-token caller cannot forge Dashboard user origin through MCP", async () => {
@@ -89,11 +111,13 @@ describe("send_task durable idempotency", () => {
         source: "dashboard-chat",
         client_request_id: "dreq_fedcba9876543210fedcba9876543210",
         auth_origin: "user",
+        sender_is_node_owner: true,
       },
     });
     expect(sent.ok).toBe(true);
     const inbox = db.get<{ meta_json: string }>("SELECT meta_json FROM inbox WHERE id = ?1", [sent.message_id]);
     expect(JSON.parse(inbox!.meta_json).auth_origin).toBe("node");
+    expect(JSON.parse(inbox!.meta_json).sender_is_node_owner).toBe(false);
   });
 
   test("lost-response retry returns the original task and does not enqueue twice", async () => {

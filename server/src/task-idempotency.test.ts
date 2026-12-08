@@ -42,7 +42,7 @@ describe("dashboard task idempotency", () => {
     };
     expect(idempotentTaskMatches(row, {
       fromName: "admin", toName: "worker", priority: "normal", content: "hello", networkId: "net_a",
-      metaJson: JSON.stringify({ client_request_id: "dreq_0123456789abcdef", source: "dashboard-chat", auth_origin: "user" }),
+      metaJson: JSON.stringify({ client_request_id: "dreq_0123456789abcdef", source: "dashboard-chat", auth_origin: "user", sender_is_node_owner: true }),
     })).toBe(true);
   });
 

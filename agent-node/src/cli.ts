@@ -207,6 +207,8 @@ import { isTelemetrySchemaRejection, withoutOptionalTelemetry } from "./register
 import { resolveAcpIdleTimeout, resolveGrokAcpTimeout } from "./runtime/grok-build-acp/timeout-resolve";
 import { attachLocalFileLinks, type ReplyAttachment } from "./runtime/reply-file-links";
 import {
+  createHubSenderIsNodeOwnerProber,
+  isTrustedInboundLocalOwnerMessage,
   mergeInboundAttachmentDescriptors,
   resolveLocalFileMode,
   type LocalFileMode,
@@ -2224,6 +2226,20 @@ function liveAlias(): Promise<string> {
 // in processWithGrok.
 let _serverSupportsFromNodeId: boolean | null = null;
 let _probeInFlight: Promise<boolean> | null = null;
+const hubSenderIsNodeOwnerProber = createHubSenderIsNodeOwnerProber({
+  hubUrl: COMMHUB_URL,
+  onProbe: (supported, err) => {
+    if (err) {
+      debug(`[probe] /health task_sender_is_node_owner probe failed (${err instanceof Error ? err.message : String(err)}); fail-closed`);
+    } else {
+      debug(`[probe] commhub /health capability task_sender_is_node_owner=${supported ? "supported" : "NOT supported (fail-closed)"}`);
+    }
+  },
+});
+
+async function probeHubSupportsSenderIsNodeOwner(): Promise<boolean> {
+  return hubSenderIsNodeOwnerProber.probe();
+}
 
 async function probeServerSupportsFromNodeId(): Promise<boolean> {
   if (_serverSupportsFromNodeId !== null) return _serverSupportsFromNodeId;
@@ -2238,7 +2254,8 @@ async function probeServerSupportsFromNodeId(): Promise<boolean> {
           _serverSupportsFromNodeId = false;
           return false;
         }
-        const body = (await res.json()) as { version?: string };
+        const body = (await res.json()) as { version?: string; capabilities?: unknown };
+        hubSenderIsNodeOwnerProber.observeHealthBody(body);
         const supported = compareCommhubVersion(body.version, "0.8.6-preview.0") >= 0;
         _serverSupportsFromNodeId = supported;
         debug(`[probe] commhub /health version=${body.version ?? "?"} → from_node_id ${supported ? "supported" : "NOT supported, will use from_name fallback"}`);
@@ -7443,7 +7460,10 @@ function collectInboundAttachmentDescriptors(meta: Record<string, unknown> | nul
  *  via Hub `/api/files/<id>`, then trusted host-local `path`. Drops attachments that fail to
  *  resolve (with sanitized warn, never exposing host absolute paths) so a partial failure
  *  doesn't crash the turn. */
-async function resolveAttachmentDescriptorsList(descriptors: readonly any[]): Promise<string[]> {
+async function resolveAttachmentDescriptorsList(
+  descriptors: readonly any[],
+  trustedLocalAttachmentSender = false,
+): Promise<string[]> {
   if (descriptors.length === 0) return [];
   const { resolveAttachmentToLocalPath } = await import("./runtime/fetch-attachment.js");
   // Cache lives under the user's home, keyed by alias — mirrors
@@ -7461,6 +7481,7 @@ async function resolveAttachmentDescriptorsList(descriptors: readonly any[]): Pr
         cacheDir,
         projectDir,
         nodeId: NODE_ID || undefined,
+        trustedLocalAttachmentSender,
       });
       if (r.ok) {
         const via = r.source === "local" ? "local direct" : r.cached ? "cache hit" : "fetched";
@@ -7489,7 +7510,16 @@ async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
       warn(`[attachment] refused ${dropped} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
     }
   }
-  return await resolveAttachmentDescriptorsList(resolvableAttachments);
+  const hasLocalRel = resolvableAttachments.some(
+    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
+  );
+  const hubSupportsSenderIsNodeOwner = hasLocalRel
+    ? await probeHubSupportsSenderIsNodeOwner()
+    : false;
+  return await resolveAttachmentDescriptorsList(
+    resolvableAttachments,
+    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
+  );
 }
 
 async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
@@ -7497,7 +7527,16 @@ async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
   const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
   if (attachmentDescriptors.length === 0) return [];
   const extras = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
-  return await resolveAttachmentDescriptorsList(extras);
+  const hasLocalRel = extras.some(
+    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
+  );
+  const hubSupportsSenderIsNodeOwner = hasLocalRel
+    ? await probeHubSupportsSenderIsNodeOwner()
+    : false;
+  return await resolveAttachmentDescriptorsList(
+    extras,
+    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
+  );
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.

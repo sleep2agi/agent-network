@@ -318,6 +318,158 @@ export function resolveLocalFileMode(
   return "dual";
 }
 
+export interface InboundTaskMessageLike {
+  type?: string;
+  from_session?: string;
+  meta?: unknown;
+  meta_json?: string | null;
+}
+
+function parseInboundMessageMeta(msg: InboundTaskMessageLike | null | undefined): Record<string, unknown> | null {
+  if (!msg || typeof msg !== "object") return null;
+  if (msg.meta && typeof msg.meta === "object" && !Array.isArray(msg.meta)) {
+    return msg.meta as Record<string, unknown>;
+  }
+  if (typeof msg.meta_json === "string" && msg.meta_json.length > 0) {
+    try {
+      const parsed = JSON.parse(msg.meta_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch { /* ignore malformed meta_json */ }
+  }
+  return null;
+}
+
+/** Hub `/health` capability proving the server strips spoofed `meta.sender_is_node_owner` and stamps it authoritatively. */
+export const HUB_CAPABILITY_TASK_SENDER_IS_NODE_OWNER = "task_sender_is_node_owner";
+
+/** Parse a Hub `/health` JSON body and return true iff `capabilities` advertises `task_sender_is_node_owner`. */
+export function healthBodySupportsSenderIsNodeOwner(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const caps = (body as { capabilities?: unknown }).capabilities;
+  return Array.isArray(caps) && caps.includes(HUB_CAPABILITY_TASK_SENDER_IS_NODE_OWNER);
+}
+
+export interface HubSenderIsNodeOwnerProber {
+  /** Probe Hub `/health` (cached with TTL & concurrent deduplication). Strictly fail-closed on errors or old Hubs. */
+  probe(): Promise<boolean>;
+  /** Synchronous read of cached capability (returns `false` when unprobed, expired, or unsupported). */
+  getCached(): boolean;
+  /** Feed an already-fetched `/health` JSON body (e.g. from the shared boot probe) into the cache. */
+  observeHealthBody(body: unknown): boolean;
+}
+
+/**
+ * #6012 Blocker B — Fail-closed Hub `/health` capability prober for
+ * `task_sender_is_node_owner`. Older Hubs (< #4097) do not strip client-supplied
+ * `meta.sender_is_node_owner`, so nodes MUST verify that the connected Hub
+ * advertises this capability before trusting `meta.sender_is_node_owner === true`.
+ */
+export function createHubSenderIsNodeOwnerProber(opts: {
+  hubUrl: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+  ttlMs?: number;
+  failureRetryMs?: number;
+  now?: () => number;
+  onProbe?: (supported: boolean, error?: unknown) => void;
+}): HubSenderIsNodeOwnerProber {
+  const baseUrl = typeof opts.hubUrl === "string" ? opts.hubUrl.trim().replace(/\/+$/, "") : "";
+  const fetchFn = opts.fetch ?? fetch;
+  const timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : 2500;
+  const ttlMs = typeof opts.ttlMs === "number" && opts.ttlMs >= 0 ? opts.ttlMs : 5 * 60_000;
+  const failureRetryMs = typeof opts.failureRetryMs === "number" && opts.failureRetryMs >= 0 ? opts.failureRetryMs : 30_000;
+  const nowFn = opts.now ?? (() => Date.now());
+
+  let cachedValue: boolean | null = null;
+  let cachedExpiresAt = 0;
+  let inFlight: Promise<boolean> | null = null;
+
+  const observeHealthBody = (body: unknown): boolean => {
+    const supported = healthBodySupportsSenderIsNodeOwner(body);
+    cachedValue = supported;
+    cachedExpiresAt = nowFn() + ttlMs;
+    return supported;
+  };
+
+  const getCached = (): boolean => {
+    if (cachedValue !== true) return false;
+    return nowFn() < cachedExpiresAt;
+  };
+
+  const probe = async (): Promise<boolean> => {
+    if (cachedValue !== null && nowFn() < cachedExpiresAt) {
+      return cachedValue;
+    }
+    if (!baseUrl) {
+      cachedValue = false;
+      cachedExpiresAt = nowFn() + failureRetryMs;
+      return false;
+    }
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
+        const res = await fetchFn(`${baseUrl}/health`, { signal: ctl.signal });
+        if (!res.ok) {
+          cachedValue = false;
+          cachedExpiresAt = nowFn() + failureRetryMs;
+          opts.onProbe?.(false, new Error(`HTTP ${res.status}`));
+          return false;
+        }
+        const body = await res.json();
+        const supported = observeHealthBody(body);
+        opts.onProbe?.(supported);
+        return supported;
+      } catch (err) {
+        cachedValue = false;
+        cachedExpiresAt = nowFn() + failureRetryMs;
+        opts.onProbe?.(false, err);
+        return false;
+      } finally {
+        clearTimeout(timer);
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+
+  return { probe, getCached, observeHealthBody };
+}
+
+/**
+ * #6012 follow-up — Determine whether an inbound Hub task was authenticated as
+ * sent by this node's human owner (never trusting spoofable fields like
+ * `from_session`).
+ *
+ * Trust rules (strictly fail-closed):
+ *  - Connected Hub MUST advertise `task_sender_is_node_owner` on `/health`
+ *    (`hubSupportsSenderIsNodeOwner === true`; defaults to `false`). On older
+ *    Hubs that do not strip client-supplied `meta.sender_is_node_owner`, even
+ *    `meta: { auth_origin: "user", sender_is_node_owner: true }` MUST fail closed.
+ *  - Message type must be `task` or `broadcast` (never `reply` / `message`).
+ *  - Hub-stamped `meta.auth_origin` MUST equal `"user"` (Hub overwrites this
+ *    from token facts: peer agent `ntok_` always receives `"node"`, scheduler
+ *    receives `"hub_scheduler"`, unauthenticated receives `"legacy"`).
+ *  - Hub-stamped `meta.sender_is_node_owner` MUST be strictly `true` (missing,
+ *    `false`, or non-boolean values fail closed so ownerless nodes, non-owner
+ *    humans, and un-stamped callers can never bypass the boundary).
+ */
+export function isTrustedInboundLocalOwnerMessage(
+  msg: InboundTaskMessageLike | null | undefined,
+  hubSupportsSenderIsNodeOwner = false,
+): boolean {
+  if (hubSupportsSenderIsNodeOwner !== true) return false;
+  if (!msg || typeof msg !== "object") return false;
+  const msgType = msg.type ?? "task";
+  if (msgType !== "task" && msgType !== "broadcast") return false;
+  const meta = parseInboundMessageMeta(msg);
+  if (!meta) return false;
+  return meta.auth_origin === "user" && meta.sender_is_node_owner === true;
+}
+
 export type InboundLocalResolveResult =
   | { ok: true; localPath: string; relPath: string; bytes: number }
   | { ok: false; kind: "security_reject"; code: "untrusted_local_path"; reason: string }
@@ -347,6 +499,10 @@ export function resolveInboundLocalAttachment(opts: {
   expectedNodeId?: string;
   displayName?: string;
   maxBytes?: number;
+  /** #6012 follow-up — true when Hub-authenticated sender is this node's human owner (fail-closed default: false). */
+  trustedOwnerSender?: boolean;
+  /** #6012 follow-up — optional check returning true iff `relPath` was previously issued in this node's own `reply-index.json`. */
+  isInOwnReplyIndex?: (relPath: string) => boolean;
 }): InboundLocalResolveResult {
   const rel = normalizeLocalRelPath(opts.localRelPath);
   if (!rel) {
@@ -399,6 +555,20 @@ export function resolveInboundLocalAttachment(opts: {
       kind: "node_mismatch",
       code: "untrusted_local_path",
       reason: "local_node_id does not match current node",
+    };
+  }
+
+  // #6012 follow-up — Trusted-source boundary (fail-closed BEFORE touching the target staging file on disk):
+  // Only allow local staging direct-read when the task came from this node's human owner OR
+  // the exact normalized `local_rel_path` was previously issued in this node's own `reply-index.json`.
+  const trustedByOwner = opts.trustedOwnerSender === true;
+  const trustedByReplyIndex = !trustedByOwner && opts.isInOwnReplyIndex?.(rel) === true;
+  if (!trustedByOwner && !trustedByReplyIndex) {
+    return {
+      ok: false,
+      kind: "security_reject",
+      code: "untrusted_local_path",
+      reason: "local_rel_path rejected: untrusted sender (requires node owner or own reply-index)",
     };
   }
 

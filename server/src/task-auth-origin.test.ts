@@ -21,4 +21,53 @@ describe("stampTaskAuthOrigin", () => {
     expect(stampTaskAuthOrigin(undefined, "legacy")).toBeUndefined();
     expect(stampTaskAuthOrigin(null, "legacy")).toBeNull();
   });
+
+  test("strips spoofed sender_is_node_owner and only allows true for authenticated owner users", () => {
+    expect(
+      stampTaskAuthOrigin(
+        { source: "dashboard-chat", auth_origin: "user", sender_is_node_owner: true },
+        "node",
+        { senderIsNodeOwner: true },
+      ),
+    ).toEqual({
+      source: "dashboard-chat",
+      auth_origin: "node",
+      sender_is_node_owner: false,
+    });
+
+    expect(
+      stampTaskAuthOrigin(
+        { source: "dashboard-chat", sender_is_node_owner: true },
+        "user",
+        { senderIsNodeOwner: false },
+      ),
+    ).toEqual({
+      source: "dashboard-chat",
+      auth_origin: "user",
+      sender_is_node_owner: false,
+    });
+
+    expect(
+      stampTaskAuthOrigin(
+        { source: "dashboard-chat" },
+        "user",
+        { senderIsNodeOwner: true },
+      ),
+    ).toEqual({
+      source: "dashboard-chat",
+      auth_origin: "user",
+      sender_is_node_owner: true,
+    });
+
+    // Unclaimed node (senderIsNodeOwner omitted): spoofed claim is still stripped.
+    expect(
+      stampTaskAuthOrigin(
+        { source: "dashboard-chat", sender_is_node_owner: true },
+        "user",
+      ),
+    ).toEqual({
+      source: "dashboard-chat",
+      auth_origin: "user",
+    });
+  });
 });

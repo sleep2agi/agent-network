@@ -57,6 +57,7 @@ import {
   normalizeLocalRelPath,
   resolveInboundLocalAttachment,
 } from "./local-attachment-path";
+import { hasOwnReplyIndexLocalRelPath } from "./local-reply-index";
 
 export const DEFAULT_MAX_BYTES = (() => {
   const env = process.env.COMMHUB_ATTACHMENT_MAX_BYTES;
@@ -95,6 +96,8 @@ export interface ResolveAttachmentDeps {
   projectDir?: string;
   /** #6012 — current node_id matched against `attachment.local_node_id` when both are provided. */
   nodeId?: string;
+  /** #6012 follow-up — true when Hub-authenticated sender is this node's human owner (fail-closed default: false). */
+  trustedLocalAttachmentSender?: boolean;
   maxBytes?: number;
   /** Injectable for tests. Defaults to global fetch. */
   fetch?: typeof fetch;
@@ -170,6 +173,9 @@ export async function resolveAttachmentToLocalPath(
         expectedNodeId: deps.nodeId,
         displayName: attachment.name,
         maxBytes: localMaxBytes,
+        trustedOwnerSender: deps.trustedLocalAttachmentSender === true,
+        isInOwnReplyIndex: (relPath) =>
+          deps.nodeId ? hasOwnReplyIndexLocalRelPath(deps.projectDir!, deps.nodeId, relPath) : false,
       });
       if (localRes.ok) {
         return {
@@ -182,7 +188,7 @@ export async function resolveAttachmentToLocalPath(
       }
       if (localRes.kind === "security_reject" || localRes.kind === "size_exceeded") {
         // Never fall through on path injection, symlink/hardlink escape, missing node_id,
-        // credential denylist hits, or size_exceeded.
+        // untrusted sender, credential denylist hits, or size_exceeded.
         return { ok: false, code: localRes.code, error: localRes.reason };
       }
       // File missing on this host or staged on another node: fall back to Hub file_id if available.
@@ -190,7 +196,7 @@ export async function resolveAttachmentToLocalPath(
         return { ok: false, code: localRes.code, error: localRes.reason };
       }
     } else {
-      // Even without projectDir, reject malformed / outside-root / secret / unbound local_rel_path loudly.
+      // Even without projectDir, reject malformed / outside-root / secret / unbound / untrusted local_rel_path loudly.
       const normalized = normalizeLocalRelPath(attachment.local_rel_path);
       const claimedNode = typeof attachment.local_node_id === "string" ? attachment.local_node_id.trim() : "";
       const expectedNode = typeof deps.nodeId === "string" ? deps.nodeId.trim() : "";
@@ -199,7 +205,8 @@ export async function resolveAttachmentToLocalPath(
         !isInboundLocalAttachmentRelPath(normalized) ||
         isSecretLocalAttachment(normalized, "", attachment.name) ||
         !claimedNode ||
-        !expectedNode
+        !expectedNode ||
+        deps.trustedLocalAttachmentSender !== true
       ) {
         return {
           ok: false,

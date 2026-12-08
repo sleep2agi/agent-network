@@ -324,3 +324,61 @@ export function recordLocalReplyAttachmentsIndex(
 
   return { ok: true, written: true, count: validAttachments.length, totalTasks };
 }
+
+/**
+ * #6012 follow-up — Read-only lookup checking whether `localRelPath` was
+ * previously emitted by this node (`nodeId`) in its own
+ * `<projectDir>/.anet/local-attachments/reply-index.json`.
+ *
+ * Security invariants:
+ *  - Never creates directories or writes anything on disk.
+ *  - Never follows symlinks along `.anet`, `.anet/local-attachments`, or `reply-index.json`.
+ *  - Rejects hardlinks (`nlink > 1`) and oversized index files (`> LOCAL_REPLY_INDEX_MAX_BYTES`).
+ *  - Requires exact `version === 1`, `doc.node_id === nodeId`, and `entry.local_node_id === nodeId`.
+ *  - Fail-closed: any missing/corrupt/unsafe index returns `false` without throwing.
+ */
+export function hasOwnReplyIndexLocalRelPath(
+  projectDir: string,
+  nodeId: string,
+  localRelPath: string,
+): boolean {
+  const cleanNodeId = typeof nodeId === "string" ? nodeId.trim() : "";
+  const targetRel = normalizeLocalRelPath(localRelPath);
+  if (!cleanNodeId || !targetRel || !projectDir?.trim()) return false;
+
+  let projectReal: string;
+  try {
+    projectReal = realpathSync(path.resolve(projectDir));
+  } catch {
+    return false;
+  }
+  const projectRealPosix = toPosixRelPath(projectReal);
+  if (isSecretLocalAttachment(targetRel, projectRealPosix)) return false;
+
+  let cur = projectReal;
+  for (const seg of [".anet", "local-attachments"]) {
+    cur = path.join(cur, seg);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+
+  const indexPath = path.join(cur, LOCAL_REPLY_INDEX_FILENAME);
+  let tasks: Record<string, LocalReplyIndexTaskEntry>;
+  try {
+    tasks = readExistingReplyIndex(indexPath, cleanNodeId);
+  } catch {
+    return false;
+  }
+  for (const entry of Object.values(tasks)) {
+    for (const att of entry.attachments) {
+      if (att.local_node_id === cleanNodeId && att.local_rel_path === targetRel) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
