@@ -40,7 +40,7 @@ export const LOCAL_ATTACHMENTS_MAX_COUNT = 20;
 export type LocalFileMode = "dual" | "local_only";
 
 const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
-const STAGED_UUID_PREFIX_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_(.+)$/i;
+const STAGED_UUID_PREFIX_RE = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})_(.+)$/i;
 const STAGED_HEX_PREFIX_RE = /^[0-9a-z-]{6,64}_(.+)$/i;
 const ANET_PRIVATE_BASENAME_PREFIXES = [
   "config.json",

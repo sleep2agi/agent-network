@@ -94,12 +94,12 @@ describe("normalizeNodeRelPath", () => {
   });
 });
 
-describe("secretReasonFor (pure deny rules — aligned with node-files-secret-fixtures.json)", () => {
-  for (const p of secretFixtures.secret) {
-    test(`secret: ${p}`, () => expect(secretReasonFor(p)).toBe("secret"));
-  }
-  for (const p of secretFixtures.allowed) {
-    test(`not secret: ${p}`, () => expect(secretReasonFor(p)).toBeNull());
+describe("secretReasonFor (pure deny rules — aligned 1:1 with node-files-secret-fixtures.json)", () => {
+  for (const c of secretFixtures as Array<{ name: string; root_abs: string; rel_posix: string; secret: "secret" | null; no_descend: "secret" | "skipped" | null }>) {
+    test(`fixture ${c.name}: ${c.rel_posix || "(root)"}`, () => {
+      expect(secretReasonFor(c.rel_posix, c.root_abs)).toBe(c.secret);
+      expect(noDescendReasonFor(c.rel_posix, c.root_abs)).toBe(c.no_descend);
+    });
   }
 
   test("the work dir's own ancestors count as directories, never as a file name", () => {

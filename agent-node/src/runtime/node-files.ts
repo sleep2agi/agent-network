@@ -75,25 +75,52 @@ const SECRET_EXACT = new Set([
   "token.json",
   "tokens.json",
   ".token",
+  "credentials",
   ".npmrc",
   ".netrc",
   ".pypirc",
   ".pgpass",
   ".git-credentials",
-  "credentials",
   "passwd",
 ]);
-/** SSH 私钥文件名前缀(避免误伤 id_generator.ts 等普通源码)。 */
-const SSH_KEY_PREFIXES = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+/** 安全环境变量模板白名单(大小写不敏感),与 App Rust / node-files-secret-fixtures.json 1:1 对齐。 */
+const SAFE_ENV_TEMPLATES = new Set([".env.example", ".env.sample", ".env.template"]);
 /** Files a node keeps next to its config under `.anet/`: the node token (config.json), its secrets
  *  (secrets.env, vault-grants.json) and the local IPC token (local-ipc.json, #5995). Matched as
  *  prefixes so editor/backup copies (config.json.bak, secrets.env~) stay hidden too. */
 const ANET_PRIVATE_FILES = ["config.json", "secrets.env", "vault-grants.json", "local-ipc.json"];
+/** 剥离 `.anet/local-attachments/` 暂存文件名的 `<uuid>_<orig>` 前缀(兼容 32 位无横线与 36 位带横线 UUID)。 */
+const STAGED_UUID_PREFIX_RE = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_(.+)$/i;
 
-const splitSegs = (p: string): string[] => p.split("/").filter((s) => s !== "" && s !== ".").map((s) => s.toLowerCase());
+const splitSegs = (p: string): string[] => p.split(/[\\/]/).filter((s) => s !== "" && s !== ".").map((s) => s.toLowerCase());
+
+function isInsideLocalAttachments(rootSegs: readonly string[], parentSegs: readonly string[]): boolean {
+  const all = [...rootSegs, ...parentSegs];
+  for (let i = 0; i + 1 < all.length; i++) {
+    if (all[i] === ".anet" && all[i + 1] === "local-attachments") return true;
+  }
+  return false;
+}
+
+function matchesSecretBasename(base: string, parentHasAnet: boolean): boolean {
+  if (SAFE_ENV_TEMPLATES.has(base)) return false;
+  // 1. 环境变量文件: .env / .env.* / .envrc / *.env
+  if (base === ".env" || base.startsWith(".env.") || base === ".envrc" || base.endsWith(".env")) return true;
+  // 2. 明确密钥/凭据文件名与精确前后缀模式
+  if (SECRET_EXACT.has(base)) return true;
+  if (base.startsWith("secrets.") || base.endsWith(".secret") || base.endsWith(".secrets")) return true;
+  if (base.endsWith(".token")) return true;
+  if (base.endsWith(".npmrc") || base.endsWith(".netrc")) return true;
+  if (base.startsWith("credentials.") || base.startsWith("credentials_") || base.startsWith("credentials-")) return true;
+  // 3. 证书 / 私钥 / 节点机密文件
+  if (base.startsWith("id_")) return true;
+  if (/\.(pem|key|p12|pfx|jks|keystore)$/.test(base)) return true;
+  if (parentHasAnet && ANET_PRIVATE_FILES.some((name) => base.startsWith(name))) return true;
+  return false;
+}
 
 /**
- * 纯函数:一个路径是否属于凭据。
+ * 纯函数:一个路径是否属于凭据(1:1 对齐 App Rust `local_node_fs.rs` 与 `node-files-secret-fixtures.json`)。
  *   relPosix —— 相对工作目录(请求的路径,或 realpath 之后相对工作目录的路径)。
  *   rootAbs  —— 工作目录自身的绝对路径(posix);只作为「祖先目录」参与判定:工作目录本身
  *               就在 .claude/ .codex/ 之类里面时,里面的一切都算凭据;在 .anet/ 里面时
@@ -106,19 +133,14 @@ export function secretReasonFor(relPosix: string, rootAbs = ""): "secret" | null
   for (const s of rootSegs) if (SECRET_DIRS.has(s)) return "secret";
   if (lower.length === 0) return null;
   for (const s of lower) if (SECRET_DIRS.has(s)) return "secret";
+  const parentSegs = lower.slice(0, -1);
+  const parentHasAnet = rootSegs.includes(".anet") || parentSegs.includes(".anet");
   const base = lower[lower.length - 1]!;
-  // 1. 环境变量文件: .env / .env.* / .envrc / *.env
-  if (base.startsWith(".env") || base.endsWith(".env")) return "secret";
-  // 2. 明确密钥/凭据文件名与精确前后缀模式
-  if (SECRET_EXACT.has(base)) return "secret";
-  if (base.startsWith("secrets.") || base.endsWith(".secret") || base.endsWith(".secrets")) return "secret";
-  if (base.endsWith(".token")) return "secret";
-  if (base.startsWith("credentials.")) return "secret";
-  if (base.endsWith(".npmrc") || base.endsWith(".netrc")) return "secret";
-  // 3. 证书 / 私钥 / 节点机密文件
-  if (SSH_KEY_PREFIXES.some((prefix) => base.startsWith(prefix))) return "secret";
-  if (/\.(pem|key|p12|pfx|jks|keystore)$/.test(base)) return "secret";
-  if (ANET_PRIVATE_FILES.some((name) => base.startsWith(name)) && [...rootSegs, ...lower.slice(0, -1)].includes(".anet")) return "secret";
+  if (matchesSecretBasename(base, parentHasAnet)) return "secret";
+  if (isInsideLocalAttachments(rootSegs, parentSegs)) {
+    const m = STAGED_UUID_PREFIX_RE.exec(base);
+    if (m?.[1] && matchesSecretBasename(m[1], parentHasAnet)) return "secret";
+  }
   return null;
 }
 

@@ -79,10 +79,30 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
   });
 
   test("credential denylist 1:1 aligns with shared node-files-secret-fixtures.json (no false positives on normal source files)", () => {
-    for (const secretPath of [...secretFixtures.secret, ...secretFixtures.staged_secret]) {
+    for (const c of secretFixtures as Array<{ name: string; root_abs: string; rel_posix: string; secret: "secret" | null }>) {
+      expect(isSecretLocalAttachment(c.rel_posix, c.root_abs)).toBe(c.secret === "secret");
+    }
+    // 36-char hyphenated UUID and short hex staging prefixes under .anet/local-attachments/
+    for (const secretPath of [
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_.env",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_secrets.env",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_secrets.yaml",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_token.json",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_.pgpass",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_passwd",
+      ".anet/local-attachments/20261208/abc12345_config.json",
+      ".anet/local-attachments/20261208/abc12345_server.key",
+      ".anet/local-attachments/20261208/abc12345_release.jks",
+    ]) {
       expect(isSecretLocalAttachment(secretPath)).toBe(true);
     }
-    for (const allowedPath of [...secretFixtures.allowed, ...secretFixtures.staged_allowed]) {
+    for (const allowedPath of [
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_TokenService.ts",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_password-reset.tsx",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_tokenizer.json",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_.env.example",
+      ".anet/local-attachments/20261208/abc12345_photo.png",
+    ]) {
       expect(isSecretLocalAttachment(allowedPath)).toBe(false);
     }
     // Display-name defense still catches explicit secrets without false-positiving normal code files.
@@ -92,6 +112,7 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
     expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "TokenService.ts")).toBe(false);
     expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "password-reset.tsx")).toBe(false);
     expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "tokenizer.json")).toBe(false);
+    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", ".env.example")).toBe(false);
   });
 
   test("normal code/doc files (TokenService.ts, password-reset.tsx, tokenizer.json, secret-guide.md) pass both inbound and outbound local transfer while explicit secrets stay blocked", () => {
