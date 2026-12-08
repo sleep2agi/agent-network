@@ -1938,6 +1938,28 @@ const agyCatalogCache = RUNTIME === "antigravity"
     })()
   : null;
 
+// #6022 —— agy 周额度与 5 小时剩余额度监控（仅 antigravity 节点启用）：
+// 启动时异步探一次 + 每 5 分钟后台刷新（timer.unref）+ 每轮完成 30s 防抖刷新 + 登录切换成功立即刷新。
+let agyQuotaInitialReportReady = false;
+let agyQuotaPendingInitialPush = false;
+const agyQuotaMonitor = RUNTIME === "antigravity"
+  ? (() => {
+      const { createAgyQuotaMonitor } = require("./runtime/agy-quota.js") as typeof import("./runtime/agy-quota.js");
+      const monitor = createAgyQuotaMonitor({
+        getModel: () => agyEffectiveModel || MODEL || undefined,
+        onUpdated: () => {
+          if (agyQuotaInitialReportReady) {
+            void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+          } else {
+            agyQuotaPendingInitialPush = true;
+          }
+        },
+      });
+      monitor.start();
+      return monitor;
+    })()
+  : null;
+
 /**
  * #5332 —— 回合控制能力位。
  * 口径：**只报实现里真的有通道的组合**，不按 runtime 名字猜。
@@ -1961,14 +1983,17 @@ function turnControlCapabilities(): { turn_interrupt_capable: boolean; turn_stee
   };
 }
 
-/** 心跳里取 agy 两格：没探测过 / 读不到 ⇒ 不报模型、登录态 unknown（不是「未登录」）。 */
+/** 心跳里取 agy 字段：模型清单、登录态与周/5h 额度快照（纯读缓存，绝不阻塞心跳）。 */
 function agyCatalogSnapshotFields(): Record<string, unknown> {
-  if (!agyCatalogCache) return {};
-  const c = agyCatalogCache.current();
-  return {
-    ...(c.models && c.models.length ? { agy_models: c.models } : {}),
-    agy_login_state: c.loginState,
-  };
+  const out: Record<string, unknown> = {};
+  if (agyCatalogCache) {
+    const c = agyCatalogCache.current();
+    if (c.models && c.models.length) out.agy_models = c.models;
+    out.agy_login_state = c.loginState;
+  }
+  const quota = agyQuotaMonitor?.current();
+  if (quota) out.agy_quota = quota;
+  return out;
 }
 
 // CLI 等选项的可观测信号（#cli-prompt-options ②）。
@@ -1988,7 +2013,20 @@ function rulesFileDeps() {
   return {
     callCommHub, runtime: RUNTIME, workDir: process.cwd(), log, warn,
     redact: (text: string) => persistenceRedactor.redactText(text).text,
-    ...(agyLoginManager ? { agyLogin: agyLoginManager } : {}),
+    ...(agyLoginManager ? {
+      agyLogin: {
+        start: () => agyLoginManager.start(),
+        submit: async (loginId: string, code: string) => {
+          const res = await agyLoginManager.submit(loginId, code);
+          if (res.ok) {
+            void agyCatalogCache?.refresh().catch(() => {});
+            void agyQuotaMonitor?.refreshAfterLogin().catch(() => {});
+          }
+          return res;
+        },
+        cancel: (loginId?: string) => agyLoginManager.cancel(loginId),
+      },
+    } : {}),
     logsTail: (raw: string | undefined) => tailNodeLogs(
       PRIVATE_LOG_DIR,
       parseLogsTailParams(raw),
@@ -6019,6 +6057,7 @@ async function processWithAntigravity(
     recordAgyModel(result);
     clearInteractivePrompt("turn-completed");
     if (result.stopReason === "cancelled") throw new AcpTurnCancelledError(result.replyText);
+    void agyQuotaMonitor?.refreshAfterTurn().catch(() => {});
     return result.replyText;
   } catch (e: any) {
     if (e instanceof AcpTurnCancelledError) throw e;
@@ -6039,6 +6078,7 @@ async function processWithAntigravity(
       recordAgyModel(result);
       clearInteractivePrompt("turn-completed");
       if (result.stopReason === "cancelled") throw new AcpTurnCancelledError(result.replyText);
+      void agyQuotaMonitor?.refreshAfterTurn().catch(() => {});
       // 2026-11-23 负责人 review 第 3 条：回放判决失败后换新会话重做成功时，用户看到的不能是一条
       // 普通回复 —— 那等于悄悄丢了上下文。只有「回放型失败」才加这句人话；其它失败（idle 超时等）
       // 原有语义不变。
@@ -10271,6 +10311,7 @@ if (fileConfig.role !== "host_supervisor") {
   const tReport = Date.now();
   let initialReportTimedOut = false;
   log("[startup] waiting for initial report_status (timeout=2000ms)...");
+  agyQuotaPendingInitialPush = false;
   await Promise.race([
     reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`)),
     new Promise<void>((resolve) => {
@@ -10282,6 +10323,11 @@ if (fileConfig.role !== "host_supervisor") {
     }),
   ]);
   log(`[startup] initial report_status ${initialReportTimedOut ? "timed out (continuing)" : "completed"} (${Date.now() - tReport}ms)`);
+  agyQuotaInitialReportReady = true;
+  if (agyQuotaPendingInitialPush) {
+    agyQuotaPendingInitialPush = false;
+    void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+  }
 }
 if (
   nodeSecretsDir
