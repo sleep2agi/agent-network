@@ -1938,14 +1938,19 @@ const agyCatalogCache = RUNTIME === "antigravity"
     })()
   : null;
 
+// #1958 / #6022 — Antigravity ACP 实际运行模型与来源（必须声明在 agyQuotaMonitor 之前，避免启动探针 getModel() 命中 TDZ）。
+let agyEffectiveModel: string | undefined;
+let agyModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
+
 // #6022 —— agy 周额度与 5 小时剩余额度监控（仅 antigravity 节点启用）：
 // 启动时异步探一次 + 每 5 分钟后台刷新（timer.unref）+ 每轮完成 30s 防抖刷新 + 登录切换成功立即刷新。
+// 注意：agyQuotaMonitor?.start() 延后至 reportStatus 声明完成后调用，确保 getModel/onUpdated 引用的所有模块级绑定均已初始化（零 TDZ）。
 let agyQuotaInitialReportReady = false;
 let agyQuotaPendingInitialPush = false;
 const agyQuotaMonitor = RUNTIME === "antigravity"
   ? (() => {
       const { createAgyQuotaMonitor } = require("./runtime/agy-quota.js") as typeof import("./runtime/agy-quota.js");
-      const monitor = createAgyQuotaMonitor({
+      return createAgyQuotaMonitor({
         getModel: () => agyEffectiveModel || MODEL || undefined,
         onUpdated: () => {
           if (agyQuotaInitialReportReady) {
@@ -1955,8 +1960,6 @@ const agyQuotaMonitor = RUNTIME === "antigravity"
           }
         },
       });
-      monitor.start();
-      return monitor;
     })()
   : null;
 
@@ -2792,6 +2795,9 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
   if (rawStatus !== "offline") sseSelfHeal.onHeartbeatSuccess();
   return reportResult;
 };
+// #6022 — 在 reportStatus、lastReportedStatus、MODEL、agyEffectiveModel 等全部模块级绑定完成初始化后，
+// 再启动首次非阻塞探针与 5 分钟后台轮询，杜绝任何启动期 TDZ。
+agyQuotaMonitor?.start();
 // #672 — flip the dot now, without a task string. The sentence is written
 // by the idle report after this turn, when nothing is in flight.
 function markClaudeLoginDead(): void {
@@ -3479,8 +3485,7 @@ let agySessionId: string | undefined = undefined;
 // dashboard shows the running model rather than the configured one.
 let grokEffectiveModel: string | undefined;
 let grokModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
-let agyEffectiveModel: string | undefined;
-let agyModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
+// agyEffectiveModel / agyModelSource hoisted above agyQuotaMonitor (#6022) to avoid startup probe TDZ.
 // OpenCode V2 TUI selection. Display only: never written back into config.json.
 let opencodeEffectiveModel: string | undefined;
 // RFC-029 PR② — opencode-cli session state.
