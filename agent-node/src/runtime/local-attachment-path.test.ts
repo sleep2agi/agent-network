@@ -3,6 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, s
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import secretFixtures from "./node-files-secret-fixtures.json";
 import {
   computeOutboundLocalRelPath,
   isInboundLocalAttachmentRelPath,
@@ -82,41 +83,114 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
     }
   });
 
-  test("credential denylist 1:1 aligns with Rust local_node_fs.rs (token/password/secret/.jks/.keystore/.pypirc/*.env/.grok/sessions)", () => {
+  test("credential denylist 1:1 aligns with shared node-files-secret-fixtures.json (no false positives on normal source files)", () => {
+    for (const c of secretFixtures as Array<{ name: string; root_abs: string; rel_posix: string; secret: "secret" | null }>) {
+      expect(isSecretLocalAttachment(c.rel_posix, c.root_abs)).toBe(c.secret === "secret");
+    }
+    // 36-char hyphenated UUID and short hex staging prefixes under .anet/local-attachments/
     for (const secretPath of [
-      ".env",
-      ".env.production",
-      "prod.env",
-      "sub/.env.local",
-      "secrets.env",
-      "token.txt",
-      "api_token.json",
-      "db_password.txt",
-      "user_passwd.csv",
-      "my_secret_notes.md",
-      "certs/trust.jks",
-      "certs/release.keystore",
-      ".pypirc",
-      "tls/server.pem",
-      "tls/private.key",
-      ".anet/nodes/pigeon/config.json",
-      ".anet/nodes/pigeon/secrets.env",
-      ".anet/nodes/pigeon/local-ipc.json",
-      ".anet/nodes/pigeon/vault-grants.json",
-      ".ssh/id_rsa",
-      ".grok/sessions/session.json",
       ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_.env",
       ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_secrets.env",
-      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_token.txt",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_secrets.yaml",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_token.json",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_.pgpass",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_passwd",
       ".anet/local-attachments/20261208/abc12345_config.json",
       ".anet/local-attachments/20261208/abc12345_server.key",
       ".anet/local-attachments/20261208/abc12345_release.jks",
     ]) {
       expect(isSecretLocalAttachment(secretPath)).toBe(true);
     }
-    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_photo.png")).toBe(false);
-    expect(isSecretLocalAttachment("reports/README.md")).toBe(false);
-    expect(isSecretLocalAttachment("docs/config-guide.md")).toBe(false);
+    for (const allowedPath of [
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_TokenService.ts",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_password-reset.tsx",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_tokenizer.json",
+      ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_.env.example",
+      ".anet/local-attachments/20261208/abc12345_photo.png",
+    ]) {
+      expect(isSecretLocalAttachment(allowedPath)).toBe(false);
+    }
+    // Display-name defense still catches explicit secrets without false-positiving normal code files.
+    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "token.json")).toBe(true);
+    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "secrets.yaml")).toBe(true);
+    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "passwd")).toBe(true);
+    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "TokenService.ts")).toBe(false);
+    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "password-reset.tsx")).toBe(false);
+    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", "tokenizer.json")).toBe(false);
+    expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", ".env.example")).toBe(false);
+  });
+
+  test("normal code/doc/template files pass both inbound sanitization and outbound local transfer while explicit secrets and editor backups stay blocked", () => {
+    const projectDir = join(workRoot, "proj-precision");
+    mkdirSync(join(projectDir, "src"), { recursive: true });
+
+    for (const name of [
+      "TokenService.ts",
+      "password-reset.tsx",
+      "tokenizer.json",
+      "secret-guide.md",
+      "my-tokens-demo.ts",
+      "credentials.test.ts",
+      "secrets.test.ts",
+      "private-key-helper.ts",
+      ".env.example",
+      ".env.sample",
+      ".env.template",
+      ".envrc.example",
+      ".envrc.sample",
+      ".envrc.template",
+    ]) {
+      const outPath = join(projectDir, "src", name);
+      writeFileSync(outPath, `// ${name}\n`);
+      expect(computeOutboundLocalRelPath(outPath, projectDir)).toMatchObject({ ok: true, relPath: `src/${name}` });
+
+      const stagedRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/550e8400-e29b-41d4-a716-446655440000_${name}`;
+      const kept = sanitizeInboundLocalAttachments(
+        [{ type: "file", name, local_rel_path: stagedRel, local_node_id: "n_prec", size: 64, local_only: true }],
+        "n_prec",
+      );
+      expect(kept).toHaveLength(1);
+      expect(kept[0]!.local_rel_path).toBe(stagedRel);
+    }
+
+    for (const name of [
+      ".env~",
+      "#.env#",
+      ".env.swp",
+      ".env.swo",
+      ".env.local~",
+      ".envrc.local",
+      "private_key.json",
+      "token.backup",
+      "passwords.txt",
+      "api_keys.json",
+      "api_token.json",
+      "token.txt",
+      "db_password.txt",
+      "user_passwd.csv",
+      "service-api-key.yaml",
+      "apikey.toml",
+      "secrets.yaml",
+      "credentials.json",
+      "app.secret",
+      "token.json",
+      "tokens.json",
+      ".pgpass",
+      "passwd",
+      "id_ed25519",
+      "key.jks",
+    ]) {
+      const outPath = join(projectDir, name);
+      writeFileSync(outPath, "sensitive\n");
+      expect(computeOutboundLocalRelPath(outPath, projectDir)).toEqual({ ok: false, reason: "secret" });
+
+      const stagedRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/550e8400-e29b-41d4-a716-446655440000_${name}`;
+      const kept = sanitizeInboundLocalAttachments(
+        [{ type: "file", name, local_rel_path: stagedRel, local_node_id: "n_prec", size: 64, local_only: true }],
+        "n_prec",
+      );
+      expect(kept).toEqual([]);
+    }
   });
 
   test("Blocker #5 + #3: sanitizeInboundLocalAttachments enforces max 20 cap, mandatory node_id match, <=200MB, and valid rel path", () => {
@@ -144,7 +218,7 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
       // outside .anet/local-attachments/ → dropped
       { local_rel_path: "reports/README.md", local_node_id: "n_self", size: 100 },
       // credential file → dropped
-      { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/abc_token.txt`, local_node_id: "n_self", size: 100 },
+      { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/abc12345_token.json`, local_node_id: "n_self", size: 100 },
       // control char → dropped
       { local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/a\nb.png`, local_node_id: "n_self", size: 100 },
     ];
