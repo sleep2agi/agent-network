@@ -6472,8 +6472,8 @@ return Bun.serve({
             return { health: h?.health ?? null, health_observed_ms_ago: h?.observed_ms_ago ?? null };
           })(),
           ...degradedField(s.network_id, s.alias),
-          // #6022 — Antigravity weekly & 5h quota snapshot (sanitized; null for non-agy or legacy nodes).
-          agy_quota: (s.node_id ? agyQuotaByNode.get(s.node_id) ?? null : null),
+          // #6022 — Antigravity weekly & 5h quota snapshot (sanitized; omitted when absent so non-agy / legacy rows stay byte-stable).
+          ...(s.node_id && agyQuotaByNode.has(s.node_id) ? { agy_quota: agyQuotaByNode.get(s.node_id)! } : {}),
           queue_depth: depth?.get(queueDepthKey(s.network_id, s.alias)) ?? 0,
         };
       });

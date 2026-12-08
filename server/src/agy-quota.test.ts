@@ -281,7 +281,9 @@ describe("#6022 Hub report_status ingest & REST/MCP projections", () => {
     const statusBody = (await statusRes.json()) as any;
     const sessByAlias = Object.fromEntries(statusBody.sessions.map((s: any) => [s.alias, s]));
     expect(sessByAlias["agy-quota-node"].agy_quota).toEqual(SAMPLE_QUOTA);
-    expect(sessByAlias["legacy-oc-node"].agy_quota).toBeNull();
+    // /api/status omits optional snapshot-derived fields on non-agy/legacy rows to preserve GOLDEN_RESPONSE_KEYS.statusSession
+    expect("agy_quota" in sessByAlias["legacy-oc-node"]).toBe(false);
+    expect(sessByAlias["legacy-oc-node"].agy_quota ?? null).toBeNull();
 
     const singleByAlias = (await (await fetch(
       `${base}/api/status?network_id=${net}&alias=${encodeURIComponent("agy-quota-node")}`,
