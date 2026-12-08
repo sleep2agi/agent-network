@@ -14,14 +14,18 @@
 //      (`nlink === 1`) files whose segment-by-segment `lstat` & `realpath` stay
 //      strictly inside `<project_dir>` with zero symlink escape and `size <= 200 MiB`.
 //   4. Credential denylist (`secretReasonFor` from `node-files.ts`, 1:1 aligned
-//      with Rust `local_node_fs.rs`) blocks `.env*`, `*.env`, `secrets.env*`,
-//      `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_*`,
-//      `credentials*`, `auth.json`, `.pypirc`, `.npmrc`, `.netrc`,
-//      `.git-credentials`, `*secret*`, `*token*`, `*passwd*`, `*password*`,
-//      `.anet/.../config.json*`, `.anet/.../local-ipc.json*`,
+//      with Rust `local_node_fs.rs` and `node-files-secret-fixtures.json`) blocks
+//      `.env*`, `*.env`, `secrets.*`, `*.secret`, `*.secrets`, `token.json`,
+//      `tokens.json`, `.token`, `*.token`, `auth.json`, `credentials`,
+//      `credentials.*`, `.netrc`, `*.netrc`, `.npmrc`, `*.npmrc`, `.pypirc`,
+//      `.pgpass`, `passwd`, `.git-credentials`, `*.pem`, `*.key`, `*.p12`,
+//      `*.pfx`, `*.jks`, `*.keystore`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`,
+//      `id_dsa*`, `.anet/.../config.json*`, `.anet/.../local-ipc.json*`,
 //      `.anet/.../vault-grants.json*`, `.git/`, `.ssh/`, `.gnupg/`, `.aws/`,
 //      `.codex/`, `.claude/`, `.grok/` (including `.grok/sessions`), `codex-home/`
-//      on BOTH inbound and outbound paths (including `<uuid>_<secretName>`).
+//      on BOTH inbound and outbound paths (including `<uuid>_<orig>` staging
+//      prefixes) without false-positiving normal code files like `TokenService.ts`,
+//      `password-reset.tsx`, or `tokenizer.json`.
 //   5. Error strings NEVER leak host absolute paths.
 
 import { lstatSync, realpathSync, statSync } from "node:fs";
@@ -37,7 +41,7 @@ export type LocalFileMode = "dual" | "local_only";
 
 const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const STAGED_UUID_PREFIX_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_(.+)$/i;
-const STAGED_HEX_PREFIX_RE = /^[0-9a-z_-]{6,64}_(.+)$/i;
+const STAGED_HEX_PREFIX_RE = /^[0-9a-z-]{6,64}_(.+)$/i;
 const ANET_PRIVATE_BASENAME_PREFIXES = [
   "config.json",
   "secrets.env",
@@ -90,13 +94,21 @@ export function isInboundLocalAttachmentRelPath(relPosix: string): boolean {
   return true;
 }
 
-function isProtectedBasename(base: string): boolean {
+function hasAnetAncestor(relPosix: string, rootAbsPosix = ""): boolean {
+  const relSegs = relPosix.split("/").filter((s) => s !== "" && s !== ".").map((s) => s.toLowerCase());
+  const rootSegs = rootAbsPosix.split("/").filter((s) => s !== "" && s !== ".").map((s) => s.toLowerCase());
+  return rootSegs.includes(".anet") || relSegs.slice(0, -1).includes(".anet");
+}
+
+function isProtectedBasename(base: string, inAnetContext = false): boolean {
   const trimmed = base.trim();
   if (!trimmed) return false;
   if (secretReasonFor(trimmed) !== null) return true;
-  const lower = trimmed.toLowerCase();
-  if (ANET_PRIVATE_BASENAME_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
-    return true;
+  if (inAnetContext) {
+    const lower = trimmed.toLowerCase();
+    if (ANET_PRIVATE_BASENAME_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+      return true;
+    }
   }
   return false;
 }
@@ -105,9 +117,11 @@ function isProtectedBasename(base: string): boolean {
  * Credential denylist check aligned 1:1 with `node-files.ts` / Rust `local_node_fs.rs`.
  * Checks:
  *  - full normalized relative path (`relPosix`) with optional `rootAbsPosix`
- *  - staged `<uuid>_<origName>` filename suffix (so staged copies of `.env`,
- *    `secrets.env`, `config.json`, `token.txt`, `*.jks`, `id_rsa`, `*.pem`,
- *    `*.key` are also blocked)
+ *  - staged `<uuid>_<origName>` (and `<prefix>_<origName>` inside `.anet/local-attachments/`)
+ *    filename suffix so staged copies of `.env`, `secrets.yaml`, `token.json`,
+ *    `.pgpass`, `passwd`, `config.json`, `*.jks`, `id_ed25519`, `*.pem`, `*.key`
+ *    are blocked while staged `TokenService.ts`, `tokenizer.json`, `password-reset.tsx`
+ *    remain allowed
  *  - optional client-supplied `displayName`
  */
 export function isSecretLocalAttachment(
@@ -117,18 +131,22 @@ export function isSecretLocalAttachment(
 ): boolean {
   if (secretReasonFor(relPosix, rootAbsPosix) !== null) return true;
 
+  const inAnet = hasAnetAncestor(relPosix, rootAbsPosix);
+  const inStaging = isInboundLocalAttachmentRelPath(relPosix);
   const base = relPosix.split("/").pop() ?? "";
   if (base) {
-    if (base.toLowerCase().startsWith("secrets.env")) return true;
     const uuidMatch = STAGED_UUID_PREFIX_RE.exec(base);
-    if (uuidMatch?.[1] && isProtectedBasename(uuidMatch[1])) return true;
-    const hexMatch = STAGED_HEX_PREFIX_RE.exec(base);
-    if (hexMatch?.[1] && isProtectedBasename(hexMatch[1])) return true;
+    if (uuidMatch?.[1]) {
+      if (isProtectedBasename(uuidMatch[1], inAnet)) return true;
+    } else if (inStaging) {
+      const hexMatch = STAGED_HEX_PREFIX_RE.exec(base);
+      if (hexMatch?.[1] && isProtectedBasename(hexMatch[1], inAnet)) return true;
+    }
   }
 
   if (typeof displayName === "string" && displayName.trim().length > 0) {
     const cleanDisplay = toPosixRelPath(displayName.trim()).split("/").pop() ?? "";
-    if (cleanDisplay && isProtectedBasename(cleanDisplay)) return true;
+    if (cleanDisplay && isProtectedBasename(cleanDisplay, inAnet)) return true;
   }
 
   return false;

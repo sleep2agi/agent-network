@@ -8,8 +8,11 @@
 //   🔴 2. 解析后取 realpath,必须仍在工作目录的 realpath 之内 —— 软链接逃不出去
 //         (resolveInsideWorkDir)。列目录时软链接只报类型,不跟出去。
 //   🔴 3. 凭据类文件**永远不回内容**,连精确大小也不回(secretReasonFor,纯函数、有测试):
-//         .env*、*.pem、*.key、id_*、auth.json、credentials*、*.p12/*.pfx、.npmrc、.netrc、
-//         .git-credentials、.anet/ 下的 config.json、.git/ 内一切、各运行时会话库
+//         .env*、*.env、secrets.*、*.secret、*.secrets、token.json、tokens.json、.token、*.token、
+//         auth.json、credentials、credentials.*、.npmrc、.netrc、.pypirc、.pgpass、passwd、
+//         .git-credentials、*.pem、*.key、*.p12、*.pfx、*.jks、*.keystore、
+//         id_rsa*/id_ed25519*/id_ecdsa*/id_dsa*、.anet/ 下的 config.json*/secrets.env*/
+//         vault-grants.json*/local-ipc.json*、.git/ 内一切、各运行时会话库
 //         (codex-home/ .codex/ .grok/ .claude/)以及 .ssh/ .gnupg/ .aws/。
 //         判定同时看「请求的路径」和「realpath 之后的路径」,指向凭据的软链接也挡住。
 //   🔴 4. node_modules / .git 只列出目录本身,不往里走(no_descend)。
@@ -66,7 +69,22 @@ export interface NodeFileReadResult {
 const SECRET_DIRS = new Set([".git", "codex-home", ".codex", ".grok", ".claude", ".ssh", ".gnupg", ".aws"]);
 /** 目录名:列出但不进入,不算凭据。 */
 const SKIPPED_DIRS = new Set(["node_modules"]);
-const SECRET_EXACT = new Set(["auth.json", ".npmrc", ".netrc", ".git-credentials"]);
+/** 明确密钥/凭据基名(精确匹配,大小写不敏感,避免子串误伤正常源码如 TokenService.ts / password-reset.tsx / tokenizer.json)。 */
+const SECRET_EXACT = new Set([
+  "auth.json",
+  "token.json",
+  "tokens.json",
+  ".token",
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+  ".pgpass",
+  ".git-credentials",
+  "credentials",
+  "passwd",
+]);
+/** SSH 私钥文件名前缀(避免误伤 id_generator.ts 等普通源码)。 */
+const SSH_KEY_PREFIXES = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
 /** Files a node keeps next to its config under `.anet/`: the node token (config.json), its secrets
  *  (secrets.env, vault-grants.json) and the local IPC token (local-ipc.json, #5995). Matched as
  *  prefixes so editor/backup copies (config.json.bak, secrets.env~) stay hidden too. */
@@ -80,7 +98,7 @@ const splitSegs = (p: string): string[] => p.split("/").filter((s) => s !== "" &
  *   rootAbs  —— 工作目录自身的绝对路径(posix);只作为「祖先目录」参与判定:工作目录本身
  *               就在 .claude/ .codex/ 之类里面时,里面的一切都算凭据;在 .anet/ 里面时
  *               config.json* / secrets.env* / vault-grants.json* / local-ipc.json* 算凭据。工作目录自己的名字不参与文件名规则。
- * 任一祖先段(含末段)是凭据目录 → secret;末段按文件名规则判。大小写不敏感(macOS 默认不分大小写)。
+ * 任一祖先段(含末段)是凭据目录 → secret;末段按精确文件名/明确模式规则判(大小写不敏感,绝不做宽泛子串匹配)。
  */
 export function secretReasonFor(relPosix: string, rootAbs = ""): "secret" | null {
   const rootSegs = splitSegs(rootAbs);
@@ -89,14 +107,18 @@ export function secretReasonFor(relPosix: string, rootAbs = ""): "secret" | null
   if (lower.length === 0) return null;
   for (const s of lower) if (SECRET_DIRS.has(s)) return "secret";
   const base = lower[lower.length - 1]!;
+  // 1. 环境变量文件: .env / .env.* / .envrc / *.env
   if (base.startsWith(".env") || base.endsWith(".env")) return "secret";
-  if (SECRET_EXACT.has(base) || base === ".pypirc") return "secret";
+  // 2. 明确密钥/凭据文件名与精确前后缀模式
+  if (SECRET_EXACT.has(base)) return "secret";
+  if (base.startsWith("secrets.") || base.endsWith(".secret") || base.endsWith(".secrets")) return "secret";
+  if (base.endsWith(".token")) return "secret";
+  if (base.startsWith("credentials.")) return "secret";
   if (base.endsWith(".npmrc") || base.endsWith(".netrc")) return "secret";
-  if (base.startsWith("id_")) return "secret";
-  if (base.startsWith("credentials")) return "secret";
+  // 3. 证书 / 私钥 / 节点机密文件
+  if (SSH_KEY_PREFIXES.some((prefix) => base.startsWith(prefix))) return "secret";
   if (/\.(pem|key|p12|pfx|jks|keystore)$/.test(base)) return "secret";
   if (ANET_PRIVATE_FILES.some((name) => base.startsWith(name)) && [...rootSegs, ...lower.slice(0, -1)].includes(".anet")) return "secret";
-  if (base.includes("secret") || base.includes("token") || base.includes("passwd") || base.includes("password")) return "secret";
   return null;
 }
 

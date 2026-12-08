@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { secretReasonFor } from "./node-files";
 
 // app#225 follow-up —— claude-code 会话节点(channel server node-server.ts)也要答
 // 规则文件门铃。两个包不能互相 import(agent-node 不依赖 @sleep2agi/agent-network),
@@ -37,5 +38,16 @@ describe("app#225 rules-file logic is byte-identical across packages", () => {
       expect(specs.length).toBeGreaterThan(0);
       for (const spec of specs) expect(spec.startsWith("node:") || ALLOWED_SIBLINGS.has(spec)).toBe(true);
     }
+  });
+
+  test("CLI copy of node-files.ts matches shared node-files-secret-fixtures.json (positives and negatives)", () => {
+    const fixture = JSON.parse(readFileSync(join(AGENT_NODE, "node-files-secret-fixtures.json"), "utf8")) as {
+      secret: string[];
+      allowed: string[];
+    };
+    expect(fixture.secret.length).toBeGreaterThan(0);
+    expect(fixture.allowed.length).toBeGreaterThan(0);
+    for (const p of fixture.secret) expect(secretReasonFor(p)).toBe("secret");
+    for (const p of fixture.allowed) expect(secretReasonFor(p)).toBeNull();
   });
 });
