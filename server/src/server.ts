@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { hostSupervisorIdentityRows } from "./host-supervisor-identity.js";
 import { buildServeErrorResponse } from "./serve-error.js";
 import { sanitizeRuntimeReadiness } from "./runtime-readiness.js";
+import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
 import { ifNoneMatchHits, memoStatusBody } from "./status-read-cache";
 import { dispatchQueueInfo, queueDepthByNode, queueDepthKey } from "./task-queue-ahead.js";
@@ -6358,11 +6359,12 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyQuotaByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
         const grantsCap = new Set<string>();
+        const quotas = new Map<string, AgyQuotaSnapshot>();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
           try {
@@ -6374,11 +6376,13 @@ return Bun.serve({
                 if (snap?.node_secrets_capable === true) nodeCap.add(r.node_id);
                 if (snap?.secrets_hot_capable === true) hotCap.add(r.node_id);
                 if (vaultGrantUnsupportedReason(snap) === null) grantsCap.add(r.node_id);
+                const quota = sanitizeAgyQuota(snap?.agy_quota);
+                if (quota) quotas.set(r.node_id, quota);
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyQuotaByNode: quotas };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -6469,6 +6473,8 @@ return Bun.serve({
             return { health: h?.health ?? null, health_observed_ms_ago: h?.observed_ms_ago ?? null };
           })(),
           ...degradedField(s.network_id, s.alias),
+          // #6022 — Antigravity weekly & 5h quota snapshot (sanitized; omitted when absent so non-agy / legacy rows stay byte-stable).
+          ...(s.node_id && agyQuotaByNode.has(s.node_id) ? { agy_quota: agyQuotaByNode.get(s.node_id)! } : {}),
           queue_depth: depth?.get(queueDepthKey(s.network_id, s.alias)) ?? 0,
         };
       });
@@ -9364,6 +9370,8 @@ return Bun.serve({
             ? parsedSnapshot.agy_login_state
             : (parsedSnapshot?.agy_login_state === "unknown" ? "unknown" : null),
           agy_hot_model_capable: parsedSnapshot?.agy_hot_model_capable === true ? true : null,
+          // #6022 —— agy 周额度与 5 小时剩余额度（严格白名单净化；非 agy 或老节点为 null）
+          agy_quota: sanitizeAgyQuota(parsedSnapshot?.agy_quota),
           // 「CLI 在等一个选项」：与 workdir **同一套权限**。
           // 2026-11-22 review：codex_trust / claude_trust 的真实文本常带目录路径
           //（"Do you trust the files in this folder? <path>"），而 excerpt 只做 token 脱敏、

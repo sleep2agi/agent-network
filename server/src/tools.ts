@@ -1,4 +1,5 @@
 import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterChanged } from "./all-status-cache.js";
+import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { memoRequest, requestClientIP } from "./request-memo.js";
 import { descriptionSummary } from "./node-attrs-validate.js";
 import { parseScheduledWorkOutcome, qualifyScheduledWorkOutcome, saveScheduledWorkOutcome } from "./scheduled-work-outcome.js";
@@ -1075,6 +1076,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         agy_models: z.array(z.string().max(200)).max(200).optional().catch(undefined),
         agy_login_state: z.enum(["logged_in", "needs_login", "unknown"]).optional().catch(undefined),
         agy_hot_model_capable: z.literal(true).optional().catch(undefined),
+        // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
+        // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）
+        agy_quota: z.unknown().optional(),
         // #5332 —— 回合控制能力位（客户端据此显不显示「停止 / 打断并发送 / 插话」）
         turn_interrupt_capable: z.boolean().optional().catch(undefined),
         turn_steer_capable: z.boolean().optional().catch(undefined),
@@ -2193,18 +2197,26 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   //  Hub Tools (5)
   // ═══════════════════════════════════════════
 
-  /** node_id → 职责介绍(只取写了的)。一条 IN 查询,不按行回查。 */
-  const nodeDescriptions = (ids: string[]): Map<string, string> => {
-    const out = new Map<string, string>();
+  /** node_id → 职责介绍 + 净化后的 agy_quota（一条 IN 查询，不按行回查）。 */
+  const nodeStatusExtras = (ids: string[]): { descriptions: Map<string, string>; agyQuotas: Map<string, AgyQuotaSnapshot> } => {
+    const descriptions = new Map<string, string>();
+    const agyQuotas = new Map<string, AgyQuotaSnapshot>();
     const uniq = [...new Set(ids)];
     for (let i = 0; i < uniq.length; i += 500) {
       const chunk = uniq.slice(i, i + 500);
       const marks = chunk.map((_, j) => `?${j + 1}`).join(", ");
-      for (const r of db.all<any>(`SELECT node_id, description FROM nodes WHERE description IS NOT NULL AND node_id IN (${marks})`, ...chunk)) {
-        if (typeof r.description === "string" && r.description) out.set(r.node_id, r.description);
+      for (const r of db.all<any>(`SELECT node_id, description, config_snapshot FROM nodes WHERE (description IS NOT NULL OR config_snapshot IS NOT NULL) AND node_id IN (${marks})`, ...chunk)) {
+        if (typeof r.description === "string" && r.description) descriptions.set(r.node_id, r.description);
+        if (typeof r.config_snapshot === "string" && r.config_snapshot) {
+          try {
+            const snap = JSON.parse(r.config_snapshot);
+            const quota = sanitizeAgyQuota(snap?.agy_quota);
+            if (quota) agyQuotas.set(r.node_id, quota);
+          } catch { /* ignore malformed snapshot */ }
+        }
       }
     }
-    return out;
+    return { descriptions, agyQuotas };
   };
 
   server.tool(
@@ -2249,12 +2261,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // #500 step 2 — queue_depth = open tasks on that node (task-queue-ahead.ts); one GROUP BY, not one query per row.
       const rows = db.all<any>(sql, ...params);
       const depth = queueDepthByNode(rows.map((r: any) => r.alias));
-      // admin 2026-11-15 —— 节点职责介绍:别的节点挑人派活前就能看到「它负责什么、能干什么」。
-      // 列表里只给一行摘要(description,≤ 120 字;没写就不带这个键),整段在 get_session_status。
-      const duty = nodeDescriptions(rows.map((r: any) => r.node_id).filter((id: unknown): id is string => typeof id === "string" && !!id));
+      // admin 2026-11-15 —— 节点职责介绍 + #6022 agy 周/5h 额度快照（合用一条 IN 查询）。
+      const nodeExtras = nodeStatusExtras(rows.map((r: any) => r.node_id).filter((id: unknown): id is string => typeof id === "string" && !!id));
       const sessions = rows.map((s: any) => {
-        const summary = descriptionSummary(s.node_id ? duty.get(s.node_id) : null);
-        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, ...(summary ? { description: summary } : {}) };
+        const summary = descriptionSummary(s.node_id ? nodeExtras.descriptions.get(s.node_id) : null);
+        const agy_quota = (s.node_id ? nodeExtras.agyQuotas.get(s.node_id) : null) ?? null;
+        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, ...(summary ? { description: summary } : {}) };
       });
 
       // `summary` has always counted every session in the read scope, ignoring
@@ -2310,11 +2322,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       recentSql += " ORDER BY completed_at DESC LIMIT 5";
       const recent = db.all(recentSql, ...recentParams);
 
-      // admin 2026-11-15 —— 节点的「名片」:职责介绍整段 + 展示名 / 团队 / 标签(都是给别人看的,不是它自己的 AGENTS.md)。
+      // admin 2026-11-15 —— 节点的「名片」:职责介绍整段 + 展示名 / 团队 / 标签 + #6022 agy_quota。
       const sid = (session as any)?.node_id;
       const node = typeof sid === "string" && sid
-        ? db.get<any>("SELECT display_name, team, tags, description FROM nodes WHERE node_id = ?1", sid)
+        ? db.get<any>("SELECT display_name, team, tags, description, config_snapshot FROM nodes WHERE node_id = ?1", sid)
         : null;
+      const agyQuota = (() => {
+        if (typeof node?.config_snapshot !== "string" || !node.config_snapshot) return null;
+        try { return sanitizeAgyQuota(JSON.parse(node.config_snapshot)?.agy_quota); } catch { return null; }
+      })();
+      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota } : session;
       const profile = node ? {
         description: node.description ?? null,
         display_name: node.display_name ?? null,
@@ -2325,7 +2342,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ ok: true, session, profile, inbox_pending: pending?.cnt ?? 0, recent_completions: recent }),
+            text: JSON.stringify({ ok: true, session: sessionWithQuota, profile, inbox_pending: pending?.cnt ?? 0, recent_completions: recent }),
           },
         ],
       };
@@ -4902,7 +4919,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   // start 的授权 URL 走 result_content；submit 的 content 是 {login_id, code}，ack 后立即清除。
   server.tool(
     "start_agy_login",
-    "Start `agy acp --login` on an Antigravity node and return the Google authorization URL. Poll get_rules_file_result with request_id: {url, login_id, expires_at}.",
+    "Start `agy acp --login` on an Antigravity node; poll get_rules_file_result(request_id) for {url, login_id, expires_at}.",
     {
       ...NODE_ID_ALIAS_FIELDS,
       alias: z.string().min(1).max(200).optional().describe("Instead of node_id: node or rules_file_capable session alias."),
@@ -4917,9 +4934,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "submit_agy_login_code",
-    "Submit the Google authorization code (or the full redirect URL) for a started agy login. Code is relayed once and purged after the node acknowledges.",
+    "Submit Google auth code or redirect URL for a started agy login (relayed once, purged on ack).",
     {
-      request_id: z.string().min(1).max(200).describe("request_id from start_agy_login's result (not the login_id)."),
+      request_id: z.string().min(1).max(200).describe("request_id from start_agy_login (not login_id)"),
       login_id: z.string().min(1).max(200),
       code: z.string().min(1).max(AGY_LOGIN_CODE_MAX),
       node_id: z.string().max(200).optional(),
@@ -8832,6 +8849,11 @@ export function trustedConfigSnapshotForNode(
     // valid
   } else {
     delete copy.live_orphan_children;
+  }
+  if ("agy_quota" in copy) {
+    const cleanQuota = sanitizeAgyQuota(copy.agy_quota);
+    if (cleanQuota) copy.agy_quota = cleanQuota;
+    else delete copy.agy_quota;
   }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(
