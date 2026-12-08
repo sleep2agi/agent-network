@@ -50,6 +50,12 @@ import { mkdirSync, statSync, writeFileSync, chmodSync, readdirSync, rmSync, exi
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import { join, extname, dirname, isAbsolute, relative, sep } from "node:path";
 import { probeDirectDownloadTarget } from "./direct-storage";
+import {
+  isInboundLocalAttachmentRelPath,
+  isSecretLocalAttachment,
+  normalizeLocalRelPath,
+  resolveInboundLocalAttachment,
+} from "./local-attachment-path";
 
 export const DEFAULT_MAX_BYTES = (() => {
   const env = process.env.COMMHUB_ATTACHMENT_MAX_BYTES;
@@ -72,12 +78,22 @@ export interface AttachmentDescriptor {
   mime?: string;
   name?: string;
   size?: number;
+  /** #6012 — normalized POSIX relative path under node project_dir (.anet/local-attachments/...). */
+  local_rel_path?: string;
+  /** #6012 — true when attachment was not uploaded to Hub (e.g. >12 MiB or pure local transfer). */
+  local_only?: boolean;
+  /** #6012 — optional owner node_id for multi-node same-machine verification. */
+  local_node_id?: string;
 }
 
 export interface ResolveAttachmentDeps {
   hubUrl: string;
   authToken: string;
   cacheDir: string;
+  /** #6012 — node project_dir used as root for controlled `.anet/local-attachments/` resolution. */
+  projectDir?: string;
+  /** #6012 — current node_id matched against `attachment.local_node_id` when both are provided. */
+  nodeId?: string;
   maxBytes?: number;
   /** Injectable for tests. Defaults to global fetch. */
   fetch?: typeof fetch;
@@ -88,7 +104,7 @@ export interface ResolveAttachmentDeps {
 }
 
 export type ResolveResult =
-  | { ok: true; localPath: string; cached: boolean; bytes: number }
+  | { ok: true; localPath: string; cached: boolean; bytes: number; source?: "local" | "hub" | "legacy_path" }
   | { ok: false; error: string; code: "no_file_id_no_path" | "file_id_invalid" | "size_exceeded" | "fetch_failed" | "write_failed" | "auth_failed" | "not_found" | "untrusted_local_path" };
 
 function trustedLocalRoots(deps: ResolveAttachmentDeps): string[] {
@@ -126,6 +142,9 @@ function trustedRegularLocalPath(path: string, deps: ResolveAttachmentDeps): str
 /**
  * Resolve one attachment to a local-fs path the LLM runtime can open.
  * Strategy:
+ *   0. local_rel_path present → resolve strictly inside `<projectDir>/.anet/local-attachments/`
+ *      (zero Hub/S3 fetch, supports >12 MiB & local_only; hard-rejects path injection/symlink/secrets;
+ *      falls back to Hub `file_id` only if file is absent on this host or belongs to another node)
  *   1. file_id present → fetch from hub /api/files/<file_id> (cache key)
  *   2. else if path is a trusted owner-local regular file → canonical path
  *   3. else → error (caller should drop the attachment with a log)
@@ -136,6 +155,57 @@ export async function resolveAttachmentToLocalPath(
 ): Promise<ResolveResult> {
   const fetchFn = deps.fetch ?? fetch;
   const maxBytes = deps.maxBytes ?? DEFAULT_MAX_BYTES;
+
+  // Path 0 — #6012 controlled local direct attachment (.anet/local-attachments/...)
+  if (typeof attachment.local_rel_path === "string" && attachment.local_rel_path.length > 0) {
+    if (deps.projectDir) {
+      const localRes = resolveInboundLocalAttachment({
+        projectDir: deps.projectDir,
+        localRelPath: attachment.local_rel_path,
+        localNodeId: attachment.local_node_id,
+        expectedNodeId: deps.nodeId,
+        displayName: attachment.name,
+      });
+      if (localRes.ok) {
+        return {
+          ok: true,
+          localPath: localRes.localPath,
+          cached: true,
+          bytes: localRes.bytes,
+          source: "local",
+        };
+      }
+      if (localRes.kind === "security_reject") {
+        // Never fall through on path injection, symlink escape, or credential denylist hits.
+        return { ok: false, code: localRes.code, error: localRes.reason };
+      }
+      // File missing on this host or staged on another node: fall back to Hub file_id if available.
+      if (!attachment.file_id) {
+        return { ok: false, code: localRes.code, error: localRes.reason };
+      }
+    } else {
+      // Even without projectDir, reject malformed / outside-root / secret local_rel_path loudly.
+      const normalized = normalizeLocalRelPath(attachment.local_rel_path);
+      if (
+        !normalized ||
+        !isInboundLocalAttachmentRelPath(normalized) ||
+        isSecretLocalAttachment(normalized, "", attachment.name)
+      ) {
+        return {
+          ok: false,
+          code: "untrusted_local_path",
+          error: "local_rel_path failed controlled attachment boundary validation",
+        };
+      }
+      if (!attachment.file_id) {
+        return {
+          ok: false,
+          code: "not_found",
+          error: "projectDir is not configured for local_rel_path resolution",
+        };
+      }
+    }
+  }
 
   // Path 1 — file_id available (the right way)
   if (attachment.file_id) {
@@ -150,7 +220,7 @@ export async function resolveAttachmentToLocalPath(
       try {
         const st = statSync(localPath);
         if (st.size === attachment.size) {
-          return { ok: true, localPath, cached: true, bytes: st.size };
+          return { ok: true, localPath, cached: true, bytes: st.size, source: "hub" };
         }
       } catch { /* fall through to refetch */ }
     }
@@ -163,7 +233,7 @@ export async function resolveAttachmentToLocalPath(
     if (localPath) {
       let bytes = 0;
       try { bytes = statSync(localPath).size; } catch { /* ok */ }
-      return { ok: true, localPath, cached: true, bytes };
+      return { ok: true, localPath, cached: true, bytes, source: "legacy_path" };
     }
     if (existsSync(attachment.path)) {
       return {
@@ -324,7 +394,7 @@ async function fetchAndCache(
     return { ok: false, code: "write_failed", error: `rename failed: ${e?.message || e}` };
   }
 
-  return { ok: true, localPath, cached: false, bytes };
+  return { ok: true, localPath, cached: false, bytes, source: "hub" };
 }
 
 /** Extension picker — prefers attachment.name's ext, falls back to a

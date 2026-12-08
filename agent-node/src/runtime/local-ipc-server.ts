@@ -610,8 +610,8 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
 
   const deliverEventToClient = (client: ConnectedClient, frame: LocalIpcEventFrame): void => {
     if (client.closed || !client.authenticated || !client.subscribed) return;
-    // 写队列超过 256 KiB 背压上限时丢弃中间过程帧，保留终态 turn_state 并在恢复可写时补发 dropped 计数
-    if (frame.kind !== "turn_state" && client.socket.writableLength >= writeBufferMax) {
+    // 写队列超过 256 KiB 背压上限时丢弃中间过程帧，保留终态 turn_state / task_completed 并在恢复可写时补发 dropped 计数
+    if (frame.kind !== "turn_state" && frame.kind !== "task_completed" && client.socket.writableLength >= writeBufferMax) {
       client.droppedEvents += 1;
       return;
     }

@@ -379,11 +379,28 @@ export const sharedUploadRateLimiter = new UploadRateLimiter();
  */
 export type TaskAttachment = {
   type: "file";
-  file_id: string;
+  file_id?: string;
   name?: string;
   mime?: string;
   size?: number;
+  /** #6012 — normalized POSIX relative path under node project_dir (never host absolute path). */
+  local_rel_path?: string;
+  /** #6012 — true when attachment is delivered directly from local node without Hub upload. */
+  local_only?: boolean;
+  /** #6012 — optional owner node_id for multi-node same-machine validation. */
+  local_node_id?: string;
 };
+
+const LOCAL_NODE_ID_REGEX = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function isValidLocalRelPath(raw: unknown): raw is string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 1024) return false;
+  if (raw.includes("\0") || raw.includes("\\")) return false;
+  if (raw.startsWith("/") || raw.startsWith("~") || /^[A-Za-z]:/.test(raw)) return false;
+  const segs = raw.split("/").filter((s) => s !== "" && s !== ".");
+  if (segs.length === 0 || segs.some((s) => s === "..")) return false;
+  return true;
+}
 
 /**
  * #222 cross-host attachment safety — strip `path` from meta.attachments
@@ -435,7 +452,17 @@ export function validateAttachments(
     const a: any = input[i];
     if (!a || typeof a !== "object") return { ok: false, error: `attachments[${i}] is not an object` };
     if (a.type !== "file") return { ok: false, error: `attachments[${i}].type must be "file"` };
-    if (typeof a.file_id !== "string" || !FILE_ID_REGEX.test(a.file_id)) {
+    if (a.local_only !== undefined && typeof a.local_only !== "boolean") {
+      return { ok: false, error: `attachments[${i}].local_only must be a boolean` };
+    }
+    if (a.local_rel_path !== undefined && !isValidLocalRelPath(a.local_rel_path)) {
+      return { ok: false, error: `attachments[${i}].local_rel_path is invalid` };
+    }
+    if (a.local_node_id !== undefined && (typeof a.local_node_id !== "string" || !LOCAL_NODE_ID_REGEX.test(a.local_node_id))) {
+      return { ok: false, error: `attachments[${i}].local_node_id is invalid` };
+    }
+    const isLocalOnlyWithoutFileId = a.local_only === true && typeof a.local_rel_path === "string" && a.file_id === undefined;
+    if (!isLocalOnlyWithoutFileId && (typeof a.file_id !== "string" || !FILE_ID_REGEX.test(a.file_id))) {
       return { ok: false, error: `attachments[${i}].file_id is invalid` };
     }
     if (a.name !== undefined && (typeof a.name !== "string" || a.name.length > 255)) {
@@ -444,10 +471,23 @@ export function validateAttachments(
     if (a.mime !== undefined && (typeof a.mime !== "string" || a.mime.length > 100)) {
       return { ok: false, error: `attachments[${i}].mime must be a string ≤ 100 chars` };
     }
-    if (a.size !== undefined && (typeof a.size !== "number" || a.size < 0 || a.size > maxBytes)) {
-      return { ok: false, error: `attachments[${i}].size must be a non-negative number ≤ ${maxBytes}` };
+    if (a.size !== undefined) {
+      const sizeLimit = isLocalOnlyWithoutFileId ? Number.MAX_SAFE_INTEGER : maxBytes;
+      if (typeof a.size !== "number" || !Number.isFinite(a.size) || a.size < 0 || a.size > sizeLimit) {
+        return { ok: false, error: `attachments[${i}].size must be a non-negative number ≤ ${sizeLimit}` };
+      }
     }
-    out.push({ type: "file", file_id: a.file_id, name: a.name, mime: a.mime, size: a.size });
+    const entry: TaskAttachment = {
+      type: "file",
+      ...(a.file_id !== undefined ? { file_id: a.file_id } : {}),
+      name: a.name,
+      mime: a.mime,
+      size: a.size,
+      ...(a.local_rel_path !== undefined ? { local_rel_path: a.local_rel_path } : {}),
+      ...(a.local_only !== undefined ? { local_only: a.local_only } : {}),
+      ...(a.local_node_id !== undefined ? { local_node_id: a.local_node_id } : {}),
+    };
+    out.push(entry);
   }
   return { ok: true, attachments: out };
 }

@@ -33,6 +33,9 @@ const HUB = _env.hub;
 const TOKEN = _env.token;
 const ALIAS = process.env.ANET_UPLOAD_ALIAS || process.env.COMMHUB_ALIAS || "";
 const NODE_DIR = process.env.ANET_NODE_DIR || "";
+const NODE_ID = process.env.ANET_NODE_ID || process.env.COMMHUB_NODE_ID || "";
+const PROJECT_DIR = process.env.ANET_PROJECT_DIR || process.cwd();
+const LOCAL_FILE_MODE = process.env.ANET_LOCAL_FILE_MODE === "local_only" ? "local_only" : undefined;
 
 const server = new Server(
   { name: "commhub-upload", version: "0.1.0" },
@@ -75,6 +78,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     authToken: TOKEN,
     alias: ALIAS || undefined,
     nodeDir: NODE_DIR || undefined,
+    projectDir: PROJECT_DIR || undefined,
+    nodeId: NODE_ID || undefined,
+    localFileMode: LOCAL_FILE_MODE,
     allowedRoots: defaultControlledUploadRoots({
       alias: ALIAS || undefined,
       nodeDir: NODE_DIR || undefined,

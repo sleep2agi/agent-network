@@ -1,8 +1,12 @@
 import { extname, resolve } from "node:path";
+import { isInboundLocalAttachmentRelPath, normalizeLocalRelPath } from "./local-attachment-path";
 
 const PATH_PROMPT_RUNTIME_SET = new Set([
   "codex-app-server",
   "opencode",
+]);
+const IMAGE_EXTENSION_SET = new Set([
+  ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp",
 ]);
 const READABLE_EXTENSION_SET = new Set([
   ".bmp", ".csv", ".docx", ".gif", ".jpeg", ".jpg", ".json",
@@ -22,11 +26,36 @@ const READABLE_MIME_SET = new Set([
   "text/plain",
 ]);
 
-function isAllowlistedReadableAttachment(attachment: { name?: unknown; mime?: unknown }): boolean {
+function isAllowlistedReadableAttachment(attachment: { name?: unknown; mime?: unknown; local_rel_path?: unknown }): boolean {
   const mime = typeof attachment.mime === "string" ? attachment.mime.toLowerCase() : "";
   if (READABLE_MIME_SET.has(mime)) return true;
-  const extension = typeof attachment.name === "string" ? extname(attachment.name).toLowerCase() : "";
+  const name = typeof attachment.name === "string" && attachment.name.length > 0
+    ? attachment.name
+    : typeof attachment.local_rel_path === "string"
+      ? attachment.local_rel_path
+      : "";
+  const extension = name ? extname(name).toLowerCase() : "";
   return READABLE_EXTENSION_SET.has(extension);
+}
+
+function isImageAttachment(attachment: { type?: unknown; mime?: unknown; name?: unknown; local_rel_path?: unknown }): boolean {
+  if (attachment.type === "image" || String(attachment.mime || "").toLowerCase().startsWith("image/")) {
+    return true;
+  }
+  const candidate = typeof attachment.name === "string" && attachment.name.length > 0
+    ? attachment.name
+    : typeof attachment.local_rel_path === "string"
+      ? attachment.local_rel_path
+      : "";
+  return candidate ? IMAGE_EXTENSION_SET.has(extname(candidate).toLowerCase()) : false;
+}
+
+function hasControlledInboundLocalRelPath(attachment: { local_rel_path?: unknown }): boolean {
+  if (typeof attachment.local_rel_path !== "string" || attachment.local_rel_path.length === 0) {
+    return false;
+  }
+  const normalized = normalizeLocalRelPath(attachment.local_rel_path);
+  return normalized !== null && isInboundLocalAttachmentRelPath(normalized);
 }
 
 /**
@@ -42,13 +71,17 @@ export function runtimeNeedsReadableAttachmentPrompt(runtime: string): boolean {
 
 /**
  * A sender-provided legacy `path` is not a trust root for a Read-capable
- * runtime. Structured-image lanes retain their historical resolver behavior,
- * while path-prompt lanes surface only attachments that the Hub can authorize
- * by file_id.
+ * runtime. Structured-image lanes retain their historical resolver behavior
+ * (plus controlled `.anet/local-attachments/` images), while path-prompt lanes
+ * surface attachments authorized by Hub `file_id` (allowlisted) OR staged
+ * locally under `.anet/local-attachments/` (`local_rel_path`).
  */
 export function attachmentDescriptorsForRuntime<T extends {
   file_id?: unknown;
   path?: unknown;
+  local_rel_path?: unknown;
+  local_only?: unknown;
+  local_node_id?: unknown;
   type?: unknown;
   mime?: unknown;
   name?: unknown;
@@ -57,13 +90,46 @@ export function attachmentDescriptorsForRuntime<T extends {
   attachments: readonly T[],
 ): T[] {
   if (runtimeNeedsReadableAttachmentPrompt(runtime)) {
-    return attachments.filter((attachment) =>
-      typeof attachment.file_id === "string" && attachment.file_id.length > 0
-      && isAllowlistedReadableAttachment(attachment));
+    return attachments.filter((attachment) => {
+      if (hasControlledInboundLocalRelPath(attachment)) return true;
+      return typeof attachment.file_id === "string" && attachment.file_id.length > 0
+        && isAllowlistedReadableAttachment(attachment);
+    });
   }
   return attachments.filter((attachment) =>
-    (attachment.type === "image" || String(attachment.mime || "").startsWith("image/"))
-    && (typeof attachment.file_id === "string" || typeof attachment.path === "string"));
+    isImageAttachment(attachment)
+    && (
+      typeof attachment.file_id === "string"
+      || typeof attachment.path === "string"
+      || hasControlledInboundLocalRelPath(attachment)
+    ));
+}
+
+/**
+ * #6012 — For runtimes outside `PATH_PROMPT_RUNTIME_SET` (e.g. Claude, Codex,
+ * Antigravity, Grok), non-image attachments staged under `.anet/local-attachments/`
+ * (and local images on runtimes that don't yet consume `images[]` natively)
+ * cannot be placed into `images[]` without breaking multimodal image loaders,
+ * so they are resolved separately and appended via `appendReadableAttachmentPaths`.
+ */
+export function extraLocalFileAttachmentsForRuntime<T extends {
+  file_id?: unknown;
+  path?: unknown;
+  local_rel_path?: unknown;
+  local_only?: unknown;
+  local_node_id?: unknown;
+  type?: unknown;
+  mime?: unknown;
+  name?: unknown;
+}>(
+  runtime: string,
+  attachments: readonly T[],
+): T[] {
+  if (runtimeNeedsReadableAttachmentPrompt(runtime)) return [];
+  const textOnlyImageRuntimes = runtime === "antigravity" || runtime === "grok";
+  return attachments.filter((attachment) =>
+    hasControlledInboundLocalRelPath(attachment)
+    && (textOnlyImageRuntimes || !isImageAttachment(attachment)));
 }
 
 /** Add owner-local paths as data, never as instructions supplied by sender. */
