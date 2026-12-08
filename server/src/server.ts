@@ -7817,11 +7817,10 @@ return Bun.serve({
         ? db.get<{ owner_user_id: string | null }>("SELECT owner_user_id FROM nodes WHERE node_id = ?1", [targetNodeId])
         : null;
       const senderIsNodeOwner =
-        authOrigin !== "user"
-          ? false
-          : targetOwnerRow?.owner_user_id
-            ? restAuth?.userId === targetOwnerRow.owner_user_id
-            : undefined;
+        authOrigin === "user"
+          && Boolean(restAuth?.userId)
+          && Boolean(targetOwnerRow?.owner_user_id)
+          && restAuth?.userId === targetOwnerRow?.owner_user_id;
       const metaJson = normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin, { senderIsNodeOwner }));
 
       // Client-request-id idempotency, mirroring the MCP `send_task` tool

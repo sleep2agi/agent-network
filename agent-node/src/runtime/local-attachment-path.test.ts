@@ -1102,14 +1102,19 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
       meta_json: JSON.stringify({ auth_origin: "user", sender_is_node_owner: true }),
     })).toBe(true);
 
-    // 2. Older Hub (.319) compat: server-stamped auth_origin="user" (sender_is_node_owner omitted) -> trusted
+    // 2. Missing sender_is_node_owner (or non-boolean) -> strictly fail-closed (no legacy/ownerless bypass)
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "alice",
       meta: { auth_origin: "user", source: "dashboard-chat" },
-    })).toBe(true);
+    })).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage({
+      type: "task",
+      from_session: "alice",
+      meta: { auth_origin: "user", sender_is_node_owner: "true", source: "dashboard-chat" },
+    })).toBe(false);
 
-    // 3. Non-owner human on upgraded Hub (sender_is_node_owner=false) -> rejected
+    // 3. Non-owner human / ownerless node (sender_is_node_owner=false) -> rejected
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "colleague_bob",
@@ -1283,6 +1288,29 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
     expect(rNonOwnerBlocked.ok).toBe(false);
     if (!rNonOwnerBlocked.ok) {
       expect(rNonOwnerBlocked.code).toBe("untrusted_local_path");
+    }
+
+    // Case 4b: Human task with missing sender_is_node_owner (ownerless / un-stamped) -> strictly fail-closed
+    const missingOwnerFlagMsg = {
+      type: "task",
+      from_session: "alice",
+      meta: { auth_origin: "user" },
+    };
+    const rMissingFlagBlocked = await resolveAttachmentToLocalPath(
+      { type: "file", name: "owner_private.pdf", mime: "application/pdf", local_rel_path: ownerOnlyRel, local_only: true, local_node_id: "n_trust" },
+      {
+        hubUrl: "http://hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_missing_flag_block"),
+        projectDir,
+        nodeId: "n_trust",
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(missingOwnerFlagMsg),
+        fetch: fakeFetch,
+      },
+    );
+    expect(rMissingFlagBlocked.ok).toBe(false);
+    if (!rMissingFlagBlocked.ok) {
+      expect(rMissingFlagBlocked.code).toBe("untrusted_local_path");
     }
 
     // Case 5: Zero target disk touch proof — untrusted peer passing a non-existent OR symlinked staging path

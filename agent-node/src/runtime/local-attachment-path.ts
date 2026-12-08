@@ -346,15 +346,14 @@ function parseInboundMessageMeta(msg: InboundTaskMessageLike | null | undefined)
  * sent by this node's human owner (never trusting spoofable fields like
  * `from_session`).
  *
- * Trust rules (fail-closed):
+ * Trust rules (strictly fail-closed):
  *  - Message type must be `task` or `broadcast` (never `reply` / `message`).
  *  - Hub-stamped `meta.auth_origin` MUST equal `"user"` (Hub overwrites this
  *    from token facts: peer agent `ntok_` always receives `"node"`, scheduler
  *    receives `"hub_scheduler"`, unauthenticated receives `"legacy"`).
- *  - When Hub also stamps `meta.sender_is_node_owner` (boolean, server-verified
- *    against `nodes.owner_user_id`), it MUST equal `true` (rejecting non-owner
- *    humans in multi-user networks). When absent (older Hub `.319` rolling
- *    compat), server-stamped `auth_origin === "user"` suffices.
+ *  - Hub-stamped `meta.sender_is_node_owner` MUST be strictly `true` (missing,
+ *    `false`, or non-boolean values fail closed so ownerless nodes, non-owner
+ *    humans, and un-stamped callers can never bypass the boundary).
  */
 export function isTrustedInboundLocalOwnerMessage(
   msg: InboundTaskMessageLike | null | undefined,
@@ -364,11 +363,7 @@ export function isTrustedInboundLocalOwnerMessage(
   if (msgType !== "task" && msgType !== "broadcast") return false;
   const meta = parseInboundMessageMeta(msg);
   if (!meta) return false;
-  if (meta.auth_origin !== "user") return false;
-  if (typeof meta.sender_is_node_owner === "boolean") {
-    return meta.sender_is_node_owner === true;
-  }
-  return true;
+  return meta.auth_origin === "user" && meta.sender_is_node_owner === true;
 }
 
 export type InboundLocalResolveResult =

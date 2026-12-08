@@ -2503,11 +2503,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           ? db.get<{ owner_user_id: string | null }>("SELECT owner_user_id FROM nodes WHERE node_id = ?1", [resolvedTargetNodeId])
           : null;
         const senderIsNodeOwner =
-          authOrigin !== "user"
-            ? false
-            : targetOwnerRow?.owner_user_id
-              ? enforceUserId === targetOwnerRow.owner_user_id
-              : undefined;
+          authOrigin === "user"
+            && Boolean(enforceUserId)
+            && Boolean(targetOwnerRow?.owner_user_id)
+            && enforceUserId === targetOwnerRow?.owner_user_id;
         if (metaJsonWithParent) {
           try {
             metaJsonWithParent = normalizeMetaJson(
