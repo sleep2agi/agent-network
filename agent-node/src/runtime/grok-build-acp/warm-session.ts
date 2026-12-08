@@ -3,8 +3,41 @@ import { resolve } from "node:path";
 import type { GrokAcpClient } from "./client";
 import type { AcpMcpServerEntry, GrokModelSource } from "./runtime";
 
-/** Default idle keep-alive TTL for a warm ACP child process (15 minutes). */
-export const DEFAULT_ACP_WARM_IDLE_TTL_MS = 15 * 60_000;
+/** Default idle keep-alive TTL for a warm ACP child process (60 minutes). */
+export const DEFAULT_ACP_WARM_IDLE_TTL_MS = 60 * 60_000;
+
+/**
+ * Per-turn volatile env keys that MUST NOT poison the warm context fingerprint
+ * or be baked into a long-lived warm ACP child process (#6005).
+ *
+ * `cli.ts` sets `process.env.CURRENT_TASK_ID` per task before dispatching into
+ * runtimes; hashing it caused a 0% warm hit rate on real devices because every
+ * new task mutated the context key and killed the healthy warm child.
+ */
+export const VOLATILE_ACP_WARM_ENV_KEYS: ReadonlySet<string> = new Set([
+  "CURRENT_TASK_ID",
+]);
+
+export type AcpWarmMissReason =
+  | "no_entry"
+  | "session_mismatch"
+  | "context_changed"
+  | "dead"
+  | "closed"
+  | "fallback";
+
+export type AcpWarmTakeResult =
+  | { entry: AcpWarmSessionEntry; reason: null }
+  | { entry: null; reason: Exclude<AcpWarmMissReason, "fallback"> };
+
+/** Return a shallow copy of `env` with per-turn volatile keys stripped. */
+export function stripVolatileAcpWarmEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const key of VOLATILE_ACP_WARM_ENV_KEYS) {
+    delete out[key];
+  }
+  return out;
+}
 
 /** Thrown when a turn enters or dequeues on a closed `AcpWarmSessionManager` (shutdown). */
 export class AcpWarmSessionClosedError extends Error {
@@ -98,6 +131,7 @@ export function computeAcpWarmContextKey(params: AcpWarmContextParams): string {
   if (params.env) {
     const keys = Object.keys(params.env).sort();
     for (const key of keys) {
+      if (VOLATILE_ACP_WARM_ENV_KEYS.has(key)) continue;
       const value = params.env[key];
       if (value === undefined) continue;
       feed(`env:${key}`, value);
@@ -226,23 +260,44 @@ export class AcpWarmSessionManager {
     contextKey: string,
     requestedSessionId: string | undefined,
   ): Promise<AcpWarmSessionEntry | null> {
+    const outcome = await this.takeMatchingWithReason(contextKey, requestedSessionId);
+    return outcome.entry;
+  }
+
+  /**
+   * Like `takeMatching()`, also returning a structured miss reason for INFO observability (#6005).
+   */
+  async takeMatchingWithReason(
+    contextKey: string,
+    requestedSessionId: string | undefined,
+  ): Promise<AcpWarmTakeResult> {
     this.clearIdleTimer();
     const current = this.entry;
-    if (!current) return null;
-
-    if (
-      !this.closed &&
-      current.alive &&
-      requestedSessionId !== undefined &&
-      current.sessionId === requestedSessionId &&
-      current.contextKey === contextKey
-    ) {
-      return current;
+    if (this.closed) {
+      if (current) {
+        this.entry = null;
+        await closeEntryOnce(current);
+      }
+      return { entry: null, reason: "closed" };
     }
+    if (!current) return { entry: null, reason: "no_entry" };
 
-    this.entry = null;
-    await closeEntryOnce(current);
-    return null;
+    if (!current.alive) {
+      this.entry = null;
+      await closeEntryOnce(current);
+      return { entry: null, reason: "dead" };
+    }
+    if (requestedSessionId === undefined || current.sessionId !== requestedSessionId) {
+      this.entry = null;
+      await closeEntryOnce(current);
+      return { entry: null, reason: "session_mismatch" };
+    }
+    if (current.contextKey !== contextKey) {
+      this.entry = null;
+      await closeEntryOnce(current);
+      return { entry: null, reason: "context_changed" };
+    }
+    return { entry: current, reason: null };
   }
 
   /**

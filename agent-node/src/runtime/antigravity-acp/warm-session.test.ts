@@ -19,6 +19,7 @@ import {
 interface MockLogEntry {
   kind: "spawn" | "rpc" | "exit";
   pid: number;
+  hasCurrentTaskId?: boolean;
   method?: string;
   params?: Record<string, unknown>;
 }
@@ -47,7 +48,7 @@ function send(payload) {
   process.stdout.write(JSON.stringify(payload) + "\\n");
 }
 
-log({ kind: "spawn" });
+log({ kind: "spawn", hasCurrentTaskId: Object.prototype.hasOwnProperty.call(process.env, "CURRENT_TASK_ID") });
 
 let sessionSeq = 0;
 let activeSession = "";
@@ -210,13 +211,13 @@ async function waitForPidExit(pid: number, timeoutMs = 2_000): Promise<boolean> 
 }
 
 describe("antigravity-acp warm keep-alive (#6005)", () => {
-  test("resolveAgyWarmIdleTtlMs defaults to 15m, supports env override and 0 kill-switch", () => {
-    expect(DEFAULT_AGY_WARM_IDLE_TTL_MS).toBe(15 * 60_000);
-    expect(resolveAgyWarmIdleTtlMs({})).toBe(15 * 60_000);
+  test("resolveAgyWarmIdleTtlMs defaults to 60m, supports env override and 0 kill-switch", () => {
+    expect(DEFAULT_AGY_WARM_IDLE_TTL_MS).toBe(60 * 60_000);
+    expect(resolveAgyWarmIdleTtlMs({})).toBe(60 * 60_000);
     expect(resolveAgyWarmIdleTtlMs({ ANET_AGY_WARM_IDLE_TTL_MS: "60000" })).toBe(60_000);
     expect(resolveAgyWarmIdleTtlMs({ ANET_AGY_WARM_IDLE_TTL_MS: "0" })).toBe(0);
-    expect(resolveAgyWarmIdleTtlMs({ ANET_AGY_WARM_IDLE_TTL_MS: "-10" })).toBe(15 * 60_000);
-    expect(resolveAgyWarmIdleTtlMs({ ANET_AGY_WARM_IDLE_TTL_MS: "not-a-number" })).toBe(15 * 60_000);
+    expect(resolveAgyWarmIdleTtlMs({ ANET_AGY_WARM_IDLE_TTL_MS: "-10" })).toBe(60 * 60_000);
+    expect(resolveAgyWarmIdleTtlMs({ ANET_AGY_WARM_IDLE_TTL_MS: "not-a-number" })).toBe(60 * 60_000);
   });
 
   test("computeAcpWarmContextKey hashes secrets without retaining plaintext and reacts to any context change", () => {
@@ -236,6 +237,9 @@ describe("antigravity-acp warm keep-alive (#6005)", () => {
     expect(k1).not.toContain("super-secret-value-1");
     expect(k1).not.toContain("secret-tok-1");
     expect(computeAcpWarmContextKey({ ...base })).toBe(k1);
+    // Per-turn volatile CURRENT_TASK_ID MUST NOT poison the warm context key (#6005)
+    expect(computeAcpWarmContextKey({ ...base, env: { ...base.env, CURRENT_TASK_ID: "task-1" } })).toBe(k1);
+    expect(computeAcpWarmContextKey({ ...base, env: { ...base.env, CURRENT_TASK_ID: "task-2" } })).toBe(k1);
     expect(computeAcpWarmContextKey({ ...base, model: "claude-sonnet" })).not.toBe(k1);
     expect(computeAcpWarmContextKey({ ...base, cwd: "/tmp/other" })).not.toBe(k1);
     expect(computeAcpWarmContextKey({ ...base, env: { SECRET_KEY: "super-secret-value-2" } })).not.toBe(k1);
@@ -906,9 +910,88 @@ describe("antigravity-acp warm keep-alive (#6005)", () => {
     expect(out.length).toBeLessThanOrEqual(160);
   });
 
-  test("cli.ts wires processWithAntigravity warmSession, awaited hot-model invalidation, and settled shutdown/restart cleanup", () => {
+  test("9) per-turn process.env.CURRENT_TASK_ID changes never poison warm hit rate or leak stale task ID into warm child", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "agy-warm-taskid-"));
+    const logFile = join(cwd, "events.jsonl");
+    const fakeBin = writeMockAgyBinary(cwd);
+    const warmSession = createAgyWarmSessionManager({ idleTtlMs: 60_000 });
+    const prevCurrentTaskId = process.env.CURRENT_TASK_ID;
+    const sessionIds: string[] = [];
+
+    try {
+      // Turn 1 with CURRENT_TASK_ID="task-1"
+      process.env.CURRENT_TASK_ID = "task-1";
+      const t1 = await runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        prompt: "turn-one",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile },
+      });
+      sessionIds.push(t1.sessionId);
+      expect(t1.reusedWarmSession).toBeUndefined();
+      expect(t1.warmMissReason).toBe("no_entry");
+
+      // Turn 2 with a different CURRENT_TASK_ID="task-2" (simulating cli.ts processTask)
+      process.env.CURRENT_TASK_ID = "task-2";
+      const t2 = await runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        sessionId: t1.sessionId,
+        prompt: "turn-two",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile },
+      });
+      expect(t2.reusedWarmSession).toBe(true);
+      expect(t2.warmMissReason).toBeUndefined();
+      expect(t2.sessionId).toBe(t1.sessionId);
+
+      // Must spawn exactly once and never bake stale CURRENT_TASK_ID into the warm child's env
+      const spawns = readLog(logFile).filter((e) => e.kind === "spawn");
+      expect(spawns).toHaveLength(1);
+      expect(spawns[0]!.hasCurrentTaskId).toBe(false);
+
+      // Structured miss reasons: session_mismatch & context_changed
+      const t3 = await runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        sessionId: undefined,
+        prompt: "turn-new-session",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile },
+      });
+      sessionIds.push(t3.sessionId);
+      expect(t3.reusedWarmSession).toBeUndefined();
+      expect(t3.warmMissReason).toBe("session_mismatch");
+
+      const t4 = await runAgyAcpTurn({
+        cwd,
+        binary: fakeBin,
+        sessionId: t3.sessionId,
+        model: "gemini-changed-model",
+        prompt: "turn-model-change",
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile },
+      });
+      sessionIds.push(t4.sessionId);
+      expect(t4.reusedWarmSession).toBeUndefined();
+      expect(t4.warmMissReason).toBe("context_changed");
+    } finally {
+      if (prevCurrentTaskId === undefined) delete process.env.CURRENT_TASK_ID;
+      else process.env.CURRENT_TASK_ID = prevCurrentTaskId;
+      await warmSession.close("test cleanup");
+      for (const sid of sessionIds) {
+        forgetAgySession(sid);
+        forgetAgyReplayEvidence(sid);
+      }
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("cli.ts wires processWithAntigravity warmSession, INFO warm hit/miss log, awaited hot-model invalidation, and settled shutdown/restart cleanup", () => {
     const cli = readFileSync(new URL("../../cli.ts", import.meta.url), "utf8");
     expect(cli).toContain("warmSession: getDefaultAgyWarmSession()");
+    expect(cli).toContain("`[antigravity] warm=${warmTag} session=${String(result.sessionId).slice(0, 8)}`");
     expect(cli).toContain('closeAntigravityWarmRuntime("signal shutdown")');
     expect(cli).toContain('closeAntigravityWarmRuntime("config restart")');
     expect(cli).toContain('closeAntigravityWarmRuntime("config restart_only")');

@@ -27,7 +27,7 @@ import { AGY_ACP_ARGV } from "./session";
 /** 导出供测试直接断言，不用拼 initialize 响应去跑真实握手。 */
 export const AGY_AUTH_METHOD_PREFERENCE = ["oauth-personal", "oauth-business", "agent-platform"] as const;
 
-/** #6005 — 默认空闲 15 分钟自动回收常驻 `agy acp` 子进程（支持 env 覆盖，0 = 关闭保活）。 */
+/** #6005 — 默认空闲 60 分钟自动回收常驻 `agy acp` 子进程（支持 env 覆盖，0 = 关闭保活）。 */
 export const DEFAULT_AGY_WARM_IDLE_TTL_MS = DEFAULT_ACP_WARM_IDLE_TTL_MS;
 
 /**

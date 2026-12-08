@@ -5921,11 +5921,19 @@ async function processWithAntigravity(
     }
   };
 
+  const logAgyWarmOutcome = (result: { reusedWarmSession?: boolean; warmMissReason?: string; sessionId: string }) => {
+    const warmTag = result.reusedWarmSession
+      ? "hit"
+      : `miss(reason=${result.warmMissReason ?? "no_entry"})`;
+    log(`[antigravity] warm=${warmTag} session=${String(result.sessionId).slice(0, 8)}`);
+  };
+
   // agy 只续「本次进程内」的会话：不拿 SESSION_ID（它是 cfg.session 的读回值），
   // 见 agySessionId 的声明处那段真机复现说明。
   const firstSessionId = agySessionId || undefined;
   try {
     const result = await runOnce(firstSessionId);
+    logAgyWarmOutcome(result);
     recordAgyModel(result);
     clearInteractivePrompt("turn-completed");
     if (result.stopReason === "cancelled") throw new AcpTurnCancelledError(result.replyText);
@@ -5945,6 +5953,7 @@ async function processWithAntigravity(
     if (firstSessionId && !suppressActiveTurnRetries) {
       warn(`[antigravity] resumed session failed (${e?.message || e}); retrying once with a fresh session`);
       const result = await runOnce(undefined);
+      logAgyWarmOutcome(result);
       recordAgyModel(result);
       clearInteractivePrompt("turn-completed");
       if (result.stopReason === "cancelled") throw new AcpTurnCancelledError(result.replyText);

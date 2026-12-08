@@ -91,7 +91,7 @@ export class GrokAcpClient extends EventEmitter {
     return this.lastIncomingAt;
   }
 
-  start(opts: { cwd?: string; env?: NodeJS.ProcessEnv; binary?: string; model?: string; argv?: string[]; nodeDir?: string; warn?: (msg: string) => void } = {}): void {
+  start(opts: { cwd?: string; env?: NodeJS.ProcessEnv; omitEnvKeys?: Iterable<string>; binary?: string; model?: string; argv?: string[]; nodeDir?: string; warn?: (msg: string) => void } = {}): void {
     if (this.child) throw new Error(`${this.runtimeLabel} ACP client already started`);
     this.cwd = resolve(opts.cwd ?? process.cwd());
     const bin = opts.binary ?? "grok";
@@ -99,9 +99,13 @@ export class GrokAcpClient extends EventEmitter {
     // 2026-11-22 —— Windows 上子进程直接继承 daemon 的 process.env 时，计划任务/服务启动的
     // PATH 常常缺 System32\WindowsPowerShell\v1.0，agy 的 shell 工具会报
     // "exec: powershell not found"（闻星真机）。只**补缺**，不改 daemon 自己的 env。
+    const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...opts.env };
+    if (opts.omitEnvKeys) {
+      for (const key of opts.omitEnvKeys) delete mergedEnv[key];
+    }
     this.child = spawn(bin, opts.argv ?? grokAgentStdioArgs(opts.model), {
       cwd: this.cwd,
-      env: withWindowsChildPath({ ...process.env, ...opts.env }),
+      env: withWindowsChildPath(mergedEnv),
       stdio: ["pipe", "pipe", "pipe"],
     });
     const managedAcpRecord = opts.nodeDir && this.child.pid
