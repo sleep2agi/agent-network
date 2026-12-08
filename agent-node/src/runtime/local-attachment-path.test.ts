@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,18 +11,25 @@ import {
   LOCAL_ATTACHMENT_MAX_BYTES,
   LOCAL_ATTACHMENTS_MAX_COUNT,
   LOCAL_ATTACHMENTS_SUBDIR,
+  mergeInboundAttachmentDescriptors,
   normalizeLocalRelPath,
   resolveInboundLocalAttachment,
   resolveLocalFileMode,
   sanitizeInboundLocalAttachments,
   toPosixRelPath,
 } from "./local-attachment-path";
+import {
+  LOCAL_REPLY_INDEX_FILENAME,
+  LOCAL_REPLY_INDEX_MAX_BYTES,
+  LOCAL_REPLY_INDEX_MAX_TASKS,
+  recordLocalReplyAttachmentsIndex,
+} from "./local-reply-index";
 import { resolveAttachmentToLocalPath } from "./fetch-attachment";
 import {
   attachmentDescriptorsForRuntime,
   extraLocalFileAttachmentsForRuntime,
 } from "./readable-attachment-prompt";
-import { attachLocalFileLinks } from "./reply-file-links";
+import { attachLocalFileLinks, sanitizeUploadErrorReason } from "./reply-file-links";
 import { uploadControlledLocalFile } from "../controlled-upload";
 import { createLocalStreamBus, sanitizeLocalIpcAttachments } from "./local-ipc-bus";
 import { startLocalIpcServer } from "./local-ipc-server";
@@ -813,5 +820,265 @@ describe("#6012 local-ipc-server task_completed attachment passthrough", () => {
       await server.stop();
       rmSync(ipcHome, { recursive: true, force: true });
     }
+  });
+});
+
+describe("#6012 round-3 P0/P1 closure (dedup merge, capability bit, reply-index.json, error sanitization)", () => {
+  test("P0 #1: old Hub (.319) stripped meta.attachments + meta.local_attachments merge in-place into strictly 1 item", () => {
+    const meta = {
+      attachments: [
+        { type: "file", file_id: "hubfile_img_0001", name: "shot.png", size: 4096, mime: "image/png" },
+      ],
+      local_attachments: [
+        {
+          type: "file",
+          name: "shot.png",
+          size: 4096,
+          mime: "image/png",
+          local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/abc_shot.png`,
+          local_node_id: "n_self",
+          local_only: false,
+        },
+      ],
+    };
+    const merged = mergeInboundAttachmentDescriptors(meta, "n_self");
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({
+      type: "file",
+      file_id: "hubfile_img_0001",
+      name: "shot.png",
+      size: 4096,
+      mime: "image/png",
+      local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/abc_shot.png`,
+      local_node_id: "n_self",
+    });
+
+    // Same file_id merges in-place into 1 item even when name differs
+    const sameId = mergeInboundAttachmentDescriptors(
+      {
+        attachments: [{ type: "file", file_id: "hubfile_same_002", name: "a.png", size: 100, mime: "image/png" }],
+        local_attachments: [
+          {
+            type: "file",
+            file_id: "hubfile_same_002",
+            name: "renamed.png",
+            size: 100,
+            mime: "image/png",
+            local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/def_a.png`,
+            local_node_id: "n_self",
+          },
+        ],
+      },
+      "n_self",
+    );
+    expect(sameId).toHaveLength(1);
+    expect(sameId[0]!.local_rel_path).toBe(`${LOCAL_ATTACHMENTS_SUBDIR}/20261208/def_a.png`);
+
+    // Two identical files pair 1-to-1 (strictly 2 items, never 3 or 4)
+    const twoSame = mergeInboundAttachmentDescriptors(
+      {
+        attachments: [
+          { type: "file", file_id: "hub_dup_00000001", name: "dup.png", size: 512, mime: "image/png" },
+          { type: "file", file_id: "hub_dup_00000002", name: "dup.png", size: 512, mime: "image/png" },
+        ],
+        local_attachments: [
+          { type: "file", name: "dup.png", size: 512, mime: "image/png", local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/1_dup.png`, local_node_id: "n_self" },
+          { type: "file", name: "dup.png", size: 512, mime: "image/png", local_rel_path: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/2_dup.png`, local_node_id: "n_self" },
+        ],
+      },
+      "n_self",
+    );
+    expect(twoSame).toHaveLength(2);
+    expect(twoSame[0]!.local_rel_path).toBe(`${LOCAL_ATTACHMENTS_SUBDIR}/20261208/1_dup.png`);
+    expect(twoSame[1]!.local_rel_path).toBe(`${LOCAL_ATTACHMENTS_SUBDIR}/20261208/2_dup.png`);
+
+    // Internal reply-index.json can never be read as an inbound attachment
+    expect(isInboundLocalAttachmentRelPath(`${LOCAL_ATTACHMENTS_SUBDIR}/${LOCAL_REPLY_INDEX_FILENAME}`)).toBe(false);
+  });
+
+  test("P0 #2: cli.ts advertises local_attachments_capable: true in report_status config_snapshot and localAttachments: true in IPC", () => {
+    const cliSrc = readFileSync(join(import.meta.dir, "..", "cli.ts"), "utf8");
+    expect(cliSrc).toContain("local_attachments_capable: true");
+    expect(cliSrc).toContain("localAttachments: true");
+  });
+
+  test("P0 #3: recordLocalReplyAttachmentsIndex writes 0600 atomic reply-index.json with LRU 200 cap, <=512KiB, and refuses symlink/hardlink", () => {
+    const projectDir = join(workRoot, "proj-idx");
+    mkdirSync(projectDir, { recursive: true });
+    let tick = Date.parse("2026-12-08T08:00:00.000Z");
+
+    const r1 = recordLocalReplyAttachmentsIndex({
+      projectDir,
+      nodeId: "n_win1",
+      taskId: "task_1",
+      now: () => new Date(tick),
+      attachments: [
+        {
+          type: "file",
+          name: "README.md",
+          mime: "text/markdown",
+          size: 7400,
+          file_id: "hubfile_readme_1",
+          local_rel_path: "reports/README.md",
+          local_node_id: "n_win1",
+          local_only: false,
+        },
+        {
+          type: "file",
+          name: "shot.png",
+          mime: "image/png",
+          size: 18_000_000,
+          local_rel_path: "out/shot.png",
+          local_node_id: "n_win1",
+          local_only: true,
+        },
+        // Must be filtered out: wrong node_id & secret file
+        {
+          type: "file",
+          name: "other.png",
+          mime: "image/png",
+          size: 100,
+          local_rel_path: "out/other.png",
+          local_node_id: "n_other",
+          local_only: true,
+        },
+        {
+          type: "file",
+          name: ".env",
+          mime: "text/plain",
+          size: 20,
+          local_rel_path: ".env",
+          local_node_id: "n_win1",
+          local_only: true,
+        },
+      ],
+    });
+    expect(r1).toEqual({ ok: true, written: true, count: 2, totalTasks: 1 });
+
+    const indexPath = join(projectDir, ".anet", "local-attachments", LOCAL_REPLY_INDEX_FILENAME);
+    if (process.platform !== "win32") {
+      expect(statSync(indexPath).mode & 0o777).toBe(0o600);
+    }
+    const parsed = JSON.parse(readFileSync(indexPath, "utf8"));
+    expect(parsed.version).toBe(1);
+    expect(parsed.node_id).toBe("n_win1");
+    expect(parsed.tasks.task_1.attachments).toEqual([
+      {
+        type: "file",
+        name: "README.md",
+        mime: "text/markdown",
+        size: 7400,
+        file_id: "hubfile_readme_1",
+        local_rel_path: "reports/README.md",
+        local_node_id: "n_win1",
+        local_only: false,
+      },
+      {
+        type: "image",
+        name: "shot.png",
+        mime: "image/png",
+        size: 18_000_000,
+        local_rel_path: "out/shot.png",
+        local_node_id: "n_win1",
+        local_only: true,
+      },
+    ]);
+
+    // LRU cap: write 205 tasks → strictly capped at 200 newest tasks and <= 512 KiB
+    for (let i = 2; i <= LOCAL_REPLY_INDEX_MAX_TASKS + 5; i++) {
+      tick += 1000;
+      const res = recordLocalReplyAttachmentsIndex({
+        projectDir,
+        nodeId: "n_win1",
+        taskId: `task_${i}`,
+        now: () => new Date(tick),
+        attachments: [
+          {
+            type: "file",
+            name: `f_${i}.txt`,
+            mime: "text/plain",
+            size: 42,
+            local_rel_path: `out/f_${i}.txt`,
+            local_node_id: "n_win1",
+            local_only: true,
+          },
+        ],
+      });
+      expect(res.ok).toBe(true);
+    }
+    const rawAfter = readFileSync(indexPath, "utf8");
+    expect(Buffer.byteLength(rawAfter, "utf8")).toBeLessThanOrEqual(LOCAL_REPLY_INDEX_MAX_BYTES);
+    const afterDoc = JSON.parse(rawAfter);
+    const taskKeys = Object.keys(afterDoc.tasks);
+    expect(taskKeys).toHaveLength(LOCAL_REPLY_INDEX_MAX_TASKS);
+    expect(afterDoc.tasks.task_1).toBeUndefined();
+    expect(afterDoc.tasks[`task_${LOCAL_REPLY_INDEX_MAX_TASKS + 5}`]).toBeDefined();
+
+    // Hardlink at reply-index.json is refused without overwriting target
+    const hardlinkCopy = join(projectDir, "hl_copy.json");
+    linkSync(indexPath, hardlinkCopy);
+    const rHardlink = recordLocalReplyAttachmentsIndex({
+      projectDir,
+      nodeId: "n_win1",
+      taskId: "task_hl",
+      attachments: [
+        { type: "file", name: "a.txt", mime: "text/plain", size: 5, local_rel_path: "out/a.txt", local_node_id: "n_win1", local_only: true },
+      ],
+    });
+    expect(rHardlink.ok).toBe(false);
+    if (!rHardlink.ok) expect(rHardlink.reason).toBe("unsafe_reply_index_target");
+
+    // Symlink at reply-index.json is refused
+    const symProject = join(workRoot, "proj-idx-sym");
+    const symDir = join(symProject, ".anet", "local-attachments");
+    mkdirSync(symDir, { recursive: true });
+    const outsideTarget = join(workRoot, "outside-target.json");
+    writeFileSync(outsideTarget, "original");
+    symlinkSync(outsideTarget, join(symDir, LOCAL_REPLY_INDEX_FILENAME));
+    const rSym = recordLocalReplyAttachmentsIndex({
+      projectDir: symProject,
+      nodeId: "n_win1",
+      taskId: "task_sym",
+      attachments: [
+        { type: "file", name: "a.txt", mime: "text/plain", size: 5, local_rel_path: "out/a.txt", local_node_id: "n_win1", local_only: true },
+      ],
+    });
+    expect(rSym.ok).toBe(false);
+    expect(readFileSync(outsideTarget, "utf8")).toBe("original");
+  });
+
+  test("P1 脱敏: reply-file-links upload/read errors NEVER leak host absolute paths or credentials", async () => {
+    const projectDir = join(workRoot, "proj-err-sanitize");
+    mkdirSync(projectDir, { recursive: true });
+    const f = join(projectDir, "report.pdf");
+    writeFileSync(f, "%PDF-1.4");
+
+    const enoentErr = Object.assign(new Error(`ENOENT: no such file or directory, open '${f}'`), { code: "ENOENT" });
+    const r1 = await attachLocalFileLinks(`见 [报告](${f})`, {
+      roots: [projectDir],
+      projectDir,
+      nodeId: "n_pigeon2",
+      upload: async () => { throw enoentErr; },
+    });
+    expect(r1.failed).toBe(1);
+    expect(r1.text).toContain("文件读取失败");
+    expect(r1.text).not.toContain(projectDir);
+    expect(r1.text).not.toContain(workRoot);
+
+    const winErr = new Error("EACCES: permission denied, open 'F:\\anet_tmwork\\secret.pdf'");
+    expect(sanitizeUploadErrorReason(winErr)).toBe("文件读取失败");
+
+    const urlErr = new Error("fetch failed: https://user:pass@hub.internal:9200/api/upload");
+    const r2 = await attachLocalFileLinks(`见 [报告](${f})`, {
+      roots: [projectDir],
+      projectDir,
+      nodeId: "n_pigeon2",
+      upload: async () => { throw urlErr; },
+    });
+    expect(r2.failed).toBe(1);
+    expect(r2.text).toContain("上传失败");
+    expect(r2.text).not.toContain("user:pass");
+    expect(r2.text).not.toContain("hub.internal");
+    expect(r2.text).not.toContain(projectDir);
   });
 });

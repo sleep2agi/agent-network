@@ -159,6 +159,27 @@ export interface ReplyAttachment {
   local_node_id?: string;
 }
 
+/** P1 脱敏 — 上传/读取异常绝不原样拼接 e.message，避免泄露宿主机绝对路径、URL 或凭据。 */
+export function sanitizeUploadErrorReason(err: unknown): string {
+  const code = typeof (err as { code?: unknown })?.code === "string" ? String((err as { code?: string }).code).toUpperCase() : "";
+  const rawMsg = typeof (err as { message?: unknown })?.message === "string"
+    ? String((err as { message?: string }).message).trim()
+    : typeof err === "string"
+      ? err.trim()
+      : "";
+  if (
+    /^(ENOENT|EACCES|EPERM|EISDIR|EBUSY|EMFILE|ENAMETOOLONG|ELOOP|ENOTDIR)$/.test(code)
+    || /\b(ENOENT|EACCES|EPERM|EISDIR|ELOOP)\b/i.test(rawMsg)
+    || /\bopen\s+['"]/i.test(rawMsg)
+  ) {
+    return "文件读取失败";
+  }
+  const httpMatch = /^HTTP\s+(\d{3})$/i.exec(rawMsg);
+  if (httpMatch) {
+    return `上传失败(HTTP ${httpMatch[1]})`;
+  }
+  return "上传失败";
+}
 /** Blocker #6 — Extract only a sanitized basename for error annotations; never leak host absolute paths. */
 function safeErrorBasename(rawPath: string): string {
   const seg = rawPath.split(/[\\/]/).filter(Boolean).pop() ?? "";
@@ -304,7 +325,7 @@ export async function attachLocalFileLinks(
       });
       succeeded += 1;
     } catch (e: any) {
-      results.push({ link, reason: `上传失败(${e?.message ?? e})` });
+      results.push({ link, reason: sanitizeUploadErrorReason(e) });
     }
   }
   const rewritten = rewriteReplyLinks(text, results);

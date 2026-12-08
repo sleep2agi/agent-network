@@ -78,11 +78,16 @@ export function normalizeLocalRelPath(raw: unknown): string | null {
   }
 }
 
-/** True iff normalized POSIX relative path is strictly under `.anet/local-attachments/`. */
+/** True iff normalized POSIX relative path is strictly under `.anet/local-attachments/` (excluding internal `reply-index.json*`). */
 export function isInboundLocalAttachmentRelPath(relPosix: string): boolean {
   if (!relPosix.startsWith(`${LOCAL_ATTACHMENTS_SUBDIR}/`)) return false;
   const rest = relPosix.slice(LOCAL_ATTACHMENTS_SUBDIR.length + 1);
-  return rest.length > 0 && !rest.startsWith("/");
+  if (rest.length === 0 || rest.startsWith("/")) return false;
+  const lowerRest = rest.toLowerCase();
+  if (lowerRest === "reply-index.json" || lowerRest.startsWith(".reply-index.json")) {
+    return false;
+  }
+  return true;
 }
 
 function isProtectedBasename(base: string): boolean {
@@ -177,6 +182,121 @@ export function sanitizeInboundLocalAttachments(
     });
   }
   return out;
+}
+
+function normalizedMetaName(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
+}
+
+function normalizedMetaMime(v: unknown): string {
+  return typeof v === "string" ? v.trim().toLowerCase() : "";
+}
+
+function matchesStrippedAttachment(base: Record<string, unknown>, local: Record<string, unknown>): boolean {
+  const bName = normalizedMetaName(base.name);
+  const lName = normalizedMetaName(local.name);
+  if (!bName || !lName || bName !== lName) return false;
+  const bSize = typeof base.size === "number" && Number.isFinite(base.size) ? base.size : null;
+  const lSize = typeof local.size === "number" && Number.isFinite(local.size) ? local.size : null;
+  if (bSize === null || lSize === null || bSize !== lSize) return false;
+  const bMime = normalizedMetaMime(base.mime);
+  const lMime = normalizedMetaMime(local.mime);
+  if (bMime && lMime && bMime !== lMime) return false;
+  return true;
+}
+
+/**
+ * #6012 (P0 #1) — Merge `meta.attachments` and `meta.local_attachments` without
+ * producing duplicate entries when an old Hub (.319) stripped `local_rel_path`
+ * from `meta.attachments`:
+ *  1. Entries sharing the same `file_id` are merged in-place.
+ *  2. An entry in `meta.attachments` lacking `local_rel_path` that matches an
+ *     unclaimed `meta.local_attachments` entry on `(name, size, mime)` receives
+ *     `local_rel_path` / `local_node_id` in-place (1-to-1) so the model receives
+ *     1 attachment instead of `[p, p]`.
+ *  3. Remaining `local_only` entries from `meta.local_attachments` are appended
+ *     up to `LOCAL_ATTACHMENTS_MAX_COUNT` (20).
+ */
+export function mergeInboundAttachmentDescriptors(
+  meta: Record<string, unknown> | null | undefined,
+  expectedNodeId: string | null | undefined,
+  maxCount = LOCAL_ATTACHMENTS_MAX_COUNT,
+): Array<Record<string, unknown>> {
+  const cap = Math.max(0, Math.min(maxCount, LOCAL_ATTACHMENTS_MAX_COUNT));
+  const merged: Array<Record<string, unknown>> = [];
+  const seenBase = new Set<string>();
+
+  if (Array.isArray(meta?.attachments)) {
+    for (const raw of meta.attachments.slice(0, cap)) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const a = raw as Record<string, unknown>;
+      const hasRef =
+        typeof a.file_id === "string"
+        || typeof a.path === "string"
+        || typeof a.local_rel_path === "string";
+      if (!hasRef) continue;
+      const key = `${typeof a.file_id === "string" ? a.file_id : ""}|${typeof a.local_rel_path === "string" ? a.local_rel_path : ""}|${typeof a.path === "string" ? a.path : ""}`;
+      if (seenBase.has(key)) continue;
+      seenBase.add(key);
+      merged.push({ ...a });
+    }
+  }
+
+  const sanitizedLocals = sanitizeInboundLocalAttachments(meta?.local_attachments, expectedNodeId, cap);
+  if (sanitizedLocals.length === 0) return merged;
+
+  const claimedBaseIndices = new Set<number>();
+  const seenLocalRelPaths = new Set<string>(
+    merged
+      .map((m) => (typeof m.local_rel_path === "string" ? m.local_rel_path : ""))
+      .filter(Boolean),
+  );
+
+  for (const local of sanitizedLocals) {
+    const localFileId = typeof local.file_id === "string" && local.file_id.length > 0 ? local.file_id : "";
+    const localRel = typeof local.local_rel_path === "string" ? local.local_rel_path : "";
+    const localNodeId = typeof local.local_node_id === "string" ? local.local_node_id : "";
+
+    // Pass 1: exact `file_id` match
+    let matchedIdx = -1;
+    if (localFileId) {
+      matchedIdx = merged.findIndex(
+        (b, idx) => !claimedBaseIndices.has(idx) && typeof b.file_id === "string" && b.file_id === localFileId,
+      );
+    }
+
+    // Pass 2: old Hub (.319) stripped `local_rel_path` from `meta.attachments` → match on (name, size, mime)
+    if (matchedIdx < 0) {
+      matchedIdx = merged.findIndex(
+        (b, idx) =>
+          !claimedBaseIndices.has(idx)
+          && !(typeof b.local_rel_path === "string" && b.local_rel_path.length > 0)
+          && matchesStrippedAttachment(b, local),
+      );
+    }
+
+    if (matchedIdx >= 0) {
+      claimedBaseIndices.add(matchedIdx);
+      const target = merged[matchedIdx]!;
+      if (!(typeof target.local_rel_path === "string" && target.local_rel_path.length > 0)) {
+        target.local_rel_path = localRel;
+        target.local_node_id = localNodeId;
+        if (typeof target.file_id !== "string" && typeof local.local_only === "boolean") {
+          target.local_only = local.local_only;
+        }
+        if (localRel) seenLocalRelPaths.add(localRel);
+      }
+      continue;
+    }
+
+    // Pass 3: standalone local_only attachment (not present in Hub meta.attachments)
+    if (localRel && seenLocalRelPaths.has(localRel)) continue;
+    if (merged.length >= cap) break;
+    if (localRel) seenLocalRelPaths.add(localRel);
+    merged.push({ ...local });
+  }
+
+  return merged;
 }
 
 /**

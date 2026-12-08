@@ -207,11 +207,11 @@ import { isTelemetrySchemaRejection, withoutOptionalTelemetry } from "./register
 import { resolveAcpIdleTimeout, resolveGrokAcpTimeout } from "./runtime/grok-build-acp/timeout-resolve";
 import { attachLocalFileLinks, type ReplyAttachment } from "./runtime/reply-file-links";
 import {
-  LOCAL_ATTACHMENTS_MAX_COUNT,
+  mergeInboundAttachmentDescriptors,
   resolveLocalFileMode,
-  sanitizeInboundLocalAttachments,
   type LocalFileMode,
 } from "./runtime/local-attachment-path";
+import { recordLocalReplyAttachmentsIndex } from "./runtime/local-reply-index";
 import { claudeAttemptsDetail, codexTimeoutDetail } from "./runtime/sdk-timeout-detail";
 import { compactionPressure } from "./runtime/compaction-pressure";
 import {
@@ -2661,6 +2661,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #5332 —— 回合控制能力位：客户端据此决定显不显示「停止 / 打断并发送 / 插话」。
       // 只有真有通道的 runtime 才是 true；旧 Hub 会丢这两个键（客户端走白名单兜底）。
       ...turnControlCapabilities(),
+      // #6012 (P0 #2) — 声明本节点支持受控本机附件直读与 local_rel_path，前向兼容新 Hub（旧 Hub 静默忽略，不拒上报）。
+      local_attachments_capable: true,
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
@@ -2911,6 +2913,20 @@ async function sendReply(
   // can log it for traceability.
   const payload = result.payload;
   const replyId = payload?.message_id ?? payload?.task_id;
+  // #6012 (P0 #3) — Persist controlled local reply attachment index (`<project_dir>/.anet/local-attachments/reply-index.json`)
+  // so Windows & macOS/Linux desktop clients can render/open/reveal local reply attachments even on Hub .319 and after refresh.
+  if (taskId && NODE_ID && attachments.some((a) => a.local_rel_path && a.local_node_id === NODE_ID)) {
+    const idxRes = recordLocalReplyAttachmentsIndex({
+      projectDir: process.cwd(),
+      nodeId: NODE_ID,
+      taskId,
+      attachments,
+    });
+    if (!idxRes.ok) {
+      warn(`[reply-files] local reply-index write skipped (${idxRes.reason})`);
+    }
+  }
+
   // #6012 — Broadcast task_completed over Local IPC preserving local_rel_path / local_only / local_node_id.
   const ipcAttachments = sanitizeLocalIpcAttachments(attachments as unknown as Array<Record<string, unknown>>);
   localStreamBus.emit(
@@ -7419,32 +7435,7 @@ function parseTaskMeta(msg: any): Record<string, unknown> | null {
 }
 
 function collectInboundAttachmentDescriptors(meta: Record<string, unknown> | null): any[] {
-  const combined: any[] = [];
-  if (Array.isArray(meta?.attachments)) {
-    combined.push(...meta.attachments.slice(0, LOCAL_ATTACHMENTS_MAX_COUNT));
-  }
-  // #6012 (Blocker #5 + #3) — Legacy Hub (.319) fallback: desktop client may place local-only descriptors
-  // in meta.local_attachments. Strictly cap at 20, validate POSIX `.anet/local-attachments/` path,
-  // mandatory `local_node_id === NODE_ID`, and `size <= 200 MiB` BEFORE touching the filesystem.
-  if (Array.isArray(meta?.local_attachments)) {
-    combined.push(...sanitizeInboundLocalAttachments(meta.local_attachments, NODE_ID));
-  }
-  const seen = new Set<string>();
-  const out: any[] = [];
-  for (const a of combined) {
-    if (out.length >= LOCAL_ATTACHMENTS_MAX_COUNT) break;
-    if (!a || typeof a !== "object" || Array.isArray(a)) continue;
-    const hasRef =
-      typeof a.file_id === "string"
-      || typeof a.path === "string"
-      || typeof a.local_rel_path === "string";
-    if (!hasRef) continue;
-    const dedupKey = `${typeof a.file_id === "string" ? a.file_id : ""}|${typeof a.local_rel_path === "string" ? a.local_rel_path : ""}|${typeof a.path === "string" ? a.path : ""}`;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    out.push(a);
-  }
-  return out;
+  return mergeInboundAttachmentDescriptors(meta, NODE_ID);
 }
 
 /** #222/#365/#6012 attachment resolution. Prefers controlled local `.anet/local-attachments/`
