@@ -258,6 +258,90 @@ describe("validateAttachments", () => {
     const res = validateAttachments([{ type: "image", file_id: generateFileId() }]);
     expect(res.ok).toBe(false);
   });
+
+  test("#6012 preserves local_rel_path, local_only, local_node_id and allows >12MB local_only without file_id", () => {
+    const fileId = generateFileId();
+    const dual = validateAttachments([
+      {
+        type: "file",
+        file_id: fileId,
+        name: "README.md",
+        mime: "text/markdown",
+        size: 120,
+        local_rel_path: "reports/README.md",
+        local_node_id: "n_local1",
+      },
+    ]);
+    expect(dual.ok).toBe(true);
+    if (dual.ok) {
+      expect(dual.attachments[0]).toEqual({
+        type: "file",
+        file_id: fileId,
+        name: "README.md",
+        mime: "text/markdown",
+        size: 120,
+        local_rel_path: "reports/README.md",
+        local_node_id: "n_local1",
+      });
+    }
+
+    const localOnly = validateAttachments([
+      {
+        type: "file",
+        name: "demo.mp4",
+        mime: "video/mp4",
+        size: MAX_UPLOAD_BYTES * 5,
+        local_rel_path: ".anet/local-attachments/20261208/abc_demo.mp4",
+        local_only: true,
+        local_node_id: "n_local1",
+      },
+    ]);
+    expect(localOnly.ok).toBe(true);
+    if (localOnly.ok) {
+      expect(localOnly.attachments[0]).toEqual({
+        type: "file",
+        name: "demo.mp4",
+        mime: "video/mp4",
+        size: MAX_UPLOAD_BYTES * 5,
+        local_rel_path: ".anet/local-attachments/20261208/abc_demo.mp4",
+        local_only: true,
+        local_node_id: "n_local1",
+      });
+    }
+  });
+
+  test("#6012 rejects unsafe local_rel_path, control chars, >200MB local_only, or file_id-less non-local_only attachments", () => {
+    expect(validateAttachments([{ type: "file", local_rel_path: "reports/a.txt" }]).ok).toBe(false);
+    expect(validateAttachments([{ type: "file", local_only: true }]).ok).toBe(false);
+    // > 200 MiB hard cap for local_only
+    expect(
+      validateAttachments([{ type: "file", local_only: true, local_rel_path: "videos/huge.mp4", size: 200 * 1024 * 1024 + 1 }]).ok,
+    ).toBe(false);
+    expect(
+      validateAttachments([{ type: "file", local_only: true, local_rel_path: "videos/max.mp4", size: 200 * 1024 * 1024 }]).ok,
+    ).toBe(true);
+    for (const badPath of [
+      "/etc/passwd",
+      "../escape.txt",
+      "a/../../b",
+      "C:/Windows/win.ini",
+      "reports\\a.txt",
+      "~/a.txt",
+      "a\0b.txt",
+      "a\nb.txt",
+      "a\rb.txt",
+      "a\tb.txt",
+      "a\x1fb.txt",
+      "a\x7fb.txt",
+    ]) {
+      expect(
+        validateAttachments([{ type: "file", local_only: true, local_rel_path: badPath }]).ok,
+      ).toBe(false);
+    }
+    expect(
+      validateAttachments([{ type: "file", local_only: true, local_rel_path: "a.txt", local_node_id: "../bad" }]).ok,
+    ).toBe(false);
+  });
 });
 
 describe("validateIndexEntry", () => {

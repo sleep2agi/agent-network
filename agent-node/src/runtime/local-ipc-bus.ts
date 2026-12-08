@@ -34,7 +34,51 @@ export type LocalIpcEventKind =
   | "text_delta"
   | "stdout"
   | "turn_state"
+  | "task_completed"
   | "dropped";
+
+export interface LocalIpcAttachmentMeta {
+  type: "file" | "image";
+  file_id?: string;
+  name?: string;
+  mime?: string;
+  size?: number;
+  local_rel_path?: string;
+  local_only?: boolean;
+  local_node_id?: string;
+}
+
+/**
+ * #6012 — Whitelist attachment metadata fields for local IPC broadcast (`task_completed` etc.):
+ * preserves `local_rel_path`, `local_only`, `local_node_id` alongside `file_id`/`name`/`mime`/`size`,
+ * while stripping any host absolute `path` or unknown fields.
+ */
+export function sanitizeLocalIpcAttachments(
+  raw: ReadonlyArray<Record<string, unknown>> | null | undefined,
+): LocalIpcAttachmentMeta[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: LocalIpcAttachmentMeta[] = [];
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const type = item.type === "image" ? "image" : "file";
+    const entry: LocalIpcAttachmentMeta = { type };
+    if (typeof item.file_id === "string" && item.file_id.length > 0) entry.file_id = item.file_id;
+    if (typeof item.name === "string" && item.name.length > 0) entry.name = item.name;
+    if (typeof item.mime === "string" && item.mime.length > 0) entry.mime = item.mime;
+    if (typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0) entry.size = item.size;
+    const relPath = typeof item.local_rel_path === "string" && item.local_rel_path.length > 0 ? item.local_rel_path : "";
+    const nodeId = typeof item.local_node_id === "string" && item.local_node_id.trim().length > 0 ? item.local_node_id.trim() : "";
+    // Blocker #9 — Never broadcast an unbound local_rel_path without a real local_node_id.
+    if (relPath && nodeId) {
+      entry.local_rel_path = relPath;
+      entry.local_node_id = nodeId;
+      if (typeof item.local_only === "boolean") entry.local_only = item.local_only;
+    }
+    if (!entry.file_id && !entry.local_rel_path) continue;
+    out.push(entry);
+  }
+  return out;
+}
 
 export interface LocalIpcEventFrame {
   type: "event";
@@ -322,7 +366,7 @@ export function createLocalStreamBus(opts: LocalStreamBusOptions = {}): LocalStr
     taskId?: string | null,
   ): LocalIpcEventFrame | null => {
     const resolvedTaskId = taskId !== undefined ? taskId : activeTaskId;
-    const isLifecycleEvent = kind === "phase" || kind === "turn_state";
+    const isLifecycleEvent = kind === "phase" || kind === "turn_state" || kind === "task_completed";
     // 热路径零开销保护：无本机订阅者时，高频流事件（text_delta / thinking / tool_* / stdout）
     // 绝不跑脱敏正则、UTF-8 截断、JSON 序列化或环形缓冲分配，仅维护内存中的 phase/state 快照。
     if (!isLifecycleEvent && listeners.size === 0) {

@@ -149,6 +149,7 @@ import { sseAbandonGuidance } from "./sse-recovery-guidance";
 import {
   appendReadableAttachmentPaths,
   attachmentDescriptorsForRuntime,
+  extraLocalFileAttachmentsForRuntime,
   runtimeNeedsReadableAttachmentPrompt,
 } from "./runtime/readable-attachment-prompt";
 import {
@@ -204,7 +205,13 @@ import {
 } from "./reply-reliability";
 import { isTelemetrySchemaRejection, withoutOptionalTelemetry } from "./register-telemetry-fallback";
 import { resolveAcpIdleTimeout, resolveGrokAcpTimeout } from "./runtime/grok-build-acp/timeout-resolve";
-import { attachLocalFileLinks } from "./runtime/reply-file-links";
+import { attachLocalFileLinks, type ReplyAttachment } from "./runtime/reply-file-links";
+import {
+  mergeInboundAttachmentDescriptors,
+  resolveLocalFileMode,
+  type LocalFileMode,
+} from "./runtime/local-attachment-path";
+import { recordLocalReplyAttachmentsIndex } from "./runtime/local-reply-index";
 import { claudeAttemptsDetail, codexTimeoutDetail } from "./runtime/sdk-timeout-detail";
 import { compactionPressure } from "./runtime/compaction-pressure";
 import {
@@ -1759,6 +1766,7 @@ import {
   emitClaudeMessageToBus,
   emitCodexEventToBus,
   emitLiveStreamEventToBus,
+  sanitizeLocalIpcAttachments,
 } from "./runtime/local-ipc-bus";
 import {
   startLocalIpcServer,
@@ -2148,6 +2156,7 @@ if (NODE_ID && (nodeSecretsDir || NODE_DIR) && fileConfig.role !== "host_supervi
         interrupt: caps.turn_interrupt_capable,
         stop: caps.turn_interrupt_capable,
         steer: caps.turn_steer_capable,
+        localAttachments: true,
       };
     },
     onControl: ({ mode }) => executeLocalControl(mode),
@@ -2652,6 +2661,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #5332 —— 回合控制能力位：客户端据此决定显不显示「停止 / 打断并发送 / 插话」。
       // 只有真有通道的 runtime 才是 true；旧 Hub 会丢这两个键（客户端走白名单兜底）。
       ...turnControlCapabilities(),
+      // #6012 (P0 #2) — 声明本节点支持受控本机附件直读与 local_rel_path，前向兼容新 Hub（旧 Hub 静默忽略，不拒上报）。
+      local_attachments_capable: true,
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
@@ -2783,8 +2794,11 @@ const ackMessage = async (id: string) => {
 // "we need to escalate to the retry-queue" — the prior fire-and-forget
 // shape resolved to undefined in both cases and silently lost reply
 // failures (see #168 paste from designer-poster incident 2026-05-21).
-/** 回复前把本机文件链接上传(优先外部存储直传,未配置时回落 Hub /api/upload);根目录 = 节点 cwd + 家目录。任何异常都不阻断回复。 */
-async function prepareReplyAttachments(text: string): Promise<{ text: string; attachments: Array<{ type: "file"; file_id: string; name: string; mime: string; size: number }>; uploaded: number; failed: number }> {
+/** 回复前把本机文件链接上传(优先外部存储直传,未配置时回落 Hub /api/upload);根目录 = 节点 cwd + 家目录。项目内文件自动附带规范化 POSIX `local_rel_path`（含 >12MB / local_only 直传）。任何异常都不阻断回复。 */
+async function prepareReplyAttachments(
+  text: string,
+  localFileMode?: LocalFileMode,
+): Promise<{ text: string; attachments: ReplyAttachment[]; uploaded: number; localOnly: number; failed: number }> {
   try {
     const { probeHubStorageUploadLimit, uploadBufferViaStorageRelay } = await import("./runtime/direct-storage");
     const maxBytes = AUTH_TOKEN
@@ -2792,6 +2806,9 @@ async function prepareReplyAttachments(text: string): Promise<{ text: string; at
       : undefined;
     return await attachLocalFileLinks(text, {
       roots: [process.cwd(), homedir()],
+      projectDir: process.cwd(),
+      nodeId: NODE_ID || undefined,
+      localFileMode: localFileMode ?? resolveLocalFileMode(undefined),
       maxBytes,
       upload: async (f) => {
         const { readFileSync } = await import("node:fs");
@@ -2810,9 +2827,12 @@ async function prepareReplyAttachments(text: string): Promise<{ text: string; at
     });
   } catch (e: any) {
     warn(`[reply-files] skipped: ${e?.message ?? e}`);
-    return { text, attachments: [], uploaded: 0, failed: 0 };
+    return { text, attachments: [], uploaded: 0, localOnly: 0, failed: 0 };
   }
 }
+
+/** #6012 — Per-task local file mode (from task.meta.local_file_mode) without changing sendReply/deliverReplyReliably call-site contracts. */
+const taskLocalFileModeByTaskId = new Map<string, LocalFileMode>();
 
 async function sendReply(
   target: string,
@@ -2827,10 +2847,47 @@ async function sendReply(
 
   // 2026-09-14 —— 回复里指向本机文件的链接自动上传成附件(见 runtime/reply-file-links.ts 顶部的真机案例)。
   // 有附件时只能走 send_reply(send_peer_reply 没有 attachments 字段)。
-  const prepared = await prepareReplyAttachments(message);
+  const effectiveLocalFileMode = (taskId ? taskLocalFileModeByTaskId.get(taskId) : undefined) ?? resolveLocalFileMode(undefined);
+  const prepared = await prepareReplyAttachments(message, effectiveLocalFileMode);
   message = prepared.text;
   const attachments = prepared.attachments;
-  if (prepared.uploaded || prepared.failed) log(`[reply-files] uploaded=${prepared.uploaded} failed=${prepared.failed}`);
+  if (prepared.uploaded || prepared.localOnly || prepared.failed) {
+    log(`[reply-files] uploaded=${prepared.uploaded} local_only=${prepared.localOnly} failed=${prepared.failed}`);
+  }
+
+  const sendViaLegacyCompatibleReply = async (): Promise<any> => {
+    try {
+      return await callCommHub("send_reply", {
+        alias: target,
+        text: message,
+        from_session: fromAlias,
+        ...(taskId ? { in_reply_to: taskId } : {}),
+        status: failed ? "failed" : "replied",
+        ...(attachments.length ? { attachments } : {}),
+      });
+    } catch (e: any) {
+      // #6012 — Old Hub (.319) validateAttachments requires `file_id` on every attachment.
+      // When replying with `local_only` items (no `file_id`), gracefully retry once with
+      // only Hub-backed attachments so old Hub never drops the reply; text already carries
+      // the sanitized relative path reference and Local IPC still receives full metadata.
+      const hasFileIdLessLocalOnly = attachments.some((a) => a.local_only && !a.file_id);
+      const isBadAttachments =
+        e instanceof CommHubError
+        && e.appLevel
+        && /bad_attachments|file_id is invalid/i.test(String(e.message || ""));
+      if (!hasFileIdLessLocalOnly || !isBadAttachments) throw e;
+      const hubBacked = attachments.filter((a) => typeof a.file_id === "string" && a.file_id.length > 0);
+      warn(`[reply-files] Hub rejected local_only attachment metadata (legacy Hub compat); retrying with ${hubBacked.length} Hub-backed attachment(s)`);
+      return await callCommHub("send_reply", {
+        alias: target,
+        text: message,
+        from_session: fromAlias,
+        ...(taskId ? { in_reply_to: taskId } : {}),
+        status: failed ? "failed" : "replied",
+        ...(hubBacked.length ? { attachments: hubBacked } : {}),
+      });
+    }
+  };
 
   const result = taskId && attachments.length === 0
     ? await sendPeerReplyCompatible({ target, text: message, taskId, failed, fromAlias }, {
@@ -2849,20 +2906,39 @@ async function sendReply(
         status: args.failed ? "failed" : "replied",
       }),
     }, peerReplyCapabilityCache)
-    : { route: "atomic" as const, payload: await callCommHub("send_reply", {
-      alias: target,
-      text: message,
-      from_session: fromAlias,
-      ...(taskId ? { in_reply_to: taskId } : {}),
-      status: failed ? "failed" : "replied",
-      ...(attachments.length ? { attachments } : {}),
-    }) };
+    : { route: "atomic" as const, payload: await sendViaLegacyCompatibleReply() };
   // callCommHub now throws on every failure shape (transport, JSON-RPC
   // error envelope, MCP isError, app-level ok:false). Reaching here means
   // the server accepted the reply. Surface the message id so the caller
   // can log it for traceability.
   const payload = result.payload;
-  return { delivered: true, reply_id: payload?.message_id ?? payload?.task_id, payload };
+  const replyId = payload?.message_id ?? payload?.task_id;
+  // #6012 (P0 #3) — Persist controlled local reply attachment index (`<project_dir>/.anet/local-attachments/reply-index.json`)
+  // so Windows & macOS/Linux desktop clients can render/open/reveal local reply attachments even on Hub .319 and after refresh.
+  if (taskId && NODE_ID && attachments.some((a) => a.local_rel_path && a.local_node_id === NODE_ID)) {
+    const idxRes = recordLocalReplyAttachmentsIndex({
+      projectDir: process.cwd(),
+      nodeId: NODE_ID,
+      taskId,
+      attachments,
+    });
+    if (!idxRes.ok) {
+      warn(`[reply-files] local reply-index write skipped (${idxRes.reason})`);
+    }
+  }
+
+  // #6012 — Broadcast task_completed over Local IPC preserving local_rel_path / local_only / local_node_id.
+  const ipcAttachments = sanitizeLocalIpcAttachments(attachments as unknown as Array<Record<string, unknown>>);
+  localStreamBus.emit(
+    "task_completed",
+    {
+      status: failed ? "failed" : "replied",
+      ...(typeof replyId === "string" && replyId ? { reply_id: replyId } : {}),
+      ...(ipcAttachments.length ? { attachments: ipcAttachments } : {}),
+    },
+    taskId ?? null,
+  );
+  return { delivered: true, reply_id: replyId, payload };
 }
 
 // #168 RC-B1 retry-queue. When sendReply fails after retries we DO NOT
@@ -4092,7 +4168,11 @@ async function processWithClaude(
       // `liveAlias` is a Promise<string> wrapper around
       // `aliasResolver.refresh()`; cache hit is microseconds, miss is
       // one round-trip with 2.5 s budget.
-      mcpServers["commhub"] = await createCommhubSdkMcpServer(commhubUrl, commhubToken, liveAlias);
+      mcpServers["commhub"] = await createCommhubSdkMcpServer(commhubUrl, commhubToken, liveAlias, {
+        nodeId: NODE_ID || undefined,
+        projectDir: process.cwd(),
+        nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+      });
       hasInProcessCommhubServer = true;
     } catch (e: any) {
       log(`[claude] ⚠ commhub SDK MCP server init failed (${e?.message || e}); falling back to type:"http" (known-broken, see #102 smoke).`);
@@ -5854,6 +5934,8 @@ async function processWithAntigravity(
     authToken: AUTH_TOKEN || undefined,
     ...ACP_UPLOAD_MCP_ENTRY,
     nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+    nodeId: NODE_ID || undefined,
+    projectDir: process.cwd(),
   });
 
   const {
@@ -6045,6 +6127,8 @@ async function processWithGrok(
     loopsToken: process.env.LOOPS_MCP_TOKEN,
     ...ACP_UPLOAD_MCP_ENTRY,
     nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+    nodeId: NODE_ID || undefined,
+    projectDir: process.cwd(),
   });
 
   // #204 preview.7 — per-node isolated cwd. preview.2 → preview.6 chain
@@ -7335,54 +7419,85 @@ function think(
   return next;
 }
 
-/** #222/#365 cross-host attachment resolution. For each attachment, prefer file_id
- *  (fetch via hub /api/files/<id>, cache locally, hand temp path
- *  to LLM); fall back to host-local `path` for single-host setups.
- *  Drops attachments that fail to resolve (with warn) so a partial
- *  failure doesn't crash the whole message processing path.
- *  Structured multimodal lanes receive images only. Read-path lanes
- *  (Codex app-server and OpenCode) may receive any authenticated Hub
- *  file_id, but never a sender-local path. */
-async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
-  const meta = msg?.meta || (() => {
-    try { return msg?.meta_json ? JSON.parse(msg.meta_json) : null; } catch { return null; }
-  })();
-  const attachments = Array.isArray(meta?.attachments) ? meta.attachments : [];
-  const attachmentDescriptors = attachments.filter(
-    (a: any) =>
-      a && typeof a === "object" &&
-      (typeof a.file_id === "string" || typeof a.path === "string"),
-  );
-  if (attachmentDescriptors.length === 0) return [];
+function parseTaskMeta(msg: any): Record<string, unknown> | null {
+  if (msg?.meta && typeof msg.meta === "object" && !Array.isArray(msg.meta)) {
+    return msg.meta as Record<string, unknown>;
+  }
+  if (typeof msg?.meta_json === "string" && msg.meta_json) {
+    try {
+      const parsed = JSON.parse(msg.meta_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch { /* ignore malformed meta_json */ }
+  }
+  return null;
+}
+
+function collectInboundAttachmentDescriptors(meta: Record<string, unknown> | null): any[] {
+  return mergeInboundAttachmentDescriptors(meta, NODE_ID);
+}
+
+/** #222/#365/#6012 attachment resolution. Prefers controlled local `.anet/local-attachments/`
+ *  direct disk read (zero Hub/S3 round-trip, supports >12 MiB & local_only), then `file_id`
+ *  via Hub `/api/files/<id>`, then trusted host-local `path`. Drops attachments that fail to
+ *  resolve (with sanitized warn, never exposing host absolute paths) so a partial failure
+ *  doesn't crash the turn. */
+async function resolveAttachmentDescriptorsList(descriptors: readonly any[]): Promise<string[]> {
+  if (descriptors.length === 0) return [];
   const { resolveAttachmentToLocalPath } = await import("./runtime/fetch-attachment.js");
   // Cache lives under the user's home, keyed by alias — mirrors
   // ~/.anet/deleted root chosen by RFC-027 D7 (host-level scope, not
   // per-cwd, so a node started from a different cwd still hits the
   // same cache). chmod 700 + chmod 600 enforced in fetch-attachment.ts.
   const cacheDir = join(home, ".anet", "cache", "attachments", ALIAS || "default");
-  const resolvableAttachments = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
-  if (resolvableAttachments.length !== attachmentDescriptors.length) {
-    warn(`[attachment] refused ${attachmentDescriptors.length - resolvableAttachments.length} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
-  }
+  const projectDir = process.cwd();
   const resolved: string[] = [];
-  for (const a of resolvableAttachments) {
+  for (const a of descriptors) {
     try {
       const r = await resolveAttachmentToLocalPath(a, {
         hubUrl: COMMHUB_URL,
         authToken: AUTH_TOKEN,
         cacheDir,
+        projectDir,
+        nodeId: NODE_ID || undefined,
       });
       if (r.ok) {
-        log(`[attachment] resolved file_id=${a.file_id || "(none)"} → ${r.localPath} (${r.cached ? "cache hit" : "fetched"} ${r.bytes}B)`);
+        const via = r.source === "local" ? "local direct" : r.cached ? "cache hit" : "fetched";
+        log(`[attachment] resolved file_id=${a.file_id || "(local)"} (${via} ${r.bytes}B)`);
         resolved.push(r.localPath);
       } else {
-        warn(`[attachment] resolve failed (code=${r.code}): ${r.error} — preserving text-only task (file_id=${a.file_id || "?"} path=${a.path || "?"})`);
+        // #6012 — Never log raw host absolute paths in warnings.
+        warn(`[attachment] resolve failed (code=${r.code}): ${r.error} — preserving text-only task (file_id=${a.file_id || "?"} local_rel=${typeof a.local_rel_path === "string" ? "present" : "none"})`);
       }
     } catch (error) {
       warn(`[attachment] unexpected resolver failure: ${error instanceof Error ? error.message : String(error)} — preserving text-only task`);
     }
   }
   return resolved;
+}
+
+async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
+  const meta = parseTaskMeta(msg);
+  const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
+  if (attachmentDescriptors.length === 0) return [];
+  const resolvableAttachments = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
+  if (resolvableAttachments.length !== attachmentDescriptors.length) {
+    const extraLocalCount = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors).length;
+    const dropped = attachmentDescriptors.length - resolvableAttachments.length - extraLocalCount;
+    if (dropped > 0) {
+      warn(`[attachment] refused ${dropped} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
+    }
+  }
+  return await resolveAttachmentDescriptorsList(resolvableAttachments);
+}
+
+async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
+  const meta = parseTaskMeta(msg);
+  const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
+  if (attachmentDescriptors.length === 0) return [];
+  const extras = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
+  return await resolveAttachmentDescriptorsList(extras);
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.
@@ -8010,11 +8125,18 @@ async function processInbox() {
         }
       }
       commhubCompensation?.recordLifecycle(logicalTaskId, "delivered");
+      const msgMeta = parseTaskMeta(msg);
+      const taskLocalFileMode = resolveLocalFileMode(msgMeta);
+      if (taskLocalFileMode === "local_only") {
+        taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
+      }
       const images = await extractRuntimeAttachmentPaths(msg);
+      const extraLocalAttachmentPaths = await extractExtraLocalAttachmentPaths(msg);
+      const inboundAttachmentCount = images.length + extraLocalAttachmentPaths.length;
       const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
         ? ` (${content.length} chars; content withheld)`
         : ` ${content.slice(0, 100)}`;
-      log(`← [${from}] (${msgType}/${msg.priority || "normal"})${images.length ? ` +${images.length} attachment(s)` : ""}${inboundLogSuffix}`);
+      log(`← [${from}] (${msgType}/${msg.priority || "normal"})${inboundAttachmentCount ? ` +${inboundAttachmentCount} attachment(s)` : ""}${inboundLogSuffix}`);
 
       if (msgType === "reply" && from === ALIAS) {
         debug(`leave self reply unacked for channel bridge: ${msg.id.slice(0, 8)}`);
@@ -8099,7 +8221,9 @@ async function processInbox() {
       // (3b) Run the LLM turn.
       const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME)
         ? appendReadableAttachmentPaths(content, images)
-        : content;
+        : extraLocalAttachmentPaths.length > 0
+          ? appendReadableAttachmentPaths(content, extraLocalAttachmentPaths)
+          : content;
       // #1930 — let the codex FIFO gate find this row's inbox id when the row
       // reaches the front of the queue (see queuedRowStillPendingOnHub).
       queuedInboxRowByTask.set(logicalTaskId, msg.id);
@@ -8195,7 +8319,9 @@ async function processInbox() {
       }
     } finally {
       inflightMessageIds.delete(msg.id);
-      queuedInboxRowByTask.delete(logicalTaskIdFromInbox(msg));
+      const settledTaskId = logicalTaskIdFromInbox(msg);
+      queuedInboxRowByTask.delete(settledTaskId);
+      taskLocalFileModeByTaskId.delete(settledTaskId);
       // One runtime admission settled: this is a controllable idle boundary
       // for the compensation layer. It still only wakes the existing bridge
       // lane; an active human turn will be steered by that bridge, never forked.
