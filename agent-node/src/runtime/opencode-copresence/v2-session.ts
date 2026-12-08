@@ -386,19 +386,54 @@ export function openCodeV2Outcome(
   return { replyText: openCodeV2ReplyText(verdict.assistants) };
 }
 
+/** Local stdio bridge that lets the agent send files to the user
+ *  (`upload-file-mcp-stdio`). Grok / Antigravity get it through ACP; owned
+ *  OpenCode V2 nodes get it here. The Hub token stays out of the config text:
+ *  OpenCode substitutes `{env:…}` from the child environment. */
+export interface OpenCodeV2UploadMcp {
+  command: string;
+  args?: string[];
+  hubUrl: string;
+  alias?: string;
+  nodeDir?: string;
+  nodeId?: string;
+  projectDir?: string;
+}
+
+export function openCodeV2UploadMcpServer(upload: OpenCodeV2UploadMcp) {
+  const hub = new URL(upload.hubUrl);
+  if (!["http:", "https:"].includes(hub.protocol) || hub.username || hub.password) {
+    throw new Error("OpenCode upload MCP Hub URL must be credential-free HTTP(S)");
+  }
+  if (!upload.command) throw new Error("OpenCode upload MCP command is required");
+  const environment: Record<string, string> = {
+    COMMHUB_URL: upload.hubUrl.replace(/\/+$/, ""),
+    COMMHUB_TOKEN: `{env:${OPENCODE_COMMHUB_TOKEN_ENV}}`,
+  };
+  if (upload.alias) {
+    environment.COMMHUB_ALIAS = upload.alias;
+    environment.ANET_UPLOAD_ALIAS = upload.alias;
+  }
+  if (upload.nodeDir) environment.ANET_NODE_DIR = upload.nodeDir;
+  if (upload.nodeId) environment.ANET_NODE_ID = upload.nodeId;
+  if (upload.projectDir) environment.ANET_PROJECT_DIR = upload.projectDir;
+  return { type: "local" as const, command: [upload.command, ...(upload.args ?? [])], environment };
+}
+
 /** Wire the CommHub MCP server into the V2 inline config, in V2's native
  *  `mcp.servers` shape (measured: connects with the `{env:…}` header
  *  substitution). Unlike V1 this does not touch permissions: V2 runs only
  *  with the unsafe-tools opt-in, whose inline policy already allows `*`. */
 export function wireOpenCodeV2CommhubMcp(
   childEnv: NodeJS.ProcessEnv,
-  opts: { url: string; token: string; alias?: string },
+  opts: { url: string; token: string; alias?: string; upload?: OpenCodeV2UploadMcp },
 ): OpenCodeCommhubInstructionsHandle {
   const endpoint = new URL(opts.url);
   if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
     throw new Error("OpenCode CommHub MCP URL must be credential-free HTTP(S)");
   }
   if (!opts.token) throw new Error("OpenCode CommHub MCP token is required");
+  const uploadServer = opts.upload ? openCodeV2UploadMcpServer(opts.upload) : undefined;
   const instructionPath = join(childEnv.PWD ?? "", "ANET-COMMHUB.md");
   if (!childEnv.PWD || !resolve(instructionPath).startsWith(`${resolve(childEnv.PWD)}/`)) {
     throw new Error("OpenCode CommHub instruction path escaped the launch workspace");
@@ -417,6 +452,7 @@ export function wireOpenCodeV2CommhubMcp(
         oauth: false,
         headers: { Authorization: `Bearer {env:${OPENCODE_COMMHUB_TOKEN_ENV}}` },
       },
+      ...(uploadServer ? { commhub_upload: uploadServer } : {}),
     },
   };
   config.instructions = [...(config.instructions ?? []), instructionPath];
