@@ -5639,6 +5639,12 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       newSession: NEW_SESSION,
       ...(borrowed ? { borrowedV1: borrowed } : {
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`, commhubToken: AUTH_TOKEN, commhubAlias: ALIAS,
+        // V2 owned nodes: let the agent send files to the user (same bridge as Grok / Antigravity).
+        commhubUpload: (OPENCODE_GENERATION ?? "v1") === "v2" && ACP_UPLOAD_MCP_ENTRY.uploadMcpCommand ? {
+          command: ACP_UPLOAD_MCP_ENTRY.uploadMcpCommand, args: ACP_UPLOAD_MCP_ENTRY.uploadMcpArgs,
+          hubUrl: COMMHUB_URL, alias: ALIAS, nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+          nodeId: NODE_ID || undefined, projectDir: process.cwd(),
+        } : undefined,
         managedChildEnv: ownedManagedChildEnv(),
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
         attachExcludedEnvNames: collectAttachExcludedEnvNames(),

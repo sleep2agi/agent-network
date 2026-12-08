@@ -337,6 +337,8 @@ export interface OpenOpenCodeCopresenceOptions {
   managedChildEnv?: Record<string, string>;
   commhubToken?: string;
   commhubAlias?: string;
+  /** Owned V2 only: local file-upload MCP (shared servers never see the Hub token). */
+  commhubUpload?: import("./v2-session").OpenCodeV2UploadMcp;
   startupTimeoutMs?: number;
   checkpoint?: V1CheckpointIdentity;
   sessionId?: string;
@@ -1796,6 +1798,7 @@ export async function openOpenCodeCopresenceRuntime(
           url: opts.commhubMcpUrl,
           token: opts.commhubToken,
           alias: opts.commhubAlias,
+          upload: opts.commhubUpload,
         })
         : wireOpenCodeCommhubMcp(childEnv, {
           url: opts.commhubMcpUrl,

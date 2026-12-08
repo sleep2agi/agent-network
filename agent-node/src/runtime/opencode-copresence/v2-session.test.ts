@@ -116,6 +116,46 @@ describe("CommHub MCP wiring (V2 native mcp.servers shape)", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+  test("adds a local commhub_upload server when an upload bridge is given; token stays an {env:} reference", () => {
+    const root = mkdtempSync(join(tmpdir(), "anet-v2-upload-"));
+    try {
+      const env: NodeJS.ProcessEnv = { PWD: root, XDG_DATA_HOME: root, OPENCODE_CONFIG_CONTENT: "{}" };
+      wireOpenCodeV2CommhubMcp(env, {
+        url: "http://127.0.0.1:9/mcp", token: "ntok_x", alias: "a",
+        upload: { command: "/usr/bin/node", args: ["/app/upload-file-mcp-stdio.js"], hubUrl: "https://hub.example/",
+          alias: "a", nodeDir: "/n", nodeId: "nid", projectDir: "/p" },
+      });
+      const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
+      expect(Object.keys(config.mcp.servers)).toEqual(["commhub", "commhub_upload"]);
+      expect(config.mcp.servers.commhub_upload).toEqual({
+        type: "local",
+        command: ["/usr/bin/node", "/app/upload-file-mcp-stdio.js"],
+        environment: {
+          COMMHUB_URL: "https://hub.example",
+          COMMHUB_TOKEN: "{env:ANET_OPENCODE_COMMHUB_TOKEN}",
+          COMMHUB_ALIAS: "a", ANET_UPLOAD_ALIAS: "a",
+          ANET_NODE_DIR: "/n", ANET_NODE_ID: "nid", ANET_PROJECT_DIR: "/p",
+        },
+      });
+      expect(JSON.stringify(config)).not.toContain("ntok_x");
+      expect(() => wireOpenCodeV2CommhubMcp({ PWD: root, XDG_DATA_HOME: root }, {
+        url: "http://127.0.0.1:9/mcp", token: "t", upload: { command: "x", hubUrl: "https://u:p@hub/" },
+      })).toThrow(/credential-free/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("no upload option: only the remote commhub server (unchanged)", () => {
+    const root = mkdtempSync(join(tmpdir(), "anet-v2-noupload-"));
+    try {
+      const env: NodeJS.ProcessEnv = { PWD: root, XDG_DATA_HOME: root };
+      wireOpenCodeV2CommhubMcp(env, { url: "http://127.0.0.1:9/mcp", token: "t" });
+      expect(Object.keys(JSON.parse(env.OPENCODE_CONFIG_CONTENT!).mcp.servers)).toEqual(["commhub"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("V2 core against a protocol-shaped fake serve", () => {
