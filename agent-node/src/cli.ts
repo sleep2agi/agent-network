@@ -207,6 +207,7 @@ import { isTelemetrySchemaRejection, withoutOptionalTelemetry } from "./register
 import { resolveAcpIdleTimeout, resolveGrokAcpTimeout } from "./runtime/grok-build-acp/timeout-resolve";
 import { attachLocalFileLinks, type ReplyAttachment } from "./runtime/reply-file-links";
 import {
+  createHubSenderIsNodeOwnerProber,
   isTrustedInboundLocalOwnerMessage,
   mergeInboundAttachmentDescriptors,
   resolveLocalFileMode,
@@ -2225,6 +2226,20 @@ function liveAlias(): Promise<string> {
 // in processWithGrok.
 let _serverSupportsFromNodeId: boolean | null = null;
 let _probeInFlight: Promise<boolean> | null = null;
+const hubSenderIsNodeOwnerProber = createHubSenderIsNodeOwnerProber({
+  hubUrl: COMMHUB_URL,
+  onProbe: (supported, err) => {
+    if (err) {
+      debug(`[probe] /health task_sender_is_node_owner probe failed (${err instanceof Error ? err.message : String(err)}); fail-closed`);
+    } else {
+      debug(`[probe] commhub /health capability task_sender_is_node_owner=${supported ? "supported" : "NOT supported (fail-closed)"}`);
+    }
+  },
+});
+
+async function probeHubSupportsSenderIsNodeOwner(): Promise<boolean> {
+  return hubSenderIsNodeOwnerProber.probe();
+}
 
 async function probeServerSupportsFromNodeId(): Promise<boolean> {
   if (_serverSupportsFromNodeId !== null) return _serverSupportsFromNodeId;
@@ -2239,7 +2254,8 @@ async function probeServerSupportsFromNodeId(): Promise<boolean> {
           _serverSupportsFromNodeId = false;
           return false;
         }
-        const body = (await res.json()) as { version?: string };
+        const body = (await res.json()) as { version?: string; capabilities?: unknown };
+        hubSenderIsNodeOwnerProber.observeHealthBody(body);
         const supported = compareCommhubVersion(body.version, "0.8.6-preview.0") >= 0;
         _serverSupportsFromNodeId = supported;
         debug(`[probe] commhub /health version=${body.version ?? "?"} → from_node_id ${supported ? "supported" : "NOT supported, will use from_name fallback"}`);
@@ -7494,9 +7510,15 @@ async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
       warn(`[attachment] refused ${dropped} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
     }
   }
+  const hasLocalRel = resolvableAttachments.some(
+    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
+  );
+  const hubSupportsSenderIsNodeOwner = hasLocalRel
+    ? await probeHubSupportsSenderIsNodeOwner()
+    : false;
   return await resolveAttachmentDescriptorsList(
     resolvableAttachments,
-    isTrustedInboundLocalOwnerMessage(msg),
+    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
   );
 }
 
@@ -7505,9 +7527,15 @@ async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
   const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
   if (attachmentDescriptors.length === 0) return [];
   const extras = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
+  const hasLocalRel = extras.some(
+    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
+  );
+  const hubSupportsSenderIsNodeOwner = hasLocalRel
+    ? await probeHubSupportsSenderIsNodeOwner()
+    : false;
   return await resolveAttachmentDescriptorsList(
     extras,
-    isTrustedInboundLocalOwnerMessage(msg),
+    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
   );
 }
 

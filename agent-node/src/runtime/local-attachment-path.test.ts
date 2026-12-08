@@ -18,6 +18,9 @@ import {
   resolveLocalFileMode,
   sanitizeInboundLocalAttachments,
   toPosixRelPath,
+  createHubSenderIsNodeOwnerProber,
+  healthBodySupportsSenderIsNodeOwner,
+  HUB_CAPABILITY_TASK_SENDER_IS_NODE_OWNER,
 } from "./local-attachment-path";
 import {
   hasOwnReplyIndexLocalRelPath,
@@ -1089,72 +1092,77 @@ describe("#6012 round-3 P0/P1 closure (dedup merge, capability bit, reply-index.
 });
 
 describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () => {
-  test("isTrustedInboundLocalOwnerMessage accepts only Hub-authenticated owner human tasks and rejects spoofed peer/non-owner/scheduler messages", () => {
-    // 1. Upgraded Hub: authenticated node owner human task -> trusted
-    expect(isTrustedInboundLocalOwnerMessage({
+  test("isTrustedInboundLocalOwnerMessage accepts only new-Hub authenticated owner human tasks and fails closed on old Hubs or spoofed messages", () => {
+    // 0. Old Hub (capability flag false or omitted) -> ALWAYS fails closed even if client spoofs sender_is_node_owner=true
+    const spoofedOldHubOwnerMsg = {
       type: "task",
       from_session: "alice",
       meta: { auth_origin: "user", sender_is_node_owner: true, source: "dashboard-chat" },
-    })).toBe(true);
+    };
+    expect(isTrustedInboundLocalOwnerMessage(spoofedOldHubOwnerMsg)).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage(spoofedOldHubOwnerMsg, false)).toBe(false);
+
+    // 1. Upgraded Hub (task_sender_is_node_owner=true): authenticated node owner human task -> trusted
+    expect(isTrustedInboundLocalOwnerMessage(spoofedOldHubOwnerMsg, true)).toBe(true);
     expect(isTrustedInboundLocalOwnerMessage({
       type: "broadcast",
       from_session: "alice",
       meta_json: JSON.stringify({ auth_origin: "user", sender_is_node_owner: true }),
-    })).toBe(true);
+    }, true)).toBe(true);
 
-    // 2. Missing sender_is_node_owner (or non-boolean) -> strictly fail-closed (no legacy/ownerless bypass)
+    // 2. Missing sender_is_node_owner (or non-boolean) -> strictly fail-closed even on upgraded Hub
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "alice",
       meta: { auth_origin: "user", source: "dashboard-chat" },
-    })).toBe(false);
+    }, true)).toBe(false);
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "alice",
       meta: { auth_origin: "user", sender_is_node_owner: "true", source: "dashboard-chat" },
-    })).toBe(false);
+    }, true)).toBe(false);
 
     // 3. Non-owner human / ownerless node (sender_is_node_owner=false) -> rejected
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "colleague_bob",
       meta: { auth_origin: "user", sender_is_node_owner: false, source: "dashboard-chat" },
-    })).toBe(false);
+    }, true)).toBe(false);
 
     // 4. Peer agent (auth_origin="node") even if spoofing from_session="admin" & sender_is_node_owner=true -> rejected
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "admin",
       meta: { auth_origin: "node", sender_is_node_owner: true, source: "dashboard-chat" },
-    })).toBe(false);
+    }, true)).toBe(false);
 
     // 5. Hub scheduler, legacy, missing auth_origin, non-task types -> rejected
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "scheduler",
       meta: { auth_origin: "hub_scheduler" },
-    })).toBe(false);
+    }, true)).toBe(false);
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "admin",
       meta: { auth_origin: "legacy" },
-    })).toBe(false);
+    }, true)).toBe(false);
     expect(isTrustedInboundLocalOwnerMessage({
       type: "task",
       from_session: "admin",
       meta: { source: "dashboard-chat" },
-    })).toBe(false);
+    }, true)).toBe(false);
     expect(isTrustedInboundLocalOwnerMessage({
       type: "reply",
       from_session: "alice",
       meta: { auth_origin: "user", sender_is_node_owner: true },
-    })).toBe(false);
+    }, true)).toBe(false);
     expect(isTrustedInboundLocalOwnerMessage({
       type: "message",
       from_session: "alice",
       meta: { auth_origin: "user", sender_is_node_owner: true },
-    })).toBe(false);
-    expect(isTrustedInboundLocalOwnerMessage(null)).toBe(false);
+    }, true)).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage(null, true)).toBe(false);
   });
 
   test("allows owner human task directly, allows peer agent ONLY when path appeared in own reply-index.json, and hard-rejects untrusted peer agent WITHOUT touching disk", async () => {
@@ -1198,7 +1206,7 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
       return new Response("should-not-fetch", { status: 200 });
     };
 
-    // Case 1: Owner human task -> allowed to read ownerOnlyRel directly
+    // Case 1: New Hub + Owner human task -> allowed to read ownerOnlyRel directly
     const ownerMsg = {
       type: "task",
       from_session: "alice",
@@ -1212,7 +1220,7 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
         cacheDir: join(workRoot, "c_owner"),
         projectDir,
         nodeId: "n_trust",
-        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(ownerMsg),
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(ownerMsg, true),
         fetch: fakeFetch,
       },
     );
@@ -1236,7 +1244,7 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
         cacheDir: join(workRoot, "c_peer_ok"),
         projectDir,
         nodeId: "n_trust",
-        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(peerMsg),
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(peerMsg, true),
         fetch: fakeFetch,
       },
     );
@@ -1255,7 +1263,7 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
         cacheDir: join(workRoot, "c_peer_block"),
         projectDir,
         nodeId: "n_trust",
-        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(peerMsg),
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(peerMsg, true),
         fetch: fakeFetch,
       },
     );
@@ -1281,7 +1289,7 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
         cacheDir: join(workRoot, "c_nonowner_block"),
         projectDir,
         nodeId: "n_trust",
-        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(nonOwnerHumanMsg),
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(nonOwnerHumanMsg, true),
         fetch: fakeFetch,
       },
     );
@@ -1304,7 +1312,7 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
         cacheDir: join(workRoot, "c_missing_flag_block"),
         projectDir,
         nodeId: "n_trust",
-        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(missingOwnerFlagMsg),
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(missingOwnerFlagMsg, true),
         fetch: fakeFetch,
       },
     );
@@ -1392,5 +1400,193 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
     );
     symlinkSync(fakeIndex, join(stagedDir, LOCAL_REPLY_INDEX_FILENAME));
     expect(hasOwnReplyIndexLocalRelPath(symProj, "n_sym", `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/a.png`)).toBe(false);
+  });
+
+  test("Blocker B: old Hub (missing task_sender_is_node_owner on /health) rejects spoofed sender_is_node_owner=true while still allowing own reply-index.json", async () => {
+    const projectDir = join(workRoot, "proj-old-hub");
+    const stagedDir = join(projectDir, ".anet", "local-attachments", "20261208");
+    mkdirSync(stagedDir, { recursive: true });
+
+    const ownerOnlyRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/770e8400-e29b-41d4-a716-446655440000_owner_private.pdf`;
+    const ownerOnlyPath = join(stagedDir, "770e8400-e29b-41d4-a716-446655440000_owner_private.pdf");
+    writeFileSync(ownerOnlyPath, Buffer.from("%PDF-owner-private"));
+
+    const selfRepliedRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/880e8400-e29b-41d4-a716-446655440000_own_reply.png`;
+    const selfRepliedPath = join(stagedDir, "880e8400-e29b-41d4-a716-446655440000_own_reply.png");
+    writeFileSync(selfRepliedPath, Buffer.from("PNG-OWN-REPLY"));
+
+    expect(recordLocalReplyAttachmentsIndex({
+      projectDir,
+      nodeId: "n_oldhub",
+      taskId: "task_own_reply",
+      attachments: [
+        {
+          type: "image",
+          name: "own_reply.png",
+          mime: "image/png",
+          size: 13,
+          local_rel_path: selfRepliedRel,
+          local_node_id: "n_oldhub",
+          local_only: true,
+        },
+      ],
+    }).ok).toBe(true);
+
+    // 1. Old Hub /health lacks "task_sender_is_node_owner"
+    let oldHubHealthCalls = 0;
+    const oldHubProber = createHubSenderIsNodeOwnerProber({
+      hubUrl: "http://old-hub.test",
+      fetch: (async (url: any) => {
+        expect(String(url)).toBe("http://old-hub.test/health");
+        oldHubHealthCalls++;
+        return new Response(
+          JSON.stringify({ ok: true, version: "0.9.319", capabilities: ["status_node_id", "skillhub_control"] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as any,
+    });
+    expect(oldHubProber.getCached()).toBe(false);
+    const oldHubSupports = await oldHubProber.probe();
+    expect(oldHubSupports).toBe(false);
+    expect(oldHubProber.getCached()).toBe(false);
+    // Cached within TTL: second probe does not re-fetch
+    expect(await oldHubProber.probe()).toBe(false);
+    expect(oldHubHealthCalls).toBe(1);
+
+    const spoofedMemberMsg = {
+      type: "task",
+      from_session: "non_owner_member",
+      meta: { auth_origin: "user", sender_is_node_owner: true },
+    };
+    expect(isTrustedInboundLocalOwnerMessage(spoofedMemberMsg, oldHubSupports)).toBe(false);
+
+    let fileFetchCalls = 0;
+    const fakeFileFetch: typeof fetch = async () => {
+      fileFetchCalls++;
+      return new Response("should-not-fetch", { status: 200 });
+    };
+
+    // Spoofed sender_is_node_owner=true against old Hub MUST be rejected as untrusted_local_path
+    const rSpoofRejected = await resolveAttachmentToLocalPath(
+      { type: "file", file_id: "hubfile11112222", name: "owner_private.pdf", mime: "application/pdf", local_rel_path: ownerOnlyRel, local_node_id: "n_oldhub" },
+      {
+        hubUrl: "http://old-hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_oldhub_reject"),
+        projectDir,
+        nodeId: "n_oldhub",
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(spoofedMemberMsg, oldHubSupports),
+        fetch: fakeFileFetch,
+      },
+    );
+    expect(rSpoofRejected.ok).toBe(false);
+    if (!rSpoofRejected.ok) {
+      expect(rSpoofRejected.code).toBe("untrusted_local_path");
+    }
+    expect(fileFetchCalls).toBe(0);
+
+    // Path in this node's own reply-index.json MUST still be allowed on old Hub
+    const rOwnReplyAllowed = await resolveAttachmentToLocalPath(
+      { type: "image", name: "own_reply.png", mime: "image/png", local_rel_path: selfRepliedRel, local_only: true, local_node_id: "n_oldhub" },
+      {
+        hubUrl: "http://old-hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_oldhub_reply"),
+        projectDir,
+        nodeId: "n_oldhub",
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(spoofedMemberMsg, oldHubSupports),
+        fetch: fakeFileFetch,
+      },
+    );
+    expect(rOwnReplyAllowed.ok).toBe(true);
+    if (rOwnReplyAllowed.ok) {
+      expect(rOwnReplyAllowed.localPath).toBe(realpathSync(selfRepliedPath));
+      expect(rOwnReplyAllowed.source).toBe("local");
+    }
+
+    // 2. New Hub /health advertises "task_sender_is_node_owner": owner=true passes, false/missing fail closed
+    let nowMs = 1_000_000;
+    let newHubHealthCalls = 0;
+    const newHubProber = createHubSenderIsNodeOwnerProber({
+      hubUrl: "http://new-hub.test/",
+      now: () => nowMs,
+      ttlMs: 60_000,
+      failureRetryMs: 5_000,
+      fetch: (async (url: any) => {
+        expect(String(url)).toBe("http://new-hub.test/health");
+        newHubHealthCalls++;
+        if (newHubHealthCalls === 1) {
+          // Simulate transient startup 503 -> must fail closed, then recover after failureRetryMs
+          return new Response("unavailable", { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({ ok: true, capabilities: ["status_node_id", HUB_CAPABILITY_TASK_SENDER_IS_NODE_OWNER] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as any,
+    });
+
+    // Transient failure -> fail closed
+    expect(await newHubProber.probe()).toBe(false);
+    expect(newHubProber.getCached()).toBe(false);
+    expect(isTrustedInboundLocalOwnerMessage(spoofedMemberMsg, newHubProber.getCached())).toBe(false);
+
+    // After failureRetryMs -> re-probes, sees capability, deduplicates concurrent calls
+    nowMs += 6_000;
+    const [p1, p2] = await Promise.all([newHubProber.probe(), newHubProber.probe()]);
+    expect(p1).toBe(true);
+    expect(p2).toBe(true);
+    expect(newHubHealthCalls).toBe(2);
+    expect(newHubProber.getCached()).toBe(true);
+
+    const rNewHubOwnerOk = await resolveAttachmentToLocalPath(
+      { type: "file", name: "owner_private.pdf", mime: "application/pdf", local_rel_path: ownerOnlyRel, local_only: true, local_node_id: "n_oldhub" },
+      {
+        hubUrl: "http://new-hub.test",
+        authToken: "ntok_1",
+        cacheDir: join(workRoot, "c_newhub_ok"),
+        projectDir,
+        nodeId: "n_oldhub",
+        trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage(
+          { type: "task", from_session: "alice", meta: { auth_origin: "user", sender_is_node_owner: true } },
+          p1,
+        ),
+        fetch: fakeFileFetch,
+      },
+    );
+    expect(rNewHubOwnerOk.ok).toBe(true);
+
+    for (const untrustedMeta of [{ auth_origin: "user", sender_is_node_owner: false }, { auth_origin: "user" }]) {
+      const rNewHubReject = await resolveAttachmentToLocalPath(
+        { type: "file", name: "owner_private.pdf", mime: "application/pdf", local_rel_path: ownerOnlyRel, local_only: true, local_node_id: "n_oldhub" },
+        {
+          hubUrl: "http://new-hub.test",
+          authToken: "ntok_1",
+          cacheDir: join(workRoot, "c_newhub_reject"),
+          projectDir,
+          nodeId: "n_oldhub",
+          trustedLocalAttachmentSender: isTrustedInboundLocalOwnerMessage({ type: "task", meta: untrustedMeta }, p1),
+          fetch: fakeFileFetch,
+        },
+      );
+      expect(rNewHubReject.ok).toBe(false);
+      if (!rNewHubReject.ok) expect(rNewHubReject.code).toBe("untrusted_local_path");
+    }
+
+    // 3. Pure healthBodySupportsSenderIsNodeOwner helper & observeHealthBody sharing
+    expect(healthBodySupportsSenderIsNodeOwner(null)).toBe(false);
+    expect(healthBodySupportsSenderIsNodeOwner({})).toBe(false);
+    expect(healthBodySupportsSenderIsNodeOwner({ capabilities: "task_sender_is_node_owner" })).toBe(false);
+    expect(healthBodySupportsSenderIsNodeOwner({ capabilities: ["status_node_id"] })).toBe(false);
+    expect(healthBodySupportsSenderIsNodeOwner({ capabilities: ["task_sender_is_node_owner"] })).toBe(true);
+
+    let sharedFetchCalls = 0;
+    const sharedProber = createHubSenderIsNodeOwnerProber({
+      hubUrl: "http://shared-hub.test",
+      fetch: (async () => { sharedFetchCalls++; return new Response("{}", { status: 200 }); }) as any,
+    });
+    expect(sharedProber.observeHealthBody({ capabilities: [HUB_CAPABILITY_TASK_SENDER_IS_NODE_OWNER] })).toBe(true);
+    expect(await sharedProber.probe()).toBe(true);
+    expect(sharedFetchCalls).toBe(0);
   });
 });

@@ -280,7 +280,8 @@ const SERVER_VERSION_SOURCE = RESOLVED_VERSION.source;
 // node_grants:节点管理授权 GET/PUT /api/nodes/:id/grants(能力 schedules × 范围 network/department/node × read/edit)。
 // node_lifecycle_grants(#5975):节点独立授权创建、启停与删除节点（node_lifecycle / node_delete 独立开关 + 血缘展示 + 审计接口 GET /api/nodes/:id/lifecycle-audit）。
 // skillhub_control(#5990):SkillHub HTTP 全读写/审核 + 按节点安装/卸载门铃 + GET /api/network/team-skills 全网同步。
-export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control"] as const;
+// task_sender_is_node_owner(#6012):Hub 剥离客户端伪造的 meta.sender_is_node_owner 并权威落布尔值(含无主节点显式 false),节点据此判定可信本机直读。
+export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner"] as const;
 
 // In-memory log ring buffer — last N lines streamed via /api/server-logs.
 // Wraps console.log/info/warn/error so EVERY existing log call lands here

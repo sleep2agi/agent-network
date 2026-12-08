@@ -341,12 +341,114 @@ function parseInboundMessageMeta(msg: InboundTaskMessageLike | null | undefined)
   return null;
 }
 
+/** Hub `/health` capability proving the server strips spoofed `meta.sender_is_node_owner` and stamps it authoritatively. */
+export const HUB_CAPABILITY_TASK_SENDER_IS_NODE_OWNER = "task_sender_is_node_owner";
+
+/** Parse a Hub `/health` JSON body and return true iff `capabilities` advertises `task_sender_is_node_owner`. */
+export function healthBodySupportsSenderIsNodeOwner(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const caps = (body as { capabilities?: unknown }).capabilities;
+  return Array.isArray(caps) && caps.includes(HUB_CAPABILITY_TASK_SENDER_IS_NODE_OWNER);
+}
+
+export interface HubSenderIsNodeOwnerProber {
+  /** Probe Hub `/health` (cached with TTL & concurrent deduplication). Strictly fail-closed on errors or old Hubs. */
+  probe(): Promise<boolean>;
+  /** Synchronous read of cached capability (returns `false` when unprobed, expired, or unsupported). */
+  getCached(): boolean;
+  /** Feed an already-fetched `/health` JSON body (e.g. from the shared boot probe) into the cache. */
+  observeHealthBody(body: unknown): boolean;
+}
+
+/**
+ * #6012 Blocker B — Fail-closed Hub `/health` capability prober for
+ * `task_sender_is_node_owner`. Older Hubs (< #4097) do not strip client-supplied
+ * `meta.sender_is_node_owner`, so nodes MUST verify that the connected Hub
+ * advertises this capability before trusting `meta.sender_is_node_owner === true`.
+ */
+export function createHubSenderIsNodeOwnerProber(opts: {
+  hubUrl: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+  ttlMs?: number;
+  failureRetryMs?: number;
+  now?: () => number;
+  onProbe?: (supported: boolean, error?: unknown) => void;
+}): HubSenderIsNodeOwnerProber {
+  const baseUrl = typeof opts.hubUrl === "string" ? opts.hubUrl.trim().replace(/\/+$/, "") : "";
+  const fetchFn = opts.fetch ?? fetch;
+  const timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : 2500;
+  const ttlMs = typeof opts.ttlMs === "number" && opts.ttlMs >= 0 ? opts.ttlMs : 5 * 60_000;
+  const failureRetryMs = typeof opts.failureRetryMs === "number" && opts.failureRetryMs >= 0 ? opts.failureRetryMs : 30_000;
+  const nowFn = opts.now ?? (() => Date.now());
+
+  let cachedValue: boolean | null = null;
+  let cachedExpiresAt = 0;
+  let inFlight: Promise<boolean> | null = null;
+
+  const observeHealthBody = (body: unknown): boolean => {
+    const supported = healthBodySupportsSenderIsNodeOwner(body);
+    cachedValue = supported;
+    cachedExpiresAt = nowFn() + ttlMs;
+    return supported;
+  };
+
+  const getCached = (): boolean => {
+    if (cachedValue !== true) return false;
+    return nowFn() < cachedExpiresAt;
+  };
+
+  const probe = async (): Promise<boolean> => {
+    if (cachedValue !== null && nowFn() < cachedExpiresAt) {
+      return cachedValue;
+    }
+    if (!baseUrl) {
+      cachedValue = false;
+      cachedExpiresAt = nowFn() + failureRetryMs;
+      return false;
+    }
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
+        const res = await fetchFn(`${baseUrl}/health`, { signal: ctl.signal });
+        if (!res.ok) {
+          cachedValue = false;
+          cachedExpiresAt = nowFn() + failureRetryMs;
+          opts.onProbe?.(false, new Error(`HTTP ${res.status}`));
+          return false;
+        }
+        const body = await res.json();
+        const supported = observeHealthBody(body);
+        opts.onProbe?.(supported);
+        return supported;
+      } catch (err) {
+        cachedValue = false;
+        cachedExpiresAt = nowFn() + failureRetryMs;
+        opts.onProbe?.(false, err);
+        return false;
+      } finally {
+        clearTimeout(timer);
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+
+  return { probe, getCached, observeHealthBody };
+}
+
 /**
  * #6012 follow-up — Determine whether an inbound Hub task was authenticated as
  * sent by this node's human owner (never trusting spoofable fields like
  * `from_session`).
  *
  * Trust rules (strictly fail-closed):
+ *  - Connected Hub MUST advertise `task_sender_is_node_owner` on `/health`
+ *    (`hubSupportsSenderIsNodeOwner === true`; defaults to `false`). On older
+ *    Hubs that do not strip client-supplied `meta.sender_is_node_owner`, even
+ *    `meta: { auth_origin: "user", sender_is_node_owner: true }` MUST fail closed.
  *  - Message type must be `task` or `broadcast` (never `reply` / `message`).
  *  - Hub-stamped `meta.auth_origin` MUST equal `"user"` (Hub overwrites this
  *    from token facts: peer agent `ntok_` always receives `"node"`, scheduler
@@ -357,7 +459,9 @@ function parseInboundMessageMeta(msg: InboundTaskMessageLike | null | undefined)
  */
 export function isTrustedInboundLocalOwnerMessage(
   msg: InboundTaskMessageLike | null | undefined,
+  hubSupportsSenderIsNodeOwner = false,
 ): boolean {
+  if (hubSupportsSenderIsNodeOwner !== true) return false;
   if (!msg || typeof msg !== "object") return false;
   const msgType = msg.type ?? "task";
   if (msgType !== "task" && msgType !== "broadcast") return false;

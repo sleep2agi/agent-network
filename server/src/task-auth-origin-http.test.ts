@@ -144,4 +144,20 @@ describe("POST /api/task server-authenticated origin", () => {
     expect(meta.auth_origin).toBe("node");
     expect(meta.sender_is_node_owner).toBe(false);
   });
+
+  test("GET /health advertises task_sender_is_node_owner capability for both anonymous and authenticated callers", async () => {
+    const anonRes = await fetch(`${base}/health`);
+    expect(anonRes.status).toBe(200);
+    const anonBody = await anonRes.json() as { capabilities?: unknown };
+    expect(Array.isArray(anonBody.capabilities)).toBe(true);
+    expect(anonBody.capabilities).toContain("task_sender_is_node_owner");
+
+    const authRes = await fetch(`${base}/health`, {
+      headers: { Authorization: `Bearer ${nodeToken}` },
+    });
+    expect(authRes.status).toBe(200);
+    const authBody = await authRes.json() as { capabilities?: unknown };
+    expect(Array.isArray(authBody.capabilities)).toBe(true);
+    expect(authBody.capabilities).toContain("task_sender_is_node_owner");
+  });
 });
