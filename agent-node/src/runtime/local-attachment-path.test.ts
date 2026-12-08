@@ -115,27 +115,22 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
     expect(isSecretLocalAttachment(".anet/local-attachments/20261208/abc12345_blob.dat", "", ".env.example")).toBe(false);
   });
 
-  test("normal code/doc files (TokenService.ts, password-reset.tsx, tokenizer.json, secret-guide.md) pass both inbound and outbound local transfer while explicit secrets stay blocked", () => {
+  test("normal code/doc files (TokenService.ts, password-reset.tsx, tokenizer.json, secret-guide.md, credentials.test.ts, secrets.test.ts) pass both inbound sanitization and outbound local transfer while explicit secrets stay blocked", () => {
     const projectDir = join(workRoot, "proj-precision");
-    const stagedDir = join(projectDir, ".anet", "local-attachments", "20261208");
     mkdirSync(join(projectDir, "src"), { recursive: true });
-    mkdirSync(stagedDir, { recursive: true });
 
     for (const name of ["TokenService.ts", "password-reset.tsx", "tokenizer.json", "secret-guide.md", "my-tokens-demo.ts", "credentials.test.ts", "secrets.test.ts"]) {
       const outPath = join(projectDir, "src", name);
       writeFileSync(outPath, `// ${name}\n`);
       expect(computeOutboundLocalRelPath(outPath, projectDir)).toMatchObject({ ok: true, relPath: `src/${name}` });
 
-      const stagedName = `550e8400-e29b-41d4-a716-446655440000_${name}`;
-      writeFileSync(join(stagedDir, stagedName), `// ${name}\n`);
-      const res = resolveInboundLocalAttachment({
-        projectDir,
-        localRelPath: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/${stagedName}`,
-        localNodeId: "n_prec",
-        expectedNodeId: "n_prec",
-        displayName: name,
-      });
-      expect(res.ok).toBe(true);
+      const stagedRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/550e8400-e29b-41d4-a716-446655440000_${name}`;
+      const kept = sanitizeInboundLocalAttachments(
+        [{ type: "file", name, local_rel_path: stagedRel, local_node_id: "n_prec", size: 64, local_only: true }],
+        "n_prec",
+      );
+      expect(kept).toHaveLength(1);
+      expect(kept[0]!.local_rel_path).toBe(stagedRel);
     }
 
     for (const name of ["api_token.json", "token.txt", "db_password.txt", "user_passwd.csv", "secrets.yaml", "credentials.json", "app.secret", "token.json", "tokens.json", ".pgpass", "passwd", "id_ed25519", "key.jks"]) {
@@ -143,17 +138,12 @@ describe("#6012 local-attachment-path normalization & denylist", () => {
       writeFileSync(outPath, "sensitive\n");
       expect(computeOutboundLocalRelPath(outPath, projectDir)).toEqual({ ok: false, reason: "secret" });
 
-      const stagedName = `550e8400-e29b-41d4-a716-446655440000_${name}`;
-      writeFileSync(join(stagedDir, stagedName), "sensitive\n");
-      const res = resolveInboundLocalAttachment({
-        projectDir,
-        localRelPath: `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/${stagedName}`,
-        localNodeId: "n_prec",
-        expectedNodeId: "n_prec",
-        displayName: name,
-      });
-      expect(res.ok).toBe(false);
-      if (!res.ok) expect(res.code).toBe("untrusted_local_path");
+      const stagedRel = `${LOCAL_ATTACHMENTS_SUBDIR}/20261208/550e8400-e29b-41d4-a716-446655440000_${name}`;
+      const kept = sanitizeInboundLocalAttachments(
+        [{ type: "file", name, local_rel_path: stagedRel, local_node_id: "n_prec", size: 64, local_only: true }],
+        "n_prec",
+      );
+      expect(kept).toEqual([]);
     }
   });
 
