@@ -2,7 +2,14 @@ import { setActiveAcpTurn, clearActiveAcpTurn, cancelActiveAcpTurn, type ActiveA
 import { attachAcpUserReplyText } from "../acp-runner/user-error";
 import { acpPromptStopReason } from "../user-stopped-turn";
 import { GrokAcpClient, grokAgentStdioArgs } from "./client";
-import { AcpWarmSessionClosedError, computeAcpWarmContextKey, type AcpWarmSessionManager } from "./warm-session";
+import {
+  AcpWarmSessionClosedError,
+  computeAcpWarmContextKey,
+  stripVolatileAcpWarmEnv,
+  VOLATILE_ACP_WARM_ENV_KEYS,
+  type AcpWarmMissReason,
+  type AcpWarmSessionManager,
+} from "./warm-session";
 import { newGrokTurnState, reduceGrokAcpNotification } from "./events";
 import type { GrokAcpNotification, GrokTurnState } from "./events";
 import {
@@ -204,6 +211,8 @@ export interface GrokAcpTurnResult {
   modelSource: GrokModelSource;
   /** #6005 — True when this turn reused an already-warm ACP child process and session. */
   reusedWarmSession?: boolean;
+  /** #6005 — Structured warm-session miss reason when `warmSession` was enabled and fell back to cold start. */
+  warmMissReason?: AcpWarmMissReason;
 }
 
 export type GrokModelSource = "readback" | "set_model" | "argv" | "default";
@@ -372,7 +381,10 @@ async function runGrokAcpTurnCore(
   // set a tight `timeoutMs` still get a coherent (≤ timeoutMs) deadline.
   const handshakeTimeoutMs = opts.handshakeTimeoutMs ?? Math.min(45_000, timeoutMs);
   const drainMs = opts.drainMs ?? 15_000;
-  const childEnv = { ...process.env, ...opts.env, ...(opts.managedChildEnv ?? {}) };
+  const rawChildEnv: NodeJS.ProcessEnv = { ...process.env, ...opts.env, ...(opts.managedChildEnv ?? {}) };
+  // #6005 — A warm ACP child serves multiple tasks; never bake a per-turn volatile key
+  // like `CURRENT_TASK_ID` into the persistent child's environment or context fingerprint.
+  const childEnv = warm ? stripVolatileAcpWarmEnv(rawChildEnv) : rawChildEnv;
   const _hintEnabled = (childEnv.ANET_GROK_BACKEND_TOOLS_HINT ?? "on").toLowerCase() !== "off";
   const resolvedBinary = opts.binary ?? "grok";
   const resolvedArgv = opts.argv ?? grokAgentStdioArgs(opts.model);
@@ -390,9 +402,17 @@ async function runGrokAcpTurnCore(
         env: childEnv,
       })
     : "";
-  const warmEntry = warm && allowWarmReuse
-    ? await warm.takeMatching(contextKey, opts.sessionId)
+  const warmLookup = warm && allowWarmReuse
+    ? await warm.takeMatchingWithReason(contextKey, opts.sessionId)
     : null;
+  const warmEntry = warmLookup?.entry ?? null;
+  const warmMissReason: AcpWarmMissReason | undefined = !warm
+    ? undefined
+    : warmEntry
+      ? undefined
+      : !allowWarmReuse
+        ? "fallback"
+        : warmLookup?.reason ?? "no_entry";
   const reusedWarm = warmEntry !== null;
   const client = warmEntry ? warmEntry.client : new GrokAcpClient(opts.runtimeLabel ?? "grok");
   warm?.trackInFlight(client);
@@ -476,7 +496,16 @@ async function runGrokAcpTurnCore(
         throw new AcpWarmSessionClosedError();
       }
       opts.onPhase?.("spawning");
-      client.start({ cwd: opts.cwd, env: childEnv, binary: opts.binary, model: opts.model, argv: opts.argv, nodeDir: opts.nodeDir, warn: opts.warn });
+      client.start({
+        cwd: opts.cwd,
+        env: childEnv,
+        ...(warm ? { omitEnvKeys: VOLATILE_ACP_WARM_ENV_KEYS } : {}),
+        binary: opts.binary,
+        model: opts.model,
+        argv: opts.argv,
+        nodeDir: opts.nodeDir,
+        warn: opts.warn,
+      });
 
       if ((childEnv.ANET_GROK_TUI_FALLBACK ?? "").toLowerCase() === "1") {
         // Visible via opts.onStderr → cli.ts warn() — surfaces in `anet logs`.
@@ -603,7 +632,7 @@ async function runGrokAcpTurnCore(
       state,
       effectiveModel: modelCheck.effectiveModel,
       modelSource: modelCheck.modelSource,
-      ...(reusedWarm ? { reusedWarmSession: true } : {}),
+      ...(reusedWarm ? { reusedWarmSession: true } : warmMissReason ? { warmMissReason } : {}),
     };
   } catch (error) {
     if (error instanceof AcpWarmSessionClosedError) {

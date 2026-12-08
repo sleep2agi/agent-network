@@ -21,11 +21,54 @@ export interface AgyReadiness {
   userReplyText?: string;
 }
 
+/** Default in-process TTL for successful `checkAgyReadiness()` probes (5 minutes). */
+export const AGY_READINESS_CACHE_TTL_MS = 5 * 60_000;
+
+export interface CheckAgyReadinessOptions {
+  /** Bypass the in-process success cache and run fresh `agy --version` / `agy acp --help` probes. */
+  bypassCache?: boolean;
+  /** Override cache TTL in ms (default 5 minutes). */
+  ttlMs?: number;
+  /** Injectable clock for deterministic unit tests. */
+  now?: () => number;
+}
+
+interface ReadinessCacheEntry {
+  key: string;
+  expiresAt: number;
+  result: AgyReadiness;
+}
+
+let readinessCache: ReadinessCacheEntry | null = null;
+
+/** Clear the in-process `checkAgyReadiness()` success cache (for tests or after CLI upgrades). */
+export function clearAgyReadinessCache(): void {
+  readinessCache = null;
+}
+
+function buildReadinessCacheKey(bin: string): string {
+  return JSON.stringify([
+    bin,
+    process.env.AGY_ACCEPTED_VERSION ?? "",
+    process.env.AGY_STRICT_VERSION ?? "",
+    process.env.PATH ?? "",
+  ]);
+}
+
 export function agyBinary(): string {
   return process.env.AGY_BIN?.trim() || "agy";
 }
 
-export function checkAgyReadiness(bin = agyBinary()): AgyReadiness {
+export function checkAgyReadiness(
+  bin = agyBinary(),
+  opts: CheckAgyReadinessOptions = {},
+): AgyReadiness {
+  const nowMs = (opts.now ?? Date.now)();
+  const ttlMs = opts.ttlMs ?? AGY_READINESS_CACHE_TTL_MS;
+  const cacheKey = buildReadinessCacheKey(bin);
+  if (!opts.bypassCache && ttlMs > 0 && readinessCache && readinessCache.key === cacheKey && nowMs < readinessCache.expiresAt) {
+    return readinessCache.result;
+  }
   // Windows：探活子进程也要补 PATH（计划任务/服务启动的 PATH 常缺 System32 与 PowerShell v1.0）
   const env = withWindowsChildPath({ ...process.env });
   const ver = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 15_000, env });
@@ -65,7 +108,7 @@ export function checkAgyReadiness(bin = agyBinary()): AgyReadiness {
         : !hasAcp && seen
           ? `这台机器上的 Antigravity 版本过低（当前 ${seen}，需要 ${pinned} 及以上）。请升级后再发一次。`
           : undefined;
-  return {
+  const result: AgyReadiness = {
     ok,
     bin,
     state,
@@ -76,4 +119,11 @@ export function checkAgyReadiness(bin = agyBinary()): AgyReadiness {
     message,
     ...(userReplyText ? { userReplyText } : {}),
   };
+  // Only cache successful readiness checks so fixing/installing `agy` takes effect immediately.
+  if (result.ok && ttlMs > 0) {
+    readinessCache = { key: cacheKey, expiresAt: nowMs + ttlMs, result };
+  } else if (readinessCache?.key === cacheKey) {
+    readinessCache = null;
+  }
+  return result;
 }
