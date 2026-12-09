@@ -8,6 +8,7 @@
  * append-only events JSONL. It never imports repository source and never
  * talks to a model or external network.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -44,16 +45,25 @@ function readDerivedProcessEnvironment(pid) {
       return at < 0 ? [entry, ""] : [entry.slice(0, at), entry.slice(at + 1)];
     });
     const keys = pairs.map(([key]) => key).sort();
+    const delegatedEntry = pairs.find(([key]) => key === "ANET_SCOPED_SECRETS_DELEGATED");
+    const delegatedValue = delegatedEntry ? delegatedEntry[1] : "";
+    const parentDelegatedNodeIdSha256 = delegatedValue.length > 0
+      && delegatedValue !== "1"
+      && !forbiddenMarker.test(delegatedValue)
+      ? createHash("sha256").update(delegatedValue).digest("hex")
+      : null;
     return {
       parentEnvKeys: keys,
       parentForbiddenKeys: keys.filter((key) => forbiddenName.test(key)),
       parentMarkerValueObserved: pairs.some(([, value]) => forbiddenMarker.test(value)),
+      parentDelegatedNodeIdSha256,
     };
   } catch {
     return {
       parentEnvKeys: [],
       parentForbiddenKeys: ["UNREADABLE_PARENT_ENV"],
       parentMarkerValueObserved: true,
+      parentDelegatedNodeIdSha256: null,
     };
   }
 }
