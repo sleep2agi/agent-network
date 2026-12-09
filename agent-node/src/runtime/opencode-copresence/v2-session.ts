@@ -441,7 +441,9 @@ export function wireOpenCodeV2CommhubMcp(
   const config = JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT ?? "{}");
   if (config.plugins !== undefined && !Array.isArray(config.plugins)) throw new Error("OpenCode v2 plugins must be an array");
   const pluginDirectory = installV2RegistryPlugin(childEnv.XDG_DATA_HOME);
-  const instructions = writeOpenCodeCommhubInstructions(instructionPath, opts.alias);
+  const instructions = writeOpenCodeCommhubInstructions(instructionPath, opts.alias, {
+    hasUpload: Boolean(uploadServer),
+  });
   config.mcp = {
     ...(config.mcp ?? {}),
     servers: {
