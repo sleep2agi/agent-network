@@ -106,17 +106,9 @@ jobs:
           P="@sleep2agi/${{ inputs.package }}"
           cur=$(npm view "$P" dist-tags.latest)
           echo "当前 latest: $cur   目标: ${{ inputs.version }}"
-          node -e '
-            const semverish=v=>v.split(/[.-]/).map(x=>/^\d+$/.test(x)?+x:x);
-            const a=semverish("'"$cur"'"), b=semverish("${{ inputs.version }}");
-            for(let i=0;i<Math.max(a.length,b.length);i++){
-              const x=a[i]??0,y=b[i]??0;
-              if(x===y)continue;
-              if(typeof x==="number"&&typeof y==="number"){process.exit(y>x?0:1)}
-              process.exit(String(y)>String(x)?0:1);
-            }
-            process.exit(1);   // 完全相等 = 无意义的 promote
-          ' || { echo "::error::目标版本不比当前 latest 新 —— 拒绝回退式 promote"; exit 1; }
+          node .github/scripts/semver-gt.mjs --selftest
+          node .github/scripts/semver-gt.mjs "$cur" "${{ inputs.version }}" \
+            || { echo "::error::目标版本不比当前 latest 新 —— 拒绝回退式 promote"; exit 1; }
 
       - name: 🔴 闸 4 —— 目标版本真的含要发的改动吗
         run: |

@@ -635,6 +635,7 @@ jobs:
           python3 scripts/check-doc-version-claims.py \
             --package '${{ needs.build-tarball.outputs.package }}' \
             --version '${{ needs.build-tarball.outputs.version }}' \
+            --channel preview \
             --verify-latest-from-npm
 
   verdict:
