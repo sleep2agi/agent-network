@@ -935,7 +935,10 @@ describe("P1 ③ / ④b Hub orphan-child fail-closed guard", () => {
       'const args = process.argv.slice(2);',
       `const args = process.argv.slice(2);
 if (args.includes("--server")) {
-  require("node:fs").writeFileSync(${JSON.stringify(attachReadyFile)}, String(process.pid), { mode: 0o600 });
+  const _fs = require("node:fs");
+  const _tmp = ${JSON.stringify(attachReadyFile)} + ".tmp." + process.pid;
+  _fs.writeFileSync(_tmp, String(process.pid), { mode: 0o600 });
+  _fs.renameSync(_tmp, ${JSON.stringify(attachReadyFile)});
   setInterval(() => {}, 1000);
   await new Promise(() => {});
 }`,
@@ -1085,16 +1088,28 @@ if (args.includes("--server")) {
         },
       });
       activeProcs.push(tuiProc);
+      let attachReadyPid = 0;
+      let rec: any = null;
       const tuiDeadline = Date.now() + 8_000;
-      while ((!existsSync(attachReadyFile) || !existsSync(attachRec)) && Date.now() < tuiDeadline) {
+      while (Date.now() < tuiDeadline) {
+        if (existsSync(attachReadyFile) && existsSync(attachRec)) {
+          try {
+            const p = Number(readFileSync(attachReadyFile, "utf8").trim());
+            const r = JSON.parse(readFileSync(attachRec, "utf8"));
+            if (Number.isSafeInteger(p) && p > 0 && Number.isSafeInteger(r?.pid) && r.pid > 0) {
+              attachReadyPid = p;
+              rec = r;
+              break;
+            }
+          } catch {}
+        }
         await new Promise((r) => setTimeout(r, 50));
       }
       expect(existsSync(attachReadyFile)).toBe(true);
-      expect(Number(readFileSync(attachReadyFile, "utf8").trim())).toBe(tuiProc.pid!);
-      const rec = JSON.parse(readFileSync(attachRec, "utf8"));
-      expect(rec.pid).toBe(tuiProc.pid!);
-      expect(rec.cleanEnv).toBe(true);
-      expect(rec.pane).toBe("%77");
+      expect(attachReadyPid).toBe(tuiProc.pid!);
+      expect(rec?.pid).toBe(tuiProc.pid!);
+      expect(rec?.cleanEnv).toBe(true);
+      expect(rec?.pane).toBe("%77");
 
       const tuiEnvRaw = readFileSync(`/proc/${tuiProc.pid!}/environ`, "utf8");
       expect(tuiEnvRaw).not.toContain(dirtyOuterPrimary);
@@ -1451,7 +1466,10 @@ if (args.includes("--server")) {
       "const args = process.argv.slice(2);",
       `const args = process.argv.slice(2);
 if (args.includes("--server")) {
-  require("fs").writeFileSync(${JSON.stringify(attachReadyFile)}, String(process.pid));
+  const _fs = require("node:fs");
+  const _tmp = ${JSON.stringify(attachReadyFile)} + ".tmp." + process.pid;
+  _fs.writeFileSync(_tmp, String(process.pid), { mode: 0o600 });
+  _fs.renameSync(_tmp, ${JSON.stringify(attachReadyFile)});
   setInterval(() => {}, 60_000);
   await new Promise(() => {});
 }`,
@@ -1589,12 +1607,23 @@ if (args.includes("--server")) {
         },
       });
       activeProcs.push(tuiProc);
+      let attachReadyPid = 0;
       const tuiDeadline = Date.now() + 8_000;
-      while ((!existsSync(attachReadyFile) || !existsSync(attachRec)) && Date.now() < tuiDeadline) {
+      while (Date.now() < tuiDeadline) {
+        if (existsSync(attachReadyFile) && existsSync(attachRec)) {
+          try {
+            const p = Number(readFileSync(attachReadyFile, "utf8").trim());
+            const r = JSON.parse(readFileSync(attachRec, "utf8"));
+            if (Number.isSafeInteger(p) && p > 0 && Number.isSafeInteger(r?.pid) && r.pid > 0) {
+              attachReadyPid = p;
+              break;
+            }
+          } catch {}
+        }
         await new Promise((r) => setTimeout(r, 50));
       }
       expect(existsSync(attachReadyFile)).toBe(true);
-      expect(Number(readFileSync(attachReadyFile, "utf8").trim())).toBe(tuiProc.pid!);
+      expect(attachReadyPid).toBe(tuiProc.pid!);
 
       const tuiEnvRaw = readFileSync(`/proc/${tuiProc.pid!}/environ`, "utf8");
       expect(tuiEnvRaw).not.toContain(memSecret);

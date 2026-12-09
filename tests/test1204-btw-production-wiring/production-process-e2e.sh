@@ -9,10 +9,23 @@ ROOT=/tmp/test1204-process
 HUB=http://127.0.0.1:19204
 safe_rm_rf "$ROOT"
 mkdir -p "$ROOT/home" "$ROOT/codex-home" "$ROOT/uploads"
+stop_pid() {
+  local pid="${1:-}"
+  [[ -n "$pid" ]] || return 0
+  kill "$pid" 2>/dev/null || return 0
+  for _ in {1..40}; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep .05
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+}
 cleanup() {
   local rc=$?
-  [[ -n "${AGENT_PID:-}" ]] && kill "$AGENT_PID" 2>/dev/null || true
-  [[ -n "${HUB_PID:-}" ]] && kill "$HUB_PID" 2>/dev/null || true
+  stop_pid "${AGENT_PID:-}"
+  stop_pid "${HUB_PID:-}"
   if (( rc != 0 )); then
     echo "--- Hub log ---" >&2; sed -n '1,240p' "$ROOT/hub.log" >&2 || true
     echo "--- agent-node log ---" >&2; sed -n '1,240p' "$ROOT/agent.log" >&2 || true
@@ -27,8 +40,8 @@ trap cleanup EXIT
 HOME="$ROOT/home" COMMHUB_DB="$ROOT/hub.db" COMMHUB_UPLOADS_DIR="$ROOT/uploads" \
   COMMHUB_ENABLE_SIDE_THREADS=1 HOST=127.0.0.1 PORT=19204 bun server/src/index.ts >"$ROOT/hub.log" 2>&1 &
 HUB_PID=$!
-for _ in {1..100}; do curl -fsS "$HUB/health" >/dev/null 2>&1 && break; sleep .05; done
-curl -fsS "$HUB/health" >/dev/null
+for _ in {1..100}; do curl -fsS --connect-timeout 2 --max-time 5 "$HUB/health" >/dev/null 2>&1 && break; sleep .05; done
+curl -fsS --connect-timeout 2 --max-time 5 "$HUB/health" >/dev/null
 
 REG=$(curl -fsS -X POST "$HUB/api/auth/register" -H 'Content-Type: application/json' \
   -d '{"username":"prod-owner","password":"StrongPassw0rd","email":"prod@example.test"}')
@@ -53,20 +66,20 @@ AGENT_PID=$!
 
 CAP_URL="$HUB/api/side-threads/capability?alias=prod-node&sourceThreadId=source-thread&boundaryKind=through&boundaryTurnId=source-turn"
 for _ in {1..200}; do
-  CAP=$(curl -sS "$CAP_URL" -H "Authorization: Bearer $UTOK" || true)
+  CAP=$(curl -sS --connect-timeout 2 --max-time 5 "$CAP_URL" -H "Authorization: Bearer $UTOK" || true)
   [[ "$(jq -r '.capability.supported // false' <<<"$CAP" 2>/dev/null)" == true ]] && break
   kill -0 "$AGENT_PID" 2>/dev/null || { sed -n '1,200p' "$ROOT/agent.log"; exit 1; }
   sleep .05
 done
 if [[ "$(jq -r '.capability.supported' <<<"$CAP")" != true ]]; then
   echo "capability response: $CAP" >&2
-  curl -fsS "$HUB/api/status" -H "Authorization: Bearer $UTOK" >&2 || true
+  curl -fsS --connect-timeout 2 --max-time 5 "$HUB/api/status" -H "Authorization: Bearer $UTOK" >&2 || true
   exit 1
 fi
 # Registration and the production CLI startup call above are real. Replace
 # only the Codex RPC dependency for deterministic command execution; Hub auth,
 # outbox, consumer, ACK, terminal and bring-back remain production code.
-kill "$AGENT_PID"; wait "$AGENT_PID" 2>/dev/null || true; AGENT_PID=""
+stop_pid "$AGENT_PID"; AGENT_PID=""
 : > /tmp/test1204-fake-codex.log
 TEST_HUB="$HUB" TEST_NODE_ID="$NODE_ID" TEST_NODE_TOKEN="$NTOK" CODEX_HOME="$ROOT/codex-home" \
   bun tests/test1204-btw-production-wiring/injected-consumer.ts >"$ROOT/consumer.log" 2>&1 &
@@ -82,11 +95,11 @@ CREATE_BODY="{
 # The HTTP coordinator intentionally returns 202 while native acceptance is
 # unknown. Replaying this stable request key reconciles each durable phase;
 # it must never enqueue an ordinary task or duplicate the native operation.
-CREATE=$(curl -fsS -X POST "$HUB/api/side-threads" -H "Authorization: Bearer $UTOK" -H 'Content-Type: application/json' -d "$CREATE_BODY")
+CREATE=$(curl -fsS --connect-timeout 5 --max-time 15 -X POST "$HUB/api/side-threads" -H "Authorization: Bearer $UTOK" -H 'Content-Type: application/json' -d "$CREATE_BODY")
 SIDE_ID=$(jq -r '.sideThread.sideThreadId // .sideThreadId // empty' <<<"$CREATE")
 [[ -n "$SIDE_ID" ]]
 for _ in {1..60}; do
-  ROW=$(curl -fsS "$HUB/api/side-threads/$SIDE_ID" -H "Authorization: Bearer $UTOK")
+  ROW=$(curl -fsS --connect-timeout 2 --max-time 5 "$HUB/api/side-threads/$SIDE_ID" -H "Authorization: Bearer $UTOK")
   [[ "$(jq -r '.sideThread.state' <<<"$ROW")" == completed ]] && break
   sleep .5
 done
@@ -97,7 +110,7 @@ fi
 [[ "$(jq -r '.sideThread.attempts[0].result' <<<"$ROW")" == *PRODUCTION_SIDE_ANSWER* ]]
 ATTEMPT_ID=$(jq -r '.sideThread.attempts[0].attemptId' <<<"$ROW")
 
-BACK=$(curl -fsS -X POST "$HUB/api/side-threads/$SIDE_ID/bring-back" -H "Authorization: Bearer $UTOK" -H 'Content-Type: application/json' -d "{
+BACK=$(curl -fsS --connect-timeout 5 --max-time 15 -X POST "$HUB/api/side-threads/$SIDE_ID/bring-back" -H "Authorization: Bearer $UTOK" -H 'Content-Type: application/json' -d "{
   \"requestKey\":\"prod-bring-1\",\"attemptId\":\"$ATTEMPT_ID\",\"destinationThreadId\":\"source-thread\"
 }")
 [[ "$(jq -r '.ok' <<<"$BACK")" == true ]]
