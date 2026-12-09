@@ -20,10 +20,12 @@ import {
   agentNodeVersionAccepted,
   agentNodeVersionRejectionMessage,
   comparePreviewVersions,
+  compareReleaseVersions,
   newerAgentNodeVersionHint,
   opencodeExactPairInstallCommand,
   pairInfo,
   parsePreviewVersion,
+  parseReleaseVersion,
   PAIRED_AGENT_NETWORK_VERSION,
   pairedAgentNodeResolution,
   resolveAgentNodePackageEntrypointFromPath,
@@ -39,14 +41,27 @@ const nodePackage = JSON.parse(
 );
 
 /**
- * 把 preview 版本号的最后一段 +1 / -1。
+ * 把配对版本号往新/往旧推一格（同时支持 `X.Y.Z-preview.N` 与干净正式版 `X.Y.Z`）。
  * 不抄具体版本号：sync-pinned-versions.sh 每次发版都会改常量，
  * 抄数字的断言会让「改它的那个 PR 自己红」（仓库里已有两条血泪注释）。
  */
-function bumpPreviewNumber(version: string, delta = 1): string {
-  const m = /^(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$/.exec(version);
-  if (!m) throw new Error(`not a preview version: ${version}`);
-  return `${m[1]}.${m[2]}.${m[3]}-preview.${Math.max(0, Number(m[4]) + delta)}`;
+function bumpReleaseVersion(version: string, delta: 1 | -1 = 1): string {
+  const preview = /^(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$/.exec(version);
+  if (preview) {
+    const next = Number(preview[4]) + delta;
+    if (next >= 0) return `${preview[1]}.${preview[2]}.${preview[3]}-preview.${next}`;
+    const patch = Number(preview[3]);
+    if (patch > 0) return `${preview[1]}.${preview[2]}.${patch - 1}`;
+    const minor = Number(preview[2]);
+    if (minor > 0) return `${preview[1]}.${minor - 1}.0`;
+    throw new Error(`cannot decrement release version below ${version}`);
+  }
+  const stable = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  if (stable) {
+    if (delta > 0) return `${stable[1]}.${stable[2]}.${Number(stable[3]) + delta}`;
+    return `${stable[1]}.${stable[2]}.${stable[3]}-preview.0`;
+  }
+  throw new Error(`not a release or preview version: ${version}`);
 }
 
 /** 取出函数抛出的错误文案；没抛就返回空串。 */
@@ -90,9 +105,9 @@ describe("OpenCode agent-node release pairing", () => {
     // 今晚 test735 就是同一个形状：min_uptime 20_000 抄进断言，
     // #1231 改它之后 main 红了近 6 小时。
     //
-    // 真正要守的不变式是**形状**：它必须是一个 preview 版本号，
+    // 真正要守的不变式是**形状**：它必须是精确的正式版或 preview 版本号（绝不能是浮动 @preview），
     // 且与 PAIRED_AGENT_NODE_SPEC 拼出来的一致 —— 两条都不随版本变。
-    expect(PAIRED_AGENT_NODE_VERSION).toMatch(/^\d+\.\d+\.\d+-preview\.\d+$/);
+    expect(PAIRED_AGENT_NODE_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-preview\.\d+)?$/);
     expect(PAIRED_AGENT_NODE_SPEC).toBe(`@sleep2agi/agent-node@${PAIRED_AGENT_NODE_VERSION}`);
     expect(resolution).toEqual({
       spec: PAIRED_AGENT_NODE_SPEC,
@@ -157,7 +172,7 @@ describe("OpenCode agent-node release pairing", () => {
       // "No exact trusted global @sleep2agi/agent-node@<旧> is available"，
       // 看不出「你装的其实更新、该装哪个 CLI」。闸门不变（仍然拒），
       // 但错误文案必须把「装的是更新的」和「该装哪个」说清楚。
-      const newerVersion = bumpPreviewNumber(OPENCODE_AGENT_NODE_VERSION);
+      const newerVersion = bumpReleaseVersion(OPENCODE_AGENT_NODE_VERSION, 1);
       writePackage({ version: newerVersion });
       expect(() => validateAgentNodePackageEntrypoint(
         entrypoint,
@@ -175,7 +190,7 @@ describe("OpenCode agent-node release pairing", () => {
         OPENCODE_AGENT_NODE_VERSION,
       )).toThrow("newer than the pinned");
       // 旧版本**不给**这条提示（那是另一回事：装的是旧的，只该说版本不对）。
-      writePackage({ version: bumpPreviewNumber(OPENCODE_AGENT_NODE_VERSION, -1) });
+      writePackage({ version: bumpReleaseVersion(OPENCODE_AGENT_NODE_VERSION, -1) });
       expect(messageOf(() => validateAgentNodePackageEntrypoint(
         entrypoint,
         OPENCODE_AGENT_NODE_SPEC,
@@ -347,15 +362,45 @@ describe("preview version comparison and the newer-agent-node hint", () => {
     expect(comparePreviewVersions(v("2.5.0-preview.220"), v("2.5.0-preview.221"))).toBe(-1);
   });
 
+  test("parses and compares both stable and preview release versions per SemVer 2.0.0 §11", () => {
+    expect(parseReleaseVersion("2.5.0")).toEqual({ major: 2, minor: 5, patch: 0, preview: null });
+    expect(parseReleaseVersion("2.5.0-preview.247")).toEqual({ major: 2, minor: 5, patch: 0, preview: 247 });
+    expect(parseReleaseVersion("2.5.0-not-the-paired-one")).toBeNull();
+    expect(parseReleaseVersion("2.5.0-preview.247-not-the-paired-one")).toBeNull();
+    expect(parseReleaseVersion("")).toBeNull();
+
+    const r = (s: string) => parseReleaseVersion(s)!;
+    expect(compareReleaseVersions(r("2.5.0"), r("2.5.0-preview.247"))).toBe(1);
+    expect(compareReleaseVersions(r("2.5.0-preview.247"), r("2.5.0"))).toBe(-1);
+    expect(compareReleaseVersions(r("2.5.1"), r("2.5.0"))).toBe(1);
+    expect(compareReleaseVersions(r("2.5.0"), r("2.5.0"))).toBe(0);
+    expect(compareReleaseVersions(r("2.5.0-preview.248"), r("2.5.0-preview.247"))).toBe(1);
+  });
+
   test("hints only when the installed agent-node is newer than the pinned one", () => {
     const pinned = OPENCODE_AGENT_NODE_VERSION;
-    const newer = bumpPreviewNumber(pinned, 1);
-    const older = bumpPreviewNumber(pinned, -1);
+    const newer = bumpReleaseVersion(pinned, 1);
+    const older = bumpReleaseVersion(pinned, -1);
 
     const hint = newerAgentNodeVersionHint(newer, pinned);
     expect(hint).toContain(newer);
     expect(hint).toContain(pinned);
     expect(hint).toContain("newer than the pinned");
+
+    // 正式版 vs 预览版 / 正式版 vs 正式版（SemVer 2.0.0 §11）
+    const stableOverPreview = newerAgentNodeVersionHint("2.5.0", "2.5.0-preview.247");
+    expect(stableOverPreview).toContain("2.5.0");
+    expect(stableOverPreview).toContain("2.5.0-preview.247");
+    expect(stableOverPreview).toContain("newer than the pinned");
+
+    const stableOverStable = newerAgentNodeVersionHint("2.5.1", "2.5.0");
+    expect(stableOverStable).toContain("2.5.1");
+    expect(stableOverStable).toContain("2.5.0");
+    expect(stableOverStable).toContain("newer than the pinned");
+
+    expect(newerAgentNodeVersionHint("2.5.0-preview.247", "2.5.0")).toBeNull();
+    expect(newerAgentNodeVersionHint("2.5.0", "2.5.0")).toBeNull();
+    expect(newerAgentNodeVersionHint("2.5.0-not-the-paired-one", "2.5.0")).toBeNull();
 
     // 同版本、旧版本、格式不认识 —— 一律不给这条提示。
     expect(newerAgentNodeVersionHint(pinned, pinned)).toBeNull();
@@ -366,8 +411,8 @@ describe("preview version comparison and the newer-agent-node hint", () => {
   test("version acceptance stays exact: newer is still refused", () => {
     const pinned = OPENCODE_AGENT_NODE_VERSION;
     expect(agentNodeVersionAccepted(pinned, pinned)).toBe(true);
-    expect(agentNodeVersionAccepted(bumpPreviewNumber(pinned, 1), pinned)).toBe(false);
-    expect(agentNodeVersionAccepted(bumpPreviewNumber(pinned, -1), pinned)).toBe(false);
+    expect(agentNodeVersionAccepted(bumpReleaseVersion(pinned, 1), pinned)).toBe(false);
+    expect(agentNodeVersionAccepted(bumpReleaseVersion(pinned, -1), pinned)).toBe(false);
     expect(agentNodeVersionAccepted(`${pinned}-not-the-paired-one`, pinned)).toBe(false);
     expect(agentNodeVersionAccepted(undefined, pinned)).toBe(false);
     // 不传 expectedVersion 时只看 preview 通道
@@ -378,7 +423,7 @@ describe("preview version comparison and the newer-agent-node hint", () => {
 
   test("rejection message names the installed newer version and stays compatible", () => {
     const pinned = OPENCODE_AGENT_NODE_VERSION;
-    const newer = bumpPreviewNumber(pinned, 1);
+    const newer = bumpReleaseVersion(pinned, 1);
     const message = agentNodeVersionRejectionMessage(newer, pinned);
     expect(message).toContain(`not exact version ${pinned}`);
     expect(message).toContain(newer);
@@ -401,7 +446,7 @@ describe("preview version comparison and the newer-agent-node hint", () => {
     const base = mkdtempSync(join(userRoot, "opencode-agent-node-newer-"));
     try {
       const pinned = OPENCODE_AGENT_NODE_VERSION;
-      const newer = bumpPreviewNumber(pinned, 1);
+      const newer = bumpReleaseVersion(pinned, 1);
       const pkgRoot = join(base, "global", "node_modules", "@sleep2agi", "agent-node");
       const dist = join(pkgRoot, "dist");
       mkdirSync(dist, { recursive: true, mode: 0o755 });
