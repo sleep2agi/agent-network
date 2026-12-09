@@ -14,10 +14,15 @@ pair_versions() {
   const literal = new RegExp(`${name}\\s*=\\s*"([^"]+)"`).exec(source);
   if (!literal) throw new Error(`missing ${name} literal`);
   const current = literal[1];
-  const match = /^(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$/.exec(current);
-  if (!match) throw new Error(`unexpected package version: ${current}`);
+  const preview = /^(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$/.exec(current);
+  const stable = /^(\d+)\.(\d+)\.(\d+)$/.exec(current);
+  if (!preview && !stable) throw new Error(`unexpected package version: ${current}`);
   console.log(current);
-  console.log(`${match[1]}.${match[2]}.${match[3]}-preview.${Number(match[4]) + 1}`);
+  if (preview) {
+    console.log(`${preview[1]}.${preview[2]}.${preview[3]}-preview.${Number(preview[4]) + 1}`);
+  } else {
+    console.log(`${stable[1]}.${stable[2]}.${Number(stable[3]) + 1}`);
+  }
 NODE
 }
 mapfile -t network_versions < <(pair_versions PAIRED_AGENT_NETWORK_VERSION)

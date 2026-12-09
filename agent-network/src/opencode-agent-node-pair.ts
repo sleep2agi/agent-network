@@ -171,6 +171,45 @@ export function comparePreviewVersions(
   return 0;
 }
 
+export type ParsedReleaseVersion = {
+  major: number;
+  minor: number;
+  patch: number;
+  /** `null` 表示正式版（`X.Y.Z`）；非负整数表示 `-preview.N`。 */
+  preview: number | null;
+};
+
+/**
+ * 正式版 / 预览版版本号解析：`X.Y.Z` 或 `X.Y.Z-preview.N`。
+ *
+ * 只认严格格式；别的形态（`-not-the-paired-one`、未知 tag、缺段）一律判为
+ * **不可比**（返回 `null`，调用方绝不因解析失败放行）。
+ */
+export function parseReleaseVersion(value: string): ParsedReleaseVersion | null {
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-preview\.(\d+))?$/.exec(String(value ?? "").trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    preview: m[4] === undefined ? null : Number(m[4]),
+  };
+}
+
+/**
+ * SemVer 2.0.0 §11 比较：先比 major/minor/patch；同 core 时正式版（`preview === null`）
+ * 恒大于预览版（`preview !== null`）；同为预览版按 preview 数值比。
+ */
+export function compareReleaseVersions(a: ParsedReleaseVersion, b: ParsedReleaseVersion): number {
+  if (a.major !== b.major) return a.major > b.major ? 1 : -1;
+  if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1;
+  if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1;
+  if (a.preview === b.preview) return 0;
+  if (a.preview === null) return 1;
+  if (b.preview === null) return -1;
+  return a.preview > b.preview ? 1 : -1;
+}
+
 /**
  * 装了**更新的** agent-node、但 CLI 钉的是旧版本时的提示。
  *
@@ -183,10 +222,10 @@ export function comparePreviewVersions(
  * 这里不改变闸门本身（精确配对仍然是硬要求），只把这句话说清楚。
  */
 export function newerAgentNodeVersionHint(candidate: string, expected: string): string | null {
-  const c = parsePreviewVersion(candidate);
-  const e = parsePreviewVersion(expected);
+  const c = parseReleaseVersion(candidate);
+  const e = parseReleaseVersion(expected);
   if (!c || !e) return null;
-  if (comparePreviewVersions(c, e) <= 0) return null;
+  if (compareReleaseVersions(c, e) <= 0) return null;
   return `installed @sleep2agi/agent-node@${candidate} is newer than the pinned ${expected}; `
     + `this CLI trusts only the exact pinned version — either install @sleep2agi/agent-node@${expected} `
     + `or upgrade agent-network to the release paired with ${candidate}`;
