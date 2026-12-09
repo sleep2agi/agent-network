@@ -13,7 +13,15 @@ import { OPENCODE_V2_BACKEND } from "../opencode-backend";
 import { openSharedV2CommhubMcp } from "./shared-v2-mcp";
 import { OpenCodeProviderError } from "../opencode-provider-error";
 import { applyVariantConfig } from "./variant-config-apply";
-import { OpenCodeCopresenceTimeoutError, openVettedOpenCodeCopresence, reserveLoopbackPort, type OpenCodeCopresenceSession } from "./runtime";
+import {
+  OpenCodeCopresenceTimeoutError,
+  openVettedOpenCodeCopresence,
+  removeOwnOpenCodeCommhubInstructions,
+  renderOpenCodeCommhubInstructions,
+  reserveLoopbackPort,
+  writeOpenCodeCommhubInstructions,
+  type OpenCodeCopresenceSession,
+} from "./runtime";
 import {
   openCodeV2Outcome,
   openCodeV2ReplyText,
@@ -120,7 +128,7 @@ describe("CommHub MCP wiring (V2 native mcp.servers shape)", () => {
     const root = mkdtempSync(join(tmpdir(), "anet-v2-upload-"));
     try {
       const env: NodeJS.ProcessEnv = { PWD: root, XDG_DATA_HOME: root, OPENCODE_CONFIG_CONTENT: "{}" };
-      wireOpenCodeV2CommhubMcp(env, {
+      const handle = wireOpenCodeV2CommhubMcp(env, {
         url: "http://127.0.0.1:9/mcp", token: "ntok_x", alias: "a",
         upload: { command: "/usr/bin/node", args: ["/app/upload-file-mcp-stdio.js"], hubUrl: "https://hub.example/",
           alias: "a", nodeDir: "/n", nodeId: "nid", projectDir: "/p" },
@@ -138,6 +146,15 @@ describe("CommHub MCP wiring (V2 native mcp.servers shape)", () => {
         },
       });
       expect(JSON.stringify(config)).not.toContain("ntok_x");
+      const instructions = readFileSync(handle.path, "utf8");
+      expect(instructions.split("\n", 1)[0]).toBe("You are Agent Network node a.");
+      expect(instructions).toBe(renderOpenCodeCommhubInstructions("a", { hasUpload: true }));
+      expect(instructions).toContain("commhub_upload");
+      expect(instructions).toContain("upload_file");
+      expect(instructions).toContain("[file.pptx](url)");
+      expect(instructions).toContain("HTTP upload endpoint");
+      expect(removeOwnOpenCodeCommhubInstructions(handle)).toBe(true);
+      expect(existsSync(handle.path)).toBe(false);
       expect(() => wireOpenCodeV2CommhubMcp({ PWD: root, XDG_DATA_HOME: root }, {
         url: "http://127.0.0.1:9/mcp", token: "t", upload: { command: "x", hubUrl: "https://u:p@hub/" },
       })).toThrow(/credential-free/);
@@ -146,13 +163,40 @@ describe("CommHub MCP wiring (V2 native mcp.servers shape)", () => {
     }
   });
 
-  test("no upload option: only the remote commhub server (unchanged)", () => {
+  test("no upload option: only the remote commhub server and ANET-COMMHUB.md omits upload_file guidance (unchanged)", () => {
     const root = mkdtempSync(join(tmpdir(), "anet-v2-noupload-"));
     try {
       const env: NodeJS.ProcessEnv = { PWD: root, XDG_DATA_HOME: root };
-      wireOpenCodeV2CommhubMcp(env, { url: "http://127.0.0.1:9/mcp", token: "t" });
+      const handle = wireOpenCodeV2CommhubMcp(env, { url: "http://127.0.0.1:9/mcp", token: "t", alias: "a" });
       expect(Object.keys(JSON.parse(env.OPENCODE_CONFIG_CONTENT!).mcp.servers)).toEqual(["commhub"]);
+      const instructions = readFileSync(handle.path, "utf8");
+      expect(instructions.split("\n", 1)[0]).toBe("You are Agent Network node a.");
+      expect(instructions).toBe(renderOpenCodeCommhubInstructions("a"));
+      expect(instructions).not.toContain("commhub_upload");
+      expect(instructions).not.toContain("upload_file");
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("shared V2 instructions omit commhub_upload / upload_file guidance (unchanged)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "anet-v2-shared-noupload-"));
+    const cwd = join(root, "project");
+    const workDir = join(root, "node-private");
+    mkdirSync(cwd);
+    mkdirSync(workDir, { mode: 0o700 });
+    const instructionPath = join(cwd, "ANET-COMMHUB.md");
+    const handle = writeOpenCodeCommhubInstructions(instructionPath, "shared-a");
+    const proxy = await openSharedV2CommhubMcp(cwd, workDir, "http://127.0.0.1:9999/mcp", "test-node-token", handle.path);
+    try {
+      const instructions = readFileSync(handle.path, "utf8");
+      expect(instructions.split("\n", 1)[0]).toBe("You are Agent Network node shared-a.");
+      expect(instructions).toBe(renderOpenCodeCommhubInstructions("shared-a"));
+      expect(instructions).not.toContain("commhub_upload");
+      expect(instructions).not.toContain("upload_file");
+    } finally {
+      await proxy.close();
+      removeOwnOpenCodeCommhubInstructions(handle);
       rmSync(root, { recursive: true, force: true });
     }
   });

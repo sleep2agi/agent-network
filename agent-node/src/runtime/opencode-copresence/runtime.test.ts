@@ -310,8 +310,11 @@ describe("OpenCode native serve+attach copresence", () => {
       expect(permission["commhub_*"]).toBe("allow");
       expect(env[OPENCODE_COMMHUB_TOKEN_ENV]).toBe("ntok_test_secret");
       expect(env.OPENCODE_CONFIG_CONTENT).not.toContain("ntok_test_secret");
-      expect(readFileSync(config.instructions[0], "utf8")).toContain("opencode-test");
-      expect(readFileSync(config.instructions[0], "utf8")).toContain("commhub_send_task");
+      const instructionsText = readFileSync(config.instructions[0], "utf8");
+      expect(instructionsText).toContain("opencode-test");
+      expect(instructionsText).toContain("commhub_send_task");
+      expect(instructionsText).not.toContain("commhub_upload");
+      expect(instructionsText).not.toContain("upload_file");
       const rendered = JSON.parse(readFileSync(renderedConfigPath, "utf8"));
       expect(rendered.permission["*"]).toBeUndefined();
       expect(rendered.permission.bash).toBe("deny");
@@ -363,6 +366,32 @@ describe("OpenCode native serve+attach copresence", () => {
       }
       expect(code).toBe("EEXIST");
       expect(readFileSync(path, "utf8")).toBe(human);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("renders upload_file guidance only when hasUpload is true while preserving #1946 first-line ownership", () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-commhub-upload-instructions-"));
+    try {
+      const withoutUpload = renderOpenCodeCommhubInstructions("opencode-test");
+      expect(renderOpenCodeCommhubInstructions("opencode-test", { hasUpload: false })).toBe(withoutUpload);
+      expect(withoutUpload).not.toContain("commhub_upload");
+      expect(withoutUpload).not.toContain("upload_file");
+
+      const withUpload = renderOpenCodeCommhubInstructions("opencode-test", { hasUpload: true });
+      expect(withUpload.split("\n", 1)[0]).toBe("You are Agent Network node opencode-test.");
+      expect(withUpload.startsWith(withoutUpload)).toBe(true);
+      expect(withUpload).toContain("commhub_upload");
+      expect(withUpload).toContain("upload_file");
+
+      // Upgrading an existing generation's ANET-COMMHUB.md (without upload) to hasUpload=true overwrites cleanly (#1946).
+      const path = join(root, "ANET-COMMHUB.md");
+      writeOpenCodeCommhubInstructions(path, "opencode-test");
+      const handle = writeOpenCodeCommhubInstructions(path, "opencode-test", { hasUpload: true });
+      expect(readFileSync(path, "utf8")).toBe(withUpload);
+      expect(removeOwnOpenCodeCommhubInstructions(handle)).toBe(true);
+      expect(existsSync(path)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
