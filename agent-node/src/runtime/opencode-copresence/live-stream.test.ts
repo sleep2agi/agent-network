@@ -33,6 +33,7 @@ describe("OpenCode copresence live stream (#6004)", () => {
     const tracker = createOpenCodeLiveStreamTracker({
       sessionId: "ses_div",
       onEvent: (ev) => events.push(ev),
+      now: () => 1_000,
     });
     tracker.beginTurn("msg_u_div", { activeImmediately: true });
     tracker.ingestSseEvent({
@@ -79,6 +80,7 @@ describe("OpenCode copresence live stream (#6004)", () => {
     const tracker = createOpenCodeLiveStreamTracker({
       sessionId: "ses_queue",
       onEvent: (ev) => events.push(ev),
+      now: () => 1_000,
     });
     tracker.beginTurn("msg_our_u1");
     expect(tracker.isTurnActive()).toBe(false);
@@ -293,6 +295,7 @@ describe("OpenCode copresence live stream (#6004)", () => {
     const tracker = createOpenCodeLiveStreamTracker({
       sessionId: "ses_ours",
       onEvent: (ev) => events.push(ev),
+      now: () => 1_000,
     });
 
     // Queued turn (not yet active): preceding human turn events must NOT leak
@@ -392,6 +395,7 @@ describe("OpenCode copresence live stream (#6004)", () => {
     const tracker = createOpenCodeLiveStreamTracker({
       sessionId: "ses_sse",
       onEvent: (ev) => emitLiveStreamEventToBus(bus, ev, "task-oc-1"),
+      now: () => 1_000,
     });
     tracker.beginTurn("msg_u1");
 
