@@ -126,7 +126,7 @@ import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js"
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
-import { evictTaskStageMemory, reportTaskStageMemory } from "./task-stage-memory.js";
+import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { assertScheduledTaskBackendSupported, handleScheduledTaskRequest, startScheduledTaskScheduler } from "./scheduled-tasks.js";
 import { startDueReminderTimer } from "./requirement-due-reminders.js";
 import { clearNodeFromRequirements, conditionalJson, handleRequirementsRequest } from "./requirements.js";
@@ -9637,7 +9637,11 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "task_not_found", task_id: taskId }, { status: 404 }));
       }
       // #2884 —— 共享会话忙：读取时补上「排队 / 会话等待」拆解（幂等，不改写入）。
-      const task = withBusyElapsed(rawTask as any);
+      // #6059 —— 在途任务纯内存步骤历史回放：仅非终态且存在未过期内存 entry 时叠加，零 DB 写、无 entry 时零额外键。
+      const task = overlayTaskStageFromMemory(
+        typeof (rawTask as any).network_id === "string" ? (rawTask as any).network_id : null,
+        withBusyElapsed(rawTask as any),
+      );
       const taskNetworkId = typeof task.network_id === "string" ? task.network_id : null;
       const canonicalTarget = task.to_node_id
         ? null
@@ -9924,7 +9928,12 @@ return Bun.serve({
       sql += ` ORDER BY created_at DESC, task_id DESC LIMIT ?${params.length + 1}`;
       params.push(limit);
 
-      const rows = db.all<any>(sql, ...params).map((row: any) => withBusyElapsed(row));
+      const rows = db.all<any>(sql, ...params).map((row: any) =>
+        overlayTaskStageFromMemory(
+          typeof row.network_id === "string" ? row.network_id : null,
+          withBusyElapsed(row),
+        ),
+      );
       // Existing desktop clients implement their one-task detail read as
       // `/api/tasks?task_id=…&limit=1`. Keep broad list responses lean, but
       // enrich that exact-detail shape as well as `/api/tasks/:id`.

@@ -26,8 +26,25 @@ import {
 const ACTIVE_TASK_STATUSES = new Set(["created", "delivered", "acked", "running"]);
 const MAX_TRACKED_TASKS = 2_000;
 const ENTRY_TTL_MS = 30 * 60_000;
+export const MAX_STAGE_STEPS_PER_TASK = 24;
 export const TASK_STAGE_RATE_BURST = 6;
 export const TASK_STAGE_RATE_REFILL_MS = 500;
+
+/** #6059 — Single in-memory step summary aligned with App `HubTaskStageStepSummary`. */
+export interface TaskStageMemoryStep {
+  stage: TaskStagePhase;
+  detail?: string;
+  started_at: string;
+  duration_ms?: number;
+}
+
+export interface TaskStageOverlay {
+  stage: TaskStagePhase;
+  detail?: string;
+  step_count: number;
+  stage_updated_at: string;
+  stage_steps: TaskStageMemoryStep[];
+}
 
 export interface TaskStageMemoryEntry {
   taskId: string;
@@ -42,6 +59,7 @@ export interface TaskStageMemoryEntry {
   detail?: string;
   stepCount: number;
   stageUpdatedAt?: string;
+  stageSteps: TaskStageMemoryStep[];
   rateTokens: number;
   lastRateRefillAt: number;
   cachedAt: number;
@@ -110,8 +128,65 @@ export function evictTaskStageMemory(networkId: string | null | undefined, taskI
 }
 
 /** Read-only test/diagnostic snapshot of an in-memory task stage entry. */
-export function getTaskStageMemoryEntry(networkId: string, taskId: string): TaskStageMemoryEntry | null {
-  return getFreshEntry(networkId, taskId, Date.now());
+export function getTaskStageMemoryEntry(
+  networkId: string,
+  taskId: string,
+  nowMs = Date.now(),
+): TaskStageMemoryEntry | null {
+  return getFreshEntry(networkId, taskId, nowMs);
+}
+
+/**
+ * #6059 — Pure in-memory read-only overlay for in-flight tasks on `GET /api/tasks`
+ * and `GET /api/tasks/:id`.
+ *
+ * Strictly attaches `stage`, `detail` (when present), `step_count`, `stage_updated_at`,
+ * and `stage_steps` ONLY when the task status is active (`created`/`delivered`/`acked`/`running`)
+ * AND a fresh in-memory entry with at least one recorded step exists.
+ * Returns `row` untouched (ZERO extra keys) when terminal or absent, preserving exact
+ * response-shape contracts (`GOLDEN_RESPONSE_KEYS.task`) and legacy clients.
+ */
+export function overlayTaskStageFromMemory<
+  T extends { task_id?: unknown; network_id?: unknown; status?: unknown },
+>(
+  networkId: string | null | undefined,
+  row: T,
+  deps: { now?: () => number } = {},
+): T & Partial<TaskStageOverlay> {
+  if (!row || typeof row !== "object") return row;
+  const taskId = typeof row.task_id === "string" ? row.task_id.trim() : "";
+  const netId = typeof networkId === "string" && networkId.trim()
+    ? networkId.trim()
+    : (typeof row.network_id === "string" && row.network_id.trim() ? row.network_id.trim() : "");
+  if (!taskId || !netId) return row;
+
+  const status = typeof row.status === "string" ? row.status : "";
+  if (!ACTIVE_TASK_STATUSES.has(status)) {
+    evictTaskStageMemory(netId, taskId);
+    return row;
+  }
+
+  const nowMs = (deps.now ?? Date.now)();
+  const entry = getFreshEntry(netId, taskId, nowMs);
+  if (!entry || !entry.stage || !entry.stageUpdatedAt || entry.stageSteps.length === 0) {
+    return row;
+  }
+
+  const stageSteps: TaskStageMemoryStep[] = entry.stageSteps.map((step) => ({
+    stage: step.stage,
+    ...(step.detail ? { detail: step.detail } : {}),
+    started_at: step.started_at,
+    ...(typeof step.duration_ms === "number" ? { duration_ms: step.duration_ms } : {}),
+  }));
+
+  return {
+    ...row,
+    stage: entry.stage,
+    ...(entry.detail ? { detail: entry.detail } : {}),
+    step_count: entry.stepCount,
+    stage_updated_at: entry.stageUpdatedAt,
+    stage_steps: stageSteps,
+  };
 }
 
 /** Test-only helper to reset in-memory stage cache between suites. */
@@ -215,6 +290,7 @@ export function reportTaskStageMemory(
       runtimeSubmittedAt: row.runtime_submitted_at ?? null,
       consumedAt: row.consumed_at ?? null,
       stepCount: 0,
+      stageSteps: [],
       rateTokens: rateBurst,
       lastRateRefillAt: nowMs,
       cachedAt: nowMs,
@@ -270,12 +346,37 @@ export function reportTaskStageMemory(
     };
   }
 
-  const nextStep = incomingStep !== null
-    ? incomingStep
-    : entry.stepCount + 1;
-
   const detail = sanitizeTaskStageDetail(input.detail);
   const stageUpdatedAt = new Date(nowMs).toISOString();
+
+  const prevStep = entry.stageSteps.length > 0
+    ? entry.stageSteps[entry.stageSteps.length - 1]
+    : undefined;
+  const isConsecutiveDuplicate = Boolean(
+    prevStep &&
+    prevStep.stage === input.stage &&
+    (prevStep.detail ?? undefined) === detail,
+  );
+  const nextStep = incomingStep !== null
+    ? incomingStep
+    : (isConsecutiveDuplicate ? Math.max(1, entry.stepCount) : entry.stepCount + 1);
+
+  if (!isConsecutiveDuplicate) {
+    if (prevStep) {
+      const prevStartedMs = Date.parse(prevStep.started_at);
+      if (Number.isFinite(prevStartedMs)) {
+        prevStep.duration_ms = Math.max(0, Math.round(nowMs - prevStartedMs));
+      }
+    }
+    entry.stageSteps.push({
+      stage: input.stage,
+      ...(detail ? { detail } : {}),
+      started_at: stageUpdatedAt,
+    });
+    while (entry.stageSteps.length > MAX_STAGE_STEPS_PER_TASK) {
+      entry.stageSteps.shift();
+    }
+  }
 
   entry.stage = input.stage;
   entry.detail = detail;
