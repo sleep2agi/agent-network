@@ -6,6 +6,7 @@ import { hostSupervisorIdentityRows } from "./host-supervisor-identity.js";
 import { buildServeErrorResponse } from "./serve-error.js";
 import { sanitizeRuntimeReadiness } from "./runtime-readiness.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
+import { sanitizeOpencodeUsage, type OpencodeUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
 import { ifNoneMatchHits, memoStatusBody } from "./status-read-cache";
 import { dispatchQueueInfo, queueDepthByNode, queueDepthKey } from "./task-queue-ahead.js";
@@ -164,7 +165,7 @@ import { SOURCE_DIRECTORY_CAPABILITY } from "./contracts/session-source-director
 import { SOURCE_FORK_CAPABILITY } from "./contracts/session-source-transport.js";
 import { SOURCE_DELIVERY_CAPABILITY } from "./contracts/session-source-delivery.js";
 import { PROJECT_CREATE_CAPABILITY, SESSION_ATTACH_CAPABILITY } from "./contracts/session-project-create.js";
-import { readTokenUsage, tokenUsageCoverage } from "./node-token-usage.js";
+import { readTokenUsage, sumTokenUsage, tokenUsageCoverage } from "./node-token-usage.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
 import { requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
@@ -6359,12 +6360,13 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyQuotaByNode } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyQuotaByNode, opencodeUsageByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
         const grantsCap = new Set<string>();
         const quotas = new Map<string, AgyQuotaSnapshot>();
+        const opencodeUsages = new Map<string, OpencodeUsageSnapshot>();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
           try {
@@ -6378,11 +6380,13 @@ return Bun.serve({
                 if (vaultGrantUnsupportedReason(snap) === null) grantsCap.add(r.node_id);
                 const quota = sanitizeAgyQuota(snap?.agy_quota);
                 if (quota) quotas.set(r.node_id, quota);
+                const ocUsage = sanitizeOpencodeUsage(snap?.opencode_usage);
+                if (ocUsage) opencodeUsages.set(r.node_id, ocUsage);
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyQuotaByNode: quotas };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyQuotaByNode: quotas, opencodeUsageByNode: opencodeUsages };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -6475,6 +6479,8 @@ return Bun.serve({
           ...degradedField(s.network_id, s.alias),
           // #6022 — Antigravity weekly & 5h quota snapshot (sanitized; omitted when absent so non-agy / legacy rows stay byte-stable).
           ...(s.node_id && agyQuotaByNode.has(s.node_id) ? { agy_quota: agyQuotaByNode.get(s.node_id)! } : {}),
+          // #6046 — OpenCode V2 session usage & context snapshot (sanitized; omitted when absent so legacy rows keep GOLDEN_RESPONSE_KEYS.statusSession).
+          ...(s.node_id && opencodeUsageByNode.has(s.node_id) ? { opencode_usage: opencodeUsageByNode.get(s.node_id)! } : {}),
           queue_depth: depth?.get(queueDepthKey(s.network_id, s.alias)) ?? 0,
         };
       });
@@ -8497,20 +8503,41 @@ return Bun.serve({
       if (!netId) return withCors(req, Response.json({ ok: false, error: "network_required" }, { status: 400 }));
       const raw = Number(url.searchParams.get("since_hours") ?? 24);
       const sinceHours = Number.isFinite(raw) ? Math.max(1, Math.min(24 * 90, Math.floor(raw))) : 24;
-      const nodes = readTokenUsage(netId, sinceHours);
-      const totals = nodes.reduce((acc, r) => ({
-        input_tokens: acc.input_tokens + r.input_tokens,
-        output_tokens: acc.output_tokens + r.output_tokens,
-        // cache 单列：它可能是 total 的几百倍，绝不能加进 total
-        cache_read_tokens: acc.cache_read_tokens + r.cache_read_tokens,
-        total_tokens: acc.total_tokens + r.total_tokens,
-        cost_usd: Number((acc.cost_usd + r.cost_usd).toFixed(6)),
-      }), { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, total_tokens: 0, cost_usd: 0 });
+      const nodeIdRaw = (url.searchParams.get("node_id") ?? "").trim();
+      const filterNodeId = nodeIdRaw.length > 0 && nodeIdRaw.length <= 200 ? nodeIdRaw : null;
+      const readOpts = filterNodeId ? { nodeId: filterNodeId } : undefined;
+      const nodes = readTokenUsage(netId, sinceHours, readOpts);
+      const totals = sumTokenUsage(nodes);
+      const includeWindowsParam = (url.searchParams.get("include_windows") ?? "").trim().toLowerCase();
+      const windowsParam = (url.searchParams.get("windows") ?? "").trim().toLowerCase();
+      const wantWindows = includeWindowsParam === "1" || includeWindowsParam === "true" || windowsParam.length > 0;
+      const windows = wantWindows ? (() => {
+        const tokens = windowsParam ? windowsParam.split(",").map((t) => t.trim()).filter(Boolean) : [];
+        let wantH24 = includeWindowsParam === "1" || includeWindowsParam === "true";
+        let wantD7 = wantH24;
+        for (const t of tokens) {
+          if (t === "24h" || t === "h24" || t === "24") wantH24 = true;
+          else if (t === "7d" || t === "d7" || t === "168h" || t === "168") wantD7 = true;
+        }
+        if (!wantH24 && !wantD7) { wantH24 = true; wantD7 = true; }
+        const out: Record<string, { since_hours: number; nodes: ReturnType<typeof readTokenUsage>; totals: ReturnType<typeof sumTokenUsage> }> = {};
+        if (wantH24) {
+          const n24 = sinceHours === 24 ? nodes : readTokenUsage(netId, 24, readOpts);
+          out.h24 = { since_hours: 24, nodes: n24, totals: sinceHours === 24 ? totals : sumTokenUsage(n24) };
+        }
+        if (wantD7) {
+          const n7d = sinceHours === 168 ? nodes : readTokenUsage(netId, 168, readOpts);
+          out.d7 = { since_hours: 168, nodes: n7d, totals: sinceHours === 168 ? totals : sumTokenUsage(n7d) };
+        }
+        return out;
+      })() : undefined;
       return withCors(req, Response.json({
         ok: true, network_id: netId, since_hours: sinceHours,
+        ...(filterNodeId ? { node_id: filterNodeId } : {}),
         // 空表也要说清口径：0 行可能因为「没人上报」，也可能因为「窗口里没用量」。
         note: nodes.length ? undefined : "这个窗口里没有任何节点上报过 token 用量（不是「用量为 0」）",
         nodes, totals,
+        ...(windows ? { windows } : {}),
         // #3950 —— 分母。只有 1 行时，读表的人必须能分清「只有 1 台在干活」还是「只有 1 台有这能力」。
         coverage: tokenUsageCoverage(netId, nodes.length, (sql: string, ...params: any[]) => db.all(sql, ...params)),
       }));
@@ -9372,6 +9399,8 @@ return Bun.serve({
           agy_hot_model_capable: parsedSnapshot?.agy_hot_model_capable === true ? true : null,
           // #6022 —— agy 周额度与 5 小时剩余额度（严格白名单净化；非 agy 或老节点为 null）
           agy_quota: sanitizeAgyQuota(parsedSnapshot?.agy_quota),
+          // #6046 —— OpenCode V2 会话上下文与用量快照（严格白名单净化；纯计数无正文/凭据，老节点为 null）
+          opencode_usage: sanitizeOpencodeUsage(parsedSnapshot?.opencode_usage),
           // 「CLI 在等一个选项」：与 workdir **同一套权限**。
           // 2026-11-22 review：codex_trust / claude_trust 的真实文本常带目录路径
           //（"Do you trust the files in this folder? <path>"），而 excerpt 只做 token 脱敏、

@@ -1,5 +1,6 @@
 import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterChanged } from "./all-status-cache.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
+import { sanitizeOpencodeUsage, type OpencodeUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { memoRequest, requestClientIP } from "./request-memo.js";
 import { descriptionSummary } from "./node-attrs-validate.js";
 import { parseScheduledWorkOutcome, qualifyScheduledWorkOutcome, saveScheduledWorkOutcome } from "./scheduled-work-outcome.js";
@@ -1079,6 +1080,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
         // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）
         agy_quota: z.unknown().optional(),
+        // #6046 —— OpenCode V2 会话上下文与用量快照（纯计数；白名单净化在 trustedConfigSnapshotForNode 中执行）
+        opencode_usage: z.unknown().optional(),
         // #5332 —— 回合控制能力位（客户端据此显不显示「停止 / 打断并发送 / 插话」）
         turn_interrupt_capable: z.boolean().optional().catch(undefined),
         turn_steer_capable: z.boolean().optional().catch(undefined),
@@ -2197,10 +2200,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   //  Hub Tools (5)
   // ═══════════════════════════════════════════
 
-  /** node_id → 职责介绍 + 净化后的 agy_quota（一条 IN 查询，不按行回查）。 */
-  const nodeStatusExtras = (ids: string[]): { descriptions: Map<string, string>; agyQuotas: Map<string, AgyQuotaSnapshot> } => {
+  /** node_id → 职责介绍 + 净化后的 agy_quota / opencode_usage（一条 IN 查询，不按行回查）。 */
+  const nodeStatusExtras = (ids: string[]): {
+    descriptions: Map<string, string>;
+    agyQuotas: Map<string, AgyQuotaSnapshot>;
+    opencodeUsages: Map<string, OpencodeUsageSnapshot>;
+  } => {
     const descriptions = new Map<string, string>();
     const agyQuotas = new Map<string, AgyQuotaSnapshot>();
+    const opencodeUsages = new Map<string, OpencodeUsageSnapshot>();
     const uniq = [...new Set(ids)];
     for (let i = 0; i < uniq.length; i += 500) {
       const chunk = uniq.slice(i, i + 500);
@@ -2212,11 +2220,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             const snap = JSON.parse(r.config_snapshot);
             const quota = sanitizeAgyQuota(snap?.agy_quota);
             if (quota) agyQuotas.set(r.node_id, quota);
+            const ocUsage = sanitizeOpencodeUsage(snap?.opencode_usage);
+            if (ocUsage) opencodeUsages.set(r.node_id, ocUsage);
           } catch { /* ignore malformed snapshot */ }
         }
       }
     }
-    return { descriptions, agyQuotas };
+    return { descriptions, agyQuotas, opencodeUsages };
   };
 
   server.tool(
@@ -2266,7 +2276,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const sessions = rows.map((s: any) => {
         const summary = descriptionSummary(s.node_id ? nodeExtras.descriptions.get(s.node_id) : null);
         const agy_quota = (s.node_id ? nodeExtras.agyQuotas.get(s.node_id) : null) ?? null;
-        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, ...(summary ? { description: summary } : {}) };
+        const opencode_usage = (s.node_id ? nodeExtras.opencodeUsages.get(s.node_id) : null) ?? null;
+        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, opencode_usage, ...(summary ? { description: summary } : {}) };
       });
 
       // `summary` has always counted every session in the read scope, ignoring
@@ -2327,11 +2338,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const node = typeof sid === "string" && sid
         ? db.get<any>("SELECT display_name, team, tags, description, config_snapshot FROM nodes WHERE node_id = ?1", sid)
         : null;
-      const agyQuota = (() => {
+      const parsedSnap = (() => {
         if (typeof node?.config_snapshot !== "string" || !node.config_snapshot) return null;
-        try { return sanitizeAgyQuota(JSON.parse(node.config_snapshot)?.agy_quota); } catch { return null; }
+        try { return JSON.parse(node.config_snapshot); } catch { return null; }
       })();
-      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota } : session;
+      const agyQuota = sanitizeAgyQuota(parsedSnap?.agy_quota);
+      const opencodeUsage = sanitizeOpencodeUsage(parsedSnap?.opencode_usage);
+      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota, opencode_usage: opencodeUsage } : session;
       const profile = node ? {
         description: node.description ?? null,
         display_name: node.display_name ?? null,
@@ -8854,6 +8867,11 @@ export function trustedConfigSnapshotForNode(
     const cleanQuota = sanitizeAgyQuota(copy.agy_quota);
     if (cleanQuota) copy.agy_quota = cleanQuota;
     else delete copy.agy_quota;
+  }
+  if ("opencode_usage" in copy) {
+    const cleanOpencodeUsage = sanitizeOpencodeUsage(copy.opencode_usage);
+    if (cleanOpencodeUsage) copy.opencode_usage = cleanOpencodeUsage;
+    else delete copy.opencode_usage;
   }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(

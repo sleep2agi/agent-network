@@ -57,17 +57,23 @@ beforeAll(async () => {
   expect(nodeTok.ok).toBe(true);
   nodeToken = nodeTok.token!;
 
-  // 两行用量：一行大（cache 远大于 body），一行小。
+  // 两行当前小时用量：一行大（cache 远大于 body），一行小；再加一条 48h 前记录用于验证 24h vs 7d 双窗口。
   const now = new Date();
   const hour = `${now.toISOString().slice(0, 13)}`;
+  const hour48Ago = `${new Date(now.getTime() - 48 * 3600_000).toISOString().slice(0, 13)}`;
   db.run(
-    `INSERT INTO node_token_usage (network_id, node_id, hour, model, input_tokens, output_tokens, cache_read_tokens)
-     VALUES (?1, 'n_tu_a', ?2, 'm1', 1000, 500, 900000)`,
+    `INSERT INTO node_token_usage (network_id, node_id, hour, model, input_tokens, output_tokens, cache_read_tokens, cost_usd)
+     VALUES (?1, 'n_tu_a', ?2, 'm1', 1000, 500, 900000, 0.25)`,
     [ownerNet, hour],
   );
   db.run(
-    `INSERT INTO node_token_usage (network_id, node_id, hour, model, input_tokens, output_tokens, cache_read_tokens)
-     VALUES (?1, 'n_tu_b', ?2, 'm2', 10, 5, 100)`,
+    `INSERT INTO node_token_usage (network_id, node_id, hour, model, input_tokens, output_tokens, cache_read_tokens, cost_usd)
+     VALUES (?1, 'n_tu_a', ?2, 'm1', 4000, 1000, 50000, 0.75)`,
+    [ownerNet, hour48Ago],
+  );
+  db.run(
+    `INSERT INTO node_token_usage (network_id, node_id, hour, model, input_tokens, output_tokens, cache_read_tokens, cost_usd)
+     VALUES (?1, 'n_tu_b', ?2, 'm2', 10, 5, 100, 0.01)`,
     [ownerNet, hour],
   );
   // 另一个网络的行：绝不能出现在 owner 的读数里。
@@ -77,15 +83,20 @@ beforeAll(async () => {
     [strangerNet, hour],
   );
 
-  // 覆盖率分母靠 sessions.version 判定：一台 >= .180（会报），一台旧版（不会报）。
+  // 覆盖率分母靠 sessions.version 判定：一台正式版 2.5.0（会报），一台旧版 preview.179（不会报），一台 2.5.1 正式版（会报）。
   db.run(
     `INSERT INTO sessions (resume_id, alias, node_id, network_id, status, version)
-     VALUES ('tu-s1', 'tu-capable', 'n_tu_a', ?1, 'idle', '2.5.0-preview.181')`,
+     VALUES ('tu-s1', 'tu-capable', 'n_tu_a', ?1, 'idle', '2.5.0')`,
     [ownerNet],
   );
   db.run(
     `INSERT INTO sessions (resume_id, alias, node_id, network_id, status, version)
-     VALUES ('tu-s2', 'tu-old', 'n_tu_b', ?1, 'idle', '2.5.0-preview.164')`,
+     VALUES ('tu-s2', 'tu-old', 'n_tu_b', ?1, 'idle', '2.5.0-preview.179')`,
+    [ownerNet],
+  );
+  db.run(
+    `INSERT INTO sessions (resume_id, alias, node_id, network_id, status, version)
+     VALUES ('tu-s3', 'tu-release-251', 'n_tu_c', ?1, 'idle', '2.5.1')`,
     [ownerNet],
   );
 
@@ -143,14 +154,59 @@ describe("#3952 /api/token-usage", () => {
     expect(r.status).toBe(401);
   });
 
-  test("覆盖率分母：capable 只数 >= .180，不等于会话总数", async () => {
+  test("覆盖率分母：capable 识别正式版 2.5.0/2.5.1 与 preview.180+，排除 preview.179，且默认响应不含 windows/node_id", async () => {
     const r = await get(`${TOKEN_USAGE}?network_id=${ownerNet}&since_hours=24`, ownerToken);
     expect(r.status).toBe(200);
+    expect("windows" in r.body).toBe(false);
+    expect("node_id" in r.body).toBe(false);
     const cov = r.body.coverage;
     expect(cov.reporting_nodes).toBe(2);
-    expect(cov.capable_nodes).toBe(1);
-    expect(cov.sessions_with_version).toBe(2);
+    expect(cov.capable_nodes).toBe(2);
+    expect(cov.sessions_with_version).toBe(3);
+    expect(cov.sessions_without_known_version).toBe(0);
     // 镜像：分母比分子大 ⇒ 这个字段不是把 reporting_nodes 复制了一遍
     expect(cov.sessions_with_version).toBeGreaterThan(cov.capable_nodes);
+  });
+
+  test("#6046 include_windows=1 与 windows=24h,7d 一次返回 h24 + d7 双窗口聚合且向后兼容", async () => {
+    for (const qs of [`include_windows=1`, `windows=24h,7d`]) {
+      const r = await get(`${TOKEN_USAGE}?network_id=${ownerNet}&since_hours=24&${qs}`, ownerToken);
+      expect(r.status).toBe(200);
+      // 顶层 since_hours 响应 100% 向后兼容
+      expect(r.body.totals.total_tokens).toBe(1515);
+      expect(r.body.nodes.length).toBe(2);
+      // 双窗口：h24 仅含 24h 内（1515），d7 含 48h 前记录（1515 + 5000 = 6515）
+      expect(r.body.windows.h24.since_hours).toBe(24);
+      expect(r.body.windows.h24.totals.total_tokens).toBe(1515);
+      expect(r.body.windows.h24.totals.cache_read_tokens).toBe(900100);
+      expect(r.body.windows.h24.totals.cost_usd).toBe(0.26);
+      expect(r.body.windows.d7.since_hours).toBe(168);
+      expect(r.body.windows.d7.totals.input_tokens).toBe(5010);
+      expect(r.body.windows.d7.totals.output_tokens).toBe(1505);
+      expect(r.body.windows.d7.totals.total_tokens).toBe(6515);
+      expect(r.body.windows.d7.totals.cache_read_tokens).toBe(950100);
+      expect(r.body.windows.d7.totals.cost_usd).toBe(1.01);
+      expect(r.body.windows.d7.nodes.every((n: any) => n.node_id !== "n_tu_x")).toBe(true);
+    }
+  });
+
+  test("#6046 node_id 过滤单节点明细（同步作用于双窗口，且严守网络隔离）", async () => {
+    const r = await get(`${TOKEN_USAGE}?network_id=${ownerNet}&node_id=n_tu_a&include_windows=1`, ownerToken);
+    expect(r.status).toBe(200);
+    expect(r.body.node_id).toBe("n_tu_a");
+    expect(r.body.nodes.map((n: any) => n.node_id)).toEqual(["n_tu_a"]);
+    expect(r.body.totals.total_tokens).toBe(1500);
+    expect(r.body.windows.h24.nodes.map((n: any) => n.node_id)).toEqual(["n_tu_a"]);
+    expect(r.body.windows.h24.totals.total_tokens).toBe(1500);
+    expect(r.body.windows.d7.nodes.map((n: any) => n.node_id)).toEqual(["n_tu_a"]);
+    expect(r.body.windows.d7.totals.total_tokens).toBe(6500);
+    expect(r.body.windows.d7.totals.cost_usd).toBe(1);
+
+    // 跨网络 node_id 不得泄露
+    const cross = await get(`${TOKEN_USAGE}?network_id=${ownerNet}&node_id=n_tu_x&include_windows=1`, ownerToken);
+    expect(cross.status).toBe(200);
+    expect(cross.body.nodes).toEqual([]);
+    expect(cross.body.windows.h24.nodes).toEqual([]);
+    expect(cross.body.windows.d7.nodes).toEqual([]);
   });
 });

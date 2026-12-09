@@ -132,14 +132,41 @@ export interface NodeTokenUsageRow {
   last_hour: string | null;
 }
 
+export interface TokenUsageTotals {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+export function sumTokenUsage(nodes: readonly NodeTokenUsageRow[]): TokenUsageTotals {
+  return nodes.reduce((acc, r) => ({
+    input_tokens: acc.input_tokens + r.input_tokens,
+    output_tokens: acc.output_tokens + r.output_tokens,
+    // cache 单列：它可能是 total 的几百倍，绝不能加进 total
+    cache_read_tokens: acc.cache_read_tokens + r.cache_read_tokens,
+    total_tokens: acc.total_tokens + r.total_tokens,
+    cost_usd: Number((acc.cost_usd + r.cost_usd).toFixed(6)),
+  }), { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, total_tokens: 0, cost_usd: 0 });
+}
+
 /**
  * 读账：按节点聚合。`sinceHours` 用 UTC 小时桶比较（与写入同口径）。
+ * 可选 `opts.nodeId` 按单节点精确过滤（仍受 networkId 隔离约束）。
  *
  * 排序：total_tokens 降序 —— 审计第一眼要看"谁最多"，而不是按名字排。
  */
-export function readTokenUsage(networkId: string, sinceHours = 24): NodeTokenUsageRow[] {
+export function readTokenUsage(
+  networkId: string,
+  sinceHours = 24,
+  opts?: { nodeId?: string | null },
+): NodeTokenUsageRow[] {
   const hours = Math.max(1, Math.min(24 * 90, Math.floor(sinceHours)));
   const since = currentHourUtc(Date.now() - hours * 3600_000);
+  const filterNodeId = typeof opts?.nodeId === 'string' && opts.nodeId.trim() ? opts.nodeId.trim() : null;
+  const params: any[] = [networkId, since];
+  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND u.node_id = ?${params.length}`) : '';
   const rows = db.all<{
     node_id: string; alias: string | null;
     input_tokens: number; output_tokens: number;
@@ -162,10 +189,10 @@ export function readTokenUsage(networkId: string, sinceHours = 24): NodeTokenUsa
        FROM node_token_usage u
        LEFT JOIN nodes n ON n.node_id = u.node_id AND n.network_id = u.network_id
        LEFT JOIN sessions s ON s.node_id = u.node_id AND s.network_id = u.network_id
-      WHERE u.network_id = ?1 AND u.hour >= ?2
+      WHERE u.network_id = ?1 AND u.hour >= ?2${nodeClause}
       GROUP BY u.node_id
       ORDER BY (SUM(u.input_tokens) + SUM(u.output_tokens)) DESC`,
-    networkId, since,
+    ...params,
   );
   return rows.map((r) => ({
     ...r,
@@ -189,12 +216,38 @@ export const NODE_TOKEN_USAGE_COLUMNS = [
 /** agent-node 从哪一版开始上报 token（.180 加 claude/codex，.181 加 opencode 增量）。 */
 export const TOKEN_USAGE_MIN_PREVIEW = 180;
 
-/** 这个 version 字符串会不会上报 token：true / false / null（解析不出，不猜）。 */
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const PREVIEW_NUM_RE = /^preview\.(\d+)$/;
+
+/**
+ * 这个 version 字符串会不会上报 token：true / false / null（解析不出或非 2.5+ 版本线，不猜）。
+ *
+ * #6046 —— 修复干净正式版（2.5.0 / 2.5.1 / 2.6.0 / 3.x）与 >2.5.0 预发版此前被误判为 null 的问题：
+ *   - 任意 SemVer > 2.5.0（含 2.5.1、2.6.0、3.0.0 及 2.5.1-preview.1 等）⇒ true
+ *   - 正式版 2.5.0（无 prerelease）⇒ true
+ *   - 2.5.0-preview.<N> ⇒ N >= 180 为 true，N < 180 为 false
+ *   - 2.5.0 其它未知 prerelease / < 2.5.0（如 agent-network@2.3.0 或 2.4.x） / 非 SemVer ⇒ null
+ */
 export function reportsTokenUsage(version: string | null | undefined): boolean | null {
   const raw = typeof version === "string" ? version.trim() : "";
-  const m = /^2\.5\.0-preview\.(\d+)$/.exec(raw);
-  if (!m) return null; // 换版本线 / 旧格式 ⇒ 不知道，不猜
-  return Number(m[1]) >= TOKEN_USAGE_MIN_PREVIEW;
+  const m = SEMVER_RE.exec(raw);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  const prerelease = m[4] ?? null;
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null;
+  if (major > 2 || (major === 2 && minor > 5) || (major === 2 && minor === 5 && patch > 0)) {
+    return true;
+  }
+  if (major === 2 && minor === 5 && patch === 0) {
+    if (!prerelease) return true;
+    const pm = PREVIEW_NUM_RE.exec(prerelease);
+    if (!pm) return null;
+    return Number(pm[1]) >= TOKEN_USAGE_MIN_PREVIEW;
+  }
+  // < 2.5.0（可能是 agent-network 2.3.x 通道或其他旧版本线）⇒ 不猜
+  return null;
 }
 
 export interface TokenUsageCoverage {
