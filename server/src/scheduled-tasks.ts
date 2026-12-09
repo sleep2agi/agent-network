@@ -20,6 +20,7 @@ import { applyNoProgressBackoff, evaluateScheduleFailures, failureSummary } from
 import { parseHubTimestamp } from "./hub-timestamp.js";
 import { busyElapsedNote } from "./scheduled-failure-code.js";
 import { scheduledTargetOffline, sendOfflineNotice, type OfflineNotice } from "./scheduled-offline.js";
+import { computeBusyDeferNextRunAt, computeBusyDeferSeconds, findTargetBusyBlocker, isBusyDeferEligible } from "./scheduled-busy-defer.js";
 
 export type ScheduleSpec =
   | { type: "once"; run_at: string }
@@ -440,6 +441,7 @@ export function dispatchScheduledOccurrence(row: ScheduledRow, scheduledFor: str
   let createdTaskId: string | undefined;
   const notices: StuckNotice[] = [];
   let offlineNotice: OfflineNotice | null = null;
+  let busyDeferLog: { alias: string; blockingTaskId: string; blockingStatus: string; deferSeconds: number; nextRunAt: string } | null = null;
   const timedOut: Array<{ taskId: string; fromStatus: string }> = [];
 
   db.transaction(() => {
@@ -684,6 +686,43 @@ export function dispatchScheduledOccurrence(row: ScheduledRow, scheduledFor: str
       }
     }
 
+    // #6025 — Quietly defer recurring interval patrol ticks when the target node
+    // is actively `working` on a non-scheduled task, avoiding patrol cards piling
+    // up beneath waiting human bubbles. One-shot (`once`), exact wall-clock
+    // (`daily`/`weekly`), manual `run-now`, and `overlap_policy=allow` bypass this.
+    if (isBusyDeferEligible(row, advanceSchedule)) {
+      const busyBlocker = findTargetBusyBlocker(node.node_id, node.alias, row.network_id, advanceAfter.getTime());
+      if (busyBlocker) {
+        const deferSeconds = computeBusyDeferSeconds(row.schedule_json);
+        const nextRunAt = computeBusyDeferNextRunAt(scheduledFor, advanceAfter, deferSeconds);
+        finalStatus = "skipped";
+        db.run(
+          `UPDATE scheduled_task_runs
+              SET status = 'skipped', error_code = 'target_busy', error_message = ?2,
+                  blocked_by_task_id = ?3, blocked_by_state = 'in_progress', completed_at = datetime('now')
+            WHERE run_id = ?1`,
+          [
+            runId,
+            `The target node is busy with non-scheduled task ${busyBlocker.taskId}; deferred by ${deferSeconds}s`,
+            busyBlocker.taskId,
+          ],
+        );
+        // Preserve last_run_at, revision, and any no_change_backoff / requirement_wake state.
+        db.run(
+          "UPDATE scheduled_tasks SET target_alias = ?1, next_run_at = ?2, updated_at = datetime('now') WHERE schedule_id = ?3",
+          [node.alias, nextRunAt, row.schedule_id],
+        );
+        busyDeferLog = {
+          alias: node.alias,
+          blockingTaskId: busyBlocker.taskId,
+          blockingStatus: busyBlocker.taskStatus,
+          deferSeconds,
+          nextRunAt,
+        };
+        return;
+      }
+    }
+
     const taskId = crypto.randomUUID();
     // claude-code 裸节点的 node-server 上报 report_status 不带 node_id,它的 sessions 行
     // node_id 永远是 NULL —— 只按 node_id 找会话,这类节点每一次都判成 queued、门铃不响,
@@ -748,6 +787,13 @@ export function dispatchScheduledOccurrence(row: ScheduledRow, scheduledFor: str
     for (const t of timedOut) logTaskEvent(t.taskId, t.fromStatus, "expired", "hub-scheduler", `stuck timeout; schedule=${row.schedule_id} run=${runId}`);
     for (const n of notices) sendStuckNotice(n);
     if (offlineNotice) sendOfflineNotice(offlineNotice);
+    if (busyDeferLog) {
+      console.log(
+        `[commhub scheduled-tasks] target-busy defer schedule=${row.schedule_id} target=${busyDeferLog.alias} `
+        + `blocking_task=${busyDeferLog.blockingTaskId} blocking_status=${busyDeferLog.blockingStatus} `
+        + `defer=${busyDeferLog.deferSeconds}s next_run_at=${busyDeferLog.nextRunAt}`,
+      );
+    }
     // #523 — a run that failed at dispatch counts toward the consecutive-failure alert (task failures arrive via db.ts).
     if (finalStatus === "failed") evaluateScheduleFailures(row.schedule_id, advanceAfter);
     if (createdTaskId) logTaskEvent(createdTaskId, null, "delivered", "hub-scheduler", `schedule=${row.schedule_id} run=${runId}`);

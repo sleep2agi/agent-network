@@ -68,7 +68,7 @@ export function scanStarvedSchedules(now = new Date()): StarvedScanResult {
     `SELECT schedule_id,
             COUNT(*) AS total,
             SUM(CASE WHEN status = 'replied' THEN 1 ELSE 0 END) AS replied,
-            SUM(CASE WHEN status = 'skipped' AND error_code = 'target_offline' THEN 1 ELSE 0 END) AS offline_skips
+            SUM(CASE WHEN status = 'skipped' AND error_code IN ('target_offline', 'target_busy') THEN 1 ELSE 0 END) AS offline_skips
        FROM scheduled_task_runs
       WHERE created_at >= ?1
       GROUP BY schedule_id`,
