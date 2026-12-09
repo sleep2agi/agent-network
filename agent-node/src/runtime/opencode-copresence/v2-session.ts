@@ -39,6 +39,7 @@ import { QUEUED_VARIANT_TTL_MS, shouldApplyQueuedVariant } from "./queued-varian
 import { OPENCODE_V2_PIN } from "../opencode-versions";
 import { opencodeDirectoryHeader, sameWorkspacePath } from "./workspace-path";
 import { queueMissVerdict } from "./queue-miss-error";
+import { buildOpenCodeV2UsageSnapshot } from "./usage";
 import { rmSync } from "fs";
 import { join } from "path";
 import {
@@ -760,9 +761,12 @@ export async function openVettedOpenCodeV2Copresence(
     relaunchPreviousAttach(opts.workDir, attachScriptPath, { log, warn, respawn: opts.tmuxRespawn, tmux: opts.tmuxRunner });
 
     const directory = resolve(opts.cwd);
-    const scopedRequest = (path: string, init: RequestInit = {}) => fetchOpenCodeJson(url, password, path, {
+    const USAGE_SNAPSHOT_BUDGET_MS = 2_000;
+    const MODEL_CATALOG_CACHE_TTL_MS = 5 * 60_000;
+    let usageModelCatalogCache: { body: unknown; fetchedAt: number } | null = null;
+    const scopedRequest = (path: string, init: RequestInit = {}, timeoutMs = 5_000) => fetchOpenCodeJson(url, password, path, {
       ...init, redirect: "error", headers: { "x-opencode-directory": opencodeDirectoryHeader(directory) },
-    }, 5_000);
+    }, timeoutMs);
     // Neither the profile nor a cached capability is process attestation. Check
     // the independent local policy + exact native/OS instance around each access.
     const variantRequest = async (path: string, init: RequestInit = {}) => {
@@ -951,15 +955,41 @@ export async function openVettedOpenCodeV2Copresence(
           agentSwitching = false;
         }
       },
-      // #3952 —— 会话用量（**累计值**）。调用方负责转成增量：同一份数据每轮都读，
-      // 直接把绝对值报上去会把历史总量重复几十次。
-      // 字段形状：{ input, output, reasoning, cache: { read, write } }（opencode v2 实测）。
+      // #3952 / #6047 —— 会话累计用量、费用与当前上下文窗口快照（严格 2s 总限时，旁路失败静默降级）。
+      // 调用方负责将累计 tokens/cost 转成增量后再上报，避免历史总量重复记账。
       async usageSnapshot() {
         if (!session.isRunning) return undefined;
-        const body = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}`, {}, 2_000);
-        const data = (body as any)?.data ?? body;
-        const tokens = (data as any)?.tokens;
-        return tokens && typeof tokens === "object" ? tokens : undefined;
+        const deadline = Date.now() + USAGE_SNAPSHOT_BUDGET_MS;
+        const remaining = () => Math.max(0, deadline - Date.now());
+        try {
+          const sessionBody = await scopedRequest(`/api/session/${sessionId}`, {}, remaining());
+          if (!session.isRunning) return undefined;
+          const budgetLeft = remaining();
+          let messagesDescBody: unknown;
+          let modelCatalogBody: unknown = usageModelCatalogCache && (Date.now() - usageModelCatalogCache.fetchedAt < MODEL_CATALOG_CACHE_TTL_MS)
+            ? usageModelCatalogCache.body
+            : undefined;
+          if (budgetLeft > 50) {
+            const needCatalog = modelCatalogBody === undefined;
+            const [msgRes, catRes] = await Promise.all([
+              scopedRequest(`/api/session/${sessionId}/message?order=desc&limit=20`, {}, budgetLeft).catch(() => undefined),
+              needCatalog ? scopedRequest("/api/model", {}, budgetLeft).catch(() => undefined) : Promise.resolve(modelCatalogBody),
+            ]);
+            messagesDescBody = msgRes;
+            if (needCatalog && catRes !== undefined) {
+              usageModelCatalogCache = { body: catRes, fetchedAt: Date.now() };
+              modelCatalogBody = catRes;
+            }
+          }
+          return buildOpenCodeV2UsageSnapshot({
+            sessionBody,
+            messagesDescBody,
+            modelCatalogBody,
+            nowIso: new Date().toISOString(),
+          });
+        } catch {
+          return undefined;
+        }
       },
       /** Thinking-level write for stock (non-test) builds.
        *

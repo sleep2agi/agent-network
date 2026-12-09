@@ -48,18 +48,33 @@ describe("#3952 节点上报 token 用量", () => {
 
 // #3952 —— opencode 的用量是**累计值**：必须报增量，且首轮只对齐不报。
 describe("#3952 opencode 增量上报", () => {
-  test("存在「首轮只对齐」的分支，且对负数（会话重置）不报", () => {
+  test("存在「首轮只对齐」的分支，且对负数（会话重置）不报并透传 costUsd 增量", () => {
     const fn = fnBody("function reportOpencodeUsageDelta(");
     expect(fn).toContain("opencodeUsageBaseline = cur; return;");      // 首轮对齐
     expect(fn).toMatch(/dIn < 0 \|\| dOut < 0 \|\| dCache < 0/);        // 变小 = 重置 ⇒ 不报
     expect(fn).toContain("cacheReadTokens: dCache");                    // cache 单列传出
+    expect(fn).toContain("costUsd: dCost");                             // #6047: cost_usd 增量透传
+    expect(fn).toContain("toOpenCodeUsageHeartbeatSnapshot(");          // #6047: 同步刷新轻量心跳快照
   });
 
-  test("轮询里真的调它（接线，不只写函数）", () => {
+  test("轮询里真的调它（接线，不只写函数），且心跳 config_snapshot 附带 opencode_usage", () => {
     const idx = src.indexOf("async function pollOpencodeSessionModel()");
     const end = src.indexOf("\n}\n", idx);
     const body = src.slice(idx, end);
     expect(body).toContain("session.usageSnapshot?.()");
     expect(body).toContain("reportOpencodeUsageDelta(rawSession)");
+    expect(body).toContain("OPENCODE_USAGE_HEARTBEAT_THROTTLE_MS");
+    // 心跳 config_snapshot 仅读缓存附带纯计数 opencode_usage，绝不阻塞
+    expect(src).toContain('RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeUsageHeartbeatSnapshot');
+    expect(src).toContain("opencode_usage: opencodeUsageHeartbeatSnapshot");
+    // costUsd 负增量（会话切换/重置）同样不报负数
+    const fn = fnBody("function reportOpencodeUsageDelta(");
+    expect(fn).toContain("dCost !== undefined && dCost < 0");
+    // 回合结束后非阻塞刷新用量，不 await
+    const procIdx = src.indexOf("async function processWithOpencode(");
+    const procEnd = src.indexOf("async function ensureOpencodeCopresenceRuntime()", procIdx);
+    const procBody = src.slice(procIdx, procEnd);
+    expect(procBody).toContain("void pollOpencodeSessionModel().catch(");
+    expect(procBody).not.toContain("await pollOpencodeSessionModel(");
   });
 });
