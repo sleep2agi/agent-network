@@ -38,6 +38,7 @@ const inbox = [
 ];
 const acked: string[] = [];
 const downloads: Array<{ id: string; auth: string | null }> = [];
+const directProbes: Array<{ id: string; auth: string | null }> = [];
 const sseControllers = new Set<ReadableStreamDefaultController<Uint8Array>>();
 const encoder = new TextEncoder();
 
@@ -63,7 +64,16 @@ const hub = Bun.serve({
       return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
     }
     if (url.pathname.startsWith("/api/files/")) {
-      const id = decodeURIComponent(url.pathname.slice("/api/files/".length));
+      const rest = url.pathname.slice("/api/files/".length);
+      if (rest.endsWith("/direct")) {
+        const id = decodeURIComponent(rest.slice(0, -"/direct".length));
+        directProbes.push({ id, auth: req.headers.get("authorization") });
+        if (id === "file_png_520") {
+          return Response.json({ ok: true, mode: "hub" });
+        }
+        return new Response("missing", { status: 404 });
+      }
+      const id = decodeURIComponent(rest);
       downloads.push({ id, auth: req.headers.get("authorization") });
       if (id === "file_png_520") {
         return new Response(png, { headers: { "content-type": "image/png", "content-length": String(png.length) } });
@@ -174,6 +184,8 @@ try {
   assert(failureContent === originalFailure, "404 download preserves text byte-identical and adds no fake path");
   await Bun.sleep(100);
   assert(JSON.stringify(acked) === JSON.stringify(["inbox-attachment-success", "inbox-attachment-failure"]), "success and failure tasks are both acknowledged");
+  assert(directProbes.length === 2 && directProbes.every((entry) => entry.auth === `Bearer ${token}`), "every direct probe is authenticated");
+  assert(directProbes.map((entry) => entry.id).join(",") === "file_png_520,file_missing_520", "direct probe endpoint receives exact validated ids");
   assert(downloads.length === 2 && downloads.every((entry) => entry.auth === `Bearer ${token}`), "every file download is authenticated");
   assert(downloads.map((entry) => entry.id).join(",") === "file_png_520,file_missing_520", "file endpoint receives exact validated ids");
 } finally {

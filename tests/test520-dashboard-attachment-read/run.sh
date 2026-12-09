@@ -84,7 +84,7 @@ expect_mutation_red \
 expect_mutation_red \
   readable-runtime-host-path-rejection \
   agent-node/src/runtime/readable-attachment-prompt.ts \
-  $'    return attachments.filter((attachment) =>\n      typeof attachment.file_id === "string" && attachment.file_id.length > 0\n      && isAllowlistedReadableAttachment(attachment));' \
+  $'    return attachments.filter((attachment) => {\n      if (hasControlledInboundLocalRelPath(attachment)) return true;\n      return typeof attachment.file_id === "string" && attachment.file_id.length > 0\n        && isAllowlistedReadableAttachment(attachment);\n    });' \
   '    return [...attachments];' \
   'cd /workspace/agent-node && bun test src/runtime/readable-attachment-prompt.test.ts'
 

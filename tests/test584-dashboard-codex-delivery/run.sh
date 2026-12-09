@@ -145,13 +145,16 @@ cp server/src/tools.ts /tmp/server-tools.ts
 bun /harness/mutate.ts server/src/tools.ts \
   'normalizeMetaJson(stampTaskAuthOrigin(meta, authOrigin))' \
   'normalizeMetaJson(meta)'
+bun /harness/mutate.ts server/src/tools.ts \
+  'stampTaskAuthOrigin(JSON.parse(metaJsonWithParent), authOrigin, { senderIsNodeOwner })' \
+  'JSON.parse(metaJsonWithParent)'
 export COMMHUB_DB=/tmp/test584-mutation-mcp.db
 expect_red mcp-node-cannot-forge-user-origin bun test server/src/task-idempotency-mcp.test.ts
 cp /tmp/server-tools.ts server/src/tools.ts
 
 cp server/src/server.ts /tmp/server-server.ts
 bun /harness/mutate.ts server/src/server.ts \
-  'normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin))' \
+  'normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin, { senderIsNodeOwner }))' \
   'normalizeMetaJson(metaWithParent)'
 export COMMHUB_DB=/tmp/test584-mutation-rest.db
 expect_red rest-node-cannot-forge-user-origin bun test server/src/task-auth-origin-http.test.ts
