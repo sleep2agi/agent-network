@@ -115,7 +115,7 @@ expect_red exact-terminal-retry /tmp/test688-mut-terminal.db
 restore server/src/external-schedule-edits.ts
 
 echo "L11 witnessed-red: report_status cannot cross an established owner"
-sed -i 's/if (existing?.owner_user_id \&\& input.callerUserId !== existing.owner_user_id)/if (false \&\& existing?.owner_user_id \&\& input.callerUserId !== existing.owner_user_id)/' server/src/tools.ts
+sed -i 's/if (existing?.owner_user_id \&\& !boundNodeChild \&\& input.callerUserId !== existing.owner_user_id)/if (false \&\& existing?.owner_user_id \&\& !boundNodeChild \&\& input.callerUserId !== existing.owner_user_id)/' server/src/tools.ts
 grep -Fq 'if (false && existing?.owner_user_id' server/src/tools.ts
 expect_red report-owner-verify /tmp/test688-mut-report-owner.db
 restore server/src/tools.ts
