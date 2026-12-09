@@ -419,10 +419,15 @@ assert_installed_candidate_runtime() {
 
 assert_fake_observations_exact() {
   local observations=${1:-$FAKE_OBSERVATIONS}
+  local expected_node_id expected_delegated_sha256
+  expected_node_id=$(jq -r '.node_id // empty' "$CONFIG")
+  [ -n "$expected_node_id" ] || fail "node config omitted node_id before parent env verification"
+  expected_delegated_sha256=$(printf '%s' "$expected_node_id" | sha256sum | awk '{print $1}')
   if jq -e -s --slurpfile expected "$EXPECTED_GROK_ENV_KEYS" \
     --slurpfile expectedPty "$EXPECTED_GROK_PTY_ENV_KEYS" \
     --slurpfile expectedLeader "$EXPECTED_GROK_LEADER_ENV_KEYS" \
     --slurpfile expectedParent "$EXPECTED_AGENT_NODE_ENV_KEYS" \
+    --arg expectedDelegatedSha256 "$expected_delegated_sha256" \
     'any(.[]; .kind == "version") and any(.[]; .kind == "help")
     and any(.[]; .kind == "inspect") and any(.[]; .kind == "spawn")
     and any(.[]; .kind == "leader")
@@ -449,6 +454,7 @@ assert_fake_observations_exact() {
           and .parentEnvKeys == $expectedParent[0]
           and (.parentForbiddenKeys | length) == 0
           and .parentMarkerValueObserved == false
+          and .parentDelegatedNodeIdSha256 == $expectedDelegatedSha256
         else .envKeys == $expected[0]
         end))' \
     "$observations" >/dev/null; then
@@ -460,6 +466,7 @@ assert_fake_observations_exact() {
     --slurpfile expectedPty "$EXPECTED_GROK_PTY_ENV_KEYS" \
     --slurpfile expectedLeader "$EXPECTED_GROK_LEADER_ENV_KEYS" \
     --slurpfile expectedParent "$EXPECTED_AGENT_NODE_ENV_KEYS" \
+    --arg expectedDelegatedSha256 "$expected_delegated_sha256" \
     'map(. as $row | (if .kind == "leader" then $expectedLeader[0]
         elif .kind == "spawn" then $expectedPty[0] else $expected[0] end) as $want
       | {kind,missing:($want - .envKeys),extra:(.envKeys - $want),forbiddenKeys,markerValueObserved,
@@ -467,7 +474,8 @@ assert_fake_observations_exact() {
           requiredDenyToolsPresent,requiredProtectedPathDeniesPresent,agentProfileExact,tuiFlagsExact,projectSandboxPlaceholdersExact,
           parentMissing:($expectedParent[0] - (.parentEnvKeys // [])),
           parentExtra:((.parentEnvKeys // []) - $expectedParent[0]),
-          parentForbiddenKeys,parentMarkerValueObserved})' \
+          parentForbiddenKeys,parentMarkerValueObserved,
+          parentDelegatedNodeIdMatches:(if .kind == "spawn" then (.parentDelegatedNodeIdSha256 == $expectedDelegatedSha256) else null end)})' \
     "$observations" | tee -a "$REPORT"
   fail "candidate Grok probe/PTY env differs from the exact reviewed key set"
 }
@@ -1670,7 +1678,8 @@ chmod 600 "$EXPECTED_HELPER_ENV"
     printenv "$key" >/dev/null 2>&1 && printf '%s\n' "$key"
   done
   # 2026-11-10: anet CLI stamps its version at spawn and agent-node validates its shape so install guidance pairs the packages instead of trusting the placeholder anet_version.
-  printf '%s\n' GROK_BINARY ANET_CONFIG_UPDATE_CAPABLE ANET_LAUNCHED_BY_CLI_VERSION
+  # 2026-12-09: anet node start also passes ANET_SCOPED_SECRETS_DELEGATED=<node_id> at execve; agent-node scrubs it from runtime process.env (never reaching child probes/PTY), while Linux /proc/<parent_pid>/environ retains the initial execve key.
+  printf '%s\n' GROK_BINARY ANET_CONFIG_UPDATE_CAPABLE ANET_LAUNCHED_BY_CLI_VERSION ANET_SCOPED_SECRETS_DELEGATED
 } | sort -u | jq -Rsc 'split("\n") | map(select(length > 0))' > "$EXPECTED_AGENT_NODE_ENV_KEYS"
 
 {
