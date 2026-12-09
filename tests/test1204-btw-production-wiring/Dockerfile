@@ -1,4 +1,6 @@
-FROM oven/bun:1.2.22-debian
+# Align with the repo-pinned Debian Bun 1.3.14 image; bun 1.2.22's test runner
+# deadlocks on exit after Witnessed-red 9 throws an uncaught queueMicrotask error.
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl fonts-dejavu-core imagemagick jq nodejs npm util-linux \
     && npm install -g --no-audit --no-fund @openai/codex@0.148.0 \
