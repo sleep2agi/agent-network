@@ -817,4 +817,318 @@ describe("#5998 task_stage SSE push", () => {
       foreignObs.close();
     }
   });
+
+  test("8. #6059 pure-memory stageSteps ring buffer: dedup, duration_ms, 24-step cap, TTL & terminal eviction", async () => {
+    const {
+      MAX_STAGE_STEPS_PER_TASK,
+      clearTaskStageMemoryForTest,
+      evictTaskStageMemory,
+      getTaskStageMemoryEntry,
+      overlayTaskStageFromMemory,
+      reportTaskStageMemory,
+    } = await import("./task-stage-memory.js");
+    clearTaskStageMemoryForTest();
+
+    const makeLookup = (taskId: string, status = "running") => () => ({
+      task_id: taskId,
+      network_id: "net_6059",
+      from_name: "alice",
+      to_name: "agent-x",
+      to_node_id: "node_x",
+      status,
+      runtime_submitted_at: "2026-12-09 12:00:00",
+      consumed_at: "2026-12-09 12:00:01",
+    });
+    const resolveOwner = () => ({ ok: true as const, kind: "node" as const, nodeId: "node_x", alias: "agent-x", networkId: "net_6059" });
+    const resolveOther = () => ({ ok: true as const, kind: "node" as const, nodeId: "node_other", alias: "agent-other", networkId: "net_6059" });
+    const silentPushDeps = { pushToSession: () => {}, pushToObserver: () => {} };
+
+    // A rejected 403 probe on cache miss must NOT cause overlayTaskStageFromMemory to attach empty fields
+    let clock = 1_765_280_000_000;
+    const denied = reportTaskStageMemory(
+      { tokenId: "tok_other", networkId: "net_6059", nodeToken: true, taskId: "t_probe", stage: "thinking", detail: "nope" },
+      { now: () => clock, lookupTask: makeLookup("t_probe"), resolveCaller: resolveOther as any, pushDeps: silentPushDeps },
+    );
+    expect(denied).toMatchObject({ ok: false, httpStatus: 403, error: "task_not_owned" });
+    const untouchedAfterProbe = overlayTaskStageFromMemory(
+      "net_6059",
+      { task_id: "t_probe", network_id: "net_6059", status: "running" },
+      { now: () => clock },
+    );
+    expect(Object.keys(untouchedAfterProbe).sort()).toEqual(["network_id", "status", "task_id"]);
+
+    // Step accumulation, consecutive (stage, detail) dedup, non-consecutive repeat & duration_ms backfill
+    const t0 = 1_765_280_100_000;
+    const r1 = reportTaskStageMemory(
+      { tokenId: "tok_x", networkId: "net_6059", nodeToken: true, taskId: "t_steps", stage: "thinking", detail: "阅读需求文档" },
+      { now: () => t0, rateBurst: 64, lookupTask: makeLookup("t_steps"), resolveCaller: resolveOwner as any, pushDeps: silentPushDeps },
+    );
+    // Consecutive duplicate (stage, detail) without stepCount must NOT append duplicate step or inflate step_count
+    const r1Dup = reportTaskStageMemory(
+      { tokenId: "tok_x", networkId: "net_6059", nodeToken: true, taskId: "t_steps", stage: "thinking", detail: "阅读需求文档" },
+      { now: () => t0 + 1_200, rateBurst: 64, lookupTask: makeLookup("t_steps"), resolveCaller: resolveOwner as any, pushDeps: silentPushDeps },
+    );
+    // Distinct step backfills duration_ms on previous step from its original started_at (t0 -> t0 + 3000)
+    const r2 = reportTaskStageMemory(
+      { tokenId: "tok_x", networkId: "net_6059", nodeToken: true, taskId: "t_steps", stage: "tool", detail: "调用工具: read_file" },
+      { now: () => t0 + 3_000, rateBurst: 64, lookupTask: makeLookup("t_steps"), resolveCaller: resolveOwner as any, pushDeps: silentPushDeps },
+    );
+    // Consecutive duplicate with explicit monotonic stepCount keeps stepCount aligned without duplicating stage_steps
+    const r2Dup = reportTaskStageMemory(
+      { tokenId: "tok_x", networkId: "net_6059", nodeToken: true, taskId: "t_steps", stage: "tool", detail: "调用工具: read_file", stepCount: 5 },
+      { now: () => t0 + 4_500, rateBurst: 64, lookupTask: makeLookup("t_steps"), resolveCaller: resolveOwner as any, pushDeps: silentPushDeps },
+    );
+    // Non-consecutive repeat of ("thinking", "阅读需求文档") IS recorded as a new step
+    const r3 = reportTaskStageMemory(
+      { tokenId: "tok_x", networkId: "net_6059", nodeToken: true, taskId: "t_steps", stage: "thinking", detail: "阅读需求文档", stepCount: 6 },
+      { now: () => t0 + 8_000, rateBurst: 64, lookupTask: makeLookup("t_steps"), resolveCaller: resolveOwner as any, pushDeps: silentPushDeps },
+    );
+    expect([r1.ok, r1Dup.ok, r2.ok, r2Dup.ok, r3.ok]).toEqual([true, true, true, true, true]);
+    expect(r1Dup.ok ? r1Dup.step_count : -1).toBe(1);
+
+    const overlaid = overlayTaskStageFromMemory(
+      "net_6059",
+      { task_id: "t_steps", network_id: "net_6059", status: "running" },
+      { now: () => t0 + 8_500 },
+    );
+    expect(overlaid.stage).toBe("thinking");
+    expect(overlaid.detail).toBe("阅读需求文档");
+    expect(overlaid.step_count).toBe(6);
+    expect(overlaid.stage_updated_at).toBe(new Date(t0 + 8_000).toISOString());
+    expect(overlaid.stage_steps).toEqual([
+      { stage: "thinking", detail: "阅读需求文档", started_at: new Date(t0).toISOString(), duration_ms: 3_000 },
+      { stage: "tool", detail: "调用工具: read_file", started_at: new Date(t0 + 3_000).toISOString(), duration_ms: 5_000 },
+      { stage: "thinking", detail: "阅读需求文档", started_at: new Date(t0 + 8_000).toISOString() },
+    ]);
+
+    // Defensive clone: mutating overlaid stage_steps must not corrupt internal cache
+    overlaid.stage_steps![0]!.detail = "MUTATED";
+    overlaid.stage_steps!.push({ stage: "responding", started_at: new Date(t0 + 9_000).toISOString() });
+    const entryAfterMutate = getTaskStageMemoryEntry("net_6059", "t_steps", t0 + 8_500);
+    expect(entryAfterMutate?.stageSteps.length).toBe(3);
+    expect(entryAfterMutate?.stageSteps[0]?.detail).toBe("阅读需求文档");
+
+    // 30-minute TTL expiry returns row untouched with ZERO extra keys
+    const expiredOverlay = overlayTaskStageFromMemory(
+      "net_6059",
+      { task_id: "t_steps", network_id: "net_6059", status: "running" },
+      { now: () => t0 + 31 * 60_000 },
+    );
+    expect(Object.keys(expiredOverlay).sort()).toEqual(["network_id", "status", "task_id"]);
+    expect(getTaskStageMemoryEntry("net_6059", "t_steps", t0 + 31 * 60_000)).toBeNull();
+
+    // Bounded ring buffer: 30 distinct steps are trimmed to latest MAX_STAGE_STEPS_PER_TASK (24)
+    expect(MAX_STAGE_STEPS_PER_TASK).toBe(24);
+    const tCap = 1_765_281_000_000;
+    const capStatuses: boolean[] = [];
+    for (let i = 1; i <= 30; i++) {
+      const r = reportTaskStageMemory(
+        {
+          tokenId: "tok_x",
+          networkId: "net_6059",
+          nodeToken: true,
+          taskId: "t_cap",
+          stage: i % 2 === 0 ? "tool" : "thinking",
+          detail: `step_${i}`,
+          stepCount: i,
+        },
+        { now: () => tCap + i * 1_000, rateBurst: 64, lookupTask: makeLookup("t_cap"), resolveCaller: resolveOwner as any, pushDeps: silentPushDeps },
+      );
+      capStatuses.push(r.ok);
+    }
+    expect(capStatuses.every(Boolean)).toBe(true);
+    const capOverlay = overlayTaskStageFromMemory(
+      "net_6059",
+      { task_id: "t_cap", network_id: "net_6059", status: "running" },
+      { now: () => tCap + 31_000 },
+    );
+    expect(capOverlay.stage_steps?.length).toBe(24);
+    expect(capOverlay.stage_steps?.[0]).toEqual({
+      stage: "thinking",
+      detail: "step_7",
+      started_at: new Date(tCap + 7_000).toISOString(),
+      duration_ms: 1_000,
+    });
+    expect(capOverlay.stage_steps?.[23]).toEqual({
+      stage: "tool",
+      detail: "step_30",
+      started_at: new Date(tCap + 30_000).toISOString(),
+    });
+
+    // Terminal statuses (replied/failed/cancelled/expired) never overlay AND evict the entry
+    const terminalStatuses = ["replied", "failed", "cancelled", "expired"] as const;
+    const terminalKeySets: string[][] = [];
+    const terminalEvicted: boolean[] = [];
+    for (const termStatus of terminalStatuses) {
+      const tid = `t_term_${termStatus}`;
+      reportTaskStageMemory(
+        { tokenId: "tok_x", networkId: "net_6059", nodeToken: true, taskId: tid, stage: "tool", detail: "working" },
+        { now: () => tCap, rateBurst: 64, lookupTask: makeLookup(tid), resolveCaller: resolveOwner as any, pushDeps: silentPushDeps },
+      );
+      const out = overlayTaskStageFromMemory(
+        "net_6059",
+        { task_id: tid, network_id: "net_6059", status: termStatus },
+        { now: () => tCap + 100 },
+      );
+      terminalKeySets.push(Object.keys(out).sort());
+      terminalEvicted.push(getTaskStageMemoryEntry("net_6059", tid, tCap + 100) === null);
+    }
+    expect(terminalKeySets).toEqual([
+      ["network_id", "status", "task_id"],
+      ["network_id", "status", "task_id"],
+      ["network_id", "status", "task_id"],
+      ["network_id", "status", "task_id"],
+    ]);
+    expect(terminalEvicted).toEqual([true, true, true, true]);
+
+    // Explicit evictTaskStageMemory releases steps immediately
+    evictTaskStageMemory("net_6059", "t_cap");
+    expect(getTaskStageMemoryEntry("net_6059", "t_cap", tCap + 31_000)).toBeNull();
+    const afterEvict = overlayTaskStageFromMemory(
+      "net_6059",
+      { task_id: "t_cap", network_id: "net_6059", status: "running" },
+      { now: () => tCap + 31_000 },
+    );
+    expect(Object.keys(afterEvict).sort()).toEqual(["network_id", "status", "task_id"]);
+  });
+
+  test("9. #6059 GET /api/tasks & GET /api/tasks/:id overlay in-flight stage_steps with zero extra keys when absent or terminal", async () => {
+    const { db } = await import("./db.js");
+    const { getTaskStageMemoryEntry } = await import("./task-stage-memory.js");
+    const OVERLAY_KEYS = ["stage", "detail", "step_count", "stage_updated_at", "stage_steps"];
+
+    // Dispatch two active tasks: taskWithSteps receives stage reports; taskWithoutSteps stays plain
+    const d1 = await api(ownerAToken, "POST", "/api/task", {
+      alias: nodeXAlias,
+      task: `REPLAY-STEPS-PROMPT-${Date.now()}`,
+      network_id: netA,
+    });
+    expect([200, 202]).toContain(d1.status);
+    const taskId = d1.body.task_id as string;
+
+    const d2 = await api(ownerAToken, "POST", "/api/task", {
+      alias: nodeZAlias,
+      task: `PLAIN-NO-STAGE-PROMPT-${Date.now()}`,
+      network_id: netA,
+    });
+    expect([200, 202]).toContain(d2.status);
+    const plainTaskId = d2.body.task_id as string;
+
+    expect((await mcpTool(nodeXToken, "ack_inbox", { alias: nodeXAlias, message_id: taskId })).ok).toBe(true);
+    expect((await mcpTool(nodeXToken, "report_status", {
+      resume_id: `r_${nodeXId}`, alias: nodeXAlias, node_id: nodeXId, status: "working", task: "working",
+    })).ok).toBe(true);
+
+    // Before any /stage report: BOTH GET /api/tasks and GET /api/tasks/:id must have ZERO overlay keys
+    const listBefore = await api(ownerAToken, "GET", `/api/tasks?task_id=${encodeURIComponent(taskId)}&skip_stats=1`);
+    const detailBefore = await api(ownerAToken, "GET", `/api/tasks/${encodeURIComponent(taskId)}`);
+    expect(listBefore.status).toBe(200);
+    expect(detailBefore.status).toBe(200);
+    expect(OVERLAY_KEYS.filter((k) => k in listBefore.body.tasks[0])).toEqual([]);
+    expect(OVERLAY_KEYS.filter((k) => k in detailBefore.body.task)).toEqual([]);
+
+    // Record stages (including a consecutive duplicate & sensitive token/path to verify sanitization) with ZERO DB writes
+    const origRun = db.run.bind(db) as (...args: any[]) => any;
+    let dbWriteCalls = 0;
+    (db as any).run = (...args: any[]) => {
+      dbWriteCalls += 1;
+      return origRun(...args);
+    };
+    try {
+      const s1 = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+        stage: "thinking",
+        detail: "分析改动范围",
+        step_count: 1,
+      });
+      const s1Dup = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+        stage: "thinking",
+        detail: "分析改动范围",
+        step_count: 2,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const s2 = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+        stage: "tool",
+        detail: "调用工具: run_command Bearer secretXYZ999 /home/ubuntu/private.key",
+        step_count: 3,
+      });
+      expect([s1.status, s1Dup.status, s2.status]).toEqual([200, 200, 200]);
+      expect(dbWriteCalls).toBe(0);
+    } finally {
+      (db as any).run = origRun;
+    }
+
+    // Fetch GET /api/tasks with raw fetch to also verify ETag invalidates when stage advances
+    const rawList1 = await fetch(`${base}/api/tasks?task_id=${encodeURIComponent(taskId)}&skip_stats=1`, {
+      headers: { Authorization: `Bearer ${ownerAToken}` },
+    });
+    expect(rawList1.status).toBe(200);
+    const listRes1Etag = rawList1.headers.get("etag") ?? "";
+    const listWithSteps = await rawList1.json();
+
+    const detailWithSteps = await api(ownerAToken, "GET", `/api/tasks/${encodeURIComponent(taskId)}`);
+    expect(detailWithSteps.status).toBe(200);
+
+    // Advance one more step and check ETag does NOT falsely 304
+    await new Promise((r) => setTimeout(r, 15));
+    const s3 = await api(nodeXToken, "POST", `/api/tasks/${encodeURIComponent(taskId)}/stage`, {
+      stage: "responding",
+      detail: "正在整理回复",
+      step_count: 4,
+    });
+    expect(s3.status).toBe(200);
+    const rawList2 = await fetch(`${base}/api/tasks?task_id=${encodeURIComponent(taskId)}&skip_stats=1`, {
+      headers: { Authorization: `Bearer ${ownerAToken}`, "If-None-Match": listRes1Etag },
+    });
+    const listRes2Status = rawList2.status;
+
+    expect(listRes1Etag.length).toBeGreaterThan(0);
+    expect(listRes2Status).toBe(200);
+
+    // Verify overlaid fields on GET /api/tasks and GET /api/tasks/:id match exactly
+    const listedTask = listWithSteps.tasks[0];
+    const detailedTask = detailWithSteps.body.task;
+    expect(listedTask.stage).toBe("tool");
+    expect(listedTask.step_count).toBe(3);
+    expect(typeof listedTask.stage_updated_at).toBe("string");
+    expect(listedTask.detail).toContain("调用工具: run_command");
+    expect(listedTask.detail).not.toContain("secretXYZ999");
+    expect(listedTask.detail).not.toContain("/home/ubuntu/private.key");
+    expect(listedTask.stage_steps).toHaveLength(2);
+    expect(listedTask.stage_steps[0]).toMatchObject({ stage: "thinking", detail: "分析改动范围" });
+    expect(typeof listedTask.stage_steps[0].started_at).toBe("string");
+    expect(typeof listedTask.stage_steps[0].duration_ms).toBe("number");
+    expect(listedTask.stage_steps[0].duration_ms).toBeGreaterThanOrEqual(0);
+    expect(listedTask.stage_steps[1].stage).toBe("tool");
+    expect(listedTask.stage_steps[1].detail).not.toContain("secretXYZ999");
+    expect("duration_ms" in listedTask.stage_steps[1]).toBe(false);
+
+    expect(detailedTask.stage).toBe("tool");
+    expect(detailedTask.step_count).toBe(3);
+    expect(detailedTask.stage_updated_at).toBe(listedTask.stage_updated_at);
+    expect(detailedTask.stage_steps).toEqual(listedTask.stage_steps);
+
+    // Broad list GET /api/tasks overlays the in-flight task with steps while leaving unrelated plain task key-clean
+    const broadList = await api(ownerAToken, "GET", `/api/tasks?limit=20&skip_stats=1`);
+    expect(broadList.status).toBe(200);
+    const broadWithSteps = broadList.body.tasks.find((t: any) => t.task_id === taskId);
+    const broadPlain = broadList.body.tasks.find((t: any) => t.task_id === plainTaskId);
+    expect(broadWithSteps.stage).toBe("responding");
+    expect(broadWithSteps.step_count).toBe(4);
+    expect(broadWithSteps.stage_steps).toHaveLength(3);
+    expect(OVERLAY_KEYS.filter((k) => k in broadPlain)).toEqual([]);
+
+    // Terminal transition (send_reply -> replied) evicts cache and removes ALL overlay keys from both endpoints
+    const replyRes = await mcpTool(nodeXToken, "send_reply", { in_reply_to: taskId, text: "done #6059" });
+    expect(replyRes.ok).toBe(true);
+    expect(getTaskStageMemoryEntry(netA, taskId)).toBeNull();
+
+    const listAfterReply = await api(ownerAToken, "GET", `/api/tasks?task_id=${encodeURIComponent(taskId)}&skip_stats=1`);
+    const detailAfterReply = await api(ownerAToken, "GET", `/api/tasks/${encodeURIComponent(taskId)}`);
+    expect(listAfterReply.status).toBe(200);
+    expect(detailAfterReply.status).toBe(200);
+    expect(listAfterReply.body.tasks[0].status).toBe("replied");
+    expect(detailAfterReply.body.task.status).toBe("replied");
+    expect(OVERLAY_KEYS.filter((k) => k in listAfterReply.body.tasks[0])).toEqual([]);
+    expect(OVERLAY_KEYS.filter((k) => k in detailAfterReply.body.task)).toEqual([]);
+  });
 });
