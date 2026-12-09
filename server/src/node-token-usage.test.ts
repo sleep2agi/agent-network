@@ -17,6 +17,7 @@ import {
   normalizeUsage,
   readTokenUsage,
   reportTokenUsage,
+  sumTokenUsage,
   NODE_TOKEN_USAGE_COLUMNS,
 } from './node-token-usage';
 
@@ -96,32 +97,71 @@ describe("#3952 节点 Token 审计", () => {
     expect(norm?.turns).toBeNull();
     expect(norm?.costUsd).toBeNull();
   });
+
+  test("#6046 单节点 nodeId 过滤与 sumTokenUsage 汇总（保持网络隔离与 cache 隔离）", () => {
+    cleanup();
+    const hour = currentHourUtc();
+    reportTokenUsage({ networkId: net, nodeId: nodeA, hour, model: 'm1', inputTokens: 120, outputTokens: 30, cacheReadTokens: 4000, costUsd: 0.12 });
+    reportTokenUsage({ networkId: net, nodeId: nodeB, hour, model: 'm2', inputTokens: 500, outputTokens: 100, cacheReadTokens: 9000, costUsd: 0.55 });
+    const onlyA = readTokenUsage(net, 24, { nodeId: nodeA });
+    expect(onlyA.length).toBe(1);
+    expect(onlyA[0].node_id).toBe(nodeA);
+    expect(onlyA[0].total_tokens).toBe(150);
+    expect(sumTokenUsage(onlyA)).toEqual({
+      input_tokens: 120,
+      output_tokens: 30,
+      cache_read_tokens: 4000,
+      total_tokens: 150,
+      cost_usd: 0.12,
+    });
+    // 跨网或不存在的 node_id 返回空数组
+    expect(readTokenUsage(net, 24, { nodeId: 'n_other_net' })).toEqual([]);
+  });
 });
 
-// #3950 —— 覆盖率分母：让「只有一行」不被读成「只有一个节点在干活」。
+// #3950 / #6046 —— 覆盖率分母：让「只有一行」不被读成「只有一个节点在干活」。
 import { reportsTokenUsage, tokenUsageCoverage } from "./node-token-usage";
 
-describe("#3950 覆盖率分母", () => {
-  test("版本判定：>= .180 会报；旧版本不会；解析不出返回 null（不猜）", () => {
+describe("#3950 / #6046 覆盖率分母", () => {
+  test("版本判定：正式 SemVer >= 2.5.0 及 2.5.0-preview.180+ 会报；< .180 不会；非 2.5+ 线或未知返回 null", () => {
+    // 正式版与 >2.5.0 预发版（#6046 修复）
+    expect(reportsTokenUsage("2.5.0")).toBe(true);
+    expect(reportsTokenUsage("2.5.0+build.1")).toBe(true);
+    expect(reportsTokenUsage("2.5.1")).toBe(true);
+    expect(reportsTokenUsage("2.5.1-preview.1")).toBe(true);
+    expect(reportsTokenUsage("2.6.0")).toBe(true);
+    expect(reportsTokenUsage("2.6.0-rc.1")).toBe(true);
+    expect(reportsTokenUsage("3.0.0")).toBe(true);
+    // 2.5.0-preview 边界
+    expect(reportsTokenUsage("2.5.0-preview.247")).toBe(true);
     expect(reportsTokenUsage("2.5.0-preview.181")).toBe(true);
     expect(reportsTokenUsage("2.5.0-preview.180")).toBe(true);
+    expect(reportsTokenUsage("2.5.0-preview.179")).toBe(false);
     expect(reportsTokenUsage("2.5.0-preview.164")).toBe(false);
+    // 非 2.5+ 线（如 agent-network@2.3.0、2.4.x）或未知 prerelease/格式 ⇒ null（不猜）
+    expect(reportsTokenUsage("2.5.0-alpha.1")).toBeNull();
     expect(reportsTokenUsage("2.4.1-preview.9")).toBeNull();
+    expect(reportsTokenUsage("2.3.0")).toBeNull();
     expect(reportsTokenUsage("")).toBeNull();
     expect(reportsTokenUsage(null)).toBeNull();
   });
 
-  test("分母三数：reporting / capable / 未知版本各自独立", () => {
+  test("分母三数：reporting / capable / 未知版本各自独立（含 2.5.0 / 2.5.1 正式版）", () => {
     const rows = [
-      { version: "2.5.0-preview.181" }, { version: "2.5.0-preview.164" },
-      { version: "2.5.0-preview.146" }, { version: "codex-app-server" },
+      { version: "2.5.0" },
+      { version: "2.5.1" },
+      { version: "2.5.0-preview.181" },
+      { version: "2.5.0-preview.179" },
+      { version: "2.5.0-preview.164" },
+      { version: "2.3.0" },
+      { version: "codex-app-server" },
       { version: null },
     ];
-    const cov = tokenUsageCoverage("net_x", 1, () => rows);
-    expect(cov.reporting_nodes).toBe(1);
-    expect(cov.capable_nodes).toBe(1);
-    expect(cov.sessions_with_version).toBe(3);
-    expect(cov.sessions_without_known_version).toBe(2);
+    const cov = tokenUsageCoverage("net_x", 2, () => rows);
+    expect(cov.reporting_nodes).toBe(2);
+    expect(cov.capable_nodes).toBe(3);
+    expect(cov.sessions_with_version).toBe(5);
+    expect(cov.sessions_without_known_version).toBe(3);
     // 镜像：capable 只统计「能解析且 >= 阈值」，不等于 sessions_with_version
     expect(cov.capable_nodes).toBeLessThan(cov.sessions_with_version);
   });
