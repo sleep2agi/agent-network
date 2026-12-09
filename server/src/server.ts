@@ -165,7 +165,15 @@ import { SOURCE_DIRECTORY_CAPABILITY } from "./contracts/session-source-director
 import { SOURCE_FORK_CAPABILITY } from "./contracts/session-source-transport.js";
 import { SOURCE_DELIVERY_CAPABILITY } from "./contracts/session-source-delivery.js";
 import { PROJECT_CREATE_CAPABILITY, SESSION_ATTACH_CAPABILITY } from "./contracts/session-project-create.js";
-import { readTokenUsage, sumTokenUsage, tokenUsageCoverage } from "./node-token-usage.js";
+import {
+  readTokenUsage,
+  readTokenUsageByDepartment,
+  readTokenUsageByModel,
+  readTokenUsageDailySeries,
+  readTokenUsageHourly24h,
+  sumTokenUsage,
+  tokenUsageCoverage,
+} from "./node-token-usage.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
 import { requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
@@ -8531,6 +8539,13 @@ return Bun.serve({
         }
         return out;
       })() : undefined;
+      const includeSeriesParam = (url.searchParams.get("include_series") ?? "").trim().toLowerCase();
+      const includeSeries = includeSeriesParam === "1" || includeSeriesParam === "true";
+      const rawSeriesDays = url.searchParams.get("series_days") ?? url.searchParams.get("days");
+      const parsedSeriesDays = rawSeriesDays !== null && rawSeriesDays.trim() !== "" ? Number(rawSeriesDays) : 30;
+      const seriesDays = Number.isFinite(parsedSeriesDays) ? Math.max(1, Math.min(90, Math.floor(parsedSeriesDays))) : 30;
+      const includeBreakdownParam = (url.searchParams.get("include_breakdown") ?? "").trim().toLowerCase();
+      const includeBreakdown = includeBreakdownParam === "1" || includeBreakdownParam === "true";
       return withCors(req, Response.json({
         ok: true, network_id: netId, since_hours: sinceHours,
         ...(filterNodeId ? { node_id: filterNodeId } : {}),
@@ -8538,6 +8553,14 @@ return Bun.serve({
         note: nodes.length ? undefined : "这个窗口里没有任何节点上报过 token 用量（不是「用量为 0」）",
         nodes, totals,
         ...(windows ? { windows } : {}),
+        ...(includeSeries ? {
+          hourly_24h: readTokenUsageHourly24h(netId, readOpts),
+          daily_30d: readTokenUsageDailySeries(netId, seriesDays, readOpts),
+        } : {}),
+        ...(includeBreakdown ? {
+          by_model: readTokenUsageByModel(netId, sinceHours, readOpts),
+          by_department: readTokenUsageByDepartment(netId, sinceHours, readOpts),
+        } : {}),
         // #3950 —— 分母。只有 1 行时，读表的人必须能分清「只有 1 台在干活」还是「只有 1 台有这能力」。
         coverage: tokenUsageCoverage(netId, nodes.length, (sql: string, ...params: any[]) => db.all(sql, ...params)),
       }));
