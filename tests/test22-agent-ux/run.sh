@@ -96,7 +96,7 @@ echo ""
 
 echo "A2. agent-node -v..."
 VERSION_OUT=$(agent-node -v 2>&1 || true)
-echo "$VERSION_OUT" | grep -qE '^agent-node v2\.[0-9]+\.[0-9]+-preview\.[0-9]+' && pass "agent-node version shown" || fail "agent-node version missing"
+echo "$VERSION_OUT" | grep -qE '^agent-node v2\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$' && pass "agent-node version shown" || fail "agent-node version missing"
 echo ""
 
 echo "A3. agent-node startup output with user/network..."

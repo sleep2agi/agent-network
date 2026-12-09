@@ -35,7 +35,7 @@ for (const [budget, expected] of [[100, "timed out after 100ms"], [3000, "T812 r
   const output = `${r.stdout}${r.stderr}`;
   assert.equal(r.status, 1, output);
   assert.ok(output.includes(expected), output);
-  if (budget === 100) assert.match(output, /npx -y @sleep2agi\/agent-node@\d+\.\d+\.\d+-preview\.\d+ --print-entrypoint/);
+  if (budget === 100) assert.match(output, /npx -y @sleep2agi\/agent-node@\d+\.\d+\.\d+(?:-preview\.\d+)? --print-entrypoint/);
   else assert.ok(!output.includes("timed out"), output);
   const seen = JSON.parse(readFileSync(npxLog, "utf8"));
   assert.equal(seen.proxy, env.HTTPS_PROXY);

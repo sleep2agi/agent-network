@@ -30,29 +30,60 @@ import sqlite3
 import sys
 from collections import Counter
 
-FAMILY_PATTERNS = (
-    (re.compile(r"^2\.5\.0-preview\.(\d+)$"), "agent-node"),
-    (re.compile(r"^1\.20\.12-alpha\.(\d+)$"), "desktop-alpha"),
-)
+AGENT_NODE_RE = re.compile(r"^(2)\.(\d+)\.(\d+)(?:-preview\.(\d+))?$")
+DESKTOP_ALPHA_RE = re.compile(r"^1\.20\.12-alpha\.(\d+)$")
+
+# SemVer 2.0.0 §11 排序键：(major, minor, patch, is_stable, preview_num)
+# 同 core 时正式版 (is_stable=1) 恒大于任何 preview (is_stable=0)。
+VersionRank = tuple[int, int, int, int, int]
 
 
-def classify(version: str) -> tuple[str, int | None]:
-    """→ (族名, 序号)。认不出的族给 ("other", None) —— 不猜。"""
-    for pattern, name in FAMILY_PATTERNS:
-        m = pattern.match(version or "")
-        if m:
-            return name, int(m.group(1))
+def classify(version: str) -> tuple[str, VersionRank | None]:
+    """→ (族名, SemVer 排序键)。认不出的族给 ("other", None) —— 不猜。"""
+    v = (version or "").strip()
+    m = AGENT_NODE_RE.match(v)
+    if m:
+        major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if m.group(4) is None:
+            return "agent-node", (major, minor, patch, 1, 0)
+        return "agent-node", (major, minor, patch, 0, int(m.group(4)))
+    m = DESKTOP_ALPHA_RE.match(v)
+    if m:
+        return "desktop-alpha", (1, 20, 12, 0, int(m.group(1)))
     return "other", None
+
+
+def selftest() -> int:
+    checks = [
+        ("2.5.0-preview.166 -> agent-node", classify("2.5.0-preview.166") == ("agent-node", (2, 5, 0, 0, 166))),
+        ("2.5.0 -> agent-node (stable)", classify("2.5.0") == ("agent-node", (2, 5, 0, 1, 0))),
+        ("2.5.1 -> agent-node (stable)", classify("2.5.1") == ("agent-node", (2, 5, 1, 1, 0))),
+        ("2.5.0 > 2.5.0-preview.999", classify("2.5.0")[1] > classify("2.5.0-preview.999")[1]),  # type: ignore[operator]
+        ("2.5.1 > 2.5.0", classify("2.5.1")[1] > classify("2.5.0")[1]),  # type: ignore[operator]
+        ("2.5.0 >= min_preview(166)", classify("2.5.0")[1] >= (2, 5, 0, 0, 166)),  # type: ignore[operator]
+        ("2.4.9 < min_preview(166)", classify("2.4.9")[1] < (2, 5, 0, 0, 166)),  # type: ignore[operator]
+        ("desktop-alpha stays separate", classify("1.20.12-alpha.5") == ("desktop-alpha", (1, 20, 12, 0, 5))),
+        ("unknown stays other", classify("0.0.0-custom") == ("other", None)),
+    ]
+    bad = [name for name, ok in checks if not ok]
+    for name, ok in checks:
+        print(f"  {'ok  ' if ok else 'FAIL'} {name}")
+    print(f"selftest: {len(checks) - len(bad)}/{len(checks)} ok")
+    return 1 if bad else 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--db", default=os.path.expanduser("~/.commhub/commhub.db"))
     ap.add_argument("--since", default="2026-10-29", help="只看这个时刻之后还活着的 session")
     ap.add_argument("--min-preview", type=int, default=166,
-                    help="agent-node 的最低可接受 preview 序号")
+                    help="agent-node 的最低可接受 2.5.0-preview 序号（正式版 2.5.0+ 恒满足）")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
 
     if not os.path.exists(args.db):
         print(f"✗ 找不到 {args.db}", file=sys.stderr)
@@ -66,18 +97,19 @@ def main() -> int:
     ))
     con.close()
 
+    min_rank: VersionRank = (2, 5, 0, 0, args.min_preview)
     fam_counts: Counter[str] = Counter()
-    an_rows: list[tuple[str, str, int | None, str]] = []
+    an_rows: list[tuple[str, str, VersionRank | None, str]] = []
     for alias, version, seen in rows:
-        fam, num = classify(version or "")
+        fam, rank = classify(version or "")
         fam_counts[fam] += 1
         if fam == "agent-node":
-            an_rows.append((alias, version or "", num, seen or ""))
+            an_rows.append((alias, version or "", rank, seen or ""))
 
-    old = sorted((r for r in an_rows if (r[2] is None or r[2] < args.min_preview)),
-                 key=lambda r: (r[2] is not None, r[2] or -1))
-    new = sorted((r for r in an_rows if r[2] is not None and r[2] >= args.min_preview),
-                 key=lambda r: -(r[2] or 0))
+    old = sorted((r for r in an_rows if (r[2] is None or r[2] < min_rank)),
+                 key=lambda r: (r[2] is not None, r[2] or (0, 0, 0, 0, -1)))
+    new = sorted((r for r in an_rows if r[2] is not None and r[2] >= min_rank),
+                 key=lambda r: r[2] or (0, 0, 0, 0, 0), reverse=True)
 
     if args.json:
         print(json.dumps({

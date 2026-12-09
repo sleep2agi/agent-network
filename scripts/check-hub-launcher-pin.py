@@ -39,62 +39,89 @@ LAUNCHER = ROOT / "deploy" / "hub" / "hub-daemon.sh"
 CLI = ROOT / "agent-network" / "bin" / "cli.ts"
 
 
-def launcher_preview(text: str):
-    """从 RUNTIME_DIR 行里取 previewMM 的 MM。取不到返回 None(而不是猜)。"""
-    m = re.search(r'^RUNTIME_DIR=.*runtime-v\d+-preview(\d+)', text, re.M)
-    return m.group(1) if m else None
+def launcher_version(text: str):
+    """从 RUNTIME_DIR 行里取归一化版本标识（`preview.<MM>` 或干净 SemVer `X.Y.Z`）。
+
+    取不到返回 None（而不是猜）。支持：
+      - `runtime-vNN-previewMM`          -> `preview.MM`
+      - `runtime-vNN-X.Y.Z` / `runtime-X.Y.Z` -> `X.Y.Z`
+      - `runtime-vNN-X.Y.Z-preview.MM`   -> `preview.MM`
+    """
+    m = re.search(r'^RUNTIME_DIR=.*runtime-v\d+-preview(\d+)(?:[/"]|$)', text, re.M)
+    if m:
+        return f"preview.{m.group(1)}"
+    m = re.search(r'^RUNTIME_DIR=.*runtime-(?:v\d+-)?v?(\d+\.\d+\.\d+)(?:-preview\.(\d+))?(?:[/"]|$)', text, re.M)
+    if m:
+        return f"preview.{m.group(2)}" if m.group(2) is not None else m.group(1)
+    return None
 
 
-def pinned_preview(text: str):
-    """从 PINNED_SERVER_VERSION 取 -preview.MM 的 MM。"""
-    m = re.search(r'const PINNED_SERVER_VERSION\s*=\s*"[\d.]+-preview\.(\d+)"', text)
-    return m.group(1) if m else None
+def pinned_version(text: str):
+    """从 PINNED_SERVER_VERSION 取归一化版本标识（`preview.<MM>` 或干净 SemVer `X.Y.Z`）。"""
+    m = re.search(r'const PINNED_SERVER_VERSION\s*=\s*"(\d+\.\d+\.\d+)(?:-preview\.(\d+))?"', text)
+    if not m:
+        return None
+    return f"preview.{m.group(2)}" if m.group(2) is not None else m.group(1)
 
 
-SELFTEST_EXPECTED = 4
+# Backward-compatible aliases
+launcher_preview = launcher_version
+pinned_preview = pinned_version
+
+
+SELFTEST_EXPECTED = 7
 
 
 def selftest(quiet: bool = False) -> int:
-    """四个提取用例 —— 这门的全部逻辑就是两个正则，抽不到值时它**必须红而不是绿**。
+    """提取自检 —— 这门的全部逻辑就是两个正则，抽不到值时它**必须红而不是绿**。
 
     为什么必须有自检：改一次命名规则（`runtime-vNN-previewMM` → 别的形状）就会让两个
-    提取函数同时返回 None，而「None vs None」看起来像「一致」。这里把「取不到」钉死。
+    提取函数同时返回 None，而「None vs None」看起来像「一致」。这里把「取不到」钉死，
+    同时覆盖预览版与干净 SemVer 正式版（如 `0.9.0`）。
     """
-    fails = 0
+    fails: list[str] = []
     ran = 0
 
-    ran += 1
-    got = launcher_preview('RUNTIME_DIR="/x/runtime-v21-preview230/node_modules"\n')
-    ok = got == "230"
-    if not ok: fails.append(f"launcher 正常行应得 230，实际 {got!r}")
-    elif not quiet: print("✓ selftest launcher 正常行 ⇒ 230")
+    def check(desc: str, got, expected) -> None:
+        nonlocal ran
+        ran += 1
+        if got != expected:
+            fails.append(f"{desc} 应得 {expected!r}，实际 {got!r}")
+        elif not quiet:
+            print(f"✓ selftest {desc} ⇒ {expected!r}")
 
-    ran += 1
-    got = launcher_preview('RUNTIME_DIR="/x/runtime-v21/node_modules"\n')
-    ok = got is None
-    if not ok: fails.append(f"launcher 无 preview 段应得 None，实际 {got!r}")
-    elif not quiet: print("✓ selftest launcher 无 preview 段 ⇒ None（不是猜 0）")
-
-    ran += 1
-    got = pinned_preview('const PINNED_SERVER_VERSION = "0.9.0-preview.231";\n')
-    ok = got == "231"
-    if not ok: fails.append(f"pinned 正常行应得 231，实际 {got!r}")
-    elif not quiet: print("✓ selftest pinned 正常行 ⇒ 231")
-
-    ran += 1
-    got = pinned_preview('const PINNED_SERVER_VERSION = "0.9.0";\n')
-    ok = got is None
-    if not ok: fails.append(f"pinned 无 preview 段应得 None，实际 {got!r}")
-    elif not quiet: print("✓ selftest pinned 无 preview 段 ⇒ None")
+    check("launcher preview 行",
+          launcher_version('RUNTIME_DIR="/x/runtime-v21-preview230/node_modules"\n'),
+          "preview.230")
+    check("launcher 正式版(带 vNN 前缀)行",
+          launcher_version('RUNTIME_DIR="/x/runtime-v36-0.9.0/node_modules"\n'),
+          "0.9.0")
+    check("launcher 正式版(裸版本)行",
+          launcher_version('RUNTIME_DIR="$HUB_HOME/.commhub/runtime-0.9.0"\n'),
+          "0.9.0")
+    check("launcher 无版本段(防静默 None==None)",
+          launcher_version('RUNTIME_DIR="/x/runtime-v21/node_modules"\n'),
+          None)
+    check("pinned preview 行",
+          pinned_version('const PINNED_SERVER_VERSION = "0.9.0-preview.231";\n'),
+          "preview.231")
+    check("pinned 正式版行",
+          pinned_version('const PINNED_SERVER_VERSION = "0.9.0";\n'),
+          "0.9.0")
+    check("pinned 非法后缀(fail-closed)",
+          pinned_version('const PINNED_SERVER_VERSION = "0.9.0-unknown";\n'),
+          None)
 
     if ran != SELFTEST_EXPECTED:
         print(f"✗ 自检用例数应为 {SELFTEST_EXPECTED}，实际 {ran}", file=sys.stderr)
         return 1
     if fails:
         print("✗ 自检失败：", file=sys.stderr)
-        for f in fails: print(f"    · {f}", file=sys.stderr)
+        for f in fails:
+            print(f"    · {f}", file=sys.stderr)
         return 1
-    if not quiet: print(f"✓ selftest {ran}/{ran} 通过")
+    if not quiet:
+        print(f"✓ selftest {ran}/{ran} 通过")
     return 0
 
 
@@ -112,31 +139,31 @@ def main() -> int:
         return 1
 
     lt, ct = LAUNCHER.read_text(), CLI.read_text()
-    lp, pp = launcher_preview(lt), pinned_preview(ct)
+    lv, pv = launcher_version(lt), pinned_version(ct)
 
     # 🔴 取不到就红,不当成"通过"。一个取不到值的检查和一个通过的检查
     #    在退出码上一模一样 —— 这正是要防的。
-    if lp is None:
+    if lv is None:
         print(f"::error::在 {LAUNCHER.relative_to(ROOT)} 里找不到 "
-              f"`RUNTIME_DIR=...runtime-vNN-previewMM` 形态的行。"
+              f"`RUNTIME_DIR=...runtime-vNN-previewMM` 或 `runtime-(vNN-)X.Y.Z` 形态的行。"
               f"改了命名规则就要同步改这道门,别让它静默变成 no-op。")
         return 1
-    if pp is None:
+    if pv is None:
         print(f"::error::在 {CLI.relative_to(ROOT)} 里找不到 "
-              f"`const PINNED_SERVER_VERSION = \"...-preview.MM\"`。")
+              f"`const PINNED_SERVER_VERSION = \"X.Y.Z[-preview.MM]\"`。")
         return 1
 
-    print(f"launcher RUNTIME_DIR → preview{lp}")
-    print(f"PINNED_SERVER_VERSION → preview.{pp}")
+    print(f"launcher RUNTIME_DIR → {lv}")
+    print(f"PINNED_SERVER_VERSION → {pv}")
 
-    if lp != pp:
-        print(f"::error::仓库内部不一致:启动器起的是 preview{lp},而仓库声明的 hub 版本是 preview.{pp}。")
+    if lv != pv:
+        print(f"::error::仓库内部不一致:启动器起的是 {lv},而仓库声明的 hub 版本是 {pv}。")
         print("  照仓库部署会起一个和 PINNED_SERVER_VERSION 不同的 hub。")
-        print(f"  修法:把 {LAUNCHER.relative_to(ROOT)} 的 RUNTIME_DIR 改成 ...-preview{pp},")
+        print(f"  修法:把 {LAUNCHER.relative_to(ROOT)} 的 RUNTIME_DIR 更新到与 {pv} 一致,")
         print("        并在它上方的升级记录里加一行(那段记录是回滚时唯一的线索,别省)。")
         return 1
 
-    print(f"✅ 一致(preview{lp})。")
+    print(f"✅ 一致({lv})。")
     print("🔴 注意:这只说明**仓库内部**自洽。它不检查生产机器上那份 —— CI 看不到生产。")
     print("   判断生产实际版本:该机器的 ~/.local/bin/hub-daemon.sh 或 curl /health。")
     return 0
