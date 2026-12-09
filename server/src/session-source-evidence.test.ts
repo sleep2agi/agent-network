@@ -35,6 +35,7 @@ let forkPosts = 0, loseForkResponse = false, busy = false, busyDelivery = "";
 let nativeSessionSerial = 0;
 let omitSessionModel = false, omitDefaultModel = false;
 const calls: string[] = [];
+const profileRegistrations: boolean[] = [];
 let sourceTransport = createSessionSourceTransport({ enabled: true });
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
   const u = new URL(r.url); calls.push(`${r.method} ${u.pathname}`);
@@ -43,8 +44,10 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
     const token = r.headers.get("authorization")?.replace(/^Bearer /, ""), a = resolveToken(token ?? "");
     if (!a) return new Response("", { status: 401 });
     const body: any = await r.json();
-    await registerFromPrivateProfile({ token, network_id: selection.network_id, alias: body.alias,
+    const ok = await registerFromPrivateProfile({ token, network_id: selection.network_id, alias: body.alias,
       node_id: body.node_id, sessionId: body.session_id });
+    profileRegistrations.push(ok);
+    if (!ok) return Response.json({ ok: false }, { status: 500 });
     return Response.json({ ok: true });
   }
   if (u.pathname === "/mcp" && r.method === "POST") {
@@ -53,7 +56,9 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
     const body: any = await r.json();
     if (body.params?.name === "report_status") {
       const b = body.params.arguments;
-      await registerFromPrivateProfile({ token, network_id: selection.network_id, alias: b.alias, node_id: b.node_id, sessionId: b.session_id });
+      const ok = await registerFromPrivateProfile({ token, network_id: selection.network_id, alias: b.alias, node_id: b.node_id, sessionId: b.session_id });
+      profileRegistrations.push(ok);
+      if (!ok) return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: false }) }] } });
     }
     return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true, sessions: [] }) }] } });
   }
@@ -95,7 +100,7 @@ beforeAll(() => {
 });
 beforeEach(() => {
   omitSessionModel = false; omitDefaultModel = false;
-  version = "2.0.22"; sessionDirectory = project; sessionId = "ses_Selected"; authGate = true; redirect = false; large = false; calls.length = 0;
+  version = "2.0.22"; sessionDirectory = project; sessionId = "ses_Selected"; authGate = true; redirect = false; large = false; calls.length = 0; profileRegistrations.length = 0;
   forkPosts = 0; loseForkResponse = false; busy = false; busyDelivery = "";
   for (const p of [project, join(project, ".anet"), join(project, ".anet", "nodes"), nodeDir]) chmodSync(p, 0o700);
   writeFileSync(join(nodeDir, "config.json"), JSON.stringify({ node_id: "n_source", network_id: selection.network_id,
@@ -544,7 +549,11 @@ test("fork with absent native Session model uses scoped catalog default; absent 
     expect(forkPosts).toBe(before);
   }
 });
-async function registerFromPrivateProfile(config: any) {
+// Returns whether report_status succeeded without calling expect() directly:
+// the mock HTTP server invokes this per incoming report_status/register request
+// (which can arrive 1+ times for a live child), so keeping assertions outside
+// the server callback keeps Bun's expect() count deterministic across runs.
+async function registerFromPrivateProfile(config: any): Promise<boolean> {
   const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
   const { registerTools } = await import("./tools");
   const a = resolveToken(config.token)!;
@@ -556,7 +565,7 @@ async function registerFromPrivateProfile(config: any) {
   try {
     const response = await handlers.report_status({ resume_id: `reg_${config.node_id}`, alias: config.alias,
       node_id: config.node_id, session_id: config.sessionId, status: "idle", agent: "source-fixture" });
-    expect(JSON.parse(response.content[0].text).ok !== false).toBe(true);
+    return JSON.parse(response.content[0].text).ok !== false;
   } finally { await mcp.close(); }
 }
 
@@ -580,7 +589,7 @@ test("real child token metadata -> one-shot source payload -> private profile ->
       expect(cfg.token === payload.child_token).toBe(true);
       expect(cfg.sessionId).toBe(p.outcome.session_id!); expect(cfg.node_id).toBe(payload.child_node_id);
       expect(statSync(input.configPath).mode & 0o777).toBe(0o600);
-      await registerFromPrivateProfile(cfg);
+      expect(await registerFromPrivateProfile(cfg)).toBe(true);
     }, confirmRegistration: async (id, token) => p.delivery.confirmRegistration(req(token), id) });
   const srcReq = payload.execution.evidence.request;
   db.run("UPDATE nodes SET department_id='dep_fork_parent' WHERE node_id=?1 AND network_id=?2", [srcReq.source_node_id, srcReq.network_id]);
@@ -646,7 +655,7 @@ test("lost registration ACK leaves a durable no-relaunch claim and revokes unkno
   let launches = 0;
   const makeWorker = () => createSessionSourceProfileWorker({ enabled: true, capability: SOURCE_DELIVERY_CAPABILITY,
     daemonWorkDir: daemonDir, bindingHome: mkdtempSync(join(root, "binding-home-")), hubUrl: "http://isolated.invalid", reader: p.reader,
-    launch: async input => { launches++; await registerFromPrivateProfile(JSON.parse(readFileSync(input.configPath, "utf8"))); },
+    launch: async input => { launches++; expect(await registerFromPrivateProfile(JSON.parse(readFileSync(input.configPath, "utf8")))).toBe(true); },
     confirmRegistration: async () => false });
   const outcomes = await Promise.all([makeWorker().run(payload), makeWorker().run(payload)]);
   expect(outcomes.every(v => v.status !== "registration_confirmed")).toBe(true);
@@ -679,6 +688,8 @@ test("default concrete launcher spawns isolated synthetic child using real share
     expect(recoverSourceResumeLaunch(config).session_id).toBe(payload.session_id);
     expect(forkPosts).toBe(before);
   } finally { await child?.stop(); }
+  expect(profileRegistrations.length).toBeGreaterThanOrEqual(1);
+  expect(profileRegistrations.every(Boolean)).toBe(true);
   expect(await p.reader.recheck(payload.execution.evidence.lease_id)).toBe(true); // source/Server retained
 });
 
@@ -725,6 +736,8 @@ test("actual anet CLI -> exact paired agent-node CLI -> shared V2 resume -> real
     expect(await worker.stopChild(id)).toBe(true);
     expect(() => process.kill(health.pid, 0)).toThrow();
   } finally { await worker.stopChild(id); rmSync(prefix, { recursive: true, force: true }); }
+  expect(profileRegistrations.length).toBeGreaterThanOrEqual(1);
+  expect(profileRegistrations.every(Boolean)).toBe(true);
   expect(await p.reader.recheck(payload.execution.evidence.lease_id)).toBe(true);
 }, 20_000);
 
@@ -770,6 +783,8 @@ test("HTTP source-fork human queue -> frozen daemon poll/read/recheck/execute/de
     expect((await api(human.token, "", { ...value("transport-success"), child_name: "different" })).status).toBe(409);
     expect(db.get<{ status: string }>("SELECT status FROM node_create_requests WHERE request_id=(SELECT admission_request_id FROM session_source_executions WHERE execution_id=(SELECT execution_id FROM session_source_transports WHERE request_id=?1))", id)?.status).toBe("source_reserved");
   } finally { await worker.stop(); }
+  expect(profileRegistrations.length).toBeGreaterThanOrEqual(1);
+  expect(profileRegistrations.every(Boolean)).toBe(true);
 }, 15_000);
 
 test("HTTP source-fork refusals carry a diagnostic reason once source permissions are verified", async () => {
