@@ -141,6 +141,13 @@ export function verifyAdoptionProcess(
   // every node started through the CLI failed this check: it could not be adopted, and a remote
   // start of an adopted node came up and was then reported as failed.
   if (readLaunchedByCliVersion(evidence.env) !== undefined) launcherKeys.add(LAUNCHED_BY_CLI_VERSION_ENV);
+  // `anet node start` also passes a launcher-to-node vault-delegation handshake bound to this exact
+  // node_id (`ANET_SCOPED_SECRETS_DELEGATED=<node_id>`). Although agent-node scrubs it from
+  // `process.env` at startup, Linux `/proc/<pid>/environ` retains the initial execve environment.
+  // Wave it through ONLY when it matches this exact verified node_id (never `"1"` or another node).
+  if (evidence.env.ANET_SCOPED_SECRETS_DELEGATED === identity.nodeId) {
+    launcherKeys.add("ANET_SCOPED_SECRETS_DELEGATED");
+  }
   const missing = Object.keys(evidence.env).filter(key => !launcherKeys.has(key) && evidence.env[key] !== opts.reproducibleEnv[key]);
   if (missing.length) refuse(`adopt_env_not_reproducible:${missing.sort().join(",")}`);
   return tmux ? "tmux" : "bare";

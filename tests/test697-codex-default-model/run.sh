@@ -1324,13 +1324,13 @@ if [[ "${TEST697_SKIP_MUTATIONS:-0}" != "1" ]]; then
     probe_explicit_runtime_models
   run_mutation persisted-runtime-model-ignored L7e \
     "$ROOT/agent-node/src/cli.ts" \
-    'const MODEL = opts.model || process.env.MODEL || fileConfig.model;' \
-    'const MODEL = opts.model || process.env.MODEL;' \
+    'let MODEL = opts.model || process.env.MODEL || fileConfig.model;' \
+    'let MODEL = opts.model || process.env.MODEL;' \
     probe_explicit_runtime_models
   run_mutation environment-runtime-model-ignored L7f \
     "$ROOT/agent-node/src/cli.ts" \
-    'const MODEL = opts.model || process.env.MODEL || fileConfig.model;' \
-    $'delete process.env.MODEL;\nconst MODEL = opts.model || process.env.MODEL || fileConfig.model;' \
+    'let MODEL = opts.model || process.env.MODEL || fileConfig.model;' \
+    $'delete process.env.MODEL;\nlet MODEL = opts.model || process.env.MODEL || fileConfig.model;' \
     probe_env_runtime_models
   run_mutation non-codex-runtime-default-injected L7g \
     "$ROOT/agent-node/src/cli.ts" \

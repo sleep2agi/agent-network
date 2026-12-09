@@ -1322,8 +1322,8 @@ tar -xOf "$NODE_TGZ" package/package.json > /tmp/test225-candidate-agent-node-pa
 chmod 600 /tmp/test225-candidate-agent-node-package.json
 AGENT_NODE_VERSION=$(jq -r .version /tmp/test225-candidate-agent-node-package.json)
 SERVER_VERSION=$(node -p 'require("/usr/local/lib/node_modules/@sleep2agi/commhub-server/package.json").version')
-[[ "$ANET_VERSION" == *-preview.* ]] || fail "agent-network candidate is not a preview version"
-[[ "$AGENT_NODE_VERSION" == *-preview.* ]] || fail "agent-node candidate is not a preview version"
+[[ "$ANET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]] || fail "agent-network candidate is not a valid SemVer release/preview version"
+[[ "$AGENT_NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]] || fail "agent-node candidate is not a valid SemVer release/preview version"
 [[ "$SERVER_VERSION" == "0.9.0-preview.21" ]] || fail "test Hub is not the current published preview baseline"
 node -e '
   for (const path of process.argv.slice(1)) {

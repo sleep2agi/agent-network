@@ -29,6 +29,7 @@ HUB_PID=""
 NODE_PID=""
 CODEX_PIDS=()
 CLI_SRC="$REPO/agent-node/src/cli.ts"
+SYNC_SRC="$REPO/agent-node/src/runtime/team-skills-sync.ts"
 stop_group() {
   local pid="${1:-}"
   [[ -n "$pid" ]] || return 0
@@ -42,6 +43,7 @@ cleanup() {
   for pid in "${CODEX_PIDS[@]:-}"; do stop_group "$pid" || true; done
   stop_group "$HUB_PID" || true
   if [[ -f "$WORK/cli.ts.orig" ]]; then cp "$WORK/cli.ts.orig" "$CLI_SRC"; fi
+  if [[ -f "$WORK/team-skills-sync.ts.orig" ]]; then cp "$WORK/team-skills-sync.ts.orig" "$SYNC_SRC"; fi
 }
 trap cleanup EXIT
 
@@ -209,9 +211,11 @@ for log in "$WORK/codex-a.log" "$WORK/codex-b.log"; do
 done
 ok 'two codex homes link only their own skills dir'
 
-# 变异:只换掉那一行安装调用。先删掉已经链上的 team-echo,再重启,确认它不会回来。
+# 变异:拿掉启动时的全部团队技能链接调用（cli.ts 同步安装 + #5991 team-skills-sync 异步 relink）。
+# 先删掉已经链上的 team-echo,再重启,确认它不会回来。
 stop_node
 cp "$CLI_SRC" "$WORK/cli.ts.orig"
+cp "$SYNC_SRC" "$WORK/team-skills-sync.ts.orig"
 mutate drop-install "$CLI_SRC" env CLI_SRC="$CLI_SRC" node --input-type=module -e '
 import fs from "node:fs";
 const p = process.env.CLI_SRC;
@@ -220,6 +224,16 @@ const next = "  await Promise.resolve(); // board-team-skills-install\n";
 const text = fs.readFileSync(p, "utf8");
 const n = text.split(old).length - 1;
 if (n !== 1) { console.error("anchor count " + n); process.exit(1); }
+fs.writeFileSync(p, text.replace(old, next));
+'
+mutate drop-sync-relink "$SYNC_SRC" env SYNC_SRC="$SYNC_SRC" node --input-type=module -e '
+import fs from "node:fs";
+const p = process.env.SYNC_SRC;
+const old = "    await installTeamSkills(opts.runtime, opts.ctx, { log, warn });\n";
+const next = "    await Promise.resolve();\n";
+const text = fs.readFileSync(p, "utf8");
+const n = text.split(old).length - 1;
+if (n !== 1) { console.error("sync anchor count " + n); process.exit(1); }
 fs.writeFileSync(p, text.replace(old, next));
 '
 rm -f "$HOME/.claude/skills/team-echo"
