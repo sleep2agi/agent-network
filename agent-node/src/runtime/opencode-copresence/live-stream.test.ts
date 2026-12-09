@@ -461,7 +461,9 @@ describe("OpenCode copresence live stream (#6004)", () => {
     expect(start).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
     const branch = cli.slice(start, end);
-    expect(branch).toContain("onLiveEvent: (ev) => emitLiveStreamEventToBus(localStreamBus, ev, taskId)");
+    expect(branch).toContain("onLiveEvent: (ev) =>");
+    expect(branch).toContain("emitLiveStreamEventToBus(localStreamBus, ev, taskId)");
+    expect(branch).toContain("summarizeLiveStreamEventForRemoteStage(ev)");
   });
 
   test("end-to-end openVettedOpenCodeV2Copresence submit() streams SSE + history poll into localStreamBus without duplicates and aborts SSE on finish", async () => {

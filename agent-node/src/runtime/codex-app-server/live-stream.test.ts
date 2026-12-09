@@ -224,7 +224,9 @@ describe("Codex App-Server live stream (#6004)", () => {
     expect(fnStart).toBeGreaterThan(-1);
     expect(fnEnd).toBeGreaterThan(fnStart);
     const body = cli.slice(fnStart, fnEnd);
-    expect(body).toContain("onLiveEvent: (ev) => emitLiveStreamEventToBus(localStreamBus, ev, taskId)");
+    expect(body).toContain("onLiveEvent: (ev) =>");
+    expect(body).toContain("emitLiveStreamEventToBus(localStreamBus, ev, taskId)");
+    expect(body).toContain("summarizeLiveStreamEventForRemoteStage(ev)");
   });
 
   test("bindTurn clears per-turn dedup state on task_turn_rebound so reused item/call IDs emit cleanly (#6004)", async () => {
