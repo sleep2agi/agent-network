@@ -151,6 +151,291 @@ export function sumTokenUsage(nodes: readonly NodeTokenUsageRow[]): TokenUsageTo
   }), { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, total_tokens: 0, cost_usd: 0 });
 }
 
+function roundCostUsd(value: unknown): number {
+  const n = Number(value ?? 0);
+  return Number.isFinite(n) ? Number(n.toFixed(6)) : 0;
+}
+
+function cleanFilterNodeId(nodeId: string | null | undefined): string | null {
+  return typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : null;
+}
+
+export interface TokenUsageHourlyBucket {
+  hour: string;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number;
+}
+
+export interface TokenUsageDailyBucket {
+  date: string;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number;
+  active_nodes: number;
+}
+
+export interface TokenUsageByModelRow {
+  model: string;
+  node_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number;
+}
+
+export interface TokenUsageByDepartmentRow {
+  department_id: string | null;
+  department_name: string | null;
+  node_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number;
+}
+
+/**
+ * #6053 —— 最近 24 个连续 UTC 小时桶（无数据的空桶补 0，从旧到新排列，含当前 UTC 小时）。
+ * 严守 networkId 隔离，可选按单节点 nodeId 过滤；cache_read_tokens 单列不混入 total_tokens。
+ */
+export function readTokenUsageHourly24h(
+  networkId: string,
+  opts?: { nodeId?: string | null; nowMs?: number },
+): TokenUsageHourlyBucket[] {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const currentHourStartMs = Math.floor(nowMs / 3_600_000) * 3_600_000;
+  const hours: string[] = [];
+  for (let i = 23; i >= 0; i -= 1) {
+    hours.push(currentHourUtc(currentHourStartMs - i * 3_600_000));
+  }
+  const filterNodeId = cleanFilterNodeId(opts?.nodeId);
+  const params: any[] = [networkId, hours[0], hours[hours.length - 1]];
+  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND node_id = ?${params.length}`) : '';
+  const rows = db.all<{
+    hour: string;
+    input_tokens: number | string | null;
+    output_tokens: number | string | null;
+    cache_read_tokens: number | string | null;
+    cost_usd: number | string | null;
+  }>(
+    `SELECT hour,
+            SUM(input_tokens)      AS input_tokens,
+            SUM(output_tokens)     AS output_tokens,
+            SUM(cache_read_tokens) AS cache_read_tokens,
+            SUM(cost_usd)          AS cost_usd
+       FROM node_token_usage
+      WHERE network_id = ?1 AND hour >= ?2 AND hour <= ?3${nodeClause}
+      GROUP BY hour`,
+    ...params,
+  );
+  const byHour = new Map(rows.map((r) => [r.hour, r]));
+  return hours.map((hour) => {
+    const r = byHour.get(hour);
+    const input = Number(r?.input_tokens ?? 0);
+    const output = Number(r?.output_tokens ?? 0);
+    return {
+      hour,
+      input_tokens: input,
+      output_tokens: output,
+      total_tokens: input + output,
+      cache_read_tokens: Number(r?.cache_read_tokens ?? 0),
+      cost_usd: roundCostUsd(r?.cost_usd),
+    };
+  });
+}
+
+/**
+ * #6053 —— 最近 N 天（1..90，默认 30）连续 UTC 日桶（无数据补 0，从旧到新排列，含今日 UTC）。
+ * 支撑 GitHub Contribution 同款热力格子墙，同时返回当日有上报记录的去重活跃节点数 active_nodes。
+ */
+export function readTokenUsageDailySeries(
+  networkId: string,
+  days = 30,
+  opts?: { nodeId?: string | null; nowMs?: number },
+): TokenUsageDailyBucket[] {
+  const clampedDays = Number.isFinite(days) ? Math.max(1, Math.min(90, Math.floor(days))) : 30;
+  const nowMs = opts?.nowMs ?? Date.now();
+  const todayStartMs = Math.floor(nowMs / 86_400_000) * 86_400_000;
+  const dates: string[] = [];
+  for (let i = clampedDays - 1; i >= 0; i -= 1) {
+    dates.push(new Date(todayStartMs - i * 86_400_000).toISOString().slice(0, 10));
+  }
+  const filterNodeId = cleanFilterNodeId(opts?.nodeId);
+  const params: any[] = [networkId, `${dates[0]}T00`, `${dates[dates.length - 1]}T23`];
+  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND node_id = ?${params.length}`) : '';
+  const rows = db.all<{
+    date: string;
+    input_tokens: number | string | null;
+    output_tokens: number | string | null;
+    cache_read_tokens: number | string | null;
+    cost_usd: number | string | null;
+    active_nodes: number | string | null;
+  }>(
+    `SELECT SUBSTR(hour, 1, 10)  AS date,
+            SUM(input_tokens)      AS input_tokens,
+            SUM(output_tokens)     AS output_tokens,
+            SUM(cache_read_tokens) AS cache_read_tokens,
+            SUM(cost_usd)          AS cost_usd,
+            COUNT(DISTINCT node_id) AS active_nodes
+       FROM node_token_usage
+      WHERE network_id = ?1 AND hour >= ?2 AND hour <= ?3${nodeClause}
+      GROUP BY SUBSTR(hour, 1, 10)`,
+    ...params,
+  );
+  const byDate = new Map(rows.map((r) => [r.date, r]));
+  return dates.map((date) => {
+    const r = byDate.get(date);
+    const input = Number(r?.input_tokens ?? 0);
+    const output = Number(r?.output_tokens ?? 0);
+    return {
+      date,
+      input_tokens: input,
+      output_tokens: output,
+      total_tokens: input + output,
+      cache_read_tokens: Number(r?.cache_read_tokens ?? 0),
+      cost_usd: roundCostUsd(r?.cost_usd),
+      active_nodes: Number(r?.active_nodes ?? 0),
+    };
+  });
+}
+
+/**
+ * #6053 —— 按模型聚合（在 sinceHours 窗口内），按 total_tokens DESC 排序。
+ */
+export function readTokenUsageByModel(
+  networkId: string,
+  sinceHours = 24,
+  opts?: { nodeId?: string | null; nowMs?: number },
+): TokenUsageByModelRow[] {
+  const hours = Math.max(1, Math.min(24 * 90, Math.floor(sinceHours)));
+  const since = currentHourUtc((opts?.nowMs ?? Date.now()) - hours * 3_600_000);
+  const filterNodeId = cleanFilterNodeId(opts?.nodeId);
+  const params: any[] = [networkId, since];
+  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND node_id = ?${params.length}`) : '';
+  const rows = db.all<{
+    model: string;
+    node_count: number | string | null;
+    input_tokens: number | string | null;
+    output_tokens: number | string | null;
+    cache_read_tokens: number | string | null;
+    cost_usd: number | string | null;
+  }>(
+    `SELECT model,
+            COUNT(DISTINCT node_id) AS node_count,
+            SUM(input_tokens)       AS input_tokens,
+            SUM(output_tokens)      AS output_tokens,
+            SUM(cache_read_tokens)  AS cache_read_tokens,
+            SUM(cost_usd)           AS cost_usd
+       FROM node_token_usage
+      WHERE network_id = ?1 AND hour >= ?2${nodeClause}
+      GROUP BY model
+      ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC, model ASC`,
+    ...params,
+  );
+  return rows.map((r) => {
+    const input = Number(r.input_tokens ?? 0);
+    const output = Number(r.output_tokens ?? 0);
+    return {
+      model: r.model,
+      node_count: Number(r.node_count ?? 0),
+      input_tokens: input,
+      output_tokens: output,
+      total_tokens: input + output,
+      cache_read_tokens: Number(r.cache_read_tokens ?? 0),
+      cost_usd: roundCostUsd(r.cost_usd),
+    };
+  });
+}
+
+/**
+ * #6053 —— 按节点归属部门聚合（查 nodes.department_id + network_departments.name），
+ * 未归属节点归为 { department_id: null, department_name: null }，按 total_tokens DESC 排序。
+ */
+export function readTokenUsageByDepartment(
+  networkId: string,
+  sinceHours = 24,
+  opts?: { nodeId?: string | null; nowMs?: number },
+): TokenUsageByDepartmentRow[] {
+  const hours = Math.max(1, Math.min(24 * 90, Math.floor(sinceHours)));
+  const since = currentHourUtc((opts?.nowMs ?? Date.now()) - hours * 3_600_000);
+  const filterNodeId = cleanFilterNodeId(opts?.nodeId);
+  const params: any[] = [networkId, since];
+  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND u.node_id = ?${params.length}`) : '';
+  const rows = db.all<{
+    department_id: string | null;
+    node_count: number | string | null;
+    input_tokens: number | string | null;
+    output_tokens: number | string | null;
+    cache_read_tokens: number | string | null;
+    cost_usd: number | string | null;
+  }>(
+    `SELECT n.department_id         AS department_id,
+            COUNT(DISTINCT u.node_id) AS node_count,
+            SUM(u.input_tokens)       AS input_tokens,
+            SUM(u.output_tokens)      AS output_tokens,
+            SUM(u.cache_read_tokens)  AS cache_read_tokens,
+            SUM(u.cost_usd)           AS cost_usd
+       FROM node_token_usage u
+       LEFT JOIN nodes n ON n.node_id = u.node_id AND n.network_id = u.network_id
+      WHERE u.network_id = ?1 AND u.hour >= ?2${nodeClause}
+      GROUP BY n.department_id`,
+    ...params,
+  );
+  const deptNames = new Map<string, string>();
+  try {
+    for (const d of db.all<{ department_id: string; name: string }>(
+      "SELECT department_id, name FROM network_departments WHERE network_id = ?1",
+      networkId,
+    )) {
+      deptNames.set(d.department_id, d.name);
+    }
+  } catch { /* minimal unit-test DB without departments.ts imported */ }
+
+  // Normalize blank string department_id to null so empty/NULL share one unassigned bucket.
+  const merged = new Map<string | null, TokenUsageByDepartmentRow>();
+  for (const r of rows) {
+    const deptId = typeof r.department_id === 'string' && r.department_id.trim() ? r.department_id.trim() : null;
+    const input = Number(r.input_tokens ?? 0);
+    const output = Number(r.output_tokens ?? 0);
+    const cache = Number(r.cache_read_tokens ?? 0);
+    const cost = Number(r.cost_usd ?? 0);
+    const nodeCount = Number(r.node_count ?? 0);
+    const prev = merged.get(deptId);
+    if (prev) {
+      prev.node_count += nodeCount;
+      prev.input_tokens += input;
+      prev.output_tokens += output;
+      prev.total_tokens = prev.input_tokens + prev.output_tokens;
+      prev.cache_read_tokens += cache;
+      prev.cost_usd = roundCostUsd(prev.cost_usd + cost);
+    } else {
+      merged.set(deptId, {
+        department_id: deptId,
+        department_name: deptId ? (deptNames.get(deptId) ?? null) : null,
+        node_count: nodeCount,
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: input + output,
+        cache_read_tokens: cache,
+        cost_usd: roundCostUsd(cost),
+      });
+    }
+  }
+  return [...merged.values()].sort((a, b) => {
+    if (b.total_tokens !== a.total_tokens) return b.total_tokens - a.total_tokens;
+    if (a.department_id === b.department_id) return 0;
+    if (a.department_id === null) return 1;
+    if (b.department_id === null) return -1;
+    return a.department_id.localeCompare(b.department_id);
+  });
+}
+
 /**
  * 读账：按节点聚合。`sinceHours` 用 UTC 小时桶比较（与写入同口径）。
  * 可选 `opts.nodeId` 按单节点精确过滤（仍受 networkId 隔离约束）。

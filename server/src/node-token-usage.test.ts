@@ -16,18 +16,24 @@ import {
   currentHourUtc,
   normalizeUsage,
   readTokenUsage,
+  readTokenUsageByDepartment,
+  readTokenUsageByModel,
+  readTokenUsageDailySeries,
+  readTokenUsageHourly24h,
   reportTokenUsage,
   sumTokenUsage,
   NODE_TOKEN_USAGE_COLUMNS,
 } from './node-token-usage';
+import './departments';
 
 const net = 'net_tok_usage';
 const nodeA = 'n_tok_a';
 const nodeB = 'n_tok_b';
 
 function cleanup() {
-  db.run('DELETE FROM node_token_usage WHERE network_id = ?1', [net]);
-  db.run('DELETE FROM nodes WHERE network_id = ?1', [net]);
+  db.run('DELETE FROM node_token_usage WHERE network_id IN (?1, ?2)', [net, 'net_tok_other']);
+  db.run('DELETE FROM nodes WHERE network_id IN (?1, ?2)', [net, 'net_tok_other']);
+  db.run('DELETE FROM network_departments WHERE network_id IN (?1, ?2)', [net, 'net_tok_other']);
 }
 
 describe("#3952 节点 Token 审计", () => {
@@ -164,5 +170,185 @@ describe("#3950 / #6046 覆盖率分母", () => {
     expect(cov.sessions_without_known_version).toBe(3);
     // 镜像：capable 只统计「能解析且 >= 阈值」，不等于 sessions_with_version
     expect(cov.capable_nodes).toBeLessThan(cov.sessions_with_version);
+  });
+});
+
+describe("#6053 24h 曲线序列 / 30d 热力日序列 / 模型与部门盘点聚合", () => {
+  test("readTokenUsageHourly24h：连续补零 24 个 UTC 小时桶，支持单节点过滤且严守跨网隔离", () => {
+    cleanup();
+    const fixedNow = Date.UTC(2026, 11, 9, 13, 30, 0); // 2026-12-09T13:30:00Z
+    const hNow = currentHourUtc(fixedNow); // 2026-12-09T13
+    const hPrev = currentHourUtc(fixedNow - 3 * 3_600_000); // 2026-12-09T10
+    const hTooOld = currentHourUtc(fixedNow - 24 * 3_600_000); // 2026-12-08T13 (outside 24 buckets)
+
+    reportTokenUsage({ networkId: net, nodeId: nodeA, hour: hNow, model: 'm1', inputTokens: 100, outputTokens: 20, cacheReadTokens: 5000, costUsd: 0.1 });
+    reportTokenUsage({ networkId: net, nodeId: nodeB, hour: hNow, model: 'm2', inputTokens: 50, outputTokens: 10, cacheReadTokens: 200, costUsd: 0.05 });
+    reportTokenUsage({ networkId: net, nodeId: nodeA, hour: hPrev, model: 'm1', inputTokens: 300, outputTokens: 40, cacheReadTokens: 1000, costUsd: 0.25 });
+    reportTokenUsage({ networkId: net, nodeId: nodeA, hour: hTooOld, model: 'm1', inputTokens: 9999, outputTokens: 9999 });
+    // Foreign network must never leak
+    reportTokenUsage({ networkId: 'net_tok_other', nodeId: 'n_foreign', hour: hNow, model: 'm1', inputTokens: 8888, outputTokens: 8888 });
+
+    const all = readTokenUsageHourly24h(net, { nowMs: fixedNow });
+    expect(all.length).toBe(24);
+    expect(all[0].hour).toBe('2026-12-08T14');
+    expect(all[23].hour).toBe('2026-12-09T13');
+    expect(all[23]).toEqual({
+      hour: '2026-12-09T13',
+      input_tokens: 150,
+      output_tokens: 30,
+      total_tokens: 180,
+      cache_read_tokens: 5200,
+      cost_usd: 0.15,
+    });
+    expect(all[20]).toEqual({
+      hour: '2026-12-09T10',
+      input_tokens: 300,
+      output_tokens: 40,
+      total_tokens: 340,
+      cache_read_tokens: 1000,
+      cost_usd: 0.25,
+    });
+    // Remaining 22 empty buckets are exact zeros
+    expect(all.filter((b) => b.total_tokens === 0 && b.cache_read_tokens === 0 && b.cost_usd === 0).length).toBe(22);
+
+    const onlyA = readTokenUsageHourly24h(net, { nodeId: nodeA, nowMs: fixedNow });
+    expect(onlyA.length).toBe(24);
+    expect(onlyA[23].total_tokens).toBe(120);
+    expect(onlyA[23].cache_read_tokens).toBe(5000);
+    expect(onlyA[20].total_tokens).toBe(340);
+  });
+
+  test("readTokenUsageDailySeries：连续补零 N 天日桶（默认 30，支持 7/90 与边界限幅）+ active_nodes 去重", () => {
+    cleanup();
+    const fixedNow = Date.UTC(2026, 11, 9, 13, 30, 0); // 2026-12-09
+    reportTokenUsage({ networkId: net, nodeId: nodeA, hour: '2026-12-09T02', model: 'm1', inputTokens: 100, outputTokens: 20, cacheReadTokens: 1000, costUsd: 0.1 });
+    reportTokenUsage({ networkId: net, nodeId: nodeA, hour: '2026-12-09T10', model: 'm2', inputTokens: 50, outputTokens: 30, cacheReadTokens: 500, costUsd: 0.05 });
+    reportTokenUsage({ networkId: net, nodeId: nodeB, hour: '2026-12-09T11', model: 'm1', inputTokens: 200, outputTokens: 50, cacheReadTokens: 0, costUsd: 0.2 });
+    reportTokenUsage({ networkId: net, nodeId: nodeA, hour: '2026-12-05T08', model: 'm1', inputTokens: 400, outputTokens: 100, cacheReadTokens: 2000, costUsd: 0.4 });
+    // Foreign network must never leak
+    reportTokenUsage({ networkId: 'net_tok_other', nodeId: 'n_foreign', hour: '2026-12-09T10', model: 'm1', inputTokens: 7777, outputTokens: 7777 });
+
+    const d30 = readTokenUsageDailySeries(net, 30, { nowMs: fixedNow });
+    expect(d30.length).toBe(30);
+    expect(d30[0].date).toBe('2026-11-10');
+    expect(d30[29].date).toBe('2026-12-09');
+    expect(d30[29]).toEqual({
+      date: '2026-12-09',
+      input_tokens: 350,
+      output_tokens: 100,
+      total_tokens: 450,
+      cache_read_tokens: 1500,
+      cost_usd: 0.35,
+      active_nodes: 2,
+    });
+    expect(d30[25]).toEqual({
+      date: '2026-12-05',
+      input_tokens: 400,
+      output_tokens: 100,
+      total_tokens: 500,
+      cache_read_tokens: 2000,
+      cost_usd: 0.4,
+      active_nodes: 1,
+    });
+    expect(d30.filter((b) => b.total_tokens === 0 && b.active_nodes === 0).length).toBe(28);
+
+    expect(readTokenUsageDailySeries(net, 7, { nowMs: fixedNow }).length).toBe(7);
+    expect(readTokenUsageDailySeries(net, 90, { nowMs: fixedNow }).length).toBe(90);
+    expect(readTokenUsageDailySeries(net, 0, { nowMs: fixedNow }).length).toBe(1);
+    expect(readTokenUsageDailySeries(net, 999, { nowMs: fixedNow }).length).toBe(90);
+
+    const onlyA = readTokenUsageDailySeries(net, 7, { nodeId: nodeA, nowMs: fixedNow });
+    expect(onlyA[6].total_tokens).toBe(200);
+    expect(onlyA[6].active_nodes).toBe(1);
+  });
+
+  test("readTokenUsageByModel & readTokenUsageByDepartment：按 total_tokens DESC 排序，未归属部门归 null，严守跨网隔离", () => {
+    cleanup();
+    const fixedNow = Date.UTC(2026, 11, 9, 13, 30, 0);
+    const hour = currentHourUtc(fixedNow);
+    db.run("INSERT INTO network_departments (network_id, department_id, name, sort) VALUES (?1, 'dept_eng', '研发部', 0)", [net]);
+    db.run("INSERT INTO network_departments (network_id, department_id, name, sort) VALUES (?1, 'dept_ops', '运营部', 1)", [net]);
+    db.run("INSERT INTO network_departments (network_id, department_id, name, sort) VALUES (?1, 'dept_eng', '他网研发', 0)", ['net_tok_other']);
+
+    db.run("INSERT INTO nodes(node_id,node_name,alias,network_id,department_id) VALUES(?1,'a','a',?2,'dept_eng')", [nodeA, net]);
+    db.run("INSERT INTO nodes(node_id,node_name,alias,network_id,department_id) VALUES(?1,'b','b',?2,NULL)", [nodeB, net]);
+    db.run("INSERT INTO nodes(node_id,node_name,alias,network_id,department_id) VALUES('n_tok_c','c','c',?1,'dept_ops')", [net]);
+
+    reportTokenUsage({ networkId: net, nodeId: nodeA, hour, model: 'openai/gpt-5', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 80000, costUsd: 0.5 });
+    reportTokenUsage({ networkId: net, nodeId: nodeB, hour, model: 'openai/gpt-5', inputTokens: 300, outputTokens: 100, cacheReadTokens: 5000, costUsd: 0.15 });
+    reportTokenUsage({ networkId: net, nodeId: 'n_tok_c', hour, model: 'claude/sonnet', inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, costUsd: 0.05 });
+    // Foreign network data must never appear
+    reportTokenUsage({ networkId: 'net_tok_other', nodeId: 'n_foreign', hour, model: 'foreign/model', inputTokens: 99999, outputTokens: 1 });
+
+    const byModel = readTokenUsageByModel(net, 24, { nowMs: fixedNow });
+    expect(byModel).toEqual([
+      {
+        model: 'openai/gpt-5',
+        node_count: 2,
+        input_tokens: 1300,
+        output_tokens: 300,
+        total_tokens: 1600,
+        cache_read_tokens: 85000,
+        cost_usd: 0.65,
+      },
+      {
+        model: 'claude/sonnet',
+        node_count: 1,
+        input_tokens: 100,
+        output_tokens: 50,
+        total_tokens: 150,
+        cache_read_tokens: 1000,
+        cost_usd: 0.05,
+      },
+    ]);
+
+    const byDept = readTokenUsageByDepartment(net, 24, { nowMs: fixedNow });
+    expect(byDept).toEqual([
+      {
+        department_id: 'dept_eng',
+        department_name: '研发部',
+        node_count: 1,
+        input_tokens: 1000,
+        output_tokens: 200,
+        total_tokens: 1200,
+        cache_read_tokens: 80000,
+        cost_usd: 0.5,
+      },
+      {
+        department_id: null,
+        department_name: null,
+        node_count: 1,
+        input_tokens: 300,
+        output_tokens: 100,
+        total_tokens: 400,
+        cache_read_tokens: 5000,
+        cost_usd: 0.15,
+      },
+      {
+        department_id: 'dept_ops',
+        department_name: '运营部',
+        node_count: 1,
+        input_tokens: 100,
+        output_tokens: 50,
+        total_tokens: 150,
+        cache_read_tokens: 1000,
+        cost_usd: 0.05,
+      },
+    ]);
+
+    // Single-node filter applies to both model and department breakdowns
+    expect(readTokenUsageByModel(net, 24, { nodeId: nodeB, nowMs: fixedNow }).map((r) => r.total_tokens)).toEqual([400]);
+    expect(readTokenUsageByDepartment(net, 24, { nodeId: nodeB, nowMs: fixedNow })).toEqual([
+      {
+        department_id: null,
+        department_name: null,
+        node_count: 1,
+        input_tokens: 300,
+        output_tokens: 100,
+        total_tokens: 400,
+        cache_read_tokens: 5000,
+        cost_usd: 0.15,
+      },
+    ]);
   });
 });
