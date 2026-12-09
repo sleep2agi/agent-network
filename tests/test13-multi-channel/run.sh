@@ -12,7 +12,8 @@ PASS=0; FAIL=0
 pass() { echo "  ✅ $1"; PASS=$((PASS+1)); }
 fail() { echo "  ❌ $1"; FAIL=$((FAIL+1)); }
 
-BASE="http://127.0.0.1:9200"
+BASE="${BASE:-http://127.0.0.1:9200}"
+SERVER_DIR="${SERVER_DIR:-/app/server}"
 AUTH_TOKEN="${COMMHUB_AUTH_TOKEN:-test-auth-token}"
 GLOBAL_AUTH="Authorization: Bearer $AUTH_TOKEN"
 
@@ -95,7 +96,11 @@ echo "========================================="
 echo ""
 
 echo "1. Start server + register"
-cd /app/server && COMMHUB_AUTH_TOKEN="$AUTH_TOKEN" bun run src/index.ts &
+SERVER_PID=""
+cleanup() { [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true; }
+trap cleanup EXIT
+(cd "$SERVER_DIR" && COMMHUB_AUTH_TOKEN="$AUTH_TOKEN" bun run src/index.ts) &
+SERVER_PID=$!
 for _ in $(seq 1 120); do curl -sf -o /dev/null --max-time 2 "$BASE/health" && break; sleep 0.25; done  # #479: poll /health (≤30 s) instead of a fixed sleep
 curl -s "$BASE/health" | grep -q '"ok":true' && pass "server started" || fail "server start"
 
@@ -152,7 +157,14 @@ echo "$BA_REPLY" | grep -q 'ok\\":true' && pass "agent-b replied to agent-a" || 
 echo ""
 
 echo "5. Broadcast to all agents"
-BCAST=$(broadcast_msg "$NTOK_A" "broadcast to all agents")
+# 🔴 #4055（2026-12-04）起，未显式授权的节点令牌默认禁止广播（broadcast_not_granted），
+# 防止模型把广播当单聊回复触发惊群；网络 owner（utok_...）仍拥有广播权限。
+# 同 #203 守卫处理：先钉住未授权节点被拒，再由 owner 广播验证全员送达。
+NODE_BCAST=$(broadcast_msg "$NTOK_A" "unauthorized node broadcast")
+echo "$NODE_BCAST" | grep -q 'broadcast_not_granted' \
+  && pass "#4055 guard rejects ungranted node broadcast" \
+  || fail "ungranted node broadcast NOT rejected: $(echo "$NODE_BCAST" | head -c 160)"
+BCAST=$(broadcast_msg "$OWNER_UTOK" "broadcast to all agents")
 echo "$BCAST" | grep -q 'ok\\":true' && pass "broadcast sent" || fail "broadcast send"
 echo ""
 
