@@ -220,10 +220,15 @@ for output in "$OUT1" "$OUT2" "$OUT3"; do
   # #3891 跑出的实际值是 pass=17 fail=0，同样只改钉数。
   expect_file_result "server/src/scheduled-tasks-http.test.ts" "$output" 17
   ! grep -Eqi 'connection refused|ECONNREFUSED|database safety guard|FAIL_SUITE|timeout=true' "$output"
-  # `grep -c` 在 0 匹配时退出码是 1 —— 在 set -e 下会静默退出（同一个坑）。
-  maps=$(grep -c '^TEST_DB_MAP' "$output" || true)
-  unique_maps=$(grep '^TEST_DB_MAP' "$output" | cut -f3 | sort -u | wc -l)
-  [[ $maps -gt 0 && $maps -eq $unique_maps ]] || { echo "FAIL: DB map not one-to-one in $output ($maps/$unique_maps)"; exit 1; }
+  # #2800: runFile() may retry a single file once on empty summary (same file + same dbPath),
+  # emitting an identical TEST_DB_MAP line twice. Deduplicate exact (file, dbPath) pairs and
+  # enforce a strict bijection: unique_pairs == unique_files == unique_dbs == reported_files.
+  unique_pairs=$(grep '^TEST_DB_MAP' "$output" | sort -u | wc -l)
+  unique_files=$(grep '^TEST_DB_MAP' "$output" | cut -f2 | sort -u | wc -l)
+  unique_dbs=$(grep '^TEST_DB_MAP' "$output" | cut -f3 | sort -u | wc -l)
+  reported_files=$(grep '^SERVER_AGGREGATE_RESULT ' "$output" | tail -1 | sed -E 's/.*"files":([0-9]+).*/\1/')
+  [[ $unique_pairs -gt 0 && $unique_pairs -eq $unique_files && $unique_pairs -eq $unique_dbs && $unique_files -eq $reported_files ]] \
+    || { echo "FAIL: DB map not one-to-one in $output (pairs=$unique_pairs files=$unique_files dbs=$unique_dbs reported=$reported_files)"; exit 1; }
 done
 
 STAGE=L3
@@ -234,8 +239,8 @@ echo "L3: syscall DB scope + cross-suite fixtures"
 outside=$(grep -oE '"/[^"]*commhub\.db' "$TRACE1" | tr -d '"' | grep -v "^$RUN1/" || true)
 [[ -z "$outside" ]] || { echo "FAIL: DB opened outside per-file root: $outside"; exit 1; }
 
-upload_db=$(grep -F $'TEST_DB_MAP\tserver/src/uploads-http.test.ts\t' "$OUT1" | cut -f3)
-host_db=$(grep -F $'TEST_DB_MAP\tserver/src/api-host-supervisors-fallback.test.ts\t' "$OUT1" | cut -f3)
+upload_db=$(grep -F $'TEST_DB_MAP\tserver/src/uploads-http.test.ts\t' "$OUT1" | cut -f3 | sort -u)
+host_db=$(grep -F $'TEST_DB_MAP\tserver/src/api-host-supervisors-fallback.test.ts\t' "$OUT1" | cut -f3 | sort -u)
 [[ -f "$upload_db" && -f "$host_db" && "$upload_db" != "$host_db" ]] || { echo "FAIL: fixture DB paths missing/not distinct"; exit 1; }
 upload_shape=$(TEST638_DB="$upload_db" bun -e 'import {Database} from "bun:sqlite";const d=new Database(process.env.TEST638_DB,{readonly:true});const n=(p)=>d.query("SELECT COUNT(*) n FROM users WHERE username LIKE ?1").get(p).n;console.log(`${n("upload_admin_%")}:${n("solo_%")}`)')
 host_shape=$(TEST638_DB="$host_db" bun -e 'import {Database} from "bun:sqlite";const d=new Database(process.env.TEST638_DB,{readonly:true});const n=(p)=>d.query("SELECT COUNT(*) n FROM users WHERE username LIKE ?1").get(p).n;console.log(`${n("upload_admin_%")}:${n("solo_%")}`)')

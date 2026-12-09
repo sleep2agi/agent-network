@@ -141,7 +141,7 @@ cp /tmp/test683-db.ts server/src/db.ts
 
 echo "L13 mutation: remove the live startHub patrol timer"
 mutate_once server/src/server.ts \
-  'const deliveredStalePatrolTimer = setInterval(patrolDeliveredStaleTasks, deliveredStalePatrolMs);' \
+  'const deliveredStalePatrolTimer = setInterval(timedJob("delivered-stale-patrol", patrolDeliveredStaleTasks), deliveredStalePatrolMs);' \
   'const deliveredStalePatrolTimer = ({ unref() {} } as any);'
 expect_red start-hub-live-wiring /tmp/test683-mut-wiring.db
 cp /tmp/test683-server.ts server/src/server.ts

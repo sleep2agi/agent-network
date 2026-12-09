@@ -45,10 +45,11 @@ expect_red pending-review-required /tmp/test599-mut-publish.db
 cp /tmp/test599-tools.ts server/src/tools.ts
 
 echo "L6 witnessed-red: network predicate is load-bearing"
-sed -i 's/SELECT status FROM skillhub_skills WHERE skill_id = ?1 AND network_id = ?2/SELECT status FROM skillhub_skills WHERE skill_id = ?1/' server/src/tools.ts
-grep -Fq 'SELECT status FROM skillhub_skills WHERE skill_id = ?1`' server/src/tools.ts
+cp server/src/skillhub.ts /tmp/test599-skillhub.ts
+sed -i 's/SELECT status, slug, version FROM skillhub_skills WHERE skill_id = ?1 AND network_id = ?2/SELECT status, slug, version FROM skillhub_skills WHERE skill_id = ?1/' server/src/skillhub.ts
+grep -Fq 'SELECT status, slug, version FROM skillhub_skills WHERE skill_id = ?1`' server/src/skillhub.ts
 expect_red cross-network-review-denied /tmp/test599-mut-tenant.db
-cp /tmp/test599-tools.ts server/src/tools.ts
+cp /tmp/test599-skillhub.ts server/src/skillhub.ts
 
 echo "L7 restored green"
 run_real /tmp/test599-restored.db
