@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
   createTaskRemoteStageReporter,
+  DEFAULT_REMOTE_STAGE_MAX_TOOL_QUEUE,
   DEFAULT_REMOTE_STAGE_THROTTLE_MS,
+  DEFAULT_REMOTE_STAGE_TOOL_INTERVAL_MS,
   postTaskStageToHub,
   REMOTE_STAGE_DETAIL_MAX_CHARS,
   sanitizeRemoteStageDetail,
   summarizeAcpUpdateForRemoteStage,
   summarizeClaudeMessageForRemoteStage,
   summarizeCodexEventForRemoteStage,
+  summarizeLiveStreamEventForRemoteStage,
   summarizePhaseForRemoteStage,
   type RemoteTaskStageWirePayload,
 } from "./task-remote-stage";
@@ -17,7 +20,7 @@ describe("#6007 task remote stage sanitization & summarization", () => {
     const raw =
       "调用工具: run_command\nBearer secretTok123 ntok_abc12345678 ghp_deadbeef9999 " +
       "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345 " +
-      "api_key=my_api_secret https://hub.example.com/api?k=1 /home/ubuntu/private/key.pem /root/.ssh/id_rsa /srv/app/db.env /mnt/data/cred.json " +
+      "api_key=my_api_secret https://hub.example.com/api?k=1 /home/ubuntu/private/key.pem ~/.ssh/config /root/.ssh/id_rsa /srv/app/db.env /mnt/data/cred.json " +
       "C:\\Users\\alice\\secret.txt myCustomSecretValue " +
       "这是一段非常长的测试摘要".repeat(20);
     const out = sanitizeRemoteStageDetail(raw, { knownSecrets: ["myCustomSecretValue"] });
@@ -29,6 +32,7 @@ describe("#6007 task remote stage sanitization & summarization", () => {
     expect(out).not.toContain("my_api_secret");
     expect(out).not.toContain("https://hub.example.com");
     expect(out).not.toContain("/home/ubuntu/private/key.pem");
+    expect(out).not.toContain("~/.ssh/config");
     expect(out).not.toContain("/root/.ssh/id_rsa");
     expect(out).not.toContain("/srv/app/db.env");
     expect(out).not.toContain("/mnt/data/cred.json");
@@ -101,6 +105,90 @@ describe("#6007 task remote stage sanitization & summarization", () => {
       }),
     ).toEqual({ stage: "tool", detail: "调用工具: send_task" });
   });
+
+  test("#6057 extracts human-readable sanitized labels & callIds across Antigravity ACP, Claude, Codex and OpenCode live events", () => {
+    // Antigravity MCP wrapper: extracts server/tool safely without leaking rawInput arguments or secrets
+    expect(
+      summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-mcp-1",
+        title: "default_api:call_mcp_tool",
+        rawInput: {
+          ServerName: "commhub",
+          ToolName: "requirements_list",
+          Arguments: { token: "ntok_topsecret123", path: "/home/ubuntu/secret.txt" },
+        },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: commhub/requirements_list", callId: "tc-mcp-1" });
+
+    // default_api: prefix & ACP kind fallback
+    expect(
+      summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-read-1",
+        title: "default_api:read_file",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: read_file", callId: "tc-read-1" });
+
+    expect(
+      summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-kind-1",
+        kind: "execute",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: 执行命令", callId: "tc-kind-1" });
+
+    expect(
+      summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-kind-other",
+        kind: "other",
+      }),
+    ).toEqual({ stage: "tool", detail: "正在调用工具…", callId: "tc-kind-other" });
+
+    // Claude MCP tool name & id
+    expect(
+      summarizeClaudeMessageForRemoteStage({
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "toolu_1", name: "mcp__commhub__send_task" }] },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: commhub/send_task", callId: "toolu_1" });
+
+    // Codex server/tool, id & item.completed failure
+    expect(
+      summarizeCodexEventForRemoteStage({
+        type: "item.completed",
+        item: { id: "cmd_2", type: "command_execution", exit_code: 1, aggregated_output: "secret_token=abc" },
+      }),
+    ).toEqual({ stage: "tool", detail: "工具异常: command_execution", callId: "cmd_2" });
+
+    expect(
+      summarizeCodexEventForRemoteStage({
+        type: "item.started",
+        item: { id: "mcp_1", type: "mcp_tool_call", server: "commhub", tool: "get_all_status" },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: commhub/get_all_status", callId: "mcp_1" });
+
+    // OpenCode co-presence / Codex App-Server normalized LocalStreamLiveEvent
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-call-1",
+        name: "bash",
+        summary: "cat /etc/passwd",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: bash", callId: "oc-call-1" });
+
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_end",
+        callId: "oc-call-1",
+        name: "bash",
+        status: "completed",
+        summary: "SECRET_OUTPUT",
+      }),
+    ).toEqual({ stage: "tool", detail: "工具完成: bash", callId: "oc-call-1" });
+  });
 });
 
 describe("#6007 createTaskRemoteStageReporter throttling, dedup & old-Hub degradation", () => {
@@ -128,10 +216,9 @@ describe("#6007 createTaskRemoteStageReporter throttling, dedup & old-Hub degrad
       }
       expect(sent).toEqual([{ taskId: "task_throttle_1", stage: "thinking", detail: "正在思考…", stepCount: 1 }]);
 
-      // Rapid tool transitions within throttle window coalesce to the latest one
+      // Rapid low-priority transitions within throttle window still coalesce to the latest one
       clock = 10_010;
-      reporter.report({ stage: "tool", detail: "调用工具: read_file" });
-      reporter.report({ stage: "tool", detail: "调用工具: run_command" });
+      reporter.report({ stage: "starting", detail: "正在启动运行时…" });
       reporter.report({ stage: "responding", detail: "正在生成回复…" });
       expect(sent).toHaveLength(1);
 
@@ -142,6 +229,184 @@ describe("#6007 createTaskRemoteStageReporter throttling, dedup & old-Hub degrad
         { taskId: "task_throttle_1", stage: "thinking", detail: "正在思考…", stepCount: 1 },
         { taskId: "task_throttle_1", stage: "responding", detail: "正在生成回复…", stepCount: 2 },
       ]);
+    } finally {
+      reporter.dispose();
+    }
+  });
+
+  test("#6057 high-priority tool steps survive thinking/responding inside 1.5s throttle window (thinking -> 100ms tool A -> 50ms thinking -> 300ms tool B)", async () => {
+    expect(DEFAULT_REMOTE_STAGE_TOOL_INTERVAL_MS).toBe(250);
+    expect(DEFAULT_REMOTE_STAGE_MAX_TOOL_QUEUE).toBe(12);
+    let clock = 50_000;
+    const sent: RemoteTaskStageWirePayload[] = [];
+    const reporter = createTaskRemoteStageReporter({
+      taskId: "task_6057_fidelity",
+      minIntervalMs: DEFAULT_REMOTE_STAGE_THROTTLE_MS,
+      knownSecrets: ["superSecretToken999"],
+      now: () => clock,
+      send: async (p) => {
+        sent.push(p);
+        return { ok: true, status: 200 };
+      },
+    });
+
+    try {
+      // t=0ms: thinking emits immediately
+      reporter.report({ stage: "thinking", detail: "正在思考…" });
+      expect(sent).toHaveLength(1);
+
+      // t=100ms: tool_call(A) enters queue (elapsed 100ms < 250ms default tool interval)
+      clock += 100;
+      const toolA = summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-A",
+        title: "read_file /home/ubuntu/private.env superSecretToken999",
+      })!;
+      reporter.report(toolA);
+      expect(sent).toHaveLength(1); // Confirmed queued, not yet sent
+
+      // t=150ms (+50ms): thinking chunk arrives while tool A is queued — MUST NOT overwrite tool A!
+      clock += 50;
+      reporter.report({ stage: "thinking", detail: "正在思考…" });
+      expect(sent).toHaveLength(1);
+
+      // t=250ms: wait for default 250ms tool flush (150ms remaining from t=100ms)
+      clock += 120;
+      await Bun.sleep(190);
+      expect(sent.map((s) => ({ stage: s.stage, detail: s.detail, stepCount: s.stepCount }))).toEqual([
+        { stage: "thinking", detail: "正在思考…", stepCount: 1 },
+        { stage: "tool", detail: "调用工具: read_file [REDACTED_PATH] [REDACTED]", stepCount: 2 },
+      ]);
+
+      // t=450ms (+300ms after t=150ms thinking; 180ms after tool A): tool_call(B) queues cleanly
+      clock = 50_450;
+      const toolB = summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-B",
+        title: "default_api:call_mcp_tool",
+        rawInput: { ServerName: "commhub", ToolName: "send_task", Arguments: { token: "ntok_secret888" } },
+      })!;
+      reporter.report(toolB);
+      expect(sent).toHaveLength(2); // Confirmed queued
+
+      // Immediately followed by responding chunk — MUST NOT swallow queued tool B!
+      clock += 10;
+      reporter.report({ stage: "responding", detail: "正在生成回复…" });
+
+      await Bun.sleep(120);
+      expect(sent.map((s) => ({ stage: s.stage, detail: s.detail, stepCount: s.stepCount }))).toEqual([
+        { stage: "thinking", detail: "正在思考…", stepCount: 1 },
+        { stage: "tool", detail: "调用工具: read_file [REDACTED_PATH] [REDACTED]", stepCount: 2 },
+        { stage: "tool", detail: "调用工具: commhub/send_task", stepCount: 3 },
+      ]);
+      for (const item of sent) {
+        expect(item.detail ?? "").not.toContain("/home/ubuntu/private.env");
+        expect(item.detail ?? "").not.toContain("superSecretToken999");
+        expect(item.detail ?? "").not.toContain("ntok_secret888");
+      }
+    } finally {
+      reporter.dispose();
+    }
+  });
+
+  test("#6057 consecutive same-tool calls with distinct callIds are preserved, title-less updates inherit label, and duplicate in_progress updates dedup", async () => {
+    let clock = 60_000;
+    const sent: RemoteTaskStageWirePayload[] = [];
+    const reporter = createTaskRemoteStageReporter({
+      taskId: "task_6057_callid",
+      minIntervalMs: 1_500,
+      toolMinIntervalMs: 20,
+      now: () => clock,
+      send: async (p) => {
+        sent.push(p);
+        return { ok: true, status: 200 };
+      },
+    });
+
+    try {
+      // First run_command (call-1)
+      reporter.report(summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-1",
+        title: "run_command",
+      })!);
+      // Noisy in_progress update for the SAME call-1 without title -> inherits "run_command" and dedups!
+      clock += 30;
+      reporter.report(summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-1",
+        status: "in_progress",
+      })!);
+      expect(sent).toHaveLength(1);
+
+      // Title-less completion update for call-1 -> inherits "run_command" label
+      clock += 30;
+      reporter.report(summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-1",
+        status: "completed",
+      })!);
+
+      // Second consecutive run_command with NEW call-2 -> NOT deduped away!
+      clock += 30;
+      reporter.report(summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-2",
+        title: "run_command",
+      })!);
+      // Third consecutive run_command with NEW call-3 (fast start -> completed while queued coalesces cleanly)
+      clock += 5;
+      reporter.report(summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "call-3",
+        title: "run_command",
+      })!);
+      clock += 5;
+      reporter.report(summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-3",
+        status: "completed",
+      })!);
+
+      await Bun.sleep(60);
+      expect(sent.map((s) => ({ detail: s.detail, stepCount: s.stepCount }))).toEqual([
+        { detail: "调用工具: run_command", stepCount: 1 },
+        { detail: "工具完成: run_command", stepCount: 2 },
+        { detail: "调用工具: run_command", stepCount: 3 },
+        { detail: "工具完成: run_command", stepCount: 4 },
+      ]);
+    } finally {
+      reporter.dispose();
+    }
+  });
+
+  test("#6057 bounds rapid tool queue flood and serializes overlapping in-flight sends in strict stepCount order", async () => {
+    let clock = 70_000;
+    const startedSteps: number[] = [];
+    const finishedSteps: number[] = [];
+    const reporter = createTaskRemoteStageReporter({
+      taskId: "task_6057_flood",
+      minIntervalMs: 1_500,
+      toolMinIntervalMs: 10,
+      maxToolQueue: 3,
+      now: () => clock,
+      send: async (p) => {
+        startedSteps.push(p.stepCount);
+        // Earlier step takes longer than later step; serialization ensures strict order!
+        await Bun.sleep(p.stepCount === 1 ? 35 : 5);
+        finishedSteps.push(p.stepCount);
+        return { ok: true, status: 200 };
+      },
+    });
+
+    try {
+      // Burst 10 distinct tool calls simultaneously: step 1 sends immediately, queue capped at 3 -> total <= 4 sends
+      for (let i = 1; i <= 10; i++) {
+        reporter.report({ stage: "tool", detail: `调用工具: tool_${i}`, callId: `c-${i}` });
+      }
+      await Bun.sleep(120);
+      expect(startedSteps).toEqual([1, 2, 3, 4]);
+      expect(finishedSteps).toEqual([1, 2, 3, 4]);
     } finally {
       reporter.dispose();
     }
