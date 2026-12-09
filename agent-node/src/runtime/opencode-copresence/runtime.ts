@@ -228,8 +228,8 @@ export interface OpenCodeCopresenceSession {
   selectedSessionAgent?(sessionId: string): Promise<string | undefined>;
   /** V2 only. Switch the bound session's agent (POST /api/session/<id>/agent). */
   selectSessionAgent?(sessionId: string, agent: string): Promise<import("./agent-config-apply").V2AgentResult>;
-  /** #3952 —— 会话累计用量（调用方转增量后再上报）。 */
-  usageSnapshot?(): Promise<{ input?: number; output?: number; cache?: { read?: number } } | undefined>;
+  /** #3952 / #6047 —— 会话累计用量、费用与当前上下文窗口快照（调用方转增量后再上报）。 */
+  usageSnapshot?(): Promise<import("./usage").OpenCodeV2UsageSnapshot | undefined>;
   /** V2 only. Switch the live session. The caller writes node config. */
   setSelectedModel?(model: string): Promise<void>;
   /** V2 only, stock builds: idle-gated thinking-level write with readback. */

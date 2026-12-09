@@ -34,6 +34,12 @@ import { createControlLane, createHandledIds } from "./control-lane";
 import { assertPrivateFile } from "./shared/private-file";
 import { exemptLoopbackFromProxy } from "./shared/loopback-no-proxy";
 import { applyAgentConfig } from "./runtime/opencode-copresence/agent-config-apply.js";
+import {
+  type OpenCodeUsageHeartbeatSnapshot,
+  type OpenCodeV2UsageSnapshot,
+  opencodeUsageCountersChanged,
+  toOpenCodeUsageHeartbeatSnapshot,
+} from "./runtime/opencode-copresence/usage";
 import { renameOverExistingSync } from "./shared/windows-rename-retry";
 import { createNodeSessionControlBridge, createSessionControlPin } from "./runtime/session-control-bridge.js";
 import { SOURCE_FORK_CAPABILITY } from "../../contracts/session-source-transport";
@@ -2806,6 +2812,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #4150-Build — the agent this node's bound session currently uses.
       ...(reportedAgentCurrent ? { opencode_agent_current: reportedAgentCurrent.agent } : {}),
       ...(catalogEndpoint ? { opencode_server: catalogEndpoint.url } : {}),
+      // #6047 — OpenCode V2 轻量会话用量与上下文占用快照（纯计数缓存，绝不阻塞心跳）。
+      ...(RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeUsageHeartbeatSnapshot
+        ? { opencode_usage: opencodeUsageHeartbeatSnapshot }
+        : {}),
     },
   });
   // #5986 — 心跳成功证明 Hub 可达：若 SSE 正处于断连退避态，立即唤醒重连。
@@ -3582,27 +3592,49 @@ const sessionControlBridge = sessionControlPin
     identity: sessionControlPin,
   }) : null;
 const OPENCODE_MODEL_POLL_MS = 30_000;
-// #3952 —— opencode 的会话用量是**累计值**，只能报增量。
+const OPENCODE_USAGE_HEARTBEAT_THROTTLE_MS = 60_000;
+// #3952 / #6047 —— opencode 的会话用量是**累计值**，只能报增量。
 // 实测（通信欧）：tokens.input 39.7M / output 13.4M / cache.read 15.3B，cost $523.98。
 // 每轮直接上报 = 把历史总量重复几十次；混算 cache 会让「谁用得多」变成「谁用得久」（289 倍）。
 // 重启后 last 从 0 开始 ⇒ 第一轮只**对齐**不报（宁可少记一段，也不重复记历史）。
-let opencodeUsageBaseline: { input: number; output: number; cacheRead: number } | null = null;
-function reportOpencodeUsageDelta(tokens: { input?: number; output?: number; cache?: { read?: number } } | undefined): void {
+let opencodeUsageBaseline: { input: number; output: number; cacheRead: number; costUsd: number | null } | null = null;
+let opencodeUsageHeartbeatSnapshot: OpenCodeUsageHeartbeatSnapshot | null = null;
+let opencodeUsageDirtyForHeartbeat = false;
+let lastOpencodeUsageHeartbeatPushAt = 0;
+function reportOpencodeUsageDelta(tokens: OpenCodeV2UsageSnapshot | undefined): void {
   if (!tokens) return;
+  const nextHeartbeat = toOpenCodeUsageHeartbeatSnapshot(tokens);
+  if (nextHeartbeat) {
+    if (opencodeUsageCountersChanged(opencodeUsageHeartbeatSnapshot, nextHeartbeat)) {
+      opencodeUsageDirtyForHeartbeat = true;
+    }
+    opencodeUsageHeartbeatSnapshot = nextHeartbeat;
+  }
+  const costUsd = typeof tokens.costUsd === "number" && Number.isFinite(tokens.costUsd) && tokens.costUsd >= 0
+    ? Math.round(tokens.costUsd * 1e6) / 1e6
+    : null;
   const cur = {
     input: Math.max(0, Math.round(tokens.input ?? 0)),
     output: Math.max(0, Math.round(tokens.output ?? 0)),
     cacheRead: Math.max(0, Math.round(tokens.cache?.read ?? 0)),
+    costUsd,
   };
   if (!opencodeUsageBaseline) { opencodeUsageBaseline = cur; return; }   // 首轮对齐，不报
   const dIn = cur.input - opencodeUsageBaseline.input;
   const dOut = cur.output - opencodeUsageBaseline.output;
   const dCache = cur.cacheRead - opencodeUsageBaseline.cacheRead;
+  const prevCost = opencodeUsageBaseline.costUsd;
+  const dCost = costUsd !== null && prevCost !== null
+    ? Math.round((costUsd - prevCost) * 1e6) / 1e6
+    : undefined;
   opencodeUsageBaseline = cur;
   // 计数器只会增；变小说明会话换了/被重置 ⇒ 重新对齐，不报负数。
-  if (dIn < 0 || dOut < 0 || dCache < 0) return;
-  if (dIn === 0 && dOut === 0 && dCache === 0) return;
-  reportTokenUsage(MODEL, dIn, dOut, { cacheReadTokens: dCache });
+  if (dIn < 0 || dOut < 0 || dCache < 0 || (dCost !== undefined && dCost < 0)) return;
+  if (dIn === 0 && dOut === 0 && dCache === 0 && !(dCost !== undefined && dCost > 0)) return;
+  reportTokenUsage(opencodeEffectiveModel || MODEL, dIn, dOut, {
+    cacheReadTokens: dCache,
+    ...(dCost !== undefined && dCost > 0 ? { costUsd: dCost } : {}),
+  });
 }
 
 let opencodeModelPollInFlight = false;
@@ -3613,28 +3645,42 @@ async function pollOpencodeSessionModel(): Promise<void> {
   if (!session?.isRunning || !session.selectedModel) return;
   opencodeModelPollInFlight = true;
   try {
-    // #3952 —— 同一个轮询里顺带读会话用量（累计值 → 增量）。
+    // #3952 / #6047 —— 同一个轮询里顺带读会话用量（累计值 → 增量 + 轻量心跳快照）。
     try {
       const rawSession = await session.usageSnapshot?.();
       if (rawSession) reportOpencodeUsageDelta(rawSession);
     } catch { /* 用量拿不到不影响模型轮询 */ }
     const next = await session.selectedModel();
-    if (!next || next === opencodeEffectiveModel) return;
-    const previous = opencodeEffectiveModel;
-    opencodeEffectiveModel = next;
-    log(`[opencode] session model=${next}${MODEL && next !== MODEL ? ` configured=${MODEL}` : ""}${previous ? ` was=${previous}` : ""}`);
-    // #3418 —— 会话漂出配置了：把「上次一致」的 marker 清空，下一次启动强制对账。
-    // 不清空的话，marker 会一直是那句谎话（配置==marker ⇒ 判据认为一致 ⇒ 永远不修）。
-    if (MODEL && next !== MODEL && configFilePath) {
-      try {
-        if (armModelReconcile(configFilePath)) {
-          warn(`[opencode] session model ${next} differs from configured ${MODEL}; armed reconcile-on-next-start (marker cleared)`);
+    const modelChanged = Boolean(next && next !== opencodeEffectiveModel);
+    if (modelChanged && next) {
+      const previous = opencodeEffectiveModel;
+      opencodeEffectiveModel = next;
+      log(`[opencode] session model=${next}${MODEL && next !== MODEL ? ` configured=${MODEL}` : ""}${previous ? ` was=${previous}` : ""}`);
+      // #3418 —— 会话漂出配置了：把「上次一致」的 marker 清空，下一次启动强制对账。
+      // 不清空的话，marker 会一直是那句谎话（配置==marker ⇒ 判据认为一致 ⇒ 永远不修）。
+      if (MODEL && next !== MODEL && configFilePath) {
+        try {
+          if (armModelReconcile(configFilePath)) {
+            warn(`[opencode] session model ${next} differs from configured ${MODEL}; armed reconcile-on-next-start (marker cleared)`);
+          }
+        } catch (e: any) {
+          debug(`[opencode] arm model reconcile failed: ${e?.message || e}`);
         }
-      } catch (e: any) {
-        debug(`[opencode] arm model reconcile failed: ${e?.message || e}`);
       }
+      opencodeUsageDirtyForHeartbeat = false;
+      lastOpencodeUsageHeartbeatPushAt = Date.now();
+      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      return;
     }
-    void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+    if (
+      opencodeUsageDirtyForHeartbeat
+      && opencodeUsageHeartbeatSnapshot
+      && (lastOpencodeUsageHeartbeatPushAt === 0 || Date.now() - lastOpencodeUsageHeartbeatPushAt >= OPENCODE_USAGE_HEARTBEAT_THROTTLE_MS)
+    ) {
+      opencodeUsageDirtyForHeartbeat = false;
+      lastOpencodeUsageHeartbeatPushAt = Date.now();
+      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+    }
   } catch (error: any) {
     debug(`[opencode] session model poll failed: ${error?.message || error}`);
   } finally {
@@ -5478,6 +5524,10 @@ async function processWithOpencode(
       throw error;
     });
     clearBusyNote();
+    if (OPENCODE_GENERATION === "v2") {
+      // #6047 — 非阻塞旁路刷新本轮用量增量与上下文快照，绝不阻塞主回合返回。
+      void pollOpencodeSessionModel().catch(() => {});
+    }
     log(`[opencode-copresence] turn done | reply=${outcome.replyText.length}ch session=${runtime.sessionId.slice(0, 12)}`);
     return outcome.replyText || "（无回复）";
   }
