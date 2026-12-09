@@ -33,8 +33,9 @@
     - 每条戳声明的 version 字符串,必须在**同一个文件的正文里真的出现过**
       —— 抓"戳更新了但表格没改"
 
-  **发版模式**(`--package P --version V`,release gate 里跑)
-    - 由 V 是不是预发布版(含 `-`)推出 channel:有 `-` → preview,没有 → latest
+  **发版模式**(`--package P --version V [--channel preview|latest]`,release gate 里跑)
+    - 默认由 V 是不是预发布版(含 `-`)推出 channel:有 `-` → preview,没有 → latest
+    - 显式传 `--channel preview` 时(如 `release.yml` Stage 1 发布正式版号 `2.3.0` 到 preview 做 30 分钟烟测),按显式 channel 比对,避免和 `--verify-latest-from-npm` 形成死锁
     - 该 (package, channel) 下的每一条戳,version 必须等于 V
     - 红了的时候,把**文件里所有出现旧版本串的行**都打出来 —— 修法是机械的
 
@@ -65,10 +66,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import Callable
 
 DOCS = [
     "docs-site/docs/guide/getting-started.md",
@@ -88,17 +93,21 @@ def channel_of(version: str) -> str:
 def channel_shape_conflict(chan: str, ver: str, npm_latest_for_pkg: str | None) -> bool:
     """戳的 channel 和版本号形状对不上时,是不是真的矛盾。
 
-    🔴 `channel_of()` 是个**启发式**:靠"有没有 `-`"猜通道。它隐含一条假设 ——
-    **预发布版号只可能挂在 preview 上**。这个仓的发布实践violates 了它:
-    2026-08-26 一次**未带 `--tag preview` 的手工 publish**,让 npm 的
-    `dist-tags.latest` 直接指到了 `2.3.0-preview.47`。
+    🔴 `channel_of()` 是个**启发式**:靠"有没有 `-`"猜通道。它隐含两条假设:
+    1. **预发布版号只可能挂在 preview 上** —— 2026-08-26 一次未带 `--tag preview` 的手工
+       publish 让 npm 的 `dist-tags.latest` 直接指到了 `2.3.0-preview.47`。
+    2. **干净正式版号只可能挂在 latest 上** —— 两阶段 SOP(`docs/RELEASE-SOP.md §Step 7`)
+       要求正式版号(如 `2.3.0`)在升 `latest` 前必须先由 `release.yml` 发到 `preview` 通道
+       做 ≥30 分钟真实环境烟测;因此 `channel=preview` 指向无 `-` 版号是合法状态,
+       且 `npm_latest_for_pkg` 是 `latest` 真值而非 `preview` 真值,不能拿它判 preview 矛盾。
 
     所以当我们**手上有 npm 的真值**、且它确认 latest 就是这个版本时,
     启发式必须让位 —— 戳是对的,猜错的是那条形状规则。
-    没有真值时(结构模式/发版模式)仍按原来的启发式判,行为不变。
     """
     if channel_of(ver) == chan:
         return False
+    if chan == "preview":
+        return False          # 两阶段 SOP:正式版号先发 preview 烟测 ≥30min,再 promote latest
     if npm_latest_for_pkg is None:
         # 🔴 没有真值时**不判红**。原来这里是硬错误,依据是"预发布版号只可能在 preview"——
         #    而这条不变量已经**不成立**(latest 现在就指着 2.3.0-preview.47)。
@@ -112,8 +121,8 @@ def channel_shape_conflict(chan: str, ver: str, npm_latest_for_pkg: str | None) 
 
 
 def channel_shape_note(chan: str, ver: str, npm_latest_for_pkg: str | None) -> bool:
-    """形状对不上、但没有真值可判 —— 值得打印一句,不判红。"""
-    return channel_of(ver) != chan and npm_latest_for_pkg is None
+    """latest 戳形状对不上、但没有真值可判 —— 值得打印一句,不判红。"""
+    return chan == "latest" and channel_of(ver) != chan and npm_latest_for_pkg is None
 
 
 def latest_stamp_problems(
@@ -176,9 +185,11 @@ def parse(text: str) -> list[tuple[int, str, str, str]]:
 
 
 def run(repo: Path, package: str | None, version: str | None,
-        verify_latest: bool = False) -> int:
+        verify_latest: bool = False, channel: str | None = None,
+        fetch_npm_latest: Callable[[str], str | None] = npm_dist_tag_latest) -> int:
     problems = 0
     total_stamps = 0
+    target_channel = channel or (channel_of(version) if version else None)
     npm_latest: dict[str, str] = {}
     if verify_latest:
         # 先把所有 latest 戳提到的包查一遍;查不到就是"量不出来",不是"没问题"
@@ -190,7 +201,7 @@ def run(repo: Path, package: str | None, version: str | None,
                     if chan == "latest":
                         pkgs.add(pkg)
         for pkg in sorted(pkgs):
-            got = npm_dist_tag_latest(pkg)
+            got = fetch_npm_latest(pkg)
             if got is None:
                 print(f"::error::查不到 {npm_name(pkg)} 的 dist-tags.latest(网络/registry?)"
                       f" —— 拒绝通过:说不清楚就不说没问题", file=sys.stderr)
@@ -229,7 +240,7 @@ def run(repo: Path, package: str | None, version: str | None,
                       f"但正文里一次都没出现这个串 —— 戳更新了正文没改?")
                 problems += 1
 
-            if package and version and pkg == package and chan == channel_of(version):
+            if package and version and pkg == package and chan == target_channel:
                 if ver != version:
                     print(f"::error file={rel},line={lineno}::正在发 {package}@{version}"
                           f"({chan} 通道),而文档仍然断言 {chan}={ver}")
@@ -239,7 +250,7 @@ def run(repo: Path, package: str | None, version: str | None,
                             print(f"    {rel}:{i}: {l.strip()[:120]}")
 
     print(f"checked {total_stamps} version-claim stamp(s) across {len(DOCS)} doc(s)"
-          + (f"; releasing {package}@{version} ({channel_of(version)})" if package and version else ""))
+          + (f"; releasing {package}@{version} ({target_channel})" if package and version else ""))
     if problems:
         print(f"\n{problems} problem(s).")
         print("修法:把上面列出的每一行改成新版本上实测的行为,再更新对应的戳。")
@@ -304,6 +315,67 @@ def selftest() -> int:
           channel_shape_conflict("latest", "1.0.0-preview.1", "1.0.0-preview.1") is False)
     check("npm 真值是别的版本 → 仍判矛盾",
           channel_shape_conflict("latest", "1.0.0-preview.1", "2.0.0") is True)
+    check("preview 指向干净正式版号(烟测窗口)→ 不判矛盾(无真值)",
+          channel_shape_conflict("preview", "2.3.0", None) is False)
+    check("preview 指向干净正式版号(烟测窗口)→ 不判矛盾(npm latest 仍为旧预发布)",
+          channel_shape_conflict("preview", "2.3.0", "2.3.0-preview.221") is False)
+    check("preview 指向干净正式版号不出 latest-only 提示",
+          channel_shape_note("preview", "2.3.0", None) is False)
+
+    # ---- 端到端回归:--channel preview + 干净版号 2.3.0 + --verify-latest-from-npm ----
+    def write_fixture(root: Path, latest_ver: str, preview_ver: str) -> None:
+        doc = "\n".join([
+            stamp("agent-network", "latest", latest_ver),
+            stamp("agent-network", "preview", preview_ver),
+            f"latest={latest_ver}, preview={preview_ver}",
+            "",
+        ])
+        for rel in DOCS:
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(doc, encoding="utf-8")
+
+    mock_npm = lambda pkg: "2.3.0-preview.221" if pkg == "agent-network" else None
+
+    def run_quiet(*args, **kwargs) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = run(*args, **kwargs)
+        return rc, buf.getvalue()
+
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        # 1) 文档 preview=2.3.0、latest=2.3.0-preview.221(与 npm 真值一致)→ --channel preview 通过
+        write_fixture(repo, "2.3.0-preview.221", "2.3.0")
+        rc_ok, out_ok = run_quiet(
+            repo, "agent-network", "2.3.0", verify_latest=True, channel="preview",
+            fetch_npm_latest=mock_npm)
+        check("--channel preview + 干净版号 2.3.0 + --verify-latest-from-npm 放行",
+              rc_ok == 0 and "releasing agent-network@2.3.0 (preview)" in out_ok,
+              f"got rc={rc_ok}")
+
+        # 2) 不传 --channel 时保持向后兼容:按 channel_of('2.3.0')='latest' 比对 latest 戳 → 拦截
+        rc_compat, _ = run_quiet(
+            repo, "agent-network", "2.3.0", verify_latest=True, channel=None,
+            fetch_npm_latest=mock_npm)
+        check("省略 --channel 仍向后兼容按 channel_of(version)=latest 比对",
+              rc_compat == 1, f"got rc={rc_compat}")
+
+        # 3) preview 戳仍指旧预发布版 → --channel preview 必须拦红
+        write_fixture(repo, "2.3.0-preview.221", "2.3.0-preview.284")
+        rc_stale_preview, _ = run_quiet(
+            repo, "agent-network", "2.3.0", verify_latest=True, channel="preview",
+            fetch_npm_latest=mock_npm)
+        check("--channel preview 仍拦截过期的 preview 戳",
+              rc_stale_preview == 1, f"got rc={rc_stale_preview}")
+
+        # 4) latest 戳提前漂成 2.3.0(与 npm dist-tags.latest=2.3.0-preview.221 不符)→ 必须拦红
+        write_fixture(repo, "2.3.0", "2.3.0")
+        rc_drift_latest, _ = run_quiet(
+            repo, "agent-network", "2.3.0", verify_latest=True, channel="preview",
+            fetch_npm_latest=mock_npm)
+        check("--channel preview 不弱化 --verify-latest-from-npm(latest 戳漂移仍拦红)",
+              rc_drift_latest == 1, f"got rc={rc_drift_latest}")
 
     check("裸名补上 scope", npm_name("agent-network") == "@sleep2agi/agent-network",
           npm_name("agent-network"))
@@ -321,6 +393,8 @@ def main() -> int:
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--package")
     ap.add_argument("--version")
+    ap.add_argument("--channel", choices=("preview", "latest"),
+                    help="显式指定发版通道(不传时按 channel_of(version) 推断);release.yml 仅发 preview 通道")
     ap.add_argument("--verify-latest-from-npm", action="store_true",
                     help="把 channel=latest 的戳对 npm dist-tags.latest 比;需要网络")
     args = ap.parse_args()
@@ -329,9 +403,12 @@ def main() -> int:
     if bool(args.package) != bool(args.version):
         print("::error::--package 和 --version 必须一起给", file=sys.stderr)
         return 2
+    if args.channel and not (args.package and args.version):
+        print("::error::--channel 必须和 --package / --version 一起给", file=sys.stderr)
+        return 2
     repo = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"],
                                capture_output=True, text=True, check=True).stdout.strip())
-    return run(repo, args.package, args.version, args.verify_latest_from_npm)
+    return run(repo, args.package, args.version, args.verify_latest_from_npm, channel=args.channel)
 
 
 if __name__ == "__main__":
