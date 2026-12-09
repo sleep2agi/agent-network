@@ -3681,9 +3681,11 @@ function ownedSpawnStartGate(): { nodeId?: string; report: (text: string) => voi
   };
 }
 
-function restoreStatusAfterStartGate(prev: { status: string; task?: string }): void {
+function restoreStatusAfterStartGate(prev: { status: string; task?: string }): boolean {
   const restore = startGateStatusToRestore(lastReportedStatus, prev);
-  if (restore) void reportStatus(restore.status, restore.task).catch(() => {});
+  if (!restore) return false;
+  void reportStatus(restore.status, restore.task).catch(() => {});
+  return true;
 }
 
 async function ensureCodexAppServerSession(): Promise<
@@ -10656,7 +10658,12 @@ if (sideThreadsEnabled) {
       };
       warn(`[side-thread] startup failed closed: ${startupError?.message || startupError}`);
     } finally {
-      restoreStatusAfterStartGate(prevStatus);
+      // Publish newly enabled side_thread_capability immediately instead of waiting
+      // up to STATUS_HEARTBEAT_MS (3m) for the next periodic heartbeat when the
+      // start gate did not already trigger a status restore report.
+      if (!restoreStatusAfterStartGate(prevStatus) && sideThreadCapabilitySnapshot.supported === true) {
+        void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      }
     }
   }
 }
