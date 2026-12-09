@@ -7,7 +7,7 @@ import { spawn, execFileSync } from "node:child_process";
 
 const root = mkdtempSync(join(tmpdir(), "test906-cli-doc-"));
 const version = process.env.EXPECTED_CLI_VERSION || "2.3.0-preview.165";
-assert.match(version, /^2\.3\.0-preview\.[0-9]+$/);
+assert.match(version, /^\d+\.\d+\.\d+(?:-preview\.[0-9]+)?$/);
 execFileSync("tar", ["-xzf", `/artifact/sleep2agi-agent-network-${version}.tgz`, "-C", root]);
 const pkg = join(root, "package");
 symlinkSync("/work/agent-network/node_modules", join(pkg, "node_modules"));

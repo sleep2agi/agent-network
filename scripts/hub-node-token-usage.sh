@@ -23,16 +23,26 @@ nodes=$(printf '%s\n' "$out" | grep -oE '有用量的节点 [0-9]+' | grep -oE '
 total=$(printf '%s\n' "$out" | grep -E '^[^ ]+ +[0-9,]+ +[0-9,]+ +[0-9,]+' | head -1 | awk '{gsub(/,/,"",$4); print $4}')
 cache=$(printf '%s\n' "$out" | grep -E '^[^ ]+ +[0-9,]+ +[0-9,]+ +[0-9,]+' | head -1 | awk '{gsub(/,/,"",$5); print $5}')
 
-# 能力分母：有多少节点**装的是会报 token 的那一版**（>= 2.5.0-preview.180）。
+# 能力分母：有多少节点**装的是会报 token 的那一版**（>= 2.5.0-preview.180，含 2.5.0+ 正式版）。
 # 没有这个分母时，nodes=1 会被读成「只有一个节点在干活」，
 # 而实际可能是「只有一个节点有这能力」—— 两者在报表上同形（#3950）。
 capable=$(python3 - "$HOME/.commhub/commhub.db" <<'PY2' 2>/dev/null || echo "?"
 import sqlite3, sys, re
 c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+MIN = (2, 5, 0, 0, 180)
 n = 0
 for (v,) in c.execute("SELECT version FROM sessions WHERE version IS NOT NULL"):
-    m = re.match(r"^2\.5\.0-preview\.(\d+)$", str(v).strip())
-    if m and int(m.group(1)) >= 180:
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-preview\.(\d+))?$", str(v).strip())
+    if not m:
+        continue
+    rank = (
+        int(m.group(1)),
+        int(m.group(2)),
+        int(m.group(3)),
+        1 if m.group(4) is None else 0,
+        int(m.group(4)) if m.group(4) is not None else 0,
+    )
+    if rank >= MIN:
         n += 1
 print(n)
 PY2

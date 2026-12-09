@@ -138,7 +138,7 @@ tar -xzf "$NETWORK_TGZ" -C "$EXTRACTED" --one-top-level=agent-network
 node -e '
   for (const path of process.argv.slice(1)) {
     const pkg = require(path);
-    if (!/-preview\./.test(pkg.version) || pkg.publishConfig?.tag !== "preview") process.exit(1);
+    if (typeof pkg.version !== "string" || !/^\d+\.\d+\.\d+(?:-preview\.\d+)?$/.test(pkg.version) || pkg.publishConfig?.tag !== "preview") process.exit(1);
   }
 ' \
   "$EXTRACTED/agent-node/package/package.json" \
