@@ -77,6 +77,22 @@ test("a node started through the CLI carries the CLI's version stamp and is stil
   expect(() => verifyAdoptionProcess(identity, { ...withStamp("2.3.0"), env: { ...env, ANET_LAUNCHED_BY_CLI_VERSION: "2.3.0", API_KEY: "fixture-only-value" } }, opts))
     .toThrow("adopt_env_not_reproducible:API_KEY");
 });
+test("a node started through the CLI carries ANET_SCOPED_SECRETS_DELEGATED bound to its own node_id", () => {
+  const f = fixture(); const identity = verifyAdoptionLocalIdentity(f.req, f.opts);
+  const env = { HOME: f.home, PATH: "/bin" };
+  const argv = ["/usr/bin/agent-node", "--alias", f.req.alias, "--config", f.configPath];
+  const opts = { uid: f.opts.uid, home: f.home, defaultTmuxSocket: "/tmp/tmux-fixture/default", reproducibleEnv: env };
+  const withDelegation = (value: string) => ({ uid: f.opts.uid, cwd: f.req.workdir, argv, env: { ...env, ANET_SCOPED_SECRETS_DELEGATED: value } });
+  // Exact node_id binding from `anet node start` is accepted (persists in Linux /proc/<pid>/environ).
+  expect(verifyAdoptionProcess(identity, withDelegation(identity.nodeId), opts)).toBe("bare");
+  // Polluted or cross-node values still fail closed.
+  for (const bad of ["", "1", "n_other_fixture", `${identity.nodeId} `]) {
+    expect(() => verifyAdoptionProcess(identity, withDelegation(bad), opts)).toThrow("adopt_env_not_reproducible:ANET_SCOPED_SECRETS_DELEGATED");
+  }
+  // Never hides another irreproducible variable.
+  expect(() => verifyAdoptionProcess(identity, { ...withDelegation(identity.nodeId), env: { ...env, ANET_SCOPED_SECRETS_DELEGATED: identity.nodeId, API_KEY: "fixture-only-value" } }, opts))
+    .toThrow("adopt_env_not_reproducible:API_KEY");
+});
 // Bun 1.3 fs.chmodSync drops setgid/sticky bits, so use the real chmod(1).
 const chmodBits = (path: string, mode: number) => { if (spawnSync("chmod", [mode.toString(8), path]).status !== 0) throw new Error("chmod failed"); };
 test("#747 sticky group-writable workdir accepted only for the workdir itself", () => {

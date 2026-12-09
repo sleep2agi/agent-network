@@ -66,14 +66,14 @@ expect_red \
 expect_red \
   path-runtime-restores-image-only-filter \
   agent-node/src/runtime/readable-attachment-prompt.ts \
-  $'    return attachments.filter((attachment) =>\n      typeof attachment.file_id === "string" && attachment.file_id.length > 0\n      && isAllowlistedReadableAttachment(attachment));' \
-  $'    return attachments.filter((attachment) =>\n      (attachment.type === "image" || String(attachment.mime || "").startsWith("image/"))\n      && typeof attachment.file_id === "string" && attachment.file_id.length > 0\n      && isAllowlistedReadableAttachment(attachment));' \
+  $'    return attachments.filter((attachment) => {\n      if (hasControlledInboundLocalRelPath(attachment)) return true;\n      return typeof attachment.file_id === "string" && attachment.file_id.length > 0\n        && isAllowlistedReadableAttachment(attachment);\n    });' \
+  $'    return attachments.filter((attachment) => {\n      if (hasControlledInboundLocalRelPath(attachment)) return true;\n      return (attachment.type === "image" || String(attachment.mime || "").startsWith("image/"))\n        && typeof attachment.file_id === "string" && attachment.file_id.length > 0\n        && isAllowlistedReadableAttachment(attachment);\n    });' \
   'cd /workspace/agent-node && bun test src/runtime/readable-attachment-prompt.test.ts'
 
 expect_red \
   structured-runtime-accepts-nonimage \
   agent-node/src/runtime/readable-attachment-prompt.ts \
-  $'  return attachments.filter((attachment) =>\n    (attachment.type === "image" || String(attachment.mime || "").startsWith("image/"))\n    && (typeof attachment.file_id === "string" || typeof attachment.path === "string"));' \
+  $'  return attachments.filter((attachment) =>\n    isImageAttachment(attachment)\n    && (\n      typeof attachment.file_id === "string"\n      || typeof attachment.path === "string"\n      || hasControlledInboundLocalRelPath(attachment)\n    ));' \
   '  return [...attachments];' \
   'cd /workspace/agent-node && bun test src/runtime/readable-attachment-prompt.test.ts'
 
@@ -94,8 +94,8 @@ expect_red \
 expect_red \
   sender-path-enters-read-prompt \
   agent-node/src/runtime/readable-attachment-prompt.ts \
-  '      typeof attachment.file_id === "string" && attachment.file_id.length > 0' \
-  '      (typeof attachment.file_id === "string" || typeof attachment.path === "string")' \
+  '      return typeof attachment.file_id === "string" && attachment.file_id.length > 0' \
+  '      return (typeof attachment.file_id === "string" || typeof attachment.path === "string")' \
   'cd /workspace/agent-node && bun test src/runtime/readable-attachment-prompt.test.ts'
 
 [[ $MUTATIONS -eq 6 ]] || { echo "mutation denominator mismatch: $MUTATIONS/6" >&2; exit 1; }
