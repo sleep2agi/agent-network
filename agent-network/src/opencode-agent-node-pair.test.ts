@@ -21,6 +21,7 @@ import {
   agentNodeVersionRejectionMessage,
   comparePreviewVersions,
   compareReleaseVersions,
+  isPreviewChannelAgentNodePackage,
   newerAgentNodeVersionHint,
   opencodeExactPairInstallCommand,
   pairInfo,
@@ -473,5 +474,45 @@ describe("preview version comparison and the newer-agent-node hint", () => {
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  test("isPreviewChannelAgentNodePackage accepts clean SemVer and preview releases while rejecting legacy or malformed metadata", () => {
+    expect(isPreviewChannelAgentNodePackage({
+      name: "@sleep2agi/agent-node",
+      version: "2.5.0",
+      publishConfig: { tag: "preview" },
+    })).toBe(true);
+    expect(isPreviewChannelAgentNodePackage({
+      name: "@sleep2agi/agent-node",
+      version: "2.5.0-preview.247",
+      publishConfig: { tag: "preview" },
+    })).toBe(true);
+
+    // Malformed or non-release/preview versions fail closed
+    for (const badVersion of ["2.5.0-bad", "2.5.0-rc.1", "", " 2.5.0 ", "2.5", undefined, null, 250]) {
+      expect(isPreviewChannelAgentNodePackage({
+        name: "@sleep2agi/agent-node",
+        version: badVersion,
+        publishConfig: { tag: "preview" },
+      })).toBe(false);
+    }
+
+    // Missing or non-preview publishConfig.tag (e.g. legacy 2.4.x on latest) fails closed
+    for (const badPublishConfig of [undefined, null, {}, { tag: "latest" }, { tag: "" }]) {
+      expect(isPreviewChannelAgentNodePackage({
+        name: "@sleep2agi/agent-node",
+        version: "2.5.0",
+        publishConfig: badPublishConfig,
+      })).toBe(false);
+    }
+
+    // Wrong package name or non-object input fails closed
+    expect(isPreviewChannelAgentNodePackage({
+      name: "@sleep2agi/agent-network",
+      version: "2.3.0",
+      publishConfig: { tag: "preview" },
+    })).toBe(false);
+    expect(isPreviewChannelAgentNodePackage(null)).toBe(false);
+    expect(isPreviewChannelAgentNodePackage(undefined)).toBe(false);
   });
 });

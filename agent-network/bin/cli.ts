@@ -127,6 +127,7 @@ import {
   PAIRED_AGENT_NODE_VERSION,
   agentNodeHelpSupportsCodexAppServer,
   agentNodeHelpSupportsOpencode,
+  isPreviewChannelAgentNodePackage,
   nodeEngineWarning,
   opencodeExactPairInstallCommand,
   pairInfo,
@@ -4425,12 +4426,7 @@ function resolvePreviewAgentNodeEntrypoint(resolverEnv: NodeJS.ProcessEnv): stri
 
   const packageJsonPath = join(packageRoot, "package.json");
   const pkg = JSON.parse(readFileSync(packageJsonPath, "utf8"));
-  if (
-    pkg?.name !== "@sleep2agi/agent-node"
-    || typeof pkg?.version !== "string"
-    || !pkg.version.includes("-preview.")
-    || pkg?.publishConfig?.tag !== "preview"
-  ) {
+  if (!isPreviewChannelAgentNodePackage(pkg)) {
     throw new Error("resolved agent-node package is not a preview-channel candidate");
   }
 

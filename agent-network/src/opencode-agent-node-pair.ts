@@ -232,6 +232,28 @@ export function newerAgentNodeVersionHint(candidate: string, expected: string): 
 }
 
 /**
+ * Verify metadata of the `@sleep2agi/agent-node@preview` npx-fallback candidate.
+ * Accepts strict release SemVer (`X.Y.Z`) and preview SemVer (`X.Y.Z-preview.N`)
+ * because two-stage releases publish clean SemVer packages to the `preview`
+ * dist-tag first, while still requiring `@sleep2agi/agent-node` and
+ * `publishConfig.tag === "preview"` (rejecting legacy `2.4.x` / malformed versions).
+ */
+export function isPreviewChannelAgentNodePackage(pkg: unknown): boolean {
+  if (!pkg || typeof pkg !== "object") return false;
+  const candidate = pkg as {
+    name?: unknown;
+    version?: unknown;
+    publishConfig?: { tag?: unknown } | null;
+  };
+  if (candidate.name !== "@sleep2agi/agent-node") return false;
+  if (typeof candidate.version !== "string") return false;
+  if (candidate.version !== candidate.version.trim()) return false;
+  if (parseReleaseVersion(candidate.version) === null) return false;
+  if (candidate.publishConfig?.tag !== "preview") return false;
+  return true;
+}
+
+/**
  * 版本判据：精确配对（传了 expectedVersion）或 preview 通道（没传）。
  * 抽成纯函数是为了能脱离「Linux uid 语义」那套文件身份检查单独测。
  */
