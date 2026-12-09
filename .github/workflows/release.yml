@@ -561,7 +561,11 @@ jobs:
           # Try prefix match first, then grep fallback inside that dir.
           notes_body=""
           src=""
-          notes_file=$(ls docs/tests/release-v"$GATED_VER"*.md 2>/dev/null | head -1 || true)
+          if [ -f "docs/tests/release-v${GATED_VER}.md" ]; then
+            notes_file="docs/tests/release-v${GATED_VER}.md"
+          else
+            notes_file=$(ls docs/tests/release-v"$GATED_VER"*.md 2>/dev/null | head -1 || true)
+          fi
           if [ -z "$notes_file" ]; then
             notes_file=$(grep -rl "v$GATED_VER" docs/tests/release-*.md 2>/dev/null | head -1 || true)
           fi
