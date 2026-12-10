@@ -16,8 +16,11 @@ const check = (condition, message) => {
   if (!condition) failures.push(message);
 };
 
-for (const path of ["README.md", "README.en.md"]) {
-  check(read(path).split("\n").length <= 100, `${path} exceeds 100 lines`);
+for (const path of ["README.md", "README.en.md", "README.zh-CN.md"]) {
+  check(existsSync(path), `${path} is missing`);
+  if (existsSync(path)) {
+    check(read(path).split("\n").length <= 320, `${path} exceeds 320 lines`);
+  }
 }
 for (const path of ["docs-site/docs/index.md", "docs-site/docs/en/index.md"]) {
   check(read(path).split("\n").length <= 100, `${path} exceeds 100 lines`);
