@@ -8,6 +8,8 @@ import {
 } from "./opencode-v2-provider-client";
 import {
   isSafeOpenCodePathSegment,
+  OPENCODE_V2_CUSTOM_PROVIDER_OPS,
+  OPENCODE_V2_NATIVE_PROVIDER_OPS,
   OPENCODE_V2_PROVIDER_OPS,
   sanitizeOpenCodeV2ProviderText,
 } from "../shared/opencode-v2-provider-contract";
@@ -19,7 +21,9 @@ const wrap = (data: unknown, directory = WORKDIR) => ({ location: { directory },
 
 describe("#6073 OpenCode V2 Provider shared contract & redaction helpers", () => {
   test("path segment validator allows safe native IDs and blocks traversal, slashes, control chars and secret-shaped IDs", () => {
-    expect(OPENCODE_V2_PROVIDER_OPS).toHaveLength(14);
+    expect(OPENCODE_V2_NATIVE_PROVIDER_OPS).toHaveLength(14);
+    expect(OPENCODE_V2_CUSTOM_PROVIDER_OPS).toHaveLength(4);
+    expect(OPENCODE_V2_PROVIDER_OPS).toHaveLength(18);
     for (const ok of ["openai", "azure-openai", "cred_01JABC", "attempt:123", "org.provider@v2"]) {
       expect(isSafeOpenCodePathSegment(ok)).toBe(true);
     }

@@ -1,5 +1,6 @@
-// #6074 (#6072 PR2) — Hub encrypted RPC relay, Vault secret reference injection,
-// and in-memory long-polling wakeup for OpenCode V2 native Provider operations.
+// #6074 (#6072 PR2) & #6082 (#6072 PR3b) — Hub encrypted RPC relay, Vault secret
+// reference injection, and in-memory long-polling wakeup for OpenCode V2 native,
+// custom, and Hub Provider operations.
 //
 // Security & lifecycle invariants:
 //   1. Pure REST surface (0 B MCP `tools/list` delta).
@@ -24,15 +25,26 @@ import { canRestWriteNetwork, getUserNetworkIds, singleNetworkId } from "./netwo
 import { buildControllableMap } from "./node-lifecycle-controllable.js";
 import { hasSubscribers, pushEvent } from "./push.js";
 import { decryptSecret, encryptSecret, VaultError, vaultGet } from "./vault.js";
+import { isReservedEnvKey } from "./shared/reserved-env.js";
 import {
+  OPENCODE_V2_CUSTOM_NATIVE_PACKAGES,
+  OPENCODE_V2_HUB_PROVIDER_PROTOCOLS,
   OPENCODE_V2_PROVIDER_OPS,
+  isSafeOpenCodeCustomEnvName,
+  isSafeOpenCodeCustomProviderId,
   isSafeOpenCodePathSegment,
   projectOpenCodeV2CommandAttempt,
   projectOpenCodeV2Credential,
+  projectOpenCodeV2CustomProviderApplyHint,
+  projectOpenCodeV2CustomProviderSummary,
   projectOpenCodeV2Integration,
   projectOpenCodeV2OAuthAttempt,
   sanitizeOpenCodeV2ProviderText,
   type OpenCodeV2AnswerMap,
+  type OpenCodeV2CustomModelSpec,
+  type OpenCodeV2CustomProviderSettings,
+  type OpenCodeV2HubProviderDispatchSpec,
+  type OpenCodeV2HubProviderProtocol,
   type OpenCodeV2ProviderCatalogSnapshot,
   type OpenCodeV2ProviderErrorCode,
   type OpenCodeV2ProviderOp,
@@ -54,14 +66,27 @@ const READ_OPS = new Set<OpenCodeV2ProviderOp>([
   "list_integrations",
   "get_integration",
   "list_credentials",
+  "list_custom_providers",
 ]);
 const CREDENTIAL_BEARING_OPS = new Set<OpenCodeV2ProviderOp>([
   "connect_key",
   "oauth_start",
   "oauth_complete",
   "command_start",
+  "upsert_custom_provider",
+  "apply_hub_provider",
 ]);
 const SAFE_SECRET_KEY_REF_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const SAFE_HUB_PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SAFE_CUSTOM_HEADER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+const SAFE_CUSTOM_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const SAFE_CUSTOM_VARIANT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SENSITIVE_CUSTOM_VARIANT_KEY_RE = /(key|secret|token|pass|pwd|auth|cookie|bearer|header|body)/i;
+const BLOCKED_CUSTOM_ENV_PREFIXES = ["ANET_", "COMMHUB_", "OPENCODE_"] as const;
+const VALID_CUSTOM_PACKAGES = new Set<string>(OPENCODE_V2_CUSTOM_NATIVE_PACKAGES);
+const VALID_HUB_PROTOCOLS = new Set<string>(OPENCODE_V2_HUB_PROVIDER_PROTOCOLS);
+const VALID_CUSTOM_TRANSPORTS = new Set(["http", "sse", "websocket", "auto"]);
+const MAX_CUSTOM_TIMEOUT_MS = 600_000;
 const SAFE_MODEL_IDENT_RE = /^[^\s\u0000-\u001F\u007F]{1,512}$/;
 const SECRET_ID_RE = /^(sk-|ntok_|utok_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)/i;
 const VALID_ERROR_CODES = new Set<OpenCodeV2ProviderErrorCode>([
@@ -456,12 +481,217 @@ function validateOptionalAnswer(raw: unknown): { ok: true; value?: OpenCodeV2Ans
   return { ok: true, value: clean };
 }
 
+function validateCustomBaseUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2_048 || /[\s\u0000-\u001F\u007F]/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  const isLoopback =
+    parsed.hostname === "localhost"
+    || parsed.hostname === "127.0.0.1"
+    || parsed.hostname === "::1"
+    || parsed.hostname === "[::1]";
+  if (parsed.protocol === "https:") return trimmed;
+  if (parsed.protocol === "http:" && isLoopback) return trimmed;
+  return null;
+}
+
+function validateCustomEnvName(raw: unknown): string | null {
+  if (!isSafeOpenCodeCustomEnvName(raw)) return null;
+  if (isReservedEnvKey(raw) || BLOCKED_CUSTOM_ENV_PREFIXES.some((prefix) => raw.startsWith(prefix))) return null;
+  return raw;
+}
+
+function validateCustomSettings(raw: unknown): { ok: true; value: OpenCodeV2CustomProviderSettings } | { ok: false; message: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, message: "settings must be a JSON object" };
+  }
+  const allowed = new Set(["baseURL", "timeout", "headerTimeout", "chunkTimeout", "transport"]);
+  for (const k of Object.keys(raw)) {
+    if (!allowed.has(k)) return { ok: false, message: `unsupported settings key: ${k}` };
+  }
+  const out: OpenCodeV2CustomProviderSettings = {};
+  if (raw.baseURL !== undefined) {
+    const valid = validateCustomBaseUrl(raw.baseURL);
+    if (!valid) return { ok: false, message: "settings.baseURL must be an https:// or loopback http:// URL without credentials/query/hash" };
+    out.baseURL = valid;
+  }
+  if (raw.timeout !== undefined) {
+    if (raw.timeout === false) {
+      out.timeout = false;
+    } else if (typeof raw.timeout === "number" && Number.isInteger(raw.timeout) && raw.timeout >= 1 && raw.timeout <= MAX_CUSTOM_TIMEOUT_MS) {
+      out.timeout = raw.timeout;
+    } else {
+      return { ok: false, message: "settings.timeout must be false or integer 1..600000" };
+    }
+  }
+  if (raw.headerTimeout !== undefined) {
+    if (typeof raw.headerTimeout !== "number" || !Number.isInteger(raw.headerTimeout) || raw.headerTimeout < 1 || raw.headerTimeout > MAX_CUSTOM_TIMEOUT_MS) {
+      return { ok: false, message: "settings.headerTimeout must be integer 1..600000" };
+    }
+    out.headerTimeout = raw.headerTimeout;
+  }
+  if (raw.chunkTimeout !== undefined) {
+    if (typeof raw.chunkTimeout !== "number" || !Number.isInteger(raw.chunkTimeout) || raw.chunkTimeout < 1 || raw.chunkTimeout > MAX_CUSTOM_TIMEOUT_MS) {
+      return { ok: false, message: "settings.chunkTimeout must be integer 1..600000" };
+    }
+    out.chunkTimeout = raw.chunkTimeout;
+  }
+  if (raw.transport !== undefined) {
+    if (typeof raw.transport !== "string" || !VALID_CUSTOM_TRANSPORTS.has(raw.transport)) {
+      return { ok: false, message: "settings.transport must be one of http, sse, websocket, auto" };
+    }
+    out.transport = raw.transport as OpenCodeV2CustomProviderSettings["transport"];
+  }
+  return { ok: true, value: out };
+}
+
+function validateCustomHeaders(raw: unknown): { ok: true; value?: Record<string, string> } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true };
+  if (!isPlainRecord(raw)) return { ok: false, message: "headers must be a plain object" };
+  const entries = Object.entries(raw);
+  if (entries.length > 32) return { ok: false, message: "headers may contain at most 32 entries" };
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    if (!SAFE_CUSTOM_HEADER_NAME_RE.test(k)) return { ok: false, message: "invalid header name" };
+    if (typeof v !== "string" || v.length > 4_096 || /[\r\n\u0000]/.test(v)) {
+      return { ok: false, message: "header values must be single-line strings <= 4096 chars" };
+    }
+    out[k] = v;
+  }
+  return { ok: true, value: out };
+}
+
+function validateCustomModelSpec(raw: unknown): OpenCodeV2CustomModelSpec | null {
+  if (!isPlainRecord(raw)) return null;
+  const allowed = new Set(["name", "disabled", "capabilities", "variants", "limit", "cost"]);
+  for (const k of Object.keys(raw)) {
+    if (!allowed.has(k)) return null;
+  }
+  const out: OpenCodeV2CustomModelSpec = {};
+  if (raw.name !== undefined) {
+    const label = validateOptionalLabel(raw.name);
+    if (!label.ok || !label.value) return null;
+    out.name = label.value;
+  }
+  if (raw.disabled !== undefined) {
+    if (typeof raw.disabled !== "boolean") return null;
+    out.disabled = raw.disabled;
+  }
+  if (raw.capabilities !== undefined) {
+    if (!isPlainRecord(raw.capabilities)) return null;
+    const capAllowed = new Set(["temperature", "reasoning", "attachment", "toolcall", "input", "output"]);
+    for (const k of Object.keys(raw.capabilities)) {
+      if (!capAllowed.has(k)) return null;
+    }
+    const caps: NonNullable<OpenCodeV2CustomModelSpec["capabilities"]> = {};
+    for (const k of ["temperature", "reasoning", "attachment", "toolcall"] as const) {
+      if (raw.capabilities[k] !== undefined) {
+        if (typeof raw.capabilities[k] !== "boolean") return null;
+        caps[k] = raw.capabilities[k];
+      }
+    }
+    for (const dir of ["input", "output"] as const) {
+      const ioRaw = raw.capabilities[dir];
+      if (ioRaw !== undefined) {
+        if (!isPlainRecord(ioRaw)) return null;
+        const ioAllowed = new Set(["text", "audio", "image", "video", "pdf"]);
+        for (const k of Object.keys(ioRaw)) {
+          if (!ioAllowed.has(k) || typeof ioRaw[k] !== "boolean") return null;
+        }
+        caps[dir] = ioRaw as NonNullable<OpenCodeV2CustomModelSpec["capabilities"]>[typeof dir];
+      }
+    }
+    out.capabilities = caps;
+  }
+  if (raw.variants !== undefined) {
+    if (!isPlainRecord(raw.variants)) return null;
+    const vEntries = Object.entries(raw.variants);
+    if (vEntries.length > 32) return null;
+    const variants: Record<string, Record<string, string | number | boolean>> = {};
+    for (const [vName, vCfg] of vEntries) {
+      if (!SAFE_CUSTOM_VARIANT_KEY_RE.test(vName) || !isPlainRecord(vCfg)) return null;
+      const cfgEntries = Object.entries(vCfg);
+      if (cfgEntries.length > 16) return null;
+      const cleanCfg: Record<string, string | number | boolean> = {};
+      for (const [ck, cv] of cfgEntries) {
+        if (!SAFE_CUSTOM_VARIANT_KEY_RE.test(ck) || SENSITIVE_CUSTOM_VARIANT_KEY_RE.test(ck)) return null;
+        if (typeof cv === "boolean" || (typeof cv === "number" && Number.isFinite(cv))) {
+          cleanCfg[ck] = cv;
+        } else if (typeof cv === "string" && cv.length <= 128 && !/[\r\n\u0000-\u001F\u007F]/.test(cv)) {
+          cleanCfg[ck] = cv;
+        } else {
+          return null;
+        }
+      }
+      variants[vName] = cleanCfg;
+    }
+    out.variants = variants;
+  }
+  if (raw.limit !== undefined) {
+    if (!isPlainRecord(raw.limit)) return null;
+    const limAllowed = new Set(["context", "input", "output"]);
+    for (const [k, v] of Object.entries(raw.limit)) {
+      if (!limAllowed.has(k) || typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 100_000_000) return null;
+    }
+    out.limit = raw.limit as OpenCodeV2CustomModelSpec["limit"];
+  }
+  if (raw.cost !== undefined) {
+    if (!isPlainRecord(raw.cost)) return null;
+    const costAllowed = new Set(["input", "output", "cacheRead", "cacheWrite"]);
+    for (const [k, v] of Object.entries(raw.cost)) {
+      if (!costAllowed.has(k) || typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 100_000) return null;
+    }
+    out.cost = raw.cost as OpenCodeV2CustomModelSpec["cost"];
+  }
+  return out;
+}
+
+function validateCustomModels(
+  raw: unknown,
+): { ok: true; value?: Record<string, OpenCodeV2CustomModelSpec> } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true };
+  const out: Record<string, OpenCodeV2CustomModelSpec> = {};
+  if (Array.isArray(raw)) {
+    if (raw.length > 200) return { ok: false, message: "models may contain at most 200 entries" };
+    for (const item of raw) {
+      if (!isPlainRecord(item) || typeof item.modelID !== "string" || !SAFE_CUSTOM_MODEL_ID_RE.test(item.modelID) || SECRET_ID_RE.test(item.modelID)) {
+        return { ok: false, message: "invalid modelID in models array" };
+      }
+      const { modelID, ...rest } = item;
+      const spec = validateCustomModelSpec(rest);
+      if (!spec) return { ok: false, message: `invalid model spec for ${modelID}` };
+      out[modelID] = spec;
+    }
+    return { ok: true, value: out };
+  }
+  if (!isPlainRecord(raw)) return { ok: false, message: "models must be an object or array" };
+  const entries = Object.entries(raw);
+  if (entries.length > 200) return { ok: false, message: "models may contain at most 200 entries" };
+  for (const [modelID, specRaw] of entries) {
+    if (!SAFE_CUSTOM_MODEL_ID_RE.test(modelID) || SECRET_ID_RE.test(modelID)) {
+      return { ok: false, message: "invalid modelID in models map" };
+    }
+    const spec = validateCustomModelSpec(specRaw);
+    if (!spec) return { ok: false, message: `invalid model spec for ${modelID}` };
+    out[modelID] = spec;
+  }
+  return { ok: true, value: out };
+}
+
 type ParsedClientRequest =
   | {
       ok: true;
       op: OpenCodeV2ProviderOp;
       request: OpenCodeV2ProviderRequest;
       secretKeyRef?: string;
+      hubProviderId?: string;
     }
   | {
       ok: false;
@@ -473,16 +703,17 @@ function parseClientProviderRequest(raw: unknown): ParsedClientRequest {
   if (!isPlainRecord(raw)) {
     return { ok: false, error: "invalid_params", message: "request body must be a JSON object" };
   }
-  const op = raw.op;
-  if (typeof op !== "string" || !VALID_OP_SET.has(op)) {
+  const rawOp = raw.op;
+  if (typeof rawOp !== "string" || !VALID_OP_SET.has(rawOp)) {
     return { ok: false, error: "invalid_op", message: "unsupported opencode v2 provider op" };
   }
+  const op = rawOp as OpenCodeV2ProviderOp;
   const integrationIDRaw = raw.integrationID ?? raw.integrationId;
   const attemptIDRaw = raw.attemptID ?? raw.attemptId;
   const credentialIDRaw = raw.credentialID ?? raw.credentialId;
   const methodIDRaw = raw.methodID ?? raw.methodId;
 
-  switch (op as OpenCodeV2ProviderOp) {
+  switch (op) {
     case "list_integrations":
       return { ok: true, op: "list_integrations", request: { op: "list_integrations" } };
 
@@ -645,6 +876,135 @@ function parseClientProviderRequest(raw: unknown): ParsedClientRequest {
         op,
         request: { op, credentialID: credentialIDRaw },
       };
+
+    case "list_custom_providers":
+      return { ok: true, op: "list_custom_providers", request: { op: "list_custom_providers" } };
+
+    case "upsert_custom_provider": {
+      if (!isSafeOpenCodeCustomProviderId(raw.id)) {
+        return { ok: false, error: "invalid_params", message: "invalid custom provider id" };
+      }
+      const name = validateOptionalLabel(raw.name);
+      if (!name.ok) return { ok: false, error: "invalid_params", message: "invalid name" };
+      if (typeof raw.package !== "string" || !VALID_CUSTOM_PACKAGES.has(raw.package)) {
+        return { ok: false, error: "invalid_params", message: "package must be a pinned @opencode/ai/providers/* package" };
+      }
+      const settings = validateCustomSettings(raw.settings);
+      if (!settings.ok) return { ok: false, error: "invalid_params", message: settings.message };
+      const headers = validateCustomHeaders(raw.headers);
+      if (!headers.ok) return { ok: false, error: "invalid_params", message: headers.message };
+      const models = validateCustomModels(raw.models);
+      if (!models.ok) return { ok: false, error: "invalid_params", message: models.message };
+
+      let env: string[] | undefined;
+      if (raw.env !== undefined) {
+        if (!Array.isArray(raw.env) || raw.env.length > 16) {
+          return { ok: false, error: "invalid_params", message: "env must be an array of up to 16 variable names" };
+        }
+        env = [];
+        for (const item of raw.env) {
+          const valid = validateCustomEnvName(item);
+          if (!valid) return { ok: false, error: "invalid_params", message: "invalid or reserved env variable name" };
+          if (!env.includes(valid)) env.push(valid);
+        }
+      }
+
+      let apiKeyEnvName: string | undefined;
+      if (raw.apiKeyEnvName !== undefined) {
+        const valid = validateCustomEnvName(raw.apiKeyEnvName);
+        if (!valid) return { ok: false, error: "invalid_params", message: "invalid or reserved apiKeyEnvName" };
+        apiKeyEnvName = valid;
+      }
+
+      const hasApiKey = raw.apiKey !== undefined;
+      const hasRef = raw.secretKeyRef !== undefined;
+      if (hasApiKey && hasRef) {
+        return { ok: false, error: "invalid_params", message: "pass either apiKey or secretKeyRef, not both" };
+      }
+
+      let secretKeyRef: string | undefined;
+      let apiKey: string | undefined;
+      if (hasRef) {
+        if (
+          typeof raw.secretKeyRef !== "string"
+          || !SAFE_SECRET_KEY_REF_RE.test(raw.secretKeyRef)
+          || raw.secretKeyRef.startsWith("HUB_PROVIDER_")
+        ) {
+          return { ok: false, error: "invalid_secret_key_ref", message: "invalid secretKeyRef" };
+        }
+        secretKeyRef = raw.secretKeyRef;
+      } else if (hasApiKey) {
+        if (typeof raw.apiKey !== "string" || !raw.apiKey.trim() || raw.apiKey.length > 8_192 || /[\r\n\u0000]/.test(raw.apiKey)) {
+          return { ok: false, error: "invalid_params", message: "apiKey must be a non-empty single-line string" };
+        }
+        apiKey = raw.apiKey;
+      }
+
+      return {
+        ok: true,
+        op: "upsert_custom_provider",
+        ...(secretKeyRef !== undefined ? { secretKeyRef } : {}),
+        request: {
+          op: "upsert_custom_provider",
+          id: raw.id,
+          ...(name.value !== undefined ? { name: name.value } : {}),
+          package: raw.package,
+          settings: settings.value,
+          ...(headers.value !== undefined ? { headers: headers.value } : {}),
+          ...(models.value !== undefined ? { models: models.value } : {}),
+          ...(env !== undefined ? { env } : {}),
+          ...(apiKey !== undefined ? { apiKey } : {}),
+          ...(apiKeyEnvName !== undefined ? { apiKeyEnvName } : {}),
+        },
+      };
+    }
+
+    case "delete_custom_provider": {
+      const providerIDRaw = raw.providerID ?? raw.providerId;
+      if (!isSafeOpenCodeCustomProviderId(providerIDRaw)) {
+        return { ok: false, error: "invalid_params", message: "invalid providerID" };
+      }
+      return {
+        ok: true,
+        op: "delete_custom_provider",
+        request: { op: "delete_custom_provider", providerID: providerIDRaw },
+      };
+    }
+
+    case "apply_hub_provider": {
+      if (raw.apiKey !== undefined || raw.hubProvider !== undefined || raw.secretKeyRef !== undefined) {
+        return {
+          ok: false,
+          error: "invalid_params",
+          message: "apply_hub_provider only accepts hubProviderId; Hub resolves config and Vault credential server-side",
+        };
+      }
+      const hubProviderIdRaw = raw.hubProviderId ?? raw.hubProviderID;
+      if (
+        typeof hubProviderIdRaw !== "string"
+        || !SAFE_HUB_PROVIDER_ID_RE.test(hubProviderIdRaw)
+        || SECRET_ID_RE.test(hubProviderIdRaw)
+      ) {
+        return { ok: false, error: "invalid_params", message: "invalid hubProviderId" };
+      }
+      return {
+        ok: true,
+        op: "apply_hub_provider",
+        hubProviderId: hubProviderIdRaw,
+        request: {
+          op: "apply_hub_provider",
+          hubProviderId: hubProviderIdRaw,
+          hubProvider: {
+            id: hubProviderIdRaw,
+            label: "",
+            protocol: "openai-responses",
+            baseUrl: "",
+            models: [],
+          },
+          apiKey: "", // Filled from Hub DB + Vault after owner/admin verification
+        },
+      };
+    }
   }
 }
 
@@ -846,6 +1206,69 @@ function projectAckResult(op: OpenCodeV2ProviderOp, raw: unknown): Record<string
         ...(catalog ? { catalog } : {}),
       };
     }
+    case "list_custom_providers": {
+      if (!Array.isArray(raw.providers)) return null;
+      const providers = raw.providers
+        .slice(0, 500)
+        .map((p) => projectOpenCodeV2CustomProviderSummary(p))
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      return { providers };
+    }
+    case "upsert_custom_provider": {
+      const provider = projectOpenCodeV2CustomProviderSummary(raw.provider);
+      const apply = projectOpenCodeV2CustomProviderApplyHint(raw.apply);
+      if (!provider || typeof raw.created !== "boolean" || !apply) return null;
+      const envWritten =
+        raw.envWritten !== undefined && isSafeOpenCodeCustomEnvName(raw.envWritten)
+          ? raw.envWritten
+          : undefined;
+      return {
+        provider,
+        created: raw.created,
+        ...(envWritten ? { envWritten } : {}),
+        apply,
+      };
+    }
+    case "delete_custom_provider": {
+      const apply = projectOpenCodeV2CustomProviderApplyHint(raw.apply);
+      if (!isSafeOpenCodeCustomProviderId(raw.providerID) || raw.deleted !== true || !Array.isArray(raw.removedEnvNames) || !apply) {
+        return null;
+      }
+      const removedEnvNames = raw.removedEnvNames
+        .slice(0, 16)
+        .filter((n): n is string => isSafeOpenCodeCustomEnvName(n));
+      return {
+        providerID: raw.providerID,
+        deleted: true,
+        removedEnvNames,
+        apply,
+      };
+    }
+    case "apply_hub_provider": {
+      const provider = projectOpenCodeV2CustomProviderSummary(raw.provider);
+      const apply = projectOpenCodeV2CustomProviderApplyHint(raw.apply);
+      if (
+        typeof raw.hubProviderId !== "string"
+        || !SAFE_HUB_PROVIDER_ID_RE.test(raw.hubProviderId)
+        || SECRET_ID_RE.test(raw.hubProviderId)
+        || !provider
+        || typeof raw.created !== "boolean"
+        || !apply
+      ) {
+        return null;
+      }
+      const envWritten =
+        raw.envWritten !== undefined && isSafeOpenCodeCustomEnvName(raw.envWritten)
+          ? raw.envWritten
+          : undefined;
+      return {
+        hubProviderId: raw.hubProviderId,
+        provider,
+        created: raw.created,
+        ...(envWritten ? { envWritten } : {}),
+        apply,
+      };
+    }
   }
 }
 
@@ -916,7 +1339,10 @@ export function createOpenCodeV2ProviderRequest(
 
   // Vault secretKeyRef resolution: admin/owner only, strictly network-scoped, never echoed.
   const payloadToStore: OpenCodeV2ProviderRequest = { ...parsed.request };
-  if (parsed.secretKeyRef !== undefined && payloadToStore.op === "connect_key") {
+  if (
+    parsed.secretKeyRef !== undefined
+    && (payloadToStore.op === "connect_key" || payloadToStore.op === "upsert_custom_provider")
+  ) {
     if (authz.role !== "owner" && authz.role !== "admin") {
       return fail(403, "vault_admin_required", {
         message: "network owner/admin role required to inject Vault secrets via secretKeyRef",
@@ -927,13 +1353,87 @@ export function createOpenCodeV2ProviderRequest(
       if (typeof secretVal !== "string" || !secretVal.trim() || secretVal.length > 8_192 || /[\r\n\u0000]/.test(secretVal)) {
         return fail(404, "vault_key_missing", { message: "referenced Vault secret was not found in this network" });
       }
-      payloadToStore.key = secretVal;
+      if (payloadToStore.op === "connect_key") {
+        payloadToStore.key = secretVal;
+      } else {
+        payloadToStore.apiKey = secretVal;
+      }
     } catch (e) {
       if (e instanceof VaultError) {
         return fail(503, e.code, { message: "Vault unavailable for secretKeyRef resolution" });
       }
       return fail(503, "vault_unavailable", { message: "Vault unavailable for secretKeyRef resolution" });
     }
+  }
+
+  // Hub Provider dispatch resolution: owner/admin only, same-network lookup, enabled check,
+  // Vault credential resolution (direct key or secretKeyRef), encrypted via AES-GCM for target node.
+  if (payloadToStore.op === "apply_hub_provider") {
+    if (authz.role !== "owner" && authz.role !== "admin") {
+      return fail(403, "vault_admin_required", {
+        message: "network owner/admin role required to dispatch Hub Provider credentials",
+      });
+    }
+    const hubProviderId = parsed.hubProviderId ?? payloadToStore.hubProviderId;
+    const stored = db.get<{ revision: number; config_json: string; secret_key_ref: string; updated_at: number }>(
+      "SELECT revision, config_json, secret_key_ref, updated_at FROM hub_provider_configs WHERE network_id = ?1 AND provider_id = ?2",
+      authz.networkId,
+      hubProviderId,
+    );
+    if (!stored) {
+      return fail(404, "hub_provider_not_found", { message: "Hub provider not found in this network" });
+    }
+    let cfg: Record<string, unknown>;
+    try {
+      const parsedCfg = JSON.parse(stored.config_json);
+      if (!isPlainRecord(parsedCfg)) throw new Error("not_object");
+      cfg = parsedCfg;
+    } catch {
+      return fail(409, "invalid_hub_provider", { message: "stored Hub provider configuration is invalid" });
+    }
+    if (cfg.enabled !== true) {
+      return fail(409, "hub_provider_disabled", { message: "Hub provider is disabled" });
+    }
+    const cfgId = typeof cfg.id === "string" && SAFE_HUB_PROVIDER_ID_RE.test(cfg.id) ? cfg.id : null;
+    const cfgLabel = typeof cfg.label === "string" && cfg.label.trim() && cfg.label.length <= 120 && !/[\r\n\u0000-\u001F\u007F]/.test(cfg.label)
+      ? cfg.label.trim()
+      : null;
+    const cfgProtocol = typeof cfg.protocol === "string" && VALID_HUB_PROTOCOLS.has(cfg.protocol)
+      ? (cfg.protocol as OpenCodeV2HubProviderProtocol)
+      : null;
+    const cfgBaseUrl = validateCustomBaseUrl(cfg.baseUrl);
+    const cfgModels =
+      Array.isArray(cfg.models) && cfg.models.length > 0 && cfg.models.length <= 200
+      && cfg.models.every((m): m is string => typeof m === "string" && SAFE_CUSTOM_MODEL_ID_RE.test(m))
+        ? [...cfg.models]
+        : null;
+    if (!cfgId || !cfgLabel || !cfgProtocol || !cfgBaseUrl || !cfgModels) {
+      return fail(400, "invalid_hub_provider", {
+        message: "Hub provider configuration is incompatible with OpenCode V2 custom provider constraints",
+      });
+    }
+    let resolvedKey: string | null = null;
+    try {
+      resolvedKey = vaultGet(authz.networkId, stored.secret_key_ref);
+    } catch (e) {
+      if (e instanceof VaultError) {
+        return fail(503, e.code, { message: "Vault unavailable for Hub provider credential resolution" });
+      }
+      return fail(503, "vault_unavailable", { message: "Vault unavailable for Hub provider credential resolution" });
+    }
+    if (typeof resolvedKey !== "string" || !resolvedKey.trim() || resolvedKey.length > 8_192 || /[\r\n\u0000]/.test(resolvedKey)) {
+      return fail(404, "provider_key_missing", { message: "Hub provider credential is missing from Vault" });
+    }
+    const dispatchSpec: OpenCodeV2HubProviderDispatchSpec = {
+      id: cfgId,
+      label: cfgLabel,
+      protocol: cfgProtocol,
+      baseUrl: cfgBaseUrl,
+      models: cfgModels,
+    };
+    payloadToStore.hubProviderId = hubProviderId;
+    payloadToStore.hubProvider = dispatchSpec;
+    payloadToStore.apiKey = resolvedKey;
   }
 
   const now = opts.now ?? Date.now();

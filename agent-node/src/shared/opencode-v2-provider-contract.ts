@@ -10,7 +10,7 @@
 //   - Path parameters (integrationID, attemptID, credentialID) are strictly validated against
 //     path traversal, slashes, percent-encoding tricks, control chars, and secret-shaped strings.
 
-export const OPENCODE_V2_PROVIDER_OPS = [
+export const OPENCODE_V2_NATIVE_PROVIDER_OPS = [
   "list_integrations",
   "get_integration",
   "connect_key",
@@ -27,7 +27,44 @@ export const OPENCODE_V2_PROVIDER_OPS = [
   "delete_credential",
 ] as const;
 
+export const OPENCODE_V2_CUSTOM_PROVIDER_OPS = [
+  "list_custom_providers",
+  "upsert_custom_provider",
+  "delete_custom_provider",
+  "apply_hub_provider",
+] as const;
+
+export const OPENCODE_V2_PROVIDER_OPS = [
+  ...OPENCODE_V2_NATIVE_PROVIDER_OPS,
+  ...OPENCODE_V2_CUSTOM_PROVIDER_OPS,
+] as const;
+
+export type OpenCodeV2NativeProviderOp = (typeof OPENCODE_V2_NATIVE_PROVIDER_OPS)[number];
+export type OpenCodeV2CustomProviderOp = (typeof OPENCODE_V2_CUSTOM_PROVIDER_OPS)[number];
 export type OpenCodeV2ProviderOp = (typeof OPENCODE_V2_PROVIDER_OPS)[number];
+
+export const OPENCODE_V2_CUSTOM_NATIVE_PACKAGES = [
+  "@opencode/ai/providers/openai-compatible",
+  "@opencode/ai/providers/openai-compatible/responses",
+  "@opencode/ai/providers/openai",
+  "@opencode/ai/providers/openai/chat",
+  "@opencode/ai/providers/openai/responses",
+  "@opencode/ai/providers/anthropic",
+] as const;
+
+export const OPENCODE_V2_HUB_PROVIDER_PROTOCOLS = [
+  "openai-responses",
+  "openai-chat-completions",
+  "anthropic-messages",
+] as const;
+
+export type OpenCodeV2HubProviderProtocol = (typeof OPENCODE_V2_HUB_PROVIDER_PROTOCOLS)[number];
+
+const CUSTOM_OP_SET = new Set<string>(OPENCODE_V2_CUSTOM_PROVIDER_OPS);
+
+export function isOpenCodeV2CustomProviderOp(op: unknown): op is OpenCodeV2CustomProviderOp {
+  return typeof op === "string" && CUSTOM_OP_SET.has(op);
+}
 
 export type OpenCodeV2ProviderErrorCode =
   | "invalid_target"
@@ -163,9 +200,119 @@ export interface OpenCodeV2ProviderCatalogSnapshot {
   defaultModel: { providerId: string; id: string } | null;
 }
 
+export interface OpenCodeV2CustomProviderSettings {
+  baseURL?: string;
+  timeout?: number | false;
+  headerTimeout?: number;
+  chunkTimeout?: number;
+  transport?: "http" | "sse" | "websocket" | "auto";
+}
+
+export interface OpenCodeV2CustomModelIO {
+  text?: boolean;
+  audio?: boolean;
+  image?: boolean;
+  video?: boolean;
+  pdf?: boolean;
+}
+
+export interface OpenCodeV2CustomModelCapabilities {
+  temperature?: boolean;
+  reasoning?: boolean;
+  attachment?: boolean;
+  toolcall?: boolean;
+  input?: OpenCodeV2CustomModelIO;
+  output?: OpenCodeV2CustomModelIO;
+}
+
+export interface OpenCodeV2CustomModelLimit {
+  context?: number;
+  input?: number;
+  output?: number;
+}
+
+export interface OpenCodeV2CustomModelCost {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+export interface OpenCodeV2CustomModelSpec {
+  name?: string;
+  disabled?: boolean;
+  capabilities?: OpenCodeV2CustomModelCapabilities;
+  variants?: Record<string, Record<string, string | number | boolean>>;
+  limit?: OpenCodeV2CustomModelLimit;
+  cost?: OpenCodeV2CustomModelCost;
+}
+
+export interface OpenCodeV2CustomModelSummary {
+  modelID: string;
+  name: string;
+  disabled?: boolean;
+  capabilities?: OpenCodeV2CustomModelCapabilities;
+  variants?: string[];
+  limit?: OpenCodeV2CustomModelLimit;
+  cost?: OpenCodeV2CustomModelCost;
+}
+
+/** Secret-free readback summary for a custom provider in `opencode.json`. */
+export interface OpenCodeV2CustomProviderSummary {
+  id: string;
+  name: string;
+  package?: string;
+  settings?: OpenCodeV2CustomProviderSettings;
+  /** Configured header names only (values are NEVER exposed on readback). */
+  headerKeys: string[];
+  envNames: string[];
+  credentialPresent: boolean;
+  models: OpenCodeV2CustomModelSummary[];
+}
+
+export interface OpenCodeV2CustomProviderApplyHint {
+  strategy: "controlled_restart";
+  requiresRestart: true;
+  reason: "opencode_inline_config_and_env_loaded_at_start";
+  refreshAction: "refresh_catalog_after_restart";
+}
+
+/** Hub-resolved provider config encrypted into the one-shot node payload for `apply_hub_provider`. */
+export interface OpenCodeV2HubProviderDispatchSpec {
+  id: string;
+  label: string;
+  protocol: OpenCodeV2HubProviderProtocol;
+  baseUrl: string;
+  models: string[];
+}
+
 export type OpenCodeV2AnswerMap = Record<string, string | number | boolean>;
 
-export type OpenCodeV2ProviderRequest =
+export type OpenCodeV2CustomProviderRequest =
+  | { op: "list_custom_providers" }
+  | {
+      op: "upsert_custom_provider";
+      id: string;
+      name?: string;
+      package: string;
+      settings: OpenCodeV2CustomProviderSettings;
+      headers?: Record<string, string>;
+      models?:
+        | Record<string, OpenCodeV2CustomModelSpec>
+        | Array<{ modelID: string } & OpenCodeV2CustomModelSpec>;
+      env?: string[];
+      apiKey?: string;
+      apiKeyEnvName?: string;
+    }
+  | { op: "delete_custom_provider"; providerID: string }
+  | {
+      op: "apply_hub_provider";
+      hubProviderId: string;
+      hubProvider: OpenCodeV2HubProviderDispatchSpec;
+      apiKey: string;
+    };
+
+export type OpenCodeV2NativeProviderRequest =
   | { op: "list_integrations" }
   | { op: "get_integration"; integrationID: string }
   | {
@@ -208,6 +355,41 @@ export type OpenCodeV2ProviderRequest =
   | { op: "rename_credential"; credentialID: string; label: string }
   | { op: "activate_credential"; credentialID: string }
   | { op: "delete_credential"; credentialID: string };
+
+/** Relay wire request decrypted and executed by the target node / bound Daemon. */
+export type OpenCodeV2ProviderRequest =
+  | OpenCodeV2NativeProviderRequest
+  | OpenCodeV2CustomProviderRequest;
+
+/** Client-facing REST request accepted by `POST /api/nodes/:nodeId/opencode-v2/provider`. */
+export type OpenCodeV2ProviderClientRequest =
+  | Exclude<OpenCodeV2NativeProviderRequest, { op: "connect_key" }>
+  | {
+      op: "connect_key";
+      integrationID: string;
+      key?: string;
+      secretKeyRef?: string;
+      answer?: OpenCodeV2AnswerMap;
+      label?: string;
+    }
+  | { op: "list_custom_providers" }
+  | {
+      op: "upsert_custom_provider";
+      id: string;
+      name?: string;
+      package: string;
+      settings: OpenCodeV2CustomProviderSettings;
+      headers?: Record<string, string>;
+      models?:
+        | Record<string, OpenCodeV2CustomModelSpec>
+        | Array<{ modelID: string } & OpenCodeV2CustomModelSpec>;
+      env?: string[];
+      apiKey?: string;
+      secretKeyRef?: string;
+      apiKeyEnvName?: string;
+    }
+  | { op: "delete_custom_provider"; providerID: string }
+  | { op: "apply_hub_provider"; hubProviderId: string };
 
 export interface OpenCodeV2ProviderResultMap {
   list_integrations: {
@@ -269,6 +451,28 @@ export interface OpenCodeV2ProviderResultMap {
     credentialID: string;
     deleted: true;
     catalog?: OpenCodeV2ProviderCatalogSnapshot;
+  };
+  list_custom_providers: {
+    providers: OpenCodeV2CustomProviderSummary[];
+  };
+  upsert_custom_provider: {
+    provider: OpenCodeV2CustomProviderSummary;
+    created: boolean;
+    envWritten?: string;
+    apply: OpenCodeV2CustomProviderApplyHint;
+  };
+  delete_custom_provider: {
+    providerID: string;
+    deleted: true;
+    removedEnvNames: string[];
+    apply: OpenCodeV2CustomProviderApplyHint;
+  };
+  apply_hub_provider: {
+    hubProviderId: string;
+    provider: OpenCodeV2CustomProviderSummary;
+    created: boolean;
+    envWritten?: string;
+    apply: OpenCodeV2CustomProviderApplyHint;
   };
 }
 
@@ -812,5 +1016,183 @@ export function projectOpenCodeV2CommandAttempt(
     ...(expiresAt !== undefined ? { expiresAt } : {}),
     ...(credential ? { credential } : {}),
     ...(error ? { error } : {}),
+  };
+}
+
+const SAFE_CUSTOM_PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SAFE_CUSTOM_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const SAFE_CUSTOM_HEADER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+const SAFE_CUSTOM_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const SAFE_CUSTOM_VARIANT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const CUSTOM_VALID_TRANSPORTS = new Set(["http", "sse", "websocket", "auto"]);
+const CUSTOM_MAX_TIMEOUT_MS = 600_000;
+
+export function isSafeOpenCodeCustomProviderId(value: unknown): value is string {
+  return typeof value === "string" && SAFE_CUSTOM_PROVIDER_ID_RE.test(value) && !SECRET_SHAPED_ID_RE.test(value);
+}
+
+export function isSafeOpenCodeCustomEnvName(value: unknown): value is string {
+  return typeof value === "string" && SAFE_CUSTOM_ENV_NAME_RE.test(value);
+}
+
+function projectCustomIO(raw: unknown): OpenCodeV2CustomModelIO | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: OpenCodeV2CustomModelIO = {};
+  for (const k of ["text", "audio", "image", "video", "pdf"] as const) {
+    if (typeof raw[k] === "boolean") out[k] = raw[k];
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function projectCustomCapabilities(raw: unknown): OpenCodeV2CustomModelCapabilities | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: OpenCodeV2CustomModelCapabilities = {};
+  for (const k of ["temperature", "reasoning", "attachment", "toolcall"] as const) {
+    if (typeof raw[k] === "boolean") out[k] = raw[k];
+  }
+  const input = projectCustomIO(raw.input);
+  if (input) out.input = input;
+  const output = projectCustomIO(raw.output);
+  if (output) out.output = output;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function projectCustomLimit(raw: unknown): OpenCodeV2CustomModelLimit | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: OpenCodeV2CustomModelLimit = {};
+  for (const k of ["context", "input", "output"] as const) {
+    const v = raw[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100_000_000) out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function projectCustomCost(raw: unknown): OpenCodeV2CustomModelCost | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: OpenCodeV2CustomModelCost = {};
+  for (const k of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+    const v = raw[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1_000_000) out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function projectCustomSettings(
+  raw: unknown,
+  knownSecrets?: readonly (string | undefined | null)[],
+): OpenCodeV2CustomProviderSettings | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: OpenCodeV2CustomProviderSettings = {};
+  if (raw.baseURL !== undefined) {
+    const safeUrl = sanitizeSafeUrl(raw.baseURL, knownSecrets);
+    if (safeUrl) out.baseURL = safeUrl;
+  }
+  if (raw.timeout === false) {
+    out.timeout = false;
+  } else if (typeof raw.timeout === "number" && Number.isFinite(raw.timeout) && raw.timeout >= 0 && raw.timeout <= CUSTOM_MAX_TIMEOUT_MS) {
+    out.timeout = raw.timeout;
+  }
+  if (typeof raw.headerTimeout === "number" && Number.isFinite(raw.headerTimeout) && raw.headerTimeout >= 0 && raw.headerTimeout <= CUSTOM_MAX_TIMEOUT_MS) {
+    out.headerTimeout = raw.headerTimeout;
+  }
+  if (typeof raw.chunkTimeout === "number" && Number.isFinite(raw.chunkTimeout) && raw.chunkTimeout >= 0 && raw.chunkTimeout <= CUSTOM_MAX_TIMEOUT_MS) {
+    out.chunkTimeout = raw.chunkTimeout;
+  }
+  if (typeof raw.transport === "string" && CUSTOM_VALID_TRANSPORTS.has(raw.transport)) {
+    out.transport = raw.transport as OpenCodeV2CustomProviderSettings["transport"];
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Strict whitelist projection for a custom provider summary — never exposes header values or secrets. */
+export function projectOpenCodeV2CustomProviderSummary(
+  raw: unknown,
+  knownSecrets?: readonly (string | undefined | null)[],
+): OpenCodeV2CustomProviderSummary | null {
+  if (!isPlainRecord(raw)) return null;
+  if (!isSafeOpenCodeCustomProviderId(raw.id)) return null;
+  const id = raw.id;
+  const name = projectSafeString(raw.name, 120, knownSecrets) ?? id;
+  const pkg = typeof raw.package === "string" && (OPENCODE_V2_CUSTOM_NATIVE_PACKAGES as readonly string[]).includes(raw.package)
+    ? raw.package
+    : undefined;
+  const settings = projectCustomSettings(raw.settings, knownSecrets);
+
+  const headerKeys: string[] = [];
+  if (Array.isArray(raw.headerKeys)) {
+    for (const k of raw.headerKeys.slice(0, 32)) {
+      if (typeof k === "string" && SAFE_CUSTOM_HEADER_NAME_RE.test(k) && !headerKeys.includes(k)) {
+        headerKeys.push(k);
+      }
+    }
+  }
+
+  const envNames: string[] = [];
+  if (Array.isArray(raw.envNames)) {
+    for (const n of raw.envNames.slice(0, 16)) {
+      if (isSafeOpenCodeCustomEnvName(n) && !envNames.includes(n)) {
+        envNames.push(n);
+      }
+    }
+  }
+
+  const models: OpenCodeV2CustomModelSummary[] = [];
+  if (Array.isArray(raw.models)) {
+    for (const entry of raw.models.slice(0, 200)) {
+      if (!isPlainRecord(entry)) continue;
+      if (typeof entry.modelID !== "string" || !SAFE_CUSTOM_MODEL_ID_RE.test(entry.modelID) || SECRET_SHAPED_ID_RE.test(entry.modelID)) {
+        continue;
+      }
+      const modelName = projectSafeString(entry.name, 120, knownSecrets) ?? entry.modelID;
+      const capabilities = projectCustomCapabilities(entry.capabilities);
+      const limit = projectCustomLimit(entry.limit);
+      const cost = projectCustomCost(entry.cost);
+      let variants: string[] | undefined;
+      if (Array.isArray(entry.variants)) {
+        const cleanVariants = entry.variants
+          .filter((v): v is string => typeof v === "string" && SAFE_CUSTOM_VARIANT_NAME_RE.test(v) && !SECRET_SHAPED_ID_RE.test(v))
+          .slice(0, 32);
+        if (cleanVariants.length > 0) variants = cleanVariants;
+      }
+      models.push({
+        modelID: entry.modelID,
+        name: modelName,
+        ...(entry.disabled === true ? { disabled: true } : {}),
+        ...(capabilities ? { capabilities } : {}),
+        ...(variants ? { variants } : {}),
+        ...(limit ? { limit } : {}),
+        ...(cost ? { cost } : {}),
+      });
+    }
+  }
+
+  return {
+    id,
+    name,
+    ...(pkg ? { package: pkg } : {}),
+    ...(settings ? { settings } : {}),
+    headerKeys,
+    envNames,
+    credentialPresent: raw.credentialPresent === true,
+    models,
+  };
+}
+
+/** Strict whitelist projection for the controlled-restart apply hint returned by custom provider writes. */
+export function projectOpenCodeV2CustomProviderApplyHint(raw: unknown): OpenCodeV2CustomProviderApplyHint | null {
+  if (!isPlainRecord(raw)) return null;
+  if (
+    raw.strategy !== "controlled_restart"
+    || raw.requiresRestart !== true
+    || raw.reason !== "opencode_inline_config_and_env_loaded_at_start"
+    || raw.refreshAction !== "refresh_catalog_after_restart"
+  ) {
+    return null;
+  }
+  return {
+    strategy: "controlled_restart",
+    requiresRestart: true,
+    reason: "opencode_inline_config_and_env_loaded_at_start",
+    refreshAction: "refresh_catalog_after_restart",
   };
 }

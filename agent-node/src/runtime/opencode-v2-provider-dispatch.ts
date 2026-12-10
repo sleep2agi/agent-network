@@ -1,27 +1,44 @@
-// #6074 (#6072 PR2) — Node / Daemon SSE doorbell dispatcher for OpenCode V2
-// native Provider operations.
+// #6074 (#6072 PR2) & #6082 (#6072 PR3b) — Node / Daemon SSE doorbell dispatcher
+// for OpenCode V2 native Provider & custom/Hub Provider operations.
 //
 // Flow:
 //   1. Hub pushes metadata-only SSE event `{ type: "opencode_v2_provider_request", request_id }`.
 //   2. This dispatcher pulls the one-shot decrypted request payload via authenticated
 //      `GET /api/node/opencode-v2-provider-requests/:requestId` (never logs secrets).
-//   3. Locates the already-running local OpenCode V2 loopback endpoint via
-//      `readOpenCodeV2CatalogEndpoint` (self node workdir or Daemon-owned child dir).
-//   4. Executes the op through `executeOpenCodeV2ProviderOp` (strict loopback + redaction).
+//   3. For custom/Hub Provider ops (`list_custom_providers`, `upsert_custom_provider`,
+//      `delete_custom_provider`, `apply_hub_provider`): resolves the target node's safe
+//      managed work directory (no running loopback server required) and executes atomic
+//      0600 `opencode.json` / `.env` operations via `opencode-v2-custom-provider.ts`.
+//   4. For native loopback ops: locates the already-running local OpenCode V2 loopback
+//      endpoint via `readOpenCodeV2CatalogEndpoint` and executes through
+//      `executeOpenCodeV2ProviderOp`.
 //   5. Posts redacted result/error to `POST /api/node/opencode-v2-provider-requests/:requestId/ack`.
-//   6. On mutating ops returning a fresh `catalog` for this node, triggers `onCatalogRefreshed`
-//      so `config_snapshot.opencode_catalog` updates on Hub immediately.
+//   6. On mutating native ops returning a fresh `catalog` for this node, triggers
+//      `onCatalogRefreshed` so `config_snapshot.opencode_catalog` updates on Hub immediately.
 
+import { lstatSync } from "node:fs";
+import { resolve } from "node:path";
 import { findOwnedOpenCodeNodeDir } from "./opencode-catalog-dispatch";
 import { readOpenCodeV2CatalogEndpoint, type OpenCodeV2CatalogEndpoint } from "./opencode-v2-catalog-endpoint";
+import {
+  OpenCodeV2CustomProviderError,
+  deleteCustomProvider,
+  listCustomProviders,
+  mapHubProviderToOpenCodeV2Custom,
+  upsertCustomProvider,
+  type OpenCodeV2CustomProviderErrorCode,
+} from "./opencode-v2-custom-provider";
 import {
   executeOpenCodeV2ProviderOp,
   toOpenCodeV2ProviderErrorPayload,
   type OpenCodeV2ProviderCallOptions,
 } from "./opencode-v2-provider-client";
 import {
+  isOpenCodeV2CustomProviderOp,
   sanitizeOpenCodeV2ProviderText,
+  type OpenCodeV2CustomProviderRequest,
   type OpenCodeV2ProviderCatalogSnapshot,
+  type OpenCodeV2ProviderErrorCode,
   type OpenCodeV2ProviderOp,
   type OpenCodeV2ProviderRequest,
 } from "../shared/opencode-v2-provider-contract";
@@ -51,6 +68,7 @@ export interface OpenCodeV2ProviderDispatchDeps {
   onCatalogRefreshed?: (catalog: OpenCodeV2ProviderCatalogSnapshot) => Promise<void> | void;
   fetchImpl?: typeof fetch;
   resolveEndpoint?: (targetNodeId: string, targetAlias: string) => OpenCodeV2CatalogEndpoint | null;
+  resolveWorkDir?: (targetNodeId: string, targetAlias: string) => string | null;
   executeOp?: typeof executeOpenCodeV2ProviderOp;
 }
 
@@ -64,6 +82,19 @@ function collectRequestSecrets(req: OpenCodeV2ProviderRequest | undefined): stri
     if (typeof req.code === "string" && req.code) out.push(req.code, req.code.trim());
     if (typeof req.callbackURL === "string" && req.callbackURL) out.push(req.callbackURL, req.callbackURL.trim());
   }
+  if (req.op === "upsert_custom_provider") {
+    if (typeof req.apiKey === "string" && req.apiKey) {
+      out.push(req.apiKey, req.apiKey.trim());
+    }
+    if (req.headers && typeof req.headers === "object") {
+      for (const v of Object.values(req.headers)) {
+        if (typeof v === "string" && v.length >= 4) out.push(v, v.trim());
+      }
+    }
+  }
+  if (req.op === "apply_hub_provider" && typeof req.apiKey === "string" && req.apiKey) {
+    out.push(req.apiKey, req.apiKey.trim());
+  }
   if ("answer" in req && req.answer && typeof req.answer === "object") {
     for (const [k, v] of Object.entries(req.answer)) {
       if (typeof v === "string" && v.length >= 4 && /(key|secret|token|pass|pwd|auth)/i.test(k)) {
@@ -72,6 +103,120 @@ function collectRequestSecrets(req: OpenCodeV2ProviderRequest | undefined): stri
     }
   }
   return out;
+}
+
+function isSafeExistingWorkDir(candidate: unknown): string | null {
+  if (typeof candidate !== "string" || !candidate.trim() || /[\u0000-\u001F\u007F]/.test(candidate)) {
+    return null;
+  }
+  const normalized = resolve(candidate);
+  if (normalized !== candidate && !candidate.endsWith("/") && !candidate.endsWith("\\")) {
+    return null;
+  }
+  try {
+    const st = lstatSync(normalized);
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
+function defaultResolveWorkDir(
+  deps: OpenCodeV2ProviderDispatchDeps,
+  targetNodeId: string,
+  targetAlias: string,
+): string | null {
+  if (targetNodeId && targetNodeId === deps.selfNodeId) {
+    return isSafeExistingWorkDir(deps.nodeWorkDir) ?? isSafeExistingWorkDir(deps.cwd);
+  }
+  if (deps.isHostSupervisor && targetNodeId && targetAlias) {
+    const childDir = findOwnedOpenCodeNodeDir(deps.cwd, targetAlias, targetNodeId);
+    if (childDir) return isSafeExistingWorkDir(childDir);
+  }
+  return null;
+}
+
+function mapCustomErrorCode(code: OpenCodeV2CustomProviderErrorCode): OpenCodeV2ProviderErrorCode {
+  switch (code) {
+    case "not_found":
+      return "not_found";
+    case "invalid_workdir":
+      return "invalid_target";
+    case "unsafe_file":
+    case "invalid_config_json":
+      return "conflict";
+    default:
+      return "invalid_params";
+  }
+}
+
+function toCustomProviderErrorPayload(
+  err: unknown,
+  knownSecrets: readonly string[],
+): { code: OpenCodeV2ProviderErrorCode; message: string } {
+  if (err instanceof OpenCodeV2CustomProviderError) {
+    const code = mapCustomErrorCode(err.code);
+    return {
+      code,
+      message: sanitizeOpenCodeV2ProviderText(err.message, { maxChars: 240, knownSecrets }) || code,
+    };
+  }
+  return toOpenCodeV2ProviderErrorPayload(err, knownSecrets);
+}
+
+function executeCustomProviderRequest(
+  workDir: string,
+  payload: OpenCodeV2CustomProviderRequest,
+): Record<string, unknown> {
+  switch (payload.op) {
+    case "list_custom_providers": {
+      const providers = listCustomProviders(workDir);
+      return { providers };
+    }
+    case "upsert_custom_provider": {
+      const res = upsertCustomProvider(workDir, {
+        id: payload.id,
+        ...(payload.name !== undefined ? { name: payload.name } : {}),
+        package: payload.package,
+        settings: payload.settings,
+        ...(payload.headers !== undefined ? { headers: payload.headers } : {}),
+        ...(payload.models !== undefined ? { models: payload.models } : {}),
+        ...(payload.env !== undefined ? { env: payload.env } : {}),
+        ...(payload.apiKey !== undefined ? { apiKey: payload.apiKey } : {}),
+        ...(payload.apiKeyEnvName !== undefined ? { apiKeyEnvName: payload.apiKeyEnvName } : {}),
+      });
+      return {
+        provider: res.provider,
+        created: res.created,
+        ...(res.envWritten ? { envWritten: res.envWritten } : {}),
+        apply: res.apply,
+      };
+    }
+    case "delete_custom_provider": {
+      const res = deleteCustomProvider(workDir, payload.providerID, { removeOrphanedEnv: true });
+      return {
+        providerID: res.id,
+        deleted: res.deleted,
+        removedEnvNames: res.removedEnvNames,
+        apply: res.apply,
+      };
+    }
+    case "apply_hub_provider": {
+      const mapped = mapHubProviderToOpenCodeV2Custom(payload.hubProvider);
+      const res = upsertCustomProvider(workDir, {
+        ...mapped.input,
+        apiKey: payload.apiKey,
+      });
+      return {
+        hubProviderId: payload.hubProviderId,
+        provider: res.provider,
+        created: res.created,
+        ...(res.envWritten ? { envWritten: res.envWritten } : {}),
+        apply: res.apply,
+      };
+    }
+  }
 }
 
 function defaultResolveEndpoint(
@@ -157,6 +302,36 @@ export async function handleOpenCodeV2ProviderDoorbell(
     const networkId = String(pull.body.network_id ?? deps.networkId ?? "local");
     const payload = pull.body.payload as OpenCodeV2ProviderRequest;
     const knownSecrets = collectRequestSecrets(payload);
+
+    // Custom & Hub Provider ops operate directly on the node's private 0600 workdir
+    // and do NOT require a running OpenCode V2 loopback server.
+    if (isOpenCodeV2CustomProviderOp(payload.op)) {
+      const resolveDir = deps.resolveWorkDir
+        ? () => deps.resolveWorkDir!(targetNodeId, targetAlias)
+        : () => defaultResolveWorkDir(deps, targetNodeId, targetAlias);
+      const rawWorkDir = resolveDir();
+      const workDir = rawWorkDir ? isSafeExistingWorkDir(rawWorkDir) : null;
+      if (!workDir) {
+        await postAck({
+          ok: false,
+          error: {
+            code: "unavailable",
+            message: "OpenCode V2 node work directory is unavailable",
+          },
+        });
+        return;
+      }
+      try {
+        const data = executeCustomProviderRequest(workDir, payload as OpenCodeV2CustomProviderRequest);
+        await postAck({ ok: true, data });
+        deps.log(`[opencode-v2-provider] ${payload.op} (${requestId}) succeeded`);
+      } catch (err) {
+        const safeErr = toCustomProviderErrorPayload(err, knownSecrets);
+        await postAck({ ok: false, error: safeErr });
+        deps.warn(`[opencode-v2-provider] ${payload.op} (${requestId}) failed: ${safeErr.code}`);
+      }
+      return;
+    }
 
     const resolveEp = deps.resolveEndpoint
       ? () => deps.resolveEndpoint!(targetNodeId, targetAlias)
