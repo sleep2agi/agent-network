@@ -9,7 +9,7 @@ COPY docs-site/package.json docs-site/package-lock.json ./
 RUN npm ci
 
 WORKDIR /workspace
-COPY README.md README.en.md ./
+COPY README.md README.en.md README.zh-CN.md ./
 COPY docs-site ./docs-site
 COPY docs ./docs
 COPY tests/qa-frontdoor-docs/run.mjs ./tests/qa-frontdoor-docs/run.mjs

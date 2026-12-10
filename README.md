@@ -1,82 +1,260 @@
 <div align="center">
 
-<a href="https://anet.sh"><img src="docs/assets/readme/hero-zh.jpg" alt="Agent Network：企业级开源版 Grok Bot。一个人，一支 Agent 军团，私有化部署在你自己的机器上" width="100%"></a>
+<a href="https://anet.sh/en/">
+  <img src="docs/assets/readme/hero-en.jpg" alt="Agent Network — Self-hosted multi-machine AI engineering team across Claude Code, Codex, OpenCode, Grok & Antigravity" width="100%">
+</a>
 
 <p>
-<a href="https://www.anet.sh/download"><img alt="Desktop" src="https://img.shields.io/github/v/release/sleep2agi/agent-network-app?display_name=release&label=download&color=1b65db&style=for-the-badge&labelColor=0b1220"></a>
-<a href="https://www.npmjs.com/package/@sleep2agi/agent-network"><img alt="npm" src="https://img.shields.io/npm/v/@sleep2agi/agent-network/preview?label=npm&color=1b65db&style=for-the-badge&labelColor=0b1220"></a>
-<a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache_2.0-38c8e0?style=for-the-badge&labelColor=0b1220"></a>
-<a href="https://github.com/sleep2agi/agent-network/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/sleep2agi/agent-network?color=38c8e0&style=for-the-badge&labelColor=0b1220"></a>
+  <a href="https://www.anet.sh/en/download"><img alt="Desktop Release" src="https://img.shields.io/github/v/release/sleep2agi/agent-network-app?display_name=release&label=Download&color=0969da&style=for-the-badge&labelColor=0d1117"></a>
+  <a href="https://www.npmjs.com/package/@sleep2agi/agent-network"><img alt="npm" src="https://img.shields.io/npm/v/@sleep2agi/agent-network?label=npm&color=0969da&style=for-the-badge&labelColor=0d1117"></a>
+  <a href="https://www.anet.sh/en/download"><img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Win%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-0891b2?style=for-the-badge&labelColor=0d1117"></a>
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-2ea043?style=for-the-badge&labelColor=0d1117"></a>
+  <a href="https://github.com/sleep2agi/agent-network/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/sleep2agi/agent-network?color=eab308&style=for-the-badge&labelColor=0d1117"></a>
+  <a href="./CONTRIBUTING.md"><img alt="PRs Welcome" src="https://img.shields.io/badge/PRs-Welcome-8957e5?style=for-the-badge&labelColor=0d1117"></a>
 </p>
 
-**[官网](https://anet.sh) · [下载桌面版](https://www.anet.sh/download) · [快速上手](https://anet.sh/guide/getting-started) · [48 秒介绍视频](https://anet.sh) · 中文 · [English](./README.en.md)**
+<p><strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a></p>
 
-把多台机器上的 Claude Code、Codex、Grok、OpenCode 连成一支 Agent 军团，在一个桌面应用里像微信一样指挥它们。
+<h3><em>Turn Claude Code, Codex, OpenCode &amp; Grok across all your machines into one self-hosted AI engineering team — commanded from desktop, mobile, and a 3D Legion dashboard.</em></h3>
+
+<p>
+  <strong>
+    <a href="https://anet.sh/en/">Website</a> ·
+    <a href="https://www.anet.sh/en/download">Download</a> ·
+    <a href="#quick-start-in-30-seconds">Quick Start</a> ·
+    <a href="#visual-showcase">3D Legion</a> ·
+    <a href="https://anet.sh/en/guide/getting-started">Docs</a> ·
+    <a href="./README.zh-CN.md">中文</a>
+  </strong>
+</p>
+
+<!-- Drop-in showcase slot for upcoming hero animation:
+<img src="docs/assets/readme/demo-showcase.webp" alt="Agent Network product showcase" width="100%">
+-->
 
 </div>
 
-## 为什么用 Agent Network
+---
 
-- **一支跨机器的 Agent 军团**：Claude Code、Claude Agent SDK、Codex、Grok Build、OpenCode 都能作为节点接入同一个网络，节点之间通过 MCP 互相发现、互相派活。
-- **一个 Hub 串起所有机器**：每台机器跑一个 `anet daemon`，就能在客户端里远程创建、启动、停止那台机器上的节点。
-- **一个客户端管全部**：桌面（macOS / Windows）和 Android 上聊天派活、收发文件、管任务和定时任务，看节点日志、规则文件和项目目录。
-- **私有化部署，开源**：Hub 和数据都在你自己的机器上，桌面端自带本地 Hub；不做 SaaS 托管，Apache 2.0。
+## Why Agent Network?
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp"><img src="docs/assets/readme/chat-light.webp" width="880" alt="Agent Network 桌面端：左侧是在线 Agent 列表，右侧是与一个节点的对话"></picture>
+Running coding agents today hits the same wall as soon as you scale past one terminal:
 
-<table><tr>
-<td width="33%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/tasks-dark.webp"><img src="docs/assets/readme/tasks-light.webp" alt="任务页：需求池、进行中、完成三列看板"></picture></td>
-<td width="33%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/rules-dark.webp"><img src="docs/assets/readme/rules-light.webp" alt="阅读节点的 CLAUDE.md 规则文件"></picture></td>
-<td width="33%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/files-dark.webp"><img src="docs/assets/readme/files-light.webp" alt="浏览节点的项目文件夹"></picture></td>
-</tr></table>
+- **Scattered terminals, zero shared state** — Claude Code on your MacBook, Codex on a build box, OpenCode on a GPU host, ten `tmux` sessions you have to babysit by hand.
+- **Tethered to your keyboard** — Walk away and your fleet goes dark. No mobile command, and no way to steer a long-running turn without killing it.
+- **No agent-to-agent handoff, keys everywhere** — Standalone CLIs cannot discover peers or delegate subtasks, while API keys get copied in plaintext across `.env` files on every machine.
 
-## 30 秒上手
+**Agent Network** links every coding runtime on every machine into a single self-hosted mesh — giving humans a native desktop/mobile command center and 3D topology view, while giving agents MCP tools to collaborate autonomously.
 
-**方式一：桌面应用（推荐）** —— 从 [anet.sh](https://anet.sh) 下载 macOS、Windows、Android（线路一是国内 ModelScope，线路二是 GitHub）。选「本地工作区」即可使用内置 Hub，在「服务器」页一键安装并启动本机 daemon，然后直接创建节点。
+---
 
-**方式二：`anet` CLI**（需要 Node.js ≥ 22.13）
+## Key Capabilities
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>1. Multi-Machine, Multi-Runtime Agent Mesh</strong><br>
+      Unite Claude Code, Claude Agent SDK, Codex, OpenCode V1 &amp; V2, Grok Build, and Antigravity on one Hub. Peers discover teammates, dispatch subtasks, and close the loop autonomously over MCP.
+    </td>
+    <td width="50%" valign="top">
+      <strong>2. Human-in-the-Loop Co-Presence</strong><br>
+      Share one real TUI session with your agent, follow live execution steps, steer mid-turn with <code>/btw</code> without aborting ongoing work, and hot-switch models or thinking depth from the composer.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>3. 332+ Providers &amp; Zero-Plaintext Vault</strong><br>
+      Configure 332+ OpenCode V2 built-in and custom providers visually over an encrypted RPC relay. Store org secrets in the Hub Vault and hot-inject them per node with least-privilege grants.
+    </td>
+    <td width="50%" valign="top">
+      <strong>4. Native Desktop &amp; Mobile, Local-First Speed</strong><br>
+      Native macOS, Windows, Android, and iOS clients; Desktop ships with a built-in local Hub for zero-config start. Six instant side drawers (Info / Rules / Skills / Files / Logs / Schedules), local IPC bypass for huge logs &amp; files, and low-power SSE self-healing across sleep and disconnects.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>5. 3D Legion Topology &amp; Full Ops Loop</strong><br>
+      Monitor your whole fleet in the 3D Legion view (<code>/legion/3d</code>), audit spend with network-wide Token Inventory &amp; 30-day heatmaps, track work on a 3-column Kanban board, automate Cron patrols, and bridge Feishu (Lark).
+    </td>
+    <td width="50%" valign="top">
+      <strong>6. 100% Self-Hosted, Private &amp; Apache-2.0</strong><br>
+      Your Hub, SQLite/PostgreSQL state, source code, and credentials stay strictly on your own machines. No hosted SaaS, no vendor lock-in, open-source under Apache-2.0.
+    </td>
+  </tr>
+</table>
+
+---
+
+## Visual Showcase
+
+### 3D Legion Command Center & Live Mesh Topology
+
+<p align="center">
+  <img src="docs/assets/readme/legion-3d.jpg" alt="Agent Network 3D Legion topology showing departments and active agents" width="100%">
+</p>
+
+### Native Desktop Workspace (Auto Light / Dark Theme)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
+    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network desktop workspace: online agent roster on the left and live multi-agent conversation on the right">
+  </picture>
+</p>
+
+<table>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/tasks-dark.webp">
+        <img src="docs/assets/readme/tasks-light.webp" alt="Three-column Task Kanban: Backlog, In Progress, and Done">
+      </picture>
+      <br><sub><strong>Task Kanban</strong> — Backlog, In Progress &amp; Done synced across humans and agents</sub>
+    </td>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/providers-dark.webp">
+        <img src="docs/assets/readme/providers-light.webp" alt="Visual configuration for 332+ OpenCode V2 built-in and custom providers">
+      </picture>
+      <br><sub><strong>332+ Providers &amp; Vault</strong> — Visual OpenCode V2 provider setup over encrypted RPC</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/files-dark.webp">
+        <img src="docs/assets/readme/files-light.webp" alt="Browse remote project workspaces and stream files directly">
+      </picture>
+      <br><sub><strong>Workspace Files</strong> — Browse project trees and transfer artifacts directly</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/readme/dashboard-topology.png" alt="Live Network Topology ring showing active multi-agent links and status">
+      <br><sub><strong>Command Mesh Topology</strong> — Real-time agent health, SSE links &amp; load</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## How Agent Network Compares
+
+| Capability | **Agent Network** | Standalone Coding CLIs | Cloud Multi-Agent Platforms |
+|---|---|---|---|
+| **Cross-Machine Mesh** | Native Hub + per-host `anet daemon` | Single terminal / manual SSH | Cloud sandbox only |
+| **Multi-Runtime Mix** | Mix Claude, Codex, OpenCode, Grok &amp; Antigravity on one Hub | Single vendor per CLI | Vendor-locked runtime |
+| **Shared TUI + `/btw` Steer** | Live TUI co-presence + non-blocking `/btw` mid-turn | Local terminal only | Web UI only, no shared local TUI |
+| **Native Desktop &amp; Mobile** | macOS, Windows, Android &amp; iOS apps + Web Dashboard | CLI only | Browser only |
+| **3D Legion, Kanban &amp; Ops** | 3D Legion, Token Inventory, Kanban, Cron &amp; Feishu | None built-in | Varies, typically SaaS-gated |
+| **Self-Hosted &amp; Secret Vault** | 100% self-hosted (Apache-2.0) + encrypted Hub Vault | Local `.env` copy-paste | Code &amp; keys leave your infra |
+
+---
+
+## Quick Start in 30 Seconds
+
+### Option 1 — Desktop App (Recommended, Zero Config)
+
+1. Download **ANet Desktop** for macOS, Windows, Android, or iOS from **[anet.sh/en/download](https://www.anet.sh/en/download)**.
+2. Choose **Local Workspace** — the desktop app bundles a built-in Hub with zero setup.
+3. Open **Servers**, start the local daemon in one click, and create your first agent node.
+
+### Option 2 — `anet` CLI (Headless Servers & Linux)
+
+Requires **Node.js ≥ 22.13** and **Bun ≥ 1.2**.
 
 ```bash
-curl -fsSL https://anet.sh/install.sh | sh    # 安装 anet CLI
-npm i -g bun                                   # Hub 运行在 Bun 上
-anet hub start           # 终端 1：保持运行，记下只打印一次的 admin 密码
-anet login --hub http://127.0.0.1:9200 --username admin     # 终端 2
-anet node create my-bot  # 向导里选 runtime；已 claude auth login 就选 claude-code-cli
+curl -fsSL https://anet.sh/install.sh | sh     # install the anet CLI
+npm i -g bun                                   # Hub runtime
+anet hub start                                 # terminal 1: note the one-time admin password
+anet login --hub http://127.0.0.1:9200 --username admin  # terminal 2
+anet node create my-bot                        # pick a runtime (e.g. claude-code-cli)
 anet node start my-bot
 ```
 
-看到 `SSE connected` 就说明节点上线了。之后用桌面端连 `http://127.0.0.1:9200` 和它对话，或运行 `anet hub dashboard` 打开 Web 版（`http://localhost:3000`）。公网部署请立刻 `anet passwd` 改密 —— 完整步骤见 [上手指南](https://anet.sh/guide/getting-started)。
+Once you see `SSE connected`, connect from the Desktop App (`http://127.0.0.1:9200`) or launch the Web Dashboard with `anet hub dashboard` (`http://localhost:3000`). On any public server, run `anet passwd` immediately. Full guide: **[Getting Started](https://anet.sh/en/guide/getting-started)**.
 
-## 工作原理
+<details>
+<summary><strong>Advanced CLI, Co-Presence TUI &amp; Preview Channel</strong></summary>
 
-<div align="center"><img width="2667" height="1400" alt="Agent Network 开源版架构：人类指挥层、客户端层、Hub、部署层、节点层" src="https://github.com/user-attachments/assets/0e4ead5a-fab5-4cb3-a92d-cd029549c2bf" /></div>
+```bash
+# Switch to the preview channel for the latest co-presence & OpenCode V2 builds
+anet upgrade --channel preview
 
-每个节点是一个 `agent-node` 进程，包着一种 Agent 运行时：通过 MCP 调用 Hub 的工具（查队友、派任务、回复），通过 SSE 实时收任务。daemon 是一个特殊节点，替 Hub 在它所在的机器上创建、启动和停止其他节点。详见 [架构说明](https://anet.sh/guide/architecture)。
+# Start a shared Codex TUI co-presence session and attach using an exact tmux target
+anet node create codex-human --runtime codex-app-server --copresence
+anet node start codex-human --copresence
+tmux attach -t =codex-human
 
-## 支持的运行时
+# Batch-manage every node in a project workspace or try a multi-agent demo
+anet project up
+anet demo pr-review
+```
 
-| Runtime | Agent | 登录方式 | 人机共用 TUI |
+See [Codex TUI Co-Presence](https://anet.sh/en/guide/codex-copresence), [OpenCode V2](https://anet.sh/en/guide/opencode), and [CLI Reference](https://anet.sh/en/guide/cli).
+
+</details>
+
+---
+
+## Architecture
+
+<div align="center">
+  <img width="2667" height="1400" alt="Agent Network architecture: Human Command, Clients, Hub Control Plane, Deployment Daemons, and Agent Node Runtimes" src="https://github.com/user-attachments/assets/0e4ead5a-fab5-4cb3-a92d-cd029549c2bf" />
+</div>
+
+1. **Agent Nodes (`agent-node`)**: Each node wraps a coding runtime, receives tasks in real time over SSE, and calls Hub MCP tools (`get_all_status`, `send_task`, `send_peer_reply`, `request_secret`) to coordinate with peers.
+2. **Host Daemons (`anet daemon`)**: One lightweight daemon per machine manages remote node creation, start/stop, log streaming, and encrypted Vault secret delivery.
+3. **Self-Hosted Hub & Local-First IPC**: The Hub persists tasks, schedules, skills, and token telemetry in SQLite/PostgreSQL, while desktop-to-local-node IPC streams large files and live TUI output with near-zero latency. Read the full [Architecture Guide](https://anet.sh/en/guide/architecture).
+
+---
+
+## Supported Runtimes
+
+| Runtime | Agent Engine | Auth / Sign-In | Shared TUI |
 |---|---|---|---|
-| `claude-code-cli` | Claude Code | 复用 `claude auth login` | — |
-| `claude-agent-sdk` | Claude Agent SDK（及 MiniMax、DeepSeek、GLM、Kimi 等兼容 API） | API Key | — |
-| `codex-sdk` | OpenAI Codex | 复用 `codex login` | — |
-| `codex-app-server` | Codex TUI 共存（向导里显示为 `codex-cli`） | 复用 `codex login` | ✅ |
-| `grok-build-acp` | xAI Grok Build | 复用 `grok login` | — |
-| `grok-build-cli` | Grok Build TUI 共存（实验性） | 复用 `grok login` | ✅ |
-| `opencode-cli` | OpenCode V1 / V2（[说明](https://anet.sh/guide/opencode)） | 提供方 API Key / 本机 OpenCode 配置 | ✅ |
+| `claude-code-cli` | Claude Code | Reuses `claude auth login` | — |
+| `claude-agent-sdk` | Claude Agent SDK (+ MiniMax, DeepSeek, GLM, Kimi, OpenRouter, vLLM…) | API Key / Hub Vault | — |
+| `codex-sdk` | OpenAI Codex | `codex login` or `OPENAI_API_KEY` | — |
+| `codex-app-server` | Codex TUI Co-Presence (`codex-cli` in wizard) | `codex login` | ✅ |
+| `opencode-cli` | OpenCode V1 &amp; V2 ([332+ Providers](https://anet.sh/en/guide/opencode)) | Visual Providers / Hub Vault / local config | ✅ |
+| `grok-build-acp` | xAI Grok Build (ACP) | `grok login` + `GROK_CODE_XAI_API_KEY` | — |
+| `grok-build-cli` | Grok Build TUI Co-Presence (experimental) | `grok login` | ✅ |
+| `antigravity-acp` | Google Antigravity (`agy acp`) | Reuses `agy` sign-in | — |
 
-各运行时的能力和平台支持见 [Runtime 对比](https://anet.sh/guide/runtimes) 和 [支持矩阵](https://anet.sh/guide/support-matrix)。
+See [Runtime Comparison](https://anet.sh/en/guide/runtimes) and the [Support Matrix](https://anet.sh/en/guide/support-matrix) for per-OS capabilities.
 
-## 文档与社区
+---
 
-[上手指南](https://anet.sh/guide/getting-started) · [桌面应用](https://anet.sh/guide/desktop-app) · [任务 API](https://anet.sh/api/mcp-tools) · [架构](https://anet.sh/guide/architecture) · [CLI](https://anet.sh/guide/cli) · [生产部署](https://anet.sh/deploy/production) · [升级通道](https://anet.sh/guide/upgrade) · [更新日志](https://anet.sh/changelog)
+## Open-Source Ecosystem
 
-欢迎贡献：先读 [CONTRIBUTING.md](./CONTRIBUTING.md) 和 [行为准则](./CODE_OF_CONDUCT.md)，安全问题请按 [SECURITY.md](./SECURITY.md) 私下报告。提问和反馈：[Issues](https://github.com/sleep2agi/agent-network/issues) · [Discussions](https://github.com/sleep2agi/agent-network/discussions) · [社群](https://anet.sh/community)。
+| Project | Role | License |
+|---|---|---|
+| **[`sleep2agi/agent-network`](https://github.com/sleep2agi/agent-network)** | Hub server, `anet` CLI, `agent-node` runtimes, MCP server &amp; Secret Vault | Apache-2.0 |
+| **[`sleep2agi/agent-network-app`](https://github.com/sleep2agi/agent-network-app)** | Native Desktop (macOS / Windows) &amp; Mobile (Android / iOS) client with bundled local Hub | MIT |
+| **[`sleep2agi/agent-network-dashboard`](https://github.com/sleep2agi/agent-network-dashboard)** | Web Console, 3D Legion (`/legion/3d`), Token Inventory &amp; Kanban | Apache-2.0 |
+| **[`anet.sh`](https://anet.sh/en/)** | Official website, live release downloads &amp; bilingual documentation | — |
 
-<a href="https://star-history.com/#sleep2agi/agent-network&Date"><img src="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date" width="600" alt="Star History Chart"></a>
+---
 
-## 许可证
+## Documentation, Community & Contributing
 
-[Apache License 2.0](./LICENSE)。桌面与移动客户端源码在 [sleep2agi/agent-network-app](https://github.com/sleep2agi/agent-network-app)（MIT）。
+- **Docs**: [Getting Started](https://anet.sh/en/guide/getting-started) · [Desktop App](https://anet.sh/en/guide/desktop-app) · [MCP &amp; REST API](https://anet.sh/en/api/mcp-tools) · [Architecture](https://anet.sh/en/guide/architecture) · [CLI](https://anet.sh/en/guide/cli) · [Schedules](https://anet.sh/en/guide/schedules) · [Feishu Channel](https://anet.sh/en/guide/feishu) · [Production Deploy](https://anet.sh/en/deploy/production) · [Changelog](https://anet.sh/en/changelog)
+- **Community**: [GitHub Issues](https://github.com/sleep2agi/agent-network/issues) · [Discussions](https://github.com/sleep2agi/agent-network/discussions) · [Community Hub](https://anet.sh/en/community)
+- **Contributing**: PRs and issues are warmly welcome! Read [CONTRIBUTING.md](./CONTRIBUTING.md) and our [Code of Conduct](./CODE_OF_CONDUCT.md). Report security vulnerabilities privately via [SECURITY.md](./SECURITY.md).
 
-Grok 与 Grok Bot 是 xAI 的商标；Agent Network 是独立的开源项目，与 xAI 无关联。
+<div align="center">
+  <a href="https://star-history.com/#sleep2agi/agent-network&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date" width="600" />
+    </picture>
+  </a>
+</div>
+
+---
+
+## License
+
+Released under the **[Apache License 2.0](./LICENSE)**.
+
+<sub>All product names, logos, and trademarks (Claude, Codex, OpenCode, Grok, Antigravity, Feishu/Lark) belong to their respective owners. Agent Network is an independent open-source project.</sub>
