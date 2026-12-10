@@ -113,10 +113,10 @@ Running coding agents today hits the same wall as soon as you scale past one ter
     </td>
     <td width="50%">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/rules-dark.webp">
-        <img src="docs/assets/readme/rules-light.webp" alt="Inspect and edit a node's CLAUDE.md and AGENTS.md rules">
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/providers-dark.webp">
+        <img src="docs/assets/readme/providers-light.webp" alt="Visual configuration for 332+ OpenCode V2 built-in and custom providers">
       </picture>
-      <br><sub><strong>Rules &amp; Skills</strong> — Inspect and update node rules and skills remotely</sub>
+      <br><sub><strong>332+ Providers &amp; Vault</strong> — Visual OpenCode V2 provider setup over encrypted RPC</sub>
     </td>
   </tr>
   <tr>
@@ -128,12 +128,6 @@ Running coding agents today hits the same wall as soon as you scale past one ter
       <br><sub><strong>Workspace Files</strong> — Browse project trees and transfer artifacts directly</sub>
     </td>
     <td width="50%">
-      <!-- Drop-in slot for upcoming OpenCode V2 332+ Providers dual-theme screenshot:
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/providers-dark.webp">
-        <img src="docs/assets/readme/providers-light.webp" alt="Visual configuration for 332+ OpenCode V2 providers">
-      </picture>
-      -->
       <img src="docs/assets/readme/dashboard-topology.png" alt="Live Network Topology ring showing active multi-agent links and status">
       <br><sub><strong>Command Mesh Topology</strong> — Real-time agent health, SSE links &amp; load</sub>
     </td>

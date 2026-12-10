@@ -113,10 +113,10 @@
     </td>
     <td width="50%">
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/rules-dark.webp">
-        <img src="docs/assets/readme/rules-light.webp" alt="远程查看与编辑节点的 CLAUDE.md 与 AGENTS.md 规则">
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/providers-dark.webp">
+        <img src="docs/assets/readme/providers-light.webp" alt="OpenCode V2 332+ 内置与自定义模型服务商可视化配置">
       </picture>
-      <br><sub><strong>规则与技能</strong> —— 远程审阅与更新节点规则文件及技能集</sub>
+      <br><sub><strong>332+ 模型服务商与密钥金库</strong> —— 端到端加密配置 OpenCode V2 与自定义网关</sub>
     </td>
   </tr>
   <tr>
@@ -128,12 +128,6 @@
       <br><sub><strong>项目文件浏览</strong> —— 直连查看节点工作目录并收发产物</sub>
     </td>
     <td width="50%">
-      <!-- OpenCode V2 332+ Providers 明暗双主题截图预留槽位：
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/providers-dark.webp">
-        <img src="docs/assets/readme/providers-light.webp" alt="OpenCode V2 332+ 模型服务商可视化配置">
-      </picture>
-      -->
       <img src="docs/assets/readme/dashboard-topology.png" alt="实时网络拓扑环视图：在线节点状态与协同链路">
       <br><sub><strong>实时拓扑网络</strong> —— 节点健康度、SSE 链路与负载一览</sub>
     </td>
