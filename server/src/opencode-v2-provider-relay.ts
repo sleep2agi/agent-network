@@ -84,6 +84,49 @@ const VALID_ERROR_CODES = new Set<OpenCodeV2ProviderErrorCode>([
 export type OpenCodeV2ProviderWaitOutcome = "notified" | "timeout" | "aborted" | "immediate";
 
 const waiters = new Map<string, Set<() => void>>();
+const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function cancelExpiryTimer(requestId: string): void {
+  const timer = expiryTimers.get(requestId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    expiryTimers.delete(requestId);
+  }
+}
+
+function scheduleExpiryTimer(requestId: string, delayMs: number): void {
+  cancelExpiryTimer(requestId);
+  const safeDelay = Math.max(1, Math.min(310_000, Math.floor(delayMs) + 5));
+  const timer = setTimeout(() => {
+    expiryTimers.delete(requestId);
+    try {
+      sweepExpiredOpenCodeV2ProviderRequests(Date.now());
+    } catch {}
+  }, safeDelay);
+  (timer as { unref?: () => void }).unref?.();
+  expiryTimers.set(requestId, timer);
+}
+
+/**
+ * Start a lightweight `unref()` periodic sweep timer (plus an immediate startup
+ * sweep for any leftover expired rows from prior runs). Called by `startHub`.
+ */
+export function startOpenCodeV2ProviderSweepTimer(intervalMs = 30_000): ReturnType<typeof setInterval> {
+  try {
+    sweepExpiredOpenCodeV2ProviderRequests(Date.now());
+  } catch {}
+  const timer = setInterval(() => {
+    try {
+      sweepExpiredOpenCodeV2ProviderRequests(Date.now());
+    } catch {}
+  }, Math.max(1_000, Math.floor(intervalMs)));
+  (timer as { unref?: () => void }).unref?.();
+  return timer;
+}
+
+export function getOpenCodeV2ProviderExpiryTimerCount(): number {
+  return expiryTimers.size;
+}
 
 /** Clamp `wait_ms` query parameter into `[0, 25000]`; absent/blank returns `defaultMs`. */
 export function clampOpenCodeV2ProviderWaitMs(raw: unknown, defaultMs = 0): number {
@@ -178,6 +221,10 @@ export function getOpenCodeV2ProviderWaiterKeyCount(): number {
 }
 
 export function clearOpenCodeV2ProviderWaitersForTest(): void {
+  for (const timer of expiryTimers.values()) {
+    clearTimeout(timer);
+  }
+  expiryTimers.clear();
   const all = [...waiters.values()];
   waiters.clear();
   for (const set of all) {
@@ -314,8 +361,7 @@ function authorizeHumanClient(
     return { ok: false, outcome: fail(401, "auth_required") };
   }
   if (
-    auth.networkId
-    || caller.rawCredential.startsWith("ntok_")
+    caller.rawCredential.startsWith("ntok_")
     || !isHumanToken(auth.tokenId)
   ) {
     return {
@@ -328,7 +374,17 @@ function authorizeHumanClient(
   const reqNet = typeof caller.requestedNetworkId === "string" && caller.requestedNetworkId.trim()
     ? caller.requestedNetworkId.trim()
     : null;
-  const effectiveNetId = reqNet
+  // Network-bound human `atok_` tokens remain strictly pinned to their bound network.
+  if (auth.networkId && reqNet && reqNet !== auth.networkId) {
+    return {
+      ok: false,
+      outcome: fail(403, "access_denied", {
+        message: "token is bound to a different network",
+      }),
+    };
+  }
+  const effectiveNetId = auth.networkId
+    ?? reqNet
     ?? singleNetworkId({ networkId: null, networkIds: getUserNetworkIds(auth.userId) });
   if (!effectiveNetId) {
     const memberships = getUserNetworkIds(auth.userId);
@@ -617,6 +673,7 @@ export function sweepExpiredOpenCodeV2ProviderRequests(now = Date.now()): number
       [now],
     );
     for (const r of overdue) {
+      cancelExpiryTimer(r.request_id);
       notifyOpenCodeV2ProviderResult(r.request_id);
     }
   }
@@ -880,7 +937,7 @@ export function createOpenCodeV2ProviderRequest(
   }
 
   const now = opts.now ?? Date.now();
-  const ttlMs = Math.max(1_000, Math.min(300_000, opts.ttlMs ?? OPENCODE_V2_PROVIDER_REQUEST_TTL_MS));
+  const ttlMs = Math.max(10, Math.min(300_000, opts.ttlMs ?? OPENCODE_V2_PROVIDER_REQUEST_TTL_MS));
   sweepExpiredOpenCodeV2ProviderRequests(now);
 
   const inFlight = db.get<{ cnt: number | string }>(
@@ -954,6 +1011,7 @@ export function createOpenCodeV2ProviderRequest(
       expiresAt,
     ],
   );
+  scheduleExpiryTimer(requestId, ttlMs);
 
   // Strictly metadata-only doorbell — ZERO secrets in SSE frames.
   const doorbell = {
@@ -1115,6 +1173,7 @@ export function pullOpenCodeV2ProviderRequest(
           WHERE request_id = ?2`,
         [now, requestId],
       );
+      cancelExpiryTimer(requestId);
       notifyOpenCodeV2ProviderResult(requestId);
       const code = e instanceof VaultError ? e.code : "vault_decrypt_failed";
       return { ok: false, httpStatus: 503, body: { ok: false, error: code, request_id: requestId } };
@@ -1204,6 +1263,7 @@ export function ackOpenCodeV2ProviderRequest(
   }
   if (row.status === "succeeded" || row.status === "failed" || row.status === "expired") {
     // First terminal ack wins; ensure ciphertext is wiped and return current status cleanly.
+    cancelExpiryTimer(requestId);
     db.run(
       `UPDATE opencode_v2_provider_requests
           SET ciphertext = NULL, iv = NULL, tag = NULL, plain_payload_json = NULL
@@ -1263,6 +1323,7 @@ export function ackOpenCodeV2ProviderRequest(
     [nextStatus, resultJson, errorCode, errorMessage, errorHttpStatus, now, requestId],
   );
   if ((updated.changes ?? 0) > 0) {
+    cancelExpiryTimer(requestId);
     notifyOpenCodeV2ProviderResult(requestId);
   }
 

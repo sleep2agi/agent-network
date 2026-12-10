@@ -138,6 +138,7 @@ import {
   createOpenCodeV2ProviderRequest,
   pullOpenCodeV2ProviderRequest,
   readOpenCodeV2ProviderRequest,
+  startOpenCodeV2ProviderSweepTimer,
   waitForOpenCodeV2ProviderResult,
 } from "./opencode-v2-provider-relay.js";
 import { assertScheduledTaskBackendSupported, handleScheduledTaskRequest, startScheduledTaskScheduler } from "./scheduled-tasks.js";
@@ -10547,6 +10548,8 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   const scheduledTaskTimer = startScheduledTaskScheduler();
   // #492 —— 任务到期提醒(默认每 10 分钟;COMMHUB_DUE_REMINDERS=0 关掉)。bootServer 不起它,测试按需直接调 runDueReminders。
   const dueReminderTimer = startDueReminderTimer();
+  // #6074 —— OpenCode V2 Provider 短生命周期加密请求：启动时清历史残留过期密文 + 30s 周期兜底 sweep（配合单请求 unref timer）。
+  const ocV2ProviderSweepTimer = startOpenCodeV2ProviderSweepTimer();
 
   // The Bun.serve socket is what keeps the process alive; the periodic
   // jobs must not — otherwise a test (or a future caller) that stops the
@@ -10562,6 +10565,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   (deliveredStalePatrolTimer as any)?.unref?.();
   (scheduledTaskTimer as any)?.unref?.();
   (dueReminderTimer as any)?.unref?.();
+  (ocV2ProviderSweepTimer as any)?.unref?.();
 
   // ── Graceful shutdown ───────────────────────────────
   function shutdown() {
@@ -10580,6 +10584,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
     clearInterval(deliveredStalePatrolTimer);
     clearInterval(scheduledTaskTimer);
     if (dueReminderTimer) clearInterval(dueReminderTimer);
+    clearInterval(ocV2ProviderSweepTimer);
     db.close();
     process.exit(0);
   }

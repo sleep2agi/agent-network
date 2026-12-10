@@ -803,4 +803,191 @@ describe("#6074 OpenCode V2 Provider encrypted RPC relay", () => {
     expect(await waitUntil(() => getOpenCodeV2ProviderWaiterCount(pendingId) === 0)).toBe(true);
     expect(getOpenCodeV2ProviderWaiterKeyCount()).toBe(0);
   });
+
+  test("6. Proactive background TTL wipe clears ciphertext with ZERO subsequent API calls + startup sweep cleans leftover rows", async () => {
+    const { db } = await import("./db.js");
+    const authMod = await import("./auth.js");
+    const vaultMod = await import("./vault.js");
+    const relayMod = await import("./opencode-v2-provider-relay.js");
+
+    const ownerResolved = authMod.resolveToken(ownerAToken)!;
+    const ownerCaller = {
+      authCtx: {
+        userId: ownerResolved.user.user_id,
+        networkId: ownerResolved.networkId,
+        tokenId: ownerResolved.tokenId,
+        isNodeChild: false,
+      },
+      rawCredential: ownerAToken,
+      requestedNetworkId: netA,
+    };
+
+    // Create an encrypted pending request with short 45ms TTL and make ZERO read/pull/ack/sweep calls
+    const secretVal = "sk-proactive-ttl-wipe-001122";
+    const created = relayMod.createOpenCodeV2ProviderRequest(
+      ownerCaller,
+      nodeXId,
+      { op: "connect_key", integrationID: "openai", key: secretVal, label: "Auto-Expire" },
+      { ttlMs: 45, hasOnlineSubscriber: () => false, pushDoorbell: () => {} },
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const reqId = created.requestId;
+
+    // Immediately after creation: ciphertext present, expiry timer armed
+    const beforeRow = db.get<any>(
+      "SELECT status, ciphertext, iv, tag, plain_payload_json FROM opencode_v2_provider_requests WHERE request_id = ?1",
+      reqId,
+    );
+    expect(beforeRow.status).toBe("pending");
+    expect(beforeRow.ciphertext).toBeTruthy();
+    expect(beforeRow.plain_payload_json).toBeNull();
+    expect(relayMod.getOpenCodeV2ProviderExpiryTimerCount()).toBeGreaterThanOrEqual(1);
+
+    // Register a waiter and wait passively — NO subsequent read/pull/ack/sweep API calls!
+    const waitOutcome = await relayMod.waitForOpenCodeV2ProviderResult(reqId, 2_000);
+    expect(waitOutcome).toBe("notified");
+
+    // Inspect DB directly without calling any relay read endpoint
+    const afterRow = db.get<any>(
+      "SELECT status, error_code, ciphertext, iv, tag, plain_payload_json FROM opencode_v2_provider_requests WHERE request_id = ?1",
+      reqId,
+    );
+    expect(afterRow).toEqual({
+      status: "expired",
+      error_code: "timeout",
+      ciphertext: null,
+      iv: null,
+      tag: null,
+      plain_payload_json: null,
+    });
+
+    // Startup sweep cleans leftover expired ciphertext rows persisted before a Hub restart
+    const enc = vaultMod.encryptSecret(JSON.stringify({ op: "connect_key", integrationID: "openai", key: "sk-restart-leftover-999" }));
+    const leftoverId = `ocp_leftover_${stamp}`;
+    const past = Date.now() - 10_000;
+    db.run(
+      `INSERT INTO opencode_v2_provider_requests (
+         request_id, network_id, target_node_id, executor_node_id,
+         requested_by, created_by_token, op, status,
+         ciphertext, iv, tag, plain_payload_json, created_at, expires_at
+       ) VALUES (?1, ?2, ?3, ?3, ?4, ?5, 'connect_key', 'pending', ?6, ?7, ?8, NULL, ?9, ?10)`,
+      [leftoverId, netA, nodeXId, ownerResolved.user.user_id, ownerResolved.tokenId, enc.ciphertext, enc.iv, enc.tag, past - 90_000, past],
+    );
+    const sweepTimer = relayMod.startOpenCodeV2ProviderSweepTimer(60_000);
+    try {
+      const cleaned = db.get<any>(
+        "SELECT status, ciphertext, iv, tag, plain_payload_json FROM opencode_v2_provider_requests WHERE request_id = ?1",
+        leftoverId,
+      );
+      expect(cleaned).toEqual({
+        status: "expired",
+        ciphertext: null,
+        iv: null,
+        tag: null,
+        plain_payload_json: null,
+      });
+    } finally {
+      clearInterval(sweepTimer);
+    }
+  });
+
+  test("7. Network-scoped human atok_ token reads/writes same network (blocked cross-network), while ntok_ stays 403 user_token_required", async () => {
+    const { db } = await import("./db.js");
+    const authMod = await import("./auth.js");
+
+    const ownerAId = db.get<{ user_id: string }>(
+      "SELECT user_id FROM users WHERE username = ?1",
+      `ocp_ownerA_${stamp}`,
+    )!.user_id;
+    const ownerBId = db.get<{ user_id: string }>(
+      "SELECT user_id FROM users WHERE username = ?1",
+      `ocp_ownerB_${stamp}`,
+    )!.user_id;
+
+    // Make ownerA also an admin of netB, AND add a node in netB — proves netA-bound atok_ cannot cross into netB even for a multi-network user!
+    authMod.addNetworkMember(netB, ownerAId, "admin", ownerBId, { agentAccess: "all" });
+    const nodeBId = `node_ocp_b_${stamp}`;
+    const nodeBAlias = `ocp-node-b-${stamp}`;
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, runtime, network_id, owner_user_id, created_at, updated_at)
+       VALUES (?1, ?2, ?2, 'opencode', ?3, ?4, datetime('now'), datetime('now'))`,
+      [nodeBId, nodeBAlias, netB, ownerBId],
+    );
+
+    // Mint a real network-scoped human `atok_` bound to netA
+    const createdTok = authMod.createToken(ownerAId, "cli-netA-atok", netA);
+    expect(createdTok.ok).toBe(true);
+    const atokNetA = createdTok.token!;
+    expect(atokNetA.startsWith("atok_")).toBe(true);
+
+    // 1. Read op without ?network_id= succeeds using atok_'s bound network (netA)
+    const readRes = await api(
+      atokNetA,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0`,
+      { op: "list_integrations" },
+    );
+    expect(readRes.status).toBe(200);
+    expect(readRes.body.status).toBe("pending");
+
+    // 2. Write op (including Vault secretKeyRef) with matching ?network_id=netA succeeds
+    const writeRes = await api(
+      atokNetA,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+      { op: "connect_key", integrationID: "openai", secretKeyRef: "OPENAI_VAULT_KEY", label: "Via atok" },
+    );
+    expect(writeRes.status).toBe(200);
+    expect(writeRes.body.status).toBe("pending");
+    const writeReqId = writeRes.body.request_id as string;
+
+    // 3. GET status with network-scoped atok_ succeeds
+    const getRes = await api(
+      atokNetA,
+      "GET",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider/${encodeURIComponent(writeReqId)}?wait_ms=0`,
+    );
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.request_id).toBe(writeReqId);
+
+    // 4. Cross-network attempts with netA-bound atok_ MUST be rejected:
+    //    - Explicit ?network_id=netB -> 403 access_denied
+    //    - Implicit targeting nodeB (in netB) -> 404 node_not_found
+    const crossExplicit = await api(
+      atokNetA,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeBId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netB)}`,
+      { op: "list_integrations" },
+    );
+    expect(crossExplicit.status).toBe(403);
+    expect(crossExplicit.body.error).toBe("access_denied");
+
+    const crossImplicit = await api(
+      atokNetA,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeBId)}/opencode-v2/provider?wait_ms=0`,
+      { op: "list_integrations" },
+    );
+    expect(crossImplicit.status).toBe(404);
+    expect(crossImplicit.body.error).toBe("node_not_found");
+
+    // 5. Real node token (ntok_) MUST still be refused with 403 user_token_required on BOTH POST and GET
+    const ntokPost = await api(
+      nodeXToken,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+      { op: "list_integrations" },
+    );
+    expect(ntokPost.status).toBe(403);
+    expect(ntokPost.body.error).toBe("user_token_required");
+
+    const ntokGet = await api(
+      nodeXToken,
+      "GET",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider/${encodeURIComponent(writeReqId)}?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+    );
+    expect(ntokGet.status).toBe(403);
+    expect(ntokGet.body.error).toBe("user_token_required");
+  });
 });
