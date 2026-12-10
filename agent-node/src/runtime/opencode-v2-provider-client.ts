@@ -1009,6 +1009,12 @@ export async function executeOpenCodeV2ProviderOp<Req extends OpenCodeV2Provider
           ...(catalog ? { catalog } : {}),
         };
       });
+
+    default:
+      throw new OpenCodeV2ProviderError(
+        "invalid_params",
+        `op ${(request as { op?: string }).op ?? "unknown"} is not a loopback native provider op`,
+      );
   }
 }
 

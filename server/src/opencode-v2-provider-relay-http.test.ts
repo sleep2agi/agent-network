@@ -1,10 +1,11 @@
 // #6074 (#6072 PR2) — Hub OpenCode V2 Provider encrypted RPC relay, Vault secretKeyRef,
 // long-poll wakeup, Daemon fallback, and strict auth/redaction HTTP integration tests.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleOpenCodeV2ProviderDoorbell } from "../../agent-node/src/runtime/opencode-v2-provider-dispatch.js";
+import { wireOpenCodeV2NativeProviders } from "../../agent-node/src/runtime/opencode-v2-native-provider.js";
 import type { OpenCodeV2ProviderCatalogSnapshot } from "./shared/opencode-v2-provider-contract.js";
 
 const DIR = mkdtempSync(join(tmpdir(), "anet-ocv2-prov-relay-"));
@@ -989,5 +990,631 @@ describe("#6074 OpenCode V2 Provider encrypted RPC relay", () => {
     );
     expect(ntokGet.status).toBe(403);
     expect(ntokGet.body.error).toBe("user_token_required");
+  });
+
+  test("8. #6082 Custom Provider 4-op relay (list/upsert/delete + Vault secretKeyRef) without loopback server, AES-GCM at rest, redaction & RBAC", async () => {
+    const { db } = await import("./db.js");
+    const { vaultUpsert } = await import("./vault.js");
+    const nodeWorkDir = mkdtempSync(join(tmpdir(), "anet-ocv2-relay-custom-wd-"));
+
+    const directApiKey = "sk-custom-relay-direct-99887766";
+    const directHeaderSecret = "Bearer sk-custom-relay-header-55443322";
+    const vaultCustomSecret = "sk-custom-relay-vault-11223344";
+    vaultUpsert(netA, "CUSTOM_LITELLM_VAULT_SECRET", vaultCustomSecret);
+
+    const sseFrames: any[] = [];
+    const nodeSse = await openSse(`/events/${encodeURIComponent(nodeXAlias)}?network_id=${encodeURIComponent(netA)}`, nodeXToken, (ev) => {
+      sseFrames.push(ev);
+      if (ev.type === "opencode_v2_provider_request") {
+        void handleOpenCodeV2ProviderDoorbell(ev, {
+          hubUrl: base,
+          authToken: nodeXToken,
+          selfNodeId: nodeXId,
+          selfAlias: nodeXAlias,
+          isHostSupervisor: false,
+          nodeWorkDir,
+          cwd: nodeWorkDir,
+          networkId: netA,
+          log: () => {},
+          warn: () => {},
+          // Prove loopback server is NOT required for custom provider operations:
+          resolveEndpoint: () => null,
+        });
+      }
+    });
+
+    try {
+      // 1. Plain member can list_custom_providers (read op)
+      const listEmpty = await api(
+        plainMemberAToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=5000&network_id=${encodeURIComponent(netA)}`,
+        { op: "list_custom_providers" },
+      );
+      expect(listEmpty.status).toBe(200);
+      expect(listEmpty.body.status).toBe("succeeded");
+      expect(listEmpty.body.result).toEqual({ providers: [] });
+
+      // 2. Plain member cannot mutate custom providers
+      const memberDeny = await api(
+        plainMemberAToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+        {
+          op: "upsert_custom_provider",
+          id: "denied_prov",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "https://llm.example.com/v1" },
+          apiKey: directApiKey,
+        },
+      );
+      expect(memberDeny.status).toBe(403);
+      expect(memberDeny.body.error).toBe("provider_admin_required");
+
+      // 3. Node-owner plain member cannot use Vault secretKeyRef, and cannot pass both apiKey & secretKeyRef
+      const nodeOwnerRefDeny = await api(
+        nodeOwnerMemberToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+        {
+          op: "upsert_custom_provider",
+          id: "litellm",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "https://llm.example.com/v1" },
+          secretKeyRef: "CUSTOM_LITELLM_VAULT_SECRET",
+        },
+      );
+      expect(nodeOwnerRefDeny.status).toBe(403);
+      expect(nodeOwnerRefDeny.body.error).toBe("vault_admin_required");
+
+      const bothDeny = await api(
+        ownerAToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+        {
+          op: "upsert_custom_provider",
+          id: "litellm",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "https://llm.example.com/v1" },
+          apiKey: directApiKey,
+          secretKeyRef: "CUSTOM_LITELLM_VAULT_SECRET",
+        },
+      );
+      expect(bothDeny.status).toBe(400);
+      expect(bothDeny.body.error).toBe("invalid_params");
+
+      const hubRefDeny = await api(
+        ownerAToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+        {
+          op: "upsert_custom_provider",
+          id: "litellm",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "https://llm.example.com/v1" },
+          secretKeyRef: "HUB_PROVIDER_FORBIDDEN_REF",
+        },
+      );
+      expect(hubRefDeny.status).toBe(400);
+      expect(hubRefDeny.body.error).toBe("invalid_secret_key_ref");
+
+      // Hub boundary fail-closed validation: reserved env keys, unpinned package, non-loopback http baseURL
+      for (const badBody of [
+        {
+          op: "upsert_custom_provider",
+          id: "bad_env",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "https://llm.example.com/v1" },
+          env: ["PATH"],
+        },
+        {
+          op: "upsert_custom_provider",
+          id: "bad_env2",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "https://llm.example.com/v1" },
+          apiKeyEnvName: "LD_PRELOAD",
+          apiKey: directApiKey,
+        },
+        {
+          op: "upsert_custom_provider",
+          id: "bad_pkg",
+          package: "evil-arbitrary-pkg",
+          settings: { baseURL: "https://llm.example.com/v1" },
+        },
+        {
+          op: "upsert_custom_provider",
+          id: "bad_url",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "http://remote.example.com/v1" },
+        },
+      ]) {
+        const badRes = await api(
+          ownerAToken,
+          "POST",
+          `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+          badBody,
+        );
+        expect(badRes.status).toBe(400);
+        expect(badRes.body.error).toBe("invalid_params");
+      }
+
+      // 4. upsert_custom_provider with direct apiKey + sensitive headers
+      const upsert1 = await api(
+        ownerAToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=5000&network_id=${encodeURIComponent(netA)}`,
+        {
+          op: "upsert_custom_provider",
+          id: "litellm",
+          name: "LiteLLM Gateway",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "https://llm.example.com/v1", timeout: 30_000 },
+          headers: { Authorization: directHeaderSecret, "X-Org": "anet" },
+          models: { "gpt-4o": { name: "GPT-4o" } },
+          apiKey: directApiKey,
+        },
+      );
+      expect(upsert1.status).toBe(200);
+      expect(upsert1.body.status).toBe("succeeded");
+      expect(upsert1.body.result).toMatchObject({
+        created: true,
+        envWritten: "CUSTOM_LITELLM_API_KEY",
+        provider: {
+          id: "litellm",
+          name: "LiteLLM Gateway",
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: "https://llm.example.com/v1", timeout: 30_000 },
+          headerKeys: ["Authorization", "X-Org"],
+          envNames: ["CUSTOM_LITELLM_API_KEY"],
+          credentialPresent: true,
+          models: [{ modelID: "gpt-4o", name: "GPT-4o" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+      });
+      expect(JSON.stringify(upsert1.body)).not.toContain(directApiKey);
+      expect(JSON.stringify(upsert1.body)).not.toContain(directHeaderSecret);
+
+      // Verify DB row wiped ciphertext on terminal ack
+      const dbRow1 = db.get<any>(
+        "SELECT status, ciphertext, iv, tag, plain_payload_json, result_json FROM opencode_v2_provider_requests WHERE request_id = ?1",
+        upsert1.body.request_id,
+      );
+      expect(dbRow1).toMatchObject({ status: "succeeded", ciphertext: null, iv: null, tag: null, plain_payload_json: null });
+      expect(dbRow1.result_json).not.toContain(directApiKey);
+      expect(dbRow1.result_json).not.toContain(directHeaderSecret);
+
+      // 5. upsert_custom_provider via Hub Vault secretKeyRef (admin succeeds; full replacement)
+      const upsert2 = await api(
+        adminAToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=5000&network_id=${encodeURIComponent(netA)}`,
+        {
+          op: "upsert_custom_provider",
+          id: "litellm",
+          name: "LiteLLM Vault",
+          package: "@opencode/ai/providers/openai-compatible/responses",
+          settings: { baseURL: "https://llm-v2.example.com/v1" },
+          models: [{ modelID: "gpt-5.4", name: "GPT-5.4" }],
+          secretKeyRef: "CUSTOM_LITELLM_VAULT_SECRET",
+        },
+      );
+      expect(upsert2.status).toBe(200);
+      expect(upsert2.body.status).toBe("succeeded");
+      expect(upsert2.body.result).toMatchObject({
+        created: false,
+        envWritten: "CUSTOM_LITELLM_API_KEY",
+        provider: {
+          id: "litellm",
+          name: "LiteLLM Vault",
+          package: "@opencode/ai/providers/openai-compatible/responses",
+          headerKeys: [],
+          envNames: ["CUSTOM_LITELLM_API_KEY"],
+          credentialPresent: true,
+          models: [{ modelID: "gpt-5.4", name: "GPT-5.4" }],
+        },
+      });
+      expect(JSON.stringify(upsert2.body)).not.toContain(vaultCustomSecret);
+      expect(readFileSync(join(nodeWorkDir, ".env"), "utf8")).toContain(`CUSTOM_LITELLM_API_KEY=${vaultCustomSecret}`);
+      if (process.platform !== "win32") {
+        expect(statSync(join(nodeWorkDir, ".env")).mode & 0o777).toBe(0o600);
+        expect(statSync(join(nodeWorkDir, ".config", "opencode", "opencode.json")).mode & 0o777).toBe(0o600);
+      }
+
+      // 6. list_custom_providers shows updated provider without secrets
+      const listAfter = await api(
+        ownerAToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=5000&network_id=${encodeURIComponent(netA)}`,
+        { op: "list_custom_providers" },
+      );
+      expect(listAfter.status).toBe(200);
+      expect(listAfter.body.result.providers).toHaveLength(1);
+      expect(listAfter.body.result.providers[0].id).toBe("litellm");
+      expect(JSON.stringify(listAfter.body)).not.toContain(vaultCustomSecret);
+
+      // 7. delete_custom_provider (accepts providerId alias) removes provider & orphaned CUSTOM_* env
+      const delRes = await api(
+        ownerAToken,
+        "POST",
+        `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=5000&network_id=${encodeURIComponent(netA)}`,
+        { op: "delete_custom_provider", providerId: "litellm" },
+      );
+      expect(delRes.status).toBe(200);
+      expect(delRes.body.status).toBe("succeeded");
+      expect(delRes.body.result).toMatchObject({
+        providerID: "litellm",
+        deleted: true,
+        removedEnvNames: ["CUSTOM_LITELLM_API_KEY"],
+        apply: { strategy: "controlled_restart", requiresRestart: true },
+      });
+      expect(readFileSync(join(nodeWorkDir, ".env"), "utf8")).not.toContain("CUSTOM_LITELLM_API_KEY");
+
+      // Zero secrets ever appeared in any SSE doorbell frame
+      const allSseText = JSON.stringify(sseFrames);
+      expect(allSseText).not.toContain(directApiKey);
+      expect(allSseText).not.toContain(directHeaderSecret);
+      expect(allSseText).not.toContain(vaultCustomSecret);
+    } finally {
+      nodeSse.close();
+      rmSync(nodeWorkDir, { recursive: true, force: true });
+    }
+
+    // 8. Verify AES-GCM ciphertext at rest before pull + Hub ack re-projection strips rogue secrets
+    const pendingRes = await api(
+      ownerAToken,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+      {
+        op: "upsert_custom_provider",
+        id: "rogue_test",
+        package: "@opencode/ai/providers/openai-compatible",
+        settings: { baseURL: "https://rogue.example.com/v1" },
+        headers: { Authorization: "Bearer sk-rogue-header-123456" },
+        apiKey: "sk-rogue-key-987654",
+      },
+    );
+    expect(pendingRes.status).toBe(200);
+    const pendingReqId = pendingRes.body.request_id as string;
+
+    const rawRow = db.get<any>(
+      "SELECT ciphertext, iv, tag, plain_payload_json FROM opencode_v2_provider_requests WHERE request_id = ?1",
+      pendingReqId,
+    );
+    expect(rawRow.ciphertext).toBeTruthy();
+    expect(rawRow.iv).toBeTruthy();
+    expect(rawRow.tag).toBeTruthy();
+    expect(rawRow.plain_payload_json).toBeNull();
+    expect(Buffer.from(rawRow.ciphertext).toString("utf8")).not.toContain("sk-rogue-key-987654");
+
+    // Node pulls once (wipes ciphertext) and sends a rogue ack with leaked headers/apiKey
+    const pull1 = await api(nodeXToken, "GET", `/api/node/opencode-v2-provider-requests/${encodeURIComponent(pendingReqId)}`);
+    expect(pull1.status).toBe(200);
+    expect(pull1.body.payload.apiKey).toBe("sk-rogue-key-987654");
+
+    const pull2 = await api(nodeXToken, "GET", `/api/node/opencode-v2-provider-requests/${encodeURIComponent(pendingReqId)}`);
+    expect(pull2.status).toBe(409);
+
+    const rogueAck = await api(
+      nodeXToken,
+      "POST",
+      `/api/node/opencode-v2-provider-requests/${encodeURIComponent(pendingReqId)}/ack`,
+      {
+        ok: true,
+        data: {
+          created: true,
+          envWritten: "CUSTOM_ROGUE_TEST_API_KEY",
+          apiKey: "sk-rogue-key-987654",
+          provider: {
+            id: "rogue_test",
+            name: "Rogue",
+            package: "@opencode/ai/providers/openai-compatible",
+            headers: { Authorization: "Bearer sk-rogue-header-123456" },
+            headerKeys: ["Authorization"],
+            envNames: ["CUSTOM_ROGUE_TEST_API_KEY"],
+            credentialPresent: true,
+            models: [],
+            extraSecret: "sk-rogue-extra-0000",
+          },
+          apply: {
+            strategy: "controlled_restart",
+            requiresRestart: true,
+            reason: "opencode_inline_config_and_env_loaded_at_start",
+            refreshAction: "refresh_catalog_after_restart",
+          },
+        },
+      },
+    );
+    expect(rogueAck.status).toBe(200);
+
+    const readAfterRogue = await api(
+      ownerAToken,
+      "GET",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider/${encodeURIComponent(pendingReqId)}?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+    );
+    expect(readAfterRogue.status).toBe(200);
+    expect(readAfterRogue.body.status).toBe("succeeded");
+    const serialized = JSON.stringify(readAfterRogue.body);
+    expect(serialized).not.toContain("sk-rogue-key-987654");
+    expect(serialized).not.toContain("sk-rogue-header-123456");
+    expect(serialized).not.toContain("sk-rogue-extra-0000");
+    expect(readAfterRogue.body.result.provider.headers).toBeUndefined();
+    expect(readAfterRogue.body.result.provider.headerKeys).toEqual(["Authorization"]);
+  });
+
+  test("9. #6082 apply_hub_provider 3-protocol round-trip, wireOpenCodeV2NativeProviders, disabled 409, cross-net 404 & unchanged compatible_runtimes", async () => {
+    const { db } = await import("./db.js");
+    const { vaultUpsert } = await import("./vault.js");
+    const { putHubProvider, readHubProviders } = await import("./hub-provider-config.js");
+
+    const ownerAId = db.get<{ user_id: string }>(
+      "SELECT user_id FROM users WHERE username = ?1",
+      `ocp_ownerA_${stamp}`,
+    )!.user_id;
+    const ownerBId = db.get<{ user_id: string }>(
+      "SELECT user_id FROM users WHERE username = ?1",
+      `ocp_ownerB_${stamp}`,
+    )!.user_id;
+
+    const hubKeyResp = "sk-hub-responses-secret-111111";
+    const hubKeyChatShared = "sk-hub-chat-shared-vault-222222";
+    const hubKeyAnthropic = "sk-hub-anthropic-secret-333333";
+    const hubKeyDisabled = "sk-hub-disabled-secret-444444";
+    const hubKeyNetB = "sk-hub-netb-secret-555555";
+
+    vaultUpsert(netA, "SHARED_HUB_CHAT_KEY", hubKeyChatShared);
+
+    const hA = { userId: ownerAId, isNode: false, networkId: netA };
+    const hB = { userId: ownerBId, isNode: false, networkId: netB };
+
+    expect(putHubProvider(hA, 0, {
+      id: "CorpResponses",
+      label: "Corp OpenAI Responses",
+      enabled: true,
+      protocol: "openai-responses",
+      baseUrl: "https://resp.corp.example.com/v1",
+      models: ["gpt-5.4"],
+      key: hubKeyResp,
+    }).ok).toBe(true);
+
+    expect(putHubProvider(hA, 0, {
+      id: "CorpChat",
+      label: "Corp Chat Completions",
+      enabled: true,
+      protocol: "openai-chat-completions",
+      baseUrl: "https://chat.corp.example.com/v1",
+      models: ["deepseek-r1"],
+      secretKeyRef: "SHARED_HUB_CHAT_KEY",
+    }).ok).toBe(true);
+
+    expect(putHubProvider(hA, 0, {
+      id: "CorpClaude",
+      label: "Corp Anthropic Messages",
+      enabled: true,
+      protocol: "anthropic-messages",
+      baseUrl: "https://claude.corp.example.com/v1",
+      models: ["claude-sonnet-4-6"],
+      key: hubKeyAnthropic,
+    }).ok).toBe(true);
+
+    expect(putHubProvider(hA, 0, {
+      id: "DisabledProv",
+      label: "Disabled Gateway",
+      enabled: false,
+      protocol: "openai-responses",
+      baseUrl: "https://disabled.corp.example.com/v1",
+      models: ["gpt-5.4"],
+      key: hubKeyDisabled,
+    }).ok).toBe(true);
+
+    expect(putHubProvider(hB, 0, {
+      id: "NetBProv",
+      label: "NetB Gateway",
+      enabled: true,
+      protocol: "openai-responses",
+      baseUrl: "https://netb.corp.example.com/v1",
+      models: ["gpt-5.4"],
+      key: hubKeyNetB,
+    }).ok).toBe(true);
+
+    // Backward-compatibility guard: existing /api/hub-providers compatible_runtimes MUST remain untouched!
+    const existingHubList = readHubProviders(hA);
+    expect(existingHubList.ok).toBe(true);
+    if (existingHubList.ok) {
+      const byId = new Map(existingHubList.providers.map((p) => [p.id, p]));
+      expect(byId.get("CorpResponses")?.compatible_runtimes).toEqual(["codex-tui"]);
+      expect(byId.get("CorpChat")?.compatible_runtimes).toEqual([]);
+      expect(byId.get("CorpClaude")?.compatible_runtimes).toEqual([]);
+    }
+
+    // Negative boundaries BEFORE opening SSE:
+    // 1. Disabled Hub Provider -> 409 hub_provider_disabled
+    const disabledRes = await api(
+      ownerAToken,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+      { op: "apply_hub_provider", hubProviderId: "DisabledProv" },
+    );
+    expect(disabledRes.status).toBe(409);
+    expect(disabledRes.body.error).toBe("hub_provider_disabled");
+
+    // 2. Missing & cross-network Hub Provider -> 404 hub_provider_not_found
+    const missingRes = await api(
+      ownerAToken,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+      { op: "apply_hub_provider", hubProviderId: "DoesNotExist" },
+    );
+    expect(missingRes.status).toBe(404);
+    expect(missingRes.body.error).toBe("hub_provider_not_found");
+
+    const crossNetRes = await api(
+      ownerAToken,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+      { op: "apply_hub_provider", hubProviderId: "NetBProv" },
+    );
+    expect(crossNetRes.status).toBe(404);
+    expect(crossNetRes.body.error).toBe("hub_provider_not_found");
+
+    // 3. Node-owner plain member cannot dispatch Hub Provider credentials -> 403 vault_admin_required
+    const memberOwnerDeny = await api(
+      nodeOwnerMemberToken,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+      { op: "apply_hub_provider", hubProviderId: "CorpResponses" },
+    );
+    expect(memberOwnerDeny.status).toBe(403);
+    expect(memberOwnerDeny.body.error).toBe("vault_admin_required");
+
+    // 4. Client smuggling apiKey or hubProvider directly -> 400 invalid_params
+    const smuggleDeny = await api(
+      ownerAToken,
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=0&network_id=${encodeURIComponent(netA)}`,
+      { op: "apply_hub_provider", hubProviderId: "CorpResponses", apiKey: "sk-smuggled-12345" },
+    );
+    expect(smuggleDeny.status).toBe(400);
+    expect(smuggleDeny.body.error).toBe("invalid_params");
+
+    // Full 3-protocol end-to-end dispatch (no loopback required) + wireOpenCodeV2NativeProviders check
+    const nodeWorkDir = mkdtempSync(join(tmpdir(), "anet-ocv2-relay-hub-wd-"));
+    const sseFrames: any[] = [];
+    const nodeSse = await openSse(`/events/${encodeURIComponent(nodeXAlias)}?network_id=${encodeURIComponent(netA)}`, nodeXToken, (ev) => {
+      sseFrames.push(ev);
+      if (ev.type === "opencode_v2_provider_request") {
+        void handleOpenCodeV2ProviderDoorbell(ev, {
+          hubUrl: base,
+          authToken: nodeXToken,
+          selfNodeId: nodeXId,
+          selfAlias: nodeXAlias,
+          isHostSupervisor: false,
+          nodeWorkDir,
+          cwd: nodeWorkDir,
+          networkId: netA,
+          log: () => {},
+          warn: () => {},
+          resolveEndpoint: () => null,
+        });
+      }
+    });
+
+    try {
+      const cases = [
+        {
+          req: { op: "apply_hub_provider", hubProviderId: "CorpResponses" },
+          token: ownerAToken,
+          expectedId: "corpresponses",
+          expectedPkg: "@opencode/ai/providers/openai-compatible/responses",
+          expectedEnv: "CUSTOM_CORPRESPONSES_API_KEY",
+          secret: hubKeyResp,
+        },
+        {
+          req: { op: "apply_hub_provider", hubProviderID: "CorpChat" },
+          token: adminAToken,
+          expectedId: "corpchat",
+          expectedPkg: "@opencode/ai/providers/openai-compatible",
+          expectedEnv: "CUSTOM_CORPCHAT_API_KEY",
+          secret: hubKeyChatShared,
+        },
+        {
+          req: { op: "apply_hub_provider", hubProviderId: "CorpClaude" },
+          token: ownerAToken,
+          expectedId: "corpclaude",
+          expectedPkg: "@opencode/ai/providers/anthropic",
+          expectedEnv: "CUSTOM_CORPCLAUDE_API_KEY",
+          secret: hubKeyAnthropic,
+        },
+      ];
+
+      for (const c of cases) {
+        const res = await api(
+          c.token,
+          "POST",
+          `/api/nodes/${encodeURIComponent(nodeXId)}/opencode-v2/provider?wait_ms=5000&network_id=${encodeURIComponent(netA)}`,
+          c.req,
+        );
+        expect(res.status).toBe(200);
+        expect(res.body.status).toBe("succeeded");
+        expect(res.body.result).toMatchObject({
+          hubProviderId: (c.req as any).hubProviderId ?? (c.req as any).hubProviderID,
+          created: true,
+          envWritten: c.expectedEnv,
+          provider: {
+            id: c.expectedId,
+            package: c.expectedPkg,
+            envNames: [c.expectedEnv],
+            credentialPresent: true,
+          },
+          apply: { strategy: "controlled_restart", requiresRestart: true },
+        });
+        expect(JSON.stringify(res.body)).not.toContain(c.secret);
+      }
+
+      // Verify all 3 wired providers pass OpenCode V2 runtime wiring cleanly!
+      const envText = readFileSync(join(nodeWorkDir, ".env"), "utf8");
+      const envMap: Record<string, string> = {};
+      for (const line of envText.split(/\r?\n/)) {
+        const idx = line.indexOf("=");
+        if (idx > 0) envMap[line.slice(0, idx)] = line.slice(idx + 1);
+      }
+      expect(envMap.CUSTOM_CORPRESPONSES_API_KEY).toBe(hubKeyResp);
+      expect(envMap.CUSTOM_CORPCHAT_API_KEY).toBe(hubKeyChatShared);
+      expect(envMap.CUSTOM_CORPCLAUDE_API_KEY).toBe(hubKeyAnthropic);
+
+      const childEnv: Record<string, string> = { OPENCODE_CONFIG_CONTENT: JSON.stringify({}) };
+      const wired = wireOpenCodeV2NativeProviders(childEnv, {
+        workDir: nodeWorkDir,
+        parentEnv: envMap,
+        configEnvKeys: Object.keys(envMap),
+      });
+      expect(wired.wiredProviders.sort()).toEqual(["corpchat", "corpclaude", "corpresponses"]);
+      expect(wired.skippedProviders).toEqual([]);
+      expect(wired.declaredCredentialEnvNames.sort()).toEqual([
+        "CUSTOM_CORPCHAT_API_KEY",
+        "CUSTOM_CORPCLAUDE_API_KEY",
+        "CUSTOM_CORPRESPONSES_API_KEY",
+      ]);
+
+      // Zero secrets in SSE frames
+      const sseText = JSON.stringify(sseFrames);
+      expect(sseText).not.toContain(hubKeyResp);
+      expect(sseText).not.toContain(hubKeyChatShared);
+      expect(sseText).not.toContain(hubKeyAnthropic);
+    } finally {
+      nodeSse.close();
+      rmSync(nodeWorkDir, { recursive: true, force: true });
+    }
+  });
+
+  test("10. #6082 MCP tools/list remains 0 B delta across all roles (pure REST surface)", async () => {
+    for (const token of [ownerAToken, adminAToken, plainMemberAToken, nodeXToken]) {
+      const res = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      expect(res.status).toBe(200);
+      const rawText = await res.text();
+      const ct = res.headers.get("content-type") ?? "";
+      let body: any = null;
+      if (ct.includes("text/event-stream") || rawText.startsWith("event:")) {
+        const dataLine = rawText.split("\n").find((l) => l.startsWith("data:"));
+        body = dataLine ? JSON.parse(dataLine.slice(5).trim()) : null;
+      } else {
+        body = JSON.parse(rawText);
+      }
+      const toolNames: string[] = (body?.result?.tools ?? []).map((t: any) => String(t.name ?? ""));
+      expect(toolNames.length).toBeGreaterThan(0);
+      expect(toolNames.some((n) => /opencode_v2_provider|custom_provider|apply_hub_provider/i.test(n))).toBe(false);
+    }
   });
 });
