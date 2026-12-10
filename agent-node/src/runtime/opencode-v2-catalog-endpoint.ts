@@ -22,7 +22,7 @@ function endpointPath(nodeWorkDir: string): string {
   return join(nodeWorkDir, OPENCODE_V2_CATALOG_ENDPOINT_FILE);
 }
 
-function assertLoopbackUrl(url: string): void {
+export function assertLoopbackUrl(url: string): void {
   let parsed: URL;
   try { parsed = new URL(url); } catch { throw new Error("opencode catalog endpoint url is not a loopback target"); }
   if (!["127.0.0.1", "[::1]"].includes(parsed.hostname) || parsed.protocol !== "http:" || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== "/") {
