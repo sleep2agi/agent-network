@@ -1,4 +1,5 @@
 import { db } from "./db.js";
+import { notifyRulesFileResult } from "./rules-file-waiter.js";
 
 export type RulesFileTimeoutReason = "not_pulled" | "pulled_no_ack" | "not_capable";
 
@@ -10,7 +11,7 @@ export function rulesFileTimeoutReason(pulledAt: number | null, capable: number 
 
 /** Called only at existing expiry sites; introduces no timer or threshold. */
 export function expireRulesFileRequest(requestId: string, now: number, error: string): number {
-  return db.transaction(() => {
+  const changed = db.transaction(() => {
     const row = db.get<{ node_id: string; network_id: string; op: string; pulled_at: number | null }>(
       "SELECT node_id, network_id, op, pulled_at FROM node_rules_requests WHERE request_id = ?1 AND status IN ('pending', 'in_progress')", requestId,
     );
@@ -38,4 +39,8 @@ export function expireRulesFileRequest(requestId: string, now: number, error: st
       [now, error, reason, requestId],
     ).changes ?? 0;
   });
+  if (changed > 0) {
+    notifyRulesFileResult(requestId);
+  }
+  return changed;
 }

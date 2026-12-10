@@ -136,8 +136,10 @@ import { clientRequestIdFromMeta, idempotentTaskId, idempotentTaskMatches, type 
 import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js";
 import { dispatchQueueInfo, queueDepthByNode, queueDepthKey } from "./task-queue-ahead.js";
 import { parseHubTimestamp } from "./hub-timestamp";
-import { noteTerminalResultRead, purgeLogsResultNow, sweepNodeRequestContent } from "./node-request-retention.js";
+import { sweepNodeRequestContent } from "./node-request-retention.js";
 import { expireRulesFileRequest } from "./rules-file-timeout.js";
+import { readRulesFileResult } from "./rules-file-result.js";
+import { notifyRulesFileResult } from "./rules-file-waiter.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { pushTaskStageEvent, type TaskStageInput } from "./task-stage-push.js";
 import { evictTaskStageMemory } from "./task-stage-memory.js";
@@ -5143,6 +5145,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           error: status === "failed" ? (ackError || "node reported failure without a reason") : null,
         });
       }
+      // #6070 — wake any long-polling REST clients immediately after DB commit.
+      notifyRulesFileResult(requestId);
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, request_id: requestId, status }) }] };
     },
   );
@@ -5152,55 +5156,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     "Poll a read_node_rules_file / write_node_rules_file / node-file / node-log request. Returns status pending|in_progress|done|failed|timeout plus the file name and (reads) content.",
     { request_id: z.string().min(1).max(200), network_id: z.string().max(200).optional() },
     async ({ request_id: requestId, network_id: clientNetId }) => {
-      const effectiveNetId = getNetworkId(clientNetId);
-      if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, "read rules file result");
-      const row = db.get<any>(
-        "SELECT request_id, node_id, network_id, op, status, file_name, file_exists, result_content, error, created_at, pulled_at, acked_at, created_by_token, timeout_reason FROM node_rules_requests WHERE request_id = ?1",
-        requestId,
-      );
-      // SEC-1：结果行的网络必须等于调用方作用域，否则当不存在。
-      // Project folder results: only the (user) token that asked may read them.
-      // Run-log results: same rule — only the token that asked.
-      const foreignFilesRow = !!row && (isFilesOp(row.op) || isLogsOp(row.op) || isLoginOp(row.op) || isSkillManageOp(row.op)) && (callerTokenIsNetwork || row.created_by_token !== (callerTokenId || "unknown"));
-      if (!row || row.network_id !== (effectiveNetId || "default") || foreignFilesRow) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "request_not_found", request_id: requestId }) }] };
-      }
-      let status: string = row.status;
-      const ageMs = Date.now() - (row.pulled_at ?? row.created_at);
-      if ((status === "pending" || status === "in_progress") && ageMs > RULES_REQUEST_STALE_MS) {
-        status = "timeout";
-        expireRulesFileRequest(requestId, Date.now(), `node did not answer within ${RULES_REQUEST_STALE_MS}ms (offline, or running an agent-node without app#225 support)`);
-        row.timeout_reason = db.get<{ timeout_reason: string | null }>("SELECT timeout_reason FROM node_rules_requests WHERE request_id = ?1", requestId)?.timeout_reason;
-        row.error = `node did not answer within ${RULES_REQUEST_STALE_MS}ms (offline, or running an agent-node without app#225 support)`;
-      }
-      // Privacy: node file bytes are handed out for a short grace window after the
-      // first terminal read, then purged (node-request-retention.ts). Only reached
-      // after the SEC-1 scope check above — a foreign caller can't stamp/purge.
-      const terminal = status === "done" || status === "failed" || status === "timeout";
-      const purged = terminal ? noteTerminalResultRead(requestId).purged : false;
-      // Run-log bytes are read-once: purge them in the same call that hands them
-      // out (no grace window — the app never follows someone else's logs request,
-      // it re-asks; see node-request-retention.ts).
-      if (terminal && isLogsOp(row.op) && !purged) purgeLogsResultNow(requestId);
-      return {
-        content: [{
-          type: "text" as const,
-          text: JSON.stringify({
-            ok: true,
-            request_id: row.request_id,
-            node_id: row.node_id,
-            op: row.op,
-            status,
-            ...(status === "timeout" && row.timeout_reason ? { timeout_reason: row.timeout_reason } : {}),
-            file_name: row.file_name ?? null,
-            exists: row.file_exists === null || row.file_exists === undefined ? null : row.file_exists === 1,
-            ...(status === "done" && row.op !== "write" && !purged ? { content: row.result_content ?? "" } : {}),
-            ...(purged ? { content_purged: true } : {}),
-            error: row.error ?? null,
-            age_ms: ageMs,
-          }),
-        }],
-      };
+      const outcome = readRulesFileResult(requestId, {
+        authCtx: mcpAuthCtx,
+        requestedNetworkId: clientNetId,
+        callerTokenIsNetwork,
+        callerTokenId,
+      });
+      return { content: [{ type: "text" as const, text: JSON.stringify(outcome.body) }] };
     },
   );
 

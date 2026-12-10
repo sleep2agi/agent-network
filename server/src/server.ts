@@ -127,6 +127,8 @@ import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
 import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
+import { readRulesFileResult, RULES_REQUEST_STALE_MS } from "./rules-file-result.js";
+import { clampRulesFileWaitMs, waitForRulesFileResult } from "./rules-file-waiter.js";
 import { assertScheduledTaskBackendSupported, handleScheduledTaskRequest, startScheduledTaskScheduler } from "./scheduled-tasks.js";
 import { startDueReminderTimer } from "./requirement-due-reminders.js";
 import { clearNodeFromRequirements, conditionalJson, handleRequirementsRequest } from "./requirements.js";
@@ -9884,6 +9886,50 @@ return Bun.serve({
       }
       if (row.status === "failed") return withCors(req, Response.json({ ok: false, status: row.status, error: row.error ?? "failed" }, { status: 502 }));
       return withCors(req, Response.json({ ok: true, status: row.status, pending: true }));
+    }
+
+    // #6070 — Long-polling read for `node_rules_requests` results (rules / skills / files / logs).
+    // Reuses the exact SEC-1, creator-token, stale-timeout, and `logs_tail` single-read purge
+    // semantics of MCP `get_rules_file_result`, without touching `tools/list`.
+    const rulesFileResultMatch = url.pathname.match(/^\/api\/rules-file-results\/([^/]+)$/);
+    if (rulesFileResultMatch && req.method === "GET") {
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent(rulesFileResultMatch[1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400 }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400 }));
+      }
+      const caller = {
+        authCtx: headerAuth,
+        requestedNetworkId: url.searchParams.get("network_id"),
+        callerTokenIsNetwork: Boolean(headerAuth?.networkId) || rawCredential.startsWith("ntok_"),
+        callerTokenId: headerAuth?.tokenId ?? null,
+      };
+      const noStore = { "Cache-Control": "no-store" };
+      const initial = readRulesFileResult(requestId, caller);
+      if (!initial.ok || initial.terminal) {
+        return withCors(req, Response.json(initial.body, { status: initial.httpStatus, headers: noStore }));
+      }
+      const waitMs = clampRulesFileWaitMs(url.searchParams.get("wait_ms"));
+      if (waitMs <= 0) {
+        return withCors(req, Response.json(initial.body, { status: 200, headers: noStore }));
+      }
+      const remainingUntilStaleMs = Math.max(1, RULES_REQUEST_STALE_MS - initial.ageMs + 25);
+      const effectiveWaitMs = Math.min(waitMs, remainingUntilStaleMs);
+      const waitOutcome = await waitForRulesFileResult(requestId, effectiveWaitMs, req.signal);
+      if (waitOutcome === "aborted" || req.signal.aborted) {
+        // Client already disconnected: do not burn single-read `logs_tail` results.
+        return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: requestId }, { status: 499, headers: noStore }));
+      }
+      const finalResult = readRulesFileResult(requestId, caller);
+      return withCors(req, Response.json(finalResult.body, { status: finalResult.httpStatus, headers: noStore }));
     }
 
     if (url.pathname === "/api/tasks") {
