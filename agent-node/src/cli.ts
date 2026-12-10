@@ -10102,6 +10102,33 @@ async function connectSSE() {
                 ).catch((e: any) => warn(`opencode-catalog failed: ${e?.message || e}`));
               }).catch((e: any) => warn(`opencode-catalog import failed: ${e?.message || e}`));
             }
+            if (ev.type === "opencode_v2_provider_request") {
+              const requestId = typeof ev.request_id === "string" ? ev.request_id : "";
+              if (requestId) {
+                log(`← SSE opencode_v2_provider_request ${requestId}`);
+                import("./runtime/opencode-v2-provider-dispatch.js").then(({ handleOpenCodeV2ProviderDoorbell }) => {
+                  handleOpenCodeV2ProviderDoorbell(
+                    { request_id: requestId },
+                    {
+                      hubUrl: COMMHUB_URL,
+                      authToken: AUTH_TOKEN,
+                      selfNodeId: NODE_ID,
+                      selfAlias: ALIAS,
+                      isHostSupervisor: fileConfig.role === "host_supervisor",
+                      nodeWorkDir: NODE_DIR,
+                      cwd: process.cwd(),
+                      networkId: NETWORK_ID || undefined,
+                      log: (m: string) => log(m),
+                      warn: (m: string) => warn(m),
+                      onCatalogRefreshed: (catalog) => {
+                        lastCatalogReport = keepLastCatalog(lastCatalogReport, catalogReport(catalog));
+                        void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                      },
+                    },
+                  ).catch((e: any) => warn(`[opencode-v2-provider] dispatch failed: ${e?.message || e}`));
+                }).catch((e: any) => warn(`[opencode-v2-provider] import failed: ${e?.message || e}`));
+              }
+            }
           } catch {}
         }
       }

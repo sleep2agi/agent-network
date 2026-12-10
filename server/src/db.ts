@@ -633,6 +633,36 @@ db.exec(`CREATE TABLE IF NOT EXISTS daemon_provider_logins (
   request_id TEXT PRIMARY KEY, intent_json TEXT NOT NULL
 )`);
 
+// #6074 (#6072 PR2) — Short-lived OpenCode V2 Provider encrypted RPC relay.
+// Credential payloads are AES-GCM encrypted in ciphertext/iv/tag and physically
+// wiped (set NULL) upon one-shot node pull, terminal ack, or TTL expiry (90s).
+db.exec(`CREATE TABLE IF NOT EXISTS opencode_v2_provider_requests (
+  request_id         TEXT PRIMARY KEY,
+  network_id         TEXT NOT NULL,
+  target_node_id     TEXT NOT NULL,
+  executor_node_id   TEXT NOT NULL,
+  requested_by       TEXT NOT NULL,
+  created_by_token   TEXT NOT NULL,
+  op                 TEXT NOT NULL,
+  status             TEXT NOT NULL,
+  ciphertext         BLOB,
+  iv                 BLOB,
+  tag                BLOB,
+  plain_payload_json TEXT,
+  result_json        TEXT,
+  error_code         TEXT,
+  error_message      TEXT,
+  error_http_status  INTEGER,
+  created_at         INTEGER NOT NULL,
+  pulled_at          INTEGER,
+  completed_at       INTEGER,
+  expires_at         INTEGER NOT NULL
+)`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_ocv2_prov_req_net_node
+  ON opencode_v2_provider_requests(network_id, target_node_id, status)`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_ocv2_prov_req_expires
+  ON opencode_v2_provider_requests(status, expires_at)`);
+
 // At most one row per node may be in a non-terminal state at a time
 // (single-flight enforced at the tool layer; this table just stores).
 //
