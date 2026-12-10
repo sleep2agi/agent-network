@@ -129,6 +129,18 @@ import { recallTaskRecord } from "./task-recall.js";
 import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { readRulesFileResult, RULES_REQUEST_STALE_MS } from "./rules-file-result.js";
 import { clampRulesFileWaitMs, waitForRulesFileResult } from "./rules-file-waiter.js";
+import {
+  OPENCODE_V2_PROVIDER_ACK_MAX_BODY_BYTES,
+  OPENCODE_V2_PROVIDER_CLIENT_MAX_BODY_BYTES,
+  OPENCODE_V2_PROVIDER_WAIT_DEFAULT_MS,
+  ackOpenCodeV2ProviderRequest,
+  clampOpenCodeV2ProviderWaitMs,
+  createOpenCodeV2ProviderRequest,
+  pullOpenCodeV2ProviderRequest,
+  readOpenCodeV2ProviderRequest,
+  startOpenCodeV2ProviderSweepTimer,
+  waitForOpenCodeV2ProviderResult,
+} from "./opencode-v2-provider-relay.js";
 import { assertScheduledTaskBackendSupported, handleScheduledTaskRequest, startScheduledTaskScheduler } from "./scheduled-tasks.js";
 import { startDueReminderTimer } from "./requirement-due-reminders.js";
 import { clearNodeFromRequirements, conditionalJson, handleRequirementsRequest } from "./requirements.js";
@@ -9932,6 +9944,145 @@ return Bun.serve({
       return withCors(req, Response.json(finalResult.body, { status: finalResult.httpStatus, headers: noStore }));
     }
 
+    // #6074 (#6072 PR2) — OpenCode V2 native Provider encrypted RPC relay (REST-only, 0 B tools/list).
+    const ocV2ProvClientPost = url.pathname.match(/^\/api\/nodes\/([^/]+)\/opencode-v2\/provider$/);
+    const ocV2ProvClientGet = url.pathname.match(/^\/api\/nodes\/([^/]+)\/opencode-v2\/provider\/([^/]+)$/);
+    const ocV2ProvNodePull = url.pathname.match(/^\/api\/node\/opencode-v2-provider-requests\/([^/]+)$/);
+    const ocV2ProvNodeAck = url.pathname.match(/^\/api\/node\/opencode-v2-provider-requests\/([^/]+)\/ack$/);
+
+    if ((ocV2ProvClientPost && req.method === "POST") || (ocV2ProvClientGet && req.method === "GET")) {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      const caller = {
+        authCtx: headerAuth,
+        rawCredential,
+        requestedNetworkId: url.searchParams.get("network_id"),
+      };
+      let nodeId = "";
+      try {
+        nodeId = decodeURIComponent((ocV2ProvClientPost ?? ocV2ProvClientGet)![1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      if (!nodeId || nodeId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+
+      if (ocV2ProvClientPost && req.method === "POST") {
+        const cl = Number(req.headers.get("content-length") ?? "");
+        if (Number.isFinite(cl) && cl > OPENCODE_V2_PROVIDER_CLIENT_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        let body: unknown;
+        try {
+          const rawText = await req.text();
+          if (Buffer.byteLength(rawText, "utf8") > OPENCODE_V2_PROVIDER_CLIENT_MAX_BODY_BYTES) {
+            return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+          }
+          body = rawText.trim() ? JSON.parse(rawText) : null;
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+        }
+        const created = createOpenCodeV2ProviderRequest(caller, nodeId, body);
+        if (!created.ok || created.terminal) {
+          return withCors(req, Response.json(created.body, { status: created.httpStatus, headers: noStore }));
+        }
+        const waitMs = clampOpenCodeV2ProviderWaitMs(
+          url.searchParams.get("wait_ms"),
+          OPENCODE_V2_PROVIDER_WAIT_DEFAULT_MS,
+        );
+        if (waitMs <= 0) {
+          return withCors(req, Response.json(created.body, { status: 200, headers: noStore }));
+        }
+        const remainingMs = Math.max(1, created.expiresAt - Date.now() + 25);
+        const waitOutcome = await waitForOpenCodeV2ProviderResult(
+          created.requestId,
+          Math.min(waitMs, remainingMs),
+          req.signal,
+        );
+        if (waitOutcome === "aborted" || req.signal.aborted) {
+          return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: created.requestId }, { status: 499, headers: noStore }));
+        }
+        const finalRes = readOpenCodeV2ProviderRequest(caller, nodeId, created.requestId);
+        return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+      }
+
+      // GET /api/nodes/:nodeId/opencode-v2/provider/:requestId
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent(ocV2ProvClientGet![2] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      const initial = readOpenCodeV2ProviderRequest(caller, nodeId, requestId);
+      if (!initial.ok || initial.terminal) {
+        return withCors(req, Response.json(initial.body, { status: initial.httpStatus, headers: noStore }));
+      }
+      const waitMs = clampOpenCodeV2ProviderWaitMs(url.searchParams.get("wait_ms"), 0);
+      if (waitMs <= 0) {
+        return withCors(req, Response.json(initial.body, { status: 200, headers: noStore }));
+      }
+      const remainingMs = Math.max(1, initial.expiresAt - Date.now() + 25);
+      const waitOutcome = await waitForOpenCodeV2ProviderResult(
+        requestId,
+        Math.min(waitMs, remainingMs),
+        req.signal,
+      );
+      if (waitOutcome === "aborted" || req.signal.aborted) {
+        return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: requestId }, { status: 499, headers: noStore }));
+      }
+      const finalRes = readOpenCodeV2ProviderRequest(caller, nodeId, requestId);
+      return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+    }
+
+    if ((ocV2ProvNodePull && req.method === "GET") || (ocV2ProvNodeAck && req.method === "POST")) {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      const nodeCaller = {
+        tokenId: headerAuth?.tokenId ?? null,
+        networkId: headerAuth?.networkId ?? null,
+        rawCredential,
+      };
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent((ocV2ProvNodePull ?? ocV2ProvNodeAck)![1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (ocV2ProvNodePull && req.method === "GET") {
+        const pulled = pullOpenCodeV2ProviderRequest(nodeCaller, requestId);
+        return withCors(req, Response.json(pulled.body, { status: pulled.httpStatus, headers: noStore }));
+      }
+      const cl = Number(req.headers.get("content-length") ?? "");
+      if (Number.isFinite(cl) && cl > OPENCODE_V2_PROVIDER_ACK_MAX_BODY_BYTES) {
+        return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+      }
+      let ackBody: unknown;
+      try {
+        const rawText = await req.text();
+        if (Buffer.byteLength(rawText, "utf8") > OPENCODE_V2_PROVIDER_ACK_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        ackBody = rawText.trim() ? JSON.parse(rawText) : null;
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+      }
+      const acked = ackOpenCodeV2ProviderRequest(nodeCaller, requestId, ackBody);
+      return withCors(req, Response.json(acked.body, { status: acked.httpStatus, headers: noStore }));
+    }
+
     if (url.pathname === "/api/tasks") {
       const taskId = url.searchParams.get("task_id");
       const status = url.searchParams.get("status");
@@ -10397,6 +10548,8 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   const scheduledTaskTimer = startScheduledTaskScheduler();
   // #492 —— 任务到期提醒(默认每 10 分钟;COMMHUB_DUE_REMINDERS=0 关掉)。bootServer 不起它,测试按需直接调 runDueReminders。
   const dueReminderTimer = startDueReminderTimer();
+  // #6074 —— OpenCode V2 Provider 短生命周期加密请求：启动时清历史残留过期密文 + 30s 周期兜底 sweep（配合单请求 unref timer）。
+  const ocV2ProviderSweepTimer = startOpenCodeV2ProviderSweepTimer();
 
   // The Bun.serve socket is what keeps the process alive; the periodic
   // jobs must not — otherwise a test (or a future caller) that stops the
@@ -10412,6 +10565,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   (deliveredStalePatrolTimer as any)?.unref?.();
   (scheduledTaskTimer as any)?.unref?.();
   (dueReminderTimer as any)?.unref?.();
+  (ocV2ProviderSweepTimer as any)?.unref?.();
 
   // ── Graceful shutdown ───────────────────────────────
   function shutdown() {
@@ -10430,6 +10584,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
     clearInterval(deliveredStalePatrolTimer);
     clearInterval(scheduledTaskTimer);
     if (dueReminderTimer) clearInterval(dueReminderTimer);
+    clearInterval(ocV2ProviderSweepTimer);
     db.close();
     process.exit(0);
   }

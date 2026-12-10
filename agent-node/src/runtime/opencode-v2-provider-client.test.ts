@@ -678,4 +678,91 @@ describe("#6073 OpenCode V2 Provider loopback client end-to-end (mock HTTP serve
       server.stop(true);
     }
   });
+
+  test("#6074 PR1 review fixes: oauth_start/command_start redact secret answer values and unwrap { attempt } envelopes", async () => {
+    const oauthSecret = "oauth-custom-client-secret-7788";
+    const cmdSecret = "cmd-custom-auth-pass-9900";
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        const key = `${req.method} ${url.pathname}`;
+        if (key === "POST /api/integration/openai/connect/oauth") {
+          return Response.json({
+            data: {
+              attempt: {
+                attemptID: "att_wrapped_oauth",
+                status: "pending",
+                instructions: `Sign in (echo ${oauthSecret})`,
+                url: "https://auth.openai.com/authorize?state=ok",
+              },
+            },
+          });
+        }
+        if (key === "GET /api/integration/openai/connect/oauth/att_wrapped_oauth") {
+          return Response.json({
+            attempt: {
+              attemptID: "att_wrapped_oauth",
+              status: "completed",
+            },
+          });
+        }
+        if (key === "POST /api/integration/console/connect/command") {
+          return Response.json({
+            data: {
+              attempt: {
+                attemptID: "att_wrapped_cmd",
+                status: "running",
+                output: `echo ${cmdSecret}`,
+              },
+            },
+          });
+        }
+        if (key === "GET /api/integration/console/connect/command/att_wrapped_cmd") {
+          return Response.json({
+            attempt: {
+              attemptID: "att_wrapped_cmd",
+              status: "succeeded",
+            },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const client = createOpenCodeV2ProviderClient({
+        url: `http://127.0.0.1:${server.port}`,
+        authorization: BASIC_AUTH,
+      });
+
+      const oStart = await client.oauthStart({
+        integrationID: "openai",
+        answer: { clientSecret: oauthSecret },
+      });
+      expect(oStart.attempt.attemptID).toBe("att_wrapped_oauth");
+      expect(oStart.attempt.instructions).not.toContain(oauthSecret);
+      expect(oStart.attempt.instructions).toContain("[REDACTED]");
+
+      const oStatus = await client.oauthStatus("openai", "att_wrapped_oauth");
+      expect(oStatus.attempt.attemptID).toBe("att_wrapped_oauth");
+      expect(oStatus.attempt.status).toBe("completed");
+
+      const cStart = await client.commandStart({
+        integrationID: "console",
+        answer: { authPassword: cmdSecret },
+      });
+      expect(cStart.attempt.attemptID).toBe("att_wrapped_cmd");
+      expect(cStart.attempt.output).not.toContain(cmdSecret);
+      expect(cStart.attempt.output).toContain("[REDACTED]");
+
+      const cStatus = await client.commandStatus("console", "att_wrapped_cmd");
+      expect(cStatus.attempt.attemptID).toBe("att_wrapped_cmd");
+      expect(cStatus.attempt.status).toBe("succeeded");
+    } finally {
+      server.stop(true);
+    }
+  });
 });

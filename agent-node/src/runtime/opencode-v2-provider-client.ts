@@ -675,7 +675,7 @@ export async function executeOpenCodeV2ProviderOp<Req extends OpenCodeV2Provider
         const answer = validateOptionalAnswer(request.answer);
         const methodID = request.methodID !== undefined ? requirePathSegment(request.methodID, "methodID") : undefined;
         const method = request.method !== undefined ? requirePathSegment(request.method, "method") : undefined;
-        const knownSecrets = validated.authSecrets;
+        const knownSecrets = [...validated.authSecrets, ...extractAnswerSecrets(answer)];
 
         const body: Record<string, unknown> = {
           ...(methodID !== undefined ? { methodID } : {}),
@@ -693,7 +693,10 @@ export async function executeOpenCodeV2ProviderOp<Req extends OpenCodeV2Provider
           knownSecrets,
         });
         const unwrapped = unwrapEnvelope(raw, validated.directory, knownSecrets);
-        const attempt = projectOpenCodeV2OAuthAttempt(unwrapped, { integrationID, knownSecrets });
+        const attemptSource = isPlainRecord(unwrapped) && isPlainRecord(unwrapped.attempt)
+          ? unwrapped.attempt
+          : unwrapped;
+        const attempt = projectOpenCodeV2OAuthAttempt(attemptSource, { integrationID, knownSecrets });
         if (!attempt) {
           throw new OpenCodeV2ProviderError("invalid_response", "invalid oauth start response", { knownSecrets });
         }
@@ -715,7 +718,10 @@ export async function executeOpenCodeV2ProviderOp<Req extends OpenCodeV2Provider
           knownSecrets,
         });
         const unwrapped = unwrapEnvelope(raw, validated.directory, knownSecrets);
-        const attempt = projectOpenCodeV2OAuthAttempt(unwrapped, {
+        const attemptSource = isPlainRecord(unwrapped) && isPlainRecord(unwrapped.attempt)
+          ? unwrapped.attempt
+          : unwrapped;
+        const attempt = projectOpenCodeV2OAuthAttempt(attemptSource, {
           integrationID,
           fallbackAttemptID: attemptID,
           knownSecrets,
@@ -831,7 +837,7 @@ export async function executeOpenCodeV2ProviderOp<Req extends OpenCodeV2Provider
         const answer = validateOptionalAnswer(request.answer);
         const methodID = request.methodID !== undefined ? requirePathSegment(request.methodID, "methodID") : undefined;
         const method = request.method !== undefined ? requirePathSegment(request.method, "method") : undefined;
-        const knownSecrets = validated.authSecrets;
+        const knownSecrets = [...validated.authSecrets, ...extractAnswerSecrets(answer)];
 
         const raw = await requestJson({
           target: validated,
@@ -848,7 +854,10 @@ export async function executeOpenCodeV2ProviderOp<Req extends OpenCodeV2Provider
           knownSecrets,
         });
         const unwrapped = unwrapEnvelope(raw, validated.directory, knownSecrets);
-        const attempt = projectOpenCodeV2CommandAttempt(unwrapped, { integrationID, knownSecrets });
+        const attemptSource = isPlainRecord(unwrapped) && isPlainRecord(unwrapped.attempt)
+          ? unwrapped.attempt
+          : unwrapped;
+        const attempt = projectOpenCodeV2CommandAttempt(attemptSource, { integrationID, knownSecrets });
         if (!attempt) {
           throw new OpenCodeV2ProviderError("invalid_response", "invalid command start response", { knownSecrets });
         }
@@ -870,7 +879,10 @@ export async function executeOpenCodeV2ProviderOp<Req extends OpenCodeV2Provider
           knownSecrets,
         });
         const unwrapped = unwrapEnvelope(raw, validated.directory, knownSecrets);
-        const attempt = projectOpenCodeV2CommandAttempt(unwrapped, {
+        const attemptSource = isPlainRecord(unwrapped) && isPlainRecord(unwrapped.attempt)
+          ? unwrapped.attempt
+          : unwrapped;
+        const attempt = projectOpenCodeV2CommandAttempt(attemptSource, {
           integrationID,
           fallbackAttemptID: attemptID,
           knownSecrets,
