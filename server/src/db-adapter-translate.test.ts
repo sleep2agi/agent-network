@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { PG_EXPERIMENTAL_ENV, PgAdapter, SQLiteAdapter, splitSqlStatements, sqliteToPostgres } from "./db-adapter";
+import { PG_EXPERIMENTAL_ENV, PgAdapter, SQLiteAdapter, pgJsonText, pgUtcTimestamptz, splitSqlStatements, sqliteToPostgres } from "./db-adapter";
 
 const UTC_NOW = "to_char((NOW()) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')";
 
@@ -51,6 +51,22 @@ describe("RFC-039 S2a sqliteToPostgres", () => {
     expect(sqliteToPostgres("SELECT * FROM t WHERE a = ?1 AND b = ?2")).toBe("SELECT * FROM t WHERE a = $1 AND b = $2");
     expect(sqliteToPostgres("a = ? AND b = ?")).toBe("a = $1 AND b = $2");
     expect(sqliteToPostgres("id INTEGER PRIMARY KEY AUTOINCREMENT")).toBe("id BIGSERIAL PRIMARY KEY");
+  });
+
+  test("#5936/#5952 pgUtcTimestamptz & pgJsonText do not leak ? placeholders into sqliteToPostgres", () => {
+    const tsSql = sqliteToPostgres(`SELECT ${pgUtcTimestamptz("t.delivered_at")} FROM tasks t WHERE t.task_id = ?1`);
+    expect(tsSql).toContain("$1");
+    expect(tsSql).not.toMatch(/\$[2-9]\b/);
+    expect(tsSql).toContain("AT TIME ZONE 'UTC'");
+    expect(tsSql).toContain("btrim(t.delivered_at) = ''");
+
+    const jsonSql = sqliteToPostgres(`SELECT * FROM user_inbox WHERE kind = ?1 AND ${pgJsonText("meta_json", ["schedule_stuck", "schedule_id"])} = ?2`);
+    expect(jsonSql).toContain("$1");
+    expect(jsonSql).toContain("$2");
+    expect(jsonSql).not.toMatch(/\$[3-9]\b/);
+    expect(jsonSql).toContain("CAST(meta_json AS JSONB) -> 'schedule_stuck' ->> 'schedule_id'");
+    expect(() => pgJsonText("meta_json", [])).toThrow();
+    expect(() => pgJsonText("meta_json", ["bad-key"])).toThrow();
   });
 });
 

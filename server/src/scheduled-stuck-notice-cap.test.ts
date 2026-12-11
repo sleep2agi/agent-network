@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { db } from "./db.js";
+import { sqliteToPostgres } from "./db-adapter.js";
 import { sendStuckNotice, stuckNoticesSentToday, stuckNoticeMaxPerDay, SCHEDULE_STUCK_NOTICE_KIND } from "./scheduled-stuck.js";
 
 const DIR = mkdtempSync(join(tmpdir(), "anet-stuck-cap-"));
@@ -76,5 +77,56 @@ describe("schedule_stuck 通知每日上限", () => {
     seedNotice("msg_old_1", SCHED, 25 * 60);
     seedNotice("msg_old_2", SCHED, 30 * 60);
     expect(stuckNoticesSentToday(SCHED)).toBe(0);
+  });
+
+  test("#5952 PostgreSQL 方言下 stuckNoticesSentToday 不发出 json_extract，改用 JSONB 路径提取并绑定全部参数", () => {
+    const captured: Array<{ pgSql: string; params: unknown[] }> = [];
+    const origGet = db.get.bind(db);
+    const origDialect = db.dialect;
+
+    Object.defineProperty(db, "dialect", { value: "postgres", configurable: true, writable: true });
+    (db as any).get = (sql: string, ...params: unknown[]) => {
+      const bound = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+      captured.push({ pgSql: sqliteToPostgres(sql), params: bound });
+      return { n: 2 };
+    };
+    try {
+      expect(stuckNoticesSentToday(SCHED)).toBe(2);
+    } finally {
+      Object.defineProperty(db, "dialect", { value: origDialect, configurable: true, writable: true });
+      (db as any).get = origGet;
+    }
+
+    expect(captured.length).toBe(1);
+    const q = captured[0]!;
+    expect(q.pgSql).not.toMatch(/\bjson_extract\s*\(/i);
+    expect(q.pgSql).not.toMatch(/\bdatetime\s*\(/i);
+    expect(q.pgSql).toContain("CAST(meta_json AS JSONB) -> 'schedule_stuck' ->> 'schedule_id'");
+    expect(q.params).toEqual([SCHEDULE_STUCK_NOTICE_KIND, SCHED]);
+    expect(q.pgSql).not.toMatch(/\$(?:[3-9]|[1-9]\d+)\b/);
+    expect(q.pgSql).toMatch(/\$1\b/);
+    expect(q.pgSql).toMatch(/\$2\b/);
+  });
+
+  test("#5952 存在 NULL / 非对象 / 缺少嵌套键的 meta_json 行时，计数准确且不报错", () => {
+    db.run("DELETE FROM user_inbox WHERE network_id = ?1", [NET]);
+    seedNotice("msg_edge_ok_1", SCHED, 2);
+    seedNotice("msg_edge_ok_2", SCHED, 5);
+    const edgeMetas: Array<string | null> = [
+      null,
+      "[]",
+      "{}",
+      JSON.stringify({ schedule_stuck: null }),
+      JSON.stringify({ schedule_stuck: "plain-string" }),
+      ...(db.dialect === "postgres" ? ["", "not-json"] : []),
+    ];
+    edgeMetas.forEach((meta, idx) => {
+      db.run(
+        `INSERT INTO user_inbox (message_id, network_id, user_id, from_session, kind, title, content, severity, meta_json, acked, created_at)
+         VALUES (?1, ?2, ?3, 'cap-node', ?4, 't', 'c', 'warning', ?5, 0, datetime('now', '-1 minutes'))`,
+        [`msg_edge_noise_${idx}`, NET, USER, SCHEDULE_STUCK_NOTICE_KIND, meta],
+      );
+    });
+    expect(stuckNoticesSentToday(SCHED)).toBe(2);
   });
 });

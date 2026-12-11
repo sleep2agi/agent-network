@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { db, logTaskEvent } from "./db.js";
+import { sqliteToPostgres } from "./db-adapter.js";
 import { TASK_EVENT_REST_COLUMNS } from "./rest-projections.js";
 import { recordDeliveredStaleEvents } from "./task-lifecycle-watcher.js";
 
@@ -99,6 +100,40 @@ describe("#167 Hub delivered-stale lifecycle watcher", () => {
     expect(db.get<{ count: number }>(
       "SELECT COUNT(*) AS count FROM task_events WHERE event_type LIKE 'task.warning.delivered_stale_%'",
     )!.count).toBe(3);
+  });
+
+  test("#5936 PostgreSQL dialect patrol avoids SQLite datetime() and binds every positional parameter", () => {
+    const captured: Array<{ pgSql: string; params: unknown[] }> = [];
+    const origRun = db.run.bind(db);
+    const origExec = db.exec.bind(db);
+    const origDialect = db.dialect;
+
+    Object.defineProperty(db, "dialect", { value: "postgres", configurable: true, writable: true });
+    (db as any).exec = (sql: string) => {
+      if (origDialect === "postgres") return origExec(sql);
+    };
+    (db as any).run = (sql: string, params?: unknown[]) => {
+      captured.push({ pgSql: sqliteToPostgres(sql), params: params ?? [] });
+      if (origDialect === "postgres") return origRun(sql, params);
+      return { changes: 0 };
+    };
+    try {
+      recordDeliveredStaleEvents(NOW);
+    } finally {
+      Object.defineProperty(db, "dialect", { value: origDialect, configurable: true, writable: true });
+      (db as any).run = origRun;
+      (db as any).exec = origExec;
+    }
+
+    expect(captured.length).toBe(2);
+    for (const call of captured) {
+      expect(call.pgSql).not.toMatch(/\bdatetime\s*\(/i);
+      expect(call.pgSql).toMatch(/to_char\s*\(/i);
+      expect(call.pgSql).toMatch(/INTERVAL\s+'1 second'/i);
+      for (let i = 1; i <= call.params.length; i++) {
+        expect(call.pgSql).toMatch(new RegExp(`\\$${i}\\b`));
+      }
+    }
   });
 
   test("ordinary lifecycle events get standard event names without a dedupe key", () => {
