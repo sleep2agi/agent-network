@@ -1,10 +1,11 @@
-// #6022 — Strict whitelist sanitizer for Antigravity (`agy`) quota snapshots
+// #6022 / #6115 — Strict whitelist sanitizer for Antigravity (`agy`) quota snapshots
 // reported via `report_status.config_snapshot.agy_quota` and projected on
 // Hub REST (`/api/nodes`, `/api/status`) and MCP (`get_all_status`, `get_session_status`).
 //
 // Zero DB DDL migration: stored inside `nodes.config_snapshot` JSON and strictly
 // sanitized both on ingest and on read projection so malformed, oversized, or
-// untrusted fields are silently dropped or rejected to `null`.
+// untrusted fields are silently dropped or rejected to `null`. Any `account` value is
+// verified/re-masked via `maskAgyAccount()` so plaintext emails never persist or leak.
 
 export type AgyQuotaWindow = "weekly" | "5h";
 export type AgyQuotaStatus = "ok" | "needs_login" | "unavailable";
@@ -25,6 +26,7 @@ export interface AgyQuotaGroup {
 export interface AgyQuotaSnapshot {
   status: AgyQuotaStatus;
   observed_at: string;
+  account?: string | null;
   groups: AgyQuotaGroup[];
   active_group: string | null;
   weekly_remaining_pct: number | null;
@@ -40,9 +42,68 @@ const MAX_BUCKETS_PER_GROUP = 8;
 const MAX_GROUP_NAME_LEN = 120;
 const MAX_BUCKET_ID_LEN = 80;
 const MAX_ISO_LEN = 64;
+const MAX_ACCOUNT_LEN = 64;
+const MAX_RAW_EMAIL_LEN = 128;
 const ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]+/g;
+const HAS_ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]/;
 // Strict ISO-8601 date-time with explicit UTC/offset suffix (rejects loose Date.parse strings like "12345" or "May 1").
 const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const LIKELY_TOKEN_RE =
+  /(?:^ya29\.|^1\/\/|^eyJ[A-Za-z0-9_-]*\.|^gh[pousr]_|^github_pat_|^AIza[0-9A-Za-z_-]|^sk-[A-Za-z0-9_-]{8,}|^xox[baprs]-|^AKIA[0-9A-Z]{16}|^npm_|^Bearer\b|^Basic\b|:\/\/|(?:access_token|refresh_token|id_token|api_key|secret|password)=)/i;
+const LONG_OPAQUE_TOKEN_RE = /^[A-Za-z0-9+/=_-]{32,}$/;
+const PLAIN_EMAIL_LOCAL_RE = /^[A-Za-z0-9._%+-]{1,64}$/;
+const MASKED_EMAIL_LOCAL_RE = /^[A-Za-z0-9._%+-]{1,3}\*{3}[A-Za-z0-9._%+-]{0,2}$/;
+const EMAIL_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/;
+const PLAIN_NON_EMAIL_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const MASKED_NON_EMAIL_RE = /^[A-Za-z0-9._-]{1,3}\*{3}[A-Za-z0-9._-]{0,2}$/;
+
+function maskSegment(segment: string): string {
+  if (segment.length <= 2) return `${segment.slice(0, 1)}***`;
+  if (segment.length <= 5) return `${segment.slice(0, 2)}***`;
+  return `${segment.slice(0, 3)}***${segment.slice(-2)}`;
+}
+
+/**
+ * #6115 — Hub-side defense-in-depth account masking (same rule as agent-node, strictly idempotent).
+ * Keeps valid already-masked values unchanged, force-masks accidental plaintext emails/accounts,
+ * and rejects control chars, oversized inputs, or token-like strings to `null`.
+ */
+export function maskAgyAccount(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  if (HAS_ASCII_CONTROL_RE.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (LIKELY_TOKEN_RE.test(trimmed)) return null;
+
+  const at = trimmed.indexOf("@");
+  if (at >= 0) {
+    if (trimmed.length > MAX_RAW_EMAIL_LEN) return null;
+    if (at === 0 || at !== trimmed.lastIndexOf("@")) return null;
+    const local = trimmed.slice(0, at);
+    const domain = trimmed.slice(at + 1).toLowerCase();
+    if (!EMAIL_DOMAIN_RE.test(domain)) return null;
+
+    if (local.includes("*")) {
+      if (!MASKED_EMAIL_LOCAL_RE.test(local)) return null;
+      const alreadyMasked = `${local}@${domain}`;
+      return alreadyMasked.length <= MAX_ACCOUNT_LEN ? alreadyMasked : null;
+    }
+
+    if (!PLAIN_EMAIL_LOCAL_RE.test(local)) return null;
+    const masked = `${maskSegment(local)}@${domain}`;
+    return masked.length <= MAX_ACCOUNT_LEN ? masked : null;
+  }
+
+  if (trimmed.length > MAX_ACCOUNT_LEN) return null;
+  if (LONG_OPAQUE_TOKEN_RE.test(trimmed)) return null;
+
+  if (trimmed.includes("*")) {
+    return MASKED_NON_EMAIL_RE.test(trimmed) ? trimmed : null;
+  }
+  if (!PLAIN_NON_EMAIL_RE.test(trimmed)) return null;
+  const masked = maskSegment(trimmed);
+  return masked.length <= MAX_ACCOUNT_LEN ? masked : null;
+}
 
 function cleanString(raw: unknown, maxLen: number): string | null {
   if (typeof raw !== "string") return null;
@@ -93,10 +154,16 @@ export function sanitizeAgyQuota(raw: unknown): AgyQuotaSnapshot | null {
   const observedAt = cleanIsoTimestamp(obj.observed_at, false);
   if (!observedAt) return null;
 
+  const hasAccount = Object.prototype.hasOwnProperty.call(obj, "account") && obj.account !== undefined;
+
   if (status !== "ok") {
+    const accountField = hasAccount
+      ? { account: status === "needs_login" ? null : maskAgyAccount(obj.account) }
+      : {};
     return {
       status,
       observed_at: observedAt,
+      ...accountField,
       groups: [],
       active_group: null,
       weekly_remaining_pct: null,
@@ -153,9 +220,12 @@ export function sanitizeAgyQuota(raw: unknown): AgyQuotaSnapshot | null {
   const weeklyBucket = activeGroup.buckets.find((b) => b.window === "weekly") ?? null;
   const fiveHourBucket = activeGroup.buckets.find((b) => b.window === "5h") ?? null;
 
+  const accountField = hasAccount ? { account: maskAgyAccount(obj.account) } : {};
+
   return {
     status: "ok",
     observed_at: observedAt,
+    ...accountField,
     groups,
     active_group: activeGroup.name,
     weekly_remaining_pct: weeklyBucket ? weeklyBucket.remaining_pct : null,

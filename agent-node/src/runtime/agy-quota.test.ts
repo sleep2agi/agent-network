@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  AGY_LOGIN_STATUS_MAX_TIMEOUT_MS,
   AGY_QUOTA_STALE_CACHE_MAX_AGE_MS,
   AGY_QUOTA_TURN_DEBOUNCE_MS,
   createAgyQuotaMonitor,
+  maskAgyAccount,
+  parseAgyLoginStatusOutput,
   parseAgyUsageOutput,
   probeAgyQuota,
   projectAgyQuotaForModel,
@@ -291,6 +294,10 @@ describe("#6022 agy-quota parser and monitor", () => {
       turnDebounceMs: AGY_QUOTA_TURN_DEBOUNCE_MS,
       onUpdated: () => { updateCount += 1; },
       run: async (_bin, args) => {
+        if (args[0] === "login") {
+          expect(args).toEqual(["login", "--status"]);
+          return { status: 0, stdout: "Signed in as alice01@gmail.com (Google OAuth).\n", stderr: "" };
+        }
         expect(args).toEqual(["usage", "--json"]);
         calls += 1;
         if (releaseProbe === null && calls === 1) {
@@ -440,6 +447,10 @@ describe("#6022 agy-quota parser and monitor", () => {
         firstUpdateResolve = null;
       },
       run: async (_bin, args) => {
+        if (args[0] === "login") {
+          expect(args).toEqual(["login", "--status"]);
+          return { status: 0, stdout: "Signed in as vansinghu@gmail.com (Google OAuth).\n", stderr: "" };
+        }
         expect(args).toEqual(["usage", "--json"]);
         probeCalls += 1;
         return { status: 0, stdout: REAL_AGY_USAGE_JSON, stderr: "" };
@@ -478,5 +489,208 @@ describe("#6022 agy-quota parser and monitor", () => {
     } finally {
       monitor.stop();
     }
+  });
+});
+
+describe("#6115 agy-quota account masking & login --status collection", () => {
+  test("maskAgyAccount masks emails by local-part length, masks non-email IDs, stays strictly idempotent, and rejects invalid/token values", () => {
+    const cases: Array<[string, string]> = [
+      ["a@gmail.com", "a***@gmail.com"],
+      ["ab@gmail.com", "a***@gmail.com"],
+      ["abc@gmail.com", "ab***@gmail.com"],
+      ["alice@gmail.com", "al***@gmail.com"],
+      ["alice0@gmail.com", "ali***e0@gmail.com"],
+      ["vansinghu@gmail.com", "van***hu@gmail.com"],
+      ["alice01@gmail.com", "ali***01@gmail.com"],
+      ["  Alice+Work@Gmail.COM  ", "Ali***rk@gmail.com"],
+      ["ab", "a***"],
+      ["alice", "al***"],
+      ["google-user-42", "goo***42"],
+    ];
+
+    for (const [input, expected] of cases) {
+      const masked = maskAgyAccount(input);
+      expect(masked).toBe(expected);
+      // Strictly idempotent across repeated masking (including short local parts like `a***@gmail.com`).
+      expect(maskAgyAccount(masked)).toBe(expected);
+    }
+
+    // Empty, whitespace, control characters, oversized, malformed masks, and token-like values are rejected.
+    const rejected: unknown[] = [
+      null,
+      undefined,
+      123,
+      "",
+      "   ",
+      "alice\n@gmail.com",
+      "vansinghu@gmail.com\r\n",
+      "van\u0007***hu@gmail.com",
+      "alice\u0000@gmail.com",
+      "alice bob@gmail.com",
+      "x".repeat(65),
+      `van***hu@${"a".repeat(60)}.com`,
+      "***@gmail.com",
+      "***",
+      "fullprefix***@gmail.com",
+      "a***longsuffix@gmail.com",
+      "ya29.a0AfH6SMB_rawGoogleOAuthToken",
+      "1//0gRefreshTokenValue123456",
+      "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature",
+      "sk-proj-1234567890abcdef",
+      "ghp_1234567890abcdef1234567890",
+      "https://accounts.google.com/o/oauth2/auth",
+      "9f8e7d6c5b4a32109f8e7d6c5b4a3210",
+    ];
+    for (const bad of rejected) {
+      expect(maskAgyAccount(bad)).toBeNull();
+    }
+  });
+
+  test("parseAgyLoginStatusOutput parses Signed in as across stdout+stderr with keyring warnings and never leaks plaintext", () => {
+    const withKeyringWarn = parseAgyLoginStatusOutput({
+      status: 0,
+      stdout: "Signed in as vansinghu@gmail.com (Google OAuth).\n",
+      stderr: "WARN: system keyring unavailable; falling back to file store\n",
+    });
+    expect(withKeyringWarn).toBe("van***hu@gmail.com");
+
+    const fromStderrWithAnsi = parseAgyLoginStatusOutput({
+      status: 0,
+      stdout: "",
+      stderr: "keyring warning: unlocked\n\u001b[32mSigned in as alice01@gmail.com (Google OAuth).\u001b[0m\n",
+    });
+    expect(fromStderrWithAnsi).toBe("ali***01@gmail.com");
+
+    expect(parseAgyLoginStatusOutput({ status: 0, stdout: "Not signed in.\n", stderr: "" })).toBeNull();
+    expect(parseAgyLoginStatusOutput({ status: 1, stdout: "Signed in as vansinghu@gmail.com (Google OAuth).\n", stderr: "" })).toBeNull();
+    expect(parseAgyLoginStatusOutput({ status: null, stdout: "", stderr: "", timedOut: true })).toBeNull();
+  });
+
+  test("probeAgyQuota clamps login --status timeout to <= 5s, masks account at source, clears on needs_login, and degrades safely on login timeout", async () => {
+    const calls: Array<{ args: readonly string[]; timeoutMs: number }> = [];
+    const okSnap = await probeAgyQuota({
+      binary: "agy",
+      currentModel: "gemini-4-neon-high",
+      timeoutMs: 10_000,
+      now: () => FIXED_NOW_MS,
+      run: async (_bin, args, timeoutMs) => {
+        calls.push({ args, timeoutMs });
+        if (args[0] === "login") {
+          return {
+            status: 0,
+            stdout: "Signed in as vansinghu@gmail.com (Google OAuth).\n",
+            stderr: "WARNING: gnome-keyring not running\n",
+          };
+        }
+        return { status: 0, stdout: REAL_AGY_USAGE_JSON, stderr: "" };
+      },
+    });
+    expect(calls).toEqual([
+      { args: ["usage", "--json"], timeoutMs: 10_000 },
+      { args: ["login", "--status"], timeoutMs: AGY_LOGIN_STATUS_MAX_TIMEOUT_MS },
+    ]);
+    expect(okSnap.status).toBe("ok");
+    expect(okSnap.account).toBe("van***hu@gmail.com");
+    expect(JSON.stringify(okSnap)).not.toContain("vansinghu@gmail.com");
+
+    // Model re-projection preserves masked account
+    const claudeProj = projectAgyQuotaForModel(okSnap, "claude-opus-5-5-high");
+    expect(claudeProj.account).toBe("van***hu@gmail.com");
+
+    // login --status timeout does not break quota collection
+    const degraded = await probeAgyQuota({
+      binary: "agy",
+      timeoutMs: 10_000,
+      now: () => FIXED_NOW_MS,
+      run: async (_bin, args) => {
+        if (args[0] === "login") {
+          return { status: null, stdout: "", stderr: "", timedOut: true };
+        }
+        return { status: 0, stdout: REAL_AGY_USAGE_JSON, stderr: "" };
+      },
+    });
+    expect(degraded.status).toBe("ok");
+    expect(degraded.weekly_remaining_pct).toBe(64);
+    expect(degraded.account).toBeNull();
+
+    // needs_login clears account to null without running login --status
+    let loginProbedOnNeedsLogin = false;
+    const loggedOut = await probeAgyQuota({
+      binary: "agy",
+      now: () => FIXED_NOW_MS,
+      run: async (_bin, args) => {
+        if (args[0] === "login") {
+          loginProbedOnNeedsLogin = true;
+          return { status: 0, stdout: "Signed in as vansinghu@gmail.com (Google OAuth).\n", stderr: "" };
+        }
+        return { status: 1, stdout: "", stderr: "Please sign in via agy acp --login" };
+      },
+    });
+    expect(loginProbedOnNeedsLogin).toBe(false);
+    expect(loggedOut.status).toBe("needs_login");
+    expect(loggedOut.account).toBeNull();
+  });
+
+  test("monitor preserves masked account across transient login --status timeouts, updates on account switch, and clears on needs_login", async () => {
+    let clock = FIXED_NOW_MS;
+    let usageOut: AgyUsageRunOutput = { status: 0, stdout: REAL_AGY_USAGE_JSON, stderr: "" };
+    let loginOut: AgyUsageRunOutput = {
+      status: 0,
+      stdout: "Signed in as alice01@gmail.com (Google OAuth).\n",
+      stderr: "",
+    };
+    const notifiedAccounts: Array<string | null | undefined> = [];
+
+    const monitor = createAgyQuotaMonitor({
+      binary: "agy",
+      getModel: () => "gemini-4-neon-high",
+      now: () => clock,
+      onUpdated: (snap) => { notifiedAccounts.push(snap.account); },
+      run: async (_bin, args) => (args[0] === "login" ? loginOut : usageOut),
+    });
+
+    // 1. Initial probe captures masked account
+    const first = await monitor.refresh({ notifyOnChange: true });
+    expect(first.status).toBe("ok");
+    expect(first.account).toBe("ali***01@gmail.com");
+    expect(notifiedAccounts).toEqual(["ali***01@gmail.com"]);
+
+    // 2. Routine refresh where login --status times out preserves last masked account within 30m ok window
+    clock += 5 * 60_000;
+    loginOut = { status: null, stdout: "", stderr: "", timedOut: true };
+    const kept = await monitor.refresh({ notifyOnChange: true });
+    expect(kept.status).toBe("ok");
+    expect(kept.weekly_remaining_pct).toBe(64);
+    expect(kept.account).toBe("ali***01@gmail.com");
+    expect(notifiedAccounts).toEqual(["ali***01@gmail.com"]);
+
+    // 3. Account switch via refreshAfterLogin immediately reflects new account (even with identical quota)
+    clock += 1_000;
+    loginOut = { status: 0, stdout: "Signed in as alice02@gmail.com (Google OAuth).\n", stderr: "" };
+    const switched = await monitor.refreshAfterLogin();
+    expect(switched.account).toBe("ali***02@gmail.com");
+    expect(JSON.stringify(switched)).not.toContain("alice02@gmail.com");
+    expect(notifiedAccounts).toEqual(["ali***01@gmail.com", "ali***02@gmail.com"]);
+
+    // 4. If login --status fails during refreshAfterLogin, do NOT retain the previous account
+    clock += 1_000;
+    loginOut = { status: null, stdout: "", stderr: "", timedOut: true };
+    const switchedUnknown = await monitor.refreshAfterLogin();
+    expect(switchedUnknown.status).toBe("ok");
+    expect(switchedUnknown.account).toBeNull();
+    expect(notifiedAccounts).toEqual(["ali***01@gmail.com", "ali***02@gmail.com", null]);
+
+    // 5. Explicit needs_login clears account immediately
+    clock += 1_000;
+    loginOut = { status: 0, stdout: "Signed in as alice02@gmail.com (Google OAuth).\n", stderr: "" };
+    await monitor.refreshAfterLogin();
+    expect(monitor.current()?.account).toBe("ali***02@gmail.com");
+
+    clock += 1_000;
+    usageOut = { status: 1, stdout: "", stderr: "Please sign in first; run agy acp --login" };
+    const loggedOut = await monitor.refresh({ notifyOnChange: true });
+    expect(loggedOut.status).toBe("needs_login");
+    expect(loggedOut.account).toBeNull();
+    expect(monitor.current()?.account).toBeNull();
   });
 });
