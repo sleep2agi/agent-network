@@ -32,6 +32,14 @@ const MAX_ROWS = 20_000;
 const SAFE_MODEL_IDENT_RE = /^[^\s\u0000-\u001F\u007F]{1,512}$/;
 const SECRET_ID_RE = /^(sk-|ntok_|utok_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)/i;
 
+function isSafeCatalogModelIdent(value: string): boolean {
+  if (!SAFE_MODEL_IDENT_RE.test(value)) return false;
+  if (SECRET_ID_RE.test(value)) return false;
+  if (value.startsWith("/") || value.endsWith("/") || value.includes("//") || value.includes("..")) return false;
+  if (value.split("/").some((seg) => seg === "." || seg === "..")) return false;
+  return true;
+}
+
 export interface OpenCodeV2ProviderTarget {
   url: string;
   authorization: string;
@@ -448,8 +456,7 @@ async function tryRefreshCatalogAfterMutation(
       if (!isPlainRecord(row)) continue;
       const providerId = typeof row.providerID === "string" ? row.providerID : "";
       const id = typeof row.id === "string" ? row.id : "";
-      if (!SAFE_MODEL_IDENT_RE.test(providerId) || !SAFE_MODEL_IDENT_RE.test(id)) continue;
-      if (SECRET_ID_RE.test(providerId) || SECRET_ID_RE.test(id)) continue;
+      if (!isSafeCatalogModelIdent(providerId) || !isSafeCatalogModelIdent(id)) continue;
       const k = `${providerId}\0${id}`;
       if (seen.has(k)) continue;
       seen.add(k);
@@ -457,7 +464,7 @@ async function tryRefreshCatalogAfterMutation(
       if (Array.isArray(row.variants)) {
         variants = row.variants
           .map((v) => (isPlainRecord(v) && typeof v.id === "string" ? v.id : typeof v === "string" ? v : ""))
-          .filter((v) => SAFE_MODEL_IDENT_RE.test(v) && !SECRET_ID_RE.test(v))
+          .filter((v) => isSafeCatalogModelIdent(v))
           .slice(0, 200);
       }
       models.push({ providerId, id, ...(variants !== undefined ? { variants } : {}) });

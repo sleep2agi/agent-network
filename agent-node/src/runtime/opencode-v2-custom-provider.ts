@@ -29,12 +29,12 @@ import { dirname, join, resolve } from "node:path";
 import { isReservedEnvKey } from "../shared/reserved-env";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import { sanitizeOpenCodeV2ProviderText } from "../shared/opencode-v2-provider-contract";
+import { isValidNamespacedModelId } from "./claude-hub-provider";
 import { OPENCODE_V2_NATIVE_PACKAGES } from "./opencode-v2-native-packages";
 
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ENV_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
-const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const VARIANT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SENSITIVE_KEY_RE = /(key|secret|token|pass|pwd|auth|cookie|bearer|header|body)/i;
 const BLOCKED_ENV_PREFIXES = ["ANET_", "COMMHUB_", "OPENCODE_"] as const;
@@ -692,7 +692,7 @@ function validateModels(
 
   const out: Record<string, OpenCodeV2CustomModelSpec> = {};
   for (const [modelID, spec] of pairs) {
-    if (!MODEL_ID_RE.test(modelID)) {
+    if (!isValidNamespacedModelId(modelID)) {
       throw new OpenCodeV2CustomProviderError("invalid_models", "invalid modelID", knownSecrets);
     }
     const clean: OpenCodeV2CustomModelSpec = {};
@@ -797,7 +797,7 @@ function projectCustomProviderSummary(
   const models: OpenCodeV2CustomModelSummary[] = [];
   if (isPlainRecord(raw.models)) {
     for (const [modelID, spec] of Object.entries(raw.models)) {
-      if (!MODEL_ID_RE.test(modelID) || !isPlainRecord(spec)) continue;
+      if (!isValidNamespacedModelId(modelID) || !isPlainRecord(spec)) continue;
       const modelName =
         typeof spec.name === "string" && spec.name.trim()
           ? sanitizeOpenCodeV2ProviderText(spec.name, { maxChars: 120 })
@@ -965,12 +965,15 @@ export function upsertCustomProvider(
   };
 
   // Persist `.env` FIRST so a crash never leaves `opencode.json` referencing an unwritten secret.
+  // If writing `opencode.json` fails afterward, roll `.env` back atomically to preserve prior state.
   const dotEnvPath = openCodeV2DotEnvPath(dir);
   const existingDotEnv = readStrictPrivateFile(dir, dotEnvPath, ".env");
   let nextDotEnvRaw = existingDotEnv;
+  let dotEnvMutated = false;
   if (envKeyForApiKey && input.apiKey !== undefined) {
     nextDotEnvRaw = updateDotEnvText(existingDotEnv, new Map([[envKeyForApiKey, input.apiKey]]));
     writeStrictPrivateFileAtomic(dir, dotEnvPath, nextDotEnvRaw, ".env");
+    dotEnvMutated = true;
   }
 
   existingProviders[id] = encoded;
@@ -979,12 +982,27 @@ export function upsertCustomProvider(
     ...(typeof doc.$schema === "string" ? {} : { $schema: "https://opencode.ai/config.json" }),
     providers: existingProviders,
   };
-  writeStrictPrivateFileAtomic(
-    dir,
-    openCodeV2ConfigPath(dir),
-    `${JSON.stringify(nextDoc, null, 2)}\n`,
-    "opencode.json",
-  );
+  try {
+    writeStrictPrivateFileAtomic(
+      dir,
+      openCodeV2ConfigPath(dir),
+      `${JSON.stringify(nextDoc, null, 2)}\n`,
+      "opencode.json",
+    );
+  } catch (error) {
+    if (dotEnvMutated) {
+      try {
+        if (existingDotEnv === undefined) {
+          rmSync(dotEnvPath, { force: true });
+        } else {
+          writeStrictPrivateFileAtomic(dir, dotEnvPath, existingDotEnv, ".env");
+        }
+      } catch {
+        // Best-effort rollback; propagate original error.
+      }
+    }
+    throw error;
+  }
 
   const dotEnvMap = parseDotEnv(nextDotEnvRaw);
   return {
@@ -1110,7 +1128,7 @@ export function mapHubProviderToOpenCodeV2Custom(
 
   const models: Record<string, OpenCodeV2CustomModelSpec> = {};
   for (const rawModel of hub.models) {
-    if (typeof rawModel !== "string" || !MODEL_ID_RE.test(rawModel)) {
+    if (!isValidNamespacedModelId(rawModel)) {
       throw new OpenCodeV2CustomProviderError("invalid_hub_provider", "hub provider contains an invalid model id");
     }
     models[rawModel] = { name: rawModel };
