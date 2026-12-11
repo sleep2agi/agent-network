@@ -42,7 +42,10 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { NODE_SECRETS_FILE_NAME, parseSecretsEnv } from "../node-secrets";
-import { sanitizeOpenCodeV2ProviderText } from "../shared/opencode-v2-provider-contract";
+import {
+  sanitizeOpenCodeV2ProviderText,
+  type OpenCodeV2CustomProviderSummary,
+} from "../shared/opencode-v2-provider-contract";
 import { isReservedEnvKey } from "../shared/reserved-env";
 import { readScopedNodeEnv } from "../shared/scoped-secret-env";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
@@ -192,6 +195,8 @@ export interface ApplyClaudeHubProviderResult {
 }
 
 export interface RemoveClaudeHubProviderOptions {
+  /** When set, fail with `not_found` unless the currently bound provider ID matches. */
+  expectedProviderId?: string;
   /** When true, prunes an orphaned `HUB_CLAUDE_*` entry from `secrets.env`. */
   removeOrphanedSecretEnv?: boolean;
   /** Optional live `process.env` to clean Hub-managed Anthropic keys on hot removal. */
@@ -223,6 +228,82 @@ export function isSupportedClaudeHubProviderProtocol(
   protocol: unknown,
 ): protocol is typeof CLAUDE_AGENT_SDK_HUB_PROVIDER_PROTOCOL {
   return protocol === CLAUDE_AGENT_SDK_HUB_PROVIDER_PROTOCOL;
+}
+
+const CLAUDE_AGENT_SDK_RUNTIME_ALIASES = new Set<string>([
+  "claude-agent-sdk",
+  "claude-sdk",
+  "agent-sdk",
+  "claude",
+]);
+
+/** Returns true when a raw or normalized runtime identifier refers to `claude-agent-sdk`. */
+export function isClaudeAgentSdkRuntime(runtime: unknown): boolean {
+  if (typeof runtime !== "string") return false;
+  return CLAUDE_AGENT_SDK_RUNTIME_ALIASES.has(runtime.trim().toLowerCase());
+}
+
+/**
+ * Safely inspect `<nodeDir>/config.json` (O_NOFOLLOW, regular single-link file)
+ * and return its declared `runtime` string, or `null` when unavailable/untrusted.
+ */
+export function readClaudeNodeRuntime(nodeDir: string): string | null {
+  let dir: string;
+  try {
+    dir = assertNodeDir(nodeDir);
+  } catch {
+    return null;
+  }
+  const configPath = claudeNodeConfigPath(dir);
+  let st;
+  try {
+    st = lstatSync(configPath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) return null;
+  let fd: number;
+  try {
+    fd = openSync(configPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+  } catch {
+    return null;
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== st.dev || opened.ino !== st.ino) {
+      return null;
+    }
+    const parsed = JSON.parse(readFileSync(fd, "utf8"));
+    return isPlainRecord(parsed) && typeof parsed.runtime === "string" && parsed.runtime.trim()
+      ? parsed.runtime.trim()
+      : null;
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Project a redacted `ClaudeHubProviderSummary` into the Hub-compatible
+ * `OpenCodeV2CustomProviderSummary` shape used by the encrypted provider relay ack.
+ * Strictly secret-free (never includes API keys or header values).
+ */
+export function toClaudeHubProviderCustomSummary(
+  summary: ClaudeHubProviderSummary,
+): OpenCodeV2CustomProviderSummary {
+  return {
+    id: summary.id,
+    name: summary.label,
+    settings: { baseURL: summary.baseUrl },
+    headerKeys: [],
+    envNames: [summary.secretKeyRef],
+    credentialPresent: summary.credentialPresent,
+    models: summary.models.map((modelID) => ({
+      modelID,
+      name: modelID,
+    })),
+  };
 }
 
 /**
@@ -963,6 +1044,12 @@ export function removeClaudeHubProvider(
     throw new ClaudeHubProviderError("not_found", "no Hub provider is currently applied to this node");
   }
   const id = prevDoc.hubProvider.id;
+  if (opts.expectedProviderId !== undefined && id !== opts.expectedProviderId) {
+    throw new ClaudeHubProviderError(
+      "not_found",
+      `Hub provider "${opts.expectedProviderId}" is not currently bound to this node`,
+    );
+  }
   const secretRef =
     typeof prevDoc.hubProvider.secretKeyRef === "string" && ENV_NAME_RE.test(prevDoc.hubProvider.secretKeyRef)
       ? prevDoc.hubProvider.secretKeyRef

@@ -338,6 +338,8 @@ export interface HotSecretController {
   hasPending(): boolean;
   isShadowed(key: string): boolean;
   managedKeysSnapshot(): string[];
+  /** Refresh tracked cross-name `_envRef` aliases after a live `config.json` update (e.g. Hub Provider bind/remove). */
+  refreshConfigEnv(nextConfigEnv: Record<string, unknown> | null): void;
 }
 
 export function createHotSecretController(deps: HotSecretControllerDeps): HotSecretController {
@@ -345,7 +347,7 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
   const readMerged = deps.readMergedEnv ?? readScopedNodeEnv;
   const log = deps.log ?? (() => {});
   const warn = deps.warn ?? (() => {});
-  const effectiveConfigEnv = deps.configEnv !== undefined
+  let currentConfigEnv: Record<string, unknown> | null = deps.configEnv !== undefined
     ? deps.configEnv
     : (COMPUTED_CONFIG_ENV.get(deps.shadowedKeys) ?? readConfigEnvFallback(deps.nodeDir));
   const outerKeys: ReadonlySet<string> = deps.outerEnvKeys
@@ -355,19 +357,26 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
   // Build map of controllable derived `_envRef` aliases: targetKey -> rootSourceKey.
   const derivedTargets = new Map<string, string>();
   const managedDerivedKeys = new Set<string>();
-  if (effectiveConfigEnv && typeof effectiveConfigEnv === 'object' && !Array.isArray(effectiveConfigEnv)) {
-    for (const targetKey of Object.keys(effectiveConfigEnv)) {
-      const rootSource = resolveRootEnvRefSource(effectiveConfigEnv, targetKey);
-      if (!rootSource || rootSource === targetKey) continue;
-      derivedTargets.set(targetKey, rootSource);
-      if (!outerKeys.has(targetKey) && (managedKeys.has(rootSource) || (!outerKeys.has(rootSource) && Object.prototype.hasOwnProperty.call(deps.env, targetKey)))) {
-        managedDerivedKeys.add(targetKey);
+  const rebuildDerivedTargets = (cfgEnv: Record<string, unknown> | null) => {
+    derivedTargets.clear();
+    if (cfgEnv && typeof cfgEnv === 'object' && !Array.isArray(cfgEnv)) {
+      for (const targetKey of Object.keys(cfgEnv)) {
+        const rootSource = resolveRootEnvRefSource(cfgEnv, targetKey);
+        if (!rootSource || rootSource === targetKey) continue;
+        derivedTargets.set(targetKey, rootSource);
+        if (!outerKeys.has(targetKey) && (managedKeys.has(rootSource) || (!outerKeys.has(rootSource) && Object.prototype.hasOwnProperty.call(deps.env, targetKey)))) {
+          managedDerivedKeys.add(targetKey);
+        }
       }
     }
-  }
+    for (const k of [...managedDerivedKeys]) {
+      if (!derivedTargets.has(k)) managedDerivedKeys.delete(k);
+    }
+  };
+  rebuildDerivedTargets(currentConfigEnv);
 
   const hasBlockedDerivedAlias = (sourceKey: string): boolean => {
-    for (const aliasKey of collectDerivedEnvRefTargets(effectiveConfigEnv, sourceKey)) {
+    for (const aliasKey of collectDerivedEnvRefTargets(currentConfigEnv, sourceKey)) {
       if (outerKeys.has(aliasKey)) return true;
     }
     return false;
@@ -517,6 +526,13 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
 
     managedKeysSnapshot(): string[] {
       return [...managedKeys].sort();
+    },
+
+    refreshConfigEnv(nextConfigEnv: Record<string, unknown> | null): void {
+      currentConfigEnv = nextConfigEnv && typeof nextConfigEnv === 'object' && !Array.isArray(nextConfigEnv)
+        ? nextConfigEnv
+        : null;
+      rebuildDerivedTargets(currentConfigEnv);
     },
   };
 }

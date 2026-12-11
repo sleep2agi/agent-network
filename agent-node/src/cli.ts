@@ -257,6 +257,10 @@ import {
   quotaRemediationHint,
 } from "./runtime/claude-error-classify";
 import {
+  readClaudeHubProviderState,
+  type ClaudeHubProviderSummary,
+} from "./runtime/claude-hub-provider";
+import {
   classifyRuntimeResult,
   formatClassificationError,
   formatClassificationForUser,
@@ -1387,6 +1391,24 @@ const NODE_DIR = configFilePath ? dirname(configFilePath) : join(process.cwd(), 
 const currentNodeSecretKeys = (): string[] => collectSecretKeys(nodeSecretsDir || NODE_DIR);
 const currentNodeSecretKeysGuidance = (): string => formatConfiguredSecretKeysGuidance(currentNodeSecretKeys());
 const persistentSecretKeysHint = createSecretKeysHintTracker(currentNodeSecretKeys);
+let claudeHubProviderState: ClaudeHubProviderSummary | null = null;
+function refreshClaudeHubProviderState(reason: string): { state: ClaudeHubProviderSummary | null; changed: boolean } {
+  if (RUNTIME !== "claude" || fileConfig.role === "host_supervisor") {
+    return { state: null, changed: false };
+  }
+  const targetDir = nodeSecretsDir || NODE_DIR;
+  if (!targetDir) return { state: null, changed: false };
+  const prevSerialized = JSON.stringify(claudeHubProviderState);
+  let next: ClaudeHubProviderSummary | null = null;
+  try {
+    next = readClaudeHubProviderState(targetDir, { runtimeEnv: process.env });
+  } catch (e: any) {
+    console.warn(`[claude-hub-provider] readback failed (${reason}): ${e?.code || e?.message || "unknown"}`);
+    return { state: claudeHubProviderState, changed: false };
+  }
+  claudeHubProviderState = next;
+  return { state: next, changed: JSON.stringify(next) !== prevSerialized };
+}
 // 单机同名节点防双开（Layer 1）：在连 Hub / 起 runtime 之前先拿节点目录 agent-node.lock。
 // 若已有活进程持有，直接以人话报错退出，避免双进程抢同一套 inbox/SSE/session 文件导致顶号或双回。
 let instanceLock: NodeInstanceLockHandle | null = null;
@@ -2817,6 +2839,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeUsageHeartbeatSnapshot
         ? { opencode_usage: opencodeUsageHeartbeatSnapshot }
         : {}),
+      // #6099 — claude-agent-sdk 全局 Hub Provider 脱敏绑定快照（零明文密钥）。
+      ...(RUNTIME === "claude" && claudeHubProviderState
+        ? { claude_hub_provider: claudeHubProviderState }
+        : {}),
     },
   });
   // #5986 — 心跳成功证明 Hub 可达：若 SSE 正处于断连退避态，立即唤醒重连。
@@ -3866,6 +3892,12 @@ const hotSecretsController: HotSecretController | null =
           }
           // 4. claude-agent-sdk, grok-acp spawn per-turn child processes
           //    inheriting process.env; claudeSessionId / grokSessionId remain intact.
+          if (RUNTIME === "claude") {
+            const hp = refreshClaudeHubProviderState("hot-secrets");
+            if (hp.changed) {
+              void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+            }
+          }
         },
         log,
         warn,
@@ -10114,14 +10146,36 @@ async function connectSSE() {
                       authToken: AUTH_TOKEN,
                       selfNodeId: NODE_ID,
                       selfAlias: ALIAS,
+                      selfRuntime: RUNTIME,
                       isHostSupervisor: fileConfig.role === "host_supervisor",
                       nodeWorkDir: NODE_DIR,
                       cwd: process.cwd(),
                       networkId: NETWORK_ID || undefined,
+                      liveEnv: fileConfig.role === "host_supervisor" ? undefined : process.env,
                       log: (m: string) => log(m),
                       warn: (m: string) => warn(m),
                       onCatalogRefreshed: (catalog) => {
                         lastCatalogReport = keepLastCatalog(lastCatalogReport, catalogReport(catalog));
+                        void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                      },
+                      onClaudeHubProviderChanged: (nextState) => {
+                        if (configFilePath) {
+                          const reloaded = loadJson(configFilePath);
+                          if (reloaded && typeof reloaded === "object") {
+                            fileConfig = { ...fileConfig, ...reloaded };
+                            if (reloaded.env === undefined) delete fileConfig.env;
+                            if (reloaded.hubProvider === undefined) delete fileConfig.hubProvider;
+                          }
+                        }
+                        if (nextState && !opts.model && !process.env.MODEL) {
+                          MODEL = nextState.defaultModel;
+                        }
+                        hotSecretsController?.refreshConfigEnv(
+                          fileConfig.env && typeof fileConfig.env === "object"
+                            ? (fileConfig.env as Record<string, unknown>)
+                            : null,
+                        );
+                        claudeHubProviderState = nextState;
                         void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
                       },
                     },
@@ -10172,6 +10226,12 @@ const STARTUP_MODEL_LABEL = MODEL
 log(`  model:   ${STARTUP_MODEL_LABEL} ${!MODEL && (RUNTIME === "codex" || RUNTIME === "codex-app-server") ? "(default)" : ""}`);
 log(`  hub:     ${COMMHUB_URL}${AUTH_TOKEN ? " (auth)" : " (no auth!)"}`);
 log(`  instance: ${INSTANCE_ID}`);
+if (RUNTIME === "claude" && fileConfig.role !== "host_supervisor") {
+  const hp = refreshClaudeHubProviderState("startup");
+  if (hp.state) {
+    log(`  [claude-hub-provider] bound id=${hp.state.id} protocol=${hp.state.protocol} baseUrl=${hp.state.baseUrl} model=${hp.state.defaultModel} credential=${hp.state.credentialPresent ? hp.state.credentialSource : "missing"}`);
+  }
+}
 // #214 维度 5 A6 — surface the grok ACP idle-timeout resolution so the
 // operator can see at a glance whether their `flags.grokAcpTimeoutMs`
 // setting actually took effect, or whether the runtime fell back to the
@@ -10536,6 +10596,9 @@ if (
         : undefined,
     });
     log(`[startup] pre-start vault-grants sync finished: outcome=${outcome} (${Date.now() - tPrestart}ms)`);
+    if (RUNTIME === "claude") {
+      refreshClaudeHubProviderState("prestart-vault-sync");
+    }
     vaultSyncBootState = outcome === "synced"
       ? "synced"
       : outcome === "timeout"
