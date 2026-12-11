@@ -455,8 +455,9 @@ describe("update_node_config 响应键集（exact key set）", () => {
   // 2026-10-31 —— #3171 续：**条件出现的键**（与 update_node_config 的 warnings 同族）。
   // get_inbox 在 human 模式下多带一个 human_inbox —— 只钉无 flag 那一支，
   // 等于允许另一支任意变形。
+  // 2026-12-11 —— #6111：新增分页与队列总量元信息（total_pending / has_more / next_cursor）以消除 100 条队头阻塞。
   describe("get_inbox: both shapes are pinned (the second key is conditional)", () => {
-    test("default ⇒ {messages, ok}; human ⇒ {human_inbox, messages, ok} and human_inbox is {examined, mode, version}", async () => {
+    test("default ⇒ {has_more, messages, next_cursor, ok, total_pending}; human ⇒ adds human_inbox {examined, mode, version}", async () => {
       const I = { alias: "acl3-inbox-i", node: "node_acl3_inbox_i" };
       seedAgent({ alias: I.alias, node: I.node });
       const minted = createNetworkTokenForNode(adminId, NET, I.alias, I.node);
@@ -464,8 +465,11 @@ describe("update_node_config 响应键集（exact key set）", () => {
       const ntok = minted.token!;
 
       const plain = await tool(ntok, "get_inbox", { alias: I.alias, limit: 5 });
-      expect(Object.keys(plain).sort()).toEqual(["messages", "ok"]);
+      expect(Object.keys(plain).sort()).toEqual(["has_more", "messages", "next_cursor", "ok", "total_pending"]);
       expect(Array.isArray(plain.messages)).toBe(true);
+      expect(plain.total_pending).toBe(0);
+      expect(plain.has_more).toBe(false);
+      expect(plain.next_cursor).toBeNull();
 
       const human = await tool(ntok, "get_inbox", { alias: I.alias, limit: 5, human_first: true });
 
@@ -473,7 +477,7 @@ describe("update_node_config 响应键集（exact key set）", () => {
       // 「若四份夹具序列化出的字节相同，它只有一种形状 —— 后面的『各自断言』就是四次自拍」）。
       // 这里两态也一样：若 human_first 其实没生效，下面两条键集断言会变成「同一个形状断两次」。
       expect(JSON.stringify(Object.keys(plain).sort())).not.toBe(JSON.stringify(Object.keys(human).sort()));
-      expect(Object.keys(human).sort()).toEqual(["human_inbox", "messages", "ok"]);
+      expect(Object.keys(human).sort()).toEqual(["has_more", "human_inbox", "messages", "next_cursor", "ok", "total_pending"]);
       expect(Object.keys(human.human_inbox).sort()).toEqual(["examined", "mode", "version"]);
       expect(human.human_inbox.mode).toBe("metadata-keyset");
     });
