@@ -14,6 +14,7 @@
 import './require-explicit-test-db';
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { db } from './db';
+import { sqliteToPostgres } from './db-adapter';
 import { registerTools } from './tools';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
@@ -100,5 +101,65 @@ describe("#3119 list_tasks 的增量与水印", () => {
     expect(r.tasks).toEqual([]);
     expect(r.count).toBe(0);
     expect(typeof r.server_time).toBe('string');
+  });
+
+  test("#5952 PostgreSQL 方言下 list_tasks created_since 不发出 julianday，且非 UTC 会话/非法时间均与 SQLite 一致", async () => {
+    const call = client();
+    // 1) 捕获 PG 方言下翻译后的 SQL，验证不含 julianday 且参数完整绑定
+    const captured: Array<{ pgSql: string; params: unknown[] }> = [];
+    const origAll = db.all.bind(db);
+    const origDialect = db.dialect;
+
+    Object.defineProperty(db, "dialect", { value: "postgres", configurable: true, writable: true });
+    (db as any).all = (sql: string, ...params: unknown[]) => {
+      const bound = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+      if (/FROM\s+tasks\b/i.test(sql)) {
+        captured.push({ pgSql: sqliteToPostgres(sql), params: bound });
+        return [];
+      }
+      return origAll(sql, ...params);
+    };
+    try {
+      await call('list_tasks', { alias, network_id: net, created_since: '2026-11-05 08:00:00', omit_stats: true, limit: 20 });
+      await call('list_tasks', { alias, network_id: net, created_since: 'not-a-timestamp', omit_stats: true, limit: 20 });
+    } finally {
+      Object.defineProperty(db, "dialect", { value: origDialect, configurable: true, writable: true });
+      (db as any).all = origAll;
+    }
+
+    expect(captured.length).toBe(2);
+    expect(captured[0]!.pgSql).not.toMatch(/\bjulianday\s*\(/i);
+    expect(captured[0]!.pgSql).toMatch(/AT\s+TIME\s+ZONE\s+'UTC'/i);
+    for (let i = 1; i <= captured[0]!.params.length; i++) {
+      expect(captured[0]!.pgSql).toMatch(new RegExp(`\\$${i}\\b`));
+    }
+    expect(captured[1]!.pgSql).toContain("AND 1 = 0");
+
+    // 2) 真实执行：无时区文本 / 带 Z / 带 +08:00 / 仅日期 / 非法时间，在非 UTC PG 会话时区下行为一致
+    const verify = async () => {
+      const rPlain = await call('list_tasks', { alias, network_id: net, created_since: '2026-11-05 08:00:00', omit_stats: true, limit: 20 });
+      expect(rPlain.tasks.map((t: any) => t.task_id)).toEqual(['t_since_new']);
+      const rZ = await call('list_tasks', { alias, network_id: net, created_since: '2026-11-05T00:00:00Z', omit_stats: true, limit: 20 });
+      expect(rZ.tasks.map((t: any) => t.task_id).sort()).toEqual(['t_since_new', 't_since_old']);
+      const rPlus08 = await call('list_tasks', { alias, network_id: net, created_since: '2026-11-05T16:00:00+08:00', omit_stats: true, limit: 20 });
+      expect(rPlus08.tasks.map((t: any) => t.task_id)).toEqual(['t_since_new']);
+      const rDateOnly = await call('list_tasks', { alias, network_id: net, created_since: '2026-11-05', omit_stats: true, limit: 20 });
+      expect(rDateOnly.tasks.map((t: any) => t.task_id).sort()).toEqual(['t_since_new', 't_since_old']);
+      const rInvalid = await call('list_tasks', { alias, network_id: net, created_since: 'not-a-timestamp', omit_stats: true, limit: 20 });
+      expect(rInvalid.tasks).toEqual([]);
+    };
+
+    if (db.dialect === "postgres") {
+      try {
+        for (const tz of ["Asia/Shanghai", "America/New_York"]) {
+          db.exec(`SET TIME ZONE '${tz}'`);
+          await verify();
+        }
+      } finally {
+        db.exec("SET TIME ZONE 'UTC'");
+      }
+    } else {
+      await verify();
+    }
   });
 });

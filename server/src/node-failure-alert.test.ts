@@ -6,6 +6,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { register } from "./auth.js";
 import { db } from "./db.js";
+import { sqliteToPostgres } from "./db-adapter.js";
 import { scanNodeFailureAlerts, scanModelAuthBlockedNodes, classifyDeterministicFailure, NODE_FAILURE_ALERT_KIND, MODEL_AUTH_BLOCKED_CATEGORY } from "./node-failure-alert.js";
 
 const DIR = mkdtempSync(join(tmpdir(), "anet-nfa-"));
@@ -103,13 +104,20 @@ describe("#2840 节点连续确定性失败告警", () => {
 describe("#2964 登录失效节点（不接活）", () => {
   const session = (alias: string, status: string, task: string | null) => {
     db.run(
-      `INSERT OR REPLACE INTO sessions (resume_id, alias, status, task, network_id, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))`,
+      `INSERT INTO sessions (resume_id, alias, status, task, network_id, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
+       ON CONFLICT(resume_id) DO UPDATE SET
+         alias = excluded.alias,
+         status = excluded.status,
+         task = excluded.task,
+         network_id = excluded.network_id,
+         updated_at = excluded.updated_at`,
       [`s_${alias}`, alias, status, task, NET],
     );
     db.run(
-      `INSERT OR IGNORE INTO nodes (node_id, node_name, alias, runtime, network_id, owner_user_id)
-       VALUES (?1, ?2, ?2, 'codex', ?3, ?4)`,
+      `INSERT INTO nodes (node_id, node_name, alias, runtime, network_id, owner_user_id)
+       VALUES (?1, ?2, ?2, 'codex', ?3, ?4)
+       ON CONFLICT(node_id) DO NOTHING`,
       [`n_${alias}`, alias, NET, UID],
     );
   };
@@ -137,14 +145,50 @@ describe("#2964 登录失效节点（不接活）", () => {
   });
 
   test("告警里带类别与当天日期（去重键）", () => {
-    const row = db.get<{ cat: string; day: string }>(
-      `SELECT json_extract(meta_json,'$.node_failure_alert.category') AS cat,
-              json_extract(meta_json,'$.node_failure_alert.first_seen') AS day
-         FROM user_inbox WHERE kind = ?1
-          AND json_extract(meta_json,'$.node_failure_alert.category') = ?2 LIMIT 1`,
-      NODE_FAILURE_ALERT_KIND, MODEL_AUTH_BLOCKED_CATEGORY,
+    const rows = db.all<{ meta_json: string | null }>(
+      `SELECT meta_json FROM user_inbox WHERE kind = ?1`,
+      NODE_FAILURE_ALERT_KIND,
     );
-    expect(row?.cat).toBe(MODEL_AUTH_BLOCKED_CATEGORY);
-    expect(row?.day).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    const parsed = rows
+      .map((r) => { try { return r.meta_json ? JSON.parse(r.meta_json) : null; } catch { return null; } })
+      .map((m) => m?.node_failure_alert)
+      .find((a) => a?.category === MODEL_AUTH_BLOCKED_CATEGORY);
+    expect(parsed?.category).toBe(MODEL_AUTH_BLOCKED_CATEGORY);
+    expect(parsed?.first_seen).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  test("#5952 PostgreSQL 方言下两处 node_failure_alert 去重查询不发出 json_extract 且绑定全部参数", () => {
+    const captured: Array<{ pgSql: string; params: unknown[] }> = [];
+    const origGet = db.get.bind(db);
+    const origDialect = db.dialect;
+
+    Object.defineProperty(db, "dialect", { value: "postgres", configurable: true, writable: true });
+    (db as any).get = (sql: string, ...params: unknown[]) => {
+      const bound = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+      if (/FROM\s+user_inbox/i.test(sql)) {
+        captured.push({ pgSql: sqliteToPostgres(sql), params: bound });
+        return { n: 1 };
+      }
+      return origGet(sql, ...params);
+    };
+    try {
+      scanNodeFailureAlerts();
+      scanModelAuthBlockedNodes();
+    } finally {
+      Object.defineProperty(db, "dialect", { value: origDialect, configurable: true, writable: true });
+      (db as any).get = origGet;
+    }
+
+    expect(captured.length).toBeGreaterThanOrEqual(2);
+    for (const q of captured) {
+      expect(q.pgSql).not.toMatch(/\bjson_extract\s*\(/i);
+      expect(q.pgSql).toContain("CAST(meta_json AS JSONB) -> 'node_failure_alert' ->> 'category'");
+      expect(q.pgSql).toContain("CAST(meta_json AS JSONB) -> 'node_failure_alert' ->> 'first_seen'");
+      expect(q.params.length).toBe(4);
+      expect(q.pgSql).not.toMatch(/\$(?:[5-9]|[1-9]\d+)\b/);
+      for (let i = 1; i <= 4; i++) {
+        expect(q.pgSql).toMatch(new RegExp(`\\$${i}\\b`));
+      }
+    }
   });
 });

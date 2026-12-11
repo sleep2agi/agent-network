@@ -15,6 +15,7 @@
 // 已经被节点取走（`consumed_at` 有值）的不算（那是节点在处理，交给 #758 的 orphan 判据）。
 
 import { db } from "./db.js";
+import { pgUtcTimestamptz } from "./db-adapter.js";
 
 export const OFFLINE_DELIVERY_TTL_ENV = "COMMHUB_OFFLINE_DELIVERY_TTL_MINUTES";
 export const OFFLINE_DELIVERY_TTL_DEFAULT_MINUTES = 30;
@@ -48,21 +49,47 @@ export function expireDeliveredToOfflineTargets(now = new Date()): OfflineDroppe
   const ttl = offlineDeliveryTtlMinutes();
   if (ttl <= 0) return [];
   const nowIso = now.toISOString();
-  const ageClause = `datetime(delivered_at) <= datetime(?1, '-${ttl} minutes')`;
-
-  const due = db.all<OfflineDroppedTask>(
-    `SELECT t.task_id, t.network_id, t.from_name, t.from_node_id, t.to_name, t.content,
-            t.created_at, t.expires_at, t.parent_task_id, t.meta_json,
-            CAST((julianday(?1) - julianday(t.delivered_at)) * 1440 AS INTEGER) AS waited_minutes
-       FROM tasks t
-      WHERE t.status = 'delivered'
-        AND t.delivered_at IS NOT NULL
-        AND t.consumed_at IS NULL
-        AND ${ageClause}
-        AND COALESCE((SELECT s.status FROM sessions s
-                       WHERE s.alias = t.to_name AND s.network_id = t.network_id), 'offline') = 'offline'`,
-    [nowIso],
-  );
+  // #5952: PostgreSQL 没有 SQLite 的 `julianday(...)` 和 `datetime(col)` / `datetime(?1, '-N minutes')`；
+  // PG 分支使用 `pgUtcTimestamptz`（脱离会话 TimeZone/DST）+ `EXTRACT(EPOCH FROM ...)` + `TRUNC`（对齐向零截断），
+  // SQLite 路径保持原样零回归。
+  const due = db.dialect === "postgres"
+    ? (() => {
+        const cutoffIso = new Date(now.getTime() - ttl * 60_000).toISOString();
+        const pgDeliveredTs = pgUtcTimestamptz("t.delivered_at");
+        return db.all<OfflineDroppedTask>(
+          `SELECT t.task_id, t.network_id, t.from_name, t.from_node_id, t.to_name, t.content,
+                  t.created_at, t.expires_at, t.parent_task_id, t.meta_json,
+                  CAST(TRUNC(CAST(EXTRACT(EPOCH FROM (
+                    CAST(CAST(?1 AS TEXT) AS TIMESTAMPTZ) - (${pgDeliveredTs})
+                  )) / 60.0 AS NUMERIC)) AS BIGINT) AS waited_minutes
+             FROM tasks t
+            WHERE t.status = 'delivered'
+              AND t.delivered_at IS NOT NULL
+              AND t.delivered_at <> ''
+              AND t.consumed_at IS NULL
+              AND date_trunc('second', (${pgDeliveredTs}) AT TIME ZONE 'UTC')
+                  <= date_trunc('second', CAST(CAST(?2 AS TEXT) AS TIMESTAMPTZ) AT TIME ZONE 'UTC')
+              AND COALESCE((SELECT s.status FROM sessions s
+                             WHERE s.alias = t.to_name AND s.network_id = t.network_id), 'offline') = 'offline'`,
+          [nowIso, cutoffIso],
+        );
+      })()
+    : (() => {
+        const ageClause = `datetime(delivered_at) <= datetime(?1, '-${ttl} minutes')`;
+        return db.all<OfflineDroppedTask>(
+          `SELECT t.task_id, t.network_id, t.from_name, t.from_node_id, t.to_name, t.content,
+                  t.created_at, t.expires_at, t.parent_task_id, t.meta_json,
+                  CAST((julianday(?1) - julianday(t.delivered_at)) * 1440 AS INTEGER) AS waited_minutes
+             FROM tasks t
+            WHERE t.status = 'delivered'
+              AND t.delivered_at IS NOT NULL
+              AND t.consumed_at IS NULL
+              AND ${ageClause}
+              AND COALESCE((SELECT s.status FROM sessions s
+                             WHERE s.alias = t.to_name AND s.network_id = t.network_id), 'offline') = 'offline'`,
+          [nowIso],
+        );
+      })();
   if (due.length === 0) return [];
 
   const dropped: OfflineDroppedTask[] = [];

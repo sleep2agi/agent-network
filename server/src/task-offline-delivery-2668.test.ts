@@ -12,6 +12,7 @@
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { db } from "./db.js";
+import { sqliteToPostgres } from "./db-adapter.js";
 import {
   OFFLINE_DELIVERY_TTL_ENV,
   expireDeliveredToOfflineTargets,
@@ -115,5 +116,96 @@ describe("#2668 delivered-to-offline expiry", () => {
     process.env[OFFLINE_DELIVERY_TTL_ENV] = "0";
     expect(expireDeliveredToOfflineTargets(NOW)).toEqual([]);
     expect(statusOf(`offl-7-${stamp}`)).toBe("delivered");
+  });
+
+  test("#5952 PostgreSQL 方言下不发出 julianday/datetime，且所有绑定参数均被引用", () => {
+    const captured: Array<{ pgSql: string; params: unknown[] }> = [];
+    const origAll = db.all.bind(db);
+    const origDialect = db.dialect;
+
+    Object.defineProperty(db, "dialect", { value: "postgres", configurable: true, writable: true });
+    (db as any).all = (sql: string, ...params: unknown[]) => {
+      const bound = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+      captured.push({ pgSql: sqliteToPostgres(sql), params: bound });
+      return [];
+    };
+    try {
+      expireDeliveredToOfflineTargets(NOW);
+    } finally {
+      Object.defineProperty(db, "dialect", { value: origDialect, configurable: true, writable: true });
+      (db as any).all = origAll;
+    }
+
+    expect(captured.length).toBe(1);
+    const q = captured[0]!;
+    expect(q.pgSql).not.toMatch(/\bjulianday\s*\(/i);
+    expect(q.pgSql).not.toMatch(/\bdatetime\s*\(/i);
+    expect(q.pgSql).toMatch(/EXTRACT\s*\(\s*EPOCH\s+FROM/i);
+    expect(q.pgSql).toMatch(/AT\s+TIME\s+ZONE\s+'UTC'/i);
+    expect(q.params.length).toBe(2);
+    expect(q.pgSql).not.toMatch(/\$(?:[3-9]|[1-9]\d+)\b/);
+    for (let i = 1; i <= q.params.length; i++) {
+      expect(q.pgSql).toMatch(new RegExp(`\\$${i}\\b`));
+    }
+  });
+
+  test("#5952 混合无时区 UTC 文本与带 Z/偏移 ISO（含夏令时边界与空串）在非 UTC 会话时区下与 SQLite 一致", () => {
+    const runBatch = (tag: string, nowDate: Date) => {
+      const alias = `offl-tz-${tag}-${stamp}`;
+      seedSession(alias, "offline");
+      const dueMs = nowDate.getTime() - 45 * 60_000;
+      const freshMs = nowDate.getTime() - 10 * 60_000;
+      const fmtPlain = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+      const fmtZ = (ms: number) => new Date(ms).toISOString();
+      const fmtPlus08 = (ms: number) => `${new Date(ms + 8 * 3600_000).toISOString().slice(0, 19)}+08:00`;
+
+      const cases: Array<{ id: string; deliveredAt: string; expectExpire: boolean }> = [
+        { id: `offl-tz-${tag}-plain-${stamp}`, deliveredAt: fmtPlain(dueMs), expectExpire: true },
+        { id: `offl-tz-${tag}-z-${stamp}`, deliveredAt: fmtZ(dueMs), expectExpire: true },
+        { id: `offl-tz-${tag}-p08-${stamp}`, deliveredAt: fmtPlus08(dueMs), expectExpire: true },
+        { id: `offl-tz-${tag}-fresh-${stamp}`, deliveredAt: fmtPlain(freshMs), expectExpire: false },
+        { id: `offl-tz-${tag}-blank-${stamp}`, deliveredAt: "", expectExpire: false },
+      ];
+      for (const c of cases) {
+        db.run(
+          `INSERT INTO tasks (task_id, from_name, to_name, status, content, delivered_at, expires_at, network_id)
+           VALUES (?1, 'sender', ?2, 'delivered', 'tz-dst-fixture', ?3, datetime('now','+1 day'), ?4)`,
+          [c.id, alias, c.deliveredAt, NET],
+        );
+      }
+
+      const dropped = expireDeliveredToOfflineTargets(nowDate);
+      const byId = new Map(dropped.map(d => [d.task_id, d]));
+      for (const c of cases) {
+        if (c.expectExpire) {
+          const row = byId.get(c.id);
+          expect(row).toBeDefined();
+          expect(row!.waited_minutes).toBe(45);
+          expect(statusOf(c.id)).toBe("expired");
+        } else {
+          expect(byId.has(c.id)).toBe(false);
+          expect(statusOf(c.id)).toBe("delivered");
+        }
+      }
+    };
+
+    // 春季夏令时跳变窗口（2026-03-08 02:30 UTC）与秋季夏令时回拨窗口（2026-11-01 01:30 UTC）
+    const springNow = new Date("2026-03-08T03:15:00.000Z");
+    const fallNow = new Date("2026-11-01T02:15:00.000Z");
+
+    if (db.dialect === "postgres") {
+      try {
+        for (const [idx, tz] of (["Asia/Shanghai", "America/New_York"] as const).entries()) {
+          db.exec(`SET TIME ZONE '${tz}'`);
+          runBatch(`spring-${idx}`, springNow);
+          runBatch(`fall-${idx}`, fallNow);
+        }
+      } finally {
+        db.exec("SET TIME ZONE 'UTC'");
+      }
+    } else {
+      runBatch("spring", springNow);
+      runBatch("fall", fallNow);
+    }
   });
 });

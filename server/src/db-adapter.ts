@@ -169,6 +169,33 @@ function pgUtcText(expr: string): string {
 }
 
 /**
+ * #5936 / #5952: PostgreSQL timestamp text normalization independent of PG session TimeZone/DST.
+ * - NULL or blank strings evaluate to NULL inside `CASE` (matching SQLite `julianday('') === NULL`
+ *   and avoiding PG planner predicate-reordering cast errors).
+ * - Zoned ISO text (`...Z`, `+08:00`, `-0500`, `+08`) preserves its explicit offset via `CAST(... AS TIMESTAMPTZ)`.
+ * - Unzoned UTC text (`YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DD HH:MM:SS.sss`, `YYYY-MM-DD`) is interpreted as UTC via
+ *   `CAST(... AS TIMESTAMP) AT TIME ZONE 'UTC'`.
+ * - Regex uses `{0,1}` instead of `?` so `sqliteToPostgres()` never mistakes it for an unindexed `?` placeholder.
+ */
+export function pgUtcTimestamptz(expr: string): string {
+  return `CASE WHEN (${expr}) IS NULL OR btrim(${expr}) = '' THEN NULL WHEN (${expr}) ~* '(Z|:[0-9]{2}(\\.[0-9]+){0,1}[+-][0-9]{2}(:[0-9]{2}|[0-9]{2}){0,1})$' THEN CAST(${expr} AS TIMESTAMPTZ) ELSE CAST(${expr} AS TIMESTAMP) AT TIME ZONE 'UTC' END`;
+}
+
+/**
+ * #5952: PostgreSQL equivalent of SQLite's `json_extract(col, '$.a.b')` for string leaf fields.
+ * Uses `CASE WHEN` so PostgreSQL's planner cannot evaluate `CAST(... AS JSONB)` before verifying
+ * non-null object shape (`{...}`). Works across all PostgreSQL 9.4+ versions.
+ */
+export function pgJsonText(columnExpr: string, path: readonly string[]): string {
+  if (path.length === 0) throw new Error("pgJsonText requires at least one path segment");
+  const chain = path.map((seg, i) => {
+    if (!/^[A-Za-z0-9_]+$/.test(seg)) throw new Error(`pgJsonText invalid path segment: ${seg}`);
+    return `${i === path.length - 1 ? "->>" : "->"} '${seg}'`;
+  }).join(" ");
+  return `CASE WHEN ${columnExpr} IS NOT NULL AND left(btrim(${columnExpr}), 1) = '{' THEN CAST(${columnExpr} AS JSONB) ${chain} END`;
+}
+
+/**
  * Translate SQLite-style SQL to PostgreSQL.
  * Called on every query — must be fast (simple regex, no parsing).
  */

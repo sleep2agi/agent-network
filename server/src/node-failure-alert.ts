@@ -12,6 +12,7 @@
 //   · 同一次故障只告一次：按 (节点, 类别, 首现时刻) 去重；彻底恢复（出现一条成功）后才重新武装。
 //   · 走已有 user_inbox 通道（与 schedule_stuck 同一套），不新造通知面。
 import { db } from "./db.js";
+import { pgJsonText } from "./db-adapter.js";
 import { sendAgentNotice } from "./agent-notice.js";
 
 export const NODE_FAILURE_ALERT_KIND = "node_failure_alert";
@@ -49,6 +50,23 @@ const PATTERNS: Array<{ category: Category; re: RegExp; label: string; hint: str
     hint: "该节点的上游额度已用完：换 key / 充值 / 换 provider 后重启节点；限流（rate limit）不属此类，会自愈" },
 ];
 
+/** #5952: 同一次故障只告一次（SQLite 走 json_extract，PostgreSQL 走标准 JSONB 提取）。 */
+function hasNodeFailureAlert(node: string, category: string, firstSeen: string): boolean {
+  const categoryExpr = db.dialect === "postgres"
+    ? pgJsonText("meta_json", ["node_failure_alert", "category"])
+    : "json_extract(meta_json, '$.node_failure_alert.category')";
+  const firstSeenExpr = db.dialect === "postgres"
+    ? pgJsonText("meta_json", ["node_failure_alert", "first_seen"])
+    : "json_extract(meta_json, '$.node_failure_alert.first_seen')";
+  const dup = db.get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM user_inbox WHERE kind = ?1 AND from_session = ?2
+      AND ${categoryExpr} = ?3
+      AND ${firstSeenExpr} = ?4`,
+    NODE_FAILURE_ALERT_KIND, node, category, firstSeen,
+  )?.n ?? 0;
+  return dup > 0;
+}
+
 /** #2964 后半 —— 节点完全不接活时的告警类别（与「连续失败」区分开）。 */
 export const MODEL_AUTH_BLOCKED_CATEGORY = "login_expired";
 
@@ -75,13 +93,7 @@ export function scanModelAuthBlockedNodes(now = new Date()): AlertScanResult {
     const node = r.alias;
     if (!node || !r.network_id) continue;
     if (classifyDeterministicFailure(r.task) !== "login_required") continue;
-    const dup = db.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM user_inbox WHERE kind = ?1 AND from_session = ?2
-        AND json_extract(meta_json, '$.node_failure_alert.category') = ?3
-        AND json_extract(meta_json, '$.node_failure_alert.first_seen') = ?4`,
-      NODE_FAILURE_ALERT_KIND, node, MODEL_AUTH_BLOCKED_CATEGORY, day,
-    )?.n ?? 0;
-    if (dup > 0) continue;
+    if (hasNodeFailureAlert(node, MODEL_AUTH_BLOCKED_CATEGORY, day)) continue;
     const owner = db.get<{ owner_user_id: string | null }>(
       "SELECT owner_user_id FROM nodes WHERE alias = ?1 AND network_id = ?2", node, r.network_id,
     )?.owner_user_id;
@@ -150,13 +162,7 @@ export function scanNodeFailureAlerts(now = new Date()): AlertScanResult {
   for (const [node, s] of streaks) {
     if (s.count < ALERT_STREAK_THRESHOLD) continue;
     const meta = { node, category: s.category, first_seen: s.firstAt };
-    const dup = db.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM user_inbox WHERE kind = ?1 AND from_session = ?2
-        AND json_extract(meta_json, '$.node_failure_alert.category') = ?3
-        AND json_extract(meta_json, '$.node_failure_alert.first_seen') = ?4`,
-      NODE_FAILURE_ALERT_KIND, node, s.category, s.firstAt,
-    )?.n ?? 0;
-    if (dup > 0) continue;
+    if (hasNodeFailureAlert(node, s.category, s.firstAt)) continue;
     const owner = db.get<{ owner_user_id: string | null }>("SELECT owner_user_id FROM nodes WHERE alias = ?1 AND network_id = ?2", node, s.networkId)?.owner_user_id;
     if (!owner || !s.networkId) continue;
     const label = PATTERNS.find((p) => p.category === s.category)!;

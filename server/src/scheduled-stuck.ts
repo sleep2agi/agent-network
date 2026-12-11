@@ -23,6 +23,7 @@
 //   COMMHUB_SCHEDULE_STUCK_TIMEOUT_FLOOR_SEC、COMMHUB_SCHEDULE_STUCK_TIMEOUT_CAP_SEC。
 
 import { db, syncScheduledRunForTask } from "./db.js";
+import { pgJsonText } from "./db-adapter.js";
 import { parseDbTimestampMs } from "./db-timestamp.js";
 import { sendAgentNotice } from "./agent-notice.js";
 
@@ -185,9 +186,13 @@ export function stuckNoticeMaxPerDay(): number {
 /** 该排程近 24 小时已发过几条卡住通知。 */
 export function stuckNoticesSentToday(scheduleId: string): number {
   try {
+    // #5952: PostgreSQL 没有 SQLite 的 `json_extract(...)`，按方言切标准 JSONB 路径提取；SQLite 路径不变。
+    const scheduleIdExpr = db.dialect === "postgres"
+      ? pgJsonText("meta_json", ["schedule_stuck", "schedule_id"])
+      : "json_extract(meta_json, '$.schedule_stuck.schedule_id')";
     return db.get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM user_inbox
-        WHERE kind = ?1 AND json_extract(meta_json, '$.schedule_stuck.schedule_id') = ?2
+        WHERE kind = ?1 AND ${scheduleIdExpr} = ?2
           AND created_at >= datetime('now', '-24 hours')`,
       SCHEDULE_STUCK_NOTICE_KIND, scheduleId,
     )?.n ?? 0;

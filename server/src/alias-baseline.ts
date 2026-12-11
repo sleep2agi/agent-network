@@ -12,6 +12,7 @@
 // 样本不足（< MIN_SAMPLES）的 alias 不写行 ⇒ 巡逻退回全局阈值（行为与 .163 完全一致）。
 
 import { db } from "./db.js";
+import { pgUtcTimestamptz } from "./db-adapter.js";
 
 export const ALIAS_BASELINE_TABLE = "alias_latency_baseline";
 export const BASELINE_WINDOW_DAYS = 7;
@@ -51,16 +52,6 @@ export function ensureAliasBaselineTable(): void {
     CREATE INDEX IF NOT EXISTS idx_alias_baseline_computed
       ON ${ALIAS_BASELINE_TABLE}(computed_at);
   `);
-}
-
-/**
- * #5936: PostgreSQL 时间戳统一按 UTC 解释，不依赖会话 TimeZone：
- * - 带 `Z` 或显式偏移（`+08:00` / `-0500` / `+08`）的 ISO 文本保留原偏移直接 `CAST(... AS TIMESTAMPTZ)`；
- * - 无时区文本（`YYYY-MM-DD HH:MM:SS`）用 `CAST(... AS TIMESTAMP) AT TIME ZONE 'UTC'` 强制按 UTC 解释；
- * - 正则中用 `{0,1}` 替代 `?`，避免被 `sqliteToPostgres()` 误替换成 `$N` 占位符。
- */
-function pgUtcTimestamptz(expr: string): string {
-  return `CASE WHEN (${expr}) ~* '(Z|:[0-9]{2}(\\.[0-9]+){0,1}[+-][0-9]{2}(:[0-9]{2}|[0-9]{2}){0,1})$' THEN CAST(${expr} AS TIMESTAMPTZ) ELSE CAST(${expr} AS TIMESTAMP) AT TIME ZONE 'UTC' END`;
 }
 
 /**

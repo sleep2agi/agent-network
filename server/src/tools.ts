@@ -33,6 +33,7 @@ import { numberedAliasInClause, parseAliasFilter } from "./alias-filter.js";
 import { createHash } from "node:crypto";
 import { activeNodeTokenIds, revokeNodeTokens } from "./node-token-identity.js";
 import { db, uuidv4, logTaskEvent, chainReplyToParent, hashToken, generateId, generateNetworkToken, syncScheduledRunForTask } from "./db.js";
+import { pgUtcTimestamptz } from "./db-adapter.js";
 import { sessionTaskOnDispatch } from "./session-task-on-dispatch.js";
 import { TASK_CONTENT_MAX, sessionTaskPreview } from "./shared/task-content-limit.js";
 import { getSSEStats, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent } from "./push.js";
@@ -3667,12 +3668,30 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (status) { sql += ` AND status = ?${params.length + 1}`; params.push(status); }
       if (from_name) { sql += ` AND from_name = ?${params.length + 1}`; params.push(from_name); }
       if (from_node_id) { sql += ` AND from_node_id = ?${params.length + 1}`; params.push(from_node_id); }
-      // #3119 —— 必须用 julianday 比，不能直接拿字符串比：
+      // #3119 —— 必须按时间戳语义比，不能直接拿字符串比：
       // tasks.created_at 存的是 'YYYY-MM-DD HH:MM:SS'（空格），而客户端传 ISO 带 'T' 与 'Z'。
       // 字符串比较在第 11 个字符就分高低（' ' 0x20 < 'T' 0x54）⇒ **同一天的记录会被判成"更早"**
       // ⇒ 用 ISO 传参几乎永远返回空列表。上线后发现（生产实测：传 2026-11-05T00:00:00Z 返回 0 条，
-      // 而库里当天明明有记录）。julianday 两种格式都认。
-      if (sinceBound) { sql += ` AND julianday(created_at) > julianday(?${params.length + 1})`; params.push(sinceBound); }
+      // 而库里当天明明有记录）。SQLite 用 julianday；#5952 PG 侧走 pgUtcTimestamptz 脱离会话时区。
+      if (sinceBound) {
+        if (db.dialect === "postgres") {
+          const trimmed = String(sinceBound).trim();
+          const normalizedBound = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+            ? `${trimmed}T00:00:00Z`
+            : trimmed.replace(" ", "T");
+          const boundMs = parseDbTimestampMs(normalizedBound);
+          if (Number.isFinite(boundMs)) {
+            const p = `?${params.length + 1}`;
+            sql += ` AND (${pgUtcTimestamptz("created_at")}) > CAST(CAST(${p} AS TEXT) AS TIMESTAMPTZ)`;
+            params.push(new Date(boundMs).toISOString());
+          } else {
+            sql += " AND 1 = 0";
+          }
+        } else {
+          sql += ` AND julianday(created_at) > julianday(?${params.length + 1})`;
+          params.push(sinceBound);
+        }
+      }
       if (before_created_at && before_task_id) {
         sql += ` AND (created_at < ?${params.length + 1} OR (created_at = ?${params.length + 1} AND task_id < ?${params.length + 2}))`;
         params.push(before_created_at, before_task_id);
