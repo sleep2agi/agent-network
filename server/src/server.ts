@@ -144,7 +144,14 @@ import {
 import { assertScheduledTaskBackendSupported, handleScheduledTaskRequest, startScheduledTaskScheduler } from "./scheduled-tasks.js";
 import { startDueReminderTimer } from "./requirement-due-reminders.js";
 import { clearNodeFromRequirements, conditionalJson, handleRequirementsRequest } from "./requirements.js";
-import { readHubProviders, putHubProvider, providerWriteStatus } from "./hub-provider-config.js";
+import {
+  readHubProviders,
+  putHubProvider,
+  testHubProvider,
+  readHubProviderBindings,
+  syncHubProvider,
+  providerWriteStatus,
+} from "./hub-provider-config.js";
 import {
   deleteNetworkVoiceConfig,
   readNetworkVoiceConfig,
@@ -5661,6 +5668,96 @@ return Bun.serve({
         return withCors(req, Response.json(saved, { status: providerWriteStatus(saved.error) }));
       }
       return withCors(req, Response.json({ ...saved, network_id: networkId }));
+    }
+
+    // ── #6098: Global Hub Provider connectivity test, cross-runtime bindings & batch sync ──
+    const hubProviderTestMatch = req.method === "POST"
+      ? url.pathname.match(/^\/api\/providers\/([^/]+)\/test$/)
+      : null;
+    const hubProviderBindingsMatch = req.method === "GET"
+      ? url.pathname.match(/^\/api\/providers\/([^/]+)\/bindings$/)
+      : null;
+    const hubProviderSyncMatch = req.method === "POST"
+      ? url.pathname.match(/^\/api\/providers\/([^/]+)\/sync$/)
+      : null;
+    if (hubProviderTestMatch || hubProviderBindingsMatch || hubProviderSyncMatch) {
+      const noStore = { "Cache-Control": "no-store" };
+      if (!restAuth) {
+        return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, headers: noStore }));
+      }
+      const rawCred = requestToken(req, { allowQueryToken: false });
+      if (rawCred.startsWith("ntok_") || !isHumanToken(restAuth.tokenId)) {
+        return userTokenRequired(req);
+      }
+      const reqNetParam = url.searchParams.get("network_id")?.trim() || null;
+      if (restAuth.networkId && reqNetParam && reqNetParam !== restAuth.networkId) {
+        return withCors(req, Response.json(
+          { ok: false, error: "access_denied", message: "token is bound to a different network" },
+          { status: 403, headers: noStore },
+        ));
+      }
+      const networkId = restAuth.networkId ?? singleNetworkId(restScope);
+      if (!networkId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400, headers: noStore }));
+      }
+      const role = restCallerNetworkRole(restAuth, networkId);
+      let providerId = "";
+      try {
+        const rawParam = (hubProviderTestMatch ?? hubProviderBindingsMatch ?? hubProviderSyncMatch)![1] ?? "";
+        providerId = decodeURIComponent(rawParam).trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_hub_provider" }, { status: 400, headers: noStore }));
+      }
+      const human = {
+        userId: restAuth.userId ?? null,
+        isNode: false,
+        networkId,
+        tokenId: restAuth.tokenId ?? null,
+        rawCredential: rawCred,
+        isGlobalAdmin: isAdmin,
+      };
+
+      if (hubProviderBindingsMatch) {
+        if (!isAdmin && !role) {
+          return withCors(req, Response.json({ ok: false, error: "provider_access_denied", message: "network member only" }, { status: 403, headers: noStore }));
+        }
+        const bindings = readHubProviderBindings(human, providerId);
+        if (!bindings.ok) {
+          return withCors(req, Response.json(bindings, { status: providerWriteStatus(bindings.error), headers: noStore }));
+        }
+        return withCors(req, Response.json(bindings, { headers: noStore }));
+      }
+
+      if (!isAdmin && role !== "owner" && role !== "admin") {
+        return withCors(req, Response.json({ ok: false, error: "provider_access_denied", message: "network owner/admin only" }, { status: 403, headers: noStore }));
+      }
+
+      if (hubProviderTestMatch) {
+        const probed = await testHubProvider(human, providerId);
+        if ("error" in probed) {
+          return withCors(req, Response.json(probed, { status: providerWriteStatus(probed.error), headers: noStore }));
+        }
+        return withCors(req, Response.json(probed, { headers: noStore }));
+      }
+
+      let syncBody: unknown = {};
+      try {
+        const rawText = await req.text();
+        if (rawText.trim()) {
+          const parsed = JSON.parse(rawText);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+          }
+          syncBody = parsed;
+        }
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+      }
+      const synced = await syncHubProvider(human, providerId, syncBody, { signal: req.signal });
+      if ("error" in synced) {
+        return withCors(req, Response.json(synced, { status: providerWriteStatus(synced.error), headers: noStore }));
+      }
+      return withCors(req, Response.json(synced, { headers: noStore }));
     }
 
     // ── #5653: Network-managed Voice ASR config & authenticated member key distribution ──

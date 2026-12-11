@@ -1079,19 +1079,73 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_providers_network ON providers(network_id);
 `);
-// #907 network-owned Provider configuration. Keys remain in network_secrets.
+// #907 / #6098 network-owned Provider configuration + cross-runtime binding ledger.
+// Keys remain in network_secrets. Verification & binding columns are migrated idempotently
+// below for both SQLite and PostgreSQL (PgAdapter translates INTEGER -> BIGINT).
 db.exec(`
   CREATE TABLE IF NOT EXISTS hub_provider_configs (
     network_id TEXT NOT NULL, provider_id TEXT NOT NULL, revision INTEGER NOT NULL,
     config_json TEXT NOT NULL, secret_key_ref TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    verification TEXT NOT NULL DEFAULT 'not_checked',
+    verified_at INTEGER,
+    verification_message TEXT,
+    verification_latency_ms INTEGER,
     PRIMARY KEY(network_id, provider_id)
   );
   CREATE TABLE IF NOT EXISTS hub_provider_bindings (
     request_id TEXT PRIMARY KEY, network_id TEXT NOT NULL, provider_id TEXT NOT NULL,
     provider_revision INTEGER NOT NULL, daemon_node_id TEXT NOT NULL,
-    daemon_provider_id TEXT NOT NULL, created_at INTEGER NOT NULL
+    daemon_provider_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+    target_kind TEXT NOT NULL DEFAULT 'daemon',
+    target_node_id TEXT,
+    runtime TEXT NOT NULL DEFAULT 'codex-tui',
+    status TEXT NOT NULL DEFAULT 'pending',
+    applied_revision INTEGER,
+    applied_at INTEGER,
+    last_error TEXT
   );
+  CREATE INDEX IF NOT EXISTS idx_hub_provider_bindings_net_prov
+    ON hub_provider_bindings(network_id, provider_id, created_at);
 `);
+export const HUB_PROVIDER_MIGRATION_DDLS: ReadonlyArray<readonly [string, string]> = [
+  ["hub_provider_configs.verification", "ALTER TABLE hub_provider_configs ADD COLUMN verification TEXT NOT NULL DEFAULT 'not_checked'"],
+  ["hub_provider_configs.verified_at", "ALTER TABLE hub_provider_configs ADD COLUMN verified_at INTEGER"],
+  ["hub_provider_configs.verification_message", "ALTER TABLE hub_provider_configs ADD COLUMN verification_message TEXT"],
+  ["hub_provider_configs.verification_latency_ms", "ALTER TABLE hub_provider_configs ADD COLUMN verification_latency_ms INTEGER"],
+  ["hub_provider_bindings.target_kind", "ALTER TABLE hub_provider_bindings ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'daemon'"],
+  ["hub_provider_bindings.target_node_id", "ALTER TABLE hub_provider_bindings ADD COLUMN target_node_id TEXT"],
+  ["hub_provider_bindings.runtime", "ALTER TABLE hub_provider_bindings ADD COLUMN runtime TEXT NOT NULL DEFAULT 'codex-tui'"],
+  ["hub_provider_bindings.status", "ALTER TABLE hub_provider_bindings ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"],
+  ["hub_provider_bindings.applied_revision", "ALTER TABLE hub_provider_bindings ADD COLUMN applied_revision INTEGER"],
+  ["hub_provider_bindings.applied_at", "ALTER TABLE hub_provider_bindings ADD COLUMN applied_at INTEGER"],
+  ["hub_provider_bindings.last_error", "ALTER TABLE hub_provider_bindings ADD COLUMN last_error TEXT"],
+];
+export function migrateHubProviderSchema(
+  targetDb: { exec: (sql: string) => void } = db,
+): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  for (const [col, ddl] of HUB_PROVIDER_MIGRATION_DDLS) {
+    try {
+      targetDb.exec(ddl);
+    } catch (e) {
+      const code = (e as any)?.code;
+      const msg = String((e as any)?.message ?? e ?? "");
+      const dup = code === "42701" || /duplicate column name|already exists/i.test(msg);
+      if (!dup) {
+        errors.push(`${col}: ${msg}`);
+        console.error(`[commhub db] hub_provider schema migration error (${col}: ${msg})`);
+      }
+    }
+  }
+  try {
+    targetDb.exec("CREATE INDEX IF NOT EXISTS idx_hub_provider_bindings_net_prov ON hub_provider_bindings(network_id, provider_id, created_at)");
+  } catch (e) {
+    const msg = String((e as any)?.message ?? e ?? "");
+    errors.push(`idx_hub_provider_bindings_net_prov: ${msg}`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+migrateHubProviderSchema(db);
 db.exec(`
   CREATE TABLE IF NOT EXISTS provider_models (
     model_id        TEXT PRIMARY KEY,

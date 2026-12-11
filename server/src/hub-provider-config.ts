@@ -1,20 +1,67 @@
-// #907: real network-scoped catalog + explicit dispatch; not a Provider proxy.
+// #907 / #6098: real network-scoped catalog + connectivity probe + cross-runtime binding/sync ledger; not a Provider proxy.
 import { createHash } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { db } from './db';
 import { getUserNetworkRole } from './auth';
 import { vaultUpsert, vaultGet, vaultListKeys, VaultError } from './vault';
 import { requestProviderWrite } from './daemon-provider-snapshots';
-type Human = { userId?: string | null; isNode: boolean; networkId: string | null };
-type Config = { id: string; label: string; enabled: boolean; protocol: 'openai-responses' | 'openai-chat-completions' | 'anthropic-messages'; baseUrl: string; models: string[] };
-const denied = (error: string) => ({ ok: false as const, error });
+import { hasSubscribers } from './push';
+import {
+  assertSecureTlsEnv,
+  isForbiddenIp,
+  isLoopbackHost,
+  ProbeValidationError,
+  rejectIfSecretLeaked,
+} from './probe-validate';
+import {
+  isValidHubProviderModelId,
+  recordHubProviderBinding,
+  sanitizeHubProviderDiagnostic,
+  type HubProviderBindingStatus,
+  type HubProviderDriftState,
+  type HubProviderTargetKind,
+  type HubProviderVerificationState,
+} from './hub-provider-ledger';
+import {
+  clampOpenCodeV2ProviderWaitMs,
+  createOpenCodeV2ProviderRequest,
+  readOpenCodeV2ProviderRequest,
+  waitForOpenCodeV2ProviderResult,
+  type OpenCodeV2ProviderHumanCaller,
+} from './opencode-v2-provider-relay';
+
+export { isValidHubProviderModelId, sanitizeHubProviderDiagnostic } from './hub-provider-ledger';
+export type {
+  HubProviderBindingStatus,
+  HubProviderDriftState,
+  HubProviderTargetKind,
+  HubProviderVerificationState,
+} from './hub-provider-ledger';
+
+type Human = {
+  userId?: string | null;
+  isNode: boolean;
+  networkId: string | null;
+  tokenId?: string | null;
+  rawCredential?: string;
+  isGlobalAdmin?: boolean;
+};
+type Protocol = 'openai-responses' | 'openai-chat-completions' | 'anthropic-messages';
+type Config = {
+  id: string;
+  label: string;
+  enabled: boolean;
+  protocol: Protocol;
+  baseUrl: string;
+  models: string[];
+};
+
+const denied = <E extends ProviderWriteErrorCode>(error: E) => ({ ok: false as const, error });
 
 /**
  * 2026-10-31 —— **写侧错误的 HTTP 状态必须是穷尽表**（外部复核：三元式默认分支
  * = 未映射与某个真实含义同值 ⇒ 口令字段；应改成 `Record<Code, number>`）。
- *
- * 原来 REST 路由里写的是：
- *   provider_owner_required ? 403 : revision_conflict ? 409 : access_denied ? 403 : 400
- * ⇒ 新增一个错误码时它会**默认落到 400**，而 400 对某些码是错的（例如 vault 缺失应是 409/503）。
  *
  * 这里的码集合来自本文件里所有 `denied('...')` 与 VaultError 的 code；
  * 测试会断言「映射键 == 码清单」，并且**码清单必须能在源码里逐个找到**（跨源，不是自说自话）。
@@ -29,9 +76,15 @@ export const PROVIDER_WRITE_ERROR_CODES = [
   "invalid_provider_secret_reference",
   "provider_secret_reference_missing",
   "provider_key_required",
+  "provider_key_missing",
+  "hub_provider_not_found",
   "hub_provider_revision_conflict",
   "hub_provider_disabled",
   "hub_provider_save_failed",
+  "invalid_hub_provider_binding",
+  "runtime_protocol_not_supported",
+  "hub_provider_binding_failed",
+  "invalid_sync_targets",
   "vault_unavailable",
 ] as const;
 export type ProviderWriteErrorCode = (typeof PROVIDER_WRITE_ERROR_CODES)[number];
@@ -45,32 +98,37 @@ export const PROVIDER_WRITE_STATUS: Record<ProviderWriteErrorCode, number> = {
   invalid_provider_secret_reference: 400,
   provider_secret_reference_missing: 400,
   provider_key_required: 400,
+  provider_key_missing: 400,
+  hub_provider_not_found: 404,
   hub_provider_revision_conflict: 409,
   hub_provider_disabled: 409,
   hub_provider_save_failed: 500,
+  invalid_hub_provider_binding: 400,
+  runtime_protocol_not_supported: 409,
+  hub_provider_binding_failed: 500,
+  invalid_sync_targets: 400,
   vault_unavailable: 503,
 };
+
 /**
- * 码 → HTTP 状态。
- *
- * 2026-10-31 —— 参数类型从 `string` 收紧到 `ProviderWriteErrorCode`：
- * 之前签名收 `string`，于是「表里加码、忘了加状态」在**调用点**不会被类型拦住
- * （编译器只看见一个字符串）。而 `Record<ProviderWriteErrorCode, number>` 只在
- * 「用类型化的键去索引」时才保证穷尽 —— 签名放宽就等于把穷尽性丢了。
- *
- * 兜底也改了方向：`?? 400` 会告诉客户端「你的请求不对」，而表里查不到的码是**我们**的缺陷
- * ⇒ 归因指向了错误的行动方。现在兜底返回 500（服务端错误），并让测试断言它不被 400 顶替。
+ * 码 → HTTP 状态（穷尽表；兜底 500 而非 400，避免把服务端缺漏归因给客户端）。
  */
 export function providerWriteStatus(code: ProviderWriteErrorCode): number {
   return PROVIDER_WRITE_STATUS[code] ?? 500;
 }
-const idValid = (id: unknown) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
+
+const idValid = (id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
+
 function auth(h: Human, write: boolean, owner = false) {
   if (h.isNode || !h.userId || !h.networkId) return denied('user_token_required');
+  if (h.isGlobalAdmin) return null;
   const role = getUserNetworkRole(h.userId, h.networkId);
-  if (!role || (owner && role !== 'owner') || (write && !['owner', 'admin'].includes(role))) return denied(owner ? 'provider_owner_required' : 'provider_access_denied');
+  if (!role || (owner && role !== 'owner') || (write && !['owner', 'admin'].includes(role))) {
+    return denied(owner ? 'provider_owner_required' : 'provider_access_denied');
+  }
   return null;
 }
+
 function validConfig(value: any): value is Config {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || Object.keys(value).some(k => !['id', 'label', 'enabled', 'protocol', 'baseUrl', 'models', 'key', 'secretKeyRef'].includes(k))
@@ -80,45 +138,87 @@ function validConfig(value: any): value is Config {
     || typeof value.baseUrl !== 'string' || value.baseUrl.length > 2048
     || !Array.isArray(value.models) || !value.models.length || value.models.length > 200
     || new Set(value.models).size !== value.models.length
-    || value.models.some((m: unknown) => typeof m !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(m))) return false;
-  try { const u = new URL(value.baseUrl); return ['https:', 'http:'].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash; }
-  catch { return false; }
+    || value.models.some((m: unknown) => !isValidHubProviderModelId(m))) return false;
+  try {
+    const u = new URL(value.baseUrl);
+    return ['https:', 'http:'].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash;
+  } catch {
+    return false;
+  }
 }
-type Row = { revision: number; config_json: string; secret_key_ref: string; updated_at: number };
-function row(networkId: string, id: string) {
-  return db.get<Row>('SELECT revision,config_json,secret_key_ref,updated_at FROM hub_provider_configs WHERE network_id=?1 AND provider_id=?2', networkId, id);
+
+type Row = {
+  revision: number | string;
+  config_json: string;
+  secret_key_ref: string;
+  updated_at: number | string;
+  verification?: string | null;
+  verified_at?: number | string | null;
+  verification_message?: string | null;
+  verification_latency_ms?: number | string | null;
+};
+
+function row(networkId: string, id: string): Row | null {
+  return db.get<Row>(
+    `SELECT revision, config_json, secret_key_ref, updated_at,
+            verification, verified_at, verification_message, verification_latency_ms
+       FROM hub_provider_configs
+      WHERE network_id = ?1 AND provider_id = ?2`,
+    networkId,
+    id,
+  );
 }
+
+function normalizeVerification(raw: unknown): HubProviderVerificationState {
+  return raw === 'verified' || raw === 'failed' ? raw : 'not_checked';
+}
+
 function publicRow(networkId: string, stored: Row, exposeRef = false) {
   const config = JSON.parse(stored.config_json) as Config;
-  return { ...config, ...(exposeRef ? { secret_key_ref: stored.secret_key_ref } : {}), revision: stored.revision, updated_at: stored.updated_at, source: 'hub',
-    credential_present: vaultListKeys(networkId).includes(stored.secret_key_ref), verification: 'not_checked',
-    compatible_runtimes: config.protocol === 'openai-responses' ? ['codex-tui'] : [] };
+  const verification = normalizeVerification(stored.verification);
+  const verifiedAt = stored.verified_at == null ? null : Number(stored.verified_at);
+  const verificationMessage = typeof stored.verification_message === 'string' && stored.verification_message.length > 0
+    ? stored.verification_message
+    : null;
+  const verificationLatencyMs = stored.verification_latency_ms == null ? null : Number(stored.verification_latency_ms);
+  return {
+    ...config,
+    ...(exposeRef ? { secret_key_ref: stored.secret_key_ref } : {}),
+    revision: Number(stored.revision),
+    updated_at: Number(stored.updated_at),
+    source: 'hub',
+    credential_present: vaultListKeys(networkId).includes(stored.secret_key_ref),
+    verification,
+    ...(verifiedAt !== null && Number.isFinite(verifiedAt) ? { verified_at: verifiedAt } : {}),
+    ...(verificationMessage !== null ? { verification_message: verificationMessage } : {}),
+    ...(verificationLatencyMs !== null && Number.isFinite(verificationLatencyMs) ? { verification_latency_ms: verificationLatencyMs } : {}),
+    // Strictly preserve legacy compatible_runtimes semantics for older clients.
+    compatible_runtimes: config.protocol === 'openai-responses' ? ['codex-tui'] : [],
+  };
 }
+
 export function readHubProviders(h: Human, exposeRefs = false) {
   const refusal = auth(h, false); if (refusal) return refusal;
-  const rows = db.all<Row>('SELECT revision,config_json,secret_key_ref,updated_at FROM hub_provider_configs WHERE network_id=?1 ORDER BY provider_id', h.networkId!);
-  // 2026-10-31 —— **这个端点的空数组也必须自报家门**（与 MCP list_providers 同一课）。
-  // 关键事实：两条「providers」读的是**不同的表** ——
-  //   GET /api/providers  → hub_provider_configs（网络自有的 provider 配置，本函数）
-  //   MCP list_providers  → providers / provider_models
-  // 于是「客户端没有可选模型」既可能是「这张表空」，也可能是「另一张表空」，
-  // 而两者在载荷里长得一模一样。⇒ 在 source 之外再说清 state 与「另一处叫什么」。
+  const rows = db.all<Row>(
+    `SELECT revision, config_json, secret_key_ref, updated_at,
+            verification, verified_at, verification_message, verification_latency_ms
+       FROM hub_provider_configs
+      WHERE network_id = ?1
+      ORDER BY provider_id`,
+    h.networkId!,
+  );
   const otherSource = db.get<{ cnt: number }>(
     'SELECT COUNT(*) AS cnt FROM providers WHERE network_id=?1 AND enabled=1', h.networkId!);
-  const otherCount = otherSource?.cnt ?? 0;
-  // 2026-10-31 —— **闭集不许有死成员**：客户端 union 里写着
-  // "configured" | "unconfigured" | "all_disabled"，而这个端点原来只产出前两个
-  // ⇒ all_disabled 是一格永远不会出现的状态，界面里那条分支也就永远跑不到
-  // （实测：本地 hub 建了一行 enabled:true 的 provider 之后，state 仍是 configured／空表是 unconfigured，
-  //   把 enabled 改成 false 依旧是 configured ⇒ 读的人会把「全都关了」看成「配置好了」）。
-  // 现在三态都可产出，并把「哪些算可用」用计数说清（客户端不必自己再数一遍）。
+  const otherCount = Number(otherSource?.cnt ?? 0);
   const parsed = rows.map(r => JSON.parse(r.config_json) as { enabled?: boolean; models?: string[] });
   const enabledRows = parsed.filter(c => c.enabled === true);
   const state = rows.length === 0 ? 'unconfigured' as const
     : enabledRows.length === 0 ? 'all_disabled' as const
     : 'configured' as const;
-  return { ok: true as const, network_id: h.networkId!, source: 'hub' as const,
-    // 读的是哪张表 —— 名字直接写出来，避免下一个人拿这个结果去解释另一个接口
+  return {
+    ok: true as const,
+    network_id: h.networkId!,
+    source: 'hub' as const,
     source_table: 'hub_provider_configs' as const,
     state,
     counts: {
@@ -138,8 +238,11 @@ export function readHubProviders(h: Human, exposeRefs = false) {
         ? '本端点读 hub_provider_configs（网络自有 provider 配置），此处为空；但要给客户端选模型，还需要这里至少一行 —— CLI 注册表里的 ' + otherCount + ' 条不会自动出现在本端点。'
         : '本端点读 hub_provider_configs，此处为空，且 CLI 注册表（providers）也是 0 条 ⇒ 客户端没有任何可选模型；需要管理员先录入第一行。',
     } : {}),
-    ...(exposeRefs ? { secret_reference_supported: true } : {}), providers: rows.map(r => publicRow(h.networkId!, r, exposeRefs)) };
+    ...(exposeRefs ? { secret_reference_supported: true } : {}),
+    providers: rows.map(r => publicRow(h.networkId!, r, exposeRefs)),
+  };
 }
+
 export function putHubProvider(h: Human, revision: number, input: unknown) {
   // This operation stores/rotates a shared secret: same OWNER boundary as vault writes.
   const refusal = auth(h, true, true); if (refusal) return refusal;
@@ -151,7 +254,7 @@ export function putHubProvider(h: Human, revision: number, input: unknown) {
     || value.key !== undefined)) return denied('invalid_provider_secret_reference');
   if (value.secretKeyRef && !vaultListKeys(h.networkId!).includes(value.secretKeyRef)) return denied('provider_secret_reference_missing');
   const old = row(h.networkId!, value.id);
-  if ((old?.revision ?? 0) !== revision) return denied('hub_provider_revision_conflict');
+  if ((old ? Number(old.revision) : 0) !== revision) return denied('hub_provider_revision_conflict');
   const previous = old ? JSON.parse(old.config_json) as Config : null;
   if (!value.key && !value.secretKeyRef && (!old || previous?.baseUrl !== value.baseUrl || previous?.protocol !== value.protocol)) return denied('provider_key_required');
   // A new plaintext key belongs to this Provider. Never overwrite a separately
@@ -159,44 +262,1123 @@ export function putHubProvider(h: Human, revision: number, input: unknown) {
   const privateRef = `HUB_PROVIDER_${createHash('sha256').update(JSON.stringify([h.networkId, value.id])).digest('hex').slice(0, 32).toUpperCase()}`;
   const ref = value.secretKeyRef ?? (value.key ? privateRef : old!.secret_key_ref);
   const { key, secretKeyRef, ...config } = value;
+
+  // Reset verification to 'not_checked' whenever endpoint, protocol, key/ref, or models change.
+  const modelsChanged = !previous
+    || previous.models.length !== config.models.length
+    || previous.models.some((m, idx) => m !== config.models[idx]);
+  const resetVerification = !old
+    || !previous
+    || previous.baseUrl !== config.baseUrl
+    || previous.protocol !== config.protocol
+    || old.secret_key_ref !== ref
+    || Boolean(key)
+    || modelsChanged;
+
+  const nextVerification: HubProviderVerificationState = resetVerification
+    ? 'not_checked'
+    : normalizeVerification(old?.verification);
+  const nextVerifiedAt = resetVerification ? null : (old?.verified_at == null ? null : Number(old.verified_at));
+  const nextVerificationMsg = resetVerification ? null : (old?.verification_message ?? null);
+  const nextVerificationLatency = resetVerification ? null : (old?.verification_latency_ms == null ? null : Number(old.verification_latency_ms));
+
   try {
     db.transaction(() => {
-      if ((row(h.networkId!, value.id)?.revision ?? 0) !== revision) throw new Error('hub_provider_revision_conflict');
+      const fresh = row(h.networkId!, value.id);
+      if ((fresh ? Number(fresh.revision) : 0) !== revision) throw new Error('hub_provider_revision_conflict');
       if (key) vaultUpsert(h.networkId!, ref, key);
-      db.run(`INSERT INTO hub_provider_configs(network_id,provider_id,revision,config_json,secret_key_ref,updated_at) VALUES(?1,?2,?3,?4,?5,?6)
-        ON CONFLICT(network_id,provider_id) DO UPDATE SET revision=excluded.revision,config_json=excluded.config_json,secret_key_ref=excluded.secret_key_ref,updated_at=excluded.updated_at`,
-        [h.networkId!, value.id, revision + 1, JSON.stringify(config), ref, Date.now()]);
-      // Cancel still-pending dispatches when the source is edited/rotated/disabled.
+      db.run(
+        `INSERT INTO hub_provider_configs (
+           network_id, provider_id, revision, config_json, secret_key_ref, updated_at,
+           verification, verified_at, verification_message, verification_latency_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(network_id, provider_id) DO UPDATE SET
+           revision = excluded.revision,
+           config_json = excluded.config_json,
+           secret_key_ref = excluded.secret_key_ref,
+           updated_at = excluded.updated_at,
+           verification = excluded.verification,
+           verified_at = excluded.verified_at,
+           verification_message = excluded.verification_message,
+           verification_latency_ms = excluded.verification_latency_ms`,
+        [
+          h.networkId!,
+          value.id,
+          revision + 1,
+          JSON.stringify(config),
+          ref,
+          Date.now(),
+          nextVerification,
+          nextVerifiedAt,
+          nextVerificationMsg,
+          nextVerificationLatency,
+        ],
+      );
+      // Cancel still-pending daemon dispatches when the source is edited/rotated/disabled.
       // Already installed copies are NOT remotely revoked by this change.
-      db.run(`UPDATE daemon_provider_snapshots SET status='failed',error='hub_provider_source_changed'
-        WHERE status='pending' AND request_id IN (SELECT request_id FROM hub_provider_bindings WHERE network_id=?1 AND provider_id=?2)`, [h.networkId!, value.id]);
-      db.run(`DELETE FROM daemon_provider_writes WHERE request_id IN (SELECT b.request_id FROM hub_provider_bindings b
-        JOIN daemon_provider_snapshots s ON s.request_id=b.request_id WHERE b.network_id=?1 AND b.provider_id=?2 AND s.status!='pending')`, [h.networkId!, value.id]);
+      db.run(
+        `UPDATE daemon_provider_snapshots SET status='failed', error='hub_provider_source_changed'
+          WHERE status='pending' AND request_id IN (
+            SELECT request_id FROM hub_provider_bindings
+             WHERE network_id=?1 AND provider_id=?2 AND target_kind='daemon'
+          )`,
+        [h.networkId!, value.id],
+      );
+      db.run(
+        `UPDATE hub_provider_bindings SET status='failed', last_error='hub_provider_source_changed', applied_at=?3
+          WHERE network_id=?1 AND provider_id=?2 AND target_kind='daemon' AND status='pending'`,
+        [h.networkId!, value.id, Date.now()],
+      );
+      db.run(
+        `DELETE FROM daemon_provider_writes WHERE request_id IN (
+           SELECT b.request_id FROM hub_provider_bindings b
+             JOIN daemon_provider_snapshots s ON s.request_id=b.request_id
+            WHERE b.network_id=?1 AND b.provider_id=?2 AND s.status!='pending'
+         )`,
+        [h.networkId!, value.id],
+      );
     });
-    return { ok: true as const, network_id: h.networkId!, provider: publicRow(h.networkId!, row(h.networkId!, value.id)!, secretKeyRef !== undefined) };
-  } catch (error) { return denied(error instanceof VaultError ? error.code : 'hub_provider_save_failed'); }
+    return {
+      ok: true as const,
+      network_id: h.networkId!,
+      provider: publicRow(h.networkId!, row(h.networkId!, value.id)!, secretKeyRef !== undefined),
+    };
+  } catch (error) {
+    if (error instanceof VaultError) {
+      return denied((error.code in PROVIDER_WRITE_STATUS ? error.code : 'vault_unavailable') as ProviderWriteErrorCode);
+    }
+    if (error instanceof Error && error.message === 'hub_provider_revision_conflict') {
+      return denied('hub_provider_revision_conflict');
+    }
+    return denied('hub_provider_save_failed');
+  }
 }
+
 export function bindHubProvider(h: Human, input: { id: string; revision: number; daemon_node_id: string; daemon_revision: number; confirm: boolean }) {
   const refusal = auth(h, true); if (refusal) return refusal;
   if (!input || !idValid(input.id) || input.confirm !== true || !Number.isSafeInteger(input.revision)
     || !Number.isSafeInteger(input.daemon_revision) || input.daemon_revision < 0) return denied('invalid_hub_provider_binding');
   const stored = row(h.networkId!, input.id);
-  if (!stored || stored.revision !== input.revision) return denied('hub_provider_revision_conflict');
+  if (!stored || Number(stored.revision) !== input.revision) return denied('hub_provider_revision_conflict');
   const config = JSON.parse(stored.config_json) as Config;
   if (!config.enabled) return denied('hub_provider_disabled');
   // Never silently treat Chat Completions/Anthropic as Codex Responses.
   if (config.protocol !== 'openai-responses') return denied('runtime_protocol_not_supported');
   const targetId = `hub_${createHash('sha256').update(JSON.stringify([h.networkId, input.id])).digest('hex').slice(0, 24)}`;
   try {
-    const key = vaultGet(h.networkId!, stored.secret_key_ref); if (!key) return denied('provider_key_missing');
-    const queued = requestProviderWrite(h, input.daemon_node_id, input.daemon_revision, { id: targetId,
-      label: `Hub · ${config.label}`.slice(0, 100), enabled: true, runtimes: [{ runtime: 'codex-tui', auth: [
-        { id: 'hub_key', kind: 'api_key', models: config.models, baseUrl: config.baseUrl, key },
-      ] }] });
+    const key = vaultGet(h.networkId!, stored.secret_key_ref);
+    if (!key) return denied('provider_key_missing');
+    const queued = requestProviderWrite(h, input.daemon_node_id, input.daemon_revision, {
+      id: targetId,
+      label: `Hub · ${config.label}`.slice(0, 100),
+      enabled: true,
+      runtimes: [{
+        runtime: 'codex-tui',
+        auth: [{ id: 'hub_key', kind: 'api_key', models: config.models, baseUrl: config.baseUrl, key }],
+      }],
+    });
     if (!queued.ok) return queued;
-    db.run(`INSERT INTO hub_provider_bindings(request_id,network_id,provider_id,provider_revision,daemon_node_id,daemon_provider_id,created_at)
-      VALUES(?1,?2,?3,?4,?5,?6,?7)`, [queued.request_id, h.networkId!, input.id, input.revision, input.daemon_node_id, targetId, Date.now()]);
-    return { ...queued, daemon_node_id: input.daemon_node_id,
-      provider_reference: { network_id: h.networkId!, id: input.id, revision: input.revision, daemon_provider_id: targetId } };
-  } catch (error) { return denied(error instanceof VaultError ? error.code : 'hub_provider_binding_failed'); }
+    recordHubProviderBinding({
+      requestId: queued.request_id,
+      networkId: h.networkId!,
+      providerId: input.id,
+      providerRevision: input.revision,
+      targetKind: 'daemon',
+      targetNodeId: input.daemon_node_id,
+      runtime: 'codex-tui',
+      daemonProviderId: targetId,
+      createdAt: Date.now(),
+    });
+    return {
+      ...queued,
+      daemon_node_id: input.daemon_node_id,
+      provider_reference: { network_id: h.networkId!, id: input.id, revision: input.revision, daemon_provider_id: targetId },
+    };
+  } catch (error) {
+    if (error instanceof VaultError) {
+      return denied((error.code in PROVIDER_WRITE_STATUS ? error.code : 'vault_unavailable') as ProviderWriteErrorCode);
+    }
+    return denied('hub_provider_binding_failed');
+  }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  #6098 Part 2: Real Connectivity Probe (`POST /api/providers/:id/test`)
+// ════════════════════════════════════════════════════════════════════════════
+
+export type HubProviderProbeReason =
+  | 'ok'
+  | 'ok_fallback'
+  | 'auth_fail'
+  | 'rate_limit'
+  | 'endpoint_not_found'
+  | 'endpoint_rejected_payload'
+  | 'redirect_forbidden'
+  | 'upstream_5xx'
+  | 'other_4xx'
+  | 'timeout'
+  | 'tls_error'
+  | 'network_error'
+  | 'ssrf_blocked'
+  | 'provider_key_missing';
+
+export interface HubProviderProbeTransport {
+  fetch?: typeof fetch;
+  lookup?: (hostname: string) => Promise<Array<{ address: string }>>;
+  allowPrivateTargets?: boolean;
+  timeoutMs?: number;
+}
+
+let testProbeTransportOverride: HubProviderProbeTransport | null = null;
+
+/** Test-only injection hook for deterministic HTTP connectivity probe tests. */
+export function setHubProviderProbeTransportForTest(transport: HubProviderProbeTransport | null): void {
+  testProbeTransportOverride = transport;
+}
+
+const DEFAULT_PROBE_TIMEOUT_MS = 8_000;
+const MIN_PROBE_TIMEOUT_MS = 500;
+const MAX_PROBE_TIMEOUT_MS = 15_000;
+
+function stripBrackets(host: string): string {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+}
+
+function isBlockedPrivateHostname(rawHost: string): boolean {
+  const host = stripBrackets(rawHost).toLowerCase();
+  if (!host) return true;
+  if (isLoopbackHost(host)) return true;
+  if (host === 'metadata.google.internal' || host === 'metadata' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  if (isIP(host) !== 0 && isForbiddenIp(host)) return true;
+  return false;
+}
+
+async function validateProbeTargetUrl(
+  rawUrl: string,
+  opts: { allowPrivate: boolean; lookup: (hostname: string) => Promise<Array<{ address: string }>> },
+): Promise<{ ok: true; url: URL } | { ok: false; reason: HubProviderProbeReason; message: string }> {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: 'ssrf_blocked', message: 'Invalid provider baseUrl' };
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    return { ok: false, reason: 'ssrf_blocked', message: 'baseUrl must not include credentials, query, or hash' };
+  }
+  if (!opts.allowPrivate && u.protocol !== 'https:') {
+    return { ok: false, reason: 'ssrf_blocked', message: 'HTTPS is required for provider connectivity tests' };
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    return { ok: false, reason: 'ssrf_blocked', message: 'Unsupported URL protocol' };
+  }
+
+  const host = stripBrackets(u.hostname);
+  if (!opts.allowPrivate && isBlockedPrivateHostname(host)) {
+    return { ok: false, reason: 'ssrf_blocked', message: 'Blocked unsafe target host (private/loopback/metadata)' };
+  }
+
+  if (isIP(host) === 0) {
+    let addrs: Array<{ address: string }>;
+    try {
+      addrs = await opts.lookup(host);
+    } catch {
+      return { ok: false, reason: 'network_error', message: 'DNS resolution failed for provider host' };
+    }
+    if (!Array.isArray(addrs) || addrs.length === 0) {
+      return { ok: false, reason: 'network_error', message: 'DNS lookup returned no addresses' };
+    }
+    if (!opts.allowPrivate) {
+      for (const entry of addrs) {
+        if (isForbiddenIp(String(entry.address ?? ''))) {
+          return { ok: false, reason: 'ssrf_blocked', message: 'Blocked unsafe resolved IP (private/loopback/metadata)' };
+        }
+      }
+    }
+  }
+
+  return { ok: true, url: u };
+}
+
+function classifyHttpFailure(status: number, endpoint: string): { reason: HubProviderProbeReason; message: string } {
+  if (status >= 300 && status < 400) {
+    return { reason: 'redirect_forbidden', message: `Upstream returned redirect (HTTP ${status}) on ${endpoint}; blocked by SSRF policy` };
+  }
+  if (status === 401 || status === 403) {
+    return { reason: 'auth_fail', message: `Authentication failed on ${endpoint} (HTTP ${status})` };
+  }
+  if (status === 429) {
+    return { reason: 'rate_limit', message: `Rate limited or quota exceeded on ${endpoint} (HTTP 429)` };
+  }
+  if (status >= 500 && status <= 599) {
+    return { reason: 'upstream_5xx', message: `Upstream server error on ${endpoint} (HTTP ${status})` };
+  }
+  return { reason: 'other_4xx', message: `Upstream rejected ${endpoint} (HTTP ${status})` };
+}
+
+function classifyFetchError(err: unknown): { reason: HubProviderProbeReason; message: string } {
+  const name = (err as { name?: string })?.name ?? '';
+  const code = String((err as { code?: unknown; cause?: { code?: unknown } })?.code ?? (err as { cause?: { code?: unknown } })?.cause?.code ?? '');
+  const msg = String((err as { message?: unknown })?.message ?? err ?? '');
+  const combined = `${name} ${code} ${msg}`;
+  if (name === 'TimeoutError' || name === 'AbortError' || /\b(timeout|timed out|aborted)\b/i.test(combined)) {
+    return { reason: 'timeout', message: 'Connectivity probe timed out' };
+  }
+  if (/(CERT_|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS|DEPTH_ZERO_SELF_SIGNED|TLS|SSL)/i.test(combined)) {
+    return { reason: 'tls_error', message: 'TLS certificate validation failed' };
+  }
+  return { reason: 'network_error', message: 'Network connection failed' };
+}
+
+async function readBoundedText(resp: Response, maxBytes = 4096): Promise<string> {
+  try {
+    const reader = resp.body?.getReader();
+    if (!reader) return '';
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    try {
+      while (received < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        const remaining = maxBytes - received;
+        chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value);
+        received += Math.min(value.byteLength, remaining);
+      }
+    } finally {
+      try { await reader.cancel(); } catch {}
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function countModelsFromJson(bodyText: string): number | null {
+  if (!bodyText) return null;
+  try {
+    const parsed = JSON.parse(bodyText) as { data?: unknown };
+    if (Array.isArray(parsed?.data)) return parsed.data.length;
+  } catch {}
+  return null;
+}
+
+function buildProbeEndpoints(protocol: Protocol, baseUrl: string): {
+  primaryUrl: string;
+  primaryPath: string;
+  fallbackUrl: string;
+  fallbackPath: string;
+  headers: (apiKey: string) => Record<string, string>;
+  fallbackBody: (model: string) => Record<string, unknown>;
+} {
+  const base = baseUrl.replace(/\/+$/, '');
+  if (protocol === 'anthropic-messages') {
+    const hasV1 = /\/v1$/i.test(base);
+    const primaryPath = hasV1 ? '/models' : '/v1/models';
+    const fallbackPath = hasV1 ? '/messages' : '/v1/messages';
+    return {
+      primaryUrl: `${base}${primaryPath}`,
+      primaryPath: '/v1/models',
+      fallbackUrl: `${base}${fallbackPath}`,
+      fallbackPath: '/v1/messages',
+      headers: (apiKey) => ({
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        Accept: 'application/json',
+      }),
+      fallbackBody: (model) => ({
+        model,
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+    };
+  }
+  if (protocol === 'openai-responses') {
+    return {
+      primaryUrl: `${base}/models`,
+      primaryPath: '/models',
+      fallbackUrl: `${base}/responses`,
+      fallbackPath: '/responses',
+      headers: (apiKey) => ({
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      }),
+      fallbackBody: (model) => ({
+        model,
+        input: 'ping',
+        max_output_tokens: 1,
+        stream: false,
+      }),
+    };
+  }
+  return {
+    primaryUrl: `${base}/models`,
+    primaryPath: '/models',
+    fallbackUrl: `${base}/chat/completions`,
+    fallbackPath: '/chat/completions',
+    headers: (apiKey) => ({
+      Authorization: `Bearer ${apiKey}`,
+      Accept: 'application/json',
+    }),
+    fallbackBody: (model) => ({
+      model,
+      messages: [{ role: 'user', content: 'ping' }],
+      max_tokens: 1,
+      stream: false,
+    }),
+  };
+}
+
+export async function testHubProvider(
+  h: Human,
+  providerId: string,
+  opts: HubProviderProbeTransport & { now?: number } = {},
+) {
+  const refusal = auth(h, true);
+  if (refusal) return refusal;
+  if (!idValid(providerId)) return denied('invalid_hub_provider');
+
+  const stored = row(h.networkId!, providerId);
+  if (!stored) return denied('hub_provider_not_found');
+  const expectedRevision = Number(stored.revision);
+
+  let config: Config;
+  try {
+    config = JSON.parse(stored.config_json) as Config;
+  } catch {
+    return denied('invalid_hub_provider');
+  }
+
+  let apiKey: string | null = null;
+  try {
+    apiKey = vaultGet(h.networkId!, stored.secret_key_ref);
+  } catch (e) {
+    if (e instanceof VaultError) return denied('vault_unavailable');
+    return denied('vault_unavailable');
+  }
+
+  const now = opts.now ?? Date.now();
+  const persistAndBuild = (result: {
+    verified: boolean;
+    reason: HubProviderProbeReason;
+    message: string;
+    endpoint: string;
+    httpStatus: number | null;
+    latencyMs: number;
+  }) => {
+    const verification: HubProviderVerificationState = result.verified ? 'verified' : 'failed';
+    const knownSecrets = apiKey ? [apiKey] : [];
+    let safeMessage = sanitizeHubProviderDiagnostic(result.message, knownSecrets, 240);
+    if (knownSecrets.length > 0) {
+      try {
+        rejectIfSecretLeaked(safeMessage, knownSecrets);
+      } catch {
+        safeMessage = result.verified ? 'Connectivity verified' : 'Connectivity probe failed (details redacted)';
+      }
+    }
+    const latency = Math.max(0, Math.round(result.latencyMs));
+    db.run(
+      `UPDATE hub_provider_configs
+          SET verification = ?1,
+              verified_at = ?2,
+              verification_message = ?3,
+              verification_latency_ms = ?4
+        WHERE network_id = ?5 AND provider_id = ?6 AND revision = ?7`,
+      [verification, now, safeMessage, latency, h.networkId!, providerId, expectedRevision],
+    );
+    const updatedRow = row(h.networkId!, providerId);
+    const payload = {
+      ok: result.verified,
+      network_id: h.networkId!,
+      provider_id: providerId,
+      verification,
+      verified_at: now,
+      verification_message: safeMessage,
+      verification_latency_ms: latency,
+      probe: {
+        reachable: result.verified,
+        endpoint: result.endpoint,
+        http_status: result.httpStatus,
+        reason: result.reason,
+      },
+      provider: updatedRow ? publicRow(h.networkId!, updatedRow, false) : null,
+    };
+    if (knownSecrets.length > 0) {
+      rejectIfSecretLeaked(JSON.stringify(payload), knownSecrets);
+    }
+    return payload;
+  };
+
+  if (!apiKey || !apiKey.trim()) {
+    return persistAndBuild({
+      verified: false,
+      reason: 'provider_key_missing',
+      message: 'Provider API key is missing from Hub Vault',
+      endpoint: '/models',
+      httpStatus: null,
+      latencyMs: 0,
+    });
+  }
+
+  try {
+    assertSecureTlsEnv();
+  } catch (e) {
+    const msg = e instanceof ProbeValidationError
+      ? 'TLS certificate validation is disabled (NODE_TLS_REJECT_UNAUTHORIZED=0); probe refused'
+      : 'TLS policy check failed';
+    return persistAndBuild({
+      verified: false,
+      reason: 'tls_error',
+      message: msg,
+      endpoint: '/models',
+      httpStatus: null,
+      latencyMs: 0,
+    });
+  }
+
+  const effectiveTransport: HubProviderProbeTransport = {
+    ...(testProbeTransportOverride ?? {}),
+    ...opts,
+  };
+  const fetchFn = effectiveTransport.fetch ?? fetch;
+  const lookupFn = effectiveTransport.lookup
+    ?? (async (hostname: string) => {
+      const results = await dnsLookup(hostname, { all: true, verbatim: true });
+      return results.map((r) => ({ address: r.address }));
+    });
+  const allowPrivate = effectiveTransport.allowPrivateTargets === true
+    || process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE === '1';
+  const rawTimeout = effectiveTransport.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const timeoutMs = Math.max(MIN_PROBE_TIMEOUT_MS, Math.min(MAX_PROBE_TIMEOUT_MS, Math.floor(rawTimeout)));
+
+  const endpoints = buildProbeEndpoints(config.protocol, config.baseUrl);
+  const t0 = performance.now();
+
+  const targetCheck = await validateProbeTargetUrl(config.baseUrl, { allowPrivate, lookup: lookupFn });
+  if (!targetCheck.ok) {
+    return persistAndBuild({
+      verified: false,
+      reason: targetCheck.reason,
+      message: targetCheck.message,
+      endpoint: endpoints.primaryPath,
+      httpStatus: null,
+      latencyMs: performance.now() - t0,
+    });
+  }
+
+  const headers = endpoints.headers(apiKey);
+  let primaryResp: Response;
+  try {
+    primaryResp = await fetchFn(endpoints.primaryUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const classified = classifyFetchError(err);
+    return persistAndBuild({
+      verified: false,
+      reason: classified.reason,
+      message: classified.message,
+      endpoint: endpoints.primaryPath,
+      httpStatus: null,
+      latencyMs: performance.now() - t0,
+    });
+  }
+
+  if (primaryResp.status >= 200 && primaryResp.status < 300) {
+    const text = await readBoundedText(primaryResp, 4096);
+    const modelCount = countModelsFromJson(text);
+    const suffix = modelCount !== null ? `, ${modelCount} models` : '';
+    return persistAndBuild({
+      verified: true,
+      reason: 'ok',
+      message: `Verified via GET ${endpoints.primaryPath} (HTTP ${primaryResp.status}${suffix})`,
+      endpoint: endpoints.primaryPath,
+      httpStatus: primaryResp.status,
+      latencyMs: performance.now() - t0,
+    });
+  }
+
+  // Some compatible gateways omit /models or /v1/models (returning 404/405) while
+  // implementing chat/responses/messages. Probe the protocol inference endpoint once.
+  if (primaryResp.status === 404 || primaryResp.status === 405) {
+    try { await primaryResp.body?.cancel(); } catch {}
+    const elapsed = performance.now() - t0;
+    const remainingMs = Math.max(500, Math.floor(timeoutMs - elapsed));
+    const firstModel = config.models[0] ?? 'ping';
+    let fallbackResp: Response;
+    try {
+      fallbackResp = await fetchFn(endpoints.fallbackUrl, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(endpoints.fallbackBody(firstModel)),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(remainingMs),
+      });
+    } catch (err) {
+      const classified = classifyFetchError(err);
+      return persistAndBuild({
+        verified: false,
+        reason: classified.reason,
+        message: `GET ${endpoints.primaryPath} returned HTTP ${primaryResp.status}; fallback POST ${endpoints.fallbackPath}: ${classified.message}`,
+        endpoint: endpoints.fallbackPath,
+        httpStatus: null,
+        latencyMs: performance.now() - t0,
+      });
+    }
+    try { await fallbackResp.body?.cancel(); } catch {}
+
+    if (fallbackResp.status >= 200 && fallbackResp.status < 300) {
+      return persistAndBuild({
+        verified: true,
+        reason: 'ok_fallback',
+        message: `Verified via POST ${endpoints.fallbackPath} (GET ${endpoints.primaryPath} returned HTTP ${primaryResp.status})`,
+        endpoint: endpoints.fallbackPath,
+        httpStatus: fallbackResp.status,
+        latencyMs: performance.now() - t0,
+      });
+    }
+    if (fallbackResp.status === 404 || fallbackResp.status === 405) {
+      return persistAndBuild({
+        verified: false,
+        reason: 'endpoint_not_found',
+        message: `Neither ${endpoints.primaryPath} (HTTP ${primaryResp.status}) nor ${endpoints.fallbackPath} (HTTP ${fallbackResp.status}) found; check baseUrl`,
+        endpoint: endpoints.fallbackPath,
+        httpStatus: fallbackResp.status,
+        latencyMs: performance.now() - t0,
+      });
+    }
+    if (fallbackResp.status === 400 || fallbackResp.status === 422) {
+      return persistAndBuild({
+        verified: false,
+        reason: 'endpoint_rejected_payload',
+        message: `GET ${endpoints.primaryPath} unsupported (HTTP ${primaryResp.status}); POST ${endpoints.fallbackPath} returned HTTP ${fallbackResp.status} (check model id or protocol)`,
+        endpoint: endpoints.fallbackPath,
+        httpStatus: fallbackResp.status,
+        latencyMs: performance.now() - t0,
+      });
+    }
+    const fbFail = classifyHttpFailure(fallbackResp.status, endpoints.fallbackPath);
+    return persistAndBuild({
+      verified: false,
+      reason: fbFail.reason,
+      message: fbFail.message,
+      endpoint: endpoints.fallbackPath,
+      httpStatus: fallbackResp.status,
+      latencyMs: performance.now() - t0,
+    });
+  }
+
+  try { await primaryResp.body?.cancel(); } catch {}
+  const failed = classifyHttpFailure(primaryResp.status, endpoints.primaryPath);
+  return persistAndBuild({
+    verified: false,
+    reason: failed.reason,
+    message: failed.message,
+    endpoint: endpoints.primaryPath,
+    httpStatus: primaryResp.status,
+    latencyMs: performance.now() - t0,
+  });
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  #6098 Part 3: Cross-Runtime Bindings, Drift Detection & Batch Sync
+// ════════════════════════════════════════════════════════════════════════════
+
+interface BindingJoinRow {
+  request_id: string;
+  provider_revision: number | string;
+  daemon_node_id: string;
+  daemon_provider_id: string;
+  created_at: number | string;
+  target_kind: string | null;
+  target_node_id: string | null;
+  runtime: string | null;
+  status: string | null;
+  applied_revision: number | string | null;
+  applied_at: number | string | null;
+  last_error: string | null;
+  snap_status: string | null;
+  snap_observed_at: number | string | null;
+  snap_error: string | null;
+  node_alias: string | null;
+}
+
+export interface HubProviderBindingView {
+  target_id: string;
+  target_kind: HubProviderTargetKind;
+  runtime: string;
+  alias: string | null;
+  online: boolean;
+  provider_revision: number;
+  applied_revision: number | null;
+  applied_at: number | null;
+  status: HubProviderBindingStatus;
+  last_error: string | null;
+  last_request_id: string;
+  last_attempted_at: number;
+  drift: HubProviderDriftState;
+}
+
+function normalizeBindingStatus(raw: string | null | undefined): HubProviderBindingStatus {
+  if (raw === 'succeeded' || raw === 'failed' || raw === 'expired') return raw;
+  return 'pending';
+}
+
+function computeProviderBindings(
+  networkId: string,
+  providerId: string,
+  currentRevision: number,
+  enabled: boolean,
+  isOnlineFn: (alias: string, netId: string) => boolean = hasSubscribers,
+): HubProviderBindingView[] {
+  const rows = db.all<BindingJoinRow>(
+    `SELECT b.request_id, b.provider_revision, b.daemon_node_id, b.daemon_provider_id, b.created_at,
+            b.target_kind, b.target_node_id, b.runtime, b.status, b.applied_revision, b.applied_at, b.last_error,
+            s.status AS snap_status, s.observed_at AS snap_observed_at, s.error AS snap_error,
+            n.alias AS node_alias
+       FROM hub_provider_bindings b
+       LEFT JOIN daemon_provider_snapshots s ON s.request_id = b.request_id
+       LEFT JOIN nodes n ON n.network_id = b.network_id AND n.node_id = COALESCE(b.target_node_id, b.daemon_node_id)
+      WHERE b.network_id = ?1 AND b.provider_id = ?2
+      ORDER BY b.created_at ASC, b.request_id ASC`,
+    networkId,
+    providerId,
+  );
+
+  type NormalizedEntry = {
+    requestId: string;
+    targetId: string;
+    targetKind: HubProviderTargetKind;
+    runtime: string;
+    alias: string | null;
+    providerRevision: number;
+    createdAt: number;
+    status: HubProviderBindingStatus;
+    appliedRevision: number | null;
+    appliedAt: number | null;
+    lastError: string | null;
+  };
+
+  const groups = new Map<string, NormalizedEntry[]>();
+  for (const r of rows) {
+    const targetKind: HubProviderTargetKind = r.target_kind === 'node' ? 'node' : 'daemon';
+    const targetId = r.target_node_id || r.daemon_node_id;
+    const runtime = r.runtime || (targetKind === 'node' ? 'opencode-v2' : 'codex-tui');
+    const providerRevision = Number(r.provider_revision);
+    const createdAt = Number(r.created_at);
+
+    // For legacy Codex daemon rows whose binding columns were not yet updated,
+    // reflect authoritative status from daemon_provider_snapshots.
+    let effStatus = normalizeBindingStatus(r.status);
+    let effAppliedAt = r.applied_at == null ? null : Number(r.applied_at);
+    let effLastError = r.last_error ?? null;
+    if (targetKind === 'daemon' && r.snap_status && effStatus === 'pending' && r.snap_status !== 'pending') {
+      effStatus = normalizeBindingStatus(r.snap_status);
+      if (effAppliedAt === null && r.snap_observed_at != null) effAppliedAt = Number(r.snap_observed_at);
+      if (!effLastError && r.snap_error) effLastError = r.snap_error;
+    }
+
+    const effAppliedRev = effStatus === 'succeeded'
+      ? Number(r.applied_revision ?? providerRevision)
+      : (r.applied_revision == null ? null : Number(r.applied_revision));
+
+    const key = `${targetKind}:${targetId}:${runtime}`;
+    const list = groups.get(key) ?? [];
+    list.push({
+      requestId: r.request_id,
+      targetId,
+      targetKind,
+      runtime,
+      alias: r.node_alias ?? null,
+      providerRevision,
+      createdAt,
+      status: effStatus,
+      appliedRevision: effAppliedRev,
+      appliedAt: effAppliedAt,
+      lastError: effStatus === 'succeeded' ? null : effLastError,
+    });
+    groups.set(key, list);
+  }
+
+  const out: HubProviderBindingView[] = [];
+  for (const entries of groups.values()) {
+    const latest = entries[entries.length - 1]!;
+    let latestSuccess: NormalizedEntry | null = null;
+    for (const e of entries) {
+      if (e.status === 'succeeded' && e.appliedRevision !== null) {
+        if (
+          !latestSuccess
+          || e.appliedRevision > (latestSuccess.appliedRevision ?? -1)
+          || (e.appliedRevision === latestSuccess.appliedRevision && (e.appliedAt ?? e.createdAt) >= (latestSuccess.appliedAt ?? latestSuccess.createdAt))
+        ) {
+          latestSuccess = e;
+        }
+      }
+    }
+
+    const appliedRevision = latestSuccess ? latestSuccess.appliedRevision : null;
+    const appliedAt = latestSuccess ? (latestSuccess.appliedAt ?? latestSuccess.createdAt) : null;
+    const drift: HubProviderDriftState = !enabled
+      ? 'disabled_upstream'
+      : (appliedRevision !== null && appliedRevision === currentRevision ? 'in_sync' : 'outdated');
+
+    out.push({
+      target_id: latest.targetId,
+      target_kind: latest.targetKind,
+      runtime: latest.runtime,
+      alias: latest.alias,
+      online: Boolean(latest.alias && isOnlineFn(latest.alias, networkId)),
+      provider_revision: currentRevision,
+      applied_revision: appliedRevision,
+      applied_at: appliedAt,
+      status: latest.status,
+      last_error: latest.status === 'succeeded' ? null : latest.lastError,
+      last_request_id: latest.requestId,
+      last_attempted_at: latest.createdAt,
+      drift,
+    });
+  }
+
+  out.sort((a, b) =>
+    a.target_kind.localeCompare(b.target_kind)
+    || a.runtime.localeCompare(b.runtime)
+    || a.target_id.localeCompare(b.target_id),
+  );
+  return out;
+}
+
+export function readHubProviderBindings(
+  h: Human,
+  providerId: string,
+  opts: { hasOnlineSubscriber?: (alias: string, netId: string) => boolean } = {},
+) {
+  const refusal = auth(h, false);
+  if (refusal) return refusal;
+  if (!idValid(providerId)) return denied('invalid_hub_provider');
+  const stored = row(h.networkId!, providerId);
+  if (!stored) return denied('hub_provider_not_found');
+
+  const config = JSON.parse(stored.config_json) as Config;
+  const currentRevision = Number(stored.revision);
+  const bindings = computeProviderBindings(
+    h.networkId!,
+    providerId,
+    currentRevision,
+    config.enabled,
+    opts.hasOnlineSubscriber ?? hasSubscribers,
+  );
+  let inSync = 0;
+  let outdated = 0;
+  let disabledUpstream = 0;
+  for (const b of bindings) {
+    if (b.drift === 'in_sync') inSync++;
+    else if (b.drift === 'disabled_upstream') disabledUpstream++;
+    else outdated++;
+  }
+  return {
+    ok: true as const,
+    network_id: h.networkId!,
+    provider_id: providerId,
+    provider_revision: currentRevision,
+    provider_enabled: config.enabled,
+    summary: {
+      total: bindings.length,
+      in_sync: inSync,
+      outdated,
+      disabled_upstream: disabledUpstream,
+    },
+    bindings,
+  };
+}
+
+export interface HubProviderSyncTargetReceipt {
+  ok: boolean;
+  targetId: string;
+  targetKind: HubProviderTargetKind | 'unknown';
+  runtime: string;
+  status?: HubProviderBindingStatus;
+  requestId?: string;
+  appliedRevision?: number;
+  error?: string;
+}
+
+function latestDaemonSnapshotRevision(networkId: string, daemonNodeId: string): number {
+  const snap = db.get<{ snapshot_json: string | null }>(
+    `SELECT snapshot_json FROM daemon_provider_snapshots
+      WHERE network_id = ?1 AND daemon_node_id = ?2
+        AND status = 'succeeded' AND request_id LIKE 'dps_%' AND snapshot_json IS NOT NULL
+      ORDER BY observed_at DESC, created_at DESC LIMIT 1`,
+    networkId,
+    daemonNodeId,
+  );
+  if (!snap?.snapshot_json) return 0;
+  try {
+    const parsed = JSON.parse(snap.snapshot_json) as { revision?: unknown };
+    if (typeof parsed.revision === 'number' && Number.isSafeInteger(parsed.revision) && parsed.revision >= 0) {
+      return parsed.revision;
+    }
+  } catch {}
+  return 0;
+}
+
+async function runWithConcurrency<T, R>(
+  items: ReadonlyArray<T>,
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx]!);
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => runWorker());
+  await Promise.all(workers);
+  return results;
+}
+
+export async function syncHubProvider(
+  h: Human,
+  providerId: string,
+  rawBody: unknown,
+  opts: {
+    signal?: AbortSignal | null;
+    concurrency?: number;
+    hasOnlineSubscriber?: (alias: string, netId: string) => boolean;
+    pushDoorbell?: (alias: string, event: Record<string, unknown>, netId: string) => void;
+    ttlMs?: number;
+  } = {},
+) {
+  const refusal = auth(h, true);
+  if (refusal) return refusal;
+  if (!idValid(providerId)) return denied('invalid_hub_provider');
+
+  const stored = row(h.networkId!, providerId);
+  if (!stored) return denied('hub_provider_not_found');
+
+  const config = JSON.parse(stored.config_json) as Config;
+  if (!config.enabled) return denied('hub_provider_disabled');
+
+  const body = (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody))
+    ? (rawBody as Record<string, unknown>)
+    : {};
+
+  let requestedTargetIds: string[] | null = null;
+  if (body.targetIds !== undefined) {
+    if (!Array.isArray(body.targetIds) || body.targetIds.length === 0 || body.targetIds.length > 100) {
+      return denied('invalid_sync_targets');
+    }
+    const dedup = new Set<string>();
+    for (const raw of body.targetIds) {
+      if (typeof raw !== 'string' || !raw.trim() || raw.length > 200 || /[\s\x00-\x1f\x7f]/.test(raw)) {
+        return denied('invalid_sync_targets');
+      }
+      dedup.add(raw.trim());
+    }
+    requestedTargetIds = [...dedup];
+  }
+  const force = body.force === true;
+  const waitMs = clampOpenCodeV2ProviderWaitMs(body.waitMs, 10_000);
+
+  let resolvedKey: string | null = null;
+  try {
+    resolvedKey = vaultGet(h.networkId!, stored.secret_key_ref);
+  } catch (e) {
+    if (e instanceof VaultError) return denied('vault_unavailable');
+    return denied('vault_unavailable');
+  }
+  if (!resolvedKey || !resolvedKey.trim()) return denied('provider_key_missing');
+
+  const currentRevision = Number(stored.revision);
+  const allBindings = computeProviderBindings(
+    h.networkId!,
+    providerId,
+    currentRevision,
+    config.enabled,
+    opts.hasOnlineSubscriber ?? hasSubscribers,
+  );
+
+  type SyncJob =
+    | { kind: 'bound'; target: HubProviderBindingView }
+    | { kind: 'missing'; targetId: string };
+
+  const jobs: SyncJob[] = [];
+  if (requestedTargetIds) {
+    for (const tid of requestedTargetIds) {
+      const matched = allBindings.filter((b) => b.target_id === tid);
+      if (matched.length === 0) {
+        jobs.push({ kind: 'missing', targetId: tid });
+      } else {
+        for (const m of matched) jobs.push({ kind: 'bound', target: m });
+      }
+    }
+  } else {
+    for (const b of allBindings) {
+      if (force || b.drift === 'outdated') {
+        jobs.push({ kind: 'bound', target: b });
+      }
+    }
+  }
+
+  const concurrency = Math.max(1, Math.min(8, Math.floor(opts.concurrency ?? 4)));
+  const relayCaller: OpenCodeV2ProviderHumanCaller = {
+    authCtx: {
+      userId: h.userId!,
+      networkId: null,
+      tokenId: h.tokenId ?? null,
+    },
+    rawCredential: h.rawCredential ?? '',
+    requestedNetworkId: h.networkId!,
+  };
+
+  const results = await runWithConcurrency(jobs, concurrency, async (job): Promise<HubProviderSyncTargetReceipt> => {
+    if (job.kind === 'missing') {
+      return {
+        ok: false,
+        targetId: job.targetId,
+        targetKind: 'unknown',
+        runtime: 'unknown',
+        error: 'binding_not_found',
+      };
+    }
+    const { target } = job;
+    if (target.target_kind === 'node' && target.runtime === 'opencode-v2') {
+      const created = createOpenCodeV2ProviderRequest(
+        relayCaller,
+        target.target_id,
+        { op: 'apply_hub_provider', hubProviderId: providerId },
+        {
+          ...(opts.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}),
+          ...(opts.hasOnlineSubscriber ? { hasOnlineSubscriber: opts.hasOnlineSubscriber } : {}),
+          ...(opts.pushDoorbell ? { pushDoorbell: opts.pushDoorbell } : {}),
+        },
+      );
+      if (!created.ok) {
+        return {
+          ok: false,
+          targetId: target.target_id,
+          targetKind: 'node',
+          runtime: target.runtime,
+          error: created.body.error,
+        };
+      }
+      if (!created.terminal && waitMs > 0) {
+        const remainingMs = Math.max(1, created.expiresAt - Date.now() + 25);
+        await waitForOpenCodeV2ProviderResult(created.requestId, Math.min(waitMs, remainingMs), opts.signal);
+      }
+      const finalRead = readOpenCodeV2ProviderRequest(relayCaller, target.target_id, created.requestId);
+      if (!finalRead.ok) {
+        return {
+          ok: false,
+          targetId: target.target_id,
+          targetKind: 'node',
+          runtime: target.runtime,
+          requestId: created.requestId,
+          error: finalRead.body.error,
+        };
+      }
+      const st = String(finalRead.body.status ?? 'pending') as HubProviderBindingStatus;
+      if (st === 'succeeded') {
+        return {
+          ok: true,
+          targetId: target.target_id,
+          targetKind: 'node',
+          runtime: target.runtime,
+          status: 'succeeded',
+          requestId: created.requestId,
+          appliedRevision: currentRevision,
+        };
+      }
+      if (st === 'pending' || st === 'in_progress' as any) {
+        return {
+          ok: true,
+          targetId: target.target_id,
+          targetKind: 'node',
+          runtime: target.runtime,
+          status: 'pending',
+          requestId: created.requestId,
+        };
+      }
+      const errObj = finalRead.body.error as { code?: string; message?: string } | undefined;
+      return {
+        ok: false,
+        targetId: target.target_id,
+        targetKind: 'node',
+        runtime: target.runtime,
+        status: st === 'expired' ? 'expired' : 'failed',
+        requestId: created.requestId,
+        error: errObj?.code ?? 'sync_failed',
+      };
+    }
+
+    if (target.target_kind === 'daemon') {
+      const daemonRev = latestDaemonSnapshotRevision(h.networkId!, target.target_id);
+      const bound = bindHubProvider(h, {
+        id: providerId,
+        revision: currentRevision,
+        daemon_node_id: target.target_id,
+        daemon_revision: daemonRev,
+        confirm: true,
+      });
+      if (!bound.ok) {
+        return {
+          ok: false,
+          targetId: target.target_id,
+          targetKind: 'daemon',
+          runtime: target.runtime,
+          error: bound.error,
+        };
+      }
+      return {
+        ok: true,
+        targetId: target.target_id,
+        targetKind: 'daemon',
+        runtime: target.runtime,
+        status: 'pending',
+        requestId: bound.request_id,
+      };
+    }
+
+    return {
+      ok: false,
+      targetId: target.target_id,
+      targetKind: target.target_kind,
+      runtime: target.runtime,
+      error: 'runtime_sync_not_supported',
+    };
+  });
+
+  let succeeded = 0;
+  let queued = 0;
+  let failed = 0;
+  for (const r of results) {
+    if (!r.ok) failed++;
+    else if (r.status === 'succeeded') succeeded++;
+    else queued++;
+  }
+
+  const response = {
+    ok: failed === 0,
+    network_id: h.networkId!,
+    provider_id: providerId,
+    provider_revision: currentRevision,
+    summary: {
+      requested: results.length,
+      succeeded,
+      queued,
+      failed,
+    },
+    results,
+  };
+  rejectIfSecretLeaked(JSON.stringify(response), [resolvedKey]);
+  return response;
 }

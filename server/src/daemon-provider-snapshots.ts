@@ -10,6 +10,7 @@ import { buildControllableMap } from './node-lifecycle-controllable';
 import { validProviderApplicationSelection, validProviderApplicationReceipt, type ProviderApplicationSelection } from './shared/provider-application';
 import { validLoginIntent, validLoginReceipt } from './shared/daemon-provider-login';
 import { validProviderCollection, type ProviderCollection } from './shared/provider-collection';
+import { markHubProviderBindingResult } from './hub-provider-ledger';
 
 export function providerScanTargets(networkId: string, daemonId: string) {
   const ownership = buildControllableMap(
@@ -43,9 +44,21 @@ function expire(networkId: string, daemonId?: string) {
   // Device-code instructions are short-lived; do not leave them in audit history.
   db.run(`UPDATE daemon_provider_snapshots SET status='expired', snapshot_json=NULL, error='request_expired'
     WHERE network_id=?1 AND request_id LIKE 'dpl_%' AND expires_at <= ?2`, [networkId, Date.now()]);
+  const now = Date.now();
+  const expiringBindings = db.all<{ request_id: string }>(
+    `SELECT request_id FROM daemon_provider_snapshots
+      WHERE network_id=?1 AND status='pending' AND expires_at <= ?2
+        AND (?3 IS NULL OR daemon_node_id=?3)`,
+    networkId,
+    now,
+    daemonId ?? null,
+  );
   db.run(`UPDATE daemon_provider_snapshots SET status='expired', error='request_expired'
     WHERE network_id=?1 AND status='pending' AND expires_at <= ?2
-    AND (?3 IS NULL OR daemon_node_id=?3)`, [networkId, Date.now(), daemonId ?? null]);
+    AND (?3 IS NULL OR daemon_node_id=?3)`, [networkId, now, daemonId ?? null]);
+  for (const b of expiringBindings) {
+    markHubProviderBindingResult({ requestId: b.request_id, status: 'expired', appliedAt: now, lastError: 'request_expired' });
+  }
   db.run(`DELETE FROM daemon_provider_writes WHERE request_id IN
     (SELECT request_id FROM daemon_provider_snapshots WHERE network_id=?1 AND status!='pending')`, [networkId]);
   db.run(`DELETE FROM daemon_provider_applications WHERE request_id IN
@@ -318,10 +331,19 @@ export function ackProviderSnapshot(d: Daemon, requestId: string, snapshot?: unk
       }
     } catch { return denied('provider_write_unconfirmed'); }
   }
+  const now = Date.now();
   db.run(`UPDATE daemon_provider_snapshots SET status=?1, snapshot_json=?2, error=?3, observed_at=?4
     WHERE request_id=?5 AND status='pending'`, [failed ? "failed" : "succeeded", safe ? JSON.stringify(safe) : null,
-    failed ? "provider_snapshot_unavailable" : null, Date.now(), requestId]);
+    failed ? "provider_snapshot_unavailable" : null, now, requestId]);
   const accepted = db.get<Row>("SELECT * FROM daemon_provider_snapshots WHERE request_id=?1", requestId);
   db.run('DELETE FROM daemon_provider_writes WHERE request_id=?1', [requestId]);
+  if (accepted?.status === "succeeded" || accepted?.status === "failed") {
+    markHubProviderBindingResult({
+      requestId,
+      status: accepted.status,
+      appliedAt: now,
+      lastError: accepted.status === "failed" ? (accepted.error ?? "provider_snapshot_unavailable") : null,
+    });
+  }
   return { ok: true, status: accepted!.status };
 }
