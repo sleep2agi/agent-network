@@ -989,9 +989,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       session_id: z.string().max(200).optional().describe("Runtime session/thread ID"),
       config_path: z.string().max(1000).optional().describe("Config file path"),
       channels: z.string().max(2000).optional().describe("JSON array of channels"),
-      model: z.string().max(200).optional().describe("AI model name"),
-      node_name: z.string().max(200).optional().describe("Node display name"),
-      network_id: z.string().max(200).optional().describe("Network id"),
+      model: z.string().max(200).optional().describe("Model"),
+      node_name: z.string().max(200).optional().describe("Node name"),
+      network_id: z.string().max(200).optional().describe("Network"),
       // ╭─ 🔴 往 report_status 里加字段之前先读这一段(#1545 实测,zod 4.3.6)─────────╮
       // │ **这份 schema 的子对象一半严一半松,而后果完全不同。**
       // │
@@ -1033,7 +1033,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         disk_total_gb: z.number().nullable().optional(),
         disk_used_gb: z.number().nullable().optional(),
         disk_avail_gb: z.number().nullable().optional(),
-      }).optional().describe("Host telemetry"),
+      }).optional().describe("Host"),
       process_telemetry: z.object({
         rss_bytes: z.number().nullable().optional(),
         rss_mb: z.number().nullable().optional(),
@@ -1041,7 +1041,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         cpu_pct: z.number().nullable().optional(),
         uptime_seconds: z.number().nullable().optional(),
         in_flight_count: z.number().nullable().optional(),
-      }).optional().describe("Process telemetry"),
+      }).optional().describe("Process"),
       external_schedules: z.object({
         observed_at: z.string().datetime({ offset: true }).max(64),
         schedules: z.array(z.object({
@@ -1061,7 +1061,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           revision: z.number().int().min(0).optional(),
         }).strict()).max(64),
         error: z.enum(["invalid_manifest", "unsafe_manifest", "read_failed"]).optional(),
-      }).strict().optional().describe("External schedules (no paths)"),
+      }).strict().optional().describe("Schedules"),
       // RFC-024 B6 — masked snapshot of the node's effective config
       // (model + 6 dashboard-editable flags). Secrets ARE NOT in this
       // shape (env._envRef stays on host); the dashboard reads this
@@ -1080,6 +1080,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // #5321 —— agy 的模型清单与登录状态（节点侧已上报；App 第三段用）
         agy_models: z.array(z.string().max(200)).max(200).optional().catch(undefined),
         agy_login_state: z.enum(["logged_in", "needs_login", "unknown"]).optional().catch(undefined),
+        agy_login_capable: z.literal(true).optional().catch(undefined),
         agy_hot_model_capable: z.literal(true).optional().catch(undefined),
         // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
         // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）

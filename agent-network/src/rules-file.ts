@@ -121,6 +121,8 @@ export interface ProcessRulesFileDeps {
     submit(loginId: string, code: string): Promise<{ ok: true } | { ok: false; reason: string }>;
     cancel(loginId?: string): boolean;
   };
+  /** agy 登录/切号成功后的回调：立即清旧账号会话、强制重探 agy models 并刷新上报快照。 */
+  onAgyLoginSuccess?: () => void | Promise<void>;
 }
 
 /** 一次门铃最多处理这么多条，防止 hub 侧异常堆积把节点拖进死循环。 */
@@ -481,6 +483,8 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
         const parsed = JSON.parse(String(req.content || "{}"));
         const r = await deps.agyLogin.submit(String(parsed.login_id || ""), String(parsed.code || ""));
         if (!r.ok) throw new Error(`agy login submit failed: ${r.reason}`);
+        // 先 ack done 让 Hub 立刻确认登录成功并清除授权码，避免慢速探测/重报触发 60s 规则请求超时；
+        // 随后以 best-effort 后台异步刷新会话与 agy_login_state 快照。
         await deps.callCommHub("ack_rules_file_request", {
           request_id: req.request_id,
           status: "done",
@@ -489,6 +493,13 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           content: JSON.stringify({ ok: true }),
         });
         deps.log(`[agy-login] submit ok (${req.request_id})`);
+        if (deps.onAgyLoginSuccess) {
+          void Promise.resolve()
+            .then(() => deps.onAgyLoginSuccess?.())
+            .catch((refreshErr: any) => {
+              deps.warn(`[agy-login] post-login refresh failed: ${String(refreshErr?.message || refreshErr).slice(0, 200)}`);
+            });
+        }
       } else if (req.op === "logs_tail") {
         if (!deps.logsTail) throw new Error("this process does not serve its run log");
         const r = await deps.logsTail(req.content);
