@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
+import { maskAgyAccount, sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { clearAllStatusCache } from "./all-status-cache.js";
 import { registerTools, trustedConfigSnapshotForNode } from "./tools.js";
 
@@ -325,5 +325,111 @@ describe("#6022 Hub report_status ingest & REST/MCP projections", () => {
     const oneLegacy = await callMcpTool(ownerToken, "get_session_status", { alias: "legacy-oc-node" });
     expect(oneLegacy.ok).toBe(true);
     expect(oneLegacy.session.agy_quota).toBeNull();
+  });
+});
+
+describe("#6115 Hub-side agy_quota.account defense-in-depth masking", () => {
+  test("force-masks accidental plaintext emails, preserves already-masked accounts idempotently, rejects control chars/oversized/tokens, and preserves legacy compatibility", () => {
+    // 1. Plaintext emails of all local-part lengths are force-masked by Hub
+    const plainCases: Array<[string, string]> = [
+      ["a@gmail.com", "a***@gmail.com"],
+      ["ab@gmail.com", "a***@gmail.com"],
+      ["alice@gmail.com", "al***@gmail.com"],
+      ["vansinghu@gmail.com", "van***hu@gmail.com"],
+      ["alice01@gmail.com", "ali***01@gmail.com"],
+      ["google-user-42", "goo***42"],
+    ];
+    for (const [plain, masked] of plainCases) {
+      const sanitized = sanitizeAgyQuota({ ...SAMPLE_QUOTA, account: plain });
+      expect(sanitized?.account).toBe(masked);
+      expect(JSON.stringify(sanitized)).not.toContain(plain);
+      // Already-masked input stays strictly idempotent
+      const again = sanitizeAgyQuota({ ...SAMPLE_QUOTA, account: masked });
+      expect(again?.account).toBe(masked);
+      expect(maskAgyAccount(masked)).toBe(masked);
+    }
+
+    // 2. Control characters, oversized strings, token-like strings, and malformed masks are rejected to null
+    const badAccounts: unknown[] = [
+      "vansinghu@gmail.com\nX-Injected: 1",
+      "van\u0007***hu@gmail.com",
+      "alice\u0000@gmail.com",
+      "x".repeat(65),
+      `van***hu@${"a".repeat(60)}.com`,
+      "ya29.secretGoogleTokenValue",
+      "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+      "sk-proj-1234567890abcdef",
+      "secretlong***@gmail.com",
+      "***@gmail.com",
+      "",
+      "   ",
+      12345,
+    ];
+    for (const bad of badAccounts) {
+      const sanitized = sanitizeAgyQuota({ ...SAMPLE_QUOTA, account: bad });
+      expect(sanitized?.status).toBe("ok");
+      expect(sanitized?.account).toBeNull();
+    }
+
+    // 3. needs_login always clears account to null (even if plaintext email was passed)
+    const needsLogin = sanitizeAgyQuota({
+      status: "needs_login",
+      observed_at: "2026-12-08T12:00:00Z",
+      account: "vansinghu@gmail.com",
+    });
+    expect(needsLogin?.status).toBe("needs_login");
+    expect(needsLogin?.account).toBeNull();
+    expect(JSON.stringify(needsLogin)).not.toContain("vansinghu@gmail.com");
+
+    // 4. Legacy node without `account` key omits `account` (backward compatible)
+    const legacy = sanitizeAgyQuota(SAMPLE_QUOTA)!;
+    expect("account" in legacy).toBe(false);
+    expect(legacy.account ?? null).toBeNull();
+  });
+
+  test("report_status ingest and /api/nodes, /api/status, get_all_status, get_session_status never persist or expose plaintext email", async () => {
+    const rawEmail = "vansinghu@gmail.com";
+    const expectedMasked = "van***hu@gmail.com";
+
+    const rep = await callMcpTool(agyNodeToken, "report_status", {
+      resume_id: "res_agy_q1",
+      alias: "agy-quota-node",
+      status: "idle",
+      node_id: "node_agy_q1",
+      agent: "agent-node:antigravity",
+      model: "gemini-4-neon-high",
+      config_snapshot: {
+        model: "gemini-4-neon-high",
+        agy_login_state: "logged_in",
+        agy_quota: { ...SAMPLE_QUOTA, account: rawEmail },
+      },
+    });
+    expect(rep.ok).toBe(true);
+    clearAllStatusCache();
+
+    // Check REST /api/nodes
+    const nodesBody = (await (await fetch(`${base}/api/nodes?network_id=${net}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    })).json()) as any;
+    const agyNode = nodesBody.nodes.find((n: any) => n.alias === "agy-quota-node");
+    expect(agyNode.agy_quota.account).toBe(expectedMasked);
+    expect(JSON.stringify(nodesBody)).not.toContain(rawEmail);
+
+    // Check REST /api/status
+    const statusBody = (await (await fetch(`${base}/api/status?network_id=${net}&alias=agy-quota-node`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    })).json()) as any;
+    expect(statusBody.sessions[0].agy_quota.account).toBe(expectedMasked);
+    expect(JSON.stringify(statusBody)).not.toContain(rawEmail);
+
+    // Check MCP get_all_status & get_session_status
+    const allStatus = await callMcpTool(ownerToken, "get_all_status", { network_id: net });
+    const allAgy = allStatus.sessions.find((s: any) => s.alias === "agy-quota-node");
+    expect(allAgy.agy_quota.account).toBe(expectedMasked);
+    expect(JSON.stringify(allStatus)).not.toContain(rawEmail);
+
+    const oneStatus = await callMcpTool(ownerToken, "get_session_status", { alias: "agy-quota-node" });
+    expect(oneStatus.session.agy_quota.account).toBe(expectedMasked);
+    expect(JSON.stringify(oneStatus)).not.toContain(rawEmail);
   });
 });

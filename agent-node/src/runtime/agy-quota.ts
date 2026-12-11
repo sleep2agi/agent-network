@@ -1,16 +1,21 @@
-// #6022 — Antigravity (`agy`) weekly & 5-hour quota collector, parser, and background cache.
+// #6022 / #6115 — Antigravity (`agy`) weekly & 5-hour quota + masked account collector,
+// parser, and background cache.
 //
-// Uses the official `agy usage --json` CLI command (zero tokens, zero screen-scraping,
-// zero credential file access) to capture per-model-group `weekly` and `5h` remaining
-// quota fractions and reset timestamps for `RUNTIME === "antigravity"` nodes.
+// Uses the official read-only `agy usage --json` and `agy login --status` CLI commands
+// (zero tokens, zero screen-scraping, zero credential file access) to capture per-model-group
+// `weekly` and `5h` remaining quota fractions, reset timestamps, and a strictly masked login
+// account identifier (`agy_quota.account`) for `RUNTIME === "antigravity"` nodes.
 //
 // Invariants:
-//   1. Non-blocking async child spawn with hard timeout <= 10s (`windowsHide: true`,
-//      no shell, hardcoded argv `["usage", "--json"]`, `withWindowsChildPath`).
+//   1. Non-blocking async child spawn with hard timeout <= 10s for `usage --json` and
+//      <= 5s for `login --status` (`windowsHide: true`, no shell, hardcoded argv,
+//      `withWindowsChildPath`).
 //   2. Single-flight lock prevents concurrent `agy usage --json` pile-up.
-//   3. Zero raw stderr / stdout / credential leakage into returned snapshots or logs.
+//   3. Zero raw stderr / stdout / credential / plaintext email leakage into returned
+//      snapshots or logs — `maskAgyAccount()` always masks at the source.
 //   4. Transient failures/timeouts preserve the most recent valid `"ok"` snapshot for
-//      up to 30 minutes (`staleCacheMaxAgeMs`); explicit `needs_login` updates immediately.
+//      up to 30 minutes (`staleCacheMaxAgeMs`); explicit `needs_login` clears quota and
+//      `account` immediately; `refreshAfterLogin()` always reflects the freshly probed account.
 //   5. `active_group` and top-level weekly/5h summary fields dynamically track the node's
 //      active model (`claude`/`gpt` → Claude and GPT group, else Gemini Models, fallback first).
 
@@ -37,6 +42,7 @@ export interface AgyQuotaGroup {
 export interface AgyQuotaSnapshot {
   status: AgyQuotaStatus;
   observed_at: string;
+  account?: string | null;
   groups: AgyQuotaGroup[];
   active_group: string | null;
   weekly_remaining_pct: number | null;
@@ -57,11 +63,14 @@ export interface AgyQuotaProbeDeps {
   currentModel?: string;
   run?: (bin: string, args: readonly string[], timeoutMs: number) => Promise<AgyUsageRunOutput>;
   timeoutMs?: number;
+  loginStatusTimeoutMs?: number;
   now?: () => number;
 }
 
 export const AGY_QUOTA_DEFAULT_TIMEOUT_MS = 10_000;
 export const AGY_QUOTA_MAX_TIMEOUT_MS = 10_000;
+export const AGY_LOGIN_STATUS_TIMEOUT_MS = 5_000;
+export const AGY_LOGIN_STATUS_MAX_TIMEOUT_MS = 5_000;
 export const AGY_QUOTA_REFRESH_INTERVAL_MS = 5 * 60_000;
 export const AGY_QUOTA_TURN_DEBOUNCE_MS = 30_000;
 export const AGY_QUOTA_STALE_CACHE_MAX_AGE_MS = 30 * 60_000;
@@ -70,9 +79,23 @@ const MAX_GROUPS = 8;
 const MAX_BUCKETS_PER_GROUP = 8;
 const MAX_GROUP_NAME_LEN = 120;
 const MAX_BUCKET_ID_LEN = 80;
+const MAX_ACCOUNT_LEN = 64;
+const MAX_RAW_EMAIL_LEN = 128;
 const MAX_STDOUT_BYTES = 128 * 1024;
 const MAX_STDERR_BYTES = 16 * 1024;
 const ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]+/g;
+const HAS_ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
+
+const LIKELY_TOKEN_RE =
+  /(?:^ya29\.|^1\/\/|^eyJ[A-Za-z0-9_-]*\.|^gh[pousr]_|^github_pat_|^AIza[0-9A-Za-z_-]|^sk-[A-Za-z0-9_-]{8,}|^xox[baprs]-|^AKIA[0-9A-Z]{16}|^npm_|^Bearer\b|^Basic\b|:\/\/|(?:access_token|refresh_token|id_token|api_key|secret|password)=)/i;
+const LONG_OPAQUE_TOKEN_RE = /^[A-Za-z0-9+/=_-]{32,}$/;
+const PLAIN_EMAIL_LOCAL_RE = /^[A-Za-z0-9._%+-]{1,64}$/;
+const MASKED_EMAIL_LOCAL_RE = /^[A-Za-z0-9._%+-]{1,3}\*{3}[A-Za-z0-9._%+-]{0,2}$/;
+const EMAIL_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/;
+const PLAIN_NON_EMAIL_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const MASKED_NON_EMAIL_RE = /^[A-Za-z0-9._-]{1,3}\*{3}[A-Za-z0-9._-]{0,2}$/;
+const SIGNED_IN_AS_RE = /\bSigned\s+in\s+as\s+([^\s()]+)(?=\s|\(|$)/i;
 
 const NEEDS_LOGIN_RE =
   /(please (log ?in|sign ?in)|run:? ?`?agy (acp )?--?login`?|no supported non-interactive auth method|not (logged|signed) in|unauthori[sz]ed|unauthenticated|login required|auth(?:entication)? required|token expired|invalid_grant)/i;
@@ -85,6 +108,73 @@ function sanitizeLabel(raw: unknown, maxLen: number): string | null {
   if (typeof raw !== "string") return null;
   const cleaned = raw.replace(ASCII_CONTROL_RE, "").trim().slice(0, maxLen).trim();
   return cleaned ? cleaned : null;
+}
+
+function maskSegment(segment: string): string {
+  if (segment.length <= 2) return `${segment.slice(0, 1)}***`;
+  if (segment.length <= 5) return `${segment.slice(0, 2)}***`;
+  return `${segment.slice(0, 3)}***${segment.slice(-2)}`;
+}
+
+/**
+ * #6115 — Strictly mask an Antigravity login account identifier (idempotent).
+ * Never returns plaintext emails, control characters, oversized strings, or token-like values.
+ */
+export function maskAgyAccount(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  if (HAS_ASCII_CONTROL_RE.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (LIKELY_TOKEN_RE.test(trimmed)) return null;
+
+  const at = trimmed.indexOf("@");
+  if (at >= 0) {
+    if (trimmed.length > MAX_RAW_EMAIL_LEN) return null;
+    if (at === 0 || at !== trimmed.lastIndexOf("@")) return null;
+    const local = trimmed.slice(0, at);
+    const domain = trimmed.slice(at + 1).toLowerCase();
+    if (!EMAIL_DOMAIN_RE.test(domain)) return null;
+
+    if (local.includes("*")) {
+      if (!MASKED_EMAIL_LOCAL_RE.test(local)) return null;
+      const alreadyMasked = `${local}@${domain}`;
+      return alreadyMasked.length <= MAX_ACCOUNT_LEN ? alreadyMasked : null;
+    }
+
+    if (!PLAIN_EMAIL_LOCAL_RE.test(local)) return null;
+    const masked = `${maskSegment(local)}@${domain}`;
+    return masked.length <= MAX_ACCOUNT_LEN ? masked : null;
+  }
+
+  if (trimmed.length > MAX_ACCOUNT_LEN) return null;
+  if (LONG_OPAQUE_TOKEN_RE.test(trimmed)) return null;
+
+  if (trimmed.includes("*")) {
+    return MASKED_NON_EMAIL_RE.test(trimmed) ? trimmed : null;
+  }
+  if (!PLAIN_NON_EMAIL_RE.test(trimmed)) return null;
+  const masked = maskSegment(trimmed);
+  return masked.length <= MAX_ACCOUNT_LEN ? masked : null;
+}
+
+/**
+ * Pure parser for `agy login --status` output (`Signed in as <account> (...)`).
+ * Tolerates keyring warnings on stderr/stdout and immediately masks at the source.
+ */
+export function parseAgyLoginStatusOutput(out: AgyUsageRunOutput): string | null {
+  if (out.timedOut) return null;
+  if (out.status !== null && out.status !== 0) return null;
+  const combined = `${out.stdout ?? ""}\n${out.stderr ?? ""}`;
+  for (const rawLine of combined.split(/\r?\n/)) {
+    const line = rawLine.replace(ANSI_ESCAPE_RE, "").trim();
+    if (!line) continue;
+    const match = SIGNED_IN_AS_RE.exec(line);
+    if (!match?.[1]) continue;
+    const candidate = match[1].replace(/[.,;:]+$/, "");
+    const masked = maskAgyAccount(candidate);
+    if (masked) return masked;
+  }
+  return null;
 }
 
 function normalizeResetAt(raw: unknown): string | null {
@@ -145,10 +235,14 @@ export function projectAgyQuotaForModel(
   snapshot: AgyQuotaSnapshot,
   currentModel?: string,
 ): AgyQuotaSnapshot {
+  const accountField = snapshot.account !== undefined
+    ? { account: snapshot.status === "needs_login" ? null : snapshot.account }
+    : {};
   if (snapshot.status !== "ok" || snapshot.groups.length === 0) {
     return {
       status: snapshot.status,
       observed_at: snapshot.observed_at,
+      ...accountField,
       groups: [],
       active_group: null,
       weekly_remaining_pct: null,
@@ -163,6 +257,7 @@ export function projectAgyQuotaForModel(
   return {
     status: "ok",
     observed_at: snapshot.observed_at,
+    ...accountField,
     groups: snapshot.groups.map((g) => ({
       name: g.name,
       buckets: g.buckets.map((b) => ({ ...b })),
@@ -382,19 +477,38 @@ export function runAgyUsageCommand(
   });
 }
 
-/** Single async quota probe. Never throws; any unexpected failure degrades to `unavailable`. */
+/** Single async quota + masked login account probe. Never throws; any unexpected failure degrades safely. */
 export async function probeAgyQuota(deps: AgyQuotaProbeDeps = {}): Promise<AgyQuotaSnapshot> {
   const nowMs = (deps.now ?? Date.now)();
   const bin = deps.binary ?? agyBinary();
   const timeoutMs = Math.max(500, Math.min(AGY_QUOTA_MAX_TIMEOUT_MS, deps.timeoutMs ?? AGY_QUOTA_DEFAULT_TIMEOUT_MS));
+  const loginTimeoutMs = Math.max(
+    500,
+    Math.min(
+      AGY_LOGIN_STATUS_MAX_TIMEOUT_MS,
+      deps.loginStatusTimeoutMs ?? deps.timeoutMs ?? AGY_LOGIN_STATUS_TIMEOUT_MS,
+    ),
+  );
   const run = deps.run ?? runAgyUsageCommand;
   let out: AgyUsageRunOutput;
   try {
     out = await run(bin, ["usage", "--json"], timeoutMs);
   } catch {
-    return emptyQuotaSnapshot("unavailable", new Date(nowMs).toISOString());
+    return { ...emptyQuotaSnapshot("unavailable", new Date(nowMs).toISOString()), account: null };
   }
-  return parseAgyUsageOutput(out, { currentModel: deps.currentModel, nowMs });
+  const quotaSnap = parseAgyUsageOutput(out, { currentModel: deps.currentModel, nowMs });
+  if (quotaSnap.status !== "ok") {
+    return { ...quotaSnap, account: null };
+  }
+
+  let account: string | null = null;
+  try {
+    const loginOut = await run(bin, ["login", "--status"], loginTimeoutMs);
+    account = parseAgyLoginStatusOutput(loginOut);
+  } catch {
+    account = null;
+  }
+  return { ...quotaSnap, account };
 }
 
 export interface AgyQuotaMonitorOptions {
@@ -429,6 +543,7 @@ function quotaSemanticSignature(s: AgyQuotaSnapshot | null): string {
   if (!s) return "";
   return JSON.stringify({
     status: s.status,
+    account: s.account ?? null,
     active_group: s.active_group,
     weekly_remaining_pct: s.weekly_remaining_pct,
     weekly_reset_at: s.weekly_reset_at,
@@ -457,7 +572,7 @@ export function createAgyQuotaMonitor(opts: AgyQuotaMonitorOptions = {}): AgyQuo
     return projectAgyQuotaForModel(cached, opts.getModel?.());
   };
 
-  const refresh = (refreshOpts?: { notifyOnChange?: boolean }): Promise<AgyQuotaSnapshot> => {
+  const refresh = (refreshOpts?: { notifyOnChange?: boolean; ignoreCachedAccount?: boolean }): Promise<AgyQuotaSnapshot> => {
     if (inflight) return inflight;
     const job = (async () => {
       const probeAt = now();
@@ -471,21 +586,34 @@ export function createAgyQuotaMonitor(opts: AgyQuotaMonitorOptions = {}): AgyQuo
           now: () => probeAt,
         });
       } catch {
-        fresh = emptyQuotaSnapshot("unavailable", new Date(probeAt).toISOString());
+        fresh = { ...emptyQuotaSnapshot("unavailable", new Date(probeAt).toISOString()), account: null };
       }
       lastRefreshCompletedAt = now();
 
       if (fresh.status === "ok") {
-        cached = fresh;
+        // When `agy login --status` transiently fails/times out on a routine refresh,
+        // preserve the previous masked account within the valid "ok" cache window.
+        // Account switch (`refreshAfterLogin`) always trusts the fresh probe result.
+        const hasFreshOkCache =
+          !refreshOpts?.ignoreCachedAccount
+          && cached?.status === "ok"
+          && typeof cached.account === "string"
+          && cached.account.length > 0
+          && lastOkAt > 0
+          && lastRefreshCompletedAt - lastOkAt <= staleCacheMaxAgeMs;
+        cached = (fresh.account === null || fresh.account === undefined) && hasFreshOkCache
+          ? { ...fresh, account: cached!.account }
+          : fresh;
         lastOkAt = lastRefreshCompletedAt;
       } else if (fresh.status === "needs_login") {
-        // Explicit logout/auth revocation always overrides cached quota immediately.
-        cached = fresh;
+        // Explicit logout/auth revocation always overrides cached quota and clears account immediately.
+        cached = { ...fresh, account: null };
         lastOkAt = 0;
       } else {
         // Transient timeout/error: retain recent valid "ok" cache within staleCacheMaxAgeMs (30m).
         const hasFreshOkCache =
-          cached?.status === "ok"
+          !refreshOpts?.ignoreCachedAccount
+          && cached?.status === "ok"
           && lastOkAt > 0
           && lastRefreshCompletedAt - lastOkAt <= staleCacheMaxAgeMs;
         if (!hasFreshOkCache) {
@@ -530,7 +658,7 @@ export function createAgyQuotaMonitor(opts: AgyQuotaMonitorOptions = {}): AgyQuo
       }
       lastRefreshCompletedAt = 0;
       lastReportedSig = "";
-      return refresh({ notifyOnChange: true });
+      return refresh({ notifyOnChange: true, ignoreCachedAccount: true });
     },
     start() {
       if (timer) return;
