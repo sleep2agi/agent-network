@@ -860,7 +860,11 @@ function buildLiveOwnedChildEnv(): Record<string, string> {
 
 try {
   loadNodeSecrets(nodeSecretsDir, process.env, {
-    explicitConfigKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
+    explicitConfigKeys: fileConfig.env && typeof fileConfig.env === "object"
+      ? Object.entries(fileConfig.env)
+          .filter(([k, v]) => !(v && typeof v === "object" && (v as { _envRef?: unknown })._envRef === k))
+          .map(([k]) => k)
+      : [],
     log: (line) => console.log(line),
   });
   // #5675 PR-3 — capture startup outer env keys (before scoped secrets & config.env cross-name _envRef)
