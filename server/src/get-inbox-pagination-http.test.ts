@@ -11,7 +11,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createNetworkTokenForNode, register } from "./auth.js";
 import { db } from "./db.js";
-import { decodeInboxCursor, encodeInboxCursor, INBOX_CURSOR_VERSION } from "./inbox-cursor.js";
+import { decodeInboxCursor, encodeInboxCursor, INBOX_CURSOR_VERSION, INBOX_HUMAN_CURSOR_VERSION } from "./inbox-cursor.js";
 
 const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 let server: ReturnType<typeof Bun.serve>;
@@ -165,15 +165,54 @@ afterAll(() => {
 });
 
 describe("#6111 inbox-cursor codec", () => {
-  test("encodes and decodes canonical v1 cursors and rejects malformed inputs", () => {
-    const encoded = encodeInboxCursor({ priorityRank: 1, createdAt: "2026-12-11 03:00:00", fifoId: 154 });
-    expect(decodeInboxCursor(encoded)).toEqual({ priorityRank: 1, createdAt: "2026-12-11 03:00:00", fifoId: 154 });
+  test("encodes and decodes canonical v1 (plain) and v2 (human_first) cursors and rejects malformed inputs", () => {
+    const encodedV1 = encodeInboxCursor({ priorityRank: 1, createdAt: "2026-12-11 03:00:00", fifoId: 154 });
+    expect(decodeInboxCursor(encodedV1)).toEqual({
+      kind: "plain",
+      priorityRank: 1,
+      createdAt: "2026-12-11 03:00:00",
+      fifoId: 154,
+    });
+    expect(encodeInboxCursor({ kind: "plain", priorityRank: 1, createdAt: "2026-12-11 03:00:00", fifoId: 154 })).toBe(encodedV1);
+
+    const encodedV2Bucket0 = encodeInboxCursor({
+      kind: "human_first",
+      bucket: 0,
+      priorityRank: 0,
+      createdAt: "2026-12-11 03:00:00",
+      fifoId: 42,
+    });
+    expect(decodeInboxCursor(encodedV2Bucket0)).toEqual({
+      kind: "human_first",
+      bucket: 0,
+      priorityRank: 0,
+      createdAt: "2026-12-11 03:00:00",
+      fifoId: 42,
+    });
+    const encodedV2Bucket1 = encodeInboxCursor({
+      kind: "human_first",
+      bucket: 1,
+      priorityRank: 2,
+      createdAt: "2026-12-11 03:00:00",
+      fifoId: 99,
+    });
+    expect(decodeInboxCursor(encodedV2Bucket1)).toEqual({
+      kind: "human_first",
+      bucket: 1,
+      priorityRank: 2,
+      createdAt: "2026-12-11 03:00:00",
+      fifoId: 99,
+    });
 
     const b64 = (v: unknown) => Buffer.from(JSON.stringify(v), "utf8").toString("base64url");
     expect(decodeInboxCursor("")).toBeNull();
     expect(decodeInboxCursor("not-valid-base64!")).toBeNull();
     expect(decodeInboxCursor("a".repeat(600))).toBeNull();
-    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION + 1, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION + 1, 0, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 0, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION, 2, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION, -1, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
     expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 3, "2026-12-11 03:00:00", 1]))).toBeNull();
     expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 1, "", 1]))).toBeNull();
     expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 1, "2026-12-11 03:00:00", 0]))).toBeNull();
@@ -396,47 +435,86 @@ describe("#6111 get_inbox head-of-line fix (types[], message_id, cursor)", () =>
     }
   });
 
-  test("human_first regression: promotes authenticated human task past >100 replies, respects types[], and cursor does not skip head rows", async () => {
+  test("human_first mixed full traversal: promoted rows buried behind ordinary rows paginate to completion with 0 duplicates and 0 omissions", async () => {
+    const humanMeta = (n: number) => JSON.stringify({
+      auth_origin: "user",
+      source: "dashboard-chat",
+      client_request_id: `dreq_${n.toString(16).padStart(32, "0")}`,
+    });
+    const ordinaryIds: string[] = [];
+    const humanMidId = `hf_human_mid_${stamp}`;
+    const humanTailId = `hf_human_tail_${stamp}`;
+
     db.transaction(() => {
-      for (let i = 0; i < 120; i++) {
-        insertInboxRow({
-          id: `hf_reply_${String(i).padStart(3, "0")}`,
-          type: "reply",
-          priority: "high",
-          createdAt: "2026-12-01 00:00:00",
-        });
+      for (let i = 0; i < 60; i++) {
+        const id = `hf_reply_${String(i).padStart(3, "0")}`;
+        insertInboxRow({ id, type: "reply", priority: "high", createdAt: "2026-12-01 00:00:00" });
+        ordinaryIds.push(id);
       }
       insertInboxRow({
-        id: `hf_human_${stamp}`,
+        id: humanMidId,
+        type: "broadcast",
+        priority: "high",
+        content: "urgent human broadcast buried at #61",
+        createdAt: "2026-12-01 12:00:00",
+        metaJson: humanMeta(1),
+      });
+      for (let i = 60; i < 120; i++) {
+        const id = `hf_reply_${String(i).padStart(3, "0")}`;
+        insertInboxRow({ id, type: "reply", priority: "high", createdAt: "2026-12-02 00:00:00" });
+        ordinaryIds.push(id);
+      }
+      insertInboxRow({
+        id: humanTailId,
         taskId: `hf_human_task_${stamp}`,
         type: "task",
         priority: "normal",
-        content: "urgent human dashboard request",
+        content: "urgent human dashboard request at #122",
         createdAt: "2026-12-11 03:30:00",
-        metaJson: JSON.stringify({
-          auth_origin: "user",
-          source: "dashboard-chat",
-          client_request_id: "dreq_0123456789abcdef0123456789abcdef",
-        }),
+        metaJson: humanMeta(2),
       });
     });
 
-    const page1 = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 10, human_first: true });
-    expect(page1.ok).toBe(true);
-    expect(page1.total_pending).toBe(121);
-    expect(page1.has_more).toBe(true);
-    expect(page1.human_inbox).toEqual({ version: 1, mode: "metadata-keyset", examined: 121 });
-    expect(page1.messages).toHaveLength(10);
-    expect(page1.messages[0].id).toBe(`hf_human_${stamp}`);
-    expect(page1.messages[1].id).toBe("hf_reply_000");
-    expect(page1.messages[9].id).toBe("hf_reply_008");
-    expect(typeof page1.next_cursor).toBe("string");
+    const expectedTotalOrder = [humanMidId, humanTailId, ...ordinaryIds];
+    const collected: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    while (true) {
+      pages++;
+      const page = await callTool(nodeAToken, "get_inbox", {
+        alias: NODE_A,
+        limit: 10,
+        human_first: true,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(page.ok).toBe(true);
+      expect(page.total_pending).toBe(122);
+      expect(page.human_inbox?.version).toBe(1);
+      expect(page.human_inbox?.mode).toBe("metadata-keyset");
+      if (pages === 1) {
+        expect(page.human_inbox.examined).toBe(122);
+        expect(page.messages).toHaveLength(10);
+        expect(page.messages[0].id).toBe(humanMidId);
+        expect(page.messages[1].id).toBe(humanTailId);
+        expect(page.messages[2].id).toBe("hf_reply_000");
+        expect(page.messages[9].id).toBe("hf_reply_007");
+      } else if (pages === 2) {
+        expect(page.messages[0].id).toBe("hf_reply_008");
+      }
+      collected.push(...page.messages.map((m: any) => m.id));
+      if (!page.has_more) {
+        expect(page.next_cursor).toBeNull();
+        break;
+      }
+      expect(typeof page.next_cursor).toBe("string");
+      cursor = page.next_cursor;
+      expect(pages).toBeLessThan(20);
+    }
 
-    // Continuing with next_cursor must start at hf_reply_009 (no skipped head rows).
-    const page2 = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 10, cursor: page1.next_cursor });
-    expect(page2.ok).toBe(true);
-    expect(page2.messages[0].id).toBe("hf_reply_009");
-    expect(page2.human_inbox).toBeUndefined();
+    expect(pages).toBe(13);
+    expect(collected).toHaveLength(122);
+    expect(new Set(collected).size).toBe(122);
+    expect(collected).toEqual(expectedTotalOrder);
 
     // Combining human_first + types=["task"] filters scan and result to task rows only.
     const humanTasksOnly = await callTool(nodeAToken, "get_inbox", {
@@ -450,7 +528,241 @@ describe("#6111 get_inbox head-of-line fix (types[], message_id, cursor)", () =>
     expect(humanTasksOnly.has_more).toBe(false);
     expect(humanTasksOnly.next_cursor).toBeNull();
     expect(humanTasksOnly.human_inbox).toEqual({ version: 1, mode: "metadata-keyset", examined: 1 });
-    expect(humanTasksOnly.messages.map((m: any) => m.id)).toEqual([`hf_human_${stamp}`]);
+    expect(humanTasksOnly.messages.map((m: any) => m.id)).toEqual([humanTailId]);
+  });
+
+  test("human_first all-promoted first page (promoted_count >= limit): traverses all promoted and ordinary rows with 0 duplicates and 0 omissions", async () => {
+    const humanMeta = (n: number) => JSON.stringify({
+      auth_origin: "user",
+      source: "dashboard-chat",
+      client_request_id: `dreq_${(0x1000 + n).toString(16).padStart(32, "0")}`,
+    });
+
+    // Case A: promoted_count (25) > limit (10), interspersed with 40 ordinary rows across priorities.
+    const expectedHuman: string[] = [];
+    const expectedOrdinary: string[] = [];
+    db.transaction(() => {
+      // High-priority interspersed (12 human + 15 ordinary, same-second inverse IDs on human rows to verify FIFO)
+      for (let i = 12; i >= 1; i--) {
+        const hId = `h_hi_${String(i).padStart(3, "0")}`;
+        insertInboxRow({
+          id: hId,
+          taskId: `ht_hi_${i}`,
+          type: "task",
+          priority: "high",
+          createdAt: "2026-12-01 00:00:00",
+          metaJson: humanMeta(100 + i),
+        });
+        expectedHuman.push(hId);
+        const oId = `o_hi_${String(12 - i).padStart(3, "0")}`;
+        insertInboxRow({ id: oId, type: "reply", priority: "high", createdAt: "2026-12-01 00:00:00" });
+        expectedOrdinary.push(oId);
+      }
+      for (let i = 12; i < 15; i++) {
+        const oId = `o_hi_${String(i).padStart(3, "0")}`;
+        insertInboxRow({ id: oId, type: "reply", priority: "high", createdAt: "2026-12-01 01:00:00" });
+        expectedOrdinary.push(oId);
+      }
+      // Normal-priority interspersed (13 human + 20 ordinary)
+      for (let i = 0; i < 20; i++) {
+        const oId = `o_norm_${String(i).padStart(3, "0")}`;
+        insertInboxRow({ id: oId, type: "message", priority: "normal", createdAt: "2026-12-02 00:00:00" });
+        expectedOrdinary.push(oId);
+        if (i < 13) {
+          const hId = `h_norm_${String(i).padStart(3, "0")}`;
+          insertInboxRow({
+            id: hId,
+            type: i % 2 === 0 ? "task" : "broadcast",
+            priority: "normal",
+            createdAt: "2026-12-02 00:00:00",
+            metaJson: humanMeta(200 + i),
+          });
+          expectedHuman.push(hId);
+        }
+      }
+      // Low-priority tail (5 ordinary)
+      for (let i = 0; i < 5; i++) {
+        const oId = `o_low_${String(i).padStart(3, "0")}`;
+        insertInboxRow({ id: oId, type: "reply", priority: "low", createdAt: "2026-12-03 00:00:00" });
+        expectedOrdinary.push(oId);
+      }
+    });
+
+    const expectedAll = [...expectedHuman, ...expectedOrdinary];
+    expect(expectedAll).toHaveLength(65);
+
+    const collected: string[] = [];
+    let cursor: string | undefined;
+    let firstPageCursor = "";
+    let firstPageIds: string[] = [];
+    let pages = 0;
+    while (true) {
+      pages++;
+      const page = await callTool(nodeAToken, "get_inbox", {
+        alias: NODE_A,
+        limit: 10,
+        human_first: true,
+        ...(cursor ? { cursor } : {}),
+      });
+      expect(page.ok).toBe(true);
+      expect(page.total_pending).toBe(65);
+      if (pages === 1) {
+        // First page is 100% promoted rows and MUST have has_more=true and non-null next_cursor.
+        expect(page.messages).toHaveLength(10);
+        expect(page.messages.every((m: any) => m.id.startsWith("h_"))).toBe(true);
+        expect(page.has_more).toBe(true);
+        expect(typeof page.next_cursor).toBe("string");
+        firstPageCursor = page.next_cursor;
+        firstPageIds = page.messages.map((m: any) => m.id);
+      }
+      collected.push(...page.messages.map((m: any) => m.id));
+      if (!page.has_more) {
+        expect(page.next_cursor).toBeNull();
+        break;
+      }
+      expect(typeof page.next_cursor).toBe("string");
+      cursor = page.next_cursor;
+      expect(pages).toBeLessThan(15);
+    }
+
+    expect(pages).toBe(7);
+    expect(collected).toHaveLength(65);
+    expect(new Set(collected).size).toBe(65);
+    expect(collected).toEqual(expectedAll);
+
+    // Mid-stream ACK stability during human_first bucket-0 -> bucket-1 traversal:
+    // ACK all 10 rows from page 1, then resume from firstPageCursor; must visit remaining 55 rows with 0 drops/duplicates.
+    for (const id of firstPageIds) {
+      const ack = await callTool(nodeAToken, "ack_inbox", { alias: NODE_A, message_id: id });
+      expect(ack.ok).toBe(true);
+    }
+    const resumed: string[] = [];
+    let rCur: string | undefined = firstPageCursor;
+    let rPages = 0;
+    while (rCur) {
+      rPages++;
+      const p = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 10, human_first: true, cursor: rCur });
+      expect(p.ok).toBe(true);
+      expect(p.total_pending).toBe(55);
+      resumed.push(...p.messages.map((m: any) => m.id));
+      if (!p.has_more) {
+        expect(p.next_cursor).toBeNull();
+        break;
+      }
+      expect(typeof p.next_cursor).toBe("string");
+      rCur = p.next_cursor;
+      expect(rPages).toBeLessThan(15);
+    }
+    expect(resumed).toEqual(expectedAll.slice(10));
+
+    // Case B: exact boundary promoted_count === limit (10 human + 15 ordinary, limit=10).
+    clearInbox();
+    const bHuman: string[] = [];
+    const bOrdinary: string[] = [];
+    db.transaction(() => {
+      for (let i = 0; i < 15; i++) {
+        const oId = `eq_ord_${String(i).padStart(3, "0")}`;
+        insertInboxRow({ id: oId, type: "reply", priority: "high", createdAt: "2026-12-01 00:00:00" });
+        bOrdinary.push(oId);
+        if (i < 10) {
+          const hId = `eq_hum_${String(i).padStart(3, "0")}`;
+          insertInboxRow({
+            id: hId,
+            type: "task",
+            priority: "normal",
+            createdAt: "2026-12-02 00:00:00",
+            metaJson: humanMeta(500 + i),
+          });
+          bHuman.push(hId);
+        }
+      }
+    });
+    const bCollected: string[] = [];
+    let bCur: string | undefined;
+    let bPages = 0;
+    while (true) {
+      bPages++;
+      const p = await callTool(nodeAToken, "get_inbox", {
+        alias: NODE_A,
+        limit: 10,
+        human_first: true,
+        ...(bCur ? { cursor: bCur } : {}),
+      });
+      expect(p.ok).toBe(true);
+      expect(p.total_pending).toBe(25);
+      if (bPages === 1) {
+        expect(p.messages.map((m: any) => m.id)).toEqual(bHuman);
+        expect(p.has_more).toBe(true);
+        expect(typeof p.next_cursor).toBe("string");
+      }
+      bCollected.push(...p.messages.map((m: any) => m.id));
+      if (!p.has_more) {
+        expect(p.next_cursor).toBeNull();
+        break;
+      }
+      bCur = p.next_cursor;
+      expect(bPages).toBeLessThan(10);
+    }
+    expect(bPages).toBe(3);
+    expect(bCollected).toEqual([...bHuman, ...bOrdinary]);
+    expect(new Set(bCollected).size).toBe(25);
+
+    // Case C: exact boundary promoted_count === limit with 0 ordinary rows (10 human, 0 ordinary, limit=10).
+    clearInbox();
+    db.transaction(() => {
+      for (let i = 0; i < 10; i++) {
+        insertInboxRow({
+          id: `only_hum_${String(i).padStart(3, "0")}`,
+          type: "task",
+          priority: "normal",
+          createdAt: "2026-12-02 00:00:00",
+          metaJson: humanMeta(600 + i),
+        });
+      }
+    });
+    const onlyHumPage = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 10, human_first: true });
+    expect(onlyHumPage.ok).toBe(true);
+    expect(onlyHumPage.total_pending).toBe(10);
+    expect(onlyHumPage.messages).toHaveLength(10);
+    expect(onlyHumPage.has_more).toBe(false);
+    expect(onlyHumPage.next_cursor).toBeNull();
+  });
+
+  test("cursor mode mismatch between plain (v1) and human_first (v2) returns explicit invalid_cursor", async () => {
+    db.transaction(() => {
+      for (let i = 0; i < 15; i++) {
+        insertInboxRow({ id: `mix_ord_${String(i).padStart(3, "0")}`, type: "reply", priority: "high", createdAt: "2026-12-01 00:00:00" });
+      }
+      insertInboxRow({
+        id: `mix_hum_${stamp}`,
+        type: "task",
+        priority: "normal",
+        createdAt: "2026-12-02 00:00:00",
+        metaJson: JSON.stringify({
+          auth_origin: "user",
+          source: "dashboard-chat",
+          client_request_id: "dreq_fedcba9876543210fedcba9876543210",
+        }),
+      });
+    });
+
+    const plainP1 = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 5 });
+    expect(plainP1.ok).toBe(true);
+    expect(typeof plainP1.next_cursor).toBe("string");
+
+    const humanP1 = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 5, human_first: true });
+    expect(humanP1.ok).toBe(true);
+    expect(typeof humanP1.next_cursor).toBe("string");
+
+    // Passing v2 human_first cursor without human_first (or with human_first=false) -> invalid_cursor.
+    const mismatchToPlain1 = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 5, cursor: humanP1.next_cursor });
+    expect(mismatchToPlain1).toEqual({ ok: false, error: "invalid_cursor" });
+    const mismatchToPlain2 = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 5, human_first: false, cursor: humanP1.next_cursor });
+    expect(mismatchToPlain2).toEqual({ ok: false, error: "invalid_cursor" });
+
+    // Passing v1 plain cursor with human_first=true -> invalid_cursor.
+    const mismatchToHuman = await callTool(nodeAToken, "get_inbox", { alias: NODE_A, limit: 5, human_first: true, cursor: plainP1.next_cursor });
+    expect(mismatchToHuman).toEqual({ ok: false, error: "invalid_cursor" });
   });
 
   test("tools/list exposes compact get_inbox schema with types, message_id, cursor", async () => {

@@ -5,8 +5,8 @@ import { memoRequest, requestClientIP } from "./request-memo.js";
 import { descriptionSummary } from "./node-attrs-validate.js";
 import { parseScheduledWorkOutcome, qualifyScheduledWorkOutcome, saveScheduledWorkOutcome } from "./scheduled-work-outcome.js";
 import { enqueueBroadcast } from "./broadcast-fanout.js";
-import { selectHumanInboxIds } from "./human-inbox.js";
-import { decodeInboxCursor, encodeInboxCursor, INBOX_MESSAGE_TYPES, type InboxCursor } from "./inbox-cursor.js";
+import { selectHumanFirstPage } from "./human-inbox.js";
+import { decodeInboxCursor, encodeInboxCursor, INBOX_MESSAGE_TYPES, type HumanFirstInboxCursor, type PlainInboxCursor } from "./inbox-cursor.js";
 import { hostSupervisorIdentityRows } from "./host-supervisor-identity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { markTaskActivity } from "./task-activity.js";
@@ -1880,11 +1880,25 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const readScope = resolveReadScope(effectiveNetId);
       if (readScope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: readScope.denied }) }] };
 
-      let parsedCursor: InboxCursor | null = null;
+      const isHumanFirst = Boolean(human_first);
+      let parsedPlainCursor: PlainInboxCursor | null = null;
+      let parsedHumanCursor: HumanFirstInboxCursor | null = null;
       if (cursor !== undefined) {
-        parsedCursor = decodeInboxCursor(cursor);
-        if (!parsedCursor) {
+        const decoded = decodeInboxCursor(cursor);
+        if (!decoded) {
           return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "invalid_cursor" }) }] };
+        }
+        // #6111: reject cursor-mode mismatches (plain v1 vs human_first v2) loudly rather than silently duplicating or skipping rows.
+        if (isHumanFirst) {
+          if (decoded.kind !== "human_first") {
+            return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "invalid_cursor" }) }] };
+          }
+          parsedHumanCursor = decoded;
+        } else {
+          if (decoded.kind !== "plain") {
+            return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "invalid_cursor" }) }] };
+          }
+          parsedPlainCursor = decoded;
         }
       }
 
@@ -1943,9 +1957,56 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const totalPending = Number(rows0?.cnt ?? 0);
       console.log(`[${ts()}] ${alias} → get_inbox: ${totalPending} pending messages`);
 
-      const scanParams: any[] = [alias];
-      const scanWhere = appendInboxFilters("FROM inbox WHERE session_name = ?1 AND acked = 0", scanParams, false);
-      const human = human_first && !parsedCursor ? selectHumanInboxIds(scanWhere, scanParams, effectiveLimit) : undefined;
+      const mapInboxRow = (row: any) => {
+        const { late, _priority_rank, _fifo_id, ...rest } = row;
+        const isLate = late === 1 || late === true;
+        return { ...rest, ...(isLate ? { late: true } : {}), meta: parseMetaJson(row.meta_json) };
+      };
+
+      if (isHumanFirst) {
+        const scanParams: any[] = [alias];
+        const scanWhere = appendInboxFilters("FROM inbox WHERE session_name = ?1 AND acked = 0", scanParams, false);
+        const humanPage = selectHumanFirstPage(scanWhere, scanParams, effectiveLimit, parsedHumanCursor ?? undefined);
+        let rows: any[] = [];
+        if (humanPage.selected.length > 0) {
+          const rowsParams: any[] = [alias];
+          let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
+             CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
+             CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
+             FROM inbox WHERE session_name = ?1 AND acked = 0`;
+          rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
+          const idPh = humanPage.selected.map((s) => { rowsParams.push(s.id); return `?${rowsParams.length}`; });
+          rowsSql += ` AND id IN (${idPh.join(",")})`;
+          const byId = new Map<string, any>();
+          for (const row of db.all(rowsSql, ...rowsParams)) byId.set(row.id, mapInboxRow(row));
+          rows = humanPage.selected.map((s) => byId.get(s.id)).filter(Boolean);
+        }
+        const lastSelected = humanPage.hasMore && humanPage.selected.length > 0
+          ? humanPage.selected[humanPage.selected.length - 1]!
+          : null;
+        const nextCursor = lastSelected
+          ? encodeInboxCursor({
+            kind: "human_first",
+            bucket: lastSelected.bucket,
+            priorityRank: lastSelected.priority_rank,
+            createdAt: lastSelected.created_at,
+            fifoId: lastSelected.fifo_id,
+          })
+          : null;
+        return {
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify({
+              ok: true,
+              messages: rows,
+              total_pending: totalPending,
+              has_more: humanPage.hasMore,
+              next_cursor: nextCursor,
+              human_inbox: { version: 1, mode: "metadata-keyset", examined: humanPage.examined },
+            }),
+          }],
+        };
+      }
 
       const rowsParams: any[] = [alias];
       let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
@@ -1955,16 +2016,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
          ${INBOX_FIFO_COL} AS _fifo_id
          FROM inbox WHERE session_name = ?1 AND acked = 0`;
       rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
-      if (parsedCursor) {
+      if (parsedPlainCursor) {
         const n = rowsParams.length + 1;
         rowsSql += ` AND (${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}) > (?${n}, ?${n + 1}, ?${n + 2})`;
-        rowsParams.push(parsedCursor.priorityRank, parsedCursor.createdAt, parsedCursor.fifoId);
+        rowsParams.push(parsedPlainCursor.priorityRank, parsedPlainCursor.createdAt, parsedPlainCursor.fifoId);
       }
-      if (human?.ids.length) {
-        const placeholders = human.ids.map((id) => { rowsParams.push(id); return `?${rowsParams.length}`; });
-        rowsSql += ` ORDER BY CASE WHEN id IN (${placeholders.join(",")}) THEN 0 ELSE 1 END,`;
-      } else rowsSql += " ORDER BY";
-      rowsSql += ` ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}
+      rowsSql += ` ORDER BY ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}
          LIMIT ?${rowsParams.length + 1}`;
       rowsParams.push(effectiveLimit + 1);
       const fetched = db.all(rowsSql, ...rowsParams);
@@ -1973,28 +2030,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
       let nextCursor: string | null = null;
       if (hasMore && pageRaw.length > 0) {
-        const promotedSet = human?.ids.length ? new Set(human.ids) : null;
-        let anchor: any = null;
-        for (let i = pageRaw.length - 1; i >= 0; i--) {
-          if (!promotedSet || !promotedSet.has(pageRaw[i].id)) {
-            anchor = pageRaw[i];
-            break;
-          }
-        }
-        if (anchor) {
-          const rank = Number(anchor._priority_rank);
-          const fifoId = Number(anchor._fifo_id);
-          if ((rank === 0 || rank === 1 || rank === 2) && Number.isSafeInteger(fifoId) && fifoId >= 1) {
-            nextCursor = encodeInboxCursor({ priorityRank: rank, createdAt: String(anchor.created_at), fifoId });
-          }
+        const anchor = pageRaw[pageRaw.length - 1]!;
+        const rank = Number(anchor._priority_rank);
+        const fifoId = Number(anchor._fifo_id);
+        if ((rank === 0 || rank === 1 || rank === 2) && Number.isSafeInteger(fifoId) && fifoId >= 1) {
+          nextCursor = encodeInboxCursor({ kind: "plain", priorityRank: rank, createdAt: String(anchor.created_at), fifoId });
         }
       }
 
-      const rows = pageRaw.map((row: any) => {
-        const { late, _priority_rank, _fifo_id, ...rest } = row;
-        const isLate = late === 1 || late === true;
-        return { ...rest, ...(isLate ? { late: true } : {}), meta: parseMetaJson(row.meta_json) };
-      });
+      const rows = pageRaw.map(mapInboxRow);
 
       return {
         content: [{
@@ -2005,7 +2049,6 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             total_pending: totalPending,
             has_more: hasMore,
             next_cursor: nextCursor,
-            ...(human ? { human_inbox: { version: 1, mode: "metadata-keyset", examined: human.examined } } : {}),
           }),
         }],
       };
