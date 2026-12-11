@@ -5,7 +5,8 @@ import { memoRequest, requestClientIP } from "./request-memo.js";
 import { descriptionSummary } from "./node-attrs-validate.js";
 import { parseScheduledWorkOutcome, qualifyScheduledWorkOutcome, saveScheduledWorkOutcome } from "./scheduled-work-outcome.js";
 import { enqueueBroadcast } from "./broadcast-fanout.js";
-import { selectHumanInboxIds } from "./human-inbox.js";
+import { selectHumanFirstPage } from "./human-inbox.js";
+import { decodeInboxCursor, encodeInboxCursor, INBOX_MESSAGE_TYPES, type HumanFirstInboxCursor, type PlainInboxCursor } from "./inbox-cursor.js";
 import { hostSupervisorIdentityRows } from "./host-supervisor-identity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { markTaskActivity } from "./task-activity.js";
@@ -1868,43 +1869,189 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       limit: z.number().min(1).max(100).optional().default(10),
       network_id: z.string().max(200).optional(),
       human_first: z.boolean().optional(),
+      types: z.array(z.enum(INBOX_MESSAGE_TYPES)).optional(),
+      message_id: z.string().optional(),
+      cursor: z.string().optional(),
     },
-    async ({ alias, limit, network_id: netId, human_first }) => {
+    async ({ alias, limit, network_id: netId, human_first, types, message_id, cursor }) => {
       const effectiveNetId = getNetworkId(netId);
       const recipient = resolveInboxCaller(alias, { tokenId: callerTokenId, userId: enforceUserId, networkId: effectiveNetId, nodeToken: callerTokenIsNetwork, identityRejected: callerIdentityRejected });
       if (!recipient.ok) return { content: [{ type: "text" as const, text: JSON.stringify(recipient) }] };
       alias = recipient.alias;
       const readScope = resolveReadScope(effectiveNetId);
       if (readScope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: readScope.denied }) }] };
+
+      const isHumanFirst = Boolean(human_first);
+      let parsedPlainCursor: PlainInboxCursor | null = null;
+      let parsedHumanCursor: HumanFirstInboxCursor | null = null;
+      if (cursor !== undefined) {
+        const decoded = decodeInboxCursor(cursor);
+        if (!decoded) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "invalid_cursor" }) }] };
+        }
+        // #6111: reject cursor-mode mismatches (plain v1 vs human_first v2) loudly rather than silently duplicating or skipping rows.
+        if (isHumanFirst) {
+          if (decoded.kind !== "human_first") {
+            return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "invalid_cursor" }) }] };
+          }
+          parsedHumanCursor = decoded;
+        } else {
+          if (decoded.kind !== "plain") {
+            return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "invalid_cursor" }) }] };
+          }
+          parsedPlainCursor = decoded;
+        }
+      }
+
+      const effectiveLimit = Math.min(100, Math.max(1, Math.floor(limit ?? 10)));
+      const typeFilter = types && types.length > 0 ? [...new Set(types)] : null;
+      const hasMessageId = message_id !== undefined;
+      const targetMessageId = hasMessageId ? message_id.trim() : "";
+
+      // #6111: shared SQL filter builder for COUNT(*), human_first scan, and page SELECT.
+      const appendInboxFilters = (sql: string, params: any[], includeMessageId: boolean): string => {
+        let out = addReadScope(sql, params, readScope);
+        if (typeFilter) {
+          const ph = typeFilter.map((t) => { params.push(t); return `?${params.length}`; });
+          out += ` AND type IN (${ph.join(",")})`;
+        }
+        if (includeMessageId && hasMessageId) {
+          params.push(targetMessageId);
+          const p = `?${params.length}`;
+          out += ` AND (id = ${p} OR (type = 'task' AND task_id = ${p}))`;
+        }
+        return out;
+      };
+
+      const INBOX_PRIORITY_RANK_SQL = "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END";
+      const INBOX_FIFO_COL = "rowid";
+
+      if (hasMessageId) {
+        if (!targetMessageId || targetMessageId.length > 200) {
+          console.log(`[${ts()}] ${alias} → get_inbox: 0 pending messages`);
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify({ ok: true, messages: [], total_pending: 0, has_more: false, next_cursor: null }) }],
+          };
+        }
+        const directParams: any[] = [alias];
+        let directSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
+           CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
+           CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
+           FROM inbox WHERE session_name = ?1 AND acked = 0`;
+        directSql = appendInboxFilters(directSql, directParams, true);
+        directSql += ` ORDER BY created_at DESC, ${INBOX_FIFO_COL} DESC LIMIT 1`;
+        const directRows = db.all(directSql, ...directParams).map((row: any) => {
+          const { late, ...rest } = row;
+          const isLate = late === 1 || late === true;
+          return { ...rest, ...(isLate ? { late: true } : {}), meta: parseMetaJson(row.meta_json) };
+        });
+        console.log(`[${ts()}] ${alias} → get_inbox: ${directRows.length} pending messages`);
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify({ ok: true, messages: directRows, total_pending: directRows.length, has_more: false, next_cursor: null }) }],
+        };
+      }
+
       const countParams: any[] = [alias];
       let countSql = "SELECT COUNT(*) as cnt FROM inbox WHERE session_name = ?1 AND acked = 0";
-      countSql = addReadScope(countSql, countParams, readScope);
+      countSql = appendInboxFilters(countSql, countParams, false);
       const rows0 = db.get<{ cnt: number }>(countSql, ...countParams);
-      console.log(`[${ts()}] ${alias} → get_inbox: ${rows0?.cnt ?? 0} pending messages`);
-      const scanParams: any[] = [alias];
-      const scanWhere = addReadScope("FROM inbox WHERE session_name = ?1 AND acked = 0", scanParams, readScope);
-      const human = human_first ? selectHumanInboxIds(scanWhere, scanParams, limit) : undefined;
+      const totalPending = Number(rows0?.cnt ?? 0);
+      console.log(`[${ts()}] ${alias} → get_inbox: ${totalPending} pending messages`);
+
+      const mapInboxRow = (row: any) => {
+        const { late, _priority_rank, _fifo_id, ...rest } = row;
+        const isLate = late === 1 || late === true;
+        return { ...rest, ...(isLate ? { late: true } : {}), meta: parseMetaJson(row.meta_json) };
+      };
+
+      if (isHumanFirst) {
+        const scanParams: any[] = [alias];
+        const scanWhere = appendInboxFilters("FROM inbox WHERE session_name = ?1 AND acked = 0", scanParams, false);
+        const humanPage = selectHumanFirstPage(scanWhere, scanParams, effectiveLimit, parsedHumanCursor ?? undefined);
+        let rows: any[] = [];
+        if (humanPage.selected.length > 0) {
+          const rowsParams: any[] = [alias];
+          let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
+             CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
+             CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
+             FROM inbox WHERE session_name = ?1 AND acked = 0`;
+          rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
+          const idPh = humanPage.selected.map((s) => { rowsParams.push(s.id); return `?${rowsParams.length}`; });
+          rowsSql += ` AND id IN (${idPh.join(",")})`;
+          const byId = new Map<string, any>();
+          for (const row of db.all(rowsSql, ...rowsParams)) byId.set(row.id, mapInboxRow(row));
+          rows = humanPage.selected.map((s) => byId.get(s.id)).filter(Boolean);
+        }
+        const lastSelected = humanPage.hasMore && humanPage.selected.length > 0
+          ? humanPage.selected[humanPage.selected.length - 1]!
+          : null;
+        const nextCursor = lastSelected
+          ? encodeInboxCursor({
+            kind: "human_first",
+            bucket: lastSelected.bucket,
+            priorityRank: lastSelected.priority_rank,
+            createdAt: lastSelected.created_at,
+            fifoId: lastSelected.fifo_id,
+          })
+          : null;
+        return {
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify({
+              ok: true,
+              messages: rows,
+              total_pending: totalPending,
+              has_more: humanPage.hasMore,
+              next_cursor: nextCursor,
+              human_inbox: { version: 1, mode: "metadata-keyset", examined: humanPage.examined },
+            }),
+          }],
+        };
+      }
+
       const rowsParams: any[] = [alias];
       let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
          CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
-         CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
+         CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id,
+         ${INBOX_PRIORITY_RANK_SQL} AS _priority_rank,
+         ${INBOX_FIFO_COL} AS _fifo_id
          FROM inbox WHERE session_name = ?1 AND acked = 0`;
-      rowsSql = addReadScope(rowsSql, rowsParams, readScope);
-      if (human?.ids.length) {
-        const placeholders = human.ids.map((id) => { rowsParams.push(id); return `?${rowsParams.length}`; });
-        rowsSql += ` ORDER BY CASE WHEN id IN (${placeholders.join(",")}) THEN 0 ELSE 1 END,`;
-      } else rowsSql += " ORDER BY";
-      rowsSql += ` CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at, rowid
+      rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
+      if (parsedPlainCursor) {
+        const n = rowsParams.length + 1;
+        rowsSql += ` AND (${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}) > (?${n}, ?${n + 1}, ?${n + 2})`;
+        rowsParams.push(parsedPlainCursor.priorityRank, parsedPlainCursor.createdAt, parsedPlainCursor.fifoId);
+      }
+      rowsSql += ` ORDER BY ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}
          LIMIT ?${rowsParams.length + 1}`;
-      rowsParams.push(limit);
-      const rows = db.all(rowsSql, ...rowsParams).map((row: any) => {
-        const { late, ...rest } = row;
-        const isLate = late === 1 || late === true;
-        return { ...rest, ...(isLate ? { late: true } : {}), meta: parseMetaJson(row.meta_json) };
-      });
+      rowsParams.push(effectiveLimit + 1);
+      const fetched = db.all(rowsSql, ...rowsParams);
+      const hasMore = fetched.length > effectiveLimit;
+      const pageRaw = hasMore ? fetched.slice(0, effectiveLimit) : fetched;
+
+      let nextCursor: string | null = null;
+      if (hasMore && pageRaw.length > 0) {
+        const anchor = pageRaw[pageRaw.length - 1]!;
+        const rank = Number(anchor._priority_rank);
+        const fifoId = Number(anchor._fifo_id);
+        if ((rank === 0 || rank === 1 || rank === 2) && Number.isSafeInteger(fifoId) && fifoId >= 1) {
+          nextCursor = encodeInboxCursor({ kind: "plain", priorityRank: rank, createdAt: String(anchor.created_at), fifoId });
+        }
+      }
+
+      const rows = pageRaw.map(mapInboxRow);
 
       return {
-        content: [{ type: "text" as const, text: JSON.stringify({ ok: true, messages: rows, ...(human ? { human_inbox: { version: 1, mode: "metadata-keyset", examined: human.examined } } : {}) }) }],
+        content: [{
+          type: "text" as const,
+          text: JSON.stringify({
+            ok: true,
+            messages: rows,
+            total_pending: totalPending,
+            has_more: hasMore,
+            next_cursor: nextCursor,
+          }),
+        }],
       };
     }
   );

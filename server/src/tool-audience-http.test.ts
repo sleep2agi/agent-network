@@ -261,7 +261,12 @@ describe("bytes per role (#476 ceilings stay meaningful per role)", () => {
   // Node-only schema addition (user unchanged 60,023 B); existing LLM-facing report_status descriptions
   // stay untouched (claude-code calls report_status directly). Measured delta: +203 B
   // (node 65,178 -> 65,381 B; all 90,223 -> 90,426 B). Budget only this measured addition (~170 B margin).
-  const CEILINGS = { node: 65_550, user: 60_500, all: 90_600 } as const;
+  // 2026-12-11 — #6111 adds 3 bare optional parameters (`types`, `message_id`, `cursor`, no `.describe()`,
+  // length checks enforced in handler) to `get_inbox` (audience: both) to fix 100-item head-of-line blocking.
+  // Measured delta: +155 B (node 65,066 -> 65,221 B, ceiling unchanged 65,550 / 329 B margin;
+  // user 59,932 -> 60,087 B, ceiling unchanged 60,500 / 413 B margin; all 90,515 -> 90,670 B,
+  // main had only 85 B headroom left on `all` so only `all` bumps 90,600 -> 90,800 with 130 B margin).
+  const CEILINGS = { node: 65_550, user: 60_500, all: 90_800 } as const;
   const MARGIN_FLOOR = 100;
   test("node / user / all", async () => {
     const node = await listTools(T.node_normal);

@@ -187,6 +187,8 @@ run_pg_tests_rc anet_node_adoption_test src/node-daemon-bindings.test.ts
 run_pg_tests_rc anet_side_thread_test src/side-thread-command-transport.test.ts
 run_pg_tests_rc anet_evidence_test src/task-consumption.test.ts
 run_pg_tests_rc anet_acl_dm_test src/agent-acl-slice3-http.test.ts
+# #6111: get_inbox 队头阻塞修复（types[] 过滤、message_id 精确直取、keyset cursor 分页、跨节点/跨租户隔离、human_first 回归）—— 在真 PostgreSQL 上。
+run_pg_tests_rc anet_get_inbox_paging_test src/get-inbox-pagination-http.test.ts
 # #563: a granted member sees the whole timeline of a node they can see (addAgentTimelineScope — NOT IN subqueries
 # and reused ?N placeholders) — on real PostgreSQL rows.
 run_pg_tests_rc anet_acl_timeline_test src/agent-acl-http.test.ts
