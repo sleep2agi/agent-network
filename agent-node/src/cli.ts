@@ -348,6 +348,7 @@ import {
   type HotSecretController,
 } from "./runtime/hot-secrets.js";
 import { createCodexSessionManager } from "./runtime/codex-app-server/session-manager";
+import { closeCodexAppServerRuntime } from "./runtime/codex-app-server/shutdown";
 import { buildGrokChildEnv } from "./runtime/grok-child-env";
 import {
   collectKnownCredentialValues,
@@ -3749,6 +3750,32 @@ if (rawCodexPending !== undefined) {
 const codexAppServerSessionManager = createCodexSessionManager<
   import("./runtime/codex-app-server/runtime").CodexAppServerRuntimeSession
 >();
+const inFlightCodexOwnedProcs = new Set<import("node:child_process").ChildProcess>();
+function trackCodexOwnedProc(proc: import("node:child_process").ChildProcess): void {
+  inFlightCodexOwnedProcs.add(proc);
+  proc.once("exit", () => { inFlightCodexOwnedProcs.delete(proc); });
+  proc.once("close", () => { inFlightCodexOwnedProcs.delete(proc); });
+}
+async function closeCodexAppServerOnExit(reason: string): Promise<void> {
+  await closeCodexAppServerRuntime({
+    reason,
+    sharedServerUrl: codexAppServerUrl,
+    sessionManager: codexAppServerSessionManager,
+    takeSideThreadSession: () => {
+      const ownedSide = sideThreadOwnedSession;
+      sideThreadOwnedSession = null;
+      return ownedSide;
+    },
+    inFlightOwnedProcs: inFlightCodexOwnedProcs,
+    onBeforeClose: (session) => {
+      if (session.threadId) writebackCodexThread(session.threadId);
+    },
+    log,
+    warn,
+  }).catch((e: any) => {
+    warn(`[codex-app-server] runtime close failed (${reason}): ${e?.message || e}`);
+  });
+}
 function ownedSpawnStartGate(): { nodeId?: string; report: (text: string) => void } {
   return {
     nodeId: NODE_ID || undefined,
@@ -3796,6 +3823,7 @@ async function ensureCodexAppServerSession(): Promise<
       shouldStartQueued: (task) => queuedRowStillPendingOnHub(task.taskId),
       ownedFollowUpAdapter: turnReceiptLedger ? codexOwnedFollowUpAdapter() : undefined,
       onThread: (threadId) => writebackCodexThread(threadId),
+      onOwnedProcSpawned: (proc) => trackCodexOwnedProc(proc),
       onExit: (info) => {
         warn(`[codex-app-server] app-server exited code=${info.code} signal=${info.signal}; next turn will reopen`);
         if (openedRef) codexAppServerSessionManager.invalidate(openedRef);
@@ -9322,6 +9350,7 @@ async function processConfigUpdate(): Promise<void> {
       await Promise.allSettled([
         closeOpencodeRuntime("config restart_only"),
         closeAntigravityWarmRuntime("config restart_only"),
+        closeCodexAppServerOnExit("config restart_only"),
       ]);
       // 2026-10-31 —— 退出前写**持久标记**：退出码只有 8 bit、语义由接收方解释、且不持久。
       // wrapper 启动时读它，才知道「这次退出是按计划的」。
@@ -9577,6 +9606,7 @@ async function processConfigUpdate(): Promise<void> {
     await Promise.allSettled([
       closeOpencodeRuntime("config restart"),
       closeAntigravityWarmRuntime("config restart"),
+      closeCodexAppServerOnExit("config restart"),
     ]);
     writeRestartIntent(NODE_DIR, {
       reason: "apply_restart",
@@ -10785,6 +10815,7 @@ if (sideThreadsEnabled) {
         commhubToken: AUTH_TOKEN || undefined,
         codexHome: NODE_CODEX_HOME,
         nodeDir: nodeSecretsDir || NODE_DIR,
+        onOwnedProcSpawned: (proc) => trackCodexOwnedProc(proc),
         startGate: ownedSpawnStartGate(),
         log: (message) => log(`[side-thread-owned] ${message}`),
         warn: (message) => warn(`[side-thread-owned] ${message}`),
@@ -11122,14 +11153,13 @@ const shutdown = async () => {
   teamSkillsSync.stop();
   await localIpcServer?.stop().catch(() => {});
   sideThreadNodeRuntime?.close();
-  sideThreadOwnedSession?.client.close();
-  sideThreadOwnedSession?.proc?.kill("SIGTERM");
   log("shutting down...");
   await sourceForkWorker?.stop();
   await import('./runtime/daemon-provider-login.js').then(m => m.closeProviderLogins()).catch(() => {});
   await Promise.allSettled([
     closeOpencodeRuntime("signal shutdown"),
     closeAntigravityWarmRuntime("signal shutdown"),
+    closeCodexAppServerOnExit("signal shutdown"),
   ]);
   await grokCopresenceRuntimeSession?.close().catch((e: any) => {
     warn(`[grok-copresence] close failed: ${e?.message || e}`);
