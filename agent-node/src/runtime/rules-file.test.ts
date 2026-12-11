@@ -128,6 +128,58 @@ describe("门铃循环（#225 验收第 5 条：hub 塞路径也写不到别处�
     expect(logs).not.toContain("good-code");
   });
 
+  test("agy 登录：submit 成功后先 ack done 再异步触发 onAgyLoginSuccess 刷新回调，且回调异常不阻断 ack done", async () => {
+    const d = await tmpDir();
+    const order: string[] = [];
+    const hub = fakeHub([
+      { request_id: "lg_ok", op: "agy_login_submit", content: JSON.stringify({ login_id: "L1", code: "good" }) },
+    ]);
+    const origCall = hub.callCommHub;
+    const wrappedHub = {
+      ...hub,
+      callCommHub: async (method: string, params: Record<string, unknown>) => {
+        if (method === "ack_rules_file_request") order.push("ack");
+        return origCall(method, params);
+      },
+    };
+    const agyLogin = {
+      start: async () => ({ ok: false as const, reason: "unused" }),
+      submit: async () => { order.push("submit"); return { ok: true as const }; },
+      cancel: () => true,
+    };
+    let resolveRefresh!: () => void;
+    const refreshDone = new Promise<void>(r => { resolveRefresh = r; });
+    await processRulesFileRequests({
+      ...wrappedHub,
+      runtime: "antigravity",
+      workDir: d,
+      agyLogin,
+      onAgyLoginSuccess: async () => { order.push("refresh"); resolveRefresh(); },
+      ...quiet,
+    });
+    await refreshDone;
+    expect(order).toEqual(["submit", "ack", "refresh"]);
+
+    // 回调抛错时，仍正常 ack done，仅打 warn
+    const warns: string[] = [];
+    const hub2 = fakeHub([
+      { request_id: "lg_warn", op: "agy_login_submit", content: JSON.stringify({ login_id: "L2", code: "good" }) },
+    ]);
+    await processRulesFileRequests({
+      ...hub2,
+      runtime: "antigravity",
+      workDir: d,
+      agyLogin,
+      onAgyLoginSuccess: async () => { throw new Error("refresh boom"); },
+      log: () => {},
+      warn: m => warns.push(m),
+    });
+    await new Promise(r => setTimeout(r, 10));
+    const ack2 = hub2.calls.find(c => c.method === "ack_rules_file_request")!.params;
+    expect(ack2).toMatchObject({ request_id: "lg_warn", status: "done" });
+    expect(warns.some(w => w.includes("post-login refresh failed"))).toBe(true);
+  });
+
   test("agy 登录：非 antigravity 节点 ack failed，不假装成功", async () => {
     const d = await tmpDir();
     const hub = fakeHub([{ request_id: "lg_x", op: "agy_login_start" }]);

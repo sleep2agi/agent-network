@@ -46,6 +46,26 @@ describe("#5321 agy 模型清单 + 登录状态", () => {
     expect(calls).toBe(2);
   });
 
+  test("forceRefresh：忽略 TTL 立即重探（登录/切号后秒级刷新登录态与模型列表）", async () => {
+    let calls = 0;
+    const cache = createAgyCatalogCache({
+      binary: "agy",
+      run: () => {
+        calls++;
+        if (calls === 1) return { status: 1, stdout: "", stderr: "Please log in to continue" };
+        return { status: 0, stdout: "gemini-4-neon-high\n", stderr: "" };
+      },
+    }, 10 * 60_000);
+    await cache.refresh(1000);
+    expect(cache.current(1000)).toEqual({ models: null, loginState: "needs_login" });
+    await cache.refresh(2000);           // TTL 内普通 refresh 跳过
+    expect(calls).toBe(1);
+    const updated = await cache.forceRefresh(2000);
+    expect(calls).toBe(2);
+    expect(updated).toEqual({ models: ["gemini-4-neon-high"], loginState: "logged_in" });
+    expect(cache.current(2000)).toEqual({ models: ["gemini-4-neon-high"], loginState: "logged_in" });
+  });
+
   test("模型行形状：畸形行丢弃，不把说明性文字当模型", () => {
     expect(parseAgyModels("Usage: agy models\nclaude-opus-5-5-high\n[bad line\n")).toEqual(["claude-opus-5-5-high"]);
   });

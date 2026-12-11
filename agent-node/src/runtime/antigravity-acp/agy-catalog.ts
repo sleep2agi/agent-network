@@ -81,12 +81,30 @@ export interface AgyCatalogCache {
   current(now?: number): AgyProbeResult;
   /** 后台刷新（带 single-flight）；失败不影响已有结果。 */
   refresh(now?: number): Promise<AgyProbeResult>;
+  /** 强制立即重探（忽略 TTL；若已有在途探测，等它结束后再重探一次，确保拿到登录/切号后的最新态）。 */
+  forceRefresh(now?: number): Promise<AgyProbeResult>;
 }
 
 export function createAgyCatalogCache(deps: AgyProbeDeps, ttlMs = 10 * 60_000): AgyCatalogCache {
   let last: AgyProbeResult = { models: null, loginState: "unknown" };
   let lastAt = 0;
   let inflight: Promise<AgyProbeResult> | null = null;
+  const runProbe = (now: number): Promise<AgyProbeResult> => {
+    // inflight 必须在 promise **外面**清除：写在 async 体内的 finally 会被下面的赋值
+    // 立刻覆盖回一个已完成的 promise，导致之后再也不探测（实测踩到过）。
+    const job = (async () => {
+      try {
+        last = probeAgy(deps);
+        lastAt = now;
+      } catch {
+        // 探测异常：保留旧值（可能是 unknown），绝不让心跳失败
+      }
+      return last;
+    })();
+    inflight = job;
+    void job.finally(() => { if (inflight === job) inflight = null; });
+    return job;
+  };
   return {
     current(now = Date.now()) {
       if (lastAt && now - lastAt <= ttlMs) return last;
@@ -95,20 +113,13 @@ export function createAgyCatalogCache(deps: AgyProbeDeps, ttlMs = 10 * 60_000): 
     async refresh(now = Date.now()) {
       if (inflight) return inflight;
       if (lastAt && now - lastAt <= ttlMs) return last;
-      // inflight 必须在 promise **外面**清除：写在 async 体内的 finally 会被下面的赋值
-      // 立刻覆盖回一个已完成的 promise，导致之后再也不探测（实测踩到过）。
-      const job = (async () => {
-        try {
-          last = probeAgy(deps);
-          lastAt = now;
-        } catch {
-          // 探测异常：保留旧值（可能是 unknown），绝不让心跳失败
-        }
-        return last;
-      })();
-      inflight = job;
-      void job.finally(() => { if (inflight === job) inflight = null; });
-      return job;
+      return runProbe(now);
+    },
+    async forceRefresh(now = Date.now()) {
+      if (inflight) {
+        try { await inflight; } catch { /* ignore */ }
+      }
+      return runProbe(now);
     },
   };
 }
