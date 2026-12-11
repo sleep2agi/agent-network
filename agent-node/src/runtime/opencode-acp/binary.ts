@@ -145,7 +145,7 @@ function attestTestArtifact(path: string, forbiddenRoots: string[]): FileAttesta
   const stat = lstatSync(path);
   if (stat.uid !== process.getuid?.() || !opencodeOwnedPathModeIsSafe(stat) || (stat.mode & 0o111) === 0)
     throw new Error("TEST-ONLY artifact owner or mode rejected");
-  const file = attestRegularFile(path, "TEST-ONLY artifact");
+  const file = attestRegularFile(path, "TEST-ONLY artifact", false);
   if (file.sha256 !== TEST_SHA256) throw new Error("TEST-ONLY artifact hash rejected");
   return file;
 }
@@ -265,39 +265,132 @@ function sameIdentity(
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-function attestRegularFile(path: string, label: string): FileAttestation {
-  const before = lstatSync(path);
+interface VerifiedRegularFileDigest {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mode: bigint;
+  uid: bigint;
+  gid: bigint;
+  nlink: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  sha256: string;
+}
+
+const LARGE_BINARY_DIGEST_CACHE_MIN_BYTES = 1024n * 1024n;
+const LARGE_BINARY_DIGEST_CACHE_MIN_AGE_NS = 1_000_000_000n;
+const LARGE_BINARY_DIGEST_CACHE_MAX_ENTRIES = 16;
+const verifiedRegularFileDigests = new Map<string, VerifiedRegularFileDigest>();
+
+function matchesVerifiedRegularFileStat(
+  stat: {
+    dev: bigint;
+    ino: bigint;
+    size: bigint;
+    mode: bigint;
+    uid: bigint;
+    gid: bigint;
+    nlink: bigint;
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+  },
+  cached: VerifiedRegularFileDigest,
+): boolean {
+  return stat.dev === cached.dev
+    && stat.ino === cached.ino
+    && stat.size === cached.size
+    && stat.mode === cached.mode
+    && stat.uid === cached.uid
+    && stat.gid === cached.gid
+    && stat.nlink === cached.nlink
+    && stat.mtimeNs === cached.mtimeNs
+    && stat.ctimeNs === cached.ctimeNs;
+}
+
+function attestRegularFile(path: string, label: string, allowStatCache = true): FileAttestation {
+  const before = lstatSync(path, { bigint: true });
   if (before.isSymbolicLink() || !before.isFile()) {
     throw new Error(`resolved opencode ${label} is not a canonical regular file`);
   }
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
-    const opened = fstatSync(fd);
+    const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile() || !sameIdentity(before, opened)) {
       throw new Error(`resolved opencode ${label} changed before attestation`);
     }
+    // #5899: Borrowed V1 admission and scoped MCP re-read the host registry on
+    // every request (~167 times in a 3-turn batch). Synchronously re-hashing a
+    // 170+ MB binary on every call starves the single JS event loop for >12s.
+    // Reuse a previously computed digest only for large POSIX binaries whose
+    // inode metadata (including kernel-maintained ctimeNs, settled >1s past
+    // coarse timer ticks) is unchanged; callers still verify sha256 equality
+    // against their attestation so forged digests remain rejected.
+    const cacheEligible = allowStatCache
+      && process.platform !== "win32"
+      && opened.size >= LARGE_BINARY_DIGEST_CACHE_MIN_BYTES;
+    if (cacheEligible && (BigInt(Date.now()) * 1_000_000n - opened.ctimeNs) > LARGE_BINARY_DIGEST_CACHE_MIN_AGE_NS) {
+      const cached = verifiedRegularFileDigests.get(path);
+      if (cached && matchesVerifiedRegularFileStat(opened, cached)) {
+        const current = lstatSync(path, { bigint: true });
+        if (current.isSymbolicLink() || !current.isFile() || !matchesVerifiedRegularFileStat(current, cached)) {
+          throw new Error(`resolved opencode ${label} changed during attestation`);
+        }
+        return {
+          dev: String(opened.dev),
+          ino: String(opened.ino),
+          size: Number(opened.size),
+          sha256: cached.sha256,
+        };
+      }
+    }
     const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(1024 * 1024);
-    let total = 0;
+    let total = 0n;
     while (true) {
       const count = readSync(fd, buffer, 0, buffer.length, null);
       if (count === 0) break;
       hash.update(buffer.subarray(0, count));
-      total += count;
+      total += BigInt(count);
     }
-    const after = fstatSync(fd);
-    const current = lstatSync(path);
+    const after = fstatSync(fd, { bigint: true });
+    const current = lstatSync(path, { bigint: true });
     if (!sameIdentity(opened, after) || !sameIdentity(after, current)
       || current.isSymbolicLink() || !current.isFile()
       || total !== opened.size || after.size !== opened.size) {
       throw new Error(`resolved opencode ${label} changed during attestation`);
     }
+    const sha256 = hash.digest("hex");
+    if (
+      cacheEligible
+      && after.mtimeNs === opened.mtimeNs && after.ctimeNs === opened.ctimeNs
+      && current.mtimeNs === opened.mtimeNs && current.ctimeNs === opened.ctimeNs
+      && current.mode === opened.mode && current.uid === opened.uid
+      && current.gid === opened.gid && current.nlink === opened.nlink
+    ) {
+      if (verifiedRegularFileDigests.size >= LARGE_BINARY_DIGEST_CACHE_MAX_ENTRIES) {
+        const oldest = verifiedRegularFileDigests.keys().next().value;
+        if (oldest !== undefined) verifiedRegularFileDigests.delete(oldest);
+      }
+      verifiedRegularFileDigests.set(path, {
+        dev: opened.dev,
+        ino: opened.ino,
+        size: opened.size,
+        mode: opened.mode,
+        uid: opened.uid,
+        gid: opened.gid,
+        nlink: opened.nlink,
+        mtimeNs: opened.mtimeNs,
+        ctimeNs: opened.ctimeNs,
+        sha256,
+      });
+    }
     return {
       dev: String(opened.dev),
       ino: String(opened.ino),
-      size: opened.size,
-      sha256: hash.digest("hex"),
+      size: Number(opened.size),
+      sha256,
     };
   } finally {
     if (fd !== undefined) closeSync(fd);
