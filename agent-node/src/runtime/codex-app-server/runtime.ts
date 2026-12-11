@@ -214,6 +214,8 @@ export async function openCodexAppServerRuntime(opts: {
   startGate?: StartGateDeps;
   onThread?: (threadId: string, created: boolean) => void | Promise<void>;
   onExit?: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
+  /** #5905 — Invoked synchronously right after spawning an owned `codex app-server` child so shutdown can terminate it even during waitWs/bootstrap. */
+  onOwnedProcSpawned?: (proc: ChildProcess) => void;
   /** #1930 — see CodexAppServerBridgeOptions.shouldStartQueued. */
   shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean>;
   ownedFollowUpAdapter?: import("./owned-followup-controller").OwnedFollowUpAdapter;
@@ -289,6 +291,7 @@ export async function openCodexAppServerRuntime(opts: {
           stdio: ["ignore", "pipe", "pipe"],
           env: childEnv,
         });
+        try { opts.onOwnedProcSpawned?.(proc); } catch { /* noop */ }
         const managedCodexRecord = opts.nodeDir && proc.pid
           ? registerManagedChild(opts.nodeDir, {
               kind: "codex-app-server",
