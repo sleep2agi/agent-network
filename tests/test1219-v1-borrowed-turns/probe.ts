@@ -90,7 +90,7 @@ try{
   const timeoutError=async(p:Promise<any>)=>{try{await p;assert.fail("expected deadline");}catch(e){assert.ok(e instanceof OpenCodeCopresenceTimeoutError,String(e));return e as OpenCodeCopresenceTimeoutError;}};
   handles.push(await entry(0),await entry(1));
   const answers=await Promise.all([handles[0].submit("Reply with exactly FIFO_FIRST",20000,"sender A"),handles[0].submit("Reply with exactly FIFO_SECOND",20000,"sender A"),handles[1].submit("CALL_IDENTITY sibling",20000,"sender B")]);
-  assert.equal(answers[0].replyText,"FIFO_FIRST");assert.equal(answers[1].replyText,"FIFO_SECOND");assert.ok(answers[2].replyText.includes("NODE_B"));
+  assert.equal(answers[0].replyText,"FIFO_FIRST");assert.equal(answers[1].replyText,"FIFO_SECOND");assert.ok(answers[2].replyText.includes("NODE_B"),`expected NODE_B in sibling reply, got ${JSON.stringify(answers[2].replyText)}`);
   const h=await history(0),us=h.filter((m:any)=>m.info.role==="user");assert.equal(us.length,2);assert.ok(us[0].parts[0].text.includes("FIFO_FIRST"));assert.ok(us[1].parts[0].text.includes("FIFO_SECOND"));
   for(const w of writes.filter(w=>w.session.includes(infos[0].id)))assert.ok(h.some((m:any)=>m.info.role==="assistant"&&m.info.parentID===w.id));
   pass("native FIFO and exact parentID ownership with simultaneous scoped sibling reply");

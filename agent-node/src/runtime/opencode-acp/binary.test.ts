@@ -2,13 +2,17 @@ import { describe, expect, test } from "bun:test";
 import {
   chmodSync,
   chownSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "fs";
 import { join } from "path";
 import {
@@ -486,6 +490,76 @@ describe("opencode pin transition (#541)", () => {
         expectedVersion: "1.18.1",
         probeEnv: process.env,
       })).toThrow("expected opencode-ai@1.18.1; resolved binary reports 1.18.2");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("revalidatePinnedOpencodeBinary stat-verified digest cache (#5899)", () => {
+  test("large binary revalidation keeps rejecting forged sha256, in-place byte tampering, and inode replacement", async () => {
+    const root = makeTrustedRoot("opencode-bin-large-cache");
+    try {
+      const fixture = packageStub(root, "opencode-ai", { manifestVersion: "1.18.1" });
+      const padding = `\n// ${"x".repeat(1024 * 1024 + 64)}\n`;
+      const original = readFileSync(fixture.binary, "utf8") + padding;
+      writeFileSync(fixture.binary, original, { mode: 0o700 });
+      chmodSync(fixture.binary, 0o700);
+
+      const attestation = resolvePinnedOpencodeBinaryAttestation({
+        requestedBinary: fixture.binary,
+        expectedVersion: "1.18.1",
+        probeEnv: process.env,
+      });
+      // Let POSIX ctime settle >1s so the stat-verified digest cache activates.
+      await Bun.sleep(1_100);
+
+      // Warm cache hit succeeds and still rejects a forged prior sha256 digest.
+      expect(revalidatePinnedOpencodeBinary(attestation, { expectedVersion: "1.18.1" })).toBe(fixture.binary);
+      expect(() => revalidatePinnedOpencodeBinary({
+        ...attestation,
+        binaryFile: { ...attestation.binaryFile, sha256: "0".repeat(64) },
+      }, { expectedVersion: "1.18.1" })).toThrow("changed after version probe");
+
+      // Same-size in-place byte write advances ctimeNs and must be rejected.
+      const fd = openSync(fixture.binary, "r+");
+      try {
+        writeSync(fd, Buffer.from("y"), 0, 1, original.length - 4);
+      } finally {
+        closeSync(fd);
+      }
+      expect(() => revalidatePinnedOpencodeBinary(attestation, { expectedVersion: "1.18.1" }))
+        .toThrow("changed after version probe");
+
+      // Atomic replacement with original bytes still changes inode and must be rejected.
+      const replacement = `${fixture.binary}.new`;
+      writeFileSync(replacement, original, { mode: 0o700 });
+      chmodSync(replacement, 0o700);
+      renameSync(replacement, fixture.binary);
+      expect(() => revalidatePinnedOpencodeBinary(attestation, { expectedVersion: "1.18.1" }))
+        .toThrow("changed after version probe");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("small binary never uses stat cache even on immediate same-size in-place overwrite", () => {
+    const root = makeTrustedRoot("opencode-bin-small-nocache");
+    try {
+      const fixture = packageStub(root, "opencode-ai", { manifestVersion: "1.18.1" });
+      const attestation = resolvePinnedOpencodeBinaryAttestation({
+        requestedBinary: fixture.binary,
+        expectedVersion: "1.18.1",
+        probeEnv: process.env,
+      });
+      const fd = openSync(fixture.binary, "r+");
+      try {
+        writeSync(fd, Buffer.from(" "), 0, 1, 0);
+      } finally {
+        closeSync(fd);
+      }
+      expect(() => revalidatePinnedOpencodeBinary(attestation, { expectedVersion: "1.18.1" }))
+        .toThrow("changed after version probe");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
