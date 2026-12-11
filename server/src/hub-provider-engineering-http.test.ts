@@ -85,7 +85,8 @@ beforeAll(async () => {
   // Network-bound human `atok_` pinned to netA (user also admin of netB to prove strict pinning).
   db.run("INSERT INTO network_members (user_id, network_id, role) VALUES (?1, ?2, 'admin')", [ownerUserId, netB]);
   const atokRes = createToken(ownerUserId, "p6098-human-atok", netA);
-  boundAtokA = atokRes.token;
+  expect(atokRes.token).toBeTruthy();
+  boundAtokA = atokRes.token!;
 
   // Regular node token (must be rejected on human provider endpoints).
   const ntRes = createNetworkTokenForNode(ownerUserId, netA, `p6098-plain-${stamp}`, `n_p6098_plain_${stamp}`);
@@ -223,31 +224,44 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
     }
   });
 
-  test("2. POST /api/providers/:id/test probes all 3 protocols, falls back cleanly, persists state, redacts secrets, and resets on edit", async () => {
+  test("2. POST /api/providers/:id/test probes all 3 protocols with pinned IP, falls back cleanly, persists state, redacts secrets, and resets on edit", async () => {
     const { setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
     const { db } = await import("./db.js");
 
-    const seenCalls: Array<{ url: string; method: string; auth?: string; xApiKey?: string; anthropicVersion?: string }> = [];
+    const seenCalls: Array<{
+      url: string;
+      method: string;
+      auth?: string;
+      xApiKey?: string;
+      anthropicVersion?: string;
+      pinnedIp: string;
+      servername: string;
+      rejectUnauthorized: boolean;
+      minVersion: string;
+    }> = [];
     setHubProviderProbeTransportForTest({
-      lookup: async () => [{ address: "93.184.216.34" }],
-      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const h = new Headers(init?.headers);
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async (args) => {
+        const url = args.url.toString();
         seenCalls.push({
           url,
-          method: init?.method ?? "GET",
-          auth: h.get("authorization") ?? undefined,
-          xApiKey: h.get("x-api-key") ?? undefined,
-          anthropicVersion: h.get("anthropic-version") ?? undefined,
+          method: args.method,
+          auth: args.headers.Authorization,
+          xApiKey: args.headers["x-api-key"],
+          anthropicVersion: args.headers["anthropic-version"],
+          pinnedIp: args.pinnedAddress.address,
+          servername: args.servername,
+          rejectUnauthorized: args.rejectUnauthorized,
+          minVersion: args.minVersion,
         });
         if (url === "https://openrouter.ai/api/v1/models") {
-          return new Response(JSON.stringify({ data: [{ id: "anthropic/claude-sonnet-4-5" }, { id: "qwen/qwen3-coder" }] }), {
+          return {
             status: 200,
-            headers: { "content-type": "application/json", "x-upstream-secret-echo": SECRET_INITIAL },
-          });
+            bodyText: JSON.stringify({ data: [{ id: "anthropic/claude-sonnet-4-5" }, { id: "qwen/qwen3-coder" }] }),
+          };
         }
-        return new Response("not found", { status: 404 });
-      }) as typeof fetch,
+        return { status: 404, bodyText: "not found" };
+      },
     });
 
     // 2a. OpenAI Chat Completions GET /models -> verified
@@ -266,6 +280,10 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
       auth: `Bearer ${SECRET_INITIAL}`,
       xApiKey: undefined,
       anthropicVersion: undefined,
+      pinnedIp: "93.184.216.34",
+      servername: "openrouter.ai",
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
     });
 
     // GET /api/providers now reflects persisted verification metadata.
@@ -328,26 +346,35 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
     expect(putAnthro.status).toBe(200);
 
     seenCalls.length = 0;
+    let anthroLookupCalls = 0;
     setHubProviderProbeTransportForTest({
-      lookup: async () => [{ address: "93.184.216.34" }],
-      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const h = new Headers(init?.headers);
+      lookup: async () => {
+        anthroLookupCalls++;
+        // Simulate live DNS rebinding on any second lookup: must never happen!
+        if (anthroLookupCalls > 1) return [{ address: "169.254.169.254", family: 4 }];
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      request: async (args) => {
+        const url = args.url.toString();
         seenCalls.push({
           url,
-          method: init?.method ?? "GET",
-          auth: h.get("authorization") ?? undefined,
-          xApiKey: h.get("x-api-key") ?? undefined,
-          anthropicVersion: h.get("anthropic-version") ?? undefined,
+          method: args.method,
+          auth: args.headers.Authorization,
+          xApiKey: args.headers["x-api-key"],
+          anthropicVersion: args.headers["anthropic-version"],
+          pinnedIp: args.pinnedAddress.address,
+          servername: args.servername,
+          rejectUnauthorized: args.rejectUnauthorized,
+          minVersion: args.minVersion,
         });
         if (url === "https://api.minimaxi.com/anthropic/v1/models") {
-          return new Response("not implemented", { status: 404 });
+          return { status: 404, bodyText: "not implemented" };
         }
-        if (url === "https://api.minimaxi.com/anthropic/v1/messages" && init?.method === "POST") {
-          return new Response(JSON.stringify({ id: "msg_1", content: [{ type: "text", text: "ok" }] }), { status: 200 });
+        if (url === "https://api.minimaxi.com/anthropic/v1/messages" && args.method === "POST") {
+          return { status: 200, bodyText: JSON.stringify({ id: "msg_1", content: [{ type: "text", text: "ok" }] }) };
         }
-        return new Response("unexpected", { status: 500 });
-      }) as typeof fetch,
+        return { status: 500, bodyText: "unexpected" };
+      },
     });
 
     const anthroTest = await httpJson("POST", `/api/providers/anthro-compat/test?network_id=${netA}`, ownerToken);
@@ -355,12 +382,15 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
     expect(anthroTest.body.ok).toBe(true);
     expect(anthroTest.body.verification).toBe("verified");
     expect(anthroTest.body.probe).toMatchObject({ reachable: true, endpoint: "/v1/messages", http_status: 200, reason: "ok_fallback" });
+    expect(anthroLookupCalls).toBe(1);
     expect(seenCalls).toHaveLength(2);
     expect(seenCalls[0].url).toBe("https://api.minimaxi.com/anthropic/v1/models");
     expect(seenCalls[0].xApiKey).toBe(SECRET_ANTHROPIC);
     expect(seenCalls[0].anthropicVersion).toBe("2023-06-01");
+    expect(seenCalls[0].pinnedIp).toBe("93.184.216.34");
     expect(seenCalls[1].url).toBe("https://api.minimaxi.com/anthropic/v1/messages");
     expect(seenCalls[1].method).toBe("POST");
+    expect(seenCalls[1].pinnedIp).toBe("93.184.216.34");
     expect(anthroTest.text).not.toContain(SECRET_ANTHROPIC);
 
     // 2e. OpenAI Responses protocol: /models -> 404, fallback POST /responses -> 400 distinguishes payload error; 401 -> auth_fail; secret never leaks.
@@ -380,12 +410,11 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
     expect(putResp.body.provider.compatible_runtimes).toEqual(["codex-tui"]);
 
     setHubProviderProbeTransportForTest({
-      lookup: async () => [{ address: "93.184.216.34" }],
-      fetch: (async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.endsWith("/models")) return new Response("no models", { status: 404 });
-        return new Response(`bad model with key ${SECRET_INITIAL}`, { status: 400 });
-      }) as typeof fetch,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async (args) => {
+        if (args.url.pathname.endsWith("/models")) return { status: 404, bodyText: "no models" };
+        return { status: 400, bodyText: `bad model with key ${SECRET_INITIAL}` };
+      },
     });
     const respBadModel = await httpJson("POST", `/api/providers/codex-resp/test?network_id=${netA}`, ownerToken);
     expect(respBadModel.status).toBe(200);
@@ -396,8 +425,8 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
 
     // Auth failure (401)
     setHubProviderProbeTransportForTest({
-      lookup: async () => [{ address: "93.184.216.34" }],
-      fetch: (async () => new Response(`invalid key ${SECRET_INITIAL}`, { status: 401 })) as typeof fetch,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => ({ status: 401, bodyText: `invalid key ${SECRET_INITIAL}` }),
     });
     const resp401 = await httpJson("POST", `/api/providers/codex-resp/test?network_id=${netA}`, ownerToken);
     expect(resp401.status).toBe(200);
@@ -413,10 +442,78 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
     expect(dbMsg.verification_message).not.toContain(SECRET_INITIAL);
   });
 
-  test("3. POST /api/providers/:id/test enforces SSRF (private IP / DNS rebinding / HTTP / 302 redirect) and TLS env guard", async () => {
-    const { setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
+  test("3. POST /api/providers/:id/test enforces vendor allowlist, DNS pinning (anti-rebinding), SSRF, TLS env guard, and ignores ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE", async () => {
+    const {
+      createPinnedProbeLookup,
+      sendPinnedHttpsRequest,
+      setHubProviderProbeTransportForTest,
+    } = await import("./hub-provider-config.js");
+    const { validateHubProviderProbeBaseUrl } = await import("./probe-validate.js");
+    const { EventEmitter } = await import("node:events");
 
-    // Create a provider with http:// (non-HTTPS)
+    // 3a. All 14 curated preset/official hosts are accepted; lookalikes & non-allowlisted hosts are rejected.
+    const officialHosts = [
+      "api.openai.com",
+      "api.anthropic.com",
+      "api.deepseek.com",
+      "openrouter.ai",
+      "dashscope.aliyuncs.com",
+      "dashscope-intl.aliyuncs.com",
+      "api.moonshot.cn",
+      "api.minimaxi.com",
+      "api.minimax.chat",
+      "api.minimax.io",
+      "open.bigmodel.cn",
+      "api.z.ai",
+      "api.x.ai",
+      "generativelanguage.googleapis.com",
+    ];
+    for (const h of officialHosts) {
+      expect(() => validateHubProviderProbeBaseUrl(`https://${h}/v1`)).not.toThrow();
+    }
+    for (const bad of [
+      "https://evil.example.com/v1",
+      "https://attacker.api.openai.com/v1",
+      "https://api.openai.com.evil.com/v1",
+      "https://api-openai.com/v1",
+      "https://93.184.216.34/v1",
+    ]) {
+      expect(() => validateHubProviderProbeBaseUrl(bad)).toThrow(/probe_host_not_allowlisted/);
+    }
+    expect(() => validateHubProviderProbeBaseUrl("https://api.openai.com:8443/v1")).toThrow(/probe_base_url_invalid/);
+
+    // 3b. Arbitrary public non-allowlisted host (https://evil.example.com/v1) -> host_not_allowlisted, 0 DNS calls, 0 outbound requests, Vault key NEVER sent!
+    const putEvil = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 0,
+      provider: {
+        id: "custom-unlisted",
+        label: "Custom Public Host",
+        enabled: true,
+        protocol: "openai-chat-completions",
+        baseUrl: "https://evil.example.com/v1",
+        models: ["custom-m1"],
+        key: SECRET_INITIAL,
+      },
+    });
+    expect(putEvil.status).toBe(200);
+
+    let lookupCalls = 0;
+    let requestCalls = 0;
+    setHubProviderProbeTransportForTest({
+      lookup: async () => { lookupCalls++; return [{ address: "93.184.216.34", family: 4 }]; },
+      request: async () => { requestCalls++; return { status: 200, bodyText: "{}" }; },
+    });
+    const resUnlisted = await httpJson("POST", `/api/providers/custom-unlisted/test?network_id=${netA}`, ownerToken);
+    expect(resUnlisted.status).toBe(200);
+    expect(resUnlisted.body.ok).toBe(false);
+    expect(resUnlisted.body.verification).toBe("not_checked");
+    expect(resUnlisted.body.probe).toMatchObject({ reachable: false, http_status: null, reason: "host_not_allowlisted" });
+    expect(resUnlisted.body.verification_message).toContain("allowlist");
+    expect(resUnlisted.text).not.toContain(SECRET_INITIAL);
+    expect(lookupCalls).toBe(0);
+    expect(requestCalls).toBe(0);
+
+    // 3c. Non-HTTPS (http://) -> ssrf_blocked, 0 requests.
     const putHttp = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
       revision: 0,
       provider: {
@@ -424,58 +521,164 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
         label: "Insecure HTTP",
         enabled: true,
         protocol: "openai-chat-completions",
-        baseUrl: "http://provider.example/v1",
-        models: ["m1"],
+        baseUrl: "http://api.openai.com/v1",
+        models: ["gpt-5.4"],
         key: SECRET_INITIAL,
       },
     });
     expect(putHttp.status).toBe(200);
 
-    let fetchCalls = 0;
-    setHubProviderProbeTransportForTest({
-      lookup: async () => [{ address: "93.184.216.34" }],
-      fetch: (async () => { fetchCalls++; return new Response("{}", { status: 200 }); }) as typeof fetch,
-    });
     const resHttp = await httpJson("POST", `/api/providers/ssrf-http/test?network_id=${netA}`, ownerToken);
     expect(resHttp.status).toBe(200);
     expect(resHttp.body.ok).toBe(false);
     expect(resHttp.body.probe.reason).toBe("ssrf_blocked");
-    expect(fetchCalls).toBe(0);
+    expect(lookupCalls).toBe(0);
+    expect(requestCalls).toBe(0);
 
-    // DNS resolves to AWS metadata IP 169.254.169.254 -> blocked BEFORE fetch.
+    // 3d. Allowlisted host resolving to private/metadata/IPv4-mapped loopback IPs (and dual-record mix) -> ssrf_blocked, 0 connections.
+    for (const badAddrs of [
+      [{ address: "169.254.169.254", family: 4 }],
+      [{ address: "10.0.0.1", family: 4 }],
+      [{ address: "::ffff:127.0.0.1", family: 6 }],
+      [{ address: "93.184.216.34", family: 4 }, { address: "10.0.0.1", family: 4 }],
+    ]) {
+      setHubProviderProbeTransportForTest({
+        lookup: async () => badAddrs,
+        request: async () => { requestCalls++; return { status: 200, bodyText: "{}" }; },
+      });
+      const resPriv = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+      expect(resPriv.status).toBe(200);
+      expect(resPriv.body.ok).toBe(false);
+      expect(resPriv.body.probe.reason).toBe("ssrf_blocked");
+      expect(requestCalls).toBe(0);
+    }
+
+    // 3e. Setting legacy ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE=1 CANNOT bypass private/HTTP/loopback blocking!
+    const prevAllowPriv = process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE;
+    process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE = "1";
+    try {
+      setHubProviderProbeTransportForTest({
+        lookup: async () => [{ address: "10.0.0.1", family: 4 }],
+        request: async () => { requestCalls++; return { status: 200, bodyText: "{}" }; },
+      });
+      const resBypassDns = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+      expect(resBypassDns.status).toBe(200);
+      expect(resBypassDns.body.ok).toBe(false);
+      expect(resBypassDns.body.probe.reason).toBe("ssrf_blocked");
+      expect(requestCalls).toBe(0);
+
+      const resBypassHttp = await httpJson("POST", `/api/providers/ssrf-http/test?network_id=${netA}`, ownerToken);
+      expect(resBypassHttp.status).toBe(200);
+      expect(resBypassHttp.body.ok).toBe(false);
+      expect(resBypassHttp.body.probe.reason).toBe("ssrf_blocked");
+      expect(requestCalls).toBe(0);
+    } finally {
+      if (prevAllowPriv === undefined) delete process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE;
+      else process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE = prevAllowPriv;
+    }
+
+    // 3f. Pinned lookup callback binds strictly to the validated IP (anti DNS rebinding) and sendPinnedHttpsRequest wires node:https securely.
+    let observedLookupCallback: any = null;
     setHubProviderProbeTransportForTest({
-      lookup: async () => [{ address: "169.254.169.254" }],
-      fetch: (async () => { fetchCalls++; return new Response("{}", { status: 200 }); }) as typeof fetch,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async (args) => {
+        observedLookupCallback = args.lookup;
+        return { status: 200, bodyText: JSON.stringify({ data: [] }) };
+      },
     });
-    const resRebind = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
-    expect(resRebind.status).toBe(200);
-    expect(resRebind.body.ok).toBe(false);
-    expect(resRebind.body.probe.reason).toBe("ssrf_blocked");
-    expect(fetchCalls).toBe(0);
+    const resPinned = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+    expect(resPinned.status).toBe(200);
+    expect(resPinned.body.ok).toBe(true);
+    expect(typeof observedLookupCallback).toBe("function");
 
-    // 302 redirect -> blocked (never followed).
+    const singleResolved = await new Promise<{ address: string; family: number }>((resolve, reject) => {
+      observedLookupCallback("openrouter.ai", (err: Error | null, address: string, family: number) => {
+        if (err) reject(err);
+        else resolve({ address, family });
+      });
+    });
+    expect(singleResolved).toEqual({ address: "93.184.216.34", family: 4 });
+
+    const allResolved = await new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+      observedLookupCallback("openrouter.ai", { all: true }, (err: Error | null, list: Array<{ address: string; family: number }>) => {
+        if (err) reject(err);
+        else resolve(list);
+      });
+    });
+    expect(allResolved).toEqual([{ address: "93.184.216.34", family: 4 }]);
+
+    const mismatchErr = await new Promise<any>((resolve) => {
+      observedLookupCallback("evil.example.com", (err: Error | null) => resolve(err));
+    });
+    expect(mismatchErr?.code).toBe("ENOTFOUND");
+
+    // Verify sendPinnedHttpsRequest passes pinned lookup, SNI servername, Host header, rejectUnauthorized:true, agent:false.
+    let capturedHttpsOpts: any = null;
+    const pinnedLookup = createPinnedProbeLookup("api.openai.com", { address: "104.18.7.192", family: 4 });
+    const mockHttpsRequest = ((opts: any, cb: (res: any) => void) => {
+      capturedHttpsOpts = opts;
+      const req = new EventEmitter() as any;
+      req.write = () => {};
+      req.destroy = () => {};
+      req.end = () => {
+        const res = new EventEmitter() as any;
+        res.statusCode = 200;
+        res.destroy = () => {};
+        cb(res);
+        queueMicrotask(() => {
+          res.emit("data", Buffer.from(JSON.stringify({ data: [{ id: "gpt-5.4" }] })));
+          res.emit("end");
+        });
+      };
+      return req;
+    }) as any;
+
+    const wiredResp = await sendPinnedHttpsRequest({
+      url: new URL("https://api.openai.com/v1/models"),
+      method: "GET",
+      headers: { Authorization: "Bearer test-token", Accept: "application/json" },
+      timeoutMs: 2000,
+      pinnedAddress: { address: "104.18.7.192", family: 4 },
+      lookup: pinnedLookup,
+      servername: "api.openai.com",
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+    }, mockHttpsRequest);
+    expect(wiredResp.status).toBe(200);
+    expect(capturedHttpsOpts.protocol).toBe("https:");
+    expect(capturedHttpsOpts.hostname).toBe("api.openai.com");
+    expect(capturedHttpsOpts.port).toBe(443);
+    expect(capturedHttpsOpts.lookup).toBe(pinnedLookup);
+    expect(capturedHttpsOpts.family).toBe(4);
+    expect(capturedHttpsOpts.servername).toBe("api.openai.com");
+    expect(capturedHttpsOpts.rejectUnauthorized).toBe(true);
+    expect(capturedHttpsOpts.minVersion).toBe("TLSv1.2");
+    expect(capturedHttpsOpts.agent).toBe(false);
+    expect(capturedHttpsOpts.headers.Host).toBe("api.openai.com");
+
+    // 3g. 302 redirect -> blocked (never followed).
     setHubProviderProbeTransportForTest({
-      lookup: async () => [{ address: "93.184.216.34" }],
-      fetch: (async () => new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data" } })) as typeof fetch,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => ({ status: 302, bodyText: "" }),
     });
     const resRedirect = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
     expect(resRedirect.status).toBe(200);
     expect(resRedirect.body.ok).toBe(false);
     expect(resRedirect.body.probe.reason).toBe("redirect_forbidden");
 
-    // NODE_TLS_REJECT_UNAUTHORIZED=0 -> refused BEFORE fetch.
+    // 3h. NODE_TLS_REJECT_UNAUTHORIZED=0 -> refused BEFORE lookup/request.
     const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
     process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
     try {
       setHubProviderProbeTransportForTest({
-        lookup: async () => [{ address: "93.184.216.34" }],
-        fetch: (async () => { fetchCalls++; return new Response("{}", { status: 200 }); }) as typeof fetch,
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        request: async () => { requestCalls++; return { status: 200, bodyText: "{}" }; },
       });
       const resTls = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
       expect(resTls.status).toBe(200);
       expect(resTls.body.ok).toBe(false);
       expect(resTls.body.probe.reason).toBe("tls_error");
-      expect(fetchCalls).toBe(0);
+      expect(requestCalls).toBe(0);
     } finally {
       if (prevTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
       else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls;
@@ -730,8 +933,8 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
   test("5. auth & cross-network isolation: unauthenticated, ntok_, viewer, stranger, and network-bound atok_", async () => {
     const { setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
     setHubProviderProbeTransportForTest({
-      lookup: async () => [{ address: "93.184.216.34" }],
-      fetch: (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof fetch,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => ({ status: 200, bodyText: JSON.stringify({ data: [] }) }),
     });
 
     // Unauthenticated -> 401

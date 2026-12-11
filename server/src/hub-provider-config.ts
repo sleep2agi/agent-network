@@ -1,7 +1,8 @@
 // #907 / #6098: real network-scoped catalog + connectivity probe + cross-runtime binding/sync ledger; not a Provider proxy.
 import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { request as httpsRequest } from 'node:https';
+import { isIP, type LookupFunction } from 'node:net';
 import { db } from './db';
 import { getUserNetworkRole } from './auth';
 import { vaultUpsert, vaultGet, vaultListKeys, VaultError } from './vault';
@@ -13,6 +14,7 @@ import {
   isLoopbackHost,
   ProbeValidationError,
   rejectIfSecretLeaked,
+  validateHubProviderProbeBaseUrl,
 } from './probe-validate';
 import {
   isValidHubProviderModelId,
@@ -419,13 +421,38 @@ export type HubProviderProbeReason =
   | 'timeout'
   | 'tls_error'
   | 'network_error'
+  | 'host_not_allowlisted'
   | 'ssrf_blocked'
   | 'provider_key_missing';
 
+export interface ProbeResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export interface HubProviderProbeRequestArgs {
+  url: URL;
+  method: 'GET' | 'POST';
+  headers: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+  pinnedAddress: ProbeResolvedAddress;
+  lookup: LookupFunction;
+  servername: string;
+  rejectUnauthorized: true;
+  minVersion: 'TLSv1.2';
+}
+
+export interface HubProviderProbeResponse {
+  status: number;
+  bodyText: string;
+}
+
 export interface HubProviderProbeTransport {
-  fetch?: typeof fetch;
-  lookup?: (hostname: string) => Promise<Array<{ address: string }>>;
-  allowPrivateTargets?: boolean;
+  /** Test-only DI request hook receiving pinned IP, custom lookup callback, and TLS SNI servername. */
+  request?: (args: HubProviderProbeRequestArgs) => Promise<HubProviderProbeResponse>;
+  /** Test-only DI DNS resolver hook. */
+  lookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
   timeoutMs?: number;
 }
 
@@ -439,6 +466,7 @@ export function setHubProviderProbeTransportForTest(transport: HubProviderProbeT
 const DEFAULT_PROBE_TIMEOUT_MS = 8_000;
 const MIN_PROBE_TIMEOUT_MS = 500;
 const MAX_PROBE_TIMEOUT_MS = 15_000;
+const MAX_PROBE_RESPONSE_BYTES = 4096;
 
 function stripBrackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
@@ -455,10 +483,166 @@ function isBlockedPrivateHostname(rawHost: string): boolean {
   return false;
 }
 
+/**
+ * Build a node:net LookupFunction pinned strictly to a single validated public IP.
+ * Never falls back to system DNS and rejects any mismatched hostname or address family,
+ * closing the DNS-rebinding TOCTOU window between validation and TLS connection.
+ */
+export function createPinnedProbeLookup(
+  expectedHostname: string,
+  pinned: ProbeResolvedAddress,
+): LookupFunction {
+  const expected = expectedHostname.trim().toLowerCase();
+  return ((
+    hostname: string,
+    optionsOrCb: unknown,
+    maybeCb?: (...args: unknown[]) => void,
+  ) => {
+    const callback = typeof optionsOrCb === 'function'
+      ? (optionsOrCb as (...args: unknown[]) => void)
+      : maybeCb!;
+    const options = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
+    const requested = hostname.trim().toLowerCase();
+    const family = typeof options === 'number'
+      ? options
+      : Number((options as { family?: number } | undefined)?.family || 0);
+    const all = typeof options === 'object' && options !== null && (options as { all?: boolean }).all === true;
+
+    const matches = requested === expected && (family === 0 || family === pinned.family);
+    queueMicrotask(() => {
+      if (!matches) {
+        const err = Object.assign(new Error('probe_pinned_lookup_no_match'), {
+          code: 'ENOTFOUND',
+          hostname,
+        });
+        callback(err);
+        return;
+      }
+      if (all) {
+        callback(null, [{ address: pinned.address, family: pinned.family }]);
+        return;
+      }
+      callback(null, pinned.address, pinned.family);
+    });
+  }) as LookupFunction;
+}
+
+/**
+ * Issue a single non-redirecting HTTPS request over node:https with:
+ * - custom lookup pinned to the validated public IP (anti DNS rebinding)
+ * - explicit TLS SNI `servername` + `rejectUnauthorized: true` + `minVersion: 'TLSv1.2'`
+ * - explicit `Host` header + `agent: false` (no pooled socket reuse)
+ * - bounded response reading (4 KiB max) and explicit timeout classification.
+ */
+export async function sendPinnedHttpsRequest(
+  args: HubProviderProbeRequestArgs,
+  requestImpl: typeof httpsRequest = httpsRequest,
+): Promise<HubProviderProbeResponse> {
+  if (args.url.protocol !== 'https:') {
+    throw new ProbeValidationError('probe_base_url_invalid', { reason: 'HTTPS is required' });
+  }
+  const hostHeader = args.url.port ? `${args.url.hostname}:${args.url.port}` : args.url.hostname;
+  const headers: Record<string, string> = {
+    ...args.headers,
+    Host: hostHeader,
+  };
+  if (args.body !== undefined) {
+    headers['Content-Length'] = String(Buffer.byteLength(args.body, 'utf8'));
+  }
+
+  return await new Promise<HubProviderProbeResponse>((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (err: unknown, res?: HubProviderProbeResponse) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (err) {
+        if (timedOut) {
+          reject(Object.assign(new Error('Connectivity probe timed out'), { name: 'TimeoutError', code: 'ETIMEDOUT' }));
+          return;
+        }
+        reject(err);
+      } else {
+        resolve(res!);
+      }
+    };
+
+    const req = requestImpl(
+      {
+        protocol: 'https:',
+        hostname: args.url.hostname,
+        port: args.url.port ? Number(args.url.port) : 443,
+        path: `${args.url.pathname}${args.url.search}`,
+        method: args.method,
+        headers,
+        lookup: args.lookup,
+        family: args.pinnedAddress.family,
+        servername: args.servername,
+        rejectUnauthorized: true,
+        minVersion: 'TLSv1.2',
+        agent: false,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const chunks: Buffer[] = [];
+        let received = 0;
+        let capped = false;
+
+        res.on('data', (chunk: Buffer | string) => {
+          if (capped) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const remaining = MAX_PROBE_RESPONSE_BYTES - received;
+          if (remaining <= 0) {
+            capped = true;
+            finish(null, { status, bodyText: Buffer.concat(chunks).toString('utf8') });
+            res.destroy();
+            return;
+          }
+          chunks.push(buf.byteLength > remaining ? buf.subarray(0, remaining) : buf);
+          received += Math.min(buf.byteLength, remaining);
+          if (received >= MAX_PROBE_RESPONSE_BYTES) {
+            capped = true;
+            finish(null, { status, bodyText: Buffer.concat(chunks).toString('utf8') });
+            res.destroy();
+          }
+        });
+        res.once('end', () => {
+          finish(null, { status, bodyText: Buffer.concat(chunks).toString('utf8') });
+        });
+        res.once('close', () => {
+          if (!settled && status > 0) {
+            finish(null, { status, bodyText: Buffer.concat(chunks).toString('utf8') });
+          }
+        });
+        res.on('error', (err) => finish(err));
+      },
+    );
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      req.destroy(Object.assign(new Error('Connectivity probe timed out'), { name: 'TimeoutError', code: 'ETIMEDOUT' }));
+    }, args.timeoutMs);
+    timer.unref?.();
+
+    req.on('error', (err) => finish(err));
+    if (args.body !== undefined) req.write(args.body);
+    req.end();
+  });
+}
+
 async function validateProbeTargetUrl(
   rawUrl: string,
-  opts: { allowPrivate: boolean; lookup: (hostname: string) => Promise<Array<{ address: string }>> },
-): Promise<{ ok: true; url: URL } | { ok: false; reason: HubProviderProbeReason; message: string }> {
+  lookup: (hostname: string) => Promise<Array<{ address: string; family?: number }>>,
+): Promise<
+  | { ok: true; url: URL; pinnedAddress: ProbeResolvedAddress }
+  | { ok: false; reason: HubProviderProbeReason; message: string; verificationOverride?: HubProviderVerificationState }
+> {
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -468,38 +652,54 @@ async function validateProbeTargetUrl(
   if (u.username || u.password || u.search || u.hash) {
     return { ok: false, reason: 'ssrf_blocked', message: 'baseUrl must not include credentials, query, or hash' };
   }
-  if (!opts.allowPrivate && u.protocol !== 'https:') {
+  if (u.protocol !== 'https:') {
     return { ok: false, reason: 'ssrf_blocked', message: 'HTTPS is required for provider connectivity tests' };
   }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
-    return { ok: false, reason: 'ssrf_blocked', message: 'Unsupported URL protocol' };
+  if (u.port && u.port !== '443') {
+    return { ok: false, reason: 'ssrf_blocked', message: 'Only standard HTTPS port 443 is permitted for Hub connectivity probes' };
   }
 
   const host = stripBrackets(u.hostname);
-  if (!opts.allowPrivate && isBlockedPrivateHostname(host)) {
+  if (isBlockedPrivateHostname(host)) {
     return { ok: false, reason: 'ssrf_blocked', message: 'Blocked unsafe target host (private/loopback/metadata)' };
   }
 
-  if (isIP(host) === 0) {
-    let addrs: Array<{ address: string }>;
-    try {
-      addrs = await opts.lookup(host);
-    } catch {
-      return { ok: false, reason: 'network_error', message: 'DNS resolution failed for provider host' };
+  // Layer 1: curated vendor host allowlist (fail-closed; never send Vault API key to arbitrary public hosts).
+  try {
+    validateHubProviderProbeBaseUrl(rawUrl);
+  } catch (err) {
+    if (err instanceof ProbeValidationError && err.code === 'probe_host_not_allowlisted') {
+      return {
+        ok: false,
+        reason: 'host_not_allowlisted',
+        message: 'Custom host is not in the Hub probe allowlist; save succeeds, verify on target node instead',
+        verificationOverride: 'not_checked',
+      };
     }
-    if (!Array.isArray(addrs) || addrs.length === 0) {
-      return { ok: false, reason: 'network_error', message: 'DNS lookup returned no addresses' };
-    }
-    if (!opts.allowPrivate) {
-      for (const entry of addrs) {
-        if (isForbiddenIp(String(entry.address ?? ''))) {
-          return { ok: false, reason: 'ssrf_blocked', message: 'Blocked unsafe resolved IP (private/loopback/metadata)' };
-        }
-      }
-    }
+    return { ok: false, reason: 'ssrf_blocked', message: 'Provider baseUrl rejected by Hub probe policy' };
   }
 
-  return { ok: true, url: u };
+  // Layer 2: resolve ALL A/AAAA records and verify every IP is public before pinning one address.
+  let addrs: Array<{ address: string; family?: number }>;
+  try {
+    addrs = await lookup(host);
+  } catch {
+    return { ok: false, reason: 'network_error', message: 'DNS resolution failed for provider host' };
+  }
+  if (!Array.isArray(addrs) || addrs.length === 0) {
+    return { ok: false, reason: 'network_error', message: 'DNS lookup returned no addresses' };
+  }
+  const validated: ProbeResolvedAddress[] = [];
+  for (const entry of addrs) {
+    const ip = String(entry?.address ?? '').trim();
+    const ipFamily = isIP(ip);
+    if ((ipFamily !== 4 && ipFamily !== 6) || isForbiddenIp(ip)) {
+      return { ok: false, reason: 'ssrf_blocked', message: 'Blocked unsafe resolved IP (private/loopback/metadata)' };
+    }
+    validated.push({ address: ip, family: ipFamily });
+  }
+
+  return { ok: true, url: u, pinnedAddress: validated[0] };
 }
 
 function classifyHttpFailure(status: number, endpoint: string): { reason: HubProviderProbeReason; message: string } {
@@ -526,33 +726,10 @@ function classifyFetchError(err: unknown): { reason: HubProviderProbeReason; mes
   if (name === 'TimeoutError' || name === 'AbortError' || /\b(timeout|timed out|aborted)\b/i.test(combined)) {
     return { reason: 'timeout', message: 'Connectivity probe timed out' };
   }
-  if (/(CERT_|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS|DEPTH_ZERO_SELF_SIGNED|TLS|SSL)/i.test(combined)) {
+  if (/(CERT_|CERTIFICATE|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS|DEPTH_ZERO_SELF_SIGNED|TLS|SSL)/i.test(combined)) {
     return { reason: 'tls_error', message: 'TLS certificate validation failed' };
   }
   return { reason: 'network_error', message: 'Network connection failed' };
-}
-
-async function readBoundedText(resp: Response, maxBytes = 4096): Promise<string> {
-  try {
-    const reader = resp.body?.getReader();
-    if (!reader) return '';
-    const chunks: Uint8Array[] = [];
-    let received = 0;
-    try {
-      while (received < maxBytes) {
-        const { done, value } = await reader.read();
-        if (done || !value) break;
-        const remaining = maxBytes - received;
-        chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value);
-        received += Math.min(value.byteLength, remaining);
-      }
-    } finally {
-      try { await reader.cancel(); } catch {}
-    }
-    return Buffer.concat(chunks).toString('utf8');
-  } catch {
-    return '';
-  }
 }
 
 function countModelsFromJson(bodyText: string): number | null {
@@ -666,8 +843,11 @@ export async function testHubProvider(
     endpoint: string;
     httpStatus: number | null;
     latencyMs: number;
+    verificationOverride?: HubProviderVerificationState;
   }) => {
-    const verification: HubProviderVerificationState = result.verified ? 'verified' : 'failed';
+    const verification: HubProviderVerificationState = result.verified
+      ? 'verified'
+      : (result.verificationOverride ?? 'failed');
     const knownSecrets = apiKey ? [apiKey] : [];
     let safeMessage = sanitizeHubProviderDiagnostic(result.message, knownSecrets, 240);
     if (knownSecrets.length > 0) {
@@ -741,21 +921,19 @@ export async function testHubProvider(
     ...(testProbeTransportOverride ?? {}),
     ...opts,
   };
-  const fetchFn = effectiveTransport.fetch ?? fetch;
+  const requestFn = effectiveTransport.request ?? sendPinnedHttpsRequest;
   const lookupFn = effectiveTransport.lookup
     ?? (async (hostname: string) => {
       const results = await dnsLookup(hostname, { all: true, verbatim: true });
-      return results.map((r) => ({ address: r.address }));
+      return results.map((r) => ({ address: r.address, family: r.family }));
     });
-  const allowPrivate = effectiveTransport.allowPrivateTargets === true
-    || process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE === '1';
   const rawTimeout = effectiveTransport.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const timeoutMs = Math.max(MIN_PROBE_TIMEOUT_MS, Math.min(MAX_PROBE_TIMEOUT_MS, Math.floor(rawTimeout)));
 
   const endpoints = buildProbeEndpoints(config.protocol, config.baseUrl);
   const t0 = performance.now();
 
-  const targetCheck = await validateProbeTargetUrl(config.baseUrl, { allowPrivate, lookup: lookupFn });
+  const targetCheck = await validateProbeTargetUrl(config.baseUrl, lookupFn);
   if (!targetCheck.ok) {
     return persistAndBuild({
       verified: false,
@@ -764,17 +942,38 @@ export async function testHubProvider(
       endpoint: endpoints.primaryPath,
       httpStatus: null,
       latencyMs: performance.now() - t0,
+      verificationOverride: targetCheck.verificationOverride,
+    });
+  }
+
+  const pinnedAddress = targetCheck.pinnedAddress;
+  const pinnedLookup = createPinnedProbeLookup(targetCheck.url.hostname, pinnedAddress);
+  const primaryUrl = new URL(endpoints.primaryUrl);
+  const fallbackUrl = new URL(endpoints.fallbackUrl);
+  if (primaryUrl.hostname !== targetCheck.url.hostname || fallbackUrl.hostname !== targetCheck.url.hostname) {
+    return persistAndBuild({
+      verified: false,
+      reason: 'ssrf_blocked',
+      message: 'Probe endpoint host diverged from validated baseUrl',
+      endpoint: endpoints.primaryPath,
+      httpStatus: null,
+      latencyMs: performance.now() - t0,
     });
   }
 
   const headers = endpoints.headers(apiKey);
-  let primaryResp: Response;
+  let primaryResp: HubProviderProbeResponse;
   try {
-    primaryResp = await fetchFn(endpoints.primaryUrl, {
+    primaryResp = await requestFn({
+      url: primaryUrl,
       method: 'GET',
       headers,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
+      pinnedAddress,
+      lookup: pinnedLookup,
+      servername: targetCheck.url.hostname,
+      rejectUnauthorized: true,
+      minVersion: 'TLSv1.2',
     });
   } catch (err) {
     const classified = classifyFetchError(err);
@@ -789,8 +988,7 @@ export async function testHubProvider(
   }
 
   if (primaryResp.status >= 200 && primaryResp.status < 300) {
-    const text = await readBoundedText(primaryResp, 4096);
-    const modelCount = countModelsFromJson(text);
+    const modelCount = countModelsFromJson(primaryResp.bodyText);
     const suffix = modelCount !== null ? `, ${modelCount} models` : '';
     return persistAndBuild({
       verified: true,
@@ -803,23 +1001,28 @@ export async function testHubProvider(
   }
 
   // Some compatible gateways omit /models or /v1/models (returning 404/405) while
-  // implementing chat/responses/messages. Probe the protocol inference endpoint once.
+  // implementing chat/responses/messages. Probe the protocol inference endpoint once
+  // using the EXACT same pinned IP and lookup callback (no second DNS resolution).
   if (primaryResp.status === 404 || primaryResp.status === 405) {
-    try { await primaryResp.body?.cancel(); } catch {}
     const elapsed = performance.now() - t0;
     const remainingMs = Math.max(500, Math.floor(timeoutMs - elapsed));
     const firstModel = config.models[0] ?? 'ping';
-    let fallbackResp: Response;
+    let fallbackResp: HubProviderProbeResponse;
     try {
-      fallbackResp = await fetchFn(endpoints.fallbackUrl, {
+      fallbackResp = await requestFn({
+        url: fallbackUrl,
         method: 'POST',
         headers: {
           ...headers,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(endpoints.fallbackBody(firstModel)),
-        redirect: 'manual',
-        signal: AbortSignal.timeout(remainingMs),
+        timeoutMs: remainingMs,
+        pinnedAddress,
+        lookup: pinnedLookup,
+        servername: targetCheck.url.hostname,
+        rejectUnauthorized: true,
+        minVersion: 'TLSv1.2',
       });
     } catch (err) {
       const classified = classifyFetchError(err);
@@ -832,7 +1035,6 @@ export async function testHubProvider(
         latencyMs: performance.now() - t0,
       });
     }
-    try { await fallbackResp.body?.cancel(); } catch {}
 
     if (fallbackResp.status >= 200 && fallbackResp.status < 300) {
       return persistAndBuild({
@@ -875,7 +1077,6 @@ export async function testHubProvider(
     });
   }
 
-  try { await primaryResp.body?.cancel(); } catch {}
   const failed = classifyHttpFailure(primaryResp.status, endpoints.primaryPath);
   return persistAndBuild({
     verified: false,

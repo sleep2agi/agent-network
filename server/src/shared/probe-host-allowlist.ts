@@ -126,3 +126,64 @@ export function validateBaseUrl(
     });
   }
 }
+
+// ── §4.4.4 Hub Global Provider connectivity probe allowlist (#6098) ─
+// Curated official provider API hosts that Hub-side POST /api/providers/:id/test
+// may send Vault credentials to. Keeps RFC-028 P1 VENDOR_HOST_ALLOWLIST.anthropic
+// intact while covering all 9 Hub presets + official endpoints. Any host outside
+// this curated list is rejected fail-closed (`probe_host_not_allowlisted`) so
+// Vault API keys are never sent to arbitrary public or custom URLs.
+export const HUB_PROVIDER_PROBE_HOST_ALLOWLIST: ReadonlyArray<RegExp> = [
+  ...VENDOR_HOST_ALLOWLIST.anthropic,
+  /^api\.openai\.com$/,
+  /^openrouter\.ai$/,
+  /^dashscope\.aliyuncs\.com$/,
+  /^dashscope-intl\.aliyuncs\.com$/,
+  /^api\.moonshot\.cn$/,
+  /^api\.minimaxi\.com$/,
+  /^open\.bigmodel\.cn$/,
+  /^api\.z\.ai$/,
+  /^api\.x\.ai$/,
+  /^generativelanguage\.googleapis\.com$/,
+];
+
+export function isAllowlistedHubProviderProbeHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase();
+  if (!host) return false;
+  return HUB_PROVIDER_PROBE_HOST_ALLOWLIST.some(re => re.test(host));
+}
+
+/** Pure, no I/O. Fail-closed URL + curated vendor host gate for Hub-side
+ *  provider connectivity probes (`POST /api/providers/:id/test`).
+ *  Requires strict `https:`, default port (443), no userinfo/query/hash,
+ *  and an exact match in `HUB_PROVIDER_PROBE_HOST_ALLOWLIST`. */
+export function validateHubProviderProbeBaseUrl(baseUrl: string): URL {
+  let u: URL;
+  try { u = new URL(baseUrl); }
+  catch {
+    throw new ProbeValidationError("probe_base_url_invalid", {
+      reason: "not a valid URL", baseUrl: baseUrl.slice(0, 100),
+    });
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    throw new ProbeValidationError("probe_base_url_invalid", {
+      reason: "must not include credentials, query, or hash",
+    });
+  }
+  if (u.protocol !== "https:") {
+    throw new ProbeValidationError("probe_base_url_invalid", {
+      reason: "must be https",
+    });
+  }
+  if (u.port && u.port !== "443") {
+    throw new ProbeValidationError("probe_base_url_invalid", {
+      reason: "only default HTTPS port 443 is permitted",
+    });
+  }
+  if (!isAllowlistedHubProviderProbeHost(u.hostname)) {
+    throw new ProbeValidationError("probe_host_not_allowlisted", {
+      host: u.hostname,
+    });
+  }
+  return u;
+}

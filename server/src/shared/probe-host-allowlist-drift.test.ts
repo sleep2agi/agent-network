@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   VENDOR_HOST_ALLOWLIST as HUB_ALLOW,
+  HUB_PROVIDER_PROBE_HOST_ALLOWLIST as HUB_GLOBAL_ALLOW,
   FORBIDDEN_IPV4_RE as HUB_V4,
   FORBIDDEN_IPV6_RE as HUB_V6,
 } from "./probe-host-allowlist.js";
@@ -95,5 +96,28 @@ describe("RFC-028 P1 — hub/daemon probe-host-allowlist drift guard", () => {
     const daemonV6 = (daemonMod.FORBIDDEN_IPV6_RE as ReadonlyArray<RegExp>).map(r => r.source);
     expect(daemonV4).toEqual(HUB_V4.map(r => r.source));
     expect(daemonV6).toEqual(HUB_V6.map(r => r.source));
+  });
+
+  test("HUB_PROVIDER_PROBE_HOST_ALLOWLIST is curated, anchored, and equal across hub + daemon", async () => {
+    const daemonMod = await import(DAEMON_PATH);
+    const daemonGlobal = (daemonMod.HUB_PROVIDER_PROBE_HOST_ALLOWLIST as ReadonlyArray<RegExp>).map(r => r.source);
+    const hubGlobal = HUB_GLOBAL_ALLOW.map(r => r.source);
+    expect(daemonGlobal).toEqual(hubGlobal);
+    expect([...hubGlobal].sort()).toEqual([
+      "^api\\.anthropic\\.com$",
+      "^api\\.deepseek\\.com$",
+      "^api\\.minimax\\.chat$",
+      "^api\\.minimax\\.io$",
+      "^api\\.minimaxi\\.com$",
+      "^api\\.moonshot\\.cn$",
+      "^api\\.openai\\.com$",
+      "^api\\.x\\.ai$",
+      "^api\\.z\\.ai$",
+      "^dashscope-intl\\.aliyuncs\\.com$",
+      "^dashscope\\.aliyuncs\\.com$",
+      "^generativelanguage\\.googleapis\\.com$",
+      "^open\\.bigmodel\\.cn$",
+      "^openrouter\\.ai$",
+    ]);
   });
 });
