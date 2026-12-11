@@ -19,6 +19,7 @@ import {
 import {
   isValidHubProviderModelId,
   recordHubProviderBinding,
+  resolveNodeHubProviderRuntime,
   sanitizeHubProviderDiagnostic,
   type HubProviderBindingStatus,
   type HubProviderDriftState,
@@ -436,6 +437,7 @@ export interface HubProviderProbeRequestArgs {
   headers: Record<string, string>;
   body?: string;
   timeoutMs: number;
+  maxResponseBytes?: number;
   pinnedAddress: ProbeResolvedAddress;
   lookup: LookupFunction;
   servername: string;
@@ -466,7 +468,10 @@ export function setHubProviderProbeTransportForTest(transport: HubProviderProbeT
 const DEFAULT_PROBE_TIMEOUT_MS = 8_000;
 const MIN_PROBE_TIMEOUT_MS = 500;
 const MAX_PROBE_TIMEOUT_MS = 15_000;
-const MAX_PROBE_RESPONSE_BYTES = 4096;
+const MAX_PROBE_FALLBACK_RESPONSE_BYTES = 4096;
+const MAX_PROBE_MODELS_RESPONSE_BYTES = 512 * 1024;
+const MAX_DISCOVERED_MODELS = 200;
+const SECRET_MODEL_PREFIX_RE = /^(sk-|ntok_|utok_|atok_|ctok_|dtok_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)/i;
 
 function stripBrackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
@@ -550,6 +555,11 @@ export async function sendPinnedHttpsRequest(
     headers['Content-Length'] = String(Buffer.byteLength(args.body, 'utf8'));
   }
 
+  const maxBytes = Math.max(
+    1024,
+    Math.min(MAX_PROBE_MODELS_RESPONSE_BYTES, Math.floor(args.maxResponseBytes ?? MAX_PROBE_MODELS_RESPONSE_BYTES)),
+  );
+
   return await new Promise<HubProviderProbeResponse>((resolve, reject) => {
     let settled = false;
     let timedOut = false;
@@ -597,7 +607,7 @@ export async function sendPinnedHttpsRequest(
         res.on('data', (chunk: Buffer | string) => {
           if (capped) return;
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          const remaining = MAX_PROBE_RESPONSE_BYTES - received;
+          const remaining = maxBytes - received;
           if (remaining <= 0) {
             capped = true;
             finish(null, { status, bodyText: Buffer.concat(chunks).toString('utf8') });
@@ -606,7 +616,7 @@ export async function sendPinnedHttpsRequest(
           }
           chunks.push(buf.byteLength > remaining ? buf.subarray(0, remaining) : buf);
           received += Math.min(buf.byteLength, remaining);
-          if (received >= MAX_PROBE_RESPONSE_BYTES) {
+          if (received >= maxBytes) {
             capped = true;
             finish(null, { status, bodyText: Buffer.concat(chunks).toString('utf8') });
             res.destroy();
@@ -732,13 +742,58 @@ function classifyFetchError(err: unknown): { reason: HubProviderProbeReason; mes
   return { reason: 'network_error', message: 'Network connection failed' };
 }
 
-function countModelsFromJson(bodyText: string): number | null {
-  if (!bodyText) return null;
+/**
+ * Extract, validate, deduplicate, and cap (<= 200) model IDs from a 200 JSON
+ * `/models` or `/v1/models` probe response (`{ data: [{ id }] }` or `{ models: [...] }`).
+ * Reuses the exact Hub Provider slash-model allowlist (`isValidHubProviderModelId`)
+ * and strips any secret-shaped or known-secret values.
+ */
+export function extractDiscoveredModelsFromJson(
+  bodyText: string,
+  knownSecrets: ReadonlyArray<string> = [],
+): { parsed: boolean; totalRaw: number | null; models: string[] } {
+  if (!bodyText) return { parsed: false, totalRaw: null, models: [] };
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(bodyText) as { data?: unknown };
-    if (Array.isArray(parsed?.data)) return parsed.data.length;
-  } catch {}
-  return null;
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return { parsed: false, totalRaw: null, models: [] };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { parsed: false, totalRaw: null, models: [] };
+  }
+  const obj = parsed as { data?: unknown; models?: unknown };
+  const rawList = Array.isArray(obj.data)
+    ? obj.data
+    : (Array.isArray(obj.models) ? obj.models : null);
+  if (!rawList) return { parsed: false, totalRaw: null, models: [] };
+
+  const activeSecrets = knownSecrets.filter((s) => typeof s === 'string' && s.length >= 4);
+  const seen = new Set<string>();
+  const models: string[] = [];
+
+  for (const item of rawList) {
+    if (models.length >= MAX_DISCOVERED_MODELS) break;
+    let candidate: unknown = null;
+    if (typeof item === 'string') {
+      candidate = item;
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as { id?: unknown; model?: unknown; name?: unknown };
+      candidate = typeof rec.id === 'string'
+        ? rec.id
+        : (typeof rec.model === 'string' ? rec.model : (typeof rec.name === 'string' ? rec.name : null));
+    }
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (!isValidHubProviderModelId(trimmed)) continue;
+    if (SECRET_MODEL_PREFIX_RE.test(trimmed)) continue;
+    if (activeSecrets.some((s) => trimmed.includes(s))) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    models.push(trimmed);
+  }
+
+  return { parsed: true, totalRaw: rawList.length, models };
 }
 
 function buildProbeEndpoints(protocol: Protocol, baseUrl: string): {
@@ -844,6 +899,7 @@ export async function testHubProvider(
     httpStatus: number | null;
     latencyMs: number;
     verificationOverride?: HubProviderVerificationState;
+    discoveredModels?: string[];
   }) => {
     const verification: HubProviderVerificationState = result.verified
       ? 'verified'
@@ -882,6 +938,7 @@ export async function testHubProvider(
         http_status: result.httpStatus,
         reason: result.reason,
       },
+      ...(result.discoveredModels !== undefined ? { discovered_models: result.discoveredModels } : {}),
       provider: updatedRow ? publicRow(h.networkId!, updatedRow, false) : null,
     };
     if (knownSecrets.length > 0) {
@@ -969,6 +1026,7 @@ export async function testHubProvider(
       method: 'GET',
       headers,
       timeoutMs,
+      maxResponseBytes: MAX_PROBE_MODELS_RESPONSE_BYTES,
       pinnedAddress,
       lookup: pinnedLookup,
       servername: targetCheck.url.hostname,
@@ -988,8 +1046,8 @@ export async function testHubProvider(
   }
 
   if (primaryResp.status >= 200 && primaryResp.status < 300) {
-    const modelCount = countModelsFromJson(primaryResp.bodyText);
-    const suffix = modelCount !== null ? `, ${modelCount} models` : '';
+    const extracted = extractDiscoveredModelsFromJson(primaryResp.bodyText, apiKey ? [apiKey] : []);
+    const suffix = extracted.totalRaw !== null ? `, ${extracted.totalRaw} models` : '';
     return persistAndBuild({
       verified: true,
       reason: 'ok',
@@ -997,6 +1055,7 @@ export async function testHubProvider(
       endpoint: endpoints.primaryPath,
       httpStatus: primaryResp.status,
       latencyMs: performance.now() - t0,
+      ...(extracted.parsed ? { discoveredModels: extracted.models } : {}),
     });
   }
 
@@ -1018,6 +1077,7 @@ export async function testHubProvider(
         },
         body: JSON.stringify(endpoints.fallbackBody(firstModel)),
         timeoutMs: remainingMs,
+        maxResponseBytes: MAX_PROBE_FALLBACK_RESPONSE_BYTES,
         pinnedAddress,
         lookup: pinnedLookup,
         servername: targetCheck.url.hostname,
@@ -1109,6 +1169,8 @@ interface BindingJoinRow {
   snap_observed_at: number | string | null;
   snap_error: string | null;
   node_alias: string | null;
+  node_runtime: string | null;
+  node_config_snapshot: string | null;
 }
 
 export interface HubProviderBindingView {
@@ -1143,7 +1205,7 @@ function computeProviderBindings(
     `SELECT b.request_id, b.provider_revision, b.daemon_node_id, b.daemon_provider_id, b.created_at,
             b.target_kind, b.target_node_id, b.runtime, b.status, b.applied_revision, b.applied_at, b.last_error,
             s.status AS snap_status, s.observed_at AS snap_observed_at, s.error AS snap_error,
-            n.alias AS node_alias
+            n.alias AS node_alias, n.runtime AS node_runtime, n.config_snapshot AS node_config_snapshot
        FROM hub_provider_bindings b
        LEFT JOIN daemon_provider_snapshots s ON s.request_id = b.request_id
        LEFT JOIN nodes n ON n.network_id = b.network_id AND n.node_id = COALESCE(b.target_node_id, b.daemon_node_id)
@@ -1171,7 +1233,9 @@ function computeProviderBindings(
   for (const r of rows) {
     const targetKind: HubProviderTargetKind = r.target_kind === 'node' ? 'node' : 'daemon';
     const targetId = r.target_node_id || r.daemon_node_id;
-    const runtime = r.runtime || (targetKind === 'node' ? 'opencode-v2' : 'codex-tui');
+    const runtime = targetKind === 'node'
+      ? resolveNodeHubProviderRuntime(r.node_runtime, r.node_config_snapshot, r.runtime)
+      : (r.runtime || 'codex-tui');
     const providerRevision = Number(r.provider_revision);
     const createdAt = Number(r.created_at);
 
@@ -1452,7 +1516,16 @@ export async function syncHubProvider(
       };
     }
     const { target } = job;
-    if (target.target_kind === 'node' && target.runtime === 'opencode-v2') {
+    if (target.target_kind === 'node' && (target.runtime === 'opencode-v2' || target.runtime === 'claude-agent-sdk')) {
+      if (target.runtime === 'claude-agent-sdk' && config.protocol !== 'anthropic-messages') {
+        return {
+          ok: false,
+          targetId: target.target_id,
+          targetKind: 'node',
+          runtime: target.runtime,
+          error: 'runtime_protocol_not_supported',
+        };
+      }
       const created = createOpenCodeV2ProviderRequest(
         relayCaller,
         target.target_id,

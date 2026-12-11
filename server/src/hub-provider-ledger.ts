@@ -15,6 +15,44 @@ const MAX_MODEL_ID_LEN = 128;
 const MAX_MODEL_SEGMENTS = 4;
 const MODEL_CHARS_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
+const CLAUDE_RUNTIME_ALIASES = new Set(["claude-agent-sdk", "claude", "claude-sdk", "agent-sdk"]);
+const OPENCODE_RUNTIME_ALIASES = new Set(["opencode-v2", "opencode-cli", "opencode"]);
+
+/**
+ * Normalize a raw `nodes.runtime` (or `config_snapshot.runtime`) string into the
+ * canonical Hub Provider binding runtime (`"claude-agent-sdk"` | `"opencode-v2"` | ...).
+ */
+export function normalizeNodeHubProviderRuntime(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (CLAUDE_RUNTIME_ALIASES.has(trimmed)) return "claude-agent-sdk";
+  if (OPENCODE_RUNTIME_ALIASES.has(trimmed)) return "opencode-v2";
+  return trimmed;
+}
+
+/**
+ * Resolve the authoritative binding runtime for a `target_kind = "node"` row.
+ * Prefers the live `nodes.runtime` column, falls back to `nodes.config_snapshot.runtime`,
+ * then to the stored binding runtime, and finally `"opencode-v2"` only for legacy null rows.
+ */
+export function resolveNodeHubProviderRuntime(
+  nodeRuntime: string | null | undefined,
+  configSnapshot?: string | null,
+  fallbackRuntime?: string | null,
+): string {
+  const fromCol = normalizeNodeHubProviderRuntime(nodeRuntime);
+  if (fromCol) return fromCol;
+  if (typeof configSnapshot === "string" && configSnapshot.trim()) {
+    try {
+      const parsed = JSON.parse(configSnapshot) as { runtime?: unknown };
+      const fromSnap = normalizeNodeHubProviderRuntime(parsed?.runtime);
+      if (fromSnap) return fromSnap;
+    } catch {}
+  }
+  return normalizeNodeHubProviderRuntime(fallbackRuntime) ?? "opencode-v2";
+}
+
 /**
  * Validate a Global Hub Provider model ID.
  * Permits slash-namespaced IDs such as `anthropic/claude-sonnet-4-5`,

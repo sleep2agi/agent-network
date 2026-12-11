@@ -30,6 +30,7 @@ import {
   isValidHubProviderModelId,
   markHubProviderBindingResult,
   recordHubProviderBinding,
+  resolveNodeHubProviderRuntime,
 } from "./hub-provider-ledger.js";
 import {
   OPENCODE_V2_CUSTOM_NATIVE_PACKAGES,
@@ -1374,13 +1375,14 @@ export function createOpenCodeV2ProviderRequest(
 
   // Hub Provider dispatch resolution: owner/admin only, same-network lookup, enabled check,
   // Vault credential resolution (direct key or secretKeyRef), encrypted via AES-GCM for target node.
-  let applyHubProviderMeta: { providerId: string; revision: number } | null = null;
+  let applyHubProviderMeta: { providerId: string; revision: number; runtime: string } | null = null;
   if (payloadToStore.op === "apply_hub_provider") {
     if (authz.role !== "owner" && authz.role !== "admin") {
       return fail(403, "vault_admin_required", {
         message: "network owner/admin role required to dispatch Hub Provider credentials",
       });
     }
+    const targetBindingRuntime = resolveNodeHubProviderRuntime(authz.node.runtime, authz.node.config_snapshot);
     const hubProviderId = parsed.hubProviderId ?? payloadToStore.hubProviderId;
     const stored = db.get<{ revision: number; config_json: string; secret_key_ref: string; updated_at: number }>(
       "SELECT revision, config_json, secret_key_ref, updated_at FROM hub_provider_configs WHERE network_id = ?1 AND provider_id = ?2",
@@ -1416,7 +1418,12 @@ export function createOpenCodeV2ProviderRequest(
         : null;
     if (!cfgId || !cfgLabel || !cfgProtocol || !cfgBaseUrl || !cfgModels) {
       return fail(400, "invalid_hub_provider", {
-        message: "Hub provider configuration is incompatible with OpenCode V2 custom provider constraints",
+        message: "Hub provider configuration is incompatible with node provider constraints",
+      });
+    }
+    if (targetBindingRuntime === "claude-agent-sdk" && cfgProtocol !== "anthropic-messages") {
+      return fail(409, "runtime_protocol_not_supported", {
+        message: "claude-agent-sdk nodes only support Hub Providers with protocol=anthropic-messages",
       });
     }
     let resolvedKey: string | null = null;
@@ -1441,7 +1448,11 @@ export function createOpenCodeV2ProviderRequest(
     payloadToStore.hubProviderId = hubProviderId;
     payloadToStore.hubProvider = dispatchSpec;
     payloadToStore.apiKey = resolvedKey;
-    applyHubProviderMeta = { providerId: hubProviderId, revision: Number(stored.revision) };
+    applyHubProviderMeta = {
+      providerId: hubProviderId,
+      revision: Number(stored.revision),
+      runtime: targetBindingRuntime,
+    };
   }
 
   const now = opts.now ?? Date.now();
@@ -1528,7 +1539,7 @@ export function createOpenCodeV2ProviderRequest(
       providerRevision: applyHubProviderMeta.revision,
       targetKind: "node",
       targetNodeId: authz.node.node_id,
-      runtime: "opencode-v2",
+      runtime: applyHubProviderMeta.runtime,
       daemonProviderId: applyHubProviderMeta.providerId,
       createdAt: now,
     });
