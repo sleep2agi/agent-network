@@ -1,49 +1,49 @@
 {
-  "version": "0.2.682",
-  "pub_date": "2026-12-11T01:38:55Z",
+  "version": "0.2.683",
+  "pub_date": "2026-12-11T03:27:35Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlI0Y2F4OEZBSCtPWjBsRkpScmJvb3VLQ3ZscUV5b0lvQXg2eHU0R2RKV25VZFFQcVZqNFNjMjRSc3BMT0haUnM5U0ZvY0RObW5xOUZqTDBMM3ZYRXdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTUyNDMyCWZpbGU6QU5ldC5hcHAudGFyLmd6CkVNMlBpWEFreHpwMmlVQVlYdjVzbzlsWm1rYlNQdG1FUVZkYTRzSHpwa2kxeTNYM2tmNFcyMnFMUmwvYXVJVDNMQm1LYmVPblBSSmRCc2RYb2NrQUJnPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/ANet_0.2.682_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmJRMENiYTU4d3J6Qk41eFMvVHhUOWtGR0xDZkpmaGZJViszZEVWVmlNVEd6TVdOd3o1NEJIVWlySTVUNEtRZkJyTmRMb3FFTzFETy9mSkRkci84U0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTU4OTY0CWZpbGU6QU5ldC5hcHAudGFyLmd6CmJ0SW9MYS8vR0lGZEpPYnJaQjE5aXV5REd5cGkwcUxIc1UyVi9jRi9BbU9RY1d5TU5XUlVYcmJDbWcyK3F6Q05DWVdSaVFYUFFNRUZodjNWYkFNWEF3PT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/ANet_0.2.683_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlI0Y2F4OEZBSCtPWjBsRkpScmJvb3VLQ3ZscUV5b0lvQXg2eHU0R2RKV25VZFFQcVZqNFNjMjRSc3BMT0haUnM5U0ZvY0RObW5xOUZqTDBMM3ZYRXdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTUyNDMyCWZpbGU6QU5ldC5hcHAudGFyLmd6CkVNMlBpWEFreHpwMmlVQVlYdjVzbzlsWm1rYlNQdG1FUVZkYTRzSHpwa2kxeTNYM2tmNFcyMnFMUmwvYXVJVDNMQm1LYmVPblBSSmRCc2RYb2NrQUJnPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/ANet_0.2.682_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmJRMENiYTU4d3J6Qk41eFMvVHhUOWtGR0xDZkpmaGZJViszZEVWVmlNVEd6TVdOd3o1NEJIVWlySTVUNEtRZkJyTmRMb3FFTzFETy9mSkRkci84U0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTU4OTY0CWZpbGU6QU5ldC5hcHAudGFyLmd6CmJ0SW9MYS8vR0lGZEpPYnJaQjE5aXV5REd5cGkwcUxIc1UyVi9jRi9BbU9RY1d5TU5XUlVYcmJDbWcyK3F6Q05DWVdSaVFYUFFNRUZodjNWYkFNWEF3PT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/ANet_0.2.683_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4Tlk0a0R1V1JPeFRXbVhUOEk5Wkh4aTZWVjd0cExBM2hDcnJ1S293c3JQSURJYmlPK3g1Q2xiTmRQTkJIQkpRNElhZytHRDVyTVZWU1JQYWt2VENFTEE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTUyNDY5CWZpbGU6QU5ldF8wLjIuNjgyX3g2NC1zZXR1cC5leGUKR3hCQkNVYjlKSkloWVF0aGRndnY3cGlCVlp1RVV6dHJkSUpncFBVcnp1OEhqQmg1L2QycHNQa0MxaHhFMlBUb3dXMXNxRE1FSUluNVExTmNGQ0pKQlE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/ANet_0.2.682_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4Tlh4QU4vRjdRNDN2VWprUjhzbzU0TnpqUkdqWXlrVEVqRHBLOEdsazd4K3QvbWViRWZ6WkZxeVd1QlJpVHYvMUdaMEtSd3dyangyS2JwV0lQbnhNbndVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTU3ODE3CWZpbGU6QU5ldF8wLjIuNjgzX3g2NC1zZXR1cC5leGUKaGpFQ0pQNGprQjlvamlrQkh3SitFMHZhTUJXMnBGc0dxc0RpQURIclNWZHMwV3M0dFdFT2g0T2JwY1dJdzdiYzVyVGZKYXo4SVFNMnpQNWF6VHh0Q0E9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/ANet_0.2.683_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4Tlk0a0R1V1JPeFRXbVhUOEk5Wkh4aTZWVjd0cExBM2hDcnJ1S293c3JQSURJYmlPK3g1Q2xiTmRQTkJIQkpRNElhZytHRDVyTVZWU1JQYWt2VENFTEE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTUyNDY5CWZpbGU6QU5ldF8wLjIuNjgyX3g2NC1zZXR1cC5leGUKR3hCQkNVYjlKSkloWVF0aGRndnY3cGlCVlp1RVV6dHJkSUpncFBVcnp1OEhqQmg1L2QycHNQa0MxaHhFMlBUb3dXMXNxRE1FSUluNVExTmNGQ0pKQlE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/ANet_0.2.682_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4Tlh4QU4vRjdRNDN2VWprUjhzbzU0TnpqUkdqWXlrVEVqRHBLOEdsazd4K3QvbWViRWZ6WkZxeVd1QlJpVHYvMUdaMEtSd3dyangyS2JwV0lQbnhNbndVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTU3ODE3CWZpbGU6QU5ldF8wLjIuNjgzX3g2NC1zZXR1cC5leGUKaGpFQ0pQNGprQjlvamlrQkh3SitFMHZhTUJXMnBGc0dxc0RpQURIclNWZHMwV3M0dFdFT2g0T2JwY1dJdzdiYzVyVGZKYXo4SVFNMnpQNWF6VHh0Q0E9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/ANet_0.2.683_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmRlK2djRlR0ejMyYlpNQlZka2FzdUFaeDlzV2YvMXlZSWZINCtqem0xTUdURXB4YkMrUjVsdHMxV1BwUExSYTdTbkZGKzQ0Q1ZzdmZIMmVFa1JWMXdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTUyNDY5CWZpbGU6QU5ldF8wLjIuNjgyX3g2NF9lbi1VUy5tc2kKRVdtNHFnZTJoQmRjdDlTK3ZpeHh5bEZkZzUwUnV0VXdCZkVWSjAwN2h1UWxNSE96QTRGWFBZaTZFeWFxMnpFaFZ2QVJCOVZobld1eldtSmx0VDBaQmc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/ANet_0.2.682_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmJ5bXRUYzdodkxtcktsdnhkd3VPbk1mdXpmMmlwa0JUNC92S212Vy9TTlFzVGJUYmZaTHRrSW1sYmdqak1GUE9lOWxmeUQ1ZUtIME1HdlR5Y0tiMmdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2OTU3ODE3CWZpbGU6QU5ldF8wLjIuNjgzX3g2NF9lbi1VUy5tc2kKZTNKWmFzRUhjaFM1ei9XRDFsV2VzdXVnZHNLSlBDTWI3NWM2cVEvWEwvZlR5OFVhdTU2cVdBQW5paDMxdW9iN2JINVFPaUlzbGRpTzc5NTduZUIvQ2c9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/ANet_0.2.683_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.682:\n- 新增：Hub Provider 新建时顶部可直接套用 9 个预设（OpenAI / Anthropic / DeepSeek / OpenRouter / 阿里百炼 / Kimi / MiniMax / 智谱 GLM / 自定义）；切换预设不会丢掉已填的凭据与启用状态（#6100）。\n- 改进：模型 ID 支持带命名空间的斜杠写法（如 anthropic/claude-sonnet-4-5），同时拦截首尾斜杠、连续斜杠、`..` 与超长等非法写法（#6100）。\n- 新增：OpenCode V2 节点版本预检（需 agent-node ≥ 2.5.2）。低于该版本时会在操作前提示升级方法，不再点了之后等 60 秒超时才失败（#6100）。\n\nWhat's new in 0.2.681:\n- 修复：OpenCode V2 的 Vault 列表一直转圈载入不出来；内嵌 Provider 面板高度为 0 看不到内容（#6077 补丁）。\n\nWhat's new in 0.2.680:\n- 新增：OpenCode V2 自定义 Provider 与 Hub Provider 一键下发，支持三协议、私有配置、自定义模型/Headers 与全入口配置（#6077）。\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.683:\n- 改进：桌面「有新版本」提示可以关掉，关闭后本会话内不再反复弹出（#6101）。\n- 新增：Hub Provider 支持连通性测试与诊断视图（含漂移对照、批量同步），粘贴的 Key 会自动去掉首尾空白（#6103）。\n- 修复：Hub Provider 的测试结果与绑定契约对齐——未测试、主机不在白名单、空别名、Claude Agent SDK、已发现模型这些情形不再误报（#6107）。\n\nWhat's new in 0.2.682:\n- 新增：Hub Provider 新建时顶部可直接套用 9 个预设（OpenAI / Anthropic / DeepSeek / OpenRouter / 阿里百炼 / Kimi / MiniMax / 智谱 GLM / 自定义）；切换预设不会丢掉已填的凭据与启用状态（#6100）。\n- 改进：模型 ID 支持带命名空间的斜杠写法（如 anthropic/claude-sonnet-4-5），同时拦截首尾斜杠、连续斜杠、`..` 与超长等非法写法（#6100）。\n- 新增：OpenCode V2 节点版本预检（需 agent-node ≥ 2.5.2）。低于该版本时会在操作前提示升级方法，不再点了之后等 60 秒超时才失败（#6100）。\n\nWhat's new in 0.2.681:\n- 修复：OpenCode V2 的 Vault 列表一直转圈载入不出来；内嵌 Provider 面板高度为 0 看不到内容（#6077 补丁）。\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.682_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/ANet_0.2.682_aarch64.dmg",
-      "size": 36475881
+      "name": "ANet_0.2.683_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/ANet_0.2.683_aarch64.dmg",
+      "size": 36446768
     },
     {
-      "name": "ANet_0.2.682_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/ANet_0.2.682_x64-setup.exe",
-      "size": 37110340
+      "name": "ANet_0.2.683_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/ANet_0.2.683_x64-setup.exe",
+      "size": 37116110
     },
     {
-      "name": "ANet_0.2.682_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/ANet_0.2.682_x64_en-US.msi",
-      "size": 51187712
+      "name": "ANet_0.2.683_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/ANet_0.2.683_x64_en-US.msi",
+      "size": 51195904
     },
     {
-      "name": "Agent.Network_0.2.682_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.682/Agent.Network_0.2.682_android-universal.apk",
-      "size": 91328147
+      "name": "Agent.Network_0.2.683_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.683/Agent.Network_0.2.683_android-universal.apk",
+      "size": 91371415
     }
   ]
 }
