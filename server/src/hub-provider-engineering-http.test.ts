@@ -1059,4 +1059,433 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
       expect(migrateHubProviderSchema(fakePg).errors.filter((e) => e.startsWith(`${col}:`))).toEqual([]);
     }
   });
+
+  test("7. #6106 claude-agent-sdk bindings record real runtime, heal legacy rows, sync anthropic-messages via #4152 ACK contract, and isolate protocol mismatch in batch /sync", async () => {
+    const { db } = await import("./db.js");
+    const { createNetworkTokenForNode } = await import("./auth.js");
+    const stamp = Date.now();
+
+    // Register a claude-agent-sdk node and a deleted-alias binding test fixture.
+    const claudeNodeId = `n_p6106_claude_${stamp}`;
+    const claudeAlias = `p6106-claude-${stamp}`;
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, owner_user_id, created_at, updated_at)
+       VALUES (?1, ?2, ?2, ?3, 'claude-agent-sdk', ?4, ?5, ?5)`,
+      [claudeNodeId, claudeAlias, netA, ownerUserId, stamp],
+    );
+    const claudeNodeToken = createNetworkTokenForNode(ownerUserId, netA, claudeAlias, claudeNodeId).token!;
+
+    // 7a. Direct apply_hub_provider with incompatible protocol (openai-responses) on claude-agent-sdk -> 409 runtime_protocol_not_supported, 0 binding rows written.
+    const badApply = await httpJson(
+      "POST",
+      `/api/nodes/${claudeNodeId}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+      ownerToken,
+      { op: "apply_hub_provider", hubProviderId: "codex-resp" },
+    );
+    expect(badApply.status).toBe(409);
+    expect(badApply.body.error).toBe("runtime_protocol_not_supported");
+    const bogusRows = db.all<any>(
+      "SELECT * FROM hub_provider_bindings WHERE network_id = ?1 AND provider_id = 'codex-resp' AND target_node_id = ?2",
+      netA,
+      claudeNodeId,
+    );
+    expect(bogusRows).toHaveLength(0);
+
+    // 7b. Apply anthropic-messages provider (`anthro-compat`, rev 1) to claude-agent-sdk node AND OpenCode V2 node.
+    const claudeApply = await httpJson(
+      "POST",
+      `/api/nodes/${claudeNodeId}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+      ownerToken,
+      { op: "apply_hub_provider", hubProviderId: "anthro-compat" },
+    );
+    expect(claudeApply.status).toBe(200);
+    const claudeReq1 = claudeApply.body.request_id as string;
+
+    // DB ledger row MUST record runtime='claude-agent-sdk' (never hardcoded 'opencode-v2').
+    const rawBindRow = db.get<{ runtime: string; target_kind: string }>(
+      "SELECT runtime, target_kind FROM hub_provider_bindings WHERE request_id = ?1",
+      claudeReq1,
+    )!;
+    expect(rawBindRow).toEqual({ runtime: "claude-agent-sdk", target_kind: "node" });
+
+    // Pull & ack using exact #4152 agent-node claude-agent-sdk ACK payload (no `package`, plus runtime/claudeProvider/runtimeApply).
+    const pullClaude1 = await httpJson("GET", `/api/node/opencode-v2-provider-requests/${claudeReq1}`, claudeNodeToken);
+    expect(pullClaude1.status).toBe(200);
+    expect(pullClaude1.body.payload.apiKey).toBe(SECRET_ANTHROPIC);
+    const ackClaude1 = await httpJson("POST", `/api/node/opencode-v2-provider-requests/${claudeReq1}/ack`, claudeNodeToken, {
+      ok: true,
+      data: {
+        hubProviderId: "anthro-compat",
+        created: true,
+        envWritten: "HUB_CLAUDE_ANTHRO_COMPAT_API_KEY",
+        provider: {
+          id: "anthro-compat",
+          name: "Anthropic Compat",
+          settings: { baseURL: "https://api.minimaxi.com/anthropic" },
+          headerKeys: [],
+          envNames: ["HUB_CLAUDE_ANTHRO_COMPAT_API_KEY"],
+          credentialPresent: true,
+          models: [{ modelID: "MiniMax-M2.5", name: "MiniMax-M2.5" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+        runtime: "claude-agent-sdk",
+        runtimeApply: {
+          strategy: "hot_env_and_next_turn",
+          requiresRestart: false,
+          reason: "claude_agent_sdk_env_hot_applied",
+        },
+        hotApplied: true,
+      },
+    });
+    expect(ackClaude1.status).toBe(200);
+
+    // Also simulate a legacy pre-#6106 row where a second `claude` node was written with stale runtime='opencode-v2'.
+    const legacyClaudeId = `n_p6106_claude_leg_${stamp}`;
+    const legacyClaudeAlias = `p6106-claude-leg-${stamp}`;
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, owner_user_id, created_at, updated_at)
+       VALUES (?1, ?2, ?2, ?3, 'claude', ?4, ?5, ?5)`,
+      [legacyClaudeId, legacyClaudeAlias, netA, ownerUserId, stamp],
+    );
+    db.run(
+      `INSERT INTO hub_provider_bindings (
+         request_id, network_id, provider_id, provider_revision, daemon_node_id, daemon_provider_id,
+         created_at, target_kind, target_node_id, runtime, status, applied_revision, applied_at, last_error
+       ) VALUES (?1, ?2, 'anthro-compat', 1, ?3, 'anthro-compat', ?4, 'node', ?3, 'opencode-v2', 'succeeded', 1, ?4, NULL)`,
+      [`ocp_leg_claude_${stamp}`, netA, legacyClaudeId, stamp - 1000],
+    );
+
+    // Also bind an OpenCode V2 node to `anthro-compat` so cross-runtime matrix shows BOTH runtimes accurately.
+    const ocAnthro = await httpJson(
+      "POST",
+      `/api/nodes/${ocNodeId1}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+      ownerToken,
+      { op: "apply_hub_provider", hubProviderId: "anthro-compat" },
+    );
+    expect(ocAnthro.status).toBe(200);
+    const ocAnthroReq = ocAnthro.body.request_id as string;
+    await httpJson("GET", `/api/node/opencode-v2-provider-requests/${ocAnthroReq}`, ocNodeToken1);
+    await httpJson("POST", `/api/node/opencode-v2-provider-requests/${ocAnthroReq}/ack`, ocNodeToken1, {
+      ok: true,
+      data: {
+        hubProviderId: "anthro-compat",
+        created: true,
+        provider: {
+          id: "anthro-compat",
+          name: "Anthropic Compat",
+          package: "@opencode/ai/providers/anthropic",
+          settings: { baseURL: "https://api.minimaxi.com/anthropic" },
+          headerKeys: [],
+          envNames: [],
+          models: [{ modelID: "MiniMax-M2.5" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+      },
+    });
+
+    const bAnthro = await httpJson("GET", `/api/providers/anthro-compat/bindings?network_id=${netA}`, ownerToken);
+    expect(bAnthro.status).toBe(200);
+    expect(bAnthro.body.summary).toEqual({ total: 3, in_sync: 3, outdated: 0, disabled_upstream: 0 });
+    expect(bAnthro.body.bindings.find((b: any) => b.target_id === claudeNodeId)).toMatchObject({
+      target_kind: "node",
+      runtime: "claude-agent-sdk",
+      alias: claudeAlias,
+      applied_revision: 1,
+      status: "succeeded",
+      drift: "in_sync",
+    });
+    expect(bAnthro.body.bindings.find((b: any) => b.target_id === legacyClaudeId)).toMatchObject({
+      target_kind: "node",
+      runtime: "claude-agent-sdk",
+      alias: legacyClaudeAlias,
+      applied_revision: 1,
+      drift: "in_sync",
+    });
+    expect(bAnthro.body.bindings.find((b: any) => b.target_id === ocNodeId1)).toMatchObject({
+      target_kind: "node",
+      runtime: "opencode-v2",
+      alias: ocNodeAlias1,
+      applied_revision: 1,
+      drift: "in_sync",
+    });
+
+    // 7c. Rotate `anthro-compat` (rev 1 -> 2) and run POST /api/providers/anthro-compat/sync targeting claudeNodeId!
+    const rotatedAnthroKey = "sk-ant-6106-ROTATED-DO-NOT-LEAK-11223344";
+    const rotRes = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 1,
+      provider: {
+        id: "anthro-compat",
+        label: "Anthropic Compat",
+        enabled: true,
+        protocol: "anthropic-messages",
+        baseUrl: "https://api.minimaxi.com/anthropic",
+        models: ["minimax/MiniMax-M2.5"],
+        key: rotatedAnthroKey,
+      },
+    });
+    expect(rotRes.status).toBe(200);
+    expect(rotRes.body.provider.revision).toBe(2);
+
+    const syncClaudePromise = httpJson("POST", `/api/providers/anthro-compat/sync?network_id=${netA}`, ownerToken, {
+      targetIds: [claudeNodeId],
+      waitMs: 5000,
+    });
+
+    let claudeSyncReqId: string | null = null;
+    for (let i = 0; i < 60; i++) {
+      const pending = db.get<{ request_id: string }>(
+        `SELECT request_id FROM opencode_v2_provider_requests
+          WHERE network_id = ?1 AND target_node_id = ?2 AND status = 'pending' AND op = 'apply_hub_provider'
+          ORDER BY created_at DESC LIMIT 1`,
+        netA,
+        claudeNodeId,
+      );
+      if (pending) {
+        claudeSyncReqId = pending.request_id;
+        break;
+      }
+      await Bun.sleep(15);
+    }
+    expect(claudeSyncReqId).not.toBeNull();
+
+    // Verify binding row recorded during /sync has runtime='claude-agent-sdk'.
+    const syncBindRow = db.get<{ runtime: string; provider_revision: number }>(
+      "SELECT runtime, provider_revision FROM hub_provider_bindings WHERE request_id = ?1",
+      claudeSyncReqId!,
+    )!;
+    expect(syncBindRow).toEqual({ runtime: "claude-agent-sdk", provider_revision: 2 });
+
+    const pullSyncClaude = await httpJson("GET", `/api/node/opencode-v2-provider-requests/${claudeSyncReqId}`, claudeNodeToken);
+    expect(pullSyncClaude.status).toBe(200);
+    expect(pullSyncClaude.body.payload.apiKey).toBe(rotatedAnthroKey);
+    const ackSyncClaude = await httpJson("POST", `/api/node/opencode-v2-provider-requests/${claudeSyncReqId}/ack`, claudeNodeToken, {
+      ok: true,
+      data: {
+        hubProviderId: "anthro-compat",
+        created: false,
+        envWritten: "HUB_CLAUDE_ANTHRO_COMPAT_API_KEY",
+        provider: {
+          id: "anthro-compat",
+          name: "Anthropic Compat",
+          settings: { baseURL: "https://api.minimaxi.com/anthropic" },
+          headerKeys: [],
+          envNames: ["HUB_CLAUDE_ANTHRO_COMPAT_API_KEY"],
+          credentialPresent: true,
+          models: [{ modelID: "minimax/MiniMax-M2.5", name: "minimax/MiniMax-M2.5" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+        runtime: "claude-agent-sdk",
+        rotated: true,
+        hotApplied: true,
+      },
+    });
+    expect(ackSyncClaude.status).toBe(200);
+
+    const syncClaudeRes = await syncClaudePromise;
+    expect(syncClaudeRes.status).toBe(200);
+    expect(syncClaudeRes.body.ok).toBe(true);
+    expect(syncClaudeRes.body.summary).toEqual({ requested: 1, succeeded: 1, queued: 0, failed: 0 });
+    expect(syncClaudeRes.body.results[0]).toMatchObject({
+      ok: true,
+      targetId: claudeNodeId,
+      targetKind: "node",
+      runtime: "claude-agent-sdk",
+      status: "succeeded",
+      appliedRevision: 2,
+    });
+    expect(syncClaudeRes.text).not.toContain(rotatedAnthroKey);
+
+    const bAfterClaudeSync = await httpJson("GET", `/api/providers/anthro-compat/bindings?network_id=${netA}`, ownerToken);
+    expect(bAfterClaudeSync.body.bindings.find((b: any) => b.target_id === claudeNodeId)).toMatchObject({
+      runtime: "claude-agent-sdk",
+      applied_revision: 2,
+      drift: "in_sync",
+    });
+
+    // 7d. Protocol change to openai-responses -> batch /sync rejects claudeNodeId with runtime_protocol_not_supported WITHOUT interrupting ocNodeId1!
+    const switchProto = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 2,
+      provider: {
+        id: "anthro-compat",
+        label: "Anthropic Compat",
+        enabled: true,
+        protocol: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        models: ["gpt-5.4"],
+        key: rotatedAnthroKey,
+      },
+    });
+    expect(switchProto.status).toBe(200);
+    expect(switchProto.body.provider.revision).toBe(3);
+
+    const mixedSyncPromise = httpJson("POST", `/api/providers/anthro-compat/sync?network_id=${netA}`, ownerToken, {
+      targetIds: [claudeNodeId, ocNodeId1],
+      waitMs: 5000,
+    });
+
+    let ocSyncReqId: string | null = null;
+    for (let i = 0; i < 60; i++) {
+      const pending = db.get<{ request_id: string }>(
+        `SELECT request_id FROM opencode_v2_provider_requests
+          WHERE network_id = ?1 AND target_node_id = ?2 AND status = 'pending' AND op = 'apply_hub_provider'
+          ORDER BY created_at DESC LIMIT 1`,
+        netA,
+        ocNodeId1,
+      );
+      if (pending) {
+        ocSyncReqId = pending.request_id;
+        break;
+      }
+      await Bun.sleep(15);
+    }
+    expect(ocSyncReqId).not.toBeNull();
+    await httpJson("GET", `/api/node/opencode-v2-provider-requests/${ocSyncReqId}`, ocNodeToken1);
+    await httpJson("POST", `/api/node/opencode-v2-provider-requests/${ocSyncReqId}/ack`, ocNodeToken1, {
+      ok: true,
+      data: {
+        hubProviderId: "anthro-compat",
+        created: false,
+        provider: {
+          id: "anthro-compat",
+          name: "Anthropic Compat",
+          package: "@opencode/ai/providers/openai",
+          settings: { baseURL: "https://api.openai.com/v1" },
+          headerKeys: [],
+          envNames: [],
+          models: [{ modelID: "gpt-5.4" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+      },
+    });
+
+    const mixedRes = await mixedSyncPromise;
+    expect(mixedRes.status).toBe(200);
+    expect(mixedRes.body.ok).toBe(false);
+    expect(mixedRes.body.summary).toEqual({ requested: 2, succeeded: 1, queued: 0, failed: 1 });
+    expect(mixedRes.body.results.find((r: any) => r.targetId === claudeNodeId)).toMatchObject({
+      ok: false,
+      targetKind: "node",
+      runtime: "claude-agent-sdk",
+      error: "runtime_protocol_not_supported",
+    });
+    expect(mixedRes.body.results.find((r: any) => r.targetId === ocNodeId1)).toMatchObject({
+      ok: true,
+      targetKind: "node",
+      runtime: "opencode-v2",
+      status: "succeeded",
+      appliedRevision: 3,
+    });
+  });
+
+  test("8. #6106 POST /api/providers/:id/test returns validated, deduped, <=200 discovered_models[] without extra outbound requests or DB bloat", async () => {
+    const { setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
+
+    // 8a. 250 upstream models + duplicates + invalid slash/traversal + secret-shaped + leaked API key -> deduped, cleaned, capped at 200, 1 single request!
+    const hugeModels = [
+      { id: "anthropic/claude-sonnet-4-5" },
+      { id: "anthropic/claude-sonnet-4-5" }, // duplicate
+      { id: "/bad/leading-slash" },
+      { id: "org/../escape" },
+      { id: "sk-secret-shaped-id" },
+      { id: SECRET_INITIAL }, // upstream echoing API key must be stripped
+      ...Array.from({ length: 245 }, (_, i) => ({ id: `vendor/model-${i}` })),
+    ];
+    let probeCalls = 0;
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => {
+        probeCalls++;
+        return {
+          status: 200,
+          bodyText: JSON.stringify({ data: hugeModels }),
+        };
+      },
+    });
+
+    const res200 = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+    expect(res200.status).toBe(200);
+    expect(res200.body.ok).toBe(true);
+    expect(probeCalls).toBe(1);
+    expect(Array.isArray(res200.body.discovered_models)).toBe(true);
+    expect(res200.body.discovered_models.length).toBe(200);
+    expect(res200.body.discovered_models[0]).toBe("anthropic/claude-sonnet-4-5");
+    expect(res200.body.discovered_models[1]).toBe("vendor/model-0");
+    expect(res200.body.discovered_models).not.toContain("/bad/leading-slash");
+    expect(res200.body.discovered_models).not.toContain("org/../escape");
+    expect(res200.body.discovered_models).not.toContain("sk-secret-shaped-id");
+    expect(res200.text).not.toContain(SECRET_INITIAL);
+
+    // GET /api/providers MUST NOT persist discovered_models into provider rows and MUST keep compatible_runtimes unchanged.
+    const listed = await httpJson("GET", `/api/providers?network_id=${netA}`, ownerToken);
+    const orRow = listed.body.providers.find((p: any) => p.id === "openrouter-main");
+    expect(orRow.discovered_models).toBeUndefined();
+    expect(orRow.compatible_runtimes).toEqual([]);
+
+    // 8b. `{ models: [...] }` shape (both string entries and `{ name }`/`{ id }` objects) is also extracted cleanly.
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => ({
+        status: 200,
+        bodyText: JSON.stringify({
+          models: [
+            { name: "models/gemini-2.5-pro" },
+            { id: "deepseek/deepseek-r1" },
+            "qwen/qwen3-coder",
+            { id: "deepseek/deepseek-r1" }, // dup
+          ],
+        }),
+      }),
+    });
+    const resModelsKey = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+    expect(resModelsKey.status).toBe(200);
+    expect(resModelsKey.body.ok).toBe(true);
+    expect(resModelsKey.body.discovered_models).toEqual([
+      "models/gemini-2.5-pro",
+      "deepseek/deepseek-r1",
+      "qwen/qwen3-coder",
+    ]);
+
+    // 8c. Non-JSON 200 body OR fallback POST endpoint -> safely omits discovered_models.
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => ({ status: 200, bodyText: "<html>not json</html>" }),
+    });
+    const resNonJson = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+    expect(resNonJson.status).toBe(200);
+    expect(resNonJson.body.ok).toBe(true);
+    expect(resNonJson.body.discovered_models).toBeUndefined();
+
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async (args) => {
+        if (args.url.pathname.endsWith("/models")) return { status: 404, bodyText: "not found" };
+        return { status: 200, bodyText: JSON.stringify({ choices: [{ message: { content: "ok" } }] }) };
+      },
+    });
+    const resFallback = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+    expect(resFallback.status).toBe(200);
+    expect(resFallback.body.ok).toBe(true);
+    expect(resFallback.body.probe.reason).toBe("ok_fallback");
+    expect(resFallback.body.discovered_models).toBeUndefined();
+  });
 });
