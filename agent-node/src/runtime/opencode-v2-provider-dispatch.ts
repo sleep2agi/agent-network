@@ -29,6 +29,18 @@ import {
   type OpenCodeV2CustomProviderErrorCode,
 } from "./opencode-v2-custom-provider";
 import {
+  ClaudeHubProviderError,
+  applyClaudeHubProvider,
+  isClaudeAgentSdkRuntime,
+  readClaudeHubProviderState,
+  readClaudeNodeRuntime,
+  removeClaudeHubProvider,
+  toClaudeHubProviderCustomSummary,
+  type AtomicFileWriter,
+  type ClaudeHubProviderErrorCode,
+  type ClaudeHubProviderSummary,
+} from "./claude-hub-provider";
+import {
   executeOpenCodeV2ProviderOp,
   toOpenCodeV2ProviderErrorPayload,
   type OpenCodeV2ProviderCallOptions,
@@ -57,6 +69,8 @@ export interface OpenCodeV2ProviderDispatchDeps {
   authToken: string;
   selfNodeId: string;
   selfAlias: string;
+  /** Optional normalized/raw runtime of the current process (e.g. `"claude"` / `"claude-agent-sdk"`). */
+  selfRuntime?: string;
   isHostSupervisor: boolean;
   nodeWorkDir: string;
   cwd: string;
@@ -66,6 +80,16 @@ export interface OpenCodeV2ProviderDispatchDeps {
   log: (message: string) => void;
   warn: (message: string) => void;
   onCatalogRefreshed?: (catalog: OpenCodeV2ProviderCatalogSnapshot) => Promise<void> | void;
+  /**
+   * Optional live `process.env` of the current node process. Only passed to
+   * `applyClaudeHubProvider` / `removeClaudeHubProvider` when targeting self-node
+   * (NEVER mutated on a `host_supervisor` daemon acting on a child node).
+   */
+  liveEnv?: NodeJS.ProcessEnv;
+  /** Invoked on self-node after `claude-agent-sdk` Hub Provider apply/delete succeeds. */
+  onClaudeHubProviderChanged?: (state: ClaudeHubProviderSummary | null) => Promise<void> | void;
+  /** Optional atomic file writer hook (primarily for rollback tests). */
+  writeFileAtomic?: AtomicFileWriter;
   fetchImpl?: typeof fetch;
   resolveEndpoint?: (targetNodeId: string, targetAlias: string) => OpenCodeV2CatalogEndpoint | null;
   resolveWorkDir?: (targetNodeId: string, targetAlias: string) => string | null;
@@ -151,6 +175,25 @@ function mapCustomErrorCode(code: OpenCodeV2CustomProviderErrorCode): OpenCodeV2
   }
 }
 
+function mapClaudeErrorCode(code: ClaudeHubProviderErrorCode): OpenCodeV2ProviderErrorCode {
+  switch (code) {
+    case "not_found":
+      return "not_found";
+    case "invalid_node_dir":
+      return "invalid_target";
+    case "unsafe_file":
+    case "invalid_config_json":
+    case "invalid_secrets_env":
+    case "vault_secret_missing":
+    case "hub_provider_disabled":
+      return "conflict";
+    case "write_failed":
+      return "unavailable";
+    default:
+      return "invalid_params";
+  }
+}
+
 function toCustomProviderErrorPayload(
   err: unknown,
   knownSecrets: readonly string[],
@@ -162,7 +205,125 @@ function toCustomProviderErrorPayload(
       message: sanitizeOpenCodeV2ProviderText(err.message, { maxChars: 240, knownSecrets }) || code,
     };
   }
+  if (err instanceof ClaudeHubProviderError) {
+    const code = mapClaudeErrorCode(err.code);
+    return {
+      code,
+      message: sanitizeOpenCodeV2ProviderText(err.message, { maxChars: 240, knownSecrets }) || code,
+    };
+  }
   return toOpenCodeV2ProviderErrorPayload(err, knownSecrets);
+}
+
+const HUB_COMPAT_APPLY_HINT = {
+  strategy: "controlled_restart",
+  requiresRestart: true,
+  reason: "opencode_inline_config_and_env_loaded_at_start",
+  refreshAction: "refresh_catalog_after_restart",
+} as const;
+
+function executeClaudeCustomProviderRequest(
+  workDir: string,
+  payload: OpenCodeV2CustomProviderRequest,
+  opts: {
+    liveEnv?: NodeJS.ProcessEnv;
+    log: (message: string) => void;
+    writeFileAtomic?: AtomicFileWriter;
+  },
+): {
+  data: Record<string, unknown>;
+  notifyChanged: boolean;
+  nextState?: ClaudeHubProviderSummary | null;
+} {
+  switch (payload.op) {
+    case "list_custom_providers": {
+      const state = readClaudeHubProviderState(workDir, {
+        ...(opts.liveEnv ? { runtimeEnv: opts.liveEnv } : {}),
+      });
+      return {
+        data: {
+          providers: state ? [toClaudeHubProviderCustomSummary(state)] : [],
+          runtime: "claude-agent-sdk",
+          ...(state ? { claudeProvider: state } : {}),
+        },
+        notifyChanged: false,
+      };
+    }
+    case "apply_hub_provider": {
+      const rawHub = payload.hubProvider as unknown as Record<string, unknown>;
+      const secretKeyRef =
+        typeof rawHub.secretKeyRef === "string" && rawHub.secretKeyRef.trim()
+          ? rawHub.secretKeyRef.trim()
+          : undefined;
+      const revision =
+        typeof rawHub.revision === "number" && Number.isSafeInteger(rawHub.revision) && rawHub.revision >= 0
+          ? rawHub.revision
+          : undefined;
+      const hasDirectApiKey = typeof payload.apiKey === "string" && payload.apiKey.length > 0;
+      const passApiKey = hasDirectApiKey || !secretKeyRef;
+      const res = applyClaudeHubProvider(
+        workDir,
+        {
+          id: payload.hubProvider.id,
+          label: payload.hubProvider.label,
+          protocol: payload.hubProvider.protocol,
+          baseUrl: payload.hubProvider.baseUrl,
+          models: payload.hubProvider.models,
+          ...(secretKeyRef ? { secretKeyRef } : {}),
+          ...(revision !== undefined ? { revision } : {}),
+        },
+        {
+          ...(passApiKey ? { apiKey: payload.apiKey } : {}),
+          ...(opts.liveEnv ? { liveEnv: opts.liveEnv, runtimeEnv: opts.liveEnv } : {}),
+          log: opts.log,
+          ...(opts.writeFileAtomic ? { writeFileAtomic: opts.writeFileAtomic } : {}),
+        },
+      );
+      return {
+        data: {
+          hubProviderId: payload.hubProviderId,
+          provider: toClaudeHubProviderCustomSummary(res.provider),
+          created: res.created,
+          ...(res.envWritten ? { envWritten: res.envWritten } : {}),
+          apply: HUB_COMPAT_APPLY_HINT,
+          runtime: "claude-agent-sdk",
+          claudeProvider: res.provider,
+          runtimeApply: res.apply,
+          rotated: res.rotated,
+          hotApplied: res.hotApplied,
+        },
+        notifyChanged: true,
+        nextState: res.provider,
+      };
+    }
+    case "delete_custom_provider": {
+      const res = removeClaudeHubProvider(workDir, {
+        expectedProviderId: payload.providerID,
+        removeOrphanedSecretEnv: true,
+        ...(opts.liveEnv ? { liveEnv: opts.liveEnv } : {}),
+        log: opts.log,
+        ...(opts.writeFileAtomic ? { writeFileAtomic: opts.writeFileAtomic } : {}),
+      });
+      return {
+        data: {
+          providerID: res.id,
+          deleted: true,
+          removedEnvNames: res.removedEnvNames,
+          apply: HUB_COMPAT_APPLY_HINT,
+          runtime: "claude-agent-sdk",
+          hotApplied: res.hotApplied,
+        },
+        notifyChanged: true,
+        nextState: null,
+      };
+    }
+    case "upsert_custom_provider": {
+      throw new ClaudeHubProviderError(
+        "unsupported_protocol_for_runtime",
+        "claude-agent-sdk nodes only support apply_hub_provider with protocol=anthropic-messages",
+      );
+    }
+  }
 }
 
 function executeCustomProviderRequest(
@@ -316,15 +477,38 @@ export async function handleOpenCodeV2ProviderDoorbell(
           ok: false,
           error: {
             code: "unavailable",
-            message: "OpenCode V2 node work directory is unavailable",
+            message: "Target node work directory is unavailable",
           },
         });
         return;
       }
+      const isSelfTarget = Boolean(targetNodeId && targetNodeId === deps.selfNodeId);
+      const targetRuntime = readClaudeNodeRuntime(workDir) ?? (isSelfTarget ? (deps.selfRuntime ?? null) : null);
       try {
-        const data = executeCustomProviderRequest(workDir, payload as OpenCodeV2CustomProviderRequest);
-        await postAck({ ok: true, data });
-        deps.log(`[opencode-v2-provider] ${payload.op} (${requestId}) succeeded`);
+        if (isClaudeAgentSdkRuntime(targetRuntime)) {
+          const claudeRes = executeClaudeCustomProviderRequest(
+            workDir,
+            payload as OpenCodeV2CustomProviderRequest,
+            {
+              liveEnv: isSelfTarget ? deps.liveEnv : undefined,
+              log: deps.log,
+              writeFileAtomic: deps.writeFileAtomic,
+            },
+          );
+          await postAck({ ok: true, data: claudeRes.data });
+          deps.log(`[claude-hub-provider] ${payload.op} (${requestId}) succeeded`);
+          if (claudeRes.notifyChanged && isSelfTarget && deps.onClaudeHubProviderChanged) {
+            try {
+              await deps.onClaudeHubProviderChanged(claudeRes.nextState ?? null);
+            } catch (e) {
+              deps.warn(`[claude-hub-provider] post-change hook failed: ${sanitizeOpenCodeV2ProviderText(e instanceof Error ? e.message : String(e), { knownSecrets })}`);
+            }
+          }
+        } else {
+          const data = executeCustomProviderRequest(workDir, payload as OpenCodeV2CustomProviderRequest);
+          await postAck({ ok: true, data });
+          deps.log(`[opencode-v2-provider] ${payload.op} (${requestId}) succeeded`);
+        }
       } catch (err) {
         const safeErr = toCustomProviderErrorPayload(err, knownSecrets);
         await postAck({ ok: false, error: safeErr });

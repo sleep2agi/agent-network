@@ -457,4 +457,84 @@ describe("#6075 mapHubProviderToOpenCodeV2Custom lossless mapping & runtime wiri
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("#6099 supports slash-namespaced models in custom & Hub provider mapping while rejecting malformed paths and control chars", () => {
+    const dir = makeTempWorkDir("slash-models");
+    const secret = "sk-openrouter-slash-secret-887766";
+    try {
+      const validSlashModels = [
+        "anthropic/claude-sonnet-4-5",
+        "deepseek/deepseek-chat",
+        "qwen/qwen3-coder",
+        "openrouter/anthropic/claude-3.7-sonnet:thinking",
+      ];
+
+      // 1. mapHubProviderToOpenCodeV2Custom + upsertCustomProvider + wireOpenCodeV2NativeProviders
+      const mapped = mapHubProviderToOpenCodeV2Custom({
+        id: "openrouter-gw",
+        label: "OpenRouter Gateway",
+        enabled: true,
+        protocol: "openai-chat-completions",
+        baseUrl: "https://openrouter.ai/api/v1",
+        models: validSlashModels,
+        secretKeyRef: "OPENROUTER_API_KEY",
+      });
+      expect(Object.keys(mapped.provider.models ?? {})).toEqual(validSlashModels);
+
+      const saved = upsertCustomProvider(dir, { ...mapped.input, apiKey: secret });
+      expect(saved.provider.models.map((m) => m.modelID)).toEqual(validSlashModels);
+      expect(listCustomProviders(dir)[0]?.models.map((m) => m.modelID)).toEqual(validSlashModels);
+      expect(JSON.stringify(saved)).not.toContain(secret);
+
+      const childEnv: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: JSON.stringify({}) };
+      const wired = wireOpenCodeV2NativeProviders(childEnv, {
+        workDir: dir,
+        parentEnv: { OPENROUTER_API_KEY: secret },
+        configEnvKeys: ["OPENROUTER_API_KEY"],
+      });
+      expect(wired.wiredProviders).toEqual(["openrouter-gw"]);
+      expect(wired.skippedProviders).toEqual([]);
+
+      // 2. Reject leading/trailing '/', consecutive '//', '..', '.' segment, control chars, and secret shapes
+      const badModels = [
+        "/anthropic/claude-sonnet-4-5",
+        "anthropic/claude-sonnet-4-5/",
+        "anthropic//claude-sonnet-4-5",
+        "anthropic/../etc",
+        "../claude",
+        "anthropic/./claude",
+        "anthropic/claude..v2",
+        "anthropic/claude\nchat",
+        "anthropic/claude\u0000",
+        "sk-secret-model-123456",
+      ];
+      for (const badModel of badModels) {
+        expect(() =>
+          mapHubProviderToOpenCodeV2Custom({
+            id: "bad-slash",
+            label: "Bad Slash",
+            protocol: "openai-chat-completions",
+            baseUrl: "https://openrouter.ai/api/v1",
+            models: [badModel],
+          }),
+        ).toThrow(OpenCodeV2CustomProviderError);
+
+        let upsertErr: unknown;
+        try {
+          upsertCustomProvider(dir, {
+            id: "bad-slash",
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: { baseURL: "https://openrouter.ai/api/v1" },
+            models: [{ modelID: badModel, name: "Bad" }],
+          });
+        } catch (e) {
+          upsertErr = e;
+        }
+        expect(upsertErr).toBeInstanceOf(OpenCodeV2CustomProviderError);
+        expect((upsertErr as OpenCodeV2CustomProviderError).code).toBe("invalid_models");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

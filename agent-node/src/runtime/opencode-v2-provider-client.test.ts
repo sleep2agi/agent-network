@@ -769,4 +769,57 @@ describe("#6073 OpenCode V2 Provider loopback client end-to-end (mock HTTP serve
       server.stop(true);
     }
   });
+
+  test("#6099 fallback /api/model catalog refresh preserves valid slash-namespaced models and filters malformed slash/traversal/control IDs", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        const key = `${req.method} ${url.pathname}`;
+        if (key === "POST /api/integration/openrouter/connect/key") {
+          return Response.json({
+            data: { credential: { id: "cred_or_1", integrationID: "openrouter", active: true } },
+          });
+        }
+        if (key === "GET /api/model") {
+          return Response.json({
+            data: [
+              { providerID: "openrouter", id: "anthropic/claude-sonnet-4-5", variants: ["high", "../bad"] },
+              { providerID: "openrouter", id: "deepseek/deepseek-chat" },
+              { providerID: "openrouter", id: "qwen/qwen3-coder" },
+              { providerID: "openrouter", id: "/leading/slash" },
+              { providerID: "openrouter", id: "trailing/slash/" },
+              { providerID: "openrouter", id: "double//slash" },
+              { providerID: "openrouter", id: "traversal/../etc" },
+              { providerID: "openrouter", id: "dot/./seg" },
+              { providerID: "openrouter", id: "ctrl\nchar" },
+              { providerID: "../evil", id: "anthropic/claude-sonnet-4-5" },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      // Omit `directory` so tryRefreshCatalogAfterMutation exercises the `/api/model` fallback parser directly.
+      const client = createOpenCodeV2ProviderClient({
+        url: `http://127.0.0.1:${server.port}`,
+        authorization: BASIC_AUTH,
+      });
+      const res = await client.connectKey({
+        integrationID: "openrouter",
+        key: "sk-or-test-key-123456",
+      });
+      expect(res.connected).toBe(true);
+      expect(res.catalog?.models).toEqual([
+        { providerId: "openrouter", id: "anthropic/claude-sonnet-4-5", variants: ["high"] },
+        { providerId: "openrouter", id: "deepseek/deepseek-chat" },
+        { providerId: "openrouter", id: "qwen/qwen3-coder" },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
 });
