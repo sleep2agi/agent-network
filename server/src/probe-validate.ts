@@ -10,8 +10,11 @@ import { z } from "zod/v4";
 export {
   VENDOR_HOST_ALLOWLIST,
   SUPPORTED_VENDORS,
+  HUB_PROVIDER_PROBE_HOST_ALLOWLIST,
   ProbeValidationError,
   validateBaseUrl,
+  isAllowlistedHubProviderProbeHost,
+  validateHubProviderProbeBaseUrl,
   isLoopbackHost,
   isForbiddenIp,
 } from "./shared/probe-host-allowlist.js";

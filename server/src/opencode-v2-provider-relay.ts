@@ -27,6 +27,11 @@ import { hasSubscribers, pushEvent } from "./push.js";
 import { decryptSecret, encryptSecret, VaultError, vaultGet } from "./vault.js";
 import { isReservedEnvKey } from "./shared/reserved-env.js";
 import {
+  isValidHubProviderModelId,
+  markHubProviderBindingResult,
+  recordHubProviderBinding,
+} from "./hub-provider-ledger.js";
+import {
   OPENCODE_V2_CUSTOM_NATIVE_PACKAGES,
   OPENCODE_V2_HUB_PROVIDER_PROTOCOLS,
   OPENCODE_V2_PROVIDER_OPS,
@@ -1034,6 +1039,7 @@ export function sweepExpiredOpenCodeV2ProviderRequests(now = Date.now()): number
     );
     for (const r of overdue) {
       cancelExpiryTimer(r.request_id);
+      markHubProviderBindingResult({ requestId: r.request_id, status: "expired", appliedAt: now, lastError: "timeout" });
       notifyOpenCodeV2ProviderResult(r.request_id);
     }
   }
@@ -1368,6 +1374,7 @@ export function createOpenCodeV2ProviderRequest(
 
   // Hub Provider dispatch resolution: owner/admin only, same-network lookup, enabled check,
   // Vault credential resolution (direct key or secretKeyRef), encrypted via AES-GCM for target node.
+  let applyHubProviderMeta: { providerId: string; revision: number } | null = null;
   if (payloadToStore.op === "apply_hub_provider") {
     if (authz.role !== "owner" && authz.role !== "admin") {
       return fail(403, "vault_admin_required", {
@@ -1404,7 +1411,7 @@ export function createOpenCodeV2ProviderRequest(
     const cfgBaseUrl = validateCustomBaseUrl(cfg.baseUrl);
     const cfgModels =
       Array.isArray(cfg.models) && cfg.models.length > 0 && cfg.models.length <= 200
-      && cfg.models.every((m): m is string => typeof m === "string" && SAFE_CUSTOM_MODEL_ID_RE.test(m))
+      && cfg.models.every((m): m is string => isValidHubProviderModelId(m))
         ? [...cfg.models]
         : null;
     if (!cfgId || !cfgLabel || !cfgProtocol || !cfgBaseUrl || !cfgModels) {
@@ -1434,6 +1441,7 @@ export function createOpenCodeV2ProviderRequest(
     payloadToStore.hubProviderId = hubProviderId;
     payloadToStore.hubProvider = dispatchSpec;
     payloadToStore.apiKey = resolvedKey;
+    applyHubProviderMeta = { providerId: hubProviderId, revision: Number(stored.revision) };
   }
 
   const now = opts.now ?? Date.now();
@@ -1512,6 +1520,19 @@ export function createOpenCodeV2ProviderRequest(
     ],
   );
   scheduleExpiryTimer(requestId, ttlMs);
+  if (applyHubProviderMeta) {
+    recordHubProviderBinding({
+      requestId,
+      networkId: authz.networkId,
+      providerId: applyHubProviderMeta.providerId,
+      providerRevision: applyHubProviderMeta.revision,
+      targetKind: "node",
+      targetNodeId: authz.node.node_id,
+      runtime: "opencode-v2",
+      daemonProviderId: applyHubProviderMeta.providerId,
+      createdAt: now,
+    });
+  }
 
   // Strictly metadata-only doorbell — ZERO secrets in SSE frames.
   const doorbell = {
@@ -1674,6 +1695,7 @@ export function pullOpenCodeV2ProviderRequest(
         [now, requestId],
       );
       cancelExpiryTimer(requestId);
+      markHubProviderBindingResult({ requestId, status: "failed", appliedAt: now, lastError: "vault_decrypt_failed" });
       notifyOpenCodeV2ProviderResult(requestId);
       const code = e instanceof VaultError ? e.code : "vault_decrypt_failed";
       return { ok: false, httpStatus: 503, body: { ok: false, error: code, request_id: requestId } };
@@ -1824,6 +1846,24 @@ export function ackOpenCodeV2ProviderRequest(
   );
   if ((updated.changes ?? 0) > 0) {
     cancelExpiryTimer(requestId);
+    if (row.op === "apply_hub_provider") {
+      let appliedProviderId: string | null = null;
+      if (nextStatus === "succeeded" && resultJson) {
+        try {
+          const parsedRes = JSON.parse(resultJson) as { provider?: { id?: unknown } };
+          if (typeof parsedRes?.provider?.id === "string" && parsedRes.provider.id.trim()) {
+            appliedProviderId = parsedRes.provider.id.trim();
+          }
+        } catch {}
+      }
+      markHubProviderBindingResult({
+        requestId,
+        status: nextStatus,
+        appliedAt: now,
+        lastError: nextStatus === "failed" ? (errorMessage ?? errorCode ?? "provider_operation_failed") : null,
+        daemonProviderId: appliedProviderId,
+      });
+    }
     notifyOpenCodeV2ProviderResult(requestId);
   }
 

@@ -1,0 +1,1062 @@
+// #6098 (parent #6097) — Hub Global Provider engineering tests:
+// 1. Slash-namespaced `models[]` validation (positive + negative matrix)
+// 2. `POST /api/providers/:id/test` real connectivity probe (3 protocols,
+//    /models + fallback, persistence, auto-reset on edit, SSRF/TLS, zero leak)
+// 3. Unified cross-runtime `hub_provider_bindings` + `GET /api/providers/:id/bindings`
+//    drift detection (`in_sync` / `outdated` / `disabled_upstream`)
+// 4. `POST /api/providers/:id/sync` controlled concurrent batch sync & key rotation
+// 5. Strict auth & cross-network boundaries (utok_, bound atok_, viewer, stranger, ntok_)
+// 6. Dual SQLite + PostgreSQL DDL migration compatibility & idempotency
+
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const PRIVATE_DB_DIR = mkdtempSync(join(tmpdir(), "anet-hub-prov6098-"));
+process.env.COMMHUB_DB ||= join(PRIVATE_DB_DIR, "hub.db");
+process.env.ANET_HUB_SECRET_VAULT_KEY ||= "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+
+const SECRET_INITIAL = "sk-test-6098-INITIAL-DO-NOT-LEAK-a1b2c3d4";
+const SECRET_ROTATED = "sk-test-6098-ROTATED-DO-NOT-LEAK-z9y8x7w6";
+const SECRET_ANTHROPIC = "sk-ant-6098-ANTHROPIC-DO-NOT-LEAK-98765432";
+
+let server: ReturnType<typeof Bun.serve>;
+let base = "";
+let netA = "";
+let netB = "";
+let ownerUserId = "";
+let viewerUserId = "";
+let ownerToken = "";
+let viewerToken = "";
+let strangerToken = "";
+let boundAtokA = "";
+let nodeTokenA = "";
+let ocNodeId1 = "";
+let ocNodeAlias1 = "";
+let ocNodeToken1 = "";
+let ocNodeId2 = "";
+let ocNodeAlias2 = "";
+let ocNodeToken2 = "";
+let daemonId = "";
+let daemonAlias = "";
+
+async function httpJson(
+  method: string,
+  path: string,
+  token: string | null,
+  body?: unknown,
+): Promise<{ status: number; body: any; text: string; headers: Headers }> {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const r = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await r.text();
+  let parsed: any = null;
+  try { parsed = JSON.parse(text); } catch { parsed = null; }
+  return { status: r.status, body: parsed, text, headers: r.headers };
+}
+
+beforeAll(async () => {
+  const { db } = await import("./db.js");
+  const { register, createNetworkTokenForNode, createToken } = await import("./auth.js");
+  const stamp = Date.now();
+
+  const owner = register(`p6098_owner_${stamp}`, "P6098Owner-Strong-1!");
+  const viewer = register(`p6098_viewer_${stamp}`, "P6098Viewer-Strong-1!");
+  const stranger = register(`p6098_stranger_${stamp}`, "P6098Stranger-Strong-1!");
+  expect(owner.ok && viewer.ok && stranger.ok).toBe(true);
+
+  ownerToken = owner.token!;
+  viewerToken = viewer.token!;
+  strangerToken = stranger.token!;
+  netA = owner.network_id!;
+  netB = stranger.network_id!;
+
+  ownerUserId = db.get<{ user_id: string }>("SELECT user_id FROM users WHERE username = ?1", `p6098_owner_${stamp}`)!.user_id;
+  viewerUserId = db.get<{ user_id: string }>("SELECT user_id FROM users WHERE username = ?1", `p6098_viewer_${stamp}`)!.user_id;
+  db.run("INSERT INTO network_members (user_id, network_id, role) VALUES (?1, ?2, 'viewer')", [viewerUserId, netA]);
+
+  // Network-bound human `atok_` pinned to netA (user also admin of netB to prove strict pinning).
+  db.run("INSERT INTO network_members (user_id, network_id, role) VALUES (?1, ?2, 'admin')", [ownerUserId, netB]);
+  const atokRes = createToken(ownerUserId, "p6098-human-atok", netA);
+  expect(atokRes.token).toBeTruthy();
+  boundAtokA = atokRes.token!;
+
+  // Regular node token (must be rejected on human provider endpoints).
+  const ntRes = createNetworkTokenForNode(ownerUserId, netA, `p6098-plain-${stamp}`, `n_p6098_plain_${stamp}`);
+  expect(ntRes.ok).toBe(true);
+  nodeTokenA = ntRes.token!;
+
+  // Two OpenCode V2 nodes in netA.
+  ocNodeId1 = `n_p6098_oc1_${stamp}`;
+  ocNodeAlias1 = `p6098-oc1-${stamp}`;
+  db.run(
+    `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, owner_user_id, created_at, updated_at)
+     VALUES (?1, ?2, ?2, ?3, 'opencode-cli', ?4, ?5, ?5)`,
+    [ocNodeId1, ocNodeAlias1, netA, ownerUserId, stamp],
+  );
+  ocNodeToken1 = createNetworkTokenForNode(ownerUserId, netA, ocNodeAlias1, ocNodeId1).token!;
+
+  ocNodeId2 = `n_p6098_oc2_${stamp}`;
+  ocNodeAlias2 = `p6098-oc2-${stamp}`;
+  db.run(
+    `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, owner_user_id, created_at, updated_at)
+     VALUES (?1, ?2, ?2, ?3, 'opencode-cli', ?4, ?5, ?5)`,
+    [ocNodeId2, ocNodeAlias2, netA, ownerUserId, stamp],
+  );
+  ocNodeToken2 = createNetworkTokenForNode(ownerUserId, netA, ocNodeAlias2, ocNodeId2).token!;
+
+  // One host_supervisor daemon in netA for Codex bindings.
+  daemonId = `n_p6098_daemon_${stamp}`;
+  daemonAlias = `p6098-daemon-${stamp}`;
+  db.run(
+    `INSERT INTO nodes (node_id, node_name, alias, network_id, config_snapshot, owner_user_id, created_at, updated_at)
+     VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?6)`,
+    [daemonId, daemonAlias, netA, JSON.stringify({ role: "host_supervisor" }), ownerUserId, stamp],
+  );
+  createNetworkTokenForNode(ownerUserId, netA, daemonAlias, daemonId);
+
+  const mod = await import("./server.js");
+  server = mod.bootServer({ port: 0, hostname: "127.0.0.1" });
+  base = `http://127.0.0.1:${server.port}`;
+});
+
+afterEach(async () => {
+  const { setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
+  setHubProviderProbeTransportForTest(null);
+});
+
+afterAll(async () => {
+  const { clearOpenCodeV2ProviderWaitersForTest } = await import("./opencode-v2-provider-relay.js");
+  clearOpenCodeV2ProviderWaitersForTest();
+  try { server?.stop(true); } catch {}
+  try { rmSync(PRIVATE_DB_DIR, { recursive: true, force: true }); } catch {}
+});
+
+describe("#6098 Hub Global Provider engineering foundation", () => {
+  test("1. models[] allows valid slash namespaces (org/model) and strictly rejects malformed forms", async () => {
+    const { isValidHubProviderModelId } = await import("./hub-provider-config.js");
+
+    const validModels = [
+      "anthropic/claude-sonnet-4-5",
+      "deepseek/deepseek-chat",
+      "qwen/qwen3-coder",
+      "meta-llama/llama-3.3-70b-instruct:free",
+      "01-ai/yi-lightning",
+      "accounts/fireworks/models/deepseek-v3",
+      "gpt-5.4",
+    ];
+    for (const m of validModels) {
+      expect(isValidHubProviderModelId(m)).toBe(true);
+    }
+
+    const invalidModels: unknown[] = [
+      "",
+      "/anthropic/claude-sonnet-4-5",
+      "anthropic/claude-sonnet-4-5/",
+      "anthropic//claude-sonnet-4-5",
+      "anthropic/../claude",
+      "a..b",
+      "anthropic/.hidden",
+      "anthropic/-dash",
+      "anthropic/claude sonnet",
+      "anthropic/claude\nmodel",
+      "anthropic/\x00model",
+      "a/b/c/d/e",
+      `org/${"x".repeat(126)}`,
+      123,
+    ];
+    for (const bad of invalidModels) {
+      expect(isValidHubProviderModelId(bad)).toBe(false);
+    }
+
+    // End-to-end HTTP PUT /api/providers with slash models succeeds and keeps 12-key legacy projection.
+    const putOk = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 0,
+      provider: {
+        id: "openrouter-main",
+        label: "OpenRouter",
+        enabled: true,
+        protocol: "openai-chat-completions",
+        baseUrl: "https://openrouter.ai/api/v1",
+        models: ["anthropic/claude-sonnet-4-5", "deepseek/deepseek-chat", "qwen/qwen3-coder"],
+        key: SECRET_INITIAL,
+      },
+    });
+    expect(putOk.status).toBe(200);
+    expect(putOk.body.ok).toBe(true);
+    expect(putOk.body.provider.models).toEqual([
+      "anthropic/claude-sonnet-4-5",
+      "deepseek/deepseek-chat",
+      "qwen/qwen3-coder",
+    ]);
+    expect(putOk.body.provider.verification).toBe("not_checked");
+    expect(putOk.body.provider.compatible_runtimes).toEqual([]);
+    // Exact 12-key legacy shape when not_checked (optional verification fields omitted until tested).
+    expect(Object.keys(putOk.body.provider).sort()).toEqual([
+      "baseUrl", "compatible_runtimes", "credential_present", "enabled", "id", "label",
+      "models", "protocol", "revision", "source", "updated_at", "verification",
+    ]);
+    expect(putOk.text).not.toContain(SECRET_INITIAL);
+
+    // Invalid slash models rejected over HTTP with 400 invalid_hub_provider.
+    for (const badModel of ["/leading/slash", "trailing/slash/", "double//slash", "org/../escape", "has space/m"]) {
+      const badRes = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+        revision: 0,
+        provider: {
+          id: "bad-slash",
+          label: "Bad",
+          enabled: true,
+          protocol: "openai-chat-completions",
+          baseUrl: "https://openrouter.ai/api/v1",
+          models: [badModel],
+          key: SECRET_INITIAL,
+        },
+      });
+      expect(badRes.status).toBe(400);
+      expect(badRes.body.error).toBe("invalid_hub_provider");
+    }
+  });
+
+  test("2. POST /api/providers/:id/test probes all 3 protocols with pinned IP, falls back cleanly, persists state, redacts secrets, and resets on edit", async () => {
+    const { setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
+    const { db } = await import("./db.js");
+
+    const seenCalls: Array<{
+      url: string;
+      method: string;
+      auth?: string;
+      xApiKey?: string;
+      anthropicVersion?: string;
+      pinnedIp: string;
+      servername: string;
+      rejectUnauthorized: boolean;
+      minVersion: string;
+    }> = [];
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async (args) => {
+        const url = args.url.toString();
+        seenCalls.push({
+          url,
+          method: args.method,
+          auth: args.headers.Authorization,
+          xApiKey: args.headers["x-api-key"],
+          anthropicVersion: args.headers["anthropic-version"],
+          pinnedIp: args.pinnedAddress.address,
+          servername: args.servername,
+          rejectUnauthorized: args.rejectUnauthorized,
+          minVersion: args.minVersion,
+        });
+        if (url === "https://openrouter.ai/api/v1/models") {
+          return {
+            status: 200,
+            bodyText: JSON.stringify({ data: [{ id: "anthropic/claude-sonnet-4-5" }, { id: "qwen/qwen3-coder" }] }),
+          };
+        }
+        return { status: 404, bodyText: "not found" };
+      },
+    });
+
+    // 2a. OpenAI Chat Completions GET /models -> verified
+    const tested = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+    expect(tested.status).toBe(200);
+    expect(tested.body.ok).toBe(true);
+    expect(tested.body.verification).toBe("verified");
+    expect(tested.body.probe).toMatchObject({ reachable: true, endpoint: "/models", http_status: 200, reason: "ok" });
+    expect(typeof tested.body.verified_at).toBe("number");
+    expect(typeof tested.body.verification_latency_ms).toBe("number");
+    expect(tested.body.verification_message).toContain("2 models");
+    expect(tested.text).not.toContain(SECRET_INITIAL);
+    expect(seenCalls[0]).toEqual({
+      url: "https://openrouter.ai/api/v1/models",
+      method: "GET",
+      auth: `Bearer ${SECRET_INITIAL}`,
+      xApiKey: undefined,
+      anthropicVersion: undefined,
+      pinnedIp: "93.184.216.34",
+      servername: "openrouter.ai",
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+    });
+
+    // GET /api/providers now reflects persisted verification metadata.
+    const listed = await httpJson("GET", `/api/providers?network_id=${netA}`, ownerToken);
+    expect(listed.status).toBe(200);
+    const orRow = listed.body.providers.find((p: any) => p.id === "openrouter-main");
+    expect(orRow.verification).toBe("verified");
+    expect(orRow.verified_at).toBe(tested.body.verified_at);
+    expect(orRow.verification_message).toBe(tested.body.verification_message);
+    expect(orRow.verification_latency_ms).toBe(tested.body.verification_latency_ms);
+    expect(listed.text).not.toContain(SECRET_INITIAL);
+
+    // 2b. Editing ONLY label preserves verification === "verified".
+    const editLabel = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 1,
+      provider: {
+        id: "openrouter-main",
+        label: "OpenRouter Production",
+        enabled: true,
+        protocol: "openai-chat-completions",
+        baseUrl: "https://openrouter.ai/api/v1",
+        models: ["anthropic/claude-sonnet-4-5", "deepseek/deepseek-chat", "qwen/qwen3-coder"],
+      },
+    });
+    expect(editLabel.status).toBe(200);
+    expect(editLabel.body.provider.verification).toBe("verified");
+    expect(editLabel.body.provider.verified_at).toBe(tested.body.verified_at);
+
+    // 2c. Editing models resets verification -> "not_checked" and clears persisted fields.
+    const editModels = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 2,
+      provider: {
+        id: "openrouter-main",
+        label: "OpenRouter Production",
+        enabled: true,
+        protocol: "openai-chat-completions",
+        baseUrl: "https://openrouter.ai/api/v1",
+        models: ["anthropic/claude-sonnet-4-5", "qwen/qwen3-coder"],
+      },
+    });
+    expect(editModels.status).toBe(200);
+    expect(editModels.body.provider.verification).toBe("not_checked");
+    expect(editModels.body.provider.verified_at).toBeUndefined();
+    expect(editModels.body.provider.verification_message).toBeUndefined();
+    expect(editModels.body.provider.verification_latency_ms).toBeUndefined();
+
+    // 2d. Anthropic protocol: /v1/models -> 404, fallback POST /v1/messages -> 200 (ok_fallback).
+    const putAnthro = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 0,
+      provider: {
+        id: "anthro-compat",
+        label: "Anthropic Compat",
+        enabled: true,
+        protocol: "anthropic-messages",
+        baseUrl: "https://api.minimaxi.com/anthropic",
+        models: ["MiniMax-M2.5"],
+        key: SECRET_ANTHROPIC,
+      },
+    });
+    expect(putAnthro.status).toBe(200);
+
+    seenCalls.length = 0;
+    let anthroLookupCalls = 0;
+    setHubProviderProbeTransportForTest({
+      lookup: async () => {
+        anthroLookupCalls++;
+        // Simulate live DNS rebinding on any second lookup: must never happen!
+        if (anthroLookupCalls > 1) return [{ address: "169.254.169.254", family: 4 }];
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      request: async (args) => {
+        const url = args.url.toString();
+        seenCalls.push({
+          url,
+          method: args.method,
+          auth: args.headers.Authorization,
+          xApiKey: args.headers["x-api-key"],
+          anthropicVersion: args.headers["anthropic-version"],
+          pinnedIp: args.pinnedAddress.address,
+          servername: args.servername,
+          rejectUnauthorized: args.rejectUnauthorized,
+          minVersion: args.minVersion,
+        });
+        if (url === "https://api.minimaxi.com/anthropic/v1/models") {
+          return { status: 404, bodyText: "not implemented" };
+        }
+        if (url === "https://api.minimaxi.com/anthropic/v1/messages" && args.method === "POST") {
+          return { status: 200, bodyText: JSON.stringify({ id: "msg_1", content: [{ type: "text", text: "ok" }] }) };
+        }
+        return { status: 500, bodyText: "unexpected" };
+      },
+    });
+
+    const anthroTest = await httpJson("POST", `/api/providers/anthro-compat/test?network_id=${netA}`, ownerToken);
+    expect(anthroTest.status).toBe(200);
+    expect(anthroTest.body.ok).toBe(true);
+    expect(anthroTest.body.verification).toBe("verified");
+    expect(anthroTest.body.probe).toMatchObject({ reachable: true, endpoint: "/v1/messages", http_status: 200, reason: "ok_fallback" });
+    expect(anthroLookupCalls).toBe(1);
+    expect(seenCalls).toHaveLength(2);
+    expect(seenCalls[0].url).toBe("https://api.minimaxi.com/anthropic/v1/models");
+    expect(seenCalls[0].xApiKey).toBe(SECRET_ANTHROPIC);
+    expect(seenCalls[0].anthropicVersion).toBe("2023-06-01");
+    expect(seenCalls[0].pinnedIp).toBe("93.184.216.34");
+    expect(seenCalls[1].url).toBe("https://api.minimaxi.com/anthropic/v1/messages");
+    expect(seenCalls[1].method).toBe("POST");
+    expect(seenCalls[1].pinnedIp).toBe("93.184.216.34");
+    expect(anthroTest.text).not.toContain(SECRET_ANTHROPIC);
+
+    // 2e. OpenAI Responses protocol: /models -> 404, fallback POST /responses -> 400 distinguishes payload error; 401 -> auth_fail; secret never leaks.
+    const putResp = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 0,
+      provider: {
+        id: "codex-resp",
+        label: "Codex Responses",
+        enabled: true,
+        protocol: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        models: ["gpt-5.4"],
+        key: SECRET_INITIAL,
+      },
+    });
+    expect(putResp.status).toBe(200);
+    expect(putResp.body.provider.compatible_runtimes).toEqual(["codex-tui"]);
+
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async (args) => {
+        if (args.url.pathname.endsWith("/models")) return { status: 404, bodyText: "no models" };
+        return { status: 400, bodyText: `bad model with key ${SECRET_INITIAL}` };
+      },
+    });
+    const respBadModel = await httpJson("POST", `/api/providers/codex-resp/test?network_id=${netA}`, ownerToken);
+    expect(respBadModel.status).toBe(200);
+    expect(respBadModel.body.ok).toBe(false);
+    expect(respBadModel.body.verification).toBe("failed");
+    expect(respBadModel.body.probe).toMatchObject({ reachable: false, endpoint: "/responses", http_status: 400, reason: "endpoint_rejected_payload" });
+    expect(respBadModel.text).not.toContain(SECRET_INITIAL);
+
+    // Auth failure (401)
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => ({ status: 401, bodyText: `invalid key ${SECRET_INITIAL}` }),
+    });
+    const resp401 = await httpJson("POST", `/api/providers/codex-resp/test?network_id=${netA}`, ownerToken);
+    expect(resp401.status).toBe(200);
+    expect(resp401.body.ok).toBe(false);
+    expect(resp401.body.verification).toBe("failed");
+    expect(resp401.body.probe).toMatchObject({ reachable: false, http_status: 401, reason: "auth_fail" });
+    expect(resp401.text).not.toContain(SECRET_INITIAL);
+    const dbMsg = db.get<{ verification: string; verification_message: string }>(
+      "SELECT verification, verification_message FROM hub_provider_configs WHERE network_id = ?1 AND provider_id = 'codex-resp'",
+      netA,
+    )!;
+    expect(dbMsg.verification).toBe("failed");
+    expect(dbMsg.verification_message).not.toContain(SECRET_INITIAL);
+  });
+
+  test("3. POST /api/providers/:id/test enforces vendor allowlist, DNS pinning (anti-rebinding), SSRF, TLS env guard, and ignores ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE", async () => {
+    const {
+      createPinnedProbeLookup,
+      sendPinnedHttpsRequest,
+      setHubProviderProbeTransportForTest,
+    } = await import("./hub-provider-config.js");
+    const { validateHubProviderProbeBaseUrl } = await import("./probe-validate.js");
+    const { EventEmitter } = await import("node:events");
+
+    // 3a. All 14 curated preset/official hosts are accepted; lookalikes & non-allowlisted hosts are rejected.
+    const officialHosts = [
+      "api.openai.com",
+      "api.anthropic.com",
+      "api.deepseek.com",
+      "openrouter.ai",
+      "dashscope.aliyuncs.com",
+      "dashscope-intl.aliyuncs.com",
+      "api.moonshot.cn",
+      "api.minimaxi.com",
+      "api.minimax.chat",
+      "api.minimax.io",
+      "open.bigmodel.cn",
+      "api.z.ai",
+      "api.x.ai",
+      "generativelanguage.googleapis.com",
+    ];
+    for (const h of officialHosts) {
+      expect(() => validateHubProviderProbeBaseUrl(`https://${h}/v1`)).not.toThrow();
+    }
+    for (const bad of [
+      "https://evil.example.com/v1",
+      "https://attacker.api.openai.com/v1",
+      "https://api.openai.com.evil.com/v1",
+      "https://api-openai.com/v1",
+      "https://93.184.216.34/v1",
+    ]) {
+      expect(() => validateHubProviderProbeBaseUrl(bad)).toThrow(/probe_host_not_allowlisted/);
+    }
+    expect(() => validateHubProviderProbeBaseUrl("https://api.openai.com:8443/v1")).toThrow(/probe_base_url_invalid/);
+
+    // 3b. Arbitrary public non-allowlisted host (https://evil.example.com/v1) -> host_not_allowlisted, 0 DNS calls, 0 outbound requests, Vault key NEVER sent!
+    const putEvil = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 0,
+      provider: {
+        id: "custom-unlisted",
+        label: "Custom Public Host",
+        enabled: true,
+        protocol: "openai-chat-completions",
+        baseUrl: "https://evil.example.com/v1",
+        models: ["custom-m1"],
+        key: SECRET_INITIAL,
+      },
+    });
+    expect(putEvil.status).toBe(200);
+
+    let lookupCalls = 0;
+    let requestCalls = 0;
+    setHubProviderProbeTransportForTest({
+      lookup: async () => { lookupCalls++; return [{ address: "93.184.216.34", family: 4 }]; },
+      request: async () => { requestCalls++; return { status: 200, bodyText: "{}" }; },
+    });
+    const resUnlisted = await httpJson("POST", `/api/providers/custom-unlisted/test?network_id=${netA}`, ownerToken);
+    expect(resUnlisted.status).toBe(200);
+    expect(resUnlisted.body.ok).toBe(false);
+    expect(resUnlisted.body.verification).toBe("not_checked");
+    expect(resUnlisted.body.probe).toMatchObject({ reachable: false, http_status: null, reason: "host_not_allowlisted" });
+    expect(resUnlisted.body.verification_message).toContain("allowlist");
+    expect(resUnlisted.text).not.toContain(SECRET_INITIAL);
+    expect(lookupCalls).toBe(0);
+    expect(requestCalls).toBe(0);
+
+    // 3c. Non-HTTPS (http://) -> ssrf_blocked, 0 requests.
+    const putHttp = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 0,
+      provider: {
+        id: "ssrf-http",
+        label: "Insecure HTTP",
+        enabled: true,
+        protocol: "openai-chat-completions",
+        baseUrl: "http://api.openai.com/v1",
+        models: ["gpt-5.4"],
+        key: SECRET_INITIAL,
+      },
+    });
+    expect(putHttp.status).toBe(200);
+
+    const resHttp = await httpJson("POST", `/api/providers/ssrf-http/test?network_id=${netA}`, ownerToken);
+    expect(resHttp.status).toBe(200);
+    expect(resHttp.body.ok).toBe(false);
+    expect(resHttp.body.probe.reason).toBe("ssrf_blocked");
+    expect(lookupCalls).toBe(0);
+    expect(requestCalls).toBe(0);
+
+    // 3d. Allowlisted host resolving to private/metadata/IPv4-mapped loopback IPs (and dual-record mix) -> ssrf_blocked, 0 connections.
+    for (const badAddrs of [
+      [{ address: "169.254.169.254", family: 4 }],
+      [{ address: "10.0.0.1", family: 4 }],
+      [{ address: "::ffff:127.0.0.1", family: 6 }],
+      [{ address: "93.184.216.34", family: 4 }, { address: "10.0.0.1", family: 4 }],
+    ]) {
+      setHubProviderProbeTransportForTest({
+        lookup: async () => badAddrs,
+        request: async () => { requestCalls++; return { status: 200, bodyText: "{}" }; },
+      });
+      const resPriv = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+      expect(resPriv.status).toBe(200);
+      expect(resPriv.body.ok).toBe(false);
+      expect(resPriv.body.probe.reason).toBe("ssrf_blocked");
+      expect(requestCalls).toBe(0);
+    }
+
+    // 3e. Setting legacy ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE=1 CANNOT bypass private/HTTP/loopback blocking!
+    const prevAllowPriv = process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE;
+    process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE = "1";
+    try {
+      setHubProviderProbeTransportForTest({
+        lookup: async () => [{ address: "10.0.0.1", family: 4 }],
+        request: async () => { requestCalls++; return { status: 200, bodyText: "{}" }; },
+      });
+      const resBypassDns = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+      expect(resBypassDns.status).toBe(200);
+      expect(resBypassDns.body.ok).toBe(false);
+      expect(resBypassDns.body.probe.reason).toBe("ssrf_blocked");
+      expect(requestCalls).toBe(0);
+
+      const resBypassHttp = await httpJson("POST", `/api/providers/ssrf-http/test?network_id=${netA}`, ownerToken);
+      expect(resBypassHttp.status).toBe(200);
+      expect(resBypassHttp.body.ok).toBe(false);
+      expect(resBypassHttp.body.probe.reason).toBe("ssrf_blocked");
+      expect(requestCalls).toBe(0);
+    } finally {
+      if (prevAllowPriv === undefined) delete process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE;
+      else process.env.ANET_HUB_PROVIDER_TEST_ALLOW_PRIVATE = prevAllowPriv;
+    }
+
+    // 3f. Pinned lookup callback binds strictly to the validated IP (anti DNS rebinding) and sendPinnedHttpsRequest wires node:https securely.
+    let observedLookupCallback: any = null;
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async (args) => {
+        observedLookupCallback = args.lookup;
+        return { status: 200, bodyText: JSON.stringify({ data: [] }) };
+      },
+    });
+    const resPinned = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+    expect(resPinned.status).toBe(200);
+    expect(resPinned.body.ok).toBe(true);
+    expect(typeof observedLookupCallback).toBe("function");
+
+    const singleResolved = await new Promise<{ address: string; family: number }>((resolve, reject) => {
+      observedLookupCallback("openrouter.ai", (err: Error | null, address: string, family: number) => {
+        if (err) reject(err);
+        else resolve({ address, family });
+      });
+    });
+    expect(singleResolved).toEqual({ address: "93.184.216.34", family: 4 });
+
+    const allResolved = await new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+      observedLookupCallback("openrouter.ai", { all: true }, (err: Error | null, list: Array<{ address: string; family: number }>) => {
+        if (err) reject(err);
+        else resolve(list);
+      });
+    });
+    expect(allResolved).toEqual([{ address: "93.184.216.34", family: 4 }]);
+
+    const mismatchErr = await new Promise<any>((resolve) => {
+      observedLookupCallback("evil.example.com", (err: Error | null) => resolve(err));
+    });
+    expect(mismatchErr?.code).toBe("ENOTFOUND");
+
+    // Verify sendPinnedHttpsRequest passes pinned lookup, SNI servername, Host header, rejectUnauthorized:true, agent:false.
+    let capturedHttpsOpts: any = null;
+    const pinnedLookup = createPinnedProbeLookup("api.openai.com", { address: "104.18.7.192", family: 4 });
+    const mockHttpsRequest = ((opts: any, cb: (res: any) => void) => {
+      capturedHttpsOpts = opts;
+      const req = new EventEmitter() as any;
+      req.write = () => {};
+      req.destroy = () => {};
+      req.end = () => {
+        const res = new EventEmitter() as any;
+        res.statusCode = 200;
+        res.destroy = () => {};
+        cb(res);
+        queueMicrotask(() => {
+          res.emit("data", Buffer.from(JSON.stringify({ data: [{ id: "gpt-5.4" }] })));
+          res.emit("end");
+        });
+      };
+      return req;
+    }) as any;
+
+    const wiredResp = await sendPinnedHttpsRequest({
+      url: new URL("https://api.openai.com/v1/models"),
+      method: "GET",
+      headers: { Authorization: "Bearer test-token", Accept: "application/json" },
+      timeoutMs: 2000,
+      pinnedAddress: { address: "104.18.7.192", family: 4 },
+      lookup: pinnedLookup,
+      servername: "api.openai.com",
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+    }, mockHttpsRequest);
+    expect(wiredResp.status).toBe(200);
+    expect(capturedHttpsOpts.protocol).toBe("https:");
+    expect(capturedHttpsOpts.hostname).toBe("api.openai.com");
+    expect(capturedHttpsOpts.port).toBe(443);
+    expect(capturedHttpsOpts.lookup).toBe(pinnedLookup);
+    expect(capturedHttpsOpts.family).toBe(4);
+    expect(capturedHttpsOpts.servername).toBe("api.openai.com");
+    expect(capturedHttpsOpts.rejectUnauthorized).toBe(true);
+    expect(capturedHttpsOpts.minVersion).toBe("TLSv1.2");
+    expect(capturedHttpsOpts.agent).toBe(false);
+    expect(capturedHttpsOpts.headers.Host).toBe("api.openai.com");
+
+    // 3g. 302 redirect -> blocked (never followed).
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => ({ status: 302, bodyText: "" }),
+    });
+    const resRedirect = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+    expect(resRedirect.status).toBe(200);
+    expect(resRedirect.body.ok).toBe(false);
+    expect(resRedirect.body.probe.reason).toBe("redirect_forbidden");
+
+    // 3h. NODE_TLS_REJECT_UNAUTHORIZED=0 -> refused BEFORE lookup/request.
+    const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    try {
+      setHubProviderProbeTransportForTest({
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        request: async () => { requestCalls++; return { status: 200, bodyText: "{}" }; },
+      });
+      const resTls = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, ownerToken);
+      expect(resTls.status).toBe(200);
+      expect(resTls.body.ok).toBe(false);
+      expect(resTls.body.probe.reason).toBe("tls_error");
+      expect(requestCalls).toBe(0);
+    } finally {
+      if (prevTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls;
+    }
+  });
+
+  test("4. unified hub_provider_bindings ledger tracks OpenCode V2 + Codex daemon, computes drift, and POST /sync rotates keys concurrently", async () => {
+    const { bindHubProvider } = await import("./hub-provider-config.js");
+    const { ackProviderSnapshot } = await import("./daemon-provider-snapshots.js");
+    const { db } = await import("./db.js");
+
+    // Use codex-resp (openai-responses, rev 1) so BOTH OpenCode V2 nodes AND Codex daemon can bind it!
+    // 4a. Dispatch to OpenCode V2 node 1 (will succeed) and node 2 (will fail).
+    const apply1 = await httpJson(
+      "POST",
+      `/api/nodes/${ocNodeId1}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+      ownerToken,
+      { op: "apply_hub_provider", hubProviderId: "codex-resp" },
+    );
+    expect(apply1.status).toBe(200);
+    const req1 = apply1.body.request_id as string;
+
+    const apply2 = await httpJson(
+      "POST",
+      `/api/nodes/${ocNodeId2}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+      ownerToken,
+      { op: "apply_hub_provider", hubProviderId: "codex-resp" },
+    );
+    expect(apply2.status).toBe(200);
+    const req2 = apply2.body.request_id as string;
+
+    // Bind Codex daemon at rev 1.
+    const dBind = bindHubProvider(
+      { userId: ownerUserId, isNode: false, networkId: netA },
+      { id: "codex-resp", revision: 1, daemon_node_id: daemonId, daemon_revision: 0, confirm: true },
+    );
+    expect(dBind.ok).toBe(true);
+    const daemonReqId = (dBind as any).request_id as string;
+    const daemonProvId = (dBind as any).provider_reference.daemon_provider_id as string;
+
+    // Before acks: all 3 targets show pending & drift='outdated'.
+    const bBefore = await httpJson("GET", `/api/providers/codex-resp/bindings?network_id=${netA}`, ownerToken);
+    expect(bBefore.status).toBe(200);
+    expect(bBefore.body.provider_revision).toBe(1);
+    expect(bBefore.body.summary).toEqual({ total: 3, in_sync: 0, outdated: 3, disabled_upstream: 0 });
+
+    // Node 1 pulls & acks succeeded; Node 2 pulls & acks failed; Daemon acks succeeded.
+    const pull1 = await httpJson("GET", `/api/node/opencode-v2-provider-requests/${req1}`, ocNodeToken1);
+    expect(pull1.status).toBe(200);
+    expect(pull1.body.payload.apiKey).toBe(SECRET_INITIAL);
+    const ack1 = await httpJson("POST", `/api/node/opencode-v2-provider-requests/${req1}/ack`, ocNodeToken1, {
+      ok: true,
+      data: {
+        hubProviderId: "codex-resp",
+        created: true,
+        provider: {
+          id: "hub_codex_resp",
+          name: "Codex Responses",
+          package: "@opencode/ai/providers/openai",
+          settings: { baseURL: "https://api.openai.com/v1" },
+          headerKeys: [],
+          envNames: [],
+          models: [{ modelID: "gpt-5.4" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+      },
+    });
+    expect(ack1.status).toBe(200);
+
+    const pull2 = await httpJson("GET", `/api/node/opencode-v2-provider-requests/${req2}`, ocNodeToken2);
+    expect(pull2.status).toBe(200);
+    const ack2 = await httpJson("POST", `/api/node/opencode-v2-provider-requests/${req2}/ack`, ocNodeToken2, {
+      ok: false,
+      error: { code: "unavailable", message: "opencode_server_down" },
+    });
+    expect(ack2.status).toBe(200);
+
+    const dAck = ackProviderSnapshot(
+      { ok: true, networkId: netA, daemonNodeId: daemonId, daemonAlias },
+      daemonReqId,
+      {
+        network_id: netA,
+        daemon_node_id: daemonId,
+        revision: 1,
+        source: "daemon",
+        providers: [{
+          id: daemonProvId,
+          label: "Hub · Codex Responses",
+          enabled: true,
+          runtimes: [{
+            runtime: "codex-tui",
+            auth: [{
+              id: "hub_key",
+              kind: "api_key",
+              models: ["gpt-5.4"],
+              baseUrl: "https://api.openai.com/v1",
+              credential_present: true,
+              verification: "not_checked",
+              application: "not_applied",
+            }],
+          }],
+        }],
+      },
+      false,
+      1,
+    );
+    expect(dAck.ok).toBe(true);
+
+    // Check unified bindings: node1 & daemon are in_sync, node2 is outdated with last_error.
+    const bAfterAck = await httpJson("GET", `/api/providers/codex-resp/bindings?network_id=${netA}`, ownerToken);
+    expect(bAfterAck.status).toBe(200);
+    expect(bAfterAck.body.summary).toEqual({ total: 3, in_sync: 2, outdated: 1, disabled_upstream: 0 });
+    const rowN1 = bAfterAck.body.bindings.find((b: any) => b.target_id === ocNodeId1);
+    const rowN2 = bAfterAck.body.bindings.find((b: any) => b.target_id === ocNodeId2);
+    const rowD = bAfterAck.body.bindings.find((b: any) => b.target_id === daemonId);
+    expect(rowN1).toMatchObject({ target_kind: "node", runtime: "opencode-v2", applied_revision: 1, status: "succeeded", drift: "in_sync", last_error: null });
+    expect(rowN2).toMatchObject({ target_kind: "node", runtime: "opencode-v2", applied_revision: null, status: "failed", drift: "outdated", last_error: "opencode_server_down" });
+    expect(rowD).toMatchObject({ target_kind: "daemon", runtime: "codex-tui", applied_revision: 1, status: "succeeded", drift: "in_sync", last_error: null });
+
+    // 4b. Rotate key via PUT /api/providers (revision 1 -> 2): all 3 targets become outdated!
+    const rotated = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 1,
+      provider: {
+        id: "codex-resp",
+        label: "Codex Responses",
+        enabled: true,
+        protocol: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        models: ["gpt-5.4"],
+        key: SECRET_ROTATED,
+      },
+    });
+    expect(rotated.status).toBe(200);
+    expect(rotated.body.provider.revision).toBe(2);
+
+    const bDrifted = await httpJson("GET", `/api/providers/codex-resp/bindings?network_id=${netA}`, ownerToken);
+    expect(bDrifted.body.summary).toEqual({ total: 3, in_sync: 0, outdated: 3, disabled_upstream: 0 });
+
+    // 4c. Disable provider (revision 2 -> 3): drift becomes disabled_upstream & POST /sync refuses with 409.
+    const disabled = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 2,
+      provider: {
+        id: "codex-resp",
+        label: "Codex Responses",
+        enabled: false,
+        protocol: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        models: ["gpt-5.4"],
+      },
+    });
+    expect(disabled.status).toBe(200);
+    const bDisabled = await httpJson("GET", `/api/providers/codex-resp/bindings?network_id=${netA}`, ownerToken);
+    expect(bDisabled.body.summary).toEqual({ total: 3, in_sync: 0, outdated: 0, disabled_upstream: 3 });
+
+    const syncDisabled = await httpJson("POST", `/api/providers/codex-resp/sync?network_id=${netA}`, ownerToken, {});
+    expect(syncDisabled.status).toBe(409);
+    expect(syncDisabled.body.error).toBe("hub_provider_disabled");
+
+    // 4d. Re-enable provider (revision 3 -> 4), then run POST /api/providers/codex-resp/sync for [ocNodeId1, daemonId, "unbound-node"].
+    const reenabled = await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+      revision: 3,
+      provider: {
+        id: "codex-resp",
+        label: "Codex Responses",
+        enabled: true,
+        protocol: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        models: ["gpt-5.4"],
+      },
+    });
+    expect(reenabled.status).toBe(200);
+    expect(reenabled.body.provider.revision).toBe(4);
+
+    // Kick off sync with waitMs=5000 while node 1 concurrently pulls & acks the newly created relay request!
+    const syncPromise = httpJson("POST", `/api/providers/codex-resp/sync?network_id=${netA}`, ownerToken, {
+      targetIds: [ocNodeId1, daemonId, "unbound-node"],
+      waitMs: 5000,
+    });
+
+    // Wait briefly until the pending opencode_v2_provider_requests row for ocNodeId1 appears.
+    let syncReqId: string | null = null;
+    for (let i = 0; i < 60; i++) {
+      const pending = db.get<{ request_id: string }>(
+        `SELECT request_id FROM opencode_v2_provider_requests
+          WHERE network_id = ?1 AND target_node_id = ?2 AND status = 'pending' AND op = 'apply_hub_provider'
+          ORDER BY created_at DESC LIMIT 1`,
+        netA,
+        ocNodeId1,
+      );
+      if (pending) {
+        syncReqId = pending.request_id;
+        break;
+      }
+      await Bun.sleep(15);
+    }
+    expect(syncReqId).not.toBeNull();
+
+    // Node 1 pulls decrypted payload -> MUST contain the ROTATED secret!
+    const pullSync = await httpJson("GET", `/api/node/opencode-v2-provider-requests/${syncReqId}`, ocNodeToken1);
+    expect(pullSync.status).toBe(200);
+    expect(pullSync.body.payload.apiKey).toBe(SECRET_ROTATED);
+
+    const ackSync = await httpJson("POST", `/api/node/opencode-v2-provider-requests/${syncReqId}/ack`, ocNodeToken1, {
+      ok: true,
+      data: {
+        hubProviderId: "codex-resp",
+        created: false,
+        provider: {
+          id: "hub_codex_resp",
+          name: "Codex Responses",
+          package: "@opencode/ai/providers/openai",
+          settings: { baseURL: "https://api.openai.com/v1" },
+          headerKeys: [],
+          envNames: [],
+          models: [{ modelID: "gpt-5.4" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+      },
+    });
+    expect(ackSync.status).toBe(200);
+
+    const syncRes = await syncPromise;
+    expect(syncRes.status).toBe(200);
+    expect(syncRes.body.provider_revision).toBe(4);
+    expect(syncRes.body.summary).toEqual({ requested: 3, succeeded: 1, queued: 1, failed: 1 });
+    expect(syncRes.text).not.toContain(SECRET_ROTATED);
+    expect(syncRes.text).not.toContain(SECRET_INITIAL);
+
+    const recNode1 = syncRes.body.results.find((r: any) => r.targetId === ocNodeId1);
+    const recDaemon = syncRes.body.results.find((r: any) => r.targetId === daemonId);
+    const recMissing = syncRes.body.results.find((r: any) => r.targetId === "unbound-node");
+    expect(recNode1).toMatchObject({ ok: true, targetKind: "node", runtime: "opencode-v2", status: "succeeded", appliedRevision: 4 });
+    expect(recDaemon).toMatchObject({ ok: true, targetKind: "daemon", runtime: "codex-tui", status: "pending" });
+    expect(recMissing).toMatchObject({ ok: false, targetKind: "unknown", error: "binding_not_found" });
+
+    // Confirm bindings now report node 1 as in_sync at rev 4!
+    const bFinal = await httpJson("GET", `/api/providers/codex-resp/bindings?network_id=${netA}`, ownerToken);
+    const finalN1 = bFinal.body.bindings.find((b: any) => b.target_id === ocNodeId1);
+    expect(finalN1).toMatchObject({ applied_revision: 4, status: "succeeded", drift: "in_sync" });
+  });
+
+  test("5. auth & cross-network isolation: unauthenticated, ntok_, viewer, stranger, and network-bound atok_", async () => {
+    const { setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
+    setHubProviderProbeTransportForTest({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: async () => ({ status: 200, bodyText: JSON.stringify({ data: [] }) }),
+    });
+
+    // Unauthenticated -> 401
+    expect((await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, null)).status).toBe(401);
+    expect((await httpJson("GET", `/api/providers/openrouter-main/bindings?network_id=${netA}`, null)).status).toBe(401);
+    expect((await httpJson("POST", `/api/providers/openrouter-main/sync?network_id=${netA}`, null, {})).status).toBe(401);
+
+    // Node token (`ntok_`) in same network -> 403 user_token_required
+    for (const [m, p, b] of [
+      ["POST", `/api/providers/openrouter-main/test?network_id=${netA}`, undefined],
+      ["GET", `/api/providers/openrouter-main/bindings?network_id=${netA}`, undefined],
+      ["POST", `/api/providers/openrouter-main/sync?network_id=${netA}`, {}],
+    ] as const) {
+      const r = await httpJson(m, p, nodeTokenA, b);
+      expect(r.status).toBe(403);
+      expect(r.body.error).toBe("user_token_required");
+    }
+
+    // Viewer in netA: can READ bindings (200), refused on test & sync (403 provider_access_denied)
+    expect((await httpJson("GET", `/api/providers/openrouter-main/bindings?network_id=${netA}`, viewerToken)).status).toBe(200);
+    const vTest = await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, viewerToken);
+    expect(vTest.status).toBe(403);
+    expect(vTest.body.error).toBe("provider_access_denied");
+    const vSync = await httpJson("POST", `/api/providers/openrouter-main/sync?network_id=${netA}`, viewerToken, {});
+    expect(vSync.status).toBe(403);
+    expect(vSync.body.error).toBe("provider_access_denied");
+
+    // Stranger (owner of netB) asking about netA -> 403
+    expect((await httpJson("GET", `/api/providers/openrouter-main/bindings?network_id=${netA}`, strangerToken)).status).toBe(403);
+    expect((await httpJson("POST", `/api/providers/openrouter-main/test?network_id=${netA}`, strangerToken)).status).toBe(403);
+    expect((await httpJson("POST", `/api/providers/openrouter-main/sync?network_id=${netA}`, strangerToken, {})).status).toBe(403);
+
+    // Network-bound human `atok_` pinned to netA: works on netA (even without ?network_id=), refused on netB (403 access_denied)!
+    const atokBind = await httpJson("GET", `/api/providers/openrouter-main/bindings`, boundAtokA);
+    expect(atokBind.status).toBe(200);
+    const atokTest = await httpJson("POST", `/api/providers/openrouter-main/test`, boundAtokA);
+    expect(atokTest.status).toBe(200);
+    expect(atokTest.body.ok).toBe(true);
+    const atokCross = await httpJson("GET", `/api/providers/openrouter-main/bindings?network_id=${netB}`, boundAtokA);
+    expect(atokCross.status).toBe(403);
+    expect(atokCross.body.error).toBe("access_denied");
+
+    // Non-existent provider -> 404 hub_provider_not_found
+    const nf = await httpJson("POST", `/api/providers/does-not-exist/test?network_id=${netA}`, ownerToken);
+    expect(nf.status).toBe(404);
+    expect(nf.body.error).toBe("hub_provider_not_found");
+  });
+
+  test("6. SQLite + PostgreSQL dual-database schema migration is idempotent and translates cleanly", async () => {
+    const { HUB_PROVIDER_MIGRATION_DDLS, migrateHubProviderSchema } = await import("./db.js");
+    const { sqliteToPostgres } = await import("./db-adapter.js");
+
+    // Legacy SQLite DB with exact pre-#6098 schema and existing Codex rows.
+    const legacy = new Database(":memory:");
+    try {
+      legacy.exec(`
+        CREATE TABLE hub_provider_configs (
+          network_id TEXT NOT NULL, provider_id TEXT NOT NULL, revision INTEGER NOT NULL,
+          config_json TEXT NOT NULL, secret_key_ref TEXT NOT NULL, updated_at INTEGER NOT NULL,
+          PRIMARY KEY(network_id, provider_id)
+        );
+        CREATE TABLE hub_provider_bindings (
+          request_id TEXT PRIMARY KEY, network_id TEXT NOT NULL, provider_id TEXT NOT NULL,
+          provider_revision INTEGER NOT NULL, daemon_node_id TEXT NOT NULL,
+          daemon_provider_id TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+      `);
+      legacy.run(
+        `INSERT INTO hub_provider_configs VALUES ('net_leg', 'p1', 2, '{"id":"p1","enabled":true}', 'REF1', 1700000000000)`,
+      );
+      legacy.run(
+        `INSERT INTO hub_provider_bindings VALUES ('dps_leg_1', 'net_leg', 'p1', 2, 'd_1', 'hub_p1', 1700000000000)`,
+      );
+
+      // First migration + second migration (idempotent, duplicate column errors ignored).
+      expect(migrateHubProviderSchema(legacy)).toEqual({ ok: true, errors: [] });
+      expect(migrateHubProviderSchema(legacy)).toEqual({ ok: true, errors: [] });
+
+      const cfgRow = legacy.query<any, []>(
+        "SELECT verification, verified_at, verification_message, verification_latency_ms FROM hub_provider_configs WHERE provider_id = 'p1'",
+      ).get();
+      expect(cfgRow).toEqual({
+        verification: "not_checked",
+        verified_at: null,
+        verification_message: null,
+        verification_latency_ms: null,
+      });
+
+      const bindRow = legacy.query<any, []>(
+        "SELECT target_kind, target_node_id, runtime, status, applied_revision, applied_at, last_error FROM hub_provider_bindings WHERE request_id = 'dps_leg_1'",
+      ).get();
+      expect(bindRow).toEqual({
+        target_kind: "daemon",
+        target_node_id: null,
+        runtime: "codex-tui",
+        status: "pending",
+        applied_revision: null,
+        applied_at: null,
+        last_error: null,
+      });
+    } finally {
+      legacy.close();
+    }
+
+    // Verify PostgreSQL DDL translation + 42701 duplicate-column handling.
+    expect(HUB_PROVIDER_MIGRATION_DDLS.length).toBe(11);
+    for (const [col, ddl] of HUB_PROVIDER_MIGRATION_DDLS) {
+      const pgSql = sqliteToPostgres(ddl);
+      expect(pgSql).toStartWith("ALTER TABLE ");
+      expect(pgSql).not.toContain("AUTOINCREMENT");
+      if (ddl.includes("INTEGER")) {
+        expect(pgSql).toContain("BIGINT");
+      }
+      // Verify 42701 duplicate-column error from PostgreSQL is tolerated cleanly.
+      const fakePg = {
+        exec: () => {
+          const err: any = new Error(`column "${col}" already exists`);
+          err.code = "42701";
+          throw err;
+        },
+      };
+      expect(migrateHubProviderSchema(fakePg).errors.filter((e) => e.startsWith(`${col}:`))).toEqual([]);
+    }
+  });
+});
