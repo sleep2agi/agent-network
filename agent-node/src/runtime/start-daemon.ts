@@ -6,7 +6,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { getAnetBinAbs, minimalEnv } from "./create-node-daemon.js";
-import { forgetSpawnedChildIfPid, getChildrenSnapshot, recordSpawnedChild } from "./stop-daemon.js";
+import { bumpChildLifecycleEpoch, forgetSpawnedChildIfPid, getChildrenSnapshot, recordSpawnedChild } from "./stop-daemon.js";
 import { childWorkDirFor } from "./child-workdir.js";
 import { adoptedChild } from "./adopt-registry.js";
 import { handleAdoptedLifecycle } from "./adopt-lifecycle.js";
@@ -177,6 +177,8 @@ export async function handleStartDoorbell(
         status: "start_failed", error: "opencode_start_completion_unsupported" });
       return;
     }
+    // #5943 — supersede any in-flight create_node liveness check before starting a new generation.
+    bumpChildLifecycleEpoch(req.child_node_id);
     await completeOpenCodeStart(event.request_id, req.child_node_id, req.child_alias,
       childDirName, childWorkDir, verifiedChildDir, deps);
     return;
@@ -186,6 +188,8 @@ export async function handleStartDoorbell(
   // Adopted nodes have their own lifecycle above; only managed Codex launchers
   // exit after readiness checks and can use this completion contract.
   if (codexCopresence && req.start_completion_capable === true) {
+    // #5943 — supersede any in-flight create_node liveness check before starting a new generation.
+    bumpChildLifecycleEpoch(req.child_node_id);
     await completeCodexStart(event.request_id, req.child_node_id, req.child_alias, childDirName, childWorkDir, deps,
       recovery ? { nodeDir: verifiedChildDir } : undefined);
     return;
@@ -241,6 +245,8 @@ export async function handleStartDoorbell(
   }
 
   try {
+    // #5943 — supersede any in-flight create_node liveness check before launching a fresh child.
+    bumpChildLifecycleEpoch(req.child_node_id);
     const spawnChild = deps.spawnChild ?? spawn;
     // #652 — by directory name: exact within this root and ASCII (the alias may be Chinese).
     const child = spawnChild(anetBin, ["node", "start", childDirName], {

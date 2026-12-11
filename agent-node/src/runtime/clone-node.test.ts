@@ -617,3 +617,123 @@ test("copyCloneSkills copies project skills without symlinks and Antigravity exp
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("#5943 clone_node +5s liveness check stands down when superseded by stop/start within window", async () => {
+  const { _resetChildrenMapForTest, bumpChildLifecycleEpoch, getChildrenSnapshot, recordSpawnedChild } = await import("./stop-daemon.js");
+  _resetChildrenMapForTest();
+  const root = mkdtempSync(join(tmpdir(), "clone-5943-"));
+  const home = join(root, "home");
+  const daemon = join(root, "daemon");
+  const srcWd = join(root, "proj");
+  const srcNodeDir = join(srcWd, ".anet", "nodes", "src-node");
+  const pin = join(root, "pin");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(daemon, { recursive: true, mode: 0o700 });
+  mkdirSync(srcNodeDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(srcNodeDir, "config.json"), JSON.stringify({
+    node_id: "node_src_5943",
+    alias: "src-node",
+    node_name: "src-node",
+    network_id: "net_5943",
+    runtime: "claude-agent-sdk",
+    token: SOURCE_TOKEN,
+    channels: ["server:commhub"],
+  }), { mode: 0o600 });
+  recordChildWorkdir(daemon, "src-node", srcWd);
+
+  const pkg = join(pin, "pkg");
+  mkdirSync(join(pkg, "bin"), { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@sleep2agi/agent-network", bin: { anet: "bin/anet.cjs" } }));
+  const anet = join(pkg, "bin", "anet.cjs");
+  writeFileSync(anet, "#!/usr/bin/env node\n// stub\n");
+  chmodSync(anet, 0o755);
+
+  const saved: Record<string, string | undefined> = {
+    HOME: process.env.HOME,
+    ANET_BIN_ABS: process.env.ANET_BIN_ABS,
+    ANET_DAEMON_ALLOW_ENV_BIN: process.env.ANET_DAEMON_ALLOW_ENV_BIN,
+    ANET_BIN_SHA256: process.env.ANET_BIN_SHA256,
+    ANET_DAEMON_PATH_CONF: process.env.ANET_DAEMON_PATH_CONF,
+    ANET_DAEMON_STRICT_ROOT_BIN: process.env.ANET_DAEMON_STRICT_ROOT_BIN,
+  };
+  const pids: number[] = [];
+  const acks: Array<Record<string, unknown>> = [];
+  try {
+    process.env.HOME = home;
+    process.env.ANET_DAEMON_ALLOW_ENV_BIN = "1";
+    process.env.ANET_BIN_ABS = anet;
+    process.env.ANET_DAEMON_PATH_CONF = join(pin, "missing.conf");
+    delete process.env.ANET_BIN_SHA256;
+    delete process.env.ANET_DAEMON_STRICT_ROOT_BIN;
+    _resetAnetBinAbsForTest();
+
+    let firstPid = -1;
+    const clonePromise = handleCloneNodeDoorbell({ request_id: "cr_clone_5943" }, {
+      callCommHub: async (tool, args) => {
+        if (tool === "get_create_request") {
+          return {
+            ok: true,
+            network_id: "net_5943",
+            node_spec: { name: "cloned-5943", runtime: "claude-agent-sdk" },
+            child_token: NEW_TOKEN,
+            env_blob: {},
+            clone: {
+              source_node_id: "node_src_5943",
+              source_alias: "src-node",
+              copy_session: false,
+              copy_secrets: false,
+              workdir_policy: "share_source",
+              channels: ["server:commhub"],
+            },
+          };
+        }
+        if (tool === "ack_create_request") { acks.push(args); return { ok: true }; }
+        throw new Error(`unexpected ${tool}`);
+      },
+      workDir: daemon,
+      hubUrl: "https://hub.example",
+      allowedRuntimes: ["claude-agent-sdk"],
+      log: () => {},
+      warn: () => {},
+      serializeEnvLocal: serializeEnvLocalDaemon,
+      spawnChild: () => {
+        const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+        if (child.pid) { firstPid = child.pid; pids.push(child.pid); }
+        return child;
+      },
+      capabilityCheckMs: 3_000,
+    });
+
+    // Wait for firstPid to be spawned and recorded, then simulate stop -> start within 5s.
+    const deadline = Date.now() + 2_000;
+    while (firstPid <= 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+    expect(firstPid).toBeGreaterThan(0);
+
+    // Stop kills firstPid and bumps lifecycle epoch; start records a new generation PID.
+    bumpChildLifecycleEpoch("node_clone_5943");
+    try { process.kill(firstPid, "SIGKILL"); } catch { /* gone */ }
+    const restartedChild = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+    if (restartedChild.pid) pids.push(restartedChild.pid);
+    recordSpawnedChild("node_clone_5943", "cloned-5943", restartedChild.pid!);
+
+    // Clone doorbell should resolve immediately (well under 3000ms), ack "started", never fail capability check.
+    const t0 = Date.now();
+    await clonePromise;
+    expect(Date.now() - t0).toBeLessThan(1_500);
+    expect(acks).toHaveLength(1);
+    expect(acks[0]?.status).toBe("started");
+    expect(acks.some((a) => a.status === "runtime_capability_check_failed")).toBe(false);
+    // Restarted child's PID remains intact in childrenMap.
+    const entry = getChildrenSnapshot().find((c) => c.child_node_id === "node_clone_5943");
+    expect(entry?.pid).toBe(restartedChild.pid);
+  } finally {
+    _resetChildrenMapForTest();
+    for (const pid of pids) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    _resetAnetBinAbsForTest();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

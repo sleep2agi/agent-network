@@ -932,22 +932,47 @@ export async function handleCloneNodeDoorbell(
     }).catch(() => {});
     return;
   }
+  let cloneEpoch: number | null = null;
+  let stopDaemonMod: typeof import("./stop-daemon.js") | null = null;
   if (childPid > 0) {
     try {
-      const { recordSpawnedChild } = await import("./stop-daemon.js");
-      recordSpawnedChild(nodeId, req.node_spec.name, childPid);
+      stopDaemonMod = await import("./stop-daemon.js");
+      cloneEpoch = stopDaemonMod.recordSpawnedChild(nodeId, req.node_spec.name, childPid);
     } catch (e: any) {
       deps.warn(`[clone-node] childrenMap record failed: ${e?.message || e}`);
     }
   }
+  const isLifecycleSuperseded = (): boolean =>
+    cloneEpoch !== null && stopDaemonMod !== null
+    && stopDaemonMod.getChildLifecycleEpoch(nodeId) !== cloneEpoch;
   const waitMs = deps.capabilityCheckMs ?? 5_000;
-  if (waitMs > 0) await new Promise<void>((r) => setTimeout(r, waitMs));
-  if (childPid > 0) {
+  if (waitMs > 0) {
+    if (cloneEpoch !== null && stopDaemonMod !== null) {
+      const waited = await stopDaemonMod.waitForTimeoutOrLifecycleChange(nodeId, cloneEpoch, waitMs);
+      if (waited.superseded) {
+        deps.log(`[clone-node] capability check superseded by newer lifecycle action for ${nodeId}; acking 'started' without capability fail-fast`);
+        await deps.callCommHub("ack_create_request", {
+          request_id, status: "started", child_pid: childPid,
+        }).catch((e: any) => deps.warn(`[clone-node] superseded started ack failed: ${e?.message || e}`));
+        return;
+      }
+    } else {
+      await new Promise<void>((r) => setTimeout(r, waitMs));
+    }
+  }
+  if (childPid > 0 && !isLifecycleSuperseded()) {
     try { process.kill(childPid, 0); }
     catch {
+      if (isLifecycleSuperseded()) {
+        deps.log(`[clone-node] capability check superseded after old pid=${childPid} exited for ${nodeId}; acking 'started'`);
+        await deps.callCommHub("ack_create_request", {
+          request_id, status: "started", child_pid: childPid,
+        }).catch((e: any) => deps.warn(`[clone-node] superseded started ack failed: ${e?.message || e}`));
+        return;
+      }
       try {
-        const { forgetSpawnedChild } = await import("./stop-daemon.js");
-        forgetSpawnedChild(nodeId);
+        const { forgetSpawnedChild } = stopDaemonMod ?? await import("./stop-daemon.js");
+        forgetSpawnedChild(nodeId, childPid);
       } catch { /* ok */ }
       await deps.callCommHub("ack_create_request", {
         request_id, status: "runtime_capability_check_failed",
