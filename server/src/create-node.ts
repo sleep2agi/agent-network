@@ -8,6 +8,7 @@
 // thin + this module independently testable.
 
 import { db, uuidv4 } from "./db.js";
+import type { NormalizedGitWorktreeSpec } from "./git-worktree-validate.js";
 
 // ── §4.4 F1 — pendingEnvBlobs Map ─────────────────────────────────
 // In-memory ONLY. Never touches disk / never enters the SQL store.
@@ -20,14 +21,17 @@ export interface PendingEnvBlob {
   env_blob: Record<string, string>; // KEY → secret value (plaintext, never logged)
   child_token: string;              // freshly minted ntok_ for the child
   child_token_id: string;           // tokens.token_id for sweeper revoke
+  git_worktree?: NormalizedGitWorktreeSpec; // #6139 — validated opt-in worktree spec (zero DB migration)
   expires_at: number;               // ms epoch
 }
 
 const TTL_MS = 60_000;                      // 60s per RFC-026 v4 §4.4
+const REMOVE_WORKTREE_TTL_MS = 15 * 60_000; // 15m in-memory fast path; audit_log is durable fallback
 const SWEEPER_INTERVAL_MS = 30_000;         // 30s per RFC-026 v4 §4.4.8
 const REAPER_TTL_MS = 60_000;               // 60s timeout for pending/delivered rows
 
 const pendingEnvBlobs = new Map<string, PendingEnvBlob>();
+const pendingDeleteRemoveWorktree = new Map<string, number>();
 let gcTimer: ReturnType<typeof setInterval> | null = null;
 let sweeperTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -66,7 +70,43 @@ export function evictExpired(now = Date.now()): number {
       evicted++;
     }
   }
+  for (const [k, exp] of pendingDeleteRemoveWorktree) {
+    if (now > exp) pendingDeleteRemoveWorktree.delete(k);
+  }
   return evicted;
+}
+
+/** #6139 — Zero-migration opt-in flag for `delete_node(remove_worktree: true)`.
+ *  Fast-cached in memory with atomic `audit_log` (`delete_node_dispatched`) as
+ *  durable fallback across Hub restarts. Strictly fail-closed (`false` by default). */
+export function rememberDeleteRemoveWorktree(requestId: string, now = Date.now()): void {
+  pendingDeleteRemoveWorktree.set(requestId, now + REMOVE_WORKTREE_TTL_MS);
+}
+
+export function forgetDeleteRemoveWorktree(requestId: string): void {
+  pendingDeleteRemoveWorktree.delete(requestId);
+}
+
+export function readDeleteRemoveWorktree(requestId: string, networkId: string, now = Date.now()): boolean {
+  const exp = pendingDeleteRemoveWorktree.get(requestId);
+  if (exp !== undefined) {
+    if (now <= exp) return true;
+    pendingDeleteRemoveWorktree.delete(requestId);
+  }
+  try {
+    const row = db.get<{ detail: string | null }>(
+      `SELECT detail FROM audit_log
+        WHERE action = 'delete_node_dispatched' AND target_id = ?1 AND network_id = ?2
+        ORDER BY id DESC LIMIT 1`,
+      requestId,
+      networkId,
+    );
+    if (!row?.detail) return false;
+    const parsed = JSON.parse(row.detail);
+    return parsed?.remove_worktree === true;
+  } catch {
+    return false;
+  }
 }
 
 export function startPendingEnvGcTimer(): void {
@@ -177,6 +217,7 @@ export function stopBackgroundTimersForTest(): void {
   if (gcTimer) { clearInterval(gcTimer); gcTimer = null; }
   if (sweeperTimer) { clearInterval(sweeperTimer); sweeperTimer = null; }
   pendingEnvBlobs.clear();
+  pendingDeleteRemoveWorktree.clear();
 }
 
 // ── content-match finalize on child first register ────────────────

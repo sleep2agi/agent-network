@@ -2,6 +2,13 @@ import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterCha
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { isCodexLoginOp, sanitizeCodexLoginSnapshotInPlace, validateCodexLoginAckForStorage } from "./codex-login.js";
 import { sanitizeOpencodeUsage, type OpencodeUsageSnapshot } from "./opencode-usage-sanitize.js";
+import {
+  extractPublicGitWorktreeLifecycleError,
+  hasWorktreePathTraversal,
+  parseGitWorktreeSpec,
+  sanitizeWorktreeSnapshotInPlace,
+  type NormalizedGitWorktreeSpec,
+} from "./git-worktree-validate.js";
 import { memoRequest, requestClientIP } from "./request-memo.js";
 import { descriptionSummary } from "./node-attrs-validate.js";
 import { parseScheduledWorkOutcome, qualifyScheduledWorkOutcome, saveScheduledWorkOutcome } from "./scheduled-work-outcome.js";
@@ -84,6 +91,9 @@ import {
 import {
   putPendingEnvBlob,
   takePendingEnvBlob,
+  rememberDeleteRemoveWorktree,
+  readDeleteRemoveWorktree,
+  forgetDeleteRemoveWorktree,
   newRequestId,
   finalizeCreateOnFirstRegister,
   startPendingEnvGcTimer,
@@ -1076,6 +1086,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // 🔴 必须写进 schema：zod object 默认**丢弃未知键** ⇒ 不写在这里，daemon 报上来也会被静默剥掉，
         //    /api/nodes 的 workdir_state 就永远是 not_reported（实测踩到过，2026-11-22 临时节点验证）。
         workdir: z.string().max(4096).optional().catch(undefined),
+        // #6139 — optional read-only Git worktree metadata (sanitized in trustedConfigSnapshotForNode).
+        worktree_source_repo: z.unknown().optional(),
+        worktree_branch: z.unknown().optional(),
+        worktree_base_branch: z.unknown().optional(),
         // 「CLI 在等一个选项」的可观测信号（只读展示，不改任何 runtime 行为）。
         // 同样必须写进 schema —— zod object 会静默丢弃未知键（#5125 的 workdir 踩过一次）。
         // #5321 —— agy 的模型清单与登录状态（节点侧已上报；App 第三段用）
@@ -5896,6 +5910,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // app「新建节点」确认页的工作目录(绝对路径或 ~/…,daemon 侧展开并校验)。
         // 缺席 = 老行为:落 daemon 的 cwd。
         workdir: z.string().max(1024).optional().nullable(),
+        // #6139 — optional Git worktree isolation spec; validated strictly by parseGitWorktreeSpec.
+        git_worktree: z.unknown().optional(),
       }),
       network_id: z.string().max(200).optional(),
       // 2026-11-14:新节点归哪个部门。缺席 / null / "" = 不指定(老行为)。create_node 已要求 admin / owner,
@@ -6075,6 +6091,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // §4.2.2 — structural validation (catches name/runtime/model/
       // flag injection at the hub edge). Daemon repeats this; double
       // layer per RFC §4.2.2.
+      let worktreeSpec: NormalizedGitWorktreeSpec | null = null;
       try {
         // #652 — store/forward the trimmed name the validator returns.
         node_spec.name = validateChildName(node_spec.name);
@@ -6082,6 +6099,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         validateModel(node_spec.model);
         validateChannelsP1((node_spec as any).channels);
         validateWorkdir(node_spec.workdir);
+        worktreeSpec = parseGitWorktreeSpec((node_spec as any).git_worktree);
+        if (worktreeSpec && typeof node_spec.workdir === "string" && hasWorktreePathTraversal(node_spec.workdir.trim())) {
+          throw new ValidationError("git_worktree_invalid_path", {
+            field: "workdir",
+            reason: "workdir must not contain '..' traversal segments when git_worktree is enabled",
+          });
+        }
         for (const [k, v] of Object.entries(node_spec.flags || {})) {
           if (!(FLAG_KEYS as readonly string[]).includes(k)) throw new ValidationError("flag_key_unknown", { field: k });
           validateFlagValue(k, v);
@@ -6294,6 +6318,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           env_blob: envBlob,
           child_token: childToken,
           child_token_id: childTokenId,
+          ...(worktreeSpec ? { git_worktree: worktreeSpec } : {}),
         });
       } else {
         insertCreateRows();
@@ -6303,6 +6328,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           env_blob: envBlob,
           child_token: childToken,
           child_token_id: childTokenId,
+          ...(worktreeSpec ? { git_worktree: worktreeSpec } : {}),
         });
       }
 
@@ -6327,6 +6353,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           env_keys: envKeys,
           workdir: requestedWorkdir,
           department_id: departmentForChild,
+          ...(worktreeSpec ? { git_worktree: worktreeSpec } : {}),
         },
       });
 
@@ -6777,7 +6804,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   // isn't a host_supervisor, reject.
   server.tool(
     "get_create_request",
-    "Daemon pulls a pending create-node request (called when SSE create_node doorbell arrives). RFC-026. expect_clone pulls a clone_node row.",
+    "Daemon pulls pending create_node request (expect_clone for clone_node).",
     {
       request_id: z.string().min(1).max(200),
       expect_clone: z.boolean().optional(),
@@ -6849,6 +6876,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             channels: [],
             // 只在请求真带了时出现:老 daemon 看不到多余的键,新 daemon 缺席即走老布局。
             ...(specRow.workdir ? { workdir: specRow.workdir } : {}),
+            ...(blob.git_worktree ? { git_worktree: blob.git_worktree } : {}),
           },
           child_token: blob.child_token,
           env_blob: blob.env_blob,
@@ -6913,7 +6941,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "ack_create_request",
-    "Daemon acks a create-node request (called after fork). status='started' | 'failed' | 'rejected' | 'runtime_capability_check_failed'.",
+    "Daemon acks create_node request after launch.",
     {
       request_id: z.string().min(1).max(200),
       // RFC-026 §9.3 D2 — runtime_capability_check_failed signals the
@@ -7019,6 +7047,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     force: boolean;
     grace_seconds: number;
     delete_config: boolean;
+    remove_worktree?: boolean;
     confirm_alias?: string;
   };
   // Board #625: creation authority first, then an acknowledged adoption binding.
@@ -7303,6 +7332,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     const requestId = generateId("sr");
     const now = Date.now();
     const newState = args.action === "stop" ? "stopping" : "deleting";
+    const removeWorktree = args.action === "delete" && args.remove_worktree === true;
 
     // #1448 finding-5 — 记下该 child **当前活着的** ntok 的 token_id,让 ack 精确按
     // token_id 撤销,而非按 name='node:<alias>' 广撤。后者会在「同 alias 节点在这次
@@ -7346,6 +7376,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           child_node_id: node.node_id, child_alias: node.alias,
           daemon_node_id: args.daemon_node_id, action: args.action,
           force: args.force, delete_config: args.delete_config,
+          ...(removeWorktree ? { remove_worktree: true } : {}),
           grace_seconds: args.grace_seconds, in_flight_at_dispatch: inFlight,
           lifecycle_state_before: state, lifecycle_state_after: newState,
           ts_request: now,
@@ -7383,6 +7414,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     } catch (e: any) {
       return { ok: false, error: "dispatch_tx_failed", message: e?.message || String(e) };
     }
+
+    if (removeWorktree) rememberDeleteRemoveWorktree(requestId, now);
 
     // SSE doorbell — daemon will pull via get_stop_request.
     // PR1.2 e2e fix: route by daemon.alias (see SELECT above for the
@@ -7428,7 +7461,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "delete_node",
-    "Stop child + revoke token + delete hub row + (default) back up config to ~/.anet/deleted/<ts>-<alias>/ for 30d. confirm_alias must match. daemon_node_id auto-resolved.",
+    "Stop child, revoke token, delete row, back up config (30d). confirm_alias must match; daemon_node_id auto-resolved.",
     {
       ...NODE_ID_ALIAS_FIELDS,
       daemon_node_id: z.string().min(1).max(200).regex(/^node_[a-z0-9_-]+$/).optional(),
@@ -7436,9 +7469,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       force: z.boolean().optional().default(false),
       grace_seconds: z.number().int().min(5).max(60).optional().default(10),
       delete_config: z.boolean().optional().default(true),
+      remove_worktree: z.boolean().optional(),
       network_id: z.string().max(200).optional(),
     },
-    async ({ node_id, child_node_id: child_node_id_arg, daemon_node_id, confirm_alias, force, grace_seconds, delete_config, network_id: clientNetId }) => {
+    async ({ node_id, child_node_id: child_node_id_arg, daemon_node_id, confirm_alias, force, grace_seconds, delete_config, remove_worktree, network_id: clientNetId }) => {
       const idArg = resolveNodeIdArg({ node_id, child_node_id: child_node_id_arg });
       if (!idArg.ok) return { content: [{ type: "text" as const, text: JSON.stringify(idArg) }] };
       const child_node_id = idArg.node_id;
@@ -7449,7 +7483,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
       const r = dispatchStopOrDelete(
         { action: "delete", child_node_id, daemon_node_id: resolved ?? "", force: force ?? false,
-          grace_seconds: grace_seconds ?? 10, delete_config: delete_config ?? true, confirm_alias },
+          grace_seconds: grace_seconds ?? 10, delete_config: delete_config ?? true,
+          remove_worktree: remove_worktree === true, confirm_alias },
         clientNetId,
       );
       return { content: [{ type: "text" as const, text: JSON.stringify(r) }] };
@@ -7458,7 +7493,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "get_stop_request",
-    "Daemon pulls a pending stop/delete request (called when SSE stop_node doorbell arrives).",
+    "Daemon pulls pending stop/delete request.",
     {
       request_id: z.string().min(1).max(200),
     },
@@ -7487,6 +7522,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
            WHERE request_id = ?2 AND status = 'pending'`,
         [Date.now(), request_id],
       );
+      const removeWorktree = row.action === "delete"
+        ? readDeleteRemoveWorktree(request_id, row.network_id)
+        : false;
       return { content: [{ type: "text" as const, text: JSON.stringify({
         ok: true,
         request_id,
@@ -7494,6 +7532,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         child_alias: row.child_alias,
         action: row.action,
         delete_config: row.delete_config === 1,
+        ...(removeWorktree ? { remove_worktree: true } : {}),
         grace_seconds: row.grace_seconds,
         force: row.force === 1,
       }) }] };
@@ -7502,15 +7541,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "ack_stop_request",
-    "Daemon reports stop/delete completion (or per-status failure). On 'stopped' status finalizes the lifecycle: stop→stopped + keep config; delete→DB row gone + revoke ntok.",
+    "Daemon acks stop/delete result; 'stopped' finalizes lifecycle.",
     {
       request_id: z.string().min(1).max(200),
       status: z.enum(["stopped", "stop_failed", "noop_not_my_child"]),
       exit_signal: z.string().max(16).optional(),
       backup_path: z.string().max(500).optional(),
+      worktree_removed: z.boolean().optional(),
       error: z.string().max(1000).optional(),
     },
-    async ({ request_id, status, exit_signal, backup_path, error: ackError }) => {
+    async ({ request_id, status, exit_signal, backup_path, worktree_removed, error: ackError }) => {
       // #1358 —— 🔴 在此之前,这个工具的**每一条出口都是静默的**:到达不记、
       // 三条拒绝不记、成功收尾也不记。而隔壁 create-node 的收尾**是记的**
       // (`✓ create-node finalize`)。这种不对称最坑人:读日志的人看到 create 有、
@@ -7588,6 +7628,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
               detail: {
                 child_node_id: row.child_node_id, child_alias: row.child_alias,
                 exit_signal: exit_signal || null, backup_path: backup_path || null,
+                ...(worktree_removed === true ? { worktree_removed: true } : {}),
                 ts_daemon_ack: now, lifecycle_state_after: "deleted",
               },
             });
@@ -7603,6 +7644,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "finalize_tx_failed", message: e?.message || String(e) }) }] };
       }
 
+      forgetDeleteRemoveWorktree(request_id);
+      const wtErrCode = status === "stop_failed" ? extractPublicGitWorktreeLifecycleError(ackError) : null;
+
       // 🔴 关键的是最后那半句「据此做了什么」。#1286 里 hub 的代码路径经核对是
       // 正确的,缺的正是「它到底走没走那条分支」—— 只说「收到了 ack」回答不了。
       const did = status === "stopped" && row.action === "delete"
@@ -7613,7 +7657,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         ? "lifecycle_state=stop_failed"
         : "no lifecycle transition (noop_not_my_child)";
       console.log(`[commhub] ✓ ${row.action}-node finalize: request=${request_id} child=${row.child_alias} (${row.child_node_id}) status=${status} → ${did}`);
-      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, status }) }] };
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, status, ...(wtErrCode ? { error_code: wtErrCode } : {}) }) }] };
     },
   );
 
@@ -9079,6 +9123,7 @@ export function trustedConfigSnapshotForNode(
     else delete copy.opencode_usage;
   }
   sanitizeCodexLoginSnapshotInPlace(copy);
+  sanitizeWorktreeSnapshotInPlace(copy);
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(
       "SELECT bound_node_id FROM api_tokens WHERE token_id = ?1",

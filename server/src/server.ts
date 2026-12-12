@@ -7,6 +7,7 @@ import { buildServeErrorResponse } from "./serve-error.js";
 import { sanitizeRuntimeReadiness } from "./runtime-readiness.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { sanitizeOpencodeUsage, type OpencodeUsageSnapshot } from "./opencode-usage-sanitize.js";
+import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
 import { ifNoneMatchHits, memoStatusBody } from "./status-read-cache";
 import { dispatchQueueInfo, queueDepthByNode, queueDepthKey } from "./task-queue-ahead.js";
@@ -6492,7 +6493,7 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, worktreeMetaByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
@@ -6504,6 +6505,7 @@ return Bun.serve({
         const codexLoginCap = new Set<string>();
         const codexState = new Map<string, CodexLoginState>();
         const codexAcct = new Map<string, string>();
+        const worktreeMeta = new Map<string, WorktreeMetadataProjection>();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
           try {
@@ -6527,11 +6529,13 @@ return Bun.serve({
                 if (codexProj.codex_login_capable === true) codexLoginCap.add(r.node_id);
                 if (codexProj.codex_login_state) codexState.set(r.node_id, codexProj.codex_login_state);
                 if (codexProj.codex_account) codexAcct.set(r.node_id, codexProj.codex_account);
+                const wt = sanitizeWorktreeMetadata(snap, { includeSourceRepo: false });
+                if (Object.keys(wt).length > 0) worktreeMeta.set(r.node_id, wt);
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, worktreeMetaByNode: worktreeMeta };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -6597,6 +6601,7 @@ return Bun.serve({
           ...(s.node_id && codexLoginCapable.has(s.node_id) ? { codex_login_capable: true } : {}),
           ...(s.node_id && codexLoginState.has(s.node_id) ? { codex_login_state: codexLoginState.get(s.node_id) } : {}),
           ...(s.node_id && codexAccountByNode.has(s.node_id) ? { codex_account: codexAccountByNode.get(s.node_id) } : {}),
+          ...(s.node_id && worktreeMetaByNode.has(s.node_id) ? worktreeMetaByNode.get(s.node_id) : {}),
           model: s.model ?? null,
           runtime: normalizeRuntime(s.agent),
           host: {
@@ -8737,6 +8742,21 @@ return Bun.serve({
         // 节点随后把档位改过去了。用「当前回读的档位」判断它到底生效了没有。
         { currentVariant: typeof snapshot.modelVariant === "string" ? snapshot.modelVariant : null },
       );
+      const canViewSourceRepo = (() => {
+        if (!restAuth?.userId || restAuth.networkId) return false;
+        const netId = node.network_id;
+        if (!netId) return false;
+        if (isAdmin) return true;
+        const role = restCallerNetworkRole(restAuth, netId);
+        if (role === "owner") return true;
+        const scope = userManageScope(netId, restAuth.userId);
+        if (scope.kind === "global") return true;
+        if (role === "admin" && scope.deptIds.size === 0) return true;
+        const allowed = new Set<string>([...scope.deptIds, ...managedDepartmentIds(netId, restAuth.userId)]);
+        if (allowed.size === 0) return false;
+        if (!node.department_id) return false;
+        return allowed.has(node.department_id);
+      })();
       return withCors(req, Response.json({
         ok: true,
         node_id: node.node_id,
@@ -8762,6 +8782,7 @@ return Bun.serve({
             ...(codexProj.codex_account ? { codex_account: codexProj.codex_account } : {}),
           };
         })(),
+        ...sanitizeWorktreeMetadata(snapshot, { includeSourceRepo: canViewSourceRepo }),
         flags: snapshot.flags ?? {},
         config_update_capable: snapshot.config_update_capable ?? false,
         // null = 这个节点从来没有被下发过配置（与「下发过但还没终局」是两件事）
@@ -9563,6 +9584,8 @@ return Bun.serve({
           // #5125 —— fork 向导要显示「与源节点共用目录」。权限按 fork 那套逐行判定（不是整表一刀切）：
           // owner/admin 任意节点；部门负责人仅本管辖部门（含子部门）；其余（含节点令牌）一律 forbidden。
           ...workdirProjection(canViewWorkdir(r), readReportedWorkdir(parsedSnapshot)),
+          // #6139 —— 只读 Git worktree 元数据（仅非空有效时透出，旧节点零额外字段；源仓库宿主机路径沿用 workdir 权限门）。
+          ...sanitizeWorktreeMetadata(parsedSnapshot, { includeSourceRepo: canViewWorkdir(r) }),
           // #5332 —— 回合控制能力位：没上报 ⇒ null（客户端据此走白名单兜底，不要当成 false 的等价）
           turn_interrupt_capable: typeof parsedSnapshot?.turn_interrupt_capable === "boolean" ? parsedSnapshot.turn_interrupt_capable : null,
           turn_steer_capable: typeof parsedSnapshot?.turn_steer_capable === "boolean" ? parsedSnapshot.turn_steer_capable : null,
