@@ -6189,6 +6189,8 @@ return Bun.serve({
         if (!res.ok) {
           const status = res.error === "secret_admin_required" || res.error === "secret_owner_only" ? 403
             : res.error === "vault_key_missing" || res.error === "target_node_not_found" ? 404
+            : res.error === "secret_grants_schema_degraded" ? 503
+            : res.error === "grant_write_failed" ? 500
             : 400;
           return withCors(req, Response.json(res, { status }));
         }
