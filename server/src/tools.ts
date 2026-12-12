@@ -48,6 +48,7 @@ import { pgUtcTimestamptz } from "./db-adapter.js";
 import { sessionTaskOnDispatch } from "./session-task-on-dispatch.js";
 import { TASK_CONTENT_MAX, sessionTaskPreview } from "./shared/task-content-limit.js";
 import { getSSEStats, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent } from "./push.js";
+import { notifyAgentReplyPush, notifyDesktopMessagePush } from "./push-dispatcher.js";
 import { deferOfflineIfAnotherCopyConnected } from "./node-identity-conflict.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
 import { pendingInboxCount } from "./inbox-count.js";
@@ -3291,6 +3292,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           if (!lateOutcome.duplicate) {
             pushEvent(replyDeliveryAlias, { type: "new_reply", inbox_count: pendingInboxCount(replyDeliveryAlias, effectiveNetId), from: from_session, message_id: lateOutcome.inboxId, in_reply_to, status: replyStatus, late: true }, effectiveNetId);
             pushNetworkObserverEvent(effectiveNetId, { type: "new_reply", task_id: in_reply_to, message_id: lateOutcome.inboxId, from: from_session, to: replyDeliveryAlias, status: replyStatus, late: true });
+            const lateTargetIsAgent = replyTargetNodeId !== null && replyTargetAlias !== "hub" && replyTargetAlias !== "api";
+            notifyAgentReplyPush({
+              networkId: effectiveNetId,
+              recipientAlias: replyDeliveryAlias,
+              recipientIsAgent: lateTargetIsAgent,
+              fromAgent: from_session,
+              messageId: lateOutcome.inboxId,
+              taskId: in_reply_to,
+            });
           }
           return { content: [{ type: "text" as const, text: JSON.stringify({
             ok: true, message_id: lateOutcome.inboxId, late_reply_id: lateOutcome.lateReplyId,
@@ -3541,6 +3551,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const targetIsAgent = replyTargetNodeId !== null
         && replyTargetAlias !== "hub"
         && replyTargetAlias !== "api";
+      notifyAgentReplyPush({
+        networkId: effectiveNetId,
+        recipientAlias: replyDeliveryAlias,
+        recipientIsAgent: targetIsAgent,
+        fromAgent: from_session,
+        messageId: id,
+        taskId: in_reply_to ?? null,
+      });
       const warning = !peerCapabilityRequired && targetIsAgent
         ? `Target "${replyTargetAlias}" is an agent node. Legacy commhub_reply/send_reply terminalized the original task; upgraded peers should prefer commhub_send_peer_reply for capability-negotiated delivery. (RFC-030 mixed-version rollout.)`
         : undefined;
@@ -4268,6 +4286,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       //    事件、而行还没提交；一旦回滚，用户就看到了一条数据库里不存在的消息。
       const delivered = hasUserSubscribers(effectiveNetId, target.user_id);
       pushUserEvent(effectiveNetId, target.user_id, event);
+      notifyDesktopMessagePush({
+        networkId: effectiveNetId,
+        targetUserId: target.user_id,
+        targetUsername: target.username,
+        fromSession: from_session,
+        messageId,
+      });
 
       return { content: [{ type: "text" as const, text: JSON.stringify({
         ok: true,

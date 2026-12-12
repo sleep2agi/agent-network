@@ -5,7 +5,7 @@ import { db, generateId, hashPassword, verifyPassword, hashToken, generateToken,
 import { WEAK_PASSWORDS } from "./password-dict.js"; import { passwordNetworkTokens, type KeptNetworkToken } from "./password-network-tokens.js";
 import { checkNodeTokenClaim, legacyNodeHolder } from "./node-token-ownership.js";
 import { NETWORK_REST_COLUMNS, NETWORK_REST_SELECT, sqlColumns } from "./rest-projections.js";
-import { deleteAgentGrants, isAgentRestricted } from "./agent-access.js"; import { deleteTaskGrantsForMember, newMemberTaskAccess, type TaskAccessMode } from "./task-access.js"; // 一行两个 import:文档钉着 auth.ts 的行号
+import { deleteAgentGrants, isAgentRestricted } from "./agent-access.js"; import { deleteTaskGrantsForMember, newMemberTaskAccess, type TaskAccessMode } from "./task-access.js"; import { deleteAllPushDevicesForUser, deleteOtherPushDevicesForUser, deletePushDevicesBySessionToken } from "./push-devices.js"; // 一行多个 import:文档钉着 auth.ts 的行号
 
 // Round-6 A1 hardening — dummy hash for username-enumeration timing
 // close. We compute ONE scrypt hash of a throwaway password and reuse
@@ -667,13 +667,13 @@ export function listSessions(userId: string, currentTokenId: string | null): Log
 
 /** 撤销我的一个登录会话;可以是当前这个(= 退出登录)。不是会话令牌(API 令牌 / 节点令牌)时当作不存在。 */
 export function revokeSession(userId: string, tokenId: string): { ok: boolean; error?: string } {
-  const result = db.run(`DELETE FROM api_tokens WHERE token_id = ?1 AND user_id = ?2 AND ${SESSION_TOKEN_SQL}`, [tokenId, userId]);
+  const result = db.run(`DELETE FROM api_tokens WHERE token_id = ?1 AND user_id = ?2 AND ${SESSION_TOKEN_SQL}`, [tokenId, userId]); if (result.changes > 0) deletePushDevicesBySessionToken(userId, tokenId);
   return result.changes > 0 ? { ok: true } : { ok: false, error: "session_not_found" };
 }
 
 /** 退出其他所有设备:撤销我除当前之外的全部登录会话(含已闲置过期的)。API 令牌、节点令牌不动。 */
 export function revokeOtherSessions(userId: string, currentTokenId: string): number {
-  return db.run(`DELETE FROM api_tokens WHERE user_id = ?1 AND ${SESSION_TOKEN_SQL} AND token_id != ?2`, [userId, currentTokenId]).changes;
+  const n = db.run(`DELETE FROM api_tokens WHERE user_id = ?1 AND ${SESSION_TOKEN_SQL} AND token_id != ?2`, [userId, currentTokenId]).changes; deleteOtherPushDevicesForUser(userId, currentTokenId); return n;
 }
 
 export type ChangePasswordResult = { ok: boolean; error?: string; revoked?: number; revoked_login?: number; revoked_cli?: number; kept_cli_tokens?: KeptCliToken[]; revoked_network?: number; kept_network_tokens?: KeptNetworkToken[] };
@@ -701,7 +701,7 @@ export function changePassword(userId: string, oldPassword: string, newPassword:
   return db.transaction(() => {
     db.run("UPDATE users SET password_hash = ?1, must_change_password = 0, updated_at = datetime('now') WHERE user_id = ?2", [nextHash, userId]);
     const keep = opts.keepCliTokens === true;
-    const r = revokeTokensAfterPasswordChange(userId, currentTokenId, keep);
+    const r = revokeTokensAfterPasswordChange(userId, currentTokenId, keep); deleteOtherPushDevicesForUser(userId, currentTokenId);
     const network = passwordNetworkTokens(userId, currentTokenId, opts.revokeNetworkTokens === true);
     return { ok: true, revoked: r.login + r.cli + network.revoked, revoked_login: r.login, revoked_cli: r.cli, ...(keep ? { kept_cli_tokens: r.kept } : {}), revoked_network: network.revoked, kept_network_tokens: network.kept };
   });
@@ -726,7 +726,7 @@ export function resetUserPassword(targetUsername: string, callerIsHubAdmin: bool
   if (!user) return { ok: false, error: "user not found" };
   const password = `anet-${crypto.randomUUID().replace(/-/g, "").slice(0, 18)}`;
   db.run("UPDATE users SET password_hash = ?1, updated_at = datetime('now') WHERE user_id = ?2", [hashPassword(password), user.user_id]);
-  const revoked = revokeOtherUserTokens(user.user_id, null);
+  const revoked = revokeOtherUserTokens(user.user_id, null); deleteAllPushDevicesForUser(user.user_id);
   const issued = issueUserToken(user.user_id, "admin-reset");
   db.run(
     "INSERT INTO audit_log (user_id, username, action, target_type, target_id, detail) VALUES (?1, ?2, 'password_reset_by_admin', 'user', ?3, ?4)",
