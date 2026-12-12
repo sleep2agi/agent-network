@@ -1,6 +1,7 @@
 import { db } from "./db.js";
-import { addAgentNetworkScope, type RestNetworkScope } from "./network-scope.js";
+import { addAgentNetworkScope, addNetworkScope, type RestNetworkScope } from "./network-scope.js";
 import { forkRecoveryRequestSchema, publicForkResult } from "./codex-fork-contract.js";
+import { extractPublicGitWorktreeLifecycleError } from "./git-worktree-validate.js";
 
 // Exact public codes only; daemon exception text must never reach node viewers.
 const publicLifecycleErrors = new Set([
@@ -52,6 +53,8 @@ function publicLifecycleError(error: unknown): string | null {
   if (error == null) return null;
   if (typeof error !== "string") return "lifecycle_error";
   if (publicLifecycleErrors.has(error)) return error;
+  const wtCode = extractPublicGitWorktreeLifecycleError(error);
+  if (wtCode) return wtCode;
   if (error.length <= MAX_PUBLIC_LIFECYCLE_ERROR_LEN && ADOPT_ENV_NOT_REPRODUCIBLE_RE.test(error)) return error;
   return "lifecycle_error";
 }
@@ -96,7 +99,7 @@ export function lifecycleRequestResponse(url: URL, scope: RestNetworkScope): Res
   const kind = url.searchParams.get("kind");
   const requestId = url.searchParams.get("request_id"), nodeId = url.searchParams.get("node_id");
   const fail = (error: string, status: number) => Response.json({ ok: false, error }, { status });
-  if (!["adopt", "start", "stop"].includes(kind ?? "")
+  if (!["adopt", "start", "stop", "delete"].includes(kind ?? "")
       || url.searchParams.has("request_id") === url.searchParams.has("node_id")
       || !(requestId ?? nodeId ?? "").trim()
       || ["kind", "request_id", "node_id"].some(k => url.searchParams.getAll(k).length > 1)
@@ -104,6 +107,7 @@ export function lifecycleRequestResponse(url: URL, scope: RestNetworkScope): Res
   // The table and column names below come only from this closed enum.
   const table = kind === "adopt" ? "node_daemon_bindings" : kind === "start" ? "node_start_requests" : "node_stop_requests";
   const nodeColumn = kind === "adopt" ? "node_id" : "child_node_id";
+  const actionClause = kind === "stop" ? " AND r.action='stop'" : kind === "delete" ? " AND r.action='delete'" : "";
   // A node lookup with no request must distinguish 'no requests' from 'not visible'.
   if (nodeId) {
     const params: any[] = [nodeId];
@@ -115,8 +119,25 @@ export function lifecycleRequestResponse(url: URL, scope: RestNetworkScope): Res
       r.status,r.error,r.created_at,${kind === "adopt" ? "r.updated_at" : "r.acked_at,r.delivered_at"}
       ${kind === "start" ? ",r.fork_recovery_json,r.fork_result_json" : ""}
     FROM ${table} r JOIN nodes n ON n.node_id=r.${nodeColumn} AND n.network_id=r.network_id
-    WHERE r.${requestId ? "request_id" : nodeColumn}=?1${kind === "stop" ? " AND r.action='stop'" : ""}`, params, scope);
-  const row = db.get<Record<string, unknown>>(sql + " ORDER BY r.created_at DESC,r.request_id DESC LIMIT 1", ...params);
+    WHERE r.${requestId ? "request_id" : nodeColumn}=?1${actionClause}`, params, scope);
+  let row = db.get<Record<string, unknown>>(sql + " ORDER BY r.created_at DESC,r.request_id DESC LIMIT 1", ...params);
+  // #6139: completed delete_node removes the `nodes` row on `ack_stop_request(stopped)`.
+  // Allow unrestricted network members (addNetworkScope fails closed for restricted viewers)
+  // to read that terminal delete receipt by request_id when no live node row remains.
+  if (!row && kind === "delete" && requestId) {
+    const doneParams: any[] = [requestId];
+    const doneSql = addNetworkScope(
+      `SELECT r.request_id,r.child_node_id AS node_id,r.network_id,r.daemon_node_id,
+              r.status,r.error,r.created_at,r.acked_at,r.delivered_at
+         FROM node_stop_requests r
+        WHERE r.request_id=?1 AND r.action='delete' AND r.status='stopped'
+          AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id=r.child_node_id)`,
+      doneParams,
+      scope,
+      "r.network_id",
+    );
+    row = db.get<Record<string, unknown>>(doneSql + " LIMIT 1", ...doneParams);
+  }
   if (!row && requestId) return fail("request_not_found", 404);
   if (!row) return Response.json({ ok: true, request: null });
   const { fork_recovery_json, fork_result_json, ...publicRow } = row;
