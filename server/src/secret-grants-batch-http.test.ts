@@ -620,10 +620,278 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
       const body503 = await batch503.json() as any;
       expect(batch503.status).toBe(503);
       expect(body503.error).toBe("secret_grants_schema_degraded");
+
+      // #5930: single POST /api/secrets/grants also fails closed with 503 when active unique index is degraded.
+      const single503 = await fetch(`${dupBase}/api/secrets/grants?network_id=${reg.network_id}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${reg.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ vault_key: "K1", targets: [{ target_type: "node", target_id: "n_x" }] }),
+      });
+      const singleBody503 = await single503.json() as any;
+      expect(single503.status).toBe(503);
+      expect(singleBody503.error).toBe("secret_grants_schema_degraded");
     } finally {
       try { proc.kill("SIGTERM"); } catch {}
       await proc.exited.catch(() => {});
       try { rmSync(dupDir, { recursive: true, force: true }); } catch {}
     }
+  }, 30_000);
+
+  test("#5930 单条 createSecretGrants（POST /api/secrets/grants）：事务原子性、supersede 替换、严格审计回滚与唯一索引并发重试（SQLite & PG）", async () => {
+    vaultMod.vaultUpsert(networkId, "S5930_K1", "val_s5930_111111");
+    vaultMod.vaultUpsert(networkId, "S5930_K2", "val_s5930_222222");
+    const n1 = makeNode(uid("n_s5930_1"));
+    const n2 = makeNode(uid("n_s5930_2"));
+    const nAuditA = makeNode(uid("n_s5930_audit_a"));
+    const nAuditB = makeNode(uid("n_s5930_audit_b"));
+    const nRaceSame = makeNode(uid("n_s5930_race_same"));
+    const nRaceDiff = makeNode(uid("n_s5930_race_diff"));
+    const hOwner = { userId: ownerUserId, isNode: false, networkId };
+
+    // 1) 正常 HTTP 授出 → 同源更新（复用 grant_id）→ 异源 supersede 替换
+    const rCreate = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "S5930_K1",
+      target_env_name: "S5930_ENV",
+      targets: [{ target_type: "node", target_id: n1 }],
+    });
+    expect(rCreate.status).toBe(200);
+    expect(rCreate.body.ok).toBe(true);
+    expect(rCreate.body.grants).toHaveLength(1);
+    const initialGrantId = rCreate.body.grants[0].grant_id as string;
+
+    const rUpdateSame = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "S5930_K1",
+      target_env_name: "S5930_ENV",
+      delivery_mode: "memory_only",
+      targets: [{ target_type: "node", target_id: n1 }],
+    });
+    expect(rUpdateSame.status).toBe(200);
+    expect(rUpdateSame.body.grants[0].grant_id).toBe(initialGrantId);
+    expect(rUpdateSame.body.grants[0].delivery_mode).toBe("memory_only");
+
+    const rSupersede = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "S5930_K2",
+      target_env_name: "S5930_ENV",
+      targets: [{ target_type: "node", target_id: n1 }],
+    });
+    expect(rSupersede.status).toBe(200);
+    const supersededGrantId = rSupersede.body.grants[0].grant_id as string;
+    expect(supersededGrantId).not.toBe(initialGrantId);
+    const oldRow = dbMod.db.get<{ status: string }>(
+      "SELECT status FROM secret_grants WHERE network_id = ?1 AND grant_id = ?2",
+      networkId, initialGrantId,
+    );
+    expect(oldRow?.status).toBe("superseded");
+
+    // 2) 真库触发器注入严格审计写入失败（HTTP POST /api/secrets/grants → 500 grant_write_failed，整笔多目标事务回滚，零残留半成品授权与审计行）
+    const isPgDialect = dbMod.db.dialect === "postgres";
+    const installFailAuditTrigger = (failTargetId: string) => {
+      if (isPgDialect) {
+        const escaped = failTargetId.replace(/'/g, "''");
+        dbMod.db.exec(`
+          CREATE OR REPLACE FUNCTION trg_fn_fail_s5930_audit() RETURNS trigger AS $$
+          BEGIN
+            IF NEW.action = 'grant_create' AND NEW.target_id = '${escaped}' THEN
+              RAISE EXCEPTION 'simulated_s5930_audit_write_failure';
+            END IF;
+            RETURN NEW;
+          END;
+          $$ LANGUAGE plpgsql;
+          DROP TRIGGER IF EXISTS trg_fail_s5930_audit ON secret_audit_logs;
+          CREATE TRIGGER trg_fail_s5930_audit
+          BEFORE INSERT ON secret_audit_logs
+          FOR EACH ROW EXECUTE FUNCTION trg_fn_fail_s5930_audit();
+        `);
+      } else {
+        const escaped = failTargetId.replace(/'/g, "''");
+        dbMod.db.exec(`
+          DROP TRIGGER IF EXISTS trg_fail_s5930_audit;
+          CREATE TRIGGER trg_fail_s5930_audit
+          BEFORE INSERT ON secret_audit_logs
+          WHEN NEW.action = 'grant_create' AND NEW.target_id = '${escaped}'
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated_s5930_audit_write_failure');
+          END;
+        `);
+      }
+    };
+    const dropFailAuditTrigger = () => {
+      if (isPgDialect) {
+        dbMod.db.exec(`
+          DROP TRIGGER IF EXISTS trg_fail_s5930_audit ON secret_audit_logs;
+          DROP FUNCTION IF EXISTS trg_fn_fail_s5930_audit();
+        `);
+      } else {
+        dbMod.db.exec("DROP TRIGGER IF EXISTS trg_fail_s5930_audit");
+      }
+    };
+
+    installFailAuditTrigger(nAuditB);
+    try {
+      const multiRollbackHttp = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+        vault_key: "S5930_K1",
+        targets: [
+          { target_type: "node", target_id: nAuditA },
+          { target_type: "node", target_id: nAuditB },
+        ],
+      });
+      expect(multiRollbackHttp.status).toBe(500);
+      expect(multiRollbackHttp.body).toEqual({ ok: false, error: "grant_write_failed" });
+    } finally {
+      dropFailAuditTrigger();
+    }
+    const leftGrants = dbMod.db.all<{ grant_id: string }>(
+      "SELECT grant_id FROM secret_grants WHERE network_id = ?1 AND target_id IN (?2, ?3)",
+      networkId, nAuditA, nAuditB,
+    );
+    expect(leftGrants).toHaveLength(0);
+    const leftAudits = dbMod.db.all<{ audit_id: string }>(
+      "SELECT audit_id FROM secret_audit_logs WHERE network_id = ?1 AND target_id IN (?2, ?3)",
+      networkId, nAuditA, nAuditB,
+    );
+    expect(leftAudits).toHaveLength(0);
+
+    // 2b) supersede 替换中途真库审计失败 → HTTP 500，原 active 行绝不被错误标为 superseded，新行零残留
+    const auditBefore = dbMod.db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM secret_audit_logs WHERE network_id = ?1 AND target_id = ?2",
+      networkId, n1,
+    );
+    installFailAuditTrigger(n1);
+    try {
+      const supersedeRollbackHttp = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+        vault_key: "S5930_K1",
+        target_env_name: "S5930_ENV",
+        targets: [{ target_type: "node", target_id: n1 }],
+      });
+      expect(supersedeRollbackHttp.status).toBe(500);
+      expect(supersedeRollbackHttp.body).toEqual({ ok: false, error: "grant_write_failed" });
+    } finally {
+      dropFailAuditTrigger();
+    }
+    const stillActive = dbMod.db.all<{ grant_id: string; vault_key: string; status: string }>(
+      "SELECT grant_id, vault_key, status FROM secret_grants WHERE network_id = ?1 AND target_id = ?2 AND status = 'active'",
+      networkId, n1,
+    );
+    expect(stillActive).toEqual([{ grant_id: supersededGrantId, vault_key: "S5930_K2", status: "active" }]);
+    const auditAfter = dbMod.db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM secret_audit_logs WHERE network_id = ?1 AND target_id = ?2",
+      networkId, n1,
+    );
+    expect(Number(auditAfter?.n ?? 0)).toBe(Number(auditBefore?.n ?? 0));
+
+    // 2c) 事务内策略拒绝（第二个目标在 tx 内被拒）→ 整事务回滚，第一个目标也不落库
+    let policyCalls = 0;
+    const midPolicyAbort = grantsMod.createSecretGrants(
+      hOwner,
+      {
+        vault_key: "S5930_K1",
+        targets: [
+          { target_type: "node", target_id: nAuditA },
+          { target_type: "node", target_id: n2 },
+        ],
+      },
+      {
+        policyCheck: ({ targetId }) => {
+          policyCalls++;
+          // 前置预检放行（前 2 次），进入事务第 2 个目标（第 4 次）模拟策略切换拒绝
+          if (targetId === n2 && policyCalls >= 4) {
+            return { allow: false, error: "secret_owner_only" };
+          }
+          return { allow: true };
+        },
+      },
+    );
+    expect(midPolicyAbort).toMatchObject({ ok: false, error: "secret_owner_only", target_id: n2 });
+    const leftPolicyGrants = dbMod.db.all<{ grant_id: string }>(
+      "SELECT grant_id FROM secret_grants WHERE network_id = ?1 AND target_id IN (?2, ?3)",
+      networkId, nAuditA, n2,
+    );
+    expect(leftPolicyGrants).toHaveLength(0);
+
+    // 3) 唯一索引并发竞态重试（PG 独立第二连接真 23505 / SQLite SQLITE_CONSTRAINT_UNIQUE）
+    const pgUrl = process.env.COMMHUB_TEST_PG_URL;
+    const isPg = dbMod.db.dialect === "postgres" && !!pgUrl;
+    const insertCompetingSingleRow = (gid: string, winnerKey: string, targetId: string, envName: string) => {
+      const now = Date.now();
+      if (isPg) {
+        const helper = Bun.spawnSync([
+          "bun", "-e",
+          `import { SQL } from "bun";
+           const s = new SQL(process.env.PG_URL!);
+           await s\`INSERT INTO secret_grants (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
+                    VALUES (\${process.env.GID}, \${process.env.NET}, \${process.env.WKEY}, 'node', \${process.env.TID}, \${process.env.TENV}, NULL, 'active', 0, \${process.env.BY}, NULL, \${Number(process.env.NOW)}, \${Number(process.env.NOW)})\`;
+           await s.close();`,
+        ], {
+          env: { ...process.env, PG_URL: pgUrl!, GID: gid, NET: networkId, WKEY: winnerKey, TID: targetId, TENV: envName, BY: ownerUserId, NOW: String(now) },
+        });
+        expect(helper.exitCode).toBe(0);
+      } else {
+        dbMod.db.run(
+          `INSERT INTO secret_grants (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
+           VALUES (?1, ?2, ?3, 'node', ?4, ?5, NULL, 'active', 0, ?6, NULL, ?7, ?7)`,
+          [gid, networkId, winnerKey, targetId, envName, ownerUserId, now],
+        );
+      }
+    };
+
+    // 3a) 同源并发写入触发唯一索引冲突 → 自动重试一次并在新事务中平滑更新胜出行（无重复 active 行）
+    const sameWinnerGid = uid("sgr_s5930_win_same");
+    let sameRetryCount = 0;
+    const resRaceSame = grantsMod.createSecretGrants(
+      hOwner,
+      {
+        vault_key: "S5930_K1",
+        delivery_mode: "memory_only",
+        targets: [{ target_type: "node", target_id: nRaceSame }],
+      },
+      {
+        onBeforeInsertForTest: ({ targetId, attempt }) => {
+          if (attempt === 1) insertCompetingSingleRow(sameWinnerGid, "S5930_K1", targetId, "S5930_K1");
+        },
+        onUniqueConflictRetryForTest: () => {
+          sameRetryCount++;
+          if (!isPg) insertCompetingSingleRow(sameWinnerGid, "S5930_K1", nRaceSame, "S5930_K1");
+        },
+      },
+    ) as any;
+    expect(sameRetryCount).toBe(1);
+    expect(resRaceSame.ok).toBe(true);
+    expect(resRaceSame.grants).toHaveLength(1);
+    expect(resRaceSame.grants[0].grant_id).toBe(sameWinnerGid);
+    expect(resRaceSame.grants[0].delivery_mode).toBe("memory_only");
+
+    // 3b) 异源并发写入触发唯一索引冲突 → 自动重试一次并在新事务中将竞争行标为 superseded、插入新 active 行
+    const diffWinnerGid = uid("sgr_s5930_win_diff");
+    let diffRetryCount = 0;
+    const resRaceDiff = grantsMod.createSecretGrants(
+      hOwner,
+      {
+        vault_key: "S5930_K2",
+        target_env_name: "S5930_RACE_ENV",
+        targets: [{ target_type: "node", target_id: nRaceDiff }],
+      },
+      {
+        onBeforeInsertForTest: ({ targetId, attempt }) => {
+          if (attempt === 1) insertCompetingSingleRow(diffWinnerGid, "S5930_K1", targetId, "S5930_RACE_ENV");
+        },
+        onUniqueConflictRetryForTest: () => {
+          diffRetryCount++;
+          if (!isPg) insertCompetingSingleRow(diffWinnerGid, "S5930_K1", nRaceDiff, "S5930_RACE_ENV");
+        },
+      },
+    ) as any;
+    expect(diffRetryCount).toBe(1);
+    expect(resRaceDiff.ok).toBe(true);
+    expect(resRaceDiff.grants).toHaveLength(1);
+    expect(resRaceDiff.grants[0].vault_key).toBe("S5930_K2");
+    expect(resRaceDiff.grants[0].grant_id).not.toBe(diffWinnerGid);
+    const diffRows = dbMod.db.all<{ grant_id: string; status: string }>(
+      "SELECT grant_id, status FROM secret_grants WHERE network_id = ?1 AND target_id = ?2 AND target_env_name = 'S5930_RACE_ENV' ORDER BY status",
+      networkId, nRaceDiff,
+    );
+    expect(diffRows).toEqual([
+      { grant_id: resRaceDiff.grants[0].grant_id, status: "active" },
+      { grant_id: diffWinnerGid, status: "superseded" },
+    ]);
   }, 30_000);
 });

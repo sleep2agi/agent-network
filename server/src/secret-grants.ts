@@ -853,6 +853,18 @@ function collectNewGrantSideEffects(
   return { isLegacy: snap.secret_grants_capable !== true };
 }
 
+class SecretGrantTxAbortError extends Error {
+  constructor(public readonly refusal: ReturnType<typeof denied>) {
+    super("secret_grant_tx_abort");
+  }
+}
+
+export interface SingleSecretGrantOptions {
+  policyCheck?: SecretGrantPolicyCheck;
+  onBeforeInsertForTest?: (cell: { vaultKey: string; targetType: GrantTargetType; targetId: string; attempt: number }) => void;
+  onUniqueConflictRetryForTest?: (ctx: { vaultKey: string; attempt: number }) => void;
+}
+
 /**
  * Shared single-cell secret grant write used by both legacy `createSecretGrants` (`mode: "overwrite"`)
  * and batch `createSecretGrantsBatch` (`mode: "batch_preserve"`).
@@ -1107,6 +1119,7 @@ function applySingleSecretGrantCell(params: {
           AND status IN ('active', 'revoked', 'expired')`,
       [networkId, target_type, targetId, targetEnvName, now],
     );
+    if (onBeforeInsert) onBeforeInsert();
     db.run(
       `INSERT INTO secret_grants
         (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
@@ -1125,7 +1138,7 @@ function applySingleSecretGrantCell(params: {
     targetEnvName,
     version: vaultVersion,
     detail: expiresAt ? `ttl_until=${new Date(expiresAt).toISOString()}` : null,
-  });
+  }, { strict: strictAudit });
 
   const side = collectNewGrantSideEffects(networkId, target, notifyAliases);
   return {
@@ -1137,6 +1150,15 @@ function applySingleSecretGrantCell(params: {
   };
 }
 
+/**
+ * Single-key secret grant creation (#5930 — POST /api/secrets/grants):
+ *   - Wraps `UPDATE ... superseded` + `INSERT INTO secret_grants` + strict `recordSecretAudit`
+ *     across all targets in a single atomic `db.transaction` (any audit/write/policy failure
+ *     rolls back every row so zero partial/unaudited grants persist);
+ *   - Retries once in a fresh transaction on concurrent active unique-index conflict
+ *     (SQLite `SQLITE_CONSTRAINT_UNIQUE` / PostgreSQL `23505`);
+ *   - Preserves 100% of legacy single-grant overwrite semantics, return shape, and error codes.
+ */
 export function createSecretGrants(
   h: Human,
   input: {
@@ -1146,11 +1168,14 @@ export function createSecretGrants(
     ttl_seconds?: number | null;
     delivery_mode?: SecretDeliveryMode | null;
   },
-  opts: { policyCheck?: SecretGrantPolicyCheck } = {},
+  opts: SingleSecretGrantOptions = {},
 ) {
   const refusal = authorizeHuman(h);
   if (refusal) return refusal;
   const networkId = h.networkId!;
+  if (!secretGrantsSchemaHealth.ok) {
+    return denied("secret_grants_schema_degraded", { message: "密钥授权索引异常，暂不能授权" });
+  }
   const actorRole = getUserNetworkRole(h.userId!, networkId) ?? "";
   const effectivePolicy = opts.policyCheck ?? activeSecretGrantPolicyCheck;
   const vaultKey = typeof input?.vault_key === "string" ? input.vault_key.trim() : "";
@@ -1178,14 +1203,9 @@ export function createSecretGrants(
     expiresAt = Date.now() + Math.trunc(input.ttl_seconds) * 1000;
   }
 
-  const now = Date.now();
-  const createdIds: string[] = [];
-  const notifyAliases = new Set<string>();
-  const legacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string }> = [];
-
-  // Pre-validate every target AND run the shared .317 policy gate atomically before inserting any grants
-  // so invalid, unsupported, or policy-denied targets fail cleanly with zero partial writes.
-  const validatedTargets: ValidatedGrantTarget[] = [];
+  // Pre-validate every target shape & run the shared .317 policy gate before entering the write tx
+  // so malformed or unauthorized requests fail fast with zero DB writes.
+  const normalizedTargets: Array<{ target_type: GrantTargetType; target_id: string }> = [];
   for (const t of input.targets) {
     if (!t || (t.target_type !== "node" && t.target_type !== "daemon") || typeof t.target_id !== "string" || !t.target_id.trim()) {
       return denied("invalid_grant_targets");
@@ -1207,46 +1227,103 @@ export function createSecretGrants(
         ...(policyDecision.message ? { message: policyDecision.message } : {}),
       });
     }
-    validatedTargets.push(v.target);
+    normalizedTargets.push({ target_type: t.target_type, target_id: targetId });
   }
 
-  for (const target of validatedTargets) {
-    const cell = applySingleSecretGrantCell({
-      networkId,
-      actorUserId: h.userId!,
-      actorRole,
-      vaultKey,
-      vaultVersion: meta.version,
-      targetEnvName,
-      target,
-      requestedDeliveryMode,
-      expiresAt,
-      now,
-      mode: "overwrite",
-      policyCheck: effectivePolicy,
-    });
-    if (!cell.ok) {
-      return denied(cell.error, {
-        target_id: target.target_id,
-        ...(cell.message ? { message: cell.message } : {}),
+  // Execute all supersede + insert + strict audit writes atomically inside a single transaction.
+  // Re-verify caller role, secret existence, and target validity inside the tx; retry once on
+  // concurrent active unique-index race (SQLite SQLITE_CONSTRAINT_UNIQUE / PostgreSQL 23505).
+  let txResult: {
+    createdIds: string[];
+    notifyAliases: string[];
+    legacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string }>;
+  } | null = null;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      txResult = db.transaction(() => {
+        const txRole = getUserNetworkRole(h.userId!, networkId);
+        if (txRole !== "owner" && txRole !== "admin") {
+          throw new SecretGrantTxAbortError(denied("secret_admin_required"));
+        }
+        const txMeta = vaultGetMeta(networkId, vaultKey);
+        if (!txMeta) {
+          throw new SecretGrantTxAbortError(denied("vault_key_missing"));
+        }
+        const txNow = Date.now();
+        const txCreatedIds: string[] = [];
+        const txNotifyAliases = new Set<string>();
+        const txLegacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string }> = [];
+
+        for (const t of normalizedTargets) {
+          const validated = validateGrantTargetInNetwork(networkId, t.target_type, t.target_id, targetEnvName);
+          if (!validated.ok) {
+            throw new SecretGrantTxAbortError(validated.refusal);
+          }
+          const cell = applySingleSecretGrantCell({
+            networkId,
+            actorUserId: h.userId!,
+            actorRole: txRole,
+            vaultKey,
+            vaultVersion: txMeta.version,
+            targetEnvName,
+            target: validated.target,
+            requestedDeliveryMode,
+            expiresAt,
+            now: txNow,
+            mode: "overwrite",
+            policyCheck: effectivePolicy,
+            strictAudit: true,
+            onBeforeInsert: opts.onBeforeInsertForTest
+              ? () => opts.onBeforeInsertForTest!({ vaultKey, targetType: t.target_type, targetId: t.target_id, attempt })
+              : undefined,
+          });
+          if (!cell.ok) {
+            throw new SecretGrantTxAbortError(denied(cell.error, {
+              target_id: t.target_id,
+              ...(cell.message ? { message: cell.message } : {}),
+            }));
+          }
+          txCreatedIds.push(cell.grantId);
+          for (const alias of cell.notifyAliases) txNotifyAliases.add(alias);
+          if (cell.legacyTarget) txLegacyTargets.push(cell.legacyTarget);
+        }
+        return {
+          createdIds: [...new Set(txCreatedIds)],
+          notifyAliases: [...txNotifyAliases],
+          legacyTargets: txLegacyTargets,
+        };
       });
+      break;
+    } catch (err) {
+      if (err instanceof SecretGrantTxAbortError) {
+        return err.refusal;
+      }
+      if (attempt === 1 && isSecretGrantUniqueConstraintError(err)) {
+        if (opts.onUniqueConflictRetryForTest) {
+          opts.onUniqueConflictRetryForTest({ vaultKey, attempt });
+        }
+        continue;
+      }
+      return denied("grant_write_failed");
     }
-    createdIds.push(cell.grantId);
-    for (const alias of cell.notifyAliases) notifyAliases.add(alias);
-    if (cell.legacyTarget) legacyTargets.push(cell.legacyTarget);
   }
 
-  const placeholders = createdIds.map((_, i) => `?${i + 2}`).join(",");
+  if (!txResult || txResult.createdIds.length === 0) {
+    return denied("grant_write_failed");
+  }
+
+  const placeholders = txResult.createdIds.map((_, i) => `?${i + 2}`).join(",");
   const rows = db.all<any>(
     `SELECT * FROM secret_grants WHERE network_id = ?1 AND grant_id IN (${placeholders})`,
-    networkId, ...createdIds,
+    networkId, ...txResult.createdIds,
   );
   return {
     ok: true as const,
     network_id: networkId,
     grants: projectGrants(networkId, rows),
-    notify_aliases: [...notifyAliases],
-    legacy_targets: legacyTargets,
+    notify_aliases: txResult.notifyAliases,
+    legacy_targets: txResult.legacyTargets,
   };
 }
 
