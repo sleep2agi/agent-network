@@ -29,7 +29,15 @@ import {
   applyCodexCopresenceFlagDefaults,
   writeCopresenceYoloToCodexHome,
 } from "./codex-copresence-yolo.js";
-import { prepareChildWorkdir, recordChildWorkdir, WorkdirError } from "./child-workdir.js";
+import { expandWorkdir, forgetChildWorkdir, prepareChildWorkdir, recordChildWorkdir, WorkdirError } from "./child-workdir.js";
+import {
+  GitWorktreeError,
+  parseGitWorktreeSpec,
+  prepareGitWorktree,
+  rollbackGitWorktree,
+  type GitWorktreeSpec,
+  type PreparedGitWorktree,
+} from "./git-worktree.js";
 import { NODE_SECRETS_FILE_NAME } from "../node-secrets.js";
 import { daemonCliLaunch } from "./daemon-cli-launch.js";
 import { windowsRuntimeSupported } from "../shared/windows-runtime.js";
@@ -799,6 +807,8 @@ export interface DaemonNodeSpec {
   channels?: unknown;
   /** app「新建节点」确认页的工作目录。缺席 = 老行为(落 daemon cwd)。见 child-workdir.ts。 */
   workdir?: string | null;
+  /** #6136 — optional Git worktree isolation for the created node. Absent / enabled=false = legacy behavior. */
+  git_worktree?: GitWorktreeSpec | null;
 }
 
 function kebab(k: string): string { return k.replace(/([A-Z])/g, "-$1").toLowerCase(); }
@@ -918,6 +928,7 @@ export function buildAnetArgsDaemon(spec: DaemonNodeSpec): string[] {
   if (spec.model) args.push("--model", spec.model);
   validateOpenCodeCreateFlags(spec.runtime, spec.flags || {});
   validateOpenCodeV2ProviderModelDaemon(spec);
+  parseGitWorktreeSpec(spec.git_worktree);
   for (const [k, v] of Object.entries(spec.flags || {})) {
     const allowed = [
       "permissionMode", "dangerouslySkipPermissions", "maxTurns", "budget", "timeout",
@@ -1250,9 +1261,66 @@ export async function handleCreateNodeDoorbell(
 
   // 这个子节点的 .anet 根 = spawn cwd。请求带了 workdir 就用它(校验 + 0700 创建 +
   // 「里面不能住着别的节点」),否则沿用 daemon cwd —— 与改动前逐字相同。
+  // #6136: when git_worktree.enabled === true, create an isolated Git worktree
+  // outside the source repo and point childWorkDir at it; any later failure rolls
+  // back both the worktree directory and newly created branch automatically.
   let childWorkDir = deps.workDir;
+  let createdWorktree: PreparedGitWorktree | null = null;
+  let worktreeRolledBack = false;
+  const createdNodeName = req.node_spec.name;
+  const rollbackCreatedWorktree = async (reason: string): Promise<void> => {
+    if (!createdWorktree || worktreeRolledBack) return;
+    worktreeRolledBack = true;
+    try {
+      forgetChildWorkdir(deps.workDir, createdNodeName);
+    } catch { /* best-effort */ }
+    const rb = await rollbackGitWorktree(createdWorktree);
+    if (rb.ok) {
+      deps.log(`[create-node] rolled back git worktree (${reason}): path=${createdWorktree.worktreePath} branch=${createdWorktree.branch}`);
+    } else {
+      deps.warn(`[create-node] git worktree rollback incomplete (${reason}): ${rb.errors.join("; ")}`);
+    }
+  };
+
+  const worktreeSpec = parseGitWorktreeSpec(req.node_spec.git_worktree);
   const rawWorkdir = req.node_spec.workdir;
-  if (rawWorkdir !== undefined && rawWorkdir !== null) {
+  if (worktreeSpec) {
+    const workdirEnv = {
+      home: resolveChildHome(process.env, process.platform),
+      platform: process.platform,
+    };
+    let sourceDir = deps.workDir;
+    if (rawWorkdir !== undefined && rawWorkdir !== null) {
+      try {
+        sourceDir = expandWorkdir(rawWorkdir, workdirEnv);
+      } catch (e: any) {
+        const msg = e instanceof WorkdirError ? e.message : `workdir_invalid:${e?.message || e}`;
+        deps.warn(`[create-node] git_worktree source workdir rejected: ${msg}`);
+        await deps.callCommHub("ack_create_request", {
+          request_id, status: "rejected", error: `validate: ${msg}`.slice(0, 800),
+        }).catch(() => {});
+        return;
+      }
+    }
+    try {
+      createdWorktree = await prepareGitWorktree({
+        sourceDir,
+        nodeName: req.node_spec.name,
+        spec: worktreeSpec,
+        workdirEnv,
+      });
+      childWorkDir = createdWorktree.worktreePath;
+      childDirName = childDirNameForCreate(req.node_spec.name, childWorkDir);
+      deps.log(`[create-node] git worktree ready: path=${createdWorktree.worktreePath} branch=${createdWorktree.branch} source=${createdWorktree.sourceRepo}`);
+    } catch (e: any) {
+      const msg = e instanceof GitWorktreeError ? e.message : `git_worktree_add_failed: ${e?.message || e}`;
+      deps.warn(`[create-node] git worktree rejected: ${msg}`);
+      await deps.callCommHub("ack_create_request", {
+        request_id, status: "rejected", error: `validate: ${msg}`.slice(0, 800),
+      }).catch(() => {});
+      return;
+    }
+  } else if (rawWorkdir !== undefined && rawWorkdir !== null) {
     try {
       childWorkDir = prepareChildWorkdir(rawWorkdir, childDirName, {
         home: resolveChildHome(process.env, process.platform),
@@ -1307,6 +1375,7 @@ export async function handleCreateNodeDoorbell(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       deps.warn(`[create-node] ${message}`);
+      await rollbackCreatedWorktree("opencode_v2_align_failed");
       await deps.callCommHub("ack_create_request", {
         request_id, status: "rejected", error: `validate: ${message}`.slice(0, 800),
       }).catch(() => {});
@@ -1339,6 +1408,7 @@ export async function handleCreateNodeDoorbell(
     if (existingAlias !== undefined && existingAlias !== req.node_spec.name) {
       const msg = `node_dir_taken: ${join(".anet", "nodes", childDirName)} in ${childWorkDir} already holds node "${String(existingAlias).slice(0, 80)}"`;
       deps.warn(`[create-node] ${msg}`);
+      await rollbackCreatedWorktree("node_dir_taken");
       await deps.callCommHub("ack_create_request", {
         request_id, status: "rejected", error: `validate: ${msg}`.slice(0, 800),
       }).catch(() => {});
@@ -1353,10 +1423,13 @@ export async function handleCreateNodeDoorbell(
   // #5152 —— 新节点默认带浏览器能力：把 SKILL.md（.agents/skills + .claude/skills）与
   // 不可绕过的 wrapper（.anet/bin/browser-use，平台参数已内置）铺进子节点的 workdir。
   // best-effort：铺不上只 warn，不让建节点失败（这是默认能力，不是前置条件）。
+  // #6136: for git worktrees, install under childDir (`.anet/nodes/<dir>`) rather than the
+  // worktree root so `.agents/` and `.claude/` do not dirty `git status`.
   try {
     const { installBrowserUseSkill } = await import("./browser-use-skill.js");
-    installBrowserUseSkill(childWorkDir ?? childDir, { platform: process.platform });
-    deps.log(`[create-node] browser-use skill installed under ${childWorkDir ?? childDir}`);
+    const skillTarget = createdWorktree ? childDir : (childWorkDir ?? childDir);
+    installBrowserUseSkill(skillTarget, { platform: process.platform });
+    deps.log(`[create-node] browser-use skill installed under ${skillTarget}`);
   } catch (e: any) {
     deps.warn(`[create-node] browser-use skill skipped: ${e?.message ?? e}`);
   }
@@ -1403,6 +1476,11 @@ export async function handleCreateNodeDoorbell(
       ...(codexCopresenceFullAccess ? { codexCopresenceFullAccess } : {}),
       ...(opencodeGeneration ? { opencodeGeneration } : {}),
       ...(opencodeMode ? { opencodeMode } : {}),
+      ...(createdWorktree ? {
+        worktree_source_repo: createdWorktree.sourceRepo,
+        worktree_branch: createdWorktree.branch,
+        worktree_base_branch: createdWorktree.baseBranch,
+      } : {}),
       ...sharedSelection?.fields,
     };
     let initializedReplay = false;
@@ -1429,6 +1507,7 @@ export async function handleCreateNodeDoorbell(
     deps.log(`[create-node] wrote child config: ${childCfgPath}`);
   } catch (e: any) {
     deps.warn(`[create-node] write child config failed: ${e?.message || e}`);
+    await rollbackCreatedWorktree("write_config_failed");
     await deps.callCommHub("ack_create_request", {
       request_id, status: "failed", error: `write_config: ${e?.message || e}`,
     }).catch(() => {});
@@ -1441,6 +1520,7 @@ export async function handleCreateNodeDoorbell(
     recordChildWorkdir(deps.workDir, req.node_spec.name, childWorkDir);
   } catch (e: any) {
     deps.warn(`[create-node] child workdir registry write failed: ${e?.message || e}`);
+    await rollbackCreatedWorktree("workdir_registry_failed");
     await deps.callCommHub("ack_create_request", {
       request_id, status: "failed", error: `workdir_registry: ${e?.message || e}`.slice(0, 800),
     }).catch(() => {});
@@ -1468,6 +1548,7 @@ export async function handleCreateNodeDoorbell(
         node_id: `node_${request_id.replace(/^cr_/, '')}`,
       });
     } catch {
+      await rollbackCreatedWorktree("secret_source_write_failed");
       await deps.callCommHub('ack_create_request', { request_id, status: 'failed', error: 'secret_source_write_failed' }).catch(()=>{});
       return;
     }
@@ -1492,6 +1573,7 @@ export async function handleCreateNodeDoorbell(
     } catch {
       // Initialization failure is terminal BEFORE spawn: never launch with a
       // default login or a silently omitted provider selection.
+      await rollbackCreatedWorktree("provider_initialization_unconfirmed");
       await deps.callCommHub('ack_create_request', { request_id, status: 'failed', error: 'provider_initialization_unconfirmed' }).catch(() => {});
       return;
     }
@@ -1588,6 +1670,7 @@ export async function handleCreateNodeDoorbell(
       } catch (kerr: any) {
         const msg = `child died immediately after spawn: ${kerr?.message || kerr}`;
         deps.warn(`[create-node] ${msg}`);
+        await rollbackCreatedWorktree("immediate_spawn_death");
         await deps.callCommHub("ack_create_request", {
           request_id, status: "failed", error: msg,
         }).catch(() => {});
@@ -1597,6 +1680,7 @@ export async function handleCreateNodeDoorbell(
   } catch (e: any) {
     const msg = (e?.message || String(e)).slice(0, 800);
     deps.warn(`[create-node] fork (start) failed: ${msg}`);
+    await rollbackCreatedWorktree("fork_start_failed");
     await deps.callCommHub("ack_create_request", {
       request_id, status: "failed", error: `fork_start: ${msg}`,
     }).catch(() => {});
@@ -1702,11 +1786,18 @@ export async function handleCreateNodeDoorbell(
     }
     const { forgetSpawnedChildIfPid, recordSpawnedChild } = stopDaemonMod ?? await import("./stop-daemon.js");
     forgetSpawnedChildIfPid(childNodeIdForMap, childPid);
+    const worktreeAckFields = createdWorktree
+      ? {
+          worktree_path: createdWorktree.worktreePath,
+          worktree_branch: createdWorktree.branch,
+          worktree_source_repo: createdWorktree.sourceRepo,
+        }
+      : {};
     if (successfulLauncherExit(ex) && health.ok) {
       recordSpawnedChild(childNodeIdForMap, req.node_spec.name, health.bridgePid);
       deps.log(`[create-node] +${FAIL_FAST_MS}ms: OpenCode launcher exited 0; live bridge/serve/TUI generation verified`);
       await deps.callCommHub("ack_create_request", {
-        request_id, status: "started", child_pid: health.bridgePid, launch_verified: true,
+        request_id, status: "started", child_pid: health.bridgePid, launch_verified: true, ...worktreeAckFields,
       }).catch((e: any) => deps.warn(`[create-node] ack failed: ${e?.message || e}`));
       return;
     }
@@ -1724,6 +1815,7 @@ export async function handleCreateNodeDoorbell(
       log: deps.log,
       warn: deps.warn,
     });
+    await rollbackCreatedWorktree("opencode_capability_check_failed");
     const cleanup = reap.status === "residue"
       ? `cleanup=residue residue_pids=${reap.residue.join(",")}`
       : `cleanup=${reap.status}`;
@@ -1769,7 +1861,14 @@ export async function handleCreateNodeDoorbell(
         if (verdict.started) {
           deps.log(`[create-node] +${FAIL_FAST_MS}ms: co-presence launcher pid=${childPid} exited 0 with its identity marker on disk — tmux sessions own the node now`);
           await deps.callCommHub("ack_create_request", {
-            request_id, status: "started", child_pid: childPid,
+            request_id,
+            status: "started",
+            child_pid: childPid,
+            ...(createdWorktree ? {
+              worktree_path: createdWorktree.worktreePath,
+              worktree_branch: createdWorktree.branch,
+              worktree_source_repo: createdWorktree.sourceRepo,
+            } : {}),
           }).catch((e: any) => deps.warn(`[create-node] ack failed: ${e?.message || e}`));
           return;
         }
@@ -1788,6 +1887,7 @@ export async function handleCreateNodeDoorbell(
           log: deps.log,
           warn: deps.warn,
         });
+        await rollbackCreatedWorktree("codex_capability_check_failed");
         const cleanup = reap.status === "residue"
           ? `cleanup=residue residue_sessions=${reap.residue.join(",")}`
           : `cleanup=${reap.status}`;
@@ -1811,6 +1911,7 @@ export async function handleCreateNodeDoorbell(
       } catch (e: any) {
         deps.warn(`[create-node] childrenMap rollback failed: ${e?.message || e}`);
       }
+      await rollbackCreatedWorktree("capability_check_failed");
       await deps.callCommHub("ack_create_request", {
         request_id,
         status: "runtime_capability_check_failed",
@@ -1825,7 +1926,14 @@ export async function handleCreateNodeDoorbell(
   // Step 4 — ack 'started' (success path; hub flips to 'succeeded' on
   // child's first report_status content-match)
   await deps.callCommHub("ack_create_request", {
-    request_id, status: "started", child_pid: childPid,
+    request_id,
+    status: "started",
+    child_pid: childPid,
+    ...(createdWorktree ? {
+      worktree_path: createdWorktree.worktreePath,
+      worktree_branch: createdWorktree.branch,
+      worktree_source_repo: createdWorktree.sourceRepo,
+    } : {}),
   }).catch((e: any) => deps.warn(`[create-node] ack failed: ${e?.message || e}`));
 }
 

@@ -27,12 +27,19 @@
 //     before rebuildChildrenMapOnBoot lands is the common cause. Hub-side
 //     sweeper / reconciliation picks up the row eventually.
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { daemonCliLaunch } from "./daemon-cli-launch.js";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { childWorkDirFor, forgetChildWorkdir } from "./child-workdir.js";
+import { childWorkDirFor, forgetChildWorkdir, otherNodeIn } from "./child-workdir.js";
+import {
+  GitWorktreeError,
+  inspectGitWorktreeCleanliness,
+  readWorktreeMetadataFromConfig,
+  removeGitWorktreeSafely,
+  type WorktreeMetadata,
+} from "./git-worktree.js";
 import { adoptedChild } from "./adopt-registry.js";
 import { handleAdoptedLifecycle } from "./adopt-lifecycle.js";
 import type { AdoptDaemonDeps } from "./adopt-daemon.js";
@@ -210,6 +217,8 @@ interface GetStopRequestResult {
   child_alias?: string;
   action?: "stop" | "delete";
   delete_config?: boolean;
+  /** #6136 — opt-in clean worktree removal on delete_node. Default false (NEVER delete worktree). */
+  remove_worktree?: boolean;
   grace_seconds?: number;
   force?: boolean;
 }
@@ -271,8 +280,19 @@ function moveWorkdirToTrash(
   try {
     ensureDir(deletedRoot, 0o700);
     try { chmod(deletedRoot, 0o700); } catch { /* best-effort */ }
+    const src = join(workdirRoot, child_alias);
     const dst = join(deletedRoot, `${Date.now()}-${child_alias}`);
-    renameDir(join(workdirRoot, child_alias), dst);
+    try {
+      renameDir(src, dst);
+    } catch (renameErr: any) {
+      if (renameErr?.code === "EXDEV" && !deps.renameDir) {
+        // Cross-filesystem move (e.g. removing a worktree on another mount to daemon trash).
+        cpSync(src, dst, { recursive: true });
+        rmSync(src, { recursive: true, force: true });
+      } else {
+        throw renameErr;
+      }
+    }
     chmod(dst, 0o700);
     deps.log(`[stop-daemon] backed up child workdir → ${dst} (chmod 700)`);
     return dst;
@@ -448,7 +468,7 @@ export async function handleStopDoorbell(
     deps.warn(`[stop-daemon] get_stop_request returned error: ${req?.error || "unknown"}`);
     return;
   }
-  const { child_node_id, child_alias, action, delete_config = true, grace_seconds = 10 } = req;
+  const { child_node_id, child_alias, action, delete_config = true, remove_worktree = false, grace_seconds = 10 } = req;
   if (deps.adoption && child_alias && await handleAdoptedLifecycle({ request_id, child_node_id, child_alias, action }, deps.adoption)) return;
   // 建的时候带了工作目录的子节点,config 在 <workdir>/.anet/nodes 下;回收站也放在同一棵树里
   // (同一文件系统,rename 不会 EXDEV)。没登记 = 老布局 = daemon cwd,与改动前逐字相同。
@@ -461,12 +481,68 @@ export async function handleStopDoorbell(
     return;
   }
   const workdirRoot = deps.workdirRoot ?? join(childWorkDir, ".anet", "nodes");
-  const deletedRoot = deps.deletedRoot ?? join(childWorkDir, ".anet", "deleted");
   // #652 — the alias may be Chinese; its directory under .anet/nodes/ is ASCII
   // (nodeDirNameFor). Paths use the directory, process identity keeps the alias
   // (`--alias <alias>` + `--config <dir>/config.json`). Pre-#652 nodes resolve to the alias itself.
   const dirOf = (alias: string): string => resolveChildDirName(workdirRoot, alias) ?? alias;
   const childDirName = child_alias ? dirOf(child_alias) : undefined;
+  const effectivePlatform = deps.platform ?? process.platform;
+
+  // #6136 — delete_node NEVER removes a git worktree by default. Only when the
+  // caller explicitly requests `remove_worktree: true` AND the child config
+  // records worktree metadata do we run a strict pre-flight cleanliness check
+  // BEFORE stopping the child or touching config/disk. Dirty worktrees are
+  // refused immediately (`git_worktree_dirty`) so user code is never lost.
+  let worktreeToRemove: WorktreeMetadata | null = null;
+  if (action === "delete" && remove_worktree === true && childDirName) {
+    const meta = readWorktreeMetadataFromConfig(join(workdirRoot, childDirName, "config.json"));
+    if (meta) {
+      if (otherNodeIn(childWorkDir, childDirName)) {
+        const err = `git_worktree_in_use: refusing to remove worktree ${childWorkDir} while another node resides in it`;
+        deps.warn(`[stop-daemon] ${err}`);
+        await deps.callCommHub("ack_stop_request", {
+          request_id, status: "stop_failed", error: err.slice(0, 1000),
+        }).catch((e: any) => { deps.warn(`[stop-daemon] ack failed: ${e?.message || e}`); });
+        return;
+      }
+      const check = await inspectGitWorktreeCleanliness(meta.worktree_source_repo, childWorkDir, effectivePlatform);
+      if (!check.registered) {
+        const err = `git_worktree_not_registered: ${check.reason || `${childWorkDir} is not a registered worktree of ${meta.worktree_source_repo}`}`;
+        deps.warn(`[stop-daemon] ${err}`);
+        await deps.callCommHub("ack_stop_request", {
+          request_id, status: "stop_failed", error: err.slice(0, 1000),
+        }).catch((e: any) => { deps.warn(`[stop-daemon] ack failed: ${e?.message || e}`); });
+        return;
+      }
+      if (!check.clean) {
+        const preview = check.dirtyEntries.slice(0, 5).join(", ");
+        const err = `git_worktree_dirty: refusing to remove worktree with uncommitted/untracked changes (${check.dirtyEntries.length} item(s): ${preview || check.reason || "dirty"})`;
+        deps.warn(`[stop-daemon] ${err}`);
+        await deps.callCommHub("ack_stop_request", {
+          request_id, status: "stop_failed", error: err.slice(0, 1000),
+        }).catch((e: any) => { deps.warn(`[stop-daemon] ack failed: ${e?.message || e}`); });
+        return;
+      }
+      worktreeToRemove = meta;
+    }
+  }
+
+  // When removing a worktree, move deleted config into daemonWorkDir/.anet/deleted
+  // (OUTSIDE the worktree being removed) so `.anet/deleted` doesn't remain inside it.
+  const deletedRoot = deps.deletedRoot ?? join(worktreeToRemove ? daemonWorkDir : childWorkDir, ".anet", "deleted");
+
+  const finalizeWorktreeRemoval = async (): Promise<{ removed: boolean; error?: string }> => {
+    if (!worktreeToRemove) return { removed: false };
+    try {
+      await removeGitWorktreeSafely(worktreeToRemove.worktree_source_repo, childWorkDir, effectivePlatform);
+      deps.log(`[stop-daemon] removed clean git worktree: ${childWorkDir} (source=${worktreeToRemove.worktree_source_repo})`);
+      return { removed: true };
+    } catch (e: any) {
+      const msg = e instanceof GitWorktreeError ? e.message : `git_worktree_remove_failed: ${e?.message || e}`;
+      deps.warn(`[stop-daemon] git worktree removal failed/refused: ${msg}`);
+      return { removed: false, error: msg.slice(0, 1000) };
+    }
+  };
   const forgetIfDeleted = (backup: string | null) => {
     if (!backup || !child_alias) return;
     try { forgetChildWorkdir(daemonWorkDir, child_alias); }
@@ -501,7 +577,19 @@ export async function handleStopDoorbell(
       ? moveWorkdirToTrash(childDirName, workdirRoot, deletedRoot, deps, ensureDir, chmod, renameDir) : null;
     forgetIfDeleted(backup);
     if (entry) forgetSpawnedChildIfPid(child_node_id, entry.pid);
-    await deps.callCommHub("ack_stop_request", { request_id, status: "stopped", exit_signal: "taskkill", ...(backup ? { backup_path: backup } : {}) })
+    const wtRes = await finalizeWorktreeRemoval();
+    if (wtRes.error) {
+      await deps.callCommHub("ack_stop_request", {
+        request_id, status: "stop_failed", exit_signal: "taskkill", error: wtRes.error,
+        ...(backup ? { backup_path: backup } : {}),
+      }).catch((e: any) => deps.warn(`[stop-daemon] request=${request_id} failed acknowledgment: ${tailText(e?.message || e)}`));
+      return;
+    }
+    await deps.callCommHub("ack_stop_request", {
+      request_id, status: "stopped", exit_signal: "taskkill",
+      ...(backup ? { backup_path: backup } : {}),
+      ...(wtRes.removed ? { worktree_removed: true } : {}),
+    })
       .then(() => deps.log(`[stop-daemon] request=${request_id} Windows SDK stop ack accepted`))
       .catch((e: any) => deps.warn(`[stop-daemon] request=${request_id} failed acknowledgment: ${tailText(e?.message || e)}`));
     return;
@@ -567,6 +655,15 @@ export async function handleStopDoorbell(
       await quiesceMatchingChildren(child_alias || "", expectedChildConfigPaths(workdirRoot, childDirName), signalProcess, deps, sleep, now, "delete after backup mv");
       dropResurrectedWorkdir(workdirRoot, childDirName, deps);
     }
+    const wtResMiss = await finalizeWorktreeRemoval();
+    if (wtResMiss.error) {
+      await deps.callCommHub("ack_stop_request", {
+        request_id, status: "stop_failed", error: wtResMiss.error, ...(backup ? { backup_path: backup } : {}),
+      }).catch((e: any) => {
+        deps.warn(`[stop-daemon] ack failed: ${e?.message || e}`);
+      });
+      return;
+    }
     // Ack `stopped` either way: the child is not running (swept) and — for
     // delete — its config is not in place, which IS each action's end state,
     // so the hub must converge (stop→stopped / delete→row gone + ntok revoked).
@@ -575,7 +672,9 @@ export async function handleStopDoorbell(
     // absent distinguishes "moved it" from "nothing was on disk"; a failed
     // move is surfaced by warn, matching the hit path's stance.
     await deps.callCommHub("ack_stop_request", {
-      request_id, status: "stopped", ...(backup ? { backup_path: backup } : {}),
+      request_id, status: "stopped",
+      ...(backup ? { backup_path: backup } : {}),
+      ...(wtResMiss.removed ? { worktree_removed: true } : {}),
     }).catch((e: any) => {
       deps.warn(`[stop-daemon] ack failed: ${e?.message || e}`);
     });
@@ -740,10 +839,22 @@ export async function handleStopDoorbell(
   }
 
   forgetSpawnedChildIfPid(child_node_id, entry.pid);
+  const wtResHit = await finalizeWorktreeRemoval();
+  if (wtResHit.error) {
+    await deps.callCommHub("ack_stop_request", {
+      request_id, status: "stop_failed", exit_signal, error: wtResHit.error,
+      ...(backup_path ? { backup_path } : {}),
+    }).catch((e: any) => {
+      deps.warn(`[stop-daemon] ack failed: ${e?.message || e}`);
+    });
+    return;
+  }
   deps.log(`[stop-daemon] dropped from children map child_node_id=${child_node_id}, sending ack action=${action}`);
 
   await deps.callCommHub("ack_stop_request", {
-    request_id, status: "stopped", exit_signal, ...(backup_path ? { backup_path } : {}),
+    request_id, status: "stopped", exit_signal,
+    ...(backup_path ? { backup_path } : {}),
+    ...(wtResHit.removed ? { worktree_removed: true } : {}),
   }).then(() => {
     deps.log(`[stop-daemon] ack accepted request_id=${request_id} action=${action}`);
   }).catch((e: any) => {
