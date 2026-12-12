@@ -80,6 +80,12 @@ import { withFreshSessionRetryNote } from "./runtime/antigravity-acp/runtime";
 import { resolveReportedSessionId } from "./runtime/reported-session-id";
 import { describeMissingOrdinalFailure, probeCodexVersionCached } from "./runtime/codex-rollout-history-guard.js";
 import { codexLoginCheckIntervalFromEnv, createCodexLoginHealth, type CodexLoginHealth } from "./codex-login-health.js";
+import {
+  createCodexLoginManager,
+  createCodexLoginStateMonitor,
+  type CodexLoginManager,
+  type CodexLoginStateMonitor,
+} from "./runtime/codex-login.js";
 import { reportedTask } from "./project-dir-mismatch.js";
 import { decideQueuedRowStart, QUEUED_ROW_CHECK_LIMIT } from "./runtime/codex-app-server/queued-row-hub-check";
 import {
@@ -1922,6 +1928,9 @@ function currentNodeHealth(): NodeHealthReport | undefined {
 // #594 —— 本节点的 codex 登录指纹 + 「本机另有 N 台节点共用同一份登录」,作为 health.codex_login 上报。
 // 只给 codex / codex-app-server 开(下面启动段创建);旧 Hub 的 health schema 不 strict,丢弃该键。
 let codexLoginHealth: ReturnType<typeof createCodexLoginHealth> | null = null;
+// #6131 —— 本节点的 codex 脱敏登录态监控 + 单节点隔离 Device Code 登录控制器（仅 codex / codex-app-server）。
+let codexLoginStateMonitor: CodexLoginStateMonitor | null = null;
+let codexLoginManager: CodexLoginManager | null = null;
 // #622 —— host_supervisor 的逐 runtime 自检(见 runtime/runtime-readiness.ts)。非 daemon 恒为 null。
 let runtimeReadinessMonitor: { current(): Record<string, import("./runtime/runtime-readiness.js").RuntimeReadiness> | undefined } | null = null;
 let codexForkCapabilityMonitor: ReturnType<typeof import("./runtime/codex-fork-capability.js").createCodexForkCapabilityMonitor> | null = null;
@@ -2033,6 +2042,14 @@ function agyCatalogSnapshotFields(): Record<string, unknown> {
   const quota = agyQuotaMonitor?.current();
   if (quota) out.agy_quota = quota;
   return out;
+}
+
+/** #6131 —— 心跳里取 codex 登录态与源端脱敏账号字段（纯读缓存，绝不阻塞心跳、绝不暴露明文凭据）。 */
+function codexLoginSnapshotFields(): Record<string, unknown> {
+  try {
+    if (codexLoginStateMonitor) return { ...codexLoginStateMonitor.snapshot() };
+  } catch { /* fail-closed */ }
+  return { codex_login_capable: true, codex_login_state: "needs_login", codex_account: null };
 }
 
 // CLI 等选项的可观测信号（#cli-prompt-options ②）。
@@ -2760,6 +2777,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       local_attachments_capable: true,
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
+      // #6131 —— Codex 节点能力声明、登录态与源端脱敏账号（仅 codex / codex-app-server；旧 Hub 静默忽略）
+      ...(RUNTIME === "codex" || RUNTIME === "codex-app-server" ? codexLoginSnapshotFields() : {}),
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
         const externalSecretServer = isExternalSecretServer();
         const opencodeDeliverableKeys = RUNTIME === "opencode" && !externalSecretServer
@@ -10427,10 +10446,29 @@ if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
       minIntervalMs: codexLoginInterval,
     });
     codexLoginHealth.refresh();
+    // #6131 —— 启动前即探测一次本节点私有 CODEX_HOME 脱敏登录态，并备好单节点 Device Code 控制器。
+    codexLoginStateMonitor = createCodexLoginStateMonitor({
+      codexHome: codexHomeForCheck,
+      getModelAuthState: () => codexModelAuth.get(),
+      minIntervalMs: codexLoginInterval,
+    });
+    codexLoginStateMonitor.refresh();
+    codexLoginManager = createCodexLoginManager({
+      codexHome: codexHomeForCheck,
+      getBinary: () => getCodexBinResolution().path,
+      onLoginSuccess: async () => {
+        codexModelAuth.reconsiderAfterLogin(Date.now());
+        codexLoginHealth?.refresh();
+        codexLoginStateMonitor?.refresh();
+        await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      },
+    });
     // 另一台节点后起、或本节点重新登录后,不等 3 分钟心跳:值一变就补报一次。
     setInterval(() => {
       try {
-        if (codexLoginHealth?.tick()) void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+        const healthChanged = codexLoginHealth?.tick() ?? false;
+        const stateChanged = codexLoginStateMonitor?.tick() ?? false;
+        if (healthChanged || stateChanged) void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       } catch { /* observability only */ }
     }, codexLoginInterval).unref?.();
   } catch (e: any) {
@@ -11201,6 +11239,7 @@ const shutdown = async () => {
   // Synchronous; fast.
   try { await loopsHttpServerHandle?.close(); } catch { /* already closed */ }
   commhubCompensation?.stop();
+  codexLoginManager?.close();
   await reportStatus("offline").catch(() => {});
   instanceLock?.release();
   process.exit(0);
