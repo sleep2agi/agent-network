@@ -69,6 +69,16 @@ import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
 import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle-read.js";
 import { parseOrgLiveFlowQuery, queryOrgLiveFlow } from "./org-live-flow.js";
 import { parseNeedsYouQuery, queryNeedsYou } from "./needs-you.js";
+import {
+  clampCodexLoginWaitMs,
+  CODEX_LOGIN_MAX_BODY_BYTES,
+  CODEX_LOGIN_POLL_DEFAULT_WAIT_MS,
+  CODEX_LOGIN_START_DEFAULT_WAIT_MS,
+  enqueueCodexLoginRequest,
+  readCodexLoginRequest,
+  sanitizeCodexLoginProjection,
+  type CodexLoginState,
+} from "./codex-login.js";
 import { listAdoptionCandidates, snapshotReportsAdoptionDiscovery } from "./adoption-candidates.js";
 import { restrictedMemberSeesFile, restrictedMemberAttachmentsDenied } from "./restricted-files.js";
 import { dmParticipantSeesFile, listDmThread, listDmThreads, sendHumanDm } from "./human-dm.js";
@@ -6482,7 +6492,7 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, opencodeUsageByNode } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
@@ -6491,6 +6501,9 @@ return Bun.serve({
         const agyState = new Map<string, "logged_in" | "needs_login" | "unknown">();
         const quotas = new Map<string, AgyQuotaSnapshot>();
         const opencodeUsages = new Map<string, OpencodeUsageSnapshot>();
+        const codexLoginCap = new Set<string>();
+        const codexState = new Map<string, CodexLoginState>();
+        const codexAcct = new Map<string, string>();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
           try {
@@ -6510,11 +6523,15 @@ return Bun.serve({
                 if (quota) quotas.set(r.node_id, quota);
                 const ocUsage = sanitizeOpencodeUsage(snap?.opencode_usage);
                 if (ocUsage) opencodeUsages.set(r.node_id, ocUsage);
+                const codexProj = sanitizeCodexLoginProjection(snap);
+                if (codexProj.codex_login_capable === true) codexLoginCap.add(r.node_id);
+                if (codexProj.codex_login_state) codexState.set(r.node_id, codexProj.codex_login_state);
+                if (codexProj.codex_account) codexAcct.set(r.node_id, codexProj.codex_account);
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, opencodeUsageByNode: opencodeUsages };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -6577,6 +6594,9 @@ return Bun.serve({
           ...(s.node_id && secretGrantsCapable.has(s.node_id) ? { secret_grants_capable: true } : {}),
           ...(s.node_id && agyLoginCapable.has(s.node_id) ? { agy_login_capable: true } : {}),
           ...(s.node_id && agyLoginState.has(s.node_id) ? { agy_login_state: agyLoginState.get(s.node_id) } : {}),
+          ...(s.node_id && codexLoginCapable.has(s.node_id) ? { codex_login_capable: true } : {}),
+          ...(s.node_id && codexLoginState.has(s.node_id) ? { codex_login_state: codexLoginState.get(s.node_id) } : {}),
+          ...(s.node_id && codexAccountByNode.has(s.node_id) ? { codex_account: codexAccountByNode.get(s.node_id) } : {}),
           model: s.model ?? null,
           runtime: normalizeRuntime(s.agent),
           host: {
@@ -8734,6 +8754,14 @@ return Bun.serve({
         opencode_variant_config_capable: snapshot.opencode_variant_config_capable === true,
         ...(snapshot.agy_hot_model_capable === true ? { agy_hot_model_capable: true } : {}),
         ...(snapshot.agy_login_capable === true ? { agy_login_capable: true } : {}),
+        ...(() => {
+          const codexProj = sanitizeCodexLoginProjection(snapshot);
+          return {
+            ...(codexProj.codex_login_capable === true ? { codex_login_capable: true } : {}),
+            ...(codexProj.codex_login_state ? { codex_login_state: codexProj.codex_login_state } : {}),
+            ...(codexProj.codex_account ? { codex_account: codexProj.codex_account } : {}),
+          };
+        })(),
         flags: snapshot.flags ?? {},
         config_update_capable: snapshot.config_update_capable ?? false,
         // null = 这个节点从来没有被下发过配置（与「下发过但还没终局」是两件事）
@@ -9547,6 +9575,8 @@ return Bun.serve({
             : (parsedSnapshot?.agy_login_state === "unknown" ? "unknown" : null),
           agy_login_capable: parsedSnapshot?.agy_login_capable === true ? true : null,
           agy_hot_model_capable: parsedSnapshot?.agy_hot_model_capable === true ? true : null,
+          // #6135 (#6131 PR2) — Codex login capability, state, and Hub-re-masked account (present in both full and light=1).
+          ...sanitizeCodexLoginProjection(parsedSnapshot),
           // #6022 —— agy 周额度与 5 小时剩余额度（严格白名单净化；非 agy 或老节点为 null）
           agy_quota: sanitizeAgyQuota(parsedSnapshot?.agy_quota),
           // #6046 —— OpenCode V2 会话上下文与用量快照（严格白名单净化；纯计数无正文/凭据，老节点为 null）
@@ -10196,6 +10226,92 @@ return Bun.serve({
       }
       const acked = ackOpenCodeV2ProviderRequest(nodeCaller, requestId, ackBody);
       return withCors(req, Response.json(acked.body, { status: acked.httpStatus, headers: noStore }));
+    }
+
+    // #6135 (#6131 PR2) — Single-node Codex Device Code login control plane (REST-only, 0 B tools/list,
+    // reuses `node_rules_requests` doorbell + strict human node-owner / owner / admin auth + URL whitelist).
+    const codexLoginPost = url.pathname.match(/^\/api\/nodes\/([^/]+)\/codex-login$/);
+    const codexLoginGet = url.pathname.match(/^\/api\/nodes\/([^/]+)\/codex-login\/([^/]+)$/);
+    if ((codexLoginPost && req.method === "POST") || (codexLoginGet && req.method === "GET")) {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      let nodeId = "";
+      try {
+        nodeId = decodeURIComponent((codexLoginPost ?? codexLoginGet)![1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      if (!nodeId || nodeId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      const caller = {
+        authCtx: headerAuth,
+        rawCredential,
+        isAdmin,
+        requestedNetworkId: url.searchParams.get("network_id"),
+        networkRole: (networkId: string) => restCallerNetworkRole(headerAuth, networkId),
+      };
+
+      if (codexLoginPost && req.method === "POST") {
+        const cl = Number(req.headers.get("content-length") ?? "");
+        if (Number.isFinite(cl) && cl > CODEX_LOGIN_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        let body: unknown;
+        try {
+          const rawText = await req.text();
+          if (Buffer.byteLength(rawText, "utf8") > CODEX_LOGIN_MAX_BODY_BYTES) {
+            return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+          }
+          body = rawText.trim() ? JSON.parse(rawText) : null;
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+        }
+        const enqueued = enqueueCodexLoginRequest(caller, nodeId, body);
+        if (!enqueued.ok || enqueued.terminal) {
+          return withCors(req, Response.json(enqueued.body, { status: enqueued.httpStatus, headers: noStore }));
+        }
+        const action = (body as Record<string, unknown> | null)?.action;
+        const defaultWaitMs = action === "start" ? CODEX_LOGIN_START_DEFAULT_WAIT_MS : CODEX_LOGIN_POLL_DEFAULT_WAIT_MS;
+        const waitMs = clampCodexLoginWaitMs(url.searchParams.get("wait_ms"), defaultWaitMs);
+        if (waitMs <= 0) {
+          return withCors(req, Response.json(enqueued.body, { status: 200, headers: noStore }));
+        }
+        const waitOutcome = await waitForRulesFileResult(enqueued.requestId, waitMs, req.signal);
+        if (waitOutcome === "aborted" || req.signal.aborted) {
+          return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: enqueued.requestId }, { status: 499, headers: noStore }));
+        }
+        const finalRes = readCodexLoginRequest(caller, nodeId, enqueued.requestId);
+        return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+      }
+
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent(codexLoginGet![2] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      const initial = readCodexLoginRequest(caller, nodeId, requestId);
+      if (!initial.ok || initial.terminal) {
+        return withCors(req, Response.json(initial.body, { status: initial.httpStatus, headers: noStore }));
+      }
+      const waitMs = clampCodexLoginWaitMs(url.searchParams.get("wait_ms"), 0);
+      if (waitMs <= 0) {
+        return withCors(req, Response.json(initial.body, { status: 200, headers: noStore }));
+      }
+      const remainingMs = Math.max(1, RULES_REQUEST_STALE_MS - initial.ageMs + 25);
+      const waitOutcome = await waitForRulesFileResult(requestId, Math.min(waitMs, remainingMs), req.signal);
+      if (waitOutcome === "aborted" || req.signal.aborted) {
+        return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: requestId }, { status: 499, headers: noStore }));
+      }
+      const finalRes = readCodexLoginRequest(caller, nodeId, requestId);
+      return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
     }
 
     // #6119 — Ultra-lightweight read-only live flow for Org Architecture Graph (ETag 304 + redacted previews + real deliverables + edge aggregation).

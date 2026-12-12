@@ -1,5 +1,6 @@
 import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterChanged } from "./all-status-cache.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
+import { isCodexLoginOp, sanitizeCodexLoginSnapshotInPlace, validateCodexLoginAckForStorage } from "./codex-login.js";
 import { sanitizeOpencodeUsage, type OpencodeUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { memoRequest, requestClientIP } from "./request-memo.js";
 import { descriptionSummary } from "./node-attrs-validate.js";
@@ -960,16 +961,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     "Report status; returns inbox_count.",
     {
       resume_id: z.string().min(1).max(200).describe("Session UUID"),
-      alias: z.string().min(1).max(200).describe("Session alias for dispatch"),
+      alias: z.string().min(1).max(200).describe("Alias"),
       status: z.enum(["working", "idle", "blocked", "error", "waiting_input", "offline"]),
-      task: z.string().max(TASK_CONTENT_MAX).optional().describe("Task (200 chars stored)"),
-      output: z.string().max(50000).optional().describe("Recent output (4k stored)"),
+      task: z.string().max(TASK_CONTENT_MAX).optional().describe("Task"),
+      output: z.string().max(50000).optional().describe("Output"),
       score: z.number().min(0).max(10).optional().describe("Self-score 1-10"),
       progress: z.number().min(0).max(100).optional().describe("Progress 0-100"),
       server: z.string().max(200).optional().describe("Server identifier"),
       hostname: z.string().max(200).optional().describe("Agent hostname"),
       agent: z.string().max(100).optional().describe("Agent type"),
-      project_dir: z.string().max(1000).optional().describe("Agent working directory"),
+      project_dir: z.string().max(1000).optional().describe("Working dir"),
       // #1198 — OS account the process runs as (platform identity only; no env fallback).
       os_user: z.string().min(1).max(256).optional().describe("OS account"),
       // #1474 — names of the env keys this node actually has. Never values; the
@@ -988,7 +989,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       node_id: z.string().max(200).optional().describe("Stable node identifier"),
       session_id: z.string().max(200).optional().describe("Runtime session/thread ID"),
       config_path: z.string().max(1000).optional().describe("Config file path"),
-      channels: z.string().max(2000).optional().describe("JSON array of channels"),
+      channels: z.string().max(2000).optional().describe("Channels JSON"),
       model: z.string().max(200).optional().describe("Model"),
       node_name: z.string().max(200).optional().describe("Node name"),
       network_id: z.string().max(200).optional().describe("Network"),
@@ -1082,6 +1083,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         agy_login_state: z.enum(["logged_in", "needs_login", "unknown"]).optional().catch(undefined),
         agy_login_capable: z.literal(true).optional().catch(undefined),
         agy_hot_model_capable: z.literal(true).optional().catch(undefined),
+        // #6135 (#6131 PR2) — Codex login capability, state, and source-masked account.
+        // Uses compact z.unknown().optional() to preserve tools/list byte ceiling; strictly validated
+        // and re-masked on ingest in trustedConfigSnapshotForNode (and again on read projection).
+        codex_login_capable: z.unknown().optional(),
+        codex_login_state: z.unknown().optional(),
+        codex_account: z.unknown().optional(),
         // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
         // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）
         agy_quota: z.unknown().optional(),
@@ -5286,7 +5293,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             request: {
               request_id: req.request_id,
               op: req.op,
-              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) ? { content: req.content ?? "" } : {}),
+              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" ? { content: req.content ?? "" } : {}),
             },
           }),
         }],
@@ -5330,15 +5337,24 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (typeof content === "string" && !isFilesOp(req.op) && !isLogsOp(req.op) && content.length > RULES_FILE_MAX_BYTES) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "content_too_large", max: RULES_FILE_MAX_BYTES }) }] };
       }
+      let finalStatus: "done" | "failed" = status;
+      let finalContent: string | null = status === "done" ? (content ?? null) : null;
+      let finalError: string | null = status === "failed" ? (ackError || "node reported failure without a reason") : null;
+      if (isCodexLoginOp(req.op)) {
+        const validated = validateCodexLoginAckForStorage(req.op, status, content, ackError);
+        finalStatus = validated.status;
+        finalContent = validated.content;
+        finalError = validated.error;
+      }
       db.run(
         `UPDATE node_rules_requests SET status = ?1, acked_at = ?2, file_name = ?3, file_exists = ?4, result_content = ?5, error = ?6 WHERE request_id = ?7`,
         [
-          status,
+          finalStatus,
           Date.now(),
           fileName ?? null,
           typeof exists === "boolean" ? (exists ? 1 : 0) : null,
-          status === "done" ? (content ?? null) : null,
-          status === "failed" ? (ackError || "node reported failure without a reason") : null,
+          finalContent,
+          finalError,
           requestId,
         ],
       );
@@ -5348,6 +5364,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           "UPDATE node_rules_requests SET content = NULL, content_purged_at = ?1 WHERE request_id = ?2",
           [Date.now(), requestId],
         );
+      } else if (req.op === "codex_login_read" || req.op === "codex_login_cancel") {
+        // 清掉请求侧 content 但保留 content_purged_at = NULL，避免 noteTerminalResultRead 误判 result_content 已被清理。
+        db.run("UPDATE node_rules_requests SET content = NULL WHERE request_id = ?1", [requestId]);
       }
       if (isSkillManageOp(req.op)) {
         recordNodeSkillAckAudit({
@@ -5363,7 +5382,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
       // #6070 — wake any long-polling REST clients immediately after DB commit.
       notifyRulesFileResult(requestId);
-      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, request_id: requestId, status }) }] };
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, request_id: requestId, status: finalStatus }) }] };
     },
   );
 
@@ -9059,6 +9078,7 @@ export function trustedConfigSnapshotForNode(
     if (cleanOpencodeUsage) copy.opencode_usage = cleanOpencodeUsage;
     else delete copy.opencode_usage;
   }
+  sanitizeCodexLoginSnapshotInPlace(copy);
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(
       "SELECT bound_node_id FROM api_tokens WHERE token_id = ?1",

@@ -97,7 +97,9 @@ export interface RulesFileRequest {
   op: "read" | "write" | "skills_list" | "skill_read" | "skill_install" | "skill_uninstall" | "files_list" | "file_read" | "logs_tail"
     /** 2026-11-20 — agy 登录（handoff/agy-login-channel-design.md）。start 的 content 为空；
      *  submit 的 content 是 hub 转来的 {login_id, code}（授权码只进子进程 stdin，不写日志）。 */
-    | "agy_login_start" | "agy_login_submit";
+    | "agy_login_start" | "agy_login_submit"
+    /** #6135 (#6131 PR2) — Codex 单节点 Device Code 登录（start / read / cancel）。 */
+    | "codex_login_start" | "codex_login_read" | "codex_login_cancel";
   content?: string;
 }
 
@@ -123,6 +125,15 @@ export interface ProcessRulesFileDeps {
   };
   /** agy 登录/切号成功后的回调：立即清旧账号会话、强制重探 agy models 并刷新上报快照。 */
   onAgyLoginSuccess?: () => void | Promise<void>;
+  /** #6135 (#6131 PR2) — Codex 单节点 Device Code 登录管理器；仅 codex / codex-app-server 注入。 */
+  codexLogin?: {
+    start(): Promise<
+      | { ok: true; view: { loginId: string | null; status: string; challenge?: { loginId: string; verificationUrl: string; userCode: string; expiresAt: number }; error?: string; account?: string | null } }
+      | { ok: false; reason: string; view: { loginId: string | null; status: string; error?: string } }
+    >;
+    status(loginId?: string): { loginId: string | null; status: string; challenge?: { loginId: string; verificationUrl: string; userCode: string; expiresAt: number }; error?: string; account?: string | null };
+    cancel(loginId?: string): boolean;
+  };
 }
 
 /** 一次门铃最多处理这么多条，防止 hub 侧异常堆积把节点拖进死循环。 */
@@ -500,6 +511,51 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
               deps.warn(`[agy-login] post-login refresh failed: ${String(refreshErr?.message || refreshErr).slice(0, 200)}`);
             });
         }
+      } else if (req.op === "codex_login_start") {
+        if (!deps.codexLogin) throw new Error("this node does not serve codex login (runtime is not codex)");
+        const r = await deps.codexLogin.start();
+        if (!r.ok) throw new Error(`codex login start failed: ${r.reason}`);
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "codex-login",
+          exists: true,
+          content: JSON.stringify(r.view),
+        });
+        // 不打印 userCode。一次性设备码只通过 Hub 返回给发起者。
+        deps.log(`[codex-login] start ok (${req.request_id})`);
+      } else if (req.op === "codex_login_read") {
+        if (!deps.codexLogin) throw new Error("this node does not serve codex login (runtime is not codex)");
+        let loginId: string | undefined;
+        try {
+          const parsed = JSON.parse(String(req.content || "{}"));
+          if (typeof parsed?.login_id === "string" && parsed.login_id.trim()) loginId = parsed.login_id.trim();
+        } catch { /* empty/invalid content reads current active state */ }
+        const view = deps.codexLogin.status(loginId);
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "codex-login",
+          exists: true,
+          content: JSON.stringify(view),
+        });
+        deps.log(`[codex-login] read status=${view.status} (${req.request_id})`);
+      } else if (req.op === "codex_login_cancel") {
+        if (!deps.codexLogin) throw new Error("this node does not serve codex login (runtime is not codex)");
+        let loginId: string | undefined;
+        try {
+          const parsed = JSON.parse(String(req.content || "{}"));
+          if (typeof parsed?.login_id === "string" && parsed.login_id.trim()) loginId = parsed.login_id.trim();
+        } catch { /* empty/invalid content cancels current active login */ }
+        const cancelled = deps.codexLogin.cancel(loginId);
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "codex-login",
+          exists: true,
+          content: JSON.stringify({ cancelled }),
+        });
+        deps.log(`[codex-login] cancel=${cancelled} (${req.request_id})`);
       } else if (req.op === "logs_tail") {
         if (!deps.logsTail) throw new Error("this process does not serve its run log");
         const r = await deps.logsTail(req.content);
@@ -524,7 +580,9 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           status: "failed",
           file_name: req.op === "logs_tail"
             ? "logs"
-            : req.op === "skill_install" || req.op === "skill_uninstall"
+            : req.op === "codex_login_start" || req.op === "codex_login_read" || req.op === "codex_login_cancel"
+              ? "codex-login"
+              : req.op === "skill_install" || req.op === "skill_uninstall"
               ? (failedSkillSlug ?? "skills")
               : req.op === "skills_list" || req.op === "skill_read"
                 ? "skills"
