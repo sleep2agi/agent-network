@@ -305,7 +305,15 @@ broken=$(printf '%s' "$out" | sed -nE 's/^broken_pins=([0-9]+)$/\1/p')
 #   两个文件都没有 #L 源码行号 pin(grep -c '#L[0-9]' → 0 / 0)。
 #   本地 checker:scanned_doc_files=134,unique_pins=4,broken_pins=0。
 #   CI 先红("预期扫 132 …,实际 134")才来抬。
-[[ "$files" -eq 134 ]] || fail "预期扫 134 个文档文件(= git ls-files 的结果),实际 $files"
+# 2026-12-12:134 → 139。官网升级(#6132,PR #4176)新增 2 个企业页 + 3 个首页/企业页组件:
+#     docs-site/docs/enterprise.md
+#     docs-site/docs/en/enterprise.md
+#     docs-site/docs/.vitepress/theme/components/HeroInteractiveDemo.vue
+#     docs-site/docs/.vitepress/theme/components/HomeComparison.vue
+#     docs-site/docs/.vitepress/theme/components/EnterprisePage.vue
+#   5 个文件均不含 #L 源码行号 pin(uniq 仍 3、occ 仍 12、broken_pins 仍 0)。
+#   CI 先红("预期扫 134 …,实际 139")才按实际值抬。
+[[ "$files" -eq 139 ]] || fail "预期扫 139 个文档文件(= git ls-files 的结果),实际 $files"
 # #2097: dashboard.md 中英两处 logAudit 行号链接改为文件 + 函数定位。
 # 同一个 db.ts pin 减 1，两处引用减 2；没有减少扫描文件或放宽基线。
 # 登录会话 PR:api/rest.md 中英两处 `auth.ts:209-199`(#L209)行号链接改为 `auth.ts login()` 函数定位 ——

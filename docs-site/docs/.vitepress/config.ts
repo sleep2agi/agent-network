@@ -86,6 +86,7 @@ export default withMermaid(defineConfig({
       themeConfig: {
         nav: [
           { text: '下载', link: '/download' },
+          { text: '企业私有化', link: '/enterprise' },
           { text: '指南', link: '/guide/install' },
           { text: 'SkillHub', link: '/skillhub/' },
           { text: 'API', link: '/api/mcp-tools' },
@@ -176,6 +177,7 @@ export default withMermaid(defineConfig({
       themeConfig: {
         nav: [
           { text: 'Download', link: '/en/download' },
+          { text: 'Enterprise', link: '/en/enterprise' },
           { text: 'Guide', link: '/en/guide/install' },
           { text: 'SkillHub', link: '/en/skillhub/' },
           { text: 'API', link: '/en/api/mcp-tools' },
