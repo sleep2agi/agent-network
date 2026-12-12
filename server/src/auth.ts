@@ -379,8 +379,8 @@ export function isExpiredSessionToken(token: string): boolean {
 
 export type TokenRejection = "node_owner_restricted" | "not_network_member";
 
-/** 查令牌行并判它能不能用:没有这一行 → null;有但被拒 → { rejected };能用 → { row }。 */
-function lookupToken(token: string): { row: any; rejected?: undefined } | { row?: undefined; rejected: TokenRejection } | null {
+/** 查令牌行并判它能不能用:没有这一行 → null;有但被拒 → { rejected, tokenId };能用 → { row }。 */
+function lookupToken(token: string): { row: any; rejected?: undefined } | { row?: undefined; rejected: TokenRejection; tokenId: string | null } | null {
   const tHash = hashToken(token);
   const cutoff = idleCutoffOffset();
   const row = db.get<any>(
@@ -401,12 +401,12 @@ function lookupToken(token: string): { row: any; rejected?: undefined } | { row?
 
   // #488 —— 网络令牌只在它的用户还是这个网络的成员时有效。被移出网络的人留下的令牌(移出前签发的、
   // 或移出时还没自动吊销的老数据)以前照样解析:MCP 每个工具都拒,REST 读却能拿到整个网络的名册。
-  if (row.network_id && !Number(row.is_member)) return { rejected: "not_network_member" };
+  if (row.network_id && !Number(row.is_member)) return { rejected: "not_network_member", tokenId: row.token_id || null };
 
   // 多用户 Agent 权限:网络令牌(ntok_ / 邀请码令牌)的权限是「这个网络里的一切」,
   // 受限成员在受限网络里不能持有它 —— 否则拿它就绕过了授权过滤。这里是唯一的解析入口,
   // 在这里拒绝,所有 REST / MCP / SSE 路径一起生效(含升级前就签发、后来才被设为受限的令牌)。
-  if (row.network_id && isAgentRestricted(row.user_id, row.network_id)) return { rejected: "node_owner_restricted" };
+  if (row.network_id && isAgentRestricted(row.user_id, row.network_id)) return { rejected: "node_owner_restricted", tokenId: row.token_id || null };
   return { row };
 }
 
@@ -415,12 +415,20 @@ function lookupToken(token: string): { row: any; rejected?: undefined } | { row?
  * 只在调用者真的持有这枚令牌时才有输出 —— 不认识的令牌一律 null,不泄露任何东西。
  */
 export function tokenRejection(token: string | null | undefined): { reason: TokenRejection; hint: string } | null {
+  const detail = tokenRejectionWithId(token);
+  return detail ? { reason: detail.reason, hint: detail.hint } : null;
+}
+
+/**
+ * #5401 内部日志用：同 tokenRejection，但附带库里的 token_id（仅用于脱敏记入 Hub 401 日志，绝不写入 HTTP 响应）。
+ */
+export function tokenRejectionWithId(token: string | null | undefined): { reason: TokenRejection; hint: string; tokenId: string | null } | null {
   if (!token) return null;
   const r = lookupToken(token);
   if (!r?.rejected) return null;
   return r.rejected === "not_network_member"
-    ? { reason: r.rejected, hint: "this token's owner is no longer a member of its network; ask a network admin to re-invite them, then create a new token" }
-    : { reason: r.rejected, hint: "this token's owner only has access to granted Agents in this network, and network tokens need full Agent access; ask a network admin to set the owner's Agent access to all" };
+    ? { reason: r.rejected, hint: "this token's owner is no longer a member of its network; ask a network admin to re-invite them, then create a new token", tokenId: r.tokenId }
+    : { reason: r.rejected, hint: "this token's owner only has access to granted Agents in this network, and network tokens need full Agent access; ask a network admin to set the owner's Agent access to all", tokenId: r.tokenId };
 }
 
 export function resolveToken(token: string, opts?: { touchLastUsed?: boolean }): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null; isNodeChild?: boolean } | null {
