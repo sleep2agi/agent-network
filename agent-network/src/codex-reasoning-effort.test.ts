@@ -10,7 +10,10 @@ import {
 describe("codex-reasoning-effort", () => {
   test("isReasoningEffortValue accepts known union", () => {
     for (const v of REASONING_EFFORT_VALUES) expect(isReasoningEffortValue(v)).toBe(true);
-    expect(isReasoningEffortValue("max")).toBe(false);
+    expect(isReasoningEffortValue("max")).toBe(true);
+    expect(isReasoningEffortValue("ultra")).toBe(true);
+    expect(isReasoningEffortValue("persistent")).toBe(true);
+    expect(isReasoningEffortValue("turbo")).toBe(false);
     expect(isReasoningEffortValue("")).toBe(false);
   });
 

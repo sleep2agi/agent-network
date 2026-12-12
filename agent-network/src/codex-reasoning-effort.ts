@@ -14,6 +14,9 @@ export const REASONING_EFFORT_VALUES = [
   "medium",
   "high",
   "xhigh",
+  "max",
+  "ultra",
+  "persistent",
 ] as const;
 
 export type ReasoningEffortValue = (typeof REASONING_EFFORT_VALUES)[number];

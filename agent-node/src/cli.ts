@@ -1801,6 +1801,7 @@ import { buildCommitOfThisInstall } from "./build-info";
 const AGENT_NODE_BUILD_COMMIT: string | undefined = buildCommitOfThisInstall();
 import { applyNodeCodexHome, resolveNodeCodexHome } from "./codex-home-enforce";
 import { applyReasoningEffortToCodexHome, isReasoningEffortValue } from "./runtime/codex-reasoning-effort.js";
+import { parseCodexModelsCatalog, readCodexModelsCatalog, type CodexCatalogSnapshot } from "./runtime/codex-catalog.js";
 import { installTeamSkills } from "./runtime/node-skills";
 import { createTeamSkillsSyncController } from "./runtime/team-skills-sync";
 import {
@@ -2051,6 +2052,31 @@ function codexLoginSnapshotFields(): Record<string, unknown> {
     if (codexLoginStateMonitor) return { ...codexLoginStateMonitor.snapshot() };
   } catch { /* fail-closed */ }
   return { codex_login_capable: true, codex_login_state: "needs_login", codex_account: null };
+}
+
+let codexLiveCatalog: CodexCatalogSnapshot | null = null;
+let codexDiskCatalogCache: { at: number; home: string | undefined; value: CodexCatalogSnapshot | null } | null = null;
+const CODEX_DISK_CATALOG_TTL_MS = 60_000;
+
+/** 心跳里取 Codex 动态模型清单、逐模型思考档位及热更新能力位（缓存 60s，不阻塞心跳）。 */
+function codexCatalogSnapshotFields(): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (RUNTIME === "codex-app-server" || fileConfig?.runtime === "codex-app-server") {
+    out.codex_hot_config_capable = true;
+  }
+  let catalog = codexLiveCatalog;
+  if (!catalog) {
+    const now = Date.now();
+    if (!codexDiskCatalogCache || codexDiskCatalogCache.home !== NODE_CODEX_HOME || now - codexDiskCatalogCache.at >= CODEX_DISK_CATALOG_TTL_MS) {
+      codexDiskCatalogCache = { at: now, home: NODE_CODEX_HOME, value: readCodexModelsCatalog(NODE_CODEX_HOME) };
+    }
+    catalog = codexDiskCatalogCache.value;
+  }
+  if (catalog && catalog.models.length > 0) {
+    out.codex_models = catalog.models;
+    if (catalog.efforts.length > 0) out.codex_model_efforts = catalog.efforts;
+  }
+  return out;
 }
 
 // CLI 等选项的可观测信号（#cli-prompt-options ②）。
@@ -2786,6 +2812,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
       // #6131 —— Codex 节点能力声明、登录态与源端脱敏账号（仅 codex / codex-app-server；旧 Hub 静默忽略）
       ...(RUNTIME === "codex" || RUNTIME === "codex-app-server" ? codexLoginSnapshotFields() : {}),
+      // Codex 动态模型清单、逐模型思考档位与 codex-app-server 热切能力声明（旧 Hub 静默忽略）
+      ...(RUNTIME === "codex" || RUNTIME === "codex-app-server" ? codexCatalogSnapshotFields() : {}),
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
         const externalSecretServer = isExternalSecretServer();
         const opencodeDeliverableKeys = RUNTIME === "opencode" && !externalSecretServer
@@ -3852,6 +3880,21 @@ async function ensureCodexAppServerSession(): Promise<
       nodeDir: nodeSecretsDir || NODE_DIR,
       managedChildEnv: ownedManagedChildEnv(),
       shouldStartQueued: (task) => queuedRowStillPendingOnHub(task.taskId),
+      getTurnOverrides: () => {
+        const rawEffort = (fileConfig.flags as { modelReasoningEffort?: unknown } | undefined)?.modelReasoningEffort;
+        const effort = isReasoningEffortValue(rawEffort) ? String(rawEffort) : undefined;
+        const model = typeof MODEL === "string" && MODEL.trim() ? MODEL.trim() : undefined;
+        return model || effort ? { ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : undefined;
+      },
+      onModelList: (raw) => {
+        const parsed = parseCodexModelsCatalog(raw);
+        if (!parsed) return;
+        const prev = JSON.stringify(codexLiveCatalog);
+        codexLiveCatalog = parsed;
+        if (JSON.stringify(parsed) !== prev) {
+          void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+        }
+      },
       ownedFollowUpAdapter: turnReceiptLedger ? codexOwnedFollowUpAdapter() : undefined,
       onThread: (threadId) => writebackCodexThread(threadId),
       onOwnedProcSpawned: (proc) => trackCodexOwnedProc(proc),
@@ -9466,11 +9509,12 @@ async function processConfigUpdate(): Promise<void> {
     }
 
     const localMode = computeConfigApplyMode(update.patch, {
-      runtime: fileConfig?.runtime ?? (RUNTIME === "antigravity" ? "antigravity-acp" : undefined),
+      runtime: fileConfig?.runtime ?? (RUNTIME === "antigravity" ? "antigravity-acp" : (RUNTIME === "codex-app-server" ? "codex-app-server" : undefined)),
       opencodeGeneration: fileConfig?.opencodeGeneration,
       requestedMode: update.apply_mode,
       hotModelSwitchAvailable: opencodeCopresenceSession?.isRunning === true
         && typeof opencodeCopresenceSession.setSelectedModel === "function",
+      codexHotConfigCapable: RUNTIME === "codex-app-server" || fileConfig?.runtime === "codex-app-server",
     });
     if (localMode !== update.apply_mode) {
       warn(`[config-apply] mode mismatch hub=${update.apply_mode} local=${localMode}; trusting local for safety`);
@@ -9610,6 +9654,9 @@ async function processConfigUpdate(): Promise<void> {
       // (currentMaxTurns / currentMaxBudget / currentClaudeTimeoutMs /
       // currentCodexTimeoutMs) read this new value on the next call.
       fileConfig = merged;
+      if (update.patch.model !== undefined && (RUNTIME === "codex" || RUNTIME === "codex-app-server")) {
+        MODEL = update.patch.model;
+      }
       if (update.patch.model !== undefined && RUNTIME === "antigravity") {
         MODEL = update.patch.model;
         // Clear prior turn's readback so snapshot never reports the old model
