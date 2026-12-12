@@ -62,12 +62,15 @@ jobs:
           npm ci
           # vercel build 用 vitepress;ignoreDeadLinks 未设 ⇒ 有死链 build 失败,
           # 死链不会被推上线(与手动流程一致)。
-          npx vercel@latest pull --yes --environment=production --token="$VERCEL_TOKEN"
-          npx vercel@latest build --prod --token="$VERCEL_TOKEN"
+          # #6132: 钉死 68.9.0。2026-12-09 成功部署用的就是这版；
+          # `npx vercel@latest` 在 2026-12-11 升到 69.x 后，`pull` 在 build 前就报
+          # "Could not retrieve Project Settings"，与页面死链无关。不要改回 @latest。
+          npx vercel@68.9.0 pull --yes --environment=production --token="$VERCEL_TOKEN"
+          npx vercel@68.9.0 build --prod --token="$VERCEL_TOKEN"
           # 🔴 退出码不穿管道:先落盘再看,否则 $? 抓的是 tee/grep 的。
           # prebuilt 的本地证据必须先存在，否则 --prebuilt 会走远端构建。
           test -d .vercel/output || { echo "::error::缺少 .vercel/output —— prebuilt 构建产物不存在"; exit 1; }
-          npx vercel@latest deploy --prebuilt --prod --token="$VERCEL_TOKEN" > deploy.log 2>&1 || rc=$?
+          npx vercel@68.9.0 deploy --prebuilt --prod --token="$VERCEL_TOKEN" > deploy.log 2>&1 || rc=$?
           cat deploy.log
           [ "${rc:-0}" -eq 0 ] || { echo "::error::部署失败(rc=$rc)"; exit "$rc"; }
           # 🔴 #1163 是一条成本红线:绝不让 Vercel 远端构建(远端构建费用曾达 100 美元/月)。
