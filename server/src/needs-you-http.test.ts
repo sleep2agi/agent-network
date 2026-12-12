@@ -13,7 +13,10 @@ import {
   formatNeedsYouUtcTimestamp,
   parseNeedsYouQuery,
   queryNeedsYou,
+  selectNeedsYouItems,
   summarizeNeedsYouText,
+  validateNeedsYouQuery,
+  type NeedsYouItem,
 } from "./needs-you.js";
 
 const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -186,6 +189,62 @@ describe("#6130 needs-you pure helpers", () => {
     expect(out).not.toContain("ghp_1234567890abcdefghij1234567890abcd");
     expect(Array.from(out).length).toBeLessThanOrEqual(90);
     expect(out.endsWith("…")).toBe(true);
+  });
+
+  test("#6158 validateNeedsYouQuery validates optional kind and rejects invalid_kind", () => {
+    expect(validateNeedsYouQuery(new URLSearchParams())).toEqual({ ok: true, params: { limit: 30 } });
+    expect(validateNeedsYouQuery(new URLSearchParams("kind="))).toEqual({ ok: true, params: { limit: 30 } });
+    expect(validateNeedsYouQuery(new URLSearchParams("kind=%20%20"))).toEqual({ ok: true, params: { limit: 30 } });
+    expect(validateNeedsYouQuery(new URLSearchParams("kind=reply&limit=15"))).toEqual({ ok: true, params: { limit: 15, kind: "reply" } });
+    expect(validateNeedsYouQuery(new URLSearchParams("kind=alert"))).toEqual({ ok: true, params: { limit: 30, kind: "alert" } });
+    expect(validateNeedsYouQuery(new URLSearchParams("kind=approval"))).toEqual({ ok: true, params: { limit: 30, kind: "approval" } });
+    expect(validateNeedsYouQuery(new URLSearchParams("kind=failed_task"))).toEqual({ ok: true, params: { limit: 30, kind: "failed_task" } });
+    expect(validateNeedsYouQuery(new URLSearchParams("kind=failed_tasks"))).toEqual({ ok: false, error: "invalid_kind" });
+    expect(validateNeedsYouQuery(new URLSearchParams("kind=bogus"))).toEqual({ ok: false, error: "invalid_kind" });
+  });
+
+  test("#6158 selectNeedsYouItems prevents category starvation on default slice and filters cleanly by kind", () => {
+    const baseMs = Date.UTC(2026, 11, 12, 12, 0, 0);
+    const makeItem = (kind: NeedsYouItem["kind"], idx: number, minAgo: number): NeedsYouItem => ({
+      kind,
+      id: `${kind}_${String(idx).padStart(2, "0")}`,
+      title: `${kind} ${idx}`,
+      preview: "p",
+      alias: "a",
+      node_id: null,
+      action_target: { kind: "chat", alias: "a", node_id: null },
+      at: formatNeedsYouUtcTimestamp(baseMs - minAgo * 60_000),
+    });
+
+    const buckets = {
+      reply: Array.from({ length: 20 }, (_, i) => makeItem("reply", i + 1, i + 1)),
+      alert: Array.from({ length: 13 }, (_, i) => makeItem("alert", i + 1, 21 + i)),
+      approval: Array.from({ length: 10 }, (_, i) => makeItem("approval", i + 1, 34 + i)),
+      failed_task: Array.from({ length: 6 }, (_, i) => makeItem("failed_task", i + 1, 44 + i)),
+    };
+
+    // Unfiltered default limit=30: every non-zero category reserves >= 3 newest items, total=30, newest-first
+    const fair = selectNeedsYouItems(buckets, 30);
+    expect(fair).toHaveLength(30);
+    const countKind = (k: NeedsYouItem["kind"]) => fair.filter((i) => i.kind === k).length;
+    expect(countKind("reply")).toBe(20);
+    expect(countKind("alert")).toBe(4);
+    expect(countKind("approval")).toBe(3);
+    expect(countKind("failed_task")).toBe(3);
+    expect(fair.filter((i) => i.kind === "failed_task").map((i) => i.id)).toEqual([
+      "failed_task_01",
+      "failed_task_02",
+      "failed_task_03",
+    ]);
+    for (let i = 1; i < fair.length; i++) {
+      expect(fair[i - 1]!.at >= fair[i]!.at).toBe(true);
+    }
+
+    // Filtered by kind=failed_task: returns all 6 failed tasks
+    const onlyFailed = selectNeedsYouItems(buckets, 30, "failed_task");
+    expect(onlyFailed).toHaveLength(6);
+    expect(onlyFailed.every((i) => i.kind === "failed_task")).toBe(true);
+    expect(onlyFailed[0]!.id).toBe("failed_task_01");
   });
 });
 
@@ -511,5 +570,132 @@ describe("#6130 GET /api/needs-you HTTP integration", () => {
         expect(Math.max(...refs)).toBeLessThanOrEqual(q.paramCount);
       }
     }
+  });
+
+  test("#6158 ?kind=failed_task returns all 6 older failed tasks under 40 newer replies, default slice avoids starvation, and invalid_kind returns 400", async () => {
+    const now = Date.now();
+    const ts = (secAgo: number) => formatNeedsYouUtcTimestamp(now - secAgo * 1000);
+
+    seedNode({ nodeId: NODE_OK_ID, alias: NODE_OK, networkId: netA, ownerUserId: ownerAId, status: "idle", updatedAt: ts(300) });
+    seedNode({ nodeId: NODE_ERR_ID, alias: NODE_ERR, networkId: netA, ownerUserId: ownerAId, status: "error", updatedAt: ts(120) });
+
+    // 40 newer unread replies (secAgo 1..40)
+    for (let i = 1; i <= 40; i++) {
+      db.run(
+        `INSERT INTO user_inbox (message_id, network_id, user_id, from_session, kind, title, content, acked, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'info', ?5, ?6, 0, ?7)`,
+        [`dm_flood_${i}_${stamp}`, netA, ownerAId, NODE_OK, `Reply ${i}`, `body ${i}`, ts(i)],
+      );
+    }
+    // 6 older failed tasks (secAgo 200..205) — previously completely starved out of Top 30
+    for (let i = 1; i <= 6; i++) {
+      db.run(
+        `INSERT INTO tasks (task_id, from_node_id, from_name, to_node_id, to_name, status, content, result, created_at, completed_at, network_id)
+         VALUES (?1, NULL, ?2, ?3, ?4, 'failed', ?5, ?6, ?7, ?7, ?8)`,
+        [`t_starved_${i}_${stamp}`, ownerAName, NODE_OK_ID, NODE_OK, `task ${i}`, `err ${i}`, ts(199 + i), netA],
+      );
+    }
+
+    // 1) Default unfiltered request (limit=30): counts stay full (40+1+0+6=47), no category starved
+    const defRes = await getNeedsYou(ownerAToken, `network_id=${netA}`);
+    expect(defRes.status).toBe(200);
+    expect(defRes.body.kind).toBeUndefined();
+    expect(defRes.body.total).toBe(47);
+    expect(defRes.body.counts).toEqual({ replies: 40, alerts: 1, approvals: 0, failed_tasks: 6 });
+    expect(defRes.body.items).toHaveLength(30);
+    expect(defRes.body.items.filter((i: any) => i.kind === "failed_task").length).toBeGreaterThanOrEqual(3);
+    expect(defRes.body.items.filter((i: any) => i.kind === "alert").length).toBe(1);
+    expect(defRes.body.items.filter((i: any) => i.kind === "reply").length).toBe(26);
+    for (let i = 1; i < defRes.body.items.length; i++) {
+      expect(defRes.body.items[i - 1].at >= defRes.body.items[i].at).toBe(true);
+    }
+
+    // 2) ?kind=failed_task returns ALL 6 failed tasks while preserving full total & counts
+    const failRes = await getNeedsYou(ownerAToken, `network_id=${netA}&kind=failed_task`);
+    expect(failRes.status).toBe(200);
+    expect(failRes.body.kind).toBe("failed_task");
+    expect(failRes.body.total).toBe(47);
+    expect(failRes.body.counts).toEqual({ replies: 40, alerts: 1, approvals: 0, failed_tasks: 6 });
+    expect(failRes.body.items).toHaveLength(6);
+    expect(failRes.body.items.every((i: any) => i.kind === "failed_task")).toBe(true);
+    expect(failRes.body.items[0].id).toBe(`t_starved_1_${stamp}`);
+
+    // 3) Empty ?kind= behaves identically to unfiltered default
+    const emptyKind = await getNeedsYou(ownerAToken, `network_id=${netA}&kind=`);
+    expect(emptyKind.status).toBe(200);
+    expect(emptyKind.etag).toBe(defRes.etag);
+    expect(emptyKind.body).toEqual(defRes.body);
+
+    // 4) Invalid kind returns 400 invalid_kind
+    const badKind = await getNeedsYou(ownerAToken, `network_id=${netA}&kind=unknown_cat`);
+    expect(badKind.status).toBe(400);
+    expect(badKind.body).toEqual({ ok: false, error: "invalid_kind" });
+
+    // 5) ETag 304 is isolated across kind values
+    expect(failRes.etag).toBeTruthy();
+    expect(failRes.etag).not.toBe(defRes.etag);
+    const fail304 = await getNeedsYou(ownerAToken, `network_id=${netA}&kind=failed_task`, { "If-None-Match": failRes.etag! });
+    expect(fail304.status).toBe(304);
+    const crossMiss = await getNeedsYou(ownerAToken, `network_id=${netA}&kind=failed_task`, { "If-None-Match": defRes.etag! });
+    expect(crossMiss.status).toBe(200);
+    const replyRes = await getNeedsYou(ownerAToken, `network_id=${netA}&kind=reply&limit=10`, { "If-None-Match": failRes.etag! });
+    expect(replyRes.status).toBe(200);
+    expect(replyRes.body.kind).toBe("reply");
+    expect(replyRes.body.items).toHaveLength(10);
+    expect(replyRes.body.items.every((i: any) => i.kind === "reply")).toBe(true);
+  });
+
+  test("#6158 ?kind= enforces #5867 owner/admin & restricted-member isolation and isolates ETag even on empty queues", async () => {
+    const now = Date.now();
+    const ts = (minAgo: number) => formatNeedsYouUtcTimestamp(now - minAgo * 60_000);
+
+    seedNode({ nodeId: NODE_ERR_ID, alias: NODE_ERR, networkId: netA, ownerUserId: ownerAId, status: "error", updatedAt: ts(5) });
+    seedNode({ nodeId: NODE_SEC_ID, alias: NODE_SEC, networkId: netA, ownerUserId: ownerAId, status: "idle", snapshot: { missing_secret_keys: ["TOP_SECRET_KEY"] }, updatedAt: ts(3) });
+    db.run(
+      `INSERT INTO skillhub_skills (skill_id, network_id, slug, name, description, version, content, content_hash, status, source_type, source_alias, created_at, updated_at)
+       VALUES (?1, ?2, 'priv-skill', 'Private Pending Skill', 'desc', '1.0.0', '# s', 'h', 'pending', 'node', ?3, ?4, ?4)`,
+      [`sk_priv_${stamp}`, netA, NODE_ERR, ts(2)],
+    );
+    expect(replaceAgentGrants({
+      networkId: netA,
+      userId: restrictedAId,
+      grants: [NODE_ERR_ID],
+      actorUserId: ownerAId,
+    }).ok).toBe(true);
+    db.run(
+      `INSERT INTO tasks (task_id, from_node_id, from_name, to_node_id, to_name, status, content, result, created_at, completed_at, network_id)
+       VALUES (?1, NULL, ?2, ?3, ?4, 'failed', 'granted fail', 'e1', ?5, ?5, ?6)`,
+      [`t_r6158_ok_${stamp}`, restrictedAName, NODE_ERR_ID, NODE_ERR, ts(2), netA],
+    );
+    db.run(
+      `INSERT INTO tasks (task_id, from_node_id, from_name, to_node_id, to_name, status, content, result, created_at, completed_at, network_id)
+       VALUES (?1, NULL, ?2, ?3, ?4, 'failed', 'hidden fail', 'e2', ?5, ?5, ?6)`,
+      [`t_r6158_hide_${stamp}`, restrictedAName, NODE_SEC_ID, NODE_SEC, ts(1), netA],
+    );
+
+    // Plain member asking ?kind=approval sees 0 approvals; ?kind=alert never leaks missing_secret_keys
+    const memberApp = await getNeedsYou(memberAToken, `network_id=${netA}&kind=approval`);
+    expect(memberApp.status).toBe(200);
+    expect(memberApp.body.counts.approvals).toBe(0);
+    expect(memberApp.body.items).toEqual([]);
+    expect(memberApp.text).not.toContain("Private Pending Skill");
+
+    const memberAlert = await getNeedsYou(memberAToken, `network_id=${netA}&kind=alert`);
+    expect(memberAlert.status).toBe(200);
+    expect(memberAlert.body.items.map((i: any) => i.node_id)).toEqual([NODE_ERR_ID]);
+    expect(memberAlert.text).not.toContain("TOP_SECRET_KEY");
+
+    // Restricted member asking ?kind=failed_task only sees granted NODE_ERR task
+    const restrFail = await getNeedsYou(restrictedAToken, `network_id=${netA}&kind=failed_task`);
+    expect(restrFail.status).toBe(200);
+    expect(restrFail.body.counts.failed_tasks).toBe(1);
+    expect(restrFail.body.items.map((i: any) => i.id)).toEqual([`t_r6158_ok_${stamp}`]);
+
+    // Empty inbox ETag isolation between unfiltered and ?kind=failed_task (ownerB has 0 items)
+    const emptyAll = await getNeedsYou(ownerBToken, `network_id=${netB}`);
+    const emptyKind = await getNeedsYou(ownerBToken, `network_id=${netB}&kind=failed_task`, { "If-None-Match": emptyAll.etag! });
+    expect(emptyAll.status).toBe(200);
+    expect(emptyKind.status).toBe(200);
+    expect(emptyKind.etag).not.toBe(emptyAll.etag);
   });
 });
