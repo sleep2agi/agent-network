@@ -6,9 +6,10 @@ import { TOKEN_PATTERNS, redactTokens, redactMessageRow } from "./redact-tokens.
 // 这份清单是凭据形状的**唯一防线**，所以它需要的是身份断言，不是规模断言。
 test("credential shape list is pinned by identity, not by count", () => {
   // ① 规模：少了要红
-  expect(TOKEN_PATTERNS).toHaveLength(5);
+  expect(TOKEN_PATTERNS).toHaveLength(6);
   // ② 身份：换了也要红（把 sk- 换成 bearer、把 ghp_ 换成 gho_ 都会落在这里）
   expect(TOKEN_PATTERNS.map((r) => r.source).sort()).toEqual([
+    "\\b(anet_plan_)[A-Za-z0-9_-]{8,}",
     "\\b(ghp_)[A-Za-z0-9]{20,}",
     "\\b(github_pat_)[A-Za-z0-9_]{20,}",
     "\\b(ntok_|utok_|atok_)[A-Za-z0-9_-]{6,}",
@@ -27,6 +28,7 @@ describe("#1459 ③ redact-at-read", () => {
     const cases: Array<[string, string]> = [
       ["ntok_abcdef123456", "ntok_"],
       ["utok_abcdef123456", "utok_"],
+      ["anet_plan_9f3a1c2b_AbCdEfGhIjKlMnOpQrStUvWx", "anet_plan_"],
       ["ghp_" + "A".repeat(24), "ghp_"],
       ["github_pat_" + "B".repeat(24), "github_pat_"],
       ["xoxb-1234567890-abcdef", "xoxb-"],
@@ -48,6 +50,7 @@ describe("#1459 ③ redact-at-read", () => {
       "see https://example.com/a-b_c",
       "sk-",                       // 太短，不是凭据
       "ntok_",                     // 光前缀
+      "anet_plan_",                // 光前缀
       "the stock ticker is SKU-12",
     ]) {
       expect(redactTokens(s)).toBe(s);

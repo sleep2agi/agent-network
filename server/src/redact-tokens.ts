@@ -17,6 +17,7 @@
 // 只断言 length=5 的门，对「把 sk- 换成 bearer 」这种换手完全无感。
 export const TOKEN_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(ntok_|utok_|atok_)[A-Za-z0-9_-]{6,}/g,          // 本仓自己的 token
+  /\b(anet_plan_)[A-Za-z0-9_-]{8,}/g,                 // #6148 ANet Token Plan 虚拟令牌
   /\b(github_pat_)[A-Za-z0-9_]{20,}/g,                // GitHub fine-grained PAT（必须排在 ghp_ 之前无关，但更长的前缀先声明更清楚）
   /\b(ghp_)[A-Za-z0-9]{20,}/g,                        // GitHub classic PAT
   /\b(xox[bpoars]-)[A-Za-z0-9-]{10,}/g,               // Slack

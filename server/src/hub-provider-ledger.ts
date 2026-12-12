@@ -99,7 +99,7 @@ export function sanitizeHubProviderDiagnostic(
   }
   text = text
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{6,}\b/gi, "$1[REDACTED]")
-    .replace(/\b(sk-|ntok_|utok_|atok_|ctok_|dtok_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)[A-Za-z0-9._~+/=-]{4,}\b/gi, "[REDACTED]")
+    .replace(/\b(sk-|ntok_|utok_|atok_|ctok_|dtok_|anet_plan_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)[A-Za-z0-9._~+/=-]{4,}\b/gi, "[REDACTED]")
     .replace(/(x-api-key|api[-_]?key|authorization|token|secret|password)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]");
   if (text.length > maxChars) {
     text = `${text.slice(0, Math.max(0, maxChars - 1))}…`;

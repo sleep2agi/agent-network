@@ -77,6 +77,8 @@ import {
   PROFILE_CARD_LIVE_WAIT_DEFAULT_MS,
   putNodePerformance,
 } from "./profile-card.js";
+import { handlePlanRestRequest, PLAN_REST_MAX_BODY_BYTES } from "./plan-rest.js";
+import { isAnetPlanEnabled } from "./plan-schema.js";
 import {
   clampCodexLoginWaitMs,
   CODEX_LOGIN_MAX_BODY_BYTES,
@@ -10417,6 +10419,56 @@ return Bun.serve({
         clientIp: getClientIP(req, server),
       });
       return withCors(req, Response.json(out.body, { status: out.httpStatus, headers: noStore }));
+    }
+
+    // #6148 (PR 1) — ANet Token Plan Global USD ledger / trial / voucher / virtual-token REST control plane
+    // (strictly gated on ANET_PLAN_ENABLED=1; defaults OFF -> 404 plan_disabled, 0 B MCP tools/list impact).
+    if (
+      url.pathname === "/api/plan"
+      || url.pathname.startsWith("/api/plan/")
+      || url.pathname === "/api/admin/plan"
+      || url.pathname.startsWith("/api/admin/plan/")
+    ) {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      if (!isAnetPlanEnabled()) {
+        return withCors(req, Response.json({ ok: false, error: "plan_disabled", message: "ANet Token Plan is disabled on this Hub" }, { status: 404, headers: noStore }));
+      }
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      const headerScope = resolveRestNetworkScope(url.searchParams.get("network_id"), headerAuth, isAdmin);
+      let rawBody: unknown = null;
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        const cl = Number(req.headers.get("content-length") ?? "");
+        if (Number.isFinite(cl) && cl > PLAN_REST_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        try {
+          const rawText = await req.text();
+          if (Buffer.byteLength(rawText, "utf8") > PLAN_REST_MAX_BODY_BYTES) {
+            return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+          }
+          rawBody = rawText.trim() ? JSON.parse(rawText) : null;
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+        }
+      }
+      const out = handlePlanRestRequest({
+        method: req.method,
+        pathname: url.pathname,
+        searchParams: url.searchParams,
+        auth: headerAuth,
+        rawCredential,
+        isAdmin,
+        scope: headerScope,
+        networkRole: (networkId: string) => restCallerNetworkRole(headerAuth, networkId),
+        rawBody,
+        clientIp: getClientIP(req, server),
+      });
+      if (out) {
+        return withCors(req, Response.json(out.body, { status: out.httpStatus, headers: noStore }));
+      }
     }
 
     // #6119 — Ultra-lightweight read-only live flow for Org Architecture Graph (ETag 304 + redacted previews + real deliverables + edge aggregation).

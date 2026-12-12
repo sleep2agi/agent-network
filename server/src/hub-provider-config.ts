@@ -471,7 +471,7 @@ const MAX_PROBE_TIMEOUT_MS = 15_000;
 const MAX_PROBE_FALLBACK_RESPONSE_BYTES = 4096;
 const MAX_PROBE_MODELS_RESPONSE_BYTES = 512 * 1024;
 const MAX_DISCOVERED_MODELS = 200;
-const SECRET_MODEL_PREFIX_RE = /^(sk-|ntok_|utok_|atok_|ctok_|dtok_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)/i;
+const SECRET_MODEL_PREFIX_RE = /^(sk-|ntok_|utok_|atok_|ctok_|dtok_|anet_plan_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)/i;
 
 function stripBrackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
