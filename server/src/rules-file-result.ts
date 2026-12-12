@@ -31,6 +31,9 @@ function requiresCreatorToken(op: string): boolean {
     || op === "logs_tail"
     || op === "agy_login_start"
     || op === "agy_login_submit"
+    || op === "codex_login_start"
+    || op === "codex_login_read"
+    || op === "codex_login_cancel"
     || op === "skill_install"
     || op === "skill_uninstall";
 }

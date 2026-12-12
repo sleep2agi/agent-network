@@ -9,6 +9,7 @@
 //   3. approvals:    pending SkillHub skills (`skillhub_skills.status='pending'`, owner/admin only).
 //   4. failed_tasks: caller-sent tasks (`from_node_id IS NULL`) failed/expired within the last 24h.
 
+import { sanitizeCodexLoginState } from "./codex-login.js";
 import type { DbAdapter } from "./db-adapter.js";
 import { parseHubTimestamp } from "./hub-timestamp.js";
 import {
@@ -31,7 +32,7 @@ export type NeedsYouKind = "reply" | "alert" | "approval" | "failed_task";
 export type NeedsYouActionTarget =
   | { kind: "chat"; alias: string; node_id: string | null; message_id?: string; task_id?: string }
   | { kind: "human_dm"; username: string; message_id: string }
-  | { kind: "node"; alias: string; node_id: string | null; reason: "status" | "agy_login" | "missing_secrets" }
+  | { kind: "node"; alias: string; node_id: string | null; reason: "status" | "agy_login" | "codex_login" | "missing_secrets" }
   | { kind: "skill_review"; skill_id: string; slug: string; version: string };
 
 export interface NeedsYouItem {
@@ -294,29 +295,38 @@ export function queryNeedsYou(
     const statusBad = sess?.status === "error" || sess?.status === "blocked" ? sess.status : null;
     const snap = parseSnapshot(node.config_snapshot);
     const agyNeedsLogin = snap?.agy_login_state === "needs_login";
+    const codexState = sanitizeCodexLoginState(snap?.codex_login_state);
+    const codexNeedsLogin = codexState === "expired" || codexState === "needs_login";
     const missingKeys = isNetworkReviewer(node.network_id) ? extractMissingSecretKeys(snap) : [];
-    if (!statusBad && !agyNeedsLogin && missingKeys.length === 0) continue;
+    if (!statusBad && !agyNeedsLogin && !codexNeedsLogin && missingKeys.length === 0) continue;
 
     const reasons: string[] = [];
     if (agyNeedsLogin) reasons.push("Antigravity 登录失效，需重新登录");
+    if (codexNeedsLogin) {
+      reasons.push(codexState === "expired" ? "Codex 登录已过期，需重新登录" : "Codex 未登录，需完成登录");
+    }
     if (missingKeys.length > 0) reasons.push(`缺少密钥: ${missingKeys.join(", ")}`);
     if (statusBad) {
       const taskHint = summarizeNeedsYouText(sess?.task, 50);
       reasons.push(taskHint ? `节点状态 ${statusBad}: ${taskHint}` : `节点状态 ${statusBad}`);
     }
 
-    const primaryReason: "status" | "agy_login" | "missing_secrets" = agyNeedsLogin
+    const primaryReason: "status" | "agy_login" | "codex_login" | "missing_secrets" = agyNeedsLogin
       ? "agy_login"
-      : missingKeys.length > 0
-        ? "missing_secrets"
-        : "status";
+      : codexNeedsLogin
+        ? "codex_login"
+        : missingKeys.length > 0
+          ? "missing_secrets"
+          : "status";
     const title = primaryReason === "agy_login"
       ? `${alias} 需要重新登录 Antigravity`
-      : primaryReason === "missing_secrets"
-        ? `${alias} 缺少必要密钥`
-        : statusBad === "blocked"
-          ? `${alias} 已阻塞，等待介入`
-          : `${alias} 状态异常`;
+      : primaryReason === "codex_login"
+        ? (codexState === "expired" ? `${alias} Codex 登录已过期` : `${alias} 需要登录 Codex`)
+        : primaryReason === "missing_secrets"
+          ? `${alias} 缺少必要密钥`
+          : statusBad === "blocked"
+            ? `${alias} 已阻塞，等待介入`
+            : `${alias} 状态异常`;
     const at = latestTimestamp([sess?.updated_at, node.updated_at, node.created_at], node.updated_at || node.created_at);
 
     alertItems.push({

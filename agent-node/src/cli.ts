@@ -2086,6 +2086,7 @@ function rulesFileDeps() {
         await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       },
     } : {}),
+    ...(codexLoginManager ? { codexLogin: codexLoginManager } : {}),
     logsTail: (raw: string | undefined) => tailNodeLogs(
       PRIVATE_LOG_DIR,
       parseLogsTailParams(raw),
