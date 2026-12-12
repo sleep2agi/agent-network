@@ -258,7 +258,12 @@ export function resolveDepartmentPath(
     networkId,
   );
   const netName = typeof netRow?.network_name === "string" ? netRow.network_name.trim() : "";
-  return netName ? `${netName}-${chain.join("-")}` : chain.join("-");
+  // Omit the Hub's internal default network placeholder ("default") and avoid
+  // duplicating when the root department already carries the network name.
+  if (!netName || netName.toLowerCase() === "default" || chain[0] === netName) {
+    return chain.join("-");
+  }
+  return `${netName}-${chain.join("-")}`;
 }
 
 function isNodeVisibleInNetwork(

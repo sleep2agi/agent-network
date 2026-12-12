@@ -20,7 +20,8 @@ import {
 } from "./managed-profile.js";
 import { formatNeedsYouUtcTimestamp } from "./needs-you.js";
 import { replaceNodeGrants } from "./node-grants.js";
-import { clearManagedProfileCacheForTest } from "./profile-card.js";
+import { clearManagedProfileCacheForTest, resolveDepartmentPath } from "./profile-card.js";
+import { parseManagedProfile as parseNodeManagedProfile } from "../../agent-node/src/runtime/managed-profile.js";
 import { deleteUserGrant, setUserGrant } from "./user-grants.js";
 
 // ── Real production AGENTS.md samples (DE / ME / Top-level Commander) ──
@@ -429,6 +430,164 @@ describe("#6140 managed-profile pure parser & sanitizer", () => {
     expect(parsed!.okrs.length).toBe(3);
     expect(parsed!.okrs[0]!.text).toContain("无依据幻觉率 < 1%");
     expect(parsed!.okrs[2]!.text).not.toContain("团队治理日志");
+  });
+
+  test("#6140 regression: separates `你负责（做什么）` and `显式边界（明确不做什么）` cleanly and matches agent-node parser 100%", () => {
+    const prodDeSample = `# AGENTS.md（ANet 数字员工托管岗位契约 · 不可越权删改）
+<!-- ANET_MANAGED_PROFILE_BEGIN rev=2 employee_id=DE-KB-PM-0001 -->
+
+## 1. 身份与编制
+- **数字工号**：\`DE-KB-PM-0001\`（不可变全局唯一锚点）
+- **标准岗位名**：\`知识库-产品经理\`
+- **编制类别**：DE（业务/职能正式编）
+- **归属部门**：知识库团队（样板间）· 产品设计组
+- **职级与自主权**：\`D3 组负责人\` ｜ \`L3 需求规划与验收\`
+- **双责任人**：人类主管 \`human_kb_owner\` ｜ 上级 \`DE-KB-CMD-0001（知识库-团队负责人）\`
+- **运行承载（动态元数据）**：宿主 \`vdev1\` ｜ 默认模型 \`deepseek/deepseek-flash\`（OpenCode V2）
+
+## 2. 岗位使命与职责边界
+- **核心使命**：负责企业知识库产品的需求调研、PRD 撰写、版本路线图与业务验收，确保研发与算法投入对齐真实业务场景。
+- **你负责（做什么）**：
+  1. 收集一线业务部门高频问答痛点，输出清晰、可验收的 PRD 与原型需求
+  2. 统筹版本排期与优先级（P0/P1/P2），协调产品设计组、应用研发组、知识治理组与检索与网关组对齐交付
+  3. 负责上线前业务验收（UAT）与发布说明，追踪核心留存与满意度指标
+- **显式边界（明确不做什么）**：
+  1. 不得跳过技术评审或安全/密级评估强行要求带病上线
+  2. 不得直接修改线上数据库、配置或生产代码
+
+## 3. 上下游协作契约
+- 上游：人类主管 / 知识库-团队负责人；下游：知识库-UI设计师、知识库-研发负责人、知识库-检索优化负责、知识库-测试工程师。SLA：P0 需求澄清 ≤ 2 小时。
+
+## 4. 安全与诚信红线（一票否决 · 触发即定 D 级并熔断）
+- 严禁编造用户调研数据或虚报验收通过；严禁擅自降低密级权限管控要求。
+
+## 5. 当期 OKR（2026-Q4 样板周期）
+- **KR1**：核心需求 PRD 一次评审通过率 ≥ 90%，减少因需求歧义导致的研发返工
+- **KR2**：版本按期交付率 ≥ 95%，上线后 14 天内核心场景采纳率持续提升
+
+## 6. 统一协作回执与每周五自进化复盘协议
+- **跨节点交付回执**：向上游或下游交接任务时，必须附带可复核的客观证据。
+
+<!-- ANET_MANAGED_PROFILE_END -->`;
+
+    const prodMeSample = `# AGENTS.md（ANet 数字员工托管岗位契约 · 不可越权删改）
+<!-- ANET_MANAGED_PROFILE_BEGIN rev=1 employee_id=ME-KB-EMB-0001 -->
+
+## 1. 身份与编制
+- **数字工号**：\`ME-KB-EMB-0001\`（不可变全局唯一锚点）
+- **标准岗位名**：\`知识库-向量推理机-01\`
+- **编制类别**：ME（算力/机房资产编）
+- **归属部门**：知识库团队（样板间）· 算力与运维组
+- **职级与自主权**：\`D2 高级专员 / 单机管家\` ｜ \`L2 授权自治\`
+- **双责任人**：人类主管 \`human_infra_owner\` ｜ 上级 \`DE-KB-CMD-0001（知识库-团队负责人）\`
+- **运行承载（动态元数据）**：宿主 \`vdev1（逻辑绑定资产 ASSET-GPU-KB-EMB-01）\` ｜ 默认模型 \`deepseek/deepseek-flash\`（OpenCode V2）
+
+## 2. 岗位使命与职责边界
+- **核心使命**：专管 Embedding/Rerank 推理节点，白天保在线检索低延迟，夜间满载跑批量向量化。
+- **你负责（做什么）**：
+  1. 执行昼夜双模切换：08:30 切小 Batch 保在线 P99 < 120ms；20:30 切大 Batch 满载向量化
+  2. 入口强校验 DE-KB-ING-0002 提交的密级 ACL 标签与校验和，缺项直接 REJECTED
+  3. 持续监测显存、吞吐与延迟，异常 3 分钟内自动回退稳态镜像
+- **显式边界（明确不做什么）**：
+  1. 白天在线时段禁止同时重启全部推理副本（须滚动切换）
+  2. 不得在无总负责调度令时私自承接非知识库训练任务
+
+## 3. 上下游协作契约
+- 上游：DE-KB-ING-0002；下游：ME-KB-VEC-0001。SLA：夜间入库批次 07:30 前 100% 交付。
+
+## 4. 安全与诚信红线（一票否决 · 触发即定 D 级并熔断）
+- 严禁拿过期指标冒充实时状态；严禁未压测谎报性能提升。
+
+## 5. 当期 OKR（2026-Q4 样板周期）
+- **KR1**：白天在线时段 Embedding+Rerank 综合 P99 < 120ms，可用率 ≥ 99.95%
+- **KR2**：夜间批处理推动本机有效卡时利用率 ≥ 72%，批次准时完工率 100%
+## 6. 统一协作回执与每周五自进化复盘协议
+- 必须附带可复核证据。
+
+<!-- ANET_MANAGED_PROFILE_END -->`;
+
+    const serverDe = parseManagedProfile(prodDeSample);
+    const nodeDe = parseNodeManagedProfile(prodDeSample);
+    expect(serverDe).not.toBeNull();
+    expect(serverDe!.dos).toEqual([
+      "收集一线业务部门高频问答痛点，输出清晰、可验收的 PRD 与原型需求",
+      "统筹版本排期与优先级（P0/P1/P2），协调产品设计组、应用研发组、知识治理组与检索与网关组对齐交付",
+      "负责上线前业务验收（UAT）与发布说明，追踪核心留存与满意度指标",
+    ]);
+    expect(serverDe!.donts).toEqual([
+      "不得跳过技术评审或安全/密级评估强行要求带病上线",
+      "不得直接修改线上数据库、配置或生产代码",
+    ]);
+    expect(nodeDe).toEqual(serverDe);
+
+    const serverMe = parseManagedProfile(prodMeSample);
+    const nodeMe = parseNodeManagedProfile(prodMeSample);
+    expect(serverMe).not.toBeNull();
+    expect(serverMe!.dos).toHaveLength(3);
+    expect(serverMe!.donts).toEqual([
+      "白天在线时段禁止同时重启全部推理副本（须滚动切换）",
+      "不得在无总负责调度令时私自承接非知识库训练任务",
+    ]);
+    expect(nodeMe).toEqual(serverMe);
+
+    // Markdown heading & standalone label variants (`### 明确不做什么`, `- **不做什么**：`, `**显式边界（明确不做什么）**：`)
+    const variantHeadingDoc = `<!-- ANET_MANAGED_PROFILE_BEGIN rev=1 employee_id=DE-VAR-0001 -->
+## 1. 身份与编制
+- **数字工号**：\`DE-VAR-0001\`
+- **标准岗位名**：\`测试变体专员\`
+- **编制类别**：DE（业务/职能正式编）
+- **职级与自主权**：\`D2 专员\` ｜ \`L2 自治\`
+- **双责任人**：人类主管 \`human_owner\` ｜ 上级 \`人类直属管理\`
+## 2. 岗位使命与职责边界
+- **核心使命**：验证多种不做什么标题写法。
+### 你负责（做什么）
+1. 维护单测覆盖率
+2. 评审 PR 风险
+### 明确不做什么
+1. 禁止绕过 CI 强合
+2. 禁止打印凭据明文
+## 3. 上下游协作契约
+- 按 SLA 交付。
+## 4. 安全与诚信红线
+- 严禁伪造测试结果。
+## 5. 当期 OKR
+- **KR1**：单测通过率 100%
+<!-- ANET_MANAGED_PROFILE_END -->`;
+
+    const serverVar = parseManagedProfile(variantHeadingDoc);
+    const nodeVar = parseNodeManagedProfile(variantHeadingDoc);
+    expect(serverVar).not.toBeNull();
+    expect(serverVar!.dos).toEqual(["维护单测覆盖率", "评审 PR 风险"]);
+    expect(serverVar!.donts).toEqual(["禁止绕过 CI 强合", "禁止打印凭据明文"]);
+    expect(nodeVar).toEqual(serverVar);
+
+    const variantBulletDoc = variantHeadingDoc
+      .replace("### 你负责（做什么）", "- **做什么**：")
+      .replace("### 明确不做什么", "- **不做什么**：");
+    const serverVar2 = parseManagedProfile(variantBulletDoc);
+    const nodeVar2 = parseNodeManagedProfile(variantBulletDoc);
+    expect(serverVar2!.dos).toEqual(["维护单测覆盖率", "评审 PR 风险"]);
+    expect(serverVar2!.donts).toEqual(["禁止绕过 CI 强合", "禁止打印凭据明文"]);
+    expect(nodeVar2).toEqual(serverVar2);
+  });
+
+  test("#6140 resolveDepartmentPath omits internal `default` network sentinel and deduplicates matching root", () => {
+    const prevRow = db.get<{ network_name: string | null }>("SELECT network_name FROM networks WHERE network_id = ?1", netA);
+    try {
+      // Internal `default` sentinel should not be prepended as `default-...`.
+      db.run("UPDATE networks SET network_name = ?1 WHERE network_id = ?2", ["default", netA]);
+      expect(resolveDepartmentPath(netA, deptLeafId)).toBe("知识库团队（样板间）-产品设计组");
+
+      // Matching root name should not be duplicated as `知识库团队（样板间）-知识库团队（样板间）-...`.
+      db.run("UPDATE networks SET network_name = ?1 WHERE network_id = ?2", ["知识库团队（样板间）", netA]);
+      expect(resolveDepartmentPath(netA, deptLeafId)).toBe("知识库团队（样板间）-产品设计组");
+
+      // Custom network name continues to prepend cleanly.
+      db.run("UPDATE networks SET network_name = ?1 WHERE network_id = ?2", ["TMAI", netA]);
+      expect(resolveDepartmentPath(netA, deptLeafId)).toBe("TMAI-知识库团队（样板间）-产品设计组");
+    } finally {
+      db.run("UPDATE networks SET network_name = ?1 WHERE network_id = ?2", [prevRow?.network_name ?? "TMAI", netA]);
+    }
   });
 
   test("handles missing/malformed blocks, strips HTML/script tags without corrupting inequalities, and stays linear-time", () => {

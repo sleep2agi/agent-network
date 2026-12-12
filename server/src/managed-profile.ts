@@ -280,6 +280,53 @@ function stripListPrefix(line: string): string {
 }
 
 /**
+ * Classify a Section 2 sub-heading or bullet label into `mission` / `dos` / `donts`.
+ * IMPORTANT: `donts` MUST be checked before `dos`, because labels like
+ * `显式边界（明确不做什么）` / `明确不做什么` / `不做什么` contain the substring `做什么`.
+ */
+function classifySection2Label(label: string): "mission" | "dos" | "donts" | null {
+  const normalized = label.trim();
+  if (!normalized) return null;
+  if (normalized.includes("核心使命") || normalized.includes("使命")) return "mission";
+  if (
+    normalized.includes("显式边界") ||
+    normalized.includes("明确不做什么") ||
+    normalized.includes("不做什么") ||
+    normalized.includes("明确不做") ||
+    normalized.includes("不负责") ||
+    normalized.includes("边界")
+  ) {
+    return "donts";
+  }
+  if (
+    normalized.includes("你负责") ||
+    normalized.includes("主要职责") ||
+    normalized.includes("职责") ||
+    normalized.includes("做什么")
+  ) {
+    return "dos";
+  }
+  return null;
+}
+
+/** Parse a `### Subheading` or standalone `**Label**：value` line inside Section 2. */
+function parseSection2SubHeading(trimmedLine: string): { kind: "mission" | "dos" | "donts"; value: string } | null {
+  const hMatch = /^#{3,6}\s+(.+)$/.exec(trimmedLine);
+  if (hMatch) {
+    const heading = cleanInlineText(hMatch[1].replace(/[：:]\s*$/, ""), 80);
+    const kind = classifySection2Label(heading);
+    return kind ? { kind, value: "" } : null;
+  }
+  const boldMatch = /^\*\*([^*]{1,80})\*\*\s*[：:]?\s*(.*)$/.exec(trimmedLine);
+  if (boldMatch) {
+    const label = cleanInlineText(boldMatch[1], 80);
+    const kind = classifySection2Label(label);
+    return kind ? { kind, value: boldMatch[2].trim() } : null;
+  }
+  return null;
+}
+
+/**
  * Parse an `AGENTS.md` / `CLAUDE.md` file containing an
  * `<!-- ANET_MANAGED_PROFILE_BEGIN ... --> ... <!-- ANET_MANAGED_PROFILE_END -->`
  * block into a sanitized `ManagedProfileGovernance` object.
@@ -352,28 +399,35 @@ export function parseManagedProfile(markdown: string): ManagedProfileGovernance 
   const dos: string[] = [];
   const donts: string[] = [];
   let sec2Mode: "none" | "mission" | "dos" | "donts" = "none";
+  const applySection2Inline = (kind: "mission" | "dos" | "donts", value: string): void => {
+    if (!value) return;
+    if (kind === "mission") {
+      mission = cleanScalarField(value, 600);
+    } else if (kind === "dos" && dos.length < 20) {
+      const inline = cleanScalarField(value, 300);
+      if (inline) dos.push(inline);
+    } else if (kind === "donts" && donts.length < 20) {
+      const inline = cleanScalarField(value, 300);
+      if (inline) donts.push(inline);
+    }
+  };
   for (const line of sections.get(2) ?? []) {
     const t = line.trim();
     if (!t) continue;
-    const isTopLevelBullet = !line.startsWith("  ") && !line.startsWith("\t") && (t.startsWith("-") || t.startsWith("*"));
+    const subHeading = parseSection2SubHeading(t);
+    if (subHeading) {
+      sec2Mode = subHeading.kind;
+      applySection2Inline(subHeading.kind, subHeading.value);
+      continue;
+    }
+    const isTopLevelBullet = !line.startsWith("  ") && !line.startsWith("\t") && (t.startsWith("-") || t.startsWith("*") || t.startsWith("•"));
     if (isTopLevelBullet) {
       const kv = parseLabeledBullet(t);
       if (kv) {
-        if (kv.label.includes("核心使命") || kv.label.includes("使命")) {
-          sec2Mode = "mission";
-          mission = cleanScalarField(kv.value, 600);
-          continue;
-        }
-        if (kv.label.includes("你负责") || kv.label.includes("主要职责") || kv.label.includes("做什么")) {
-          sec2Mode = "dos";
-          const inline = cleanScalarField(kv.value, 300);
-          if (inline) dos.push(inline);
-          continue;
-        }
-        if (kv.label.includes("显式边界") || kv.label.includes("不做什么") || kv.label.includes("边界")) {
-          sec2Mode = "donts";
-          const inline = cleanScalarField(kv.value, 300);
-          if (inline) donts.push(inline);
+        const kind = classifySection2Label(kv.label);
+        if (kind) {
+          sec2Mode = kind;
+          applySection2Inline(kind, kv.value);
           continue;
         }
       }
