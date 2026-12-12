@@ -112,6 +112,7 @@ import { hostname as osHostname, homedir } from "os";
 import { codexTuiAlignmentNotice } from "./codex-tui-alignment";
 import { packageRootFrom } from "./runtime/package-root";
 import { processRulesFileRequests, startRulesFilePolling } from "./runtime/rules-file";
+import { createManagedProfileReader, managedProfileSnapshotField } from "./runtime/managed-profile";
 import {
   createReconnectRegisterController,
   formatSafeErrorSummary,
@@ -2065,6 +2066,9 @@ function observeInteractivePrompt(line: string): void {
   } catch { /* 观测失败绝不影响主流程 */ }
 }
 
+// #6140 —— 本地 AGENTS.md / CLAUDE.md 托管档案只读解析器（按 mtimeMs+size 缓存，零轮询 IO）。
+const managedProfileReader = createManagedProfileReader({ workDir: process.cwd(), runtime: RUNTIME });
+
 function rulesFileDeps() {
   return {
     callCommHub, runtime: RUNTIME, workDir: process.cwd(), log, warn,
@@ -2764,6 +2768,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #5125 续 —— 上报本节点的工作目录（Hub 的 fork 向导要显示「与源节点共用目录」）。
       // 放快照顶层而不是 flags：flags 参与 config content-match，加键会让旧 Hub 的比对漂移。
       ...workdirSnapshotField(process.cwd()),
+      // #6140 —— 数字员工托管档案（有 ANET_MANAGED_PROFILE 块时才上报；无托管块时完全省略该键）
+      ...managedProfileSnapshotField(managedProfileReader.read()),
       // CLI 在等选项（只读观测，不改行为）
       ...(interactivePromptTracker.current() ? { interactive_prompt: interactivePromptTracker.current() } : {}),
       ...(fileConfig.role === 'host_supervisor' ? { scoped_secrets_capable: true } : {}),
