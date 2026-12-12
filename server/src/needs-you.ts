@@ -27,7 +27,9 @@ export const NEEDS_YOU_MAX_LIMIT = 50;
 export const NEEDS_YOU_PREVIEW_MAX_CHARS = 90;
 export const NEEDS_YOU_FAILED_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-export type NeedsYouKind = "reply" | "alert" | "approval" | "failed_task";
+export const NEEDS_YOU_KINDS = ["reply", "alert", "approval", "failed_task"] as const;
+export type NeedsYouKind = (typeof NEEDS_YOU_KINDS)[number];
+const NEEDS_YOU_KIND_SET = new Set<string>(NEEDS_YOU_KINDS);
 
 export type NeedsYouActionTarget =
   | { kind: "chat"; alias: string; node_id: string | null; message_id?: string; task_id?: string }
@@ -55,6 +57,8 @@ export interface NeedsYouCounts {
 
 export interface NeedsYouPayload {
   ok: true;
+  /** Echoed when filtered via `?kind=`; omitted on unfiltered requests for 100% legacy compatibility and distinct ETags. */
+  kind?: NeedsYouKind;
   total: number;
   counts: NeedsYouCounts;
   items: NeedsYouItem[];
@@ -62,7 +66,12 @@ export interface NeedsYouPayload {
 
 export interface NeedsYouQueryParams {
   limit: number;
+  kind?: NeedsYouKind;
 }
+
+export type NeedsYouQueryValidation =
+  | { ok: true; params: NeedsYouQueryParams }
+  | { ok: false; error: "invalid_kind" };
 
 export interface NeedsYouCaller {
   userId: string;
@@ -137,8 +146,8 @@ export function formatNeedsYouUtcTimestamp(ms: number): string {
   return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
 }
 
-/** Parse and clamp `GET /api/needs-you` query parameters (`limit` 1..50, default 30). */
-export function parseNeedsYouQuery(searchParams: URLSearchParams): NeedsYouQueryParams {
+/** Parse and validate `GET /api/needs-you` query parameters (`limit` 1..50 default 30, optional `kind`). */
+export function validateNeedsYouQuery(searchParams: URLSearchParams): NeedsYouQueryValidation {
   const rawLimit = searchParams.get("limit");
   let limit = NEEDS_YOU_DEFAULT_LIMIT;
   if (rawLimit !== null && rawLimit.trim() !== "") {
@@ -147,7 +156,104 @@ export function parseNeedsYouQuery(searchParams: URLSearchParams): NeedsYouQuery
       limit = Math.min(NEEDS_YOU_MAX_LIMIT, Math.max(NEEDS_YOU_MIN_LIMIT, Math.floor(n)));
     }
   }
-  return { limit };
+  const rawKind = searchParams.get("kind");
+  if (rawKind !== null && rawKind.trim() !== "") {
+    const normalized = rawKind.trim();
+    if (!NEEDS_YOU_KIND_SET.has(normalized)) {
+      return { ok: false, error: "invalid_kind" };
+    }
+    return { ok: true, params: { limit, kind: normalized as NeedsYouKind } };
+  }
+  return { ok: true, params: { limit } };
+}
+
+/** Parse and clamp `GET /api/needs-you` query parameters (`limit` 1..50, default 30; ignores invalid `kind`). */
+export function parseNeedsYouQuery(searchParams: URLSearchParams): NeedsYouQueryParams {
+  const validated = validateNeedsYouQuery(searchParams);
+  if (validated.ok) return validated.params;
+  const fallback = new URLSearchParams(searchParams);
+  fallback.delete("kind");
+  const base = validateNeedsYouQuery(fallback);
+  return base.ok ? base.params : { limit: NEEDS_YOU_DEFAULT_LIMIT };
+}
+
+function compareNeedsYouEntry(
+  a: { item: NeedsYouItem; ms: number },
+  b: { item: NeedsYouItem; ms: number },
+): number {
+  if (a.ms !== b.ms) return b.ms - a.ms;
+  if (a.item.at !== b.item.at) return a.item.at < b.item.at ? 1 : -1;
+  if (a.item.kind !== b.item.kind) return a.item.kind < b.item.kind ? -1 : 1;
+  return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
+}
+
+/**
+ * Select up to `limit` items with deterministic newest-first ordering (#6158).
+ * - With `kind`: returns up to `limit` newest items of that category only.
+ * - Without `kind`: prevents category starvation when multiple categories are non-empty and
+ *   total items exceed `limit`, reserving at least `min(cat.length, max(1, min(3, floor(limit / nonZeroCount))))`
+ *   newest items per non-empty category (or top `limit` categories when `limit < nonZeroCount`),
+ *   then filling remaining slots globally newest-first before a final deterministic newest-first sort.
+ */
+export function selectNeedsYouItems(
+  byKind: Record<NeedsYouKind, NeedsYouItem[]>,
+  limit: number,
+  kind?: NeedsYouKind,
+): NeedsYouItem[] {
+  const cap = Math.max(0, Math.floor(limit));
+  if (cap === 0) return [];
+
+  const toSorted = (items: NeedsYouItem[]) =>
+    items
+      .map((item) => ({ item, ms: parseHubTimestamp(item.at) ?? -Infinity }))
+      .sort(compareNeedsYouEntry);
+
+  if (kind) {
+    return toSorted(byKind[kind] ?? [])
+      .slice(0, cap)
+      .map((entry) => entry.item);
+  }
+
+  const nonZeroBuckets = NEEDS_YOU_KINDS
+    .map((k) => toSorted(byKind[k] ?? []))
+    .filter((bucket) => bucket.length > 0)
+    .sort((a, b) => compareNeedsYouEntry(a[0]!, b[0]!));
+
+  if (nonZeroBuckets.length === 0) return [];
+
+  const totalItems = nonZeroBuckets.reduce((sum, bucket) => sum + bucket.length, 0);
+  if (totalItems <= cap) {
+    return nonZeroBuckets.flat().sort(compareNeedsYouEntry).map((entry) => entry.item);
+  }
+
+  if (cap < nonZeroBuckets.length) {
+    return nonZeroBuckets
+      .slice(0, cap)
+      .map((bucket) => bucket[0]!)
+      .sort(compareNeedsYouEntry)
+      .map((entry) => entry.item);
+  }
+
+  const floorQuota = Math.max(1, Math.min(3, Math.floor(cap / nonZeroBuckets.length)));
+  const selected: Array<{ item: NeedsYouItem; ms: number }> = [];
+  const overflow: Array<{ item: NeedsYouItem; ms: number }> = [];
+
+  for (const bucket of nonZeroBuckets) {
+    const reserve = Math.min(bucket.length, floorQuota);
+    for (let i = 0; i < bucket.length; i++) {
+      if (i < reserve) selected.push(bucket[i]!);
+      else overflow.push(bucket[i]!);
+    }
+  }
+
+  const remainingSlots = cap - selected.length;
+  if (remainingSlots > 0 && overflow.length > 0) {
+    overflow.sort(compareNeedsYouEntry);
+    selected.push(...overflow.slice(0, remainingSlots));
+  }
+
+  selected.sort(compareNeedsYouEntry);
+  return selected.map((entry) => entry.item);
 }
 
 /** Redact tokens/secrets, flatten whitespace/control chars to one line, and cap to <= 90 Unicode chars. */
@@ -369,7 +475,7 @@ export function queryNeedsYou(
   const repliesCount = Number(database.get<{ cnt: number | string }>(replyCountSql, ...replyCountParams)?.cnt ?? 0);
 
   const replyItems: NeedsYouItem[] = [];
-  if (repliesCount > 0) {
+  if (repliesCount > 0 && (!params.kind || params.kind === "reply")) {
     const replyParams: unknown[] = [caller.userId];
     let replySql = `SELECT message_id, network_id, from_session, kind, title, content, meta_json, created_at
       FROM user_inbox WHERE user_id = ?1 AND acked = 0`;
@@ -417,7 +523,7 @@ export function queryNeedsYou(
     appCountSql = addHumanNetworkScope(appCountSql, appCountParams, approvalScope);
     approvalsCount = Number(database.get<{ cnt: number | string }>(appCountSql, ...appCountParams)?.cnt ?? 0);
 
-    if (approvalsCount > 0) {
+    if (approvalsCount > 0 && (!params.kind || params.kind === "approval")) {
       const appParams: unknown[] = [];
       let appSql = `SELECT skill_id, network_id, slug, name, description, version, source_alias, created_at, updated_at
         FROM skillhub_skills WHERE status = 'pending'`;
@@ -467,7 +573,7 @@ export function queryNeedsYou(
     const failCountSql = `SELECT COUNT(*) AS cnt${buildFailedWhere(failCountParams)}`;
     failedTasksCount = Number(database.get<{ cnt: number | string }>(failCountSql, ...failCountParams)?.cnt ?? 0);
 
-    if (failedTasksCount > 0) {
+    if (failedTasksCount > 0 && (!params.kind || params.kind === "failed_task")) {
       const failParams: unknown[] = [];
       let failSql = `SELECT task_id, to_name, to_node_id, status, content, result, created_at, last_activity_at, completed_at${buildFailedWhere(failParams)}`;
       failSql += ` ORDER BY COALESCE(completed_at, last_activity_at, created_at) DESC, task_id DESC LIMIT ?${failParams.length + 1}`;
@@ -489,17 +595,17 @@ export function queryNeedsYou(
     }
   }
 
-  // ── 5. Merge, sort newest-first (deterministic tie-break for ETag 304), cap to limit ──
-  const merged = [...replyItems, ...alertItems, ...approvalItems, ...failedItems]
-    .map((item) => ({ item, ms: parseHubTimestamp(item.at) ?? -Infinity }))
-    .sort((a, b) => {
-      if (a.ms !== b.ms) return b.ms - a.ms;
-      if (a.item.at !== b.item.at) return a.item.at < b.item.at ? 1 : -1;
-      if (a.item.kind !== b.item.kind) return a.item.kind < b.item.kind ? -1 : 1;
-      return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
-    })
-    .slice(0, params.limit)
-    .map((entry) => entry.item);
+  // ── 5. Filter by optional `kind` or fair-slice across non-zero categories (#6158), deterministic newest-first ──
+  const selectedItems = selectNeedsYouItems(
+    {
+      reply: replyItems,
+      alert: alertItems,
+      approval: approvalItems,
+      failed_task: failedItems,
+    },
+    params.limit,
+    params.kind,
+  );
 
   const counts: NeedsYouCounts = {
     replies: repliesCount,
@@ -510,8 +616,9 @@ export function queryNeedsYou(
 
   return {
     ok: true,
+    ...(params.kind ? { kind: params.kind } : {}),
     total: counts.replies + counts.alerts + counts.approvals + counts.failed_tasks,
     counts,
-    items: merged,
+    items: selectedItems,
   };
 }
