@@ -43,6 +43,7 @@ import { noteModelAuthHealth } from "./model-auth-notify.js";
 import { numberedAliasInClause, parseAliasFilter } from "./alias-filter.js";
 import { createHash } from "node:crypto";
 import { activeNodeTokenIds, revokeNodeTokens } from "./node-token-identity.js";
+import { observeToolsCallRejections } from "./mcp-rejection-log.js";
 import { db, uuidv4, logTaskEvent, chainReplyToParent, hashToken, generateId, generateNetworkToken, syncScheduledRunForTask } from "./db.js";
 import { pgUtcTimestamptz } from "./db-adapter.js";
 import { sessionTaskOnDispatch } from "./session-task-on-dispatch.js";
@@ -9010,7 +9011,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   const caller: ToolCaller = callerTokenIsNetwork
     ? { kind: "node", tokenId: callerTokenId ?? null, networkId: enforceNetworkId ?? null, includeProtocol: listing.includeProtocol === true }
     : enforceUserId ? { kind: "user", includeProtocol: listing.includeProtocol === true } : { kind: "anonymous", why: "no_identity" };
-  scopeToolsList(server, listedToolFilter(caller));
+  const isToolListed = listedToolFilter(caller);
+  scopeToolsList(server, isToolListed);
+  // #5401: 观测 MCP tools/call 工具级拒绝并落一行脱敏结构化日志（不改响应体与 tools/list）。
+  observeToolsCallRejections(server, {
+    callerAlias,
+    callerTokenId: callerTokenId ?? null,
+    callerIdentityRejected: !!callerIdentityRejected,
+    networkId: enforceNetworkId ?? null,
+    isToolListed,
+  });
 }
 
 // ────────────────────────────────────────────────────────────────────
