@@ -1,7 +1,7 @@
 // Mirror of server/src/codex-config-flags.ts
 
 export const REASONING_EFFORT_VALUES = [
-  "none", "minimal", "low", "medium", "high", "xhigh",
+  "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
 ] as const;
 
 export type ModelReasoningEffort = (typeof REASONING_EFFORT_VALUES)[number];

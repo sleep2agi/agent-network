@@ -87,6 +87,7 @@ import {
   sanitizeCodexLoginProjection,
   type CodexLoginState,
 } from "./codex-login.js";
+import { projectCodexCatalog } from "./codex-catalog.js";
 import { listAdoptionCandidates, snapshotReportsAdoptionDiscovery } from "./adoption-candidates.js";
 import { restrictedMemberSeesFile, restrictedMemberAttachmentsDenied } from "./restricted-files.js";
 import { dmParticipantSeesFile, listDmThread, listDmThreads, sendHumanDm } from "./human-dm.js";
@@ -8783,10 +8784,14 @@ return Bun.serve({
         ...(snapshot.agy_login_capable === true ? { agy_login_capable: true } : {}),
         ...(() => {
           const codexProj = sanitizeCodexLoginProjection(snapshot);
+          const codexCat = projectCodexCatalog(snapshot);
           return {
             ...(codexProj.codex_login_capable === true ? { codex_login_capable: true } : {}),
             ...(codexProj.codex_login_state ? { codex_login_state: codexProj.codex_login_state } : {}),
             ...(codexProj.codex_account ? { codex_account: codexProj.codex_account } : {}),
+            ...(codexCat.codex_models ? { codex_models: codexCat.codex_models } : {}),
+            ...(codexCat.codex_model_efforts ? { codex_model_efforts: codexCat.codex_model_efforts } : {}),
+            ...(codexCat.codex_hot_config_capable === true ? { codex_hot_config_capable: true } : {}),
           };
         })(),
         ...sanitizeWorktreeMetadata(snapshot, { includeSourceRepo: canViewSourceRepo }),
@@ -9607,6 +9612,8 @@ return Bun.serve({
           agy_hot_model_capable: parsedSnapshot?.agy_hot_model_capable === true ? true : null,
           // #6135 (#6131 PR2) — Codex login capability, state, and Hub-re-masked account (present in both full and light=1).
           ...sanitizeCodexLoginProjection(parsedSnapshot),
+          // Codex dynamic model catalog + per-model reasoning efforts + hot-config capability.
+          ...projectCodexCatalog(parsedSnapshot, { light }),
           // #6022 —— agy 周额度与 5 小时剩余额度（严格白名单净化；非 agy 或老节点为 null）
           agy_quota: sanitizeAgyQuota(parsedSnapshot?.agy_quota),
           // #6046 —— OpenCode V2 会话上下文与用量快照（严格白名单净化；纯计数无正文/凭据，老节点为 null）
