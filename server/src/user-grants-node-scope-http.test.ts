@@ -128,6 +128,8 @@ describe("#3665 单节点读写的部门范围拦截", () => {
   });
 
   test("🔴 管理员被授了「仅某部门」：列表只剩该部门的节点（cc123 场景）", async () => {
+    const light = await call("GET", `/api/nodes?network_id=${net}&light=1`, scopedAdminToken);
+    expect(light.body.nodes.map((n: any) => n.node_id)).toEqual([devNode]);
     const r = await call("GET", `/api/nodes?network_id=${net}`, scopedAdminToken);
     expect(r.status).toBe(200);
     const ids = (r.body.nodes as any[]).map(n => n.node_id);
