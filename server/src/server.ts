@@ -67,6 +67,7 @@ import { addAgentNetworkScope, addHumanNetworkScope, addNetworkScope, addOwnTraf
 import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
 import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle-read.js";
+import { parseOrgLiveFlowQuery, queryOrgLiveFlow } from "./org-live-flow.js";
 import { listAdoptionCandidates, snapshotReportsAdoptionDiscovery } from "./adoption-candidates.js";
 import { restrictedMemberSeesFile, restrictedMemberAttachmentsDenied } from "./restricted-files.js";
 import { dmParticipantSeesFile, listDmThread, listDmThreads, sendHumanDm } from "./human-dm.js";
@@ -10188,6 +10189,16 @@ return Bun.serve({
       }
       const acked = ackOpenCodeV2ProviderRequest(nodeCaller, requestId, ackBody);
       return withCors(req, Response.json(acked.body, { status: acked.httpStatus, headers: noStore }));
+    }
+
+    // #6119 — Ultra-lightweight read-only live flow for Org Architecture Graph (ETag 304 + redacted previews + real deliverables + edge aggregation).
+    if (url.pathname === "/api/org/live-flow" && req.method === "GET") {
+      const parsed = parseOrgLiveFlowQuery(url.searchParams);
+      if (!parsed.ok) {
+        return withCors(req, Response.json({ ok: false, error: parsed.error }, { status: 400 }));
+      }
+      const payload = queryOrgLiveFlow(db, restScope, parsed.params);
+      return withCors(req, conditionalJson(req, payload, { cache: false }));
     }
 
     if (url.pathname === "/api/tasks") {
