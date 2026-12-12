@@ -71,6 +71,13 @@ import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle
 import { parseOrgLiveFlowQuery, queryOrgLiveFlow } from "./org-live-flow.js";
 import { parseNeedsYouQuery, queryNeedsYou } from "./needs-you.js";
 import {
+  clampProfileCardWaitMs,
+  getNodeProfileCard,
+  PERFORMANCE_MAX_BODY_BYTES,
+  PROFILE_CARD_LIVE_WAIT_DEFAULT_MS,
+  putNodePerformance,
+} from "./profile-card.js";
+import {
   clampCodexLoginWaitMs,
   CODEX_LOGIN_MAX_BODY_BYTES,
   CODEX_LOGIN_POLL_DEFAULT_WAIT_MS,
@@ -10335,6 +10342,81 @@ return Bun.serve({
       }
       const finalRes = readCodexLoginRequest(caller, nodeId, requestId);
       return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+    }
+
+    // #6140 — Digital Employee Feishu-style Profile Card (`GET /api/nodes/:node_id/profile-card`)
+    // & Performance storage (`PUT /api/nodes/:node_id/performance`).
+    const profileCardGet = url.pathname.match(/^\/api\/nodes\/([^/]+)\/profile-card$/);
+    if (profileCardGet && req.method === "GET") {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const headerScope = resolveRestNetworkScope(url.searchParams.get("network_id"), headerAuth, isAdmin);
+      let ref = "";
+      try {
+        ref = decodeURIComponent(profileCardGet[1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      if (!ref || ref.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      const waitMs = clampProfileCardWaitMs(url.searchParams.get("wait_ms"), PROFILE_CARD_LIVE_WAIT_DEFAULT_MS);
+      const refresh = url.searchParams.get("refresh") === "1";
+      const out = await getNodeProfileCard({
+        ref,
+        scope: headerScope,
+        refresh,
+        waitMs,
+        signal: req.signal,
+      });
+      return withCors(req, Response.json(out.body, { status: out.httpStatus, headers: noStore }));
+    }
+
+    const nodePerfPut = url.pathname.match(/^\/api\/nodes\/([^/]+)\/performance$/);
+    if (nodePerfPut && req.method === "PUT") {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      const headerScope = resolveRestNetworkScope(url.searchParams.get("network_id"), headerAuth, isAdmin);
+      let ref = "";
+      try {
+        ref = decodeURIComponent(nodePerfPut[1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      if (!ref || ref.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      const cl = Number(req.headers.get("content-length") ?? "");
+      if (Number.isFinite(cl) && cl > PERFORMANCE_MAX_BODY_BYTES) {
+        return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+      }
+      let rawBody: unknown;
+      try {
+        const rawText = await req.text();
+        if (Buffer.byteLength(rawText, "utf8") > PERFORMANCE_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        rawBody = rawText.trim() ? JSON.parse(rawText) : null;
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+      }
+      const out = putNodePerformance({
+        ref,
+        auth: headerAuth,
+        rawCredential,
+        isAdmin,
+        requestedNetworkId: url.searchParams.get("network_id"),
+        scope: headerScope,
+        networkRole: (networkId: string) => restCallerNetworkRole(headerAuth, networkId),
+        rawBody,
+        clientIp: getClientIP(req, server),
+      });
+      return withCors(req, Response.json(out.body, { status: out.httpStatus, headers: noStore }));
     }
 
     // #6119 — Ultra-lightweight read-only live flow for Org Architecture Graph (ETag 304 + redacted previews + real deliverables + edge aggregation).

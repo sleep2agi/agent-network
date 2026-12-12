@@ -1,6 +1,8 @@
 import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterChanged } from "./all-status-cache.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { isCodexLoginOp, sanitizeCodexLoginSnapshotInPlace, validateCodexLoginAckForStorage } from "./codex-login.js";
+import { sanitizeManagedProfileSnapshot } from "./managed-profile.js";
+import { cacheManagedProfileFromRules, indexManagedProfileEmployee, invalidateManagedProfileCache } from "./profile-card.js";
 import { sanitizeOpencodeUsage, type OpencodeUsageSnapshot } from "./opencode-usage-sanitize.js";
 import {
   extractPublicGitWorktreeLifecycleError,
@@ -1108,6 +1110,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         agy_quota: z.unknown().optional(),
         // #6046 —— OpenCode V2 会话上下文与用量快照（纯计数；白名单净化在 trustedConfigSnapshotForNode 中执行）
         opencode_usage: z.unknown().optional(),
+        // #6140 — Managed digital employee profile snapshot (sanitized in trustedConfigSnapshotForNode; compact z.unknown() keeps tools/list within budget)
+        managed_profile: z.unknown().optional(),
         // #5332 —— 回合控制能力位（客户端据此显不显示「停止 / 打断并发送 / 插话」）
         turn_interrupt_capable: z.boolean().optional().catch(undefined),
         turn_steer_capable: z.boolean().optional().catch(undefined),
@@ -5394,6 +5398,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           error: status === "failed" ? (ackError || "node reported failure without a reason") : null,
         });
       }
+      // #6140 — maintain bounded managed-profile rules cache on read/write acks.
+      if (req.op === "write" && finalStatus === "done") {
+        invalidateManagedProfileCache(req.network_id, req.node_id);
+      } else if (req.op === "read" && finalStatus === "done") {
+        cacheManagedProfileFromRules(req.network_id, req.node_id, exists === false ? null : finalContent);
+      }
       // #6070 — wake any long-polling REST clients immediately after DB commit.
       notifyRulesFileResult(requestId);
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, request_id: requestId, status: finalStatus }) }] };
@@ -9124,6 +9134,11 @@ export function trustedConfigSnapshotForNode(
   }
   sanitizeCodexLoginSnapshotInPlace(copy);
   sanitizeWorktreeSnapshotInPlace(copy);
+  if ("managed_profile" in copy) {
+    const cleanManagedProfile = sanitizeManagedProfileSnapshot(copy.managed_profile);
+    if (cleanManagedProfile) copy.managed_profile = cleanManagedProfile;
+    else delete copy.managed_profile;
+  }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(
       "SELECT bound_node_id FROM api_tokens WHERE token_id = ?1",
@@ -9261,6 +9276,10 @@ function upsertNodeIdentity(input: UpsertNodeWithSec1GuardInput): UpsertNodeOutc
     // hub create_node path never read → max_concurrent_children
     // backpressure was dead config + allowlist enforcement bypassed.
     const snap = trustedSnapshot as Record<string, unknown> | null;
+    const mpSnap = snap?.managed_profile as { employee_id?: unknown } | null | undefined;
+    if (typeof mpSnap?.employee_id === "string" && mpSnap.employee_id) {
+      indexManagedProfileEmployee(callerNet ?? "default", input.node_id, mpSnap.employee_id);
+    }
     const caps = (snap?.daemon_capabilities ?? null) as Record<string, unknown> | null;
     const runtimesRaw = caps?.runtimes_supported;
     const allowedRaw = caps?.allowed_secret_keys;
