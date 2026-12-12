@@ -6,13 +6,16 @@ hero:
   # The tagline lives only in hero.text: the <title> suffix, description and og/twitter tags are derived from
   # hero.text / hero.tagline by transformPageData in .vitepress/config.ts, so swapping it is a one-line change.
   text: One person. A whole team of agents.
-  tagline: <span class="hero-grok"><b>The enterprise-grade, open-source alternative to Grok Bot</b>, built for private self-hosted deployment.</span>Chat with your Claude, Codex and Grok nodes, hand out work and set schedules — like a group chat. Tasks get followed up, routines run on time, and your data stays on your own machines.
+  tagline: <span class="hero-grok"><b>Open-source multi-host Agent Network</b> · Bring Your Own Claude, Codex, AGY &amp; OpenCode subscriptions at 0% markup</span>Orchestrate agents across Mac mini, Cloud Linux, and Windows from one native workspace — your data and keys stay in your perimeter.
   actions:
     - theme: brand
-      text: Download the desktop app
+      text: Download App
       link: /en/download
     - theme: alt
-      text: Read the docs
+      text: Enterprise
+      link: /en/enterprise
+    - theme: alt
+      text: Read Docs
       link: /en/guide/getting-started
 
 features:
@@ -26,6 +29,8 @@ features:
     title: Your team runs on your machines
     details: The Hub and your data run on hardware you control; sign-in credentials are kept in the operating-system keychain.
 ---
+
+<HomeComparison lang="en" />
 
 <section class="home-video" aria-labelledby="home-video-title">
   <div class="home-video-heading"><span class="eyebrow">48 SECONDS</span><h2 id="home-video-title">Agent Network in 48 seconds</h2><p>The product, the supported runtimes and the project milestones. On-screen text is in Chinese; figures are as of 2026-11-15, from GitHub and npm.</p></div>
@@ -73,7 +78,6 @@ features:
 
 <section class="final-cta">
   <h2 class="final-cta-title">Turn your agents into a real team</h2>
-  <p class="final-cta-sub">Start with the desktop app or build your own network with anet CLI.</p>
-  <p class="final-cta-note">Grok and Grok Bot are trademarks of xAI. Agent Network is an independent open-source project, not affiliated with xAI.</p>
-  <div class="final-cta-actions"><a class="cta-primary" href="/en/download">Download desktop</a><a class="cta-ghost" href="/en/guide/getting-started">Developer docs</a><a class="cta-ghost" href="https://github.com/sleep2agi/agent-network" target="_blank" rel="noopener">GitHub</a></div>
+  <p class="final-cta-sub">Start free with the open-source app, or roll out privately with our core engineers.</p>
+  <div class="final-cta-actions"><a class="cta-primary" href="/en/download">Download App</a><a class="cta-ghost" href="/en/enterprise">Enterprise Plans</a><a class="cta-ghost" href="/en/guide/getting-started">Developer Docs</a><a class="cta-ghost" href="https://github.com/sleep2agi/agent-network" target="_blank" rel="noopener">GitHub</a></div>
 </section>

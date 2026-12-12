@@ -3,6 +3,9 @@ import Layout from './Layout.vue'
 import PublicSkillHub from './PublicSkillHub.vue'
 import DownloadCatalog from './components/DownloadCatalog.vue'
 import HomeRuntimes from './components/HomeRuntimes.vue'
+import HeroInteractiveDemo from './components/HeroInteractiveDemo.vue'
+import HomeComparison from './components/HomeComparison.vue'
+import EnterprisePage from './components/EnterprisePage.vue'
 import './custom.css'
 
 export default {
@@ -12,5 +15,8 @@ export default {
     app.component('PublicSkillHub', PublicSkillHub)
     app.component('DownloadCatalog', DownloadCatalog)
     app.component('HomeRuntimes', HomeRuntimes)
+    app.component('HeroInteractiveDemo', HeroInteractiveDemo)
+    app.component('HomeComparison', HomeComparison)
+    app.component('EnterprisePage', EnterprisePage)
   },
 }

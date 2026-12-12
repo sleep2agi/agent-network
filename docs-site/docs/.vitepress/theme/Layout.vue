@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import DefaultTheme from 'vitepress/theme'
 import HeroBackdrop from './components/HeroBackdrop.vue'
-import HeroLive from './components/HeroLive.vue'
+import HeroInteractiveDemo from './components/HeroInteractiveDemo.vue'
 import { useData } from 'vitepress'
 import SelectionReporter from './SelectionReporter.vue'
 import HomeFx from './components/HomeFx.vue'
@@ -17,8 +17,8 @@ const onDownloadPage = () => /(^|\/)download\.md$/.test(page.value.relativePath)
     <template #home-hero-before>
       <HeroBackdrop />
     </template>
-    <template #home-hero-image>
-      <HeroLive :lang="lang.startsWith('en') ? 'en' : 'zh'" />
+    <template #home-hero-after>
+      <HeroInteractiveDemo :lang="lang.startsWith('en') ? 'en' : 'zh'" />
     </template>
     <template #layout-bottom>
       <p v-if="!onDownloadPage()" class="site-download-foot">

@@ -1604,3 +1604,44 @@
 .VPHero .tagline .hero-grok { display: block; margin-bottom: 10px; color: var(--vp-c-text-1); font-weight: 600; font-size: 1.12em; }
 .VPHero .tagline .hero-grok b { font-weight: 800; background: linear-gradient(110deg, #1554be, #3b7be6 45%, #1fb5d6); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .dark .VPHero .tagline .hero-grok b { background: linear-gradient(110deg, #3b7be6, #7ae9ff 55%, #38e0d0); -webkit-background-clip: text; background-clip: text; }
+
+/* ---------- #6132 Centered Apple/Linear Hero above Interactive Demo ---------- */
+.VPHero:not(.has-image) {
+  padding-top: 64px !important;
+  padding-bottom: 20px !important;
+}
+.VPHero:not(.has-image) .container {
+  justify-content: center !important;
+}
+.VPHero:not(.has-image) .main {
+  width: 100% !important;
+  max-width: 820px !important;
+  margin: 0 auto !important;
+  text-align: center !important;
+}
+.VPHero:not(.has-image) .name,
+.VPHero:not(.has-image) .text,
+.VPHero:not(.has-image) .tagline {
+  margin-left: auto !important;
+  margin-right: auto !important;
+  max-width: 740px !important;
+}
+.VPHero:not(.has-image) .name {
+  font-size: clamp(2.2rem, 4.8vw, 3.6rem) !important;
+}
+.VPHero:not(.has-image) .text {
+  font-size: clamp(1.45rem, 2.9vw, 2.25rem) !important;
+}
+.VPHero:not(.has-image) .tagline {
+  margin-top: 14px !important;
+  font-size: 1rem !important;
+}
+.VPHero:not(.has-image) .actions {
+  justify-content: center !important;
+  margin-top: 22px !important;
+}
+@media (max-width: 720px) {
+  .VPHero:not(.has-image) {
+    padding-top: 40px !important;
+  }
+}
