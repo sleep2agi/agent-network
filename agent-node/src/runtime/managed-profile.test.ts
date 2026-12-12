@@ -178,6 +178,45 @@ describe("parseManagedProfile — #6140 contract", () => {
     expect(sysParsed!.category_label).toBe("系统编");
   });
 
+  test("handles `### 明确不做什么`, `- **不做什么**：`, standalone bold labels, and `人类直属管理`", () => {
+    const headingVariant = `<!-- ANET_MANAGED_PROFILE_BEGIN rev=1 employee_id=DE-VAR-0002 -->
+## 1. 身份与编制
+- **数字工号**：\`DE-VAR-0002\`
+- **标准岗位名**：\`总控负责人\`
+- **编制类别**：DE（业务/职能正式编）
+- **双责任人**：人类主管 \`human_owner\` ｜ 上级 \`人类直属管理\`
+## 2. 岗位使命与职责边界
+- **核心使命**：端到端负责团队交付。
+### 你负责（做什么）
+1. 拆解季度目标
+2. 审核发布质量
+### 明确不做什么
+1. 禁止绕过评审直接合并
+2. 禁止输出任何密钥明文
+<!-- ANET_MANAGED_PROFILE_END -->`;
+
+    const parsedHeading = parseManagedProfile(headingVariant);
+    expect(parsedHeading).not.toBeNull();
+    expect(parsedHeading!.supervisor_emp_id).toBeNull();
+    expect(parsedHeading!.supervisor_alias).toBeNull();
+    expect(parsedHeading!.dos).toEqual(["拆解季度目标", "审核发布质量"]);
+    expect(parsedHeading!.donts).toEqual(["禁止绕过评审直接合并", "禁止输出任何密钥明文"]);
+
+    const bulletVariant = headingVariant
+      .replace("### 你负责（做什么）", "- **做什么**：")
+      .replace("### 明确不做什么", "- **不做什么**：");
+    const parsedBullet = parseManagedProfile(bulletVariant);
+    expect(parsedBullet!.dos).toEqual(["拆解季度目标", "审核发布质量"]);
+    expect(parsedBullet!.donts).toEqual(["禁止绕过评审直接合并", "禁止输出任何密钥明文"]);
+
+    const boldVariant = headingVariant
+      .replace("### 你负责（做什么）", "**你负责（做什么）**：")
+      .replace("### 明确不做什么", "**显式边界（明确不做什么）**：");
+    const parsedBold = parseManagedProfile(boldVariant);
+    expect(parsedBold!.dos).toEqual(["拆解季度目标", "审核发布质量"]);
+    expect(parsedBold!.donts).toEqual(["禁止绕过评审直接合并", "禁止输出任何密钥明文"]);
+  });
+
   test("returns null on absent, malformed, or empty managed blocks", () => {
     expect(parseManagedProfile("")).toBeNull();
     expect(parseManagedProfile("# Regular AGENTS.md\nNo managed profile here.\n")).toBeNull();

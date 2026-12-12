@@ -106,9 +106,55 @@ function extractBacktickOrRaw(raw: string): string {
   return stripOuterBackticks(raw);
 }
 
+const DIRECT_HUMAN_SUPERVISOR_RE = /^(?:人类直属管理|人类直接汇报|人类主管|人类直属|无|无上级|暂无|none|n\/a|-|—|null)$/i;
+
 function isEmptyPlaceholder(value: string): boolean {
-  const lower = value.trim().toLowerCase();
-  return lower === "" || lower === "无" || lower === "暂无" || lower === "-" || lower === "—" || lower === "none" || lower === "n/a" || lower === "null";
+  return DIRECT_HUMAN_SUPERVISOR_RE.test(value.trim()) || value.trim() === "";
+}
+
+/**
+ * Classify a Section 2 sub-heading or bullet label into `mission` / `dos` / `donts`.
+ * IMPORTANT: `donts` MUST be checked before `dos` so labels like
+ * `显式边界（明确不做什么）` / `明确不做什么` / `不做什么` never match `做什么`.
+ */
+function classifySection2Label(label: string): "mission" | "dos" | "donts" | null {
+  const normalized = label.trim();
+  if (!normalized) return null;
+  if (normalized.includes("核心使命") || normalized.includes("使命")) return "mission";
+  if (
+    normalized.includes("显式边界") ||
+    normalized.includes("明确不做什么") ||
+    normalized.includes("不做什么") ||
+    normalized.includes("明确不做") ||
+    normalized.includes("不负责") ||
+    normalized.includes("边界")
+  ) {
+    return "donts";
+  }
+  if (
+    normalized.includes("你负责") ||
+    normalized.includes("主要职责") ||
+    normalized.includes("职责") ||
+    normalized.includes("做什么")
+  ) {
+    return "dos";
+  }
+  return null;
+}
+
+function parseSection2SubHeading(trimmedLine: string): { kind: "mission" | "dos" | "donts"; value: string } | null {
+  const hMatch = /^#{3,6}\s+(.+)$/.exec(trimmedLine);
+  if (hMatch) {
+    const heading = hMatch[1].replace(/[：:]\s*$/, "").replace(/\*\*/g, "").trim();
+    const kind = classifySection2Label(heading);
+    return kind ? { kind, value: "" } : null;
+  }
+  const boldMatch = /^\*\*([^*]{1,80})\*\*\s*[：:]?\s*(.*)$/.exec(trimmedLine);
+  if (boldMatch) {
+    const kind = classifySection2Label(boldMatch[1]);
+    return kind ? { kind, value: boldMatch[2].trim() } : null;
+  }
+  return null;
 }
 
 function stripBulletPrefix(line: string): string {
@@ -250,35 +296,39 @@ export function parseManagedProfile(content: string): ManagedProfileSnapshot | n
   let mission: string | null = null;
   const dos: string[] = [];
   const donts: string[] = [];
-  let activeList: "dos" | "donts" | null = null;
+  let activeList: "mission" | "dos" | "donts" | null = null;
+  const applySection2Inline = (kind: "mission" | "dos" | "donts", value: string): void => {
+    if (!value) return;
+    if (kind === "mission") {
+      mission = sanitizeNullable(value, MAX_LONG_LEN);
+    } else if (kind === "dos" && dos.length < MAX_LIST_ITEMS) {
+      const inlineItem = sanitizeNullable(value, MAX_LIST_ITEM_LEN);
+      if (inlineItem) dos.push(inlineItem);
+    } else if (kind === "donts" && donts.length < MAX_LIST_ITEMS) {
+      const inlineItem = sanitizeNullable(value, MAX_LIST_ITEM_LEN);
+      if (inlineItem) donts.push(inlineItem);
+    }
+  };
 
   for (const line of sections.get(2) ?? []) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
+    const subHeading = parseSection2SubHeading(trimmed);
+    if (subHeading) {
+      activeList = subHeading.kind;
+      applySection2Inline(subHeading.kind, subHeading.value);
+      continue;
+    }
+
     // Top-level bullet (0 or 1 leading spaces) switches sub-section.
     const isTopLevelBullet = /^\s{0,1}[-*•]\s*(?:\*\*)?/.test(line);
     const kv = isTopLevelBullet ? parseLabeledBullet(line) : null;
     if (kv) {
-      if (kv.label.includes("核心使命") || kv.label === "使命") {
-        activeList = null;
-        mission = sanitizeNullable(kv.value, MAX_LONG_LEN);
-        continue;
-      }
-      if (kv.label.includes("显式边界") || kv.label.includes("不做什么") || kv.label.includes("不负责")) {
-        activeList = "donts";
-        if (kv.value && donts.length < MAX_LIST_ITEMS) {
-          const inlineItem = sanitizeNullable(kv.value, MAX_LIST_ITEM_LEN);
-          if (inlineItem) donts.push(inlineItem);
-        }
-        continue;
-      }
-      if (kv.label.includes("你负责") || kv.label.includes("做什么")) {
-        activeList = "dos";
-        if (kv.value && dos.length < MAX_LIST_ITEMS) {
-          const inlineItem = sanitizeNullable(kv.value, MAX_LIST_ITEM_LEN);
-          if (inlineItem) dos.push(inlineItem);
-        }
+      const kind = classifySection2Label(kv.label);
+      if (kind) {
+        activeList = kind;
+        applySection2Inline(kind, kv.value);
         continue;
       }
       activeList = null;
@@ -291,6 +341,9 @@ export function parseManagedProfile(content: string): ManagedProfileSnapshot | n
     } else if (activeList === "donts" && donts.length < MAX_LIST_ITEMS) {
       const item = sanitizeNullable(stripBulletPrefix(trimmed), MAX_LIST_ITEM_LEN);
       if (item) donts.push(item);
+    } else if (activeList === "mission") {
+      const extra = sanitizeNullable(stripBulletPrefix(trimmed), MAX_LONG_LEN);
+      if (extra) mission = sanitizeNullable(mission ? `${mission} ${extra}` : extra, MAX_LONG_LEN);
     }
   }
 
