@@ -14,6 +14,8 @@ export const configSchema = {
     alias: { type: "string", description: "This node's alias on the hub (env ANET_ALIAS)" },
     networkId: { type: "string", description: "Network id; optional for single-network tokens (env ANET_NETWORK_ID)" },
     tokenFile: { type: "string", description: "Path to a file holding the ntok_ node token, mode 0600 (env ANET_NODE_TOKEN_FILE). Alternatively set ANET_NODE_TOKEN." },
+    nodeId: { type: "string", description: "Stable Hub node_id; generated and persisted when omitted (env ANET_NODE_ID)." },
+    projectDir: { type: "string", description: "Project directory exposed to the ANet App; defaults to process.cwd() (env ANET_PROJECT_DIR)." },
     ledgerPath: { type: "string", description: "Where to keep the replied-task ledger (env DSH_COMMHUB_LEDGER; default ~/.dsh-commhub/<alias>/ledger.json)" },
     heartbeatMs: { type: "number", description: "report_status interval, default 30000" },
     pollMs: { type: "number", description: "Fallback inbox poll interval, default 60000" },
@@ -43,6 +45,8 @@ export function resolveConfig(config = {}, env = process.env) {
   const networkId = config.networkId ?? env.ANET_NETWORK_ID;
   const tokenFile = config.tokenFile ?? env.ANET_NODE_TOKEN_FILE;
   const token = tokenFile ? readTokenFile(tokenFile) : env.ANET_NODE_TOKEN;
+  const nodeId = config.nodeId ?? env.ANET_NODE_ID;
+  const projectDir = config.projectDir ?? env.ANET_PROJECT_DIR;
   if (!hub) throw new ConfigError("hub is required (config.hub or ANET_HUB)");
   if (!alias) throw new ConfigError("alias is required (config.alias or ANET_ALIAS)");
   if (!token) throw new ConfigError("node token is required (ANET_NODE_TOKEN or tokenFile)");
@@ -51,6 +55,8 @@ export function resolveConfig(config = {}, env = process.env) {
   const num = (v, d) => (typeof v === "number" && v > 0 ? v : d);
   return {
     hub, alias, networkId, token, ledgerPath,
+    nodeId: typeof nodeId === "string" && nodeId.trim() ? nodeId.trim() : undefined,
+    projectDir: typeof projectDir === "string" && projectDir.trim() ? projectDir.trim() : process.cwd(),
     heartbeatMs: num(config.heartbeatMs, 30_000),
     pollMs: num(config.pollMs, 60_000),
     turnTimeoutMs: num(config.turnTimeoutMs, 30 * 60_000),

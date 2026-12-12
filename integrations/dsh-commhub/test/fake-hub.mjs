@@ -8,7 +8,11 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
   const statuses = [];         // report_status args
   const calls = [];            // tool names in order
   const sent = [];             // send_task/send_message args
+  const configUpdates = [];    // ack_config_update args
+  const rulesAcks = [];        // ack_rules_file_request args
   const sseClients = new Set();
+  let pendingConfigUpdate = null;
+  let pendingRulesRequest = null;
   let replyFailuresLeft = failReplyTimes;
   let seq = 0;
 
@@ -31,6 +35,10 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
       return { ok: true, message_id: `m${++seq}` };
     },
     get_all_status: () => ({ ok: true, sessions: [{ alias: "peer-a", status: "idle", agent: "agent-node:claude" }] }),
+    get_config_update: () => { const update = pendingConfigUpdate; pendingConfigUpdate = null; return { ok: true, update }; },
+    ack_config_update: (a) => { configUpdates.push(a); return { ok: true }; },
+    get_rules_file_request: () => { const request = pendingRulesRequest; pendingRulesRequest = null; return { ok: true, request }; },
+    ack_rules_file_request: (a) => { rulesAcks.push(a); return { ok: true }; },
   };
 
   const server = createServer(async (req, res) => {
@@ -65,7 +73,15 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
   const url = `http://127.0.0.1:${server.address().port}`;
 
   return {
-    url, token, inbox, replies, statuses, calls, sent,
+    url, token, inbox, replies, statuses, calls, sent, configUpdates, rulesAcks,
+    addConfigUpdate(update) {
+      pendingConfigUpdate = update;
+      push({ type: "config_update", update_id: update.update_id });
+    },
+    addRulesFileRequest(request) {
+      pendingRulesRequest = request;
+      push({ type: "rules_file", request_id: request.request_id });
+    },
     addTask(content, from = "peer-a") {
       const id = `task-${++seq}`;
       inbox.push({ id, type: "task", task_id: id, from_session: from, content, acked: false });

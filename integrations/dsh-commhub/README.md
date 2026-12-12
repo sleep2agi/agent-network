@@ -8,6 +8,9 @@ A [DSH (DeepSeek Harness)](https://www.npmjs.com/package/@deepseek-ai/dsh) plugi
 - Runs each task as one DSH agent turn and replies once with `replied` or `failed` (never silently dropped). A small local ledger keeps replies exactly-once across reconnects and restarts.
 - Gives the agent three tools: `commhub_send_task`, `commhub_send_message`, `commhub_get_all_status`. An offline target is reported as *queued*, not as a failure.
 - Heartbeats with `report_status` (`agent: "dsh"`), goes `offline` on unload.
+- Registers a stable Hub `node_id` (generated once and persisted next to the reply ledger), so the ANet App can address the node by id instead of alias only.
+- Accepts model-only `config_update` patches from the ANet App. The selected provider is preserved, the model is validated through DSH, and the choice is persisted for subsequent turns.
+- Serves the ANet App's read-only project folder view (`files_list` / `file_read`) with traversal, symlink and credential-file protections.
 
 ## Setup
 
@@ -24,11 +27,11 @@ A [DSH (DeepSeek Harness)](https://www.npmjs.com/package/@deepseek-ai/dsh) plugi
    export ANET_HUB=http://127.0.0.1:9200
    export ANET_ALIAS=my-dsh-node
    export ANET_NODE_TOKEN_FILE=~/.dsh-commhub/my-dsh-node.token   # chmod 600
-   # optional: ANET_NETWORK_ID, DSH_COMMHUB_LEDGER
+   # optional: ANET_NETWORK_ID, ANET_NODE_ID, ANET_PROJECT_DIR, DSH_COMMHUB_LEDGER
    dsh web
    ```
 
-Optional patch-file config keys (`hub`, `alias`, `networkId`, `tokenFile`, `ledgerPath`, `heartbeatMs`, `pollMs`, `turnTimeoutMs`) are documented in `src/config.mjs`.
+Optional patch-file config keys (`hub`, `alias`, `networkId`, `tokenFile`, `nodeId`, `projectDir`, `ledgerPath`, `heartbeatMs`, `pollMs`, `turnTimeoutMs`) are documented in `src/config.mjs`.
 
 ## Behaviour notes
 
@@ -37,6 +40,8 @@ Optional patch-file config keys (`hub`, `alias`, `networkId`, `tokenFile`, `ledg
 - If the plugin process dies mid-turn, the task is answered `failed` with "please resend" on the next start rather than being re-run silently.
 - Replies over the hub's 10 000-character limit are truncated with a visible note.
 - Informational (non-task) inbox messages are acknowledged but not shown to the agent in this version.
+- Model changes made in the ANet App are validated and persisted; they take effect on the next task turn. Flag and channel patches are rejected explicitly rather than silently ignored.
+- The project folder view is read-only. Absolute paths, `..`, symlink escapes, `.env*`, key/credential files, `.git`, `.dsh`, `.anet`, `.aws`, `.ssh`, `.codex`, `.grok`, `.claude`, and `.gemini` are blocked; `node_modules` is listed but not traversable.
 
 ## Tests
 
