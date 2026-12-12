@@ -1,6 +1,14 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { db } from "./db.js";
 import { parseStoredTags } from "./node-attrs-validate.js";
+import { isLightNodeList } from "./node-list-query.js";
+
+test("#5367: light requires an explicit list opt-in, never an identity filter", () => {
+  expect(isLightNodeList("GET", new URLSearchParams("network_id=a&light=1"))).toBe(true);
+  for (const query of ["", "light=0", "light=true", "light=1&alias=a", "light=1&node_id=n", "light=1&alias="]) {
+    expect(isLightNodeList("GET", new URLSearchParams(query))).toBe(false);
+  }
+});
 
 // Regression test for SELECT * fragility on GET /api/nodes.
 //

@@ -21,10 +21,8 @@ let hub: any = null;
 let token = "";
 let db: any;
 
-const H = () => ({ Authorization: `Bearer ${token}` });
-
-async function getJson(path: string, etag?: string) {
-  const headers: Record<string, string> = H();
+async function getJson(path: string, etag?: string, asToken = token) {
+  const headers: Record<string, string> = { Authorization: `Bearer ${asToken}` };
   if (etag) headers["If-None-Match"] = etag;
   const res = await fetch(`${BASE}${path}`, { headers });
   const text = await res.text();
@@ -53,6 +51,81 @@ beforeAll(async () => {
 afterAll(() => {
   try { hub?.stop?.(true); } catch {}
   try { rmSync(DIR, { recursive: true, force: true }); } catch {}
+});
+
+describe("#5367 /api/nodes light lists and private validators", () => {
+  const path = "/api/nodes?network_id=net_c";
+  const snapshot = {
+    role: "node", flags: { opencodeGeneration: "v2", opencodeMode: "copresence" },
+    opencode_catalog: ["provider/model"], opencode_catalog_variants: ["provider/model=high"],
+    opencode_agents: ["build"], agy_models: ["model"], opencode_agent_current: "build",
+    opencode_catalog_seen_at: "2026-12-01T12:00:00Z", opencode_agents_seen_at: "2026-12-01T12:00:00Z",
+  };
+  const insert = (id: string, net: string, snap: unknown) => db.run(
+    `INSERT INTO nodes (node_id,node_name,alias,runtime,model,network_id,config_snapshot)
+     VALUES (?1,?1,?1,'opencode-sdk','provider/model',?2,?3)`, [id, net, JSON.stringify(snap)]);
+
+  test("light omits exactly four arrays; alias and node_id retain full detail", async () => {
+    insert("catalog_node", "net_c", snapshot);
+    const full = await getJson(path);
+    expect(full.status).toBe(200);
+    const row = full.body.nodes.find((n: any) => n.node_id === "catalog_node");
+    expect(row).not.toHaveProperty("config_snapshot");
+    const expected = { ...row };
+    for (const key of ["opencode_catalog", "opencode_catalog_variants", "opencode_agents", "agy_models"] as const) {
+      expect(row[key]).toEqual(snapshot[key]);
+      delete expected[key];
+    }
+    const light = await getJson(`${path}&light=1`, full.etag!);
+    expect(light.status).toBe(200);
+    expect(light.etag).not.toBe(full.etag);
+    expect(light.body.nodes.find((n: any) => n.node_id === "catalog_node")).toEqual(expected);
+    expect(expected.opencode_catalog_state).toBe("reported");
+    expect(expected.opencode_generation).toBe("v2");
+    for (const param of ["alias", "node_id"]) {
+      const detail = await getJson(`${path}&light=1&${param}=catalog_node`);
+      expect(detail.body.nodes).toEqual([row]);
+    }
+  });
+
+  test("304 is empty; visible changes invalidate both views; another network stays out", async () => {
+    const { register } = await import("./auth.js");
+    const other = register(`other_${Date.now()}`, PW);
+    insert("other_node", other.network_id!, snapshot);
+    insert("etag_node", "net_c", { opencode_catalog: [] });
+    for (const suffix of ["", "&light=1"]) {
+      const url = path + suffix;
+      const current = await getJson(url);
+      expect(current.etag).toBeTruthy();
+      expect(current.text).not.toContain("other_node");
+      expect(current.body.nodes.find((n: any) => n.node_id === "etag_node").opencode_catalog_state).toBe("reported_empty");
+      const hit = await getJson(url, current.etag!);
+      expect(hit.status).toBe(304);
+      expect(hit.etag).toBe(current.etag);
+      expect(hit.text).toBe("");
+      db.run("UPDATE nodes SET model = ?1 WHERE node_id = 'etag_node'", [suffix ? "model-b" : "model-a"]);
+      const changed = await getJson(url, current.etag!);
+      expect(changed.status).toBe(200);
+      expect(changed.etag).not.toBe(current.etag);
+    }
+  });
+
+  test("447-node synthetic list: compare uncompressed UTF-8 response bytes", async () => {
+    const { register } = await import("./auth.js");
+    const fixture = register(`fixture_${Date.now()}`, PW);
+    const models = Array.from({ length: 50 }, (_, i) => `provider/example-model-${i}`);
+    const catalog = { ...snapshot, opencode_catalog: models,
+      opencode_catalog_variants: models.map(m => `${m}=low,medium,high`) };
+    for (let i = 0; i < 447; i++) insert(`fixture_${i}`, fixture.network_id!, i < 160 ? catalog : {});
+    const url = `/api/nodes?network_id=${fixture.network_id}`;
+    const full = await getJson(url, undefined, fixture.token!);
+    const light = await getJson(`${url}&light=1`, undefined, fixture.token!);
+    expect(full.body.count).toBe(447);
+    expect(light.body.count).toBe(447);
+    const bytes = Buffer.byteLength(full.text), slim = Buffer.byteLength(light.text);
+    expect(bytes - slim).toBeGreaterThan(500_000);
+    console.log(`#5367 nodes=447 full_bytes=${bytes} light_bytes=${slim}`);
+  }, 30_000);
 });
 
 describe("/api/tasks 条件请求（入站 to_name / 出站 from_name）", () => {

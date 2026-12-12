@@ -178,6 +178,7 @@ describe("restricted member with NO grants sees no agents (one test per path)", 
   });
   test("GET /api/nodes", async () => {
     expect((await get(aliceToken, `/api/nodes?network_id=${NET}`)).body.nodes).toEqual([]);
+    expect((await get(aliceToken, `/api/nodes?network_id=${NET}&light=1`)).body.nodes).toEqual([]);
     expect((await get(aliceToken, `/api/nodes?node_id=${X.node}`)).body.nodes).toEqual([]);
   });
   test("GET /api/servers, /api/stats, /api/completions, /api/host-supervisors", async () => {
@@ -331,6 +332,19 @@ describe("granted member sees and messages ONLY what was granted", () => {
     expect(aliases((await get(aliceToken, `/api/status?network_id=${NET}`)).body.sessions)).toEqual([X.alias, Y.alias]);
     expect(aliases((await get(aliceToken, `/api/nodes?network_id=${NET}`)).body.nodes)).toEqual([X.alias, Y.alias]);
     expect((await get(aliceToken, `/api/nodes?node_id=${Z.node}`)).body.nodes).toEqual([]);
+  });
+  test("#5367 / #563: an owner's ETag cannot bypass agent grants in either projection", async () => {
+    for (const suffix of ["", "&light=1"]) {
+      const url = `${BASE}/api/nodes?network_id=${NET}${suffix}`;
+      const owner = await fetch(url, { headers: auth(adminToken) });
+      const tag = owner.headers.get("etag");
+      expect(tag).toBeTruthy();
+      expect(aliases((await owner.json()).nodes)).toContain(Z.alias);
+      const restricted = await fetch(url, { headers: { ...auth(aliceToken), "If-None-Match": tag! } });
+      expect(restricted.status).toBe(200);
+      expect(restricted.headers.get("etag")).not.toBe(tag);
+      expect(aliases((await restricted.json()).nodes)).toEqual([X.alias, Y.alias]);
+    }
   });
   test("MCP get_all_status shows X and Y only; summary counts only them", async () => {
     const r = await tool(aliceToken, "get_all_status", { network_id: NET });

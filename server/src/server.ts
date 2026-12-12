@@ -83,6 +83,7 @@ import { abortRename, cleanupCommittedRenameSessions, commitRename, prepareRenam
 import { sharedSendDedup, buildDuplicateSendPayload } from "./send_dedup.js";
 import { clientRequestIdFromMeta, idempotentTaskId, idempotentTaskMatches, type StoredIdempotentTask } from "./task-idempotency.js";
 import { getLoginClientIp, normalizePeerIp, sharedLoginFailureLockout, sharedLoginIpRateLimiter } from "./auth_login_guard.js";
+import { isLightNodeList } from "./node-list-query.js";
 import {
   FILE_ID_REGEX,
   MAX_REMOTE_UPLOAD_BYTES,
@@ -9185,6 +9186,8 @@ return Bun.serve({
     if (url.pathname === "/api/nodes") {
       const nodeId = url.searchParams.get("node_id");
       const alias = url.searchParams.get("alias");
+      // #5367: only opt-in lists omit catalogs. Detail callers need model/agent choices.
+      const light = isLightNodeList(req.method, url.searchParams);
       // `config_snapshot` SELECTed ONLY to extract the daemon `role` field
       // for dashboard discovery — full snapshot is NOT broadcast (would
       // re-introduce the #312 SELECT * fragility). Mapping step pulls
@@ -9455,7 +9458,8 @@ return Bun.serve({
           role = parsed?.role ?? null;
           const raw = parsed?.opencode_catalog;
           if (Array.isArray(raw) && raw.every((m: unknown) => typeof m === "string" && m.length <= 400)) {
-            opencodeCatalog = raw.slice(0, 400);
+            // Keep the validated length for catalog_state even when omitting the array.
+            opencodeCatalog = light ? raw : raw.slice(0, 400);
             // #3144 —— 目录是**快照**：51 个模型是刚才采集的还是三周前的，
             // 读的人此前分不出（`last_seen_at` 是节点心跳，不是采集时刻）。
             // 这里只做**投影**：daemon 报了 `opencode_catalog_seen_at` 就带出来，
@@ -9465,7 +9469,7 @@ return Bun.serve({
               typeof seen === "string" && seen.length > 0 && seen.length <= 40 ? seen : null;
             // admin 2026-11-11 —— 每个模型的思考档位（`provider/model=a,b,c`），只做投影。
             const rawVariants = parsed?.opencode_catalog_variants;
-            if (Array.isArray(rawVariants) && rawVariants.every((v: unknown) => typeof v === "string" && v.length <= 600)) {
+            if (!light && Array.isArray(rawVariants) && rawVariants.every((v: unknown) => typeof v === "string" && v.length <= 600)) {
               opencodeCatalogVariants = rawVariants.slice(0, 400);
             }
           }
@@ -9476,7 +9480,7 @@ return Bun.serve({
           // #4150-Build — agents this node's server exposes; [] means none configured.
           const rawAgents = parsed?.opencode_agents;
           if (Array.isArray(rawAgents) && rawAgents.every((a: unknown) => typeof a === "string" && a.length <= 200)) {
-            opencodeAgents = rawAgents.slice(0, 200);
+            if (!light) opencodeAgents = rawAgents.slice(0, 200);
             const seenAgents = parsed?.opencode_agents_seen_at;
             opencodeAgentsSeenAt = typeof seenAgents === "string" && seenAgents.length > 0 && seenAgents.length <= 40 ? seenAgents : null;
           }
@@ -9534,7 +9538,7 @@ return Bun.serve({
           turn_interrupt_capable: typeof parsedSnapshot?.turn_interrupt_capable === "boolean" ? parsedSnapshot.turn_interrupt_capable : null,
           turn_steer_capable: typeof parsedSnapshot?.turn_steer_capable === "boolean" ? parsedSnapshot.turn_steer_capable : null,
           // #5321 —— agy 模型清单 / 登录状态（只读投影；只对 antigravity 节点有意义，其它 runtime 为 null）
-          agy_models: Array.isArray(parsedSnapshot?.agy_models)
+          agy_models: light ? undefined : Array.isArray(parsedSnapshot?.agy_models)
             ? parsedSnapshot.agy_models.filter((m: unknown) => typeof m === "string" && m.length > 0 && m.length <= 200).slice(0, 200)
             : null,
           agy_login_state: parsedSnapshot?.agy_login_state === "logged_in" || parsedSnapshot?.agy_login_state === "needs_login"
@@ -9563,15 +9567,15 @@ return Bun.serve({
           tags: parseStoredTags(r.tags),
           attrs_revision: Number(r.attrs_revision ?? 0),
           role,
-          opencode_catalog: opencodeCatalog,
+          opencode_catalog: light ? undefined : opencodeCatalog,
           opencode_catalog_state: opencodeCatalogState,
-          opencode_agents: opencodeAgents,
+          opencode_agents: light ? undefined : opencodeAgents,
           opencode_agent_current: opencodeAgentCurrent,
           opencode_agent_config_capable: opencodeAgentConfigCapable,
           opencode_agents_seen_at: opencodeAgentsSeenAt,
           // 见上：null 表示 daemon 未上报；非 null 是它自己给的采集时刻
           opencode_catalog_seen_at: opencodeCatalogSeenAt,
-          opencode_catalog_variants: opencodeCatalogVariants,
+          opencode_catalog_variants: light ? undefined : opencodeCatalogVariants,
           opencode_generation: opencodeGeneration,
           opencode_mode: opencodeMode,
           opencode_server: opencodeServer,
@@ -9692,7 +9696,9 @@ return Bun.serve({
           canUserManageNode(scope, r.department_id ?? null)
           || (!restAuth.networkId && !!r.created_by_grant_by && r.created_by_grant_by === restAuth.userId));
       })();
-      return withCors(req, Response.json({ ok: true, nodes: scopedRows, count: scopedRows.length }));
+      // Hash only the caller's final authorized representation, after department filtering.
+      const payload = { ok: true, nodes: scopedRows, count: scopedRows.length };
+      return withCors(req, req.method === "GET" ? conditionalJson(req, payload, { cache: false }) : Response.json(payload));
     }
 
     // ── REST: recall an un-answered task (#5502) ──
