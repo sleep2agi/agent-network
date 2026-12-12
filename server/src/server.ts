@@ -68,6 +68,7 @@ import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
 import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle-read.js";
 import { parseOrgLiveFlowQuery, queryOrgLiveFlow } from "./org-live-flow.js";
+import { parseNeedsYouQuery, queryNeedsYou } from "./needs-you.js";
 import { listAdoptionCandidates, snapshotReportsAdoptionDiscovery } from "./adoption-candidates.js";
 import { restrictedMemberSeesFile, restrictedMemberAttachmentsDenied } from "./restricted-files.js";
 import { dmParticipantSeesFile, listDmThread, listDmThreads, sendHumanDm } from "./human-dm.js";
@@ -10204,6 +10205,20 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: parsed.error }, { status: 400 }));
       }
       const payload = queryOrgLiveFlow(db, restScope, parsed.params);
+      return withCors(req, conditionalJson(req, payload, { cache: false }));
+    }
+
+    // #6130 — Ultra-lightweight read-only "Needs You" human attention inbox (ETag 304 + strict human/role/tenant isolation).
+    if (url.pathname === "/api/needs-you" && req.method === "GET") {
+      if (!restAuth?.userId) return withCors(req, Response.json({ ok: false, error: "auth_required" }, { status: 401 }));
+      if (restAuth.networkId || !isHumanToken(restAuth.tokenId)) return userTokenRequired(req);
+      const params = parseNeedsYouQuery(url.searchParams);
+      const payload = queryNeedsYou(db, restScope, {
+        userId: restAuth.userId,
+        username: restAuth.username,
+        isAdmin,
+        networkRole: (networkId) => restCallerNetworkRole(restAuth, networkId),
+      }, params);
       return withCors(req, conditionalJson(req, payload, { cache: false }));
     }
 
