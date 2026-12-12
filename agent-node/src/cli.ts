@@ -74,7 +74,20 @@ import {
 } from "./runtime/grok-copresence/platform";
 import { activeNetworkTaskMarkerPathInCredentialDir } from "./runtime/grok-copresence/active-network-task-marker.js";
 import { describeUnknownReasoningEfforts } from "./runtime/codex-models-cache-check.js";
-import { describeLargeCodexThreadBeforeResume } from "./runtime/codex-thread-size-check.js";
+import {
+  codexSessionsRoot,
+  describeLargeCodexThreadBeforeResume,
+  findCodexRolloutFile,
+  readCodexRolloutTokenUsage,
+} from "./runtime/codex-thread-size-check.js";
+import {
+  buildClaudeContextUsageSnapshot,
+  buildCodexContextUsageSnapshot,
+  createCodexUsageDeltaTracker,
+  extractClaudeAssistantContextTokens,
+  type CodexTokenUsagePayload,
+  type ContextUsageHeartbeatSnapshot,
+} from "./runtime/runtime-context-usage";
 import { nodeRolloutGuard, SDK_POINT_AT_NEWER_CODEX } from "./runtime/codex-rollout-guard-node.js";
 import { withFreshSessionRetryNote } from "./runtime/antigravity-acp/runtime";
 import { resolveReportedSessionId } from "./runtime/reported-session-id";
@@ -2611,6 +2624,88 @@ function reportTokenUsage(model: string | undefined, input: number | undefined, 
       ? { cache_read_tokens: Math.round(opts.cacheReadTokens) } : {}),
   }).catch((e: any) => debug(`[token-usage] report failed: ${e?.message || e}`));
 }
+// Cross-runtime active context & session usage cache (Codex / Claude).
+// Pure numeric counters only; heartbeat reads this cache without blocking.
+let runtimeContextUsageHeartbeatSnapshot: ContextUsageHeartbeatSnapshot | null = null;
+let lastRuntimeContextUsagePushAt = 0;
+const RUNTIME_CONTEXT_USAGE_PUSH_THROTTLE_MS = 15_000;
+const codexUsageDeltaTracker = createCodexUsageDeltaTracker();
+let latestCodexAppServerTokenUsage: CodexTokenUsagePayload | null = null;
+
+function codexRolloutEnv(): NodeJS.ProcessEnv {
+  return NODE_CODEX_HOME ? { ...process.env, CODEX_HOME: NODE_CODEX_HOME } : process.env;
+}
+
+function updateRuntimeContextUsageSnapshot(
+  next: ContextUsageHeartbeatSnapshot | null,
+  opts?: { push?: boolean; forcePush?: boolean },
+): void {
+  if (!next) return;
+  const changed = opencodeUsageCountersChanged(runtimeContextUsageHeartbeatSnapshot, next);
+  runtimeContextUsageHeartbeatSnapshot = next;
+  if (
+    opts?.push
+    && changed
+    && (opts.forcePush || lastRuntimeContextUsagePushAt === 0 || Date.now() - lastRuntimeContextUsagePushAt >= RUNTIME_CONTEXT_USAGE_PUSH_THROTTLE_MS)
+  ) {
+    lastRuntimeContextUsagePushAt = Date.now();
+    void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+  }
+}
+
+function readCodexRolloutUsageForThread(threadId: string | null | undefined) {
+  if (!threadId) return null;
+  try {
+    const rollout = findCodexRolloutFile(codexSessionsRoot(codexRolloutEnv()), threadId);
+    if (!rollout) return null;
+    return readCodexRolloutTokenUsage(rollout);
+  } catch {
+    return null;
+  }
+}
+
+function seedCodexUsageFromRollout(threadId: string | null | undefined, opts?: { push?: boolean }): void {
+  const rolloutUsage = readCodexRolloutUsageForThread(threadId);
+  if (!rolloutUsage) return;
+  codexUsageDeltaTracker.seed(threadId, rolloutUsage.total);
+  updateRuntimeContextUsageSnapshot(
+    buildCodexContextUsageSnapshot(rolloutUsage, rolloutUsage.timestamp ?? undefined),
+    { push: opts?.push === true, forcePush: opts?.push === true },
+  );
+}
+
+function reportCodexTurnUsage(
+  threadId: string | null | undefined,
+  liveUsage: CodexTokenUsagePayload | null | undefined,
+  opts?: { resumed?: boolean; reportAudit?: boolean; model?: string },
+): void {
+  const usage = liveUsage ?? readCodexRolloutUsageForThread(threadId);
+  if (!usage) return;
+  if (opts?.reportAudit !== false) {
+    const delta = codexUsageDeltaTracker.consume(threadId, usage, { resumed: opts?.resumed });
+    if (delta) {
+      reportTokenUsage(opts?.model || resolveCodexModel(MODEL) || MODEL, delta.inputTokens, delta.outputTokens, {
+        cacheReadTokens: delta.cacheReadTokens,
+        turns: 1,
+      });
+    }
+  }
+  updateRuntimeContextUsageSnapshot(buildCodexContextUsageSnapshot(usage), { push: true, forcePush: true });
+}
+
+function recordClaudeContextUsage(
+  resultRec: unknown,
+  lastAssistantContextTokens: number | null,
+  lastAssistantModel: string | null,
+): void {
+  const snap = buildClaudeContextUsageSnapshot({
+    resultMessage: resultRec,
+    lastAssistantContextTokens,
+    lastAssistantModel,
+    configuredModel: MODEL,
+  });
+  updateRuntimeContextUsageSnapshot(snap, { push: true, forcePush: true });
+}
 // #5867: Single source of truth for whether this node talks to an external/shared
 // long-lived runtime server (shared OpenCode / borrowed V1 / external Codex app-server)
 // whose process env is outside agent-node's vault-grant lifecycle.
@@ -2869,10 +2964,13 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #4150-Build — the agent this node's bound session currently uses.
       ...(reportedAgentCurrent ? { opencode_agent_current: reportedAgentCurrent.agent } : {}),
       ...(catalogEndpoint ? { opencode_server: catalogEndpoint.url } : {}),
-      // #6047 — OpenCode V2 轻量会话用量与上下文占用快照（纯计数缓存，绝不阻塞心跳）。
+      // #6047 — OpenCode V2 与其他运行时（Codex / Claude）的轻量会话用量与上下文占用快照（纯计数缓存，绝不阻塞心跳）。
+      // 同时附带 context_usage 与向后兼容镜像 opencode_usage，旧版 Hub / App 无需等待升级即可立即展示上下文圆环。
       ...(RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeUsageHeartbeatSnapshot
-        ? { opencode_usage: opencodeUsageHeartbeatSnapshot }
-        : {}),
+        ? { opencode_usage: opencodeUsageHeartbeatSnapshot, context_usage: opencodeUsageHeartbeatSnapshot }
+        : runtimeContextUsageHeartbeatSnapshot
+          ? { context_usage: runtimeContextUsageHeartbeatSnapshot, opencode_usage: runtimeContextUsageHeartbeatSnapshot }
+          : {}),
       // #6099 — claude-agent-sdk 全局 Hub Provider 脱敏绑定快照（零明文密钥）。
       ...(RUNTIME === "claude" && claudeHubProviderState
         ? { claude_hub_provider: claudeHubProviderState }
@@ -3867,6 +3965,10 @@ async function ensureCodexAppServerSession(): Promise<
     openedRef = opened;
     lastCodexAppServerUrl = opened.url;
     codexAppServerEverOpened = true;
+    opened.bridge.on("token_usage", (usage: CodexTokenUsagePayload) => {
+      latestCodexAppServerTokenUsage = usage;
+      updateRuntimeContextUsageSnapshot(buildCodexContextUsageSnapshot(usage), { push: true });
+    });
     // #461 —— 共存拓扑没有 exit 事件(app-server 不是我们的子进程):ws 被对端断开(1006)就当它可能没了。
     opened.client.on("close", (ev: { code?: number }) => {
       if (codexWatchdogStopping) return;
@@ -3876,6 +3978,9 @@ async function ensureCodexAppServerSession(): Promise<
     return opened;
   });
   writebackCodexThread(session.threadId);
+  if (!runtimeContextUsageHeartbeatSnapshot && session.threadId) {
+    seedCodexUsageFromRollout(session.threadId, { push: true });
+  }
   return session;
 }
 
@@ -4025,6 +4130,8 @@ async function recoverCodexTurnReceipts(): Promise<void> {
     }
     if (!rows.length) return;
     const session = await ensureCodexAppServerSession();
+  const hadRecordedAppServerThread = Boolean(codexAppServerThreadId);
+  latestCodexAppServerTokenUsage = null;
     const recovery = await recoverTurnReceipts({
       rows,
       inspect: (threadId, turnId, clientId) => clientId
@@ -4638,6 +4745,8 @@ async function processWithClaude(
         try {
           const messages = query({ prompt, options });
           const resultTracker = createClaudeResultTracker<{ m: any; cls: NonNullable<ReturnType<typeof classifyRuntimeResult>> }>();
+          let lastAssistantContextTokens: number | null = null;
+          let lastAssistantModel: string | null = null;
           if (typeof localStreamBus !== "undefined") localStreamBus.emitPhase("spawning");
           evidence?.submitted();
           for await (const message of messages) {
@@ -4683,6 +4792,13 @@ async function processWithClaude(
               }
               writebackSession(m.session_id);
             }
+            if (m.type === "assistant") {
+              const ctx = extractClaudeAssistantContextTokens(m);
+              if (ctx) {
+                lastAssistantContextTokens = ctx.contextTokens;
+                if (ctx.model) lastAssistantModel = ctx.model;
+              }
+            }
             if (m.type === "result") {
               const dt = Date.now() - t0;
               const u = m.usage || {};
@@ -4724,7 +4840,9 @@ async function processWithClaude(
               reportTokenUsage(MODEL, u.input_tokens, u.output_tokens, {
                 turns: typeof m.num_turns === "number" ? m.num_turns : undefined,
                 costUsd: typeof m.total_cost_usd === "number" ? m.total_cost_usd : undefined,
+                cacheReadTokens: typeof u.cache_read_input_tokens === "number" ? u.cache_read_input_tokens : undefined,
               });
+              recordClaudeContextUsage(m, lastAssistantContextTokens, lastAssistantModel);
               const isEmptyResult = m.subtype === "success" && !!cls && cls.kind !== "success";
               if (resultTracker.push({ m, cls: cls! }, isEmptyResult)) {
                 debug(`[claude] #557 ignored an intermediate empty result — a later result in the same query superseded it`);
@@ -5216,7 +5334,12 @@ async function processWithCodex(
     // #3952 —— 与 claude 同一口径（只报计数）。codex 不给 turns/cost 字段，
     // 但这里**就是**一轮的收尾 ⇒ turns 记 1（否则「轮次」这一列永远是 0，
     // 而 0 会被读成「没跑过」）。
-    reportTokenUsage(MODEL, outcome.usage?.input_tokens, outcome.usage?.output_tokens, { turns: 1 });
+    reportTokenUsage(MODEL, outcome.usage?.input_tokens, outcome.usage?.output_tokens, {
+      turns: 1,
+      ...(typeof outcome.usage?.cached_input_tokens === "number"
+        ? { cacheReadTokens: outcome.usage.cached_input_tokens }
+        : {}),
+    });
     // #1645 —— 上下文压力打在**成功路径**上。实测那次 300s 卡死的真因链里有
     //   `remote compaction failed last_api_response_total_tokens=195436`,而那是我们
     //   自己设的 model_auto_compact_token_limit=200000 的 97.7%。也就是说
@@ -5227,6 +5350,7 @@ async function processWithCodex(
     if (codexThread?.id) {
       SESSION_ID = codexThread.id;
       writebackSession(codexThread.id);
+      reportCodexTurnUsage(codexThread.id, null, { reportAudit: false });
     }
     // Auto-compact 由 Codex CLI 原生处理（model_auto_compact_token_limit=200000）
 
@@ -5306,6 +5430,7 @@ let codexStdioThreadId: string | null = null;
 // (which only clears codexStdioThreadId), so the respawned app-server resumes
 // it instead of quietly opening a new conversation.
 let codexStdioRecordedThreadId: string | null = SESSION_ID || null;
+let codexStdioThreadResumed = false;
 
 async function ensureCodexStdio(): Promise<import("./runtime/codex-stdio-client").CodexStdioClient> {
   if (codexStdio) return codexStdio;
@@ -5357,7 +5482,9 @@ async function processWithCodexStdio(
       configPath: configFilePath,
     });
     codexStdioThreadId = opened.threadId;
+    codexStdioThreadResumed = opened.resumed;
     log(`[codex-stdio] ${opened.resumed ? "thread/resume" : "thread/start"} → ${codexStdioThreadId}`);
+    if (opened.resumed) seedCodexUsageFromRollout(opened.threadId, { push: true });
   }
 
   // Build UserInput[] mirroring the SDK runtime's text + local_image shape.
@@ -5418,6 +5545,11 @@ async function processWithCodexStdio(
   }
   const { finalText, itemCount, turnId } = outcome;
   log(`[codex-stdio] turn done | status=${outcome.status ?? "?"} | items=${itemCount} | turn_id=${turnId.slice(0, 8)}`);
+  reportCodexTurnUsage(codexStdioThreadId, outcome.tokenUsage, {
+    resumed: codexStdioThreadResumed,
+    reportAudit: true,
+  });
+  codexStdioThreadResumed = false;
   // #553 — record the thread only now: codex writes the rollout once a turn
   // ran, so an id recorded at thread/start could name a thread it cannot load.
   // (#554: a turn that completed as failed also ran — its rollout exists.)
@@ -5953,6 +6085,8 @@ async function closeOpencodeRuntime(reason: string): Promise<void> {
 async function processWithOwnedFollowUpReplyOnly(entry: OwnedFollowUpReceiptEntry, evidence?: TaskRuntimeEvidenceReporter): Promise<string> {
   const { codexAppServerThink, codexAppServerReplyOrThrow } = await import("./runtime/codex-app-server/runtime");
   const session = await ensureCodexAppServerSession();
+  const hadRecordedAppServerThread = Boolean(codexAppServerThreadId);
+  latestCodexAppServerTokenUsage = null;
   if (session.bridge.getThreadId() !== entry.threadId) throw new Error("接续回执属于原线程，不能切线程或重放行动。");
   const replyEvidence = evidence ?? createTaskRuntimeEvidenceReporter({ taskId: entry.taskId, debug,
     reportActivity: (id, context) => callCommHub("mark_tasks_consumed", taskActivityPayload(id, context), 0),
@@ -5976,6 +6110,12 @@ async function processWithOwnedFollowUpReplyOnly(entry: OwnedFollowUpReceiptEntr
   });
   if (outcome.failed) codexModelAuth.noteError(outcome.replyText);
   else if (!outcome.skipped && !outcome.queued) codexModelAuth.noteSuccess();
+  if (!outcome.skipped && !outcome.queued) {
+    reportCodexTurnUsage(session.bridge.getThreadId() || session.threadId, latestCodexAppServerTokenUsage, {
+      resumed: hadRecordedAppServerThread,
+      reportAudit: true,
+    });
+  }
   codexHealthMonitor?.noteModelAuthMaybeChanged();
   const replyText = codexAppServerReplyOrThrow(outcome);
   return replyText;
@@ -6033,6 +6173,8 @@ async function processWithCodexAppServer(
   const { codexAppServerThink, codexAppServerReplyOrThrow } =
     await import("./runtime/codex-app-server/runtime");
   const session = await ensureCodexAppServerSession();
+  const hadRecordedAppServerThread = Boolean(codexAppServerThreadId);
+  latestCodexAppServerTokenUsage = null;
 
   let lastActivityHeartbeatAt = Date.now();
   let followUpOwnerTurnId: string | undefined;
@@ -6103,6 +6245,12 @@ async function processWithCodexAppServer(
   // #448 — the outcome also classifies the model login state for health.model_auth.
   if (outcome.failed) codexModelAuth.noteError(outcome.replyText);
   else if (!outcome.skipped && !outcome.queued) codexModelAuth.noteSuccess();
+  if (!outcome.skipped && !outcome.queued) {
+    reportCodexTurnUsage(session.bridge.getThreadId() || session.threadId, latestCodexAppServerTokenUsage, {
+      resumed: hadRecordedAppServerThread,
+      reportAudit: true,
+    });
+  }
   codexHealthMonitor?.noteModelAuthMaybeChanged();
   // #448 —— 登录类失败要说清楚是**本节点** CODEX_HOME 需要重新登录,别让人去猜或去拷别人的凭据。
   const authFailure = outcome.failed ? classifyModelAuthError(outcome.replyText) : null;
@@ -10460,6 +10608,7 @@ if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
       minIntervalMs: codexLoginInterval,
     });
     codexLoginStateMonitor.refresh();
+    seedCodexUsageFromRollout(codexAppServerThreadId || SESSION_ID, { push: false });
     codexLoginManager = createCodexLoginManager({
       codexHome: codexHomeForCheck,
       getBinary: () => getCodexBinResolution().path,

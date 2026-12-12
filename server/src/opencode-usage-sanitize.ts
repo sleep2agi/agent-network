@@ -46,9 +46,11 @@ function cleanCostUsd(raw: unknown): number | null {
   return Math.round(raw * 1_000_000) / 1_000_000;
 }
 
+export type ContextUsageSnapshot = OpencodeUsageSnapshot;
+
 /**
- * Strictly validate and whitelist-project an untrusted `opencode_usage` payload.
- * Returns a freshly constructed `OpencodeUsageSnapshot` containing ONLY the 7
+ * Strictly validate and whitelist-project an untrusted `context_usage` / `opencode_usage` payload.
+ * Returns a freshly constructed `ContextUsageSnapshot` containing ONLY the 7
  * whitelisted fields, or `null` if `observed_at` is missing/invalid or if none
  * of the numeric metric fields carry a valid value.
  */
@@ -86,4 +88,18 @@ export function sanitizeOpencodeUsage(raw: unknown): OpencodeUsageSnapshot | nul
     session_cache_read,
     cost_usd,
   };
+}
+
+/** Runtime-agnostic alias of `sanitizeOpencodeUsage` (same 7-field pure-numeric contract). */
+export const sanitizeContextUsage = sanitizeOpencodeUsage;
+
+/**
+ * Extract the sanitized context/session usage snapshot from a node `config_snapshot`.
+ * Prefers runtime-agnostic `context_usage` and falls back to legacy `opencode_usage`.
+ */
+export function extractSanitizedContextUsage(
+  snapshot: { context_usage?: unknown; opencode_usage?: unknown } | null | undefined,
+): ContextUsageSnapshot | null {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  return sanitizeContextUsage(snapshot.context_usage) ?? sanitizeOpencodeUsage(snapshot.opencode_usage);
 }

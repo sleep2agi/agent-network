@@ -3,7 +3,12 @@ import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js
 import { isCodexLoginOp, sanitizeCodexLoginSnapshotInPlace, validateCodexLoginAckForStorage } from "./codex-login.js";
 import { sanitizeManagedProfileSnapshot } from "./managed-profile.js";
 import { cacheManagedProfileFromRules, indexManagedProfileEmployee, invalidateManagedProfileCache } from "./profile-card.js";
-import { sanitizeOpencodeUsage, type OpencodeUsageSnapshot } from "./opencode-usage-sanitize.js";
+import {
+  extractSanitizedContextUsage,
+  sanitizeContextUsage,
+  sanitizeOpencodeUsage,
+  type ContextUsageSnapshot,
+} from "./opencode-usage-sanitize.js";
 import {
   extractPublicGitWorktreeLifecycleError,
   hasWorktreePathTraversal,
@@ -1108,8 +1113,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
         // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）
         agy_quota: z.unknown().optional(),
-        // #6046 —— OpenCode V2 会话上下文与用量快照（纯计数；白名单净化在 trustedConfigSnapshotForNode 中执行）
+        // #6046 —— 会话上下文与用量快照（纯计数；白名单净化在 trustedConfigSnapshotForNode 中执行；
+        // context_usage 为跨运行时通用字段，opencode_usage 保留向后兼容）
         opencode_usage: z.unknown().optional(),
+        context_usage: z.unknown().optional(),
         // #6140 — Managed digital employee profile snapshot (sanitized in trustedConfigSnapshotForNode; compact z.unknown() keeps tools/list within budget)
         managed_profile: z.unknown().optional(),
         // #5332 —— 回合控制能力位（客户端据此显不显示「停止 / 打断并发送 / 插话」）
@@ -2376,15 +2383,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   //  Hub Tools (5)
   // ═══════════════════════════════════════════
 
-  /** node_id → 职责介绍 + 净化后的 agy_quota / opencode_usage（一条 IN 查询，不按行回查）。 */
+  /** node_id → 职责介绍 + 净化后的 agy_quota / context_usage（一条 IN 查询，不按行回查）。 */
   const nodeStatusExtras = (ids: string[]): {
     descriptions: Map<string, string>;
     agyQuotas: Map<string, AgyQuotaSnapshot>;
-    opencodeUsages: Map<string, OpencodeUsageSnapshot>;
+    opencodeUsages: Map<string, ContextUsageSnapshot>;
   } => {
     const descriptions = new Map<string, string>();
     const agyQuotas = new Map<string, AgyQuotaSnapshot>();
-    const opencodeUsages = new Map<string, OpencodeUsageSnapshot>();
+    const opencodeUsages = new Map<string, ContextUsageSnapshot>();
     const uniq = [...new Set(ids)];
     for (let i = 0; i < uniq.length; i += 500) {
       const chunk = uniq.slice(i, i + 500);
@@ -2396,8 +2403,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             const snap = JSON.parse(r.config_snapshot);
             const quota = sanitizeAgyQuota(snap?.agy_quota);
             if (quota) agyQuotas.set(r.node_id, quota);
-            const ocUsage = sanitizeOpencodeUsage(snap?.opencode_usage);
-            if (ocUsage) opencodeUsages.set(r.node_id, ocUsage);
+            const ctxUsage = extractSanitizedContextUsage(snap);
+            if (ctxUsage) opencodeUsages.set(r.node_id, ctxUsage);
           } catch { /* ignore malformed snapshot */ }
         }
       }
@@ -2453,7 +2460,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const summary = descriptionSummary(s.node_id ? nodeExtras.descriptions.get(s.node_id) : null);
         const agy_quota = (s.node_id ? nodeExtras.agyQuotas.get(s.node_id) : null) ?? null;
         const opencode_usage = (s.node_id ? nodeExtras.opencodeUsages.get(s.node_id) : null) ?? null;
-        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, opencode_usage, ...(summary ? { description: summary } : {}) };
+        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, opencode_usage, context_usage: opencode_usage, ...(summary ? { description: summary } : {}) };
       });
 
       // `summary` has always counted every session in the read scope, ignoring
@@ -2568,8 +2575,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         try { return JSON.parse(node.config_snapshot); } catch { return null; }
       })();
       const agyQuota = sanitizeAgyQuota(parsedSnap?.agy_quota);
-      const opencodeUsage = sanitizeOpencodeUsage(parsedSnap?.opencode_usage);
-      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota, opencode_usage: opencodeUsage } : session;
+      const opencodeUsage = extractSanitizedContextUsage(parsedSnap);
+      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota, opencode_usage: opencodeUsage, context_usage: opencodeUsage } : session;
       const profile = node ? {
         description: node.description ?? null,
         display_name: node.display_name ?? null,
@@ -9131,6 +9138,11 @@ export function trustedConfigSnapshotForNode(
     const cleanOpencodeUsage = sanitizeOpencodeUsage(copy.opencode_usage);
     if (cleanOpencodeUsage) copy.opencode_usage = cleanOpencodeUsage;
     else delete copy.opencode_usage;
+  }
+  if ("context_usage" in copy) {
+    const cleanContextUsage = sanitizeContextUsage(copy.context_usage);
+    if (cleanContextUsage) copy.context_usage = cleanContextUsage;
+    else delete copy.context_usage;
   }
   sanitizeCodexLoginSnapshotInPlace(copy);
   sanitizeWorktreeSnapshotInPlace(copy);

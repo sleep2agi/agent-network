@@ -4,7 +4,7 @@
 //   ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<thread-id>.jsonl
 //   最后一条 {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":N},"model_context_window":W}}}
 // 这里只读那一条,超过阈值就在 resume 前警告;只警告、不拦、任何读不到都沉默。
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -52,27 +52,127 @@ export interface CodexThreadSize {
   fileBytes: number;
 }
 
-/** 读最后一条 token_count;文件太大时只读尾部 256 KB(那条记录总在最后几行)。 */
-export function readCodexThreadSize(path: string): CodexThreadSize | null {
-  let bytes: number;
-  let text: string;
+export interface CodexRolloutTokenBreakdown {
+  totalTokens: number | null;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+  reasoningOutputTokens: number | null;
+}
+
+export interface CodexRolloutTokenUsage {
+  last: CodexRolloutTokenBreakdown | null;
+  total: CodexRolloutTokenBreakdown | null;
+  modelContextWindow: number | null;
+  timestamp: string | null;
+  fileBytes: number;
+}
+
+function readTailUtf8(path: string, maxBytes = 256 * 1024): { text: string; bytes: number } | null {
+  let fd: number | null = null;
   try {
-    bytes = statSync(path).size;
-    const buf = readFileSync(path);
-    const tail = buf.length > 256 * 1024 ? buf.subarray(buf.length - 256 * 1024) : buf;
-    text = tail.toString("utf8");
+    const bytes = statSync(path).size;
+    if (bytes <= 0) return { text: "", bytes: 0 };
+    const readLen = Math.min(bytes, maxBytes);
+    const offset = bytes - readLen;
+    fd = openSync(path, "r");
+    const buf = Buffer.allocUnsafe(readLen);
+    let totalRead = 0;
+    while (totalRead < readLen) {
+      const n = readSync(fd, buf, totalRead, readLen - totalRead, offset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    return { text: buf.subarray(0, totalRead).toString("utf8"), bytes };
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
+}
+
+function finiteNonNegInt(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+  const rounded = Math.round(raw);
+  return Number.isSafeInteger(rounded) ? rounded : null;
+}
+
+function parseRolloutBreakdown(raw: unknown): CodexRolloutTokenBreakdown | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const totalTokens = finiteNonNegInt(obj.total_tokens ?? obj.totalTokens);
+  const inputTokens = finiteNonNegInt(obj.input_tokens ?? obj.inputTokens);
+  const cachedInputTokens = finiteNonNegInt(obj.cached_input_tokens ?? obj.cachedInputTokens);
+  const outputTokens = finiteNonNegInt(obj.output_tokens ?? obj.outputTokens);
+  const reasoningOutputTokens = finiteNonNegInt(obj.reasoning_output_tokens ?? obj.reasoningOutputTokens);
+  if (
+    totalTokens === null
+    && inputTokens === null
+    && cachedInputTokens === null
+    && outputTokens === null
+    && reasoningOutputTokens === null
+  ) {
+    return null;
+  }
+  return { totalTokens, inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens };
+}
+
+/**
+ * 读最后一条带有效 `info` 的 `token_count` 记录（文件太大时只读尾部 256 KB）。
+ * 会跳过 `info: null` 的限流/状态帧，用于上报上下文占用与会话累计计数。
+ */
+export function readCodexRolloutTokenUsage(path: string): CodexRolloutTokenUsage | null {
+  const tailed = readTailUtf8(path);
+  if (!tailed) return null;
+  for (const line of tailed.text.split("\n").reverse()) {
+    if (!line.includes('"token_count"')) continue;
+    try {
+      const rec = JSON.parse(line) as {
+        timestamp?: unknown;
+        payload?: {
+          type?: string;
+          info?: {
+            last_token_usage?: unknown;
+            total_token_usage?: unknown;
+            model_context_window?: unknown;
+          } | null;
+        };
+      };
+      if (rec.payload?.type !== "token_count") continue;
+      const info = rec.payload.info;
+      if (!info || typeof info !== "object") continue;
+      const last = parseRolloutBreakdown(info.last_token_usage);
+      const total = parseRolloutBreakdown(info.total_token_usage);
+      const rawWindow = info.model_context_window;
+      const modelContextWindow = typeof rawWindow === "number" && Number.isFinite(rawWindow) && rawWindow > 0
+        ? Math.round(rawWindow)
+        : null;
+      if (!last && !total && modelContextWindow === null) continue;
+      const timestamp = typeof rec.timestamp === "string" && rec.timestamp.trim() ? rec.timestamp.trim() : null;
+      return { last, total, modelContextWindow, timestamp, fileBytes: tailed.bytes };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/** 读最后一条 token_count;文件太大时只读尾部 256 KB(那条记录总在最后几行)。 */
+export function readCodexThreadSize(path: string): CodexThreadSize | null {
+  const tailed = readTailUtf8(path);
+  if (!tailed) return null;
   let lastTurnTokens: number | null = null;
   let contextWindow: number | null = null;
-  for (const line of text.split("\n").reverse()) {
+  for (const line of tailed.text.split("\n").reverse()) {
     if (!line.includes('"token_count"')) continue;
     try {
       const rec = JSON.parse(line) as { payload?: { type?: string; info?: { last_token_usage?: { total_tokens?: unknown }; model_context_window?: unknown } } };
       if (rec.payload?.type !== "token_count") continue;
-      const t = rec.payload.info?.last_token_usage?.total_tokens;
-      const w = rec.payload.info?.model_context_window;
+      if (!rec.payload.info || typeof rec.payload.info !== "object") continue;
+      const t = rec.payload.info.last_token_usage?.total_tokens;
+      const w = rec.payload.info.model_context_window;
       lastTurnTokens = typeof t === "number" && Number.isFinite(t) ? t : null;
       contextWindow = typeof w === "number" && Number.isFinite(w) ? w : null;
       break;
@@ -80,7 +180,7 @@ export function readCodexThreadSize(path: string): CodexThreadSize | null {
       continue;
     }
   }
-  return { lastTurnTokens, contextWindow, fileBytes: bytes };
+  return { lastTurnTokens, contextWindow, fileBytes: tailed.bytes };
 }
 
 /** issue 里失败的那一轮是 195436 tokens;阈值取 150k,或上下文窗口的 60%(取小)。 */
