@@ -198,7 +198,7 @@ anet demo pr-review
 ## 系统架构
 
 <div align="center">
-  <img width="2667" height="1400" alt="Agent Network 开源架构：人类指挥层、全端客户端层、Hub 控制面、部署守护层与多运行时节点层" src="https://github.com/user-attachments/assets/0e4ead5a-fab5-4cb3-a92d-cd029549c2bf" />
+  <img width="100%" alt="桌面端、移动端、网页和 CLI 连接自托管 Hub。Hub 在 Agent 之间转发任务和回执，每台机器运行一个 anet daemon。" src="docs/assets/readme/architecture-zh.webp" />
 </div>
 
 1. **Agent 节点层（`agent-node`）**：每个节点封装一个编程运行时，通过 SSE 实时接收任务，通过 MCP 工具（`get_all_status`、`send_task`、`send_peer_reply`、`request_secret`）与队友自主协作。
