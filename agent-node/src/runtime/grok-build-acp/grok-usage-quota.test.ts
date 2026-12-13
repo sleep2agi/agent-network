@@ -107,6 +107,7 @@ describe("grok-usage-quota: honest balance & quota parsing", () => {
       status: "exhausted",
       observed_at: "2026-12-13T11:00:00.000Z",
       source: "acp_error_402",
+      billing_cycle: null,
       balance_exhausted: true,
       remaining_pct: null,
       used_pct: null,
@@ -121,6 +122,7 @@ describe("grok-usage-quota: honest balance & quota parsing", () => {
       status: "ok",
       observed_at: "2026-12-13T11:01:00.000Z",
       source: "turn_ok",
+      billing_cycle: null,
       balance_exhausted: false,
       remaining_pct: null,
       used_pct: null,
@@ -146,6 +148,7 @@ describe("grok-usage-quota: honest balance & quota parsing", () => {
       status: "ok",
       observed_at: "2026-12-13T11:00:00.000Z",
       source: "cli_usage",
+      billing_cycle: null,
       balance_exhausted: false,
       remaining_pct: 62.5,
       used_pct: 37.5,
@@ -181,5 +184,88 @@ describe("grok-usage-quota: honest balance & quota parsing", () => {
       },
     });
     expect(unauth).toBeNull();
+  });
+
+  test("#6182 parses real _x.ai/billing WEEKLY/MONTHLY payloads (top-level & currentPeriod), ratio fallback, and strips history/PII", () => {
+    // 1. Real top-level WEEKLY payload with creditUsagePercent + billingPeriodEnd + history/PII
+    const weekly = parseGrokQuotaPayload({
+      billingCycle: "WEEKLY",
+      creditUsagePercent: 34.5,
+      billingPeriodStart: "2026-12-07T00:00:00Z",
+      billingPeriodEnd: "2026-12-14T00:00:00Z",
+      isUnifiedBillingUser: true,
+      on_demand_enabled: false,
+      currentPeriod: {
+        includedUsed: 345,
+        totalUsed: 345,
+        monthlyLimit: 1000,
+        onDemandCap: 0,
+        onDemandUsed: 0,
+        prepaidBalance: 500,
+      },
+      history: [{ id: "inv_secret_1", url: "https://billing.x.ai/invoice/1" }],
+      email: "user@x.ai",
+    }, "acp_billing", "2026-12-13T15:00:00.000Z");
+
+    expect(weekly).toEqual({
+      status: "ok",
+      observed_at: "2026-12-13T15:00:00.000Z",
+      source: "acp_billing",
+      billing_cycle: "weekly",
+      balance_exhausted: false,
+      remaining_pct: 65.5,
+      used_pct: 34.5,
+      resets_at: "2026-12-14T00:00:00.000Z",
+      // Unit-less credits/cents in currentPeriod are NOT mislabeled as USD
+      remaining_usd: null,
+      limit_usd: null,
+      detail_code: null,
+    });
+    expect(JSON.stringify(weekly)).not.toContain("inv_secret_1");
+    expect(JSON.stringify(weekly)).not.toContain("user@x.ai");
+
+    // 2. Nested currentPeriod MONTHLY payload with Unix ms billingPeriodEnd and ratio fallback (no creditUsagePercent)
+    const endMs = Date.UTC(2026, 11, 31, 0, 0, 0);
+    const monthly = parseGrokQuotaPayload({
+      isUnifiedBillingUser: true,
+      currentPeriod: {
+        billingCycle: "monthly",
+        billingPeriodEnd: endMs,
+        includedUsed: 250,
+        monthlyLimit: 1000,
+      },
+    }, "acp_billing", "2026-12-13T15:00:00.000Z");
+
+    expect(monthly).toEqual({
+      status: "ok",
+      observed_at: "2026-12-13T15:00:00.000Z",
+      source: "acp_billing",
+      billing_cycle: "monthly",
+      balance_exhausted: false,
+      remaining_pct: 75,
+      used_pct: 25,
+      resets_at: "2026-12-31T00:00:00.000Z",
+      remaining_usd: null,
+      limit_usd: null,
+      detail_code: null,
+    });
+
+    // 3. Exhausted via 100% creditUsagePercent or includedUsed >= monthlyLimit
+    const exhausted = parseGrokQuotaPayload({
+      billingCycle: "WEEKLY",
+      currentPeriod: { includedUsed: 1200, monthlyLimit: 1000 },
+      billingPeriodEnd: "2026-12-14T00:00:00Z",
+    }, "acp_billing", "2026-12-13T15:00:00.000Z");
+    expect(exhausted?.status).toBe("exhausted");
+    expect(exhausted?.balance_exhausted).toBe(true);
+    expect(exhausted?.used_pct).toBe(100);
+    expect(exhausted?.remaining_pct).toBe(0);
+    expect(exhausted?.billing_cycle).toBe("weekly");
+
+    // 4. Invalid billingCycle is dropped to null; billingCycle alone without any metric returns null (never fakes 0%)
+    expect(parseGrokQuotaPayload({ billingCycle: "WEEKLY", currentPeriod: { monthlyLimit: 0 } }, "acp_billing")).toBeNull();
+    const unknownCycle = parseGrokQuotaPayload({ billingCycle: "QUARTERLY", creditUsagePercent: 10 }, "acp_billing", "2026-12-13T15:00:00.000Z");
+    expect(unknownCycle?.billing_cycle).toBeNull();
+    expect(unknownCycle?.remaining_pct).toBe(90);
   });
 });

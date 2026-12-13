@@ -54,10 +54,14 @@ export type GrokQuotaSource =
   | "cli_usage"
   | "turn_ok";
 
+export type GrokBillingCycle = "weekly" | "monthly";
+
 export interface GrokQuotaSnapshot {
   status: "ok" | "exhausted" | "unknown";
   observed_at: string;
   source: GrokQuotaSource;
+  /** Billing window granularity reported by `_x.ai/billing` (`WEEKLY` / `MONTHLY`), or null when unknown. */
+  billing_cycle?: GrokBillingCycle | null;
   balance_exhausted: boolean;
   /** Remaining percentage in [0, 100], or null when upstream does not report it. */
   remaining_pct: number | null;
@@ -103,6 +107,23 @@ function pct(raw: unknown): number | null {
 function nonNegUsd(raw: unknown): number | null {
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > MAX_USD) return null;
   return Math.round(raw * 1_000_000) / 1_000_000;
+}
+
+function nonNegFinite(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+  return raw;
+}
+
+function posFinite(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  return raw;
+}
+
+function normalizeBillingCycle(raw: unknown): GrokBillingCycle | null {
+  if (typeof raw !== "string") return null;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "weekly" || norm === "monthly") return norm;
+  return null;
 }
 
 function canonicalIso(raw: unknown): string | null {
@@ -286,6 +307,7 @@ export function classifyGrokBalanceError(error: unknown, nowIso?: string): GrokQ
     status: "exhausted",
     observed_at: nowIso ?? new Date().toISOString(),
     source: "acp_error_402",
+    billing_cycle: null,
     balance_exhausted: true,
     remaining_pct: null,
     used_pct: null,
@@ -302,6 +324,7 @@ export function buildGrokTurnOkQuotaSignal(nowIso?: string): GrokQuotaSnapshot {
     status: "ok",
     observed_at: nowIso ?? new Date().toISOString(),
     source: "turn_ok",
+    billing_cycle: null,
     balance_exhausted: false,
     remaining_pct: null,
     used_pct: null,
@@ -313,12 +336,20 @@ export function buildGrokTurnOkQuotaSignal(nowIso?: string): GrokQuotaSnapshot {
 }
 
 /**
- * Strict defensive parser for structured Grok quota/balance payloads (e.g. from
- * future ACP quota notifications or `grok usage` JSON output).
+ * Strict defensive parser for structured Grok quota/balance payloads (verified against
+ * Grok ACP `_x.ai/billing` -> `/billing?format=credits`, plus generic quota/usage shapes).
  *
- * - Strips all unknown/PII/credential/URL fields.
- * - Drops malformed numeric values (NaN, Infinity, negative, >100%).
- * - Returns `null` when no valid quota/balance field is present (never fabricates 0).
+ * Supported `_x.ai/billing` fields (both top-level and nested `currentPeriod` / `current_period`):
+ *   - `billingCycle`: `"WEEKLY"` | `"MONTHLY"` -> `billing_cycle: "weekly" | "monthly"`
+ *   - `creditUsagePercent`: consumed percentage [0, 100] -> `used_pct` & `remaining_pct = 100 - used_pct`
+ *   - `billingPeriodEnd`: ISO-8601 / Unix sec / Unix ms -> `resets_at`
+ *   - `includedUsed` / `totalUsed` + `monthlyLimit` (> 0): unit-independent ratio fallback when
+ *     `creditUsagePercent` is absent (never mislabels unit-less credit/cent counters as USD)
+ *
+ * Security & honesty invariants:
+ *   - Strips all unknown/PII/credential/URL/history fields.
+ *   - Drops malformed numeric values (NaN, Infinity, negative, >100%).
+ *   - Returns `null` when no valid quota/balance field is present (never fabricates 0%).
  */
 export function parseGrokQuotaPayload(
   raw: unknown,
@@ -337,23 +368,63 @@ export function parseGrokQuotaPayload(
     ?? asRecord(unwrapped.balance)
     ?? asRecord(unwrapped.usage)
     ?? unwrapped;
+  const period = asRecord(obj.currentPeriod)
+    ?? asRecord(obj.current_period)
+    ?? asRecord(unwrapped.currentPeriod)
+    ?? asRecord(unwrapped.current_period);
 
-  const rawRemainingPct = pct(obj.remaining_pct ?? obj.remainingPct ?? obj.remaining_percent ?? obj.remainingPercent);
-  const rawUsedPct = pct(obj.used_pct ?? obj.usedPct ?? obj.used_percent ?? obj.usedPercent ?? obj.percent_used ?? obj.percentUsed);
+  const pick = (...keys: string[]): unknown => {
+    for (const scope of [period, obj, unwrapped]) {
+      if (!scope) continue;
+      for (const k of keys) {
+        if (scope[k] !== undefined && scope[k] !== null) return scope[k];
+      }
+    }
+    return undefined;
+  };
+
+  const billingCycle = normalizeBillingCycle(pick("billingCycle", "billing_cycle"));
+
+  const rawRemainingPct = pct(pick("remaining_pct", "remainingPct", "remaining_percent", "remainingPercent"));
+  const explicitUsedPct = pct(
+    pick(
+      "creditUsagePercent",
+      "credit_usage_percent",
+      "used_pct",
+      "usedPct",
+      "used_percent",
+      "usedPercent",
+      "percent_used",
+      "percentUsed",
+    ),
+  );
+
+  // Unit-independent ratio fallback when creditUsagePercent is absent but includedUsed + cycle limit exist.
+  let derivedUsedPct: number | null = null;
+  if (rawRemainingPct === null && explicitUsedPct === null) {
+    const usedUnits = nonNegFinite(pick("includedUsed", "included_used", "totalUsed", "total_used"));
+    const limitUnits = posFinite(
+      pick("monthlyLimit", "monthly_limit", "weeklyLimit", "weekly_limit", "includedLimit", "included_limit"),
+    );
+    if (usedUnits !== null && limitUnits !== null) {
+      const clamped = Math.min(100, Math.max(0, (usedUnits / limitUnits) * 100));
+      derivedUsedPct = Math.round(clamped * 10) / 10;
+    }
+  }
+
+  const rawUsedPct = explicitUsedPct ?? derivedUsedPct;
   const remainingPct = rawRemainingPct ?? (rawUsedPct !== null ? Math.round((100 - rawUsedPct) * 10) / 10 : null);
   const usedPct = rawUsedPct ?? (rawRemainingPct !== null ? Math.round((100 - rawRemainingPct) * 10) / 10 : null);
 
-  const remainingUsd = nonNegUsd(obj.remaining_usd ?? obj.remainingUsd ?? obj.balance_usd ?? obj.balanceUsd);
-  const limitUsd = nonNegUsd(obj.limit_usd ?? obj.limitUsd ?? obj.quota_usd ?? obj.quotaUsd);
-  const resetsAt = canonicalIso(obj.resets_at ?? obj.resetsAt ?? obj.reset_at ?? obj.resetAt);
+  // Only populate *_usd from explicitly USD-denominated fields (never mislabel credit/cent counters as USD).
+  const remainingUsd = nonNegUsd(pick("remaining_usd", "remainingUsd", "balance_usd", "balanceUsd"));
+  const limitUsd = nonNegUsd(pick("limit_usd", "limitUsd", "quota_usd", "quotaUsd"));
+  const resetsAt = canonicalIso(
+    pick("billingPeriodEnd", "billing_period_end", "resets_at", "resetsAt", "reset_at", "resetAt"),
+  );
 
-  const explicitExhausted = typeof obj.balance_exhausted === "boolean"
-    ? obj.balance_exhausted
-    : typeof obj.balanceExhausted === "boolean"
-      ? obj.balanceExhausted
-      : typeof obj.exhausted === "boolean"
-        ? obj.exhausted
-        : null;
+  const rawExhausted = pick("balance_exhausted", "balanceExhausted", "exhausted");
+  const explicitExhausted = typeof rawExhausted === "boolean" ? rawExhausted : null;
 
   const hasAnyMetric =
     remainingPct !== null
@@ -373,6 +444,7 @@ export function parseGrokQuotaPayload(
     status: exhausted ? "exhausted" : "ok",
     observed_at: nowIso ?? new Date().toISOString(),
     source,
+    billing_cycle: billingCycle,
     balance_exhausted: exhausted,
     remaining_pct: remainingPct,
     used_pct: usedPct,
