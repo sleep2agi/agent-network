@@ -101,6 +101,17 @@ import {
   type GrokLoginState,
 } from "./grok-login.js";
 import { projectGrokCatalog } from "./grok-catalog.js";
+import {
+  clampRuntimeInstallWaitMs,
+  enqueueRuntimeInstallPost,
+  prepareRuntimeInstallPoll,
+  readRuntimeInstallDoorbell,
+  RUNTIME_INSTALL_MAX_BODY_BYTES,
+  RUNTIME_INSTALL_POLL_DEFAULT_WAIT_MS,
+  RUNTIME_INSTALL_RECHECK_DEFAULT_WAIT_MS,
+  RUNTIME_INSTALL_START_DEFAULT_WAIT_MS,
+  sanitizeRuntimeInstallCapability,
+} from "./runtime-install.js";
 import { listAdoptionCandidates, snapshotReportsAdoptionDiscovery } from "./adoption-candidates.js";
 import { restrictedMemberSeesFile, restrictedMemberAttachmentsDenied } from "./restricted-files.js";
 import { dmParticipantSeesFile, listDmThread, listDmThreads, sendHumanDm } from "./human-dm.js";
@@ -9256,12 +9267,14 @@ return Bun.serve({
           //    而这一格存在的全部意义就是让人分辨新鲜和陈旧。
           let snapObservedMsAgo: number | undefined;
           let snapReadiness: ReturnType<typeof sanitizeRuntimeReadiness>;
+          let snapRuntimeInstallCap: ReturnType<typeof sanitizeRuntimeInstallCapability> = {};
           // #4495 —— 源能力,只在 daemon 真的按契约上报时才有键。
           const snapCaps: Record<string, string> = {};
           if (r.config_snapshot) {
             try {
               const parsed = typeof r.config_snapshot === "string" ? JSON.parse(r.config_snapshot) : r.config_snapshot;
               snapRole = typeof parsed?.role === "string" ? parsed.role : null;
+              snapRuntimeInstallCap = sanitizeRuntimeInstallCapability(parsed);
               const caps = parsed?.daemon_capabilities;
               if (typeof caps?.adopt_capable === "boolean") snapAdoptCapable = caps.adopt_capable;
               if (snapshotReportsAdoptionDiscovery(parsed)) snapAdoptionDiscovery = true;
@@ -9296,11 +9309,11 @@ return Bun.serve({
             } catch { /* malformed */ }
           }
           return { row: r, role: snapRole, canCreate: snapCanCreate, blockedReason: snapBlockedReason,
-            observedMsAgo: snapObservedMsAgo, readiness: snapReadiness, adoptCapable: snapAdoptCapable,
-            adoptionDiscovery: snapAdoptionDiscovery, caps: snapCaps };
+            observedMsAgo: snapObservedMsAgo, readiness: snapReadiness, runtimeInstallCap: snapRuntimeInstallCap,
+            adoptCapable: snapAdoptCapable, adoptionDiscovery: snapAdoptionDiscovery, caps: snapCaps };
         })
         .filter(({ role }) => role === "host_supervisor")
-        .map(({ row: r, canCreate, blockedReason, observedMsAgo, readiness, adoptCapable, adoptionDiscovery, caps }) => {
+        .map(({ row: r, canCreate, blockedReason, observedMsAgo, readiness, runtimeInstallCap, adoptCapable, adoptionDiscovery, caps }) => {
           let online = false;
           let lastSeenAt: string | null = null;
           if (r.session_last_seen) {
@@ -9383,6 +9396,13 @@ return Bun.serve({
           // 只在 daemon 真的报了时出现;**不影响** can_create_nodes(旧 app 依赖它的语义)。
           // 内容不含路径与凭据(上报侧只发存在性 + 版本号 + 通用修法),所以不按角色脱敏。
           if (readiness) out.runtime_readiness = readiness;
+          // #6197 —— daemon 一键安装 CLI 能力（老 daemon 不报则不输出键）。
+          if (runtimeInstallCap.runtime_install_capable !== undefined) {
+            out.runtime_install_capable = runtimeInstallCap.runtime_install_capable;
+          }
+          if (runtimeInstallCap.installable_runtimes !== undefined) {
+            out.installable_runtimes = runtimeInstallCap.installable_runtimes;
+          }
           // app「新建节点」确认页的默认工作目录根。出现即表示该 daemon 认 node_spec.workdir;
           // 缺席(老 daemon / 老 hub 的 zod 剥掉了它)时 app 藏起那一行、不发 workdir。
           // 🔴 它是那台机器的家目录路径 —— 与 ip_internal 同级,只给 admin/owner。
@@ -9824,6 +9844,8 @@ return Bun.serve({
           tags: parseStoredTags(r.tags),
           attrs_revision: Number(r.attrs_revision ?? 0),
           role,
+          // #6197 —— host_supervisor 一键安装 CLI 能力透传（老 daemon 与普通节点不输出多余键）。
+          ...(role === "host_supervisor" ? sanitizeRuntimeInstallCapability(parsedSnapshot) : {}),
           opencode_catalog: light ? undefined : opencodeCatalog,
           opencode_catalog_state: opencodeCatalogState,
           opencode_agents: light ? undefined : opencodeAgents,
@@ -10631,6 +10653,94 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: requestId }, { status: 499, headers: noStore }));
       }
       const finalRes = readGrokLoginRequest(caller, nodeId, requestId);
+      return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+    }
+
+    // #6197 PR 2 — Host-supervisor one-click runtime CLI install control plane (REST-only, 0 new DB tables,
+    // 0 new MCP tools; reuses `node_rules_requests` doorbell + strict owner/admin RBAC + Codex allowlist).
+    const runtimeInstallPost = url.pathname.match(/^\/api\/nodes\/([^/]+)\/runtime-install$/);
+    const runtimeInstallGet = url.pathname.match(/^\/api\/nodes\/([^/]+)\/runtime-install\/([^/]+)$/);
+    if ((runtimeInstallPost && req.method === "POST") || (runtimeInstallGet && req.method === "GET")) {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      let daemonNodeId = "";
+      try {
+        daemonNodeId = decodeURIComponent((runtimeInstallPost ?? runtimeInstallGet)![1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      if (!daemonNodeId || daemonNodeId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      const caller = {
+        authCtx: headerAuth,
+        rawCredential,
+        isAdmin,
+        requestedNetworkId: url.searchParams.get("network_id"),
+        networkRole: (networkId: string) => restCallerNetworkRole(headerAuth, networkId),
+      };
+
+      if (runtimeInstallPost && req.method === "POST") {
+        const cl = Number(req.headers.get("content-length") ?? "");
+        if (Number.isFinite(cl) && cl > RUNTIME_INSTALL_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        let body: unknown;
+        try {
+          const rawText = await req.text();
+          if (Buffer.byteLength(rawText, "utf8") > RUNTIME_INSTALL_MAX_BODY_BYTES) {
+            return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+          }
+          body = rawText.trim() ? JSON.parse(rawText) : null;
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+        }
+        const enqueued = enqueueRuntimeInstallPost(caller, daemonNodeId, body);
+        if (!enqueued.ok || enqueued.terminal) {
+          return withCors(req, Response.json(enqueued.body, { status: enqueued.httpStatus, headers: noStore }));
+        }
+        const defaultWaitMs = enqueued.op === "runtime_readiness_refresh"
+          ? RUNTIME_INSTALL_RECHECK_DEFAULT_WAIT_MS
+          : RUNTIME_INSTALL_START_DEFAULT_WAIT_MS;
+        const waitMs = clampRuntimeInstallWaitMs(url.searchParams.get("wait_ms"), defaultWaitMs);
+        if (waitMs <= 0) {
+          return withCors(req, Response.json(enqueued.body, { status: 200, headers: noStore }));
+        }
+        const waitOutcome = await waitForRulesFileResult(enqueued.doorbellRequestId, waitMs, req.signal);
+        if (waitOutcome === "aborted" || req.signal.aborted) {
+          return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: enqueued.installRequestId }, { status: 499, headers: noStore }));
+        }
+        const finalRes = readRuntimeInstallDoorbell(caller, daemonNodeId, enqueued.doorbellRequestId, enqueued.installRequestId);
+        return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+      }
+
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent(runtimeInstallGet![2] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      const plan = prepareRuntimeInstallPoll(caller, daemonNodeId, requestId);
+      if (plan.kind === "respond") {
+        return withCors(req, Response.json(plan.outcome.body, { status: plan.outcome.httpStatus, headers: noStore }));
+      }
+      const waitMs = clampRuntimeInstallWaitMs(url.searchParams.get("wait_ms"), RUNTIME_INSTALL_POLL_DEFAULT_WAIT_MS);
+      if (waitMs <= 0) {
+        const snapshotRes = readRuntimeInstallDoorbell(caller, daemonNodeId, plan.doorbellRequestId, plan.installRequestId);
+        return withCors(req, Response.json(snapshotRes.body, { status: snapshotRes.httpStatus, headers: noStore }));
+      }
+      const remainingMs = Math.max(1, RULES_REQUEST_STALE_MS - plan.ageMs + 25);
+      const waitOutcome = await waitForRulesFileResult(plan.doorbellRequestId, Math.min(waitMs, remainingMs), req.signal);
+      if (waitOutcome === "aborted" || req.signal.aborted) {
+        return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: plan.installRequestId }, { status: 499, headers: noStore }));
+      }
+      const finalRes = readRuntimeInstallDoorbell(caller, daemonNodeId, plan.doorbellRequestId, plan.installRequestId);
       return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
     }
 
