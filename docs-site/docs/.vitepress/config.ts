@@ -7,10 +7,10 @@ export default withMermaid(defineConfig({
   cleanUrls: true,
   // 首页(zh / en)的标语只写在 frontmatter 的 hero.text 一处(#567):<title> 后缀、meta description
   // 和 og / twitter 标签都从 hero.text(标语)+ hero.tagline(副标题)派生,换标语只改 index.md 那一行。
-  // 只作用于 layout: home 的页面,其他页面不动。
+  // 同时支持使用自定义布局的中英文首页。
   transformPageData(pageData) {
     const fm = pageData.frontmatter
-    if (fm.layout !== 'home' || !fm.hero?.text) return
+    if ((fm.layout !== 'home' && !fm.agentHome) || !fm.hero?.text) return
     const slogan = String(fm.hero.text)
     const sub = fm.hero.tagline ? String(fm.hero.tagline).replace(/<\/span>/g, '。').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() : ''
     const name = String(fm.hero.name ?? fm.title ?? 'Agent Network')
