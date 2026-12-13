@@ -2,14 +2,6 @@
 import { computed, onMounted, ref } from 'vue'
 import { withBase } from 'vitepress'
 
-// 下载页（admin 2026-12-03「太丑了，推导重来」）。
-// 推导：来这页的人只想做一件事——拿到自己这台机器能装的包。所以
-//   1. 首屏只有一个大按钮：按 UA 认出的系统，直接给推荐包；
-//   2. 其他系统放成一排同样大小的卡片，每张一个「下载」按钮；
-//   3. 线路、文件名、.msi、校验文件这些只给需要的人，收成小字链接或「安装遇到问题？」；
-//   4. 读取最新版本时占位卡片不塌、不出空白页。
-// 中文页默认走国内镜像（ModelScope），英文页默认走 GitHub；另一条线路是小字备用链接。
-
 type Asset = {
   platform: string
   kind: string
@@ -42,528 +34,369 @@ const error = ref(false)
 const catalog = ref<Catalog | null>(null)
 const currentPlatform = ref('')
 
-const copy = computed(() => zh.value ? {
-  title: '下载 Agent Network',
-  titleLead: '下载 ',
-  lead: '在电脑和手机上，随时和你的 Agent 对话、派活、看进度。',
-  loading: '正在读取最新版本…',
-  error: '暂时读不到最新版本，可以先去 GitHub 下载。',
-  errorButton: '去 GitHub 下载',
-  downloadFor: (name: string) => `下载 ${name} 版`,
-  download: '下载',
-  otherSystems: '全部系统',
-  primaryRoute: '国内线路',
-  backupRoute: '下载慢？换 GitHub 下载',
-  backupRouteShort: 'GitHub 下载',
-  mirrorRouteShort: '国内线路下载',
-  msi: '企业批量部署用 .msi',
-  soonSuffix: '即将推出。',
-  listSep: '、',
-  iphone: 'iPhone / iPad 版即将推出。可以先在电脑上安装。',
-  unknown: '选择你的系统下载：',
-  help: '安装遇到问题？',
-  notes: '这一版更新了什么',
-  all: '历史版本',
-  cli: '只要命令行 anet？看安装指南',
-  checksum: '校验文件',
-  devtest: '开发者内测包',
-  released: '发布于',
-} : {
-  title: 'Download Agent Network',
-  titleLead: 'Download ',
-  lead: 'Talk to your agents, hand out work and follow progress from your computer or phone.',
-  loading: 'Looking up the latest version…',
-  error: 'The latest version is unavailable right now. You can download it from GitHub.',
-  errorButton: 'Download from GitHub',
-  downloadFor: (name: string) => `Download for ${name}`,
-  download: 'Download',
-  otherSystems: 'All systems',
-  primaryRoute: 'GitHub',
-  backupRoute: 'Slow download? Try the China mirror',
-  backupRouteShort: 'China mirror',
-  mirrorRouteShort: 'China mirror',
-  msi: '.msi for managed installs',
-  soonSuffix: 'coming soon.',
-  listSep: ', ',
-  iphone: 'The iPhone / iPad app is coming soon. Install it on your computer for now.',
-  unknown: 'Pick your system:',
-  help: 'Trouble installing?',
-  notes: 'What’s new in this version',
-  all: 'All versions',
-  cli: 'Only need the anet command line? See the install guide',
-  checksum: 'Checksum',
-  devtest: 'developer test build',
-  released: 'Released',
-})
-
-// 卡片顺序固定，未发布的平台也占一格，告诉用户「有计划，只是还没好」。
-const platforms = computed(() => zh.value ? [
-  { id: 'macos', title: 'macOS', device: 'desktop', need: 'Apple 芯片（M1 及以上）' },
-  { id: 'windows', title: 'Windows', device: 'desktop', need: 'Windows 10 / 11，64 位' },
-  { id: 'android', title: 'Android', device: 'phone', need: 'Android 7.0 及以上' },
-  { id: 'harmony', title: '鸿蒙', device: 'phone', need: 'HarmonyOS NEXT（5 / 6）' },
-  { id: 'ios', title: 'iPhone / iPad', device: 'phone', need: '通过 TestFlight 分发' },
-  { id: 'linux', title: 'Linux', device: 'desktop', need: 'Ubuntu 24.04' },
-] : [
-  { id: 'macos', title: 'macOS', device: 'desktop', need: 'Apple silicon (M1 or later)' },
-  { id: 'windows', title: 'Windows', device: 'desktop', need: 'Windows 10 / 11, 64-bit' },
-  { id: 'android', title: 'Android', device: 'phone', need: 'Android 7.0 or later' },
-  { id: 'harmony', title: 'HarmonyOS', device: 'phone', need: 'HarmonyOS NEXT (5 / 6)' },
-  { id: 'ios', title: 'iPhone / iPad', device: 'phone', need: 'Distributed through TestFlight' },
-  { id: 'linux', title: 'Linux', device: 'desktop', need: 'Ubuntu 24.04' },
-])
-
-const helpItems = computed(() => zh.value ? [
-  { title: 'macOS', body: '打开下载的 .dmg，把 Agent Network 拖进「应用程序」，再从启动台打开。' },
-  { title: 'Windows', body: '运行 .exe 安装。如果出现「Windows 已保护你的电脑」，点「更多信息」，再点「仍要运行」。' },
-  { title: 'Android', body: '下载 .apk 后点开安装。系统拦截时，按提示允许浏览器「安装未知应用」。' },
-  { title: '鸿蒙', body: 'HarmonyOS 4 及更早的版本可以直接装 Android 包；鸿蒙 NEXT 的安装包即将推出。' },
-  { title: '装好之后', body: '打开 App，填入你们团队的 Hub 地址和账号登录。还没有 Hub？看「10 分钟跑通第一个节点」。' },
-] : [
-  { title: 'macOS', body: 'Open the downloaded .dmg, drag Agent Network into Applications, then open it from Launchpad.' },
-  { title: 'Windows', body: 'Run the .exe. If “Windows protected your PC” appears, choose “More info”, then “Run anyway”.' },
-  { title: 'Android', body: 'Open the downloaded .apk. If the system blocks it, allow your browser to install unknown apps.' },
-  { title: 'HarmonyOS', body: 'HarmonyOS 4 and earlier can install the Android package. The HarmonyOS NEXT package is coming soon.' },
-  { title: 'After installing', body: 'Open the app and sign in with your team’s Hub address and account. No Hub yet? See the quick start.' },
-])
-
-const platformAssets = (id: string) => catalog.value?.platforms.find((platform) => platform.id === id)?.assets ?? []
-const installAssets = (id: string) => platformAssets(id).filter((asset) => asset.role === 'install')
-const devAssets = (id: string) => platformAssets(id).filter((asset) => asset.role === 'devtest')
-// 每个平台的主包：Windows 是 .exe（kindRank 已把 .msi 排在后面）。
-const mainAsset = (id: string) => installAssets(id)[0]
-const extraAssets = (id: string) => installAssets(id).slice(1)
-const platformInfo = (id: string) => platforms.value.find((platform) => platform.id === id)
-
-// 中文默认国内镜像，英文默认 GitHub；缺哪条就用另一条。
-const primaryUrl = (asset: Asset) => (zh.value ? asset.mirrorUrl || asset.url : asset.url || asset.mirrorUrl) || undefined
-const backupUrl = (asset: Asset) => {
-  const other = zh.value ? asset.url : asset.mirrorUrl
-  return other && other !== primaryUrl(asset) ? other : undefined
-}
-
-const sizeLabel = (bytes: number | null) => typeof bytes === 'number' && bytes > 0 ? `${Math.round(bytes / (1024 * 1024))} MB` : ''
-const archLabel = (asset: Asset) => {
-  if (asset.platform === 'macos') return asset.architecture === 'x64' ? 'Intel' : (zh.value ? 'Apple 芯片' : 'Apple Silicon')
-  if (asset.architecture === 'x64') return 'x64'
-  if (asset.architecture === 'universal') return zh.value ? '通用' : 'Universal'
-  return asset.architecture ?? ''
-}
-const metaLine = (asset: Asset) => [
-  `v${asset.version || catalog.value?.version || ''}`,
-  archLabel(asset),
-  sizeLabel(asset.bytes),
-].filter(Boolean).join(' · ')
-
-// 只给有安装包的系统出卡片；还没有的收成一行「即将推出」，不占一排灰卡片。
-// 读取中先按「通常有包」的三个系统占位，避免布局跳动。
-const usuallyShipped = ['macos', 'windows', 'android']
-const shownPlatforms = computed(() => platforms.value.filter((platform) =>
-  loading.value || error.value ? usuallyShipped.includes(platform.id) : !!mainAsset(platform.id)))
-const soonPlatforms = computed(() => loading.value || error.value ? [] : platforms.value.filter((platform) => !mainAsset(platform.id)))
-const cardMeta = (asset: Asset) => [`v${asset.version || catalog.value?.version || ''}`, sizeLabel(asset.bytes)].filter(Boolean).join(' · ')
-
-const recommended = computed(() => currentPlatform.value ? mainAsset(currentPlatform.value) : undefined)
-const recommendedTitle = computed(() => platformInfo(currentPlatform.value)?.title ?? '')
+const t = (cn: string, en: string) => zh.value ? cn : en
+const guide = (slug: string) => withBase(t('/guide/', '/en/guide/') + slug)
 const githubReleases = 'https://github.com/sleep2agi/agent-network-app/releases'
-const guideBase = computed(() => zh.value ? '' : '/en')
+const labels = computed(() => [
+  { id: 'macos', name: 'macOS', hint: t('Apple 芯片', 'Apple Silicon'),
+    instruction: t('打开 DMG，将 Agent Network 拖入「应用程序」，再从那里打开。', 'Open the DMG, drag Agent Network into Applications, then open it there.') },
+  { id: 'windows', name: 'Windows', hint: 'Windows 10 / 11',
+    instruction: t('双击 EXE，按照安装向导完成设置。企业批量部署可选 MSI。', 'Run the EXE and follow the setup wizard. For managed deployments, use the MSI if available.') },
+  { id: 'linux', name: 'Linux', hint: 'Ubuntu 24.04',
+    instruction: t('在软件安装器中打开 DEB 软件包。', 'Open the DEB package in your software installer.') },
+  { id: 'android', name: 'Android', hint: 'Android 7.0+',
+    instruction: t('在手机上打开下载的 APK 完成安装，再用已有的 Hub 地址和账号登录。', 'Open the APK on your phone to install it. Sign in with your Hub address and account.') },
+  { id: 'harmony', name: t('鸿蒙', 'HarmonyOS'), hint: 'HarmonyOS NEXT',
+    instruction: t('请按发布说明中的步骤安装。', 'Follow the installation steps in the release notes.') },
+  { id: 'ios', name: 'iPhone / iPad', hint: 'TestFlight',
+    instruction: t('在 TestFlight 中接受邀请，再点击安装。', 'Accept your invitation in TestFlight, then tap Install.') },
+])
 
-onMounted(async () => {
+const primaryUrl = (a: Asset) => (zh.value ? a.mirrorUrl || a.url : a.url || a.mirrorUrl) || undefined
+const alternate = (a: Asset) => a.url && a.mirrorUrl && a.url !== a.mirrorUrl
+  ? (zh.value ? a.url : a.mirrorUrl) : undefined
+const fileType = (a: Asset) => a.kind === 'nsis' ? 'EXE' : a.kind.toUpperCase()
+const arch = (a: Asset) => {
+  if (a.platform === 'macos' && a.architecture === 'arm64') return t('Apple 芯片', 'Apple Silicon')
+  if (a.platform === 'macos' && a.architecture === 'x64') return 'Intel'
+  if (a.architecture === 'universal') return t('通用', 'Universal')
+  return a.architecture
+}
+const size = (a: Asset) => a.bytes ? Math.max(0.1, Math.round(a.bytes / 100000) / 10) + ' MB' : ''
+const version = (a: Asset) => 'v' + (a.version || catalog.value?.version)
+const meta = (a: Asset) => [version(a), arch(a), fileType(a), size(a)].filter(Boolean).join(' · ')
+
+// Preserve the catalog order (EXE before MSI). Never promote an audit archive or a test build.
+const systems = computed(() => labels.value.map(system => {
+  const assets = catalog.value?.platforms.find(p => p.id === system.id)?.assets.filter(primaryUrl) ?? []
+  const [main, ...others] = assets.filter(a => a.role === 'install')
+  return { ...system, main, others, tests: assets.filter(a => a.role === 'devtest') }
+}))
+const available = computed(() => systems.value.filter(s => s.main))
+const unavailable = computed(() => systems.value.filter(s => !s.main))
+const recommended = computed(() => available.value.find(s => s.id === currentPlatform.value))
+
+async function load() {
+  loading.value = true
+  error.value = false
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 12000)
+  try {
+    const response = await fetch(withBase('/api/desktop-downloads'), { cache: 'no-store', signal: controller.signal })
+    if (!response.ok) throw new Error('catalog unavailable')
+    const data = await response.json()
+    if (!data?.version || !Array.isArray(data.platforms) ||
+        data.platforms.some((p: Platform) => !Array.isArray(p?.assets))) throw new Error('invalid catalog')
+    catalog.value = data
+    error.value = !available.value.length
+  } catch {
+    error.value = true
+  } finally {
+    window.clearTimeout(timeout)
+    loading.value = false
+  }
+}
+
+onMounted(() => {
   const ua = navigator.userAgent
-  // 鸿蒙 NEXT 的浏览器 UA 带 OpenHarmony / HarmonyOS 且没有 Android；老鸿蒙（带 Android）仍按安卓推荐。
+  const ipad = /Macintosh/i.test(ua) && navigator.maxTouchPoints > 0
   currentPlatform.value = /OpenHarmony|HarmonyOS/i.test(ua) && !/Android/i.test(ua) ? 'harmony'
     : /Android/i.test(ua) ? 'android'
-    : /iPhone|iPad|iPod/i.test(ua) ? 'ios'
+    : ipad || /iPhone|iPad|iPod/i.test(ua) ? 'ios'
     : /Windows/i.test(ua) ? 'windows'
     : /Macintosh|Mac OS X/i.test(ua) ? 'macos'
     : /Linux/i.test(ua) ? 'linux' : ''
-  try {
-    const response = await fetch(withBase('/api/desktop-downloads'), { cache: 'no-store' })
-    if (!response.ok) throw new Error(`downloads HTTP ${response.status}`)
-    const payload = await response.json()
-    if (!payload?.version || !Array.isArray(payload.platforms)) throw new Error('invalid catalog')
-    catalog.value = payload
-  } catch (cause) {
-    console.error(cause)
-    error.value = true
-  } finally {
-    loading.value = false
-  }
+  load()
 })
 </script>
 
 <template>
-  <div class="dl-stage">
-  <div class="dl-glow" aria-hidden="true" />
-  <div class="dl" :data-download-catalog="lang">
-    <header class="dl-hero">
-      <h1 class="dl-title">{{ copy.titleLead }}<span class="dl-mark">Agent Network</span></h1>
-      <p class="dl-lead">{{ copy.lead }}</p>
-
-      <div class="dl-hero-action" aria-live="polite">
-        <template v-if="loading">
-          <span class="dl-btn dl-btn-lg dl-btn-wait" aria-disabled="true">{{ copy.loading }}</span>
-          <span class="dl-hero-meta">&nbsp;</span>
-        </template>
-        <template v-else-if="error">
-          <a class="dl-btn dl-btn-lg" :href="githubReleases" rel="noopener">{{ copy.errorButton }}</a>
-          <span class="dl-hero-meta">{{ copy.error }}</span>
-        </template>
-        <template v-else-if="recommended">
-          <div class="download-recommendation">
-            <a class="dl-btn dl-btn-lg" :href="primaryUrl(recommended)">
-              <svg class="dl-btn-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9m0 0-3.5-3.5M10 12l3.5-3.5M4 15.5h12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              {{ copy.downloadFor(recommendedTitle) }}
-            </a>
-            <span class="dl-hero-meta">{{ metaLine(recommended) }}</span>
+  <main class="downloads" :data-download-catalog="lang">
+    <header class="hero">
+      <div class="wrap intro">
+        <div class="pitch">
+          <a class="release" :href="catalog?.releaseUrl || githubReleases">
+            <span>{{ t('桌面版', 'Desktop') }}</span>
+            <template v-if="catalog">
+              v{{ catalog.version }}
+              <time v-if="catalog.publishedAt" :datetime="catalog.publishedAt">{{ catalog.publishedAt.slice(0, 10) }}</time>
+            </template>
+            <template v-else>GitHub Releases</template> ↗
+          </a>
+          <h1>{{ t('下载', 'Download') }} <span>Agent Network</span></h1>
+          <p>{{ t('在电脑上连接编程助手，出门用手机派任务、看结果。', 'Connect coding agents on desktop. Assign tasks and review results from your phone.') }}</p>
+          <div class="action" role="status" aria-live="polite">
+            <template v-if="loading">
+              <span class="primary waiting">{{ t('正在获取安装包…', 'Checking downloads…') }}</span>
+            </template>
+            <template v-else-if="error">
+              <strong>{{ t('暂时无法获取安装包列表。', 'We couldn’t load the installers.') }}</strong>
+              <div class="row">
+                <a class="primary" :href="githubReleases">{{ t('去 GitHub 下载', 'Get releases on GitHub') }} ↗</a>
+                <button type="button" @click="load">{{ t('重试', 'Retry') }}</button>
+              </div>
+            </template>
+            <div v-else-if="recommended" class="row">
+              <div class="download-recommendation">
+                <a class="primary" :href="primaryUrl(recommended.main)">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+                  {{ zh ? '下载 ' + recommended.name + ' 版' : 'Download for ' + recommended.name }}
+                </a>
+                <p>{{ meta(recommended.main) }}</p>
+              </div>
+              <a v-if="alternate(recommended.main)" :href="alternate(recommended.main)">
+                {{ t('换 GitHub 下载', 'China mirror') }} ↗
+              </a>
+            </div>
+            <template v-else>
+              <a v-if="currentPlatform === 'linux'" class="primary" :href="guide('install')">
+                {{ t('在 Linux 安装 CLI', 'Install the CLI on Linux') }} →
+              </a>
+              <a v-else class="primary" href="#platforms">{{ t('选择系统', 'Choose a platform') }} ↓</a>
+              <p v-if="currentPlatform === 'ios'">{{ t('iPhone 和 iPad 仅限 TestFlight 邀请。', 'iPhone and iPad require a TestFlight invitation.') }}</p>
+              <p v-else-if="currentPlatform === 'linux'">{{ t('本次发布暂无 Linux 桌面安装包。', 'No Linux desktop installer in this release.') }}</p>
+            </template>
           </div>
-          <a v-if="backupUrl(recommended)" class="dl-quiet-link" :href="backupUrl(recommended)" rel="noopener">{{ copy.backupRoute }}</a>
-        </template>
-        <template v-else-if="currentPlatform === 'ios'">
-          <span class="dl-hero-meta dl-hero-meta-strong">{{ copy.iphone }}</span>
-        </template>
-        <template v-else>
-          <span class="dl-hero-meta dl-hero-meta-strong">{{ copy.unknown }}</span>
-        </template>
+          <noscript><a :href="githubReleases">GitHub Releases ↗</a></noscript>
+        </div>
+        <a class="preview" :href="guide('desktop-app')" :aria-label="t('了解客户端', 'Explore the desktop app')">
+          <img class="light-shot" src="/network/chat-light.webp" width="2880" height="1800" :alt="t('桌面端的 Agent 列表与会话', 'Agent list and conversation on desktop')">
+          <img class="dark-shot" src="/network/chat-dark.webp" width="2880" height="1800" :alt="t('桌面端的 Agent 列表与会话', 'Agent list and conversation on desktop')">
+        </a>
       </div>
     </header>
 
-    <section class="dl-section" :aria-label="copy.otherSystems">
-      <h2 class="dl-section-title">{{ copy.otherSystems }}</h2>
-      <div class="dl-grid">
-        <article
-          v-for="platform in shownPlatforms"
-          :id="platform.id"
-          :key="platform.id"
-          class="dl-card"
-          :class="{ 'dl-card-current': platform.id === currentPlatform }"
-        >
-          <div class="dl-card-head">
-            <svg v-if="platform.device === 'desktop'" class="dl-device" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="11" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2 19h20" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-            <svg v-else class="dl-device" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.75" width="10" height="18.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M11 18h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-            <h3 class="dl-card-title">{{ platform.title }}</h3>
-          </div>
-          <p class="dl-card-need">{{ platform.need }}</p>
-
-          <div class="dl-card-foot">
-            <template v-if="loading">
-              <span class="dl-btn dl-btn-wait" aria-disabled="true">{{ copy.download }}</span>
-            </template>
-            <template v-else-if="mainAsset(platform.id)">
-              <a class="dl-btn" :class="{ 'dl-btn-ghost': platform.id !== currentPlatform }" :href="primaryUrl(mainAsset(platform.id)!)">{{ copy.download }}</a>
-              <span class="dl-card-meta">{{ cardMeta(mainAsset(platform.id)!) }}</span>
-              <span class="dl-card-links">
-                <a v-if="backupUrl(mainAsset(platform.id)!)" :href="backupUrl(mainAsset(platform.id)!)" rel="noopener">{{ zh ? copy.backupRouteShort : copy.mirrorRouteShort }}</a>
-                <a v-for="asset in extraAssets(platform.id)" :key="asset.name" :href="primaryUrl(asset)">{{ asset.kind === 'msi' ? copy.msi : asset.name }}</a>
-                <a v-if="mainAsset(platform.id)!.checksumUrl" :href="mainAsset(platform.id)!.checksumUrl">{{ copy.checksum }}</a>
-              </span>
-            </template>
-          </div>
-        </article>
+    <div class="wrap catalog">
+      <section v-if="!error" id="platforms" :aria-busy="loading">
+        <div class="heading">
+          <h2>{{ t('各平台安装包', 'All downloads') }}</h2>
+          <a :href="githubReleases">{{ t('历史版本', 'All releases') }} ↗</a>
+        </div>
+        <div v-if="loading" class="skeleton" aria-hidden="true"></div>
+        <div v-else class="packages">
+          <article v-for="s in available" :key="s.id" :id="s.id">
+            <div class="system">
+              <svg v-if="s.id === 'macos'" viewBox="0 0 24 24" aria-hidden="true" class="brand apple">
+                <path d="M17 1c.1 2.6-1.9 5-4.5 5.2C12.2 3.9 14.5 1.3 17 1ZM20.9 8.7a5.5 5.5 0 0 0 .6 9C20 21 18.6 23 16.6 23c-1.6 0-2.2-1-4.3-1s-2.9 1-4.3 1C5.7 23 2 17.4 2 12.5c0-3.9 2.8-6.3 5.6-6.3 1.9 0 3.2 1 4.5 1 1.1 0 2.7-1 4.6-1 1.7 0 3.2.9 4.2 2.5Z"/>
+              </svg>
+              <svg v-else-if="s.id === 'windows'" viewBox="0 0 24 24" aria-hidden="true" class="brand windows">
+                <path d="M1 1h10.3v10.3H1zm11.7 0H23v10.3H12.7zM1 12.7h10.3V23H1zm11.7 0H23V23H12.7z"/>
+              </svg>
+              <svg v-else-if="s.id === 'android'" viewBox="0 0 24 24" aria-hidden="true" class="brand android">
+                <path fill-rule="evenodd" d="M0 18a12 12 0 0 1 6.2-9.7L4.1 4.7a.7.7 0 0 1 1.2-.7l2.2 3.7a12 12 0 0 1 9 0L18.7 4a.7.7 0 0 1 1.2.7l-2.1 3.6A12 12 0 0 1 24 18Zm6.5-4.1a1.1 1.1 0 1 0 0-2.2 1.1 1.1 0 0 0 0 2.2Zm11 0a1.1 1.1 0 1 0 0-2.2 1.1 1.1 0 0 0 0 2.2Z"/>
+              </svg>
+              <svg v-else viewBox="0 0 24 24" aria-hidden="true" class="brand"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+              <div>
+                <h3>{{ s.name }}</h3>
+                <p>{{ s.id === 'macos' ? arch(s.main) : s.hint }}</p>
+              </div>
+            </div>
+            <div class="specs">
+              <span>{{ version(s.main) }}</span>
+              <span v-if="s.id !== 'macos' && arch(s.main)">{{ arch(s.main) }}</span>
+              <span v-if="size(s.main)">{{ size(s.main) }}</span>
+            </div>
+            <div class="links">
+              <a class="get" :href="primaryUrl(s.main)" :aria-label="t('下载 ', 'Download ') + s.name + ' ' + fileType(s.main)">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+                {{ t('下载', 'Download') }} {{ fileType(s.main) }}
+              </a>
+              <div class="alternatives">
+                <a v-if="alternate(s.main)" :href="alternate(s.main)">{{ t('GitHub', 'China mirror') }}</a>
+                <a v-for="a in s.others" :key="a.name" :href="primaryUrl(a)" :title="a.name">{{ fileType(a) }} {{ arch(a) }}</a>
+                <a v-if="s.main.checksumUrl" :href="s.main.checksumUrl">SHA256</a>
+                <a v-if="s.main.notesUrl" :href="s.main.notesUrl">{{ t('更新说明', 'Notes') }}</a>
+              </div>
+            </div>
+          </article>
+        </div>
+        <p v-if="!loading && unavailable.length" class="missing">
+          {{ t('暂无公开安装包', 'No public installer') }} ·
+          <span v-for="(s, i) in unavailable" :id="s.id" :key="s.id">{{ i ? t('、', ', ') : '' }}{{ s.name }}{{ s.id === 'ios' ? t('（TestFlight 邀请制）', ' (TestFlight invites only)') : '' }}<a
+            v-for="a in s.tests" :key="a.name" :href="primaryUrl(a)" :data-devtest="a.name"
+          > {{ t('开发者内测包', 'Developer test build') }}</a></span>
+        </p>
+      </section>
+      <div class="resources">
+        <section>
+          <h2>{{ t('安装与登录', 'Installation and sign-in') }}</h2>
+          <details v-for="s in available" :key="s.id">
+            <summary>{{ s.name }}</summary>
+            <p>{{ s.instruction }}</p>
+          </details>
+          <details>
+            <summary>{{ t('第一次打开应用', 'First time opening the app') }}</summary>
+            <p>{{ t('在电脑上选择「本地工作区」即可使用内置 Hub。加入已有团队，请用团队提供的 Hub 地址和账号登录。', 'Choose Local workspace on desktop to use the built-in Hub. For an existing team, sign in with the Hub address and account provided by your team.') }}</p>
+          </details>
+        </section>
+        <section class="next">
+          <h2>{{ t('接下来', 'Next steps') }}</h2>
+          <a :href="guide('getting-started')">{{ t('连接第一个 Agent', 'Connect your first agent') }} <span>→</span></a>
+          <a :href="guide('desktop-app')">{{ t('客户端使用指南', 'Desktop and mobile guide') }} <span>→</span></a>
+          <div class="download-cli"><a :href="guide('install')">{{ t('安装命令行工具 anet', 'Install the anet CLI') }} <span>→</span></a></div>
+          <a :href="withBase(t('/changelog', '/en/changelog'))">{{ t('查看更新日志', 'Read the changelog') }} <span>→</span></a>
+        </section>
       </div>
-      <p v-if="soonPlatforms.length" class="dl-soon-line">
-        <span v-for="(platform, index) in soonPlatforms" :id="platform.id" :key="platform.id">{{ platform.title }}<template v-for="asset in devAssets(platform.id)" :key="asset.name"> (<a :href="asset.mirrorUrl || asset.url || undefined" rel="noopener" :data-devtest="asset.name">{{ copy.devtest }}</a>)</template>{{ index < soonPlatforms.length - 1 ? copy.listSep : '' }}</span>
-        {{ copy.soonSuffix }}
-      </p>
-    </section>
-
-    <details class="dl-help">
-      <summary>{{ copy.help }}</summary>
-      <dl>
-        <template v-for="item in helpItems" :key="item.title">
-          <dt>{{ item.title }}</dt>
-          <dd>{{ item.body }}</dd>
-        </template>
-      </dl>
-    </details>
-
-    <footer class="dl-foot">
-      <span v-if="catalog?.publishedAt" class="dl-foot-release">
-        v{{ catalog.version }} · {{ copy.released }} <time :datetime="catalog.publishedAt">{{ catalog.publishedAt.slice(0, 10) }}</time>
-      </span>
-      <a v-if="catalog?.releaseUrl" :href="catalog.releaseUrl" rel="noopener">{{ copy.notes }}</a>
-      <a :href="githubReleases" rel="noopener">{{ copy.all }}</a>
-      <span class="download-cli"><a :href="withBase(`${guideBase}/guide/install`)">{{ copy.cli }} →</a></span>
-    </footer>
-  </div>
-  </div>
+    </div>
+  </main>
 </template>
 
 <style scoped>
-/* 视觉跟 B站（blueleap.pro）「蓝色发光」主题（admin 2026-12-03）：
-   暖瓷白画布 + 纯白卡片细描边 + 右上角天蓝光晕 + 标题下天蓝荧光笔 + 天蓝渐变主按钮。
-   不用紫色渐变、卡片顶部彩条、大黑块和深钴蓝实心按钮。 */
-.dl-stage {
-  --dl-canvas: #f7f7f5;
-  --dl-card: #ffffff;
-  --dl-border: rgba(24, 24, 27, 0.09);
-  --dl-border-strong: rgba(14, 165, 233, 0.55);
-  --dl-glow: rgba(56, 189, 248, 0.24);
-  --dl-mark: linear-gradient(90deg, rgba(56, 189, 248, 0.34) 0%, rgba(96, 165, 250, 0.26) 55%, rgba(125, 211, 252, 0.2) 100%);
-  --dl-accent: #0284c7;
-  --dl-btn: linear-gradient(135deg, #0ea5e9 0%, #3b82f6 100%);
-  --dl-btn-hover: linear-gradient(135deg, #0284c7 0%, #2563eb 100%);
-  --dl-btn-shadow: 0 8px 24px -10px rgba(14, 165, 233, 0.65);
+.downloads {
+  --muted: var(--vp-c-text-2);
+  --edge: var(--vp-c-divider);
+  --link: var(--vp-c-brand-1);
+  --surface: var(--vp-c-bg-alt);
+  --blueprint: #ecf3ff;
+  --grid: #3776ed25;
+  color: var(--vp-c-text-1);
+  background: var(--vp-c-bg);
+}
+.dark .downloads {
+  --blueprint: #101f36;
+  --grid: #a4cbff26;
+  --surface: #18202e;
+}
+.wrap { width: min(1100px, 89%); margin: auto; }
+a, button { color: var(--link); font-weight: 550; }
+a:hover, button:hover { text-decoration: underline; text-underline-offset: 4px; }
+:is(a, button, summary):focus-visible { outline: 3px solid var(--link); outline-offset: 4px; }
+svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.hero {
   position: relative;
   overflow: hidden;
-  background: var(--dl-canvas);
+  border-bottom: 1px solid var(--edge);
+  background: linear-gradient(112deg, var(--vp-c-bg) 22%, var(--blueprint));
 }
-.dark .dl-stage {
-  --dl-canvas: var(--vp-c-bg);
-  --dl-card: #18181b;
-  --dl-border: rgba(255, 255, 255, 0.1);
-  --dl-border-strong: rgba(56, 189, 248, 0.4);
-  --dl-glow: rgba(56, 189, 248, 0.11);
-  --dl-mark: linear-gradient(90deg, rgba(56, 189, 248, 0.45) 0%, rgba(96, 165, 250, 0.35) 55%, rgba(125, 211, 252, 0.25) 100%);
-  --dl-accent: #7dd3fc;
-  --dl-btn-shadow: 0 8px 28px -12px rgba(56, 189, 248, 0.55);
-}
-.dl-glow {
+.hero::before {
+  content: '';
   position: absolute;
-  top: -260px;
-  right: -220px;
-  width: 980px;
-  height: 760px;
-  background: radial-gradient(closest-side, var(--dl-glow), transparent);
+  inset: 0;
+  background: radial-gradient(var(--grid) 1px, transparent 1.3px) 50% / 18px 18px;
+  mask-image: linear-gradient(90deg, transparent 25%, black 74%);
   pointer-events: none;
 }
-.dl {
-  position: relative;
-  --dl-radius: 14px;
-  max-width: 1040px;
-  margin: 0 auto;
-  padding: 72px 24px 96px;
-}
-
-/* ---------- Hero ---------- */
-.dl-hero { text-align: center; }
-.dl-title {
-  margin: 0;
-  font-size: clamp(2rem, 5vw, 3rem);
-  font-weight: 700;
-  line-height: 1.1;
-  letter-spacing: -0.035em;
-  color: var(--vp-c-text-1);
-}
-.dl-mark {
-  background-image: var(--dl-mark);
-  background-repeat: no-repeat;
-  background-position: 0 92%;
-  background-size: 100% 42%;
-  padding: 0 0.08em;
-}
-.dl-lead {
-  max-width: 34em;
-  margin: 14px auto 0;
-  color: var(--vp-c-text-2);
-  font-size: 1.05rem;
-  line-height: 1.6;
-}
-.dl-hero-action {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  min-height: 112px;
-  margin-top: 36px;
-}
-.download-recommendation {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-}
-.dl-hero-meta {
-  color: var(--vp-c-text-2);
-  font-size: 0.875rem;
-  font-variant-numeric: tabular-nums;
-}
-.dl-hero-meta-strong { color: var(--vp-c-text-1); font-size: 1rem; }
-.dl-quiet-link {
-  color: var(--vp-c-text-2);
-  font-size: 0.8125rem;
-  text-decoration: underline;
-  text-decoration-color: var(--vp-c-divider);
-  text-underline-offset: 3px;
-}
-.dl-quiet-link:hover { color: var(--dl-accent); }
-
-/* ---------- Buttons ---------- */
-.dl-btn {
+.intro { display: grid; grid-template-columns: 49% 51%; align-items: center; position: relative; min-height: 414px; }
+.pitch { padding: 48px 24px 48px 0; }
+.release { display: inline-flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.release span { color: var(--link); font-weight: 650; }
+time::before { content: '/'; margin-right: 9px; opacity: .55; }
+h1 { font-size: clamp(36px, 4vw, 50px); line-height: 1.16; font-weight: 700; letter-spacing: -.025em; margin: 18px 0; text-wrap: balance; }
+h1 span { white-space: nowrap; word-spacing: .04em; }
+.pitch > p { max-width: 27em; color: var(--muted); font-size: 17px; line-height: 1.7; text-wrap: pretty; }
+.action { margin-top: 26px; min-height: 80px; font-size: 14px; }
+.action p { margin-top: 10px; font-size: 14px; color: var(--muted); }
+.action strong { display: block; margin-bottom: 10px; }
+.row, .primary, .get { display: flex; align-items: center; }
+.row { gap: 8px 20px; flex-wrap: wrap; align-items: flex-start; }
+.row > :not(.primary, .download-recommendation) { display: flex; align-items: center; min-height: 50px; }
+.primary, .get {
   display: inline-flex;
-  align-items: center;
   justify-content: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 0 18px;
-  border: 0;
-  border-radius: 10px;
-  background: var(--dl-btn);
-  color: #fff;
-  box-shadow: var(--dl-btn-shadow);
-  font-size: 0.9rem;
+  gap: 10px;
+  padding: 0 21px;
+  min-height: 50px;
+  border-radius: 11px;
+  background: #195ed0;
+  color: white;
+  font-size: 16px;
   font-weight: 600;
-  text-decoration: none;
-  white-space: nowrap;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  box-shadow: 0 5px 15px -7px #1261dfab;
+  transition: background-color .15s, color .15s;
 }
-.dl-btn:hover {
-  background: var(--dl-btn-hover);
-  color: #fff;
+.primary:hover, .get:hover { background: #114aa9; color: white; text-decoration: none; }
+.waiting { opacity: .75; }
+.preview {
+  position: relative;
+  display: block;
+  border-radius: 15px;
+  overflow: hidden;
+  outline: 1px solid #6486bd33;
+  box-shadow: 0 32px 65px -22px #1750b350, 0 4px 16px #13469614;
+  transform: translate(3%, 1px);
 }
-.dl-btn-lg {
-  min-height: 52px;
-  padding: 0 30px;
-  border-radius: 12px;
-  font-size: 1.05rem;
-}
-.dl-btn-icon { width: 20px; height: 20px; }
-.dl-btn-ghost {
-  border: 1px solid var(--dl-border);
-  background: var(--dl-card);
-  color: var(--vp-c-text-1);
-  box-shadow: none;
-}
-.dl-btn-ghost:hover {
-  border-color: var(--dl-border-strong);
-  background: var(--dl-card);
-  color: var(--dl-accent);
-}
-.dl-btn-wait,
-.dl-btn-wait:hover {
-  box-shadow: none;
-  border: 1px solid var(--dl-border);
-  background: var(--dl-card);
-  color: var(--vp-c-text-2);
-  cursor: progress;
-}
-
-/* ---------- Platform grid ---------- */
-.dl-section { margin-top: 64px; }
-.dl-section-title {
-  margin: 0 0 16px;
-  padding: 0;
-  border: 0;
-  color: var(--vp-c-text-2);
-  font-size: 0.8125rem;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-.dl-grid {
+.preview img { width: 100%; height: auto; display: block; }
+.preview .dark-shot, .dark .preview .light-shot { display: none; }
+.dark .preview .dark-shot { display: block; }
+.catalog { padding: 44px 0 68px; }
+.heading { display: flex; gap: 16px; flex-wrap: wrap; align-items: baseline; justify-content: space-between; margin-bottom: 20px; font-size: 14px; }
+h2 { font-weight: 670; font-size: 23px; letter-spacing: -.02em; line-height: 1.4; }
+.packages, .skeleton { background: var(--surface); border: 1px solid var(--edge); border-radius: 18px; }
+.skeleton { height: 255px; }
+article {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-.dl-card {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  padding: 20px;
-  border: 1px solid var(--dl-border);
-  border-radius: var(--dl-radius);
-  background: var(--dl-card);
-}
-.dl-card-current { border-color: var(--dl-border-strong); box-shadow: 0 10px 30px -18px rgba(14, 165, 233, 0.45); }
-.dl-card-head { display: flex; align-items: center; gap: 10px; }
-.dl-device { flex: none; width: 22px; height: 22px; color: var(--vp-c-text-2); }
-.dl-card-current .dl-device { color: var(--dl-accent); }
-.dl-card-title {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  font-size: 1.0625rem;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  color: var(--vp-c-text-1);
-}
-.dl-card-need {
-  margin: 6px 0 0;
-  color: var(--vp-c-text-2);
-  font-size: 0.8125rem;
-  line-height: 1.5;
-}
-.dl-card-foot {
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  margin-top: auto;
-  padding-top: 18px;
+  grid-template-columns: minmax(170px, .9fr) 1fr 1.25fr;
+  gap: 16px;
+  padding: 18px 25px;
+  scroll-margin-top: 96px;
 }
-.dl-card-meta {
-  color: var(--vp-c-text-2);
-  font-size: 0.75rem;
-  font-variant-numeric: tabular-nums;
-}
-.dl-card-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  width: 100%;
-  font-size: 0.75rem;
-}
-.dl-card-links a {
-  color: var(--vp-c-text-2);
-  text-decoration: underline;
-  text-decoration-color: var(--vp-c-divider);
-  text-underline-offset: 3px;
-}
-.dl-card-links a:hover { color: var(--dl-accent); }
-.dl-soon-line {
-  margin: 16px 0 0;
-  color: var(--vp-c-text-2);
-  font-size: 0.8125rem;
-  line-height: 1.6;
-}
-.dl-soon-line a { color: var(--vp-c-text-2); text-decoration: underline; text-decoration-color: var(--vp-c-divider); text-underline-offset: 3px; }
+article + article { border-top: 1px solid var(--edge); }
+article:target { background: var(--vp-c-brand-soft); }
+.system { display: flex; align-items: center; gap: 18px; }
+.brand { width: 30px; height: 30px; flex-shrink: 0; }
+.apple, .windows, .android { fill: currentColor; stroke: none; }
+.windows { color: #1683ed; }
+.android { color: #139962; width: 36px; margin-inline: -3px; }
+h3 { font-size: 18px; line-height: 1.5; font-weight: 650; }
+.system p, .specs, .missing, details p { font-size: 14px; line-height: 1.7; color: var(--muted); }
+.specs { display: flex; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.specs span + span::before { content: '·'; padding: 0 9px; }
+.links, .alternatives { display: flex; align-items: center; justify-content: flex-end; gap: 6px 17px; font-size: 14px; flex-wrap: wrap; }
+.alternatives { gap: 6px 12px; }
+.get { order: 1; min-width: 140px; min-height: 44px; padding: 0 14px; font-size: 14px; gap: 7px; background: var(--vp-c-brand-soft); color: var(--link); box-shadow: none; }
+.missing { margin-top: 17px; }
 
-/* ---------- Help + footer ---------- */
-.dl-help {
-  margin-top: 40px;
-  border-top: 1px solid var(--dl-border);
-  border-bottom: 1px solid var(--dl-border);
+.resources { margin-top: 48px; display: grid; gap: 8%; grid-template-columns: 1fr 1fr; }
+.resources h2 { margin-bottom: 14px; }
+summary, .next a { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--edge); padding: 12px 0; cursor: pointer; font-size: 15px; font-weight: 520; }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: '+'; color: var(--link); font-size: 20px; }
+details[open] summary::after { content: '−'; }
+details p { padding-block: 12px; }
+@media (max-width: 1080px) {
+  .intro { min-height: 378px; }
+  .specs { grid-area: meta; }
+  .links { grid-area: links; }
+  .system { grid-area: system; }
+  article { grid-template-columns: auto 1fr; grid-template-areas: 'system links' 'meta links'; gap: 5px 15px; }
+  .specs { padding-left: 48px; }
+  .links { flex-direction: column; align-items: flex-end; }
+  .get { order: 0; }
 }
-.dl-help summary {
-  padding: 16px 0;
-  color: var(--vp-c-text-1);
-  font-size: 0.9375rem;
-  font-weight: 600;
-  cursor: pointer;
+@media (max-width: 800px) {
+  .intro { display: block; min-height: 0; }
+  .preview { display: none; }
+  .pitch { padding: 40px 0 28px; }
+  .pitch > p { font-size: 16px; }
+  .action { margin-top: 20px; }
+  .catalog { padding: 30px 0 42px; }
+  .heading { margin-bottom: 16px; }
+  h2 { font-size: 21px; }
+  .resources { gap: 28px; grid-template-columns: 1fr; margin-top: 32px; }
 }
-.dl-help dl {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 10px 24px;
-  margin: 0 0 20px;
-  font-size: 0.875rem;
-  line-height: 1.6;
+@media (max-width: 590px) {
+  .wrap { width: auto; margin-inline: 20px; }
+  article { padding: 16px; grid-template-columns: 1fr auto; gap: 8px; }
+  .system { gap: 10px; }
+  .specs { padding-left: 0; }
+  .specs span + span::before { padding: 0 4px; }
+  .brand { width: 22px; height: 22px; }
+  .android { width: 26px; margin-inline: -2px; }
+  .get { min-width: 0; font-size: 13px; padding: 0 12px; }
+  .get svg { display: none; }
+  .links { max-width: 135px; }
+  .alternatives { font-size: 13px; gap: 2px 10px; }
+  .alternatives a { padding-block: 4px; }
+  .system p, .specs, .missing { font-size: 13px; }
+  h1 { font-size: clamp(29px, 8.2vw, 40px); margin-block: 12px; }
+  .action .row { gap: 2px 14px; }
+  .action .row > a:not(.primary) { min-height: 40px; }
 }
-.dl-help dt { color: var(--vp-c-text-1); font-weight: 600; }
-.dl-help dd { margin: 0; color: var(--vp-c-text-2); }
-.dl-foot {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px 20px;
-  margin-top: 28px;
-  color: var(--vp-c-text-2);
-  font-size: 0.8125rem;
-}
-.dl-foot a { color: var(--vp-c-text-2); text-decoration: none; }
-.dl-foot a:hover { color: var(--dl-accent); }
-.dl-foot-release { font-variant-numeric: tabular-nums; }
-
-@media (max-width: 860px) {
-  .dl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (max-width: 560px) {
-  .dl { padding: 40px 16px 64px; }
-  .dl-hero-action { margin-top: 28px; }
-  .download-recommendation, .dl-btn-lg { width: 100%; }
-  .dl-btn-lg { padding: 0 16px; }
-  .dl-section { margin-top: 44px; }
-  .dl-grid { grid-template-columns: minmax(0, 1fr); }
-  .dl-help dl { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  .dl-help dd { margin-bottom: 10px; }
+@media (max-width: 375px) {
+  article { padding: 14px 12px; grid-template-areas: 'system system' 'meta meta' 'links links'; }
+  .links { max-width: none; align-items: center; flex-direction: row; justify-content: flex-start; }
+  .system p { display: inline; margin-left: 8px; }
+  h3 { display: inline; }
 }
 </style>
