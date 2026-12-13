@@ -34,8 +34,34 @@ import {
 
 export type GrantTargetType = "node" | "daemon";
 export type GrantStatus = "active" | "revoked" | "expired" | "superseded";
+export type SecretGrantUsageScope = "runtime_env" | "broker_deploy_vercel";
+export type BrokerUsageScope = "broker_deploy_vercel";
+export const SECRET_GRANT_USAGE_SCOPES = ["runtime_env", "broker_deploy_vercel"] as const;
+export const BROKER_USAGE_SCOPES = ["broker_deploy_vercel"] as const;
+export const BROKER_ALLOWED_KEYS_BY_SCOPE: Record<BrokerUsageScope, readonly string[]> = {
+  broker_deploy_vercel: ["VERCEL_TOKEN", "VERCEL_ORG_ID", "VERCEL_PROJECT_ID"],
+};
+export const BROKER_REQUIRED_KEYS_BY_SCOPE: Record<BrokerUsageScope, readonly string[]> = {
+  broker_deploy_vercel: ["VERCEL_TOKEN"],
+};
+
+export function isValidSecretGrantUsageScope(v: unknown): v is SecretGrantUsageScope {
+  return v === "runtime_env" || v === "broker_deploy_vercel";
+}
+
+export function isBrokerUsageScope(v: unknown): v is BrokerUsageScope {
+  return v === "broker_deploy_vercel";
+}
+
+export function normalizeUsageScope(v: unknown): SecretGrantUsageScope {
+  return v === "broker_deploy_vercel" ? "broker_deploy_vercel" : "runtime_env";
+}
+
 export type GrantSyncState =
   | "synced"
+  | "pending_verification"
+  | "broker_ready"
+  | "broker_degraded"
   | "pending_restart"
   | "pending_sync"
   | "pending_revoke"
@@ -173,14 +199,14 @@ export interface ExpiredGrantNotice {
  */
 export function sweepExpiredSecretGrants(networkId?: string, now = Date.now()): { expiredCount: number; notices: ExpiredGrantNotice[] } {
   const rows = networkId
-    ? db.all<{ grant_id: string; network_id: string; vault_key: string; target_type: string; target_id: string; target_env_name: string }>(
-        `SELECT grant_id, network_id, vault_key, target_type, target_id, target_env_name
+    ? db.all<{ grant_id: string; network_id: string; vault_key: string; target_type: string; target_id: string; target_env_name: string; usage_scope: string | null }>(
+        `SELECT grant_id, network_id, vault_key, target_type, target_id, target_env_name, usage_scope
            FROM secret_grants
           WHERE network_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2`,
         networkId, now,
       )
-    : db.all<{ grant_id: string; network_id: string; vault_key: string; target_type: string; target_id: string; target_env_name: string }>(
-        `SELECT grant_id, network_id, vault_key, target_type, target_id, target_env_name
+    : db.all<{ grant_id: string; network_id: string; vault_key: string; target_type: string; target_id: string; target_env_name: string; usage_scope: string | null }>(
+        `SELECT grant_id, network_id, vault_key, target_type, target_id, target_env_name, usage_scope
            FROM secret_grants
           WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?1`,
         now,
@@ -188,16 +214,34 @@ export function sweepExpiredSecretGrants(networkId?: string, now = Date.now()): 
   if (rows.length === 0) return { expiredCount: 0, notices: [] };
   if (networkId) {
     db.run(
-      `UPDATE secret_grants SET status = 'expired', updated_at = ?2
+      `UPDATE secret_grants
+          SET status = 'expired',
+              synced_version = CASE WHEN COALESCE(usage_scope, 'runtime_env') != 'runtime_env' THEN 0 ELSE synced_version END,
+              dispatched_version = CASE WHEN COALESCE(usage_scope, 'runtime_env') != 'runtime_env' THEN 0 ELSE dispatched_version END,
+              updated_at = ?2
         WHERE network_id = ?1 AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?2`,
       [networkId, now],
     );
   } else {
     db.run(
-      `UPDATE secret_grants SET status = 'expired', updated_at = ?1
+      `UPDATE secret_grants
+          SET status = 'expired',
+              synced_version = CASE WHEN COALESCE(usage_scope, 'runtime_env') != 'runtime_env' THEN 0 ELSE synced_version END,
+              dispatched_version = CASE WHEN COALESCE(usage_scope, 'runtime_env') != 'runtime_env' THEN 0 ELSE dispatched_version END,
+              updated_at = ?1
         WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?1`,
       [now],
     );
+  }
+  for (const r of rows) {
+    if (isBrokerUsageScope(r.usage_scope)) {
+      db.run(
+        `UPDATE secret_grant_node_states
+            SET synced_version = 0, dispatched_version = 0, updated_at = ?2
+          WHERE grant_id = ?1`,
+        [r.grant_id, now],
+      );
+    }
   }
   const notices: ExpiredGrantNotice[] = [];
   const seenNotice = new Set<string>();
@@ -280,6 +324,88 @@ export function vaultGrantUnsupportedReason(
     return "secret_grants_not_capable";
   }
   return null;
+}
+
+export interface SecretBrokerCapability {
+  capable: boolean;
+  scopes: BrokerUsageScope[];
+  keys: string[] | null;
+  unsupported_reason: string | null;
+}
+
+const BROKER_REASON_RE = /^[a-z0-9_.-]{1,80}$/;
+
+/**
+ * Extract and strictly sanitize a node's shared-server deploy broker capability
+ * from `config_snapshot` (supports compact nested `secret_broker` wire object
+ * used in `report_status`, as well as flat `secret_broker_*` fields).
+ */
+export function extractSecretBrokerCapability(
+  snap: Record<string, any> | null | undefined,
+): SecretBrokerCapability {
+  const s = snap && typeof snap === "object" && !Array.isArray(snap) ? snap : {};
+  const nested = s.secret_broker && typeof s.secret_broker === "object" && !Array.isArray(s.secret_broker)
+    ? s.secret_broker as Record<string, any>
+    : null;
+
+  const rawCapable = nested !== null ? nested.capable : s.secret_broker_capable;
+  const rawScopes = nested !== null ? nested.scopes : s.secret_broker_scopes;
+  const rawKeys = nested !== null ? nested.keys : s.secret_broker_keys;
+  const rawReason = nested !== null ? nested.unsupported_reason : s.secret_broker_unsupported_reason;
+
+  const scopes: BrokerUsageScope[] = Array.isArray(rawScopes)
+    ? [...new Set(rawScopes.filter((sc): sc is BrokerUsageScope => isBrokerUsageScope(sc)))].sort()
+    : [];
+
+  const allowedUnion = new Set<string>();
+  for (const sc of scopes) {
+    for (const k of BROKER_ALLOWED_KEYS_BY_SCOPE[sc]) allowedUnion.add(k);
+  }
+
+  let keys: string[] | null = null;
+  if (Array.isArray(rawKeys)) {
+    keys = [...new Set(
+      rawKeys.filter((k): k is string => typeof k === "string" && validScopedSecretKey(k) && (scopes.length === 0 || allowedUnion.has(k))),
+    )].sort().slice(0, 32);
+  }
+
+  const capable = rawCapable === true && scopes.length > 0 && (keys === null || keys.length > 0);
+  const cleanReason = !capable && typeof rawReason === "string" && BROKER_REASON_RE.test(rawReason.trim())
+    ? rawReason.trim()
+    : null;
+
+  return {
+    capable,
+    scopes: capable ? scopes : [],
+    keys: capable ? keys : null,
+    unsupported_reason: cleanReason,
+  };
+}
+
+/**
+ * In-place sanitizer called during `report_status` snapshot ingestion.
+ * Normalizes into compact `copy.secret_broker` and drops malformed shapes
+ * without ever rejecting a node heartbeat.
+ */
+export function sanitizeSecretBrokerSnapshotInPlace(copy: Record<string, any>): void {
+  const cap = extractSecretBrokerCapability(copy);
+  delete copy.secret_broker;
+  delete copy.secret_broker_capable;
+  delete copy.secret_broker_scopes;
+  delete copy.secret_broker_keys;
+  delete copy.secret_broker_unsupported_reason;
+  if (cap.capable) {
+    copy.secret_broker = {
+      capable: true,
+      scopes: cap.scopes,
+      ...(cap.keys !== null ? { keys: cap.keys } : {}),
+    };
+  } else if (cap.unsupported_reason) {
+    copy.secret_broker = {
+      capable: false,
+      unsupported_reason: cap.unsupported_reason,
+    };
+  }
 }
 
 /**
@@ -408,6 +534,7 @@ export interface SecretGrantProjection {
   target_alias: string | null;
   target_env_name: string;
   delivery_mode: SecretDeliveryMode;
+  usage_scope: SecretGrantUsageScope;
   status: GrantStatus;
   vault_version: number;
   vault_fingerprint: string | null;
@@ -426,6 +553,7 @@ export interface SecretGrantProjection {
 
 function computeSyncState(row: {
   status: GrantStatus;
+  usage_scope?: SecretGrantUsageScope;
   vault_version: number;
   synced_version: number;
   dispatched_version?: number;
@@ -435,6 +563,26 @@ function computeSyncState(row: {
   last_error: string | null;
   target_unsupported?: boolean;
 }): GrantSyncState {
+  const usageScope = normalizeUsageScope(row.usage_scope);
+  if (isBrokerUsageScope(usageScope)) {
+    if (row.status === "expired") return "expired";
+    if (row.status === "revoked" || row.status === "superseded") return "revoked_cleaned";
+    // Honest state machine for shared-server broker grants:
+    //   - Never report `synced` (secrets are never pushed into shared server env/disk).
+    //   - Degrade immediately to `unsupported` if node lost broker capability, or `broker_degraded` on error/degraded ack.
+    //   - Require explicit verified readiness ACK at the current `vault_version` before entering `broker_ready`.
+    if (row.target_unsupported) return "unsupported";
+    if (row.last_error || row.last_activation === "broker_degraded") return "broker_degraded";
+    if (
+      row.last_activation === "broker_ready"
+      && row.synced_version >= row.vault_version
+      && row.vault_version > 0
+    ) {
+      return "broker_ready";
+    }
+    return "pending_verification";
+  }
+
   if (row.last_error) return "failed";
   if (row.status === "expired" || row.status === "revoked" || row.status === "superseded") {
     if (row.synced_version > 0 || (row.dispatched_version ?? 0) > 0) return "pending_revoke";
@@ -464,6 +612,7 @@ function isGrantStillActionable(syncState: GrantSyncState): boolean {
     || syncState === "revoked_pending_idle"
     || syncState === "revoked_pending_restart"
     || syncState === "failed"
+    || syncState === "broker_degraded"
   );
 }
 
@@ -473,10 +622,13 @@ const REVOKE_SEVERITY: Record<GrantSyncState, number> = {
   revoked_shadowed: 5,
   revoked_pending_idle: 4,
   revoked_pending_restart: 3,
+  broker_degraded: 3,
   unsupported: 2,
   shadowed: 2,
+  pending_verification: 1,
   pending_sync: 1,
   pending_restart: 1,
+  broker_ready: 1,
   synced: 1,
   expired: 0,
   revoked_cleaned: 0,
@@ -484,10 +636,13 @@ const REVOKE_SEVERITY: Record<GrantSyncState, number> = {
 
 const ACTIVE_SEVERITY: Record<GrantSyncState, number> = {
   failed: 5,
+  broker_degraded: 5,
   unsupported: 4,
+  pending_verification: 3,
   pending_sync: 3,
   shadowed: 2,
   pending_restart: 2,
+  broker_ready: 1,
   synced: 1,
   pending_revoke: 0,
   revoked_shadowed: 0,
@@ -517,6 +672,7 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
       capable: vaultGrantUnsupportedReason(snap) === null,
       externalServer: isExplicitExternalSecretServer(snap),
       deliverableKeys: deliverableSecretKeysOf(snap),
+      brokerCap: extractSecretBrokerCapability(snap),
     }];
   }));
 
@@ -545,7 +701,12 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
     const vaultVersion = meta?.version ?? 0;
     const nodeInfo = nodeById.get(r.target_id);
     const status = r.status as GrantStatus;
-    const effectiveMode: SecretDeliveryMode = (r.delivery_mode === "memory_only" || meta?.delivery_mode === "memory_only")
+    const usageScope = normalizeUsageScope(r.usage_scope);
+    const effectiveMode: SecretDeliveryMode = (
+      isBrokerUsageScope(usageScope)
+      || r.delivery_mode === "memory_only"
+      || meta?.delivery_mode === "memory_only"
+    )
       ? "memory_only"
       : "disk_0600";
 
@@ -644,6 +805,7 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
         target_alias: nodeInfo?.alias ?? null,
         target_env_name: r.target_env_name,
         delivery_mode: effectiveMode,
+        usage_scope: usageScope,
         status,
         vault_version: vaultVersion,
         vault_fingerprint: meta?.fingerprint ?? null,
@@ -671,6 +833,17 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
       ? (st.last_synced_at !== null && st.last_synced_at !== undefined ? Number(st.last_synced_at) : null)
       : (r.last_synced_at !== null && r.last_synced_at !== undefined ? Number(r.last_synced_at) : null);
 
+    const nodeBrokerUnsupported = isBrokerUsageScope(usageScope) && (
+      !nodeInfo?.brokerCap?.capable
+      || !nodeInfo.brokerCap.scopes.includes(usageScope)
+      || !BROKER_ALLOWED_KEYS_BY_SCOPE[usageScope].includes(r.target_env_name)
+      || (nodeInfo.brokerCap.keys !== null && !nodeInfo.brokerCap.keys.includes(r.target_env_name))
+    );
+    const nodeRuntimeUnsupported = !isBrokerUsageScope(usageScope) && (
+      nodeInfo?.externalServer === true
+      || (nodeInfo?.deliverableKeys !== null && nodeInfo?.deliverableKeys !== undefined && !nodeInfo.deliverableKeys.has(r.target_env_name))
+    );
+
     return {
       grant_id: r.grant_id,
       network_id: r.network_id,
@@ -680,12 +853,14 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
       target_alias: nodeInfo?.alias ?? null,
       target_env_name: r.target_env_name,
       delivery_mode: effectiveMode,
+      usage_scope: usageScope,
       status,
       vault_version: vaultVersion,
       vault_fingerprint: meta?.fingerprint ?? null,
       synced_version: syncedVersion,
       sync_state: computeSyncState({
         status,
+        usage_scope: usageScope,
         vault_version: vaultVersion,
         synced_version: syncedVersion,
         dispatched_version: dispatchedVersion,
@@ -693,14 +868,13 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
         synced_delivery_mode: syncedDeliveryMode,
         last_activation: lastActivation,
         last_error: lastError,
-        target_unsupported: r.target_type === "node" && (
-          nodeInfo?.externalServer === true
-          || (nodeInfo?.deliverableKeys !== null && nodeInfo?.deliverableKeys !== undefined && !nodeInfo.deliverableKeys.has(r.target_env_name))
-        ),
+        target_unsupported: r.target_type === "node" && (isBrokerUsageScope(usageScope) ? nodeBrokerUnsupported : nodeRuntimeUnsupported),
       }),
       last_activation: lastActivation,
       last_error: lastError,
-      node_grants_capable: nodeInfo?.capable ?? false,
+      node_grants_capable: isBrokerUsageScope(usageScope)
+        ? Boolean(nodeInfo?.brokerCap?.capable && nodeInfo.brokerCap.scopes.includes(usageScope))
+        : (nodeInfo?.capable ?? false),
       granted_by: r.granted_by,
       expires_at: r.expires_at !== null && r.expires_at !== undefined ? Number(r.expires_at) : null,
       created_at: Number(r.created_at),
@@ -748,7 +922,7 @@ function projectGrants(networkId: string, rows: any[]): SecretGrantProjection[] 
 
 export function listSecretGrants(
   h: Human,
-  filters: { vault_key?: string; target_id?: string; include_inactive?: boolean } = {},
+  filters: { vault_key?: string; target_id?: string; include_inactive?: boolean; usage_scope?: string } = {},
 ) {
   const refusal = authorizeHuman(h);
   if (refusal) return refusal;
@@ -763,6 +937,11 @@ export function listSecretGrants(
   if (filters.target_id) {
     params.push(filters.target_id);
     clauses.push(`target_id = ?${params.length}`);
+  }
+  if (filters.usage_scope !== undefined && filters.usage_scope !== "") {
+    if (!isValidSecretGrantUsageScope(filters.usage_scope)) return denied("invalid_usage_scope");
+    params.push(filters.usage_scope);
+    clauses.push(`COALESCE(usage_scope, 'runtime_env') = ?${params.length}`);
   }
   const rows = db.all<any>(
     `SELECT * FROM secret_grants WHERE ${clauses.join(" AND ")}
@@ -788,6 +967,7 @@ function validateGrantTargetInNetwork(
   targetType: GrantTargetType,
   targetId: string,
   targetEnvName: string,
+  usageScope: SecretGrantUsageScope = "runtime_env",
 ): { ok: true; target: ValidatedGrantTarget } | { ok: false; refusal: ReturnType<typeof denied> } {
   const nodeRow = db.get<{ node_id: string; alias: string; runtime: string | null; config_snapshot: string | null }>(
     "SELECT node_id, alias, runtime, config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
@@ -797,6 +977,58 @@ function validateGrantTargetInNetwork(
 
   let snap: any = {};
   try { snap = JSON.parse(nodeRow.config_snapshot ?? "{}"); } catch {}
+  if (isBrokerUsageScope(usageScope)) {
+    if (targetType !== "node") {
+      return {
+        ok: false,
+        refusal: denied("broker_scope_node_only", {
+          target_id: targetId,
+          usage_scope: usageScope,
+          message: "部署命令密钥授权仅支持按单个节点授权，不支持宿主机批量继承",
+        }),
+      };
+    }
+    if (!BROKER_ALLOWED_KEYS_BY_SCOPE[usageScope].includes(targetEnvName)) {
+      return {
+        ok: false,
+        refusal: denied("broker_key_not_allowed", {
+          target_id: targetId,
+          alias: nodeRow.alias,
+          target_env_name: targetEnvName,
+          usage_scope: usageScope,
+          allowed_keys: [...BROKER_ALLOWED_KEYS_BY_SCOPE[usageScope]],
+          message: "该密钥不在部署命令（Vercel Deploy）允许的密钥白名单内",
+        }),
+      };
+    }
+    const brokerCap = extractSecretBrokerCapability(snap);
+    if (!brokerCap.capable || !brokerCap.scopes.includes(usageScope)) {
+      return {
+        ok: false,
+        refusal: denied("grant_target_unsupported", {
+          target_id: targetId,
+          alias: nodeRow.alias,
+          usage_scope: usageScope,
+          reason: brokerCap.unsupported_reason || (isExplicitExternalSecretServer(snap) ? "external_secret_server_unsupported" : "secret_broker_not_capable"),
+        }),
+      };
+    }
+    if (brokerCap.keys !== null && !brokerCap.keys.includes(targetEnvName)) {
+      return {
+        ok: false,
+        refusal: denied("grant_key_not_deliverable", {
+          target_id: targetId,
+          alias: nodeRow.alias,
+          target_env_name: targetEnvName,
+          usage_scope: usageScope,
+          deliverable_secret_keys: brokerCap.keys,
+          message: "该节点部署代理未声明支持此密钥",
+        }),
+      };
+    }
+    return { ok: true, target: { target_type: targetType, target_id: targetId, nodeRow, snap } };
+  }
+
   if (targetType === "daemon" && snap.role !== "host_supervisor") {
     return { ok: false, refusal: denied("target_not_a_daemon", { target_id: targetId }) };
   }
@@ -833,10 +1065,19 @@ function collectNewGrantSideEffects(
   networkId: string,
   target: ValidatedGrantTarget,
   notifyAliases: Set<string>,
-  opts: { deferDaemonChildren?: boolean } = {},
+  opts: { deferDaemonChildren?: boolean; usageScope?: SecretGrantUsageScope } = {},
 ): { isLegacy: boolean; deferredDaemonId?: string } {
   const { target_type, target_id: targetId, nodeRow, snap } = target;
+  const usageScope = normalizeUsageScope(opts.usageScope);
   if (target_type === "node") {
+    if (isBrokerUsageScope(usageScope)) {
+      const brokerCap = extractSecretBrokerCapability(snap);
+      if (brokerCap.capable && brokerCap.scopes.includes(usageScope)) {
+        if (nodeRow.alias) notifyAliases.add(nodeRow.alias);
+        return { isLegacy: false };
+      }
+      return { isLegacy: true };
+    }
     if (snap.secret_grants_capable === true) {
       if (nodeRow.alias) notifyAliases.add(nodeRow.alias);
       return { isLegacy: false };
@@ -879,6 +1120,7 @@ function applySingleSecretGrantCell(params: {
   targetEnvName: string;
   target: ValidatedGrantTarget;
   requestedDeliveryMode: SecretDeliveryMode | null;
+  usageScope?: SecretGrantUsageScope;
   expiresAt: number | null;
   now: number;
   mode: "overwrite" | "batch_preserve";
@@ -914,6 +1156,7 @@ function applySingleSecretGrantCell(params: {
     targetEnvName,
     target,
     requestedDeliveryMode,
+    usageScope: rawUsageScope,
     expiresAt,
     now,
     mode,
@@ -922,6 +1165,9 @@ function applySingleSecretGrantCell(params: {
     deferDaemonChildren = false,
     onBeforeInsert,
   } = params;
+  const usageScope = normalizeUsageScope(rawUsageScope);
+  const isBroker = isBrokerUsageScope(usageScope);
+  const effectiveDeliveryMode: SecretDeliveryMode | null = isBroker ? "memory_only" : requestedDeliveryMode;
   const { target_type, target_id: targetId, nodeRow } = target;
   const notifyAliases = new Set<string>();
 
@@ -943,8 +1189,8 @@ function applySingleSecretGrantCell(params: {
     };
   }
 
-  let activeExisting = db.get<{ grant_id: string; vault_key: string; delivery_mode: string | null; expires_at: number | null }>(
-    `SELECT grant_id, vault_key, delivery_mode, expires_at FROM secret_grants
+  let activeExisting = db.get<{ grant_id: string; vault_key: string; delivery_mode: string | null; usage_scope: string | null; expires_at: number | null }>(
+    `SELECT grant_id, vault_key, delivery_mode, usage_scope, expires_at FROM secret_grants
       WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4 AND status = 'active'`,
     networkId, target_type, targetId, targetEnvName,
   );
@@ -981,7 +1227,7 @@ function applySingleSecretGrantCell(params: {
     }
 
     if (activeExisting) {
-      if (activeExisting.vault_key === vaultKey) {
+      if (activeExisting.vault_key === vaultKey && normalizeUsageScope(activeExisting.usage_scope) === usageScope) {
         return {
           ok: true,
           grantId: activeExisting.grant_id,
@@ -1000,7 +1246,8 @@ function applySingleSecretGrantCell(params: {
     }
 
     // Node vs Daemon inheritance check using the exact same resolveNodeParentDaemon helper as syncSecretGrantsForNode.
-    if (target_type === "node") {
+    // Broker-scoped grants are strictly per-node and never inherit from daemon grants.
+    if (target_type === "node" && !isBroker) {
       const parentDaemonId = resolveNodeParentDaemon(networkId, targetId);
       if (parentDaemonId) {
         let daemonActive = db.get<{ grant_id: string; vault_key: string; expires_at: number | null }>(
@@ -1066,10 +1313,14 @@ function applySingleSecretGrantCell(params: {
     if (onBeforeInsert) onBeforeInsert();
     db.run(
       `INSERT INTO secret_grants
-        (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0, ?8, ?9, ?10, ?10)`,
-      [grantId, networkId, vaultKey, target_type, targetId, targetEnvName, requestedDeliveryMode, actorUserId, expiresAt, now],
+        (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, usage_scope, status, synced_version, last_activation, granted_by, expires_at, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', 0, ?9, ?10, ?11, ?12, ?12)`,
+      [grantId, networkId, vaultKey, target_type, targetId, targetEnvName, effectiveDeliveryMode, usageScope, isBroker ? "broker_unverified" : null, actorUserId, expiresAt, now],
     );
+    const batchAuditParts = [
+      ...(isBroker ? [`scope=${usageScope}`] : []),
+      ...(expiresAt ? [`ttl_until=${new Date(expiresAt).toISOString()}`] : []),
+    ];
     recordSecretAudit({
       networkId,
       actorId: actorUserId,
@@ -1080,10 +1331,10 @@ function applySingleSecretGrantCell(params: {
       targetId,
       targetEnvName,
       version: vaultVersion,
-      detail: expiresAt ? `ttl_until=${new Date(expiresAt).toISOString()}` : null,
+      detail: batchAuditParts.length > 0 ? batchAuditParts.join(";") : null,
     }, { strict: strictAudit });
 
-    const side = collectNewGrantSideEffects(networkId, target, notifyAliases, { deferDaemonChildren });
+    const side = collectNewGrantSideEffects(networkId, target, notifyAliases, { deferDaemonChildren, usageScope });
     return {
       ok: true,
       grantId,
@@ -1096,25 +1347,59 @@ function applySingleSecretGrantCell(params: {
 
   // Legacy single-grant overwrite path (createSecretGrants — preserves exact existing semantics).
   // P1-1 + Repro H/I invariant:
-  //   - Updating an already-active grant for the SAME vault_key reuses grant_id and NEVER erases
-  //     synced_version or secret_grant_node_states (delivery_mode mismatch is tracked via synced_delivery_mode).
-  //   - Reactivating after revoke/expire OR repointing to a different vault_key marks prior rows `superseded`
-  //     (preserving their per-node uncleaned states until overwritten or deleted) and mints a fresh grant_id.
-  const sameActiveGrant = activeExisting && activeExisting.vault_key === vaultKey;
+  //   - Updating an already-active grant for the SAME vault_key & usage_scope reuses grant_id and
+  //     preserves runtime_env synced_version; broker_deploy_vercel resets to `pending_verification`
+  //     until the node re-verifies readiness.
+  //   - Reactivating after revoke/expire OR changing vault_key/usage_scope marks prior rows `superseded`
+  //     and mints a fresh grant_id.
+  const sameActiveGrant = activeExisting
+    && activeExisting.vault_key === vaultKey
+    && normalizeUsageScope(activeExisting.usage_scope) === usageScope;
   const grantId = sameActiveGrant ? activeExisting!.grant_id : `sgr_${randomUUID()}`;
 
   if (sameActiveGrant) {
-    db.run(
-      `UPDATE secret_grants
-          SET delivery_mode = ?1, status = 'active', last_error = NULL,
-              granted_by = ?2, expires_at = ?3, updated_at = ?4
-        WHERE grant_id = ?5`,
-      [requestedDeliveryMode, actorUserId, expiresAt, now, grantId],
-    );
+    if (isBroker) {
+      db.run(
+        `UPDATE secret_grants
+            SET delivery_mode = 'memory_only', usage_scope = ?1, status = 'active',
+                synced_version = 0, last_activation = 'broker_unverified', last_error = NULL,
+                granted_by = ?2, expires_at = ?3, updated_at = ?4
+          WHERE grant_id = ?5`,
+        [usageScope, actorUserId, expiresAt, now, grantId],
+      );
+      db.run(
+        `UPDATE secret_grant_node_states
+            SET synced_version = 0, last_activation = 'broker_unverified', last_error = NULL, updated_at = ?1
+          WHERE grant_id = ?2 AND node_id = ?3`,
+        [now, grantId, targetId],
+      );
+    } else {
+      db.run(
+        `UPDATE secret_grants
+            SET delivery_mode = ?1, status = 'active', last_error = NULL,
+                granted_by = ?2, expires_at = ?3, updated_at = ?4
+          WHERE grant_id = ?5`,
+        [effectiveDeliveryMode, actorUserId, expiresAt, now, grantId],
+      );
+    }
   } else {
     db.run(
+      `UPDATE secret_grant_node_states
+          SET synced_version = 0, dispatched_version = 0, updated_at = ?5
+        WHERE network_id = ?1 AND grant_id IN (
+          SELECT grant_id FROM secret_grants
+           WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4
+             AND status IN ('active', 'revoked', 'expired')
+             AND COALESCE(usage_scope, 'runtime_env') != 'runtime_env'
+        )`,
+      [networkId, target_type, targetId, targetEnvName, now],
+    );
+    db.run(
       `UPDATE secret_grants
-          SET status = 'superseded', updated_at = ?5
+          SET status = 'superseded',
+              synced_version = CASE WHEN COALESCE(usage_scope, 'runtime_env') != 'runtime_env' THEN 0 ELSE synced_version END,
+              dispatched_version = CASE WHEN COALESCE(usage_scope, 'runtime_env') != 'runtime_env' THEN 0 ELSE dispatched_version END,
+              updated_at = ?5
         WHERE network_id = ?1 AND target_type = ?2 AND target_id = ?3 AND target_env_name = ?4
           AND status IN ('active', 'revoked', 'expired')`,
       [networkId, target_type, targetId, targetEnvName, now],
@@ -1122,11 +1407,15 @@ function applySingleSecretGrantCell(params: {
     if (onBeforeInsert) onBeforeInsert();
     db.run(
       `INSERT INTO secret_grants
-        (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, status, synced_version, granted_by, expires_at, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0, ?8, ?9, ?10, ?10)`,
-      [grantId, networkId, vaultKey, target_type, targetId, targetEnvName, requestedDeliveryMode, actorUserId, expiresAt, now],
+        (grant_id, network_id, vault_key, target_type, target_id, target_env_name, delivery_mode, usage_scope, status, synced_version, last_activation, granted_by, expires_at, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', 0, ?9, ?10, ?11, ?12, ?12)`,
+      [grantId, networkId, vaultKey, target_type, targetId, targetEnvName, effectiveDeliveryMode, usageScope, isBroker ? "broker_unverified" : null, actorUserId, expiresAt, now],
     );
   }
+  const singleAuditParts = [
+    ...(isBroker ? [`scope=${usageScope}`] : []),
+    ...(expiresAt ? [`ttl_until=${new Date(expiresAt).toISOString()}`] : []),
+  ];
   recordSecretAudit({
     networkId,
     actorId: actorUserId,
@@ -1137,10 +1426,10 @@ function applySingleSecretGrantCell(params: {
     targetId,
     targetEnvName,
     version: vaultVersion,
-    detail: expiresAt ? `ttl_until=${new Date(expiresAt).toISOString()}` : null,
+    detail: singleAuditParts.length > 0 ? singleAuditParts.join(";") : null,
   }, { strict: strictAudit });
 
-  const side = collectNewGrantSideEffects(networkId, target, notifyAliases);
+  const side = collectNewGrantSideEffects(networkId, target, notifyAliases, { usageScope });
   return {
     ok: true,
     grantId,
@@ -1167,6 +1456,7 @@ export function createSecretGrants(
     targets: Array<{ target_type: GrantTargetType; target_id: string }>;
     ttl_seconds?: number | null;
     delivery_mode?: SecretDeliveryMode | null;
+    usage_scope?: SecretGrantUsageScope | null;
   },
   opts: SingleSecretGrantOptions = {},
 ) {
@@ -1185,10 +1475,22 @@ export function createSecretGrants(
   if (!validScopedSecretKey(vaultKey) || !validScopedSecretKey(targetEnvName)) {
     return denied("invalid_secret_input");
   }
+  if (input.usage_scope !== undefined && input.usage_scope !== null && !isValidSecretGrantUsageScope(input.usage_scope)) {
+    return denied("invalid_usage_scope");
+  }
+  const usageScope: SecretGrantUsageScope = input.usage_scope ?? "runtime_env";
   if (input.delivery_mode !== undefined && input.delivery_mode !== null && !isValidSecretDeliveryMode(input.delivery_mode)) {
     return denied("invalid_delivery_mode");
   }
-  const requestedDeliveryMode: SecretDeliveryMode | null = input.delivery_mode ?? null;
+  if (isBrokerUsageScope(usageScope) && input.delivery_mode === "disk_0600") {
+    return denied("broker_scope_requires_memory_only", {
+      usage_scope: usageScope,
+      message: "共享服务部署命令密钥仅支持纯内存态（memory_only），禁止落盘",
+    });
+  }
+  const requestedDeliveryMode: SecretDeliveryMode | null = isBrokerUsageScope(usageScope)
+    ? "memory_only"
+    : (input.delivery_mode ?? null);
   if (!Array.isArray(input?.targets) || input.targets.length === 0 || input.targets.length > MAX_GRANTS_PER_BATCH) {
     return denied("invalid_grant_targets");
   }
@@ -1211,7 +1513,7 @@ export function createSecretGrants(
       return denied("invalid_grant_targets");
     }
     const targetId = t.target_id.trim();
-    const v = validateGrantTargetInNetwork(networkId, t.target_type, targetId, targetEnvName);
+    const v = validateGrantTargetInNetwork(networkId, t.target_type, targetId, targetEnvName, usageScope);
     if (!v.ok) return v.refusal;
     const policyDecision = effectivePolicy({
       networkId,
@@ -1256,7 +1558,7 @@ export function createSecretGrants(
         const txLegacyTargets: Array<{ target_type: GrantTargetType; target_id: string; alias: string }> = [];
 
         for (const t of normalizedTargets) {
-          const validated = validateGrantTargetInNetwork(networkId, t.target_type, t.target_id, targetEnvName);
+          const validated = validateGrantTargetInNetwork(networkId, t.target_type, t.target_id, targetEnvName, usageScope);
           if (!validated.ok) {
             throw new SecretGrantTxAbortError(validated.refusal);
           }
@@ -1269,6 +1571,7 @@ export function createSecretGrants(
             targetEnvName,
             target: validated.target,
             requestedDeliveryMode,
+            usageScope,
             expiresAt,
             now: txNow,
             mode: "overwrite",
@@ -1371,6 +1674,7 @@ export async function createSecretGrantsBatch(
     targets: Array<{ target_type: GrantTargetType; target_id: string }>;
     ttl_seconds?: number | null;
     delivery_mode?: SecretDeliveryMode | null;
+    usage_scope?: SecretGrantUsageScope | null;
     target_env_name?: unknown;
   },
   opts: BatchSecretGrantOptions = {},
@@ -1403,10 +1707,22 @@ export async function createSecretGrantsBatch(
       message: `单次批量授权最多 ${MAX_BATCH_VAULT_KEYS} 个密钥、${MAX_BATCH_TARGETS} 个目标，总数不超过 ${MAX_BATCH_CELLS} 项`,
     });
   }
+  if (input.usage_scope !== undefined && input.usage_scope !== null && !isValidSecretGrantUsageScope(input.usage_scope)) {
+    return denied("invalid_usage_scope");
+  }
+  const usageScope: SecretGrantUsageScope = input.usage_scope ?? "runtime_env";
   if (input.delivery_mode !== undefined && input.delivery_mode !== null && !isValidSecretDeliveryMode(input.delivery_mode)) {
     return denied("invalid_delivery_mode");
   }
-  const requestedDeliveryMode: SecretDeliveryMode | null = input.delivery_mode ?? null;
+  if (isBrokerUsageScope(usageScope) && input.delivery_mode === "disk_0600") {
+    return denied("broker_scope_requires_memory_only", {
+      usage_scope: usageScope,
+      message: "共享服务部署命令密钥仅支持纯内存态（memory_only），禁止落盘",
+    });
+  }
+  const requestedDeliveryMode: SecretDeliveryMode | null = isBrokerUsageScope(usageScope)
+    ? "memory_only"
+    : (input.delivery_mode ?? null);
 
   let expiresAt: number | null = null;
   if (input.ttl_seconds !== undefined && input.ttl_seconds !== null) {
@@ -1524,7 +1840,7 @@ export async function createSecretGrantsBatch(
             if (!meta) {
               return { ok: false as const, error: "vault_key_missing" };
             }
-            const validated = validateGrantTargetInNetwork(networkId, cell.targetType, cell.targetId, cell.vaultKey);
+            const validated = validateGrantTargetInNetwork(networkId, cell.targetType, cell.targetId, cell.vaultKey, usageScope);
             if (!validated.ok) {
               return validated.refusal;
             }
@@ -1537,6 +1853,7 @@ export async function createSecretGrantsBatch(
               targetEnvName: cell.vaultKey,
               target: validated.target,
               requestedDeliveryMode,
+              usageScope,
               expiresAt,
               now: cellNow,
               mode: "batch_preserve",
@@ -1675,10 +1992,22 @@ export function revokeSecretGrant(h: Human, grantId: string) {
   );
   if (!row) return denied("grant_not_found");
   const now = Date.now();
-  db.run(
-    "UPDATE secret_grants SET status = 'revoked', updated_at = ?2 WHERE grant_id = ?1",
-    [grantId, now],
-  );
+  const isBroker = isBrokerUsageScope(row.usage_scope);
+  if (isBroker) {
+    db.run(
+      "UPDATE secret_grants SET status = 'revoked', synced_version = 0, dispatched_version = 0, updated_at = ?2 WHERE grant_id = ?1",
+      [grantId, now],
+    );
+    db.run(
+      "UPDATE secret_grant_node_states SET synced_version = 0, dispatched_version = 0, updated_at = ?2 WHERE grant_id = ?1",
+      [grantId, now],
+    );
+  } else {
+    db.run(
+      "UPDATE secret_grants SET status = 'revoked', updated_at = ?2 WHERE grant_id = ?1",
+      [grantId, now],
+    );
+  }
   recordSecretAudit({
     networkId,
     actorId: h.userId,
@@ -1760,7 +2089,21 @@ export function deleteNetworkSecretWithGrants(h: Human, vaultKey: string) {
 
     if (revokedGrants > 0) {
       db.run(
-        "UPDATE secret_grants SET status = 'revoked', updated_at = ?3 WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'",
+        `UPDATE secret_grants
+            SET status = 'revoked',
+                synced_version = CASE WHEN COALESCE(usage_scope, 'runtime_env') != 'runtime_env' THEN 0 ELSE synced_version END,
+                dispatched_version = CASE WHEN COALESCE(usage_scope, 'runtime_env') != 'runtime_env' THEN 0 ELSE dispatched_version END,
+                updated_at = ?3
+          WHERE network_id = ?1 AND vault_key = ?2 AND status = 'active'`,
+        [networkId, vaultKey, now],
+      );
+      db.run(
+        `UPDATE secret_grant_node_states
+            SET synced_version = 0, dispatched_version = 0, updated_at = ?3
+          WHERE network_id = ?1 AND grant_id IN (
+            SELECT grant_id FROM secret_grants
+             WHERE network_id = ?1 AND vault_key = ?2 AND COALESCE(usage_scope, 'runtime_env') != 'runtime_env'
+          )`,
         [networkId, vaultKey, now],
       );
     }
@@ -2103,7 +2446,8 @@ export function syncSecretGrantsForNode(
     if (parentDaemonId) {
       const daemonGrants = db.all<any>(
         `SELECT grant_id, vault_key, target_env_name, target_type, delivery_mode FROM secret_grants
-          WHERE network_id = ?1 AND target_type = 'daemon' AND target_id = ?2 AND status = 'active'`,
+          WHERE network_id = ?1 AND target_type = 'daemon' AND target_id = ?2 AND status = 'active'
+            AND COALESCE(usage_scope, 'runtime_env') = 'runtime_env'`,
         networkId, parentDaemonId,
       );
       for (const g of daemonGrants) {
@@ -2112,7 +2456,8 @@ export function syncSecretGrantsForNode(
     }
     const nodeGrants = db.all<any>(
       `SELECT grant_id, vault_key, target_env_name, target_type, delivery_mode FROM secret_grants
-        WHERE network_id = ?1 AND target_type = 'node' AND target_id = ?2 AND status = 'active'`,
+        WHERE network_id = ?1 AND target_type = 'node' AND target_id = ?2 AND status = 'active'
+          AND COALESCE(usage_scope, 'runtime_env') = 'runtime_env'`,
       networkId, nodeId,
     );
     for (const g of nodeGrants) {
@@ -2499,7 +2844,7 @@ export function ackSecretGrantsForNode(
     if (!item?.grant_id || !Number.isSafeInteger(item.version) || item.version < 1) continue;
     const g = ownsGrant(item.grant_id);
     const notDeliverable = callerTopo.deliverableKeys !== null && g && !callerTopo.deliverableKeys.has(g.target_env_name);
-    if (!g || g.status !== "active" || callerTopo.isExternalServer || notDeliverable) continue;
+    if (!g || g.status !== "active" || isBrokerUsageScope(g.usage_scope) || callerTopo.isExternalServer || notDeliverable) continue;
     const activation: SecretActivation = isValidActivation(item.activation) ? item.activation : "next_start";
     const meta = vaultGetMeta(networkId, g.vault_key);
     const effectiveMode: SecretDeliveryMode = isValidSecretDeliveryMode(item.delivery_mode)
@@ -2693,4 +3038,424 @@ export function ackSecretGrantsForNode(
   }
 
   return { ok: true as const, acked: ackedCount };
+}
+
+export interface LeasedBrokerSecretItem {
+  grant_id: string;
+  vault_key: string;
+  env_name: string;
+  version: number;
+  fingerprint: string | null;
+  delivery_mode: "memory_only";
+  expires_at: number | null;
+  sealed: SealedSecretEnvelope;
+}
+
+/**
+ * Real-time node-bound X25519 lease for narrow-purpose shared-server broker grants (#6188 PR 2).
+ *
+ * Security invariants:
+ *   1. Strictly authenticated to caller's own `(networkId, nodeId)` via node token; any mismatched
+ *      `requested_node_id` is immediately rejected and audited (`cross_node_lease_denied`).
+ *   2. Requires valid X25519 SPKI public key (`grant_pubkey`) — zero plaintext fallback ever.
+ *   3. Always runs `sweepExpiredSecretGrants` BEFORE inspecting active grants so elapsed TTLs
+ *      fail closed on the spot.
+ *   4. Re-verifies caller node's own `secret_broker_capable` snapshot + transport verdict.
+ *   5. Pulls live latest version from Vault so rotations take effect on the very next lease.
+ *   6. Writes strictly value-free audit logs (`broker_deploy_lease` / `broker_lease_denied`).
+ */
+export function leaseBrokerSecretsForNode(
+  caller: NodeCaller,
+  input: {
+    usage_scope: unknown;
+    grant_pubkey: unknown;
+    boot_id?: unknown;
+    requested_node_id?: unknown;
+  },
+) {
+  if (!caller.ok) return denied(caller.error);
+  const { networkId, nodeId } = caller;
+
+  if (
+    input?.requested_node_id !== undefined
+    && input?.requested_node_id !== null
+    && String(input.requested_node_id).trim() !== nodeId
+  ) {
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "broker_lease_denied",
+      vaultKey: "VERCEL_TOKEN",
+      targetType: "node",
+      targetId: nodeId,
+      detail: "reason=cross_node_lease_denied",
+    });
+    return denied("cross_node_lease_denied");
+  }
+
+  if (!isBrokerUsageScope(input?.usage_scope)) {
+    return denied("invalid_usage_scope");
+  }
+  const usageScope: BrokerUsageScope = input.usage_scope;
+
+  if (typeof input?.grant_pubkey !== "string" || !isValidEnvelopePublicKey(input.grant_pubkey)) {
+    return denied("envelope_public_key_required");
+  }
+  const grantPubkey = input.grant_pubkey;
+  const bootId = typeof input?.boot_id === "string" && input.boot_id.trim()
+    ? input.boot_id.trim().slice(0, 128)
+    : null;
+
+  const now = Date.now();
+  const swept = sweepExpiredSecretGrants(networkId, now);
+
+  const nodeRow = db.get<{ config_snapshot: string | null }>(
+    "SELECT config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+    networkId, nodeId,
+  );
+  if (!nodeRow) return denied("target_node_not_found");
+  let snap: Record<string, any> | null = null;
+  try { snap = JSON.parse(nodeRow.config_snapshot ?? "{}"); } catch { snap = null; }
+  const brokerCap = extractSecretBrokerCapability(snap);
+  if (!brokerCap.capable || !brokerCap.scopes.includes(usageScope)) {
+    const reason = brokerCap.unsupported_reason || "secret_broker_not_capable";
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "broker_lease_denied",
+      vaultKey: BROKER_REQUIRED_KEYS_BY_SCOPE[usageScope][0] ?? "VERCEL_TOKEN",
+      targetType: "node",
+      targetId: nodeId,
+      detail: `scope=${usageScope};reason=${reason}`,
+    });
+    return denied("broker_capability_unavailable", { reason, expired_notices: swept.notices });
+  }
+
+  const transport = transportOf(networkId, nodeId);
+  const verdict = secretTransportVerdict(transport);
+  if (verdict) {
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "broker_lease_denied",
+      vaultKey: BROKER_REQUIRED_KEYS_BY_SCOPE[usageScope][0] ?? "VERCEL_TOKEN",
+      targetType: "node",
+      targetId: nodeId,
+      detail: `scope=${usageScope};reason=${verdict}`,
+    });
+    return denied(verdict, { expired_notices: swept.notices });
+  }
+
+  const allowedKeys = new Set(BROKER_ALLOWED_KEYS_BY_SCOPE[usageScope]);
+  const activeRows = db.all<{
+    grant_id: string;
+    vault_key: string;
+    target_env_name: string;
+    expires_at: number | null;
+  }>(
+    `SELECT grant_id, vault_key, target_env_name, expires_at
+       FROM secret_grants
+      WHERE network_id = ?1
+        AND target_type = 'node'
+        AND target_id = ?2
+        AND COALESCE(usage_scope, 'runtime_env') = ?3
+        AND status = 'active'
+        AND (expires_at IS NULL OR expires_at > ?4)
+      ORDER BY target_env_name ASC`,
+    networkId, nodeId, usageScope, now,
+  );
+
+  const eligibleRows = activeRows.filter((row) =>
+    allowedKeys.has(row.target_env_name)
+    && (brokerCap.keys === null || brokerCap.keys.includes(row.target_env_name)),
+  );
+  const byEnv = new Map(eligibleRows.map((r) => [r.target_env_name, r]));
+  const missingRequired = BROKER_REQUIRED_KEYS_BY_SCOPE[usageScope].filter((reqKey) => {
+    const row = byEnv.get(reqKey);
+    return !row || !vaultGetMeta(networkId, row.vault_key);
+  });
+
+  if (eligibleRows.length === 0 || missingRequired.length > 0) {
+    const priorInactive = db.get<{ status: string }>(
+      `SELECT status FROM secret_grants
+        WHERE network_id = ?1 AND target_type = 'node' AND target_id = ?2
+          AND COALESCE(usage_scope, 'runtime_env') = ?3
+          AND status IN ('revoked', 'expired')
+        ORDER BY updated_at DESC LIMIT 1`,
+      networkId, nodeId, usageScope,
+    );
+    const errCode = priorInactive ? "grant_revoked_or_expired" : "no_active_broker_grant";
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "broker_lease_denied",
+      vaultKey: missingRequired[0] ?? (BROKER_REQUIRED_KEYS_BY_SCOPE[usageScope][0] ?? "VERCEL_TOKEN"),
+      targetType: "node",
+      targetId: nodeId,
+      detail: `scope=${usageScope};reason=${errCode}`,
+    });
+    return denied(errCode, {
+      usage_scope: usageScope,
+      ...(missingRequired.length > 0 ? { missing_keys: missingRequired } : {}),
+      expired_notices: swept.notices,
+    });
+  }
+
+  const leased: LeasedBrokerSecretItem[] = [];
+  for (const row of eligibleRows) {
+    const meta = vaultGetMeta(networkId, row.vault_key);
+    if (!meta) continue;
+    let value: string | null;
+    try {
+      value = vaultGet(networkId, row.vault_key);
+    } catch (e) {
+      if (e instanceof VaultError) return denied(e.code, { expired_notices: swept.notices });
+      throw e;
+    }
+    if (typeof value !== "string" || !value) continue;
+    const ctx = `${networkId}|${nodeId}|${row.grant_id}|${meta.version}|${usageScope}`;
+    const sealed = sealSecretForNode(value, grantPubkey, ctx);
+    leased.push({
+      grant_id: row.grant_id,
+      vault_key: row.vault_key,
+      env_name: row.target_env_name,
+      version: meta.version,
+      fingerprint: meta.fingerprint,
+      delivery_mode: "memory_only",
+      expires_at: row.expires_at !== null && row.expires_at !== undefined ? Number(row.expires_at) : null,
+      sealed,
+    });
+  }
+
+  const leasedEnvSet = new Set(leased.map((l) => l.env_name));
+  if (BROKER_REQUIRED_KEYS_BY_SCOPE[usageScope].some((k) => !leasedEnvSet.has(k))) {
+    return denied("no_active_broker_grant", { usage_scope: usageScope, expired_notices: swept.notices });
+  }
+
+  observeSecretWrite(networkId, nodeId, "secret_broker_lease_sealed_from_vault");
+  for (const item of leased) {
+    db.run(
+      `INSERT INTO secret_grant_node_states
+        (grant_id, node_id, network_id, synced_version, dispatched_version, synced_delivery_mode, last_activation, last_error, boot_id, last_synced_at, updated_at)
+       VALUES (?1, ?2, ?3, 0, ?4, 'memory_only', 'broker_unverified', NULL, ?5, NULL, ?6)
+       ON CONFLICT(grant_id, node_id) DO UPDATE SET
+         dispatched_version = CASE WHEN secret_grant_node_states.dispatched_version < ?4 THEN ?4 ELSE secret_grant_node_states.dispatched_version END,
+         synced_delivery_mode = 'memory_only',
+         boot_id = COALESCE(?5, secret_grant_node_states.boot_id),
+         updated_at = ?6`,
+      [item.grant_id, nodeId, networkId, item.version, bootId, now],
+    );
+    db.run(
+      `UPDATE secret_grants
+          SET dispatched_version = CASE WHEN dispatched_version < ?1 THEN ?1 ELSE dispatched_version END,
+              updated_at = ?2
+        WHERE grant_id = ?3 AND status = 'active'`,
+      [item.version, now, item.grant_id],
+    );
+    recordSecretAudit({
+      networkId,
+      actorId: nodeId,
+      actorKind: "node",
+      action: "broker_deploy_lease",
+      vaultKey: item.vault_key,
+      targetType: "node",
+      targetId: nodeId,
+      targetEnvName: item.env_name,
+      version: item.version,
+      detail: `scope=${usageScope};delivery=memory_only+x25519`,
+    });
+  }
+
+  return {
+    ok: true as const,
+    network_id: networkId,
+    node_id: nodeId,
+    usage_scope: usageScope,
+    sealed: true as const,
+    leased_at: now,
+    secrets: leased,
+    expired_notices: swept.notices,
+  };
+}
+
+/**
+ * Node-bound readiness verification ACK for broker-scoped grants (#6188 PR 2).
+ * Transitions `pending_verification` -> `broker_ready` ONLY when the calling node
+ * is still `secret_broker_capable` and verifies the exact current `vault_version`,
+ * or marks `broker_degraded` with a sanitized reason when self-check fails.
+ */
+export function verifyAckBrokerGrantsForNode(
+  caller: NodeCaller,
+  input: {
+    usage_scope: unknown;
+    status: unknown;
+    reason?: unknown;
+    boot_id?: unknown;
+    grants?: Array<{ grant_id: string; version?: number }>;
+  },
+) {
+  if (!caller.ok) return denied(caller.error);
+  const { networkId, nodeId } = caller;
+  if (!isBrokerUsageScope(input?.usage_scope)) return denied("invalid_usage_scope");
+  const usageScope: BrokerUsageScope = input.usage_scope;
+  if (input?.status !== "ready" && input?.status !== "degraded") {
+    return denied("invalid_broker_verify_status");
+  }
+  const verifyStatus: "ready" | "degraded" = input.status;
+  const bootId = typeof input?.boot_id === "string" && input.boot_id.trim()
+    ? input.boot_id.trim().slice(0, 128)
+    : null;
+  const now = Date.now();
+  const swept = sweepExpiredSecretGrants(networkId, now);
+
+  const nodeRow = db.get<{ config_snapshot: string | null }>(
+    "SELECT config_snapshot FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+    networkId, nodeId,
+  );
+  if (!nodeRow) return denied("target_node_not_found");
+  let snap: Record<string, any> | null = null;
+  try { snap = JSON.parse(nodeRow.config_snapshot ?? "{}"); } catch { snap = null; }
+  const brokerCap = extractSecretBrokerCapability(snap);
+
+  if (verifyStatus === "ready" && (!brokerCap.capable || !brokerCap.scopes.includes(usageScope))) {
+    return denied("broker_capability_unavailable", {
+      reason: brokerCap.unsupported_reason || "secret_broker_not_capable",
+      expired_notices: swept.notices,
+    });
+  }
+
+  const activeRows = db.all<{
+    grant_id: string;
+    vault_key: string;
+    target_env_name: string;
+    expires_at: number | null;
+  }>(
+    `SELECT grant_id, vault_key, target_env_name, expires_at
+       FROM secret_grants
+      WHERE network_id = ?1 AND target_type = 'node' AND target_id = ?2
+        AND COALESCE(usage_scope, 'runtime_env') = ?3 AND status = 'active'
+        AND (expires_at IS NULL OR expires_at > ?4)`,
+    networkId, nodeId, usageScope, now,
+  );
+  const activeById = new Map(activeRows.map((r) => [r.grant_id, r]));
+  const requestedList = Array.isArray(input.grants) ? input.grants : null;
+  const targets: Array<{ row: { grant_id: string; vault_key: string; target_env_name: string; expires_at: number | null }; reportedVersion?: number }> = [];
+
+  if (requestedList !== null) {
+    for (const item of requestedList.slice(0, 64)) {
+      if (!item || typeof item.grant_id !== "string") continue;
+      const owned = activeById.get(item.grant_id);
+      if (!owned) continue;
+      targets.push({
+        row: owned,
+        reportedVersion: Number.isSafeInteger(item.version) ? Number(item.version) : undefined,
+      });
+    }
+  } else {
+    for (const owned of activeRows) targets.push({ row: owned });
+  }
+
+  const rawReason = typeof input.reason === "string" ? input.reason.trim() : "";
+  const safeDegradedReason = /^[A-Za-z0-9_.:-]{1,120}$/.test(rawReason) ? rawReason : "broker_degraded";
+
+  const updated: Array<{ grant_id: string; env_name: string; sync_state: GrantSyncState; version: number }> = [];
+  for (const { row, reportedVersion } of targets) {
+    const meta = vaultGetMeta(networkId, row.vault_key);
+    if (!meta) continue;
+    if (verifyStatus === "ready") {
+      // Exact version match + node key capability required before claiming broker_ready.
+      if (reportedVersion !== undefined && reportedVersion !== meta.version) continue;
+      if (!BROKER_ALLOWED_KEYS_BY_SCOPE[usageScope].includes(row.target_env_name)) continue;
+      if (brokerCap.keys !== null && !brokerCap.keys.includes(row.target_env_name)) continue;
+      const verifiedVersion = meta.version;
+      db.run(
+        `INSERT INTO secret_grant_node_states
+          (grant_id, node_id, network_id, synced_version, dispatched_version, synced_delivery_mode, last_activation, last_error, boot_id, last_synced_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?4, 'memory_only', 'broker_ready', NULL, ?5, ?6, ?6)
+         ON CONFLICT(grant_id, node_id) DO UPDATE SET
+           synced_version = ?4,
+           dispatched_version = CASE WHEN secret_grant_node_states.dispatched_version < ?4 THEN ?4 ELSE secret_grant_node_states.dispatched_version END,
+           synced_delivery_mode = 'memory_only',
+           last_activation = 'broker_ready',
+           last_error = NULL,
+           boot_id = COALESCE(?5, secret_grant_node_states.boot_id),
+           last_synced_at = ?6,
+           updated_at = ?6`,
+        [row.grant_id, nodeId, networkId, verifiedVersion, bootId, now],
+      );
+      db.run(
+        `UPDATE secret_grants
+            SET synced_version = ?1,
+                dispatched_version = CASE WHEN dispatched_version < ?1 THEN ?1 ELSE dispatched_version END,
+                synced_delivery_mode = 'memory_only',
+                last_activation = 'broker_ready',
+                last_error = NULL,
+                boot_id = COALESCE(?2, boot_id),
+                last_synced_at = ?3,
+                updated_at = ?3
+          WHERE grant_id = ?4 AND status = 'active'`,
+        [verifiedVersion, bootId, now, row.grant_id],
+      );
+      recordSecretAudit({
+        networkId,
+        actorId: nodeId,
+        actorKind: "node",
+        action: "broker_verify_ack",
+        vaultKey: row.vault_key,
+        targetType: "node",
+        targetId: nodeId,
+        targetEnvName: row.target_env_name,
+        version: verifiedVersion,
+        detail: `scope=${usageScope};status=broker_ready`,
+      });
+      updated.push({ grant_id: row.grant_id, env_name: row.target_env_name, sync_state: "broker_ready", version: verifiedVersion });
+    } else {
+      db.run(
+        `INSERT INTO secret_grant_node_states
+          (grant_id, node_id, network_id, synced_version, dispatched_version, synced_delivery_mode, last_activation, last_error, boot_id, last_synced_at, updated_at)
+         VALUES (?1, ?2, ?3, 0, 0, 'memory_only', 'broker_degraded', ?4, ?5, NULL, ?6)
+         ON CONFLICT(grant_id, node_id) DO UPDATE SET
+           last_activation = 'broker_degraded',
+           last_error = ?4,
+           boot_id = COALESCE(?5, secret_grant_node_states.boot_id),
+           updated_at = ?6`,
+        [row.grant_id, nodeId, networkId, safeDegradedReason, bootId, now],
+      );
+      db.run(
+        `UPDATE secret_grants
+            SET last_activation = 'broker_degraded',
+                last_error = ?1,
+                boot_id = COALESCE(?2, boot_id),
+                updated_at = ?3
+          WHERE grant_id = ?4 AND status = 'active'`,
+        [safeDegradedReason, bootId, now, row.grant_id],
+      );
+      recordSecretAudit({
+        networkId,
+        actorId: nodeId,
+        actorKind: "node",
+        action: "broker_verify_ack",
+        vaultKey: row.vault_key,
+        targetType: "node",
+        targetId: nodeId,
+        targetEnvName: row.target_env_name,
+        version: meta.version,
+        detail: `scope=${usageScope};status=broker_degraded;reason=${safeDegradedReason}`,
+      });
+      updated.push({ grant_id: row.grant_id, env_name: row.target_env_name, sync_state: "broker_degraded", version: meta.version });
+    }
+  }
+
+  return {
+    ok: true as const,
+    network_id: networkId,
+    node_id: nodeId,
+    usage_scope: usageScope,
+    updated,
+    expired_notices: swept.notices,
+  };
 }

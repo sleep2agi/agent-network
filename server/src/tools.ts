@@ -35,7 +35,7 @@ import { validScopedSecretKey } from "./shared/scoped-secret-contract";
 import { markAcked, markReply, rowExpectsResponse } from "./acked-unconfirmed.js";
 import { getSessionRequest, takePendingForDaemon, ackSessionRequest } from "./opencode-session-requests.js";
 import { requestScopedSecrets, getScopedSecrets, pullScopedSecrets, ackScopedSecrets, requestNodeSecrets, pullNodeSecrets, ackNodeSecrets } from './scoped-secrets.js';
-import { ackSecretGrantsForNode, collectActiveGrantAliasesForVaultKey, recordSecretAudit, syncSecretGrantsForNode } from './secret-grants.js';
+import { ackSecretGrantsForNode, collectActiveGrantAliasesForVaultKey, recordSecretAudit, sanitizeSecretBrokerSnapshotInPlace, syncSecretGrantsForNode } from './secret-grants.js';
 import { adoptedCloneSourceRow, requestAdopt, getAdopt, ackAdopt, unadopt, resolveManagedDaemon, activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { runtimeReadinessSchema } from "./runtime-readiness.js";
 import { adoptionCandidatesReportSchema } from "./adoption-candidates.js";
@@ -1223,6 +1223,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // means restricted to zero deliverable keys (distinct from omitted = unrestricted).
         // Uses z.unknown().optional() to keep tools/list compact; sanitized in trustedConfigSnapshotForNode.
         secret_grants_deliverable_keys: z.unknown().optional(),
+        // #6188 PR 2 — shared-server deploy broker capability snapshot (compact z.unknown() keeps tools/list within budget;
+        // strictly sanitized in trustedConfigSnapshotForNode and projected flat on /api/nodes and /api/status).
+        secret_broker: z.unknown().optional(),
         // #5867 / #4001 — preserve secret-topology & missing-key diagnostics through Zod object parsing
         // (unknown keys are otherwise silently stripped). `.catch(undefined)` prevents a malformed field
         // from ever rejecting the node's heartbeat; bounds are enforced in trustedConfigSnapshotForNode.
@@ -9208,6 +9211,7 @@ export function trustedConfigSnapshotForNode(
   sanitizeCodexQuotaSnapshotInPlace(copy);
   sanitizeGrokLoginSnapshotInPlace(copy);
   sanitizeGrokCatalogSnapshotInPlace(copy);
+  sanitizeSecretBrokerSnapshotInPlace(copy);
   sanitizeGrokQuotaSnapshotInPlace(copy);
   sanitizeWorktreeSnapshotInPlace(copy);
   if ("managed_profile" in copy) {

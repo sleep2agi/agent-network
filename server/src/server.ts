@@ -60,7 +60,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
-import { createSecretGrants, createSecretGrantsBatch, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, updateSecretGroup, updateSecretMeta, vaultGrantUnsupportedReason } from "./secret-grants.js";
+import { createSecretGrants, createSecretGrantsBatch, deleteNetworkSecretWithGrants, extractSecretBrokerCapability, grantCountsByVaultKey, leaseBrokerSecretsForNode, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, updateSecretGroup, updateSecretMeta, vaultGrantUnsupportedReason, verifyAckBrokerGrantsForNode, type SecretBrokerCapability } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -6194,6 +6194,7 @@ return Bun.serve({
           vault_key: url.searchParams.get("key") || undefined,
           target_id: url.searchParams.get("target_id") || undefined,
           include_inactive: url.searchParams.get("include_inactive") === "1",
+          usage_scope: url.searchParams.get("usage_scope") || undefined,
         });
         return withCors(req, Response.json(res, { status: res.ok ? 200 : res.error === "secret_admin_required" ? 403 : 400 }));
       }
@@ -6244,6 +6245,82 @@ return Bun.serve({
         });
         return withCors(req, Response.json(res, { status: res.ok ? 200 : res.error === "secret_admin_required" ? 403 : 400 }));
       }
+    }
+
+    // ── #6188 PR 2: node-authenticated real-time X25519 deploy-broker lease & readiness verify-ack ──
+    // Dedicated HTTP endpoints (zero MCP tools/list budget impact). Strictly bound to caller node token.
+    if (
+      (url.pathname === "/api/node/secret-broker/lease" || url.pathname === "/api/node/secret-broker/verify-ack")
+      && req.method === "POST"
+    ) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (!restAuth.networkId || !restAuth.tokenId) {
+        return withCors(req, Response.json({ ok: false, error: "node_token_required" }, { status: 403 }));
+      }
+      const resolvedNode = resolveNodeCaller(restAuth.tokenId);
+      if (!resolvedNode.ok || resolvedNode.kind !== "node" || resolvedNode.networkId !== restAuth.networkId) {
+        return withCors(req, Response.json({
+          ok: false,
+          error: resolvedNode.ok ? "node_not_registered" : resolvedNode.reason,
+        }, { status: 403 }));
+      }
+      const nodeCaller = {
+        ok: true as const,
+        networkId: resolvedNode.networkId,
+        nodeId: resolvedNode.nodeId,
+        alias: resolvedNode.alias,
+      };
+      let body: any;
+      try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 }));
+      }
+
+      if (url.pathname === "/api/node/secret-broker/lease") {
+        const res = leaseBrokerSecretsForNode(nodeCaller, {
+          usage_scope: body.usage_scope,
+          grant_pubkey: body.grant_pubkey,
+          boot_id: body.boot_id,
+          requested_node_id: body.node_id,
+        });
+        const notices = Array.isArray((res as any).expired_notices) ? (res as any).expired_notices : [];
+        for (const n of notices) {
+          pushEvent(n.alias, { type: "secret_grants_sync", grant_id: n.grantId, vault_key: n.vaultKey, action: "expire" }, n.networkId);
+        }
+        const { expired_notices: _dropped, ...wire } = res as any;
+        if (!res.ok) {
+          const status = res.error === "invalid_usage_scope" || res.error === "envelope_public_key_required" ? 400
+            : res.error === "target_node_not_found" ? 404
+            : res.error === "vault_master_key_missing" || res.error === "vault_master_key_invalid" || res.error === "vault_decrypt_failed" ? 503
+            : 403;
+          return withCors(req, Response.json(wire, { status }));
+        }
+        return withCors(req, Response.json(wire, { status: 200 }));
+      }
+
+      // POST /api/node/secret-broker/verify-ack
+      if (body.node_id !== undefined && body.node_id !== null && String(body.node_id).trim() !== nodeCaller.nodeId) {
+        return withCors(req, Response.json({ ok: false, error: "cross_node_ack_denied" }, { status: 403 }));
+      }
+      const res = verifyAckBrokerGrantsForNode(nodeCaller, {
+        usage_scope: body.usage_scope,
+        status: body.status,
+        reason: body.reason,
+        boot_id: body.boot_id,
+        grants: body.grants,
+      });
+      const notices = Array.isArray((res as any).expired_notices) ? (res as any).expired_notices : [];
+      for (const n of notices) {
+        pushEvent(n.alias, { type: "secret_grants_sync", grant_id: n.grantId, vault_key: n.vaultKey, action: "expire" }, n.networkId);
+      }
+      const { expired_notices: _dropped, ...wire } = res as any;
+      if (!res.ok) {
+        const status = res.error === "broker_capability_unavailable" ? 403
+          : res.error === "target_node_not_found" ? 404
+          : 400;
+        return withCors(req, Response.json(wire, { status }));
+      }
+      return withCors(req, Response.json(wire, { status: 200 }));
     }
 
     // ── #1491 E1: the node-secret write lane over REST ──
@@ -6517,11 +6594,12 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, grokQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, grokLoginCapable, grokLoginState, grokAccountByNode, worktreeMetaByNode } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, secretBrokerByNode, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, grokQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, grokLoginCapable, grokLoginState, grokAccountByNode, worktreeMetaByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
         const grantsCap = new Set<string>();
+        const brokerByNode = new Map<string, SecretBrokerCapability>();
         const agyLoginCap = new Set<string>();
         const agyState = new Map<string, "logged_in" | "needs_login" | "unknown">();
         const quotas = new Map<string, AgyQuotaSnapshot>();
@@ -6546,6 +6624,8 @@ return Bun.serve({
                 if (snap?.node_secrets_capable === true) nodeCap.add(r.node_id);
                 if (snap?.secrets_hot_capable === true) hotCap.add(r.node_id);
                 if (vaultGrantUnsupportedReason(snap) === null) grantsCap.add(r.node_id);
+                const brokerCap = extractSecretBrokerCapability(snap);
+                if (brokerCap.capable || brokerCap.unsupported_reason) brokerByNode.set(r.node_id, brokerCap);
                 if (snap?.agy_login_capable === true) agyLoginCap.add(r.node_id);
                 if (snap?.agy_login_state === "logged_in" || snap?.agy_login_state === "needs_login" || snap?.agy_login_state === "unknown") {
                   agyState.set(r.node_id, snap.agy_login_state);
@@ -6572,7 +6652,7 @@ return Bun.serve({
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, grokQuotaByNode: grokQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, grokLoginCapable: grokLoginCap, grokLoginState: grokState, grokAccountByNode: grokAcct, worktreeMetaByNode: worktreeMeta };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, secretBrokerByNode: brokerByNode, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, grokQuotaByNode: grokQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, grokLoginCapable: grokLoginCap, grokLoginState: grokState, grokAccountByNode: grokAcct, worktreeMetaByNode: worktreeMeta };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -6633,6 +6713,16 @@ return Bun.serve({
           ...(s.node_id && nodeSecretsCapable.has(s.node_id) ? { node_secrets_capable: true } : {}),
           ...(s.node_id && secretsHotCapable.has(s.node_id) ? { secrets_hot_capable: true } : {}),
           ...(s.node_id && secretGrantsCapable.has(s.node_id) ? { secret_grants_capable: true } : {}),
+          ...(() => {
+            const brokerCap = s.node_id ? secretBrokerByNode.get(s.node_id) : undefined;
+            if (!brokerCap) return {};
+            if (brokerCap.capable) {
+              return { secret_broker_capable: true, secret_broker_scopes: brokerCap.scopes };
+            }
+            return brokerCap.unsupported_reason
+              ? { secret_broker_unsupported_reason: brokerCap.unsupported_reason }
+              : {};
+          })(),
           ...(s.node_id && agyLoginCapable.has(s.node_id) ? { agy_login_capable: true } : {}),
           ...(s.node_id && agyLoginState.has(s.node_id) ? { agy_login_state: agyLoginState.get(s.node_id) } : {}),
           ...(s.node_id && codexLoginCapable.has(s.node_id) ? { codex_login_capable: true } : {}),
@@ -9755,12 +9845,20 @@ return Bun.serve({
               ? [...new Set(rawDeliverable.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k)))].sort().slice(0, 64)
               : null;
             const zeroDeliverable = cleanedDeliverable !== null && cleanedDeliverable.length === 0;
+            const brokerCap = extractSecretBrokerCapability(parsedSnapshot);
             return {
               secret_grants_capable: unsupported === null && !zeroDeliverable,
               ...(unsupported === "external_secret_server_unsupported" ? { external_secret_server: true } : {}),
               ...(restricted ? { secret_grants_restricted: true } : {}),
               ...(cleanedDeliverable !== null && canViewSecretMeta(r)
                 ? { secret_grants_deliverable_keys: cleanedDeliverable }
+                : {}),
+              ...(brokerCap.capable ? { secret_broker_capable: true, secret_broker_scopes: brokerCap.scopes } : {}),
+              ...(brokerCap.capable && brokerCap.keys !== null && canViewSecretMeta(r)
+                ? { secret_broker_keys: brokerCap.keys }
+                : {}),
+              ...(!brokerCap.capable && brokerCap.unsupported_reason
+                ? { secret_broker_unsupported_reason: brokerCap.unsupported_reason }
                 : {}),
             };
           })(),
