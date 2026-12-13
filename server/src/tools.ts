@@ -1,5 +1,6 @@
 import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterChanged } from "./all-status-cache.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
+import { sanitizeCodexQuotaForSnapshot, sanitizeCodexQuotaSnapshotInPlace, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
 import { isCodexLoginOp, sanitizeCodexLoginSnapshotInPlace, validateCodexLoginAckForStorage } from "./codex-login.js";
 import { sanitizeManagedProfileSnapshot } from "./managed-profile.js";
 import { cacheManagedProfileFromRules, indexManagedProfileEmployee, invalidateManagedProfileCache } from "./profile-card.js";
@@ -987,8 +988,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       output: z.string().max(50000).optional().describe("Output"),
       score: z.number().min(0).max(10).optional().describe("Self-score 1-10"),
       progress: z.number().min(0).max(100).optional().describe("Progress 0-100"),
-      server: z.string().max(200).optional().describe("Server identifier"),
-      hostname: z.string().max(200).optional().describe("Agent hostname"),
+      server: z.string().max(200).optional().describe("Server"),
+      hostname: z.string().max(200).optional().describe("Hostname"),
       agent: z.string().max(100).optional().describe("Agent type"),
       project_dir: z.string().max(1000).optional().describe("Working dir"),
       // #1198 — OS account the process runs as (platform identity only; no env fallback).
@@ -996,19 +997,19 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // #1474 — names of the env keys this node actually has. Never values; the
       // node-side collector parses and drops them. Capped at 50 * 64 chars so a
       // pathological secrets.env cannot grow this row without bound.
-      secret_keys: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/)).max(50).optional().describe("Env key names only"),
+      secret_keys: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/)).max(50).optional().describe("Env keys"),
       // #1510 — how the node reaches this hub. Reported by the node because only
       // it knows the last hop. Reporting only; no write path reads it yet.
-      env_transport: z.enum(["loopback", "https", "plain"]).optional().describe("Hub link kind"),
+      env_transport: z.enum(["loopback", "https", "plain"]).optional().describe("Link"),
       version: z.string().max(100).optional().describe("Agent version"),
       // 2026-10-31 —— #3294：**字节标识**。40 位 hex；也接受 12 位前缀（CI 里截过的那种）。
       // 与 version 分开：version 是标签，build_commit 是「哪一份字节」。
-      build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional().describe("Build commit (hex)"),
-      tmux_name: z.string().max(200).optional().describe("tmux session name"),
+      build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional().describe("Commit"),
+      tmux_name: z.string().max(200).optional().describe("tmux"),
       // V2 fields
-      node_id: z.string().max(200).optional().describe("Stable node identifier"),
-      session_id: z.string().max(200).optional().describe("Runtime session/thread ID"),
-      config_path: z.string().max(1000).optional().describe("Config file path"),
+      node_id: z.string().max(200).optional().describe("Node ID"),
+      session_id: z.string().max(200).optional().describe("Session ID"),
+      config_path: z.string().max(1000).optional().describe("Config path"),
       channels: z.string().max(2000).optional().describe("Channels JSON"),
       model: z.string().max(200).optional().describe("Model"),
       node_name: z.string().max(200).optional().describe("Node name"),
@@ -1120,6 +1121,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
         // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）
         agy_quota: z.unknown().optional(),
+        // #5937 / #6162 —— Codex 5h 与周额度快照（严格白名单净化在 trustedConfigSnapshotForNode 中执行）
+        codex_quota: z.unknown().optional(),
         // #6046 —— 会话上下文与用量快照（纯计数；白名单净化在 trustedConfigSnapshotForNode 中执行；
         // context_usage 为跨运行时通用字段，opencode_usage 保留向后兼容）
         opencode_usage: z.unknown().optional(),
@@ -2390,14 +2393,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   //  Hub Tools (5)
   // ═══════════════════════════════════════════
 
-  /** node_id → 职责介绍 + 净化后的 agy_quota / context_usage（一条 IN 查询，不按行回查）。 */
+  /** node_id → 职责介绍 + 净化后的 agy_quota / codex_quota / context_usage（一条 IN 查询，不按行回查）。 */
   const nodeStatusExtras = (ids: string[]): {
     descriptions: Map<string, string>;
     agyQuotas: Map<string, AgyQuotaSnapshot>;
+    codexQuotas: Map<string, CodexQuotaSnapshot>;
     opencodeUsages: Map<string, ContextUsageSnapshot>;
   } => {
     const descriptions = new Map<string, string>();
     const agyQuotas = new Map<string, AgyQuotaSnapshot>();
+    const codexQuotas = new Map<string, CodexQuotaSnapshot>();
     const opencodeUsages = new Map<string, ContextUsageSnapshot>();
     const uniq = [...new Set(ids)];
     for (let i = 0; i < uniq.length; i += 500) {
@@ -2410,13 +2415,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             const snap = JSON.parse(r.config_snapshot);
             const quota = sanitizeAgyQuota(snap?.agy_quota);
             if (quota) agyQuotas.set(r.node_id, quota);
+            const codexQuota = sanitizeCodexQuotaForSnapshot(snap);
+            if (codexQuota) codexQuotas.set(r.node_id, codexQuota);
             const ctxUsage = extractSanitizedContextUsage(snap);
             if (ctxUsage) opencodeUsages.set(r.node_id, ctxUsage);
           } catch { /* ignore malformed snapshot */ }
         }
       }
     }
-    return { descriptions, agyQuotas, opencodeUsages };
+    return { descriptions, agyQuotas, codexQuotas, opencodeUsages };
   };
 
   server.tool(
@@ -2466,8 +2473,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const sessions = rows.map((s: any) => {
         const summary = descriptionSummary(s.node_id ? nodeExtras.descriptions.get(s.node_id) : null);
         const agy_quota = (s.node_id ? nodeExtras.agyQuotas.get(s.node_id) : null) ?? null;
+        const codex_quota = (s.node_id ? nodeExtras.codexQuotas.get(s.node_id) : null) ?? null;
         const opencode_usage = (s.node_id ? nodeExtras.opencodeUsages.get(s.node_id) : null) ?? null;
-        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, opencode_usage, context_usage: opencode_usage, ...(summary ? { description: summary } : {}) };
+        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, codex_quota, opencode_usage, context_usage: opencode_usage, ...(summary ? { description: summary } : {}) };
       });
 
       // `summary` has always counted every session in the read scope, ignoring
@@ -2582,8 +2590,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         try { return JSON.parse(node.config_snapshot); } catch { return null; }
       })();
       const agyQuota = sanitizeAgyQuota(parsedSnap?.agy_quota);
+      const codexQuota = sanitizeCodexQuotaForSnapshot(parsedSnap);
       const opencodeUsage = extractSanitizedContextUsage(parsedSnap);
-      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota, opencode_usage: opencodeUsage, context_usage: opencodeUsage } : session;
+      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota, codex_quota: codexQuota, opencode_usage: opencodeUsage, context_usage: opencodeUsage } : session;
       const profile = node ? {
         description: node.description ?? null,
         display_name: node.display_name ?? null,
@@ -9164,6 +9173,7 @@ export function trustedConfigSnapshotForNode(
   }
   sanitizeCodexLoginSnapshotInPlace(copy);
   sanitizeCodexCatalogSnapshotInPlace(copy);
+  sanitizeCodexQuotaSnapshotInPlace(copy);
   sanitizeWorktreeSnapshotInPlace(copy);
   if ("managed_profile" in copy) {
     const cleanManagedProfile = sanitizeManagedProfileSnapshot(copy.managed_profile);

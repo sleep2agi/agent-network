@@ -823,4 +823,20 @@ describe("#5937 sanitizeCodexQuotaSnapshot & static security boundaries", () => 
     expect(src).not.toMatch(/\b(?:writeFile|appendFile|rename|unlink|mkdir)(?:Sync)?\b/);
     expect(src).not.toContain("auth.json");
   });
+
+  test("#5937 PR 2 cli.ts & bridge wiring preserves full lifecycle hooks without polluting processWithCodexAppServer sandbox", () => {
+    const cliSrc = readFileSync(join(import.meta.dir, "../cli.ts"), "utf8");
+    expect(cliSrc).toContain("createCodexQuotaMonitor");
+    expect(cliSrc).toContain("codexQuotaSnapshotFields");
+    expect(cliSrc).toContain("isCodexQuotaAuthUnavailable");
+    expect(cliSrc).toContain('opened.bridge.on("rate_limits_updated"');
+    expect(cliSrc).toContain("codexQuotaMonitor?.applyNotification(params)");
+    expect(cliSrc).toContain("codexQuotaMonitor?.refreshAfterTurn()");
+    expect(cliSrc).toContain("codexQuotaMonitor?.clear(");
+    expect(cliSrc).toContain("codexQuotaMonitor?.stop()");
+
+    const bridgeSrc = readFileSync(join(import.meta.dir, "codex-app-server-bridge.ts"), "utf8");
+    expect(bridgeSrc).toContain('"account/rateLimits/updated"');
+    expect(bridgeSrc).toContain('"rate_limits_updated"');
+  });
 });

@@ -99,6 +99,10 @@ import {
   type CodexLoginManager,
   type CodexLoginStateMonitor,
 } from "./runtime/codex-login.js";
+import {
+  createCodexQuotaMonitor,
+  type CodexQuotaMonitor,
+} from "./runtime/codex-quota.js";
 import { reportedTask } from "./project-dir-mismatch.js";
 import { decideQueuedRowStart, QUEUED_ROW_CHECK_LIMIT } from "./runtime/codex-app-server/queued-row-hub-check";
 import {
@@ -1971,6 +1975,10 @@ let codexLoginHealth: ReturnType<typeof createCodexLoginHealth> | null = null;
 // #6131 —— 本节点的 codex 脱敏登录态监控 + 单节点隔离 Device Code 登录控制器（仅 codex / codex-app-server）。
 let codexLoginStateMonitor: CodexLoginStateMonitor | null = null;
 let codexLoginManager: CodexLoginManager | null = null;
+// #5937 / #6162 —— 本节点的 codex 5h/周额度监控（仅 codex / codex-app-server；与 agyQuotaInitialReportReady 对齐，零早推）。
+let codexQuotaMonitor: CodexQuotaMonitor | null = null;
+let codexQuotaInitialReportReady = false;
+let codexQuotaPendingInitialPush = false;
 // #622 —— host_supervisor 的逐 runtime 自检(见 runtime/runtime-readiness.ts)。非 daemon 恒为 null。
 let runtimeReadinessMonitor: { current(): Record<string, import("./runtime/runtime-readiness.js").RuntimeReadiness> | undefined } | null = null;
 let codexForkCapabilityMonitor: ReturnType<typeof import("./runtime/codex-fork-capability.js").createCodexForkCapabilityMonitor> | null = null;
@@ -2089,6 +2097,24 @@ function codexLoginSnapshotFields(): Record<string, unknown> {
     if (codexLoginStateMonitor) return { ...codexLoginStateMonitor.snapshot() };
   } catch { /* fail-closed */ }
   return { codex_login_capable: true, codex_login_state: "needs_login", codex_account: null };
+}
+
+/** #5937 / #6162 —— 当前节点是否处于无 Codex 订阅额度态（未登录 / 401 失效 / 过期 / API Key / Hub 自定义 Provider）。 */
+function isCodexQuotaAuthUnavailable(): boolean {
+  if (codexHubProviderState) return true;
+  if (process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim()) return true;
+  const authState = codexModelAuth.get();
+  if (authState === "revoked" || authState === "expired") return true;
+  const loginState = codexLoginStateMonitor?.current().state;
+  if (loginState && loginState !== "logged_in") return true;
+  return false;
+}
+
+/** #5937 / #6162 —— 心跳里取 Codex 5h/周额度快照（纯读缓存，无数据时省略该键、绝不伪造 0%）。 */
+function codexQuotaSnapshotFields(): Record<string, unknown> {
+  if (isCodexQuotaAuthUnavailable()) return {};
+  const quota = codexQuotaMonitor?.current();
+  return quota ? { codex_quota: quota } : {};
 }
 
 let codexLiveCatalog: CodexCatalogSnapshot | null = null;
@@ -2729,6 +2755,11 @@ function reportCodexTurnUsage(
   liveUsage: CodexTokenUsagePayload | null | undefined,
   opts?: { resumed?: boolean; reportAudit?: boolean; model?: string },
 ): void {
+  if (isCodexQuotaAuthUnavailable()) {
+    codexQuotaMonitor?.clear({ notifyOnChange: true });
+  } else {
+    void codexQuotaMonitor?.refreshAfterTurn().catch(() => {});
+  }
   const usage = liveUsage ?? readCodexRolloutUsageForThread(threadId);
   if (!usage) return;
   if (opts?.reportAudit !== false) {
@@ -2933,6 +2964,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(RUNTIME === "codex" || RUNTIME === "codex-app-server" ? codexLoginSnapshotFields() : {}),
       // Codex 动态模型清单、逐模型思考档位与 codex-app-server 热切能力声明（旧 Hub 静默忽略）
       ...(RUNTIME === "codex" || RUNTIME === "codex-app-server" ? codexCatalogSnapshotFields() : {}),
+      // #5937 / #6162 —— Codex 5h/周额度快照（仅合法快照且订阅登录态上报，无数据省略；旧 Hub 静默忽略）
+      ...(RUNTIME === "codex" || RUNTIME === "codex-app-server" ? codexQuotaSnapshotFields() : {}),
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
         const externalSecretServer = isExternalSecretServer();
         const opencodeDeliverableKeys = RUNTIME === "opencode" && !externalSecretServer
@@ -4025,6 +4058,7 @@ async function ensureCodexAppServerSession(): Promise<
         if (willRetry) return;
         if (classifyModelAuthError(message)) {
           codexModelAuth.noteError(message);
+          codexQuotaMonitor?.clear({ notifyOnChange: true });
           codexHealthMonitor?.noteModelAuthMaybeChanged();
         }
       },
@@ -4047,6 +4081,13 @@ async function ensureCodexAppServerSession(): Promise<
       latestCodexAppServerTokenUsage = usage;
       updateRuntimeContextUsageSnapshot(buildCodexContextUsageSnapshot(usage), { push: true });
     });
+    opened.bridge.on("rate_limits_updated", (params: unknown) => {
+      if (isCodexQuotaAuthUnavailable()) {
+        codexQuotaMonitor?.clear({ notifyOnChange: true });
+        return;
+      }
+      codexQuotaMonitor?.applyNotification(params);
+    });
     // #461 —— 共存拓扑没有 exit 事件(app-server 不是我们的子进程):ws 被对端断开(1006)就当它可能没了。
     opened.client.on("close", (ev: { code?: number }) => {
       if (codexWatchdogStopping) return;
@@ -4056,6 +4097,9 @@ async function ensureCodexAppServerSession(): Promise<
     return opened;
   });
   writebackCodexThread(session.threadId);
+  if (!existingSession && !isCodexQuotaAuthUnavailable()) {
+    void codexQuotaMonitor?.refresh({ notifyOnChange: true }).catch(() => {});
+  }
   if (!runtimeContextUsageHeartbeatSnapshot && session.threadId) {
     seedCodexUsageFromRollout(session.threadId, { push: true });
   }
@@ -4146,6 +4190,9 @@ const hotSecretsController: HotSecretController | null =
           }
           if (isCodexHubProviderRuntime()) {
             const hp = refreshCodexHubProviderState("hot-secrets");
+            if (isCodexQuotaAuthUnavailable()) {
+              codexQuotaMonitor?.clear({ notifyOnChange: !hp.changed });
+            }
             if (hp.changed) {
               void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
             }
@@ -5473,7 +5520,14 @@ async function processWithCodex(
     // its thread on every backoff cycle (rebuild is expensive — full
     // codex CLI spawn). Mirrors the claude-runtime fast-fail path.
     const msg0 = String(e?.message || e).slice(0, 300);
+    if (classifyModelAuthError(String(e?.message || e))) {
+      codexModelAuth.noteError(String(e?.message || e));
+      codexQuotaMonitor?.clear({ notifyOnChange: true });
+    }
     if (isRateLimitOrQuotaError(msg0)) {
+      if (!isCodexQuotaAuthUnavailable()) {
+        void codexQuotaMonitor?.refreshAfterTurn().catch(() => {});
+      }
       const hint = quotaRemediationHint(process.env.OPENAI_BASE_URL);
       log(`[codex] ✗ vendor rate-limit/quota: ${msg0.slice(0, 150)}`);
       return `执行出错: codex 限流/配额耗尽 (${msg0.slice(0, 80)}) — ${hint}`;
@@ -5614,6 +5668,11 @@ async function processWithCodexStdio(
       watch.done.then(resolveTurn, rejectTurn);
     });
   } catch (e) {
+    const errMsg = String((e as any)?.message || e);
+    if (classifyModelAuthError(errMsg)) {
+      codexModelAuth.noteError(errMsg);
+      codexQuotaMonitor?.clear({ notifyOnChange: true });
+    }
     if (e instanceof CodexStdioTurnTimeoutError && !e.interrupted && codexStdio === client) {
       // The turn may still be running and would collide with the next
       // turn/start: restart the app-server; the next task resumes the
@@ -10632,6 +10691,11 @@ async function connectSSE() {
                             : null,
                         );
                         codexHubProviderState = nextState;
+                        if (isCodexQuotaAuthUnavailable()) {
+                          codexQuotaMonitor?.clear({ notifyOnChange: false });
+                        } else {
+                          void codexQuotaMonitor?.refresh({ notifyOnChange: true, ignoreStaleCache: true }).catch(() => {});
+                        }
                         await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
                         if (meta.apply.requiresRestart) {
                           void scheduleCodexHubProviderControlledRestart(
@@ -10856,6 +10920,22 @@ if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
     });
     codexLoginStateMonitor.refresh();
     seedCodexUsageFromRollout(codexAppServerThreadId || SESSION_ID, { push: false });
+    // #5937 / #6162 —— 启动 Codex 5h/周额度后台监控（优先 app-server RPC，降级 rollout JSONL；失败静默返回 null）。
+    codexQuotaMonitor = createCodexQuotaMonitor({
+      getRequester: () => codexAppServerSessionManager.current()?.client ?? null,
+      codexHome: codexHomeForCheck,
+      getThreadId: () => codexAppServerSessionManager.current()?.bridge.getThreadId() || codexAppServerThreadId || SESSION_ID || undefined,
+      getModel: () => resolveCodexModel(MODEL) || MODEL || undefined,
+      isQuotaUnsupported: () => isCodexQuotaAuthUnavailable(),
+      onUpdated: () => {
+        if (codexQuotaInitialReportReady) {
+          void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+        } else {
+          codexQuotaPendingInitialPush = true;
+        }
+      },
+    });
+    codexQuotaMonitor.start();
     codexLoginManager = createCodexLoginManager({
       codexHome: codexHomeForCheck,
       getBinary: () => getCodexBinResolution().path,
@@ -10863,14 +10943,25 @@ if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
         codexModelAuth.reconsiderAfterLogin(Date.now());
         codexLoginHealth?.refresh();
         codexLoginStateMonitor?.refresh();
+        codexQuotaMonitor?.clear({ notifyOnChange: false });
+        if (!isCodexQuotaAuthUnavailable()) {
+          await codexQuotaMonitor?.refresh({ notifyOnChange: false, ignoreStaleCache: true }).catch(() => {});
+        }
         await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       },
     });
     // 另一台节点后起、或本节点重新登录后,不等 3 分钟心跳:值一变就补报一次。
     setInterval(() => {
       try {
+        const prevLoginState = codexLoginStateMonitor?.current().state;
         const healthChanged = codexLoginHealth?.tick() ?? false;
         const stateChanged = codexLoginStateMonitor?.tick() ?? false;
+        const nextLoginState = codexLoginStateMonitor?.current().state;
+        if (isCodexQuotaAuthUnavailable()) {
+          codexQuotaMonitor?.clear({ notifyOnChange: !stateChanged });
+        } else if (stateChanged && prevLoginState !== "logged_in" && nextLoginState === "logged_in") {
+          void codexQuotaMonitor?.refresh({ notifyOnChange: true, ignoreStaleCache: true }).catch(() => {});
+        }
         if (healthChanged || stateChanged) void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       } catch { /* observability only */ }
     }, codexLoginInterval).unref?.();
@@ -11002,6 +11093,7 @@ if (fileConfig.role !== "host_supervisor") {
   let initialReportTimedOut = false;
   log("[startup] waiting for initial report_status (timeout=2000ms)...");
   agyQuotaPendingInitialPush = false;
+  codexQuotaPendingInitialPush = false;
   await Promise.race([
     reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`)),
     new Promise<void>((resolve) => {
@@ -11014,8 +11106,10 @@ if (fileConfig.role !== "host_supervisor") {
   ]);
   log(`[startup] initial report_status ${initialReportTimedOut ? "timed out (continuing)" : "completed"} (${Date.now() - tReport}ms)`);
   agyQuotaInitialReportReady = true;
-  if (agyQuotaPendingInitialPush) {
+  codexQuotaInitialReportReady = true;
+  if (agyQuotaPendingInitialPush || codexQuotaPendingInitialPush) {
     agyQuotaPendingInitialPush = false;
+    codexQuotaPendingInitialPush = false;
     void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
   }
 }
@@ -11089,6 +11183,9 @@ if (
     }
     if (isCodexHubProviderRuntime()) {
       refreshCodexHubProviderState("prestart-vault-sync");
+      if (isCodexQuotaAuthUnavailable()) {
+        codexQuotaMonitor?.clear({ notifyOnChange: false });
+      }
     }
     vaultSyncBootState = outcome === "synced"
       ? "synced"
@@ -11645,6 +11742,7 @@ const shutdown = async () => {
   // Synchronous; fast.
   try { await loopsHttpServerHandle?.close(); } catch { /* already closed */ }
   commhubCompensation?.stop();
+  codexQuotaMonitor?.stop();
   codexLoginManager?.close();
   await reportStatus("offline").catch(() => {});
   instanceLock?.release();

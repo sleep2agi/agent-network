@@ -986,6 +986,7 @@ export class CodexAppServerBridge extends EventEmitter {
     // notifications on their method name.
     this.client.on("thread/status/changed", (params) => this.onStatusChanged(params));
     this.client.on("thread/tokenUsage/updated", (params) => this.onTokenUsageUpdated(params));
+    this.client.on("account/rateLimits/updated", (params) => this.emit("rate_limits_updated", params));
     this.client.on("thread/started", (params) => void this.onDeferredThreadStarted(params));
     this.client.on("turn/started", (params) => this.onTurnStarted(params));
     this.client.on("item/started", (params) => this.onItemStarted(params));
