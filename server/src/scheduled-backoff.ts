@@ -34,7 +34,7 @@ export function refreshScheduledBackoff(scheduleId: string, networkId: string, n
     FROM scheduled_task_runs r LEFT JOIN tasks t
       ON t.task_id = r.task_id AND t.network_id = r.network_id
     WHERE r.schedule_id = ?1 AND r.network_id = ?2
-    ORDER BY r.scheduled_for DESC, r.created_at DESC, r.run_id DESC LIMIT 6`, scheduleId, networkId);
+    ORDER BY r.scheduled_for DESC LIMIT 6`, scheduleId, networkId);
   const latest = runs[0];
   if (!latest || latest.schedule_revision !== row.revision
     || latest.run_id === row.backoff_last_run_id

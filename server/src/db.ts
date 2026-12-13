@@ -2988,3 +2988,20 @@ db.exec(`
     updated_by      TEXT NOT NULL DEFAULT ''
   );
 `);
+
+// #6176 — Eliminate scheduled_task_runs event-loop stalls & accelerate single-node /api/nodes lookups.
+// Appended at EOF so earlier line anchors in db.ts never drift. Plain composite indexes run identically
+// on SQLite and PostgreSQL (via db-adapter.ts).
+// - idx_scheduled_runs_sched_net_created_for: satisfies GET /api/scheduled-tasks/:id/runs
+//   (WHERE schedule_id=? AND network_id=? ORDER BY created_at DESC, scheduled_for DESC LIMIT n)
+//   without falling back to idx_scheduled_runs_network + USE TEMP B-TREE FOR LAST TERM OF ORDER BY.
+// - idx_scheduled_runs_sched_status_for: covering index for failureStreak / latestFailure in
+//   scheduled-failures.ts (runs on every /runs request & terminal hook).
+// - idx_scheduled_runs_task_id: eliminates full-network scans in syncScheduledRunForTask (every task
+//   completion/delivery), scheduled-work-outcome, task-expiry-notice, and task-stale-open.
+// - idx_nodes_net_alias / idx_ndb_node_created: O(log N) point lookups for GET /api/nodes?alias=... / ?node_id=...
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_scheduled_runs_sched_net_created_for ON scheduled_task_runs(schedule_id, network_id, created_at DESC, scheduled_for DESC)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_scheduled_runs_sched_status_for ON scheduled_task_runs(schedule_id, status, scheduled_for DESC, run_id)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_scheduled_runs_task_id ON scheduled_task_runs(task_id, network_id)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_net_alias ON nodes(network_id, alias)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_ndb_node_created ON node_daemon_bindings(node_id, created_at DESC, request_id DESC)"); } catch {}
