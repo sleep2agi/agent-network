@@ -37,6 +37,9 @@ function requiresCreatorToken(op: string): boolean {
     || op === "grok_login_start"
     || op === "grok_login_read"
     || op === "grok_login_cancel"
+    || op === "runtime_install_start"
+    || op === "runtime_install_read"
+    || op === "runtime_readiness_refresh"
     || op === "skill_install"
     || op === "skill_uninstall";
 }

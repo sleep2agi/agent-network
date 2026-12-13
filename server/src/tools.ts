@@ -4,6 +4,12 @@ import { sanitizeCodexQuotaForSnapshot, sanitizeCodexQuotaSnapshotInPlace, type 
 import { sanitizeGrokQuotaForSnapshot, sanitizeGrokQuotaSnapshotInPlace, type GrokQuotaSnapshot } from "./grok-quota-sanitize.js";
 import { isCodexLoginOp, sanitizeCodexLoginSnapshotInPlace, validateCodexLoginAckForStorage } from "./codex-login.js";
 import { isGrokLoginOp, sanitizeGrokLoginSnapshotInPlace, validateGrokLoginAckForStorage } from "./grok-login.js";
+import {
+  isRuntimeInstallOp,
+  sanitizeRuntimeInstallCapability,
+  sanitizeRuntimeInstallSnapshotInPlace,
+  validateRuntimeInstallAckForStorage,
+} from "./runtime-install.js";
 import { sanitizeManagedProfileSnapshot } from "./managed-profile.js";
 import { cacheManagedProfileFromRules, indexManagedProfileEmployee, invalidateManagedProfileCache } from "./profile-card.js";
 import {
@@ -1347,6 +1353,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           source_fork_transport: z.literal("source-fork-transport-v1-opencode-2.0.22").optional().catch(undefined),
           // #622 —— 逐 runtime 实测就绪度。收得宽、坏了只丢这一格(见 runtime-readiness.ts)。
           runtime_readiness: runtimeReadinessSchema,
+          // #6197 —— daemon 一键安装 CLI 能力自述（compact z.unknown() 保 tools/list 预算，
+          // 写入与读取双侧严格消毒，坏值绝不拒掉心跳）。
+          runtime_install_capable: z.unknown().optional(),
+          installable_runtimes: z.unknown().optional(),
         }).optional(),
       }).optional().describe("Config snapshot"),
       // app#225 follow-up — the reporting process answers the `rules_file`
@@ -5361,7 +5371,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             request: {
               request_id: req.request_id,
               op: req.op,
-              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" || req.op === "grok_login_read" || req.op === "grok_login_cancel" ? { content: req.content ?? "" } : {}),
+              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" || req.op === "grok_login_read" || req.op === "grok_login_cancel" || isRuntimeInstallOp(req.op) ? { content: req.content ?? "" } : {}),
             },
           }),
         }],
@@ -5392,7 +5402,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const node = resolveCallerNode();
       const queueKey: string = node ? node.node_id : `session:${callerAlias}`;
       const req = db.get<any>(
-        "SELECT request_id, node_id, network_id, status, op FROM node_rules_requests WHERE request_id = ?1",
+        "SELECT request_id, node_id, network_id, status, op, file_name FROM node_rules_requests WHERE request_id = ?1",
         requestId,
       );
       // 跨租户闸：只能 ack 自己的请求；别人的当不存在处理。session 键另外核网络。
@@ -5408,6 +5418,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       let finalStatus: "done" | "failed" = status;
       let finalContent: string | null = status === "done" ? (content ?? null) : null;
       let finalError: string | null = status === "failed" ? (ackError || "node reported failure without a reason") : null;
+      let finalFileName: string | null = fileName ?? null;
       if (isCodexLoginOp(req.op)) {
         const validated = validateCodexLoginAckForStorage(req.op, status, content, ackError);
         finalStatus = validated.status;
@@ -5418,13 +5429,19 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         finalStatus = validated.status;
         finalContent = validated.content;
         finalError = validated.error;
+      } else if (isRuntimeInstallOp(req.op)) {
+        const validated = validateRuntimeInstallAckForStorage(req.op, status, content, ackError, requestId, req.file_name);
+        finalStatus = validated.status;
+        finalContent = validated.content;
+        finalError = validated.error;
+        finalFileName = validated.fileName;
       }
       db.run(
         `UPDATE node_rules_requests SET status = ?1, acked_at = ?2, file_name = ?3, file_exists = ?4, result_content = ?5, error = ?6 WHERE request_id = ?7`,
         [
           finalStatus,
           Date.now(),
-          fileName ?? null,
+          finalFileName,
           typeof exists === "boolean" ? (exists ? 1 : 0) : null,
           finalContent,
           finalError,
@@ -5442,6 +5459,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         || req.op === "codex_login_cancel"
         || req.op === "grok_login_read"
         || req.op === "grok_login_cancel"
+        || isRuntimeInstallOp(req.op)
       ) {
         // 清掉请求侧 content 但保留 content_purged_at = NULL，避免 noteTerminalResultRead 误判 result_content 已被清理。
         db.run("UPDATE node_rules_requests SET content = NULL WHERE request_id = ?1", [requestId]);
@@ -5890,16 +5908,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const daemons = rows
         .map(r => {
           let snapRole: string | null = null;
+          let snapParsed: unknown = null;
           if (r.config_snapshot) {
             try {
               const parsed = typeof r.config_snapshot === "string" ? JSON.parse(r.config_snapshot) : r.config_snapshot;
+              snapParsed = parsed;
               snapRole = typeof parsed?.role === "string" ? parsed.role : null;
             } catch { /* malformed snapshot — role stays null */ }
           }
-          return { row: r, role: snapRole };
+          return { row: r, role: snapRole, snapParsed };
         })
         .filter(({ role }) => role === "host_supervisor")
-        .map(({ row: r }) => {
+        .map(({ row: r, snapParsed }) => {
           // online = sessions.last_seen_at within ONLINE_MS
           let online = false;
           let lastSeenAt: string | null = null;
@@ -5944,6 +5964,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             runtimes_supported: runtimes,
             allowed_secret_keys: secrets,
             host_telemetry: telemetry,
+            ...sanitizeRuntimeInstallCapability(snapParsed),
             ...(workdirRoot ? { default_workdir_root: workdirRoot } : {}),
           };
         });
@@ -9212,6 +9233,7 @@ export function trustedConfigSnapshotForNode(
   sanitizeGrokLoginSnapshotInPlace(copy);
   sanitizeGrokCatalogSnapshotInPlace(copy);
   sanitizeSecretBrokerSnapshotInPlace(copy);
+  sanitizeRuntimeInstallSnapshotInPlace(copy);
   sanitizeGrokQuotaSnapshotInPlace(copy);
   sanitizeWorktreeSnapshotInPlace(copy);
   if ("managed_profile" in copy) {
