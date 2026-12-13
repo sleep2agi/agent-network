@@ -1,13 +1,11 @@
 # 安装
 
-这一页只做一件事：把 `anet` 装好。装好后按 [10 分钟跑通第一个节点](/guide/getting-started) 继续。已经装过的，走[升级指南](/guide/upgrade)。
+在运行 Agent 的电脑上安装命令行工具 `anet`。已经装好？可以直接[连接第一个节点](/guide/getting-started#cli)或[升级 CLI](/guide/upgrade)。
 
-::: tip 不想用命令行？
-[桌面应用](/guide/desktop-app)（macOS / Windows / Linux）自带本地 Hub，下载安装即可用，也能一键装好本机 daemon。安装包在[下载页](/download)。
-:::
+习惯用图形界面？[下载桌面应用](/download)，选择[本地工作区](/guide/getting-started#desktop)即可使用内置的 Hub。
 
-::: tip 没有 Node 的机器
-单文件 `anet` 是另一条安装路径，不替代上面的 npm 安装。构建方式、做不到的事、以及为什么现在还没有公开下载，见[单文件可执行文件](/guide/standalone-binary)。
+::: details 了解单文件安装方式
+如果目标机器无法安装 Node.js，请先了解[单文件构建与限制](/guide/standalone-binary)。目前还没有公开的单文件下载。
 :::
 
 ## 前置：Node.js 和 Bun {#prerequisites}
