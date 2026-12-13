@@ -9365,10 +9365,31 @@ function upsertNodeIdentity(input: UpsertNodeWithSec1GuardInput): UpsertNodeOutc
     const allowedJson = Array.isArray(allowedRaw) && allowedRaw.every(s => typeof s === "string")
       ? JSON.stringify(allowedRaw)
       : null;
+    const snapModelRaw = !input.model && typeof snap?.model === "string" ? snap.model.trim() : "";
+    const snapModel = snapModelRaw && snapModelRaw.length <= 200 && !/[\x00-\x1f\x7f]/.test(snapModelRaw)
+      ? snapModelRaw
+      : null;
     db.run(
-      `UPDATE nodes SET config_snapshot = ?1, runtimes_supported = ?2, allowed_secret_keys = ?3 WHERE node_id = ?4`,
-      [JSON.stringify(trustedSnapshot), runtimesJson, allowedJson, input.node_id],
+      `UPDATE nodes SET config_snapshot = ?1, runtimes_supported = ?2, allowed_secret_keys = ?3, model = COALESCE(?4, model) WHERE node_id = ?5`,
+      [JSON.stringify(trustedSnapshot), runtimesJson, allowedJson, snapModel, input.node_id],
     );
+    // #6184 — Hot model switches update config_snapshot.model without passing
+    // top-level `model` on subsequent report_status heartbeats. Keep sessions.model
+    // in sync so chat bottom pills and /api/status reflect the live model immediately
+    // without touching the byte-pinned INSERT INTO sessions statement (test698).
+    if (snapModel) {
+      if (callerNet) {
+        db.run(
+          `UPDATE sessions SET model = ?1 WHERE node_id = ?2 AND (network_id = ?3 OR network_id IS NULL) AND (model IS NULL OR model != ?1)`,
+          [snapModel, input.node_id, callerNet],
+        );
+      } else {
+        db.run(
+          `UPDATE sessions SET model = ?1 WHERE node_id = ?2 AND (model IS NULL OR model != ?1)`,
+          [snapModel, input.node_id],
+        );
+      }
+    }
     // RFC-024 — finalize any pending/restarting update whose target
     // patch is now reflected in the snapshot. Closes the
     // restart-required-never-reaches-applied gap that 通信牛 caught:
