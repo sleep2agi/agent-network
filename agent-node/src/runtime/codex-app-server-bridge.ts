@@ -86,6 +86,8 @@ export interface CodexAppServerBridgeOptions {
    * protocol-only users and unit fakes independent from a local filesystem.
    */
   isDeferredThreadMaterialized?: (threadId: string) => boolean | Promise<boolean>;
+  /** Optional dynamic per-turn model / effort overrides injected into `turn/start`. */
+  turnOverrides?: () => { model?: string; effort?: string } | undefined;
 }
 
 export type BridgeStatus =
@@ -219,6 +221,7 @@ export class CodexAppServerBridge extends EventEmitter {
   private readonly onDeferredCandidate?: (threadId: string) => void | Promise<void>;
   private readonly isDeferredThreadMaterialized?: (threadId: string) => boolean | Promise<boolean>;
   private readonly shouldStartQueued?: CodexAppServerBridgeOptions["shouldStartQueued"];
+  private readonly turnOverrides?: CodexAppServerBridgeOptions["turnOverrides"];
   private readonly ownedFollowUps?: OwnedFollowUpController;
   /**
    * A turn started by the human TUI. Dashboard chat is allowed to steer this
@@ -281,6 +284,7 @@ export class CodexAppServerBridge extends EventEmitter {
     this.onDeferredCandidate = opts.onDeferredCandidate;
     this.isDeferredThreadMaterialized = opts.isDeferredThreadMaterialized;
     this.shouldStartQueued = opts.shouldStartQueued;
+    this.turnOverrides = opts.turnOverrides;
     if (opts.ownedFollowUpAdapter) this.ownedFollowUps = new OwnedFollowUpController(opts.ownedFollowUpAdapter, {
       threadId: () => this.threadId,
       steer: async (entry, text) => {
@@ -629,11 +633,15 @@ export class CodexAppServerBridge extends EventEmitter {
 
     let resp: unknown;
     try {
-      const request = this.client.request("turn/start", {
+      const overrides = this.turnOverrides?.();
+      const turnParams: Record<string, unknown> = {
         threadId: this.threadId,
         clientUserMessageId,
         input: [{ type: "text", text: promptPrefix + input.text }],
-      });
+      };
+      if (overrides?.model) turnParams.model = overrides.model;
+      if (overrides?.effort) turnParams.effort = overrides.effort;
+      const request = this.client.request("turn/start", turnParams);
       // request() has synchronously accepted the exact body for transport.
       // This is weaker than task_started (model activity) but stronger than
       // FIFO admission, which never reaches this branch.

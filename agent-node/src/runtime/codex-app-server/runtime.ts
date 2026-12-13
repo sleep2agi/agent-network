@@ -218,6 +218,10 @@ export async function openCodexAppServerRuntime(opts: {
   onOwnedProcSpawned?: (proc: ChildProcess) => void;
   /** #1930 — see CodexAppServerBridgeOptions.shouldStartQueued. */
   shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean>;
+  /** Dynamic per-turn model / reasoning-effort overrides forwarded to `turn/start`. */
+  getTurnOverrides?: () => { model?: string; effort?: string } | undefined;
+  /** Best-effort live `model/list` RPC callback after connecting to the app-server. */
+  onModelList?: (raw: unknown) => void;
   ownedFollowUpAdapter?: import("./owned-followup-controller").OwnedFollowUpAdapter;
   log?: (msg: string) => void;
   warn?: (msg: string) => void;
@@ -347,6 +351,7 @@ export async function openCodexAppServerRuntime(opts: {
         ? (threadId) => findCodexRolloutFile(codexSessionsRoot({ ...process.env, CODEX_HOME: opts.codexHome }), threadId) !== null
         : undefined,
       shouldStartQueued: opts.shouldStartQueued,
+      turnOverrides: opts.getTurnOverrides,
       ownedFollowUpAdapter: opts.ownedFollowUpAdapter,
       // Fresh-TUI materialization and persisted-thread resume are the same
       // recovery operation from an operator's perspective. One environment
@@ -387,6 +392,11 @@ export async function openCodexAppServerRuntime(opts: {
     }
     if (opts.serverUrl) {
       await recoverSharedTurnOnAttach(bridge, log, warn);
+    }
+    if (opts.onModelList) {
+      void client.request("model/list", {})
+        .then((res) => { opts.onModelList?.(res); })
+        .catch(() => { /* best-effort live catalog probe */ });
     }
 
     return {
