@@ -19,11 +19,13 @@ export type GrokQuotaSource =
 
 export type GrokQuotaStatus = "ok" | "exhausted" | "unknown";
 export type GrokQuotaDetailCode = "http_402_balance_exhausted";
+export type GrokBillingCycle = "weekly" | "monthly";
 
 export interface GrokQuotaSnapshot {
   status: GrokQuotaStatus;
   observed_at: string;
   source: GrokQuotaSource;
+  billing_cycle: GrokBillingCycle | null;
   balance_exhausted: boolean;
   remaining_pct: number | null;
   used_pct: number | null;
@@ -71,6 +73,13 @@ function cleanNonNegUsd(raw: unknown): number | null {
   return Math.round(raw * 1_000_000) / 1_000_000;
 }
 
+function cleanBillingCycle(raw: unknown): GrokBillingCycle | null {
+  if (typeof raw !== "string") return null;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "weekly" || norm === "monthly") return norm;
+  return null;
+}
+
 /**
  * Strictly validate and whitelist-project an untrusted `grok_quota` payload.
  * Returns a freshly constructed `GrokQuotaSnapshot` with ONLY whitelisted keys,
@@ -98,6 +107,8 @@ export function sanitizeGrokQuota(raw: unknown): GrokQuotaSnapshot | null {
   // Enforce status <-> balance_exhausted honesty invariant.
   if (status === "exhausted" && !balanceExhausted) return null;
   if (status === "ok" && balanceExhausted) return null;
+
+  const billingCycle = cleanBillingCycle(raw.billing_cycle);
 
   const remainingPct = raw.remaining_pct === undefined || raw.remaining_pct === null
     ? null
@@ -134,6 +145,7 @@ export function sanitizeGrokQuota(raw: unknown): GrokQuotaSnapshot | null {
     status,
     observed_at: observedAt,
     source,
+    billing_cycle: billingCycle,
     balance_exhausted: balanceExhausted,
     remaining_pct: remainingPct,
     used_pct: usedPct,

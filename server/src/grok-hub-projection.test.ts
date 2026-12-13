@@ -261,6 +261,7 @@ describe("#6174 grok-quota honesty & double-layer sanitization", () => {
       status: "ok",
       observed_at: "2026-12-13T12:00:00.000Z",
       source: "acp_billing",
+      billing_cycle: null,
       balance_exhausted: false,
       remaining_pct: 74.3,
       used_pct: 25.7,
@@ -287,6 +288,7 @@ describe("#6174 grok-quota honesty & double-layer sanitization", () => {
       status: "exhausted",
       observed_at: "2026-12-13T12:01:00.000Z",
       source: "acp_error_402",
+      billing_cycle: null,
       balance_exhausted: true,
       remaining_pct: null,
       used_pct: null,
@@ -295,6 +297,40 @@ describe("#6174 grok-quota honesty & double-layer sanitization", () => {
       limit_usd: null,
       detail_code: "http_402_balance_exhausted",
     });
+
+    // #6182 billing_cycle strict whitelist: WEEKLY/MONTHLY normalized, unknown dropped to null
+    expect(
+      sanitizeGrokQuota({
+        status: "ok",
+        observed_at: "2026-12-13T15:00:00.000Z",
+        source: "acp_billing",
+        billing_cycle: "WEEKLY",
+        balance_exhausted: false,
+        remaining_pct: 65.5,
+        used_pct: 34.5,
+        resets_at: "2026-12-14T00:00:00.000Z",
+      })?.billing_cycle,
+    ).toBe("weekly");
+    expect(
+      sanitizeGrokQuota({
+        status: "ok",
+        observed_at: "2026-12-13T15:00:00.000Z",
+        source: "acp_billing",
+        billing_cycle: "MONTHLY",
+        balance_exhausted: false,
+        remaining_pct: 80,
+      })?.billing_cycle,
+    ).toBe("monthly");
+    expect(
+      sanitizeGrokQuota({
+        status: "ok",
+        observed_at: "2026-12-13T15:00:00.000Z",
+        source: "acp_billing",
+        billing_cycle: "YEARLY_BAD",
+        balance_exhausted: false,
+        remaining_pct: 80,
+      })?.billing_cycle,
+    ).toBeNull();
   });
 
   test("rejects malformed/inconsistent/empty quota payloads and suppresses on needs_login", () => {

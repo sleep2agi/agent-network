@@ -94,6 +94,7 @@ export function grokQuotaSnapshotChanged(
   return (
     prev.status !== next.status
     || prev.source !== next.source
+    || (prev.billing_cycle ?? null) !== (next.billing_cycle ?? null)
     || prev.balance_exhausted !== next.balance_exhausted
     || prev.remaining_pct !== next.remaining_pct
     || prev.used_pct !== next.used_pct

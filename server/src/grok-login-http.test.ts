@@ -279,6 +279,7 @@ describe("#6174 / #6175 Hub Grok projection, NeedsYou linkage, and Device Code R
       status: "ok",
       observed_at: "2026-12-13T12:00:00.000Z",
       source: "acp_billing",
+      billing_cycle: null,
       balance_exhausted: false,
       remaining_pct: 66.7,
       used_pct: 33.3,
