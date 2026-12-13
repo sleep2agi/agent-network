@@ -160,7 +160,7 @@ describe("#6188 PR 1 — deploy-broker-vercel least-privilege command kernel", (
       workspaceRoot: ws,
       trustedOuterEnv: {
         PATH: `${ws}/node_modules/.bin:./relative:/usr/local/bin:/usr/bin`,
-        HOME: "/home/tester",
+        HOME: "/home/user",
         LANG: "C.UTF-8",
         // Dangerous / forbidden vars that MUST NOT pass through
         NODE_OPTIONS: "--require /tmp/steal.js",
