@@ -861,7 +861,7 @@ function agentById(id: string): DemoAgent {
   overflow: hidden;
 }
 
-:global(.dark) .anet-demo-frame {
+.dark .anet-demo-frame {
   background: #0b0d14;
   border-color: rgba(148, 163, 184, 0.16);
   box-shadow:
@@ -921,7 +921,7 @@ function agentById(id: string): DemoAgent {
   background: rgba(16, 185, 129, 0.12);
   color: #047857;
 }
-:global(.dark) .anet-live-pill {
+.dark .anet-live-pill {
   background: rgba(52, 211, 153, 0.14);
   color: #6ee7b7;
 }
@@ -1048,7 +1048,7 @@ function agentById(id: string): DemoAgent {
   background: rgba(245, 158, 11, 0.16);
   color: #b45309;
 }
-:global(.dark) .anet-count-tag.is-warn {
+.dark .anet-count-tag.is-warn {
   color: #fbbf24;
 }
 
@@ -1165,12 +1165,12 @@ function agentById(id: string): DemoAgent {
   background: rgba(16, 185, 129, 0.12);
   color: #047857;
 }
-:global(.dark) .anet-state-badge.st-working { color: #6ee7b7; }
+.dark .anet-state-badge.st-working { color: #6ee7b7; }
 .anet-state-badge.st-needs_you {
   background: rgba(245, 158, 11, 0.14);
   color: #b45309;
 }
-:global(.dark) .anet-state-badge.st-needs_you { color: #fbbf24; }
+.dark .anet-state-badge.st-needs_you { color: #fbbf24; }
 .anet-state-badge.st-idle {
   background: var(--vp-c-bg-mute);
   color: var(--vp-c-text-2);
@@ -1351,7 +1351,7 @@ function agentById(id: string): DemoAgent {
   background: var(--vp-c-brand-1);
   color: #ffffff;
 }
-:global(.dark) .anet-btn-approve { color: #0b0b0d; }
+.dark .anet-btn-approve { color: #0b0b0d; }
 .anet-btn-defer {
   border: 1px solid var(--vp-c-divider);
   border-radius: 7px;

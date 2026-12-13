@@ -283,7 +283,7 @@ const rows = computed(() => [
   font-weight: 500;
   width: 44%;
 }
-:global(.dark) .hc-anet {
+.dark .hc-anet {
   background: rgba(94, 155, 255, 0.05);
 }
 .hc-ide {
@@ -388,7 +388,7 @@ const rows = computed(() => [
   color: #ffffff !important;
   transition: transform 0.15s ease, opacity 0.15s ease;
 }
-:global(.dark) .hc-ent-btn { color: #0b0b0d !important; }
+.dark .hc-ent-btn { color: #0b0b0d !important; }
 .hc-ent-btn:hover { transform: translateY(-1px); opacity: 0.94; }
 
 @media (max-width: 900px) {
