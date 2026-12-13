@@ -2010,25 +2010,24 @@ const agyQuotaMonitor = RUNTIME === "antigravity"
   : null;
 
 /**
- * #5332 —— 回合控制能力位。
+ * #5332 / #6162 —— 回合控制能力位。
  * 口径：**只报实现里真的有通道的组合**，不按 runtime 名字猜。
- *   · 当前只有 OpenCode V2 共存（opencode + v2 + copresence）同时具备 interrupt 与 steer；
- *   · 其余 runtime 一律 false —— 客户端宁可不显示，也不给假按钮。
- * 以后接通 codex-app-server / antigravity 时，在这里逐个打开（与实现同一个 PR）。
+ *   · OpenCode V2 共存（opencode + v2 + copresence）与 codex-app-server 同时具备 interrupt 与 steer；
+ *   · claude / ACP（antigravity / grok ACP）具备 interrupt；其余 runtime 一律 false —— 客户端宁可不显示，也不给假按钮。
  */
 function turnControlCapabilities(): { turn_interrupt_capable: boolean; turn_steer_capable: boolean } {
   const opencodeCopresence = RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeMode === "copresence";
   // claude（claude-agent-sdk）已有 AbortController 通道 ⇒ 只支持「停止」，**不支持插话**
   // （SDK query() 是一次性 prompt，没有同轮再喂一句的接口；steer 要改 streaming-input，单独立卡）。
   const claudeInterrupt = RUNTIME === "claude";
-  // codex-app-server：协议层有 turn/interrupt（codex 二进制里确认存在），可停止；插话仍只有 opencode V2 共存
-  const codexAppServerInterrupt = RUNTIME === "codex-app-server";
+  // #6162 PR A — codex-app-server 具备 turn/interrupt 与 turn/steer（仅人类活跃回合可插话，并与中断互斥）
+  const codexAppServer = RUNTIME === "codex-app-server";
   // ACP 运行时（antigravity，以及同一 runner 的 grok ACP）走 session/cancel 通知
   // Grok 的 CLI 模式不走 ACP，没有取消通道 ⇒ 不报能力。
   const acpInterrupt = RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp");
   return {
-    turn_interrupt_capable: opencodeCopresence || claudeInterrupt || codexAppServerInterrupt || acpInterrupt,
-    turn_steer_capable: opencodeCopresence,
+    turn_interrupt_capable: opencodeCopresence || claudeInterrupt || codexAppServer || acpInterrupt,
+    turn_steer_capable: opencodeCopresence || codexAppServer,
   };
 }
 
@@ -8185,7 +8184,8 @@ async function executeTurnInterrupt(mode: "interrupt" | "stop" = "interrupt"): P
     suppressActiveTurnRetries = true;
   }
   const claudeAbort = currentClaudeAbort;
-  const codexBridge = RUNTIME === "codex-app-server" ? codexAppServerSessionManager.current()?.bridge : undefined;
+  const codexSession = RUNTIME === "codex-app-server" ? codexAppServerSessionManager.current() : null;
+  const codexBridge = codexSession?.bridge;
   const codexTurnId = codexBridge?.getActiveTurnId();
   const turn = activeStopTurns.size === 1 ? activeStopTurns.values().next().value : undefined;
   const interrupt = async () => RUNTIME === "claude"
@@ -8197,9 +8197,18 @@ async function executeTurnInterrupt(mode: "interrupt" | "stop" = "interrupt"): P
     ? { ok: false as const, interrupted: false as const, reason: "not_supported" }
     : RUNTIME === "codex-app-server"
     ? await (async () => {
-        // #5332 —— codex app-server 协议有 turn/interrupt；没有在飞会话就明确回 no_active_turn
+        // #5332 / #6162 —— codex app-server 协议有 turn/interrupt；没有在飞会话就明确回 no_active_turn，
+        // 并在中断期间对客户端 steer 严格互斥。
         if (!codexBridge) return { ok: false as const, interrupted: false as const, reason: "no_active_turn" };
-        return await codexBridge.interruptActiveTurn(codexTurnId);
+        const endInterrupt = codexSession?.steerController?.beginInterrupt(codexTurnId);
+        let interrupted = false;
+        try {
+          const interruptResult = await codexBridge.interruptActiveTurn(codexTurnId);
+          interrupted = interruptResult.interrupted === true;
+          return interruptResult;
+        } finally {
+          endInterrupt?.(interrupted);
+        }
       })()
     : await interruptCurrentTurn({
       readEndpoint: () => {
@@ -8279,6 +8288,56 @@ async function processControlInstruction(msg: any): Promise<void> {
 }
 
 const handledControlIds = createHandledIds();
+const handledCodexSteerIds = createHandledIds();
+const ackedCodexSteerIds = createHandledIds();
+
+/** #6162 PR A — Client-initiated `send_message(steer:true)` handler for `codex-app-server`. */
+async function handleCodexClientSteerMessage(msg: any): Promise<void> {
+  if (inflightMessageIds.has(msg.id) || ackedCodexSteerIds.has(msg.id)) return;
+  if (handledCodexSteerIds.has(msg.id)) {
+    try {
+      await ackMessage(msg.id);
+      ackedCodexSteerIds.add(msg.id);
+    } catch (e: any) {
+      warn(`[steer] re-ack failed: ${e?.message ?? e}`);
+    }
+    return;
+  }
+  inflightMessageIds.add(msg.id);
+  try {
+    const session = codexAppServerSessionManager.current();
+    let outcome: { ok: boolean; delivered: "steer" | "missed" | "failed"; reason?: string; turnId?: string };
+    try {
+      if (!session?.isRunning || typeof session.steerActiveTurn !== "function") {
+        outcome = { ok: false, delivered: "missed", reason: "no-running-turn" };
+      } else {
+        outcome = await session.steerActiveTurn(String(msg.content ?? ""));
+      }
+    } catch (e: any) {
+      outcome = { ok: false, delivered: "failed", reason: String(e?.message ?? e) };
+    }
+    handledCodexSteerIds.add(msg.id);
+    log(`[steer] codex-app-server → ${JSON.stringify(outcome)}`);
+    try {
+      await sendReply(
+        msg.from_session || "hub",
+        `[${await liveAlias()}] steer ${JSON.stringify(outcome)}`,
+        msg.task_id || undefined,
+        !outcome.ok,
+      );
+    } catch (e: any) {
+      warn(`[steer] reply failed: ${e?.message ?? e}`);
+    }
+    try {
+      await ackMessage(msg.id);
+      ackedCodexSteerIds.add(msg.id);
+    } catch (e: any) {
+      warn(`[steer] ack failed: ${e?.message ?? e}`);
+    }
+  } finally {
+    inflightMessageIds.delete(msg.id);
+  }
+}
 // 停止指令的独立通道：Hub 一通知就取、就处理，所有运行时通用，不排在正在跑的回合后面。
 // 取 100 条、按优先级排（control 行是 high），队列再深也取得到。
 const drainControlNow = createControlLane<any>({
@@ -8341,6 +8400,12 @@ async function processInbox() {
         warn(`[steer] reply failed: ${e?.message ?? e}`);
       }
       await ackMessage(msg.id);
+      return;
+    }
+    // #6162 PR A —— codex-app-server 客户端插话（meta.delivery === "steer"）：
+    // 走底层 turn/steer RPC 注入正在运行的人类回合；无活跃回合 / 非人类回合 / 中断互斥均安全回退 missed。
+    if ((msg.type || "task") === "message" && RUNTIME === "codex-app-server" && wantsSteer(msg)) {
+      await handleCodexClientSteerMessage(msg);
       return;
     }
     // OpenCode copresence informational messages belong to their own fast
@@ -8595,6 +8660,15 @@ async function processInbox() {
   // the serialized fetch lane. Other runtimes retain their historical
   // awaited/serialized drain.
   if (RUNTIME === "codex-app-server") {
+    // Client steer rows must reach the running human turn immediately without waiting behind
+    // queued ordinary tasks in codexInboxDispatcher (deduplicated via inflightMessageIds + handledCodexSteerIds).
+    for (const msg of messages) {
+      if ((msg.type || "task") === "message" && wantsSteer(msg)) {
+        void handleCodexClientSteerMessage(msg).catch((e: any) =>
+          warn(`[steer] fast-path failed: ${e?.message ?? e}`),
+        );
+      }
+    }
     const dispatch = codexInboxDispatcher.submit(messages, processInboxMessage);
     if (dispatch.queued > 0) {
       debug(`codex inbox admission: active=${dispatch.active}, queued=${dispatch.queued}`);
@@ -8997,9 +9071,20 @@ async function handleQueueCommand(cmd: QueueCommand, sender: string): Promise<st
     case "steer": {
       const running = feishuTurnQueue.current();
       if (!running) return "现在没有正在跑的回合，这条不用改口 —— 直接发就行（会正常排队）。";
+      if (RUNTIME === "codex-app-server") {
+        const codexSession = codexAppServerSessionManager.current();
+        if (!codexSession?.isRunning || typeof codexSession.steerActiveTurn !== "function") {
+          return "当前没有可插话的 Codex 活跃回合；直接发会正常排队。";
+        }
+        const out = await codexSession.steerActiveTurn(cmd.text);
+        if (out.ok) {
+          return `已把这条并进正在跑的那一轮（${running.id}）。注意：那一轮的回复会一起出来。`;
+        }
+        return `改口未插入（${out.reason ?? out.delivered}）。这条没有排进队列，请重发或改用普通消息。`;
+      }
       const session = opencodeCopresenceSession;
       if (!session?.isRunning || typeof session.steer !== "function") {
-        return "这个节点当前不是 V2 共存会话，/steer 用不了；直接发会正常排队。";
+        return "这个节点当前不是支持插话的会话，/steer 用不了；直接发会正常排队。";
       }
       try {
         await session.steer(cmd.text);

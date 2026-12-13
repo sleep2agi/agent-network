@@ -6,9 +6,12 @@ import { describe, expect, test } from "bun:test";
 function caps(runtime: string, generation: string | null, mode: string | null) {
   const opencodeCopresence = runtime === "opencode" && generation === "v2" && mode === "copresence";
   const claudeInterrupt = runtime === "claude";
-  const codexAppServerInterrupt = runtime === "codex-app-server";
+  const codexAppServer = runtime === "codex-app-server";
   const acpInterrupt = runtime === "antigravity" || runtime === "grok";
-  return { interrupt: opencodeCopresence || claudeInterrupt || codexAppServerInterrupt || acpInterrupt, steer: opencodeCopresence };
+  return {
+    interrupt: opencodeCopresence || claudeInterrupt || codexAppServer || acpInterrupt,
+    steer: opencodeCopresence || codexAppServer,
+  };
 }
 
 describe("#5332 turnControlCapabilities 判据", () => {
@@ -20,8 +23,8 @@ describe("#5332 turnControlCapabilities 判据", () => {
     expect(caps("claude", null, null)).toEqual({ interrupt: true, steer: false });
   });
 
-  test("codex-app-server：interrupt true，steer false", () => {
-    expect(caps("codex-app-server", null, null)).toEqual({ interrupt: true, steer: false });
+  test("codex-app-server：interrupt + steer 都 true (#6162)", () => {
+    expect(caps("codex-app-server", null, null)).toEqual({ interrupt: true, steer: true });
   });
 
   test("ACP 运行时（antigravity / grok）：interrupt true，steer false", () => {
