@@ -42,6 +42,7 @@ import { NODE_SECRETS_FILE_NAME } from "../node-secrets.js";
 import { daemonCliLaunch } from "./daemon-cli-launch.js";
 import { windowsRuntimeSupported } from "../shared/windows-runtime.js";
 import { writeCreatedOpencodeProfile } from "./opencode-create-profile.js";
+import { existingManagedRuntimeToolBinDirs } from "./runtime-installer.js";
 import {
   assertOpenCodeV2RequestedModel,
   OpenCodeV2AlignError,
@@ -673,13 +674,16 @@ export function minimalEnv(
     filtered[k] = v;
   }
   const home = resolveChildHome(parentEnv, platform);
+  // #648 + #6197 — fixed prefix (computeChildPath) first, then daemonExtraPath,
+  // then existing daemon-managed isolated CLI bin dirs (e.g. ~/.anet-tools/codex-cli/node_modules/.bin).
+  // Not process.env.PATH, and untouched machines stay byte-identical when no managed tool dir exists.
+  const childPathWithExtra = appendExtraPath(computeChildPath(platform, process.execPath, parentEnv.SystemRoot || parentEnv.SYSTEMROOT), daemonExtraPathDirs, platform);
+  const childPathWithManaged = appendExtraPath(childPathWithExtra, existingManagedRuntimeToolBinDirs(home, platform), platform);
   const base: NodeJS.ProcessEnv = {
     ...inherited,
     ...filtered,
-    // #648 — fixed prefix (computeChildPath, historically aS()) first, then
-    // daemonExtraPath. Not process.env.PATH, and not guessed user dirs.
     // The test prefix is empty in production, so this string stays the same.
-    PATH: withChildPathTestPrefix(appendExtraPath(computeChildPath(platform, process.execPath, parentEnv.SystemRoot || parentEnv.SYSTEMROOT), daemonExtraPathDirs, platform), platform),
+    PATH: withChildPathTestPrefix(childPathWithManaged, platform),
     HOME: home,
     LANG: parentEnv.LANG || "C.UTF-8",
   };

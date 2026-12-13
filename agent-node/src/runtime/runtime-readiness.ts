@@ -26,6 +26,7 @@ import { connect as tlsConnect } from "node:tls";
 import { codexFingerprintIndexDir, fingerprintRefreshToken } from "../codex-auth-fingerprint.js";
 import { classifyAgyModelsOutput, type AgyLoginState } from "./antigravity-acp/agy-catalog.js";
 import { isAcceptedOpencodeVersionFor, opencodeGenerationSupport } from "./opencode-versions.js";
+import { existingManagedRuntimeToolBinDirs } from "./runtime-installer.js";
 
 export type ReadinessState = "ready" | "missing_cli" | "not_logged_in" | "no_network" | "unknown";
 export type NetworkVerdict = "reachable" | "unreachable" | "skipped";
@@ -669,23 +670,42 @@ export function probeAgyAuthReal(
   });
 }
 
+function appendManagedDirsToPath(pathValue: string, extraDirs: readonly string[], platform: NodeJS.Platform): string {
+  if (extraDirs.length === 0) return pathValue;
+  const sep = platform === "win32" ? ";" : ":";
+  const parts = pathValue.split(sep).filter(Boolean);
+  const seen = new Set(parts);
+  let changed = false;
+  for (const dir of extraDirs) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    parts.push(dir);
+    changed = true;
+  }
+  return changed ? parts.join(sep) : pathValue;
+}
+
 export function realReadinessDeps(input: {
   childEnv: Record<string, string | undefined>;
   daemonEnv?: Record<string, string | undefined>;
   platform?: NodeJS.Platform;
 }): ReadinessDeps {
   const platform = input.platform ?? process.platform;
-  const childEnv = input.childEnv;
+  const home = input.childEnv.HOME || input.childEnv.USERPROFILE || "";
+  const managedBins = existingManagedRuntimeToolBinDirs(home, platform);
+  const childEnv = managedBins.length > 0
+    ? { ...input.childEnv, PATH: appendManagedDirsToPath(input.childEnv.PATH ?? "", managedBins, platform) }
+    : input.childEnv;
   return {
     platform,
-    home: childEnv.HOME || childEnv.USERPROFILE || "",
+    home,
     childEnv,
     daemonEnv: input.daemonEnv ?? (process.env as Record<string, string | undefined>),
     fileExists: (p) => { try { return statSync(p).isFile(); } catch { return false; } },
     resolveOnPath: (bin, pv) => resolveOnPathReal(bin, pv, platform),
     execVersion: execVersionReal,
     httpHead: httpHeadReal,
-    codexSharedCount: (home) => codexSharedCountReal(home),
+    codexSharedCount: (h) => codexSharedCountReal(h),
     probeAgyAuth: probeAgyAuthReal,
     now: () => Date.now(),
   };
@@ -721,6 +741,7 @@ export function createRuntimeReadinessMonitor(opts: ReadinessMonitorOptions) {
   const rand = opts.random ?? Math.random;
   let latest: Record<string, RuntimeReadiness> | undefined;
   let running = false;
+  let inFlight: Promise<void> | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
 
@@ -730,18 +751,32 @@ export function createRuntimeReadinessMonitor(opts: ReadinessMonitorOptions) {
   async function runOnce(): Promise<void> {
     if (running) return;
     running = true;
-    try {
-      const before = stateKey(latest);
-      const next = await probeRuntimeReadiness(opts.runtimes(), opts.deps(), opts.probeOptions);
-      latest = next;
-      if (stateKey(next) !== before) {
-        try { opts.onChange?.(next); } catch { /* 观测而已 */ }
+    const p = (async () => {
+      try {
+        const before = stateKey(latest);
+        const next = await probeRuntimeReadiness(opts.runtimes(), opts.deps(), opts.probeOptions);
+        latest = next;
+        if (stateKey(next) !== before) {
+          try { opts.onChange?.(next); } catch { /* 观测而已 */ }
+        }
+      } catch (e: any) {
+        opts.warn?.(`[runtime-readiness] probe failed: ${e?.message || e}`);
+      } finally {
+        running = false;
+        inFlight = null;
       }
-    } catch (e: any) {
-      opts.warn?.(`[runtime-readiness] probe failed: ${e?.message || e}`);
-    } finally {
-      running = false;
+    })();
+    inFlight = p;
+    await p;
+  }
+
+  /** #6197 — Guaranteed fresh probe (waits for any stale in-flight probe, then runs a fresh pass). */
+  async function refreshNow(): Promise<Record<string, RuntimeReadiness> | undefined> {
+    if (inFlight) {
+      await inFlight.catch(() => {});
     }
+    await runOnce();
+    return latest;
   }
 
   function schedule(): void {
@@ -765,5 +800,7 @@ export function createRuntimeReadinessMonitor(opts: ReadinessMonitorOptions) {
     },
     /** 测试用:跑一轮并等它结束。 */
     runOnce,
+    /** #6197 — 立即强制刷新一轮自检（若有旧探测在途则等完再跑一轮新的）并返回最新结果。 */
+    refreshNow,
   };
 }
