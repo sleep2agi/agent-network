@@ -268,6 +268,10 @@ import {
   type ClaudeHubProviderSummary,
 } from "./runtime/claude-hub-provider";
 import {
+  readCodexHubProviderState,
+  type CodexHubProviderSummary,
+} from "./runtime/codex-hub-provider";
+import {
   classifyRuntimeResult,
   formatClassificationError,
   formatClassificationForUser,
@@ -1419,6 +1423,27 @@ function refreshClaudeHubProviderState(reason: string): { state: ClaudeHubProvid
     return { state: claudeHubProviderState, changed: false };
   }
   claudeHubProviderState = next;
+  return { state: next, changed: JSON.stringify(next) !== prevSerialized };
+}
+let codexHubProviderState: CodexHubProviderSummary | null = null;
+function isCodexHubProviderRuntime(): boolean {
+  return RUNTIME === "codex" || RUNTIME === "codex-app-server";
+}
+function refreshCodexHubProviderState(reason: string): { state: CodexHubProviderSummary | null; changed: boolean } {
+  if (!isCodexHubProviderRuntime() || fileConfig.role === "host_supervisor") {
+    return { state: null, changed: false };
+  }
+  const targetDir = nodeSecretsDir || NODE_DIR;
+  if (!targetDir) return { state: null, changed: false };
+  const prevSerialized = JSON.stringify(codexHubProviderState);
+  let next: CodexHubProviderSummary | null = null;
+  try {
+    next = readCodexHubProviderState(targetDir, { runtimeEnv: process.env });
+  } catch (e: any) {
+    console.warn(`[codex-hub-provider] readback failed (${reason}): ${e?.code || e?.message || "unknown"}`);
+    return { state: codexHubProviderState, changed: false };
+  }
+  codexHubProviderState = next;
   return { state: next, changed: JSON.stringify(next) !== prevSerialized };
 }
 // 单机同名节点防双开（Layer 1）：在连 Hub / 起 runtime 之前先拿节点目录 agent-node.lock。
@@ -2876,6 +2901,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(RUNTIME === "claude" && claudeHubProviderState
         ? { claude_hub_provider: claudeHubProviderState }
         : {}),
+      // #6162 — codex-app-server / codex-sdk 全局 Hub Provider 脱敏绑定快照（零明文密钥）。
+      ...(isCodexHubProviderRuntime() && codexHubProviderState
+        ? { codex_hub_provider: codexHubProviderState }
+        : {}),
     },
   });
   // #5986 — 心跳成功证明 Hub 可达：若 SSE 正处于断连退避态，立即唤醒重连。
@@ -3956,6 +3985,12 @@ const hotSecretsController: HotSecretController | null =
           //    inheriting process.env; claudeSessionId / grokSessionId remain intact.
           if (RUNTIME === "claude") {
             const hp = refreshClaudeHubProviderState("hot-secrets");
+            if (hp.changed) {
+              void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+            }
+          }
+          if (isCodexHubProviderRuntime()) {
+            const hp = refreshCodexHubProviderState("hot-secrets");
             if (hp.changed) {
               void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
             }
@@ -9765,6 +9800,45 @@ async function processRestartOnly(): Promise<void> {
   await processConfigUpdate();
 }
 
+// #6162 — Codex Hub Provider mutations rewrite `<nodeDir>/codex-home/config.toml` and
+// `config.json.codexHome`. Codex reads `config.toml` at startup, so after Hub ACK and
+// status snapshot flush we drain in-flight turns, close Codex sessions cleanly, persist
+// a planned restart intent, and exit with RESTART_SENTINEL (75) for supervisor respawn.
+let codexHubProviderRestartInFlight: Promise<void> | null = null;
+function scheduleCodexHubProviderControlledRestart(reason: string, requestId?: string): Promise<void> {
+  if (codexHubProviderRestartInFlight) return codexHubProviderRestartInFlight;
+  codexHubProviderRestartInFlight = (async () => {
+    await drainInFlightThink();
+    if (RUNTIME === "codex") {
+      if (codexThread?.id) {
+        SESSION_ID = codexThread.id;
+        writebackSession(codexThread.id);
+      }
+      codexThread = null;
+      if (codexStdio) {
+        const oldStdio = codexStdio;
+        codexStdio = null;
+        codexStdioThreadId = null;
+        await oldStdio.close().catch(() => {});
+      }
+    }
+    await Promise.allSettled([
+      closeCodexAppServerOnExit(reason),
+    ]);
+    writeRestartIntent(NODE_DIR, {
+      reason: "codex_hub_provider_changed",
+      at: Date.now(),
+      pid: process.pid,
+      boot_id: currentBootId(),
+      instruction_id: requestId ?? null,
+      target_version: null,
+    });
+    log(`[codex-hub-provider] exiting with RESTART_SENTINEL=${RESTART_SENTINEL} for controlled restart (${reason})`);
+    process.exit(RESTART_SENTINEL);
+  })();
+  return codexHubProviderRestartInFlight;
+}
+
 // #202 — auto-reconnect after hub restart. Exponential backoff 1→2→4→8→30s
 // (cap per issue spec). Plus: re-call `register()` on every successful
 // (re)connect so the node reappears in dashboard within ~30s of hub coming
@@ -10304,7 +10378,7 @@ async function connectSSE() {
                       authToken: AUTH_TOKEN,
                       selfNodeId: NODE_ID,
                       selfAlias: ALIAS,
-                      selfRuntime: RUNTIME,
+                      selfRuntime: RUNTIME === "codex" ? "codex-sdk" : RUNTIME,
                       isHostSupervisor: fileConfig.role === "host_supervisor",
                       nodeWorkDir: NODE_DIR,
                       cwd: process.cwd(),
@@ -10335,6 +10409,36 @@ async function connectSSE() {
                         );
                         claudeHubProviderState = nextState;
                         void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                      },
+                      onCodexHubProviderChanged: async (nextState, meta) => {
+                        if (configFilePath) {
+                          const reloaded = loadJson(configFilePath);
+                          if (reloaded && typeof reloaded === "object") {
+                            fileConfig = { ...fileConfig, ...reloaded };
+                            if (reloaded.env === undefined) delete fileConfig.env;
+                            if (reloaded.hubProvider === undefined) delete fileConfig.hubProvider;
+                            if (reloaded.codexModelProvider === undefined) delete fileConfig.codexModelProvider;
+                            if (reloaded.model === undefined) delete fileConfig.model;
+                          }
+                        }
+                        if (!opts.model && !process.env.MODEL) {
+                          MODEL = nextState
+                            ? nextState.defaultModel
+                            : (typeof fileConfig.model === "string" ? fileConfig.model : "");
+                        }
+                        hotSecretsController?.refreshConfigEnv(
+                          fileConfig.env && typeof fileConfig.env === "object"
+                            ? (fileConfig.env as Record<string, unknown>)
+                            : null,
+                        );
+                        codexHubProviderState = nextState;
+                        await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                        if (meta.apply.requiresRestart) {
+                          void scheduleCodexHubProviderControlledRestart(
+                            `codex hub provider ${meta.op}`,
+                            meta.requestId,
+                          );
+                        }
                       },
                     },
                   ).catch((e: any) => warn(`[opencode-v2-provider] dispatch failed: ${e?.message || e}`));
@@ -10388,6 +10492,12 @@ if (RUNTIME === "claude" && fileConfig.role !== "host_supervisor") {
   const hp = refreshClaudeHubProviderState("startup");
   if (hp.state) {
     log(`  [claude-hub-provider] bound id=${hp.state.id} protocol=${hp.state.protocol} baseUrl=${hp.state.baseUrl} model=${hp.state.defaultModel} credential=${hp.state.credentialPresent ? hp.state.credentialSource : "missing"}`);
+  }
+}
+if (isCodexHubProviderRuntime() && fileConfig.role !== "host_supervisor") {
+  const hp = refreshCodexHubProviderState("startup");
+  if (hp.state) {
+    log(`  [codex-hub-provider] bound id=${hp.state.id} table=${hp.state.codexProviderId} protocol=${hp.state.protocol} wire=${hp.state.wireApi} baseUrl=${hp.state.baseUrl} model=${hp.state.defaultModel} credential=${hp.state.credentialPresent ? hp.state.credentialSource : "missing"}`);
   }
 }
 // #214 维度 5 A6 — surface the grok ACP idle-timeout resolution so the
@@ -10775,6 +10885,9 @@ if (
     log(`[startup] pre-start vault-grants sync finished: outcome=${outcome} (${Date.now() - tPrestart}ms)`);
     if (RUNTIME === "claude") {
       refreshClaudeHubProviderState("prestart-vault-sync");
+    }
+    if (isCodexHubProviderRuntime()) {
+      refreshCodexHubProviderState("prestart-vault-sync");
     }
     vaultSyncBootState = outcome === "synced"
       ? "synced"
