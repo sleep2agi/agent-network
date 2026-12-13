@@ -162,6 +162,10 @@ for (const [language, html] of renderedHomepages) {
   check(!/Agent\.Network_\d+\.\d+\.\d+_/.test(html), `${language} rendered homepage still pins an installer filename`);
 }
 const catalog = read("docs-site/docs/.vitepress/theme/components/DownloadCatalog.vue");
+const published = JSON.parse(read("docs-site/docs/public/desktop/update/fallback.json"));
+const installers = published.downloads.filter(a => /\.(?:dmg|exe|msi|apk|deb|appimage)$/i.test(a.name));
+check(installers.length > 0, "published snapshot has no public installers");
+check(!/desktop-v\d+\.\d+\.\d+|(?:Agent\.Network|ANet)_\d+\.\d+\.\d+_/.test(catalog), "component pins a release");
 check(catalog.includes("/api/desktop-downloads"), "download page no longer asks the live catalog");
 // 2026-12-03 下载页重做：不再并排「线路一 / 线路二」两个按钮，主按钮走默认线路，另一条是小字备用链接。
 check(catalog.includes("换 GitHub 下载"), "Chinese download catalog lost the GitHub backup link");
@@ -173,7 +177,17 @@ for (const [language, path] of [
   check(existsSync(path), `${language} download page was not rendered at ${path}`);
   const html = existsSync(path) ? read(path) : "";
   check(html.includes("data-download-catalog"), `${language} download page lost the catalog mount`);
-  check(!/Agent\.Network_\d+\.\d+\.\d+_/.test(html), `${language} download page baked an installer filename into static HTML`);
+  // Static links must follow the current release manifest, never a hand-pinned filename.
+  const links = [...html.matchAll(/<a\b[^>]*\bhref="([^"]+)"/g)].map(m => m[1])
+    .filter(url => /\.(?:dmg|exe|msi|apk|deb|appimage)$/i.test(url));
+  for (const asset of installers) {
+    check(links.some(href => href.endsWith('/' + asset.name)), `${language} first paint misses ${asset.name}`);
+  }
+  for (const href of links) {
+    check(installers.some(a => href === a.url || href ===
+      `https://modelscope.cn/datasets/SmartFlowAI/agent-network-releases/resolve/master/desktop/${published.version}/${a.name}`),
+      `${language} first paint links to an unpublished installer: ${href}`);
+  }
 }
 
 check(renderedHomepages[0][1].includes("一个人，一支 Agent 军团"), "Chinese rendered homepage lost the hero tagline");

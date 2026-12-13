@@ -1,5 +1,7 @@
 import { defineConfig } from 'vitepress'
 import { withMermaid } from 'vitepress-plugin-mermaid'
+import { catalogFromManifest } from '../../api/desktop-downloads.mjs'
+import fallback from '../public/desktop/update/fallback.json'
 
 export default withMermaid(defineConfig({
   title: 'Agent Network',
@@ -10,6 +12,9 @@ export default withMermaid(defineConfig({
   // 同时支持使用自定义布局的中英文首页。
   transformPageData(pageData) {
     const fm = pageData.frontmatter
+    if (/^(en\/)?download\.md$/.test(pageData.relativePath)) {
+      fm.downloadCatalog = catalogFromManifest(fallback)
+    }
     if ((fm.layout !== 'home' && !fm.agentHome) || !fm.hero?.text) return
     const slogan = String(fm.hero.text)
     const sub = fm.hero.tagline ? String(fm.hero.tagline).replace(/<\/span>/g, '。').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() : ''

@@ -153,6 +153,24 @@ const fetchJson = async (fetchImpl, url, headers = {}) => {
   return response.json();
 };
 
+// VitePress also uses this to render usable links before any client requests.
+// Keep release notes, updater archives and signatures out of the page data.
+export const catalogFromManifest = (manifest) => {
+  const version = manifest?.version;
+  if (!VERSION_TEXT.test(version)) throw new Error('invalid desktop release version');
+  const downloads = catalogFromFallbackDownloads(manifest.downloads, version);
+  const assets = downloads.length ? downloads : catalogFromUrls(
+    Object.values(manifest.platforms ?? {}).map((entry) => entry?.url), version,
+  );
+  if (!assets.some((file) => file.role === 'install')) throw new Error('no public installers');
+  return {
+    version, tag: `desktop-v${version}`, source: 'fallback',
+    releaseUrl: `https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v${version}`,
+    publishedAt: typeof manifest.pub_date === 'string' ? manifest.pub_date : null,
+    platforms: groupPlatforms(assets),
+  };
+};
+
 const resolveDesktopCatalog = async (fetchImpl = fetch) => {
   try {
     const releases = await fetchJson(fetchImpl, DESKTOP_RELEASES_URL, GITHUB_JSON_HEADERS);
@@ -169,26 +187,8 @@ const resolveDesktopCatalog = async (fetchImpl = fetch) => {
       publishedAt: selected.release.published_at ?? null,
       platforms: groupPlatforms(assets),
     };
-  } catch (error) {
-    const manifest = await fetchJson(fetchImpl, DESKTOP_UPDATE_FALLBACK_URL);
-    const version = manifest?.version;
-    if (typeof version !== 'string') throw error;
-    const fromDownloads = catalogFromFallbackDownloads(manifest.downloads, version);
-    const assets = fromDownloads.length > 0
-      ? fromDownloads
-      : catalogFromUrls(
-          Object.values(manifest.platforms ?? {}).map((entry) => entry?.url),
-          version,
-        );
-    if (assets.length === 0) throw error;
-    return {
-      version,
-      tag: `desktop-v${version}`,
-      source: 'fallback',
-      releaseUrl: `https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v${version}`,
-      publishedAt: typeof manifest.pub_date === 'string' ? manifest.pub_date : null,
-      platforms: groupPlatforms(assets),
-    };
+  } catch {
+    return catalogFromManifest(await fetchJson(fetchImpl, DESKTOP_UPDATE_FALLBACK_URL));
   }
 };
 
@@ -239,6 +239,7 @@ export default async function handler(_request, response) {
     const catalog = await resolveDesktopDownloads();
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
     response.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    response.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=60, stale-while-revalidate=180');
     response.setHeader('X-Anet-Download-Source', catalog.source);
     response.status(200).json(catalog);
   } catch {
