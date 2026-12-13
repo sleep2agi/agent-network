@@ -8203,9 +8203,9 @@ async function executeTurnInterrupt(mode: "interrupt" | "stop" = "interrupt"): P
         const endInterrupt = codexSession?.steerController?.beginInterrupt(codexTurnId);
         let interrupted = false;
         try {
-          const out = await codexBridge.interruptActiveTurn(codexTurnId);
-          interrupted = out.interrupted === true;
-          return out;
+          const interruptResult = await codexBridge.interruptActiveTurn(codexTurnId);
+          interrupted = interruptResult.interrupted === true;
+          return interruptResult;
         } finally {
           endInterrupt?.(interrupted);
         }
