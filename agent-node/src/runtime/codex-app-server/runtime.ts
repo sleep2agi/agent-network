@@ -53,8 +53,60 @@ import {
   type CodexClientSteerController,
   type CodexClientSteerOutcome,
 } from "./client-steer";
+import {
+  formatCodexAppServerClientError,
+  isRetryingCodexClientError,
+} from "./error-format";
 
 export type { CodexClientSteerController, CodexClientSteerOutcome } from "./client-steer";
+export { formatCodexAppServerClientError, isRetryingCodexClientError } from "./error-format";
+
+const MODEL_LIST_MAX_PAGES = 5;
+
+/**
+ * Best-effort paginated `model/list` probe against `codex app-server`.
+ * Older `codex-cli` versions that do not implement `model/list` (or return a
+ * malformed payload) degrade cleanly to `null` without failing session startup.
+ */
+export async function probeCodexModelList(
+  client: Pick<CodexAppServerClient, "request">,
+): Promise<unknown> {
+  try {
+    const first = await client.request<Record<string, unknown> | null>("model/list", {});
+    if (!first || typeof first !== "object") return first;
+    const firstItems = Array.isArray(first.data)
+      ? first.data
+      : Array.isArray(first.models)
+        ? first.models
+        : null;
+    let cursor: string | null = typeof first.nextCursor === "string" && first.nextCursor.trim()
+      ? first.nextCursor.trim()
+      : null;
+    if (!firstItems || !cursor) return first;
+
+    const merged: unknown[] = [...firstItems];
+    const seenCursors = new Set<string>([cursor]);
+    for (let page = 1; page < MODEL_LIST_MAX_PAGES && cursor; page += 1) {
+      const next: Record<string, unknown> | null = await client.request<Record<string, unknown> | null>("model/list", { cursor });
+      if (!next || typeof next !== "object") break;
+      const pageItems = Array.isArray(next.data)
+        ? next.data
+        : Array.isArray(next.models)
+          ? next.models
+          : null;
+      if (pageItems) merged.push(...pageItems);
+      const nextCursor: string | null = typeof next.nextCursor === "string" && next.nextCursor.trim()
+        ? next.nextCursor.trim()
+        : null;
+      if (!nextCursor || seenCursors.has(nextCursor)) break;
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+    return { data: merged };
+  } catch {
+    return null;
+  }
+}
 
 export interface CodexAppServerRuntimeSession {
   client: CodexAppServerClient;
@@ -229,6 +281,12 @@ export async function openCodexAppServerRuntime(opts: {
   onOwnedProcSpawned?: (proc: ChildProcess) => void;
   /** #1930 — see CodexAppServerBridgeOptions.shouldStartQueued. */
   shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean>;
+  /** Dynamic per-turn model / reasoning-effort overrides forwarded to `turn/start`. */
+  getTurnOverrides?: () => { model?: string; effort?: string } | undefined;
+  /** Best-effort live `model/list` RPC callback after connecting to the app-server. */
+  onModelList?: (raw: unknown) => void;
+  /** Formatted `client.on("error")` callback (never `[object Object]`; carries `willRetry`). */
+  onClientError?: (info: { message: string; willRetry: boolean; raw: unknown }) => void;
   ownedFollowUpAdapter?: import("./owned-followup-controller").OwnedFollowUpAdapter;
   log?: (msg: string) => void;
   warn?: (msg: string) => void;
@@ -346,7 +404,19 @@ export async function openCodexAppServerRuntime(opts: {
       clientLabel: "anet_codex_bridge",
       maxPayloadBytes: resolveRecoveryMaxPayloadBytes(opts.threadId, { ...process.env, ...(opts.codexHome ? { CODEX_HOME: opts.codexHome } : {}) }),
     });
-    client.on("error", (e) => warn(`[codex-app-server] client error: ${String(e).slice(0, 200)}`));
+    client.on("error", (e) => {
+      const formatted = formatCodexAppServerClientError(e);
+      warn(`[codex-app-server] client error: ${formatted}`);
+      try {
+        opts.onClientError?.({
+          message: formatted,
+          willRetry: isRetryingCodexClientError(e),
+          raw: e,
+        });
+      } catch {
+        /* never let diagnostic observer break client event loop */
+      }
+    });
     await client.connect();
 
     const resumeTimeoutMs = resolveResumeTimeoutMs(process.env, warn);
@@ -358,6 +428,7 @@ export async function openCodexAppServerRuntime(opts: {
         ? (threadId) => findCodexRolloutFile(codexSessionsRoot({ ...process.env, CODEX_HOME: opts.codexHome }), threadId) !== null
         : undefined,
       shouldStartQueued: opts.shouldStartQueued,
+      turnOverrides: opts.getTurnOverrides,
       ownedFollowUpAdapter: opts.ownedFollowUpAdapter,
       // Fresh-TUI materialization and persisted-thread resume are the same
       // recovery operation from an operator's perspective. One environment
@@ -429,6 +500,11 @@ export async function openCodexAppServerRuntime(opts: {
 
     if (opts.serverUrl) {
       await recoverSharedTurnOnAttach(bridge, log, warn);
+    }
+    if (opts.onModelList) {
+      void probeCodexModelList(client)
+        .then((res) => { if (res) opts.onModelList?.(res); })
+        .catch(() => { /* best-effort live catalog probe */ });
     }
 
     return {

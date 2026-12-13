@@ -160,6 +160,7 @@ export function isAllowedToChangeFlag(
  */
 const OPENCODE_RUNTIME_LABELS = new Set<string>(["opencode-sdk", "opencode-cli", "opencode"]);
 const ANTIGRAVITY_RUNTIME_LABELS = new Set<string>(["antigravity-acp", "antigravity-sdk", "antigravity", "antigravity-cli", "agy"]);
+const CODEX_APP_SERVER_RUNTIME_LABELS = new Set<string>(["codex-app-server", "codex-app-server-sdk"]);
 
 /** Reported runtime family + explicit mode only; never local ownership proof. */
 export function isOpenCodeV2CopresenceRuntime(runtime: string | null | undefined,
@@ -169,6 +170,10 @@ export function isOpenCodeV2CopresenceRuntime(runtime: string | null | undefined
 
 export function isAntigravityRuntime(runtime: string | null | undefined): boolean {
   return !!runtime && ANTIGRAVITY_RUNTIME_LABELS.has(runtime);
+}
+
+export function isCodexAppServerRuntime(runtime: string | null | undefined): boolean {
+  return !!runtime && CODEX_APP_SERVER_RUNTIME_LABELS.has(runtime);
 }
 
 /** True only when an antigravity node explicitly advertised hot model switching
@@ -184,6 +189,34 @@ export function readAgyHotModelCapable(configSnapshot: unknown): boolean {
     parsed = null;
   }
   return parsed?.agy_hot_model_capable === true;
+}
+
+/** True only when a codex-app-server node explicitly advertised hot model + reasoningEffort switching. */
+export function readCodexHotConfigCapable(configSnapshot: unknown): boolean {
+  let parsed: any = null;
+  try {
+    parsed = typeof configSnapshot === "string"
+      ? (configSnapshot ? JSON.parse(configSnapshot) : null)
+      : configSnapshot;
+  } catch {
+    parsed = null;
+  }
+  return parsed?.codex_hot_config_capable === true;
+}
+
+/** True when a codex-app-server node can hot-apply model / modelReasoningEffort via turn/start overrides. */
+export function isHotCodexConfigSupported(
+  model: string | undefined,
+  flags: Record<string, unknown>,
+  channels: string[] | undefined,
+  runtime: string | null | undefined,
+  codexHotConfigCapable?: boolean,
+): boolean {
+  if (!isCodexAppServerRuntime(runtime) || codexHotConfigCapable !== true) return false;
+  if (channels !== undefined) return false;
+  const flagKeys = Object.keys(flags);
+  if (model === undefined && flagKeys.length === 0) return false;
+  return flagKeys.every((k) => k === "modelReasoningEffort");
 }
 
 /**
@@ -369,10 +402,14 @@ export function computeApplyMode(
     opencodeGeneration?: "v1" | "v2" | null;
     opencodeMode?: string | null;
     agyHotModelCapable?: boolean;
+    codexHotConfigCapable?: boolean;
   },
 ): "hot" | "restart" | "restart_only" {
   const fieldCount = (model !== undefined ? 1 : 0) + Object.keys(flags).length + (channels !== undefined ? 1 : 0);
   if (fieldCount === 0) return "restart_only";
+  if (isHotCodexConfigSupported(model, flags, channels, opts?.runtime, opts?.codexHotConfigCapable === true)) {
+    return "hot";
+  }
   if (model !== undefined) {
     if (isHotModelSwitchSupported(
       model,

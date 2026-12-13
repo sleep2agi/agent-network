@@ -234,6 +234,7 @@ export function computeApplyMode(patch: ConfigPatch, opts?: {
   opencodeGeneration?: string | null;
   requestedMode?: ApplyMode;
   hotModelSwitchAvailable?: boolean;
+  codexHotConfigCapable?: boolean;
 }): ApplyMode {
   const hasModel = patch.model !== undefined;
   const flags = patch.flags || {};
@@ -245,6 +246,17 @@ export function computeApplyMode(patch: ConfigPatch, opts?: {
   // a restart would reopen the previous agent.
   if (patch.agent !== undefined) return "hot";
   if (!hasModel && flagKeys.length === 0 && !hasChannels) return "restart_only";
+  // Codex app-server supports per-turn `model` and `effort` overrides in `turn/start`,
+  // so model and/or modelReasoningEffort updates can apply hot without restarting the node.
+  if (
+    opts?.codexHotConfigCapable === true
+    && (opts?.runtime === "codex-app-server" || opts?.runtime === "codex-app-server-sdk")
+    && !hasChannels
+    && flagKeys.every((k) => k === "modelReasoningEffort")
+    && (hasModel || flagKeys.length > 0)
+  ) {
+    return "hot";
+  }
   // Antigravity (agy) spawns `agy acp` per turn and runs `session/set_model(MODEL)`
   // before each prompt, so a model-only change applies immediately on the next turn
   // without restarting agent-node (preserving the in-process agySessionId).

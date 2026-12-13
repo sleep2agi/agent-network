@@ -135,6 +135,7 @@ import {
   takeOpenCodeCatalogRequest,
 } from "./opencode-v2-catalog.js";
 import { canonicalAliasExists, cleanupRenamedAliasSession, resolveCanonicalAlias } from "./rename.js";
+import { sanitizeCodexCatalogSnapshotInPlace } from "./codex-catalog.js";
 import {
   ALLOWED_FLAGS,
   SECURITY_SENSITIVE_FLAGS,
@@ -142,6 +143,7 @@ import {
   computeApplyMode,
   readOpencodeSnapshotFlags,
   readAgyHotModelCapable,
+  readCodexHotConfigCapable,
   readConfigUpdateCapable,
   configUpdateCapabilityDivergence,
   validatePatch,
@@ -1106,6 +1108,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         codex_login_capable: z.unknown().optional(),
         codex_login_state: z.unknown().optional(),
         codex_account: z.unknown().optional(),
+        // Codex dynamic model catalog + per-model reasoning efforts + hot-config capability (sanitized in trustedConfigSnapshotForNode).
+        codex_models: z.unknown().optional(),
+        codex_model_efforts: z.unknown().optional(),
+        codex_hot_config_capable: z.unknown().optional(),
         // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
         // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）
         agy_quota: z.unknown().optional(),
@@ -4641,11 +4647,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // 显示「重启中」却永远等不到重启的原因。
       const opencodeSnap = readOpencodeSnapshotFlags(node.config_snapshot);
       const agyHotModelCapable = readAgyHotModelCapable(node.config_snapshot);
+      const codexHotConfigCapable = readCodexHotConfigCapable(node.config_snapshot);
       const applyMode = patch.modelVariant !== undefined || patch.agent !== undefined ? "hot" : computeApplyMode(model, flags, channels, {
         runtime: node.runtime,
         opencodeGeneration: opencodeSnap.opencodeGeneration,
         opencodeMode: opencodeSnap.opencodeMode,
         agyHotModelCapable,
+        codexHotConfigCapable,
       });
       let variantCapableAtQueue = false;
       try { variantCapableAtQueue = JSON.parse(node.config_snapshot || "{}").opencode_variant_config_capable === true; } catch { /* fail closed */ }
@@ -9143,6 +9151,7 @@ export function trustedConfigSnapshotForNode(
     else delete copy.opencode_usage;
   }
   sanitizeCodexLoginSnapshotInPlace(copy);
+  sanitizeCodexCatalogSnapshotInPlace(copy);
   sanitizeWorktreeSnapshotInPlace(copy);
   if ("managed_profile" in copy) {
     const cleanManagedProfile = sanitizeManagedProfileSnapshot(copy.managed_profile);
