@@ -15,6 +15,7 @@
 // sandboxMode=danger-full-access, modelReasoningEffort=low.
 
 import { codexTimeoutDetail } from "./runtime/sdk-timeout-detail";
+import { parseCodexTokenUsageNotification, type CodexTokenUsagePayload } from "./runtime/runtime-context-usage";
 
 export const CODEX_SDK_DEFAULT_APPROVAL_POLICY = "never";
 export const CODEX_SDK_DEFAULT_SANDBOX_MODE = "danger-full-access";
@@ -244,6 +245,8 @@ export interface CodexStdioTurnOutcome {
   status?: string;
   /** The upstream failure, or null for a successful (possibly empty) turn. */
   failure: string | null;
+  /** Latest `thread/tokenUsage/updated` snapshot observed during this turn, if any. */
+  tokenUsage?: CodexTokenUsagePayload;
 }
 
 export const CODEX_STDIO_INTERRUPT_TIMEOUT_MS = 10_000;
@@ -320,6 +323,7 @@ export function watchCodexStdioTurn(
   let finalText = "";
   let itemCount = 0;
   let fatalError: string | null = null;
+  let latestTokenUsage: CodexTokenUsagePayload | undefined;
   let evSeen = 0;
   let lastEvAt = now();
   let settled = false;
@@ -349,6 +353,11 @@ export function watchCodexStdioTurn(
       if (!it) return;
       itemCount++;
       if (it.type === "agentMessage" && typeof it.text === "string") finalText = it.text;
+    } else if (msg.method === "thread/tokenUsage/updated") {
+      const parsed = parseCodexTokenUsageNotification(p);
+      if (parsed && (!parsed.threadId || parsed.threadId === o.threadId)) {
+        latestTokenUsage = parsed;
+      }
     } else if (msg.method === "error") {
       const fatal = codexStdioFatalErrorMessage(p);
       if (fatal) {
@@ -366,6 +375,7 @@ export function watchCodexStdioTurn(
         itemCount,
         status: typeof p?.turn?.status === "string" ? p.turn.status : undefined,
         failure: codexStdioTurnFailure(p?.turn, fatalError),
+        ...(latestTokenUsage ? { tokenUsage: latestTokenUsage } : {}),
       });
     }
   }

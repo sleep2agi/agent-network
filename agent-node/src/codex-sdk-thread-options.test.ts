@@ -397,6 +397,38 @@ describe("#554 direct-stdio turn: codex errors fail the task", () => {
     expect(out.finalText).toBe("hello");
   });
 
+  test("captures thread/tokenUsage/updated for the active turn and ignores other turns/threads", async () => {
+    const rpc = fakeTurnRpc();
+    const w = watchCodexStdioTurn(rpc, { threadId: TH, timeoutMs: 0 });
+    w.setTurnId(TU);
+    // Unrelated thread/turn should be ignored
+    rpc.push("thread/tokenUsage/updated", {
+      threadId: "other-thread",
+      turnId: TU,
+      tokenUsage: {
+        last: { totalTokens: 999_999, inputTokens: 999_000, cachedInputTokens: 0, outputTokens: 999, reasoningOutputTokens: 0 },
+        total: { totalTokens: 999_999, inputTokens: 999_000, cachedInputTokens: 0, outputTokens: 999, reasoningOutputTokens: 0 },
+        modelContextWindow: 258_400,
+      },
+    });
+    rpc.push("thread/tokenUsage/updated", {
+      threadId: TH,
+      turnId: TU,
+      tokenUsage: {
+        last: { totalTokens: 64_200, inputTokens: 64_000, cachedInputTokens: 60_000, outputTokens: 200, reasoningOutputTokens: 0 },
+        total: { totalTokens: 120_500, inputTokens: 120_000, cachedInputTokens: 110_000, outputTokens: 500, reasoningOutputTokens: 0 },
+        modelContextWindow: 258_400,
+      },
+    });
+    rpc.push("item/completed", { turnId: TU, item: { type: "agentMessage", text: "ok" } });
+    rpc.push("turn/completed", { threadId: TH, turn: { id: TU, status: "completed", error: null } });
+    const out = await w.done;
+    expect(out.failure).toBeNull();
+    expect(out.tokenUsage?.modelContextWindow).toBe(258_400);
+    expect(out.tokenUsage?.last?.totalTokens).toBe(64_200);
+    expect(out.tokenUsage?.total?.cachedInputTokens).toBe(110_000);
+  });
+
   test("an empty successful turn is still a success (caller replies 「（无回复）」)", async () => {
     const rpc = fakeTurnRpc();
     const w = watchCodexStdioTurn(rpc, { threadId: TH, timeoutMs: 0 });
