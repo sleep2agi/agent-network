@@ -380,10 +380,10 @@ describe("#6175 Grok Device Code URL allowlist & mutation defenses", () => {
       "/srv/nodes/n1/grok-home",
       {
         PATH: "/usr/bin:/bin",
-        HOME: "/home/real-operator",
+        HOME: "/home/user/real-operator",
         HTTPS_PROXY: "http://proxy.internal:8080",
-        GROK_HOME: "/home/other-node/.grok",
-        GROK_AUTH_PATH: "/home/other-node/.grok/auth.json",
+        GROK_HOME: "/home/user/other-node/.grok",
+        GROK_AUTH_PATH: "/home/user/other-node/.grok/auth.json",
         XAI_API_KEY: "xai-must-be-stripped",
         GROK_API_KEY: "grok_must_be_stripped",
         OPENAI_API_KEY: "sk-must-be-stripped",
