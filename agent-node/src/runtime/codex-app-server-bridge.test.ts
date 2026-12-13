@@ -2108,4 +2108,53 @@ describe("CodexAppServerBridge — never hydrates full thread history", () => {
     await client.close();
     await app.stop();
   });
+
+  test("forwards thread/tokenUsage/updated for owned thread and drops cross-thread updates", async () => {
+    const app = await startFakeApp({
+      onRequest: (msg, respond) => {
+        if (msg.method === "initialize") return respond({ result: {} });
+        if (msg.method === "thread/resume") return respond({ result: { thread: { id: THREAD } } });
+      },
+    });
+    const client = new CodexAppServerClient({ url: app.url });
+    await client.connect();
+    const bridge = new CodexAppServerBridge({ client, threadId: THREAD });
+    await bridge.bootstrap();
+    const seen: any[] = [];
+    bridge.on("token_usage", (u) => seen.push(u));
+
+    app.broadcast({
+      jsonrpc: "2.0",
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "other-thread",
+        turnId: "tu-other",
+        tokenUsage: {
+          last: { totalTokens: 99_999, inputTokens: 99_000, cachedInputTokens: 0, outputTokens: 999, reasoningOutputTokens: 0 },
+          total: { totalTokens: 99_999, inputTokens: 99_000, cachedInputTokens: 0, outputTokens: 999, reasoningOutputTokens: 0 },
+          modelContextWindow: 258_400,
+        },
+      },
+    });
+    app.broadcast({
+      jsonrpc: "2.0",
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: THREAD,
+        turnId: "tu-1",
+        tokenUsage: {
+          last: { totalTokens: 72_500, inputTokens: 72_000, cachedInputTokens: 70_000, outputTokens: 500, reasoningOutputTokens: 0 },
+          total: { totalTokens: 210_000, inputTokens: 208_000, cachedInputTokens: 195_000, outputTokens: 2_000, reasoningOutputTokens: 0 },
+          modelContextWindow: 258_400,
+        },
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(seen).toHaveLength(1);
+    expect(seen[0].threadId).toBe(THREAD);
+    expect(seen[0].modelContextWindow).toBe(258_400);
+    expect(seen[0].last?.totalTokens).toBe(72_500);
+    await client.close();
+    await app.stop();
+  });
 });

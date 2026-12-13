@@ -78,3 +78,23 @@ describe("#3952 opencode 增量上报", () => {
     expect(procBody).not.toContain("await pollOpencodeSessionModel(");
   });
 });
+
+describe("Codex & Claude context_usage and missing Codex lanes token reporting", () => {
+  test("codex-stdio, codex-app-server, codex-sdk, and claude all wire context usage snapshots and token reporting", () => {
+    const stdioBody = fnBody("async function processWithCodexStdio(");
+    expect(stdioBody).toContain("reportCodexTurnUsage(codexStdioThreadId, outcome.tokenUsage");
+
+    const appSrvBody = fnBody("async function processWithCodexAppServer(");
+    expect(appSrvBody).toContain("reportCodexTurnUsage(session.bridge.getThreadId() || session.threadId, latestCodexAppServerTokenUsage");
+
+    const codexSdkBody = fnBody("async function processWithCodex(");
+    expect(codexSdkBody).toContain("reportCodexTurnUsage(codexThread.id, null, { reportAudit: false })");
+
+    const claudeBody = fnBody("async function processWithClaude(");
+    expect(claudeBody).toContain("extractClaudeAssistantContextTokens(m)");
+    expect(claudeBody).toContain("recordClaudeContextUsage(m, lastAssistantContextTokens, lastAssistantModel)");
+
+    // Heartbeat config_snapshot carries context_usage + back-compat opencode_usage mirror from memory cache
+    expect(src).toContain("context_usage: runtimeContextUsageHeartbeatSnapshot, opencode_usage: runtimeContextUsageHeartbeatSnapshot");
+  });
+});

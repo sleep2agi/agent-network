@@ -273,5 +273,80 @@ describe("#6046 Hub report_status ingest & REST/MCP projections", () => {
     expect(oneOc.session.opencode_usage).toEqual(SAMPLE_USAGE);
     const oneLegacy = await callTool(ownerTools.get_session_status.handler, { alias: "legacy-usage-node" });
     expect(oneLegacy.session.opencode_usage).toBeNull();
+    expect(oneLegacy.session.context_usage).toBeNull();
+  });
+
+  test("runtime-agnostic context_usage (e.g. Codex/Claude without opencode_usage) is sanitized and projected on REST & MCP with back-compat opencode_usage mirror", async () => {
+    const { createNetworkTokenForNode, resolveToken } = await import("./auth.js");
+    const codexTok = createNetworkTokenForNode(ownerUserId, ownerNet, "codex-ctx-node", "node_codex_ctx_1");
+    expect(codexTok.ok).toBe(true);
+    const codexTokenId = resolveToken(codexTok.token!)!.tokenId!;
+
+    const codexUsage: OpencodeUsageSnapshot = {
+      observed_at: "2026-12-12T10:30:00.000Z",
+      context_tokens: 174254,
+      context_limit: 258400,
+      session_input: 932324,
+      session_output: 33776,
+      session_cache_read: 11164544,
+      cost_usd: null,
+    };
+    const codexTools = await registeredTools({
+      userId: ownerUserId,
+      callerAlias: "codex-ctx-node",
+      nodeToken: true,
+      tokenId: codexTokenId,
+      networkId: ownerNet,
+    });
+    const r = await callTool(codexTools.report_status.handler, {
+      resume_id: "res_codex_ctx_1",
+      alias: "codex-ctx-node",
+      node_id: "node_codex_ctx_1",
+      status: "idle",
+      agent: "codex",
+      version: "2.5.4",
+      config_snapshot: {
+        model: "gpt-6.3-astra",
+        context_usage: { ...codexUsage, prompt: "must-strip", token: "ntok_secret" },
+      },
+    });
+    expect(r.ok).toBe(true);
+
+    const nodesRes = await httpGet(`/api/nodes?network_id=${ownerNet}`, ownerToken);
+    expect(nodesRes.status).toBe(200);
+    const nodeByAlias = Object.fromEntries((nodesRes.body.nodes as any[]).map((n) => [n.alias, n]));
+    expect(nodeByAlias["codex-ctx-node"].context_usage).toEqual(codexUsage);
+    expect(nodeByAlias["codex-ctx-node"].opencode_usage).toEqual(codexUsage);
+    expect(nodeByAlias["legacy-usage-node"].context_usage).toBeNull();
+    expect(JSON.stringify(nodesRes.body)).not.toContain("must-strip");
+
+    const statusRes = await httpGet(`/api/status?network_id=${ownerNet}`, ownerToken);
+    expect(statusRes.status).toBe(200);
+    const sessByAlias = Object.fromEntries((statusRes.body.sessions as any[]).map((s) => [s.alias, s]));
+    expect(sessByAlias["codex-ctx-node"].context_usage).toEqual(codexUsage);
+    expect(sessByAlias["codex-ctx-node"].opencode_usage).toEqual(codexUsage);
+    expect("context_usage" in sessByAlias["legacy-usage-node"]).toBe(false);
+
+    const lightRes = await httpGet(`/api/status?network_id=${ownerNet}&light=1`, ownerToken);
+    expect(lightRes.status).toBe(200);
+    for (const row of lightRes.body.sessions as any[]) {
+      expect("context_usage" in row).toBe(false);
+    }
+
+    const ownerTools = await registeredTools({
+      userId: ownerUserId,
+      callerAlias: "owner",
+      nodeToken: false,
+      tokenId: null,
+      networkId: ownerNet,
+    });
+    const allStatus = await callTool(ownerTools.get_all_status.handler, { network_id: ownerNet });
+    const mcpByAlias = Object.fromEntries((allStatus.sessions as any[]).map((s) => [s.alias, s]));
+    expect(mcpByAlias["codex-ctx-node"].context_usage).toEqual(codexUsage);
+    expect(mcpByAlias["codex-ctx-node"].opencode_usage).toEqual(codexUsage);
+
+    const oneCodex = await callTool(ownerTools.get_session_status.handler, { alias: "codex-ctx-node" });
+    expect(oneCodex.session.context_usage).toEqual(codexUsage);
+    expect(oneCodex.session.opencode_usage).toEqual(codexUsage);
   });
 });

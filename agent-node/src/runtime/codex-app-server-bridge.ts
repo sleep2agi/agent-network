@@ -27,6 +27,7 @@ import { DEFAULT_RESUME_ATTEMPTS, DEFAULT_RESUME_TIMEOUT_MS } from "./codex-app-
 import { isCodexSideEffectItem } from "./capacity-retry";
 import type { PersistedTurnResult, OwnedFollowUpReceiptEntry } from "./codex-app-server/receipt-ledger";
 import { OwnedFollowUpController, provesFollowUpInput, type OwnedFollowUpAdapter } from "./codex-app-server/owned-followup-controller";
+import { parseCodexTokenUsageNotification } from "./runtime-context-usage";
 
 /** Newest turns read when recovering or reconciling a turn from history. */
 const RECENT_TURNS_PAGE_SIZE = 10;
@@ -975,6 +976,7 @@ export class CodexAppServerBridge extends EventEmitter {
     // parsing a single "notification" stream because the client dispatches
     // notifications on their method name.
     this.client.on("thread/status/changed", (params) => this.onStatusChanged(params));
+    this.client.on("thread/tokenUsage/updated", (params) => this.onTokenUsageUpdated(params));
     this.client.on("thread/started", (params) => void this.onDeferredThreadStarted(params));
     this.client.on("turn/started", (params) => this.onTurnStarted(params));
     this.client.on("item/started", (params) => this.onItemStarted(params));
@@ -1098,6 +1100,13 @@ export class CodexAppServerBridge extends EventEmitter {
     // waitingApprovals) rather than trusting server-reported status. But
     // we still forward as an event for observability.
     this.emit("status_notification", _params);
+  }
+
+  private onTokenUsageUpdated(params: unknown): void {
+    const parsed = parseCodexTokenUsageNotification(params);
+    if (!parsed) return;
+    if (parsed.threadId && this.threadId && parsed.threadId !== this.threadId) return;
+    this.emit("token_usage", parsed);
   }
 
   private onTurnStarted(params: unknown): void {
