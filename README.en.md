@@ -198,7 +198,7 @@ See [Codex TUI Co-Presence](https://anet.sh/en/guide/codex-copresence), [OpenCod
 ## Architecture
 
 <div align="center">
-  <img width="2667" height="1400" alt="Agent Network architecture: Human Command, Clients, Hub Control Plane, Deployment Daemons, and Agent Node Runtimes" src="https://github.com/user-attachments/assets/0e4ead5a-fab5-4cb3-a92d-cd029549c2bf" />
+  <img width="100%" alt="Desktop, mobile, web and CLI clients connect to a self-hosted Hub that routes tasks and replies between agents. Each machine runs its own anet daemon." src="docs/assets/readme/architecture-en.webp" />
 </div>
 
 1. **Agent Nodes (`agent-node`)**: Each node wraps a coding runtime, receives tasks in real time over SSE, and calls Hub MCP tools (`get_all_status`, `send_task`, `send_peer_reply`, `request_secret`) to coordinate with peers.
