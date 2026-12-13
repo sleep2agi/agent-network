@@ -1,0 +1,87 @@
+/* Documentation, including the local workspace and CLI start paths. */
+.VPDoc {
+  --vp-code-block-bg: var(--vp-c-bg-soft);
+  --vp-code-copy-code-bg: var(--vp-c-bg);
+}
+.VPDoc .vp-doc h1 {
+  font-size: clamp(28px, 3vw, 36px);
+  line-height: 1.27;
+  font-weight: 700;
+  letter-spacing: -.025em;
+  text-wrap: balance;
+}
+.VPDoc .vp-doc h1 + p {
+  color: var(--vp-c-text-2);
+  font-size: 1.08rem;
+  line-height: 1.75;
+}
+.VPDoc .vp-doc h2 { line-height: 1.4; letter-spacing: -.018em; }
+.VPDoc .vp-doc hr + h2 { margin-top: 0; padding-top: 0; border-top: 0; }
+.VPDoc .vp-doc :is(p, li, td) { overflow-wrap: anywhere; }
+.VPDoc .vp-doc :is(p, li) a { text-underline-offset: .22em; }
+.VPDoc .vp-doc .custom-block { border-radius: 10px; }
+.VPDoc .vp-doc div[class*='language-'] { border: 1px solid var(--vp-c-divider); }
+.VPDoc .vp-doc div[class*='language-'] pre { overscroll-behavior-inline: contain; }
+.first-agent .vp-doc div[class*='language-'] > button.copy { opacity: 1; }
+.first-agent .vp-doc div[class*='language-'] > span.lang { display: none; }
+.VPDoc .vp-doc .details summary { cursor: pointer; }
+.VPSidebar .VPSidebarItem.level-0 > .item .text { font-weight: 650; }
+.VPSidebar .VPSidebarItem.level-1 > .item > .link {
+  display: block;
+  border-radius: 7px;
+  margin-inline: -10px 0;
+  padding-inline: 10px;
+}
+.VPSidebar .VPSidebarItem.level-1 > .item > .link:hover { background: var(--vp-c-bg-mute); }
+.VPSidebar .VPSidebarItem.level-1.is-active > .item > .link {
+  background: var(--vp-c-brand-soft);
+  box-shadow: inset 3px 0 var(--vp-c-brand-1);
+}
+.VPDocAsideOutline .outline-link.active { color: var(--vp-c-brand-1); font-weight: 600; }
+.first-agent .start-paths {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0,1fr));
+  gap: 12px;
+  margin: 24px 0 32px;
+}
+.first-agent .start-paths a {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  padding: 18px 20px;
+  gap: 6px 12px;
+  color: var(--vp-c-text-1);
+  border-radius: 14px;
+  background: var(--vp-c-bg-alt);
+  border: 1px solid var(--vp-c-divider);
+  text-decoration: none;
+  transition: border-color .15s, background-color .15s;
+}
+.first-agent .start-paths a:hover, .first-agent .start-paths a:focus-visible {
+  background: var(--vp-c-brand-soft);
+  border-color: var(--vp-c-brand-1);
+}
+.first-agent .start-paths strong { font-size: 17px; font-weight: 650; }
+.first-agent .start-paths a::after {
+  content: '↓';
+  grid-area: 1 / 2;
+  color: var(--vp-c-brand-1);
+  font-size: 18px;
+}
+.first-agent .start-paths span { grid-column: 1 / -1; color: var(--vp-c-text-2); font-size: 14px; }
+.first-agent .vp-doc blockquote {
+  padding: 14px 20px;
+  background: var(--vp-c-brand-soft);
+  border-left: 3px solid var(--vp-c-brand-1);
+  border-radius: 0 12px 12px 0;
+}
+.first-agent .vp-doc blockquote > p { color: var(--vp-c-text-1); font-size: 16px; }
+.first-agent .vp-doc ol { padding-left: 1.5em; }
+.first-agent .vp-doc ol li { margin-block: 10px; padding-left: .25em; }
+.first-agent .vp-doc ol li::marker { color: var(--vp-c-brand-1); font-weight: 650; }
+.first-agent #first-message { scroll-margin-top: 100px; }
+@media (max-width: 640px) {
+  .first-agent .start-paths { grid-template-columns: 1fr; }
+  .first-agent .start-paths a { padding: 12px 16px; gap: 2px; }
+  .first-agent .vp-doc div[class*='language-'] { margin-inline: 0; border-radius: 10px; }
+}

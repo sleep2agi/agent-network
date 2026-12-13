@@ -1,13 +1,11 @@
 # Install
 
-This page does one thing: get `anet` installed. Then continue with [Your first node in 10 minutes](/en/guide/getting-started). Already installed? See the [Upgrade Guide](/en/guide/upgrade).
+Install the `anet` command line tool on the machine that will run your agent. Already installed? [Connect your first node](/en/guide/getting-started#cli) or [upgrade the CLI](/en/guide/upgrade).
 
-::: tip Prefer not to use a terminal?
-The [desktop app](/en/guide/desktop-app) (macOS / Windows / Linux) bundles a local Hub, works right after installing, and can set up the local daemon in one click. Packages are on the [download page](/en/download).
-:::
+Prefer a graphical interface? [Download the desktop app](/en/download) and choose [Local workspace](/en/guide/getting-started#desktop) to use the built-in Hub.
 
-::: tip No Node on the machine
-A single-file `anet` executable is a separate install path. It does not replace the npm install above. How it is built, what it cannot do, and why there is no public download yet: [Standalone executable](/en/guide/standalone-binary).
+::: details Standalone executable
+If you need to run without Node.js, review the [standalone build and its limitations](/en/guide/standalone-binary). There is no public download for this build yet.
 :::
 
 ## Prerequisites: Node.js and Bun {#prerequisites}

@@ -7,6 +7,7 @@ import HeroInteractiveDemo from './components/HeroInteractiveDemo.vue'
 import HomeComparison from './components/HomeComparison.vue'
 import EnterprisePage from './components/EnterprisePage.vue'
 import './custom.css'
+import './reading.css'
 
 export default {
   extends: DefaultTheme,
