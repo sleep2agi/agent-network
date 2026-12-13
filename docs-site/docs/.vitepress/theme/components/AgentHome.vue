@@ -124,19 +124,6 @@ function tryDemo() {
   </main>
 </template>
 
-<style>
-/* Keep the documentation nav accessible on tablets; secondary links are in the footer. */
-@media (min-width:768px) and (max-width:1150px){
-  .Layout:has(.network) .VPNavBarMenu > a:is([href$="/community"],[href$="/privacy"]){display:none}
-  .Layout:has(.network) .VPNavBarMenu > a,.Layout:has(.network) .VPNavBarMenuGroup > button{padding-inline:7px}
-}
-@media (min-width:768px) and (max-width:925px){
-  .Layout:has(.network) .VPNavBarSearch .DocSearch-Button-Placeholder,
-  .Layout:has(.network) .VPNavBarSearch .DocSearch-Button-Keys,
-  .Layout:has(.network) .VPNavBarMenu > a[href$="/enterprise"]{display:none}
-}
-</style>
-
 <style scoped>
 .network{--sky:#77bcff;--ink:#070e1c;--soft:#b3c4de;--edge:#ffffff21;--dim:var(--vp-c-text-2);color:var(--vp-c-text-1);font-family:Inter,system-ui,sans-serif}
 .wrap{width:min(1180px,90%);margin:auto}
