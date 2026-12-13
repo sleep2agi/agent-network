@@ -217,11 +217,14 @@ export interface GrokAcpTurnOptions {
    */
   configOverrides?: Record<string, string>;
   /**
-   * #6174 — When true, issue a bounded best-effort `_x.ai/billing` RPC after
-   * authentication to surface real billing/quota metrics via `onBalanceSignal`.
-   * Silently degrades to `null` if unsupported or unauthenticated.
+   * #6174 / #6182 — When true, issue a bounded best-effort `_x.ai/billing` RPC on the
+   * live ACP client after `session/prompt` completes (covering both cold and warm turns)
+   * to surface real billing/quota metrics via `onBalanceSignal`. Silently degrades to
+   * `null` if unsupported, unauthenticated, or timed out.
    */
   probeBilling?: boolean;
+  /** #6182 — Optional throttle/eligibility gate consulted right before post-turn `_x.ai/billing`. */
+  shouldProbeBilling?: () => boolean;
   /** #6174 — Passive live model catalog & context-window callback (zero extra RPCs). */
   onCatalog?: (catalog: GrokCatalogSnapshot) => void;
   /** #6174 — Passive per-turn token & context-occupancy callback from `session/prompt` `_meta`. */
@@ -679,9 +682,6 @@ async function runGrokAcpTurnCore(
       if (effectiveConfigOverrides) {
         await applyConfiguredOptions(client, sessionId, effectiveConfigOverrides, appliedConfig, opts, handshakeTimeoutMs);
       }
-      if (opts.probeBilling) {
-        billingQuota = await probeGrokAcpBilling(client, Math.min(5_000, handshakeTimeoutMs));
-      }
     }
 
     // #211 — session/prompt is the only unbounded request in this flow.
@@ -750,6 +750,15 @@ async function runGrokAcpTurnCore(
       } catch {
         /* never let diagnostic observer break turn completion */
       }
+    }
+    if (
+      opts.probeBilling
+      && stopReason !== "cancelled"
+      && !opts.shouldSuppressRetry?.()
+      && (warmEntry ? warmEntry.alive : !clientExited)
+      && (!opts.shouldProbeBilling || opts.shouldProbeBilling())
+    ) {
+      billingQuota = await probeGrokAcpBilling(client, Math.min(5_000, handshakeTimeoutMs));
     }
     try {
       opts.onBalanceSignal?.(billingQuota ?? buildGrokTurnOkQuotaSignal());
