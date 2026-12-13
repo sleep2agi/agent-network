@@ -1,6 +1,7 @@
 ---
 description: Connect a coding agent in the desktop app or CLI, send a read-only task and verify the result.
 pageClass: first-agent
+outline: [2, 3]
 ---
 
 <!-- version-claim: package=agent-network channel=latest version=2.3.0-preview.221 -->
@@ -47,7 +48,7 @@ anet hub start
 
 The Hub routes tasks and stores conversations. It listens on `http://127.0.0.1:9200` by default. On a new installation, save the random `admin` password printed **once** in the terminal. For an existing Hub, use your current account.
 
-### 2. Sign in to the Dashboard and CLI {#login}
+### 2. Sign in {#login}
 
 Start the Dashboard in a second terminal and leave it running.
 
@@ -72,7 +73,7 @@ The verified CLI versions on `latest` (`2.3.0-preview.221`) and `preview` (`2.3.
 If you manage the Hub, run `anet hub admin reset-user --username admin` on its host to reset the password. Otherwise contact your administrator. See [accounts and permissions](/en/guide/account-system) and the [changelog](/en/changelog).
 :::
 
-### 3. Create and start a node {#create-node}
+### 3. Start a new node {#create-node}
 
 Continue in your third terminal.
 
@@ -88,7 +89,7 @@ anet node start my-bot
 
 **Check the result.** Look for `my-bot` online in the Dashboard. Some runtimes print `SSE connected` in the terminal. The first start may download dependencies. Keep the terminal open.
 
-### 4. Send your first task {#dispatch}
+### 4. Send a task {#dispatch}
 
 Open `my-bot` in the Dashboard’s **Overview**. Send the [read-only request above](#first-message). Once you get a reply, refresh the page and check that the conversation is still there.
 

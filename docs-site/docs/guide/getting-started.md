@@ -1,6 +1,7 @@
 ---
 description: 选择桌面应用或命令行，连接第一个编程 Agent，发出一条只读任务并检查回复。
 pageClass: first-agent
+outline: [2, 3]
 ---
 
 <!-- version-claim: package=agent-network channel=latest version=2.3.0-preview.221 -->
@@ -8,7 +9,7 @@ pageClass: first-agent
 
 # 10 分钟跑通第一个节点
 
-让一个 Agent 在项目中找到测试入口，并把文件名和运行命令发给你。选一种方式开始即可。
+选择一种方式，让 Agent 找出项目的测试入口，回复文件名和运行命令。
 
 <div class="start-paths">
   <a href="#desktop"><strong>桌面应用</strong><span>用内置 Hub，在本机启动</span></a>
@@ -47,7 +48,7 @@ anet hub start
 
 Hub 负责转发任务和保存会话。默认地址是 `http://127.0.0.1:9200`。新装时，记下终端里**只显示一次**的 `admin` 随机密码。已有 Hub 请沿用原账号。
 
-### 2. 登录 Dashboard 和 CLI {#login}
+### 2. 登录账号 {#login}
 
 在第二个终端启动 Dashboard，同样保持打开。
 
