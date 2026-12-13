@@ -7,6 +7,7 @@ import {
   describeLargeCodexThread,
   describeLargeCodexThreadBeforeResume,
   findCodexRolloutFile,
+  readCodexRolloutTokenUsage,
   readCodexThreadSize,
 } from "./codex-thread-size-check.js";
 
@@ -64,6 +65,43 @@ describe("#1645 codex thread size before resume", () => {
       const file = join(dir, `rollout-x-${THREAD}.jsonl`); writeFileSync(file, JSON.stringify({ type: "session_meta" }) + "\n");
       expect(readCodexThreadSize(file)!.lastTurnTokens).toBeNull();
       expect(describeLargeCodexThreadBeforeResume(THREAD, { CODEX_HOME: root })).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("readCodexRolloutTokenUsage skips trailing info:null rate-limit frames and extracts full last/total breakdowns", () => {
+    const root = mkdtempSync(join(tmpdir(), "codex-usage-"));
+    try {
+      const dir = join(root, "sessions", "2026", "12", "12");
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, `rollout-2026-12-12T10-00-00-${THREAD}.jsonl`);
+      writeFileSync(file, [
+        JSON.stringify({
+          timestamp: "2026-12-12T10:00:05.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: { input_tokens: 500_000, cached_input_tokens: 450_000, output_tokens: 12_000, reasoning_output_tokens: 800, total_tokens: 512_000 },
+              last_token_usage: { input_tokens: 80_000, cached_input_tokens: 78_000, output_tokens: 400, reasoning_output_tokens: 0, total_tokens: 80_400 },
+              model_context_window: 258_400,
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-12T10:00:06.000Z",
+          type: "event_msg",
+          payload: { type: "token_count", info: null, rate_limits: { primary: { used_percent: 20 } } },
+        }),
+      ].join("\n") + "\n");
+      const usage = readCodexRolloutTokenUsage(file)!;
+      expect(usage.modelContextWindow).toBe(258_400);
+      expect(usage.last?.totalTokens).toBe(80_400);
+      expect(usage.total?.inputTokens).toBe(500_000);
+      expect(usage.total?.cachedInputTokens).toBe(450_000);
+      expect(usage.total?.outputTokens).toBe(12_000);
+      expect(usage.timestamp).toBe("2026-12-12T10:00:05.000Z");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

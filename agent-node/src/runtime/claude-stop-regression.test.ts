@@ -34,6 +34,7 @@ function setup(query: Query) {
     claudeMessageShowsExecutedTool: () => false, isRateLimitOrQuotaError: () => false,
     currentClaudeTimeoutMs: () => 0, currentClaudeHardCapMs: () => 0, CLAUDE_MAX_RETRIES: 2,
     MODEL: "", RUNTIME: "claude", claudeSessionId: "", claudeLoginDead: false,
+    extractClaudeAssistantContextTokens: () => null, recordClaudeContextUsage: noop,
     formatAttemptOutcome: noop, reportTokenUsage: noop, debug: noop,
     log: (line: string) => logs.push(line),
     // Keep the production retry loop, but don't sleep if the regression reappears.
