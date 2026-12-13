@@ -58,21 +58,30 @@ describe("#5367 /api/nodes light lists and private validators", () => {
   const snapshot = {
     role: "node", flags: { opencodeGeneration: "v2", opencodeMode: "copresence" },
     opencode_catalog: ["provider/model"], opencode_catalog_variants: ["provider/model=high"],
-    opencode_agents: ["build"], agy_models: ["model"], opencode_agent_current: "build",
+    opencode_agents: ["build"], agy_models: ["model"],
+    codex_models: ["gpt-6.1-sol"], codex_model_efforts: ["gpt-6.1-sol=low,medium,high,xhigh,max,ultra"],
+    opencode_agent_current: "build",
     opencode_catalog_seen_at: "2026-12-01T12:00:00Z", opencode_agents_seen_at: "2026-12-01T12:00:00Z",
   };
   const insert = (id: string, net: string, snap: unknown) => db.run(
     `INSERT INTO nodes (node_id,node_name,alias,runtime,model,network_id,config_snapshot)
      VALUES (?1,?1,?1,'opencode-sdk','provider/model',?2,?3)`, [id, net, JSON.stringify(snap)]);
 
-  test("light omits exactly four arrays; alias and node_id retain full detail", async () => {
+  test("light omits exactly six catalog arrays; alias and node_id retain full detail", async () => {
     insert("catalog_node", "net_c", snapshot);
     const full = await getJson(path);
     expect(full.status).toBe(200);
     const row = full.body.nodes.find((n: any) => n.node_id === "catalog_node");
     expect(row).not.toHaveProperty("config_snapshot");
     const expected = { ...row };
-    for (const key of ["opencode_catalog", "opencode_catalog_variants", "opencode_agents", "agy_models"] as const) {
+    for (const key of [
+      "opencode_catalog",
+      "opencode_catalog_variants",
+      "opencode_agents",
+      "agy_models",
+      "codex_models",
+      "codex_model_efforts",
+    ] as const) {
       expect(row[key]).toEqual(snapshot[key]);
       delete expected[key];
     }

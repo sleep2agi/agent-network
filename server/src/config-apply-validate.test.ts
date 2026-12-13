@@ -463,8 +463,11 @@ describe("Codex config flags (#815)", () => {
     }, undefined, "codex-app-server")).toBeNull();
   });
   test("modelReasoningEffort invalid enum rejected", () => {
-    expect(validatePatch(undefined, { modelReasoningEffort: "max" }, undefined, "codex-app-server")?.field)
+    expect(validatePatch(undefined, { modelReasoningEffort: "turbo" }, undefined, "codex-app-server")?.field)
       .toBe("flags.modelReasoningEffort");
+    expect(validatePatch(undefined, { modelReasoningEffort: "max" }, undefined, "codex-app-server")).toBeNull();
+    expect(validatePatch(undefined, { modelReasoningEffort: "ultra" }, undefined, "codex-app-server")).toBeNull();
+    expect(validatePatch(undefined, { modelReasoningEffort: "persistent" }, undefined, "codex-app-server")).toBeNull();
   });
   test("codex flags on claude runtime rejected", () => {
     expect(validatePatch(undefined, { modelReasoningEffort: "low" }, undefined, "claude-agent-sdk")?.field)
