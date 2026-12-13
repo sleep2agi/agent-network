@@ -41,6 +41,21 @@ import {
   type ClaudeHubProviderSummary,
 } from "./claude-hub-provider";
 import {
+  CODEX_APP_SERVER_RUNTIME,
+  CODEX_SDK_RUNTIME,
+  CodexHubProviderError,
+  applyCodexHubProvider,
+  normalizeCodexRuntime,
+  readCodexHubProviderState,
+  readCodexNodeRuntime,
+  removeCodexHubProvider,
+  toCodexHubProviderCustomSummary,
+  type CodexHubProviderApplyHint,
+  type CodexHubProviderErrorCode,
+  type CodexHubProviderSummary,
+  type CodexNodeRuntime,
+} from "./codex-hub-provider";
+import {
   executeOpenCodeV2ProviderOp,
   toOpenCodeV2ProviderErrorPayload,
   type OpenCodeV2ProviderCallOptions,
@@ -82,12 +97,24 @@ export interface OpenCodeV2ProviderDispatchDeps {
   onCatalogRefreshed?: (catalog: OpenCodeV2ProviderCatalogSnapshot) => Promise<void> | void;
   /**
    * Optional live `process.env` of the current node process. Only passed to
-   * `applyClaudeHubProvider` / `removeClaudeHubProvider` when targeting self-node
+   * `applyClaudeHubProvider` / `removeClaudeHubProvider` and
+   * `applyCodexHubProvider` / `removeCodexHubProvider` when targeting self-node
    * (NEVER mutated on a `host_supervisor` daemon acting on a child node).
    */
   liveEnv?: NodeJS.ProcessEnv;
   /** Invoked on self-node after `claude-agent-sdk` Hub Provider apply/delete succeeds. */
   onClaudeHubProviderChanged?: (state: ClaudeHubProviderSummary | null) => Promise<void> | void;
+  /** Invoked on self-node after Codex (`codex-app-server` / `codex-sdk`) Hub Provider apply/delete succeeds. */
+  onCodexHubProviderChanged?: (
+    state: CodexHubProviderSummary | null,
+    meta: {
+      op: "apply_hub_provider" | "delete_custom_provider";
+      requestId: string;
+      runtime: CodexNodeRuntime;
+      apply: CodexHubProviderApplyHint;
+      codexHome?: string;
+    },
+  ) => Promise<void> | void;
   /** Optional atomic file writer hook (primarily for rollback tests). */
   writeFileAtomic?: AtomicFileWriter;
   fetchImpl?: typeof fetch;
@@ -194,6 +221,51 @@ function mapClaudeErrorCode(code: ClaudeHubProviderErrorCode): OpenCodeV2Provide
   }
 }
 
+function mapCodexErrorCode(code: CodexHubProviderErrorCode): OpenCodeV2ProviderErrorCode {
+  switch (code) {
+    case "not_found":
+      return "not_found";
+    case "invalid_node_dir":
+      return "invalid_target";
+    case "unsafe_codex_home":
+    case "unsafe_file":
+    case "invalid_config_json":
+    case "invalid_config_toml":
+    case "invalid_secrets_env":
+    case "vault_secret_missing":
+    case "hub_provider_disabled":
+      return "conflict";
+    case "write_failed":
+      return "unavailable";
+    default:
+      return "invalid_params";
+  }
+}
+
+function resolveCodexDispatchRuntime(
+  configRuntime: string | null,
+  selfRuntime?: string,
+): CodexNodeRuntime | null {
+  if (
+    typeof configRuntime === "string"
+    && configRuntime.trim().toLowerCase() === "codex"
+    && normalizeCodexRuntime(selfRuntime) === CODEX_SDK_RUNTIME
+  ) {
+    return CODEX_SDK_RUNTIME;
+  }
+  for (const candidate of [configRuntime, selfRuntime]) {
+    const normalized = normalizeCodexRuntime(candidate);
+    if (normalized) return normalized;
+    if (typeof candidate === "string") {
+      const lower = candidate.trim().toLowerCase();
+      if (lower === "codex-tui" || lower === "codex-appserver") {
+        return CODEX_APP_SERVER_RUNTIME;
+      }
+    }
+  }
+  return null;
+}
+
 function toCustomProviderErrorPayload(
   err: unknown,
   knownSecrets: readonly string[],
@@ -212,6 +284,13 @@ function toCustomProviderErrorPayload(
       message: sanitizeOpenCodeV2ProviderText(err.message, { maxChars: 240, knownSecrets }) || code,
     };
   }
+  if (err instanceof CodexHubProviderError) {
+    const code = mapCodexErrorCode(err.code);
+    return {
+      code,
+      message: sanitizeOpenCodeV2ProviderText(err.message, { maxChars: 240, knownSecrets }) || code,
+    };
+  }
   return toOpenCodeV2ProviderErrorPayload(err, knownSecrets);
 }
 
@@ -221,6 +300,12 @@ const HUB_COMPAT_APPLY_HINT = {
   reason: "opencode_inline_config_and_env_loaded_at_start",
   refreshAction: "refresh_catalog_after_restart",
 } as const;
+
+const CODEX_CONTROLLED_RESTART_HINT: CodexHubProviderApplyHint = {
+  strategy: "controlled_restart",
+  requiresRestart: true,
+  reason: "codex_config_toml_loaded_at_start",
+};
 
 function executeClaudeCustomProviderRequest(
   workDir: string,
@@ -321,6 +406,116 @@ function executeClaudeCustomProviderRequest(
       throw new ClaudeHubProviderError(
         "unsupported_protocol_for_runtime",
         "claude-agent-sdk nodes only support apply_hub_provider with protocol=anthropic-messages",
+      );
+    }
+  }
+}
+
+function executeCodexCustomProviderRequest(
+  workDir: string,
+  runtime: CodexNodeRuntime,
+  payload: OpenCodeV2CustomProviderRequest,
+  opts: {
+    liveEnv?: NodeJS.ProcessEnv;
+    log: (message: string) => void;
+    writeFileAtomic?: AtomicFileWriter;
+  },
+): {
+  data: Record<string, unknown>;
+  notifyChanged: boolean;
+  nextState?: CodexHubProviderSummary | null;
+  applyHint?: CodexHubProviderApplyHint;
+  codexHome?: string;
+} {
+  switch (payload.op) {
+    case "list_custom_providers": {
+      const state = readCodexHubProviderState(workDir, {
+        ...(opts.liveEnv ? { runtimeEnv: opts.liveEnv } : {}),
+      });
+      return {
+        data: {
+          providers: state ? [toCodexHubProviderCustomSummary(state)] : [],
+          runtime,
+          ...(state ? { codexProvider: state } : {}),
+        },
+        notifyChanged: false,
+      };
+    }
+    case "apply_hub_provider": {
+      const rawHub = payload.hubProvider as unknown as Record<string, unknown>;
+      const secretKeyRef =
+        typeof rawHub.secretKeyRef === "string" && rawHub.secretKeyRef.trim()
+          ? rawHub.secretKeyRef.trim()
+          : undefined;
+      const revision =
+        typeof rawHub.revision === "number" && Number.isSafeInteger(rawHub.revision) && rawHub.revision >= 0
+          ? rawHub.revision
+          : undefined;
+      const hasDirectApiKey = typeof payload.apiKey === "string" && payload.apiKey.length > 0;
+      const passApiKey = hasDirectApiKey || !secretKeyRef;
+      const res = applyCodexHubProvider(
+        workDir,
+        {
+          id: payload.hubProvider.id,
+          label: payload.hubProvider.label,
+          protocol: payload.hubProvider.protocol,
+          baseUrl: payload.hubProvider.baseUrl,
+          models: payload.hubProvider.models,
+          ...(secretKeyRef ? { secretKeyRef } : {}),
+          ...(revision !== undefined ? { revision } : {}),
+        },
+        {
+          ...(passApiKey ? { apiKey: payload.apiKey } : {}),
+          ...(opts.liveEnv ? { liveEnv: opts.liveEnv, runtimeEnv: opts.liveEnv } : {}),
+          log: opts.log,
+          ...(opts.writeFileAtomic ? { writeFileAtomic: opts.writeFileAtomic } : {}),
+        },
+      );
+      return {
+        data: {
+          hubProviderId: payload.hubProviderId,
+          provider: toCodexHubProviderCustomSummary(res.provider),
+          created: res.created,
+          ...(res.envWritten ? { envWritten: res.envWritten } : {}),
+          apply: HUB_COMPAT_APPLY_HINT,
+          runtime,
+          codexProvider: res.provider,
+          runtimeApply: res.apply,
+          rotated: res.rotated,
+        },
+        notifyChanged: true,
+        nextState: res.provider,
+        applyHint: res.apply,
+        codexHome: res.codexHome,
+      };
+    }
+    case "delete_custom_provider": {
+      const res = removeCodexHubProvider(workDir, {
+        expectedProviderId: payload.providerID,
+        removeOrphanedSecretEnv: true,
+        ...(opts.liveEnv ? { liveEnv: opts.liveEnv } : {}),
+        log: opts.log,
+        ...(opts.writeFileAtomic ? { writeFileAtomic: opts.writeFileAtomic } : {}),
+      });
+      return {
+        data: {
+          providerID: res.id,
+          deleted: true,
+          removedEnvNames: res.removedEnvNames,
+          apply: HUB_COMPAT_APPLY_HINT,
+          runtime,
+          runtimeApply: CODEX_CONTROLLED_RESTART_HINT,
+          restoredDefaultOpenAiLogin: res.restoredDefaultOpenAiLogin,
+        },
+        notifyChanged: true,
+        nextState: null,
+        applyHint: CODEX_CONTROLLED_RESTART_HINT,
+      };
+    }
+    case "upsert_custom_provider": {
+      throw new CodexHubProviderError(
+        "unsupported_protocol_for_runtime",
+        `${runtime} nodes only support apply_hub_provider with protocol=openai-responses or openai-chat-completions`,
       );
     }
   }
@@ -483,7 +678,11 @@ export async function handleOpenCodeV2ProviderDoorbell(
         return;
       }
       const isSelfTarget = Boolean(targetNodeId && targetNodeId === deps.selfNodeId);
-      const targetRuntime = readClaudeNodeRuntime(workDir) ?? (isSelfTarget ? (deps.selfRuntime ?? null) : null);
+      const configRuntime = readClaudeNodeRuntime(workDir) ?? readCodexNodeRuntime(workDir);
+      const targetRuntime = configRuntime ?? (isSelfTarget ? (deps.selfRuntime ?? null) : null);
+      const codexRuntime = isClaudeAgentSdkRuntime(targetRuntime)
+        ? null
+        : resolveCodexDispatchRuntime(configRuntime, isSelfTarget ? deps.selfRuntime : undefined);
       try {
         if (isClaudeAgentSdkRuntime(targetRuntime)) {
           const claudeRes = executeClaudeCustomProviderRequest(
@@ -502,6 +701,32 @@ export async function handleOpenCodeV2ProviderDoorbell(
               await deps.onClaudeHubProviderChanged(claudeRes.nextState ?? null);
             } catch (e) {
               deps.warn(`[claude-hub-provider] post-change hook failed: ${sanitizeOpenCodeV2ProviderText(e instanceof Error ? e.message : String(e), { knownSecrets })}`);
+            }
+          }
+        } else if (codexRuntime) {
+          const codexRes = executeCodexCustomProviderRequest(
+            workDir,
+            codexRuntime,
+            payload as OpenCodeV2CustomProviderRequest,
+            {
+              liveEnv: isSelfTarget ? deps.liveEnv : undefined,
+              log: deps.log,
+              writeFileAtomic: deps.writeFileAtomic,
+            },
+          );
+          await postAck({ ok: true, data: codexRes.data });
+          deps.log(`[codex-hub-provider] ${payload.op} (${requestId}) succeeded`);
+          if (codexRes.notifyChanged && isSelfTarget && deps.onCodexHubProviderChanged) {
+            try {
+              await deps.onCodexHubProviderChanged(codexRes.nextState ?? null, {
+                op: payload.op as "apply_hub_provider" | "delete_custom_provider",
+                requestId,
+                runtime: codexRuntime,
+                apply: codexRes.applyHint ?? CODEX_CONTROLLED_RESTART_HINT,
+                ...(codexRes.codexHome ? { codexHome: codexRes.codexHome } : {}),
+              });
+            } catch (e) {
+              deps.warn(`[codex-hub-provider] post-change hook failed: ${sanitizeOpenCodeV2ProviderText(e instanceof Error ? e.message : String(e), { knownSecrets })}`);
             }
           }
         } else {
