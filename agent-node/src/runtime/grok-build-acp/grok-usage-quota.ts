@@ -122,7 +122,8 @@ function posFinite(raw: unknown): number | null {
 function normalizeBillingCycle(raw: unknown): GrokBillingCycle | null {
   if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
-  if (norm === "weekly" || norm === "monthly") return norm;
+  if (norm === "weekly" || norm === "usage_period_type_weekly") return "weekly";
+  if (norm === "monthly" || norm === "usage_period_type_monthly") return "monthly";
   return null;
 }
 
@@ -339,15 +340,16 @@ export function buildGrokTurnOkQuotaSignal(nowIso?: string): GrokQuotaSnapshot {
  * Strict defensive parser for structured Grok quota/balance payloads (verified against
  * Grok ACP `_x.ai/billing` -> `/billing?format=credits`, plus generic quota/usage shapes).
  *
- * Supported `_x.ai/billing` fields (both top-level and nested `currentPeriod` / `current_period`):
- *   - `billingCycle`: `"WEEKLY"` | `"MONTHLY"` -> `billing_cycle: "weekly" | "monthly"`
+ * Supported `_x.ai/billing` fields (real live `result.config` envelope, top-level, or nested `currentPeriod`):
+ *   - `config.currentPeriod.type` (`"USAGE_PERIOD_TYPE_WEEKLY"` | `"USAGE_PERIOD_TYPE_MONTHLY"`)
+ *     or `billingCycle` (`"WEEKLY"` | `"MONTHLY"`) -> `billing_cycle: "weekly" | "monthly"`
  *   - `creditUsagePercent`: consumed percentage [0, 100] -> `used_pct` & `remaining_pct = 100 - used_pct`
- *   - `billingPeriodEnd`: ISO-8601 / Unix sec / Unix ms -> `resets_at`
+ *   - `billingPeriodEnd` ?? `currentPeriod.end`: ISO-8601 / Unix sec / Unix ms -> `resets_at`
  *   - `includedUsed` / `totalUsed` + `monthlyLimit` (> 0): unit-independent ratio fallback when
- *     `creditUsagePercent` is absent (never mislabels unit-less credit/cent counters as USD)
+ *     `creditUsagePercent` is absent (never mislabels unit-less credit/cent or `prepaidBalance.val` as USD)
  *
  * Security & honesty invariants:
- *   - Strips all unknown/PII/credential/URL/history fields.
+ *   - Strips all unknown/PII/credential/URL/history/tier fields.
  *   - Drops malformed numeric values (NaN, Infinity, negative, >100%).
  *   - Returns `null` when no valid quota/balance field is present (never fabricates 0%).
  */
@@ -359,7 +361,8 @@ export function parseGrokQuotaPayload(
   const root = asRecord(raw);
   if (!root) return null;
   const unwrapped = asRecord(root.result) ?? root;
-  const obj = asRecord(unwrapped.billing)
+  const obj = asRecord(unwrapped.config)
+    ?? asRecord(unwrapped.billing)
     ?? asRecord(unwrapped.usageLimit)
     ?? asRecord(unwrapped.usage_limit)
     ?? asRecord(unwrapped.planUsage)
@@ -383,7 +386,8 @@ export function parseGrokQuotaPayload(
     return undefined;
   };
 
-  const billingCycle = normalizeBillingCycle(pick("billingCycle", "billing_cycle"));
+  const billingCycle = normalizeBillingCycle(pick("billingCycle", "billing_cycle"))
+    ?? normalizeBillingCycle(period?.type ?? period?.periodType ?? period?.period_type);
 
   const rawRemainingPct = pct(pick("remaining_pct", "remainingPct", "remaining_percent", "remainingPercent"));
   const explicitUsedPct = pct(
@@ -416,12 +420,12 @@ export function parseGrokQuotaPayload(
   const remainingPct = rawRemainingPct ?? (rawUsedPct !== null ? Math.round((100 - rawUsedPct) * 10) / 10 : null);
   const usedPct = rawUsedPct ?? (rawRemainingPct !== null ? Math.round((100 - rawRemainingPct) * 10) / 10 : null);
 
-  // Only populate *_usd from explicitly USD-denominated fields (never mislabel credit/cent counters as USD).
+  // Only populate *_usd from explicitly USD-denominated fields (never mislabel credit/cent/prepaidBalance.val as USD).
   const remainingUsd = nonNegUsd(pick("remaining_usd", "remainingUsd", "balance_usd", "balanceUsd"));
   const limitUsd = nonNegUsd(pick("limit_usd", "limitUsd", "quota_usd", "quotaUsd"));
   const resetsAt = canonicalIso(
     pick("billingPeriodEnd", "billing_period_end", "resets_at", "resetsAt", "reset_at", "resetAt"),
-  );
+  ) ?? canonicalIso(period?.end ?? period?.endAt ?? period?.end_at);
 
   const rawExhausted = pick("balance_exhausted", "balanceExhausted", "exhausted");
   const explicitExhausted = typeof rawExhausted === "boolean" ? rawExhausted : null;

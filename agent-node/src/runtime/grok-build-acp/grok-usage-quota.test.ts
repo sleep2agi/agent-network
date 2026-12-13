@@ -268,4 +268,83 @@ describe("grok-usage-quota: honest balance & quota parsing", () => {
     expect(unknownCycle?.billing_cycle).toBeNull();
     expect(unknownCycle?.remaining_pct).toBe(90);
   });
+
+  test("#6182 parses live grok 1.0.24 _x.ai/billing result.config envelope with USAGE_PERIOD_TYPE_WEEKLY/MONTHLY and currentPeriod.end fallback", () => {
+    // Real live wire capture from grok 1.0.24 (SuperGrok Heavy)
+    const livePayload = {
+      config: {
+        creditUsagePercent: 26,
+        currentPeriod: {
+          type: "USAGE_PERIOD_TYPE_WEEKLY",
+          start: "2026-12-11T16:51:53.865+00:00",
+          end: "2026-12-18T16:51:53.865+00:00",
+        },
+        prepaidBalance: { val: 0 },
+        isUnifiedBillingUser: true,
+        billingPeriodStart: "2026-12-11T16:51:53.865+00:00",
+        billingPeriodEnd: "2026-12-18T16:51:53.865+00:00",
+      },
+      subscription_tier: "SuperGrok Heavy",
+    };
+
+    const parsed = parseGrokQuotaPayload(livePayload, "acp_billing", "2026-12-13T15:30:00.000Z");
+    expect(parsed).toEqual({
+      status: "ok",
+      observed_at: "2026-12-13T15:30:00.000Z",
+      source: "acp_billing",
+      billing_cycle: "weekly",
+      balance_exhausted: false,
+      remaining_pct: 74,
+      used_pct: 26,
+      resets_at: "2026-12-18T16:51:53.865Z",
+      // prepaidBalance.val has unknown units -> MUST stay null (never mislabeled USD)
+      remaining_usd: null,
+      limit_usd: null,
+      detail_code: null,
+    });
+    expect(JSON.stringify(parsed)).not.toContain("SuperGrok");
+    expect(JSON.stringify(parsed)).not.toContain("prepaidBalance");
+
+    // Also works when wrapped in JSON-RPC { result: { config: ... } } with MONTHLY + currentPeriod.end fallback (no billingPeriodEnd)
+    const monthlyFallback = parseGrokQuotaPayload({
+      result: {
+        config: {
+          creditUsagePercent: 42.5,
+          currentPeriod: {
+            type: "usage_period_type_monthly",
+            start: "2026-12-01T00:00:00+00:00",
+            end: "2027-01-01T00:00:00+00:00",
+          },
+          prepaidBalance: { val: 1234 },
+        },
+      },
+    }, "acp_billing", "2026-12-13T15:30:00.000Z");
+    expect(monthlyFallback).toEqual({
+      status: "ok",
+      observed_at: "2026-12-13T15:30:00.000Z",
+      source: "acp_billing",
+      billing_cycle: "monthly",
+      balance_exhausted: false,
+      remaining_pct: 57.5,
+      used_pct: 42.5,
+      resets_at: "2027-01-01T00:00:00.000Z",
+      remaining_usd: null,
+      limit_usd: null,
+      detail_code: null,
+    });
+
+    // When both config.billingPeriodEnd and currentPeriod.end exist, config.billingPeriodEnd wins
+    const endPriority = parseGrokQuotaPayload({
+      config: {
+        creditUsagePercent: 10,
+        billingPeriodEnd: "2026-12-19T00:00:00+00:00",
+        currentPeriod: {
+          type: "USAGE_PERIOD_TYPE_WEEKLY",
+          end: "2026-12-18T00:00:00+00:00",
+        },
+      },
+    }, "acp_billing", "2026-12-13T15:30:00.000Z");
+    expect(endPriority?.resets_at).toBe("2026-12-19T00:00:00.000Z");
+    expect(endPriority?.billing_cycle).toBe("weekly");
+  });
 });
