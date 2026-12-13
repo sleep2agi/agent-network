@@ -3,7 +3,12 @@ import { createServer, type Server } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openSharedV2CommhubMcp, type SharedV2McpHandle } from "./shared-v2-mcp";
+import {
+  openSharedV2CommhubMcp,
+  registerSharedV2DeployBrokerMcp,
+  type SharedV2McpHandle,
+} from "./shared-v2-mcp";
+import { deployBrokerMcpServerName } from "./shared-v2-deploy-broker";
 
 let hub: Server | undefined;
 let proxy: SharedV2McpHandle | undefined;
@@ -105,4 +110,67 @@ test("a bridge that was killed can start again in a workspace that had no OpenCo
   proxy = undefined;
   // There was no file before the bridge: nothing of it may remain.
   for (const name of leftovers) expect(existsSync(join(root, name))).toBe(false);
+});
+
+test("#6188 node-hash key isolation: two nodes sharing the same cwd register distinct anet_deploy_<hash> entries without overwriting or clobbering on close", async () => {
+  root = mkdtempSync(join(tmpdir(), "anet-shared-mcp-broker-"));
+  const workDirA = mkdtempSync(join(tmpdir(), "anet-wd-a-"));
+  const configPath = join(root, "opencode.json");
+  const original = '{"model":"opencode/free"}\n';
+  writeFileSync(configPath, original);
+
+  hub = createServer((_request, response) => response.writeHead(200).end('{"ok":true}'));
+  await new Promise<void>((resolve) => hub!.listen(0, "127.0.0.1", resolve));
+  const address = hub.address();
+  if (!address || typeof address === "string") throw new Error("hub port unavailable");
+  const hubUrl = `http://127.0.0.1:${address.port}/mcp`;
+
+  const nameA = deployBrokerMcpServerName("net_1:node_A");
+  const nameB = deployBrokerMcpServerName("net_1:node_B");
+  expect(nameA).not.toBe(nameB);
+  expect(nameA).toMatch(/^anet_deploy_[a-f0-9]{12}$/);
+  expect(nameB).toMatch(/^anet_deploy_[a-f0-9]{12}$/);
+
+  const regA = { serverName: nameA, url: "http://127.0.0.1:41001/mcp", authorization: "Bearer nonce_node_A_1111" };
+  const regB = { serverName: nameB, url: "http://127.0.0.1:41002/mcp", authorization: "Bearer nonce_node_B_2222" };
+
+  let handleB: Awaited<ReturnType<typeof registerSharedV2DeployBrokerMcp>> | undefined;
+  try {
+    proxy = await openSharedV2CommhubMcp(root, workDirA, hubUrl, "node-a-secret", join(root, "ANET-COMMHUB.md"), {
+      deployBroker: regA,
+    });
+    handleB = registerSharedV2DeployBrokerMcp(root, regB);
+
+    const both = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(both.mcp.servers.commhub.url).toBe(proxy.url);
+    expect(both.mcp.servers[nameA]).toEqual({
+      type: "remote",
+      url: regA.url,
+      oauth: false,
+      headers: { Authorization: regA.authorization },
+    });
+    expect(both.mcp.servers[nameB]).toEqual({
+      type: "remote",
+      url: regB.url,
+      oauth: false,
+      headers: { Authorization: regB.authorization },
+    });
+
+    // Closing Node A surgically removes ONLY Node A's deploy broker key, preserving Node B's entry!
+    await proxy.close();
+    proxy = undefined;
+    const afterAClose = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(afterAClose.mcp?.servers?.[nameA]).toBeUndefined();
+    expect(afterAClose.mcp?.servers?.[nameB]?.url).toBe(regB.url);
+
+    // Closing Node B removes ONLY Node B's entry without touching user fields!
+    await handleB.close();
+    handleB = undefined;
+    const afterBClose = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(afterBClose.mcp?.servers?.[nameB]).toBeUndefined();
+    expect(afterBClose.model).toBe("opencode/free");
+  } finally {
+    await handleB?.close();
+    rmSync(workDirA, { recursive: true, force: true });
+  }
 });

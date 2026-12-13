@@ -834,6 +834,12 @@ export async function openVettedOpenCodeV2Copresence(
     let queuedVariantAt = 0;
     /** 本轮开始时间，只用于日志里的 turn_age_ms；没有轮次时为 null。 */
     let turnStartedAt: number | null = null;
+    /** #6188 — Active node-owned turn bound to this session for Deploy Broker caller verification. */
+    let activeBrokerTurn: { sessionId: string; userMessageId: string } | null = null;
+    const brokerHook = opts.deployBrokerTurnHook;
+    if (shared) {
+      opts.onSharedServerReady?.({ sessionId, serverUrl: url, serverVersion: version, serverPid });
+    }
 
     /** 轮询等待空闲：有上界、可被会话停止打断。返回 true 表示等到了。 */
     const waitUntilIdle = async (o: { isBusy: () => boolean; budgetMs: number }): Promise<boolean> => {
@@ -848,6 +854,7 @@ export async function openVettedOpenCodeV2Copresence(
     const session: OpenCodeCopresenceSession = {
       url,
       sessionId,
+      ...(shared ? { sharedServerMeta: { url, version, pid: serverPid } } : {}),
       ...(shared ? { async forkSession(sourceSessionId: string): Promise<import("./v2-fork").V2ForkResult> {
         // Runtime guard only, not authorization or atomic Server generation pinning.
         if (!shared || !session.isRunning || sourceSessionId !== sessionId) {
@@ -1109,23 +1116,30 @@ export async function openVettedOpenCodeV2Copresence(
           // "queue", never the default "steer": a human turn in progress
           // finishes first and our prompt starts its own segment.
           capacityAttempts: for (;;) {
-          const sseAbort = liveTracker ? new AbortController() : null;
+          const needSseTap = Boolean(liveTracker || brokerHook);
+          const sseAbort = needSseTap ? new AbortController() : null;
           let preSubmitEvents: unknown[] | null = liveTracker ? [] : null;
-          if (liveTracker && sseAbort) {
+          if (needSseTap && sseAbort) {
             void startOpenCodeSseTap({
               url,
               password,
               directory,
               paths: ["/api/event", "/event"],
               onEvent: (raw) => {
-                if (preSubmitEvents) {
-                  if (preSubmitEvents.length < 64) preSubmitEvents.push(raw);
-                } else {
-                  liveTracker.ingestSseEvent(raw);
+                brokerHook?.onSseEvent(raw);
+                if (liveTracker) {
+                  if (preSubmitEvents) {
+                    if (preSubmitEvents.length < 64) preSubmitEvents.push(raw);
+                  } else {
+                    liveTracker.ingestSseEvent(raw);
+                  }
                 }
               },
               signal: sseAbort.signal,
             });
+            if (brokerHook) {
+              await brokerHook.waitForSseReady(250);
+            }
           }
           try {
           const accepted = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/prompt`, {
@@ -1136,6 +1150,8 @@ export async function openVettedOpenCodeV2Copresence(
           if (typeof messageId !== "string" || !/^msg_[A-Za-z0-9]+$/.test(messageId)) {
             throw new Error("OpenCode v2 prompt returned no message id");
           }
+          activeBrokerTurn = { sessionId, userMessageId: messageId };
+          brokerHook?.onTurnStart(activeBrokerTurn);
           if (liveTracker) {
             liveTracker.beginTurn(messageId);
             const buffered = preSubmitEvents ?? [];
@@ -1284,6 +1300,11 @@ export async function openVettedOpenCodeV2Copresence(
           }
           throw new OpenCodeCopresenceTimeoutError("reply", budgetMs);
           } finally {
+            if (activeBrokerTurn) {
+              const ended = activeBrokerTurn;
+              activeBrokerTurn = null;
+              brokerHook?.onTurnEnd(ended);
+            }
             preSubmitEvents = null;
             sseAbort?.abort();
             liveTracker?.reset();
@@ -1332,6 +1353,11 @@ export async function openVettedOpenCodeV2Copresence(
       async close(mode?: { restart?: boolean }) {
         if (closed) return;
         closed = true;
+        if (activeBrokerTurn) {
+          const ended = activeBrokerTurn;
+          activeBrokerTurn = null;
+          brokerHook?.onTurnEnd(ended);
+        }
         clearLaunchHealth();
         clearCatalogEndpoint();
         bridgeClaim?.release();

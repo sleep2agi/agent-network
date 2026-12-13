@@ -6,13 +6,125 @@ import { renameOverExistingSync } from "../../shared/windows-rename-retry";
 import { basename, dirname, join, resolve } from "node:path";
 import { installSharedV2RegistryPlugin } from "./v2-readiness";
 import { sameWorkspacePath } from "./workspace-path";
+import {
+  DEPLOY_BROKER_MCP_SERVER_NAME_RE,
+  type SharedV2DeployBrokerMcpRegistration,
+} from "./shared-v2-deploy-broker";
 
 /** Windows editors and PowerShell 5.1 save UTF-8 with a byte-order mark; JSON.parse rejects it. */
 const parseJsonFile = (bytes: Buffer) => JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
 
+const LOOPBACK_MCP_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/mcp$/;
+const BEARER_NONCE_RE = /^Bearer [A-Za-z0-9_-]+$/;
+
+function isLoopbackBridgeMcpEntry(entry: any): boolean {
+  return Boolean(
+    entry
+    && typeof entry === "object"
+    && entry.type === "remote"
+    && typeof entry.url === "string"
+    && LOOPBACK_MCP_URL_RE.test(entry.url)
+    && typeof entry.headers?.Authorization === "string"
+    && BEARER_NONCE_RE.test(entry.headers.Authorization),
+  );
+}
+
+function validateDeployBrokerRegistration(reg: SharedV2DeployBrokerMcpRegistration): void {
+  if (!DEPLOY_BROKER_MCP_SERVER_NAME_RE.test(reg.serverName)) {
+    throw new Error(`Invalid deploy broker MCP server name: ${reg.serverName}`);
+  }
+  if (!LOOPBACK_MCP_URL_RE.test(reg.url) || !BEARER_NONCE_RE.test(reg.authorization)) {
+    throw new Error("Shared V2 deploy broker registration requires a loopback /mcp URL and Bearer nonce");
+  }
+}
+
+function atomicWriteConfigFile(configPath: string, content: Buffer, mode = 0o600): void {
+  const temporary = `${configPath}.anet-${process.pid}-${randomBytes(6).toString("hex")}`;
+  writeFileSync(temporary, content, { flag: "wx", mode: 0o600 });
+  renameOverExistingSync(temporary, configPath);
+  chmodSync(configPath, mode);
+}
+
+export interface SharedV2McpOptions {
+  /** Optional node-hash-isolated Deploy Broker MCP server registered alongside `commhub` (#6188). */
+  deployBroker?: SharedV2DeployBrokerMcpRegistration;
+}
+
 export interface SharedV2McpHandle {
   url: string;
+  deployBrokerServerName?: string;
   close(): Promise<void>;
+}
+
+export interface SharedV2DeployBrokerRegistrationHandle {
+  readonly serverName: string;
+  readonly url: string;
+  close(): Promise<void>;
+}
+
+/**
+ * Surgically register ONE node-hash-isolated Deploy Broker MCP entry
+ * (`anet_deploy_<12hex>`) in `<cwd>/opencode.json` without touching `commhub`,
+ * user-defined MCP entries, or sibling nodes' `anet_deploy_<otherHash>` entries.
+ * Safe for multiple shared OpenCode V2 nodes sharing the same `cwd` (#6188).
+ */
+export function registerSharedV2DeployBrokerMcp(
+  cwd: string,
+  registration: SharedV2DeployBrokerMcpRegistration,
+): SharedV2DeployBrokerRegistrationHandle {
+  validateDeployBrokerRegistration(registration);
+  const configPath = join(cwd, "opencode.json");
+  const existedBefore = existsSync(configPath);
+  const mode = existedBefore ? statSync(configPath).mode & 0o777 : 0o600;
+  const config = existedBefore ? parseJsonFile(readFileSync(configPath)) : {};
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("Workspace opencode.json must be a JSON object");
+  }
+  const prior = config.mcp?.servers?.[registration.serverName];
+  if (prior && !isLoopbackBridgeMcpEntry(prior)) {
+    throw new Error(`Workspace already defines non-bridge MCP server ${registration.serverName}`);
+  }
+  config.mcp = {
+    ...(config.mcp ?? {}),
+    servers: {
+      ...(config.mcp?.servers ?? {}),
+      [registration.serverName]: {
+        type: "remote",
+        url: registration.url,
+        oauth: false,
+        headers: { Authorization: registration.authorization },
+      },
+    },
+  };
+  atomicWriteConfigFile(configPath, Buffer.from(`${JSON.stringify(config, null, 2)}\n`), 0o600);
+  let closed = false;
+  return {
+    serverName: registration.serverName,
+    url: registration.url,
+    async close() {
+      if (closed) return;
+      closed = true;
+      if (!existsSync(configPath)) return;
+      let live: any;
+      try {
+        live = parseJsonFile(readFileSync(configPath));
+      } catch {
+        return;
+      }
+      const entry = live?.mcp?.servers?.[registration.serverName];
+      if (!entry || entry.url !== registration.url || entry.headers?.Authorization !== registration.authorization) {
+        return;
+      }
+      delete live.mcp.servers[registration.serverName];
+      if (Object.keys(live.mcp.servers).length === 0) delete live.mcp.servers;
+      if (Object.keys(live.mcp).length === 0) delete live.mcp;
+      if (!existedBefore && Object.keys(live).length === 0) {
+        rmSync(configPath, { force: true });
+      } else {
+        atomicWriteConfigFile(configPath, Buffer.from(`${JSON.stringify(live, null, 2)}\n`), mode);
+      }
+    },
+  };
 }
 
 /** The bridge owns the Hub token; a shared OpenCode process only sees this
@@ -23,7 +135,10 @@ export async function openSharedV2CommhubMcp(
   hubUrl: string,
   hubToken: string,
   instructionPath: string,
+  opts?: SharedV2McpOptions,
 ): Promise<SharedV2McpHandle> {
+  const deployBroker = opts?.deployBroker;
+  if (deployBroker) validateDeployBrokerRegistration(deployBroker);
   const upstream = new URL(hubUrl);
   if (!["http:", "https:"].includes(upstream.protocol) || upstream.username || upstream.password || !hubToken) {
     throw new Error("Shared OpenCode MCP requires a credential-free Hub URL and node token");
@@ -69,11 +184,16 @@ export async function openSharedV2CommhubMcp(
     const edited = parseJsonFile(current);
     const priorMcp = edited.mcp?.servers?.commhub;
     if (priorMcp) {
-      if (priorMcp.type !== "remote" || !/^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(priorMcp.url)
-        || !/^Bearer [A-Za-z0-9_-]+$/.test(priorMcp.headers?.Authorization ?? "")) {
+      if (!isLoopbackBridgeMcpEntry(priorMcp)) {
         throw new Error("Workspace CommHub MCP changed outside the bridge; refusing to replace it");
       }
       delete edited.mcp.servers.commhub;
+      if (deployBroker && edited.mcp?.servers?.[deployBroker.serverName]) {
+        if (!isLoopbackBridgeMcpEntry(edited.mcp.servers[deployBroker.serverName])) {
+          throw new Error(`Workspace deploy broker MCP ${deployBroker.serverName} changed outside the bridge; refusing to replace it`);
+        }
+        delete edited.mcp.servers[deployBroker.serverName];
+      }
       if (Object.keys(edited.mcp.servers).length === 0) delete edited.mcp.servers;
       if (Object.keys(edited.mcp).length === 0) delete edited.mcp;
       if (Array.isArray(edited.instructions)) {
@@ -102,12 +222,45 @@ export async function openSharedV2CommhubMcp(
     const config = original ? parseJsonFile(original) : {};
     if (config.mcp?.servers?.commhub) throw new Error("Workspace already defines a CommHub MCP server");
     if (config.plugins !== undefined && !Array.isArray(config.plugins)) throw new Error("Workspace OpenCode plugins must be an array");
+    if (deployBroker && config.mcp?.servers?.[deployBroker.serverName]
+      && !isLoopbackBridgeMcpEntry(config.mcp.servers[deployBroker.serverName])) {
+      throw new Error(`Workspace already defines non-bridge MCP server ${deployBroker.serverName}`);
+    }
     if (!existsSync(backupPath)) writeFileSync(backupPath, original ?? Buffer.alloc(0), { flag: "wx", mode: 0o600 });
+    // Preserve any sibling nodes' isolated `anet_deploy_<otherHash>` entries currently on disk.
+    const siblingDeployServers: Record<string, unknown> = {};
+    if (current) {
+      try {
+        const live = parseJsonFile(current);
+        const liveServers = live?.mcp?.servers;
+        if (liveServers && typeof liveServers === "object") {
+          for (const [key, value] of Object.entries(liveServers)) {
+            if (
+              DEPLOY_BROKER_MCP_SERVER_NAME_RE.test(key)
+              && key !== deployBroker?.serverName
+              && isLoopbackBridgeMcpEntry(value)
+              && !config.mcp?.servers?.[key]
+            ) {
+              siblingDeployServers[key] = value;
+            }
+          }
+        }
+      } catch { /* ignore malformed live config handled above */ }
+    }
     config.mcp = {
       ...(config.mcp ?? {}),
       servers: {
         ...(config.mcp?.servers ?? {}),
+        ...siblingDeployServers,
         commhub: { type: "remote", url, oauth: false, headers: { Authorization: `Bearer ${nonce}` } },
+        ...(deployBroker ? {
+          [deployBroker.serverName]: {
+            type: "remote",
+            url: deployBroker.url,
+            oauth: false,
+            headers: { Authorization: deployBroker.authorization },
+          },
+        } : {}),
       },
     };
     config.permissions = [
@@ -118,10 +271,7 @@ export async function openSharedV2CommhubMcp(
     config.instructions = [...(config.instructions ?? []), instructionPath];
     config.plugins = [...(config.plugins ?? []), { package: pluginDirectory }];
     installed = Buffer.from(`${JSON.stringify(config, null, 2)}\n`);
-    const temporary = `${configPath}.anet-${process.pid}-${randomBytes(6).toString("hex")}`;
-    writeFileSync(temporary, installed, { flag: "wx", mode: 0o600 });
-    renameOverExistingSync(temporary, configPath);
-    chmodSync(configPath, 0o600);
+    atomicWriteConfigFile(configPath, installed, 0o600);
     writeFileSync(installedHashPath, createHash("sha256").update(installed).digest("hex"), { mode: 0o600 });
   } catch (error) {
     server.close();
@@ -129,22 +279,41 @@ export async function openSharedV2CommhubMcp(
   }
   return {
     url,
+    ...(deployBroker ? { deployBrokerServerName: deployBroker.serverName } : {}),
     async close() {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();
       });
-      if (!installed || !existsSync(configPath) || !readFileSync(configPath).equals(installed)) return;
-      if (original) {
-        const temporary = `${configPath}.anet-restore-${process.pid}`;
-        writeFileSync(temporary, original, { flag: "wx", mode: 0o600 });
-        renameOverExistingSync(temporary, configPath);
-        chmodSync(configPath, mode);
-      } else {
-        rmSync(configPath);
+      if (!installed || !existsSync(configPath)) return;
+      const onDisk = readFileSync(configPath);
+      if (onDisk.equals(installed)) {
+        if (original) {
+          const temporary = `${configPath}.anet-restore-${process.pid}`;
+          writeFileSync(temporary, original, { flag: "wx", mode: 0o600 });
+          renameOverExistingSync(temporary, configPath);
+          chmodSync(configPath, mode);
+        } else {
+          rmSync(configPath);
+        }
+        rmSync(backupPath, { force: true });
+        rmSync(installedHashPath, { force: true });
+        return;
       }
-      rmSync(backupPath, { force: true });
-      rmSync(installedHashPath, { force: true });
+      // If another sibling node modified opencode.json (e.g. registered its own `anet_deploy_<otherHash>`),
+      // surgically remove ONLY our own deployBroker entry without disturbing sibling or user edits.
+      if (deployBroker) {
+        try {
+          const live = parseJsonFile(onDisk);
+          const ownBroker = live?.mcp?.servers?.[deployBroker.serverName];
+          if (ownBroker && ownBroker.url === deployBroker.url && ownBroker.headers?.Authorization === deployBroker.authorization) {
+            delete live.mcp.servers[deployBroker.serverName];
+            if (Object.keys(live.mcp.servers).length === 0) delete live.mcp.servers;
+            if (Object.keys(live.mcp).length === 0) delete live.mcp;
+            atomicWriteConfigFile(configPath, Buffer.from(`${JSON.stringify(live, null, 2)}\n`), mode);
+          }
+        } catch { /* leave user-edited file untouched */ }
+      }
     },
   };
 }
