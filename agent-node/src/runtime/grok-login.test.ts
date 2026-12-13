@@ -194,7 +194,7 @@ describe("#6175 grok-login masking & read-only auth state probe", () => {
       account: null,
     });
 
-    // 6. API key in auth.json -> logged_in with null account, never exposes key
+    // 6. API key in auth.json (both top-level & grok 1.0.112 `xai::api_key` scope) -> logged_in with null account
     const apiKeyRes = extractGrokAuthState(
       JSON.stringify({ XAI_API_KEY: "xai-live-secret-api-key-1234567890" }),
       { nowMs: FIXED_NOW_MS },
@@ -202,7 +202,50 @@ describe("#6175 grok-login masking & read-only auth state probe", () => {
     expect(apiKeyRes).toEqual({ state: "logged_in", account: null });
     expect(JSON.stringify(apiKeyRes)).not.toContain("xai-live");
 
-    // 7. Corrupt / empty / non-credential JSON -> fail-closed needs_login
+    const scopedApiKeyRes = extractGrokAuthState(
+      JSON.stringify({
+        "xai::api_key": {
+          key: "xai-scoped-secret-api-key-9876543210",
+          auth_mode: "api_key",
+        },
+      }),
+      { nowMs: FIXED_NOW_MS },
+    );
+    expect(scopedApiKeyRes).toEqual({ state: "logged_in", account: null });
+    expect(JSON.stringify(scopedApiKeyRes)).not.toContain("xai-scoped");
+
+    // 7. grok 1.0.112 OIDC scope using `key` bearer token + `auth_mode: "oauth2"` + `email` + `expires_at`
+    const grok112KeyJwt = makeFakeJwt({ exp: futureExp, email: "grok112user@x.ai" }, "GROK112_KEY_SIG");
+    const grok112KeyEntry = extractGrokAuthState(
+      JSON.stringify({
+        "https://accounts.x.ai::grok-cli": {
+          key: grok112KeyJwt,
+          auth_mode: "oauth2",
+          email: "grok112user@x.ai",
+          expires_at: "2026-12-20T00:00:00Z",
+        },
+      }),
+      { nowMs: FIXED_NOW_MS },
+    );
+    expect(grok112KeyEntry).toEqual({ state: "logged_in", account: "gro***er@x.ai" });
+    expect(JSON.stringify(grok112KeyEntry)).not.toContain("GROK112_KEY_SIG");
+    expect(JSON.stringify(grok112KeyEntry)).not.toContain("grok112user@x.ai");
+
+    // 8. Legacy deprecated `web_login` token (rejected by grok 1.0.112) MUST fail closed to needs_login
+    expect(
+      extractGrokAuthState(
+        JSON.stringify({
+          "https://accounts.x.ai::legacy": {
+            key: "legacy-web-login-token",
+            auth_mode: "web_login",
+            email: "legacy@x.ai",
+          },
+        }),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toEqual({ state: "needs_login", account: null });
+
+    // 9. Corrupt / empty / non-credential JSON -> fail-closed needs_login
     for (const bad of ["{not json", "[]", "{}", JSON.stringify({ "https://accounts.x.ai::c": { unrelated: 1 } })]) {
       expect(extractGrokAuthState(bad, { nowMs: FIXED_NOW_MS })).toEqual({ state: "needs_login", account: null });
     }
@@ -290,7 +333,7 @@ describe("#6175 grok-login masking & read-only auth state probe", () => {
 });
 
 describe("#6175 Grok Device Code URL allowlist & mutation defenses", () => {
-  test("accepts real grok 1.0.24 parameterized URL, bare URL, ANSI escapes, and 1–3 hyphen codes", () => {
+  test("accepts real grok 1.0.24 & 1.0.112 parameterized URL, bare URL, ANSI escapes, and 1–3 hyphen codes", () => {
     expect(VALID_GROK_DEVICE_CODE_RE.test("ABCD-EFGH")).toBe(true);
     expect(VALID_GROK_DEVICE_CODE_RE.test("ABCD-12345")).toBe(true);
     expect(VALID_GROK_DEVICE_CODE_RE.test("ABCD-EFGH-IJKL")).toBe(true);
@@ -299,7 +342,30 @@ describe("#6175 Grok Device Code URL allowlist & mutation defenses", () => {
     expect(VALID_GROK_DEVICE_CODE_RE.test("abcd-efgh")).toBe(false);
     expect(VALID_GROK_DEVICE_CODE_RE.test("AAAA-BBBB-CCCC-DDDD-EEEE")).toBe(false);
 
-    // 1. Real grok 1.0.24 style output with user_code query param + matching standalone code + ANSI
+    // 1. Exact captured stderr output of `grok 1.0.112 (87734434fd21) login --device-auth`
+    const grok112RealOutput = [
+      "",
+      "To sign in, open this URL in your browser:",
+      "",
+      "  https://accounts.x.ai/oauth2/device?user_code=XZMS-GHR8",
+      "",
+      "  (Could not open browser automatically — open the URL above manually.)",
+      "",
+      "Confirm this code in your browser:",
+      "",
+      "  XZMS-GHR8",
+      "",
+      "\u001b[90mOnly continue with a code you requested. Don't share it with anyone.\u001b[0m",
+      "",
+      "Waiting for authorization...",
+      "",
+    ].join("\n");
+    expect(parseGrokDeviceCodeOutput(grok112RealOutput)).toEqual({
+      verificationUrl: `${GROK_DEVICE_VERIFICATION_BASE_URL}?user_code=XZMS-GHR8`,
+      userCode: "XZMS-GHR8",
+    });
+
+    // 2. Real grok 1.0.24 style output with user_code query param + matching standalone code + ANSI
     const grokRealOutput = [
       "To authenticate, open this URL in your browser:",
       "  \u001b[36mhttps://accounts.x.ai/oauth2/device?user_code=K7M2-9P4Q\u001b[0m",
@@ -311,7 +377,7 @@ describe("#6175 Grok Device Code URL allowlist & mutation defenses", () => {
       userCode: "K7M2-9P4Q",
     });
 
-    // 2. Parameterized URL alone (without separate code line)
+    // 3. Parameterized URL alone (without separate code line)
     expect(
       parseGrokDeviceCodeOutput("Open https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234-5678.\n"),
     ).toEqual({
@@ -319,7 +385,7 @@ describe("#6175 Grok Device Code URL allowlist & mutation defenses", () => {
       userCode: "WXYZ-1234-5678",
     });
 
-    // 3. Bare URL + standalone or inline code (including prose containing lowercase hyphenated words before code)
+    // 4. Bare URL + standalone or inline code (including prose containing lowercase hyphenated words before code)
     expect(
       parseGrokDeviceCodeOutput(
         "Visit https://accounts.x.ai/oauth2/device and enter one-time code: QWER-TYUI-OPAS\n",
@@ -462,9 +528,9 @@ describe("#6175 createGrokLoginManager single-node Device Code controller", () =
       spawnImpl: ((cmd: string, args: readonly string[], opts: any) => {
         spawned.push({ cmd, args, opts });
         queueMicrotask(() => {
-          // Split across chunks right inside the query parameter
-          child.stdout.emit("data", Buffer.from("Open https://accounts.x.ai/oauth2/device?user_code=WXYZ-"));
-          child.stdout.emit("data", Buffer.from("9876\n"));
+          // Split across chunks on stderr (exact channel used by grok 1.0.112) right inside query parameter
+          child.stderr.emit("data", Buffer.from("To sign in, open this URL in your browser:\n\n  https://accounts.x.ai/oauth2/device?user_code=WXYZ-"));
+          child.stderr.emit("data", Buffer.from("9876\n\nConfirm this code in your browser:\n\n  WXYZ-9876\n"));
         });
         return child as unknown as ChildProcess;
       }) as any,

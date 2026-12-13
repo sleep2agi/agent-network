@@ -1,5 +1,6 @@
 // #6175 — Read-only masked Grok login state probe + single-node isolated
-// `grok login --device-auth` controller for `grok-build-acp` / `grok-build-cli` nodes.
+// `grok login --device-auth` controller for `grok-build-acp` / `grok-build-cli` nodes
+// (verified on both `grok 1.0.24` and latest `grok 1.0.112 (87734434fd21)`).
 //
 // Security boundaries (aligned with #6131 `codex-login.ts` and `grok-child-env.ts`):
 //   1. Reads ONLY this node's own private `GROK_HOME/auth.json` (regular non-symlink
@@ -133,7 +134,17 @@ function hasNonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.trim() !== "";
 }
 
-function extractEntryTokens(obj: Record<string, unknown>): {
+function isLegacyWebLoginEntry(scopeKey: string, obj: Record<string, unknown>): boolean {
+  if (scopeKey.trim().toLowerCase() === "web_login") return true;
+  return typeof obj.auth_mode === "string" && obj.auth_mode.trim().toLowerCase() === "web_login";
+}
+
+function isApiKeyScopeEntry(scopeKey: string, obj: Record<string, unknown>): boolean {
+  if (scopeKey.trim().toLowerCase() === "xai::api_key") return true;
+  return typeof obj.auth_mode === "string" && obj.auth_mode.trim().toLowerCase() === "api_key";
+}
+
+function extractEntryTokens(obj: Record<string, unknown>, opts: { allowKeyField?: boolean } = {}): {
   accessToken: string | null;
   refreshToken: string | null;
   idToken: string | null;
@@ -143,7 +154,9 @@ function extractEntryTokens(obj: Record<string, unknown>): {
     ? obj.access_token
     : hasNonEmptyString(obj.accessToken)
       ? obj.accessToken
-      : null;
+      : opts.allowKeyField && hasNonEmptyString(obj.key)
+        ? obj.key
+        : null;
   const refreshToken = hasNonEmptyString(obj.refresh_token)
     ? obj.refresh_token
     : hasNonEmptyString(obj.refreshToken)
@@ -192,15 +205,26 @@ function extractMaskedAccountFromContainer(
   return null;
 }
 
-function selectActiveOAuthContainer(root: Record<string, unknown>): Record<string, unknown> | null {
-  // 1. Grok Build CLI OIDC scope map: { "https://accounts.x.ai::<client_id>": { access_token, ... } }
+function selectActiveOAuthContainer(root: Record<string, unknown>): {
+  entry: Record<string, unknown>;
+  allowKeyField: boolean;
+} | null {
+  // 1. Grok Build CLI OIDC/OAuth2 scope map (`grok 1.0.24` & `1.0.112`):
+  //    `{ "https://accounts.x.ai::<client_id>": { key, refresh_token, email, expires_at, auth_mode } }`
+  //    Explicitly ignores deprecated `web_login` entries (rejected by `grok 1.0.112`) and `xai::api_key`.
   const oidcEntries = Object.entries(root)
-    .filter(([k, v]) => k.startsWith("http") && k.includes("::") && isPlainObject(v))
+    .filter(([k, v]) =>
+      k.startsWith("http")
+      && k.includes("::")
+      && isPlainObject(v)
+      && !isLegacyWebLoginEntry(k, v)
+      && !isApiKeyScopeEntry(k, v),
+    )
     .map(([k, v]) => [k, v as Record<string, unknown>] as const);
   if (oidcEntries.length > 0) {
     const scored = oidcEntries
       .map(([k, v]) => {
-        const t = extractEntryTokens(v);
+        const t = extractEntryTokens(v, { allowKeyField: true });
         const hasCred = Boolean(t.accessToken || t.refreshToken || t.idToken);
         const isXai = /^https:\/\/(?:accounts|auth)\.x\.ai\b/i.test(k);
         return { v, hasCred, isXai };
@@ -208,21 +232,38 @@ function selectActiveOAuthContainer(root: Record<string, unknown>): Record<strin
       .filter((x) => x.hasCred);
     if (scored.length > 0) {
       const preferred = scored.find((x) => x.isXai) ?? scored[0]!;
-      return preferred.v;
+      return { entry: preferred.v, allowKeyField: true };
     }
   }
 
   // 2. Nested `tokens` object: { tokens: { access_token, refresh_token, id_token, ... } }
-  if (isPlainObject(root.tokens)) {
+  if (isPlainObject(root.tokens) && !isLegacyWebLoginEntry("tokens", root.tokens) && !isApiKeyScopeEntry("tokens", root.tokens)) {
     const t = extractEntryTokens(root.tokens);
-    if (t.accessToken || t.refreshToken || t.idToken) return root.tokens;
+    if (t.accessToken || t.refreshToken || t.idToken) return { entry: root.tokens, allowKeyField: false };
   }
 
   // 3. Flat top-level OAuth fields: { access_token, refresh_token, id_token, ... }
-  const flat = extractEntryTokens(root);
-  if (flat.accessToken || flat.refreshToken || flat.idToken) return root;
+  if (!isLegacyWebLoginEntry("", root) && !isApiKeyScopeEntry("", root)) {
+    const flat = extractEntryTokens(root);
+    if (flat.accessToken || flat.refreshToken || flat.idToken) return { entry: root, allowKeyField: false };
+  }
 
   return null;
+}
+
+function hasScopedApiKeyCredential(root: Record<string, unknown>): boolean {
+  // Top-level API key fields
+  if ([root.XAI_API_KEY, root.GROK_API_KEY, root.api_key, root.apiKey].some(hasNonEmptyString)) {
+    return true;
+  }
+  // `grok 1.0.112` `auth.json` `"xai::api_key"` scope (or any `auth_mode: "api_key"` scope with a non-empty `key`)
+  for (const [k, v] of Object.entries(root)) {
+    if (!isPlainObject(v) || !isApiKeyScopeEntry(k, v)) continue;
+    if ([v.key, v.api_key, v.apiKey, v.XAI_API_KEY, v.GROK_API_KEY].some(hasNonEmptyString)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Pure parser: classify a node's Grok `auth.json` into three login states + source-masked account. */
@@ -244,10 +285,10 @@ export function extractGrokAuthState(
     return { state: "needs_login", account: null };
   }
 
-  const oauthEntry = selectActiveOAuthContainer(parsed);
-  if (oauthEntry) {
-    const tokens = extractEntryTokens(oauthEntry);
-    const account = extractMaskedAccountFromContainer(oauthEntry, parsed, tokens);
+  const selected = selectActiveOAuthContainer(parsed);
+  if (selected) {
+    const tokens = extractEntryTokens(selected.entry, { allowKeyField: selected.allowKeyField });
+    const account = extractMaskedAccountFromContainer(selected.entry, parsed, tokens);
     const accessPayload = decodeJwtPayload(tokens.accessToken);
     const jwtExpMs = parseExpiryMs(accessPayload?.exp);
     const expiryMs = tokens.explicitExpiryMs ?? jwtExpMs;
@@ -256,9 +297,9 @@ export function extractGrokAuthState(
     return { state: isExpired ? "expired" : "logged_in", account };
   }
 
-  // API-key fallback inside auth.json -> logged_in with null account (never exposes/masks API key).
-  const hasApiKey = [parsed.XAI_API_KEY, parsed.GROK_API_KEY, parsed.api_key, parsed.apiKey].some(hasNonEmptyString);
-  if (hasApiKey) {
+  // API-key fallback inside auth.json (`xai::api_key` scope or top-level key) ->
+  // logged_in with null account (never exposes/masks API key).
+  if (hasScopedApiKeyCredential(parsed)) {
     return {
       state: opts.modelAuthState === "expired" ? "expired" : "logged_in",
       account: null,
