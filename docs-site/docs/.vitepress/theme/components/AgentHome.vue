@@ -116,13 +116,26 @@ function tryDemo() {
       <div><small>{{ tr('开始使用','Get started') }}</small><h2>{{ tr('从第一个 Agent 开始','Connect your first agent') }}</h2>
         <p>{{ tr('在桌面端登录已有的模型服务，或者使用 CLI 把开发机接入网络。','Sign in to your existing provider on desktop or use the CLI to connect a development server.') }}</p>
         <div class="choices"><a class="solid" :href="url('/download')">{{ tr('下载客户端','Download app') }} ↓</a><a :href="url('/guide/install')">{{ tr('安装 CLI','Install CLI') }} →</a></div>
-        <div class="more"><a :href="repo">GitHub ↗</a><a :href="url('/changelog')">{{ tr('更新日志','Changelog') }}</a><a :href="url('/enterprise')">{{ tr('企业私有化','Enterprise') }}</a></div>
+        <div class="more"><a :href="repo">GitHub ↗</a><a :href="url('/changelog')">{{ tr('更新日志','Changelog') }}</a><a :href="url('/community')">{{ tr('社区','Community') }}</a><a :href="url('/privacy')">{{ tr('隐私政策','Privacy') }}</a></div>
       </div>
-      <figure><video controls playsinline preload="none" poster="/intro/anet-intro-v6-cover.jpg" :aria-label="tr('产品介绍','Product tour')" src="/intro/anet-intro-v6.mp4"/>
+      <figure><video controls playsinline preload="none" poster="/network/tour.svg" :aria-label="tr('产品介绍','Product tour')" src="/intro/anet-intro-v6.mp4"/>
         <figcaption>{{ tr('48 秒产品介绍 · 片中数据截至 2026 年 11 月 15 日','48-second tour · Figures as of November 15, 2026') }}</figcaption></figure>
     </section>
   </main>
 </template>
+
+<style>
+/* Keep the documentation nav accessible on tablets; secondary links are in the footer. */
+@media (min-width:768px) and (max-width:1150px){
+  .Layout:has(.network) .VPNavBarMenu > a:is([href$="/community"],[href$="/privacy"]){display:none}
+  .Layout:has(.network) .VPNavBarMenu > a,.Layout:has(.network) .VPNavBarMenuGroup > button{padding-inline:7px}
+}
+@media (min-width:768px) and (max-width:925px){
+  .Layout:has(.network) .VPNavBarSearch .DocSearch-Button-Placeholder,
+  .Layout:has(.network) .VPNavBarSearch .DocSearch-Button-Keys,
+  .Layout:has(.network) .VPNavBarMenu > a[href$="/enterprise"]{display:none}
+}
+</style>
 
 <style scoped>
 .network{--sky:#77bcff;--ink:#070e1c;--soft:#b3c4de;--edge:#ffffff21;--dim:var(--vp-c-text-2);color:var(--vp-c-text-1);font-family:Inter,system-ui,sans-serif}

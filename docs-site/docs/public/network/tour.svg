@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450">
+  <defs>
+    <linearGradient id="a"><stop stop-color="#82adff"/><stop offset="1" stop-color="#65efde"/></linearGradient>
+    <radialGradient id="b" r="68%"><stop stop-color="#143974"/><stop offset="1" stop-color="#040915"/></radialGradient>
+  </defs>
+  <rect width="800" height="450" fill="url(#b)"/>
+  <g stroke="url(#a)" fill="none" opacity=".35">
+    <ellipse cx="400" cy="210" rx="448" ry="110" transform="rotate(-16 400 210)"/>
+    <ellipse cx="400" cy="210" rx="397" ry="126" transform="rotate(-9 400 210)"/>
+    <ellipse cx="400" cy="210" rx="486" ry="106" transform="rotate(16 400 210)"/>
+    <circle cx="400" cy="210" r="188" stroke-dasharray="2 7"/>
+  </g>
+  <path d="M332 221 368 101 404 221V101L468 221V101" fill="none" stroke="url(#a)" stroke-width="19" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="400" y="304" text-anchor="middle" font-family="system-ui,sans-serif" font-size="47" font-weight="700" fill="white">Agent Network</text>
+</svg>
