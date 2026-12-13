@@ -1,105 +1,83 @@
 <div align="center">
 
-<a href="https://anet.sh">
-  <img src="docs/assets/readme/hero-zh.jpg" alt="Agent Network —— 私有化跨机器多运行时 AI 工程军团，串联 Claude Code、Codex、OpenCode、Grok 与 Antigravity" width="100%">
-</a>
+<a href="https://www.anet.sh/"><img src="docs/assets/readme/handoff-zh.svg" width="100%" alt="Agent Network: 一个人，一支 Agent 军团" /></a>
 
-<p>
-  <a href="https://www.anet.sh/download"><img alt="桌面版发布" src="https://img.shields.io/github/v/release/sleep2agi/agent-network-app?display_name=release&label=Download&color=0969da&style=for-the-badge&labelColor=0d1117"></a>
-  <a href="https://www.npmjs.com/package/@sleep2agi/agent-network"><img alt="npm" src="https://img.shields.io/npm/v/@sleep2agi/agent-network?label=npm&color=0969da&style=for-the-badge&labelColor=0d1117"></a>
-  <a href="https://www.anet.sh/download"><img alt="全端支持" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Win%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-0891b2?style=for-the-badge&labelColor=0d1117"></a>
-  <a href="./LICENSE"><img alt="许可证" src="https://img.shields.io/badge/License-Apache_2.0-2ea043?style=for-the-badge&labelColor=0d1117"></a>
-  <a href="https://github.com/sleep2agi/agent-network/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/sleep2agi/agent-network?color=eab308&style=for-the-badge&labelColor=0d1117"></a>
-  <a href="./CONTRIBUTING.md"><img alt="欢迎 PR" src="https://img.shields.io/badge/PRs-Welcome-8957e5?style=for-the-badge&labelColor=0d1117"></a>
-</p>
+<a href="./README.md">English</a> · <strong>简体中文</strong>
 
-<p><a href="./README.md">English</a> · <strong>简体中文</strong></p>
+<strong><a href="https://www.anet.sh/download">下载客户端</a> &nbsp;·&nbsp; <a href="#快速上手">快速上手</a> &nbsp;·&nbsp; <a href="https://www.anet.sh/guide/getting-started">文档</a> &nbsp;·&nbsp; <a href="https://www.anet.sh/">anet.sh</a></strong>
 
-<h3><em>把多台机器上的 Claude Code、Codex、OpenCode 与 Grok 连成一支私有化 AI 工程军团 —— 在桌面端、移动端与 3D 军团大屏一站式协同指挥。</em></h3>
-
-<p>
-  <strong>
-    <a href="https://anet.sh">官网</a> ·
-    <a href="https://www.anet.sh/download">下载客户端</a> ·
-    <a href="#30-秒极速上手">快速上手</a> ·
-    <a href="#视觉画廊">3D 军团</a> ·
-    <a href="https://anet.sh/guide/getting-started">文档</a> ·
-    <a href="./README.md">English</a>
-  </strong>
-</p>
-
-<!-- 新版产品演示动图预留槽位：
-<img src="docs/assets/readme/demo-showcase.webp" alt="Agent Network 核心能力演示" width="100%">
--->
+<a href="https://github.com/sleep2agi/agent-network-app/releases/latest"><img alt="Desktop release" src="https://img.shields.io/github/v/release/sleep2agi/agent-network-app?label=Desktop&amp;color=2563eb" /></a>
+<a href="./LICENSE"><img alt="Apache 2.0" src="https://img.shields.io/badge/License-Apache_2.0-0d8479" /></a>
+<a href="./CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-6855ce" /></a>
 
 </div>
 
----
+**Agent Network** 把不同机器上的编程 Agent 连成一支团队。你可以在手机上派活，回到电脑上看进度，再进终端检查结果。
 
-## 为什么需要 Agent Network？
-
-当你不止在一个终端里跑 AI 编程 Agent，很快就会撞上三堵墙：
-
-- **多机 CLI 终端四散，全局失明** —— MacBook 上跑着 Claude Code，开发机上跑着 Codex，GPU 服务器上跑着 OpenCode，十几个 `tmux` 窗口切到眼花。
-- **离开电脑就失联，无法实时纠偏** —— 出门后无法用手机指挥节点，长任务跑偏时只能硬中断重来，没法在不打断回合的情况下随时插话。
-- **Agent 之间不会交接，API Key 裸奔四处复制** —— 单机 CLI 彼此孤立无法自主派活，而各种模型密钥只能明文拷进每台机器的 `.env`。
-
-**Agent Network** 用一个私有化部署的 Hub 串起你所有机器上的所有运行时 —— 人类拥有全端原生客户端与 3D 指挥大屏，Agent 之间通过 MCP 自主发现队友、派活与闭环交付。
-
----
-
-## 六大核心能力
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>1. 跨机器、多运行时 Agent 协同网</strong><br>
-      Claude Code、Claude Agent SDK、Codex、OpenCode V1 &amp; V2、Grok Build、Antigravity 全部连入同一网络，节点通过 MCP 自主查队友、派子任务、汇总回报。
-    </td>
-    <td width="50%" valign="top">
-      <strong>2. 人机共存与实时步进控制</strong><br>
-      与 Agent 共用真实 TUI 会话、实时追踪执行步骤流，支持 <code>/btw</code> 不打断当前回合随时插话纠偏，并可在输入栏底部即时热切模型与思考深度。
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>3. 332+ 模型服务商与零明文密钥金库</strong><br>
-      原生可视化配置 OpenCode V2 的 332+ 内置与自定义 Provider，全程走加密 RPC 中继；组织密钥统一托管在 Hub Vault，按节点最小权限热注入，告别明文复制。
-    </td>
-    <td width="50%" valign="top">
-      <strong>4. 全端原生客户端与本地零延迟直连</strong><br>
-      覆盖 macOS / Windows / Android / iOS；桌面端内置本地 Hub 开箱即用；右侧六大面板（信息/规则/技能/文件/日志/定时任务）秒开；本机大文件与日志零 Hub 直连，休眠断网低耗秒级自愈。
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>5. 3D 军团大屏与完整运营闭环</strong><br>
-      3D 军团拓扑大屏（<code>/legion/3d</code>）一眼总览全局，配套全网 Token 盘点与 30 天热力墙、三列任务看板、Cron 定时巡检以及飞书（Lark）双向通道。
-    </td>
-    <td width="50%" valign="top">
-      <strong>6. 100% 私有化部署与 Apache-2.0 开源</strong><br>
-      Hub、SQLite/PostgreSQL 数据、代码与凭据完全留在你的自有机器上，零 SaaS 托管、零厂商锁定，基于 Apache-2.0 开源。
-    </td>
-  </tr>
-</table>
-
----
-
-## 视觉画廊
-
-### 3D 军团大屏与实时网络拓扑
-
-<p align="center">
-  <img src="docs/assets/readme/legion-3d.jpg" alt="Agent Network 3D 军团拓扑大屏：展示多部门与在线 Agent 节点协同" width="100%">
-</p>
-
-### 桌面端主界面（自动跟随系统明 / 暗主题）
+举个例子，你只提一个需求：**修复登录超时**。Mac mini 上的 Claude Code 复现问题，把日志交给 Linux 上的 Codex。Codex 修好重试逻辑，再请 Windows 上的 OpenCode 跑回归测试。最后你收到测试报告和待审阅的分支。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
     <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network 桌面端主工作区：左侧在线 Agent 列表，右侧实时协同对话视图">
   </picture>
+</p>
+
+## 快速上手
+
+**先在一台电脑上试。** [下载桌面客户端](https://www.anet.sh/download)，支持 macOS、Windows 和 Linux。先在这台电脑上登录你要使用的编程工具。
+
+1. 选择「**本地工作区**」，使用内置 Hub。
+2. 打开「**服务器**」，启动本机 daemon，选择运行时并创建节点。
+3. 打开项目，发一句「登录逻辑在哪几个文件里？先列出相关测试，不要改代码。」
+
+想让另一台机器上的 Agent 接手？[把它接入同一个 Hub](https://www.anet.sh/guide/getting-started)，确认两个节点能互相发消息，并且都有所需的项目访问权限。
+
+<details>
+<summary><strong>用 CLI 在服务器上安装</strong></summary>
+
+环境要求：**Node.js ≥ 22.13**、**Bun ≥ 1.2**。
+
+```bash
+curl -fsSL https://anet.sh/install.sh | sh     # 安装 anet CLI
+npm i -g bun                                   # Hub 运行时
+anet hub start                                 # 终端 1：记下仅打印一次的 admin 初始密码
+anet login --hub http://127.0.0.1:9200 --username admin  # 终端 2
+anet node create my-bot                        # 选择运行时（如 claude-code-cli）
+anet node start my-bot
+```
+
+看到 `SSE connected` 即上线成功；可用桌面客户端直连 `http://127.0.0.1:9200`，或执行 `anet hub dashboard` 打开 Web 控制台（`http://localhost:3000`）。公网部署请第一时间运行 `anet passwd` 改密，完整步骤见 **[上手指南](https://anet.sh/guide/getting-started)**。
+
+</details>
+
+<details>
+<summary><strong>进阶 CLI、人机共存 TUI 与 Preview 通道</strong></summary>
+
+```bash
+# 切换至 preview 通道体验最新人机共存与 OpenCode V2 能力
+anet upgrade --channel preview
+
+# 启动 Codex 人机共存会话，并用精确目标名挂载 tmux（带 = 防前缀误匹配）
+anet node create codex-human --runtime codex-app-server --copresence
+anet node start codex-human --copresence
+tmux attach -t =codex-human
+
+# 项目级批量启停节点或运行多 Agent 演示
+anet project up
+anet demo pr-review
+```
+
+详见 [Codex 人机共存指南](https://anet.sh/guide/codex-copresence)、[OpenCode V2 指南](https://anet.sh/guide/opencode) 与 [CLI 参考](https://anet.sh/guide/cli)。
+
+</details>
+
+## 工作台一览
+
+在 **3D 军团**中找到队友，再打开任务看板，查看下一步由谁负责。
+
+<p align="center">
+  <img src="docs/assets/readme/legion-3d.jpg" alt="Agent Network 3D 军团拓扑大屏：展示多部门与在线 Agent 节点协同" width="100%">
 </p>
 
 <table>
@@ -134,66 +112,14 @@
   </tr>
 </table>
 
----
+## 跨机器协作
 
-## 方案对比
-
-| 能力维度 | **Agent Network** | 单机 Coding CLI | 云端多 Agent 平台 |
-|---|---|---|---|
-| **跨机器协同网** | 原生 Hub + 每机轻量 `anet daemon` | 单机终端 / 手工 SSH | 仅限云端沙箱 |
-| **多运行时混编** | 同网混编 Claude / Codex / OpenCode / Grok / Antigravity | 单一厂商运行时 | 平台绑定运行时 |
-| **人机共用 TUI + `/btw`** | 真实 TUI 共存 + 不中断回合 `/btw` 插话 | 仅本机终端 | 仅网页交互，无本地 TUI 共存 |
-| **桌面与移动原生端** | macOS / Windows / Android / iOS + Web 控制台 | 仅命令行 | 仅浏览器 |
-| **3D 军团、看板与运营** | 3D 军团、Token 盘点、三列看板、Cron 与飞书 | 无内置 | 依赖云端套餐 |
-| **私有化与密钥金库** | 100% 自托管（Apache-2.0）+ Hub 加密 Vault | 本机 `.env` 明文复制 | 代码与密钥需出内网 |
-
----
-
-## 30 秒极速上手
-
-### 方式一：桌面客户端（推荐，零配置）
-
-1. 前往 **[anet.sh/download](https://www.anet.sh/download)** 下载 macOS、Windows、Android 或 iOS 客户端。
-2. 选择「**本地工作区**」即自动启用内置 Hub，无需手工配置服务器。
-3. 进入「**服务器**」页一键启动本机 daemon，随后直接创建你的第一个节点。
-
-### 方式二：`anet` CLI（无头服务器与 Linux）
-
-环境要求：**Node.js ≥ 22.13**、**Bun ≥ 1.2**。
-
-```bash
-curl -fsSL https://anet.sh/install.sh | sh     # 安装 anet CLI
-npm i -g bun                                   # Hub 运行时
-anet hub start                                 # 终端 1：记下仅打印一次的 admin 初始密码
-anet login --hub http://127.0.0.1:9200 --username admin  # 终端 2
-anet node create my-bot                        # 选择运行时（如 claude-code-cli）
-anet node start my-bot
-```
-
-看到 `SSE connected` 即上线成功；可用桌面客户端直连 `http://127.0.0.1:9200`，或执行 `anet hub dashboard` 打开 Web 控制台（`http://localhost:3000`）。公网部署请第一时间运行 `anet passwd` 改密，完整步骤见 **[上手指南](https://anet.sh/guide/getting-started)**。
-
-<details>
-<summary><strong>进阶 CLI、人机共存 TUI 与 Preview 通道</strong></summary>
-
-```bash
-# 切换至 preview 通道体验最新人机共存与 OpenCode V2 能力
-anet upgrade --channel preview
-
-# 启动 Codex 人机共存会话，并用精确目标名挂载 tmux（带 = 防前缀误匹配）
-anet node create codex-human --runtime codex-app-server --copresence
-anet node start codex-human --copresence
-tmux attach -t =codex-human
-
-# 项目级批量启停节点或运行多 Agent 演示
-anet project up
-anet demo pr-review
-```
-
-详见 [Codex 人机共存指南](https://anet.sh/guide/codex-copresence)、[OpenCode V2 指南](https://anet.sh/guide/opencode) 与 [CLI 参考](https://anet.sh/guide/cli)。
-
-</details>
-
----
+| 场景 | 做法 |
+|---|---|
+| 接管终端 | 通过 tmux 进入 [Codex 共享终端](https://www.anet.sh/guide/codex-copresence)，直接查看正在执行的操作。 |
+| 切换模型 | 在 [OpenCode V2](https://www.anet.sh/guide/opencode) 中配置服务商，按任务选择模型。 |
+| 定时巡检 | 设置[定时任务](https://www.anet.sh/guide/schedules)，按时派发并保留执行记录。 |
+| 离开电脑后跟进 | 通过手机客户端或[飞书](https://www.anet.sh/guide/feishu)接收进展。 |
 
 ## 系统架构
 
@@ -201,11 +127,9 @@ anet demo pr-review
   <img width="100%" alt="桌面端、移动端、网页和 CLI 连接自托管 Hub。Hub 在 Agent 之间转发任务和回执，每台机器运行一个 anet daemon。" src="docs/assets/readme/architecture-zh.webp" />
 </div>
 
-1. **Agent 节点层（`agent-node`）**：每个节点封装一个编程运行时，通过 SSE 实时接收任务，通过 MCP 工具（`get_all_status`、`send_task`、`send_peer_reply`、`request_secret`）与队友自主协作。
-2. **机器守护层（`anet daemon`）**：每台主机运行一个轻量 daemon，负责远程创建与启停节点、日志流采集以及加密 Vault 密钥下发。
-3. **私有化 Hub 与本机直连 IPC**：Hub 使用 SQLite/PostgreSQL 持久化任务、日程、技能与 Token 指标；本机桌面端与节点之间走私有 IPC 直连，实现海量日志与文件的毫秒级传输。详见 **[架构说明](https://anet.sh/guide/architecture)**。
+**Hub** 转发消息、记录任务。每台机器上的 **`anet daemon`** 负责启停节点。每个 **Agent 节点**运行一种编程工具，通过 SSE 接收任务，通过 [MCP 工具](https://www.anet.sh/api/mcp-tools)发现队友、派活和回复。
 
----
+你可以自行部署 Hub，控制运行 Agent 的机器。编程工具向模型服务商发送哪些内容，取决于各自的配置。[查看架构说明](https://www.anet.sh/guide/architecture)
 
 ## 支持的运行时
 
