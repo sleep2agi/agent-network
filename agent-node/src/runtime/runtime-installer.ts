@@ -19,8 +19,9 @@
 
 import { execFile, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, posix, win32 } from "node:path";
+import { renameOverExistingSync } from "../shared/windows-rename-retry.js";
 
 export const INSTALLABLE_RUNTIMES = ["codex"] as const;
 export type InstallableRuntime = (typeof INSTALLABLE_RUNTIMES)[number];
@@ -613,14 +614,14 @@ export function createRuntimeInstaller(opts: RuntimeInstallerOptions): RuntimeIn
       try {
         try { rmSync(backupDir, { recursive: true, force: true }); } catch {}
         if (existsSync(targetDir)) {
-          renameSync(targetDir, backupDir);
+          renameOverExistingSync(targetDir, backupDir);
           movedOldToBackup = true;
         }
-        renameSync(stageDir, targetDir);
+        renameOverExistingSync(stageDir, targetDir);
       } catch (swapErr: any) {
         cleanupStage();
         if (movedOldToBackup && existsSync(backupDir) && !existsSync(targetDir)) {
-          try { renameSync(backupDir, targetDir); } catch {}
+          try { renameOverExistingSync(backupDir, targetDir); } catch {}
         }
         opts.warn?.(`[runtime-installer] ${job.runtime} (${job.request_id}) atomic swap failed`);
         failJob(job, "swap_failed", `atomic install swap failed: ${sanitizeInstallerText(swapErr?.message || swapErr, 160)}`);
