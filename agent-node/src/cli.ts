@@ -2430,6 +2430,9 @@ function adoptHubNetworkId(candidate: unknown, from: string): boolean {
     void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
     triggerNodeSecretsReconcile();
     triggerVaultGrantsReconcile({ updateBootStateOnSuccess: true });
+    if (sharedV2DeployBroker) {
+      void sharedV2DeployBroker.reconcileReadiness("network_id_adopted");
+    }
   }
   return true;
 }
@@ -3138,6 +3141,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
             ? { launcher_secrets_delegated: true }
             : {}),
           ...(externalSecretServer ? { external_secret_server: true } : {}),
+          ...secretBrokerSnapshotField(),
           ...(activeMissingSecretKeys.length > 0 ? {
             missing_secret_keys: activeMissingSecretKeys,
             missing_secret_key_reasons: missingSecretKeyReasons,
@@ -3983,6 +3987,30 @@ if (RUNTIME === "opencode") {
 }
 let opencodeCopresenceSession:
   import("./runtime/opencode-copresence/runtime").OpenCodeCopresenceSession | null = null;
+let sharedV2DeployBroker:
+  import("./runtime/opencode-copresence/shared-v2-deploy-broker").SharedV2DeployBrokerHandle | null = null;
+let secretBrokerHeartbeatSnapshot:
+  import("./runtime/opencode-copresence/shared-v2-deploy-broker").SecretBrokerSnapshot | null = null;
+function secretBrokerSnapshotField(): {
+  secret_broker?: import("./runtime/opencode-copresence/shared-v2-deploy-broker").SecretBrokerSnapshot;
+} {
+  if (sharedV2DeployBroker) {
+    return { secret_broker: secretBrokerHeartbeatSnapshot ?? sharedV2DeployBroker.snapshot() };
+  }
+  if (RUNTIME === "opencode" && Boolean(opencodeBorrowedCli)) {
+    return { secret_broker: { capable: false, unsupported_reason: "borrowed_v1_unsupported" } };
+  }
+  if (RUNTIME === "codex-app-server" && isExternalSecretServer()) {
+    return { secret_broker: { capable: false, unsupported_reason: "external_codex_unsupported" } };
+  }
+  if (RUNTIME === "opencode" && Boolean(fileConfig.opencodeSharedServerUrl)) {
+    if (OPENCODE_GENERATION !== "v2") {
+      return { secret_broker: { capable: false, unsupported_reason: "not_shared_v2_server" } };
+    }
+    return { secret_broker: secretBrokerHeartbeatSnapshot ?? { capable: false, unsupported_reason: "session_not_bound" } };
+  }
+  return {};
+}
 let sourceForkWorker: ReturnType<typeof import("./runtime/session-source-transport").createSessionSourceTransportWorker> | null = null;
 const sessionControlPin = RUNTIME === "opencode" && OPENCODE_GENERATION === "v2"
   && opencodeMode === "copresence" && SESSION_CONTROL_START_TOKEN.startsWith("ntok_") && NODE_ID && NETWORK_ID
@@ -6272,7 +6300,42 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
         expectedVersion: fileConfig.sourceDelivery.expected_version, sessionId: opencodeSessionId!, newSession: NEW_SESSION, nodeId: NODE_ID });
     }
     opencodeSkippedProviders = [];
-    const opened = sourceOpened ?? await openOpenCodeCopresenceRuntime({
+    if (sharedV2DeployBroker) {
+      await sharedV2DeployBroker.close().catch(() => {});
+      sharedV2DeployBroker = null;
+      secretBrokerHeartbeatSnapshot = null;
+    }
+    let openedBroker:
+      import("./runtime/opencode-copresence/shared-v2-deploy-broker").SharedV2DeployBrokerHandle | null = null;
+    if (!sourceOpened && !borrowed && sharedServer && (OPENCODE_GENERATION ?? "v1") === "v2") {
+      try {
+        const { createSharedV2DeployBroker } =
+          await import("./runtime/opencode-copresence/shared-v2-deploy-broker");
+        const brokerKey = NODE_ID ? `${currentNetworkId() || "net"}:${NODE_ID}` : NODE_DIR;
+        openedBroker = await createSharedV2DeployBroker({
+          nodeKey: brokerKey,
+          workspaceRoot: process.cwd(),
+          hubUrl: COMMHUB_URL,
+          hubToken: AUTH_TOKEN,
+          getNodeId: () => NODE_ID,
+          getNetworkId: () => currentNetworkId(),
+          getBootId: () => getProcessBootId(),
+          searchPath: INITIAL_LAUNCH_PATH,
+          onSnapshotChange: async (snap) => {
+            secretBrokerHeartbeatSnapshot = snap;
+            await reportStatus(activeTurnTask ? "working" : "idle").catch(() => {});
+          },
+          log,
+          warn,
+        });
+      } catch (brokerErr: any) {
+        warn(`[deploy-broker] failed to start local broker (staying fail-closed): ${brokerErr?.message ?? brokerErr}`);
+        openedBroker = null;
+      }
+    }
+    let opened: import("./runtime/opencode-copresence/runtime").OpenCodeCopresenceSession;
+    try {
+    opened = sourceOpened ?? await openOpenCodeCopresenceRuntime({
       // #543 — V1 nodes pass the V1 backend, i.e. exactly the pre-#543 default.
       backend: opencodeBackendFor(OPENCODE_GENERATION ?? "v1"),
       cwd: process.cwd(),
@@ -6341,6 +6404,19 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
           }
         },
         sharedServer,
+        ...(openedBroker ? {
+          deployBroker: openedBroker.registration,
+          deployBrokerTurnHook: openedBroker.turnHook,
+          onSharedServerReady: sharedServer ? (info: { sessionId: string; serverUrl: string; serverVersion: string; serverPid: number }) => {
+            openedBroker?.attachSession({
+              sessionId: info.sessionId,
+              serverUrl: info.serverUrl,
+              serverPassword: sharedServer.password,
+              serverVersion: info.serverVersion,
+              serverPid: info.serverPid,
+            });
+          } : undefined,
+        } : {}),
         resumeSessionId: opencodeSessionId,
         reconcileResumedModel: reconcileDecision,
       }),
@@ -6357,11 +6433,20 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       log,
       warn,
     });
+    } catch (openErr) {
+      await openedBroker?.close().catch(() => {});
+      throw openErr;
+    }
     if (!opened.isRunning) {
+      await openedBroker?.close().catch(() => {});
       await opened.close().catch(() => {});
       throw new Error("OpenCode copresence server exited while opening");
     }
+    sharedV2DeployBroker = openedBroker;
     opencodeCopresenceSession = opened;
+    if (sharedV2DeployBroker) {
+      void sharedV2DeployBroker.reconcileReadiness("session_ready");
+    }
     if (opencodeSkippedProviders.length > 0 && !activeTurnTask) {
       void reportStatus("idle").catch(() => {});
     }
@@ -6420,6 +6505,13 @@ async function closeOpencodeRuntime(reason: string): Promise<void> {
       warn(`[opencode-copresence] stop failed: ${e?.message || e}`);
     });
     opencodeCopresenceSession = null;
+  }
+  if (sharedV2DeployBroker) {
+    await sharedV2DeployBroker.close().catch((e: any) => {
+      warn(`[deploy-broker] stop failed: ${e?.message || e}`);
+    });
+    sharedV2DeployBroker = null;
+    secretBrokerHeartbeatSnapshot = null;
   }
   const client = opencodeRuntimeClient ?? opencodeRuntimeSession?.client ?? null;
   if (client?.isRunning) {
@@ -10879,6 +10971,9 @@ async function connectSSE() {
             }
             if (ev.type === 'secret_grants_sync' && currentNodeSecretsGate().eligible) {
               triggerVaultGrantsReconcile();
+              if (sharedV2DeployBroker) {
+                void sharedV2DeployBroker.reconcileReadiness("sse_secret_grants_sync");
+              }
             }
             if (ev.type === 'node_secrets_reload') {
               const ctrl = ensureHotSecretsController();

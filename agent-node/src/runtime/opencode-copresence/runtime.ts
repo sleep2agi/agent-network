@@ -211,6 +211,8 @@ export interface OpenCodeCopresenceSession {
   readonly sessionId: string;
   readonly attachScriptPath: string;
   readonly isRunning: boolean;
+  /** Shared OpenCode V2 server metadata (no password); undefined for owned/V1 sessions. */
+  readonly sharedServerMeta?: { readonly url: string; readonly version: string; readonly pid: number };
   readonly variantConfigCapable?: boolean;
   readonly variantConfigTestOwned?: boolean;
   variantConfigReadback?(): Promise<import("./v2-model-selection").V2ModelSelection | undefined>;
@@ -306,6 +308,10 @@ export interface OpenVettedOpenCodeCopresenceOptions {
   /** An independently owned V2 server. Closing this node must not stop it. */
   sharedServer?: { url: string; password: string; passwordFile?: string };
   sharedMcpUrl?: string;
+  /** #6188 — Shared V2 deploy broker turn & SSE observation hook. */
+  deployBrokerTurnHook?: import("./shared-v2-deploy-broker").SharedV2DeployBrokerTurnHook;
+  /** #6188 — Invoked once the shared V2 server identity & bound session are attested. */
+  onSharedServerReady?: (info: { sessionId: string; serverUrl: string; serverVersion: string; serverPid: number }) => void;
   resumeSessionId?: string;
   /** Reconcile a resumed V2 session only after an explicit configured-model change. */
   reconcileResumedModel?: boolean;
@@ -345,6 +351,12 @@ export interface OpenOpenCodeCopresenceOptions {
   newSession?: boolean;
   /** V2 only. The server must have workspace-scoped MCP configured separately. */
   sharedServer?: { url: string; password: string; passwordFile?: string };
+  /** #6188 — Optional node-hash-isolated Deploy Broker MCP registration for shared OpenCode V2. */
+  deployBroker?: import("./shared-v2-deploy-broker").SharedV2DeployBrokerMcpRegistration;
+  /** #6188 — Optional turn/SSE observation hook for the shared V2 deploy broker. */
+  deployBrokerTurnHook?: import("./shared-v2-deploy-broker").SharedV2DeployBrokerTurnHook;
+  /** #6188 — Invoked once the shared V2 server identity & bound session are attested. */
+  onSharedServerReady?: (info: { sessionId: string; serverUrl: string; serverVersion: string; serverPid: number }) => void;
   resumeSessionId?: string;
   reconcileResumedModel?: boolean;
   /** #1957 test seam: replaces `tmux respawn-pane` when relaunching the human TUI. */
@@ -382,6 +394,8 @@ function opencodeCommhubInstructionsFirstLine(alias: string | undefined): string
 export interface RenderOpenCodeCommhubInstructionsOptions {
   /** Include local `commhub_upload` / `upload_file` guidance (owned V2 only, when the upload bridge is wired). */
   hasUpload?: boolean;
+  /** #6188 — Include node-scoped Deploy Broker MCP tool guidance when configured for shared OpenCode V2. */
+  deployBrokerServerName?: string;
 }
 
 export function renderOpenCodeCommhubInstructions(
@@ -402,6 +416,11 @@ export function renderOpenCodeCommhubInstructions(
     lines.push(
       // admin 2026-12-09 —— 实机验收(Qwen4-310):owned V2 已挂 commhub_upload,但模型不会主动调 upload_file 反而反问 HTTP 上传端点。
       "When the user asks you to send a local file (e.g. PPT, PDF, image, log, archive), call the upload_file tool provided by commhub_upload (passing the local file path and a filename with extension as name), then send the returned Markdown file link with its filename (e.g. [file.pptx](url)) back to the user. Never claim you cannot send files or ask the user for an HTTP upload endpoint.",
+    );
+  }
+  if (opts?.deployBrokerServerName) {
+    lines.push(
+      `When the user asks you to deploy a project to Vercel, call the ${opts.deployBrokerServerName}.deploy_vercel tool (passing target="preview"|"production", optional project_dir relative to workspace, and a unique call_nonce). Never read, print, or ask for raw VERCEL_TOKEN values; credentials are leased per deployment.`,
     );
   }
   lines.push("");
@@ -1599,6 +1618,7 @@ export function wrapSharedCopresenceSession(
     get sessionId() { return core.sessionId; },
     get attachScriptPath() { return core.attachScriptPath; },
     get isRunning() { return core.isRunning; },
+    get sharedServerMeta() { return core.sharedServerMeta; },
     get backgroundControl() { return core.backgroundControl; },
     ...(core.selectedModel ? { selectedModel: () => core.selectedModel!() } : {}),
     get variantConfigCapable() { return core.variantConfigCapable === true && core.isRunning; },
@@ -1659,8 +1679,19 @@ async function openWindowsSharedRuntime(
   };
   try {
     const { openSharedV2CommhubMcp } = await import("./shared-v2-mcp");
-    instructions = writeOpenCodeCommhubInstructions(join(projectCwd, "ANET-COMMHUB.md"), opts.commhubAlias);
-    sharedMcp = await openSharedV2CommhubMcp(projectCwd, workDir, opts.commhubMcpUrl, opts.commhubToken, instructions.path);
+    instructions = writeOpenCodeCommhubInstructions(
+      join(projectCwd, "ANET-COMMHUB.md"),
+      opts.commhubAlias,
+      opts.deployBroker ? { deployBrokerServerName: opts.deployBroker.serverName } : undefined,
+    );
+    sharedMcp = await openSharedV2CommhubMcp(
+      projectCwd,
+      workDir,
+      opts.commhubMcpUrl,
+      opts.commhubToken,
+      instructions.path,
+      opts.deployBroker ? { deployBroker: opts.deployBroker } : undefined,
+    );
     core = await openVettedOpenCodeCopresence({
       backend,
       // No OpenCode process is started from here and no attach script is written on Windows.
@@ -1676,6 +1707,8 @@ async function openWindowsSharedRuntime(
       newSession: opts.newSession,
       sharedServer: opts.sharedServer,
       sharedMcpUrl: sharedMcp.url,
+      deployBrokerTurnHook: opts.deployBrokerTurnHook,
+      onSharedServerReady: opts.onSharedServerReady,
       resumeSessionId: opts.resumeSessionId,
       reconcileResumedModel: opts.reconcileResumedModel,
       log: opts.log,
@@ -1807,8 +1840,19 @@ export async function openOpenCodeCopresenceRuntime(
       }
       if (opts.sharedServer) {
         const { openSharedV2CommhubMcp } = await import("./shared-v2-mcp");
-        instructions = writeOpenCodeCommhubInstructions(join(projectCwd, "ANET-COMMHUB.md"), opts.commhubAlias);
-        sharedMcp = await openSharedV2CommhubMcp(projectCwd, workDir, opts.commhubMcpUrl, opts.commhubToken, instructions.path);
+        instructions = writeOpenCodeCommhubInstructions(
+          join(projectCwd, "ANET-COMMHUB.md"),
+          opts.commhubAlias,
+          opts.deployBroker ? { deployBrokerServerName: opts.deployBroker.serverName } : undefined,
+        );
+        sharedMcp = await openSharedV2CommhubMcp(
+          projectCwd,
+          workDir,
+          opts.commhubMcpUrl,
+          opts.commhubToken,
+          instructions.path,
+          opts.deployBroker ? { deployBroker: opts.deployBroker } : undefined,
+        );
       } else instructions = backend.generation === "v2"
         ? (await import("./v2-session")).wireOpenCodeV2CommhubMcp(childEnv, {
           url: opts.commhubMcpUrl,
@@ -1842,6 +1886,8 @@ export async function openOpenCodeCopresenceRuntime(
       newSession: opts.newSession,
       sharedServer: opts.sharedServer,
       sharedMcpUrl: sharedMcp?.url,
+      deployBrokerTurnHook: opts.deployBrokerTurnHook,
+      onSharedServerReady: opts.onSharedServerReady,
       ...(opts.sharedServer ? {} : { managedChildEnv: opts.managedChildEnv }),
       ...(backend.generation === "v2" ? { attachExcludedEnvNames, attachOuterEnv: opts.attachOuterEnv } : {}),
       resumeSessionId: opts.resumeSessionId,
