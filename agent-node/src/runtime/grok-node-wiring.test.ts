@@ -560,6 +560,10 @@ describe("#6174 / #6175 cli.ts wiring invariants (TDZ, non-Grok isolation, warm 
     expect(cli).toContain("hotModelSwitch: true,");
     expect(cli).toContain("reasoningEffort: grokReasoningEffort,");
     expect(cli).toContain("probeBilling: true,");
+    expect(cli).toContain("shouldProbeBilling:");
+    expect(cli).toContain("grokBillingProber = createGrokBillingProber(");
+    expect(cli).toContain("grokBillingProber?.probeIfDue({ force: true })");
+    expect(cli).toContain("grokBillingProber?.close();");
     expect(cli).toContain("grokUsageAccumulator.recordTurn(");
     expect(cli).toContain("updateRuntimeContextUsageSnapshot(accumulated, { push: true, forcePush: true })");
 

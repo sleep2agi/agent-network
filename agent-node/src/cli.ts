@@ -119,6 +119,11 @@ import {
   type GrokQuotaSnapshot,
 } from "./runtime/grok-build-acp/grok-usage-quota.js";
 import {
+  createGrokBillingProber,
+  probeGrokBillingStandalone,
+  type GrokBillingProber,
+} from "./runtime/grok-build-acp/grok-billing-probe.js";
+import {
   buildGrokCatalogSnapshotFields,
   buildGrokHomeEnvOverride,
   classifyGrokModelAuthError,
@@ -2023,6 +2028,7 @@ let grokHomeForNode: string | null = null;
 let grokLoginStateMonitor: GrokLoginStateMonitor | null = null;
 let grokLoginManager: GrokLoginManager | null = null;
 let grokCatalogCache: GrokCatalogCache | null = null;
+let grokBillingProber: GrokBillingProber | null = null;
 let grokQuotaSnapshot: GrokQuotaSnapshot | null = null;
 let grokModelAuthState: ModelAuthState = "unknown";
 let grokSupportsImagePrompt: boolean | null = null;
@@ -7009,6 +7015,14 @@ async function processWithGrok(
       hotModelSwitch: true,
       reasoningEffort: grokReasoningEffort,
       probeBilling: true,
+      shouldProbeBilling: () => {
+        if (!grokBillingProber) return true;
+        if (!grokBillingProber.canProbePostTurn()) return false;
+        // Claim throttle window immediately so unsupported/timeout `_x.ai/billing`
+        // attempts also respect the cooldown and never hammer back-to-back turns.
+        grokBillingProber.markProbed();
+        return true;
+      },
       mcpServers: grokMcpServers,
       timeoutMs: resolveAcpIdleTimeout({
         envValue: process.env.ACP_IDLE_TIMEOUT_MS,
@@ -7056,6 +7070,7 @@ async function processWithGrok(
       },
       onBalanceSignal: (quota) => {
         if (grokLoginGeneration !== turnLoginGen) return;
+        if (quota.source === "acp_billing") grokBillingProber?.markProbed();
         const nextQuota = mergeGrokQuotaSignal(grokQuotaSnapshot, quota);
         if (grokQuotaSnapshotChanged(grokQuotaSnapshot, nextQuota)) {
           grokQuotaSnapshot = nextQuota;
@@ -11305,6 +11320,39 @@ if (RUNTIME === "grok") {
         scheduleGrokStatusPush();
       }
     };
+    // #6182 — Non-blocking `_x.ai/billing` prober for `grok-build-acp` nodes:
+    // fires on startup (when logged in), immediately after Device Code login success,
+    // and throttled after each turn on the live ACP client.
+    if (GROK_EXECUTION_MODE === "acp") {
+      grokBillingProber = createGrokBillingProber({
+        shouldProbe: () => {
+          const st = grokLoginStateMonitor?.current().state;
+          return st !== "needs_login" && st !== "expired";
+        },
+        probe: async () => {
+          const probeGen = grokLoginGeneration;
+          const quota = await probeGrokBillingStandalone({
+            binary: resolveGrokBinaryForNode(),
+            cwd: process.cwd(),
+            env: buildGrokHomeEnvOverride(resolvedGrokHome, process.env, homedir()),
+            nodeDir: nodeSecretsDir || NODE_DIR || undefined,
+            timeoutMs: 10_000,
+          });
+          return grokLoginGeneration === probeGen ? quota : null;
+        },
+        onQuota: (quota) => {
+          const nextQuota = mergeGrokQuotaSignal(grokQuotaSnapshot, quota);
+          if (grokQuotaSnapshotChanged(grokQuotaSnapshot, nextQuota)) {
+            grokQuotaSnapshot = nextQuota;
+            scheduleGrokStatusPush();
+          }
+        },
+      });
+      const startupBillingTimer = setTimeout(() => {
+        void grokBillingProber?.probeIfDue({ force: false });
+      }, 0);
+      (startupBillingTimer as any)?.unref?.();
+    }
     const startupCatalogTimer = setTimeout(() => { void refreshGrokCatalogAndPush(false); }, 0);
     (startupCatalogTimer as any)?.unref?.();
     const periodicCatalogTimer = setInterval(() => { void refreshGrokCatalogAndPush(false); }, 10 * 60_000);
@@ -11327,7 +11375,10 @@ if (RUNTIME === "grok") {
             .catch(() => undefined);
         }
         grokLoginStateMonitor?.refresh();
-        await grokCatalogCache?.forceRefresh().catch(() => undefined);
+        await Promise.all([
+          grokCatalogCache?.forceRefresh().catch(() => undefined),
+          grokBillingProber?.probeIfDue({ force: true }).catch(() => undefined),
+        ]);
         await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       },
     });
@@ -11345,6 +11396,7 @@ if (RUNTIME === "grok") {
               .catch(() => undefined);
           }
           void refreshGrokCatalogAndPush(true);
+          void grokBillingProber?.probeIfDue({ force: true });
         }
         if (stateChanged) {
           void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
@@ -12157,6 +12209,7 @@ const shutdown = async () => {
   commhubCompensation?.stop();
   codexQuotaMonitor?.stop();
   codexLoginManager?.close();
+  grokBillingProber?.close();
   grokLoginManager?.close();
   await reportStatus("offline").catch(() => {});
   instanceLock?.release();

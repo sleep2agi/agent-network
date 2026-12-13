@@ -202,6 +202,7 @@ describe("#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals", (
       expect(t1.turnUsage?.contextSnapshot?.context_limit).toBe(512000);
 
       // Turn 2 switches to grok-4.6 on the SAME warm child (zero respawn!)
+      // and probes `_x.ai/billing` post-turn on the live ACP client (#6182).
       const t2 = await runGrokAcpTurn({
         cwd,
         binary: bin,
@@ -212,6 +213,7 @@ describe("#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals", (
         warmSession: warm,
         hotModelSwitch: true,
         reasoningEffort: "xhigh",
+        probeBilling: true,
         env: { LOG_FILE: logFile },
         onUsage: (u) => usages.push(u),
         onBalanceSignal: (b) => balances.push(b),
@@ -223,17 +225,41 @@ describe("#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals", (
       expect(t2.replyText).toBe("REPLY:grok-4.6");
       expect(t2.turnUsage?.contextSnapshot?.context_limit).toBe(256000);
 
+      // Turn 3 with shouldProbeBilling: () => false skips redundant `_x.ai/billing` RPC
+      const t3 = await runGrokAcpTurn({
+        cwd,
+        binary: bin,
+        sessionId: t1.sessionId,
+        model: "grok-4.6",
+        prompt: "third",
+        drainMs: 0,
+        warmSession: warm,
+        hotModelSwitch: true,
+        reasoningEffort: "xhigh",
+        probeBilling: true,
+        shouldProbeBilling: () => false,
+        env: { LOG_FILE: logFile },
+        onUsage: (u) => usages.push(u),
+        onBalanceSignal: (b) => balances.push(b),
+      });
+      expect(t3.reusedWarmSession).toBe(true);
+
       const events = readLog(logFile);
       const spawns = events.filter((e) => e.event === "spawn");
       expect(spawns).toHaveLength(1);
+      const billingCalls = events.filter((e) => e.event === "rpc" && e.method === "_x.ai/billing");
+      expect(billingCalls).toHaveLength(2);
       // session/set_config_option sent once (deduplicated across warm turns) with reasoning_effort=xhigh
       const configCalls = events.filter((e) => e.event === "rpc" && e.method === "session/set_config_option");
       expect(configCalls).toHaveLength(1);
       expect(configCalls[0]?.params).toEqual({ sessionId: "grok-warm-ses", configId: "reasoning_effort", value: "xhigh" });
       expect(catalogs.length).toBeGreaterThanOrEqual(1);
-      expect(usages).toHaveLength(2);
+      expect(usages).toHaveLength(3);
       expect(balances[0]?.source).toBe("acp_billing");
       expect(balances[0]?.remaining_pct).toBe(80);
+      expect(balances[1]?.source).toBe("acp_billing");
+      expect(balances[1]?.remaining_pct).toBe(80);
+      expect(balances[2]?.source).toBe("turn_ok");
       expect(balances.every((b) => b.status === "ok" && !b.balance_exhausted)).toBe(true);
     } finally {
       await warm.close("test");
