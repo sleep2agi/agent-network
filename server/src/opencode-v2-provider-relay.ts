@@ -32,8 +32,10 @@ import {
   isValidHubProviderModelId,
   markHubProviderBindingResult,
   recordHubProviderBinding,
+  removeNodeHubProviderBinding,
   resolveNodeHubProviderRuntime,
 } from "./hub-provider-ledger.js";
+import { sanitizeCodexModelSource, type CodexModelSourceSnapshot } from "./codex-catalog.js";
 import {
   OPENCODE_V2_CUSTOM_NATIVE_PACKAGES,
   OPENCODE_V2_HUB_PROVIDER_PROTOCOLS,
@@ -693,13 +695,19 @@ function validateCustomModels(
   return { ok: true, value: out };
 }
 
+type RelayProviderWirePayload =
+  | Exclude<OpenCodeV2ProviderRequest, { op: "apply_hub_provider" | "delete_custom_provider" }>
+  | (Extract<OpenCodeV2ProviderRequest, { op: "apply_hub_provider" }> & { selectedModel?: string })
+  | (Extract<OpenCodeV2ProviderRequest, { op: "delete_custom_provider" }> & { model?: string });
+
 type ParsedClientRequest =
   | {
       ok: true;
       op: OpenCodeV2ProviderOp;
-      request: OpenCodeV2ProviderRequest;
+      request: RelayProviderWirePayload;
       secretKeyRef?: string;
       hubProviderId?: string;
+      selectedModel?: string;
     }
   | {
       ok: false;
@@ -972,10 +980,21 @@ function parseClientProviderRequest(raw: unknown): ParsedClientRequest {
       if (!isSafeOpenCodeCustomProviderId(providerIDRaw)) {
         return { ok: false, error: "invalid_params", message: "invalid providerID" };
       }
+      let model: string | undefined;
+      if (raw.model !== undefined) {
+        if (!isValidHubProviderModelId(raw.model) || SECRET_ID_RE.test(raw.model)) {
+          return { ok: false, error: "invalid_params", message: "invalid model" };
+        }
+        model = raw.model;
+      }
       return {
         ok: true,
         op: "delete_custom_provider",
-        request: { op: "delete_custom_provider", providerID: providerIDRaw },
+        request: {
+          op: "delete_custom_provider",
+          providerID: providerIDRaw,
+          ...(model !== undefined ? { model } : {}),
+        },
       };
     }
 
@@ -984,7 +1003,7 @@ function parseClientProviderRequest(raw: unknown): ParsedClientRequest {
         return {
           ok: false,
           error: "invalid_params",
-          message: "apply_hub_provider only accepts hubProviderId; Hub resolves config and Vault credential server-side",
+          message: "apply_hub_provider only accepts hubProviderId (and optional model); Hub resolves config and Vault credential server-side",
         };
       }
       const hubProviderIdRaw = raw.hubProviderId ?? raw.hubProviderID;
@@ -995,10 +1014,18 @@ function parseClientProviderRequest(raw: unknown): ParsedClientRequest {
       ) {
         return { ok: false, error: "invalid_params", message: "invalid hubProviderId" };
       }
+      let selectedModel: string | undefined;
+      if (raw.model !== undefined) {
+        if (!isValidHubProviderModelId(raw.model) || SECRET_ID_RE.test(raw.model)) {
+          return { ok: false, error: "invalid_params", message: "invalid model" };
+        }
+        selectedModel = raw.model;
+      }
       return {
         ok: true,
         op: "apply_hub_provider",
         hubProviderId: hubProviderIdRaw,
+        ...(selectedModel !== undefined ? { selectedModel } : {}),
         request: {
           op: "apply_hub_provider",
           hubProviderId: hubProviderIdRaw,
@@ -1010,6 +1037,7 @@ function parseClientProviderRequest(raw: unknown): ParsedClientRequest {
             models: [],
           },
           apiKey: "", // Filled from Hub DB + Vault after owner/admin verification
+          ...(selectedModel !== undefined ? { selectedModel } : {}),
         },
       };
     }
@@ -1105,8 +1133,34 @@ function projectCatalogSnapshot(raw: unknown): OpenCodeV2ProviderCatalogSnapshot
   return { observedAt, providers, models, defaultModel };
 }
 
+const VALID_PROVIDER_RELOAD_STATES = new Set(["reloaded", "pending_idle", "restart_required"]);
+
+function projectProviderSwitchAckExtras(raw: Record<string, unknown>): {
+  reloadState?: "reloaded" | "pending_idle" | "restart_required";
+  generation?: number;
+  activeSource?: CodexModelSourceSnapshot;
+  restoredDefaultOpenAiLogin?: boolean;
+} {
+  const reloadState = typeof raw.reloadState === "string" && VALID_PROVIDER_RELOAD_STATES.has(raw.reloadState)
+    ? (raw.reloadState as "reloaded" | "pending_idle" | "restart_required")
+    : undefined;
+  const generation = typeof raw.generation === "number" && Number.isSafeInteger(raw.generation) && raw.generation >= 0 && raw.generation <= 1_000_000_000
+    ? raw.generation
+    : undefined;
+  const activeSource = sanitizeCodexModelSource(raw.activeSource) ?? undefined;
+  const restoredDefaultOpenAiLogin = typeof raw.restoredDefaultOpenAiLogin === "boolean"
+    ? raw.restoredDefaultOpenAiLogin
+    : undefined;
+  return {
+    ...(reloadState !== undefined ? { reloadState } : {}),
+    ...(generation !== undefined ? { generation } : {}),
+    ...(activeSource !== undefined ? { activeSource } : {}),
+    ...(restoredDefaultOpenAiLogin !== undefined ? { restoredDefaultOpenAiLogin } : {}),
+  };
+}
+
 /** Hub-side defense-in-depth whitelist re-projection of node ack results. */
-function projectAckResult(op: OpenCodeV2ProviderOp, raw: unknown): Record<string, unknown> | null {
+export function projectOpenCodeV2ProviderAckResult(op: OpenCodeV2ProviderOp, raw: unknown): Record<string, unknown> | null {
   if (!isPlainRecord(raw)) return null;
   switch (op) {
     case "list_integrations": {
@@ -1251,6 +1305,7 @@ function projectAckResult(op: OpenCodeV2ProviderOp, raw: unknown): Record<string
         deleted: true,
         removedEnvNames,
         apply,
+        ...projectProviderSwitchAckExtras(raw),
       };
     }
     case "apply_hub_provider": {
@@ -1276,6 +1331,7 @@ function projectAckResult(op: OpenCodeV2ProviderOp, raw: unknown): Record<string
         created: raw.created,
         ...(envWritten ? { envWritten } : {}),
         apply,
+        ...projectProviderSwitchAckExtras(raw),
       };
     }
   }
@@ -1347,7 +1403,7 @@ export function createOpenCodeV2ProviderRequest(
   }
 
   // Vault secretKeyRef resolution: admin/owner only, strictly network-scoped, never echoed.
-  const payloadToStore: OpenCodeV2ProviderRequest = { ...parsed.request };
+  const payloadToStore: RelayProviderWirePayload = { ...parsed.request };
   if (
     parsed.secretKeyRef !== undefined
     && (payloadToStore.op === "connect_key" || payloadToStore.op === "upsert_custom_provider")
@@ -1423,6 +1479,11 @@ export function createOpenCodeV2ProviderRequest(
         message: "Hub provider configuration is incompatible with node provider constraints",
       });
     }
+    if (parsed.selectedModel !== undefined && !cfgModels.includes(parsed.selectedModel)) {
+      return fail(400, "invalid_params", {
+        message: "requested model is not configured on this Hub provider",
+      });
+    }
     if (!isHubProviderProtocolSupportedForNodeRuntime(targetBindingRuntime, cfgProtocol)) {
       const message = targetBindingRuntime === "claude-agent-sdk"
         ? "claude-agent-sdk nodes only support Hub Providers with protocol=anthropic-messages"
@@ -1453,6 +1514,9 @@ export function createOpenCodeV2ProviderRequest(
     payloadToStore.hubProviderId = hubProviderId;
     payloadToStore.hubProvider = dispatchSpec;
     payloadToStore.apiKey = resolvedKey;
+    if (parsed.selectedModel !== undefined) {
+      payloadToStore.selectedModel = parsed.selectedModel;
+    }
     applyHubProviderMeta = {
       providerId: hubProviderId,
       revision: Number(stored.revision),
@@ -1821,7 +1885,7 @@ export function ackOpenCodeV2ProviderRequest(
   let errorHttpStatus: number | null = null;
 
   if (rawBody.ok) {
-    const projected = projectAckResult(row.op, rawBody.data);
+    const projected = projectOpenCodeV2ProviderAckResult(row.op, rawBody.data);
     if (!projected) {
       return { ok: false, httpStatus: 400, body: { ok: false, error: "invalid_ack_result", request_id: requestId } };
     }
@@ -1879,6 +1943,17 @@ export function ackOpenCodeV2ProviderRequest(
         lastError: nextStatus === "failed" ? (errorMessage ?? errorCode ?? "provider_operation_failed") : null,
         daemonProviderId: appliedProviderId,
       });
+    } else if (row.op === "delete_custom_provider" && nextStatus === "succeeded" && resultJson) {
+      try {
+        const parsedRes = JSON.parse(resultJson) as { providerID?: unknown };
+        if (typeof parsedRes?.providerID === "string" && parsedRes.providerID.trim()) {
+          removeNodeHubProviderBinding({
+            networkId: row.network_id,
+            targetNodeId: row.target_node_id,
+            providerId: parsedRes.providerID.trim(),
+          });
+        }
+      } catch {}
     }
     notifyOpenCodeV2ProviderResult(requestId);
   }

@@ -1128,6 +1128,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         codex_models: z.unknown().optional(),
         codex_model_efforts: z.unknown().optional(),
         codex_hot_config_capable: z.unknown().optional(),
+        // #6198 — Codex official-account <-> Hub Provider switch capability & active model source
+        // (compact z.unknown() keeps tools/list within budget; strictly sanitized in trustedConfigSnapshotForNode).
+        codex_provider_switch_capable: z.unknown().optional(),
+        codex_model_source: z.unknown().optional(),
         // #6022 —— agy 周额度与 5h 剩余额度快照（使用 z.unknown().optional() 满足 tools/list JSON Schema 转换与体积上限；
         // 严格白名单净化在 trustedConfigSnapshotForNode 中执行，非法输入仅丢该格不拒心跳）
         agy_quota: z.unknown().optional(),

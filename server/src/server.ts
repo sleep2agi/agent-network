@@ -89,7 +89,7 @@ import {
   sanitizeCodexLoginProjection,
   type CodexLoginState,
 } from "./codex-login.js";
-import { projectCodexCatalog } from "./codex-catalog.js";
+import { projectCodexCatalog, sanitizeCodexModelSource, type CodexModelSourceSnapshot } from "./codex-catalog.js";
 import {
   clampGrokLoginWaitMs,
   enqueueGrokLoginRequest,
@@ -6605,7 +6605,7 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, secretBrokerByNode, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, grokQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, grokLoginCapable, grokLoginState, grokAccountByNode, worktreeMetaByNode } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, secretBrokerByNode, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, grokQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, codexProviderSwitchCapable, codexModelSourceByNode, grokLoginCapable, grokLoginState, grokAccountByNode, worktreeMetaByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
@@ -6620,6 +6620,8 @@ return Bun.serve({
         const codexLoginCap = new Set<string>();
         const codexState = new Map<string, CodexLoginState>();
         const codexAcct = new Map<string, string>();
+        const codexSwitchCap = new Set<string>();
+        const codexModelSrc = new Map<string, CodexModelSourceSnapshot>();
         const grokLoginCap = new Set<string>();
         const grokState = new Map<string, GrokLoginState>();
         const grokAcct = new Map<string, string>();
@@ -6653,6 +6655,9 @@ return Bun.serve({
                 if (codexProj.codex_login_capable === true) codexLoginCap.add(r.node_id);
                 if (codexProj.codex_login_state) codexState.set(r.node_id, codexProj.codex_login_state);
                 if (codexProj.codex_account) codexAcct.set(r.node_id, codexProj.codex_account);
+                if (snap?.codex_provider_switch_capable === true) codexSwitchCap.add(r.node_id);
+                const codexSrc = sanitizeCodexModelSource(snap?.codex_model_source);
+                if (codexSrc) codexModelSrc.set(r.node_id, codexSrc);
                 const grokProj = sanitizeGrokLoginProjection(snap);
                 if (grokProj.grok_login_capable === true) grokLoginCap.add(r.node_id);
                 if (grokProj.grok_login_state) grokState.set(r.node_id, grokProj.grok_login_state);
@@ -6663,7 +6668,7 @@ return Bun.serve({
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, secretBrokerByNode: brokerByNode, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, grokQuotaByNode: grokQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, grokLoginCapable: grokLoginCap, grokLoginState: grokState, grokAccountByNode: grokAcct, worktreeMetaByNode: worktreeMeta };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, secretBrokerByNode: brokerByNode, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, grokQuotaByNode: grokQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, codexProviderSwitchCapable: codexSwitchCap, codexModelSourceByNode: codexModelSrc, grokLoginCapable: grokLoginCap, grokLoginState: grokState, grokAccountByNode: grokAcct, worktreeMetaByNode: worktreeMeta };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -6739,6 +6744,8 @@ return Bun.serve({
           ...(s.node_id && codexLoginCapable.has(s.node_id) ? { codex_login_capable: true } : {}),
           ...(s.node_id && codexLoginState.has(s.node_id) ? { codex_login_state: codexLoginState.get(s.node_id) } : {}),
           ...(s.node_id && codexAccountByNode.has(s.node_id) ? { codex_account: codexAccountByNode.get(s.node_id) } : {}),
+          ...(s.node_id && codexProviderSwitchCapable.has(s.node_id) ? { codex_provider_switch_capable: true } : {}),
+          ...(s.node_id && codexModelSourceByNode.has(s.node_id) ? { codex_model_source: codexModelSourceByNode.get(s.node_id) } : {}),
           ...(s.node_id && grokLoginCapable.has(s.node_id) ? { grok_login_capable: true } : {}),
           ...(s.node_id && grokLoginState.has(s.node_id) ? { grok_login_state: grokLoginState.get(s.node_id) } : {}),
           ...(s.node_id && grokAccountByNode.has(s.node_id) ? { grok_account: grokAccountByNode.get(s.node_id) } : {}),
@@ -8936,6 +8943,8 @@ return Bun.serve({
             ...(codexCat.codex_models ? { codex_models: codexCat.codex_models } : {}),
             ...(codexCat.codex_model_efforts ? { codex_model_efforts: codexCat.codex_model_efforts } : {}),
             ...(codexCat.codex_hot_config_capable === true ? { codex_hot_config_capable: true } : {}),
+            ...(codexCat.codex_provider_switch_capable === true ? { codex_provider_switch_capable: true } : {}),
+            ...(codexCat.codex_model_source ? { codex_model_source: codexCat.codex_model_source } : {}),
             ...(codexQuota ? { codex_quota: codexQuota } : {}),
           };
         })(),
