@@ -370,47 +370,63 @@ describe("#6174 grok-quota honesty & double-layer sanitization", () => {
 });
 
 describe("#6174 config-apply-validate for Grok ACP hot model/effort switch", () => {
-  test("allows modelReasoningEffort on grok-build-acp, rejects Codex-only flags & grok-build-cli", () => {
+  test("allows modelReasoningEffort on grok-build-acp and grok-sdk, rejects Codex-only flags & grok-build-cli", () => {
     expect(isGrokAcpRuntime("grok-build-acp")).toBe(true);
+    expect(isGrokAcpRuntime("grok-sdk")).toBe(true);
     expect(isGrokAcpRuntime("grok-build-cli")).toBe(false);
+    expect(isGrokAcpRuntime("grok-build-cli-sdk")).toBe(false);
 
-    expect(validatePatch("grok-4.6", { modelReasoningEffort: "xhigh" }, undefined, "grok-build-acp")).toBeNull();
-    expect(validatePatch("grok-4.6", { modelReasoningEffort: "bogus" }, undefined, "grok-build-acp")?.field).toBe(
+    for (const rt of ["grok-build-acp", "grok-sdk"] as const) {
+      expect(validatePatch("grok-4.6", { modelReasoningEffort: "xhigh" }, undefined, rt)).toBeNull();
+      expect(validatePatch(undefined, { modelReasoningEffort: "medium" }, undefined, rt)).toBeNull();
+      expect(validatePatch("grok-4.6", { modelReasoningEffort: "bogus" }, undefined, rt)?.field).toBe(
+        "flags.modelReasoningEffort",
+      );
+      expect(validatePatch(undefined, { approvalPolicy: "never" }, undefined, rt)?.field).toBe(
+        "flags.approvalPolicy",
+      );
+    }
+    expect(validatePatch("grok-4.6", { modelReasoningEffort: "high" }, undefined, "grok-build-cli")?.field).toBe(
       "flags.modelReasoningEffort",
     );
-    expect(validatePatch(undefined, { approvalPolicy: "never" }, undefined, "grok-build-acp")?.field).toBe(
-      "flags.approvalPolicy",
-    );
-    expect(validatePatch("grok-4.6", { modelReasoningEffort: "high" }, undefined, "grok-build-cli")?.field).toBe(
+    expect(validatePatch("grok-4.6", { modelReasoningEffort: "high" }, undefined, "grok-build-cli-sdk")?.field).toBe(
       "flags.modelReasoningEffort",
     );
 
     expect(readGrokHotConfigCapable(JSON.stringify({ grok_hot_config_capable: true }))).toBe(true);
     expect(readGrokHotConfigCapable(JSON.stringify({}))).toBe(false);
 
-    expect(
-      computeApplyMode("grok-4.6", { modelReasoningEffort: "xhigh" }, undefined, {
-        runtime: "grok-build-acp",
-        grokHotConfigCapable: true,
-      }),
-    ).toBe("hot");
-    expect(
-      computeApplyMode(undefined, { modelReasoningEffort: "high" }, undefined, {
-        runtime: "grok-build-acp",
-        grokHotConfigCapable: true,
-      }),
-    ).toBe("hot");
-    expect(
-      computeApplyMode("grok-4.6", { modelReasoningEffort: "xhigh" }, undefined, {
-        runtime: "grok-build-acp",
-        grokHotConfigCapable: false,
-      }),
-    ).toBe("restart");
-    expect(
-      computeApplyMode("grok-4.6", { modelReasoningEffort: "xhigh" }, ["telegram"], {
-        runtime: "grok-build-acp",
-        grokHotConfigCapable: true,
-      }),
-    ).toBe("restart");
+    for (const rt of ["grok-build-acp", "grok-sdk"] as const) {
+      expect(
+        computeApplyMode("grok-4.6", { modelReasoningEffort: "xhigh" }, undefined, {
+          runtime: rt,
+          grokHotConfigCapable: true,
+        }),
+      ).toBe("hot");
+      expect(
+        computeApplyMode("grok-4.6", {}, undefined, {
+          runtime: rt,
+          grokHotConfigCapable: true,
+        }),
+      ).toBe("hot");
+      expect(
+        computeApplyMode(undefined, { modelReasoningEffort: "high" }, undefined, {
+          runtime: rt,
+          grokHotConfigCapable: true,
+        }),
+      ).toBe("hot");
+      expect(
+        computeApplyMode("grok-4.6", { modelReasoningEffort: "xhigh" }, undefined, {
+          runtime: rt,
+          grokHotConfigCapable: false,
+        }),
+      ).toBe("restart");
+      expect(
+        computeApplyMode("grok-4.6", { modelReasoningEffort: "xhigh" }, ["telegram"], {
+          runtime: rt,
+          grokHotConfigCapable: true,
+        }),
+      ).toBe("restart");
+    }
   });
 });
