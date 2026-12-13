@@ -28,7 +28,16 @@ export const CODEX_SANDBOX_MODES = [
 ] as const;
 
 /** Runtimes that may carry Codex posture / reasoning flags. */
-export const CODEX_CONFIG_FLAG_RUNTIMES = new Set<string>(["codex-sdk", "codex-app-server"]);
+export const CODEX_CONFIG_FLAG_RUNTIMES = new Set<string>([
+  "codex-sdk",
+  "codex-app-server",
+  "codex-app-server-sdk",
+]);
+
+const CODEX_APP_SERVER_RUNTIMES = new Set<string>([
+  "codex-app-server",
+  "codex-app-server-sdk",
+]);
 
 export const CODEX_CONFIG_ONLY_FLAG_KEYS = new Set<string>([
   "approvalPolicy",
@@ -51,7 +60,7 @@ export function validateCodexConfigFlag(
   if (runtime && !CODEX_CONFIG_FLAG_RUNTIMES.has(runtime)) {
     return { field: `flags.${key}`, reason: `only supported for codex-sdk / codex-app-server runtimes` };
   }
-  if (key === "copresenceFullAccess" && runtime && runtime !== "codex-app-server") {
+  if (key === "copresenceFullAccess" && runtime && !CODEX_APP_SERVER_RUNTIMES.has(runtime)) {
     return { field: "flags.copresenceFullAccess", reason: "only supported when node runtime is codex-app-server" };
   }
   switch (key) {

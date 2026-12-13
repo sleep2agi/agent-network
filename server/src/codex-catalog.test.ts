@@ -58,24 +58,30 @@ describe("server codex-catalog & hot config", () => {
   });
 
   test("accepts extended reasoning efforts and classifies hot apply for capable codex-app-server", () => {
-    for (const effort of ["max", "ultra", "persistent"]) {
-      expect(validatePatch(undefined, { modelReasoningEffort: effort }, undefined, "codex-app-server")).toBeNull();
+    for (const runtime of ["codex-app-server", "codex-app-server-sdk"]) {
+      for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]) {
+        expect(validatePatch(undefined, { modelReasoningEffort: effort }, undefined, runtime)).toBeNull();
+      }
+      expect(validatePatch(undefined, { copresenceFullAccess: true }, undefined, runtime)).toBeNull();
     }
+    expect(validatePatch(undefined, { modelReasoningEffort: "high" }, undefined, "claude-sdk")).not.toBeNull();
     expect(readCodexHotConfigCapable(JSON.stringify({ codex_hot_config_capable: true }))).toBe(true);
     expect(readCodexHotConfigCapable(JSON.stringify({}))).toBe(false);
 
-    expect(computeApplyMode("gpt-6.3-astra", {}, undefined, {
-      runtime: "codex-app-server",
-      codexHotConfigCapable: true,
-    })).toBe("hot");
-    expect(computeApplyMode(undefined, { modelReasoningEffort: "high" }, undefined, {
-      runtime: "codex-app-server",
-      codexHotConfigCapable: true,
-    })).toBe("hot");
-    expect(computeApplyMode("gpt-6.3-astra", { modelReasoningEffort: "max" }, undefined, {
-      runtime: "codex-app-server",
-      codexHotConfigCapable: true,
-    })).toBe("hot");
+    for (const runtime of ["codex-app-server", "codex-app-server-sdk"]) {
+      expect(computeApplyMode("gpt-6.3-astra", {}, undefined, {
+        runtime,
+        codexHotConfigCapable: true,
+      })).toBe("hot");
+      expect(computeApplyMode(undefined, { modelReasoningEffort: "persistent" }, undefined, {
+        runtime,
+        codexHotConfigCapable: true,
+      })).toBe("hot");
+      expect(computeApplyMode("gpt-6.3-astra", { modelReasoningEffort: "max" }, undefined, {
+        runtime,
+        codexHotConfigCapable: true,
+      })).toBe("hot");
+    }
     // Unrelated restart-tier flag forces restart even when hot-capable.
     expect(computeApplyMode(undefined, { modelReasoningEffort: "high", sandboxMode: "read-only" }, undefined, {
       runtime: "codex-app-server",
