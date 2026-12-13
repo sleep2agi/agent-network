@@ -70,6 +70,8 @@ export interface GrokCatalogProbeResult {
 export interface GrokCatalogProbeDeps {
   binary?: string;
   run?: (bin: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
+  /** Optional non-blocking async runner (used by `cli.ts` so `grok models` never stalls heartbeats/SSE). */
+  runAsync?: (bin: string, args: string[]) => Promise<{ status: number | null; stdout: string; stderr: string }>;
   timeoutMs?: number;
 }
 
@@ -599,7 +601,9 @@ export function createGrokCatalogCache(
   const runProbe = (now: number): Promise<GrokCatalogProbeResult> => {
     const job = (async () => {
       try {
-        cliProbe = probeGrokModels(deps);
+        cliProbe = deps.runAsync
+          ? classifyGrokModelsOutput(await deps.runAsync(deps.binary ?? "grok", ["models"]))
+          : probeGrokModels(deps);
         lastAt = now;
       } catch {
         // Keep previous state; never fail heartbeat.

@@ -103,6 +103,31 @@ import {
   createCodexQuotaMonitor,
   type CodexQuotaMonitor,
 } from "./runtime/codex-quota.js";
+import {
+  createGrokLoginManager,
+  createGrokLoginStateMonitor,
+  type GrokLoginManager,
+  type GrokLoginStateMonitor,
+} from "./runtime/grok-login.js";
+import {
+  createGrokCatalogCache,
+  type GrokCatalogCache,
+} from "./runtime/grok-build-acp/grok-catalog.js";
+import {
+  createGrokSessionUsageAccumulator,
+  isGrokBalanceExhaustedError,
+  type GrokQuotaSnapshot,
+} from "./runtime/grok-build-acp/grok-usage-quota.js";
+import {
+  buildGrokCatalogSnapshotFields,
+  buildGrokHomeEnvOverride,
+  classifyGrokModelAuthError,
+  grokCatalogFieldsChanged,
+  grokQuotaSnapshotChanged,
+  mergeGrokQuotaSignal,
+  resolveGrokHomeForNode,
+  resolveGrokReasoningEffort,
+} from "./runtime/grok-build-acp/grok-node-bridge.js";
 import { reportedTask } from "./project-dir-mismatch.js";
 import { decideQueuedRowStart, QUEUED_ROW_CHECK_LIMIT } from "./runtime/codex-app-server/queued-row-hub-check";
 import {
@@ -113,6 +138,7 @@ import {
 import { decideFollowUpHubState } from "./runtime/codex-app-server/followup-hub-check";
 import type { OwnedFollowUpReceiptEntry } from "./runtime/codex-app-server/receipt-ledger";
 import { followUpInputHash, followUpAnswerPrompt, type OwnedFollowUpAdapter } from "./runtime/codex-app-server/owned-followup-controller";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join, isAbsolute, resolve } from "path";
 import { loadNodeSecrets, runNodeSecretProbeIfRequested } from "./node-secrets.js";
@@ -1634,6 +1660,12 @@ function writebackCodexPendingThread(threadId: string, serverUrl: string) {
 
 function clearGrokSession(reason: string) {
   grokSessionId = undefined;
+  grokUsageAccumulator.reset();
+  if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
+    void import("./runtime/grok-build-acp/warm-session")
+      .then((m) => m.invalidateGrokWarmSession(reason))
+      .catch(() => undefined);
+  }
   if (!configFilePath) return;
   try {
     const cfg = JSON.parse(readFileSync(configFilePath, "utf-8"));
@@ -1860,7 +1892,7 @@ import {
   type LocalIpcErrorCode,
   type LocalIpcServerHandle,
 } from "./runtime/local-ipc-server";
-import { classifyModelAuthError, copresenceTmuxSession, createCodexHealthMonitor, describeModelAuthBlock, gateStatusOnModelAuth, healthIntervalFromEnv, ModelAuthTracker, probeAppServerWs, type NodeHealthReport } from "./runtime/codex-health";
+import { classifyModelAuthError, copresenceTmuxSession, createCodexHealthMonitor, describeModelAuthBlock, gateStatusOnModelAuth, healthIntervalFromEnv, ModelAuthTracker, probeAppServerWs, type ModelAuthState, type NodeHealthReport } from "./runtime/codex-health";
 import { probeWindowsTuiHealth, readWindowsTuiIdentity } from "./runtime/windows-tui-health";
 import { systemdSupervisionSnapshot } from "./runtime/systemd-supervision-snapshot.js";
 import { consumePlannedRestart, currentBootId, writeRestartIntent } from "./runtime/restart-intent.js";
@@ -1979,6 +2011,21 @@ let codexLoginManager: CodexLoginManager | null = null;
 let codexQuotaMonitor: CodexQuotaMonitor | null = null;
 let codexQuotaInitialReportReady = false;
 let codexQuotaPendingInitialPush = false;
+// #6174 / #6175 —— 本节点的 Grok 脱敏登录态监控、单节点隔离 Device Code 控制器、动态目录缓存、
+// 诚实额度态与会话用量累计器（仅 RUNTIME === "grok" 启用；零 TDZ，非 Grok 节点零开销）。
+let grokHomeForNode: string | null = null;
+let grokLoginStateMonitor: GrokLoginStateMonitor | null = null;
+let grokLoginManager: GrokLoginManager | null = null;
+let grokCatalogCache: GrokCatalogCache | null = null;
+let grokQuotaSnapshot: GrokQuotaSnapshot | null = null;
+let grokModelAuthState: ModelAuthState = "unknown";
+let grokSupportsImagePrompt: boolean | null = null;
+let grokLoginGeneration = 0;
+let grokEffectiveModel: string | undefined;
+let grokModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
+let grokInitialReportReady = false;
+let grokPendingInitialPush = false;
+const grokUsageAccumulator = createGrokSessionUsageAccumulator();
 // #622 —— host_supervisor 的逐 runtime 自检(见 runtime/runtime-readiness.ts)。非 daemon 恒为 null。
 let runtimeReadinessMonitor: { current(): Record<string, import("./runtime/runtime-readiness.js").RuntimeReadiness> | undefined } | null = null;
 let codexForkCapabilityMonitor: ReturnType<typeof import("./runtime/codex-fork-capability.js").createCodexForkCapabilityMonitor> | null = null;
@@ -2142,6 +2189,39 @@ function codexCatalogSnapshotFields(): Record<string, unknown> {
   return out;
 }
 
+function resolveGrokBinaryForNode(): string {
+  return chooseGrokBinary({
+    env: process.env as { GROK_BINARY?: string },
+    config: fileConfig as { grokBinary?: string; grokBinaryVersion?: string },
+    existsSync,
+  }).binary;
+}
+
+function scheduleGrokStatusPush(): void {
+  if (grokInitialReportReady) {
+    void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+  } else {
+    grokPendingInitialPush = true;
+  }
+}
+
+/** #6175 —— 心跳里取 Grok 脱敏登录态与源端脱敏账号字段（纯读缓存，绝不阻塞心跳、绝不暴露明文凭据）。 */
+function grokLoginSnapshotFields(): Record<string, unknown> {
+  try {
+    if (grokLoginStateMonitor) return { ...grokLoginStateMonitor.snapshot() };
+  } catch { /* fail-closed */ }
+  return { grok_login_capable: true, grok_login_state: "needs_login", grok_account: null };
+}
+
+/** #6174 —— 心跳里取 Grok 动态模型目录、思考档位、ACP 热切能力与诚实额度快照（无数据省略、绝不造 0）。 */
+function grokCatalogSnapshotFields(): Record<string, unknown> {
+  return buildGrokCatalogSnapshotFields({
+    executionMode: GROK_EXECUTION_MODE,
+    catalog: grokCatalogCache?.current() ?? null,
+    quota: grokQuotaSnapshot,
+  });
+}
+
 // CLI 等选项的可观测信号（#cli-prompt-options ②）。
 // 只读我们 spawn 的子进程 stderr/stdout —— 不碰任何 TUI 行为，检测到就上报、不改输出。
 const interactivePromptTracker = createPromptTracker();
@@ -2180,6 +2260,7 @@ function rulesFileDeps() {
       },
     } : {}),
     ...(codexLoginManager ? { codexLogin: codexLoginManager } : {}),
+    ...(grokLoginManager ? { grokLogin: grokLoginManager } : {}),
     logsTail: (raw: string | undefined) => tailNodeLogs(
       PRIVATE_LOG_DIR,
       parseLogsTailParams(raw),
@@ -2932,10 +3013,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     // schema already accepts `model`; on a hub that ignores it nothing breaks.
     // OpenCode V2 reports the TUI session model the same way. config_snapshot.model
     // stays the configured value, so a dashboard model edit is not false-finalized.
-    ...((RUNTIME === "grok" && grokEffectiveModel)
+    ...((RUNTIME === "grok" && (grokEffectiveModel || (GROK_EXECUTION_MODE === "acp" ? MODEL : undefined)))
       || (RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeEffectiveModel)
       || (RUNTIME === "antigravity" && (agyEffectiveModel || MODEL))
-      ? { model: RUNTIME === "grok" ? grokEffectiveModel : RUNTIME === "opencode" ? opencodeEffectiveModel : (agyEffectiveModel || MODEL) }
+      ? { model: RUNTIME === "grok" ? (grokEffectiveModel || MODEL) : RUNTIME === "opencode" ? opencodeEffectiveModel : (agyEffectiveModel || MODEL) }
       : {}),
     // #448 —— 分层健康(codex-app-server);旧 Hub 静默丢弃该键,不会拒整份上报。
     // #594 —— 上报用 reportedNodeHealth()(多带 codex_login);上面的 model_auth 闸门仍只看监视器那份。
@@ -2966,6 +3047,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(RUNTIME === "codex" || RUNTIME === "codex-app-server" ? codexCatalogSnapshotFields() : {}),
       // #5937 / #6162 —— Codex 5h/周额度快照（仅合法快照且订阅登录态上报，无数据省略；旧 Hub 静默忽略）
       ...(RUNTIME === "codex" || RUNTIME === "codex-app-server" ? codexQuotaSnapshotFields() : {}),
+      // #6175 —— Grok 节点登录能力声明、脱敏登录态与源端脱敏账号（仅 grok-build-acp / grok-build-cli；旧 Hub 静默忽略）
+      ...(RUNTIME === "grok" ? grokLoginSnapshotFields() : {}),
+      // #6174 —— Grok 动态模型目录、思考档位、ACP 热切能力与诚实额度快照（无数据省略、绝不造 0；旧 Hub 静默忽略）
+      ...(RUNTIME === "grok" ? grokCatalogSnapshotFields() : {}),
       ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
         const externalSecretServer = isExternalSecretServer();
         const opencodeDeliverableKeys = RUNTIME === "opencode" && !externalSecretServer
@@ -3757,11 +3842,7 @@ let grokSessionId: string | undefined = RUNTIME === "grok" ? (SESSION_ID || unde
 let agySessionId: string | undefined = undefined;
 // 每次 agy acp --login 切号成功后递增：防止登录完成时仍在途的旧账号回合通过 onSession 把旧 sessionId 写回。
 let agyLoginGeneration = 0;
-// #1958 — model the ACP session actually ran with (readback from the agent),
-// and where that knowledge came from. Reported to the hub as `model` so the
-// dashboard shows the running model rather than the configured one.
-let grokEffectiveModel: string | undefined;
-let grokModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
+// grokEffectiveModel / grokModelSource hoisted above Grok monitors (#6174/#6175) to avoid startup TDZ.
 // agyEffectiveModel / agyModelSource hoisted above agyQuotaMonitor (#6022) to avoid startup probe TDZ.
 // OpenCode V2 TUI selection. Display only: never written back into config.json.
 let opencodeEffectiveModel: string | undefined;
@@ -4180,8 +4261,22 @@ const hotSecretsController: HotSecretController | null =
               .then((m) => m.invalidateAgyWarmSession("hot-secret-applied"))
               .catch(() => undefined);
           }
-          // 4. claude-agent-sdk, grok-acp spawn per-turn child processes
-          //    inheriting process.env; claudeSessionId / grokSessionId remain intact.
+          // 3b. grok-build-acp keeps a warm ACP child across turns (#6174); invalidate it
+          //     so the next turn spawns fresh with the updated process.env while keeping grokSessionId.
+          if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
+            await import("./runtime/grok-build-acp/warm-session")
+              .then((m) => m.invalidateGrokWarmSession("hot-secret-applied"))
+              .catch(() => undefined);
+          }
+          if (RUNTIME === "grok") {
+            grokModelAuthState = "ok";
+            const loginChanged = grokLoginStateMonitor?.tick() ?? false;
+            if (loginChanged) {
+              void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+            }
+          }
+          // 4. claude-agent-sdk spawns per-turn child processes inheriting process.env;
+          //    claudeSessionId remains intact.
           if (RUNTIME === "claude") {
             const hp = refreshClaudeHubProviderState("hot-secrets");
             if (hp.changed) {
@@ -6576,6 +6671,15 @@ async function processWithAntigravity(
   }
 }
 
+async function closeGrokWarmRuntime(reason: string): Promise<void> {
+  if (RUNTIME !== "grok" || GROK_EXECUTION_MODE !== "acp") return;
+  await import("./runtime/grok-build-acp/warm-session")
+    .then((m) => m.closeGrokWarmSession(reason))
+    .catch((e: any) => {
+      warn(`[grok] warm session close failed (${reason}): ${e?.message || e}`);
+    });
+}
+
 async function processWithGrok(
   task: string,
   from: string,
@@ -6583,12 +6687,17 @@ async function processWithGrok(
   evidence?: TaskRuntimeEvidenceReporter,
 ): Promise<string> {
   if (images?.length) {
-    warn(`[grok] image attachments received but Grok ACP fixture reports promptCapabilities.image=false; sending text-only prompt`);
+    if (grokSupportsImagePrompt === true) {
+      debug(`[grok] image attachments received on image-capable Grok ACP build; sending text-only prompt until ACP image blocks are wired`);
+    } else {
+      warn(`[grok] image attachments received but Grok ACP fixture reports promptCapabilities.image=false; sending text-only prompt`);
+    }
   }
 
+  const grokBinary = resolveGrokBinaryForNode();
   try {
     const { execFileSync } = await import("child_process");
-    const version = execFileSync("grok", ["--version"], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const version = execFileSync(grokBinary, ["--version"], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     debug(`[grok] ${version}`);
   } catch (e: any) {
     // 2026-08-30 —— 这里原来一句话吞掉全部失败:「not found. Install Grok Build CLI」。
@@ -6599,6 +6708,7 @@ async function processWithGrok(
   }
 
   const { runGrokAcpTurn } = await import("./runtime/grok-build-acp/runtime");
+  const { getDefaultGrokWarmSession, invalidateGrokWarmSession } = await import("./runtime/grok-build-acp/warm-session");
   // #204 — build the commhub MCP entry from this node's *current* identity
   // (ALIAS / AUTH_TOKEN / COMMHUB_URL / RESUME_ID, already resolved at boot
   // from --alias / config.json / env via resolveAlias). Passing this list
@@ -6743,6 +6853,13 @@ async function processWithGrok(
 
   const runOnce = async (sessionId?: string, label = "primary") => {
     const t0 = Date.now();
+    const turnLoginGen = grokLoginGeneration;
+    let activeTurnSessionId = sessionId;
+    const grokReasoningEffort = resolveGrokReasoningEffort(fileConfig.flags);
+    const defaultGrokHome = process.env.GROK_HOME?.trim() || join(homedir(), ".grok");
+    const grokTurnEnv = grokHomeForNode && grokHomeForNode !== defaultGrokHome
+      ? buildGrokHomeEnvOverride(grokHomeForNode, process.env, homedir())
+      : undefined;
     // #1917 ① / ② — a long grok turn used to write nothing between "start"
     // and "done" (observed: 16.4 min, 11 node-log lines, 8–9 of them one
     // repeated stderr warning), so "looks stuck" and "is stuck" read the
@@ -6756,11 +6873,18 @@ async function processWithGrok(
     try {
     result = await runGrokAcpTurn({
       prompt: promptPrefix + buildGrokCommhubPrompt(task, from),
+      binary: grokBinary,
       cwd: grokCwd,
+      env: grokTurnEnv,
       sessionId,
-      // #1958 — was never passed: the child ran `grok agent stdio` and the
-      // session kept whatever model it had while the hub showed config.model.
+      // #1958 / #6174 — pin model and hot-switch in-place on the warm session
+      // via `session/set_model` + `session/set_config_option` (`reasoning_effort`),
+      // automatically falling back to cold respawn if unsupported or failed.
       model: MODEL || undefined,
+      warmSession: getDefaultGrokWarmSession(),
+      hotModelSwitch: true,
+      reasoningEffort: grokReasoningEffort,
+      probeBilling: true,
       mcpServers: grokMcpServers,
       timeoutMs: resolveAcpIdleTimeout({
         envValue: process.env.ACP_IDLE_TIMEOUT_MS,
@@ -6778,7 +6902,42 @@ async function processWithGrok(
         flagValue: fileConfig.flags?.grokAcpDrainMs,
         defaultMs: 15000,
       }).valueMs,
-      onSession: (newSessionId) => writebackGrokSession(newSessionId),
+      onSession: (newSessionId) => {
+        activeTurnSessionId = newSessionId;
+        if (grokLoginGeneration === turnLoginGen) writebackGrokSession(newSessionId);
+      },
+      onCatalog: (catalog) => {
+        if (grokLoginGeneration !== turnLoginGen) return;
+        if (catalog.supportsImagePrompt !== null) grokSupportsImagePrompt = catalog.supportsImagePrompt;
+        const before = grokCatalogSnapshotFields();
+        grokCatalogCache?.mergeLiveCatalog(catalog);
+        if (grokCatalogFieldsChanged(before, grokCatalogSnapshotFields())) {
+          scheduleGrokStatusPush();
+        }
+      },
+      onUsage: (usage) => {
+        if (grokLoginGeneration !== turnLoginGen) return;
+        if (usage.turnDelta) {
+          reportTokenUsage(
+            usage.turnDelta.modelId || grokEffectiveModel || MODEL,
+            usage.turnDelta.inputTokens,
+            usage.turnDelta.outputTokens,
+            { cacheReadTokens: usage.turnDelta.cacheReadTokens, turns: 1 },
+          );
+        }
+        const accumulated = grokUsageAccumulator.recordTurn(activeTurnSessionId || grokSessionId, usage);
+        if (accumulated) {
+          updateRuntimeContextUsageSnapshot(accumulated, { push: true, forcePush: true });
+        }
+      },
+      onBalanceSignal: (quota) => {
+        if (grokLoginGeneration !== turnLoginGen) return;
+        const nextQuota = mergeGrokQuotaSignal(grokQuotaSnapshot, quota);
+        if (grokQuotaSnapshotChanged(grokQuotaSnapshot, nextQuota)) {
+          grokQuotaSnapshot = nextQuota;
+          scheduleGrokStatusPush();
+        }
+      },
       onPhase: (phase) => {
         localStreamBus.emitPhase(phase);
         const stageUpdate = summarizePhaseForRemoteStage(phase);
@@ -6835,12 +6994,22 @@ async function processWithGrok(
       if (summary) log(summary.line);
     }
     const dt = Date.now() - t0;
-    if (result.effectiveModel !== grokEffectiveModel || result.modelSource !== grokModelSource) {
-      grokEffectiveModel = result.effectiveModel;
-      grokModelSource = result.modelSource;
-      log(`[grok] #1958 model=${result.effectiveModel ?? "(unknown)"} source=${result.modelSource}${MODEL && result.effectiveModel !== MODEL ? ` configured=${MODEL}` : ""}`);
+    if (grokLoginGeneration === turnLoginGen) {
+      let shouldPush = false;
+      if (grokModelAuthState !== "ok") {
+        grokModelAuthState = "ok";
+        grokLoginStateMonitor?.refresh();
+        shouldPush = true;
+      }
+      if (result.effectiveModel !== grokEffectiveModel || result.modelSource !== grokModelSource) {
+        grokEffectiveModel = result.effectiveModel;
+        grokModelSource = result.modelSource;
+        shouldPush = true;
+        log(`[grok] #1958 model=${result.effectiveModel ?? "(unknown)"} source=${result.modelSource}${MODEL && result.effectiveModel !== MODEL ? ` configured=${MODEL}` : ""}`);
+      }
+      if (shouldPush) scheduleGrokStatusPush();
     }
-    log(`[grok] done ${label} | ${dt}ms | session=${result.sessionId.slice(0, 8)} | chunks=${result.state.chunks} replay_skipped=${result.state.skippedReplay}`);
+    log(`[grok] done ${label} | ${dt}ms | session=${result.sessionId.slice(0, 8)} | chunks=${result.state.chunks} replay_skipped=${result.state.skippedReplay} | warm=${result.reusedWarmSession ? "hit" : (result.warmMissReason ?? "cold")}${result.hotSwitchedModel ? " hot_switch=1" : ""}`);
     if (result.stopReason === "cancelled") {
       clearInteractivePrompt("turn-completed");
       throw new AcpTurnCancelledError(sanitizeGrokCommhubLeak(result.replyText));
@@ -6880,10 +7049,25 @@ async function processWithGrok(
     return await runOnce(firstSessionId, "primary");
   } catch (e: any) {
     const message = String(e?.message || e);
-    if (firstSessionId && /ACP error -32603|Internal error/i.test(message)) {
+    const authErr = classifyGrokModelAuthError(e);
+    if (authErr) {
+      grokModelAuthState = authErr;
+      grokLoginStateMonitor?.refresh();
+      await invalidateGrokWarmSession("auth_error").catch(() => undefined);
+      scheduleGrokStatusPush();
+    }
+    if (
+      firstSessionId
+      && !authErr
+      && !isGrokBalanceExhaustedError(e)
+      && /ACP error -32603|Internal error/i.test(message)
+    ) {
       warn(`[grok] ${message}; retrying once with a fresh session`);
       clearGrokSession("-32603 internal error");
       return await runOnce(undefined, "fresh-retry");
+    }
+    if (!authErr) {
+      await invalidateGrokWarmSession("turn_failed").catch(() => undefined);
     }
     throw e;
   }
@@ -9764,6 +9948,7 @@ async function processConfigUpdate(): Promise<void> {
       await Promise.allSettled([
         closeOpencodeRuntime("config restart_only"),
         closeAntigravityWarmRuntime("config restart_only"),
+        closeGrokWarmRuntime("config restart_only"),
         closeCodexAppServerOnExit("config restart_only"),
       ]);
       // 2026-10-31 —— 退出前写**持久标记**：退出码只有 8 bit、语义由接收方解释、且不持久。
@@ -9784,7 +9969,16 @@ async function processConfigUpdate(): Promise<void> {
     }
 
     // Defense-in-depth local validation (hub validator drift guard).
-    const localFail = validateLocalPatch(update.patch, { runtime: fileConfig?.runtime });
+    const effectiveConfigRuntime = fileConfig?.runtime ?? (
+      RUNTIME === "antigravity"
+        ? "antigravity-acp"
+        : RUNTIME === "codex-app-server"
+          ? "codex-app-server"
+          : RUNTIME === "grok"
+            ? (GROK_EXECUTION_MODE === "acp" ? "grok-build-acp" : "grok-build-cli")
+            : undefined
+    );
+    const localFail = validateLocalPatch(update.patch, { runtime: effectiveConfigRuntime });
     if (localFail) {
       warn(`[config-apply] local validate rejected ${updateId}: ${localFail.field}=${localFail.reason}`);
       await callCommHub("ack_config_update", {
@@ -9841,12 +10035,13 @@ async function processConfigUpdate(): Promise<void> {
     }
 
     const localMode = computeConfigApplyMode(update.patch, {
-      runtime: fileConfig?.runtime ?? (RUNTIME === "antigravity" ? "antigravity-acp" : (RUNTIME === "codex-app-server" ? "codex-app-server" : undefined)),
+      runtime: effectiveConfigRuntime,
       opencodeGeneration: fileConfig?.opencodeGeneration,
       requestedMode: update.apply_mode,
       hotModelSwitchAvailable: opencodeCopresenceSession?.isRunning === true
         && typeof opencodeCopresenceSession.setSelectedModel === "function",
       codexHotConfigCapable: RUNTIME === "codex-app-server" || fileConfig?.runtime === "codex-app-server",
+      grokHotConfigCapable: RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp",
     });
     if (localMode !== update.apply_mode) {
       warn(`[config-apply] mode mismatch hub=${update.apply_mode} local=${localMode}; trusting local for safety`);
@@ -9999,6 +10194,13 @@ async function processConfigUpdate(): Promise<void> {
           .then((m) => m.invalidateAgyWarmSession("hot-model-update"))
           .catch(() => undefined);
       }
+      if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp" && update.patch.model !== undefined) {
+        MODEL = update.patch.model;
+        // Clear prior turn's readback so model_effective awaits verification on the
+        // next warm hot-switch (or cold fallback), without tearing down the warm child.
+        grokEffectiveModel = undefined;
+        grokModelSource = undefined;
+      }
       applyDaemonExtraPath(fileConfig.daemonExtraPath);
       currentConfigRevision += 1;
       await callCommHub("ack_config_update", {
@@ -10006,7 +10208,7 @@ async function processConfigUpdate(): Promise<void> {
         status: "applied",
         new_revision: currentConfigRevision,
       });
-      log(`[config-apply] HOT applied ${updateId} → revision=${currentConfigRevision}${update.patch.model !== undefined && RUNTIME === "antigravity" ? ` model=${MODEL}` : ""}`);
+      log(`[config-apply] HOT applied ${updateId} → revision=${currentConfigRevision}${update.patch.model !== undefined && (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp")) ? ` model=${MODEL}` : ""}`);
       void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       return;
     }
@@ -10024,6 +10226,7 @@ async function processConfigUpdate(): Promise<void> {
     await Promise.allSettled([
       closeOpencodeRuntime("config restart"),
       closeAntigravityWarmRuntime("config restart"),
+      closeGrokWarmRuntime("config restart"),
       closeCodexAppServerOnExit("config restart"),
     ]);
     writeRestartIntent(NODE_DIR, {
@@ -10970,6 +11173,102 @@ if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
     warn(`[codex] shared-login check skipped: ${e?.message || e}`);
   }
 }
+// #6174 / #6175 —— 启动前探测本节点隔离 GROK_HOME 脱敏登录态，并备好单节点 Device Code 控制器与动态目录缓存。
+if (RUNTIME === "grok") {
+  const resolvedGrokHome = resolveGrokHomeForNode({
+    configGrokHome: (fileConfig as { grokHome?: unknown }).grokHome,
+    envGrokHome: process.env.GROK_HOME,
+    homeDir: homedir(),
+  });
+  grokHomeForNode = resolvedGrokHome;
+  try {
+    const grokLoginInterval = 60_000;
+    grokLoginStateMonitor = createGrokLoginStateMonitor({
+      grokHome: resolvedGrokHome,
+      getModelAuthState: () => grokModelAuthState,
+      minIntervalMs: grokLoginInterval,
+    });
+    grokLoginStateMonitor.refresh();
+    grokCatalogCache = createGrokCatalogCache({
+      binary: resolveGrokBinaryForNode(),
+      runAsync: (bin, args) => new Promise((resolve) => {
+        execFile(
+          bin,
+          args,
+          {
+            encoding: "utf8",
+            timeout: 10_000,
+            maxBuffer: 2 * 1024 * 1024,
+            env: buildGrokHomeEnvOverride(resolvedGrokHome, process.env, homedir()),
+            windowsHide: true,
+          },
+          (err, stdout, stderr) => {
+            const rawCode = (err as { code?: unknown } | null)?.code;
+            const status = !err ? 0 : (typeof rawCode === "number" ? rawCode : 1);
+            resolve({ status, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+          },
+        );
+      }),
+    });
+    const refreshGrokCatalogAndPush = async (force = false) => {
+      if (!grokCatalogCache) return;
+      const before = grokCatalogSnapshotFields();
+      await (force ? grokCatalogCache.forceRefresh() : grokCatalogCache.refresh()).catch(() => undefined);
+      if (grokCatalogFieldsChanged(before, grokCatalogSnapshotFields())) {
+        scheduleGrokStatusPush();
+      }
+    };
+    const startupCatalogTimer = setTimeout(() => { void refreshGrokCatalogAndPush(false); }, 0);
+    (startupCatalogTimer as any)?.unref?.();
+    const periodicCatalogTimer = setInterval(() => { void refreshGrokCatalogAndPush(false); }, 10 * 60_000);
+    (periodicCatalogTimer as any)?.unref?.();
+    grokLoginManager = createGrokLoginManager({
+      grokHome: resolvedGrokHome,
+      getBinary: resolveGrokBinaryForNode,
+      onLoginSuccess: async () => {
+        grokLoginGeneration += 1;
+        grokModelAuthState = "ok";
+        grokQuotaSnapshot = null;
+        grokEffectiveModel = undefined;
+        grokModelSource = undefined;
+        grokUsageAccumulator.reset();
+        runtimeContextUsageHeartbeatSnapshot = null;
+        clearGrokSession("grok_login_switched");
+        if (GROK_EXECUTION_MODE === "acp") {
+          await import("./runtime/grok-build-acp/warm-session")
+            .then((m) => m.invalidateGrokWarmSession("grok_login_switched"))
+            .catch(() => undefined);
+        }
+        grokLoginStateMonitor?.refresh();
+        await grokCatalogCache?.forceRefresh().catch(() => undefined);
+        await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      },
+    });
+    setInterval(() => {
+      try {
+        const prevState = grokLoginStateMonitor?.current().state;
+        const stateChanged = grokLoginStateMonitor?.tick() ?? false;
+        const nextState = grokLoginStateMonitor?.current().state;
+        if (stateChanged && prevState !== "logged_in" && nextState === "logged_in") {
+          grokModelAuthState = "ok";
+          grokQuotaSnapshot = null;
+          if (GROK_EXECUTION_MODE === "acp") {
+            void import("./runtime/grok-build-acp/warm-session")
+              .then((m) => m.invalidateGrokWarmSession("grok_login_detected"))
+              .catch(() => undefined);
+          }
+          void refreshGrokCatalogAndPush(true);
+        }
+        if (stateChanged) {
+          void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+        }
+      } catch { /* observability only */ }
+    }, grokLoginInterval).unref?.();
+  } catch (e: any) {
+    // Observability must never be the reason a node will not start.
+    warn(`[grok] login/catalog monitor init skipped: ${e?.message || e}`);
+  }
+}
 // #6000 — Startup registration retries transient network/proxy/5xx/429 errors
 // with capped exponential backoff while keeping permanent 401/403 and required
 // schema (-32602) rejections fast-fail. Temporary signal handlers allow clean
@@ -11094,6 +11393,7 @@ if (fileConfig.role !== "host_supervisor") {
   log("[startup] waiting for initial report_status (timeout=2000ms)...");
   agyQuotaPendingInitialPush = false;
   codexQuotaPendingInitialPush = false;
+  grokPendingInitialPush = false;
   await Promise.race([
     reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`)),
     new Promise<void>((resolve) => {
@@ -11107,9 +11407,11 @@ if (fileConfig.role !== "host_supervisor") {
   log(`[startup] initial report_status ${initialReportTimedOut ? "timed out (continuing)" : "completed"} (${Date.now() - tReport}ms)`);
   agyQuotaInitialReportReady = true;
   codexQuotaInitialReportReady = true;
-  if (agyQuotaPendingInitialPush || codexQuotaPendingInitialPush) {
+  grokInitialReportReady = true;
+  if (agyQuotaPendingInitialPush || codexQuotaPendingInitialPush || grokPendingInitialPush) {
     agyQuotaPendingInitialPush = false;
     codexQuotaPendingInitialPush = false;
+    grokPendingInitialPush = false;
     void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
   }
 }
@@ -11713,6 +12015,7 @@ const shutdown = async () => {
   await Promise.allSettled([
     closeOpencodeRuntime("signal shutdown"),
     closeAntigravityWarmRuntime("signal shutdown"),
+    closeGrokWarmRuntime("signal shutdown"),
     closeCodexAppServerOnExit("signal shutdown"),
   ]);
   await grokCopresenceRuntimeSession?.close().catch((e: any) => {
@@ -11744,6 +12047,7 @@ const shutdown = async () => {
   commhubCompensation?.stop();
   codexQuotaMonitor?.stop();
   codexLoginManager?.close();
+  grokLoginManager?.close();
   await reportStatus("offline").catch(() => {});
   instanceLock?.release();
   process.exit(0);
