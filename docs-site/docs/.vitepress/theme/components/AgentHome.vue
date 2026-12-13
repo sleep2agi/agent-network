@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useData } from 'vitepress'
 
 const { frontmatter, lang, isDark } = useData()
@@ -30,7 +30,12 @@ const shots = computed(() => [
     text: tr('为 OpenCode V2 选择模型服务商，按任务切换模型。也可以接入自己的推理服务。', 'Configure a provider for OpenCode V2, switch models for different tasks or connect your own inference service.') },
 ])
 const shot = computed(() => shots.value[tab.value])
-const shotUrl = computed(() => `/network/${shot.value.id}-${isDark.value ? 'dark' : 'light'}.webp`)
+// SSR cannot see the saved appearance. Bind these URLs after hydration so
+// Vue also patches them on a direct visit with dark mode already enabled.
+const mounted = ref(false)
+onMounted(() => { mounted.value = true })
+const mode = computed(() => mounted.value && isDark.value ? 'dark' : 'light')
+const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
 function tryDemo() {
   if (!workspace.value) return
   workspace.value.open = true
@@ -96,8 +101,8 @@ function tryDemo() {
       </div>
       <p aria-live="polite">{{ shot.text }}</p>
       <a :href="shotUrl" class="screen" target="_blank" rel="noopener">
-        <img v-for="mode in ['light', 'dark']" :key="mode" :class="mode + '-shot'"
-          :src="`/network/${shot.id}-${mode}.webp`" :alt="shot.title" width="2880" height="1800" loading="lazy"/>
+        <img v-for="theme in ['light', 'dark']" :key="theme" :class="theme + '-shot'"
+          :src="`/network/${shot.id}-${theme}.webp`" :alt="shot.title" width="2880" height="1800" loading="lazy"/>
       </a>
       <details ref="workspace" id="workspace"><summary>{{ tr('打开交互演示，试试派活和审批', 'Try assigning and approving tasks') }}</summary>
         <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
@@ -135,7 +140,7 @@ function tryDemo() {
         <div class="choices"><a class="solid" :href="url('/download')">{{ tr('下载客户端','Download app') }} ↓</a><a :href="url('/guide/install')">{{ tr('安装 CLI','Install CLI') }} →</a></div>
         <div class="more"><a :href="repo">GitHub ↗</a><a :href="url('/changelog')">{{ tr('更新日志','Changelog') }}</a><a :href="url('/community')">{{ tr('社区','Community') }}</a><a :href="url('/privacy')">{{ tr('隐私政策','Privacy') }}</a></div>
       </div>
-      <figure><video controls playsinline preload="none" :poster="`/network/chat-${isDark ? 'dark' : 'light'}.webp`" :aria-label="tr('产品介绍','Product tour')" src="/intro/anet-intro-v6.mp4"/>
+      <figure><video controls playsinline preload="none" :poster="mounted ? `/network/chat-${mode}.webp` : undefined" :aria-label="tr('产品介绍','Product tour')" src="/intro/anet-intro-v6.mp4"/>
         <figcaption>{{ tr('48 秒产品介绍 · 片中数据截至 2026 年 11 月 15 日','48-second tour · Figures as of November 15, 2026') }}</figcaption></figure>
     </section>
   </main>
@@ -235,6 +240,8 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
 .split p{margin:20px 0 24px}.split a:not(.solid){color:var(--vp-c-brand-1);font-weight:600}
 .diagram {
   position: relative;
+  min-width: 0;
+  width: 100%;
   background: radial-gradient(var(--edge) 1px, transparent 1.2px) 50% / 17px 17px, var(--vp-c-bg);
   border: 1px solid var(--edge);
   border-radius: 18px;
@@ -264,7 +271,7 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
 .diagram .relay { width: 60%; justify-self: center; color: var(--headline); border-color: var(--track); }
 .relay strong { font-size: 1.25em; }
 @media(max-width:520px){
-  .diagram{font-size:12px;min-height:190px}
+  .diagram{font-size:12px;aspect-ratio:auto;height:190px;min-height:0}
   .diagram span,.diagram .relay{width:90%;border-radius:8px}
   .diagram .relay{width:68%}
 }
