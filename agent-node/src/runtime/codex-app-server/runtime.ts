@@ -47,6 +47,14 @@ import {
   createCodexAppServerLiveStreamTracker,
   type CodexAppServerLiveEvent,
 } from "./live-stream";
+import {
+  createCodexClientSteerController,
+  extractCodexSteerTurnId,
+  type CodexClientSteerController,
+  type CodexClientSteerOutcome,
+} from "./client-steer";
+
+export type { CodexClientSteerController, CodexClientSteerOutcome } from "./client-steer";
 
 export interface CodexAppServerRuntimeSession {
   client: CodexAppServerClient;
@@ -57,6 +65,9 @@ export interface CodexAppServerRuntimeSession {
   threadId: string;
   /** #448 — the app-server ws url (owned or shared), for the health probe. */
   url?: string;
+  /** #6162 PR A — client-initiated `turn/steer` controller with interrupt mutual exclusion. */
+  steerController?: CodexClientSteerController;
+  steerActiveTurn?: (instruction: string) => Promise<CodexClientSteerOutcome>;
   get isRunning(): boolean;
 }
 
@@ -385,6 +396,37 @@ export async function openCodexAppServerRuntime(opts: {
       for (const line of lines) warn(line);
       throw bootErr;
     }
+    const isSessionAlive = (): boolean => {
+      // Owned server: the child must be alive. Shared server: rely on the
+      // ws client's connection state.
+      if (proc) return proc.exitCode === null && !proc.killed;
+      return client.isConnected;
+    };
+    const steerController = createCodexClientSteerController({
+      isSessionRunning: isSessionAlive,
+      getThreadId: () => bridge.getThreadId(),
+      getActiveOwnedTurnId: () => bridge.getActiveTurnId(),
+      getExternalActiveTurnId: () => bridge.externalActiveTurn(),
+      requestTurnSteer: (params) => client.request("turn/steer", params),
+    });
+    bridge.on("external_turn_recovered", (ev: { turnId?: string; steerable?: boolean }) => {
+      if (typeof ev?.turnId === "string" && ev.turnId) {
+        steerController.noteExternalTurnActive(ev.turnId, ev.steerable === true);
+      }
+    });
+    bridge.on("unowned_turn_drop", (ev: { turnId?: string; event?: string }) => {
+      if (ev?.event === "turn/started" && typeof ev.turnId === "string" && ev.turnId) {
+        steerController.noteExternalTurnActive(ev.turnId, true);
+      }
+    });
+    bridge.on("status_changed", (ev: { current?: string }) => {
+      if (ev?.current === "idle") steerController.clearAllTurns();
+    });
+    client.on("turn/completed", (params: unknown) => {
+      const completedTurnId = extractCodexSteerTurnId(params);
+      if (completedTurnId) steerController.clearTurn(completedTurnId);
+    });
+
     if (opts.serverUrl) {
       await recoverSharedTurnOnAttach(bridge, log, warn);
     }
@@ -395,11 +437,10 @@ export async function openCodexAppServerRuntime(opts: {
       proc,
       threadId: bridge.getThreadId(),
       url,
+      steerController,
+      steerActiveTurn: (instruction: string) => steerController.steerActiveTurn(instruction),
       get isRunning() {
-        // Owned server: the child must be alive. Shared server: rely on the
-        // ws client's connection state.
-        if (proc) return proc.exitCode === null && !proc.killed;
-        return client.isConnected;
+        return isSessionAlive();
       },
     };
   } catch (e) {
@@ -565,14 +606,18 @@ export function codexAppServerThink(
       clientLiveHandlers.length = 0;
       liveTracker?.reset();
     };
+    const humanOwnedTurn = opts.interactiveDashboardTask === true;
     const onTurnRebound = (ev: { taskId?: string; toTurnId?: string }) => {
       if (ev.taskId !== opts.taskId || typeof ev.toTurnId !== "string") return;
+      const previousTurnId = attemptTurnId;
       attemptTurnId = ev.toTurnId;
+      session.steerController?.rebindOwnedTurn(previousTurnId, ev.toTurnId, humanOwnedTurn);
       liveTracker?.bindTurn(ev.toTurnId);
     };
     const finish = (r: CodexAppServerThinkResult) => {
       if (settled) return;
       settled = true;
+      session.steerController?.clearOwnedTurn(attemptTurnId);
       detachClientLiveHandlers();
       bridge.detachOwnedFollowUp?.(opts.taskId);
       bridge.off("task_reply", onReply);
@@ -753,6 +798,7 @@ export function codexAppServerThink(
         attemptTurnId = ev.turnId;
         toolsRan = sideEffectTurns.has(ev.turnId);
       }
+      session.steerController?.noteOwnedTurnActive(ev.turnId, humanOwnedTurn);
       liveTracker?.bindTurn(ev.turnId);
       log(`[codex-app-server] task_started ${ev.taskId} turn=${ev.turnId}${ev.steered ? " (steered)" : ""}`);
       if (!consumedReported) {
