@@ -9263,8 +9263,8 @@ return Bun.serve({
     }
 
     if (url.pathname === "/api/nodes") {
-      const nodeId = url.searchParams.get("node_id");
-      const alias = url.searchParams.get("alias");
+      const nodeId = url.searchParams.get("node_id")?.trim() || null;
+      const alias = url.searchParams.get("alias")?.trim() || null;
       // #5367: only opt-in lists omit catalogs. Detail callers need model/agent choices.
       const light = isLightNodeList(req.method, url.searchParams);
       // `config_snapshot` SELECTed ONLY to extract the daemon `role` field
@@ -9294,6 +9294,12 @@ return Bun.serve({
       if (alias) { sql += ` AND alias = ?${params.length + 1}`; params.push(alias); }
       sql += " ORDER BY updated_at DESC";
       const rawRows = db.all<Record<string, any>>(sql, ...params);
+      // #6176: short-circuit on misses / unauthorized cross-network single-node lookups
+      // so we never execute full-network auxiliary scans for an empty result set.
+      if (rawRows.length === 0) {
+        const payload = { ok: true, nodes: [], count: 0 };
+        return withCors(req, req.method === "GET" ? conditionalJson(req, payload, { cache: false }) : Response.json(payload));
+      }
       // #1511 —— 「能不能替你重启」必须在客户端保存密钥前就说清楚：
       //   path='restart_node'   被 created-daemon 监督，exit-75 会被自动拉起
       //   path='stop_then_start' 是 adopt 来的节点：restart_node 明确拒绝，但 daemon 仍能 Stop→Start
@@ -9405,14 +9411,37 @@ return Bun.serve({
       // 是 node_create_requests 里真的有对应的创建记录 ——
       // 子节点 id 由 request_id 确定性推导:`node_${request_id.replace(/^cr_/,"")}`
       // (2026-08-28 用真实一对验过:cr_59723b24-… → node_59723b24-…)。
+      // #6176: scope auxiliary lifecycle lookups to matched node_ids on single-node queries
+      // (and small result sets) so ?node_id=... / ?alias=... never scan full-network tables.
+      const scopedNodeIds = (nodeId || alias || wanted.length <= 200) ? wanted.map((r) => String(r.node_id)) : null;
       const controllable = (() => {
         try {
-          const crParams: any[] = [];
-          let crSql = "SELECT request_id, daemon_node_id FROM node_create_requests WHERE 1=1";
-          crSql = addNetworkScope(crSql, crParams, restScope);
+          let crRows: Array<Record<string, any>> = [];
+          if (scopedNodeIds) {
+            const scopedCrKeys = scopedNodeIds.filter((id) => id.startsWith("node_")).map((id) => `cr_${id.slice(5)}`);
+            if (scopedCrKeys.length > 0) {
+              const crParams: any[] = [];
+              let crSql = "SELECT request_id, daemon_node_id FROM node_create_requests WHERE 1=1";
+              crSql = addNetworkScope(crSql, crParams, restScope);
+              const ph = scopedCrKeys.map((_, i) => `?${crParams.length + i + 1}`).join(",");
+              crSql += ` AND request_id IN (${ph})`;
+              crParams.push(...scopedCrKeys);
+              crRows = db.all<Record<string, any>>(crSql, ...crParams);
+            }
+          } else {
+            const crParams: any[] = [];
+            let crSql = "SELECT request_id, daemon_node_id FROM node_create_requests WHERE 1=1";
+            crSql = addNetworkScope(crSql, crParams, restScope);
+            crRows = db.all<Record<string, any>>(crSql, ...crParams);
+          }
           const bindingParams: any[] = [];
-          const bindingSql = addNetworkScope("SELECT node_id,daemon_node_id FROM node_daemon_bindings WHERE status='active'", bindingParams, restScope);
-          return buildControllableMap(db.all<Record<string, any>>(crSql, ...crParams),
+          let bindingSql = addNetworkScope("SELECT node_id,daemon_node_id FROM node_daemon_bindings WHERE status='active'", bindingParams, restScope);
+          if (scopedNodeIds) {
+            const ph = scopedNodeIds.map((_, i) => `?${bindingParams.length + i + 1}`).join(",");
+            bindingSql += ` AND node_id IN (${ph})`;
+            bindingParams.push(...scopedNodeIds);
+          }
+          return buildControllableMap(crRows,
             db.all<{ node_id: string; daemon_node_id: string }>(bindingSql, ...bindingParams));
         } catch {
           // 表不存在/查询失败 ⇒ 全部按不可控处理,不让这一格拖垮整个列表
@@ -9469,7 +9498,7 @@ return Bun.serve({
         const role = netRoles.get(r.network_id);
         return role === "owner" || role === "admin";
       };
-      const management = lifecycleUser ? lifecycleProjections(restScope) : null;
+      const management = lifecycleUser ? lifecycleProjections(restScope, scopedNodeIds ?? undefined) : null;
       // #5125 —— 逐行判定「这个人能不能看这台节点的工作目录」。
       // 口径比 canUserManageNode 更严：那一层是「不额外拦没有授权的人」，这里必须**默认拒绝**——
       //   owner/admin ⇒ 可见；有 network 级 manage_nodes 授权 ⇒ 可见；

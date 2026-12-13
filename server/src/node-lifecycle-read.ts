@@ -66,13 +66,21 @@ const scopeNodes = (sql: string, params: any[], scope: RestNetworkScope) =>
 
 /** Called only for authenticated human readers. Same visibility as /api/nodes;
  * constant query count, no id-prefix or host-name inference of authority. */
-export function lifecycleProjections(scope: RestNetworkScope): Map<string, LifecycleProjection> {
+export function lifecycleProjections(scope: RestNetworkScope, nodeIds?: readonly string[]): Map<string, LifecycleProjection> {
   const result = new Map<string, LifecycleProjection>();
+  if (nodeIds && nodeIds.length === 0) return result;
+  const filterIds = nodeIds && nodeIds.length <= 200 ? [...new Set(nodeIds)] : null;
   const bp: any[] = [];
-  const bindings = db.all<Adoption & { node_id: string }>(scopeNodes(
+  let bSql = scopeNodes(
     `SELECT b.node_id,b.request_id,b.daemon_node_id,b.status,b.error
        FROM node_daemon_bindings b JOIN nodes n ON n.node_id=b.node_id AND n.network_id=b.network_id
-      WHERE 1=1`, bp, scope) + " ORDER BY b.created_at DESC,b.request_id DESC", ...bp);
+      WHERE 1=1`, bp, scope);
+  if (filterIds) {
+    const ph = filterIds.map((_, i) => `?${bp.length + i + 1}`).join(",");
+    bSql += ` AND b.node_id IN (${ph})`;
+    bp.push(...filterIds);
+  }
+  const bindings = db.all<Adoption & { node_id: string }>(bSql + " ORDER BY b.created_at DESC,b.request_id DESC", ...bp);
   for (const b of bindings) {
     let projection = result.get(b.node_id);
     if (!projection) {
@@ -82,11 +90,17 @@ export function lifecycleProjections(scope: RestNetworkScope): Map<string, Lifec
     if (b.status === "active") projection.managed = "adopted";
   }
   const cp: any[] = [];
-  const created = db.all<{ node_id: string }>(scopeNodes(
+  let cSql = scopeNodes(
     `SELECT n.node_id FROM node_create_requests c JOIN nodes n
        ON n.node_id=COALESCE(c.child_node_id, CASE WHEN substr(c.request_id,1,3)='cr_'
          THEN 'node_' || substr(c.request_id,4) END) AND n.network_id=c.network_id
-      WHERE 1=1`, cp, scope), ...cp);
+      WHERE 1=1`, cp, scope);
+  if (filterIds) {
+    const ph = filterIds.map((_, i) => `?${cp.length + i + 1}`).join(",");
+    cSql += ` AND n.node_id IN (${ph})`;
+    cp.push(...filterIds);
+  }
+  const created = db.all<{ node_id: string }>(cSql, ...cp);
   for (const n of created) result.set(n.node_id, { managed: "created", adoption: result.get(n.node_id)?.adoption ?? null });
   return result;
 }

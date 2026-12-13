@@ -331,7 +331,7 @@ export function applyNoProgressBackoff(scheduleId: string, now = new Date()): { 
 
   const runs = db.all<{ status: string; error_code: string | null }>(
     `SELECT status, error_code FROM scheduled_task_runs
-      WHERE schedule_id = ?1 ORDER BY scheduled_for DESC, created_at DESC LIMIT 12`,
+      WHERE schedule_id = ?1 ORDER BY scheduled_for DESC LIMIT 12`,
     scheduleId,
   );
   const { cause, streak } = noProgressFromRuns(runs);
@@ -418,7 +418,7 @@ function isNoProgressFailedCode(code: string | null): boolean {
 function lastRunErrorCode(scheduleId: string): string | null {
   const row = db.get<{ error_code: string | null }>(
     `SELECT error_code FROM scheduled_task_runs WHERE schedule_id = ?1
-      ORDER BY created_at DESC, run_id DESC LIMIT 1`,
+      ORDER BY scheduled_for DESC LIMIT 1`,
     scheduleId,
   );
   return row?.error_code ?? null;
