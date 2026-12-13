@@ -10,6 +10,7 @@ import { db, uuidv4 } from "./db.js";
 import { getUserNetworkRole } from "./auth.js";
 import { isAgentRestricted } from "./agent-access.js";
 import { pushUserEvent, hasUserSubscribers } from "./push.js";
+import { notifyHumanDmPush } from "./push-dispatcher.js";
 import { existsSync, readFileSync } from "fs";
 import { DM_FILE_SCOPE, FILE_ID_REGEX, MAX_REMOTE_UPLOAD_BYTES, indexEntryPath, validateAttachments, validateIndexEntry, type UploadIndexEntry } from "./uploads.js";
 import { restrictedMemberCanUseFile } from "./restricted-files.js";
@@ -92,6 +93,14 @@ export function sendHumanDm(input: HumanDmSendInput): HumanDmSendResult {
   )!;
   // 推送在提交之后(与 send_desktop_message 同一条规矩:回滚的消息不能先被看见)。
   const delivered = pushDmEvent({ messageId, networkId, targetUserId: target.user_id, sender, title: null, text, metaJson });
+  notifyHumanDmPush({
+    networkId,
+    targetUserId: target.user_id,
+    targetUsername: target.username,
+    senderUserId: sender.userId,
+    senderUsername: sender.username,
+    messageId,
+  });
   return { ok: true, message: redactMessageRow(row), delivered };
 }
 

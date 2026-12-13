@@ -1,0 +1,15 @@
+{
+  "name": "@sleep2agi/anet-push-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Official zero-content Apple APNs push relay for self-hosted and official ANet Hubs (#5966).",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test src/"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  }
+}

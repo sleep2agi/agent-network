@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 import { db, uuidv4 } from "./db.js";
 import { isAgentRestricted } from "./agent-access.js";
 import { pushUserEvent, hasUserSubscribers } from "./push.js";
+import { notifyGroupMessagePush } from "./push-dispatcher.js";
 import { DM_FILE_SCOPE, FILE_ID_REGEX, MAX_REMOTE_UPLOAD_BYTES, validateAttachments } from "./uploads.js";
 import { restrictedMemberCanUseFile } from "./restricted-files.js";
 import { redactMessageRow } from "./redact-tokens.js";
@@ -167,6 +168,15 @@ function pushGroupMessage(networkId: string, group: { group_id: string; name: st
       ...(row.meta_json ? { meta: JSON.parse(redactMessageRow({ meta_json: row.meta_json }).meta_json) } : {}),
     });
   }
+  notifyGroupMessagePush({
+    networkId,
+    groupId: group.group_id,
+    groupName: group.name,
+    senderUserId: row.sender_user_id,
+    senderUsername: row.from_session,
+    memberUserIds: unread.keys(),
+    messageId: row.message_id,
+  });
   return online;
 }
 
