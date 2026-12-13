@@ -1,5 +1,9 @@
 ---
 title: Download
+searchIntro: |
+  # Download · Windows, macOS, Android {#download}
+
+  Download the EXE / MSI installer, DMG or APK.
 description: Download the latest Agent Network desktop and mobile clients.
 layout: page
 sidebar: false
