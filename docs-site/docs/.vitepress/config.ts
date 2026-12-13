@@ -84,20 +84,26 @@ export default withMermaid(defineConfig({
       label: '简体中文',
       lang: 'zh-CN',
       themeConfig: {
+        outline: { label: '本页目录' },
+        docFooter: { prev: '上一篇', next: '下一篇' },
+        sidebarMenuLabel: '文档导航',
+        returnToTopLabel: '返回顶部',
+        darkModeSwitchLabel: '外观',
+        skipToContentLabel: '跳至正文',
         nav: [
           { text: '下载', link: '/download' },
+          { text: '文档', link: '/guide/getting-started', activeMatch: '^/(guide|deploy|concepts|troubleshooting)' },
+          { text: 'API', link: '/api/mcp-tools', activeMatch: '^/api/' },
           { text: '企业私有化', link: '/enterprise' },
-          { text: '指南', link: '/guide/install' },
-          { text: 'SkillHub', link: '/skillhub/' },
-          { text: 'API', link: '/api/mcp-tools' },
-          { text: '社区与生态', link: '/community' },
-          { text: '隐私政策', link: '/privacy' },
           {
-            text: '更新日志',
+            text: '资源',
             items: [
-              { text: 'Changelog（全部版本）', link: '/changelog' },
-              { text: 'npm 版本（anet CLI）', link: 'https://www.npmjs.com/package/@sleep2agi/agent-network?activeTab=versions' },
-              { text: '桌面端 releases（GitHub）', link: 'https://github.com/sleep2agi/agent-network-app/releases' },
+              { text: 'SkillHub', link: '/skillhub/' },
+              { text: '社区与生态', link: '/community' },
+              { text: '更新日志', link: '/changelog' },
+              { text: 'CLI 版本 (npm)', link: 'https://www.npmjs.com/package/@sleep2agi/agent-network?activeTab=versions' },
+              { text: '客户端版本 (GitHub)', link: 'https://github.com/sleep2agi/agent-network-app/releases' },
+              { text: '隐私政策', link: '/privacy' },
             ]
           },
         ],
@@ -177,18 +183,18 @@ export default withMermaid(defineConfig({
       themeConfig: {
         nav: [
           { text: 'Download', link: '/en/download' },
+          { text: 'Docs', link: '/en/guide/getting-started', activeMatch: '^/en/(guide|deploy|concepts|troubleshooting)' },
+          { text: 'API', link: '/en/api/mcp-tools', activeMatch: '^/en/api/' },
           { text: 'Enterprise', link: '/en/enterprise' },
-          { text: 'Guide', link: '/en/guide/install' },
-          { text: 'SkillHub', link: '/en/skillhub/' },
-          { text: 'API', link: '/en/api/mcp-tools' },
-          { text: 'Community', link: '/en/community' },
-          { text: 'Privacy', link: '/en/privacy' },
           {
-            text: 'Changelog',
+            text: 'Resources',
             items: [
-              { text: 'Changelog (all versions)', link: '/en/changelog' },
-              { text: 'npm versions (anet CLI)', link: 'https://www.npmjs.com/package/@sleep2agi/agent-network?activeTab=versions' },
-              { text: 'Desktop releases (GitHub)', link: 'https://github.com/sleep2agi/agent-network-app/releases' },
+              { text: 'SkillHub', link: '/en/skillhub/' },
+              { text: 'Community', link: '/en/community' },
+              { text: 'Changelog', link: '/en/changelog' },
+              { text: 'CLI versions (npm)', link: 'https://www.npmjs.com/package/@sleep2agi/agent-network?activeTab=versions' },
+              { text: 'App releases (GitHub)', link: 'https://github.com/sleep2agi/agent-network-app/releases' },
+              { text: 'Privacy', link: '/en/privacy' },
             ]
           },
         ],
@@ -263,10 +269,27 @@ export default withMermaid(defineConfig({
     },
   },
   themeConfig: {
+    logo: { src: '/network/mark.svg', alt: '' },
     socialLinks: [
       { icon: 'github', link: 'https://github.com/sleep2agi/agent-network' }
     ],
-    search: { provider: 'local' },
+    search: {
+      provider: 'local',
+      options: {
+        locales: {
+          root: {
+            translations: {
+              button: { buttonText: '搜索文档', buttonAriaLabel: '搜索文档' },
+              modal: {
+                noResultsText: '没有找到相关文档', resetButtonTitle: '清空搜索', backButtonTitle: '关闭搜索',
+                displayDetails: '显示详情',
+                footer: { selectText: '打开', navigateText: '切换', closeText: '关闭' },
+              },
+            },
+          },
+        },
+      },
+    },
     footer: { message: 'Powered by Sleep2AGI', copyright: '© 2026 sleep2agi' },
     editLink: {
       pattern: 'https://github.com/sleep2agi/agent-network/edit/main/docs-site/docs/:path',

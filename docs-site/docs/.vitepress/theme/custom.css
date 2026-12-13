@@ -1099,8 +1099,17 @@
 .cli-command { overflow-x: auto; margin: 18px 0; padding: 12px 14px; border-radius: 10px; background: var(--vp-c-bg-mute); }
 .cli-command code { white-space: nowrap; font-size: 0.76rem; }
 .VPHome .VPFeatures { padding-top: 54px; }
-.VPNavBarMenuLink[href="/download"],
-.VPNavBarMenuLink[href="/en/download"] { color: var(--vp-c-brand-1); font-weight: 700; }
+/* Site navigation. Keep search and the language menu reachable on tablets. */
+:root { --vp-nav-logo-height: 29px; }
+.VPNavBarTitle .title { font-weight: 690; letter-spacing: -.02em; }
+.VPNavBarMenu .VPNavBarMenuLink.active { color: var(--vp-c-brand-1); font-weight: 650; }
+@media (min-width: 768px) and (max-width: 1150px) {
+  .VPNavBarMenu > a, .VPNavBarMenuGroup > button { padding-inline: 8px; }
+  .VPNavBarSearch .DocSearch-Button-Placeholder,
+  .VPNavBarSearch .DocSearch-Button-Keys { display: none; }
+  .VPNavBarSearch .DocSearch-Button { padding: 0 8px; background: transparent; }
+  .VPNavBar .VPNavBarSearch { padding-left: 8px; }
+}
 .dark .desktop-download,
 .dark .mobile-download { box-shadow: 0 28px 90px -55px rgba(94, 155, 255, 0.55); }
 
