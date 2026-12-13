@@ -25,13 +25,13 @@
 
 ## 快速上手
 
-**先在一台电脑上试。** [下载桌面客户端](https://www.anet.sh/download)，支持 macOS、Windows 和 Linux。先在这台电脑上登录你要使用的编程工具。
+**先在一台电脑上试。** 用 Apple 芯片 Mac 或 64 位 Windows 电脑[下载桌面客户端](https://www.anet.sh/download)，在这台电脑上登录你要用的编程工具。Linux 用户可以[安装 CLI](https://www.anet.sh/guide/install)。
 
 1. 选择「**本地工作区**」，使用内置 Hub。
 2. 打开「**服务器**」，启动本机 daemon，选择运行时并创建节点。
 3. 打开项目，发一句「登录逻辑在哪几个文件里？先列出相关测试，不要改代码。」
 
-想让另一台机器上的 Agent 接手？[把它接入同一个 Hub](https://www.anet.sh/guide/getting-started)，确认两个节点能互相发消息，并且都有所需的项目访问权限。
+想让另一台机器上的 Agent 接手？[把它接入同一个 Hub](https://www.anet.sh/deploy/daemon)，确认两个节点能互相发消息，并且都有所需的项目访问权限。
 
 <details>
 <summary><strong>用 CLI 在服务器上安装</strong></summary>

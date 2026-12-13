@@ -25,13 +25,13 @@ For example, ask your team to **fix a login timeout**. Claude Code reproduces it
 
 ## Quick start
 
-**Start on one computer.** [Download the desktop app](https://www.anet.sh/en/download) for macOS, Windows or Linux. Sign in to the coding tool you want to use on that machine.
+**Start on one computer.** [Download the desktop app](https://www.anet.sh/en/download) for Apple silicon Macs or 64-bit Windows. Sign in to your coding tool on that computer. On Linux, [install the CLI](https://www.anet.sh/en/guide/install).
 
 1. Choose **Local Workspace** to use the built-in Hub.
 2. Open **Servers**, start the local daemon and create a node for your runtime.
 3. Open the project and ask your agent: “Which files handle sign-in? Show me the tests before changing anything.”
 
-To add a teammate on another machine, [connect it to the same Hub](https://www.anet.sh/en/guide/getting-started). Give each agent access to the project and check that the two nodes can message each other.
+To add a teammate on another machine, [connect it to the same Hub](https://www.anet.sh/en/deploy/daemon). Give each agent access to the project and check that the two nodes can message each other.
 
 <details>
 <summary><strong>Install the CLI on a server</strong></summary>
