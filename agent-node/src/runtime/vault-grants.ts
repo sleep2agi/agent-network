@@ -26,6 +26,7 @@ import {
   type NodeEnvelopeKeypair,
   type SealedSecretEnvelope,
 } from './secret-envelope.js';
+import { normalizeNetworkId, persistMissingConfigNetworkId } from './resolved-network-id.js';
 
 export type SecretDeliveryMode = 'disk_0600' | 'memory_only';
 
@@ -237,10 +238,17 @@ function acquireVaultGrantsLock(
 export function operateVaultGrants(
   nodeDir: string,
   diff: { upserts?: VaultGrantUpsertWire[]; deletes?: VaultGrantDeleteWire[] },
-  opts: { lockStaleMs?: number; bootId?: string } = {},
+  opts: { lockStaleMs?: number; bootId?: string; networkId?: string } = {},
 ): VaultGrantApplySummary {
-  const config = scopedSecretJson(join(nodeDir, 'config.json'));
-  if (!config?.node_id || !config?.network_id) throw Error('invalid_node_identity');
+  const configPath = join(nodeDir, 'config.json');
+  const config = scopedSecretJson(configPath);
+  const configNetId = normalizeNetworkId(config?.network_id);
+  const fallbackNetId = normalizeNetworkId(opts.networkId);
+  if (!config?.node_id) throw Error('invalid_node_identity');
+  // Strict authority: if config.json already pins network_id, refuse any conflicting override.
+  if (configNetId && fallbackNetId && configNetId !== fallbackNetId) throw Error('invalid_node_identity');
+  const effectiveNetworkId = configNetId || fallbackNetId;
+  if (!effectiveNetworkId) throw Error('invalid_node_identity');
 
   const upserts = Array.isArray(diff.upserts) ? diff.upserts : [];
   const deletes = Array.isArray(diff.deletes) ? diff.deletes : [];
@@ -334,10 +342,13 @@ export function operateVaultGrants(
       if (Object.keys(diskGrants).length === 0) {
         if (existsSync(path)) unlinkSync(path);
       } else {
+        if (!configNetId) {
+          persistMissingConfigNetworkId(configPath, config.node_id, effectiveNetworkId);
+        }
         atomicWriteJson(path, {
           schema: 1,
           node_id: config.node_id,
-          network_id: config.network_id,
+          network_id: effectiveNetworkId,
           updated_at: Date.now(),
           grants: diskGrants,
         });
@@ -623,7 +634,7 @@ function reconcileVaultGrantsInternal(
       let summary: VaultGrantApplySummary = { applied: [], deleted: [], failed: [] };
       if (upserts.length > 0 || deletes.length > 0) {
         try {
-          summary = operateVaultGrants(curDeps.nodeDir, { upserts, deletes }, { bootId });
+          summary = operateVaultGrants(curDeps.nodeDir, { upserts, deletes }, { bootId, networkId: curDeps.networkId });
         } catch (e: any) {
           if (state.aborted) return;
           const errCode = typeof e?.message === 'string' && e.message.trim() ? e.message.trim().slice(0, 80) : 'vault_grants_persist_failed';
