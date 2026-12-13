@@ -8862,7 +8862,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "requirements_update",
-    "Patch task (id or #N); omitted fields unchanged. column/status: pool/doing/done/abandoned. participants replaces; _add/_remove edits. archived hides.",
+    "Patch task (id or #N); omitted fields unchanged. column/status: pool/doing/done/abandoned. participants REPLACES the list; _add/_remove edits. archived hides.",
     { id: z.string().min(1).max(200).describe(REQ_ID_DESC), network_id: z.string().max(200).optional(), ...reqFields, status: reqStatus, participants_add: reqPeopleDelta("add"), participants_remove: reqPeopleDelta("remove"), external_ref: z.string().max(200).nullable().optional(), archived: z.boolean().optional() },
     async (args) => withColumn(args, a => requirementsCall("PATCH", `/api/requirements/${encodeURIComponent(args.id)}`, args.network_id, pick(a, [...REQ_WRITE_KEYS, "participants_add", "participants_remove"]))),
   );
