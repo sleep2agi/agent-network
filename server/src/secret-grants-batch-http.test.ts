@@ -894,4 +894,103 @@ describe("#5924 PR B 真 HTTP 回归（SQLite & PostgreSQL 通用）", () => {
       { grant_id: diffWinnerGid, status: "superseded" },
     ]);
   }, 30_000);
+
+  test("#6188 PR 2 dual-stack (SQLite & PostgreSQL): broker_deploy_vercel batch/single create, verify-ack, live X25519 lease, rotation, revoke & expiry", async () => {
+    const authMod = await import("./auth.js");
+    const envMod = await import("./secret-envelope.js");
+
+    const brokerNodeId = uid("n_brk_pg");
+    const brokerAlias = `brk-pg-${stamp}`;
+    const brokerMinted = authMod.createNetworkTokenForNode(ownerUserId, networkId, brokerAlias, brokerNodeId);
+    expect(brokerMinted.ok).toBe(true);
+    const brokerToken = brokerMinted.token!;
+    dbMod.db.run(
+      "UPDATE nodes SET config_snapshot = ?1 WHERE node_id = ?2",
+      [JSON.stringify({
+        node_secrets_capable: true,
+        external_secret_server: true,
+        secret_broker: {
+          capable: true,
+          scopes: ["broker_deploy_vercel"],
+          keys: ["VERCEL_TOKEN"],
+        },
+      }), brokerNodeId],
+    );
+    const dBroker = makeNode(uid("d_brk_pg"), { isDaemon: true });
+
+    const V1 = "mock_pg_broker_v1_token_1111";
+    const V2 = "mock_pg_broker_v2_token_2222";
+    vaultMod.vaultUpsert(networkId, "VERCEL_TOKEN", V1);
+
+    // #5867 preserved on both SQLite & PG: runtime_env refused
+    const rtRef = await api(ownerToken, "POST", `/api/secrets/grants?network_id=${networkId}`, {
+      vault_key: "VERCEL_TOKEN",
+      targets: [{ target_type: "node", target_id: brokerNodeId }],
+    });
+    expect(rtRef.status).toBe(400);
+    expect(rtRef.body.reason).toBe("external_secret_server_unsupported");
+
+    // Batch with usage_scope=broker_deploy_vercel allows node & rejects daemon
+    const bRes = await api(ownerToken, "POST", `/api/secrets/grants/batch?network_id=${networkId}`, {
+      vault_keys: ["VERCEL_TOKEN"],
+      usage_scope: "broker_deploy_vercel",
+      targets: [
+        { target_type: "node", target_id: brokerNodeId },
+        { target_type: "daemon", target_id: dBroker },
+      ],
+    });
+    expect(bRes.status).toBe(200);
+    const okCell = bRes.body.results.find((r: any) => r.target_id === brokerNodeId);
+    const failCell = bRes.body.results.find((r: any) => r.target_id === dBroker);
+    expect(okCell?.ok).toBe(true);
+    expect(failCell).toMatchObject({ ok: false, error: "broker_scope_node_only" });
+
+    // Honest initial state = pending_verification (never synced)
+    const listInit = await api(ownerToken, "GET", `/api/secrets/grants?network_id=${networkId}&target_id=${brokerNodeId}&usage_scope=broker_deploy_vercel`);
+    expect(listInit.status).toBe(200);
+    expect(listInit.body.grants[0].sync_state).toBe("pending_verification");
+    expect(listInit.body.grants[0].delivery_mode).toBe("memory_only");
+
+    // Verify-ack -> broker_ready
+    const ackRes = await api(brokerToken, "POST", "/api/node/secret-broker/verify-ack", {
+      usage_scope: "broker_deploy_vercel",
+      status: "ready",
+      grants: [{ grant_id: okCell.grant_id, version: 1 }],
+    });
+    expect(ackRes.status).toBe(200);
+    expect(ackRes.body.updated[0].sync_state).toBe("broker_ready");
+
+    // Live X25519 lease v1 + rotation v2
+    const kp = envMod.generateNodeEnvelopeKeypair();
+    const l1 = await api(brokerToken, "POST", "/api/node/secret-broker/lease", {
+      usage_scope: "broker_deploy_vercel",
+      grant_pubkey: kp.publicKeyB64,
+    });
+    expect(l1.status).toBe(200);
+    expect(l1.text).not.toContain(V1);
+    const s1 = l1.body.secrets[0];
+    expect(envMod.openSecretEnvelope(s1.sealed, kp.privateKey, `${networkId}|${brokerNodeId}|${s1.grant_id}|1|broker_deploy_vercel`)).toBe(V1);
+
+    vaultMod.vaultUpsert(networkId, "VERCEL_TOKEN", V2);
+    const l2 = await api(brokerToken, "POST", "/api/node/secret-broker/lease", {
+      usage_scope: "broker_deploy_vercel",
+      grant_pubkey: kp.publicKeyB64,
+    });
+    expect(l2.status).toBe(200);
+    expect(l2.text).not.toContain(V2);
+    const s2 = l2.body.secrets[0];
+    expect(s2.version).toBe(2);
+    expect(envMod.openSecretEnvelope(s2.sealed, kp.privateKey, `${networkId}|${brokerNodeId}|${s2.grant_id}|2|broker_deploy_vercel`)).toBe(V2);
+
+    // Revoke -> fail-closed lease
+    const rev = await api(ownerToken, "DELETE", `/api/secrets/grants/${encodeURIComponent(s2.grant_id)}?network_id=${networkId}`);
+    expect(rev.status).toBe(200);
+    expect(rev.body.grant.sync_state).toBe("revoked_cleaned");
+    const l3 = await api(brokerToken, "POST", "/api/node/secret-broker/lease", {
+      usage_scope: "broker_deploy_vercel",
+      grant_pubkey: kp.publicKeyB64,
+    });
+    expect(l3.status).toBe(403);
+    expect(l3.body.error).toBe("grant_revoked_or_expired");
+  }, 30_000);
 });

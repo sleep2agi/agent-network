@@ -1240,6 +1240,7 @@ db.exec(`
     target_id            TEXT NOT NULL,
     target_env_name      TEXT NOT NULL,
     delivery_mode        TEXT,
+    usage_scope          TEXT NOT NULL DEFAULT 'runtime_env',
     status               TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired', 'superseded')),
     synced_version       INTEGER NOT NULL DEFAULT 0,
     dispatched_version   INTEGER NOT NULL DEFAULT 0,
@@ -1295,6 +1296,11 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_secret_grant_node_states_net_grant ON secret_grant_node_states(network_id, grant_id);
 `);
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN delivery_mode TEXT"); } catch {}
+if (db.dialect === "postgres") {
+  try { db.exec("ALTER TABLE secret_grants ADD COLUMN IF NOT EXISTS usage_scope TEXT NOT NULL DEFAULT 'runtime_env'"); } catch {}
+} else {
+  try { db.exec("ALTER TABLE secret_grants ADD COLUMN usage_scope TEXT NOT NULL DEFAULT 'runtime_env'"); } catch {}
+}
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN dispatched_version INTEGER NOT NULL DEFAULT 0"); } catch {}
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN synced_delivery_mode TEXT"); } catch {}
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN boot_id TEXT"); } catch {}
@@ -1318,6 +1324,7 @@ if (db.dialect === "sqlite") {
             target_id            TEXT NOT NULL,
             target_env_name      TEXT NOT NULL,
             delivery_mode        TEXT,
+            usage_scope          TEXT NOT NULL DEFAULT 'runtime_env',
             status               TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired', 'superseded')),
             synced_version       INTEGER NOT NULL DEFAULT 0,
             dispatched_version   INTEGER NOT NULL DEFAULT 0,
@@ -1333,12 +1340,12 @@ if (db.dialect === "sqlite") {
           );
           INSERT INTO secret_grants_v2 (
             grant_id, network_id, vault_key, target_type, target_id, target_env_name,
-            delivery_mode, status, synced_version, dispatched_version, synced_delivery_mode, last_activation,
+            delivery_mode, usage_scope, status, synced_version, dispatched_version, synced_delivery_mode, last_activation,
             last_error, boot_id, granted_by, expires_at, created_at, updated_at, last_synced_at
           )
           SELECT
             grant_id, network_id, vault_key, target_type, target_id, target_env_name,
-            delivery_mode, status, synced_version, dispatched_version, synced_delivery_mode, last_activation,
+            delivery_mode, COALESCE(usage_scope, 'runtime_env'), status, synced_version, dispatched_version, synced_delivery_mode, last_activation,
             last_error, boot_id, granted_by, expires_at, created_at, updated_at, last_synced_at
           FROM secret_grants;
           DROP TABLE secret_grants;
