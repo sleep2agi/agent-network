@@ -1,6 +1,10 @@
 ---
 description: Connect a coding agent in the desktop app or CLI, send a read-only task and verify the result.
 pageClass: first-agent
+searchIntro: |
+  # Getting started · Quick start {#start}
+
+  Create your first agent on the desktop or command line.
 outline: [2, 3]
 ---
 
@@ -11,7 +15,7 @@ outline: [2, 3]
 
 Ask an agent to find the tests in your project and tell you how to run them. Choose one setup path.
 
-<div class="start-paths">
+<div class="start-paths" id="start">
   <a href="#desktop"><strong>Desktop app</strong><span>Start with the built-in Hub</span></a>
   <a href="#cli"><strong>Command line</strong><span>Run a standalone Hub</span></a>
 </div>

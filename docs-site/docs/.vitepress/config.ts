@@ -276,6 +276,14 @@ export default withMermaid(defineConfig({
     search: {
       provider: 'local',
       options: {
+        // Local search sees Markdown headings, but not the contents of Vue
+        // components. Index a page's optional intro at its real HTML anchor.
+        _render(src, env, md) {
+          const html = md.render(src, env)
+          if (env.frontmatter?.search === false) return ''
+          const intro = env.frontmatter?.searchIntro
+          return intro ? md.render(intro, { ...env }) + html : html
+        },
         locales: {
           root: {
             translations: {

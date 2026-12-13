@@ -111,7 +111,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <main class="downloads" :data-download-catalog="lang">
+  <main id="download" class="downloads" :data-download-catalog="lang">
     <header class="hero">
       <div class="wrap intro">
         <div class="pitch">

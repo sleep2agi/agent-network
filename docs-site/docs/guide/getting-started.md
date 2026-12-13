@@ -1,6 +1,10 @@
 ---
 description: 选择桌面应用或命令行，连接第一个编程 Agent，发出一条只读任务并检查回复。
 pageClass: first-agent
+searchIntro: |
+  # 快速上手 · 入门指南 {#start}
+
+  新手 开始使用 新建节点 第一个 Agent
 outline: [2, 3]
 ---
 
@@ -11,7 +15,7 @@ outline: [2, 3]
 
 选择一种方式，让 Agent 找出项目的测试入口，回复文件名和运行命令。
 
-<div class="start-paths">
+<div class="start-paths" id="start">
   <a href="#desktop"><strong>桌面应用</strong><span>用内置 Hub，在本机启动</span></a>
   <a href="#cli"><strong>命令行</strong><span>用终端搭建独立 Hub</span></a>
 </div>
