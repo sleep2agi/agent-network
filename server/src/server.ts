@@ -7,6 +7,7 @@ import { buildServeErrorResponse } from "./serve-error.js";
 import { sanitizeRuntimeReadiness } from "./runtime-readiness.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { sanitizeCodexQuotaForSnapshot, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
+import { sanitizeGrokQuotaForSnapshot, type GrokQuotaSnapshot } from "./grok-quota-sanitize.js";
 import { extractSanitizedContextUsage, type ContextUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
@@ -89,6 +90,17 @@ import {
   type CodexLoginState,
 } from "./codex-login.js";
 import { projectCodexCatalog } from "./codex-catalog.js";
+import {
+  clampGrokLoginWaitMs,
+  enqueueGrokLoginRequest,
+  GROK_LOGIN_MAX_BODY_BYTES,
+  GROK_LOGIN_POLL_DEFAULT_WAIT_MS,
+  GROK_LOGIN_START_DEFAULT_WAIT_MS,
+  readGrokLoginRequest,
+  sanitizeGrokLoginProjection,
+  type GrokLoginState,
+} from "./grok-login.js";
+import { projectGrokCatalog } from "./grok-catalog.js";
 import { listAdoptionCandidates, snapshotReportsAdoptionDiscovery } from "./adoption-candidates.js";
 import { restrictedMemberSeesFile, restrictedMemberAttachmentsDenied } from "./restricted-files.js";
 import { dmParticipantSeesFile, listDmThread, listDmThreads, sendHumanDm } from "./human-dm.js";
@@ -6505,7 +6517,7 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, worktreeMetaByNode } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, grokQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, grokLoginCapable, grokLoginState, grokAccountByNode, worktreeMetaByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
@@ -6514,10 +6526,14 @@ return Bun.serve({
         const agyState = new Map<string, "logged_in" | "needs_login" | "unknown">();
         const quotas = new Map<string, AgyQuotaSnapshot>();
         const codexQuotas = new Map<string, CodexQuotaSnapshot>();
+        const grokQuotas = new Map<string, GrokQuotaSnapshot>();
         const opencodeUsages = new Map<string, ContextUsageSnapshot>();
         const codexLoginCap = new Set<string>();
         const codexState = new Map<string, CodexLoginState>();
         const codexAcct = new Map<string, string>();
+        const grokLoginCap = new Set<string>();
+        const grokState = new Map<string, GrokLoginState>();
+        const grokAcct = new Map<string, string>();
         const worktreeMeta = new Map<string, WorktreeMetadataProjection>();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
@@ -6538,19 +6554,25 @@ return Bun.serve({
                 if (quota) quotas.set(r.node_id, quota);
                 const codexQuota = sanitizeCodexQuotaForSnapshot(snap);
                 if (codexQuota) codexQuotas.set(r.node_id, codexQuota);
+                const grokQuota = sanitizeGrokQuotaForSnapshot(snap);
+                if (grokQuota) grokQuotas.set(r.node_id, grokQuota);
                 const ocUsage = extractSanitizedContextUsage(snap);
                 if (ocUsage) opencodeUsages.set(r.node_id, ocUsage);
                 const codexProj = sanitizeCodexLoginProjection(snap);
                 if (codexProj.codex_login_capable === true) codexLoginCap.add(r.node_id);
                 if (codexProj.codex_login_state) codexState.set(r.node_id, codexProj.codex_login_state);
                 if (codexProj.codex_account) codexAcct.set(r.node_id, codexProj.codex_account);
+                const grokProj = sanitizeGrokLoginProjection(snap);
+                if (grokProj.grok_login_capable === true) grokLoginCap.add(r.node_id);
+                if (grokProj.grok_login_state) grokState.set(r.node_id, grokProj.grok_login_state);
+                if (grokProj.grok_account) grokAcct.set(r.node_id, grokProj.grok_account);
                 const wt = sanitizeWorktreeMetadata(snap, { includeSourceRepo: false });
                 if (Object.keys(wt).length > 0) worktreeMeta.set(r.node_id, wt);
               } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, worktreeMetaByNode: worktreeMeta };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, grokQuotaByNode: grokQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, grokLoginCapable: grokLoginCap, grokLoginState: grokState, grokAccountByNode: grokAcct, worktreeMetaByNode: worktreeMeta };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -6616,6 +6638,9 @@ return Bun.serve({
           ...(s.node_id && codexLoginCapable.has(s.node_id) ? { codex_login_capable: true } : {}),
           ...(s.node_id && codexLoginState.has(s.node_id) ? { codex_login_state: codexLoginState.get(s.node_id) } : {}),
           ...(s.node_id && codexAccountByNode.has(s.node_id) ? { codex_account: codexAccountByNode.get(s.node_id) } : {}),
+          ...(s.node_id && grokLoginCapable.has(s.node_id) ? { grok_login_capable: true } : {}),
+          ...(s.node_id && grokLoginState.has(s.node_id) ? { grok_login_state: grokLoginState.get(s.node_id) } : {}),
+          ...(s.node_id && grokAccountByNode.has(s.node_id) ? { grok_account: grokAccountByNode.get(s.node_id) } : {}),
           ...(s.node_id && worktreeMetaByNode.has(s.node_id) ? worktreeMetaByNode.get(s.node_id) : {}),
           model: s.model ?? null,
           runtime: normalizeRuntime(s.agent),
@@ -6651,6 +6676,8 @@ return Bun.serve({
           ...(s.node_id && agyQuotaByNode.has(s.node_id) ? { agy_quota: agyQuotaByNode.get(s.node_id)! } : {}),
           // #5937 / #6162 — Codex 5h & weekly quota snapshot (sanitized; omitted when absent so non-codex / legacy rows keep GOLDEN_RESPONSE_KEYS.statusSession).
           ...(s.node_id && codexQuotaByNode.has(s.node_id) ? { codex_quota: codexQuotaByNode.get(s.node_id)! } : {}),
+          // #6174 — Grok balance/quota snapshot (sanitized; omitted when absent so non-grok / legacy rows keep GOLDEN_RESPONSE_KEYS.statusSession).
+          ...(s.node_id && grokQuotaByNode.has(s.node_id) ? { grok_quota: grokQuotaByNode.get(s.node_id)! } : {}),
           // #6046 — Runtime session usage & context snapshot (sanitized; omitted when absent so legacy rows keep GOLDEN_RESPONSE_KEYS.statusSession).
           // Projects both runtime-agnostic `context_usage` and back-compat `opencode_usage`.
           ...(s.node_id && opencodeUsageByNode.has(s.node_id)
@@ -8811,6 +8838,22 @@ return Bun.serve({
             ...(codexQuota ? { codex_quota: codexQuota } : {}),
           };
         })(),
+        ...(() => {
+          const grokProj = sanitizeGrokLoginProjection(snapshot);
+          const grokCat = projectGrokCatalog(snapshot);
+          const grokQuota = sanitizeGrokQuotaForSnapshot(snapshot);
+          return {
+            ...(grokProj.grok_login_capable === true ? { grok_login_capable: true } : {}),
+            ...(grokProj.grok_login_state ? { grok_login_state: grokProj.grok_login_state } : {}),
+            ...(grokProj.grok_account ? { grok_account: grokProj.grok_account } : {}),
+            ...(grokCat.grok_models ? { grok_models: grokCat.grok_models } : {}),
+            ...(grokCat.grok_model_efforts ? { grok_model_efforts: grokCat.grok_model_efforts } : {}),
+            ...(grokCat.grok_model_contexts ? { grok_model_contexts: grokCat.grok_model_contexts } : {}),
+            ...(grokCat.grok_hot_config_capable === true ? { grok_hot_config_capable: true } : {}),
+            ...(grokCat.grok_hot_model_capable === true ? { grok_hot_model_capable: true } : {}),
+            ...(grokQuota ? { grok_quota: grokQuota } : {}),
+          };
+        })(),
         ...sanitizeWorktreeMetadata(snapshot, { includeSourceRepo: canViewSourceRepo }),
         flags: snapshot.flags ?? {},
         config_update_capable: snapshot.config_update_capable ?? false,
@@ -9664,6 +9707,10 @@ return Bun.serve({
           agy_quota: sanitizeAgyQuota(parsedSnapshot?.agy_quota),
           // #5937 / #6162 —— Codex 5 小时与周额度（严格白名单净化；needs_login / 非 codex / 老节点为 null；full 与 light=1 均保留）
           codex_quota: sanitizeCodexQuotaForSnapshot(parsedSnapshot),
+          // #6174 / #6175 —— Grok 登录态、脱敏账号、动态模型目录、热切能力与额度双层脱敏投影（1:1 镜像 Codex）
+          ...sanitizeGrokLoginProjection(parsedSnapshot),
+          ...projectGrokCatalog(parsedSnapshot, { light }),
+          grok_quota: sanitizeGrokQuotaForSnapshot(parsedSnapshot),
           // #6046 —— 会话上下文与用量快照（严格白名单净化；纯计数无正文/凭据，老节点为 null；
           // context_usage 为跨运行时通用字段，opencode_usage 保留向后兼容）
           ...(() => {
@@ -10400,6 +10447,92 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: requestId }, { status: 499, headers: noStore }));
       }
       const finalRes = readCodexLoginRequest(caller, nodeId, requestId);
+      return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+    }
+
+    // #6175 — Single-node Grok Device Code login control plane (REST-only, 0 B tools/list,
+    // 1:1 mirror of `/api/nodes/:id/codex-login` over `node_rules_requests` doorbell + strict RBAC + URL allowlist).
+    const grokLoginPost = url.pathname.match(/^\/api\/nodes\/([^/]+)\/grok-login$/);
+    const grokLoginGet = url.pathname.match(/^\/api\/nodes\/([^/]+)\/grok-login\/([^/]+)$/);
+    if ((grokLoginPost && req.method === "POST") || (grokLoginGet && req.method === "GET")) {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      let nodeId = "";
+      try {
+        nodeId = decodeURIComponent((grokLoginPost ?? grokLoginGet)![1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      if (!nodeId || nodeId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      const caller = {
+        authCtx: headerAuth,
+        rawCredential,
+        isAdmin,
+        requestedNetworkId: url.searchParams.get("network_id"),
+        networkRole: (networkId: string) => restCallerNetworkRole(headerAuth, networkId),
+      };
+
+      if (grokLoginPost && req.method === "POST") {
+        const cl = Number(req.headers.get("content-length") ?? "");
+        if (Number.isFinite(cl) && cl > GROK_LOGIN_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        let body: unknown;
+        try {
+          const rawText = await req.text();
+          if (Buffer.byteLength(rawText, "utf8") > GROK_LOGIN_MAX_BODY_BYTES) {
+            return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+          }
+          body = rawText.trim() ? JSON.parse(rawText) : null;
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+        }
+        const enqueued = enqueueGrokLoginRequest(caller, nodeId, body);
+        if (!enqueued.ok || enqueued.terminal) {
+          return withCors(req, Response.json(enqueued.body, { status: enqueued.httpStatus, headers: noStore }));
+        }
+        const action = (body as Record<string, unknown> | null)?.action;
+        const defaultWaitMs = action === "start" ? GROK_LOGIN_START_DEFAULT_WAIT_MS : GROK_LOGIN_POLL_DEFAULT_WAIT_MS;
+        const waitMs = clampGrokLoginWaitMs(url.searchParams.get("wait_ms"), defaultWaitMs);
+        if (waitMs <= 0) {
+          return withCors(req, Response.json(enqueued.body, { status: 200, headers: noStore }));
+        }
+        const waitOutcome = await waitForRulesFileResult(enqueued.requestId, waitMs, req.signal);
+        if (waitOutcome === "aborted" || req.signal.aborted) {
+          return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: enqueued.requestId }, { status: 499, headers: noStore }));
+        }
+        const finalRes = readGrokLoginRequest(caller, nodeId, enqueued.requestId);
+        return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+      }
+
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent(grokLoginGet![2] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      const initial = readGrokLoginRequest(caller, nodeId, requestId);
+      if (!initial.ok || initial.terminal) {
+        return withCors(req, Response.json(initial.body, { status: initial.httpStatus, headers: noStore }));
+      }
+      const waitMs = clampGrokLoginWaitMs(url.searchParams.get("wait_ms"), 0);
+      if (waitMs <= 0) {
+        return withCors(req, Response.json(initial.body, { status: 200, headers: noStore }));
+      }
+      const remainingMs = Math.max(1, RULES_REQUEST_STALE_MS - initial.ageMs + 25);
+      const waitOutcome = await waitForRulesFileResult(requestId, Math.min(waitMs, remainingMs), req.signal);
+      if (waitOutcome === "aborted" || req.signal.aborted) {
+        return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: requestId }, { status: 499, headers: noStore }));
+      }
+      const finalRes = readGrokLoginRequest(caller, nodeId, requestId);
       return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
     }
 

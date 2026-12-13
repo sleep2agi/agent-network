@@ -7,6 +7,7 @@
 
 import { isValidTimeoutMs, TIMEOUT_MS_REASON } from "./create-node-validate.js";
 import {
+  isModelReasoningEffort,
   REASONING_EFFORT_VALUES,
   validateCodexConfigFlag,
   type ModelReasoningEffort,
@@ -161,6 +162,7 @@ export function isAllowedToChangeFlag(
 const OPENCODE_RUNTIME_LABELS = new Set<string>(["opencode-sdk", "opencode-cli", "opencode"]);
 const ANTIGRAVITY_RUNTIME_LABELS = new Set<string>(["antigravity-acp", "antigravity-sdk", "antigravity", "antigravity-cli", "agy"]);
 const CODEX_APP_SERVER_RUNTIME_LABELS = new Set<string>(["codex-app-server", "codex-app-server-sdk"]);
+const GROK_ACP_RUNTIME_LABELS = new Set<string>(["grok-build-acp", "grok-build", "grok-acp", "grok"]);
 
 /** Reported runtime family + explicit mode only; never local ownership proof. */
 export function isOpenCodeV2CopresenceRuntime(runtime: string | null | undefined,
@@ -174,6 +176,10 @@ export function isAntigravityRuntime(runtime: string | null | undefined): boolea
 
 export function isCodexAppServerRuntime(runtime: string | null | undefined): boolean {
   return !!runtime && CODEX_APP_SERVER_RUNTIME_LABELS.has(runtime);
+}
+
+export function isGrokAcpRuntime(runtime: string | null | undefined): boolean {
+  return !!runtime && GROK_ACP_RUNTIME_LABELS.has(runtime);
 }
 
 /** True only when an antigravity node explicitly advertised hot model switching
@@ -213,6 +219,34 @@ export function isHotCodexConfigSupported(
   codexHotConfigCapable?: boolean,
 ): boolean {
   if (!isCodexAppServerRuntime(runtime) || codexHotConfigCapable !== true) return false;
+  if (channels !== undefined) return false;
+  const flagKeys = Object.keys(flags);
+  if (model === undefined && flagKeys.length === 0) return false;
+  return flagKeys.every((k) => k === "modelReasoningEffort");
+}
+
+/** True only when a Grok ACP node explicitly advertised hot model + reasoningEffort switching. */
+export function readGrokHotConfigCapable(configSnapshot: unknown): boolean {
+  let parsed: any = null;
+  try {
+    parsed = typeof configSnapshot === "string"
+      ? (configSnapshot ? JSON.parse(configSnapshot) : null)
+      : configSnapshot;
+  } catch {
+    parsed = null;
+  }
+  return parsed?.grok_hot_config_capable === true;
+}
+
+/** True when a Grok ACP node can hot-apply model / modelReasoningEffort via warm ACP session RPCs. */
+export function isHotGrokConfigSupported(
+  model: string | undefined,
+  flags: Record<string, unknown>,
+  channels: string[] | undefined,
+  runtime: string | null | undefined,
+  grokHotConfigCapable?: boolean,
+): boolean {
+  if (!isGrokAcpRuntime(runtime) || grokHotConfigCapable !== true) return false;
   if (channels !== undefined) return false;
   const flagKeys = Object.keys(flags);
   if (model === undefined && flagKeys.length === 0) return false;
@@ -403,11 +437,15 @@ export function computeApplyMode(
     opencodeMode?: string | null;
     agyHotModelCapable?: boolean;
     codexHotConfigCapable?: boolean;
+    grokHotConfigCapable?: boolean;
   },
 ): "hot" | "restart" | "restart_only" {
   const fieldCount = (model !== undefined ? 1 : 0) + Object.keys(flags).length + (channels !== undefined ? 1 : 0);
   if (fieldCount === 0) return "restart_only";
   if (isHotCodexConfigSupported(model, flags, channels, opts?.runtime, opts?.codexHotConfigCapable === true)) {
+    return "hot";
+  }
+  if (isHotGrokConfigSupported(model, flags, channels, opts?.runtime, opts?.grokHotConfigCapable === true)) {
     return "hot";
   }
   if (model !== undefined) {
@@ -490,6 +528,12 @@ export function validatePatch(
   for (const [key, val] of Object.entries(flags)) {
     if (!ALLOWED_FLAGS.has(key)) {
       return { field: `flags.${key}`, reason: "not in allowlist" };
+    }
+    if (key === "modelReasoningEffort" && isGrokAcpRuntime(nodeRuntime)) {
+      if (!isModelReasoningEffort(val)) {
+        return { field: "flags.modelReasoningEffort", reason: `must be one of ${REASONING_EFFORT_VALUES.join("/")}` };
+      }
+      continue;
     }
     const codexFail = validateCodexConfigFlag(key, val, nodeRuntime ?? null);
     if (codexFail) return codexFail;

@@ -1,7 +1,9 @@
 import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterChanged } from "./all-status-cache.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { sanitizeCodexQuotaForSnapshot, sanitizeCodexQuotaSnapshotInPlace, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
+import { sanitizeGrokQuotaForSnapshot, sanitizeGrokQuotaSnapshotInPlace, type GrokQuotaSnapshot } from "./grok-quota-sanitize.js";
 import { isCodexLoginOp, sanitizeCodexLoginSnapshotInPlace, validateCodexLoginAckForStorage } from "./codex-login.js";
+import { isGrokLoginOp, sanitizeGrokLoginSnapshotInPlace, validateGrokLoginAckForStorage } from "./grok-login.js";
 import { sanitizeManagedProfileSnapshot } from "./managed-profile.js";
 import { cacheManagedProfileFromRules, indexManagedProfileEmployee, invalidateManagedProfileCache } from "./profile-card.js";
 import {
@@ -142,6 +144,7 @@ import {
 } from "./opencode-v2-catalog.js";
 import { canonicalAliasExists, cleanupRenamedAliasSession, resolveCanonicalAlias } from "./rename.js";
 import { sanitizeCodexCatalogSnapshotInPlace } from "./codex-catalog.js";
+import { sanitizeGrokCatalogSnapshotInPlace } from "./grok-catalog.js";
 import {
   ALLOWED_FLAGS,
   SECURITY_SENSITIVE_FLAGS,
@@ -150,6 +153,7 @@ import {
   readOpencodeSnapshotFlags,
   readAgyHotModelCapable,
   readCodexHotConfigCapable,
+  readGrokHotConfigCapable,
   readConfigUpdateCapable,
   configUpdateCapabilityDivergence,
   validatePatch,
@@ -1123,6 +1127,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         agy_quota: z.unknown().optional(),
         // #5937 / #6162 —— Codex 5h 与周额度快照（严格白名单净化在 trustedConfigSnapshotForNode 中执行）
         codex_quota: z.unknown().optional(),
+        // #6174 / #6175 —— Grok 登录态、脱敏账号、动态模型目录、热切能力与额度快照（严格白名单净化在 trustedConfigSnapshotForNode 中执行）
+        grok_login_capable: z.unknown().optional(),
+        grok_login_state: z.unknown().optional(),
+        grok_account: z.unknown().optional(),
+        grok_models: z.unknown().optional(),
+        grok_model_efforts: z.unknown().optional(),
+        grok_model_contexts: z.unknown().optional(),
+        grok_hot_config_capable: z.unknown().optional(),
+        grok_hot_model_capable: z.unknown().optional(),
+        grok_quota: z.unknown().optional(),
         // #6046 —— 会话上下文与用量快照（纯计数；白名单净化在 trustedConfigSnapshotForNode 中执行；
         // context_usage 为跨运行时通用字段，opencode_usage 保留向后兼容）
         opencode_usage: z.unknown().optional(),
@@ -1331,7 +1345,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           // #622 —— 逐 runtime 实测就绪度。收得宽、坏了只丢这一格(见 runtime-readiness.ts)。
           runtime_readiness: runtimeReadinessSchema,
         }).optional(),
-      }).optional().describe("RFC-024 — masked node config snapshot"),
+      }).optional().describe("Config snapshot"),
       // app#225 follow-up — the reporting process answers the `rules_file`
       // doorbell (agent-node, and the claude-code channel server node-server).
       // Top-level instead of config_snapshot: claude-code sessions usually have
@@ -2393,16 +2407,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   //  Hub Tools (5)
   // ═══════════════════════════════════════════
 
-  /** node_id → 职责介绍 + 净化后的 agy_quota / codex_quota / context_usage（一条 IN 查询，不按行回查）。 */
+  /** node_id → 职责介绍 + 净化后的 agy_quota / codex_quota / grok_quota / context_usage（一条 IN 查询，不按行回查）。 */
   const nodeStatusExtras = (ids: string[]): {
     descriptions: Map<string, string>;
     agyQuotas: Map<string, AgyQuotaSnapshot>;
     codexQuotas: Map<string, CodexQuotaSnapshot>;
+    grokQuotas: Map<string, GrokQuotaSnapshot>;
     opencodeUsages: Map<string, ContextUsageSnapshot>;
   } => {
     const descriptions = new Map<string, string>();
     const agyQuotas = new Map<string, AgyQuotaSnapshot>();
     const codexQuotas = new Map<string, CodexQuotaSnapshot>();
+    const grokQuotas = new Map<string, GrokQuotaSnapshot>();
     const opencodeUsages = new Map<string, ContextUsageSnapshot>();
     const uniq = [...new Set(ids)];
     for (let i = 0; i < uniq.length; i += 500) {
@@ -2417,18 +2433,20 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             if (quota) agyQuotas.set(r.node_id, quota);
             const codexQuota = sanitizeCodexQuotaForSnapshot(snap);
             if (codexQuota) codexQuotas.set(r.node_id, codexQuota);
+            const grokQuota = sanitizeGrokQuotaForSnapshot(snap);
+            if (grokQuota) grokQuotas.set(r.node_id, grokQuota);
             const ctxUsage = extractSanitizedContextUsage(snap);
             if (ctxUsage) opencodeUsages.set(r.node_id, ctxUsage);
           } catch { /* ignore malformed snapshot */ }
         }
       }
     }
-    return { descriptions, agyQuotas, codexQuotas, opencodeUsages };
+    return { descriptions, agyQuotas, codexQuotas, grokQuotas, opencodeUsages };
   };
 
   server.tool(
     "get_all_status",
-    "Session status for Hub patrol; queue_depth = open tasks; description = node's role (full: get_session_status). Use comma-separated filter_alias for specific nodes. Unfiltered: one row/session, 31 columns; large fleets can exceed client limits.",
+    "Session status; queue_depth = open tasks; description = role (full: get_session_status). Use comma-separated filter_alias for specific nodes; unfiltered can be large.",
     {
       filter_status: z.string().max(50).optional(),
       filter_server: z.string().max(200).optional(),
@@ -2474,8 +2492,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const summary = descriptionSummary(s.node_id ? nodeExtras.descriptions.get(s.node_id) : null);
         const agy_quota = (s.node_id ? nodeExtras.agyQuotas.get(s.node_id) : null) ?? null;
         const codex_quota = (s.node_id ? nodeExtras.codexQuotas.get(s.node_id) : null) ?? null;
+        const grok_quota = (s.node_id ? nodeExtras.grokQuotas.get(s.node_id) : null) ?? null;
         const opencode_usage = (s.node_id ? nodeExtras.opencodeUsages.get(s.node_id) : null) ?? null;
-        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, codex_quota, opencode_usage, context_usage: opencode_usage, ...(summary ? { description: summary } : {}) };
+        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, codex_quota, ...(grok_quota ? { grok_quota } : {}), opencode_usage, context_usage: opencode_usage, ...(summary ? { description: summary } : {}) };
       });
 
       // `summary` has always counted every session in the read scope, ignoring
@@ -2591,8 +2610,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       })();
       const agyQuota = sanitizeAgyQuota(parsedSnap?.agy_quota);
       const codexQuota = sanitizeCodexQuotaForSnapshot(parsedSnap);
+      const grokQuota = sanitizeGrokQuotaForSnapshot(parsedSnap);
       const opencodeUsage = extractSanitizedContextUsage(parsedSnap);
-      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota, codex_quota: codexQuota, opencode_usage: opencodeUsage, context_usage: opencodeUsage } : session;
+      const sessionWithQuota = session ? { ...(session as any), agy_quota: agyQuota, codex_quota: codexQuota, ...(grokQuota ? { grok_quota: grokQuota } : {}), opencode_usage: opencodeUsage, context_usage: opencodeUsage } : session;
       const profile = node ? {
         description: node.description ?? null,
         display_name: node.display_name ?? null,
@@ -2612,7 +2632,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "send_task",
-    "Dispatch a task to a session's inbox (by alias). The reply carries queue_ahead, target_busy, est_wait_minutes (null = no history) and, when the queue is long, a warning. Always queued, never refused.",
+    "Dispatch task to session inbox (by alias). Reply carries queue_ahead, target_busy, est_wait_minutes, and long-queue warning. Always queued.",
     {
       alias: z.string().min(1).max(200).describe("Target session alias"),
       task: z.string().min(1).max(TASK_CONTENT_MAX).describe("Task content"),
@@ -3630,7 +3650,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   );
   server.tool(
     "send_peer_reply",
-    "Atomically finalize one node-owned task and enqueue one no-response result when the recipient advertises peer_reply_inbox_capable. Stored capability mismatch -> refused, not silently degraded.",
+    "Atomically finalize a node-owned task and enqueue a no-response result when recipient advertises peer_reply_inbox_capable; mismatch refused.",
     replyToolSchema,
     (args) => handleReply(args, true),
   );
@@ -4664,12 +4684,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const opencodeSnap = readOpencodeSnapshotFlags(node.config_snapshot);
       const agyHotModelCapable = readAgyHotModelCapable(node.config_snapshot);
       const codexHotConfigCapable = readCodexHotConfigCapable(node.config_snapshot);
+      const grokHotConfigCapable = readGrokHotConfigCapable(node.config_snapshot);
       const applyMode = patch.modelVariant !== undefined || patch.agent !== undefined ? "hot" : computeApplyMode(model, flags, channels, {
         runtime: node.runtime,
         opencodeGeneration: opencodeSnap.opencodeGeneration,
         opencodeMode: opencodeSnap.opencodeMode,
         agyHotModelCapable,
         codexHotConfigCapable,
+        grokHotConfigCapable,
       });
       let variantCapableAtQueue = false;
       try { variantCapableAtQueue = JSON.parse(node.config_snapshot || "{}").opencode_variant_config_capable === true; } catch { /* fail closed */ }
@@ -5336,7 +5358,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             request: {
               request_id: req.request_id,
               op: req.op,
-              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" ? { content: req.content ?? "" } : {}),
+              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" || req.op === "grok_login_read" || req.op === "grok_login_cancel" ? { content: req.content ?? "" } : {}),
             },
           }),
         }],
@@ -5388,6 +5410,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         finalStatus = validated.status;
         finalContent = validated.content;
         finalError = validated.error;
+      } else if (isGrokLoginOp(req.op)) {
+        const validated = validateGrokLoginAckForStorage(req.op, status, content, ackError);
+        finalStatus = validated.status;
+        finalContent = validated.content;
+        finalError = validated.error;
       }
       db.run(
         `UPDATE node_rules_requests SET status = ?1, acked_at = ?2, file_name = ?3, file_exists = ?4, result_content = ?5, error = ?6 WHERE request_id = ?7`,
@@ -5407,7 +5434,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           "UPDATE node_rules_requests SET content = NULL, content_purged_at = ?1 WHERE request_id = ?2",
           [Date.now(), requestId],
         );
-      } else if (req.op === "codex_login_read" || req.op === "codex_login_cancel") {
+      } else if (
+        req.op === "codex_login_read"
+        || req.op === "codex_login_cancel"
+        || req.op === "grok_login_read"
+        || req.op === "grok_login_cancel"
+      ) {
         // 清掉请求侧 content 但保留 content_purged_at = NULL，避免 noteTerminalResultRead 误判 result_content 已被清理。
         db.run("UPDATE node_rules_requests SET content = NULL WHERE request_id = ?1", [requestId]);
       }
@@ -8823,14 +8855,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "requirements_create",
-    "Create task; name required. column (alias status): pool/doing/done/abandoned. Duplicate external_ref: 409 external_ref_exists with existing_id; sync via requirements_upsert_by_external_ref.",
+    "Create task (name required). column/status: pool/doing/done/abandoned. Duplicate external_ref -> 409; sync via requirements_upsert_by_external_ref.",
     { network_id: z.string().max(200).optional(), ...reqFields, status: reqStatus, name: z.string().min(1).max(80), external_ref: z.string().max(200).optional() },
     async (args) => withColumn(args, a => requirementsCall("POST", "/api/requirements", args.network_id, pick(a, REQ_WRITE_KEYS))),
   );
 
   server.tool(
     "requirements_update",
-    "Patch a task (id or #N); omitted fields unchanged. column (alias status): pool/doing/done/abandoned. participants REPLACES the list; participants_add/_remove keeps others. archived=true hides; agents cannot delete.",
+    "Patch task (id or #N); omitted fields unchanged. column/status: pool/doing/done/abandoned. participants replaces; _add/_remove edits. archived hides.",
     { id: z.string().min(1).max(200).describe(REQ_ID_DESC), network_id: z.string().max(200).optional(), ...reqFields, status: reqStatus, participants_add: reqPeopleDelta("add"), participants_remove: reqPeopleDelta("remove"), external_ref: z.string().max(200).nullable().optional(), archived: z.boolean().optional() },
     async (args) => withColumn(args, a => requirementsCall("PATCH", `/api/requirements/${encodeURIComponent(args.id)}`, args.network_id, pick(a, [...REQ_WRITE_KEYS, "participants_add", "participants_remove"]))),
   );
@@ -9174,6 +9206,9 @@ export function trustedConfigSnapshotForNode(
   sanitizeCodexLoginSnapshotInPlace(copy);
   sanitizeCodexCatalogSnapshotInPlace(copy);
   sanitizeCodexQuotaSnapshotInPlace(copy);
+  sanitizeGrokLoginSnapshotInPlace(copy);
+  sanitizeGrokCatalogSnapshotInPlace(copy);
+  sanitizeGrokQuotaSnapshotInPlace(copy);
   sanitizeWorktreeSnapshotInPlace(copy);
   if ("managed_profile" in copy) {
     const cleanManagedProfile = sanitizeManagedProfileSnapshot(copy.managed_profile);

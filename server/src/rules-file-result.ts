@@ -34,6 +34,9 @@ function requiresCreatorToken(op: string): boolean {
     || op === "codex_login_start"
     || op === "codex_login_read"
     || op === "codex_login_cancel"
+    || op === "grok_login_start"
+    || op === "grok_login_read"
+    || op === "grok_login_cancel"
     || op === "skill_install"
     || op === "skill_uninstall";
 }
