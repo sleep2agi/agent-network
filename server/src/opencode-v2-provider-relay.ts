@@ -27,6 +27,8 @@ import { hasSubscribers, pushEvent } from "./push.js";
 import { decryptSecret, encryptSecret, VaultError, vaultGet } from "./vault.js";
 import { isReservedEnvKey } from "./shared/reserved-env.js";
 import {
+  isCodexNodeHubProviderRuntime,
+  isHubProviderProtocolSupportedForNodeRuntime,
   isValidHubProviderModelId,
   markHubProviderBindingResult,
   recordHubProviderBinding,
@@ -1421,10 +1423,13 @@ export function createOpenCodeV2ProviderRequest(
         message: "Hub provider configuration is incompatible with node provider constraints",
       });
     }
-    if (targetBindingRuntime === "claude-agent-sdk" && cfgProtocol !== "anthropic-messages") {
-      return fail(409, "runtime_protocol_not_supported", {
-        message: "claude-agent-sdk nodes only support Hub Providers with protocol=anthropic-messages",
-      });
+    if (!isHubProviderProtocolSupportedForNodeRuntime(targetBindingRuntime, cfgProtocol)) {
+      const message = targetBindingRuntime === "claude-agent-sdk"
+        ? "claude-agent-sdk nodes only support Hub Providers with protocol=anthropic-messages"
+        : isCodexNodeHubProviderRuntime(targetBindingRuntime)
+          ? `${targetBindingRuntime} nodes only support Hub Providers with protocol=openai-responses or openai-chat-completions`
+          : `runtime ${targetBindingRuntime} does not support Hub Provider protocol=${cfgProtocol}`;
+      return fail(409, "runtime_protocol_not_supported", { message });
     }
     let resolvedKey: string | null = null;
     try {

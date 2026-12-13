@@ -17,6 +17,8 @@ import {
   validateHubProviderProbeBaseUrl,
 } from './probe-validate';
 import {
+  isCodexNodeHubProviderRuntime,
+  isHubProviderProtocolSupportedForNodeRuntime,
   isValidHubProviderModelId,
   recordHubProviderBinding,
   resolveNodeHubProviderRuntime,
@@ -1516,8 +1518,15 @@ export async function syncHubProvider(
       };
     }
     const { target } = job;
-    if (target.target_kind === 'node' && (target.runtime === 'opencode-v2' || target.runtime === 'claude-agent-sdk')) {
-      if (target.runtime === 'claude-agent-sdk' && config.protocol !== 'anthropic-messages') {
+    if (
+      target.target_kind === 'node'
+      && (
+        target.runtime === 'opencode-v2'
+        || target.runtime === 'claude-agent-sdk'
+        || isCodexNodeHubProviderRuntime(target.runtime)
+      )
+    ) {
+      if (!isHubProviderProtocolSupportedForNodeRuntime(target.runtime, config.protocol)) {
         return {
           ok: false,
           targetId: target.target_id,

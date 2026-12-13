@@ -1488,4 +1488,448 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
     expect(resFallback.body.probe.reason).toBe("ok_fallback");
     expect(resFallback.body.discovered_models).toBeUndefined();
   });
+
+  test("9. #6162 codex-app-server & codex-sdk bindings record real runtime, heal legacy rows, gate anthropic-messages, track drift, and sync openai-responses/chat-completions", async () => {
+    const { db } = await import("./db.js");
+    const { createNetworkTokenForNode } = await import("./auth.js");
+    const stamp = Date.now();
+
+    const codexAppId = `n_p6162_codex_app_${stamp}`;
+    const codexAppAlias = `p6162-codex-app-${stamp}`;
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, owner_user_id, created_at, updated_at)
+       VALUES (?1, ?2, ?2, ?3, 'codex-app-server', ?4, ?5, ?5)`,
+      [codexAppId, codexAppAlias, netA, ownerUserId, stamp],
+    );
+    const codexAppToken = createNetworkTokenForNode(ownerUserId, netA, codexAppAlias, codexAppId).token!;
+
+    const codexSdkId = `n_p6162_codex_sdk_${stamp}`;
+    const codexSdkAlias = `p6162-codex-sdk-${stamp}`;
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, owner_user_id, created_at, updated_at)
+       VALUES (?1, ?2, ?2, ?3, 'codex-sdk', ?4, ?5, ?5)`,
+      [codexSdkId, codexSdkAlias, netA, ownerUserId, stamp],
+    );
+    const codexSdkToken = createNetworkTokenForNode(ownerUserId, netA, codexSdkAlias, codexSdkId).token!;
+
+    const claudeRefId = `n_p6162_claude_${stamp}`;
+    const claudeRefAlias = `p6162-claude-${stamp}`;
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, owner_user_id, created_at, updated_at)
+       VALUES (?1, ?2, ?2, ?3, 'claude-agent-sdk', ?4, ?5, ?5)`,
+      [claudeRefId, claudeRefAlias, netA, ownerUserId, stamp],
+    );
+    const claudeRefToken = createNetworkTokenForNode(ownerUserId, netA, claudeRefAlias, claudeRefId).token!;
+
+    const SECRET_CODEX_V1 = "sk-codex-6162-v1-DO-NOT-LEAK-123456";
+    const SECRET_CODEX_V2 = "sk-codex-6162-v2-ROTATED-987654";
+    const SECRET_CODEX_CHAT = "sk-codex-6162-chat-DO-NOT-LEAK-554433";
+    const SECRET_ANTHRO_ONLY = "sk-ant-6162-only-DO-NOT-LEAK-776655";
+
+    // Create three Hub providers: anthropic-messages (incompatible with Codex), openai-responses, and openai-chat-completions.
+    expect(
+      (await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+        revision: 0,
+        provider: {
+          id: "codex-bad-anthro",
+          label: "Anthropic Only",
+          enabled: true,
+          protocol: "anthropic-messages",
+          baseUrl: "https://api.anthropic.com",
+          models: ["claude-sonnet-4-5"],
+          key: SECRET_ANTHRO_ONLY,
+        },
+      })).status,
+    ).toBe(200);
+
+    expect(
+      (await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+        revision: 0,
+        provider: {
+          id: "codex-responses-gw",
+          label: "Codex Responses GW",
+          enabled: true,
+          protocol: "openai-responses",
+          baseUrl: "https://api.openai.com/v1",
+          models: ["gpt-5.4", "openai/gpt-5.4-mini"],
+          key: SECRET_CODEX_V1,
+        },
+      })).status,
+    ).toBe(200);
+
+    expect(
+      (await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+        revision: 0,
+        provider: {
+          id: "codex-chat-gw",
+          label: "Codex Chat Compat GW",
+          enabled: true,
+          protocol: "openai-chat-completions",
+          baseUrl: "https://openrouter.ai/api/v1",
+          models: ["deepseek/deepseek-v3.2"],
+          key: SECRET_CODEX_CHAT,
+        },
+      })).status,
+    ).toBe(200);
+
+    // 9a. Direct apply_hub_provider with anthropic-messages on codex-app-server & codex-sdk -> 409 runtime_protocol_not_supported, 0 bindings written.
+    for (const badTargetId of [codexAppId, codexSdkId]) {
+      const badApply = await httpJson(
+        "POST",
+        `/api/nodes/${badTargetId}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+        ownerToken,
+        { op: "apply_hub_provider", hubProviderId: "codex-bad-anthro" },
+      );
+      expect(badApply.status).toBe(409);
+      expect(badApply.body.error).toBe("runtime_protocol_not_supported");
+      expect(
+        db.get<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM hub_provider_bindings WHERE network_id = ?1 AND target_node_id = ?2 AND provider_id = 'codex-bad-anthro'",
+          netA,
+          badTargetId,
+        )?.cnt,
+      ).toBe(0);
+    }
+
+    // 9b. Apply openai-responses to codex-app-server & openai-chat-completions to codex-sdk.
+    const applyApp = await httpJson(
+      "POST",
+      `/api/nodes/${codexAppId}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+      ownerToken,
+      { op: "apply_hub_provider", hubProviderId: "codex-responses-gw" },
+    );
+    expect(applyApp.status).toBe(200);
+    const appReq1 = applyApp.body.request_id as string;
+    expect(
+      db.get<{ runtime: string; target_kind: string }>(
+        "SELECT runtime, target_kind FROM hub_provider_bindings WHERE request_id = ?1",
+        appReq1,
+      ),
+    ).toEqual({ runtime: "codex-app-server", target_kind: "node" });
+
+    const pullApp1 = await httpJson("GET", `/api/node/opencode-v2-provider-requests/${appReq1}`, codexAppToken);
+    expect(pullApp1.status).toBe(200);
+    expect(pullApp1.body.payload.apiKey).toBe(SECRET_CODEX_V1);
+    expect(
+      (await httpJson("POST", `/api/node/opencode-v2-provider-requests/${appReq1}/ack`, codexAppToken, {
+        ok: true,
+        data: {
+          hubProviderId: "codex-responses-gw",
+          created: true,
+          envWritten: "HUB_CODEX_CODEX_RESPONSES_GW_API_KEY",
+          provider: {
+            id: "codex-responses-gw",
+            name: "Codex Responses GW",
+            settings: { baseURL: "https://api.openai.com/v1" },
+            headerKeys: [],
+            envNames: ["HUB_CODEX_CODEX_RESPONSES_GW_API_KEY"],
+            credentialPresent: true,
+            models: [{ modelID: "gpt-5.4", name: "gpt-5.4" }],
+          },
+          apply: {
+            strategy: "controlled_restart",
+            requiresRestart: true,
+            reason: "opencode_inline_config_and_env_loaded_at_start",
+            refreshAction: "refresh_catalog_after_restart",
+          },
+        },
+      })).status,
+    ).toBe(200);
+
+    // Also bind codex-sdk to openai-chat-completions provider AND simulate a legacy `codex` alias row with stale runtime='opencode-v2'.
+    const applySdkChat = await httpJson(
+      "POST",
+      `/api/nodes/${codexSdkId}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+      ownerToken,
+      { op: "apply_hub_provider", hubProviderId: "codex-chat-gw" },
+    );
+    expect(applySdkChat.status).toBe(200);
+    const sdkChatReq = applySdkChat.body.request_id as string;
+    expect(
+      db.get<{ runtime: string; target_kind: string }>(
+        "SELECT runtime, target_kind FROM hub_provider_bindings WHERE request_id = ?1",
+        sdkChatReq,
+      ),
+    ).toEqual({ runtime: "codex-sdk", target_kind: "node" });
+    const pullSdkChat = await httpJson("GET", `/api/node/opencode-v2-provider-requests/${sdkChatReq}`, codexSdkToken);
+    expect(pullSdkChat.status).toBe(200);
+    expect(pullSdkChat.body.payload.apiKey).toBe(SECRET_CODEX_CHAT);
+    expect(
+      (await httpJson("POST", `/api/node/opencode-v2-provider-requests/${sdkChatReq}/ack`, codexSdkToken, {
+        ok: true,
+        data: {
+          hubProviderId: "codex-chat-gw",
+          created: true,
+          envWritten: "HUB_CODEX_CODEX_CHAT_GW_API_KEY",
+          provider: {
+            id: "codex-chat-gw",
+            name: "Codex Chat Compat GW",
+            settings: { baseURL: "https://openrouter.ai/api/v1" },
+            headerKeys: [],
+            envNames: ["HUB_CODEX_CODEX_CHAT_GW_API_KEY"],
+            credentialPresent: true,
+            models: [{ modelID: "deepseek/deepseek-v3.2", name: "deepseek/deepseek-v3.2" }],
+          },
+          apply: {
+            strategy: "controlled_restart",
+            requiresRestart: true,
+            reason: "opencode_inline_config_and_env_loaded_at_start",
+            refreshAction: "refresh_catalog_after_restart",
+          },
+        },
+      })).status,
+    ).toBe(200);
+
+    // Legacy `codex` node with stale runtime='opencode-v2' row -> healed to 'codex-app-server' on GET /bindings!
+    const legacyCodexId = `n_p6162_codex_leg_${stamp}`;
+    const legacyCodexAlias = `p6162-codex-leg-${stamp}`;
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, network_id, runtime, owner_user_id, created_at, updated_at)
+       VALUES (?1, ?2, ?2, ?3, 'codex', ?4, ?5, ?5)`,
+      [legacyCodexId, legacyCodexAlias, netA, ownerUserId, stamp],
+    );
+    db.run(
+      `INSERT INTO hub_provider_bindings (
+         request_id, network_id, provider_id, provider_revision, daemon_node_id, daemon_provider_id,
+         created_at, target_kind, target_node_id, runtime, status, applied_revision, applied_at, last_error
+       ) VALUES (?1, ?2, 'codex-responses-gw', 1, ?3, 'codex-responses-gw', ?4, 'node', ?3, 'opencode-v2', 'succeeded', 1, ?4, NULL)`,
+      [`ocp_leg_codex_${stamp}`, netA, legacyCodexId, stamp - 1000],
+    );
+
+    // Also attach codex-sdk and claude-agent-sdk to codex-responses-gw (claude via legacy binding to test mixed protocol isolation later).
+    const applySdkResp = await httpJson(
+      "POST",
+      `/api/nodes/${codexSdkId}/opencode-v2/provider?wait_ms=0&network_id=${netA}`,
+      ownerToken,
+      { op: "apply_hub_provider", hubProviderId: "codex-responses-gw" },
+    );
+    expect(applySdkResp.status).toBe(200);
+    const sdkRespReq1 = applySdkResp.body.request_id as string;
+    await httpJson("GET", `/api/node/opencode-v2-provider-requests/${sdkRespReq1}`, codexSdkToken);
+    await httpJson("POST", `/api/node/opencode-v2-provider-requests/${sdkRespReq1}/ack`, codexSdkToken, {
+      ok: true,
+      data: {
+        hubProviderId: "codex-responses-gw",
+        created: true,
+        provider: {
+          id: "codex-responses-gw",
+          name: "Codex Responses GW",
+          settings: { baseURL: "https://api.openai.com/v1" },
+          headerKeys: [],
+          envNames: ["HUB_CODEX_CODEX_RESPONSES_GW_API_KEY"],
+          credentialPresent: true,
+          models: [{ modelID: "gpt-5.4", name: "gpt-5.4" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+      },
+    });
+
+    const bResp1 = await httpJson("GET", `/api/providers/codex-responses-gw/bindings?network_id=${netA}`, ownerToken);
+    expect(bResp1.status).toBe(200);
+    expect(bResp1.body.summary).toEqual({ total: 3, in_sync: 3, outdated: 0, disabled_upstream: 0 });
+    expect(bResp1.body.bindings.find((b: any) => b.target_id === codexAppId)).toMatchObject({
+      target_kind: "node",
+      runtime: "codex-app-server",
+      alias: codexAppAlias,
+      applied_revision: 1,
+      drift: "in_sync",
+    });
+    expect(bResp1.body.bindings.find((b: any) => b.target_id === codexSdkId)).toMatchObject({
+      target_kind: "node",
+      runtime: "codex-sdk",
+      alias: codexSdkAlias,
+      applied_revision: 1,
+      drift: "in_sync",
+    });
+    expect(bResp1.body.bindings.find((b: any) => b.target_id === legacyCodexId)).toMatchObject({
+      target_kind: "node",
+      runtime: "codex-app-server",
+      alias: legacyCodexAlias,
+      applied_revision: 1,
+      drift: "in_sync",
+    });
+
+    // 9c. Rotate codex-responses-gw (rev 1 -> 2) -> drift becomes outdated; batch /sync converges both codex-app-server and codex-sdk!
+    expect(
+      (await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+        revision: 1,
+        provider: {
+          id: "codex-responses-gw",
+          label: "Codex Responses GW",
+          enabled: true,
+          protocol: "openai-responses",
+          baseUrl: "https://api.openai.com/v1",
+          models: ["gpt-5.4", "openai/gpt-5.4-mini"],
+          key: SECRET_CODEX_V2,
+        },
+      })).status,
+    ).toBe(200);
+
+    const bOutdated = await httpJson("GET", `/api/providers/codex-responses-gw/bindings?network_id=${netA}`, ownerToken);
+    expect(bOutdated.body.summary).toEqual({ total: 3, in_sync: 0, outdated: 3, disabled_upstream: 0 });
+
+    const syncCodexPromise = httpJson("POST", `/api/providers/codex-responses-gw/sync?network_id=${netA}`, ownerToken, {
+      targetIds: [codexAppId, codexSdkId],
+      waitMs: 5000,
+    });
+
+    const waitPendingForNode = async (targetNodeId: string): Promise<string> => {
+      for (let i = 0; i < 80; i++) {
+        const pending = db.get<{ request_id: string }>(
+          `SELECT request_id FROM opencode_v2_provider_requests
+            WHERE network_id = ?1 AND target_node_id = ?2 AND status = 'pending' AND op = 'apply_hub_provider'
+            ORDER BY created_at DESC LIMIT 1`,
+          netA,
+          targetNodeId,
+        );
+        if (pending) return pending.request_id;
+        await Bun.sleep(15);
+      }
+      throw new Error(`timeout waiting for pending provider request for ${targetNodeId}`);
+    };
+
+    const [syncAppReq, syncSdkReq] = await Promise.all([
+      waitPendingForNode(codexAppId),
+      waitPendingForNode(codexSdkId),
+    ]);
+
+    for (const [reqId, tok, expectedRuntime] of [
+      [syncAppReq, codexAppToken, "codex-app-server"],
+      [syncSdkReq, codexSdkToken, "codex-sdk"],
+    ] as const) {
+      expect(
+        db.get<{ runtime: string; provider_revision: number }>(
+          "SELECT runtime, provider_revision FROM hub_provider_bindings WHERE request_id = ?1",
+          reqId,
+        ),
+      ).toEqual({ runtime: expectedRuntime, provider_revision: 2 });
+      const pull = await httpJson("GET", `/api/node/opencode-v2-provider-requests/${reqId}`, tok);
+      expect(pull.status).toBe(200);
+      expect(pull.body.payload.apiKey).toBe(SECRET_CODEX_V2);
+      const ack = await httpJson("POST", `/api/node/opencode-v2-provider-requests/${reqId}/ack`, tok, {
+        ok: true,
+        data: {
+          hubProviderId: "codex-responses-gw",
+          created: false,
+          provider: {
+            id: "codex-responses-gw",
+            name: "Codex Responses GW",
+            settings: { baseURL: "https://api.openai.com/v1" },
+            headerKeys: [],
+            envNames: ["HUB_CODEX_CODEX_RESPONSES_GW_API_KEY"],
+            credentialPresent: true,
+            models: [{ modelID: "gpt-5.4", name: "gpt-5.4" }],
+          },
+          apply: {
+            strategy: "controlled_restart",
+            requiresRestart: true,
+            reason: "opencode_inline_config_and_env_loaded_at_start",
+            refreshAction: "refresh_catalog_after_restart",
+          },
+        },
+      });
+      expect(ack.status).toBe(200);
+    }
+
+    const syncCodexRes = await syncCodexPromise;
+    expect(syncCodexRes.status).toBe(200);
+    expect(syncCodexRes.body.ok).toBe(true);
+    expect(syncCodexRes.body.summary).toEqual({ requested: 2, succeeded: 2, queued: 0, failed: 0 });
+    expect(syncCodexRes.body.results.find((r: any) => r.targetId === codexAppId)).toMatchObject({
+      ok: true,
+      targetKind: "node",
+      runtime: "codex-app-server",
+      status: "succeeded",
+      appliedRevision: 2,
+    });
+    expect(syncCodexRes.body.results.find((r: any) => r.targetId === codexSdkId)).toMatchObject({
+      ok: true,
+      targetKind: "node",
+      runtime: "codex-sdk",
+      status: "succeeded",
+      appliedRevision: 2,
+    });
+    expect(syncCodexRes.text).not.toContain(SECRET_CODEX_V2);
+
+    // 9d. Protocol changes to anthropic-messages (rev 2 -> 3) -> mixed batch /sync rejects Codex targets with runtime_protocol_not_supported WITHOUT blocking claude-agent-sdk!
+    db.run(
+      `INSERT INTO hub_provider_bindings (
+         request_id, network_id, provider_id, provider_revision, daemon_node_id, daemon_provider_id,
+         created_at, target_kind, target_node_id, runtime, status, applied_revision, applied_at, last_error
+       ) VALUES (?1, ?2, 'codex-responses-gw', 2, ?3, 'codex-responses-gw', ?4, 'node', ?3, 'claude-agent-sdk', 'succeeded', 2, ?4, NULL)`,
+      [`ocp_claude_seed_${stamp}`, netA, claudeRefId, stamp],
+    );
+    expect(
+      (await httpJson("PUT", `/api/providers?network_id=${netA}`, ownerToken, {
+        revision: 2,
+        provider: {
+          id: "codex-responses-gw",
+          label: "Codex Responses GW",
+          enabled: true,
+          protocol: "anthropic-messages",
+          baseUrl: "https://api.anthropic.com",
+          models: ["claude-sonnet-4-5"],
+          key: SECRET_ANTHRO_ONLY,
+        },
+      })).status,
+    ).toBe(200);
+
+    const mixedCodexClaudePromise = httpJson("POST", `/api/providers/codex-responses-gw/sync?network_id=${netA}`, ownerToken, {
+      targetIds: [codexAppId, codexSdkId, claudeRefId],
+      waitMs: 5000,
+    });
+    const claudeSyncReq = await waitPendingForNode(claudeRefId);
+    await httpJson("GET", `/api/node/opencode-v2-provider-requests/${claudeSyncReq}`, claudeRefToken);
+    await httpJson("POST", `/api/node/opencode-v2-provider-requests/${claudeSyncReq}/ack`, claudeRefToken, {
+      ok: true,
+      data: {
+        hubProviderId: "codex-responses-gw",
+        created: false,
+        provider: {
+          id: "codex-responses-gw",
+          name: "Codex Responses GW",
+          settings: { baseURL: "https://api.anthropic.com" },
+          headerKeys: [],
+          envNames: ["HUB_CLAUDE_CODEX_RESPONSES_GW_API_KEY"],
+          credentialPresent: true,
+          models: [{ modelID: "claude-sonnet-4-5", name: "claude-sonnet-4-5" }],
+        },
+        apply: {
+          strategy: "controlled_restart",
+          requiresRestart: true,
+          reason: "opencode_inline_config_and_env_loaded_at_start",
+          refreshAction: "refresh_catalog_after_restart",
+        },
+      },
+    });
+
+    const mixedCodexClaudeRes = await mixedCodexClaudePromise;
+    expect(mixedCodexClaudeRes.status).toBe(200);
+    expect(mixedCodexClaudeRes.body.ok).toBe(false);
+    expect(mixedCodexClaudeRes.body.summary).toEqual({ requested: 3, succeeded: 1, queued: 0, failed: 2 });
+    expect(mixedCodexClaudeRes.body.results.find((r: any) => r.targetId === codexAppId)).toMatchObject({
+      ok: false,
+      targetKind: "node",
+      runtime: "codex-app-server",
+      error: "runtime_protocol_not_supported",
+    });
+    expect(mixedCodexClaudeRes.body.results.find((r: any) => r.targetId === codexSdkId)).toMatchObject({
+      ok: false,
+      targetKind: "node",
+      runtime: "codex-sdk",
+      error: "runtime_protocol_not_supported",
+    });
+    expect(mixedCodexClaudeRes.body.results.find((r: any) => r.targetId === claudeRefId)).toMatchObject({
+      ok: true,
+      targetKind: "node",
+      runtime: "claude-agent-sdk",
+      status: "succeeded",
+      appliedRevision: 3,
+    });
+  });
 });

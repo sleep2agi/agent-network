@@ -17,10 +17,26 @@ const MODEL_CHARS_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
 const CLAUDE_RUNTIME_ALIASES = new Set(["claude-agent-sdk", "claude", "claude-sdk", "agent-sdk"]);
 const OPENCODE_RUNTIME_ALIASES = new Set(["opencode-v2", "opencode-cli", "opencode"]);
+const CODEX_APP_SERVER_ALIASES = new Set(["codex-app-server", "codex", "codex-cli"]);
+const CODEX_SDK_ALIASES = new Set(["codex-sdk"]);
+
+export const HUB_PROVIDER_CODEX_NODE_RUNTIMES = new Set(["codex-app-server", "codex-sdk"]);
+export const HUB_PROVIDER_CODEX_PROTOCOLS = new Set(["openai-responses", "openai-chat-completions"]);
+
+export function isCodexNodeHubProviderRuntime(runtime: unknown): runtime is "codex-app-server" | "codex-sdk" {
+  return typeof runtime === "string" && HUB_PROVIDER_CODEX_NODE_RUNTIMES.has(runtime);
+}
+
+export function isHubProviderProtocolSupportedForNodeRuntime(runtime: string, protocol: string): boolean {
+  if (runtime === "claude-agent-sdk") return protocol === "anthropic-messages";
+  if (isCodexNodeHubProviderRuntime(runtime)) return HUB_PROVIDER_CODEX_PROTOCOLS.has(protocol);
+  return true;
+}
 
 /**
  * Normalize a raw `nodes.runtime` (or `config_snapshot.runtime`) string into the
- * canonical Hub Provider binding runtime (`"claude-agent-sdk"` | `"opencode-v2"` | ...).
+ * canonical Hub Provider binding runtime (`"claude-agent-sdk"` | `"opencode-v2"` |
+ * `"codex-app-server"` | `"codex-sdk"` | ...).
  */
 export function normalizeNodeHubProviderRuntime(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -28,6 +44,8 @@ export function normalizeNodeHubProviderRuntime(raw: unknown): string | null {
   if (!trimmed) return null;
   if (CLAUDE_RUNTIME_ALIASES.has(trimmed)) return "claude-agent-sdk";
   if (OPENCODE_RUNTIME_ALIASES.has(trimmed)) return "opencode-v2";
+  if (CODEX_APP_SERVER_ALIASES.has(trimmed)) return "codex-app-server";
+  if (CODEX_SDK_ALIASES.has(trimmed)) return "codex-sdk";
   return trimmed;
 }
 
