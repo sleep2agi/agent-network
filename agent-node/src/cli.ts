@@ -6193,7 +6193,7 @@ async function processWithOwnedFollowUpReplyOnly(entry: OwnedFollowUpReceiptEntr
   if (outcome.failed) codexModelAuth.noteError(outcome.replyText);
   else if (!outcome.skipped && !outcome.queued) codexModelAuth.noteSuccess();
   if (!outcome.skipped && !outcome.queued) {
-    reportCodexTurnUsage(session.bridge?.getThreadId?.() || session.threadId, latestCodexAppServerTokenUsage, {
+    reportCodexTurnUsage(session.bridge.getThreadId() || session.threadId, latestCodexAppServerTokenUsage, {
       resumed: hadRecordedAppServerThread,
       reportAudit: true,
     });
@@ -6328,7 +6328,7 @@ async function processWithCodexAppServer(
   if (outcome.failed) codexModelAuth.noteError(outcome.replyText);
   else if (!outcome.skipped && !outcome.queued) codexModelAuth.noteSuccess();
   if (!outcome.skipped && !outcome.queued) {
-    reportCodexTurnUsage(session.bridge?.getThreadId?.() || session.threadId, latestCodexAppServerTokenUsage, {
+    reportCodexTurnUsage(session.bridge.getThreadId() || session.threadId, latestCodexAppServerTokenUsage, {
       resumed: hadRecordedAppServerThread,
       reportAudit: true,
     });
