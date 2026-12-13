@@ -99,7 +99,9 @@ export interface RulesFileRequest {
      *  submit 的 content 是 hub 转来的 {login_id, code}（授权码只进子进程 stdin，不写日志）。 */
     | "agy_login_start" | "agy_login_submit"
     /** #6135 (#6131 PR2) — Codex 单节点 Device Code 登录（start / read / cancel）。 */
-    | "codex_login_start" | "codex_login_read" | "codex_login_cancel";
+    | "codex_login_start" | "codex_login_read" | "codex_login_cancel"
+    /** #6175 — Grok 单节点 Device Code 登录（start / read / cancel，与 codex_login_* 协议镜像对齐）。 */
+    | "grok_login_start" | "grok_login_read" | "grok_login_cancel";
   content?: string;
 }
 
@@ -127,6 +129,15 @@ export interface ProcessRulesFileDeps {
   onAgyLoginSuccess?: () => void | Promise<void>;
   /** #6135 (#6131 PR2) — Codex 单节点 Device Code 登录管理器；仅 codex / codex-app-server 注入。 */
   codexLogin?: {
+    start(): Promise<
+      | { ok: true; view: { loginId: string | null; status: string; challenge?: { loginId: string; verificationUrl: string; userCode: string; expiresAt: number }; error?: string; account?: string | null } }
+      | { ok: false; reason: string; view: { loginId: string | null; status: string; error?: string } }
+    >;
+    status(loginId?: string): { loginId: string | null; status: string; challenge?: { loginId: string; verificationUrl: string; userCode: string; expiresAt: number }; error?: string; account?: string | null };
+    cancel(loginId?: string): boolean;
+  };
+  /** #6175 — Grok 单节点 Device Code 登录管理器；仅 grok-build-acp / grok-build-cli 注入。 */
+  grokLogin?: {
     start(): Promise<
       | { ok: true; view: { loginId: string | null; status: string; challenge?: { loginId: string; verificationUrl: string; userCode: string; expiresAt: number }; error?: string; account?: string | null } }
       | { ok: false; reason: string; view: { loginId: string | null; status: string; error?: string } }
@@ -556,6 +567,51 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           content: JSON.stringify({ cancelled }),
         });
         deps.log(`[codex-login] cancel=${cancelled} (${req.request_id})`);
+      } else if (req.op === "grok_login_start") {
+        if (!deps.grokLogin) throw new Error("this node does not serve grok login (runtime is not grok)");
+        const r = await deps.grokLogin.start();
+        if (!r.ok) throw new Error(`grok login start failed: ${r.reason}`);
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "grok-login",
+          exists: true,
+          content: JSON.stringify(r.view),
+        });
+        // 不打印 userCode / verificationUrl。一次性设备码只通过 Hub 返回给发起者。
+        deps.log(`[grok-login] start ok (${req.request_id})`);
+      } else if (req.op === "grok_login_read") {
+        if (!deps.grokLogin) throw new Error("this node does not serve grok login (runtime is not grok)");
+        let loginId: string | undefined;
+        try {
+          const parsed = JSON.parse(String(req.content || "{}"));
+          if (typeof parsed?.login_id === "string" && parsed.login_id.trim()) loginId = parsed.login_id.trim();
+        } catch { /* empty/invalid content reads current active state */ }
+        const view = deps.grokLogin.status(loginId);
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "grok-login",
+          exists: true,
+          content: JSON.stringify(view),
+        });
+        deps.log(`[grok-login] read status=${view.status} (${req.request_id})`);
+      } else if (req.op === "grok_login_cancel") {
+        if (!deps.grokLogin) throw new Error("this node does not serve grok login (runtime is not grok)");
+        let loginId: string | undefined;
+        try {
+          const parsed = JSON.parse(String(req.content || "{}"));
+          if (typeof parsed?.login_id === "string" && parsed.login_id.trim()) loginId = parsed.login_id.trim();
+        } catch { /* empty/invalid content cancels current active login */ }
+        const cancelled = deps.grokLogin.cancel(loginId);
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "grok-login",
+          exists: true,
+          content: JSON.stringify({ cancelled }),
+        });
+        deps.log(`[grok-login] cancel=${cancelled} (${req.request_id})`);
       } else if (req.op === "logs_tail") {
         if (!deps.logsTail) throw new Error("this process does not serve its run log");
         const r = await deps.logsTail(req.content);
@@ -582,6 +638,8 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
             ? "logs"
             : req.op === "codex_login_start" || req.op === "codex_login_read" || req.op === "codex_login_cancel"
               ? "codex-login"
+              : req.op === "grok_login_start" || req.op === "grok_login_read" || req.op === "grok_login_cancel"
+                ? "grok-login"
               : req.op === "skill_install" || req.op === "skill_uninstall"
               ? (failedSkillSlug ?? "skills")
               : req.op === "skills_list" || req.op === "skill_read"

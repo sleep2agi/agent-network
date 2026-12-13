@@ -1,0 +1,181 @@
+// #6174 / #6175 — Pure node-side bridge helpers for Grok ACP & Grok login wiring in `cli.ts`.
+//
+// Keeps snapshot projection, honest quota merging, auth-error classification, and
+// isolated GROK_HOME / reasoning-effort resolution cleanly unit-testable without
+// spinning up the full `cli.ts` entrypoint.
+
+import { basename, dirname, join } from "node:path";
+import { isModelReasoningEffort, type ModelReasoningEffort } from "../codex-config-flags.js";
+import type { GrokCatalogProbeResult } from "./grok-catalog.js";
+import { isGrokBalanceExhaustedError, type GrokQuotaSnapshot } from "./grok-usage-quota.js";
+
+/**
+ * Resolve THIS node's isolated `GROK_HOME` (config `grokHome` > env `GROK_HOME` > `<home>/.grok`).
+ * Never inspects or reads another node's directory.
+ */
+export function resolveGrokHomeForNode(opts: {
+  configGrokHome?: unknown;
+  envGrokHome?: string;
+  homeDir: string;
+}): string {
+  const fromConfig = typeof opts.configGrokHome === "string" ? opts.configGrokHome.trim() : "";
+  if (fromConfig) return fromConfig;
+  const fromEnv = typeof opts.envGrokHome === "string" ? opts.envGrokHome.trim() : "";
+  if (fromEnv) return fromEnv;
+  return join(opts.homeDir, ".grok");
+}
+
+/**
+ * Build child env pinned to THIS node's `GROK_HOME` / `GROK_AUTH_PATH` (and isolated `HOME`
+ * when `grokHome` differs from the host default `~/.grok`, ensuring `grok 1.0.24` and `1.0.112`
+ * both resolve the exact same per-node `auth.json` while preserving `XAI_API_KEY` if set).
+ */
+export function buildGrokHomeEnvOverride(
+  grokHome: string,
+  baseEnv: NodeJS.ProcessEnv,
+  hostHomeDir: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    GROK_HOME: grokHome,
+    GROK_AUTH_PATH: join(grokHome, "auth.json"),
+  };
+  const hostDefault = join(hostHomeDir, ".grok");
+  if (grokHome !== hostDefault) {
+    env.HOME = basename(grokHome) === ".grok" ? dirname(grokHome) : grokHome;
+  }
+  return env;
+}
+
+/** Validate `flags.modelReasoningEffort` before passing to Grok ACP `session/set_config_option`. */
+export function resolveGrokReasoningEffort(
+  flags: Record<string, unknown> | null | undefined,
+): ModelReasoningEffort | undefined {
+  const raw = flags?.modelReasoningEffort;
+  return isModelReasoningEffort(raw) ? raw : undefined;
+}
+
+/**
+ * Merge a newly observed Grok balance/quota signal into the cached node state.
+ *
+ * Honesty invariants (#6174):
+ *   - Never fabricates `0` or an all-null `turn_ok` snapshot when `_x.ai/billing` is unavailable.
+ *   - A verified 402 (`acp_error_402`) immediately marks `balance_exhausted: true`.
+ *   - A subsequent successful turn (`turn_ok`) clears a stale `balance_exhausted: true`
+ *     state honestly (keeping unobserved percentages/USD strictly `null`), while preserving
+ *     valid `acp_billing` metrics across warm turns.
+ */
+export function mergeGrokQuotaSignal(
+  prev: GrokQuotaSnapshot | null,
+  next: GrokQuotaSnapshot | null,
+): GrokQuotaSnapshot | null {
+  if (!next) return prev;
+  if (next.source === "acp_error_402") return next;
+  if (
+    next.source === "acp_billing"
+    || next.source === "acp_notification"
+    || next.source === "cli_usage"
+  ) {
+    return next;
+  }
+  // `next.source === "turn_ok"`:
+  if (!prev) return null;
+  if (prev.balance_exhausted) return next;
+  return prev;
+}
+
+/** Compare semantic quota fields (ignoring `observed_at` churn) to decide whether to push status. */
+export function grokQuotaSnapshotChanged(
+  prev: GrokQuotaSnapshot | null,
+  next: GrokQuotaSnapshot | null,
+): boolean {
+  if (prev === next) return false;
+  if (!prev || !next) return true;
+  return (
+    prev.status !== next.status
+    || prev.source !== next.source
+    || prev.balance_exhausted !== next.balance_exhausted
+    || prev.remaining_pct !== next.remaining_pct
+    || prev.used_pct !== next.used_pct
+    || prev.resets_at !== next.resets_at
+    || prev.remaining_usd !== next.remaining_usd
+    || prev.limit_usd !== next.limit_usd
+    || prev.detail_code !== next.detail_code
+  );
+}
+
+const GROK_TOKEN_EXPIRED_RE = /\b(?:token\s+(?:has\s+)?expired|jwt\s+expired|session\s+expired|access[_ ]?token\s+expired|oauth\s+token\s+expired)\b/i;
+const GROK_AUTH_REVOKED_RE = /(?:\b401\b|unauthori[sz]ed|you are not authenticated|authentication required|no supported non-interactive auth method|invalid[_ ]?(?:access|refresh|auth)?[_ ]?token|refresh[_ ]?token\b[^.\n]{0,40}\b(?:revoked|invalid|already used)|please (?:log ?in|sign ?in)|run:?\s*grok\s+login)/i;
+
+/**
+ * Classify a Grok turn error as an auth failure (`"expired"` | `"revoked"`) for
+ * `createGrokLoginStateMonitor`. Explicitly excludes HTTP 402 balance exhaustion.
+ */
+export function classifyGrokModelAuthError(error: unknown): "revoked" | "expired" | null {
+  if (!error || isGrokBalanceExhaustedError(error)) return null;
+  const parts: string[] = [];
+  if (typeof error === "string") {
+    parts.push(error);
+  } else if (error instanceof Error) {
+    parts.push(error.message);
+    const data = (error as Error & { data?: unknown }).data;
+    if (typeof data === "string") parts.push(data);
+    else if (data && typeof data === "object") {
+      const rec = data as Record<string, unknown>;
+      if (rec.http_status === 401 || rec.status_code === 401 || rec.status === 401) parts.push("401");
+      if (typeof rec.message === "string") parts.push(rec.message);
+    }
+  } else if (typeof error === "object") {
+    const rec = error as Record<string, unknown>;
+    if (rec.http_status === 401 || rec.status_code === 401 || rec.status === 401) parts.push("401");
+    if (typeof rec.message === "string") parts.push(rec.message);
+  }
+  const text = parts.join(" ");
+  if (!text) return null;
+  if (GROK_TOKEN_EXPIRED_RE.test(text)) return "expired";
+  if (GROK_AUTH_REVOKED_RE.test(text)) return "revoked";
+  return null;
+}
+
+/**
+ * Build the `config_snapshot` Grok capability, dynamic model catalog, effort tiers,
+ * and honest quota fields. Strictly omits unavailable arrays and null quotas.
+ */
+export function buildGrokCatalogSnapshotFields(opts: {
+  executionMode: "acp" | "cli";
+  catalog: GrokCatalogProbeResult | null;
+  quota: GrokQuotaSnapshot | null;
+}): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (opts.executionMode === "acp") {
+    out.grok_hot_config_capable = true;
+    out.grok_hot_model_capable = true;
+  }
+  if (opts.catalog?.models && opts.catalog.models.length > 0) {
+    out.grok_models = opts.catalog.models;
+    if (opts.catalog.efforts && opts.catalog.efforts.length > 0) {
+      out.grok_model_efforts = opts.catalog.efforts;
+    }
+  }
+  if (opts.quota) {
+    out.grok_quota = opts.quota;
+  }
+  return out;
+}
+
+/** Detect whether Grok catalog/quota snapshot fields changed materially (ignoring `observed_at`). */
+export function grokCatalogFieldsChanged(
+  prev: Record<string, unknown>,
+  next: Record<string, unknown>,
+): boolean {
+  const normalize = (fields: Record<string, unknown>) => {
+    const copy: Record<string, unknown> = { ...fields };
+    if (copy.grok_quota && typeof copy.grok_quota === "object") {
+      const q = { ...(copy.grok_quota as Record<string, unknown>) };
+      delete q.observed_at;
+      copy.grok_quota = q;
+    }
+    return JSON.stringify(copy);
+  };
+  return normalize(prev) !== normalize(next);
+}

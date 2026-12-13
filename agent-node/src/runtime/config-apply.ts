@@ -18,7 +18,7 @@
 
 import type { RuntimeReadiness } from "./runtime-readiness.js";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
-import { validateCodexConfigFlag } from "./codex-config-flags.js";
+import { isModelReasoningEffort, REASONING_EFFORT_VALUES, validateCodexConfigFlag } from "./codex-config-flags.js";
 import {
   closeSync,
   constants,
@@ -179,6 +179,12 @@ export function validateLocalPatch(
     if (!ALLOWED_FLAGS.has(key)) {
       return { field: `flags.${key}`, reason: "not in local allowlist" };
     }
+    if (key === "modelReasoningEffort" && isGrokAcpRuntime(opts?.runtime)) {
+      if (!isModelReasoningEffort(val)) {
+        return { field: "flags.modelReasoningEffort", reason: `must be one of ${REASONING_EFFORT_VALUES.join("/")}` };
+      }
+      continue;
+    }
     const codexFail = validateCodexConfigFlag(key, val, opts?.runtime ?? null);
     if (codexFail) return codexFail;
     switch (key) {
@@ -226,6 +232,17 @@ export function isAntigravityRuntime(runtime: string | null | undefined): boolea
   return !!runtime && ANTIGRAVITY_RUNTIME_LABELS.has(runtime);
 }
 
+const GROK_ACP_RUNTIME_LABELS = new Set<string>([
+  "grok-build-acp",
+  "grok-build",
+  "grok-acp",
+  "grok",
+]);
+
+export function isGrokAcpRuntime(runtime: string | null | undefined): boolean {
+  return !!runtime && GROK_ACP_RUNTIME_LABELS.has(runtime);
+}
+
 /** Classify whether a patch needs restart vs hot apply. Empty patch
  * → "restart_only" (used by restart_node tool). Mirrors hub helper —
  * see config-apply-validate.ts. */
@@ -235,6 +252,7 @@ export function computeApplyMode(patch: ConfigPatch, opts?: {
   requestedMode?: ApplyMode;
   hotModelSwitchAvailable?: boolean;
   codexHotConfigCapable?: boolean;
+  grokHotConfigCapable?: boolean;
 }): ApplyMode {
   const hasModel = patch.model !== undefined;
   const flags = patch.flags || {};
@@ -251,6 +269,18 @@ export function computeApplyMode(patch: ConfigPatch, opts?: {
   if (
     opts?.codexHotConfigCapable === true
     && (opts?.runtime === "codex-app-server" || opts?.runtime === "codex-app-server-sdk")
+    && !hasChannels
+    && flagKeys.every((k) => k === "modelReasoningEffort")
+    && (hasModel || flagKeys.length > 0)
+  ) {
+    return "hot";
+  }
+  // #6174 — Grok ACP supports hot `session/set_model` and `session/set_config_option`
+  // (`reasoning_effort`) on the warm ACP session (degrading cleanly to cold respawn on
+  // older builds without restarting agent-node).
+  if (
+    opts?.grokHotConfigCapable === true
+    && isGrokAcpRuntime(opts?.runtime)
     && !hasChannels
     && flagKeys.every((k) => k === "modelReasoningEffort")
     && (hasModel || flagKeys.length > 0)
