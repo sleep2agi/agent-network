@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import type { GrokAcpClient } from "./client";
+import type { GrokCatalogSnapshot } from "./grok-catalog";
 import type { AcpMcpServerEntry, GrokModelSource } from "./runtime";
 
 /** Default idle keep-alive TTL for a warm ACP child process (60 minutes). */
@@ -63,6 +64,13 @@ export interface AcpWarmContextParams {
   argv: readonly string[];
   cwd?: string;
   model?: string;
+  /**
+   * #6174 — When true, omit `model` (and default `grok agent -m <id> stdio`
+   * model flag) from the warm fingerprint so model changes can hot-switch
+   * in-place via `session/set_model` on the live warm session without restarting
+   * the child process. Defaults to false for legacy callers.
+   */
+  excludeModel?: boolean;
   mcpServers?: readonly AcpMcpServerEntry[];
   protocolVersion?: number | string;
   authMethodPreference?: readonly string[];
@@ -74,8 +82,10 @@ export interface AcpWarmSessionEntry {
   readonly client: GrokAcpClient;
   readonly sessionId: string;
   readonly contextKey: string;
-  readonly effectiveModel?: string;
-  readonly modelSource: GrokModelSource;
+  effectiveModel?: string;
+  modelSource: GrokModelSource;
+  catalog?: GrokCatalogSnapshot | null;
+  appliedConfig?: Record<string, string>;
   alive: boolean;
   /** Removes the warm manager's single exit/error listeners from `client`. */
   detachLifecycle: () => void;
@@ -118,10 +128,20 @@ export function computeAcpWarmContextKey(params: AcpWarmContextParams): string {
     hash.update("\0");
   };
 
+  const effectiveArgv = params.excludeModel === true
+    && params.argv.length === 4
+    && params.argv[0] === "agent"
+    && params.argv[1] === "-m"
+    && params.argv[3] === "stdio"
+    ? ["agent", "stdio"]
+    : params.argv;
+
   feed("binary", params.binary);
-  feed("argv", JSON.stringify(params.argv));
+  feed("argv", JSON.stringify(effectiveArgv));
   feed("cwd", resolve(params.cwd ?? process.cwd()));
-  feed("model", params.model?.trim() ?? "");
+  if (params.excludeModel !== true) {
+    feed("model", params.model?.trim() ?? "");
+  }
   feed("mcp", JSON.stringify(params.mcpServers ?? []));
   const proto = params.protocolVersion ?? "1";
   feed("proto", `${typeof proto}:${String(proto)}`);
@@ -311,6 +331,8 @@ export class AcpWarmSessionManager {
     contextKey: string;
     effectiveModel?: string;
     modelSource: GrokModelSource;
+    catalog?: GrokCatalogSnapshot | null;
+    appliedConfig?: Record<string, string>;
     turnGeneration: number;
   }): Promise<boolean> {
     if (this.closed || this.idleTtlMs <= 0 || params.turnGeneration !== this.generation) {
@@ -329,6 +351,8 @@ export class AcpWarmSessionManager {
       contextKey: params.contextKey,
       effectiveModel: params.effectiveModel,
       modelSource: params.modelSource,
+      catalog: params.catalog ?? null,
+      appliedConfig: params.appliedConfig ? { ...params.appliedConfig } : undefined,
       alive: true,
       detachLifecycle: () => undefined,
     };
@@ -371,6 +395,22 @@ export class AcpWarmSessionManager {
     }
     this.entry = entry;
     return true;
+  }
+
+  /** Update hot-switched model / catalog / config metadata on an active warm entry. */
+  updateEntryState(
+    entry: AcpWarmSessionEntry,
+    patch: {
+      effectiveModel?: string;
+      modelSource?: GrokModelSource;
+      catalog?: GrokCatalogSnapshot | null;
+      appliedConfig?: Record<string, string>;
+    },
+  ): void {
+    if (patch.effectiveModel !== undefined) entry.effectiveModel = patch.effectiveModel;
+    if (patch.modelSource !== undefined) entry.modelSource = patch.modelSource;
+    if (patch.catalog !== undefined) entry.catalog = patch.catalog;
+    if (patch.appliedConfig !== undefined) entry.appliedConfig = { ...patch.appliedConfig };
   }
 
   /** Evict and cleanly close a specific entry (on error, cancel, or mismatch). */
@@ -453,4 +493,44 @@ export function createAcpWarmSessionManager(
   opts: AcpWarmSessionManagerOptions = {},
 ): AcpWarmSessionManager {
   return new AcpWarmSessionManager(opts);
+}
+
+/** #6174 — Default idle TTL for Grok ACP warm child keep-alive (60 minutes; 0 disables). */
+export const DEFAULT_GROK_WARM_IDLE_TTL_MS = DEFAULT_ACP_WARM_IDLE_TTL_MS;
+
+export function resolveGrokWarmIdleTtlMs(env: NodeJS.ProcessEnv = process.env): number {
+  return resolveAcpWarmIdleTtlMs(env.ANET_GROK_WARM_IDLE_TTL_MS, DEFAULT_GROK_WARM_IDLE_TTL_MS);
+}
+
+export function createGrokWarmSessionManager(
+  opts: AcpWarmSessionManagerOptions = {},
+): AcpWarmSessionManager {
+  return createAcpWarmSessionManager({
+    ...opts,
+    idleTtlMs: opts.idleTtlMs ?? resolveGrokWarmIdleTtlMs(),
+  });
+}
+
+let defaultGrokWarmSession: AcpWarmSessionManager | null = null;
+
+/** Process-level default Grok ACP warm session manager (wired by `cli.ts` in PR 2). */
+export function getDefaultGrokWarmSession(): AcpWarmSessionManager {
+  if (!defaultGrokWarmSession || defaultGrokWarmSession.isClosed()) {
+    defaultGrokWarmSession = createGrokWarmSessionManager();
+  }
+  return defaultGrokWarmSession;
+}
+
+/** Evict the current idle Grok warm child (e.g. session reset / hot secret update). */
+export async function invalidateGrokWarmSession(reason?: string): Promise<void> {
+  if (!defaultGrokWarmSession) return;
+  await defaultGrokWarmSession.invalidate(reason);
+}
+
+/** Permanently close the Grok warm child on node shutdown/restart (zero orphans). */
+export async function closeGrokWarmSession(reason?: string): Promise<void> {
+  const mgr = defaultGrokWarmSession;
+  defaultGrokWarmSession = null;
+  if (!mgr) return;
+  await mgr.close(reason);
 }

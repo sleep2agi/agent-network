@@ -1,0 +1,456 @@
+// #6174 — Grok ACP / CLI dynamic model catalog & context-window parser and cache.
+//
+// Real-wire protocol sources (verified in `docs/tests/p-grok-build-capability/t6-acp/`
+// and `docs/tests/release-v2.5.0-preview.79.md`):
+//   1. ACP `initialize` response: `result._meta.modelState.{currentModelId, availableModels}`
+//   2. ACP `session/new` & `session/load` response: `result.models.{currentModelId, availableModels}`
+//      plus optional standard ACP `result.configOptions`
+//   3. ACP `_x.ai/models/update` notification: `{ currentModelId, availableModels }`
+//      where each model item carries `{ modelId, name?, description?, _meta?: { totalContextTokens } }`
+//   4. CLI `grok models` output (JSON or tabular/line text)
+//
+// Security & honesty invariants:
+//   - Strict allowlist for model slugs and config option IDs/values (never leaks prose, URLs, or secrets).
+//   - Never invents fallback/hardcoded model lists when unavailable.
+//   - Probe failures never throw or block heartbeats.
+
+import { spawnSync } from "node:child_process";
+
+export const GROK_CATALOG_MAX_MODELS = 200;
+const GROK_MAX_CONFIG_OPTIONS = 16;
+const GROK_MAX_CONFIG_VALUES = 24;
+const GROK_MAX_CONTEXT_TOKENS = 100_000_000;
+
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
+const CONFIG_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
+const HEADER_LINE_RE = /^(available|models|model|id|name|usage|fetching|loading|error|warning|note|default|current|total|─+|═+|-+)$/i;
+const NEEDS_LOGIN_RE = /(please (log ?in|sign ?in)|run:? ?grok (acp )?--?login|grok login|no supported non-interactive auth method|not (logged|signed) in|unauthori[sz]ed|missing.*api[_ ]?key|authentication required|invalid.*token)/i;
+
+export type GrokLoginState = "logged_in" | "needs_login" | "unknown";
+
+export interface GrokAcpConfigOption {
+  id: string;
+  category: string | null;
+  currentValue: string | null;
+  values: string[];
+}
+
+export interface GrokCatalogSnapshot {
+  models: string[];
+  currentModelId: string | null;
+  contextLimits: Record<string, number>;
+  configOptions: GrokAcpConfigOption[];
+}
+
+export interface GrokCatalogProbeResult {
+  models: string[] | null;
+  loginState: GrokLoginState;
+  contextLimits: Record<string, number>;
+  configOptions: GrokAcpConfigOption[];
+}
+
+export interface GrokCatalogProbeDeps {
+  binary?: string;
+  run?: (bin: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
+  timeoutMs?: number;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function sanitizeModelId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !MODEL_ID_RE.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeConfigSlug(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !CONFIG_SLUG_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeContextTokens(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  const rounded = Math.round(raw);
+  if (!Number.isSafeInteger(rounded) || rounded <= 0 || rounded > GROK_MAX_CONTEXT_TOKENS) return null;
+  return rounded;
+}
+
+function parseConfigOptions(raw: unknown): GrokAcpConfigOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: GrokAcpConfigOption[] = [];
+  const seenIds = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= GROK_MAX_CONFIG_OPTIONS) break;
+    const obj = asRecord(item);
+    if (!obj) continue;
+    const id = sanitizeConfigSlug(obj.id ?? obj.optionId ?? obj.name);
+    if (!id || seenIds.has(id)) continue;
+    const category = sanitizeConfigSlug(obj.category);
+    const currentValue = sanitizeConfigSlug(obj.currentValue ?? obj.current_value ?? obj.value);
+    const rawOptions = Array.isArray(obj.options)
+      ? obj.options
+      : Array.isArray(obj.values)
+        ? obj.values
+        : [];
+    const values: string[] = [];
+    const seenValues = new Set<string>();
+    for (const opt of rawOptions) {
+      if (values.length >= GROK_MAX_CONFIG_VALUES) break;
+      const candidate = typeof opt === "string"
+        ? sanitizeConfigSlug(opt)
+        : sanitizeConfigSlug(asRecord(opt)?.value ?? asRecord(opt)?.id);
+      if (!candidate || seenValues.has(candidate)) continue;
+      seenValues.add(candidate);
+      values.push(candidate);
+    }
+    if (values.length === 0 && !currentValue) continue;
+    seenIds.add(id);
+    out.push({ id, category, currentValue, values });
+  }
+  return out;
+}
+
+function extractModelContainer(raw: unknown): {
+  currentRaw: unknown;
+  listRaw: unknown;
+  configOptionsRaw: unknown;
+} | null {
+  const root = asRecord(raw);
+  if (!root) return null;
+  const nestedResult = asRecord(root.result);
+  const obj = nestedResult ?? root;
+
+  const meta = asRecord(obj._meta);
+  const modelState = asRecord(meta?.modelState ?? obj.modelState);
+  const modelsObj = asRecord(obj.models);
+
+  const configOptionsRaw = obj.configOptions ?? obj.config_options ?? meta?.configOptions;
+
+  if (modelsObj && Array.isArray(modelsObj.availableModels)) {
+    return {
+      currentRaw: modelsObj.currentModelId ?? modelsObj.current_model_id,
+      listRaw: modelsObj.availableModels,
+      configOptionsRaw,
+    };
+  }
+  if (modelState && Array.isArray(modelState.availableModels)) {
+    return {
+      currentRaw: modelState.currentModelId ?? modelState.current_model_id,
+      listRaw: modelState.availableModels,
+      configOptionsRaw,
+    };
+  }
+  if (Array.isArray(obj.availableModels)) {
+    return {
+      currentRaw: obj.currentModelId ?? obj.current_model_id,
+      listRaw: obj.availableModels,
+      configOptionsRaw,
+    };
+  }
+  if (Array.isArray(obj.models)) {
+    return {
+      currentRaw: obj.currentModelId ?? obj.current_model_id ?? obj.defaultModel,
+      listRaw: obj.models,
+      configOptionsRaw,
+    };
+  }
+  if (Array.isArray(obj.data)) {
+    return {
+      currentRaw: obj.currentModelId ?? obj.current_model_id,
+      listRaw: obj.data,
+      configOptionsRaw,
+    };
+  }
+  if (configOptionsRaw && Array.isArray(configOptionsRaw)) {
+    return {
+      currentRaw: modelsObj?.currentModelId ?? modelState?.currentModelId ?? obj.currentModelId,
+      listRaw: [],
+      configOptionsRaw,
+    };
+  }
+  return null;
+}
+
+/**
+ * Parse Grok ACP model catalog & context window metadata from `initialize`,
+ * `session/new`, `session/load`, or `_x.ai/models/update` payloads.
+ */
+export function parseGrokAcpCatalog(raw: unknown): GrokCatalogSnapshot | null {
+  const container = extractModelContainer(raw);
+  if (!container) return null;
+
+  const list = Array.isArray(container.listRaw) ? container.listRaw : [];
+  const models: string[] = [];
+  const seen = new Set<string>();
+  const contextLimits: Record<string, number> = {};
+
+  for (const item of list) {
+    if (models.length >= GROK_CATALOG_MAX_MODELS) break;
+    if (typeof item === "string") {
+      const slug = sanitizeModelId(item);
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      models.push(slug);
+      continue;
+    }
+    const entry = asRecord(item);
+    if (!entry) continue;
+    if (entry.hidden === true || entry.visibility === "hide") continue;
+    const slug = sanitizeModelId(entry.modelId ?? entry.model_id ?? entry.slug ?? entry.id ?? entry.model);
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    models.push(slug);
+
+    const entryMeta = asRecord(entry._meta);
+    const ctxLimit = sanitizeContextTokens(
+      entryMeta?.totalContextTokens
+        ?? entryMeta?.total_context_tokens
+        ?? entryMeta?.contextWindow
+        ?? entryMeta?.context_window
+        ?? entry.totalContextTokens
+        ?? entry.total_context_tokens
+        ?? entry.contextWindow
+        ?? entry.context_window
+        ?? entry.contextLimit
+        ?? entry.context_limit,
+    );
+    if (ctxLimit !== null) {
+      contextLimits[slug] = ctxLimit;
+    }
+  }
+
+  const currentModelId = sanitizeModelId(container.currentRaw);
+  const configOptions = parseConfigOptions(container.configOptionsRaw);
+  if (models.length === 0 && !currentModelId && configOptions.length === 0) {
+    return null;
+  }
+  return {
+    models,
+    currentModelId,
+    contextLimits,
+    configOptions,
+  };
+}
+
+/** Merge two `GrokCatalogSnapshot` objects, keeping deterministic order and newer metadata. */
+export function mergeGrokCatalogSnapshots(
+  base: GrokCatalogSnapshot | null | undefined,
+  incoming: GrokCatalogSnapshot | null | undefined,
+): GrokCatalogSnapshot | null {
+  if (!base && !incoming) return null;
+  if (!base) return incoming ?? null;
+  if (!incoming) return base;
+
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const list of [incoming.models, base.models]) {
+    for (const id of list) {
+      if (models.length >= GROK_CATALOG_MAX_MODELS) break;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      models.push(id);
+    }
+  }
+  const contextLimits: Record<string, number> = {
+    ...base.contextLimits,
+    ...incoming.contextLimits,
+  };
+  const optionMap = new Map<string, GrokAcpConfigOption>();
+  for (const opt of base.configOptions) optionMap.set(opt.id, opt);
+  for (const opt of incoming.configOptions) optionMap.set(opt.id, opt);
+
+  return {
+    models,
+    currentModelId: incoming.currentModelId ?? base.currentModelId,
+    contextLimits,
+    configOptions: [...optionMap.values()].slice(0, GROK_MAX_CONFIG_OPTIONS),
+  };
+}
+
+/**
+ * Parse `grok models` CLI stdout into a `GrokCatalogSnapshot`.
+ * Accepts JSON (`{ models | data | availableModels }` / array) OR tabular/line text
+ * (`<slug>\t<label>`, `<slug>  <desc>`, `* <slug>`, or single-column `<slug>`).
+ */
+export function parseGrokModelsCliOutput(stdout: string): GrokCatalogSnapshot | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parseGrokAcpCatalog({ models: parsed });
+      }
+      return parseGrokAcpCatalog(parsed);
+    } catch {
+      // Fall through to line-by-line parser if stdout had non-JSON prefix/text.
+    }
+  }
+
+  const models: string[] = [];
+  const seen = new Set<string>();
+  let currentModelId: string | null = null;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (models.length >= GROK_CATALOG_MAX_MODELS) break;
+    let line = rawLine.trim();
+    if (!line || HEADER_LINE_RE.test(line)) continue;
+    const isMarkedCurrent = /^\*\s+/.test(line) || /\(current\)|\(default\)|\[default\]/i.test(line);
+    line = line.replace(/^[-*•✓✔]\s+/, "").trim();
+    if (!line) continue;
+
+    let candidate = line;
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx > 0) {
+      candidate = line.slice(0, tabIdx).trim();
+    } else if (/\s{2,}/.test(line)) {
+      candidate = line.split(/\s{2,}/)[0]!.trim();
+    } else if (/\s+\(/.test(line) || /\s+\[/.test(line)) {
+      candidate = line.split(/\s+/)[0]!.trim();
+    } else if (/\s/.test(line)) {
+      // Single-space prose sentence (e.g. "No models available for this account") is not a model slug.
+      continue;
+    }
+
+    const slug = sanitizeModelId(candidate);
+    if (!slug || HEADER_LINE_RE.test(slug) || seen.has(slug)) continue;
+    seen.add(slug);
+    models.push(slug);
+    if (isMarkedCurrent && !currentModelId) currentModelId = slug;
+  }
+
+  return models.length > 0
+    ? { models, currentModelId, contextLimits: {}, configOptions: [] }
+    : null;
+}
+
+/** Classify `grok models` exit code + stdout/stderr into model catalog and login state. */
+export function classifyGrokModelsOutput(out: {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}): GrokCatalogProbeResult {
+  const combined = `${out.stdout}\n${out.stderr}`;
+  if (out.status === 0) {
+    const parsed = parseGrokModelsCliOutput(out.stdout);
+    return {
+      models: parsed && parsed.models.length > 0 ? parsed.models : null,
+      loginState: "logged_in",
+      contextLimits: parsed?.contextLimits ?? {},
+      configOptions: parsed?.configOptions ?? [],
+    };
+  }
+  if (NEEDS_LOGIN_RE.test(combined)) {
+    return { models: null, loginState: "needs_login", contextLimits: {}, configOptions: [] };
+  }
+  return { models: null, loginState: "unknown", contextLimits: {}, configOptions: [] };
+}
+
+/** Execute one `grok models` probe. Never throws. */
+export function probeGrokModels(deps: GrokCatalogProbeDeps = {}): GrokCatalogProbeResult {
+  const binary = deps.binary ?? "grok";
+  const run = deps.run ?? ((bin, args) => {
+    const r = spawnSync(bin, args, { encoding: "utf8", timeout: deps.timeoutMs ?? 15_000 });
+    return { status: r.status, stdout: String(r.stdout ?? ""), stderr: String(r.stderr ?? "") };
+  });
+  try {
+    return classifyGrokModelsOutput(run(binary, ["models"]));
+  } catch {
+    return { models: null, loginState: "unknown", contextLimits: {}, configOptions: [] };
+  }
+}
+
+export interface GrokCatalogCache {
+  /** Synchronous read of latest snapshot; never blocks heartbeats. */
+  current(): GrokCatalogProbeResult;
+  /** Single-flight background refresh via `grok models`. */
+  refresh(now?: number): Promise<GrokCatalogProbeResult>;
+  /** Force immediate refresh ignoring TTL (waits for any in-flight probe first). */
+  forceRefresh(now?: number): Promise<GrokCatalogProbeResult>;
+  /** Merge live ACP `initialize` / `session/new` / `_x.ai/models/update` metadata without spawning CLI. */
+  mergeLiveCatalog(live: GrokCatalogSnapshot | null | undefined): GrokCatalogProbeResult;
+}
+
+export function createGrokCatalogCache(
+  deps: GrokCatalogProbeDeps = {},
+  ttlMs = 10 * 60_000,
+): GrokCatalogCache {
+  let cliProbe: GrokCatalogProbeResult = {
+    models: null,
+    loginState: "unknown",
+    contextLimits: {},
+    configOptions: [],
+  };
+  let liveSnapshot: GrokCatalogSnapshot | null = null;
+  let lastAt = 0;
+  let inflight: Promise<GrokCatalogProbeResult> | null = null;
+
+  const combine = (): GrokCatalogProbeResult => {
+    const cliAsSnap: GrokCatalogSnapshot | null = cliProbe.models && cliProbe.models.length > 0
+      ? {
+          models: cliProbe.models,
+          currentModelId: null,
+          contextLimits: cliProbe.contextLimits,
+          configOptions: cliProbe.configOptions,
+        }
+      : null;
+    const merged = mergeGrokCatalogSnapshots(cliAsSnap, liveSnapshot);
+    return {
+      models: merged && merged.models.length > 0 ? merged.models : null,
+      loginState: cliProbe.loginState !== "unknown"
+        ? cliProbe.loginState
+        : (liveSnapshot && liveSnapshot.models.length > 0 ? "logged_in" : "unknown"),
+      contextLimits: merged?.contextLimits ?? {},
+      configOptions: merged?.configOptions ?? [],
+    };
+  };
+
+  const runProbe = (now: number): Promise<GrokCatalogProbeResult> => {
+    const job = (async () => {
+      try {
+        cliProbe = probeGrokModels(deps);
+        lastAt = now;
+      } catch {
+        // Keep previous state; never fail heartbeat.
+      }
+      return combine();
+    })();
+    inflight = job;
+    void job.finally(() => {
+      if (inflight === job) inflight = null;
+    });
+    return job;
+  };
+
+  return {
+    current() {
+      return combine();
+    },
+    async refresh(now = Date.now()) {
+      if (inflight) return inflight;
+      if (lastAt && now - lastAt <= ttlMs) return combine();
+      return runProbe(now);
+    },
+    async forceRefresh(now = Date.now()) {
+      if (inflight) {
+        try { await inflight; } catch { /* ignore */ }
+      }
+      return runProbe(now);
+    },
+    mergeLiveCatalog(live) {
+      if (live) {
+        liveSnapshot = mergeGrokCatalogSnapshots(liveSnapshot, live);
+      }
+      return combine();
+    },
+  };
+}

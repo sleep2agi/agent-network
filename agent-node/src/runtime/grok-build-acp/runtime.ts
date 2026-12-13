@@ -13,6 +13,18 @@ import {
 import { newGrokTurnState, reduceGrokAcpNotification } from "./events";
 import type { GrokAcpNotification, GrokTurnState } from "./events";
 import {
+  mergeGrokCatalogSnapshots,
+  parseGrokAcpCatalog,
+  type GrokCatalogSnapshot,
+} from "./grok-catalog";
+import {
+  buildGrokTurnOkQuotaSignal,
+  classifyGrokBalanceError,
+  extractGrokPromptUsage,
+  type GrokQuotaSnapshot,
+  type GrokTurnUsageResult,
+} from "./grok-usage-quota";
+import {
   CAPACITY_RETRY_EXHAUSTED_TEXT,
   CAPACITY_RETRY_SIDE_EFFECT_TEXT,
   capacityRetryDecision,
@@ -179,11 +191,30 @@ export interface GrokAcpTurnOptions {
   /**
    * #6005 — Optional persistent warm ACP session manager.
    * When omitted (Grok default), each turn spawns and closes its own child process.
-   * When provided (e.g. Antigravity `agy acp`), a healthy warm child matching
-   * `(cwd, model, sessionId, mcpServers, env)` skips spawn/handshake/session-load
-   * and goes straight to `session/prompt`.
+   * When provided (e.g. Antigravity `agy acp` or Grok warm keep-alive), a healthy
+   * warm child matching `(cwd, model, sessionId, mcpServers, env)` skips
+   * spawn/handshake/session-load and goes straight to `session/prompt`.
    */
   warmSession?: AcpWarmSessionManager;
+  /**
+   * #6174 — When true alongside `warmSession`, model changes hot-switch in-place
+   * on the warm session via `session/set_model` (with `#1958` readback verification)
+   * instead of tearing down and respawning the ACP child process. Older builds
+   * returning `-32601 Method not found` degrade cleanly to a cold respawn with `-m`.
+   */
+  hotModelSwitch?: boolean;
+  /**
+   * #6174 — Optional ACP `session/set_config_option` overrides (e.g. `{ reasoning_effort: "high" }`).
+   * Applied best-effort after `session/new|load` or warm hit; `-32601 Method not found`
+   * degrades cleanly without failing the turn.
+   */
+  configOverrides?: Record<string, string>;
+  /** #6174 — Passive live model catalog & context-window callback (zero extra RPCs). */
+  onCatalog?: (catalog: GrokCatalogSnapshot) => void;
+  /** #6174 — Passive per-turn token & context-occupancy callback from `session/prompt` `_meta`. */
+  onUsage?: (usage: GrokTurnUsageResult) => void;
+  /** #6174 — Honest balance/quota signal callback (402 exhausted or clean turn recovery). */
+  onBalanceSignal?: (quota: GrokQuotaSnapshot) => void;
 }
 
 export interface GrokAcpTurnResult {
@@ -213,6 +244,12 @@ export interface GrokAcpTurnResult {
   reusedWarmSession?: boolean;
   /** #6005 — Structured warm-session miss reason when `warmSession` was enabled and fell back to cold start. */
   warmMissReason?: AcpWarmMissReason;
+  /** #6174 — True when `model` was hot-switched in-place on a warm session via `session/set_model`. */
+  hotSwitchedModel?: boolean;
+  /** #6174 — Observed model catalog & context-window metadata from this turn's ACP frames. */
+  catalog?: GrokCatalogSnapshot;
+  /** #6174 — Extracted per-turn token delta & active context snapshot from `session/prompt` `_meta`. */
+  turnUsage?: GrokTurnUsageResult;
 }
 
 export type GrokModelSource = "readback" | "set_model" | "argv" | "default";
@@ -388,6 +425,7 @@ async function runGrokAcpTurnCore(
   const _hintEnabled = (childEnv.ANET_GROK_BACKEND_TOOLS_HINT ?? "on").toLowerCase() !== "off";
   const resolvedBinary = opts.binary ?? "grok";
   const resolvedArgv = opts.argv ?? grokAgentStdioArgs(opts.model);
+  const hotModelSwitch = opts.hotModelSwitch === true;
   const turnGeneration = warm ? warm.currentGeneration() : 0;
   const contextKey = warm
     ? computeAcpWarmContextKey({
@@ -395,6 +433,7 @@ async function runGrokAcpTurnCore(
         argv: resolvedArgv,
         cwd: opts.cwd,
         model: opts.model,
+        excludeModel: hotModelSwitch,
         mcpServers: opts.mcpServers,
         protocolVersion: opts.protocolVersion,
         authMethodPreference: opts.authMethodPreference,
@@ -424,6 +463,26 @@ async function runGrokAcpTurnCore(
   const state = newGrokTurnState(opts.sessionId);
   let acceptingPromptUpdates = false;
   let retained = false;
+  let hotSwitchedModel = false;
+  let liveCatalog: GrokCatalogSnapshot | null = warmEntry?.catalog ?? null;
+  let lastCatalogSignature = liveCatalog ? JSON.stringify(liveCatalog) : "";
+  let lastObservedTotalTokens: number | null = null;
+  const appliedConfig: Record<string, string> = warmEntry?.appliedConfig ? { ...warmEntry.appliedConfig } : {};
+
+  const noteCatalog = (raw: unknown) => {
+    const parsed = parseGrokAcpCatalog(raw);
+    if (!parsed) return;
+    liveCatalog = mergeGrokCatalogSnapshots(liveCatalog, parsed);
+    const sig = liveCatalog ? JSON.stringify(liveCatalog) : "";
+    if (liveCatalog && sig !== lastCatalogSignature) {
+      lastCatalogSignature = sig;
+      try {
+        opts.onCatalog?.(liveCatalog);
+      } catch {
+        /* never let diagnostic observer break turn execution */
+      }
+    }
+  };
 
   // 握手期（acceptingPromptUpdates=false）收到的 assistant 文本 = session/load 回放出来的历史。
   let handshakeReplayText = "";
@@ -434,6 +493,9 @@ async function runGrokAcpTurnCore(
     opts.onConsumed?.();
   };
   const onNotification = (msg: GrokAcpNotification) => {
+    if (msg?.method === "_x.ai/models/update") {
+      noteCatalog(msg.params);
+    }
     if (!acceptingPromptUpdates) {
       const p: any = (msg as any)?.params;
       const u: any = p?.update;
@@ -444,6 +506,12 @@ async function runGrokAcpTurnCore(
     reduceGrokAcpNotification(state, msg, { ignoreTurnUpdates: !acceptingPromptUpdates });
     if (acceptingPromptUpdates && msg?.method === "session/update") {
       const p: any = (msg as any)?.params;
+      if (p?._meta?.isReplay !== true) {
+        const metaTotal = p?._meta?.totalTokens ?? p?._meta?.total_tokens;
+        if (typeof metaTotal === "number" && Number.isFinite(metaTotal) && metaTotal >= 0) {
+          lastObservedTotalTokens = Math.round(metaTotal);
+        }
+      }
       if (p?._meta?.isReplay !== true && p?.update && typeof p.update === "object") {
         const update = p.update as Record<string, unknown>;
         const kind = update.sessionUpdate;
@@ -485,12 +553,45 @@ async function runGrokAcpTurnCore(
 
     if (warmEntry) {
       // #6005 warm hit: child is already initialized, authenticated, and loaded on the
-      // exact matching session/model/cwd/mcpServers/env — skip straight to session/prompt.
+      // exact matching session/cwd/mcpServers/env — skip straight to session/prompt
+      // (or hot-switch model/config in-place when `hotModelSwitch: true`, #6174).
       sessionId = warmEntry.sessionId;
       state.sessionId = sessionId;
       if (warmEntry.effectiveModel) state.modelId = warmEntry.effectiveModel;
       modelCheck = { effectiveModel: warmEntry.effectiveModel, modelSource: warmEntry.modelSource };
       await opts.onSession?.(sessionId);
+
+      const requestedModel = opts.model?.trim();
+      if (hotModelSwitch && requestedModel && requestedModel !== warmEntry.effectiveModel) {
+        opts.onPhase?.("setting_model");
+        const syntheticSession: SessionResponse = {
+          sessionId,
+          models: {
+            currentModelId: warmEntry.effectiveModel,
+            availableModels: (liveCatalog?.models ?? []).map((modelId) => ({ modelId })),
+          },
+        };
+        const switched = await applyConfiguredModel(
+          client,
+          sessionId,
+          syntheticSession,
+          state,
+          opts,
+          handshakeTimeoutMs,
+          { warmHotSwitch: true },
+        );
+        modelCheck = switched;
+        hotSwitchedModel = true;
+        warm?.updateEntryState(warmEntry, {
+          effectiveModel: switched.effectiveModel,
+          modelSource: switched.modelSource,
+          catalog: liveCatalog,
+        });
+      }
+      if (opts.configOverrides) {
+        await applyConfiguredOptions(client, sessionId, opts.configOverrides, appliedConfig, opts, handshakeTimeoutMs);
+        warm?.updateEntryState(warmEntry, { appliedConfig });
+      }
     } else {
       if (warm?.isClosed()) {
         throw new AcpWarmSessionClosedError();
@@ -524,6 +625,7 @@ async function runGrokAcpTurnCore(
       // decoupled from the long-running `session/prompt` deadline.
       opts.onPhase?.("connecting");
       const init = await client.request<InitializeResponse>("initialize", initParams, handshakeTimeoutMs);
+      noteCatalog(init);
       const authMethod = selectAuthMethod(init, childEnv, opts.authMethodPreference, opts.runtimeLabel ?? "grok");
       await client.request("authenticate", { methodId: authMethod, meta: { headless: true } }, handshakeTimeoutMs);
 
@@ -535,6 +637,7 @@ async function runGrokAcpTurnCore(
       const session = opts.sessionId
         ? await client.request<SessionResponse>("session/load", { sessionId: opts.sessionId, cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs)
         : await client.request<SessionResponse>("session/new", { cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs);
+      noteCatalog(session);
 
       const resolvedSessionId = extractSessionId(session) ?? opts.sessionId;
       if (!resolvedSessionId) throw new Error(`${opts.runtimeLabel ?? "grok"} ACP session response did not include sessionId`);
@@ -546,6 +649,9 @@ async function runGrokAcpTurnCore(
       // #1958 — pin the session to the configured model and verify the readback.
       opts.onPhase?.("setting_model");
       modelCheck = await applyConfiguredModel(client, sessionId, session, state, opts, handshakeTimeoutMs);
+      if (opts.configOverrides) {
+        await applyConfiguredOptions(client, sessionId, opts.configOverrides, appliedConfig, opts, handshakeTimeoutMs);
+      }
     }
 
     // #211 — session/prompt is the only unbounded request in this flow.
@@ -599,6 +705,28 @@ async function runGrokAcpTurnCore(
     await waitForPromptDrain(state, drainMs);
 
     const stopReason = acpPromptStopReason(promptResponse, state.lastStopReason);
+    const activeModelForUsage = modelCheck.effectiveModel ?? state.modelId ?? liveCatalog?.currentModelId ?? null;
+    const contextLimitForUsage = activeModelForUsage
+      ? (liveCatalog?.contextLimits[activeModelForUsage] ?? null)
+      : null;
+    const turnUsage = extractGrokPromptUsage(promptResponse, {
+      fallbackTotalTokens: lastObservedTotalTokens,
+      contextLimit: contextLimitForUsage,
+      modelId: activeModelForUsage,
+    });
+    if (turnUsage.turnDelta || turnUsage.contextSnapshot) {
+      try {
+        opts.onUsage?.(turnUsage);
+      } catch {
+        /* never let diagnostic observer break turn completion */
+      }
+    }
+    try {
+      opts.onBalanceSignal?.(buildGrokTurnOkQuotaSignal());
+    } catch {
+      /* never let diagnostic observer break turn completion */
+    }
+
     const canRetain =
       Boolean(warm) &&
       !warm!.isClosed() &&
@@ -608,6 +736,12 @@ async function runGrokAcpTurnCore(
       (warmEntry ? warmEntry.alive : !clientExited);
     if (warm && canRetain) {
       if (warmEntry) {
+        warm.updateEntryState(warmEntry, {
+          effectiveModel: modelCheck.effectiveModel,
+          modelSource: modelCheck.modelSource,
+          catalog: liveCatalog,
+          appliedConfig,
+        });
         retained = warm.retainExisting(warmEntry, turnGeneration);
       } else {
         retained = await warm.storeNew({
@@ -616,6 +750,8 @@ async function runGrokAcpTurnCore(
           contextKey,
           effectiveModel: modelCheck.effectiveModel,
           modelSource: modelCheck.modelSource,
+          catalog: liveCatalog,
+          appliedConfig,
           turnGeneration,
         });
       }
@@ -633,8 +769,22 @@ async function runGrokAcpTurnCore(
       effectiveModel: modelCheck.effectiveModel,
       modelSource: modelCheck.modelSource,
       ...(reusedWarm ? { reusedWarmSession: true } : warmMissReason ? { warmMissReason } : {}),
+      ...(hotSwitchedModel ? { hotSwitchedModel: true } : {}),
+      ...(liveCatalog ? { catalog: liveCatalog } : {}),
+      ...(turnUsage.turnDelta || turnUsage.contextSnapshot ? { turnUsage } : {}),
     };
   } catch (error) {
+    const balanceSignal = classifyGrokBalanceError(error);
+    if (balanceSignal) {
+      try {
+        opts.onBalanceSignal?.(balanceSignal);
+      } catch {
+        /* noop */
+      }
+    }
+    if (error instanceof WarmTurnFallbackError) {
+      throw error;
+    }
     if (error instanceof AcpWarmSessionClosedError) {
       throw error;
     }
@@ -709,6 +859,7 @@ async function applyConfiguredModel(
   state: GrokTurnState,
   opts: GrokAcpTurnOptions,
   timeoutMs: number,
+  extra?: { warmHotSwitch?: boolean },
 ): Promise<{ effectiveModel?: string; modelSource: GrokModelSource }> {
   // agy 这类没有验证过 set_model 读回的 runtime：不猜、不读回，按 argv 记来源。
   if (opts.enforceModelReadback === false) {
@@ -743,6 +894,10 @@ async function applyConfiguredModel(
     const { code, message, data } = rpcErrorParts(err);
     const label = opts.runtimeLabel ?? "grok";
     if (code === -32601 || /method not found/i.test(message)) {
+      if (extra?.warmHotSwitch) {
+        // Warm child was spawned with the previous model; fall back to cold respawn with `-m <requested>`.
+        throw new WarmTurnFallbackError("session/set_model unsupported (-32601) during warm hot-switch");
+      }
       opts.onStderr?.(
         `[${label}] #1958 this ${label} build has no session/set_model (${message}); ` +
         `model "${requested}" was passed on argv only — the session may still run its own model.`,
@@ -768,6 +923,39 @@ async function applyConfiguredModel(
     throw new GrokModelMismatchError(requested, reported, available, "after session/set_model", opts.runtimeLabel ?? "grok");
   }
   return { effectiveModel: reported, modelSource: "readback" };
+}
+
+/**
+ * #6174 — Best-effort ACP `session/set_config_option` application (e.g. reasoning effort).
+ * Skips unchanged values on warm sessions and degrades cleanly when an older ACP server
+ * returns `-32601 Method not found`.
+ */
+async function applyConfiguredOptions(
+  client: GrokAcpClient,
+  sessionId: string,
+  overrides: Record<string, string>,
+  appliedConfig: Record<string, string>,
+  opts: GrokAcpTurnOptions,
+  timeoutMs: number,
+): Promise<void> {
+  const label = opts.runtimeLabel ?? "grok";
+  for (const [rawId, rawVal] of Object.entries(overrides)) {
+    const configId = rawId.trim();
+    const value = typeof rawVal === "string" ? rawVal.trim() : "";
+    if (!configId || !value) continue;
+    if (appliedConfig[configId] === value) continue;
+    try {
+      await client.request("session/set_config_option", { sessionId, configId, value }, timeoutMs);
+      appliedConfig[configId] = value;
+    } catch (err) {
+      const { code, message } = rpcErrorParts(err);
+      if (code === -32601 || /method not found/i.test(message)) {
+        opts.onStderr?.(`[${label}] session/set_config_option not supported by this build; skipping ${configId}`);
+        return;
+      }
+      opts.onStderr?.(`[${label}] session/set_config_option(${configId}) failed (non-fatal): ${sanitizeWarmFallbackCause(err)}`);
+    }
+  }
 }
 
 export function selectAuthMethod(init: InitializeResponse, env: NodeJS.ProcessEnv, preference?: readonly string[], runtimeLabel = "grok"): string {
