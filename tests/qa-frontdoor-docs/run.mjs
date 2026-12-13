@@ -134,6 +134,7 @@ const renderedHomepages = [
   ["Chinese", read("docs-site/docs/.vitepress/dist/index.html")],
   ["English", read("docs-site/docs/.vitepress/dist/en/index.html")],
 ];
+const preloadsDiagrams = html => /<link\b[^>]*href="[^"]*\/(?:Mermaid\.|katex\.|\w+Diagram-)/.test(html);
 const retiredHomepageMarkers = [
   "fg-title",
   "hero-badges",
@@ -150,6 +151,7 @@ const retiredHomepageMarkers = [
   "Automatic migration",
 ];
 for (const [language, html] of renderedHomepages) {
+  check(!preloadsDiagrams(html), `${language} homepage preloads unused diagram scripts`);
   for (const marker of retiredHomepageMarkers) {
     check(!html.includes(marker), `${language} rendered homepage still contains ${marker}`);
   }
@@ -177,6 +179,7 @@ for (const [language, path] of [
   check(existsSync(path), `${language} download page was not rendered at ${path}`);
   const html = existsSync(path) ? read(path) : "";
   check(html.includes("data-download-catalog"), `${language} download page lost the catalog mount`);
+  check(!preloadsDiagrams(html), `${language} downloads preload unused diagram scripts`);
   // Static links must follow the current release manifest, never a hand-pinned filename.
   const links = [...html.matchAll(/<a\b[^>]*\bhref="([^"]+)"/g)].map(m => m[1])
     .filter(url => /\.(?:dmg|exe|msi|apk|deb|appimage)$/i.test(url));
