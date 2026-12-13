@@ -162,7 +162,7 @@ export function isAllowedToChangeFlag(
 const OPENCODE_RUNTIME_LABELS = new Set<string>(["opencode-sdk", "opencode-cli", "opencode"]);
 const ANTIGRAVITY_RUNTIME_LABELS = new Set<string>(["antigravity-acp", "antigravity-sdk", "antigravity", "antigravity-cli", "agy"]);
 const CODEX_APP_SERVER_RUNTIME_LABELS = new Set<string>(["codex-app-server", "codex-app-server-sdk"]);
-const GROK_ACP_RUNTIME_LABELS = new Set<string>(["grok-build-acp", "grok-build", "grok-acp", "grok"]);
+const GROK_ACP_RUNTIME_LABELS = new Set<string>(["grok-build-acp", "grok-build", "grok-acp", "grok", "grok-sdk"]);
 
 /** Reported runtime family + explicit mode only; never local ownership proof. */
 export function isOpenCodeV2CopresenceRuntime(runtime: string | null | undefined,
