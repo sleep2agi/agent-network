@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { withBase } from 'vitepress'
+import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { useData, withBase } from 'vitepress'
+import { compareDesktopVersions, parseVersion } from '../../../../api/desktop-update-latest.mjs'
 
 type Asset = {
   platform: string
@@ -29,9 +30,9 @@ type Catalog = {
 
 const props = withDefaults(defineProps<{ lang?: 'zh' | 'en' }>(), { lang: 'zh' })
 const zh = computed(() => props.lang !== 'en')
-const loading = ref(true)
-const error = ref(false)
-const catalog = ref<Catalog | null>(null)
+const { frontmatter } = useData()
+const catalog = shallowRef<Catalog>(frontmatter.value.downloadCatalog)
+const refreshFailed = ref(false)
 const currentPlatform = ref('')
 
 const t = (cn: string, en: string) => zh.value ? cn : en
@@ -63,12 +64,12 @@ const arch = (a: Asset) => {
   return a.architecture
 }
 const size = (a: Asset) => a.bytes ? Math.max(0.1, Math.round(a.bytes / 100000) / 10) + ' MB' : ''
-const version = (a: Asset) => 'v' + (a.version || catalog.value?.version)
+const version = (a: Asset) => 'v' + (a.version || catalog.value.version)
 const meta = (a: Asset) => [version(a), arch(a), fileType(a), size(a)].filter(Boolean).join(' · ')
 
 // Preserve the catalog order (EXE before MSI). Never promote an audit archive or a test build.
 const systems = computed(() => labels.value.map(system => {
-  const assets = catalog.value?.platforms.find(p => p.id === system.id)?.assets.filter(primaryUrl) ?? []
+  const assets = catalog.value.platforms.find(p => p.id === system.id)?.assets.filter(primaryUrl) ?? []
   const [main, ...others] = assets.filter(a => a.role === 'install')
   return { ...system, main, others, tests: assets.filter(a => a.role === 'devtest') }
 }))
@@ -76,27 +77,34 @@ const available = computed(() => systems.value.filter(s => s.main))
 const unavailable = computed(() => systems.value.filter(s => !s.main))
 const recommended = computed(() => available.value.find(s => s.id === currentPlatform.value))
 
-async function load() {
-  loading.value = true
-  error.value = false
+// The published snapshot works on the first paint, even without JavaScript.
+// Refresh in place. A timeout or broken response must never clear the links.
+let pending: AbortController | undefined
+async function refresh() {
+  refreshFailed.value = false
   const controller = new AbortController()
-  const timeout = window.setTimeout(() => controller.abort(), 12000)
+  pending = controller
+  const timeout = window.setTimeout(() => controller.abort(), 8000)
   try {
-    const response = await fetch(withBase('/api/desktop-downloads'), { cache: 'no-store', signal: controller.signal })
+    const response = await fetch(withBase('/api/desktop-downloads'), { signal: controller.signal })
     if (!response.ok) throw new Error('catalog unavailable')
-    const data = await response.json()
-    if (!data?.version || !Array.isArray(data.platforms) ||
-        data.platforms.some((p: Platform) => !Array.isArray(p?.assets))) throw new Error('invalid catalog')
+    const data: Catalog = await response.json()
+    const incoming = parseVersion('desktop-v' + data.version)
+    if (!incoming || !Array.isArray(data.platforms) ||
+        !data.platforms.every(p => Array.isArray(p.assets) && p.assets.every(a => a?.name && a.kind)) ||
+        !data.platforms.some(p => labels.value.some(s => s.id === p.id) &&
+          p.assets.some(a => a.role === 'install' && primaryUrl(a)))) throw new Error('invalid catalog')
+    if (compareDesktopVersions(incoming, parseVersion(catalog.value.tag)) < 0) return
     catalog.value = data
-    error.value = !available.value.length
   } catch {
-    error.value = true
+    refreshFailed.value = true
   } finally {
     window.clearTimeout(timeout)
-    loading.value = false
+    pending = undefined
   }
 }
 
+onUnmounted(() => pending?.abort())
 onMounted(() => {
   const ua = navigator.userAgent
   const ipad = /Macintosh/i.test(ua) && navigator.maxTouchPoints > 0
@@ -106,7 +114,7 @@ onMounted(() => {
     : /Windows/i.test(ua) ? 'windows'
     : /Macintosh|Mac OS X/i.test(ua) ? 'macos'
     : /Linux/i.test(ua) ? 'linux' : ''
-  load()
+  refresh()
 })
 </script>
 
@@ -115,28 +123,15 @@ onMounted(() => {
     <header class="hero">
       <div class="wrap intro">
         <div class="pitch">
-          <a class="release" :href="catalog?.releaseUrl || githubReleases">
+          <a class="release" :href="catalog.releaseUrl || githubReleases">
             <span>{{ t('桌面版', 'Desktop') }}</span>
-            <template v-if="catalog">
-              v{{ catalog.version }}
-              <time v-if="catalog.publishedAt" :datetime="catalog.publishedAt">{{ catalog.publishedAt.slice(0, 10) }}</time>
-            </template>
-            <template v-else>GitHub Releases</template> ↗
+            v{{ catalog.version }}
+            <time v-if="catalog.publishedAt" :datetime="catalog.publishedAt">{{ catalog.publishedAt.slice(0, 10) }}</time> ↗
           </a>
           <h1>{{ t('下载', 'Download') }} <span>Agent Network</span></h1>
           <p>{{ t('在电脑上连接编程助手，出门用手机派任务、看结果。', 'Connect coding agents on desktop. Assign tasks and review results from your phone.') }}</p>
           <div class="action" role="status" aria-live="polite">
-            <template v-if="loading">
-              <span class="primary waiting">{{ t('正在获取安装包…', 'Checking downloads…') }}</span>
-            </template>
-            <template v-else-if="error">
-              <strong>{{ t('暂时无法获取安装包列表。', 'We couldn’t load the installers.') }}</strong>
-              <div class="row">
-                <a class="primary" :href="githubReleases">{{ t('去 GitHub 下载', 'Get releases on GitHub') }} ↗</a>
-                <button type="button" @click="load">{{ t('重试', 'Retry') }}</button>
-              </div>
-            </template>
-            <div v-else-if="recommended" class="row">
+            <div v-if="recommended" class="row">
               <div class="download-recommendation">
                 <a class="primary" :href="primaryUrl(recommended.main)">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
@@ -157,7 +152,6 @@ onMounted(() => {
               <p v-else-if="currentPlatform === 'linux'">{{ t('本次发布暂无 Linux 桌面安装包。', 'No Linux desktop installer in this release.') }}</p>
             </template>
           </div>
-          <noscript><a :href="githubReleases">GitHub Releases ↗</a></noscript>
         </div>
         <a class="preview" :href="guide('desktop-app')" :aria-label="t('了解客户端', 'Explore the desktop app')">
           <img class="light-shot" src="/network/chat-light.webp" width="2880" height="1800" :alt="t('桌面端的 Agent 列表与会话', 'Agent list and conversation on desktop')">
@@ -167,13 +161,12 @@ onMounted(() => {
     </header>
 
     <div class="wrap catalog">
-      <section v-if="!error" id="platforms" :aria-busy="loading">
+      <section id="platforms">
         <div class="heading">
           <h2>{{ t('各平台安装包', 'All downloads') }}</h2>
           <a :href="githubReleases">{{ t('历史版本', 'All releases') }} ↗</a>
         </div>
-        <div v-if="loading" class="skeleton" aria-hidden="true"></div>
-        <div v-else class="packages">
+        <div class="packages">
           <article v-for="s in available" :key="s.id" :id="s.id">
             <div class="system">
               <svg v-if="s.id === 'macos'" viewBox="0 0 24 24" aria-hidden="true" class="brand apple">
@@ -210,7 +203,11 @@ onMounted(() => {
             </div>
           </article>
         </div>
-        <p v-if="!loading && unavailable.length" class="missing">
+        <p v-if="refreshFailed" class="missing" role="status">
+          {{ t('未能检查新版本，仍可下载上方安装包。', 'Couldn’t check for updates. The installers above are still available.') }}
+          <button type="button" @click="refresh">{{ t('重试', 'Retry') }}</button>
+        </p>
+        <p v-if="unavailable.length" class="missing">
           {{ t('暂无公开安装包', 'No public installer') }} ·
           <span v-for="(s, i) in unavailable" :id="s.id" :key="s.id">{{ i ? t('、', ', ') : '' }}{{ s.name }}{{ s.id === 'ios' ? t('（TestFlight 邀请制）', ' (TestFlight invites only)') : '' }}<a
             v-for="a in s.tests" :key="a.name" :href="primaryUrl(a)" :data-devtest="a.name"
@@ -286,7 +283,6 @@ h1 span { white-space: nowrap; word-spacing: .04em; }
 .pitch > p { max-width: 27em; color: var(--muted); font-size: 17px; line-height: 1.7; text-wrap: pretty; }
 .action { margin-top: 26px; min-height: 80px; font-size: 14px; }
 .action p { margin-top: 10px; font-size: 14px; color: var(--muted); }
-.action strong { display: block; margin-bottom: 10px; }
 .row, .primary, .get { display: flex; align-items: center; }
 .row { gap: 8px 20px; flex-wrap: wrap; align-items: flex-start; }
 .row > :not(.primary, .download-recommendation) { display: flex; align-items: center; min-height: 50px; }
@@ -305,7 +301,6 @@ h1 span { white-space: nowrap; word-spacing: .04em; }
   transition: background-color .15s, color .15s;
 }
 .primary:hover, .get:hover { background: #114aa9; color: white; text-decoration: none; }
-.waiting { opacity: .75; }
 .preview {
   position: relative;
   display: block;
@@ -321,8 +316,7 @@ h1 span { white-space: nowrap; word-spacing: .04em; }
 .catalog { padding: 44px 0 68px; }
 .heading { display: flex; gap: 16px; flex-wrap: wrap; align-items: baseline; justify-content: space-between; margin-bottom: 20px; font-size: 14px; }
 h2 { font-weight: 670; font-size: 23px; letter-spacing: -.02em; line-height: 1.4; }
-.packages, .skeleton { background: var(--surface); border: 1px solid var(--edge); border-radius: 18px; }
-.skeleton { height: 255px; }
+.packages { background: var(--surface); border: 1px solid var(--edge); border-radius: 18px; }
 article {
   display: grid;
   align-items: center;

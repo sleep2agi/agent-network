@@ -6,7 +6,7 @@ export const GITHUB_JSON_HEADERS = {
   'X-GitHub-Api-Version': '2022-11-28',
 };
 
-const parseVersion = (tag) => {
+export const parseVersion = (tag) => {
   const match = /^desktop-v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(tag);
   if (!match) return null;
   return {

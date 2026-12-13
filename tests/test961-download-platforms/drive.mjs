@@ -5,17 +5,17 @@ import { chromium } from '/browser/node_modules/playwright/index.mjs';
 
 const root = '/site/docs/.vitepress/dist';
 const asset = (platform, kind, architecture, name, extra = {}) => ({ platform, kind, architecture,
-  name, role: 'install', bytes: 123456, version: '0.2.245',
-  url: `https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.245/${name}`,
-  mirrorUrl: `https://modelscope.cn/desktop/0.2.245/${name}`, ...extra });
-const catalog = { version: '0.2.245', tag: 'desktop-v0.2.245', source: 'desktop-v0.2.245',
-  releaseUrl: 'https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.245',
+  name, role: 'install', bytes: 123456, version: '99.2.245',
+  url: `https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v99.2.245/${name}`,
+  mirrorUrl: `https://modelscope.cn/desktop/99.2.245/${name}`, ...extra });
+const catalog = { version: '99.2.245', tag: 'desktop-v99.2.245', source: 'desktop-v99.2.245',
+  releaseUrl: 'https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v99.2.245',
   publishedAt: '2026-10-11T19:59:10Z', platforms: [
-    { id: 'macos', assets: [asset('macos', 'dmg', 'arm64', 'ANet_0.2.245_aarch64.dmg')] },
-    { id: 'windows', assets: [asset('windows', 'nsis', 'x64', 'ANet_0.2.245_x64-setup.exe')] },
-    { id: 'android', assets: [asset('android', 'apk', 'universal', 'agent-network-0.2.245.apk', { url: null,
-      mirrorUrl: 'https://modelscope.cn/android/agent-network-0.2.245.apk',
-      checksumUrl: 'https://modelscope.cn/android/agent-network-0.2.245.apk.sha256' })] },
+    { id: 'macos', assets: [asset('macos', 'dmg', 'arm64', 'ANet_99.2.245_aarch64.dmg')] },
+    { id: 'windows', assets: [asset('windows', 'nsis', 'x64', 'ANet_99.2.245_x64-setup.exe')] },
+    { id: 'android', assets: [asset('android', 'apk', 'universal', 'agent-network-99.2.245.apk', { url: null,
+      mirrorUrl: 'https://modelscope.cn/android/agent-network-99.2.245.apk',
+      checksumUrl: 'https://modelscope.cn/android/agent-network-99.2.245.apk.sha256' })] },
     { id: 'linux', assets: [] }, { id: 'ios', assets: [] },
   ] };
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.html': 'text/html' };
@@ -44,10 +44,24 @@ try {
     ['android', 'Mozilla/5.0 (Linux; Android 14)', 390],
   ]) for (const language of ['zh', 'en']) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, userAgent: ua });
+    // Delay the live response until we've exercised the actual first paint.
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/desktop-downloads', async route => {
+      await held;
+      await route.continue();
+    });
     await page.goto(origin + (language === 'zh' ? '/download' : '/en/download'));
-    await page.locator('.download-recommendation a').waitFor();
-    assert.ok((await page.locator('.download-recommendation a').getAttribute('href')).includes(platform === 'android' ? '/android/' : '0.2.245/'));
-    assert.ok((await page.locator('.download-recommendation').innerText()).includes(platform === 'macos' ? (language === 'zh' ? 'Apple 芯片' : 'Apple Silicon') : platform === 'windows' ? 'x64' : '0.2.245'));
+    const action = page.locator('.download-recommendation a');
+    await action.waitFor({ timeout: 2500 });
+    const initial = await action.getAttribute('href');
+    assert.equal(initial, await page.locator('#' + platform + ' .get').getAttribute('href'));
+    assert.match(initial, /^https:\/\/.+\.(?:dmg|exe|apk)$/i);
+    assert.equal(await page.locator('.skeleton, .waiting').count(), 0);
+    release();
+    await page.waitForFunction(href => document.querySelector('.download-recommendation a')?.href !== href, initial);
+    assert.ok((await page.locator('.download-recommendation a').getAttribute('href')).includes(platform === 'android' ? '/android/' : '99.2.245/'));
+    assert.ok((await page.locator('.download-recommendation').innerText()).includes(platform === 'macos' ? (language === 'zh' ? 'Apple 芯片' : 'Apple Silicon') : platform === 'windows' ? 'x64' : '99.2.245'));
     // 中文页默认国内镜像，英文页默认 GitHub（安卓只有镜像）。
     assert.ok((await page.locator('.download-recommendation a').getAttribute('href')).startsWith(language === 'zh' || platform === 'android' ? 'https://modelscope.cn/' : 'https://github.com/'));
     assert.equal(await page.locator('#linux a').count(), 0);
