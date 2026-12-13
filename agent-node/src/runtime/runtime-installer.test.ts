@@ -86,7 +86,7 @@ describe("#6197 runtime-installer: whitelist, zero-shell argv, env allowlist, re
   test("buildSafeInstallerEnv inherits daemon proxy & npm settings while stripping CommHub/provider secrets", () => {
     const env = buildSafeInstallerEnv(
       {
-        HOME: "/Users/alice",
+        HOME: "/Users/user",
         PATH: "/usr/bin:/bin",
         HTTPS_PROXY: "http://127.0.0.1:7890",
         HTTP_PROXY: "http://127.0.0.1:7890",
@@ -115,12 +115,12 @@ describe("#6197 runtime-installer: whitelist, zero-shell argv, env allowlist, re
 
   test("sanitizeInstallerText redacts tokens, proxy creds, and absolute paths", () => {
     const scrubbed = sanitizeInstallerText(
-      "npm ERR! http://alice:superpass@proxy.local:8080 failed with ntok_abc12345 and Bearer eyJhbGciOiJIUzI1NiJ9 at /home/alice/.anet-tools/codex-cli",
+      "npm ERR! http://user:superpass@proxy.local:8080 failed with ntok_abc12345 and Bearer eyJhbGciOiJIUzI1NiJ9 at /home/user/.anet-tools/codex-cli",
     );
     expect(scrubbed).not.toContain("superpass");
     expect(scrubbed).not.toContain("ntok_abc12345");
     expect(scrubbed).not.toContain("eyJhbGciOiJIUzI1NiJ9");
-    expect(scrubbed).not.toContain("/home/alice");
+    expect(scrubbed).not.toContain("/home/user");
     expect(scrubbed).toContain("[REDACTED]");
     expect(scrubbed).toContain("[REDACTED_PATH]");
   });
@@ -226,7 +226,7 @@ describe("#6197 runtime-installer: single-flight, atomic swap, failure rollback,
         runNpmInstall: async () => ({
           ok: false,
           code: "npm_install_failed",
-          detail: "ECONNREFUSED http://u:secretpass@proxy:8080 at /home/u/.anet-tools",
+          detail: "ECONNREFUSED http://u:secretpass@proxy:8080 at /home/user/.anet-tools",
         }),
       });
       const r1 = failNpm.start("codex", "req_fail_npm");
@@ -237,7 +237,7 @@ describe("#6197 runtime-installer: single-flight, atomic swap, failure rollback,
         expect(v1.state).toBe("failed");
         expect(v1.error_code).toBe("npm_install_failed");
         expect(v1.error_message).not.toContain("secretpass");
-        expect(v1.error_message).not.toContain("/home/u");
+        expect(v1.error_message).not.toContain("/home/user");
       }
       expect(readFileSync(markerPath, "utf8")).toBe("keep-me-v0.150.0");
       expect(readdirSync(join(home, ".anet-tools"))).toEqual(["codex-cli"]);
