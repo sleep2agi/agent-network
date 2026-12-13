@@ -8,6 +8,7 @@ import {
   extractGrokPromptUsage,
   isGrokBalanceExhaustedError,
   parseGrokQuotaPayload,
+  probeGrokAcpBilling,
 } from "./grok-usage-quota";
 
 function fixtureJson(...parts: string[]): unknown {
@@ -160,5 +161,25 @@ describe("grok-usage-quota: honest balance & quota parsing", () => {
     expect(parseGrokQuotaPayload({ remaining_pct: -5, balance_usd: Number.NaN, resets_at: "bad" }, "acp_notification")).toBeNull();
     expect(parseGrokQuotaPayload({ used_pct: 140, limit_usd: Number.POSITIVE_INFINITY }, "cli_usage")).toBeNull();
     expect(parseGrokQuotaPayload({}, "cli_usage")).toBeNull();
+  });
+
+  test("probeGrokAcpBilling queries _x.ai/billing and degrades cleanly on -32000/-32601", async () => {
+    const ok = await probeGrokAcpBilling({
+      async request<R>(method: string): Promise<R> {
+        expect(method).toBe("_x.ai/billing");
+        return { usage_limit: { used_percent: 25, reset_at: "2026-12-14T00:00:00Z" } } as R;
+      },
+    });
+    expect(ok?.source).toBe("acp_billing");
+    expect(ok?.used_pct).toBe(25);
+    expect(ok?.remaining_pct).toBe(75);
+    expect(ok?.resets_at).toBe("2026-12-14T00:00:00.000Z");
+
+    const unauth = await probeGrokAcpBilling({
+      async request(): Promise<never> {
+        throw Object.assign(new Error("Authentication required to fetch billing data"), { code: -32000 });
+      },
+    });
+    expect(unauth).toBeNull();
   });
 });

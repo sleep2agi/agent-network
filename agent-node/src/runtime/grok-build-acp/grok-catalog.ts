@@ -22,9 +22,10 @@ const GROK_MAX_CONFIG_VALUES = 24;
 const GROK_MAX_CONTEXT_TOKENS = 100_000_000;
 
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
+const EFFORT_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const CONFIG_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
 const HEADER_LINE_RE = /^(available|models|model|id|name|usage|fetching|loading|error|warning|note|default|current|total|─+|═+|-+)$/i;
-const NEEDS_LOGIN_RE = /(please (log ?in|sign ?in)|run:? ?grok (acp )?--?login|grok login|no supported non-interactive auth method|not (logged|signed) in|unauthori[sz]ed|missing.*api[_ ]?key|authentication required|invalid.*token)/i;
+const NEEDS_LOGIN_RE = /(you are not authenticated|please (log ?in|sign ?in)|run:? ?grok (acp )?--?login|grok login|no supported non-interactive auth method|not (logged|signed) in|unauthori[sz]ed|missing.*api[_ ]?key|authentication required|invalid.*token)/i;
 
 export type GrokLoginState = "logged_in" | "needs_login" | "unknown";
 
@@ -39,13 +40,30 @@ export interface GrokCatalogSnapshot {
   models: string[];
   currentModelId: string | null;
   contextLimits: Record<string, number>;
+  /**
+   * #6174 (verified live on grok 1.0.24 & 1.0.112 `initialize._meta.modelState` and
+   * `_x.ai/models/list`): per-model supported reasoning effort tiers, e.g.
+   * `{ "grok-4.6": ["xhigh", "high", "medium", "low"], "grok-4.5": ["high", "medium", "low"] }`.
+   */
+  modelEfforts: Record<string, string[]>;
+  /** Compact `slug=effort1,effort2,...` list matching Hub `codex_model_efforts` projection format. */
+  efforts: string[];
+  /** Per-model default reasoning effort advertised by `_meta.reasoningEffort` / `default: true`. */
+  defaultEfforts: Record<string, string>;
   configOptions: GrokAcpConfigOption[];
+  /** Observed `result._meta.agentVersion` (e.g. `"1.0.112"`), when present. */
+  agentVersion: string | null;
+  /** Observed `result.agentCapabilities.promptCapabilities.image` (`true` on 1.0.112, `false` on 1.0.24). */
+  supportsImagePrompt: boolean | null;
 }
 
 export interface GrokCatalogProbeResult {
   models: string[] | null;
   loginState: GrokLoginState;
   contextLimits: Record<string, number>;
+  modelEfforts: Record<string, string[]>;
+  efforts: string[];
+  defaultEfforts: Record<string, string>;
   configOptions: GrokAcpConfigOption[];
 }
 
@@ -118,20 +136,95 @@ function parseConfigOptions(raw: unknown): GrokAcpConfigOption[] {
   return out;
 }
 
+function sanitizeEffortId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.trim().toLowerCase();
+  return normalized && EFFORT_ID_RE.test(normalized) ? normalized : null;
+}
+
+function extractModelEfforts(entry: Record<string, unknown>, entryMeta: Record<string, unknown> | null): {
+  efforts: string[];
+  defaultEffort: string | null;
+} {
+  const rawList = entryMeta?.reasoningEfforts
+    ?? entryMeta?.reasoning_efforts
+    ?? entry.reasoningEfforts
+    ?? entry.reasoning_efforts
+    ?? entryMeta?.supportedReasoningEfforts
+    ?? entry.supportedReasoningEfforts;
+  const efforts: string[] = [];
+  const seen = new Set<string>();
+  let defaultFromItem: string | null = null;
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) {
+      if (efforts.length >= 16) break;
+      if (typeof item === "string") {
+        const slug = sanitizeEffortId(item);
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+        efforts.push(slug);
+      } else {
+        const rec = asRecord(item);
+        if (!rec) continue;
+        const slug = sanitizeEffortId(rec.value ?? rec.id ?? rec.effort ?? rec.reasoningEffort);
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+        efforts.push(slug);
+        if (rec.default === true && !defaultFromItem) defaultFromItem = slug;
+      }
+    }
+  }
+  const explicitDefault = sanitizeEffortId(
+    entryMeta?.reasoningEffort ?? entryMeta?.reasoning_effort ?? entry.reasoningEffort ?? entry.reasoning_effort,
+  );
+  return {
+    efforts,
+    defaultEffort: explicitDefault ?? defaultFromItem,
+  };
+}
+
+function buildCompactEfforts(models: readonly string[], modelEfforts: Record<string, string[]>): string[] {
+  const out: string[] = [];
+  for (const slug of models) {
+    const levels = modelEfforts[slug];
+    if (!levels || levels.length === 0) continue;
+    const compact = `${slug}=${levels.join(",")}`;
+    if (compact.length <= 400) out.push(compact);
+  }
+  return out;
+}
+
+function sanitizeAgentVersion(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return /^[0-9A-Za-z._+-]{1,48}$/.test(trimmed) ? trimmed : null;
+}
+
 function extractModelContainer(raw: unknown): {
   currentRaw: unknown;
   listRaw: unknown;
   configOptionsRaw: unknown;
+  agentVersion: string | null;
+  supportsImagePrompt: boolean | null;
 } | null {
   const root = asRecord(raw);
   if (!root) return null;
-  const nestedResult = asRecord(root.result);
-  const obj = nestedResult ?? root;
+  // `_x.ai/models/list` returns `{ result: { currentModelId, availableModels } }` inside JSON-RPC `result`.
+  let obj = root;
+  for (let depth = 0; depth < 2; depth += 1) {
+    const nestedResult = asRecord(obj.result);
+    if (!nestedResult) break;
+    obj = nestedResult;
+  }
 
   const meta = asRecord(obj._meta);
   const modelState = asRecord(meta?.modelState ?? obj.modelState);
   const modelsObj = asRecord(obj.models);
+  const agentCaps = asRecord(obj.agentCapabilities);
+  const promptCaps = asRecord(agentCaps?.promptCapabilities);
 
+  const agentVersion = sanitizeAgentVersion(meta?.agentVersion ?? obj.agentVersion);
+  const supportsImagePrompt = typeof promptCaps?.image === "boolean" ? promptCaps.image : null;
   const configOptionsRaw = obj.configOptions ?? obj.config_options ?? meta?.configOptions;
 
   if (modelsObj && Array.isArray(modelsObj.availableModels)) {
@@ -139,6 +232,8 @@ function extractModelContainer(raw: unknown): {
       currentRaw: modelsObj.currentModelId ?? modelsObj.current_model_id,
       listRaw: modelsObj.availableModels,
       configOptionsRaw,
+      agentVersion,
+      supportsImagePrompt,
     };
   }
   if (modelState && Array.isArray(modelState.availableModels)) {
@@ -146,6 +241,8 @@ function extractModelContainer(raw: unknown): {
       currentRaw: modelState.currentModelId ?? modelState.current_model_id,
       listRaw: modelState.availableModels,
       configOptionsRaw,
+      agentVersion,
+      supportsImagePrompt,
     };
   }
   if (Array.isArray(obj.availableModels)) {
@@ -153,6 +250,8 @@ function extractModelContainer(raw: unknown): {
       currentRaw: obj.currentModelId ?? obj.current_model_id,
       listRaw: obj.availableModels,
       configOptionsRaw,
+      agentVersion,
+      supportsImagePrompt,
     };
   }
   if (Array.isArray(obj.models)) {
@@ -160,6 +259,8 @@ function extractModelContainer(raw: unknown): {
       currentRaw: obj.currentModelId ?? obj.current_model_id ?? obj.defaultModel,
       listRaw: obj.models,
       configOptionsRaw,
+      agentVersion,
+      supportsImagePrompt,
     };
   }
   if (Array.isArray(obj.data)) {
@@ -167,6 +268,8 @@ function extractModelContainer(raw: unknown): {
       currentRaw: obj.currentModelId ?? obj.current_model_id,
       listRaw: obj.data,
       configOptionsRaw,
+      agentVersion,
+      supportsImagePrompt,
     };
   }
   if (configOptionsRaw && Array.isArray(configOptionsRaw)) {
@@ -174,14 +277,16 @@ function extractModelContainer(raw: unknown): {
       currentRaw: modelsObj?.currentModelId ?? modelState?.currentModelId ?? obj.currentModelId,
       listRaw: [],
       configOptionsRaw,
+      agentVersion,
+      supportsImagePrompt,
     };
   }
   return null;
 }
 
 /**
- * Parse Grok ACP model catalog & context window metadata from `initialize`,
- * `session/new`, `session/load`, or `_x.ai/models/update` payloads.
+ * Parse Grok ACP model catalog, per-model reasoning efforts & context window metadata
+ * from `initialize`, `session/new`, `session/load`, `_x.ai/models/list`, or `_x.ai/models/update`.
  */
 export function parseGrokAcpCatalog(raw: unknown): GrokCatalogSnapshot | null {
   const container = extractModelContainer(raw);
@@ -191,6 +296,8 @@ export function parseGrokAcpCatalog(raw: unknown): GrokCatalogSnapshot | null {
   const models: string[] = [];
   const seen = new Set<string>();
   const contextLimits: Record<string, number> = {};
+  const modelEfforts: Record<string, string[]> = {};
+  const defaultEfforts: Record<string, string> = {};
 
   for (const item of list) {
     if (models.length >= GROK_CATALOG_MAX_MODELS) break;
@@ -225,6 +332,14 @@ export function parseGrokAcpCatalog(raw: unknown): GrokCatalogSnapshot | null {
     if (ctxLimit !== null) {
       contextLimits[slug] = ctxLimit;
     }
+
+    const { efforts: itemEfforts, defaultEffort } = extractModelEfforts(entry, entryMeta);
+    if (itemEfforts.length > 0) {
+      modelEfforts[slug] = itemEfforts;
+    }
+    if (defaultEffort) {
+      defaultEfforts[slug] = defaultEffort;
+    }
   }
 
   const currentModelId = sanitizeModelId(container.currentRaw);
@@ -236,7 +351,12 @@ export function parseGrokAcpCatalog(raw: unknown): GrokCatalogSnapshot | null {
     models,
     currentModelId,
     contextLimits,
+    modelEfforts,
+    efforts: buildCompactEfforts(models, modelEfforts),
+    defaultEfforts,
     configOptions,
+    agentVersion: container.agentVersion,
+    supportsImagePrompt: container.supportsImagePrompt,
   };
 }
 
@@ -263,6 +383,14 @@ export function mergeGrokCatalogSnapshots(
     ...base.contextLimits,
     ...incoming.contextLimits,
   };
+  const modelEfforts: Record<string, string[]> = {
+    ...base.modelEfforts,
+    ...incoming.modelEfforts,
+  };
+  const defaultEfforts: Record<string, string> = {
+    ...base.defaultEfforts,
+    ...incoming.defaultEfforts,
+  };
   const optionMap = new Map<string, GrokAcpConfigOption>();
   for (const opt of base.configOptions) optionMap.set(opt.id, opt);
   for (const opt of incoming.configOptions) optionMap.set(opt.id, opt);
@@ -271,7 +399,12 @@ export function mergeGrokCatalogSnapshots(
     models,
     currentModelId: incoming.currentModelId ?? base.currentModelId,
     contextLimits,
+    modelEfforts,
+    efforts: buildCompactEfforts(models, modelEfforts),
+    defaultEfforts,
     configOptions: [...optionMap.values()].slice(0, GROK_MAX_CONFIG_OPTIONS),
+    agentVersion: incoming.agentVersion ?? base.agentVersion,
+    supportsImagePrompt: incoming.supportsImagePrompt ?? base.supportsImagePrompt,
   };
 }
 
@@ -329,30 +462,60 @@ export function parseGrokModelsCliOutput(stdout: string): GrokCatalogSnapshot | 
   }
 
   return models.length > 0
-    ? { models, currentModelId, contextLimits: {}, configOptions: [] }
+    ? {
+        models,
+        currentModelId,
+        contextLimits: {},
+        modelEfforts: {},
+        efforts: [],
+        defaultEfforts: {},
+        configOptions: [],
+        agentVersion: null,
+        supportsImagePrompt: null,
+      }
     : null;
 }
 
-/** Classify `grok models` exit code + stdout/stderr into model catalog and login state. */
+const EMPTY_PROBE_RESULT = (loginState: GrokLoginState): GrokCatalogProbeResult => ({
+  models: null,
+  loginState,
+  contextLimits: {},
+  modelEfforts: {},
+  efforts: [],
+  defaultEfforts: {},
+  configOptions: [],
+});
+
+/**
+ * Classify `grok models` exit code + stdout/stderr into model catalog and login state.
+ *
+ * Verified live on `grok 1.0.24` and `grok 1.0.112`: when unauthenticated, `grok models`
+ * still exits with status `0` and prints `"You are not authenticated."` followed by a
+ * generic fallback list. Check `NEEDS_LOGIN_RE` BEFORE trusting exit status 0 so
+ * unauthenticated nodes are reported honestly as `needs_login`.
+ */
 export function classifyGrokModelsOutput(out: {
   status: number | null;
   stdout: string;
   stderr: string;
 }): GrokCatalogProbeResult {
   const combined = `${out.stdout}\n${out.stderr}`;
+  if (NEEDS_LOGIN_RE.test(combined)) {
+    return EMPTY_PROBE_RESULT("needs_login");
+  }
   if (out.status === 0) {
     const parsed = parseGrokModelsCliOutput(out.stdout);
     return {
       models: parsed && parsed.models.length > 0 ? parsed.models : null,
       loginState: "logged_in",
       contextLimits: parsed?.contextLimits ?? {},
+      modelEfforts: parsed?.modelEfforts ?? {},
+      efforts: parsed?.efforts ?? [],
+      defaultEfforts: parsed?.defaultEfforts ?? {},
       configOptions: parsed?.configOptions ?? [],
     };
   }
-  if (NEEDS_LOGIN_RE.test(combined)) {
-    return { models: null, loginState: "needs_login", contextLimits: {}, configOptions: [] };
-  }
-  return { models: null, loginState: "unknown", contextLimits: {}, configOptions: [] };
+  return EMPTY_PROBE_RESULT("unknown");
 }
 
 /** Execute one `grok models` probe. Never throws. */
@@ -365,7 +528,23 @@ export function probeGrokModels(deps: GrokCatalogProbeDeps = {}): GrokCatalogPro
   try {
     return classifyGrokModelsOutput(run(binary, ["models"]));
   } catch {
-    return { models: null, loginState: "unknown", contextLimits: {}, configOptions: [] };
+    return EMPTY_PROBE_RESULT("unknown");
+  }
+}
+
+/**
+ * Best-effort live ACP `_x.ai/models/list` probe (verified on `grok 1.0.24` and `1.0.112`).
+ * Gracefully returns `null` on older builds (`-32601 Method not found`) or errors.
+ */
+export async function probeGrokAcpModels(
+  client: { request<R = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<R> },
+  timeoutMs = 5_000,
+): Promise<GrokCatalogSnapshot | null> {
+  try {
+    const res = await client.request("_x.ai/models/list", {}, timeoutMs);
+    return parseGrokAcpCatalog(res);
+  } catch {
+    return null;
   }
 }
 
@@ -376,7 +555,7 @@ export interface GrokCatalogCache {
   refresh(now?: number): Promise<GrokCatalogProbeResult>;
   /** Force immediate refresh ignoring TTL (waits for any in-flight probe first). */
   forceRefresh(now?: number): Promise<GrokCatalogProbeResult>;
-  /** Merge live ACP `initialize` / `session/new` / `_x.ai/models/update` metadata without spawning CLI. */
+  /** Merge live ACP `initialize` / `session/new` / `_x.ai/models/list|update` metadata without spawning CLI. */
   mergeLiveCatalog(live: GrokCatalogSnapshot | null | undefined): GrokCatalogProbeResult;
 }
 
@@ -384,12 +563,7 @@ export function createGrokCatalogCache(
   deps: GrokCatalogProbeDeps = {},
   ttlMs = 10 * 60_000,
 ): GrokCatalogCache {
-  let cliProbe: GrokCatalogProbeResult = {
-    models: null,
-    loginState: "unknown",
-    contextLimits: {},
-    configOptions: [],
-  };
+  let cliProbe: GrokCatalogProbeResult = EMPTY_PROBE_RESULT("unknown");
   let liveSnapshot: GrokCatalogSnapshot | null = null;
   let lastAt = 0;
   let inflight: Promise<GrokCatalogProbeResult> | null = null;
@@ -400,7 +574,12 @@ export function createGrokCatalogCache(
           models: cliProbe.models,
           currentModelId: null,
           contextLimits: cliProbe.contextLimits,
+          modelEfforts: cliProbe.modelEfforts,
+          efforts: cliProbe.efforts,
+          defaultEfforts: cliProbe.defaultEfforts,
           configOptions: cliProbe.configOptions,
+          agentVersion: null,
+          supportsImagePrompt: null,
         }
       : null;
     const merged = mergeGrokCatalogSnapshots(cliAsSnap, liveSnapshot);
@@ -410,6 +589,9 @@ export function createGrokCatalogCache(
         ? cliProbe.loginState
         : (liveSnapshot && liveSnapshot.models.length > 0 ? "logged_in" : "unknown"),
       contextLimits: merged?.contextLimits ?? {},
+      modelEfforts: merged?.modelEfforts ?? {},
+      efforts: merged?.efforts ?? [],
+      defaultEfforts: merged?.defaultEfforts ?? {},
       configOptions: merged?.configOptions ?? [],
     };
   };

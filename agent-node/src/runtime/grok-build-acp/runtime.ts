@@ -21,6 +21,7 @@ import {
   buildGrokTurnOkQuotaSignal,
   classifyGrokBalanceError,
   extractGrokPromptUsage,
+  probeGrokAcpBilling,
   type GrokQuotaSnapshot,
   type GrokTurnUsageResult,
 } from "./grok-usage-quota";
@@ -204,11 +205,23 @@ export interface GrokAcpTurnOptions {
    */
   hotModelSwitch?: boolean;
   /**
+   * #6174 — Optional reasoning effort override (e.g. `"low" | "medium" | "high" | "xhigh"`,
+   * verified on `grok 1.0.24` & `1.0.112`). Applied via ACP `session/set_config_option`
+   * (`configId: "reasoning_effort"`), degrading cleanly on older builds without it.
+   */
+  reasoningEffort?: string;
+  /**
    * #6174 — Optional ACP `session/set_config_option` overrides (e.g. `{ reasoning_effort: "high" }`).
    * Applied best-effort after `session/new|load` or warm hit; `-32601 Method not found`
    * degrades cleanly without failing the turn.
    */
   configOverrides?: Record<string, string>;
+  /**
+   * #6174 — When true, issue a bounded best-effort `_x.ai/billing` RPC after
+   * authentication to surface real billing/quota metrics via `onBalanceSignal`.
+   * Silently degrades to `null` if unsupported or unauthenticated.
+   */
+  probeBilling?: boolean;
   /** #6174 — Passive live model catalog & context-window callback (zero extra RPCs). */
   onCatalog?: (catalog: GrokCatalogSnapshot) => void;
   /** #6174 — Passive per-turn token & context-occupancy callback from `session/prompt` `_meta`. */
@@ -547,9 +560,23 @@ async function runGrokAcpTurnCore(
   };
   if (opts.onStderr) client.on("stderr", onStderr);
 
+  const effectiveConfigOverrides: Record<string, string> | undefined = (() => {
+    const merged: Record<string, string> = {};
+    if (opts.reasoningEffort && opts.reasoningEffort.trim()) {
+      merged.reasoning_effort = opts.reasoningEffort.trim().toLowerCase();
+    }
+    if (opts.configOverrides) {
+      for (const [k, v] of Object.entries(opts.configOverrides)) {
+        if (k.trim() && typeof v === "string" && v.trim()) merged[k.trim()] = v.trim();
+      }
+    }
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  })();
+
   try {
     let sessionId: string;
     let modelCheck: { effectiveModel?: string; modelSource: GrokModelSource };
+    let billingQuota: GrokQuotaSnapshot | null = null;
 
     if (warmEntry) {
       // #6005 warm hit: child is already initialized, authenticated, and loaded on the
@@ -588,8 +615,8 @@ async function runGrokAcpTurnCore(
           catalog: liveCatalog,
         });
       }
-      if (opts.configOverrides) {
-        await applyConfiguredOptions(client, sessionId, opts.configOverrides, appliedConfig, opts, handshakeTimeoutMs);
+      if (effectiveConfigOverrides) {
+        await applyConfiguredOptions(client, sessionId, effectiveConfigOverrides, appliedConfig, opts, handshakeTimeoutMs);
         warm?.updateEntryState(warmEntry, { appliedConfig });
       }
     } else {
@@ -649,8 +676,11 @@ async function runGrokAcpTurnCore(
       // #1958 — pin the session to the configured model and verify the readback.
       opts.onPhase?.("setting_model");
       modelCheck = await applyConfiguredModel(client, sessionId, session, state, opts, handshakeTimeoutMs);
-      if (opts.configOverrides) {
-        await applyConfiguredOptions(client, sessionId, opts.configOverrides, appliedConfig, opts, handshakeTimeoutMs);
+      if (effectiveConfigOverrides) {
+        await applyConfiguredOptions(client, sessionId, effectiveConfigOverrides, appliedConfig, opts, handshakeTimeoutMs);
+      }
+      if (opts.probeBilling) {
+        billingQuota = await probeGrokAcpBilling(client, Math.min(5_000, handshakeTimeoutMs));
       }
     }
 
@@ -722,7 +752,7 @@ async function runGrokAcpTurnCore(
       }
     }
     try {
-      opts.onBalanceSignal?.(buildGrokTurnOkQuotaSignal());
+      opts.onBalanceSignal?.(billingQuota ?? buildGrokTurnOkQuotaSignal());
     } catch {
       /* never let diagnostic observer break turn completion */
     }

@@ -49,6 +49,7 @@ export interface GrokTurnUsageResult {
 
 export type GrokQuotaSource =
   | "acp_error_402"
+  | "acp_billing"
   | "acp_notification"
   | "cli_usage"
   | "turn_ok";
@@ -321,15 +322,24 @@ export function buildGrokTurnOkQuotaSignal(nowIso?: string): GrokQuotaSnapshot {
  */
 export function parseGrokQuotaPayload(
   raw: unknown,
-  source: "acp_notification" | "cli_usage",
+  source: "acp_billing" | "acp_notification" | "cli_usage",
   nowIso?: string,
 ): GrokQuotaSnapshot | null {
   const root = asRecord(raw);
   if (!root) return null;
-  const obj = asRecord(root.quota) ?? asRecord(root.balance) ?? asRecord(root.usage) ?? root;
+  const unwrapped = asRecord(root.result) ?? root;
+  const obj = asRecord(unwrapped.billing)
+    ?? asRecord(unwrapped.usageLimit)
+    ?? asRecord(unwrapped.usage_limit)
+    ?? asRecord(unwrapped.planUsage)
+    ?? asRecord(unwrapped.plan_usage)
+    ?? asRecord(unwrapped.quota)
+    ?? asRecord(unwrapped.balance)
+    ?? asRecord(unwrapped.usage)
+    ?? unwrapped;
 
   const rawRemainingPct = pct(obj.remaining_pct ?? obj.remainingPct ?? obj.remaining_percent ?? obj.remainingPercent);
-  const rawUsedPct = pct(obj.used_pct ?? obj.usedPct ?? obj.used_percent ?? obj.usedPercent);
+  const rawUsedPct = pct(obj.used_pct ?? obj.usedPct ?? obj.used_percent ?? obj.usedPercent ?? obj.percent_used ?? obj.percentUsed);
   const remainingPct = rawRemainingPct ?? (rawUsedPct !== null ? Math.round((100 - rawUsedPct) * 10) / 10 : null);
   const usedPct = rawUsedPct ?? (rawRemainingPct !== null ? Math.round((100 - rawRemainingPct) * 10) / 10 : null);
 
@@ -339,9 +349,11 @@ export function parseGrokQuotaPayload(
 
   const explicitExhausted = typeof obj.balance_exhausted === "boolean"
     ? obj.balance_exhausted
-    : typeof obj.exhausted === "boolean"
-      ? obj.exhausted
-      : null;
+    : typeof obj.balanceExhausted === "boolean"
+      ? obj.balanceExhausted
+      : typeof obj.exhausted === "boolean"
+        ? obj.exhausted
+        : null;
 
   const hasAnyMetric =
     remainingPct !== null
@@ -369,4 +381,21 @@ export function parseGrokQuotaPayload(
     limit_usd: limitUsd,
     detail_code: null,
   };
+}
+
+/**
+ * Best-effort probe of Grok ACP's verified `_x.ai/billing` RPC (confirmed live on
+ * `grok 1.0.24` and `1.0.112`). Unauthenticated (`-32000`), unsupported (`-32601`),
+ * timed-out, or unrecognized responses degrade cleanly to `null` (never fakes `0`).
+ */
+export async function probeGrokAcpBilling(
+  client: { request<R = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<R> },
+  timeoutMs = 5_000,
+): Promise<GrokQuotaSnapshot | null> {
+  try {
+    const res = await client.request("_x.ai/billing", {}, timeoutMs);
+    return parseGrokQuotaPayload(res, "acp_billing");
+  } catch {
+    return null;
+  }
 }

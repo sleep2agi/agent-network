@@ -8,6 +8,7 @@ import {
   mergeGrokCatalogSnapshots,
   parseGrokAcpCatalog,
   parseGrokModelsCliOutput,
+  probeGrokAcpModels,
 } from "./grok-catalog";
 
 function fixtureJson(...parts: string[]): unknown {
@@ -27,7 +28,12 @@ describe("grok-catalog: ACP real-wire parsing", () => {
       models: ["grok-build"],
       currentModelId: "grok-build",
       contextLimits: { "grok-build": 512000 },
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
       configOptions: [],
+      agentVersion: "0.1.219",
+      supportsImagePrompt: false,
     });
 
     const sessSnap = parseGrokAcpCatalog(fixtureJson("t6-acp", "session-new.json"));
@@ -35,8 +41,93 @@ describe("grok-catalog: ACP real-wire parsing", () => {
       models: ["grok-build"],
       currentModelId: "grok-build",
       contextLimits: { "grok-build": 512000 },
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
       configOptions: [],
+      agentVersion: null,
+      supportsImagePrompt: null,
     });
+  });
+
+  test("extracts grok 1.0.112 real-wire per-model reasoningEfforts, agentVersion, image capability, and _x.ai/models/list", async () => {
+    const init112 = {
+      protocolVersion: 1,
+      agentCapabilities: { promptCapabilities: { image: true, audio: false, embeddedContext: true } },
+      _meta: {
+        agentVersion: "1.0.112",
+        modelState: {
+          currentModelId: "grok-4.6",
+          availableModels: [
+            {
+              modelId: "grok-4.6",
+              _meta: {
+                totalContextTokens: 500000,
+                supportsReasoningEffort: true,
+                reasoningEffort: "high",
+                reasoningEfforts: [
+                  { id: "xhigh", value: "xhigh", default: false },
+                  { id: "high", value: "high", default: true },
+                  { id: "medium", value: "medium", default: false },
+                  { id: "low", value: "low", default: false },
+                ],
+              },
+            },
+            {
+              modelId: "grok-4.5",
+              _meta: {
+                totalContextTokens: 500000,
+                supportsReasoningEffort: true,
+                reasoningEffort: "high",
+                reasoningEfforts: [
+                  { id: "high", value: "high", default: true },
+                  { id: "medium", value: "medium", default: false },
+                  { id: "low", value: "low", default: false },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    };
+    const parsed = parseGrokAcpCatalog(init112);
+    expect(parsed).toEqual({
+      models: ["grok-4.6", "grok-4.5"],
+      currentModelId: "grok-4.6",
+      contextLimits: { "grok-4.6": 500000, "grok-4.5": 500000 },
+      modelEfforts: {
+        "grok-4.6": ["xhigh", "high", "medium", "low"],
+        "grok-4.5": ["high", "medium", "low"],
+      },
+      efforts: [
+        "grok-4.6=xhigh,high,medium,low",
+        "grok-4.5=high,medium,low",
+      ],
+      defaultEfforts: { "grok-4.6": "high", "grok-4.5": "high" },
+      configOptions: [],
+      agentVersion: "1.0.112",
+      supportsImagePrompt: true,
+    });
+
+    // Real `_x.ai/models/list` nests payload under `{ result: { currentModelId, availableModels } }`
+    const probed = await probeGrokAcpModels({
+      async request<R>(): Promise<R> {
+        return { result: init112._meta.modelState } as R;
+      },
+    });
+    expect(probed?.models).toEqual(["grok-4.6", "grok-4.5"]);
+    expect(probed?.efforts).toEqual([
+      "grok-4.6=xhigh,high,medium,low",
+      "grok-4.5=high,medium,low",
+    ]);
+
+    // Older build returning -32601 degrades gracefully to null
+    const legacy = await probeGrokAcpModels({
+      async request(): Promise<never> {
+        throw Object.assign(new Error("Method not found"), { code: -32601 });
+      },
+    });
+    expect(legacy).toBeNull();
   });
 
   test("parses multi-model _x.ai/models/update + configOptions while dropping hidden/malformed entries", () => {
@@ -67,6 +158,9 @@ describe("grok-catalog: ACP real-wire parsing", () => {
       models: ["grok-4.7", "grok-4.6"],
       currentModelId: "grok-4.7",
       contextLimits: { "grok-4.7": 512000, "grok-4.6": 256000 },
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
       configOptions: [
         {
           id: "reasoning_effort",
@@ -75,6 +169,8 @@ describe("grok-catalog: ACP real-wire parsing", () => {
           values: ["low", "medium", "high"],
         },
       ],
+      agentVersion: null,
+      supportsImagePrompt: null,
     });
   });
 
@@ -109,27 +205,55 @@ describe("grok-catalog: CLI parsing, login classification & cache", () => {
       models: ["grok-4.7", "grok-4.6", "grok-4.5-mini"],
       currentModelId: "grok-4.7",
       contextLimits: {},
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
       configOptions: [],
+      agentVersion: null,
+      supportsImagePrompt: null,
     });
   });
 
-  test("classifies logged_in, needs_login, and unknown honestly without inventing models", () => {
+  test("classifies logged_in, needs_login (including grok 1.0.24/1.0.112 exit-0 unauth!), and unknown honestly", () => {
     expect(classifyGrokModelsOutput({ status: 0, stdout: "grok-4.7\ngrok-4.6\n", stderr: "" })).toEqual({
       models: ["grok-4.7", "grok-4.6"],
       loginState: "logged_in",
       contextLimits: {},
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
+      configOptions: [],
+    });
+    // Real grok 1.0.24 & 1.0.112 behavior: exit code 0 with "You are not authenticated." + fallback list
+    expect(classifyGrokModelsOutput({
+      status: 0,
+      stdout: "You are not authenticated.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n",
+      stderr: "",
+    })).toEqual({
+      models: null,
+      loginState: "needs_login",
+      contextLimits: {},
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
       configOptions: [],
     });
     expect(classifyGrokModelsOutput({ status: 1, stdout: "", stderr: "Please run `grok login` first" })).toEqual({
       models: null,
       loginState: "needs_login",
       contextLimits: {},
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
       configOptions: [],
     });
     expect(classifyGrokModelsOutput({ status: 127, stdout: "", stderr: "command not found" })).toEqual({
       models: null,
       loginState: "unknown",
       contextLimits: {},
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
       configOptions: [],
     });
   });
@@ -147,6 +271,9 @@ describe("grok-catalog: CLI parsing, login classification & cache", () => {
       models: null,
       loginState: "unknown",
       contextLimits: {},
+      modelEfforts: {},
+      efforts: [],
+      defaultEfforts: {},
       configOptions: [],
     });
 

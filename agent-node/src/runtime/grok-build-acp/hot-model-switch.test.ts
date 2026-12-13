@@ -95,6 +95,8 @@ rl.on("line", (line) => {
       return;
     }
     send({ jsonrpc: "2.0", id: req.id, result: {} });
+  } else if (req.method === "_x.ai/billing") {
+    send({ jsonrpc: "2.0", id: req.id, result: { billing: { used_percent: 20, balance_usd: 16, limit_usd: 20 } } });
   } else if (req.method === "session/prompt") {
     if (mode === "402") {
       send({
@@ -184,7 +186,8 @@ describe("#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals", (
         drainMs: 0,
         warmSession: warm,
         hotModelSwitch: true,
-        configOverrides: { reasoning_effort: "high" },
+        reasoningEffort: "xhigh",
+        probeBilling: true,
         env: { LOG_FILE: logFile },
         onCatalog: (c) => catalogs.push(c),
         onUsage: (u) => usages.push(u),
@@ -208,7 +211,7 @@ describe("#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals", (
         drainMs: 0,
         warmSession: warm,
         hotModelSwitch: true,
-        configOverrides: { reasoning_effort: "high" },
+        reasoningEffort: "xhigh",
         env: { LOG_FILE: logFile },
         onUsage: (u) => usages.push(u),
         onBalanceSignal: (b) => balances.push(b),
@@ -223,11 +226,14 @@ describe("#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals", (
       const events = readLog(logFile);
       const spawns = events.filter((e) => e.event === "spawn");
       expect(spawns).toHaveLength(1);
-      // session/set_config_option sent once (deduplicated across warm turns)
+      // session/set_config_option sent once (deduplicated across warm turns) with reasoning_effort=xhigh
       const configCalls = events.filter((e) => e.event === "rpc" && e.method === "session/set_config_option");
       expect(configCalls).toHaveLength(1);
+      expect(configCalls[0]?.params).toEqual({ sessionId: "grok-warm-ses", configId: "reasoning_effort", value: "xhigh" });
       expect(catalogs.length).toBeGreaterThanOrEqual(1);
       expect(usages).toHaveLength(2);
+      expect(balances[0]?.source).toBe("acp_billing");
+      expect(balances[0]?.remaining_pct).toBe(80);
       expect(balances.every((b) => b.status === "ok" && !b.balance_exhausted)).toBe(true);
     } finally {
       await warm.close("test");
