@@ -55,7 +55,7 @@ Hub 负责转发任务和保存会话。默认地址是 `http://127.0.0.1:9200`�
 anet hub dashboard
 ```
 
-在运行 Dashboard 的电脑上打开 [localhost:3000](http://localhost:3000)，用 `admin` 和刚才的密码登录，按提示修改密码。
+在运行 Dashboard 的电脑上打开 `http://localhost:3000`，用 `admin` 和刚才的密码登录，按提示修改密码。
 
 打开第三个终端，在项目目录里登录 CLI。出现密码提示时，输入当前密码。如果已在网页改过密，用新密码。
 

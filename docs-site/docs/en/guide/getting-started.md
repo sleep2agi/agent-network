@@ -55,7 +55,7 @@ Start the Dashboard in a second terminal and leave it running.
 anet hub dashboard
 ```
 
-Open [localhost:3000](http://localhost:3000) in a browser on the same machine. Sign in as `admin` with the password from the first terminal. Change the password when prompted.
+Open `http://localhost:3000` in a browser on the same machine. Sign in as `admin` with the password from the first terminal. Change the password when prompted.
 
 In a third terminal, open your project directory and sign in to the CLI. Enter your current password at the prompt. If you just changed it, use the new one.
 
