@@ -420,6 +420,12 @@ import {
   resolveCompensationPollMs,
   type CompensationPoller,
 } from "./runtime/commhub-poll-compensator";
+import {
+  createResolvedNetworkIdState,
+  extractAuthMeNetworkId,
+  extractHubNetworkId,
+  resolveNodeSecretsGate,
+} from "./runtime/resolved-network-id";
 
 
 // ── #1353 —— daemon 当下能不能创建节点,上报给 hub ──────────────────
@@ -2370,7 +2376,57 @@ const { value: NODE_ID } = resolveNodeIdSource({
   warn: (message) => warn(`[identity] ${message}`),
 });
 const NODE_NAME = fileConfig.node_name || "";
-const NETWORK_ID = fileConfig.network_id || process.env.ANET_NETWORK_ID || globalConfig.network_id || "";
+let startupInitialSyncPhaseCompleted = false;
+const resolvedNetworkIdState = createResolvedNetworkIdState({
+  configNetworkId: fileConfig.network_id,
+  envNetworkId: process.env.ANET_NETWORK_ID,
+  globalConfigNetworkId: globalConfig.network_id,
+});
+let NETWORK_ID = resolvedNetworkIdState.current();
+function currentNetworkId(): string {
+  return resolvedNetworkIdState.current();
+}
+function currentNodeSecretsGate() {
+  return resolveNodeSecretsGate({
+    nodeSecretsDir,
+    configNodeId: fileConfig.node_id,
+    resolvedNetworkId: currentNetworkId(),
+    externalSecretServer: isExternalSecretServer(),
+  });
+}
+let hubNetworkProbeInFlight: Promise<void> | null = null;
+function probeHubNetworkIdOnReconnect(): void {
+  if (currentNetworkId() || hubNetworkProbeInFlight) return;
+  hubNetworkProbeInFlight = (async () => {
+    try {
+      if (AUTH_TOKEN) {
+        const meRes = await fetchAuthMeResponse();
+        const meNetId = extractAuthMeNetworkId(meRes);
+        if (meNetId && adoptHubNetworkId(meNetId, "/api/auth/me")) return;
+      }
+      if (!currentNetworkId()) {
+        const whoamiRes = await callCommHub("org_whoami", {}, 0).catch(() => null);
+        const whoamiNetId = extractHubNetworkId(whoamiRes);
+        if (whoamiNetId) adoptHubNetworkId(whoamiNetId, "org_whoami");
+      }
+    } finally {
+      hubNetworkProbeInFlight = null;
+    }
+  })();
+}
+function adoptHubNetworkId(candidate: unknown, from: string): boolean {
+  const res = resolvedNetworkIdState.adoptFromHub(candidate, from);
+  if (!res.adopted) return false;
+  NETWORK_ID = res.networkId;
+  log(`[identity] adopted authoritative network_id from ${from}`);
+  ensureHotSecretsController();
+  if (startupInitialSyncPhaseCompleted && currentNodeSecretsGate().eligible) {
+    void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+    triggerNodeSecretsReconcile();
+    triggerVaultGrantsReconcile({ updateBootStateOnSuccess: true });
+  }
+  return true;
+}
 // #993 / RFC-043 §4 v1 — opt-in: on a full start, merge the network's team rules
 // into a managed block at the top of this node's CLAUDE.md / AGENTS.md.
 // Off unless ANET_TEAM_RULES=1: it edits a file in the user's working directory, and
@@ -2460,7 +2516,7 @@ const aliasResolver = new CurrentAliasResolver({
   nodeId: NODE_ID || null,
   cacheTtlMs: 30_000,
   // ?node_id=<id>&light=1 on hubs that advertise it, else the old full-network read (status-alias-fetch.ts).
-  fetchCanonicalAlias: createStatusAliasFetcher({ hubUrl: COMMHUB_URL, token: () => AUTH_TOKEN || undefined, networkId: NETWORK_ID || undefined }),
+  fetchCanonicalAlias: createStatusAliasFetcher({ hubUrl: COMMHUB_URL, token: () => AUTH_TOKEN || undefined, networkId: () => currentNetworkId() || undefined }),
   onDrift: (oldAlias, newAlias, source) => {
     warn(`[alias-drift] ${oldAlias} → ${newAlias} (source: ${source})`);
   },
@@ -2679,6 +2735,12 @@ const register = async () => {
   // resolver doesn't wait another 30 s to reflect it.
   if (typeof result?.alias === "string" && result.alias) {
     aliasResolver.set(result.alias);
+  }
+  const hubRegisterNetId = extractHubNetworkId(result);
+  if (hubRegisterNetId) {
+    adoptHubNetworkId(hubRegisterNetId, "register");
+  } else if (startupInitialSyncPhaseCompleted && !currentNetworkId()) {
+    probeHubNetworkIdOnReconnect();
   }
   reconnectRegister.noteRegisterSucceeded();
   return result;
@@ -3051,8 +3113,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(RUNTIME === "grok" ? grokLoginSnapshotFields() : {}),
       // #6174 —— Grok 动态模型目录、思考档位、ACP 热切能力与诚实额度快照（无数据省略、绝不造 0；旧 Hub 静默忽略）
       ...(RUNTIME === "grok" ? grokCatalogSnapshotFields() : {}),
-      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
-        const externalSecretServer = isExternalSecretServer();
+      ...(() => {
+        const secretsGate = currentNodeSecretsGate();
+        if (!secretsGate.eligible) return {};
+        const externalSecretServer = secretsGate.externalSecretServer;
         const opencodeDeliverableKeys = RUNTIME === "opencode" && !externalSecretServer
           ? collectOpenCodeDeliverableSecretKeys({
               generation: OPENCODE_GENERATION === "v2" ? "v2" : "v1",
@@ -3061,8 +3125,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
             })
           : undefined;
         return {
-          node_secrets_capable: true,
-          ...(!externalSecretServer ? { secret_grants_capable: true } : {}),
+          node_secrets_capable: secretsGate.nodeSecretsCapable,
+          ...(secretsGate.secretGrantsCapable ? { secret_grants_capable: true } : {}),
           ...(opencodeDeliverableKeys !== undefined ? { secret_grants_deliverable_keys: opencodeDeliverableKeys } : {}),
           ...(LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated
             ? { launcher_secrets_delegated: true }
@@ -3083,7 +3147,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
             return liveOrphans > 0 ? { live_orphan_children: liveOrphans } : {};
           })(),
         };
-      })() : {}),
+      })(),
       ...(secretsHotCapable() ? { secrets_hot_capable: true } : {}),
       ...(variantReadback && variantSession?.isRunning ? { opencode_variant_config_capable: true } : {}),
       // Agent (Build) hot switch: advertised only when this process actually has
@@ -3151,6 +3215,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
         : {}),
     },
   });
+  const hubReportNetId = extractHubNetworkId(reportResult);
+  if (hubReportNetId) {
+    adoptHubNetworkId(hubReportNetId, "report_status");
+  }
   // #5986 — 心跳成功证明 Hub 可达：若 SSE 正处于断连退避态，立即唤醒重连。
   if (rawStatus !== "offline") sseSelfHeal.onHeartbeatSuccess();
   return reportResult;
@@ -4197,13 +4265,17 @@ function secretsHotCapable(): boolean {
     grokExecutionMode: GROK_EXECUTION_MODE,
     codexAppServerUrl,
     hasNodeSecretsDir: !!nodeSecretsDir,
-    hasNodeIdentity: !!(fileConfig.node_id && fileConfig.network_id),
+    hasNodeIdentity: !!(fileConfig.node_id && currentNetworkId()),
   });
 }
 
-const hotSecretsController: HotSecretController | null =
-  nodeSecretsDir && fileConfig.node_id && fileConfig.network_id && fileConfig.role !== "host_supervisor"
-    ? createHotSecretController({
+let hotSecretsController: HotSecretController | null = null;
+function ensureHotSecretsController(): HotSecretController | null {
+  if (hotSecretsController) return hotSecretsController;
+  if (!currentNodeSecretsGate().eligible || fileConfig.role === "host_supervisor") {
+    return null;
+  }
+  hotSecretsController = createHotSecretController({
         nodeDir: nodeSecretsDir,
         env: process.env,
         shadowedKeys: bootShadowedSecretKeys,
@@ -4295,8 +4367,60 @@ const hotSecretsController: HotSecretController | null =
         },
         log,
         warn,
-      })
-    : null;
+      });
+  return hotSecretsController;
+}
+ensureHotSecretsController();
+
+function triggerNodeSecretsReconcile(): void {
+  const gate = currentNodeSecretsGate();
+  if (!gate.eligible) return;
+  const ctrl = ensureHotSecretsController();
+  const netId = currentNetworkId();
+  import('./runtime/node-secrets.js').then(({ reconcileNodeSecrets }) => reconcileNodeSecrets({
+    callCommHub,
+    nodeDir: nodeSecretsDir,
+    nodeId: NODE_ID,
+    networkId: netId,
+    warn,
+    onSecretChanged: ctrl ? (info) => ctrl.applyAfterPersist(info) : undefined,
+  })).catch(() => warn('[node-secrets] module unavailable'));
+}
+
+function triggerVaultGrantsReconcile(opts?: { updateBootStateOnSuccess?: boolean }): void {
+  const gate = currentNodeSecretsGate();
+  if (!gate.eligible) return;
+  if (!gate.secretGrantsCapable && !existsSync(join(nodeSecretsDir, 'vault-grants.json'))) return;
+  const ctrl = ensureHotSecretsController();
+  const netId = currentNetworkId();
+  import('./runtime/vault-grants.js').then(({ reconcileVaultGrants }) => reconcileVaultGrants({
+    callCommHub,
+    nodeDir: nodeSecretsDir,
+    nodeId: NODE_ID,
+    networkId: netId,
+    warn,
+    hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+    onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
+    onSecretChanged: ctrl ? async (info) => {
+      const act = await ctrl.applyAfterPersist(info);
+      if (info.key) {
+        seenVaultSecretKeys.add(info.key);
+        if (info.action === "put") {
+          knownRevokedSecretKeys.delete(info.key);
+          missingRespawnSecretKeys.delete(info.key);
+        } else if (info.action === "delete") {
+          knownRevokedSecretKeys.add(info.key);
+        }
+      }
+      return act;
+    } : undefined,
+  })).then(() => {
+    if (opts?.updateBootStateOnSuccess && vaultSyncBootState && vaultSyncBootState !== "synced") {
+      vaultSyncBootState = "synced";
+      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+    }
+  }).catch(() => warn('[vault-grants] module unavailable'));
+}
 let codexReceiptRecoveryInFlight: Promise<void> | null = null;
 async function codexFollowUpHubState(entry: OwnedFollowUpReceiptEntry) {
   try {
@@ -8417,9 +8541,9 @@ async function processTask(
       }
       if (hotSecretsController?.hasPending()) {
         const flushed = await hotSecretsController.flushPendingOnIdle().catch(() => false);
-        if (flushed && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
+        if (flushed && currentNodeSecretsGate().eligible) {
           await import('./runtime/vault-grants.js')
-            .then(({ flushPendingVaultGrantAcks }) => flushPendingVaultGrantAcks({ callCommHub, networkId: NETWORK_ID, nodeId: NODE_ID, warn }))
+            .then(({ flushPendingVaultGrantAcks }) => flushPendingVaultGrantAcks({ callCommHub, networkId: currentNetworkId(), nodeId: NODE_ID, warn }))
             .catch(() => {});
         }
       }
@@ -10440,36 +10564,9 @@ async function connectSSE() {
               // 仍 pending,门铃却没人听);连上后补拉一次,没有就是一次空拉。
               processRulesFileRequests(rulesFileDeps())
                 .catch((e: any) => warn(`[rules-file] connect catch-up failed: ${formatSafeErrorSummary(e, { redact: (text) => persistenceRedactor.redactText(text).text })}`));
-              if (nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
-                import('./runtime/node-secrets.js').then(({reconcileNodeSecrets})=>reconcileNodeSecrets({
-                  callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
-                  onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
-                })).catch(()=>warn('[node-secrets] module unavailable'));
-                if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
-                  import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
-                    callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
-                    hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
-                    onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
-                    onSecretChanged: hotSecretsController ? async (info) => {
-                      const act = await hotSecretsController.applyAfterPersist(info);
-                      if (info.key) {
-                        seenVaultSecretKeys.add(info.key);
-                        if (info.action === "put") {
-                          knownRevokedSecretKeys.delete(info.key);
-                          missingRespawnSecretKeys.delete(info.key);
-                        } else if (info.action === "delete") {
-                          knownRevokedSecretKeys.add(info.key);
-                        }
-                      }
-                      return act;
-                    } : undefined,
-                  })).then(() => {
-                    if (vaultSyncBootState && vaultSyncBootState !== "synced") {
-                      vaultSyncBootState = "synced";
-                      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
-                    }
-                  }).catch(()=>warn('[vault-grants] module unavailable'));
-                }
+              if (currentNodeSecretsGate().eligible) {
+                triggerNodeSecretsReconcile();
+                triggerVaultGrantsReconcile({ updateBootStateOnSuccess: true });
               }
               if (fileConfig.role === "host_supervisor") {
                 import('./runtime/scoped-secrets.js').then(({ reconcileScopedSecrets }) => reconcileScopedSecrets({
@@ -10762,39 +10859,20 @@ async function connectSSE() {
                 warn: (m: string) => warn(m),
               })).catch(() => warn("[daemon-provider] readback module unavailable"));
             }
-            if (ev.type === 'node_secrets' && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
-              import('./runtime/node-secrets.js').then(({reconcileNodeSecrets})=>reconcileNodeSecrets({
-                callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
-                onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
-              })).catch(()=>warn('[node-secrets] module unavailable'));
+            if (ev.type === 'node_secrets' && currentNodeSecretsGate().eligible) {
+              triggerNodeSecretsReconcile();
             }
-            if (ev.type === 'secret_grants_sync' && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
-              if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
-                import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
-                  callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
-                  hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
-                  onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
-                  onSecretChanged: hotSecretsController ? async (info) => {
-                    const act = await hotSecretsController.applyAfterPersist(info);
-                    if (info.key) {
-                      seenVaultSecretKeys.add(info.key);
-                      if (info.action === "put") {
-                        knownRevokedSecretKeys.delete(info.key);
-                        missingRespawnSecretKeys.delete(info.key);
-                      } else if (info.action === "delete") {
-                        knownRevokedSecretKeys.add(info.key);
-                      }
-                    }
-                    return act;
-                  } : undefined,
-                })).catch(()=>warn('[vault-grants] module unavailable'));
+            if (ev.type === 'secret_grants_sync' && currentNodeSecretsGate().eligible) {
+              triggerVaultGrantsReconcile();
+            }
+            if (ev.type === 'node_secrets_reload') {
+              const ctrl = ensureHotSecretsController();
+              if (ctrl) {
+                const reloadAction = ev.action === 'delete' ? 'delete' : 'put';
+                const reloadKey = typeof ev.key === 'string' ? ev.key : undefined;
+                ctrl.applyAfterPersist({ action: reloadAction, key: reloadKey })
+                  .catch(() => warn('[hot-secrets] reload doorbell failed'));
               }
-            }
-            if (ev.type === 'node_secrets_reload' && hotSecretsController) {
-              const reloadAction = ev.action === 'delete' ? 'delete' : 'put';
-              const reloadKey = typeof ev.key === 'string' ? ev.key : undefined;
-              hotSecretsController.applyAfterPersist({ action: reloadAction, key: reloadKey })
-                .catch(() => warn('[hot-secrets] reload doorbell failed'));
             }
             if (ev.type === 'scoped_secrets' && fileConfig.role === 'host_supervisor') {
               import('./runtime/scoped-secrets.js').then(({ reconcileScopedSecrets }) => reconcileScopedSecrets({
@@ -11000,28 +11078,37 @@ if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
 }
 
 // Validate token + show user/network info
+async function fetchAuthMeResponse(): Promise<any> {
+  if (!AUTH_TOKEN) return null;
+  return fetch(`${COMMHUB_URL}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
+    signal: AbortSignal.timeout(4_000),
+  }).then(r => r.json() as any).catch(() => null);
+}
 if (AUTH_TOKEN) {
   try {
-    const meRes = await fetch(`${COMMHUB_URL}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${AUTH_TOKEN}` },
-    }).then(r => r.json() as any).catch(() => null);
+    const meRes = await fetchAuthMeResponse();
     if (meRes?.ok && meRes.user) {
       log(`  user:    ${meRes.user.username} (${meRes.user.role})`);
+      const authMeNetId = extractAuthMeNetworkId(meRes);
+      if (authMeNetId) {
+        adoptHubNetworkId(authMeNetId, "/api/auth/me");
+      }
       if (meRes.current_network) {
         const netName = meRes.networks?.find((n: any) => n.network_id === meRes.current_network)?.network_name;
         log(`  network: ${netName || meRes.current_network}`);
       } else {
-        log(`  network: ${NETWORK_ID || "(global)"}`);
+        log(`  network: ${currentNetworkId() || "(global)"}`);
       }
     } else if (meRes?.ok === false) {
       // Token is a legacy global token, not a V3 user token — still valid
-      log(`  network: ${NETWORK_ID || "(global)"}`);
+      log(`  network: ${currentNetworkId() || "(global)"}`);
     } else {
       warn(`  token 验证失败 — 检查 token 是否有效。运行: anet login`);
     }
   } catch {
     // Server might not support /api/auth/me (old version) — continue anyway
-    log(`  network: ${NETWORK_ID || "(global)"}`);
+    log(`  network: ${currentNetworkId() || "(global)"}`);
   }
 } else {
   warn(`  未配置 token — agent 数据不隔离。运行: anet login`);
@@ -11304,6 +11391,28 @@ if (!startupRegisterResult.ok) {
   process.exit(0);
 }
 log("已注册到 CommHub");
+// #6178 — Legacy nodes lacking `config.network_id` (and without ANET_NETWORK_ID / global network_id):
+// if early `/api/auth/me` missed (e.g. transient startup outage before registerWithStartupRetry recovered)
+// and `register` response omitted `network_id`, perform a single bounded fallback probe (`/api/auth/me`
+// then `org_whoami`) before initial `report_status` and pre-start Vault sync.
+if (!currentNetworkId() && AUTH_TOKEN) {
+  const retryMeRes = await fetchAuthMeResponse();
+  const retryNetId = extractAuthMeNetworkId(retryMeRes);
+  if (retryNetId) {
+    adoptHubNetworkId(retryNetId, "/api/auth/me");
+  }
+}
+if (!currentNetworkId()) {
+  try {
+    const whoamiRes = await callCommHub("org_whoami", {}, 0);
+    const whoamiNetId = extractHubNetworkId(whoamiRes);
+    if (whoamiNetId) {
+      adoptHubNetworkId(whoamiNetId, "org_whoami");
+    }
+  } catch {
+    /* best-effort: older Hubs or unbound tokens may not support org_whoami */
+  }
+}
 // Independent explicit directory/fork previews; directory-only never probes or
 // starts a launcher. Ordinary daemons do not poll either source queue.
 // 🔴 能力上报与实际拉起 worker 用**同一份** sourceCapabilities 结果：
@@ -11415,13 +11524,13 @@ if (fileConfig.role !== "host_supervisor") {
     void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
   }
 }
+const prestartSecretsGate = currentNodeSecretsGate();
 if (
-  nodeSecretsDir
-  && fileConfig.node_id
-  && fileConfig.network_id
+  prestartSecretsGate.eligible
   && fileConfig.role !== "host_supervisor"
-  && (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, "vault-grants.json")))
+  && (prestartSecretsGate.secretGrantsCapable || existsSync(join(nodeSecretsDir, "vault-grants.json")))
 ) {
+  const prestartHotCtrl = ensureHotSecretsController();
   const prestartTimeoutMs = Number(process.env.ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS);
   const effectivePrestartTimeoutMs = Number.isFinite(prestartTimeoutMs) && prestartTimeoutMs > 0 ? prestartTimeoutMs : 4_000;
   const tPrestart = Date.now();
@@ -11453,27 +11562,27 @@ if (
       callCommHub,
       nodeDir: nodeSecretsDir,
       nodeId: NODE_ID,
-      networkId: NETWORK_ID,
+      networkId: currentNetworkId(),
       warn,
       timeoutMs: effectivePrestartTimeoutMs,
       hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
       onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
-      onSecretChanged: hotSecretsController
+      onSecretChanged: prestartHotCtrl
         ? async (info) => {
             // Repro JA/JB: Once pre-start phase ends (timeout or any runtime spawn begins),
             // NEVER report pre-start `hot_applied`; fall back to live `applyAfterPersist`.
             const act = preStartRuntimePhase
-              ? await hotSecretsController.applyBeforeRuntimeStart(info, {
+              ? await prestartHotCtrl.applyBeforeRuntimeStart(info, {
                   liveOrphanChildren: countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
                 })
-              : await hotSecretsController.applyAfterPersist(info);
+              : await prestartHotCtrl.applyAfterPersist(info);
             recordPrestartSecretState(info);
             return act;
           }
         : undefined,
-      onSecretChangedAfterTimeout: hotSecretsController
+      onSecretChangedAfterTimeout: prestartHotCtrl
         ? async (info) => {
-            const act = await hotSecretsController.applyAfterPersist(info);
+            const act = await prestartHotCtrl.applyAfterPersist(info);
             recordPrestartSecretState(info);
             return act;
           }
@@ -11509,6 +11618,7 @@ if (
 } else {
   preStartRuntimePhase = false;
 }
+startupInitialSyncPhaseCompleted = true;
 
 // Subscribe before the human TUI starts. Lazy-on-first-task attachment can
 // miss the TUI's turn/started notification; relying on thread/read to recover

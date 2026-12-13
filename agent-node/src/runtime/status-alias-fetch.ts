@@ -26,7 +26,8 @@ export type StatusAliasFetcherOptions = {
   hubUrl: string;
   /** Read on every request: the node's token can be refreshed while it runs. */
   token?: () => string | undefined;
-  networkId?: string;
+  /** String or dynamic getter (legacy nodes may adopt Hub-authoritative network_id at runtime). */
+  networkId?: string | (() => string | undefined);
   timeoutMs?: number;
   probeTtlMs?: number;
   fetchImpl?: typeof fetch;
@@ -68,7 +69,8 @@ export function createStatusAliasFetcher(opts: StatusAliasFetcherOptions): (node
   }
 
   const statusUrl = (extra: string) => {
-    const params = [opts.networkId ? `network_id=${encodeURIComponent(opts.networkId)}` : "", extra].filter(Boolean).join("&");
+    const netId = typeof opts.networkId === "function" ? opts.networkId() : opts.networkId;
+    const params = [netId ? `network_id=${encodeURIComponent(netId)}` : "", extra].filter(Boolean).join("&");
     return `${opts.hubUrl}/api/status${params ? `?${params}` : ""}`;
   };
 
