@@ -6,6 +6,7 @@ import { hostSupervisorIdentityRows } from "./host-supervisor-identity.js";
 import { buildServeErrorResponse } from "./serve-error.js";
 import { sanitizeRuntimeReadiness } from "./runtime-readiness.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
+import { sanitizeCodexQuotaForSnapshot, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
 import { extractSanitizedContextUsage, type ContextUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
@@ -6504,7 +6505,7 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, worktreeMetaByNode } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, worktreeMetaByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
@@ -6512,6 +6513,7 @@ return Bun.serve({
         const agyLoginCap = new Set<string>();
         const agyState = new Map<string, "logged_in" | "needs_login" | "unknown">();
         const quotas = new Map<string, AgyQuotaSnapshot>();
+        const codexQuotas = new Map<string, CodexQuotaSnapshot>();
         const opencodeUsages = new Map<string, ContextUsageSnapshot>();
         const codexLoginCap = new Set<string>();
         const codexState = new Map<string, CodexLoginState>();
@@ -6534,6 +6536,8 @@ return Bun.serve({
                 }
                 const quota = sanitizeAgyQuota(snap?.agy_quota);
                 if (quota) quotas.set(r.node_id, quota);
+                const codexQuota = sanitizeCodexQuotaForSnapshot(snap);
+                if (codexQuota) codexQuotas.set(r.node_id, codexQuota);
                 const ocUsage = extractSanitizedContextUsage(snap);
                 if (ocUsage) opencodeUsages.set(r.node_id, ocUsage);
                 const codexProj = sanitizeCodexLoginProjection(snap);
@@ -6546,7 +6550,7 @@ return Bun.serve({
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, worktreeMetaByNode: worktreeMeta };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, worktreeMetaByNode: worktreeMeta };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -6645,6 +6649,8 @@ return Bun.serve({
           ...degradedField(s.network_id, s.alias),
           // #6022 — Antigravity weekly & 5h quota snapshot (sanitized; omitted when absent so non-agy / legacy rows stay byte-stable).
           ...(s.node_id && agyQuotaByNode.has(s.node_id) ? { agy_quota: agyQuotaByNode.get(s.node_id)! } : {}),
+          // #5937 / #6162 — Codex 5h & weekly quota snapshot (sanitized; omitted when absent so non-codex / legacy rows keep GOLDEN_RESPONSE_KEYS.statusSession).
+          ...(s.node_id && codexQuotaByNode.has(s.node_id) ? { codex_quota: codexQuotaByNode.get(s.node_id)! } : {}),
           // #6046 — Runtime session usage & context snapshot (sanitized; omitted when absent so legacy rows keep GOLDEN_RESPONSE_KEYS.statusSession).
           // Projects both runtime-agnostic `context_usage` and back-compat `opencode_usage`.
           ...(s.node_id && opencodeUsageByNode.has(s.node_id)
@@ -8794,6 +8800,7 @@ return Bun.serve({
         ...(() => {
           const codexProj = sanitizeCodexLoginProjection(snapshot);
           const codexCat = projectCodexCatalog(snapshot);
+          const codexQuota = sanitizeCodexQuotaForSnapshot(snapshot);
           return {
             ...(codexProj.codex_login_capable === true ? { codex_login_capable: true } : {}),
             ...(codexProj.codex_login_state ? { codex_login_state: codexProj.codex_login_state } : {}),
@@ -8801,6 +8808,7 @@ return Bun.serve({
             ...(codexCat.codex_models ? { codex_models: codexCat.codex_models } : {}),
             ...(codexCat.codex_model_efforts ? { codex_model_efforts: codexCat.codex_model_efforts } : {}),
             ...(codexCat.codex_hot_config_capable === true ? { codex_hot_config_capable: true } : {}),
+            ...(codexQuota ? { codex_quota: codexQuota } : {}),
           };
         })(),
         ...sanitizeWorktreeMetadata(snapshot, { includeSourceRepo: canViewSourceRepo }),
@@ -9625,6 +9633,8 @@ return Bun.serve({
           ...projectCodexCatalog(parsedSnapshot, { light }),
           // #6022 —— agy 周额度与 5 小时剩余额度（严格白名单净化；非 agy 或老节点为 null）
           agy_quota: sanitizeAgyQuota(parsedSnapshot?.agy_quota),
+          // #5937 / #6162 —— Codex 5 小时与周额度（严格白名单净化；needs_login / 非 codex / 老节点为 null；full 与 light=1 均保留）
+          codex_quota: sanitizeCodexQuotaForSnapshot(parsedSnapshot),
           // #6046 —— 会话上下文与用量快照（严格白名单净化；纯计数无正文/凭据，老节点为 null；
           // context_usage 为跨运行时通用字段，opencode_usage 保留向后兼容）
           ...(() => {

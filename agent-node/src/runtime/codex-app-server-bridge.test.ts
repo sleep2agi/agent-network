@@ -897,6 +897,25 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
       partialReplyText: "",
     }]);
   });
+
+  test("#5937 forwards account/rateLimits/updated server notifications as rate_limits_updated", async () => {
+    const received: unknown[] = [];
+    bridge.on("rate_limits_updated", (params) => received.push(params));
+    const payload = {
+      rateLimits: {
+        limitId: "codex",
+        primary: { usedPercent: 31, windowDurationMins: 300, resetsAt: 1_797_174_000 },
+        secondary: { usedPercent: 62, windowDurationMins: 10080, resetsAt: 1_797_724_800 },
+      },
+    };
+    app.broadcast({
+      jsonrpc: "2.0",
+      method: "account/rateLimits/updated",
+      params: payload,
+    });
+    await tick(10);
+    expect(received).toEqual([payload]);
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────────────
