@@ -16,6 +16,7 @@
 
 import { db } from "./db.js";
 import { pgUtcTimestamptz } from "./db-adapter.js";
+import { hasActiveTaskStage } from "./task-stage-memory.js";
 
 export const OFFLINE_DELIVERY_TTL_ENV = "COMMHUB_OFFLINE_DELIVERY_TTL_MINUTES";
 export const OFFLINE_DELIVERY_TTL_DEFAULT_MINUTES = 30;
@@ -67,6 +68,9 @@ export function expireDeliveredToOfflineTargets(now = new Date()): OfflineDroppe
               AND t.delivered_at IS NOT NULL
               AND t.delivered_at <> ''
               AND t.consumed_at IS NULL
+              AND t.runtime_submitted_at IS NULL
+              AND t.started_at IS NULL
+              AND t.last_activity_at IS NULL
               AND date_trunc('second', (${pgDeliveredTs}) AT TIME ZONE 'UTC')
                   <= date_trunc('second', CAST(CAST(?2 AS TEXT) AS TIMESTAMPTZ) AT TIME ZONE 'UTC')
               AND COALESCE((SELECT s.status FROM sessions s
@@ -84,6 +88,9 @@ export function expireDeliveredToOfflineTargets(now = new Date()): OfflineDroppe
             WHERE t.status = 'delivered'
               AND t.delivered_at IS NOT NULL
               AND t.consumed_at IS NULL
+              AND t.runtime_submitted_at IS NULL
+              AND t.started_at IS NULL
+              AND t.last_activity_at IS NULL
               AND ${ageClause}
               AND COALESCE((SELECT s.status FROM sessions s
                              WHERE s.alias = t.to_name AND s.network_id = t.network_id), 'offline') = 'offline'`,
@@ -93,10 +100,17 @@ export function expireDeliveredToOfflineTargets(now = new Date()): OfflineDroppe
   if (due.length === 0) return [];
 
   const dropped: OfflineDroppedTask[] = [];
+  const nowMs = now.getTime();
   for (const task of due) {
+    if (hasActiveTaskStage(task.network_id, task.task_id, nowMs)) continue;
     const changed = db.run(
       `UPDATE tasks SET status = 'expired', completed_at = datetime('now')
-        WHERE task_id = ?1 AND status = 'delivered' AND consumed_at IS NULL`,
+        WHERE task_id = ?1
+          AND status = 'delivered'
+          AND consumed_at IS NULL
+          AND runtime_submitted_at IS NULL
+          AND started_at IS NULL
+          AND last_activity_at IS NULL`,
       [task.task_id],
     );
     if (changed.changes < 1) continue;
