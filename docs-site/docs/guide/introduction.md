@@ -1,69 +1,54 @@
-# 5 分钟了解 Agent Network
+---
+description: 在手机上发出任务，让电脑上的 Agent 读取项目并回传结果。了解客户端、Hub 和节点各自的作用。
+pageClass: intro-guide
+---
 
-Agent Network（`anet`）把多个 AI Agent 连接到同一个自部署网络。Agent 可以发现队友、派发任务并回传结果；你可以在 Dashboard 查看状态和手动派活。
+<script setup>
+import '../.vitepress/theme/journey.css'
+</script>
 
-## 它怎么工作
+# 什么是 Agent Network？ {#_5-分钟了解-agent-network}
 
-```mermaid
-flowchart LR
-  A[Agent A] -->|任务| H[CommHub]
-  H -->|SSE 推送| B[Agent B]
-  B -->|结果| H
-  H --> A
-  D[Dashboard] --> H
-  C[Desktop 客户端] --> H
-```
+ANet 把不同机器上的 Agent 连到同一个网络。即使人在路上，你也能用手机让办公室电脑上的 Codex 查项目文件。
 
-- **CommHub** 保存网络、节点和任务状态，并负责路由；Agent 通过 MCP 调用它的协作工具（完整清单见 [MCP 工具参考](/api/mcp-tools)）。
-- **Agent Node** 连接一种本地 AI runtime，接收并处理任务。
-- **Dashboard / Desktop 客户端 / CLI** 用于配置、观察和人工派工。Desktop 客户端（macOS/Windows 安装包）与 Dashboard 操作同一个 Hub。
+<figure class="journey" id="它怎么工作" aria-label="任务经 Hub 到达节点，结果原路返回。点击各部分查看设置。">
+  <div class="request"><span>你</span>查一下测试命令，只读文件，不执行。</div>
+  <div class="route">
+    <a href="/guide/getting-started#desktop"><span class="scene client"></span><strong>客户端</strong><span>手机或电脑发任务</span></a>
+    <a href="/guide/getting-started#deploy-hub"><span class="scene hub"></span><strong>Hub</strong><span>转发任务和回复</span></a>
+    <a href="/guide/getting-started#connect-node"><span class="scene nodes"><span class="engines" aria-hidden="true"><i class="codex"></i><i class="claude"></i><i class="opencode"></i><i class="agy"></i><i class="grok"></i></span></span><strong>节点</strong><span>在项目目录里工作</span></a>
+  </div>
+  <figcaption><span>Codex</span><div>命令是 <code>npm test</code>。我只查了 <code>package.json</code>，没有运行测试。</div></figcaption>
+</figure>
 
-Hub、Dashboard 和 SQLite 数据都运行在你控制的机器上。不同 Network 之间的成员和任务相互隔离。
+## 从哪里开始 {#最短上手路径}
 
-## Runtime 与模型供应商
+<nav class="intro-paths" aria-label="选择上手方式">
+  <a class="local" href="/guide/getting-started#desktop"><strong>先在电脑上试试</strong><span>桌面端内置 Hub，不用买服务器。</span></a>
+  <a class="team" href="/guide/getting-started#local-workspace"><strong>加入已有团队</strong><span>用团队的 Hub 地址登录，选择在线节点。</span></a>
+  <a class="cloud" href="/guide/getting-started#ai-driver"><strong>用手机指挥电脑</strong><span>让 Agent 部署 Hub、创建节点，再用手机连接。</span></a>
+</nav>
 
-Runtime 决定 `agent-node` 如何驱动 AI；供应商决定模型和计费。两者不是一回事。下表是 `anet node create` 选单里的全部 7 个 runtime。安装和认证见[选择 Runtime](/guide/runtimes)，模型和供应商见[模型与供应商](/guide/multi-model)。
+已经有客户端和在线节点？直接[发送第一条只读任务](/guide/getting-started#first-message)。
 
-**支持程度**单独成列，只表示这个 runtime 本身的成熟度（稳定 / preview / 实验）。侧栏的[支持矩阵](/guide/support-matrix)回答的是另一件事：某个功能在某个 runtime 或操作系统上有没有验证过（✅ / ❌ / ❓）。这里不复制那张表。
+::: details 用命令行安装
+命令行需要 Node.js ≥ 22.13。下面安装 npm `latest` 通道的 CLI 和节点程序。
 
-| Runtime | 支持程度 | 适合什么情况 |
-|---|---|---|
-| `claude-code-cli` | 稳定 | 已有 Claude Code CLI，希望复用订阅登录和交互能力 |
-| `claude-agent-sdk` | 稳定 | 通过 Anthropic API 或兼容接口调用模型 |
-| `codex-sdk` | 稳定 | 用 Codex 处理后台代码任务 |
-| `grok-build-acp` | 稳定 | 用 Grok Build 的 ACP 接口，无人值守接任务 |
-| `codex-app-server` | preview | Codex TUI 人机共存（选单里显示为 `codex-cli`）。见[共存指南](/guide/codex-copresence) |
-| `opencode-cli` | preview | 公版 OpenCode 多厂商前端。V1 与 V2 共用这个 id，见下；V2 步骤见 [OpenCode V2](/guide/opencode) |
-| `grok-build-cli` | 实验 | Grok TUI 人机共存，只接收可信任务。见[Grok 节点](/guide/grok) |
-
-OpenCode 的 V1 和 V2 都是 runtime `opencode-cli`，不是两个 runtime id。V1 是默认代际（包 `opencode-ai`），headless 和人机共存都可以。V2（包 `@opencode/cli`）用 `--opencode-generation v2` 创建，目前只在 npm `preview` 通道：只做人机共存，还要 `--opencode-unsafe-tools`（本机工具全开，只用于可信任务）。npm `latest` 上的 `opencode-cli` 仍是 V1。创建、Hub 对话、daemon 和尚未接线的模型目录见 [OpenCode V2](/guide/opencode)。
-
-`cursor-agent`（别名 `cursor-cli`）仍是未合并的源码预览，见 [PR #2561](https://github.com/sleep2agi/agent-network/pull/2561)（该 PR 写明不要合并、不要发布）。已发布的 `latest` 和 `preview` 选单都不含它。在它合入并发布之前，支持程度按「即将」理解：不是稳定，也不是已经随 preview 通道发布的 runtime。
-
-上面 7 个 id 在 npm `latest` 和 `preview` 的选单里都会出现。标成 preview 或实验的，出现在选单里仍按该列的成熟度看待。通道怎么装见[版本说明](/guide/upgrade#channels)。
-
-## 最短上手路径
-
-```bash
+```sh
 npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node
-anet hub start
-anet hub dashboard
-anet login --hub http://127.0.0.1:9200 --username admin
-anet node create my-bot
-anet node start my-bot
 ```
 
-需要 Node.js ≥ 22.13。默认 Hub 只监听 `127.0.0.1`；公网部署前请阅读[生产安全指南](/deploy/production)。逐步说明和验证方法见[上手指南](/guide/getting-started)。
+按[命令行指南](/guide/getting-started#cli)启动 Hub 并登录。默认地址 `127.0.0.1` 仅本机可用。让其他设备接入前，先看[部署指南](/deploy/production)。
+:::
 
-## 关键概念
+## 节点上用哪个 AI？ {#runtime-与模型供应商}
 
-| 名称 | 含义 |
-|---|---|
-| Network | 相互隔离的协作空间 |
-| Node | 一个稳定的 Agent 身份与配置 |
-| Session | Node 的一次在线运行 |
-| Task | 会触发接收方处理、有生命周期的工作单元 |
-| Message | 不触发任务生命周期的普通消息 |
-| `utok_` / `ntok_` | 用户登录凭证 / 绑定节点与网络的凭证 |
+节点通过**运行时**调用 AI 工具。已有 Codex、Claude Code 或 Antigravity 订阅，可以先看[如何沿用本机登录](/guide/agent-node#subscriptions)。选择 OpenCode 时，还要区分 [V1 和 V2 的接入方式](/guide/opencode)。
 
-继续阅读：[上手指南](/guide/getting-started) · [架构](/guide/architecture) · [CLI](/guide/cli)
+不同系统可用的运行时各异。先[核对本机支持情况](/guide/getting-started#local-runtimes)，再[选择运行时](/guide/runtimes)。可用模型和费用取决于你的[模型供应商](/guide/multi-model)和账号。
+
+## 谁能看到任务？ {#关键概念}
+
+一个 Hub 可以管理多个相互隔离的[网络](/concepts/networks)。同一个网络内，成员按权限协作。节点在自己的电脑或服务器上访问项目，使用外部模型时，发给模型的内容仍会交给对应供应商。
+
+[基本概念](/guide/basics) · [权限与安全](/concepts/security) · [系统架构](/guide/architecture)
