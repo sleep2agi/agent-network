@@ -1,0 +1,3 @@
+请在我授权的云服务器上部署 Agent Network Hub，供手机、电脑和各地的节点连接。
+先确认目标主机、域名和现有服务。按 https://www.anet.sh/guide/install 和 https://www.anet.sh/deploy/production 配置常驻服务、HTTPS 和备份。保留已有数据，禁止直接暴露 9200 和 3000 端口。
+登录和改密让我在本机完成，别在对话里输出凭据。检查 HTTPS 健康状态，返回 Hub 地址和验证结果。

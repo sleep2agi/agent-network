@@ -53,7 +53,7 @@ Stop the previous process before changing runtimes. Do not connect two different
 
 ### Use an existing subscription {#subscriptions}
 
-For a Codex or Antigravity (AGY) node, choose the official account option and complete the provider's sign-in on the machine that runs the node. Check which account is active before sending a task. Usage counts against that account's plan, subject to its model access and limits.
+Sign in to the official tool on the machine running the node. Use [Codex with ChatGPT](https://developers.openai.com/codex/auth/), [Antigravity (AGY) with Google](https://antigravity.google/pricing/) or the [Claude Code CLI with your Claude account](https://code.claude.com/docs/en/authentication). Check which account is active before sending a task. Usage counts against that account's plan, subject to its model access and limits.
 
 A custom API provider bills separately. You can use a team project key for tools on the same node without sharing your personal login.
 

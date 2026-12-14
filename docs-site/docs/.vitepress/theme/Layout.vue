@@ -15,7 +15,7 @@ const docGroup = computed(() => {
   const groups = theme.value.sidebar
   if (Array.isArray(groups)) return groups.find(group => group.items?.some(item => item.link === path))
 })
-// Keep both paths readable in the static HTML. Reveal a deep-linked step
+// Keep all setup paths readable in the static HTML. Reveal a deep-linked step
 // synchronously, before VitePress measures the target for hash navigation.
 function showSetupPath() {
   if (frontmatter.value.pageClass !== 'first-agent') return
@@ -23,7 +23,7 @@ function showSetupPath() {
   if (!nav) return
   const target = document.getElementById(hash.value.slice(1))
   const selected = target?.closest<HTMLElement>('[data-setup]')?.dataset.setup
-  const path = selected ?? (hash.value ? nav.dataset.active : null) ?? 'desktop'
+  const path = selected ?? (hash.value ? nav.dataset.active : null) ?? 'ai-driver'
   // The browser may already have scrolled to the fully expanded static page.
   // Realign once after folding the other route, without resetting later scrolls.
   if (!nav.dataset.active && target && nav.closest('.vp-doc')?.contains(target)) {

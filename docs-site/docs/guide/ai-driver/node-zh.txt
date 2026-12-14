@@ -1,0 +1,3 @@
+请在这台机器上为我的项目创建一个 Agent Network 节点，连接我指定的 Hub。
+先确认 Hub 地址、项目目录、节点名称和运行时，检查是否已有同名节点。按 https://www.anet.sh/guide/install 和 https://www.anet.sh/guide/agent-node 安装、创建并启动节点。
+优先用本机已登录的官方工具。需要授权时让我在本机完成，不要索取或输出密钥。确认节点在线，告诉我从手机发给谁、怎样验证回复。
