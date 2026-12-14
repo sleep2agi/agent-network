@@ -1,36 +1,33 @@
 <p align="center">
   <a href="https://www.anet.sh/en/">
     <picture>
-      <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/mobile-en-dark.webp">
-      <source media="(max-width: 600px)" srcset="docs/assets/readme/mobile-en-light.webp">
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/network-en-dark.webp">
-      <img width="100%" src="docs/assets/readme/network-en-light.webp" alt="Agent Network · Enterprise-grade multi-agent collaboration. Connect your phone and desktop through the Hub to Codex, Claude Code, AGY, OpenCode and Grok.">
+      <source media="(max-width: 600px)" srcset="docs/assets/readme/diagram-en-small.webp">
+      <img width="100%" src="docs/assets/readme/diagram-en.webp" alt="Desktop, mobile, web and CLI clients reach a self-hosted Hub. Each laptop or server runs an anet daemon for Claude Code, Codex, AGY, OpenCode and Grok nodes.">
     </picture>
   </a>
 </p>
 
-<p align="center">
-  <strong><a href="https://www.anet.sh/en/download">Download</a> · <a href="#quick-start">Start</a> · <a href="https://www.anet.sh/en/guide/getting-started">Docs</a> · <a href="./README.zh-CN.md" title="简体中文">中文</a></strong>
-</p>
-
-Send **“Fix the login timeout”** from your phone. Codex finds the bug on Linux, Claude Code patches it on a Mac, and OpenCode tests it on Windows. Open the same conversation on desktop to review the result.
+<p align="center"><strong>Agent Network</strong><br><sub>Enterprise-grade multi-agent collaboration</sub></p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
-    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network desktop workspace with online nodes and their shared conversation">
-  </picture>
+  <a href="https://www.anet.sh/en/download"><img src="docs/assets/readme/download-en.svg" width="122" height="46" alt="Download"></a>
+  <a href="#quick-start"><img src="docs/assets/readme/start-en.svg" width="122" height="46" alt="Quick start"></a>
+  <a href="https://www.anet.sh/en/guide/getting-started"><img src="docs/assets/readme/docs-en.svg" width="122" height="46" alt="Docs"></a>
+  <a href="./README.zh-CN.md"><img src="docs/assets/readme/language-en.svg" width="122" height="46" alt="中文"></a>
 </p>
 
 ## Quick start
 
-**Start with [AI Driver](https://www.anet.sh/en/guide/getting-started#ai-driver).** Give the two linked tasks to any agent that can run commands on the target machines. Complete account sign-ins yourself.
+**[AI Driver](https://www.anet.sh/en/guide/getting-started#ai-driver)** · Copy this task into any agent with terminal access to your machines.
 
-1. **[Deploy the Hub](https://www.anet.sh/en/guide/getting-started#deploy-hub)** on a cloud server such as Alibaba Cloud. Keep the HTTPS address. Skip this step if you already have a Hub.
-2. **[Create a node](https://www.anet.sh/en/guide/getting-started#connect-node)** on the laptop or server with your project. Connect it to that Hub and verify it’s online.
-3. **[Download the app](https://www.anet.sh/en/download)** and sign in to the same Hub on your phone or desktop. Pick the node and send your first task.
+```text
+Set up Agent Network using https://www.anet.sh/en/guide/getting-started#ai-driver
+Confirm my server and project. Reuse my Hub or deploy one if needed.
+Create a node, verify it’s online, then tell me how to send a task from my phone.
+Let me sign in locally. Keep credentials out of chat.
+```
 
-On a single computer, try the built-in Hub in the [desktop app’s local workspace](https://www.anet.sh/en/guide/getting-started#desktop).
+Already have a Hub? [Create a node](https://www.anet.sh/en/guide/getting-started#connect-node). Otherwise [deploy a Hub](https://www.anet.sh/en/guide/getting-started#deploy-hub) on a cloud server or use the [desktop app’s built-in Hub](https://www.anet.sh/en/guide/getting-started#desktop).
 
 <details>
 <summary><strong>Install the CLI on a server</strong></summary>
@@ -82,6 +79,18 @@ See [Codex TUI Co-Presence](https://anet.sh/en/guide/codex-copresence), [OpenCod
 
 ## Inside the workspace
 
+Ask from your phone, **“Fix the login timeout.”** Codex diagnoses the bug on a server, Claude Code patches it on a laptop and OpenCode sends the test results back to the same conversation.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
+    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network desktop workspace with online nodes and their shared conversation">
+  </picture>
+</p>
+
+<details>
+<summary>See the task board, model settings, project files and team rules</summary>
+
 <table>
   <tr>
     <td width="50%">
@@ -117,6 +126,8 @@ See [Codex TUI Co-Presence](https://anet.sh/en/guide/codex-copresence), [OpenCod
   </tr>
 </table>
 
+</details>
+
 <details>
 <summary>View the 3D Legion and live network topology</summary>
 
@@ -135,10 +146,6 @@ See [Codex TUI Co-Presence](https://anet.sh/en/guide/codex-copresence), [OpenCod
 | Follow up away from your desk | Use the mobile client or connect [Feishu](https://www.anet.sh/en/guide/feishu) to receive updates. |
 
 ## Architecture
-
-<div align="center">
-  <img width="100%" alt="Desktop, mobile, web and CLI clients connect to a self-hosted Hub that routes tasks and replies between agents. Each machine runs its own anet daemon." src="docs/assets/readme/architecture-en.webp" />
-</div>
 
 The **Hub** routes messages and tracks tasks. Each machine runs an **`anet daemon`** to start and stop nodes. Each **agent node** runs a coding tool, receives work over SSE and uses [MCP tools](https://www.anet.sh/en/api/mcp-tools) to find teammates, assign tasks and reply.
 
