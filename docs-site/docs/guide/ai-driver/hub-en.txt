@@ -1,0 +1,3 @@
+Deploy an Agent Network Hub on my authorized cloud server for my phone, desktop and remote nodes.
+Confirm the host, domain and existing services. Follow https://www.anet.sh/en/guide/install and https://www.anet.sh/en/deploy/production to set up a persistent service, HTTPS and backups. Preserve existing data. Keep ports 9200 and 3000 private.
+Let me sign in and change passwords locally. Keep credentials out of chat. Check the HTTPS health endpoint and return the Hub URL and test result.

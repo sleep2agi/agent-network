@@ -1,10 +1,10 @@
 ---
-description: Connect a coding agent in the desktop app or CLI, send a read-only task and verify the result.
+description: Give an agent two tasks to deploy the Hub and create a node. Verify it from your phone.
 pageClass: first-agent
 searchIntro: |
   # Getting started · Quick start {#start}
 
-  Create your first agent on the desktop or command line.
+  AI Driver, deploy a Hub, create a node, desktop app, command line.
 outline: [2, 3]
 ---
 
@@ -13,13 +13,36 @@ outline: [2, 3]
 
 # Your First Node in 10 Minutes
 
-Ask an agent to find your project’s tests and tell you how to run them. Choose one setup path.
+Use any agent that can run commands on the target machine. Give it the two tasks below and complete any account sign-ins yourself.
 
 <div class="setup">
 <nav class="start-paths" id="start" aria-label="Choose a setup path">
+  <a href="#ai-driver"><strong>AI Driver</strong><span>Recommended</span></a>
   <a href="#desktop"><strong>Desktop app</strong><span>Built-in Hub</span></a>
   <a href="#cli"><strong>Command line</strong><span>Standalone Hub</span></a>
 </nav>
+
+<section data-setup="ai-driver" aria-labelledby="ai-driver">
+
+## AI Driver {#ai-driver}
+
+### Deploy the Hub {#deploy-hub}
+
+Already have a Hub? [Skip to the node](#connect-node). Otherwise give this task to an agent with access to your cloud server.
+
+<<< @/guide/ai-driver/hub-en.txt{text}
+
+### Create a node {#connect-node}
+
+Open the project on the computer or server that will run the node. Give your agent the Hub URL from the first step and this task.
+
+<<< @/guide/ai-driver/node-en.txt{text}
+
+### Send a task from your phone {#connect-client}
+
+[Download the app](/en/download), sign in to the same Hub and select the online node. Send the [sample message](#first-message) below. You can continue the conversation on desktop.
+
+</section>
 
 <section data-setup="desktop" aria-labelledby="desktop">
 

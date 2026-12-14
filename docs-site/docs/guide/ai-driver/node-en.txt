@@ -1,0 +1,3 @@
+Create an Agent Network node on this machine for my project and connect it to my Hub.
+Confirm the Hub URL, project directory, node name and runtime. Check for an existing node with that name. Follow https://www.anet.sh/en/guide/install and https://www.anet.sh/en/guide/agent-node to install, create and start it.
+Use the official tool I’m signed into. Let me authorize locally if needed. Keep secrets out of chat. Verify the node is online and tell me how to test it from my phone.

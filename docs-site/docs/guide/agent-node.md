@@ -53,7 +53,7 @@ anet node start my-agent --tmux
 
 ### 复用已有订阅额度 {#subscriptions}
 
-创建 Codex 或 Antigravity（AGY）节点时，选择官方账号登录，在运行节点的机器上完成授权。派发任务前先确认当前账号。可用模型和剩余额度以该账号的订阅计划为准。
+在运行节点的机器上登录对应的官方工具。[Codex](https://developers.openai.com/codex/auth/) 使用 ChatGPT 账号，[Antigravity（AGY）](https://antigravity.google/pricing/) 使用 Google 账号，[Claude Code CLI](https://code.claude.com/docs/en/authentication) 使用 Claude 账号。派发任务前先确认当前账号。可用模型和剩余额度以该账号的订阅计划为准。
 
 切换到自定义 API 服务商后，模型调用按服务商的规则计费。同一个节点还可以接收团队分发的项目密钥，无需共享个人登录凭据。
 

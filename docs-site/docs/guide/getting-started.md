@@ -1,10 +1,10 @@
 ---
-description: 选择桌面应用或命令行，连接第一个编程 Agent，发出一条只读任务并检查回复。
+description: 把部署 Hub 和创建节点交给 Agent，再用手机发出第一条任务。
 pageClass: first-agent
 searchIntro: |
   # 快速上手 · 入门指南 {#start}
 
-  新手 开始使用 新建节点 第一个 Agent
+  AI Driver 部署 Hub 创建节点 桌面应用 命令行 新建节点 第一个 Agent
 outline: [2, 3]
 ---
 
@@ -13,13 +13,36 @@ outline: [2, 3]
 
 # 10 分钟跑通第一个节点
 
-让 Agent 找到项目的测试入口，回复文件名和运行命令。选择一种接入方式即可。
+推荐把下面两段任务交给任意能在目标机器上执行命令的 Agent。它负责部署和验证，你只需确认目标并完成账号授权。
 
 <div class="setup">
 <nav class="start-paths" id="start" aria-label="选择接入方式">
+  <a href="#ai-driver"><strong>AI Driver</strong><span>推荐 · 交给 Agent</span></a>
   <a href="#desktop"><strong>桌面应用</strong><span>使用内置 Hub</span></a>
   <a href="#cli"><strong>命令行</strong><span>独立部署 Hub</span></a>
 </nav>
+
+<section data-setup="ai-driver" aria-labelledby="ai-driver">
+
+## AI Driver {#ai-driver}
+
+### 部署 Hub {#deploy-hub}
+
+已有 Hub 可以[直接创建节点](#connect-node)。否则，复制这段任务给能操作阿里云等云服务器的 Agent。
+
+<<< @/guide/ai-driver/hub-zh.txt{text}
+
+### 创建节点 {#connect-node}
+
+在要运行节点的电脑或服务器上打开项目。把上一步得到的 Hub 地址和这段任务一起交给 Agent。
+
+<<< @/guide/ai-driver/node-zh.txt{text}
+
+### 用手机发任务 {#connect-client}
+
+[下载客户端](/download)，登录同一个 Hub，选中刚上线的节点，发出下方的[示例任务](#first-message)。电脑上也能接着聊。
+
+</section>
 
 <section data-setup="desktop" aria-labelledby="desktop">
 
