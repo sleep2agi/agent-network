@@ -179,7 +179,7 @@ function tryDemo() {
               </g>
             </svg>
             <div class="operator">
-              <img src="/network/operator.webp" width="480" height="480" alt="" fetchpriority="high">
+              <img src="/network/client.webp" width="480" height="480" alt="" fetchpriority="high">
               <b>{{ tr('手机 · 电脑', 'Phone · Desktop') }}</b>
             </div>
             <div class="hub">
