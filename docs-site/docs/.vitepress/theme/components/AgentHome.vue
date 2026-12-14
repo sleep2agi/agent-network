@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useData } from 'vitepress'
 import claudeCode from '../marks/claudecode-color.svg?inline'
 import codex from '../marks/codex-color.svg?inline'
@@ -50,6 +50,38 @@ const capabilities = computed(() => [
   },
 ])
 const step = ref(0)
+const traces = [
+  'M104 110V172L249 252',
+  'M508 74V122L393 186',
+  'M534 315V266L469 230 403 267',
+]
+const runtimeGuides = {
+  'Claude Code': '/guide/runtimes#claude-code-cli',
+  Codex: '/guide/runtimes#codex-sdk',
+  OpenCode: '/guide/opencode',
+  Grok: '/guide/grok',
+  Antigravity: '/guide/agent-node#subscriptions',
+}
+const playing = ref(false)
+let playback: number | undefined
+function stop() {
+  window.clearInterval(playback)
+  playing.value = false
+}
+function select(i: number) {
+  stop()
+  step.value = i
+}
+function togglePlayback() {
+  if (playing.value) return stop()
+  if (step.value === handoff.value.length - 1) step.value = 0
+  playing.value = true
+  playback = window.setInterval(() => {
+    if (document.hidden) return stop()
+    if (++step.value === handoff.value.length - 1) stop()
+  }, 3500)
+}
+onUnmounted(stop)
 const tab = ref(0)
 const workspace = ref<HTMLDetailsElement>()
 const handoff = computed(() => [
@@ -89,36 +121,75 @@ function tryDemo() {
     <section class="launch">
       <div class="wrap opening">
         <div class="pitch">
-          <a class="signature" :href="repo"><span></span> Agent Network <i>/</i> {{ tr('开源 · 自托管', 'Open source · Self-hosted') }}</a>
+          <a class="signature" :href="repo"><span></span>{{ tr('开源 · 自托管', 'Open source · Self-hosted') }} <i/> GitHub ↗</a>
           <h1 :aria-label="frontmatter.hero.text">{{ title[0] }}<em>{{ title[1] }}</em></h1>
           <p>{{ frontmatter.hero.tagline }}</p>
           <div class="choices">
             <a class="solid" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
-            <button class="outline" @click="tryDemo">{{ tr('体验工作台', 'Try the demo') }} <span>↗</span></button>
+            <button class="outline" @click="tryDemo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('体验工作台', 'Try the demo') }}</button>
           </div>
           <div class="more"><a :href="url('/guide/getting-started')">{{ tr('快速上手', 'Get started') }} →</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
         </div>
         <div class="scenario">
           <div class="map">
-            <svg class="orbits" viewBox="0 0 600 410" fill="none" aria-hidden="true">
+            <svg class="fabric" viewBox="0 0 640 410" fill="none" aria-hidden="true">
               <defs>
-                <linearGradient id="hub-signal"><stop stop-color="var(--headline)"/><stop offset="1" stop-color="var(--teal)"/></linearGradient>
-                <pattern id="hub-dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="var(--track)" opacity=".38"/></pattern>
+                <pattern id="mesh" width="72" height="40" patternUnits="userSpaceOnUse">
+                  <path d="M0 0 72 40M0 40 72 0" stroke="var(--track)" opacity=".28" stroke-width=".8"/>
+                  <circle cx="36" cy="20" r="1.2" fill="var(--track)" opacity=".75"/>
+                </pattern>
+                <radialGradient id="fade"><stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+                <mask id="floor"><ellipse cx="320" cy="218" rx="439" ry="255" fill="url(#fade)"/></mask>
+                <linearGradient id="glass" x2=".8" y2="1">
+                  <stop stop-color="#99efff"/><stop offset=".32" stop-color="#458dff"/><stop offset=".65" stop-color="#2852e6"/><stop offset="1" stop-color="#666eff"/>
+                </linearGradient>
+                <linearGradient id="rim">
+                  <stop stop-color="#69beff"/><stop offset=".24" stop-color="#b7f6ff"/><stop offset=".53" stop-color="white"/><stop offset="1" stop-color="#75fff3"/>
+                </linearGradient>
+                <linearGradient id="metal">
+                  <stop stop-color="#315de9"/><stop offset=".05" stop-color="#173788"/><stop offset=".42" stop-color="#2645b9"/>
+                  <stop offset=".5" stop-color="#5f9eff"/><stop offset=".59" stop-color="#10227b"/><stop offset=".96" stop-color="#1c55e0"/><stop offset="1" stop-color="#80dfff"/>
+                </linearGradient>
+                <linearGradient id="ceramic" x2="0" y2="1">
+                  <stop stop-color="var(--plate)"/><stop offset="1" stop-color="var(--trim)"/>
+                </linearGradient>
+                <path id="tile" d="M297 118Q320 106 343 118L429 164Q458 180 429 196L343 243Q320 255 297 243L211 196Q182 180 211 164Z"/>
+                <path id="bevel" d="M196.5 180V198Q196.5 206 211 214L297 261Q320 273 343 261L429 214Q443.5 206 443.5 198V180L320 227Z"/>
+                <g id="plate" stroke-linejoin="round">
+                  <use href="#bevel" fill="url(#metal)" stroke="#548afe"/>
+                  <use href="#tile" fill="url(#ceramic)" stroke="#75c9ff" stroke-width="1.5"/>
+                  <path d="M198 196Q199 202 212 209L297 256Q320 268 343 256L428 209Q441 202 442 196" stroke="#60dfff" stroke-width="2"/>
+                  <path d="m355 248 36-20m6-3 4-2m6-3 4-2" stroke="#a8fff8" stroke-width="3" stroke-linecap="round"/>
+                </g>
               </defs>
-              <circle cx="300" cy="210" r="208" fill="url(#hub-dots)"/>
-              <g stroke="var(--track)" stroke-width="1" opacity=".4">
-                <ellipse v-for="i in 8" :key="i" cx="300" cy="210" :rx="218+i*5" :ry="89+i*4" :transform="`rotate(${i*5-32} 300 210)`"/>
-                <circle v-for="r in [82,115,181]" :key="r" cx="300" cy="210" :r="r" stroke-dasharray="2 6"/>
+              <rect x="-120" y="-38" width="880" height="512" fill="url(#mesh)" mask="url(#floor)"/>
+              <g mask="url(#floor)" stroke="var(--track)" stroke-width="1.2" opacity=".7">
+                <path d="M-35 97 154 202V217L320 309 648 127M-22 119 137 207V230L310 326V440M0 326 135 251 287 335V435M350 430V335L660 163"/>
+                <path d="M65 388 163 333 208 358V430M320 270 145 173V105L-3 23M416 231 600 129V34M43 264 156 327M340 253 647 423"/>
+                <path d="M244 198 450 84V37L564-26M178 69 320 148 431 86M533 244 730 135M451 329 551 385 464 433"/>
               </g>
-              <g v-for="(d,i) in ['M300 210Q192 217 130 99','M300 210Q411 215 468 119','M300 210Q392 251 426 348']" :key="d">
-                <path :d="d" :stroke="handoff[i].color" stroke-width="2" opacity=".6"/>
-                <path v-if="step===i" class="signal" :d="d" pathLength="100" stroke="var(--vp-c-text-1)" stroke-width="3" stroke-linecap="round"/>
+              <g v-for="(path,i) in traces" :key="path" :stroke="handoff[i].color" stroke-linecap="round" stroke-linejoin="round">
+                <path :d="path" stroke-width="1.8" :opacity="i===step ? 1 : .55"/>
+                <path v-if="i===step" class="signal" :d="path" pathLength="100" stroke-width="3.5" :style="{color:handoff[i].color}"/>
               </g>
-              <circle cx="300" cy="210" r="59" fill="var(--surface)" stroke="url(#hub-signal)" stroke-width="2"/>
-              <path d="M266 238 285 181 303 238V181L334 238V181" stroke="url(#hub-signal)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-              <circle v-for="(point,i) in [[90,258],[211,73],[460,278],[501,153],[222,338],[374,84]]" :key="i" :cx="point[0]" :cy="point[1]" r="3" fill="var(--track)"/>
+              <g fill="var(--spark)">
+                <circle v-for="([x,y],i) in [[137,230],[450,84],[600,129],[350,335],[208,358],[180,70],[154,202],[533,244]]" :key="i" :cx="x" :cy="y" r="2.6"/>
+              </g>
+              <g class="chip">
+                <use href="#tile" transform="translate(0 74)" fill="#378bff" class="bloom"/>
+                <use href="#plate" y="52"/>
+                <use href="#plate" y="26"/>
+                <use href="#bevel" fill="url(#metal)" stroke="#93d2ff"/>
+                <use href="#tile" fill="url(#glass)" stroke="url(#rim)" stroke-width="2.5"/>
+                <use href="#tile" transform="translate(25.6 14.4) scale(.92)" stroke="#c4f5ff" opacity=".62"/>
+                <path d="M211 164 297 118Q320 106 343 118L397 147 247 213 211 195Q185 180 211 164" fill="white" opacity=".09"/>
+                <path d="M28 156 64 36 100 156V36L164 156V36" transform="matrix(.69 .37 -.69 .37 320 108)" stroke="url(#rim)" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="m213 206 4 2m6 3 4 2m6 3 4 2" stroke="#bcfaff" stroke-width="3" stroke-linecap="round"/>
+              </g>
+              <path d="M211 257 141 296V309" stroke="var(--track)" stroke-dasharray="3 3"/>
+              <circle cx="211" cy="257" r="3" fill="var(--spark)"/>
             </svg>
-            <button v-for="(a,i) in handoff" :key="a.name" :class="['node','n'+i]" :style="{'--agent':a.color}" :aria-pressed="step===i" @click="step=i">
+            <button v-for="(a,i) in handoff" :key="a.name" :class="['node','n'+i]" :style="{'--agent':a.color}" :aria-pressed="step===i" @click="select(i)">
               <b class="runtime" :data-runtime="a.name">
                 <img v-for="src in runtimeLogos[a.name]" :key="src" :src="src" alt="">
                 {{ a.name }}
@@ -128,18 +199,31 @@ function tryDemo() {
             <span class="hub">ANet Hub</span>
           </div>
           <div class="receipt">
-            <div><small>{{ tr('任务示例', 'EXAMPLE') }} &nbsp; / &nbsp; 0{{ step+1 }} — 03</small><b>{{ tr('修复登录超时', 'Fix the login timeout') }}</b></div>
-            <p aria-live="polite"><strong :style="{color:handoff[step].color}">{{ handoff[step].name }}</strong> {{ handoff[step].result }}</p>
-            <button :aria-label="tr('查看下一步','Next step')" @click="step=(step+1)%3">{{ step===2 ? '↺' : '→' }}</button>
+            <div class="story">
+              <small>{{ tr('任务示例', 'Example') }}</small>
+              <b>{{ tr('修复登录超时', 'Fix the login timeout') }}</b>
+              <span class="progress" aria-hidden="true">
+                <i v-for="(a,i) in handoff" :key="a.name" :style="{background:i<=step ? a.color : undefined}"/>
+              </span>
+            </div>
+            <p aria-live="polite" aria-atomic="true"><strong :style="{color:handoff[step].color}">{{ handoff[step].name }}</strong> {{ handoff[step].result }}</p>
+            <div class="player">
+              <button :aria-label="step===2 ? tr('回到第一步','First step') : tr('查看下一步','Next step')" @click="select((step+1)%handoff.length)">
+                <svg viewBox="0 0 24 24"><path :d="step===2 ? 'M4 10a8 8 0 1 1 2 8M4 4v6h6' : 'M4 12h16m-7-7 7 7-7 7'"/></svg>
+              </button>
+              <button class="play" :aria-label="playing ? tr('暂停','Pause') : tr('播放任务示例','Play example')" @click="togglePlayback">
+                <svg viewBox="0 0 24 24"><path :d="playing ? 'M7 5h3v14H7zM14 5h3v14h-3z' : 'M7 4 20 12 7 20Z'" fill="currentColor"/></svg>
+              </button>
+            </div>
           </div>
         </div>
       </div>
       <div class="wrap engines">
-        <a :href="url('/guide/support-matrix')">{{ tr('支持的运行时','Supported runtimes') }} ↗</a>
-        <span v-for="(logos, name) in runtimeLogos" :key="name" class="runtime" :data-runtime="name">
+        <a class="supported" :href="url('/guide/support-matrix')">{{ tr('支持的运行时','Supported runtimes') }} ↗</a>
+        <a v-for="(logos, name) in runtimeLogos" :href="url(runtimeGuides[name])" :key="name" class="runtime" :data-runtime="name">
           <img v-for="src in logos" :key="src" :src="src" alt="">
           {{ name }}
-        </span>
+        </a>
       </div>
     </section>
     <section class="wrap capabilities" :aria-label="tr('团队管理', 'For teams')">
@@ -210,7 +294,14 @@ function tryDemo() {
   --codex: #1456b7;
   --opencode: #007163;
   --track: #6696db;
-  --halo: #94bfff47;
+  --halo: #8ecbff4d;
+  --haze: #aaa6ff22;
+  --glaze: #f9fcfff2;
+  --plate: #6aa5ff;
+  --trim: #d2f5ff;
+  --spark: #468ff3;
+  --glow: #2568ec66;
+  --shine: white;
   --edge: #d4dfec;
   --shadow: #244c8b14;
   --dim: var(--vp-c-text-2);
@@ -227,51 +318,64 @@ function tryDemo() {
   --codex: #8dc4ff;
   --opencode: #68e2cb;
   --track: #608ee4;
-  --halo: #3464ad38;
+  --halo: #1140a44d;
+  --haze: #4d34a12b;
+  --glaze: #0a1224ee;
+  --plate: #15256f;
+  --trim: #284ed5;
+  --spark: #8deeff;
+  --glow: #235dff93;
+  --shine: #ffffff0b;
   --edge: #293444;
   --shadow: #0003;
   --dim: #a8b5c7;
   --wash: #0d1727;
 }
 .network :is(a,button,summary):focus-visible { outline: 3px solid var(--vp-c-brand-1); outline-offset: 4px; }
-.wrap{width:min(1180px,90%);margin:auto}
+.wrap{width:min(1200px,90%);margin:auto}
 .launch {
-  background: radial-gradient(ellipse 46% 63% at 73% 43%, var(--halo), transparent);
+  background: radial-gradient(ellipse 43% 68% at calc(50% + min(24vw,280px)) 38%, var(--halo), transparent),
+    radial-gradient(ellipse 24% 60% at 89% 27%, var(--haze), transparent);
   overflow: hidden;
 }
 .control { background: var(--vp-c-bg-soft); border-block: 1px solid var(--vp-c-divider); }
-.opening,.split{display:grid;grid-template-columns:46% 54%;align-items:center}
-.opening{padding:52px 0 60px;min-height:625px}
+.opening,.split{display:grid;grid-template-columns:45% 55%;align-items:center}
+.opening{padding:30px 0 43px}
 .pitch{position:relative;z-index:1}
-.signature,.more,.choices,.engines,.tourHead,.tabs,.receipt div{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-.signature{font-size:14px;letter-spacing:.02em;color:var(--dim);gap:11px;width:fit-content}
-.signature i{color:var(--dim);opacity:.65}
+.signature,.more,.choices,.engines,.tourHead,.tabs,.story,.player{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.signature{padding:5px 13px;border:1px solid var(--edge);background:var(--glaze);border-radius:24px;font-size:13px;color:var(--dim);gap:10px;width:fit-content}
+.signature i{height:12px;width:1px;background:var(--edge)}
 .signature span{width:7px;height:7px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 4px color-mix(in srgb,var(--teal) 11%,transparent)}
-h1{margin:26px 0 22px;font-size:clamp(42px,4.8vw,71px);font-weight:750;letter-spacing:-.032em;line-height:1.17}
-.english h1{font-size:clamp(39px,4.6vw,63px);letter-spacing:-.055em;line-height:1.08}
-h1 em{display:block;font-style:normal;background:linear-gradient(107deg,var(--headline) 10%,var(--teal) 95%);background-clip:text;color:transparent}
-.pitch p,.split p,.tour>p{font-size:17px;line-height:1.8;color:var(--dim);max-width:29em;text-wrap:pretty}
-.pitch p,.control p{width:94%}
-.choices{margin-top:30px;font-size:16px;font-weight:650;gap:14px}
-.choices .solid,.outline{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:51px;padding:0 22px;border-radius:12px;transition:transform .2s,background .2s}
-.choices .solid{background:var(--vp-c-brand-3);color:#fff;box-shadow:0 5px 15px -7px #1261dfab}
-.solid svg{width:19px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
-.outline{color:var(--vp-c-text-1);border:1px solid var(--edge);background:var(--surface)}
+h1{margin:23px 0 22px;font-size:clamp(42px,4.83vw,73px);font-weight:760;letter-spacing:-.035em;line-height:1.16}
+.english h1{font-size:clamp(39px,4.45vw,64px);letter-spacing:-.055em;line-height:1.06}
+h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;background:linear-gradient(112deg,var(--headline) 4%,var(--teal) 96%);background-clip:text;color:transparent}
+.pitch p,.split p,.tour>p{font-size:17px;line-height:1.8;color:var(--dim);max-width:28em;text-wrap:pretty}
+.pitch p,.control p{width:93%}
+.choices{margin-top:29px;font-size:16px;font-weight:650;gap:14px}
+.choices .solid,.outline{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:51px;padding:0 23px;border-radius:12px;transition:transform .2s,box-shadow .2s}
+.choices .solid{background:linear-gradient(120deg,#2469e7,#344fda);color:#fff;box-shadow:inset 0 1px 0 #ffffff5c,0 5px 20px -6px #1261df8a}
+.choices svg,.player svg{width:19px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.outline{color:var(--vp-c-text-1);border:1px solid var(--edge);background:var(--glaze)}
 .outline:hover{background:var(--vp-c-brand-soft);border-color:var(--vp-c-brand-1)}
-.solid:hover{background:#164fb6;transform:translateY(-2px)}
-.more{gap:24px;margin-top:22px;font-size:14px;color:var(--dim)}.pitch .more{color:var(--vp-c-brand-1)}
+.choices .solid:hover{transform:translateY(-2px);box-shadow:0 6px 24px -4px #1261dfad}
+.more{gap:24px;margin-top:24px;font-size:14px;color:var(--dim)}
 .network a:not(.solid):hover{text-decoration:underline;text-underline-offset:4px}
-.map{position:relative;aspect-ratio:600/410;max-width:600px;margin:auto;background:radial-gradient(circle at 50% 52%,var(--halo),transparent 38%)}
-.orbits{width:100%;height:100%;position:absolute;inset:0;overflow:visible}
-.signal{stroke-dasharray:10 90;animation:packet 2.4s linear 2;filter:drop-shadow(0 0 4px var(--surface))}
-@keyframes packet{to{stroke-dashoffset:-100}}
+.pitch .more a:hover{color:var(--headline)}
+.scenario{min-width:0;isolation:isolate}
+.map{position:relative;aspect-ratio:640/410;max-width:640px;margin:auto}
+.fabric{width:100%;height:100%;position:absolute;inset:0;overflow:visible;pointer-events:none}
+.chip{filter:drop-shadow(0 7px 22px var(--glow))}
+.bloom{filter:blur(17px);opacity:.55}
+.signal{stroke-dasharray:12 88;animation:packet 2.3s linear 2;filter:drop-shadow(0 0 5px currentColor)}
+@keyframes packet{to{stroke-dashoffset:100}}
 .hub,.node{position:absolute;transform:translate(-50%,-50%)}
-.hub{left:50%;top:71%;font-size:13px;letter-spacing:.02em;color:var(--dim);font-weight:650}
-.node{font-size:17px;background:var(--surface);box-shadow:0 8px 20px var(--shadow);border:1px solid var(--edge);border-radius:15px;padding:14px 17px;text-align:left;white-space:nowrap;line-height:1.35;transition:border-color .25s,box-shadow .25s}
-.n0{left:23%;top:23%}.n1{left:80%;top:28%}
-/* Keep the lower card clear of the hub label as the orbit narrows. */
-.n2{left:max(67%,calc(50% + 7em));top:85%}
-.node[aria-pressed=true],.node:hover{border-color:var(--agent);box-shadow:0 0 0 3px color-mix(in srgb,var(--agent) 11%,transparent),0 8px 20px var(--shadow)}
+.hub{left:22%;top:79%;font:600 13px/1.5 monospace;letter-spacing:.08em;color:var(--headline)}
+.node,.receipt{background:linear-gradient(115deg,var(--surface),var(--glaze));box-shadow:inset 0 1px 0 var(--shine),0 10px 30px var(--shadow);border:1px solid var(--edge);border-radius:15px}
+.node{font-size:17px;padding:14px 17px;text-align:left;white-space:nowrap;line-height:1.35;transition:border-color .25s,box-shadow .25s}
+.n0{left:16.25%;top:24%}.n1{left:79.4%;top:15.5%}.n2{left:83.4%;top:77%}
+.node[aria-pressed=true],.node:hover{border-color:var(--agent);box-shadow:0 0 0 3px color-mix(in srgb,var(--agent) 11%,transparent),0 10px 42px color-mix(in srgb,var(--agent) 16%,transparent)}
+.node[aria-pressed=true]::after{content:"";display:block;width:7px;height:7px;position:absolute;bottom:-4px;left:calc(50% - 3.5px);background:var(--agent);border-radius:50%;box-shadow:0 0 10px var(--agent)}
+.node.n2::after{top:-4px}
 .runtime { display: flex; align-items: center; gap: .48em; white-space: nowrap; }
 .runtime img { width: 1.35em; height: 1.35em; object-fit: contain; flex: none; }
 .runtime[data-runtime="Claude Code"] img { width: 1.62em; height: 1.62em; }
@@ -282,11 +386,23 @@ h1 em{display:block;font-style:normal;background:linear-gradient(107deg,var(--he
 .dark .runtime[data-runtime="Grok"] img { filter: invert(1); }
 .node b{font-size:inherit;height:1.4em}
 .node small{display:block;color:var(--dim);font-size:13px;margin-top:5px}
-.receipt{position:relative;background:var(--surface);border:1px solid var(--edge);border-radius:16px;padding:18px 72px 18px 22px;max-width:530px;margin:auto}
-.receipt small{font:12px monospace;color:var(--dim);letter-spacing:.08em}.receipt p{color:var(--dim);font-size:14px;margin-top:6px;min-height:2lh}.receipt strong{margin-right:6px}
-.receipt button{position:absolute;top:50%;right:18px;transform:translateY(-50%);border-radius:50%;width:40px;height:40px;border:1px solid var(--edge);font-size:21px}.receipt button:hover{color:var(--vp-c-brand-1);background:var(--vp-c-brand-soft)}
-.engines{border-top:1px solid var(--edge);justify-content:space-between;padding:30px 0 34px;color:var(--vp-c-text-1);font-size:18px;font-weight:650;letter-spacing:-.025em}
-.engines a{font-size:14px;font-weight:450;color:var(--dim)}
+.receipt{position:relative;padding:15px 20px;max-width:566px;margin:auto}
+.story{gap:10px}
+.story small{font-size:12px;padding:0 7px;color:var(--headline);background:var(--vp-c-brand-soft);border-radius:6px}
+.progress{display:flex;gap:4px}
+.progress i{width:18px;height:3px;border-radius:4px;background:var(--edge)}
+.receipt p{color:var(--dim);font-size:14px;margin-top:8px}
+.english .receipt p{min-height:2lh}
+.receipt strong{margin-right:6px}
+.player{position:absolute;top:10px;right:12px;gap:4px}
+.player button{display:grid;place-items:center;width:36px;height:36px;border-radius:50%;color:var(--dim)}
+.player .play{color:var(--headline);background:var(--vp-c-brand-soft)}
+.player svg{width:17px}
+.player button:hover{color:var(--vp-c-text-1);background:var(--edge)}
+.engines{border-top:1px solid var(--edge);justify-content:space-between;padding:25px 0 29px;font-size:18px;font-weight:650;letter-spacing:-.025em}
+.engines .supported{font-size:14px;font-weight:450;color:var(--dim)}
+.engines .runtime{min-height:36px}
+.network .engines .runtime:hover{text-decoration:none;color:var(--headline)}
 .capabilities {
   display:grid;grid-template-columns:repeat(4,1fr);gap:1px;
   border:1px solid var(--edge);background:var(--edge);border-radius:20px;overflow:hidden
@@ -361,18 +477,44 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
   .diagram .relay{width:68%}
 }
 .start video{width:100%;height:auto;border-radius:18px;border:1px solid var(--edge);aspect-ratio:16/9;background:var(--surface);display:block}figcaption{font-size:13px;color:var(--dim);margin-top:10px}
-@media(max-width:1040px){.wrap{width:92%}.node{padding:10px 12px;font-size:15px}.node small{font-size:12px}.hub{font-size:11px}.receipt{padding:14px 59px 14px 16px}.receipt button{right:12px}.engines{font-size:16px}}
-@media(max-width:840px){.opening,.split{grid-template-columns:1fr;gap:30px}.opening{padding:54px 0 40px}.wrap{width:min(92%,620px)}.pitch{text-align:center}.pitch p,.signature{margin-inline:auto}.pitch .choices,.more,.engines{justify-content:center}.engines{gap:10px 19px}.engines a{width:100%;text-align:center}.start .more{justify-content:start}.scenario{margin-top:-16px}.screen{border-radius:16px}.tabs button{font-size:14px;padding:8px 11px}.split p,.tour>p{max-width:none}.pitch p,.split p,.tour>p{font-size:16px}.english h1{font-size:clamp(40px,8vw,60px)}}
-@media(max-width:520px){.opening{padding-top:42px}.signature{font-size:12px}h1{font-size:10vw;margin:20px 0 14px}.english h1{font-size:9.6vw}.pitch p{font-size:15px}.choices{gap:10px;margin-top:20px}.choices .solid,.outline{font-size:14px;min-height:46px;padding:0 14px;gap:7px}.map{margin:10px auto 18px}.node{border-radius:10px;padding:7px 9px;font-size:13px}.n2{top:86%}.node small{font-size:10px;margin-top:2px}.hub{font-size:10px;top:73%}.node .runtime{gap:5px}.receipt div{gap:6px;font-size:14px}.receipt small{font-size:10px}.receipt p{font-size:13px}.tabs{flex-wrap:nowrap;width:100%;justify-content:space-between}.tabs button{font-size:13px;flex:auto;padding:8px 3px}.tourHead{gap:22px}.more{gap:16px}.engines{font-size:14px}.screen img{border-radius:6px}}
+@media(max-width:1150px){
+  .wrap{width:92%}.node{padding:10px 12px;font-size:15px}.node small{font-size:12px}
+  .hub{font-size:11px}.engines{font-size:16px}.receipt p{min-height:2lh}
+}
+@media(max-width:840px){
+  .opening,.split{grid-template-columns:1fr;gap:30px}
+  .opening{padding:40px 0 30px}.wrap{width:min(92%,620px)}.pitch{text-align:center}
+  .pitch p,.signature,h1 em{margin-inline:auto}.pitch .choices,.more,.engines{justify-content:center}
+  .engines{gap:10px 19px}.engines .supported{width:100%;text-align:center}.start .more{justify-content:start}
+  .screen{border-radius:16px}.tabs button{font-size:14px;padding:8px 11px}
+  .split p,.tour>p{max-width:none}.pitch p,.split p,.tour>p{font-size:16px}
+  h1{font-size:clamp(40px,9vw,64px)}.english h1{font-size:clamp(40px,8vw,60px)}
+}
 @media(max-width:640px){
-  .engines{display:grid;grid-template-columns:repeat(6,auto);gap:16px 8px;justify-content:center;padding:24px 0}
-  .engines a{grid-column:1/-1}
+  .launch{background:radial-gradient(ellipse 65% 31% at 50% 54%,var(--halo),transparent)}
+  .engines{display:grid;grid-template-columns:repeat(6,auto);gap:10px 8px;justify-content:center;padding:20px 0}
+  .engines .supported{grid-column:1/-1}
   .engines .runtime{grid-column:span 2;justify-content:center}
-  .engines .runtime:nth-of-type(4){grid-column:2/span 2}
+  .engines .runtime:nth-child(5){grid-column:2/span 2}
+  .node{border-radius:10px;padding:8px 9px;font-size:13px}.node small{font-size:11px;margin-top:2px}
+  .n0{left:18%}.n2{left:81%}.node .runtime{gap:5px}
 }
-@media(max-width:375px){
-  .engines{font-size:13px;column-gap:4px}
+@media(max-width:520px){
+  .opening{padding-top:30px;gap:23px}.signature{font-size:12px}
+  h1{font-size:11vw;margin:17px 0 13px}.english h1{font-size:9.6vw}
+  .pitch p{width:100%;font-size:15px}.choices{gap:10px;margin-top:20px}
+  .choices .solid,.outline{font-size:14px;min-height:46px;padding:0 14px;gap:7px}
+  .map{margin:6px auto 14px}.hub{font-size:10px;top:80%}
+  .receipt{padding:13px 14px}.story{gap:6px;font-size:14px}.story small{font-size:11px}
+  .receipt p{font-size:13px}.player{right:8px;top:7px;gap:1px}.progress i{width:9px}
+  .tabs{flex-wrap:nowrap;width:100%;justify-content:space-between}.tabs button{font-size:13px;flex:auto;padding:8px 3px}
+  .tourHead{gap:22px}.more{gap:16px;margin-top:15px}.engines{font-size:14px}.screen img{border-radius:6px}
+}
+@media(max-width:405px){
+  .engines{font-size:13px;column-gap:4px}.n0{left:20%;top:17%}.n1{top:12%}.n2{left:80%;top:82%}
+  .node small{font-size:10px}.node{font-size:12px;padding:7px 8px}
   .english .signature{font-size:11px;gap:6px;justify-content:center}
+  .progress{display:none}.english .story small{display:none}
 }
-@media(prefers-reduced-motion:reduce){.signal{animation:none}.solid:hover{transform:none}}
+@media(prefers-reduced-motion:reduce){.signal{animation:none}.choices .solid:hover{transform:none}}
 </style>
