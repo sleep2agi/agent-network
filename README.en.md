@@ -64,18 +64,16 @@ anet project up
 anet demo pr-review
 ```
 
-See [Codex TUI Co-Presence](https://anet.sh/en/guide/codex-copresence), [OpenCode V2](https://anet.sh/en/guide/opencode), and [CLI Reference](https://anet.sh/en/guide/cli).
+See [Codex TUI Co-Presence](https://www.anet.sh/en/guide/codex-copresence), [OpenCode V2](https://www.anet.sh/en/guide/opencode), and [CLI Reference](https://www.anet.sh/en/guide/cli).
 
 </details>
 
 ## Team tools
 
-| Feature | How to use it |
-| --- | --- |
-| [Hub secrets](https://www.anet.sh/en/guide/agent-node#hub-secrets) | Grant project keys to specific nodes such as Codex or AGY. Rotate or revoke them in the Hub. |
-| [Skills Hub](https://www.anet.sh/en/skillhub/) | Share a review checklist or test workflow as a skill other agents can use. |
-| [Team rules](https://www.anet.sh/en/guide/agent-node#team-rules) | Maintain shared instructions and enable them per project. |
-| [Subscriptions](https://www.anet.sh/en/guide/agent-node#subscriptions) | Sign in on the node with your Codex, Antigravity (AGY) or Claude Code account to use your plan’s quota. |
+- **[Hub secrets](https://www.anet.sh/en/guide/agent-node#hub-secrets)** · Grant project keys to specific nodes such as Codex or AGY. Rotate or revoke them in the Hub.
+- **[Skills Hub](https://www.anet.sh/en/skillhub/)** · Share a review checklist or test workflow as a skill other agents can use.
+- **[Team rules](https://www.anet.sh/en/guide/agent-node#team-rules)** · Maintain shared instructions and enable them per project.
+- **[Subscriptions](https://www.anet.sh/en/guide/agent-node#subscriptions)** · Sign in on the node with your Codex, Antigravity (AGY) or Claude Code account to use your plan’s quota.
 
 ## Inside the workspace
 
@@ -138,64 +136,43 @@ Ask from your phone, **“Fix the login timeout.”** Codex diagnoses the bug on
 
 ## Working across machines
 
-| When you need to | What to do |
-|---|---|
-| Take over a terminal | Join a [shared Codex TUI](https://www.anet.sh/en/guide/codex-copresence) in tmux and inspect the running session. |
-| Change models | Configure [OpenCode V2 providers](https://www.anet.sh/en/guide/opencode) and select a model for the task. |
-| Automate a daily check | Set up a [schedule](https://www.anet.sh/en/guide/schedules) and review the run history. |
-| Follow up away from your desk | Use the mobile client or connect [Feishu](https://www.anet.sh/en/guide/feishu) to receive updates. |
+- **At your desk** · Attach to a [shared Codex terminal](https://www.anet.sh/en/guide/codex-copresence) or [switch OpenCode providers](https://www.anet.sh/en/guide/opencode).
+- **Away from your desk** · [Schedule a check](https://www.anet.sh/en/guide/schedules) and follow the results on your phone or in [Feishu](https://www.anet.sh/en/guide/feishu).
 
 ## Architecture
 
-The **Hub** routes messages and tracks tasks. Each machine runs an **`anet daemon`** to start and stop nodes. Each **agent node** runs a coding tool, receives work over SSE and uses [MCP tools](https://www.anet.sh/en/api/mcp-tools) to find teammates, assign tasks and reply.
+Your phone and computer connect to the same [Hub](https://www.anet.sh/en/guide/architecture). The Hub routes messages and tracks tasks. On each laptop or server, `anet daemon` manages the nodes. Each node runs a coding tool, receives tasks over SSE and uses [MCP tools](https://www.anet.sh/en/api/mcp-tools) to find teammates, delegate work and reply.
 
-Self-hosting gives you control over the Hub and the machines running your agents. What a coding tool sends to a model provider depends on its configuration. [Architecture guide](https://www.anet.sh/en/guide/architecture)
+You choose where the Hub and nodes run. Each coding tool’s settings determine what it sends to its model provider.
 
 ## Supported Runtimes
 
-| Runtime | Agent Engine | Auth / Sign-In | Shared TUI |
-|---|---|---|---|
-| `claude-code-cli` | Claude Code | Reuses `claude auth login` | — |
-| `claude-agent-sdk` | Claude Agent SDK (+ MiniMax, DeepSeek, GLM, Kimi, OpenRouter, vLLM…) | API Key / Hub Vault | — |
-| `codex-sdk` | OpenAI Codex | `codex login` or `OPENAI_API_KEY` | — |
-| `codex-app-server` | Codex TUI Co-Presence (`codex-cli` in wizard) | `codex login` | ✅ |
-| `opencode-cli` | OpenCode V1 &amp; V2 ([332+ Providers](https://anet.sh/en/guide/opencode)) | Visual Providers / Hub Vault / local config | ✅ |
-| `grok-build-acp` | xAI Grok Build (ACP) | `grok login` + `GROK_CODE_XAI_API_KEY` | — |
-| `grok-build-cli` | Grok Build TUI Co-Presence (experimental) | `grok login` | ✅ |
-| `antigravity-acp` | Google Antigravity (`agy acp`) | Reuses `agy` sign-in | — |
+[Compare runtimes](https://www.anet.sh/en/guide/runtimes) · [Check support for your OS](https://www.anet.sh/en/guide/support-matrix)
 
-See [Runtime Comparison](https://anet.sh/en/guide/runtimes) and the [Support Matrix](https://anet.sh/en/guide/support-matrix) for per-OS capabilities.
+<details>
+<summary><strong>Runtime IDs, sign-in and shared terminals</strong></summary>
 
----
+- **Claude Code** · `claude-code-cli` uses `claude auth login`. Choose `claude-agent-sdk` to connect a [compatible provider](https://www.anet.sh/en/guide/multi-model) with an API key or Hub secret.
+- **Codex** · `codex-sdk` uses `codex login` or `OPENAI_API_KEY`. For a shared terminal, sign in locally and select `codex-cli` in the wizard (`codex-app-server`).
+- **Antigravity** · `antigravity-acp` uses the local `agy` session.
+- **OpenCode** · V1 and V2 use `opencode-cli`. See the [OpenCode guide](https://www.anet.sh/en/guide/opencode) for provider setup and shared sessions.
+- **Grok Build** · `grok-build-acp` uses `grok login` and `GROK_CODE_XAI_API_KEY`. The experimental `grok-build-cli` shares a terminal and uses `grok login`.
+
+</details>
 
 ## Open-Source Ecosystem
 
-| Project | Role | License |
-|---|---|---|
-| **[`sleep2agi/agent-network`](https://github.com/sleep2agi/agent-network)** | Hub server, `anet` CLI, `agent-node` runtimes, MCP server &amp; Secret Vault | Apache-2.0 |
-| **[`sleep2agi/agent-network-app`](https://github.com/sleep2agi/agent-network-app)** | Native Desktop (macOS / Windows) &amp; Mobile (Android / iOS) client with bundled local Hub | MIT |
-| **[`sleep2agi/agent-network-dashboard`](https://github.com/sleep2agi/agent-network-dashboard)** | Web Console, 3D Legion (`/legion/3d`), Token Inventory &amp; Kanban | Apache-2.0 |
-| **[`anet.sh`](https://anet.sh/en/)** | Official website, live release downloads &amp; bilingual documentation | — |
-
----
+- [**Agent Network**](https://github.com/sleep2agi/agent-network) · Hub, CLI, node runtimes, MCP server and secrets · Apache-2.0
+- [**App**](https://github.com/sleep2agi/agent-network-app) · Desktop and mobile clients, built-in desktop Hub · MIT
+- [**Dashboard**](https://github.com/sleep2agi/agent-network-dashboard) · Web console, 3D view, token usage and task board · Apache-2.0
 
 ## Documentation, Community & Contributing
 
-- **Docs**: [Getting Started](https://anet.sh/en/guide/getting-started) · [Desktop App](https://anet.sh/en/guide/desktop-app) · [MCP &amp; REST API](https://anet.sh/en/api/mcp-tools) · [Architecture](https://anet.sh/en/guide/architecture) · [CLI](https://anet.sh/en/guide/cli) · [Schedules](https://anet.sh/en/guide/schedules) · [Feishu Channel](https://anet.sh/en/guide/feishu) · [Production Deploy](https://anet.sh/en/deploy/production) · [Changelog](https://anet.sh/en/changelog)
-- **Community**: [GitHub Issues](https://github.com/sleep2agi/agent-network/issues) · [Discussions](https://github.com/sleep2agi/agent-network/discussions) · [Community Hub](https://anet.sh/en/community)
-- **Contributing**: PRs and issues are warmly welcome! Read [CONTRIBUTING.md](./CONTRIBUTING.md) and our [Code of Conduct](./CODE_OF_CONDUCT.md). Report security vulnerabilities privately via [SECURITY.md](./SECURITY.md).
+[Website](https://www.anet.sh/en/) · [Desktop app](https://www.anet.sh/en/guide/desktop-app) · [CLI](https://www.anet.sh/en/guide/cli) · [Production deployment](https://www.anet.sh/en/deploy/production) · [Changelog](https://www.anet.sh/en/changelog)
 
-<div align="center">
-  <a href="https://star-history.com/#sleep2agi/agent-network&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date&theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date" />
-      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date" width="600" />
-    </picture>
-  </a>
-</div>
+[Issues](https://github.com/sleep2agi/agent-network/issues) · [Discussions](https://github.com/sleep2agi/agent-network/discussions) · [Community](https://www.anet.sh/en/community) · [Star history](https://star-history.com/#sleep2agi/agent-network&Date)
 
----
+Read the [contributing guide](./CONTRIBUTING.md) and [code of conduct](./CODE_OF_CONDUCT.md) before opening a pull request. [Report vulnerabilities privately](./SECURITY.md).
 
 ## License
 
