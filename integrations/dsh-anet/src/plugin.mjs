@@ -24,7 +24,7 @@ export { attachmentCandidates, collectAttachments };
 export const name = "anet";
 export const inject = ["agents", "agentDefaultModel", "llm", "sessions", "tools", "attachments"];
 
-const VERSION = "dsh-anet@0.1.0-preview.34-nodeid.1";
+const VERSION = "dsh-anet@0.1.0-preview.35";
 
 function agentSetup(ctx, node) {
   const fallback = ctx.agentDefaultModel.currentSelection();
