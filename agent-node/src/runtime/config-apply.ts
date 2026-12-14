@@ -17,6 +17,11 @@
 // the path without terminating the test runner.
 
 import type { RuntimeReadiness } from "./runtime-readiness.js";
+import {
+  windowsRuntimeBoundariesSummary,
+  windowsRuntimeInstallSupported,
+  type WindowsRuntimeBoundary,
+} from "../shared/windows-runtime.js";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import { isModelReasoningEffort, REASONING_EFFORT_VALUES, validateCodexConfigFlag } from "./codex-config-flags.js";
 import {
@@ -579,6 +584,10 @@ export interface DaemonCapabilities {
   runtime_install_capable?: boolean;
   /** #6197 —— 允许通过门铃触发隔离安装的运行时白名单。 */
   installable_runtimes?: string[];
+  /** #6238 —— 仅在原生 Windows host_supervisor 上报宿主机平台与结构化运行时边界（不含路径/凭据）。 */
+  host_platform?: NodeJS.Platform;
+  /** #6238 —— 原生 Windows 下各运行时的向导可用性、真实命令行入口与不支持原因（供 Hub/App 展示）。 */
+  windows_runtime_boundaries?: Record<string, WindowsRuntimeBoundary>;
   adopt_capable?: boolean;
   /** Board #654 — hand-started nodes this daemon could adopt. Published only
    * while discovery is running. Not a binding, and not co-presence / three-stage. */
@@ -608,18 +617,48 @@ export function attachCodexForkCapability<T extends { daemon_capabilities?: Daem
   return { ...snapshot, daemon_capabilities: { ...(snapshot.daemon_capabilities ?? {}), codex_fork_recovery: capability } };
 }
 
-/** #6197 —— 仅 host_supervisor 上报白名单隔离安装能力；非 daemon 节点完全不出现这两个字段。 */
+/** #6197 / #6238 —— 仅 host_supervisor 上报白名单隔离安装能力；非 daemon 节点完全不出现这两个字段。
+ *  原生 Windows 上过滤掉 daemon 拒绝创建的运行时（如 codex），避免向导误展示一键安装后仍创建失败。 */
 export function attachRuntimeInstallCapability<T extends { daemon_capabilities?: DaemonCapabilities }>(
   snapshot: T,
   installableRuntimes: readonly string[] | undefined,
+  opts?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv },
 ): T {
   if (!installableRuntimes || installableRuntimes.length === 0) return snapshot;
+  const platform = opts?.platform ?? process.platform;
+  const env = opts?.env ?? process.env;
+  const supported = installableRuntimes.filter((rt) => windowsRuntimeInstallSupported(rt, platform, env));
+  if (supported.length === 0) return snapshot;
   return {
     ...snapshot,
     daemon_capabilities: {
       ...(snapshot.daemon_capabilities ?? {}),
       runtime_install_capable: true,
-      installable_runtimes: [...installableRuntimes],
+      installable_runtimes: [...supported],
+    },
+  };
+}
+
+/** #6238 —— 仅原生 Windows host_supervisor 附加结构化运行时边界与入口指引；非 win32 或普通节点快照逐字不变。 */
+export function attachWindowsRuntimeBoundaries<T extends { daemon_capabilities?: DaemonCapabilities }>(
+  snapshot: T,
+  opts?: {
+    role?: unknown;
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    hasSharedOpenCodeRegistry?: boolean;
+  },
+): T {
+  const platform = opts?.platform ?? process.platform;
+  if (opts?.role !== "host_supervisor" || platform !== "win32") return snapshot;
+  return {
+    ...snapshot,
+    daemon_capabilities: {
+      ...(snapshot.daemon_capabilities ?? {}),
+      host_platform: "win32",
+      windows_runtime_boundaries: windowsRuntimeBoundariesSummary(opts?.env ?? process.env, {
+        hasSharedOpenCodeRegistry: opts?.hasSharedOpenCodeRegistry,
+      }),
     },
   };
 }
