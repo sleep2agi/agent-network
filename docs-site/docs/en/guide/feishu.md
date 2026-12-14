@@ -2,7 +2,7 @@
 
 Connect an anet node to Feishu so Feishu users can talk to the agent directly. `claude-agent-sdk` runtime + built into anet (no longer routed through an external plugin).
 
-> **Status (preview, tracking [#179](https://github.com/sleep2agi/agent-network/issues/179))**: shipped from anet `2.2.22-preview.2` / agent-node `2.4.15-preview.2` — DMs + group `@bot` + text + images are all **working**; full commhub-gateway / Dashboard pass-through is a follow-up PR. Design doc: [RFC-020](https://github.com/sleep2agi/agent-network/blob/main/docs/rfcs/RFC-020-im-platform-integration.md).
+The built-in `claude-agent-sdk` integration supports direct messages, group mentions, text and images. CLI `2.3.0-preview.221` and `2.3.6` both provide `anet channel add feishu`. See [RFC-020](https://github.com/sleep2agi/agent-network/blob/main/docs/rfcs/RFC-020-im-platform-integration.md).
 
 ## 1. Status + scope
 
@@ -240,15 +240,11 @@ If you'd rather not use Docker, or want to install directly on the host:
 ### 8.1 Install preview
 
 ```bash
-npm view @sleep2agi/agent-network dist-tags
-npm view @sleep2agi/agent-node dist-tags
-
-npm install -g \
-  @sleep2agi/agent-network@preview \
-  @sleep2agi/agent-node@preview
+npm install -g @sleep2agi/agent-network@preview
+anet pair
 ```
 
-> The Feishu channel is still on the preview track; this page will be updated in lockstep once it promotes to `latest`.
+Install the exact pair printed by `anet pair` and check `anet -v`. If the compatible pair is already installed, go straight to [binding Feishu](/en/guide/channels).
 
 ### 8.2 Create a node + bind Feishu
 

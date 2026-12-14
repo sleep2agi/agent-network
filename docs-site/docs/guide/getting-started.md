@@ -148,7 +148,7 @@ anet node start my-bot
 
 ### 打开节点对话 {#dispatch}
 
-回到 Dashboard 的 **Overview**，打开 `my-bot` 的对话。
+回到 Dashboard 的 **Overview**，找到在线的 `my-bot`，点击对话按钮，在内嵌 ChatPanel（对话面板）里发消息。
 
 </section>
 </div>

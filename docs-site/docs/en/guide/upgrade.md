@@ -154,7 +154,7 @@ installations.
 ## Initial admin password by version {#initial-password}
 
 - **`>= 2.2.22-preview.4`** (today's `latest` and `preview` are both in this range): the first `anet hub start` prints a **one-time random password**, shown only once; save it right then. The first login prompts you to change it.
-- **`<= 2.2.22-preview.3` (including `2.2.21` and earlier)**: fixed default `admin` / `anethub`; run `anet passwd` immediately after login.
+- **Upgrading an older Hub.** Upgrades preserve existing accounts. If the Hub still uses a factory password, run `anet passwd` immediately and review signed-in devices.
 
 Any internet-facing deployment must run `anet passwd` right after login, regardless of version.
 

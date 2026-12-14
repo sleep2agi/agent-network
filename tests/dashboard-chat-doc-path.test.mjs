@@ -17,7 +17,7 @@ assert.ok(!enGettingStarted.includes('Go to the Chat page'));
 assert.match(zhGettingStarted, /Overview.*在线.*my-bot.*内嵌 ChatPanel/);
 assert.match(enGettingStarted, /Overview.*online.*my-bot.*embedded ChatPanel/);
 
-const nav = 'Nodes / Overview / Schedules / SkillHub / Tasks / Servers / Providers / Admin / Settings';
+const nav = 'Nodes / Overview / Schedules / SkillHub / Tasks / Requirements / Organization / Servers / Providers / Admin / Settings';
 for (const [name, text] of [
   ['zh dashboard', zhDashboard],
   ['en dashboard', enDashboard],

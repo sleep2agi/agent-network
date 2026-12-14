@@ -4,13 +4,9 @@
 
 ## Install and get help
 
+For a first install, [choose one channel](/en/guide/install) and install its matching node package. For an existing install, check the local version and help.
+
 ```bash
-# Stable
-npm install -g @sleep2agi/agent-network@latest
-
-# Preview
-npm install -g @sleep2agi/agent-network@preview
-
 anet --help
 anet <command> --help
 anet <command> <subcommand> --help   # e.g. anet node delete --help
@@ -33,7 +29,7 @@ anet node create my-agent
 anet node start my-agent
 ```
 
-The initial password depends on the release channel: stable (`@latest`) uses a fixed default documented under `--password` in `anet hub start --help`; preview (`@preview`) prints a one-time random password on first start. Run `anet passwd` immediately after logging in.
+Both `latest` and `preview` generate a random password by default when creating the admin account. Save it when it appears in the startup terminal. It appears only once. Run `anet passwd` after signing in. On an existing Hub, use the current password or [reset it on the host](/en/guide/upgrade#forgot-password).
 
 See [Getting started](/en/guide/getting-started) for installation and first-time setup.
 
@@ -375,7 +371,7 @@ See [Batch agents](/en/guide/batch) for batch creation and cleanup.
 | `anet channel ls [node]` | List channels |
 | `anet channel status [node]` | Show Telegram's effective config path and allowlist |
 
-Channel settings are not hot-reloaded; restart the node after changing them. `anet channel add wechat` has not shipped. See [Channel integration](/en/guide/channels).
+Restart the node after changing channel settings. `anet channel add` supports Telegram and Feishu. See [channel integration](/en/guide/channels).
 
 ## Goals
 
@@ -452,10 +448,9 @@ process died but has not yet been swept can still show as `idle` here. To confir
 it is still there, **send it a task** — `anet status` answers "what it last said
 about itself", not "whether it is still running".
 
-
 ## Node permissions: `anet node perm` {#node-perm}
 
-**In development, not yet released.** Show or change a node's permissions on the Hub: the mode, the peer allowlist (who it may send to) and the inbox allowlist (who may send to it).
+Use `anet node perm` to view or change a node’s permission mode and its outbound and inbound allowlists. CLI `2.3.6` includes the command. CLI `2.3.0-preview.221` predates it. If your CLI lacks it, [check your release channel](/en/guide/upgrade#channels).
 
 ```bash
 anet node perm <node> [--json]
@@ -477,7 +472,9 @@ anet node perm reviewer --inbox-add user:bob
 anet node perm reviewer --peers none --mode normal --json
 ```
 
-## Node and daemon environment secrets (preview)
+## Node and daemon environment secrets {#node-and-daemon-environment-secrets-preview}
+
+Use `node secret` for one node or `daemon secret` for defaults scoped to children on the same machine.
 
 ### Node env: `anet node secret`
 
@@ -508,7 +505,7 @@ no second read/write path. Values load on the node's next **full** start; restar
 bridge alone does not update the native TUI/server. A name on the Hub token page is not
 injected into this process. Precedence: [Environment precedence at startup](/en/guide/agent-node#environment-precedence-at-startup).
 
-## Adopt manually started nodes (preview source, board #626)
+## Adopt manually started nodes {#adopt-manually-started-nodes-preview-source-board-626}
 
 On Linux, configure the daemon's `adopt_roots` with absolute allowed workdirs;
 the empty default refuses adoption. Load configuration through the existing
@@ -537,16 +534,15 @@ carry the sticky bit: a daemon-owned workdir with `chmod +t <workdir>` (e.g. `dr
 because other users then cannot rename or delete the daemon-owned `.anet` inside it. `.anet` and
 everything below it must still be `go-w`.
 
-This increment binds nodes only; remote stop/start for adopted nodes requires
-board #627. Until then it fails explicitly instead of entering legacy child-process cleanup.
+See [lifecycle operations](/en/deploy/daemon#adopted-lifecycle) for remote restart conditions.
 Registry: `<daemon-workdir>/.anet/child-workdirs.json`. Original node configurations
 and secrets stay in place. Disaster recovery requires those private files and
 the Hub data backup; cloning source does not restore bindings, accounts or secrets.
 Revoking a binding does not delete the workdir.
 
-## Preview-only features
+## Servers and shared terminals {#preview-only-features}
 
-The following commands exist in the current preview and must not be presented as stable features:
+Check the CLI and daemon versions on the target host. [Managing servers](/en/deploy/daemon) explains creation permissions and tool readiness.
 
 | Command | Purpose |
 |---|---|
@@ -555,13 +551,27 @@ The following commands exist in the current preview and must not be presented as
 | `anet node start <name> --copresence` | Start Codex app-server, bridge, and shared TUI |
 | `anet opencode ...` | Manage the preview OpenCode integration |
 
-🔴 **There is no daemon-level stop / delete / status.** A daemon is just an agent-node with
-`role=host_supervisor`, so use the node-level commands: `anet node stop <name>` to stop it,
-`anet node delete <name>` to remove it, `anet node ls` to see whether it is running
-(`anet daemon list` only lists locally configured daemons and carries no liveness).
-`anet daemon restart` calls that same stop internally.
+### Share an OpenCode V2 server
 
-::: warning Two counter-intuitive things about daemons
+Choose V2 explicitly and review tool permissions first. See the [OpenCode V2 guide](/en/guide/opencode) for host, model and Windows limits.
+
+- Pass `--opencode-shared-server-url` and `--opencode-shared-server-password-file` together. Use `http://127.0.0.1:PORT` and an absolute local password file path.
+- A private `~/.anet/opencode-shared-server.json` file can register a candidate on the host. The daemon still checks whether the service is eligible for reuse.
+- On supported platforms, `--opencode-new-server` starts a dedicated server. It cannot be combined with explicit sharing options.
+
+### Read or save a daemon Provider configuration
+
+- `anet daemon provider list <daemon>` shows the redacted configuration.
+- `anet daemon provider put <daemon> --revision N` reads private JSON on standard input. Keep keys off the command line.
+- `anet daemon provider scan <daemon>` reads the ownership list on standard input and scans existing Codex configuration and redacted authentication metadata.
+
+After saving, check the target node’s application receipt and send a task to verify model access. [Configure and test a provider](/en/guide/multi-model)
+
+### Stop and restart
+
+From the daemon’s working directory, run `anet daemon list` to see local configurations and creation capabilities. Use `anet node ls` to check process status, `anet node stop <name>` to stop, and `anet daemon restart <name>` to restart.
+
+::: warning Changing an existing daemon
 **1. On an existing daemon, `anet daemon init <name>` changes nothing.** It prints
 `✓ "<name>" already a host_supervisor daemon` and returns — a green check mark with
 not one byte written. Changing the config requires `--force` (keeps `node_id`, but
@@ -573,11 +583,20 @@ as that machine offering fewer runtimes in the client's server picker. `anet dae
 now prints which ones are missing and the command to back-fill.
 :::
 
-`--copresence` only applies to `runtime=codex-app-server`. Its default sandbox is read-only. Full filesystem and network access requires `--dangerously-allow-full-access`; a TTY requires typing `yes`, and a non-TTY caller must also pass `--yes-danger-full-access`.
+### Choose a shared terminal
 
-Resume a co-presence node with `anet node start <name> --copresence`; do not replace it with a normal `node start`.
+Use `anet node start <name> --copresence` to start co-presence explicitly. Review permissions and recovery steps for your runtime.
 
-`opencode-cli` is currently an agent-node-managed task runtime, not an attachable shared OpenCode TUI. The shared Grok TUI runtime `grok-build-cli` is also absent from the current preview packages; the available `grok-build-acp` runtime does not support attach.
+- [Codex co-presence](/en/guide/codex-copresence) uses `codex-app-server`.
+- [OpenCode](/en/guide/opencode) V2 enables local tools and requires explicit approval.
+- [Grok](/en/guide/grok#copresence) offers an experimental shared terminal via `grok-build-cli`. `grok-build-acp` runs in the background.
+
+On a tmux host, start a Codex co-presence node and enter the shared terminal. Replace the alias placeholder and keep the equals sign.
+
+```bash
+anet node start <alias> --copresence
+tmux attach -t =<alias>
+```
 
 <a id="other"></a>
 
@@ -592,8 +611,6 @@ Resume a co-presence node with `anet node start <name> --copresence`; do not rep
 | `anet license` / `anet activate <key>` | Legacy license compatibility; Apache-2.0 users normally do not need these |
 
 Legacy aliases such as `anet create` and `anet start` remain for compatibility. New documentation uses `anet node ...` consistently.
-
-<a id="exit-codes"></a>
 
 ## Exit codes
 

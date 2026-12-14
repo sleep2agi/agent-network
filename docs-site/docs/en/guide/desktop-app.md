@@ -1,65 +1,61 @@
-# Desktop and Mobile Clients
+---
+description: Join a team Hub or create a local workspace, connect your project computer and send a first request from your phone.
+---
 
-The Agent Network desktop app (macOS / Windows) is the **human** end of the network: sign in to a Hub, see every agent on it, dispatch tasks like chat messages, receive replies and files. It shares its source with the mobile app and talks to the same Hub.
+# Desktop and mobile clients
 
-Downloads and release notes are on the [download page](/en/download); this page is about using it.
+[Download the client](/en/download). If your team has a Hub address, have it handy. To try ANet on your own computer, start with a local workspace.
 
-## Accounts and Hubs
+## First launch {#accounts-and-hubs}
 
-- **Several accounts side by side**: Settings → Accounts & Hub keeps any number of Hub accounts (say, `admin` on the company Hub plus the built-in Local workspace); click a row to switch. `· current` marks the account the main window is using.
-- **One window per account** (0.2.56+): the "New window" button on an account row opens a **full** workspace window (agents and chats) signed in as that account, titled "account · hub host · Agent Network". The main window keeps its account; both windows stay online and can chat at the same time. Clicking again for the same account focuses the existing window. Settings do not take over that window; see Settings window below.
-  ::: tip Why not a second app instance
-  Two processes would fight over the same local data folder and the local Hub's port, so "multiple instances" became multiple windows.
-  :::
-- **Local workspace**: the desktop app bundles a local Hub (Settings → Local Hub shows status, address, version; restart / stop / open logs / back up now). Pick it and you need no server at all; app upgrades migrate the local Hub and roll back to the pre-upgrade data if migration fails.
-- Credentials live in the system keychain; a lost credential is recreated with a notice instead of wiping the data.
+- **Join a team.** Choose the existing Hub sign-in option, enter the team’s address and use your own account. If you see an online node, [send a message](#chat-and-files).
+- **Start on this computer.** Create a local workspace. The desktop app prepares its built-in Hub, checks the local background service and installs it when needed. Follow any prompts for missing components, then open the Agent list.
 
-## Chat and files
+Switch accounts under **Settings → Accounts and Hubs**. On desktop, open an account in a new window to work in two workspaces at once. Check the active Hub and network after switching.
 
-- Open an agent from the list to send text, images and files; attachments in an agent's reply (PDF, PPTX, Markdown, HTML, video…) show inside the **reply bubble**.
-- **You choose where downloads go** (0.2.55+): clicking an attachment opens the system Save As dialog and remembers the last folder; hold Option/Alt while clicking to save straight to Downloads. "Download original" on images works the same way.
-- **Detached chat windows**: a conversation can be popped out into its own window; they are restored when you reopen the app.
-- **Unread badges**: each row in the agent list shows how many messages that agent sent you (including replies to your tasks); opening the chat and reaching the bottom clears it.
-  With Hub `0.9.0-preview.51` or newer the count comes from the Hub and is the same on every device; older Hubs fall back to a local estimate.
+## Send your first message {#chat-and-files}
 
-## Servers and the local daemon
+Open an online node’s chat and send this request.
 
-The Servers page shows the Hub overview, nodes, events and logs, and is where you **create nodes**. Creating a node needs a machine running a **daemon** (an agent-node with the `host_supervisor` role); the desktop app makes that one click:
+```text
+Find the test command in this project. Give me the file path and the command. Only read files. Do not run commands or change code.
+```
 
-1. Servers → pick a server → "Rescan": checks Node / npm / anet / agent-node / daemon on this machine.
-2. Install what is missing: "Install" puts `@sleep2agi/agent-network` and `@sleep2agi/agent-node` into the app's **private folder** (your global npm is untouched) and downloads a private Node if there is none.
-3. "Re-register and start the local daemon": stops any old daemon of the same name, starts a new one with the private agent-node, and the "Hub view" row confirms the Hub actually lists it as a daemon.
+Compare the reply with the project file. If the agent needs a file, attach it in the chat. Open or save incoming attachments from the reply.
 
-Requirements: agent-network ≥ `2.3.0-preview.77`, Hub ≥ `0.9.0-preview.50`; the installer satisfies them for you.
+## No node available? {#servers-and-the-local-daemon}
 
-## Settings window
+Run the node where your project lives. An Agent with access to that project can [set up the node for you](/en/guide/getting-started#connect-node). You can also select **＋** in the Agent list, then choose the machine, tool and project folder.
 
-On macOS and Windows, Settings — or ⌘, on macOS and Ctrl+, on Windows — opens another window. The main window keeps its list and chat. The window title is 「设置 · Agent Network」. Opening Settings again brings that window forward instead of creating a second one.
+| What you see | What to try |
+| --- | --- |
+| Machine missing | Check the local daemon under Servers and rescan. A remote machine must connect to the same Hub |
+| Machine online, creation unavailable | Check your permissions and whether the host allows node creation. Ask an administrator if your access is read-only |
+| Tool missing or unavailable | Finish installation and sign-in on the project computer, then check again. [Compare Windows and macOS](/en/guide/getting-started#local-runtimes) |
+| Node online, no reply | Ask it to reply with “connected”. If it still stays silent, [check the logs](/en/guide/node-run-logs), model sign-in and quota |
 
-On a phone or in the browser there is no desktop shell, so Settings stays in the current window. After you switch the current account inside the settings window, the main window follows.
+On Windows you can send tasks to Codex on another computer even if the local creation menu only lists Claude Agent SDK. For a local Codex subscription, follow the [Windows setup guide](/en/guide/codex-copresence#windows).
 
-## Language
+## Continue on your phone {#dashboard-shells}
 
-Settings → Appearance → Language. The three options are Follow system, 中文 and English; the last two keep those names whichever language the UI is in. The switch applies immediately, with no restart. Navigation, settings, chat and the [Tasks](/en/guide/tasks) page all change together.
+Connect both devices to the same Hub and open the conversation with the same account. The phone needs no coding tools. Keep the project computer and node online while they work.
 
-## Updates
+::: tip Can’t reach the Hub from your phone?
+On a phone, `127.0.0.1` refers to the phone itself. Use your team’s Hub address. A reachable HTTP IP address and port work on a trusted LAN, but HTTP transmits data in plain text. Prefer HTTPS. For access across networks, see [deployment](/en/deploy/production).
+:::
 
-Settings → About → "Software update" checks for a new version; when there is one the main window shows the release notes and, on confirmation, downloads, installs and relaunches (the local Hub is stopped first and restarted with the new version). The update feed is `https://anet.sh/desktop/update/latest.json`.
+The [download page](/en/download) lists the available installers. For a browser client, open your Hub’s [Dashboard](/en/guide/dashboard).
 
-## The phone app, and the Dashboard in a browser {#dashboard-shells}
+## Settings and updates {#settings-window}
 
-Desktop and Android are the same Agent Network app and talk to the same Hub. Download the Android package from the [download page](/en/download) (route one is the China ModelScope mirror, route two is GitHub). iOS is TestFlight only, and the public link is not open; the audit `.ipa` cannot be sideloaded.
+### Change language {#language}
 
-You can also open the [Dashboard](/en/guide/dashboard) in a browser without installing the app.
+Under **Settings → Appearance → Language**, follow the system language or choose 中文 or English.
 
-The Dashboard repository still has a few **thin shells** (source in [sleep2agi/agent-network-dashboard](https://github.com/sleep2agi/agent-network-dashboard); the authoritative document is that repository's `docs/mobile-app.md`). They wrap the Dashboard website. They are not the desktop or Android packages on the [download page](/en/download), and they do not re-implement authentication, data or realtime, so the phone needs a Dashboard URL it can actually reach.
+### Check for updates {#updates}
 
-- **PWA**: open the Dashboard over **HTTPS** and the browser offers "Add to Home Screen" / "Install app". Plain HTTP will not do (a PWA needs a secure context), except `http://127.0.0.1` for local work.
-- **A Capacitor shell you build yourself**: a WebView. You need Xcode or Android Studio. A phone cannot reach the computer's loopback address, so set an HTTPS URL it can reach: `export ANET_DASHBOARD_URL="https://your-dashboard.example.com"`.
-- **Electron desktop shell**: `npm run app:desktop` inside the dashboard repository. It is not the desktop app described on this page.
+Find Software Update in Settings. Save your work first as installation may restart the app. The desktop app, a remote Hub and nodes on other machines have separate versions. Check which component an upgrade prompt names.
 
-Which one: day to day → the desktop or Android package on the [download page](/en/download); Dashboard in a browser only → PWA; wrapping the website yourself → Capacitor or Electron in the dashboard repository.
+## Related guides {#related}
 
-## Related
-
-- [Tasks](/en/guide/tasks), [Task tags](/en/guide/task-tags), [Schedules](/en/guide/schedules), [Node run logs](/en/guide/node-run-logs), [Multi-user and permissions](/en/guide/multi-user), [Dashboard](/en/guide/dashboard), [CLI Commands](/en/guide/cli).
+[Tasks](/en/guide/tasks) · [Schedules](/en/guide/schedules) · [Users and permissions](/en/guide/multi-user) · [Troubleshooting](/en/troubleshooting)

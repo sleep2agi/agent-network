@@ -176,7 +176,7 @@ On each target machine, run `anet node create` **locally** instead of copying `c
 
 ```bash
 # On the target machine — one step: configure hub address + login (obtain utok_)
-anet login --hub http://<hub-host>:9200 --username admin --password ...
+anet login --hub https://hub.example.com --username admin
 
 anet network use prod                           # switch to target network
 anet node create remote-agent                   # CLI registers + receives ntok_

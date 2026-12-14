@@ -148,7 +148,7 @@ anet node start my-bot
 
 ### Open the node conversation {#dispatch}
 
-Go to **Overview** in the Dashboard and open the conversation with `my-bot`.
+In **Overview**, find the online node `my-bot` and select its chat action to open the embedded ChatPanel.
 
 </section>
 </div>

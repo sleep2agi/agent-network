@@ -45,9 +45,10 @@ anet node start my-agent --tmux
 不要在本页根据旧版本号或固定数量选 runtime。当前可安装组合由 npm 发布频道决定：
 
 - Claude Code、Claude Agent SDK、Codex SDK、Grok ACP 等路径见 [Runtime 对比](/guide/runtimes)。
-- Codex TUI 共存是 preview 功能，必须使用 `--copresence` 的完整启动/恢复路径，见 [Codex TUI 共存](/guide/codex-copresence)。
-- OpenCode 当前是任务 runtime，不是共享 TUI。
-- Grok 共享 TUI 尚未发布；当前可用的 `grok-build-acp` 不支持 attach，见 [Grok 节点](/guide/grok)。
+- Codex TUI 共存可以与终端共享同一条对话。首次启动前，先看[共存权限](/guide/codex-copresence#access)。在装有 tmux 的 Linux 或 macOS 上，已有的 `codex-app-server` 节点可用 `anet node start codex桥 --copresence` 启动，分离后用 `tmux attach -t =codex桥` 回到原会话。将 `codex桥` 换成自己的节点名。
+- [OpenCode](/guide/opencode) 默认使用 V1。需要与人共用终端时，可在支持的机器上选择共存模式。V2 需要明确授权本机工具，只接可信任务。
+- [Grok](/guide/grok) 的 `grok-build-acp` 后台执行任务。要进入共享终端，请先阅读实验性 `grok-build-cli` 的限制。
+- Antigravity 使用 `antigravity-acp`，需要运行节点的账号能访问已登录的 `agy`。旧版 daemon 可能没有这项。
 
 切换 runtime 前先停止旧进程。不要让两个不同进程以同一 alias / node identity 同时连接 Hub。
 
@@ -175,9 +176,7 @@ ANET_TEAM_RULES=1 anet node start <alias>              # 或在你自己的启�
 bash scripts/verify-team-rules-artifact.sh 2.5.0-preview.156
 ```
 
-
 > 待具名确认：**恢复来源**指谁（本机备份 / 外部 KMS / 人工重录）——这一条需要人给一句话才能写成确定流程，本文暂按"本机备份 + 人工重录"描述。
-
 
 ### 不要复制节点身份
 
@@ -223,7 +222,7 @@ CommHub ──SSE task──▶ Agent Node ──▶ Runtime / model
 anet node create reader --runtime claude-agent-sdk --tools Read,Glob,Grep
 ```
 
-创建完成后，CLI 会打印行为披露；同时检查节点 `config.json` 的 `permissionMode` / `dangerouslySkipPermissions` / runtime 专用 flags。不同 runtime 默认值并不相同，且 Codex TUI 共存默认只读。
+创建完成后，CLI 会打印行为披露；同时检查节点 `config.json` 的 `permissionMode` / `dangerouslySkipPermissions` / runtime 专用 flags。不同 Runtime 的默认权限不同。**CLI 2.3.6 中的 Codex 共存节点有完整访问权限**，能修改文件、执行命令和访问网络。需要只读环境时，请先核对[权限说明](/guide/codex-copresence#access)。
 
 把能够写文件、执行 shell 或联网的节点当作不可信代码：
 

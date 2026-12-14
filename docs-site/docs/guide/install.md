@@ -57,9 +57,11 @@ winget install OpenJS.NodeJS.LTS
 2. 首次安装时运行以下命令。这里选用 ANet 预览版。已经安装过的用户请先运行 `anet.cmd -v`，确认是否需要[切换通道](#发布通道)。
 
 ```powershell
-npm.cmd install -g bun @sleep2agi/agent-network@preview @sleep2agi/agent-node@preview
-anet.cmd -v
+npm.cmd install -g bun @sleep2agi/agent-network@preview
+anet.cmd pair
 ```
+
+运行 `anet.cmd pair` 输出的精确版本安装命令。若 PowerShell 拦截 `npm.ps1`，将命令开头的 `npm` 换成 `npm.cmd`。安装后用 `anet.cmd -v` 确认两个组件。
 
 3. 要用 Codex，若尚未安装其命令行工具，运行 `npm.cmd install -g @openai/codex`。按 [Windows 接入指南](/guide/codex-copresence#windows)完成登录和首次对话。请选择 `codex-cli` 共存模式。原生 Windows 无法启动无头 `codex-sdk`。
 
@@ -91,8 +93,7 @@ Windows 上的常见问题：
 ```bash
 npm install -g @sleep2agi/agent-network@preview
 anet pair
-# 照它打印的那一行装 agent-node，例如：
-#   npm install -g @sleep2agi/agent-network@2.3.0-preview.226 @sleep2agi/agent-node@2.5.0-preview.194
+# 执行上面打印的安装命令，再用 anet -v 核对
 ```
 
 ::: warning 为什么不能两边都写 `@preview`

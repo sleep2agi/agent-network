@@ -176,7 +176,7 @@ curl "http://localhost:9200/api/tasks?status=running&limit=10" \
 }
 ```
 
-Field mapping follows the `tasks` table schema ([`server/src/db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts)): the primary key is `task_id` (not `message_id`); the completion timestamp is `completed_at` (not `replied_at`); the TTL field is `expires_at` (an absolute timestamp), not `ttl_seconds` — `ttl_seconds` is **input-only** on `send_task` and converted to `expires_at` when the row is written. `runtime_submitted_at` / `consumed_at` are the two token-bound runtime evidence levels; they differ from queue-time `delivered_at`, process ACK, and compatibility `started_at`. See [Task lifecycle](/en/concepts/task-lifecycle#runtime_submitted_at-and-consumed_at-two-runtime-evidence-levels). The `anet tasks` CLI uses `from_name` / `to_name` / `status` / `created_at` / `content` to render the table.
+Field mapping follows the `tasks` table schema ([`server/src/db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts)): the primary key is `task_id` (not `message_id`); the completion timestamp is `completed_at` (not `replied_at`); the TTL field is `expires_at` (an absolute timestamp), not `ttl_seconds` — `ttl_seconds` is **input-only** on `send_task` and converted to `expires_at` when the row is written. `runtime_submitted_at` / `consumed_at` are the two token-bound runtime evidence levels; they differ from queue-time `delivered_at`, process ACK, and compatibility `started_at`. See [Task lifecycle](/en/concepts/task-lifecycle#runtime-submitted-at-and-consumed-at-two-runtime-evidence-levels). The `anet tasks` CLI uses `from_name` / `to_name` / `status` / `created_at` / `content` to render the table.
 
 ---
 

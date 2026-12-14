@@ -1,11 +1,31 @@
-# 支持矩阵：哪个功能，在哪个 Runtime / 操作系统上能用
+# 平台与运行时支持矩阵 {#支持矩阵-哪个功能-在哪个-runtime-操作系统上能用}
 
-这一页回答两个问题：
+**先看任务在哪台机器上执行。** 在 Windows、手机或平板上操作客户端，都可以把任务发到 Hub 中有权使用的远程节点。下面的平台限制取决于运行节点的那台机器。
 
-1. 一个功能，在 7 个 runtime 上分别能不能用？
-2. 一台机器，装什么操作系统才能用哪些能力？
+## 服务器在线，为什么还不能建节点？ {#verified-pairs}
 
-## 怎么读这张表
+1. **连接**。服务器在线表示 daemon 可以和 Hub 通信。没有创建权限或缺少可执行文件时，仍可能显示在线。
+2. **可创建**。确认服务器允许创建节点，且支持你选的 Runtime。原生 Windows 的限制见下表。
+3. **可运行**。确认运行 daemon 的账号能找到所需工具并完成登录。发一条「只回复已连接」的任务验证回信，再试项目任务。
+
+以下是 2026 年 12 月 14 日核对的发行包。桌面端一行指它自动安装的版本，已有兼容安装的电脑请用 `anet -v` 查看实际版本。独立 CLI 支持 `anet pair` 时，可查配套版本。升级前请看[发布通道和版本配对](/guide/upgrade#channels)。
+
+| 安装方式 | CLI / agent-node | 原生 Windows 上的 daemon 创建 |
+|---|---|---|
+| [独立 CLI](https://github.com/sleep2agi/agent-network/blob/b3e21dfa09b73aff0323b754cbac1b553ebaaa7a/agent-network/src/opencode-agent-node-pair.ts) | `2.3.0-preview.221` / `2.5.0-preview.187` | 该版不支持在 Windows 启动 daemon |
+| [桌面 0.2.728 和 0.2.729](https://github.com/sleep2agi/agent-network/blob/3c4f88aa2058b5647717811b8125477edd70eb68/agent-node/src/runtime/create-node-daemon.ts) | `2.3.0-preview.242` / `2.5.0-preview.210` | 支持 `claude-agent-sdk` |
+| [独立 CLI 2.3.6](https://github.com/sleep2agi/agent-network/blob/dd08ee862062b8dc6a39a26381830757f5a9c553/agent-node/src/shared/windows-runtime.ts) | `2.3.6` / `2.5.6` | 默认支持 `claude-agent-sdk`。`antigravity-acp` 还需要服务器显式启用 `ANET_ALLOW_ACP_WINDOWS=1` 和已登录的 `agy` |
+
+在原生 Windows 上，CLI 2.3.6 另有两种用法。
+
+- [Codex 共存](/guide/codex-copresence#windows)可用 PowerShell 创建。先确认允许的文件和命令范围。
+- [OpenCode V2](/guide/opencode#install)仅可连接已有的本机共享服务，需提供回环地址和密码文件路径。
+
+在 Linux、macOS 或 WSL 里，请按[运行时指南](/guide/runtimes)准备工具与登录。共享终端还可能需要 tmux。若服务器未出现在创建列表里，检查[daemon 的配置和可执行文件路径](/deploy/daemon#anet-bin-pin)。
+
+## 以往测试记录 {#怎么读这张表}
+
+以下保留早期版本的测试记录，方便排查升级前后的差异。它们只覆盖当时测过的组合。新版 Windows 支持范围请以上面的发行包表为准。
 
 每一格是三种状态之一，不是两种：
 
@@ -27,15 +47,14 @@
 
 不带级别的 ✅ 按 L1 理解。遇到 ❓ 时，请在自己的环境里先试一次再依赖它。
 
-表格反映的是最近一次验证时的结果，之后发布的版本可能已经改变结果，脚注里注明了已知的变化。
+升级后请用实际环境复核。
 如果你发现某一格与实际不符，欢迎在 [GitHub](https://github.com/sleep2agi/agent-network/issues) 提 issue 并附上复现步骤。
 
 ---
 
 ## 一、功能 × Runtime
 
-7 个 runtime：
-`claude-agent-sdk` · `claude-code-cli` · `codex-sdk` · `codex-app-server` · `grok-build-acp` · `grok-build-cli` · `opencode-cli`
+这些结果只覆盖下表里的七个运行时。Antigravity 未参加这轮测试。
 
 | 功能 | claude-agent-sdk | claude-code-cli | codex-sdk | codex-app-server | grok-build-acp | grok-build-cli | opencode-cli |
 |---|---|---|---|---|---|---|---|
@@ -49,7 +68,7 @@
 **脚注**
 
 - ^1^ 较早的版本上，经 daemon 创建这三个共存 runtime 会被 Hub 以 `runtime_invalid` 拒绝。
-  Hub 与 daemon 的 runtime 清单此后都已放开到全部 7 个
+  随后版本的 Hub 和 daemon 才接纳了这轮测试里的七个 Runtime
   （[#1298](https://github.com/sleep2agi/agent-network/issues/1298)），但经 daemon 创建的共存节点还没有端到端重新验证。
   另外请注意：这三个 runtime 的用途是「人和 agent 共用一个 TUI 会话」，而 daemon 建出来的是无人值守的后台进程；
   需要它们时，更稳妥的做法是在目标机器上用 `anet node create` 创建。
@@ -65,7 +84,7 @@
 
 ---
 
-## 二、操作系统 × 能力
+## 旧版本的操作系统测试 {#二、操作系统-×-能力}
 
 | 能力 | Linux | macOS | Windows |
 |---|---|---|---|
@@ -75,18 +94,12 @@
 | 外部启动器 / `anet hub start` / 自升级 | ✅ | ✅ | ❓ ^7^ |
 | TUI 共存（Codex） | ✅ | ✅ | ❓ ^8^ |
 
-Windows 上的 daemon 目前不在支持范围内。
+**旧版本的限制**
 
-**脚注**
-
-- ^5^ daemon 校验 `anet` 可执行文件路径时按 POSIX 路径设计，Windows 路径（`C:\...`）无法通过，
-  结果是 `anet_bin_unsafe_path`。
-- ^6^ 这一格要当心：Windows 上的 daemon 能注册、显示在线、收到 doorbell，Dashboard 的「选服务器」也会列出它，
-  但它创建不了节点（见 ^5^），失败只出现在 daemon 自己的日志里。创建节点时请不要选择 Windows 上的 daemon。
-- ^7^ 较早的版本上，Windows 的外部启动器（`.cmd` 文件）无法被直接调用。修复已合入
-  （[#1137](https://github.com/sleep2agi/agent-network/pull/1137)），这一格尚未重新验证。
-- ^8^ Windows 上的 Codex 共存有 CI 覆盖，但存在约 8% 的间歇失败。
-  见 [#1342](https://github.com/sleep2agi/agent-network/issues/1342)。
+- ^5^ 早期的路径检查不接受 Windows 可执行文件路径，报 `anet_bin_unsafe_path`。
+- ^6^ 当时 Windows daemon 可以注册和收取通知，创建节点仍会失败。新版请看[上面的版本表](#verified-pairs)。
+- ^7^ 外部启动器的 `.cmd` 问题已在 [#1137](https://github.com/sleep2agi/agent-network/pull/1137) 修复。
+- ^8^ 早期 Codex 共存的间歇性失败记录见 [#1342](https://github.com/sleep2agi/agent-network/issues/1342)。
 
 ---
 

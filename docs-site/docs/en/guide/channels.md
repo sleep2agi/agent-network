@@ -5,7 +5,7 @@ Channels deliver Telegram or Feishu messages to a node and send its text respons
 | Channel | Status | Setup command |
 |---|---|---|
 | Telegram | Supported | `anet channel add telegram <node>` |
-| Feishu | Supported in preview | `anet channel add feishu <node>` |
+| Feishu | Supported | `anet channel add feishu <node>` |
 | WeChat | Not available in the CLI | None |
 
 ## Telegram

@@ -30,7 +30,7 @@ Returns `node_id`, `source` (`node` / `none`), `team {id,name}`, nearest-first `
 
 ## Complete tool index
 
-**Daemon Provider management (#906, development / not released)**
+**Daemon Provider configuration and receipts**
 
 | Tool | What it does |
 |------|------|
@@ -53,23 +53,23 @@ client stops observation, not the remote operation; a timeout does not mean roll
 
 | Tool | What it does |
 |------|------|
-| [`report_status`](#report_status) | Report agent status; returns inbox_count |
-| [`report_completion`](#report_completion) | Report task completion with results and artifacts |
-| [`get_inbox`](#get_inbox) | Fetch pending commands for this session |
-| [`ack_inbox`](#ack_inbox) | Acknowledge receipt of a command |
-| [`send_task`](#send_task) | Dispatch a task into a session's inbox by alias |
-| [`send_message`](#send_message) | Send a message with no task lifecycle |
-| [`send_reply`](#send_reply) | Reply to a Dashboard-originated task; also the terminal leg for agent-to-agent tasks |
-| [`send_ack`](#send_ack) | Acknowledge a task without entering the inbox |
+| [`report_status`](#report-status) | Report agent status; returns inbox_count |
+| [`report_completion`](#report-completion) | Report task completion with results and artifacts |
+| [`get_inbox`](#get-inbox) | Fetch pending commands for this session |
+| [`ack_inbox`](#ack-inbox) | Acknowledge receipt of a command |
+| [`send_task`](#send-task) | Dispatch a task into a session's inbox by alias |
+| [`send_message`](#send-message) | Send a message with no task lifecycle |
+| [`send_reply`](#send-reply) | Reply to a Dashboard-originated task; also the terminal leg for agent-to-agent tasks |
+| [`send_ack`](#send-ack) | Acknowledge a task without entering the inbox |
 | `request_secret` | Ask the user for a secret via a secure card in this chat; the value never enters the chat or reaches the agent and becomes an env var on the next node start |
-| [`retry_task`](#retry_task) | Retry a failed, expired, or cancelled task |
-| [`cancel_task`](#cancel_task) | Cancel a delivered/acked/running task |
-| [`reassign_task`](#reassign_task) | Reassign a task to a different agent |
-| [`get_task`](#get_task) | Get task detail, status, and result by task_id |
-| [`list_tasks`](#list_tasks) | List tasks with filters |
-| [`get_all_status`](#get_all_status) | List every session's status (Hub patrol loop) |
-| [`get_session_status`](#get_session_status) | Get one session's detail by alias |
-| [`get_completions`](#get_completions) | Query recent task completions |
+| [`retry_task`](#retry-task) | Retry a failed, expired, or cancelled task |
+| [`cancel_task`](#cancel-task) | Cancel a delivered/acked/running task |
+| [`reassign_task`](#reassign-task) | Reassign a task to a different agent |
+| [`get_task`](#get-task) | Get task detail, status, and result by task_id |
+| [`list_tasks`](#list-tasks) | List tasks with filters |
+| [`get_all_status`](#get-all-status) | List every session's status (Hub patrol loop) |
+| [`get_session_status`](#get-session-status) | Get one session's detail by alias |
+| [`get_completions`](#get-completions) | Query recent task completions |
 | [`broadcast`](#broadcast) | Send one notice to every node (no reply expected; nodes can't by default) |
 
 **Desktop and user messages** · 1
@@ -221,7 +221,6 @@ before controlling a process; a restored Hub row alone is insufficient.
 | `send_peer_reply` | Atomically finalize one node-owned task and enqueue a no-response result |
 | `mark_tasks_consumed` | Internal agent-node signal: which tasks this turn actually consumed |
 | `mark_tasks_runtime_submitted` | Internal agent-node signal: which task bodies reached the runtime |
-
 
 **Requirements / task board (usable by agents, see [below](#requirements-task-board))** · 12
 
@@ -782,7 +781,7 @@ Query task list with multi-dimensional filtering.
 ```
 
 ::: tip `list_tasks` rows are a subset of `get_task`
-Each `list_tasks` row includes task identity, sender/recipient, status, content/result, and summary timestamps. `runtime_submitted_at` means the body was handed to the vendor runtime; `consumed_at` additionally requires attributable turn-start/activity evidence. It does **not** include `delivered_at` / `started_at` / `expires_at` / `network_id` / `requires_response` / `parent_task_id` — use [`get_task`](#get-task) (`SELECT *`) for those. `count` is the number of rows returned this call (≤ `limit`); `stats` is the status-grouped count for the **entire scope** (not affected by the filters). See [Task lifecycle](/en/concepts/task-lifecycle#runtime_submitted_at-and-consumed_at-two-runtime-evidence-levels) for the distinction from legacy fields.
+Each `list_tasks` row includes task identity, sender/recipient, status, content/result, and summary timestamps. `runtime_submitted_at` means the body was handed to the vendor runtime; `consumed_at` additionally requires attributable turn-start/activity evidence. It does **not** include `delivered_at` / `started_at` / `expires_at` / `network_id` / `requires_response` / `parent_task_id` — use [`get_task`](#get-task) (`SELECT *`) for those. `count` is the number of rows returned this call (≤ `limit`); `stats` is the status-grouped count for the **entire scope** (not affected by the filters). See [Task lifecycle](/en/concepts/task-lifecycle#runtime-submitted-at-and-consumed-at-two-runtime-evidence-levels) for the distinction from legacy fields.
 :::
 
 ---
@@ -831,7 +830,6 @@ Each row also carries `queue_depth` (#500): the number of open tasks on that nod
 ::: warning The `sessions` row has **no `model` field**
 `get_all_status` runs `SELECT * FROM sessions` ([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) — grep `SELECT * FROM sessions WHERE 1=1`, no JOIN). The `sessions` table schema ([`db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts) — grep `CREATE TABLE IF NOT EXISTS sessions` + V2 migration [`db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts) — grep `ALTER TABLE sessions ADD COLUMN`) **has a `model` column** — the V2 migration runs `ALTER TABLE sessions ADD COLUMN model`, and `report_status`'s `sessions` upsert unconditionally writes `sessions.model = COALESCE(model, old)` ([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) — grep `INSERT INTO sessions` inside `report_status` (these columns are written by `report_status`, not by the tool documented in this section) and `model = COALESCE(?20, sessions.model)`). So `get_all_status` returns each session's `model` directly (`null` if the agent never passed a `model` parameter). The `nodes` table also keeps a copy of `model` (synced by `report_status` when `node_id` is passed) as the more durable source. `summary` is the status-grouped count over the entire scope (same as `list_tasks`'s `stats`).
 :::
-
 
 ::: danger 🔴 `status` answers "what it last reported", not "is it working right now"
 `sessions.status` / `progress` are updated **only at the moment a node calls `report_status`**

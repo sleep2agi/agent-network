@@ -18,8 +18,7 @@ daemon 是一个 `role=host_supervisor` 的 agent-node。它只做确定性的�
 - 它默认以 `dangerouslySkipPermissions` + `teammateMode` 运行，并能通过 Hub 派生子节点。
   **只在你信得过、愿意让它代你操作的机器上运行 daemon。** 要收紧权限，编辑
   `.anet/nodes/<daemon-name>/config.json`。
-- 只支持 Linux 和 macOS（Windows 上可在 WSL 里运行）。从 `2.3.0-preview.52` 起，
-  在原生 Windows 上执行 `anet daemon init` / `start` / `up` / `restart` 会直接报错退出。
+- 原生 Windows 需要支持该平台的版本。已核对桌面 `0.2.728` 内置组件和独立 CLI `2.3.6` 配套的 daemon 默认可创建 `claude-agent-sdk`。旧版独立 CLI `2.3.0-preview.221` 会拒绝在 Windows 上启动 daemon。其他运行时要分别核对平台和创建方式。Windows 上可以从客户端指挥远程节点，也可以按[本机运行时说明](/guide/getting-started#local-runtimes)选择独立 CLI。
 
 ## 先决条件 {#hub-prereqs}
 
@@ -54,24 +53,18 @@ anet daemon             # 有：打印 Usage: anet daemon <subcommand> …
 
 ## 5 分钟体验 `anet daemon` {#try-anet-daemon}
 
-### Codex 共存启动结果（源码能力，待发布） {#codex-start-completion}
+### 选服务器时先看哪几项？ {#server-readiness}
 
-Hub 和 daemon 均包含 #819 的启动完成协议时，daemon 创建的 Codex 共存节点会保持
-`starting`，直到 `anet node start` 完成已有就绪检查并退出：退出码 0 才上报
-`started`，非零退出或进程信号上报 `start_failed`，不再把 launcher PID 存在当成启动成功。
-运行中每 20 秒上报进度，刷新 Hub 原有的 60 秒过期判断；不额外缩短 CLI 的大历史恢复预算。
-错误码 `codex_launcher_exit:<退出码或信号>` 表示启动器未成功，不表示已清理所有 tmux 会话。
+1. **在线**　机器的后台服务能连上当前 Hub。
+2. **可创建**　Hub 收到了这台机器的创建能力。还需要你的账号有相应权限。
+3. **工具已就绪**　机器已报告对应工具的状态。旧版未上报时，先重新检测，或让管理者在项目电脑上检查。
+4. **任务成功**　节点上线后发一条只读任务，确认有真实回复。仅检测到程序，还无法判断模型额度或本次请求能否成功。
 
-协议通过 `get_start_request.start_completion_capable` 协商；旧 Hub、旧 daemon 仍走旧启动行为，
-普通前台 runtime 和 adopted 节点不走此分支。需要 Hub 与 agent-node 都升级后才能生效；
-CLI 仍使用 daemon 已钉住的 anet。当前没有新的 fork 确认 API 或客户端恢复按钮。
-同一 daemon 存活期间重复请求复用原启动结果；不承诺 daemon 重启后恢复该内存结果，
-`started` 也不是持续健康证明。退出后 launcher PID 从子进程表移除，不作为后续停止的进程依据。
+### Codex 共存启动结果 {#codex-start-completion}
 
-本片不改变常驻服务启动脚本、端口、代理或密钥来源，不新增磁盘状态或数据库 migration。
-部署前按既有流程备份 Hub 数据和节点配置，固定已合入 main 的发布 SHA；用隔离节点核对
-`starting → started/start_failed` 后再升级实际 daemon。回滚到原 Hub/runtime 制品将恢复旧行为，
-无需数据降级迁移；节点历史与凭据仍需从原有受控备份恢复，Git 不包含这些数据。
+当 Hub 和 daemon 都支持 `get_start_request.start_completion_capable` 时，创建 Codex 共存节点后会显示 `starting`。启动器完成就绪检查、以退出码 0 结束后才上报 `started`。若启动失败，查看 `start_failed` 和 `codex_launcher_exit` 中的退出码或信号。
+
+旧版组件可能缺少这项回执。先检查目标机器的版本、节点日志和实际回复。`started` 只描述本次启动。普通前台运行时和收编节点走各自的启动路径。
 
 ### 1. 安装
 
@@ -98,10 +91,10 @@ anet hub start
      Store this password now; it will not be shown again.
 ```
 
-横幅下面给了拼好的登录命令：
+在另一个终端登录，出现提示后再输入初始密码。
 
 ```bash
-anet login --hub http://127.0.0.1:9200 --username admin --password <横幅里的密码>
+anet login --hub http://127.0.0.1:9200 --username admin
 ```
 
 首次登录会提示你用 `anet passwd` 修改这个初始密码。必须先登录再起 daemon，否则
@@ -471,7 +464,7 @@ daemon 配置的 `adopt_roots` 默认空，即不允许收编。codex 原生三�
 凭据指纹只含 inode、ctime 和内容摘要，不依赖重启后可能变化的设备号；旧格式凭据不匹配时
 保持停止，显式成功启动会生成新凭据。探针仅退出码 42 表示放行，异常或其他退出码保持停止。
 
-## 客户端收编状态查询（计划 Hub .110） {#adoption-read-api}
+## 客户端收编状态查询 {#adoption-read-api}
 
 daemon 专用 MCP `list_my_children` 对当前 active 的 adopted 子项额外返回
 `binding_request_id`，它就是不透明的绑定代际。只接受绑定目标 daemon 的有效节点令牌，

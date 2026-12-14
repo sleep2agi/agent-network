@@ -1,8 +1,10 @@
 # OpenCode V2
 
-OpenCode V2 是 runtime `opencode-cli` 的第二代，不是第八个 runtime。向导里仍然只有一个 `opencode-cli`。不写 `--opencode-generation` 时创建的是 V1（包 `opencode-ai`）。V2 要显式指定代际，并且只做人机共存。
+想在终端里继续和手机上同一条任务对话，可以选择 **OpenCode V2 共存**。V1 和 V2 都使用 `opencode-cli`。创建时要明确选择 V2，默认仍是 V1。
 
-代码里的支持表仍把 V2 标成 `preview`。创建命令是真的；安全预设、桌面端向导和模型目录选择器都还没有接到 V2 上。
+::: warning 只接收可信任务
+V2 仍为预览版。启用后会开放本机工具，工作目录不能隔离文件系统。需要限制访问范围时，请使用独立容器或虚拟机。无法接受这项权限时，保留 V1 的默认权限设置。
+:::
 
 | | V1（默认） | V2 |
 |---|---|---|
@@ -15,22 +17,22 @@ OpenCode V2 是 runtime `opencode-cli` 的第二代，不是第八个 runtime。
 
 ## 安装与前置 {#install}
 
-2026-10-11 量过 npm：`preview` 是 `2.3.0-preview.162`，`latest` 是 `2.3.0-preview.76`。V2 的创建标志从 `agent-network@2.3.0-preview.140` / `agent-node@2.5.0-preview.107` 起进入 preview 线。`.76` 的 `latest` 没有 `--opencode-generation`，那里的 `opencode-cli` 仍是 V1。dist-tag 会动，以本机为准：
+先在项目电脑上核对 CLI 和节点程序。支持 `anet pair` 的 CLI 会给出它要求的精确版本和配套安装命令。旧版若没有此命令，请按[升级指南](/guide/upgrade#channels)查配套版本。遇到版本不匹配时，按它的输出安装，避免把两个包分别升级到可能不配套的版本。
 
 ```bash
 anet -v
-npm view @sleep2agi/agent-network dist-tags
+anet pair
 ```
 
-`opencode-cli` 会校验 anet 与 agent-node 的精确配对。对不上时启动拒绝，并说明一个不受支持的 agent-node 可能静默选到另一个 runtime。两条包一起升。
-
-V2 二进制单独装，pin 就是 `2.0.22`：
+以下命令适用于 Linux 上的独立 CLI，需要 `tmux`。如果这台机器已有 V1，给 V2 单独的安装目录，避免覆盖原来的 `opencode`。
 
 ```bash
-npm install -g @opencode/cli@2.0.22
+npm install -g --prefix "$HOME/.local/anet-opencode-v2" @opencode/cli@2.0.22
+export PATH="$HOME/.local/anet-opencode-v2/bin:$PATH"
+opencode --version
 ```
 
-让这次启动用的 `PATH` 先找到这份 V2。`opencode --version` 必须是 `2.0.22`。其它 2.x 会在创建或启动时被拒绝。
+输出应包含 `2.0.22`。这次修改的 `PATH` 只在当前终端及其子进程生效。通过 daemon 创建时，另行检查后台服务实际发现的版本。
 
 模型和 provider 必须已经写在这台机器的 OpenCode 配置里，anet 不另造一套预设：
 
@@ -39,7 +41,11 @@ npm install -g @opencode/cli@2.0.22
 
 `model` 是 OpenCode 自己的 `provider/model`（恰好一个斜杠）。有对应 `providers.<id>` 时，创建把这一条原样复制进节点。
 
-平台：V2 共存的现有验收在 Linux 上。这页不把 V1 的 macOS 共存说明套到 V2，也不把 Windows 算进去。
+::: details Windows 上怎么用？
+在原生 Windows 上，独立 CLI 仅能连接本机已经运行的 V2 共享服务。需要提供 `--opencode-shared-server-url`（`http://127.0.0.1:端口`）和 `--opencode-shared-server-password-file`（密码文件的本机绝对路径），或预先配置该机器的共享服务。请勿把密码放进命令或聊天。
+
+下面的 Linux 启动命令依赖 tmux。Windows 本机 daemon 的创建列表另受平台限制。没有共享服务时，可以登录 Hub，选择已有的远程节点。[查看本机支持情况](/guide/getting-started#local-runtimes)
+:::
 
 ## 创建节点 {#create}
 
@@ -94,42 +100,41 @@ V2 的人类界面是 `opencode --server <url> --session <id>`，由节点的启
 
 普通消息（`send_message`，或 Dashboard 里不要求回复的消息）会记日志并 ack。V2 没有 V1 的 TUI toast 路由，这条 preview **不会**在 TUI 里弹出通知。不要用「我没在 TUI 里看见」判断消息丢了，也不要据此认为对方已经看见。
 
-**插话（未发布）**　若要修改自己正在运行的任务，点「插话」并补充要求。Hub 接收消息后，节点会检查当前发送人和会话，成功时把修改后的答案回到原任务。若这一轮已经结束或正在处理别人的任务，节点会告知未插入。此时可以重新发一条普通任务。
+**运行中补充要求**　如果会话提供「插话」，可以补充自己发出的任务。以节点确认和原任务回复为准。当前轮次已结束或正忙于其他人的任务时，请另发任务。
 
 启动时会配置一个只属于这个节点的 CommHub MCP，并在会话建立前确认工具列表里有 `commhub_send_task` 和 `commhub_get_task`。这是启动检查，不是「模型接下来一定会调用这些工具」。创建时的说明写明：模型主动调用 MCP 需要另行验证。模型口头说「已发送」不算成功。
 
 ## Daemon {#daemon}
 
-在节点所在机器上用上面的 `anet node create` 是这条指南的路径。
+在客户端新建节点时，选择支持 OpenCode 的服务器，在向导中选择 V2。核对项目目录和模型，阅读本机工具权限后再决定是否启用。旧版向导或不兼容的主机可能没有这个选项。
 
-daemon 的 `create_node` 能收下同一组约束，但字段必须放在 `node_spec.flags` 里，不能放在 spec 顶层：
+通过 `create_node` 接入时，需要同时设置以下字段。
 
-- `opencodeGeneration: "v2"`
-- `opencodeUnsafeTools: true`
-- `model` 为 OpenCode 自己的 `provider/model`（恰好一个斜杠）
+- `node_spec.runtime` 为 `opencode-cli`
+- `node_spec.model` 为本机已配置的 `provider/model`
+- `node_spec.flags.opencodeGeneration` 为 `v2`
+- `node_spec.flags.opencodeUnsafeTools` 为 `true`，须由用户对本次创建明确授权
 
 省略代际仍是 V1，不会因为 PATH 上是 V2 二进制就改成 V2。显式代际和已安装的 `opencode --version` 不符时，daemon 在写子节点配置之前拒绝，错误码 `opencode_generation_mismatch`（V2 只接受 `@opencode/cli@2.0.22`）。`--version` 超时不在这一步拒绝。
 
-就绪自检看到 2.x 时，`state` 保持 `unknown`：CLI 被看见，不表示 provider 或登录已经确认。`opencode.ai` 打得通也不证明所选模型可用；本地或局域网 provider 反过来也不依赖那个站点。客户端显示未检测，仍允许继续配置。配置快照里的代际、模式和 unsafe 同意是只读的，`update_node_config` 改不了。
+检测到 CLI 后，仍需检查本机配置、服务连接和模型授权。设备报告 `unknown` 时，先查看检测详情。代际、模式和本机工具授权无法通过 `update_node_config` 修改。
 
 Linux 上，daemon 要看到本轮的启动证据（`opencode-launch-health.json` 里的 bridge / serve / TUI）才把这次共存启动当成完成。Hub 首次注册的 `succeeded`，或启动器自己的退出码 0，单独都不算健康。这个证据路径没有在其它平台验收。
 
-桌面端向导和签名客户端的 V2 创建入口还没有随这页交付。支持矩阵里，经 daemon 创建 `opencode-cli` 仍是未重新做端到端验证的一格。目录读取器（下一节）也不在 daemon 的创建路径上。
-
 ## 模型目录 {#catalog}
 
-[#2574](https://github.com/sleep2agi/agent-network/pull/2574) 在 main 上合入了一个读取器：对调用方已经持有的、带认证的 loopback OpenCode V2 server，读取 provider、model 和默认模型，收成一份快照。它不启动 server，不读 `auth.json`，不发 prompt，也不做付费探测。
+打开已有 V2 节点的模型面板，按提示从该机器上的 OpenCode 服务读取目录。Hub 只允许读取有权访问的节点。读取请求进入队列时，目录可能还没返回。
 
-这份快照**还没有**接到 daemon 派发、Hub 授权、心跳或客户端的模型选择。调用方自己填的 scope 标签不等于已经授权。快照的 `invocationVerified` 固定是 false，`completeness` 是 `unknown`，空列表也一样。不能把快照里的个数当成「这些模型已经可用」。
+- **有模型**　核对服务商和模型 ID，选择后查看节点的应用结果，再发一条简短任务验证。
+- **目录为空或读不到**　检查节点与服务是否在线、所选项目的 OpenCode 配置以及账号授权。内置候选和目录条目均不能证明模型有可用额度。
 
-它也还不是一条用户命令，并且不在 2026-10-11 已发布的 `preview` 包（`2.3.0-preview.162`）里。创建节点今天仍然只复制本机 `opencode.json`，不调用这个读取器。
+创建新节点时仍需让 `provider/model` 与项目的 OpenCode 配置一致。[了解目录读取接口](/api/mcp-tools)
 
 ## 已知限制 {#limits}
 
 - 成熟度是 preview。没有 V2 安全预设；unsafe-tools 不能默认勾选，不能从别的 runtime 或模板继承，拒绝之后也不能自动重试。
 - 只接受 `@opencode/cli@2.0.22` 的共存。V2 会话没有承诺能降级成 V1 会话。
-- 现有 V2 验收在 Linux。不要把 V1 的 macOS 说明或 Windows 当成 V2 已支持。
-- 模型目录读取器未接线。没有「从 Hub 拉一份已验证模型列表」的产品入口。
+- Linux 上的共存验收不涵盖其他桌面系统。Windows 的共享服务接入条件见[安装与前置](#install)。
 - 普通消息不在 V2 TUI 弹 toast。
 - 模型是否会调用 CommHub 工具，没有作为用户路径验收。
 - `opencode-cli` 不能用 `anet node clone` 复制，要重新 create。

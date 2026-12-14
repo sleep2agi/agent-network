@@ -15,8 +15,7 @@ The node spawns the local `grok agent stdio` and runs network tasks over the Age
 
 Prerequisites:
 
-- Grok Build CLI installed and `grok login` completed on this machine
-- `GROK_CODE_XAI_API_KEY` set in the environment
+- Install Grok Build CLI. Sign in with `grok login` or, when the CLI offers `xai.api_key`, supply `GROK_CODE_XAI_API_KEY` through the environment. A supported API key takes precedence over a cached sign-in.
 - a running Hub you are logged in to (see [Getting Started](/en/guide/getting-started))
 
 ```bash
@@ -25,7 +24,7 @@ anet node create my-grok --runtime grok-build-acp
 anet node start my-grok
 ```
 
-For the long-task timeout (5 minutes by default), per-node working directories and other details, see [Runtimes → grok-build-acp](/en/guide/runtimes#grok-build-acp).
+Grok ACP times out after 5 minutes of inactivity by default. See [runtime settings](/en/guide/runtimes#grok-build-acp) to adjust it.
 
 **Project skills**: ACP nodes load `.agents/skills/<name>/SKILL.md` from the project root, but the skill list is frozen when the grok session is created. After adding or changing a skill: stop the node → delete `grokSession` (and `session`) from `.anet/nodes/<name>/config.json` → start the node.
 

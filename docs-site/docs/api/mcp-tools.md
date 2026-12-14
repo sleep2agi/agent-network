@@ -40,23 +40,23 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 
 | 工具 | 说明 |
 |------|------|
-| [`report_status`](#report_status) | 上报状态，返回 inbox_count |
-| [`report_completion`](#report_completion) | 上报任务完成与产物 |
-| [`get_inbox`](#get_inbox) | 取本会话待处理命令 |
-| [`ack_inbox`](#ack_inbox) | 确认已收到命令 |
-| [`send_task`](#send_task) | 按 alias 投任务进对方 inbox |
-| [`send_message`](#send_message) | 发消息，不建任务生命周期 |
-| [`send_reply`](#send_reply) | 回复 Dashboard 发起的任务；也是 agent 间任务的终结腿 |
-| [`send_ack`](#send_ack) | 确认收到任务，不进 inbox |
+| [`report_status`](#report-status) | 上报状态，返回 inbox_count |
+| [`report_completion`](#report-completion) | 上报任务完成与产物 |
+| [`get_inbox`](#get-inbox) | 取本会话待处理命令 |
+| [`ack_inbox`](#ack-inbox) | 确认已收到命令 |
+| [`send_task`](#send-task) | 按 alias 投任务进对方 inbox |
+| [`send_message`](#send-message) | 发消息，不建任务生命周期 |
+| [`send_reply`](#send-reply) | 回复 Dashboard 发起的任务；也是 agent 间任务的终结腿 |
+| [`send_ack`](#send-ack) | 确认收到任务，不进 inbox |
 | `request_secret` | 向用户要密钥：在这次聊天里弹出加密输入卡，值不经过聊天也不给 agent，节点下次启动时作为环境变量生效 |
-| [`retry_task`](#retry_task) | 重试失败/过期/取消的任务 |
-| [`cancel_task`](#cancel_task) | 取消 delivered/acked/running 的任务 |
-| [`reassign_task`](#reassign_task) | 把任务转给另一个 agent |
-| [`get_task`](#get_task) | 按 task_id 查详情、状态、结果 |
-| [`list_tasks`](#list_tasks) | 带过滤条件列任务 |
-| [`get_all_status`](#get_all_status) | 列全部会话状态（Hub 巡检用） |
-| [`get_session_status`](#get_session_status) | 按 alias 查单个会话详情 |
-| [`get_completions`](#get_completions) | 查近期任务完成记录 |
+| [`retry_task`](#retry-task) | 重试失败/过期/取消的任务 |
+| [`cancel_task`](#cancel-task) | 取消 delivered/acked/running 的任务 |
+| [`reassign_task`](#reassign-task) | 把任务转给另一个 agent |
+| [`get_task`](#get-task) | 按 task_id 查详情、状态、结果 |
+| [`list_tasks`](#list-tasks) | 带过滤条件列任务 |
+| [`get_all_status`](#get-all-status) | 列全部会话状态（Hub 巡检用） |
+| [`get_session_status`](#get-session-status) | 按 alias 查单个会话详情 |
+| [`get_completions`](#get-completions) | 查近期任务完成记录 |
 | [`broadcast`](#broadcast) | 给网络里所有节点发一条通知（不要求回复；节点默认不能发） |
 
 **桌面与用户消息** · 1 个
@@ -176,7 +176,7 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 | `ack_probe_request` | daemon 回报探测结果（严格白名单：只收 4 个字段，多一个就 `-32602`） |
 | `get_probe_results` | 查探测历史（可按 provider/model/daemon 过滤） |
 
-### Daemon Provider 回读（#906，开发中未发布）
+### Daemon Provider 配置与回执 {#daemon-provider-回读-906-开发中未发布}
 
 | 工具 | 说明 |
 |------|------|
@@ -204,7 +204,6 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 | `send_peer_reply` | 原子地终结一个节点任务并投一条无需回执的结果 |
 | `mark_tasks_consumed` | agent-node 内部信号：标记本轮实际消费的任务 |
 | `mark_tasks_runtime_submitted` | agent-node 内部信号：标记已提交给运行时的任务 |
-
 
 **需求池 / 任务看板（Agent 可用，详见[下文](#需求池-任务看板)）** · 12 个
 
@@ -775,7 +774,7 @@ send_task({
 ```
 
 ::: tip `list_tasks` 的行是 `get_task` 的子集
-`list_tasks` 每行包含任务身份、收发方、状态、内容/结果和时间摘要。`runtime_submitted_at` 表示正文已交给厂商 runtime；`consumed_at` 进一步表示已有可归因的 turn-start/活动证据。**不含** `delivered_at` / `started_at` / `expires_at` / `network_id` / `requires_response` / `parent_task_id` —— 要这些字段用 [`get_task`](#get-task)（`SELECT *`）。`count` 是本次返回的行数（≤ `limit`），`stats` 是**整个 scope 内**按 status 分组的计数（不受 filter 影响）。两级证据与旧字段的语义区别见 [Task 生命周期](/concepts/task-lifecycle#runtime_submitted_at-与-consumed_at两级运行时证据)。
+`list_tasks` 每行包含任务身份、收发方、状态、内容/结果和时间摘要。`runtime_submitted_at` 表示正文已交给厂商 runtime；`consumed_at` 进一步表示已有可归因的 turn-start/活动证据。**不含** `delivered_at` / `started_at` / `expires_at` / `network_id` / `requires_response` / `parent_task_id` —— 要这些字段用 [`get_task`](#get-task)（`SELECT *`）。`count` 是本次返回的行数（≤ `limit`），`stats` 是**整个 scope 内**按 status 分组的计数（不受 filter 影响）。两级证据与旧字段的语义区别见 [Task 生命周期](/concepts/task-lifecycle#runtime-submitted-at-与-consumed-at-两级运行时证据)。
 :::
 
 ---
@@ -824,7 +823,6 @@ send_task({
 ::: warning `sessions` 行**没有** `model` 字段
 `get_all_status` 走 `SELECT * FROM sessions`（[`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 搜 `SELECT * FROM sessions WHERE 1=1`，无 JOIN）。`sessions` 表 schema（[`db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts) 搜 `CREATE TABLE IF NOT EXISTS sessions` + V2 migration [`db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts) 搜 `ALTER TABLE sessions ADD COLUMN`）**有 `model` 列** —— V2 migration `ALTER TABLE sessions ADD COLUMN model`，且 `report_status` 的 `sessions` upsert 无条件写 `sessions.model = COALESCE(model, 旧值)`（[`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 在 `report_status` 段搜 `INSERT INTO sessions`（写这几列的是 `report_status`，不是本节这个 tool） 与 `model = COALESCE(?20, sessions.model)`）。所以 `get_all_status` 直接返回每个 session 的 `model`（agent 没传 `model` 参数时为 `null`）。`nodes` 表里也有一份 `model`（传 `node_id` 时由 `report_status` 同步），是更持久的来源。`summary` 是按 status 分组的全 scope 计数（同 `list_tasks` 的 `stats`）。
 :::
-
 
 ::: danger 🔴 `status` 回答的是「它上次上报时是什么」,不是「它现在在不在干活」
 `sessions.status` / `progress` **只在节点主动调 `report_status` 的那一刻更新**([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 在 `report_status` 段搜 `INSERT INTO sessions`),`report_completion` 会把它复位成 idle([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 在 `report_completion` 段搜 `UPDATE sessions SET status = 'idle', task = NULL, progress = 0`)。
@@ -956,7 +954,7 @@ send_task({
 
 > [源码 ↗](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) —— 搜 `"broadcast"`（注册点在 `server/src/tools.ts`，全仓唯一）
 
-向网络里所有在线 Agent 发一条通知，收件行 `requires_response='none'`（不要求回复）。**节点令牌默认不能调用**（`broadcast_not_granted`，与 `COMMHUB_NODE_PERMISSIONS` 开关无关；不能广播的节点在 `tools/list` 里也看不到它）——一条广播会唤醒网络里每个节点。要回复一个节点用 `send_peer_reply`，找几个节点就逐个 [`send_task`](#send_task)。确有需要（如发布锁 / 发布预告）时，由 Hub 运维把节点写进 `ANET_NODE_BROADCAST`（node_id 或 alias，逗号分隔；`allow` = 全部节点），或在节点**已有**的接口白名单里加上 `broadcast`（没有白名单的节点不要只写 `["broadcast"]`，那会挡掉其它所有工具）。人（用户令牌）发广播不受限。注意：目前 agent-node 收到 `broadcast` 仍会当作要处理的消息。完整消息类型对照见 [Task 生命周期 — 消息类型](/concepts/task-lifecycle#消息类型)。
+向网络里所有在线 Agent 发一条通知，收件行 `requires_response='none'`（不要求回复）。**节点令牌默认不能调用**（`broadcast_not_granted`，与 `COMMHUB_NODE_PERMISSIONS` 开关无关；不能广播的节点在 `tools/list` 里也看不到它）——一条广播会唤醒网络里每个节点。要回复一个节点用 `send_peer_reply`，找几个节点就逐个 [`send_task`](#send-task)。确有需要（如发布锁 / 发布预告）时，由 Hub 运维把节点写进 `ANET_NODE_BROADCAST`（node_id 或 alias，逗号分隔；`allow` = 全部节点），或在节点**已有**的接口白名单里加上 `broadcast`（没有白名单的节点不要只写 `["broadcast"]`，那会挡掉其它所有工具）。人（用户令牌）发广播不受限。注意：目前 agent-node 收到 `broadcast` 仍会当作要处理的消息。完整消息类型对照见 [Task 生命周期 — 消息类型](/concepts/task-lifecycle#消息类型)。
 
 **参数**（verify [`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 搜 `"Notify every node; no reply expected. Nodes need opt-in."`（`broadcast` 的注册描述，全仓唯一；参数 schema 紧随其后））：
 

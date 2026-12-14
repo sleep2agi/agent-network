@@ -82,7 +82,7 @@ If the target node is degraded (Hub `0.9.0-preview.86`+, see [health and degrade
 
 ## Alerts when a schedule keeps failing {#failing}
 
-From the Hub release that carries #523 (not on latest yet), a schedule whose **every run fails** also alerts its creator instead of failing silently:
+Hub `0.9.0-preview.280` and `0.9.7` both notify the creator when a schedule fails repeatedly. The following defaults apply.
 
 - **What counts as a failure**: a run whose history status is `failed`. That covers a dispatched task the node ended as failed (for example an upstream model refusal) and a run that failed at dispatch (node missing, not active, degraded, or the creator lost access). Skipped, cancelled, timed-out (`expired`, covered by the previous section) and still-open runs neither count nor break the streak.
 - **Alert**: when the failures since the last successful run reach 5, the person who created the schedule gets **one** notice, 「定时任务连续失败」 (schedule keeps failing), through the same path as the stuck alert: in the app, in the target node's conversation. It names the schedule, the target node, the failure count, the latest error (truncated to 300 characters) and how to pause it.
