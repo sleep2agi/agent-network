@@ -17,16 +17,23 @@ import {
   validateHubProviderProbeBaseUrl,
 } from './probe-validate';
 import {
+  getHubProviderEndpointsMap,
+  HUB_PROVIDER_PROTOCOLS,
   isCodexNodeHubProviderRuntime,
-  isHubProviderProtocolSupportedForNodeRuntime,
+  isHubProviderProtocol,
   isValidHubProviderModelId,
+  listHubProviderSupportedProtocols,
   recordHubProviderBinding,
+  resolveHubProviderEndpointForRuntime,
   resolveNodeHubProviderRuntime,
   sanitizeHubProviderDiagnostic,
   type HubProviderBindingStatus,
   type HubProviderDriftState,
+  type HubProviderEndpoints,
+  type HubProviderProtocol,
   type HubProviderTargetKind,
   type HubProviderVerificationState,
+  type ResolvedHubProviderEndpoint,
 } from './hub-provider-ledger';
 import {
   clampOpenCodeV2ProviderWaitMs,
@@ -36,12 +43,24 @@ import {
   type OpenCodeV2ProviderHumanCaller,
 } from './opencode-v2-provider-relay';
 
-export { isValidHubProviderModelId, sanitizeHubProviderDiagnostic } from './hub-provider-ledger';
+export {
+  getHubProviderEndpointsMap,
+  HUB_PROVIDER_PROTOCOLS,
+  isHubProviderProtocol,
+  isValidHubProviderModelId,
+  listHubProviderSupportedProtocols,
+  resolveHubProviderEndpointForRuntime,
+  resolveHubProviderProtocolForRuntime,
+  sanitizeHubProviderDiagnostic,
+} from './hub-provider-ledger';
 export type {
   HubProviderBindingStatus,
   HubProviderDriftState,
+  HubProviderEndpoints,
+  HubProviderProtocol,
   HubProviderTargetKind,
   HubProviderVerificationState,
+  ResolvedHubProviderEndpoint,
 } from './hub-provider-ledger';
 
 type Human = {
@@ -52,7 +71,7 @@ type Human = {
   rawCredential?: string;
   isGlobalAdmin?: boolean;
 };
-type Protocol = 'openai-responses' | 'openai-chat-completions' | 'anthropic-messages';
+type Protocol = HubProviderProtocol;
 type Config = {
   id: string;
   label: string;
@@ -60,6 +79,7 @@ type Config = {
   protocol: Protocol;
   baseUrl: string;
   models: string[];
+  endpoints?: HubProviderEndpoints;
 };
 
 const denied = <E extends ProviderWriteErrorCode>(error: E) => ({ ok: false as const, error });
@@ -134,22 +154,114 @@ function auth(h: Human, write: boolean, owner = false) {
   return null;
 }
 
+function isValidSecondaryEndpointUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 2048 || /[\s\x00-\x1f\x7f]/.test(rawUrl)) {
+    return false;
+  }
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) return false;
+  if (u.port && u.port !== '443') return false;
+  const host = stripBrackets(u.hostname);
+  if (isBlockedPrivateHostname(host) || isIP(host) !== 0) return false;
+  return true;
+}
+
+function normalizeValidatedEndpoints(
+  primaryProtocol: Protocol,
+  primaryBaseUrl: string,
+  rawEndpoints: unknown,
+): { ok: true; endpoints?: HubProviderEndpoints } | { ok: false } {
+  if (rawEndpoints === undefined) return { ok: true, endpoints: undefined };
+  if (!rawEndpoints || typeof rawEndpoints !== 'object' || Array.isArray(rawEndpoints)) return { ok: false };
+  const record = rawEndpoints as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 0) return { ok: true, endpoints: undefined };
+
+  const secondary: HubProviderEndpoints = {};
+  let hasSecondary = false;
+  for (const key of keys) {
+    if (!isHubProviderProtocol(key)) return { ok: false };
+    const val = record[key];
+    if (typeof val !== 'string' || !val || val.length > 2048 || /[\s\x00-\x1f\x7f]/.test(val)) return { ok: false };
+    if (key === primaryProtocol) {
+      if (val !== primaryBaseUrl) return { ok: false };
+      continue;
+    }
+    if (!isValidSecondaryEndpointUrl(val)) return { ok: false };
+    secondary[key] = val;
+    hasSecondary = true;
+  }
+
+  if (!hasSecondary) return { ok: true, endpoints: undefined };
+  // Canonical map always includes the primary endpoint alongside validated secondary endpoints.
+  const normalized: HubProviderEndpoints = {};
+  for (const proto of HUB_PROVIDER_PROTOCOLS) {
+    if (proto === primaryProtocol) {
+      normalized[proto] = primaryBaseUrl;
+    } else if (secondary[proto]) {
+      normalized[proto] = secondary[proto];
+    }
+  }
+  return { ok: true, endpoints: normalized };
+}
+
+function endpointsEqual(a: HubProviderEndpoints | undefined, b: HubProviderEndpoints | undefined): boolean {
+  for (const proto of HUB_PROVIDER_PROTOCOLS) {
+    if ((a?.[proto] ?? undefined) !== (b?.[proto] ?? undefined)) return false;
+  }
+  return true;
+}
+
+function hasNewCrossOriginEndpoint(
+  previous: Config,
+  nextEndpoints: HubProviderEndpoints | undefined,
+): boolean {
+  if (!nextEndpoints) return false;
+  const allowedOrigins = new Set<string>();
+  const prevMap = getHubProviderEndpointsMap(previous);
+  for (const proto of HUB_PROVIDER_PROTOCOLS) {
+    const prevUrl = prevMap[proto];
+    if (!prevUrl) continue;
+    try {
+      allowedOrigins.add(new URL(prevUrl).origin);
+    } catch {}
+  }
+  for (const proto of HUB_PROVIDER_PROTOCOLS) {
+    const nextUrl = nextEndpoints[proto];
+    if (!nextUrl || nextUrl === prevMap[proto]) continue;
+    try {
+      if (!allowedOrigins.has(new URL(nextUrl).origin)) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 function validConfig(value: any): value is Config {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).some(k => !['id', 'label', 'enabled', 'protocol', 'baseUrl', 'models', 'key', 'secretKeyRef'].includes(k))
+    || Object.keys(value).some(k => !['id', 'label', 'enabled', 'protocol', 'baseUrl', 'models', 'endpoints', 'key', 'secretKeyRef'].includes(k))
     || !idValid(value.id) || typeof value.label !== 'string' || !value.label.trim() || value.label.length > 100
     || /[\x00-\x1f\x7f]/.test(value.label) || typeof value.enabled !== 'boolean'
-    || !['openai-responses', 'openai-chat-completions', 'anthropic-messages'].includes(value.protocol)
+    || !isHubProviderProtocol(value.protocol)
     || typeof value.baseUrl !== 'string' || value.baseUrl.length > 2048
     || !Array.isArray(value.models) || !value.models.length || value.models.length > 200
     || new Set(value.models).size !== value.models.length
     || value.models.some((m: unknown) => !isValidHubProviderModelId(m))) return false;
   try {
     const u = new URL(value.baseUrl);
-    return ['https:', 'http:'].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash;
+    if (!(['https:', 'http:'].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash)) {
+      return false;
+    }
   } catch {
     return false;
   }
+  return normalizeValidatedEndpoints(value.protocol, value.baseUrl, value.endpoints).ok;
 }
 
 type Row = {
@@ -197,8 +309,9 @@ function publicRow(networkId: string, stored: Row, exposeRef = false) {
     ...(verifiedAt !== null && Number.isFinite(verifiedAt) ? { verified_at: verifiedAt } : {}),
     ...(verificationMessage !== null ? { verification_message: verificationMessage } : {}),
     ...(verificationLatencyMs !== null && Number.isFinite(verificationLatencyMs) ? { verification_latency_ms: verificationLatencyMs } : {}),
-    // Strictly preserve legacy compatible_runtimes semantics for older clients.
-    compatible_runtimes: config.protocol === 'openai-responses' ? ['codex-tui'] : [],
+    // Strictly preserve legacy compatible_runtimes semantics for older clients;
+    // multi-protocol providers that also configure `openai-responses` likewise support `codex-tui`.
+    compatible_runtimes: resolveHubProviderEndpointForRuntime(config, 'codex-tui') ? ['codex-tui'] : [],
   };
 }
 
@@ -261,21 +374,48 @@ export function putHubProvider(h: Human, revision: number, input: unknown) {
   const old = row(h.networkId!, value.id);
   if ((old ? Number(old.revision) : 0) !== revision) return denied('hub_provider_revision_conflict');
   const previous = old ? JSON.parse(old.config_json) as Config : null;
-  if (!value.key && !value.secretKeyRef && (!old || previous?.baseUrl !== value.baseUrl || previous?.protocol !== value.protocol)) return denied('provider_key_required');
+  const normalizedEndpointsRes = normalizeValidatedEndpoints(value.protocol, value.baseUrl, value.endpoints);
+  if (!normalizedEndpointsRes.ok) return denied('invalid_hub_provider');
+  const normalizedEndpoints = normalizedEndpointsRes.endpoints;
+  if (
+    !value.key
+    && !value.secretKeyRef
+    && (
+      !old
+      || !previous
+      || previous.baseUrl !== value.baseUrl
+      || previous.protocol !== value.protocol
+      || hasNewCrossOriginEndpoint(previous, normalizedEndpoints)
+    )
+  ) {
+    return denied('provider_key_required');
+  }
   // A new plaintext key belongs to this Provider. Never overwrite a separately
   // named shared key merely because the previous config referenced it.
   const privateRef = `HUB_PROVIDER_${createHash('sha256').update(JSON.stringify([h.networkId, value.id])).digest('hex').slice(0, 32).toUpperCase()}`;
   const ref = value.secretKeyRef ?? (value.key ? privateRef : old!.secret_key_ref);
-  const { key, secretKeyRef, ...config } = value;
+  const { key, secretKeyRef, endpoints: _rawEndpoints, ...baseConfig } = value;
+  const config: Config = {
+    ...baseConfig,
+    ...(normalizedEndpoints ? { endpoints: normalizedEndpoints } : {}),
+  };
 
-  // Reset verification to 'not_checked' whenever endpoint, protocol, key/ref, or models change.
+  // Reset verification to 'not_checked' whenever endpoint, protocol, secondary endpoints, key/ref, or models change.
   const modelsChanged = !previous
     || previous.models.length !== config.models.length
     || previous.models.some((m, idx) => m !== config.models[idx]);
+  const prevNormalizedEndpoints = previous
+    ? (() => {
+        const res = normalizeValidatedEndpoints(previous.protocol, previous.baseUrl, previous.endpoints);
+        return res.ok ? res.endpoints : previous.endpoints;
+      })()
+    : undefined;
+  const endpointsChanged = !endpointsEqual(prevNormalizedEndpoints, config.endpoints);
   const resetVerification = !old
     || !previous
     || previous.baseUrl !== config.baseUrl
     || previous.protocol !== config.protocol
+    || endpointsChanged
     || old.secret_key_ref !== ref
     || Boolean(key)
     || modelsChanged;
@@ -368,7 +508,9 @@ export function bindHubProvider(h: Human, input: { id: string; revision: number;
   const config = JSON.parse(stored.config_json) as Config;
   if (!config.enabled) return denied('hub_provider_disabled');
   // Never silently treat Chat Completions/Anthropic as Codex Responses.
-  if (config.protocol !== 'openai-responses') return denied('runtime_protocol_not_supported');
+  // Multi-protocol providers that explicitly configure an `openai-responses` endpoint resolve cleanly.
+  const resolvedEndpoint = resolveHubProviderEndpointForRuntime(config, 'codex-tui');
+  if (!resolvedEndpoint) return denied('runtime_protocol_not_supported');
   const targetId = `hub_${createHash('sha256').update(JSON.stringify([h.networkId, input.id])).digest('hex').slice(0, 24)}`;
   try {
     const key = vaultGet(h.networkId!, stored.secret_key_ref);
@@ -379,7 +521,7 @@ export function bindHubProvider(h: Human, input: { id: string; revision: number;
       enabled: true,
       runtimes: [{
         runtime: 'codex-tui',
-        auth: [{ id: 'hub_key', kind: 'api_key', models: config.models, baseUrl: config.baseUrl, key }],
+        auth: [{ id: 'hub_key', kind: 'api_key', models: config.models, baseUrl: resolvedEndpoint.baseUrl, key }],
       }],
     });
     if (!queued.ok) return queued;
@@ -867,7 +1009,7 @@ function buildProbeEndpoints(protocol: Protocol, baseUrl: string): {
 export async function testHubProvider(
   h: Human,
   providerId: string,
-  opts: HubProviderProbeTransport & { now?: number } = {},
+  opts: HubProviderProbeTransport & { now?: number; protocol?: Protocol | string } = {},
 ) {
   const refusal = auth(h, true);
   if (refusal) return refusal;
@@ -883,6 +1025,16 @@ export async function testHubProvider(
   } catch {
     return denied('invalid_hub_provider');
   }
+
+  const endpointMap = getHubProviderEndpointsMap(config);
+  const supportedProtocols = listHubProviderSupportedProtocols(config);
+  let targetProtocol: Protocol = config.protocol;
+  if (opts.protocol !== undefined) {
+    if (!isHubProviderProtocol(opts.protocol)) return denied('invalid_hub_provider');
+    if (!endpointMap[opts.protocol]) return denied('runtime_protocol_not_supported');
+    targetProtocol = opts.protocol;
+  }
+  const targetBaseUrl = endpointMap[targetProtocol] ?? config.baseUrl;
 
   let apiKey: string | null = null;
   try {
@@ -934,8 +1086,10 @@ export async function testHubProvider(
       verified_at: now,
       verification_message: safeMessage,
       verification_latency_ms: latency,
+      supported_protocols: supportedProtocols,
       probe: {
         reachable: result.verified,
+        protocol: targetProtocol,
         endpoint: result.endpoint,
         http_status: result.httpStatus,
         reason: result.reason,
@@ -989,10 +1143,10 @@ export async function testHubProvider(
   const rawTimeout = effectiveTransport.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const timeoutMs = Math.max(MIN_PROBE_TIMEOUT_MS, Math.min(MAX_PROBE_TIMEOUT_MS, Math.floor(rawTimeout)));
 
-  const endpoints = buildProbeEndpoints(config.protocol, config.baseUrl);
+  const endpoints = buildProbeEndpoints(targetProtocol, targetBaseUrl);
   const t0 = performance.now();
 
-  const targetCheck = await validateProbeTargetUrl(config.baseUrl, lookupFn);
+  const targetCheck = await validateProbeTargetUrl(targetBaseUrl, lookupFn);
   if (!targetCheck.ok) {
     return persistAndBuild({
       verified: false,
@@ -1526,7 +1680,8 @@ export async function syncHubProvider(
         || isCodexNodeHubProviderRuntime(target.runtime)
       )
     ) {
-      if (!isHubProviderProtocolSupportedForNodeRuntime(target.runtime, config.protocol)) {
+      const resolvedEndpoint = resolveHubProviderEndpointForRuntime(config, target.runtime);
+      if (!resolvedEndpoint) {
         return {
           ok: false,
           targetId: target.target_id,

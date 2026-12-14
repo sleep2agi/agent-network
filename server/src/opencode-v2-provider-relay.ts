@@ -28,12 +28,14 @@ import { decryptSecret, encryptSecret, VaultError, vaultGet } from "./vault.js";
 import { isReservedEnvKey } from "./shared/reserved-env.js";
 import {
   isCodexNodeHubProviderRuntime,
-  isHubProviderProtocolSupportedForNodeRuntime,
+  isHubProviderProtocol,
   isValidHubProviderModelId,
   markHubProviderBindingResult,
   recordHubProviderBinding,
   removeNodeHubProviderBinding,
+  resolveHubProviderEndpointForRuntime,
   resolveNodeHubProviderRuntime,
+  type HubProviderEndpoints,
 } from "./hub-provider-ledger.js";
 import { sanitizeCodexModelSource, type CodexModelSourceSnapshot } from "./codex-catalog.js";
 import {
@@ -1469,12 +1471,40 @@ export function createOpenCodeV2ProviderRequest(
       ? (cfg.protocol as OpenCodeV2HubProviderProtocol)
       : null;
     const cfgBaseUrl = validateCustomBaseUrl(cfg.baseUrl);
+    let cfgEndpoints: HubProviderEndpoints | undefined;
+    let endpointsValid = true;
+    if (cfg.endpoints !== undefined) {
+      if (!isPlainRecord(cfg.endpoints)) {
+        endpointsValid = false;
+      } else {
+        const parsedEndpoints: HubProviderEndpoints = {};
+        for (const [protoKey, rawEndpointUrl] of Object.entries(cfg.endpoints)) {
+          if (!isHubProviderProtocol(protoKey) || !VALID_HUB_PROTOCOLS.has(protoKey)) {
+            endpointsValid = false;
+            break;
+          }
+          const validEndpointUrl = validateCustomBaseUrl(rawEndpointUrl);
+          if (!validEndpointUrl) {
+            endpointsValid = false;
+            break;
+          }
+          if (cfgProtocol && cfgBaseUrl && protoKey === cfgProtocol && validEndpointUrl !== cfgBaseUrl) {
+            endpointsValid = false;
+            break;
+          }
+          parsedEndpoints[protoKey] = validEndpointUrl;
+        }
+        if (endpointsValid && Object.keys(parsedEndpoints).length > 0) {
+          cfgEndpoints = parsedEndpoints;
+        }
+      }
+    }
     const cfgModels =
       Array.isArray(cfg.models) && cfg.models.length > 0 && cfg.models.length <= 200
       && cfg.models.every((m): m is string => isValidHubProviderModelId(m))
         ? [...cfg.models]
         : null;
-    if (!cfgId || !cfgLabel || !cfgProtocol || !cfgBaseUrl || !cfgModels) {
+    if (!cfgId || !cfgLabel || !cfgProtocol || !cfgBaseUrl || !cfgModels || !endpointsValid) {
       return fail(400, "invalid_hub_provider", {
         message: "Hub provider configuration is incompatible with node provider constraints",
       });
@@ -1484,7 +1514,11 @@ export function createOpenCodeV2ProviderRequest(
         message: "requested model is not configured on this Hub provider",
       });
     }
-    if (!isHubProviderProtocolSupportedForNodeRuntime(targetBindingRuntime, cfgProtocol)) {
+    const resolvedEndpoint = resolveHubProviderEndpointForRuntime(
+      { protocol: cfgProtocol, baseUrl: cfgBaseUrl, endpoints: cfgEndpoints },
+      targetBindingRuntime,
+    );
+    if (!resolvedEndpoint) {
       const message = targetBindingRuntime === "claude-agent-sdk"
         ? "claude-agent-sdk nodes only support Hub Providers with protocol=anthropic-messages"
         : isCodexNodeHubProviderRuntime(targetBindingRuntime)
@@ -1507,8 +1541,8 @@ export function createOpenCodeV2ProviderRequest(
     const dispatchSpec: OpenCodeV2HubProviderDispatchSpec = {
       id: cfgId,
       label: cfgLabel,
-      protocol: cfgProtocol,
-      baseUrl: cfgBaseUrl,
+      protocol: resolvedEndpoint.protocol,
+      baseUrl: resolvedEndpoint.baseUrl,
       models: cfgModels,
     };
     payloadToStore.hubProviderId = hubProviderId;

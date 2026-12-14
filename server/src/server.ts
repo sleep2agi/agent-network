@@ -5746,7 +5746,26 @@ return Bun.serve({
       }
 
       if (hubProviderTestMatch) {
-        const probed = await testHubProvider(human, providerId);
+        let testProtocol: unknown = url.searchParams.get("protocol")?.trim() || undefined;
+        try {
+          const rawText = await req.text();
+          if (rawText.trim()) {
+            const parsed = JSON.parse(rawText);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+            }
+            if ("protocol" in parsed && parsed.protocol !== undefined) {
+              testProtocol = parsed.protocol;
+            }
+          }
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+        }
+        const probed = await testHubProvider(
+          human,
+          providerId,
+          testProtocol !== undefined ? { protocol: testProtocol as any } : {},
+        );
         if ("error" in probed) {
           return withCors(req, Response.json(probed, { status: providerWriteStatus(probed.error), headers: noStore }));
         }
