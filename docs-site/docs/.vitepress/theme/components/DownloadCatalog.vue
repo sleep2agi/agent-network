@@ -154,8 +154,8 @@ onMounted(() => {
           </div>
         </div>
         <a class="preview" :href="guide('desktop-app')" :aria-label="t('了解客户端', 'Explore the desktop app')">
-          <img class="light-shot" src="/network/chat-light.webp" width="2880" height="1800" :alt="t('桌面端的 Agent 列表与会话', 'Agent list and conversation on desktop')">
-          <img class="dark-shot" src="/network/chat-dark.webp" width="2880" height="1800" :alt="t('桌面端的 Agent 列表与会话', 'Agent list and conversation on desktop')">
+          <img class="light-shot" loading="lazy" decoding="async" src="/network/chat-light.webp" width="2880" height="1800" :alt="t('桌面端的 Agent 列表与会话', 'Agent list and conversation on desktop')">
+          <img class="dark-shot" loading="lazy" decoding="async" src="/network/chat-dark.webp" width="2880" height="1800" :alt="t('桌面端的 Agent 列表与会话', 'Agent list and conversation on desktop')">
         </a>
       </div>
     </header>

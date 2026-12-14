@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitepress'
 import { withMermaid } from 'vitepress-plugin-mermaid'
 import { catalogFromManifest } from '../../api/desktop-downloads.mjs'
@@ -7,6 +8,24 @@ export default withMermaid(defineConfig({
   title: 'Agent Network',
   description: '本地优先的多 Agent 协作平台 — Apache 2.0 开源，自部署，纯本机',
   cleanUrls: true,
+  // The plugin imports its renderer into the global app. Keep its Markdown
+  // and theme integration, but fetch the renderer only when a chart mounts.
+  vite: {
+    resolve: {
+      alias: [{
+        find: /^vitepress-plugin-mermaid\/Mermaid\.vue$/,
+        replacement: fileURLToPath(new URL('./theme/LazyMermaid.ts', import.meta.url)),
+      }],
+    },
+  },
+  // VitePress also preloads dynamic imports of its app entry. Leave the
+  // renderer hint on diagram pages, without fetching it on every other page.
+  transformHead({ head, content }) {
+    if (content.includes('class="mermaid"')) return
+    const hint = head.findIndex(([tag, attrs]) =>
+      tag === 'link' && attrs?.rel === 'modulepreload' && /\/Mermaid\.[^/]+\.js$/.test(attrs.href))
+    if (hint !== -1) head.splice(hint, 1)
+  },
   // 首页(zh / en)的标语只写在 frontmatter 的 hero.text 一处(#567):<title> 后缀、meta description
   // 和 og / twitter 标签都从 hero.text(标语)+ hero.tagline(副标题)派生,换标语只改 index.md 那一行。
   // 同时支持使用自定义布局的中英文首页。
