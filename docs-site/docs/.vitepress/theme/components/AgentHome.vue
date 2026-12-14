@@ -84,7 +84,7 @@ function tryDemo() {
                 <ellipse v-for="i in 8" :key="i" cx="300" cy="210" :rx="218+i*5" :ry="89+i*4" :transform="`rotate(${i*5-32} 300 210)`"/>
                 <circle v-for="r in [82,115,181]" :key="r" cx="300" cy="210" :r="r" stroke-dasharray="2 6"/>
               </g>
-              <g v-for="(d,i) in ['M300 210Q192 217 130 99','M300 210Q411 215 468 119','M300 210Q300 296 379 340']" :key="d">
+              <g v-for="(d,i) in ['M300 210Q192 217 130 99','M300 210Q411 215 468 119','M300 210Q392 251 426 348']" :key="d">
                 <path :d="d" :stroke="handoff[i].color" stroke-width="2" opacity=".6"/>
                 <path v-if="step===i" class="signal" :d="d" pathLength="100" stroke="var(--vp-c-text-1)" stroke-width="3" stroke-linecap="round"/>
               </g>
@@ -234,17 +234,20 @@ h1 em{font-style:normal;background:linear-gradient(107deg,var(--headline) 10%,va
 @keyframes packet{to{stroke-dashoffset:-100}}
 .hub,.node{position:absolute;transform:translate(-50%,-50%)}
 .hub{left:50%;top:71%;font-size:13px;letter-spacing:.02em;color:var(--dim);font-weight:650}
-.node{background:var(--surface);box-shadow:0 8px 20px var(--shadow);border:1px solid var(--edge);border-radius:15px;padding:14px 17px;text-align:left;white-space:nowrap;line-height:1.35;transition:border-color .25s,box-shadow .25s}
-.n0{left:23%;top:23%}.n1{left:80%;top:28%}.n2{left:67%;top:84%}
+.node{font-size:17px;background:var(--surface);box-shadow:0 8px 20px var(--shadow);border:1px solid var(--edge);border-radius:15px;padding:14px 17px;text-align:left;white-space:nowrap;line-height:1.35;transition:border-color .25s,box-shadow .25s}
+.n0{left:23%;top:23%}.n1{left:80%;top:28%}
+/* Keep the lower card clear of the hub label as the orbit narrows. */
+.n2{left:max(67%,calc(50% + 7em));top:85%}
 .node[aria-pressed=true],.node:hover{border-color:var(--agent);box-shadow:0 0 0 3px color-mix(in srgb,var(--agent) 11%,transparent),0 8px 20px var(--shadow)}
 .runtime { display: flex; align-items: center; gap: .48em; white-space: nowrap; }
 .runtime img { width: 1.35em; height: 1.35em; object-fit: contain; flex: none; }
 .runtime[data-runtime="Claude Code"] img { width: 1.62em; height: 1.62em; }
+.runtime[data-runtime="Codex"] img { width: 1.55em; height: 1.55em; }
 .runtime[data-runtime="OpenCode"] img { width: 1em; height: 1.25em; }
 .runtime img + img, .dark .runtime[data-runtime="OpenCode"] img:first-child { display: none; }
 .dark .runtime img + img { display: block; }
 .dark .runtime[data-runtime="Grok"] img { filter: invert(1); }
-.node b{font-size:17px}
+.node b{font-size:inherit;height:1.4em}
 .node small{display:block;color:var(--dim);font-size:13px;margin-top:5px}
 .receipt{position:relative;background:var(--surface);border:1px solid var(--edge);border-radius:16px;padding:18px 72px 18px 22px;max-width:530px;margin:auto}
 .receipt small{font:12px monospace;color:var(--dim);letter-spacing:.08em}.receipt p{color:var(--dim);font-size:14px;margin-top:6px;min-height:2lh}.receipt strong{margin-right:6px}
@@ -305,9 +308,9 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
   .diagram .relay{width:68%}
 }
 .start video{width:100%;height:auto;border-radius:18px;border:1px solid var(--edge);aspect-ratio:16/9;background:var(--surface);display:block}figcaption{font-size:13px;color:var(--dim);margin-top:10px}
-@media(max-width:1040px){.wrap{width:92%}.node{padding:10px 12px}.node b{font-size:15px}.node small{font-size:12px}.hub{font-size:11px}.receipt{padding:14px 59px 14px 16px}.receipt button{right:12px}.engines{font-size:16px}}
+@media(max-width:1040px){.wrap{width:92%}.node{padding:10px 12px;font-size:15px}.node small{font-size:12px}.hub{font-size:11px}.receipt{padding:14px 59px 14px 16px}.receipt button{right:12px}.engines{font-size:16px}}
 @media(max-width:840px){.opening,.split{grid-template-columns:1fr;gap:30px}.opening{padding:54px 0 40px}.wrap{width:min(92%,620px)}.pitch{text-align:center}.pitch p,.signature{margin-inline:auto}.pitch .choices,.more,.engines{justify-content:center}.engines{gap:10px 19px}.engines a{width:100%;text-align:center}.start .more{justify-content:start}.scenario{margin-top:-16px}.screen{border-radius:16px}.tabs button{font-size:14px;padding:8px 11px}.split p,.tour>p{max-width:none}.pitch p,.split p,.tour>p{font-size:16px}.english h1{font-size:clamp(40px,8vw,60px)}}
-@media(max-width:520px){.opening{padding-top:42px}.signature{font-size:12px}h1{font-size:10vw;margin:20px 0 14px}.english h1{font-size:9.6vw}.pitch p{font-size:15px}.choices{gap:10px;margin-top:20px}.choices .solid,.outline{font-size:14px;min-height:46px;padding:0 14px;gap:7px}.map{margin:10px auto 18px}.node{border-radius:10px;padding:7px 9px}.node b{font-size:13px}.node small{font-size:10px;margin-top:2px}.hub{font-size:10px;top:72%}.node .runtime{gap:5px}.receipt div{gap:6px;font-size:14px}.receipt small{font-size:10px}.receipt p{font-size:13px}.tabs{flex-wrap:nowrap;width:100%;justify-content:space-between}.tabs button{font-size:13px;flex:auto;padding:8px 3px}.tourHead{gap:22px}.more{gap:16px}.engines{font-size:14px}.screen img{border-radius:6px}}
+@media(max-width:520px){.opening{padding-top:42px}.signature{font-size:12px}h1{font-size:10vw;margin:20px 0 14px}.english h1{font-size:9.6vw}.pitch p{font-size:15px}.choices{gap:10px;margin-top:20px}.choices .solid,.outline{font-size:14px;min-height:46px;padding:0 14px;gap:7px}.map{margin:10px auto 18px}.node{border-radius:10px;padding:7px 9px;font-size:13px}.n2{top:86%}.node small{font-size:10px;margin-top:2px}.hub{font-size:10px;top:73%}.node .runtime{gap:5px}.receipt div{gap:6px;font-size:14px}.receipt small{font-size:10px}.receipt p{font-size:13px}.tabs{flex-wrap:nowrap;width:100%;justify-content:space-between}.tabs button{font-size:13px;flex:auto;padding:8px 3px}.tourHead{gap:22px}.more{gap:16px}.engines{font-size:14px}.screen img{border-radius:6px}}
 @media(max-width:640px){
   .engines{display:grid;grid-template-columns:repeat(6,auto);gap:16px 8px;justify-content:center;padding:24px 0}
   .engines a{grid-column:1/-1}
@@ -316,8 +319,7 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
 }
 @media(max-width:375px){
   .engines{font-size:13px;column-gap:4px}
-  .n2{left:69%;top:85%}
-  .hub{top:69%}
+  .english .signature{font-size:11px;gap:6px;justify-content:center}
 }
 @media(prefers-reduced-motion:reduce){.signal{animation:none}.solid:hover{transform:none}}
 </style>
