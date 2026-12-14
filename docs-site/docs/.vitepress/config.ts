@@ -8,6 +8,7 @@ export default withMermaid(defineConfig({
   title: 'Agent Network',
   description: '本地优先的多 Agent 协作平台 — Apache 2.0 开源，自部署，纯本机',
   cleanUrls: true,
+  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/network/mark.svg' }]],
   // The plugin imports its renderer into the global app. Keep its Markdown
   // and theme integration, but fetch the renderer only when a chart mounts.
   vite: {

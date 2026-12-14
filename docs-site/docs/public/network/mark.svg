@@ -1,5 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
-  <defs><linearGradient id="a"><stop stop-color="#82adff"/><stop offset="1" stop-color="#65efde"/></linearGradient></defs>
-  <rect width="192" height="192" rx="43" fill="#0c1930"/>
-  <path d="M28 156 64 36 100 156V36L164 156V36" stroke="url(#a)" stroke-width="20" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 88 81" fill="none">
+  <style>
+    @media (prefers-color-scheme: dark) {
+      #start { stop-color: #5b9aff }
+      #end { stop-color: #39dfcc }
+    }
+  </style>
+  <defs>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="9" y1="72" x2="79" y2="9">
+      <stop id="start" stop-color="#1d63db"/>
+      <stop id="end" offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <path d="M9 72 28 9 47 72V9L79 72V9" stroke="url(#ink)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="url(#ink)">
+    <circle cx="9" cy="72" r="6.5"/>
+    <circle cx="79" cy="9" r="6.5"/>
+  </g>
 </svg>
