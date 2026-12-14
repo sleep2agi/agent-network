@@ -1,36 +1,33 @@
 <p align="center">
   <a href="https://www.anet.sh/">
     <picture>
-      <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/mobile-zh-dark.webp">
-      <source media="(max-width: 600px)" srcset="docs/assets/readme/mobile-zh-light.webp">
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/network-zh-dark.webp">
-      <img width="100%" src="docs/assets/readme/network-zh-light.webp" alt="Agent Network · 企业级多 Agent 协作网络。手机和电脑通过 Hub 连接 Codex、Claude Code、AGY、OpenCode 和 Grok。">
+      <source media="(max-width: 600px)" srcset="docs/assets/readme/diagram-zh-small.webp">
+      <img width="100%" src="docs/assets/readme/diagram-zh.webp" alt="桌面、手机、Web 和 CLI 通过自托管 Hub 连接笔记本和服务器。每台机器上的 anet daemon 管理 Claude Code、Codex、AGY、OpenCode 和 Grok 节点。">
     </picture>
   </a>
 </p>
 
-<p align="center">
-  <strong><a href="https://www.anet.sh/download">下载</a> · <a href="#快速上手">快速上手</a> · <a href="https://www.anet.sh/guide/getting-started">文档</a> · <a href="./README.md">English</a></strong>
-</p>
-
-用手机发一句 **“修复登录超时”**。Codex 在 Linux 服务器上定位问题，Claude Code 在 Mac 上改代码，OpenCode 在 Windows 上跑测试。回到电脑，打开同一段对话就能查看结果。
+<p align="center"><strong>Agent Network</strong> · 企业级多 Agent 协作网络</p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
-    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network 桌面工作台，左侧为在线节点，右侧为团队对话">
-  </picture>
+  <a href="https://www.anet.sh/download"><img src="docs/assets/readme/download-zh.svg" width="122" height="46" alt="下载客户端"></a>
+  <a href="#快速上手"><img src="docs/assets/readme/start-zh.svg" width="122" height="46" alt="快速上手"></a>
+  <a href="https://www.anet.sh/guide/getting-started"><img src="docs/assets/readme/docs-zh.svg" width="122" height="46" alt="文档"></a>
+  <a href="./README.md"><img src="docs/assets/readme/language-zh.svg" width="122" height="46" alt="English"></a>
 </p>
 
 ## 快速上手
 
-**推荐使用 [AI Driver](https://www.anet.sh/guide/getting-started#ai-driver)。** 复制下面两段任务，分别交给能操作目标机器的任意 Agent。账号授权由你在本机完成。
+**[AI Driver](https://www.anet.sh/guide/getting-started#ai-driver)**　复制下面这段话，交给能操作目标机器的 Agent。
 
-1. **[部署 Hub](https://www.anet.sh/guide/getting-started#deploy-hub)**。在阿里云等云服务器上部署一个 Hub，拿到 HTTPS 地址。已有 Hub 可以直接跳到下一步。
-2. **[创建节点](https://www.anet.sh/guide/getting-started#connect-node)**。在项目所在的电脑或服务器上接入同一个 Hub，确认节点在线。
-3. **[下载客户端](https://www.anet.sh/download)**。手机或电脑登录同一个 Hub，选中节点，发出第一条任务。
+```text
+请按 https://www.anet.sh/guide/getting-started#ai-driver 搭建 Agent Network。
+先确认目标服务器、Hub 地址和项目目录。已有 Hub 就复用，否则帮我部署。
+创建并启动项目节点，确认在线，告诉我怎样从手机发第一条任务。
+需要登录时让我在本机完成，不要把密钥发到对话里。
+```
 
-只用一台电脑时，可以从[桌面应用的本地工作区](https://www.anet.sh/guide/getting-started#desktop)开始，使用内置 Hub。
+已有 Hub 可以直接[创建节点](https://www.anet.sh/guide/getting-started#connect-node)。第一次[部署 Hub](https://www.anet.sh/guide/getting-started#deploy-hub) 可用阿里云等云服务器。只用一台电脑时，选择[桌面内置 Hub](https://www.anet.sh/guide/getting-started#desktop)。
 
 <details>
 <summary><strong>用 CLI 在服务器上安装</strong></summary>
@@ -82,6 +79,18 @@ anet demo pr-review
 
 ## 工作台一览
 
+在手机上发一句 **“修复登录超时”**。Codex 在服务器上定位问题，Claude Code 在笔记本上改代码，OpenCode 跑完测试，把结果发回同一段对话。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
+    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network 桌面工作台，左侧为在线节点，右侧为团队对话">
+  </picture>
+</p>
+
+<details>
+<summary>查看任务看板、模型配置、项目文件和团队规则</summary>
+
 <table>
   <tr>
     <td width="50%">
@@ -117,6 +126,8 @@ anet demo pr-review
   </tr>
 </table>
 
+</details>
+
 <details>
 <summary>查看 3D 军团和实时网络拓扑</summary>
 
@@ -135,10 +146,6 @@ anet demo pr-review
 | 离开电脑后跟进 | 通过手机客户端或[飞书](https://www.anet.sh/guide/feishu)接收进展。 |
 
 ## 系统架构
-
-<div align="center">
-  <img width="100%" alt="桌面端、移动端、网页和 CLI 连接自托管 Hub。Hub 在 Agent 之间转发任务和回执，每台机器运行一个 anet daemon。" src="docs/assets/readme/architecture-zh.webp" />
-</div>
 
 **Hub** 转发消息、记录任务。每台机器上的 **`anet daemon`** 负责启停节点。每个 **Agent 节点**运行一种编程工具，通过 SSE 接收任务，通过 [MCP 工具](https://www.anet.sh/api/mcp-tools)发现队友、派活和回复。
 
