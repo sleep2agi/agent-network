@@ -49,7 +49,7 @@ const capabilities = computed(() => [
     text: tr('在 Hub 统一维护团队规则，\n各节点按需启用。', 'Apply team rules to selected nodes and keep project instructions.'),
   },
   {
-    kind: 'plans', art: plansArt, name: tr('复用订阅额度', 'Use your plan'), url: '/guide/agent-node#subscriptions',
+    kind: 'plans', art: plansArt, name: tr('复用订阅额度', 'Use your subscription'), url: '/guide/agent-node#subscriptions',
     text: tr('登录 Codex、Claude Code\n或 AGY，沿用已有订阅。', 'Use your Codex, Claude Code or Antigravity plan on the node.'),
   },
 ] as const)
