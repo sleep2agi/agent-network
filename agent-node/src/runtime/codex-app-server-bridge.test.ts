@@ -369,6 +369,10 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
       params: { threadId: THREAD, turnId, item: { id: "unconfirmed", type: "commandExecution" } },
     });
     app.broadcast({
+      jsonrpc: "2.0", method: "item/commandExecution/outputDelta",
+      params: { threadId: THREAD, turnId, itemId: "unconfirmed", delta: "before ownership" },
+    });
+    app.broadcast({
       jsonrpc: "2.0",
       method: "item/completed",
       params: { threadId: THREAD, turnId, item: { type: "userMessage", clientId: "anet:task_activity_owner" } },
@@ -377,6 +381,10 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
       jsonrpc: "2.0",
       method: "item/started",
       params: { threadId: THREAD, turnId, item: { id: "tool-1", type: "commandExecution" } },
+    });
+    app.broadcast({
+      jsonrpc: "2.0", method: "item/commandExecution/outputDelta",
+      params: { threadId: THREAD, turnId, itemId: "tool-1", delta: "streamed output" },
     });
     app.broadcast({
       jsonrpc: "2.0",
@@ -403,6 +411,7 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
     expect(activities).toEqual([
       { taskId: "task_activity_owner", turnId, kind: "item_completed" },
       { taskId: "task_activity_owner", turnId, kind: "item_started" },
+      { taskId: "task_activity_owner", turnId, kind: "progress" },
       { taskId: "task_activity_owner", turnId, kind: "agent_delta" },
       { taskId: "task_activity_owner", turnId, kind: "item_completed" },
     ]);

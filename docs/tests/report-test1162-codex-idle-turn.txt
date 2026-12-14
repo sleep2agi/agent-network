@@ -1,0 +1,45 @@
+ANet #6292   Codex idle turn admission
+2026-12-15   Base 40374f944a45d7895baa01089c3613478275cb2a
+
+Reproduction
+  Start an owned turn. Confirm its client message ID and advance a fake clock
+  past the 600s idle deadline. Advance eight hours and send a Dashboard chat.
+  Before the change, the four initial tests failed. The bridge still attempted
+  turn/steer on the timed-out turn, missed persisted results and ignored
+  ongoing tool output. No real model, Hub credentials or production input
+  are needed to exercise the fixture.
+
+Verification in isolated Docker containers, Bun 1.3.14, network disabled
+  In agent-node, with contracts, server/src/contracts and agent-network/src
+  available at the repository root and dependencies installed, run
+    bun test src/runtime/codex-app-server/ src/runtime/codex-app-server-bridge.test.ts
+    bun run build
+    SOURCE_COMMIT=$(git rev-parse HEAD) bash ../tests/test1162-owned-followup-controller/run.sh
+  At the repository root run
+    python3 scripts/check-test-inventory.py
+
+  294 passed, 0 failed in 25 files. Includes the local WebSocket bridge,
+  nine new fake-clock regressions and the existing shared-TUI cases.
+  Both entry points built. The focused test1162 suite passed 19/19.
+  All four existing mutation controls failed on assertions as expected.
+  Additional isolated controls independently removed the timeout admission
+  guard, the progress signal and the final history check. Each failed the
+  matching new assertion. Inventory matched 10,524 literal test keys.
+  On the first CI head, test1150 could not find the admission mutation
+  anchor after two waiting branches were combined. Restored the separate
+  settlement branch. The unchanged test1150 suite passed 8/8 in Docker,
+  and both admission and reply attribution controls reached assertion red.
+
+  Supplemental strict tsc comparison using the same Docker dependencies
+  returned 61 errors on both the base and the candidate, with identical
+  diagnostics after normalizing source coordinates. This is not a green
+  repository-wide typecheck.
+
+Scope
+  Only an exact terminal releases the previous claim. A failed or missing read
+  does not start a competing turn. No new persistent state, protocol fields,
+  credentials, startup commands or server configuration. The runtime change
+  takes effect on installation of a release containing this fix and a node
+  restart. Verify the running agent-node build, not the client version.
+  Rollback uses the prior paired CLI/runtime. No data migration is required.
+  Live model output and native clients were not part of the Docker fixture.

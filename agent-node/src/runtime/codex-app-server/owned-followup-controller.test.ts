@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -18,6 +18,9 @@ function deferred(){let resolve!:()=>void;const promise=new Promise<void>(yes=>{
 class Transport extends EventEmitter {
   starts:any[]= []; steers:any[]=[]; history:any[]=[];
   lostSteer=false; lostAnswer=false; noSteerInput=false; steerGate?:ReturnType<typeof deferred>;
+  historyGate?: ReturnType<typeof deferred>;
+  historyReads = 0;
+  failHistory = false;
   async request(method:string,params:any):Promise<any>{
     if(method==="turn/start") {
       this.starts.push(params);const id="turn-"+this.starts.length;
@@ -32,7 +35,12 @@ class Transport extends EventEmitter {
       if(this.lostSteer)throw Error("steer response lost");
       return {turnId:params.expectedTurnId};
     }
-    if(method==="thread/turns/list")return {data:this.history,nextCursor:null};
+    if(method==="thread/turns/list") {
+      this.historyReads++;
+      if (this.historyGate) await this.historyGate.promise;
+      if (this.failHistory) throw Error("transport offline");
+      return {data:this.history,nextCursor:null};
+    }
     if(method==="thread/read")return {thread:{status:{type:this.history.some(x=>x.status==="inProgress")?"active":"idle"}}};
     throw Error("unexpected RPC "+method);
   }
@@ -64,6 +72,211 @@ function setup(existing?:TurnReceiptLedger){
   const think=(input:any,extra:any={})=>codexAppServerThink(session,{timeoutMs:1000,queueTimeoutMs:1000,reconciliationIntervalMs:0,...input,...extra});
   return {ledger,state,client,bridge,session,read,replies,complete,think};
 }
+
+// #6292 — advance the full inactivity deadline and hours between messages
+// without depending on runner timing. A regression must fail, not hang.
+async function tick(ms: number) {
+  await flush();
+  jest.advanceTimersByTime(ms);
+  await flush();
+}
+async function resultNow<T>(promise: Promise<T>): Promise<T> {
+  const result = await Promise.race([promise, Promise.resolve(null)]);
+  expect(result).not.toBeNull();
+  return result!;
+}
+afterEach(() => { jest.useRealTimers(); });
+
+test("idle owner: an eight-hour-old turn cannot consume a new chat or block it for another deadline", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  const owner = s.think({taskId: "owner", text: "original action"}, {timeoutMs: 600_000});
+  await tick(600_000);
+  expect((await resultNow(owner)).failed).toBe(true);
+  await tick(8 * 60 * 60_000);
+  const evidence: string[] = [];
+  const next = s.think(human("fresh"), {
+    onSubmitted: () => evidence.push("submitted"), onConsumed: () => evidence.push("consumed"),
+  });
+  await flush();
+  expect(s.client.steers).toHaveLength(0);
+  expect(s.client.starts).toHaveLength(1);
+  expect(s.ledger.load()).toEqual([]);
+  expect(evidence).toEqual([]);
+  expect(await resultNow(next)).toMatchObject({failed: true, replyText: expect.stringContaining("未提交")});
+  expect(s.bridge.activeTurn()).toBe("turn-1");
+  expect(s.bridge.queueDepth()).toBe(0);
+  await s.complete("owner", "late owner result");
+  const third = s.think(human("third"));
+  await flush();
+  expect(s.client.starts.map(x => x.clientUserMessageId)).toEqual(["anet:owner", "anet:third"]);
+  await s.complete("third");
+  expect((await resultNow(third)).replyText).toBe("answer:third");
+});
+
+test("idle owner: a missed terminal is recovered at the deadline, even with active aggregate status", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  const owner = s.think(human("owner"));
+  await flush();
+  s.client.history[0].status = "completed";
+  s.client.history[0].items.push({type: "agentMessage", phase: "final_answer", text: "persisted"});
+  s.client.history.push({id: "other", status: "inProgress", items: []});
+  await tick(1000);
+  expect(await resultNow(owner)).toMatchObject({failed: false, replyText: "persisted"});
+  expect(s.client.starts).toHaveLength(1);
+});
+
+test("idle owner: an unobserved late completion permits a fresh start, never steering or replaying", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  const owner = s.think(human("owner"));
+  await tick(1000);
+  expect((await resultNow(owner)).failed).toBe(true);
+  s.client.history[0].status = "completed";
+  s.client.history[0].items.push({type: "agentMessage", phase: "final_answer", text: "old answer"});
+  const next = s.think(human("fresh"));
+  await flush();
+  expect(s.client.steers).toHaveLength(0);
+  expect(s.client.starts.map(x => x.clientUserMessageId)).toEqual(["anet:owner", "anet:fresh"]);
+  await s.complete("fresh");
+  expect((await resultNow(next)).replyText).toBe("answer:fresh");
+});
+
+test("idle owner: only non-empty progress on the exact confirmed turn renews the deadline", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  const owner = s.think(human("owner"));
+  const progress = {threadId: THREAD, turnId: "turn-1", itemId: "a", delta: "progress"};
+  const effects: string[] = [];
+  s.bridge.on("task_side_effect", event => effects.push(event.taskId));
+  let settled = false;
+  void owner.then(() => { settled = true; });
+  for (const method of ["item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta"]) {
+    await tick(900);
+    expect(effects).toEqual([]);
+    s.client.emit(method, progress);
+  }
+  expect(effects).toEqual(["owner"]);
+  await tick(900);
+  s.client.emit("item/reasoning/textDelta", {...progress, turnId: "other"});
+  s.client.emit("item/commandExecution/outputDelta", {...progress, threadId: "other"});
+  s.client.emit("item/reasoning/summaryTextDelta", {...progress, delta: ""});
+  s.client.emit("item/agentMessage/delta", {...progress, delta: ""});
+  expect(settled).toBe(false);
+  await tick(100);
+  expect((await resultNow(owner)).failed).toBe(true);
+  expect(s.bridge.activeTurn()).toBe("turn-1");
+});
+
+test("idle owner: a hung history read has a bound, and previously queued work cannot run later", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  const gate = s.client.historyGate = deferred();
+  const owner = s.think(human("owner"));
+  await flush();
+  const waiting = s.think({taskId: "waiting", text: "never submitted"}, {queueTimeoutMs: 30 * 60_000});
+  await tick(1000);
+  expect(s.client.historyReads).toBe(1);
+  const racing = s.think(human("racing"), {queueTimeoutMs: 60_000});
+  await tick(2500);
+  expect((await resultNow(owner)).failed).toBe(true);
+  for (const row of [waiting, racing]) {
+    expect(await resultNow(row)).toMatchObject({failed: true, queued: true, replyText: expect.stringContaining("未提交")});
+  }
+  expect(s.bridge.queueDepth()).toBe(0);
+  expect(s.bridge.activeTurn()).toBe("turn-1");
+  gate.resolve();
+  await s.complete("owner");
+  expect(s.client.starts).toHaveLength(1);
+  expect(s.client.steers).toHaveLength(0);
+});
+
+test("idle owner: missing history leaves the claim, and an expired preflight row cannot execute later", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  const id = "idem_" + "b".repeat(40);
+  const owner = s.think(human(id), {timeoutMs: 600_000});
+  await flush();
+  const turn = s.client.history.pop();
+  await tick(600_000);
+  const timeout = await resultNow(owner);
+  expect(timeout.replyText).toContain("10 分钟");
+  expect(timeout.replyText).not.toContain(id);
+  expect(s.bridge.activeTurn()).toBe("turn-1");
+  const gate = s.client.historyGate = deferred();
+  const next = s.think(human("short"), {queueTimeoutMs: 10});
+  await tick(10);
+  expect(await resultNow(next)).toMatchObject({failed: true, queued: true});
+  s.client.history.push({...turn, status: "completed"});
+  gate.resolve();
+  await flush();
+  expect(s.bridge.activeTurn()).toBeNull();
+  expect(s.client.steers).toHaveLength(0);
+  expect(s.client.starts).toHaveLength(1);
+});
+
+test("idle owner: a follow-up answer can time out and later reconcile without recreating its controller", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  const first = s.think(human("first"));
+  await flush();
+  const follow = s.think(human());
+  await flush();
+  await s.complete("first");
+  expect((await resultNow(first)).failed).toBe(false);
+  expect(s.bridge.activeTurn()).toBe("turn-2");
+  await tick(1000);
+  expect((await resultNow(follow)).failed).toBe(true);
+  expect(s.bridge.hasOwnedFollowUp("follow")).toBe(false);
+  s.client.history[1].status = "completed";
+  const next = s.think(human("third"));
+  await flush();
+  expect(s.client.starts).toHaveLength(3);
+  expect(s.client.steers).toHaveLength(1);
+  await s.complete("third");
+  expect((await resultNow(next)).replyText).toBe("answer:third");
+});
+
+test("idle owner: real activity during the deadline read wins, a short follow-up cannot quarantine its owner", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  const gate = s.client.historyGate = deferred();
+  const owner = s.think(human("owner"));
+  await tick(1000);
+  s.client.emit("item/mcpToolCall/progress", {threadId: THREAD, turnId: "turn-1", message: "working"});
+  gate.resolve();
+  await flush();
+  const follow = s.think(human(), {timeoutMs: 50});
+  await tick(50);
+  expect((await resultNow(follow)).failed).toBe(true);
+  const next = s.think(human("next"));
+  await flush();
+  expect(s.client.steers).toHaveLength(2);
+  await s.complete("owner");
+  expect((await resultNow(owner)).replyText).toBe("answer:owner");
+  await s.complete("next");
+  expect((await resultNow(next)).replyText).toBe("answer:next");
+});
+
+test("idle owner: concurrent arrivals share a read, history errors never release the turn", async () => {
+  jest.useFakeTimers();
+  const s = setup();
+  s.client.failHistory = true;
+  const owner = s.think(human("owner"));
+  await tick(1000);
+  expect((await resultNow(owner)).failed).toBe(true);
+  const a = s.think(human("a"));
+  const b = s.think(human("b"));
+  await flush();
+  expect(s.client.historyReads).toBe(2);
+  expect(s.bridge.activeTurn()).toBe("turn-1");
+  expect(s.bridge.queueDepth()).toBe(0);
+  expect(s.client.starts).toHaveLength(1);
+  expect(s.client.steers).toHaveLength(0);
+  for (const row of [a,b]) expect(await resultNow(row)).toMatchObject({failed: true, queued: true});
+});
+
 test("owned production: once-only injection, original-only final, independent answer and no action replay",async()=>{
   const s=setup();const owner=s.think({taskId:"owner",text:"owner action"});await flush();
   let settled=false;const follow=s.think(human()).finally(()=>{settled=true;});await flush();
