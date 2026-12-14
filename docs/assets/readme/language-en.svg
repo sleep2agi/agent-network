@@ -11,6 +11,6 @@
   <rect x="1" y="2" width="120" height="41" rx="11"/>
   <g>
     <path transform="translate(34 13.5) scale(.76)" d="M2 5h12M8 2v3M5 8c1 3 4 6 6 7M12 5C10 11 6 15 2 17m10 4 5-12 5 12m-8-4h6" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="2"/>
-    <text x="59" y="28" font-family="system-ui, 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="currentColor">中文</text>
+    <text x="59" y="28" textLength="28" lengthAdjust="spacingAndGlyphs" font-family="system-ui, 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="currentColor">中文</text>
   </g>
 </svg>

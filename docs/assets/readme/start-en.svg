@@ -10,7 +10,7 @@
   </style>
   <rect x="1" y="2" width="120" height="41" rx="11"/>
   <g>
-    <path transform="translate(13 13.5) scale(.76)" d="M13.5 2 4 14h6.5L10 22l10-12h-7.5z" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="2"/>
-    <text x="38" y="28" font-family="system-ui, 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="currentColor">Quick start</text>
+    <path transform="translate(10 13.5) scale(.76)" d="M13.5 2 4 14h6.5L10 22l10-12h-7.5z" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="2"/>
+    <text x="34" y="28" textLength="76" lengthAdjust="spacingAndGlyphs" font-family="system-ui, 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="currentColor">Quick start</text>
   </g>
 </svg>

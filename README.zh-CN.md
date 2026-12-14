@@ -7,7 +7,7 @@
   </a>
 </p>
 
-<p align="center"><strong>Agent Network</strong> · 企业级多 Agent 协作网络</p>
+<p align="center"><strong>Agent Network</strong><br>企业级多 Agent 协作网络</p>
 
 <p align="center">
   <a href="https://www.anet.sh/download"><img src="docs/assets/readme/download-zh.svg" width="122" height="46" alt="下载客户端"></a>

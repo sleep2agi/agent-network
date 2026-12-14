@@ -7,7 +7,7 @@
   </a>
 </p>
 
-<p align="center"><strong>Agent Network</strong> · Enterprise-grade multi-agent collaboration</p>
+<p align="center"><strong>Agent Network</strong><br><sub>Enterprise-grade multi-agent collaboration</sub></p>
 
 <p align="center">
   <a href="https://www.anet.sh/en/download"><img src="docs/assets/readme/download-en.svg" width="122" height="46" alt="Download"></a>
