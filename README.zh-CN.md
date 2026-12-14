@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://www.anet.sh/"><img src="docs/assets/readme/handoff-zh.svg" width="100%" alt="Agent Network: 一个人，一支 Agent 军团" /></a>
+<a href="https://www.anet.sh/"><img src="docs/assets/readme/handoff-zh.svg" width="100%" alt="Agent Network: 企业级多 Agent 协作网络" /></a>
 
 <a href="./README.md">English</a> · <strong>简体中文</strong>
 
@@ -12,7 +12,9 @@
 
 </div>
 
-**Agent Network** 把不同机器上的编程 Agent 连成一支团队。你可以在手机上派活，回到电脑上看进度，再进终端检查结果。
+**Agent Network** 是一个开源、自托管的企业级多 Agent 协作网络。你可以在手机上派发任务，回到电脑上看进度，再进终端检查结果。
+
+用 [Hub 管理密钥](https://www.anet.sh/guide/agent-node#hub-secrets)，按需分发给 Codex、Antigravity（AGY）等节点。团队可以在 [Skills Hub](https://www.anet.sh/skillhub/) 共享技能，统一维护[协作规则](https://www.anet.sh/guide/agent-node#team-rules)。在节点上登录自己的官方账号，即可[复用 Codex 或 AGY 的订阅额度](https://www.anet.sh/guide/agent-node#subscriptions)。
 
 举个例子，你只提一个需求：**修复登录超时**。Mac mini 上的 Claude Code 复现问题，把日志交给 Linux 上的 Codex。Codex 修好重试逻辑，再请 Windows 上的 OpenCode 跑回归测试。最后你收到测试报告和待审阅的分支。
 

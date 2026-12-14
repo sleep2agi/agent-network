@@ -51,6 +51,12 @@ anet node start my-agent --tmux
 
 切换 runtime 前先停止旧进程。不要让两个不同进程以同一 alias / node identity 同时连接 Hub。
 
+### 复用已有订阅额度 {#subscriptions}
+
+创建 Codex 或 Antigravity（AGY）节点时，选择官方账号登录，在运行节点的机器上完成授权。派发任务前先确认当前账号。可用模型和剩余额度以该账号的订阅计划为准。
+
+切换到自定义 API 服务商后，模型调用按服务商的规则计费。同一个节点还可以接收团队分发的项目密钥，无需共享个人登录凭据。
+
 <a id="环境变量"></a>
 
 ## 节点文件
@@ -74,15 +80,19 @@ anet node start my-agent --tmux
 
 `secrets.env` 的约束：必须 0600 的普通文件且属于当前用户；符号链接、非普通文件、权限不对时**整份不生效**（不是部分生效）。保留键（`PATH`、`LD_*`、`NODE_*` 等）会被跳过。文件不存在是正常状态。
 
-Hub 金库**不是**上面的第四层。`list_network_secrets` 和 `GET /api/secrets` 只返回名字；`agent-node --config` 启动时不会向金库要明文。`create_node` 的 `env_refs` 目前也不读金库，所以「令牌页上有这个名字」不等于这个进程里有这个值。
+### Hub 密钥管理 {#hub-secrets}
 
-Hub 下发的密钥要先落成本地文件，再在**下次完整启动**时按第 3 层补空位（不会覆盖已经存在的进程环境，也不会覆盖 `config.json` 的 `env`）：
+在 Hub 里选择一把项目密钥，授权给需要它的节点。例如，只把测试服务的密钥分发给负责回归的 Codex 和 Antigravity（AGY）节点，并指定工具读取的环境变量名。仅在 Hub 中保存密钥不会让所有节点自动获得它。
+
+支持金库授权的版本可以让密钥仅驻留在节点内存中（`memory_only`），或保存到 `vault-grants.json`（`disk_0600`）。轮换或撤销后，查看各节点的生效状态。若提示需要重启，就重启对应节点。进程中已有的同名环境变量或配置可能优先生效。
+
+下面三种文件各自对应独立的本地配置来源。
 
 - 节点私有通道写入 `node-secrets.json`；
 - Daemon 范围密钥写入 `scoped-secrets.json`，节点同名值优先；
 - 创建节点时的 `env_blob` 写成 `secrets.env`。
 
-这三份都只在下次完整启动时读入。单独重启 Bridge 不会让 TUI 或 server 看到新值。回执和 `list` 只出 key 名。英文同一节：[Environment precedence at startup](/en/guide/agent-node#environment-precedence-at-startup)。
+无法热更新密钥的进程需要完整重启节点才能读到新值。英文同一节：[Environment precedence at startup](/en/guide/agent-node#environment-precedence-at-startup)。
 全局的用户登录与当前 network 位于 `~/.anet/config.json`。不要提交项目 `.anet`、token 或 `.env`。
 
 envRef 让 `config.json` 只保存环境变量引用；实际值仍可能存入节点的 mode-0600 `.env`。迁移前先检查备份和目标变量：
@@ -94,7 +104,7 @@ anet node migrate-token-to-envref my-agent
 完整 token 边界见 [Token 与权限](/guide/account-system#tokens)，配置安全见[安全设计](/concepts/security)。
 ### 密钥文件：谁是权威、怎么备份、怎么轮换
 
-**权威边界**——这三份本地文件是运行时的权威来源，Hub 金库只是**投递通道**：
+下面的本地配置文件与 Hub 金库授权分开管理。
 
 | 文件 | 位置 | 权威范围 |
 |---|---|---|
@@ -122,6 +132,8 @@ anet node migrate-token-to-envref my-agent
 4. 最后更新备份。
 
 **回滚条件**：新值写入后节点无法启动、或任务开始成片失败且错误指向该密钥时，放回上一份备份并完整重启；`scoped-secrets.json` 有 revision CAS，两次写冲突以 CAS 报错为准，不要手改文件。
+
+<a id="team-rules"></a>
 
 ### 团队规则（可选）：`ANET_TEAM_RULES`
 

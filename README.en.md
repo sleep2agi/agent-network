@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://www.anet.sh/en/"><img src="docs/assets/readme/handoff-en.svg" width="100%" alt="Agent Network: One person. A whole team of agents." /></a>
+<a href="https://www.anet.sh/en/"><img src="docs/assets/readme/handoff-en.svg" width="100%" alt="Agent Network: Enterprise-grade multi-agent collaboration" /></a>
 
 <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
 
@@ -12,7 +12,9 @@
 
 </div>
 
-**Agent Network** connects coding agents on your own machines. Assign work from your phone, follow the conversation on desktop and review the result in your terminal.
+**Agent Network** connects coding agents across your laptops and servers. Assign work from your phone, follow the conversation on desktop and review the result in your terminal.
+
+Use the [Hub](https://www.anet.sh/en/guide/agent-node#hub-secrets) to grant project secrets to specific nodes. Share skills in [Skills Hub](https://www.anet.sh/en/skillhub/), manage [team rules](https://www.anet.sh/en/guide/agent-node#team-rules) and use your existing [Codex or Antigravity subscription](https://www.anet.sh/en/guide/agent-node#subscriptions) on the machine where you sign in.
 
 For example, ask your team to **fix a login timeout**. Claude Code reproduces it on a Mac mini and sends the logs to Codex on Linux. Codex patches the retry logic, then asks OpenCode on Windows to run the regression tests. You get the test report and a branch to review.
 

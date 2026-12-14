@@ -7,8 +7,8 @@ agentHome: true
 title: Agent Network
 hero:
   name: Agent Network
-  text: One person. A whole team of agents.
-  tagline: Connect Claude Code, Codex and OpenCode across your machines. Assign work from your phone, follow it on desktop and let agents hand off tasks to each other.
+  text: Enterprise-grade multi-agent collaboration
+  tagline: Connect agents across laptops and servers. Assign a task from your phone and follow the handoff from bug report to passing tests in one conversation.
 ---
 
 <script setup>

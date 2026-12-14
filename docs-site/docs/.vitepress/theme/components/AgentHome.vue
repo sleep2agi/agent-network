@@ -22,7 +22,33 @@ const en = computed(() => lang.value.startsWith('en'))
 const tr = (zh: string, english: string) => en.value ? english : zh
 const url = (path: string) => tr('', '/en') + path
 const repo = 'https://github.com/sleep2agi/agent-network'
-const title = computed(() => frontmatter.value.hero.text.split(en.value ? '. ' : '，'))
+const title = computed(() => {
+  const text: string = frontmatter.value.hero.text
+  const cut = text.indexOf(tr('协作网络', 'multi-agent'))
+  return cut < 0 ? [text, ''] : [text.slice(0, cut), text.slice(cut)]
+})
+const capabilities = computed(() => [
+  {
+    name: tr('Hub 密钥管理', 'Hub secrets'), url: '/guide/agent-node#hub-secrets',
+    text: tr('将项目密钥分发给指定的 Codex、AGY 等节点，按需轮换或撤销。', 'Grant project keys to specific nodes, including Codex and AGY. Rotate or revoke them in the Hub.'),
+    icon: 'M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3z M16 8h.1',
+  },
+  {
+    name: 'Skills Hub', url: '/skillhub/',
+    text: tr('把代码评审、测试等流程写成技能，让其他 Agent 也能复用。', 'Turn code review or testing workflows into skills other agents can use.'),
+    icon: 'm12 2 10 5-10 5L2 7z M2 12l10 5 10-5 M2 17l10 5 10-5',
+  },
+  {
+    name: tr('规则管理', 'Team rules'), url: '/guide/agent-node#team-rules',
+    text: tr('在 Hub 统一维护协作规则。节点按需启用，保留项目自己的约定。', 'Maintain shared rules in the Hub. Opt nodes in while keeping each project’s own instructions.'),
+    icon: 'M6 3h10l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z M14 3v6h6 M9 14l2 2 5-5',
+  },
+  {
+    name: tr('复用订阅额度', 'Use your subscription'), url: '/guide/agent-node#subscriptions',
+    text: tr('在节点上登录 Codex 或 Antigravity（AGY）官方账号，沿用已有订阅额度。', 'Sign in to Codex or Antigravity (AGY) on the node to use the quota included in your plan.'),
+    icon: 'M3 18a10 10 0 1 1 18 0z M12 14l5-6 M12 14h.1 M6 12h1 M12 6v1 M17 12h1',
+  },
+])
 const step = ref(0)
 const tab = ref(0)
 const workspace = ref<HTMLDetailsElement>()
@@ -35,9 +61,9 @@ const handoff = computed(() => [
     result: tr('登录测试通过，修复分支等你审阅。', 'Login tests passed. The fix is ready for your review.') },
 ] as const)
 const shots = computed(() => [
-  { id: 'chat', label: tr('对话', 'Chat'), title: tr('像微信一样指挥', 'Command it like a chat'),
+  { id: 'chat', label: tr('对话', 'Chat'), title: tr('在对话里分派任务', 'Assign tasks in a conversation'),
     text: tr('发一句需求，附上报错截图。Agent 可以把任务交给另一台机器上的队友，带着结果回到对话里。', 'Share a bug report and a screenshot. Your agent can ask a teammate on another machine for help and bring the result back to the conversation.') },
-  { id: 'tasks', label: tr('任务看板', 'Tasks'), title: tr('一眼看清整支军团', 'See your whole team at a glance'),
+  { id: 'tasks', label: tr('任务看板', 'Tasks'), title: tr('查看所有任务的进度', 'Track every task at a glance'),
     text: tr('谁在改代码，谁在跑测试，哪项任务等你确认？看板把每个任务的负责人、状态和讨论放在一起。', 'See who is writing code, who is testing it and what needs your review. Each task keeps its owner, status and discussion together.') },
   { id: 'files', label: tr('文件', 'Files'), title: tr('直接打开队友交回的文件', 'Inspect the work itself'),
     text: tr('在会话旁查看项目目录，打开代码和测试报告，结合上下文继续追问。', 'Browse the project files beside the conversation. Read a diff or a test report and ask a follow-up without switching windows.') },
@@ -64,7 +90,7 @@ function tryDemo() {
       <div class="wrap opening">
         <div class="pitch">
           <a class="signature" :href="repo"><span></span> Agent Network <i>/</i> {{ tr('开源 · 自托管', 'Open source · Self-hosted') }}</a>
-          <h1>{{ title[0] }}{{ en ? '.' : '，' }}<br><em>{{ title[1] }}</em></h1>
+          <h1 :aria-label="frontmatter.hero.text">{{ title[0] }}<em>{{ title[1] }}</em></h1>
           <p>{{ frontmatter.hero.tagline }}</p>
           <div class="choices">
             <a class="solid" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
@@ -116,6 +142,13 @@ function tryDemo() {
         </span>
       </div>
     </section>
+    <section class="wrap capabilities" :aria-label="tr('团队管理', 'For teams')">
+      <a v-for="item in capabilities" :key="item.url" :href="url(item.url)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="item.icon"/></svg>
+        <h2>{{ item.name }}<span aria-hidden="true">↗</span></h2>
+        <p>{{ item.text }}</p>
+      </a>
+    </section>
     <section class="wrap tour">
       <div class="tourHead">
         <div><small>{{ tr('桌面工作台','Workspace') }}</small><h2>{{ shot.title }}</h2></div>
@@ -134,7 +167,7 @@ function tryDemo() {
       <div class="wrap split">
         <div>
           <small>{{ tr('自托管','Self-hosted') }}</small>
-          <h2>{{ tr('军团在你自己的机器上', 'Your team runs on your machines') }}</h2>
+          <h2>{{ tr('让 Agent 在自己的机器上运行', 'Your team runs on your machines') }}</h2>
           <p>{{ tr('先用桌面端内置的 Hub 连接本机。再把服务器和其他电脑接进来，每台机器上的 Agent 都能接任务、发消息、交回结果。','Start with the Hub built into the desktop app. Connect your servers and laptops so agents on each machine can take tasks, exchange messages and report back.') }}</p>
           <a :href="url('/guide/architecture')">{{ tr('查看系统架构', 'Explore the architecture') }} →</a>
         </div>
@@ -214,9 +247,9 @@ function tryDemo() {
 .signature{font-size:14px;letter-spacing:.02em;color:var(--dim);gap:11px;width:fit-content}
 .signature i{color:var(--dim);opacity:.65}
 .signature span{width:7px;height:7px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 4px color-mix(in srgb,var(--teal) 11%,transparent)}
-h1{margin:26px 0 22px;font-size:clamp(46px,5vw,76px);font-weight:750;letter-spacing:-.055em;line-height:1.17}
-.english h1{font-size:clamp(48px,4.8vw,70px);line-height:1.06}
-h1 em{font-style:normal;background:linear-gradient(107deg,var(--headline) 10%,var(--teal) 95%);background-clip:text;color:transparent}
+h1{margin:26px 0 22px;font-size:clamp(42px,4.8vw,71px);font-weight:750;letter-spacing:-.032em;line-height:1.17}
+.english h1{font-size:clamp(39px,4.6vw,63px);letter-spacing:-.055em;line-height:1.08}
+h1 em{display:block;font-style:normal;background:linear-gradient(107deg,var(--headline) 10%,var(--teal) 95%);background-clip:text;color:transparent}
 .pitch p,.split p,.tour>p{font-size:17px;line-height:1.8;color:var(--dim);max-width:29em;text-wrap:pretty}
 .pitch p,.control p{width:94%}
 .choices{margin-top:30px;font-size:16px;font-weight:650;gap:14px}
@@ -254,6 +287,26 @@ h1 em{font-style:normal;background:linear-gradient(107deg,var(--headline) 10%,va
 .receipt button{position:absolute;top:50%;right:18px;transform:translateY(-50%);border-radius:50%;width:40px;height:40px;border:1px solid var(--edge);font-size:21px}.receipt button:hover{color:var(--vp-c-brand-1);background:var(--vp-c-brand-soft)}
 .engines{border-top:1px solid var(--edge);justify-content:space-between;padding:30px 0 34px;color:var(--vp-c-text-1);font-size:18px;font-weight:650;letter-spacing:-.025em}
 .engines a{font-size:14px;font-weight:450;color:var(--dim)}
+.capabilities {
+  display:grid;grid-template-columns:repeat(4,1fr);gap:1px;
+  border:1px solid var(--edge);background:var(--edge);border-radius:20px;overflow:hidden
+}
+.capabilities a {padding:clamp(18px,2vw,30px);background:linear-gradient(130deg,var(--vp-c-bg),var(--vp-c-bg-soft))}
+.capabilities svg {width:26px;fill:none;stroke:var(--headline);stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.capabilities a:nth-child(even) svg {stroke:var(--teal)}
+.capabilities h2 {font-size:clamp(17px,1.4vw,21px);letter-spacing:-.015em;display:flex;gap:10px;align-items:center}
+.capabilities h2 span {font-size:16px;color:var(--dim);font-weight:400}
+.capabilities p {font-size:15px;line-height:1.7;margin-top:10px;color:var(--dim);text-wrap:pretty}
+.network .capabilities a:hover,.capabilities a:focus-visible {background:var(--wash);text-decoration:none;outline-offset:-4px}
+.capabilities a:is(:focus-visible,:hover) h2 {color:var(--headline)}
+@media(max-width:1040px){.capabilities{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:560px){
+  .capabilities{grid-template-columns:1fr}
+  .capabilities a{display:grid;grid-template-columns:24px 1fr;gap:6px 13px}
+  .capabilities h2,.capabilities p{grid-column:2;margin:0}
+  .capabilities p{font-size:14px}
+  .capabilities svg{width:22px}
+}
 .tour,.split{padding:clamp(60px,7vw,104px) 0}
 .tourHead{justify-content:space-between;align-items:end}
 .tourHead small,.split small{color:var(--vp-c-brand-1);font:600 14px monospace;letter-spacing:.12em;text-transform:uppercase}

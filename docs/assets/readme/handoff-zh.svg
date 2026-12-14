@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="410" viewBox="0 0 1080 410" role="img" aria-labelledby="title">
-  <title id="title">Agent Network · 一个人，一支 Agent 军团</title>
+  <title id="title">Agent Network · 企业级多 Agent 协作网络</title>
   <defs>
     <radialGradient id="sky" cx="74%" cy="48%" r="75%"><stop stop-color="#153468"/><stop offset="1" stop-color="#060c18"/></radialGradient>
     <linearGradient id="ink"><stop stop-color="#85aeff"/><stop offset="1" stop-color="#66f2d5"/></linearGradient>
@@ -17,8 +17,8 @@
   <rect x="490" width="590" height="410" rx="22" fill="url(#dots)"/>
   <g transform="translate(50 42) scale(.23)" fill="none" stroke="url(#ink)" stroke-linecap="round" stroke-linejoin="round" stroke-width="22"><path d="M22 166L60 40L98 166V40L162 166V40"/></g>
   <text x="105" y="76" font-size="27" font-weight="650">Agent Network</text>
-  <text x="50" y="184" font-size="61" letter-spacing="-2" font-weight="750">一个人，</text>
-  <text x="50" y="251" font-size="53" letter-spacing="-1.7" font-weight="750" style="fill:url(#ink)">一支 Agent 军团</text>
+  <text x="50" y="180" font-size="57" letter-spacing="-1" font-weight="750">企业级多 Agent</text>
+  <text x="50" y="260" font-size="72" font-weight="750" style="fill:url(#ink)">协作网络</text>
   <text x="53" y="345" class="host">开源   /   自托管   /   ANET.SH</text>
   <g fill="none" stroke="#81adfa" opacity=".29">
     <ellipse cx="801" cy="205" rx="214" ry="85" transform="rotate(-25 801 205)"/>

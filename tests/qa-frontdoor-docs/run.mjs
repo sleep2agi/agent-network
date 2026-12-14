@@ -193,12 +193,19 @@ for (const [language, path] of [
   }
 }
 
-check(renderedHomepages[0][1].includes("一个人，一支 Agent 军团"), "Chinese rendered homepage lost the hero tagline");
-check(renderedHomepages[1][1].includes("One person. A whole team of agents."), "English rendered homepage lost the hero tagline");
-for (const marker of ["像微信一样指挥", "一眼看清整支军团", "军团在你自己的机器上"]) {
+for (const [i, title] of ["企业级多 Agent 协作网络", "Enterprise-grade multi-agent collaboration"].entries()) {
+  const [language, html] = renderedHomepages[i];
+  const heading = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/)?.[1].replace(/<[^>]*>/g, "");
+  check(heading === title, `${language} rendered homepage lost the visible slogan`);
+  check(html.includes(`Agent Network — ${title}`), `${language} social preview lost the slogan`);
+  for (const marker of ["Skills Hub", "Antigravity", "AGY", "#hub-secrets", "#team-rules", "#subscriptions"]) {
+    check(html.includes(marker), `${language} rendered homepage lost ${marker}`);
+  }
+}
+for (const marker of ["Hub 密钥管理", "规则管理", "复用订阅额度", "在对话里分派任务", "查看所有任务的进度", "让 Agent 在自己的机器上运行"]) {
   check(renderedHomepages[0][1].includes(marker), `Chinese rendered homepage lost feature card: ${marker}`);
 }
-for (const marker of ["Command it like a chat", "See your whole team at a glance", "Your team runs on your machines"]) {
+for (const marker of ["Hub secrets", "Team rules", "Use your subscription", "Assign tasks in a conversation", "Track every task at a glance", "Your team runs on your machines"]) {
   check(renderedHomepages[1][1].includes(marker), `English rendered homepage lost feature card: ${marker}`);
 }
 
