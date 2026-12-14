@@ -30,3 +30,8 @@ From agent-node inside Docker, run bun test against the three files in
 src/runtime named opencode-v2-custom-provider.test.ts,
 opencode-v2-native-provider.test.ts and opencode-v2-provider-dispatch.test.ts.
 20 passed, 0 failed, 323 assertions.
+
+Server relay integration in an isolated Docker workspace
+bun test src/opencode-v2-provider-relay-http.test.ts
+10 passed, 0 failed, 265 assertions. The relay test checks all three
+returned adapters and base URLs again in the wired inline document.

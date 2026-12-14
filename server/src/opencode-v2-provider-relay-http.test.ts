@@ -1396,7 +1396,7 @@ describe("#6074 OpenCode V2 Provider encrypted RPC relay", () => {
       label: "Corp Anthropic Messages",
       enabled: true,
       protocol: "anthropic-messages",
-      baseUrl: "https://claude.corp.example.com/v1",
+      baseUrl: "https://claude.corp.example.com/anthropic",
       models: ["claude-sonnet-4-6"],
       key: hubKeyAnthropic,
     }).ok).toBe(true);
@@ -1509,7 +1509,8 @@ describe("#6074 OpenCode V2 Provider encrypted RPC relay", () => {
           req: { op: "apply_hub_provider", hubProviderId: "CorpResponses" },
           token: ownerAToken,
           expectedId: "corpresponses",
-          expectedPkg: "@opencode/ai/providers/openai-compatible/responses",
+          expectedPkg: "@opencode/ai/providers/openai/responses",
+          expectedBaseURL: "https://resp.corp.example.com/v1",
           expectedEnv: "CUSTOM_CORPRESPONSES_API_KEY",
           secret: hubKeyResp,
         },
@@ -1517,6 +1518,7 @@ describe("#6074 OpenCode V2 Provider encrypted RPC relay", () => {
           req: { op: "apply_hub_provider", hubProviderID: "CorpChat" },
           token: adminAToken,
           expectedId: "corpchat",
+          expectedBaseURL: "https://chat.corp.example.com/v1",
           expectedPkg: "@opencode/ai/providers/openai-compatible",
           expectedEnv: "CUSTOM_CORPCHAT_API_KEY",
           secret: hubKeyChatShared,
@@ -1525,6 +1527,7 @@ describe("#6074 OpenCode V2 Provider encrypted RPC relay", () => {
           req: { op: "apply_hub_provider", hubProviderId: "CorpClaude" },
           token: ownerAToken,
           expectedId: "corpclaude",
+          expectedBaseURL: "https://claude.corp.example.com/anthropic/v1",
           expectedPkg: "@opencode/ai/providers/anthropic",
           expectedEnv: "CUSTOM_CORPCLAUDE_API_KEY",
           secret: hubKeyAnthropic,
@@ -1547,6 +1550,7 @@ describe("#6074 OpenCode V2 Provider encrypted RPC relay", () => {
           provider: {
             id: c.expectedId,
             package: c.expectedPkg,
+            settings: { baseURL: c.expectedBaseURL },
             envNames: [c.expectedEnv],
             credentialPresent: true,
           },
@@ -1573,6 +1577,13 @@ describe("#6074 OpenCode V2 Provider encrypted RPC relay", () => {
         configEnvKeys: Object.keys(envMap),
       });
       expect(wired.wiredProviders.sort()).toEqual(["corpchat", "corpclaude", "corpresponses"]);
+      const providers = JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT).providers;
+      for (const c of cases) {
+        expect(providers[c.expectedId]).toMatchObject({
+          package: c.expectedPkg, settings: { baseURL: c.expectedBaseURL },
+        });
+        expect(childEnv.OPENCODE_CONFIG_CONTENT).not.toContain(c.secret);
+      }
       expect(wired.skippedProviders).toEqual([]);
       expect(wired.declaredCredentialEnvNames.sort()).toEqual([
         "CUSTOM_CORPCHAT_API_KEY",
