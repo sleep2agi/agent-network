@@ -351,6 +351,7 @@ import {
   attachRuntimeReadiness,
   attachCodexForkCapability,
   attachRuntimeInstallCapability,
+  attachWindowsRuntimeBoundaries,
   RESTART_SENTINEL,
   type ConfigUpdate,
   type ConfigPatch,
@@ -3274,11 +3275,16 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
         sessionModel: opencodeEffectiveModel,
         sessionRunning: opencodeCopresenceSession?.isRunning === true,
       }) : {}),
-      // #622 / #6197 —— daemon 的逐 runtime 自检结果与受控隔离安装能力(仅 host_supervisor 上报,不阻塞心跳)。
-      ...attachAdoptionCandidates(attachRuntimeInstallCapability(attachCodexForkCapability(attachRuntimeReadiness(
+      // #622 / #6197 / #6238 —— daemon 的逐 runtime 自检结果、受控隔离安装能力与 Windows 边界声明(仅 host_supervisor 上报,不阻塞心跳)。
+      ...attachAdoptionCandidates(attachWindowsRuntimeBoundaries(attachRuntimeInstallCapability(attachCodexForkCapability(attachRuntimeReadiness(
         sourceForkSnapshot(buildConfigSnapshot(fileConfig, process.env.ANET_CONFIG_UPDATE_CAPABLE === "1", currentConfigRevision, daemonCreateCapability())),
         runtimeReadinessMonitor?.current(),
-      ), codexForkCapabilityMonitor?.current()), fileConfig.role === "host_supervisor" ? INSTALLABLE_RUNTIMES : undefined), heartbeatAdoptionCandidates(fileConfig, COMMHUB_URL, NETWORK_ID)),
+      ), codexForkCapabilityMonitor?.current()), fileConfig.role === "host_supervisor" ? INSTALLABLE_RUNTIMES : undefined), {
+        role: fileConfig.role,
+        hasSharedOpenCodeRegistry: fileConfig.role === "host_supervisor" && process.platform === "win32"
+          ? (() => { try { return existsSync(join(home, ".anet", "opencode-shared-server.json")); } catch { return false; } })()
+          : false,
+      }), heartbeatAdoptionCandidates(fileConfig, COMMHUB_URL, NETWORK_ID)),
       ...(sideThreadCapabilitySnapshot ? { side_thread_capability: sideThreadCapabilitySnapshot } : {}),
       // 2026-10-31 —— systemd 托管状态（三态读数）。与 restart_supervised（声明）分开：
       // 声明说「我以为我在被托管」，读数说「systemd 说这个 unit 会不会重启我」。

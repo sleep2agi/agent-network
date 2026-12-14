@@ -40,7 +40,7 @@ import {
 } from "./git-worktree.js";
 import { NODE_SECRETS_FILE_NAME } from "../node-secrets.js";
 import { daemonCliLaunch } from "./daemon-cli-launch.js";
-import { windowsRuntimeSupported } from "../shared/windows-runtime.js";
+import { windowsCreateNodeRefusalError } from "../shared/windows-runtime.js";
 import { writeCreatedOpencodeProfile } from "./opencode-create-profile.js";
 import { existingManagedRuntimeToolBinDirs } from "./runtime-installer.js";
 import {
@@ -1021,6 +1021,9 @@ export interface CreateNodeDeps {
   };
   /** 测试用。缺省 5000,与生产的能力检查等待相同。 */
   capabilityCheckMs?: number;
+  /** Optional platform/env overrides for Windows simulation unit tests (defaults to process.platform / process.env). */
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
 }
 
 interface PendingCreateRequest {
@@ -1158,8 +1161,11 @@ export async function handleCreateNodeDoorbell(
 
   // §4.2 daemon-side runtime allowlist fallback (belt-and-suspenders;
   // hub already enforces, this catches hub-bypass / compromised-hub).
-  if (!windowsRuntimeSupported(req.node_spec.runtime)) {
-    await deps.callCommHub("ack_create_request", { request_id, status: "rejected", error: "runtime_unsupported_on_windows: choose claude-agent-sdk; terminal/co-presence runtimes are unavailable; ACP stdio runtimes (antigravity-acp) require ANET_ALLOW_ACP_WINDOWS=1 on the daemon" }).catch(() => {});
+  const targetPlatform = deps.platform ?? process.platform;
+  const targetEnv = deps.env ?? process.env;
+  const windowsRefusal = windowsCreateNodeRefusalError(req.node_spec, targetPlatform, targetEnv);
+  if (windowsRefusal) {
+    await deps.callCommHub("ack_create_request", { request_id, status: "rejected", error: windowsRefusal }).catch(() => {});
     return;
   }
   if (deps.allowedRuntimes && deps.allowedRuntimes.length > 0 &&
@@ -1212,7 +1218,7 @@ export async function handleCreateNodeDoorbell(
     req.node_spec.runtime,
     childEnvForCli.PATH ?? "",
     childEnvForCli,
-    { resolveOnPath: resolveOnPathReal, execVersion: execVersionReal },
+    { resolveOnPath: resolveOnPathReal, execVersion: execVersionReal, platform: targetPlatform },
     STEP_TIMEOUT_MS,
     // #1611 — 显式 v1/v2：按 PATH 顺序找第一个「该代际接受」的候选，
     // 而不是 PATH 第一命中。同机装了两份 opencode 时，第一命中经常是另一代。

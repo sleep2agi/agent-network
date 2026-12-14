@@ -21,9 +21,10 @@
 import { execFile } from "node:child_process";
 import { accessSync, constants, readdirSync, readFileSync, statSync } from "node:fs";
 import { connect as netConnect } from "node:net";
-import { join, delimiter as pathDelimiter } from "node:path";
+import { join, delimiter as pathDelimiter, win32 } from "node:path";
 import { connect as tlsConnect } from "node:tls";
 import { codexFingerprintIndexDir, fingerprintRefreshToken } from "../codex-auth-fingerprint.js";
+import { describeWindowsRuntimeBoundary, windowsRuntimeSupported } from "../shared/windows-runtime.js";
 import { classifyAgyModelsOutput, type AgyLoginState } from "./antigravity-acp/agy-catalog.js";
 import { isAcceptedOpencodeVersionFor, opencodeGenerationSupport } from "./opencode-versions.js";
 import { existingManagedRuntimeToolBinDirs } from "./runtime-installer.js";
@@ -112,9 +113,31 @@ interface RuntimeSpec {
 }
 
 const CLAUDE_LOGIN_HINT = "在这台机器上运行 `claude` 并执行 /login(会生成 ~/.claude/.credentials.json),然后等下一轮自检(约 10 分钟)";
+const CLAUDE_LOGIN_HINT_WIN32 = "在这台机器上运行 `claude` 并执行 /login(会生成 %USERPROFILE%\\.claude\\.credentials.json),或配置 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN,然后等下一轮自检(约 10 分钟)";
 const CODEX_LOGIN_HINT = "在这台机器上运行 `codex login --device-auth`(会生成 ~/.codex/auth.json)";
+const CODEX_LOGIN_HINT_WIN32 = "在这台机器上运行 `codex login --device-auth`(会生成 %USERPROFILE%\\.codex\\auth.json)";
 const GROK_LOGIN_HINT = "在这台机器上运行 `grok login`(会生成 ~/.grok/auth.json)";
 const ON_CHILD_PATH = "并确保它位于 /usr/local/bin(或与 node 同一目录),或写进这个 daemon 节点 config.json 的 daemonExtraPath(绝对路径组成的字符串数组,追加在固定 PATH 之后)—— daemon 创建的节点看不到你 shell 里的 PATH";
+const ON_CHILD_PATH_WIN32 = "并确保它与 node.exe 在同一目录,或写进这个 daemon 节点 config.json 的 daemonExtraPath(Windows 绝对路径组成的字符串数组,追加在固定 PATH 之后)—— daemon 创建的节点看不到你终端里的 PATH";
+
+function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
+  return platform === "win32" ? win32.join(...parts) : join(...parts);
+}
+
+function loginHintForPlatform(runtime: string, spec: RuntimeSpec, platform: NodeJS.Platform): string {
+  if (platform !== "win32") return spec.loginHint;
+  if (runtime === "claude-agent-sdk" || runtime === "claude-code-cli") return CLAUDE_LOGIN_HINT_WIN32;
+  if (runtime === "codex-sdk" || runtime === "codex-app-server") return CODEX_LOGIN_HINT_WIN32;
+  return spec.loginHint;
+}
+
+function installHintForPlatform(runtime: string, spec: RuntimeSpec, platform: NodeJS.Platform): string {
+  if (platform !== "win32") return spec.installHint;
+  if (runtime === "antigravity-acp") {
+    return `安装 Antigravity CLI (agy),${ON_CHILD_PATH_WIN32}`;
+  }
+  return spec.installHint.replace(ON_CHILD_PATH, ON_CHILD_PATH_WIN32);
+}
 
 const SPECS: Record<string, RuntimeSpec> = {
   "claude-agent-sdk": {
@@ -211,9 +234,13 @@ function withDeadline<T>(p: Promise<T>, ms: number): Promise<T | typeof DEADLINE
 
 /** PATH 上所有同名可执行文件，按 PATH 顺序。显式代际时不能用「第一个命中」就收工：
  *  同一台机器可能同时装着 V1(1.18.x) 与 V2(2.0.22)，第一命中未必是请求的那一代。 */
-export function cliCandidatesOnPath(command: string, pathValue: string): string[] {
-  const dirs = pathValue.split(pathDelimiter);
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+export function cliCandidatesOnPath(
+  command: string,
+  pathValue: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const dirs = pathValue.split(platform === "win32" ? ";" : pathDelimiter);
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   const out: string[] = [];
   for (const dir of dirs) {
     if (!dir) continue;
@@ -221,7 +248,7 @@ export function cliCandidatesOnPath(command: string, pathValue: string): string[
       const candidate = join(dir, command + ext);
       try {
         const stat = statSync(candidate);
-        if (stat.isFile() && (process.platform === "win32" || (stat.mode & 0o111) !== 0)) {
+        if (stat.isFile() && (platform === "win32" || (stat.mode & 0o111) !== 0)) {
           if (!out.includes(candidate)) out.push(candidate);
           break;
         }
@@ -244,6 +271,7 @@ export async function requiredCliStatus(
   pathValue: string,
   childEnv: Record<string, string | undefined>,
   io: Pick<ReadinessDeps, "resolveOnPath" | "execVersion"> & {
+    platform?: NodeJS.Platform;
     candidatesOnPath?: (command: string, pathValue: string) => string[];
   },
   stepTimeoutMs: number,
@@ -260,7 +288,9 @@ export async function requiredCliStatus(
     if (r.kind === "error") return { cli: "missing", command };
     return { cli: "unknown", command };
   }
-  const candidates = (io.candidatesOnPath ?? cliCandidatesOnPath)(command, pathValue);
+  const candidates = io.candidatesOnPath
+    ? io.candidatesOnPath(command, pathValue)
+    : cliCandidatesOnPath(command, pathValue, io.platform);
   if (candidates.length === 0) return { cli: "missing", command };
   let first: { kind: ExecResult["kind"]; version?: string } | undefined;
   for (const abs of candidates) {
@@ -302,6 +332,22 @@ async function probeOne(runtime: string, deps: ReadinessDeps, stepTimeoutMs: num
   const spec = SPECS[runtime];
   if (!spec) {
     return { ok: false, state: "unknown", reason: `这个 daemon 不认识运行时 ${runtime.slice(0, 64)},无法自检;请升级 agent-node`, checked_at };
+  }
+  // #6238 — Native Windows host_supervisor guard: never falsely report `ready` for runtimes
+  // that `handleCreateNodeDoorbell` will reject on win32. Surface the accurate boundary and
+  // working CLI / shared-V2 / WSL entry path while keeping Hub `READINESS_STATES` compatible.
+  if (deps.platform === "win32" && !windowsRuntimeSupported(runtime, deps.platform, deps.daemonEnv)) {
+    const hasSharedOpenCodeRegistry = runtime === "opencode-cli"
+      && !!deps.home
+      && deps.fileExists(joinForPlatform("win32", deps.home, ".anet", "opencode-shared-server.json"));
+    const boundary = describeWindowsRuntimeBoundary(runtime, deps.daemonEnv, { hasSharedOpenCodeRegistry });
+    return {
+      ok: false,
+      state: "unknown",
+      network: "skipped",
+      reason: boundary.reason,
+      checked_at,
+    };
   }
   const out: RuntimeReadiness = { ok: false, state: "unknown", reason: "", checked_at };
   const pathValue = deps.childEnv.PATH ?? "";
@@ -354,7 +400,7 @@ async function probeOne(runtime: string, deps: ReadinessDeps, stepTimeoutMs: num
   }
 
   // ── 2. 登录(只看存在性)──
-  const fileHit = spec.authFiles.some((rel) => deps.fileExists(join(deps.home, rel)));
+  const fileHit = spec.authFiles.some((rel) => deps.fileExists(joinForPlatform(deps.platform, deps.home, rel)));
   const envHit = spec.authEnvKeys.some((k) => typeof deps.childEnv[k] === "string" && deps.childEnv[k] !== "");
   const daemonOnlyKeys = spec.authEnvKeys.filter((k) =>
     typeof deps.daemonEnv[k] === "string" && deps.daemonEnv[k] !== ""
@@ -403,12 +449,14 @@ async function probeOne(runtime: string, deps: ReadinessDeps, stepTimeoutMs: num
 
   // ── 判定(优先级:missing_cli > not_logged_in > no_network > unknown > ready)──
   const host = hostOf(spec.endpoint);
+  const installHint = installHintForPlatform(runtime, spec, deps.platform);
+  const loginHint = loginHintForPlatform(runtime, spec, deps.platform);
   if (out.cli === "missing") {
     out.state = "missing_cli";
-    out.reason = `新节点的 PATH 上找不到可用的 ${spec.cli} 命令(或 \`${spec.cli} --version\` 运行失败)。修法:${spec.installHint}`;
+    out.reason = `新节点的 PATH 上找不到可用的 ${spec.cli} 命令(或 \`${spec.cli} --version\` 运行失败)。修法:${installHint}`;
   } else if (out.auth === "absent") {
     out.state = "not_logged_in";
-    let r = `这台机器上没有 ${runtime} 需要的登录。修法:${spec.loginHint}`;
+    let r = `这台机器上没有 ${runtime} 需要的登录。修法:${loginHint}`;
     if (daemonOnlyKeys.length > 0) {
       r += `。注意:daemon 进程环境里有 ${daemonOnlyKeys.join("/")},但它不会传给 daemon 创建的节点`;
     }
@@ -424,7 +472,7 @@ async function probeOne(runtime: string, deps: ReadinessDeps, stepTimeoutMs: num
     out.reason = "macOS 上 Claude Code 的登录可能存在钥匙串里,无法只凭文件确认;如果建出来的节点报未登录,在这台机器上运行 `claude` 并执行 /login";
   } else if (out.auth === "unknown") {
     out.state = "unknown";
-    out.reason = `无法确认这台机器上 ${runtime} 的登录状态;如果建出来的节点报未登录,${spec.loginHint}`;
+    out.reason = `无法确认这台机器上 ${runtime} 的登录状态;如果建出来的节点报未登录,${loginHint}`;
   } else {
     out.state = "ready";
     out.ok = true;
