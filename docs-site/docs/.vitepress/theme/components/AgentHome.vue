@@ -1,6 +1,21 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useData } from 'vitepress'
+import claudeCode from '../marks/claudecode-color.svg?inline'
+import codex from '../marks/codex-color.svg?inline'
+import openCodeLight from '../marks/opencode-light.svg?inline'
+import openCodeDark from '../marks/opencode-dark.svg?inline'
+import grok from '../marks/grok.svg?inline'
+import antigravity from '../marks/antigravity-color.svg?inline'
+
+// Keep both placements in sync. CSS selects the OpenCode mark before hydration.
+const runtimeLogos = {
+  'Claude Code': [claudeCode],
+  Codex: [codex],
+  OpenCode: [openCodeLight, openCodeDark],
+  Grok: [grok],
+  Antigravity: [antigravity],
+}
 
 const { frontmatter, lang, isDark } = useData()
 const en = computed(() => lang.value.startsWith('en'))
@@ -18,7 +33,7 @@ const handoff = computed(() => [
     result: tr('修复了重试逻辑，请 OpenCode 跑回归测试。', 'Fixed the retry logic. OpenCode can run the tests now.') },
   { name: 'OpenCode', host: 'Windows', color: 'var(--opencode)', task: tr('回归测试', 'Verify'),
     result: tr('登录测试通过，修复分支等你审阅。', 'Login tests passed. The fix is ready for your review.') },
-])
+] as const)
 const shots = computed(() => [
   { id: 'chat', label: tr('对话', 'Chat'), title: tr('像微信一样指挥', 'Command it like a chat'),
     text: tr('发一句需求，附上报错截图。Agent 可以把任务交给另一台机器上的队友，带着结果回到对话里。', 'Share a bug report and a screenshot. Your agent can ask a teammate on another machine for help and bring the result back to the conversation.') },
@@ -78,7 +93,11 @@ function tryDemo() {
               <circle v-for="(point,i) in [[90,258],[211,73],[460,278],[501,153],[222,338],[374,84]]" :key="i" :cx="point[0]" :cy="point[1]" r="3" fill="var(--track)"/>
             </svg>
             <button v-for="(a,i) in handoff" :key="a.name" :class="['node','n'+i]" :style="{'--agent':a.color}" :aria-pressed="step===i" @click="step=i">
-              <b>{{ a.name }}</b><small>{{ a.host }} · {{ a.task }}</small>
+              <b class="runtime" :data-runtime="a.name">
+                <img v-for="src in runtimeLogos[a.name]" :key="src" :src="src" alt="">
+                {{ a.name }}
+              </b>
+              <small>{{ a.host }} · {{ a.task }}</small>
             </button>
             <span class="hub">ANet Hub</span>
           </div>
@@ -91,7 +110,10 @@ function tryDemo() {
       </div>
       <div class="wrap engines">
         <a :href="url('/guide/support-matrix')">{{ tr('支持的运行时','Supported runtimes') }} ↗</a>
-        <span v-for="name in ['Claude Code','Codex','OpenCode','Grok','Antigravity']" :key="name">{{ name }}</span>
+        <span v-for="(logos, name) in runtimeLogos" :key="name" class="runtime" :data-runtime="name">
+          <img v-for="src in logos" :key="src" :src="src" alt="">
+          {{ name }}
+        </span>
       </div>
     </section>
     <section class="wrap tour">
@@ -215,7 +237,14 @@ h1 em{font-style:normal;background:linear-gradient(107deg,var(--headline) 10%,va
 .node{background:var(--surface);box-shadow:0 8px 20px var(--shadow);border:1px solid var(--edge);border-radius:15px;padding:14px 17px;text-align:left;white-space:nowrap;line-height:1.35;transition:border-color .25s,box-shadow .25s}
 .n0{left:23%;top:23%}.n1{left:80%;top:28%}.n2{left:67%;top:84%}
 .node[aria-pressed=true],.node:hover{border-color:var(--agent);box-shadow:0 0 0 3px color-mix(in srgb,var(--agent) 11%,transparent),0 8px 20px var(--shadow)}
-.node b{font-size:17px}.node b::before{content:'';display:inline-block;width:8px;height:8px;margin-right:10px;border-radius:50%;background:var(--agent);box-shadow:0 0 0 3px color-mix(in srgb,var(--agent) 10%,transparent)}
+.runtime { display: flex; align-items: center; gap: .48em; white-space: nowrap; }
+.runtime img { width: 1.35em; height: 1.35em; object-fit: contain; flex: none; }
+.runtime[data-runtime="Claude Code"] img { width: 1.62em; height: 1.62em; }
+.runtime[data-runtime="OpenCode"] img { width: 1em; height: 1.25em; }
+.runtime img + img, .dark .runtime[data-runtime="OpenCode"] img:first-child { display: none; }
+.dark .runtime img + img { display: block; }
+.dark .runtime[data-runtime="Grok"] img { filter: invert(1); }
+.node b{font-size:17px}
 .node small{display:block;color:var(--dim);font-size:13px;margin-top:5px}
 .receipt{position:relative;background:var(--surface);border:1px solid var(--edge);border-radius:16px;padding:18px 72px 18px 22px;max-width:530px;margin:auto}
 .receipt small{font:12px monospace;color:var(--dim);letter-spacing:.08em}.receipt p{color:var(--dim);font-size:14px;margin-top:6px;min-height:2lh}.receipt strong{margin-right:6px}
@@ -278,6 +307,17 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
 .start video{width:100%;height:auto;border-radius:18px;border:1px solid var(--edge);aspect-ratio:16/9;background:var(--surface);display:block}figcaption{font-size:13px;color:var(--dim);margin-top:10px}
 @media(max-width:1040px){.wrap{width:92%}.node{padding:10px 12px}.node b{font-size:15px}.node small{font-size:12px}.hub{font-size:11px}.receipt{padding:14px 59px 14px 16px}.receipt button{right:12px}.engines{font-size:16px}}
 @media(max-width:840px){.opening,.split{grid-template-columns:1fr;gap:30px}.opening{padding:54px 0 40px}.wrap{width:min(92%,620px)}.pitch{text-align:center}.pitch p,.signature{margin-inline:auto}.pitch .choices,.more,.engines{justify-content:center}.engines{gap:10px 19px}.engines a{width:100%;text-align:center}.start .more{justify-content:start}.scenario{margin-top:-16px}.screen{border-radius:16px}.tabs button{font-size:14px;padding:8px 11px}.split p,.tour>p{max-width:none}.pitch p,.split p,.tour>p{font-size:16px}.english h1{font-size:clamp(40px,8vw,60px)}}
-@media(max-width:520px){.opening{padding-top:42px}.signature{font-size:12px}h1{font-size:10vw;margin:20px 0 14px}.english h1{font-size:9.6vw}.pitch p{font-size:15px}.choices{gap:10px;margin-top:20px}.choices .solid,.outline{font-size:14px;min-height:46px;padding:0 14px;gap:7px}.map{margin:10px auto 18px}.node{border-radius:10px;padding:7px 9px}.node b{font-size:13px}.node small{font-size:10px;margin-top:2px}.hub{font-size:10px;top:72%}.node b::before{width:6px;height:6px;margin-right:6px}.receipt div{gap:6px;font-size:14px}.receipt small{font-size:10px}.receipt p{font-size:13px}.tabs{flex-wrap:nowrap;width:100%;justify-content:space-between}.tabs button{font-size:13px;flex:auto;padding:8px 3px}.tourHead{gap:22px}.more{gap:16px}.engines{font-size:14px}.screen img{border-radius:6px}}
+@media(max-width:520px){.opening{padding-top:42px}.signature{font-size:12px}h1{font-size:10vw;margin:20px 0 14px}.english h1{font-size:9.6vw}.pitch p{font-size:15px}.choices{gap:10px;margin-top:20px}.choices .solid,.outline{font-size:14px;min-height:46px;padding:0 14px;gap:7px}.map{margin:10px auto 18px}.node{border-radius:10px;padding:7px 9px}.node b{font-size:13px}.node small{font-size:10px;margin-top:2px}.hub{font-size:10px;top:72%}.node .runtime{gap:5px}.receipt div{gap:6px;font-size:14px}.receipt small{font-size:10px}.receipt p{font-size:13px}.tabs{flex-wrap:nowrap;width:100%;justify-content:space-between}.tabs button{font-size:13px;flex:auto;padding:8px 3px}.tourHead{gap:22px}.more{gap:16px}.engines{font-size:14px}.screen img{border-radius:6px}}
+@media(max-width:640px){
+  .engines{display:grid;grid-template-columns:repeat(6,auto);gap:16px 8px;justify-content:center;padding:24px 0}
+  .engines a{grid-column:1/-1}
+  .engines .runtime{grid-column:span 2;justify-content:center}
+  .engines .runtime:nth-of-type(4){grid-column:2/span 2}
+}
+@media(max-width:375px){
+  .engines{font-size:13px;column-gap:4px}
+  .n2{left:69%;top:85%}
+  .hub{top:69%}
+}
 @media(prefers-reduced-motion:reduce){.signal{animation:none}.solid:hover{transform:none}}
 </style>
