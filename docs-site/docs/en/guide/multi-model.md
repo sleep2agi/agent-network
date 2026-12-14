@@ -4,15 +4,25 @@
 
 ## Which protocol do I need? {#supported-providers}
 
-A provider configuration combines an endpoint, protocol, model list and credentials. Even when providers list the same model, the interfaces and available quota may differ. Check your runtime first.
+Choose the protocol for your setup, then ask your provider for the corresponding base URL.
 
-| Node | Service protocol | Check first |
-|---|---|---|
-| Codex with a custom provider | OpenAI Responses | Does the gateway support `/v1/responses`? |
-| Claude Agent SDK | Anthropic Messages | Does the provider offer a Messages-compatible endpoint? |
-| OpenCode V2 | OpenAI Responses, Chat Completions or Anthropic Messages | Are the node version, protocol and model compatible? |
+| Setup | Protocol |
+|---|---|
+| Codex TUI via a daemon | OpenAI Responses |
+| Codex model source picker | OpenAI Responses or Chat Completions |
+| Claude Agent SDK | Anthropic Messages |
+| OpenCode V2 | Any of the three as primary |
 
-A Chat Completions-only gateway cannot serve this Codex path directly. OpenCode V2 also requires [explicit access to local tools](/en/guide/opencode#limits).
+**A Chat Completions-only gateway** can appear in the model source picker on supported Codex nodes. If it is missing, check that the configuration is enabled and verified, has a saved credential and lists at least one model.
+
+Remote configuration for OpenCode V2 requires `agent-node` 2.5.2 or later. Review [local tool permissions](/en/guide/opencode#limits) before you start.
+
+## Can I use one key for several protocols? {#multiple-protocols}
+
+Yes, if the same provider accepts your key for each endpoint. For example, sharing a key between Codex TUI and Claude Agent SDK requires access to both Responses and Messages. To keep them in a single configuration, both your client and Hub must support multiple protocols.
+
+- **If you can select multiple protocols**, check each base URL and select a primary protocol. Reopen the saved configuration to confirm all protocols are listed. Where available, **Save and test** checks only the primary protocol. Test the others individually.
+- **If you can select only one**, create a separate configuration with a distinct ID for each protocol. If the client offers a saved Hub secret picker, you can select the same key for both.
 
 ## Distribute a configuration from the Hub {#hub-provider}
 

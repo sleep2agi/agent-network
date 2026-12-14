@@ -4,15 +4,25 @@
 
 ## 该选哪种接口？ {#supported-providers}
 
-Provider 是一组服务地址、协议、模型和凭据。即使两家服务商有同名模型，可用的接口和额度也可能不同。先确认你选的 Runtime 需要什么。
+先按接入方式选协议，再找服务商确认对应的基础地址。
 
-| 节点 | 服务接口 | 先检查 |
-|---|---|---|
-| Codex 自定义服务 | OpenAI Responses | 网关是否支持 `/v1/responses` |
-| Claude Agent SDK | Anthropic Messages | 服务商是否提供 Messages 兼容地址 |
-| OpenCode V2 | OpenAI Responses、Chat Completions 或 Anthropic Messages | 节点版本、服务协议和模型是否匹配 |
+| 接入方式 | 可用协议 |
+|---|---|
+| Codex TUI（Daemon 下发） | OpenAI Responses |
+| Codex 节点「模型来源」 | OpenAI Responses 或 Chat Completions |
+| Claude Agent SDK | Anthropic Messages |
+| OpenCode V2 | 以上三种任选一种作为主协议 |
 
-只提供 Chat Completions 的网关无法直接用于这里的 Codex 路径。OpenCode V2 的接入还需要[明确授权本机工具](/guide/opencode#limits)。
+**只提供 Chat Completions 的网关**可以在支持切换来源的 Codex 节点上选用。若列表里找不到它，请确认配置已启用，密钥已保存，验证已通过，并且至少选了一个模型。
+
+给 OpenCode V2 远程下发配置需要 `agent-node` 2.5.2 或更高版本。首次使用前，请先了解[本机工具权限](/guide/opencode#limits)。
+
+## 一把密钥能用多个协议吗？ {#multiple-protocols}
+
+可以，前提是同一家服务商允许这把密钥访问所选接口。比如 Codex TUI 和 Claude Agent SDK 共用一把密钥，就要同时开通 Responses 和 Messages。客户端和 Hub 都支持多协议时，才能把两者放进同一份配置。
+
+- **能选多个协议时**，分别核对基础地址，选定主协议。保存后重新打开配置，确认各协议都在。若有「保存并测试」，它只测试主协议。其他协议请逐个测试。
+- **只能选一个协议时**，每个协议新建一份配置，使用不同的 ID。若能选择已有 Hub 密钥，两份配置可以引用同一把密钥。
 
 ## 从 Hub 下发配置 {#hub-provider}
 
