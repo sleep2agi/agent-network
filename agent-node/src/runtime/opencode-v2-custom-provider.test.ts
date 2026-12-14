@@ -383,7 +383,7 @@ describe("#6075 mapHubProviderToOpenCodeV2Custom lossless mapping & runtime wiri
             secretKeyRef: "CORP_RESPONSES_KEY",
           },
           expectedId: "corp-responses",
-          expectedPkg: "@opencode/ai/providers/openai-compatible/responses",
+          expectedPkg: "@opencode/ai/providers/openai/responses",
           expectedEnv: "CORP_RESPONSES_KEY",
           secret: "sk-hub-responses-secret-111",
         },
@@ -422,6 +422,13 @@ describe("#6075 mapHubProviderToOpenCodeV2Custom lossless mapping & runtime wiri
       const configEnvKeys: string[] = [];
 
       for (const c of cases) {
+        const gateway = "https://gateway.example/anthropic";
+        for (const baseUrl of [gateway, gateway + "/", gateway + "///", gateway + "/v1/"]) {
+          const expected = c.hub.protocol === "anthropic-messages" ? gateway + "/v1" : baseUrl;
+          const mapped = mapHubProviderToOpenCodeV2Custom({ ...c.hub, baseUrl });
+          expect(mapped.input.settings?.baseURL).toBe(expected);
+          expect(mapped.provider.settings?.baseURL).toBe(expected);
+        }
         const mapped = mapHubProviderToOpenCodeV2Custom(c.hub);
         expect(mapped.id).toBe(c.expectedId);
         expect(mapped.envName).toBe(c.expectedEnv);

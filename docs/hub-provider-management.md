@@ -55,6 +55,30 @@ installed configurations are not represented as live continuously inherited
 references. Full runtime adapters and continuous inheritance remain follow-ups
 on #907; this slice does not complete the whole requirement.
 
+## OpenCode V2 routing
+
+When applying a Hub profile to an OpenCode V2 node, the node uses the primary
+protocol. One application selects one adapter. Switching protocols requires a
+new application. Verify the selected model with a short request on that node.
+
+| Hub protocol | OpenCode adapter below @opencode/ai/providers/ | Example path at the gateway |
+| --- | --- | --- |
+| OpenAI Chat Completions | openai-compatible | /v1/chat/completions |
+| OpenAI Responses | openai/responses | /v1/responses |
+| Anthropic Messages | anthropic | /v1/messages |
+
+For OpenAI, include the gateway's version prefix in the Hub base URL when
+required. For Anthropic, both a service root and a root ending in /v1 work.
+The node adds the version segment once when applying the Hub profile. Custom
+OpenCode files use the literal base URL. For a custom Messages gateway, include
+the version segment if the service requires it.
+
+After updating the node, apply any older Hub Messages profile with a missing
+version segment again and restart the affected node when prompted. For older
+Responses profiles, the launcher maps openai-compatible/responses to the native
+adapter in memory at the next start. The standalone OpenCode 2.0.22 binary can
+load the native adapter directly. Startup leaves the stored profile unchanged.
+
 ## Operations / six recovery coordinates
 
 1. **Startup:** no new service. The checked-in Hub launcher authority is

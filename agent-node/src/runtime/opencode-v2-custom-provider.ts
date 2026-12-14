@@ -30,7 +30,7 @@ import { isReservedEnvKey } from "../shared/reserved-env";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import { sanitizeOpenCodeV2ProviderText } from "../shared/opencode-v2-provider-contract";
 import { isValidNamespacedModelId } from "./claude-hub-provider";
-import { OPENCODE_V2_NATIVE_PACKAGES } from "./opencode-v2-native-packages";
+import { OPENCODE_RESPONSES, OPENCODE_V2_NATIVE_PACKAGES } from "./opencode-v2-native-packages";
 
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ENV_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -1095,13 +1095,13 @@ export function deleteCustomProvider(
 }
 
 const HUB_PROTOCOL_TO_OPENCODE_PACKAGE: Record<HubProviderProtocol, string> = {
-  "openai-responses": "@opencode/ai/providers/openai-compatible/responses",
+  "openai-responses": OPENCODE_RESPONSES,
   "openai-chat-completions": "@opencode/ai/providers/openai-compatible",
   "anthropic-messages": "@opencode/ai/providers/anthropic",
 };
 
 /**
- * Pure lossless mapper from an ANet Hub Provider config (`openai-responses` |
+ * Map the selected ANet Hub Provider endpoint (`openai-responses` |
  * `openai-chat-completions` | `anthropic-messages`) into OpenCode V2 `Config.ProviderEncoded`.
  */
 export function mapHubProviderToOpenCodeV2Custom(
@@ -1121,7 +1121,14 @@ export function mapHubProviderToOpenCodeV2Custom(
   if (!pkg) {
     throw new OpenCodeV2CustomProviderError("invalid_hub_provider", `unsupported hub provider protocol: ${String(hub.protocol)}`);
   }
-  const baseURL = assertValidCustomBaseUrl(hub.baseUrl);
+  // Match the Hub probe. OpenCode appends /messages itself, while the
+  // Hub accepts an Anthropic root with or without the /v1 suffix. Keep
+  // custom-provider URLs outside this mapping unchanged.
+  let baseURL = assertValidCustomBaseUrl(hub.baseUrl);
+  if (hub.protocol === "anthropic-messages") {
+    const root = baseURL.replace(/\/+$/, "");
+    baseURL = /\/v1$/i.test(root) ? root : assertValidCustomBaseUrl(root + "/v1");
+  }
   if (!Array.isArray(hub.models) || hub.models.length === 0 || hub.models.length > MAX_MODELS) {
     throw new OpenCodeV2CustomProviderError("invalid_hub_provider", "hub provider models must be a non-empty array");
   }
