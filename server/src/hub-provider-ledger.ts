@@ -17,7 +17,7 @@ const MODEL_CHARS_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
 const CLAUDE_RUNTIME_ALIASES = new Set(["claude-agent-sdk", "claude", "claude-sdk", "agent-sdk"]);
 const OPENCODE_RUNTIME_ALIASES = new Set(["opencode-v2", "opencode-cli", "opencode"]);
-const CODEX_APP_SERVER_ALIASES = new Set(["codex-app-server", "codex", "codex-cli"]);
+const CODEX_APP_SERVER_ALIASES = new Set(["codex-app-server", "codex-app-server-sdk", "codex", "codex-cli"]);
 const CODEX_SDK_ALIASES = new Set(["codex-sdk"]);
 
 export const HUB_PROVIDER_CODEX_NODE_RUNTIMES = new Set(["codex-app-server", "codex-sdk"]);
@@ -202,4 +202,25 @@ export function markHubProviderBindingResult(params: {
       WHERE request_id = ?4 AND status = 'pending'`,
     [params.status, appliedAt, cleanErr || params.status, params.requestId],
   );
+}
+
+/**
+ * #6198 — Remove stale node-scoped `hub_provider_bindings` rows after a node
+ * explicitly removes a Hub Provider (e.g., switching Codex back to official account)
+ * so `/bindings` and `/sync` do not retain or re-push removed bindings.
+ */
+export function removeNodeHubProviderBinding(params: {
+  networkId: string;
+  targetNodeId: string;
+  providerId: string;
+}): number {
+  const res = db.run(
+    `DELETE FROM hub_provider_bindings
+       WHERE network_id = ?1
+         AND target_kind = 'node'
+         AND target_node_id = ?2
+         AND (provider_id = ?3 OR daemon_provider_id = ?3)`,
+    [params.networkId, params.targetNodeId, params.providerId],
+  );
+  return res.changes ?? 0;
 }
