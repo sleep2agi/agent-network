@@ -180,7 +180,7 @@ Allow the commhub MCP server to run tool "get_task"?
 ```
 
 无人值守的节点没人点，这一轮就卡住，Hub 最终判超时；而且此时 hub 上的信号全是健康的（`status=idle`、SSE 在线）。
-这个弹窗**不受 `approval_policy` 单独控制**：实测共存默认姿态（read-only + on-request）下 codex 0.133.0 和 0.159.2 都弹；
+这个弹窗**不受 `approval_policy` 单独控制**：在只读测试配置（read-only + on-request）下 codex 0.133.0 和 0.159.2 都弹；
 never + read-only 下 0.133.0 仍弹，0.159.2 直接静默拒绝这次调用。「Always allow」也撑不过重启，因为 commhub 是 anet 启动时用 `-c` 传入的，不在 config.toml 里。
 
 **现在**：anet 每次为节点启动 codex（POSIX / Windows 共存 app-server、agent-node 自管 app-server、codex-sdk）都会带上
@@ -501,7 +501,7 @@ receipt 写在 `.anet/nodes/<id>/receipts/<id>.json`(0600):凭据只记不可逆
 
 请先核实 Hub 和任务发送者。需要只读或逐次审批时，请勿启动这个共存节点。其他版本请核对对应版本的启动行为。
 
-[查看 2.3.6 的权限判定](https://github.com/sleep2agi/agent-network/blob/184260196e9fccfac5175ad68f6ca6293b9f28ba/agent-network/src/codex-copresence-profile.ts#L185-L195)
+[查看 2.3.6 的权限判定](https://github.com/sleep2agi/agent-network/blob/184260196e9fccfac5175ad68f6ca6293b9f28ba/agent-network/src/codex-copresence-profile.ts)
 
 ## 普通 `codex-app-server` 节点不是共存
 
@@ -616,7 +616,7 @@ bridge 启动前先 `cd` 到节点工作目录。禁止用短前缀、「最近�
 
 - app-server 只监听 `127.0.0.1`；token/密钥不进 argv、git 或聊天。
 - 一条 thread 同一时刻只有一个 active turn；“同时通信”表示多生产者可以投递，不表示多个 turn 并行执行。
-- 默认模式下桥不代答审批，需要审批的 turn 交给人类 TUI；完整访问模式则是用户显式选择的高风险例外。
+- 启动前核对[共存权限](#access)。完整访问模式下，命令可能直接执行。
 - Phase 0A 仍是 TUI 与 bridge 直接双客户端连接。生产形态所需的单 upstream Policy Gateway、强制仲裁和最小控制面尚未完成。
 
 ## 参考

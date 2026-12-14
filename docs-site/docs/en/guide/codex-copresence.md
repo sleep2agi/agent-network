@@ -181,7 +181,7 @@ Allow the commhub MCP server to run tool "get_task"?
 ```
 
 On an unattended node nobody answers, the turn blocks and the Hub eventually times the task out, while every hub signal still reads healthy (`status=idle`, SSE connected).
-The prompt is **not governed by `approval_policy` alone**: measured with the co-presence default (read-only + on-request), codex 0.133.0 and 0.159.2 both prompt;
+The prompt is **not governed by `approval_policy` alone**: in a test using read-only + on-request, codex 0.133.0 and 0.159.2 both prompt;
 with never + read-only, 0.133.0 still prompts and 0.159.2 silently declines the call. "Always allow" does not survive a restart either, because anet passes commhub with `-c` at launch, not in config.toml.
 
 **Now** every codex launch anet makes for a node (POSIX / Windows co-presence app-server, agent-node's owned app-server, codex-sdk) carries
@@ -502,7 +502,7 @@ CLI 2.3.6 records full access when you choose `codex-cli` co-presence. At launch
 
 Verify the Hub and the people sending you work. If you need read-only operation or per-action approval, leave this co-presence node stopped. Check the launch behavior of your installed version if it differs.
 
-[Inspect the CLI 2.3.6 permission check](https://github.com/sleep2agi/agent-network/blob/184260196e9fccfac5175ad68f6ca6293b9f28ba/agent-network/src/codex-copresence-profile.ts#L185-L195)
+[Inspect the CLI 2.3.6 permission check](https://github.com/sleep2agi/agent-network/blob/184260196e9fccfac5175ad68f6ca6293b9f28ba/agent-network/src/codex-copresence-profile.ts)
 
 ## A normal `codex-app-server` node is not co-presence
 
@@ -618,7 +618,7 @@ Only one turn can be active in a thread; later network tasks queue FIFO. The cur
 
 - The app-server binds to `127.0.0.1`; tokens and secrets must not enter argv, git, or chat.
 - A thread has one active turn at a time. “Concurrent communication” means multiple producers can enqueue work, not that turns execute in parallel.
-- In the default mode the bridge never answers approvals; approval-requiring turns wait for the human TUI. Full access is the explicit high-risk exception.
+- Review [co-presence permissions](#access) before starting. In full access mode, commands may run without another prompt.
 - Phase 0A still connects the TUI and bridge as direct clients. The production single-upstream Policy Gateway, mandatory arbitration, and minimal control plane are not implemented yet.
 
 ## References
