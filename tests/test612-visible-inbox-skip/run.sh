@@ -59,10 +59,10 @@ grep -Fq 'toContain' /tmp/test612-task-id.log
 echo "MUTATION_RED: full-task-id rc=$task_id_rc"
 cp /tmp/test612-log.ts agent-node/src/inbox-skip-log.ts
 
-echo "L3b witnessed-red (#519): self reply-loop guard removed"
+echo "L3b witnessed-red (#519/#6264): self-chain circuit breaker guard removed"
 cp agent-node/src/inbox-skip-close.ts /tmp/test612-close.ts
-sed -i 's/if (from === alias \&\& !input.imBridge) return "self";/if (false) return "self";/' agent-node/src/inbox-skip-close.ts
-grep -Fq 'if (false) return "self";' agent-node/src/inbox-skip-close.ts
+sed -i 's/if (!trustedSelf \&\& input.selfLoopReason) return input.selfLoopReason;/if (false) return input.selfLoopReason;/' agent-node/src/inbox-skip-close.ts
+grep -Fq 'if (false) return input.selfLoopReason;' agent-node/src/inbox-skip-close.ts
 set +e
 bun test agent-node/src/inbox-skip-close.test.ts >/tmp/test612-guard.log 2>&1
 guard_rc=$?

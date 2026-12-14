@@ -2720,7 +2720,21 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // 没有这个标记时，那张卡要求的前置统计（多少子任务靠推断挂上）根本做不出来：
       // tasks 表只存了 parent_task_id，不记它是怎么来的（实测近 7 天 949 条里 0 条可区分）。
       let parentSource: "explicit" | "inferred" | null = parentIn ? "explicit" : null;
-      if (!humanSender && !parentTaskId && from_session && from_session !== "hub" && from_session !== "api") {
+      // #6264 — Skip parent-task inference on self-dispatches and explicit external triggers
+      // (sentinel/webhook/IM bridge) so an independent alert sent with the node's own token
+      // never hijacks an unrelated pending human task as its parent_task_id.
+      const metaObj = meta && typeof meta === "object" && !Array.isArray(meta) ? (meta as Record<string, any>) : null;
+      const isExternalTriggerMeta = Boolean(
+        metaObj && (
+          metaObj.allow_self === true
+          || metaObj.external_trigger === true
+          || (typeof metaObj.trigger === "string" ? metaObj.trigger.trim().length > 0 : Boolean(metaObj.trigger))
+          || (typeof metaObj.source === "string" ? metaObj.source.trim().length > 0 : Boolean(metaObj.source))
+          || (typeof metaObj.im?.bridge === "string" && metaObj.im.bridge.trim().length > 0)
+        )
+      );
+      const isSelfDispatch = Boolean(from_session && resolveCanonicalAlias(effectiveNetId, alias).alias === from_session);
+      if (!humanSender && !parentTaskId && !isExternalTriggerMeta && !isSelfDispatch && from_session && from_session !== "hub" && from_session !== "api") {
         try {
           // #669 —— 取**全部**候选而非最近一条：裁定需要知道「是不是唯一」。
           const recentParams: any[] = [from_session];
