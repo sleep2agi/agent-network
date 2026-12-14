@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://www.anet.sh/en/download">Download</a> · <a href="#quick-start">Quick start</a> · <a href="https://www.anet.sh/en/guide/getting-started">Docs</a> · <a href="./README.zh-CN.md">简体中文</a></strong>
+  <strong><a href="https://www.anet.sh/en/download">Download</a> · <a href="#quick-start">Start</a> · <a href="https://www.anet.sh/en/guide/getting-started">Docs</a> · <a href="./README.zh-CN.md" title="简体中文">中文</a></strong>
 </p>
 
 Send **“Fix the login timeout”** from your phone. Codex finds the bug on Linux, Claude Code patches it on a Mac, and OpenCode tests it on Windows. Open the same conversation on desktop to review the result.
