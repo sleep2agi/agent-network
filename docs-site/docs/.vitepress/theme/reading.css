@@ -12,6 +12,8 @@
   --vp-sidebar-bg-color: var(--vp-c-bg);
   --vp-nav-bg-color: var(--vp-c-bg);
   --vp-c-gutter: var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
 }
 .dark .Layout:has(.VPDoc.has-sidebar) {
   --vp-c-bg: #0b0f17;
@@ -137,7 +139,8 @@
 .VPDoc .vp-doc h2 { line-height: 1.4; letter-spacing: -.018em; margin-top: 44px; padding-top: 27px; }
 .VPDoc .vp-doc hr + h2 { margin-top: 0; padding-top: 0; border-top: 0; }
 .VPDoc .vp-doc :is(p, li, td) { overflow-wrap: anywhere; }
-.VPDoc .vp-doc :is(p, li) { line-height: 1.84; }
+.VPDoc .vp-doc :is(p, li) { line-height: 1.82; }
+.VPDoc .vp-doc :is(h1,h2,h3,strong) { color: var(--vp-c-text-1); }
 .VPDoc .vp-doc :is(p, li) a { text-decoration-color: color-mix(in srgb, currentColor 38%, transparent); text-underline-offset: .22em; }
 .VPDoc .vp-doc :is(p, li) a:hover { text-decoration-color: currentColor; }
 .VPDoc .vp-doc .custom-block { border-radius: 12px; }

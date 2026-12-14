@@ -153,7 +153,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: '节点与 Runtime',
-            collapsed: false,
+            collapsed: true,
             items: [
               { text: 'Agent Node', link: '/guide/agent-node' },
               { text: '选择 Runtime', link: '/guide/runtimes' },
@@ -251,7 +251,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: 'Nodes & Runtimes',
-            collapsed: false,
+            collapsed: true,
             items: [
               { text: 'Agent Node', link: '/en/guide/agent-node' },
               { text: 'Choosing a Runtime', link: '/en/guide/runtimes' },
