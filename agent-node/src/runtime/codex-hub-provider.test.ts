@@ -173,6 +173,7 @@ describe("#6162 codex global Hub Provider adapter (isolated CODEX_HOME, 0600 wri
         revision: 1,
         appliedAt: "2026-12-13T05:20:00.000Z",
         previousModel: "gpt-5.4",
+        lastOfficialModel: "gpt-5.4",
         previousForcedLoginMethod: "chatgpt",
         credentialPresent: true,
         credentialSource: "secrets_env",
@@ -333,6 +334,7 @@ describe("#6162 codex global Hub Provider adapter (isolated CODEX_HOME, 0600 wri
         removed: true,
         removedEnvNames: ["HUB_CODEX_OPENROUTERCHAT_API_KEY"],
         restoredDefaultOpenAiLogin: true,
+        restoredModel: "gpt-5.4",
       });
       expect(readCodexHubProviderState(dir)).toBeNull();
 
