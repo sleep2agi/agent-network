@@ -89,7 +89,7 @@ const hostCopy = computed(() => localHub.value ? {
   detail: tr('桌面应用通过内置 Hub 连接本机上的 Claude Code 节点', 'Desktop app, built-in Hub and a Claude Code node on one computer'),
   action: tr('打开本地工作区', 'Start on desktop'), link: '/guide/getting-started#local-workspace',
 } : {
-  text: tr('把 Hub 部署在阿里云等云服务器上。用手机派任务，笔记本上的 Claude Code 改代码，服务器上的 Codex 跑测试。', 'Host the Hub on a cloud server. Send work from your phone, let Claude Code edit files on your laptop and have Codex run tests on your server.'),
+  text: tr('把 Hub 部署在阿里云等平台，就能从手机派任务。让 Claude Code 在笔记本上改代码，让 Codex 在服务器上跑测试。', 'Host the Hub on a cloud server. Send work from your phone, let Claude Code edit files on your laptop and have Codex run tests on your server.'),
   detail: tr('电脑、手机和命令行通过云端 Hub 连接笔记本上的 Claude Code 和服务器上的 Codex', 'Desktop, mobile and CLI clients connect through a cloud Hub to Claude Code on a laptop and Codex on a server'),
   action: tr('让 Agent 部署 Hub', 'Deploy with an agent'), link: '/guide/getting-started#deploy-hub',
 })
@@ -319,7 +319,7 @@ function tryDemo() {
         <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
       </details>
     </section>
-    <section class="control">
+    <section class="control" id="self-hosted">
       <div class="wrap split">
         <div class="ownership">
           <small>{{ tr('自托管','Self-hosted') }}</small>
@@ -361,7 +361,7 @@ function tryDemo() {
               </g>
             </defs>
             <g class="rings">
-              <circle cx="335" cy="202" r="103"/>
+              <circle cx="335" cy="202" r="96"/>
               <circle cx="335" cy="202" r="132" stroke-dasharray="3 9"/>
               <circle cx="335" cy="202" r="159"/>
             </g>
@@ -401,7 +401,7 @@ function tryDemo() {
                 <text x="80" y="405">{{ tr('命令行','CLI') }}</text>
               </g>
               <g :transform="localHub ? 'translate(578 202)' : 'translate(578 104)'">
-                <rect x="-55" y="-38" width="110" height="76" rx="8" fill="#fbfcff" stroke="url(#shell)" stroke-width="5"/>
+                <rect x="-55" y="-38" width="110" height="76" rx="8" fill="var(--surface)" stroke="url(#shell)" stroke-width="5"/>
                 <image :href="claudeCode" x="-29" y="-29" width="58" height="58"/>
                 <path d="M-68 36H68L62 44H-62Z" fill="url(#shell)" stroke="#8eabd6" stroke-width="1.3"/>
                 <text y="76">{{ localHub ? tr('本机','This computer') : tr('笔记本','Laptop') }}</text>
@@ -485,7 +485,7 @@ function tryDemo() {
     radial-gradient(ellipse 24% 60% at 89% 27%, var(--haze), transparent);
   overflow: hidden;
 }
-.control { border-block: 1px solid var(--vp-c-divider); }
+.control { border-block: 1px solid var(--vp-c-divider); scroll-margin-top: 64px; }
 .opening,.split{display:grid;grid-template-columns:45% 55%;align-items:center}
 .opening{padding:30px 0 43px}
 .pitch{position:relative;z-index:1}
@@ -661,6 +661,7 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
 }
 .control .split { grid-template-columns: 40% 58%; gap: 2%; padding-block: clamp(50px,5.5vw,80px); }
 .ownership h2 { font-size: clamp(28px,3.3vw,46px); line-height: 1.25; }
+.network:not(.english) .ownership h2 { -webkit-text-stroke: .012em; }
 .ownership em { display: block; font-style: normal; color: var(--headline); }
 .host-modes, .host-modes button, .host-links { display: flex; align-items: center; }
 .host-modes { width: fit-content; padding: 4px; margin-top: 26px; background: var(--vp-c-bg-mute); border: 1px solid var(--edge); border-radius: 13px; }
