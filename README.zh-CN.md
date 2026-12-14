@@ -1,6 +1,8 @@
 <p align="center">
   <a href="https://www.anet.sh/">
     <picture>
+      <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/mobile-zh-dark.webp">
+      <source media="(max-width: 600px)" srcset="docs/assets/readme/mobile-zh-light.webp">
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/network-zh-dark.webp">
       <img width="100%" src="docs/assets/readme/network-zh-light.webp" alt="Agent Network · 企业级多 Agent 协作网络。手机和电脑通过 Hub 连接 Codex、Claude Code、AGY、OpenCode 和 Grok。">
     </picture>
@@ -8,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://www.anet.sh/download">下载客户端</a> &nbsp; · &nbsp; <a href="#快速上手">快速上手</a> &nbsp; · &nbsp; <a href="https://www.anet.sh/guide/getting-started">文档</a> &nbsp; · &nbsp; <a href="./README.md">English</a></strong>
+  <strong><a href="https://www.anet.sh/download">下载</a> · <a href="#快速上手">快速上手</a> · <a href="https://www.anet.sh/guide/getting-started">文档</a> · <a href="./README.md">English</a></strong>
 </p>
 
 用手机发一句 **“修复登录超时”**。Codex 在 Linux 服务器上定位问题，Claude Code 在 Mac 上改代码，OpenCode 在 Windows 上跑测试。回到电脑，打开同一段对话就能查看结果。

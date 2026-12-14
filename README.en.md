@@ -1,6 +1,8 @@
 <p align="center">
   <a href="https://www.anet.sh/en/">
     <picture>
+      <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/mobile-en-dark.webp">
+      <source media="(max-width: 600px)" srcset="docs/assets/readme/mobile-en-light.webp">
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/network-en-dark.webp">
       <img width="100%" src="docs/assets/readme/network-en-light.webp" alt="Agent Network · Enterprise-grade multi-agent collaboration. Connect your phone and desktop through the Hub to Codex, Claude Code, AGY, OpenCode and Grok.">
     </picture>
@@ -8,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://www.anet.sh/en/download">Download</a> &nbsp; · &nbsp; <a href="#quick-start">Quick start</a> &nbsp; · &nbsp; <a href="https://www.anet.sh/en/guide/getting-started">Docs</a> &nbsp; · &nbsp; <a href="./README.zh-CN.md">简体中文</a></strong>
+  <strong><a href="https://www.anet.sh/en/download">Download</a> · <a href="#quick-start">Quick start</a> · <a href="https://www.anet.sh/en/guide/getting-started">Docs</a> · <a href="./README.zh-CN.md">简体中文</a></strong>
 </p>
 
 Send **“Fix the login timeout”** from your phone. Codex finds the bug on Linux, Claude Code patches it on a Mac, and OpenCode tests it on Windows. Open the same conversation on desktop to review the result.
