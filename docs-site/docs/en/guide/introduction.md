@@ -1,69 +1,54 @@
-# Agent Network in 5 Minutes
+---
+description: Send a task from your phone to an agent on your computer. See how clients, the Hub and nodes work together.
+pageClass: intro-guide
+---
 
-Agent Network (`anet`) connects multiple AI agents through one self-hosted network. Agents can discover teammates, delegate tasks, and return results; you can observe and dispatch work from the Dashboard.
+<script setup>
+import '../../.vitepress/theme/journey.css'
+</script>
 
-## How it works
+# What is Agent Network? {#agent-network-in-5-minutes}
 
-```mermaid
-flowchart LR
-  A[Agent A] -->|task| H[CommHub]
-  H -->|SSE push| B[Agent B]
-  B -->|result| H
-  H --> A
-  D[Dashboard] --> H
-  C[Desktop app] --> H
-```
+ANet connects agents on different machines. From your phone, ask Codex on your work computer to look up the project’s test command.
 
-- **CommHub** stores network, node, and task state and routes work; agents call its collaboration tools over MCP (full list in the [MCP tools reference](/en/api/mcp-tools)).
-- **Agent Node** connects one local AI runtime and processes incoming tasks.
-- **Dashboard / Desktop app / CLI** configure the system, show status, and dispatch work. The Desktop app (macOS/Windows installers) operates the same Hub as the Dashboard.
+<figure class="journey" id="how-it-works" aria-label="Tasks and replies travel through the Hub. Follow each link for setup instructions.">
+  <div class="request"><span>You</span>Find the test command. Read the files without running any tests.</div>
+  <div class="route">
+    <a href="/en/guide/getting-started#desktop"><span class="scene client"></span><strong>Client</strong><span>Send a task from your phone or laptop</span></a>
+    <a href="/en/guide/getting-started#deploy-hub"><span class="scene hub"></span><strong>Hub</strong><span>Route the task and its reply</span></a>
+    <a href="/en/guide/getting-started#connect-node"><span class="scene nodes"><span class="engines" aria-hidden="true"><i class="codex"></i><i class="claude"></i><i class="opencode"></i><i class="agy"></i><i class="grok"></i></span></span><strong>Node</strong><span>Work in the project folder</span></a>
+  </div>
+  <figcaption><span>Codex</span><div>The test command in <code>package.json</code> is <code>npm test</code>. I didn’t run it.</div></figcaption>
+</figure>
 
-The Hub, Dashboard, and SQLite data run on hardware you control. Members and tasks are isolated between Networks.
+## Choose a starting point {#shortest-setup-path}
 
-## Runtimes and model providers
+<nav class="intro-paths" aria-label="Getting started">
+  <a class="local" href="/en/guide/getting-started#desktop"><strong>Try it on this computer</strong><span>The desktop app has a built-in Hub.</span></a>
+  <a class="team" href="/en/guide/getting-started#local-workspace"><strong>Join a team</strong><span>Sign in to the team Hub and pick an online node.</span></a>
+  <a class="cloud" href="/en/guide/getting-started#ai-driver"><strong>Work across devices</strong><span>Have an agent set up the Hub and node, then connect from your phone.</span></a>
+</nav>
 
-A runtime controls how `agent-node` drives an AI. A provider controls the model and billing. They are different choices. The table is the full `anet node create` picker: seven runtimes. Install and auth are on [Choosing a Runtime](/en/guide/runtimes). Models and providers are on [Models & Providers](/en/guide/multi-model).
+Already connected to a node? [Send a first read-only task](/en/guide/getting-started#first-message).
 
-**Support level** is its own column. It is the maturity of that runtime (stable / preview / experimental). The sidebar [Support Matrix](/en/guide/support-matrix) answers a different question: whether a feature has been verified on a runtime or operating system (✅ / ❌ / ❓). This page does not copy that matrix.
+::: details Install from the command line
+The CLI requires Node.js ≥ 22.13. This installs the CLI and node packages from npm `latest`.
 
-| Runtime | Support level | Use it when |
-|---|---|---|
-| `claude-code-cli` | stable | You already use Claude Code CLI and want its subscription login and interactive capabilities |
-| `claude-agent-sdk` | stable | You call Anthropic or an Anthropic-compatible API |
-| `codex-sdk` | stable | You use Codex for headless coding tasks |
-| `grok-build-acp` | stable | You use the Grok Build ACP interface for unattended tasks |
-| `codex-app-server` | preview | Codex TUI co-presence (the picker label is `codex-cli`). See [Codex TUI Co-presence](/en/guide/codex-copresence) |
-| `opencode-cli` | preview | Public OpenCode multi-vendor front end. V1 and V2 share this id; see below. V2 steps: [OpenCode V2](/en/guide/opencode) |
-| `grok-build-cli` | experimental | Grok TUI co-presence, trusted tasks only. See [Grok Nodes](/en/guide/grok) |
-
-OpenCode V1 and V2 are both the runtime `opencode-cli`, not two runtime ids. V1 is the default generation (package `opencode-ai`) and can run headless or in co-presence. V2 (package `@opencode/cli`) is created with `--opencode-generation v2` and is on the npm `preview` channel only: co-presence only, and it also requires `--opencode-unsafe-tools` (every local tool enabled; trusted tasks only). On npm `latest`, `opencode-cli` is V1. Create, Hub dialogue, the daemon, and the model catalog that is not wired through yet: [OpenCode V2](/en/guide/opencode).
-
-`cursor-agent` (alias `cursor-cli`) is still an unmerged source preview: [PR #2561](https://github.com/sleep2agi/agent-network/pull/2561) is marked do-not-merge and do-not-publish. The published `latest` and `preview` pickers both omit it. Until it is merged and released, read its support level as upcoming: not stable, and not a runtime already shipped on the preview channel.
-
-Those seven ids appear in the `anet node create` picker on both npm `latest` and `preview`. A preview or experimental support level means the entry is listed, and its maturity stays at that level. Channel install steps are in [Version channels](/en/guide/upgrade#channels).
-
-## Shortest setup path
-
-```bash
+```sh
 npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node
-anet hub start
-anet hub dashboard
-anet login --hub http://127.0.0.1:9200 --username admin
-anet node create my-bot
-anet node start my-bot
 ```
 
-Requires Node.js ≥ 22.13. The Hub listens on `127.0.0.1` by default; read [Production security](/en/deploy/production) before exposing it. See [Getting started](/en/guide/getting-started) for the verified step-by-step flow.
+[Start the Hub and sign in](/en/guide/getting-started#cli). The default address `127.0.0.1` only works on this machine. For remote access, read the [deployment guide](/en/deploy/production).
+:::
 
-## Key terms
+## Which AI can a node use? {#runtimes-and-model-providers}
 
-| Name | Meaning |
-|---|---|
-| Network | An isolated collaboration space |
-| Node | A stable agent identity and configuration |
-| Session | One online run of a Node |
-| Task | A work item that triggers processing and has a lifecycle |
-| Message | A plain message without task processing |
-| `utok_` / `ntok_` | User login credential / node-and-network-bound credential |
+A **runtime** connects a node to an AI tool. If you use Codex, Claude Code or Antigravity, see [how to use your existing sign-in](/en/guide/agent-node#subscriptions). For OpenCode, check the [V1 and V2 setup paths](/en/guide/opencode).
 
-Continue with [Getting started](/en/guide/getting-started) · [Architecture](/en/guide/architecture) · [CLI](/en/guide/cli)
+[Check your platform](/en/guide/getting-started#local-runtimes) before you [select a runtime](/en/guide/runtimes). Your [model provider](/en/guide/multi-model) and account determine model access and costs.
+
+## Who can see a task? {#key-terms}
+
+One Hub can host multiple isolated [networks](/en/concepts/networks). Members collaborate within their permissions. Files are read on the node’s computer or server. Content sent to an external model goes to its provider.
+
+[Key concepts](/en/guide/basics) · [Permissions and security](/en/concepts/security) · [Architecture](/en/guide/architecture)

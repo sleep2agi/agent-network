@@ -1,0 +1,205 @@
+/* A self-contained first task. Text and links stay usable without JavaScript. */
+.intro-guide .vp-doc { container: intro / inline-size; }
+.intro-guide .VPDoc .vp-doc h2 { margin: 32px 0 12px; border: none; padding: 0; }
+.intro-guide .journey {
+  --sky: #e7f2ff;
+  --ink: #234fce;
+  --wire: #83adfa;
+  --panel: #fff;
+  --edge: #cfdef7;
+  margin: 26px 0;
+  scroll-margin: 100px;
+  isolation: isolate;
+  position: relative;
+  overflow: hidden;
+  padding: 22px clamp(14px, 3.5cqw, 32px);
+  border: 1px solid var(--edge);
+  border-radius: 22px;
+  background:
+    radial-gradient(ellipse at 48% 25%, var(--sky), transparent 80%),
+    var(--vp-c-bg-alt);
+}
+.dark .intro-guide .journey {
+  --sky: #122959;
+  --ink: #9ecbff;
+  --wire: #4b75bf;
+  --edge: #2b4263;
+  --panel: #141f32;
+}
+.journey::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image: radial-gradient(var(--wire) .8px, transparent .9px);
+  background-size: 17px 17px;
+  opacity: .24;
+  mask-image: linear-gradient(black 0 48%, transparent 84%);
+}
+.journey .request, .journey figcaption {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  line-height: 1.65;
+  font-size: 15px;
+  width: fit-content;
+  padding: 10px 17px;
+  box-shadow: 0 2px 4px #0e449709;
+}
+.journey .request {
+  border-radius: 17px 17px 4px 17px;
+  background: #2458db;
+  color: white;
+  margin-left: auto;
+}
+.journey figcaption {
+  border: 1px solid var(--edge);
+  background: var(--panel);
+  border-radius: 17px 17px 17px 4px;
+}
+.journey :is(.request,figcaption) > span { font-size: .92em; font-weight: 700; flex: none; }
+.journey figcaption > span { color: var(--ink); }
+.journey figcaption code { font-size: .91em; white-space: nowrap; }
+.journey .route {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 17px -6px 20px;
+}
+.intro-guide .route > a, .intro-guide .intro-paths a {
+  position: relative;
+  text-decoration: none;
+  color: var(--vp-c-text-1);
+  border-radius: 12px;
+}
+.intro-guide .route > a {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 0 8px 5px;
+}
+.journey .scene {
+  display: block;
+  position: relative;
+  width: clamp(90px, 19cqw, 150px);
+  aspect-ratio: 160 / 126;
+  background: center / contain no-repeat;
+  filter: drop-shadow(0 7px 6px #305fd022);
+}
+.journey .client { background-image: url('./art/journey-client.svg'); }
+.journey .hub { background-image: url('./art/journey-hub.svg'); }
+.journey .route strong { font-size: 18px; line-height: 1.4; margin: 4px 0; }
+.journey .route a > span:last-child, .intro-guide .intro-paths span {
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--vp-c-text-2);
+  text-wrap: pretty;
+}
+.journey .route a:not(:last-child)::before,
+.journey .route a:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  top: min(7.4cqw, 58px);
+  left: 80%;
+  width: 40%;
+  height: 2px;
+  background: linear-gradient(to right, transparent, var(--wire) 15% 85%, transparent);
+}
+.journey .route a:not(:last-child)::after {
+  height: 6px;
+  margin-top: -2px;
+  background: radial-gradient(circle, var(--ink) 2.6px, transparent 3px) 50% 0 / 7px 6px no-repeat;
+}
+.journey .engines {
+  display: block;
+  position: absolute;
+  inset: 7% 15%;
+  border-radius: 50%;
+  border: 1px dashed var(--wire);
+}
+.journey .engines i {
+  position: absolute;
+  display: block;
+  width: 35%;
+  aspect-ratio: 1;
+  background: white center / 69% no-repeat;
+  border-radius: 31%;
+  box-shadow: 0 0 0 1px #4770a51a, 0 3px 5px #2240ad12;
+}
+.journey .engines .codex { width: 46%; inset: 27%; background-image: url('./marks/codex-color.svg'); }
+.journey .engines .claude { left: -7%; top: -1%; background-image: url('./marks/claudecode-color.svg'); }
+.journey .engines .agy { right: -7%; top: -1%; background-image: url('./marks/antigravity-color.svg'); }
+.journey .engines .opencode { left: -7%; bottom: -1%; background-image: url('./marks/opencode-light.svg'); }
+.journey .engines .grok { right: -7%; bottom: -1%; background-image: url('./marks/grok.svg'); }
+.intro-guide .intro-paths {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  gap: 12px;
+  margin: 18px 0;
+}
+.intro-guide .intro-paths a {
+  padding: 16px;
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+}
+.intro-guide .intro-paths strong { font-size: 16px; line-height: 1.5; }
+.intro-guide .intro-paths strong::after {
+  content: "→";
+  font-family: system-ui, sans-serif;
+  padding-left: .4em;
+  color: var(--vp-c-brand-1);
+}
+.intro-guide .intro-paths a:is(:hover,:focus-visible) {
+  border-color: var(--vp-c-brand-1);
+  background: var(--vp-c-bg-alt);
+}
+.intro-guide :is(.intro-paths,.route) a:is(:hover,:focus-visible) strong { color: var(--vp-c-brand-1); }
+@container intro (max-width: 675px) {
+  .intro-guide .intro-paths { grid-template-columns: 1fr; gap: 9px; }
+  .intro-guide .intro-paths a { padding: 12px 16px; gap: 2px; }
+}
+@container intro (max-width: 510px) {
+  .intro-guide .journey { padding-block: 15px; border-radius: 16px; }
+  .journey .request, .journey figcaption { padding: 10px 13px; font-size: 14px; gap: 8px; }
+  .journey .route { grid-template-columns: 1fr; gap: 15px; margin: 17px 0; }
+  .intro-guide .route > a {
+    display: grid;
+    grid-template-columns: 78px 1fr;
+    align-items: center;
+    gap: 3px 13px;
+    padding: 0;
+    text-align: start;
+  }
+  .journey .scene { grid-row: span 2; width: 78px; }
+  .journey .route strong { align-self: end; margin: 0; font-size: 16px; }
+  .journey .route a > span:last-child { align-self: start; }
+  .journey .route a:not(:last-child)::before, .journey .route a:not(:last-child)::after {
+    rotate: 90deg;
+    width: 18px;
+    top: calc(100% + 6px);
+    left: 30px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .journey .scene { transition: transform .2s; }
+  .journey .route a:is(:hover,:focus-visible) .scene { transform: translateY(-3px); }
+  .journey .route a:not(:last-child)::after { animation: route-pulse 4.8s infinite ease-in-out; }
+  .journey .route a:nth-child(2)::after { animation-name: route-reply; }
+}
+@keyframes route-pulse {
+  0%, 100% { background-position-x: 0%; opacity: 0; }
+  3%, 97% { opacity: 1; }
+  17%, 83% { opacity: 1; }
+  20%, 80% { background-position-x: 100%; opacity: 0; }
+}
+@keyframes route-reply {
+  0%, 20%, 80%, 100% { background-position-x: 0%; opacity: 0; }
+  23%, 77% { opacity: 1; }
+  37%, 63% { opacity: 1; }
+  40%, 60% { background-position-x: 100%; opacity: 0; }
+}
