@@ -399,6 +399,7 @@ import {
   opencodeGenerationSupport,
 } from "./runtime/opencode-versions";
 import { createInboxDrainLane, drainInboxBatch } from "./runtime/inbox-drain-lane";
+import { dispatchV2Batch } from "./runtime/opencode-copresence/v2-progress";
 import { isBenignAckRejection } from "./runtime/inbox-ack";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
@@ -9199,6 +9200,9 @@ const drainControlNow = createControlLane<any>({
   warn,
 });
 
+let v2AdmissionRetry: ReturnType<typeof setTimeout> | undefined;
+let v2AdmissionNote: string | undefined;
+
 async function processInbox() {
   // (1) Drain leftovers from previous runs.
   if (shouldDrainPendingReplies(RUNTIME, inflightMessageIds.size)) {
@@ -9212,7 +9216,10 @@ async function processInbox() {
     return;
   }
   const messages = await getInbox();
-  if (!messages.length) return;
+  if (!messages.length) {
+    v2AdmissionNote = undefined;
+    return;
+  }
   const processInboxMessage = async (msg: any) => {
     // #cancel —— 控制消息是一条**指令**，不是任务：绝不能让它进模型回合。
     // 目前只有一种 op：interrupt（停掉当前在跑的那一轮）。
@@ -9492,6 +9499,30 @@ async function processInbox() {
     if (dispatch.queued > 0) {
       debug(`codex inbox admission: active=${dispatch.active}, queued=${dispatch.queued}`);
     }
+    return;
+  }
+  if (RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeMode === "copresence"
+      && !isDaemonPureProgramNode(fileConfig.role)) {
+    // get_inbox is a snapshot. Gate each row before lifecycle, attachments or ACK;
+    // the previous row in this very batch could have timed out while still running.
+    const deferred = await dispatchV2Batch(messages, async () => {
+      const session = await ensureOpencodeCopresenceRuntime();
+      const state = await session.admissionState?.();
+      if (session !== opencodeCopresenceSession) return "unknown";
+      if (state === "idle") v2AdmissionNote = undefined;
+      return state ?? "unknown";
+    }, processInboxMessage, state => {
+      const note = state === "busy" ? "OpenCode 会话正在运行上一轮，后续任务排队中" : "正在确认 OpenCode 会话状态，后续任务排队中";
+      if (v2AdmissionNote !== note) {
+        v2AdmissionNote = note;
+        void reportStatus("working", note).catch(() => {});
+      }
+      v2AdmissionRetry ??= setTimeout(() => {
+        v2AdmissionRetry = undefined;
+        scheduleWorkInboxDrain();
+      }, 5000);
+    }, () => sseSupersede.inboxSuspended);
+    if (!deferred) v2AdmissionNote = undefined;
     return;
   }
   await dispatchInboxBatch(messages, processInboxMessage);
@@ -12284,6 +12315,10 @@ const heartbeatTick = (): void => {
   }
   if (activeTurnTask) { // board668-keep-working
     void reportStatus("working", activeTurnTask).catch(() => {});
+    return;
+  }
+  if (v2AdmissionNote) {
+    void reportStatus("working", v2AdmissionNote).catch(() => {});
     return;
   }
   reportStatus("idle").catch(() => {});
