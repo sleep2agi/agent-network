@@ -134,6 +134,7 @@ export default withMermaid(defineConfig({
         sidebar: [
           {
             text: '开始',
+            collapsed: false,
             items: [
               { text: '什么是 Agent Network', link: '/guide/introduction' },
               { text: '基本概念', link: '/guide/basics' },
@@ -143,6 +144,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: '客户端',
+            collapsed: false,
             items: [
               { text: '桌面与手机客户端', link: '/guide/desktop-app' },
               { text: '任务', link: '/guide/tasks' },
@@ -151,6 +153,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: '节点与 Runtime',
+            collapsed: false,
             items: [
               { text: 'Agent Node', link: '/guide/agent-node' },
               { text: '选择 Runtime', link: '/guide/runtimes' },
@@ -165,6 +168,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: '部署',
+            collapsed: true,
             items: [
               { text: '干净服务器从零部署', link: '/deploy/clean-server' },
               { text: '远程机器：anet daemon', link: '/deploy/daemon' },
@@ -174,6 +178,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: '账号与安全',
+            collapsed: true,
             items: [
               { text: '账号、Token 与角色', link: '/guide/account-system' },
               { text: '多用户与权限', link: '/guide/multi-user' },
@@ -184,12 +189,14 @@ export default withMermaid(defineConfig({
           },
           {
             text: '帮助',
+            collapsed: false,
             items: [
               { text: '故障排查', link: '/troubleshooting' },
             ]
           },
           {
             text: '参考',
+            collapsed: false,
             items: [
               { text: 'CLI 命令', link: '/guide/cli' },
               { text: 'MCP Tools', link: '/api/mcp-tools' },
@@ -225,6 +232,7 @@ export default withMermaid(defineConfig({
         sidebar: [
           {
             text: 'Getting Started',
+            collapsed: false,
             items: [
               { text: 'What is Agent Network', link: '/en/guide/introduction' },
               { text: 'Basic Concepts', link: '/en/guide/basics' },
@@ -234,6 +242,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: 'Clients',
+            collapsed: false,
             items: [
               { text: 'Desktop & Mobile Clients', link: '/en/guide/desktop-app' },
               { text: 'Tasks', link: '/en/guide/tasks' },
@@ -242,6 +251,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: 'Nodes & Runtimes',
+            collapsed: false,
             items: [
               { text: 'Agent Node', link: '/en/guide/agent-node' },
               { text: 'Choosing a Runtime', link: '/en/guide/runtimes' },
@@ -256,6 +266,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: 'Deployment',
+            collapsed: true,
             items: [
               { text: 'Fresh Server From Scratch', link: '/en/deploy/clean-server' },
               { text: 'Remote Machines: anet daemon', link: '/en/deploy/daemon' },
@@ -265,6 +276,7 @@ export default withMermaid(defineConfig({
           },
           {
             text: 'Accounts & Security',
+            collapsed: true,
             items: [
               { text: 'Accounts, Tokens & Roles', link: '/en/guide/account-system' },
               { text: 'Multi-user and permissions', link: '/en/guide/multi-user' },
@@ -275,12 +287,14 @@ export default withMermaid(defineConfig({
           },
           {
             text: 'Help',
+            collapsed: false,
             items: [
               { text: 'Troubleshooting', link: '/en/troubleshooting' },
             ]
           },
           {
             text: 'Reference',
+            collapsed: false,
             items: [
               { text: 'CLI Commands', link: '/en/guide/cli' },
               { text: 'MCP Tools', link: '/en/api/mcp-tools' },
