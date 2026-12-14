@@ -575,6 +575,10 @@ export interface DaemonCapabilities {
    *  后台每 10 分钟自检一次,心跳只读缓存。首轮自检完成前不出现。
    *  🔴 不改变 `can_create_nodes` 的语义(旧 app 依赖它);这是**新增**的一格。 */
   runtime_readiness?: Record<string, RuntimeReadiness>;
+  /** #6197 —— host_supervisor 支持受控白名单一键隔离安装运行时 CLI（Phase 1: ["codex"]）。 */
+  runtime_install_capable?: boolean;
+  /** #6197 —— 允许通过门铃触发隔离安装的运行时白名单。 */
+  installable_runtimes?: string[];
   adopt_capable?: boolean;
   /** Board #654 — hand-started nodes this daemon could adopt. Published only
    * while discovery is running. Not a binding, and not co-presence / three-stage. */
@@ -602,6 +606,22 @@ export function attachCodexForkCapability<T extends { daemon_capabilities?: Daem
 ): T {
   if (!capability) return snapshot;
   return { ...snapshot, daemon_capabilities: { ...(snapshot.daemon_capabilities ?? {}), codex_fork_recovery: capability } };
+}
+
+/** #6197 —— 仅 host_supervisor 上报白名单隔离安装能力；非 daemon 节点完全不出现这两个字段。 */
+export function attachRuntimeInstallCapability<T extends { daemon_capabilities?: DaemonCapabilities }>(
+  snapshot: T,
+  installableRuntimes: readonly string[] | undefined,
+): T {
+  if (!installableRuntimes || installableRuntimes.length === 0) return snapshot;
+  return {
+    ...snapshot,
+    daemon_capabilities: {
+      ...(snapshot.daemon_capabilities ?? {}),
+      runtime_install_capable: true,
+      installable_runtimes: [...installableRuntimes],
+    },
+  };
 }
 
 /** #1353 —— `can_create_nodes === false` 时的原因代码。

@@ -344,11 +344,17 @@ import {
   workdirSnapshotField,
   attachRuntimeReadiness,
   attachCodexForkCapability,
+  attachRuntimeInstallCapability,
   RESTART_SENTINEL,
   type ConfigUpdate,
   type ConfigPatch,
 } from "./runtime/config-apply";
 import { attachAdoptionCandidates, heartbeatAdoptionCandidates } from "./runtime/adopt-candidates.js";
+import {
+  createRuntimeInstaller,
+  INSTALLABLE_RUNTIMES,
+  type RuntimeInstaller,
+} from "./runtime/runtime-installer";
 import {
   evaluateCreateCapability,
   type CreateCapabilityLogState,
@@ -2039,7 +2045,12 @@ let grokInitialReportReady = false;
 let grokPendingInitialPush = false;
 const grokUsageAccumulator = createGrokSessionUsageAccumulator();
 // #622 —— host_supervisor 的逐 runtime 自检(见 runtime/runtime-readiness.ts)。非 daemon 恒为 null。
-let runtimeReadinessMonitor: { current(): Record<string, import("./runtime/runtime-readiness.js").RuntimeReadiness> | undefined } | null = null;
+let runtimeReadinessMonitor: {
+  current(): Record<string, import("./runtime/runtime-readiness.js").RuntimeReadiness> | undefined;
+  refreshNow(): Promise<Record<string, import("./runtime/runtime-readiness.js").RuntimeReadiness> | undefined>;
+} | null = null;
+// #6197 —— host_supervisor 受控白名单运行时隔离安装器（Phase 1: codex）。非 daemon 恒为 null。
+let runtimeInstaller: RuntimeInstaller | null = null;
 let codexForkCapabilityMonitor: ReturnType<typeof import("./runtime/codex-fork-capability.js").createCodexForkCapabilityMonitor> | null = null;
 /** What goes on the wire as `health`: the #448 layers plus the additive #594 `codex_login`.
  *  Kept separate from `currentNodeHealth()` so the model_auth gate still only sees the monitor's report. */
@@ -2250,6 +2261,41 @@ function observeInteractivePrompt(line: string): void {
 // #6140 —— 本地 AGENTS.md / CLAUDE.md 托管档案只读解析器（按 mtimeMs+size 缓存，零轮询 IO）。
 const managedProfileReader = createManagedProfileReader({ workDir: process.cwd(), runtime: RUNTIME });
 
+async function refreshRuntimeReadinessAndPush(): Promise<Record<string, import("./runtime/runtime-readiness.js").RuntimeReadiness> | undefined> {
+  if (fileConfig.role !== "host_supervisor") return undefined;
+  let latest: Record<string, import("./runtime/runtime-readiness.js").RuntimeReadiness> | undefined;
+  if (runtimeReadinessMonitor) {
+    latest = await runtimeReadinessMonitor.refreshNow();
+  } else {
+    const [rr, cnd] = await Promise.all([
+      import("./runtime/runtime-readiness.js"),
+      import("./runtime/create-node-daemon.js"),
+    ]);
+    const raw = fileConfig?.runtimes_supported;
+    const runtimes = Array.isArray(raw) ? raw.filter((x: unknown): x is string => typeof x === "string") : [];
+    latest = await rr.probeRuntimeReadiness(
+      runtimes,
+      rr.realReadinessDeps({ childEnv: cnd.minimalEnv() as Record<string, string | undefined> }),
+    );
+  }
+  await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+  return latest;
+}
+
+// #6197 — Initialize host_supervisor whitelisted runtime installer BEFORE SSE and rules-file
+// polling start so runtime_install_* doorbells are served immediately from millisecond 0.
+if (fileConfig.role === "host_supervisor") {
+  runtimeInstaller = createRuntimeInstaller({
+    home: daemonHome(),
+    daemonEnv: process.env as Record<string, string | undefined>,
+    log: (m: string) => log(m),
+    warn: (m: string) => warn(m),
+    onInstallSuccess: async () => {
+      await refreshRuntimeReadinessAndPush();
+    },
+  });
+}
+
 function rulesFileDeps() {
   return {
     callCommHub, runtime: RUNTIME, workDir: process.cwd(), log, warn,
@@ -2273,6 +2319,10 @@ function rulesFileDeps() {
     } : {}),
     ...(codexLoginManager ? { codexLogin: codexLoginManager } : {}),
     ...(grokLoginManager ? { grokLogin: grokLoginManager } : {}),
+    ...(fileConfig.role === "host_supervisor" && runtimeInstaller ? {
+      runtimeInstaller,
+      onRuntimeReadinessRefresh: () => refreshRuntimeReadinessAndPush(),
+    } : {}),
     logsTail: (raw: string | undefined) => tailNodeLogs(
       PRIVATE_LOG_DIR,
       parseLogsTailParams(raw),
@@ -3172,11 +3222,11 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
         sessionModel: opencodeEffectiveModel,
         sessionRunning: opencodeCopresenceSession?.isRunning === true,
       }) : {}),
-      // #622 —— daemon 的逐 runtime 自检结果(后台每 10 分钟一轮,这里只读缓存,不阻塞心跳)。
-      ...attachAdoptionCandidates(attachCodexForkCapability(attachRuntimeReadiness(
+      // #622 / #6197 —— daemon 的逐 runtime 自检结果与受控隔离安装能力(仅 host_supervisor 上报,不阻塞心跳)。
+      ...attachAdoptionCandidates(attachRuntimeInstallCapability(attachCodexForkCapability(attachRuntimeReadiness(
         sourceForkSnapshot(buildConfigSnapshot(fileConfig, process.env.ANET_CONFIG_UPDATE_CAPABLE === "1", currentConfigRevision, daemonCreateCapability())),
         runtimeReadinessMonitor?.current(),
-      ), codexForkCapabilityMonitor?.current()), heartbeatAdoptionCandidates(fileConfig, COMMHUB_URL, NETWORK_ID)),
+      ), codexForkCapabilityMonitor?.current()), fileConfig.role === "host_supervisor" ? INSTALLABLE_RUNTIMES : undefined), heartbeatAdoptionCandidates(fileConfig, COMMHUB_URL, NETWORK_ID)),
       ...(sideThreadCapabilitySnapshot ? { side_thread_capability: sideThreadCapabilitySnapshot } : {}),
       // 2026-10-31 —— systemd 托管状态（三态读数）。与 restart_supervised（声明）分开：
       // 声明说「我以为我在被托管」，读数说「systemd 说这个 unit 会不会重启我」。
@@ -12306,6 +12356,7 @@ const shutdown = async () => {
   codexLoginManager?.close();
   grokBillingProber?.close();
   grokLoginManager?.close();
+  runtimeInstaller?.close();
   await reportStatus("offline").catch(() => {});
   instanceLock?.release();
   process.exit(0);

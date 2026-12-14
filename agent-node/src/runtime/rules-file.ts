@@ -101,7 +101,9 @@ export interface RulesFileRequest {
     /** #6135 (#6131 PR2) — Codex 单节点 Device Code 登录（start / read / cancel）。 */
     | "codex_login_start" | "codex_login_read" | "codex_login_cancel"
     /** #6175 — Grok 单节点 Device Code 登录（start / read / cancel，与 codex_login_* 协议镜像对齐）。 */
-    | "grok_login_start" | "grok_login_read" | "grok_login_cancel";
+    | "grok_login_start" | "grok_login_read" | "grok_login_cancel"
+    /** #6197 — 宿主机 Daemon 受控白名单隔离安装运行时 CLI（start / read）与立即刷新就绪自检。 */
+    | "runtime_install_start" | "runtime_install_read" | "runtime_readiness_refresh";
   content?: string;
 }
 
@@ -145,6 +147,17 @@ export interface ProcessRulesFileDeps {
     status(loginId?: string): { loginId: string | null; status: string; challenge?: { loginId: string; verificationUrl: string; userCode: string; expiresAt: number }; error?: string; account?: string | null };
     cancel(loginId?: string): boolean;
   };
+  /** #6197 — 宿主机 Daemon 白名单隔离安装器（仅 host_supervisor 注入）。 */
+  runtimeInstaller?: {
+    start(runtime: unknown, preferredRequestId?: string):
+      | { ok: true; request_id: string; runtime: string; state: string; stage: string; version?: string; error_code?: string; error_message?: string }
+      | { ok: false; request_id?: string; error_code: string; error_message: string };
+    read(requestId: unknown):
+      | { ok: true; request_id: string; runtime: string; state: string; stage: string; version?: string; error_code?: string; error_message?: string }
+      | { ok: false; request_id?: string; error_code: string; error_message: string };
+  };
+  /** #6197 — 宿主机 Daemon 立即重跑 runtime_readiness 自检并上报心跳（仅 host_supervisor 注入）。 */
+  onRuntimeReadinessRefresh?: () => Promise<Record<string, unknown> | undefined>;
 }
 
 /** 一次门铃最多处理这么多条，防止 hub 侧异常堆积把节点拖进死循环。 */
@@ -612,6 +625,63 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           content: JSON.stringify({ cancelled }),
         });
         deps.log(`[grok-login] cancel=${cancelled} (${req.request_id})`);
+      } else if (req.op === "runtime_install_start") {
+        if (!deps.runtimeInstaller) throw new Error("this node does not support runtime install (not a host_supervisor daemon)");
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(String(req.content || "{}")) as Record<string, unknown>;
+        } catch {
+          throw new Error("runtime_install_start payload must be valid JSON");
+        }
+        const preferredId = typeof parsed?.request_id === "string" && parsed.request_id.trim()
+          ? parsed.request_id.trim()
+          : req.request_id;
+        const r = deps.runtimeInstaller.start(parsed?.runtime, preferredId);
+        if (!r.ok) throw new Error(`${r.error_code}: ${r.error_message}`);
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "runtime-install",
+          exists: true,
+          content: JSON.stringify(r),
+        });
+        deps.log(`[runtime-install] start runtime=${r.runtime} state=${r.state} job=${r.request_id} (${req.request_id})`);
+      } else if (req.op === "runtime_install_read") {
+        if (!deps.runtimeInstaller) throw new Error("this node does not support runtime install (not a host_supervisor daemon)");
+        const raw = typeof req.content === "string" ? req.content.trim() : "";
+        let targetId: unknown = "";
+        if (raw.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+            targetId = parsed?.request_id;
+          } catch {
+            throw new Error("runtime_install_read payload must be valid JSON");
+          }
+        } else if (raw) {
+          targetId = raw;
+        }
+        const r = deps.runtimeInstaller.read(targetId);
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "runtime-install",
+          exists: r.ok,
+          content: JSON.stringify(r),
+        });
+        deps.log(`[runtime-install] read ok=${r.ok} state=${r.ok ? r.state : r.error_code} (${req.request_id})`);
+      } else if (req.op === "runtime_readiness_refresh") {
+        if (!deps.onRuntimeReadinessRefresh) {
+          throw new Error("this node does not support runtime readiness refresh (not a host_supervisor daemon)");
+        }
+        const readiness = await deps.onRuntimeReadinessRefresh();
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: "runtime-readiness",
+          exists: true,
+          content: JSON.stringify({ ok: true, runtime_readiness: readiness ?? {} }),
+        });
+        deps.log(`[runtime-readiness] refreshed via doorbell (${req.request_id})`);
       } else if (req.op === "logs_tail") {
         if (!deps.logsTail) throw new Error("this process does not serve its run log");
         const r = await deps.logsTail(req.content);
@@ -640,6 +710,10 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
               ? "codex-login"
               : req.op === "grok_login_start" || req.op === "grok_login_read" || req.op === "grok_login_cancel"
                 ? "grok-login"
+              : req.op === "runtime_install_start" || req.op === "runtime_install_read"
+                ? "runtime-install"
+              : req.op === "runtime_readiness_refresh"
+                ? "runtime-readiness"
               : req.op === "skill_install" || req.op === "skill_uninstall"
               ? (failedSkillSlug ?? "skills")
               : req.op === "skills_list" || req.op === "skill_read"
