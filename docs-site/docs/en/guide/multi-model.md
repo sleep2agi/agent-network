@@ -19,7 +19,11 @@ Remote configuration for OpenCode V2 requires `agent-node` 2.5.2 or later. Revie
 
 ## Set a custom base URL {#custom-endpoint}
 
-Go to **Server → Model providers** and select **New configuration → Custom**. Older clients call this page **Hub Provider**. If the key field appears first, scroll down to **Advanced settings**. Look below the model IDs for the URL field named after the protocol.
+On a phone, open **Settings → Server**. On a computer or an unfolded device with a sidebar, select **Server** in the sidebar.
+
+Open **Model providers** (also labeled **Provider** or **Hub Provider**) and choose **Custom**. If you are editing an existing configuration, select **New configuration** first.
+
+If the key field appears first, scroll down to **Advanced settings**. Look below the model IDs for the URL field named after the protocol.
 
 If the endpoint is `https://api.test/v1/responses`, select **OpenAI Responses** and enter `https://api.test/v1` as the **Base URL**. Substitute your own gateway and keep any path prefix it requires.
 
