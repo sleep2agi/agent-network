@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased · OpenCode V2 steering {#opencode-steer}
+
+In a shared terminal, the sender can update a running task and receive the revised answer on the original task. If the turn has ended, the node reports a missed update and leaves the session idle.
+
 ## Client 0.2.641 {#client-0-2-641}
 
 - **Hub keys:** Switch how Hub keys are authorized and distributed with one click in the client. The credentials used for the switch stay in memory. Sensitive keys travel in X25519-encrypted envelopes and are never written to disk.

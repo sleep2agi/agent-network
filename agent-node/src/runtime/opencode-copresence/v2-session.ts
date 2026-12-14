@@ -12,7 +12,7 @@
 //   network turn    POST /api/session/:id/prompt {text, delivery:"queue"}
 //                   → {data:{id:"msg_…"}} immediately (async). "queue" waits
 //                   for the running turn (the human's) to finish; the default
-//                   "steer" would merge into it, so it is never used here.
+//                   "steer" is reserved for explicit follow-ups from the sender.
 //   history         GET /api/session/:id/message?order=desc&limit≤200, then
 //                   ?cursor=<cursor.next> (cursor must not be combined with
 //                   order). Entries: {type:"user",id,text} /
@@ -21,7 +21,7 @@
 //                   A queued prompt appears in history only when delivered;
 //                   until then it is in GET /api/session/:id/inbox.
 //   turn boundary   Our segment = the entries after our user entry up to the
-//                   next `user` entry or `idle` marker. A queued prompt is
+//                   next unrelated `user` entry or `idle` marker. A queued prompt is
 //                   delivered at the end of the running execution WITHOUT an
 //                   idle in between, so "next user" is a boundary too.
 //   provider error  the assistant entry carries error:{type,message,status}
@@ -287,6 +287,23 @@ export type OpenCodeV2TurnVerdict =
       assistants: OpenCodeV2Entry[];
       idleOutcome?: string;
     };
+
+/**
+ * A V2 steer adds another user record, even after a complete assistant
+ * answer. Follow only IDs returned by this turn's own steer POSTs. A TUI
+ * message, a queued prompt or an idle marker always ends our segment.
+ */
+export function afterOwnedSteers(after: OpenCodeV2Entry[], accepted: ReadonlySet<string>): OpenCodeV2Entry[] {
+  if (!accepted.size) return after;
+  let start = 0;
+  for (const [index, entry] of after.entries()) {
+    if (entry?.type === "idle" || entry?.error) break;
+    if (entry?.type !== "user") continue;
+    if (!entry.id || !accepted.has(entry.id)) break;
+    start = index + 1;
+  }
+  return start ? after.slice(start) : after;
+}
 
 /**
  * `after` = history entries strictly after our submitted user entry, oldest
@@ -836,6 +853,8 @@ export async function openVettedOpenCodeV2Copresence(
     let turnStartedAt: number | null = null;
     /** #6188 — Active node-owned turn bound to this session for Deploy Broker caller verification. */
     let activeBrokerTurn: { sessionId: string; userMessageId: string } | null = null;
+    // submit() serializes network turns. A steer never changes broker ownership.
+    let livePrompt: { id: string; sender?: string; steers: Set<string>; posting: boolean } | null = null;
     const brokerHook = opts.deployBrokerTurnHook;
     if (shared) {
       opts.onSharedServerReady?.({ sessionId, serverUrl: url, serverVersion: version, serverPid });
@@ -899,17 +918,34 @@ export async function openVettedOpenCodeV2Copresence(
       }),
       /** V2 only —— 显式 steer：把新指令并入**正在跑的那一轮**。
        *  与 submit 的 delivery:"queue" 相反；只发不读（结果从那轮回复里出来）。 */
-      async steer(prompt: string) {
-        if (!session.isRunning) throw new Error("OpenCode copresence server is not running");
-        const text = typeof prompt === "string" ? prompt.trim() : "";
+      async steer(prompt: string, sender: string) {
+        const text = prompt.trim();
         if (!text) throw new Error("steer needs a non-empty instruction");
-        const accepted = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/prompt`, {
-          method: "POST",
-          body: JSON.stringify({ text, delivery: "steer" }),
-        }, 15_000);
-        const messageId = accepted?.data?.id;
-        if (typeof messageId !== "string" || !/^msg_[A-Za-z0-9]+$/.test(messageId)) {
-          throw new Error("OpenCode v2 steer returned no message id");
+        const turn = livePrompt;
+        if (!session.isRunning || !turn || !sender || turn.sender !== sender || turn.posting) return false;
+        // A queued Hub prompt may still be waiting behind a human at the TUI.
+        // Confirm the native turn and its most recent user entry before writing.
+        const active = await scopedRequest("/api/session/active");
+        if (active?.data?.[sessionId]?.type !== "running") return false;
+        const page = await scopedRequest(`/api/session/${sessionId}/message?order=desc&limit=${HISTORY_PAGE_LIMIT}`);
+        const owner = page?.data?.find((row: OpenCodeV2Entry) => row.type === "user" || row.type === "idle");
+        if (owner?.type !== "user" || (owner.id !== turn.id && !turn.steers.has(owner.id))) return false;
+        if (turn !== livePrompt || !session.isRunning || turn.posting) return false;
+        turn.posting = true;
+        try {
+          const accepted = await scopedRequest(`/api/session/${sessionId}/prompt`, {
+            method: "POST",
+            body: JSON.stringify({ text, delivery: "steer" }),
+          }, 15_000);
+          const id = accepted?.data?.id;
+          if (typeof id !== "string" || !/^msg_[A-Za-z0-9]+$/.test(id)) {
+            throw new Error("OpenCode v2 steer returned no message id");
+          }
+          if (turn !== livePrompt) return false;
+          turn.steers.add(id);
+          return true;
+        } finally {
+          turn.posting = false;
         }
       },
       async selectedModel() {
@@ -1150,6 +1186,8 @@ export async function openVettedOpenCodeV2Copresence(
           if (typeof messageId !== "string" || !/^msg_[A-Za-z0-9]+$/.test(messageId)) {
             throw new Error("OpenCode v2 prompt returned no message id");
           }
+          const turn = { id: messageId, sender, steers: new Set<string>(), posting: false };
+          livePrompt = turn;
           activeBrokerTurn = { sessionId, userMessageId: messageId };
           brokerHook?.onTurnStart(activeBrokerTurn);
           if (liveTracker) {
@@ -1196,13 +1234,16 @@ export async function openVettedOpenCodeV2Copresence(
                 delivered = true;
                 evidence?.onConsumed?.();
               }
-              const verdict = openCodeV2TurnVerdict(after);
-              if (verdict.state === "done") {
+              const verdict = openCodeV2TurnVerdict(afterOwnedSteers(after, turn.steers));
+              // The history read can observe a user entry before its POST returns its ID.
+              if (verdict.state === "done" && !turn.posting) {
                 try {
                   const outcome = openCodeV2Outcome(verdict, messageId);
                   return { replyText: outcome.replyText, stdout: JSON.stringify(after) };
                 } catch (error: any) {
                   if (error instanceof OpenCodeProviderError) {
+                    // Replaying just the original prompt would lose the corrected request.
+                    if (turn.steers.size) throw error;
                     const toolsRan = verdict.assistants.some((entry) =>
                       (entry.content ?? []).some((part) => isOpencodeSideEffectPart(part?.type)),
                     );
@@ -1287,7 +1328,10 @@ export async function openVettedOpenCodeV2Copresence(
               onArmed: evidence?.onLateReplyArmed
                 ? () => evidence.onLateReplyArmed!({ threadId: sessionId, turnId: messageId })
                 : undefined,
-              readEntries: () => readEntriesAfter(url, password, sessionId, messageId).catch(() => null),
+              readEntries: async () => {
+                const rows = await readEntriesAfter(url, password, sessionId, messageId).catch(() => null);
+                return rows && afterOwnedSteers(rows, turn.steers);
+              },
               isRunning: () => session.isRunning,
               // OpenCode 2.x: POST /api/session/:id/interrupt → {interrupted:true}
               // (the V1 /session/:id/abort route does not exist on V2).
@@ -1300,6 +1344,7 @@ export async function openVettedOpenCodeV2Copresence(
           }
           throw new OpenCodeCopresenceTimeoutError("reply", budgetMs);
           } finally {
+            livePrompt = null;
             if (activeBrokerTurn) {
               const ended = activeBrokerTurn;
               activeBrokerTurn = null;

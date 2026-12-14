@@ -23,6 +23,7 @@ import {
   type OpenCodeCopresenceSession,
 } from "./runtime";
 import {
+  afterOwnedSteers,
   openCodeV2Outcome,
   openCodeV2ReplyText,
   openCodeV2SessionModelRef,
@@ -45,6 +46,25 @@ describe("session model ref (pure)", () => {
 });
 
 describe("turn verdict (pure)", () => {
+  test("only a contiguous chain of our steer IDs moves the task reply boundary", () => {
+    const old = { type: "assistant", finish: "stop" };
+    const correction = { type: "user", id: "msg_own" };
+    const again = { type: "user", id: "msg_again" };
+    const final = { type: "assistant", finish: "stop", content: [{ type: "text", text: "corrected" }] };
+    const idle = { type: "idle", outcome: "succeeded" };
+    const owned = new Set([correction.id, again.id]);
+    const entries = [old, correction, old, again, final, idle];
+    const result = afterOwnedSteers(entries, owned);
+    expect(result).toEqual([final, idle]);
+    expect(openCodeV2TurnVerdict(afterOwnedSteers([old, correction], owned))).toEqual({ state: "pending" });
+    expect(afterOwnedSteers(entries, new Set())).toBe(entries);
+    for (const boundary of [idle, { type: "user", id: "msg_human" }, { type: "user" }, { type: "assistant", error: "failed" }]) {
+      const unrelated = [old, boundary, ...entries];
+      expect(afterOwnedSteers(unrelated, owned)).toBe(unrelated);
+      expect(afterOwnedSteers([correction, ...unrelated], owned)).toEqual(unrelated);
+    }
+  });
+
   test("pending until an idle marker or the next user entry", () => {
     expect(openCodeV2TurnVerdict([])).toEqual({ state: "pending" });
     expect(openCodeV2TurnVerdict([{ type: "assistant", finish: "stop" }])).toEqual({ state: "pending" });
@@ -486,6 +506,18 @@ describe("V2 core against a protocol-shaped fake serve", () => {
     const state = await (await fake("/test/state")).json() as any;
     const users = state[session.sessionId].entries.filter((e: any) => e.type === "user").map((e: any) => e.text);
     expect(users).toEqual(["[来自 peer-node] Reply with exactly NET_ONE"]);
+  });
+
+  test("an idle session or a different sender cannot steer an owned task", async () => {
+    const { session } = await open();
+    expect(await session.steer!("before", "alice")).toBe(false);
+    let other: Promise<boolean> | undefined;
+    const result = await session.submit("Reply with exactly ORIGINAL", 10_000, "alice", {
+      onSubmitted: () => { other = session.steer!("replace the reply", "bob"); },
+    });
+    expect(await other).toBe(false);
+    expect(result.replyText).toBe("ORIGINAL");
+    expect(await session.steer!("after", "alice")).toBe(false);
   });
 
   test("back-to-back tasks each get their own answer (queued delivery has no idle between turns)", async () => {
