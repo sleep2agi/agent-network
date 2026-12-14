@@ -81,8 +81,8 @@ const osRuntimeSummary = computed<Record<DesktopOs, string>>(() => ({
     'Built-in Hub and local daemon verified on Apple Silicon. Pick Local workspace on first launch — no domain or cloud server needed.',
   ),
   windows: t(
-    '桌面内置本地 Hub 可直接体验；注意 Windows 上的 daemon 暂不支持远控建节点，本机新建节点请在本机终端运行 anet CLI 或使用同机 WSL2。',
-    'Built-in local Hub runs on Windows, but the Windows daemon cannot create child nodes yet. Create local nodes via anet CLI in a terminal or WSL2 — no cloud server needed.',
+    '已有团队节点，登录就能用。在这台电脑上，先打开「新建节点」查看已就绪的工具。下方的命令行选项适用于独立安装的 anet CLI 2.3.6。',
+    'Sign in to use a team node, or check New node for tools ready on this PC. The command-line options below apply to the standalone anet CLI 2.3.6.',
   ),
   linux: t(
     'CLI 与本机 daemon 全生命周期已验证，是支持全部 Runtime（含 OpenCode V2 共享服务）最完整的本机环境。',
@@ -160,62 +160,62 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
     {
       id: 'codex',
       name: 'Codex',
-      ids: 'codex-sdk · codex-app-server',
+      ids: 'codex-app-server',
       status: 'partial',
-      statusLabel: t('请走本机 CLI / WSL2', 'Use local CLI / WSL2'),
+      statusLabel: t('共存模式', 'Co-presence'),
       boundary: t(
-        '桌面端内置本地 Hub 可用，但 Windows daemon 暂不支持远控创建节点（会报 anet_bin_unsafe_path）；Codex TUI 共存在 Windows 上存在约 8% 间歇失败。',
-        'Built-in local Hub runs on Windows, but Windows daemon cannot create nodes yet (anet_bin_unsafe_path), and Codex TUI co-presence has ~8% intermittent flakiness on native Windows.',
+        '原生 Windows 的 CLI 只允许启动 Codex 共存模式。桌面应用可能没有这个选项。',
+        'On native Windows, the CLI requires Codex co-presence. The desktop picker may omit this option.',
       ),
       auth: t(
-        '在 PowerShell / 终端运行 codex login，或在节点配置填入 OPENAI_API_KEY。',
-        'Run codex login in PowerShell/terminal or set OPENAI_API_KEY in the node configuration.',
+        '在 PowerShell 里运行 codex login。创建节点时选「codex-cli — Codex 共存 TUI」，保留终端窗口。',
+        'Run codex login in PowerShell. Pick the codex-cli co-presence option when creating the node and keep the terminal open.',
       ),
       fallback: t(
-        '无需云主机：不要通过 Windows daemon 点「新建节点」，改在本机终端运行 anet node create 与 anet node start 连回 http://127.0.0.1:9200，或直接在同机 WSL2（Ubuntu）中运行节点。',
-        'No cloud server needed: skip Windows daemon node creation and run anet node create / anet node start against http://127.0.0.1:9200, or run the node inside local WSL2 (Ubuntu).',
+        '没有这个选项？先用团队已有的 Codex 节点。原生 Windows 不能启动 codex-sdk。',
+        'Missing that option? Use a team Codex node. Native Windows cannot start codex-sdk.',
       ),
-      docSlug: 'support-matrix',
-      docLabel: t('查看支持矩阵', 'Support matrix'),
+      docSlug: 'codex-copresence',
+      docLabel: t('Codex 共存指南', 'Codex co-presence'),
     },
     {
       id: 'opencode',
       name: 'OpenCode',
-      ids: 'opencode-cli · V1 / V2 共享服务',
-      status: 'unsupported',
-      statusLabel: t('原生暂不支持 · 请用 WSL2', 'Not native · Use WSL2'),
+      ids: 'opencode-cli · V2',
+      status: 'partial',
+      statusLabel: t('已有共享服务', 'Shared server'),
       boundary: t(
-        'OpenCode V1 与 V2 共享服务共存均不支持 Windows 原生环境（POSIX 路径与 tmux 依赖）。',
-        'Neither OpenCode V1 nor V2 shared-server co-presence is supported on native Windows (requires POSIX paths and tmux).',
+        '原生 Windows 的 CLI 仅允许连接本机已运行的 V2 共享服务。V1 和由节点自行启动的服务均不可用。',
+        'On native Windows, the CLI only accepts an existing local V2 shared server. V1 and node-managed servers are unavailable.',
       ),
       auth: t(
-        'Windows 原生不可用；若要在同一台电脑使用 OpenCode，请在 WSL2（Ubuntu）内按 Linux 步骤配置 opencode.json 与供应商环境变量。',
-        'Unavailable natively on Windows. To run OpenCode on the same PC, configure opencode.json and provider env vars inside WSL2 (Ubuntu).',
+        '需要服务地址和本机密码文件。V2 会启用本机工具，只接可信任务。',
+        'Provide the server URL and a local password file. V2 enables local tools, so only accept trusted tasks.',
       ),
       fallback: t(
-        '无需云主机：Windows 原生直接改选 claude-agent-sdk 或 codex-sdk，或在同机 WSL2 中启动 OpenCode 节点连回本机 Hub。',
-        'No cloud server needed: choose claude-agent-sdk or codex-sdk on native Windows, or run OpenCode inside local WSL2 connected to your local Hub.',
+        '没有共享服务？登录已有 Hub，选择在线的 OpenCode 节点。桌面快捷创建默认使用 V1。',
+        'No shared server? Sign in to an existing Hub and select an online OpenCode node. Desktop quick create defaults to V1.',
       ),
       docSlug: 'opencode',
-      docLabel: t('OpenCode V2 指南', 'OpenCode V2 guide'),
+      docLabel: t('OpenCode 指南', 'OpenCode guide'),
     },
     {
       id: 'claude',
       name: 'Claude Agent SDK',
-      ids: 'claude-agent-sdk · claude-code-cli',
-      status: 'partial',
-      statusLabel: t('推荐本机 CLI / WSL2', 'Local CLI / WSL2'),
+      ids: 'claude-agent-sdk',
+      status: 'supported',
+      statusLabel: t('本机默认选项', 'Local default'),
       boundary: t(
-        '支持以 API Key 接入 Anthropic 与主流兼容供应商；同样受限于 Windows daemon 暂不支持远控建节点，需经本机终端 CLI 或 WSL2 启动节点。',
-        'Works with Anthropic and compatible API providers. Because Windows daemon cannot create nodes yet, start nodes directly via local CLI or inside WSL2.',
+        'Windows 默认提供此选项。先确认本机工具和账号已就绪。',
+        'This is the default local runtime on Windows. Check that the tool and account are ready on this PC.',
       ),
       auth: t(
-        '向导选择供应商并填入 API Key；选 claude-code-cli 时先在本机终端完成 claude auth login。',
-        'Select a provider and supply your API key in anet node create; for claude-code-cli, run claude auth login first.',
+        '按所选模型供应商的提示完成授权。需要 API 密钥时，在本机配置页填写。',
+        'Follow the model provider’s sign-in steps. If it requires an API key, enter it in local settings.',
       ),
       fallback: t(
-        '若桌面端「新建节点」选中 Windows daemon 失败，切到本机项目目录运行 anet node create（选 claude-agent-sdk）并 anet node start 连回本机 Hub；用 anet doctor 核查连通性。',
-        'If desktop creation fails on Windows daemon, run anet node create (claude-agent-sdk) and anet node start in your local project directory against the local Hub, then check with anet doctor.',
+        '找不到工具时，到「服务器」重新扫描本机。已有团队节点也可以直接登录使用。',
+        'If the tool is missing, rescan this PC under Servers. You can also sign in to use an existing team node.',
       ),
       docSlug: 'runtimes',
       docLabel: t('运行时指南', 'Runtime guide'),
@@ -397,9 +397,9 @@ onMounted(() => {
               <a class="onboarding-card is-primary" :href="guide('getting-started') + '#desktop'">
                 <span class="onboarding-badge">{{ t('本机试用 · 无需云主机', 'Local · No cloud server') }}</span>
                 <strong>{{ t('仅在这台电脑试用', 'Try on this computer only') }} <span>→</span></strong>
-                <small>{{ t('打开「本地工作区」使用内置 Hub，无需域名或云服务器。', 'Open Local workspace with the built-in Hub — no domain or cloud host.') }}</small>
+                <small>{{ t('点「创建本地工作区」，使用电脑内置的 Hub。', 'Choose Create local workspace to use the built-in Hub.') }}</small>
               </a>
-              <a class="onboarding-card" :href="guide('getting-started') + '#connect-node'">
+              <a class="onboarding-card" :href="guide('getting-started') + '#local-workspace'">
                 <span class="onboarding-badge is-subtle">{{ t('已有 Hub', 'Existing Hub') }}</span>
                 <strong>{{ t('连接团队（已有 Hub）', 'Connect to a team') }} <span>→</span></strong>
                 <small>{{ t('使用团队提供的 Hub 地址和账号登录，直接接入节点。', 'Sign in with your team’s Hub URL and account to join directly.') }}</small>
@@ -473,11 +473,11 @@ onMounted(() => {
         </p>
       </section>
 
-      <section id="local-runtimes" class="runtime-matrix" :aria-label="t('本机运行时支持边界', 'Local runtime support by OS')">
+      <section id="local-runtimes" class="runtime-matrix" :aria-label="t('本机工具支持情况', 'Local runtime support by OS')">
         <div class="heading">
           <div>
-            <h2>{{ t('本机运行时支持边界（无需云主机）', 'Local runtime support by OS (no cloud server needed)') }}</h2>
-            <p class="matrix-sub">{{ t('按操作系统核对 Codex、OpenCode（V1 与 V2 共享服务）与 Claude Agent SDK 的本机边界、授权方式和失败出口。', 'Check local support boundaries, sign-in paths, and local fallbacks for Codex, OpenCode (V1 vs. V2 shared server), and Claude Agent SDK.') }}</p>
+            <h2>{{ t('我的电脑能用哪些工具？', 'Which tools can I use on this computer?') }}</h2>
+            <p class="matrix-sub">{{ t('选择电脑系统，查看如何登录、创建节点，以及工具不可用时怎么办。', 'Select your operating system for setup, sign-in and troubleshooting.') }}</p>
           </div>
           <a :href="guide('support-matrix')">{{ t('完整支持矩阵', 'Full support matrix') }} →</a>
         </div>
@@ -509,7 +509,7 @@ onMounted(() => {
             </div>
             <dl class="rt-dl">
               <div>
-                <dt>{{ t('本机边界', 'Support boundary') }}</dt>
+                <dt>{{ t('本机支持', 'On this computer') }}</dt>
                 <dd>{{ rt.boundary }}</dd>
               </div>
               <div>
@@ -517,7 +517,7 @@ onMounted(() => {
                 <dd>{{ rt.auth }}</dd>
               </div>
               <div>
-                <dt>{{ t('失败出口', 'If it fails locally') }}</dt>
+                <dt>{{ t('遇到问题', 'If you get stuck') }}</dt>
                 <dd>{{ rt.fallback }}</dd>
               </div>
             </dl>
@@ -544,7 +544,7 @@ onMounted(() => {
         <section class="next">
           <h2>{{ t('接下来', 'Next steps') }}</h2>
           <a :href="guide('getting-started') + '#desktop'">{{ t('仅在这台电脑试用（本机上手）', 'Try on this computer only (local quick start)') }} <span>→</span></a>
-          <a :href="guide('getting-started') + '#connect-node'">{{ t('连接团队（已有 Hub）', 'Connect to a team (existing Hub)') }} <span>→</span></a>
+          <a :href="guide('getting-started') + '#local-workspace'">{{ t('连接团队（已有 Hub）', 'Connect to a team (existing Hub)') }} <span>→</span></a>
           <a :href="guide('getting-started') + '#ai-driver'">{{ t('交给 Agent 代部署 Hub（AI Driver）', 'Let an agent deploy a Hub (AI Driver)') }} <span>→</span></a>
           <a :href="guide('desktop-app')">{{ t('客户端使用指南', 'Desktop and mobile guide') }} <span>→</span></a>
           <div class="download-cli"><a :href="guide('install')">{{ t('安装命令行工具 anet', 'Install the anet CLI') }} <span>→</span></a></div>

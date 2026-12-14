@@ -13,7 +13,7 @@ outline: [2, 3]
 
 # Your First Node in 10 Minutes
 
-Use any agent that can run commands on the target machine. Give it the two tasks below and complete any account sign-ins yourself.
+Choose **Desktop app** to try ANet on this computer. To deploy a Hub or create a node, choose **AI Driver** and let an agent with access to the target machine handle setup.
 
 <div class="setup">
 <nav class="start-paths" id="start" aria-label="Choose a setup path">
@@ -48,39 +48,43 @@ Already have a team Hub and just want to chat first? [Download the app](/en/down
 
 ## Desktop app {#desktop}
 
-Trying on this computer only? Use the desktop app’s built-in Hub — no domain or cloud server required. If your team already runs a Hub, sign in with its URL and account (or see [connect to an existing Hub](#connect-node)). To deploy a new cloud Hub for a team, use [AI Driver](#ai-driver).
+The desktop app includes a Hub. You can try it without a domain, a cloud server or Linux.
 
-### Open a local workspace {#local-workspace}
+### Choose how to sign in {#local-workspace}
 
-[Download the app](/en/download) and choose **Local workspace** (uses the built-in Hub, no cloud server needed). If your team already runs a Hub, sign in with the address and account they gave you instead.
+[Download the app](/en/download) and open it.
+
+- **Sign in to an existing Hub** if you have a team URL and account. Choose an online node and send “Reply only with ‘Connected’.” Once you get a reply, you can skip the node setup steps below.
+- **Create a local workspace** to try ANet on your own. Your workspace stays on this computer. Wait for the local components to finish setting up.
 
 ### Connect this computer {#connect-machine}
 
-Open **Servers**, select this computer and rescan. Install any missing components, then start the local daemon. It starts and stops agents on this computer.
-
-> Windows note: the built-in local Hub runs on Windows, but the Windows daemon cannot create child nodes yet (`anet_bin_unsafe_path`). No cloud server is needed — run `anet node create` and `anet node start` in a local terminal against `http://127.0.0.1:9200`, or run the node inside local WSL2 (Ubuntu).
+Select **+** at the top right of the Agent list. If this computer is missing, open **Servers**, select this computer and rescan. Install any missing components and start the local service before trying again.
 
 ### Create your first node {#new-node}
 
-Choose **New node**, select a project directory and pick a coding tool you’ve signed in to. When the node comes online, open the conversation.
+Select a tool marked ready and a project folder. Choose **Create node**. Once the node appears online, open the conversation and send “Reply only with ‘Connected’.” A reply confirms that the connection works.
 
-#### Local runtime boundaries by OS (no cloud server required) {#local-runtimes}
+> **Missing Codex or OpenCode on Windows?** The local list defaults to Claude Agent SDK. You can sign in to use an existing team node. To run a tool on this PC, check the [Windows options](#local-runtimes) first.
+
+#### Which tools can I use on this computer? {#local-runtimes}
+
+- **Windows 10 / 11**. The bundled tools can differ from a separate `anet` installation. The following startup rules apply to standalone CLI 2.3.6. Check your version with `anet -v`.
+  - **Codex**. Run `codex login` in PowerShell. Follow the [co-presence guide](/en/guide/codex-copresence), choose the `codex-cli` co-presence option (`codex-app-server`) and keep that terminal open. Native Windows cannot start `codex-sdk`.
+  - **OpenCode**. The CLI requires a V2 shared server already running on this PC, its URL and a local password file. V2 enables local tools, so only accept trusted tasks. Native Windows cannot start V1 or node-managed servers. If you have no shared server, use an online node on an existing Hub.
+  - **Claude Agent SDK**. Choose `claude-agent-sdk` and follow the provider’s sign-in steps. If the tool is missing, rescan this PC under **Servers**.
 
 - **macOS (Apple Silicon)**: Built-in Hub and local daemon are verified.
   - **Codex** (`codex-sdk` / `codex-app-server`): Supported locally. Sign in with `codex login` or set `OPENAI_API_KEY`. If undetected or offline, rescan in **Servers** to verify the local daemon, rerun `codex login`, or fall back to local `anet node create` + `anet doctor` ([Codex guide](/en/guide/codex-copresence)).
   - **OpenCode (V1 vs. V2 shared server)**: V1 (default `opencode-ai`) supports headless and co-presence (local tools disabled by default unless `flags.opencodeUnsafeTools=true`; authenticates via `ANTHROPIC_API_KEY` or `anet opencode auth-login`; free Zen tier rejects tool-disabled defaults). V2 shared-server co-presence (`@opencode/cli@2.0.22`, co-presence only, reads local `opencode.json`, requires a separate npm prefix) is verified on Linux and not wired into the desktop wizard yet. On `opencode_generation_mismatch`, verify the separate prefix and version; for turnkey local runs on macOS, switch to `codex-sdk` or `claude-agent-sdk` ([OpenCode guide](/en/guide/opencode)).
   - **Claude Agent SDK** (`claude-agent-sdk` / `claude-code-cli`): Supported locally with Anthropic and compatible providers (MiniMax, DeepSeek, GLM, Kimi, OpenRouter, vLLM). Supply an API key (or Hub Vault reference) in the wizard, or run `claude auth login` for `claude-code-cli`. On 401 or silent turns, verify `ANTHROPIC_BASE_URL` and your key, then run `anet doctor` ([models & providers](/en/guide/multi-model)).
-- **Windows (10 / 11)**: Built-in local Hub works, but Windows daemon cannot create child nodes yet; create local nodes via local CLI or local WSL2 (Ubuntu) without a cloud server.
-  - **Codex**: Run `codex login` in PowerShell/terminal or set `OPENAI_API_KEY`. Native Windows TUI co-presence has ~8% intermittent flakiness — prefer local CLI `codex-sdk` against `http://127.0.0.1:9200` or run in WSL2.
-  - **OpenCode (V1 / V2 shared server)**: Neither V1 nor V2 is supported on native Windows. On the same PC, use `claude-agent-sdk` / `codex-sdk`, or run OpenCode inside WSL2 (Ubuntu) following the Linux steps.
-  - **Claude Agent SDK**: Supports Anthropic and compatible API providers (or `claude auth login` for `claude-code-cli`). If desktop creation fails on Windows daemon, run `anet node create` / `anet node start` in your local project directory and verify with `anet doctor`.
 - **Linux**: CLI and local daemon lifecycle are verified end-to-end (see [command line setup](#cli) and the [full support matrix](/en/guide/support-matrix)).
   - **Codex**: `codex-sdk` and `codex-app-server` (tmux co-presence) are verified; sign in via `codex login` or `OPENAI_API_KEY`. On issues, run `anet doctor` and inspect `.anet/nodes/<alias>/logs/`.
   - **OpenCode (V1 vs. V2 shared server)**: Both V1 and V2 are verified on Linux. V2 shared server is co-presence only and requires a separate npm prefix (`umask 0022`), `opencode.json`, and `--opencode-generation v2 --opencode-unsafe-tools`. On unsafe directory ownership, clear group-write bits; if `/run/user/<uid>` is missing, set `ANET_OPENCODE_SAFE_BASE`; on `opencode_generation_mismatch`, verify `opencode --version` is `2.0.22`.
   - **Claude Agent SDK**: Verified across CLI and local daemon; configure provider and API key in `anet node create` (or `claude auth login`), and check `ANTHROPIC_BASE_URL` + `anet doctor` if turns fail.
 
 ::: details Can’t find this computer or see an online node?
-Check the scan results in Servers. Make sure the local daemon is registered with the current Hub and the coding tool is signed in on the machine running the node. On Windows, run `anet node create` / `anet node start` locally against your built-in Hub without needing a cloud server. See [local runtime boundaries](/en/download#local-runtimes), the [client guide](/en/guide/desktop-app) and [troubleshooting](/en/troubleshooting).
+Under **Servers**, check that this computer is connected to the current Hub. Make sure you have signed in to the tool on the computer running the node. For a missing tool, check [local support](/en/download#local-runtimes). For an offline node, see the [client guide](/en/guide/desktop-app) and [troubleshooting](/en/troubleshooting).
 :::
 
 </section>
@@ -134,7 +138,7 @@ Continue in your third terminal.
 anet node create my-bot
 ```
 
-Choose a runtime in the wizard. For example, select `claude-code-cli` if you’ve signed in to Claude Code, or `codex-sdk` for Codex. Enter an API key if prompted. See [runtime options](/en/guide/runtimes) and [model setup](/en/guide/multi-model).
+Choose a runtime in the wizard. On native Windows, check [local support](#local-runtimes) first. On Linux, select `claude-code-cli` if you’ve signed in to Claude Code, or `codex-sdk` for Codex. Enter an API key if prompted. See [runtime options](/en/guide/runtimes) and [model setup](/en/guide/multi-model).
 
 ```bash
 anet node start my-bot
