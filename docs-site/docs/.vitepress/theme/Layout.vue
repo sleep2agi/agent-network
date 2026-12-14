@@ -24,6 +24,13 @@ function showSetupPath() {
   const target = document.getElementById(hash.value.slice(1))
   const selected = target?.closest<HTMLElement>('[data-setup]')?.dataset.setup
   const path = selected ?? (hash.value ? nav.dataset.active : null) ?? 'desktop'
+  // The browser may already have scrolled to the fully expanded static page.
+  // Realign once after folding the other route, without resetting later scrolls.
+  if (!nav.dataset.active && target && nav.closest('.vp-doc')?.contains(target)) {
+    requestAnimationFrame(() => {
+      if (target.isConnected && location.hash === '#' + target.id) target.scrollIntoView()
+    })
+  }
   nav.dataset.active = path
   for (const link of nav.querySelectorAll('a')) {
     if (link.hash === '#' + path) link.setAttribute('aria-current', 'true')
