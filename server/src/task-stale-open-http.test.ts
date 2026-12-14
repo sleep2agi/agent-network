@@ -140,6 +140,7 @@ beforeAll(async () => {
 beforeEach(() => {
   // 每条用例自己的数据:上一条留下的开着的任务不许被这一次巡检碰到,也不许算进「前面还有几个」。
   db.run("UPDATE tasks SET status = 'replied', completed_at = datetime('now') WHERE network_id = ?1 AND status IN ('created', 'delivered', 'acked', 'running')", [NET]);
+  db.run("UPDATE sessions SET status = 'idle' WHERE network_id = ?1", [NET]);
   db.run("DELETE FROM inbox WHERE network_id = ?1 AND from_session = 'hub'", [NET]);
   db.run("DELETE FROM user_inbox WHERE network_id = ?1", [NET]);
 });

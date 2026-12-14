@@ -23,6 +23,7 @@ import { sendAgentNotice } from "./agent-notice.js";
 import { pushEvent, pushNetworkObserverEvent } from "./push.js";
 import { pendingInboxCount } from "./inbox-count.js";
 import { QUEUE_HORIZON_SQL, QUEUE_OPEN_STATUSES_SQL } from "./task-queue-ahead.js";
+import { formatUtcDbTimestamp, inspectTargetSessionState } from "./task-queue-expiry.js";
 
 export const TASK_EXPIRED_NOTICE_KIND = "task_expired";
 
@@ -142,19 +143,170 @@ function preview(content: string | null, max = 60): string {
 export const EXPIRY_GUIDANCE_ZH = "建议:换一个空闲的节点重新派(已过期的任务不能 reassign_task),或稍后用 retry_task 让它在原节点重新排队;不要原样重发一条新任务 —— 重发只会让它的队列更长。";
 export const EXPIRY_GUIDANCE_EN = "Consider sending it to another node or retry_task later; do not blindly resend.";
 
+export type ExpiryTargetContext = {
+  target_state: "working" | "idle" | "offline" | "unknown";
+  recent_failed_ahead: number;
+  recent_expired_ahead: number;
+  recent_completed_ahead: number;
+};
+
+/**
+ * #6246 — When `queued_ahead === 0`, inspect why no earlier open tasks remain so the expiry
+ * notice does not mislead the user into thinking the target sat idle refusing work.
+ * Portable across SQLite and PostgreSQL (UTC text timestamps, exact positional params).
+ */
+export function inspectTargetExpiryContext(
+  target: string,
+  networkId: string | null,
+  oldestCreatedAt: string | null,
+  toNodeId: string | null | undefined,
+  nowMs = Date.now(),
+): ExpiryTargetContext | null {
+  try {
+    const session = inspectTargetSessionState(target, networkId, toNodeId, nowMs);
+    let target_state: ExpiryTargetContext["target_state"] = "unknown";
+    if (session.activelyWorking) target_state = "working";
+    else if (!session.fresh || !session.status || session.status === "offline") target_state = "offline";
+    else if (session.status === "idle") target_state = "idle";
+
+    let recent_failed_ahead = 0;
+    let recent_expired_ahead = 0;
+    let recent_completed_ahead = 0;
+    if (oldestCreatedAt) {
+      // Exact interval overlap: earlier tasks (`created_at < oldestCreatedAt`) that were still
+      // running when this queued task arrived (`completed_at >= oldestCreatedAt`) and only ended
+      // while this task was waiting in queue.
+      const oldestMs = parseDbTimestampMs(oldestCreatedAt);
+      const windowStart = Number.isFinite(oldestMs)
+        ? formatUtcDbTimestamp(oldestMs)
+        : formatUtcDbTimestamp(nowMs - 60 * 60_000);
+      const rows = networkId
+        ? db.all<{ status: string; n: number | string }>(
+            `SELECT status, COUNT(*) AS n FROM tasks
+              WHERE to_name = ?1 AND network_id = ?2
+                AND status IN ('failed', 'expired', 'replied')
+                AND created_at < ?3
+                AND completed_at IS NOT NULL AND completed_at >= ?4
+              GROUP BY status`,
+            target,
+            networkId,
+            oldestCreatedAt,
+            windowStart,
+          )
+        : db.all<{ status: string; n: number | string }>(
+            `SELECT status, COUNT(*) AS n FROM tasks
+              WHERE to_name = ?1 AND network_id IS NULL
+                AND status IN ('failed', 'expired', 'replied')
+                AND created_at < ?2
+                AND completed_at IS NOT NULL AND completed_at >= ?3
+              GROUP BY status`,
+            target,
+            oldestCreatedAt,
+            windowStart,
+          );
+      for (const r of rows) {
+        const count = Number(r.n) || 0;
+        if (r.status === "failed") recent_failed_ahead += count;
+        else if (r.status === "expired") recent_expired_ahead += count;
+        else if (r.status === "replied") recent_completed_ahead += count;
+      }
+    }
+
+    return {
+      target_state,
+      recent_failed_ahead,
+      recent_expired_ahead,
+      recent_completed_ahead,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export type ExpiryNoticeInput = {
   target: string;
   tasks: Array<{ task_id: string; content: string | null; waited_min: number | null; ttl_min: number | null }>;
   queued_ahead: number | null;
+  /** #6246 — Additional target busy/recent-preceding-task context for accurate diagnostics when queued_ahead === 0. */
+  target_context?: ExpiryTargetContext | null;
 };
 
 const fmtMin = (m: number | null) => (m === null ? "?" : String(m));
 
+function formatQueueDiagnostic(target: string, queuedAhead: number | null, ctx?: ExpiryTargetContext | null): { zh: string; en: string } {
+  if (queuedAhead === null) return { zh: "", en: "" };
+  if (queuedAhead > 0) {
+    return {
+      zh: `过期时 ${target} 上还有 ${queuedAhead} 个比它早、没结束的任务。\n`,
+      en: `, ${queuedAhead} open task(s) ahead`,
+    };
+  }
+  // #6246 — Never output the misleading "过期时 X 上还有 0 个比它早、没结束的任务":
+  // distinguish prior busy/timeout avalanche vs offline vs genuinely idle non-consuming node.
+  if (ctx) {
+    if (ctx.target_state === "working") {
+      return {
+        zh: `过期时 ${target} 仍在忙碌执行其他任务（当前无更早未结束的排队任务）。\n`,
+        en: ", target still busy on other work (no earlier open tasks left)",
+      };
+    }
+    if (ctx.recent_failed_ahead > 0) {
+      const extraZh: string[] = [`失败/超时 ${ctx.recent_failed_ahead} 个`];
+      const extraEn: string[] = [`${ctx.recent_failed_ahead} failed/timed out`];
+      if (ctx.recent_completed_ahead > 0) {
+        extraZh.push(`完成 ${ctx.recent_completed_ahead} 个`);
+        extraEn.push(`${ctx.recent_completed_ahead} completed`);
+      }
+      if (ctx.recent_expired_ahead > 0) {
+        extraZh.push(`过期 ${ctx.recent_expired_ahead} 个`);
+        extraEn.push(`${ctx.recent_expired_ahead} expired`);
+      }
+      return {
+        zh: `等待期间 ${target} 有前序任务占用且刚发生失败/超时（${extraZh.join("、")}），并非一直空闲未处理。\n`,
+        en: `, earlier task(s) occupied ${target} and recently failed/timed out (${extraEn.join(", ")})`,
+      };
+    }
+    if (ctx.recent_completed_ahead > 0 || ctx.recent_expired_ahead > 0) {
+      const partsZh: string[] = [];
+      const partsEn: string[] = [];
+      if (ctx.recent_completed_ahead > 0) {
+        partsZh.push(`完成 ${ctx.recent_completed_ahead} 个`);
+        partsEn.push(`${ctx.recent_completed_ahead} completed`);
+      }
+      if (ctx.recent_expired_ahead > 0) {
+        partsZh.push(`过期 ${ctx.recent_expired_ahead} 个`);
+        partsEn.push(`${ctx.recent_expired_ahead} expired`);
+      }
+      return {
+        zh: `等待期间 ${target} 曾被前序任务占用（${partsZh.join("、")}），过期时前序已清空但本任务未及时消费。\n`,
+        en: `, earlier task(s) recently cleared on ${target} (${partsEn.join(", ")})`,
+      };
+    }
+    if (ctx.target_state === "offline") {
+      return {
+        zh: `过期时 ${target} 处于离线状态，未能取走该任务。\n`,
+        en: ", target offline",
+      };
+    }
+    if (ctx.target_state === "idle") {
+      return {
+        zh: `过期时 ${target} 处于空闲状态且无前序任务占用，但长时间未消费该任务（建议检查节点进程或连通性）。\n`,
+        en: ", target idle with no prior tasks occupying it",
+      };
+    }
+  }
+  return {
+    zh: `过期时 ${target} 无更早未结束的任务，节点未能及时消费该任务。\n`,
+    en: ", no earlier open tasks remaining",
+  };
+}
+
 /** 给派活一方的正文。单条与多条两种形状;人和 agent 读同一份。 */
 export function expiryNoticeText(n: ExpiryNoticeInput): { title: string; text: string } {
   const count = n.tasks.length;
-  const ahead = n.queued_ahead === null ? "" : `过期时 ${n.target} 上还有 ${n.queued_ahead} 个比它早、没结束的任务。\n`;
-  const aheadEn = n.queued_ahead === null ? "" : `, ${n.queued_ahead} open task(s) ahead`;
+  const diag = formatQueueDiagnostic(n.target, n.queued_ahead, n.target_context);
+  const ahead = diag.zh;
+  const aheadEn = diag.en;
   if (count === 1) {
     const t = n.tasks[0];
     const ttl = t.ttl_min === null ? "" : `(期限 ${t.ttl_min} 分钟)`;
@@ -260,6 +412,10 @@ export function notifyExpiredTasks(rows: ExpiredTaskRow[], nowMs = Date.now()): 
       const route = classifyExpirySender(head);
       if (route.kind === "none") continue;
       const newest = group[group.length - 1];
+      const queuedAhead = openTasksAhead(head.to_name, head.network_id, newest.created_at);
+      const targetContext = queuedAhead === 0
+        ? inspectTargetExpiryContext(head.to_name, head.network_id, head.created_at, head.to_node_id, nowMs)
+        : null;
       const input: ExpiryNoticeInput = {
         target: head.to_name,
         tasks: group.map((t) => ({
@@ -270,7 +426,8 @@ export function notifyExpiredTasks(rows: ExpiredTaskRow[], nowMs = Date.now()): 
             ? Math.round((parseDbTimestampMs(t.expires_at) - parseDbTimestampMs(t.created_at)) / 60_000)
             : null,
         })),
-        queued_ahead: openTasksAhead(head.to_name, head.network_id, newest.created_at),
+        queued_ahead: queuedAhead,
+        target_context: targetContext,
       };
       const notice = expiryNoticeText(input);
       const taskIds = group.map((t) => t.task_id);

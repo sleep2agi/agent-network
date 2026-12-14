@@ -136,6 +136,44 @@ export function getTaskStageMemoryEntry(
   return getFreshEntry(networkId, taskId, nowMs);
 }
 
+/** #6246 — Read-only check: does this exact task have a fresh active in-memory progress stage? */
+export function hasActiveTaskStage(
+  networkId: string | null | undefined,
+  taskId: string,
+  nowMs = Date.now(),
+): boolean {
+  const net = typeof networkId === "string" && networkId.trim() ? networkId.trim() : "default";
+  if (!taskId) return false;
+  const entry = getFreshEntry(net, taskId, nowMs);
+  return !!(entry && entry.stage && entry.stageUpdatedAt && ACTIVE_TASK_STATUSES.has(entry.status));
+}
+
+/** #6246 — Read-only check: does `targetAlias` currently have any fresh active in-memory stage? */
+export function hasActiveTaskStageForTarget(
+  networkId: string | null | undefined,
+  targetAlias: string,
+  nowMs = Date.now(),
+): boolean {
+  if (!targetAlias) return false;
+  const net = typeof networkId === "string" && networkId.trim() ? networkId.trim() : "default";
+  for (const [key, entry] of cache) {
+    if (nowMs - entry.cachedAt > ENTRY_TTL_MS) {
+      cache.delete(key);
+      continue;
+    }
+    if (
+      entry.networkId === net
+      && entry.to === targetAlias
+      && entry.stage
+      && entry.stageUpdatedAt
+      && ACTIVE_TASK_STATUSES.has(entry.status)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * #6059 — Pure in-memory read-only overlay for in-flight tasks on `GET /api/tasks`
  * and `GET /api/tasks/:id`.

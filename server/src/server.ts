@@ -65,6 +65,7 @@ import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
 import { expireDeliveredToOfflineTargets } from "./task-offline-delivery.js";
+import { patrolPendingTaskExpiry } from "./task-queue-expiry.js";
 import { flagOrphanTasks } from "./task-orphan.js";
 import { addAgentNetworkScope, addHumanNetworkScope, addNetworkScope, addOwnTrafficScope, addAgentTimelineScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, canRestWriteNodeSecurity, getUserNetworkIds, resolveRestNetworkScope, resolveRestWriteNetworkId, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
 import { withBusyElapsed } from "./scheduled-failure-code.js";
@@ -2307,46 +2308,10 @@ const wsTmuxIntervals = new Map<object, ReturnType<typeof setInterval>>();
 // COMMHUB_DB unset would patrol the production database.
 export function patrolExpiredTasks(): void {
   try {
-    const expired = db.transaction(() => {
-      // #500 — a task the node already took into a turn before its deadline
-      // (consumed_at < expires_at) is not "never picked up": the status only
-      // stays `delivered` because delivered → running needs a verbatim
-      // report_status match. Leave it for the node to finish. A consumed_at
-      // stamped AFTER the deadline (late receipt replay) does not save it.
-      const due = db.all<ExpiredTaskRow>(
-        `SELECT task_id, network_id, from_name, from_node_id, to_name, to_node_id, content, created_at, expires_at, consumed_at, parent_task_id, meta_json
-           FROM tasks
-          WHERE expires_at IS NOT NULL AND expires_at < datetime('now')
-            AND status IN ('created', 'delivered')
-            AND (consumed_at IS NULL OR consumed_at >= expires_at)`,
-      );
-      const changed: ExpiredTaskRow[] = [];
-      for (const task of due) {
-        const result = db.run(
-          `UPDATE tasks SET status = 'expired', completed_at = datetime('now')
-            WHERE task_id = ?1 AND status IN ('created', 'delivered')
-              AND (consumed_at IS NULL OR consumed_at >= expires_at)`,
-          [task.task_id],
-        );
-        // SQLite may include the AFTER UPDATE terminal-journal trigger write
-        // in this count. The WHERE clause still targets one exact guarded
-        // task, so any positive count proves the task transition happened.
-        if (result.changes < 1) continue;
-        // #2022 — retire the inbox rows in the same transaction. Nothing
-        // else acks them: an expired task can never be acked by its target,
-        // and retention only sweeps acked=1 rows, so leaving them unacked
-        // kept them in every "unacked inbox" consumer (the stop/delete gate,
-        // the unread badge) forever. COALESCE(task_id, id) mirrors
-        // cancel_task — legacy rows carry the logical task id in `id`.
-        db.run(
-          `UPDATE inbox SET acked = 1 WHERE COALESCE(task_id, id) = ?1 AND acked = 0`,
-          [task.task_id],
-        );
-        syncScheduledRunForTask(task.task_id, task.network_id);
-        changed.push(task);
-      }
-      return changed;
-    });
+    const { expired, deferredCount } = patrolPendingTaskExpiry();
+    if (deferredCount > 0) {
+      console.log(`[patrol] deferred ${deferredCount} queued task(s) while target is actively working (#6246)`);
+    }
     if (expired.length > 0) {
       console.log(`[patrol] expired ${expired.length} stale task(s)`);
       for (const task of expired) {
