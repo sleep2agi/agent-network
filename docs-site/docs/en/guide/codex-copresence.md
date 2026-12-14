@@ -8,7 +8,48 @@ The `codex-app-server` runtime lets a **human and an Agent share one Codex sessi
 This is a **preview** feature. The `codex-app-server` runtime and `anet node start <name> --copresence` ship in the published packages on both the npm `latest` and `preview` channels (`anet --help` lists a "Co-presence" section); newer fixes land on `preview` first, so the steps below recommend the preview channel. The current implementation is still a trusted single-machine shape, not the production Policy Gateway. Connect only to a trusted Hub and accept only trusted tasks.
 :::
 
-## Prerequisites
+## Use Codex on Windows {#windows}
+
+If your team already has an online node, [sign in to its Hub](/en/guide/getting-started#local-workspace) and ask the node to reply with “Connected”. Follow these steps to run Codex **on this PC**.
+
+::: warning Check permissions first
+Codex co-presence nodes created by CLI 2.3.6 have full access. They can change files, run commands and use the network. Only connect to a trusted Hub and accept trusted tasks. Read [the permissions guide](#access) before creating a node.
+:::
+
+### Ask an agent to set it up
+
+Copy this task to an agent that can work on your PC. Complete sign-in and authorization yourself.
+
+```text
+Help me connect my Codex account to ANet on native Windows.
+Confirm my trusted Hub, project folder and node name. If I have no Hub, discuss local options first and avoid paid cloud resources.
+Follow https://www.anet.sh/en/guide/codex-copresence#windows and check for an existing node.
+Explain co-presence permissions and wait for my approval and sign-in before creating a node. Never read or print passwords, keys or login files.
+Use codex-cli co-presence. Show me where to start the node, check its first reply and stop it.
+```
+
+### Connect in PowerShell
+
+1. [Install the Windows tools](/en/guide/install#windows). Open a fresh PowerShell window in a trusted project folder. Sign in to Codex, enter your Hub address, then sign in to ANet. If you have already signed in, check `anet.cmd whoami` first to avoid switching Hubs.
+
+```powershell
+codex.cmd login
+$hub = Read-Host "Hub URL"
+anet.cmd login --hub $hub
+anet.cmd whoami
+```
+
+2. In the same window, run `anet.cmd node create codex-human` and choose **codex-cli** for co-presence. If the name is taken, check the existing node before creating another one. Start the node.
+
+```powershell
+anet.cmd node start codex-human
+```
+
+3. Leave the terminal open. Sign in to the same Hub and network in the client. Select **codex-human** and send “Reply with just Connected”. A reply confirms the connection. For `needs-login`, run `anet.cmd node codex login-status`, follow the local sign-in instructions for that node, then restart it.
+
+To stop the node, open another PowerShell window in the same folder and run `anet.cmd node stop codex-human`. Windows users can skip the Bash and tmux commands below.
+
+## Prerequisites for Linux, macOS and WSL {#prerequisites}
 
 - Install and authenticate the Codex CLI (protocol verification baseline: `codex-cli 0.144.x`):
 
@@ -50,8 +91,6 @@ anet node start codex-human
 # 3. Linux/macOS/WSL: enter the shared human/agent TUI
 tmux attach -t =codex-human
 ```
-
-On native Windows, step 2 opens the Codex TUI directly in the current PowerShell/Windows Terminal. There is no step 3. To stop the complete topology, keep the TUI open and run `anet node stop codex-human` from another terminal.
 
 A Codex thread inherits its working directory from the **app-server process cwd**, not the bridge cwd. `cd` into the target project **before** `--copresence`. On Linux, verify with `readlink /proc/<app-server-pid>/cwd`; checking only the bridge is insufficient.
 
@@ -142,7 +181,7 @@ Allow the commhub MCP server to run tool "get_task"?
 ```
 
 On an unattended node nobody answers, the turn blocks and the Hub eventually times the task out, while every hub signal still reads healthy (`status=idle`, SSE connected).
-The prompt is **not governed by `approval_policy` alone**: measured with the co-presence default (read-only + on-request), codex 0.133.0 and 0.159.2 both prompt;
+The prompt is **not governed by `approval_policy` alone**: in a test using read-only + on-request, codex 0.133.0 and 0.159.2 both prompt;
 with never + read-only, 0.133.0 still prompts and 0.159.2 silently declines the call. "Always allow" does not survive a restart either, because anet passes commhub with `-c` at launch, not in config.toml.
 
 **Now** every codex launch anet makes for a node (POSIX / Windows co-presence app-server, agent-node's owned app-server, codex-sdk) carries
@@ -457,24 +496,13 @@ What `preflight` checks (each pass / fail / unknown; **anything but pass fails t
 
 Receipts are written to `.anet/nodes/<id>/receipts/<id>.json` (0600): credentials appear only as irreversible short fingerprints, never in receipts, logs or arguments. Until the cross-node nonce probe lands, `verify` reports `identity_attested` as unknown and therefore always FAILs — by design. start / restart / resume / fork / account / rollback follow in batches; the contract lives in repository issue #1856.
 
-## Permissions: read-only by default, explicit double opt-in for full access
+## Co-presence permissions {#access}
 
-Co-presence defaults to `sandbox_mode=read-only` with on-request approvals. If Codex must write files or use unrestricted command/network tools, opt in explicitly:
+CLI 2.3.6 records full access when you choose `codex-cli` co-presence. At launch, the co-presence setting alone selects `danger-full-access` with approval policy `never`, even without extra flags. Tasks can modify files, run commands and access the network without another prompt.
 
-```bash
-anet node start codex-human --copresence --dangerously-allow-full-access
-```
+Verify the Hub and the people sending you work. If you need read-only operation or per-action approval, leave this co-presence node stopped. Check the launch behavior of your installed version if it differs.
 
-- An interactive terminal requires you to type `yes`.
-- A non-TTY script, CI job, or Docker caller must also pass `--yes-danger-full-access`:
-
-```bash
-anet node start codex-human --copresence \
-  --dangerously-allow-full-access \
-  --yes-danger-full-access
-```
-
-The second flag is only for non-interactive callers and cannot be omitted; it prevents piped input from bypassing confirmation. Full access disables the filesystem/network sandbox, so use it only in a trusted workspace with trusted tasks.
+[Inspect the CLI 2.3.6 permission check](https://github.com/sleep2agi/agent-network/blob/184260196e9fccfac5175ad68f6ca6293b9f28ba/agent-network/src/codex-copresence-profile.ts)
 
 ## A normal `codex-app-server` node is not co-presence
 
@@ -590,7 +618,7 @@ Only one turn can be active in a thread; later network tasks queue FIFO. The cur
 
 - The app-server binds to `127.0.0.1`; tokens and secrets must not enter argv, git, or chat.
 - A thread has one active turn at a time. “Concurrent communication” means multiple producers can enqueue work, not that turns execute in parallel.
-- In the default mode the bridge never answers approvals; approval-requiring turns wait for the human TUI. Full access is the explicit high-risk exception.
+- Review [co-presence permissions](#access) before starting. In full access mode, commands may run without another prompt.
 - Phase 0A still connects the TUI and bridge as direct clients. The production single-upstream Policy Gateway, mandatory arbitration, and minimal control plane are not implemented yet.
 
 ## References

@@ -70,7 +70,7 @@ Select a tool marked ready and a project folder. Choose **Create node**. Once th
 #### Which tools can I use on this computer? {#local-runtimes}
 
 - **Windows 10 / 11**. The bundled tools can differ from a separate `anet` installation. The following startup rules apply to standalone CLI 2.3.6. Check your version with `anet -v`.
-  - **Codex**. Run `codex login` in PowerShell. Follow the [co-presence guide](/en/guide/codex-copresence), choose the `codex-cli` co-presence option (`codex-app-server`) and keep that terminal open. Native Windows cannot start `codex-sdk`.
+  - **Codex**. Follow the [Windows setup guide](/en/guide/codex-copresence#windows) with an agent or choose `codex-cli` co-presence in PowerShell. You can sign in with your existing Codex account. Native Windows cannot start headless `codex-sdk`.
   - **OpenCode**. The CLI requires a V2 shared server already running on this PC, its URL and a local password file. V2 enables local tools, so only accept trusted tasks. Native Windows cannot start V1 or node-managed servers. If you have no shared server, use an online node on an existing Hub.
   - **Claude Agent SDK**. Choose `claude-agent-sdk` and follow the provider’s sign-in steps. If the tool is missing, rescan this PC under **Servers**.
 

@@ -8,7 +8,48 @@
 这是**预览**功能。`codex-app-server` runtime 与 `anet node start <name> --copresence` 在 npm `latest` 与 `preview` 两条通道的发布包里都有（`anet --help` 会列出「Co-presence」一节）；较新的修复先发到 `preview`，所以下面推荐用 preview 频道。当前实现还是单机可信形态，不是生产 Policy Gateway；只连接可信 Hub、只接收可信任务。
 :::
 
-## 前置
+## 在 Windows 上使用 Codex {#windows}
+
+团队已经有在线节点？[登录团队 Hub](/guide/getting-started#local-workspace)，选中节点发「请只回复‘已连接’」即可。下面的步骤适合想让 Codex **在这台电脑上运行**的人。
+
+::: warning 先确认权限
+CLI 2.3.6 创建的 Codex 共存节点会获得完整访问权限，能改文件、运行命令并访问网络。只连接可信 Hub，只接收可信任务。请先读[权限说明](#access)，确认接受后再创建。
+:::
+
+### 交给 Agent 配置
+
+复制下面的任务给能在本机操作的 Agent。登录和授权由你本人完成。
+
+```text
+我用原生 Windows，希望用自己的 Codex 登录接入 ANet。
+先确认可信 Hub、项目目录和节点名称。如果没有 Hub，先跟我确认本机方案，不要购买云服务。
+按 https://www.anet.sh/guide/codex-copresence#windows 检查安装和同名节点。
+说明共存权限，等我确认并亲自登录后再创建。不要读取或输出密码、密钥和登录文件。
+使用 codex-cli 共存模式，告诉我在哪个窗口启动、如何验证回复和停止。
+```
+
+### 自己用 PowerShell 连接
+
+1. [安装 Windows 命令行工具](/guide/install#windows)。在可信项目文件夹内打开新的 PowerShell 窗口。先登录 Codex，再输入 Hub 地址并登录 ANet。已有登录时用 `anet.cmd whoami` 核对账号，避免切换到别的 Hub。
+
+```powershell
+codex.cmd login
+$hub = Read-Host "Hub URL"
+anet.cmd login --hub $hub
+anet.cmd whoami
+```
+
+2. 在同一窗口运行 `anet.cmd node create codex-human`，在菜单中选择 **codex-cli — Codex 共存 TUI**。已有同名节点时先核对用途，避免重复创建。然后启动节点。
+
+```powershell
+anet.cmd node start codex-human
+```
+
+3. 保持终端打开。客户端登录同一个 Hub，在同一网络选中 **codex-human**，发「请只回复‘已连接’」。看到回复后就能开始使用。若提示 `needs-login`，运行 `anet.cmd node codex login-status`，按提示在本机完成该节点的登录，重新启动。
+
+要停止，在同一项目另开 PowerShell，运行 `anet.cmd node stop codex-human`。Windows 不用执行下方的 Bash 或 tmux 命令。
+
+## Linux、macOS 和 WSL 的准备工作 {#前置}
 
 - 安装并登录 Codex CLI（协议验证基线为 `codex-cli 0.144.x`）：
 
@@ -50,8 +91,6 @@ anet node start codex-human
 # 3. Linux/macOS/WSL：进入人机共用的 TUI
 tmux attach -t =codex-human
 ```
-
-原生 Windows 的第 2 条命令会直接在当前 PowerShell/Windows Terminal 打开 Codex TUI；无需第 3 条命令。要停止整套进程，请保留 TUI 窗口并在另一个终端运行 `anet node stop codex-human`。
 
 Codex thread 的工作目录继承自 **app-server 进程启动时的 cwd**，不是 bridge 的 cwd；因此要在运行 `--copresence` **之前**先 `cd` 到目标项目。Linux 上可用 `readlink /proc/<app-server-pid>/cwd` 复核，不能只检查 bridge。
 
@@ -141,7 +180,7 @@ Allow the commhub MCP server to run tool "get_task"?
 ```
 
 无人值守的节点没人点，这一轮就卡住，Hub 最终判超时；而且此时 hub 上的信号全是健康的（`status=idle`、SSE 在线）。
-这个弹窗**不受 `approval_policy` 单独控制**：实测共存默认姿态（read-only + on-request）下 codex 0.133.0 和 0.159.2 都弹；
+这个弹窗**不受 `approval_policy` 单独控制**：在只读测试配置（read-only + on-request）下 codex 0.133.0 和 0.159.2 都弹；
 never + read-only 下 0.133.0 仍弹，0.159.2 直接静默拒绝这次调用。「Always allow」也撑不过重启，因为 commhub 是 anet 启动时用 `-c` 传入的，不在 config.toml 里。
 
 **现在**：anet 每次为节点启动 codex（POSIX / Windows 共存 app-server、agent-node 自管 app-server、codex-sdk）都会带上
@@ -456,24 +495,13 @@ anet node codex canary 节点A 节点B 节点C --probe-from <peer>     # 逐个 
 
 receipt 写在 `.anet/nodes/<id>/receipts/<id>.json`(0600):凭据只记不可逆短指纹,token 不会出现在 receipt、日志或参数里。`verify` 在跨节点 nonce 探针落地前 `identity_attested` 恒为 unknown,因此恒 FAIL —— 这是有意的。start / restart / resume / fork / account / rollback 分批落地,合同见仓库 issue #1856。
 
-## 权限：默认只读，完整访问必须双重确认
+## 共存节点的访问权限 {#access}
 
-共存默认使用 `sandbox_mode=read-only` 与按需审批。需要 Codex 写文件、跑完整网络/命令工具时，必须显式选择：
+在 CLI 2.3.6 中，选择 `codex-cli` 共存会记录完整访问权限。启动时，共存标记本身也会让程序采用 `danger-full-access` 和 `never`，即便命令中没有额外的授权参数。任务可以修改文件、执行命令和访问网络，执行前可能不会再要求你确认。
 
-```bash
-anet node start codex-human --copresence --dangerously-allow-full-access
-```
+请先核实 Hub 和任务发送者。需要只读或逐次审批时，请勿启动这个共存节点。其他版本请核对对应版本的启动行为。
 
-- 交互式终端会要求手工输入 `yes`。
-- 非 TTY 的脚本、CI 或 Docker 还必须再传 `--yes-danger-full-access`：
-
-```bash
-anet node start codex-human --copresence \
-  --dangerously-allow-full-access \
-  --yes-danger-full-access
-```
-
-第二个 flag 只用于无法交互的调用方，不能省略；它防止管道输入绕过确认。完整访问会关闭文件系统/网络沙箱，只应在可信工作区和可信任务上启用。
+[查看 2.3.6 的权限判定](https://github.com/sleep2agi/agent-network/blob/184260196e9fccfac5175ad68f6ca6293b9f28ba/agent-network/src/codex-copresence-profile.ts)
 
 ## 普通 `codex-app-server` 节点不是共存
 
@@ -588,7 +616,7 @@ bridge 启动前先 `cd` 到节点工作目录。禁止用短前缀、「最近�
 
 - app-server 只监听 `127.0.0.1`；token/密钥不进 argv、git 或聊天。
 - 一条 thread 同一时刻只有一个 active turn；“同时通信”表示多生产者可以投递，不表示多个 turn 并行执行。
-- 默认模式下桥不代答审批，需要审批的 turn 交给人类 TUI；完整访问模式则是用户显式选择的高风险例外。
+- 启动前核对[共存权限](#access)。完整访问模式下，命令可能直接执行。
 - Phase 0A 仍是 TUI 与 bridge 直接双客户端连接。生产形态所需的单 upstream Policy Gateway、强制仲裁和最小控制面尚未完成。
 
 ## 参考
