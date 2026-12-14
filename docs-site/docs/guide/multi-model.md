@@ -1,6 +1,6 @@
 # 选择模型与服务商 {#多模型配置}
 
-**已经在这台电脑上登录了 Codex、Claude Code 或反重力？** 先按[复用已有订阅](/guide/agent-node#subscriptions)创建节点。团队要给多台机器使用同一套 API 配置时，再到客户端的 **Hub 管理 → Provider** 设置。
+**已经在这台电脑上登录了 Codex、Claude Code 或反重力？** 先按[复用已有订阅](/guide/agent-node#subscriptions)创建节点。团队要给多台机器使用同一套 API 配置时，再到客户端的 [**服务器 → 模型服务商**](#custom-endpoint) 设置。
 
 ## 该选哪种接口？ {#supported-providers}
 
@@ -17,6 +17,20 @@
 
 给 OpenCode V2 远程下发配置需要 `agent-node` 2.5.2 或更高版本。首次使用前，请先了解[本机工具权限](/guide/opencode#limits)。
 
+## 自定义服务商的地址怎么填？ {#custom-endpoint}
+
+在 **服务器 → 模型服务商** 里选择 **新建配置 → 自定义**。旧版入口叫 **Hub Provider**。如果先看到密钥输入框，向下滚动到 **高级设置**，在模型 ID 下方找带协议名的地址框。
+
+假设服务商给的接口是 `https://api.test/v1/responses`，就选 **OpenAI Responses**。**接口地址** 只填 `https://api.test/v1`。换成你的网关时，请保留所需的路径前缀。
+
+<dl class="provider-paths" aria-label="示例请求路径">
+  <div><dt>OpenAI Chat Completions</dt><dd><code>/v1/chat/completions</code></dd></div>
+  <div><dt>OpenAI Responses</dt><dd><code>/v1/responses</code></dd></div>
+  <div><dt>Anthropic Messages</dt><dd><code>/v1/messages</code></dd></div>
+</dl>
+
+填入服务商提供的模型 ID，再选用已存密钥或填写新密钥。如果返回 404，检查路径里是否重复了接口名或缺少 `/v1`。直接在 OpenCode V2 添加服务商时，也要填全网关要求的前缀。
+
 ## 一把密钥能用多个协议吗？ {#multiple-protocols}
 
 可以，前提是同一家服务商允许这把密钥访问所选接口。比如 Codex TUI 和 Claude Agent SDK 共用一把密钥，就要同时开通 Responses 和 Messages。客户端和 Hub 都支持多协议时，才能把两者放进同一份配置。
@@ -26,10 +40,10 @@
 
 ## 从 Hub 下发配置 {#hub-provider}
 
-1. **选择服务商**。在当前网络的 Provider 页选择预设，或新建自定义配置。核对地址、协议和允许使用的模型。
+1. **选择服务商**。在模型服务商页选择预设，或新建自定义配置。核对地址、协议和允许使用的模型。
 2. **保存到 Hub**。选择已有的 Hub 密钥，或在密钥输入框填写新密钥。保存后，已有节点仍使用原配置。若页面提供连通性测试，可先检查 Hub 能否访问服务。
-3. **选择目标**。为 Codex 选择目标服务器，或为 OpenCode V2 选择兼容节点。核对名称、目标数量和配置版本后再确认。
-4. **逐台查看回执**。排队中的目标还没有确认收到。服务器确认收到后，若已有节点仍提示「未应用」，请继续在目标节点上应用。最后发一条简短任务，确认所选模型能回复。
+3. **选择目标**。为 Codex 选择目标服务器，或为 OpenCode V2 选择兼容节点。OpenCode V2 每次只接入一个主协议，改选主协议后需重新下发。核对名称、目标数量和配置版本后再确认。
+4. **逐台查看回执**。若显示「查询回执」，先查询原请求。Codex 主机确认收到后，还需在已有节点上切换模型来源。OpenCode V2 若提示重启，等任务结束再重启该节点。最后发一条简短任务，确认所选模型能回复。
 
 如果找不到目标，先核对网络和管理权限，再检查配置是否已启用、凭据是否存在、[服务器的版本和能力](/guide/support-matrix#verified-pairs)是否满足要求。仅看到模型列表，无法判断账号是否有可用额度。
 
@@ -71,10 +85,6 @@ anet node create reviewer --runtime codex-sdk --provider deepseek
 ### 内置的 Messages 服务 {#built-in-anthropic-compatible}
 
 独立 CLI 2.3.6 的向导包含 Anthropic、MiniMax、DeepSeek、书生和小米 MiMo。预填模型只能作为起点，请以当前账号实际可用的模型为准。对话和工具任务需要选择能处理文本、支持工具调用的模型。
-
-### 自定义端点 {#custom-endpoint}
-
-选择自定义服务时，按服务商要求填写基础地址、模型 ID 和凭据。先用一条无副作用的任务确认可以回复，再测试一项只读工具，例如列出当前目录的文件名。
 
 ## 基础地址如何生效 {#how-anthropic-base-url-works}
 
