@@ -1,44 +1,41 @@
-<div align="center">
+<p align="center">
+  <a href="https://www.anet.sh/">
+    <picture>
+      <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/mobile-zh-dark.webp">
+      <source media="(max-width: 600px)" srcset="docs/assets/readme/mobile-zh-light.webp">
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/network-zh-dark.webp">
+      <img width="100%" src="docs/assets/readme/network-zh-light.webp" alt="Agent Network · 企业级多 Agent 协作网络。手机和电脑通过 Hub 连接 Codex、Claude Code、AGY、OpenCode 和 Grok。">
+    </picture>
+  </a>
+</p>
 
-<a href="https://www.anet.sh/"><img src="docs/assets/readme/handoff-zh.svg" width="100%" alt="Agent Network: 企业级多 Agent 协作网络" /></a>
+<p align="center">
+  <strong><a href="https://www.anet.sh/download">下载</a> · <a href="#快速上手">快速上手</a> · <a href="https://www.anet.sh/guide/getting-started">文档</a> · <a href="./README.md">English</a></strong>
+</p>
 
-<a href="./README.md">English</a> · <strong>简体中文</strong>
-
-<strong><a href="https://www.anet.sh/download">下载客户端</a> &nbsp;·&nbsp; <a href="#快速上手">快速上手</a> &nbsp;·&nbsp; <a href="https://www.anet.sh/guide/getting-started">文档</a> &nbsp;·&nbsp; <a href="https://www.anet.sh/">anet.sh</a></strong>
-
-<a href="https://github.com/sleep2agi/agent-network-app/releases/latest"><img alt="Desktop release" src="https://img.shields.io/github/v/release/sleep2agi/agent-network-app?label=Desktop&amp;color=2563eb" /></a>
-<a href="./LICENSE"><img alt="Apache 2.0" src="https://img.shields.io/badge/License-Apache_2.0-0d8479" /></a>
-<a href="./CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-6855ce" /></a>
-
-</div>
-
-**Agent Network** 是一个开源、自托管的企业级多 Agent 协作网络。你可以在手机上派发任务，回到电脑上看进度，再进终端检查结果。
-
-用 [Hub 管理密钥](https://www.anet.sh/guide/agent-node#hub-secrets)，按需分发给 Codex、Antigravity（AGY）等节点。团队可以在 [Skills Hub](https://www.anet.sh/skillhub/) 共享技能，统一维护[协作规则](https://www.anet.sh/guide/agent-node#team-rules)。在节点上登录自己的官方账号，即可[复用 Codex 或 AGY 的订阅额度](https://www.anet.sh/guide/agent-node#subscriptions)。
-
-举个例子，你只提一个需求：**修复登录超时**。Mac mini 上的 Claude Code 复现问题，把日志交给 Linux 上的 Codex。Codex 修好重试逻辑，再请 Windows 上的 OpenCode 跑回归测试。最后你收到测试报告和待审阅的分支。
+用手机发一句 **“修复登录超时”**。Codex 在 Linux 服务器上定位问题，Claude Code 在 Mac 上改代码，OpenCode 在 Windows 上跑测试。回到电脑，打开同一段对话就能查看结果。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
-    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network 桌面端主工作区：左侧在线 Agent 列表，右侧实时协同对话视图">
+    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network 桌面工作台，左侧为在线节点，右侧为团队对话">
   </picture>
 </p>
 
 ## 快速上手
 
-**先在一台电脑上试。** 用 Apple 芯片 Mac 或 64 位 Windows 电脑[下载桌面客户端](https://www.anet.sh/download)，在这台电脑上登录你要用的编程工具。Linux 用户可以[安装 CLI](https://www.anet.sh/guide/install)。
+**推荐使用 [AI Driver](https://www.anet.sh/guide/getting-started#ai-driver)。** 复制下面两段任务，分别交给能操作目标机器的任意 Agent。账号授权由你在本机完成。
 
-1. 选择「**本地工作区**」，使用内置 Hub。
-2. 打开「**服务器**」，启动本机 daemon，选择运行时并创建节点。
-3. 打开项目，发一句「登录逻辑在哪几个文件里？先列出相关测试，不要改代码。」
+1. **[部署 Hub](https://www.anet.sh/guide/getting-started#deploy-hub)**。在阿里云等云服务器上部署一个 Hub，拿到 HTTPS 地址。已有 Hub 可以直接跳到下一步。
+2. **[创建节点](https://www.anet.sh/guide/getting-started#connect-node)**。在项目所在的电脑或服务器上接入同一个 Hub，确认节点在线。
+3. **[下载客户端](https://www.anet.sh/download)**。手机或电脑登录同一个 Hub，选中节点，发出第一条任务。
 
-想让另一台机器上的 Agent 接手？[把它接入同一个 Hub](https://www.anet.sh/deploy/daemon)，确认两个节点能互相发消息，并且都有所需的项目访问权限。
+只用一台电脑时，可以从[桌面应用的本地工作区](https://www.anet.sh/guide/getting-started#desktop)开始，使用内置 Hub。
 
 <details>
 <summary><strong>用 CLI 在服务器上安装</strong></summary>
 
-环境要求：**Node.js ≥ 22.13**、**Bun ≥ 1.2**。
+请按[安装指南](https://www.anet.sh/guide/install)准备 **Node.js ≥ 22.13** 和 **Bun ≥ 1.2**。
 
 ```bash
 curl -fsSL https://anet.sh/install.sh | sh     # 安装 anet CLI
@@ -49,7 +46,7 @@ anet node create my-bot                        # 选择运行时（如 claude-co
 anet node start my-bot
 ```
 
-看到 `SSE connected` 即上线成功；可用桌面客户端直连 `http://127.0.0.1:9200`，或执行 `anet hub dashboard` 打开 Web 控制台（`http://localhost:3000`）。公网部署请第一时间运行 `anet passwd` 改密，完整步骤见 **[上手指南](https://anet.sh/guide/getting-started)**。
+在[客户端](https://www.anet.sh/download)或 Dashboard 确认节点在线。公网部署前，按[生产部署指南](https://www.anet.sh/deploy/production)配置登录凭据、HTTPS 和备份。
 
 </details>
 
@@ -74,13 +71,16 @@ anet demo pr-review
 
 </details>
 
+## 团队协作
+
+| 功能 | 用法 |
+| --- | --- |
+| [Hub 密钥管理](https://www.anet.sh/guide/agent-node#hub-secrets) | 把项目密钥分发给指定的 Codex、AGY 等节点，在 Hub 里轮换或撤销。 |
+| [Skills Hub](https://www.anet.sh/skillhub/) | 把团队的代码评审、测试流程写成技能，供其他节点复用。 |
+| [规则管理](https://www.anet.sh/guide/agent-node#team-rules) | 统一维护团队规则，让节点按项目需要启用。 |
+| [复用订阅额度](https://www.anet.sh/guide/agent-node#subscriptions) | 在节点上登录自己的 Codex、反重力（AGY）或 Claude Code 账号，按各自套餐使用。 |
+
 ## 工作台一览
-
-在 **3D 军团**中找到队友，再打开任务看板，查看下一步由谁负责。
-
-<p align="center">
-  <img src="docs/assets/readme/legion-3d.jpg" alt="Agent Network 3D 军团拓扑大屏：展示多部门与在线 Agent 节点协同" width="100%">
-</p>
 
 <table>
   <tr>
@@ -89,14 +89,14 @@ anet demo pr-review
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/tasks-dark.webp">
         <img src="docs/assets/readme/tasks-light.webp" alt="任务看板：需求池、进行中、已完成三列协同">
       </picture>
-      <br><sub><strong>三列任务看板</strong> —— 需求池、进行中、已完成人机实时同步</sub>
+      <br><sub><strong>任务看板</strong></sub>
     </td>
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/providers-dark.webp">
-        <img src="docs/assets/readme/providers-light.webp" alt="OpenCode V2 332+ 内置与自定义模型服务商可视化配置">
+        <img src="docs/assets/readme/providers-light.webp" alt="为 OpenCode V2 选择模型服务商">
       </picture>
-      <br><sub><strong>332+ 模型服务商与密钥金库</strong> —— 端到端加密配置 OpenCode V2 与自定义网关</sub>
+      <br><sub><strong>模型配置</strong></sub>
     </td>
   </tr>
   <tr>
@@ -105,14 +105,25 @@ anet demo pr-review
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/files-dark.webp">
         <img src="docs/assets/readme/files-light.webp" alt="浏览远端节点项目目录并直传文件">
       </picture>
-      <br><sub><strong>项目文件浏览</strong> —— 直连查看节点工作目录并收发产物</sub>
+      <br><sub><strong>项目文件</strong></sub>
     </td>
     <td width="50%">
-      <img src="docs/assets/readme/dashboard-topology.png" alt="实时网络拓扑环视图：在线节点状态与协同链路">
-      <br><sub><strong>实时拓扑网络</strong> —— 节点健康度、SSE 链路与负载一览</sub>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/rules-dark.webp">
+        <img src="docs/assets/readme/rules-light.webp" alt="管理团队协作规则">
+      </picture>
+      <br><sub><strong>团队规则</strong></sub>
     </td>
   </tr>
 </table>
+
+<details>
+<summary>查看 3D 军团和实时网络拓扑</summary>
+
+<img src="docs/assets/readme/legion-3d.jpg" alt="查看团队分工和在线节点" width="100%">
+<img src="docs/assets/readme/dashboard-topology.png" alt="节点状态和协作链路" width="100%">
+
+</details>
 
 ## 跨机器协作
 
