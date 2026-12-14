@@ -554,3 +554,472 @@ describe("#6007 createTaskRemoteStageReporter throttling, dedup & old-Hub degrad
     expect(capturedBody).toEqual({ stage: "tool", detail: "调用工具: read_file", step_count: 3 });
   });
 });
+
+describe("#6249 remote stage sanitized tool target summaries", () => {
+  test("OpenCode V2 summarizeLiveStreamEventForRemoteStage extracts readable safe targets across read/edit/write/bash/grep/glob/webfetch/mcp", () => {
+    // read: POSIX absolute path, Windows absolute path, and JSON input
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-r1",
+        name: "read",
+        summary: "/home/ubuntu/work/2026报销/报销汇总.xlsx",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: read · 报销汇总.xlsx", callId: "oc-r1" });
+
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-r2",
+        name: "read",
+        summary: "C:\\Users\\alice\\Documents\\2026报销\\报销汇总.xlsx",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: read · 报销汇总.xlsx", callId: "oc-r2" });
+
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-r3",
+        name: "read",
+        summary: JSON.stringify({ filePath: "/home/ubuntu/repo/server/src/server.ts", offset: 1, limit: 120 }),
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: read · server.ts", callId: "oc-r3" });
+
+    // edit / write: extracts filename only, never leaks content/oldString/newString (including truncated JSON)
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-e1",
+        name: "edit",
+        summary: JSON.stringify({
+          filePath: "/home/ubuntu/repo/agent-node/src/task-remote-stage.ts",
+          oldString: "SECRET_OLD_FILE_BODY",
+          newString: "SECRET_NEW_FILE_BODY",
+        }),
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: edit · task-remote-stage.ts", callId: "oc-e1" });
+
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-w1",
+        name: "write",
+        summary: '{"filePath":"/home/ubuntu/work/月度报告.md","content":"HUGE_TRUNCATED_BODY_WITHOUT_CLOSING_QUOTE',
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: write · 月度报告.md", callId: "oc-w1" });
+
+    // bash: short command, shell wrapper unwrap, JSON description preference, path shortening, multiline truncation
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-b1",
+        name: "bash",
+        summary: "python3 /home/ubuntu/reimburse/check_invoice.py --month 2026-12",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: bash · python3 check_invoice.py --month 2026-12", callId: "oc-b1" });
+
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-b2",
+        name: "bash",
+        summary: JSON.stringify({
+          command: "python3 /home/ubuntu/reimburse/check_invoice.py\necho second-line",
+          description: "校验报销发票汇总",
+        }),
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: bash · 校验报销发票汇总", callId: "oc-b2" });
+
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-b3",
+        name: "bash",
+        summary: "/bin/bash -lc 'bun test src/task-remote-stage.test.ts'",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: bash · bun test src/task-remote-stage.test.ts", callId: "oc-b3" });
+
+    // grep / glob
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-g1",
+        name: "grep",
+        summary: JSON.stringify({ pattern: "报销金额", path: "/home/ubuntu/reimburse" }),
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: grep · 报销金额", callId: "oc-g1" });
+
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-g2",
+        name: "glob",
+        summary: JSON.stringify({ pattern: "**/*.xlsx", path: "/home/ubuntu/reimburse" }),
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: glob · **/*.xlsx", callId: "oc-g2" });
+
+    // webfetch: domain only, stripping userinfo, path, query & token
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-f1",
+        name: "webfetch",
+        summary: JSON.stringify({
+          url: "https://user:pass@learn.microsoft.com:8443/en-us/graph/api?access_token=ghp_deadbeef9999#top",
+        }),
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: webfetch · learn.microsoft.com", callId: "oc-f1" });
+
+    // MCP tool: preserves server/tool + allowlisted target, never leaks task/message body
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-m1",
+        name: "commhub/send_task",
+        summary: JSON.stringify({ alias: "通信鸽3号", task: "PRIVATE_TASK_BODY_NEVER_LEAK" }),
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: commhub/send_task · 通信鸽3号", callId: "oc-m1" });
+
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-m2",
+        name: "commhub/requirements_get",
+        summary: JSON.stringify({ id: "#6249" }),
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: commhub/requirements_get · #6249", callId: "oc-m2" });
+  });
+
+  test("strictly redacts secrets/tokens/sensitive paths, clamps overlong targets, and degrades empty/unsafe summaries to bare tool name", () => {
+    // Empty, whitespace, empty JSON, and redundant same-as-name summaries degrade cleanly
+    for (const summary of [undefined, "", "   ", "{}", "read"]) {
+      expect(
+        summarizeLiveStreamEventForRemoteStage({
+          kind: "tool_start",
+          callId: "oc-empty",
+          name: "read",
+          ...(summary !== undefined ? { summary } : {}),
+        }),
+      ).toEqual({ stage: "tool", detail: "调用工具: read", callId: "oc-empty" });
+    }
+
+    // Sensitive filenames & system paths never leak even as basenames
+    for (const sensitivePath of [
+      "/home/ubuntu/.env",
+      "/home/ubuntu/work/prod.env",
+      "/home/ubuntu/.ssh/id_rsa",
+      "/home/ubuntu/private/server.pem",
+      "/etc/shadow",
+      "C:\\Users\\alice\\credentials.json",
+      "/home/ubuntu/secret.txt",
+    ]) {
+      expect(
+        summarizeLiveStreamEventForRemoteStage({
+          kind: "tool_start",
+          callId: "oc-sens",
+          name: "read",
+          summary: sensitivePath,
+        }),
+      ).toEqual({ stage: "tool", detail: "调用工具: read", callId: "oc-sens" });
+    }
+
+    // Bash command with tokens, CLI secret flags & knownSecrets strictly redacted
+    const cmdUpdate = summarizeLiveStreamEventForRemoteStage(
+      {
+        kind: "tool_start",
+        callId: "oc-sec-cmd",
+        name: "bash",
+        summary:
+          "API_KEY=mySecret123 python3 /home/ubuntu/app/sync.py --token sk-secretToken9999 --note myCustomSecretValue",
+      },
+      { knownSecrets: ["myCustomSecretValue"] },
+    )!;
+    expect(cmdUpdate.detail).toContain("bash · ");
+    expect(cmdUpdate.detail).toContain("sync.py");
+    expect(cmdUpdate.detail).not.toContain("/home/ubuntu");
+    expect(cmdUpdate.detail).not.toContain("mySecret123");
+    expect(cmdUpdate.detail).not.toContain("sk-secretToken9999");
+    expect(cmdUpdate.detail).not.toContain("myCustomSecretValue");
+
+    // Malformed webfetch URL with token never leaks URL or token
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-bad-url",
+        name: "webfetch",
+        summary: "https://[::1/bad?token=ghp_deadbeef9999",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: webfetch", callId: "oc-bad-url" });
+
+    // Overlong filename is hard-clamped to <= REMOTE_STAGE_DETAIL_MAX_CHARS
+    const longName = `超长报销明细表格_${"数据".repeat(80)}.xlsx`;
+    const clamped = summarizeLiveStreamEventForRemoteStage({
+      kind: "tool_start",
+      callId: "oc-long",
+      name: "read",
+      summary: `/home/ubuntu/work/${longName}`,
+    })!;
+    expect(clamped.detail).toContain("调用工具: read · 超长报销明细表格_");
+    expect(clamped.detail).not.toContain("/home/ubuntu");
+    expect(Array.from(clamped.detail ?? "").length).toBeLessThanOrEqual(REMOTE_STAGE_DETAIL_MAX_CHARS);
+    expect(clamped.detail?.endsWith("…")).toBe(true);
+  });
+
+  test("reporter reuses tool_start target label for tool_end/error via callId without leaking tool_end output", async () => {
+    let clock = 80_000;
+    const sent: RemoteTaskStageWirePayload[] = [];
+    const reporter = createTaskRemoteStageReporter({
+      taskId: "task_6249_pair",
+      minIntervalMs: 60,
+      toolMinIntervalMs: 20,
+      knownSecrets: ["topSecretInvoiceKey"],
+      now: () => clock,
+      send: async (p) => {
+        sent.push(p);
+        return { ok: true, status: 200 };
+      },
+    });
+
+    try {
+      // 1. OpenCode V2 read start -> end (tool_end.summary is file body; MUST reuse start target)
+      reporter.report(summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-call-read-1",
+        name: "read",
+        summary: "/home/ubuntu/reimburse/报销汇总.xlsx",
+      })!);
+
+      clock += 30;
+      reporter.report(summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_end",
+        callId: "oc-call-read-1",
+        name: "read",
+        status: "completed",
+        summary: "SHEET1_CONFIDENTIAL_CONTENT topSecretInvoiceKey",
+      })!);
+
+      // 2. Second read on another file that fails -> 工具异常 keeps exact target label
+      clock += 30;
+      reporter.report(summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-call-read-2",
+        name: "read",
+        summary: JSON.stringify({ filePath: "C:\\Users\\alice\\Desktop\\发票明细.pdf" }),
+      })!);
+
+      clock += 30;
+      reporter.report(summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_end",
+        callId: "oc-call-read-2",
+        name: "read",
+        status: "error",
+        summary: "ENOENT: /home/ubuntu/reimburse/private",
+      })!);
+
+      // 3. Fast start -> end while queued coalesces cleanly to 工具完成 WITH start target
+      clock += 5;
+      reporter.report(summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "oc-call-bash-3",
+        name: "bash",
+        summary: "python3 check_invoice.py --key topSecretInvoiceKey",
+      })!);
+      clock += 5;
+      reporter.report(summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_end",
+        callId: "oc-call-bash-3",
+        name: "bash",
+        status: "completed",
+        summary: "STDOUT_NEVER_SHOWN",
+      })!);
+
+      await Bun.sleep(90);
+      expect(sent.map((s) => ({ detail: s.detail, stepCount: s.stepCount }))).toEqual([
+        { detail: "调用工具: read · 报销汇总.xlsx", stepCount: 1 },
+        { detail: "工具完成: read · 报销汇总.xlsx", stepCount: 2 },
+        { detail: "调用工具: read · 发票明细.pdf", stepCount: 3 },
+        { detail: "工具异常: read · 发票明细.pdf", stepCount: 4 },
+        { detail: "工具完成: bash · python3 check_invoice.py --key [REDACTED]", stepCount: 5 },
+      ]);
+
+      for (const item of sent) {
+        expect(item.detail ?? "").not.toContain("SHEET1_CONFIDENTIAL_CONTENT");
+        expect(item.detail ?? "").not.toContain("topSecretInvoiceKey");
+        expect(item.detail ?? "").not.toContain("STDOUT_NEVER_SHOWN");
+        expect(item.detail ?? "").not.toContain("/home/ubuntu");
+        expect(item.detail ?? "").not.toContain("C:\\Users\\alice");
+      }
+    } finally {
+      reporter.dispose();
+    }
+  });
+
+  test("extracts safe tool targets consistently across Claude, Codex SDK, Codex App-Server, and ACP", async () => {
+    // Claude Agent SDK: Read / Bash / Grep / WebFetch / MCP
+    expect(
+      summarizeClaudeMessageForRemoteStage({
+        type: "assistant",
+        message: {
+          content: [{
+            type: "tool_use",
+            id: "toolu_read_1",
+            name: "Read",
+            input: { file_path: "/home/ubuntu/work/报销汇总.xlsx" },
+          }],
+        },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: Read · 报销汇总.xlsx", callId: "toolu_read_1" });
+
+    expect(
+      summarizeClaudeMessageForRemoteStage({
+        type: "assistant",
+        message: {
+          content: [{
+            type: "tool_use",
+            id: "toolu_mcp_1",
+            name: "mcp__commhub__send_task",
+            input: { alias: "通信鸽4号", task: "PRIVATE_TASK_PROMPT" },
+          }],
+        },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: commhub/send_task · 通信鸽4号", callId: "toolu_mcp_1" });
+
+    expect(
+      summarizeClaudeMessageForRemoteStage({
+        type: "assistant",
+        message: {
+          content: [{
+            type: "tool_use",
+            id: "toolu_wf_1",
+            name: "WebFetch",
+            input: { url: "https://docs.anthropic.com/en/docs?api_key=sk-1234567890" },
+          }],
+        },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: WebFetch · docs.anthropic.com", callId: "toolu_wf_1" });
+
+    // Codex SDK: command_execution, file_change (multi-file), web_search, mcp_tool_call
+    expect(
+      summarizeCodexEventForRemoteStage({
+        type: "item.started",
+        item: {
+          id: "codex_cmd_1",
+          type: "command_execution",
+          command: "bun test /home/ubuntu/repo/agent-node/src/task-remote-stage.test.ts",
+        },
+      }),
+    ).toEqual({
+      stage: "tool",
+      detail: "调用工具: command_execution · bun test task-remote-stage.test.ts",
+      callId: "codex_cmd_1",
+    });
+
+    expect(
+      summarizeCodexEventForRemoteStage({
+        type: "item.completed",
+        item: {
+          id: "codex_fc_1",
+          type: "file_change",
+          changes: [
+            { path: "/home/ubuntu/repo/agent-node/src/a.ts" },
+            { path: "/home/ubuntu/repo/agent-node/src/b.ts" },
+            { path: "/home/ubuntu/repo/agent-node/src/c.ts" },
+          ],
+        },
+      }),
+    ).toEqual({
+      stage: "tool",
+      detail: "工具完成: file_change · a.ts, b.ts 等3个文件",
+      callId: "codex_fc_1",
+    });
+
+    expect(
+      summarizeCodexEventForRemoteStage({
+        type: "item.started",
+        item: { id: "codex_ws_1", type: "web_search", query: "OpenCode V2 tool summary" },
+      }),
+    ).toEqual({
+      stage: "tool",
+      detail: "调用工具: web_search · OpenCode V2 tool summary",
+      callId: "codex_ws_1",
+    });
+
+    // Codex App-Server normalized LocalStreamLiveEvent
+    expect(
+      summarizeLiveStreamEventForRemoteStage({
+        kind: "tool_start",
+        callId: "cas-1",
+        name: "file_change",
+        summary: "/home/ubuntu/repo/src/a.ts, /home/ubuntu/repo/src/b.ts",
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: file_change · a.ts, b.ts", callId: "cas-1" });
+
+    // Antigravity / OpenCode ACP: bare tool title + rawInput, and call_mcp_tool with safe Arguments
+    expect(
+      summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "acp-r1",
+        title: "default_api:read_file",
+        rawInput: { Path: "/home/ubuntu/work/报销汇总.xlsx" },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: read_file · 报销汇总.xlsx", callId: "acp-r1" });
+
+    expect(
+      summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "acp-cmd-1",
+        title: "run_command",
+        rawInput: { CommandLine: "bun test", toolSummary: "Unit test execution" },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: run_command · Unit test execution", callId: "acp-cmd-1" });
+
+    expect(
+      summarizeAcpUpdateForRemoteStage({
+        sessionUpdate: "tool_call",
+        toolCallId: "acp-mcp-1",
+        title: "default_api:call_mcp_tool",
+        rawInput: {
+          ServerName: "commhub",
+          ToolName: "requirements_get",
+          Arguments: { id: "#6249" },
+        },
+      }),
+    ).toEqual({ stage: "tool", detail: "调用工具: commhub/requirements_get · #6249", callId: "acp-mcp-1" });
+
+    // Queued bare Claude content_block_start upgrades in place when assistant tool_use arrives with input
+    let clock = 90_000;
+    const sent: RemoteTaskStageWirePayload[] = [];
+    const reporter = createTaskRemoteStageReporter({
+      taskId: "task_6249_claude_upgrade",
+      minIntervalMs: 1_500,
+      toolMinIntervalMs: 25,
+      now: () => clock,
+      send: async (p) => {
+        sent.push(p);
+        return { ok: true, status: 200 };
+      },
+    });
+    try {
+      reporter.report({ stage: "thinking", detail: "正在思考…" });
+      clock += 5;
+      reporter.report(summarizeClaudeMessageForRemoteStage({
+        type: "stream_event",
+        event: { type: "content_block_start", content_block: { type: "tool_use", id: "toolu_up_1", name: "Read", input: {} } },
+      })!);
+      clock += 5;
+      reporter.report(summarizeClaudeMessageForRemoteStage({
+        type: "assistant",
+        message: {
+          content: [{ type: "tool_use", id: "toolu_up_1", name: "Read", input: { file_path: "/home/ubuntu/work/报销汇总.xlsx" } }],
+        },
+      })!);
+      await Bun.sleep(60);
+      expect(sent.map((s) => s.detail)).toEqual([
+        "正在思考…",
+        "调用工具: Read · 报销汇总.xlsx",
+      ]);
+    } finally {
+      reporter.dispose();
+    }
+  });
+});
