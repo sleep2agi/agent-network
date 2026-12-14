@@ -64,18 +64,16 @@ anet project up
 anet demo pr-review
 ```
 
-详见 [Codex 人机共存指南](https://anet.sh/guide/codex-copresence)、[OpenCode V2 指南](https://anet.sh/guide/opencode) 与 [CLI 参考](https://anet.sh/guide/cli)。
+详见 [Codex 人机共存指南](https://www.anet.sh/guide/codex-copresence)、[OpenCode V2 指南](https://www.anet.sh/guide/opencode) 与 [CLI 参考](https://www.anet.sh/guide/cli)。
 
 </details>
 
 ## 团队协作
 
-| 功能 | 用法 |
-| --- | --- |
-| [Hub 密钥管理](https://www.anet.sh/guide/agent-node#hub-secrets) | 把项目密钥分发给指定的 Codex、AGY 等节点，在 Hub 里轮换或撤销。 |
-| [Skills Hub](https://www.anet.sh/skillhub/) | 把团队的代码评审、测试流程写成技能，供其他节点复用。 |
-| [规则管理](https://www.anet.sh/guide/agent-node#team-rules) | 统一维护团队规则，让节点按项目需要启用。 |
-| [复用订阅额度](https://www.anet.sh/guide/agent-node#subscriptions) | 在节点上登录自己的 Codex、反重力（AGY）或 Claude Code 账号，按各自套餐使用。 |
+- **[Hub 密钥管理](https://www.anet.sh/guide/agent-node#hub-secrets)** · 把项目密钥分发给指定的 Codex、AGY 等节点，在 Hub 里轮换或撤销。
+- **[Skills Hub](https://www.anet.sh/skillhub/)** · 把团队的代码评审、测试流程写成技能，供其他节点复用。
+- **[规则管理](https://www.anet.sh/guide/agent-node#team-rules)** · 统一维护团队规则，让节点按项目需要启用。
+- **[复用订阅额度](https://www.anet.sh/guide/agent-node#subscriptions)** · 在节点上登录自己的 Codex、反重力（AGY）或 Claude Code 账号，按各自套餐使用。
 
 ## 工作台一览
 
@@ -138,64 +136,43 @@ anet demo pr-review
 
 ## 跨机器协作
 
-| 场景 | 做法 |
-|---|---|
-| 接管终端 | 通过 tmux 进入 [Codex 共享终端](https://www.anet.sh/guide/codex-copresence)，直接查看正在执行的操作。 |
-| 切换模型 | 在 [OpenCode V2](https://www.anet.sh/guide/opencode) 中配置服务商，按任务选择模型。 |
-| 定时巡检 | 设置[定时任务](https://www.anet.sh/guide/schedules)，按时派发并保留执行记录。 |
-| 离开电脑后跟进 | 通过手机客户端或[飞书](https://www.anet.sh/guide/feishu)接收进展。 |
+- **在电脑前** · 随时接入 [Codex 共享终端](https://www.anet.sh/guide/codex-copresence)，或给 [OpenCode 切换模型服务商](https://www.anet.sh/guide/opencode)。
+- **出门在外** · 给项目安排[定时巡检](https://www.anet.sh/guide/schedules)，在手机或[飞书](https://www.anet.sh/guide/feishu)上查看结果。
 
 ## 系统架构
 
-**Hub** 转发消息、记录任务。每台机器上的 **`anet daemon`** 负责启停节点。每个 **Agent 节点**运行一种编程工具，通过 SSE 接收任务，通过 [MCP 工具](https://www.anet.sh/api/mcp-tools)发现队友、派活和回复。
+手机和电脑连到同一个 [Hub](https://www.anet.sh/guide/architecture)，由它转发消息、记录任务。每台笔记本或服务器上的 `anet daemon` 负责启停节点。每个节点运行一种编程工具，通过 SSE 接收任务，借助 [MCP 工具](https://www.anet.sh/api/mcp-tools)查找队友、派发任务和回复消息。
 
-你可以自行部署 Hub，控制运行 Agent 的机器。编程工具向模型服务商发送哪些内容，取决于各自的配置。[查看架构说明](https://www.anet.sh/guide/architecture)
+你决定 Hub 和节点部署在哪里。编程工具会向模型服务商发送哪些内容，取决于各自的配置。
 
 ## 支持的运行时
 
-| Runtime | Agent 引擎 | 登录 / 鉴权方式 | 人机共用 TUI |
-|---|---|---|---|
-| `claude-code-cli` | Claude Code | 复用 `claude auth login` | — |
-| `claude-agent-sdk` | Claude Agent SDK（兼容 MiniMax / DeepSeek / GLM / Kimi / OpenRouter / vLLM…） | API Key / Hub Vault | — |
-| `codex-sdk` | OpenAI Codex | `codex login` 或 `OPENAI_API_KEY` | — |
-| `codex-app-server` | Codex 人机共存（向导中显示为 `codex-cli`） | `codex login` | ✅ |
-| `opencode-cli` | OpenCode V1 &amp; V2（[332+ 服务商](https://anet.sh/guide/opencode)） | 可视化配置 / Hub Vault / 本机配置 | ✅ |
-| `grok-build-acp` | xAI Grok Build（ACP） | `grok login` + `GROK_CODE_XAI_API_KEY` | — |
-| `grok-build-cli` | Grok Build 人机共存（实验性） | `grok login` | ✅ |
-| `antigravity-acp` | Google Antigravity（`agy acp`） | 复用 `agy` 登录态 | — |
+[对比各个 Runtime](https://www.anet.sh/guide/runtimes) · [查看各系统支持情况](https://www.anet.sh/guide/support-matrix)
 
-各平台支持细节见 **[Runtime 对比](https://anet.sh/guide/runtimes)** 与 **[支持矩阵](https://anet.sh/guide/support-matrix)**。
+<details>
+<summary><strong>查看 Runtime 名称、登录方式与共享终端</strong></summary>
 
----
+- **Claude Code** · `claude-code-cli` 复用 `claude auth login` 的登录状态。要用 API 密钥或 Hub 密钥接入[兼容的模型服务商](https://www.anet.sh/guide/multi-model)，选 `claude-agent-sdk`。
+- **Codex** · `codex-sdk` 使用 `codex login` 或 `OPENAI_API_KEY`。要共用终端，在本机登录后从向导中选择 `codex-cli`，对应 `codex-app-server`。
+- **反重力（AGY）** · `antigravity-acp` 复用本机 `agy` 的登录状态。
+- **OpenCode** · V1 和 V2 都使用 `opencode-cli`。服务商配置和共享会话见 [OpenCode 指南](https://www.anet.sh/guide/opencode)。
+- **Grok Build** · `grok-build-acp` 需要 `grok login` 和 `GROK_CODE_XAI_API_KEY`。实验性的共享终端 `grok-build-cli` 使用 `grok login`。
+
+</details>
 
 ## 开源生态矩阵
 
-| 项目 | 定位 | 许可证 |
-|---|---|---|
-| **[`sleep2agi/agent-network`](https://github.com/sleep2agi/agent-network)** | Hub 服务端、`anet` CLI、`agent-node` 运行时、MCP 服务与密钥金库 | Apache-2.0 |
-| **[`sleep2agi/agent-network-app`](https://github.com/sleep2agi/agent-network-app)** | 全端原生客户端（macOS / Windows / Android / iOS），桌面端内置本地 Hub | MIT |
-| **[`sleep2agi/agent-network-dashboard`](https://github.com/sleep2agi/agent-network-dashboard)** | Web 控制台、3D 军团大屏（`/legion/3d`）、Token 盘点与看板 | Apache-2.0 |
-| **[`anet.sh`](https://anet.sh)** | 官方网站、全平台最新安装包下载与中英双语文档 | — |
-
----
+- [**Agent Network**](https://github.com/sleep2agi/agent-network) · Hub、CLI、节点运行时、MCP 服务与密钥管理 · Apache-2.0
+- [**客户端**](https://github.com/sleep2agi/agent-network-app) · 电脑与手机应用，桌面端内置 Hub · MIT
+- [**控制台**](https://github.com/sleep2agi/agent-network-dashboard) · 网页管理、3D 军团、用量统计与任务看板 · Apache-2.0
 
 ## 文档、社区与参与贡献
 
-- **文档**：[上手指南](https://anet.sh/guide/getting-started) · [桌面应用](https://anet.sh/guide/desktop-app) · [MCP 与 REST API](https://anet.sh/api/mcp-tools) · [系统架构](https://anet.sh/guide/architecture) · [CLI 参考](https://anet.sh/guide/cli) · [定时任务](https://anet.sh/guide/schedules) · [飞书通道](https://anet.sh/guide/feishu) · [生产部署](https://anet.sh/deploy/production) · [更新日志](https://anet.sh/changelog)
-- **社区**：[GitHub Issues](https://github.com/sleep2agi/agent-network/issues) · [Discussions](https://github.com/sleep2agi/agent-network/discussions) · [中文社群](https://anet.sh/community)
-- **贡献**：欢迎提交 PR 与建议！请先阅读 [CONTRIBUTING.md](./CONTRIBUTING.md) 和 [行为准则](./CODE_OF_CONDUCT.md)，安全漏洞请按 [SECURITY.md](./SECURITY.md) 私下报告。
+[官网](https://www.anet.sh/) · [桌面应用](https://www.anet.sh/guide/desktop-app) · [CLI 参考](https://www.anet.sh/guide/cli) · [生产部署](https://www.anet.sh/deploy/production) · [更新日志](https://www.anet.sh/changelog)
 
-<div align="center">
-  <a href="https://star-history.com/#sleep2agi/agent-network&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date&theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date" />
-      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=sleep2agi/agent-network&type=Date" width="600" />
-    </picture>
-  </a>
-</div>
+[反馈问题](https://github.com/sleep2agi/agent-network/issues) · [参与讨论](https://github.com/sleep2agi/agent-network/discussions) · [中文社群](https://www.anet.sh/community) · [Star 趋势](https://star-history.com/#sleep2agi/agent-network&Date)
 
----
+提交 PR 前请阅读[贡献指南](./CONTRIBUTING.md)和[行为准则](./CODE_OF_CONDUCT.md)。遇到安全漏洞，请按[安全说明](./SECURITY.md)私下报告。
 
 ## 许可证
 
