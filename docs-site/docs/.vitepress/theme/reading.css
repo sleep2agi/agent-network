@@ -148,6 +148,16 @@
 .VPDoc .vp-doc div[class*='language-'] { border: 1px solid var(--vp-c-divider); }
 .VPDoc .vp-doc div[class*='language-'] pre { overscroll-behavior-inline: contain; }
 .VPDoc .vp-doc .details summary { cursor: pointer; }
+/* Let long request paths occupy a whole line when the guide is narrow. */
+.vp-doc .provider-paths { container-type: inline-size; margin: 20px 0; border: 1px solid var(--vp-c-divider); border-radius: 12px; }
+.vp-doc .provider-paths > div { display: grid; gap: 4px 16px; align-items: center; padding: 12px 16px; }
+.vp-doc .provider-paths > div + div { border-top: 1px solid var(--vp-c-divider); }
+.vp-doc .provider-paths dt { font-weight: 600; font-size: 15px; }
+.vp-doc .provider-paths dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.vp-doc .provider-paths dd code { user-select: all; }
+@container (min-width: 460px) {
+  .vp-doc .provider-paths > div { grid-template-columns: 1fr 1fr; }
+}
 .VPDoc .VPDocAsideOutline .outline-title { color: var(--vp-c-text-1); font-weight: 650; }
 .VPDoc .VPDocAsideOutline .outline-link { font-size: 14px; }
 .VPDoc .VPDocAsideOutline .outline-link.active { color: var(--vp-c-brand-1); font-weight: 600; }

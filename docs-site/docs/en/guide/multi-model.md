@@ -1,6 +1,6 @@
 # Choose a model and provider {#multi-model-configuration}
 
-**Already signed in to Codex, Claude Code or Antigravity on this machine?** Start with [your existing subscription](/en/guide/agent-node#subscriptions). For a team API configuration shared across machines, use **Hub Management → Provider** in the client.
+**Already signed in to Codex, Claude Code or Antigravity on this machine?** Start with [your existing subscription](/en/guide/agent-node#subscriptions). For a team API configuration shared across machines, use [**Server → Model providers**](#custom-endpoint) in the client.
 
 ## Which protocol do I need? {#supported-providers}
 
@@ -17,6 +17,24 @@ Choose the protocol for your setup, then ask your provider for the corresponding
 
 Remote configuration for OpenCode V2 requires `agent-node` 2.5.2 or later. Review [local tool permissions](/en/guide/opencode#limits) before you start.
 
+## Set a custom base URL {#custom-endpoint}
+
+On a phone, open **Settings → Server**. On a computer or an unfolded device with a sidebar, select **Server** in the sidebar.
+
+Open **Model providers** (also labeled **Provider** or **Hub Provider**) and choose **Custom**. If you are editing an existing configuration, select **New configuration** first.
+
+If the key field appears first, scroll down to **Advanced settings**. Look below the model IDs for the URL field named after the protocol.
+
+If the endpoint is `https://api.test/v1/responses`, select **OpenAI Responses** and enter `https://api.test/v1` as the **Base URL**. Substitute your own gateway and keep any path prefix it requires.
+
+<dl class="provider-paths" aria-label="Example request paths">
+  <div><dt>OpenAI Chat Completions</dt><dd><code>/v1/chat/completions</code></dd></div>
+  <div><dt>OpenAI Responses</dt><dd><code>/v1/responses</code></dd></div>
+  <div><dt>Anthropic Messages</dt><dd><code>/v1/messages</code></dd></div>
+</dl>
+
+Enter the model ID, then select a saved key or enter a new one. For a 404, check the request path for a repeated endpoint name or a missing `/v1`. When adding a provider directly in OpenCode V2, include any prefix the gateway requires.
+
 ## Can I use one key for several protocols? {#multiple-protocols}
 
 Yes, if the same provider accepts your key for each endpoint. For example, sharing a key between Codex TUI and Claude Agent SDK requires access to both Responses and Messages. To keep them in a single configuration, both your client and Hub must support multiple protocols.
@@ -26,10 +44,10 @@ Yes, if the same provider accepts your key for each endpoint. For example, shari
 
 ## Distribute a configuration from the Hub {#hub-provider}
 
-1. **Choose a provider.** In the current network's Provider page, select a preset or create a custom configuration. Check the endpoint, protocol and allowed models.
+1. **Choose a provider.** On the Model providers page, select a preset or create a custom configuration. Check the endpoint, protocol and allowed models.
 2. **Save to the Hub.** Choose a saved Hub secret or enter a new key in the credential field. Existing nodes still use their previous configuration. If a connection test is available, use it to check access from the Hub.
-3. **Choose targets.** For Codex, select servers. For OpenCode V2, select compatible nodes. Check names, target count and configuration revision before confirming.
-4. **Check each receipt.** A queued target has yet to confirm receipt. If a server has confirmed but an existing node still shows a pending change, apply it on that node. Send a short task to confirm a reply from the chosen model.
+3. **Choose targets.** For Codex, select servers. For OpenCode V2, select compatible nodes. Each OpenCode V2 node uses one primary protocol per configuration. Send the configuration again after changing the primary protocol. Check names, target count and configuration revision before confirming.
+4. **Check each receipt.** If the client offers a receipt lookup, check the original request first. After a Codex host confirms receipt, switch the model source on the existing node. If OpenCode V2 requests a restart, wait for the current task to finish and restart that node. Send a short task to confirm a reply from the chosen model.
 
 Missing target? Check your network and administrative permissions, then verify that the configuration is enabled, credentials are present and the [host version and capabilities](/en/guide/support-matrix#verified-pairs) match. A model listing alone gives no indication of remaining quota.
 
@@ -71,10 +89,6 @@ Pass a variable name to `--api-key-env`. OpenCode V2 reads the existing `opencod
 ### Built-in Messages providers {#built-in-anthropic-compatible}
 
 The standalone CLI 2.3.6 wizard includes Anthropic, MiniMax, DeepSeek, Intern and Xiaomi MiMo. Check model access under the account you intend to use. For chat and tools, choose a model that handles text and tool calls.
-
-### Custom endpoints {#custom-endpoint}
-
-Enter the provider's base URL, model ID and credentials. Try a simple text reply before testing a read-only action such as listing filenames in the current folder.
 
 ## How the base URL works {#how-anthropic-base-url-works}
 
