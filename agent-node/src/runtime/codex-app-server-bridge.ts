@@ -762,7 +762,12 @@ export class CodexAppServerBridge extends EventEmitter {
       if (owner?.identityConfirmed && !owner.followUpAnswer && owner.turnId && await this.ownedFollowUps.admit(input, { taskId: owner.taskId, turnId: owner.turnId }))
         return { started: true, turnId: owner.turnId, steered: true };
     }
-    if (this.followUpSettlement || this.turnClaimed || this.activeTurnId || this.draining) {
+    if (this.followUpSettlement) {
+      this.enqueueWaitingTask(input);
+      this.emit("task_queued", { taskId: input.taskId, depth: this.taskQueue.length });
+      return { started: false, queuedAt: this.taskQueue.length };
+    }
+    if (this.turnClaimed || this.activeTurnId || this.draining) {
       // Keep the new body cancellable while checking for a missed terminal.
       // Only an exact terminal releases the claim and drains the waiting lane.
       this.enqueueWaitingTask(input);
