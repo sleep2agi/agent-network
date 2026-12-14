@@ -45,16 +45,11 @@ const capabilities = computed(() => [
   },
   {
     name: tr('复用订阅额度', 'Use your subscription'), url: '/guide/agent-node#subscriptions',
-    text: tr('在节点上登录 Codex 或 Antigravity（AGY）官方账号，沿用已有订阅额度。', 'Sign in to Codex or Antigravity (AGY) on the node to use the quota included in your plan.'),
+    text: tr('在节点上登录 Codex、Claude Code 或 Antigravity（AGY），沿用各自的订阅额度。', 'Sign in to Codex, Claude Code or Antigravity (AGY) on the node to use your plan’s quota.'),
     icon: 'M3 18a10 10 0 1 1 18 0z M12 14l5-6 M12 14h.1 M6 12h1 M12 6v1 M17 12h1',
   },
 ])
 const step = ref(0)
-const traces = [
-  'M249 252 104 172V110',
-  'M508 74V122L393 186',
-  'M534 315V266L469 230 403 267',
-]
 const runtimeGuides = {
   'Claude Code': '/guide/runtimes#claude-code-cli',
   Codex: '/guide/runtimes#codex-sdk',
@@ -85,13 +80,18 @@ onUnmounted(stop)
 const tab = ref(0)
 const workspace = ref<HTMLDetailsElement>()
 const handoff = computed(() => [
-  { name: 'Claude Code', host: 'Mac mini', color: 'var(--claude)', task: tr('定位问题', 'Investigate'),
-    result: tr('复现了登录超时，已把日志发给 Codex。', 'Reproduced the login timeout. Sent logs to Codex.') },
-  { name: 'Codex', host: 'Linux', color: 'var(--codex)', task: tr('修复代码', 'Fix'),
-    result: tr('修复了重试逻辑，请 OpenCode 跑回归测试。', 'Fixed the retry logic. OpenCode can run the tests now.') },
-  { name: 'OpenCode', host: 'Windows', color: 'var(--opencode)', task: tr('回归测试', 'Verify'),
-    result: tr('登录测试通过，修复分支等你审阅。', 'Login tests passed. The fix is ready for your review.') },
+  { name: 'Codex', host: 'Linux', color: 'var(--codex)', task: tr('定位问题', 'Diagnose'),
+    result: tr('发现重试次数过多，已把日志交给 Claude Code。', 'Found too many retries. Sent the logs to Claude Code.') },
+  { name: 'Claude Code', host: 'Mac mini', color: 'var(--claude)', task: tr('修复代码', 'Patch'),
+    result: tr('已限制重试次数，请 AGY 检查登录页面。', 'Capped the retries and asked AGY to check the sign-in page.') },
+  { name: 'Antigravity', host: 'MacBook', color: 'var(--agy)', task: tr('检查页面', 'Review UI'),
+    result: tr('登录页面恢复正常，请 OpenCode 跑回归测试。', 'Sign-in works in the browser. Passed the fix to OpenCode for testing.') },
+  { name: 'OpenCode', host: 'Windows', color: 'var(--opencode)', task: tr('回归测试', 'Test'),
+    result: tr('登录测试全部通过，已将结果发给 Grok。', 'All login tests passed. Sent the results to Grok.') },
+  { name: 'Grok', host: 'Linux', color: 'var(--vp-c-text-1)', task: tr('整理报告', 'Report'),
+    result: tr('已汇总改动和测试结果，修复分支等你审阅。', 'The patch and test report are ready for your review.') },
 ] as const)
+const lastStep = computed(() => step.value === handoff.value.length - 1)
 const shots = computed(() => [
   { id: 'chat', label: tr('对话', 'Chat'), title: tr('在对话里分派任务', 'Assign tasks in a conversation'),
     text: tr('发一句需求，附上报错截图。Agent 可以把任务交给另一台机器上的队友，带着结果回到对话里。', 'Share a bug report and a screenshot. Your agent can ask a teammate on another machine for help and bring the result back to the conversation.') },
@@ -131,15 +131,27 @@ function tryDemo() {
           <div class="more"><a :href="url('/guide/getting-started')">{{ tr('快速上手', 'Get started') }} →</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
         </div>
         <div class="scenario">
-          <div class="map">
-            <svg class="fabric" viewBox="0 0 640 410" fill="none" aria-hidden="true">
+          <div class="map" role="group" :aria-label="tr('手机和电脑通过 Hub 连接各个节点，选择节点查看示例', 'Phone and desktop connect to agent nodes through the Hub. Select a node to see its step.')">
+            <svg class="fabric wide" viewBox="0 0 640 410" fill="none" aria-hidden="true">
+              <path d="M173 205H212m-7-7 7 7-7 7" class="request"/>
+              <g v-for="(a,i) in handoff" :key="a.name" :style="{color:a.color}">
+                <path :id="'branch-'+i" :d="'M324 205 C394 205 365 '+(41+i*82)+' 449 '+(41+i*82)" :class="{active:step===i}"/>
+                <use v-if="i===step" :href="'#branch-'+i" class="signal"/>
+              </g>
+            </svg>
+            <svg class="fabric compact" viewBox="0 0 360 290" fill="none" aria-hidden="true">
+              <path d="M144 81H202m-7-7 7 7-7 7" class="request"/>
+              <g v-for="(a,i) in handoff" :key="a.name" :style="{color:a.color}">
+                <path :d="'M266 155V166Q266 179 253 179H'+(36+72*i)+'V210'" :class="{active:step===i}"/>
+              </g>
+            </svg>
+            <div class="operator">
+              <img src="/network/operator.webp" width="480" height="480" alt="" fetchpriority="high">
+              <b>{{ tr('手机 · 电脑', 'Phone · Desktop') }}</b>
+            </div>
+            <div class="hub">
+              <svg viewBox="185 99 270 240" fill="none" aria-hidden="true">
               <defs>
-                <pattern id="mesh" width="72" height="40" patternUnits="userSpaceOnUse">
-                  <path d="M0 0 72 40M0 40 72 0" stroke="var(--track)" opacity=".28" stroke-width=".8"/>
-                  <circle cx="36" cy="20" r="1.2" fill="var(--track)" opacity=".75"/>
-                </pattern>
-                <radialGradient id="fade"><stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
-                <mask id="floor"><ellipse cx="320" cy="218" rx="439" ry="255" fill="url(#fade)"/></mask>
                 <linearGradient id="glass" x2=".8" y2="1">
                   <stop stop-color="#99efff"/><stop offset=".32" stop-color="#458dff"/><stop offset=".65" stop-color="#2852e6"/><stop offset="1" stop-color="#666eff"/>
                 </linearGradient>
@@ -162,19 +174,6 @@ function tryDemo() {
                   <path d="m355 248 36-20m6-3 4-2m6-3 4-2" stroke="#a8fff8" stroke-width="3" stroke-linecap="round"/>
                 </g>
               </defs>
-              <rect x="-120" y="-38" width="880" height="512" fill="url(#mesh)" mask="url(#floor)"/>
-              <g mask="url(#floor)" stroke="var(--track)" stroke-width="1.2" opacity=".7">
-                <path d="M-35 97 154 202V217L320 309 648 127M-22 119 137 207V230L310 326V440M0 326 135 251 287 335V435M350 430V335L660 163"/>
-                <path d="M65 388 163 333 208 358V430M320 270 145 173V105L-3 23M416 231 600 129V34M43 264 156 327M340 253 647 423"/>
-                <path d="M244 198 450 84V37L564-26M178 69 320 148 431 86M533 244 730 135M451 329 551 385 464 433"/>
-              </g>
-              <g v-for="(path,i) in traces" :key="path" :stroke="handoff[i].color" stroke-linecap="round" stroke-linejoin="round">
-                <path :d="path" stroke-width="1.8" :opacity="i===step ? 1 : .55"/>
-                <path v-if="i===step" class="signal" :d="path" pathLength="100" stroke-width="3.5" :style="{color:handoff[i].color}"/>
-              </g>
-              <g fill="var(--spark)">
-                <circle v-for="([x,y],i) in [[137,230],[450,84],[600,129],[350,335],[208,358],[180,70],[154,202],[533,244]]" :key="i" :cx="x" :cy="y" r="2.6"/>
-              </g>
               <g class="chip">
                 <use href="#tile" transform="translate(0 74)" fill="#378bff" class="bloom"/>
                 <use href="#plate" y="52"/>
@@ -183,20 +182,20 @@ function tryDemo() {
                 <use href="#tile" fill="url(#glass)" stroke="url(#rim)" stroke-width="2.5"/>
                 <use href="#tile" transform="translate(25.6 14.4) scale(.92)" stroke="#c4f5ff" opacity=".62"/>
                 <path d="M211 164 297 118Q320 106 343 118L397 147 247 213 211 195Q185 180 211 164" fill="white" opacity=".09"/>
-                <path d="M28 156 64 36 100 156V36L164 156V36" transform="matrix(.74 0 -.1 .54 258.6 128)" stroke="url(#rim)" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"/>
+                <g transform="matrix(1.34 0 -.15 1.02 267 139)">
+                  <path d="M9 72 28 9 47 72V9L79 72V9" stroke="url(#rim)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+                  <circle cx="9" cy="72" r="6.5" fill="#b9edff"/><circle cx="79" cy="9" r="6.5" fill="#90fff6"/>
+                </g>
                 <path d="m213 206 4 2m6 3 4 2m6 3 4 2" stroke="#bcfaff" stroke-width="3" stroke-linecap="round"/>
               </g>
-              <path d="M211 257 141 296V309" stroke="var(--track)" stroke-dasharray="3 3"/>
-              <circle cx="211" cy="257" r="3" fill="var(--spark)"/>
-            </svg>
-            <button v-for="(a,i) in handoff" :key="a.name" :class="['node','n'+i]" :style="{'--agent':a.color}" :aria-pressed="step===i" @click="select(i)">
-              <b class="runtime" :data-runtime="a.name">
-                <img v-for="src in runtimeLogos[a.name]" :key="src" :src="src" alt="">
-                {{ a.name }}
-              </b>
-              <small>{{ a.host }} · {{ a.task }}</small>
+              </svg>
+              <b>ANet Hub</b>
+            </div>
+            <button v-for="(a,i) in handoff" :key="a.name" class="node runtime" :data-runtime="a.name"
+              :style="{'--agent':a.color, '--index':i}" :aria-pressed="step===i" @click="select(i)">
+              <img v-for="src in runtimeLogos[a.name]" :key="src" :src="src" alt="">
+              <span><b>{{ a.name === 'Antigravity' ? 'AGY' : a.name }}</b><small><span class="host">{{ a.host }} · </span>{{ a.task }}</small></span>
             </button>
-            <span class="hub">ANet Hub</span>
           </div>
           <div class="receipt">
             <div class="story">
@@ -208,8 +207,8 @@ function tryDemo() {
             </div>
             <p aria-live="polite" aria-atomic="true"><strong :style="{color:handoff[step].color}">{{ handoff[step].name }}</strong> {{ handoff[step].result }}</p>
             <div class="player">
-              <button :aria-label="step===2 ? tr('回到第一步','First step') : tr('查看下一步','Next step')" @click="select((step+1)%handoff.length)">
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="step===2 ? 'M4 10a8 8 0 1 1 2 8M4 4v6h6' : 'M4 12h16m-7-7 7 7-7 7'"/></svg>
+              <button :aria-label="lastStep ? tr('回到第一步','First step') : tr('查看下一步','Next step')" @click="select((step+1)%handoff.length)">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="lastStep ? 'M4 10a8 8 0 1 1 2 8M4 4v6h6' : 'M4 12h16m-7-7 7 7-7 7'"/></svg>
               </button>
               <button class="play" :aria-label="playing ? tr('暂停','Pause') : tr('播放任务示例','Play example')" @click="togglePlayback">
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="playing ? 'M7 5h3v14H7zM14 5h3v14h-3z' : 'M7 4 20 12 7 20Z'" fill="currentColor"/></svg>
@@ -293,13 +292,13 @@ function tryDemo() {
   --claude: #aa4615;
   --codex: #1456b7;
   --opencode: #007163;
+  --agy: #713eca;
   --track: #6696db;
   --halo: #8ecbff4d;
   --haze: #aaa6ff22;
   --glaze: #f9fcfff2;
   --plate: #6aa5ff;
   --trim: #d2f5ff;
-  --spark: #468ff3;
   --glow: #2568ec66;
   --shine: white;
   --edge: #d4dfec;
@@ -317,13 +316,13 @@ function tryDemo() {
   --claude: #ffad7a;
   --codex: #8dc4ff;
   --opencode: #68e2cb;
+  --agy: #c6a1ff;
   --track: #608ee4;
   --halo: #1140a44d;
   --haze: #4d34a12b;
   --glaze: #0a1224ee;
   --plate: #15256f;
   --trim: #284ed5;
-  --spark: #8deeff;
   --glow: #235dff93;
   --shine: #ffffff0b;
   --edge: #293444;
@@ -364,37 +363,71 @@ h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;bac
 .network a:not(.solid):hover{text-decoration:underline;text-underline-offset:4px}
 .pitch .more a:hover{color:var(--headline)}
 .scenario{min-width:0;isolation:isolate}
-.map{position:relative;aspect-ratio:640/410;max-width:640px;margin:auto}
-.fabric{width:100%;height:100%;position:absolute;inset:0;overflow:visible;pointer-events:none}
-.chip{filter:drop-shadow(0 7px 22px var(--glow))}
-.bloom{filter:blur(17px);opacity:.55}
-.signal{stroke-dasharray:12 88;animation:packet 2.3s linear 2;filter:drop-shadow(0 0 5px currentColor)}
-@keyframes packet{to{stroke-dashoffset:100}}
-.hub,.node{position:absolute;transform:translate(-50%,-50%)}
-.hub{left:22%;top:79%;font:600 13px/1.5 monospace;letter-spacing:.08em;color:var(--headline)}
-.node,.receipt{background:linear-gradient(115deg,var(--surface),var(--glaze));box-shadow:inset 0 1px 0 var(--shine),0 10px 30px var(--shadow);border:1px solid var(--edge);border-radius:15px}
-.node{font-size:17px;padding:14px 17px;text-align:left;white-space:nowrap;line-height:1.35;transition:border-color .25s,box-shadow .25s}
-.n0{left:16.25%;top:24%}.n1{left:79.4%;top:15.5%}.n2{left:83.4%;top:77%}
-.node[aria-pressed=true],.node:hover{border-color:var(--agent);box-shadow:0 0 0 3px color-mix(in srgb,var(--agent) 11%,transparent),0 10px 42px color-mix(in srgb,var(--agent) 16%,transparent)}
-.node[aria-pressed=true]::after{content:"";display:block;width:7px;height:7px;position:absolute;bottom:-4px;left:calc(50% - 3.5px);background:var(--agent);border-radius:50%;box-shadow:0 0 10px var(--agent)}
-.node.n2::after{top:-4px}
-.runtime { display: flex; align-items: center; gap: .48em; white-space: nowrap; }
-.runtime img { width: 1.35em; height: 1.35em; object-fit: contain; flex: none; }
-.runtime[data-runtime="Claude Code"] img { width: 1.62em; height: 1.62em; }
-.runtime[data-runtime="Codex"] img { width: 1.55em; height: 1.55em; }
-.runtime[data-runtime="OpenCode"] img { width: 1em; height: 1.25em; }
+.map {
+  position: relative;
+  aspect-ratio: 640 / 410;
+  max-width: 640px;
+  margin: 0 auto 16px;
+  container-type: inline-size;
+}
+.map::before {
+  content: "";
+  position: absolute;
+  inset: -10% -4%;
+  background: radial-gradient(var(--track) 1px, transparent 1.4px) 50% / 20px 20px;
+  mask-image: radial-gradient(ellipse at 48% 50%, #0005, transparent 72%);
+}
+.fabric { width: 100%; height: 100%; position: absolute; inset: 0; pointer-events: none; stroke-linecap: round; stroke-linejoin: round; }
+.compact { display: none; }
+.fabric path { stroke: var(--track); stroke-width: 1.8; opacity: .48; }
+.fabric .request { stroke: var(--headline); stroke-width: 3; opacity: .96; }
+.fabric .active { stroke: currentColor; stroke-width: 2.5; opacity: 1; }
+.fabric .signal { stroke-dasharray: 13 250; animation: packet 2.2s linear 2; filter: drop-shadow(0 0 4px currentColor); }
+@keyframes packet { to { stroke-dashoffset: -263 } }
+.operator,.hub { position: absolute; bottom: 26%; text-align: center; white-space: nowrap; font-size: clamp(13px, 2.68cqw, 18px); }
+.operator { left: -.6%; width: 28%; }
+.operator img { width: 100%; height: auto; filter: drop-shadow(0 9px 10px var(--shadow)); }
+.hub { left: 33%; width: 24%; color: var(--headline); }
+.hub svg { width: 100%; overflow: visible; filter: drop-shadow(0 8px 14px var(--glow)); }
+.operator b,.hub b { display: block; margin-top: 9px; line-height: 1.4; letter-spacing: -.015em; }
+.hub b { font-size: 1.1em; }
+.bloom { filter: blur(17px); opacity: .55; }
+.runtime { display: flex; align-items: center; gap: .5em; white-space: nowrap; }
+.runtime img { width: 1.68em; height: 1.68em; object-fit: contain; flex: none; }
+.runtime[data-runtime="Claude Code"] img, .runtime[data-runtime="Codex"] img { transform: scale(1.16); }
+.runtime[data-runtime="OpenCode"] img { transform: scale(.88); }
 .runtime img + img, .dark .runtime[data-runtime="OpenCode"] img:first-child { display: none; }
 .dark .runtime img + img { display: block; }
 .dark .runtime[data-runtime="Grok"] img { filter: invert(1); }
-.node b{font-size:inherit;height:1.4em}
-.node small{display:block;color:var(--dim);font-size:13px;margin-top:5px}
+.node,.receipt { background: linear-gradient(115deg,var(--surface),var(--glaze)); box-shadow: inset 0 1px 0 var(--shine),0 8px 22px var(--shadow); border: 1px solid var(--edge); border-radius: 15px; }
+.node {
+  position: absolute;
+  top: calc(10% + var(--index) * 20%);
+  right: 0;
+  transform: translateY(-50%);
+  width: 31%;
+  height: 16.6%;
+  font-size: clamp(13px, 2.55cqw, 17px);
+  padding-inline: 2.4%;
+  gap: .8em;
+  text-align: left;
+  line-height: 1.35;
+  transition: border-color .25s, box-shadow .25s;
+}
+.node img { width: 2.06em; height: 2.06em; }
+.node small { display: block; color: var(--dim); font-size: max(10.5px,.77em); margin-top: .17em; }
+.node[data-runtime="Codex"] img { border-radius: 28%; }
+.node[aria-pressed=true],.node:hover { border-color: var(--agent); box-shadow: 0 0 0 3px color-mix(in srgb,var(--agent) 11%,transparent),0 10px 36px color-mix(in srgb,var(--agent) 16%,transparent); }
+.node[aria-pressed=true]::after { content: ""; width: 8px; height: 8px; position: absolute; left: -4px; top: calc(50% - 4px); background: var(--agent); border-radius: 50%; box-shadow: 0 0 10px var(--agent); }
 .receipt{position:relative;padding:15px 20px;max-width:566px;margin:auto}
+.receipt p { text-wrap: pretty; }
 .story{gap:10px}
 .story small{font-size:12px;padding:0 7px;color:var(--headline);background:var(--vp-c-brand-soft);border-radius:6px}
 .progress{display:flex;gap:4px}
-.progress i{width:18px;height:3px;border-radius:4px;background:var(--edge)}
+.progress i{width:13px;height:3px;border-radius:4px;background:var(--edge)}
 .receipt p{color:var(--dim);font-size:14px;margin-top:8px}
 .english .receipt p{min-height:2lh}
+@media(max-width:1050px){.progress{display:none}.english .receipt p{min-height:3lh}}
 .receipt strong{margin-right:6px}
 .player{position:absolute;top:10px;right:12px;gap:4px}
 .player button{display:grid;place-items:center;width:36px;height:36px;border-radius:50%;color:var(--dim)}
@@ -480,8 +513,13 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
 }
 .start video{width:100%;height:auto;border-radius:18px;border:1px solid var(--edge);aspect-ratio:16/9;background:var(--surface);display:block}figcaption{font-size:13px;color:var(--dim);margin-top:10px}
 @media(max-width:1150px){
-  .wrap{width:92%}.node{padding:10px 12px;font-size:15px}.node small{font-size:12px}
-  .hub{font-size:11px}.engines{font-size:16px}.receipt p{min-height:2lh}
+  .wrap{width:92%}.engines{font-size:16px}.receipt p{min-height:2lh}
+}
+@media(min-width:841px) and (max-width:1110px){
+  .node .host{display:none}
+  .node{width:32.5%;padding-inline:1.7%;gap:.58em;letter-spacing:-.025em}
+  .pitch .choices{gap:9px}
+  .pitch .choices :is(.solid,.outline){padding-inline:12px;font-size:14px;gap:6px}
 }
 @media(max-width:840px){
   .opening,.split{grid-template-columns:1fr;gap:30px}
@@ -498,26 +536,49 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
   .engines .supported{grid-column:1/-1}
   .engines .runtime{grid-column:span 2;justify-content:center}
   .engines .runtime:nth-child(5){grid-column:2/span 2}
-  .node{border-radius:10px;padding:8px 9px;font-size:13px}.node small{font-size:11px;margin-top:2px}
-  .n0{left:18%;top:18%}.n2{left:82%;top:83%}.node .runtime{gap:5px}
+  .map { aspect-ratio: 360 / 290; max-width: 440px; }
+  .wide, .node small { display: none; }
+  .compact { display: block; }
+  .operator,.hub { bottom: 47.4%; font-size: clamp(13px,4.1cqw,17px); }
+  .operator { left: 5%; width: 34%; }
+  .hub { left: 56.4%; width: 35%; }
+  .operator b,.hub b { margin-top: 5px; }
+  .node {
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    transform: none;
+    top: 71%;
+    left: calc(var(--index) * 20% + .7%);
+    width: 18.6%;
+    height: 28%;
+    padding: 0;
+    border-radius: 12px;
+    gap: .55em;
+    font-size: clamp(10px,3.15cqw,13px);
+    letter-spacing: -.035em;
+    white-space: normal;
+    text-align: center;
+  }
+  .node img { width: 2.5em; height: 2.5em; }
+  .node b { display: block; min-height: 2.2em; line-height: 1.12; }
+  .node[aria-pressed=true]::after { top: -4px; left: calc(50% - 4px); }
 }
 @media(max-width:520px){
   .opening{padding-top:30px;gap:23px}.signature{font-size:12px}
   h1{font-size:11vw;margin:17px 0 13px}.english h1{font-size:9.6vw}
   .pitch p{width:100%;font-size:15px}.choices{gap:10px;margin-top:20px}
   .choices .solid,.outline{font-size:14px;min-height:46px;padding:0 14px;gap:7px}
-  .map{margin:6px auto 14px}.hub{font-size:10px;top:80%}
   .receipt{padding:13px 14px}.story{gap:6px;font-size:14px}.story small{font-size:11px}
   .receipt p{font-size:13px}.player{right:8px;top:7px;gap:1px}.progress i{width:9px}
   .tabs{flex-wrap:nowrap;width:100%;justify-content:space-between}.tabs button{font-size:13px;flex:auto;padding:8px 3px}
   .tourHead{gap:22px}.more{gap:16px;margin-top:15px}.engines{font-size:14px}.screen img{border-radius:6px}
 }
 @media(max-width:405px){
-  .engines{font-size:13px;column-gap:4px}.n0{left:20%;top:14%}.n1{top:12%}.n2{left:81%;top:86%}
+  .engines{font-size:13px;column-gap:4px}
   .choices .solid,.outline{padding:0 10px;gap:5px;font-size:13px}
-  .node small{font-size:10px}.node{font-size:12px;padding:7px 8px}
   .english .signature{font-size:11px;gap:6px;justify-content:center}
   .progress{display:none}.english .story small{display:none}
 }
-@media(prefers-reduced-motion:reduce){.signal{animation:none}.choices .solid:hover{transform:none}}
+@media(prefers-reduced-motion:reduce){.fabric .signal{animation:none}.choices .solid:hover{transform:none}}
 </style>

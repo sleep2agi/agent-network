@@ -6,7 +6,7 @@ title: Agent Network
 hero:
   name: Agent Network
   text: 企业级多 Agent 协作网络
-  tagline: 把电脑和服务器上的 Agent 连起来。从手机发出一条任务，让它们分工写代码、跑测试，把结果发回同一段对话。
+  tagline: 在手机或电脑上发任务。Hub 把任务交给不同机器上的 Agent，写代码、跑测试，再把结果送回同一个对话。
 ---
 
 <script setup>
