@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -24,8 +24,15 @@ describe("OpenCode V2 native provider passthrough", () => {
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { mode: 0o700 });
     try {
+      const legacy = {
+        package: "@opencode/ai/providers/openai-compatible/responses",
+        settings: { baseURL: "https://gateway.example/v1" },
+        env: ["DEEPSEEK_API_KEY"],
+        models: { sample: { name: "Sample" } },
+      };
       writeConfig(dir, {
         providers: {
+          legacy,
           deepseek: {
             name: "DeepSeek",
             env: ["DEEPSEEK_API_KEY"],
@@ -49,6 +56,9 @@ describe("OpenCode V2 native provider passthrough", () => {
       expect(child.ANET_NODE_MARKER).toBeUndefined();
       expect(child.OTHER_API_KEY).toBeUndefined();
       const inline = JSON.parse(child.OPENCODE_CONFIG_CONTENT!);
+      expect(inline.providers.legacy).toEqual({ ...legacy, package: "@opencode/ai/providers/openai/responses" });
+      const saved = JSON.parse(readFileSync(join(dir, ".config", "opencode", "opencode.json"), "utf8"));
+      expect(saved.providers.legacy).toEqual(legacy);
       expect(inline.providers.deepseek.env).toEqual(["DEEPSEEK_API_KEY"]);
       expect(inline.model).toBe("deepseek/deepseek-v4-flash");
       expect(child.OPENCODE_CONFIG_CONTENT).not.toContain(SECRET);

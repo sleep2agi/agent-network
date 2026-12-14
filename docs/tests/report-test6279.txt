@@ -1,0 +1,37 @@
+ANet #6279 | OpenCode V2 Hub Provider routing | 2026-12-14
+
+Base d27982f61b543d061a5ea76dab9387ed079266d8
+Docker, isolated HOME, network none, loopback SSE stub, disposable credentials.
+Real OpenCode Linux x64 CLIs 2.0.22 (ANet pin) and 2.5.1 (comparison).
+No production profile, cloud account, live provider or published artifact used.
+
+Before the change, the pinned CLI failed to load the compatible Responses
+subpath before sending any request. An unversioned Messages root produced
+POST /message/messages and the versioned test gateway rejected it.
+
+Exercise mapHubProviderToOpenCodeV2Custom, upsertCustomProvider and
+wireOpenCodeV2NativeProviders, then pass the wired child environment to
+opencode run --standalone -m demo-<case>/sample 'Reply OK'.
+The stub verifies the selected model, synthetic credential and streaming
+request, and emits a unique text delta for each case.
+
+case      configured suffix   observed POST                2.0.22   2.5.1
+chat      /chat/v1            /chat/v1/chat/completions     PASS     PASS
+response  /response/v1        /response/v1/responses        PASS     PASS
+message   /message            /message/v1/messages          PASS     PASS
+standard  /standard/v1/       /standard/v1/messages         PASS     PASS
+legacy    /legacy/v1          /legacy/v1/responses          PASS     PASS
+
+All ten runs exited 0 and returned the expected case-specific text. Legacy
+used the old compatible Responses spelling. Startup left the stored config
+byte-identical and excluded credential values from the inline JSON.
+
+From agent-node inside Docker, run bun test against the three files in
+src/runtime named opencode-v2-custom-provider.test.ts,
+opencode-v2-native-provider.test.ts and opencode-v2-provider-dispatch.test.ts.
+20 passed, 0 failed, 323 assertions.
+
+Server relay integration in an isolated Docker workspace
+bun test src/opencode-v2-provider-relay-http.test.ts
+10 passed, 0 failed, 265 assertions. The relay test checks all three
+returned adapters and base URLs again in the wired inline document.

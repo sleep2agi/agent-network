@@ -12,7 +12,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isReservedEnvKey } from "../shared/reserved-env";
-import { OPENCODE_V2_NATIVE_PACKAGES } from "./opencode-v2-native-packages";
+import { LEGACY_COMPAT_RESPONSES, OPENCODE_RESPONSES, OPENCODE_V2_NATIVE_PACKAGES } from "./opencode-v2-native-packages";
 
 const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -245,7 +245,11 @@ export function wireOpenCodeV2NativeProviders(
     for (const [name, value] of resolvedCredentials) {
       childEnv[name] = value;
     }
-    wiredProvidersObj[providerId] = raw;
+    // Only translate the legacy adapter at launch. Keep the original
+    // document, custom endpoints, model IDs and credential references intact.
+    wiredProvidersObj[providerId] = raw.package === LEGACY_COMPAT_RESPONSES
+      ? { ...raw, package: OPENCODE_RESPONSES }
+      : raw;
     wiredProviders.push(providerId);
   }
 
