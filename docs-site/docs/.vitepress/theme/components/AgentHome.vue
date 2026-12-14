@@ -51,7 +51,7 @@ const capabilities = computed(() => [
 ])
 const step = ref(0)
 const traces = [
-  'M104 110V172L249 252',
+  'M249 252 104 172V110',
   'M508 74V122L393 186',
   'M534 315V266L469 230 403 267',
 ]
@@ -183,7 +183,7 @@ function tryDemo() {
                 <use href="#tile" fill="url(#glass)" stroke="url(#rim)" stroke-width="2.5"/>
                 <use href="#tile" transform="translate(25.6 14.4) scale(.92)" stroke="#c4f5ff" opacity=".62"/>
                 <path d="M211 164 297 118Q320 106 343 118L397 147 247 213 211 195Q185 180 211 164" fill="white" opacity=".09"/>
-                <path d="M28 156 64 36 100 156V36L164 156V36" transform="matrix(.69 .37 -.69 .37 320 108)" stroke="url(#rim)" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M28 156 64 36 100 156V36L164 156V36" transform="matrix(.74 0 -.1 .54 258.6 128)" stroke="url(#rim)" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"/>
                 <path d="m213 206 4 2m6 3 4 2m6 3 4 2" stroke="#bcfaff" stroke-width="3" stroke-linecap="round"/>
               </g>
               <path d="M211 257 141 296V309" stroke="var(--track)" stroke-dasharray="3 3"/>
@@ -209,10 +209,10 @@ function tryDemo() {
             <p aria-live="polite" aria-atomic="true"><strong :style="{color:handoff[step].color}">{{ handoff[step].name }}</strong> {{ handoff[step].result }}</p>
             <div class="player">
               <button :aria-label="step===2 ? tr('回到第一步','First step') : tr('查看下一步','Next step')" @click="select((step+1)%handoff.length)">
-                <svg viewBox="0 0 24 24"><path :d="step===2 ? 'M4 10a8 8 0 1 1 2 8M4 4v6h6' : 'M4 12h16m-7-7 7 7-7 7'"/></svg>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="step===2 ? 'M4 10a8 8 0 1 1 2 8M4 4v6h6' : 'M4 12h16m-7-7 7 7-7 7'"/></svg>
               </button>
               <button class="play" :aria-label="playing ? tr('暂停','Pause') : tr('播放任务示例','Play example')" @click="togglePlayback">
-                <svg viewBox="0 0 24 24"><path :d="playing ? 'M7 5h3v14H7zM14 5h3v14h-3z' : 'M7 4 20 12 7 20Z'" fill="currentColor"/></svg>
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="playing ? 'M7 5h3v14H7zM14 5h3v14h-3z' : 'M7 4 20 12 7 20Z'" fill="currentColor"/></svg>
               </button>
             </div>
           </div>
@@ -347,6 +347,8 @@ function tryDemo() {
 .signature i{height:12px;width:1px;background:var(--edge)}
 .signature span{width:7px;height:7px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 4px color-mix(in srgb,var(--teal) 11%,transparent)}
 h1{margin:23px 0 22px;font-size:clamp(42px,4.83vw,73px);font-weight:760;letter-spacing:-.035em;line-height:1.16}
+.network:not(.english) h1{-webkit-text-stroke:.008em}
+.network:not(.english) h1 em{-webkit-text-stroke:0}
 .english h1{font-size:clamp(39px,4.45vw,64px);letter-spacing:-.055em;line-height:1.06}
 h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;background:linear-gradient(112deg,var(--headline) 4%,var(--teal) 96%);background-clip:text;color:transparent}
 .pitch p,.split p,.tour>p{font-size:17px;line-height:1.8;color:var(--dim);max-width:28em;text-wrap:pretty}
@@ -497,7 +499,7 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
   .engines .runtime{grid-column:span 2;justify-content:center}
   .engines .runtime:nth-child(5){grid-column:2/span 2}
   .node{border-radius:10px;padding:8px 9px;font-size:13px}.node small{font-size:11px;margin-top:2px}
-  .n0{left:18%}.n2{left:81%}.node .runtime{gap:5px}
+  .n0{left:18%;top:18%}.n2{left:82%;top:83%}.node .runtime{gap:5px}
 }
 @media(max-width:520px){
   .opening{padding-top:30px;gap:23px}.signature{font-size:12px}
@@ -511,7 +513,8 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
   .tourHead{gap:22px}.more{gap:16px;margin-top:15px}.engines{font-size:14px}.screen img{border-radius:6px}
 }
 @media(max-width:405px){
-  .engines{font-size:13px;column-gap:4px}.n0{left:20%;top:17%}.n1{top:12%}.n2{left:80%;top:82%}
+  .engines{font-size:13px;column-gap:4px}.n0{left:20%;top:14%}.n1{top:12%}.n2{left:81%;top:86%}
+  .choices .solid,.outline{padding:0 10px;gap:5px;font-size:13px}
   .node small{font-size:10px}.node{font-size:12px;padding:7px 8px}
   .english .signature{font-size:11px;gap:6px;justify-content:center}
   .progress{display:none}.english .story small{display:none}
