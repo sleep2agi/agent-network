@@ -133,7 +133,7 @@ function tryDemo() {
         <div class="scenario">
           <div class="map" role="group" :aria-label="tr('手机和电脑通过 Hub 连接各个节点，选择节点查看示例', 'Phone and desktop connect to agent nodes through the Hub. Select a node to see its step.')">
             <svg class="fabric wide" viewBox="0 0 640 410" fill="none" aria-hidden="true">
-              <path d="M165 205H219m-7-7 7 7-7 7" class="request"/>
+              <path d="M173 205H212m-7-7 7 7-7 7" class="request"/>
               <g v-for="(a,i) in handoff" :key="a.name" :style="{color:a.color}">
                 <path :id="'branch-'+i" :d="'M324 205 C394 205 365 '+(41+i*82)+' 449 '+(41+i*82)" :class="{active:step===i}"/>
                 <use v-if="i===step" :href="'#branch-'+i" class="signal"/>
@@ -182,7 +182,7 @@ function tryDemo() {
                 <use href="#tile" fill="url(#glass)" stroke="url(#rim)" stroke-width="2.5"/>
                 <use href="#tile" transform="translate(25.6 14.4) scale(.92)" stroke="#c4f5ff" opacity=".62"/>
                 <path d="M211 164 297 118Q320 106 343 118L397 147 247 213 211 195Q185 180 211 164" fill="white" opacity=".09"/>
-                <g transform="matrix(1.54 0 -.18 1.18 260 132)">
+                <g transform="matrix(1.34 0 -.15 1.02 267 139)">
                   <path d="M9 72 28 9 47 72V9L79 72V9" stroke="url(#rim)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
                   <circle cx="9" cy="72" r="6.5" fill="#b9edff"/><circle cx="79" cy="9" r="6.5" fill="#90fff6"/>
                 </g>
@@ -194,7 +194,7 @@ function tryDemo() {
             <button v-for="(a,i) in handoff" :key="a.name" class="node runtime" :data-runtime="a.name"
               :style="{'--agent':a.color, '--index':i}" :aria-pressed="step===i" @click="select(i)">
               <img v-for="src in runtimeLogos[a.name]" :key="src" :src="src" alt="">
-              <span><b>{{ a.name === 'Antigravity' ? 'AGY' : a.name }}</b><small>{{ a.host }} · {{ a.task }}</small></span>
+              <span><b>{{ a.name === 'Antigravity' ? 'AGY' : a.name }}</b><small><span class="host">{{ a.host }} · </span>{{ a.task }}</small></span>
             </button>
           </div>
           <div class="receipt">
@@ -416,9 +416,11 @@ h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;bac
 }
 .node img { width: 2.06em; height: 2.06em; }
 .node small { display: block; color: var(--dim); font-size: max(10.5px,.77em); margin-top: .17em; }
+.node[data-runtime="Codex"] img { border-radius: 28%; }
 .node[aria-pressed=true],.node:hover { border-color: var(--agent); box-shadow: 0 0 0 3px color-mix(in srgb,var(--agent) 11%,transparent),0 10px 36px color-mix(in srgb,var(--agent) 16%,transparent); }
 .node[aria-pressed=true]::after { content: ""; width: 8px; height: 8px; position: absolute; left: -4px; top: calc(50% - 4px); background: var(--agent); border-radius: 50%; box-shadow: 0 0 10px var(--agent); }
 .receipt{position:relative;padding:15px 20px;max-width:566px;margin:auto}
+.receipt p { text-wrap: pretty; }
 .story{gap:10px}
 .story small{font-size:12px;padding:0 7px;color:var(--headline);background:var(--vp-c-brand-soft);border-radius:6px}
 .progress{display:flex;gap:4px}
@@ -512,6 +514,12 @@ summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:cent
 .start video{width:100%;height:auto;border-radius:18px;border:1px solid var(--edge);aspect-ratio:16/9;background:var(--surface);display:block}figcaption{font-size:13px;color:var(--dim);margin-top:10px}
 @media(max-width:1150px){
   .wrap{width:92%}.engines{font-size:16px}.receipt p{min-height:2lh}
+}
+@media(min-width:841px) and (max-width:1110px){
+  .node .host{display:none}
+  .node{width:32.5%;padding-inline:1.7%;gap:.58em;letter-spacing:-.025em}
+  .pitch .choices{gap:9px}
+  .pitch .choices :is(.solid,.outline){padding-inline:12px;font-size:14px;gap:6px}
 }
 @media(max-width:840px){
   .opening,.split{grid-template-columns:1fr;gap:30px}
