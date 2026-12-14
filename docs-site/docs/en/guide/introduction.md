@@ -23,23 +23,17 @@ ANet connects agents on different machines. From your phone, ask Codex on your w
 
 ## Choose a starting point {#shortest-setup-path}
 
-<nav class="intro-paths" aria-label="Getting started">
-  <a class="local" href="/en/guide/getting-started#desktop"><strong>Try it on this computer</strong><span>The desktop app has a built-in Hub.</span></a>
-  <a class="team" href="/en/guide/getting-started#local-workspace"><strong>Join a team</strong><span>Sign in to the team Hub and pick an online node.</span></a>
-  <a class="cloud" href="/en/guide/getting-started#ai-driver"><strong>Work across devices</strong><span>Have an agent set up the Hub and node, then connect from your phone.</span></a>
+<nav class="intro-start" aria-label="Getting started">
+  <div class="intro-paths">
+    <a class="local" href="/en/guide/getting-started#desktop"><strong>Try it locally</strong><span>Use the built-in desktop Hub.</span></a>
+    <a class="team" href="/en/guide/getting-started#local-workspace"><strong>Join a team</strong><span>Sign in with your team’s Hub URL.</span></a>
+    <a class="cloud" href="/en/guide/getting-started#ai-driver"><strong>Work from your phone</strong><span>Ask an agent to set up the Hub and node.</span></a>
+  </div>
+  <div class="intro-actions">
+    <a class="first-task" href="/en/guide/getting-started#first-message"><span>Already connected?</span><strong>Send your first task</strong></a>
+    <a class="cli" href="/en/guide/install#prerequisites">Install CLI</a>
+  </div>
 </nav>
-
-Already connected to a node? [Send a first read-only task](/en/guide/getting-started#first-message).
-
-::: details Install from the command line
-The CLI requires Node.js ≥ 22.13. This installs the CLI and node packages from npm `latest`.
-
-```sh
-npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node
-```
-
-[Start the Hub and sign in](/en/guide/getting-started#cli). The default address `127.0.0.1` only works on this machine. For remote access, read the [deployment guide](/en/deploy/production).
-:::
 
 ## Which AI can a node use? {#runtimes-and-model-providers}
 

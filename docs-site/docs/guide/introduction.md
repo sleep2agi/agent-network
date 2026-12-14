@@ -23,23 +23,17 @@ ANet 把不同机器上的 Agent 连到同一个网络。即使人在路上，�
 
 ## 从哪里开始 {#最短上手路径}
 
-<nav class="intro-paths" aria-label="选择上手方式">
-  <a class="local" href="/guide/getting-started#desktop"><strong>先在电脑上试试</strong><span>桌面端内置 Hub，不用买服务器。</span></a>
-  <a class="team" href="/guide/getting-started#local-workspace"><strong>加入已有团队</strong><span>用团队的 Hub 地址登录，选择在线节点。</span></a>
-  <a class="cloud" href="/guide/getting-started#ai-driver"><strong>用手机指挥电脑</strong><span>让 Agent 部署 Hub、创建节点，再用手机连接。</span></a>
+<nav class="intro-start" aria-label="选择上手方式">
+  <div class="intro-paths">
+    <a class="local" href="/guide/getting-started#desktop"><strong>在本机试用</strong><span>使用桌面端内置的 Hub。</span></a>
+    <a class="team" href="/guide/getting-started#local-workspace"><strong>加入团队</strong><span>用团队的 Hub 地址登录。</span></a>
+    <a class="cloud" href="/guide/getting-started#ai-driver"><strong>用手机远程操作</strong><span>让 Agent 部署 Hub、建节点。</span></a>
+  </div>
+  <div class="intro-actions">
+    <a class="first-task" href="/guide/getting-started#first-message"><span>节点已在线？</span><strong>发送第一条任务</strong></a>
+    <a class="cli" href="/guide/install#prerequisites">命令行安装</a>
+  </div>
 </nav>
-
-已经有客户端和在线节点？直接[发送第一条只读任务](/guide/getting-started#first-message)。
-
-::: details 用命令行安装
-命令行需要 Node.js ≥ 22.13。下面安装 npm `latest` 通道的 CLI 和节点程序。
-
-```sh
-npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node
-```
-
-按[命令行指南](/guide/getting-started#cli)启动 Hub 并登录。默认地址 `127.0.0.1` 仅本机可用。让其他设备接入前，先看[部署指南](/deploy/production)。
-:::
 
 ## 节点上用哪个 AI？ {#runtime-与模型供应商}
 
