@@ -13,36 +13,43 @@ outline: [2, 3]
 
 # Your First Node in 10 Minutes
 
-Ask an agent to find the tests in your project and tell you how to run them. Choose one setup path.
+Ask an agent to find your project’s tests and tell you how to run them. Choose one setup path.
 
-<div class="start-paths" id="start">
-  <a href="#desktop"><strong>Desktop app</strong><span>Start with the built-in Hub</span></a>
-  <a href="#cli"><strong>Command line</strong><span>Run a standalone Hub</span></a>
-</div>
+<div class="setup">
+<nav class="start-paths" id="start" aria-label="Choose a setup path">
+  <a href="#desktop"><strong>Desktop app</strong><span>Built-in Hub</span></a>
+  <a href="#cli"><strong>Command line</strong><span>Standalone Hub</span></a>
+</nav>
+
+<section data-setup="desktop" aria-labelledby="desktop">
 
 ## Desktop app {#desktop}
 
-1. [Download the app](/en/download), open it and choose **Local workspace**. If your team already runs a Hub, sign in with the address and account they gave you.
-2. Open **Servers**, select this computer and rescan. Install the missing components when prompted. Start the local daemon, which starts and stops agents on this computer.
-3. Choose **New node**, select a project directory and pick a coding tool you’ve signed in to. A node is an agent running on this machine. Once it’s online, open the conversation.
+### Open a local workspace {#local-workspace}
 
-<span id="first-message"></span>
+[Download the app](/en/download) and choose **Local workspace**. If your team already runs a Hub, sign in with the address and account they gave you.
 
-Send this request:
+### Connect this computer {#connect-machine}
 
-> Find the test entry point in this project. List the file paths and one command to run the tests. Read files only. Don’t run tests or edit anything.
+Open **Servers**, select this computer and rescan. Install any missing components, then start the local daemon. It starts and stops agents on this computer.
 
-**Check the result.** Open the files in the reply and confirm that the command exists. You can now [assign more work](#next-steps). The desktop app already runs a Hub, so you can skip the CLI setup.
+### Create your first node {#new-node}
+
+Choose **New node**, select a project directory and pick a coding tool you’ve signed in to. When the node comes online, open the conversation.
 
 ::: details Can’t find this computer or see an online node?
 Check the scan results in Servers. Make sure the local daemon is registered with the current Hub and the coding tool is signed in on the machine running the node. See the [client guide](/en/guide/desktop-app) and [troubleshooting](/en/troubleshooting).
 :::
 
+</section>
+
+<section data-setup="cli" aria-labelledby="cli">
+
 ## Command line {#cli}
 
 Use this path on Linux, on a dedicated server or if you prefer a terminal. Follow the [install guide](/en/guide/install) to set up Node.js ≥ 22.13, Bun ≥ 1.2 and `anet`. Run `anet -v` to check the installation.
 
-### 1. Start the Hub {#start-hub}
+### Start the Hub {#start-hub}
 
 In your first terminal, run this command and leave it running.
 
@@ -52,7 +59,7 @@ anet hub start
 
 The Hub routes tasks and stores conversations. It listens on `http://127.0.0.1:9200` by default. On a new installation, save the random `admin` password printed **once** in the terminal. For an existing Hub, use your current account.
 
-### 2. Sign in {#login}
+### Sign in {#login}
 
 Start the Dashboard in a second terminal and leave it running.
 
@@ -77,7 +84,7 @@ The verified CLI versions on `latest` (`2.3.0-preview.221`) and `preview` (`2.3.
 If you manage the Hub, run `anet hub admin reset-user --username admin` on its host to reset the password. Otherwise contact your administrator. See [accounts and permissions](/en/guide/account-system) and the [changelog](/en/changelog).
 :::
 
-### 3. Start a new node {#create-node}
+### Start a new node {#create-node}
 
 Continue in your third terminal.
 
@@ -93,11 +100,28 @@ anet node start my-bot
 
 **Check the result.** Look for `my-bot` online in the Dashboard. Some runtimes print `SSE connected` in the terminal. The first start may download dependencies. Keep the terminal open.
 
-### 4. Send a task {#dispatch}
+### Open the node conversation {#dispatch}
 
-Open `my-bot` in the Dashboard’s **Overview**. Send the [read-only request above](#first-message). Once you get a reply, refresh the page and check that the conversation is still there.
+Go to **Overview** in the Dashboard and open the conversation with `my-bot`.
 
-If the node doesn’t reply, run `anet doctor` in the project directory. Check that the coding tool is signed in and [review the node logs](/en/troubleshooting).
+</section>
+</div>
+
+## Send your first task {#first-message}
+
+Copy this request and send it to the node that just came online.
+
+```text
+Find the test entry point in this project. List the file paths and one command to run the tests. Read files only. Don’t run tests or edit anything.
+```
+
+::: tip Check the result
+Open the files in the reply and confirm the command exists. Refresh the page and check that the conversation is still there.
+:::
+
+::: details No reply?
+Check that the coding tool is signed in. If you use the CLI, run `anet doctor` in the project directory. You can also [check the node logs](/en/troubleshooting).
+:::
 
 ## Next steps {#next-steps}
 
