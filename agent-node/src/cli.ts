@@ -316,9 +316,15 @@ import {
   type ClaudeHubProviderSummary,
 } from "./runtime/claude-hub-provider";
 import {
+  buildCodexModelSourceSnapshot,
   readCodexHubProviderState,
   type CodexHubProviderSummary,
 } from "./runtime/codex-hub-provider";
+import {
+  createCodexProviderReloader,
+  resolveCodexCatalogForSource,
+  type CodexProviderReloader,
+} from "./runtime/codex-provider-reload";
 import {
   classifyRuntimeResult,
   formatClassificationError,
@@ -1486,8 +1492,31 @@ function refreshClaudeHubProviderState(reason: string): { state: ClaudeHubProvid
   return { state: next, changed: JSON.stringify(next) !== prevSerialized };
 }
 let codexHubProviderState: CodexHubProviderSummary | null = null;
+let codexProviderReloader: CodexProviderReloader | null = null;
 function isCodexHubProviderRuntime(): boolean {
   return RUNTIME === "codex" || RUNTIME === "codex-app-server";
+}
+function isCodexEmbeddedControllableAppServer(): boolean {
+  const externalUrl = Boolean(
+    (fileConfig as { codexAppServerUrl?: string } | undefined)?.codexAppServerUrl
+    || process.env.ANET_CODEX_APP_SERVER_URL,
+  );
+  return RUNTIME === "codex-app-server"
+    && fileConfig.role !== "host_supervisor"
+    && !externalUrl;
+}
+function currentCodexEffectiveModel(): string | null {
+  if (typeof MODEL === "string" && MODEL.trim()) return MODEL.trim();
+  if (typeof fileConfig?.model === "string" && fileConfig.model.trim()) return fileConfig.model.trim();
+  if (codexHubProviderState?.defaultModel) return codexHubProviderState.defaultModel;
+  return null;
+}
+function currentCodexModelSource() {
+  if (codexProviderReloader) return codexProviderReloader.activeSource();
+  return buildCodexModelSourceSnapshot({
+    hubProvider: codexHubProviderState,
+    effectiveModel: currentCodexEffectiveModel(),
+  });
 }
 function refreshCodexHubProviderState(reason: string): { state: CodexHubProviderSummary | null; changed: boolean } {
   if (!isCodexHubProviderRuntime() || fileConfig.role === "host_supervisor") {
@@ -1975,7 +2004,7 @@ if (LOG_LEVEL_RESOLUTION.warning) warn(`[log] ${LOG_LEVEL_RESOLUTION.warning}`);
 // 现场:launcher 的包装 shell 带着**另一台节点**的 CODEX_HOME(tmux 服务器全局环境),只因
 // 包装脚本里的 export 恰好又盖了一次才没出事。这里在任何人读 process.env.CODEX_HOME 之前改正它;
 // 本进程之后 spawn 的 app-server 用同一个值,并在起来后核对 /proc/<pid>/environ。
-const NODE_CODEX_HOME: string | undefined = (RUNTIME === "codex" || RUNTIME === "codex-app-server")
+let NODE_CODEX_HOME: string | undefined = (RUNTIME === "codex" || RUNTIME === "codex-app-server")
   ? (() => {
     const applied = applyNodeCodexHome(
       process.env as Record<string, string | undefined>,
@@ -2191,20 +2220,34 @@ let codexLiveCatalog: CodexCatalogSnapshot | null = null;
 let codexDiskCatalogCache: { at: number; home: string | undefined; value: CodexCatalogSnapshot | null } | null = null;
 const CODEX_DISK_CATALOG_TTL_MS = 60_000;
 
-/** 心跳里取 Codex 动态模型清单、逐模型思考档位及热更新能力位（缓存 60s，不阻塞心跳）。 */
+/** 心跳里取 Codex 动态模型清单、逐模型思考档位、活跃模型来源及热切能力位（缓存 60s，不阻塞心跳）。 */
 function codexCatalogSnapshotFields(): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  if (RUNTIME === "codex-app-server" || fileConfig?.runtime === "codex-app-server") {
+  if (
+    RUNTIME === "codex-app-server"
+    || fileConfig?.runtime === "codex-app-server"
+    || fileConfig?.runtime === "codex-app-server-sdk"
+  ) {
     out.codex_hot_config_capable = true;
   }
-  let catalog = codexLiveCatalog;
-  if (!catalog) {
+  if (isCodexEmbeddedControllableAppServer()) {
+    out.codex_provider_switch_capable = true;
+  }
+  if (isCodexHubProviderRuntime() && fileConfig.role !== "host_supervisor") {
+    out.codex_model_source = currentCodexModelSource();
+  }
+  let officialCatalog = codexLiveCatalog;
+  if (!officialCatalog && !codexHubProviderState) {
     const now = Date.now();
     if (!codexDiskCatalogCache || codexDiskCatalogCache.home !== NODE_CODEX_HOME || now - codexDiskCatalogCache.at >= CODEX_DISK_CATALOG_TTL_MS) {
       codexDiskCatalogCache = { at: now, home: NODE_CODEX_HOME, value: readCodexModelsCatalog(NODE_CODEX_HOME) };
     }
-    catalog = codexDiskCatalogCache.value;
+    officialCatalog = codexDiskCatalogCache.value;
   }
+  const catalog = resolveCodexCatalogForSource({
+    hubProvider: codexHubProviderState,
+    officialCatalog,
+  });
   if (catalog && catalog.models.length > 0) {
     out.codex_models = catalog.models;
     if (catalog.efforts.length > 0) out.codex_model_efforts = catalog.efforts;
@@ -3137,7 +3180,16 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ...((RUNTIME === "grok" && (grokEffectiveModel || (GROK_EXECUTION_MODE === "acp" ? MODEL : undefined)))
       || (RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeEffectiveModel)
       || (RUNTIME === "antigravity" && (agyEffectiveModel || MODEL))
-      ? { model: RUNTIME === "grok" ? (grokEffectiveModel || MODEL) : RUNTIME === "opencode" ? opencodeEffectiveModel : (agyEffectiveModel || MODEL) }
+      || (isCodexHubProviderRuntime() && fileConfig.role !== "host_supervisor" && currentCodexEffectiveModel())
+      ? {
+          model: RUNTIME === "grok"
+            ? (grokEffectiveModel || MODEL)
+            : RUNTIME === "opencode"
+              ? opencodeEffectiveModel
+              : RUNTIME === "antigravity"
+                ? (agyEffectiveModel || MODEL)
+                : (currentCodexEffectiveModel() ?? undefined),
+        }
       : {}),
     // #448 —— 分层健康(codex-app-server);旧 Hub 静默丢弃该键,不会拒整份上报。
     // #594 —— 上报用 reportedNodeHealth()(多带 codex_login);上面的 model_auth 闸门仍只看监视器那份。
@@ -4279,6 +4331,7 @@ async function ensureCodexAppServerSession(): Promise<
         return model || effort ? { ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : undefined;
       },
       onModelList: (raw) => {
+        if (codexHubProviderState) return;
         const parsed = parseCodexModelsCatalog(raw);
         if (!parsed) return;
         const prev = JSON.stringify(codexLiveCatalog);
@@ -4337,6 +4390,38 @@ async function ensureCodexAppServerSession(): Promise<
     seedCodexUsageFromRollout(session.threadId, { push: true });
   }
   return session;
+}
+
+// #6198 — Graceful no-kill embedded `codex app-server` reloader for Hub Provider <-> Official Account switching.
+if (isCodexHubProviderRuntime() && fileConfig.role !== "host_supervisor") {
+  codexProviderReloader = createCodexProviderReloader({
+    canHotReload: () => isCodexEmbeddedControllableAppServer(),
+    isBusy: () => activeTurnDepth > 0 || Boolean(activeTurnTask),
+    getHubProvider: () => codexHubProviderState,
+    getEffectiveModel: () => currentCodexEffectiveModel(),
+    clearCatalogCache: () => {
+      codexLiveCatalog = null;
+      codexDiskCatalogCache = null;
+    },
+    closeEmbeddedAppServer: async (reason) => {
+      await closeCodexAppServerOnExit(reason);
+    },
+    reopenEmbeddedAppServer: async () => {
+      await ensureCodexAppServerSession();
+    },
+    afterReload: async () => {
+      if (isCodexQuotaAuthUnavailable()) {
+        codexQuotaMonitor?.clear({ notifyOnChange: false });
+      } else {
+        void codexQuotaMonitor?.refresh({ notifyOnChange: true, ignoreStaleCache: true }).catch(() => {});
+      }
+    },
+    pushStatus: async () => {
+      await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+    },
+    log: (m) => log(m),
+    warn: (m) => warn(m),
+  });
 }
 
 // #5675 PR-3 — Phase-1 hot secret activation capability & controller.
@@ -8704,6 +8789,9 @@ async function processTask(
             .catch(() => {});
         }
       }
+      if (codexProviderReloader?.hasPending()) {
+        await codexProviderReloader.flushPendingOnIdle().catch(() => false);
+      }
       await reportStatus("idle").catch(() => {});
     } else if (activeTurnTask) {
       await reportStatus("working", activeTurnTask).catch(() => {});
@@ -11110,6 +11198,49 @@ async function connectSSE() {
                         claudeHubProviderState = nextState;
                         void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
                       },
+                      onCodexHubProviderReload: async (nextState, meta) => {
+                        if (configFilePath) {
+                          const reloaded = loadJson(configFilePath);
+                          if (reloaded && typeof reloaded === "object") {
+                            fileConfig = { ...fileConfig, ...reloaded };
+                            if (reloaded.env === undefined) delete fileConfig.env;
+                            if (reloaded.hubProvider === undefined) delete fileConfig.hubProvider;
+                            if (reloaded.codexModelProvider === undefined) delete fileConfig.codexModelProvider;
+                            if (reloaded.model === undefined) delete fileConfig.model;
+                          }
+                        }
+                        if (meta.codexHome) {
+                          NODE_CODEX_HOME = meta.codexHome;
+                          process.env.CODEX_HOME = meta.codexHome;
+                        }
+                        if (!opts.model && !process.env.MODEL) {
+                          MODEL = nextState
+                            ? nextState.defaultModel
+                            : (typeof fileConfig.model === "string" ? fileConfig.model : "");
+                        }
+                        hotSecretsController?.refreshConfigEnv(
+                          fileConfig.env && typeof fileConfig.env === "object"
+                            ? (fileConfig.env as Record<string, unknown>)
+                            : null,
+                        );
+                        codexHubProviderState = nextState;
+                        if (isCodexQuotaAuthUnavailable()) {
+                          codexQuotaMonitor?.clear({ notifyOnChange: false });
+                        }
+                        if (codexProviderReloader) {
+                          return await codexProviderReloader.handleMutation({
+                            reason: `codex hub provider ${meta.op}`,
+                            restoredDefaultOpenAiLogin: meta.restoredDefaultOpenAiLogin,
+                          });
+                        }
+                        await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                        return {
+                          reloadState: "restart_required" as const,
+                          generation: 0,
+                          activeSource: currentCodexModelSource(),
+                          ...(meta.restoredDefaultOpenAiLogin ? { restoredDefaultOpenAiLogin: true } : {}),
+                        };
+                      },
                       onCodexHubProviderChanged: async (nextState, meta) => {
                         if (configFilePath) {
                           const reloaded = loadJson(configFilePath);
@@ -11138,7 +11269,7 @@ async function connectSSE() {
                           void codexQuotaMonitor?.refresh({ notifyOnChange: true, ignoreStaleCache: true }).catch(() => {});
                         }
                         await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
-                        if (meta.apply.requiresRestart) {
+                        if (meta.apply.requiresRestart && !codexAppServerUrl) {
                           void scheduleCodexHubProviderControlledRestart(
                             `codex hub provider ${meta.op}`,
                             meta.requestId,

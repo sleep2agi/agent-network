@@ -85,7 +85,12 @@ const SECRET_SHAPED_RE = /^(sk-|ntok_|utok_|gh[pousr]_|github_pat_|xox[baprs]-|x
 const BLOCKED_ENV_PREFIXES = ["ANET_", "COMMHUB_", "OPENCODE_"] as const;
 const MAX_MODELS = 200;
 
-const CODEX_APP_SERVER_ALIASES = new Set<string>(["codex-app-server", "codex", "codex-cli"]);
+const CODEX_APP_SERVER_ALIASES = new Set<string>([
+  "codex-app-server",
+  "codex-app-server-sdk",
+  "codex",
+  "codex-cli",
+]);
 const CODEX_SDK_ALIASES = new Set<string>(["codex-sdk"]);
 
 const CODEX_MANAGED_TOML_KEYS = ["name", "base_url", "env_key", "wire_api"] as const;
@@ -161,8 +166,25 @@ export interface CodexHubProviderMetadata {
   appliedAt?: string;
   /** Optional prior `model` recorded before Hub Provider took over, restored on clean removal. */
   previousModel?: string;
+  /** #6198 — Last active official OpenAI account model captured before switching to Hub Provider(s). */
+  lastOfficialModel?: string;
   /** Optional prior top-level `forced_login_method` in `config.toml`, restored on clean removal. */
   previousForcedLoginMethod?: string;
+}
+
+export type CodexModelSourceKind = "official_account" | "hub_provider";
+
+/** #6198 — Authoritative Codex active model source snapshot projected to Hub & clients. */
+export interface CodexModelSourceSnapshot {
+  kind: CodexModelSourceKind;
+  provider_id?: string | null;
+  provider_label?: string | null;
+  protocol?: CodexHubProviderProtocol | null;
+  model?: string | null;
+  revision?: number | null;
+  generation?: number | null;
+  pending?: boolean;
+  updated_at?: number | null;
 }
 
 export type CodexHubCredentialSource = "vault_grant" | "secrets_env" | "runtime_env" | "missing";
@@ -204,6 +226,8 @@ export interface CodexHubProviderApplyHint {
 export type CodexAtomicFileWriter = (nodeDir: string, filePath: string, content: string, label: string) => void;
 
 export interface ApplyCodexHubProviderOptions {
+  /** #6198 — Optional explicit model to activate atomically (must belong to `hub.models`). Takes precedence over `defaultModel`. */
+  selectedModel?: string;
   /** Override default model (must be present in `hub.models`). Defaults to `hub.models[0]`. */
   defaultModel?: string;
   /**
@@ -249,12 +273,14 @@ export interface ApplyCodexHubProviderResult {
 export interface RemoveCodexHubProviderOptions {
   /** When set, fail with `not_found` unless the currently bound provider ID matches. */
   expectedProviderId?: string;
+  /** #6198 — Optional explicit official model to activate when switching back from Hub Provider. */
+  restoreModel?: string;
   /** When true, prunes an orphaned `HUB_CODEX_*` entry from `<nodeDir>/secrets.env`. */
   removeOrphanedSecretEnv?: boolean;
   /**
-   * When true (default), restores `previousModel` recorded before applying the Hub Provider
-   * (if current `model` still equals the Hub Provider's `defaultModel`); otherwise clears
-   * Hub-managed model in `config.toml` so Codex uses its default OpenAI login model.
+   * When true (default), restores `lastOfficialModel` / `previousModel` recorded before applying
+   * the Hub Provider; otherwise clears Hub-managed model in `config.toml` so Codex uses its default
+   * OpenAI login model.
    */
   restorePreviousModel?: boolean;
   /** Optional live `process.env` to clean Hub-managed Codex provider keys on removal. */
@@ -270,6 +296,8 @@ export interface RemoveCodexHubProviderResult {
   removed: true;
   removedEnvNames: string[];
   restoredDefaultOpenAiLogin: true;
+  /** Official model restored (from explicit `restoreModel` or saved `lastOfficialModel`), if any. */
+  restoredModel?: string;
 }
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
@@ -800,10 +828,12 @@ function parseTomlTableHeader(line: string): { name: string; isArray: boolean } 
 
 function validateAndInspectCodexToml(existing: string): {
   forcedLoginMethod?: string;
+  topLevelModel?: string;
 } {
   const lines = existing.split(/\r?\n/);
   let section: string | null = null;
   let forcedLoginMethod: string | undefined;
+  let topLevelModel: string | undefined;
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx]!;
@@ -836,11 +866,15 @@ function validateAndInspectCodexToml(existing: string): {
           const parsed = parseTomlStringValue(kv[2] ?? "");
           if (parsed) forcedLoginMethod = parsed;
         }
+        if (key === "model") {
+          const parsed = parseTomlStringValue(kv[2] ?? "");
+          if (parsed && isValidCodexModelId(parsed)) topLevelModel = parsed;
+        }
       }
     }
   }
 
-  return { forcedLoginMethod };
+  return { forcedLoginMethod, topLevelModel };
 }
 
 export interface MergeCodexHubProviderTomlSpec {
@@ -867,8 +901,8 @@ export interface MergeCodexHubProviderTomlSpec {
 export function mergeCodexHubProviderToml(
   existing: string,
   spec: MergeCodexHubProviderTomlSpec,
-): { content: string; previousForcedLoginMethod?: string } {
-  const { forcedLoginMethod } = validateAndInspectCodexToml(existing);
+): { content: string; previousForcedLoginMethod?: string; previousTopLevelModel?: string } {
+  const { forcedLoginMethod, topLevelModel } = validateAndInspectCodexToml(existing);
   const eol = existing.includes("\r\n") ? "\r\n" : "\n";
   const trimmed = existing.endsWith("\n") ? existing.slice(0, -1) : existing;
   const lines = trimmed.length ? trimmed.split(/\r?\n/) : [];
@@ -973,6 +1007,7 @@ export function mergeCodexHubProviderToml(
   return {
     content: `${out.join(eol)}${eol}`,
     ...(forcedLoginMethod ? { previousForcedLoginMethod: forcedLoginMethod } : {}),
+    ...(topLevelModel ? { previousTopLevelModel: topLevelModel } : {}),
   };
 }
 
@@ -987,7 +1022,9 @@ export function removeCodexHubProviderToml(
   opts: {
     codexProviderId: string;
     hubDefaultModel?: string;
+    hubModels?: readonly string[];
     restoreModel?: string;
+    forceRestoreModel?: boolean;
     restoreForcedLoginMethod?: string;
   },
 ): string {
@@ -996,6 +1033,8 @@ export function removeCodexHubProviderToml(
   const trimmed = existing.endsWith("\n") ? existing.slice(0, -1) : existing;
   const lines = trimmed.length ? trimmed.split(/\r?\n/) : [];
   const targetHeader = `model_providers.${opts.codexProviderId}`;
+  const hubModelSet = new Set<string>(opts.hubModels ?? []);
+  if (opts.hubDefaultModel) hubModelSet.add(opts.hubDefaultModel);
 
   let section: string | null = null;
   let skipping = false;
@@ -1029,7 +1068,10 @@ export function removeCodexHubProviderToml(
       const modelMatch = /^\s*model\s*=(.*)$/.exec(line);
       if (modelMatch) {
         const val = parseTomlStringValue(modelMatch[1] ?? "");
-        if (opts.hubDefaultModel && val === opts.hubDefaultModel) {
+        const shouldReplace =
+          Boolean(opts.forceRestoreModel && opts.restoreModel)
+          || (val !== undefined && hubModelSet.has(val));
+        if (shouldReplace) {
           if (opts.restoreModel) {
             out.push(`model = ${JSON.stringify(opts.restoreModel)}`);
             sawModel = true;
@@ -1324,6 +1366,10 @@ export function readCodexHubProviderState(
     typeof raw.previousModel === "string" && isValidCodexModelId(raw.previousModel)
       ? raw.previousModel
       : undefined;
+  const lastOfficialModel =
+    typeof raw.lastOfficialModel === "string" && isValidCodexModelId(raw.lastOfficialModel)
+      ? raw.lastOfficialModel
+      : previousModel;
   const previousForcedLoginMethod =
     typeof raw.previousForcedLoginMethod === "string" &&
     /^[A-Za-z0-9_-]{1,32}$/.test(raw.previousForcedLoginMethod)
@@ -1344,10 +1390,94 @@ export function readCodexHubProviderState(
     ...(revision !== undefined ? { revision } : {}),
     ...(appliedAt ? { appliedAt } : {}),
     ...(previousModel ? { previousModel } : {}),
+    ...(lastOfficialModel ? { lastOfficialModel } : {}),
     ...(previousForcedLoginMethod ? { previousForcedLoginMethod } : {}),
     credentialPresent: cred.present,
     credentialSource: cred.source,
   };
+}
+
+/**
+ * #6198 — Pure builder for the authoritative `codex_model_source` snapshot projected
+ * into `report_status.config_snapshot` and provider doorbell ACKs (strictly secret-free).
+ */
+export function buildCodexModelSourceSnapshot(params: {
+  hubProvider: CodexHubProviderSummary | null;
+  effectiveModel?: string | null;
+  generation?: number | null;
+  pending?: boolean;
+  updatedAt?: number | null;
+}): CodexModelSourceSnapshot {
+  const effectiveModel =
+    typeof params.effectiveModel === "string" && isValidCodexModelId(params.effectiveModel.trim())
+      ? params.effectiveModel.trim()
+      : null;
+  const generation =
+    typeof params.generation === "number" && Number.isSafeInteger(params.generation) && params.generation >= 0
+      ? params.generation
+      : null;
+  const updatedAt =
+    typeof params.updatedAt === "number" && Number.isFinite(params.updatedAt) && params.updatedAt > 0
+      ? Math.floor(params.updatedAt)
+      : null;
+  const pending = params.pending === true;
+
+  if (params.hubProvider) {
+    const model = effectiveModel && params.hubProvider.models.includes(effectiveModel)
+      ? effectiveModel
+      : params.hubProvider.defaultModel;
+    return {
+      kind: "hub_provider",
+      provider_id: params.hubProvider.id,
+      provider_label: params.hubProvider.label,
+      protocol: params.hubProvider.protocol,
+      model,
+      revision: params.hubProvider.revision ?? null,
+      generation,
+      pending,
+      updated_at: updatedAt,
+    };
+  }
+
+  return {
+    kind: "official_account",
+    provider_id: null,
+    provider_label: null,
+    protocol: null,
+    model: effectiveModel,
+    revision: null,
+    generation,
+    pending,
+    updated_at: updatedAt,
+  };
+}
+
+/**
+ * #6198 — Secret-free read-only resolver for a Codex node's currently active model source
+ * (`official_account` vs `hub_provider`) derived from `<nodeDir>/config.json`.
+ */
+export function readCodexModelSource(
+  nodeDir: string,
+  opts: {
+    runtimeEnv?: Readonly<Record<string, string | undefined>>;
+    generation?: number | null;
+    pending?: boolean;
+    updatedAt?: number | null;
+  } = {},
+): CodexModelSourceSnapshot {
+  const dir = assertNodeDir(nodeDir);
+  const { doc } = readNodeConfigDoc(dir);
+  const hubProvider = readCodexHubProviderState(dir, { runtimeEnv: opts.runtimeEnv });
+  const configuredModel = typeof doc.model === "string" && isValidCodexModelId(doc.model.trim())
+    ? doc.model.trim()
+    : null;
+  return buildCodexModelSourceSnapshot({
+    hubProvider,
+    effectiveModel: configuredModel,
+    generation: opts.generation,
+    pending: opts.pending,
+    updatedAt: opts.updatedAt,
+  });
 }
 
 function rollbackPrivateFile(
@@ -1405,8 +1535,9 @@ export function applyCodexHubProvider(
     }
   }
 
+  const requestedModel = opts.selectedModel !== undefined ? opts.selectedModel : opts.defaultModel;
   const mapped = mapHubProviderToCodex(hub, {
-    defaultModel: opts.defaultModel,
+    defaultModel: requestedModel,
     hasDirectApiKey,
   });
 
@@ -1485,13 +1616,18 @@ export function applyCodexHubProvider(
     changedFields.push("credential");
   }
 
-  // Preserve original pre-Hub model and forced_login_method so removal can restore clean OpenAI login state.
-  const preservedPreviousModel =
-    prevMeta && typeof prevMeta.previousModel === "string" && isValidCodexModelId(prevMeta.previousModel)
-      ? prevMeta.previousModel
-      : !prevMeta && typeof prevDoc.model === "string" && isValidCodexModelId(prevDoc.model)
-        ? prevDoc.model
-        : undefined;
+  // Preserve original pre-Hub official model and forced_login_method across Hub->Hub switches
+  // so one-click return to official_account restores the last valid official model seamlessly.
+  const preservedOfficialModel =
+    prevMeta && typeof prevMeta.lastOfficialModel === "string" && isValidCodexModelId(prevMeta.lastOfficialModel)
+      ? prevMeta.lastOfficialModel
+      : prevMeta && typeof prevMeta.previousModel === "string" && isValidCodexModelId(prevMeta.previousModel)
+        ? prevMeta.previousModel
+        : !prevMeta && typeof prevDoc.model === "string" && isValidCodexModelId(prevDoc.model)
+          ? prevDoc.model
+          : !prevMeta && mergedToml.previousTopLevelModel
+            ? mergedToml.previousTopLevelModel
+            : undefined;
   const preservedForcedLoginMethod =
     prevMeta && typeof prevMeta.previousForcedLoginMethod === "string"
       ? prevMeta.previousForcedLoginMethod
@@ -1505,7 +1641,7 @@ export function applyCodexHubProvider(
   const nextMeta: CodexHubProviderMetadata = {
     ...mapped.configPatch.hubProvider,
     appliedAt,
-    ...(preservedPreviousModel ? { previousModel: preservedPreviousModel } : {}),
+    ...(preservedOfficialModel ? { previousModel: preservedOfficialModel, lastOfficialModel: preservedOfficialModel } : {}),
     ...(preservedForcedLoginMethod ? { previousForcedLoginMethod: preservedForcedLoginMethod } : {}),
   };
   const nextDoc: Record<string, unknown> = {
@@ -1626,12 +1762,25 @@ export function removeCodexHubProvider(
     typeof meta.defaultModel === "string" && isValidCodexModelId(meta.defaultModel)
       ? meta.defaultModel
       : undefined;
-  const restoreModel =
-    opts.restorePreviousModel !== false &&
-    typeof meta.previousModel === "string" &&
-    isValidCodexModelId(meta.previousModel)
-      ? meta.previousModel
-      : undefined;
+  const hubModels = Array.isArray(meta.models)
+    ? meta.models.filter((m): m is string => isValidCodexModelId(m))
+    : [];
+  let explicitRestoreModel: string | undefined;
+  if (opts.restoreModel !== undefined) {
+    const trimmed = typeof opts.restoreModel === "string" ? opts.restoreModel.trim() : "";
+    if (!isValidCodexModelId(trimmed)) {
+      throw new CodexHubProviderError("invalid_model_id", "restoreModel is not a valid model id");
+    }
+    explicitRestoreModel = trimmed;
+  }
+  const savedOfficialModel =
+    typeof meta.lastOfficialModel === "string" && isValidCodexModelId(meta.lastOfficialModel)
+      ? meta.lastOfficialModel
+      : typeof meta.previousModel === "string" && isValidCodexModelId(meta.previousModel)
+        ? meta.previousModel
+        : undefined;
+  const restoreModel = explicitRestoreModel
+    ?? (opts.restorePreviousModel !== false ? savedOfficialModel : undefined);
   const restoreForcedLoginMethod =
     typeof meta.previousForcedLoginMethod === "string" &&
     /^[A-Za-z0-9_-]{1,32}$/.test(meta.previousForcedLoginMethod)
@@ -1651,7 +1800,9 @@ export function removeCodexHubProvider(
       ? removeCodexHubProviderToml(prevTomlRaw, {
           codexProviderId,
           hubDefaultModel,
+          hubModels,
           restoreModel,
+          forceRestoreModel: explicitRestoreModel !== undefined,
           restoreForcedLoginMethod,
         })
       : undefined;
@@ -1661,7 +1812,12 @@ export function removeCodexHubProvider(
   if (nextDoc.codexModelProvider === codexProviderId) {
     delete nextDoc.codexModelProvider;
   }
-  if (hubDefaultModel && nextDoc.model === hubDefaultModel) {
+  const hubModelSet = new Set<string>(hubModels);
+  if (hubDefaultModel) hubModelSet.add(hubDefaultModel);
+  const currentDocModel = typeof nextDoc.model === "string" ? nextDoc.model : undefined;
+  if (explicitRestoreModel !== undefined) {
+    nextDoc.model = explicitRestoreModel;
+  } else if (currentDocModel && hubModelSet.has(currentDocModel)) {
     if (restoreModel) {
       nextDoc.model = restoreModel;
     } else {
@@ -1738,5 +1894,6 @@ export function removeCodexHubProvider(
     removed: true,
     removedEnvNames,
     restoredDefaultOpenAiLogin: true,
+    ...(restoreModel ? { restoredModel: restoreModel } : {}),
   };
 }

@@ -47,6 +47,7 @@ import {
   applyCodexHubProvider,
   normalizeCodexRuntime,
   readCodexHubProviderState,
+  readCodexModelSource,
   readCodexNodeRuntime,
   removeCodexHubProvider,
   toCodexHubProviderCustomSummary,
@@ -55,6 +56,7 @@ import {
   type CodexHubProviderSummary,
   type CodexNodeRuntime,
 } from "./codex-hub-provider";
+import type { CodexProviderReloadOutcome } from "./codex-provider-reload";
 import {
   executeOpenCodeV2ProviderOp,
   toOpenCodeV2ProviderErrorPayload,
@@ -104,6 +106,23 @@ export interface OpenCodeV2ProviderDispatchDeps {
   liveEnv?: NodeJS.ProcessEnv;
   /** Invoked on self-node after `claude-agent-sdk` Hub Provider apply/delete succeeds. */
   onClaudeHubProviderChanged?: (state: ClaudeHubProviderSummary | null) => Promise<void> | void;
+  /**
+   * #6198 — Invoked on self-node after Codex Hub Provider disk commit succeeds, BEFORE ACK,
+   * so embedded `codex app-server` can reload gracefully (or queue `pending_idle`) without
+   * killing `agent-node`, and return `{ reloadState, generation, activeSource }` in the ACK.
+   */
+  onCodexHubProviderReload?: (
+    state: CodexHubProviderSummary | null,
+    meta: {
+      op: "apply_hub_provider" | "delete_custom_provider";
+      requestId: string;
+      runtime: CodexNodeRuntime;
+      apply: CodexHubProviderApplyHint;
+      codexHome?: string;
+      restoredDefaultOpenAiLogin?: boolean;
+      restoredModel?: string;
+    },
+  ) => Promise<CodexProviderReloadOutcome> | CodexProviderReloadOutcome;
   /** Invoked on self-node after Codex (`codex-app-server` / `codex-sdk`) Hub Provider apply/delete succeeds. */
   onCodexHubProviderChanged?: (
     state: CodexHubProviderSummary | null,
@@ -426,22 +445,29 @@ function executeCodexCustomProviderRequest(
   nextState?: CodexHubProviderSummary | null;
   applyHint?: CodexHubProviderApplyHint;
   codexHome?: string;
+  restoredDefaultOpenAiLogin?: boolean;
+  restoredModel?: string;
 } {
   switch (payload.op) {
     case "list_custom_providers": {
       const state = readCodexHubProviderState(workDir, {
         ...(opts.liveEnv ? { runtimeEnv: opts.liveEnv } : {}),
       });
+      const activeSource = readCodexModelSource(workDir, {
+        ...(opts.liveEnv ? { runtimeEnv: opts.liveEnv } : {}),
+      });
       return {
         data: {
           providers: state ? [toCodexHubProviderCustomSummary(state)] : [],
           runtime,
+          activeSource,
           ...(state ? { codexProvider: state } : {}),
         },
         notifyChanged: false,
       };
     }
     case "apply_hub_provider": {
+      const rawPayload = payload as unknown as Record<string, unknown>;
       const rawHub = payload.hubProvider as unknown as Record<string, unknown>;
       const secretKeyRef =
         typeof rawHub.secretKeyRef === "string" && rawHub.secretKeyRef.trim()
@@ -450,6 +476,11 @@ function executeCodexCustomProviderRequest(
       const revision =
         typeof rawHub.revision === "number" && Number.isSafeInteger(rawHub.revision) && rawHub.revision >= 0
           ? rawHub.revision
+          : undefined;
+      const rawSelectedModel = rawPayload.selectedModel ?? rawPayload.model ?? rawHub.selectedModel;
+      const selectedModel =
+        typeof rawSelectedModel === "string" && rawSelectedModel.trim()
+          ? rawSelectedModel.trim()
           : undefined;
       const hasDirectApiKey = typeof payload.apiKey === "string" && payload.apiKey.length > 0;
       const passApiKey = hasDirectApiKey || !secretKeyRef;
@@ -465,6 +496,7 @@ function executeCodexCustomProviderRequest(
           ...(revision !== undefined ? { revision } : {}),
         },
         {
+          ...(selectedModel ? { selectedModel } : {}),
           ...(passApiKey ? { apiKey: payload.apiKey } : {}),
           ...(opts.liveEnv ? { liveEnv: opts.liveEnv, runtimeEnv: opts.liveEnv } : {}),
           log: opts.log,
@@ -490,8 +522,15 @@ function executeCodexCustomProviderRequest(
       };
     }
     case "delete_custom_provider": {
+      const rawPayload = payload as unknown as Record<string, unknown>;
+      const rawRestoreModel = rawPayload.model ?? rawPayload.restoreModel;
+      const restoreModel =
+        typeof rawRestoreModel === "string" && rawRestoreModel.trim()
+          ? rawRestoreModel.trim()
+          : undefined;
       const res = removeCodexHubProvider(workDir, {
         expectedProviderId: payload.providerID,
+        ...(restoreModel ? { restoreModel } : {}),
         removeOrphanedSecretEnv: true,
         ...(opts.liveEnv ? { liveEnv: opts.liveEnv } : {}),
         log: opts.log,
@@ -506,10 +545,13 @@ function executeCodexCustomProviderRequest(
           runtime,
           runtimeApply: CODEX_CONTROLLED_RESTART_HINT,
           restoredDefaultOpenAiLogin: res.restoredDefaultOpenAiLogin,
+          ...(res.restoredModel ? { restoredModel: res.restoredModel } : {}),
         },
         notifyChanged: true,
         nextState: null,
         applyHint: CODEX_CONTROLLED_RESTART_HINT,
+        restoredDefaultOpenAiLogin: res.restoredDefaultOpenAiLogin,
+        restoredModel: res.restoredModel,
       };
     }
     case "upsert_custom_provider": {
@@ -714,9 +756,48 @@ export async function handleOpenCodeV2ProviderDoorbell(
               writeFileAtomic: deps.writeFileAtomic,
             },
           );
+          let shouldRunPostAckChanged = true;
+          if (codexRes.notifyChanged && isSelfTarget && deps.onCodexHubProviderReload) {
+            try {
+              const reloadOutcome = await deps.onCodexHubProviderReload(codexRes.nextState ?? null, {
+                op: payload.op as "apply_hub_provider" | "delete_custom_provider",
+                requestId,
+                runtime: codexRuntime,
+                apply: codexRes.applyHint ?? CODEX_CONTROLLED_RESTART_HINT,
+                ...(codexRes.codexHome ? { codexHome: codexRes.codexHome } : {}),
+                ...(codexRes.restoredDefaultOpenAiLogin ? { restoredDefaultOpenAiLogin: true } : {}),
+                ...(codexRes.restoredModel ? { restoredModel: codexRes.restoredModel } : {}),
+              });
+              codexRes.data.reloadState = reloadOutcome.reloadState;
+              codexRes.data.generation = reloadOutcome.generation;
+              codexRes.data.activeSource = reloadOutcome.activeSource;
+              if (reloadOutcome.restoredDefaultOpenAiLogin) {
+                codexRes.data.restoredDefaultOpenAiLogin = true;
+              }
+              if (reloadOutcome.reloadState !== "restart_required") {
+                codexRes.data.runtimeApply = {
+                  strategy: "in_process_reload",
+                  requiresRestart: false,
+                  reason: reloadOutcome.reloadState === "reloaded"
+                    ? "codex_app_server_reloaded"
+                    : "codex_app_server_reload_pending_idle",
+                };
+                shouldRunPostAckChanged = false;
+              }
+            } catch (e) {
+              deps.warn(`[codex-hub-provider] graceful reload hook failed: ${sanitizeOpenCodeV2ProviderText(e instanceof Error ? e.message : String(e), { knownSecrets })}`);
+              codexRes.data.reloadState = "restart_required";
+              codexRes.data.activeSource = readCodexModelSource(workDir, { runtimeEnv: deps.liveEnv });
+            }
+          } else if (codexRes.notifyChanged) {
+            codexRes.data.reloadState = "restart_required";
+            codexRes.data.activeSource = readCodexModelSource(workDir, {
+              ...(isSelfTarget && deps.liveEnv ? { runtimeEnv: deps.liveEnv } : {}),
+            });
+          }
           await postAck({ ok: true, data: codexRes.data });
           deps.log(`[codex-hub-provider] ${payload.op} (${requestId}) succeeded`);
-          if (codexRes.notifyChanged && isSelfTarget && deps.onCodexHubProviderChanged) {
+          if (shouldRunPostAckChanged && codexRes.notifyChanged && isSelfTarget && deps.onCodexHubProviderChanged) {
             try {
               await deps.onCodexHubProviderChanged(codexRes.nextState ?? null, {
                 op: payload.op as "apply_hub_provider" | "delete_custom_provider",
