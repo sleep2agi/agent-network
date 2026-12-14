@@ -6,13 +6,13 @@
 
 ## 按操作系统安装 {#prerequisites}
 
-[Windows · PowerShell](#windows)　·　[macOS / Linux · 终端](#linux-macos)
+[Windows](#windows)　·　[macOS / Linux](#linux-macos)
 
 需要 **Node.js ≥ 22.13.0** 和 **Bun ≥ 1.2.0**。下面的安装命令已包含 Bun。已安装 `anet` 的用户请先[核对版本和通道](/guide/upgrade#channels)。
 
-## Windows {#windows}
+## Windows · PowerShell {#windows}
 
-在自己的电脑上运行 Codex，直接用 **PowerShell**，无需 Linux、WSL 或 tmux。以下步骤安装预览通道的 CLI 和配套节点。
+在 Windows 上运行 Codex，无需 Linux、WSL 或 tmux。以下步骤安装预览通道的 CLI 和配套节点。
 
 **1. 检查 Node.js**。输入 `node --version`。版本达标可跳过安装。若找不到命令或版本太低，运行下方命令，完成后重新打开 PowerShell。
 
@@ -31,7 +31,7 @@ anet.cmd pair
 
 要接入 Codex，若还没有 `codex` 命令，先运行 `npm.cmd install -g @openai/codex`。然后按 [Windows 上使用 Codex](/guide/codex-copresence#windows) 检查权限、登录并创建共存节点。原生 Windows 请选 `codex-cli`，不支持无头 `codex-sdk`。
 
-## macOS / Linux {#linux-macos}
+## macOS / Linux · 终端 {#linux-macos}
 
 在终端运行 `node --version`。若未安装或版本太低，可用 [nvm](https://github.com/nvm-sh/nvm) 安装合适的版本。首次安装默认使用 npm 的 `latest` 通道。
 

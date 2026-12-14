@@ -6,13 +6,13 @@ To run a node yourself, [ask an agent to set it up](/en/guide/getting-started#ai
 
 ## Choose your operating system {#prerequisites}
 
-[Windows · PowerShell](#windows) · [macOS / Linux · Terminal](#linux-macos)
+[Windows](#windows) · [macOS / Linux](#linux-macos)
 
 You need **Node.js ≥ 22.13.0** and **Bun ≥ 1.2.0**. The install commands below include Bun. If you have `anet` installed, [check your release channel](/en/guide/upgrade#channels) first.
 
-## Windows {#windows}
+## Windows · PowerShell {#windows}
 
-Use **PowerShell** to run Codex on this PC. You can skip Linux, WSL and tmux. These steps install the preview CLI and its matching node package.
+You can run Codex on Windows without Linux, WSL or tmux. These steps install the preview CLI and its matching node package.
 
 **1. Check Node.js.** Run `node --version`. If you meet the minimum version, go to step 2. If the command is missing or the version is too old, run this command and reopen PowerShell.
 
@@ -31,7 +31,7 @@ anet.cmd pair
 
 For Codex, run `npm.cmd install -g @openai/codex` if the `codex` command is missing. Then [review permissions, sign in and create a Codex node](/en/guide/codex-copresence#windows). Choose `codex-cli` co-presence on native Windows. Headless `codex-sdk` is unavailable there.
 
-## macOS / Linux {#linux-macos}
+## macOS / Linux · Terminal {#linux-macos}
 
 Run `node --version` in your terminal. If you need a newer version or a fresh install, you can use [nvm](https://github.com/nvm-sh/nvm). These commands use the default npm `latest` channel.
 
