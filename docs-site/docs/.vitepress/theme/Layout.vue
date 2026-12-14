@@ -2,19 +2,43 @@
 import DefaultTheme from 'vitepress/theme'
 import HeroBackdrop from './components/HeroBackdrop.vue'
 import HeroInteractiveDemo from './components/HeroInteractiveDemo.vue'
-import { computed } from 'vue'
-import { useData, type DefaultTheme as Theme } from 'vitepress'
+import { computed, watch } from 'vue'
+import { onContentUpdated, useData, type DefaultTheme as Theme } from 'vitepress'
 import SelectionReporter from './SelectionReporter.vue'
 import HomeFx from './components/HomeFx.vue'
 
 const { Layout } = DefaultTheme
-const { lang, page, frontmatter, theme } = useData<Theme.Config>()
+const { lang, page, frontmatter, theme, hash } = useData<Theme.Config>()
 const en = computed(() => lang.value.startsWith('en'))
 const docGroup = computed(() => {
   const path = '/' + page.value.relativePath.replace(/\.md$/, '')
   const groups = theme.value.sidebar
   if (Array.isArray(groups)) return groups.find(group => group.items?.some(item => item.link === path))
 })
+// Keep both paths readable in the static HTML. Reveal a deep-linked step
+// synchronously, before VitePress measures the target for hash navigation.
+function showSetupPath() {
+  if (frontmatter.value.pageClass !== 'first-agent') return
+  const nav = document.querySelector<HTMLElement>('.first-agent .start-paths')
+  if (!nav) return
+  const target = document.getElementById(hash.value.slice(1))
+  const selected = target?.closest<HTMLElement>('[data-setup]')?.dataset.setup
+  const path = selected ?? (hash.value ? nav.dataset.active : null) ?? 'desktop'
+  // The browser may already have scrolled to the fully expanded static page.
+  // Realign once after folding the other route, without resetting later scrolls.
+  if (!nav.dataset.active && target && nav.closest('.vp-doc')?.contains(target)) {
+    requestAnimationFrame(() => {
+      if (target.isConnected && location.hash === '#' + target.id) target.scrollIntoView()
+    })
+  }
+  nav.dataset.active = path
+  for (const link of nav.querySelectorAll('a')) {
+    if (link.hash === '#' + path) link.setAttribute('aria-current', 'true')
+    else link.removeAttribute('aria-current')
+  }
+}
+onContentUpdated(showSetupPath)
+watch(hash, showSetupPath, { flush: 'sync' })
 // 下载页自己就是下载入口，底部再放一条「下载客户端」是重复的。
 const onDownloadPage = () => /(^|\/)download\.md$/.test(page.value.relativePath)
 </script>

@@ -13,36 +13,43 @@ outline: [2, 3]
 
 # 10 分钟跑通第一个节点
 
-选择一种方式，让 Agent 找出项目的测试入口，回复文件名和运行命令。
+让 Agent 找到项目的测试入口，回复文件名和运行命令。选择一种接入方式即可。
 
-<div class="start-paths" id="start">
-  <a href="#desktop"><strong>桌面应用</strong><span>用内置 Hub，在本机启动</span></a>
-  <a href="#cli"><strong>命令行</strong><span>用终端搭建独立 Hub</span></a>
-</div>
+<div class="setup">
+<nav class="start-paths" id="start" aria-label="选择接入方式">
+  <a href="#desktop"><strong>桌面应用</strong><span>使用内置 Hub</span></a>
+  <a href="#cli"><strong>命令行</strong><span>独立部署 Hub</span></a>
+</nav>
+
+<section data-setup="desktop" aria-labelledby="desktop">
 
 ## 桌面应用 {#desktop}
 
-1. [下载客户端](/download)，打开后选择**本地工作区**。如果团队已有 Hub，用团队提供的地址和账号登录。
-2. 打开**服务器**，选择本机并重新扫描。按提示安装缺少的组件，再启动本机 daemon。它负责在这台电脑上启动和停止 Agent。
-3. 选择**新建节点**，指定项目目录，选择已经登录的编程工具。节点是运行在这台机器上的一个 Agent。等它显示在线，打开对话。
+### 打开本地工作区 {#local-workspace}
 
-<span id="first-message"></span>
+[下载客户端](/download)，打开后选择**本地工作区**。团队已有 Hub 时，用团队提供的地址和账号登录。
 
-把下面这句话发给它：
+### 连接这台电脑 {#connect-machine}
 
-> 请在当前项目里找出测试入口，列出文件路径和一条测试命令。只读文件，不运行测试，也不要改代码。
+打开**服务器**，选择本机并重新扫描。按提示安装缺少的组件，再启动本机 daemon。它负责在这台电脑上启动和停止 Agent。
 
-**检查结果**　打开回复提到的文件，核对命令是否存在。收到回复后，就可以[继续派任务](#next-steps)。桌面端不需要再启动下面的 Hub。
+### 创建第一个节点 {#new-node}
+
+选择**新建节点**，指定项目目录，选择已登录的编程工具。等节点显示在线，打开对话。
 
 ::: details 找不到本机或节点没有上线？
 在「服务器」里查看扫描结果，确认本机 daemon 已在当前 Hub 注册。如果编程工具还没登录，请在运行节点的电脑上完成登录。详见[客户端指南](/guide/desktop-app)和[故障排查](/troubleshooting)。
 :::
 
+</section>
+
+<section data-setup="cli" aria-labelledby="cli">
+
 ## 命令行 {#cli}
 
 适合 Linux、独立服务器或习惯用终端的开发者。先按[安装指南](/guide/install)准备 Node.js ≥ 22.13、Bun ≥ 1.2 和 `anet`。用 `anet -v` 确认安装成功。
 
-### 1. 启动 Hub {#start-hub}
+### 启动 Hub {#start-hub}
 
 在第一个终端运行以下命令，保持终端打开。
 
@@ -52,7 +59,7 @@ anet hub start
 
 Hub 负责转发任务和保存会话。默认地址是 `http://127.0.0.1:9200`。新装时，记下终端里**只显示一次**的 `admin` 随机密码。已有 Hub 请沿用原账号。
 
-### 2. 登录账号 {#login}
+### 登录账号 {#login}
 
 在第二个终端启动 Dashboard，同样保持打开。
 
@@ -77,7 +84,7 @@ anet whoami
 如果你管理这台 Hub，可以在 Hub 所在机器上运行 `anet hub admin reset-user --username admin` 重置密码。团队成员请联系管理员。参见[账号与权限](/guide/account-system)和[更新日志](/changelog)。
 :::
 
-### 3. 创建并启动节点 {#create-node}
+### 创建并启动节点 {#create-node}
 
 在第三个终端里继续：
 
@@ -93,11 +100,28 @@ anet node start my-bot
 
 **检查结果**　回到 Dashboard，确认 `my-bot` 在线。部分运行时会在终端显示 `SSE connected`。首次启动可能需要下载依赖，请保持终端打开。
 
-### 4. 发出第一条任务 {#dispatch}
+### 打开节点对话 {#dispatch}
 
-在 Dashboard 的 **Overview** 里打开 `my-bot`，发送[上面的只读任务](#first-message)。收到回复后刷新页面，检查对话是否仍在。
+回到 Dashboard 的 **Overview**，打开 `my-bot` 的对话。
 
-如果节点没有回复，先在项目目录运行 `anet doctor`，再检查编程工具的登录状态和[节点日志](/troubleshooting)。
+</section>
+</div>
+
+## 发出第一条任务 {#first-message}
+
+复制下面的消息，发送给刚刚上线的节点。
+
+```text
+请在当前项目里找出测试入口，列出文件路径和一条测试命令。只读文件，不运行测试，也不要改代码。
+```
+
+::: tip 检查结果
+打开回复提到的文件，核对命令是否存在。刷新页面，确认对话和回复都还在。
+:::
+
+::: details 节点没有回复？
+检查编程工具的登录状态。如果使用 CLI，请在项目目录运行 `anet doctor`。也可以[查看节点日志](/troubleshooting)。
+:::
 
 ## 下一步 {#next-steps}
 
