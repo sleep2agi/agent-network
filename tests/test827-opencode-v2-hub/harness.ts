@@ -47,6 +47,27 @@ async function api(path: string, body?: unknown) {
   if (!r.ok) throw new Error(`${path}: HTTP ${r.status}: ${await r.text()}`);
   return r.json() as Promise<any>;
 }
+// Use the same Hub tool as the app. An enqueue ACK alone proves no delivery.
+async function message(text: string, steer = false) {
+  const r = await fetch(hub + "/mcp", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "send_message", arguments: { alias: "oc827", message: text, network_id: networkId, ...(steer ? { steer } : {}) } },
+    }),
+  });
+  if (!r.ok) throw Error(`send_message HTTP ${r.status}`);
+  const raw = await r.text();
+  const event = raw.split("\n").filter(line => line.startsWith("data:")).at(-1);
+  const ack = JSON.parse(JSON.parse(event ? event.slice(5) : raw).result.content[0].text);
+  check("Hub accepts " + (steer ? "steer" : "notice"), ack.ok && (!steer || ack.accepted));
+}
+async function hasReceipt(delivery: "steer" | "missed") {
+  const rows = (await api("/api/messages?network_id=" + encodeURIComponent(networkId))).messages;
+  return rows.some((r: any) => r.from_alias === "oc827" && r.content.startsWith("[oc827] steer ")
+    && JSON.parse(r.content.slice("[oc827] steer ".length)).delivered === delivery);
+}
 async function task(text: string, failed = false) {
   check("response-only marker is absent from network prompt", !text.includes(responsePrefix));
   const sent = await api("/api/task", { alias: "oc827", task: text, network_id: networkId });
@@ -119,6 +140,23 @@ try {
   const reply = await task("Reply with exactly NET827A");
   check("exact network reply with Hub sender envelope", reply === `[oc827] ${responsePrefix}NET827A`, reply);
   check("assistant network reply visible in human TUI", await until(() => pane().includes(`${responsePrefix}NET827A`)));
+  console.log("L3b client steer reaches the active task and changes its reply");
+  const modelLog = () => readFileSync(join(artifact, "stub.log"), "utf8");
+  const [corrected] = await Promise.all([
+    task("STUB_DELAY_4 Reply with exactly ORIGINAL827"),
+    (async () => {
+      check("original inference is already running", await until(() => modelLog().includes("ORIGINAL827")));
+      await message("Reply with exactly NOTICE827");
+      await message("Reply with exactly CORRECTED827", true);
+      check("node confirms native steer", await until(() => hasReceipt("steer"), 8_000));
+    })(),
+  ]);
+  check("original Hub task gets the corrected answer", corrected === `[oc827] ${responsePrefix}CORRECTED827`, corrected);
+  check("corrected answer visible in TUI", await until(() => pane().includes(`${responsePrefix}CORRECTED827`)));
+  await message("Reply with exactly EXPIRED827", true);
+  check("idle steer returns missed", await until(() => hasReceipt("missed"), 8_000));
+  check("ordinary messages and expired steer never prompt the model", !/NOTICE827|EXPIRED827/.test(modelLog()));
+  check("one explicit steer prompt", modelLog().split("\n").filter(line => line.includes("CORRECTED827")).length === 1);
   console.log("L4 human turn and queued network task");
   check("human types in real TUI", tmux("send-keys", "-t", "=oc827:", "-l", "STUB_DELAY_3 Reply with exactly HUMAN827").status === 0);
   await pause(500);

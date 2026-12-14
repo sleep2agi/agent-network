@@ -1,4 +1,4 @@
-// #4685 —— send_message(steer:true) 在节点侧的接线（源码守护，行为已由 Hub 侧测试钉住）。
+// #4685 / #6243 — send_message(steer:true) 接线检查，实际任务回件由 test827 验证。
 // 钉住：meta.delivery==="steer" 的消息必须走 runtime.steer，而不是排队 / 丢弃。
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -12,16 +12,20 @@ describe("steer 消息必须并进当前轮次（不排队、不丢弃）", () =
   });
 
   test("message 消费里有 steer 分支，且调 session.steer", () => {
-    const i = src.indexOf('if ((msg.type || "task") === "message" && RUNTIME === "opencode" && opencodeMode === "copresence" && wantsSteer(msg))');
-    expect(i).toBeGreaterThan(-1);
-    const block = src.slice(i, i + 1200);
+    const work = src.slice(src.indexOf("async function processInbox()"), src.indexOf("async function deliverOpencodeSteer("));
+    expect(work).not.toContain("deliverOpencodeSteer(msg)");
+    const fast = src.slice(src.indexOf("async function processOpencodeCopresenceMessages()"), src.indexOf("function scheduleWorkInboxDrain()"));
+    expect(fast).toContain("if (wantsSteer(msg))");
+    expect(fast).toContain("await deliverOpencodeSteer(msg)");
+    expect(fast.indexOf("await deliverOpencodeSteer(msg)")).toBeLessThan(fast.indexOf("await ackMessage(msg.id)"));
+    const block = src.slice(src.indexOf("async function deliverOpencodeSteer("), src.indexOf("async function processOpencodeCopresenceMessages()"));
     expect(block).toContain("session.steer(");
     expect(block).toContain("delivered: \"steer\"");
     expect(block).toContain('steer ${JSON.stringify(outcome)}');
   });
 
   test("没有在跑的一轮 / 不支持时判 missed（丢弃，不静默）", () => {
-    const i = src.indexOf('&& wantsSteer(msg))');
+    const i = src.indexOf('async function deliverOpencodeSteer(');
     const block = src.slice(i, i + 1200);
     expect(block).toContain('delivered: "missed", reason: "no-running-turn"');
   });

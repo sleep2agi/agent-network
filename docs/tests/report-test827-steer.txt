@@ -1,0 +1,44 @@
+test827 · OpenCode V2 steering · ANet #6243
+2026-12-14 · Linux x64 · base 766487c854efb09d4b7965f1244fdd28c0f5058e
+
+Setup
+  The CLI and Hub ran from the published CLI 2.3.6 and Hub 0.9.7 packages.
+  The negative control used published agent-node 2.5.6. The candidate replaced
+  its executable with the build from the agent-node changes in this PR.
+  The Docker run used a warm dependency image, no external network, a private
+  tmux socket, upstream @opencode/cli 2.0.22 and the loopback model from test543.
+  The launch paths in the local test827 harness selected those CLI and Hub
+  packages. No real account, production session or paid inference was used.
+
+Negative control
+  The model was already processing the initial prompt. Hub accepted
+  send_message with steer=true. The V2 bridge logged an informational
+  notification and acknowledged it. The model never saw the instruction.
+  The original answer reached the Hub unmodified. Reproduced with both
+  the ordinary API task and the dashboard-chat request shape.
+
+  Routing the message alone made the corrected answer visible in the TUI.
+  The original task still returned its first answer because the next user
+  entry closed the original history segment.
+
+Candidate
+  PASS  test827 exercised the CLI, Hub, compiled bridge and native shared TUI.
+        Repeated with repository CLI and Hub sources and the unchanged
+        candidate harness in a second isolated container. Both runs passed.
+  PASS  A regular notice during inference never reached the model.
+  PASS  One explicit correction reached the model once. The node emitted
+        a steer receipt. The original task and the TUI both returned
+        ANSWER827_CORRECTED827. The prompt did not contain the answer prefix.
+  PASS  An idle correction emitted a missed receipt without starting inference.
+  PASS  Human input, task queue, provider error and recovery, refusal without
+        tool consent, and stop cleanup all passed in the same run.
+  PASS  A separate active-turn interrupt probe stopped the current
+        inference. The next Hub task returned its own answer.
+  PASS  166 targeted Bun tests across 13 files, including the existing
+        independent human turn, sender mismatch and history boundary tests.
+
+Reproduction
+  Build tests/test827-opencode-v2-hub/Dockerfile with the repository as
+  context and run its default entrypoint in an isolated Docker container.
+  The checked-in suite uses repository sources for CLI and Hub.
+  This file contains no release or production rollout claim.

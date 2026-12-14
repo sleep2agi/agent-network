@@ -94,6 +94,8 @@ Queuing uses OpenCode's `delivery: "queue"`. If a person is typing or a turn is 
 
 A plain message (`send_message`, or a Dashboard message that does not ask for a reply) is logged and acked. V2 has no V1 TUI toast route, so this preview does **not** pop a notification in the TUI. Absence from the TUI is not evidence the message was dropped, and it is not evidence the person saw it.
 
+**Steering (unreleased).** Use Steer to update a task you sent while it is running. After the Hub accepts the message, the node checks the sender and active session. The revised answer goes to the original task. If the turn ended or belongs to someone else, the node reports a missed update. You can then send a new task.
+
 Startup configures a CommHub MCP that belongs only to this node, and it waits until `commhub_send_task` and `commhub_get_task` are in the tool list before creating the session. That is a startup check, not a promise that the model will call those tools later. The create notice says model-driven MCP calls need separate verification. A model saying "sent" is not a send.
 
 ## Daemon {#daemon}

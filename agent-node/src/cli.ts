@@ -404,6 +404,7 @@ import {
   createDetachedInboxDispatcher,
   dispatchInboxBatch,
   isInteractiveDashboardTask,
+  type InboxDispatchMessage,
   shouldDrainPendingReplies,
 } from "./inbox-dispatch";
 import { formatInboxSkipLog } from "./inbox-skip-log";
@@ -9214,37 +9215,6 @@ async function processInbox() {
       await processControlInstruction(msg);
       return;
     }
-    // #4685 —— steer：把一条 send_message(steer:true) 并进**正在跑的那一轮**（不排队）。
-    // 与 control 同性质：它是一条「注入当前轮次」的指令，不是新任务。
-    if ((msg.type || "task") === "message" && RUNTIME === "opencode" && opencodeMode === "copresence" && wantsSteer(msg)) {
-      const session = opencodeCopresenceSession;
-      let outcome: { ok: boolean; delivered: "steer" | "missed" | "failed"; reason?: string };
-      try {
-        if (!session?.isRunning || typeof session.steer !== "function") {
-          // 没有在跑的轮次 / 这个运行时没有 steer ⇒ **丢弃**（下面那条 fast-lane 会 ack，send_message
-          // 本来就不触发模型回合）。如实回「missed」，客户端据此提示「这一轮已结束，未插入」，
-          // 而不是让用户以为说了却没反应。
-          outcome = { ok: false, delivered: "missed", reason: "no-running-turn" };
-        } else {
-          await session.steer(String(msg.content ?? "").trim() ? String(msg.content ?? "").trim() : (() => { throw new Error("steer needs a non-empty instruction"); })());
-          outcome = { ok: true, delivered: "steer" };
-        }
-      } catch (e: any) {
-        outcome = { ok: false, delivered: "failed", reason: String(e?.message ?? e) };
-      }
-      try {
-        await sendReply(
-          msg.from_session || "hub",
-          `[${await liveAlias()}] steer ${JSON.stringify(outcome)}`,
-          msg.task_id || undefined,
-          !outcome.ok,
-        );
-      } catch (e: any) {
-        warn(`[steer] reply failed: ${e?.message ?? e}`);
-      }
-      await ackMessage(msg.id);
-      return;
-    }
     // #6162 PR A —— codex-app-server 客户端插话（meta.delivery === "steer"）：
     // 走底层 turn/steer RPC 注入正在运行的人类回合；无活跃回合 / 非人类回合 / 中断互斥均安全回退 missed。
     if ((msg.type || "task") === "message" && RUNTIME === "codex-app-server" && wantsSteer(msg)) {
@@ -9521,16 +9491,48 @@ async function processInbox() {
   await dispatchInboxBatch(messages, processInboxMessage);
 }
 
-/**
- * Drain only human-visible OpenCode copresence messages. This deliberately
- * runs in a different serialized lane from task processing so an SSE
- * new_message event remains visible while a model turn is still running.
- */
+// #6243 — SSE new_message wakes the copresence message drain even when
+// the task drain is blocked on a model turn. Keep steer and notify exclusive.
+interface OpenCodeInboxMessage extends InboxDispatchMessage {
+  id: string;
+  priority?: string;
+  content: string;
+  task_id?: string;
+}
+
+async function deliverOpencodeSteer(msg: OpenCodeInboxMessage) {
+  const session = opencodeCopresenceSession;
+  let outcome: { ok: boolean; delivered: "steer" | "missed" | "failed"; reason?: string };
+  try {
+    if (!session?.isRunning || !session.steer) {
+      outcome = { ok: false, delivered: "missed", reason: "no-running-turn" };
+    } else {
+      const instruction = String(msg.content ?? "").trim();
+      if (!instruction) throw new Error("steer needs a non-empty instruction");
+      outcome = await session.steer(instruction, msg.from_session ?? "")
+        ? { ok: true, delivered: "steer" }
+        : { ok: false, delivered: "missed", reason: "no-running-turn" };
+    }
+  } catch (e: any) {
+    outcome = { ok: false, delivered: "failed", reason: String(e?.message ?? e) };
+  }
+  try {
+    await sendReply(
+      msg.from_session || "hub",
+      `[${await liveAlias()}] steer ${JSON.stringify(outcome)}`,
+      msg.task_id || undefined,
+      !outcome.ok,
+    );
+  } catch (e: any) {
+    warn(`[steer] reply failed: ${e?.message ?? e}`);
+  }
+}
+
 async function processOpencodeCopresenceMessages() {
   if (RUNTIME !== "opencode" || opencodeMode !== "copresence") return;
   if (sseSupersede.inboxSuspended) return;  // #507 — see processInbox
 
-  const messages = await getInbox();
+  const messages: OpenCodeInboxMessage[] = await getInbox();
   const pendingInformationalIds = new Set(
     messages.filter((msg) => (msg.type || "task") === "message").map((msg) => msg.id),
   );
@@ -9545,18 +9547,22 @@ async function processOpencodeCopresenceMessages() {
     }
     inflightMessageIds.add(msg.id);
     try {
-      const from = msg.from_session || "hub";
-      const content = msg.content as string;
-      log(`← [${from}] (message/${msg.priority || "normal"}) ${content.slice(0, 100)}`);
       if (!displayedInformationalMessageIds.has(msg.id)) {
-        const runtime = await ensureOpencodeCopresenceRuntime();
-        await runtime.notify(content, undefined, from);
+        if (wantsSteer(msg)) {
+          await deliverOpencodeSteer(msg);
+        } else {
+          const from = msg.from_session || "hub";
+          const content = msg.content;
+          log(`← [${from}] (message/${msg.priority || "normal"}) ${content.slice(0, 100)}`);
+          const runtime = await ensureOpencodeCopresenceRuntime();
+          await runtime.notify(content, undefined, from);
+          log(`[opencode-copresence] displayed message ${msg.id.slice(0, 8)} from ${from}`);
+        }
         displayedInformationalMessageIds.add(msg.id);
-        log(`[opencode-copresence] displayed message ${msg.id.slice(0, 8)} from ${from}`);
       }
       // Do not swallow ack failure. The informational lane retries with
       // backoff; the displayed-id set makes those retries ack-only so a lost
-      // response cannot spam duplicate TUI notifications in this process.
+      // response cannot repeat a steer or TUI notification in this process.
       await ackMessage(msg.id);
       displayedInformationalMessageIds.delete(msg.id);
     } finally {
@@ -9930,7 +9936,7 @@ async function handleQueueCommand(cmd: QueueCommand, sender: string): Promise<st
         return "这个节点当前不是支持插话的会话，/steer 用不了；直接发会正常排队。";
       }
       try {
-        await session.steer(cmd.text);
+        if (!await session.steer(cmd.text, sender)) return "当前没有可插话的回合，请直接发普通消息。";
         return `已把这条并进正在跑的那一轮（${running.id}）。注意：那一轮的回复会一起出来。`;
       } catch (e: any) {
         return `改口失败：${e?.message ?? String(e)}。这条没有排进队列，请重发或改用普通消息。`;
