@@ -20,8 +20,34 @@ const OPENCODE_RUNTIME_ALIASES = new Set(["opencode-v2", "opencode-cli", "openco
 const CODEX_APP_SERVER_ALIASES = new Set(["codex-app-server", "codex-app-server-sdk", "codex", "codex-cli"]);
 const CODEX_SDK_ALIASES = new Set(["codex-sdk"]);
 
+export const HUB_PROVIDER_PROTOCOLS = [
+  "openai-responses",
+  "openai-chat-completions",
+  "anthropic-messages",
+] as const;
+export type HubProviderProtocol = (typeof HUB_PROVIDER_PROTOCOLS)[number];
+export type HubProviderEndpoints = Partial<Record<HubProviderProtocol, string>>;
+
+export interface HubProviderEndpointConfigLike {
+  protocol: HubProviderProtocol;
+  baseUrl: string;
+  endpoints?: HubProviderEndpoints;
+}
+
+export interface ResolvedHubProviderEndpoint {
+  protocol: HubProviderProtocol;
+  baseUrl: string;
+}
+
 export const HUB_PROVIDER_CODEX_NODE_RUNTIMES = new Set(["codex-app-server", "codex-sdk"]);
-export const HUB_PROVIDER_CODEX_PROTOCOLS = new Set(["openai-responses", "openai-chat-completions"]);
+export const HUB_PROVIDER_CODEX_PROTOCOLS = new Set<HubProviderProtocol>([
+  "openai-responses",
+  "openai-chat-completions",
+]);
+
+export function isHubProviderProtocol(raw: unknown): raw is HubProviderProtocol {
+  return typeof raw === "string" && (HUB_PROVIDER_PROTOCOLS as readonly string[]).includes(raw);
+}
 
 export function isCodexNodeHubProviderRuntime(runtime: unknown): runtime is "codex-app-server" | "codex-sdk" {
   return typeof runtime === "string" && HUB_PROVIDER_CODEX_NODE_RUNTIMES.has(runtime);
@@ -29,9 +55,101 @@ export function isCodexNodeHubProviderRuntime(runtime: unknown): runtime is "cod
 
 export function isHubProviderProtocolSupportedForNodeRuntime(runtime: string, protocol: string): boolean {
   if (runtime === "claude-agent-sdk") return protocol === "anthropic-messages";
-  if (isCodexNodeHubProviderRuntime(runtime)) return HUB_PROVIDER_CODEX_PROTOCOLS.has(protocol);
+  if (isCodexNodeHubProviderRuntime(runtime)) {
+    return isHubProviderProtocol(protocol) && HUB_PROVIDER_CODEX_PROTOCOLS.has(protocol);
+  }
   return true;
 }
+
+/**
+ * Build the effective protocol -> baseUrl map for a Hub Provider, always ensuring
+ * the primary `(provider.protocol, provider.baseUrl)` entry is authoritative.
+ */
+export function getHubProviderEndpointsMap(provider: HubProviderEndpointConfigLike): HubProviderEndpoints {
+  const out: HubProviderEndpoints = {};
+  if (provider.endpoints && typeof provider.endpoints === "object" && !Array.isArray(provider.endpoints)) {
+    for (const proto of HUB_PROVIDER_PROTOCOLS) {
+      const candidate = provider.endpoints[proto];
+      if (typeof candidate === "string" && candidate.trim()) {
+        out[proto] = candidate.trim();
+      }
+    }
+  }
+  if (isHubProviderProtocol(provider.protocol) && typeof provider.baseUrl === "string" && provider.baseUrl.trim()) {
+    out[provider.protocol] = provider.baseUrl.trim();
+  }
+  return out;
+}
+
+/**
+ * Return all protocols supported by a Hub Provider (primary protocol first, followed
+ * by any configured secondary endpoints in canonical order).
+ */
+export function listHubProviderSupportedProtocols(provider: HubProviderEndpointConfigLike): HubProviderProtocol[] {
+  const map = getHubProviderEndpointsMap(provider);
+  const out: HubProviderProtocol[] = [];
+  if (isHubProviderProtocol(provider.protocol) && map[provider.protocol]) {
+    out.push(provider.protocol);
+  }
+  for (const proto of HUB_PROVIDER_PROTOCOLS) {
+    if (map[proto] && !out.includes(proto)) {
+      out.push(proto);
+    }
+  }
+  return out;
+}
+
+/**
+ * #6257 — Resolve the `(protocol, baseUrl)` endpoint of a Hub Provider that matches
+ * a target node/daemon runtime so a single Vault Key can serve OpenAI + Anthropic
+ * runtimes simultaneously without duplicating credentials:
+ *   - `claude-agent-sdk` -> `anthropic-messages`
+ *   - `codex-tui` (legacy daemon bind) -> `openai-responses`
+ *   - `codex-app-server` / `codex-sdk` / `codex` -> primary if OpenAI, else `openai-responses` / `openai-chat-completions`
+ *   - `opencode-v2` (and other open runtimes) -> primary `(protocol, baseUrl)`
+ */
+export function resolveHubProviderEndpointForRuntime(
+  provider: HubProviderEndpointConfigLike,
+  runtime: string,
+): ResolvedHubProviderEndpoint | null {
+  const normalized = normalizeNodeHubProviderRuntime(runtime) ?? runtime.trim().toLowerCase();
+  const map = getHubProviderEndpointsMap(provider);
+
+  if (normalized === "claude-agent-sdk") {
+    const baseUrl = map["anthropic-messages"];
+    return baseUrl ? { protocol: "anthropic-messages", baseUrl } : null;
+  }
+
+  if (normalized === "codex-tui") {
+    const baseUrl = map["openai-responses"];
+    return baseUrl ? { protocol: "openai-responses", baseUrl } : null;
+  }
+
+  if (isCodexNodeHubProviderRuntime(normalized)) {
+    if (HUB_PROVIDER_CODEX_PROTOCOLS.has(provider.protocol) && map[provider.protocol]) {
+      return { protocol: provider.protocol, baseUrl: map[provider.protocol]! };
+    }
+    if (map["openai-responses"]) {
+      return { protocol: "openai-responses", baseUrl: map["openai-responses"] };
+    }
+    if (map["openai-chat-completions"]) {
+      return { protocol: "openai-chat-completions", baseUrl: map["openai-chat-completions"] };
+    }
+    return null;
+  }
+
+  const primaryUrl = map[provider.protocol];
+  if (primaryUrl) {
+    return { protocol: provider.protocol, baseUrl: primaryUrl };
+  }
+  for (const proto of HUB_PROVIDER_PROTOCOLS) {
+    if (map[proto]) return { protocol: proto, baseUrl: map[proto]! };
+  }
+  return null;
+}
+
+/** Alias kept for callers referencing the protocol-resolver name. */
+export const resolveHubProviderProtocolForRuntime = resolveHubProviderEndpointForRuntime;
 
 /**
  * Normalize a raw `nodes.runtime` (or `config_snapshot.runtime`) string into the
