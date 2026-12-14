@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 64" width="80" height="64" fill="none" stroke-linejoin="round" stroke-linecap="round">
+  <defs>
+    <linearGradient id="enamel" x1="0" y1="0" x2=".75" y2="1">
+      <stop stop-color="#83f4dd" />
+      <stop offset=".52" stop-color="#06b6a3" />
+      <stop offset="1" stop-color="#007367" />
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="white"/><stop offset="1" stop-color="#83f4dd"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <!-- Stack of reusable code layers. -->
+    <path d="m12 41 26-12q2-1 4 0l26 12q5 3 0 6L42 59q-2 1-4 0L12 47q-5-3 0-6Z" fill="url(#enamel)"/>
+    <path d="m12 31 26-12q2-1 4 0l26 12q5 3 0 6L42 49q-2 1-4 0L12 37q-5-3 0-6Z" fill="url(#glass)" stroke="#83f4dd"/>
+    <path d="M10 20v5q0 2 3 4l24 11q3 1 6 0l24-11q3-2 3-4v-5" fill="#007367"/>
+    <path d="M12 17 38 5q2-1 4 0l26 12q5 3 0 6L42 35q-2 1-4 0L12 23q-5-3 0-6Z" fill="url(#enamel)" stroke="#83f4dd"/>
+    <path d="m32 16-7 4 7 4m16-8 7 4-7 4m-5-10-6 12" stroke="white" stroke-width="3"/>
+  </g>
+</svg>

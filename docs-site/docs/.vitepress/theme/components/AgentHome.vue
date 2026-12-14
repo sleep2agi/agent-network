@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useData } from 'vitepress'
+import secretsArt from '../art/home-secrets.svg?inline'
+import skillsArt from '../art/home-skills.svg?inline'
+import rulesArt from '../art/home-rules.svg?inline'
+import plansArt from '../art/home-plans.svg?inline'
 import claudeCode from '../marks/claudecode-color.svg?inline'
 import codex from '../marks/codex-color.svg?inline'
 import openCodeLight from '../marks/opencode-light.svg?inline'
@@ -33,26 +37,22 @@ const title = computed(() => {
 })
 const capabilities = computed(() => [
   {
-    name: tr('Hub 密钥管理', 'Hub secrets'), url: '/guide/agent-node#hub-secrets',
-    text: tr('将项目密钥分发给指定的 Codex、AGY 等节点，按需轮换或撤销。', 'Grant project keys to specific nodes, including Codex and AGY. Rotate or revoke them in the Hub.'),
-    icon: 'M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3z M16 8h.1',
+    kind: 'secrets', art: secretsArt, name: tr('Hub 密钥管理', 'Hub secrets'), url: '/guide/agent-node#hub-secrets',
+    text: tr('给 Codex、AGY 等节点\n分发密钥，随时轮换或撤销。', 'Grant keys to specific nodes. Rotate or revoke them from the Hub.'),
   },
   {
-    name: 'Skills Hub', url: '/skillhub/',
-    text: tr('把代码评审、测试等流程写成技能，让其他 Agent 也能复用。', 'Turn code review or testing workflows into skills other agents can use.'),
-    icon: 'm12 2 10 5-10 5L2 7z M2 12l10 5 10-5 M2 17l10 5 10-5',
+    kind: 'skills', art: skillsArt, name: 'Skills Hub', url: '/skillhub/',
+    text: tr('把评审和测试做成技能，\n团队成员都能直接复用。', 'Share code review and testing workflows as reusable skills.'),
   },
   {
-    name: tr('规则管理', 'Team rules'), url: '/guide/agent-node#team-rules',
-    text: tr('在 Hub 统一维护协作规则。节点按需启用，保留项目自己的约定。', 'Maintain shared rules in the Hub. Opt nodes in while keeping each project’s own instructions.'),
-    icon: 'M6 3h10l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z M14 3v6h6 M9 14l2 2 5-5',
+    kind: 'rules', art: rulesArt, name: tr('规则管理', 'Team rules'), url: '/guide/agent-node#team-rules',
+    text: tr('在 Hub 统一维护团队规则，\n各节点按需启用。', 'Apply team rules to selected nodes and keep project instructions.'),
   },
   {
-    name: tr('复用订阅额度', 'Use your subscription'), url: '/guide/agent-node#subscriptions',
-    text: tr('在节点上登录 Codex、Claude Code 或 Antigravity（AGY），沿用各自的订阅额度。', 'Sign in to Codex, Claude Code or Antigravity (AGY) on the node to use your plan’s quota.'),
-    icon: 'M3 18a10 10 0 1 1 18 0z M12 14l5-6 M12 14h.1 M6 12h1 M12 6v1 M17 12h1',
+    kind: 'plans', art: plansArt, name: tr('复用订阅额度', 'Use your subscription'), url: '/guide/agent-node#subscriptions',
+    text: tr('登录 Codex、Claude Code\n或 AGY，沿用已有订阅。', 'Use your Codex, Claude Code or Antigravity plan on the node.'),
   },
-])
+] as const)
 const tasks = computed(() => [
   {
     key: 'hub', title: 'Hub', link: '#deploy-hub', prompt: tr(hubZh, hubEn),
@@ -299,10 +299,13 @@ function tryDemo() {
         </a>
     </nav>
     <section class="wrap capabilities" :aria-label="tr('团队管理', 'For teams')">
-      <a v-for="item in capabilities" :key="item.url" :href="url(item.url)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="item.icon"/></svg>
-        <h2>{{ item.name }}<span aria-hidden="true">↗</span></h2>
+      <a v-for="item in capabilities" :key="item.kind" :href="url(item.url)" :class="item.kind">
+        <img class="art" :src="item.art" width="80" height="64" alt="">
+        <h2>{{ item.name }}</h2>
         <p>{{ item.text }}</p>
+        <svg class="go" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+          <path d="M3 10h14m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
       </a>
     </section>
     <section class="wrap tour">
@@ -621,24 +624,90 @@ h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;bac
 .engines .runtime{min-height:36px}
 .network .engines .runtime:hover{text-decoration:none;color:var(--headline)}
 .capabilities {
-  display:grid;grid-template-columns:repeat(4,1fr);gap:1px;
-  border:1px solid var(--edge);background:var(--edge);border-radius:20px;overflow:hidden
+  font-family: Inter, "Noto Sans SC", system-ui, sans-serif;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: clamp(12px, 1.35vw, 18px);
 }
-.capabilities a {padding:clamp(18px,2vw,30px);background:linear-gradient(130deg,var(--vp-c-bg),var(--vp-c-bg-soft))}
-.capabilities svg {width:26px;fill:none;stroke:var(--headline);stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
-.capabilities a:nth-child(even) svg {stroke:var(--teal)}
-.capabilities h2 {font-size:clamp(17px,1.4vw,21px);letter-spacing:-.015em;display:flex;gap:10px;align-items:center}
-.capabilities h2 span {font-size:16px;color:var(--dim);font-weight:400}
-.capabilities p {font-size:15px;line-height:1.7;margin-top:10px;color:var(--dim);text-wrap:pretty}
-.network .capabilities a:hover,.capabilities a:focus-visible {background:var(--wash);text-decoration:none;outline-offset:-4px}
-.capabilities a:is(:focus-visible,:hover) h2 {color:var(--headline)}
-@media(max-width:1040px){.capabilities{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:560px){
-  .capabilities{grid-template-columns:1fr}
-  .capabilities a{display:grid;grid-template-columns:24px 1fr;gap:6px 13px}
-  .capabilities h2,.capabilities p{grid-column:2;margin:0}
-  .capabilities p{font-size:14px}
-  .capabilities svg{width:22px}
+.secrets { --light: #92ddff; --tone: #3484ff; --shade: #1543c5; }
+.skills  { --light: #83f4dd; --tone: #06b6a3; --shade: #007367; }
+.rules   { --light: #d8bbff; --tone: #9560ff; --shade: #6031cf; }
+.plans   { --light: #ffdf88; --tone: #ff9b32; --shade: #be400f; }
+.capabilities a {
+  --accent: var(--shade);
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto 1fr;
+  align-items: start;
+  min-width: 0;
+  padding: 18px clamp(18px, 1.65vw, 24px) 22px;
+  background: radial-gradient(ellipse 82% 78% at 0 0, color-mix(in srgb, var(--tone) 11%, transparent), transparent), var(--surface);
+  border: 1px solid color-mix(in srgb, var(--tone) 13%, var(--edge));
+  border-radius: 20px;
+  box-shadow: 0 3px 9px -5px var(--shadow);
+}
+.dark .capabilities a { --accent: var(--light); }
+.capabilities .art {
+  max-width: none;
+  width: 72px;
+  height: auto;
+  margin-left: -7px;
+  filter: drop-shadow(0 5px 5px color-mix(in srgb, var(--tone) 18%, transparent));
+}
+.capabilities .go {
+  grid-area: 1 / 2;
+  width: 20px;
+  margin-top: 7px;
+  color: var(--accent);
+  opacity: .88;
+}
+.capabilities h2 {
+  grid-column: 1 / -1;
+  margin: 14px 0 7px;
+  font-size: clamp(18px, 1.45vw, 21px);
+  line-height: 1.3;
+  letter-spacing: -.025em;
+}
+.capabilities p {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--dim);
+  white-space: pre-line;
+  text-wrap: pretty;
+}
+.network .capabilities a:is(:hover, :focus-visible) {
+  text-decoration: none;
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--edge));
+  box-shadow: 0 7px 18px -8px color-mix(in srgb, var(--tone) 27%, transparent);
+}
+.capabilities a:is(:hover, :focus-visible) h2 { color: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .capabilities a { transition: border-color .18s, box-shadow .18s; }
+  .capabilities .art, .capabilities .go { transition: transform .18s; }
+  .capabilities a:is(:hover, :focus-visible) .art { transform: translateY(-3px); }
+  .capabilities a:is(:hover, :focus-visible) .go { transform: translateX(3px); }
+}
+@media (max-width: 1040px) {
+  .capabilities { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .capabilities a { padding: 14px 18px 17px; border-radius: 17px; }
+  .capabilities .art { width: 62px; }
+  .capabilities h2 { margin: 9px 0 5px; }
+  .capabilities p { font-size: 14px; line-height: 1.6; }
+}
+@media (max-width: 560px) {
+  .capabilities { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .capabilities a {
+    grid-template: auto 1fr / auto minmax(0, 1fr) auto;
+    gap: 4px 10px;
+    padding: 15px 16px;
+  }
+  .capabilities .art { grid-area: 1 / 1 / 3 / 2; align-self: center; width: clamp(48px, 15vw, 65px); margin-left: -5px; }
+  .capabilities h2 { grid-column: 2; margin: 0; font-size: 17px; }
+  .capabilities .go { grid-area: 1 / 3; margin-top: 2px; width: 18px; }
+  .capabilities p { grid-column: 2 / 4; }
 }
 .tour,.split{padding:clamp(60px,7vw,104px) 0}
 .tourHead{justify-content:space-between;align-items:end}
