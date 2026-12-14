@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { hostSupervisorIdentityRows } from "./host-supervisor-identity.js";
 import { buildServeErrorResponse } from "./serve-error.js";
 import { sanitizeRuntimeReadiness } from "./runtime-readiness.js";
+import { sanitizeWindowsRuntimeBoundaryCapabilities } from "./windows-runtime-boundaries.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { sanitizeCodexQuotaForSnapshot, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
 import { sanitizeGrokQuotaForSnapshot, type GrokQuotaSnapshot } from "./grok-quota-sanitize.js";
@@ -9242,6 +9243,7 @@ return Bun.serve({
           let snapObservedMsAgo: number | undefined;
           let snapReadiness: ReturnType<typeof sanitizeRuntimeReadiness>;
           let snapRuntimeInstallCap: ReturnType<typeof sanitizeRuntimeInstallCapability> = {};
+          let snapWindowsBoundaries: ReturnType<typeof sanitizeWindowsRuntimeBoundaryCapabilities> = {};
           // #4495 —— 源能力,只在 daemon 真的按契约上报时才有键。
           const snapCaps: Record<string, string> = {};
           if (r.config_snapshot) {
@@ -9249,6 +9251,7 @@ return Bun.serve({
               const parsed = typeof r.config_snapshot === "string" ? JSON.parse(r.config_snapshot) : r.config_snapshot;
               snapRole = typeof parsed?.role === "string" ? parsed.role : null;
               snapRuntimeInstallCap = sanitizeRuntimeInstallCapability(parsed);
+              snapWindowsBoundaries = sanitizeWindowsRuntimeBoundaryCapabilities(parsed);
               const caps = parsed?.daemon_capabilities;
               if (typeof caps?.adopt_capable === "boolean") snapAdoptCapable = caps.adopt_capable;
               if (snapshotReportsAdoptionDiscovery(parsed)) snapAdoptionDiscovery = true;
@@ -9284,10 +9287,11 @@ return Bun.serve({
           }
           return { row: r, role: snapRole, canCreate: snapCanCreate, blockedReason: snapBlockedReason,
             observedMsAgo: snapObservedMsAgo, readiness: snapReadiness, runtimeInstallCap: snapRuntimeInstallCap,
+            windowsBoundaries: snapWindowsBoundaries,
             adoptCapable: snapAdoptCapable, adoptionDiscovery: snapAdoptionDiscovery, caps: snapCaps };
         })
         .filter(({ role }) => role === "host_supervisor")
-        .map(({ row: r, canCreate, blockedReason, observedMsAgo, readiness, runtimeInstallCap, adoptCapable, adoptionDiscovery, caps }) => {
+        .map(({ row: r, canCreate, blockedReason, observedMsAgo, readiness, runtimeInstallCap, windowsBoundaries, adoptCapable, adoptionDiscovery, caps }) => {
           let online = false;
           let lastSeenAt: string | null = null;
           if (r.session_last_seen) {
@@ -9376,6 +9380,13 @@ return Bun.serve({
           }
           if (runtimeInstallCap.installable_runtimes !== undefined) {
             out.installable_runtimes = runtimeInstallCap.installable_runtimes;
+          }
+          // #6238 —— 原生 Windows 宿主机平台与结构化运行时边界（不含路径与凭据，老 daemon / 非 Windows 不报则不输出键）。
+          if (windowsBoundaries.host_platform !== undefined) {
+            out.host_platform = windowsBoundaries.host_platform;
+          }
+          if (windowsBoundaries.windows_runtime_boundaries !== undefined) {
+            out.windows_runtime_boundaries = windowsBoundaries.windows_runtime_boundaries;
           }
           // app「新建节点」确认页的默认工作目录根。出现即表示该 daemon 认 node_spec.workdir;
           // 缺席(老 daemon / 老 hub 的 zod 剥掉了它)时 app 藏起那一行、不发 workdir。

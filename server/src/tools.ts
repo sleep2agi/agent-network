@@ -10,6 +10,10 @@ import {
   sanitizeRuntimeInstallSnapshotInPlace,
   validateRuntimeInstallAckForStorage,
 } from "./runtime-install.js";
+import {
+  sanitizeWindowsRuntimeBoundariesSnapshotInPlace,
+  sanitizeWindowsRuntimeBoundaryCapabilities,
+} from "./windows-runtime-boundaries.js";
 import { sanitizeManagedProfileSnapshot } from "./managed-profile.js";
 import { cacheManagedProfileFromRules, indexManagedProfileEmployee, invalidateManagedProfileCache } from "./profile-card.js";
 import {
@@ -1361,6 +1365,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           // 写入与读取双侧严格消毒，坏值绝不拒掉心跳）。
           runtime_install_capable: z.unknown().optional(),
           installable_runtimes: z.unknown().optional(),
+          // #6238 —— 原生 Windows 宿主机平台与结构化运行时边界（compact z.unknown() 保 tools/list 预算，
+          // 写入与读取双侧严格白名单消毒，坏值绝不拒掉心跳）。
+          host_platform: z.unknown().optional(),
+          windows_runtime_boundaries: z.unknown().optional(),
         }).optional(),
       }).optional().describe("Config snapshot"),
       // app#225 follow-up — the reporting process answers the `rules_file`
@@ -5969,6 +5977,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             allowed_secret_keys: secrets,
             host_telemetry: telemetry,
             ...sanitizeRuntimeInstallCapability(snapParsed),
+            ...sanitizeWindowsRuntimeBoundaryCapabilities(snapParsed),
             ...(workdirRoot ? { default_workdir_root: workdirRoot } : {}),
           };
         });
@@ -9238,6 +9247,7 @@ export function trustedConfigSnapshotForNode(
   sanitizeGrokCatalogSnapshotInPlace(copy);
   sanitizeSecretBrokerSnapshotInPlace(copy);
   sanitizeRuntimeInstallSnapshotInPlace(copy);
+  sanitizeWindowsRuntimeBoundariesSnapshotInPlace(copy);
   sanitizeGrokQuotaSnapshotInPlace(copy);
   sanitizeWorktreeSnapshotInPlace(copy);
   if ("managed_profile" in copy) {
