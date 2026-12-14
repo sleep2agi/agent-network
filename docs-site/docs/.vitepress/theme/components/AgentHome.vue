@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useData } from 'vitepress'
-import HomeCapabilityArt from './HomeCapabilityArt.vue'
+import secretsArt from '../art/home-secrets.svg?inline'
+import skillsArt from '../art/home-skills.svg?inline'
+import rulesArt from '../art/home-rules.svg?inline'
+import plansArt from '../art/home-plans.svg?inline'
 import claudeCode from '../marks/claudecode-color.svg?inline'
 import codex from '../marks/codex-color.svg?inline'
 import openCodeLight from '../marks/opencode-light.svg?inline'
@@ -34,19 +37,19 @@ const title = computed(() => {
 })
 const capabilities = computed(() => [
   {
-    kind: 'secrets', name: tr('Hub 密钥管理', 'Hub secrets'), url: '/guide/agent-node#hub-secrets',
+    kind: 'secrets', art: secretsArt, name: tr('Hub 密钥管理', 'Hub secrets'), url: '/guide/agent-node#hub-secrets',
     text: tr('给 Codex、AGY 等节点\n分发密钥，随时轮换或撤销。', 'Grant keys to specific nodes. Rotate or revoke them from the Hub.'),
   },
   {
-    kind: 'skills', name: 'Skills Hub', url: '/skillhub/',
+    kind: 'skills', art: skillsArt, name: 'Skills Hub', url: '/skillhub/',
     text: tr('把评审和测试做成技能，\n团队成员都能直接复用。', 'Share code review and testing workflows as reusable skills.'),
   },
   {
-    kind: 'rules', name: tr('规则管理', 'Team rules'), url: '/guide/agent-node#team-rules',
+    kind: 'rules', art: rulesArt, name: tr('规则管理', 'Team rules'), url: '/guide/agent-node#team-rules',
     text: tr('在 Hub 统一维护团队规则，\n各节点按需启用。', 'Apply team rules to selected nodes and keep project instructions.'),
   },
   {
-    kind: 'plans', name: tr('复用订阅额度', 'Use your plan'), url: '/guide/agent-node#subscriptions',
+    kind: 'plans', art: plansArt, name: tr('复用订阅额度', 'Use your plan'), url: '/guide/agent-node#subscriptions',
     text: tr('登录 Codex、Claude Code\n或 AGY，沿用已有订阅。', 'Use your Codex, Claude Code or Antigravity plan on the node.'),
   },
 ] as const)
@@ -297,7 +300,7 @@ function tryDemo() {
     </nav>
     <section class="wrap capabilities" :aria-label="tr('团队管理', 'For teams')">
       <a v-for="item in capabilities" :key="item.kind" :href="url(item.url)" :class="item.kind">
-        <HomeCapabilityArt class="art" :kind="item.kind" />
+        <img class="art" :src="item.art" width="80" height="64" alt="">
         <h2>{{ item.name }}</h2>
         <p>{{ item.text }}</p>
         <svg class="go" viewBox="0 0 20 20" aria-hidden="true" focusable="false">

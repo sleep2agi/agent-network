@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 64" width="80" height="64" fill="none" stroke-linejoin="round" stroke-linecap="round">
+  <defs>
+    <linearGradient id="enamel" x1="0" y1="0" x2=".75" y2="1">
+      <stop stop-color="#ffdf88" />
+      <stop offset=".52" stop-color="#ff9b32" />
+      <stop offset="1" stop-color="#be400f" />
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="white"/><stop offset="1" stop-color="#ffdf88"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <!-- A meter and its remaining charge. -->
+    <circle cx="39" cy="33" r="24" fill="url(#enamel)"/>
+    <path d="M18 37a21 21 0 1 1 42 0" stroke="white" stroke-opacity=".38" stroke-width="3"/>
+    <path d="M18 37a21 21 0 0 1 32-22" stroke="white" stroke-width="3"/>
+    <path d="m42 20-14 17h10l-3 11 15-18H39Z" fill="white" stroke="white" stroke-width="2"/>
+    <path d="M63 23c12-1 11 5 3 11-12 10-36 19-51 19-10 0-10-5 0-12" stroke="#be400f" stroke-width="3.5"/>
+    <path d="M64 22c12-1 10 5 2 11-12 10-36 19-51 19-10 0-10-5 0-12" stroke="url(#glass)" stroke-width="2.3"/>
+    <circle cx="61" cy="38" r="4" fill="#ffdf88" stroke="white"/>
+  </g>
+</svg>
