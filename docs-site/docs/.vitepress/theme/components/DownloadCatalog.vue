@@ -28,12 +28,28 @@ type Catalog = {
   platforms: Platform[]
 }
 
+type DesktopOs = 'macos' | 'windows' | 'linux'
+
+type RuntimeLocalCard = {
+  id: 'codex' | 'opencode' | 'claude'
+  name: string
+  ids: string
+  status: 'supported' | 'partial' | 'unsupported'
+  statusLabel: string
+  boundary: string
+  auth: string
+  fallback: string
+  docSlug: string
+  docLabel: string
+}
+
 const props = withDefaults(defineProps<{ lang?: 'zh' | 'en' }>(), { lang: 'zh' })
 const zh = computed(() => props.lang !== 'en')
 const { frontmatter } = useData()
 const catalog = shallowRef<Catalog>(frontmatter.value.downloadCatalog)
 const refreshFailed = ref(false)
 const currentPlatform = ref('')
+const selectedOs = ref<DesktopOs>('macos')
 
 const t = (cn: string, en: string) => zh.value ? cn : en
 const guide = (slug: string) => withBase(t('/guide/', '/en/guide/') + slug)
@@ -52,6 +68,225 @@ const labels = computed(() => [
   { id: 'ios', name: 'iPhone / iPad', hint: 'TestFlight',
     instruction: t('在 TestFlight 中接受邀请，再点击安装。', 'Accept your invitation in TestFlight, then tap Install.') },
 ])
+
+const desktopOsTabs: Array<{ id: DesktopOs; label: string }> = [
+  { id: 'macos', label: 'macOS' },
+  { id: 'windows', label: 'Windows' },
+  { id: 'linux', label: 'Linux' },
+]
+
+const osRuntimeSummary = computed<Record<DesktopOs, string>>(() => ({
+  macos: t(
+    '桌面内置 Hub 与本机 daemon 已验证（Apple 芯片）；首次试用选择「本地工作区」即可，无需域名或云主机。',
+    'Built-in Hub and local daemon verified on Apple Silicon. Pick Local workspace on first launch — no domain or cloud server needed.',
+  ),
+  windows: t(
+    '桌面内置本地 Hub 可直接体验；注意 Windows 上的 daemon 暂不支持远控建节点，本机新建节点请在本机终端运行 anet CLI 或使用同机 WSL2。',
+    'Built-in local Hub runs on Windows, but the Windows daemon cannot create child nodes yet. Create local nodes via anet CLI in a terminal or WSL2 — no cloud server needed.',
+  ),
+  linux: t(
+    'CLI 与本机 daemon 全生命周期已验证，是支持全部 Runtime（含 OpenCode V2 共享服务）最完整的本机环境。',
+    'CLI and local daemon lifecycle are verified end-to-end — the most complete local environment across all runtimes, including OpenCode V2 shared sessions.',
+  ),
+}))
+
+const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
+  macos: [
+    {
+      id: 'codex',
+      name: 'Codex',
+      ids: 'codex-sdk · codex-app-server',
+      status: 'supported',
+      statusLabel: t('本机可用', 'Supported'),
+      boundary: t(
+        '本机 daemon 创建与运行可用；codex-sdk 适合后台接单，codex-app-server（向导选 codex-cli）支持 tmux 终端人机共存。',
+        'Supported via local daemon or CLI. Use codex-sdk for background tasks, or codex-app-server (codex-cli) for shared tmux TUI sessions.',
+      ),
+      auth: t(
+        '先在本机终端运行 codex login（复用 ChatGPT 订阅），或在节点配置填入 OPENAI_API_KEY。',
+        'Run codex login in a local terminal (reuses your ChatGPT plan) or set OPENAI_API_KEY in node config.',
+      ),
+      fallback: t(
+        '未识别本机或提示未登录：在「服务器」重新扫描并确认本机 daemon 在线，终端重跑 codex login；仍异常可改用 anet node create 并运行 anet doctor 排查。',
+        'If undetected or signed out: rescan in Servers to verify local daemon registration, rerun codex login, or fall back to anet node create + anet doctor locally.',
+      ),
+      docSlug: 'codex-copresence',
+      docLabel: t('Codex 指南', 'Codex guide'),
+    },
+    {
+      id: 'opencode',
+      name: 'OpenCode',
+      ids: 'opencode-cli · V1 / V2 共享服务',
+      status: 'partial',
+      statusLabel: t('V1 可用 · V2 预览', 'V1 ready · V2 preview'),
+      boundary: t(
+        'V1（默认 opencode-ai）支持 headless 与共存（默认关本机工具，需执行命令须设 flags.opencodeUnsafeTools=true）；V2 共享服务（@opencode/cli@2.0.22，仅共存）目前端到端验收在 Linux，桌面向导尚未接入 V2 创建。',
+        'V1 (default opencode-ai) supports headless and co-presence (local tools disabled by default unless flags.opencodeUnsafeTools=true). V2 shared-server co-presence (@opencode/cli@2.0.22) is verified on Linux; desktop wizard creation is not wired yet.',
+      ),
+      auth: t(
+        'V1 走 ANTHROPIC_API_KEY / anet opencode auth-login（免费 Zen 模型不能与默认安全预设同用）；V2 读取本机 opencode.json 的 provider/model 与环境变量，且需与 V1 装在独立 npm 前缀。',
+        'V1 uses ANTHROPIC_API_KEY or anet opencode auth-login (free Zen tier rejects tool-disabled defaults). V2 reads local opencode.json provider/model and env vars and must use a separate npm prefix from V1.',
+      ),
+      fallback: t(
+        '遇 opencode_generation_mismatch 请检查 V1/V2 独立前缀与 opencode --version；V1 免费档拒答请换带 Key 供应商；macOS 若需开箱稳跑本机节点，优先切换 codex-sdk 或 claude-agent-sdk。',
+        'On opencode_generation_mismatch, verify separate V1/V2 prefixes and opencode --version. If free tier rejects tool-off defaults, use a keyed provider or switch locally to codex-sdk / claude-agent-sdk.',
+      ),
+      docSlug: 'opencode',
+      docLabel: t('OpenCode V2 指南', 'OpenCode V2 guide'),
+    },
+    {
+      id: 'claude',
+      name: 'Claude Agent SDK',
+      ids: 'claude-agent-sdk · claude-code-cli',
+      status: 'supported',
+      statusLabel: t('本机可用', 'Supported'),
+      boundary: t(
+        '本机 daemon 创建与运行稳定；支持 Anthropic 原生及 MiniMax、DeepSeek、GLM、Kimi、OpenRouter、vLLM 等兼容接口（有 Claude 订阅也可直选 claude-code-cli）。',
+        'Verified with local daemon and CLI. Connects Anthropic or compatible providers (MiniMax, DeepSeek, GLM, Kimi, OpenRouter, vLLM); choose claude-code-cli to reuse a Claude subscription.',
+      ),
+      auth: t(
+        '向导选择供应商并填入 API Key（或引用 Hub 密钥金库）；使用 claude-code-cli 时先在本机运行 claude auth login。',
+        'Pick a provider and enter an API key (or Hub Vault reference) in the wizard; for claude-code-cli, run claude auth login locally first.',
+      ),
+      fallback: t(
+        '若报 401 或节点无回复：核对 ANTHROPIC_BASE_URL 与 API Key 是否匹配，并在节点日志或终端运行 anet doctor 查看具体报错。',
+        'On 401 or silent turns: verify ANTHROPIC_BASE_URL matches your API key, inspect node logs, or run anet doctor in the project directory.',
+      ),
+      docSlug: 'multi-model',
+      docLabel: t('模型与供应商', 'Models & providers'),
+    },
+  ],
+  windows: [
+    {
+      id: 'codex',
+      name: 'Codex',
+      ids: 'codex-sdk · codex-app-server',
+      status: 'partial',
+      statusLabel: t('请走本机 CLI / WSL2', 'Use local CLI / WSL2'),
+      boundary: t(
+        '桌面端内置本地 Hub 可用，但 Windows daemon 暂不支持远控创建节点（会报 anet_bin_unsafe_path）；Codex TUI 共存在 Windows 上存在约 8% 间歇失败。',
+        'Built-in local Hub runs on Windows, but Windows daemon cannot create nodes yet (anet_bin_unsafe_path), and Codex TUI co-presence has ~8% intermittent flakiness on native Windows.',
+      ),
+      auth: t(
+        '在 PowerShell / 终端运行 codex login，或在节点配置填入 OPENAI_API_KEY。',
+        'Run codex login in PowerShell/terminal or set OPENAI_API_KEY in the node configuration.',
+      ),
+      fallback: t(
+        '无需云主机：不要通过 Windows daemon 点「新建节点」，改在本机终端运行 anet node create 与 anet node start 连回 http://127.0.0.1:9200，或直接在同机 WSL2（Ubuntu）中运行节点。',
+        'No cloud server needed: skip Windows daemon node creation and run anet node create / anet node start against http://127.0.0.1:9200, or run the node inside local WSL2 (Ubuntu).',
+      ),
+      docSlug: 'support-matrix',
+      docLabel: t('查看支持矩阵', 'Support matrix'),
+    },
+    {
+      id: 'opencode',
+      name: 'OpenCode',
+      ids: 'opencode-cli · V1 / V2 共享服务',
+      status: 'unsupported',
+      statusLabel: t('原生暂不支持 · 请用 WSL2', 'Not native · Use WSL2'),
+      boundary: t(
+        'OpenCode V1 与 V2 共享服务共存均不支持 Windows 原生环境（POSIX 路径与 tmux 依赖）。',
+        'Neither OpenCode V1 nor V2 shared-server co-presence is supported on native Windows (requires POSIX paths and tmux).',
+      ),
+      auth: t(
+        'Windows 原生不可用；若要在同一台电脑使用 OpenCode，请在 WSL2（Ubuntu）内按 Linux 步骤配置 opencode.json 与供应商环境变量。',
+        'Unavailable natively on Windows. To run OpenCode on the same PC, configure opencode.json and provider env vars inside WSL2 (Ubuntu).',
+      ),
+      fallback: t(
+        '无需云主机：Windows 原生直接改选 claude-agent-sdk 或 codex-sdk，或在同机 WSL2 中启动 OpenCode 节点连回本机 Hub。',
+        'No cloud server needed: choose claude-agent-sdk or codex-sdk on native Windows, or run OpenCode inside local WSL2 connected to your local Hub.',
+      ),
+      docSlug: 'opencode',
+      docLabel: t('OpenCode V2 指南', 'OpenCode V2 guide'),
+    },
+    {
+      id: 'claude',
+      name: 'Claude Agent SDK',
+      ids: 'claude-agent-sdk · claude-code-cli',
+      status: 'partial',
+      statusLabel: t('推荐本机 CLI / WSL2', 'Local CLI / WSL2'),
+      boundary: t(
+        '支持以 API Key 接入 Anthropic 与主流兼容供应商；同样受限于 Windows daemon 暂不支持远控建节点，需经本机终端 CLI 或 WSL2 启动节点。',
+        'Works with Anthropic and compatible API providers. Because Windows daemon cannot create nodes yet, start nodes directly via local CLI or inside WSL2.',
+      ),
+      auth: t(
+        '向导选择供应商并填入 API Key；选 claude-code-cli 时先在本机终端完成 claude auth login。',
+        'Select a provider and supply your API key in anet node create; for claude-code-cli, run claude auth login first.',
+      ),
+      fallback: t(
+        '若桌面端「新建节点」选中 Windows daemon 失败，切到本机项目目录运行 anet node create（选 claude-agent-sdk）并 anet node start 连回本机 Hub；用 anet doctor 核查连通性。',
+        'If desktop creation fails on Windows daemon, run anet node create (claude-agent-sdk) and anet node start in your local project directory against the local Hub, then check with anet doctor.',
+      ),
+      docSlug: 'runtimes',
+      docLabel: t('运行时指南', 'Runtime guide'),
+    },
+  ],
+  linux: [
+    {
+      id: 'codex',
+      name: 'Codex',
+      ids: 'codex-sdk · codex-app-server',
+      status: 'supported',
+      statusLabel: t('全能力已验证', 'Fully verified'),
+      boundary: t(
+        'CLI、本机 daemon 创建/启停以及 codex-app-server（tmux 人机共存）在 Linux 均已验证可用。',
+        'CLI, local daemon create/lifecycle, and codex-app-server tmux co-presence are all verified on Linux.',
+      ),
+      auth: t(
+        '本机先运行 codex login，或通过节点环境变量提供 OPENAI_API_KEY。',
+        'Sign in locally with codex login or provide OPENAI_API_KEY via node environment.',
+      ),
+      fallback: t(
+        '节点未上线或无回复时，在项目目录运行 anet doctor 并查看 .anet/nodes/<alias>/logs/ 定位登录或网络错误。',
+        'If a node stays offline or silent, run anet doctor in the project directory and inspect .anet/nodes/<alias>/logs/.',
+      ),
+      docSlug: 'codex-copresence',
+      docLabel: t('Codex 指南', 'Codex guide'),
+    },
+    {
+      id: 'opencode',
+      name: 'OpenCode',
+      ids: 'opencode-cli · V1 / V2 共享服务',
+      status: 'supported',
+      statusLabel: t('V1 / V2 均已验收', 'V1 & V2 verified'),
+      boundary: t(
+        'V1（默认 opencode-ai）支持 headless 与共存（默认关本机工具）；V2 共享服务（@opencode/cli@2.0.22，preview）在 Linux 完成共存验收，仅支持共存模式且须显式传 --opencode-generation v2 --opencode-unsafe-tools。',
+        'V1 (default opencode-ai) supports headless and co-presence (tools off by default). V2 shared-server co-presence (@opencode/cli@2.0.22, preview) is verified on Linux with --opencode-generation v2 --opencode-unsafe-tools.',
+      ),
+      auth: t(
+        'V1 走 ANTHROPIC_API_KEY / anet opencode auth-login；V2 读取 ~/.config/opencode/opencode.json 或项目 opencode.json 中已配好的 provider/model，V1/V2 必须装在独立 npm 前缀（umask 0022）。',
+        'V1 uses ANTHROPIC_API_KEY or anet opencode auth-login. V2 reads provider/model from ~/.config/opencode/opencode.json or project opencode.json and requires a separate npm prefix (umask 0022).',
+      ),
+      fallback: t(
+        '报 unsafe directory ownership 检查前缀目录组写位；缺 /run/user/<uid> 时设置 ANET_OPENCODE_SAFE_BASE；报 opencode_generation_mismatch 核对 opencode --version 为 2.0.22。',
+        'On unsafe directory ownership, clear group-write bits on the prefix; if /run/user/<uid> is absent, set ANET_OPENCODE_SAFE_BASE; on opencode_generation_mismatch, verify opencode --version is 2.0.22.',
+      ),
+      docSlug: 'opencode',
+      docLabel: t('OpenCode V2 指南', 'OpenCode V2 guide'),
+    },
+    {
+      id: 'claude',
+      name: 'Claude Agent SDK',
+      ids: 'claude-agent-sdk · claude-code-cli',
+      status: 'supported',
+      statusLabel: t('全能力已验证', 'Fully verified'),
+      boundary: t(
+        'CLI 与本机 daemon 全生命周期已验证，支持 Anthropic 与所有兼容供应商；有 Claude 订阅时可选 claude-code-cli 零配置接入。',
+        'CLI and local daemon lifecycle are verified for Anthropic and compatible providers; pick claude-code-cli to reuse an existing Claude subscription.',
+      ),
+      auth: t(
+        '在 anet node create 选 vendor 并填 API Key（或 Hub Vault 引用）；claude-code-cli 先运行 claude auth login。',
+        'Select a vendor and enter an API key (or Hub Vault ref) in anet node create; for claude-code-cli, run claude auth login first.',
+      ),
+      fallback: t(
+        '出现 401 或超时时核对 ANTHROPIC_BASE_URL 与 Key，执行 anet doctor 并检查 .anet/nodes/<alias>/logs/。',
+        'On 401 or timeouts, check ANTHROPIC_BASE_URL and API key, run anet doctor, and inspect .anet/nodes/<alias>/logs/.',
+      ),
+      docSlug: 'runtimes',
+      docLabel: t('运行时指南', 'Runtime guide'),
+    },
+  ],
+}))
 
 const primaryUrl = (a: Asset) => (zh.value ? a.mirrorUrl || a.url : a.url || a.mirrorUrl) || undefined
 const alternate = (a: Asset) => a.url && a.mirrorUrl && a.url !== a.mirrorUrl
@@ -108,12 +343,16 @@ onUnmounted(() => pending?.abort())
 onMounted(() => {
   const ua = navigator.userAgent
   const ipad = /Macintosh/i.test(ua) && navigator.maxTouchPoints > 0
-  currentPlatform.value = /OpenHarmony|HarmonyOS/i.test(ua) && !/Android/i.test(ua) ? 'harmony'
+  const detected = /OpenHarmony|HarmonyOS/i.test(ua) && !/Android/i.test(ua) ? 'harmony'
     : /Android/i.test(ua) ? 'android'
     : ipad || /iPhone|iPad|iPod/i.test(ua) ? 'ios'
     : /Windows/i.test(ua) ? 'windows'
     : /Macintosh|Mac OS X/i.test(ua) ? 'macos'
     : /Linux/i.test(ua) ? 'linux' : ''
+  currentPlatform.value = detected
+  if (detected === 'macos' || detected === 'windows' || detected === 'linux') {
+    selectedOs.value = detected
+  }
   refresh()
 })
 </script>
@@ -129,7 +368,7 @@ onMounted(() => {
             <time v-if="catalog.publishedAt" :datetime="catalog.publishedAt">{{ catalog.publishedAt.slice(0, 10) }}</time> ↗
           </a>
           <h1>{{ t('下载', 'Download') }} <span>Agent Network</span></h1>
-          <p>{{ t('在电脑上连接编程助手，出门用手机派任务、看结果。', 'Connect coding agents on desktop. Assign tasks and review results from your phone.') }}</p>
+          <p>{{ t('在电脑上连接编程助手，出门用手机派任务、看结果。首次试用无需域名或云主机。', 'Connect coding agents on desktop and follow up from your phone. No domain or cloud server required for local trials.') }}</p>
           <div class="action" role="status" aria-live="polite">
             <div v-if="recommended" class="row">
               <div class="download-recommendation">
@@ -151,6 +390,25 @@ onMounted(() => {
               <p v-if="currentPlatform === 'ios'">{{ t('iPhone 和 iPad 仅限 TestFlight 邀请。', 'iPhone and iPad require a TestFlight invitation.') }}</p>
               <p v-else-if="currentPlatform === 'linux'">{{ t('本次发布暂无 Linux 桌面安装包。', 'No Linux desktop installer in this release.') }}</p>
             </template>
+          </div>
+
+          <div class="onboarding-split" data-onboarding-paths :aria-label="t('下载完成后的上手方式', 'Choose how to start after download')">
+            <div class="onboarding-cards">
+              <a class="onboarding-card is-primary" :href="guide('getting-started') + '#desktop'">
+                <span class="onboarding-badge">{{ t('本机试用 · 无需云主机', 'Local · No cloud server') }}</span>
+                <strong>{{ t('仅在这台电脑试用', 'Try on this computer only') }} <span>→</span></strong>
+                <small>{{ t('打开「本地工作区」使用内置 Hub，无需域名或云服务器。', 'Open Local workspace with the built-in Hub — no domain or cloud host.') }}</small>
+              </a>
+              <a class="onboarding-card" :href="guide('getting-started') + '#connect-node'">
+                <span class="onboarding-badge is-subtle">{{ t('已有 Hub', 'Existing Hub') }}</span>
+                <strong>{{ t('连接团队（已有 Hub）', 'Connect to a team') }} <span>→</span></strong>
+                <small>{{ t('使用团队提供的 Hub 地址和账号登录，直接接入节点。', 'Sign in with your team’s Hub URL and account to join directly.') }}</small>
+              </a>
+            </div>
+            <p class="onboarding-alt">
+              {{ t('需要新部署一台云端团队 Hub？', 'Need a new cloud Hub for your team?') }}
+              <a :href="guide('getting-started') + '#ai-driver'">{{ t('交给 Agent 代部署（AI Driver）→', 'Let an agent deploy it (AI Driver) →') }}</a>
+            </p>
           </div>
         </div>
         <a class="preview" :href="guide('desktop-app')" :aria-label="t('了解客户端', 'Explore the desktop app')">
@@ -214,6 +472,63 @@ onMounted(() => {
           > {{ t('开发者内测包', 'Developer test build') }}</a></span>
         </p>
       </section>
+
+      <section id="local-runtimes" class="runtime-matrix" :aria-label="t('本机运行时支持边界', 'Local runtime support by OS')">
+        <div class="heading">
+          <div>
+            <h2>{{ t('本机运行时支持边界（无需云主机）', 'Local runtime support by OS (no cloud server needed)') }}</h2>
+            <p class="matrix-sub">{{ t('按操作系统核对 Codex、OpenCode（V1 与 V2 共享服务）与 Claude Agent SDK 的本机边界、授权方式和失败出口。', 'Check local support boundaries, sign-in paths, and local fallbacks for Codex, OpenCode (V1 vs. V2 shared server), and Claude Agent SDK.') }}</p>
+          </div>
+          <a :href="guide('support-matrix')">{{ t('完整支持矩阵', 'Full support matrix') }} →</a>
+        </div>
+
+        <div class="os-tabs" role="tablist" :aria-label="t('选择操作系统', 'Select operating system')">
+          <button
+            v-for="tab in desktopOsTabs"
+            :key="tab.id"
+            type="button"
+            role="tab"
+            :aria-selected="selectedOs === tab.id"
+            :class="['os-tab', { 'is-active': selectedOs === tab.id }]"
+            @click="selectedOs = tab.id"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+
+        <p class="os-summary">{{ osRuntimeSummary[selectedOs] }}</p>
+
+        <div class="runtime-cards">
+          <div v-for="rt in osRuntimeMatrix[selectedOs]" :key="`${selectedOs}-${rt.id}`" class="runtime-card">
+            <div class="rt-head">
+              <div>
+                <h3>{{ rt.name }}</h3>
+                <span class="rt-ids">{{ rt.ids }}</span>
+              </div>
+              <span :class="['rt-status', `st-${rt.status}`]">{{ rt.statusLabel }}</span>
+            </div>
+            <dl class="rt-dl">
+              <div>
+                <dt>{{ t('本机边界', 'Support boundary') }}</dt>
+                <dd>{{ rt.boundary }}</dd>
+              </div>
+              <div>
+                <dt>{{ t('登录 / 授权', 'Sign-in / Auth') }}</dt>
+                <dd>{{ rt.auth }}</dd>
+              </div>
+              <div>
+                <dt>{{ t('失败出口', 'If it fails locally') }}</dt>
+                <dd>{{ rt.fallback }}</dd>
+              </div>
+            </dl>
+            <div class="rt-foot">
+              <a :href="guide(rt.docSlug)">{{ rt.docLabel }} →</a>
+              <a :href="withBase(t('/troubleshooting', '/en/troubleshooting'))">{{ t('故障排查', 'Troubleshooting') }} →</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <div class="resources">
         <section>
           <h2>{{ t('安装与登录', 'Installation and sign-in') }}</h2>
@@ -223,12 +538,14 @@ onMounted(() => {
           </details>
           <details>
             <summary>{{ t('第一次打开应用', 'First time opening the app') }}</summary>
-            <p>{{ t('在电脑上选择「本地工作区」即可使用内置 Hub。加入已有团队，请用团队提供的 Hub 地址和账号登录。', 'Choose Local workspace on desktop to use the built-in Hub. For an existing team, sign in with the Hub address and account provided by your team.') }}</p>
+            <p>{{ t('在电脑上选择「本地工作区」即可使用内置 Hub，无需域名或云主机。加入已有团队，请用团队提供的 Hub 地址和账号登录。', 'Choose Local workspace on desktop to use the built-in Hub — no domain or cloud server required. For an existing team, sign in with the Hub address and account provided by your team.') }}</p>
           </details>
         </section>
         <section class="next">
           <h2>{{ t('接下来', 'Next steps') }}</h2>
-          <a :href="guide('getting-started')">{{ t('连接第一个 Agent', 'Connect your first agent') }} <span>→</span></a>
+          <a :href="guide('getting-started') + '#desktop'">{{ t('仅在这台电脑试用（本机上手）', 'Try on this computer only (local quick start)') }} <span>→</span></a>
+          <a :href="guide('getting-started') + '#connect-node'">{{ t('连接团队（已有 Hub）', 'Connect to a team (existing Hub)') }} <span>→</span></a>
+          <a :href="guide('getting-started') + '#ai-driver'">{{ t('交给 Agent 代部署 Hub（AI Driver）', 'Let an agent deploy a Hub (AI Driver)') }} <span>→</span></a>
           <a :href="guide('desktop-app')">{{ t('客户端使用指南', 'Desktop and mobile guide') }} <span>→</span></a>
           <div class="download-cli"><a :href="guide('install')">{{ t('安装命令行工具 anet', 'Install the anet CLI') }} <span>→</span></a></div>
           <a :href="withBase(t('/changelog', '/en/changelog'))">{{ t('查看更新日志', 'Read the changelog') }} <span>→</span></a>
@@ -273,15 +590,15 @@ svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width:
   mask-image: linear-gradient(90deg, transparent 25%, black 74%);
   pointer-events: none;
 }
-.intro { display: grid; grid-template-columns: 49% 51%; align-items: center; position: relative; min-height: 414px; }
-.pitch { padding: 48px 24px 48px 0; }
+.intro { display: grid; grid-template-columns: minmax(0, 50%) minmax(0, 50%); align-items: center; position: relative; min-height: 414px; }
+.pitch { padding: 44px 24px 44px 0; min-width: 0; }
 .release { display: inline-flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .release span { color: var(--link); font-weight: 650; }
 time::before { content: '/'; margin-right: 9px; opacity: .55; }
-h1 { font-size: clamp(36px, 4vw, 50px); line-height: 1.16; font-weight: 700; letter-spacing: -.025em; margin: 18px 0; text-wrap: balance; }
+h1 { font-size: clamp(34px, 3.8vw, 48px); line-height: 1.16; font-weight: 700; letter-spacing: -.025em; margin: 16px 0; text-wrap: balance; }
 h1 span { white-space: nowrap; word-spacing: .04em; }
-.pitch > p { max-width: 27em; color: var(--muted); font-size: 17px; line-height: 1.7; text-wrap: pretty; }
-.action { margin-top: 26px; min-height: 80px; font-size: 14px; }
+.pitch > p { max-width: 30em; color: var(--muted); font-size: 16px; line-height: 1.65; text-wrap: pretty; }
+.action { margin-top: 22px; min-height: 76px; font-size: 14px; }
 .action p { margin-top: 10px; font-size: 14px; color: var(--muted); }
 .row, .primary, .get { display: flex; align-items: center; }
 .row { gap: 8px 20px; flex-wrap: wrap; align-items: flex-start; }
@@ -301,6 +618,79 @@ h1 span { white-space: nowrap; word-spacing: .04em; }
   transition: background-color .15s, color .15s;
 }
 .primary:hover, .get:hover { background: #114aa9; color: white; text-decoration: none; }
+
+/* Post-download dual onboarding strip (above the fold) */
+.onboarding-split {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--edge);
+}
+.onboarding-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.onboarding-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 13px 14px;
+  border-radius: 13px;
+  border: 1px solid var(--edge);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  text-decoration: none;
+  min-width: 0;
+  transition: border-color .15s, background-color .15s, transform .15s;
+}
+.onboarding-card:hover {
+  border-color: var(--link);
+  text-decoration: none;
+  transform: translateY(-1px);
+}
+.onboarding-card.is-primary {
+  border-color: color-mix(in srgb, var(--link) 42%, var(--edge));
+  background: color-mix(in srgb, var(--vp-c-brand-soft) 55%, var(--vp-c-bg));
+}
+.onboarding-badge {
+  align-self: flex-start;
+  font-size: 11px;
+  font-weight: 650;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--vp-c-brand-soft);
+  color: var(--link);
+}
+.onboarding-badge.is-subtle {
+  background: var(--vp-c-bg-mute);
+  color: var(--muted);
+}
+.onboarding-card strong {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--vp-c-text-1);
+}
+.onboarding-card strong span { color: var(--link); flex-shrink: 0; }
+.onboarding-card small {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  font-weight: 450;
+  overflow-wrap: anywhere;
+}
+.onboarding-alt {
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.onboarding-alt a { margin-left: 4px; }
+
 .preview {
   position: relative;
   display: block;
@@ -317,16 +707,16 @@ h1 span { white-space: nowrap; word-spacing: .04em; }
 .heading { display: flex; gap: 16px; flex-wrap: wrap; align-items: baseline; justify-content: space-between; margin-bottom: 20px; font-size: 14px; }
 h2 { font-weight: 670; font-size: 23px; letter-spacing: -.02em; line-height: 1.4; }
 .packages { background: var(--surface); border: 1px solid var(--edge); border-radius: 18px; }
-article {
+.packages article {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(170px, .9fr) 1fr 1.25fr;
+  grid-template-columns: minmax(170px, .9fr) minmax(0, 1fr) minmax(0, 1.25fr);
   gap: 16px;
   padding: 18px 25px;
   scroll-margin-top: 96px;
 }
-article + article { border-top: 1px solid var(--edge); }
-article:target { background: var(--vp-c-brand-soft); }
+.packages article + article { border-top: 1px solid var(--edge); }
+.packages article:target { background: var(--vp-c-brand-soft); }
 .system { display: flex; align-items: center; gap: 18px; }
 .brand { width: 30px; height: 30px; flex-shrink: 0; }
 .apple, .windows, .android { fill: currentColor; stroke: none; }
@@ -341,7 +731,149 @@ h3 { font-size: 18px; line-height: 1.5; font-weight: 650; }
 .get { order: 1; min-width: 140px; min-height: 44px; padding: 0 14px; font-size: 14px; gap: 7px; background: var(--vp-c-brand-soft); color: var(--link); box-shadow: none; }
 .missing { margin-top: 17px; }
 
-.resources { margin-top: 48px; display: grid; gap: 8%; grid-template-columns: 1fr 1fr; }
+/* Local runtime matrix by OS */
+.runtime-matrix {
+  margin-top: 48px;
+  scroll-margin-top: 90px;
+}
+.matrix-sub {
+  margin-top: 6px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--muted);
+  max-width: 66ch;
+}
+.os-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+}
+.os-tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 600;
+  padding: 7px 16px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color .15s, color .15s;
+}
+.os-tab:hover { color: var(--vp-c-text-1); text-decoration: none; }
+.os-tab.is-active {
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+}
+.os-summary {
+  margin: 14px 0 16px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.runtime-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.runtime-card {
+  display: flex;
+  flex-direction: column;
+  padding: 20px;
+  border-radius: 16px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  min-width: 0;
+}
+.rt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--edge);
+}
+.rt-head h3 {
+  font-size: 16px;
+  line-height: 1.35;
+  margin: 0;
+}
+.rt-ids {
+  display: block;
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.rt-status {
+  font-size: 11.5px;
+  font-weight: 650;
+  padding: 3px 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.rt-status.st-supported {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+}
+.dark .rt-status.st-supported {
+  background: rgba(52, 211, 153, 0.15);
+  color: #6ee7b7;
+}
+.rt-status.st-partial {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+.dark .rt-status.st-partial {
+  background: rgba(251, 191, 36, 0.15);
+  color: #fcd34d;
+}
+.rt-status.st-unsupported {
+  background: rgba(239, 68, 68, 0.11);
+  color: #b91c1c;
+}
+.dark .rt-status.st-unsupported {
+  background: rgba(248, 113, 113, 0.15);
+  color: #fca5a5;
+}
+.rt-dl {
+  margin: 12px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+}
+.rt-dl dt {
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.rt-dl dd {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--vp-c-text-1);
+  overflow-wrap: anywhere;
+}
+.rt-foot {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--edge);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 13px;
+}
+
+.resources { margin-top: 48px; display: grid; gap: 8%; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .resources h2 { margin-bottom: 14px; }
 summary, .next a { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--edge); padding: 12px 0; cursor: pointer; font-size: 15px; font-weight: 520; }
 summary::-webkit-details-marker { display: none; }
@@ -353,25 +885,29 @@ details p { padding-block: 12px; }
   .specs { grid-area: meta; }
   .links { grid-area: links; }
   .system { grid-area: system; }
-  article { grid-template-columns: auto 1fr; grid-template-areas: 'system links' 'meta links'; gap: 5px 15px; }
+  .packages article { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: 'system links' 'meta links'; gap: 5px 15px; }
   .specs { padding-left: 48px; }
   .links { flex-direction: column; align-items: flex-end; }
   .get { order: 0; }
 }
+@media (max-width: 900px) {
+  .runtime-cards { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 800px) {
   .intro { display: block; min-height: 0; }
   .preview { display: none; }
-  .pitch { padding: 40px 0 28px; }
-  .pitch > p { font-size: 16px; }
+  .pitch { padding: 36px 0 28px; }
+  .pitch > p { font-size: 15.5px; }
   .action { margin-top: 20px; }
   .catalog { padding: 30px 0 42px; }
   .heading { margin-bottom: 16px; }
   h2 { font-size: 21px; }
-  .resources { gap: 28px; grid-template-columns: 1fr; margin-top: 32px; }
+  .resources { gap: 28px; grid-template-columns: minmax(0, 1fr); margin-top: 32px; }
 }
 @media (max-width: 590px) {
-  .wrap { width: auto; margin-inline: 20px; }
-  article { padding: 16px; grid-template-columns: 1fr auto; gap: 8px; }
+  .wrap { width: auto; margin-inline: 16px; }
+  .onboarding-cards { grid-template-columns: minmax(0, 1fr); }
+  .packages article { padding: 16px; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
   .system { gap: 10px; }
   .specs { padding-left: 0; }
   .specs span + span::before { padding: 0 4px; }
@@ -383,14 +919,14 @@ details p { padding-block: 12px; }
   .alternatives { font-size: 13px; gap: 2px 10px; }
   .alternatives a { padding-block: 4px; }
   .system p, .specs, .missing { font-size: 13px; }
-  h1 { font-size: clamp(29px, 8.2vw, 40px); margin-block: 12px; }
+  h1 { font-size: clamp(28px, 8vw, 38px); margin-block: 12px; }
   .action .row { gap: 2px 14px; }
   .action .row > a:not(.primary) { min-height: 40px; }
 }
 @media (max-width: 375px) {
-  article { padding: 14px 12px; grid-template-areas: 'system system' 'meta meta' 'links links'; }
+  .packages article { padding: 14px 12px; grid-template-areas: 'system system' 'meta meta' 'links links'; }
   .links { max-width: none; align-items: center; flex-direction: row; justify-content: flex-start; }
   .system p { display: inline; margin-left: 8px; }
-  h3 { display: inline; }
+  .packages h3 { display: inline; }
 }
 </style>
