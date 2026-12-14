@@ -111,6 +111,9 @@ export interface PendingTurn {
   identityConfirmed?: boolean;
   /** task_started must precede any terminal task event. */
   startAnnounced?: boolean;
+  /** The owning task already returned a timeout. Retain the claim, never steer it. */
+  responseTimedOut?: boolean;
+  idleProbe?: Promise<void>;
   /** An unknown successor appeared before our client-id echo. */
   competingTurnObserved?: boolean;
   /** Terminal raced turn/start response or identity confirmation. */
@@ -132,6 +135,8 @@ interface SteeredTurn {
 
 interface QueuedCodexTask {
   followUpAnswer?: boolean;
+  /** A deferred RPC may have reached the server. Never call it unsubmitted. */
+  submissionAttempted?: boolean;
   taskId: string;
   text: string;
   from?: string;
@@ -159,7 +164,7 @@ export interface ActiveTurnReconciliation {
 export interface CodexAppServerTaskActivity {
   taskId: string;
   turnId: string;
-  kind: "item_started" | "agent_delta" | "item_completed";
+  kind: "item_started" | "agent_delta" | "item_completed" | "progress";
 }
 
 export class CodexBridgeNotReadyError extends Error {
@@ -700,7 +705,7 @@ export class CodexAppServerBridge extends EventEmitter {
     pending.turnId = turnId;
     if (this.sideEffectTurnIds.has(turnId)) pending.sideEffectObserved = true;
     if (identityConfirmed) pending.identityConfirmed = true;
-    if (identityConfirmed && pending.followUpAnswer) this.ownedFollowUps?.bindAnswer(pending.taskId, turnId);
+    if (identityConfirmed && pending.followUpAnswer && !pending.responseTimedOut) this.ownedFollowUps?.bindAnswer(pending.taskId, turnId);
     this.pendingTurns.set(turnId, pending);
     if (pending.identityConfirmed && pending.sideEffectObserved) {
       this.emit("task_side_effect", { taskId: pending.taskId, turnId });
@@ -751,20 +756,22 @@ export class CodexAppServerBridge extends EventEmitter {
     { started: true; turnId: string; steered?: boolean } | { started: false; queuedAt: number }
   > {
     if (!this.threadId) { throw new CodexBridgeNotReadyError(); }
-    if (input.interactiveDashboardTask === true && this.ownedFollowUps && !this.draining) {
-      const owner = this.activeTurnId ? this.pendingTurns.get(this.activeTurnId) : undefined;
+    const owner = this.activeTurnId ? this.pendingTurns.get(this.activeTurnId) : undefined;
+    if (input.interactiveDashboardTask === true && this.ownedFollowUps && !this.draining &&
+        !owner?.responseTimedOut && !owner?.idleProbe) {
       if (owner?.identityConfirmed && !owner.followUpAnswer && owner.turnId && await this.ownedFollowUps.admit(input, { taskId: owner.taskId, turnId: owner.turnId }))
         return { started: true, turnId: owner.turnId, steered: true };
     }
-    if (this.followUpSettlement) {
+    if (this.followUpSettlement || this.turnClaimed || this.activeTurnId || this.draining) {
+      // Keep the new body cancellable while checking for a missed terminal.
+      // Only an exact terminal releases the claim and drains the waiting lane.
       this.enqueueWaitingTask(input);
-      this.emit("task_queued", { taskId: input.taskId, depth: this.taskQueue.length });
-      return { started: false, queuedAt: this.taskQueue.length };
-    }
-    if (this.turnClaimed || this.activeTurnId || this.draining) {
-      this.enqueueWaitingTask(input);
-      this.emit("task_queued", { taskId: input.taskId, depth: this.taskQueue.length });
-      return { started: false, queuedAt: this.taskQueue.length };
+      const queuedAt = this.taskQueue.length;
+      this.emit("task_queued", { taskId: input.taskId, depth: queuedAt });
+      if (owner?.responseTimedOut && owner.turnId) {
+        void this.probeIdleTurn(owner.turnId).then(() => this.rejectBlockedSubmissions(owner));
+      }
+      return { started: false, queuedAt };
     }
     if (this.externalActiveTurnId) {
       if (input.steerIfExternalTurn && this.externalActiveTurnSteerable) {
@@ -852,7 +859,7 @@ export class CodexAppServerBridge extends EventEmitter {
       state.acceptedTaskIds.delete(input.taskId);
       if (state.tasks.size === 0) this.steeredTurns.delete(expectedTurnId);
       if (this.externalActiveTurnId === expectedTurnId) this.externalActiveTurnId = null;
-      this.enqueueWaitingTask(input);
+      this.enqueueWaitingTask({ ...input, submissionAttempted: true });
       const queuedAt = this.taskQueue.length;
       this.emit("steer_deferred", {
         taskId: input.taskId,
@@ -869,7 +876,8 @@ export class CodexAppServerBridge extends EventEmitter {
     const human = input.interactiveDashboardTask === true;
     const firstOrdinary = this.taskQueue.findIndex(task => task.interactiveDashboardTask !== true);
     const index = human && retry ? 0 : human || retry ? firstOrdinary : -1;
-    this.taskQueue.splice(index < 0 ? this.taskQueue.length : index, 0, input);
+    this.taskQueue.splice(index < 0 ? this.taskQueue.length : index, 0,
+      retry ? { ...input, submissionAttempted: true } : input);
   }
 
   /** Drain waiting work after a turn finishes. Already claimed work is never preempted. */
@@ -991,6 +999,23 @@ export class CodexAppServerBridge extends EventEmitter {
     this.client.on("turn/started", (params) => this.onTurnStarted(params));
     this.client.on("item/started", (params) => this.onItemStarted(params));
     this.client.on("item/agentMessage/delta", (params) => this.onAgentDelta(params));
+    // Long reasoning and tool calls can make progress without a new item
+    // boundary. Count only actual output, never persist or forward its body.
+    for (const method of [
+      "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/reasoning/delta",
+      "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta",
+      "item/mcpToolCall/progress",
+    ]) {
+      const itemType = method.split("/")[1];
+      this.client.on(method, (p: { threadId?: string; turnId?: string; delta?: unknown; message?: unknown }) => {
+        const output = method === "item/mcpToolCall/progress" ? p?.message : p?.delta;
+        if (p?.threadId !== this.threadId || typeof p.turnId !== "string" ||
+            typeof output !== "string" || !output.length) return;
+        // A missed item/started must not make a command safe to replay.
+        if (!this.sideEffectTurnIds.has(p.turnId)) this.noteOwnedSideEffect(p.turnId, itemType);
+        this.emitTaskActivity(p.turnId, "progress");
+      });
+    }
     this.client.on("item/completed", (params) => this.onItemCompleted(params));
     this.client.on("turn/completed", (params) => this.onTurnCompleted(params));
     this.client.on("error", (err) => this.emit("client_error", err));
@@ -1174,13 +1199,13 @@ export class CodexAppServerBridge extends EventEmitter {
     const pending = this.pendingTurns.get(p.turnId);
     if (!pending) {
       const steered = this.steeredTurns.get(p.turnId);
-      if (steered && typeof p.delta === "string") {
+      if (steered && typeof p.delta === "string" && p.delta.length > 0) {
         steered.agentTextChunks.push(p.delta);
         this.emitTaskActivity(p.turnId, "agent_delta");
       }
       return; // Human TUI is receiving deltas too.
     }
-    if (typeof p.delta === "string") {
+    if (typeof p.delta === "string" && p.delta.length > 0) {
       pending.agentTextChunks.push(p.delta);
       this.emitTaskActivity(p.turnId, "agent_delta");
     }
@@ -1247,6 +1272,51 @@ export class CodexAppServerBridge extends EventEmitter {
    */
   getActiveTurnId(): string | null {
     return this.activeTurnId;
+  }
+
+  /** Only the owner can close admissions. A shorter-lived follow-up must
+   * never quarantine an active owner, a replacement turn or a human TUI. */
+  markResponseTimeout(taskId: string, turnId: string): void {
+    const pending = this.pendingTurns.get(turnId);
+    if (turnId !== this.activeTurnId || pending?.taskId !== taskId) return;
+    pending.responseTimedOut = true;
+    this.rejectBlockedSubmissions(pending);
+  }
+
+  private rejectBlockedSubmissions(owner: PendingTurn): void {
+    if (!this.activeTurnId || this.pendingTurns.get(this.activeTurnId) !== owner) return;
+    for (const input of this.taskQueue.filter(row => !row.submissionAttempted && !row.followUpAnswer)) {
+      this.emit("task_error", {
+        taskId: input.taskId, queued: true,
+        error: "上个任务超时，尚未确认结束。这条消息未提交给 Codex。请在节点上确认上个任务结束后再发送。",
+      });
+      // A runtime listener normally cancels its own row on task_error.
+      if (this.taskQueue.includes(input)) this.cancelQueuedTask(input.taskId);
+    }
+  }
+
+  /** Bound the final read even on a broken socket. A failed read, a missing
+   * turn or an aggregate idle status never authorizes release or replay. */
+  async probeIdleTurn(turnId: string): Promise<void> {
+    const pending = this.pendingTurns.get(turnId);
+    if (!pending || turnId !== this.activeTurnId) return;
+    if (pending.idleProbe) return pending.idleProbe;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const probe = async () => {
+      // A concurrent cheap status poll may not have requested any history.
+      if (this.reconciliationInFlight) await this.reconciliationInFlight;
+      if (turnId === this.activeTurnId && this.pendingTurns.get(turnId) === pending) {
+        await this.reconcileActiveTurn(true);
+      }
+    };
+    pending.idleProbe = Promise.race([
+      probe().catch(error => { this.emit("reconciliation_error", error); }),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, 2500); }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+      pending.idleProbe = undefined;
+    });
+    return pending.idleProbe;
   }
 
   async interruptActiveTurn(expectedTurnId?: string | null): Promise<{ ok: boolean; interrupted: boolean; turnId?: string | null; reason?: string }> {

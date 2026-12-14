@@ -811,13 +811,13 @@ export function codexAppServerThink(
           : `codex-app-server 错误: ${raw}`;
       finish({ replyText, failed: true, queued });
     };
-    const onError = (ev: { taskId: string; error: string; interrupted?: boolean; partialReplyText?: string }) => {
+    const onError = (ev: { taskId: string; error: string; queued?: boolean; interrupted?: boolean; partialReplyText?: string }) => {
       if (ev.taskId !== opts.taskId) return;
       if (ev.interrupted) {
         finish({ replyText: `codex-app-server 错误: ${ev.error}`, failed: true, queued: false, interrupted: true, partialReplyText: ev.partialReplyText });
         return;
       }
-      failCapacityOrFinish(ev.error);
+      failCapacityOrFinish(ev.error, ev.queued);
     };
     const armResponseIdleTimer = () => {
       if (settled || timer) return;
@@ -826,15 +826,33 @@ export function codexAppServerThink(
         queueTimer = undefined;
       }
       lastResponseActivityAt = Date.now();
-      const checkResponseIdle = () => {
-        timer = undefined;
+      const checkResponseIdle = async () => {
         const idleMs = Date.now() - lastResponseActivityAt;
         if (idleMs < timeoutMs) {
           timer = setTimeout(checkResponseIdle, timeoutMs - idleMs);
           return;
         }
+        if (attemptTurnId && bridge.probeIdleTurn) {
+          // Keep the timer handle installed so activity during the final read
+          // still renews the deadline. A terminal notification wins the race.
+          const checking = timer;
+          const checkedTurnId = attemptTurnId;
+          await bridge.probeIdleTurn(checkedTurnId);
+          if (settled || timer !== checking) return;
+          if (checkedTurnId !== attemptTurnId) lastResponseActivityAt = Date.now();
+          const remaining = timeoutMs - (Date.now() - lastResponseActivityAt);
+          if (remaining > 0) {
+            timer = setTimeout(checkResponseIdle, remaining);
+            return;
+          }
+          bridge.markResponseTimeout(opts.taskId, checkedTurnId);
+        }
+        timer = undefined;
+        const label = opts.interactiveDashboardTask ? "任务" : `任务 ${opts.taskId} `;
+        const duration = timeoutMs % 60_000 === 0 ? `${timeoutMs / 60_000} 分钟` : `${Math.ceil(timeoutMs / 1000)} 秒`;
+        log(`[codex-app-server] response idle timeout task=${opts.taskId} turn=${attemptTurnId ?? "unknown"} idleMs=${idleMs}`);
         finish({
-          replyText: `codex-app-server 错误: 任务 ${opts.taskId} 超时（开始处理后连续 ${Math.round(timeoutMs / 1000)}s 无活动；turn 可能仍在后台运行，请先检查共享线程，勿盲目重复派发）`,
+          replyText: `codex-app-server 错误: ${label}超时（开始处理后连续 ${duration}无活动）。Codex 可能仍在执行，请先在节点上检查进度，避免重复执行。`,
           failed: true,
           queued: false,
         });

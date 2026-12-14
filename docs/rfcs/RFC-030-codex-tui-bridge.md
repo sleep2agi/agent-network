@@ -988,5 +988,7 @@ heartbeat 明确声明能力、断线重连仍能 drain 已提交 reply，最后
 - 接管字段已支持 `anet node create --codex-app-server-url <ws> --codex-thread-id <id>`；推荐的人机共存路径是 `anet node start <alias> --copresence` 自动生成并写回字段，不再要求手改 config。
 - `codex resume --remote` 接入时必须带 `codexThreadId`；省略会进入历史会话 picker，容易接错 thread。
 - 每个节点必须使用独立 app-server：CommHub bearer token 是 app-server 进程级环境，不能在多个节点之间复用。
-- 当前任务在 `task_started` 后采用默认 600s 的**无活动阈值**（可由 runtime 选项覆盖），而非总时长硬上限。精确归属于该 task 的 `item/started`、agent delta、`item/completed` 会续期；无关 thread/turn 不会续期。活动状态最多每 30s 通过常规 `report_status(working)` 上报一次。连续静默超时仍不证明 turn 已死，也不会取消底层 Codex turn，错误提示会要求先检查共享线程、不要盲目重复派发。
+- 任务从 `task_started` 起默认连续静默 600 秒才超时。精确归属该任务的 item 开始和完成、消息增量、非空推理增量、命令输出、文件变更输出、计划和 MCP 进度都会续期。桥只用增量通知活动，活动事件不含输出正文。常规 `report_status(working)` 最多每 30 秒一次。
+- 到期时，桥最多再用 2.5 秒核对该回合的历史。读到匹配的终态就按原结果处理，期间收到匹配的进度就续期。读取超时、历史中缺少该回合、只有线程级 `idle` 都不能解除占用。桥不会因此中断 Codex、重放输入或替人审批。
+- 主任务超时后，桥保留该回合的占用并停止向它追加新消息。此前只在队列里等待、从未提交给 Codex 的消息会收到明确提示并退出队列。后续新消息先触发一次限时复查。旧回合已结束时，队列按原规则调度。状态仍不明时，本次新消息不会发给模型。单条追问超时不会封住仍在运行的主任务，也不改变人类 TUI 自己发起的回合。
 - codex-app-server 内层 codex 的 loops MCP（自管 /loop 工具）接线为后续增强; 派工闭环不依赖它。
