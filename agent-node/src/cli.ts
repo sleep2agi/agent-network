@@ -410,7 +410,18 @@ import {
   shouldDrainPendingReplies,
 } from "./inbox-dispatch";
 import { formatInboxSkipLog } from "./inbox-skip-log";
-import { classifyInboundSkip, closeLowValueTask, closeSkippedTask, formatCloseOutcome, type HubToolCall } from "./inbox-skip-close";
+import {
+  classifyInboundSkip,
+  closeLowValueTask,
+  closeSelfTaskWithoutWakeup,
+  closeSkippedTask,
+  createSelfTaskCircuitBreaker,
+  formatCloseOutcome,
+  isIMBridgeMessage,
+  isTrustedSelfTrigger,
+  messageCarriesTask,
+  type HubToolCall,
+} from "./inbox-skip-close";
 import { createSingleFlight } from "./util/single-flight";
 import {
   captureAndScrubLauncherSecretHandshake,
@@ -8961,12 +8972,8 @@ function isLowValueText(text: string, isReply = false): boolean {
   return false;
 }
 
-function isIMBridgeMessage(msg: any): boolean {
-  const meta = msg?.meta || (() => {
-    try { return msg?.meta_json ? JSON.parse(msg.meta_json) : null; } catch { return null; }
-  })();
-  return meta?.im?.bridge === "feishu";
-}
+/** #6264 — Deterministic self-chain / rate-limit / duplicate breaker for bare self-sent tasks. */
+const selfTaskCircuitBreaker = createSelfTaskCircuitBreaker();
 
 /** #4685 —— Hub send_message(steer:true) 的标记：meta_json = {"delivery":"steer"}。 */
 function wantsSteer(msg: any): boolean {
@@ -8977,15 +8984,34 @@ function wantsSteer(msg: any): boolean {
 }
 
 function shouldSkipMessage(from: string, content: string, msgType?: string, msg?: any): string | null {
-  // #519 — logic lives in inbox-skip-close.ts so the verdict is unit-testable.
+  // #519 / #6264 — logic lives in inbox-skip-close.ts so the verdict is unit-testable.
+  const now = Date.now();
+  const imBridge = isIMBridgeMessage(msg);
+  const trustedSelfTrigger = isTrustedSelfTrigger(msg);
+  const selfLoopReason =
+    from === ALIAS
+    && !imBridge
+    && !trustedSelfTrigger
+    && msgType !== "reply"
+    && messageCarriesTask(msgType)
+    && !content.startsWith(`[${ALIAS}]`)
+      ? selfTaskCircuitBreaker.evaluateAndAdmit({
+          content,
+          now,
+          inReplyTo: msg?.in_reply_to ?? null,
+          parentTaskId: msg?.parent_task_id ?? null,
+        })
+      : null;
   return classifyInboundSkip({
     alias: ALIAS,
     from,
     content,
     msgType,
     imBridge: isIMBridgeMessage(msg),
+    trustedSelfTrigger,
+    selfLoopReason,
     lastReplyAt: lastReplyTime[from],
-    now: Date.now(),
+    now,
     cooldownMs: COOLDOWN_MS,
     isLowValue: (text) => isLowValueText(text),
   });
@@ -9246,6 +9272,7 @@ async function processInbox() {
       return;
     }
     inflightMessageIds.add(msg.id);
+    let enteredSelfTurn = false;
     try {
       if (commhubCompensation?.wasConsumed(msg)) {
         log(`[commhub-compensation] suppress replay task=${logicalTaskIdFromInbox(msg).slice(0, 8)}`);
@@ -9322,6 +9349,8 @@ async function processInbox() {
         return;
       }
 
+      const isSelfNonBridgeTask = from === ALIAS && messageCarriesTask(msgType) && !isIMBridgeMessage(msg);
+
       // #1417 — A host_supervisor daemon is a pure-program node: node
       // lifecycle (create/stop/restart/delete/probe) arrives as structured
       // SSE doorbells handled without a model. A free-text task reaching the
@@ -9332,7 +9361,13 @@ async function processInbox() {
       if (isDaemonPureProgramNode(fileConfig.role)) {
         const replyText = daemonProgramReply(ALIAS);
         log(`← [${from}] (host_supervisor: free-text task answered by program, no LLM turn) ${content.slice(0, 80)}`);
-        await deliverReplyReliably(from, replyText, logicalTaskId, false);
+        if (isSelfNonBridgeTask) {
+          const closed = await closeSelfTaskWithoutWakeup(hubToolCall, { alias: ALIAS, taskId: logicalTaskId, msgType, result: replyText, failed: false });
+          if (closed.kind === "error") warn(formatCloseOutcome(logicalTaskId, closed));
+          else if (closed.kind !== "not-applicable") log(formatCloseOutcome(logicalTaskId, closed));
+        } else {
+          await deliverReplyReliably(from, replyText, logicalTaskId, false);
+        }
         await ackAndRecordConsumed(msg, "daemon-program");
         return;
       }
@@ -9362,12 +9397,22 @@ async function processInbox() {
           persistenceSafeContent,
           interactiveDashboardTask,
         );
-        await deliverReplyReliably(from, replyText, logicalTaskId, goalFailed);
+        if (isSelfNonBridgeTask) {
+          const closed = await closeSelfTaskWithoutWakeup(hubToolCall, { alias: ALIAS, taskId: logicalTaskId, msgType, result: replyText, failed: goalFailed });
+          if (closed.kind === "error") warn(formatCloseOutcome(logicalTaskId, closed));
+          else if (closed.kind !== "not-applicable") log(formatCloseOutcome(logicalTaskId, closed));
+        } else {
+          await deliverReplyReliably(from, replyText, logicalTaskId, goalFailed);
+        }
         await ackAndRecordConsumed(msg, "goal");
         return;
       }
 
       // (3b) Run the LLM turn.
+      if (isSelfNonBridgeTask) {
+        selfTaskCircuitBreaker.beginSelfTurn(logicalTaskId);
+        enteredSelfTurn = true;
+      }
       const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME)
         ? appendReadableAttachmentPaths(content, images)
         : extraLocalAttachmentPaths.length > 0
@@ -9456,7 +9501,24 @@ async function processInbox() {
 
       // (3c-e) Persist + ack + try send.
       const replyBody = `[${ALIAS}] ${capReplyText(result)}`;
-      await deliverReplyReliably(from, replyBody, logicalTaskId, failed);
+      if (isSelfNonBridgeTask) {
+        // #6264 — Self-sent tasks close via report_completion (no inbox reply row,
+        // no self-wakeup SSE event), breaking reply-loops at the source.
+        const closed = await closeSelfTaskWithoutWakeup(hubToolCall, {
+          alias: ALIAS,
+          taskId: logicalTaskId,
+          msgType,
+          result: replyBody,
+          failed,
+        });
+        if (closed.kind === "error") warn(formatCloseOutcome(logicalTaskId, closed));
+        else if (closed.kind !== "not-applicable") {
+          log(formatCloseOutcome(logicalTaskId, closed));
+          turnReceiptLedger?.remove(logicalTaskId);
+        }
+      } else {
+        await deliverReplyReliably(from, replyBody, logicalTaskId, failed);
+      }
       try {
         // Keep the transport ACK visibly bound to inbox.id here. Stable
         // task evidence/replies above use logicalTaskId; the compensation
@@ -9467,8 +9529,11 @@ async function processInbox() {
         warn(`ack failed for message ${String(msg.id).slice(0, 8)}: ${e.message}`);
       }
     } finally {
-      inflightMessageIds.delete(msg.id);
       const settledTaskId = logicalTaskIdFromInbox(msg);
+      if (enteredSelfTurn) {
+        selfTaskCircuitBreaker.endSelfTurn(settledTaskId);
+      }
+      inflightMessageIds.delete(msg.id);
       queuedInboxRowByTask.delete(settledTaskId);
       taskLocalFileModeByTaskId.delete(settledTaskId);
       // One runtime admission settled: this is a controllable idle boundary
@@ -9583,6 +9648,7 @@ async function processOpencodeCopresenceMessages() {
       return;
     }
     inflightMessageIds.add(msg.id);
+    let enteredSelfTurn = false;
     try {
       if (!displayedInformationalMessageIds.has(msg.id)) {
         if (wantsSteer(msg)) {
