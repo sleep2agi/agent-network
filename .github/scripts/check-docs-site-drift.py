@@ -225,6 +225,21 @@ def fingerprint(text: str) -> str | None:
     return None
 
 
+def page_fingerprint(text: str, recent: list[str]) -> tuple[str | None, str]:
+    """Pick a recent line still in the Markdown body, then fall back to the body."""
+    # Multiline YAML (e.g. searchIntro: |) can look just like prose. Strip it
+    # from the full file first. A diff may contain only a continuation line.
+    body = re.sub(r"\A\ufeff?---[ \t]*\r?\n.*?^---[ \t]*(?:\r?\n|\Z)", "", text,
+                  flags=re.MULTILINE | re.DOTALL)
+    # Removed lines and HTML comment continuations never reach the reader.
+    visible = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+    current = {line.strip() for line in visible.splitlines() if line.strip()}
+    fp = fingerprint("\n".join(line for line in recent if line.strip() in current))
+    if fp is not None:
+        return fp, "recent-added"
+    return fingerprint(body), "whole-file(weaker)"
+
+
 class SiteMissing(Exception):
     """站点对这个地址回了 404 —— 服务器答了话,只是没有这一页。"""
 
@@ -284,31 +299,8 @@ def run() -> int:
     for rel in samples:
         # 只从「最近新增的行」里选指纹 —— 见 added_lines 的注释。
         # 拿不到新增行时退回整份文件,但那种情况下这一页只能证明"站点还活着"。
-        recent = added_lines(rel)
-        # Drop any added line that lives inside an HTML comment in the current
-        # file — it never renders, so verifying it against the live page is a
-        # guaranteed false MISS (see fingerprint()).
-        try:
-            _ftext = (DOCS / rel).read_text(encoding="utf-8", errors="replace")
-            _clines = set()
-            for _blk in re.findall(r"<!--.*?-->", _ftext, flags=re.DOTALL):
-                for _cl in _blk.split("\n"):
-                    _s = _cl.strip()
-                    if _s:
-                        _clines.add(_s)
-            recent = [l for l in recent if l.strip() not in _clines]
-        except OSError:
-            pass
-        # 🔴 「最近新增」不等于「现在还在」。加了又删的行仍出现在 diff 的 `+` 行里,
-        #    拿它当指纹会让这一页**永久 MISS**,输出与「站点没更新」完全相同。
-        #    实测 deploy/daemon.md 与 en/deploy/daemon.md 都栽在这一条。
-        _current_src = (DOCS / rel).read_text(encoding="utf-8", errors="replace")
-        recent = [ln for ln in recent if ln.strip() and ln.strip() in _current_src]
-        fp = fingerprint("\n".join(recent)) if recent else None
-        source = "recent-added"
-        if fp is None:
-            fp = fingerprint((DOCS / rel).read_text(encoding="utf-8", errors="replace"))
-            source = "whole-file(weaker)"
+        markdown = (DOCS / rel).read_text(encoding="utf-8", errors="replace")
+        fp, source = page_fingerprint(markdown, added_lines(rel))
         if fp is None:
             print(f"  skip {rel} — no stable fingerprint sentence found")
             continue
@@ -516,6 +508,23 @@ def selftest() -> int:
           fp4 == "这是脚本块之后的一句普通正文,长度足够被选中,不含链接与强调符号。", f"got={fp4!r}")
     check("整块都是注释时返回 None",
           fingerprint("<!-- release gate 会拿正在发的版本和这两条戳比对,不一致就拦下发布并列出。 -->\n") is None)
+
+    keywords = "AI Driver, deploy a Hub, create a node, desktop app, command line."
+    paragraph = "Use any agent that can run commands on the target machine to deploy your Hub."
+    metadata = f"---\nsearchIntro: |\n  # Quick start\n\n  {keywords}\n---\n"
+    page = metadata + "# Quick start\n\n" + paragraph
+    check("diff 只有搜索词和新正文时跳过搜索词",
+          page_fingerprint(page, ["  " + keywords, paragraph]) == (paragraph, "recent-added"))
+    check("全文回退也排除多行 YAML 元数据",
+          page_fingerprint(page, [keywords]) == (paragraph, "whole-file(weaker)"))
+    check("只有多行元数据时没有稳定正文",
+          page_fingerprint(metadata, [keywords])[0] is None)
+    check("删除的旧句和多行注释不能盖过实际新增的正文",
+          page_fingerprint(f"<!--\n{keywords}\n-->\n{paragraph}",
+                           [keywords, keywords + " Old wording.", paragraph]) == (paragraph, "recent-added"))
+    check("正文中的分隔线不删除真实段落",
+          page_fingerprint("# Intro\n---\n" + paragraph + "\n---\n", [paragraph]) ==
+          (paragraph, "recent-added"))
 
     for name, ok, detail in cases:
         print(f"  {'ok  ' if ok else 'FAIL'} {name}   {detail}")
