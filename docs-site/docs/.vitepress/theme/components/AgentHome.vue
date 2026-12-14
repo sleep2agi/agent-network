@@ -7,6 +7,10 @@ import openCodeLight from '../marks/opencode-light.svg?inline'
 import openCodeDark from '../marks/opencode-dark.svg?inline'
 import grok from '../marks/grok.svg?inline'
 import antigravity from '../marks/antigravity-color.svg?inline'
+import hubZh from '../../../guide/ai-driver/hub-zh.txt?raw'
+import hubEn from '../../../guide/ai-driver/hub-en.txt?raw'
+import nodeZh from '../../../guide/ai-driver/node-zh.txt?raw'
+import nodeEn from '../../../guide/ai-driver/node-en.txt?raw'
 
 // Keep both placements in sync. CSS selects the OpenCode mark before hydration.
 const runtimeLogos = {
@@ -49,6 +53,35 @@ const capabilities = computed(() => [
     icon: 'M3 18a10 10 0 1 1 18 0z M12 14l5-6 M12 14h.1 M6 12h1 M12 6v1 M17 12h1',
   },
 ])
+const tasks = computed(() => [
+  {
+    key: 'hub', title: 'Hub', link: '#deploy-hub', prompt: tr(hubZh, hubEn),
+    icon: 'M7 19a5 5 0 0 1-1-9.9A7 7 0 0 1 19.5 11 4 4 0 0 1 19 19H7Z',
+    text: tr('建议在阿里云等云平台部署一个 Hub。客户端和节点都连到这里，由 Hub 转发任务和回复。', 'Host a Hub on Alibaba Cloud or another cloud provider. Connect your clients and nodes to it to route tasks and replies.'),
+    action: tr('复制部署 Hub 的任务', 'Copy Hub deployment task'),
+  },
+  {
+    key: 'node', title: tr('节点 Runtime', 'Node runtimes'), link: '#connect-node', prompt: tr(nodeZh, nodeEn),
+    icon: 'M3 4h18v16H3z M7 9l3 3-3 3m6 0h4',
+    text: tr('在电脑或服务器上运行节点。Codex、反重力（AGY）和 Claude Code 都能沿用你的订阅额度。', 'Run nodes on your computers and servers. Use your own Codex, Antigravity (AGY) or Claude Code subscription.'),
+    action: tr('复制创建节点的任务', 'Copy node setup task'),
+  },
+])
+const copied = ref('')
+const preview = ref('')
+let resetCopy: number | undefined
+async function copyTask(key: string, prompt: string) {
+  window.clearTimeout(resetCopy)
+  copied.value = ''
+  try {
+    await navigator.clipboard.writeText(prompt.trim())
+    copied.value = key
+    resetCopy = window.setTimeout(() => { copied.value = '' }, 2600)
+  } catch {
+    preview.value = key
+  }
+}
+onUnmounted(() => window.clearTimeout(resetCopy))
 const step = ref(0)
 const runtimeGuides = {
   'Claude Code': '/guide/runtimes#claude-code-cli',
@@ -128,7 +161,7 @@ function tryDemo() {
             <a class="solid" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
             <button class="outline" @click="tryDemo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('体验工作台', 'Try the demo') }}</button>
           </div>
-          <div class="more"><a :href="url('/guide/getting-started')">{{ tr('快速上手', 'Get started') }} →</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
+          <div class="more"><a href="#ai-driver">{{ tr('让 Agent 帮你搭建', 'Set up with an agent') }} ↓</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
         </div>
         <div class="scenario">
           <div class="map" role="group" :aria-label="tr('手机和电脑通过 Hub 连接各个节点，选择节点查看示例', 'Phone and desktop connect to agent nodes through the Hub. Select a node to see its step.')">
@@ -217,14 +250,43 @@ function tryDemo() {
           </div>
         </div>
       </div>
-      <div class="wrap engines">
+    </section>
+    <section class="wrap connect" id="ai-driver" aria-labelledby="connect-title">
+      <div class="driver">
+        <h2 id="connect-title"><span>AI Driver</span>{{ tr('让 Agent 帮你搭建', 'Set up with an agent') }}</h2>
+        <a :href="url('/guide/getting-started#ai-driver')">{{ tr('快速上手', 'Quick start') }} →</a>
+      </div>
+      <p>{{ tr('把下面两段任务交给任意能操作目标机器的 Agent。已有 Hub？直接复制创建节点的任务。', 'Give these two tasks to any agent with access to the target machines. Already have a Hub? Start with the node task.') }}</p>
+      <div class="parts">
+        <article>
+          <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v1M6 20h4v-3M14 10h8v11h-8z M17.5 18.5h1"/></svg>{{ tr('客户端', 'Clients') }}</h3>
+          <p>{{ tr('在手机或电脑上登录同一个 Hub。出门用手机派任务，回到电脑继续对话、查看代码和测试结果。', 'Sign in to the same Hub on your phone and desktop. Assign work on the go, then review the code and test results at your desk.') }}</p>
+          <a :href="url('/download')">{{ tr('下载手机和电脑客户端', 'Download the apps') }} →</a>
+        </article>
+        <article v-for="task in tasks" :key="task.key">
+          <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path :d="task.icon"/></svg>{{ task.title }}</h3>
+          <p>{{ task.text }}</p>
+          <div class="prompt-actions">
+            <button v-if="mounted" :data-copy="task.key" @click="copyTask(task.key,task.prompt)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="copied===task.key ? 'M5 12l4 4 10-10' : 'M8 8h12v13H8zM5 16H3V3h12v2'"/></svg>
+              <span aria-live="polite">{{ copied===task.key ? tr('已复制，粘贴给 Agent', 'Copied. Paste it into your agent.') : task.action }}</span>
+            </button>
+            <button v-if="mounted" class="show-task" :aria-expanded="preview===task.key" :aria-controls="'task-'+task.key" @click="preview = preview===task.key ? '' : task.key">
+              {{ preview===task.key ? tr('收起', 'Hide') : tr('查看', 'View') }}
+            </button>
+            <a v-else :href="url('/guide/getting-started'+task.link)">{{ task.action }} →</a>
+          </div>
+          <p v-show="preview===task.key" :id="'task-'+task.key" class="preview" tabindex="0" role="status">{{ task.prompt }}</p>
+        </article>
+      </div>
+    </section>
+    <nav class="wrap engines" :aria-label="tr('运行时指南','Runtime guides')">
         <a class="supported" :href="url('/guide/support-matrix')">{{ tr('支持的运行时','Supported runtimes') }} ↗</a>
         <a v-for="(logos, name) in runtimeLogos" :href="url(runtimeGuides[name])" :key="name" class="runtime" :data-runtime="name">
           <img v-for="src in logos" :key="src" :src="src" alt="">
           {{ name }}
         </a>
-      </div>
-    </section>
+    </nav>
     <section class="wrap capabilities" :aria-label="tr('团队管理', 'For teams')">
       <a v-for="item in capabilities" :key="item.url" :href="url(item.url)">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="item.icon"/></svg>
@@ -434,6 +496,40 @@ h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;bac
 .player .play{color:var(--headline);background:var(--vp-c-brand-soft)}
 .player svg{width:17px}
 .player button:hover{color:var(--vp-c-text-1);background:var(--edge)}
+.connect { scroll-margin-top: 88px; padding: clamp(24px,3vw,40px) 0; border-top: 1px solid var(--edge); }
+.driver, .driver h2, .parts h3, .prompt-actions, .parts button { display: flex; align-items: center; gap: 10px; }
+.driver { justify-content: space-between; flex-wrap: wrap; }
+.driver h2 { margin: 0; font-size: clamp(21px,2.1vw,30px); letter-spacing: -.03em; gap: 14px; }
+.driver h2 span { font-size: .64em; color: var(--headline); background: var(--vp-c-brand-soft); padding: 6px 10px; border-radius: 9px; letter-spacing: -.02em; }
+.connect p { color: var(--dim); margin-top: 14px; line-height: 1.75; text-wrap: pretty; }
+.parts { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); margin-top: 30px; }
+.parts article { display: flex; flex-direction: column; align-items: start; padding-inline: clamp(20px,2.6vw,38px); }
+.parts article + article { border-left: 1px solid var(--edge); }
+.parts article:first-child { padding-left: 0; }
+.parts article:last-child { padding-right: 0; }
+.parts h3 { font-size: 20px; font-weight: 680; letter-spacing: -.025em; }
+.parts svg { width: 26px; stroke-width: 1.75; stroke: var(--headline); fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+.parts p { font-size: 15px; margin: 12px 0 16px; }
+.driver a, .parts article > a, .parts button { font-size: 14px; font-weight: 620; color: var(--headline); }
+.parts article > a, .prompt-actions { margin-top: auto; min-height: 40px; display: flex; align-items: center; }
+.prompt-actions { flex-wrap: wrap; gap: 4px 16px; }
+.parts button { min-height: 40px; gap: 7px; border-radius: 10px; background: var(--vp-c-brand-soft); padding: 7px 13px; text-align: left; line-height: 1.4; }
+.parts [data-copy]:hover { box-shadow: inset 0 0 0 1px var(--track); }
+.parts .show-task { background: none; color: var(--dim); padding-inline: 2px; font-weight: 500; }
+.parts .show-task:hover { color: var(--headline); text-decoration: underline; }
+.parts button svg { width: 17px; }
+.prompt-actions a { font-size: 14px; color: var(--dim); padding-block: 8px; }
+.parts .preview { user-select: all; overflow-wrap: anywhere; white-space: pre-line; font-size: 14px; border-radius: 12px; background: var(--vp-c-bg-soft); padding: 14px; }
+.parts:has(.show-task[aria-expanded=true]) :is(article > a,.prompt-actions) { margin-top: 0; }
+@media(max-width:840px) {
+  .parts { grid-template-columns: 1fr; margin-top: 24px; gap: 24px; }
+  .parts article { padding: 0; }
+  .parts article + article { border-left: none; }
+  .parts p { margin: 8px 0 10px; }
+  .parts h3 { font-size: 18px; }
+  .connect > p { font-size: 15px; }
+  .driver h2 { gap: 9px; }
+}
 .engines{border-top:1px solid var(--edge);justify-content:space-between;padding:25px 0 29px;font-size:18px;font-weight:650;letter-spacing:-.025em}
 .engines .supported{font-size:14px;font-weight:450;color:var(--dim)}
 .engines .runtime{min-height:36px}
