@@ -1,8 +1,6 @@
 ---
 layout: page
 sidebar: false
-head:
-  - [link, { rel: icon, href: /network/mark.svg }]
 agentHome: true
 title: Agent Network
 hero:

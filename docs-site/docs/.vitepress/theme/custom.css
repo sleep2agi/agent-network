@@ -1100,8 +1100,25 @@
 .cli-command code { white-space: nowrap; font-size: 0.76rem; }
 .VPHome .VPFeatures { padding-top: 54px; }
 /* Site navigation. Keep search and the language menu reachable on tablets. */
-:root { --vp-nav-logo-height: 29px; }
-.VPNavBarTitle .title { font-weight: 690; letter-spacing: -.02em; }
+:root { --vp-nav-logo-height: 41px; }
+.VPNavBarTitle .title {
+  font-size: 20px;
+  font-weight: 730;
+  letter-spacing: -.045em;
+  white-space: nowrap;
+}
+.VPNavBarTitle .logo {
+  flex-shrink: 0;
+  aspect-ratio: 88 / 81;
+  margin-right: 10px;
+  color-scheme: light;
+}
+.dark .VPNavBarTitle .logo { color-scheme: dark; }
+@media (max-width: 959px) {
+  :root { --vp-nav-logo-height: 36px; }
+  .VPNavBarTitle .title { font-size: 18px; }
+  .VPNavBarTitle .logo { margin-right: 8px; }
+}
 .VPNavBarMenu .VPNavBarMenuLink.active { color: var(--vp-c-brand-1); font-weight: 650; }
 @media (min-width: 768px) and (max-width: 1150px) {
   .VPNavBarMenu > a, .VPNavBarMenuGroup > button { padding-inline: 8px; }
