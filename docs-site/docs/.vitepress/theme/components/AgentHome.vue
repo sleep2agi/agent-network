@@ -649,6 +649,7 @@ h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;bac
 }
 .dark .capabilities a { --accent: var(--light); }
 .capabilities .art {
+  max-width: none;
   width: 72px;
   height: auto;
   margin-left: -7px;
