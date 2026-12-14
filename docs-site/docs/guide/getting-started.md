@@ -70,7 +70,7 @@ outline: [2, 3]
 #### 我的电脑能用哪些工具？ {#local-runtimes}
 
 - **Windows 10 / 11**　桌面应用内置的工具和单独安装的 `anet` 版本可能不同。以下启动条件对应独立 CLI 2.3.6，可以用 `anet -v` 确认版本。
-  - **Codex**　在 PowerShell 运行 `codex login`。按[共存指南](/guide/codex-copresence)选择「codex-cli — Codex 共存 TUI」（`codex-app-server`），保留终端窗口。原生 Windows 无法启动 `codex-sdk`。
+  - **Codex**　已有 Codex 订阅，可以用自己的账号登录。请看 [Windows 接入指南](/guide/codex-copresence#windows)，可以让 Agent 协助配置，或在 PowerShell 里选择 `codex-cli` 共存模式。原生 Windows 无法启动无头的 `codex-sdk`。
   - **OpenCode**　只有本机已经运行 V2 共享服务时，CLI 才允许用服务地址和本机密码文件连接。V2 会启用本机工具，只接可信任务。V1 和由节点自行启动的服务都无法在原生 Windows 启动。没有共享服务时，建议使用已有 Hub 上的在线节点。
   - **Claude Agent SDK**　选择 `claude-agent-sdk`，按供应商提示完成授权。若工具没有就绪，先到**服务器**重新扫描。
 

@@ -46,19 +46,24 @@ anet -v
 
 ## Windows {#windows}
 
-两条路：
+如果只想使用团队已有的节点，[下载桌面应用](/download)并登录团队 Hub 即可。要在自己电脑上运行 Codex，请选**原生 PowerShell**。无需安装 Linux、WSL 或 tmux。
 
-- **WSL（Ubuntu）**：标准 Linux 环境，所有 runtime 都适用，最稳。管理员 PowerShell 里 `wsl --install`，重启后打开 Ubuntu 终端，按上面的 Linux 步骤装。WSL 里连 Windows 宿主机上的 Hub 时，不要用 `localhost`，用宿主机在 WSL 里的可达地址。
-- **原生 PowerShell**：`codex-sdk` 可作为无头节点；`codex-cli` 共存 TUI 也原生支持，`anet node start` 会自动管理 app-server 和 bridge，不需要 tmux。
-
-原生 PowerShell 安装：
+1. 已有 Node.js 22.13 或更高版本可跳过这一步。否则，在 PowerShell 运行下面的命令，完成后重新打开 PowerShell。
 
 ```powershell
 winget install OpenJS.NodeJS.LTS
-npm install -g bun @sleep2agi/agent-network
-npm install -g @openai/codex       # 用 codex 类 runtime 时
-anet -v
 ```
+
+2. 首次安装时运行以下命令。这里选用 ANet 预览版。已经安装过的用户请先运行 `anet.cmd -v`，确认是否需要[切换通道](#发布通道)。
+
+```powershell
+npm.cmd install -g bun @sleep2agi/agent-network@preview @sleep2agi/agent-node@preview
+anet.cmd -v
+```
+
+3. 要用 Codex，若尚未安装其命令行工具，运行 `npm.cmd install -g @openai/codex`。按 [Windows 接入指南](/guide/codex-copresence#windows)完成登录和首次对话。请选择 `codex-cli` 共存模式。原生 Windows 无法启动无头 `codex-sdk`。
+
+已有 WSL 的用户也可以在 Ubuntu 终端按上面的 Linux 步骤安装。连接 Windows 上的 Hub 时，使用从 WSL 能访问到的主机地址。
 
 Windows 上的常见问题：
 

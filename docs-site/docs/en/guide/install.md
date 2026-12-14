@@ -46,19 +46,24 @@ anet -v
 
 ## Windows {#windows}
 
-Two routes:
+To use an existing team node, [download the desktop app](/en/download) and sign in to the team Hub. To run Codex on this PC, use **PowerShell**. You can skip Linux, WSL and tmux.
 
-- **WSL (Ubuntu)**: a standard Linux environment where every runtime works; the most reliable route. In an administrator PowerShell run `wsl --install`, reboot, open the Ubuntu terminal and follow the Linux steps above. When WSL connects to a Hub on the Windows host, do not use `localhost`; use the host's address as reachable from WSL.
-- **Native PowerShell**: `codex-sdk` works as a headless node, and the `codex-cli` co-presence TUI is supported natively; `anet node start` manages the app-server and bridge for you, no tmux needed.
-
-Native PowerShell install:
+1. Skip this step if you have Node.js 22.13 or later. Otherwise run this command, then reopen PowerShell.
 
 ```powershell
 winget install OpenJS.NodeJS.LTS
-npm install -g bun @sleep2agi/agent-network
-npm install -g @openai/codex       # for codex runtimes
-anet -v
 ```
+
+2. For a fresh install, run these commands to use the ANet preview channel. If you already have ANet, check `anet.cmd -v` before [switching channels](#release-channels).
+
+```powershell
+npm.cmd install -g bun @sleep2agi/agent-network@preview @sleep2agi/agent-node@preview
+anet.cmd -v
+```
+
+3. If you plan to use Codex and its CLI is missing, run `npm.cmd install -g @openai/codex`. Follow the [Windows setup guide](/en/guide/codex-copresence#windows) to sign in and get your first reply. Choose `codex-cli` co-presence. Native Windows cannot start headless `codex-sdk`.
+
+If you already use WSL, you can follow the Linux steps above in Ubuntu. Use a host address reachable from WSL to connect to a Hub running on Windows.
 
 Common Windows problems:
 
