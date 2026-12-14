@@ -63,22 +63,22 @@ const tasks = computed(() => [
   {
     key: 'node', title: tr('节点 Runtime', 'Node runtimes'), link: '#connect-node', prompt: tr(nodeZh, nodeEn),
     icon: 'M3 4h18v16H3z M7 9l3 3-3 3m6 0h4',
-    text: tr('节点在你的电脑或服务器上工作。登录 Codex、反重力（AGY）或 Claude Code，沿用自己的订阅额度。', 'Run nodes on your computers and servers. Use your own Codex, Antigravity (AGY) or Claude Code subscription.'),
+    text: tr('在电脑或服务器上运行节点。Codex、反重力（AGY）和 Claude Code 都能沿用你的订阅额度。', 'Run nodes on your computers and servers. Use your own Codex, Antigravity (AGY) or Claude Code subscription.'),
     action: tr('复制创建节点的任务', 'Copy node setup task'),
   },
 ])
 const copied = ref('')
-const manual = ref('')
+const preview = ref('')
 let resetCopy: number | undefined
 async function copyTask(key: string, prompt: string) {
   window.clearTimeout(resetCopy)
-  copied.value = manual.value = ''
+  copied.value = ''
   try {
     await navigator.clipboard.writeText(prompt.trim())
     copied.value = key
     resetCopy = window.setTimeout(() => { copied.value = '' }, 2600)
   } catch {
-    manual.value = key
+    preview.value = key
   }
 }
 onUnmounted(() => window.clearTimeout(resetCopy))
@@ -267,13 +267,16 @@ function tryDemo() {
           <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path :d="task.icon"/></svg>{{ task.title }}</h3>
           <p>{{ task.text }}</p>
           <div class="prompt-actions">
-            <button :data-copy="task.key" @click="copyTask(task.key,task.prompt)">
+            <button v-if="mounted" :data-copy="task.key" @click="copyTask(task.key,task.prompt)">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="copied===task.key ? 'M5 12l4 4 10-10' : 'M8 8h12v13H8zM5 16H3V3h12v2'"/></svg>
               <span aria-live="polite">{{ copied===task.key ? tr('已复制，粘贴给 Agent', 'Copied. Paste it into your agent.') : task.action }}</span>
             </button>
-            <a :href="url('/guide/getting-started'+task.link)" :aria-label="task.title+' '+tr('查看任务','View task')">{{ tr('查看', 'View') }}</a>
+            <button v-if="mounted" class="show-task" :aria-expanded="preview===task.key" :aria-controls="'task-'+task.key" @click="preview = preview===task.key ? '' : task.key">
+              {{ preview===task.key ? tr('收起', 'Hide') : tr('查看', 'View') }}
+            </button>
+            <a v-else :href="url('/guide/getting-started'+task.link)">{{ task.action }} →</a>
           </div>
-          <p v-if="manual===task.key" class="manual" tabindex="0" role="status">{{ task.prompt }}</p>
+          <p v-show="preview===task.key" :id="'task-'+task.key" class="preview" tabindex="0" role="status">{{ task.prompt }}</p>
         </article>
       </div>
     </section>
@@ -511,10 +514,13 @@ h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;bac
 .parts article > a, .prompt-actions { margin-top: auto; min-height: 40px; display: flex; align-items: center; }
 .prompt-actions { flex-wrap: wrap; gap: 4px 16px; }
 .parts button { min-height: 40px; gap: 7px; border-radius: 10px; background: var(--vp-c-brand-soft); padding: 7px 13px; text-align: left; line-height: 1.4; }
-.parts button:hover { box-shadow: inset 0 0 0 1px var(--track); }
+.parts [data-copy]:hover { box-shadow: inset 0 0 0 1px var(--track); }
+.parts .show-task { background: none; color: var(--dim); padding-inline: 2px; font-weight: 500; }
+.parts .show-task:hover { color: var(--headline); text-decoration: underline; }
 .parts button svg { width: 17px; }
 .prompt-actions a { font-size: 14px; color: var(--dim); padding-block: 8px; }
-.parts .manual { user-select: all; overflow-wrap: anywhere; white-space: pre-line; }
+.parts .preview { user-select: all; overflow-wrap: anywhere; white-space: pre-line; font-size: 14px; border-radius: 12px; background: var(--vp-c-bg-soft); padding: 14px; }
+.parts:has(.show-task[aria-expanded=true]) :is(article > a,.prompt-actions) { margin-top: 0; }
 @media(max-width:840px) {
   .parts { grid-template-columns: 1fr; margin-top: 24px; gap: 24px; }
   .parts article { padding: 0; }
