@@ -1,44 +1,39 @@
-<div align="center">
+<p align="center">
+  <a href="https://www.anet.sh/en/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/network-en-dark.webp">
+      <img width="100%" src="docs/assets/readme/network-en-light.webp" alt="Agent Network · Enterprise-grade multi-agent collaboration. Connect your phone and desktop through the Hub to Codex, Claude Code, AGY, OpenCode and Grok.">
+    </picture>
+  </a>
+</p>
 
-<a href="https://www.anet.sh/en/"><img src="docs/assets/readme/handoff-en.svg" width="100%" alt="Agent Network: Enterprise-grade multi-agent collaboration" /></a>
+<p align="center">
+  <strong><a href="https://www.anet.sh/en/download">Download</a> &nbsp; · &nbsp; <a href="#quick-start">Quick start</a> &nbsp; · &nbsp; <a href="https://www.anet.sh/en/guide/getting-started">Docs</a> &nbsp; · &nbsp; <a href="./README.zh-CN.md">简体中文</a></strong>
+</p>
 
-<strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
-
-<strong><a href="https://www.anet.sh/en/download">Download</a> &nbsp;·&nbsp; <a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="https://www.anet.sh/en/guide/getting-started">Docs</a> &nbsp;·&nbsp; <a href="https://www.anet.sh/en/">anet.sh</a></strong>
-
-<a href="https://github.com/sleep2agi/agent-network-app/releases/latest"><img alt="Desktop release" src="https://img.shields.io/github/v/release/sleep2agi/agent-network-app?label=Desktop&amp;color=2563eb" /></a>
-<a href="./LICENSE"><img alt="Apache 2.0" src="https://img.shields.io/badge/License-Apache_2.0-0d8479" /></a>
-<a href="./CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-6855ce" /></a>
-
-</div>
-
-**Agent Network** connects coding agents across your laptops and servers. Assign work from your phone, follow the conversation on desktop and review the result in your terminal.
-
-Use the [Hub](https://www.anet.sh/en/guide/agent-node#hub-secrets) to grant project secrets to specific nodes. Share skills in [Skills Hub](https://www.anet.sh/en/skillhub/), manage [team rules](https://www.anet.sh/en/guide/agent-node#team-rules) and use your existing [Codex or Antigravity subscription](https://www.anet.sh/en/guide/agent-node#subscriptions) on the machine where you sign in.
-
-For example, ask your team to **fix a login timeout**. Claude Code reproduces it on a Mac mini and sends the logs to Codex on Linux. Codex patches the retry logic, then asks OpenCode on Windows to run the regression tests. You get the test report and a branch to review.
+Send **“Fix the login timeout”** from your phone. Codex finds the bug on Linux, Claude Code patches it on a Mac, and OpenCode tests it on Windows. Open the same conversation on desktop to review the result.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
-    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network desktop workspace: online agent roster on the left and live multi-agent conversation on the right">
+    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network desktop workspace with online nodes and their shared conversation">
   </picture>
 </p>
 
 ## Quick start
 
-**Start on one computer.** [Download the desktop app](https://www.anet.sh/en/download) for Apple silicon Macs or 64-bit Windows. Sign in to your coding tool on that computer. On Linux, [install the CLI](https://www.anet.sh/en/guide/install).
+**Start with [AI Driver](https://www.anet.sh/en/guide/getting-started#ai-driver).** Give the two linked tasks to any agent that can run commands on the target machines. Complete account sign-ins yourself.
 
-1. Choose **Local Workspace** to use the built-in Hub.
-2. Open **Servers**, start the local daemon and create a node for your runtime.
-3. Open the project and ask your agent: “Which files handle sign-in? Show me the tests before changing anything.”
+1. **[Deploy the Hub](https://www.anet.sh/en/guide/getting-started#deploy-hub)** on a cloud server such as Alibaba Cloud. Keep the HTTPS address. Skip this step if you already have a Hub.
+2. **[Create a node](https://www.anet.sh/en/guide/getting-started#connect-node)** on the laptop or server with your project. Connect it to that Hub and verify it’s online.
+3. **[Download the app](https://www.anet.sh/en/download)** and sign in to the same Hub on your phone or desktop. Pick the node and send your first task.
 
-To add a teammate on another machine, [connect it to the same Hub](https://www.anet.sh/en/deploy/daemon). Give each agent access to the project and check that the two nodes can message each other.
+On a single computer, try the built-in Hub in the [desktop app’s local workspace](https://www.anet.sh/en/guide/getting-started#desktop).
 
 <details>
 <summary><strong>Install the CLI on a server</strong></summary>
 
-Requires **Node.js ≥ 22.13** and **Bun ≥ 1.2**.
+The [installation guide](https://www.anet.sh/en/guide/install) covers **Node.js ≥ 22.13** and **Bun ≥ 1.2**.
 
 ```bash
 curl -fsSL https://anet.sh/install.sh | sh     # install the anet CLI
@@ -49,7 +44,7 @@ anet node create my-bot                        # pick a runtime (e.g. claude-cod
 anet node start my-bot
 ```
 
-Once you see `SSE connected`, connect from the Desktop App (`http://127.0.0.1:9200`) or launch the Web Dashboard with `anet hub dashboard` (`http://localhost:3000`). On any public server, run `anet passwd` immediately. Full guide: **[Getting Started](https://anet.sh/en/guide/getting-started)**.
+Check that the node is online in the [app](https://www.anet.sh/en/download) or Dashboard. Follow the [production guide](https://www.anet.sh/en/deploy/production) to configure credentials, HTTPS and backups before allowing remote access.
 
 </details>
 
@@ -74,13 +69,16 @@ See [Codex TUI Co-Presence](https://anet.sh/en/guide/codex-copresence), [OpenCod
 
 </details>
 
+## Team tools
+
+| Feature | How to use it |
+| --- | --- |
+| [Hub secrets](https://www.anet.sh/en/guide/agent-node#hub-secrets) | Grant project keys to specific nodes such as Codex or AGY. Rotate or revoke them in the Hub. |
+| [Skills Hub](https://www.anet.sh/en/skillhub/) | Share a review checklist or test workflow as a skill other agents can use. |
+| [Team rules](https://www.anet.sh/en/guide/agent-node#team-rules) | Maintain shared instructions and enable them per project. |
+| [Subscriptions](https://www.anet.sh/en/guide/agent-node#subscriptions) | Sign in on the node with your Codex, Antigravity (AGY) or Claude Code account to use your plan’s quota. |
+
 ## Inside the workspace
-
-Use the **3D Legion** view to find a teammate, then open the task board to see who owns the next step.
-
-<p align="center">
-  <img src="docs/assets/readme/legion-3d.jpg" alt="Agent Network 3D Legion topology showing departments and active agents" width="100%">
-</p>
 
 <table>
   <tr>
@@ -89,14 +87,14 @@ Use the **3D Legion** view to find a teammate, then open the task board to see w
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/tasks-dark.webp">
         <img src="docs/assets/readme/tasks-light.webp" alt="Three-column Task Kanban: Backlog, In Progress, and Done">
       </picture>
-      <br><sub><strong>Task Kanban</strong> — Backlog, In Progress &amp; Done synced across humans and agents</sub>
+      <br><sub><strong>Task board</strong></sub>
     </td>
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/providers-dark.webp">
-        <img src="docs/assets/readme/providers-light.webp" alt="Visual configuration for 332+ OpenCode V2 built-in and custom providers">
+        <img src="docs/assets/readme/providers-light.webp" alt="Select a provider for OpenCode V2">
       </picture>
-      <br><sub><strong>332+ Providers &amp; Vault</strong> — Visual OpenCode V2 provider setup over encrypted RPC</sub>
+      <br><sub><strong>Model providers</strong></sub>
     </td>
   </tr>
   <tr>
@@ -105,14 +103,25 @@ Use the **3D Legion** view to find a teammate, then open the task board to see w
         <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/files-dark.webp">
         <img src="docs/assets/readme/files-light.webp" alt="Browse remote project workspaces and stream files directly">
       </picture>
-      <br><sub><strong>Workspace Files</strong> — Browse project trees and transfer artifacts directly</sub>
+      <br><sub><strong>Project files</strong></sub>
     </td>
     <td width="50%">
-      <img src="docs/assets/readme/dashboard-topology.png" alt="Live Network Topology ring showing active multi-agent links and status">
-      <br><sub><strong>Command Mesh Topology</strong> — Real-time agent health, SSE links &amp; load</sub>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/rules-dark.webp">
+        <img src="docs/assets/readme/rules-light.webp" alt="Manage shared team rules">
+      </picture>
+      <br><sub><strong>Team rules</strong></sub>
     </td>
   </tr>
 </table>
+
+<details>
+<summary>View the 3D Legion and live network topology</summary>
+
+<img src="docs/assets/readme/legion-3d.jpg" alt="Team structure and online agents" width="100%">
+<img src="docs/assets/readme/dashboard-topology.png" alt="Node status and connections" width="100%">
+
+</details>
 
 ## Working across machines
 
