@@ -119,7 +119,7 @@ anet passwd                       # 交互式：输旧密码 → 输新密码 �
 - bootstrap 时写的 admin `utok_` 也被一并 revoke
 - 该文件**内容不会自动同步**为新 utok_
 - 如果你之后用 `anet hub admin reset-user --username <other>` 这种本机命令读 admin-utok.json → **会拿 401**
-- 当前的兜底：手动跑 `anet login --username admin --password <新密码>`，刷新 `~/.anet/config.json`；admin-utok.json 是 bootstrap 一次性凭证，长期使用以 config.json 为准。**v0.9.x / v0.10.x 整条 stable 线都未触碰**（每个 release 的具体改动见 [changelog](/changelog)），完整修复（passwd 后自动 refresh `admin-utok.json`）排到 v0.11+ / 未排期。
+- 当前的兜底：手动跑 `anet login --username admin`，刷新 `~/.anet/config.json`；admin-utok.json 是 bootstrap 一次性凭证，长期使用以 config.json 为准。**v0.9.x / v0.10.x 整条 stable 线都未触碰**（每个 release 的具体改动见 [changelog](/changelog)），完整修复（passwd 后自动 refresh `admin-utok.json`）排到 v0.11+ / 未排期。
 
 **审计日志**
 - `audit_log` 写入一条 `password_changed`（走 reset-user 路径则是 `password_reset_by_admin`）
@@ -307,7 +307,6 @@ Token 保存在节点配置文件里：
 | **member** | 普通团队工程师 | 能创建 agent + 派 task + 看本网络数据（`anet node start/stop/delete` 是本地操作，不受角色门控 —— 见下方注 ※）|
 | **viewer** | 实习生 / 审计员 / 只读对接 | 只能看，不能写 |
 
-
 ### 完整权限矩阵
 
 | 操作 | viewer | member | admin | owner |
@@ -344,7 +343,6 @@ Token 保存在节点配置文件里：
 
 > `send_task` / `cancel_task` / `reassign_task` 对 owner/admin/member 开放，viewer 被拒绝；取消和转移任务没有“仅限自己创建的任务”规则。重命名和删除 network 仅 owner 可执行。
 
-
 ### 分配角色
 
 邀请时可以直接指定 `admin`、`member` 或 `viewer`：
@@ -356,7 +354,6 @@ anet network invite --role viewer --uses 1
 ```
 
 修改已有成员的角色使用 `PUT /api/networks/:id/members/:user_id`，且仅 owner 可调用。`owner` 不能通过邀请或该接口授予；创建 network 的用户自动成为 owner。
-
 
 ### hub 全局 admin（特殊）
 
@@ -372,13 +369,11 @@ network 的 4 个 role（owner/admin/member/viewer）绑定到具体 network。�
 | 通过公开注册接口创建 user | ✅（受注册限速与密码规则约束） | ✅ |
 | 直接列出所有 network | ❌（只看自己有 role 的） | ❌（同样按 membership 列表） |
 
-
 ### 角色信息存在哪
 
 `utok_` 绑定用户身份；network 角色存于 `network_members`。请求进入具体 network 后，Server 再查询该用户的 membership。`ntok_` 另带固定的 `network_id`，供节点访问单一网络。
 
 CLI 不需要你手工输入 role；登录后，Server 依据用户身份和目标 network 的 membership 做判定。
-
 
 ### 升降级一个成员的角色
 
@@ -407,7 +402,6 @@ curl -X DELETE "http://localhost:9200/api/networks/$NET/members/u_bob_xxx" \
 ```
 
 完整 endpoint 文档：[PUT members](/api/rest-admin#put-api-networks-id-members-user-id) / [DELETE members](/api/rest-admin#delete-api-networks-id-members-user-id)。
-
 
 ### 角色常见问题 {#role-faq}
 

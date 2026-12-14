@@ -58,17 +58,14 @@ npm install -g @openai/codex
 codex login
 ```
 
-- 安装或切换到 preview 频道（推荐，修复先到这里）：
+- 首次安装预览版时，先安装 CLI，再执行 `anet pair` 打印的配套安装命令。已有安装请先检查[通道和配套要求](/guide/upgrade#channels)，确定要切换时再用 `anet upgrade --channel preview`。
 
 ```bash
-npm install -g @sleep2agi/agent-network@preview @sleep2agi/agent-node@preview
-# 已装 anet 时也可让整组组件切到 preview：
-anet upgrade --channel preview
-
-# 自检：help 必须出现 Co-presence / --copresence
-anet -v
-anet --help
+npm install -g @sleep2agi/agent-network@preview
+anet pair
 ```
+
+安装完成后，用 `anet -v` 核对实际版本，并在 `anet node start --help` 中确认 `--copresence` 选项。
 
 - Linux、macOS 与 WSL 的一键路径还需要 `bash` 和 **tmux 3.2+**。原生 Windows 使用受管后台进程与当前 PowerShell/Windows Terminal，不需要 tmux。
 - 节点必须持有 network-scoped `ntok_`。旧节点缺 token 时先运行 `anet doctor --fix`，或重新创建节点。
@@ -249,13 +246,11 @@ anet node start <节点> --fork-on-resume-failure --yes    # 没有终端（脚�
 - 🔴 新线程的历史仍然要读**原 rollout 文件**：原文件必须保留，不要移动或删除。
 - 目前只覆盖共存节点的 `anet node start`。
 
-#### 启动请求关联（#821，源码能力，尚未发布）
+#### 启动请求关联 {#启动请求关联-821-源码能力-尚未发布}
 
-单节点启动可选传入 `--fork-recovery-request-id str_0123456789ab`，确认 fork 成功时只在本次映射追加 `requestId`，不改旧记录。不传时仍使用原有格式；此参数不能配合 `--all`。ID 是 Hub 生成的启动请求标识，CLI 不验证其归属或授权；它不代替 `--fork-on-resume-failure`、`--yes` 或交互确认，也不提供幂等去重。
+在单节点启动中，`--fork-recovery-request-id` 把已确认的恢复操作和 Hub 的启动请求配对。支持恢复的 daemon 会代为传入请求 ID。此参数不能和 `--all` 连用，仍需单独授权恢复操作。
 
-映射记录的是 **fork 已发生**，不是完整启动成功：后续 bridge/TUI 启动失败时映射仍会保留。消费者必须按准确的 `requestId` 关联，不能把最后一条记录或最近时间当成本次结果；无匹配也不能证明没有副作用。Hub→daemon 传参和客户端按钮尚未接入。
-
-此变更没有新增服务、端口、环境变量或密钥。备份仍须包含节点目录中的映射/快照、配置和原 rollout；Git 不保存这些运行数据。软件回滚使用原有版本切换流程，旧实现忽略可选 `requestId` 并保留历史；回滚不会撤销已发生的 fork。验证关联须核对本次 ID 对应的旧/新线程，启动状态另行验证。
+排查时按当次 `requestId` 核对旧线程和新线程。即使后续桥接或终端启动失败，已生成的映射也会保留。请另查[启动结果](/deploy/daemon#codex-start-completion)。备份时保留节点映射、快照、配置和原始会话记录。
 
 ### 给节点钉住一个 codex（#739） {#codex-bin-pin}
 
@@ -501,11 +496,15 @@ receipt 写在 `.anet/nodes/<id>/receipts/<id>.json`(0600):凭据只记不可逆
 
 请先核实 Hub 和任务发送者。需要只读或逐次审批时，请勿启动这个共存节点。其他版本请核对对应版本的启动行为。
 
+CLI 的帮助里还列出了显式授权选项 `--dangerously-allow-full-access` 和非交互环境的二次确认 `--yes-danger-full-access`。在上述版本中，省略这两个参数依然可能获得完整权限。不要靠删除参数来限制共存节点。
+
 [查看 2.3.6 的权限判定](https://github.com/sleep2agi/agent-network/blob/184260196e9fccfac5175ad68f6ca6293b9f28ba/agent-network/src/codex-copresence-profile.ts)
 
 ## 普通 `codex-app-server` 节点不是共存
 
-不带 `--copresence` 时：
+已有共存进程运行时，再用普通 `start` 拉起一个独立进程会让两边争抢同一 alias。恢复前先检查原会话能否重新连接，避免启动第二份。已经记录共存选项的节点可以在停止后用 `anet node start` 恢复。
+
+下面的例子创建一个新的后台节点。
 
 ```bash
 anet node create codex-worker --runtime codex-app-server

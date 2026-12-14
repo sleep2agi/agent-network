@@ -4,13 +4,9 @@
 
 ## 安装与帮助
 
+首次安装先看[安装指南](/guide/install)，选择一个通道，并安装对应的节点程序。已安装时先看版本和帮助。
+
 ```bash
-# 稳定版
-npm install -g @sleep2agi/agent-network@latest
-
-# 预览版
-npm install -g @sleep2agi/agent-network@preview
-
 anet --help
 anet <command> --help
 anet <command> <subcommand> --help   # 例如 anet node delete --help
@@ -33,7 +29,7 @@ anet node create my-agent
 anet node start my-agent
 ```
 
-初始密码随发布频道不同：stable（`@latest`）使用固定默认值，可在 `anet hub start --help` 的 `--password` 说明中查看；preview（`@preview`）首次启动会打印一次性随机密码。登录后立即运行 `anet passwd`。
+首次创建管理员时，`latest` 和 `preview` 默认都生成随机密码。请保存启动终端里只显示一次的密码。首次登录后运行 `anet passwd`。已有 Hub 请用现有密码，遗失时见[重置管理员密码](/guide/upgrade#forgot-password)。
 
 完整安装与首次配置见 [快速开始](/guide/getting-started)。
 
@@ -354,7 +350,7 @@ codex 节点的登录不会被复制。一个登录只给一个节点（refresh 
 | `anet channel ls [node]` | 列出 Channel |
 | `anet channel status [node]` | 显示 Telegram 实际配置路径和白名单 |
 
-Channel 配置不会热加载，修改后需要重启节点。`anet channel add wechat` 尚未发布。完整命令见 [Channel 接入](/guide/channels)。
+更改通道设置后需要重启节点。`anet channel add` 支持 Telegram 和飞书，详见[通道接入](/guide/channels)。
 
 ## Goal
 
@@ -428,8 +424,7 @@ Channel 配置不会热加载，修改后需要重启节点。`anet channel add 
 清扫的节点,在这里仍可能显示成 `idle`。要确认它还在不在,**发一条任务试试** ——
 `anet status` 回答的是「它上次说自己怎么样」,不是「它现在还在不在」。
 
-
-## 手工节点收编（预览源码，board #626）
+## 收编手动启动的节点 {#手工节点收编-预览源码-board-626}
 
 Linux daemon 配置 `adopt_roots` 为允许收编的工作目录绝对路径列表，默认空列表拒绝收编。
 配置修改后由操作员按既有 daemon 启动流程加载；不要把根目录或整个 HOME 当作节点工作目录。
@@ -453,14 +448,13 @@ anet daemon unadopt demo --yes
 **仅工作目录本身**可改为加粘滞位：目录属 daemon 用户且 `chmod +t <workdir>`（如 `drwxrwsr-t`）也被接受，
 因为粘滞位下其他用户无法改名或删除其中属 daemon 的 `.anet`；`.anet` 及以下仍必须 `go-w`。
 
-此增量只完成收编协议，收编节点的远程停启需后续 board #627；当前会明确拒绝，
-不会落入旧 daemon 子进程清理路径。登记文件是 daemon 工作目录下
+远程停启的条件见[收编节点的停启](/deploy/daemon#adopted-lifecycle)。登记文件是 daemon 工作目录下
 `.anet/child-workdirs.json`，节点配置及密钥仍在原目录。空机恢复需恢复这些私有文件和
 Hub 数据备份；只 clone 仓库不会恢复绑定、账号或密钥。撤销绑定不删除工作目录。
 
 ## 节点权限：`anet node perm` {#node-perm}
 
-**开发中、尚未发布**：看 / 改一个节点在 Hub 上的权限 —— 模式、对端白名单（它能发给谁）、收件白名单（谁能发给它）。
+用 `anet node perm` 查看或修改节点的权限模式、可发送对象和可接收来源。已核对 CLI `2.3.6` 提供此命令，`2.3.0-preview.221` 尚不包含。旧版若没有此命令，请先[检查发布通道](/guide/upgrade#channels)。
 
 ```bash
 anet node perm <node> [--json]
@@ -482,9 +476,9 @@ anet node perm reviewer --inbox-add user:bob
 anet node perm reviewer --peers none --mode normal --json
 ```
 
-## Preview 专属能力
+## 节点与 daemon 环境密钥 {#preview-专属能力}
 
-**开发中、尚未发布（#1053）**：Daemon/节点环境密钥管理不再只依赖演示表单。
+只为一个节点配置时选 `node secret`。需要在同一台机器上为指定子节点设置默认值时选 `daemon secret`。
 
 ### 节点环境密钥：`anet node secret`
 
@@ -513,9 +507,10 @@ anet daemon secret unset <daemon> <KEY> (--node <alias> | --all)
 不新增第二条路径。Daemon 默认值由节点继承，节点同名值优先；已有显式进程/config/Provider 配置保持优先。
 值在节点下次**完整启动**时加载，单独重启 Bridge 不等于原生 TUI/server 已更新。
 Hub 令牌页上的金库名字不会自动进这个进程；启动优先级见 [节点文件](/guide/agent-node#启动时的环境变量优先级)。
-完整契约与恢复边界见仓库 `docs/scoped-secrets.md`；0.2.248 演示入口不能计为已支持。
 
-以下能力存在于当前 preview，不应写成 stable 已支持：
+## 服务器和共享终端
+
+先确认目标主机上实际运行的 CLI 和 daemon 版本。[服务器管理](/deploy/daemon)中列出了创建权限和就绪状态的区别。
 
 | 命令 | 作用 |
 |---|---|
@@ -524,33 +519,27 @@ Hub 令牌页上的金库名字不会自动进这个进程；启动优先级见 
 | `anet node start <name> --copresence` | 启动 Codex app-server、桥和共享 TUI |
 | `anet opencode ...` | 管理 OpenCode preview 集成 |
 
-### OpenCode V2 共享 Server：创建时的复用与逃生门
+### 共享 OpenCode V2 服务 {#opencode-v2-共享-server-创建时的复用与逃生门}
 
-创建 `opencode-cli` **V2** 节点时，除代际与 unsafe 授权外，还有三个与「主机共享 Server」相关的源码选项；对应版本须实际发布后才可使用。细节、凭据与迁移边界见[运行手册](https://github.com/sleep2agi/agent-network/blob/main/docs/runbooks/opencode-tui-copresence.md)：
+仅在明确选择 V2 并同意本机工具权限后使用。[OpenCode V2 指南](/guide/opencode)说明了宿主机、模型和 Windows 的限制。
 
-| 开关 | 作用 |
-|---|---|
-| `--opencode-shared-server-url <字面量 http://127.0.0.1:<port>>` | 显式指定复用哪个 loopback Server（与下面那项必须成对） |
-| `--opencode-shared-server-password-file <绝对路径>` | 该 Server 的私有密码文件路径；文件须为私有普通文件，**密码值**不得写进命令行/URL/日志 |
-| `--opencode-new-server` | 显式让新节点**自建** Server，不用共享；可与 `clientBinDir` 并用，但不会继承共享 URL/密码文件 |
+- 用 `--opencode-shared-server-url` 和 `--opencode-shared-server-password-file` 指定同一台机器上的服务。两项一起传入，地址填写 `http://127.0.0.1:端口`，密码文件填写本机绝对路径。
+- 可在主机私有文件 `~/.anet/opencode-shared-server.json` 中登记候选服务。daemon 仍会检查服务是否符合复用条件，登记本身不保证会复用。
+- 要让节点在支持的平台上单独启动服务，用 `--opencode-new-server`。它不能与显式共享参数一起使用。
 
-主机用户也可以在私有 `~/.anet/opencode-shared-server.json` 里登记 `{ "url": ..., "passwordFile": ..., "clientBinDir": ... }`，此后新建 V2 节点**默认复用**它。
+### 查看或保存 daemon 的 Provider 配置
 
-**源码状态（daemon 创建准入，父 #1302 / #1326）**：登记是**操作者维护的候选登记**——它只提供连接候选，不提供进程身份或代际证明。daemon 创建 V2 节点时按「**观察 → 代际绑定 → 准入通过**」三步判定，**三步都过才复用**：进程观察（同 uid、真实 pid/startTicks、监听绑定复核）→ 与既有包/文件 attestation 绑定代际 → 准入放行；任何一步拒绝（登记陈旧、进程已死、他人 uid、无法完整观察、代际不可证）都**回退为节点自有 Server**，不写共享 URL/密码文件。`--opencode-new-server` 的显式逃生门仍然有效。上述均为**源码实现**：不代表 npm 已发布或现役 daemon 已采用（**完整原生启动验收已于 PR #2790 通过**：exact-head 收据 = Actions run `38809788212` / job `116679815373`，产物 `source=506902c4…`，合并提交 `079daa31`）；**CLI 直接创建/显式连接须单独核对，不能用 daemon 接线代替其验收**；命令可用性以本机 `anet -v`、`anet node create --help` 与对应发布说明为准。
+- `anet daemon provider list <daemon>` 查看脱敏配置。
+- `anet daemon provider put <daemon> --revision N` 从标准输入读取私有 JSON。不要把密钥写进命令行。
+- `anet daemon provider scan <daemon>` 从标准输入读取归属清单，扫描现有 Codex 配置和脱敏认证信息。
 
-**开发中、尚未发布（#906）**：`anet daemon provider list <daemon>` 回读该 daemon 的脱敏
-Provider → Runtime → 认证方式 → 模型配置；`anet daemon provider put <daemon> --revision N`
-从 stdin 保存私有 JSON，key 不接受命令行参数。配置成功不等于登录、模型请求或节点切换成功。
-源码已接入受权限保护的配置保存/回读；`anet daemon provider scan <daemon>` 从 stdin
-读取 Hub 归属清单（node_id/alias），只读扫描已有 Codex 配置与脱敏认证信息。客户端在同一管理页展示，
-扫描不复制登录文件、不改节点、不触发模型调用；账号/节点实际切换仍在接入，不代表现有安装包已有此能力。
+保存后请核对目标节点的应用回执，再发一条任务确认模型可用。[配置与测试](/guide/multi-model)
 
-🔴 **停 / 删 / 看没有 daemon 版。** daemon 就是一个 `role=host_supervisor` 的 agent-node,
-所以用 node 级命令:`anet node stop <name>` 停、`anet node delete <name>` 删、
-`anet node ls` 看它在不在跑(`anet daemon list` 只列本机配置过的 daemon,不含活性)。
-`anet daemon restart` 内部调的正是 `anet node stop` 用的那个 stop。
+### 停止和重启
 
-::: warning daemon 的两个反直觉之处
+在 daemon 的工作目录运行 `anet daemon list` 查看已配置的机器和创建能力。用 `anet node ls` 查看进程状态，`anet node stop <name>` 停止，`anet daemon restart <name>` 重启。
+
+::: warning 修改已有 daemon 配置
 **① 对已存在的 daemon，`anet daemon init <name>` 什么都不改。** 它打印
 `✓ "<name>" already a host_supervisor daemon` 后直接返回 —— 一个绿色的对勾，
 配置一个字节没动。要改配置必须带 `--force`（保留 `node_id`，但**会重新签发
@@ -561,11 +550,20 @@ token**，且改完要重启该 daemon 才生效）。
 比别人少。`anet daemon list` 发现这种情况时会直接打出缺哪几个和回填命令。
 :::
 
-Codex 的 `--copresence` 用于 `runtime=codex-app-server`。其默认沙箱为只读；开启完整文件系统和网络访问需要 `--dangerously-allow-full-access`。TTY 会要求输入 `yes`，非 TTY 还必须同时提供 `--yes-danger-full-access`。
+### 选择共存模式
 
-恢复共存节点时仍应使用 `anet node start <name> --copresence`，不能改用普通 `node start`。
+用 `anet node start <name> --copresence` 显式进入共存模式。根据运行时查看相应的权限和恢复步骤。
 
-`opencode-cli` 的 V2 TUI 共存与共享 Server 是上文说明的独立预览路径，要求显式 unsafe 授权；不能套用 Codex 的只读沙箱说明，发布状态须按实际版本核对。`grok-build-cli` 共享 Grok TUI 也未进入当前 preview 包；当前可用的 `grok-build-acp` 不支持 attach。
+- [Codex 共存](/guide/codex-copresence) 使用 `codex-app-server`。
+- [OpenCode](/guide/opencode) 的 V2 模式会开放本机工具，需要单独授权。
+- [Grok](/guide/grok#copresence) 的 `grok-build-cli` 提供实验性共享终端。`grok-build-acp` 在后台执行任务。
+
+在使用 tmux 的机器上，启动 Codex 共存节点后输入第二条命令进入终端。请把 `<alias>` 替换成节点别名，并保留等号。
+
+```bash
+anet node start <alias> --copresence
+tmux attach -t =<alias>
+```
 
 <a id="其他"></a>
 

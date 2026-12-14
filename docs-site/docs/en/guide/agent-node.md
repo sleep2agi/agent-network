@@ -45,9 +45,10 @@ From a terminal this attaches to tmux; detach with `Ctrl-B D`. Without a TTY it 
 Do not select a runtime here from an old version number or fixed count. Availability follows the npm release channel:
 
 - Claude Code, Claude Agent SDK, Codex SDK, Grok ACP, and other current paths are listed in [Runtimes](/en/guide/runtimes).
-- Codex TUI co-presence is a preview feature and must use the complete `--copresence` start and recovery flow. See [Codex TUI co-presence](/en/guide/codex-copresence).
-- OpenCode is currently a task runtime, not a shared TUI.
-- The shared Grok TUI has not shipped. The available `grok-build-acp` runtime cannot attach; see [Grok nodes](/en/guide/grok).
+- Codex co-presence shares a conversation with the terminal. Read [co-presence permissions](/en/guide/codex-copresence#access) first. On Linux or macOS with tmux, start an existing `codex-app-server` node with `anet node start codex-bridge --copresence`. After detaching, return with `tmux attach -t =codex-bridge`. Replace `codex-bridge` with your node name.
+- [OpenCode](/en/guide/opencode) defaults to V1. Choose co-presence on supported hosts to share a terminal. V2 requires explicit consent for local tools and trusted tasks.
+- [Grok](/en/guide/grok) runs in the background with `grok-build-acp`. To share a terminal, review the limits of experimental `grok-build-cli`.
+- Antigravity uses `antigravity-acp`. The node’s OS account needs access to a signed-in `agy`. Older daemons may omit this option.
 
 Stop the previous process before changing runtimes. Do not connect two different processes with the same alias and node identity.
 
@@ -175,9 +176,7 @@ To check whether a published version really has this behaviour:
 bash scripts/verify-team-rules-artifact.sh 2.5.0-preview.157
 ```
 
-
 > Pending named confirmation: who the **restore source** is (local backup / external KMS / manual re-entry). That sentence is needed before this can be stated as a fixed procedure; the text above assumes local backup plus manual re-entry.
-
 
 ### Do not copy node identity
 
@@ -223,7 +222,7 @@ Tools come from two layers: runtime-native tools and CommHub tools injected by A
 anet node create reader --runtime claude-agent-sdk --tools Read,Glob,Grep
 ```
 
-After creation, read the CLI behavior disclosure and inspect `permissionMode`, `dangerouslySkipPermissions`, and runtime-specific flags in `config.json`. Defaults differ by runtime, and Codex TUI co-presence starts read-only.
+After creation, read the CLI behavior disclosure and inspect `permissionMode`, `dangerouslySkipPermissions`, and runtime-specific flags in `config.json`. Defaults differ by runtime. **Codex co-presence on CLI 2.3.6 has full access** to change files, run commands and use the network. Check [permissions](/en/guide/codex-copresence#access) before using a workspace that must remain read-only.
 
 Treat a node that can write files, run shell commands, or use the network as untrusted code:
 

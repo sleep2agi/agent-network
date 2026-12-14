@@ -1,8 +1,10 @@
 # OpenCode V2
 
-OpenCode V2 is the second generation of the `opencode-cli` runtime, not an eighth runtime. The wizard still shows one `opencode-cli` entry. A create that omits `--opencode-generation` is V1 (package `opencode-ai`). V2 has to name its generation, and it only runs as co-presence.
+Choose **OpenCode V2 co-presence** to continue a task from your phone in the same terminal session. Both generations use `opencode-cli`. Select V2 explicitly or creation defaults to V1.
 
-The support table in the source still marks V2 `preview`. The create command is real. A safe preset, a desktop wizard, and a model-catalog picker are not wired to V2.
+::: warning Accept trusted tasks only
+V2 is a preview. It enables local tools, and the working directory provides no filesystem isolation. Use a separate container or VM for isolation. If you cannot grant that access, keep the V1 defaults.
+:::
 
 | | V1 (default) | V2 |
 |---|---|---|
@@ -15,22 +17,22 @@ Both packages install a command named `opencode`. They cannot share one npm pref
 
 ## Install and prerequisites {#install}
 
-Measured on npm on 2026-10-11: `preview` was `2.3.0-preview.162` and `latest` was `2.3.0-preview.76`. The V2 create flags entered the preview line at `agent-network@2.3.0-preview.140` / `agent-node@2.5.0-preview.107`. That `.76` latest build has no `--opencode-generation`; `opencode-cli` there is V1. Dist-tags move. Check the install you have:
+Check the CLI and node package on the project computer. Run `anet pair` for the matching node version and installation command. If your CLI predates this command, [check the pairing instructions](/en/guide/upgrade#channels). Use that pair to resolve a mismatch. Upgrading both packages independently can produce an incompatible combination.
 
 ```bash
 anet -v
-npm view @sleep2agi/agent-network dist-tags
+anet pair
 ```
 
-`opencode-cli` checks that anet and agent-node are the exact paired versions. A mismatch refuses to start and says an unsupported agent-node could silently select another runtime. Upgrade both packages together.
-
-Install the V2 binary on its own, at pin `2.0.22`:
+The commands below target a standalone Linux CLI with `tmux`. Install V2 under its own prefix so it can coexist with V1.
 
 ```bash
-npm install -g @opencode/cli@2.0.22
+npm install -g --prefix "$HOME/.local/anet-opencode-v2" @opencode/cli@2.0.22
+export PATH="$HOME/.local/anet-opencode-v2/bin:$PATH"
+opencode --version
 ```
 
-The `PATH` for this launch must find that V2 prefix first. `opencode --version` must be `2.0.22`. Any other 2.x is refused at create or start.
+Look for `2.0.22`. The updated `PATH` applies to this shell and its children. When creating through a daemon, check the version visible to that service separately.
 
 The model and provider must already be in OpenCode's config on this machine. anet does not invent a preset:
 
@@ -39,7 +41,11 @@ The model and provider must already be in OpenCode's config on this machine. ane
 
 `model` is OpenCode's own `provider/model` (exactly one slash). When `providers.<id>` exists, create copies that entry into the node as-is.
 
-Platform: the V2 co-presence evidence that exists today is Linux. This page does not extend the V1 macOS co-presence note to V2, and it does not include Windows.
+::: details Using Windows?
+On native Windows the standalone CLI can only connect to an existing local V2 shared server. Provide `--opencode-shared-server-url` (`http://127.0.0.1:PORT`) and `--opencode-shared-server-password-file` (an absolute local path), or configure the shared service on the host first. Keep the password itself out of commands and chat.
+
+The Linux launch commands below require tmux. The Windows daemon has separate creation limits. If you have no shared server, sign in to your Hub and use an existing remote node. [Check local options](/en/guide/getting-started#local-runtimes)
+:::
 
 ## Create a node {#create}
 
@@ -94,42 +100,41 @@ Queuing uses OpenCode's `delivery: "queue"`. If a person is typing or a turn is 
 
 A plain message (`send_message`, or a Dashboard message that does not ask for a reply) is logged and acked. V2 has no V1 TUI toast route, so this preview does **not** pop a notification in the TUI. Absence from the TUI is not evidence the message was dropped, and it is not evidence the person saw it.
 
-**Steering (unreleased).** Use Steer to update a task you sent while it is running. After the Hub accepts the message, the node checks the sender and active session. The revised answer goes to the original task. If the turn ended or belongs to someone else, the node reports a missed update. You can then send a new task.
+**Steering a running task.** If the chat offers Steer, use it to add a requirement to your own task. Check the node’s acknowledgement and original task reply. Send a new task if the turn has finished or belongs to someone else.
 
 Startup configures a CommHub MCP that belongs only to this node, and it waits until `commhub_send_task` and `commhub_get_task` are in the tool list before creating the session. That is a startup check, not a promise that the model will call those tools later. The create notice says model-driven MCP calls need separate verification. A model saying "sent" is not a send.
 
 ## Daemon {#daemon}
 
-The path in this guide is `anet node create` on the machine that will run the node.
+In the client’s node wizard, choose a host that supports OpenCode and select V2. Check the project directory and model, then review the local tool permissions before opting in. Older wizards and incompatible hosts may omit this option.
 
-A daemon `create_node` can carry the same constraints, but the fields belong in `node_spec.flags`, not at the top of the spec:
+For `create_node`, set all of the following fields.
 
-- `opencodeGeneration: "v2"`
-- `opencodeUnsafeTools: true`
-- `model` set to OpenCode's own `provider/model` (exactly one slash)
+- `node_spec.runtime` to `opencode-cli`
+- `node_spec.model` to the locally configured `provider/model`
+- `node_spec.flags.opencodeGeneration` to `v2`
+- `node_spec.flags.opencodeUnsafeTools` to `true` with explicit consent for this request
 
 Omitting the generation stays on V1. A V2 binary on `PATH` does not flip that create to V2. If an explicit generation does not match the installed `opencode --version`, the daemon refuses before it writes the child config, with `opencode_generation_mismatch` (V2 accepts only `@opencode/cli@2.0.22`). A `--version` timeout is not refused at this step.
 
-When the readiness probe sees 2.x, `state` stays `unknown`: the CLI was found, which does not confirm the provider or the login. Reaching `opencode.ai` does not prove the selected model works, and a local or LAN provider does not depend on that site. A client that still shows "not checked" may continue configuration. Generation, mode, and the unsafe consent echoed on the config snapshot are read-only. `update_node_config` cannot change them.
+After detecting the CLI, check local configuration, server connectivity and model authorization. If the host reports `unknown`, inspect the check details first. `update_node_config` cannot change the generation, mode or local tool consent.
 
 On Linux, the daemon treats a co-presence start as finished only after it sees this round's launch evidence (`opencode-launch-health.json` for bridge / serve / TUI). A Hub registration `succeeded`, or the launcher's own exit 0, is not health by itself. That evidence path is not accepted on other platforms.
 
-The desktop wizard and a signed client create entry for V2 do not ship with this page. In the support matrix, creating `opencode-cli` through the daemon is still a cell without a fresh end-to-end check. The catalog reader (next section) is not on the daemon create path.
-
 ## Model catalog {#catalog}
 
-[#2574](https://github.com/sleep2agi/agent-network/pull/2574) merged a reader on main. Given a loopback OpenCode V2 server the caller already owns and can authenticate to, it reads providers, models, and the default model into one snapshot. It does not start a server, read `auth.json`, send a prompt, or run a paid probe.
+Open an existing V2 node’s model panel and request its local OpenCode catalog when available. The Hub checks access to the node. A queued request can take time to return results.
 
-That snapshot is **not** wired to daemon dispatch, Hub authorization, heartbeat, or the client's model picker. Scope labels supplied by the caller do not authorize access. `invocationVerified` is always false and `completeness` is `unknown`, including for an empty list. Do not read the counts as "these models are usable."
+- **Models listed.** Check the provider and model ID. After selecting a model, check the result on the node and send a short test task.
+- **Empty or unavailable catalog.** Check the node and server, the project’s OpenCode configuration and account authorization. Neither built-in suggestions nor catalog entries prove that you have quota.
 
-It is also not a user command, and it is not in the `preview` package published as of 2026-10-11 (`2.3.0-preview.162`). Creating a node still copies this machine's `opencode.json`. It does not call the reader.
+For a new node, match `provider/model` to the project’s OpenCode configuration. [Catalog tools](/en/api/mcp-tools)
 
 ## Known limits {#limits}
 
 - Maturity is preview. There is no V2 safe preset. The unsafe-tools opt-in cannot be the default, cannot be inherited from another runtime or a template, and a refusal cannot be turned into an automatic retry.
 - Only `@opencode/cli@2.0.22` co-presence is accepted. A V2 session is not promised to downgrade into a V1 session.
-- The V2 evidence that exists is Linux. Do not treat the V1 macOS note, or Windows, as V2 support.
-- The catalog reader is not wired through. There is no product entry that pulls a verified model list from the Hub.
+- Linux co-presence tests cover Linux only. See [prerequisites](#install) for Windows shared-server requirements.
 - Plain messages do not toast in the V2 TUI.
 - Whether the model calls CommHub tools is not an accepted user path.
 - `opencode-cli` cannot be copied with `anet node clone`. Create it again.

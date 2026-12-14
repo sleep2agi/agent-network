@@ -32,7 +32,7 @@ Open three terminals:
 anet hub start
 
 # Terminal 2 — Dashboard
-anet hub dashboard
+anet hub dashboard --ip 127.0.0.1
 
 # Terminal 3 — login, create, start
 anet login --hub http://127.0.0.1:9200 --username admin
@@ -40,18 +40,27 @@ anet node create my-bot
 anet node start my-bot
 ```
 
-The node is ready after its log reports `SSE connected`. Open `http://localhost:3000` and send it a task from Dashboard.
+The Hub shows the initial administrator password once. Enter it at the login prompt and change it with `anet passwd`. In [Dashboard](http://127.0.0.1:3000), choose the online node in Overview. Send a task asking for the single word “connected” and verify the reply.
 
 ## Runtime selection
 
-`anet node create` shows only runtimes available in the installed release channel. Installation, authentication, permissions, and current availability are maintained in the [runtime guide](https://anet.sh/guide/runtimes).
+Start with the [runtime guide](https://anet.sh/en/guide/runtimes) and check the [host and package matrix](https://anet.sh/en/guide/support-matrix#verified-pairs) for the machine that will run the node.
 
-- Claude Code, Claude Agent SDK, Codex SDK, and Grok Build ACP are the published task-runtime paths.
-- Codex TUI co-presence is preview-only and must be started and recovered with `--copresence`; see the [co-presence guide](https://anet.sh/guide/codex-copresence).
-- OpenCode support is preview-only. Its automatic `npx` fallback is intentionally disabled, so install the documented CLI explicitly.
-- Neither npm `latest` nor `preview` includes a shared Grok TUI. Use `grok-build-acp` for published Grok nodes and follow the [Grok nodes guide](https://anet.sh/guide/grok).
+- Claude Code CLI and Codex can use the account signed in on that machine. For an Anthropic-compatible team API, use Claude Agent SDK.
+- [OpenCode](https://anet.sh/en/guide/opencode) requires a compatible CLI and node package. V2 needs explicit permission for local tools.
+- [Grok](https://anet.sh/en/guide/grok) supports a background ACP worker and an experimental shared terminal. Pick the mode before creating the node.
+- For Antigravity, choose `antigravity-acp` on a supported release and sign in to `agy` under the node's OS account.
 
-Development branches may contain source-only runtime experiments. They are not supported installation paths until they appear in an npm dist-tag and the runtime guide.
+### Share a Codex terminal
+
+Read [Codex permissions](https://anet.sh/en/guide/codex-copresence#access) before starting. CLI 2.3.6 gives co-presence nodes full access to local files, commands and the network. Use this example only with a trusted Hub and trusted tasks, after signing in to Codex on Linux or macOS with tmux.
+
+```bash
+anet node create codex-human --runtime codex-app-server --copresence
+anet node start codex-human --copresence
+```
+
+After detaching, run `tmux attach -t =codex-human` to return to the exact session. On native Windows, follow the [PowerShell instructions](https://anet.sh/en/guide/codex-copresence#windows).
 
 ## What it provides
 

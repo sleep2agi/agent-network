@@ -57,9 +57,11 @@ winget install OpenJS.NodeJS.LTS
 2. For a fresh install, run these commands to use the ANet preview channel. If you already have ANet, check `anet.cmd -v` before [switching channels](#release-channels).
 
 ```powershell
-npm.cmd install -g bun @sleep2agi/agent-network@preview @sleep2agi/agent-node@preview
-anet.cmd -v
+npm.cmd install -g bun @sleep2agi/agent-network@preview
+anet.cmd pair
 ```
+
+Run the exact installation command printed by `anet.cmd pair`. If PowerShell blocks `npm.ps1`, replace the initial `npm` with `npm.cmd`. Check both components with `anet.cmd -v`.
 
 3. If you plan to use Codex and its CLI is missing, run `npm.cmd install -g @openai/codex`. Follow the [Windows setup guide](/en/guide/codex-copresence#windows) to sign in and get your first reply. Choose `codex-cli` co-presence. Native Windows cannot start headless `codex-sdk`.
 
@@ -91,8 +93,7 @@ The default install is the stable `latest` channel. To try new features early, i
 ```bash
 npm install -g @sleep2agi/agent-network@preview
 anet pair
-# install agent-node exactly as it prints, e.g.
-#   npm install -g @sleep2agi/agent-network@2.3.0-preview.226 @sleep2agi/agent-node@2.5.0-preview.194
+# Run the printed install command, then check anet -v
 ```
 
 ::: warning Why not `@preview` on both

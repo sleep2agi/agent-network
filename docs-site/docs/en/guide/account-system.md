@@ -118,7 +118,7 @@ Common question ([#17](https://github.com/sleep2agi/agent-network/issues/17)). F
 - The admin `utok_` written there at bootstrap time is also revoked
 - The file **content is not auto-rotated** to the new utok_
 - Subsequent local commands (e.g. `anet hub admin reset-user --username <other>`) that read admin-utok.json will hit 401
-- Workaround for now: re-run `anet login --username admin --password <new-password>` to refresh `~/.anet/config.json`; admin-utok.json is a one-time bootstrap credential — `config.json` is the authoritative source going forward. **No v0.9.x / v0.10.x stable release addressed this** (per-release detail in the [changelog](/en/changelog)); a proper auto-sync fix (passwd-time refresh of `admin-utok.json`) is queued for v0.11+ / unscheduled.
+- Workaround for now: re-run `anet login --username admin` to refresh `~/.anet/config.json`; admin-utok.json is a one-time bootstrap credential — `config.json` is the authoritative source going forward. **No v0.9.x / v0.10.x stable release addressed this** (per-release detail in the [changelog](/en/changelog)); a proper auto-sync fix (passwd-time refresh of `admin-utok.json`) is queued for v0.11+ / unscheduled.
 
 **Audit log**
 - `audit_log` records a `password_changed` row (or `password_reset_by_admin` via the reset-user path)
@@ -306,7 +306,6 @@ Each network has four membership roles: `owner`, `admin`, `member`, and `viewer`
 | **member** | Regular team engineer | Create agents, dispatch tasks, see network data (`anet node start/stop/delete` are local ops, not gated by role — see note ※ below) |
 | **viewer** | Intern / auditor / read-only integration | Read only, no writes |
 
-
 ### Full permission matrix
 
 | Operation | viewer | member | admin | owner |
@@ -343,7 +342,6 @@ Each network has four membership roles: `owner`, `admin`, `member`, and `viewer`
 
 > `send_task`, `cancel_task`, and `reassign_task` are available to owner/admin/member and reject viewers. Cancel and reassign do not have an “only tasks I created” rule. Network rename and deletion are owner-only.
 
-
 ### Assigning roles
 
 Choose `admin`, `member`, or `viewer` when creating an invite:
@@ -355,7 +353,6 @@ anet network invite --role viewer --uses 1
 ```
 
 Changing an existing member uses `PUT /api/networks/:id/members/:user_id`, and only an owner may call it. `owner` cannot be assigned through an invite or that endpoint; the user who creates a network becomes its owner.
-
 
 ### Hub-global admin (special)
 
@@ -371,13 +368,11 @@ The four roles above are scoped to one network. A separate system-level `users.r
 | Create a user through the public registration endpoint | ✅ (subject to rate limits and password rules) | ✅ |
 | List every network directly | ❌ (membership list only) | ❌ (same membership list) |
 
-
 ### Where role info lives
 
 A `utok_` binds a user identity; network roles live in `network_members`. Once a request targets a network, the server looks up that user's membership. An `ntok_` additionally carries a fixed `network_id` for one-network node access.
 
 The CLI does not ask you to enter a role. After login, the server uses the user identity and target-network membership for authorization.
-
 
 ### Promote / demote a member
 
@@ -406,7 +401,6 @@ curl -X DELETE "http://localhost:9200/api/networks/$NET/members/u_bob_xxx" \
 ```
 
 Full endpoint docs: [PUT members](/en/api/rest-admin#put-api-networks-id-members-user-id) / [DELETE members](/en/api/rest-admin#delete-api-networks-id-members-user-id).
-
 
 ### Role FAQ {#role-faq}
 

@@ -12,7 +12,7 @@ Before an internet deployment, configure a strong password, TLS proxy, firewall,
 |---|---|---|
 | Hub | `127.0.0.1:9200` | Keep it local and access it through a reverse proxy |
 | Dashboard | Port `3000`; bind address may inherit `HOSTNAME` | Set `--host 127.0.0.1` explicitly |
-| Admin | Username `admin`; initial password varies by release channel | Run `anet passwd` after the first login |
+| Admin | Initial account `admin` with a random password by default | Keep the password printed on first start and run `anet passwd` after signing in |
 | HTTPS | Not provided | Terminate TLS at Caddy, Nginx, or a cloud gateway |
 | tmux control plane | Disabled | Keep it disabled in production |
 | Data | `~/.commhub/commhub.db` | Back it up and restrict backup permissions |
@@ -21,20 +21,22 @@ Before an internet deployment, configure a strong password, TLS proxy, firewall,
 
 ### 1. Change the password immediately
 
-Start locally, then log in and change the password:
+Open two terminals on the Hub machine. Start the Hub in the first and leave it running.
 
 ```bash
 anet hub start
+```
+
+When creating the administrator account, both `latest` and `preview` generate a random password by default. Save it securely when it appears in the terminal. It appears only once. Existing accounts keep their passwords. [Reset a forgotten password on the Hub host](/en/guide/upgrade#forgot-password).
+
+Sign in from the second terminal and enter the password at the prompt.
+
+```bash
 anet login --hub http://127.0.0.1:9200 --username admin
 anet passwd
 ```
 
-The initial password depends on the release channel:
-
-- **stable (`@latest`)** uses a fixed default. Run `anet hub start --help` and read the `--password` description.
-- **preview (`@preview`)** prints a one-time random password on first start. Save it immediately.
-
-On either channel, run `anet passwd` immediately after logging in. The new password must be at least eight characters and must not appear in the weak-password list.
+Change the initial password before enabling external access.
 
 ### 2. Use an HTTPS reverse proxy
 

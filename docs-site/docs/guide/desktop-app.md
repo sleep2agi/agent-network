@@ -1,65 +1,61 @@
+---
+description: 在桌面端创建本地工作区或登录团队 Hub，连接项目电脑，用手机发送第一条任务。
+---
+
 # 桌面与手机客户端
 
-Agent Network 桌面应用(macOS / Windows)是给**人**用的那一端:登录一个 Hub,看到网络里所有 Agent,像聊天一样派任务、收回复、传文件。它和手机端是同一份源码,连的是同一个 Hub。
+[下载客户端](/download)后，先看自己有没有团队的 Hub 地址。只想在电脑上试用，可以直接创建本地工作区。
 
-下载与版本说明见[下载页](/download);本页只讲怎么用。
+## 第一次打开 {#账号与-hub}
 
-## 账号与 Hub
+- **已有团队 Hub**　点「使用已有 Hub 登录」，输入团队提供的地址，用自己的账号登录。能看到在线节点，就可以[直接发消息](#聊天与文件)。
+- **从这台电脑开始**　点「创建本地工作区」。应用会准备内置 Hub，并检测、按需安装本机服务。完成后进入 Agent 列表。需要补装组件时，按页面提示继续。
 
-- **多个账号并存**:设置 → 账号与 Hub 里可以同时保存多个 Hub 账号(比如公司 Hub 的 `admin` 和本机的 Local workspace),点一行就切换;`· 当前` 标记的是主窗口正在用的账号。
-- **每个账号一个窗口**(0.2.56+):账号行右侧的「新窗口」会开一个**完整**的工作区窗口(Agent 列表 + 聊天),只登这个账号,标题栏显示「账号 · Hub 主机 · Agent Network」。主窗口的当前账号不受影响,两个窗口可以同时在线、同时聊;同一账号再点是聚焦已开的窗口。设置不在这个窗口里铺开,见下面的「设置窗口」。
-  ::: tip 为什么不是"再开一个 App"
-  两个进程会抢同一份本地数据目录和本地 Hub 的端口,所以多开做成了**多窗口**。
-  :::
-- **Local workspace**:桌面端自带一个本地 Hub(设置 → 本地 Hub 显示状态、地址、版本,可重启 / 停止 / 打开日志 / 立即备份)。选它就不需要任何服务器;应用升级时本地 Hub 会随之迁移,迁移失败会回滚到升级前的数据。
-- 凭据保存在系统钥匙串;凭据丢失时应用会重建本地账号并提示,不会把数据一起清掉。
+以后可以在「设置 → 账号与 Hub」切换账号。桌面端需要同时处理两个工作区时，从账号行打开新窗口。切换账号后，先核对当前 Hub 和网络。
 
-## 聊天与文件
+## 发出第一条消息 {#聊天与文件}
 
-- 从 Agent 列表进入会话,发文字、图片、文件;Agent 回复里的附件(PDF、PPTX、Markdown、HTML、视频……)会出现在**回复气泡**里。
-- **下载到哪里由你选**(0.2.55+):点附件会弹系统「另存为」对话框,记住上次的文件夹;按住 Option/Alt 点则直接存到「下载」文件夹。图片上的「下载原图」同理。
-- **独立聊天窗口**:会话可以拆成单独的窗口,关掉应用再打开时会恢复。
-- **未读红点**:Agent 列表每行显示该 Agent 发给你的未读数(包括它对你任务的回复),进入会话看到底部就清零。
-  Hub 在 `0.9.0-preview.51` 及以上时,这个数由 Hub 权威给出、跨设备一致;更早的 Hub 上由客户端本地估算。
+打开一个在线节点的会话，发出这条任务。
 
-## 服务器与本机 daemon
+```text
+请在当前项目里找到测试命令，告诉我文件路径和命令。只读文件，不执行命令，不改代码。
+```
 
-「服务器」页看 Hub 概览、节点、事件与日志,也从这里**新建节点**。新建节点需要一台机器上跑着 **daemon**(`host_supervisor` 角色的 agent-node),桌面端把这件事做成了一键:
+对照项目里的文件核对回复。如果对方需要你提供文件，可以在会话里添加附件。节点发回的附件可在回复里打开或保存。
 
-1. 服务器 → 选服务器 → 「重新扫描」:检查本机的 Node / npm / anet / agent-node / daemon 五项。
-2. 缺什么装什么:「一键安装」把 `@sleep2agi/agent-network` 和 `@sleep2agi/agent-node` 装进应用**私有目录**(不动你的全局 npm),没有 Node 时会私下下载一份。
-3. 「重新注册并启动本机 daemon」:先停掉旧的同名 daemon,再用私有目录里的 agent-node 启动,并在「Hub 视角」一行确认 Hub 真的把它列成了 daemon。
+## 没有可用节点？ {#服务器与本机-daemon}
 
-要求:agent-network ≥ `2.3.0-preview.77`、Hub ≥ `0.9.0-preview.50`;这些安装器会替你满足。
+项目放在哪里，就把节点建在哪里。推荐让能访问项目的 Agent [代你创建节点](/guide/getting-started#connect-node)。也可以在 Agent 列表点 **＋**，选择机器、运行工具和项目目录。
 
-## 设置窗口
+| 你看到了什么 | 下一步 |
+| --- | --- |
+| 找不到电脑 | 在「服务器」检查本机服务（daemon），按提示重新检测。远程机器需要连接同一个 Hub |
+| 机器在线，无法创建 | 核对账号权限和该机器的创建能力。只有查看权限时，请联系管理员 |
+| 工具缺失或未就绪 | 在项目电脑上完成安装和登录，然后重新检测。[查看 Windows 和 macOS 的区别](/guide/getting-started#local-runtimes) |
+| 节点在线，收不到回复 | 先发「只回复已连接」。仍无响应时[看节点日志](/guide/node-run-logs)，检查模型登录和额度 |
 
-macOS / Windows 上,点「设置」,或按 macOS 的 ⌘, / Windows 的 Ctrl+,,会另开一个窗口,主窗口的列表和聊天留在原地。窗口标题是「设置 · Agent Network」。已经开着时再点,是把这个窗口带到前面,不会再开一个。
+在 Windows 上，即使能用客户端指挥其他电脑的 Codex，本机创建列表也可能只有 Claude Agent SDK。已有 Codex 订阅可以按 [Windows 接入指南](/guide/codex-copresence#windows)在项目电脑上配置。
 
-手机和浏览器里没有桌面壳,设置仍留在当前窗口。在设置窗口里换了当前账号之后,主窗口会跟着换。
+## 在手机上继续 {#dashboard-shells}
 
-## 语言
+让手机和项目电脑连接同一个 Hub，用同一账号打开刚才的对话。手机不用安装编程工具，执行任务时项目电脑和节点需要保持在线。
 
-设置 → 外观 → 语言。三个选项是「跟随系统」「中文」「English」;后两个名字不随当前界面语言改变。切换立刻生效,不用重启。导航、设置、聊天和[任务](/guide/tasks)页一起换。
+::: tip 手机连不上电脑上的 Hub？
+手机里的 `127.0.0.1` 指向手机自身。团队网络请填写管理员提供的地址。受信任的内网可以使用可达的 HTTP IP 和端口，HTTP 会明文传输数据。建议优先用 HTTPS。需要跨网络访问时，先看[部署指南](/deploy/production)。
+:::
 
-## 软件更新
+[下载页](/download)列出了各平台当前提供的安装方式。想用浏览器，可以打开 Hub 的 [Dashboard](/guide/dashboard)。
 
-设置 → 关于 → 「软件更新」检查新版;有新版时主窗口会弹更新说明,确认后自动下载安装并重启(本地 Hub 会先停再随新版本启动)。更新源是 `https://anet.sh/desktop/update/latest.json`。
+## 设置与更新 {#设置窗口}
 
-## 手机应用，以及浏览器里的 Dashboard {#dashboard-shells}
+### 切换语言 {#语言}
 
-桌面和 Android 是同一份 Agent Network 应用,连的是同一个 Hub。Android 安装包从[下载页](/download)获取(线路一是国内 ModelScope,线路二是 GitHub)。iOS 只走 TestFlight,公开链接还没开;审计用的 `.ipa` 不能直接侧载。
+在「设置 → 外观 → 语言」选择跟随系统、中文或 English。
 
-不装这个应用,也可以用浏览器打开 [Dashboard](/guide/dashboard)。
+### 检查版本 {#软件更新}
 
-Dashboard 仓库里还有几种**薄壳**(源码在 [sleep2agi/agent-network-dashboard](https://github.com/sleep2agi/agent-network-dashboard),权威文档是那个仓的 `docs/mobile-app.md`)。它们包的是 Dashboard 网页,不是[下载页](/download)提供的桌面或 Android 安装包,也不重新实现认证、数据和实时推送,所以要先有一个手机够得到的 Dashboard 地址。
+在设置中找「软件更新」。更新前保存工作，安装时应用可能会重启。桌面应用、远程 Hub 和其他电脑上的节点各有自己的版本。遇到升级提示时，请看清要更新的是哪个组件。
 
-- **PWA**:用 **HTTPS** 打开 Dashboard,浏览器会提供「安装到主屏 / 安装为应用」。HTTP 不行(PWA 需要安全上下文),`http://127.0.0.1` 本机调试除外。
-- **自己编译的 Capacitor 壳**:WebView,需要 Xcode 或 Android Studio。手机到不了电脑的回环地址,要显式给一个它够得到的 HTTPS 地址:`export ANET_DASHBOARD_URL="https://your-dashboard.example.com"`。
-- **Electron 桌面壳**:在 dashboard 仓里 `npm run app:desktop`。它和本页的桌面应用不是一回事。
+## 继续使用 {#相关}
 
-怎么选:日常使用 → [下载页](/download)的桌面或 Android 安装包;只在浏览器里看 Dashboard → PWA;要自己包一层网页壳 → dashboard 仓的 Capacitor 或 Electron。
-
-## 相关
-
-- [任务](/guide/tasks)、[任务标签](/guide/task-tags)、[定时任务](/guide/schedules)、[节点运行日志](/guide/node-run-logs)、[多用户与权限](/guide/multi-user)、[Dashboard](/guide/dashboard)、[CLI 命令](/guide/cli)。
+[任务](/guide/tasks) · [定时任务](/guide/schedules) · [多用户与权限](/guide/multi-user) · [故障排查](/troubleshooting)

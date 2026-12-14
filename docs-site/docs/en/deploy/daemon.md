@@ -22,8 +22,7 @@ the Hub.
 - By default it runs with `dangerouslySkipPermissions` + `teammateMode` and can fork child nodes through
   the Hub. **Only run a daemon on a machine you trust to act on your behalf.** To tighten it, edit
   `.anet/nodes/<daemon-name>/config.json`.
-- Only Linux and macOS are supported (on Windows, run it inside WSL). Since `2.3.0-preview.52`,
-  `anet daemon init` / `start` / `up` / `restart` exit with an error on native Windows.
+- Native Windows support depends on the installed version. The daemon bundled with desktop `0.2.728` and the one paired with CLI `2.3.6` allow `claude-agent-sdk` by default. Standalone CLI `2.3.0-preview.221` refuses to start a Windows daemon. For other runtimes, check both the platform and how you plan to create the node. Use a remote node from the client or review [local CLI options](/en/guide/getting-started#local-runtimes).
 
 ## Prerequisites {#hub-prereqs}
 
@@ -58,27 +57,18 @@ Other features on this page have their own lower bounds:
 
 ## Try `anet daemon` in 5 minutes {#try-anet-daemon}
 
-### Codex co-presence start completion (source capability, not yet released) {#codex-start-completion}
+### Choosing a server {#server-readiness}
 
-When both Hub and daemon contain the #819 completion protocol, daemon-created Codex co-presence
-starts remain `starting` until `anet node start` finishes its existing readiness checks and exits.
-Exit 0 reports `started`; a nonzero exit or signal reports `start_failed`. A launcher PID alone
-is no longer success. Progress every 20 seconds refreshes the Hub's existing 60-second stale-start
-clock without shortening the CLI's large-history recovery budget. `codex_launcher_exit:<code or signal>`
-means launcher failure, not that all tmux sessions have been cleaned up.
+1. **Online.** The host service is connected to this Hub.
+2. **Can create nodes.** The Hub has the host’s creation capability. Your account still needs permission.
+3. **Tool ready.** The machine has reported the tool’s readiness. If a legacy host has no report, check again or ask its administrator to inspect the project computer.
+4. **Task succeeds.** Send a read-only task and check the actual reply. Finding a binary alone tells you little about model quota or a specific request.
 
-Negotiation uses `get_start_request.start_completion_capable`. Old Hubs/daemons retain the legacy
-start behavior; foreground runtimes and adopted nodes are unchanged. Both Hub and agent-node must
-be upgraded for this behavior; the CLI remains the daemon's pinned anet. This does not add a fork
-confirmation API or client recovery button. Same-request replay reuses the outcome within one
-daemon lifetime, not across daemon restarts. `started` is not continuous health evidence. An exited
-launcher is removed from the child process map and is not later used as stop authority.
+### Codex co-presence start completion {#codex-start-completion}
 
-This change adds no service launcher, port, proxy, secret source, disk state, or database migration.
-Back up Hub data and node configuration using the existing procedure, pin a released main SHA,
-and verify `starting → started/start_failed` on an isolated node before upgrading a real daemon.
-Rollback restores the previous Hub/runtime artifacts and legacy behavior without a schema downgrade.
-Node history and credentials still require their controlled backups; Git does not contain them.
+When the Hub and daemon both support `get_start_request.start_completion_capable`, a new Codex co-presence node reports `starting` until the launcher completes its readiness check and exits with code 0. Only then does it report `started`. For `start_failed`, check the exit code or signal in `codex_launcher_exit`.
+
+Older components may omit this receipt. Check the host version, node logs and an actual reply. `started` describes this launch only. Foreground runtimes and adopted nodes have their own startup paths.
 
 ### 1. Install
 
@@ -105,10 +95,10 @@ The banner contains a randomly generated admin password that is **shown only onc
      Store this password now; it will not be shown again.
 ```
 
-The banner also prints the assembled login command:
+Sign in from a second terminal and enter the initial password at the prompt.
 
 ```bash
-anet login --hub http://127.0.0.1:9200 --username admin --password <password from your banner>
+anet login --hub http://127.0.0.1:9200 --username admin
 ```
 
 The first login asks you to change this bootstrap password with `anet passwd`. Log in before starting
@@ -492,7 +482,7 @@ Ports, proxies and credential sources are unchanged. Follow the upgrade/rollback
 before rollback, verify the target daemon retains adopted-node refusal guards rather than assuming every older version is safe.
 Do not delete stop markers to bypass refusal.
 
-## Client adoption reads (planned for Hub .110) {#adoption-read-api}
+## Client adoption reads {#adoption-read-api}
 
 The daemon-only MCP tool `list_my_children` additionally returns `binding_request_id` on active
 adopted items. This is the opaque binding generation. The caller must use the bound daemon's valid

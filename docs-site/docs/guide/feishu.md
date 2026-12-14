@@ -2,7 +2,7 @@
 
 把 anet 节点接上飞书，让飞书用户跟 agent 直接对话。`claude-agent-sdk` runtime + 内置在 anet（不再走外部插件）。
 
-> **状态（preview，跟踪 [#179](https://github.com/sleep2agi/agent-network/issues/179)）**：anet `2.2.22-preview.2` / agent-node `2.4.15-preview.2` 起 ship —— 私聊 + 群 @bot + 文本 + 图片**可用**；完整 commhub-gateway / Dashboard 透传是后续 PR。设计文档：[RFC-020](https://github.com/sleep2agi/agent-network/blob/main/docs/rfcs/RFC-020-im-platform-integration.md)。
+基于 `claude-agent-sdk` 的内置接入支持私聊、群内 @机器人、文本和图片。CLI `2.3.0-preview.221` 与 `2.3.6` 都提供 `anet channel add feishu`。设计说明见 [RFC-020](https://github.com/sleep2agi/agent-network/blob/main/docs/rfcs/RFC-020-im-platform-integration.md)。
 
 ## 1. 状态 + 适用范围
 
@@ -240,15 +240,11 @@ bot 的 reply 会跟着原消息的 `root_id` 进**同一条线程**，不会污
 ### 8.1 安装 preview
 
 ```bash
-npm view @sleep2agi/agent-network dist-tags
-npm view @sleep2agi/agent-node dist-tags
-
-npm install -g \
-  @sleep2agi/agent-network@preview \
-  @sleep2agi/agent-node@preview
+npm install -g @sleep2agi/agent-network@preview
+anet pair
 ```
 
-> 飞书 channel 仍在 preview 通道；待 `latest` 升级后会同步更新本页。
+按 `anet pair` 打印的命令安装配套版本，再用 `anet -v` 检查。已有配套版本的用户可以直接[绑定飞书](/guide/channels)。
 
 ### 8.2 创建节点 + 绑定飞书
 

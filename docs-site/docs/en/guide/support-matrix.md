@@ -1,11 +1,31 @@
-# Support Matrix: which feature works on which Runtime / OS
+# Platform and runtime support {#support-matrix-which-feature-works-on-which-runtime-os}
 
-This page answers two questions:
+**Check where the task runs.** The Windows, phone and tablet clients can all send tasks to remote nodes you can access on the Hub. Platform requirements depend on the machine running the node.
 
-1. For a given feature, does it work on each of the 7 runtimes?
-2. On a given OS, which capabilities are available?
+## Why can't I create a node on an online server? {#verified-pairs}
 
-## How to read the table
+1. **Connection.** Online means the daemon can reach the Hub. It can stay online even when a permission or executable is missing.
+2. **Creation.** Check that the server permits node creation and offers your runtime. Native Windows has the restrictions below.
+3. **Execution.** Check that the account running the daemon can find the required tools and sign in. Send a task asking for the single word “connected” and verify the reply before trying a project task.
+
+These are the packages checked on 14 December 2026. The desktop row describes automatic installation. If a compatible installation already exists, use `anet -v` to see what is installed. Where available, `anet pair` shows the required pair. See [release channels and pairing](/en/guide/upgrade#channels) before upgrading.
+
+| Installation | CLI / agent-node | Node creation via a native Windows daemon |
+|---|---|---|
+| [Standalone CLI](https://github.com/sleep2agi/agent-network/blob/b3e21dfa09b73aff0323b754cbac1b553ebaaa7a/agent-network/src/opencode-agent-node-pair.ts) | `2.3.0-preview.221` / `2.5.0-preview.187` | This version cannot start the daemon on Windows |
+| [Desktop 0.2.728 and 0.2.729](https://github.com/sleep2agi/agent-network/blob/3c4f88aa2058b5647717811b8125477edd70eb68/agent-node/src/runtime/create-node-daemon.ts) | `2.3.0-preview.242` / `2.5.0-preview.210` | Supports `claude-agent-sdk` |
+| [Standalone CLI 2.3.6](https://github.com/sleep2agi/agent-network/blob/dd08ee862062b8dc6a39a26381830757f5a9c553/agent-node/src/shared/windows-runtime.ts) | `2.3.6` / `2.5.6` | Defaults to `claude-agent-sdk`. For `antigravity-acp` the host must opt in with `ANET_ALLOW_ACP_WINDOWS=1` and have a signed-in `agy` |
+
+CLI 2.3.6 also offers two standalone paths on native Windows.
+
+- Create a [Codex co-presence node](/en/guide/codex-copresence#windows) from PowerShell after checking file and command permissions.
+- Connect [OpenCode V2](/en/guide/opencode#install) to an existing local service using its loopback address and the path to a password file.
+
+For Linux, macOS or WSL, prepare the tools and accounts in the [runtime guide](/en/guide/runtimes). A shared terminal may also need tmux. If the host is missing from the list, check the [daemon's configuration and executable path](/en/deploy/daemon#anet-bin-pin).
+
+## Earlier test results {#how-to-read-the-table}
+
+These historical observations cover the combinations tested at the time. Use the package table above to check support on newer Windows installations.
 
 Each cell is one of three states, not two:
 
@@ -27,15 +47,14 @@ Some ✅ cells carry a reliability level:
 
 A ✅ without a level should be read as L1. When you see ❓, try it in your own environment before depending on it.
 
-The table reflects the most recent verification; later releases may have changed the result, and the footnotes note the changes we know of.
+Repeat the check on your own machine after an upgrade.
 If a cell does not match what you see, please open an issue on [GitHub](https://github.com/sleep2agi/agent-network/issues) with reproduction steps.
 
 ---
 
 ## 1. Feature × Runtime
 
-The 7 runtimes:
-`claude-agent-sdk` · `claude-code-cli` · `codex-sdk` · `codex-app-server` · `grok-build-acp` · `grok-build-cli` · `opencode-cli`
+The results cover the seven runtimes in the table. Antigravity was outside this test run.
 
 | Feature | claude-agent-sdk | claude-code-cli | codex-sdk | codex-app-server | grok-build-acp | grok-build-cli | opencode-cli |
 |---|---|---|---|---|---|---|---|
@@ -49,7 +68,7 @@ The 7 runtimes:
 **Footnotes**
 
 - ^1^ On earlier versions, creating these three co-presence runtimes through a daemon was rejected by the Hub with
-  `runtime_invalid`. The Hub and daemon runtime lists have since been widened to all 7
+  `runtime_invalid`. Later versions of the Hub and daemon accepted the seven runtimes in this test
   ([#1298](https://github.com/sleep2agi/agent-network/issues/1298)), but a co-presence node created through a daemon
   has not been re-verified end to end. Also note that these three runtimes exist so a human and an agent share one
   TUI session, while a daemon creates an unattended background process; if you need one of them, creating it on the
@@ -66,7 +85,7 @@ The 7 runtimes:
 
 ---
 
-## 2. OS × capability
+## Earlier OS tests {#_2-os-×-capability}
 
 | Capability | Linux | macOS | Windows |
 |---|---|---|---|
@@ -76,19 +95,12 @@ The 7 runtimes:
 | External launchers / `anet hub start` / self-upgrade | ✅ | ✅ | ❓ ^7^ |
 | TUI co-presence (Codex) | ✅ | ✅ | ❓ ^8^ |
 
-A daemon on Windows is currently out of scope.
+**Limits observed in those versions**
 
-**Footnotes**
-
-- ^5^ The daemon's check on the `anet` executable path assumes POSIX paths; a Windows path (`C:\...`) cannot pass it,
-  and the result is `anet_bin_unsafe_path`.
-- ^6^ Be careful with this cell: a daemon on Windows registers, shows as online, receives doorbells, and is listed in
-  the Dashboard's server picker, but it cannot create nodes (see ^5^); the failure only appears in the daemon's own log.
-  Do not pick a Windows daemon when creating a node.
-- ^7^ On earlier versions, Windows external launchers (`.cmd` files) could not be invoked directly. A fix has been
-  merged ([#1137](https://github.com/sleep2agi/agent-network/pull/1137)); this cell has not been re-verified.
-- ^8^ Codex co-presence on Windows has CI coverage but an intermittent failure rate of about 8%.
-  See [#1342](https://github.com/sleep2agi/agent-network/issues/1342).
+- ^5^ Early executable path checks rejected Windows paths with `anet_bin_unsafe_path`.
+- ^6^ The Windows daemon could register and receive notifications while node creation failed. For newer releases, see the [package table](#verified-pairs).
+- ^7^ [#1137](https://github.com/sleep2agi/agent-network/pull/1137) fixed an external launcher issue involving `.cmd` files.
+- ^8^ [#1342](https://github.com/sleep2agi/agent-network/issues/1342) tracks intermittent failures in earlier Codex co-presence tests.
 
 ---
 

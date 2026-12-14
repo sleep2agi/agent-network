@@ -58,17 +58,14 @@ npm install -g @openai/codex
 codex login
 ```
 
-- Install or switch to the preview channel (recommended; fixes land here first):
+- For a first preview installation, install the CLI and then run the exact install command printed by `anet pair`. For an existing installation, check [channels and pairing](/en/guide/upgrade#channels) before switching with `anet upgrade --channel preview`.
 
 ```bash
-npm install -g @sleep2agi/agent-network@preview @sleep2agi/agent-node@preview
-# If anet is already installed, switch the whole component set:
-anet upgrade --channel preview
-
-# Verify: help must include Co-presence / --copresence
-anet -v
-anet --help
+npm install -g @sleep2agi/agent-network@preview
+anet pair
 ```
+
+Check the installed versions with `anet -v`. Look for `--copresence` in `anet node start --help`.
 
 - On Linux, macOS, and WSL, the one-command path also needs `bash` and **tmux 3.2+**. Native Windows uses managed background processes plus the current PowerShell/Windows Terminal and does not need tmux.
 - The node must have a network-scoped `ntok_`. Run `anet doctor --fix` for an old node with no token, or recreate it.
@@ -250,13 +247,11 @@ anet node start <node> --fork-on-resume-failure --yes    # no terminal (scripts 
 - 🔴 The new thread still reads its history from the **original rollout file**: keep it, do not move or delete it.
 - Currently covers `anet node start` of co-presence nodes only.
 
-#### Start-request correlation (#821, source capability, not released)
+#### Start-request correlation {#start-request-correlation-821-source-capability-not-released}
 
-A single-node start optionally accepts `--fork-recovery-request-id str_0123456789ab`. After a confirmed fork succeeds, only the new mapping gains `requestId`; existing records are preserved. Omitting it keeps the legacy format. It cannot be combined with `--all`. The ID identifies a Hub-generated start request; the CLI does not verify ownership or authorization. It replaces neither `--fork-on-resume-failure` nor `--yes`/interactive confirmation, and provides no idempotency or deduplication.
+For a single-node start, `--fork-recovery-request-id` ties a confirmed recovery to a Hub start request. A daemon supporting this recovery flow passes the request ID. The option cannot be combined with `--all`. Recovery still requires separate authorization.
 
-A mapping means **the fork happened**, not that startup completed: it remains if subsequent bridge/TUI startup fails. Consumers must match the exact `requestId`, never infer the current result from the latest record or timestamp. No matching record does not prove absence of side effects. Hub→daemon argument forwarding and the client button are not connected yet.
-
-No services, ports, environment variables or secrets are added. Backups must still include the node's mapping, snapshots, configuration and original rollout; Git does not contain this runtime data. Use the existing version-switch procedure for software rollback; older code ignores the optional `requestId` and preserves history. Rollback does not undo a fork. Verify correlation against the old/new threads for the exact request ID; verify startup status separately.
+Match the old and new threads by the exact `requestId`. The mapping remains even if the bridge or terminal fails later. Check [start completion](/en/deploy/daemon#codex-start-completion) separately. Include node mappings, snapshots, configuration and the original rollout in backups.
 
 ### Pin a node to one codex (#739) {#codex-bin-pin}
 
@@ -502,11 +497,15 @@ CLI 2.3.6 records full access when you choose `codex-cli` co-presence. At launch
 
 Verify the Hub and the people sending you work. If you need read-only operation or per-action approval, leave this co-presence node stopped. Check the launch behavior of your installed version if it differs.
 
+CLI help also lists `--dangerously-allow-full-access` for explicit access and `--yes-danger-full-access` for confirmation in non-interactive use. In this release, co-presence can have full access even when both flags are omitted. Leaving them out does not enforce a permission boundary.
+
 [Inspect the CLI 2.3.6 permission check](https://github.com/sleep2agi/agent-network/blob/184260196e9fccfac5175ad68f6ca6293b9f28ba/agent-network/src/codex-copresence-profile.ts)
 
 ## A normal `codex-app-server` node is not co-presence
 
-Without `--copresence`:
+If a co-presence process is still running, launching a separate worker with plain `start` competes for the same alias. Check whether you can reattach to the live session first. A stopped node with co-presence saved can resume with `anet node start`.
+
+The example below creates a new background node.
 
 ```bash
 anet node create codex-worker --runtime codex-app-server

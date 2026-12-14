@@ -175,7 +175,7 @@ anet network join inv_abc123def456
 
 ```bash
 # 在目标机器上 — 一步同时配 hub 地址 + 登录（拿到 utok_）
-anet login --hub http://<hub-host>:9200 --username admin --password ...
+anet login --hub https://hub.example.com --username admin
 
 anet network use prod                            # 切到目标 network
 anet node create remote-agent                    # CLI 自动跟 hub 注册 + 拿 ntok_

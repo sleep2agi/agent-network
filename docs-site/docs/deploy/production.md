@@ -12,7 +12,7 @@ Dashboard 的绑定地址可能受环境变量 `HOSTNAME` 影响，生产环境�
 |---|---|---|
 | Hub | `127.0.0.1:9200` | 保持本机监听，通过反向代理访问 |
 | Dashboard | `3000`；绑定地址可能继承 `HOSTNAME` | 显式使用 `--host 127.0.0.1` |
-| 管理员 | 用户名 `admin`；初始密码因发布频道而异 | 首次登录后运行 `anet passwd` |
+| 管理员 | 初始账号 `admin`，默认随机生成密码 | 保存首次启动时显示的密码，登录后运行 `anet passwd` |
 | HTTPS | 未提供 | 在 Caddy、Nginx 或云网关终止 TLS |
 | tmux 控制面 | 关闭 | 生产环境保持关闭 |
 | 数据 | `~/.commhub/commhub.db` | 定期备份并限制备份权限 |
@@ -21,20 +21,22 @@ Dashboard 的绑定地址可能受环境变量 `HOSTNAME` 影响，生产环境�
 
 ### 1. 启动后立即改密
 
-先在本机启动，再登录并改密：
+在 Hub 机器上打开两个终端。第一个终端启动 Hub，并保持运行。
 
 ```bash
 anet hub start
+```
+
+首次创建管理员时，`latest` 和 `preview` 默认都会生成随机密码，只在启动终端显示一次。请当场妥善保存。已有账号沿用之前设置的密码，[忘记密码时在 Hub 主机上重置](/guide/upgrade#forgot-password)。
+
+在第二个终端登录，在提示符下输入密码。
+
+```bash
 anet login --hub http://127.0.0.1:9200 --username admin
 anet passwd
 ```
 
-初始密码随发布频道不同：
-
-- **stable（`@latest`）**：使用固定默认值；运行 `anet hub start --help`，查看 `--password` 的说明。
-- **preview（`@preview`）**：首次启动会打印一次性随机密码，请当场保存。
-
-无论使用哪个频道，登录后都应立即运行 `anet passwd`。新密码必须至少 8 位，且不能在弱密码表中。
+完成改密后再开放外部访问。
 
 ### 2. 使用 HTTPS 反向代理
 

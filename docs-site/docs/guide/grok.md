@@ -15,8 +15,7 @@ Agent Network 有两种跑 Grok 的节点：
 
 前置：
 
-- 本机已装 Grok Build CLI 并完成 `grok login`
-- 已设环境变量 `GROK_CODE_XAI_API_KEY`
+- 本机已安装 Grok Build CLI。使用 `grok login` 登录，或在支持 `xai.api_key` 的版本上通过 `GROK_CODE_XAI_API_KEY` 注入密钥。两种都配置时，支持该认证方式的 Grok 会优先使用 API Key。
 - Hub 已启动、已登录（见[上手指南](/guide/getting-started)）
 
 ```bash
@@ -25,7 +24,7 @@ anet node create my-grok --runtime grok-build-acp
 anet node start my-grok
 ```
 
-长任务超时（默认 5 分钟）、每节点独立工作目录等细节见 [Runtime → grok-build-acp](/guide/runtimes#grok-build-acp)。
+Grok ACP 在连续空闲 5 分钟后默认超时。调整方法见[运行时指南](/guide/runtimes#grok-build-acp)。
 
 **项目技能**：ACP 节点会加载项目根的 `.agents/skills/<name>/SKILL.md`，但技能清单在 grok session 创建时定格。新增或修改技能后：停节点 → 删掉 `.anet/nodes/<name>/config.json` 里的 `grokSession`（和 `session`）→ 起节点。
 

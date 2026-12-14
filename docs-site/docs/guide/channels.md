@@ -5,7 +5,7 @@ Channel 把 Telegram 或飞书消息交给节点处理，再把节点的文本�
 | Channel | 状态 | 接入命令 |
 |---|---|---|
 | Telegram | 已支持 | `anet channel add telegram <node>` |
-| 飞书 | preview 已支持 | `anet channel add feishu <node>` |
+| 飞书 | 已支持 | `anet channel add feishu <node>` |
 | 微信 | 尚未进入 CLI | 无 |
 
 ## Telegram

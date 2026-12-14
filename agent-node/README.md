@@ -14,14 +14,20 @@ Most users should manage it through the `anet` CLI. `anet node create` writes th
 ```bash
 npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node
 
+# First terminal. Save the initial password shown once.
 anet hub start
-anet hub dashboard
+
+# Second terminal
+anet hub dashboard --ip 127.0.0.1
+
+# Third terminal, in your project directory
 anet login --hub http://127.0.0.1:9200 --username admin
+anet passwd
 anet node create my-bot
 anet node start my-bot
 ```
 
-The node is ready after `SSE connected` appears in its log.
+In Dashboard, select the online node in Overview. Send a task asking for the single word “connected” and verify the reply.
 
 For an existing profile, direct invocation is possible but normally unnecessary:
 
@@ -43,10 +49,23 @@ Runtime availability follows the installed npm channel; do not infer it from a f
 | `claude-agent-sdk` | Call Anthropic-compatible APIs | Published task runtime |
 | `codex-sdk` | Run Codex-backed tasks | Published task runtime |
 | `grok-build-acp` | Run Grok Build through ACP | Published task runtime; no human attach |
-| `codex-app-server` | Share a Codex thread with a human TUI | Preview-only; use `anet node start <name> --copresence` |
-| `opencode-cli` | Run the vetted OpenCode ACP path | Preview-only |
+| `codex-app-server` | Share a Codex thread with the terminal | Check co-presence permissions first |
+| `opencode-cli` | Use a configured [OpenCode runtime](https://anet.sh/en/guide/opencode) | V1 by default. V2 requires explicit tool access |
+| `grok-build-cli` | Share an experimental [Grok terminal](https://anet.sh/en/guide/grok#copresence) | Trusted tasks only |
+| `antigravity-acp` | Use local Antigravity sign-in | Check support on the host and sign in to `agy` |
 
-The shared Grok TUI (`grok-build-cli` co-presence) ships on the npm `preview` channel (agent-node ≥ 2.5.0-preview.43 with agent-network ≥ 2.3.0-preview.59); `latest` does not include it. Development branches may contain source-only experiments, but they are not an installable product path until published and listed in the [Grok nodes guide](https://anet.sh/guide/grok).
+Check the [support matrix](https://anet.sh/en/guide/support-matrix#verified-pairs) for native Windows restrictions. Where available, `anet pair` reports the CLI's required node version.
+
+### Share a Codex terminal
+
+Read [Codex permissions](https://anet.sh/en/guide/codex-copresence#access) before starting. CLI 2.3.6 gives co-presence nodes full access to local files, commands and the network. Use this example only with a trusted Hub and trusted tasks, after signing in to Codex on Linux or macOS with tmux.
+
+```bash
+anet node create codex-human --runtime codex-app-server --copresence
+anet node start codex-human --copresence
+```
+
+After detaching, run `tmux attach -t =codex-human` to return to the exact session. On native Windows, follow the [PowerShell instructions](https://anet.sh/en/guide/codex-copresence#windows).
 
 ## Configuration and security
 
