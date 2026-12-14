@@ -86,6 +86,7 @@ import { resolve } from "path";
 import { installV2RegistryPlugin, waitForOpenCodeV2Commhub } from "./v2-readiness";
 import { removeOpenCodeV2CatalogEndpoint, writeOpenCodeV2CatalogEndpoint } from "../opencode-v2-catalog-endpoint";
 import { createSessionBackgroundControl } from "./session-background";
+import { v2Admission, v2ProgressWindow } from "./v2-progress";
 import { createOpenCodeLiveStreamTracker, startOpenCodeSseTap } from "./live-stream";
 
 const USERNAME = "opencode";
@@ -910,6 +911,11 @@ export async function openVettedOpenCodeV2Copresence(
           child: child ? { exitCode: child.exitCode, signalCode: child.signalCode } : null,
         });
       },
+      async admissionState() {
+        if (inFlight) return "busy";
+        const state = await v2Admission(sessionId, scopedRequest);
+        return !session.isRunning ? "unknown" : inFlight ? "busy" : state;
+      },
       backgroundControl: createSessionBackgroundControl({
         sessionId,
         directory: resolve(opts.cwd),
@@ -1142,12 +1148,15 @@ export async function openVettedOpenCodeV2Copresence(
           // Capacity backoff adds its wait back onto this deadline. The sleep
           // sits outside the poll, so it is not a #651-style reply timeout
           // and does not cancel the shared session.
-          let deadline = budgetMs > 0 ? Date.now() + budgetMs : Number.POSITIVE_INFINITY;
+          const window = v2ProgressWindow(budgetMs);
           let capacityRetries = 0;
           const visibleSender = normalizeNoticeSender(sender);
           const visiblePrompt = visibleSender ? `[来自 ${visibleSender}] ${prompt}` : prompt;
-          const liveTracker = evidence?.onLiveEvent
-            ? createOpenCodeLiveStreamTracker({ sessionId, onEvent: evidence.onLiveEvent })
+          const liveTracker = evidence?.onLiveEvent || budgetMs > 0
+            ? createOpenCodeLiveStreamTracker({ sessionId, onEvent(event) {
+                window.progress();
+                evidence?.onLiveEvent?.(event);
+              } })
             : null;
           // "queue", never the default "steer": a human turn in progress
           // finishes first and our prompt starts its own segment.
@@ -1205,7 +1214,7 @@ export async function openVettedOpenCodeV2Copresence(
           let misses = 0;
           let readFailures = 0;
           const submittedAt = Date.now();
-          while (Date.now() < deadline) {
+          while (window.pending()) {
             if (!session.isRunning) throw new Error("OpenCode v2 serve exited while the network turn was pending");
             let after: OpenCodeV2Entry[] | null = null;
             let historySlice: OpenCodeV2Entry[] | null = null;
@@ -1235,6 +1244,7 @@ export async function openVettedOpenCodeV2Copresence(
                 evidence?.onConsumed?.();
               }
               const verdict = openCodeV2TurnVerdict(afterOwnedSteers(after, turn.steers));
+              if (verdict.state === "pending") window.history(after.length);
               // The history read can observe a user entry before its POST returns its ID.
               if (verdict.state === "done" && !turn.posting) {
                 try {
@@ -1254,7 +1264,7 @@ export async function openVettedOpenCodeV2Copresence(
                     );
                     if (decision.action === "retry") {
                       capacityRetries += 1;
-                      if (Number.isFinite(deadline)) deadline += decision.waitMs;
+                      window.retry(decision.waitMs);
                       warn(`[opencode-copresence] model at capacity; retry ${decision.attempt}/${CAPACITY_RETRY_LIMIT} in ${decision.waitMs}ms; same model, reply deadline extended`);
                       await pauseForCapacityRetry(decision, {
                         sleep: evidence?.capacityRetrySleep,

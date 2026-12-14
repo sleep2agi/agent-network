@@ -241,6 +241,7 @@ export interface OpenCodeCopresenceSession {
   /** V2 only. 把一条新指令**并进正在跑的那一轮**（delivery:"steer"），不进队列。
    *  仅允许原发送方追加。返回 false 表示没有匹配的活动任务。 */
   steer?(prompt: string, sender: string): Promise<boolean>;
+  admissionState?(): Promise<"idle" | "busy" | "unknown">;
   notify(message: string, timeoutMs?: number, sender?: string): Promise<void>;
   submit(
     prompt: string,
@@ -1634,6 +1635,7 @@ export function wrapSharedCopresenceSession(
     ...(core.setSelectedModelAndVariant ? { setSelectedModelAndVariant: (modelRef: string, variant: string | null) => core.setSelectedModelAndVariant!(modelRef, variant) } : {}),
     ...(core.selectedSessionModel ? { selectedSessionModel: (id: string) => core.selectedSessionModel!(id) } : {}),
     ...(core.steer ? { steer: (prompt: string, sender: string) => core.steer!(prompt, sender) } : {}),
+    ...(core.admissionState ? { admissionState: () => core.admissionState!() } : {}),
     notify: (message, timeoutMs, sender) => core.notify(message, timeoutMs, sender),
     submit: (prompt, timeoutMs, sender, evidence, owner) => core.submit(prompt, timeoutMs, sender, evidence, owner),
     async close(mode?: { restart?: boolean }) {
