@@ -51,6 +51,12 @@ Do not select a runtime here from an old version number or fixed count. Availabi
 
 Stop the previous process before changing runtimes. Do not connect two different processes with the same alias and node identity.
 
+### Use an existing subscription {#subscriptions}
+
+For a Codex or Antigravity (AGY) node, choose the official account option and complete the provider's sign-in on the machine that runs the node. Check which account is active before sending a task. Usage counts against that account's plan, subject to its model access and limits.
+
+A custom API provider bills separately. You can use a team project key for tools on the same node without sharing your personal login.
+
 <a id="environment-variables"></a>
 
 ## Node files
@@ -74,15 +80,19 @@ Project-local node state is under `.anet/nodes/<alias>/`:
 
 `secrets.env` must be a regular 0600 file owned by the current user; a symlink, a non-regular file or a wrong mode makes the **whole file** inapplicable (never partially applied). Reserved keys (`PATH`, `LD_*`, `NODE_*`, …) are skipped. A missing file is a normal state.
 
-The Hub vault is **not** a fourth layer. `list_network_secrets` and `GET /api/secrets` return names only; `agent-node --config` does not ask the vault for a value at startup. `create_node` `env_refs` do not read the vault either, so a name on the token page is not a value in this process.
+### Hub secret management {#hub-secrets}
 
-A secret the Hub delivers has to land in a local file first, then fill empty slots on the **next full start** (it does not override process env, and it does not override `config.json` `env`):
+Grant a project secret to the nodes that need it. For example, grant a test service key to the Codex and Antigravity (AGY) nodes that run the tests. Choose the environment variable the tool expects. Listing a key in the Hub does not grant access to it.
+
+On versions that support vault grants, a node can receive a grant in memory (`memory_only`) or store it in `vault-grants.json` (`disk_0600`). After a rotation or revocation, check each node's activation status. Restart the node if required. An existing environment variable or configuration can take precedence.
+
+The following files belong to separate local configuration paths.
 
 - the node-private lane writes `node-secrets.json`;
 - daemon-scoped secrets write `scoped-secrets.json`, and a node value of the same name wins;
 - a create-node `env_blob` is written to `secrets.env`.
 
-All three are read only on the next full start. Restarting the bridge alone does not update the TUI or server. Receipts and `list` show key names only. The same section in Chinese: [启动时的环境变量优先级](/guide/agent-node#启动时的环境变量优先级).
+For a process that cannot reload secrets, restart the entire node to pick up changes. The same section in Chinese: [启动时的环境变量优先级](/guide/agent-node#启动时的环境变量优先级).
 User login and the active network are stored globally in `~/.anet/config.json`. Do not commit project `.anet`, tokens, or `.env`.
 
 envRef keeps only an environment-variable reference in `config.json`; the real value may still be stored in the node's mode-0600 `.env`. Inspect the backup and target variable before migration:
@@ -94,7 +104,7 @@ anet node migrate-token-to-envref my-agent
 See [tokens and permissions](/en/guide/account-system#tokens) and the [security model](/en/concepts/security) for the full boundary.
 ### Secret files: which copy is authoritative, backup, rotation
 
-**Authority boundary** — these three local files are what the runtime reads. The Hub vault is a **delivery channel**, not a source:
+Manage the following local files separately from Hub grants.
 
 | File | Location | Scope |
 |---|---|---|
@@ -122,6 +132,8 @@ Loading is **all or nothing**: if `secrets.env` is a symlink, not a regular file
 4. update the backup last.
 
 **Rollback**: if the node will not start after the write, or tasks start failing in bulk with errors pointing at that key, restore the previous backup and do a full restart. `scoped-secrets.json` has revision CAS — a conflicting write fails loudly; do not hand-edit the file.
+
+<a id="team-rules"></a>
 
 ### Team rules (opt-in): `ANET_TEAM_RULES`
 

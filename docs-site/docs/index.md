@@ -7,8 +7,8 @@ agentHome: true
 title: Agent Network
 hero:
   name: Agent Network
-  text: 一个人，一支 Agent 军团
-  tagline: 把不同机器上的 Claude Code、Codex 和 OpenCode 连起来。用手机派活，在电脑看进度，让 Agent 自己交接任务。
+  text: 企业级多 Agent 协作网络
+  tagline: 把电脑和服务器上的 Agent 连起来。从手机发出一条任务，让它们分工写代码、跑测试，把结果发回同一段对话。
 ---
 
 <script setup>
