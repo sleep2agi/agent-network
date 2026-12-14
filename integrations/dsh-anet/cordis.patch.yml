@@ -1,0 +1,8 @@
+# dsh-anet bundle patch: mounts the Agent Network node plugin on any DSH profile.
+# Configure with ANET_HUB / ANET_ALIAS / ANET_NETWORK_ID and ANET_NODE_TOKEN
+# (or ANET_NODE_TOKEN_FILE), or with a 0600 ~/.anet/dsh/config.json
+# ({ hub, alias, networkId, token }). Never put the node token in this file.
+- insert:
+    - id: anet
+      name: '@sleep2agi/dsh-anet'
+      inject: [agents, agentDefaultModel, sessions, tools]
