@@ -47,14 +47,24 @@ const mutation = { ...pages, zhIntro: `${pages.zhIntro}\n企业级多 AI Agent\n
 check(validateClaims(mutation).length === 1, "witnessed-red claim mutation was not detected exactly once");
 check(validateClaims(pages).length === 0, `unsupported claim remains: ${validateClaims(pages).join("; ")}`);
 
-for (const marker of [
-  "npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node",
-  "Node.js ≥ 22.13",
-  "127.0.0.1",
-  "npm `latest`",
-]) {
-  check(pages.zhIntro.includes(marker), `Chinese intro missing ${marker}`);
-  check(pages.enIntro.includes(marker), `English intro missing ${marker}`);
+// The introduction links to the canonical install instructions instead of
+// maintaining a second copy of the npm command and runtime requirements.
+for (const [lang, prefix] of [["zh", ""], ["en", "/en"]]) {
+  const intro = pages[`${lang}Intro`];
+  const guide = `${prefix}/guide`;
+  const install = read(`docs-site/docs${guide}/install.md`);
+  const start = read(`docs-site/docs${guide}/getting-started.md`);
+  for (const [target, page, anchor] of [
+    ["install", install, "prerequisites"],
+    ["getting-started", start, "first-message"],
+  ]) {
+    check(intro.includes(`href="${guide}/${target}#${anchor}"`), `${lang}: missing shortcut to ${target}`);
+    check(page.includes(`{#${anchor}}`), `${lang}: missing destination #${anchor}`);
+  }
+  const command = "npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node";
+  check(install.includes(command) && !intro.includes(command), `${lang}: keep the install command in the install guide`);
+  check(/Node\.js[^\n]*≥ 22\.13/.test(install) && install.includes("`latest`"), `${lang}: missing Node.js minimum or stable channel`);
+  check(start.includes("127.0.0.1:9200") && start.includes(`${guide}/install`), `${lang}: missing local Hub address or install link`);
 }
 
 const config = read("docs-site/docs/.vitepress/config.ts");
@@ -91,7 +101,7 @@ if (failures.length) {
 
 console.log("PASS: four bilingual core pages stay concise");
 console.log("PASS: unsupported marketing claims are absent and witnessed-red works");
-console.log("PASS: concise intro retains install, version, and loopback facts");
+console.log("PASS: intro shortcuts and linked install, version, and loopback facts");
 console.log("PASS: sidebars stay below 30 links per language");
 console.log("PASS: ecosystem and community destinations are reachable");
 
