@@ -82,6 +82,17 @@ async function copyTask(key: string, prompt: string) {
   }
 }
 onUnmounted(() => window.clearTimeout(resetCopy))
+const localHub = ref(false)
+const hostTitle = computed(() => tr('让 Agent 在自己的机器上运行', 'Your team runs on your machines'))
+const hostCopy = computed(() => localHub.value ? {
+  text: tr('在桌面端打开「本地工作区」，用内置 Hub 连接这台电脑上的节点。只用一台电脑就能开始。', 'Choose Local Workspace in the desktop app. Its built-in Hub connects to a node on the same machine, so you can get started with one computer.'),
+  detail: tr('桌面应用通过内置 Hub 连接本机上的 Claude Code 节点', 'Desktop app, built-in Hub and a Claude Code node on one computer'),
+  action: tr('打开本地工作区', 'Start on desktop'), link: '/guide/getting-started#local-workspace',
+} : {
+  text: tr('把 Hub 部署在阿里云等平台，就能从手机派任务。让 Claude Code 在笔记本上改代码，让 Codex 在服务器上跑测试。', 'Host the Hub on a cloud server. Send work from your phone, let Claude Code edit files on your laptop and have Codex run tests on your server.'),
+  detail: tr('电脑、手机和命令行通过云端 Hub 连接笔记本上的 Claude Code 和服务器上的 Codex', 'Desktop, mobile and CLI clients connect through a cloud Hub to Claude Code on a laptop and Codex on a server'),
+  action: tr('让 Agent 部署 Hub', 'Deploy with an agent'), link: '/guide/getting-started#deploy-hub',
+})
 const step = ref(0)
 const runtimeGuides = {
   'Claude Code': '/guide/runtimes#claude-code-cli',
@@ -207,7 +218,7 @@ function tryDemo() {
                   <path d="m355 248 36-20m6-3 4-2m6-3 4-2" stroke="#a8fff8" stroke-width="3" stroke-linecap="round"/>
                 </g>
               </defs>
-              <g class="chip">
+              <g id="hub-stack" class="chip">
                 <use href="#tile" transform="translate(0 74)" fill="#378bff" class="bloom"/>
                 <use href="#plate" y="52"/>
                 <use href="#plate" y="26"/>
@@ -308,29 +319,104 @@ function tryDemo() {
         <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
       </details>
     </section>
-    <section class="control">
+    <section class="control" id="self-hosted">
       <div class="wrap split">
-        <div>
+        <div class="ownership">
           <small>{{ tr('自托管','Self-hosted') }}</small>
-          <h2>{{ tr('让 Agent 在自己的机器上运行', 'Your team runs on your machines') }}</h2>
-          <p>{{ tr('先用桌面端内置的 Hub 连接本机。再把服务器和其他电脑接进来，每台机器上的 Agent 都能接任务、发消息、交回结果。','Start with the Hub built into the desktop app. Connect your servers and laptops so agents on each machine can take tasks, exchange messages and report back.') }}</p>
-          <a :href="url('/guide/architecture')">{{ tr('查看系统架构', 'Explore the architecture') }} →</a>
+          <h2 :aria-label="hostTitle">{{ tr('让 Agent','Your team runs') }}<em>{{ tr('在自己的机器上运行','on your machines') }}</em></h2>
+          <div class="host-modes" role="group" :aria-label="tr('Hub 部署方式', 'Hub hosting')">
+            <button :aria-pressed="!localHub" @click="localHub=false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="tasks[0].icon"/></svg>{{ tr('云端 Hub','Cloud Hub') }}
+            </button>
+            <button :aria-pressed="localHub" @click="localHub=true">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H3zM8 21h8m-4-4v4"/></svg>{{ tr('桌面内置 Hub','Built-in Hub') }}
+            </button>
+          </div>
+          <p aria-live="polite">{{ hostCopy.text }}</p>
+          <div class="host-links">
+            <a :href="url(hostCopy.link)">{{ hostCopy.action }} →</a>
+            <a :href="url('/guide/architecture')">{{ tr('查看系统架构', 'Architecture') }} ↗</a>
+          </div>
         </div>
-        <div class="diagram" role="img" :aria-label="tr('桌面、手机和命令行通过自托管 Hub 连接笔记本与服务器上的 Agent', 'Desktop, mobile and CLI clients connect through a self-hosted Hub to agents on laptops and servers')">
-          <svg aria-hidden="true" viewBox="0 0 600 300" fill="none" preserveAspectRatio="none">
-            <path stroke="var(--track)" d="M122 62 C210 62 170 150 254 150 M122 150H254 M122 238 C210 238 170 150 254 150"/>
-            <path stroke="var(--teal)" d="M346 150 C422 150 385 85 460 85 M346 150 C422 150 385 215 460 215"/>
+        <div class="diagram" role="img" :aria-label="hostCopy.detail">
+          <svg aria-hidden="true" viewBox="0 0 680 440" fill="none" stroke-linejoin="round" stroke-linecap="round">
+            <defs>
+              <linearGradient id="display" x2=".9" y2="1">
+                <stop stop-color="#87cdff"/><stop offset=".48" stop-color="#427bf5"/><stop offset="1" stop-color="#3443af"/>
+              </linearGradient>
+              <linearGradient id="shell" x2=".2" y2="1">
+                <stop stop-color="#edf7ff"/><stop offset=".45" stop-color="#c7d9f6"/><stop offset="1" stop-color="#7192c9"/>
+              </linearGradient>
+              <linearGradient id="server" x2="1" y2=".5">
+                <stop stop-color="#4d66b1"/><stop offset="1" stop-color="#13265b"/>
+              </linearGradient>
+              <path id="from-client" d="M130 202H335"/>
+              <path id="to-node" d="M335 202H526"/>
+              <path id="to-cloud" d="M134 62C220 62 186 202 288 202"/>
+              <path id="to-machine" d="M378 202C465 202 438 104 520 104"/>
+              <g id="drawer">
+                <rect x="-52" y="-14" width="104" height="25" rx="6" fill="url(#server)" stroke="#789bdb" stroke-width="1.7"/>
+                <path d="M-42-2h14" stroke="#7cecf0" stroke-width="4"/>
+                <path d="M14-2h.1m9 0h.1m9 0h.1m9 0h.1" stroke="#9fc8ff" stroke-width="4"/>
+              </g>
+            </defs>
+            <g class="rings">
+              <circle cx="335" cy="202" r="96"/>
+              <circle cx="335" cy="202" r="132" stroke-dasharray="3 9"/>
+              <circle cx="335" cy="202" r="159"/>
+            </g>
+            <g class="links">
+              <g stroke="var(--headline)">
+                <use href="#from-client"/>
+                <template v-if="!localHub">
+                  <use href="#to-cloud"/>
+                  <use href="#to-cloud" transform="translate(0 404) scale(1 -1)"/>
+                </template>
+              </g>
+              <g stroke="var(--teal)">
+                <use v-if="localHub" href="#to-node"/>
+                <template v-else>
+                  <use href="#to-machine"/>
+                  <use href="#to-machine" transform="translate(0 414) scale(1 -1)"/>
+                </template>
+              </g>
+            </g>
+            <g class="devices">
+              <g :transform="localHub ? 'translate(80 202)' : 'translate(80 62)'">
+                <path d="M-9 23h18l4 14h-26zM-20 37h40" fill="url(#shell)" stroke="#80a1d0" stroke-width="2.5"/>
+                <rect x="-48" y="-33" width="96" height="60" rx="7" fill="url(#display)" stroke="url(#shell)" stroke-width="4"/>
+                <path d="M-16 8h22l7 6v-6h3a5 5 0 0 0 5-5v-13a5 5 0 0 0-5-5h-32a5 5 0 0 0-5 5V3a5 5 0 0 0 5 5Z" fill="white"/>
+                <path d="M-10-4h.1M0-4h.1M10-4h.1" stroke="#457df1" stroke-width="5"/>
+                <text y="65">{{ tr('桌面应用','Desktop') }}</text>
+              </g>
+              <g v-if="!localHub">
+                <rect x="56" y="160" width="48" height="84" rx="10" fill="url(#display)" stroke="url(#shell)" stroke-width="4"/>
+                <path d="M73 168h14" stroke="#153579" stroke-width="5"/>
+                <path d="m65 202 29-12-8 25-7-10-14-3 29-12-15 15" fill="white" stroke="#e4f7ff" stroke-width="1.5"/>
+                <path d="M72 236h16" stroke="white" stroke-width="3"/>
+                <text x="80" y="274">{{ tr('手机','Mobile') }}</text>
+                <rect x="34" y="315" width="92" height="60" rx="9" fill="#192c5a" stroke="url(#shell)" stroke-width="3"/>
+                <path d="M45 325h.1m8 0h.1m8 0h.1" stroke="#9fbfff" stroke-width="4"/>
+                <path d="m54 339 12 10-12 10m22 0h18" stroke="#64e4d1" stroke-width="4"/>
+                <text x="80" y="405">{{ tr('命令行','CLI') }}</text>
+              </g>
+              <g :transform="localHub ? 'translate(578 202)' : 'translate(578 104)'">
+                <rect x="-55" y="-38" width="110" height="76" rx="8" fill="var(--surface)" stroke="url(#shell)" stroke-width="5"/>
+                <image :href="claudeCode" x="-29" y="-29" width="58" height="58"/>
+                <path d="M-68 36H68L62 44H-62Z" fill="url(#shell)" stroke="#8eabd6" stroke-width="1.3"/>
+                <text y="76">{{ localHub ? tr('本机','This computer') : tr('笔记本','Laptop') }}</text>
+                <text class="machine-name" y="102">Claude Code</text>
+              </g>
+              <g v-if="!localHub" transform="translate(578 310)">
+                <use href="#drawer" y="-30"/><use href="#drawer"/><use href="#drawer" y="30"/>
+                <image :href="codex" x="26" y="4" width="47" height="47"/>
+                <text y="78">{{ tr('服务器','Server') }}</text>
+                <text class="machine-name" y="104">Codex</text>
+              </g>
+            </g>
+            <use class="hub-core" href="#hub-stack" transform="translate(115 54) scale(.6875)"/>
+            <text class="hub-name" x="335" y="318">{{ localHub ? tr('内置 Hub','Built-in Hub') : tr('云端 Hub','Cloud Hub') }}</text>
           </svg>
-          <div class="clients">
-            <span>{{ tr('桌面应用','Desktop') }}</span>
-            <span>{{ tr('手机','Mobile') }}</span>
-            <span>{{ tr('命令行','CLI') }}</span>
-          </div>
-          <div class="relay"><strong>Hub</strong><small>{{ tr('自托管','Self-hosted') }}</small></div>
-          <div class="machines">
-            <span>{{ tr('笔记本','Laptop') }}<small>Claude Code</small></span>
-            <span>{{ tr('服务器','Server') }}<small>Codex</small></span>
-          </div>
         </div>
       </div>
     </section>
@@ -399,7 +485,7 @@ function tryDemo() {
     radial-gradient(ellipse 24% 60% at 89% 27%, var(--haze), transparent);
   overflow: hidden;
 }
-.control { background: var(--vp-c-bg-soft); border-block: 1px solid var(--vp-c-divider); }
+.control { border-block: 1px solid var(--vp-c-divider); scroll-margin-top: 64px; }
 .opening,.split{display:grid;grid-template-columns:45% 55%;align-items:center}
 .opening{padding:30px 0 43px}
 .pitch{position:relative;z-index:1}
@@ -570,42 +656,51 @@ details{scroll-margin-top:88px;margin-top:28px}
 summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:center;padding:12px}
 .split{grid-template-columns: .85fr 1.15fr;gap:7%}
 .split p{margin:20px 0 24px}.split a:not(.solid){color:var(--vp-c-brand-1);font-weight:600}
+.control {
+  background: radial-gradient(ellipse 35% 85% at calc(50% + 240px) 50%,var(--halo),transparent),var(--vp-c-bg-soft);
+}
+.control .split { grid-template-columns: 40% 58%; gap: 2%; padding-block: clamp(50px,5.5vw,80px); }
+.ownership h2 { font-size: clamp(28px,3.3vw,46px); line-height: 1.25; }
+.network:not(.english) .ownership h2 { -webkit-text-stroke: .012em; }
+.ownership em { display: block; font-style: normal; color: var(--headline); }
+.host-modes, .host-modes button, .host-links { display: flex; align-items: center; }
+.host-modes { width: fit-content; padding: 4px; margin-top: 26px; background: var(--vp-c-bg-mute); border: 1px solid var(--edge); border-radius: 13px; }
+.host-modes button { gap: 7px; padding: 8px 14px; color: var(--dim); font-size: 14px; font-weight: 600; border-radius: 9px; }
+.host-modes [aria-pressed=true] { background: var(--surface); color: var(--headline); box-shadow: 0 2px 6px var(--shadow); }
+.host-modes button:hover { color: var(--headline); }
+.host-modes svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+.ownership p { min-height: 3lh; text-wrap: pretty; }
+.host-links { gap: 12px 24px; flex-wrap: wrap; font-size: 15px; }
+.split .host-links a:last-child { color: var(--dim); font-weight: 500; }
 .diagram {
+  container-type: inline-size;
   position: relative;
   min-width: 0;
-  width: 100%;
-  background: radial-gradient(var(--edge) 1px, transparent 1.2px) 50% / 17px 17px, var(--vp-c-bg);
-  border: 1px solid var(--edge);
-  border-radius: 18px;
-  display: grid;
-  grid-template-columns: 31% 38% 31%;
-  align-items: center;
-  aspect-ratio: 2;
-  min-height: 212px;
-  text-align: center;
-  font-size: clamp(13px, 1.25vw, 17px);
-  font-weight: 600;
+  color: var(--vp-c-text-1);
 }
-.diagram svg { position: absolute; inset: 0; width: 100%; height: 100%; stroke-width: 1.8px; }
-.diagram div { position: relative; display: grid; place-items: center; }
-.clients { height: 88%; grid-template-rows: repeat(3,1fr); }
-.machines { height: 86.67%; grid-template-rows: repeat(2,1fr); }
-.diagram span, .relay {
-  display: block;
-  width: 78%;
-  padding: .7em 0;
-  background: var(--surface);
-  border: 1px solid var(--edge);
-  border-radius: 12px;
-  box-shadow: 0 4px 12px var(--shadow);
+.diagram svg { display: block; width: 100%; overflow: visible; }
+.diagram text { fill: currentColor; text-anchor: middle; font-size: 18px; font-weight: 630; }
+.diagram .machine-name { fill: var(--dim); font-weight: 500; font-size: 16px; }
+.diagram .hub-name { fill: var(--headline); font-size: 22px; font-weight: 700; }
+.rings { stroke: var(--track); stroke-width: 1.2; opacity: .24; }
+.rings circle:first-child { fill: var(--halo); }
+.rings circle:last-child { opacity: .42; }
+.diagram .links { stroke-width: 2.25; stroke-dasharray: 5 6; }
+.diagram .devices { filter: drop-shadow(0 6px 8px var(--shadow)); }
+.diagram .hub-core { filter: drop-shadow(0 8px 18px var(--glow)); }
+@container (max-width: 520px) {
+  .diagram text { font-size: 24px; }
+  .diagram .machine-name { font-size: 21px; }
+  .diagram .hub-name { font-size: 26px; }
+  .diagram .links { stroke-width: 3; }
 }
-.diagram small { font: 500 .78em/1.6 system-ui,sans-serif; display: block; color: var(--dim); letter-spacing: 0; text-transform: none; }
-.diagram .relay { width: 60%; justify-self: center; color: var(--headline); border-color: var(--track); }
-.relay strong { font-size: 1.25em; }
-@media(max-width:520px){
-  .diagram{font-size:12px;aspect-ratio:auto;height:190px;min-height:0}
-  .diagram span,.diagram .relay{width:90%;border-radius:8px}
-  .diagram .relay{width:68%}
+@media(max-width: 840px) {
+  .control { background: radial-gradient(ellipse 55% 40% at 50% 75%,var(--halo),transparent),var(--vp-c-bg-soft); }
+  .control .split { grid-template-columns: 1fr; gap: 36px; }
+  .ownership h2 { font-size: clamp(28px,8.2vw,40px); }
+  .ownership p { min-height: 0; width: 100%; }
+  .host-modes button { font-size: 13px; padding-inline: 10px; }
+  .host-links { font-size: 14px; gap: 10px 16px; }
 }
 .start video{width:100%;height:auto;border-radius:18px;border:1px solid var(--edge);aspect-ratio:16/9;background:var(--surface);display:block}figcaption{font-size:13px;color:var(--dim);margin-top:10px}
 @media(max-width:1150px){
