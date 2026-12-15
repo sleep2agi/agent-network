@@ -36,6 +36,19 @@ if (args[0] === "app-server") {
         if (msg.method === "thread/resume") result = { thread: { id: msg.params.threadId } };
         if (msg.method === "turn/start") {
           result = { turn: { id: "turn_bootstrap" } };
+          if (!humanTurnActive && msg.params.threadId === "thread_windows_e2e"
+            && msg.params.input?.some(part => part.type === "text" && part.text.includes("anet-6312-first-contact"))) {
+            const threadId = msg.params.threadId;
+            const turnId = "turn_first_contact";
+            const item = { id: "first-reply", type: "agentMessage", phase: "final_answer", text: "anet-6312-connected" };
+            result = { turn: { id: turnId, status: "inProgress" } };
+            // Acknowledge turn/start before streaming the model's response.
+            setTimeout(() => {
+              broadcast({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
+              broadcast({ jsonrpc: "2.0", method: "item/completed", params: { threadId, turnId, item } });
+              broadcast({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [item] } } });
+            }, 30);
+          }
         }
         const turns = humanTurnActive
           ? [{ id: "turn_windows_human", status: "inProgress", items: [{ type: "userMessage", content: [{ type: "text", text: "human long turn" }] }] }]
@@ -162,9 +175,12 @@ if (args[0] === "app-server") {
   });
   if (freshDeferred) await request("test/tui-thread/create");
   if (process.env.ANET_TEST751_LONG_TURN === "1") {
+    const sentinel = process.env.ANET_TEST751_COMPLETE_LONG_TURN;
+    console.log("FAKE_CODEX_TUI_FIRST_CONTACT_READY");
+    for (let i = 0; i < 650 && !existsSync(sentinel + ".first"); i++) await Bun.sleep(100);
+    if (!existsSync(sentinel + ".first")) throw new Error("first reply was never verified");
     await request("test/human-turn/start");
     console.log("FAKE_CODEX_TUI_LONG_TURN_READY");
-    const sentinel = process.env.ANET_TEST751_COMPLETE_LONG_TURN;
     for (let i = 0; i < 600 && (!sentinel || !existsSync(sentinel)); i++) await Bun.sleep(100);
     if (!sentinel || !existsSync(sentinel)) throw new Error("long turn completion sentinel missing");
     await request("test/human-turn/complete");
