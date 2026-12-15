@@ -10,6 +10,7 @@ import { createLedger } from "./ledger.mjs";
 import { createCommhubNode } from "./node-loop.mjs";
 import { commhubToolSpecs } from "./tools.mjs";
 import { resolveConfig } from "./config.mjs";
+import { composeAgentSetup } from "./agent-preset.mjs";
 
 export const name = "commhub";
 export const inject = ["agents", "agentDefaultModel", "sessions", "tools"];
@@ -43,11 +44,14 @@ const describe = (v) => {
 
 async function runTurn(ctx, prompt, sessionId) {
   const selection = ctx.agentDefaultModel.currentSelection();
+  const { agentPreset, setup } = await composeAgentSetup(ctx, (agentCtx) => {
+    installModelSelection(agentCtx, { current: selection, assembled: void 0 });
+  });
   const { agent } = await ctx.agents.create({
     sessionId: brandString(sessionId),
-    meta: { cwd: process.cwd() },
+    meta: { cwd: process.cwd(), ...(agentPreset ? { agentPreset } : {}) },
     agentOptions: { provider: selection.provider, model: selection.model },
-    setup: (agentCtx) => { installModelSelection(agentCtx, { current: selection, assembled: void 0 }); },
+    setup,
   });
   await agent.whenIdle();
   const firstSeq = agent.session.seq;
