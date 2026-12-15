@@ -20,3 +20,14 @@ clean-build recipe. No host runtime, production Hub or real credentials.
 
 Not exercised here: native macOS, signing, deployment, model execution,
 reboot or a real network outage. A connected stream does not prove task delivery.
+
+ANet board 6307 — explicit local launch
+  Re-ran CLI typecheck and the same Docker fixture, 6/6 passed.
+  5. A new SSE receiver or a concurrent stop vetoes launch.
+  6. Two concurrent apply commands use a real isolated tmux server.
+     Only one launcher enters the intended project and runs the stub
+     agent-node. The child does not inherit the synthetic parent secret.
+     A second check identifies the live process, a final check sees SSE.
+  Only the AGY path executed a stub child. OpenCode V2 preflight checked
+  the auth challenge, missing service and missing saved session. Live V2
+  authentication, model execution and Mac power cycling remain untested.

@@ -22,7 +22,7 @@ import { readScopedNodeEnv } from '../src/shared/scoped-secret-env.js';
 import { runDaemonProviderApply } from '../src/daemon-provider-apply-command.js';
 import { runDaemonProviderInitialize } from '../src/daemon-provider-initialize.js';
 import { stoppedReceiptAtStart, isHubStopped } from "../src/stopped-receipt.js";
-import { runDaemonRecovery } from "../src/daemon-recover.js";
+import { recoveryStamp, runDaemonRecovery } from "../src/daemon-recover.js";
 import { formatScrubbedEnvLine, scrubInheritedSessionIdentityEnv } from "../src/daemon-inherited-env.js";
 import { dirname, isAbsolute, join, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -5256,7 +5256,7 @@ Daemon (host_supervisor — required by the dashboard's node-creation wizard):
   anet daemon up [name]                                   Create + start a daemon (one-shot, default: "daemon")
   anet daemon init <name>                                 Create a host_supervisor node config
   anet daemon start <name>                                Start an existing daemon
-  anet daemon recover <name> [--only <alias>]             Check listed local nodes (read-only)
+  anet daemon recover <name> [--apply] [--only <alias>]   Inspect or restore listed local nodes
   anet daemon list                                        List locally-configured daemons
   anet daemon provider list <name>                        Read daemon-scoped Provider configuration (no secrets)
   anet daemon provider put <name> --revision N            Save private Provider JSON from stdin (not runtime apply)
@@ -8952,8 +8952,11 @@ function snapshotOwnedProcessTree(roots: readonly LifecycleProcessIdentity[]): L
   return [...owned.values()];
 }
 
-async function admitNodeStart(nodeId: string, invokedAt: number): Promise<string> {
+async function admitNodeStart(nodeId: string, invokedAt: number, expectedRecovery?: string): Promise<string> {
   return await withLifecycleLock(nodeId, () => {
+    if (expectedRecovery && (recoveryStamp(join(nodesDir(), nodeId)) !== expectedRecovery || liveNodePidFromPidfile(nodeId))) {
+      throw new Error("NODE_RECOVERY_STATE_CHANGED");
+    }
     const prior = readLifecycleOwner(nodeId);
     if (prior?.state === "stopping" || (prior?.stopInvokedAt && prior.stopInvokedAt >= invokedAt)) {
       throw new Error("NODE_START_CANCELLED_BY_CONCURRENT_STOP");
@@ -9358,6 +9361,13 @@ async function startCommand() {
   // already use. Resolve first so the profile can answer the question too.
   const copresenceFlagPassed = opts.copresence === "true";
   const resolvedForCopresence = resolveNodeRef(id);
+  const expectedRecovery = process.env.ANET_RECOVERY_STAMP;
+  delete process.env.ANET_RECOVERY_STAMP;
+  if (expectedRecovery && (!resolvedForCopresence || resolvedForCopresence.id !== id
+    || recoveryStamp(join(nodesDir(), id)) !== expectedRecovery)) throw Error("NODE_RECOVERY_STATE_CHANGED");
+  if (expectedRecovery && !standaloneNow() && !findSiblingAgentNode() && !commandExists("agent-node")) {
+    throw Error("NODE_RECOVERY_BRIDGE_MISSING");
+  }
   // #3812: an OpenCode V2 node that connects to a shared Server is the one co-presence shape that
   // needs neither a terminal nor tmux; `--copresence` is how such a node is normally started.
   const windowsOpencodeShared = process.platform === "win32" && windowsOpencodeSharedNode(resolvedForCopresence?.profile);
@@ -9478,14 +9488,17 @@ async function startCommand() {
     }
   }
   if (resolvedForCopresence) {
-    try { startGeneration = await admitNodeStart(resolvedForCopresence.id, startInvokedAt); }
+    try { startGeneration = await admitNodeStart(resolvedForCopresence.id, startInvokedAt, expectedRecovery); }
     catch (e: any) { console.error(`[anet] ${e?.message || e}`); process.exit(1); }
   }
   // 🔴 The entry gate used to ask ONLY codexCopresenceRequested, which answers
   //    false for every grok node — so `anet node start <grok> --copresence`
   //    fell through to the codex orchestration and died on "requires
   //    runtime=codex-app-server". Each lane answers for itself.
-  if (windowsOpencodeShared && resolvedForCopresence && process.env.ANET_COPRESENCE_BRIDGE !== "1") {
+  // A recovered shared V2 node only needs its bridge. Never enter the
+  // interactive orchestration that replaces existing tmux sessions.
+  const recoverBridge = expectedRecovery && windowsOpencodeSharedNode(resolvedForCopresence?.profile);
+  if ((windowsOpencodeShared || recoverBridge) && resolvedForCopresence && process.env.ANET_COPRESENCE_BRIDGE !== "1") {
     // #3812 — no tmux on Windows and no terminal to keep open: this process becomes the bridge
     // itself and runs in the foreground, like every other node on Windows. Keeping it running in
     // the background is the launcher's job (a scheduled task), not this command's. Marking this
@@ -12102,7 +12115,7 @@ Subcommands:
   restart <name>       stop then start (daemon 是长驻进程,换包/改配置都要重启才生效)
   up [<name>]          init + start one-shot (default name: "${DAEMON_DEFAULT_NAME}")
   list                 List locally-configured daemon nodes
-  recover <name>       Check local nodes in recovery.json (read-only)
+  recover <name>       Check recovery.json, add --apply to start missing nodes only
   adopt <alias>        Plan adoption from this workdir (--yes to request; --all supported)
   unadopt <alias>      Plan binding revocation (--yes to apply, never stops node)
   adopted             List active adopted nodes (run from the daemon workdir)
@@ -12144,6 +12157,8 @@ Run \`anet hub start\` first if you don't yet have a CommHub.`);
     }
     case "recover": {
       const code = await runDaemonRecovery(args.slice(2), {
+        bridgeInstalled: () => standaloneNow() || !!findSiblingAgentNode() || commandExists("agent-node"),
+        argv: alias => [process.execPath, ...reinvokeArgv(["node", "start", alias], false, standaloneNow() ? undefined : resolve(process.argv[1]))],
         print: console.log, birth: processBirth,
       });
       if (code === 2) markUsageError(); else if (code) markFailed();

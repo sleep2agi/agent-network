@@ -2,7 +2,7 @@
 
 ## 未发布 · 本机节点恢复检查 {#daemon-recovery}
 
-断网后，在 daemon 的项目里运行 [`anet daemon recover`](/deploy/daemon#local-recovery)，可区分已有接收连接、进程还在但接收中断、主动停止和进程缺失。默认只检查。
+断网后，在 daemon 的项目里运行 [`anet daemon recover`](/deploy/daemon#local-recovery)，可区分已有接收连接、进程还在但接收中断、主动停止和进程缺失。默认只检查，确认后可用 `--apply --only <别名>` 补起缺失的进程。
 
 ## 未发布 · OpenCode V2 插话 {#opencode-steer}
 

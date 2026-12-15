@@ -2,7 +2,7 @@
 
 ## Unreleased · Local node recovery check {#daemon-recovery}
 
-Run [`anet daemon recover`](/en/deploy/daemon#local-recovery) to check which local nodes still have a receiver after a network interruption. The check preserves explicit stops and existing sessions.
+Run [`anet daemon recover`](/en/deploy/daemon#local-recovery) to check which local nodes still have a receiver after a network interruption. The check preserves explicit stops and existing sessions. Use `--apply --only <alias>` to start a missing bridge after reviewing the result.
 
 ## Unreleased · OpenCode V2 steering {#opencode-steer}
 

@@ -2,7 +2,8 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { watch } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -12,7 +13,7 @@ assert.ok(home.startsWith("/tmp/") && process.env.ANET_TMUX_SOCKET === home + "/
 assert.ok(!process.env.TMUX && !process.env.TMUX_PANE && existsSync("/.dockerenv"));
 const cwd = join(home, "host"), cli = join(home, "cli.mjs");
 const nodes = [], sessions = {}, entries = [];
-let authStatus = 401, count = 0, scope = "network", reachability, foreignAuth = false;
+let authStatus = 401, count = 0, beforeRead, scope = "network", reachability, foreignAuth = false;
 const server = createServer((req,res) => {
   const u = new URL(req.url, "http://localhost");
   if (u.pathname === "/api/info") {
@@ -29,6 +30,7 @@ const server = createServer((req,res) => {
   }
   if (u.pathname === "/api/stats/sse") {
     count++;
+    beforeRead?.();
     return res.end(JSON.stringify(reachability ?? {ok:true, scope, network_id:"net", sessions, total:Object.values(sessions).reduce((a,b)=>a+b,0)}));
   }
   res.writeHead(404); res.end();
@@ -68,6 +70,7 @@ add("shared","team three",oc);
 add("down","team three",{...oc,opencodeSharedServerUrl:"http://127.0.0.1:1"});
 add("newsession","team three",{...oc,session:undefined});
 add("busy","team four");
+const race = add("race","team four");
 add("moved","team four"); nodes.at(-1).hostname = "other-machine";
 add("managed","team four"); nodes.at(-1).lifecycle_daemon_node_id = "n_0";
 save();
@@ -89,24 +92,48 @@ test("default is read-only, distinguishes receivers, live processes, stops, depe
 });
 test("rejects ambiguous, injected, escaping and linked projects",async()=>{
   for (const rows of [[...entries,entries[0]],[{...entries[0],workdir:"../tmp"}],[{...entries[0],command:"invalid"}]]) {
-    save(rows); const prior = count; assert.equal((await inspect()).code,1); assert.equal(count,prior);
+    save(rows); const prior = count; assert.equal((await inspect("--apply")).code,1); assert.equal(count,prior);
   }
   symlinkSync(join(home,"team one"),join(home,"linked"));
   save([{...entries[0],workdir:"linked"}]);
   assert.match((await inspect()).out,/\[unknown\]/);
   save();
-  assert.equal((await inspect("--apply")).code,2);
+  assert.equal((await inspect("--apply","--unknown")).code,2);
 });
 test("old, mis-scoped and partial Hub evidence never authorizes launch",async()=>{
   scope = "global";
-  assert.match((await inspect("--only","任务鸽")).out,/Hub/);
+  assert.match((await inspect("--apply","--only","任务鸽")).out,/Hub/);
   scope = "network";
   reachability = {ok:true,scope,network_id:"net",sessions:{},total:2};
-  assert.match((await inspect("--only","任务鸽")).out,/Hub/);
+  assert.match((await inspect("--apply","--only","任务鸽")).out,/Hub/);
   reachability = undefined;
 });
 test("an open V2 endpoint cannot substitute for the required authentication challenge",async()=>{
   authStatus = 200;
   assert.match((await inspect("--only","shared")).out,/\[dependency\]/);
   authStatus = 401;
+});
+test("rechecks receiver and local stop after the first snapshot",async()=>{
+  writeFileSync(join(home,"bin/agent-node"),'#!/bin/sh\n[ -z "$HUB_TEST_PRIVATE" ] || exit 1\necho started >>started\nexec cat\n',{mode:0o700});
+  const n = count;
+  beforeRead = () => { if (count === n+2) sessions["net:race"] = 1; };
+  assert.match((await inspect("--apply","--only","race")).out,/\[connected\]/);
+  delete sessions["net:race"];
+  beforeRead = () => { if (count === n+4) put(join(race,".lifecycle-owner.json"),{schema:1,state:"stopping"}); };
+  assert.match((await inspect("--apply","--only","race")).out,/\[stopped\]/);
+  beforeRead = undefined;
+});
+test("real tmux starts one bridge in the intended directory, with no parent secrets",async()=>{
+  const marker = join(home,"team one","started");
+  const attempts = await Promise.all([inspect("--apply","--only","任务鸽"),inspect("--apply","--only","任务鸽")]);
+  assert.equal(attempts.filter(a=>a.out.includes("[pending]")).length,1,JSON.stringify(attempts));
+  if (!existsSync(marker)) {
+    const changes = watch(join(home,"team one"),{signal:AbortSignal.timeout(5000)});
+    for await (const change of changes) if (change.filename==="started") break;
+  }
+  const b = await inspect("--apply","--only","任务鸽");
+  assert.match(b.out,/\[connection_missing\]/);
+  assert.equal(readFileSync(marker,"utf8"),"started\n");
+  sessions["net:任务鸽"] = 1;
+  assert.equal((await inspect("--only","任务鸽")).code,0);
 });

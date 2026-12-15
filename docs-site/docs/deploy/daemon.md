@@ -402,6 +402,17 @@ anet daemon recover desk --only review
 | `stopped` | 本机或 Hub 主动停止过，保持停止。 |
 | 其他 | 核查任务是否还在执行、网络、原目录、身份与共享服务。待核查时退出码为 1，参数错误为 2。 |
 
+### 先补起一个节点
+
+确认清单无误后，先选一个上次在运行、当前显示 `missing` 的节点。去掉 `--only review` 才会检查整份清单并按需启动。
+
+```bash
+anet daemon recover desk --apply --only review
+anet daemon recover desk --only review
+```
+
+本机要装好 tmux 和配套的 agent-node。启动前再次核对 Hub 和本机，用同一份 CLI 在节点原目录启动。OpenCode V2 只恢复原会话的桥接进程，不替换共享服务或终端界面。主动停止、仍有任务在跑或已有进程时跳过。`pending` 表示已提交启动，退出码为 1，需再次检查接收连接。若需撤回，在该节点原目录执行 `anet node stop review`。
+
 移走清单即可撤销配置。检查不改端口、反向代理和登录启动项。换机时从加密备份恢复项目的私有状态、凭据和共享服务数据，或重新注册并核对 ID。
 
 ## 升级与重启 {#restart}
