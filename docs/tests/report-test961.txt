@@ -78,3 +78,17 @@ Formal main deployment and live acceptance — 2026-10-12 04:26+08
   it is not called fully green. Main CI evidence is independent of the PR results.
 - No new client version/npm publish, account action, business-node restart or data
   migration. Existing native/account/entitlement acceptance remains separate.
+
+ANet 6318 · 2026-12-15 · installer mirror availability
+  During the 0.2.737 release, the Windows EXE and Apple Silicon DMG mirror
+  downloads returned HTTP 404 while the same GitHub files returned 200 with
+  matching sizes and SHA-256. Both mirrors later returned the same bytes.
+  In the test961 Docker environment, run node scripts/desktop-downloads.test.mjs
+  from /site, then build the docs and run /suite/drive.mjs.
+  PASS for a missing, timed out, wrong-size, size-unknown and available mirror
+  in the catalog fixtures. A later check restores the matching links. The
+  independent Android channel keeps its existing checksum and version checks.
+  Offline Docker build retained GitHub links in both languages. Chromium
+  passed all 6 delayed-feed cases on Windows, macOS and Android user agents.
+  The live mirror check only confirms HTTP status and advertised file size.
+  File verification, installer signing and account tests are separate checks.
