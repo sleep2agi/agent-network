@@ -64,11 +64,19 @@ export const modelscopeMirrorUrl = (version, filename) => {
   return `${MIRROR_ROOT}/${version}/${filename}`;
 };
 
+// Only an attached APK with an explicit GitHub SHA-256 can corroborate
+// the independent Android channel. Never infer identity from a tag alone.
+export const apkDigest = (asset) => typeof asset?.digest === 'string'
+  && /^sha256:[0-9a-f]{64}$/i.test(asset.digest) && classifyInstallAsset(asset.name)?.kind === 'apk'
+  ? asset.digest.toLowerCase() : null;
+
 const assetRecord = (releaseTag, version, asset) => {
   const classified = classifyInstallAsset(asset?.name);
   if (!classified) return null;
   const filename = String(asset.name).split('/').pop();
-  const direct = publicGithubDownloadUrl(asset.browser_download_url)
+  const attached = publicGithubDownloadUrl(asset.browser_download_url);
+  const digest = attached && apkDigest(asset);
+  const direct = attached
     || publicGithubDownloadUrl(
       `https://github.com/sleep2agi/agent-network-app/releases/download/${releaseTag}/${filename}`,
     );
@@ -81,6 +89,7 @@ const assetRecord = (releaseTag, version, asset) => {
     architecture: assetArchitecture(filename),
     version,
     bytes: typeof asset.size === 'number' && asset.size >= 0 ? asset.size : null,
+    ...(digest ? { digest } : {}),
     url: direct,
     mirrorUrl: classified.role === 'install' ? modelscopeMirrorUrl(version, filename) : null,
   };
@@ -114,6 +123,7 @@ export const catalogFromFallbackDownloads = (downloads, version) => {
     const record = assetRecord(`desktop-v${version}`, version, {
       name,
       size: entry?.size,
+      digest: entry?.digest,
       browser_download_url: direct,
     });
     if (!record) continue;
@@ -212,6 +222,7 @@ export const resolveAndroidDownload = async (fetchImpl = fetch) => {
     if (!file.ok) return null;
     return { platform: 'android', kind: 'apk', role: 'install', name, version,
       architecture: 'universal', bytes: null, url: null, mirrorUrl: url,
+      digest: 'sha256:' + match[1].toLowerCase(),
       checksumUrl: `${url}.sha256`, notesUrl: `${ANDROID_ROOT}/${version}/notes.md`,
       source: 'android-channel' };
   } catch {
@@ -229,7 +240,12 @@ export const resolveDesktopDownloads = async (fetchImpl = fetch) => {
     const newer = android.version.split('.').map(Number);
     const current = catalog.version.split('.').map(Number);
     const delta = newer.map((part, index) => part - current[index]).find((part) => part !== 0) ?? 0;
-    if (!platform.assets.length || delta >= 0) platform.assets = [android];
+    if (!platform.assets.length || delta >= 0) {
+      const same = platform.assets.find(a => a.kind === 'apk' && a.version === android.version
+        && a.digest === android.digest && SAFE_FILENAME.test(a.name)
+        && a.url === `https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v${android.version}/${a.name}`);
+      platform.assets = [same ? { ...android, url: same.url, bytes: same.bytes } : android];
+    }
   }
   return catalog;
 };

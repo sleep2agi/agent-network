@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { extractFallbackDownloads } from './sync-desktop-fallback.mjs';
 import {
   catalogFromRelease,
   catalogFromUrls,
@@ -223,4 +224,37 @@ assert.equal(await resolveAndroidDownload(async (url) => ({ ok: true, text: asyn
 const independent = await resolveDesktopDownloads(async (url, options) => String(url).includes('/releases?')
   ? { ok: true, json: async () => [published] } : androidFetch(url, options));
 assert.equal(independent.platforms.find((platform) => platform.id === 'android').assets[0].version, '0.2.245');
+const withChannel = async (candidate, fallback = false) => {
+  const catalog = await resolveDesktopDownloads(async (url, options) => {
+    if (String(url).includes('/releases?')) return { ok: !fallback, json: async () => [candidate] };
+    if (String(url).endsWith('fallback.json')) return { ok: true, json: async () => ({
+      version: '0.2.245', downloads: extractFallbackDownloads(candidate),
+    }) };
+    return androidFetch(url, options);
+  });
+  return catalog.platforms.find(p => p.id === 'android').assets[0];
+};
+const apkRelease = release('desktop-v0.2.245', ['Agent.Network_0.2.245_android-universal.apk']);
+const apk = apkRelease.assets[1];
+assert.equal((await withChannel(apkRelease)).url, null, 'a version alone is insufficient');
+apk.digest = 'sha256:' + 'b'.repeat(64);
+assert.equal((await withChannel(apkRelease)).url, null, 'different binaries stay separate');
+apk.digest = 'sha256:' + 'A'.repeat(64);
+for (const fallback of [false, true]) {
+  const both = await withChannel(apkRelease, fallback);
+  assert.equal(both.url, apk.browser_download_url);
+  assert.equal(both.bytes, apk.size);
+  assert.equal(both.mirrorUrl, android.mirrorUrl);
+  assert.equal(both.checksumUrl, android.checksumUrl);
+}
+const older = release('desktop-v0.2.244', ['Agent.Network_0.2.244_android-universal.apk']);
+older.assets[1].digest = apk.digest;
+assert.equal((await withChannel(older)).url, null, 'a newer channel cannot point at an older release');
+const newerApk = release('desktop-v0.2.246', ['Agent.Network_0.2.246_android-universal.apk']);
+assert.equal((await withChannel(newerApk)).url, newerApk.assets[1].browser_download_url);
+for (const url of [undefined, apk.browser_download_url.replace('sleep2agi', 'other')]) {
+  const candidate = { ...apkRelease, assets: [apkRelease.assets[0], { ...apk, browser_download_url: url }] };
+  assert.equal((await withChannel(candidate)).url, null, 'no inferred or foreign GitHub link');
+}
+console.log('matched Android APK, static fallback and independent channel isolation: checks passed');
 console.log('independent Android channel + architecture: checks passed');
