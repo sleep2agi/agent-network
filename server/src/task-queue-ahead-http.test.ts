@@ -180,6 +180,65 @@ describe("#500 queue_ahead on dispatch", () => {
     expect(w).toMatchObject({ queue_ahead: 0, target_busy: true, est_wait_minutes: 0 });
   });
 
+  test("#6296 repeated working heartbeat never starts a queued copy of the same message", async () => {
+    const target = nodes.target;
+    const task = text();
+    const original = await dispatch(bossToken, target.alias, { task, meta: { client_request_id: "dreq_0123456789abcdef0123456789abcdef" } });
+    expect((await reportStatus(target, "working", task)).ok).toBe(true);
+    const next = await dispatch(bossToken, target.alias, { task, meta: { client_request_id: "dreq_11111111222222223333333344444444" } });
+    expect(next.task_id).not.toBe(original.task_id);
+    const read = (id: string) => db.get("SELECT status, started_at FROM tasks WHERE task_id = ?1", id);
+    const first = read(original.task_id);
+    expect(first.status).toBe("running");
+    expect((await reportStatus(target, "working", task)).ok).toBe(true);
+    expect(read(original.task_id)).toEqual(first);
+    expect(read(next.task_id)).toEqual({ status: "delivered", started_at: null });
+    expect(Number(db.get("SELECT COUNT(*) AS n FROM task_events WHERE task_id = ?1 AND to_status = 'running'", next.task_id).n)).toBe(0);
+    const complete = (description: string) => tool(target.token, "report_completion", {
+      alias: target.alias, task: description, result: "finished", network_id: NET,
+    });
+    expect((await complete(task)).ok).toBe(true);
+    expect(read(original.task_id)).toEqual(first);
+    expect(read(next.task_id)).toEqual({ status: "delivered", started_at: null });
+    expect((await complete(original.task_id)).ok).toBe(true);
+    expect(read(original.task_id).status).toBe("replied");
+    expect(read(next.task_id)).toEqual({ status: "delivered", started_at: null });
+  });
+
+  test("#6296 ambiguous legacy heartbeats wait for identity and an explicit id never falls back to text", async () => {
+    const target = nodes.target;
+    const task = text();
+    const a = await dispatch(bossToken, target.alias, { task });
+    const b = await dispatch(nodes.sender.token, target.alias, { task });
+    const foreign = await dispatch(boss2Token, other.alias, { task, network_id: NET2 });
+    const another = await dispatch(bossToken, nodes.idle.alias, { task });
+    setStatus(b.task_id, "acked");
+    const report = (id: string, body = task) => tool(target.token, "report_status", {
+      resume_id: `sdk-${target.nodeId}`, alias: target.alias, node_id: target.nodeId, network_id: NET,
+      status: "working", task: body, task_id: id,
+    });
+    const read = (id: string) => db.get("SELECT status, started_at FROM tasks WHERE task_id = ?1", id);
+    expect((await reportStatus(target, "working", task)).ok).toBe(true);
+    expect(read(a.task_id)).toEqual({ status: "delivered", started_at: null });
+    expect(read(b.task_id)).toEqual({ status: "acked", started_at: null });
+    expect((await report(foreign.task_id)).ok).toBe(true);
+    expect(read(foreign.task_id)).toEqual({ status: "delivered", started_at: null });
+    expect((await report(another.task_id)).ok).toBe(true);
+    expect(read(another.task_id)).toEqual({ status: "delivered", started_at: null });
+    expect((await report(b.task_id, "not the same task")).ok).toBe(true);
+    expect(read(b.task_id).started_at).toBeNull();
+    expect((await report(b.task_id)).ok).toBe(true);
+    expect(read(b.task_id).status).toBe("running");
+    expect(read(b.task_id).started_at).toBeTruthy();
+    setStatus(b.task_id, "failed");
+    expect((await report(b.task_id)).ok).toBe(true);
+    expect((await report("stale-id")).ok).toBe(true);
+    expect((await report("")).ok).toBe(true);
+    expect(read(a.task_id)).toEqual({ status: "delivered", started_at: null });
+    expect((await report(a.task_id)).ok).toBe(true);
+    expect(read(a.task_id).status).toBe("running");
+  });
+
   test("est_wait_minutes: null without history, median × queue_ahead with it", async () => {
     await dispatch(bossToken, nodes.target.alias);
     const noHist = await dispatch(nodes.sender.token, nodes.target.alias);

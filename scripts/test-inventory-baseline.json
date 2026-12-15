@@ -10200,6 +10200,8 @@
   "server/src/task-orphan-notice-text.test.ts::the unanswered-message notice::a person gets one plain sentence about their own message": 1,
   "server/src/task-orphan-notice-text.test.ts::the unanswered-message notice::an agent still gets the task id, the status and the next step": 1,
   "server/src/task-orphan-notice-text.test.ts::the unanswered-message notice::the wait reads the way people say it": 1,
+  "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::#6296 ambiguous legacy heartbeats wait for identity and an explicit id never falls back to text": 1,
+  "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::#6296 repeated working heartbeat never starts a queued copy of the same message": 1,
   "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::counts open tasks only: messages, terminal, >24 h stale, other nodes and other networks are excluded": 1,
   "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::empty target → queue_ahead 0, not busy, est_wait 0, no warning (REST and MCP)": 1,
   "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::est_wait_minutes: null without history, median × queue_ahead with it": 1,
@@ -20727,6 +20729,8 @@
   "server/src/task-orphan-notice-text.test.ts::the unanswered-message notice::a person gets one plain sentence about their own message",
   "server/src/task-orphan-notice-text.test.ts::the unanswered-message notice::an agent still gets the task id, the status and the next step",
   "server/src/task-orphan-notice-text.test.ts::the unanswered-message notice::the wait reads the way people say it",
+  "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::#6296 ambiguous legacy heartbeats wait for identity and an explicit id never falls back to text",
+  "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::#6296 repeated working heartbeat never starts a queued copy of the same message",
   "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::counts open tasks only: messages, terminal, >24 h stale, other nodes and other networks are excluded",
   "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::empty target → queue_ahead 0, not busy, est_wait 0, no warning (REST and MCP)",
   "server/src/task-queue-ahead-http.test.ts::#500 queue_ahead on dispatch::est_wait_minutes: null without history, median × queue_ahead with it",
@@ -21054,7 +21058,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "40374f944a45d7895baa01089c3613478275cb2a",
+  "commit": "e14f685222ac7a0f97c5849c88ebdaf49416e609",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

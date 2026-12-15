@@ -259,6 +259,7 @@ Report agent status. Also serves as a heartbeat (recommended every 3 minutes).
 | `alias` | string | &check; | Display name (max 200 chars) |
 | `status` | enum | &check; | `working` / `idle` / `blocked` / `error` / `waiting_input` / `offline` |
 | `task` | string | | Current task description (max 10000 chars) |
+| `task_id` | string | | On supported Hubs, `working` checks this ID, network, recipient and full text together. When an older node omits the ID, only a unique open text match advances. |
 | `output` | string | | Recent output (max 50000 chars, storage truncated to 4000) |
 | `score` | number | | Self-rating **0-10** (doc previously said 1-10; schema is actually `.min(0).max(10)`) |
 | `progress` | number | | Progress 0-100 |
@@ -323,7 +324,7 @@ Report task completion. Automatically updates session status to idle.
 | Parameter | Type | Required | Description |
 |------|------|:----:|------|
 | `alias` | string | &check; | Session alias |
-| `task` | string | &check; | Completed task description |
+| `task` | string | &check; | Prefer the task ID. If a description matches multiple open tasks, the Hub records the completion and leaves their states unchanged. |
 | `result` | string | &check; | Result summary (max 50000 chars) |
 | `artifacts` | string[] | | Output file paths or URLs (max 50) |
 | `score` | number | | Self-rating 0-10 |

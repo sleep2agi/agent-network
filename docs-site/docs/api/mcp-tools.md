@@ -242,6 +242,7 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 | `alias` | string | &check; | 显示名称（最大 200 字符） |
 | `status` | enum | &check; | `working` / `idle` / `blocked` / `error` / `waiting_input` / `offline` |
 | `task` | string | | 当前任务描述（最大 10000 字符） |
+| `task_id` | string | | 支持此字段的 Hub 在 `working` 时核对任务编号、网络、接收节点和完整正文。旧节点省略时，仅在同文未完成任务唯一时更新。 |
 | `output` | string | | 最近输出（最大 50000 字符，存储截断到 4000） |
 | `score` | number | | 自评分 **0-10**（doc 之前写 1-10，schema 实际 `.min(0).max(10)`） |
 | `progress` | number | | 进度 0-100 |
@@ -306,7 +307,7 @@ report_status({
 | 参数 | 类型 | 必需 | 说明 |
 |------|------|:----:|------|
 | `alias` | string | &check; | Session 别名 |
-| `task` | string | &check; | 完成的任务描述 |
+| `task` | string | &check; | 优先传任务编号。只传描述且匹配多个未完成任务时，记录完成报告并保留各任务状态。 |
 | `result` | string | &check; | 结果摘要（最大 50000 字符） |
 | `artifacts` | string[] | | 输出文件路径或 URL（最多 50 个） |
 | `score` | number | | 自评分 0-10 |

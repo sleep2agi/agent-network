@@ -2051,7 +2051,9 @@ let lastReportedStatus: { status: string; task?: string } = { status: "idle" };
 // #668 — 本进程正在跑的那条任务。三分钟心跳和后来新到的消息都不能让 hub
 // 在回合结束前改显示成 idle，或改成「最新收到的那条」。
 let activeTurnTask: string | null = null;
-let activeTurnDepth = 0;
+// Concurrent turns can finish out of order. Keep each description paired with
+// its own stable Hub id, including for heartbeats after a newer turn finishes.
+const activeTurnReports: { task: string; taskId: string | null }[] = [];
 // report_status.task 与 send_task.task 共用 TASK_CONTENT_MAX(shared/task-content-limit.ts,
 // 与 hub 逐字节一致)。hub 已收下的正文整段放得下；200 字预览和 tasks.content 对不上，
 // started_at 就一直是空的。hub 只拿整段去匹配，sessions.task 里仍只存 200 字预览。
@@ -3060,6 +3062,9 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
   // below pass it back through here, and a stored warning must not skip
   // the in-flight check. A login error from the gate below still replaces
   // this text.
+  // Snapshot before awaiting liveAlias: a second identical message may start meanwhile.
+  const current = activeTurnReports.at(-1);
+  const activeTaskId = rawStatus === "working" && rawTask === current?.task ? current?.taskId : null;
   const hintedTask = projectDirTask(rawStatus, rawTask);
   lastReportedStatus = { status: rawStatus, task: rawTask };
   const alias = await liveAlias();
@@ -3128,6 +3133,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
   const reportResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
+    ...(activeTaskId && task === rawTask ? { task_id: activeTaskId } : {}),
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
     // 我是怎么连到 Hub 的(loopback / https / plain)：Hub 的传输闸门靠这一格判
     // 「能不能把密钥转发给这个节点」；没它，闸门没有判据(现网 369 个会话全为空)。
@@ -4415,7 +4421,7 @@ async function ensureCodexAppServerSession(): Promise<
 if (isCodexHubProviderRuntime() && fileConfig.role !== "host_supervisor") {
   codexProviderReloader = createCodexProviderReloader({
     canHotReload: () => isCodexEmbeddedControllableAppServer(),
-    isBusy: () => activeTurnDepth > 0 || Boolean(activeTurnTask),
+    isBusy: () => activeTurnReports.length > 0 || Boolean(activeTurnTask),
     getHubProvider: () => codexHubProviderState,
     getEffectiveModel: () => currentCodexEffectiveModel(),
     clearCatalogCache: () => {
@@ -4471,7 +4477,7 @@ function ensureHotSecretsController(): HotSecretController | null {
         configEnv: fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env : null,
         initialManagedKeys: initialManagedSecretKeys,
         hotCapable: secretsHotCapable(),
-        isBusy: () => activeTurnDepth > 0 || !!activeTurnTask,
+        isBusy: () => activeTurnReports.length > 0 || !!activeTurnTask,
         onEnvApplied: async () => {
           if (respawnScopedReadError || missingRespawnSecretKeys.size > 0) {
             respawnScopedReadError = null;
@@ -8663,7 +8669,7 @@ async function processTask(
   log(`→ processing [${RUNTIME}]${images?.length ? ` +${images.length} image(s)` : ""}${taskLogSuffix}`);
   // #668 — 上报的正文必须和 tasks.content 全字相等，hub 才会把这行标成 running
   // 并写 started_at。200 字预览对不上长任务。
-  if (activeTurnDepth === 0 && fileConfig.role !== "host_supervisor") {
+  if (activeTurnReports.length === 0 && fileConfig.role !== "host_supervisor") {
     const activeTurnDir = nodeSecretsDir || NODE_DIR;
     if (activeTurnDir) {
       markActiveTurnStarted(activeTurnDir, {
@@ -8673,11 +8679,12 @@ async function processTask(
       });
     }
   }
-  activeTurnDepth++;
   suppressActiveTurnRetries = false;
   const turnStartedAt = Date.now();
   localStreamBus.emit("turn_state", { state: "started" }, taskId);
   activeTurnTask = hubStatusTask(runtimeTask); // board668-inflight-task
+  const turnReport = { task: activeTurnTask, taskId };
+  activeTurnReports.push(turnReport);
   await reportStatus("working", activeTurnTask).catch(() => {});
 
   // RFC-025 M1c P0b — context injection.
@@ -8793,9 +8800,9 @@ async function processTask(
     const finalTurnState = wasInterrupted ? "interrupted" : failed ? "failed" : "completed";
     localStreamBus.emit("turn_state", { state: finalTurnState, duration_ms: Date.now() - turnStartedAt }, taskId);
     suppressActiveTurnRetries = false;
-    activeTurnDepth = Math.max(0, activeTurnDepth - 1);
-    if (activeTurnDepth === 0) {
-      activeTurnTask = null;
+    activeTurnReports.splice(activeTurnReports.indexOf(turnReport), 1);
+    activeTurnTask = activeTurnReports.at(-1)?.task ?? null;
+    if (activeTurnReports.length === 0) {
       if (fileConfig.role !== "host_supervisor") {
         const activeTurnDir = nodeSecretsDir || NODE_DIR;
         if (activeTurnDir) clearActiveTurnMarker(activeTurnDir, undefined, warn);
