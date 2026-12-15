@@ -404,6 +404,34 @@ boot mechanism covers the new location.
 Whether the workspace should become a fixed directory is tracked in
 [#1722](https://github.com/sleep2agi/agent-network/issues/1722).
 
+## Check local nodes after an outage {#local-recovery}
+
+Use the same macOS or Linux login and the original daemon project. Check `anet daemon recover --help` first. Create `.anet/nodes/desk/recovery.json` with mode `0600` in this example. Use the node IDs from the respective local `config.json` files. Each project path is relative to your home directory. Keep this list and the credential files out of Git.
+
+```json
+{
+  "version": 1,
+  "daemon_node_id": "n_desk",
+  "nodes": [
+    { "alias": "review", "node_id": "n_review", "workdir": "projects/review" }
+  ]
+}
+```
+
+```bash
+anet daemon recover desk
+anet daemon recover desk --only review
+```
+
+The command reads the list only. It checks local manual Antigravity ACP and shared OpenCode V2 nodes on this host, Hub and network. Keep project directories owner-controlled and symlink-free. Node folders must match aliases. A saved V2 session and a reachable local shared server are required. The check never starts a shared server or replaces a session.
+
+- `connected` means a live receiver. Verify the runtime separately with a small task.
+- `connection_missing` means a process or terminal exists without a receiver. Check its log and running agent-node version before considering a restart. Updating the daemon alone leaves existing processes unchanged.
+- `missing` means the previous run is recorded but the process and receiver are absent. `stopped` preserves explicit stops.
+- For other states, check running tasks, Hub reachability, original project ownership, node identity and shared service availability. The check exits 1 for unresolved states, 2 for usage errors.
+
+To revert, remove the list from use. No port, reverse proxy or startup setting changes. Restore private project state, credentials and shared service data from encrypted backups, or enroll again and recheck IDs.
+
 ## Upgrading and restarting {#restart}
 
 A daemon is a long-running process; upgrading the npm packages has no effect on a process that is already

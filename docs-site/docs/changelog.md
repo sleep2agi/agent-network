@@ -1,5 +1,9 @@
 # 更新日志
 
+## 未发布 · 本机节点恢复检查 {#daemon-recovery}
+
+断网后，在 daemon 的项目里运行 [`anet daemon recover`](/deploy/daemon#local-recovery)，可区分已有接收连接、进程还在但接收中断、主动停止和进程缺失。默认只检查。
+
 ## 未发布 · OpenCode V2 插话 {#opencode-steer}
 
 在共用终端中，原任务的发送人可以在生成期间补充要求。节点会将修改后的答案回到原任务。若任务已经结束，客户端会收到未插入的回执，节点不会启动新任务。

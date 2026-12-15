@@ -1,0 +1,107 @@
+// Run only in the disposable Docker image. No credentials or real runtime.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { promisify } from "node:util";
+
+const home = process.env.HOME;
+assert.ok(home.startsWith("/tmp/") && process.env.ANET_TMUX_SOCKET === home + "/private.sock");
+assert.ok(!process.env.TMUX && !process.env.TMUX_PANE && existsSync("/.dockerenv"));
+const cwd = join(home, "host"), cli = join(home, "cli.mjs");
+const nodes = [], sessions = {}, entries = [];
+let count = 0, scope = "network", reachability, foreignAuth = false;
+const server = createServer((req,res) => {
+  const u = new URL(req.url, "http://localhost");
+  if (u.pathname === "/global/health") {
+    foreignAuth ||= !!req.headers.authorization;
+    res.writeHead(401); return res.end();
+  }
+  if (u.searchParams.get("network_id") !== "net" || req.headers.authorization !== "Bearer ntok_fixture_daemon") {
+    res.writeHead(403); return res.end();
+  }
+  if (u.pathname === "/api/nodes") return res.end(JSON.stringify({ok:true, nodes}));
+  if (u.pathname === "/api/status") {
+    const n = nodes.find(n => n.node_id === u.searchParams.get("node_id"));
+    return res.end(JSON.stringify({ok:true,sessions:[{...n,status:"idle",process_in_flight_count:n.alias === "busy" ? 1 : 0}]}));
+  }
+  if (u.pathname === "/api/stats/sse") {
+    count++;
+    return res.end(JSON.stringify(reachability ?? {ok:true, scope, network_id:"net", sessions, total:Object.values(sessions).reduce((a,b)=>a+b,0)}));
+  }
+  res.writeHead(404); res.end();
+});
+await new Promise(r => server.listen(0,"127.0.0.1",r));
+after(() => server.close());
+const hub = "http://127.0.0.1:" + server.address().port;
+const put = (file,obj) => writeFileSync(file,JSON.stringify(obj),{mode:0o600});
+function add(alias, workdir, extra = {}) {
+  const dir = join(home,workdir,".anet/nodes",alias);
+  mkdirSync(dir,{recursive:true});
+  const node_id = "n_" + nodes.length, role = alias==="daemon" ? "host_supervisor" : undefined;
+  const profile = {node_name:alias, node_id, token:"ntok_fixture_"+alias, network_id:"net", hub, role,
+    runtime:"antigravity-acp", flags:{}, env:{}, channels:[], ...extra};
+  const config_path = join(dir,"config.json");
+  put(config_path,profile);
+  put(join(dir,".lifecycle-owner.json"),{schema:1,generation:"old",state:"starting",wrapperPid:99999999,
+    processes:[{pid:99999999,role:"wrapper",birth:"old"}]});
+  nodes.push({alias,node_id,role,config_path,network_id:"net",hostname:"fixture",lifecycle_state:"active",
+    lifecycle_controllable:false,restart_readiness:{path:"manual"},runtime:extra.opencodeMode ? "opencode-sdk" : "antigravity-sdk",
+    opencode_mode:extra.opencodeMode,opencode_generation:extra.opencodeGeneration});
+  if (!role) entries.push({alias,node_id,workdir});
+  return dir;
+}
+const dir = add("daemon","host");
+const list = join(dir,"recovery.json");
+function save(rows=entries) { put(list,{version:1,daemon_node_id:"n_0",nodes:rows}); }
+const first = add("任务鸽","team one");
+add("online","team two"); sessions["net:online"] = 1;
+const lost = add("lost","team two"); writeFileSync(join(lost,".pid"),String(process.pid));
+const stopped = add("manual","team two"); put(join(stopped,".lifecycle-owner.json"),{schema:1,state:"stopped"});
+const refused = add("hubstop","team two"); put(join(refused,".hub-stopped"),{node_id:"n_5",stopped:true});
+const pw = join(home,"only-local"); writeFileSync(pw,"fixture-only",{mode:0o600});
+const oc = {runtime:"opencode-cli",opencodeGeneration:"v2",opencodeMode:"copresence",session:"ses_abc",
+  opencodeSharedServerUrl:hub,opencodeSharedServerPasswordFile:pw};
+add("shared","team three",oc);
+add("down","team three",{...oc,opencodeSharedServerUrl:"http://127.0.0.1:1"});
+add("newsession","team three",{...oc,session:undefined});
+add("busy","team four");
+add("moved","team four"); nodes.at(-1).hostname = "other-machine";
+add("managed","team four"); nodes.at(-1).lifecycle_daemon_node_id = "n_0";
+save();
+const run = promisify(execFile);
+async function inspect(...args) {
+  const {stdout,stderr,code=0} = await run(process.execPath,[cli,"daemon","recover","daemon",...args],
+    {cwd,env:{...process.env,HUB_TEST_PRIVATE:"do-not-inherit"},timeout:6000}).catch(e=>e);
+  assert.doesNotMatch(stdout + stderr,/ntok_|fixture-only|do-not-inherit/);
+  return {code,out:stdout+stderr};
+}
+test("default is read-only, distinguishes receivers, live processes, stops, dependency and identity",async()=>{
+  const {code,out} = await inspect();
+  assert.equal(code,1,out);
+  for (const [alias,state] of Object.entries({"任务鸽":"missing",online:"connected",lost:"connection_missing",manual:"stopped",
+    hubstop:"stopped",shared:"missing",down:"dependency",newsession:"dependency",busy:"busy",moved:"mismatch",managed:"mismatch"})) {
+    assert.ok(out.includes(alias+"  ["+state+"]"),out);
+  }
+  assert.ok(!foreignAuth && !existsSync(join(first,".pid")));
+});
+test("rejects ambiguous, injected, escaping and linked projects",async()=>{
+  for (const rows of [[...entries,entries[0]],[{...entries[0],workdir:"../tmp"}],[{...entries[0],command:"invalid"}]]) {
+    save(rows); const prior = count; assert.equal((await inspect()).code,1); assert.equal(count,prior);
+  }
+  symlinkSync(join(home,"team one"),join(home,"linked"));
+  save([{...entries[0],workdir:"linked"}]);
+  assert.match((await inspect()).out,/\[unknown\]/);
+  save();
+  assert.equal((await inspect("--apply")).code,2);
+});
+test("old, mis-scoped and partial Hub evidence never authorizes launch",async()=>{
+  scope = "global";
+  assert.match((await inspect("--only","任务鸽")).out,/Hub/);
+  scope = "network";
+  reachability = {ok:true,scope,network_id:"net",sessions:{},total:2};
+  assert.match((await inspect("--only","任务鸽")).out,/Hub/);
+  reachability = undefined;
+});

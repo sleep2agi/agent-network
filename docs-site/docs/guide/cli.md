@@ -537,6 +537,8 @@ Hub 令牌页上的金库名字不会自动进这个进程；启动优先级见 
 
 ### 停止和重启
 
+macOS 和 Linux 上，可用 [`anet daemon recover <name> [--only <alias>]`](/deploy/daemon#local-recovery) 只读检查同机多个项目的接收连接与进程。
+
 在 daemon 的工作目录运行 `anet daemon list` 查看已配置的机器和创建能力。用 `anet node ls` 查看进程状态，`anet node stop <name>` 停止，`anet daemon restart <name>` 重启。
 
 ::: warning 修改已有 daemon 配置
