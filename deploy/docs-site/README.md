@@ -1,159 +1,71 @@
 # anet.sh 文档站部署
 
-对应 `AGENTS.md` §19。补的缺口:**这条部署链此前只存在于个人记忆里** ——
-仓里没有任何说明,机器没了就没人知道 anet.sh 是怎么上线的。
+## 日常发布
 
-## 🔴 最重要的一条:它不会自动部署
+合入 `main` 的 `docs-site/**` 和工作流本身的改动会触发 [deploy-anet-sh](../../.github/workflows/deploy-anet-sh.yml)。Vercel 没有直接挂 Git 集成。先看这次提交对应的 Actions 运行结果，再核对页面内容。需要补发时，优先从 Actions 选择 `main` 手动运行该工作流。
 
-`docs-site` 这个 Vercel 项目**没有接 git 自动部署**。合并进 `main` **不会**让站点更新。
-必须有人跑一次 CLI。
+工作流只允许从 `main` 发布。它会比对当前提交、最新远端历史和与站点相关的改动，在 runner 上预构建，用 `--prebuilt` 上传。远端构建会重复计费，见 #1163。
 
-**症状**:站点内容与 `main` 静默分叉,而且没有任何报错。
-**实测**(2026-08-12):文档在线上停了 **36 小时**(`age: 129147`),
-期间 `main` 上的改动一个字都没上线。更早还发生过冻结近 14 天。
+## 项目关联与凭据
 
-**自检**(任何时候都能跑):
-```bash
-curl -sL https://anet.sh/<某个刚改过的页面> | grep '<刚写的那句话>'   # ← 唯一可靠的那条
-```
+`VERCEL_PROJECT_ID` 和 `VERCEL_ORG_ID` 与 [vercel-project.json](./vercel-project.json) 对应。仓库 Actions 使用自己的 `VERCEL_TOKEN`。缺失时工作流会发 warning 并跳过，绿色状态也可能没有发布。
 
-🔴 **不要用 `age:` 头当判据。** 这份文档原来建议 `curl -sI | grep '^age:'`(「age 很大 =
-很久没部署」)—— **实测不成立**。同一时刻抓三个页面:
+[prepare-project.mjs](./prepare-project.mjs) 核对项目、团队、名称和 VitePress 配置，只在新工作区生成构建所需的 `docs-site/.vercel/project.json`。保留 `.vercel/` 的忽略规则。不要复制其他工作区的 `.vercel` 目录、拉取生产环境变量或把令牌写进命令、文件和日志。
 
-```
-/                    age: 442813   （5.13 天)
-/deploy/npm          age: 212508   （2.46 天)
-/concepts/security   age:    285   （4.75 分钟)
-```
+| 项目校验阶段的提示 | 处理办法 |
+| --- | --- |
+| 项目或团队与仓库记录不符 | 对照公开的项目配置校准两个 ID，勿改绑到同名项目 |
+| HTTP 401 | 由部署凭据管理员核对 CI 令牌是否仍有效 |
+| HTTP 403 或 404 | 核对令牌可访问的团队、项目和权限 |
+| HTTP 429 或网络错误 | 检查限流或网络恢复，再从最新 main 重跑 |
+| 构建默认值有变 | 核对 VitePress 项目设置，确认变更后再更新校验逻辑 |
 
-`age` 是 **CDN 上那个对象的缓存年龄**,不是部署年龄;**任何人**最近访问过某页都会把它
-清零 —— 包括你自己刚才为了检查而发的那次请求。
+## 手动兜底
 
-**它的偏差方向是「让很旧的站点看起来很新」** ⇒ 拿它自检,**漏报是默认结果**。
-留着它作为「顺手一看」可以,**但不能拿它下结论**。
-
-自动化版本见 `.github/scripts/check-docs-site-drift.py`(每日定时跑):它从**最近新增的
-行**里取指纹,再抓线上那一页比对 —— 指纹必须来自新增行,否则会挑到新旧版本都有的句子
-而误报"没问题"(第一版就是这么错的,6 个采样页有 5 个假 ok)。
-
-## 🔴 第二条:必须从 main worktree 部署
-
-主 checkout 常年停在某个 feature 分支,`docs-site` 可能落后 `origin/main`
-**上百个 commit**。从它部署会**把旧文档推上线**,而且看起来一切正常。
+先确认没有同站点发布正在执行。以下命令在仓库根目录的 Bash 子进程中运行，使用 Node.js 24 和由凭据系统注入的上述三个变量。只从最新的干净 `main` 工作树构建。安装依赖和构建时移除部署令牌。
 
 ```bash
-git fetch origin main
-git worktree add --detach /tmp/anet-site origin/main
-cd /tmp/anet-site && git rev-parse --short HEAD      # 必须等于 origin/main
+(
+  set -euo pipefail
+  git fetch --no-tags origin main
+  sha=$(git rev-parse FETCH_HEAD)
+  tmp=$(mktemp -d)
+  git worktree add --detach "$tmp/site" "$sha"
+  cd "$tmp/site"
+  node deploy/docs-site/prepare-project.test.mjs
+  node deploy/docs-site/prepare-project.mjs
+  cd docs-site
+  cli="$tmp/cli/node_modules/.bin/vercel"
+  (
+    unset VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID
+    npm ci
+    npm install --prefix "$tmp/cli" --ignore-scripts --no-audit --no-fund vercel@68.9.0
+    "$cli" build --prod
+  )
+  test -s .vercel/output/config.json
+  test -s .vercel/output/static/download.html
+  test -s .vercel/output/static/en/download.html
+  test -d .vercel/output/functions/api/desktop-downloads.func
+  test -d .vercel/output/functions/api/desktop-update-latest.func
+  cmp docs/public/desktop/update/fallback.json .vercel/output/static/desktop/update/fallback.json
+  git fetch --no-tags origin main
+  test "$(git rev-parse HEAD)" = "$sha"
+  git merge-base --is-ancestor "$sha" FETCH_HEAD
+  test "$(git rev-parse FETCH_HEAD)" = "$sha"
+  test -z "$(git status --porcelain)"
+  "$cli" deploy --prebuilt --prod --yes --logs \
+    --meta "githubCommitSha=$sha" --meta githubCommitRef=main
+  cd ..
+  python3 .github/scripts/check-docs-site-drift.py
+)
 ```
 
-## 部署步骤
+如果远端 main 已前进，重新核对最新提交再构建。上传成功后检查部署目标为 `www.anet.sh`，并核实部署阶段没有远端拉取代码、安装依赖或执行构建。部分 CLI 版本会省略预构建提示。核验后清理自己创建的临时工作树。
 
-```bash
-cd /tmp/anet-site/docs-site
+## 线上验证与回滚
 
-# 项目关联与构建 env 都在 .vercel/ 里,从主 checkout 带过来
-cp -r <主checkout>/docs-site/.vercel .vercel
+- 访问 `https://www.anet.sh/` 下的中英文实际页面，匹配本次新增内容。使用无 `.html` 后缀的路径。HTTP 200 和 CDN 的 `age` 无法判定版本。
+- 部署后内容检查有传播延时，工作流中的 drift 告警需要跟进。修改下载页时，还要核对版本接口可用和不可用两种状态下的安装包。
+- 如需回滚，先核对上一次正常的生产部署属于同一项目，提交仍在 `origin/main` 历史内。用 `vercel ls` 确认目标，再用 `vercel promote <已核验的部署 URL>` 恢复已有产物，复查线上内容。
 
-# 复用已装好的依赖,省一次冷装
-ln -sfn <主checkout>/docs-site/node_modules node_modules
-
-# 🔴 本地先构建 —— ignoreDeadLinks 未设,有死链即 fail。
-#    不要带着死链上线。
-npm run build
-
-# 🔴 产物必须在本地构建,再把**预构建产物**推上去。
-#    绝不让 Vercel 远端构建 —— 那是一条成本红线(远端构建费用一个月到过 100 美元,#1163)。
-vercel build --prod
-vercel deploy --prebuilt --prod --yes
-
-# 期望结尾: Aliased: https://www.anet.sh
-# 🔴 而且日志里**必须**出现这一行,它就是「没走远端 build」的判据:
-#      Building: Using prebuilt build artifacts from .vercel/output
-#    没有它 = 这次走了远端构建 = 撞红线,要停下来查。
-```
-
-::: danger 不要用 `vercel --prod --yes`
-这条命令**会让 Vercel 在云端重新构建一次** —— 它正是 #1163 立案要修的那条。
-
-**实测 2026-08-30**:照本文件旧版本手工部署 4 次,**4 次全部走远端构建、0 次出现
-prebuilt 标记**,而每次日志都在眼前。照文档做的人不会知道自己在烧钱 ——
-所以这里把它写成明确的禁止,而不是只把正确写法放在上面。
-
-**日常已经不需要手动部署**:`.github/workflows/deploy-anet-sh.yml`(#1435)在
-合并进 `main` 且改动命中 `docs-site/**` 时自动跑上面这套预构建流程,
-并把「日志里必须出现 `Using prebuilt build artifacts`」做成了门。
-
-⚠️ **目前只差一个开关**:repo secrets 里 `VERCEL_ORG_ID` / `VERCEL_PROJECT_ID`
-已配好(它们不是密钥,值就在同目录 `vercel-project.json` 里),
-**只剩 `VERCEL_TOKEN` 待 owner 配** —— 在那之前该 workflow 会优雅跳过(打 warning、不判红),
-站点落后仍由 `docs-site-drift` 每日发现并开 tracker issue。
-配好 token 后无需改动任何代码即生效。
-
-本节的手动步骤此后只作**兜底**(workflow 挂了、或要临时验证某个构建)。
-:::
-
-## 验证:验内容,不验状态码
-
-`200` 只说明站点活着,不说明**你的改动上线了**。
-
-```bash
-curl -sL https://anet.sh/<页面> | grep '<本次新增的那句话>'  # 必须命中
-curl -sL https://anet.sh/en/<页面> | grep '<英文那句>'      # 中英两套都要验
-```
-
-🔴 **指纹要用「本次新增的那句话」,不能用页面里随便一句。** 一句新旧版本都有的话,
-线上当然找得到 —— 那证明不了新版本上线了,只证明这一页存在。
-`check-docs-site-drift.py` 的第一版就是这么错的:6 个采样页报了 5 个 ok,而其中至少
-两页当时确实缺了新内容。
-
-🔴 **这里原本还有一行 `grep -i '^age:'  # 期望 age: 0(刚部署)`,已删。**
-理由和本文开头那条一样,而且**用在部署之后更容易骗人**:`age: 0` 只说明**这个边缘节点
-手上没有缓存副本**,不说明它拿到的是新版本 —— 命中一个还没被人访问过的边缘节点,
-即使部署失败也会给你 `age: 0`。**它的两个方向都偏向「已经好了」。**
-
-🔴 **`vercel.json` 设了 `cleanUrls`**,所以线上 URL 没有 `.html`;
-用 clean path + `curl -sL`(带 `.html` 会 307 跳转)。
-
-## 回滚
-
-```bash
-vercel ls                                   # 找上一个 production 部署
-vercel promote <上一个部署的 URL>            # 或 vercel redeploy <URL>
-```
-
-## 未演练
-
-**尚未在一台空机上从零走过这套流程**(装 CLI、登录、拿到项目关联)。
-按 §19,在隔离环境演练并把证据记进 `docs/tests/` 之前,**不得宣称"可恢复"** ——
-当前地位是「已知正确的操作手册」。
-
-其中**登录态**仍是未覆盖项:CLI 的登录凭据不能入库,
-只记录"需要有权限的账号登录"这一事实与获取方式。
-
-**项目关联已经入库了**(2026-08-27),见下一节 —— 那一半的 bus-factor 已经消掉。
-
-## 恢复项目关联
-
-`docs-site/.vercel/` 被 gitignore(**那条 ignore 是安全属性,别为了这三个字段撤掉它** ——
-它挡的是 `vercel link` 之后把登录态之类的东西顺手提交进来)。
-所以项目关联单独存在 [`vercel-project.json`](./vercel-project.json):
-
-```bash
-mkdir -p docs-site/.vercel
-python3 - <<'EOF'
-import json
-src = json.load(open('deploy/docs-site/vercel-project.json'))
-json.dump({k: src[k] for k in ('projectId', 'orgId', 'projectName')},
-          open('docs-site/.vercel/project.json', 'w'), indent=2)
-EOF
-```
-
-之后 `vercel build --prod` / `vercel deploy --prebuilt --prod` 就能认到项目;**登录仍需一个有权限的账号**(`vercel login`)。
-
-🔴 **那三个字段不是密钥** —— 没有 Vercel token,它们不授予任何权限。
-入库的理由是降 bus-factor:在此之前**项目关联只存在于某一台机器上**,
-跟"部署要靠某个人记得跑"是同一个单点,而这一半**不需要任何 Vercel 权限就能修**。
-
-🔴 **只收录不透明 ID,不收录 CLI 输出里那个组织 slug** —— 那个 slug 含人名,
-两个 ID 不含。降 bus-factor 不必以新增一处真实标识为代价。
+以上流程仅覆盖已有授权账号的发布。从空机恢复登录、凭据和站点仍需按 AGENTS.md §19 在隔离环境演练并记录证据。
