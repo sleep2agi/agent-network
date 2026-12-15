@@ -43,7 +43,8 @@
     {
       "name": "Agent.Network_0.2.736_android-universal.apk",
       "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.736/Agent.Network_0.2.736_android-universal.apk",
-      "size": 92605771
+      "size": 92605771,
+      "digest": "sha256:ff4b322d1262bb59526599a4e40883fc5a3c800253fdb6af3e957c441eeb47c4"
     }
   ]
 }
