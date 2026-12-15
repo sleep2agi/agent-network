@@ -13,6 +13,7 @@ assert.ok(home.startsWith("/tmp/") && process.env.ANET_TMUX_SOCKET === home + "/
 assert.ok(!process.env.TMUX && !process.env.TMUX_PANE && existsSync("/.dockerenv"));
 const cwd = join(home, "host"), cli = join(home, "cli.mjs");
 const { recoverOnConnect } = await import(join(home, "connect.mjs"));
+const { writeOpencodeRuntimeBinding } = await import(join(home, "binding.mjs"));
 const nodes = [], sessions = {}, entries = [];
 let authStatus = 401, count = 0, beforeRead, scope = "network", reachability, foreignAuth = false;
 const server = createServer((req,res) => {
@@ -65,11 +66,13 @@ const lost = add("lost","team two"); writeFileSync(join(lost,".pid"),String(proc
 const stopped = add("manual","team two"); put(join(stopped,".lifecycle-owner.json"),{schema:1,state:"stopped"});
 const refused = add("hubstop","team two"); put(join(refused,".hub-stopped"),{node_id:"n_5",stopped:true});
 const pw = join(home,"only-local"); writeFileSync(pw,"fixture-only",{mode:0o600});
-const oc = {runtime:"opencode-cli",opencodeGeneration:"v2",opencodeMode:"copresence",session:"ses_abc",
+const oc = {runtime:"opencode-cli",opencodeGeneration:"v2",opencodeMode:"copresence",session:"ses_abc",flags:{opencodeUnsafeTools:true},
   opencodeSharedServerUrl:hub,opencodeSharedServerPasswordFile:pw};
-add("shared","team three",oc);
-add("down","team three",{...oc,opencodeSharedServerUrl:"http://127.0.0.1:1"});
-add("newsession","team three",{...oc,session:undefined});
+writeOpencodeRuntimeBinding(add("shared","team three",oc),home);
+writeOpencodeRuntimeBinding(add("down","team three",{...oc,opencodeSharedServerUrl:"http://127.0.0.1:1"}),home);
+writeOpencodeRuntimeBinding(add("newsession","team three",{...oc,session:undefined}),home);
+add("unbound","team three",oc);
+writeOpencodeRuntimeBinding(add("noapproval","team three",{...oc,flags:{}}),home);
 add("busy","team four");
 const race = add("race","team four");
 add("moved","team four"); nodes.at(-1).hostname = "other-machine";
@@ -86,7 +89,8 @@ test("default is read-only, distinguishes receivers, live processes, stops, depe
   const {code,out} = await inspect();
   assert.equal(code,1,out);
   for (const [alias,state] of Object.entries({"任务鸽":"missing",online:"connected",lost:"connection_missing",manual:"stopped",
-    hubstop:"stopped",shared:"missing",down:"dependency",newsession:"dependency",busy:"busy",moved:"mismatch",managed:"mismatch"})) {
+    hubstop:"stopped",shared:"missing",down:"dependency",newsession:"dependency",busy:"busy",moved:"mismatch",managed:"mismatch",
+    unbound:"binding",noapproval:"policy"})) {
     assert.ok(out.includes(alias+"  ["+state+"]"),out);
   }
   assert.ok(!foreignAuth && !existsSync(join(first,".pid")));
@@ -113,6 +117,22 @@ test("an open V2 endpoint cannot substitute for the required authentication chal
   authStatus = 200;
   assert.match((await inspect("--only","shared")).out,/\[dependency\]/);
   authStatus = 401;
+});
+test("V2 requires a verified private runtime base and never changes a missing binding or grant",async()=>{
+  const prior = process.env.ANET_OPENCODE_SAFE_BASE;
+  assert.ok(prior);
+  try {
+    process.env.ANET_OPENCODE_SAFE_BASE = join(home,"nonexistent");
+    assert.match((await inspect("--apply","--only","shared")).out,/\[runtime_base\]/);
+    assert.ok(!existsSync(process.env.ANET_OPENCODE_SAFE_BASE));
+  } finally { process.env.ANET_OPENCODE_SAFE_BASE = prior; }
+  for (const [alias,state] of [["unbound","binding"],["noapproval","policy"]]) {
+    const path = join(home,"team three",".anet/nodes",alias,"config.json");
+    const profile = readFileSync(path,"utf8");
+    assert.ok((await inspect("--apply","--only",alias)).out.includes("["+state+"]"));
+    assert.equal(readFileSync(path,"utf8"),profile);
+    assert.ok((await inspect("--only",alias)).out.includes("["+state+"]"));
+  }
 });
 test("rechecks receiver and local stop after the first snapshot",async()=>{
   writeFileSync(join(home,"bin/agent-node"),'#!/bin/sh\n[ -z "$HUB_TEST_PRIVATE" ] || exit 1\necho started >>started\nexec cat\n',{mode:0o700});

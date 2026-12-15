@@ -47,10 +47,12 @@ export async function recoverOnConnect(ctx: RecoveryContext): Promise<void> {
       .update(JSON.stringify([ctx.daemonId, ctx.networkId, ctx.hub, raw])).digest("hex");
     const env = ctx.minimalEnv();
     env.ANET_RECOVERY_BINDING = stamp;
-    // Preserve an explicitly isolated tmux socket even with the minimal PATH.
-    for (const k of ["ANET_TMUX_SOCKET", "TMUX_TMPDIR"]) {
-      if (process.env[k]) env[k] = process.env[k];
+    // Keep the local tmux socket and OpenCode's private runtime base.
+    // These are launcher settings, never values supplied in the Hub event.
+    for (const k of ["ANET_TMUX_SOCKET", "TMUX_TMPDIR", "ANET_OPENCODE_SAFE_BASE"]) {
+      if (process.env[k] !== undefined) env[k] = process.env[k];
     }
+    if (process.platform === "darwin" && process.env.TMPDIR) env.TMPDIR = process.env.TMPDIR;
     const bin = ctx.anetBin();
     inFlight = true;
     let retry = false;

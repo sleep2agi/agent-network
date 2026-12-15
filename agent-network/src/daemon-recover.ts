@@ -5,6 +5,9 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { isHubStopped } from "./stopped-receipt";
+import { assertExactOpencodeRuntimeBinding } from "./opencode-runtime-binding";
+import { opencodeStartGenerationRefusal } from "./opencode-generation-create";
+import { resolveOpencodeTrustedRuntimeBase } from "./opencode-safe-root";
 import { spawnSyncTmux } from "./tmux";
 import { tmuxListArgs } from "./tmux-format";
 
@@ -13,6 +16,7 @@ type Profile = {
   node_name: string; node_id: string; hub: string; network_id: string; token: string;
   role?: string; runtime: string; opencodeMode?: string; opencodeGeneration?: string;
   session?: string; opencodeSharedServerUrl?: string; opencodeSharedServerPasswordFile?: string;
+  flags?: Record<string, unknown>;
 };
 type Registered = {
   node_id: string; alias: string; network_id: string; hostname: string; config_path: string;
@@ -163,12 +167,26 @@ async function sharedServerAvailable(profile: Profile) {
   } catch { return false; }
 }
 
-function launch(alias: string, cwd: string, stamp: string, shared: boolean, deps: Deps) {
+function sharedPreflight(p: Profile, dir: string, home: string) {
+  if (opencodeStartGenerationRefusal(p, { copresence: true })) return { state: "policy" } as const;
+  try { assertExactOpencodeRuntimeBinding(dir, home); }
+  catch { return { state: "binding" } as const; }
+  try {
+    // Avoid the normal Linux root-only creation path during a read-only check.
+    // Darwin's default accepts the OS's /var -> /private/var TMPDIR mapping.
+    const explicit = process.env.ANET_OPENCODE_SAFE_BASE ??
+      (process.platform === "linux" ? "/run/user/" + process.getuid!() : undefined);
+    return { state: "ready", base: resolveOpencodeTrustedRuntimeBase(explicit).path } as const;
+  } catch { return { state: "runtime_base" } as const; }
+}
+
+function launch(alias: string, cwd: string, stamp: string, runtimeBase: string | undefined, deps: Deps) {
   // tmux may already hold the environment of another node. Use a clean env,
   // no shell, no arbitrary CLI arguments, no profile tokens in argv.
   const env = recoveryEnv();
   const vars = Object.entries(env).map(([k,v]) => k + "=" + v);
-  const r = spawnSyncTmux(["-u", "new-session", "-d", "-s", shared ? alias + "-桥" : alias, "-c", cwd,
+  if (runtimeBase) vars.push("ANET_OPENCODE_SAFE_BASE=" + runtimeBase);
+  const r = spawnSyncTmux(["-u", "new-session", "-d", "-s", runtimeBase ? alias + "-桥" : alias, "-c", cwd,
     "/usr/bin/env", "-i", ...vars, "ANET_RECOVERY_STAMP=" + stamp, ...deps.argv(alias)],
     { stdio: "ignore", env, timeout: 5000 });
   return r.status === 0;
@@ -199,7 +217,9 @@ function assess(n: Entry, home: string, daemon: Profile, hub: Snapshot, deps: De
     return { state: "connection_missing" } as const;
   }
   if (owner?.schema !== 1 || owner.state !== "starting" || !owner.generation || !owner.processes?.length) return { state: "unknown" } as const;
-  return { state: "missing", shared, profile: p, cwd, stamp: recoveryStamp(dir) } as const;
+  const check = shared ? sharedPreflight(p, dir, home) : undefined;
+  if (check && check.state !== "ready") return check;
+  return { state: "missing", shared, runtimeBase: check?.base, profile: p, cwd, stamp: recoveryStamp(dir) } as const;
 }
 
 const messages = {
@@ -211,6 +231,9 @@ const messages = {
   mismatch: "身份、目录、托管状态或运行时不匹配，跳过",
   unknown: "本机配置、上次运行记录或 tmux 状态不可核实，跳过",
   dependency: "请先恢复 OpenCode V2 共享服务并核对原会话配置",
+  binding: "无法核实原 OpenCode 运行时绑定，请检查原账户和项目目录",
+  policy: "原节点未满足 OpenCode V2 启动策略，已跳过，不会更改授权",
+  runtime_base: "请检查当前账号的 OpenCode 私有运行目录，须归本人所有且权限为 0700",
   no_bridge: "找不到已安装的 agent-node，请先核对 CLI 配套版本和路径",
   pending: "已发起启动，接收连接待确认。请稍后再次检查",
   changed: "检查期间状态发生变化，跳过",
@@ -265,7 +288,7 @@ export async function runDaemonRecovery(args: string[], deps: Deps): Promise<num
         || current.hub !== daemon.hub || current.network_id !== daemon.network_id || current.token !== daemon.token
         || fresh.stamp !== initial.stamp || !readList(dir, current).some(row =>
         row.alias === n.alias && row.node_id === n.node_id && row.workdir === n.workdir)) return "changed";
-      return launch(n.alias, fresh.cwd, fresh.stamp, fresh.shared, deps) ? "pending" : "failed";
+      return launch(n.alias, fresh.cwd, fresh.stamp, fresh.runtimeBase, deps) ? "pending" : "failed";
     }
     const state = await inspect().catch(() => "unknown" as const);
     deps.print(n.alias + "  [" + state + "] " + messages[state]);

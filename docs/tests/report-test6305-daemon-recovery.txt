@@ -33,11 +33,11 @@ ANet board 6307 — explicit local launch
   authentication, model execution and Mac power cycling remain untested.
 
 ANet board 6308 — local on_connect opt-in
-  CLI typecheck PASS. Combined Docker fixture 10/10 passed.
-  7. Opt-in, single flight, private output and exact connection identity
-  8. A reconnect during a failed snapshot is rechecked once
-  9. A change of the daemon profile stops a manual launch
-  10. Revoking the local opt-in during verification cancels a launch
+  CLI typecheck PASS. Combined Docker fixture 11/11 passed.
+  Additional cases cover V2 private directory, binding and policy checks,
+  opt-in, single flight, private output, exact connection identity,
+  reconnect during a failed snapshot, change of the daemon profile during
+  manual apply and revocation of the opt-in during verification.
   Isolated agent-node typecheck against dc7b2c65, same dependencies and
   paths for both trees, 61 existing diagnostics on each. No difference
   after normalizing line and column positions. This is not a clean build.
@@ -52,3 +52,16 @@ ANet board 6308 — local on_connect opt-in
   stub intentionally has no receiver. No external network, models, OS login
   jobs, production hosts or real accounts used. Clean image rebuild and
   native Mac login after a power cycle remain untested.
+
+  Supplemental V2 exercise in an ephemeral Linux container on this source
+  (separate from the two recipes above). Real @opencode/cli 2.0.22 on
+  loopback, CLI / agent-node from source with 2.3.6 / 2.5.6 metadata, local
+  Hub, the test543 stub provider and a synthetic pre-existing V2 binding.
+  Initial fixture missing the binding and then the OS runtime directory
+  failed at launch. Both are now checked before submitting a launch.
+  With a private ANET_OPENCODE_SAFE_BASE and no default /run/user/1000,
+  one bridge was recovered. A task before and another after the Hub closed
+  and reopened were verified by task ID, distinct model responses and
+  original server session history. Bridge PID unchanged, final CLI check
+  connected, explicit stop preserved. No TUI, subscription, system account,
+  real model provider, signed binary or published package tested here.

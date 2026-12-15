@@ -401,6 +401,8 @@ anet daemon recover desk --only review
 | `connection_missing` | 进程或终端仍在，但没有接收连接。先看日志和正在运行的 agent-node 版本，避免重复启动。升级 daemon 不会替换已运行的节点。 |
 | `missing` | 有上次运行记录，找不到进程和接收连接。 |
 | `stopped` | 本机或 Hub 主动停止过，保持停止。 |
+| `binding` / `policy` | OpenCode 原绑定不可核实或未获授权。请先核对原账号、工作目录与启动策略。恢复过程不会新建绑定或扩大权限。 |
+| `runtime_base` | 检查 OpenCode 私有运行目录。Mac 登录环境要保留系统 `TMPDIR`，也可通过本机 `ANET_OPENCODE_SAFE_BASE` 指向符合要求的私有目录（本人所有，权限 `0700`）。 |
 | 其他 | 核查任务是否还在执行、网络、原目录、身份与共享服务。待核查时退出码为 1，参数错误为 2。 |
 
 ### 先补起一个节点

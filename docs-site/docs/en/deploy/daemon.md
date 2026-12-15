@@ -429,6 +429,8 @@ The command reads the list only. It checks local manual Antigravity ACP and shar
 - `connected` means a live receiver. Verify the runtime separately with a small task.
 - `connection_missing` means a process or terminal exists without a receiver. Check its log and running agent-node version before considering a restart. Updating the daemon alone leaves existing processes unchanged.
 - `missing` means the previous run is recorded but the process and receiver are absent. `stopped` preserves explicit stops.
+- For `binding` or `policy`, verify the original account, project and OpenCode policy. Recovery cannot create a new binding or grant permissions.
+- For `runtime_base`, check the private OpenCode runtime directory. Keep the system `TMPDIR` in the Mac login environment or point `ANET_OPENCODE_SAFE_BASE` at a trusted directory owned by that user with mode `0700`.
 - For other states, check running tasks, Hub reachability, original project ownership, node identity and shared service availability. The check exits 1 for unresolved states, 2 for usage errors.
 
 ### Restore one missing bridge
