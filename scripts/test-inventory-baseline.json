@@ -5406,6 +5406,9 @@
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::CommHub MCP wiring (V2 native mcp.servers shape)::shared V2 instructions omit commhub_upload / upload_file guidance (unchanged)": 1,
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::OpenCodeCopresenceTimeoutError.endedBy::defaults to local（我方到点）；显式传 remote / unknown 时照原样保留": 1,
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::OpenCodeCopresenceTimeoutError.endedBy::endedBy 不改变既有判据（phase / aborted / timeoutMs 与之前一致）": 1,
+  "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::#6299: a refused withdrawal keeps watching the original prompt without replay": 1,
+  "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::#6299: native queue uses its own admission cap, and only withdraws the waiting prompt": 1,
+  "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::#6299: the admission cap never limits a consumed turn": 1,
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::MCP observation precedes session and ready launcher; close reaps serve": 1,
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::MCP readiness failure creates no session/attach script and reaps serve": 1,
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::TEST-ONLY opt-in never trusts a fake server with the exact patch version": 1,
@@ -15935,6 +15938,9 @@
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::CommHub MCP wiring (V2 native mcp.servers shape)::shared V2 instructions omit commhub_upload / upload_file guidance (unchanged)",
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::OpenCodeCopresenceTimeoutError.endedBy::defaults to local（我方到点）；显式传 remote / unknown 时照原样保留",
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::OpenCodeCopresenceTimeoutError.endedBy::endedBy 不改变既有判据（phase / aborted / timeoutMs 与之前一致）",
+  "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::#6299: a refused withdrawal keeps watching the original prompt without replay",
+  "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::#6299: native queue uses its own admission cap, and only withdraws the waiting prompt",
+  "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::#6299: the admission cap never limits a consumed turn",
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::MCP observation precedes session and ready launcher; close reaps serve",
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::MCP readiness failure creates no session/attach script and reaps serve",
   "agent-node/src/runtime/opencode-copresence/v2-session.test.ts::V2 core against a protocol-shaped fake serve::TEST-ONLY opt-in never trusts a fake server with the exact patch version",
@@ -21058,7 +21064,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "e14f685222ac7a0f97c5849c88ebdaf49416e609",
+  "commit": "048567cb5f229a5039803770e5f00a16c6860fa6",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

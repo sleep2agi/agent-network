@@ -165,6 +165,7 @@ Bun.serve({
     }
     if (kind === "inbox" && request.method === "GET") return json({ data: s.inbox });
     if (kind === "inbox" && request.method === "DELETE") {
+      if (process.env.TEST_REFUSE_WITHDRAWAL === "1") return json({ error: "withdrawal refused" }, 409);
       const index = s.inbox.findIndex((entry) => entry.id === m![3]);
       if (index < 0) return json({ error: "not found" }, 404);
       s.inbox.splice(index, 1);
