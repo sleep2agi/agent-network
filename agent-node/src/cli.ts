@@ -369,6 +369,7 @@ import {
 } from "./runtime/daemon-create-capability";
 import { daemonHome, resolveDefaultWorkdirRoot } from "./runtime/child-workdir";
 import { applyDaemonExtraPath } from "./runtime/create-node-daemon.js";
+import { recoverOnConnect } from "./runtime/recover-on-connect.js";
 import { DEFAULT_CODEX_MODEL, resolveCodexModel } from "./codex-model-default";
 import {
   buildCodexSdkThreadOptions,
@@ -10878,6 +10879,7 @@ async function connectSSE() {
       const decoder = new TextDecoder();
       let buffer = "";
       let supersededFrameSeen = false;
+      let recoveryChecked = false;
       while (!supersededFrameSeen) {
         const { done, value } = await attempt.readChunk(reader);
         if (done) break;
@@ -10948,7 +10950,14 @@ async function connectSSE() {
                   callCommHub, workDir: process.cwd(), alias: ALIAS, networkId: NETWORK_ID, daemonId: NODE_ID, serverUrl: COMMHUB_URL,
                   warn: (m: string) => warn(m),
                 })).catch(() => warn("[daemon-provider] readback module unavailable"));
-                import("./runtime/create-node-daemon.js").then(({ handleCreateNodeDoorbell, reconcilePendingCreateRequestsOnConnect, serializeEnvLocalDaemon }) => {
+                import("./runtime/create-node-daemon.js").then(({ handleCreateNodeDoorbell, reconcilePendingCreateRequestsOnConnect, serializeEnvLocalDaemon, getAnetBinAbs, minimalEnv }) => {
+                  if (!recoveryChecked && NODE_ID && NETWORK_ID) {
+                    recoveryChecked = true;
+                    void recoverOnConnect({
+                      alias: ALIAS, daemonId: NODE_ID, networkId: NETWORK_ID, hub: COMMHUB_URL,
+                      workDir: process.cwd(), nodeDir: NODE_DIR, anetBin: getAnetBinAbs, minimalEnv, log, warn,
+                    });
+                  }
                   reconcilePendingCreateRequestsOnConnect({
                     callCommHub,
                     recentlyHandledRequestIds: recentlyHandledCreateRequestIds,

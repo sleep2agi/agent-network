@@ -12,6 +12,8 @@ const home = process.env.HOME;
 assert.ok(home.startsWith("/tmp/") && process.env.ANET_TMUX_SOCKET === home + "/private.sock");
 assert.ok(!process.env.TMUX && !process.env.TMUX_PANE && existsSync("/.dockerenv"));
 const cwd = join(home, "host"), cli = join(home, "cli.mjs");
+const { recoverOnConnect } = await import(join(home, "connect.mjs"));
+const { writeOpencodeRuntimeBinding } = await import(join(home, "binding.mjs"));
 const nodes = [], sessions = {}, entries = [];
 let authStatus = 401, count = 0, beforeRead, scope = "network", reachability, foreignAuth = false;
 const server = createServer((req,res) => {
@@ -64,11 +66,13 @@ const lost = add("lost","team two"); writeFileSync(join(lost,".pid"),String(proc
 const stopped = add("manual","team two"); put(join(stopped,".lifecycle-owner.json"),{schema:1,state:"stopped"});
 const refused = add("hubstop","team two"); put(join(refused,".hub-stopped"),{node_id:"n_5",stopped:true});
 const pw = join(home,"only-local"); writeFileSync(pw,"fixture-only",{mode:0o600});
-const oc = {runtime:"opencode-cli",opencodeGeneration:"v2",opencodeMode:"copresence",session:"ses_abc",
+const oc = {runtime:"opencode-cli",opencodeGeneration:"v2",opencodeMode:"copresence",session:"ses_abc",flags:{opencodeUnsafeTools:true},
   opencodeSharedServerUrl:hub,opencodeSharedServerPasswordFile:pw};
-add("shared","team three",oc);
-add("down","team three",{...oc,opencodeSharedServerUrl:"http://127.0.0.1:1"});
-add("newsession","team three",{...oc,session:undefined});
+writeOpencodeRuntimeBinding(add("shared","team three",oc),home);
+writeOpencodeRuntimeBinding(add("down","team three",{...oc,opencodeSharedServerUrl:"http://127.0.0.1:1"}),home);
+writeOpencodeRuntimeBinding(add("newsession","team three",{...oc,session:undefined}),home);
+add("unbound","team three",oc);
+writeOpencodeRuntimeBinding(add("noapproval","team three",{...oc,flags:{}}),home);
 add("busy","team four");
 const race = add("race","team four");
 add("moved","team four"); nodes.at(-1).hostname = "other-machine";
@@ -85,7 +89,8 @@ test("default is read-only, distinguishes receivers, live processes, stops, depe
   const {code,out} = await inspect();
   assert.equal(code,1,out);
   for (const [alias,state] of Object.entries({"任务鸽":"missing",online:"connected",lost:"connection_missing",manual:"stopped",
-    hubstop:"stopped",shared:"missing",down:"dependency",newsession:"dependency",busy:"busy",moved:"mismatch",managed:"mismatch"})) {
+    hubstop:"stopped",shared:"missing",down:"dependency",newsession:"dependency",busy:"busy",moved:"mismatch",managed:"mismatch",
+    unbound:"binding",noapproval:"policy"})) {
     assert.ok(out.includes(alias+"  ["+state+"]"),out);
   }
   assert.ok(!foreignAuth && !existsSync(join(first,".pid")));
@@ -113,6 +118,22 @@ test("an open V2 endpoint cannot substitute for the required authentication chal
   assert.match((await inspect("--only","shared")).out,/\[dependency\]/);
   authStatus = 401;
 });
+test("V2 requires a verified private runtime base and never changes a missing binding or grant",async()=>{
+  const prior = process.env.ANET_OPENCODE_SAFE_BASE;
+  assert.ok(prior);
+  try {
+    process.env.ANET_OPENCODE_SAFE_BASE = join(home,"nonexistent");
+    assert.match((await inspect("--apply","--only","shared")).out,/\[runtime_base\]/);
+    assert.ok(!existsSync(process.env.ANET_OPENCODE_SAFE_BASE));
+  } finally { process.env.ANET_OPENCODE_SAFE_BASE = prior; }
+  for (const [alias,state] of [["unbound","binding"],["noapproval","policy"]]) {
+    const path = join(home,"team three",".anet/nodes",alias,"config.json");
+    const profile = readFileSync(path,"utf8");
+    assert.ok((await inspect("--apply","--only",alias)).out.includes("["+state+"]"));
+    assert.equal(readFileSync(path,"utf8"),profile);
+    assert.ok((await inspect("--only",alias)).out.includes("["+state+"]"));
+  }
+});
 test("rechecks receiver and local stop after the first snapshot",async()=>{
   writeFileSync(join(home,"bin/agent-node"),'#!/bin/sh\n[ -z "$HUB_TEST_PRIVATE" ] || exit 1\necho started >>started\nexec cat\n',{mode:0o700});
   const n = count;
@@ -136,4 +157,74 @@ test("real tmux starts one bridge in the intended directory, with no parent secr
   assert.equal(readFileSync(marker,"utf8"),"started\n");
   sessions["net:任务鸽"] = 1;
   assert.equal((await inspect("--only","任务鸽")).code,0);
+});
+
+test("daemon connect is local opt-in only, single-flight and bound to the actual connection",async()=>{
+  const bin = join(home,"bin/anet"), lines = [], warnings = [];
+  writeFileSync(bin,'#!/bin/sh\nexec node "$HOME/cli.mjs" "$@"\n',{mode:0o700});
+  const ctx = {
+    workDir:cwd, nodeDir:dir, alias:"daemon", networkId:"net", daemonId:"n_0", hub,
+    anetBin:()=>bin, minimalEnv:()=>({HOME:home,PATH:process.env.PATH}),
+    log:line=>lines.push(line), warn:line=>warnings.push(line),
+  };
+  const prior = count;
+  await recoverOnConnect(ctx);
+  assert.equal(count,prior);
+  const enabled = {version:1,daemon_node_id:"n_0",on_connect:true,nodes:[entries[1]]};
+  put(list,enabled);
+  await recoverOnConnect({...ctx,networkId:"different"});
+  assert.equal(count,prior);
+  assert.equal(warnings.length,1);
+  await Promise.all([recoverOnConnect(ctx),recoverOnConnect(ctx)]);
+  assert.equal(count,prior+1);
+  assert.equal(lines[0],"[daemon-recover] online=connected");
+  await recoverOnConnect({...ctx,anetBin:()=>{ throw Object.assign(Error("fixture-only"),{code:"ENOENT"}); }});
+  assert.equal(warnings.length,2);
+  assert.doesNotMatch(JSON.stringify({lines,warnings}),/ntok_|fixture-only|do-not-inherit/);
+  save();
+});
+test("a reconnect during failed discovery is not lost, extra signals coalesce",async()=>{
+  const prior = count, lines = [];
+  put(list,{version:1,daemon_node_id:"n_0",on_connect:true,nodes:[entries[1]]});
+  const ctx = {
+    workDir:cwd, nodeDir:dir, alias:"daemon", networkId:"net", daemonId:"n_0", hub,
+    anetBin:()=>join(home,"bin/anet"), minimalEnv:()=>({HOME:home,PATH:process.env.PATH}),
+    log:line=>lines.push(line), warn:()=>{},
+  };
+  beforeRead = () => {
+    if (count === prior+1) {
+      scope = "unknown";
+      void recoverOnConnect(ctx);
+      void recoverOnConnect(ctx);
+    } else scope = "network";
+  };
+  try { await recoverOnConnect(ctx); } finally { beforeRead = undefined; scope = "network"; }
+  assert.deepEqual(lines,["[daemon-recover] online=connected"]);
+  assert.equal(count,prior+2);
+  save();
+});
+test("an active daemon identity change cancels manual apply",async()=>{
+  const path = join(dir,"config.json"), original = JSON.parse(readFileSync(path,"utf8"));
+  const prior = count;
+  beforeRead = () => { if (count === prior+2) put(path,{...original, network_id:"different"}); };
+  try {
+    assert.match((await inspect("--apply","--only","shared")).out,/\[changed\]/);
+    assert.equal(count,prior+2);
+  } finally { beforeRead = undefined; put(path,original); }
+});
+test("revoking the local opt-in during the recheck cancels launch",async()=>{
+  add("revoke","team five");
+  const row = entries.at(-1);
+  put(list,{version:1,daemon_node_id:"n_0",on_connect:true,nodes:[row]});
+  const prior = count, lines=[];
+  beforeRead = () => { if (count === prior+2) save([row]); };
+  await recoverOnConnect({
+    workDir:cwd, nodeDir:dir, alias:"daemon", networkId:"net", daemonId:"n_0", hub,
+    anetBin:()=>join(home,"bin/anet"), minimalEnv:()=>({HOME:home,PATH:process.env.PATH}),
+    log:line=>lines.push(line), warn:line=>lines.push(line),
+  });
+  beforeRead = undefined;
+  assert.equal(count,prior+2);
+  assert.match(lines.join("\n"),/revoke=(unknown|changed)/);
+  assert.ok(!existsSync(join(home,"team five","started")));
 });

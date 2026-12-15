@@ -412,6 +412,7 @@ Use the same macOS or Linux login and the original daemon project. Check `anet d
 {
   "version": 1,
   "daemon_node_id": "n_desk",
+  "on_connect": false,
   "nodes": [
     { "alias": "review", "node_id": "n_review", "workdir": "projects/review" }
   ]
@@ -428,6 +429,8 @@ The command reads the list only. It checks local manual Antigravity ACP and shar
 - `connected` means a live receiver. Verify the runtime separately with a small task.
 - `connection_missing` means a process or terminal exists without a receiver. Check its log and running agent-node version before considering a restart. Updating the daemon alone leaves existing processes unchanged.
 - `missing` means the previous run is recorded but the process and receiver are absent. `stopped` preserves explicit stops.
+- For `binding` or `policy`, verify the original account, project and OpenCode policy. Recovery cannot create a new binding or grant permissions.
+- For `runtime_base`, check the private OpenCode runtime directory. Keep the system `TMPDIR` in the Mac login environment or point `ANET_OPENCODE_SAFE_BASE` at a trusted directory owned by that user with mode `0700`.
 - For other states, check running tasks, Hub reachability, original project ownership, node identity and shared service availability. The check exits 1 for unresolved states, 2 for usage errors.
 
 ### Restore one missing bridge
@@ -441,7 +444,14 @@ anet daemon recover desk --only review
 
 The launcher checks local state and Hub again and uses the same CLI from the original directory. It needs an installed agent-node and tmux. Shared V2 resumes its bridge with the saved session, leaving the shared service and terminal UI alone. An explicit stop, an in-flight task or an existing process prevents a second launch. `pending` exits 1 until you confirm the receiver in a new check. To undo an unwanted launch, use `anet node stop review` in the node project.
 
-To revert, remove the list from use. No port, reverse proxy or startup setting changes. Restore private project state, credentials and shared service data from encrypted backups, or enroll again and recheck IDs.
+### Recover on login or reconnection
+
+1. **Check the versions.** Run `anet pair` and [upgrade](/en/guide/upgrade) to a CLI and agent-node pair with recovery support. When idle, restart the daemon and workers still on old versions. Running processes keep their previous versions until restarted.
+2. **Start the daemon at login.** On a Mac, use a single [per-user LaunchAgent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html). Set `ProgramArguments` to the absolute anet path followed by `daemon`, `start` and `desk`. Set `WorkingDirectory` to the original absolute project path and enable `RunAtLoad`. Ensure Node.js is on the login job's path. Use absolute tool directories in the daemon's `daemonExtraPath` if children need them. Keep credentials out of the job. Use only one supervisor. The Mac must be powered on and the original account logged in.
+3. **Opt in after testing one node.** Set the top-level `on_connect` to `true`. On its next initial connection or reconnection to Hub, the daemon runs one `--apply` pass over the list. It never polls or forces live processes to restart. Bring the original V2 shared server up first. If it starts late, recover the affected bridge manually when the server is ready.
+4. **Verify delivery.** Look for `[daemon-recover]` in the daemon log. Run `anet daemon recover desk` again. For a `connected` node, send a read-only request and verify the reply. For `connection_missing`, check the bridge version and connection logs.
+
+Set the flag to `false` or remove the list to disable future passes. Existing workers keep running. The check does not modify ports, proxies or login settings. Restore private project state, credentials and shared service data from encrypted backups, or enroll again and recheck IDs.
 
 ## Upgrading and restarting {#restart}
 

@@ -381,6 +381,7 @@ ls <workdir>/.anet/nodes/        # 它管得到的就是这里面的节点
 {
   "version": 1,
   "daemon_node_id": "n_desk",
+  "on_connect": false,
   "nodes": [
     { "alias": "review", "node_id": "n_review", "workdir": "projects/review" }
   ]
@@ -400,6 +401,8 @@ anet daemon recover desk --only review
 | `connection_missing` | 进程或终端仍在，但没有接收连接。先看日志和正在运行的 agent-node 版本，避免重复启动。升级 daemon 不会替换已运行的节点。 |
 | `missing` | 有上次运行记录，找不到进程和接收连接。 |
 | `stopped` | 本机或 Hub 主动停止过，保持停止。 |
+| `binding` / `policy` | OpenCode 原绑定不可核实或未获授权。请先核对原账号、工作目录与启动策略。恢复过程不会新建绑定或扩大权限。 |
+| `runtime_base` | 检查 OpenCode 私有运行目录。Mac 登录环境要保留系统 `TMPDIR`，也可通过本机 `ANET_OPENCODE_SAFE_BASE` 指向符合要求的私有目录（本人所有，权限 `0700`）。 |
 | 其他 | 核查任务是否还在执行、网络、原目录、身份与共享服务。待核查时退出码为 1，参数错误为 2。 |
 
 ### 先补起一个节点
@@ -413,7 +416,14 @@ anet daemon recover desk --only review
 
 本机要装好 tmux 和配套的 agent-node。启动前再次核对 Hub 和本机，用同一份 CLI 在节点原目录启动。OpenCode V2 只恢复原会话的桥接进程，不替换共享服务或终端界面。主动停止、仍有任务在跑或已有进程时跳过。`pending` 表示已提交启动，退出码为 1，需再次检查接收连接。若需撤回，在该节点原目录执行 `anet node stop review`。
 
-移走清单即可撤销配置。检查不改端口、反向代理和登录启动项。换机时从加密备份恢复项目的私有状态、凭据和共享服务数据，或重新注册并核对 ID。
+### 登录或断网重连时自动补起
+
+1. **先核对版本**。用 `anet pair` 核对 CLI 和 agent-node，按[升级说明](/guide/upgrade)安装支持本功能的配套版本。升级后在空闲时重启 daemon 和仍在用旧版本的节点。已运行进程不会自动切换版本。
+2. **让 daemon 随账号登录**。Mac 可用一个[用户级 LaunchAgent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)。在 `ProgramArguments` 中依次填 anet 的绝对路径、`daemon`、`start`、`desk`，将 `WorkingDirectory` 设为原项目绝对路径，启用 `RunAtLoad`。确保登录环境能找到 Node.js。若子进程缺工具，可在 daemon 配置的 `daemonExtraPath` 指定其绝对目录。不要将密钥写进启动项，也别同时让两个程序守护同一个 daemon。关机时不能远程拉起节点，重启后要先登录原账号。
+3. **单节点验证成功后再打开**。把清单顶层的 `on_connect` 改为 `true`。下次 daemon 首次连上 Hub 或断网重连时，会对清单执行一次 `--apply`。它不会定时轮询或强制重启进程。OpenCode V2 的原共享服务须先就绪。若服务启动较晚，等它就绪后手动补起相应节点。
+4. **确认能收、能跑**。在 daemon 日志中找 `[daemon-recover]`，再次运行 `anet daemon recover desk`。结果为 `connected` 后，发一条只读任务并核对回复。若仍为 `connection_missing`，先检查桥接进程的连接日志和版本。
+
+改回 `false` 或移走清单即可关闭后续自动恢复，已启动的节点保持运行。检查不改端口、反向代理和登录启动项。换机时从加密备份恢复项目的私有状态、凭据和共享服务数据，或重新注册并核对 ID。
 
 ## 升级与重启 {#restart}
 
