@@ -471,7 +471,9 @@ workdir with a human login. Does not modify nodes or bindings.`,
 
 Check .anet/nodes/<name>/recovery.json in the daemon project (macOS/Linux).
 Default is read-only. --apply starts missing AGY or shared OpenCode V2 bridges.
-Active processes and explicit stops are preserved. Run again to verify reception.`,
+Active processes and explicit stops are preserved. Run again to verify reception.
+With a matching daemon, top-level "on_connect": true opts in to running --apply
+on the first Hub connection and on reconnect. Leave it off for manual checks.`,
   "daemon init": `Usage: anet daemon init <name> [--force] [--allow-secret KEY]...
 
 Create a host_supervisor daemon node config. --force overwrites a non-daemon

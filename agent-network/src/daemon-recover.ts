@@ -60,8 +60,15 @@ function config(dir: string): Profile {
 function readList(dir: string, daemon: Profile): Entry[] {
   const path = join(dir, "recovery.json");
   owned(path, false, true);
-  const list = JSON.parse(readFileSync(path, "utf8"));
-  if (Object.keys(list).some(k => !["version", "daemon_node_id", "nodes"].includes(k))
+  const raw = readFileSync(path, "utf8");
+  const list = JSON.parse(raw);
+  const binding = process.env.ANET_RECOVERY_BINDING;
+  if (binding && (list.on_connect !== true || createHash("sha256")
+    .update(JSON.stringify([daemon.node_id, daemon.network_id, daemon.hub, raw])).digest("hex") !== binding)) {
+    throw Error("recovery authorization changed");
+  }
+  if (Object.keys(list).some(k => !["version", "daemon_node_id", "nodes", "on_connect"].includes(k))
+    || ("on_connect" in list && typeof list.on_connect !== "boolean")
     || list.version !== 1 || list.daemon_node_id !== daemon.node_id || !Array.isArray(list.nodes)
     || list.nodes.length < 1 || list.nodes.length > 128) throw Error("bad list");
   const names = new Set([daemon.node_name]), ids = new Set([daemon.node_id]);
@@ -253,7 +260,10 @@ export async function runDaemonRecovery(args: string[], deps: Deps): Promise<num
       try { hub = await snapshot(daemon, dir); } catch { return "unavailable"; }
       const fresh = assess(n, home, daemon, hub, deps);
       if (fresh.state !== "missing") return fresh.state;
-      if (fresh.stamp !== initial.stamp || !readList(dir, daemon).some(row =>
+      const current = config(dir);
+      if (current.role !== "host_supervisor" || current.node_name !== name || current.node_id !== daemon.node_id
+        || current.hub !== daemon.hub || current.network_id !== daemon.network_id || current.token !== daemon.token
+        || fresh.stamp !== initial.stamp || !readList(dir, current).some(row =>
         row.alias === n.alias && row.node_id === n.node_id && row.workdir === n.workdir)) return "changed";
       return launch(n.alias, fresh.cwd, fresh.stamp, fresh.shared, deps) ? "pending" : "failed";
     }

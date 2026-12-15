@@ -31,3 +31,24 @@ ANet board 6307 — explicit local launch
   Only the AGY path executed a stub child. OpenCode V2 preflight checked
   the auth challenge, missing service and missing saved session. Live V2
   authentication, model execution and Mac power cycling remain untested.
+
+ANet board 6308 — local on_connect opt-in
+  CLI typecheck PASS. Combined Docker fixture 10/10 passed.
+  7. Opt-in, single flight, private output and exact connection identity
+  8. A reconnect during a failed snapshot is rechecked once
+  9. A change of the daemon profile stops a manual launch
+  10. Revoking the local opt-in during verification cancels a launch
+  Isolated agent-node typecheck against dc7b2c65, same dependencies and
+  paths for both trees, 61 existing diagnostics on each. No difference
+  after normalizing line and column positions. This is not a clean build.
+
+  Optional end-to-end test (disposable loopback Hub + daemon + CLI + tmux)
+  docker build --target reconnect -t anet-reconnect -f tests/test6305-daemon-recovery/Dockerfile .
+  docker run --rm --init --network none --cap-drop ALL anet-reconnect
+  Reconnect script passed on the pre-provisioned image, uid 1000. The
+  daemon connected twice to a local Hub that closed active streams and
+  restarted on the same port. Exactly one stub worker started. The first
+  check reported pending, the next reported connection_missing because the
+  stub intentionally has no receiver. No external network, models, OS login
+  jobs, production hosts or real accounts used. Clean image rebuild and
+  native Mac login after a power cycle remain untested.

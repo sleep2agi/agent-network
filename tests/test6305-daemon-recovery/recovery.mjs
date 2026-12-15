@@ -12,6 +12,7 @@ const home = process.env.HOME;
 assert.ok(home.startsWith("/tmp/") && process.env.ANET_TMUX_SOCKET === home + "/private.sock");
 assert.ok(!process.env.TMUX && !process.env.TMUX_PANE && existsSync("/.dockerenv"));
 const cwd = join(home, "host"), cli = join(home, "cli.mjs");
+const { recoverOnConnect } = await import(join(home, "connect.mjs"));
 const nodes = [], sessions = {}, entries = [];
 let authStatus = 401, count = 0, beforeRead, scope = "network", reachability, foreignAuth = false;
 const server = createServer((req,res) => {
@@ -136,4 +137,74 @@ test("real tmux starts one bridge in the intended directory, with no parent secr
   assert.equal(readFileSync(marker,"utf8"),"started\n");
   sessions["net:任务鸽"] = 1;
   assert.equal((await inspect("--only","任务鸽")).code,0);
+});
+
+test("daemon connect is local opt-in only, single-flight and bound to the actual connection",async()=>{
+  const bin = join(home,"bin/anet"), lines = [], warnings = [];
+  writeFileSync(bin,'#!/bin/sh\nexec node "$HOME/cli.mjs" "$@"\n',{mode:0o700});
+  const ctx = {
+    workDir:cwd, nodeDir:dir, alias:"daemon", networkId:"net", daemonId:"n_0", hub,
+    anetBin:()=>bin, minimalEnv:()=>({HOME:home,PATH:process.env.PATH}),
+    log:line=>lines.push(line), warn:line=>warnings.push(line),
+  };
+  const prior = count;
+  await recoverOnConnect(ctx);
+  assert.equal(count,prior);
+  const enabled = {version:1,daemon_node_id:"n_0",on_connect:true,nodes:[entries[1]]};
+  put(list,enabled);
+  await recoverOnConnect({...ctx,networkId:"different"});
+  assert.equal(count,prior);
+  assert.equal(warnings.length,1);
+  await Promise.all([recoverOnConnect(ctx),recoverOnConnect(ctx)]);
+  assert.equal(count,prior+1);
+  assert.equal(lines[0],"[daemon-recover] online=connected");
+  await recoverOnConnect({...ctx,anetBin:()=>{ throw Object.assign(Error("fixture-only"),{code:"ENOENT"}); }});
+  assert.equal(warnings.length,2);
+  assert.doesNotMatch(JSON.stringify({lines,warnings}),/ntok_|fixture-only|do-not-inherit/);
+  save();
+});
+test("a reconnect during failed discovery is not lost, extra signals coalesce",async()=>{
+  const prior = count, lines = [];
+  put(list,{version:1,daemon_node_id:"n_0",on_connect:true,nodes:[entries[1]]});
+  const ctx = {
+    workDir:cwd, nodeDir:dir, alias:"daemon", networkId:"net", daemonId:"n_0", hub,
+    anetBin:()=>join(home,"bin/anet"), minimalEnv:()=>({HOME:home,PATH:process.env.PATH}),
+    log:line=>lines.push(line), warn:()=>{},
+  };
+  beforeRead = () => {
+    if (count === prior+1) {
+      scope = "unknown";
+      void recoverOnConnect(ctx);
+      void recoverOnConnect(ctx);
+    } else scope = "network";
+  };
+  try { await recoverOnConnect(ctx); } finally { beforeRead = undefined; scope = "network"; }
+  assert.deepEqual(lines,["[daemon-recover] online=connected"]);
+  assert.equal(count,prior+2);
+  save();
+});
+test("an active daemon identity change cancels manual apply",async()=>{
+  const path = join(dir,"config.json"), original = JSON.parse(readFileSync(path,"utf8"));
+  const prior = count;
+  beforeRead = () => { if (count === prior+2) put(path,{...original, network_id:"different"}); };
+  try {
+    assert.match((await inspect("--apply","--only","shared")).out,/\[changed\]/);
+    assert.equal(count,prior+2);
+  } finally { beforeRead = undefined; put(path,original); }
+});
+test("revoking the local opt-in during the recheck cancels launch",async()=>{
+  add("revoke","team five");
+  const row = entries.at(-1);
+  put(list,{version:1,daemon_node_id:"n_0",on_connect:true,nodes:[row]});
+  const prior = count, lines=[];
+  beforeRead = () => { if (count === prior+2) save([row]); };
+  await recoverOnConnect({
+    workDir:cwd, nodeDir:dir, alias:"daemon", networkId:"net", daemonId:"n_0", hub,
+    anetBin:()=>join(home,"bin/anet"), minimalEnv:()=>({HOME:home,PATH:process.env.PATH}),
+    log:line=>lines.push(line), warn:line=>lines.push(line),
+  });
+  beforeRead = undefined;
+  assert.equal(count,prior+2);
+  assert.match(lines.join("\n"),/revoke=(unknown|changed)/);
+  assert.ok(!existsSync(join(home,"team five","started")));
 });

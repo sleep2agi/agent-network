@@ -4,6 +4,8 @@
 
 Run [`anet daemon recover`](/en/deploy/daemon#local-recovery) to check which local nodes still have a receiver after a network interruption. The check preserves explicit stops and existing sessions. Use `--apply --only <alias>` to start a missing bridge after reviewing the result.
 
+Set `on_connect` in the local list to opt in to automatic recovery. When the matching daemon connects or reconnects to Hub it starts only confirmed missing bridges and preserves existing processes and explicit stops. This is off by default.
+
 ## Unreleased · OpenCode V2 steering {#opencode-steer}
 
 In a shared terminal, the sender can update a running task and receive the revised answer on the original task. If the turn has ended, the node reports a missed update and leaves the session idle.
