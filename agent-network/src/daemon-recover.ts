@@ -126,9 +126,9 @@ async function sharedServerAvailable(profile: Profile) {
     owned(file, false, true);
     // Reachability only. The bridge authenticates and validates the saved
     // session and its project. Never transmit the daemon's token here.
-    const r = await fetch(url + "/global/health", { redirect: "error", signal: AbortSignal.timeout(1500) });
+    const r = await fetch(url + "/api/info", { redirect: "error", signal: AbortSignal.timeout(1500) });
     await r.body?.cancel();
-    return r.ok || r.status === 401;
+    return r.status === 401;
   } catch { return false; }
 }
 

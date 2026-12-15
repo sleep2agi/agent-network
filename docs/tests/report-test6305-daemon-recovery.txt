@@ -11,11 +11,12 @@ per-run HOME and a private tmux socket. The standalone Dockerfile is the
 clean-build recipe. No host runtime, production Hub or real credentials.
   node_modules/.bin/tsc --noEmit    PASS
   sh tests/test6305-daemon-recovery/run.sh (from agent-network, absolute path)
-  Bundled CLI on Node / local HTTP fixtures    3 passed, 0 failed
+  Bundled CLI on Node / local HTTP fixtures    4 passed, 0 failed
   1. Receiver vs process, in-flight work, explicit stops, shared service,
      foreign host and managed node
   2. Duplicate, unknown field, parent path, symlink, unsupported arguments
   3. Old/partial network reachability data
+  4. V2 GET /api/info must challenge an unauthenticated request with 401
 
 Not exercised here: native macOS, signing, deployment, model execution,
 reboot or a real network outage. A connected stream does not prove task delivery.

@@ -12,12 +12,12 @@ assert.ok(home.startsWith("/tmp/") && process.env.ANET_TMUX_SOCKET === home + "/
 assert.ok(!process.env.TMUX && !process.env.TMUX_PANE && existsSync("/.dockerenv"));
 const cwd = join(home, "host"), cli = join(home, "cli.mjs");
 const nodes = [], sessions = {}, entries = [];
-let count = 0, scope = "network", reachability, foreignAuth = false;
+let authStatus = 401, count = 0, scope = "network", reachability, foreignAuth = false;
 const server = createServer((req,res) => {
   const u = new URL(req.url, "http://localhost");
-  if (u.pathname === "/global/health") {
+  if (u.pathname === "/api/info") {
     foreignAuth ||= !!req.headers.authorization;
-    res.writeHead(401); return res.end();
+    res.writeHead(authStatus); return res.end();
   }
   if (u.searchParams.get("network_id") !== "net" || req.headers.authorization !== "Bearer ntok_fixture_daemon") {
     res.writeHead(403); return res.end();
@@ -104,4 +104,9 @@ test("old, mis-scoped and partial Hub evidence never authorizes launch",async()=
   reachability = {ok:true,scope,network_id:"net",sessions:{},total:2};
   assert.match((await inspect("--only","任务鸽")).out,/Hub/);
   reachability = undefined;
+});
+test("an open V2 endpoint cannot substitute for the required authentication challenge",async()=>{
+  authStatus = 200;
+  assert.match((await inspect("--only","shared")).out,/\[dependency\]/);
+  authStatus = 401;
 });
