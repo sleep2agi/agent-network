@@ -1,6 +1,6 @@
 {
   "name": "@sleep2agi/dsh-anet",
-  "version": "0.1.0-preview.35",
+  "version": "0.1.0-preview.36",
   "description": "DSH (DeepSeek Harness) plugin: expose one or more DSH sessions as Agent Network (anet.sh / CommHub) nodes.",
   "type": "module",
   "main": "./src/plugin.mjs",
