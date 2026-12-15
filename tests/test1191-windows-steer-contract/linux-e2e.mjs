@@ -63,6 +63,7 @@ const env = {
   ANET_TEST751_RPC_LOG: rpcLog,
   ANET_TEST751_COMPLETE_LONG_TURN: completeLongTurn,
   ANET_TEST751_LONG_TURN: "1",
+  ANET_TEST751_MATERIALIZE_ON_CREATE: "1",
   ANET_TEST751_EXPECT_CODEX_HOME: join(project, ".anet", "nodes", alias, "codex-home"),
   ANET_TEST1191_BRIDGE_DELAY_MS: "1500",
   ANET_AGENT_NODE_BIN: exactNodeEntrypoint,
@@ -121,11 +122,13 @@ try {
     const cfg = JSON.parse(readFileSync(nodeConfigPath, "utf8"));
     return cfg.codexThreadId === "thread_windows_e2e" && cfg.codexPendingThread === undefined;
   });
-  await waitUntil("human turn", () => wire().includes("rpc:test/human-turn/start:thread_windows_e2e"));
 
   const globalConfig = JSON.parse(readFileSync(join(userHome, ".anet", "config.json"), "utf8"));
   const userToken = globalConfig.token;
   const networkId = globalConfig.network_id;
+  const { checkFirstReply } = await import(pathToFileURL(join(repo, "tests/test751-codex-copresence-windows/first-reply.mjs")).href);
+  await checkFirstReply({ hub, networkId, alias, owner: ownerAlias, userToken, waitUntil, rpcLog, completeLongTurn });
+  await waitUntil("human turn", () => wire().includes("rpc:test/human-turn/start:thread_windows_e2e"));
   const postTask = async (priority, suffix) => {
     const response = await fetch(`${hub}/api/task`, {
       method: "POST",

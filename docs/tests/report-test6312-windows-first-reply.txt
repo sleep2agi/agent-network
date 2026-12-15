@@ -1,0 +1,29 @@
+ANet 6312  |  Windows Codex co-presence first reply  |  2026-12-15
+
+Scope
+  An idle node receives its first standalone chat request before a human
+  starts the existing long turn. Match network, task ID, exact recipient,
+  terminal status, assistant text and exactly one turn/start addressed to
+  the TUI thread. Reject a prompt echo, another alias or a status alone.
+  Keep the two normal/high steer checks and the final managed stop.
+
+Reproduce on Windows x64 with the existing QA job
+  ./tests/test751-codex-copresence-windows/run.ps1
+  Inspect report-test751-windows.txt for PASS test6312, the two-steer
+  assertion, the resume checks and successful termination. This job uses
+  the real CLI, built bridge, native ConPTY and loopback Hub. The Codex
+  binary and login are test doubles. No user profile or model is needed.
+  PRs changing this suite or either paired package manifest also select
+  this job. The protected real-account workflow is independent.
+
+Portable rehearsal
+  docker build -t anet-first-reply -f tests/test1191-windows-steer-contract/Dockerfile .
+  docker run --rm --init --network none anet-first-reply
+  Locally exercised the Linux baseline in an isolated pre-provisioned
+  Docker image with an ephemeral Hub, HOME, tmux and the source under
+  test. First run rejected the Hub's exact [alias] prefix. The revised
+  check accepted the correctly attributed reply, then two steers matched
+  the existing active turn. Native Windows evidence comes from CI.
+
+This is not evidence of a fresh desktop installation, the embedded CLI,
+browser sign-in, a paid subscription or an actual model response.

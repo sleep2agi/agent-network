@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import pty from "../../agent-network/node_modules/node-pty/lib/index.js";
 import { verifyResumeContinuity, formatVerdict } from "./resume-verdict.mjs";
+import { checkFirstReply } from "./first-reply.mjs";
 
 if (process.platform !== "win32") throw new Error("windows-e2e must run on Windows");
 const repo = resolve(import.meta.dirname, "../..");
@@ -272,7 +273,7 @@ let driven = false;
 let drivePromise;
 let turnStartCountBeforeDashboard = -1;
 const longTurnOutput = await terminal(["node", "start", "windows-picker", "--no-inherit-codex-home"], (_child, output) => {
-  if (driven || !output.includes("FAKE_CODEX_TUI_LONG_TURN_READY")
+  if (driven || !output.includes("FAKE_CODEX_TUI_FIRST_CONTACT_READY")
     || !output.includes("client-health role=tui codex_home=exact remote=exact thread=exact connection=pid-attributed")) return;
   driven = true;
   drivePromise = (async () => {
@@ -307,6 +308,11 @@ const longTurnOutput = await terminal(["node", "start", "windows-picker", "--no-
       throw error;
     });
     console.log(`PASS Hub current health before Dashboard: app_server=ok; native TUI PID attributed; ongoing tui=running; model_auth=${observedHealth.model_auth}`);
+    await checkFirstReply({
+      hub: "http://127.0.0.1:19351", networkId, alias: "windows-picker", owner: "t751",
+      userToken, waitUntil, rpcLog, completeLongTurn,
+    });
+    await waitUntil("human turn after first reply", () => readFileSync(rpcLog, "utf8").includes("rpc:test/human-turn/start:thread_windows_e2e"));
     const beforeWire = readFileSync(rpcLog, "utf8");
     turnStartCountBeforeDashboard = (beforeWire.match(/^rpc:turn\/start(?::|$)/gm) || []).length;
     const normalTask = await postDashboardTask("normal", "a");
@@ -360,6 +366,7 @@ if (
 const managed = JSON.parse(readFileSync(join(project, ".anet", "nodes", "windows-picker", "windows-copresence.json"), "utf8"));
 if (managed.processes.filter((process) => process.role === "bridge").length !== 1) throw new Error("duplicate Windows bridge");
 command(["node", "stop", "windows-picker"]);
+if (existsSync(join(project, ".anet", "nodes", "windows-picker", "windows-copresence.json"))) throw new Error("final stop left managed process record");
 console.log("PASS Windows real bridge receives normal/high SSE during one human turn and steers the same remote/thread/HOME without duplication");
 // #1337 —— 真实 CLI 停止「失败副作用」隔离见证（**纯测试夹具**）：拆到独立模块以便审阅，
 // 且只有 run.ps1 编译出夹具（ANET_TEST1337_SHIM_DIR 存在）时才加载。
