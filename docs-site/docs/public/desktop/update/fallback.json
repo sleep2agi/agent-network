@@ -33,12 +33,14 @@
     {
       "name": "ANet_0.2.736_x64-setup.exe",
       "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.736/ANet_0.2.736_x64-setup.exe",
-      "size": 37363119
+      "size": 37363119,
+      "digest": "sha256:f0423882d50ed7bcfb8d0bb245b3db568e9f5b30193e52bf8b8ad8661f6c15e8"
     },
     {
       "name": "ANet_0.2.736_x64_en-US.msi",
       "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.736/ANet_0.2.736_x64_en-US.msi",
-      "size": 51441664
+      "size": 51441664,
+      "digest": "sha256:3371457023f472b3c8c94fd2d01bfb13068d58e263ee3facb983546fe54be60a"
     },
     {
       "name": "Agent.Network_0.2.736_android-universal.apk",

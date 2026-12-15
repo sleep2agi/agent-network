@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { chromium } from '/browser/node_modules/playwright/index.mjs';
@@ -8,11 +9,14 @@ const asset = (platform, kind, architecture, name, extra = {}) => ({ platform, k
   name, role: 'install', bytes: 123456, version: '99.2.245',
   url: `https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v99.2.245/${name}`,
   mirrorUrl: `https://modelscope.cn/desktop/99.2.245/${name}`, ...extra });
+const sample = Buffer.from('windows-installer-fixture');
 const catalog = { version: '99.2.245', tag: 'desktop-v99.2.245', source: 'desktop-v99.2.245',
   releaseUrl: 'https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v99.2.245',
   publishedAt: '2026-10-11T19:59:10Z', platforms: [
     { id: 'macos', assets: [asset('macos', 'dmg', 'arm64', 'ANet_99.2.245_aarch64.dmg')] },
-    { id: 'windows', assets: [asset('windows', 'nsis', 'x64', 'ANet_99.2.245_x64-setup.exe')] },
+    { id: 'windows', assets: [asset('windows', 'nsis', 'x64', 'ANet_99.2.245_x64-setup.exe', {
+      bytes: sample.length, digest: 'sha256:' + createHash('sha256').update(sample).digest('hex'),
+    })] },
     { id: 'android', assets: [asset('android', 'apk', 'universal', 'agent-network-99.2.245.apk', { url: null,
       mirrorUrl: 'https://modelscope.cn/android/agent-network-99.2.245.apk',
       checksumUrl: 'https://modelscope.cn/android/agent-network-99.2.245.apk.sha256' })] },
@@ -68,6 +72,24 @@ try {
     assert.equal(await page.locator('#android a[href*="github.com"]').count(), 0);
     assert.equal(await page.locator('.download-cli a').count(), 1);
     assert.ok(await page.locator('time').textContent() === '2026-10-11');
+    if (platform === 'windows') {
+      const open = page.locator('.download-recommendation .verify-file');
+      await open.click();
+      const check = page.locator('#download dialog[open]');
+      await check.waitFor({ timeout: 2500 });
+      const uploads = [];
+      page.on('request', r => { if (r.method() !== 'GET') uploads.push(r.method()); });
+      for (const [file, state] of [[Buffer.alloc(sample.length), 'mismatch'], [sample, 'match']]) {
+        await check.locator('input[type=file]').setInputFiles({
+          name: 'download (1).exe', mimeType: 'application/octet-stream', buffer: file,
+        });
+        await check.locator('[data-check=' + state + ']').waitFor({ timeout: 2500 });
+      }
+      assert.equal(uploads.length, 0);
+      await page.keyboard.press('Escape');
+      await check.waitFor({ state: 'hidden' });
+      assert.ok(await open.evaluate(el => el === document.activeElement));
+    }
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     if (process.env.EVIDENCE_DIR && language === 'zh' && platform !== 'windows') {
       await page.screenshot({ path: `${process.env.EVIDENCE_DIR}/${platform}.png`, fullPage: true });

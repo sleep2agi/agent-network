@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { useData, withBase } from 'vitepress'
+import WindowsFileCheck from './WindowsFileCheck.vue'
 import { compareDesktopVersions, parseVersion } from '../../../../api/desktop-update-latest.mjs'
 
 type Asset = {
@@ -15,6 +16,7 @@ type Asset = {
   version?: string
   notesUrl?: string
   checksumUrl?: string
+  digest?: string
 }
 
 type Platform = { id: string; assets: Asset[] }
@@ -311,6 +313,11 @@ const systems = computed(() => labels.value.map(system => {
 const available = computed(() => systems.value.filter(s => s.main))
 const unavailable = computed(() => systems.value.filter(s => !s.main))
 const recommended = computed(() => available.value.find(s => s.id === currentPlatform.value))
+const verifier = ref<InstanceType<typeof WindowsFileCheck>>()
+const checkable = computed(() => catalog.value.platforms.find(s => s.id === 'windows')?.assets.filter(a =>
+  a.role === 'install' && a.version === catalog.value.version && ['nsis', 'msi'].includes(a.kind)
+  && a.bytes && a.bytes > 0 && a.bytes <= 128 * 1024 * 1024 && /^sha256:[0-9a-f]{64}$/.test(a.digest || '')
+  && a.url === `${githubReleases}/download/desktop-v${catalog.value.version}/${a.name}`) || [])
 
 // The published snapshot works on the first paint, even without JavaScript.
 // Refresh in place. A timeout or broken response must never clear the links.
@@ -376,7 +383,10 @@ onMounted(() => {
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
                   {{ zh ? '下载 ' + recommended.name + ' 版' : 'Download for ' + recommended.name }}
                 </a>
-                <p>{{ meta(recommended.main) }}</p>
+                <p>{{ meta(recommended.main) }}
+                  <button v-if="recommended.id === 'windows' && checkable.length" type="button" class="verify-file"
+                    aria-haspopup="dialog" @click="verifier?.open()">{{ t('核对安装包', 'Check file') }}</button>
+                </p>
               </div>
               <a v-if="alternate(recommended.main)" :href="alternate(recommended.main)">
                 {{ t('换 GitHub 下载', 'China mirror') }} ↗
@@ -456,6 +466,8 @@ onMounted(() => {
                 <a v-if="alternate(s.main)" :href="alternate(s.main)">{{ t('GitHub', 'China mirror') }}</a>
                 <a v-for="a in s.others" :key="a.name" :href="primaryUrl(a)" :title="a.name">{{ fileType(a) }} {{ arch(a) }}</a>
                 <a v-if="s.main.checksumUrl" :href="s.main.checksumUrl">SHA256</a>
+                <button v-if="s.id === 'windows' && checkable.length" type="button" class="verify-file"
+                  aria-haspopup="dialog" @click="verifier?.open()">{{ t('核对安装包', 'Check file') }}</button>
                 <a v-if="s.main.notesUrl" :href="s.main.notesUrl">{{ t('更新说明', 'Notes') }}</a>
               </div>
             </div>
@@ -552,6 +564,7 @@ onMounted(() => {
         </section>
       </div>
     </div>
+    <WindowsFileCheck v-if="checkable.length" ref="verifier" :files="checkable" :version="catalog.version" :zh="zh" />
   </main>
 </template>
 
@@ -600,6 +613,9 @@ h1 span { white-space: nowrap; word-spacing: .04em; }
 .pitch > p { max-width: 30em; color: var(--muted); font-size: 16px; line-height: 1.65; text-wrap: pretty; }
 .action { margin-top: 22px; min-height: 76px; font-size: 14px; }
 .action p { margin-top: 10px; font-size: 14px; color: var(--muted); }
+.verify-file { color: var(--link); font: inherit; min-height: 30px; padding: 0; cursor: pointer; }
+.action .verify-file { margin-inline-start: 8px; }
+.verify-file:hover, .verify-file:focus-visible { text-decoration: underline; }
 .row, .primary, .get { display: flex; align-items: center; }
 .row { gap: 8px 20px; flex-wrap: wrap; align-items: flex-start; }
 .row > :not(.primary, .download-recommendation) { display: flex; align-items: center; min-height: 50px; }

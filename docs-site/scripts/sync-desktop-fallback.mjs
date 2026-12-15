@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   PLATFORM_ORDER,
-  apkDigest,
+  installerDigest,
   classifyInstallAsset,
   kindRank,
   publicGithubDownloadUrl,
@@ -38,7 +38,7 @@ export const extractFallbackDownloads = (release) => {
     seen.add(name);
     const entry = { name, url };
     if (typeof asset.size === 'number' && asset.size >= 0) entry.size = asset.size;
-    const digest = apkDigest(asset);
+    const digest = installerDigest(asset, release.tag_name);
     if (digest) entry.digest = digest;
     entries.push(entry);
   }
