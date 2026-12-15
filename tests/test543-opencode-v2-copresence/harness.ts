@@ -224,7 +224,21 @@ try {
     const humanAdmitted = await waitFor(() => stubLog().some(e => e.user === "STUB_DELAY_3 Reply with exactly HUMAN543"), 15_000);
     check("human turn reached model before submitting network turn", humanAdmitted);
     if (!humanAdmitted) throw new Error("human turn was not admitted; refusing to test queue order without its precondition");
+    // A human can start a turn after the node's initial idle check. An early
+    // withdrawal must remove just this prompt, not the human turn or its successor.
+    const priorCap = process.env.OPENCODE_ADMISSION_CAP_MS;
+    try {
+      process.env.OPENCODE_ADMISSION_CAP_MS = "350";
+      const withdrawal = await runtime.submit("Reply with exactly WITHDRAW543", 60_000)
+        .then(() => null, (error) => error);
+      check("native queue honors admission cap before the reply timeout",
+        withdrawal?.phase === "admission" && withdrawal.timeoutMs === 350);
+    } finally {
+      if (priorCap === undefined) delete process.env.OPENCODE_ADMISSION_CAP_MS;
+      else process.env.OPENCODE_ADMISSION_CAP_MS = priorCap;
+    }
     const r2 = await runtime.submit("Reply with exactly NET543B", 60_000);
+    check("withdrawn prompt never reached the model", !stubLog().some(e => e.user.includes("WITHDRAW543")));
     check("queued network turn answered with its own text (not the human's)", r2.replyText === "NET543B", r2.replyText);
     check("human turn answered in the TUI", await waitFor(() => pane().includes("HUMAN543"), 10_000));
     const order = stubLog().map((e) => e.user).filter((u) => /HUMAN543|NET543B/.test(u));

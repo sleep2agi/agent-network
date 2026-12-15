@@ -579,6 +579,46 @@ describe("V2 core against a protocol-shaped fake serve", () => {
     expect(texts.some((t: string) => t.includes("LATE"))).toBe(false);
   });
 
+  test("#6299: native queue uses its own admission cap, and only withdraws the waiting prompt", async () => {
+    const { session } = await open({ OPENCODE_ADMISSION_CAP_MS: "300" });
+    const path = `/api/session/${session.sessionId}/prompt`;
+    // A TUI user can acquire this session after the CLI checks admission.
+    const human = await fake(path, { method: "POST", body: JSON.stringify({ text: "DELAY_1500 human turn", delivery: "queue" }) });
+    expect(human.ok).toBe(true);
+    const seen: string[] = [];
+    const error: any = await session.submit("Reply with exactly MUST_NOT_RUN", 5_000, "peer", {
+      onSubmitted: () => seen.push("submitted"),
+      onConsumed: () => seen.push("consumed"),
+    }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(OpenCodeCopresenceTimeoutError);
+    expect(error.phase).toBe("admission");
+    expect(error.timeoutMs).toBe(300);
+    expect(seen).toEqual(["submitted"]);
+    const state = (await (await fake("/test/state")).json() as any)[session.sessionId];
+    expect(state.inbox).toHaveLength(0);
+    expect(state.entries.map((e: any) => e.text)).toContain("DELAY_1500 human turn");
+    expect(JSON.stringify(state)).not.toContain("MUST_NOT_RUN");
+  });
+
+  test("#6299: the admission cap never limits a consumed turn", async () => {
+    const { session } = await open({ OPENCODE_ADMISSION_CAP_MS: "100" });
+    const reply = await session.submit("DELAY_650 Reply with exactly ACTIVE", 5_000);
+    expect(reply.replyText).toBe("ACTIVE");
+  });
+
+  test("#6299: a refused withdrawal keeps watching the original prompt without replay", async () => {
+    const { session, warnings } = await open({ OPENCODE_ADMISSION_CAP_MS: "200", TEST_REFUSE_WITHDRAWAL: "1" });
+    const human = await fake(`/api/session/${session.sessionId}/prompt`, {
+      method: "POST", body: JSON.stringify({ text: "DELAY_950 human turn", delivery: "queue" }),
+    });
+    expect(human.ok).toBe(true);
+    const reply = await session.submit("Reply with exactly ONCE", 5_000);
+    expect(reply.replyText).toBe("ONCE");
+    expect(warnings.filter(w => w.includes("queue withdrawal unconfirmed"))).toHaveLength(1);
+    const state = (await (await fake("/test/state")).json() as any)[session.sessionId];
+    expect(state.entries.filter((e: any) => e.type === "user" && e.text.includes("ONCE"))).toHaveLength(1);
+  });
+
   test("notify is logged, not thrown (V2 has no TUI toast route) — so the message is acked, not retried forever", async () => {
     const { session, warnings } = await open();
     await session.notify("hello", 1_000, "peer");

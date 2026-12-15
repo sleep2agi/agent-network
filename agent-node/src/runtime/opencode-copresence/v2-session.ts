@@ -87,6 +87,7 @@ import { installV2RegistryPlugin, waitForOpenCodeV2Commhub } from "./v2-readines
 import { removeOpenCodeV2CatalogEndpoint, writeOpenCodeV2CatalogEndpoint } from "../opencode-v2-catalog-endpoint";
 import { createSessionBackgroundControl } from "./session-background";
 import { v2Admission, v2ProgressWindow } from "./v2-progress";
+import { admissionBudgetFor, resolveAdmissionCapMs } from "../opencode-timeout";
 import { createOpenCodeLiveStreamTracker, startOpenCodeSseTap } from "./live-stream";
 
 const USERNAME = "opencode";
@@ -540,11 +541,16 @@ async function readEntriesWithHistorySlice(
   password: string,
   sessionId: string,
   messageId: string,
+  queueDeadline = Infinity,
 ): Promise<V2HistoryReadResult> {
   const newerFirst: OpenCodeV2Entry[] = [];
   let path = `/api/session/${sessionId}/message?order=desc&limit=${HISTORY_PAGE_LIMIT}`;
   for (let page = 0; page < HISTORY_MAX_PAGES; page++) {
-    const body = await fetchOpenCodeJson(url, password, path, {}, historyReadTimeoutMs());
+    // A long history can span many slow pages. Recheck the native inbox
+    // when admission expires, even if this scan hasn't found the prompt.
+    const remaining = queueDeadline - Date.now();
+    if (remaining <= 0) break;
+    const body = await fetchOpenCodeJson(url, password, path, {}, Math.min(historyReadTimeoutMs(), remaining));
     const data: OpenCodeV2Entry[] = Array.isArray(body?.data) ? body.data : [];
     for (let i = 0; i < data.length; i++) {
       const entry = data[i]!;
@@ -1145,6 +1151,9 @@ export async function openVettedOpenCodeV2Copresence(
         const operation = queue.then(async () => {
           if (!session.isRunning) throw new Error("OpenCode copresence server is not running");
           const budgetMs = timeoutMs > 0 ? timeoutMs : 0;
+          const admissionMs = admissionBudgetFor(budgetMs, resolveAdmissionCapMs({
+            env: opts.env.OPENCODE_ADMISSION_CAP_MS ?? process.env.OPENCODE_ADMISSION_CAP_MS,
+          }));
           // Capacity backoff adds its wait back onto this deadline. The sleep
           // sits outside the poll, so it is not a #651-style reply timeout
           // and does not cancel the shared session.
@@ -1214,12 +1223,18 @@ export async function openVettedOpenCodeV2Copresence(
           let misses = 0;
           let readFailures = 0;
           const submittedAt = Date.now();
+          // #6299: a local TUI turn can start between the idle check and POST.
+          // Only the queued message is removable. Never interrupt the session.
+          let queueDeadline = admissionMs > 0 ? submittedAt + admissionMs : Infinity;
+          const withdraw = () => fetchOpenCodeJson(url, password, `/api/session/${sessionId}/inbox/${messageId}`, {
+            method: "DELETE",
+          }, 5_000).then(() => true, () => false);
           while (window.pending()) {
             if (!session.isRunning) throw new Error("OpenCode v2 serve exited while the network turn was pending");
             let after: OpenCodeV2Entry[] | null = null;
             let historySlice: OpenCodeV2Entry[] | null = null;
             try {
-              const read = await readEntriesWithHistorySlice(url, password, sessionId, messageId);
+              const read = await readEntriesWithHistorySlice(url, password, sessionId, messageId, queueDeadline);
               after = read.after;
               historySlice = read.historySlice;
               readFailures = 0;
@@ -1241,6 +1256,7 @@ export async function openVettedOpenCodeV2Copresence(
               misses = 0;
               if (!delivered) {
                 delivered = true;
+                queueDeadline = Infinity;
                 evidence?.onConsumed?.();
               }
               const verdict = openCodeV2TurnVerdict(afterOwnedSteers(after, turn.steers));
@@ -1299,6 +1315,19 @@ export async function openVettedOpenCodeV2Copresence(
               } catch {}
               // 只有**确认读到**才算「见过」；读失败仍然保守当作还在队列（不改原有行为）。
               if (known && queued) everQueued = true;
+              if (Date.now() >= queueDeadline) {
+                // A prompt can leave the inbox between GET and DELETE. Only a
+                // confirmed withdrawal proves it will not run. Otherwise keep
+                // looking for its reply under the existing progress deadline.
+                queueDeadline = known ? Infinity : Date.now() + POLL_INTERVAL_MS;
+                if (known && queued) {
+                  if (await withdraw()) throw new OpenCodeCopresenceTimeoutError("admission", admissionMs);
+                  warn("[opencode-copresence] queue withdrawal unconfirmed; continuing to watch the original prompt");
+                }
+                // The history scan may have stopped mid-page at the deadline.
+                // It cannot count as a second absence of this message.
+                misses = 0;
+              }
               if (!queued) {
                 // Delivered between the two reads, or removed. Two misses in
                 // a row (a full poll apart) means it left the queue unrun.
@@ -1316,14 +1345,13 @@ export async function openVettedOpenCodeV2Copresence(
                 misses = 0;
               }
             }
-            await new Promise((r) => setTimeout(r, historyPollDelayMs(readFailures)));
+            const delay = Math.min(historyPollDelayMs(readFailures), queueDeadline - Date.now());
+            if (delay > 0) await new Promise((r) => setTimeout(r, delay));
           }
           if (!delivered) {
             // Still queued behind a (human) turn: withdraw it so it can never
             // run later with no one waiting for the answer.
-            const withdrawn = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/inbox/${messageId}`, {
-              method: "DELETE",
-            }, 5_000).then(() => true, () => false);
+            const withdrawn = await withdraw();
             warn(`[opencode-copresence] task deadline ${budgetMs}ms reached before delivery; ${withdrawn ? "withdrawn from the queue" : "withdraw FAILED — it may still run"}`);
             throw new OpenCodeCopresenceTimeoutError(withdrawn ? "admission" : "reply", budgetMs);
           }
