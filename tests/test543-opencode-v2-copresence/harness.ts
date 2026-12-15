@@ -16,6 +16,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { openOpenCodeCopresenceRuntime } from "/agent-node-src/src/runtime/opencode-copresence/runtime";
+import { extractTurnResult, readSessionEntries } from "/agent-node-src/src/runtime/opencode-copresence/late-reply-recover";
 import { OPENCODE_V2_BACKEND } from "/agent-node-src/src/runtime/opencode-backend";
 import { OpenCodeProviderError } from "/agent-node-src/src/runtime/opencode-provider-error";
 
@@ -51,9 +52,9 @@ function opencodeProcs(): string[] {
 function pane(): string {
   try { return tmux("capture-pane", "-p", "-t", TUI, "-S", "-300"); } catch { return ""; }
 }
-async function waitFor(pred: () => boolean, ms: number): Promise<boolean> {
+async function waitFor(pred: () => boolean | Promise<boolean>, ms: number): Promise<boolean> {
   const end = Date.now() + ms;
-  while (Date.now() < end) { if (pred()) return true; await sleep(200); }
+  while (Date.now() < end) { if (await pred()) return true; await sleep(200); }
   return pred();
 }
 
@@ -133,11 +134,25 @@ try {
     const second = (await (await fetch(`${base}/api/session`, { method: "POST", headers: auth, body: JSON.stringify({ title: "raw-2", location: { directory: secondWs }, model: { providerID: "stub", id: "stub-model" } }) })).json() as any).data;
     check("one V2 server keeps distinct workspace sessions", second.id !== sid && second.location?.directory === secondWs);
     const before = stubLog().length;
-    await fetch(`${base}/api/session/${sid}/prompt`, { method: "POST", headers: auth, body: JSON.stringify({ text: "Reply with exactly RAW543", delivery: "queue" }) });
+    const enqueue = async (answer: string) => {
+      const response = await fetch(`${base}/api/session/${sid}/prompt`, {
+        method: "POST", headers: auth, body: JSON.stringify({ text: `Reply with exactly ${answer}`, delivery: "queue" }),
+      });
+      return (await response.json() as any).data.id;
+    };
+    const firstId = await enqueue("RAW543");
     await waitFor(() => stubLog().length > before, 20_000);
     const offered = stubLog().at(-1)?.tools ?? [];
     console.log(`tools offered under OPENCODE_PERMISSION deny-all + OPENCODE_PURE=1: ${JSON.stringify(offered)}`);
     check("V2 still offers shell/edit/write/read to the model despite the V1 deny-all env", ["shell", "edit", "write", "read"].every((t) => offered.includes(t)));
+    const laterId = await enqueue("NEXT543");
+    check("recovery returns each user entry's own final text from the same V2 history", await waitFor(async () => {
+      const history = await readSessionEntries(base, env.OPENCODE_PASSWORD, sid);
+      if (!history) return false;
+      const first = extractTurnResult(history, firstId);
+      const later = extractTurnResult(history, laterId);
+      return first.state === "done" && first.text === "RAW543" && later.state === "done" && later.text === "NEXT543";
+    }, 10_000));
     serve.kill("SIGKILL");
     await sleep(300);
   }

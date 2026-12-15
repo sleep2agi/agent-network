@@ -5174,6 +5174,10 @@
   "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#3095 阶段二 读回结果::历史里没有这个 turn（server 重启/被裁剪）：missing —— 要降级成告知丢失": 1,
   "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#3095 阶段二 读回结果::取这个 turn 之后**最后一条** assistant（不是 prompt 回显）": 1,
   "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#3095 阶段二 读回结果::只认 turn 之后的输出，不把更早的答案当成本轮结果": 1,
+  "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#6300 OpenCode restart recovery::newer turns cannot supply the answer, with or without an idle boundary": 1,
+  "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#6300 OpenCode restart recovery::only visible text in a completed answer can be sent": 1,
+  "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#6300 OpenCode restart recovery::partial, failed and non-text output cannot turn an older draft into a success": 1,
+  "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#6300 OpenCode restart recovery::requires a user anchor and verifies explicit parent chains": 1,
   "agent-node/src/runtime/opencode-copresence/late-reply-stall-interrupt.test.ts::late-reply watcher: wedge breaker::history never readable → cannot prove the live turn is ours → no interrupt": 1,
   "agent-node/src/runtime/opencode-copresence/late-reply-stall-interrupt.test.ts::late-reply watcher: wedge breaker::history still moving near window close → no interrupt (slow but alive)": 1,
   "agent-node/src/runtime/opencode-copresence/late-reply-stall-interrupt.test.ts::late-reply watcher: wedge breaker::interrupt failure is logged, never thrown": 1,
@@ -15703,6 +15707,10 @@
   "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#3095 阶段二 读回结果::历史里没有这个 turn（server 重启/被裁剪）：missing —— 要降级成告知丢失",
   "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#3095 阶段二 读回结果::取这个 turn 之后**最后一条** assistant（不是 prompt 回显）",
   "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#3095 阶段二 读回结果::只认 turn 之后的输出，不把更早的答案当成本轮结果",
+  "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#6300 OpenCode restart recovery::newer turns cannot supply the answer, with or without an idle boundary",
+  "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#6300 OpenCode restart recovery::only visible text in a completed answer can be sent",
+  "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#6300 OpenCode restart recovery::partial, failed and non-text output cannot turn an older draft into a success",
+  "agent-node/src/runtime/opencode-copresence/late-reply-recover-3095.test.ts::#6300 OpenCode restart recovery::requires a user anchor and verifies explicit parent chains",
   "agent-node/src/runtime/opencode-copresence/late-reply-stall-interrupt.test.ts::late-reply watcher: wedge breaker::history never readable → cannot prove the live turn is ours → no interrupt",
   "agent-node/src/runtime/opencode-copresence/late-reply-stall-interrupt.test.ts::late-reply watcher: wedge breaker::history still moving near window close → no interrupt (slow but alive)",
   "agent-node/src/runtime/opencode-copresence/late-reply-stall-interrupt.test.ts::late-reply watcher: wedge breaker::interrupt failure is logged, never thrown",
@@ -21058,7 +21066,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "e14f685222ac7a0f97c5849c88ebdaf49416e609",
+  "commit": "048567cb5f229a5039803770e5f00a16c6860fa6",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

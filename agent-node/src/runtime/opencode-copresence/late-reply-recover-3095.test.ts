@@ -48,9 +48,55 @@ describe("#3095 阶段二 读回结果", () => {
 
   test("parts 形状与 content 形状都认（两种历史格式并存）", () => {
     const partsShape: TurnEntry[] = [
+      { role: "idle" },
       { id: "msg_final", role: "assistant", parts: [{ type: "text", text: "从 parts 读到的结果" }] },
       { id: "msg_turn", role: "user" },
     ];
     expect(extractTurnResult(partsShape, "msg_turn")).toEqual({ state: "done", text: "从 parts 读到的结果" });
+  });
+});
+
+describe("#6300 OpenCode restart recovery", () => {
+  const task = { id: "msg_one", type: "user" };
+  const idle = { type: "idle", outcome: "succeeded" };
+  const other = { id: "msg_two", type: "user" };
+  const visible = { type: "text", text: "final" };
+  const final = { type: "assistant", id: "answer", finish: "stop", content: [visible] };
+  const next = { ...final, id: "later", content: [{ type: "text", text: "another turn" }] };
+  const recover = (...rows: TurnEntry[]) => extractTurnResult([...rows, task], task.id);
+
+  test("only visible text in a completed answer can be sent", () => {
+    const mixed = { ...final, content: [
+      { type: "reasoning", text: "private" }, { type: "tool", text: "tool data" },
+      { type: "text", text: "hidden", ignored: true }, { type: "text", text: "added", synthetic: true },
+      visible, { type: "text", text: " answer" },
+    ] };
+    expect(recover(idle, mixed)).toEqual({ state: "done", text: "final answer" });
+    expect(recover(idle, { ...final, content: [{ type: "reasoning", text: "private" }] })).toEqual({ state: "pending" });
+  });
+
+  test("newer turns cannot supply the answer, with or without an idle boundary", () => {
+    expect(recover(idle, next, other, idle, final)).toEqual({ state: "done", text: "final" });
+    expect(recover(idle, next, other, final)).toEqual({ state: "done", text: "final" });
+    expect(recover(idle, next, other)).toEqual({ state: "pending" });
+    expect(recover(idle, next, other, { ...final, finish: "tool-calls" })).toEqual({ state: "pending" });
+    expect(recover(idle, next, idle)).toEqual({ state: "pending" });
+  });
+
+  test("partial, failed and non-text output cannot turn an older draft into a success", () => {
+    const draft = { type: "assistant", content: [visible] };
+    expect(recover(draft)).toEqual({ state: "pending" });
+    expect(recover(final)).toEqual({ state: "pending" });
+    expect(recover({ ...idle, outcome: "failed" }, final)).toEqual({ state: "pending" });
+    expect(recover(idle, { ...final, error: { message: "failed" } })).toEqual({ state: "pending" });
+    expect(recover(idle, { ...final, finish: "tool-calls" })).toEqual({ state: "pending" });
+    expect(recover(idle, { ...final, content: [] }, draft)).toEqual({ state: "pending" });
+  });
+
+  test("requires a user anchor and verifies explicit parent chains", () => {
+    expect(extractTurnResult([idle, final, { ...task, type: "assistant" }], task.id)).toEqual({ state: "missing" });
+    expect(recover(idle, { ...final, parentID: other.id })).toEqual({ state: "pending" });
+    expect(recover(idle, { ...final, parentId: "tool" },
+      { type: "assistant", id: "tool", parentID: task.id, finish: "tool-calls" })).toEqual({ state: "done", text: "final" });
   });
 });

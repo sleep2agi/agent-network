@@ -12327,8 +12327,8 @@ async function recoverLateResult(rec: { sessionId: string; turnId: string }): Pr
         void (async () => {
           // 阶段二：共享 opencode server 仍持有历史时，把那一轮的结果读回来。
           const recovered = await recoverLateResult(rec);
-          const text = recovered ?? `[迟到结果] 节点在等待这一轮期间重启（${rec.armedAt || "时间未知"}），结果没有自动回传。` +
-            `这一轮可能已经在节点 TUI 里跑完，请到该节点查看；如需结果请重发或直接询问节点负责人。`;
+          const text = recovered ?? `[迟到结果] 节点重启后未能确认这条任务的最终答复。` +
+            `任务可能已执行，请先在节点的 OpenCode 会话中核对结果，避免重复操作。`;
           if (recovered) log(`[late-reply] recovered content for ${rec.taskId} from session history`);
           return callCommHub("send_reply", {
             in_reply_to: rec.taskId,
