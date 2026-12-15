@@ -1,0 +1,8 @@
+ANet 6344  Decision plugin, Hub scope
+Docker oven/bun:1.3.14, network none, disposable DB.
+server/scripts/test-aggregate.ts --file=server/src/decision-plugin.test.ts
+3 pass, 57 expects, 0 fail. HTTP install, switch, uninstall, tenant and role checks, group membership, inbox policy, stale answers, typed adapter fixtures.
+Independent disposable DB per file
+hub-catalog-read-http.test.ts  20 pass, 0 fail
+push.test.ts                   27 pass, 0 fail
+Jev and Gemini transport responses were simulated. No live model credentials or production network used.

@@ -444,10 +444,10 @@ export function createNetworkObserverStream(
 
 /** Desktop/user client SSE stream. Keyed by authenticated user_id, not
  *  alias/session, so Desktop does not need to mint a pseudo node token. */
-export function createUserEventStream(networkId: string, userId: string): Response {
+export function createUserEventStream(networkId: string, userId: string, plugins: Record<string, unknown> = {}): Response {
   return createStreamForKey(
     userKey(networkId, userId),
-    { type: "connected", user: true, network_id: networkId, user_id: userId },
+    { ...plugins, type: "connected", user: true, network_id: networkId, user_id: userId },
     { subscriberUserId: userId },
   );
 }
