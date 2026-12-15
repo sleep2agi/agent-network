@@ -11,7 +11,7 @@ import { commhubToolSpecs } from "../src/tools.mjs";
 
 const fast = { heartbeatMs: 60_000, pollMs: 60_000, backoff: { initialMs: 20, maxMs: 80 } };
 
-async function setup({ runTurn, failReplyTimes, ledgerPath } = {}) {
+async function setup({ runTurn, failReplyTimes, ledgerPath, ...nodeOptions } = {}) {
   const hub = await startFakeHub({ failReplyTimes });
   const dir = mkdtempSync(join(tmpdir(), "dsh-commhub-test-"));
   const client = createHubClient({ hub: hub.url, token: hub.token });
@@ -19,6 +19,7 @@ async function setup({ runTurn, failReplyTimes, ledgerPath } = {}) {
   const node = createCommhubNode({
     client, alias: "dsh-a", ledger: createLedger(ledgerPath ?? join(dir, "ledger.json")), ...fast,
     runTurn: runTurn ?? (async (prompt) => { turns.push(prompt); return `answer to: ${prompt}`; }),
+    ...nodeOptions,
   });
   return { hub, node, turns, dir, client, cleanup: async () => { await node.stop(); await hub.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
@@ -33,6 +34,68 @@ test("registers with report_status on start and goes offline on stop", async () 
     assert.match(t.hub.statuses[0].resume_id, /^dsh-/);
     await t.node.stop();
     assert.equal(t.hub.statuses.at(-1).status, "offline");
+  } finally { await t.cleanup(); }
+});
+
+test("report_status includes stable node identity, project dir, model and file capability", async () => {
+  const t = await setup({
+    nodeId: "node_fixed",
+    projectDir: "/work/project",
+    model: "model-a",
+    provider: "provider-a",
+    onRulesFileRequest: async () => ({ path: "", entries: [], total: 0, truncated: false }),
+  });
+  try {
+    await t.node.start();
+    const status = t.hub.statuses[0];
+    assert.equal(status.node_id, "node_fixed");
+    assert.equal(status.project_dir, "/work/project");
+    assert.equal(status.model, "model-a");
+    assert.equal(status.files_capable, true);
+    assert.equal(status.config_snapshot.runtime, "dsh");
+    assert.equal(status.config_snapshot.config_update_capable, false);
+  } finally { await t.cleanup(); }
+});
+
+test("a config_update doorbell is pulled, applied and acked", async () => {
+  const t = await setup({
+    nodeId: "node_fixed",
+    model: "model-a",
+    provider: "provider-a",
+    onConfigUpdate: async (update) => {
+      assert.equal(update.update_id, "cu_test");
+      return { provider: "provider-a", model: "model-b" };
+    },
+  });
+  try {
+    await t.node.start();
+    assert.ok(await waitFor(() => t.hub.sseCount() === 1));
+    t.hub.addConfigUpdate({ update_id: "cu_test", patch: { model: "model-b" }, apply_mode: "restart", base_revision: 0 });
+    assert.ok(await waitFor(() => t.hub.configUpdates.length === 1));
+    assert.equal(t.hub.configUpdates[0].status, "applied");
+    assert.ok(await waitFor(() => t.hub.statuses.some((s) => s.model === "model-b")));
+  } finally { await t.cleanup(); }
+});
+
+test("a rules_file doorbell serves a project folder listing and acks the JSON result", async () => {
+  const t = await setup({
+    nodeId: "node_fixed",
+    projectDir: "/work/project",
+    onRulesFileRequest: async (request) => {
+      assert.equal(request.request_id, "rf_test");
+      assert.equal(request.op, "files_list");
+      return { path: "", entries: [{ name: "README.md", type: "file" }], total: 1, truncated: false };
+    },
+  });
+  try {
+    await t.node.start();
+    assert.ok(await waitFor(() => t.hub.sseCount() === 1));
+    t.hub.addRulesFileRequest({ request_id: "rf_test", op: "files_list", content: "" });
+    assert.ok(await waitFor(() => t.hub.rulesAcks.length === 1));
+    assert.equal(t.hub.rulesAcks[0].status, "done");
+    assert.deepEqual(JSON.parse(t.hub.rulesAcks[0].content), {
+      path: "", entries: [{ name: "README.md", type: "file" }], total: 1, truncated: false,
+    });
   } finally { await t.cleanup(); }
 });
 

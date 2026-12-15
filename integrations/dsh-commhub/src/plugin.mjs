@@ -8,11 +8,13 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import { createHubClient } from "./hub-client.mjs";
 import { createLedger } from "./ledger.mjs";
 import { createCommhubNode } from "./node-loop.mjs";
+import { listNodeFiles, readNodeFile } from "./node-files.mjs";
+import { loadState, saveState } from "./state.mjs";
 import { commhubToolSpecs } from "./tools.mjs";
 import { resolveConfig } from "./config.mjs";
 
 export const name = "commhub";
-export const inject = ["agents", "agentDefaultModel", "sessions", "tools"];
+export const inject = ["agents", "agentDefaultModel", "llm", "sessions", "tools"];
 
 const VERSION = "dsh-commhub@0.1.0-preview.0";
 
@@ -41,11 +43,10 @@ const describe = (v) => {
   try { return JSON.stringify(v).slice(0, 400); } catch { return String(v); }
 };
 
-async function runTurn(ctx, prompt, sessionId) {
-  const selection = ctx.agentDefaultModel.currentSelection();
+async function runTurn(ctx, prompt, sessionId, selection) {
   const { agent } = await ctx.agents.create({
     sessionId: brandString(sessionId),
-    meta: { cwd: process.cwd() },
+    meta: { cwd: selection.projectDir },
     agentOptions: { provider: selection.provider, model: selection.model },
     setup: (agentCtx) => { installModelSelection(agentCtx, { current: selection, assembled: void 0 }); },
   });
@@ -71,6 +72,7 @@ export function apply(ctx, config) {
     return;
   }
   const client = createHubClient({ hub: cfg.hub, token: cfg.token, networkId: cfg.networkId, clientVersion: VERSION });
+  const state = loadState(cfg, ctx.agentDefaultModel.currentSelection());
 
   for (const spec of commhubToolSpecs(client, cfg.alias)) {
     ctx.tools.register(defineTool({
@@ -92,8 +94,40 @@ export function apply(ctx, config) {
 
   const node = createCommhubNode({
     client, alias: cfg.alias, ledger: createLedger(cfg.ledgerPath), log,
+    nodeId: state.nodeId,
+    projectDir: state.projectDir,
+    configPath: state.path,
+    model: state.model,
+    provider: state.provider,
     heartbeatMs: cfg.heartbeatMs, pollMs: cfg.pollMs, turnTimeoutMs: cfg.turnTimeoutMs, version: VERSION,
-    runTurn: (prompt, task) => runTurn(ctx, prompt, `commhub-${task.task_id || task.id}`),
+    runTurn: (prompt, task) => runTurn(ctx, prompt, `commhub-${task.task_id || task.id}`, state),
+    onConfigUpdate: async (update) => {
+      const patch = update?.patch ?? {};
+      if (typeof patch.model !== "string" || !patch.model.trim()) {
+        throw new Error("only model patches are supported by the DSH CommHub plugin");
+      }
+      if (patch.flags && Object.keys(patch.flags).length > 0) {
+        throw new Error("flag patches are not supported by the DSH CommHub plugin");
+      }
+      if (patch.channels !== undefined) {
+        throw new Error("channel patches are not supported by the DSH CommHub plugin");
+      }
+      const model = patch.model.trim();
+      const provider = state.provider;
+      const models = await ctx.llm.listModels(provider);
+      if (!models.some((row) => row.id === model)) {
+        throw new Error(`model ${model} is not available for provider ${provider}`);
+      }
+      await ctx.llm.resolveCallConfig({ provider, model });
+      state.model = model;
+      saveState(state);
+      return { provider, model };
+    },
+    onRulesFileRequest: async (request) => {
+      if (request.op === "files_list") return listNodeFiles(state.projectDir, request.content);
+      if (request.op === "file_read") return readNodeFile(state.projectDir, request.content);
+      throw new Error(`unsupported rules/file op: ${request.op}`);
+    },
   });
 
   ctx.effect(() => {

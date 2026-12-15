@@ -16,7 +16,10 @@ const isTerminalAlready = (err) => /reply_task_terminal|already terminal/i.test(
 
 /**
  * @param {{client: ReturnType<import('./hub-client.mjs').createHubClient>, alias: string,
+ *   nodeId?: string, projectDir?: string, configPath?: string, model?: string, provider?: string,
  *   runTurn: (prompt: string, task: object) => Promise<string>, ledger: ReturnType<import('./ledger.mjs').createLedger>,
+ *   onConfigUpdate?: (update: object) => Promise<{model?: string, provider?: string} | void>,
+ *   onRulesFileRequest?: (request: {request_id: string, op: string, content?: string}) => Promise<object>,
  *   log?: (m: string) => void, heartbeatMs?: number, pollMs?: number, turnTimeoutMs?: number,
  *   backoff?: {initialMs: number, maxMs: number}, version?: string}} opts
  */
@@ -35,14 +38,38 @@ export function createCommhubNode(opts) {
   let drainAgain = false;
   let status = "idle";
   let currentTask;
-  const stats = { connects: 0, drains: 0, replies: 0, failures: 0 };
+  let currentModel = opts.model;
+  let currentProvider = opts.provider;
+  let configQueue = Promise.resolve();
+  let rulesQueue = Promise.resolve();
+  const stats = { connects: 0, drains: 0, replies: 0, failures: 0, configUpdates: 0, fileRequests: 0 };
 
   const heartbeat = (next, task) => {
     if (next) status = next;
     currentTask = task;
     return client.call("report_status", {
-      resume_id: resumeId, alias, status, ...(task ? { task: task.slice(0, 200) } : {}),
-      agent: "dsh", hostname: hostname(), project_dir: process.cwd(), version: opts.version ?? "dsh-commhub",
+      resume_id: resumeId,
+      alias,
+      status,
+      ...(task ? { task: task.slice(0, 200) } : {}),
+      agent: "dsh",
+      hostname: hostname(),
+      project_dir: opts.projectDir ?? process.cwd(),
+      version: opts.version ?? "dsh-commhub",
+      ...(opts.nodeId ? { node_id: opts.nodeId } : {}),
+      ...(opts.configPath ? { config_path: opts.configPath } : {}),
+      ...(currentModel ? { model: currentModel } : {}),
+      config_snapshot: {
+        runtime: "dsh",
+        provider: currentProvider ?? null,
+        model: currentModel ?? null,
+        project_dir: opts.projectDir ?? process.cwd(),
+        config_update_capable: typeof opts.onConfigUpdate === "function",
+        restart_supervised: typeof opts.onConfigUpdate === "function",
+        systemd_supervision: "unknown",
+        dsh_hot_model_capable: typeof opts.onConfigUpdate === "function",
+      },
+      ...(typeof opts.onRulesFileRequest === "function" ? { files_capable: true } : {}),
     }).catch((e) => log(`report_status failed: ${e.message}`));
   };
 
@@ -67,7 +94,7 @@ export function createCommhubNode(opts) {
   async function handleTask(msg) {
     const id = String(msg.task_id || msg.id);
     const seen = ledger.get(id);
-    if (seen?.state === "done") { log(`task ${id.slice(0, 8)} already replied; ack only`); return; }
+    if (seen?.state === "done") { log(`task ${id.slice(0, 8)} already replied, ack only`); return; }
     if (seen?.state === "answered") {
       log(`task ${id.slice(0, 8)} answered earlier but reply not delivered; resending`);
       await sendReply(id, seen.text, seen.status);
@@ -82,7 +109,8 @@ export function createCommhubNode(opts) {
     const content = String(msg.content ?? "");
     log(`task ${id.slice(0, 8)} from ${msg.from_session ?? "?"}: ${content.slice(0, 60)}`);
     await heartbeat("working", content);
-    let text; let replyStatus = "replied";
+    let text;
+    let replyStatus = "replied";
     try {
       text = await withTimeout(runTurn(`[来自 ${msg.from_session ?? "unknown"}] ${content}`, msg), turnTimeoutMs);
       if (!String(text ?? "").trim()) { text = "dsh-commhub: the agent finished without any text answer."; replyStatus = "failed"; }
@@ -124,6 +152,63 @@ export function createCommhubNode(opts) {
     return draining;
   }
 
+  async function handleConfigUpdate() {
+    const out = await client.call("get_config_update", {});
+    const update = out?.update;
+    if (!update) return;
+    if (typeof opts.onConfigUpdate !== "function") {
+      await client.call("ack_config_update", { update_id: update.update_id, status: "rejected", error: "config updates are not supported by this node" });
+      return;
+    }
+    try {
+      const result = await opts.onConfigUpdate(update);
+      if (result?.model) currentModel = result.model;
+      if (result?.provider) currentProvider = result.provider;
+      stats.configUpdates++;
+      await client.call("ack_config_update", { update_id: update.update_id, status: "applied" });
+      await heartbeat("idle");
+      log(`config update ${update.update_id} applied${currentModel ? ` model=${currentModel}` : ""}`);
+    } catch (e) {
+      const error = String(e?.message ?? e).slice(0, 2000);
+      await client.call("ack_config_update", { update_id: update.update_id, status: "rejected", error });
+      log(`config update ${update.update_id} rejected: ${error}`);
+    }
+  }
+
+  function queueConfigUpdate() {
+    if (stopped) return;
+    configQueue = configQueue.then(handleConfigUpdate).catch((e) => log(`config update failed: ${e.message}`));
+  }
+
+  async function handleRulesFileRequest() {
+    const out = await client.call("get_rules_file_request", {});
+    const request = out?.request;
+    if (!request) return;
+    if (typeof opts.onRulesFileRequest !== "function") {
+      await client.call("ack_rules_file_request", { request_id: request.request_id, status: "failed", error: "rules/file requests are not supported by this node" });
+      return;
+    }
+    try {
+      const result = await opts.onRulesFileRequest(request);
+      stats.fileRequests++;
+      await client.call("ack_rules_file_request", {
+        request_id: request.request_id,
+        status: "done",
+        content: JSON.stringify(result),
+      });
+      log(`rules/file request ${request.request_id} (${request.op}) done`);
+    } catch (e) {
+      const error = String(e?.message ?? e).slice(0, 2000);
+      await client.call("ack_rules_file_request", { request_id: request.request_id, status: "failed", error });
+      log(`rules/file request ${request.request_id} (${request.op}) failed: ${error}`);
+    }
+  }
+
+  function queueRulesFileRequest() {
+    if (stopped) return;
+    rulesQueue = rulesQueue.then(handleRulesFileRequest).catch((e) => log(`rules/file request failed: ${e.message}`));
+  }
+
   async function sseLoop() {
     let delay = backoff.initialMs;
     while (!stopped) {
@@ -136,8 +221,14 @@ export function createCommhubNode(opts) {
             log(stats.connects === 1 ? "SSE connected" : "SSE reconnected; re-registering and draining");
             if (stats.connects > 1) void heartbeat();
             void drain();
+            void queueConfigUpdate();
+            void queueRulesFileRequest();
           } else if (ev.type === "new_task" || ev.type === "new_message") {
             void drain();
+          } else if (ev.type === "config_update") {
+            void queueConfigUpdate();
+          } else if (ev.type === "rules_file") {
+            void queueRulesFileRequest();
           }
         }
         if (!stopped) log("SSE stream ended");
@@ -155,6 +246,8 @@ export function createCommhubNode(opts) {
     resumeId,
     stats,
     drain,
+    queueConfigUpdate,
+    queueRulesFileRequest,
     async start() {
       if (!stopped) return;
       stopped = false;
@@ -162,7 +255,9 @@ export function createCommhubNode(opts) {
       timers.push(setInterval(() => void heartbeat(undefined, currentTask), heartbeatMs));
       timers.push(setInterval(() => void drain(), pollMs));
       void sseLoop();
-      log(`node started alias=${alias}`);
+      void queueConfigUpdate();
+      void queueRulesFileRequest();
+      log(`node started alias=${alias}${opts.nodeId ? ` node_id=${opts.nodeId}` : ""}`);
     },
     async stop() {
       if (stopped) return;
@@ -171,6 +266,8 @@ export function createCommhubNode(opts) {
       for (const t of timers) { clearInterval(t); clearTimeout(t); }
       timers = [];
       if (draining) await draining.catch(() => {});
+      await configQueue.catch(() => {});
+      await rulesQueue.catch(() => {});
       await heartbeat("offline");
     },
   };

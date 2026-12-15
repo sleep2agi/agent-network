@@ -37,3 +37,12 @@ test("tokenFile must be private (0600)", () => {
 test("unknown config keys are refused", () => {
   assert.throws(() => resolveConfig({ hubb: "x" }, env), /unknown config key/);
 });
+
+test("nodeId and projectDir are accepted from config or environment", () => {
+  const c = resolveConfig({ nodeId: "node_fixed", projectDir: "/work/project" }, env);
+  assert.equal(c.nodeId, "node_fixed");
+  assert.equal(c.projectDir, "/work/project");
+  const e = resolveConfig({}, { ...env, ANET_NODE_ID: "node_env", ANET_PROJECT_DIR: "/work/env" });
+  assert.equal(e.nodeId, "node_env");
+  assert.equal(e.projectDir, "/work/env");
+});
