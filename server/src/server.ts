@@ -2650,7 +2650,7 @@ return Bun.serve({
       if (!role) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
-      return createUserEventStream(networkId, authCtx.userId, decisionHandshake(networkId));
+      return createUserEventStream(networkId, authCtx.userId, decisionHandshake(networkId, authCtx.userId));
     }
 
     // ── SSE push: Agent 实时接收任务推送 ──

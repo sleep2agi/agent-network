@@ -1,8 +1,10 @@
 ANet 6344  Decision plugin, Hub scope
 Docker oven/bun:1.3.14, network none, disposable DB.
 server/scripts/test-aggregate.ts --file=server/src/decision-plugin.test.ts
-3 pass, 57 expects, 0 fail. HTTP install, switch, uninstall, tenant and role checks, group membership, inbox policy, stale answers, typed adapter fixtures.
+3 pass, 62 expects, 0 fail. HTTP install, switch, uninstall, tenant and role checks, group membership, inbox policy, stale answers, typed adapter fixtures.
 Independent disposable DB per file
 hub-catalog-read-http.test.ts  20 pass, 0 fail
 push.test.ts                   27 pass, 0 fail
+Client smoke with isolated Docker Hub, SSE and local rules
+320 EN light, 390 ZH dark and 1180 ZH light. All four actions returned HTTP 200. Remote disable removed active review and preserved unsent draft. No dispatch, message, or task writes. Uninstall returned installed=false.
 Jev and Gemini transport responses were simulated. No live model credentials or production network used.

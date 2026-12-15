@@ -21,6 +21,8 @@
 
 ## 接口和恢复
 
+用户流握手中的 `decision_access` 只向可用成员标记权限。`admin` 可管理，`member` 可使用已启用的建议。只读用户和旧 Hub 不显示插件入口。`decision_revision` 和 `decision_plugin_changed` 用来撤销过期结果。
+
 复用现有 Hub 服务、启动脚本、TLS 入口和用户事件流，无新进程、端口或 Runtime。建议通过 HTTPS 管理配置。用户令牌调用 `/api/plugins/decisions?network_id=…`。GET 读取状态，PUT 携带当前 revision 执行 install、configure、toggle、uninstall。POST 带版本、场景和用户选择的文字。外部调用另需指定 confirm_engine。变更时立即拒绝旧版本，请求一旦已经到达厂商，停用无法撤回已发出的内容。
 
 数据库表 `network_decision_plugins` 按网络存放独立配置与加密凭据，复用 Hub 的 `ANET_HUB_SECRET_VAULT_KEY`。不向节点分发凭据。灾备需要数据库备份和同一把外部保存的主密钥。不要把密钥写入启动仓库。停用保留配置，卸载删除该网络的插件记录。备份按原有保留策略处理。

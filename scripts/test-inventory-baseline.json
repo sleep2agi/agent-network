@@ -21078,7 +21078,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "74d2cf070cf653ba244f43d2e9037f9ad711b5a0",
+  "commit": "3b7135038fecef6daee041353db1a0643ff85edc",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

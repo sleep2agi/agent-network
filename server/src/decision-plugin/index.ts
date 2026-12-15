@@ -9,10 +9,21 @@ import { candidates } from "./candidates.js";
 import { DecisionError, decide, safeText, scenes, type Scene } from "./engines.js";
 
 export const decisionPluginPath = "/api/plugins/decisions";
-export function decisionHandshake(networkId: string) {
+function accessFor(userId: string, networkId: string) {
+  const role = getUserNetworkRole(userId, networkId);
+  if (isHubAdmin(userId) || role === "owner" || role === "admin") return "admin";
+  return role === "member" ? "member" : null;
+}
+
+// Announce access on the authenticated user stream. Older Hubs and read-only
+// users get no entry points. Config changes never grant management access.
+export function decisionHandshake(networkId: string, userId: string) {
   try {
-    const active = publicState(readInstance(networkId));
-    return active ? { decisions: active } : {};
+    const access = accessFor(userId, networkId);
+    if (!access) return {};
+    const instance = readInstance(networkId);
+    const active = publicState(instance);
+    return { decision_access: access, decision_revision: instance.revision, ...(active ? { decisions: active } : {}) };
   } catch { return {}; } // Optional extension must never break the user stream.
 }
 
@@ -33,9 +44,8 @@ function reserve(networkId: string) {
 
 function checkAccess(p: Principal, body: Record<string, unknown>, scene: Scene) {
   const { networkId, userId } = p;
-  const role = getUserNetworkRole(userId, networkId);
   const projectId = body.project_id;
-  if ((!isHubAdmin(userId) && !["owner", "admin", "member"].includes(role || "")) ||
+  if (!accessFor(userId, networkId) ||
       !isHumanToken(p.tokenId) ||
       (scene === "assignment" && projectId != null && (typeof projectId !== "string" || !canUseProject({ userId }, networkId, projectId))) ||
       (scene === "group" && (typeof body.group_id !== "string" || !memberGroup(networkId, body.group_id, userId)))) {
@@ -77,6 +87,7 @@ async function suggest(p: Principal, body: Record<string, unknown>, deps: Depend
       if (readInstance(networkId).revision !== state.revision) throw new DecisionError("plugin_changed", 409);
       checkAccess(p, body, scene);
     };
+    if (signal.aborted) throw new DecisionError("timed_out", 504);
     const provider = { engine: state.engine, project: current.settings.project, credential: credential(networkId, current) };
     const advice = await decide(provider, { scene, text, evidence, options }, controller.signal, deps.send);
     valid();
@@ -99,9 +110,9 @@ export async function handleDecisions(req: Request, p: Principal, deps: Dependen
     Response.json({ ok: status === 200, network_id: networkId, ...payload }, { status, headers: { "Cache-Control": "no-store" } });
   try {
     if (!isHumanToken(p.tokenId)) throw new DecisionError("user_token_required", 403);
-    const role = getUserNetworkRole(userId, networkId);
-    const admin = isHubAdmin(userId) || role === "owner" || role === "admin";
-    if (!admin && !role) throw new DecisionError("permission_denied", 403);
+    const access = accessFor(userId, networkId);
+    if (!access) throw new DecisionError("permission_denied", 403);
+    const admin = access === "admin";
     if (req.method === "GET") {
       const instance = readInstance(networkId);
       return reply({ admin, active: publicState(instance), ...(admin ? { settings: adminState(instance) } : {}) });
@@ -114,10 +125,11 @@ export async function handleDecisions(req: Request, p: Principal, deps: Dependen
     try { body = JSON.parse(raw); } catch { throw new DecisionError("invalid_input"); }
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new DecisionError("invalid_input");
     if (req.method === "POST") return reply(await suggest(p, body, deps, req.signal));
+    if (accessFor(userId, networkId) !== "admin" || !isHumanToken(p.tokenId)) throw new DecisionError("permission_denied", 403);
     const instance = saveInstance(networkId, body);
     for (const ctrl of pending.get(networkId) ?? []) ctrl.abort();
     const active = publicState(instance);
-    pushUserEventToNetwork(networkId, { type: "decision_plugin_changed", network_id: networkId, decisions: active });
+    pushUserEventToNetwork(networkId, { type: "decision_plugin_changed", network_id: networkId, decision_revision: instance.revision, decisions: active });
     return reply({ admin: true, active, settings: adminState(instance) });
   } catch (error) {
     if (error instanceof DecisionError) return reply({ error: error.code }, error.status);

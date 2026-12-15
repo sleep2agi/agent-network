@@ -38,7 +38,8 @@ beforeAll(() => {
 afterAll(() => server?.stop(true));
 
 test("HTTP install is inert, network admin controls separate switches, off rejects even fresh callers, uninstall erases dedicated secrets", async () => {
-  expect(decisionHandshake(net)).toEqual({});
+  expect(decisionHandshake(net,uid)).toEqual({ decision_access:"admin", decision_revision:null });
+  expect(decisionHandshake(net,"not-in-this-network")).toEqual({});
   const install = { action: "install", revision: null };
   expect((await call("PUT",install,member)).status).toBe(403);
   expect((await call("PUT",install,node)).status).toBe(403);
@@ -51,6 +52,11 @@ test("HTTP install is inert, network admin controls separate switches, off rejec
   expect(skill.active).toBeNull();
   const live = await toggle(skill.settings.revision,true);
   const revision = live.active.revision;
+  expect(decisionHandshake(net,uid)).toEqual({ decision_access:"admin",decision_revision:revision,decisions:live.active });
+  const viewer = register("viewer_decision", "Demo-Pass-6344!");
+  db.run("INSERT INTO network_members(network_id,user_id,role) VALUES(?1,?2,'viewer')", [net,viewer.user!.user_id]);
+  expect(decisionHandshake(net,viewer.user!.user_id)).toEqual({});
+  expect((await call("GET",undefined,viewer.token!)).status).toBe(403);
   const q = { scene:"skill", text:"Android", revision };
   expect((await call("GET",undefined,member)).settings).toBeUndefined();
   expect((await call("POST",q,member)).candidate.id).toBe("skill_test");
@@ -68,7 +74,7 @@ test("HTTP install is inert, network admin controls separate switches, off rejec
   const removed = await call("PUT",{ action:"uninstall",revision:resumed.active.revision });
   expect(removed.settings.installed).toBe(false);
   expect(readInstance(net).credentials).toEqual({});
-  expect(decisionHandshake(net)).toEqual({});
+  expect(decisionHandshake(net,uid)).toEqual({ decision_access:"admin", decision_revision:null });
 });
 
 test("group membership, local matching and independent review; disabling while a vendor is working discards its result", async () => {
