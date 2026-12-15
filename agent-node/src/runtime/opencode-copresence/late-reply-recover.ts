@@ -15,12 +15,19 @@
  */
 import { fetchOpenCodeJson } from "./http.js";
 
+type TurnPart = { type?: string; text?: string; ignored?: boolean; synthetic?: boolean };
+
 export type TurnEntry = {
   id?: string;
   role?: string;
   type?: string;
-  content?: Array<{ type?: string; text?: string }>;
-  parts?: Array<{ type?: string; text?: string }>;
+  content?: TurnPart[];
+  parts?: TurnPart[];
+  parentID?: string;
+  parentId?: string;
+  finish?: string;
+  outcome?: string;
+  error?: unknown;
 };
 
 export type TurnResult =
@@ -34,35 +41,47 @@ function entryRole(entry: TurnEntry): string {
 
 function entryText(entry: TurnEntry): string {
   const parts = entry.content ?? entry.parts ?? [];
+  if (!Array.isArray(parts)) return "";
   let out = "";
   for (const part of parts) {
-    if (part && typeof part.text === "string") out += part.text;
+    if (part?.type === "text" && !part.ignored && !part.synthetic && typeof part.text === "string") {
+      out += part.text;
+    }
   }
   return out.trim();
 }
 
 /**
- * 从「最新的在前」的历史里，取出指定 turn 之后的那条最终回答。
- *
- * 为什么取**最后一条** assistant：实测里同一 turn 之后会出现多条 assistant
- * （先是 prompt 回显，再是最终答案），最终答案在时间序的最后一条。
- *
- * 为什么区分 pending / missing：
- *   · missing  = 历史里根本没有这个 turn ⇒ server 重启过、或历史被裁剪 ⇒ 只能告知丢失
- *   · pending  = turn 在，但后面还没有 assistant 输出 ⇒ 还在跑，应继续等
- * 把两者混成一种，就会把「还在跑」误报成「丢了」。
+ * History is newest first. Walk forward from our user entry to the first
+ * idle or next user, as in the V2 live reader. A restart loses steer IDs,
+ * so ownership cannot extend across another user entry. Never fall back
+ * to an earlier draft when the last assistant entry has no visible reply.
  */
 export function extractTurnResult(entries: readonly TurnEntry[], turnId: string): TurnResult {
-  const index = entries.findIndex((e) => e.id === turnId);
-  if (index < 0) return { state: "missing" };
-  // 最新在前 ⇒ 取 [0, index) 再反转，得到「这个 turn 之后」的时间序
-  const newer = entries.slice(0, index).reverse();
-  const assistantTexts = newer
-    .filter((e) => entryRole(e) === "assistant")
-    .map(entryText)
-    .filter((t) => t.length > 0);
-  const last = assistantTexts.at(-1);
-  if (last) return { state: "done", text: last };
+  const index = entries.findIndex(e => e?.id === turnId);
+  if (!turnId || index < 0 || entryRole(entries[index]) !== "user") return { state: "missing" };
+  const owned = new Set([turnId]);
+  let last: TurnEntry | undefined;
+  for (let i = index - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry || entry.error) return { state: "pending" };
+    const role = entryRole(entry);
+    if (role === "assistant") {
+      const parent = entry.parentID || entry.parentId;
+      if (parent && !owned.has(parent)) return { state: "pending" };
+      if (entry.id) owned.add(entry.id);
+      last = entry;
+      continue;
+    }
+    if (role !== "idle" && role !== "user") continue;
+    if (!last || (role === "idle" && entry.outcome && entry.outcome !== "succeeded")) break;
+    // Older role/parts histories lack finish. Require their own idle marker.
+    const legacyIdle = last.role === "assistant" && !last.finish && role === "idle";
+    if (last.finish !== "stop" && !legacyIdle) break;
+    const text = entryText(last);
+    if (text) return { state: "done", text };
+    break;
+  }
   return { state: "pending" };
 }
 
