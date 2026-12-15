@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { extractFallbackDownloads } from './sync-desktop-fallback.mjs';
 import {
   catalogFromRelease,
+  catalogFromManifest,
   catalogFromUrls,
   classifyInstallAsset,
   modelscopeMirrorUrl,
@@ -258,3 +259,19 @@ for (const url of [undefined, apk.browser_download_url.replace('sleep2agi', 'oth
 }
 console.log('matched Android APK, static fallback and independent channel isolation: checks passed');
 console.log('independent Android channel + architecture: checks passed');
+
+const win = release('desktop-v0.2.245', ['ANet_0.2.245_x64-setup.exe', 'ANet_0.2.245_x64_en-US.msi']);
+for (const a of win.assets.slice(1)) a.digest = 'sha256:' + 'A'.repeat(64);
+const winDigests = candidate => {
+  const live = catalogFromRelease(candidate, '0.2.245');
+  const snapshot = catalogFromManifest({ version: '0.2.245', downloads: extractFallbackDownloads(candidate) });
+  return [live, snapshot.platforms.find(p => p.id === 'windows').assets].map(items => items.map(a => a.digest));
+};
+for (const values of winDigests(win)) assert.deepEqual(values, Array(2).fill('sha256:' + 'a'.repeat(64)));
+for (const patch of [{ digest: undefined }, { digest: 'sha256:invalid' }, { size: 0 },
+  { browser_download_url: win.assets[1].browser_download_url.replace('sleep2agi', 'other') },
+  { browser_download_url: win.assets[1].browser_download_url.replace('desktop-v0.2.245', 'desktop-v0.2.244') }]) {
+  const stale = { ...win, assets: [win.assets[0], { ...win.assets[1], ...patch }] };
+  for (const values of winDigests(stale)) assert.deepEqual(values, [undefined]);
+}
+console.log('Windows installer digests for the matching GitHub release and fallback passed');

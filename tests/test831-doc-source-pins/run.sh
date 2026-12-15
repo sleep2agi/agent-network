@@ -315,7 +315,9 @@ broken=$(printf '%s' "$out" | sed -nE 's/^broken_pins=([0-9]+)$/\1/p')
 #   CI 先红("预期扫 134 …,实际 139")才按实际值抬。
 # 2026-12-14 PR #4263 新增 docs-site/docs/.vitepress/theme/LazyMermaid.ts。
 # git 与 Docker 都扫描 140 个文件。仍是 3 个唯一锚点、12 次引用、0 个失效。
-[[ "$files" -eq 140 ]] || fail "预期扫 140 个文档文件(= git ls-files 的结果),实际 $files"
+# 2026-12-15 PR #4326 新增 docs-site/docs/.vitepress/theme/components/WindowsFileCheck.vue。
+# git ls-files 和 Docker 都扫描 141 个文件。新组件没有源码行号锚点。
+[[ "$files" -eq 141 ]] || fail "预期扫 141 个文档文件(= git ls-files 的结果),实际 $files"
 # #2097: dashboard.md 中英两处 logAudit 行号链接改为文件 + 函数定位。
 # 同一个 db.ts pin 减 1，两处引用减 2；没有减少扫描文件或放宽基线。
 # 登录会话 PR:api/rest.md 中英两处 `auth.ts:209-199`(#L209)行号链接改为 `auth.ts login()` 函数定位 ——

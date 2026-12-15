@@ -64,18 +64,24 @@ export const modelscopeMirrorUrl = (version, filename) => {
   return `${MIRROR_ROOT}/${version}/${filename}`;
 };
 
-// Only an attached APK with an explicit GitHub SHA-256 can corroborate
-// the independent Android channel. Never infer identity from a tag alone.
-export const apkDigest = (asset) => typeof asset?.digest === 'string'
-  && /^sha256:[0-9a-f]{64}$/i.test(asset.digest) && classifyInstallAsset(asset.name)?.kind === 'apk'
-  ? asset.digest.toLowerCase() : null;
+// Only carry published digests. A guessed URL has no integrity metadata.
+export const installerDigest = (asset, tag) => {
+  if (typeof asset?.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/i.test(asset.digest)) return null;
+  const kind = classifyInstallAsset(asset.name)?.kind;
+  if (kind === 'apk') return asset.digest.toLowerCase();
+  if (!['nsis', 'msi'].includes(kind) || !SAFE_FILENAME.test(asset.name)
+    || typeof tag !== 'string' || !tag.startsWith('desktop-v') || !VERSION_TEXT.test(tag.slice(9))
+    || !Number.isSafeInteger(asset.size) || asset.size < 1
+    || asset.browser_download_url !== `https://github.com/sleep2agi/agent-network-app/releases/download/${tag}/${asset.name}`) return null;
+  return asset.digest.toLowerCase();
+};
 
 const assetRecord = (releaseTag, version, asset) => {
   const classified = classifyInstallAsset(asset?.name);
   if (!classified) return null;
   const filename = String(asset.name).split('/').pop();
   const attached = publicGithubDownloadUrl(asset.browser_download_url);
-  const digest = attached && apkDigest(asset);
+  const digest = attached && installerDigest(asset, releaseTag);
   const direct = attached
     || publicGithubDownloadUrl(
       `https://github.com/sleep2agi/agent-network-app/releases/download/${releaseTag}/${filename}`,
