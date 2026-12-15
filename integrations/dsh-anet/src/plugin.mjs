@@ -24,7 +24,7 @@ export { attachmentCandidates, collectAttachments };
 export const name = "anet";
 export const inject = ["agents", "agentDefaultModel", "llm", "sessions", "tools", "attachments"];
 
-const VERSION = "dsh-anet@0.1.0-preview.35";
+const VERSION = "dsh-anet@0.1.0-preview.36";
 
 function agentSetup(ctx, node) {
   const fallback = ctx.agentDefaultModel.currentSelection();
@@ -39,18 +39,33 @@ function agentSetup(ctx, node) {
   };
 }
 
+const snapshotHeader = (entry) => entry?.header ?? entry ?? {};
+
 async function ensureAgent(ctx, node) {
   const live = ctx.agents.get(node.sessionId);
   if (live !== undefined) { await live.whenIdle(); return live; }
   const { agentOptions, setup } = agentSetup(ctx, node);
   const persistence = ctx.get("sessionPersistence");
-  let stored;
-  if (persistence !== undefined) {
-    try { stored = (await persistence.list()).find((header) => header.id === node.sessionId); } catch { /* no persistence yet */ }
+  const storedExists = async () => {
+    if (persistence === undefined) return false;
+    try {
+      const stat = await persistence.stat?.(node.sessionId);
+      if (stat !== undefined && stat !== null) return true;
+    } catch { /* fall through to list */ }
+    try {
+      const snapshots = await persistence.list();
+      return snapshots.some((entry) => snapshotHeader(entry).id === node.sessionId);
+    } catch { return false; }
+  };
+  let handle;
+  try {
+    handle = (await storedExists())
+      ? await ctx.agents.resume({ resumeSessionId: node.sessionId, agentOptions, setup })
+      : await ctx.agents.create({ sessionId: node.sessionId, meta: { cwd: node.projectDir }, agentOptions, setup });
+  } catch (error) {
+    if (!/already exists/i.test(String(error?.message ?? error))) throw error;
+    handle = await ctx.agents.resume({ resumeSessionId: node.sessionId, agentOptions, setup });
   }
-  const handle = stored !== undefined
-    ? await ctx.agents.resume({ resumeSessionId: node.sessionId, agentOptions, setup })
-    : await ctx.agents.create({ sessionId: node.sessionId, meta: { cwd: node.projectDir }, agentOptions, setup });
   await handle.agent.whenIdle();
   return handle.agent;
 }
@@ -274,7 +289,7 @@ export function apply(ctx, config) {
     }
     const persistence = ctx.get("sessionPersistence");
     if (persistence !== undefined) {
-      try { for (const header of await persistence.list()) add(header.cwd ?? header.meta?.cwd); } catch { /* no sessions yet */ }
+      try { for (const entry of await persistence.list()) { const header = snapshotHeader(entry); add(header.cwd ?? header.meta?.cwd); } } catch { /* no sessions yet */ }
     }
     add(process.cwd(), "当前目录");
     const projects = [...seen.values()].slice(0, 50);
@@ -302,7 +317,8 @@ export function apply(ctx, config) {
     const sessions = [];
     if (persistence !== undefined) {
       try {
-        for (const header of await persistence.list()) {
+        for (const entry of await persistence.list()) {
+          const header = snapshotHeader(entry);
           sessions.push({ id: header.id, cwd: header.cwd ?? header.meta?.cwd ?? "", createdAt: header.createdAt ?? null });
         }
       } catch { /* no persisted sessions */ }
