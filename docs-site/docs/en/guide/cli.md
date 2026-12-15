@@ -569,6 +569,8 @@ After saving, check the target node’s application receipt and send a task to v
 
 ### Stop and restart
 
+On macOS and Linux, run [`anet daemon recover <name> [--only <alias>]`](/en/deploy/daemon#local-recovery) for a read-only check across projects.
+
 From the daemon’s working directory, run `anet daemon list` to see local configurations and creation capabilities. Use `anet node ls` to check process status, `anet node stop <name>` to stop, and `anet daemon restart <name>` to restart.
 
 ::: warning Changing an existing daemon

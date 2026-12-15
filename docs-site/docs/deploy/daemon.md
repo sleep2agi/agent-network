@@ -373,6 +373,37 @@ ls <workdir>/.anet/nodes/        # 它管得到的就是这里面的节点
 把 `default_workdir_root` 改到别处之前，先确认开机拉起的方式覆盖得到新位置。
 :::
 
+## 断网或重启后检查本机节点 {#local-recovery}
+
+用原来的 macOS 或 Linux 用户登录，进入 daemon 的项目目录。先运行 `anet daemon recover --help` 确认当前 CLI 支持。以名为 `desk` 的 daemon 为例，创建仅本人可读写的 `.anet/nodes/desk/recovery.json`（权限 `0600`）。节点 ID 取各自本机 `config.json` 中的 `node_id`，工作目录相对当前用户的主目录填写。清单和凭据都不要提交到 Git。
+
+```json
+{
+  "version": 1,
+  "daemon_node_id": "n_desk",
+  "nodes": [
+    { "alias": "review", "node_id": "n_review", "workdir": "projects/review" }
+  ]
+}
+```
+
+```bash
+anet daemon recover desk
+anet daemon recover desk --only review
+```
+
+命令只读清单里指定的节点。支持同一主机、Hub、网络下手动启动的 Antigravity ACP 和 OpenCode V2 共享服务共存节点。项目路径须归本人所有，不能经过符号链接，节点目录名与别名一致。OpenCode 需要原会话和能访问的本机共享服务。
+
+| 结果 | 接下来怎么做 |
+| --- | --- |
+| `connected` | Hub 有接收连接。再发一条小任务验证实际执行。 |
+| `connection_missing` | 进程或终端仍在，但没有接收连接。先看日志和正在运行的 agent-node 版本，避免重复启动。升级 daemon 不会替换已运行的节点。 |
+| `missing` | 有上次运行记录，找不到进程和接收连接。 |
+| `stopped` | 本机或 Hub 主动停止过，保持停止。 |
+| 其他 | 核查任务是否还在执行、网络、原目录、身份与共享服务。待核查时退出码为 1，参数错误为 2。 |
+
+移走清单即可撤销配置。检查不改端口、反向代理和登录启动项。换机时从加密备份恢复项目的私有状态、凭据和共享服务数据，或重新注册并核对 ID。
+
 ## 升级与重启 {#restart}
 
 daemon 是常驻进程，升级 npm 包不会影响已经在运行的进程。升级后必须重启：

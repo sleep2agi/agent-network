@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased · Local node recovery check {#daemon-recovery}
+
+Run [`anet daemon recover`](/en/deploy/daemon#local-recovery) to check which local nodes still have a receiver after a network interruption. The check preserves explicit stops and existing sessions.
+
 ## Unreleased · OpenCode V2 steering {#opencode-steer}
 
 In a shared terminal, the sender can update a running task and receive the revised answer on the original task. If the turn has ended, the node reports a missed update and leaves the session idle.

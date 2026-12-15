@@ -22,6 +22,7 @@ import { readScopedNodeEnv } from '../src/shared/scoped-secret-env.js';
 import { runDaemonProviderApply } from '../src/daemon-provider-apply-command.js';
 import { runDaemonProviderInitialize } from '../src/daemon-provider-initialize.js';
 import { stoppedReceiptAtStart, isHubStopped } from "../src/stopped-receipt.js";
+import { runDaemonRecovery } from "../src/daemon-recover.js";
 import { formatScrubbedEnvLine, scrubInheritedSessionIdentityEnv } from "../src/daemon-inherited-env.js";
 import { dirname, isAbsolute, join, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -5255,6 +5256,7 @@ Daemon (host_supervisor — required by the dashboard's node-creation wizard):
   anet daemon up [name]                                   Create + start a daemon (one-shot, default: "daemon")
   anet daemon init <name>                                 Create a host_supervisor node config
   anet daemon start <name>                                Start an existing daemon
+  anet daemon recover <name> [--only <alias>]             Check listed local nodes (read-only)
   anet daemon list                                        List locally-configured daemons
   anet daemon provider list <name>                        Read daemon-scoped Provider configuration (no secrets)
   anet daemon provider put <name> --revision N            Save private Provider JSON from stdin (not runtime apply)
@@ -12100,6 +12102,7 @@ Subcommands:
   restart <name>       stop then start (daemon 是长驻进程,换包/改配置都要重启才生效)
   up [<name>]          init + start one-shot (default name: "${DAEMON_DEFAULT_NAME}")
   list                 List locally-configured daemon nodes
+  recover <name>       Check local nodes in recovery.json (read-only)
   adopt <alias>        Plan adoption from this workdir (--yes to request; --all supported)
   unadopt <alias>      Plan binding revocation (--yes to apply, never stops node)
   adopted             List active adopted nodes (run from the daemon workdir)
@@ -12136,6 +12139,13 @@ Run \`anet hub start\` first if you don't yet have a CommHub.`);
       const code = ['list', 'set', 'unset'].includes(secretArgs[0] ?? '')
         ? runDaemonSecretCli(secretArgs, { nodesDir: nodesDir(), readInput: readPrivate, print: console.log })
         : runDaemonSecret(secretArgs, { nodesDir: nodesDir(), readInput: readPrivate, print: console.log });
+      if (code === 2) markUsageError(); else if (code) markFailed();
+      break;
+    }
+    case "recover": {
+      const code = await runDaemonRecovery(args.slice(2), {
+        print: console.log, birth: processBirth,
+      });
       if (code === 2) markUsageError(); else if (code) markFailed();
       break;
     }
