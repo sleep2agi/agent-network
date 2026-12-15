@@ -1,5 +1,6 @@
 // #6305. A local allow-list is the only source of launch targets. Hub records
 // can veto a start, never supply a command, a project directory or credentials.
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
@@ -21,6 +22,8 @@ type Registered = {
 };
 type Snapshot = { nodes: Registered[]; sessions: Record<string, number> };
 type Deps = {
+  argv: (alias: string) => string[];
+  bridgeInstalled: () => boolean;
   print: (line: string) => void;
   birth: (pid: number) => string | null;
 };
@@ -58,12 +61,13 @@ function readList(dir: string, daemon: Profile): Entry[] {
   const path = join(dir, "recovery.json");
   owned(path, false, true);
   const list = JSON.parse(readFileSync(path, "utf8"));
-  if (list.version !== 1 || list.daemon_node_id !== daemon.node_id || !Array.isArray(list.nodes)
+  if (Object.keys(list).some(k => !["version", "daemon_node_id", "nodes"].includes(k))
+    || list.version !== 1 || list.daemon_node_id !== daemon.node_id || !Array.isArray(list.nodes)
     || list.nodes.length < 1 || list.nodes.length > 128) throw Error("bad list");
   const names = new Set([daemon.node_name]), ids = new Set([daemon.node_id]);
   for (const n of list.nodes) {
     if (!nameOK(n.alias) || !idOK(n.node_id) || names.has(n.alias) || ids.has(n.node_id)
-      || typeof n.workdir !== "string" || /[\\\x00-\x1f]/.test(n.workdir)
+      || typeof n.workdir !== "string" || /[\\#;\x00-\x1f]/.test(n.workdir)
       || n.workdir.split("/").some((p: string) => !p || p === ".." || p === ".")
       || Object.keys(n).some(k => !["alias", "node_id", "workdir"].includes(k))) throw Error("bad entry");
     names.add(n.alias); ids.add(n.node_id);
@@ -99,9 +103,29 @@ function optionalFile(path: string) {
   catch (e: any) { if (e.code === "ENOENT") return ""; throw e; }
 }
 
+// Compare again inside the normal node lifecycle lock. A new stop, another
+// generation, or a profile change while the launcher was queued cancels it.
+export function recoveryStamp(dir: string): string {
+  const p = config(dir);
+  const owner = optionalFile(join(dir, ".lifecycle-owner.json"));
+  const data = owner && JSON.parse(owner);
+  if (isHubStopped(dir, p.node_id) || !data || data.schema !== 1 || data.state !== "starting" || !data.generation) {
+    throw Error("not previously running");
+  }
+  return createHash("sha256").update(dir).update(owner).update(optionalFile(join(dir, ".pid"))).update(readFileSync(join(dir, "config.json"))).digest("hex");
+}
+
+function recoveryEnv() {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ["HOME","PATH","USER","LOGNAME","LANG","LC_CTYPE","TMPDIR","SHELL","ANET_TMUX_SOCKET","TMUX_TMPDIR"]) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
 function hasSession(alias: string) {
   const result = spawnSyncTmux(tmuxListArgs(["-N", "list-sessions"], ["#{session_name}"]), {
-    encoding: "utf8", timeout: 3000, env: { ...process.env, LC_ALL: "C" },
+    encoding: "utf8", timeout: 3000, env: { ...recoveryEnv(), LC_ALL: "C" },
   });
   if (result.status !== 0) {
     if (!result.error && /no server running|No such file or directory/.test(String(result.stderr))) return false;
@@ -132,6 +156,17 @@ async function sharedServerAvailable(profile: Profile) {
   } catch { return false; }
 }
 
+function launch(alias: string, cwd: string, stamp: string, shared: boolean, deps: Deps) {
+  // tmux may already hold the environment of another node. Use a clean env,
+  // no shell, no arbitrary CLI arguments, no profile tokens in argv.
+  const env = recoveryEnv();
+  const vars = Object.entries(env).map(([k,v]) => k + "=" + v);
+  const r = spawnSyncTmux(["-u", "new-session", "-d", "-s", shared ? alias + "-桥" : alias, "-c", cwd,
+    "/usr/bin/env", "-i", ...vars, "ANET_RECOVERY_STAMP=" + stamp, ...deps.argv(alias)],
+    { stdio: "ignore", env, timeout: 5000 });
+  return r.status === 0;
+}
+
 function assess(n: Entry, home: string, daemon: Profile, hub: Snapshot, deps: Deps) {
   const cwd = join(home, n.workdir), dir = nodeDir(home, cwd, n.alias);
   const p = config(dir);
@@ -157,7 +192,7 @@ function assess(n: Entry, home: string, daemon: Profile, hub: Snapshot, deps: De
     return { state: "connection_missing" } as const;
   }
   if (owner?.schema !== 1 || owner.state !== "starting" || !owner.generation || !owner.processes?.length) return { state: "unknown" } as const;
-  return { state: "missing", shared, profile: p } as const;
+  return { state: "missing", shared, profile: p, cwd, stamp: recoveryStamp(dir) } as const;
 }
 
 const messages = {
@@ -169,14 +204,20 @@ const messages = {
   mismatch: "身份、目录、托管状态或运行时不匹配，跳过",
   unknown: "本机配置、上次运行记录或 tmux 状态不可核实，跳过",
   dependency: "请先恢复 OpenCode V2 共享服务并核对原会话配置",
+  no_bridge: "找不到已安装的 agent-node，请先核对 CLI 配套版本和路径",
+  pending: "已发起启动，接收连接待确认。请稍后再次检查",
+  changed: "检查期间状态发生变化，跳过",
+  failed: "无法发起启动，请检查本机 tmux",
   busy: "Hub 仍记录任务执行中，请核对上次任务",
   unavailable: "无法确认 Hub 状态，跳过",
 };
 
 export async function runDaemonRecovery(args: string[], deps: Deps): Promise<number> {
   const [name, ...opts] = args;
+  const apply = opts[0] === "--apply";
+  if (apply) opts.shift();
   if (process.platform === "win32" || !nameOK(name) || (opts.length && (opts.length !== 2 || opts[0] !== "--only" || !nameOK(opts[1])))) {
-    deps.print("Usage: anet daemon recover <name> [--only <alias>] (macOS/Linux)");
+    deps.print("Usage: anet daemon recover <name> [--apply] [--only <alias>] (macOS/Linux)");
     return 2;
   }
   let home: string, dir: string, daemon: Profile, entries: Entry[];
@@ -191,7 +232,7 @@ export async function runDaemonRecovery(args: string[], deps: Deps): Promise<num
     deps.print("请在 daemon 的原项目目录核对 config.json 和 recovery.json、权限与所选节点。");
     return 1;
   }
-  deps.print("只读检查 · 不会启停节点");
+  deps.print(apply ? "仅补起已确认缺失的节点" : "只读检查 · 确认后可加 --apply");
   let hub: Snapshot;
   try { hub = await snapshot(daemon, dir); }
   catch { deps.print("无法确认 Hub、网络或 daemon 身份，未启动节点。"); return 1; }
@@ -207,11 +248,18 @@ export async function runDaemonRecovery(args: string[], deps: Deps): Promise<num
         if (!["idle", "offline", "error"].includes(row.status) || row.process_in_flight_count > 0) return "busy";
       } catch { return "unavailable"; }
       if (initial.shared && !await sharedServerAvailable(initial.profile)) return "dependency";
-      return "missing";
+      if (!apply) return "missing";
+      if (!deps.bridgeInstalled()) return "no_bridge";
+      try { hub = await snapshot(daemon, dir); } catch { return "unavailable"; }
+      const fresh = assess(n, home, daemon, hub, deps);
+      if (fresh.state !== "missing") return fresh.state;
+      if (fresh.stamp !== initial.stamp || !readList(dir, daemon).some(row =>
+        row.alias === n.alias && row.node_id === n.node_id && row.workdir === n.workdir)) return "changed";
+      return launch(n.alias, fresh.cwd, fresh.stamp, fresh.shared, deps) ? "pending" : "failed";
     }
     const state = await inspect().catch(() => "unknown" as const);
     deps.print(n.alias + "  [" + state + "] " + messages[state]);
-    if (state !== "connected" && state !== "stopped" && state !== "missing") result = 1;
+    if (state !== "connected" && state !== "stopped" && (apply || state !== "missing")) result = 1;
   }
   return result;
 }

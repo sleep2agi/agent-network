@@ -467,10 +467,11 @@ Human login required.`,
 
 List local adopted entries with an active Hub binding. Run from the daemon
 workdir with a human login. Does not modify nodes or bindings.`,
-  "daemon recover": `Usage: anet daemon recover <name> [--only <alias>]
+  "daemon recover": `Usage: anet daemon recover <name> [--apply] [--only <alias>]
 
 Check .anet/nodes/<name>/recovery.json in the daemon project (macOS/Linux).
-Read-only. Checks AGY and shared OpenCode V2 bridges. Never starts or stops nodes.`,
+Default is read-only. --apply starts missing AGY or shared OpenCode V2 bridges.
+Active processes and explicit stops are preserved. Run again to verify reception.`,
   "daemon init": `Usage: anet daemon init <name> [--force] [--allow-secret KEY]...
 
 Create a host_supervisor daemon node config. --force overwrites a non-daemon

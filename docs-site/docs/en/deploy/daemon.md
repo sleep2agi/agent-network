@@ -430,6 +430,17 @@ The command reads the list only. It checks local manual Antigravity ACP and shar
 - `missing` means the previous run is recorded but the process and receiver are absent. `stopped` preserves explicit stops.
 - For other states, check running tasks, Hub reachability, original project ownership, node identity and shared service availability. The check exits 1 for unresolved states, 2 for usage errors.
 
+### Restore one missing bridge
+
+A preflight is the default. After checking the list, start with one previously running node. Omit `--only review` to include every approved entry.
+
+```bash
+anet daemon recover desk --apply --only review
+anet daemon recover desk --only review
+```
+
+The launcher checks local state and Hub again and uses the same CLI from the original directory. It needs an installed agent-node and tmux. Shared V2 resumes its bridge with the saved session, leaving the shared service and terminal UI alone. An explicit stop, an in-flight task or an existing process prevents a second launch. `pending` exits 1 until you confirm the receiver in a new check. To undo an unwanted launch, use `anet node stop review` in the node project.
+
 To revert, remove the list from use. No port, reverse proxy or startup setting changes. Restore private project state, credentials and shared service data from encrypted backups, or enroll again and recheck IDs.
 
 ## Upgrading and restarting {#restart}
