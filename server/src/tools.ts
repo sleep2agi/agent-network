@@ -996,10 +996,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     "Report status; returns inbox_count.",
     {
       resume_id: z.string().min(1).max(200).describe("Session UUID"),
-      alias: z.string().min(1).max(200).describe("Alias"),
+      alias: z.string().min(1).max(200),
       status: z.enum(["working", "idle", "blocked", "error", "waiting_input", "offline"]),
-      task: z.string().max(TASK_CONTENT_MAX).optional().describe("Task"),
-      output: z.string().max(50000).optional().describe("Output"),
+      task: z.string().max(TASK_CONTENT_MAX).optional(),
+      task_id: z.string().max(200).optional().catch(""),
+      output: z.string().max(50000).optional(),
       score: z.number().min(0).max(10).optional().describe("Self-score 1-10"),
       progress: z.number().min(0).max(100).optional().describe("Progress 0-100"),
       server: z.string().max(200).optional().describe("Server"),
@@ -1398,7 +1399,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // instead of rejecting the whole report (see node-health-store.ts).
       health: nodeHealthSchema,
     },
-    async ({ resume_id, alias, status, task, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
+    async ({ resume_id, alias, status, task, task_id: activeTaskId, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
       const effectiveNetId = getNetworkId(netId);
       const sessionNetId = effectiveNetId ?? "default";
       if (!callerTokenIsNetwork || !enforceNetworkId) {
@@ -1752,36 +1753,40 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // V2: sync tasks table — report_status(working) → tasks.running
       if (status === "working" && task) {
         try {
-          const runParams: any[] = [effectiveAlias, task];
-          let runSql = `UPDATE tasks SET status = 'running', started_at = datetime('now')
-             WHERE to_name = ?1 AND status IN ('delivered', 'acked') AND content = ?2`;
-          runSql = addScope(runSql, runParams, effectiveNetId);
-          const runResult = db.run(runSql, runParams);
-          if (runResult.changes > 0) {
-            // Find task_id for logging + lightweight #5998 stage SSE (reusing this single query)
-            const findParams: any[] = [effectiveAlias, task];
-            let findSql = "SELECT task_id, from_name, to_name, runtime_submitted_at, consumed_at FROM tasks WHERE to_name = ?1 AND content = ?2 AND status = 'running'";
-            findSql = addScope(findSql, findParams, effectiveNetId);
-            findSql += " ORDER BY started_at DESC LIMIT 1";
-            const t = db.get<{
-              task_id: string;
-              from_name: string;
-              to_name: string;
-              runtime_submitted_at: string | null;
-              consumed_at: string | null;
-            }>(findSql, ...findParams);
-            if (t) {
-              logTaskEvent(t.task_id, null, "running", effectiveAlias);
-              pushTaskStageEvent({
-                networkId: effectiveNetId,
-                taskId: t.task_id,
-                from: t.from_name,
-                to: t.to_name,
-                status: "running",
-                runtimeSubmittedAt: t.runtime_submitted_at,
-                consumedAt: t.consumed_at,
-              });
-            }
+          // #6296 A heartbeat can repeat the same text as a later queued message.
+          // Count running rows too. An ambiguous legacy report is session-only.
+          // Constrain selection, transition and event identity in one statement.
+          const params = [sessionNetId, effectiveAlias, task];
+          if (activeTaskId !== undefined) params.push(activeTaskId);
+          const t = db.get<{
+            task_id: string;
+            from_name: string;
+            to_name: string;
+            runtime_submitted_at: string | null;
+            consumed_at: string | null;
+          }>(
+            `UPDATE tasks SET status = 'running', started_at = datetime('now')
+               WHERE status IN ('delivered', 'acked') AND task_id = (
+                 SELECT MIN(task_id) FROM tasks
+                 WHERE network_id = ?1 AND to_name = ?2 AND content = ?3
+                   AND status IN ('delivered', 'acked', 'running')
+                   ${activeTaskId !== undefined ? "AND task_id = ?4" : ""}
+                 HAVING COUNT(*) = 1
+               )
+               RETURNING task_id, from_name, to_name, runtime_submitted_at, consumed_at`,
+            ...params,
+          );
+          if (t) {
+            logTaskEvent(t.task_id, null, "running", effectiveAlias);
+            pushTaskStageEvent({
+              networkId: effectiveNetId,
+              taskId: t.task_id,
+              from: t.from_name,
+              to: t.to_name,
+              status: "running",
+              runtimeSubmittedAt: t.runtime_submitted_at,
+              consumedAt: t.consumed_at,
+            });
           }
         } catch {}
       }
@@ -1886,9 +1891,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           let matchSql = `SELECT task_id FROM tasks WHERE to_name = ?1 AND content = ?2
              AND status IN ('delivered', 'acked', 'running')`;
           matchSql = addScope(matchSql, matchParams, effectiveNetId);
-          matchSql += " ORDER BY created_at DESC LIMIT 1";
-          const match = db.get<{ task_id: string }>(matchSql, ...matchParams);
-          if (match) {
+          // A completion described only by text must not close the newest queued copy.
+          const matches = db.all<{ task_id: string }>(matchSql + " LIMIT 2", ...matchParams);
+          if (matches.length === 1) {
+            const match = matches[0];
             const matchUpdateParams: any[] = [result.slice(0, 4000), match.task_id];
             let matchUpdateSql = "UPDATE tasks SET status = 'replied', result = ?1, completed_at = datetime('now') WHERE task_id = ?2";
             matchUpdateSql = addScope(matchUpdateSql, matchUpdateParams, effectiveNetId);

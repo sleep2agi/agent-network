@@ -1,0 +1,32 @@
+ANet #6296   Repeated messages and task identity
+2026-12-15   Base e14f685222ac7a0f97c5849c88ebdaf49416e609
+
+Reproduction
+  In the real HTTP task queue fixture, send a message, report working, then
+  send the same body with a different client_request_id. Repeat the first
+  heartbeat. The old Hub sets started_at on the second delivery. Two open
+  deliveries sharing a body also both start on one legacy working report.
+  Both regression cases failed on the base with status running.
+
+Verification in isolated Docker containers, Bun 1.3.14, network disabled
+  Run each server file separately with a fresh COMMHUB_DB under /tmp.
+  bun test server/src/<name>.test.ts
+    task-queue-ahead-http 11, task-stage-sse 9, task-orphan-http 9,
+    task-consumption 17, task-queue-expiry-6246 11, node-permissions-http 57,
+    tool-audience-http 13, tools-list-json-schema 3, mcp-context-cost-http 5,
+    task-idempotency-mcp 5, task-stale-open-http 7, scheduled-run-terminal 9.
+  The new cases cover repeated heartbeats, a completion by text, exact IDs,
+  a missing or stale ID, wrong body, other node and same alias on another
+  network. Task events stay scoped to the selected row.
+  Node tools/list 65,506 bytes, below the unchanged 65,550 byte budget.
+  agent-node build passed. heartbeat-jitter.test.ts passed 4/4.
+  The test668 Grok and Claude scenario passed with real Hub and agent-node
+  processes and fake model binaries. No external calls or production inputs.
+  Inventory updated with both new test cases.
+
+Compatibility
+  Older Hubs ignore the optional field. Older nodes still work on a new Hub
+  when their entire task body uniquely matches one open delivery. Runtime
+  submission and consumption are independent evidence tied to task IDs.
+  No changes to existing task rows, delivery order or retry policy are
+  applied at startup. This fixture does not establish a production rollout.
