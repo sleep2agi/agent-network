@@ -187,6 +187,31 @@ export const catalogFromManifest = (manifest) => {
   };
 };
 
+// A new GitHub release can precede the mirror upload. Check each candidate
+// independently so a missing DMG does not disable a working Windows mirror.
+// Run on the server and at static build time, never in the visitor's browser.
+export const checkDownloadMirrors = async (catalog, fetchImpl = fetch) => {
+  const signal = AbortSignal.timeout(2500);
+  const checked = structuredClone(catalog);
+  const assets = checked.platforms.flatMap(p => p.assets);
+  await Promise.all(assets.map(async asset => {
+    const url = asset.mirrorUrl;
+    if (!url) return;
+    asset.mirrorUrl = null;
+    if (url !== modelscopeMirrorUrl(catalog.version, asset.name)
+      || !Number.isSafeInteger(asset.bytes) || asset.bytes < 1) return;
+    try {
+      const response = await fetchImpl(url, { method: 'HEAD', signal });
+      if (response.status === 200 && response.headers.get('content-length') === String(asset.bytes)) {
+        asset.mirrorUrl = url;
+      }
+    } catch {
+      // Keep the GitHub installer available on mirror timeout or network error.
+    }
+  }));
+  return checked;
+};
+
 const resolveDesktopCatalog = async (fetchImpl = fetch) => {
   try {
     const releases = await fetchJson(fetchImpl, DESKTOP_RELEASES_URL, GITHUB_JSON_HEADERS);
@@ -238,7 +263,8 @@ export const resolveAndroidDownload = async (fetchImpl = fetch) => {
 
 export const resolveDesktopDownloads = async (fetchImpl = fetch) => {
   const [catalog, android] = await Promise.all([
-    resolveDesktopCatalog(fetchImpl), resolveAndroidDownload(fetchImpl),
+    resolveDesktopCatalog(fetchImpl).then(catalog => checkDownloadMirrors(catalog, fetchImpl)),
+    resolveAndroidDownload(fetchImpl),
   ]);
   if (android) {
     const platform = catalog.platforms.find((entry) => entry.id === 'android');

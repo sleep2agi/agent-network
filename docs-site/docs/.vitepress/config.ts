@@ -1,8 +1,11 @@
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitepress'
 import { withMermaid } from 'vitepress-plugin-mermaid'
-import { catalogFromManifest } from '../../api/desktop-downloads.mjs'
+import { catalogFromManifest, checkDownloadMirrors } from '../../api/desktop-downloads.mjs'
 import fallback from '../public/desktop/update/fallback.json'
+
+// Both languages use the same verified links, including when the API is down.
+let downloadSnapshot: ReturnType<typeof checkDownloadMirrors> | undefined
 
 export default withMermaid(defineConfig({
   title: 'Agent Network',
@@ -30,10 +33,11 @@ export default withMermaid(defineConfig({
   // 首页(zh / en)的标语只写在 frontmatter 的 hero.text 一处(#567):<title> 后缀、meta description
   // 和 og / twitter 标签都从 hero.text(标语)+ hero.tagline(副标题)派生,换标语只改 index.md 那一行。
   // 同时支持使用自定义布局的中英文首页。
-  transformPageData(pageData) {
+  async transformPageData(pageData) {
     const fm = pageData.frontmatter
     if (/^(en\/)?download\.md$/.test(pageData.relativePath)) {
-      fm.downloadCatalog = catalogFromManifest(fallback)
+      downloadSnapshot ??= checkDownloadMirrors(catalogFromManifest(fallback))
+      fm.downloadCatalog = await downloadSnapshot
     }
     if ((fm.layout !== 'home' && !fm.agentHome) || !fm.hero?.text) return
     const slogan = String(fm.hero.text)

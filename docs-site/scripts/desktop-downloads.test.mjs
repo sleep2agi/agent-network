@@ -5,6 +5,7 @@ import {
   catalogFromRelease,
   catalogFromManifest,
   catalogFromUrls,
+  checkDownloadMirrors,
   classifyInstallAsset,
   modelscopeMirrorUrl,
   publicGithubDownloadUrl,
@@ -94,8 +95,16 @@ assert.equal(withLinux.find((asset) => asset.kind === 'ipa').mirrorUrl, null);
 assert.ok(withLinux.find((asset) => asset.kind === 'deb').mirrorUrl?.endsWith('/0.2.228/Agent.Network_0.2.228_amd64.deb'));
 
 const calls = [];
-const dynamicFetch = async (url) => {
+const dynamicFetch = async (url, options) => {
   calls.push(url);
+  if (url.includes('/desktop/')) {
+    assert.equal(options.method, 'HEAD');
+    assert.ok(options.signal instanceof AbortSignal);
+    if (url.endsWith('.dmg')) return new Response(null, { status: 404 });
+    if (url.endsWith('.msi')) throw new DOMException('mirror timeout', 'TimeoutError');
+    if (url.endsWith('.apk')) return new Response(null, { headers: { 'content-length': '1' } });
+    return new Response(null, { headers: { 'content-length': String(published.assets[3].size) } });
+  }
   return { ok: true, json: async () => [draft, published, release('mobile-v9.0.0', ['Agent.Network_9.0.0_aarch64.dmg'])] };
 };
 const dynamic = await resolveDesktopDownloads(dynamicFetch);
@@ -103,7 +112,11 @@ assert.equal(dynamic.source, 'desktop-v0.2.226');
 assert.equal(dynamic.version, '0.2.226');
 assert.equal(dynamic.platforms.find((platform) => platform.id === 'linux').assets.length, 0);
 assert.equal(dynamic.platforms.find((platform) => platform.id === 'macos').assets[0].name, 'Agent.Network_0.2.226_aarch64.dmg');
-assert.equal(calls.length, 2); // desktop release + independent Android channel
+assert.equal(calls.length, 6); // release + independent Android channel + four installer HEADs
+const liveInstallers = dynamic.platforms.flatMap(p => p.assets);
+assert.ok(liveInstallers.every(a => a.url.startsWith('https://github.com/')));
+assert.deepEqual(liveInstallers.filter(a => a.mirrorUrl).map(a => a.kind), ['nsis']);
+assert.equal(calls.some(url => url.endsWith('tar.gz')), false);
 
 const legacyFallbackManifest = {
   version: '0.2.33-3',
@@ -173,7 +186,12 @@ const fallbackManifestWithDownloads = {
     },
   ],
 };
-const fallbackWithDownloadsFetch = async (url) => {
+const fallbackWithDownloadsFetch = async (url, options) => {
+  if (String(url).includes('/desktop/0.2.654/')) {
+    assert.equal(options.method, 'HEAD');
+    const file = fallbackManifestWithDownloads.downloads.find(a => url.endsWith('/' + a.name));
+    return new Response(null, { headers: { 'content-length': String(file.size) } });
+  }
   if (String(url).includes('/releases?')) return { ok: false, status: 502 };
   if (String(url).includes('/android/')) return { ok: false, status: 404 };
   assert.match(String(url), /fallback\.json$/);
@@ -199,6 +217,17 @@ const fallbackWinAssets = fallbackWithDownloads.platforms.find((platform) => pla
 assert.deepEqual(fallbackWinAssets.map((asset) => asset.kind), ['nsis', 'msi']);
 assert.equal(fallbackWinAssets[0].bytes, 36631452);
 assert.equal(fallbackWinAssets[1].bytes, 50565120);
+
+// A static build without mirror access must still ship usable first-paint links.
+const snapshot = catalogFromManifest(fallbackManifestWithDownloads);
+const offline = await checkDownloadMirrors(snapshot, async () => { throw new Error('offline'); });
+const links = offline.platforms.flatMap(p => p.assets);
+assert.ok(links.length >= 3 && links.every(a => a.mirrorUrl === null && a.url.startsWith('https://github.com/')));
+const recovered = await checkDownloadMirrors(snapshot, fallbackWithDownloadsFetch);
+assert.deepEqual(recovered.platforms, fallbackWithDownloads.platforms);
+const noSize = await checkDownloadMirrors(snapshot, async () => new Response(null));
+assert.deepEqual(noSize, offline);
+console.log('missing, late, mismatched and confirmed mirrors + offline snapshot: checks passed');
 
 const handlerSource = fs.readFileSync(new URL('../api/desktop-downloads.mjs', import.meta.url), 'utf8');
 assert.match(handlerSource, /selectDesktopRelease/);
