@@ -7345,6 +7345,9 @@
   "server/src/db-timestamp.test.ts::parseDbTimestampMs::is unaffected by a non-UTC host timezone (child process TZ=Asia/Shanghai)": 1,
   "server/src/db-timestamp.test.ts::parseDbTimestampMs::keeps explicit-offset timestamps intact": 1,
   "server/src/db-timestamp.test.ts::parseDbTimestampMs::treats a naive SQLite timestamp as UTC": 1,
+  "server/src/decision-plugin.test.ts::HTTP install is inert, network admin controls separate switches, off rejects even fresh callers, uninstall erases dedicated secrets": 1,
+  "server/src/decision-plugin.test.ts::Jev and Gemini use separate typed endpoints; uncertain and invented choices cannot select a target": 1,
+  "server/src/decision-plugin.test.ts::group membership, local matching and independent review; disabling while a vendor is working discards its result": 1,
   "server/src/delivered-without-push.test.ts::f015d9d6 症状① — delivered 置位与实际推送不同步::对照：目标 1 分钟前还活跃 ⇒ 订阅者收到 new_task": 1,
   "server/src/delivered-without-push.test.ts::f015d9d6 症状① — delivered 置位与实际推送不同步::活性判据的输入 last_seen_at 只由 report_status 刷新 —— 发送方不刷新它": 1,
   "server/src/delivered-without-push.test.ts::f015d9d6 症状① — delivered 置位与实际推送不同步::真的没有订阅者时，tasks 行仍写 delivered —— 本 PR 刻意不改，记录在案": 1,
@@ -17881,6 +17884,9 @@
   "server/src/db-timestamp.test.ts::parseDbTimestampMs::is unaffected by a non-UTC host timezone (child process TZ=Asia/Shanghai)",
   "server/src/db-timestamp.test.ts::parseDbTimestampMs::keeps explicit-offset timestamps intact",
   "server/src/db-timestamp.test.ts::parseDbTimestampMs::treats a naive SQLite timestamp as UTC",
+  "server/src/decision-plugin.test.ts::HTTP install is inert, network admin controls separate switches, off rejects even fresh callers, uninstall erases dedicated secrets",
+  "server/src/decision-plugin.test.ts::Jev and Gemini use separate typed endpoints; uncertain and invented choices cannot select a target",
+  "server/src/decision-plugin.test.ts::group membership, local matching and independent review; disabling while a vendor is working discards its result",
   "server/src/delivered-without-push.test.ts::f015d9d6 症状① — delivered 置位与实际推送不同步::对照：目标 1 分钟前还活跃 ⇒ 订阅者收到 new_task",
   "server/src/delivered-without-push.test.ts::f015d9d6 症状① — delivered 置位与实际推送不同步::活性判据的输入 last_seen_at 只由 report_status 刷新 —— 发送方不刷新它",
   "server/src/delivered-without-push.test.ts::f015d9d6 症状① — delivered 置位与实际推送不同步::真的没有订阅者时，tasks 行仍写 delivered —— 本 PR 刻意不改，记录在案",
@@ -21072,7 +21078,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "048567cb5f229a5039803770e5f00a16c6860fa6",
+  "commit": "3b7135038fecef6daee041353db1a0643ff85edc",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

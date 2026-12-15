@@ -55,7 +55,11 @@ export function vaultStatusForBoot(): { configured: boolean; tablesHaveData: boo
       const r4 = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM network_storage_configs WHERE ciphertext_b64 != ''");
       r4Count = r4?.n || 0;
     } catch { /* table may not exist in older fixtures */ }
-    tablesHaveData = (r1?.n || 0) > 0 || (r2?.n || 0) > 0 || r3Count > 0 || r4Count > 0;
+    let decisionKeys = 0;
+    try {
+      decisionKeys = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM network_decision_plugins WHERE credentials <> '{}'")?.n || 0;
+    } catch { /* optional plugin absent */ }
+    tablesHaveData = (r1?.n || 0) > 0 || (r2?.n || 0) > 0 || r3Count > 0 || r4Count > 0 || decisionKeys > 0;
   } catch { /* tables may not exist yet */ }
   return {
     configured,

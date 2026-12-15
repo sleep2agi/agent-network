@@ -1,5 +1,9 @@
 # 更新日志
 
+## 未发布 · 决策助手实验插件 {#decision-plugin}
+
+网络管理员可按需安装、启用和卸载决策助手，分别开关任务选人、群聊找人、技能推荐和结果复核。默认全关。可先试本地关键词匹配，也可配置 Jev 或 Gemini Decision 2。建议仅在主动请求时生成，停用后保留原来的手选流程。
+
 ## 未发布 · 本机节点恢复检查 {#daemon-recovery}
 
 断网后，在 daemon 的项目里运行 [`anet daemon recover`](/deploy/daemon#local-recovery)，可区分已有接收连接、进程还在但接收中断、主动停止和进程缺失。默认只检查，确认后可用 `--apply --only <别名>` 补起缺失的进程。

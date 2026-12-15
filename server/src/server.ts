@@ -59,6 +59,7 @@ import { inboxAtIsoUtc, inboxScope, inboxCrossNetworkRejected, inboxNetworkFilte
 import { canListOpencodeSessions } from "./opencode-session-access.js";
 import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
+import { decisionHandshake, decisionPluginPath, handleDecisions } from "./decision-plugin/index.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
 import { createSecretGrants, createSecretGrantsBatch, deleteNetworkSecretWithGrants, extractSecretBrokerCapability, grantCountsByVaultKey, leaseBrokerSecretsForNode, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, updateSecretGroup, updateSecretMeta, vaultGrantUnsupportedReason, verifyAckBrokerGrantsForNode, type SecretBrokerCapability } from "./secret-grants.js";
@@ -2649,7 +2650,7 @@ return Bun.serve({
       if (!role) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
-      return createUserEventStream(networkId, authCtx.userId);
+      return createUserEventStream(networkId, authCtx.userId, decisionHandshake(networkId, authCtx.userId));
     }
 
     // ── SSE push: Agent 实时接收任务推送 ──
@@ -5254,6 +5255,14 @@ return Bun.serve({
         returned: tokens.length,
         tokens,
       }));
+    }
+
+    // The optional decision plugin has its own lifecycle and no send/dispatch hooks.
+    if (url.pathname === decisionPluginPath) {
+      if (!restAuth?.userId || restAuth.networkId || restAuth.isNodeChild || !requestToken(req)?.startsWith("utok_")) return userTokenRequired(req);
+      const networkId = singleNetworkId(restScope);
+      if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      return withCors(req, await handleDecisions(req, { networkId, userId: restAuth.userId, tokenId: restAuth.tokenId }));
     }
 
     // ── #1473 (#909): read-only Hub catalogs for the desktop client ──
