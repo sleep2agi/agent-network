@@ -15,12 +15,13 @@
 import { promises as dns } from "node:dns";
 import type { LookupAddress } from "node:dns";
 import { request as httpsRequest } from "node:https";
-import type { LookupFunction } from "node:net";
+import { isIP, type LookupFunction } from "node:net";
 import { Agent, request as undiciRequest } from "undici";
 import {
   isForbiddenIp,
   isLoopbackHost,
   validateBaseUrl,
+  validateHubProviderProbeBaseUrl,
   ProbeValidationError,
 } from "../shared/probe-host-allowlist.js";
 
@@ -155,6 +156,7 @@ async function discardProbeResponseBody(body: any): Promise<void> {
 async function requestWithPinnedNodeHttps(
   probeReq: ProbeReq,
   lookup: LookupFunction,
+  signal = AbortSignal.timeout(30_000),
 ): Promise<number> {
   const target = new URL(probeReq.url);
   return await new Promise<number>((resolve, reject) => {
@@ -170,7 +172,7 @@ async function requestWithPinnedNodeHttps(
       rejectUnauthorized: true,
       minVersion: "TLSv1.2",
       agent: false,
-      signal: AbortSignal.timeout(30_000),
+      signal,
     }, (response) => {
       const status = response.statusCode || 0;
       response.resume();
@@ -314,8 +316,58 @@ export function classifyProbeResponse(
   return { probe_id: probeId, status, raw_status_code: code, latency_ms: latencyMs };
 }
 
+// A reachability request is a different operation from a credentialed model
+// probe. It has no headers, model, user data, configurable path or redirect.
+export async function probeProviderOrigin(
+  origin: string, probeId: string,
+  resolveHost: ProbeHostResolver = hostname => dns.lookup(hostname, { all: true }),
+  transport = requestWithPinnedNodeHttps,
+  signal = AbortSignal.timeout(8_000),
+): Promise<ProbeAckPayload> {
+  const start = Date.now();
+  const elapsed = () => Math.max(0, Math.min(Date.now() - start, 60_000));
+  const fail = (status: ProbeStatus) => ({ probe_id: probeId, status, latency_ms: elapsed() });
+  let host: string;
+  try {
+    const url = validateHubProviderProbeBaseUrl(origin);
+    if (origin !== url.origin || isLoopbackHost(url.hostname)) return fail("probe_target_forbidden");
+    host = url.hostname;
+  } catch { return fail("probe_target_forbidden"); }
+  try { assertSecureTlsEnv(); } catch { return fail("tls_error"); }
+
+  let abort: () => void;
+  const timedOut = new Promise<never>((_, reject) => {
+    abort = () => reject(new Error("timeout"));
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    if (signal.aborted) return fail("timeout");
+    const addresses = await Promise.race([resolveHost(host), timedOut]);
+    if (!addresses.length) return fail("network_error");
+    // Do not inherit the legacy dev-only loopback opt-in. Require global unicast
+    // IPv6 and refuse mixed answer sets before opening a socket.
+    if (addresses.some(({ address, family }) =>
+      (family !== 4 && family !== 6) || isIP(address) !== family || isForbiddenIp(address)
+      || (family === 6 && !/^[23][0-9a-f]{3}:/i.test(address))
+    )) return fail("probe_resolve_unsafe_ip");
+    if (signal.aborted) return fail("timeout");
+    const status = await Promise.race([
+      transport({ url: origin + "/", init: { method: "HEAD" } }, createPinnedLookup(host, addresses), signal),
+      timedOut,
+    ]);
+    if (!Number.isInteger(status) || status < 100 || status > 599) return fail("network_error");
+    return classifyProbeResponse({ resp: { status } as Response, errorKind: null }, probeId, elapsed());
+  } catch (error) {
+    if (signal.aborted || /timeout|abort|timedout/i.test(String(error))) return fail("timeout");
+    return fail(/cert|tls|ssl|handshake/i.test(String(error)) ? "tls_error" : "network_error");
+  } finally {
+    signal.removeEventListener("abort", abort!);
+  }
+}
+
 // ── SSE doorbell handler ───────────────────────────────────────────
 export interface ProbeDaemonDeps {
+  checkOrigin?: typeof probeProviderOrigin;
   callCommHub: (tool: string, args: Record<string, unknown>) => Promise<any>;
   log: (msg: string) => void;
   warn: (msg: string) => void;
@@ -327,6 +379,13 @@ export async function handleProbeDoorbell(
 ): Promise<void> {
   const { probe_id } = event;
   const req: any = await deps.callCommHub("get_probe_request", { probe_id });
+  if (probe_id.startsWith("reach_") || req?.kind === "provider_reachability_v1") {
+    if (!probe_id.startsWith("reach_") || req?.ok !== true || req.kind !== "provider_reachability_v1"
+      || req.probe_id !== probe_id || typeof req.origin !== "string" || Object.keys(req).length !== 4) return;
+    const ack = await (deps.checkOrigin ?? probeProviderOrigin)(req.origin, probe_id);
+    await deps.callCommHub("ack_probe_request", { ...ack });
+    return;
+  }
   if (!req?.ok || !req.vendor || !req.base_url || !req.api_key) {
     deps.warn(`[probe] get_probe_request failed: ${req?.error || "unknown"}`);
     // Don't ack — hub sweeper will mark timeout

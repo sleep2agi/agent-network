@@ -4,6 +4,7 @@ import {
   classifyProbeResponse,
   createPinnedLookup,
   handleProbeDoorbell,
+  probeProviderOrigin,
   safelyFetchProbe,
 } from "./probe-daemon.js";
 
@@ -242,5 +243,69 @@ describe("handleProbeDoorbell — daemon validateBaseUrl re-check (compromised-h
     const ackCall = calls.find(c => c.tool === "ack_probe_request");
     expect(ackCall).toBeUndefined();
     expect(warns.some(w => /get_probe_request failed/.test(w))).toBe(true);
+  });
+});
+
+describe("#6363 keyless daemon reachability", () => {
+  const origin = "https://dashscope.aliyuncs.com";
+  const id = "reach_fixture";
+  const resolver = async () => [{ address: "93.184.216.34", family: 4 }];
+  test("only supervisors advertise this operation", async () => {
+    const { buildConfigSnapshot } = await import("./config-apply.js");
+    const snapshot = (role: string) => buildConfigSnapshot({ role }, true, 1).daemon_capabilities;
+    expect(snapshot("host_supervisor")?.provider_reachability).toBe("provider_reachability_v1");
+    expect(snapshot("worker")?.provider_reachability).toBeUndefined();
+  });
+  test("keyless HEAD, pinned DNS, no redirect or model request, reports HTTP even on 403", async () => {
+    const calls: any[] = [];
+    const acks: any[] = [];
+    await handleProbeDoorbell({ probe_id: id }, {
+      log: () => {}, warn: () => {},
+      callCommHub: async (tool, args) => {
+        if (tool === "get_probe_request") return { ok: true, kind: "provider_reachability_v1", origin, probe_id: id };
+        expect(tool).toBe("ack_probe_request");
+        acks.push(args);
+      },
+      checkOrigin: (url, key) => probeProviderOrigin(url, key, resolver, async (req, lookup, signal) => {
+        calls.push(req);
+        expect(signal?.aborted).toBe(false);
+        expect(await callPinnedLookup(lookup, "dashscope.aliyuncs.com", { all: true })).toEqual([null, await resolver()]);
+        return 403;
+      }),
+    });
+    expect(calls).toEqual([{ url: origin + "/", init: { method: "HEAD" } }]);
+    expect(acks).toEqual([{ probe_id: id, status: "auth_fail", raw_status_code: 403, latency_ms: expect.any(Number) }]);
+    const moved = await probeProviderOrigin(origin, id, resolver, async () => 302);
+    expect(moved.raw_status_code).toBe(302);
+  });
+  test("rejects unapproved origins and mixed private answers before transport", async () => {
+    let calls = 0;
+    const request = async () => { calls++; return 200; };
+    for (const url of [origin + "/models", origin + "?data=x", "https://example.org", "http://dashscope.aliyuncs.com"]) {
+      expect((await probeProviderOrigin(url, id, resolver, request)).status).toBe("probe_target_forbidden");
+    }
+    for (const address of ["127.0.0.1", "10.1.2.3", "fdce::2", "::ffff:7f00:1"]) {
+      const mixed = async () => [...await resolver(), { address, family: address.includes(":") ? 6 : 4 }];
+      expect((await probeProviderOrigin(origin, id, mixed, request)).status).toBe("probe_resolve_unsafe_ip");
+    }
+    expect(calls).toBe(0);
+  });
+  test("bounds DNS, separates TLS and timeout, never falls back to credential probes", async () => {
+    const c = new AbortController();
+    const waiting = probeProviderOrigin(origin, id, () => new Promise(() => {}), undefined, c.signal);
+    c.abort();
+    expect((await waiting).status).toBe("timeout");
+    const tls = await probeProviderOrigin(origin, id, resolver, async () => { throw new Error("TLS failed: private details"); });
+    expect(tls.status).toBe("tls_error");
+    expect(JSON.stringify(tls)).not.toContain("private details");
+    let n = 0;
+    for (const extra of [{ probe_id: "reach_wrong" }, { api_key: "REDACTED" }]) {
+      await handleProbeDoorbell({ probe_id: id }, {
+        log: () => {}, warn: () => {},
+        callCommHub: async () => ({ ok: true, kind: "provider_reachability_v1", origin, probe_id: id, ...extra }),
+        checkOrigin: async () => { n++; throw new Error("not expected"); },
+      });
+    }
+    expect(n).toBe(0);
   });
 });

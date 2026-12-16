@@ -1,0 +1,53 @@
+ANet 6363 · Provider network checks from host supervisors
+
+Reproduce the two paths
+- Save an enabled Chat Completions provider. In an isolated installation, fail
+  the Hub resolver and report a 403 from one online daemon. Confirm that the
+  Hub failure remains visible. Change the provider revision during a second
+  request and verify the old reply is discarded.
+- The keyless check is independent of the Hub credential test. It reports a
+  transport outcome for the selected daemon. Neither a 200 nor a 403 verifies
+  a model. An offline daemon cannot run a check.
+
+Isolated Docker runs with Bun 1.3.14
+Each server suite ran in a new container with a private COMMHUB_DB, no
+outbound network, no host home and no production configuration. Run
+bun test ./src/<suite>.test.ts in server or agent-node as appropriate.
+
+server
+  hub-provider-engineering-http                 10 passed
+  api-host-supervisors-source-capabilities       3 passed
+  hub-provider-multi-protocol-6257               6 passed
+  probe                                          4 passed
+  probe-provider-error-domain                    5 passed
+  host-supervisor-identity-http                 19 passed
+agent-node
+  runtime/probe-daemon                          29 passed
+  runtime/config-apply                         115 passed
+
+The HTTP test uses a real temporary Hub with synthetic tokens. It checks
+permission, one-shot claims, replay, cancellation, ack scope, rejection of
+arbitrary destinations and the unchanged Hub verification. Node tests use
+injected DNS and TLS transport for destination, timeout and response checks.
+
+Cross-component smoke on 2026-12-16
+- An exported app in Chromium was connected through a local test bridge to
+  the candidate Hub running in Docker with networking disabled, a disposable
+  SQLite database and synthetic users. The Hub and real handler exchanged
+  events over SSE and MCP. HTTP results for the external provider were
+  injected. The Hub test timed out. Three supported daemons returned 403,
+  200 and a timeout. The offline and legacy entries received no checks.
+  There were zero requests on opening the panel and three on testing all.
+- No production traffic, actual provider credentials, inference, native
+  installation or external network path was tested. These results cannot
+  identify where a reported real-world connection is blocked.
+
+Repository checks
+- The inventory on base 3981c897 omitted 18 existing tests. Regenerate
+  with python3 scripts/check-test-inventory.py --update to include those
+  and the five additions here. No tests removed.
+- Report-only REST visibility, REST gates, REST route table self-check and
+  MCP error-literal coverage already report failures on 3981c897. The same
+  four scripts reported the same failure counts on this candidate.
+  The route table self-check produces no verdict. The REST scope and route
+  order, MCP outcome domain and contract pairs checks passed.

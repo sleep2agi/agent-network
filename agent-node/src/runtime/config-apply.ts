@@ -528,6 +528,7 @@ export function mergePatch(existing: any, patch: ConfigPatch): any {
  * is included. Only model + the 6 dashboard-editable flags + role
  * (daemon discovery, see issue #338 / RFC-026 P2). */
 export interface DaemonCapabilities {
+  provider_reachability?: "provider_reachability_v1";
   codex_fork_recovery?: import("./codex-fork-capability.js").CodexForkCapability;
   /** RFC-026 §9.3 — list of runtimes this daemon advertises support
    * for (declaration only; D2 spawn fail-fast catches "declared but
@@ -873,6 +874,7 @@ export function buildConfigSnapshot(
   // when valid (typeof + Array.isArray narrow per
   // per team rule: any typed scalar extracted from untrusted JSON must be typeof-narrowed at the boundary; don't trust user JSON).
   const caps: DaemonCapabilities = {};
+  if (fileConfig?.role === "host_supervisor") caps.provider_reachability = "provider_reachability_v1";
   // Default deny. Local configuration is required; no roots means no adoption.
   if (fileConfig?.role === "host_supervisor" && process.platform === "linux" &&
       process.env.ANET_NODE_MARKER === undefined && Array.isArray(fileConfig.adopt_roots) &&
