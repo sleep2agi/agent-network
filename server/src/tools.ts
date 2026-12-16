@@ -2,6 +2,7 @@ import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterCha
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { sanitizeCodexQuotaForSnapshot, sanitizeCodexQuotaSnapshotInPlace, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
 import { sanitizeGrokQuotaForSnapshot, sanitizeGrokQuotaSnapshotInPlace, type GrokQuotaSnapshot } from "./grok-quota-sanitize.js";
+import { recordNodeSubscriptionSnapshots } from "./hub-subscription-accounts.js";
 import { isCodexLoginOp, sanitizeCodexLoginSnapshotInPlace, validateCodexLoginAckForStorage } from "./codex-login.js";
 import { isGrokLoginOp, sanitizeGrokLoginSnapshotInPlace, validateGrokLoginAckForStorage } from "./grok-login.js";
 import {
@@ -9452,6 +9453,18 @@ function upsertNodeIdentity(input: UpsertNodeWithSec1GuardInput): UpsertNodeOutc
       `UPDATE nodes SET config_snapshot = ?1, runtimes_supported = ?2, allowed_secret_keys = ?3, model = COALESCE(?4, model) WHERE node_id = ?5`,
       [JSON.stringify(trustedSnapshot), runtimesJson, allowedJson, snapModel, input.node_id],
     );
+    // #6352 — Auto-register / aggregate logged-in subscription accounts & quotas
+    // from this node's already-sanitized config_snapshot (best-effort; never blocks report_status).
+    try {
+      recordNodeSubscriptionSnapshots({
+        networkId: callerNet ?? existing?.network_id ?? "default",
+        nodeId: input.node_id,
+        alias: input.alias || input.node_name || existing?.alias || input.node_id,
+        snapshot: trustedSnapshot,
+      });
+    } catch (e: any) {
+      console.warn(`[commhub] subscription account snapshot sync failed: ${e?.message || e}`);
+    }
     // #6184 — Hot model switches update config_snapshot.model without passing
     // top-level `model` on subsequent report_status heartbeats. Keep sessions.model
     // in sync so chat bottom pills and /api/status reflect the live model immediately

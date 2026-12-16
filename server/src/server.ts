@@ -9,6 +9,14 @@ import { sanitizeWindowsRuntimeBoundaryCapabilities } from "./windows-runtime-bo
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { sanitizeCodexQuotaForSnapshot, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
 import { sanitizeGrokQuotaForSnapshot, type GrokQuotaSnapshot } from "./grok-quota-sanitize.js";
+import {
+  deleteHubSubscriptionAccount,
+  getSubscriptionAccountMeta,
+  listHubSubscriptionAccounts,
+  parseSubscriptionProvider,
+  SUBSCRIPTION_PROVIDERS,
+  type SubscriptionProvider,
+} from "./hub-subscription-accounts.js";
 import { extractSanitizedContextUsage, type ContextUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
@@ -5799,6 +5807,126 @@ return Bun.serve({
         return withCors(req, Response.json(synced, { status: providerWriteStatus(synced.error), headers: noStore }));
       }
       return withCors(req, Response.json(synced, { headers: noStore }));
+    }
+
+    // ── #6352 (parent #6351 PR 1): Hub subscription account registry & unified quota overview ──
+    if (url.pathname === "/api/hub/subscription-accounts") {
+      const noStore = { "Cache-Control": "no-store" };
+      if (req.method !== "GET") {
+        return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: noStore }));
+      }
+      if (!restAuth) {
+        return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, headers: noStore }));
+      }
+      const rawCred = requestToken(req, { allowQueryToken: false });
+      if (restAuth.networkId || rawCred.startsWith("ntok_") || !isHumanToken(restAuth.tokenId)) {
+        const denied = userTokenRequired(req);
+        denied.headers.set("Cache-Control", "no-store");
+        return denied;
+      }
+      const networkId = resolveRestWriteNetworkId(restScope, restAuth, isAdmin);
+      if (!networkId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400, headers: noStore }));
+      }
+      const role = restCallerNetworkRole(restAuth, networkId);
+      if (!isAdmin && !role) {
+        return withCors(req, Response.json(
+          { ok: false, error: "permission_denied", message: "network member only" },
+          { status: 403, headers: noStore },
+        ));
+      }
+      const rawProvider = url.searchParams.get("provider");
+      let providerFilter: SubscriptionProvider | null = null;
+      if (rawProvider !== null && rawProvider.trim() !== "") {
+        providerFilter = parseSubscriptionProvider(rawProvider);
+        if (!providerFilter) {
+          return withCors(req, Response.json({
+            ok: false,
+            error: "invalid_provider",
+            message: `provider must be one of: ${SUBSCRIPTION_PROVIDERS.join(", ")}`,
+          }, { status: 400, headers: noStore }));
+        }
+      }
+      return withCors(req, Response.json(
+        listHubSubscriptionAccounts({ networkId, provider: providerFilter }),
+        { headers: noStore },
+      ));
+    }
+
+    const hubSubAccountMatch = url.pathname.match(/^\/api\/hub\/subscription-accounts\/([^/]+)$/);
+    if (hubSubAccountMatch) {
+      const noStore = { "Cache-Control": "no-store" };
+      if (req.method !== "DELETE") {
+        return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: noStore }));
+      }
+      if (!restAuth) {
+        return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, headers: noStore }));
+      }
+      const rawCred = requestToken(req, { allowQueryToken: false });
+      if (restAuth.networkId || rawCred.startsWith("ntok_") || !isHumanToken(restAuth.tokenId)) {
+        const denied = userTokenRequired(req);
+        denied.headers.set("Cache-Control", "no-store");
+        return denied;
+      }
+      let accountId = "";
+      try {
+        accountId = decodeURIComponent(hubSubAccountMatch[1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_account_id" }, { status: 400, headers: noStore }));
+      }
+      if (!accountId) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_account_id" }, { status: 400, headers: noStore }));
+      }
+      const explicitNetParam = url.searchParams.get("network_id")?.trim() || null;
+      const resolvedNetId = resolveRestWriteNetworkId(restScope, restAuth, isAdmin);
+      if (explicitNetParam) {
+        const explicitRole = restCallerNetworkRole(restAuth, explicitNetParam);
+        if (!isAdmin && explicitRole !== "owner" && explicitRole !== "admin") {
+          return withCors(req, Response.json(
+            { ok: false, error: "permission_denied", message: "network owner/admin only" },
+            { status: 403, headers: noStore },
+          ));
+        }
+      } else if (resolvedNetId) {
+        const resolvedRole = restCallerNetworkRole(restAuth, resolvedNetId);
+        if (!isAdmin && resolvedRole !== "owner" && resolvedRole !== "admin") {
+          return withCors(req, Response.json(
+            { ok: false, error: "permission_denied", message: "network owner/admin only" },
+            { status: 403, headers: noStore },
+          ));
+        }
+      }
+      const meta = getSubscriptionAccountMeta(accountId);
+      if (!meta) {
+        return withCors(req, Response.json(
+          { ok: false, error: "subscription_account_not_found" },
+          { status: 404, headers: noStore },
+        ));
+      }
+      const targetRole = restCallerNetworkRole(restAuth, meta.network_id);
+      if (!isAdmin && !targetRole) {
+        return withCors(req, Response.json(
+          { ok: false, error: "access_denied", message: "access denied to target network" },
+          { status: 403, headers: noStore },
+        ));
+      }
+      if (!isAdmin && targetRole !== "owner" && targetRole !== "admin") {
+        return withCors(req, Response.json(
+          { ok: false, error: "permission_denied", message: "network owner/admin only" },
+          { status: 403, headers: noStore },
+        ));
+      }
+      if (explicitNetParam && meta.network_id !== explicitNetParam) {
+        return withCors(req, Response.json(
+          { ok: false, error: "subscription_account_not_found" },
+          { status: 404, headers: noStore },
+        ));
+      }
+      const deleted = deleteHubSubscriptionAccount({ networkId: meta.network_id, accountId: meta.id });
+      if (!deleted.ok) {
+        return withCors(req, Response.json(deleted, { status: 404, headers: noStore }));
+      }
+      return withCors(req, Response.json(deleted, { headers: noStore }));
     }
 
     // ── #5653: Network-managed Voice ASR config & authenticated member key distribution ──
