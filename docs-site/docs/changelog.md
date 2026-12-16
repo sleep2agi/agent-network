@@ -1,5 +1,11 @@
 # 更新日志
 
+## 未发布 · Codex 无头节点恢复 {#owned-codex-recovery}
+
+**升级前请检查节点 `config.json` 中的 `flags`。** 对节点自己启动的 `codex-app-server`，旧版曾忽略的 `dangerouslySkipPermissions: true` 将在新对话和恢复的对话中生效。未设置原生策略时，这会允许命令访问工作区外的文件和网络。只对受信任的专用节点启用。显式改为 `false` 后重启，未指定的审批与沙箱策略会回到按需审批和只读。已设置的 `approvalPolicy`、`sandboxMode` 优先，需单独核对。
+
+无头节点会立即拒绝无权批准的请求。macOS 重启会检查本节点登记的残留进程，无法核实归属时保留原对话并提示排查。共用终端仍由人处理审批。默认 `browser-use` 技能也补齐了加载信息。
+
 ## 官网下载 · iPhone 与 iPad {#ios-app-store}
 
 [下载页](/download#ios)新增 App Store 入口，适用于 iOS 或 iPadOS 16.4 及以上版本。中国大陆区暂未上架。安装后用电脑上相同的 Hub 地址和账号登录，即可[从手机发任务](/guide/getting-started#connect-client)。
