@@ -31,6 +31,7 @@ const nodeA = 'n_tok_a';
 const nodeB = 'n_tok_b';
 
 function cleanup() {
+  db.run('DELETE FROM sessions WHERE network_id IN (?1, ?2)', [net, 'net_tok_other']);
   db.run('DELETE FROM node_token_usage WHERE network_id IN (?1, ?2)', [net, 'net_tok_other']);
   db.run('DELETE FROM nodes WHERE network_id IN (?1, ?2)', [net, 'net_tok_other']);
   db.run('DELETE FROM network_departments WHERE network_id IN (?1, ?2)', [net, 'net_tok_other']);
@@ -58,6 +59,22 @@ describe("#3952 节点 Token 审计", () => {
     expect(rows.map((r) => r.node_id)).toEqual([nodeB, nodeA]);
     expect(rows[0].total_tokens).toBe(1000);
     expect(rows[0].alias).toBe('aliasB');
+
+    // Multiple sessions for the same node must never multiply the usage facts.
+    for (const [rid, alias, network, stamp] of [
+      ['t-old', 'before', net, '2026-10-01'],
+      ['t-new', 'after', net, '2026-10-02'],
+      ['t-other', 'elsewhere', 'net_tok_other', '2026-10-03'],
+    ]) {
+      db.run('INSERT INTO sessions(resume_id, alias, network_id, node_id, updated_at) VALUES(?1,?2,?3,?4,?5)',
+        [rid, alias, network, nodeB, stamp]);
+    }
+    expect(readTokenUsage(net, 24)).toEqual(rows);
+    db.run('DELETE FROM nodes WHERE node_id=?1 AND network_id=?2', [nodeB, net]);
+    const fallback = readTokenUsage(net, 24, { nodeId: nodeB });
+    expect(fallback).toEqual([{ ...rows[0], alias: 'after' }]);
+    expect(sumTokenUsage(readTokenUsage(net, 24)).total_tokens).toBe(1015);
+    cleanup();
   });
 
   test("③ 口径：窗口外的行不出现（hour 是 UTC 小时桶）", () => {

@@ -1,0 +1,23 @@
+ANet 6372 | Per-node token totals, Hub
+Base ffa17561. Disposable SQLite databases, Docker oven/bun:1.3.14, network disabled.
+
+Reproduced by adding a historical session, a current session, and one session
+in a different network for the same node ID. The previous query returned
+1800 input tokens for one 900-token report. The regression failed before
+the change (13 pass, 1 fail).
+
+After the fix
+PASS  server/src/node-token-usage.test.ts via the server aggregate runner,
+      14 tests, 74 assertions. The current node alias wins. With the node
+      removed, the most recently updated alias inside the network is used.
+      Node filtering and network totals use each usage fact exactly once.
+PASS  server/src/token-usage-http.test.ts via the isolated per-file runner,
+      10 tests, 112 assertions. Includes network isolation, credential types,
+      empty windows, per-node windows, model and department breakdowns.
+
+No production DB read, schema migration, credential, deployment or npm release.
+
+Inventory check
+The main baseline lacked 18 existing tests from ANet 6352 and 6355.
+Regenerated with scripts/check-test-inventory.py --update and verified all
+10,558 tracked keys. No test removals or exception changes.
