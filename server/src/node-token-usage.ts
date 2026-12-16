@@ -461,8 +461,15 @@ export function readTokenUsage(
     turns: number; cost_usd: number; models: number;
     first_hour: string | null; last_hour: string | null;
   }>(
+    // Several sessions can refer to one node. Look up the latest fallback alias
+    // without joining those sessions into the rows summed for the network.
     `SELECT u.node_id,
-            COALESCE(n.alias, s.alias) AS alias,
+            COALESCE(n.alias, (
+              SELECT s.alias FROM sessions s
+               WHERE s.node_id = u.node_id AND s.network_id = u.network_id
+                 AND NULLIF(TRIM(s.alias), '') IS NOT NULL
+               ORDER BY s.updated_at DESC, s.resume_id DESC LIMIT 1
+            )) AS alias,
             SUM(u.input_tokens)  AS input_tokens,
             SUM(u.output_tokens) AS output_tokens,
             SUM(u.cache_read_tokens) AS cache_read_tokens,
@@ -473,7 +480,6 @@ export function readTokenUsage(
             MAX(u.hour) AS last_hour
        FROM node_token_usage u
        LEFT JOIN nodes n ON n.node_id = u.node_id AND n.network_id = u.network_id
-       LEFT JOIN sessions s ON s.node_id = u.node_id AND s.network_id = u.network_id
       WHERE u.network_id = ?1 AND u.hour >= ?2${nodeClause}
       GROUP BY u.node_id
       ORDER BY (SUM(u.input_tokens) + SUM(u.output_tokens)) DESC`,
