@@ -1,0 +1,27 @@
+ANet #6346 | Antigravity sign-in relay | Hub fix
+
+On main 2dbc0516, the two new in-memory MCP regressions failed differently:
+- Registered node: submit failed with "alias is not defined".
+- Session target: submit enqueued but the node received no login payload.
+
+Submit now uses the completed start's network, creator token and queue identity.
+The caller cannot redirect a code by supplying another alias or node ID.
+The successful pending -> in_progress claimant alone gets the payload. The
+request content is cleared on pickup or timeout. The ack cleanup is retained
+for older in-flight submissions. No new tool, schema, endpoint or permission.
+
+Docker, Bun 1.3.14, private SQLite, no network, synthetic values only:
+  rules-file-session-target.test.ts    11 pass / 54 assertions
+  rules-file-long-poll-http.test.ts     8 pass / 153 assertions
+  tool-audience-http.test.ts           13 pass / 357 assertions
+  mcp-context-cost-http.test.ts         5 pass / 147 assertions
+  check-test-inventory.py               10540 entries, 106 dynamic, no loss
+HTTP exercise includes user start, node pull/ack, result, submit, node delivery
+or expiry without pickup, final status, and cleanup. No live OAuth sign-in.
+
+Recovery: existing Hub entrypoint/reverse proxy/ports and vault configuration
+are unchanged. Deploy from an approved exact main via docs/runbooks/hub-release-deploy.md.
+Check the artifact SHA and repeat the isolated synthetic login relay. Roll back
+to the last deployed Hub if necessary. An old Hub cannot finish the affected
+login flow. Back up persistent Hub data as usual. Start a fresh browser login
+after an interrupted exchange. Do not replay old codes or share the screenshot.
