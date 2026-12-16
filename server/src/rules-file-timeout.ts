@@ -35,7 +35,9 @@ export function expireRulesFileRequest(requestId: string, now: number, error: st
       reason = rulesFileTimeoutReason(row.pulled_at, session?.skills_capable ?? null);
     }
     return db.run(
-      "UPDATE node_rules_requests SET status = 'timeout', acked_at = ?1, error = ?2, timeout_reason = ?3 WHERE request_id = ?4 AND status IN ('pending', 'in_progress')",
+      row.op === "agy_login_submit"
+        ? "UPDATE node_rules_requests SET status = 'timeout', acked_at = ?1, error = ?2, timeout_reason = ?3, content = NULL, content_purged_at = ?1 WHERE request_id = ?4 AND status IN ('pending', 'in_progress')"
+        : "UPDATE node_rules_requests SET status = 'timeout', acked_at = ?1, error = ?2, timeout_reason = ?3 WHERE request_id = ?4 AND status IN ('pending', 'in_progress')",
       [now, error, reason, requestId],
     ).changes ?? 0;
   });

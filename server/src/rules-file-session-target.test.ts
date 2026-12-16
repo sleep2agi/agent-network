@@ -205,3 +205,44 @@ describe("read/write by alias reach a session with no nodes row", () => {
     } finally { await u.close(); await n.close(); }
   }, 20_000);
 });
+
+describe("Antigravity user login relay (#6346)", () => {
+  test("submit reaches the original registered node once and clears the code", () => checkRelay(false));
+  test("submit reaches the original session once and clears the code", () => checkRelay(true));
+
+  async function checkRelay(sessionOnly: boolean) {
+    await registerSession(asSession, SESSION_ALIAS, SESSION_RESUME, true);
+    const user = await connect(asUser);
+    const target = await connect(sessionOnly ? asSession : asNodeRow);
+    const other = await connect(sessionOnly ? asNodeRow : asSession);
+    const differentLogin = await connect({ ...asUser, tokenId: "other-client" });
+    const startTarget = sessionOnly ? { alias: SESSION_ALIAS } : { node_id: NODE_ROW_ID };
+    const login_id = "test-login";
+    const code = "synthetic-code-only";
+    try {
+      const start = await user.call("start_agy_login", startTarget);
+      expect(start).toMatchObject({ ok: true, op: "agy_login_start" });
+      expect((await target.call("get_rules_file_request", {})).request).toMatchObject({ request_id: start.request_id, op: "agy_login_start" });
+      const content = JSON.stringify({ url: "https://accounts.google.com/o/oauth2/auth", login_id, expires_at: Date.now() + 300_000 });
+      await target.call("ack_rules_file_request", { request_id: start.request_id, status: "done", content });
+      expect(await user.call("get_rules_file_result", { request_id: start.request_id })).toMatchObject({ status: "done", content });
+      const input = { request_id: start.request_id, login_id, code };
+      const submit = await user.call("submit_agy_login_code", { ...input, ...(sessionOnly ? { node_id: NODE_ROW_ID } : { alias: SESSION_ALIAS }) });
+      expect(submit).toMatchObject({ ok: true, op: "agy_login_submit" });
+      expect(JSON.stringify(submit)).not.toContain(code);
+      expect((await other.call("get_rules_file_request", {})).request).toBeNull();
+      const delivered = (await target.call("get_rules_file_request", {})).request;
+      expect(delivered).toMatchObject({ request_id: submit.request_id, op: "agy_login_submit" });
+      expect(JSON.parse(delivered.content)).toEqual({ login_id, code });
+      expect((await target.call("get_rules_file_request", {})).request).toBeNull();
+      const stored = () => db.get<{ content: string | null }>("SELECT content FROM node_rules_requests WHERE request_id = ?1", submit.request_id)?.content;
+      expect(stored()).toBeNull();
+      await target.call("ack_rules_file_request", { request_id: submit.request_id, status: "done", content: '{"ok":true}' });
+      const result = await user.call("get_rules_file_result", { request_id: submit.request_id });
+      expect(result).toMatchObject({ ok: true, status: "done" });
+      expect(JSON.stringify(result)).not.toContain(code);
+      expect(stored()).toBeNull();
+      expect(await differentLogin.call("submit_agy_login_code", input)).toMatchObject({ ok: false, error: "login_request_not_found" });
+    } finally { await user.close(); await target.close(); await other.close(); await differentLogin.close(); }
+  }
+});

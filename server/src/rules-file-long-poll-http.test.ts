@@ -518,3 +518,37 @@ describe("#6070 GET /api/rules-file-results/:requestId long-polling HTTP", () =>
     expect(getRulesFileWaiterKeyCount()).toBe(0);
   });
 });
+
+test("#6346 Antigravity login stays on the browser's original node over HTTP, including expiry before pickup", async () => {
+  const { db } = await import("./db.js");
+  const { expireRulesFileRequest } = await import("./rules-file-timeout.js");
+  const user = (name: string, args: Record<string, unknown>) => mcpTool(ownerAToken, name, { ...args, network_id: netA });
+  const pull = () => mcpTool(nodeXToken, "get_rules_file_request", {});
+  for (const expire of [false, true]) {
+    const start = await user("start_agy_login", { node_id: nodeXId });
+    expect(start.ok).toBe(true);
+    expect((await pull()).request).toMatchObject({ request_id: start.request_id, op: "agy_login_start" });
+    const login = { login_id: "test-only", url: "https://accounts.google.com/o/oauth2/auth", expires_at: Date.now() + 300_000 };
+    await mcpTool(nodeXToken, "ack_rules_file_request", { request_id: start.request_id, status: "done", content: JSON.stringify(login) });
+    const response = await user("get_rules_file_result", { request_id: start.request_id });
+    expect(JSON.parse(response.content)).toEqual(login);
+    const payload = { request_id: start.request_id, login_id: login.login_id, code: "test-only-synthetic-code" };
+    expect((await mcpTool(memberAToken, "submit_agy_login_code", { ...payload, network_id: netA })).ok).toBe(false);
+    const submitted = await user("submit_agy_login_code", payload);
+    expect(submitted.ok).toBe(true);
+    const request_id = submitted.request_id;
+    if (expire) {
+      expect(expireRulesFileRequest(request_id, Date.now(), "offline")).toBe(1);
+      expect((await pull()).request).toBeNull();
+    } else {
+      const received = (await pull()).request;
+      expect(received).toMatchObject({ request_id, op: "agy_login_submit" });
+      expect(JSON.parse(received.content)).toEqual({ login_id: login.login_id, code: payload.code });
+      await mcpTool(nodeXToken, "ack_rules_file_request", { request_id, status: "done", content: '{"ok":true}' });
+    }
+    const result = await user("get_rules_file_result", { request_id });
+    expect(result.status).toBe(expire ? "timeout" : "done");
+    expect(JSON.stringify(result)).not.toContain(payload.code);
+    expect(db.get<{ content: string | null }>("SELECT content FROM node_rules_requests WHERE request_id = ?1", request_id)?.content).toBeNull();
+  }
+}, 15_000);

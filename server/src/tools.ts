@@ -5092,6 +5092,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   const enqueueRulesFileRequest = (
     op: "read" | "write" | "skills_list" | "skill_read" | "files_list" | "file_read" | "logs_tail" | "agy_login_start" | "agy_login_submit",
     a: { node_id?: string; child_node_id?: string; alias?: string; network_id?: string; content?: string },
+    loginQueueKey?: string,
   ) => {
     const effectiveNetId = getNetworkId(a.network_id);
     if (isLogsOp(op) && callerTokenIsNetwork) {
@@ -5174,6 +5175,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
     }
     const nodeId = node.node_id;
+    // A session alias can become a registered node while the browser is open.
+    // Never transfer an outstanding login to the new queue.
+    if (op === "agy_login_submit" && nodeId !== loginQueueKey) {
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "login_request_not_found" }) }] };
+    }
     // admin 2026-11-16 —— 节点令牌改**别的节点**的规则文件要有 rules·edit 授权（节点页「管理权限」里给）。
     // 改自己的照旧放行；人（用户令牌）不走这条。只读节点一律降为 read ⇒ 不能写。
     if (op === "write" && callerTokenIsNetwork) {
@@ -5264,7 +5270,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   );
 
   // 2026-11-20 — agy 登录（handoff/agy-login-channel-design.md）：同一个门铃/拉取/ack 通道。
-  // start 的授权 URL 走 result_content；submit 的 content 是 {login_id, code}，ack 后立即清除。
+  // start 的授权 URL 走 result_content。submit 的 {login_id, code} 仅交给原节点，在领取时清除。
   server.tool(
     "start_agy_login",
     "Start `agy acp --login` on an Antigravity node; poll get_rules_file_result(request_id) for {url, login_id, expires_at}.",
@@ -5282,7 +5288,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "submit_agy_login_code",
-    "Submit Google auth code or redirect URL for a started agy login (relayed once, purged on ack).",
+    "Submit Google auth code or redirect URL for a started agy login (relayed once, purged on pickup).",
     {
       request_id: z.string().min(1).max(200).describe("request_id from start_agy_login (not login_id)"),
       login_id: z.string().min(1).max(200),
@@ -5291,15 +5297,22 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       alias: z.string().max(200).optional(),
       network_id: z.string().max(200).optional(),
     },
-    async ({ request_id, login_id, code, node_id: _nodeId, alias: _alias, network_id: _netId }) => {
+    async ({ request_id, login_id, code, network_id }) => {
       if (callerTokenIsNetwork) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "user_token_required" }) }] };
       // 绑到发起 start 的那个请求/节点：不信任调用方另指的 node/alias。
-      const row = db.get<any>("SELECT request_id, node_id, network_id, op, status FROM node_rules_requests WHERE request_id = ?1", request_id);
-      if (!row || row.op !== "agy_login_start") {
+      const row = db.get<{ node_id: string; network_id: string }>(
+        "SELECT node_id, network_id FROM node_rules_requests WHERE request_id = ?1 AND op = 'agy_login_start' AND status = 'done' AND created_by_token = ?2",
+        request_id, callerTokenId || "unknown",
+      );
+      if (!row || row.network_id !== getNetworkId(network_id ?? row.network_id)) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "login_request_not_found" }) }] };
       }
-      const a: any = { node_id: row.node_id.startsWith("session:") ? undefined : row.node_id, alias: row.node_id.startsWith("session:") ? row.node_id.slice("session:".length) : alias, network_id: row.network_id };
-      return enqueueRulesFileRequest("agy_login_submit", { ...a, content: JSON.stringify({ login_id, code }) });
+      const target = row.node_id.startsWith("session:")
+        ? { alias: row.node_id.slice("session:".length) }
+        : { node_id: row.node_id };
+      return enqueueRulesFileRequest("agy_login_submit", {
+        ...target, network_id: row.network_id, content: JSON.stringify({ login_id, code }),
+      }, row.node_id);
     },
   );
 
@@ -5391,10 +5404,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!req) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, request: null }) }] };
       }
-      db.run(
-        "UPDATE node_rules_requests SET status = 'in_progress', pulled_at = ?1 WHERE request_id = ?2 AND status = 'pending'",
+      // Only the successful claimant can receive this single-use payload.
+      const claimed = db.run(
+        req.op === "agy_login_submit"
+          ? "UPDATE node_rules_requests SET status = 'in_progress', pulled_at = ?1, content = NULL, content_purged_at = ?1 WHERE request_id = ?2 AND status = 'pending'"
+          : "UPDATE node_rules_requests SET status = 'in_progress', pulled_at = ?1 WHERE request_id = ?2 AND status = 'pending'",
         [Date.now(), req.request_id],
       );
+      if (!claimed.changes) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, request: null }) }] };
+      }
       return {
         content: [{
           type: "text" as const,
@@ -5403,7 +5422,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             request: {
               request_id: req.request_id,
               op: req.op,
-              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" || req.op === "grok_login_read" || req.op === "grok_login_cancel" || isRuntimeInstallOp(req.op) ? { content: req.content ?? "" } : {}),
+              ...(req.op === "write" || req.op === "skill_read" || req.op === "agy_login_submit" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" || req.op === "grok_login_read" || req.op === "grok_login_cancel" || isRuntimeInstallOp(req.op) ? { content: req.content ?? "" } : {}),
             },
           }),
         }],
@@ -5481,7 +5500,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         ],
       );
       if (req.op === "agy_login_submit") {
-        // 授权码只活到节点 ack 为止：内容立刻清掉，行本身留作审计。
+        // 兼容升级前已领取的请求，ack 再清理一次。
         db.run(
           "UPDATE node_rules_requests SET content = NULL, content_purged_at = ?1 WHERE request_id = ?2",
           [Date.now(), requestId],

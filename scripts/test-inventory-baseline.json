@@ -9382,6 +9382,9 @@
   "server/src/rules-file-long-poll-http.test.ts::#6070 rules-file-waiter unit::1. clampRulesFileWaitMs clamps 0..25000 and rejects invalid inputs": 1,
   "server/src/rules-file-long-poll-http.test.ts::#6070 rules-file-waiter unit::2. notifyRulesFileResult wakes all waiters immediately (<100ms) and cleans up Map": 1,
   "server/src/rules-file-long-poll-http.test.ts::#6070 rules-file-waiter unit::3. timeout and AbortSignal disconnect clean up waiters with zero leaks": 1,
+  "server/src/rules-file-long-poll-http.test.ts::#6346 Antigravity login stays on the browser's original node over HTTP, including expiry before pickup": 1,
+  "server/src/rules-file-session-target.test.ts::Antigravity user login relay (#6346)::submit reaches the original registered node once and clears the code": 1,
+  "server/src/rules-file-session-target.test.ts::Antigravity user login relay (#6346)::submit reaches the original session once and clears the code": 1,
   "server/src/rules-file-session-target.test.ts::read/write by alias reach a session with no nodes row::a peer node in the same network cannot pull or ack the session's request": 1,
   "server/src/rules-file-session-target.test.ts::read/write by alias reach a session with no nodes row::alias that has a nodes row resolves to that node_id (original queue key)": 1,
   "server/src/rules-file-session-target.test.ts::read/write by alias reach a session with no nodes row::alias with neither a node row nor a capable session is refused before any row is written": 1,
@@ -19922,6 +19925,9 @@
   "server/src/rules-file-long-poll-http.test.ts::#6070 rules-file-waiter unit::1. clampRulesFileWaitMs clamps 0..25000 and rejects invalid inputs",
   "server/src/rules-file-long-poll-http.test.ts::#6070 rules-file-waiter unit::2. notifyRulesFileResult wakes all waiters immediately (<100ms) and cleans up Map",
   "server/src/rules-file-long-poll-http.test.ts::#6070 rules-file-waiter unit::3. timeout and AbortSignal disconnect clean up waiters with zero leaks",
+  "server/src/rules-file-long-poll-http.test.ts::#6346 Antigravity login stays on the browser's original node over HTTP, including expiry before pickup",
+  "server/src/rules-file-session-target.test.ts::Antigravity user login relay (#6346)::submit reaches the original registered node once and clears the code",
+  "server/src/rules-file-session-target.test.ts::Antigravity user login relay (#6346)::submit reaches the original session once and clears the code",
   "server/src/rules-file-session-target.test.ts::read/write by alias reach a session with no nodes row::a peer node in the same network cannot pull or ack the session's request",
   "server/src/rules-file-session-target.test.ts::read/write by alias reach a session with no nodes row::alias that has a nodes row resolves to that node_id (original queue key)",
   "server/src/rules-file-session-target.test.ts::read/write by alias reach a session with no nodes row::alias with neither a node row nor a capable session is refused before any row is written",
@@ -21080,7 +21086,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "5f221662bc0638d04bfac78540de4026afcc1956",
+  "commit": "2dbc0516b52561b190db181dabdcf5ad376f5509",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
