@@ -206,10 +206,13 @@ import {
   readHubProviders,
   putHubProvider,
   testHubProvider,
+  testProviderFromDaemon,
+  PROVIDER_WRITE_STATUS,
   readHubProviderBindings,
   syncHubProvider,
   providerWriteStatus,
 } from "./hub-provider-config.js";
+import { PROVIDER_REACHABILITY } from "./provider-reachability.js";
 import {
   deleteNetworkVoiceConfig,
   readNetworkVoiceConfig,
@@ -5702,6 +5705,9 @@ return Bun.serve({
     }
 
     // ── #6098: Global Hub Provider connectivity test, cross-runtime bindings & batch sync ──
+    const hubProviderDaemonTestMatch = req.method === "POST"
+      ? url.pathname.match(/^\/api\/providers\/([^/]+)\/daemon-test$/)
+      : null;
     const hubProviderTestMatch = req.method === "POST"
       ? url.pathname.match(/^\/api\/providers\/([^/]+)\/test$/)
       : null;
@@ -5711,7 +5717,7 @@ return Bun.serve({
     const hubProviderSyncMatch = req.method === "POST"
       ? url.pathname.match(/^\/api\/providers\/([^/]+)\/sync$/)
       : null;
-    if (hubProviderTestMatch || hubProviderBindingsMatch || hubProviderSyncMatch) {
+    if (hubProviderDaemonTestMatch || hubProviderTestMatch || hubProviderBindingsMatch || hubProviderSyncMatch) {
       const noStore = { "Cache-Control": "no-store" };
       if (!restAuth) {
         return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, headers: noStore }));
@@ -5734,7 +5740,7 @@ return Bun.serve({
       const role = restCallerNetworkRole(restAuth, networkId);
       let providerId = "";
       try {
-        const rawParam = (hubProviderTestMatch ?? hubProviderBindingsMatch ?? hubProviderSyncMatch)![1] ?? "";
+        const rawParam = (hubProviderDaemonTestMatch ?? hubProviderTestMatch ?? hubProviderBindingsMatch ?? hubProviderSyncMatch)![1] ?? "";
         providerId = decodeURIComponent(rawParam).trim();
       } catch {
         return withCors(req, Response.json({ ok: false, error: "invalid_hub_provider" }, { status: 400, headers: noStore }));
@@ -5761,6 +5767,33 @@ return Bun.serve({
 
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "provider_access_denied", message: "network owner/admin only" }, { status: 403, headers: noStore }));
+      }
+
+      if (hubProviderDaemonTestMatch) {
+        const respond = (value: unknown, status = 200) =>
+          withCors(req, Response.json(value, { status, headers: noStore }));
+        const payload = z.object({
+          daemon_node_id: z.string().trim().min(1).max(200),
+          revision: z.number().int().positive(),
+          protocol: z.string().min(1).max(64),
+        }).strict().safeParse(await req.json().catch(() => null));
+        if (!payload.success) return respond({ ok: false, error: "invalid_daemon_test" }, 400);
+        const { daemon_node_id, protocol, revision } = payload.data;
+        const params: any[] = [daemon_node_id, networkId];
+        const visible = addAgentNetworkScope(
+          "SELECT node_id FROM nodes WHERE node_id=?1 AND network_id=?2", params, restScope,
+          { alias: "alias", nodeId: "node_id" },
+        );
+        if (!db.get(visible, ...params)) return respond({ ok: false, error: "daemon_not_found" }, 404);
+        const result = await testProviderFromDaemon(human, providerId, daemon_node_id, protocol, revision, req.signal);
+        if (result.ok) return respond(result);
+        const statuses: Record<string, number> = {
+          ...PROVIDER_WRITE_STATUS,
+          daemon_not_found: 404, daemon_offline: 409, daemon_probe_busy: 409,
+          daemon_probe_unsupported: 422, daemon_probe_target_unsupported: 422,
+          daemon_probe_no_reply: 504, daemon_probe_cancelled: 408,
+        };
+        return respond(result, statuses[result.error] ?? 500);
       }
 
       if (hubProviderTestMatch) {
@@ -9473,6 +9506,7 @@ return Bun.serve({
               // (app 里 NodeSourcePalette 干脆写死 hasProjectCreateCapability: true)。
               // 现在按精确能力值投影出来;没报 / 报的值不认识 ⇒ 键不出现(与 can_create_nodes 同一套兼容口径)。
               for (const [key, want] of [
+                ["provider_reachability", PROVIDER_REACHABILITY],
                 ["source_directory_read", SOURCE_DIRECTORY_CAPABILITY],
                 ["project_new_session", PROJECT_CREATE_CAPABILITY],
                 ["session_attach", SESSION_ATTACH_CAPABILITY],
