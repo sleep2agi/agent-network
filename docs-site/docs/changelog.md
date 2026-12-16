@@ -1,5 +1,9 @@
 # 更新日志
 
+## 官网下载 · iPhone 与 iPad {#ios-app-store}
+
+[下载页](/download#ios)新增 App Store 入口，适用于 iOS 或 iPadOS 16.4 及以上版本。中国大陆区暂未上架。安装后用电脑上相同的 Hub 地址和账号登录，即可[从手机发任务](/guide/getting-started#connect-client)。
+
 ## 未发布 · 决策助手实验插件 {#decision-plugin}
 
 网络管理员可按需安装、启用和卸载决策助手，分别开关任务选人、群聊找人、技能推荐和结果复核。默认全关。可先试本地关键词匹配，也可配置 Jev 或 Gemini Decision 2。建议仅在主动请求时生成，停用后保留原来的手选流程。

@@ -40,7 +40,7 @@ outline: [2, 3]
 
 ### 用手机发任务 {#connect-client}
 
-[下载客户端](/download)，登录同一个 Hub，选中刚上线的节点，发出下方的[示例任务](#first-message)。电脑上也能接着聊。
+在 [iPhone / iPad](/download#ios) 或 [Android](/download#android) 上安装客户端。登录同一个 Hub，选中刚上线的节点，发出下方的[示例任务](#first-message)。电脑上也能接着聊。
 
 </section>
 

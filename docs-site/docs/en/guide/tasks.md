@@ -4,7 +4,7 @@ The Tasks page in the desktop app and on Android is where people arrange their o
 
 It is also not the [session-task lifecycle](/en/concepts/task-lifecycle). That page is the state machine for messages sent to an agent, not these cards.
 
-iOS is still TestFlight only, and the public link is not open. This page describes what you can click on desktop and Android.
+These steps cover desktop and Android.
 
 ## List and board
 

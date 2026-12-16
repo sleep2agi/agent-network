@@ -216,6 +216,10 @@ const results = [];
 let opened = 0;
 const browser = await chromium.launch();
 try {
+  if (flag('ios-download')) {
+    const { checkIosDownload } = await import('./check-ios-download.mjs');
+    await checkIosDownload(browser, ORIGIN);
+  }
   for (const page of PAGES) {
     for (const variant of VARIANTS) {
       for (const width of WIDTHS) {

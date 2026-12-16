@@ -2,7 +2,7 @@
 
 The Run logs section on a node page (运行日志) shows the tail of that node's own agent-node process log, read-only. It is not the same as running [`anet logs`](/en/guide/agent-node) on the machine: that command reads the files locally. This page asks the node, through the Hub, for a tail that has already been redacted.
 
-iOS is still TestFlight, and there is no public link yet. This page describes what you can open on desktop and Android.
+These steps cover desktop and Android.
 
 The section is on the node page, after Scheduled tasks (定时任务), and it is always shown. Its title and buttons stay in Chinese when the rest of the app is in English.
 

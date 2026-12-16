@@ -4,7 +4,7 @@
 
 也不要和[派给 Agent 的会话任务](/concepts/task-lifecycle)搞混。那一页讲的是消息任务的状态机，不是这里的卡片。
 
-iOS 仍走 TestFlight，公开链接还没开。本页按桌面和 Android 上能点到的界面来写。
+以下步骤以桌面端和 Android 为例。
 
 ## 列表和看板
 

@@ -2,7 +2,7 @@
 
 The Schedules page in the desktop app and on Android. When a time is reached, the Hub dispatches one session task to a chosen node. It is not the cards on the [Tasks](/en/guide/tasks) page, and it is not the CLI [Goals and Loops](/en/guide/goals-and-loops). The dispatched task uses the states in [Task lifecycle](/en/concepts/task-lifecycle).
 
-iOS is still TestFlight only, and the public link is not open. This page describes what you can click on desktop and Android. The labels for creating, filtering and the detail view are still Chinese. The conflict comparison, and the collapsed skip row described below, follow the app language.
+These steps cover desktop and Android. The labels for creating, filtering and the detail view are still Chinese. The conflict comparison, and the collapsed skip row described below, follow the app language.
 
 ## Hub schedules and node schedules
 

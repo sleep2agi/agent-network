@@ -10,8 +10,6 @@ In the detail view, type a new tag or pick an existing one. Click the × on a ta
 
 On desktop, filter from the left sidebar. On a phone, filter from the top bar. One tag at a time, and it must match the whole label. It combines with the other filters (status, project, and so on): a card has to satisfy all of them. The choices come from cards already loaded in the current list. Switching networks resets the filter to All.
 
-iOS is still TestFlight. There is no public install link yet.
-
 ## What gets stored
 
 `tags` is an array of strings.

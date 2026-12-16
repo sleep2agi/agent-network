@@ -51,11 +51,15 @@ const { frontmatter } = useData()
 const catalog = shallowRef<Catalog>(frontmatter.value.downloadCatalog)
 const refreshFailed = ref(false)
 const currentPlatform = ref('')
+const isIos = computed(() => currentPlatform.value === 'ios')
 const selectedOs = ref<DesktopOs>('macos')
 
 const t = (cn: string, en: string) => zh.value ? cn : en
 const guide = (slug: string) => withBase(t('/guide/', '/en/guide/') + slug)
 const githubReleases = 'https://github.com/sleep2agi/agent-network-app/releases'
+// The store listing is independent of desktop releases. An IPA in the feed is for review only.
+const iosStoreUrl = 'https://apps.apple.com/app/id6785448946'
+const iosNote = computed(() => t('中国大陆区暂未上架', 'Not yet available in mainland China'))
 const labels = computed(() => [
   { id: 'macos', name: 'macOS', hint: t('Apple 芯片', 'Apple Silicon'),
     instruction: t('打开 DMG，将 Agent Network 拖入「应用程序」，再从那里打开。', 'Open the DMG, drag Agent Network into Applications, then open it there.') },
@@ -67,8 +71,6 @@ const labels = computed(() => [
     instruction: t('在手机上打开下载的 APK 完成安装，再用已有的 Hub 地址和账号登录。', 'Open the APK on your phone to install it. Sign in with your Hub address and account.') },
   { id: 'harmony', name: t('鸿蒙', 'HarmonyOS'), hint: 'HarmonyOS NEXT',
     instruction: t('请按发布说明中的步骤安装。', 'Follow the installation steps in the release notes.') },
-  { id: 'ios', name: 'iPhone / iPad', hint: 'TestFlight',
-    instruction: t('在 TestFlight 中接受邀请，再点击安装。', 'Accept your invitation in TestFlight, then tap Install.') },
 ])
 
 const desktopOsTabs: Array<{ id: DesktopOs; label: string }> = [
@@ -369,15 +371,21 @@ onMounted(() => {
     <header class="hero">
       <div class="wrap intro">
         <div class="pitch">
-          <a class="release" :href="catalog.releaseUrl || githubReleases">
+          <div v-if="isIos" class="release"><span>iPhone / iPad</span> iOS / iPadOS 16.4+</div>
+          <a v-else class="release" :href="catalog.releaseUrl || githubReleases">
             <span>{{ t('桌面版', 'Desktop') }}</span>
             v{{ catalog.version }}
             <time v-if="catalog.publishedAt" :datetime="catalog.publishedAt">{{ catalog.publishedAt.slice(0, 10) }}</time> ↗
           </a>
           <h1>{{ t('下载', 'Download') }} <span>Agent Network</span></h1>
-          <p>{{ t('在电脑上连接编程助手，出门用手机派任务、看结果。首次试用无需域名或云主机。', 'Connect coding agents on desktop and follow up from your phone. No domain or cloud server required for local trials.') }}</p>
+          <p v-if="isIos">{{ t('用手机或平板给电脑上的 Agent 派任务，随时查看进度和结果。', 'Send tasks to agents on your computers and follow their progress from your iPhone or iPad.') }}</p>
+          <p v-else>{{ t('在电脑上连接编程助手，出门用手机派任务、看结果。首次试用无需域名或云主机。', 'Connect coding agents on desktop and follow up from your phone. No domain or cloud server required for local trials.') }}</p>
           <div class="action" role="status" aria-live="polite">
-            <div v-if="recommended" class="row">
+            <div v-if="isIos" class="download-recommendation">
+              <a class="primary" :href="iosStoreUrl">{{ t('在 App Store 获取', 'View in the App Store') }} ↗</a>
+              <p>{{ iosNote }}</p>
+            </div>
+            <div v-else-if="recommended" class="row">
               <div class="download-recommendation">
                 <a class="primary" :href="primaryUrl(recommended.main)">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
@@ -397,12 +405,21 @@ onMounted(() => {
                 {{ t('在 Linux 安装 CLI', 'Install the CLI on Linux') }} →
               </a>
               <a v-else class="primary" href="#platforms">{{ t('选择系统', 'Choose a platform') }} ↓</a>
-              <p v-if="currentPlatform === 'ios'">{{ t('iPhone 和 iPad 仅限 TestFlight 邀请。', 'iPhone and iPad require a TestFlight invitation.') }}</p>
-              <p v-else-if="currentPlatform === 'linux'">{{ t('本次发布暂无 Linux 桌面安装包。', 'No Linux desktop installer in this release.') }}</p>
+              <p v-if="currentPlatform === 'linux'">{{ t('本次发布暂无 Linux 桌面安装包。', 'No Linux desktop installer in this release.') }}</p>
             </template>
           </div>
 
-          <div class="onboarding-split" data-onboarding-paths :aria-label="t('下载完成后的上手方式', 'Choose how to start after download')">
+          <div v-if="isIos" class="onboarding-split">
+            <a class="onboarding-card" :href="guide('getting-started') + '#connect-client'">
+              <strong>{{ t('安装后，发出第一条任务', 'Send your first task') }} <span>→</span></strong>
+              <small>{{ t('用电脑上的 Hub 地址和账号登录，选中在线节点。', 'Use the same Hub address and account as on your computer, then select an online node.') }}</small>
+            </a>
+            <p class="onboarding-alt">
+              {{ t('还没有 Hub？', 'Need a Hub?') }}
+              <a :href="guide('getting-started') + '#ai-driver'">{{ t('让 Agent 帮你部署 →', 'Ask an agent to set it up →') }}</a>
+            </p>
+          </div>
+          <div v-else class="onboarding-split" data-onboarding-paths :aria-label="t('下载完成后的上手方式', 'Choose how to start after download')">
             <div class="onboarding-cards">
               <a class="onboarding-card is-primary" :href="guide('getting-started') + '#desktop'">
                 <span class="onboarding-badge">{{ t('本机试用 · 无需云主机', 'Local · No cloud server') }}</span>
@@ -472,6 +489,22 @@ onMounted(() => {
               </div>
             </div>
           </article>
+          <article id="ios">
+            <div class="system">
+              <svg viewBox="0 0 24 24" aria-hidden="true" class="brand">
+                <rect x="5.5" y="1.5" width="13" height="21" rx="3"/>
+                <path d="M10 4h4M10.5 19.5h3"/>
+              </svg>
+              <div>
+                <h3>iPhone / iPad</h3>
+                <p>iOS / iPadOS 16.4+</p>
+              </div>
+            </div>
+            <div class="specs">{{ iosNote }}</div>
+            <div class="links">
+              <a class="get" :href="iosStoreUrl" :aria-label="t('在 App Store 获取 ANet', 'View ANet in the App Store')">App Store ↗</a>
+            </div>
+          </article>
         </div>
         <p v-if="refreshFailed" class="missing" role="status">
           {{ t('未能检查新版本，仍可下载上方安装包。', 'Couldn’t check for updates. The installers above are still available.') }}
@@ -479,7 +512,7 @@ onMounted(() => {
         </p>
         <p v-if="unavailable.length" class="missing">
           {{ t('暂无公开安装包', 'No public installer') }} ·
-          <span v-for="(s, i) in unavailable" :id="s.id" :key="s.id">{{ i ? t('、', ', ') : '' }}{{ s.name }}{{ s.id === 'ios' ? t('（TestFlight 邀请制）', ' (TestFlight invites only)') : '' }}<a
+          <span v-for="(s, i) in unavailable" :id="s.id" :key="s.id">{{ i ? t('、', ', ') : '' }}{{ s.name }}<a
             v-for="a in s.tests" :key="a.name" :href="primaryUrl(a)" :data-devtest="a.name"
           > {{ t('开发者内测包', 'Developer test build') }}</a></span>
         </p>
@@ -547,6 +580,10 @@ onMounted(() => {
           <details v-for="s in available" :key="s.id">
             <summary>{{ s.name }}</summary>
             <p>{{ s.instruction }}</p>
+          </details>
+          <details>
+            <summary>iPhone / iPad</summary>
+            <p>{{ t('在 App Store 搜索「ANet - Agent Network」，轻点「获取」。打开后，输入电脑上使用的 Hub 地址，用同一账号登录。', 'Search the App Store for “ANet - Agent Network” and tap Get. Open the app and sign in with the same Hub address and account you use on your computer.') }}</p>
           </details>
           <details>
             <summary>{{ t('第一次打开应用', 'First time opening the app') }}</summary>

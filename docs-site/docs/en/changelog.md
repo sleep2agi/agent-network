@@ -1,5 +1,9 @@
 # Changelog
 
+## Downloads · iPhone and iPad {#ios-app-store}
+
+The [download page](/en/download#ios) now links to the App Store for iOS and iPadOS 16.4 or later. The app is not yet available in mainland China. Sign in with the same Hub address and account you use on your computer to [send your first task](/en/guide/getting-started#connect-client).
+
 ## Unreleased · Local node recovery check {#daemon-recovery}
 
 Run [`anet daemon recover`](/en/deploy/daemon#local-recovery) to check which local nodes still have a receiver after a network interruption. The check preserves explicit stops and existing sessions. Use `--apply --only <alias>` to start a missing bridge after reviewing the result.
