@@ -1,0 +1,22 @@
+ANet #6379  ·  Hub voice permissions and relay  ·  2026-12-16
+
+Docker, isolated from the network, Bun 1.3.14, one disposable SQLite DB per suite.
+No production data, accounts, vendor keys or billable calls.
+
+  bun test ./src/voice-asr.test.ts       6 passed / 49 assertions
+  bun test ./src/voice-asr-http.test.ts  5 passed / 108 assertions
+
+Real Hub on container loopback, synthetic owner/member/viewer/node/outsider.
+Tests cover direct mode compatibility, per-person speech grants, atomic setup
+and key rotation, stale writes, pausing mid-request, tenant isolation, and
+blocked legacy key requests after takeover. The simulated upstream checks
+the Doubao Flash request, multipart WAV transcription, MP3 synthesis,
+the selected voice, invalid responses and rotated Provider credentials.
+
+The Hub selects the endpoint and credential. User requests only include the
+granted revision and an explicit audio or text input. A change to a Provider
+or its credential requires administrator review before that grant works again.
+Paused recognition keeps legacy key issuance off. Rotate any key previously
+distributed to clients. Already distributed copies cannot be remotely erased.
+
+No live vendor, billing, physical microphone, device or store acceptance claimed.

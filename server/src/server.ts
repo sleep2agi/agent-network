@@ -68,6 +68,7 @@ import { inboxAtIsoUtc, inboxScope, inboxCrossNetworkRejected, inboxNetworkFilte
 import { canListOpencodeSessions } from "./opencode-session-access.js";
 import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
+import { handleVoiceModels, speechStatus, voiceModelsPath } from "./voice-models.js";
 import { decisionHandshake, decisionPluginPath, handleDecisions } from "./decision-plugin/index.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
@@ -5266,6 +5267,15 @@ return Bun.serve({
       }));
     }
 
+    if (url.pathname === voiceModelsPath) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (!restAuth.userId || restAuth.networkId || restAuth.isNodeChild || !requestToken(req)?.startsWith("utok_") ||
+          !isHumanToken(restAuth.tokenId)) return userTokenRequired(req);
+      const networkId = singleNetworkId(restScope);
+      if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      return withCors(req, await handleVoiceModels(req, { networkId, userId: restAuth.userId }));
+    }
+
     // The optional decision plugin has its own lifecycle and no send/dispatch hooks.
     if (url.pathname === decisionPluginPath) {
       if (!restAuth?.userId || restAuth.networkId || restAuth.isNodeChild || !requestToken(req)?.startsWith("utok_")) return userTokenRequired(req);
@@ -6005,13 +6015,18 @@ return Bun.serve({
       const role = restCallerNetworkRole(restAuth, networkId);
       const canManage = isAdmin || role === "owner" || role === "admin";
       const canUse = canManage || role === "member";
+      const voiceState = () => {
+        const speech = restAuth.userId && !restAuth.isNodeChild && isHumanToken(restAuth.tokenId)
+          ? speechStatus({ networkId, userId: restAuth.userId }) : undefined;
+        const res = Response.json({ ...readNetworkVoiceConfig(networkId, canManage, canUse && !speech?.asr), speech });
+        res.headers.set("Cache-Control", "no-store");
+        return withCors(req, res);
+      };
       if (req.method === "GET") {
         if (!isAdmin && !role) {
           return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network member only" }, { status: 403 }));
         }
-        const res = Response.json(readNetworkVoiceConfig(networkId, canManage, canUse));
-        res.headers.set("Cache-Control", "no-store");
-        return withCors(req, res);
+        return voiceState();
       }
       if (!canManage) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
@@ -6019,17 +6034,14 @@ return Bun.serve({
       const actorUserId = restAuth.userId ?? null;
       const actorUsername = restAuth.username ?? null;
       if (req.method === "DELETE") {
-        const res = Response.json(deleteNetworkVoiceConfig(networkId, actorUserId, actorUsername));
-        res.headers.set("Cache-Control", "no-store");
-        return withCors(req, res);
+        deleteNetworkVoiceConfig(networkId, actorUserId, actorUsername);
+        return voiceState();
       }
       const saved = saveNetworkVoiceConfig(networkId, actorUserId, actorUsername, body!);
       if (!saved.ok) {
         return withCors(req, Response.json(saved, { status: voiceWriteStatus(saved.error) }));
       }
-      const res = Response.json(saved);
-      res.headers.set("Cache-Control", "no-store");
-      return withCors(req, res);
+      return voiceState();
     }
 
     if (url.pathname === "/api/voice/credentials" && req.method === "GET") {
