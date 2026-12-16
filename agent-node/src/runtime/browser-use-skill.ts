@@ -14,8 +14,9 @@
 // 落点（四种 runtime 的通集）：
 //   <work>/.agents/skills/browser-use/SKILL.md   ← codex / opencode / grok 都读
 //   <work>/.claude/skills/browser-use/SKILL.md   ← claude 读；opencode 也读
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import { join } from "node:path";
 
 export const BROWSER_USE_SKILL_DIR = "browser-use";
@@ -66,7 +67,7 @@ export function repairBrowserUseFrontmatter(workdir: string): number {
       try {
         const current = lstatSync(target);
         if (current.ino !== stat.ino || current.mtimeMs !== stat.mtimeMs) continue;
-        renameSync(tmp, target);
+        renameOverExistingSync(tmp, target);
         repaired++;
       } finally {
         try { unlinkSync(tmp); } catch { /* already renamed */ }
