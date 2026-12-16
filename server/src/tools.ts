@@ -5298,7 +5298,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!row || row.op !== "agy_login_start") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "login_request_not_found" }) }] };
       }
-      const a: any = { node_id: row.node_id.startsWith("session:") ? undefined : row.node_id, alias: row.node_id.startsWith("session:") ? row.node_id.slice("session:".length) : alias, network_id: row.network_id };
+      const a: any = { node_id: row.node_id.startsWith("session:") ? undefined : row.node_id, alias: row.node_id.startsWith("session:") ? row.node_id.slice("session:".length) : undefined, network_id: row.network_id };
       return enqueueRulesFileRequest("agy_login_submit", { ...a, content: JSON.stringify({ login_id, code }) });
     },
   );
@@ -5403,7 +5403,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             request: {
               request_id: req.request_id,
               op: req.op,
-              ...(req.op === "write" || req.op === "skill_read" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" || req.op === "grok_login_read" || req.op === "grok_login_cancel" || isRuntimeInstallOp(req.op) ? { content: req.content ?? "" } : {}),
+              ...(req.op === "write" || req.op === "skill_read" || req.op === "agy_login_submit" || isSkillManageOp(req.op) || isFilesOp(req.op) || isLogsOp(req.op) || req.op === "codex_login_read" || req.op === "codex_login_cancel" || req.op === "grok_login_read" || req.op === "grok_login_cancel" || isRuntimeInstallOp(req.op) ? { content: req.content ?? "" } : {}),
             },
           }),
         }],
