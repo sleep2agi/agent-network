@@ -124,6 +124,7 @@ export async function decide(provider: Provider, input: Input, signal: AbortSign
     return parseAdvice(input, data?.answers);
   } catch (e) {
     if (e instanceof DecisionError) throw e;
-    throw new DecisionError(signal.aborted ? "timed_out" : "provider_failed", 502);
+    if (signal.aborted) throw new DecisionError("timed_out", 504);
+    throw new DecisionError("provider_failed", 502);
   }
 }

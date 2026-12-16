@@ -123,3 +123,37 @@ test("Jev and Gemini use separate typed endpoints; uncertain and invented choice
   expect(parseAdvice(input,{...answers,fit:{noul:0.2}}).pick).toBeUndefined();
   expect(()=>parseAdvice(input,{...answers,best:{...answers.best,choice:"invented"}})).toThrow();
 });
+
+test("switching off interrupts both transports and returns a revision conflict even if the provider rejects on abort", async () => {
+  for (const engine of ["jev","gemini"] as const) {
+    const update = (action:string,extra = {}) => saveInstance(net,{ action,revision:readInstance(net).revision,...extra });
+    update("install");
+    try {
+      update("configure",{ engine, credential:sentinel, project:"demo-6344" });
+      update("toggle",{ scene:"assignment",enabled:true });
+      const { revision } = update("toggle",{ enabled:true });
+      const body = { scene:"assignment", text:"Android", revision, confirm_engine:engine };
+      let started!: () => void;
+      const ready = new Promise<void>(resolve => { started=resolve; });
+      let calls = 0, stopped = 0;
+      const send = (async (_url,init) => {
+        calls++;
+        return new Promise<Response>((_,reject) => {
+          init?.signal?.addEventListener("abort", () => { stopped++; reject(Error("transport aborted")); }, { once:true });
+          started();
+        });
+      }) as typeof fetch;
+      const ask = () => handleDecisions(new Request("http://localhost/",{ method:"POST",body:JSON.stringify(body) }),
+        { networkId:net,userId:uid,tokenId:null }, { online:()=>true, send });
+      const pending = ask();
+      await Promise.race([ready, pending.then(() => { throw Error("expected an active provider"); })]);
+      expect((await call("PUT",{ action:"toggle",revision,enabled:false })).active).toBeNull();
+      const result = await pending;
+      expect(stopped).toBe(1);
+      expect(result.status).toBe(409);
+      expect(await result.json()).toEqual({ ok:false, network_id:net, error:"plugin_changed" });
+      expect((await ask()).status).toBe(409);
+      expect(calls).toBe(1);
+    } finally { update("uninstall"); }
+  }
+});
