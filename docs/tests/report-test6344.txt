@@ -8,3 +8,11 @@ push.test.ts                   27 pass, 0 fail
 Client smoke with isolated Docker Hub, SSE and local rules
 320 EN light, 390 ZH dark and 1180 ZH light. All four actions returned HTTP 200. Remote disable removed active review and preserved unsent draft. No dispatch, message, or task writes. Uninstall returned installed=false.
 Jev and Gemini transport responses were simulated. No live model credentials or production network used.
+
+Disable while a remote fetch rejects on abort
+The main 5f221662 test package aborted the transport and dropped the result but
+returned 502. The added regression case reproduced this before the correction.
+Updated Docker aggregate 4 passed, 76 expectations. An independent, network-off
+HTTP exercise with two simulated transports returned 200 for normal calls, 409
+for in-flight cancellation and 409 for stale retries. Both abort handlers ran.
+No further vendor call was made while disabled. Uninstall cleared both settings.

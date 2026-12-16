@@ -89,7 +89,13 @@ async function suggest(p: Principal, body: Record<string, unknown>, deps: Depend
     };
     if (signal.aborted) throw new DecisionError("timed_out", 504);
     const provider = { engine: state.engine, project: current.settings.project, credential: credential(networkId, current) };
-    const advice = await decide(provider, { scene, text, evidence, options }, controller.signal, deps.send);
+    const advice = await decide(provider, { scene, text, evidence, options }, controller.signal, deps.send)
+      .catch(error => {
+        // A real fetch rejects on abort. Recheck revision and access on that
+        // path too, so a deliberate switch-off is not reported as an outage.
+        valid();
+        throw error;
+      });
     valid();
     if (controller.signal.aborted) throw new DecisionError("timed_out", 504);
     const chosen = advice.pick === undefined ? null : options[advice.pick];
