@@ -288,7 +288,8 @@ export async function safelyFetchProbe(
 export type ProbeStatus =
   | "ok" | "auth_fail" | "quota" | "rate_limit"
   | "network_error" | "timeout" | "redirect_forbidden"
-  | "vendor_5xx" | "other_4xx" | "tls_error";
+  | "vendor_5xx" | "other_4xx" | "tls_error"
+  | "probe_resolve_unsafe_ip" | "probe_target_forbidden";
 
 export interface ProbeAckPayload {
   probe_id: string;
@@ -303,7 +304,7 @@ export function classifyProbeResponse(
   latencyMs: number,
 ): ProbeAckPayload {
   if (result.errorKind) {
-    return { probe_id: probeId, status: result.errorKind as ProbeStatus, latency_ms: latencyMs };
+    return { probe_id: probeId, status: result.errorKind, latency_ms: latencyMs };
   }
   const code = result.resp!.status;
   let status: ProbeStatus;

@@ -51,3 +51,14 @@ Repository checks
   four scripts reported the same failure counts on this candidate.
   The route table self-check produces no verdict. The REST scope and route
   order, MCP outcome domain and contract pairs checks passed.
+
+Follow-up checks on the revised handler
+- CI flagged two missing ProbeStatus members used for DNS safety failures
+  and a node tools/list size of 65,583 bytes (limit 65,550). Added the union
+  members, removed a cast and trimmed redundant field descriptions. All
+  bounds and tool names are unchanged. The typecheck ratchet on Node 20
+  and TypeScript 5.9.3 found no new or increased diagnostics. The underlying
+  type checker still reports 61 existing lines across 33 error identities.
+- Docker tool-audience-http passed 13/13. Node tools/list measured 65,504
+  bytes, user 59,934 and all 90,684. The HTTP suite (10) and daemon probes
+  (29) passed again.

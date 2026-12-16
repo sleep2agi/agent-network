@@ -1004,9 +1004,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       task_id: z.string().max(200).optional().catch(""),
       output: z.string().max(50000).optional(),
       score: z.number().min(0).max(10).optional().describe("Self-score 1-10"),
-      progress: z.number().min(0).max(100).optional().describe("Progress 0-100"),
-      server: z.string().max(200).optional().describe("Server"),
-      hostname: z.string().max(200).optional().describe("Hostname"),
+      // The field names and numeric bounds already carry these meanings.
+      // Keep the role-specific tools/list budget for capabilities.
+      progress: z.number().min(0).max(100).optional(),
+      server: z.string().max(200).optional(),
+      hostname: z.string().max(200).optional(),
       agent: z.string().max(100).optional().describe("Agent type"),
       project_dir: z.string().max(1000).optional().describe("Working dir"),
       // #1198 — OS account the process runs as (platform identity only; no env fallback).
