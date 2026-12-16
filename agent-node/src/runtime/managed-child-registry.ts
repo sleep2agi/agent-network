@@ -1008,14 +1008,16 @@ export async function reclaimExitedCodexWrapperChild(
     || rec.ownerPid !== process.pid || rec.ownerBootId !== getProcessBootId()) return;
   if (sameLinuxProcessGroupIdentity(rec, readManagedChildIdentity(rec.pid))) {
     const verified = verifyManagedChildProcessForKill(rec, nodeDir, readNodeIdFromConfig(nodeDir));
-    if (!verified.ok) {
-      warn(`[managed-children] cannot prove orphaned Codex listener pid=${rec.pid} (${verified.reason}); keeping record`);
-      return;
-    }
-    const gone = await terminateVerifiedOrphan(rec, 500, readManagedChildIdentity, defaultSignal,
-      ms => new Promise<void>(resolve => setTimeout(resolve, ms)), warn);
+    const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+    // A wrapper may already have forwarded TERM. During native teardown
+    // the DB and lock close before the PID disappears. Observe that exit
+    // without signaling a process whose ownership we can no longer prove.
+    const gone = verified.ok
+      ? await terminateVerifiedOrphan(rec, 500, readManagedChildIdentity, defaultSignal, pause, warn)
+      : await waitUntilIdentityGone(rec, 500, readManagedChildIdentity, pause);
     if (!gone) {
-      warn(`[managed-children] orphaned Codex listener still running pid=${rec.pid}`);
+      const reason = verified.ok ? "still running" : verified.reason;
+      warn(`[managed-children] orphaned Codex listener pid=${rec.pid} (${reason}); keeping record`);
       return;
     }
   }

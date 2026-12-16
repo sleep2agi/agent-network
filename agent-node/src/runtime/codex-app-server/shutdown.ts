@@ -13,11 +13,11 @@
 import type { ChildProcess } from "node:child_process";
 import { terminateOwnedChildProcess } from "../hot-secrets";
 import { reclaimExitedCodexWrapperChild, registerManagedChild } from "../managed-child-registry";
-import { darwinCodexListener } from "./darwin-process";
+import { darwinCodexListener, noteDarwinCodexShutdown } from "./darwin-process";
 
 // A shared main session can still have a private side-thread process.
 // Only actual spawn handles get the marker, never an attached URL.
-const owned = new WeakMap<ChildProcess, { cleanup?: () => Promise<void> }>();
+const owned = new WeakMap<ChildProcess, { beforeTerminate?: () => void; cleanup?: () => Promise<void> }>();
 
 export function trackOwnedCodexChild(proc: ChildProcess): void {
   owned.set(proc, {});
@@ -28,12 +28,14 @@ export function trackDarwinCodexListener(
 ): void {
   const state = owned.get(proc);
   if (!state || process.platform !== "darwin" || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
-  const pid = darwinCodexListener(proc.pid, port);
+  const parent = proc.pid;
+  const pid = darwinCodexListener(parent, port);
   if (!pid) return; // direct binary, or no independently verifiable child
   const record = registerManagedChild(nodeDir, { kind: "codex-app-server", pid, detached: false, warn });
   if (!record) return;
   // An abruptly killed wrapper won't forward the signal to its listener.
   // Keep the second record until the actual writer is confirmed gone.
+  state.beforeTerminate = () => noteDarwinCodexShutdown(record, nodeDir, parent, port);
   let cleanup: Promise<void> | undefined;
   state.cleanup = () => cleanup ??= reclaimExitedCodexWrapperChild(nodeDir, record, warn)
     .catch(() => warn(`[codex-app-server] unable to reap listener pid=${pid}; retaining record`));
@@ -42,8 +44,10 @@ export function trackDarwinCodexListener(
 
 export async function terminateOwnedCodexChild(proc: ChildProcess | null | undefined, graceMs?: number) {
   if (!proc) return;
+  const state = owned.get(proc);
+  if (proc.exitCode === null && proc.signalCode === null) state?.beforeTerminate?.();
   await terminateOwnedChildProcess(proc, graceMs);
-  if (proc.exitCode !== null || proc.signalCode !== null) await owned.get(proc)?.cleanup?.();
+  if (proc.exitCode !== null || proc.signalCode !== null) await state?.cleanup?.();
 }
 
 export interface ClosableCodexSession {

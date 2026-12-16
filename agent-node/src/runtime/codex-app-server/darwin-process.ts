@@ -40,6 +40,29 @@ export function darwinCodexListener(pid: number, port: number, run: Read = read)
   } catch { /* unavailable or already gone */ }
 }
 
+function hasPrivateFile(pid: number, nodeDir: string, run: Read) {
+  const home = join(realpathSync(nodeDir), "codex-home");
+  if (!lstatSync(home).isDirectory()) return false;
+  const open = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-Fpcn"]).split("\n");
+  const ownFile = open.some(line => line.startsWith("n" + home + "/")
+    && /^(?:thread-writer-locks\/[a-zA-Z0-9_-]+\.lock|(?:state|logs)_\d+\.sqlite(?:-wal|-shm)?)$/.test(line.slice(home.length + 2)));
+  return open.includes("p" + pid) && open.some(line => /^ccodex(?:-|$)/.test(line)) && ownFile;
+}
+
+// npm forwards TERM. Codex can close its DB and then stall, so attest the
+// live native child before TERM. This evidence must never survive a restart
+// or apply to a record read from disk, even one with the same PID.
+const stopping = new WeakMap<ManagedChildRecord, { nodeDir: string; port: number; until: number }>();
+export function noteDarwinCodexShutdown(
+  rec: ManagedChildRecord, nodeDir: string, parent: number, port: number, run: Read = read,
+): void {
+  try {
+    if (darwinCodexListener(parent, port, run) === rec.pid && hasPrivateFile(rec.pid, nodeDir, run)) {
+      stopping.set(rec, { nodeDir, port, until: performance.now() + 10_000 });
+    }
+  } catch { /* exit will still require fresh proof */ }
+}
+
 /** Called only after the parent died and the recorded PID identity matched.
  * The listener must have the dedicated node's own writer lock or Codex DB
  * open. A global/shared home, a symlink or a process name is insufficient. */
@@ -56,12 +79,10 @@ export function verifyDarwinCodexOrphan(
     if (!info || info.parent !== 1) return { ok: false, reason: "darwin_not_orphan_codex" };
     const pid = info.wrapper ? darwinCodexListener(rec.pid, info.port, run) : rec.pid;
     if (!pid) return { ok: false, reason: "darwin_unverified_listener" };
-    const home = join(realpathSync(nodeDir), "codex-home");
-    if (!lstatSync(home).isDirectory()) return { ok: false, reason: "darwin_not_private_home" };
-    const open = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-Fpcn"]).split("\n");
-    const ownFile = open.some(line => line.startsWith("n" + home + "/")
-      && /^(?:thread-writer-locks\/[a-zA-Z0-9_-]+\.lock|(?:state|logs)_\d+\.sqlite(?:-wal|-shm)?)$/.test(line.slice(home.length + 2)));
-    if (open.includes("p" + pid) && open.some(line => /^ccodex(?:-|$)/.test(line)) && ownFile) return { ok: true };
+    const proof = stopping.get(rec);
+    if (proof) stopping.delete(rec);
+    if (!info.wrapper && proof?.nodeDir === nodeDir && proof.port === info.port && proof.until > performance.now()) return { ok: true };
+    if (hasPrivateFile(pid, nodeDir, run)) return { ok: true };
   } catch { /* no process data, no signal */ }
   return { ok: false, reason: "darwin_unverified_codex_home" };
 }

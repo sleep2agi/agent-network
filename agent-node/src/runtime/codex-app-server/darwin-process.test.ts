@@ -6,7 +6,7 @@ import { join } from "node:path";
 import {
   readManagedChildIdentity, reclaimOrphanManagedChildren, registerManagedChild, type ManagedChildRecord,
 } from "../managed-child-registry";
-import { darwinCodexListener, verifyDarwinCodexOrphan } from "./darwin-process";
+import { darwinCodexListener, noteDarwinCodexShutdown, verifyDarwinCodexOrphan } from "./darwin-process";
 
 function fixture() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "anet-codex-")));
@@ -48,6 +48,18 @@ test("Darwin requires the recorded owner, orphaned Codex identity and this node'
     expect(listener(123)).toBe(456);
     expect(listener(42)).toBeUndefined();
     expect(listener(123, "p456\np567")).toBeUndefined();
+    // Normal teardown can close all files before the wrapper exits. Only
+    // a fresh proof for this exact native process may be used once.
+    const note = (open = files) => noteDarwinCodexShutdown(rec, dir, 42, 27345,
+      (file, args) => file === "/bin/ps" ? ps.replace(/^1 /, "42 ") : args.includes("-Fp") ? "p123" : open);
+    note("");
+    expect(check(ps, "")).toBe(false);
+    note();
+    expect(check(ps.replace("27345", "27346"), "")).toBe(false);
+    note();
+    expect(check(ps, "", { ...rec })).toBe(false);
+    expect(check(ps, "")).toBe(true);
+    expect(check(ps, "")).toBe(false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
