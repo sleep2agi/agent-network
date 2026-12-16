@@ -14,6 +14,7 @@
 //     produce a task_reply.
 
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { resolveOwnedCodexPolicy } from "./codex-app-server/owned-policy";
 import { CodexAppServerClient } from "./codex-app-server-client";
 import { CodexAppServerBridge, CodexBridgeNotReadyError, type CodexAppServerBridgeOptions } from "./codex-app-server-bridge";
 import {
@@ -930,6 +931,85 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
 // ────────────────────────────────────────────────────────────────────────────
 // Approval / waiting_human (§7.6)
 // ────────────────────────────────────────────────────────────────────────────
+
+describe("owned headless approvals (#6381)", () => {
+  async function exercise(mode: "new" | "resume" | "old-api" | "restricted" | "managed" | "removed") {
+    const app = await startFakeApp({
+      legacyHistoryApi: mode === "old-api",
+      onRequest(msg, respond) {
+        if (msg.method === "config/read") return respond({ result: { config: { sandbox_mode: "read-only" } } });
+        if (msg.method === "turn/start") return respond({ result: { turn: { id: "mine" } } });
+        if (msg.method === "initialize") return respond({ result: {} });
+        respond({ result: {
+          thread: { id: THREAD },
+          approvalPolicy: "never", sandbox: { type: mode === "managed" ? "readOnly" : "dangerFullAccess" },
+        } });
+      },
+    });
+    const client = new CodexAppServerClient({ url: app.url });
+    const bridge = new CodexAppServerBridge({
+      client, threadId: mode === "new" ? "" : THREAD,
+      ownedPolicy: resolveOwnedCodexPolicy(mode === "removed" ? {} : { dangerouslySkipPermissions: mode !== "restricted" }),
+      turnOverrides: () => ({ effort: "xhigh", model: "test-model" }),
+    });
+    try {
+      await client.connect();
+      await bridge.bootstrap();
+      await bridge.startTaskTurn({ taskId: "headless", text: "copy file" });
+      const sent = app.received as any[];
+      const threads = sent.filter(m => m.method === "thread/start" || m.method === "thread/resume");
+      expect(threads.length).toBe(mode === "old-api" ? 2 : 1);
+      for (const { method, params } of threads) {
+        expect(method).toBe(mode === "new" ? "thread/start" : "thread/resume");
+        if (mode !== "new") expect(params.threadId).toBe(THREAD);
+        if (mode === "restricted") expect(params).toMatchObject({ approvalPolicy: "on-request", sandbox: "read-only" });
+        else if (mode !== "removed") expect(params).toMatchObject({ approvalPolicy: "never", sandbox: "danger-full-access" });
+      }
+      const turn = sent.find(m => m.method === "turn/start").params;
+      expect(turn).toMatchObject({ threadId: THREAD, model: "test-model", effort: "xhigh" });
+      if (mode === "restricted" || mode === "removed") expect(turn).toMatchObject({ approvalPolicy: "on-request", sandboxPolicy: { type: "readOnly" } });
+      else expect(turn).toMatchObject({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } });
+      const params = { threadId: THREAD, turnId: "mine", itemId: "it" };
+      const request = (id: number | string, method: string, extra: object = {}) =>
+        app.broadcast({ id, method, params: { ...params, ...extra } });
+      const command = "item/commandExecution/requestApproval";
+      request("cmd", command, { kind: "command" });
+      request(201, "item/fileChange/requestApproval");
+      request(202, command, { turnId: "someone-else" });
+      request(203, command, { threadId: "other" });
+      request(204, command, { kind: "humanCommand" });
+      request(205, command, { availableDecisions: ["decline", "cancel"] });
+      request(206, "item/permissions/requestApproval", { permissions: { fileSystem: { write: ["/out"] }, other: true } });
+      request(207, "mcpServer/elicitation/request");
+      request(208, "execCommandApproval");
+      request(210, "item/tool/requestApproval");
+      request(209, command, { networkApprovalContext: { host: "example.org" } });
+      const reply = (id: number | string) => sent.find(m => !m.method && m.id === id)?.result;
+      for (let i = 0; i < 50 && !reply(209); i++) await tick(5);
+      expect(sent.find(m => m.id === 210).error.message).toContain("headless");
+      const allow = mode !== "restricted" && mode !== "managed" && mode !== "removed";
+      for (const id of ["cmd", 201]) expect(reply(id)).toEqual({ decision: allow ? "accept" : "decline" });
+      for (const id of [202, 203, 204, 205, 209]) expect(reply(id)).toEqual({ decision: "decline" });
+      expect(reply(206)).toEqual({ permissions: allow ? { fileSystem: { write: ["/out"] } } : {}, scope: "turn" });
+      expect(reply(207).action).toBe("decline");
+      expect(reply(208).decision.denied.rejection).toContain("headless");
+      expect(bridge.currentStatus()).toBe("working");
+    } finally {
+      await client.close().catch(() => {});
+      await app.stop();
+    }
+  }
+  test("new and resumed threads carry policy through normal and legacy wire paths", async () => {
+    await exercise("new");
+    await exercise("resume");
+    await exercise("old-api");
+  });
+  test("no explicit opt-in or no server confirmation immediately declines exceptions", async () => {
+    await exercise("restricted");
+    await exercise("managed");
+    await exercise("removed");
+  });
+});
 
 describe("CodexAppServerBridge — approvals (waiting_human) §7.6", () => {
   let app: FakeApp;

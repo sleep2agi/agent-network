@@ -430,11 +430,10 @@ import {
   createHotSecretController,
   isHotSecretActivationSupported,
   resolveLauncherSecretHandshake,
-  terminateOwnedChildProcess,
   type HotSecretController,
 } from "./runtime/hot-secrets.js";
 import { createCodexSessionManager } from "./runtime/codex-app-server/session-manager";
-import { closeCodexAppServerRuntime } from "./runtime/codex-app-server/shutdown";
+import { closeCodexAppServerRuntime, terminateOwnedCodexChild } from "./runtime/codex-app-server/shutdown";
 import { buildGrokChildEnv } from "./runtime/grok-child-env";
 import {
   collectKnownCredentialValues,
@@ -2030,6 +2029,12 @@ let NODE_CODEX_HOME: string | undefined = (RUNTIME === "codex" || RUNTIME === "c
   })()
   : undefined;
 try {
+  if (RUNTIME === "codex-app-server") {
+    const { repairBrowserUseFrontmatter } = await import("./runtime/browser-use-skill.js");
+    for (const dir of new Set([process.cwd(), NODE_DIR])) {
+      if (dir && repairBrowserUseFrontmatter(dir)) log("[skills] repaired default browser-use metadata");
+    }
+  }
   await installTeamSkills(RUNTIME, { workDir: process.cwd(), codexHome: NODE_CODEX_HOME }, { log, warn }); // board-team-skills-install
 } catch (err: any) {
   warn(`[skills] 团队技能安装失败：${err?.message || err}`);
@@ -4339,6 +4344,8 @@ async function ensureCodexAppServerSession(): Promise<
       deferThreadUntilTui: process.env.ANET_COPRESENCE_BRIDGE === "1" && !codexAppServerThreadId,
       initialDeferredThreadId: codexPendingThreadId,
       onDeferredCandidate: (threadId) => writebackCodexPendingThread(threadId, codexAppServerUrl ?? ""),
+      dangerouslySkipPermissions: process.env.ANET_COPRESENCE_BRIDGE === "1"
+        ? undefined : fileConfig.flags?.dangerouslySkipPermissions,
       approvalPolicy: (fileConfig.flags as { approvalPolicy?: string } | undefined)?.approvalPolicy,
       sandboxMode: (fileConfig.flags as { sandboxMode?: string } | undefined)?.sandboxMode,
       reasoningEffort: isReasoningEffortValue((fileConfig.flags as { modelReasoningEffort?: unknown } | undefined)?.modelReasoningEffort)
@@ -4512,13 +4519,13 @@ function ensureHotSecretsController(): HotSecretController | null {
               if (session.threadId) writebackCodexThread(session.threadId);
               codexAppServerSessionManager.invalidate(session);
               try { session.client.close(); } catch { /* noop */ }
-              await terminateOwnedChildProcess(session.proc);
+              await terminateOwnedCodexChild(session.proc);
             }
             if (sideThreadOwnedSession?.proc) {
               const ownedSide = sideThreadOwnedSession;
               sideThreadOwnedSession = null;
               try { ownedSide.client.close(); } catch { /* noop */ }
-              await terminateOwnedChildProcess(ownedSide.proc);
+              await terminateOwnedCodexChild(ownedSide.proc);
             }
           }
           // 3. antigravity-acp keeps a warm ACP child across turns (#6005); invalidate it

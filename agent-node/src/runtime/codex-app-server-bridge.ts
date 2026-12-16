@@ -6,8 +6,8 @@
 //   - Maps each Agent Network task_id ↔ one Codex `turnId`.
 //   - Filters incoming events to the configured thread and `pendingTurns`
 //     the bridge itself created (per RFC §7.5).
-//   - Records `waiting_human` when a reverse request arrives, WITHOUT
-//     responding — approvals belong to the human TUI (§7.6).
+//   - Shared: leave approvals to the human TUI (§7.6).
+//   - Owned: resolve headless approvals for the current network turn only.
 //   - Emits `task_reply` with the final agent text mapped back to the
 //     originating `task_id` when its turn completes.
 //
@@ -22,7 +22,8 @@
 //   - Run a tool proxy (§8.6 later).
 
 import { EventEmitter } from "events";
-import { CodexAppServerClient } from "./codex-app-server-client";
+import { confirmedUnattendedPolicy, headlessApprovalReply, resolveOwnedCodexPolicy, type OwnedCodexPolicy } from "./codex-app-server/owned-policy";
+import { CodexAppServerClient, type JsonRpcReverseRequest } from "./codex-app-server-client";
 import { DEFAULT_RESUME_ATTEMPTS, DEFAULT_RESUME_TIMEOUT_MS } from "./codex-app-server/resume-timeout";
 import { isCodexSideEffectItem } from "./capacity-retry";
 import type { PersistedTurnResult, OwnedFollowUpReceiptEntry } from "./codex-app-server/receipt-ledger";
@@ -38,6 +39,8 @@ const RECENT_TURNS_PAGE_SIZE = 10;
 // ────────────────────────────────────────────────────────────────────────────
 
 export interface CodexAppServerBridgeOptions {
+  /** Omit on attached/shared servers, even if the node has local flags. */
+  ownedPolicy?: OwnedCodexPolicy;
   ownedFollowUpAdapter?: OwnedFollowUpAdapter;
   client: CodexAppServerClient;
   /**
@@ -146,7 +149,7 @@ interface QueuedCodexTask {
 }
 
 export interface WaitingApproval {
-  reverseRequestId: number;
+  reverseRequestId: number | string;
   method: string;
   params: unknown;
   observedAt: number;
@@ -181,6 +184,7 @@ export class CodexBridgeNotReadyError extends Error {
  * Events:
  *   - "status_changed"    → { previous, current }
  *   - "waiting_human"     → WaitingApproval (bridge did not respond)
+ *   - "headless_approval" → { method, accepted } (no sensitive request data)
  *   - "approval_resolved" → { reverseRequestId } — from serverRequest/resolved
  *   - "task_started"      → { taskId, turnId, steered } — model budget starts
  *   - "task_activity"     → CodexAppServerTaskActivity — exact owned turn made progress
@@ -228,6 +232,8 @@ export class CodexAppServerBridge extends EventEmitter {
   private readonly onDeferredCandidate?: (threadId: string) => void | Promise<void>;
   private readonly isDeferredThreadMaterialized?: (threadId: string) => boolean | Promise<boolean>;
   private readonly shouldStartQueued?: CodexAppServerBridgeOptions["shouldStartQueued"];
+  private ownedPolicy?: OwnedCodexPolicy;
+  private unattendedConfirmed = false;
   private readonly turnOverrides?: CodexAppServerBridgeOptions["turnOverrides"];
   private readonly ownedFollowUps?: OwnedFollowUpController;
   /**
@@ -255,7 +261,7 @@ export class CodexAppServerBridge extends EventEmitter {
   /** Stable task identity across turn-id replacement races. */
   private pendingByClientUserMessageId = new Map<string, PendingTurn>();
   /** Reverse-request ids we've observed but not resolved (bridge policy). */
-  private waitingApprovals = new Map<number, WaitingApproval>();
+  private waitingApprovals = new Map<number | string, WaitingApproval>();
   /**
    * Waiting tasks: authenticated Dashboard first, stable FIFO within each lane.
    * The original single-lane queue (通信龙 review finding #2;
@@ -292,6 +298,7 @@ export class CodexAppServerBridge extends EventEmitter {
     this.isDeferredThreadMaterialized = opts.isDeferredThreadMaterialized;
     this.shouldStartQueued = opts.shouldStartQueued;
     this.turnOverrides = opts.turnOverrides;
+    this.ownedPolicy = opts.ownedPolicy;
     if (opts.ownedFollowUpAdapter) this.ownedFollowUps = new OwnedFollowUpController(opts.ownedFollowUpAdapter, {
       threadId: () => this.threadId,
       steer: async (entry, text) => {
@@ -473,6 +480,10 @@ export class CodexAppServerBridge extends EventEmitter {
       try {
         resumeMs = await this.resumeWithDeadline(this.threadId);
       } catch (e) {
+        if (this.ownedPolicy && /already has an active writer/i.test((e as Error)?.message ?? "")) {
+          throw new Error(`Codex thread ${this.threadId.slice(0, 12)} already has an active writer. ` +
+            "Close the previous app-server for this node and retry. The thread ID and lock were preserved.", { cause: e });
+        }
         if (!isNoRollout(e)) throw e;
         // Persisted id never got a rollout (e.g. node created but never ran
         // a turn) — create a fresh thread rather than wedging at boot.
@@ -538,9 +549,12 @@ export class CodexAppServerBridge extends EventEmitter {
    * only that rejection falls back to the legacy form — a timeout never does.
    */
   private async resumeThread(threadId: string, timeoutMs?: number): Promise<void> {
+    const params = { threadId, ...this.ownedPolicy?.thread };
+    this.unattendedConfirmed = false;
     if (!this.historyPagingUnsupported.has("thread/resume")) {
       try {
-        await this.client.request("thread/resume", { threadId, excludeTurns: true }, timeoutMs);
+        const resumed = await this.client.request("thread/resume", { ...params, excludeTurns: true }, timeoutMs);
+        await this.checkResumedPolicy(resumed);
         return;
       } catch (e) {
         if (!isUnsupportedHistoryPaging(e, "excludeTurns")) throw e;
@@ -548,7 +562,27 @@ export class CodexAppServerBridge extends EventEmitter {
         this.emit("history_paging_unsupported", { method: "thread/resume" });
       }
     }
-    await this.client.request("thread/resume", { threadId }, timeoutMs);
+    const resumed = await this.client.request("thread/resume", params, timeoutMs);
+    await this.checkResumedPolicy(resumed);
+  }
+
+  private async checkResumedPolicy(resumed: unknown): Promise<void> {
+    this.unattendedConfirmed = confirmedUnattendedPolicy(resumed);
+    const policy = this.ownedPolicy;
+    if (!policy || policy.sandboxMode || (resumed as { sandbox?: { type?: string } })?.sandbox?.type !== "dangerFullAccess") return;
+    // The setting may have been removed instead of switched to false. Codex
+    // 0.177 can restore a previous full sandbox even after the TOML changed.
+    // Distinguish an intentional local setting from that stale grant before
+    // the first turn. Never log config/read results (they may include secrets).
+    const settings = await this.client.request<{ config?: { sandbox_mode?: string; approval_policy?: string } }>(
+      "config/read", { includeLayers: false, cwd: process.cwd() }, 2_000,
+    ).catch(() => undefined);
+    const config = settings?.config;
+    if (config?.sandbox_mode === "danger-full-access") return;
+    this.ownedPolicy = resolveOwnedCodexPolicy({
+      approvalPolicy: policy.approvalPolicy ?? (config?.approval_policy === "untrusted" ? "untrusted" : "on-request"),
+      sandboxMode: config?.sandbox_mode === "workspace-write" ? "workspace-write" : "read-only",
+    });
   }
 
   /**
@@ -584,7 +618,8 @@ export class CodexAppServerBridge extends EventEmitter {
     const started = await this.client.request<{
       threadId?: string;
       thread?: { id?: string };
-    }>("thread/start", {});
+    }>("thread/start", this.ownedPolicy?.thread ?? {});
+    this.unattendedConfirmed = confirmedUnattendedPolicy(started);
     const id = started?.threadId ?? started?.thread?.id;
     if (!id) {
       throw new Error(
@@ -642,6 +677,7 @@ export class CodexAppServerBridge extends EventEmitter {
     try {
       const overrides = this.turnOverrides?.();
       const turnParams: Record<string, unknown> = {
+        ...this.ownedPolicy?.turn,
         threadId: this.threadId,
         clientUserMessageId,
         input: [{ type: "text", text: promptPrefix + input.text }],
@@ -1026,8 +1062,8 @@ export class CodexAppServerBridge extends EventEmitter {
     this.client.on("error", (err) => this.emit("client_error", err));
     this.client.on("serverRequest/resolved", (params) => this.onApprovalResolved(params));
 
-    // Reverse requests: approvals must NOT be answered by this bridge.
-    this.client.on("reverse_request", (rr: { id: number; method: string; params: unknown }) =>
+    // Shared TUI requests remain human-owned. Only headless approvals are handled.
+    this.client.on("reverse_request", (rr: JsonRpcReverseRequest) =>
       this.onReverseRequest(rr),
     );
 
@@ -1104,12 +1140,27 @@ export class CodexAppServerBridge extends EventEmitter {
     ));
   }
 
-  private onReverseRequest(rr: { id: number; method: string; params: unknown }): void {
-    // The set of methods that indicate a human decision. We deliberately
-    // widen this to anything that looks like an approval or user-input
-    // request, per §7.6. Non-matching reverse requests are still recorded
-    // (Phase 0 policy: don't respond to *anything* until a later phase
-    // gates specific tool methods through a proxy).
+  private onReverseRequest(rr: JsonRpcReverseRequest): void {
+    if (this.ownedPolicy) {
+      const p = rr.params as { threadId?: string; turnId?: string } | null;
+      const active = this.activeTurnId;
+      const allow = this.ownedPolicy.allowUnattended && this.unattendedConfirmed
+        && p?.threadId === this.threadId && !!active && p.turnId === active && this.pendingTurns.has(active);
+      const reply = headlessApprovalReply(rr.method, rr.params, allow);
+      if (reply) {
+        // Only the decision is observable here. A request can carry sensitive
+        // command lines, filesystem paths, or authorization URLs.
+        this.client.respondToReverseRequest(rr.id, reply.result);
+        this.emit("headless_approval", { method: rr.method, accepted: reply.accepted });
+        return;
+      }
+      if (rr.method.endsWith("/requestApproval")) {
+        this.client.errorReverseRequest(rr.id, -32601, "Unsupported approval on a headless node. Use an interactive client.");
+        this.emit("headless_approval", { method: "unsupported approval", accepted: false });
+        return;
+      }
+    }
+    // Never answer for a human's TUI or assume consent for other RPCs.
     const waiting: WaitingApproval = {
       reverseRequestId: rr.id,
       method: rr.method,
@@ -1771,10 +1822,10 @@ function displaySender(from?: string): string | undefined {
   return from;
 }
 
-function extractReverseRequestId(params: unknown): number | null {
+function extractReverseRequestId(params: unknown): number | string | null {
   if (!params || typeof params !== "object") return null;
   const p = params as { reverseRequestId?: unknown; requestId?: unknown };
-  if (typeof p.reverseRequestId === "number") return p.reverseRequestId;
-  if (typeof p.requestId === "number") return p.requestId;
+  if (typeof p.reverseRequestId === "number" || typeof p.reverseRequestId === "string") return p.reverseRequestId;
+  if (typeof p.requestId === "number" || typeof p.requestId === "string") return p.requestId;
   return null;
 }

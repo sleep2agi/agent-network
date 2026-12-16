@@ -12,6 +12,39 @@
 
 import type { ChildProcess } from "node:child_process";
 import { terminateOwnedChildProcess } from "../hot-secrets";
+import { reclaimExitedCodexWrapperChild, registerManagedChild } from "../managed-child-registry";
+import { darwinCodexListener } from "./darwin-process";
+
+// A shared main session can still have a private side-thread process.
+// Only actual spawn handles get the marker, never an attached URL.
+const owned = new WeakMap<ChildProcess, { cleanup?: () => Promise<void> }>();
+
+export function trackOwnedCodexChild(proc: ChildProcess): void {
+  owned.set(proc, {});
+}
+
+export function trackDarwinCodexListener(
+  proc: ChildProcess, nodeDir: string, port: number, warn: (message: string) => void,
+): void {
+  const state = owned.get(proc);
+  if (!state || process.platform !== "darwin" || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  const pid = darwinCodexListener(proc.pid, port);
+  if (!pid) return; // direct binary, or no independently verifiable child
+  const record = registerManagedChild(nodeDir, { kind: "codex-app-server", pid, detached: false, warn });
+  if (!record) return;
+  // An abruptly killed wrapper won't forward the signal to its listener.
+  // Keep the second record until the actual writer is confirmed gone.
+  let cleanup: Promise<void> | undefined;
+  state.cleanup = () => cleanup ??= reclaimExitedCodexWrapperChild(nodeDir, record, warn)
+    .catch(() => warn(`[codex-app-server] unable to reap listener pid=${pid}; retaining record`));
+  proc.once("exit", state.cleanup);
+}
+
+export async function terminateOwnedCodexChild(proc: ChildProcess | null | undefined, graceMs?: number) {
+  if (!proc) return;
+  await terminateOwnedChildProcess(proc, graceMs);
+  if (proc.exitCode !== null || proc.signalCode !== null) await owned.get(proc)?.cleanup?.();
+}
 
 export interface ClosableCodexSession {
   client: { close(): void };
@@ -59,7 +92,7 @@ export async function closeCodexAppServerRuntime<T extends ClosableCodexSession>
   const warn = deps.warn ?? (() => {});
   const graceMs = deps.graceMs ?? 2_000;
   const pendingWaitMs = deps.pendingWaitMs ?? 1_500;
-  const terminate = deps.terminateProc ?? terminateOwnedChildProcess;
+  const terminate = deps.terminateProc ?? terminateOwnedCodexChild;
   const isShared = Boolean(deps.sharedServerUrl && deps.sharedServerUrl.trim());
 
   const closedSessionSet = new Set<T>();
@@ -82,7 +115,7 @@ export async function closeCodexAppServerRuntime<T extends ClosableCodexSession>
     } catch (e: any) {
       warn(`[codex-app-server] client close failed (${label}, ${deps.reason}): ${e?.message || e}`);
     }
-    if (isShared || !session.proc) {
+    if (!session.proc || (isShared && !owned.has(session.proc))) {
       if (isShared) {
         skippedSharedKill = true;
         log(`[codex-app-server] detached from shared server (${label}, ${deps.reason})`);
@@ -116,8 +149,9 @@ export async function closeCodexAppServerRuntime<T extends ClosableCodexSession>
 
   // 3. Terminate any in-flight owned child processes spawned during startup
   //    (e.g. still inside waitWs/bootstrap before sessionManager.current() is populated).
-  if (!isShared && deps.inFlightOwnedProcs && deps.inFlightOwnedProcs.size > 0) {
+  if (deps.inFlightOwnedProcs && deps.inFlightOwnedProcs.size > 0) {
     for (const proc of [...deps.inFlightOwnedProcs]) {
+      if (isShared && !owned.has(proc)) continue;
       if (terminatedProcSet.has(proc)) continue;
       terminatedProcSet.add(proc);
       log(`[codex-app-server] stopping in-flight owned child pid=${proc.pid ?? "?"} (${deps.reason})`);

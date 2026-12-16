@@ -47,6 +47,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { verifyDarwinCodexOrphan } from "./codex-app-server/darwin-process";
 import { atomicWriteJson } from "./config-apply.js";
 import {
   ATTACH_CLEAN_ENV,
@@ -170,7 +171,8 @@ export function readHostBootId(): string | undefined {
   }
   if (process.platform === "darwin") {
     try {
-      const raw = execFileSync("sysctl", ["-n", "kern.boottime"], {
+      const raw = execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], {
+        timeout: 1200,
         encoding: "utf8",
         env: { ...process.env, LC_ALL: "C" },
         stdio: ["ignore", "pipe", "ignore"],
@@ -212,7 +214,8 @@ export function readManagedChildIdentity(pid: number): LinuxProcessGroupIdentity
   }
   if (process.platform === "darwin") {
     try {
-      const raw = execFileSync("ps", ["-o", "pgid=,lstart=", "-p", String(pid)], {
+      const raw = execFileSync("/bin/ps", ["-o", "pgid=,lstart=", "-p", String(pid)], {
+        timeout: 1200,
         encoding: "utf8",
         env: { ...process.env, LC_ALL: "C" },
         stdio: ["ignore", "pipe", "ignore"],
@@ -813,14 +816,17 @@ function verifyLinuxEnvironOwnership(
  *   1. `ppid` is PID 1 or a verified init/subreaper,
  *   2. `/proc/<pid>/exe` or `/proc/<pid>/cmdline` matches `rec.kind`,
  *   3. `/proc/<pid>/environ` confirms this exact node.
- * On non-Linux (where `/proc` inspection is unavailable), refuses to kill unless
- * a test/platform verifier proves ownership.
+ * macOS: only registered, orphaned Codex processes with matching private
+ * open files can pass. Other processes/platforms remain unsupported.
  */
 export function verifyManagedChildProcessForKill(
   rec: ManagedChildRecord,
   nodeDir: string,
   expectedNodeId: string | undefined,
 ): VerifyManagedChildResult {
+  if (process.platform === "darwin") {
+    return verifyDarwinCodexOrphan(rec, nodeDir, expectedNodeId, readHostBootId());
+  }
   if (process.platform !== "linux") {
     return { ok: false, reason: "unsupported_platform_proc_verify" };
   }
@@ -971,6 +977,9 @@ async function terminateVerifiedOrphan(
   const target = rec.detached && rec.pgrp === rec.pid && rec.pgrp > 1 ? -rec.pgrp : rec.pid;
   let signalFailed = false;
   try {
+    // ps/lsof may have taken time. Recheck PID identity immediately before
+    // the first signal as well as before escalation.
+    if (!sameLinuxProcessGroupIdentity(expected, readId(rec.pid))) return true;
     sendSignal(target, "SIGTERM");
   } catch (e: any) {
     signalFailed = true;
@@ -988,6 +997,29 @@ async function terminateVerifiedOrphan(
     gone = await waitUntilIdentityGone(expected, graceMs, readId, sleep);
   }
   return gone;
+}
+
+/** npm's child may outlive its launcher. Only the launcher exit handler
+ * may invoke this for a verified child of our own current process. */
+export async function reclaimExitedCodexWrapperChild(
+  nodeDir: string, rec: ManagedChildRecord, warn: (message: string) => void,
+): Promise<void> {
+  if (process.platform !== "darwin" || rec.kind !== "codex-app-server"
+    || rec.ownerPid !== process.pid || rec.ownerBootId !== getProcessBootId()) return;
+  if (sameLinuxProcessGroupIdentity(rec, readManagedChildIdentity(rec.pid))) {
+    const verified = verifyManagedChildProcessForKill(rec, nodeDir, readNodeIdFromConfig(nodeDir));
+    if (!verified.ok) {
+      warn(`[managed-children] cannot prove orphaned Codex listener pid=${rec.pid} (${verified.reason}); keeping record`);
+      return;
+    }
+    const gone = await terminateVerifiedOrphan(rec, 500, readManagedChildIdentity, defaultSignal,
+      ms => new Promise<void>(resolve => setTimeout(resolve, ms)), warn);
+    if (!gone) {
+      warn(`[managed-children] orphaned Codex listener still running pid=${rec.pid}`);
+      return;
+    }
+  }
+  unregisterManagedChild(nodeDir, rec.pid, rec.startTicks, warn);
 }
 
 /**
@@ -1012,7 +1044,9 @@ export async function reclaimOrphanManagedChildren(
   const readId = opts.readIdentity ?? readManagedChildIdentity;
   const sendSignal = opts.signalTarget ?? defaultSignal;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const verify = opts.verifyProcess ?? ((rec: ManagedChildRecord) => verifyManagedChildProcessForKill(rec, nodeDir, rec.nodeId ?? expectedNodeId));
+  const verify = opts.verifyProcess ?? ((rec: ManagedChildRecord) => verifyManagedChildProcessForKill(
+    rec, nodeDir, process.platform === "darwin" ? expectedNodeId : rec.nodeId ?? expectedNodeId,
+  ));
 
   const { records, unreadable: registryUnreadable } = readManagedChildrenDetailed(nodeDir);
   if (registryUnreadable) {

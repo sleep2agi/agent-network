@@ -87,7 +87,7 @@ export interface JsonRpcNotification<P = unknown> {
 /** Server-initiated request (a JSON-RPC "call" from server to client). */
 export interface JsonRpcReverseRequest<P = unknown> {
   jsonrpc?: "2.0";
-  id: number;
+  id: number | string;
   method: string;
   params?: P;
 }
@@ -196,10 +196,8 @@ export function codexAppServerConnectionError(
  *   - <method>                      → notification's params, keyed by method
  *   - "reverse_request"             → { id, method, params } — server called us
  *
- * The bridge listens for `reverse_request`, records `waiting_human` on
- * approval methods, and does NOT call `respondToReverseRequest` in Phase 0.
- * A helper is provided for later phases when we do want to answer
- * (`tool/*` for the local tool proxy, once that exists).
+ * Shared TUI approvals remain with the human. Only an owned headless
+ * bridge may respond to the specific approval methods it understands.
  */
 export class CodexAppServerClient extends EventEmitter {
   private ws: WebSocket | null = null;
@@ -358,13 +356,8 @@ export class CodexAppServerClient extends EventEmitter {
     this.ws.send(JSON.stringify(payload));
   }
 
-  /**
-   * Respond to a **reverse request** from the server. Phase 0 bridge MUST
-   * NOT call this for approvals — the human TUI is the sole approver. It is
-   * exposed here for later phases (tool proxy, etc.). Refusing to expose the
-   * primitive would just push callers to reach into `ws.send` themselves.
-   */
-  respondToReverseRequest<R = unknown>(id: number, result: R): void {
+  /** Respond to a server-initiated request as gated by bridge policy. */
+  respondToReverseRequest<R = unknown>(id: number | string, result: R): void {
     if (!this.ws || this.closed) {
       throw new Error("CodexAppServerClient not connected or already closed");
     }
@@ -372,7 +365,7 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   /** Error-form response to a reverse request (also gated to bridge policy). */
-  errorReverseRequest(id: number, code: number, message: string, data?: unknown): void {
+  errorReverseRequest(id: number | string, code: number, message: string, data?: unknown): void {
     if (!this.ws || this.closed) {
       throw new Error("CodexAppServerClient not connected or already closed");
     }
