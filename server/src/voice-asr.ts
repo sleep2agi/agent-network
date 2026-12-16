@@ -246,7 +246,12 @@ export function readNetworkVoiceConfig(
 export function readNetworkVoiceCredentials(
   networkId: string,
   actor?: { userId: string | null; username: string | null },
+  purpose: "issue" | "recognize" = "issue",
 ): VoiceCredentialsReadResult {
+  // Once recognition is managed, even old clients must not get a reusable key.
+  if (purpose === "issue" && db.get("SELECT 1 FROM network_voice_models WHERE network_id=?1 AND channel='asr'", networkId)) {
+    return { ok: false, status: 403, error: "voice_managed", message: "请使用 Hub 语音识别" };
+  }
   const row = db.get<StoredSecretRow>(
     `SELECT enabled, provider, auth_mode, app_id, endpoint, stream_endpoint, stream_resource_id, key_hint,
             ciphertext_b64, iv_b64, tag_b64,
@@ -271,7 +276,7 @@ export function readNetworkVoiceCredentials(
     return { ok: false, status: 503, error: errCode, message: "Hub 加密主密钥不可用，无法读取语音配置" };
   }
   const authMode: VoiceAuthMode = row.auth_mode === "app-token" ? "app-token" : "api-key";
-  logAudit(
+  if (purpose === "issue") logAudit(
     actor?.userId ?? null,
     actor?.username ?? null,
     "voice_credentials.issue",

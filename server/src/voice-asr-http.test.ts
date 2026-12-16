@@ -321,3 +321,142 @@ describe("Hub /api/voice/* key distribution HTTP endpoints (#5653)", () => {
     });
   });
 });
+
+describe("Hub voice models and per-person access (#6379)", () => {
+  async function call(token: string, method = "GET", body?: object, resource = "models") {
+    const r = await fetch(base + "/api/voice/" + resource + "?network_id=" + ownerNetworkId, {
+      method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: r.status, cache: r.headers.get("cache-control"), data: await r.json() as any };
+  }
+
+  function wav() {
+    const b = Buffer.alloc(364);
+    b.write("RIFF"); b.writeUInt32LE(356, 4); b.write("WAVEfmt ", 8);
+    b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+    b.writeUInt32LE(16000, 24); b.writeUInt32LE(32000, 28); b.writeUInt16LE(2, 32);
+    b.writeUInt16LE(16, 34); b.write("data", 36); b.writeUInt32LE(320, 40);
+    return b.toString("base64");
+  }
+
+  const send = (body: object) => new Request("https://hub.example/api/voice/models", {
+    method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" },
+  });
+
+  test("selected members can dictate without a reusable key, with atomic setup, pause and revision checks", async () => {
+    const { handleVoiceModels } = await import("./voice-models.js");
+    const { db } = await import("./db.js");
+    for (const token of [memberToken, viewerToken, nodeToken, outsiderToken]) {
+      expect((await call(token)).status).toBe(403);
+      expect((await call(token, "PUT", {})).status).toBe(403);
+    }
+    const { data, cache } = await call(ownerToken);
+    expect(cache).toBe("no-store");
+    expect(data.members).toHaveLength(1);
+    const userId = data.members[0].user_id;
+    const caller = { networkId: ownerNetworkId, userId };
+    const key = "fixture-only-doubao-6379";
+    const grant = { channel: "asr", action: "enable", source: "doubao", model: "bigmodel", revision: null,
+      api_key: key, audience: "selected", user_ids: [userId] };
+    expect((await call(ownerToken, "PUT", { ...grant, user_ids: ["unrelated"] })).status).toBe(400);
+    expect((await call(ownerToken, "PUT", { ...grant, model: "unknown" })).status).toBe(409);
+    expect((await call(memberToken, "GET", undefined, "credentials")).status).toBe(409);
+    const saved = await call(ownerToken, "PUT", grant);
+    expect(saved.status).toBe(200);
+    expect(JSON.stringify(saved)).not.toContain(key);
+    const revision = saved.data.asr.revision;
+    expect((await call(ownerToken, "PUT", grant)).status).toBe(409);
+    const status = (await call(memberToken, "GET", undefined, "config")).data;
+    expect(status).toMatchObject({ can_use: false, speech: { asr: { available: true, model: "bigmodel", revision }, tts: null } });
+    expect(JSON.stringify(status)).not.toContain(userId);
+    expect((await call(viewerToken, "GET", undefined, "config")).data.speech.asr).toEqual({ available: false });
+    expect((await call(memberToken, "GET", undefined, "credentials")).status).toBe(403);
+    const input = { channel: "asr", revision, audio: wav() };
+    for (const token of [viewerToken, outsiderToken, nodeToken]) expect((await call(token, "POST", input)).status).toBe(403);
+    expect((await call(memberToken, "POST", { ...input, audio: "not-a-wav" })).status).toBe(400);
+    expect((await call(memberToken, "POST", { ...input, url: "https://invalid.example" })).status).toBe(400);
+    expect((await call(memberToken, "POST", { ...input, revision: "stale" })).status).toBe(409);
+    const rsp = await handleVoiceModels(send(input), caller, async (url, headers, body) => {
+      expect(url.hostname).toBe("openspeech.bytedance.com");
+      expect(headers["X-Api-Key"] === key).toBe(true);
+      expect(JSON.parse(body.toString()).audio.data).toBe(input.audio);
+      return { status: 200, apiStatus: "20000000", type: "application/json", data: Buffer.from('{"result":{"text":"测试语音草稿"}}') };
+    });
+    expect(await rsp.json()).toMatchObject({ ok: true, text: "测试语音草稿", revision });
+    const late = await handleVoiceModels(send(input), caller, async () => {
+      const pause = await call(ownerToken, "PUT", { channel: "asr", revision, action: "pause" });
+      expect(pause.status).toBe(200);
+      return { status: 200, apiStatus: "20000000", type: "application/json", data: Buffer.from('{"result":{"text":"late"}}') };
+    });
+    expect(late.status).toBe(403);
+    expect((await call(memberToken, "POST", input)).status).toBe(403);
+    expect((await call(memberToken, "GET", undefined, "credentials")).status).toBe(403);
+    const paused = (await call(ownerToken)).data;
+    const rotation = { ...grant, revision: paused.asr.revision, api_key: "fixture-new-doubao-key" };
+    expect((await call(ownerToken, "PUT", { ...rotation, replace_doubao_revision: "stale" })).status).toBe(409);
+    const rotated = await call(ownerToken, "PUT", { ...rotation, replace_doubao_revision: paused.doubao_revision });
+    expect(rotated.status).toBe(200);
+    expect((await call(memberToken, "GET", undefined, "credentials")).status).toBe(403);
+    const silent = await handleVoiceModels(send({ ...input, revision: rotated.data.asr.revision }), caller, async (_url, headers) => {
+      expect(headers["X-Api-Key"] === rotation.api_key).toBe(true);
+      return { status: 400, apiStatus: "45000002", type: "application/json", data: Buffer.alloc(0) };
+    });
+    expect(silent.status).toBe(422);
+    expect(await silent.json()).toMatchObject({ error: "no_speech" });
+    const stored = JSON.stringify(db.all("SELECT * FROM network_voice_models WHERE network_id=?1", ownerNetworkId));
+    for (const text of [key, rotation.api_key, input.audio, "测试语音草稿"]) expect(stored).not.toContain(text);
+  });
+
+  test("compatible Provider speech endpoints use the configured model, restrict voice, reject stale credentials", async () => {
+    const { handleVoiceModels } = await import("./voice-models.js");
+    const { putHubProvider } = await import("./hub-provider-config.js");
+    const { db } = await import("./db.js");
+    const owner = db.get<{ user_id: string }>("SELECT user_id FROM network_members WHERE network_id=?1 AND role='owner'", ownerNetworkId)!;
+    const actor = { networkId: ownerNetworkId, userId: owner.user_id, isNode: false };
+    const key = "fixture-only-voice-provider-key";
+    const provider = { id: "speech", label: "Speech", enabled: true, protocol: "openai-responses",
+      baseUrl: "https://api.openai.com/v1", models: ["transcribe", "synthesize"], key };
+    expect(putHubProvider(actor, 0, provider).ok).toBe(true);
+    expect(putHubProvider(actor, 0, { ...provider, id: "private", baseUrl: "https://custom.invalid/v1" }).ok).toBe(true);
+    const state = (await call(ownerToken)).data;
+    const caller = { networkId: ownerNetworkId, userId: state.members[0].user_id };
+    const source = state.sources.find((s: any) => s.id === "provider:speech");
+    expect(source).toBeDefined();
+    expect(state.sources.some((s: any) => s.id === "provider:private")).toBe(false);
+    const grant = { action: "enable", source: source.id, source_revision: source.revision, audience: "members", user_ids: [] };
+    const grantASR = { ...grant, channel: "asr", model: "transcribe", revision: state.asr?.revision ?? null };
+    const enabled = (await call(ownerToken, "PUT", grantASR)).data;
+    const asr = { channel: "asr", revision: enabled.asr.revision, audio: wav() };
+    const transcript = await handleVoiceModels(send(asr), caller, async (url, headers, body) => {
+      expect(url.href).toBe("https://api.openai.com/v1/audio/transcriptions");
+      expect(headers.Authorization === "Bearer " + key).toBe(true);
+      expect(headers["Content-Type"]).toContain("multipart/form-data");
+      expect(body.includes("voice.wav")).toBe(true);
+      expect(body.includes("transcribe")).toBe(true);
+      return { status: 200, type: "application/json", data: Buffer.from('{"text":"hello"}') };
+    });
+    expect(await transcript.json()).toMatchObject({ text: "hello" });
+    const grantTTS = { ...grant, channel: "tts", model: "synthesize", voice: "alloy", revision: null };
+    expect((await call(ownerToken, "PUT", { ...grantTTS, voice: " " })).status).toBe(400);
+    expect((await call(ownerToken, "PUT", { ...grantTTS, model: "missing" })).status).toBe(409);
+    const adminOnly = (await call(ownerToken, "PUT", { ...grantTTS, audience: "admins" })).data;
+    expect((await call(memberToken, "GET", undefined, "config")).data.speech.tts).toEqual({ available: false });
+    const memberGrant = (await call(ownerToken, "PUT", { ...grantTTS, revision: adminOnly.tts.revision })).data;
+    const tts = { channel: "tts", revision: memberGrant.tts.revision, text: "请朗读这个句子" };
+    expect((await call(memberToken, "POST", { ...tts, text: "a".repeat(1201) })).status).toBe(400);
+    const mp3 = Buffer.from("ID3fixture");
+    const spoken = await handleVoiceModels(send(tts), caller, async (url, headers, body) => {
+      expect(url.href).toBe("https://api.openai.com/v1/audio/speech");
+      expect(JSON.parse(body.toString())).toEqual({ input: tts.text, model: grantTTS.model, voice: grantTTS.voice, response_format: "mp3" });
+      return { status: 200, type: "audio/mpeg", data: mp3 };
+    });
+    expect(await spoken.json()).toMatchObject({ audio: mp3.toString("base64"), mime: "audio/mpeg" });
+    const bad = await handleVoiceModels(send(tts), caller, async () => ({ status: 200, type: "audio/mpeg", data: Buffer.from("ID3" + key) }));
+    expect(bad.status).toBe(502);
+    expect(await bad.text()).not.toContain(key);
+    expect(putHubProvider(actor, 1, { ...provider, key: "fixture-rotated" }).ok).toBe(true);
+    expect((await call(memberToken, "POST", tts)).status).toBe(409);
+    expect((await call(memberToken, "GET", undefined, "config")).data.speech.tts).toEqual({ available: false });
+  });
+});

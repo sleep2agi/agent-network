@@ -2970,6 +2970,15 @@ db.exec(`
 try { db.exec("ALTER TABLE network_voice_configs ADD COLUMN stream_endpoint TEXT NOT NULL DEFAULT ''"); } catch {}
 try { db.exec("ALTER TABLE network_voice_configs ADD COLUMN stream_resource_id TEXT NOT NULL DEFAULT ''"); } catch {}
 
+// A voice model holds a reference to an existing credential, never its value.
+db.exec(`CREATE TABLE IF NOT EXISTS network_voice_models (
+  network_id TEXT NOT NULL,
+  channel TEXT NOT NULL CHECK(channel IN ('asr','tts')),
+  revision TEXT NOT NULL,
+  settings TEXT NOT NULL,
+  PRIMARY KEY(network_id, channel)
+)`);
+
 // External storage relay config (ModelScope / Aliyun OSS / AWS S3).
 // Encrypted at rest via vault.ts (AES-256-GCM) in a dedicated table isolated from
 // node-facing network_secrets. Appended at EOF so earlier line anchors stay fixed.
