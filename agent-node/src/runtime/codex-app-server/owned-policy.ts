@@ -80,6 +80,9 @@ export function headlessApprovalReply(method: string, params: unknown, allow: bo
     case "execCommandApproval":
     case "applyPatchApproval":
       return { accepted: false, result: { decision: { denied: { rejection: denied } } } };
+    case "item/tool/requestUserInput":
+      // An empty response signals that no human supplied answers.
+      return { accepted: false, result: { answers: {} } };
     case "mcpServer/elicitation/request":
       return { accepted: false, result: { action: "decline", content: null, _meta: null } };
     default:

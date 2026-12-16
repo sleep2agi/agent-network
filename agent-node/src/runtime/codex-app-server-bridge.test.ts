@@ -983,10 +983,12 @@ describe("owned headless approvals (#6381)", () => {
       request(207, "mcpServer/elicitation/request");
       request(208, "execCommandApproval");
       request(210, "item/tool/requestApproval");
+      request(211, "item/tool/requestUserInput");
       request(209, command, { networkApprovalContext: { host: "example.org" } });
       const reply = (id: number | string) => sent.find(m => !m.method && m.id === id)?.result;
       for (let i = 0; i < 50 && !reply(209); i++) await tick(5);
       expect(sent.find(m => m.id === 210).error.message).toContain("headless");
+      expect(reply(211)).toEqual({ answers: {} });
       const allow = mode !== "restricted" && mode !== "managed" && mode !== "removed";
       for (const id of ["cmd", 201]) expect(reply(id)).toEqual({ decision: allow ? "accept" : "decline" });
       for (const id of [202, 203, 204, 205, 209]) expect(reply(id)).toEqual({ decision: "decline" });
@@ -999,6 +1001,25 @@ describe("owned headless approvals (#6381)", () => {
       await app.stop();
     }
   }
+  test("an active writer preserves the original thread and gives an actionable failure", async () => {
+    const app = await startFakeApp({
+      onRequest(msg, respond) {
+        if (msg.method === "thread/resume") return respond({ error: { code: -32600, message: "already has an active writer" } });
+        respond({ result: {} });
+      },
+    });
+    const client = new CodexAppServerClient({ url: app.url });
+    try {
+      await client.connect();
+      const bridge = new CodexAppServerBridge({ client, threadId: THREAD, ownedPolicy: resolveOwnedCodexPolicy({}) });
+      await expect(bridge.bootstrap()).rejects.toThrow("Close the previous app-server");
+      expect(bridge.getThreadId()).toBe(THREAD);
+      expect(app.received.some((m: any) => m.method === "thread/start")).toBe(false);
+    } finally {
+      await client.close().catch(() => {});
+      await app.stop();
+    }
+  });
   test("new and resumed threads carry policy through normal and legacy wire paths", async () => {
     await exercise("new");
     await exercise("resume");

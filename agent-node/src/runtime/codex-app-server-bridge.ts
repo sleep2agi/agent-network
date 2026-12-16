@@ -481,8 +481,9 @@ export class CodexAppServerBridge extends EventEmitter {
         resumeMs = await this.resumeWithDeadline(this.threadId);
       } catch (e) {
         if (this.ownedPolicy && /already has an active writer/i.test((e as Error)?.message ?? "")) {
-          throw new Error(`Codex thread ${this.threadId.slice(0, 12)} already has an active writer. ` +
-            "Close the previous app-server for this node and retry. The thread ID and lock were preserved.", { cause: e });
+          const code = (e as { code?: number }).code;
+          throw Object.assign(new Error(`Codex thread ${this.threadId.slice(0, 12)} already has an active writer. ` +
+            "Close the previous app-server for this node and retry. The thread ID and lock were preserved.", { cause: e }), { code });
         }
         if (!isNoRollout(e)) throw e;
         // Persisted id never got a rollout (e.g. node created but never ran

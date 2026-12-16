@@ -16,8 +16,8 @@
 // Dispatch order in this client:
 //   1. `method` string present + `id` present → reverse request from server.
 //      Emit `reverse_request` with { id, method, params }. The bridge decides
-//      whether/how to respond. Phase 0 bridge NEVER responds (approvals must
-//      come from the human TUI); it just records `waiting_human`.
+//      whether/how to respond. On a shared connection approvals always
+//      belong to the human TUI.
 //   2. `method` string present + `id` absent → notification. Emit on the
 //      method name + a generic `notification` event.
 //   3. `id` present with `result` or `error` → response. Match against pending.

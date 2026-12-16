@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { selectOwnedSideThreadSession } from "./owned-session";
 
 const fake = (threadId: string, owned: boolean) => {
@@ -7,7 +8,10 @@ const fake = (threadId: string, owned: boolean) => {
   return {
     session: {
       threadId,
-      proc: owned ? { kill: () => { killed += 1; return true; }, exitCode: null, killed: false } : null,
+      proc: owned ? Object.assign(new EventEmitter(), {
+        exitCode: null, signalCode: null, killed: false,
+        kill(this: EventEmitter) { queueMicrotask(() => { killed++; this.emit("exit"); }); return true; },
+      }) : null,
       client: { close: () => { closed += 1; }, isConnected: true },
       bridge: {},
       get isRunning() { return true; },

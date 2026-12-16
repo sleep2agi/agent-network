@@ -3463,6 +3463,7 @@
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::CodexAppServerBridge — sync claim + FIFO queue (通信龙)::thread/read recovers a completed owned turn while a successor keeps the thread active": 1,
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::CodexAppServerBridge — sync claim + FIFO queue (通信龙)::thread/read uses clientUserMessageId to recover a replacement turn when all live item events were lost": 1,
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::CodexAppServerBridge — two-client race for idle::only one bridge wins turn/start; the other observes and does not reply": 1,
+  "agent-node/src/runtime/codex-app-server-bridge.test.ts::owned headless approvals (#6381)::an active writer preserves the original thread and gives an actionable failure": 1,
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::owned headless approvals (#6381)::new and resumed threads carry policy through normal and legacy wire paths": 1,
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::owned headless approvals (#6381)::no explicit opt-in or no server confirmation immediately declines exceptions": 1,
   "agent-node/src/runtime/codex-app-server-client.test.ts::CodexAppServerClient — bounded large-frame transport::a transport error rejects an in-flight request immediately": 1,
@@ -14033,6 +14034,7 @@
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::CodexAppServerBridge — sync claim + FIFO queue (通信龙)::thread/read recovers a completed owned turn while a successor keeps the thread active",
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::CodexAppServerBridge — sync claim + FIFO queue (通信龙)::thread/read uses clientUserMessageId to recover a replacement turn when all live item events were lost",
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::CodexAppServerBridge — two-client race for idle::only one bridge wins turn/start; the other observes and does not reply",
+  "agent-node/src/runtime/codex-app-server-bridge.test.ts::owned headless approvals (#6381)::an active writer preserves the original thread and gives an actionable failure",
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::owned headless approvals (#6381)::new and resumed threads carry policy through normal and legacy wire paths",
   "agent-node/src/runtime/codex-app-server-bridge.test.ts::owned headless approvals (#6381)::no explicit opt-in or no server confirmation immediately declines exceptions",
   "agent-node/src/runtime/codex-app-server-client.test.ts::CodexAppServerClient — bounded large-frame transport::a transport error rejects an in-flight request immediately",
@@ -21140,7 +21142,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "922222624676a592c75ee2cd02950848278f9131",
+  "commit": "740cce6079ec1293327ead62ade8e8225c01b7a5",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

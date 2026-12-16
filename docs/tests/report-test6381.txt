@@ -9,6 +9,23 @@ Focused tests under agent-node/src/runtime
   owned-turn-contract,shutdown,runtime,resume-timeout}
   159 passed, 764 assertions, 1 Darwin-only case excluded on Linux.
 
+Extended coverage with the whole codex-app-server directory,
+codex-appserver-watchdog and side-thread/owned-session
+  359 passed, 1829 assertions, 2 gated native cases (CLI run below,
+  Darwin run by CI). Includes the -32600 no-new-thread regression.
+
+Control with the supplied c05574b7 sources and a request for elevated
+permissions entered waiting_human. With the patch and no authority, the
+real reverse request returned decline immediately. The model received a
+tool result, no outside file was created, and the turn returned to idle.
+Under explicit full access Codex itself rejects redundant escalation.
+Ordinary external writes in the authorized test succeeded.
+
+In a separate Linux container, killing only the npm wrapper left a live
+PPID 1 listener. ps/lsof identified the native Codex child and its open
+node-local SQLite file. The Darwin guard accepted the verified record.
+This checks the evidence parser on Linux, not macOS signal behavior.
+
 ANET_TEST_OWNED_CODEX=1 bun test ./src/runtime/codex-app-server/owned-cli.test.ts
   npm wrapper + Codex CLI 0.133.0       1 passed, 14 assertions
   direct Codex CLI 0.177.4              1 passed, 14 assertions

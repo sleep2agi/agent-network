@@ -81,6 +81,16 @@ trust_level = "trusted"
           await session.bridge.startTaskTurn({ taskId: phase, text: "run fixture" });
           expect((await reply)[0].text).toBe("done");
           if (phase === "enable") expect(readFileSync(output, "utf8")).toBe("fixture");
+          if (phase === "create" && process.platform === "darwin" && !process.env.ANET_TEST_CODEX_BIN) {
+            // The pinned npm CLI uses a JS wrapper. Abruptly losing only
+            // that wrapper must still release the native writer on macOS.
+            const records = readManagedChildren(root);
+            expect(records).toHaveLength(2);
+            expect(records.some(r => r.pid !== session.proc?.pid)).toBe(true);
+            const exited = once(session.proc!, "exit");
+            session.proc!.kill("SIGKILL");
+            await exited;
+          }
         } finally {
           void session.client.close();
           await terminateOwnedCodexChild(session.proc, 800);
