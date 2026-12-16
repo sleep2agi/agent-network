@@ -24,6 +24,7 @@ let memberAId = "";
 let memberAToken = "";
 let viewerAId = "";
 let viewerAToken = "";
+let ownerBId = "";
 let ownerBToken = "";
 
 const NODE_OA1 = `sub6352-oa1-${stamp}`;
@@ -32,10 +33,13 @@ const NODE_OA2 = `sub6352-oa2-${stamp}`;
 const NODE_OA2_ID = `n_sub6352_oa2_${stamp}`;
 const NODE_MULTI = `sub6352-multi-${stamp}`;
 const NODE_MULTI_ID = `n_sub6352_multi_${stamp}`;
+const NODE_NETB = `sub6352-netb-${stamp}`;
+const NODE_NETB_ID = `n_sub6352_netb_${stamp}`;
 
 let tokOa1 = "";
 let tokOa2 = "";
 let tokMulti = "";
+let tokNetB = "";
 
 async function mcpRpc(token: string, method: string, params: Record<string, unknown> = {}) {
   const res = await fetch(`${base}/mcp`, {
@@ -127,15 +131,18 @@ beforeAll(async () => {
   const regB = register(`sub6352_owner_b_${stamp}`, "Sub6352-OwnB-1!", undefined, "ownerB");
   expect(regB.ok).toBe(true);
   netB = regB.network_id!;
+  ownerBId = regB.user!.user_id;
   ownerBToken = regB.token!;
 
   const t1 = createNetworkTokenForNode(ownerAId, netA, NODE_OA1, NODE_OA1_ID);
   const t2 = createNetworkTokenForNode(ownerAId, netA, NODE_OA2, NODE_OA2_ID);
   const t3 = createNetworkTokenForNode(ownerAId, netA, NODE_MULTI, NODE_MULTI_ID);
-  expect(t1.ok && t2.ok && t3.ok).toBe(true);
+  const t4 = createNetworkTokenForNode(ownerBId, netB, NODE_NETB, NODE_NETB_ID);
+  expect(t1.ok && t2.ok && t3.ok && t4.ok).toBe(true);
   tokOa1 = t1.token!;
   tokOa2 = t2.token!;
   tokMulti = t3.token!;
+  tokNetB = t4.token!;
 
   const mod = await import("./server.js");
   server = mod.bootServer({ port: 0, hostname: "127.0.0.1" });
@@ -143,6 +150,7 @@ beforeAll(async () => {
 }, 30_000);
 
 beforeEach(() => {
+  db.run("DELETE FROM hub_subscription_account_deletions WHERE network_id IN (?1, ?2)", [netA, netB]);
   db.run("DELETE FROM hub_subscription_account_nodes WHERE network_id IN (?1, ?2)", [netA, netB]);
   db.run("DELETE FROM hub_subscription_accounts WHERE network_id IN (?1, ?2)", [netA, netB]);
   db.run("DELETE FROM sessions WHERE network_id IN (?1, ?2)", [netA, netB]);
@@ -152,6 +160,7 @@ beforeEach(() => {
   seedRegisteredNode({ nodeId: NODE_OA1_ID, alias: NODE_OA1, networkId: netA, ownerUserId: ownerAId });
   seedRegisteredNode({ nodeId: NODE_OA2_ID, alias: NODE_OA2, networkId: netA, ownerUserId: ownerAId });
   seedRegisteredNode({ nodeId: NODE_MULTI_ID, alias: NODE_MULTI, networkId: netA, ownerUserId: ownerAId, runtime: "antigravity-sdk" });
+  seedRegisteredNode({ nodeId: NODE_NETB_ID, alias: NODE_NETB, networkId: netB, ownerUserId: ownerBId });
 });
 
 afterAll(() => {
@@ -409,6 +418,149 @@ describe("#6352 report_status auto-registration + REST GET/DELETE E2E", () => {
     expect(afterDel.status).toBe(200);
     expect(afterDel.body.accounts.length).toBe(0);
     expect(afterDel.body.summary.total_accounts).toBe(0);
+  });
+
+  test("persists deletion tombstones across post-delete report_status, Hub restart backfill, fallback keys, and cross-network same account", async () => {
+    // 1. Register masked OpenAI account on NODE_OA1 + legacy fallback OpenAI account on NODE_OA2 in netA,
+    //    and the exact same masked OpenAI account on NODE_NETB in netB.
+    const rA1 = await mcpCall(tokOa1, "report_status", {
+      resume_id: `res_${NODE_OA1_ID}`,
+      alias: NODE_OA1,
+      node_id: NODE_OA1_ID,
+      status: "idle",
+      config_snapshot: {
+        codex_login_state: "logged_in",
+        codex_account: "tmb***99@openai.com",
+        codex_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T01:00:00.000Z",
+          source: "app_server_read",
+          plan_type: "pro",
+          primary: { used_pct: 15, remaining_pct: 85, window_minutes: 300, resets_at: null },
+        },
+      },
+    });
+    const rA2 = await mcpCall(tokOa2, "report_status", {
+      resume_id: `res_${NODE_OA2_ID}`,
+      alias: NODE_OA2,
+      node_id: NODE_OA2_ID,
+      status: "idle",
+      config_snapshot: {
+        codex_login_state: "logged_in",
+        codex_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T01:00:00.000Z",
+          source: "app_server_read",
+          plan_type: "plus",
+          primary: { used_pct: 30, remaining_pct: 70, window_minutes: 300, resets_at: null },
+        },
+      },
+    });
+    const rB = await mcpCall(tokNetB, "report_status", {
+      resume_id: `res_${NODE_NETB_ID}`,
+      alias: NODE_NETB,
+      node_id: NODE_NETB_ID,
+      status: "idle",
+      config_snapshot: {
+        codex_login_state: "logged_in",
+        codex_account: "tmb***99@openai.com",
+        codex_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T01:00:00.000Z",
+          source: "app_server_read",
+          plan_type: "pro",
+          primary: { used_pct: 20, remaining_pct: 80, window_minutes: 300, resets_at: null },
+        },
+      },
+    });
+    expect(rA1.body?.ok && rA2.body?.ok && rB.body?.ok).toBe(true);
+
+    const beforeA = await restFetch(ownerAToken, `/api/hub/subscription-accounts?network_id=${netA}`);
+    expect(beforeA.status).toBe(200);
+    expect(beforeA.body.accounts.length).toBe(2);
+    const maskedId = beforeA.body.accounts.find((a: any) => !a.is_anonymous_fallback).id as string;
+    const fallbackId = beforeA.body.accounts.find((a: any) => a.is_anonymous_fallback).id as string;
+
+    // 2. Delete both accounts in netA; repeat DELETE returns 404.
+    expect((await restFetch(ownerAToken, `/api/hub/subscription-accounts/${maskedId}?network_id=${netA}`, { method: "DELETE" })).status).toBe(200);
+    expect((await restFetch(ownerAToken, `/api/hub/subscription-accounts/${fallbackId}?network_id=${netA}`, { method: "DELETE" })).status).toBe(200);
+    expect((await restFetch(ownerAToken, `/api/hub/subscription-accounts/${maskedId}?network_id=${netA}`, { method: "DELETE" })).status).toBe(404);
+
+    // 3. Nodes in netA keep sending report_status with the deleted accounts -> heartbeats succeed, accounts NEVER resurrect!
+    const rA1Again = await mcpCall(tokOa1, "report_status", {
+      resume_id: `res_${NODE_OA1_ID}`,
+      alias: NODE_OA1,
+      node_id: NODE_OA1_ID,
+      status: "working",
+      config_snapshot: {
+        codex_login_state: "logged_in",
+        codex_account: "tmb***99@openai.com",
+        codex_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T01:30:00.000Z",
+          source: "app_server_updated",
+          plan_type: "pro",
+          primary: { used_pct: 40, remaining_pct: 60, window_minutes: 300, resets_at: null },
+        },
+      },
+    });
+    const rA2Again = await mcpCall(tokOa2, "report_status", {
+      resume_id: `res_${NODE_OA2_ID}`,
+      alias: NODE_OA2,
+      node_id: NODE_OA2_ID,
+      status: "idle",
+      config_snapshot: {
+        codex_login_state: "logged_in",
+        codex_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T01:30:00.000Z",
+          source: "app_server_updated",
+          plan_type: "plus",
+          primary: { used_pct: 45, remaining_pct: 55, window_minutes: 300, resets_at: null },
+        },
+      },
+    });
+    expect(rA1Again.body?.ok && rA2Again.body?.ok).toBe(true);
+
+    const afterReportsA = await restFetch(ownerAToken, `/api/hub/subscription-accounts?network_id=${netA}`);
+    expect(afterReportsA.status).toBe(200);
+    expect(afterReportsA.body.accounts.length).toBe(0);
+    expect(afterReportsA.body.summary.total_accounts).toBe(0);
+
+    // 4. Simulate Hub restart (clear in-memory backfill state; nodes.config_snapshot still holds both snapshots)
+    //    and query GET /api/hub/subscription-accounts -> still 0 accounts!
+    resetSubscriptionBackfillStateForTests();
+    const afterRestartA = await restFetch(ownerAToken, `/api/hub/subscription-accounts?network_id=${netA}`);
+    expect(afterRestartA.status).toBe(200);
+    expect(afterRestartA.body.accounts.length).toBe(0);
+    expect(afterRestartA.body.summary.total_accounts).toBe(0);
+
+    // 5. Cross-network isolation: netB's identical account is completely unaffected & still updates via report_status.
+    const afterB = await restFetch(ownerBToken, `/api/hub/subscription-accounts?network_id=${netB}`);
+    expect(afterB.status).toBe(200);
+    expect(afterB.body.accounts.length).toBe(1);
+    expect(afterB.body.accounts[0].account_label).toBe("tmb***99@openai.com");
+    const rBAgain = await mcpCall(tokNetB, "report_status", {
+      resume_id: `res_${NODE_NETB_ID}`,
+      alias: NODE_NETB,
+      node_id: NODE_NETB_ID,
+      status: "idle",
+      config_snapshot: {
+        codex_login_state: "logged_in",
+        codex_account: "tmb***99@openai.com",
+        codex_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T02:00:00.000Z",
+          source: "app_server_updated",
+          plan_type: "pro",
+          primary: { used_pct: 50, remaining_pct: 50, window_minutes: 300, resets_at: null },
+        },
+      },
+    });
+    expect(rBAgain.body?.ok).toBe(true);
+    const afterBUpdate = await restFetch(ownerBToken, `/api/hub/subscription-accounts?network_id=${netB}`);
+    expect(afterBUpdate.body.accounts.length).toBe(1);
+    expect(afterBUpdate.body.accounts[0].quota.five_hour.remaining_pct).toBe(50);
   });
 
   test("adds ZERO new MCP tools and keeps tools/list byte size within ceiling", async () => {

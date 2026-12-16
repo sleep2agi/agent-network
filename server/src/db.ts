@@ -3051,6 +3051,14 @@ export const HUB_SUBSCRIPTION_ACCOUNTS_SCHEMA_SQL = `
     ON hub_subscription_account_nodes(network_id, node_id);
   CREATE INDEX IF NOT EXISTS idx_hub_sub_account_nodes_account
     ON hub_subscription_account_nodes(account_id, last_observed_at DESC);
+
+  CREATE TABLE IF NOT EXISTS hub_subscription_account_deletions (
+    network_id  TEXT NOT NULL,
+    provider    TEXT NOT NULL,
+    account_key TEXT NOT NULL,
+    deleted_at  TEXT NOT NULL,
+    PRIMARY KEY (network_id, provider, account_key)
+  );
 `;
 export function ensureHubSubscriptionAccountSchema(
   targetDb: { exec: (sql: string) => void } = db,

@@ -5,6 +5,8 @@
 // Run (PG):     COMMHUB_TEST_PG_URL=... COMMHUB_PG_EXPERIMENTAL=1 bun test src/hub-subscription-accounts.test.ts
 
 import { beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import "./require-explicit-test-db.js";
 import { db, ensureHubSubscriptionAccountSchema, HUB_SUBSCRIPTION_ACCOUNTS_SCHEMA_SQL } from "./db.js";
 import { splitSqlStatements, sqliteToPostgres } from "./db-adapter.js";
@@ -61,6 +63,7 @@ function seedNodeAndSession(opts: {
 }
 
 beforeEach(() => {
+  db.run("DELETE FROM hub_subscription_account_deletions WHERE network_id IN (?1, ?2)", [NET_A, NET_B]);
   db.run("DELETE FROM hub_subscription_account_nodes WHERE network_id IN (?1, ?2)", [NET_A, NET_B]);
   db.run("DELETE FROM hub_subscription_accounts WHERE network_id IN (?1, ?2)", [NET_A, NET_B]);
   db.run("DELETE FROM sessions WHERE network_id IN (?1, ?2)", [NET_A, NET_B]);
@@ -71,7 +74,7 @@ beforeEach(() => {
 describe("#6352 dual-engine DDL & PG translation", () => {
   test("schema SQL translates cleanly via sqliteToPostgres and is idempotent", () => {
     const stmts = splitSqlStatements(HUB_SUBSCRIPTION_ACCOUNTS_SCHEMA_SQL);
-    expect(stmts.length).toBe(5);
+    expect(stmts.length).toBe(6);
     for (const stmt of stmts) {
       const pg = sqliteToPostgres(stmt);
       expect(pg.length).toBeGreaterThan(20);
@@ -83,6 +86,8 @@ describe("#6352 dual-engine DDL & PG translation", () => {
     expect(joinedPg).toContain("UNIQUE(network_id, provider, account_key)");
     expect(joinedPg).toContain("CREATE TABLE IF NOT EXISTS hub_subscription_account_nodes");
     expect(joinedPg).toContain("PRIMARY KEY (account_id, node_id)");
+    expect(joinedPg).toContain("CREATE TABLE IF NOT EXISTS hub_subscription_account_deletions");
+    expect(joinedPg).toContain("PRIMARY KEY (network_id, provider, account_key)");
     // Idempotent re-run must not throw
     expect(() => ensureHubSubscriptionAccountSchema(db)).not.toThrow();
   });
@@ -448,7 +453,7 @@ describe("#6352 multi-node aggregation, monotonicity, fallback upgrade & offline
     expect(first.accounts[0]!.quota.weekly?.remaining_pct).toBe(75);
     expect(first.accounts[0]!.online_node_count).toBe(1);
 
-    // Explicit delete removes account; next GET must NOT resurrect it from stale nodes.config_snapshot
+    // Explicit delete persists tombstone; neither same-process GET nor post-restart backfill resurrects it.
     const del = deleteHubSubscriptionAccount({ networkId: NET_A, accountId: first.accounts[0]!.id });
     expect(del.ok).toBe(true);
 
@@ -456,9 +461,186 @@ describe("#6352 multi-node aggregation, monotonicity, fallback upgrade & offline
     expect(afterDel.accounts.length).toBe(0);
     expect(afterDel.summary.total_accounts).toBe(0);
 
-    // Explicit backfill helper still works if invoked intentionally
+    // Simulate Hub restart (clear in-memory backfill set) + explicit backfill -> deleted account stays absent!
+    resetSubscriptionBackfillStateForTests();
+    expect(backfillSubscriptionAccountsFromNodes(NET_A)).toBe(0);
+    expect(listHubSubscriptionAccounts({ networkId: NET_A }).accounts.length).toBe(0);
+
+    // A separate non-deleted pre-existing node in the same network still backfills normally.
+    const nPre2 = `n_pre2_${stamp}`;
+    seedNodeAndSession({
+      nodeId: nPre2,
+      alias: "preexisting-agy-2",
+      networkId: NET_A,
+      status: "idle",
+      snapshot: {
+        agy_login_state: "logged_in",
+        agy_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T00:55:00.000Z",
+          account: "pre***02@gmail.com",
+          active_group: "Claude",
+          groups: [
+            {
+              name: "Claude",
+              buckets: [
+                { id: "c5h", window: "5h", remaining_pct: 80, remaining_fraction: 0.8, reset_at: null },
+              ],
+            },
+          ],
+        },
+      },
+    });
     expect(backfillSubscriptionAccountsFromNodes(NET_A)).toBe(1);
-    expect(listHubSubscriptionAccounts({ networkId: NET_A }).accounts.length).toBe(1);
+    const listedAfterSecond = listHubSubscriptionAccounts({ networkId: NET_A });
+    expect(listedAfterSecond.accounts.length).toBe(1);
+    expect(listedAfterSecond.accounts[0]!.account_label).toBe("pre***02@gmail.com");
+  });
+
+  test("persistent deletion tombstones survive fresh-process restart, block subsequent reports/fallback keys, and stay scoped per network & provider", () => {
+    const nNetA = `n_tomb_a_${stamp}`;
+    const nLegacyA = `n_tomb_leg_${stamp}`;
+    const nLateRevealA = `n_tomb_rev_${stamp}`;
+    const nNetB = `n_tomb_b_${stamp}`;
+
+    const sharedOpenAiSnap = {
+      codex_login_state: "logged_in",
+      codex_account: "tmb***01@openai.com",
+      codex_quota: {
+        status: "ok",
+        observed_at: "2026-12-16T01:00:00.000Z",
+        source: "app_server_read",
+        plan_type: "pro",
+        primary: { used_pct: 10, remaining_pct: 90, window_minutes: 300, resets_at: null },
+      },
+    };
+    const legacyFallbackSnap = {
+      codex_login_state: "logged_in",
+      codex_quota: {
+        status: "ok",
+        observed_at: "2026-12-16T01:00:00.000Z",
+        source: "app_server_read",
+        plan_type: "plus",
+        primary: { used_pct: 20, remaining_pct: 80, window_minutes: 300, resets_at: null },
+      },
+    };
+    const sameLabelAgySnap = {
+      agy_login_state: "logged_in",
+      agy_quota: {
+        status: "ok",
+        observed_at: "2026-12-16T01:00:00.000Z",
+        account: "tmb***01@openai.com",
+        active_group: "Gemini 3 Pro",
+        groups: [{ name: "Gemini 3 Pro", buckets: [{ id: "g5", window: "5h", remaining_pct: 95, remaining_fraction: 0.95, reset_at: null }] }],
+      },
+    };
+
+    seedNodeAndSession({ nodeId: nNetA, alias: "tomb-a", networkId: NET_A, status: "idle", snapshot: { ...sharedOpenAiSnap, ...sameLabelAgySnap } });
+    seedNodeAndSession({ nodeId: nLegacyA, alias: "tomb-leg", networkId: NET_A, status: "idle", snapshot: legacyFallbackSnap });
+    seedNodeAndSession({ nodeId: nNetB, alias: "tomb-b", networkId: NET_B, status: "idle", snapshot: sharedOpenAiSnap });
+
+    const beforeA = listHubSubscriptionAccounts({ networkId: NET_A });
+    expect(beforeA.accounts.length).toBe(3); // masked openai, fallback openai, agy
+    const beforeB = listHubSubscriptionAccounts({ networkId: NET_B });
+    expect(beforeB.accounts.length).toBe(1);
+
+    const oaMaskedA = beforeA.accounts.find((a) => a.provider === "openai" && !a.is_anonymous_fallback)!;
+    const oaFallbackA = beforeA.accounts.find((a) => a.provider === "openai" && a.is_anonymous_fallback)!;
+
+    // Delete both OpenAI accounts in NET_A; repeat delete returns not found.
+    expect(deleteHubSubscriptionAccount({ networkId: NET_A, accountId: oaMaskedA.id }).ok).toBe(true);
+    expect(deleteHubSubscriptionAccount({ networkId: NET_A, accountId: oaMaskedA.id })).toEqual({
+      ok: false,
+      error: "subscription_account_not_found",
+    });
+    expect(deleteHubSubscriptionAccount({ networkId: NET_A, accountId: oaFallbackA.id }).ok).toBe(true);
+
+    // 1. Subsequent report_status/snapshot writes for both deleted accounts in NET_A must NOT resurrect them.
+    expect(recordNodeSubscriptionSnapshots({
+      networkId: NET_A,
+      nodeId: nNetA,
+      alias: "tomb-a",
+      snapshot: {
+        codex_login_state: "logged_in",
+        codex_account: "TMB***01@OPENAI.COM",
+        codex_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T02:00:00.000Z",
+          source: "app_server_updated",
+          plan_type: "pro",
+          primary: { used_pct: 5, remaining_pct: 95, window_minutes: 300, resets_at: null },
+        },
+      },
+    })).toBe(0);
+    expect(recordNodeSubscriptionSnapshots({
+      networkId: NET_A,
+      nodeId: nLegacyA,
+      alias: "tomb-leg",
+      snapshot: legacyFallbackSnap,
+    })).toBe(0);
+
+    // 2. A separate legacy fallback node revealing the tombstoned masked account removes its fallback and does NOT resurrect the tombstoned account.
+    expect(recordNodeSubscriptionSnapshots({
+      networkId: NET_A,
+      nodeId: nLateRevealA,
+      alias: "tomb-rev",
+      snapshot: legacyFallbackSnap,
+    })).toBe(1);
+    expect(recordNodeSubscriptionSnapshots({
+      networkId: NET_A,
+      nodeId: nLateRevealA,
+      alias: "tomb-rev",
+      snapshot: sharedOpenAiSnap,
+    })).toBe(0);
+
+    // 3. Simulated Hub restart (memory cleared) -> only the non-deleted AGY account exists in NET_A.
+    resetSubscriptionBackfillStateForTests();
+    const afterRestartA = listHubSubscriptionAccounts({ networkId: NET_A });
+    expect(afterRestartA.accounts.length).toBe(1);
+    expect(afterRestartA.accounts[0]!.provider).toBe("antigravity");
+    expect(afterRestartA.accounts[0]!.account_label).toBe("tmb***01@openai.com");
+
+    // 4. Real fresh-process Hub restart check on SQLite (brand-new process + empty memory reading the same DB file).
+    if (db.dialect === "sqlite" && process.env.COMMHUB_DB && process.env.COMMHUB_DB !== ":memory:") {
+      const modPath = fileURLToPath(new URL("./hub-subscription-accounts.ts", import.meta.url));
+      const proc = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `const m = await import(${JSON.stringify(modPath)}); const r = m.listHubSubscriptionAccounts({ networkId: ${JSON.stringify(NET_A)} }); console.log(JSON.stringify(r.accounts.map(a => ({ p: a.provider, k: a.account_key }))));`,
+        ],
+        {
+          env: { ...process.env, COMMHUB_DB: process.env.COMMHUB_DB, DATABASE_URL: "" },
+          encoding: "utf8",
+        },
+      );
+      expect(proc.status).toBe(0);
+      const lastLine = proc.stdout.trim().split("\n").filter(Boolean).at(-1) ?? "[]";
+      expect(JSON.parse(lastLine)).toEqual([{ p: "antigravity", k: "acct:tmb***01@openai.com" }]);
+    }
+
+    // 5. Cross-network isolation: NET_B's identical OpenAI account stays intact and accepts newer updates.
+    resetSubscriptionBackfillStateForTests();
+    const afterNetB = listHubSubscriptionAccounts({ networkId: NET_B });
+    expect(afterNetB.accounts.length).toBe(1);
+    expect(afterNetB.accounts[0]!.account_label).toBe("tmb***01@openai.com");
+    expect(recordNodeSubscriptionSnapshots({
+      networkId: NET_B,
+      nodeId: nNetB,
+      alias: "tomb-b",
+      snapshot: {
+        codex_login_state: "logged_in",
+        codex_account: "tmb***01@openai.com",
+        codex_quota: {
+          status: "ok",
+          observed_at: "2026-12-16T03:00:00.000Z",
+          source: "app_server_updated",
+          plan_type: "pro",
+          primary: { used_pct: 55, remaining_pct: 45, window_minutes: 300, resets_at: null },
+        },
+      },
+    })).toBe(1);
+    expect(listHubSubscriptionAccounts({ networkId: NET_B }).accounts[0]!.quota.five_hour?.remaining_pct).toBe(45);
   });
 
   test("needs_login updates existing link without creating new account or wiping stored quota, and switching accounts detaches old link", () => {

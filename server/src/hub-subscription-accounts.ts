@@ -690,6 +690,21 @@ function findExistingAccountByKey(
   ) ?? null;
 }
 
+function isSubscriptionAccountDeleted(
+  networkId: string,
+  provider: SubscriptionProvider,
+  accountKey: string,
+): boolean {
+  const row = db.get<{ deleted_at: string }>(
+    `SELECT deleted_at FROM hub_subscription_account_deletions
+      WHERE network_id = ?1 AND provider = ?2 AND account_key = ?3`,
+    networkId,
+    provider,
+    accountKey,
+  );
+  return !!row;
+}
+
 function findNodeLinkedAccountsForProvider(
   networkId: string,
   provider: SubscriptionProvider,
@@ -751,7 +766,7 @@ function applySingleSubscriptionReport(params: {
   nodeAlias: string;
   report: ExtractedSubscriptionReport;
   nowIso: string;
-}): void {
+}): boolean {
   const { networkId, nodeId, nodeAlias, report, nowIso } = params;
   const linked = findNodeLinkedAccountsForProvider(networkId, report.provider, nodeId);
 
@@ -765,7 +780,7 @@ function applySingleSubscriptionReport(params: {
         [nodeAlias, nowIso, row.id, nodeId],
       );
     }
-    return;
+    return linked.length > 0;
   }
 
   const fallbackKey = makeFallbackKey(nodeId);
@@ -773,13 +788,15 @@ function applySingleSubscriptionReport(params: {
 
   // Determine target account row:
   //   1. If masked label is present -> target key is `acct:<lower>`.
+  //      - Respect persistent deletion tombstones first: never resurrect a deleted account
+  //        (including when a legacy `node:<nodeId>` fallback later reveals a deleted account).
   //      - If a `node:<nodeId>` fallback row exists:
   //          * if `acct:<lower>` doesn't exist yet -> upgrade fallback row IN-PLACE (keeps id + first_seen_at).
   //          * if `acct:<lower>` already exists -> merge fallback row into real row & delete empty fallback row.
   //   2. If masked label is absent (legacy/partial heartbeat):
   //      - If this node is ALREADY bound to a real `acct:...` row for this provider -> keep updating that row
   //        so a transient omitted account field never creates a duplicate fallback row.
-  //      - Otherwise use fallback key `node:<nodeId>`.
+  //      - Otherwise use fallback key `node:<nodeId>` (skipping if `node:<nodeId>` was deleted).
   let targetRow: AccountDbRow | null = null;
   let targetKey = "";
   let targetLabel = "";
@@ -787,6 +804,23 @@ function applySingleSubscriptionReport(params: {
   if (report.accountLabel) {
     targetKey = makeAccountKey(report.accountLabel);
     targetLabel = report.accountLabel;
+
+    if (isSubscriptionAccountDeleted(networkId, report.provider, targetKey)) {
+      if (fallbackRow) {
+        db.run(`DELETE FROM hub_subscription_account_nodes WHERE account_id = ?1`, [fallbackRow.id]);
+        db.run(`DELETE FROM hub_subscription_accounts WHERE id = ?1`, [fallbackRow.id]);
+      }
+      for (const oldRow of linked) {
+        if (!fallbackRow || oldRow.id !== fallbackRow.id) {
+          db.run(
+            `DELETE FROM hub_subscription_account_nodes WHERE account_id = ?1 AND node_id = ?2`,
+            [oldRow.id, nodeId],
+          );
+        }
+      }
+      return false;
+    }
+
     const realRow = findExistingAccountByKey(networkId, report.provider, targetKey);
 
     if (fallbackRow && !realRow) {
@@ -871,10 +905,16 @@ function applySingleSubscriptionReport(params: {
   } else {
     const existingRealLink = linked.find((row) => row.account_key.startsWith(ACCOUNT_KEY_PREFIX));
     if (existingRealLink) {
+      if (isSubscriptionAccountDeleted(networkId, report.provider, existingRealLink.account_key)) {
+        return false;
+      }
       targetRow = existingRealLink;
       targetKey = existingRealLink.account_key;
       targetLabel = existingRealLink.account_label;
     } else {
+      if (isSubscriptionAccountDeleted(networkId, report.provider, fallbackKey)) {
+        return false;
+      }
       targetRow = fallbackRow;
       targetKey = fallbackKey;
       targetLabel = "";
@@ -988,6 +1028,7 @@ function applySingleSubscriptionReport(params: {
     observedAt: report.observedAt,
     nowIso,
   });
+  return true;
 }
 
 function recordNodeSubscriptionSnapshotsInTx(input: {
@@ -1008,17 +1049,20 @@ function recordNodeSubscriptionSnapshotsInTx(input: {
   const nodeAlias = cleanNodeAlias(input.alias, input.nodeId);
   const nowIso = new Date().toISOString();
 
+  let recorded = 0;
   for (const report of reports) {
-    applySingleSubscriptionReport({
+    if (applySingleSubscriptionReport({
       networkId,
       nodeId: input.nodeId,
       nodeAlias,
       report,
       nowIso,
-    });
+    })) {
+      recorded += 1;
+    }
   }
 
-  return reports.length;
+  return recorded;
 }
 
 /**
@@ -1311,21 +1355,30 @@ export function listHubSubscriptionAccounts(opts: {
 }
 
 /**
- * Deletes a subscription account and its node bindings within the target network.
+ * Deletes a subscription account and its node bindings within the target network,
+ * and persists a tombstone in `hub_subscription_account_deletions` so neither
+ * subsequent `report_status` heartbeats nor post-restart snapshot backfills resurrect it.
  */
 export function deleteHubSubscriptionAccount(opts: {
   networkId: string;
   accountId: string;
 }): { ok: true; deleted: true; id: string; network_id: string } | { ok: false; error: "subscription_account_not_found" } {
-  const existing = db.get<{ id: string }>(
-    `SELECT id FROM hub_subscription_accounts WHERE id = ?1 AND network_id = ?2`,
+  const existing = db.get<{ id: string; provider: string; account_key: string }>(
+    `SELECT id, provider, account_key FROM hub_subscription_accounts WHERE id = ?1 AND network_id = ?2`,
     opts.accountId,
     opts.networkId,
   );
   if (!existing) {
     return { ok: false, error: "subscription_account_not_found" };
   }
+  const nowIso = new Date().toISOString();
   db.transaction(() => {
+    db.run(
+      `INSERT INTO hub_subscription_account_deletions (network_id, provider, account_key, deleted_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(network_id, provider, account_key) DO UPDATE SET deleted_at = ?4`,
+      [opts.networkId, existing.provider, existing.account_key, nowIso],
+    );
     db.run(`DELETE FROM hub_subscription_account_nodes WHERE account_id = ?1`, [opts.accountId]);
     db.run(`DELETE FROM hub_subscription_accounts WHERE id = ?1 AND network_id = ?2`, [opts.accountId, opts.networkId]);
   });
