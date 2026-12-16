@@ -3012,3 +3012,57 @@ try { db.exec("CREATE INDEX IF NOT EXISTS idx_scheduled_runs_sched_status_for ON
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_scheduled_runs_task_id ON scheduled_task_runs(task_id, network_id)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_net_alias ON nodes(network_id, alias)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_ndb_node_created ON node_daemon_bindings(node_id, created_at DESC, request_id DESC)"); } catch {}
+
+// #6352 (parent #6351 PR 1) — Hub subscription account registry & unified quota overview.
+// Appended at EOF so earlier line anchors in db.ts never drift. Pure portable ANSI SQL
+// (TEXT + UNIQUE + composite PRIMARY KEY + plain indexes) so SQLite and PostgreSQL
+// (via sqliteToPostgres in db-adapter.ts) run the exact same schema.
+// Security invariant: ONLY masked display labels and opaque non-secret account keys are
+// stored — never plaintext emails, OAuth tokens, API keys, or cookies.
+export const HUB_SUBSCRIPTION_ACCOUNTS_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS hub_subscription_accounts (
+    id               TEXT PRIMARY KEY,
+    network_id       TEXT NOT NULL,
+    provider         TEXT NOT NULL,
+    account_key      TEXT NOT NULL,
+    account_label    TEXT NOT NULL DEFAULT '',
+    plan_type        TEXT,
+    quota_json       TEXT NOT NULL DEFAULT '{}',
+    status           TEXT NOT NULL DEFAULT 'unknown',
+    first_seen_at    TEXT NOT NULL,
+    last_observed_at TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE(network_id, provider, account_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_hub_sub_accounts_net_provider
+    ON hub_subscription_accounts(network_id, provider, last_observed_at DESC);
+
+  CREATE TABLE IF NOT EXISTS hub_subscription_account_nodes (
+    account_id       TEXT NOT NULL,
+    node_id          TEXT NOT NULL,
+    network_id       TEXT NOT NULL,
+    node_alias       TEXT NOT NULL DEFAULT '',
+    login_state      TEXT NOT NULL DEFAULT 'unknown',
+    last_observed_at TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (account_id, node_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_hub_sub_account_nodes_net_node
+    ON hub_subscription_account_nodes(network_id, node_id);
+  CREATE INDEX IF NOT EXISTS idx_hub_sub_account_nodes_account
+    ON hub_subscription_account_nodes(account_id, last_observed_at DESC);
+
+  CREATE TABLE IF NOT EXISTS hub_subscription_account_deletions (
+    network_id  TEXT NOT NULL,
+    provider    TEXT NOT NULL,
+    account_key TEXT NOT NULL,
+    deleted_at  TEXT NOT NULL,
+    PRIMARY KEY (network_id, provider, account_key)
+  );
+`;
+export function ensureHubSubscriptionAccountSchema(
+  targetDb: { exec: (sql: string) => void } = db,
+): void {
+  targetDb.exec(HUB_SUBSCRIPTION_ACCOUNTS_SCHEMA_SQL);
+}
+ensureHubSubscriptionAccountSchema(db);
