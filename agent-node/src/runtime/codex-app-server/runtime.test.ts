@@ -16,6 +16,20 @@ import {
 const URL = "ws://127.0.0.1:24555";
 
 describe("buildOwnedAppServerArgs", () => {
+  test("only explicit legacy true with neither native flag selects both overrides", () => {
+    expect(buildOwnedAppServerArgs(URL, { dangerouslySkipPermissions: true })).toEqual([
+      "app-server", "-c", "approval_policy=never", "-c", "sandbox_mode=danger-full-access", "--listen", URL,
+    ]);
+    expect(buildOwnedAppServerArgs(URL, { dangerouslySkipPermissions: false })).toEqual([
+      "app-server", "-c", "approval_policy=on-request", "-c", "sandbox_mode=read-only", "--listen", URL,
+    ]);
+    expect(buildOwnedAppServerArgs(URL, { dangerouslySkipPermissions: "true" as unknown as boolean }))
+      .toEqual(["app-server", "--listen", URL]);
+    for (const flags of [{ approvalPolicy: "on-request" }, { sandboxMode: "read-only" }]) {
+      expect(buildOwnedAppServerArgs(URL, { ...flags, dangerouslySkipPermissions: true })).toEqual(buildOwnedAppServerArgs(URL, flags));
+    }
+    expect(() => buildOwnedAppServerArgs(URL, { sandboxMode: "invalid" })).toThrow("sandboxMode");
+  });
   test("no opts → bare app-server (codex defaults apply)", () => {
     expect(buildOwnedAppServerArgs(URL)).toEqual(["app-server", "--listen", URL]);
   });

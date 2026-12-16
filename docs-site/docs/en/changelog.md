@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased · Headless Codex node recovery {#owned-codex-recovery}
+
+**Check `flags` in each node’s `config.json` before upgrading.** When the node launches its own `codex-app-server`, new and resumed sessions will honor the previously ignored `dangerouslySkipPermissions: true`. Without native overrides, this allows commands to access files outside the workspace and use the network. Enable it only on a dedicated node you trust. Set it to `false` and restart to restore on-request approval and read-only access for unspecified settings. Check any explicit `approvalPolicy` or `sandboxMode` separately, as those settings take precedence.
+
+Headless nodes will decline requests they cannot authorize immediately. On macOS, restart checks registered orphan processes and preserves the original thread when ownership cannot be verified. Approvals in shared terminals stay with the user. The default `browser-use` skill now includes the metadata required to load.
+
 ## Downloads · iPhone and iPad {#ios-app-store}
 
 The [download page](/en/download#ios) now links to the App Store for iOS and iPadOS 16.4 or later. The app is not yet available in mainland China. Sign in with the same Hub address and account you use on your computer to [send your first task](/en/guide/getting-started#connect-client).

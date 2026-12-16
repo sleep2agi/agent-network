@@ -1,9 +1,9 @@
 // #5152 —— 默认浏览器能力：skill 目录 + wrapper（平台差异 / 先关 daemon）
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BROWSER_USE_SKILL_MD, browserUseWrapperScript, installBrowserUseSkill } from "./browser-use-skill.js";
+import { BROWSER_USE_SKILL_MD, browserUseWrapperScript, installBrowserUseSkill, repairBrowserUseFrontmatter } from "./browser-use-skill.js";
 
 describe("#5152 browser-use skill", () => {
   test("四种 runtime 的通集都铺到：.agents/skills 与 .claude/skills 各一份", () => {
@@ -14,12 +14,36 @@ describe("#5152 browser-use skill", () => {
       const claude = join(dir, ".claude/skills/browser-use/SKILL.md");
       expect(written).toContain(skill);
       expect(written).toContain(claude);
+      expect(BROWSER_USE_SKILL_MD).toMatch(/^---\nname: browser-use\ndescription: [^\n]+\n---\n\n# browser-use/);
       expect(readFileSync(skill, "utf8")).toBe(BROWSER_USE_SKILL_MD);
       expect(readFileSync(claude, "utf8")).toBe(BROWSER_USE_SKILL_MD);
       // wrapper 可执行
       const wrapper = join(dir, ".anet/bin/browser-use");
       expect(statSync(wrapper).mode & 0o777).toBe(0o755);
       expect(readFileSync(wrapper, "utf8")).toContain("--no-sandbox");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("upgrade repairs only unchanged legacy files without reinstalling wrappers or following links", () => {
+    const dir = mkdtempSync(join(tmpdir(), "browser-upgrade-"));
+    try {
+      const [skill, claude, wrapper] = installBrowserUseSkill(dir);
+      const old = BROWSER_USE_SKILL_MD.slice(BROWSER_USE_SKILL_MD.indexOf("# browser-use"));
+      writeFileSync(skill, old);
+      writeFileSync(claude, old.replace("用浏览器", "新浏览器"));
+      writeFileSync(wrapper, "my wrapper");
+      expect(repairBrowserUseFrontmatter(dir)).toBe(1);
+      expect(readFileSync(skill, "utf8")).toBe(BROWSER_USE_SKILL_MD);
+      expect(readFileSync(claude, "utf8")).toContain("新浏览器");
+      expect(readFileSync(wrapper, "utf8")).toBe("my wrapper");
+      expect(repairBrowserUseFrontmatter(dir)).toBe(0);
+      if (process.platform !== "win32") {
+        rmSync(skill);
+        writeFileSync(wrapper, old);
+        symlinkSync(wrapper, skill);
+        expect(repairBrowserUseFrontmatter(dir)).toBe(0);
+        expect(readFileSync(wrapper, "utf8")).toBe(old);
+      }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -1,3 +1,4 @@
+import { terminateOwnedCodexChild } from "../codex-app-server/shutdown";
 import type { CodexAppServerRuntimeSession } from "../codex-app-server/runtime";
 
 type OpenOwned = () => Promise<CodexAppServerRuntimeSession>;
@@ -15,8 +16,8 @@ export async function selectOwnedSideThreadSession(
   if (shared.proc) return { session: shared, dedicated: false };
   const owned = await openOwned();
   if (!owned.proc || owned.threadId !== shared.threadId) {
-    owned.client.close();
-    owned.proc?.kill("SIGTERM");
+    try { void Promise.resolve(owned.client.close()).catch(() => {}); } catch { /* already disconnected */ }
+    await terminateOwnedCodexChild(owned.proc);
     throw new Error("dedicated side-thread app-server did not resume the exact source thread");
   }
   return { session: owned, dedicated: true };

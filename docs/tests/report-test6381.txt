@@ -1,0 +1,56 @@
+ANet #6381  ·  owned Codex permissions and writer recovery  ·  2026-12-16 UTC
+
+Docker on Linux, --network none, non-root, disposable HOME and CODEX_HOME.
+Bun 1.4.5, Node 22.23.4, local Responses fixture, no Hub or vendor credentials.
+
+Focused tests under agent-node/src/runtime
+  codex-app-server-bridge, codex-app-server-client, managed-child-registry,
+  browser-use-skill, codex-app-server/{darwin-process,owned-codex-home,
+  owned-turn-contract,shutdown,runtime,resume-timeout}
+  159 passed, 764 assertions, 1 Darwin-only case excluded on Linux.
+
+Extended coverage with the whole codex-app-server directory,
+codex-appserver-watchdog and side-thread/owned-session
+  Final run including both Windows rename suites: 365 passed,
+  1872 assertions, 2 gated native cases (CLI run below, Darwin run by
+  CI). Includes the -32600 no-new-thread regression.
+
+Control with the supplied c05574b7 sources and a request for elevated
+permissions entered waiting_human. With the patch and no authority, the
+real reverse request returned decline immediately. The model received a
+tool result, no outside file was created, and the turn returned to idle.
+Under explicit full access Codex itself rejects redundant escalation.
+Ordinary external writes in the authorized test succeeded.
+
+In a separate Linux container, killing only the npm wrapper left a live
+PPID 1 listener. ps/lsof identified the native Codex child and its open
+node-local SQLite file. The Darwin guard accepted the verified record.
+The Docker fixture also selected the Darwin branch with a stub boot ID,
+real ps/lsof, the real npm CLI and a TERM-resistant C lock holder.
+Reproduced the native listener outliving the npm wrapper after TERM
+closed the DB. With the pre-TERM one-use check, all 3 cases passed
+(75 assertions). A separate crash test left both the npm wrapper and
+Codex orphaned. Before the fix one listener survived the startup sweep.
+After it, both processes were gone and the registry was empty. These
+are Linux simulations, not macOS sign-off.
+
+The Windows rename guard failed on a raw rename during template repair.
+Control on main passed. Using the shared replacement helper passed
+the guard, Windows retry tests, and browser-use tests (11 passed).
+
+ANET_TEST_OWNED_CODEX=1 bun test ./src/runtime/codex-app-server/owned-cli.test.ts
+  npm wrapper + Codex CLI 0.133.0       1 passed, 14 assertions
+  direct Codex CLI 0.177.4              1 passed, 14 assertions
+  Created an on-request read-only thread. Restarted with explicit opt-in.
+  Resumed the same ID and performed the mock's fixed write into a sibling
+  test directory. Disabled permissions, restarted again, read back the same
+  ID with on-request/readOnly. No full access added to config.toml.
+  Both versions returned browser-use from skills/list without errors.
+  Negative control on 0.177.4 before the revocation fix retained
+  never/dangerFullAccess on resume with no explicit reset.
+
+agent-node typecheck ratchet passed, 61 existing diagnostics, 0 new.
+Docker CLI bundle and node --check passed. Inventory check passed.
+The macOS runner in windows-daemon.yml independently checks flock,
+SIGTERM refusal and recovery using a disposable writer. Linux results do
+not establish Darwin behavior. No production actions or package publication.

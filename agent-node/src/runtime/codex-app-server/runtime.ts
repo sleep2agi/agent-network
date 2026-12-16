@@ -18,6 +18,8 @@
 // CommHub `send_task` — the runtime just returns the final text.
 
 import { spawn, type ChildProcess } from "child_process";
+import { resolveOwnedCodexPolicy, type OwnedCodexFlags } from "./owned-policy";
+import { terminateOwnedCodexChild, trackOwnedCodexChild, trackDarwinCodexListener } from "./shutdown";
 import { CodexAppServerClient, resolveWebSocketCtor } from "../codex-app-server-client";
 import { CodexAppServerBridge } from "../codex-app-server-bridge";
 import { waitForStartResources, type StartGateDeps } from "./start-resource-gate";
@@ -152,9 +154,7 @@ function randomPort(): number {
  */
 export const COMMHUB_MCP_TOKEN_ENV = "ANET_CODEX_COMMHUB_TOKEN";
 
-export interface OwnedAppServerConfig {
-  approvalPolicy?: string;
-  sandboxMode?: string;
+export interface OwnedAppServerConfig extends OwnedCodexFlags {
   /** `-c model_reasoning_effort=<v>` when set. */
   reasoningEffort?: string;
   /**
@@ -169,16 +169,16 @@ export interface OwnedAppServerConfig {
 /**
  * Build argv for an OWNED `codex app-server`. `-c key=value` overrides
  * codex config.toml. approval_policy=never makes the app-server auto-run
- * without emitting approval reverse-requests (which the bridge won't
- * answer) — required for an unattended auto-approve node. sandbox_mode
+ * without needing interactive approvals. sandbox_mode
  * bounds what those auto-runs can touch. commhubMcpUrl adds the CommHub MCP
  * server. Each field is omitted when unset so codex falls back to its own
  * defaults. Pure + exported for unit testing.
  */
 export function buildOwnedAppServerArgs(url: string, cfgOpts: OwnedAppServerConfig = {}): string[] {
   const cfg: string[] = [];
-  if (cfgOpts.approvalPolicy) cfg.push("-c", `approval_policy=${cfgOpts.approvalPolicy}`);
-  if (cfgOpts.sandboxMode) cfg.push("-c", `sandbox_mode=${cfgOpts.sandboxMode}`);
+  const { approvalPolicy, sandboxMode } = resolveOwnedCodexPolicy(cfgOpts);
+  if (approvalPolicy) cfg.push("-c", `approval_policy=${approvalPolicy}`);
+  if (sandboxMode) cfg.push("-c", `sandbox_mode=${sandboxMode}`);
   if (cfgOpts.reasoningEffort) cfg.push("-c", `model_reasoning_effort=${cfgOpts.reasoningEffort}`);
   if (cfgOpts.commhubMcpUrl) {
     cfg.push("-c", `mcp_servers.commhub.url="${cfgOpts.commhubMcpUrl}"`);
@@ -226,15 +226,9 @@ export async function openCodexAppServerRuntime(opts: {
   onDeferredCandidate?: (threadId: string) => void | Promise<void>;
   /** codex binary (default "codex"); honored only when we spawn. */
   binary?: string;
-  /**
-   * codex approval policy for OWNED app-servers, passed as `-c
-   * approval_policy=<v>`. The bridge NEVER answers approval reverse-requests
-   * (those belong to a human TUI), so a node that must run write/command
-   * tasks unattended needs `never` here — otherwise such a turn parks
-   * `waiting_human` forever. Values: untrusted | on-failure | on-request |
-   * never. Ignored when attaching to a shared server (that server owns its
-   * own policy). Default: leave codex's own default (typically on-request).
-   */
+  /** Only effective for a private headless process, never a shared TUI. */
+  dangerouslySkipPermissions?: boolean;
+  /** Native settings override the legacy shortcut. */
   approvalPolicy?: string;
   /**
    * codex sandbox mode for OWNED app-servers, `-c sandbox_mode=<v>`:
@@ -295,7 +289,9 @@ export async function openCodexAppServerRuntime(opts: {
   const warn = opts.warn ?? ((m: string) => console.warn(m));
 
   let proc: ChildProcess | null = null;
+  let connectingClient: CodexAppServerClient | undefined;
   let url = opts.serverUrl;
+  const ownedPolicy = !url && !opts.deferThreadUntilTui ? resolveOwnedCodexPolicy(opts) : undefined;
 
   // #1449 — owned-server 分支必须自己收尸。spawn 之后的 waitWs / connect /
   // bootstrap / recoverSharedTurnOnAttach 任何一步抛出，都会把这个我们**自己拥有**
@@ -339,8 +335,8 @@ export async function openCodexAppServerRuntime(opts: {
         const binary = opts.binary ?? "codex";
         const wireCommhub = !!(opts.commhubMcpUrl && opts.commhubToken);
         const spawnArgs = buildOwnedAppServerArgs(url, {
-          approvalPolicy: opts.approvalPolicy,
-          sandboxMode: opts.sandboxMode,
+          approvalPolicy: ownedPolicy?.approvalPolicy,
+          sandboxMode: ownedPolicy?.sandboxMode,
           reasoningEffort: opts.reasoningEffort,
           commhubMcpUrl: wireCommhub ? opts.commhubMcpUrl : undefined,
         });
@@ -360,6 +356,7 @@ export async function openCodexAppServerRuntime(opts: {
           stdio: ["ignore", "pipe", "pipe"],
           env: childEnv,
         });
+        trackOwnedCodexChild(proc);
         try { opts.onOwnedProcSpawned?.(proc); } catch { /* noop */ }
         const managedCodexRecord = opts.nodeDir && proc.pid
           ? registerManagedChild(opts.nodeDir, {
@@ -379,6 +376,7 @@ export async function openCodexAppServerRuntime(opts: {
         );
         if (opts.onExit) proc.on("exit", (code, signal) => opts.onExit!({ code, signal }));
         await waitWs(url);
+        if (opts.nodeDir) trackDarwinCodexListener(proc, opts.nodeDir, port, warn);
         if (opts.codexHome && proc.pid) {
           const verdict = verifyProcessTreeCodexHome({
             rootPid: proc.pid, expected: opts.codexHome, label: "owned app-server",
@@ -404,6 +402,7 @@ export async function openCodexAppServerRuntime(opts: {
       clientLabel: "anet_codex_bridge",
       maxPayloadBytes: resolveRecoveryMaxPayloadBytes(opts.threadId, { ...process.env, ...(opts.codexHome ? { CODEX_HOME: opts.codexHome } : {}) }),
     });
+    connectingClient = client;
     client.on("error", (e) => {
       const formatted = formatCodexAppServerClientError(e);
       warn(`[codex-app-server] client error: ${formatted}`);
@@ -429,6 +428,7 @@ export async function openCodexAppServerRuntime(opts: {
         : undefined,
       shouldStartQueued: opts.shouldStartQueued,
       turnOverrides: opts.getTurnOverrides,
+      ownedPolicy,
       ownedFollowUpAdapter: opts.ownedFollowUpAdapter,
       // Fresh-TUI materialization and persisted-thread resume are the same
       // recovery operation from an operator's perspective. One environment
@@ -452,6 +452,10 @@ export async function openCodexAppServerRuntime(opts: {
         log(`[codex-app-server] resumed thread ${e.threadId.slice(0, 12)}…${took}`);
       }
       if (opts.onThread) void opts.onThread(e.threadId, e.created);
+    });
+    bridge.on("headless_approval", ({ method, accepted }: { method: string; accepted: boolean }) => {
+      if (accepted) log(`[codex-app-server] approved ${method} for the current turn only`);
+      else warn(`[codex-app-server] declined ${method}: no human approver or matching permission for this turn; use the configured workspace`);
     });
     bridge.on("waiting_human", () =>
       warn(`[codex-app-server] turn is waiting on a human approval — bridge will NOT answer`),
@@ -520,9 +524,13 @@ export async function openCodexAppServerRuntime(opts: {
       },
     };
   } catch (e) {
+    // Never wait on a failed WebSocket before terminating its server.
+    void connectingClient?.close().catch(() => {});
     if (proc) {
-      try { proc.kill(); } catch { /* 已经退出了就算了 */ }
-      warn(`[codex-app-server] startup failed, killed owned child pid=${proc.pid ?? "?"}`);
+      await terminateOwnedCodexChild(proc);
+      const outcome = proc.exitCode === null && proc.signalCode === null
+        ? "could not confirm owned child exit" : "killed owned child";
+      warn(`[codex-app-server] startup failed, ${outcome} pid=${proc.pid ?? "?"}`);
     }
     throw e;
   }
