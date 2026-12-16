@@ -17,6 +17,7 @@ import {
   SUBSCRIPTION_PROVIDERS,
   type SubscriptionProvider,
 } from "./hub-subscription-accounts.js";
+import { handleStudioMesProxyRequest } from "./studio-mes-proxy.js";
 import { extractSanitizedContextUsage, type ContextUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
@@ -5927,6 +5928,48 @@ return Bun.serve({
         return withCors(req, Response.json(deleted, { status: 404, headers: noStore }));
       }
       return withCors(req, Response.json(deleted, { headers: noStore }));
+    }
+
+    // ── #6355 (parent #6289): Hub trusted read-only proxy for /api/studio/mes/:source ──
+    const studioMesMatch = url.pathname.match(/^\/api\/studio\/mes(?:\/(.*))?$/);
+    if (studioMesMatch) {
+      const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+      if (req.method !== "GET") {
+        return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: noStore }));
+      }
+      if (!restAuth) {
+        return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, headers: noStore }));
+      }
+      const rawCred = requestToken(req, { allowQueryToken: false });
+      if (restAuth.networkId || rawCred.startsWith("ntok_") || !isHumanToken(restAuth.tokenId)) {
+        const denied = userTokenRequired(req);
+        denied.headers.set("Cache-Control", "no-store");
+        denied.headers.set("X-Content-Type-Options", "nosniff");
+        return denied;
+      }
+      let rawSource = "";
+      try {
+        rawSource = decodeURIComponent(studioMesMatch[1] ?? "");
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "mes_source_not_found" }, { status: 404, headers: noStore }));
+      }
+      const networkId = resolveRestWriteNetworkId(restScope, restAuth, isAdmin);
+      if (networkId) {
+        const role = restCallerNetworkRole(restAuth, networkId);
+        if (!isAdmin && !role) {
+          return withCors(req, Response.json(
+            { ok: false, error: "permission_denied", message: "network member only" },
+            { status: 403, headers: noStore },
+          ));
+        }
+      }
+      const proxied = await handleStudioMesProxyRequest({
+        req,
+        url,
+        rawSource,
+        networkId,
+      });
+      return withCors(req, proxied);
     }
 
     // ── #5653: Network-managed Voice ASR config & authenticated member key distribution ──
