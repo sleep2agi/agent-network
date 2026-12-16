@@ -50,15 +50,19 @@ function hasPrivateFile(pid: number, nodeDir: string, run: Read) {
 }
 
 // npm forwards TERM. Codex can close its DB and then stall, so attest the
-// live native child before TERM. This evidence must never survive a restart
-// or apply to a record read from disk, even one with the same PID.
+// live native child before TERM. This evidence is per-cleanup only and
+// must never survive a restart or transfer to another record.
 const stopping = new WeakMap<ManagedChildRecord, { nodeDir: string; port: number; until: number }>();
+function noteVerifiedListener(rec: ManagedChildRecord, nodeDir: string, port: number): void {
+  stopping.set(rec, { nodeDir, port, until: performance.now() + 10_000 });
+}
+
 export function noteDarwinCodexShutdown(
   rec: ManagedChildRecord, nodeDir: string, parent: number, port: number, run: Read = read,
 ): void {
   try {
     if (darwinCodexListener(parent, port, run) === rec.pid && hasPrivateFile(rec.pid, nodeDir, run)) {
-      stopping.set(rec, { nodeDir, port, until: performance.now() + 10_000 });
+      noteVerifiedListener(rec, nodeDir, port);
     }
   } catch { /* exit will still require fresh proof */ }
 }
@@ -68,7 +72,7 @@ export function noteDarwinCodexShutdown(
  * open. A global/shared home, a symlink or a process name is insufficient. */
 export function verifyDarwinCodexOrphan(
   rec: ManagedChildRecord, nodeDir: string, nodeId: string | undefined, hostBootId: string | undefined,
-  run: Read = read,
+  run: Read = read, records: readonly ManagedChildRecord[] = [],
 ): VerifyManagedChildResult {
   if (rec.kind !== "codex-app-server" || rec.detached || !rec.ownerStartTicks
     || !hostBootId || rec.hostBootId !== hostBootId || (nodeId && rec.nodeId !== nodeId)) {
@@ -82,7 +86,18 @@ export function verifyDarwinCodexOrphan(
     const proof = stopping.get(rec);
     if (proof) stopping.delete(rec);
     if (!info.wrapper && proof?.nodeDir === nodeDir && proof.port === info.port && proof.until > performance.now()) return { ok: true };
-    if (hasPrivateFile(pid, nodeDir, run)) return { ok: true };
+    if (hasPrivateFile(pid, nodeDir, run)) {
+      // A crashed agent can leave both the orphaned npm wrapper and its
+      // native child. TERM to the wrapper can close the child's files.
+      // The child still needs its own PID/start, owner and PPID checks.
+      if (info.wrapper) {
+        const child = records.find(r => r.pid === pid && r.kind === rec.kind && !r.detached
+          && r.ownerPid === rec.ownerPid && r.ownerBootId === rec.ownerBootId
+          && r.ownerStartTicks === rec.ownerStartTicks && r.nodeId === rec.nodeId && r.hostBootId === hostBootId);
+        if (child) noteVerifiedListener(child, nodeDir, info.port);
+      }
+      return { ok: true };
+    }
   } catch { /* no process data, no signal */ }
   return { ok: false, reason: "darwin_unverified_codex_home" };
 }

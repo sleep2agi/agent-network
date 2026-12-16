@@ -60,6 +60,20 @@ test("Darwin requires the recorded owner, orphaned Codex identity and this node'
     expect(check(ps, "", { ...rec })).toBe(false);
     expect(check(ps, "")).toBe(true);
     expect(check(ps, "")).toBe(false);
+    // A previous boot can leave both processes alive. No evidence from a
+    // wrapper associated with another owner may authorize this listener.
+    const pair = (ownerBootId: string) => verifyDarwinCodexOrphan(
+      { ...rec, pid: 456, ownerBootId }, dir, "self", "host", (file, args) => {
+        if (file === "/bin/ps") return args.includes("456")
+          ? ps.replace("/bin/codex", "/bin/node /bin/codex.js") : ps.replace(/^1 /, "456 ");
+        return args.includes("-Fp") ? "p123" : files;
+      }, [rec],
+    );
+    expect(pair("foreign").ok).toBe(true);
+    expect(check(ps, "")).toBe(false);
+    expect(pair(rec.ownerBootId).ok).toBe(true);
+    expect(check(ps, "")).toBe(true);
+    expect(check(ps, "")).toBe(false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -90,9 +104,15 @@ describe.skipIf(process.platform !== "darwin")("macOS native Codex writer", () =
       execFileSync("/usr/bin/cc", ["writer.c", "-o", binary], { cwd: dir, timeout: 15000 });
       const launch = `const {spawn}=require("node:child_process");
         const child=spawn(process.argv[1], ["app-server",process.argv[2],"--listen","ws://127.0.0.1:27123"],
-          {stdio:["ignore","inherit","inherit"]});
-        child.unref();`;
+          {stdio:["ignore","pipe","ignore"]});
+        // Wait for flock before returning the PID from the immediate child.
+        // Bun on macOS can close an inherited pipe when the launcher exits.
+        child.stdout.once("data", () => {
+          process.stdout.write(String(child.pid));
+          child.unref();
+        });`;
       const pid = Number(execFileSync("node", ["-e", launch, binary, lock], { encoding: "utf8", timeout: 5000 }).trim());
+      expect(pid).toBeGreaterThan(1);
       expect(readManagedChildIdentity(pid)).toBeDefined();
       const record = registerManagedChild(dir, {
         pid, kind: "codex-app-server", detached: false, ownerBootId: "prior",

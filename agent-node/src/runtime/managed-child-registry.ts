@@ -823,9 +823,10 @@ export function verifyManagedChildProcessForKill(
   rec: ManagedChildRecord,
   nodeDir: string,
   expectedNodeId: string | undefined,
+  records?: readonly ManagedChildRecord[],
 ): VerifyManagedChildResult {
   if (process.platform === "darwin") {
-    return verifyDarwinCodexOrphan(rec, nodeDir, expectedNodeId, readHostBootId());
+    return verifyDarwinCodexOrphan(rec, nodeDir, expectedNodeId, readHostBootId(), undefined, records);
   }
   if (process.platform !== "linux") {
     return { ok: false, reason: "unsupported_platform_proc_verify" };
@@ -1046,11 +1047,10 @@ export async function reclaimOrphanManagedChildren(
   const readId = opts.readIdentity ?? readManagedChildIdentity;
   const sendSignal = opts.signalTarget ?? defaultSignal;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const verify = opts.verifyProcess ?? ((rec: ManagedChildRecord) => verifyManagedChildProcessForKill(
-    rec, nodeDir, process.platform === "darwin" ? expectedNodeId : rec.nodeId ?? expectedNodeId,
-  ));
-
   const { records, unreadable: registryUnreadable } = readManagedChildrenDetailed(nodeDir);
+  const verify = opts.verifyProcess ?? ((rec: ManagedChildRecord) => verifyManagedChildProcessForKill(
+    rec, nodeDir, process.platform === "darwin" ? expectedNodeId : rec.nodeId ?? expectedNodeId, records,
+  ));
   if (registryUnreadable) {
     registryWriteFailedDirs.add(normDir(nodeDir));
     opts.warn?.(`[managed-children] ${MANAGED_CHILDREN_FILE} is unreadable or unsafe; blocking revoked_cleaned convergence`);
