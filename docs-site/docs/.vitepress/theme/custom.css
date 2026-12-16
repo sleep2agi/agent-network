@@ -1022,17 +1022,6 @@
 .download-card-primary {
   background: linear-gradient(145deg, rgba(27, 101, 219, 0.12), var(--vp-c-bg));
 }
-/* The iOS card is deliberately not a link: TestFlight has no public invite URL
-   yet, and a card that looks clickable but goes nowhere is worse than one that
-   plainly says it is not ready. */
-.download-card-pending {
-  border-style: dashed;
-  background: var(--vp-c-bg-soft);
-  color: var(--vp-c-text-2) !important;
-  cursor: default;
-}
-.download-card-pending:hover { transform: none; border-color: var(--vp-c-divider); box-shadow: none; }
-.download-card-pending strong { color: var(--vp-c-text-2); }
 .download-platform { color: var(--vp-c-text-2); font-size: 0.78rem; }
 .download-card strong { margin-top: 7px; font-size: 1.18rem; }
 .download-card small { margin-top: auto; color: var(--vp-c-text-2); }

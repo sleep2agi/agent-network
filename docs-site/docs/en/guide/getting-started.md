@@ -40,7 +40,7 @@ Already have a team Hub and just want to chat first? [Download the app](/en/down
 
 ### Send a task from your phone {#connect-client}
 
-[Download the app](/en/download), sign in to the same Hub and select the online node. Send the [sample message](#first-message) below. You can continue the conversation on desktop.
+Get the app for [iPhone or iPad](/en/download#ios) or [Android](/en/download#android). Sign in to the same Hub and select the online node. Send the [sample message](#first-message) below. You can continue the conversation on desktop.
 
 </section>
 

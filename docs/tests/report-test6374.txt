@@ -1,0 +1,24 @@
+ANet 6374 | App Store entry on anet.sh | 2026-12-16
+
+On the previous /download page, iPhone and iPad were in the unavailable list
+and required a TestFlight invitation. This contradicted the public store listing.
+Read-only Apple Lookup for track 6785448946 returned ANet - Agent Network,
+version 1.0, minimum OS 16.4, iosUniversal for us, hk and tw. The cn lookup
+returned zero results. A store release is independent of the desktop feed.
+
+Local Docker with networking disabled, base 13059b2a and proposed changes
+- npm run build passed for the bilingual VitePress site.
+- node scripts/desktop-downloads.test.mjs passed for installers and checksums.
+- tests/test961-download-platforms/drive.mjs passed its original 6/6 in Chromium.
+  macOS, Windows and Android retained their download and verification flows.
+- npm run test:home-mobile passed all four new Apple storefront cases.
+  iPhone at 320px with failed catalog fetch and touch iPad using a Mac UA
+  at 820px with a refreshed catalog both kept the public store link in zh/en.
+  The server-rendered HTML contains the link. No audit IPA was offered.
+- Additional mobile checks at 320 dark, 390 light/dark and 430 light passed.
+  No horizontal overflow. The first-task link opened the phone section.
+
+Scope is browser simulation only. No physical install, storefront writes or deploy.
+No new service, port, secret or state. The existing docs build and routing apply.
+Verify /download#ios and /en/download#ios after the approved main deployment.
+Rollback by reverting this PR and redeploying the docs. No data restore needed.
