@@ -146,6 +146,8 @@ import {
   MAX_REMOTE_UPLOAD_BYTES,
   MAX_REQUEST_CONTENT_LENGTH,
   MAX_UPLOAD_BYTES,
+  PRESIGN_RATE_MAX_PER_WINDOW,
+  UPLOAD_RATE_MAX_PER_WINDOW,
   buildStoragePath,
   pathForExistingBlob,
   isValidCalendarBucket,
@@ -155,6 +157,7 @@ import {
   indexEntryPath,
   isPathInsideUploadsRoot,
   sanitizeExt,
+  sharedPresignRateLimiter,
   sharedUploadRateLimiter,
   stripHostLocalPathsForCrossHostSafe,
   validateAttachments,
@@ -2248,9 +2251,12 @@ function uploadEarlyReject(req: Request, res: Response): Response {
   return wrapped;
 }
 
-function uploadRateLimitHeaders(rate: { resetAt: number; retryAfterMs?: number }): Record<string, string> {
+function uploadRateLimitHeaders(
+  rate: { resetAt: number; retryAfterMs?: number },
+  limit: number = UPLOAD_RATE_MAX_PER_WINDOW,
+): Record<string, string> {
   const headers: Record<string, string> = {
-    "X-RateLimit-Limit": String(60),
+    "X-RateLimit-Limit": String(limit),
     "X-RateLimit-Remaining": "0",
     "X-RateLimit-Reset": String(Math.floor(rate.resetAt / 1000)),
   };
@@ -7219,11 +7225,24 @@ return Bun.serve({
 
       const authCtx = resolveRequestAuth(req, { allowQueryToken: false });
       const rateKey = authCtx?.tokenId ?? `ip:${getClientIP(req, server)}`;
-      const rate = sharedUploadRateLimiter.check(rateKey);
-      if (!rate.allowed) {
-        const headers = uploadRateLimitHeaders(rate);
+      // #6384 — Keep presign request anti-abuse limiting separate from actual
+      // attachment upload quota: local-storage clients call presign (mode="hub")
+      // followed by POST /api/upload, which must consume 1 upload quota slot,
+      // not 2. Still cap presign-only flooding at 60/hour and fail fast when the
+      // caller's 60/hour attachment upload quota is already exhausted.
+      const presignRate = sharedPresignRateLimiter.check(rateKey);
+      if (!presignRate.allowed) {
+        const headers = uploadRateLimitHeaders(presignRate, PRESIGN_RATE_MAX_PER_WINDOW);
         return withCors(req, new Response(
-          JSON.stringify({ ok: false, error: "rate_limited", message: "Upload rate limit exceeded (60/hour). Try again later.", retry_after_ms: rate.retryAfterMs }),
+          JSON.stringify({ ok: false, error: "rate_limited", message: `Upload presign rate limit exceeded (${PRESIGN_RATE_MAX_PER_WINDOW}/hour). Try again later.`, retry_after_ms: presignRate.retryAfterMs }),
+          { status: 429, headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } },
+        ));
+      }
+      const uploadQuotaPreview = sharedUploadRateLimiter.peek(rateKey);
+      if (!uploadQuotaPreview.allowed) {
+        const headers = uploadRateLimitHeaders(uploadQuotaPreview, UPLOAD_RATE_MAX_PER_WINDOW);
+        return withCors(req, new Response(
+          JSON.stringify({ ok: false, error: "rate_limited", message: `Upload rate limit exceeded (${UPLOAD_RATE_MAX_PER_WINDOW}/hour). Try again later.`, retry_after_ms: uploadQuotaPreview.retryAfterMs }),
           { status: 429, headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } },
         ));
       }
@@ -7396,6 +7415,18 @@ return Bun.serve({
           }));
         }
         return withCors(req, Response.json({ ok: false, error: presigned.error, message: presigned.message }, { status: presigned.status }));
+      }
+
+      // #6384 — Direct-storage uploads bypass POST /api/upload, so charge 1 slot
+      // of the actual attachment upload quota only once a direct upload is actually
+      // issued (after all local-mode / hub-fallback branches).
+      const directUploadRate = sharedUploadRateLimiter.check(rateKey);
+      if (!directUploadRate.allowed) {
+        const headers = uploadRateLimitHeaders(directUploadRate, UPLOAD_RATE_MAX_PER_WINDOW);
+        return withCors(req, new Response(
+          JSON.stringify({ ok: false, error: "rate_limited", message: `Upload rate limit exceeded (${UPLOAD_RATE_MAX_PER_WINDOW}/hour). Try again later.`, retry_after_ms: directUploadRate.retryAfterMs }),
+          { status: 429, headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } },
+        ));
       }
 
       const idxPath = indexEntryPath(fileId);
