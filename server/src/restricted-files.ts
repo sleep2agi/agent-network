@@ -2,7 +2,7 @@
 // 文件按网络归属;受限成员(只看授权 Agent 的成员)在受限网络里不能凭 file_id 读网络里任意文件,
 // 也不能把自己看不见的 file_id 塞进发给授权 Agent 的任务(那等于借 Agent 的网络令牌去读)。
 import { existsSync, readFileSync } from "fs";
-import { db } from "./db.js";
+import { db, metaJsonHasFileIdSql } from "./db.js";
 import { addAgentTimelineScope, addOwnTrafficScope, type RestNetworkScope } from "./network-scope.js";
 import { FILE_ID_REGEX, indexEntryPath, validateIndexEntry } from "./uploads.js";
 
@@ -26,22 +26,24 @@ export function restrictedMemberSeesFile(userId: string, username: string, netwo
     } catch { return false; }
   };
   // LIKE 只做预筛(file_id 只含 [A-Za-z0-9_-],`_` 转义后逐字匹配),真正的判定在 listed() 里按键解析。
+  // #6407: 补齐与部分索引一致的 hasFile 谓词，让查询只扫含 `"file_id"` 的极少量行。
   const needle = `%"${fileId.replace(/_/g, "\\_")}"%`;
+  const hasFile = metaJsonHasFileIdSql();
   for (const row of db.all<{ meta_json: string | null }>(
-    "SELECT meta_json FROM user_inbox WHERE user_id = ?1 AND network_id = ?2 AND meta_json LIKE ?3 ESCAPE '\\' LIMIT 50",
+    `SELECT meta_json FROM user_inbox WHERE user_id = ?1 AND network_id = ?2 AND ${hasFile} AND meta_json LIKE ?3 ESCAPE '\\' LIMIT 50`,
     userId, networkId, needle,
   )) {
     if (listed(row.meta_json, "attachments")) return true;
   }
   const scope: RestNetworkScope = { networkId, networkIds: null, agentRestriction: { userId, username, networkIds: [networkId] } };
   const taskParams: unknown[] = [needle];
-  const taskSql = addAgentTimelineScope("SELECT from_name, to_name, meta_json FROM tasks WHERE meta_json LIKE ?1 ESCAPE '\\'", taskParams, scope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
+  const taskSql = addAgentTimelineScope(`SELECT from_name, to_name, meta_json FROM tasks WHERE ${hasFile} AND meta_json LIKE ?1 ESCAPE '\\'`, taskParams, scope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
   for (const row of db.all<{ from_name: string; to_name: string; meta_json: string | null }>(taskSql + " LIMIT 50", ...taskParams)) {
     if (row.from_name !== username && listed(row.meta_json, "attachments")) return true;
     if (listed(row.meta_json, "reply_attachments")) return true;
   }
   const inboxParams: unknown[] = [needle];
-  const inboxSql = addOwnTrafficScope("SELECT session_name, meta_json FROM inbox WHERE meta_json LIKE ?1 ESCAPE '\\'", inboxParams, scope, { from: "from_session", to: "session_name" });
+  const inboxSql = addOwnTrafficScope(`SELECT session_name, meta_json FROM inbox WHERE ${hasFile} AND meta_json LIKE ?1 ESCAPE '\\'`, inboxParams, scope, { from: "from_session", to: "session_name" });
   for (const row of db.all<{ session_name: string; meta_json: string | null }>(inboxSql + " LIMIT 50", ...inboxParams)) {
     if (row.session_name === username && listed(row.meta_json, "attachments")) return true;
   }

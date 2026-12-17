@@ -6,7 +6,7 @@
 //
 // 与 Agent 权限无关:受限成员(看不到任何 Agent 的成员)照样能和网络里的其他人私信。
 
-import { db, uuidv4 } from "./db.js";
+import { db, metaJsonHasFileIdSql, uuidv4 } from "./db.js";
 import { getUserNetworkRole } from "./auth.js";
 import { isAgentRestricted } from "./agent-access.js";
 import { pushUserEvent, hasUserSubscribers } from "./push.js";
@@ -173,7 +173,7 @@ export function dmParticipantSeesFile(userId: string, networkId: string, fileId:
   const rows = db.all<{ meta_json: string | null }>(
     `SELECT meta_json FROM user_inbox
       WHERE network_id = ?1 AND kind = '${HUMAN_DM_KIND}' AND (user_id = ?2 OR sender_user_id = ?2)
-        AND meta_json LIKE ?3 ESCAPE '\\' LIMIT 50`,
+        AND ${metaJsonHasFileIdSql()} AND meta_json LIKE ?3 ESCAPE '\\' LIMIT 50`,
     networkId, userId, needle,
   );
   return rows.some((row) => {

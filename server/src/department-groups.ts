@@ -22,7 +22,7 @@
 // 写路径一律走 groupTx()(代替 db.transaction),事务里每一处增删成员行都 recordMembershipChange() 记一笔;
 // groupTx 正常返回且已回到最外层 → flush;抛错(整个回滚,或内层 savepoint 回滚)→ 丢掉这一层记下的那些。
 
-import { db, uuidv4 } from "./db.js";
+import { db, metaJsonHasFileIdSql, uuidv4 } from "./db.js";
 import { departmentSubtree, membersIn } from "./department-heads.js";
 import { pushUserEvent } from "./push.js";
 
@@ -70,6 +70,10 @@ db.exec(`
     PRIMARY KEY (group_id, user_id)
   );
 `);
+// #6407 — 群消息附件鉴权（groupMemberSeesFile）只扫含 `"file_id"` 的行，与 tasks/inbox/user_inbox 同构。
+try {
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_chat_group_messages_network_has_file ON chat_group_messages(network_id, group_id) WHERE ${metaJsonHasFileIdSql()}`);
+} catch {}
 // 唯一索引 (network_id, department_id):SQLite 与 PostgreSQL 都允许多行 NULL,所以解除关联的群(department_id 为空)不受限,
 // 而同一个部门只能挂一个群。
 

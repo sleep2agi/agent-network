@@ -1099,10 +1099,11 @@ export function authorizeFileDownload(
       if (entry.ownerId !== null && entry.ownerId === principal.userId) return true;
       return !!fileId && (dmParticipantSeesFile(principal.userId, entry.networkId, fileId) || groupMemberSeesFile(principal.userId, entry.networkId, fileId));
     }
-    // 多用户 Agent 权限:受限成员只能下载自己传的,或者出现在自己与授权 Agent 往来 / 自己收件箱里的文件。
+    // 多用户 Agent 权限:受限成员只能下载自己传的,或者出现在自己与授权 Agent 往来 / 自己收件箱 / 当前所在群聊里的文件。
+    // #6407: 两个判定均为无副作用只读布尔函数，先查轻量的群聊部分索引可在群聊场景秒级短路，授权语义完全不变。
     if (!isAgentRestricted(principal.userId, entry.networkId)) return true;
     if (entry.ownerId !== null && entry.ownerId === principal.userId) return true;
-    return !!fileId && (restrictedMemberSeesFile(principal.userId, principal.username, entry.networkId, fileId) || groupMemberSeesFile(principal.userId, entry.networkId, fileId));
+    return !!fileId && (groupMemberSeesFile(principal.userId, entry.networkId, fileId) || restrictedMemberSeesFile(principal.userId, principal.username, entry.networkId, fileId));
   }
 
   if (principal.kind === "ntok" || principal.kind === "utok") {

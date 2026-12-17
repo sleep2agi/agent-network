@@ -2068,6 +2068,19 @@ try { db.exec("CREATE INDEX IF NOT EXISTS idx_completions_network ON completions
 // the reply up the chain via parent_task_id.
 try { db.exec("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT"); } catch {}
 try { db.exec("ALTER TABLE tasks ADD COLUMN meta_json TEXT"); } catch {}
+// #6407 — 受限成员 / 私信 / 群聊附件鉴权只关心含 `"file_id"` 的极少量行（生产实测 tasks 3.7%、
+// inbox 1.5%、user_inbox 1.3%）。部分索引由数据库自动维护、零双写漂移，让鉴权查询跳过 96–99%
+// 无附件行，消除并发拉图时因全表 LIKE 扫描导致的 3s+ 事件循环卡顿。SQLite 用 instr()、PG 用
+// 同语义 IMMUTABLE 的 strpos()，共用同一谓词函数确保 DDL 与查询条件逐字一致。
+export function metaJsonHasFileIdSql(col = "meta_json"): string {
+  return db.dialect === "postgres"
+    ? `strpos(${col}, '"file_id"') > 0`
+    : `instr(${col}, '"file_id"') > 0`;
+}
+const hasFileIdPredicate = metaJsonHasFileIdSql();
+try { db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_network_has_file ON tasks(network_id, created_at DESC) WHERE ${hasFileIdPredicate}`); } catch {}
+try { db.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_network_has_file ON inbox(network_id, created_at DESC) WHERE ${hasFileIdPredicate}`); } catch {}
+try { db.exec(`CREATE INDEX IF NOT EXISTS idx_user_inbox_network_has_file ON user_inbox(network_id, user_id) WHERE ${hasFileIdPredicate}`); } catch {}
 // #520 — two monotonic evidence levels for this exact task:
 // runtime_submitted_at means agent-node handed the body to the vendor runtime;
 // consumed_at requires an attributable turn-start/first-activity signal.
