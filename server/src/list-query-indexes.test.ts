@@ -47,3 +47,38 @@ describe("inbox (network_id, created_at) index", () => {
     expect(plan).not.toContain("TEMP B-TREE");
   });
 });
+
+describe("#6394 task_events (network_id, created_at DESC) index", () => {
+  test("复合索引 idx_task_events_network_created 存在", () => {
+    const row = db.get<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_task_events_network_created'",
+    );
+    expect(row?.name).toBe("idx_task_events_network_created");
+  });
+
+  for (const [name, where] of [
+    ["单网络 network_id = ?", "network_id = ?1"],
+    ["单网络 network_id IN (?)", "network_id IN (?1)"],
+  ] as const) {
+    test(`/api/task_events ${name}：命中 idx_task_events_network_created 且无 TEMP B-TREE`, () => {
+      const plan = db.all<{ detail: string }>(
+        `EXPLAIN QUERY PLAN SELECT id, task_id, from_status, to_status, event_type, event_key, actor, detail, created_at
+         FROM task_events WHERE 1=1 AND ${where} ORDER BY created_at DESC LIMIT ?2`,
+        "net_x",
+        150,
+      ).map(r => r.detail).join(" | ");
+      expect(plan).toContain("idx_task_events_network_created");
+      expect(plan).not.toContain("TEMP B-TREE");
+    });
+  }
+
+  test("/api/task_events 不带网络过滤（管理员看全部）：走 idx_task_events_created 且无 TEMP B-TREE", () => {
+    const plan = db.all<{ detail: string }>(
+      `EXPLAIN QUERY PLAN SELECT id, task_id, from_status, to_status, event_type, event_key, actor, detail, created_at
+       FROM task_events WHERE 1=1 ORDER BY created_at DESC LIMIT ?1`,
+      150,
+    ).map(r => r.detail).join(" | ");
+    expect(plan).toContain("idx_task_events_created");
+    expect(plan).not.toContain("TEMP B-TREE");
+  });
+});

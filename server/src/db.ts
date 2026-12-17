@@ -2055,6 +2055,11 @@ try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network_created ON inbox(net
 // 没有 inbox(created_at) 索引 ⇒ SCAN inbox + TEMP B-TREE，587ms。补单列时间索引后按时间倒序直接取前 n 条。
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_created ON inbox(created_at)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_task_events_network ON task_events(network_id)"); } catch {}
+// #6394 —— `GET /api/task_events?limit=le150` 在 2026-12-17 生产 Hub 0.9.9 触发单次 11,895ms 事件循环停顿。
+// 原因：仅有单列 idx_task_events_network(network_id)，单网络查询
+// `WHERE network_id = ? ORDER BY created_at DESC LIMIT n` 需全扫该网络全部 32.6 万行再建临时 B 树排序。
+// 补齐 (network_id, created_at DESC) 复合索引后可直接按索引顺序取前 n 条，消除 TEMP B-TREE（SQLite/PG 均兼容）。
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_task_events_network_created ON task_events(network_id, created_at DESC)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_completions_network ON completions(network_id)"); } catch {}
 
 // ── Task lineage: parent_task_id for auto-chaining sub-task replies up the chain.
