@@ -10561,6 +10561,8 @@
   "server/src/voice-asr.test.ts::voice-asr pure validators::VOICE_WRITE_STATUS covers every VoiceWriteErrorCode exhaustively": 1,
   "server/src/voice-asr.test.ts::voice-asr pure validators::maskVoiceSecretTail hides short secrets and exposes only last 4 chars for >=8": 1,
   "server/src/voice-asr.test.ts::voice-asr pure validators::validateVoiceEndpoint and validateVoiceStreamEndpoint enforce https/wss and reject userinfo": 1,
+  "server/src/web-workspace-cors.test.ts::web workspace accepts only known request headers from configured origins": 1,
+  "server/src/web-workspace-cors.test.ts::web workspace can create and revalidate a task, then subscribe as its user": 1,
   "server/src/windows-runtime-boundaries-http.test.ts::#6238 HTTP /api/host-supervisors + MCP list_host_supervisors + create_node refusal passthrough::Windows daemon passthrough, Linux platform-only, and legacy daemon key omission match across REST & MCP": 1,
   "server/src/windows-runtime-boundaries-http.test.ts::#6238 HTTP /api/host-supervisors + MCP list_host_supervisors + create_node refusal passthrough::ack_create_request → GET /api/node-create-requests preserves full runtime_unsupported_on_windows refusal verbatim": 1,
   "server/src/windows-runtime-boundaries-http.test.ts::#6238 HTTP /api/host-supervisors + MCP list_host_supervisors + create_node refusal passthrough::read-side sanitization defends against corrupted/sensitive/oversized DB snapshots on both REST & MCP": 1,
@@ -21197,6 +21199,8 @@
   "server/src/voice-asr.test.ts::voice-asr pure validators::VOICE_WRITE_STATUS covers every VoiceWriteErrorCode exhaustively",
   "server/src/voice-asr.test.ts::voice-asr pure validators::maskVoiceSecretTail hides short secrets and exposes only last 4 chars for >=8",
   "server/src/voice-asr.test.ts::voice-asr pure validators::validateVoiceEndpoint and validateVoiceStreamEndpoint enforce https/wss and reject userinfo",
+  "server/src/web-workspace-cors.test.ts::web workspace accepts only known request headers from configured origins",
+  "server/src/web-workspace-cors.test.ts::web workspace can create and revalidate a task, then subscribe as its user",
   "server/src/windows-runtime-boundaries-http.test.ts::#6238 HTTP /api/host-supervisors + MCP list_host_supervisors + create_node refusal passthrough::Windows daemon passthrough, Linux platform-only, and legacy daemon key omission match across REST & MCP",
   "server/src/windows-runtime-boundaries-http.test.ts::#6238 HTTP /api/host-supervisors + MCP list_host_supervisors + create_node refusal passthrough::ack_create_request → GET /api/node-create-requests preserves full runtime_unsupported_on_windows refusal verbatim",
   "server/src/windows-runtime-boundaries-http.test.ts::#6238 HTTP /api/host-supervisors + MCP list_host_supervisors + create_node refusal passthrough::read-side sanitization defends against corrupted/sensitive/oversized DB snapshots on both REST & MCP",
@@ -21272,7 +21276,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "7cc2e01b0ba7e1c0fbe20f2646da9b9403d50176",
+  "commit": "b3ea91d41b713913d587c6f75fe100413faaf93b",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

@@ -1442,7 +1442,9 @@ function corsHeaders(req: Request): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": allowed,
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-ANet-Caller-Cloud, X-ANet-Storage-Route",
+    // The web client negotiates task columns, revalidates cached reads and
+    // opens its event stream with Cache-Control. Keep this list explicit.
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-ANet-Caller-Cloud, X-ANet-Storage-Route, X-ANet-Accept-Columns, If-None-Match, Cache-Control",
     "Access-Control-Max-Age": "86400",
   };
 }
@@ -2276,6 +2278,8 @@ function withCors(req: Request, res: Response): Response {
   //   等于要求每个客户端都记得先看 content-type。
   // ⇒ 加一个**静态**的产出者标记：同一个值永远不变，所以它不构成指纹
   //   （与 `version_role` / `git_commit` 那类「回答我站在哪一层」的头不是一回事）。
+  // Preserve any route-specific exposed headers (e.g. Studio page metadata).
+  if (res.headers.has("ETag")) res.headers.append("Access-Control-Expose-Headers", "ETag");
   res.headers.set("X-CommHub", "hub");
   return res;
 }
@@ -2666,7 +2670,7 @@ return Bun.serve({
       if (!role) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
-      return createUserEventStream(networkId, authCtx.userId, decisionHandshake(networkId, authCtx.userId));
+      return withCors(req, createUserEventStream(networkId, authCtx.userId, decisionHandshake(networkId, authCtx.userId)));
     }
 
     // ── SSE push: Agent 实时接收任务推送 ──
