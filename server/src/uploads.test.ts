@@ -16,6 +16,8 @@ import { describe, expect, test } from "bun:test";
 import {
   FILE_ID_REGEX,
   MAX_UPLOAD_BYTES,
+  PRESIGN_RATE_MAX_PER_WINDOW,
+  PRESIGN_RATE_WINDOW_MS,
   UploadRateLimiter,
   UPLOAD_RATE_MAX_PER_WINDOW,
   UPLOAD_RATE_WINDOW_MS,
@@ -25,6 +27,8 @@ import {
   indexEntryPath,
   isPathInsideUploadsRoot,
   sanitizeExt,
+  sharedPresignRateLimiter,
+  sharedUploadRateLimiter,
   validateAttachments,
   validateIndexEntry,
 } from "./uploads";
@@ -206,6 +210,27 @@ describe("UploadRateLimiter", () => {
     const beforeSize = lim.size();
     lim.check("key-new", t0 + 200);
     expect(lim.size()).toBe(beforeSize);
+  });
+
+  test("peek checks quota without mutating state or inserting entries", () => {
+    const lim = new UploadRateLimiter(60_000, 2, 10);
+    const t0 = 1_700_000_000_000;
+    expect(lim.peek("fresh", t0)).toEqual({ allowed: true, remaining: 2, resetAt: t0 + 60_000 });
+    expect(lim.size()).toBe(0);
+
+    expect(lim.check("fresh", t0).allowed).toBe(true);
+    expect(lim.peek("fresh", t0 + 1_000)).toEqual({ allowed: true, remaining: 1, resetAt: t0 + 60_000 });
+    expect(lim.check("fresh", t0 + 2_000).allowed).toBe(true);
+    expect(lim.peek("fresh", t0 + 3_000)).toEqual({ allowed: false, remaining: 0, resetAt: t0 + 60_000, retryAfterMs: 57_000 });
+    // After window expiry, peek reports allowed without inserting or rewriting state.
+    expect(lim.peek("fresh", t0 + 60_001)).toEqual({ allowed: true, remaining: 2, resetAt: t0 + 120_001 });
+  });
+
+  test("presign anti-abuse limiter is distinct from upload quota limiter and preserves 60/hour cap (#6384)", () => {
+    expect(PRESIGN_RATE_WINDOW_MS).toBe(UPLOAD_RATE_WINDOW_MS);
+    expect(PRESIGN_RATE_MAX_PER_WINDOW).toBe(UPLOAD_RATE_MAX_PER_WINDOW);
+    expect(PRESIGN_RATE_MAX_PER_WINDOW).toBe(60);
+    expect(sharedPresignRateLimiter).not.toBe(sharedUploadRateLimiter);
   });
 });
 

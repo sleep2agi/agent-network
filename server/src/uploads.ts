@@ -55,6 +55,12 @@ export const MAX_REQUEST_CONTENT_LENGTH = MAX_UPLOAD_BYTES + 1024 * 1024;
 // the source of truth; resets on restart).
 export const UPLOAD_RATE_WINDOW_MS = 60 * 60 * 1000;
 export const UPLOAD_RATE_MAX_PER_WINDOW = 60;
+// #6384 — Per-token anti-abuse limit for POST /api/uploads/presign requests,
+// tracked separately from the actual attachment upload quota so local-storage
+// uploads (presign -> mode="hub" -> POST /api/upload) only consume 1 upload
+// quota slot instead of 2 while presign-only flooding remains capped at 60/h.
+export const PRESIGN_RATE_WINDOW_MS = UPLOAD_RATE_WINDOW_MS;
+export const PRESIGN_RATE_MAX_PER_WINDOW = UPLOAD_RATE_MAX_PER_WINDOW;
 // Cap the in-memory rate-limit map so a public-facing hub can't be
 // pushed to OOM by a flood of unique IPs / token ids (the call site
 // uses IP-as-key for legacy auth, which is rotatable cheaply over IPv6).
@@ -341,6 +347,22 @@ export class UploadRateLimiter {
     return { allowed: true, remaining: this.maxPerWindow - entry.count, resetAt: entry.resetAt };
   }
 
+  /**
+   * Read-only quota check for `key` without consuming a slot or inserting
+   * an entry into the map. Useful for failing fast on presign when the
+   * caller has already exhausted their attachment upload quota.
+   */
+  peek(key: string, nowMs: number = Date.now()): { allowed: boolean; remaining: number; resetAt: number; retryAfterMs?: number } {
+    const entry = this.state.get(key);
+    if (!entry || nowMs >= entry.resetAt) {
+      return { allowed: true, remaining: this.maxPerWindow, resetAt: nowMs + this.windowMs };
+    }
+    if (entry.count >= this.maxPerWindow) {
+      return { allowed: false, remaining: 0, resetAt: entry.resetAt, retryAfterMs: entry.resetAt - nowMs };
+    }
+    return { allowed: true, remaining: this.maxPerWindow - entry.count, resetAt: entry.resetAt };
+  }
+
   /** Visible for tests — clear all rate-limit state. */
   reset(): void {
     this.state.clear();
@@ -366,8 +388,17 @@ export class UploadRateLimiter {
   }
 }
 
-/** Module-level singleton shared by the HTTP /api/upload handler. */
+/** Module-level singleton for actual attachment upload quota (60/hour):
+ *  charged once per local POST /api/upload, avatar upload, or direct-storage presign. */
 export const sharedUploadRateLimiter = new UploadRateLimiter();
+
+/** Module-level singleton for POST /api/uploads/presign request anti-abuse (60/hour),
+ *  decoupled from actual upload quota so local-mode presign -> upload counts once. */
+export const sharedPresignRateLimiter = new UploadRateLimiter(
+  PRESIGN_RATE_WINDOW_MS,
+  PRESIGN_RATE_MAX_PER_WINDOW,
+  UPLOAD_RATE_MAX_ENTRIES,
+);
 
 // ── Attachment schema (shared between REST /api/task and MCP send_task) ───
 
