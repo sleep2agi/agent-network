@@ -235,7 +235,7 @@ import {
   summarizePhaseForRemoteStage,
 } from "./task-remote-stage";
 import type { AgentGoal } from "./goals/types";
-import { extractExplicitDelegation } from "./explicit-delegation";
+import { inspectExplicitDelegation } from "./explicit-delegation";
 import { maskedEnv } from "./secret-mask";
 import { maskSecretsInText, summarizeHits } from "./outbound-secret-mask";
 import { checkFeishuToolDeny, isFeishuChannelTurn } from "./feishu-tool-deny";
@@ -8366,9 +8366,19 @@ async function tryHandleExplicitDelegation(
   from: string,
   taskId: string | null,
   allowRootTask = false,
+  opts?: { hasAttachments?: boolean },
 ): Promise<string | null> {
-  const parsed = extractExplicitDelegation(task);
-  if (!parsed || (!taskId && !allowRootTask)) return null;
+  if (opts?.hasAttachments) {
+    debug("[explicit-delegation] bypass: inbound task carries attachments; falling through to LLM");
+    return null;
+  }
+  const inspected = inspectExplicitDelegation(task);
+  if (inspected.kind === "bypassed_local_work") {
+    debug(`[explicit-delegation] bypass (${inspected.reason}); falling through to LLM`);
+    return null;
+  }
+  if (inspected.kind !== "matched" || (!taskId && !allowRootTask)) return null;
+  const parsed = inspected.delegation;
 
   // #230 — alias-equality + self-exclusion precheck.
   //
@@ -8796,7 +8806,10 @@ async function processTask(
     // Every inbound network task must be visible in the shared Grok TUI. A2
     // delegation is intentionally human-only, so the legacy network-side
     // wrapper is skipped for copresence and remains unchanged elsewhere.
-    text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(augmentedTask, from, taskId))
+    // #6395 — Pass raw `runtimeTask` (never goal-block-prefixed `augmentedTask`)
+    // and bypass wrapper whenever inbound attachments are present so file_ids
+    // and local files are never dropped by a bare text-only `send_task`.
+    text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length) }))
       || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn);
   } catch (err: any) {
     const stopped = await stopTurn.reply(err);
