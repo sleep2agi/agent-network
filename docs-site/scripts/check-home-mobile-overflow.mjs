@@ -216,6 +216,10 @@ const results = [];
 let opened = 0;
 const browser = await chromium.launch();
 try {
+  if (flag('first-run')) {
+    const { checkFirstRun } = await import('./check-first-run.mjs');
+    await checkFirstRun(browser, ORIGIN, SHOTS);
+  }
   if (flag('ios-download')) {
     const { checkIosDownload } = await import('./check-ios-download.mjs');
     await checkIosDownload(browser, ORIGIN);

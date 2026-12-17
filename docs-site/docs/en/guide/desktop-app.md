@@ -11,6 +11,8 @@ description: Join a team Hub or create a local workspace, connect your project c
 - **Join a team.** Choose the existing Hub sign-in option, enter the team’s address and use your own account. If you see an online node, [send a message](#chat-and-files).
 - **Start on this computer.** Create a local workspace. The desktop app prepares its built-in Hub, checks the local background service and installs it when needed. Follow any prompts for missing components, then open the Agent list.
 
+Unsure what to do first? Choose a template in [Guided setup](/en/guide/getting-started#first-plan) to create a task and checklist, or [connect your own model](/en/guide/getting-started#local-model). If your installed version lacks the guide, try the message below.
+
 Switch accounts under **Settings → Accounts and Hubs**. On desktop, open an account in a new window to work in two workspaces at once. Check the active Hub and network after switching.
 
 ## Send your first message {#chat-and-files}
@@ -41,7 +43,7 @@ On Windows you can send tasks to Codex on another computer even if the local cre
 Connect both devices to the same Hub and open the conversation with the same account. The phone needs no coding tools. Keep the project computer and node online while they work.
 
 ::: tip Can’t reach the Hub from your phone?
-On a phone, `127.0.0.1` refers to the phone itself. Use your team’s Hub address. A reachable HTTP IP address and port work on a trusted LAN, but HTTP transmits data in plain text. Prefer HTTPS. For access across networks, see [deployment](/en/deploy/production).
+On a phone, `127.0.0.1` refers to the phone itself. On the same Wi-Fi, use the [phone connection helper](/en/guide/getting-started#hub-address) to build a URL. Use your team’s Hub address. A reachable HTTP IP address and port work on a trusted LAN, but HTTP transmits data in plain text. Prefer HTTPS. For access across networks, see [deployment](/en/deploy/production).
 :::
 
 The [download page](/en/download) lists the available installers. For a browser client, open your Hub’s [Dashboard](/en/guide/dashboard).
@@ -51,6 +53,18 @@ The [download page](/en/download) lists the available installers. For a browser 
 ### Change language {#language}
 
 Under **Settings → Appearance → Language**, follow the system language or choose 中文 or English.
+
+### Interface zoom and text size {#zoom}
+
+In the desktop app, open **Settings → Appearance → Interface zoom**. The zoom level ranges from 80% to 150% in 10-point increments and persists after you restart.
+
+| Action | Windows | macOS |
+| --- | --- | --- |
+| Zoom in | `Ctrl` + `+` or `=` | `⌘` + `+` or `=` |
+| Zoom out | `Ctrl` + `-` | `⌘` + `-` |
+| Reset to 100% | `Ctrl` + `0` | `⌘` + `0` |
+
+To resize just the text, including on phones, use the font size controls under **Appearance**. On the web, use your browser’s zoom. If the desktop app lacks the zoom setting, check for updates.
 
 ### Check for updates {#updates}
 

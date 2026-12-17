@@ -1,0 +1,34 @@
+ANet #6398 · First run on the site
+2026-12-17 · base main a928b82c2cf18647e1ef38022a071afcdfe8adb1
+
+Scope
+  Built the Chinese and English site and ran Chromium in a network-isolated
+  Docker container. No sign-in, package installation on the host, live
+  LAN probe, provider request or release operation.
+
+Steps to reproduce in Docker from docs-site with Chromium available
+  npm ci
+  npm run skillhub:check
+  npm run test:downloads
+  npm run test:update-route
+  npm run build
+  npm run test:home-mobile
+
+Targeted screenshots
+  node scripts/check-home-mobile-overflow.mjs --first-run --variants base --widths 390 --shots /proof
+  first-run-6398/paths.png and first-run-6398/phone.png show the 390px guide.
+  IPs and ports are synthetic. Clipboard success and denial use browser fixtures.
+
+Results
+  VitePress 1.6.4 rendered the static site with link checking enabled.
+  Doc version metadata 4 stamps on 2 pages. No registry drift check.
+  Navigation scan 106 pages, 0 orphans.
+  First-run guide 4/4. Chinese light 390 and dark 1440, English dark 320
+  and light 1280. All five paths, old and new hash links, mobile and desktop
+  download paths, one active panel, no horizontal scrolling, no page error.
+  Invalid IP and port cases identify the correct field. Android Studio
+  emulator switches to 10.0.2.2 and retains the selected port. No entered
+  IP in outgoing URLs, bodies, navigation, localStorage or sessionStorage.
+  iPhone/iPad App Store checks 4/4. Home layout 30/30 combinations.
+  Separate test961 drive on the same output 6/6 for macOS, Windows and
+  Android with fixture download metadata. No native install or connectivity test.
