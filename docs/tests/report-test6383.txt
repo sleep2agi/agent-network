@@ -1,0 +1,39 @@
+ANet #6383 · Antigravity ACP cold resume · 2026-12-17 UTC
+
+Linux Docker, unprivileged, network disabled, disposable HOME.
+Node 22.23.4, Bun 1.3.14. No Hub credentials, vendor account or user files.
+
+Before the fix
+  Base 2cf34f45 and agent-node 2.5.6 (dd08ee86) have identical AGY replay code.
+  27 synthetic assistant turns + 25 new characters returned 39,696 characters.
+  With a partial session/load, the real attachment selector picked six older
+  PNGs and missed current.png. On warm reuse the raw live text also contained
+  the previous reply, even though the final reply had been stripped.
+
+After the fix
+  From agent-node with AGY_BIN set to the 1.5.13 Linux x64 executable, run
+    bun test --timeout 30000 ./src/runtime/antigravity-acp \
+      ./src/runtime/reply-file-links.test.ts ./src/runtime/grok-build-acp \
+      ./src/runtime/acp-runner
+  22 files, 205 passed, 0 failed, 0 skipped, 754 assertions.
+  The actual AGY executable passed readiness and ACP initialize. The Linux x64
+  tarball matched SHA-256 7fa9cc6df0d09562693d637c406a86c1b0f52ab3364714b1fd2d79cc6060d4b2.
+  A synthetic stdio ACP process exercised session/load and session/prompt,
+  including a chunk straddling old and new text. The live and final text agreed.
+  Only current.png reached the injected upload callback. A second cold load with
+  replay alone emitted no text, invalidated the child and raised AgyReplayOnlyError.
+  Other cases include a 241-turn conversation, incomplete load, repeated answers,
+  quotations, oversized replies, whitespace at turn boundaries and session eviction.
+
+Build and checks
+  npm run build and node --check on both entry points passed.
+  Agent-node typecheck ratchet passed with 61 existing diagnostics and 0 new.
+  Test inventory added 9 literal names and removed 0. Dynamic count stayed at 106.
+  VitePress built both changelogs with the agy-cold-replay anchor.
+
+Deployment
+  No new configuration, persistent files, service ports or user data migration.
+  The CLI still starts AGY with a new session on node process restart.
+  The next agent-node release can be verified by repeating the cold-load scenario.
+  Rollback uses the previous node package. No live model request or deployment
+  was part of the test.

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { attachLocalFileLinks } from "../reply-file-links";
 import { cancelActiveAcpTurn } from "../acp-runner/active-turn";
 import { sanitizeWarmFallbackCause } from "../grok-build-acp/runtime";
 import { AcpWarmSessionClosedError, computeAcpWarmContextKey } from "../grok-build-acp/warm-session";
@@ -12,6 +13,7 @@ import {
   DEFAULT_AGY_WARM_IDLE_TTL_MS,
   forgetAgyReplayEvidence,
   forgetAgySession,
+  rememberAgyReply,
   resolveAgyWarmIdleTtlMs,
   runAgyAcpTurn,
 } from "./runtime";
@@ -38,6 +40,12 @@ const replayPrevious = process.env.MOCK_REPLAY_PREV === "1";
 const replayOnlyOnPrompt = Number(process.env.MOCK_REPLAY_ONLY_ON_PROMPT || "0");
 const slowPromptMs = Number(process.env.MOCK_SLOW_PROMPT_MS || "0");
 const trailingChunkDelayMs = Number(process.env.MOCK_TRAILING_CHUNK_DELAY_MS || "0");
+const cold = process.env.MOCK_COLD_HISTORY ? JSON.parse(fs.readFileSync(process.env.MOCK_COLD_HISTORY, "utf8")) : null;
+function sendText(text) {
+  send({ jsonrpc: "2.0", method: "session/update", params: {
+    sessionId: activeSession, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+  } });
+}
 const emitStderrTag = process.env.MOCK_STDERR_TAG || "";
 const rl = readline.createInterface({ input: process.stdin });
 
@@ -86,6 +94,7 @@ rl.on("line", (line) => {
   }
   if (req.method === "session/load") {
     activeSession = (req.params && req.params.sessionId) || "agy-loaded-sess";
+    if (cold && cold.load) sendText(cold.load);
     send({ jsonrpc: "2.0", id: req.id, result: { sessionId: activeSession } });
     return;
   }
@@ -143,17 +152,7 @@ rl.on("line", (line) => {
       if (!isReplayOnly) {
         previousReplies.push(freshReply);
       }
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: activeSession,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: emittedText },
-          },
-        },
-      });
+      for (const chunk of cold ? cold.chunks : [emittedText]) sendText(chunk);
       send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
       if (trailingChunkDelayMs > 0) {
         setTimeout(() => {
@@ -305,6 +304,8 @@ describe("antigravity-acp warm keep-alive (#6005)", () => {
       // agyStripReplayedPrefix stripped Turn 1's replayed prefix cleanly
       expect(t2.replyText).toStartWith("reply[turn-two]@");
       expect(t2.replyText).not.toContain("reply[turn-one]");
+      expect(live2.filter((u) => u.sessionUpdate === "agent_message_chunk")
+        .map((u) => (u.content as { text: string }).text).join("")).toBe(t2.replyText);
       expect(live2.some((u) => u.sessionUpdate === "agent_thought_chunk")).toBe(true);
       // Turn 1's callbacks did NOT receive Turn 2's events (zero cross-turn leak)
       expect(stderr1).not.toContain("diag:turn-two");
@@ -816,6 +817,67 @@ describe("antigravity-acp warm keep-alive (#6005)", () => {
         forgetAgySession(sid);
         forgetAgyReplayEvidence(sid);
       }
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("cold session/load with partial history keeps old files out of live and final replies", async () => {
+    if (process.platform === "win32") return;
+    const cwd = mkdtempSync(join(tmpdir(), "agy-cold-history-"));
+    const sessionId = "agy-cold-history";
+    const logFile = join(cwd, "mock.jsonl");
+    const fixture = join(cwd, "history.json");
+    const warmSession = createAgyWarmSessionManager({ idleTtlMs: 60_000 });
+    try {
+      const link = (name: string) => {
+        const path = join(cwd, name + ".png");
+        writeFileSync(path, "synthetic");
+        return `[${name}](${path})`;
+      };
+      const previous = Array.from({ length: 27 }, (_, i) => link("old-" + i) + "历史".repeat(710));
+      for (const turn of previous) rememberAgyReply(turn, sessionId);
+      const current = link("current");
+      const replay = previous.join("");
+      // 模拟未带 isReplay 的多帧回放，最后一帧跨越新旧正文的边界。
+      writeFileSync(fixture, JSON.stringify({ load: previous[0], chunks: [
+        replay.slice(0, 13), replay.slice(13, -5), replay.slice(-5) + current.slice(0, 3), current.slice(3),
+      ] }));
+      const live: string[] = [];
+      const opts = {
+        cwd, binary: writeMockAgyBinary(cwd), sessionId, warmSession,
+        env: { MOCK_LOG_FILE: logFile, MOCK_COLD_HISTORY: fixture },
+        onLiveUpdate: (u: Record<string, unknown>) => {
+          if (u.sessionUpdate === "agent_message_chunk") live.push((u.content as { text: string }).text);
+        },
+      };
+      const result = await runAgyAcpTurn({ ...opts, prompt: "new" });
+      expect(readLog(logFile).some((e) => e.method === "session/load")).toBe(true);
+      expect(result.reusedWarmSession).toBeFalsy();
+      const uploaded: string[] = [];
+      const files = await attachLocalFileLinks(result.replyText, {
+        roots: [cwd],
+        upload: async ({ name, size, mime }) => {
+          uploaded.push(name);
+          return { name, size, mime, file_id: "fake" };
+        },
+      });
+      expect(uploaded).toEqual(["current.png"]);
+      expect(files.failed).toBe(0);
+      expect(result.replyText).toBe(current);
+      expect(result.state.replyText).toBe(current);
+      expect(result.handshakeReplayText).toBeUndefined();
+      expect(live).toEqual([current.slice(0, 3), current.slice(3)]);
+
+      // 再次冷启，这次只有历史。不得推送旧正文或上传文件，交由 CLI 的换会话分支处理。
+      await warmSession.invalidate("test cold resume");
+      writeFileSync(fixture, JSON.stringify({ chunks: [replay, current] }));
+      live.length = 0;
+      await expect(runAgyAcpTurn({ ...opts, prompt: "again" })).rejects.toBeInstanceOf(AgyReplayOnlyError);
+      expect(live).toHaveLength(0);
+      expect(warmSession.hasWarmSession()).toBe(false);
+    } finally {
+      await warmSession.close("test cleanup");
+      forgetAgySession(sessionId);
       rmSync(cwd, { recursive: true, force: true });
     }
   });

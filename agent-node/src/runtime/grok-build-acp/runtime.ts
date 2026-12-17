@@ -163,6 +163,8 @@ export interface GrokAcpTurnOptions {
    */
   mcpServers?: AcpMcpServerEntry[];
   onSession?: (sessionId: string) => void | Promise<void>;
+  /** AGY 在首帧到达前就需要 load 的历史，以便实时文本与最终回复走同一套去重。 */
+  onPromptReady?: (sessionId: string, handshakeReplayText: string) => void;
   onEvent?: (event: GrokAcpNotification, state: GrokTurnState) => void;
   /** #5995 — 启动/握手各阶段回调，消除 ACP 启动黑盒。 */
   onPhase?: (phase: "spawning" | "connecting" | "loading_session" | "setting_model" | "prompting") => void;
@@ -683,6 +685,8 @@ async function runGrokAcpTurnCore(
         await applyConfiguredOptions(client, sessionId, effectiveConfigOverrides, appliedConfig, opts, handshakeTimeoutMs);
       }
     }
+
+    opts.onPromptReady?.(sessionId, handshakeReplayText);
 
     // #211 — session/prompt is the only unbounded request in this flow.
     // Board #656. The idle timer belongs to one prompt request. A capacity
