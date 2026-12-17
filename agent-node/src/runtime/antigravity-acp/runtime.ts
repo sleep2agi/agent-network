@@ -24,6 +24,28 @@ import {
 import { agyLiveReplyStart, agyStripReplay, rememberAgyReply, seedAgyReplaysFromLoad } from "./replay";
 import { agyBinary } from "./readiness";
 import { AGY_ACP_ARGV } from "./session";
+import {
+  applyPostTurnStderrMcpFailure,
+  clearAgySessionMcpHealth,
+  evaluateAgyMcpHealth,
+  formatAgyMcpHealthAlert,
+  getAgySessionMcpHealth,
+  recordAgySessionMcpHealth,
+  type AgyMcpHealthSummary,
+} from "./mcp-health";
+
+export {
+  clearAgySessionMcpHealth,
+  evaluateAgyMcpHealth,
+  formatAgyMcpHealthAlert,
+  getAgySessionMcpHealth,
+  mcpHealthSnapshotField,
+  probeRemoteCommhubMcp,
+  recordAgySessionMcpHealth,
+  type AgyMcpHealthSummary,
+  type AgyMcpServerHealth,
+  type AgyMcpServerStatus,
+} from "./mcp-health";
 
 export {
   agyReplyHistorySizeForTests,
@@ -73,6 +95,8 @@ export function getDefaultAgyWarmSession(): AcpWarmSessionManager {
 
 /** 仅淘汰当前热实例（例如清会话 / 热密钥更新），管理器仍可供后续回合重建。 */
 export async function invalidateAgyWarmSession(reason?: string): Promise<void> {
+  const sid = defaultAgyWarmSession?.currentSessionId();
+  clearAgySessionMcpHealth(sid);
   if (!defaultAgyWarmSession) return;
   await defaultAgyWarmSession.invalidate(reason);
 }
@@ -81,15 +105,29 @@ export async function invalidateAgyWarmSession(reason?: string): Promise<void> {
 export async function closeAgyWarmSession(reason?: string): Promise<void> {
   const mgr = defaultAgyWarmSession;
   defaultAgyWarmSession = null;
+  clearAgySessionMcpHealth();
   if (!mgr) return;
   await mgr.close(reason);
 }
 
-export type AgyTurnOptions = Omit<GrokAcpTurnOptions, "argv" | "enforceModelReadback" | "onPromptReady"> & {
+export type AgyTurnOptions = Omit<GrokAcpTurnOptions, "argv" | "enforceModelReadback" | "onPromptReady" | "onSessionReady"> & {
   /** 测试/多版本并行用；默认 AGY_BIN 或 PATH 里的 agy。 */
   binary?: string;
   /** #6005 — 置 true 时使用进程级默认热保活管理器（若已显式传 warmSession 则优先用前者）。 */
   keepAlive?: boolean;
+  /** #6385 — 每次会话初始化或复用完成时上报 commhub MCP 健康摘要（只观测，不重建会话）。 */
+  onMcpHealth?: (summary: AgyMcpHealthSummary) => void;
+  /** #6385 — 远程 commhub MCP 健康探测的自定义 fetch（测试注入用）。 */
+  mcpProbeFetch?: typeof fetch;
+  /** #6385 — 远程 commhub MCP 健康探测超时（默认 5000ms）。 */
+  mcpProbeTimeoutMs?: number;
+  /** #6385 — 热复用健康会话的最小重探间隔（默认 60s；0 表示每次热复用均重探）。 */
+  mcpWarmReprobeIntervalMs?: number;
+};
+
+export type AgyTurnResult = GrokAcpTurnResult & {
+  /** #6385 — 本轮会话初始化/复用检测到的 commhub MCP 健康摘要。 */
+  mcpHealth?: AgyMcpHealthSummary;
 };
 
 /**
@@ -113,13 +151,50 @@ export class AgyReplayOnlyError extends Error {
   }
 }
 
-export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<GrokAcpTurnResult> {
+export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult> {
   const warmSession = opts.warmSession ?? (opts.keepAlive ? getDefaultAgyWarmSession() : undefined);
   let pendingSession: string | undefined;
   let pendingText = "";
+  const turnStderrLines: string[] = [];
+  let observedMcpHealth: AgyMcpHealthSummary | undefined;
+  const emitMcpHealth = (sessionId: string, summary: AgyMcpHealthSummary, checkedAtMs: number) => {
+    observedMcpHealth = summary;
+    recordAgySessionMcpHealth(sessionId, summary, checkedAtMs);
+    const alert = formatAgyMcpHealthAlert(summary);
+    if (alert) opts.warn?.(alert);
+    try {
+      opts.onMcpHealth?.(summary);
+    } catch {
+      /* never let MCP health observer break turn execution */
+    }
+  };
   const { handshakeReplayText: _load, ...result } = await runGrokAcpTurn({
     ...opts,
     warmSession,
+    onStderr: (line) => {
+      if (turnStderrLines.length < 64) turnStderrLines.push(line);
+      opts.onStderr?.(line);
+    },
+    onSessionReady: async ({ sessionId, reusedWarm, requestedSessionId, initResponse, sessionResponse }) => {
+      const prior = getAgySessionMcpHealth(sessionId);
+      const nowMs = Date.now();
+      const summary = await evaluateAgyMcpHealth({
+        mcpServers: opts.mcpServers,
+        sessionId,
+        phase: reusedWarm || Boolean(requestedSessionId) ? "session_reuse" : "session_init",
+        reusedWarm,
+        initResponse,
+        sessionResponse,
+        stderrLines: turnStderrLines,
+        priorSessionHealth: reusedWarm ? prior?.summary ?? null : null,
+        priorCheckedAtMs: reusedWarm ? prior?.checkedAtMs ?? null : null,
+        nowMs,
+        probeFetch: opts.mcpProbeFetch,
+        probeTimeoutMs: opts.mcpProbeTimeoutMs,
+        warmReprobeIntervalMs: opts.mcpWarmReprobeIntervalMs,
+      });
+      emitMcpHealth(sessionId, summary, nowMs);
+    },
     onPromptReady: (sessionId, replay) => {
       pendingSession = sessionId;
       pendingText = "";
@@ -157,6 +232,10 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<GrokAcpTurnRe
     authMethodPreference: opts.authMethodPreference ?? AGY_AUTH_METHOD_PREFERENCE,
   });
   const sessionId = result.sessionId;
+  // #6385 — 若 prompt 执行期间 stderr 暴露出 commhub MCP 握手/断连异常，补充降级告警与状态上报。
+  const postTurnNow = Date.now();
+  const postTurnDegraded = applyPostTurnStderrMcpFailure(observedMcpHealth, turnStderrLines, postTurnNow);
+  if (postTurnDegraded) emitMcpHealth(sessionId, postTurnDegraded, postTurnNow);
   const { text: cleaned, replayOnly } = agyStripReplay(result.replyText ?? "", sessionId);
   if (cleaned !== result.replyText) {
     opts.onStderr?.(`[antigravity] stripped replayed prefix (${(result.replyText ?? "").length - cleaned.length} chars) from session ${String(sessionId).slice(0, 8)}`);
@@ -164,6 +243,7 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<GrokAcpTurnRe
   if (replayOnly && result.stopReason !== "cancelled") {
     // 2026-11-23 —— 绝不能把旧回复当本轮结果发出去；判失败，让人重发/换会话。
     // #6005 —— 同步清理卡在纯回放态的热实例，确保重试/下轮冷启新会话。
+    clearAgySessionMcpHealth(sessionId);
     await warmSession?.invalidate("replay_only");
     opts.onStderr?.(`[antigravity] replay-only turn (${(result.replyText ?? "").length} chars of history, no new content) in session ${String(sessionId).slice(0, 8)}`);
     throw new AgyReplayOnlyError();
@@ -173,5 +253,10 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<GrokAcpTurnRe
     opts.onLiveUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: cleaned } });
   }
   if (result.stopReason !== "cancelled") rememberAgyReply(cleaned, sessionId);
-  return { ...result, replyText: cleaned, state: { ...result.state, replyText: cleaned } };
+  return {
+    ...result,
+    replyText: cleaned,
+    state: { ...result.state, replyText: cleaned },
+    ...(observedMcpHealth ? { mcpHealth: observedMcpHealth } : {}),
+  };
 }

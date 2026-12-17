@@ -89,7 +89,7 @@ import {
   type ContextUsageHeartbeatSnapshot,
 } from "./runtime/runtime-context-usage";
 import { nodeRolloutGuard, SDK_POINT_AT_NEWER_CODEX } from "./runtime/codex-rollout-guard-node.js";
-import { withFreshSessionRetryNote } from "./runtime/antigravity-acp/runtime";
+import { withFreshSessionRetryNote, mcpHealthSnapshotField, type AgyMcpHealthSummary } from "./runtime/antigravity-acp/runtime";
 import { resolveReportedSessionId } from "./runtime/reported-session-id";
 import { describeMissingOrdinalFailure, probeCodexVersionCached } from "./runtime/codex-rollout-history-guard.js";
 import { codexLoginCheckIntervalFromEnv, createCodexLoginHealth, type CodexLoginHealth } from "./codex-login-health.js";
@@ -2155,6 +2155,8 @@ const agyCatalogCache = RUNTIME === "antigravity"
 // #1958 / #6022 — Antigravity ACP 实际运行模型与来源（必须声明在 agyQuotaMonitor 之前，避免启动探针 getModel() 命中 TDZ）。
 let agyEffectiveModel: string | undefined;
 let agyModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
+// #6385 — Antigravity ACP 远程 commhub MCP 健康摘要（纯观测缓存，绝不阻塞心跳，不含 token/URL）。
+let agyMcpHealth: AgyMcpHealthSummary | null = null;
 
 // #6022 —— agy 周额度与 5 小时剩余额度监控（仅 antigravity 节点启用）：
 // 启动时异步探一次 + 每 5 分钟后台刷新（timer.unref）+ 每轮完成 30s 防抖刷新 + 登录切换成功立即刷新。
@@ -2199,7 +2201,7 @@ function turnControlCapabilities(): { turn_interrupt_capable: boolean; turn_stee
   };
 }
 
-/** 心跳里取 agy 字段：模型清单、登录态与周/5h 额度快照（纯读缓存，绝不阻塞心跳）。 */
+/** 心跳里取 agy 字段：模型清单、登录态、周/5h 额度与 MCP 健康摘要（纯读缓存，绝不阻塞心跳）。 */
 function agyCatalogSnapshotFields(): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (agyCatalogCache) {
@@ -2209,6 +2211,7 @@ function agyCatalogSnapshotFields(): Record<string, unknown> {
   }
   const quota = agyQuotaMonitor?.current();
   if (quota) out.agy_quota = quota;
+  Object.assign(out, mcpHealthSnapshotField(agyMcpHealth));
   return out;
 }
 
@@ -6996,6 +6999,13 @@ async function processWithAntigravity(
         localStreamBus.emit("stdout", { stream: "stderr", text: line });
       }
       debug(`[agy-stderr] ${line}`);
+    },
+    onMcpHealth: (summary) => {
+      const prevStatus = agyMcpHealth?.status;
+      agyMcpHealth = summary;
+      if (prevStatus !== summary.status) {
+        void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      }
     },
     nodeDir: nodeSecretsDir || NODE_DIR || undefined,
     managedChildEnv: ownedManagedChildEnv(),
