@@ -872,3 +872,119 @@ describe("#1545 buildConfigSnapshot —— can_create_nodes 的年龄", () => {
     expect("create_capability_observed_ms_ago" in caps).toBe(false);
   });
 });
+
+describe("#6391 flags.uploadAllowlist — Daemon symmetric validation, mergePatch, and snapshot echo", () => {
+  test("validateLocalPatch accepts valid relative/absolute dirs, [] and null clear", () => {
+    expect(validateLocalPatch({ flags: { uploadAllowlist: ["skydive_analysis", "reports/out", "/work/deliverables"] } })).toBeNull();
+    expect(validateLocalPatch({ flags: { uploadAllowlist: [] } })).toBeNull();
+    expect(validateLocalPatch({ flags: { uploadAllowlist: null } })).toBeNull();
+    expect(validateLocalPatch({ flags: { uploadAllowlist: Array.from({ length: 16 }, (_, i) => `dir_${i}`) } })).toBeNull();
+    expect(validateLocalPatch({ flags: { uploadAllowlist: ["a".repeat(200)] } })).toBeNull();
+  });
+
+  test("validateLocalPatch rejects malformed, oversize, traversal, roots, home dir, and sensitive dirs", () => {
+    const fakeHome = "/home/testuser";
+    const badValues: unknown[] = [
+      "skydive_analysis",
+      123,
+      [42],
+      [""],
+      ["   "],
+      ["bad\nline"],
+      ["bad\0nul"],
+      ["a".repeat(201)],
+      Array.from({ length: 17 }, (_, i) => `dir_${i}`),
+      ["/"],
+      ["C:\\"],
+      ["~"],
+      ["~/docs"],
+      ["$HOME"],
+      [fakeHome],
+      [`${fakeHome}/`],
+      ["."],
+      ["./"],
+      [".."],
+      ["../outside"],
+      ["skydive_analysis/../secret"],
+      [".git"],
+      ["sub/.git"],
+      [".anet"],
+      [".anet/nodes"],
+      [".ssh"],
+      [".gnupg"],
+      [".aws"],
+      [".codex"],
+      [".claude"],
+      [".grok"],
+      ["codex-home"],
+      [".env"],
+      ["sub/.env.local"],
+    ];
+    for (const bad of badValues) {
+      const r = validateLocalPatch({ flags: { uploadAllowlist: bad } }, { home: fakeHome });
+      expect(r?.field, `should reject ${JSON.stringify(bad)}`).toBe("flags.uploadAllowlist");
+    }
+  });
+
+  test("computeApplyMode classifies uploadAllowlist changes as restart across runtimes", () => {
+    expect(computeApplyMode({ flags: { uploadAllowlist: ["skydive_analysis"] } })).toBe("restart");
+    expect(computeApplyMode({ flags: { uploadAllowlist: null } })).toBe("restart");
+    expect(computeApplyMode({ flags: { uploadAllowlist: ["skydive_analysis"] } }, {
+      runtime: "opencode-cli", opencodeGeneration: "v2", hotModelSwitchAvailable: true,
+    })).toBe("restart");
+    expect(computeApplyMode({ flags: { uploadAllowlist: ["skydive_analysis"] } }, {
+      runtime: "codex-app-server", codexHotConfigCapable: true,
+    })).toBe("restart");
+    expect(computeApplyMode({ flags: { uploadAllowlist: ["skydive_analysis"] } }, {
+      runtime: "grok-build-acp", grokHotConfigCapable: true,
+    })).toBe("restart");
+  });
+
+  test("mergePatch writes normalized uploadAllowlist and clears legacy aliases on update or null/[] clear", () => {
+    const existing = {
+      model: "m",
+      uploadAllowlist: ["legacy_dir"],
+      uploadRoots: ["legacy_root"],
+      flags: { maxTurns: 20, upload_roots: ["legacy_flag"] },
+    };
+    const updated = mergePatch(existing, {
+      flags: { uploadAllowlist: ["  skydive_analysis  ", "/work/reports", "skydive_analysis"] },
+    });
+    expect(updated.flags.uploadAllowlist).toEqual(["skydive_analysis", "/work/reports"]);
+    expect(updated.flags.maxTurns).toBe(20);
+    expect("uploadAllowlist" in updated).toBe(false);
+    expect("uploadRoots" in updated).toBe(false);
+    expect("upload_roots" in updated.flags).toBe(false);
+
+    for (const clearVal of [null, []] as const) {
+      const cleared = mergePatch(updated, { flags: { uploadAllowlist: clearVal } });
+      expect("uploadAllowlist" in cleared.flags).toBe(false);
+      expect(cleared.flags.maxTurns).toBe(20);
+    }
+  });
+
+  test("buildConfigSnapshot echoes configured flags/top-level uploadAllowlist safely and omits when unconfigured", () => {
+    const emptySnap = buildConfigSnapshot({ model: "m", flags: { maxTurns: 10 } }, true, 1);
+    expect("uploadAllowlist" in emptySnap.flags).toBe(false);
+    expect(emptySnap.flags).toEqual({ maxTurns: 10 });
+
+    const fromFlags = buildConfigSnapshot({
+      model: "m",
+      flags: { uploadAllowlist: ["skydive_analysis", "/work/out"] },
+    }, true, 2);
+    expect(fromFlags.flags.uploadAllowlist).toEqual(["skydive_analysis", "/work/out"]);
+
+    const fromTopLevel = buildConfigSnapshot({
+      model: "m",
+      uploadAllowlist: ["reports/q4"],
+      uploadRoots: ["/", ".git", "../escape", "/work/exports"],
+    }, true, 3);
+    expect(fromTopLevel.flags.uploadAllowlist).toEqual(["reports/q4", "/work/exports"]);
+
+    const allBad = buildConfigSnapshot({
+      model: "m",
+      flags: { uploadAllowlist: ["/", ".git", ".anet"] },
+    }, true, 4);
+    expect("uploadAllowlist" in allBad.flags).toBe(false);
+  });
+});

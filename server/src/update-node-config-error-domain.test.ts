@@ -104,4 +104,24 @@ describe("#3309 update_node_config 错误值域：三条拒绝各有一条会红
       expect(Object.prototype.hasOwnProperty.call(r, "code")).toBe(false);
     }
   });
+
+  test("#6391 flags.uploadAllowlist: non-admin ⇒ insufficient_role_for_security_flag, illegal path ⇒ invalid_patch, admin valid ⇒ exact key set + restart", async () => {
+    const denied = await patch(MEMBER, { flags: { uploadAllowlist: ["skydive_analysis"] } });
+    expect(denied.ok).toBe(false);
+    expect(denied.error).toBe("insufficient_role_for_security_flag");
+    expect(denied.field).toBe("flags.uploadAllowlist");
+    expect(denied.required_role).toBe("admin");
+
+    for (const bad of [["/"], ["../escape"], [".git"], [".anet"], [".env"]]) {
+      const inv = await patch(ADMIN, { flags: { uploadAllowlist: bad } });
+      expect(inv.ok).toBe(false);
+      expect(inv.error).toBe("invalid_patch");
+      expect(inv.field).toBe("flags.uploadAllowlist");
+    }
+
+    const ok = await patch(ADMIN, { flags: { uploadAllowlist: ["skydive_analysis", "/work/reports"] } });
+    expect(ok.ok).toBe(true);
+    expect(ok.apply_mode).toBe("restart");
+    expect(Object.keys(ok).sort()).toEqual(["apply_mode", "ok", "update_id"]);
+  });
 });

@@ -16,7 +16,7 @@
 
 import { describe, expect, test, beforeEach } from "bun:test";
 import { db, uuidv4 } from "./db.js";
-import { upsertNodeWithSec1Guard, finalizePendingMatchingUpdates } from "./tools.js";
+import { upsertNodeWithSec1Guard, finalizePendingMatchingUpdates, trustedConfigSnapshotForNode } from "./tools.js";
 
 function insertNode(opts: { node_id?: string; alias: string; network_id: string | null }): string {
   const id = opts.node_id ?? uuidv4();
@@ -863,5 +863,43 @@ describe("finalizePendingMatchingUpdates — #260 P5 channels content-match", ()
     expect(finalizePendingMatchingUpdates(nid, { model: "opus-new", flags: {}, channels: [] }).finalizedCount).toBe(0);
     // Both match → finalized.
     expect(finalizePendingMatchingUpdates(nid, { model: "opus-new", flags: {}, channels: ["telegram"] }).finalizedCount).toBe(1);
+  });
+});
+
+describe("#6391 flags.uploadAllowlist — snapshot sanitize & finalize content-match", () => {
+  test("trustedConfigSnapshotForNode keeps valid uploadAllowlist entries and strips forbidden ones", () => {
+    const clean = trustedConfigSnapshotForNode(
+      { model: "m", flags: { maxTurns: 10, uploadAllowlist: [" skydive_analysis ", "/", ".git", "/work/out", "skydive_analysis"] } },
+      null,
+      "n-ua-san",
+    ) as any;
+    expect(clean.flags.uploadAllowlist).toEqual(["skydive_analysis", "/work/out"]);
+    expect(clean.flags.maxTurns).toBe(10);
+
+    const stripped = trustedConfigSnapshotForNode(
+      { model: "m", flags: { uploadAllowlist: ["/", "../escape", ".ssh"] } },
+      null,
+      "n-ua-san2",
+    ) as any;
+    expect("uploadAllowlist" in stripped.flags).toBe(false);
+  });
+
+  test("finalizePendingMatchingUpdates matches uploadAllowlist array and null/[] clear semantics", () => {
+    const queueRestart = (nodeId: string, patch: any) =>
+      db.run(
+        `INSERT INTO node_config_updates (update_id, node_id, network_id, patch_json, apply_mode, base_revision, status, created_at, created_by_token) VALUES (?1, ?2, 'netA', ?3, 'restart', 0, 'pending', ?4, 'test')`,
+        [`cu_${uuidv4()}`, nodeId, JSON.stringify(patch), Date.now()],
+      );
+
+    const nid = insertNode({ alias: "n-ua-1", network_id: "netA" });
+    queueRestart(nid, { flags: { uploadAllowlist: ["skydive_analysis", "/work/out"] } });
+    expect(finalizePendingMatchingUpdates(nid, { model: "x", flags: {} }).finalizedCount).toBe(0);
+    expect(finalizePendingMatchingUpdates(nid, { model: "x", flags: { uploadAllowlist: ["skydive_analysis"] } }).finalizedCount).toBe(0);
+    expect(finalizePendingMatchingUpdates(nid, { model: "x", flags: { uploadAllowlist: ["skydive_analysis", "/work/out"] } }).finalizedCount).toBe(1);
+
+    const nidClear = insertNode({ alias: "n-ua-2", network_id: "netA" });
+    queueRestart(nidClear, { flags: { uploadAllowlist: null } });
+    expect(finalizePendingMatchingUpdates(nidClear, { model: "x", flags: { uploadAllowlist: ["skydive_analysis"] } }).finalizedCount).toBe(0);
+    expect(finalizePendingMatchingUpdates(nidClear, { model: "x", flags: {} }).finalizedCount).toBe(1);
   });
 });

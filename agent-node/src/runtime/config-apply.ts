@@ -39,7 +39,9 @@ import {
   renameSync,
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
+import { parseUploadAllowlistValue } from "../controlled-upload.js";
 
 /** Sentinel exit code for "supervisor please restart me with the new
  * config" — borrows BSD EX_TEMPFAIL semantics. The parent supervisor
@@ -85,6 +87,7 @@ const ALLOWED_FLAGS = new Set<string>([
   "skipGitRepoCheck",
   "copresenceFullAccess",
   "modelReasoningEffort",
+  "uploadAllowlist",
 ]);
 
 const RESTART_REQUIRED_FLAGS = new Set<string>([
@@ -96,7 +99,78 @@ const RESTART_REQUIRED_FLAGS = new Set<string>([
   "skipGitRepoCheck",
   "copresenceFullAccess",
   "modelReasoningEffort",
+  "uploadAllowlist",
 ]);
+
+export const UPLOAD_ALLOWLIST_MAX_ITEMS = 16;
+export const UPLOAD_ALLOWLIST_MAX_ENTRY_LEN = 200;
+
+const UPLOAD_ALLOWLIST_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const FORBIDDEN_UPLOAD_ALLOWLIST_SEGMENTS = new Set<string>([
+  ".git", ".anet", ".ssh", ".gnupg", ".aws", ".codex", ".claude", ".grok", "codex-home",
+]);
+
+function normalizeTrailingSlash(p: string): string {
+  return p.replace(/[\\/]+$/, "") || p;
+}
+
+/** Local symmetric validator for one `flags.uploadAllowlist` entry (#6391, aligned with #6388 + hub). */
+export function validateUploadAllowlistEntry(raw: unknown, homeDir?: string): string | null {
+  if (typeof raw !== "string") return "each entry must be a string";
+  if (UPLOAD_ALLOWLIST_CONTROL_RE.test(raw)) return "entries must not contain control characters or newlines";
+  if (raw.length > UPLOAD_ALLOWLIST_MAX_ENTRY_LEN) return `each entry must be ≤ ${UPLOAD_ALLOWLIST_MAX_ENTRY_LEN} chars`;
+  const trimmed = raw.trim();
+  if (!trimmed) return "entries must be non-empty strings";
+  if (/^[\\/]+$/.test(trimmed) || /^[A-Za-z]:[\\/]*$/.test(trimmed) || /^\\\\[^\\/]+[\\/]*$/.test(trimmed)) {
+    return "must not allowlist filesystem root";
+  }
+  if (
+    trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+    || trimmed === "$HOME" || trimmed === "${HOME}" || trimmed.toLowerCase() === "%userprofile%"
+  ) {
+    return "must not allowlist home directory or tilde path";
+  }
+  const resolvedHome = (homeDir ?? homedir()).trim();
+  if (resolvedHome && normalizeTrailingSlash(trimmed) === normalizeTrailingSlash(resolvedHome)) {
+    return "must not allowlist home directory";
+  }
+  const segs = trimmed.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (segs.length === 0 || segs.every((s) => s === ".")) return "must not allowlist root or current directory";
+  for (const seg of segs) {
+    if (seg === "..") return "must not contain '..' traversal segments";
+    const low = seg.toLowerCase();
+    if (FORBIDDEN_UPLOAD_ALLOWLIST_SEGMENTS.has(low)) return `must not allowlist sensitive directory (${seg})`;
+    if (low === ".env" || low.startsWith(".env.") || low.endsWith(".env") || low === ".envrc" || low.startsWith(".envrc.")) {
+      return "must not allowlist sensitive env path";
+    }
+  }
+  return null;
+}
+
+function validateUploadAllowlistFlag(val: unknown, homeDir?: string): ValidationResult {
+  if (val === null) return null;
+  if (!Array.isArray(val)) return { field: "flags.uploadAllowlist", reason: "must be an array of directory paths or null" };
+  if (val.length > UPLOAD_ALLOWLIST_MAX_ITEMS) return { field: "flags.uploadAllowlist", reason: `too many entries (max ${UPLOAD_ALLOWLIST_MAX_ITEMS})` };
+  for (const entry of val) {
+    const err = validateUploadAllowlistEntry(entry, homeDir);
+    if (err) return { field: "flags.uploadAllowlist", reason: err };
+  }
+  return null;
+}
+
+function normalizeValidUploadAllowlist(sources: unknown[], homeDir?: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const src of sources) {
+    for (const entry of parseUploadAllowlistValue(src)) {
+      if (out.length >= UPLOAD_ALLOWLIST_MAX_ITEMS) return out;
+      if (validateUploadAllowlistEntry(entry, homeDir) !== null || seen.has(entry)) continue;
+      seen.add(entry);
+      out.push(entry);
+    }
+  }
+  return out;
+}
 
 /**
  * Channel keys the dashboard may enable/disable on this node via
@@ -146,7 +220,7 @@ export type ValidationResult = { field: string; reason: string } | null;
 
 export function validateLocalPatch(
   patch: ConfigPatch,
-  opts?: { runtime?: string | null },
+  opts?: { runtime?: string | null; home?: string },
 ): ValidationResult {
   if (patch.modelVariant !== undefined) {
     if (opts?.runtime !== "opencode" && opts?.runtime !== "opencode-cli") return { field: "modelVariant", reason: "requires OpenCode V2" };
@@ -220,6 +294,11 @@ export function validateLocalPatch(
           return { field: "flags.timeout", reason: "timeout is in milliseconds: 0 (no limit) or an integer 1000..3600000" };
         }
         break;
+      case "uploadAllowlist": {
+        const allowlistFail = validateUploadAllowlistFlag(val, opts?.home);
+        if (allowlistFail) return allowlistFail;
+        break;
+      }
     }
   }
   return null;
@@ -497,6 +576,19 @@ export function mergePatch(existing: any, patch: ConfigPatch): any {
     next.flags = { ...(next.flags || {}), ...patch.flags };
     if (patch.flags.copresenceFullAccess === true) next.codexCopresenceFullAccess = true;
     else if (patch.flags.copresenceFullAccess === false) delete next.codexCopresenceFullAccess;
+    if (Object.prototype.hasOwnProperty.call(patch.flags, "uploadAllowlist")) {
+      delete next.uploadAllowlist;
+      delete next.upload_allowlist;
+      delete next.uploadRoots;
+      delete next.upload_roots;
+      delete next.flags.upload_allowlist;
+      delete next.flags.uploadRoots;
+      delete next.flags.upload_roots;
+      const raw = patch.flags.uploadAllowlist;
+      const clean = raw === null ? [] : normalizeValidUploadAllowlist([raw]);
+      if (clean.length > 0) next.flags.uploadAllowlist = clean;
+      else delete next.flags.uploadAllowlist;
+    }
   }
   if (patch.channels !== undefined) {
     // Channels replace-with-preserve-paths:
@@ -924,7 +1016,21 @@ export function buildConfigSnapshot(
   }
   const f = (fileConfig?.flags || {}) as Record<string, unknown>;
   for (const k of ALLOWED_FLAGS) {
+    if (k === "uploadAllowlist") continue;
     if (k in f) out.flags[k] = f[k];
+  }
+  const echoedUploadAllowlist = normalizeValidUploadAllowlist([
+    f.uploadAllowlist,
+    f.upload_allowlist,
+    f.uploadRoots,
+    f.upload_roots,
+    fileConfig?.uploadAllowlist,
+    fileConfig?.upload_allowlist,
+    fileConfig?.uploadRoots,
+    fileConfig?.upload_roots,
+  ]);
+  if (echoedUploadAllowlist.length > 0) {
+    out.flags.uploadAllowlist = echoedUploadAllowlist;
   }
   // Read-only echo for OpenCode manage/readback. These are not editable:
   // they stay out of ALLOWED_FLAGS, so update_node_config still rejects them.

@@ -169,6 +169,8 @@ import {
   configUpdateCapabilityDivergence,
   validatePatch,
   narrowChannelsPatch,
+  flagValueMatchesSnapshot,
+  sanitizeUploadAllowlistSnapshot,
   isAllowedToChangeFlag, readSystemdSupervision } from "./config-apply-validate.js";
 import { sharedSendDedup, buildDuplicateSendPayload } from "./send_dedup.js";
 import { clientRequestIdFromMeta, idempotentTaskId, idempotentTaskMatches, type StoredIdempotentTask } from "./task-idempotency.js";
@@ -9295,6 +9297,13 @@ export function trustedConfigSnapshotForNode(
     if (cleanManagedProfile) copy.managed_profile = cleanManagedProfile;
     else delete copy.managed_profile;
   }
+  if (copy.flags && typeof copy.flags === "object" && !Array.isArray(copy.flags) && "uploadAllowlist" in (copy.flags as Record<string, unknown>)) {
+    const fCopy = { ...(copy.flags as Record<string, unknown>) };
+    const cleanAllowlist = sanitizeUploadAllowlistSnapshot(fCopy.uploadAllowlist);
+    if (cleanAllowlist) fCopy.uploadAllowlist = cleanAllowlist;
+    else delete fCopy.uploadAllowlist;
+    copy.flags = fCopy;
+  }
   const token = callerTokenId
     ? db.get<{ bound_node_id: string | null }>(
       "SELECT bound_node_id FROM api_tokens WHERE token_id = ?1",
@@ -9588,7 +9597,7 @@ export function finalizePendingMatchingUpdates(
           // also carry the older `maxBudgetUsd` / `claudeTimeoutMs` /
           // `codexTimeoutMs` keys. agent-node's buildConfigSnapshot
           // only reports the canonical key, so we just compare on `k`.
-          if (snapFlags[k] !== v) { matches = false; break; }
+          if (!flagValueMatchesSnapshot(k, v, snapFlags[k])) { matches = false; break; }
         }
       }
       // #260 P5 — channels field content-match. Without this the

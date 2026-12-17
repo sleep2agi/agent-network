@@ -32,6 +32,8 @@ export const ALLOWED_FLAGS = new Set<string>([
   "skipGitRepoCheck",
   "copresenceFullAccess",
   "modelReasoningEffort",
+  // #6391 — controlled workspace output directory allowlist for commhub_upload (admin-only, restart-tier)
+  "uploadAllowlist",
 ]);
 // NB on teammateMode (dropped from P1 scope per #290 cross-agent
 // review): teammateMode is consumed ONLY by the claude-code-cli
@@ -62,6 +64,7 @@ export const SECURITY_SENSITIVE_FLAGS = new Set<string>([
   "approvalPolicy",
   "sandboxMode",
   "copresenceFullAccess",
+  "uploadAllowlist",
 ]);
 
 /**
@@ -79,6 +82,7 @@ export const RESTART_REQUIRED_FLAGS = new Set<string>([
   "skipGitRepoCheck",
   "copresenceFullAccess",
   "modelReasoningEffort",
+  "uploadAllowlist",
 ]);
 
 /**
@@ -492,6 +496,79 @@ export function narrowChannelsPatch(raw: unknown): string[] | null {
   return out;
 }
 
+export const UPLOAD_ALLOWLIST_MAX_ITEMS = 16;
+export const UPLOAD_ALLOWLIST_MAX_ENTRY_LEN = 200;
+
+const UPLOAD_ALLOWLIST_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const FORBIDDEN_UPLOAD_ALLOWLIST_SEGMENTS = new Set<string>([
+  ".git", ".anet", ".ssh", ".gnupg", ".aws", ".codex", ".claude", ".grok", "codex-home",
+]);
+
+/** Validate one configured `flags.uploadAllowlist` directory entry (#6391, aligned with #6388). */
+export function validateUploadAllowlistEntry(raw: unknown): string | null {
+  if (typeof raw !== "string") return "each entry must be a string";
+  if (UPLOAD_ALLOWLIST_CONTROL_RE.test(raw)) return "entries must not contain control characters or newlines";
+  if (raw.length > UPLOAD_ALLOWLIST_MAX_ENTRY_LEN) return `each entry must be ≤ ${UPLOAD_ALLOWLIST_MAX_ENTRY_LEN} chars`;
+  const trimmed = raw.trim();
+  if (!trimmed) return "entries must be non-empty strings";
+  if (/^[\\/]+$/.test(trimmed) || /^[A-Za-z]:[\\/]*$/.test(trimmed) || /^\\\\[^\\/]+[\\/]*$/.test(trimmed)) {
+    return "must not allowlist filesystem root";
+  }
+  if (
+    trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+    || trimmed === "$HOME" || trimmed === "${HOME}" || trimmed.toLowerCase() === "%userprofile%"
+  ) {
+    return "must not allowlist home directory or tilde path";
+  }
+  const segs = trimmed.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (segs.length === 0 || segs.every((s) => s === ".")) return "must not allowlist root or current directory";
+  for (const seg of segs) {
+    if (seg === "..") return "must not contain '..' traversal segments";
+    const low = seg.toLowerCase();
+    if (FORBIDDEN_UPLOAD_ALLOWLIST_SEGMENTS.has(low)) return `must not allowlist sensitive directory (${seg})`;
+    if (low === ".env" || low.startsWith(".env.") || low.endsWith(".env") || low === ".envrc" || low.startsWith(".envrc.")) {
+      return "must not allowlist sensitive env path";
+    }
+  }
+  return null;
+}
+
+/** Validate `flags.uploadAllowlist`: `null` (clear) or bounded safe `string[]` (≤ 16 entries). */
+export function validateUploadAllowlistFlag(val: unknown): { field: string; reason: string } | null {
+  if (val === null) return null;
+  if (!Array.isArray(val)) return { field: "flags.uploadAllowlist", reason: "must be an array of directory paths or null" };
+  if (val.length > UPLOAD_ALLOWLIST_MAX_ITEMS) return { field: "flags.uploadAllowlist", reason: `too many entries (max ${UPLOAD_ALLOWLIST_MAX_ITEMS})` };
+  for (const entry of val) {
+    const err = validateUploadAllowlistEntry(entry);
+    if (err) return { field: "flags.uploadAllowlist", reason: err };
+  }
+  return null;
+}
+
+/** Normalize an uploadAllowlist value (trimmed, deduped, valid entries only, capped at 16). */
+export function sanitizeUploadAllowlistSnapshot(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (out.length >= UPLOAD_ALLOWLIST_MAX_ITEMS) break;
+    if (validateUploadAllowlistEntry(entry) !== null) continue;
+    const trimmed = (entry as string).trim();
+    if (!seen.has(trimmed)) { seen.add(trimmed); out.push(trimmed); }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/** Compare pending `patch.flags[key]` against reported `config_snapshot.flags[key]`. */
+export function flagValueMatchesSnapshot(key: string, patchVal: unknown, snapVal: unknown): boolean {
+  if (key === "uploadAllowlist") {
+    const wanted = sanitizeUploadAllowlistSnapshot(patchVal) ?? [];
+    const have = sanitizeUploadAllowlistSnapshot(snapVal) ?? [];
+    return wanted.length === have.length && wanted.every((v, i) => v === have[i]);
+  }
+  return snapVal === patchVal;
+}
+
 /**
  * Validate the patch shape — allowlist + per-field range / enum. Returns
  * null on pass, or `{ field, reason }` on reject. Caller wraps in error
@@ -571,6 +648,11 @@ export function validatePatch(
           return { field: "flags.timeout", reason: TIMEOUT_MS_REASON };
         }
         break;
+      case "uploadAllowlist": {
+        const allowlistFail = validateUploadAllowlistFlag(val);
+        if (allowlistFail) return allowlistFail;
+        break;
+      }
     }
   }
   return null;
