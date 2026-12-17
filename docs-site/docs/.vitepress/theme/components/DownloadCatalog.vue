@@ -409,10 +409,10 @@ onMounted(() => {
             </template>
           </div>
 
-          <div v-if="isIos" class="onboarding-split">
+          <div v-if="isIos || currentPlatform === 'android'" class="onboarding-split">
             <a class="onboarding-card" :href="guide('getting-started') + '#connect-client'">
               <strong>{{ t('安装后，发出第一条任务', 'Send your first task') }} <span>→</span></strong>
-              <small>{{ t('用电脑上的 Hub 地址和账号登录，选中在线节点。', 'Use the same Hub address and account as on your computer, then select an online node.') }}</small>
+              <small>{{ t('用手机连接电脑。查看 Wi-Fi、模拟器和团队 Hub 地址填法。', 'Connect to your computer. Find the right URL for Wi-Fi, an emulator or a team Hub.') }}</small>
             </a>
             <p class="onboarding-alt">
               {{ t('还没有 Hub？', 'Need a Hub?') }}
@@ -426,7 +426,7 @@ onMounted(() => {
                 <strong>{{ t('仅在这台电脑试用', 'Try on this computer only') }} <span>→</span></strong>
                 <small>{{ t('点「创建本地工作区」，使用电脑内置的 Hub。', 'Choose Create local workspace to use the built-in Hub.') }}</small>
               </a>
-              <a class="onboarding-card" :href="guide('getting-started') + '#local-workspace'">
+              <a class="onboarding-card" :href="guide('getting-started') + '#join'">
                 <span class="onboarding-badge is-subtle">{{ t('已有 Hub', 'Existing Hub') }}</span>
                 <strong>{{ t('连接团队（已有 Hub）', 'Connect to a team') }} <span>→</span></strong>
                 <small>{{ t('使用团队提供的 Hub 地址和账号登录，直接接入节点。', 'Sign in with your team’s Hub URL and account to join directly.') }}</small>
@@ -593,7 +593,7 @@ onMounted(() => {
         <section class="next">
           <h2>{{ t('接下来', 'Next steps') }}</h2>
           <a :href="guide('getting-started') + '#desktop'">{{ t('仅在这台电脑试用（本机上手）', 'Try on this computer only (local quick start)') }} <span>→</span></a>
-          <a :href="guide('getting-started') + '#local-workspace'">{{ t('连接团队（已有 Hub）', 'Connect to a team (existing Hub)') }} <span>→</span></a>
+          <a :href="guide('getting-started') + '#join'">{{ t('连接团队（已有 Hub）', 'Connect to a team (existing Hub)') }} <span>→</span></a>
           <a :href="guide('getting-started') + '#ai-driver'">{{ t('交给 Agent 代部署 Hub（AI Driver）', 'Let an agent deploy a Hub (AI Driver)') }} <span>→</span></a>
           <a :href="guide('desktop-app')">{{ t('客户端使用指南', 'Desktop and mobile guide') }} <span>→</span></a>
           <div class="download-cli"><a :href="guide('install')">{{ t('安装命令行工具 anet', 'Install the anet CLI') }} <span>→</span></a></div>

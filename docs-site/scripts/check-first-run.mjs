@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict'
+import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+
+export async function checkFirstRun(browser, origin, shots) {
+  if (shots) await mkdir(shots, { recursive: true })
+  for (const [lang, width, colorScheme] of [['', 390, 'light'], ['/en', 320, 'dark'], ['', 1440, 'dark'], ['/en', 1280, 'light']]) {
+    const mobile = width < 600
+    const page = await browser.newPage({
+      viewport: { width, height: mobile ? 844 : 940 }, colorScheme, isMobile: mobile,
+      ...(mobile ? { userAgent: 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' } : {}),
+    })
+    page.setDefaultTimeout(6500)
+    const errors = [], leaked = []
+    page.on('pageerror', e => errors.push(e.message))
+    page.on('request', req => {
+      if ((req.url() + req.postData()).includes('192.168.20.15')) leaked.push(req.method())
+    })
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { window.copiedText = value } } })
+    })
+    await page.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort())
+    const path = lang + '/guide/getting-started'
+    const shot = async name => {
+      const w = await page.evaluate(() => document.documentElement.scrollWidth)
+      assert(w <= width + 1, name + ' overflows at ' + width + 'px: ' + w)
+      if (shots) await page.screenshot({ path: join(shots, 'first-' + width + '-' + name + '.png'), animations: 'disabled' })
+    }
+    try {
+      await page.goto(origin + lang + '/')
+      await page.locator('.pitch .more a[href="' + path + '"]').click()
+      await page.locator('.start-paths[data-active="desktop"]').waitFor()
+      await shot('desktop')
+      const select = async id => {
+        await page.locator('.start-paths a[href="#' + id + '"]').click()
+        await page.locator('.start-paths[data-active="' + id + '"]').waitFor()
+        assert.equal(await page.locator('[data-setup]:visible').count(), 1)
+        assert.equal(await page.locator('.start-paths [aria-current]').getAttribute('href'), '#' + id)
+      }
+      for (const id of ['join', 'ai-driver', 'cli', 'connect-client']) await select(id)
+      const tool = page.locator('[data-hub-helper]')
+      const ip = tool.locator('input[name="lan-ip"]')
+      const port = tool.locator('input[name="hub-port"]')
+      for (const bad of ['127.0.0.1', '0.0.0.0', '10.30.400.1', '192.168.1.3:9200', '8.8.8.8', 'https://user@example.com']) {
+        await ip.fill(bad)
+        await tool.getByRole('alert').waitFor()
+        assert.equal(await ip.getAttribute('aria-invalid'), 'true')
+        assert.equal(await tool.locator('.copy-row').count(), 0)
+      }
+      await ip.fill('192.168.20.15')
+      await port.fill('65536')
+      await tool.getByRole('alert').waitFor()
+      assert.equal(await port.getAttribute('aria-invalid'), 'true')
+      assert.equal(await ip.getAttribute('aria-invalid'), 'false')
+      await port.fill('9210')
+      await tool.locator('.copy-row button').click()
+      assert.equal(await page.evaluate(() => window.copiedText), 'http://192.168.20.15:9210')
+      await tool.scrollIntoViewIfNeeded()
+      await shot('phone')
+      await tool.locator('.address-tabs button').last().press('Enter')
+      assert.equal(await tool.locator('.copy-row input').inputValue(), 'http://10.0.2.2:9210')
+      await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error('denied') } })
+      await tool.locator('.copy-row button').press('Enter')
+      const url = tool.locator('.copy-row input')
+      await page.waitForFunction(() => document.activeElement?.matches('.copy-row input'))
+      assert.equal(await url.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), 'http://10.0.2.2:9210')
+      await tool.locator('.address-tabs button').first().click()
+      assert.equal(await ip.inputValue(), '192.168.20.15')
+      assert.equal(await page.evaluate(() => JSON.stringify([location.href,localStorage,sessionStorage]).includes('192.168.20.15')), false)
+      for (const [id, route] of [['local-workspace', 'desktop'], ['deploy-hub', 'ai-driver'], ['hub-address', 'connect-client']]) {
+        await page.goto(origin + path + '#' + id)
+        await page.locator('.start-paths[data-active="' + route + '"]').waitFor()
+        assert(await page.locator('#' + id).isVisible())
+      }
+      await page.goto(origin + lang + '/download')
+      await page.locator('.pitch a[href$="' + (mobile ? '#connect-client' : '#join') + '"]').first().waitFor()
+      assert.deepEqual(leaked, [])
+      assert.deepEqual(errors, [])
+      console.log('PASS first run', path, width, colorScheme)
+    } catch (e) {
+      if (shots) await page.screenshot({ path: join(shots, 'failed-' + width + '.png') })
+      throw e
+    } finally { await page.close() }
+  }
+}

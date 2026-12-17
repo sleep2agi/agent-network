@@ -172,7 +172,7 @@ function tryDemo() {
             <a class="solid" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
             <button class="outline" @click="tryDemo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('体验工作台', 'Try the demo') }}</button>
           </div>
-          <div class="more"><a href="#ai-driver">{{ tr('让 Agent 帮你搭建', 'Set up with an agent') }} ↓</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
+          <div class="more"><a :href="url('/guide/getting-started')">{{ tr('第一次用？从这里开始', 'New here? Start here') }} →</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
         </div>
         <div class="scenario">
           <div class="map" role="group" :aria-label="tr('手机和电脑通过 Hub 连接各个节点，选择节点查看示例', 'Phone and desktop connect to agent nodes through the Hub. Select a node to see its step.')">
@@ -265,7 +265,7 @@ function tryDemo() {
     <section class="wrap connect" id="ai-driver" aria-labelledby="connect-title">
       <div class="driver">
         <h2 id="connect-title"><span>AI Driver</span>{{ tr('让 Agent 帮你搭建', 'Set up with an agent') }}</h2>
-        <a :href="url('/guide/getting-started#ai-driver')">{{ tr('快速上手', 'Quick start') }} →</a>
+        <a :href="url('/guide/getting-started#ai-driver')">{{ tr('查看部署步骤', 'View setup steps') }} →</a>
       </div>
       <p>{{ tr('把下面两段任务交给任意能操作目标机器的 Agent。已有 Hub？直接复制创建节点的任务。', 'Give these two tasks to any agent with access to the target machines. Already have a Hub? Start with the node task.') }}</p>
       <div class="parts">

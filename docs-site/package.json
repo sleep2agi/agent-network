@@ -15,7 +15,7 @@
     "preview": "vitepress preview docs",
     "test:update-route": "node scripts/check-desktop-update-route.mjs",
     "test:downloads": "node scripts/desktop-downloads.test.mjs",
-    "test:home-mobile": "node scripts/check-home-mobile-overflow.mjs --ios-download"
+    "test:home-mobile": "node scripts/check-home-mobile-overflow.mjs --ios-download --first-run"
   },
   "keywords": [
     "agent-network",

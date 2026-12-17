@@ -179,21 +179,21 @@
 }
 .first-agent .vp-doc div[class*='language-'] > button.copy { opacity: 1; }
 .first-agent .vp-doc div[class*='language-'] > span.lang { display: none; }
-/* Leave both routes in the document until the path selector is ready. */
+/* Leave all routes in the document until the path selector is ready. */
 .first-agent .vp-doc :is(h2,h3,#start) { scroll-margin-top: 96px; }
 .first-agent .setup { position: relative; margin: 26px 0 0; }
 .first-agent .start-paths {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0,1fr));
-  gap: 14px;
-  margin-bottom: 32px;
+  grid-template-columns: repeat(2, minmax(0,1fr));
+  gap: 10px;
+  margin-bottom: 24px;
 }
 .first-agent .start-paths a {
   display: grid;
-  grid-template-columns: 40px 1fr auto;
+  grid-template-columns: 31px minmax(0,1fr) auto;
   align-items: center;
-  gap: 3px 14px;
-  padding: 18px;
+  gap: 3px 10px;
+  padding: 16px;
   border-radius: 15px;
   border: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg-alt);
@@ -210,13 +210,19 @@
 .first-agent .start-paths a::before {
   content: "";
   grid-row: 1 / 3;
-  width: 40px;
-  height: 40px;
+  width: 31px;
+  height: 31px;
   background: var(--vp-c-text-2);
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4h18v13H3z M9 21h6m-3-4v4'/%3E%3C/svg%3E") center/32px no-repeat;
 }
 .first-agent .start-paths a[href="#ai-driver"]::before {
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linejoin='round'%3E%3Cpath d='M10 3c0 6-2 8-8 9 6 1 8 3 8 9 1-6 3-8 9-9-6-1-8-3-9-9zM19 1v7m-3.5-3.5h7M19 16v6m-3-3h6'/%3E%3C/svg%3E");
+}
+.first-agent .start-paths a[href="#join"]::before {
+  mask-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%271.6%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M10%2013a5%205%200%200%200%207%200l3-3a5%205%200%200%200-7-7l-2%202M14%2011a5%205%200%200%200-7%200l-3%203a5%205%200%200%200%207%207l2-2%27%2F%3E%3C%2Fsvg%3E");
+}
+.first-agent .start-paths a[href="#connect-client"]::before {
+  mask-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%271.6%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M8%202h8a2%202%200%200%201%202%202v16a2%202%200%200%201-2%202H8a2%202%200%200%201-2-2V4a2%202%200%200%201%202-2ZM10%205h4M11%2019h2%27%2F%3E%3C%2Fsvg%3E");
 }
 .first-agent .start-paths a[href="#cli"]::before {
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2z M6 9l3 3-3 3m6 0h5'/%3E%3C/svg%3E");
@@ -273,12 +279,16 @@
 .first-agent .vp-doc .language-text pre { padding: 18px 60px 18px 20px; }
 .first-agent .vp-doc .language-text pre code { color: var(--vp-c-text-1); min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; padding: 0; font: 15px/1.85 var(--vp-font-family-base); }
 @media screen {
+  .first-agent .start-paths[data-active="join"] ~ [data-setup]:not([data-setup="join"]),
+  .first-agent .start-paths[data-active="connect-client"] ~ [data-setup]:not([data-setup="connect-client"]),
+  .first-agent:has(.start-paths[data-active]:not([data-active="join"])) .VPDocOutlineItem li:has(> a[href="#join"]),
+  .first-agent:has(.start-paths[data-active]:not([data-active="connect-client"])) .VPDocOutlineItem li:has(> a[href="#connect-client"]),
   .first-agent .start-paths[data-active="ai-driver"] ~ [data-setup]:not([data-setup="ai-driver"]),
   .first-agent .start-paths[data-active="desktop"] ~ [data-setup]:not([data-setup="desktop"]),
   .first-agent .start-paths[data-active="cli"] ~ [data-setup]:not([data-setup="cli"]),
-  .first-agent:has([data-active]:not([data-active="ai-driver"])) .VPDocOutlineItem li:has(> a[href="#ai-driver"]),
-  .first-agent:has([data-active]:not([data-active="desktop"])) .VPDocOutlineItem li:has(> a[href="#desktop"]),
-  .first-agent:has([data-active]:not([data-active="cli"])) .VPDocOutlineItem li:has(> a[href="#cli"]) { display: none; }
+  .first-agent:has(.start-paths[data-active]:not([data-active="ai-driver"])) .VPDocOutlineItem li:has(> a[href="#ai-driver"]),
+  .first-agent:has(.start-paths[data-active]:not([data-active="desktop"])) .VPDocOutlineItem li:has(> a[href="#desktop"]),
+  .first-agent:has(.start-paths[data-active]:not([data-active="cli"])) .VPDocOutlineItem li:has(> a[href="#cli"]) { display: none; }
   /* Keep the active heading as a deep link and accessible name at the selector. */
   .first-agent .start-paths[data-active] ~ [data-setup] h2 {
     position: absolute;
@@ -295,27 +305,35 @@
 @media (max-width: 1279px) {
   .first-agent .vp-doc :is(h2,h3,#start) { scroll-margin-top: 132px; }
 }
+.first-agent .start-paths a[href="#cli"] {
+  grid-column: 1 / -1;
+  display: flex;
+  min-height: 44px;
+  flex-wrap: wrap;
+  column-gap: 9px;
+  padding: 9px 14px;
+}
+.first-agent .start-paths a[href="#cli"]::before { width: 21px; height: 21px; mask-size: contain; }
+.first-agent .start-paths a[href="#cli"] strong { font-size: 14px; }
+.first-agent .start-paths a[href="#cli"] span { font-size: 13px; }
+.first-agent .start-paths a[href="#cli"]::after { margin-left: auto; }
 @media (max-width: 1440px) {
-  .first-agent .start-paths { gap: 10px; margin-bottom: 24px; }
-  .first-agent .start-paths a { grid-template-columns: 1fr auto; padding: 12px; gap: 5px 4px; }
-  .first-agent .start-paths a::before { grid-area: 1 / 1; width: 26px; height: 26px; mask-size: 25px; }
+  .first-agent .start-paths a { padding: 13px; }
+  .first-agent .start-paths strong { font-size: 15px; }
+  .first-agent .start-paths span { font-size: 13px; line-height: 1.5; }
+}
+@media (max-width: 650px), (min-width: 960px) and (max-width: 1100px) {
+  .first-agent .setup { margin-top: 18px; }
+  .first-agent .start-paths { gap: 8px; margin-bottom: 18px; }
+  .first-agent .start-paths a { grid-template-columns: minmax(0,1fr) auto; padding: 11px; gap: 4px; }
+  .first-agent .start-paths a::before { grid-area: 1 / 1; width: 24px; height: 24px; mask-size: contain; }
   .first-agent .start-paths a::after { grid-area: 1 / 2; }
   .first-agent .start-paths strong, .first-agent .start-paths span { grid-column: 1 / -1; }
-  .first-agent .start-paths strong { font-size: 15px; }
-  .first-agent .start-paths span { font-size: 12px; line-height: 1.4; }
+  .first-agent .start-paths a[href="#cli"] { column-gap: 7px; }
+  .first-agent .start-paths span { font-size: 12px; }
+  .first-agent .start-paths a[href="#cli"] span { display: none; }
 }
 @media (max-width: 640px) {
-  .first-agent .setup { margin-top: 18px; }
-  .first-agent .start-paths { grid-template-columns: 1fr 1fr; }
-  .first-agent .start-paths a:first-child {
-    grid-column: 1 / -1;
-    grid-template-columns: auto auto 1fr auto;
-    align-items: center;
-    column-gap: 10px;
-  }
-  .first-agent .start-paths a:first-child strong { grid-area: 1 / 2; }
-  .first-agent .start-paths a:first-child span { grid-area: 1 / 3; }
-  .first-agent .start-paths a:first-child::after { grid-area: 1 / 4; }
   .first-agent [data-setup] { padding-left: 36px; background-position-x: 12px; }
   .first-agent [data-setup] h3 { margin-top: 22px; font-size: 17px; line-height: 26px; }
   .first-agent [data-setup] h3::before { left: -36px; width: 25px; line-height: 25px; font-size: 13px; }
