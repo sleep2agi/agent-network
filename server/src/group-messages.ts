@@ -17,7 +17,7 @@
 // 重新入群后整段历史又可见(群历史属于群,不属于某个人)。
 
 import { createHash } from "node:crypto";
-import { db, uuidv4 } from "./db.js";
+import { db, metaJsonHasFileIdSql, uuidv4 } from "./db.js";
 import { isAgentRestricted } from "./agent-access.js";
 import { pushUserEvent, hasUserSubscribers } from "./push.js";
 import { DM_FILE_SCOPE, FILE_ID_REGEX, MAX_REMOTE_UPLOAD_BYTES, validateAttachments } from "./uploads.js";
@@ -62,10 +62,13 @@ export function memberGroup(networkId: string, groupId: string, userId: string):
 export function groupMemberSeesFile(userId: string, networkId: string, fileId: string): boolean {
   if (!FILE_ID_REGEX.test(fileId)) return false;
   const needle = `%"${fileId.replace(/_/g, "\\_")}"%`;
+  // #6407: 用 IN 子查询驱动 idx_chat_group_members_user + 部分索引 idx_chat_group_messages_network_has_file，
+  // 即使尚未 ANALYZE 也能稳定命中部分索引；被移出群仍立即失去可见性（无正缓存）。
   const rows = db.all<{ meta_json: string | null }>(
-    `SELECT g.meta_json FROM chat_group_messages g
-       JOIN chat_group_members m ON m.group_id = g.group_id AND m.user_id = ?2
-      WHERE g.network_id = ?1 AND g.meta_json LIKE ?3 ESCAPE '\\' LIMIT 50`,
+    `SELECT meta_json FROM chat_group_messages
+      WHERE network_id = ?1
+        AND group_id IN (SELECT group_id FROM chat_group_members WHERE network_id = ?1 AND user_id = ?2)
+        AND ${metaJsonHasFileIdSql()} AND meta_json LIKE ?3 ESCAPE '\\' LIMIT 50`,
     networkId, userId, needle,
   );
   return rows.some((row) => {
