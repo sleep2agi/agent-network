@@ -91,6 +91,11 @@ import {
 import { nodeRolloutGuard, SDK_POINT_AT_NEWER_CODEX } from "./runtime/codex-rollout-guard-node.js";
 import { withFreshSessionRetryNote, mcpHealthSnapshotField, type AgyMcpHealthSummary } from "./runtime/antigravity-acp/runtime";
 import { resolveReportedSessionId } from "./runtime/reported-session-id";
+import {
+  formatChannelsStartupLog,
+  parseChannelSpec as parseNodeChannelSpec,
+  resolveNodeChannels,
+} from "./runtime/node-channels";
 import { describeMissingOrdinalFailure, probeCodexVersionCached } from "./runtime/codex-rollout-history-guard.js";
 import { codexLoginCheckIntervalFromEnv, createCodexLoginHealth, type CodexLoginHealth } from "./codex-login-health.js";
 import {
@@ -635,7 +640,7 @@ for (let i = 0; i < argv.length; i++) {
   --max-turns <n>     每任务最大轮次 (default: 50)
   --max-budget <usd>  每任务预算上限
   --session <id>      恢复 session / thread ID
-  --channel <spec>    Channel (telegram 或 telegram:/path)
+  --channel <spec>    Channel (如 server:commhub、telegram 或 telegram:/path；可用 ANET_CHANNELS 覆盖)
   --prompt <text>     自定义 System Prompt
   --log-dir <path>    日志目录
   --log-level <lvl>   debug | info (default) | warn | error
@@ -687,14 +692,7 @@ if (argv.includes("--opencode-borrowed-attach")) {
 }
 
 function parseChannelSpec(spec: string): { type: string; path?: string; raw: string } {
-  const sep = spec.indexOf(":");
-  if (sep < 0) return { type: spec, raw: spec };
-  if (sep === 0 || sep === spec.length - 1) throw new Error(`invalid channel spec "${spec}" (expected type or type:path)`);
-  return {
-    type: spec.slice(0, sep),
-    path: expandHome(spec.slice(sep + 1)),
-    raw: spec,
-  };
+  return parseNodeChannelSpec(spec, expandHome);
 }
 
 // ── 配置加载 ──
@@ -1616,11 +1614,24 @@ const LOG_LEVEL_RESOLUTION = resolveLogLevel({
   configValue: fileConfig.logLevel,
 });
 const LOG_LEVEL = LOG_LEVEL_RESOLUTION.level;
-const channelSpecs = [
-  ...((Array.isArray(fileConfig.channels) ? fileConfig.channels : []) as string[]).filter(ch => !ch.startsWith("server:") && !ch.startsWith("plugin:")),
-  ...cliChannels,
-];
-const CHANNELS = channelSpecs.map((spec) => {
+// #6387 — 统一解析有效 channels（优先级：--channel > ANET_CHANNELS > config.json），
+// 保留 server:* / plugin:*（如 server:commhub）供启动日志与 Hub 上报展示，
+// 同时仅将本地 IM 桥接渠道（telegram / feishu）送入 CHANNELS 进程内初始化。
+const RESOLVED_CHANNELS = resolveNodeChannels({
+  configChannels: fileConfig.channels,
+  envChannels: process.env.ANET_CHANNELS,
+  cliChannels,
+});
+const channelSpecs = RESOLVED_CHANNELS.effectiveChannels;
+for (const spec of RESOLVED_CHANNELS.externalChannels) {
+  try {
+    parseChannelSpec(spec);
+  } catch (e: any) {
+    console.error(`[agent-node] ${e.message}`);
+    process.exit(1);
+  }
+}
+const CHANNELS = RESOLVED_CHANNELS.bridgeChannelSpecs.map((spec) => {
   try {
     return parseChannelSpec(spec);
   } catch (e: any) {
@@ -11565,10 +11576,11 @@ log(`  tools:   ${GROK_COPRESENCE
       ? "fixed repo-read profile [todo_write,search_tool,use_tool,read_file,grep,list_dir] (strict CWD reads; no shell/write/web/media/subagents)"
       : "fixed commhub-only profile [todo_write,search_tool,use_tool] (no filesystem/shell/web/media/subagents)"
   : requestedToolsSummary}`);
-log(`  channels:${[
-  TELEGRAM_CHANNELS.length ? `telegram(${TELEGRAM_CHANNELS.map(ch => ch.dir).join(",")})` : "",
-  FEISHU_CHANNELS.length ? `feishu(${FEISHU_CHANNELS.map(ch => ch.dir).join(",")})` : "",
-].filter(s => s).join(" ") || " (none)"}`);
+log(`  channels: ${formatChannelsStartupLog({
+  externalChannels: RESOLVED_CHANNELS.externalChannels,
+  telegramDirs: TELEGRAM_CHANNELS.map(ch => ch.dir),
+  feishuDirs: FEISHU_CHANNELS.map(ch => ch.dir),
+})}`);
 log(`  session: ${SESSION_ID || "(new)"}`);
 log(`  log-dir: ${LOG_DIR}`);
 log(`  goals:   ${GOALS_PATH}`);
