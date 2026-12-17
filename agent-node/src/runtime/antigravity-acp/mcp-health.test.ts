@@ -257,7 +257,7 @@ describe("#6385 antigravity-acp commhub MCP health detection", () => {
       expect(warnings[0]).toContain("reason=commhub_mcp_http_error");
 
       // Case B: warm reuse of that SAME session AFTER remote Hub recovers STILL reports degraded
-      // (because that warm ACP child never mounted commhub) and does NOT auto-rebuild in PR1.
+      // (because that warm ACP child never mounted commhub) when PR2 self-heal is explicitly disabled.
       const t2 = await runAgyAcpTurn({
         cwd: dir,
         binary: bin,
@@ -268,6 +268,7 @@ describe("#6385 antigravity-acp commhub MCP health detection", () => {
         mcpServers: makeMcpServers(),
         mcpProbeFetch: makeMockMcpFetch({ mode: "json_ok" }),
         mcpWarmReprobeIntervalMs: 0,
+        mcpSelfHeal: false,
         warn: (m) => warnings.push(m),
       });
       expect(t2.reusedWarmSession).toBe(true);
