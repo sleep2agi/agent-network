@@ -163,6 +163,18 @@ export interface GrokAcpTurnOptions {
    */
   mcpServers?: AcpMcpServerEntry[];
   onSession?: (sessionId: string) => void | Promise<void>;
+  /**
+   * #6385 — Observer invoked after cold handshake (`session/new|load`) or warm
+   * session reuse, right before `session/prompt`, for non-invasive MCP/session
+   * health verification. Errors thrown by this observer are swallowed.
+   */
+  onSessionReady?: (info: {
+    sessionId: string;
+    reusedWarm: boolean;
+    requestedSessionId?: string;
+    initResponse?: unknown;
+    sessionResponse?: unknown;
+  }) => void | Promise<void>;
   /** AGY 在首帧到达前就需要 load 的历史，以便实时文本与最终回复走同一套去重。 */
   onPromptReady?: (sessionId: string, handshakeReplayText: string) => void;
   onEvent?: (event: GrokAcpNotification, state: GrokTurnState) => void;
@@ -582,6 +594,8 @@ async function runGrokAcpTurnCore(
     let sessionId: string;
     let modelCheck: { effectiveModel?: string; modelSource: GrokModelSource };
     let billingQuota: GrokQuotaSnapshot | null = null;
+    let initResponseForHook: unknown;
+    let sessionResponseForHook: unknown;
 
     if (warmEntry) {
       // #6005 warm hit: child is already initialized, authenticated, and loaded on the
@@ -657,6 +671,7 @@ async function runGrokAcpTurnCore(
       // decoupled from the long-running `session/prompt` deadline.
       opts.onPhase?.("connecting");
       const init = await client.request<InitializeResponse>("initialize", initParams, handshakeTimeoutMs);
+      initResponseForHook = init;
       noteCatalog(init);
       const authMethod = selectAuthMethod(init, childEnv, opts.authMethodPreference, opts.runtimeLabel ?? "grok");
       await client.request("authenticate", { methodId: authMethod, meta: { headless: true } }, handshakeTimeoutMs);
@@ -669,6 +684,7 @@ async function runGrokAcpTurnCore(
       const session = opts.sessionId
         ? await client.request<SessionResponse>("session/load", { sessionId: opts.sessionId, cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs)
         : await client.request<SessionResponse>("session/new", { cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs);
+      sessionResponseForHook = session;
       noteCatalog(session);
 
       const resolvedSessionId = extractSessionId(session) ?? opts.sessionId;
@@ -686,6 +702,19 @@ async function runGrokAcpTurnCore(
       }
     }
 
+    if (opts.onSessionReady) {
+      try {
+        await opts.onSessionReady({
+          sessionId,
+          reusedWarm,
+          requestedSessionId: opts.sessionId,
+          initResponse: initResponseForHook,
+          sessionResponse: sessionResponseForHook,
+        });
+      } catch {
+        /* never let diagnostic observer break turn execution */
+      }
+    }
     opts.onPromptReady?.(sessionId, handshakeReplayText);
 
     // #211 — session/prompt is the only unbounded request in this flow.
