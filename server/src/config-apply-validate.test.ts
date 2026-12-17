@@ -9,6 +9,7 @@ import { describe, expect, test } from "bun:test";
 import {
   ALLOWED_FLAGS,
   SECURITY_SENSITIVE_FLAGS,
+  RESTART_REQUIRED_FLAGS,
   EDITABLE_CHANNELS,
   isAllowedToChangeFlag,
   computeApplyMode,
@@ -18,6 +19,9 @@ import {
   configUpdateCapabilityDivergence,
   readSystemdSupervision,
   validatePatch,
+  validateUploadAllowlistFlag,
+  sanitizeUploadAllowlistSnapshot,
+  flagValueMatchesSnapshot,
   narrowChannelsPatch,
 } from "./config-apply-validate";
 
@@ -41,6 +45,7 @@ describe("ALLOWED_FLAGS — exact contract (no silent extension)", () => {
       "sandboxMode",
       "skipGitRepoCheck",
       "timeout",
+      "uploadAllowlist",
     ]);
   });
 });
@@ -53,6 +58,7 @@ describe("SECURITY_SENSITIVE_FLAGS — privilege-elevation surface", () => {
       "dangerouslySkipPermissions",
       "permissionMode",
       "sandboxMode",
+      "uploadAllowlist",
     ]);
   });
 
@@ -553,5 +559,94 @@ describe("readSystemdSupervision", () => {
   test("rejects values outside the declared set (a typo must not silently mean 'supervised')", () => {
     expect(readSystemdSupervision('{"systemd_supervision":"yes"}')).toBeNull();
     expect(readSystemdSupervision('{"systemd_supervision":true}')).toBeNull();
+  });
+});
+
+describe("#6391 flags.uploadAllowlist — Hub admin-only, restart-tier, symmetric validation", () => {
+  test("is in ALLOWED_FLAGS, SECURITY_SENSITIVE_FLAGS, and RESTART_REQUIRED_FLAGS", () => {
+    expect(ALLOWED_FLAGS.has("uploadAllowlist")).toBe(true);
+    expect(SECURITY_SENSITIVE_FLAGS.has("uploadAllowlist")).toBe(true);
+    expect(RESTART_REQUIRED_FLAGS.has("uploadAllowlist")).toBe(true);
+  });
+
+  test("SEC-2 role gate: rejects member/viewer/null and permits admin/owner", () => {
+    for (const role of ["member", "viewer", null] as const) {
+      const r = isAllowedToChangeFlag(role, { uploadAllowlist: ["skydive_analysis"] });
+      expect(r).not.toBeNull();
+      expect(r?.field).toBe("flags.uploadAllowlist");
+    }
+    expect(isAllowedToChangeFlag("admin", { uploadAllowlist: ["skydive_analysis"] })).toBeNull();
+    expect(isAllowedToChangeFlag("owner", { uploadAllowlist: null })).toBeNull();
+  });
+
+  test("computeApplyMode always classifies uploadAllowlist as restart across all runtimes", () => {
+    expect(computeApplyMode(undefined, { uploadAllowlist: ["skydive_analysis"] })).toBe("restart");
+    expect(computeApplyMode(undefined, { uploadAllowlist: null })).toBe("restart");
+    expect(computeApplyMode("m", { uploadAllowlist: ["reports"] }, undefined, {
+      runtime: "opencode-cli", opencodeGeneration: "v2", opencodeMode: "copresence",
+    })).toBe("restart");
+    expect(computeApplyMode(undefined, { uploadAllowlist: ["reports"] }, undefined, {
+      runtime: "codex-app-server", codexHotConfigCapable: true,
+    })).toBe("restart");
+    expect(computeApplyMode(undefined, { uploadAllowlist: ["reports"] }, undefined, {
+      runtime: "grok-build-acp", grokHotConfigCapable: true,
+    })).toBe("restart");
+  });
+
+  test("accepts valid relative/absolute dirs, empty array, and null clear", () => {
+    expect(validatePatch(undefined, { uploadAllowlist: ["skydive_analysis", "reports/2026", "/work/exports", "D:\\deliverables\\q4"] })).toBeNull();
+    expect(validatePatch(undefined, { uploadAllowlist: [] })).toBeNull();
+    expect(validatePatch(undefined, { uploadAllowlist: null })).toBeNull();
+    expect(validateUploadAllowlistFlag(Array.from({ length: 16 }, (_, i) => `dir_${i}`))).toBeNull();
+    expect(validateUploadAllowlistFlag(["a".repeat(200)])).toBeNull();
+  });
+
+  test("rejects non-array, >16 items, >200 chars, empty/whitespace, and control chars/newlines", () => {
+    for (const bad of [
+      "skydive_analysis",
+      123,
+      {},
+      [42],
+      [""],
+      ["   "],
+      ["a\nb"],
+      ["a\r\nb"],
+      ["a\0b"],
+      ["a\tb"],
+      ["a".repeat(201)],
+      Array.from({ length: 17 }, (_, i) => `dir_${i}`),
+    ]) {
+      const r = validatePatch(undefined, { uploadAllowlist: bad });
+      expect(r?.field).toBe("flags.uploadAllowlist");
+    }
+  });
+
+  test("rejects filesystem roots, home/tilde, bare ./.., traversal segments, and sensitive dirs", () => {
+    const forbidden = [
+      "/", "///", "\\", "C:\\", "C:/", "C:",
+      "~", "~/docs", "~\\docs", "$HOME", "${HOME}", "%USERPROFILE%",
+      ".", "./", "./.", "..", "../outside", "skydive_analysis/../secret", "a/..",
+      ".git", "repo/.git", ".anet", ".anet/nodes", ".ssh", ".gnupg", ".aws",
+      ".codex", ".claude", ".grok", "codex-home", ".env", "sub/.env.local", "prod.env", ".envrc",
+    ];
+    for (const bad of forbidden) {
+      const r = validatePatch(undefined, { uploadAllowlist: [bad] });
+      expect(r?.field, `should reject ${JSON.stringify(bad)}`).toBe("flags.uploadAllowlist");
+    }
+  });
+
+  test("sanitizeUploadAllowlistSnapshot and flagValueMatchesSnapshot handle arrays and null/[] clears", () => {
+    expect(sanitizeUploadAllowlistSnapshot(["  skydive_analysis  ", "/", ".git", "skydive_analysis", "/work/out"]))
+      .toEqual(["skydive_analysis", "/work/out"]);
+    expect(sanitizeUploadAllowlistSnapshot(["/", ".git"])).toBeUndefined();
+    expect(sanitizeUploadAllowlistSnapshot(null)).toBeUndefined();
+
+    expect(flagValueMatchesSnapshot("uploadAllowlist", ["skydive_analysis"], ["skydive_analysis"])).toBe(true);
+    expect(flagValueMatchesSnapshot("uploadAllowlist", ["skydive_analysis"], undefined)).toBe(false);
+    expect(flagValueMatchesSnapshot("uploadAllowlist", ["skydive_analysis"], ["other"])).toBe(false);
+    expect(flagValueMatchesSnapshot("uploadAllowlist", null, undefined)).toBe(true);
+    expect(flagValueMatchesSnapshot("uploadAllowlist", [], undefined)).toBe(true);
+    expect(flagValueMatchesSnapshot("uploadAllowlist", null, ["skydive_analysis"])).toBe(false);
+    expect(flagValueMatchesSnapshot("uploadAllowlist", [], ["skydive_analysis"])).toBe(false);
   });
 });
