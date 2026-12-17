@@ -160,6 +160,48 @@ function cleanFilterNodeId(nodeId: string | null | undefined): string | null {
   return typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : null;
 }
 
+export interface TokenUsageReadOpts {
+  nodeId?: string | null;
+  /**
+   * #6403 — Caller's visible node_id set in this network.
+   * - `undefined` / `null`: full-network view.
+   * - `ReadonlySet<string>`: hard filter to ONLY these node_ids (empty set short-circuits safely without SQL `IN ()`).
+   */
+  allowedNodeIds?: ReadonlySet<string> | null;
+  nowMs?: number;
+}
+
+type NodeScopeFilter =
+  | { empty: true }
+  | { empty: false; clause: string };
+
+function appendNodeScopeFilter(
+  params: any[],
+  column: string,
+  nodeId: string | null | undefined,
+  allowedNodeIds: ReadonlySet<string> | null | undefined,
+): NodeScopeFilter {
+  const filterNodeId = cleanFilterNodeId(nodeId);
+  if (allowedNodeIds !== undefined && allowedNodeIds !== null) {
+    if (allowedNodeIds.size === 0) return { empty: true };
+    if (filterNodeId) {
+      if (!allowedNodeIds.has(filterNodeId)) return { empty: true };
+      params.push(filterNodeId);
+      return { empty: false, clause: ` AND ${column} = ?${params.length}` };
+    }
+    const placeholders = [...allowedNodeIds].map((id) => {
+      params.push(id);
+      return `?${params.length}`;
+    }).join(", ");
+    return { empty: false, clause: ` AND ${column} IN (${placeholders})` };
+  }
+  if (filterNodeId) {
+    params.push(filterNodeId);
+    return { empty: false, clause: ` AND ${column} = ?${params.length}` };
+  }
+  return { empty: false, clause: "" };
+}
+
 export interface TokenUsageHourlyBucket {
   hour: string;
   input_tokens: number;
@@ -206,7 +248,7 @@ export interface TokenUsageByDepartmentRow {
  */
 export function readTokenUsageHourly24h(
   networkId: string,
-  opts?: { nodeId?: string | null; nowMs?: number },
+  opts?: TokenUsageReadOpts,
 ): TokenUsageHourlyBucket[] {
   const nowMs = opts?.nowMs ?? Date.now();
   const currentHourStartMs = Math.floor(nowMs / 3_600_000) * 3_600_000;
@@ -214,9 +256,13 @@ export function readTokenUsageHourly24h(
   for (let i = 23; i >= 0; i -= 1) {
     hours.push(currentHourUtc(currentHourStartMs - i * 3_600_000));
   }
-  const filterNodeId = cleanFilterNodeId(opts?.nodeId);
   const params: any[] = [networkId, hours[0], hours[hours.length - 1]];
-  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND node_id = ?${params.length}`) : '';
+  const scopeFilter = appendNodeScopeFilter(params, "node_id", opts?.nodeId, opts?.allowedNodeIds);
+  if (scopeFilter.empty) {
+    return hours.map((hour) => ({
+      hour, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_tokens: 0, cost_usd: 0,
+    }));
+  }
   const rows = db.all<{
     hour: string;
     input_tokens: number | string | null;
@@ -230,7 +276,7 @@ export function readTokenUsageHourly24h(
             SUM(cache_read_tokens) AS cache_read_tokens,
             SUM(cost_usd)          AS cost_usd
        FROM node_token_usage
-      WHERE network_id = ?1 AND hour >= ?2 AND hour <= ?3${nodeClause}
+      WHERE network_id = ?1 AND hour >= ?2 AND hour <= ?3${scopeFilter.clause}
       GROUP BY hour`,
     ...params,
   );
@@ -257,7 +303,7 @@ export function readTokenUsageHourly24h(
 export function readTokenUsageDailySeries(
   networkId: string,
   days = 30,
-  opts?: { nodeId?: string | null; nowMs?: number },
+  opts?: TokenUsageReadOpts,
 ): TokenUsageDailyBucket[] {
   const clampedDays = Number.isFinite(days) ? Math.max(1, Math.min(90, Math.floor(days))) : 30;
   const nowMs = opts?.nowMs ?? Date.now();
@@ -266,9 +312,13 @@ export function readTokenUsageDailySeries(
   for (let i = clampedDays - 1; i >= 0; i -= 1) {
     dates.push(new Date(todayStartMs - i * 86_400_000).toISOString().slice(0, 10));
   }
-  const filterNodeId = cleanFilterNodeId(opts?.nodeId);
   const params: any[] = [networkId, `${dates[0]}T00`, `${dates[dates.length - 1]}T23`];
-  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND node_id = ?${params.length}`) : '';
+  const scopeFilter = appendNodeScopeFilter(params, "node_id", opts?.nodeId, opts?.allowedNodeIds);
+  if (scopeFilter.empty) {
+    return dates.map((date) => ({
+      date, input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_tokens: 0, cost_usd: 0, active_nodes: 0,
+    }));
+  }
   const rows = db.all<{
     date: string;
     input_tokens: number | string | null;
@@ -284,7 +334,7 @@ export function readTokenUsageDailySeries(
             SUM(cost_usd)          AS cost_usd,
             COUNT(DISTINCT node_id) AS active_nodes
        FROM node_token_usage
-      WHERE network_id = ?1 AND hour >= ?2 AND hour <= ?3${nodeClause}
+      WHERE network_id = ?1 AND hour >= ?2 AND hour <= ?3${scopeFilter.clause}
       GROUP BY SUBSTR(hour, 1, 10)`,
     ...params,
   );
@@ -311,13 +361,13 @@ export function readTokenUsageDailySeries(
 export function readTokenUsageByModel(
   networkId: string,
   sinceHours = 24,
-  opts?: { nodeId?: string | null; nowMs?: number },
+  opts?: TokenUsageReadOpts,
 ): TokenUsageByModelRow[] {
   const hours = Math.max(1, Math.min(24 * 90, Math.floor(sinceHours)));
   const since = currentHourUtc((opts?.nowMs ?? Date.now()) - hours * 3_600_000);
-  const filterNodeId = cleanFilterNodeId(opts?.nodeId);
   const params: any[] = [networkId, since];
-  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND node_id = ?${params.length}`) : '';
+  const scopeFilter = appendNodeScopeFilter(params, "node_id", opts?.nodeId, opts?.allowedNodeIds);
+  if (scopeFilter.empty) return [];
   const rows = db.all<{
     model: string;
     node_count: number | string | null;
@@ -333,7 +383,7 @@ export function readTokenUsageByModel(
             SUM(cache_read_tokens)  AS cache_read_tokens,
             SUM(cost_usd)           AS cost_usd
        FROM node_token_usage
-      WHERE network_id = ?1 AND hour >= ?2${nodeClause}
+      WHERE network_id = ?1 AND hour >= ?2${scopeFilter.clause}
       GROUP BY model
       ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC, model ASC`,
     ...params,
@@ -360,13 +410,13 @@ export function readTokenUsageByModel(
 export function readTokenUsageByDepartment(
   networkId: string,
   sinceHours = 24,
-  opts?: { nodeId?: string | null; nowMs?: number },
+  opts?: TokenUsageReadOpts,
 ): TokenUsageByDepartmentRow[] {
   const hours = Math.max(1, Math.min(24 * 90, Math.floor(sinceHours)));
   const since = currentHourUtc((opts?.nowMs ?? Date.now()) - hours * 3_600_000);
-  const filterNodeId = cleanFilterNodeId(opts?.nodeId);
   const params: any[] = [networkId, since];
-  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND u.node_id = ?${params.length}`) : '';
+  const scopeFilter = appendNodeScopeFilter(params, "u.node_id", opts?.nodeId, opts?.allowedNodeIds);
+  if (scopeFilter.empty) return [];
   const rows = db.all<{
     department_id: string | null;
     node_count: number | string | null;
@@ -383,7 +433,7 @@ export function readTokenUsageByDepartment(
             SUM(u.cost_usd)           AS cost_usd
        FROM node_token_usage u
        LEFT JOIN nodes n ON n.node_id = u.node_id AND n.network_id = u.network_id
-      WHERE u.network_id = ?1 AND u.hour >= ?2${nodeClause}
+      WHERE u.network_id = ?1 AND u.hour >= ?2${scopeFilter.clause}
       GROUP BY n.department_id`,
     ...params,
   );
@@ -445,13 +495,13 @@ export function readTokenUsageByDepartment(
 export function readTokenUsage(
   networkId: string,
   sinceHours = 24,
-  opts?: { nodeId?: string | null },
+  opts?: TokenUsageReadOpts,
 ): NodeTokenUsageRow[] {
   const hours = Math.max(1, Math.min(24 * 90, Math.floor(sinceHours)));
-  const since = currentHourUtc(Date.now() - hours * 3600_000);
-  const filterNodeId = typeof opts?.nodeId === 'string' && opts.nodeId.trim() ? opts.nodeId.trim() : null;
+  const since = currentHourUtc((opts?.nowMs ?? Date.now()) - hours * 3600_000);
   const params: any[] = [networkId, since];
-  const nodeClause = filterNodeId ? (params.push(filterNodeId), ` AND u.node_id = ?${params.length}`) : '';
+  const scopeFilter = appendNodeScopeFilter(params, "u.node_id", opts?.nodeId, opts?.allowedNodeIds);
+  if (scopeFilter.empty) return [];
   const rows = db.all<{
     node_id: string; alias: string | null;
     input_tokens: number; output_tokens: number;
@@ -480,7 +530,7 @@ export function readTokenUsage(
             MAX(u.hour) AS last_hour
        FROM node_token_usage u
        LEFT JOIN nodes n ON n.node_id = u.node_id AND n.network_id = u.network_id
-      WHERE u.network_id = ?1 AND u.hour >= ?2${nodeClause}
+      WHERE u.network_id = ?1 AND u.hour >= ?2${scopeFilter.clause}
       GROUP BY u.node_id
       ORDER BY (SUM(u.input_tokens) + SUM(u.output_tokens)) DESC`,
     ...params,
@@ -554,8 +604,19 @@ export function tokenUsageCoverage(
   networkId: string,
   reportingNodes: number,
   get: (sql: string, ...params: any[]) => Array<{ version: string | null }>,
+  opts?: { nodeId?: string | null; allowedNodeIds?: ReadonlySet<string> | null },
 ): TokenUsageCoverage {
-  const rows = get("SELECT version FROM sessions WHERE network_id = ?1", networkId);
+  const params: any[] = [networkId];
+  const scopeFilter = appendNodeScopeFilter(params, "node_id", opts?.nodeId, opts?.allowedNodeIds);
+  if (scopeFilter.empty) {
+    return {
+      reporting_nodes: 0,
+      capable_nodes: 0,
+      sessions_with_version: 0,
+      sessions_without_known_version: 0,
+    };
+  }
+  const rows = get(`SELECT version FROM sessions WHERE network_id = ?1${scopeFilter.clause}`, ...params);
   let capable = 0, known = 0;
   for (const r of rows) {
     const verdict = reportsTokenUsage(r.version);
