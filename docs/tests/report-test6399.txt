@@ -1,0 +1,35 @@
+ANet #6399 · Browser onboarding against a private test Hub
+2026-12-17 · Linux Docker, external networking disabled, Bun 1.3.14, Chromium 151
+App PR #2162 · client sources equivalent to main 71297aefbd47f713eed62aeef9edacf87755bd0a
+
+Reproduce on a disposable Hub with two fresh synthetic users, one network per user.
+Allow the web origin http://127.0.0.1:8788 through COMMHUB_CORS_ORIGINS.
+Serve the exported web app there and start the Hub on http://127.0.0.1:9200.
+Do not intercept any Hub requests or inject pre-created sessions.
+
+Before change
+- Log in and select Guided setup from the empty Agent list.
+- Pick Templates, Content, review and confirm creation.
+- Chromium blocks the X-ANet-Accept-Columns preflight. Zero rows reach the DB.
+- User SSE also fails. Its request needs Cache-Control and the authenticated
+  response needs Access-Control-Allow-Origin.
+- Both new HTTP regression cases failed on the original server.
+
+After change
+- 390x844, first account. Use the same no-key path. Open the new card and
+  check its title in the editor. No model calls.
+- 1366x900, second account. Choose local model, Content, generate and confirm.
+  Draft three steps, then open the matching task. A loopback OpenAI-style
+  fixture on port 11434 verified 1 plan and 3 sequential draft requests.
+  No external inference, Authorization header or cookie on these requests.
+- Both user streams returned 200 with the configured origin. No CORS errors.
+- Temporary SQLite contained exactly one task in each network, each with
+  three checklist items. No POST to /api/task.
+- Screenshots in first-run-hub-6399/ show the first account before/after.
+  No native package, deployment, production credentials or data involved.
+
+Run separately in the server test container with disposable databases
+  bun test src/web-workspace-cors.test.ts     2 pass
+  bun test src/cors-origins.test.ts           6 pass
+  bun test src/requirements-etag-http.test.ts 5 pass
+  bun test src/observer-avatar-http.test.ts   18 pass
