@@ -256,6 +256,7 @@ import {
   readTokenUsageHourly24h,
   sumTokenUsage,
   tokenUsageCoverage,
+  type TokenUsageReadOpts,
 } from "./node-token-usage.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
@@ -839,6 +840,58 @@ function userDeptScopeDenied(req: Request, restAuth: { userId?: string | null; n
   const scope = userManageScope(netId, restAuth.userId);
   if (canUserManageNode(scope, node.department_id ?? null)) return null;
   return withCors(req, Response.json({ ok: false, error: "out_of_scope", message: "this node is outside the departments you manage" }, { status: 403 }));
+}
+
+/**
+ * #6403 — Resolve the caller's strict visible node set for `GET /api/token-usage`
+ * in `netId`, mirroring `GET /api/nodes` visibility 1:1:
+ *   - Global Hub admin / network owner / unrestricted admin without dept narrowing -> `allowedNodeIds = null` (`level: "network"`)
+ *   - Restricted member (`agent_access !== "all"`) and/or department-scoped role (`userManageScope`) -> `Set<string>` (`level: "scoped"`)
+ */
+function resolveTokenUsageScope(
+  netId: string,
+  resolved: NonNullable<ReturnType<typeof resolveToken>>,
+  restScope: RestNetworkScope,
+  isHubAdmin: boolean,
+): { allowedNodeIds: Set<string> | null; level: "network" | "scoped"; visibleNodeCount: number } {
+  const userId = resolved.user.user_id;
+  const role = resolvedCallerNetworkRole(resolved, netId);
+  const isRestricted = !isHubAdmin && (
+    Boolean(restScope.agentRestriction?.networkIds.includes(netId))
+    || isAgentRestricted(userId, netId)
+  );
+  const deptScope = (!isHubAdmin && role !== "owner") ? userManageScope(netId, userId) : null;
+  const hasDeptNarrowing = Boolean(deptScope && deptScope.kind === "departments" && deptScope.deptIds.size > 0);
+
+  if (isHubAdmin || role === "owner" || (!isRestricted && !hasDeptNarrowing)) {
+    const row = db.get<{ c: number | string }>("SELECT COUNT(*) AS c FROM nodes WHERE network_id = ?1", netId);
+    return { allowedNodeIds: null, level: "network", visibleNodeCount: Number(row?.c ?? 0) };
+  }
+
+  const nodeRows = db.all<{ node_id: string; alias: string | null; department_id: string | null; created_by_grant_by: string | null }>(
+    "SELECT node_id, alias, department_id, created_by_grant_by FROM nodes WHERE network_id = ?1",
+    netId,
+  );
+  const visible = isRestricted ? visibleAgents(userId, netId) : null;
+  const visibleNodeSet = visible ? new Set(visible.nodeIds) : null;
+  const visibleAliasSet = visible ? new Set(visible.aliases) : null;
+
+  const allowed = new Set<string>();
+  for (const r of nodeRows) {
+    if (visibleNodeSet && visibleAliasSet) {
+      const aliasMatched = typeof r.alias === "string" && r.alias.length > 0 && visibleAliasSet.has(r.alias);
+      if (!visibleNodeSet.has(r.node_id) && !aliasMatched) continue;
+    }
+    if (hasDeptNarrowing && deptScope) {
+      const grantedBySelf = !resolved.networkId && !!r.created_by_grant_by && r.created_by_grant_by === userId;
+      if (!canUserManageNode(deptScope, r.department_id ?? null) && !grantedBySelf) continue;
+    }
+    allowed.add(r.node_id);
+  }
+  if (visibleNodeSet && !hasDeptNarrowing) {
+    for (const nid of visibleNodeSet) allowed.add(nid);
+  }
+  return { allowedNodeIds: allowed, level: "scoped", visibleNodeCount: allowed.size };
 }
 
 function userTokenRequired(req: Request): Response {
@@ -9030,7 +9083,17 @@ return Bun.serve({
       const sinceHours = Number.isFinite(raw) ? Math.max(1, Math.min(24 * 90, Math.floor(raw))) : 24;
       const nodeIdRaw = (url.searchParams.get("node_id") ?? "").trim();
       const filterNodeId = nodeIdRaw.length > 0 && nodeIdRaw.length <= 200 ? nodeIdRaw : null;
-      const readOpts = filterNodeId ? { nodeId: filterNodeId } : undefined;
+      // #6403 — Enforce caller's strict visible node scope across ALL token-usage subqueries.
+      const usageScope = resolveTokenUsageScope(netId, resolved, restScope, isAdmin);
+      if (filterNodeId && usageScope.allowedNodeIds !== null && !usageScope.allowedNodeIds.has(filterNodeId)) {
+        return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403 }));
+      }
+      const readOpts: TokenUsageReadOpts | undefined = (filterNodeId || usageScope.allowedNodeIds !== null)
+        ? {
+            ...(filterNodeId ? { nodeId: filterNodeId } : {}),
+            ...(usageScope.allowedNodeIds !== null ? { allowedNodeIds: usageScope.allowedNodeIds } : {}),
+          }
+        : undefined;
       const nodes = readTokenUsage(netId, sinceHours, readOpts);
       const totals = sumTokenUsage(nodes);
       const includeWindowsParam = (url.searchParams.get("include_windows") ?? "").trim().toLowerCase();
@@ -9079,7 +9142,14 @@ return Bun.serve({
           by_department: readTokenUsageByDepartment(netId, sinceHours, readOpts),
         } : {}),
         // #3950 —— 分母。只有 1 行时，读表的人必须能分清「只有 1 台在干活」还是「只有 1 台有这能力」。
-        coverage: tokenUsageCoverage(netId, nodes.length, (sql: string, ...params: any[]) => db.all(sql, ...params)),
+        coverage: tokenUsageCoverage(
+          netId,
+          nodes.length,
+          (sql: string, ...params: any[]) => db.all(sql, ...params),
+          usageScope.allowedNodeIds !== null ? readOpts : undefined,
+        ),
+        // #6403 — Backward-compatible scope metadata describing whether caller sees full network or scoped subset.
+        scope: { level: usageScope.level, visible_node_count: usageScope.visibleNodeCount },
       }));
     }
 

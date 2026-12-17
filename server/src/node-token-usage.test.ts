@@ -367,5 +367,28 @@ describe("#6053 24h 曲线序列 / 30d 热力日序列 / 模型与部门盘点�
         cost_usd: 0.15,
       },
     ]);
+
+    // #6403: allowedNodeIds hard filtering (partial set, empty set, and unauthorized nodeId defense-in-depth)
+    const onlyOps = new Set(['n_tok_c']);
+    expect(readTokenUsage(net, 24, { allowedNodeIds: onlyOps, nowMs: fixedNow }).map((r) => r.node_id)).toEqual(['n_tok_c']);
+    expect(readTokenUsageByModel(net, 24, { allowedNodeIds: onlyOps, nowMs: fixedNow }).map((r) => r.total_tokens)).toEqual([150]);
+    expect(readTokenUsageByDepartment(net, 24, { allowedNodeIds: onlyOps, nowMs: fixedNow }).map((r) => r.department_id)).toEqual(['dept_ops']);
+    expect(readTokenUsageHourly24h(net, { allowedNodeIds: onlyOps, nowMs: fixedNow }).reduce((s, b) => s + b.total_tokens, 0)).toBe(150);
+    expect(readTokenUsageDailySeries(net, 7, { allowedNodeIds: onlyOps, nowMs: fixedNow }).reduce((s, b) => s + b.total_tokens, 0)).toBe(150);
+
+    // Empty allowedNodeIds never emits invalid SQL `IN ()`
+    const emptySet = new Set<string>();
+    expect(readTokenUsage(net, 24, { allowedNodeIds: emptySet, nowMs: fixedNow })).toEqual([]);
+    expect(readTokenUsageByModel(net, 24, { allowedNodeIds: emptySet, nowMs: fixedNow })).toEqual([]);
+    expect(readTokenUsageByDepartment(net, 24, { allowedNodeIds: emptySet, nowMs: fixedNow })).toEqual([]);
+    expect(readTokenUsageHourly24h(net, { allowedNodeIds: emptySet, nowMs: fixedNow }).every((b) => b.total_tokens === 0)).toBe(true);
+    expect(readTokenUsageDailySeries(net, 7, { allowedNodeIds: emptySet, nowMs: fixedNow }).every((b) => b.total_tokens === 0 && b.active_nodes === 0)).toBe(true);
+    expect(tokenUsageCoverage(net, 0, () => { throw new Error("must not query DB on empty allowedNodeIds"); }, { allowedNodeIds: emptySet })).toEqual({
+      reporting_nodes: 0, capable_nodes: 0, sessions_with_version: 0, sessions_without_known_version: 0,
+    });
+
+    // Unauthorized explicit nodeId returns empty even if caller forgot HTTP-layer 403
+    expect(readTokenUsage(net, 24, { nodeId: nodeA, allowedNodeIds: onlyOps, nowMs: fixedNow })).toEqual([]);
+    expect(readTokenUsageByModel(net, 24, { nodeId: nodeA, allowedNodeIds: onlyOps, nowMs: fixedNow })).toEqual([]);
   });
 });
