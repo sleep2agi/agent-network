@@ -19,12 +19,14 @@ import {
   constants as fsConstants,
   existsSync,
   fstatSync,
+  lstatSync,
   openSync,
   readSync,
   realpathSync,
   readlinkSync,
+  statSync,
 } from "node:fs";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { uploadBufferViaStorageRelay } from "./runtime/direct-storage";
 import {
@@ -80,6 +82,10 @@ export interface ControlledUploadDeps {
   hubUrl: string;
   authToken: string;
   allowedRoots?: string[];
+  /** #6388 — explicitly configured workspace/output upload allowlist directories (relative to workspaceDir or absolute). */
+  uploadAllowlist?: string[];
+  /** #6388 — base workspace directory for resolving relative allowlist entries and relative file paths (never implicitly allowlisted as a whole). */
+  workspaceDir?: string;
   alias?: string;
   nodeDir?: string;
   /** #6012 — project root for computing normalized POSIX `local_rel_path` and enabling >12 MiB local_only delivery. */
@@ -120,11 +126,164 @@ export function normalizeUploadName(input: string | undefined | null, fallback =
   return cleaned || fallback;
 }
 
+const ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const FORBIDDEN_ALLOWLIST_DIRS = new Set([
+  ".git", ".anet", ".ssh", ".gnupg", ".aws", ".codex", ".claude", ".grok", "codex-home",
+]);
+const BARE_FORBIDDEN_ENTRIES = new Set(["~", "~/", "~\\", ".", "./", ".\\", "..", "../", "..\\", "/", "\\"]);
+const CONFIG_JSON_DENY_RE = /^(?:#|\.#)?config\.json(?:\.(?:bak|old|backup|orig|save|swp|swo)|~+|#)?$/i;
+const ANET_STATE_JSON_DENY_RE = /^(?:#|\.#)?state\.json(?:\.(?:bak|old|backup|orig|save|swp|swo)|~+|#)?$/i;
+
+function splitDelimitedRoots(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parsed.filter((v): v is string => typeof v === "string");
+    } catch { /* fall back to delimited split */ }
+  }
+  const parts: string[] = [];
+  let cur = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    const isWinDrive = ch === ":" && cur.length === 1 && /^[A-Za-z]$/.test(cur)
+      && (trimmed[i + 1] === "\\" || trimmed[i + 1] === "/");
+    if (ch === ";" || (ch === ":" && !isWinDrive)) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+/** Parse a config or env allowlist value (string[] or JSON/delimited string) into clean entries. */
+export function parseUploadAllowlistValue(raw: unknown): string[] {
+  const items = Array.isArray(raw)
+    ? raw.filter((v): v is string => typeof v === "string")
+    : typeof raw === "string" ? splitDelimitedRoots(raw) : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (!trimmed || ASCII_CONTROL_RE.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Extract explicitly configured controlled upload allowlist dirs from `config.json`
+ * (`uploadAllowlist`/`upload_allowlist`/`uploadRoots`/`upload_roots`, top-level or `flags`)
+ * merged with `ANET_UPLOAD_ROOTS` / `ANET_UPLOAD_ALLOWLIST`. Returns `[]` when unconfigured.
+ */
+export function extractConfiguredUploadRoots(
+  fileConfig?: Record<string, unknown> | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const flags = fileConfig?.flags && typeof fileConfig.flags === "object" && !Array.isArray(fileConfig.flags)
+    ? (fileConfig.flags as Record<string, unknown>) : null;
+  const cfgEnv = fileConfig?.env && typeof fileConfig.env === "object" && !Array.isArray(fileConfig.env)
+    ? (fileConfig.env as Record<string, unknown>) : null;
+  const sources: unknown[] = [
+    fileConfig?.uploadAllowlist, fileConfig?.upload_allowlist,
+    fileConfig?.uploadRoots, fileConfig?.upload_roots,
+    flags?.uploadAllowlist, flags?.upload_allowlist,
+    flags?.uploadRoots, flags?.upload_roots,
+    cfgEnv?.ANET_UPLOAD_ROOTS, cfgEnv?.ANET_UPLOAD_ALLOWLIST,
+    env.ANET_UPLOAD_ROOTS, env.ANET_UPLOAD_ALLOWLIST,
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const src of sources) {
+    for (const entry of parseUploadAllowlistValue(src)) {
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        out.push(entry);
+      }
+    }
+  }
+  return out;
+}
+
+/** Serialize configured upload allowlist entries for child MCP `ANET_UPLOAD_ROOTS` passthrough. */
+export function serializeUploadAllowlistEnv(roots: readonly string[] | undefined): string | undefined {
+  const clean = parseUploadAllowlistValue(roots ?? []);
+  return clean.length > 0 ? JSON.stringify(clean) : undefined;
+}
+
+function isStrictDescendant(parentReal: string, childReal: string): boolean {
+  const rel = relative(parentReal, childReal);
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function pathSegmentsLower(p: string): string[] {
+  return p.replace(/\\/g, "/").split("/").filter(Boolean).map((s) => s.toLowerCase());
+}
+
+/**
+ * Canonicalize and validate explicitly configured upload allowlist dirs via `realpath`.
+ * Rejects filesystem root, `$HOME`, bare `.`/`..`/`~`, sensitive dirs (`.git`, `.anet`, `.ssh`, etc.),
+ * and any relative entry escaping `workspaceDir` (via `..` or symlink).
+ */
+export function resolveConfiguredUploadRoots(
+  rawEntries: readonly string[],
+  opts: { workspaceDir?: string; home?: string } = {},
+): string[] {
+  const parsed = parseUploadAllowlistValue(rawEntries);
+  if (parsed.length === 0) return [];
+  let homeReal: string | null = null;
+  try { homeReal = realpathSync(opts.home ?? homedir()); } catch { /* ignore */ }
+  let workspaceReal: string | null = null;
+  if (opts.workspaceDir?.trim()) {
+    try {
+      const ws = realpathSync(opts.workspaceDir.trim());
+      if (statSync(ws).isDirectory()) workspaceReal = ws;
+    } catch { /* ignore */ }
+  }
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const raw of parsed) {
+    if (BARE_FORBIDDEN_ENTRIES.has(raw) || raw.startsWith("~/") || raw.startsWith("~\\")) continue;
+    let candidate: string;
+    let mustStayInsideWorkspace = false;
+    if (isAbsolute(raw)) {
+      candidate = resolve(raw);
+    } else {
+      if (!workspaceReal) continue;
+      candidate = resolve(workspaceReal, raw);
+      if (!isStrictDescendant(workspaceReal, candidate)) continue;
+      mustStayInsideWorkspace = true;
+    }
+    let entryReal: string;
+    try {
+      if (!existsSync(candidate)) continue;
+      entryReal = realpathSync(candidate);
+      if (!statSync(entryReal).isDirectory()) continue;
+    } catch { continue; }
+    if (parse(entryReal).root === entryReal) continue;
+    if (homeReal && entryReal === homeReal) continue;
+    if (mustStayInsideWorkspace && workspaceReal && !isStrictDescendant(workspaceReal, entryReal)) continue;
+    if (pathSegmentsLower(entryReal).some((s) => FORBIDDEN_ALLOWLIST_DIRS.has(s))) continue;
+    if (!seen.has(entryReal)) {
+      seen.add(entryReal);
+      resolved.push(entryReal);
+    }
+  }
+  return resolved;
+}
+
 export function defaultControlledUploadRoots(opts: {
   home?: string;
   alias?: string;
   nodeDir?: string;
   cwd?: string;
+  workspaceDir?: string;
+  configuredRoots?: readonly string[];
   env?: NodeJS.ProcessEnv;
 } = {}): string[] {
   const home = opts.home ?? homedir();
@@ -140,19 +299,24 @@ export function defaultControlledUploadRoots(opts: {
   roots.push(join(home, ".grok", "images"));
   roots.push("/work/feishu-attachments");
   if (env.ANET_FEISHU_MEDIA_DIR?.trim()) roots.push(env.ANET_FEISHU_MEDIA_DIR.trim());
-  if (env.ANET_UPLOAD_ROOTS?.trim()) {
-    for (const part of env.ANET_UPLOAD_ROOTS.split(":")) {
-      const p = part.trim();
-      if (p) roots.push(p);
-    }
+
+  const configuredRaw = [
+    ...(opts.configuredRoots ?? []),
+    ...parseUploadAllowlistValue(env.ANET_UPLOAD_ROOTS),
+    ...parseUploadAllowlistValue(env.ANET_UPLOAD_ALLOWLIST),
+  ];
+  const workspaceDir = opts.workspaceDir?.trim() || opts.cwd;
+  for (const r of resolveConfiguredUploadRoots(configuredRaw, { workspaceDir, home })) {
+    if (!roots.includes(r)) roots.push(r);
   }
+
   const cwd = opts.cwd ?? process.cwd();
   try {
     const cwdReal = realpathSync(cwd);
     const homeReal = realpathSync(home);
     const rel = relative(homeReal, cwdReal);
     if (rel === ".anet" || rel.startsWith(`.anet${sep}`) || rel === ".grok" || rel.startsWith(`.grok${sep}`)) {
-      roots.push(cwdReal);
+      if (!roots.includes(cwdReal)) roots.push(cwdReal);
     }
   } catch { /* ignore */ }
   return roots;
@@ -176,6 +340,75 @@ export function isPathInsideAllowedRoots(canonicalPath: string, allowedRoots: st
   return false;
 }
 
+/** Detect any intermediate symlink inside allowlisted roots / baseDir (immune to OS ancestor symlinks like /tmp). */
+function hasInternalSymlinkInsideRoots(
+  lookupPath: string,
+  allowedRoots: readonly string[],
+  baseDir?: string,
+): boolean {
+  const rawNorm = lookupPath.replace(/[\\/]+/g, sep);
+  const lexicalInput = resolve(lookupPath);
+  const rootsToCheck = baseDir ? [...allowedRoots, baseDir] : allowedRoots;
+  for (const root of rootsToCheck) {
+    if (!root) continue;
+    let rootReal: string;
+    try {
+      if (!existsSync(root)) continue;
+      rootReal = realpathSync(root);
+    } catch { continue; }
+    const rootLexical = resolve(root);
+    const relCandidates: string[] = [];
+    for (const prefix of [rootLexical, rootReal]) {
+      const pNorm = prefix.endsWith(sep) ? prefix : `${prefix}${sep}`;
+      if (rawNorm.startsWith(pNorm)) relCandidates.push(rawNorm.slice(pNorm.length));
+    }
+    if (isStrictDescendant(rootLexical, lexicalInput)) relCandidates.push(relative(rootLexical, lexicalInput));
+    else if (isStrictDescendant(rootReal, lexicalInput)) relCandidates.push(relative(rootReal, lexicalInput));
+    for (const rel of relCandidates) {
+      let cur = rootReal;
+      for (const seg of rel.split(sep)) {
+        if (!seg || seg === ".") continue;
+        if (seg === "..") { cur = resolve(cur, ".."); continue; }
+        cur = join(cur, seg);
+        try {
+          if (lstatSync(cur).isSymbolicLink()) return true;
+        } catch { break; }
+      }
+    }
+  }
+  return false;
+}
+
+/** Sensitive path denylist enforced even inside explicitly allowlisted upload directories. */
+export function isControlledUploadSensitivePath(
+  canonicalPath: string,
+  allowedRoots: readonly string[],
+  opts: { nodeDir?: string } = {},
+): boolean {
+  if (isPathSecretAgainstRoots(canonicalPath, allowedRoots)) return true;
+  const segs = pathSegmentsLower(canonicalPath);
+  const base = segs[segs.length - 1] ?? "";
+  if (!base) return true;
+  if (
+    base === ".env" || base.startsWith(".env.") || base.endsWith(".env")
+    || base === ".envrc" || base.startsWith(".envrc.") || CONFIG_JSON_DENY_RE.test(base)
+  ) {
+    return true;
+  }
+  const anetIdx = segs.lastIndexOf(".anet");
+  if (anetIdx >= 0 && anetIdx < segs.length - 1) {
+    if (ANET_STATE_JSON_DENY_RE.test(base)) return true;
+    const isAttachmentCache = segs[anetIdx + 1] === "cache" && segs[anetIdx + 2] === "attachments";
+    const isLocalStaging = segs[anetIdx + 1] === "local-attachments";
+    let isExplicitNodeDir = false;
+    if (opts.nodeDir?.trim()) {
+      try { isExplicitNodeDir = isStrictDescendant(realpathSync(opts.nodeDir.trim()), canonicalPath); } catch { /* ignore */ }
+    }
+    if (!isAttachmentCache && !isLocalStaging && !isExplicitNodeDir) return true;
+  }
+  return false;
+}
+
 /**
  * Resolve a user-supplied path to a canonical path under an allowlisted root.
  * Does not open the file for reading — open+fstat+read is a separate same-fd step.
@@ -183,6 +416,7 @@ export function isPathInsideAllowedRoots(canonicalPath: string, allowedRoots: st
 export function resolveControlledUploadPath(
   rawPath: string,
   allowedRoots: string[],
+  opts: { baseDir?: string } = {},
 ): { ok: true; canonicalPath: string } | ControlledUploadFail {
   if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) {
     return { ok: false, error: "path_required", message: "path is required" };
@@ -202,23 +436,38 @@ export function resolveControlledUploadPath(
   // Note: NUL already rejected on rawPath above (must stay single live gate so
   // witnessed-red mutation that disables it is non-vacuous).
 
-  // Reject symlink leaves before realpath via open(O_NOFOLLOW) path in reader;
-  // here we only realpath for allowlist placement of non-symlink paths.
-  // realpath follows intermediate symlink dirs; final leaf is re-checked at open.
+  const baseDir = opts.baseDir?.trim();
+  const lookupPath = !isAbsolute(input) && baseDir
+    ? `${baseDir.replace(/[\\/]+$/, "")}${sep}${input}`
+    : input;
+
+  try {
+    if (lstatSync(lookupPath).isSymbolicLink()) {
+      return { ok: false, error: "path_symlink", message: "symlink paths are not allowed for upload" };
+    }
+  } catch {
+    return { ok: false, error: "path_not_found", message: "path does not exist or cannot be accessed" };
+  }
+
   let fileReal: string;
   try {
-    fileReal = realpathSync(input);
+    fileReal = realpathSync(lookupPath);
   } catch {
-    return { ok: false, error: "path_not_found", message: "path does not exist or cannot be realpath'd" };
+    return { ok: false, error: "path_not_found", message: "path does not exist or cannot be resolved" };
   }
 
   if (!isPathInsideAllowedRoots(fileReal, allowedRoots)) {
     return {
       ok: false,
       error: "path_untrusted",
-      message: "path is outside this node's controlled upload roots (generated assets / attachment cache only)",
+      message: "path is outside this node's controlled upload roots (generated assets, attachment cache, or configured allowlist only)",
     };
   }
+
+  if (hasInternalSymlinkInsideRoots(lookupPath, allowedRoots, baseDir)) {
+    return { ok: false, error: "path_symlink", message: "symlink paths are not allowed for upload" };
+  }
+
   return { ok: true, canonicalPath: fileReal };
 }
 
@@ -259,7 +508,7 @@ export function openFstatBoundedReadControlledFile(
     if (e?.code === "ELOOP" || /symlink|ELOOP/i.test(msg)) {
       return { ok: false, error: "path_symlink", message: "symlink paths are not allowed for upload" };
     }
-    return { ok: false, error: "path_not_found", message: msg };
+    return { ok: false, error: "path_not_found", message: "file could not be opened for upload" };
   }
 
   try {
@@ -308,8 +557,8 @@ export function openFstatBoundedReadControlledFile(
       let n: number;
       try {
         n = readSync(fd, chunk, 0, toRead, total);
-      } catch (e: any) {
-        return { ok: false, error: "read_failed", message: e?.message ?? "read failed" };
+      } catch {
+        return { ok: false, error: "read_failed", message: "failed to read file for upload" };
       }
       if (n === 0) break;
       chunks.push(Buffer.from(chunk.subarray(0, n)));
@@ -380,7 +629,7 @@ function inspectControlledLocalOnlyFile(
     if (e?.code === "ELOOP" || /symlink|ELOOP/i.test(msg)) {
       return { ok: false, error: "path_symlink", message: "symlink paths are not allowed for upload" };
     }
-    return { ok: false, error: "path_not_found", message: msg };
+    return { ok: false, error: "path_not_found", message: "file could not be opened for upload" };
   }
   try {
     try {
@@ -441,22 +690,28 @@ export async function uploadControlledLocalFile(
     return { ok: false, error: "auth_required", message: "auth token is required (token-bound node)" };
   }
 
+  const projectDir = deps.projectDir?.trim() || undefined;
+  const workspaceDir = deps.workspaceDir?.trim() || projectDir;
+  const extraConfigured = deps.uploadAllowlist?.length
+    ? resolveConfiguredUploadRoots(deps.uploadAllowlist, { workspaceDir, home: deps.home })
+    : [];
   const baseRoots = deps.allowedRoots ?? defaultControlledUploadRoots({
     home: deps.home,
     alias: deps.alias,
     nodeDir: deps.nodeDir,
+    workspaceDir,
+    configuredRoots: deps.uploadAllowlist,
   });
-  const projectDir = deps.projectDir?.trim() || undefined;
-  const roots = projectDir && !baseRoots.includes(projectDir)
-    ? [...baseRoots, projectDir]
+  const roots = extraConfigured.length > 0 && deps.allowedRoots
+    ? [...baseRoots, ...extraConfigured.filter((r) => !baseRoots.includes(r))]
     : baseRoots;
 
-  // NUL / allowlist resolve first (no open yet).
-  const resolved = resolveControlledUploadPath(rawPath, roots);
+  // NUL / symlink / allowlist resolve first (no open yet).
+  const resolved = resolveControlledUploadPath(rawPath, roots, { baseDir: workspaceDir });
   if (!resolved.ok) return resolved;
 
-  // #6012 — Credential denylist hard gate (aligned with node-files.ts / local_node_fs.rs).
-  if (isPathSecretAgainstRoots(resolved.canonicalPath, roots)) {
+  // #6012 + #6388 — Credential & sensitive file denylist hard gate (enforced even inside allowlisted dirs).
+  if (isControlledUploadSensitivePath(resolved.canonicalPath, roots, { nodeDir: deps.nodeDir })) {
     return {
       ok: false,
       error: "path_untrusted",
@@ -464,7 +719,7 @@ export async function uploadControlledLocalFile(
     };
   }
 
-  const localInfo = projectDir ? computeOutboundLocalRelPath(rawPath.trim(), projectDir) : null;
+  const localInfo = projectDir ? computeOutboundLocalRelPath(resolved.canonicalPath, projectDir) : null;
   if (localInfo && !localInfo.ok && localInfo.reason === "secret") {
     return {
       ok: false,

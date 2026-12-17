@@ -183,6 +183,26 @@ describe("CommHub MCP wiring (V2 native mcp.servers shape)", () => {
     }
   });
 
+  test("#6388 forwards explicit uploadRoots to V2 commhub_upload environment as JSON ANET_UPLOAD_ROOTS", () => {
+    const root = mkdtempSync(join(tmpdir(), "anet-v2-upload-roots-"));
+    try {
+      const env: NodeJS.ProcessEnv = { PWD: root, XDG_DATA_HOME: root, OPENCODE_CONFIG_CONTENT: "{}" };
+      wireOpenCodeV2CommhubMcp(env, {
+        url: "http://127.0.0.1:9/mcp", token: "ntok_x", alias: "a",
+        upload: {
+          command: "/usr/bin/node", args: ["/app/upload-file-mcp-stdio.js"], hubUrl: "https://hub.example/",
+          alias: "a", projectDir: "/p", uploadRoots: ["skydive_analysis", "/abs/out"],
+        },
+      });
+      const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
+      expect(config.mcp.servers.commhub_upload.environment.ANET_UPLOAD_ROOTS).toBe(
+        JSON.stringify(["skydive_analysis", "/abs/out"]),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("no upload option: only the remote commhub server and ANET-COMMHUB.md omits upload_file guidance (unchanged)", () => {
     const root = mkdtempSync(join(tmpdir(), "anet-v2-noupload-"));
     try {

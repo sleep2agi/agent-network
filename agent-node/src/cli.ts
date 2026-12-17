@@ -183,6 +183,7 @@ function agentNodeModuleDir(): string {
 import { validateCodexPendingThread } from "./runtime/codex-app-server/pending-thread";
 import { startGateStatusToRestore, waitForStartResources } from "./runtime/codex-app-server/start-resource-gate";
 import { createCommhubSdkMcpServer } from "./commhub-mcp";
+import { extractConfiguredUploadRoots } from "./controlled-upload";
 import { computeFeishuWorkerCandidates } from "./feishu-worker-resolve";
 import { claudeCommhubToolAliases } from "./claude-tool-aliases";
 import { buildClaudeSystemPrompt, claudeAiConnectorsOptIn, claudeSdkChildEnv } from "./claude-sdk-turn-options";
@@ -5036,6 +5037,7 @@ async function processWithClaude(
         nodeId: NODE_ID || undefined,
         projectDir: process.cwd(),
         nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+        uploadAllowlist: extractConfiguredUploadRoots(fileConfig, process.env),
       });
       hasInProcessCommhubServer = true;
     } catch (e: any) {
@@ -6528,6 +6530,7 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
           command: ACP_UPLOAD_MCP_ENTRY.uploadMcpCommand, args: ACP_UPLOAD_MCP_ENTRY.uploadMcpArgs,
           hubUrl: COMMHUB_URL, alias: ALIAS, nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
           nodeId: NODE_ID || undefined, projectDir: process.cwd(),
+          uploadRoots: extractConfiguredUploadRoots(fileConfig, process.env),
         } : undefined,
         managedChildEnv: ownedManagedChildEnv(),
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
@@ -6939,6 +6942,7 @@ async function processWithAntigravity(
     nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
     nodeId: NODE_ID || undefined,
     projectDir: process.cwd(),
+    uploadRoots: extractConfiguredUploadRoots(fileConfig, process.env),
   });
 
   const {
@@ -7164,6 +7168,7 @@ async function processWithGrok(
     nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
     nodeId: NODE_ID || undefined,
     projectDir: process.cwd(),
+    uploadRoots: extractConfiguredUploadRoots(fileConfig, process.env),
   });
 
   // #204 preview.7 — per-node isolated cwd. preview.2 → preview.6 chain

@@ -9,7 +9,7 @@
  *   COMMHUB_URL / COMMHUB_TOKEN (required)
  *   COMMHUB_ALIAS / ANET_UPLOAD_ALIAS (optional, for root derivation)
  *   ANET_NODE_DIR (optional)
- *   ANET_UPLOAD_ROOTS (optional colon list)
+ *   ANET_UPLOAD_ROOTS / ANET_UPLOAD_ALLOWLIST (optional JSON array or delimited allowlist dirs)
  */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -83,11 +83,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     alias: ALIAS || undefined,
     nodeDir: NODE_DIR || undefined,
     projectDir: PROJECT_DIR || undefined,
+    workspaceDir: PROJECT_DIR || undefined,
     nodeId: NODE_ID || undefined,
     localFileMode: LOCAL_FILE_MODE,
     allowedRoots: defaultControlledUploadRoots({
       alias: ALIAS || undefined,
       nodeDir: NODE_DIR || undefined,
+      workspaceDir: PROJECT_DIR || undefined,
     }),
   }, { name: args.name, mime: args.mime });
 
