@@ -1,5 +1,9 @@
 # 更新日志
 
+## 未发布 · Antigravity 长会话回复 {#agy-cold-replay}
+
+修复了 Antigravity 节点空闲后再次接到任务时，旧回复和附件混入新消息的问题。实时消息和最终回复都会过滤历史回放，旧文件不会再挤占本轮附件名额。若只收到历史内容，节点会换新会话重试一次，并在回复中提醒你上下文可能已重置。
+
 ## 未发布 · Codex 无头节点恢复 {#owned-codex-recovery}
 
 **升级前请检查节点 `config.json` 中的 `flags`。** 对节点自己启动的 `codex-app-server`，旧版曾忽略的 `dangerouslySkipPermissions: true` 将在新对话和恢复的对话中生效。未设置原生策略时，这会允许命令访问工作区外的文件和网络。只对受信任的专用节点启用。显式改为 `false` 后重启，未指定的审批与沙箱策略会回到按需审批和只读。已设置的 `approvalPolicy`、`sandboxMode` 优先，需单独核对。

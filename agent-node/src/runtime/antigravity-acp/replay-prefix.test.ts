@@ -229,3 +229,103 @@ describe("agy seed replaces history (no growth across rounds)", () => {
     expect(agyStripReplayedPrefix("\n甲 乙丙", "s-ws2")).toBe("\n甲 乙丙");
   });
 });
+
+// #6383 — session/load 不保证给全历史，session/prompt 却可能从第一轮开始回放。
+describe("agy cold resume with unmarked prompt history", () => {
+  const turns = Array.from({ length: 27 }, (_, i) => `第${i + 1}轮 [归档](/tmp/old-${i}.png) ${"历史".repeat(721)}。`);
+  const fresh = "[本轮二维码](/tmp/current.png)";
+
+  it("keeps only the new reply across repeated cold loads after twenty turns", () => {
+    const id = "cold-27";
+    for (const turn of turns) rememberAgyReply(turn, id);
+    const replay = turns.join("");
+    const result = agyStripReplay(replay + fresh, id);
+    expect(result.text.length).toBe(fresh.length);
+    expect(result).toEqual({ text: fresh, replayOnly: false });
+    rememberAgyReply(result.text, id);
+    expect(agyStripReplay(replay + fresh, id)).toEqual({ text: "", replayOnly: true });
+    expect(agyStripReplayedPrefix(replay + fresh + "下一轮", id)).toBe("下一轮");
+  });
+
+  it("does not let a partial load win over the complete prompt or erase a recent suffix", () => {
+    const id = "cold-partial";
+    for (const turn of ["甲乙", "丙丁", "戊己"]) rememberAgyReply(turn, id);
+    for (const seed of ["甲", "甲乙", "丙丁", "戊己", "甲乙"]) {
+      seedAgyReplaysFromLoad(id, seed);
+      expect(agyStripReplayedPrefix("甲乙丙丁戊己" + fresh, id)).toBe(fresh);
+      expect(agyStripReplayedPrefix("丙丁戊己" + fresh, id)).toBe(fresh);
+      expect(agyStripReplay("甲乙丙丁戊己", id).replayOnly).toBe(true);
+    }
+  });
+
+  it("handles an evicted beginning, short last turn, and a quote of the old answer in new text", () => {
+    const id = "cold-overflow";
+    const old = Array.from({ length: 240 }, (_, i) => `history-${i} long enough for a quote`);
+    old.push("好");
+    for (const turn of old) rememberAgyReply(turn, id);
+    const replay = old.join("\n");
+    const quote = "本轮引用「" + old[239] + "」中的一句。";
+    expect(agyReplyHistorySizeForTests(id)).toBeLessThanOrEqual(200);
+    expect(agyStripReplayedPrefix(replay + quote, id).length).toBe(quote.length);
+    expect(agyStripReplay(replay + quote, id)).toEqual({ text: quote, replayOnly: false });
+    expect(agyStripReplay(replay + "\n ", id)).toEqual({ text: "", replayOnly: true });
+    expect(agyStripReplayedPrefix(quote, id)).toBe(quote);
+  });
+
+  it("never cuts at a single long quote or at a short word inside a new reply", () => {
+    const id = "new-quote";
+    const old = "this is a perfectly ordinary previous answer";
+    rememberAgyReply(old, id);
+    const quote = "你的原文是「" + old + "」，以下是我的建议。";
+    expect(agyStripReplayedPrefix(quote, id)).toBe(quote);
+    rememberAgyReply("好的", id);
+    expect(agyStripReplayedPrefix("这一条是好的选择", id)).toBe("这一条是好的选择");
+  });
+
+  it("uses a confirmed load prefix and an ordered tail across gaps without losing a later quote", () => {
+    const id = "cold-gap";
+    const latest = "这是最后一份可确认的历史附件记录：[旧图](/tmp/old.png)";
+    rememberAgyReply(latest, id);
+    rememberAgyReply("好", id);
+    const first = "最早一轮的握手摘要。";
+    seedAgyReplaysFromLoad(id, first);
+    const replay = first + "未保留的中间几轮。" + latest + "\n好";
+    const answer = "我会引用「" + latest + "」这一句。";
+    expect(agyStripReplay(replay + answer, id)).toEqual({ text: answer, replayOnly: false });
+    expect(agyStripReplay(replay, id)).toEqual({ text: "", replayOnly: true });
+    expect(agyStripReplayedPrefix(answer, id)).toBe(answer);
+    expect(agyStripReplayedPrefix(first + "这段是好的", id)).toBe("这段是好的");
+  });
+
+  it("bounds oversized history, preserves legitimate large output and detects pure replay after compaction", () => {
+    const id = "cold-large";
+    const large = "💬很长的回复".repeat(50_000);
+    rememberAgyReply("最初的回复。", id);
+    expect(agyStripReplayedPrefix(large, id).length).toBe(large.length);
+    rememberAgyReply(large, id);
+    expect(agyStripReplay("最初的回复。\n" + large, id).replayOnly).toBe(true);
+    expect(agyStripReplayedPrefix("最初的回复。\n" + large + fresh, id).length).toBe(fresh.length);
+    expect(agyReplyHistorySizeForTests(id)).toBe(0);
+    // AGY 也会仅重放末轮，不能因为全文已折叠便漏掉这一种。
+    expect(agyStripReplayedPrefix(large + fresh, id).length).toBe(fresh.length);
+  });
+
+  it("does not consume a second identical answer as part of the load", () => {
+    const id = "cold-new-repeat";
+    const turn = "这是一段可能被作者要求原封不动重发的回答。";
+    rememberAgyReply(turn, id);
+    const load = "更早的内容。" + turn;
+    seedAgyReplaysFromLoad(id, load);
+    expect(agyStripReplay(load + turn, id)).toEqual({ text: turn, replayOnly: false });
+  });
+
+  it("forgets replay evidence together with the session, including seed-only eviction", () => {
+    const id = "reused-id";
+    seedAgyReplaysFromLoad(id, "好");
+    forgetAgySession(id);
+    rememberAgyReply("好", id);
+    expect(agyStripReplay("好", id)).toEqual({ text: "好", replayOnly: false });
+    for (let i = 0; i < 9; i++) seedAgyReplaysFromLoad("old-seed-" + i, "旧内容");
+    expect(agyReplyHistorySizeForTests("old-seed-0")).toBe(0);
+  });
+});
