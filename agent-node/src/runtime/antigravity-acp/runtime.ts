@@ -33,6 +33,12 @@ import {
   recordAgySessionMcpHealth,
   type AgyMcpHealthSummary,
 } from "./mcp-health";
+import {
+  finalizeAgyMcpSelfHeal,
+  prepareAgyMcpSelfHeal,
+  type AgyMcpSelfHealOptions,
+  type AgyMcpSelfHealOutcome,
+} from "./mcp-self-heal";
 
 export {
   clearAgySessionMcpHealth,
@@ -46,6 +52,24 @@ export {
   type AgyMcpServerHealth,
   type AgyMcpServerStatus,
 } from "./mcp-health";
+export {
+  AgyMcpSelfHealController,
+  DEFAULT_AGY_MCP_SELF_HEAL_BASE_COOLDOWN_MS,
+  DEFAULT_AGY_MCP_SELF_HEAL_CIRCUIT_OPEN_MS,
+  DEFAULT_AGY_MCP_SELF_HEAL_MAX_CONSECUTIVE_FAILURES,
+  DEFAULT_AGY_MCP_SELF_HEAL_MAX_COOLDOWN_MS,
+  DEFAULT_AGY_MCP_SELF_HEAL_MAX_REBUILDS_IN_WINDOW,
+  DEFAULT_AGY_MCP_SELF_HEAL_WINDOW_MS,
+  formatAgyMcpSelfHealLog,
+  getWarmSessionMcpSelfHealController,
+  isSelfHealEligibleMcpHealth,
+  resetWarmSessionMcpSelfHealController,
+  resolveAgyMcpSelfHealEnabled,
+  type AgyMcpSelfHealConfig,
+  type AgyMcpSelfHealOptions,
+  type AgyMcpSelfHealOutcome,
+  type AgyMcpSelfHealSkipReason,
+} from "./mcp-self-heal";
 
 export {
   agyReplyHistorySizeForTests,
@@ -123,11 +147,15 @@ export type AgyTurnOptions = Omit<GrokAcpTurnOptions, "argv" | "enforceModelRead
   mcpProbeTimeoutMs?: number;
   /** #6385 — 热复用健康会话的最小重探间隔（默认 60s；0 表示每次热复用均重探）。 */
   mcpWarmReprobeIntervalMs?: number;
+  /** #6386 — 远程 commhub MCP 异常时的受控自动重建自愈配置（传 false 可关闭）。 */
+  mcpSelfHeal?: false | AgyMcpSelfHealOptions;
 };
 
 export type AgyTurnResult = GrokAcpTurnResult & {
   /** #6385 — 本轮会话初始化/复用检测到的 commhub MCP 健康摘要。 */
   mcpHealth?: AgyMcpHealthSummary;
+  /** #6386 — 本轮触发/跳过/完成远程 commhub MCP 自愈重建的结果摘要。 */
+  mcpSelfHeal?: AgyMcpSelfHealOutcome;
 };
 
 /**
@@ -153,6 +181,19 @@ export class AgyReplayOnlyError extends Error {
 
 export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult> {
   const warmSession = opts.warmSession ?? (opts.keepAlive ? getDefaultAgyWarmSession() : undefined);
+  const nowFn = (opts.mcpSelfHeal && opts.mcpSelfHeal.now) ? opts.mcpSelfHeal.now : Date.now;
+  // #6386 (PR2) — Pre-turn controlled self-heal (max 1 rebuild/turn, backoff + circuit breaker).
+  const preparedSelfHeal = await prepareAgyMcpSelfHeal({
+    warmSession,
+    sessionId: opts.sessionId,
+    mcpServers: opts.mcpServers,
+    mcpSelfHeal: opts.mcpSelfHeal,
+    env: opts.env,
+    mcpProbeFetch: opts.mcpProbeFetch,
+    mcpProbeTimeoutMs: opts.mcpProbeTimeoutMs,
+    warn: opts.warn,
+    now: nowFn,
+  });
   let pendingSession: string | undefined;
   let pendingText = "";
   const turnStderrLines: string[] = [];
@@ -168,33 +209,35 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
       /* never let MCP health observer break turn execution */
     }
   };
-  const { handshakeReplayText: _load, ...result } = await runGrokAcpTurn({
-    ...opts,
-    warmSession,
-    onStderr: (line) => {
-      if (turnStderrLines.length < 64) turnStderrLines.push(line);
-      opts.onStderr?.(line);
-    },
-    onSessionReady: async ({ sessionId, reusedWarm, requestedSessionId, initResponse, sessionResponse }) => {
-      const prior = getAgySessionMcpHealth(sessionId);
-      const nowMs = Date.now();
-      const summary = await evaluateAgyMcpHealth({
-        mcpServers: opts.mcpServers,
-        sessionId,
-        phase: reusedWarm || Boolean(requestedSessionId) ? "session_reuse" : "session_init",
-        reusedWarm,
-        initResponse,
-        sessionResponse,
-        stderrLines: turnStderrLines,
-        priorSessionHealth: reusedWarm ? prior?.summary ?? null : null,
-        priorCheckedAtMs: reusedWarm ? prior?.checkedAtMs ?? null : null,
-        nowMs,
-        probeFetch: opts.mcpProbeFetch,
-        probeTimeoutMs: opts.mcpProbeTimeoutMs,
-        warmReprobeIntervalMs: opts.mcpWarmReprobeIntervalMs,
-      });
-      emitMcpHealth(sessionId, summary, nowMs);
-    },
+  let turnRaw: Awaited<ReturnType<typeof runGrokAcpTurn>>;
+  try {
+    turnRaw = await runGrokAcpTurn({
+      ...opts,
+      warmSession,
+      onStderr: (line) => {
+        if (turnStderrLines.length < 64) turnStderrLines.push(line);
+        opts.onStderr?.(line);
+      },
+      onSessionReady: async ({ sessionId, reusedWarm, requestedSessionId, initResponse, sessionResponse }) => {
+        const prior = getAgySessionMcpHealth(sessionId);
+        const nowMs = nowFn();
+        const summary = await evaluateAgyMcpHealth({
+          mcpServers: opts.mcpServers,
+          sessionId,
+          phase: reusedWarm || Boolean(requestedSessionId) ? "session_reuse" : "session_init",
+          reusedWarm,
+          initResponse,
+          sessionResponse,
+          stderrLines: turnStderrLines,
+          priorSessionHealth: reusedWarm ? prior?.summary ?? null : null,
+          priorCheckedAtMs: reusedWarm ? prior?.checkedAtMs ?? null : null,
+          nowMs,
+          probeFetch: opts.mcpProbeFetch,
+          probeTimeoutMs: opts.mcpProbeTimeoutMs,
+          warmReprobeIntervalMs: opts.mcpWarmReprobeIntervalMs,
+        });
+        emitMcpHealth(sessionId, summary, nowMs);
+      },
     onPromptReady: (sessionId, replay) => {
       pendingSession = sessionId;
       pendingText = "";
@@ -230,12 +273,31 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
     // Go 的 JSON 反序列化拒绝（-32602 unmarshal error）。agy 要数字。
     protocolVersion: 1,
     authMethodPreference: opts.authMethodPreference ?? AGY_AUTH_METHOD_PREFERENCE,
-  });
+    });
+  } catch (err) {
+    finalizeAgyMcpSelfHeal({
+      prepared: preparedSelfHeal,
+      sessionId: opts.sessionId,
+      observedMcpHealth,
+      turnError: err,
+      nowMs: nowFn(),
+      warn: opts.warn,
+    });
+    throw err;
+  }
+  const { handshakeReplayText: _load, ...result } = turnRaw;
   const sessionId = result.sessionId;
   // #6385 — 若 prompt 执行期间 stderr 暴露出 commhub MCP 握手/断连异常，补充降级告警与状态上报。
-  const postTurnNow = Date.now();
+  const postTurnNow = nowFn();
   const postTurnDegraded = applyPostTurnStderrMcpFailure(observedMcpHealth, turnStderrLines, postTurnNow);
   if (postTurnDegraded) emitMcpHealth(sessionId, postTurnDegraded, postTurnNow);
+  const selfHealOutcome = finalizeAgyMcpSelfHeal({
+    prepared: preparedSelfHeal,
+    sessionId,
+    observedMcpHealth,
+    nowMs: postTurnNow,
+    warn: opts.warn,
+  });
   const { text: cleaned, replayOnly } = agyStripReplay(result.replyText ?? "", sessionId);
   if (cleaned !== result.replyText) {
     opts.onStderr?.(`[antigravity] stripped replayed prefix (${(result.replyText ?? "").length - cleaned.length} chars) from session ${String(sessionId).slice(0, 8)}`);
@@ -258,5 +320,6 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
     replyText: cleaned,
     state: { ...result.state, replyText: cleaned },
     ...(observedMcpHealth ? { mcpHealth: observedMcpHealth } : {}),
+    ...(selfHealOutcome ? { mcpSelfHeal: selfHealOutcome } : {}),
   };
 }
