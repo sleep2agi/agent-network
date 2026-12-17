@@ -10,6 +10,8 @@
 // (verified by the existing 6 wire tests still passing after the
 // extraction). Shape pinned by `loops-grok-wire.test.ts`.
 
+import { serializeUploadAllowlistEnv } from "../controlled-upload";
+
 export interface GrokMcpHeader {
   name: string;
   value: string;
@@ -43,6 +45,8 @@ export interface BuildGrokMcpServersOpts {
   /** #6012 — optional node_id & project_dir forwarded to commhub_upload stdio MCP. */
   nodeId?: string;
   projectDir?: string;
+  /** #6388 — optional explicit controlled upload allowlist dirs forwarded as ANET_UPLOAD_ROOTS. */
+  uploadRoots?: string[];
 }
 
 export function buildGrokMcpServers(opts: BuildGrokMcpServersOpts): GrokMcpServerEntry[] {
@@ -76,6 +80,8 @@ export function buildGrokMcpServers(opts: BuildGrokMcpServersOpts): GrokMcpServe
     if (opts.nodeDir) env.push({ name: "ANET_NODE_DIR", value: opts.nodeDir });
     if (opts.nodeId) env.push({ name: "ANET_NODE_ID", value: opts.nodeId });
     if (opts.projectDir) env.push({ name: "ANET_PROJECT_DIR", value: opts.projectDir });
+    const serializedUploadRoots = serializeUploadAllowlistEnv(opts.uploadRoots);
+    if (serializedUploadRoots) env.push({ name: "ANET_UPLOAD_ROOTS", value: serializedUploadRoots });
     servers.push({
       name: "commhub_upload",
       command: opts.uploadMcpCommand,

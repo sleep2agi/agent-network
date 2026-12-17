@@ -40,6 +40,7 @@ import { OPENCODE_V2_PIN } from "../opencode-versions";
 import { opencodeDirectoryHeader, sameWorkspacePath } from "./workspace-path";
 import { queueMissVerdict } from "./queue-miss-error";
 import { buildOpenCodeV2UsageSnapshot } from "./usage";
+import { serializeUploadAllowlistEnv } from "../../controlled-upload";
 import { rmSync } from "fs";
 import { join } from "path";
 import {
@@ -418,6 +419,7 @@ export interface OpenCodeV2UploadMcp {
   nodeDir?: string;
   nodeId?: string;
   projectDir?: string;
+  uploadRoots?: string[];
 }
 
 export function openCodeV2UploadMcpServer(upload: OpenCodeV2UploadMcp) {
@@ -437,6 +439,8 @@ export function openCodeV2UploadMcpServer(upload: OpenCodeV2UploadMcp) {
   if (upload.nodeDir) environment.ANET_NODE_DIR = upload.nodeDir;
   if (upload.nodeId) environment.ANET_NODE_ID = upload.nodeId;
   if (upload.projectDir) environment.ANET_PROJECT_DIR = upload.projectDir;
+  const serializedUploadRoots = serializeUploadAllowlistEnv(upload.uploadRoots);
+  if (serializedUploadRoots) environment.ANET_UPLOAD_ROOTS = serializedUploadRoots;
   return { type: "local" as const, command: [upload.command, ...(upload.args ?? [])], environment };
 }
 

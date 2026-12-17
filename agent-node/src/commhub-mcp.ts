@@ -199,7 +199,7 @@ export async function createCommhubSdkMcpServer(
   // a long LLM turn that doesn't fire any sender-side commhub call
   // could read a permanently stale closure-captured alias.
   agentAliasOrGetter?: string | (() => string) | (() => Promise<string>),
-  opts?: { nodeId?: string; projectDir?: string; nodeDir?: string },
+  opts?: { nodeId?: string; projectDir?: string; nodeDir?: string; uploadAllowlist?: string[] },
 ): Promise<McpSdkServerConfigWithInstance> {
   const { createSdkMcpServer, tool } = await import("@anthropic-ai/claude-agent-sdk");
   const resolveAlias = async (): Promise<string | undefined> => {
@@ -279,11 +279,15 @@ export async function createCommhubSdkMcpServer(
             alias,
             nodeDir,
             projectDir,
+            workspaceDir: projectDir,
+            uploadAllowlist: opts?.uploadAllowlist,
             nodeId: opts?.nodeId || process.env.ANET_NODE_ID || process.env.COMMHUB_NODE_ID || undefined,
             localFileMode: process.env.ANET_LOCAL_FILE_MODE === "local_only" ? "local_only" : undefined,
             allowedRoots: defaultControlledUploadRoots({
               alias,
               nodeDir,
+              workspaceDir: projectDir,
+              configuredRoots: opts?.uploadAllowlist,
             }),
           }, {
             name: typeof a.name === "string" ? a.name : undefined,
