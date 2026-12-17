@@ -1,5 +1,10 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "bun:test";
-import { extractExplicitDelegation } from "./explicit-delegation";
+import {
+  extractExplicitDelegation,
+  inspectExplicitDelegation,
+} from "./explicit-delegation";
 
 describe("extractExplicitDelegation", () => {
   it("matches send_task alias/task call", () => {
@@ -127,4 +132,101 @@ describe("extractExplicitDelegation", () => {
   // found"); the failure is loud and recoverable. Better than the previous
   // failure mode (Grok seeing the raw text and dying on the defensive
   // prompt — #201 root cause).
+});
+
+describe("#6395 compound pure-text delegation & local-work safety boundary", () => {
+  it("matches unambiguous pure-text compound relays (quoted/colon 把/将, polite prefixes, 告诉/转告/通知/转交给)", () => {
+    expect(extractExplicitDelegation("把「PR #4359 已合入，可以开始 PR5」发给 小苹果公众号鸽"))
+      .toEqual({ alias: "小苹果公众号鸽", childTask: "PR #4359 已合入，可以开始 PR5" });
+    expect(extractExplicitDelegation('请帮我将"今天下午 3 点同步进度"转告给通信牛。'))
+      .toEqual({ alias: "通信牛", childTask: "今天下午 3 点同步进度" });
+    expect(extractExplicitDelegation("把以下消息发给 小苹果公众号鸽：今晚 8 点前同步排期"))
+      .toEqual({ alias: "小苹果公众号鸽", childTask: "今晚 8 点前同步排期" });
+    expect(extractExplicitDelegation("请把这句话转告给通信牛：测试已全绿"))
+      .toEqual({ alias: "通信牛", childTask: "测试已全绿" });
+    expect(extractExplicitDelegation("请转告 通信牛：PR #4359 已合入"))
+      .toEqual({ alias: "通信牛", childTask: "PR #4359 已合入" });
+    expect(extractExplicitDelegation("帮我通知小苹果公众号鸽：可以开始写稿"))
+      .toEqual({ alias: "小苹果公众号鸽", childTask: "可以开始写稿" });
+    expect(extractExplicitDelegation("请帮我给 通信牛 发个消息：确认 #6395 CI 状态"))
+      .toEqual({ alias: "通信牛", childTask: "确认 #6395 CI 状态" });
+    expect(extractExplicitDelegation("转交给小苹果公众号鸽：请确认本周排期"))
+      .toEqual({ alias: "小苹果公众号鸽", childTask: "请确认本周排期" });
+    expect(extractExplicitDelegation("帮我让 通信牛 review #6395"))
+      .toEqual({ alias: "通信牛", childTask: "review #6395" });
+    expect(extractExplicitDelegation("请 通信牛：确认 PR #4359 状态"))
+      .toEqual({ alias: "通信牛", childTask: "确认 PR #4359 状态" });
+    expect(extractExplicitDelegation("给通信SDK牛发任务：review code"))
+      .toEqual({ alias: "通信SDK牛", childTask: "review code" });
+  });
+
+  it("NEVER intercepts #6378 local research/material/file delivery tasks (must fall through to LLM + commhub_upload)", () => {
+    const cases: Array<[string, string]> = [
+      ["把本地调研素材发给小苹果公众号鸽", "local_file_or_artifact_delivery"],
+      ["把本地调研素材发给 小苹果公众号鸽", "local_file_or_artifact_delivery"],
+      ["将本地调研素材转交给小苹果公众号鸽", "local_file_or_artifact_delivery"],
+      ["给 小苹果公众号鸽 发 本地调研素材", "local_file_or_artifact_delivery"],
+      ["你去给 小苹果公众号鸽 把本地调研素材发过去", "local_file_or_artifact_delivery"],
+      ["把调研报告发给小苹果公众号鸽", "local_file_or_artifact_delivery"],
+      ["把刚才的会议纪要转交给 通信牛", "local_file_or_artifact_delivery"],
+      ["帮我把 skydive_analysis/skydive_deep_research_brief.md 发给小苹果公众号鸽", "file_path_or_extension"],
+      ["把「./skydive_analysis/brief.md」发给 小苹果公众号鸽", "file_path_or_extension"],
+      ["给 小苹果公众号鸽 发个消息：请查收 report.pdf", "file_path_or_extension"],
+      ["请把 /work/reports/summary.md 转给 通信牛", "file_path_or_extension"],
+    ];
+    for (const [prompt, expectedReason] of cases) {
+      expect(extractExplicitDelegation(prompt), prompt).toBeNull();
+      expect(inspectExplicitDelegation(prompt), prompt).toEqual({
+        kind: "bypassed_local_work",
+        reason: expectedReason,
+      });
+    }
+  });
+
+  it("NEVER intercepts multi-step prerequisite work (先汇总/整理/分析再发给 X) or attachment/upload instructions", () => {
+    const multiStep = [
+      "先汇总一下本周进展，再发给 小苹果公众号鸽：请查收",
+      "先分析一下最新数据，再给 通信牛 发 结论",
+      "先帮我读取并整理本地调研素材，然后发给 小苹果公众号鸽：这是最新素材",
+      "整理完调研素材后交给 小苹果公众号鸽：写公众号推文",
+      "先读取本地调研素材并整理要点。\n请 小苹果公众号鸽 接收最新素材",
+    ];
+    for (const prompt of multiStep) {
+      expect(extractExplicitDelegation(prompt), prompt).toBeNull();
+      expect(inspectExplicitDelegation(prompt).kind, prompt).toBe("bypassed_local_work");
+    }
+
+    const attachmentTasks = [
+      "给 小苹果公众号鸽 发任务：请看附件\n\n[飞书附件 — 已下载到本地]\n  - /work/a.png (file_id=abc123)",
+      "请先用 upload_file 上传后发给 小苹果公众号鸽：完成",
+      "把本地调研素材作为附件发给 小苹果公众号鸽",
+      "send_task 小苹果公众号鸽 请看图\n\n[飞书附件 — 已下载到本地]\n  - /work/a.png (file_id=abc123)",
+    ];
+    for (const prompt of attachmentTasks) {
+      expect(extractExplicitDelegation(prompt), prompt).toBeNull();
+      expect(inspectExplicitDelegation(prompt), prompt).toEqual({
+        kind: "bypassed_local_work",
+        reason: "attachment_or_upload_intent",
+      });
+    }
+  });
+
+  it("NEVER intercepts unquoted ambiguous nouns, mid-prose mentions, or non-alias polite phrases", () => {
+    const safeNoMatch = [
+      "把那个东西发给小苹果公众号鸽",
+      "刚才发给 通信牛，他还没回复，帮我看看原因",
+      "请 帮我 总结一下",
+      "请 把这段话优化一下",
+      "先总结一下我们刚刚讨论的重点",
+    ];
+    for (const prompt of safeNoMatch) {
+      expect(extractExplicitDelegation(prompt), prompt).toBeNull();
+    }
+  });
+
+  it("cli.ts passes runtimeTask + hasAttachments guard to tryHandleExplicitDelegation", () => {
+    const cli = readFileSync(join(import.meta.dir, "cli.ts"), "utf8");
+    expect(cli).toContain("tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length) })");
+    expect(cli).toContain('if (opts?.hasAttachments)');
+  });
 });
