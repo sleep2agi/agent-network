@@ -2050,6 +2050,12 @@ try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network ON inbox(network_id)
 // 加 (network_id, created_at) 复合索引后按范围倒序直接取前 n 条：同规模合成库整读 105ms → 0.6ms、增量 33ms → 0.01ms，
 // 计划里不再有 TEMP B-TREE。只加索引、不改查询；普通复合索引，PostgreSQL 上同样的 DDL 也成立。
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network_created ON inbox(network_id, created_at)"); } catch {}
+// #6409 —— 受限成员调用 `GET /api/messages` 时，原本 `addOwnTrafficScope` 的跨列 OR 会迫使 SQLite 倒扫
+// idx_inbox_network_created 全网 11.2 万行 inbox（现网连续两天触发 2.5s 事件循环停顿）。
+// 补齐 (network_id, session_name, created_at DESC) 与 (network_id, from_session, created_at DESC) 两条
+// 复合索引，配合 /api/messages 拆分为两条有界单向查询（SQLite 与 PostgreSQL 均原生兼容）。
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network_session_created ON inbox(network_id, session_name, created_at DESC)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network_from_created ON inbox(network_id, from_session, created_at DESC)"); } catch {}
 // 2026-11-27 —— .304 上线后剩下的停顿：02:00 那一串里 `GET /api/messages?limit=gt150` 单次仍 0.66–1.4 秒。
 // 生产只读实测：带网络过滤的形状走上面的复合索引 3.3ms，但**不带网络过滤**的（Hub 管理员 / 跨网络令牌看全部）
 // 没有 inbox(created_at) 索引 ⇒ SCAN inbox + TEMP B-TREE，587ms。补单列时间索引后按时间倒序直接取前 n 条。

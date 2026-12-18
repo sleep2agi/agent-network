@@ -80,6 +80,7 @@ import { expireDeliveredToOfflineTargets } from "./task-offline-delivery.js";
 import { patrolPendingTaskExpiry } from "./task-queue-expiry.js";
 import { flagOrphanTasks } from "./task-orphan.js";
 import { addAgentNetworkScope, addHumanNetworkScope, addNetworkScope, addOwnTrafficScope, addAgentTimelineScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, canRestWriteNodeSecurity, getUserNetworkIds, resolveRestNetworkScope, resolveRestWriteNetworkId, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
+import { countPendingInboxMessages, queryRecentInboxMessages } from "./inbox-messages-query.js";
 import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
 import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle-read.js";
@@ -8752,29 +8753,8 @@ return Bun.serve({
       const limit = Math.min(Number(url.searchParams.get("limit")) || 100, 500);
       const since = url.searchParams.get("since") ?? new Date(Date.now() - 3600000).toISOString().replace("T", " ").slice(0, 19);
       const alias = url.searchParams.get("alias")?.trim() || null;
-      const params: any[] = [since];
-      let sql = `SELECT id, session_name as to_alias, from_session as from_alias, type, priority, content, acked, created_at, network_id,
-        CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late
-        FROM inbox WHERE created_at >= ?1`;
-      if (alias) {
-        params.push(alias);
-        sql += ` AND session_name = ?${params.length}`;
-      }
-      sql = addOwnTrafficScope(sql, params, restScope, { from: "from_session", to: "session_name" });
-      sql += ` ORDER BY created_at DESC LIMIT ?${params.length + 1}`;
-      params.push(limit);
-      const rows = db.all<any>(sql, ...params).map((row) => {
-        const { late, ...rest } = row;
-        return { ...rest, ...(late === 1 || late === true ? { late: true } : {}) };
-      });
-
-      let pendingCount: number | undefined;
-      if (alias) {
-        const countParams: any[] = [alias];
-        let countSql = "SELECT COUNT(*) AS cnt FROM inbox WHERE session_name = ?1 AND acked = 0";
-        countSql = addOwnTrafficScope(countSql, countParams, restScope, { from: "from_session", to: "session_name" });
-        pendingCount = db.get<{ cnt: number }>(countSql, ...countParams)?.cnt ?? 0;
-      }
+      const rows = queryRecentInboxMessages(restScope, { since, alias, limit });
+      const pendingCount = alias ? countPendingInboxMessages(restScope, alias) : undefined;
 
       // 2026-11-23 —— App 聊天页每 5s 轮询这条；加内容哈希 ETag（状态/正文/acked 变则 ETag 变），
       // 客户端带 If-None-Match 时没变就 304（零正文、零 gzip）。

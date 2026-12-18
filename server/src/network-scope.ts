@@ -177,6 +177,33 @@ export function addOwnTrafficScope(sql: string, params: any[], scope: RestNetwor
   return parts.length ? `${sql} AND (${parts.join(" OR ")})` : `${sql} AND 1=0`;
 }
 
+export type OwnTrafficScopePlan = {
+  /** 不受限的网络 ID（整网放行） */
+  unrestrictedNetworkIds: string[];
+  /** 受限网络中通过撞名校验且存在可见 Agent 的逐网放行计划 */
+  restrictedNetworks: Array<{ networkId: string; username: string; aliases: string[] }>;
+};
+
+/**
+ * #6409 — 展开 `scope.agentRestriction` 下的 inbox 往来权限计划，语义与 `addOwnTrafficScope`
+ * （不传 node_id 列时）100% 一致：供 `GET /api/messages` 将跨列 OR 拆分为有界单向索引查询，
+ * 避免退化为倒扫全网 `idx_inbox_network_created`。
+ */
+export function resolveOwnTrafficScopePlan(scope: RestNetworkScope): OwnTrafficScopePlan {
+  const restriction = scope.agentRestriction;
+  const unrestrictedNetworkIds = unrestrictedNetworks(scope) ?? [];
+  const restrictedNetworks: Array<{ networkId: string; username: string; aliases: string[] }> = [];
+  if (restriction && restriction.username) {
+    for (const networkId of restriction.networkIds) {
+      if (usernameIsAgentAlias(networkId, restriction.username)) continue;
+      const visible = visibleAgents(restriction.userId, networkId);
+      if (visible.aliases.length === 0) continue;
+      restrictedNetworks.push({ networkId, username: restriction.username, aliases: visible.aliases });
+    }
+  }
+  return { unrestrictedNetworkIds, restrictedNetworks };
+}
+
 /**
  * #563 —— 「不同用户看到同一个节点,消息应该是一样的」。
  *
