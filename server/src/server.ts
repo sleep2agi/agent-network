@@ -18,6 +18,7 @@ import {
   type SubscriptionProvider,
 } from "./hub-subscription-accounts.js";
 import { handleStudioMesProxyRequest } from "./studio-mes-proxy.js";
+import { evaluateStudioPermissionCheck } from "./studio-permission-check.js";
 import { extractSanitizedContextUsage, type ContextUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
@@ -6045,6 +6046,45 @@ return Bun.serve({
         networkId,
       });
       return withCors(req, proxied);
+    }
+
+    // ── #6417 (parent #6412): Hub read-only Studio dispatch permission check ──
+    if (url.pathname === "/api/studio/permission-check") {
+      const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+      if (req.method !== "GET") {
+        return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405, headers: noStore }));
+      }
+      if (!restAuth) {
+        return withCors(req, Response.json({ ok: false, error: "auth_required" }, { status: 401, headers: noStore }));
+      }
+      const rawCred = requestToken(req, { allowQueryToken: false });
+      if (restAuth.networkId || rawCred.startsWith("ntok_") || !isHumanToken(restAuth.tokenId)) {
+        const denied = userTokenRequired(req);
+        denied.headers.set("Cache-Control", "no-store");
+        denied.headers.set("X-Content-Type-Options", "nosniff");
+        return denied;
+      }
+      const scopeIds = restScope.networkIds ?? (restScope.networkId ? null : getUserNetworkIds(restAuth.userId));
+      const netId = restScope.networkId ?? (scopeIds && scopeIds.length === 1 ? scopeIds[0] : null);
+      if (!netId) {
+        return withCors(req, Response.json({ ok: false, error: "network_required" }, { status: 400, headers: noStore }));
+      }
+      const fromNodeId = (url.searchParams.get("from") ?? "").trim();
+      const toNodeId = (url.searchParams.get("to") ?? "").trim();
+      const validId = /^[^\s\x00-\x1f]{1,200}$/;
+      if (!validId.test(fromNodeId) || !validId.test(toNodeId)) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_params" }, { status: 400, headers: noStore }));
+      }
+      const verdict = evaluateStudioPermissionCheck({
+        networkId: netId,
+        userId: restAuth.userId,
+        fromNodeId,
+        toNodeId,
+      });
+      if (!verdict.ok) {
+        return withCors(req, Response.json({ ok: false, error: verdict.error }, { status: verdict.status, headers: noStore }));
+      }
+      return withCors(req, Response.json(verdict, { headers: noStore }));
     }
 
     // ── #5653: Network-managed Voice ASR config & authenticated member key distribution ──
