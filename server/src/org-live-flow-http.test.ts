@@ -237,17 +237,17 @@ describe("#6119 org-live-flow pure helpers & PG dialect compatibility", () => {
     const res = "已完成 https://github.com/sleep2agi/agent-network/pull/4169 并更新需求卡 #6119 和 #6118";
     const delivs = extractFlowDeliverables(meta, res);
     expect(delivs).toEqual([
-      { kind: "file", label: "arch-report.pdf", name: "arch-report.pdf", mime: "application/pdf", size: 4096 },
-      { kind: "file", label: "diagram.png", name: "diagram.png", mime: "image/png", size: 2048 },
-      { kind: "pr", label: "PR #4169", ref: "#4169" },
+      { kind: "file", source: "reply", label: "arch-report.pdf", name: "arch-report.pdf", mime: "application/pdf", size: 4096 },
+      { kind: "file", source: "reply", label: "diagram.png", name: "diagram.png", mime: "image/png", size: 2048 },
+      { kind: "pr", source: "reply", label: "PR #4169", ref: "#4169" },
     ]);
 
     // 2) PR + requirement card without files; PR number is not double-counted as requirement card.
     const prAndReq = extractFlowDeliverables(null, "已提 PR #4169，对应子卡 #6119 与父卡 `#6118`");
     expect(prAndReq).toEqual([
-      { kind: "pr", label: "PR #4169", ref: "#4169" },
-      { kind: "requirement", label: "#6119", ref: "#6119" },
-      { kind: "requirement", label: "#6118", ref: "#6118" },
+      { kind: "pr", source: "reply", label: "PR #4169", ref: "#4169" },
+      { kind: "requirement", source: "reply", label: "#6119", ref: "#6119" },
+      { kind: "requirement", source: "reply", label: "#6118", ref: "#6118" },
     ]);
 
     // 3) Ordinary prose + CSS hex colors -> empty array (never fabricated!).
@@ -432,7 +432,7 @@ describe("#6119 GET /api/org/live-flow HTTP integration", () => {
     expect(first.etag).toBeTruthy();
     expect(first.cacheControl).toBe("private, no-cache");
     // Despite >36 KB raw content/result on task #11, the entire 13-event live-flow response stays tiny!
-    expect(first.rawBytes).toBeLessThan(8_000);
+    expect(first.rawBytes).toBeLessThan(10_000);
     expect(first.text).not.toContain("must-never-leak-into-live-flow");
     expect(first.text).not.toContain("hiddenSecret987654321");
     expect(first.text).not.toContain("secretOpenAIKey1234567890");
@@ -441,13 +441,16 @@ describe("#6119 GET /api/org/live-flow HTTP integration", () => {
     const newestAlphaBeta = first.body.events.find((e: any) => e.task_id === `t_edge_11_${stamp}`);
     expect(newestAlphaBeta).toBeDefined();
     expect(Object.keys(newestAlphaBeta).sort()).toEqual([
+      "attachment_direction",
       "completed_at",
       "created_at",
       "deliverables",
       "from_name",
       "from_node_id",
       "message_preview",
+      "reply_attachment_count",
       "reply_preview",
+      "request_attachment_count",
       "status",
       "task_id",
       "to_name",
@@ -458,10 +461,13 @@ describe("#6119 GET /api/org/live-flow HTTP integration", () => {
     expect(newestAlphaBeta.message_preview).toContain("ntok_***redacted***");
     expect(newestAlphaBeta.reply_preview).toContain("sk-***redacted***");
     expect(newestAlphaBeta.deliverables).toEqual([
-      { kind: "file", label: "architecture-v1.pdf", name: "architecture-v1.pdf", mime: "application/pdf", size: 8192 },
-      { kind: "pr", label: "PR #4169", ref: "#4169" },
-      { kind: "requirement", label: "#6119", ref: "#6119" },
+      { kind: "file", source: "reply", label: "architecture-v1.pdf", name: "architecture-v1.pdf", mime: "application/pdf", size: 8192 },
+      { kind: "pr", source: "reply", label: "PR #4169", ref: "#4169" },
+      { kind: "requirement", source: "reply", label: "#6119", ref: "#6119" },
     ]);
+    expect(newestAlphaBeta.request_attachment_count).toBe(0);
+    expect(newestAlphaBeta.reply_attachment_count).toBe(1);
+    expect(newestAlphaBeta.attachment_direction).toBe("reply");
 
     // Verify high-frequency edge aggregation collapses 12 tasks into 1 edge + 1 reverse edge = 2 edges total.
     expect(first.body.edges).toHaveLength(2);
@@ -476,11 +482,17 @@ describe("#6119 GET /api/org/live-flow HTTP integration", () => {
       "latest_status",
       "latest_task_id",
       "replied_count",
+      "reply_attachment_count",
+      "reply_deliverable_count",
+      "request_attachment_count",
       "to_name",
     ]);
     expect(abEdge.count).toBe(12);
     expect(abEdge.replied_count).toBe(5);
     expect(abEdge.deliverable_count).toBe(9);
+    expect(abEdge.reply_deliverable_count).toBe(9);
+    expect(abEdge.request_attachment_count).toBe(0);
+    expect(abEdge.reply_attachment_count).toBe(3);
     expect(abEdge.latest_task_id).toBe(`t_edge_11_${stamp}`);
     expect(abEdge.latest_status).toBe("replied");
     expect(abEdge.latest_preview).toBe(newestAlphaBeta.reply_preview);

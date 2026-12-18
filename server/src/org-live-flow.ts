@@ -14,6 +14,11 @@ import type { DbAdapter } from "./db-adapter.js";
 import { parseHubTimestamp } from "./hub-timestamp.js";
 import { addAgentTimelineScope, type RestNetworkScope } from "./network-scope.js";
 import { redactTokens } from "./redact-tokens.js";
+import {
+  parseTaskMetaObject,
+  summarizeTaskAttachments,
+  type TaskAttachmentDirection,
+} from "./task-attachment-summary.js";
 
 export const ORG_LIVE_FLOW_DEFAULT_WINDOW_MINUTES = 15;
 export const ORG_LIVE_FLOW_MIN_WINDOW_MINUTES = 1;
@@ -24,9 +29,9 @@ export const ORG_LIVE_FLOW_PREVIEW_MAX_CHARS = 90;
 export const ORG_LIVE_FLOW_MAX_DELIVERABLES = 3;
 
 export type OrgLiveFlowDeliverable =
-  | { kind: "file"; label: string; name: string; mime: string | null; size: number | null }
-  | { kind: "pr"; label: string; ref: string }
-  | { kind: "requirement"; label: string; ref: string };
+  | { kind: "file"; source: "request" | "reply"; label: string; name: string; mime: string | null; size: number | null }
+  | { kind: "pr"; source: "reply"; label: string; ref: string }
+  | { kind: "requirement"; source: "reply"; label: string; ref: string };
 
 export interface OrgLiveFlowEvent {
   task_id: string;
@@ -40,6 +45,9 @@ export interface OrgLiveFlowEvent {
   message_preview: string;
   reply_preview: string | null;
   deliverables: OrgLiveFlowDeliverable[];
+  request_attachment_count: number;
+  reply_attachment_count: number;
+  attachment_direction: TaskAttachmentDirection;
 }
 
 export interface OrgLiveFlowEdge {
@@ -48,6 +56,9 @@ export interface OrgLiveFlowEdge {
   count: number;
   replied_count: number;
   deliverable_count: number;
+  reply_deliverable_count: number;
+  request_attachment_count: number;
+  reply_attachment_count: number;
   latest_task_id: string;
   latest_at: string;
   latest_preview: string;
@@ -198,46 +209,41 @@ function sanitizeSize(raw: unknown): number | null {
  * Never fabricates deliverables when none exist.
  */
 export function extractFlowDeliverables(
-  metaJson: string | null | undefined,
+  metaJson: string | Record<string, unknown> | null | undefined,
   result: string | null | undefined,
   maxItems = ORG_LIVE_FLOW_MAX_DELIVERABLES,
 ): OrgLiveFlowDeliverable[] {
   const out: OrgLiveFlowDeliverable[] = [];
   const seenFiles = new Set<string>();
 
-  if (typeof metaJson === "string" && metaJson.trim()) {
-    try {
-      const parsed = JSON.parse(metaJson);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const lists = [
-          Array.isArray((parsed as any).reply_attachments) ? (parsed as any).reply_attachments : [],
-          Array.isArray((parsed as any).attachments) ? (parsed as any).attachments : [],
-        ];
-        for (const list of lists) {
-          for (const item of list) {
-            if (out.length >= maxItems) break;
-            if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-            const name = sanitizeFileName((item as any).name ?? (item as any).filename);
-            if (!name) continue;
-            const fileId = typeof (item as any).file_id === "string" && (item as any).file_id.trim()
-              ? (item as any).file_id.trim()
-              : null;
-            const dedupeKey = fileId ? `id:${fileId}` : `name:${name.toLowerCase()}`;
-            if (seenFiles.has(dedupeKey)) continue;
-            seenFiles.add(dedupeKey);
-            out.push({
-              kind: "file",
-              label: name,
-              name,
-              mime: sanitizeMime((item as any).mime ?? (item as any).mime_type),
-              size: sanitizeSize((item as any).size ?? (item as any).size_bytes),
-            });
-          }
-          if (out.length >= maxItems) break;
-        }
+  const parsed = parseTaskMetaObject(metaJson);
+  if (parsed) {
+    const sourcedLists: Array<{ source: "reply" | "request"; list: unknown[] }> = [
+      { source: "reply", list: Array.isArray(parsed.reply_attachments) ? parsed.reply_attachments : [] },
+      { source: "request", list: Array.isArray(parsed.attachments) ? parsed.attachments : [] },
+    ];
+    for (const { source, list } of sourcedLists) {
+      for (const item of list) {
+        if (out.length >= maxItems) break;
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const name = sanitizeFileName((item as any).name ?? (item as any).filename);
+        if (!name) continue;
+        const fileId = typeof (item as any).file_id === "string" && (item as any).file_id.trim()
+          ? (item as any).file_id.trim()
+          : null;
+        const dedupeKey = fileId ? `id:${fileId}` : `name:${name.toLowerCase()}`;
+        if (seenFiles.has(dedupeKey)) continue;
+        seenFiles.add(dedupeKey);
+        out.push({
+          kind: "file",
+          source,
+          label: name,
+          name,
+          mime: sanitizeMime((item as any).mime ?? (item as any).mime_type),
+          size: sanitizeSize((item as any).size ?? (item as any).size_bytes),
+        });
       }
-    } catch {
-      // Malformed meta_json is ignored safely.
+      if (out.length >= maxItems) break;
     }
   }
 
@@ -246,7 +252,7 @@ export function extractFlowDeliverables(
     const addPr = (num: string) => {
       if (out.length >= maxItems || seenPrs.has(num)) return;
       seenPrs.add(num);
-      out.push({ kind: "pr", label: `PR #${num}`, ref: `#${num}` });
+      out.push({ kind: "pr", source: "reply", label: `PR #${num}`, ref: `#${num}` });
     };
 
     for (const m of result.matchAll(GITHUB_PR_URL_RE)) addPr(m[1]!);
@@ -257,7 +263,7 @@ export function extractFlowDeliverables(
       const addReq = (num: string) => {
         if (out.length >= maxItems || seenPrs.has(num) || seenReqs.has(num)) return;
         seenReqs.add(num);
-        out.push({ kind: "requirement", label: `#${num}`, ref: `#${num}` });
+        out.push({ kind: "requirement", source: "reply", label: `#${num}`, ref: `#${num}` });
       };
       for (const m of result.matchAll(EXPLICIT_REQ_RE)) addReq(m[1]!);
       for (const m of result.matchAll(BARE_REQ_RE)) addReq(m[1]!);
@@ -340,7 +346,10 @@ export function queryOrgLiveFlow(
     const messagePreview = summarizeFlowPreview(row.content);
     const replyPreviewRaw = summarizeFlowPreview(row.result);
     const replyPreview = replyPreviewRaw ? replyPreviewRaw : null;
-    const deliverables = extractFlowDeliverables(row.meta_json, row.result);
+    const parsedMeta = parseTaskMetaObject(row.meta_json);
+    const attachmentSummary = summarizeTaskAttachments(parsedMeta);
+    const deliverables = extractFlowDeliverables(parsedMeta, row.result);
+    const replyDeliverableCount = deliverables.reduce((n, item) => n + (item.source === "reply" ? 1 : 0), 0);
 
     const ev: OrgLiveFlowEvent = {
       task_id: String(row.task_id),
@@ -354,6 +363,9 @@ export function queryOrgLiveFlow(
       message_preview: messagePreview,
       reply_preview: replyPreview,
       deliverables,
+      request_attachment_count: attachmentSummary.request_attachment_count,
+      reply_attachment_count: attachmentSummary.reply_attachment_count,
+      attachment_direction: attachmentSummary.attachment_direction,
     };
     events.push(ev);
 
@@ -369,6 +381,9 @@ export function queryOrgLiveFlow(
           count: 1,
           replied_count: ev.status === "replied" ? 1 : 0,
           deliverable_count: ev.deliverables.length,
+          reply_deliverable_count: replyDeliverableCount,
+          request_attachment_count: ev.request_attachment_count,
+          reply_attachment_count: ev.reply_attachment_count,
           latest_task_id: ev.task_id,
           latest_at: activity.ts,
           latest_preview: preview,
@@ -379,6 +394,9 @@ export function queryOrgLiveFlow(
       existing.edge.count += 1;
       if (ev.status === "replied") existing.edge.replied_count += 1;
       existing.edge.deliverable_count += ev.deliverables.length;
+      existing.edge.reply_deliverable_count += replyDeliverableCount;
+      existing.edge.request_attachment_count += ev.request_attachment_count;
+      existing.edge.reply_attachment_count += ev.reply_attachment_count;
       if (activity.ms > existing.latestMs) {
         existing.latestMs = activity.ms;
         existing.edge.latest_task_id = ev.task_id;

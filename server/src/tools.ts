@@ -81,6 +81,7 @@ import { agentBatchScheduleInterval, agentCancelSchedule, agentCreateSchedule, a
 import { broadcastVerdict, dispatchVerdict, filterBroadcastByInbox, humanOnlyVerdict, inboxDenied, inboxSenderFromAuth, NODE_TOOL_CLASS, nodeDecide, nodeIdentity, nodePermissionDeniedBody, recordNodeToolCall, writeVerdict, type InboxSender, type NodeIdentity, type Verdict, toolAllowlistVerdict } from "./node-permissions.js";
 import { countInFlightTasks } from "./node-in-flight-tasks.js";
 import { restrictedMemberAttachmentsDenied } from "./restricted-files.js";
+import { summarizeTaskAttachments } from "./task-attachment-summary.js";
 import { errorBody } from "./requirements-errors.js";
 import { handleRequirementsRequest, clearNodeFromRequirements } from "./requirements.js";
 import {
@@ -3012,7 +3013,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const actuallyDelivered = hasSubscribers(targetAlias, effectiveNetId);
       // #461 network observer summary — unconditional (task row exists
       // even when the target is offline/queued), metadata only.
-      pushNetworkObserverEvent(effectiveNetId, { type: "new_task", task_id: id, from: from_session, to: targetAlias, status: actuallyDelivered ? "delivered" : "queued", priority });
+      const requestAttachmentCount = summarizeTaskAttachments(metaJsonWithParent).request_attachment_count;
+      pushNetworkObserverEvent(effectiveNetId, {
+        type: "new_task",
+        task_id: id,
+        from: from_session,
+        to: targetAlias,
+        status: actuallyDelivered ? "delivered" : "queued",
+        priority,
+        request_attachment_count: requestAttachmentCount,
+        ...(requestAttachmentCount > 0 ? { attachment_source: "request" as const } : {}),
+      });
 
       if (target.state === "offline") {
         return {
@@ -3381,7 +3392,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           }
           if (!lateOutcome.duplicate) {
             pushEvent(replyDeliveryAlias, { type: "new_reply", inbox_count: pendingInboxCount(replyDeliveryAlias, effectiveNetId), from: from_session, message_id: lateOutcome.inboxId, in_reply_to, status: replyStatus, late: true }, effectiveNetId);
-            pushNetworkObserverEvent(effectiveNetId, { type: "new_reply", task_id: in_reply_to, message_id: lateOutcome.inboxId, from: from_session, to: replyDeliveryAlias, status: replyStatus, late: true });
+            const replyAttachmentCount = attachmentsResult.attachments.length;
+            pushNetworkObserverEvent(effectiveNetId, {
+              type: "new_reply",
+              task_id: in_reply_to,
+              message_id: lateOutcome.inboxId,
+              from: from_session,
+              to: replyDeliveryAlias,
+              status: replyStatus,
+              late: true,
+              reply_attachment_count: replyAttachmentCount,
+              ...(replyAttachmentCount > 0 ? { attachment_source: "reply" as const } : {}),
+            });
           }
           return { content: [{ type: "text" as const, text: JSON.stringify({
             ok: true, message_id: lateOutcome.inboxId, late_reply_id: lateOutcome.lateReplyId,
@@ -3622,7 +3644,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const session = scopedSessionStatus(replyDeliveryAlias, effectiveNetId);
       pushEvent(replyDeliveryAlias, { type: "new_reply", inbox_count: pendingInboxCount(replyDeliveryAlias, effectiveNetId), from: from_session, message_id: id, in_reply_to, status: replyStatus }, effectiveNetId);
       // #461 network observer summary — ids + routing only, no reply text.
-      pushNetworkObserverEvent(effectiveNetId, { type: "new_reply", task_id: in_reply_to ?? null, message_id: id, from: from_session, to: replyDeliveryAlias, status: replyStatus });
+      const replyAttachmentCount = attachmentsResult.attachments.length;
+      pushNetworkObserverEvent(effectiveNetId, {
+        type: "new_reply",
+        task_id: in_reply_to ?? null,
+        message_id: id,
+        from: from_session,
+        to: replyDeliveryAlias,
+        status: replyStatus,
+        reply_attachment_count: replyAttachmentCount,
+        ...(replyAttachmentCount > 0 ? { attachment_source: "reply" as const } : {}),
+      });
 
       // #498 compatibility tripwire. Legacy send_reply is intentionally kept
       // for old agents and Dashboard callers during rollout, but it is not the
