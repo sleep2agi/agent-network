@@ -58,6 +58,31 @@ describe("grok ACP MCP injection — RFC-025 M3 wire", () => {
     expect(findHdr("X-Commhub-Alias-Hint")).toBe("grok-agent");
   });
 
+  test("ACP HTTP headers omit unsafe alias hints without changing stdio identity", () => {
+    for (const alias of ["小苹果测试", "agent💬", "équipe", "x\r\ny", "x\n", "x\0", "x\x7f", "qa team"]) {
+      const servers = buildGrokMcpServers({
+        commhubUrl: "https://hub.example.invalid",
+        alias,
+        authToken: "test-hub",
+        loopsUrl: "http://127.0.0.1:53412/mcp",
+        loopsToken: "test-loops",
+        uploadMcpCommand: "node",
+      });
+      expect(servers.map(s => s.name)).toEqual(["commhub", "commhub_upload", "loops"]);
+      for (const s of servers) {
+        if ("headers" in s) {
+          const headers = new Headers(s.headers.map(h => [h.name, h.value] as [string, string]));
+          expect(headers.get("X-Commhub-Alias-Hint")).toBe(alias === "qa team" ? alias : null);
+          expect(headers.get("Authorization")).toBe(s.name === "loops" ? "Bearer test-loops" : "Bearer test-hub");
+        } else {
+          for (const name of ["COMMHUB_ALIAS", "ANET_UPLOAD_ALIAS"]) {
+            expect(s.env.find(v => v.name === name)?.value).toBe(alias);
+          }
+        }
+      }
+    }
+  });
+
   test("loops entry localhost URL only (per security constraint)", () => {
     // The URL is supplied by the parent process's started HTTP server
     // (which itself binds 127.0.0.1). Sanity pin: don't pass non-
