@@ -59,6 +59,8 @@ const GOLDEN_RESPONSE_KEYS = {
     "created_at", "delivered_at", "started_at", "runtime_submitted_at", "consumed_at",
     "completed_at", "expires_at", "network_id", "parent_task_id", "meta_json",
     "thread_id", "turn_id", "late_replies",
+    // #6418 — directional attachment summary derived in-memory from meta_json (zero extra SQL).
+    "request_attachment_count", "reply_attachment_count", "attachment_direction",
   ],
   audit: [
     "id", "user_id", "username", "action", "target_type", "target_id", "detail",

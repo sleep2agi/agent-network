@@ -86,6 +86,7 @@ import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
 import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle-read.js";
 import { parseOrgLiveFlowQuery, queryOrgLiveFlow } from "./org-live-flow.js";
+import { withTaskAttachmentSummary } from "./task-attachment-summary.js";
 import { queryNeedsYou, validateNeedsYouQuery } from "./needs-you.js";
 import {
   clampProfileCardWaitMs,
@@ -8590,7 +8591,17 @@ return Bun.serve({
       }
       // #461 network observer summary — unconditional (the task row
       // exists even when the target is offline/queued), metadata only.
-      pushNetworkObserverEvent(taskNetId, { type: "new_task", task_id: id, from: fromSession, to: targetAlias, status: target.state === "online" ? "delivered" : "queued", priority: body.priority });
+      const requestAttachmentCount = attachmentsResult.attachments.length;
+      pushNetworkObserverEvent(taskNetId, {
+        type: "new_task",
+        task_id: id,
+        from: fromSession,
+        to: targetAlias,
+        status: target.state === "online" ? "delivered" : "queued",
+        priority: body.priority,
+        request_attachment_count: requestAttachmentCount,
+        ...(requestAttachmentCount > 0 ? { attachment_source: "request" as const } : {}),
+      });
       // #212 — stamp the dedup index only after the inbox/tasks insert
       // succeeds. Mirrors the MCP `send_task` path so a failed write
       // never shadows a legitimate retry.
@@ -10377,7 +10388,7 @@ return Bun.serve({
       // #6059 —— 在途任务纯内存步骤历史回放：仅非终态且存在未过期内存 entry 时叠加，零 DB 写、无 entry 时零额外键。
       const task = overlayTaskStageFromMemory(
         typeof (rawTask as any).network_id === "string" ? (rawTask as any).network_id : null,
-        withBusyElapsed(rawTask as any),
+        withTaskAttachmentSummary(withBusyElapsed(rawTask as any)),
       );
       const taskNetworkId = typeof task.network_id === "string" ? task.network_id : null;
       const canonicalTarget = task.to_node_id
@@ -11213,7 +11224,7 @@ return Bun.serve({
       const rows = db.all<any>(sql, ...params).map((row: any) =>
         overlayTaskStageFromMemory(
           typeof row.network_id === "string" ? row.network_id : null,
-          withBusyElapsed(row),
+          withTaskAttachmentSummary(withBusyElapsed(row)),
         ),
       );
       // Existing desktop clients implement their one-task detail read as
