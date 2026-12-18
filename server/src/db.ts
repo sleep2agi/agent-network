@@ -1038,8 +1038,17 @@ function migrateUserInboxNetworkIdNotNull() {
   });
 }
 migrateUserInboxNetworkIdNotNull();
-// 迁移会 drop 掉旧表上的 idx_user_inbox_user_acked → 重建(IF NOT EXISTS;未迁移时 no-op)。
+// 迁移会 drop 掉旧表上的 idx_user_inbox_user_acked / idx_user_inbox_user_created → 重建(IF NOT EXISTS;未迁移时 no-op)。
 db.exec(`CREATE INDEX IF NOT EXISTS idx_user_inbox_user_acked ON user_inbox(user_id, acked, created_at);`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_user_inbox_user_created ON user_inbox(user_id, created_at DESC);`);
+// #6423 —— `GET /api/messages?scope=user` 在单网络/多网络场景下，原有索引缺少 network_id 或 acked=0 覆盖：
+//   - 列表按 (user_id, network_id, created_at DESC) 避免多网络空网 miss 全扫该用户全部历史；
+//   - unacked=1 列表按 (user_id, network_id, acked, created_at DESC) WHERE acked = 0 避免扫描已读行与跨网未读行；
+//   - unread COUNT(*) 与按 from_session 分组未读按 (user_id, network_id, from_session, kind) WHERE acked = 0
+//     全覆盖索引，消除原先误选 idx_user_inbox_dm(network_id, user_id, ...) 扫描全部已读行 + TEMP B-TREE（SQLite/PG 兼容）。
+db.exec(`CREATE INDEX IF NOT EXISTS idx_user_inbox_user_net_created ON user_inbox(user_id, network_id, created_at DESC);`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_user_inbox_pending_user_net_created ON user_inbox(user_id, network_id, acked, created_at DESC) WHERE acked = 0;`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_user_inbox_pending_user_net_from ON user_inbox(user_id, network_id, from_session, kind) WHERE acked = 0;`);
 // 多用户:人与人私信。sender_user_id 由 Hub 按发信人的**用户令牌**写入(不是客户端填的 from_session),
 // 会话记录按它双向取;Agent / 节点令牌发来的桌面消息这一列为 NULL。
 try { db.exec("ALTER TABLE user_inbox ADD COLUMN sender_user_id TEXT"); } catch {}
@@ -2056,6 +2065,14 @@ try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network_created ON inbox(net
 // 复合索引，配合 /api/messages 拆分为两条有界单向查询（SQLite 与 PostgreSQL 均原生兼容）。
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network_session_created ON inbox(network_id, session_name, created_at DESC)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network_from_created ON inbox(network_id, from_session, created_at DESC)"); } catch {}
+// #6423 —— Hub 0.9.10 上线后，`GET /api/messages?scope=user` 中按 from_session 聚合 inbox 未读的查询
+// `WHERE session_name = ?1 AND acked = 0 AND type IN ('reply','task','message') AND network_id = ?2 GROUP BY from_session`
+// 被 SQLite 规划器误选 idx_inbox_network_from_created(network_id=?) 以规避 TEMP B-TREE，导致每次请求
+// 扫描全网 11.2 万+ 行 inbox（单次 ~300ms、并发触发 2.4s–15s 事件循环卡顿）。
+// 补齐覆盖复合索引 (session_name, acked, network_id, from_session, type)：
+// 单网络 / 多网络 / 管理员查询均走 COVERING INDEX 零回表，单网络直接有序 GROUP BY 消除 TEMP B-TREE，
+// 且不触发部分索引对 #6409 `from_session` 计数查询的全索引 SCAN（SQLite/PG 均原生兼容）。
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_pending_session_net_from ON inbox(session_name, acked, network_id, from_session, type)"); } catch {}
 // 2026-11-27 —— .304 上线后剩下的停顿：02:00 那一串里 `GET /api/messages?limit=gt150` 单次仍 0.66–1.4 秒。
 // 生产只读实测：带网络过滤的形状走上面的复合索引 3.3ms，但**不带网络过滤**的（Hub 管理员 / 跨网络令牌看全部）
 // 没有 inbox(created_at) 索引 ⇒ SCAN inbox + TEMP B-TREE，587ms。补单列时间索引后按时间倒序直接取前 n 条。
