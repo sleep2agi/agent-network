@@ -6974,6 +6974,7 @@ async function processWithAntigravity(
   });
 
   const {
+    AgyProviderFailure,
     runAgyAcpTurn,
     getDefaultAgyWarmSession,
     invalidateAgyWarmSession,
@@ -7073,6 +7074,12 @@ async function processWithAntigravity(
     return result.replyText;
   } catch (e: any) {
     if (e instanceof AcpTurnCancelledError) throw e;
+    // A server-side refusal is not a broken local session. Replaying the
+    // same task in a new conversation cannot replenish a provider quota.
+    if (e instanceof AgyProviderFailure) {
+      void agyQuotaMonitor?.refreshAfterTurn().catch(() => {});
+      throw e;
+    }
     // admin 2026-11-22「这个能修一下吗」（公众号鸽连续两次 session/prompt idle 30 分钟）——
     // 卡死的会话会一直卡死：agy 侧那条 session 停在未完成的一轮，之后 session/load 进去
     // 再 prompt 依旧不出帧，于是同一个任务重试也是再等 30 分钟。

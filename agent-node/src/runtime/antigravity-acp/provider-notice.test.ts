@@ -1,0 +1,42 @@
+import { describe, expect, test } from "bun:test";
+import { runtimeErrorReplyText } from "../unverified-reply-text";
+import { isTransientVendorError } from "../../vendor-error";
+import { agyProviderFailure, possibleAgyNotice } from "./provider-notice";
+
+const quota = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h51m22s.";
+
+describe("Antigravity provider failure banners", () => {
+  test("end_turn without work preserves a safe reset interval and never replays a rejected prompt", () => {
+    const failure = agyProviderFailure("\n" + quota + "\n", 0);
+    expect(failure?.code).toBe("PROVIDER_QUOTA_EXHAUSTED");
+    const text = runtimeErrorReplyText("antigravity", failure);
+    expect(text).toContain("1h51m22s");
+    expect(text).not.toContain("upgrade");
+    expect(text).toContain("配额");
+    expect(isTransientVendorError(text, true, failure?.code)).toBe(false);
+    for (let i = 1; i <= quota.length; i++) expect(possibleAgyNotice(quota.slice(0, i))).toBe(true);
+  });
+  test("only complete notices get a failure code", () => {
+    for (const [body, code] of [
+      ["Quota exceeded", "PROVIDER_QUOTA_EXHAUSTED"],
+      ["⚠️ Rate limit exceeded. Resets in 8m.", "PROVIDER_RATE_LIMITED"],
+      ["⚠ 429 Too Many Requests", "PROVIDER_RATE_LIMITED"],
+      ["⚠ HTTP 401 Unauthorized", "PROVIDER_AUTH_FAILED"],
+      ["⚠ 403 Forbidden", "PROVIDER_AUTH_FAILED"],
+      ["⚠ Network is unreachable.", "PROVIDER_UNREACHABLE"],
+      ["⚠ HTTP 503 Service Unavailable", "PROVIDER_UNAVAILABLE"],
+    ] as const) {
+      expect(agyProviderFailure(body, 0)?.code).toBe(code);
+    }
+  });
+  test("quotes, completed work, ordinary HTTP explanations and partial matches remain normal replies", () => {
+    for (const body of [
+      "", "⚠", "HTTP 401 Unauthorized", "This is a quota report.", "⚠ Quota usage: 40%",
+      "> " + quota, "\u0060" + quota + "\u0060", quota + "\nSaved the report.",
+      "Quota reached. Resets in unknown.", "⚠ " + "x".repeat(400),
+    ]) expect(agyProviderFailure(body, 0)).toBeUndefined();
+    expect(agyProviderFailure(quota, 1)).toBeUndefined();
+    expect(possibleAgyNotice("⚠ " + "x".repeat(400))).toBe(false);
+    expect(possibleAgyNotice("Report")).toBe(false);
+  });
+});

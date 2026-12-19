@@ -21,6 +21,8 @@ import {
   type AcpWarmSessionManager,
   type AcpWarmSessionManagerOptions,
 } from "../grok-build-acp/warm-session";
+import { agyProviderFailure, possibleAgyNotice } from "./provider-notice";
+export { AgyProviderFailure } from "./provider-notice";
 import { agyLiveReplyStart, agyStripReplay, rememberAgyReply, seedAgyReplaysFromLoad } from "./replay";
 import { agyBinary } from "./readiness";
 import { AGY_ACP_ARGV } from "./session";
@@ -252,7 +254,7 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
       }
       pendingText += content.text;
       const text = agyLiveReplyStart(pendingText, pendingSession);
-      if (text === undefined) return;
+      if (text === undefined || possibleAgyNotice(text)) return;
       pendingSession = undefined;
       pendingText = "";
       opts.onLiveUpdate?.({ ...update, content: { ...content, text } });
@@ -311,6 +313,10 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
     throw new AgyReplayOnlyError();
   }
   // 直到结束才能消歧的短回答（例如又答「好」），只补发一次。
+  if (result.stopReason !== "cancelled") {
+    const failure = agyProviderFailure(cleaned, result.state.toolCalls);
+    if (failure) throw failure;
+  }
   if (pendingText && cleaned) {
     opts.onLiveUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: cleaned } });
   }
