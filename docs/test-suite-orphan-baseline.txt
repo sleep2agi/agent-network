@@ -13,7 +13,6 @@
 # 口径与 #861 一致，便于两边数字直接对比。
 
 qa-hub-18-delivery-semantics
-qa-rfc026-create-node
 qa-rfc028-provider-probe
 test-rfc029-pr1-registration
 test-rfc029-pr2-acp-shim

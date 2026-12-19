@@ -1,0 +1,24 @@
+#1532 · qa-rfc026-create-node (ANet #6487)
+Local Linux Docker, Node 22.22.2, Bun 1.3.14, no external network at run time.
+The product sources were from main 0c675a15d5bf8aff4b16040fffcd8e997af3961c.
+Fixture changes were present locally. CI rebuilds at the merge candidate SHA.
+
+Before the fixture fixes, the main scenario reported 78 passes and one skip.
+The independent nvm task smoke failed. Its unanchored process exclusion removed
+the live daemon from its own result. The Hub rejected the hardcoded sender
+with from_session_identity_mismatch, as required for the registered user.
+
+After the changes, a single container ran test-all.sh with both loopback Hubs.
+- run.sh                       PASS=78 FAIL=0 SKIP=1 (J crash/reaper deferred)
+- nvm-sendtask-smoke.sh        PASS=16 FAIL=0
+- Wrapper                      TOTAL FAILED SUITES=0
+- The actual supervised PID was the only match before dispatch.
+- A request with a different sender was rejected. The authenticated sender's
+  task showed receipt on the matching network and child while still running.
+- The source check failed before either suite on a malformed SOURCE_COMMIT,
+  an incorrect RUNSH_BLOB and an incorrect NVM_BLOB in independent runs.
+- CI scope selftest 45/45. Workflow structure 74 files / 151 jobs, 0 findings.
+- Registration selftest 11/11. 383 suites, 307 registered, 22 exemptions,
+  54 remaining baseline entries, no additions. L1 unchanged at 92/92 bound.
+
+No model or production network was contacted. No inference result was tested.

@@ -114,20 +114,14 @@ note "Stage 3.5 — pre-dispatch daemon topology snapshot (race audit)"
 # is an active host_supervisor (no leftover from prior runs, no two-
 # daemon race). The earlier qa-rfc026 run.sh踩 this race because it
 # kept the original daemon running while starting nvm-sim daemon.
-HSP_COUNT=$(pgrep -af "agent-node.*--alias $DAEMON_NAME" | grep -v "$$" | grep -v grep | wc -l)
-ALL_AGENT_NODE_PIDS=$(pgrep -af "agent-node " | grep -v grep | awk '{print $1}' | tr '\n' ',' || echo "")
-echo "    nvm-sim daemon PID:        $NVM_DAEMON_PID"
-echo "    pgrep agent-node matches:  $HSP_COUNT"
-echo "    all agent-node PIDs:       [${ALL_AGENT_NODE_PIDS}]"
-if [[ "$HSP_COUNT" -eq 1 ]]; then
-  ok "single-daemon topology — only nvm-sim daemon active (race-free: only it can pull create_request)"
-elif [[ "$HSP_COUNT" -eq 0 ]]; then
-  bad "ZERO daemon processes — pgrep miss?"
-  pgrep -af agent-node || true
-else
-  bad "MULTIPLE daemons ($HSP_COUNT) — race risk! Dispatched create_node could be pulled by stale daemon"
-  pgrep -af agent-node || true
+# Compare only matching PIDs. grep -v "$$" also discarded unrelated digits
+# anywhere in the path, the alias or the actual daemon PID.
+mapfile -t daemon_pids < <(pgrep -f -- "agent-node.*--alias $DAEMON_NAME([[:space:]]|$)")
+if [[ ${#daemon_pids[@]} -ne 1 || ${daemon_pids[0]:-} != "$NVM_DAEMON_PID" ]]; then
+  bad "expected exactly the started daemon pid=$NVM_DAEMON_PID, found [${daemon_pids[*]}]"
+  exit 1
 fi
+ok "single-daemon topology confirmed pid=$NVM_DAEMON_PID"
 
 note "Stage 4 — dispatch create_node via MCP (admin)"
 # Init MCP session
@@ -175,57 +169,44 @@ else
 fi
 
 note "Stage 7 — send-task三连 third leg:真 dispatch + verify child processes"
-# Send a task via /api/task (the same path Vincent/agents would use)
-# 🔴 Must be the USER token here, not $NTOK. POST /api/task now refuses a
-# network-bound token that claims a from_session it cannot prove:
-#   from_session_identity_mismatch — "network token has no resolvable node
-#   alias and may not claim a from_session"  (token_alias="")
-# That guard is correct and deliberately added (server/src/rest-identity.ts):
-#   "POST /api/task did not [enforce it] — it took `body.from` verbatim, so any
-#    node holding its own ntok_ could claim another node's alias. That value is
-#    stored on the task row and, once sender labels reach the copresence TUIs,
-#    rendered to a human as an attribution."
-# A utok_ is not an identity boundary in that sense, so it may carry
-# from="309-smoke" — and it is also the path the comment above describes
-# ("the same path Vincent/agents would use").
-T_RESP=$(curl -sS -X POST "$HUB_BASE/api/task" \
-  -H "Authorization: Bearer $UTOK" -H 'Content-Type: application/json' \
-  -d "{\"alias\":\"$CHILD_NAME\",\"task\":\"ping from 309 review smoke\",\"priority\":\"normal\",\"from\":\"309-smoke\",\"network_id\":\"$NET_ID\"}")
+# Human senders are bound to the authenticated username. Keep the old
+# mismatched request as a negative case before using the real sender.
+send_task() {
+  curl -sS -X POST "$HUB_BASE/api/task" \
+    -H "Authorization: Bearer $UTOK" -H 'Content-Type: application/json' \
+    -d "{\"alias\":\"$CHILD_NAME\",\"task\":\"ping from 309 review smoke\",\"priority\":\"normal\",\"from\":\"$1\",\"network_id\":\"$NET_ID\"}"
+}
+rejected=$(send_task "309-smoke")
+if ! jq -e '.ok == false and .error == "from_session_identity_mismatch"' <<< "$rejected" >/dev/null; then
+  bad "Hub did not reject the wrong task sender"
+  exit 1
+fi
+ok "wrong sender rejected with from_session_identity_mismatch"
+T_RESP=$(send_task "$ADMIN_USER")
 TASK_OK=$(echo "$T_RESP" | jq -r .ok 2>/dev/null)
 TASK_ID=$(echo "$T_RESP" | jq -r .task_id 2>/dev/null)
-[[ "$TASK_OK" == "true" ]] && ok "send_task accepted by hub: task_id=$TASK_ID" || { bad "send_task failed: $T_RESP"; exit 1; }
+[[ "$TASK_OK" == "true" && -n "$TASK_ID" && "$TASK_ID" != "null" ]] && ok "send_task accepted by hub: task_id=$TASK_ID" || { bad "send_task failed"; exit 1; }
 
 # Wait for child's inbox to consume + status change in DB
 INBOX_CONSUMED=""
 DB_STATUS=""
 for i in $(seq 1 25); do
   sleep 1
-  # The hub DB tracks message.delivered_at on consume by agent
-  STATUS_ROW=$(sqlite3 "$HUB_DB" \
-    "SELECT delivered_at, status FROM tasks WHERE task_id='$TASK_ID' LIMIT 1;" 2>/dev/null || echo "")
-  if [[ -n "$STATUS_ROW" ]] && [[ "$STATUS_ROW" != "|" ]]; then
+  # A newly enqueued row is already delivered. Require node-side evidence.
+  DB_STATUS=$(sqlite3 -cmd '.timeout 1000' "$HUB_DB" \
+    "SELECT status FROM tasks WHERE task_id='$TASK_ID' AND network_id='$NET_ID'
+       AND to_name='$CHILD_NAME' AND from_name='$ADMIN_USER'
+       AND (consumed_at IS NOT NULL OR runtime_submitted_at IS NOT NULL) LIMIT 1;") || exit 1
+  if [[ -n "$DB_STATUS" ]]; then
     INBOX_CONSUMED=$i
-    DB_STATUS=$STATUS_ROW
-    # If delivered_at is set OR status moved past pending, child真 picked it up
-    DELIVERED=$(echo "$STATUS_ROW" | cut -d'|' -f1)
-    STATUS_VAL=$(echo "$STATUS_ROW" | cut -d'|' -f2)
-    if [[ -n "$DELIVERED" ]] && [[ "$DELIVERED" != "" ]]; then
-      break
-    fi
-    if [[ "$STATUS_VAL" == "delivered" || "$STATUS_VAL" == "replied" || "$STATUS_VAL" == "failed" || "$STATUS_VAL" == "in_progress" ]]; then
-      break
-    fi
+    break
   fi
 done
 if [[ -n "$INBOX_CONSUMED" ]]; then
   ok "child consumed inbox in ${INBOX_CONSUMED}s — DB row: [$DB_STATUS] (true 'wire is live', child真接到任务)"
 else
   bad "child NEVER consumed task in 25s — process alive but not wired to inbox (pattern: 'register' != 'functional')"
-  echo "--- child agent-node log (last 30) ---"
-  ls /tmp/309-sendtask-work/.anet/nodes/$CHILD_NAME/logs/ 2>/dev/null && \
-    tail -30 /tmp/309-sendtask-work/.anet/nodes/$CHILD_NAME/logs/*.log 2>/dev/null
-  echo "--- DB task row ---"
-  sqlite3 "$HUB_DB" "SELECT * FROM tasks WHERE task_id='$TASK_ID';" 2>/dev/null
+  sqlite3 "$HUB_DB" "SELECT status, delivered_at, consumed_at, runtime_submitted_at FROM tasks WHERE task_id='$TASK_ID';"
 fi
 
 note "Stage 8 — get_status to see if child has been reporting in"

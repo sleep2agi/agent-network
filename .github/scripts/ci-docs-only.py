@@ -85,6 +85,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-node-logs-e2e": {"qa-node-logs-e2e"},
     "qa-board673-claude-process-auth": {"qa-board673-claude-process-auth"},
     "qa-create-node-workdir": {"qa-create-node-workdir"},
+    "qa-rfc026-create-node": {"qa-rfc026-create-node"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},
@@ -257,8 +258,8 @@ def verify(root: Path) -> list[str]:
         if job is None:
             bad.append(f"矩阵 job {jid} 不在 qa.yml 里")
             continue
-        suites = ((job.get("strategy") or {}).get("matrix") or {}).get("suite")
-        if not isinstance(suites, list) or not suites:
+        matrix_entries = ((job.get("strategy") or {}).get("matrix") or {}).get("suite")
+        if not isinstance(matrix_entries, list) or not matrix_entries:
             bad.append(f"{jid}: 取不到 matrix.suite 列表")
         for i, st in enumerate(job.get("steps") or []):
             cond = str(st.get("if", ""))

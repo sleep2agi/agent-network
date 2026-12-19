@@ -7,6 +7,11 @@
 # then nvm-sendtask-smoke.sh (owns port 9236 + WORK=/tmp/309-sendtask-work).
 # A failure in either suite fails the wrapper.
 set -uo pipefail
+dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Validate both scripts before starting either Hub.
+sh "$dir/../lib/verify-l1-source.sh" "$dir/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}" || exit 1
+sh "$dir/../lib/verify-l1-source.sh" "$dir/nvm-sendtask-smoke.sh" "${SOURCE_COMMIT:-}" "${NVM_BLOB:-}" || exit 1
+
 TOTAL_FAIL=0
 SUITES=()
 
