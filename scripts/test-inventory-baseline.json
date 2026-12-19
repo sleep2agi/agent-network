@@ -4838,6 +4838,11 @@
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::one failed inbox item does not starve later items in the same snapshot": 1,
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::repeated wakeups for the same drain coalesce into one dirty rerun": 1,
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::retry mode backs off and eventually completes the same drain": 1,
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::a displaced or stopped process cannot poll, repeated start and stop are safe": 1,
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::a missed event while busy gets an immediate drain after ACK, through the normal lane": 1,
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::idle polls ignore an already ACKed row but accept a retry with a new row ID": 1,
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::production keeps Codex reconciliation separate and only advances after ACK": 1,
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::timer and SSE bursts coalesce and drain past the 20-row limit": 1,
   "agent-node/src/runtime/lifecycle-reconcile.test.ts::#1448 reconcilePendingLifecycleRequestsOnConnect::empty pending set → no doorbell replays (steady-state no-op)": 1,
   "agent-node/src/runtime/lifecycle-reconcile.test.ts::#1448 reconcilePendingLifecycleRequestsOnConnect::handler failure → id removed from dedup set so the NEXT connect can retry": 1,
   "agent-node/src/runtime/lifecycle-reconcile.test.ts::#1448 reconcilePendingLifecycleRequestsOnConnect::hub ok:false → warns, replays nothing (no crash)": 1,
@@ -15507,6 +15512,11 @@
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::one failed inbox item does not starve later items in the same snapshot",
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::repeated wakeups for the same drain coalesce into one dirty rerun",
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::retry mode backs off and eventually completes the same drain",
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::a displaced or stopped process cannot poll, repeated start and stop are safe",
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::a missed event while busy gets an immediate drain after ACK, through the normal lane",
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::idle polls ignore an already ACKed row but accept a retry with a new row ID",
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::production keeps Codex reconciliation separate and only advances after ACK",
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::timer and SSE bursts coalesce and drain past the 20-row limit",
   "agent-node/src/runtime/lifecycle-reconcile.test.ts::#1448 reconcilePendingLifecycleRequestsOnConnect::empty pending set → no doorbell replays (steady-state no-op)",
   "agent-node/src/runtime/lifecycle-reconcile.test.ts::#1448 reconcilePendingLifecycleRequestsOnConnect::handler failure → id removed from dedup set so the NEXT connect can retry",
   "agent-node/src/runtime/lifecycle-reconcile.test.ts::#1448 reconcilePendingLifecycleRequestsOnConnect::hub ok:false → warns, replays nothing (no crash)",
@@ -21338,7 +21348,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "236f3388fb399bf1ae81aa771a7fff78b2002b52",
+  "commit": "a15eb2133a04fdafff13e669298f6a14f86cf890",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

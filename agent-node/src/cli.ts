@@ -406,6 +406,7 @@ import {
   opencodeGenerationRefusal,
   opencodeGenerationSupport,
 } from "./runtime/opencode-versions";
+import { createInboxRecovery } from "./runtime/inbox-recovery";
 import { createInboxDrainLane, drainInboxBatch } from "./runtime/inbox-drain-lane";
 import { dispatchV2Batch } from "./runtime/opencode-copresence/v2-progress";
 import { isBenignAckRejection } from "./runtime/inbox-ack";
@@ -3401,12 +3402,18 @@ const getInbox = async () => {
     warnedLegacyHumanInbox = true;
     warn("Hub lacks full-depth human inbox capability; using its legacy first-page ordering. Upgrade the Hub in its normal maintenance window.");
   }
-  return result?.messages || [];
+  const rows = result?.messages || [];
+  if (!inboxRecovery) return rows;
+  const pending = inboxRecovery.pending(rows);
+  debug(`inbox poll: ${pending.length} messages`);
+  return pending;
 };
 const ackMessage = async (id: string) => {
   const alias = await liveAlias();
   try {
-    return await callCommHub("ack_inbox", { alias, message_id: id });
+    const result = await callCommHub("ack_inbox", { alias, message_id: id });
+    if (result?.ok === true) inboxRecovery?.acknowledged(id);
+    return result;
   } catch (e: any) {
     // The row may already be gone because another consumer acknowledged it
     // first (typically the model calling the Hub's own `ack_inbox` MCP tool
@@ -3416,6 +3423,7 @@ const ackMessage = async (id: string) => {
     // messages for hours (2026-11-23 incident).
     if (!isBenignAckRejection(e)) throw e;
     debug(`ack_inbox ${String(id).slice(0, 8)}: already acknowledged (benign)`);
+    inboxRecovery?.acknowledged(id);
     return { ok: true, already_acked: true };
   }
 };
@@ -3671,13 +3679,19 @@ const codexInboxDispatcher = createDetachedInboxDispatcher<any>({
 // existing inbox arbiters and observes durable outbound status after a lost
 // doorbell/reply notification. It never calls think(), turn/start or
 // turn/steer itself, so active-turn ownership remains in the app-server bridge.
+const inboxIntervalMs = resolveCompensationPollMs(
+  fileConfig.flags?.commhubCompensationPollMs ?? process.env.COMMHUB_COMPENSATION_POLL_MS,
+);
+const inboxRecovery = RUNTIME === "codex-app-server" ? null : createInboxRecovery({
+  intervalMs: inboxIntervalMs,
+  suspended: () => sseSupersede.inboxSuspended,
+  wake: scheduleWorkInboxDrain,
+});
+
 const commhubCompensation: CompensationPoller | null = RUNTIME === "codex-app-server"
   ? createCommHubPollCompensator({
       cursorPath: join(NODE_DIR, "commhub-compensation-cursor.json"),
-      intervalMs: resolveCompensationPollMs(
-        fileConfig.flags?.commhubCompensationPollMs
-          ?? process.env.COMMHUB_COMPENSATION_POLL_MS,
-      ),
+      intervalMs: inboxIntervalMs,
       adapters: {
         getInbox,
         listOutbound: async (afterTerminalSeq) => {
@@ -9299,11 +9313,17 @@ async function processInbox() {
     return;
   }
   const messages = await getInbox();
+  if (sseSupersede.inboxSuspended) return;
+  if (RUNTIME === "opencode" && opencodeMode === "copresence"
+    && messages.some((msg: OpenCodeInboxMessage) => msg.type === "message")) {
+    scheduleInformationalInboxDrain();
+  }
   if (!messages.length) {
     v2AdmissionNote = undefined;
     return;
   }
   const processInboxMessage = async (msg: any) => {
+    if (sseSupersede.inboxSuspended) return;
     // #cancel —— 控制消息是一条**指令**，不是任务：绝不能让它进模型回合。
     // 目前只有一种 op：interrupt（停掉当前在跑的那一轮）。
     // 走 inbox 是因为这是 Hub → 节点已经存在的可靠通道（有 ack、有重投、有 SSE）。
@@ -12339,6 +12359,7 @@ try {
   error(`[owner-schedule] startup refused: ${startupError?.message || startupError}`);
   process.exit(1);
 }
+inboxRecovery?.start();
 scheduleWorkInboxDrain();
 scheduleInformationalInboxDrain();
 commhubCompensation?.trigger("startup");
@@ -12617,6 +12638,7 @@ const shutdownAbort = new AbortController();
 const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
+  inboxRecovery?.stop();
   shutdownAbort.abort();
   sseSelfHeal.stop();
   reconnectRegister.cancel();

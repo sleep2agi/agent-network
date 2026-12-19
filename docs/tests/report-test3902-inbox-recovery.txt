@@ -1,0 +1,24 @@
+#3902 — inbox delivery with a silent but connected event stream
+Baseline a15eb213, Docker without external networking, Bun 1.3.14, Node 22.22.2.
+Build the agent-node CLI for Node. Run with a temporary home, synthetic node
+identity, a loopback-only MCP stub and commhubCompensationPollMs=2500.
+Keep exactly one SSE connection open. Do not dispatch any events.
+Return an empty first get_inbox. After 280ms insert 23 distinct inbox rows.
+Return at most 20 per call. For each get_task report an already replied task.
+Remove each row on ack_inbox. Stop after draining or after 10.1s.
+
+Entry                 pending rows at reads     unique ACKs    send_reply    list_tasks
+antigravity-acp base  0                          0 (timeout)      0             0
+antigravity-acp       0,23,3,0                  23               0             0
+opencode-cli          0,23,3,0                  23               0             0
+claude-agent-sdk      0,23,3,0                  23               0             0
+codex-sdk             0,23,3,0                  23               0             0
+
+Each updated entry made 23 get_task calls and 23 ACK attempts. The old
+process remained alive but never read a second time. These are transport
+checks with synthetic terminal tasks, not model or native Windows tests.
+The busy-turn case uses the normal serial drain lane and a deferred turn in
+agent-node/src/runtime/inbox-recovery.test.ts, including coalesced events,
+stale row replay, fresh retry IDs, suspension and cleanup.
+Targeted Bun runs: 100 passed in 12 files and 27 in 6 files (overlap).
+Agent-node TypeScript ratchet: 61 pre-existing diagnostics, no additions.
