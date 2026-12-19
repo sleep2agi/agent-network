@@ -1404,11 +1404,12 @@ const TaskSchema = z.object({
  * `"unreachable"`。少了这一格，「节点说自己不可达」与「Hub 问不到节点」在响应里同形，
  * 而上游可以原样声明那个字面量，所以改名或拆 catch 都不构成判别力。
  */
-function degradedField(h: ReturnType<typeof readNodeHealth>, streamDown = false) {
+function degradedField(h: ReturnType<typeof readNodeHealth>, streamDown?: "node" | "hub") {
   const layers: Array<{ layer: string; label: string; reason: string; origin: "node" | "hub" }> =
     degradedLayers(h?.health).map(({ layer, label, reason, origin }) => ({ layer, label, reason, origin }));
   // #3798 is display-only. Never feed this observation into the task dispatch guard.
-  if (streamDown) layers.push({ layer: "task_sse", label: "任务通道已断开", reason: "sse_disconnected", origin: "hub" });
+  if (streamDown === "hub") layers.push({ layer: "task_sse", label: "任务通道已断开", reason: "sse_disconnected", origin: "hub" });
+  if (streamDown === "node") layers.push({ layer: "task_sse", label: "任务通道重连中", reason: "sse_reconnecting", origin: "node" });
   return layers.length ? { degraded: layers } : {};
 }
 
@@ -1422,10 +1423,14 @@ function taskStreamStatus(networkId: string | null, nodeId: string | null, alias
   if (!networkId || !nodeId || !alias) return null;
   const s = taskStreamTimes(alias, networkId, nodeId);
   if (!s) return null; // No evidence for legacy/polling clients or immediately after a Hub restart.
+  if ("retryUntil" in s) {
+    if (status === "offline" || now >= s.retryUntil) return null;
+    return { down: "node" as const, validUntil: s.retryUntil, fields: undefined };
+  }
   const until = !s.connected && s.disconnectedAt !== null && status !== "offline"
     ? s.disconnectedAt + DAEMON_RECONNECT_GRACE_MS : Infinity;
   return {
-    down: now >= until,
+    down: now >= until ? "hub" as const : undefined,
     validUntil: until > now ? until : Infinity,
     fields: light ? undefined : {
       sse_connected: s.connected,

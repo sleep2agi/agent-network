@@ -154,14 +154,33 @@ function clientKey(sessionName: string, networkId?: string | null): string {
 // #3798. Live connections stay in clients. Only keep two timestamps per
 // drained task stream, never its credentials, endpoint or socket. An alias
 // alone is not an identity, even within one network.
-const drainedStreams = new Map<string, { connectedAt: number; disconnectedAt: number }>();
+type TaskObservation = { connectedAt: number; disconnectedAt: number } | { retryUntil: number };
+const streamObservations = new Map<string, TaskObservation>();
 let streamRevision = 0;
 export function taskStreamVersion(): number { return streamRevision; }
+
+function rememberStream(id: string, observation: TaskObservation) {
+  streamObservations.delete(id);
+  if (streamObservations.size >= 8192) streamObservations.delete(streamObservations.keys().next().value!);
+  streamObservations.set(id, observation);
+}
+
+// Only a fallback before the Hub has witnessed a connection. A stale heartbeat
+// must never replace a live stream or overwrite an actual disconnect time.
+export function reportTaskRetry(alias: string, networkId: string, nodeId: string, retryUntil: number) {
+  const id = JSON.stringify([clientKey(alias, networkId), nodeId]);
+  const last = streamObservations.get(id);
+  if (hasNodeSubscriber(alias, networkId, nodeId) || (last && "connectedAt" in last)) return;
+  rememberStream(id, { retryUntil });
+  streamRevision++;
+}
 
 export function taskStreamTimes(alias: string, networkId: string, nodeId: string) {
   const key = clientKey(alias, networkId);
   const live = clients.get(key)?.find(c => !c.closed && c.node?.nodeId === nodeId)?.node;
-  const last = drainedStreams.get(JSON.stringify([key, nodeId]));
+  const observation = streamObservations.get(JSON.stringify([key, nodeId]));
+  if (!live && observation && "retryUntil" in observation) return observation;
+  const last = observation && "connectedAt" in observation ? observation : undefined;
   if (!live && !last) return null; // Unknown, including after a Hub restart.
   return {
     connected: !!live,
@@ -420,11 +439,11 @@ function noteTaskStream(client: SSEClient, connected: boolean) {
   if (!client.node?.nodeId) return;
   const { alias, networkId } = splitClientKey(client.key);
   streamRevision++;
-  if (!connected && networkId) {
+  if (networkId) {
     const key = JSON.stringify([client.key, client.node.nodeId]);
-    drainedStreams.delete(key);
-    if (drainedStreams.size >= 8192) drainedStreams.delete(drainedStreams.keys().next().value!);
-    drainedStreams.set(key, { connectedAt: client.node.connectedAt, disconnectedAt: Date.now() });
+    const prev = streamObservations.get(key);
+    if (!connected) rememberStream(key, { connectedAt: client.node.connectedAt, disconnectedAt: Date.now() });
+    else if (prev && "retryUntil" in prev) streamObservations.delete(key);
   }
   daemonStreamChanged({ alias, network_id: networkId, node_id: client.node.nodeId }, connected);
 }
@@ -895,7 +914,7 @@ export function __resetSSEClientsForTest(): void {
     for (const c of arr) closeClient(c, "reset-for-test");
   }
   clients.clear();
-  drainedStreams.clear();
+  streamObservations.clear();
   streamRevision++;
   userLastSeen.clear();
   if (livenessSweepTimer) {

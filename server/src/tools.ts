@@ -56,7 +56,7 @@ import { lockNodeAlias } from "./node-token-ownership.js";
 import { clearNodeFromAgentTeams, agentTeamWhoami } from "./agent-teams.js";
 import { parseDbTimestampMs } from "./db-timestamp.js";
 import { z } from "zod/v4";
-import { nodeHealthSchema, normalizeNodeHealth, recordNodeHealth } from "./node-health-store.js";
+import { NODE_HEALTH_TTL_MS, nodeHealthSchema, normalizeNodeHealth, recordNodeHealth } from "./node-health-store.js";
 import { readTokenUsage, reportTokenUsage } from "./node-token-usage.js";
 import { assertNodeHealthy } from "./node-health-guard.js";
 import { noteModelAuthHealth } from "./model-auth-notify.js";
@@ -69,7 +69,7 @@ import { pgUtcTimestamptz } from "./db-adapter.js";
 import { sessionTaskOnDispatch } from "./session-task-on-dispatch.js";
 import { TASK_CONTENT_MAX, sessionTaskPreview } from "./shared/task-content-limit.js";
 import { daemonUnreachable, observeDaemonReport, daemonCreateStatus } from "./daemon-reachability.js";
-import { getSSEStats, hasNodeSubscriber, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent } from "./push.js";
+import { getSSEStats, hasNodeSubscriber, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent, reportTaskRetry } from "./push.js";
 import { deferOfflineIfAnotherCopyConnected } from "./node-identity-conflict.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
 import { pendingInboxCount } from "./inbox-count.js";
@@ -1404,8 +1404,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // Report-only, memory-only; any malformed shape degrades to "not reported"
       // instead of rejecting the whole report (see node-health-store.ts).
       health: nodeHealthSchema,
+      // #3798 Only literal true from the bound node counts. As with codex_login,
+      // keep tools/list small and ignore bad telemetry without failing a heartbeat.
+      sse_retry: z.unknown().optional(),
     },
-    async ({ resume_id, alias, status, task, task_id: activeTaskId, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
+    async ({ resume_id, alias, status, task, task_id: activeTaskId, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, sse_retry: sseRetry, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
       const effectiveNetId = getNetworkId(netId);
       const sessionNetId = effectiveNetId ?? "default";
       if (!callerTokenIsNetwork || !enforceNetworkId) {
@@ -1822,15 +1825,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             hostname: hn ?? null,
             config_snapshot: cfgSnap ?? null,
           });
-          // #3827: a node-scoped SSE subscription is expected only when
-          // the authenticated caller is the daemon itself (as in GET /events).
+          // #3827 / #3798. Only trust a node speaking for itself (as in GET /events).
+          const creatingDaemon = cfgSnap?.role === "host_supervisor" && cfgSnap.daemon_capabilities?.can_create_nodes === true;
+          const retrying = sseRetry === true && status !== "offline";
           if ((upserted.result === "inserted" || upserted.result === "updated")
-              && cfgSnap?.role === "host_supervisor" && cfgSnap.daemon_capabilities?.can_create_nodes === true
+              && (creatingDaemon || retrying)
               && callerTokenIsNetwork && callerTokenId && effectiveNetId) {
             const owner = resolveNodeCaller(callerTokenId);
             if (owner.ok && owner.kind === "node" && owner.nodeId === node_id
                 && owner.networkId === effectiveNetId && owner.alias === effectiveAlias) {
-              observeDaemonReport({ node_id, alias: effectiveAlias, network_id: effectiveNetId },
+              if (retrying) reportTaskRetry(effectiveAlias, effectiveNetId, node_id, Date.now() + NODE_HEALTH_TTL_MS);
+              if (creatingDaemon) observeDaemonReport({ node_id, alias: effectiveAlias, network_id: effectiveNetId },
                 hasNodeSubscriber(effectiveAlias, effectiveNetId, node_id));
             }
           }

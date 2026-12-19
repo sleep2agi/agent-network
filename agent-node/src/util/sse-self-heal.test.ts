@@ -599,6 +599,39 @@ describe("Sleep/wake wall-clock jump + network interface fingerprint monitor", (
 });
 
 describe("Heartbeat reverse-trigger (reportStatus -> wake SSE)", () => {
+  test("#3798 report sustained loss across retries, never startup, recovery or deliberate silence", () => {
+    let now = 0, superseded = false;
+    const ctrl = createSseSelfHealController({
+      hubUrl: "https://hub.example.org", now: () => now, isSuperseded: () => superseded,
+    });
+    try {
+      now += 150_000;
+      expect(ctrl.shouldReportRetry()).toBe(false);
+      ctrl.startMonitor(); // no network interface yet, so no fetch
+      now += 119_999;
+      expect(ctrl.shouldReportRetry()).toBe(false);
+      ctrl.beginAttempt().dispose();
+      now++;
+      expect(ctrl.shouldReportRetry()).toBe(true);
+      const prior = ctrl.beginAttempt();
+      const live = ctrl.beginAttempt();
+      ctrl.markConnected();
+      prior.dispose();
+      now += 180_000;
+      expect(ctrl.isConnected()).toBe(true);
+      expect(ctrl.shouldReportRetry()).toBe(false);
+      live.dispose();
+      expect(ctrl.shouldReportRetry()).toBe(false);
+      now += 120_000;
+      superseded = true;
+      expect(ctrl.shouldReportRetry()).toBe(false);
+      superseded = false;
+      expect(ctrl.shouldReportRetry()).toBe(true);
+      ctrl.stop();
+      expect(ctrl.shouldReportRetry()).toBe(false);
+    } finally { ctrl.stop(); }
+  });
+
   test("wakes SSE when disconnected and sleeping; no-op when connected or superseded", () => {
     const clock = makeClockHarness();
     let superseded = false;
