@@ -1933,3 +1933,86 @@ describe("#6098 Hub Global Provider engineering foundation", () => {
     });
   });
 });
+
+test("guided setup uses the selected revision, provider model and pinned transport for owners only", async () => {
+  const { readHubProviders, setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
+  const api = (id: string) => "/api/providers/" + id + "/guided-setup?network_id=" + netA;
+  const request = { kind: "plan", language: "zh", goal: "Plan a newsletter", revision: 1, model: "test-model" };
+  const actor = { userId: ownerUserId, isNode: false, networkId: netA };
+  const calls: string[] = [];
+  const result = JSON.stringify({ title: "News", steps: ["Research", "Write", "Review"] });
+  let fail: "none" | "secret" | "redirect" | "dns" = "none";
+  setHubProviderProbeTransportForTest({
+    lookup: async () => [{ address: fail === "dns" ? "192.168.1.21" : "93.184.216.34", family: 4 }],
+    request: async args => {
+      calls.push(args.url.href);
+      expect(args.method).toBe("POST");
+      expect(args.servername).toBe(args.url.hostname);
+      expect(args.pinnedAddress.address).toBe("93.184.216.34");
+      expect(args.rejectUnauthorized).toBe(true);
+      const body = JSON.parse(args.body!);
+      expect(body.model).toBe("test-model");
+      expect(body.tools).toBeUndefined();
+      expect(body.stream).toBe(false);
+      expect(args.body!.includes(SECRET_INITIAL) || args.body!.includes(ownerToken)).toBe(false);
+      if (fail === "redirect") return { status: 302, bodyText: SECRET_INITIAL };
+      const text = fail === "secret" ? SECRET_INITIAL : result;
+      if (args.url.pathname.endsWith("/messages")) {
+        expect(args.headers["x-api-key"] === SECRET_INITIAL).toBe(true);
+        return { status: 200, bodyText: JSON.stringify({ content: [{ type: "thinking", text: "hidden" }, { type: "text", text }] }) };
+      }
+      expect(args.headers.Authorization === "Bearer " + SECRET_INITIAL).toBe(true);
+      if (args.url.pathname.endsWith("/responses")) {
+        expect(body.store).toBe(false);
+        return { status: 200, bodyText: JSON.stringify({ output: [{ content: [{ type: "output_text", text }] }] }) };
+      }
+      return { status: 200, bodyText: JSON.stringify({ choices: [{ message: { content: text } }] }) };
+    },
+  });
+  for (const [id, protocol, baseUrl, suffix] of [
+    ["gd-mini", "anthropic-messages", "https://api.minimax.cn/anthropic", "/v1/messages"],
+    ["gd-open", "openai-responses", "https://api.openai.com/v1", "/responses"],
+    ["gd-deep", "openai-chat-completions", "https://api.deepseek.com/v1", "/chat/completions"],
+    ["gd-unknown", "openai-chat-completions", "https://example.test/v1", ""],
+  ]) {
+    const saved = await httpJson("PUT", "/api/providers?network_id=" + netA, ownerToken, {
+      revision: 0, provider: { id, protocol, baseUrl, enabled: true, label: id, models: [request.model], key: SECRET_INITIAL },
+    });
+    expect(saved.status).toBe(200);
+    const res = await httpJson("POST", api(id), ownerToken, request);
+    if (!suffix) { expect(res.status).toBe(409); continue; }
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.body).toEqual({ ok: true, network_id: netA, provider_id: id, revision: 1, model: request.model, text: result });
+    expect(calls.at(-1)).toBe(baseUrl + suffix);
+  }
+  expect(calls).toHaveLength(3);
+  expect(readHubProviders(actor)).not.toHaveProperty("guided_setup_provider_ids");
+  const listed = readHubProviders(actor, false, true);
+  expect(listed.ok && listed.guided_setup_provider_ids?.includes("gd-mini")).toBe(true);
+  expect(listed.ok && listed.guided_setup_provider_ids?.includes("gd-unknown")).toBe(false);
+  expect(readHubProviders({ ...actor, userId: viewerUserId }, false, true)).not.toHaveProperty("guided_setup_provider_ids");
+  for (const token of [null, viewerToken, strangerToken, nodeTokenA]) {
+    expect((await httpJson("POST", api("gd-mini"), token, request)).status).toBeGreaterThanOrEqual(400);
+  }
+  expect((await httpJson("POST", api("gd-open").replace(netA, netB), boundAtokA, request)).status).toBe(403);
+  for (const extra of [{ model: "unlisted" }, { revision: 2 }, { baseUrl: "https://example.test" }, { key: "ignored" },
+    { goal: "sk-not-a-real-key-abcd" }, { kind: "draft", steps: [], previous: [] }]) {
+    expect((await httpJson("POST", api("gd-deep"), ownerToken, { ...request, ...extra })).status).toBeGreaterThanOrEqual(400);
+  }
+  fail = "dns";
+  expect((await httpJson("POST", api("gd-open"), ownerToken, request)).status).toBe(502);
+  expect(calls).toHaveLength(3);
+  for (const failure of ["secret", "redirect"] as const) {
+    fail = failure;
+    const failed = await httpJson("POST", api("gd-deep"), ownerToken, request);
+    expect(failed.status).toBe(502);
+    expect(failed.text.includes(SECRET_INITIAL)).toBe(false);
+  }
+  fail = "none";
+  const draft = await httpJson("POST", api("gd-open"), ownerToken, {
+    ...request, kind: "draft", steps: ["Research", "Write", "Review"], previous: ["My outline"],
+  });
+  expect(draft.status).toBe(200);
+  expect(calls).toHaveLength(6);
+});

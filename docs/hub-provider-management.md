@@ -6,8 +6,40 @@
 `hub_bind` uses the source `id`/`revision` and
 `provider={daemon_node_id,daemon_revision,confirm:true}`. Existing daemon actions
 keep their wire contract. This shares the transport, not the ownership scope.
-Metadata and encrypted
-credentials are not a local client demo and not a model inference proxy.
+The catalog contains redacted metadata. Credentials remain in the Hub vault.
+
+## New-user guide
+
+In the client's first step, choose a saved provider and model or a preset.
+To add a provider, open **Provider management**. To save or rotate a vault
+credential, open **Key vault**. Return to the guide to reload the catalog.
+Users without a key can start with a template and assign the task to an agent.
+
+The guide opts in to `hub_read` with `provider.include_guided_setup=true`.
+For network owners and human Hub admins, `guided_setup_provider_ids` lists
+eligible enabled providers. Use only entries with `credential_present=true`.
+Older Hubs omit the field. The guide can then fill in an endpoint and model,
+but the user must verify the host and supply their own key for a direct call.
+
+On explicit generation, the client sends `POST /api/providers/:id/guided-setup?network_id=…`
+with `kind` (plan or draft), `revision`, `model`, `language` and `goal`.
+Drafts also include `steps` and `previous`. The Hub rechecks access, model and
+revision, resolves the primary endpoint and loads the credential at request
+time. It sends only the guide data to the provider and returns visible text.
+No node is created or rebound. Writing a task remains a separate user action.
+
+The request uses the same exact host allowlist, public-address pinning and
+HTTPS checks as provider tests. The [MiniMax China endpoint](https://platform.minimaxi.com/docs/api-reference/text-anthropic-api)
+uses `api.minimax.cn`. Custom hosts outside the allowlist cannot use the vault
+for generation. Stale revisions or revoked access require reselection.
+
+This uses the current Hub process, proxy and vault. There is no database
+migration or extra environment variable. For rollback, restore the previous
+Hub package. Clients that see no support flag keep offering presets and
+templates. Run the isolated provider engineering HTTP suite to verify all
+three protocols with a simulated upstream.
+
+## Catalog permissions
 
 - `read`: any authenticated network member reads redacted current-network
   metadata, configured models, protocol and revision. Node tokens are refused.

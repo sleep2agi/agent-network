@@ -5831,7 +5831,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         }
         return providerReply(result);
       }
-      if (action === 'hub_read') return providerReply(readHubProviders(human, (provider as any)?.include_secret_refs === true));
+      if (action === 'hub_read') return providerReply(readHubProviders(human, (provider as any)?.include_secret_refs === true, (provider as any)?.include_guided_setup === true));
       if (action === 'hub_put') return providerReply(putHubProvider(human, revision!, provider));
       if (action === 'hub_bind') {
         const selection = provider as { daemon_node_id?: string; daemon_revision?: number; confirm?: boolean } | undefined;

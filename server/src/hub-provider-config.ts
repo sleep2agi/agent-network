@@ -1,4 +1,5 @@
 // #907 / #6098: real network-scoped catalog + connectivity probe + cross-runtime binding/sync ledger; not a Provider proxy.
+import { guideBody, guideText, readGuideRequest } from './guided-setup';
 import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
@@ -315,7 +316,16 @@ function publicRow(networkId: string, stored: Row, exposeRef = false) {
   };
 }
 
-export function readHubProviders(h: Human, exposeRefs = false) {
+function guidedEndpoint(config: Config): URL | null {
+  try {
+    if (!config.enabled || !config.models.length) return null;
+    const base = validateHubProviderProbeBaseUrl(config.baseUrl);
+    const target = new URL(buildProbeEndpoints(config.protocol, config.baseUrl).fallbackUrl);
+    return target.origin === base.origin ? target : null;
+  } catch { return null; }
+}
+
+export function readHubProviders(h: Human, exposeRefs = false, includeGuidedSetup = false) {
   const refusal = auth(h, false); if (refusal) return refusal;
   const rows = db.all<Row>(
     `SELECT revision, config_json, secret_key_ref, updated_at,
@@ -328,7 +338,8 @@ export function readHubProviders(h: Human, exposeRefs = false) {
   const otherSource = db.get<{ cnt: number }>(
     'SELECT COUNT(*) AS cnt FROM providers WHERE network_id=?1 AND enabled=1', h.networkId!);
   const otherCount = Number(otherSource?.cnt ?? 0);
-  const parsed = rows.map(r => JSON.parse(r.config_json) as { enabled?: boolean; models?: string[] });
+  const parsed = rows.map(r => JSON.parse(r.config_json) as Config);
+  const canGuide = includeGuidedSetup && !auth(h, true, true);
   const enabledRows = parsed.filter(c => c.enabled === true);
   const state = rows.length === 0 ? 'unconfigured' as const
     : enabledRows.length === 0 ? 'all_disabled' as const
@@ -357,6 +368,7 @@ export function readHubProviders(h: Human, exposeRefs = false) {
         : '本端点读 hub_provider_configs，此处为空，且 CLI 注册表（providers）也是 0 条 ⇒ 客户端没有任何可选模型；需要管理员先录入第一行。',
     } : {}),
     ...(exposeRefs ? { secret_reference_supported: true } : {}),
+    ...(canGuide ? { guided_setup_provider_ids: parsed.filter(c => guidedEndpoint(c)).map(c => c.id) } : {}),
     providers: rows.map(r => publicRow(h.networkId!, r, exposeRefs)),
   };
 }
@@ -1004,6 +1016,66 @@ function buildProbeEndpoints(protocol: Protocol, baseUrl: string): {
       stream: false,
     }),
   };
+}
+
+const activeGuides = new Set<string>();
+
+// A guided plan/draft only. Use the same pinned HTTPS path and primary protocol
+// as the provider test, without touching its verification state or bindings.
+export async function generateGuide(h: Human, providerId: string, request: Request) {
+  const error = (status: number, code: string) => Response.json({ ok: false, error: code },
+    { status, headers: { 'Cache-Control': 'no-store' } });
+  const deniedAccess = () => error(403, 'provider_access_denied');
+  if (auth(h, true, true)) return deniedAccess();
+  if (!idValid(providerId)) return error(400, 'invalid_hub_provider');
+  const network = h.networkId!;
+  const data = await readGuideRequest(request);
+  if (!data) return error(400, 'invalid_guided_setup');
+  const changed = () => error(409, 'guided_setup_unavailable');
+  const failed = () => error(502, 'guided_setup_failed');
+  const scope = JSON.stringify([network, h.userId]);
+  if (activeGuides.has(scope)) return error(429, 'guided_setup_busy');
+  activeGuides.add(scope);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const saved = row(network, providerId);
+    if (!saved || Number(saved.revision) !== data.revision) return changed();
+    const config = JSON.parse(saved.config_json) as Config;
+    const target = guidedEndpoint(config);
+    if (!target || !config.models.includes(data.model)) return changed();
+    assertSecureTlsEnv();
+    const transport = testProbeTransportOverride;
+    const lookup = transport?.lookup ?? (host => dnsLookup(host, { all: true, verbatim: true }));
+    const checked = await Promise.race([
+      validateProbeTargetUrl(config.baseUrl, lookup),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); }),
+    ]);
+    if (!checked?.ok || request.signal.aborted) return failed();
+    // Access and the selected revision can change while resolving the address.
+    if (auth(h, true, true)) return deniedAccess();
+    if (Number(row(network, providerId)?.revision) !== data.revision) return changed();
+    const key = vaultGet(network, saved.secret_key_ref);
+    if (!key) return changed();
+    const body = guideBody(config.protocol, data);
+    rejectIfSecretLeaked(body, [key, h.rawCredential ?? '']);
+    const upstream = await (transport?.request ?? sendPinnedHttpsRequest)({
+      url: target, method: 'POST', timeoutMs: 32_000, maxResponseBytes: 512 * 1024,
+      headers: { ...buildProbeEndpoints(config.protocol, config.baseUrl).headers(key), 'Content-Type': 'application/json' },
+      body, pinnedAddress: checked.pinnedAddress, lookup: createPinnedProbeLookup(target.hostname, checked.pinnedAddress),
+      servername: target.hostname, rejectUnauthorized: true, minVersion: 'TLSv1.2',
+    });
+    if (upstream.status !== 200 || request.signal.aborted) return failed();
+    const text = guideText(config.protocol, upstream.bodyText, key);
+    if (!text) return failed();
+    return Response.json({ ok: true, network_id: network, provider_id: providerId, revision: data.revision,
+      model: data.model, text }, { headers: { 'Cache-Control': 'no-store' } });
+  } catch {
+    // No upstream messages, URLs, diagnostics, credential references or prompts in errors/logs.
+    return failed();
+  } finally {
+    if (timer) clearTimeout(timer);
+    activeGuides.delete(scope);
+  }
 }
 
 export async function testHubProvider(
