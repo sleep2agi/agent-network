@@ -8655,6 +8655,7 @@ async function resolveAttachmentDescriptorsList(
         cacheDir,
         projectDir,
         nodeId: NODE_ID || undefined,
+        networkId: currentNetworkId() || undefined,
         trustedLocalAttachmentSender,
       });
       if (r.ok) {
