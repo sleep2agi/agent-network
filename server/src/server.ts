@@ -194,7 +194,7 @@ import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js"
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
-import { attachTaskQueues, cancelWaiting, reportTaskQueue } from "./task-queue-receipt.js";
+import { attachTaskQueues, cancelWaiting, reportTaskQueue, retireUnclaimedQueues } from "./task-queue-receipt.js";
 import { prepareReplacement, takeReplacement, type QueueReplacement, type QueueSource } from "./task-queue-replace.js";
 import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { readRulesFileResult, RULES_REQUEST_STALE_MS } from "./rules-file-result.js";
@@ -2422,6 +2422,12 @@ const wsTmuxIntervals = new Map<object, ReturnType<typeof setInterval>>();
 // run as an import side effect — a tool/test importing this module with
 // COMMHUB_DB unset would patrol the production database.
 export function patrolExpiredTasks(): void {
+  try {
+    const retired = retireUnclaimedQueues();
+    if (retired) console.log(`[patrol] retired ${retired} unclaimed queued delivery(s)`);
+  } catch {
+    console.warn("[patrol] unclaimed queue check failed");
+  }
   try {
     const { expired, deferredCount } = patrolPendingTaskExpiry();
     if (deferredCount > 0) {

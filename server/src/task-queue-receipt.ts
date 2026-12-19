@@ -1,5 +1,5 @@
 // A pre-submission receipt must never update the runtime clock or act as an inbox ACK.
-import { db } from "./db.js";
+import { db, logTaskEvent, syncScheduledRunForTask } from "./db.js";
 import { recallTaskRecord } from "./task-recall.js";
 import { resolveNodeCaller } from "./create-node.js";
 import { pushTaskStageEvent } from "./task-stage-push.js";
@@ -46,11 +46,13 @@ function valid(x: Input): boolean {
 }
 
 const active = new Set(["created", "delivered", "acked", "running"]);
+const unclaimedResult = "Hub 确认任务未获开工许可，已退出队列。原消息已保留。";
 export function eligibleQueueTask(t: Task): boolean {
   if (t.runtime_submitted_at || t.consumed_at || t.thread_id || t.turn_id) return false;
   if (active.has(t.status)) return !t.result;
   // The failure reply and the last receipt are separate requests. Only a matching
   // failure may be annotated after the reply wins the race. Text alone never creates evidence.
+  if (t.status === "failed" && t.result === unclaimedResult) return true;
   if (t.status !== "failed" || !t.result?.endsWith("仍未开始")) return false;
   const start = "codex-app-server 错误: 任务 " + t.task_id + " ";
   return t.result.includes(start + "在队列中等待 ") ||
@@ -185,6 +187,57 @@ function claim(t: Task, x: Pick<Input, "ticket" | "inbox_id">) {
       WHERE task_id = ?1 AND inbox_id = ?2 AND ticket = ?3 AND phase_no BETWEEN 0 AND 2`,
     [t.task_id, s.inbox_id, s.ticket]).changes) return refuse(409, "start_not_confirmed");
   return Response.json({ ok: true, start: true });
+}
+
+// A receiver that dies mid-wait cannot send its last receipt. Only a delivery
+// that enrolled in mandatory grants can be retired on the Hub's own evidence.
+// Leave time for the normal terminal reply. Never extend the original TTL.
+function due(q: QueueSnapshot, t: Pick<Task, "expires_at">, now: number) {
+  if (q.guarded !== true || !q.receipt_id || q.outcome) return false;
+  const at = Date.parse(q.phase === "not_started" ? q.reported_at : q.deadline_at);
+  return Math.min(queueTaskExpiry(t), at + 30_000) <= now;
+}
+
+export function retireUnclaimedQueues(now = Date.now()): number {
+  if (db.transactionalFeaturesRefusal) return 0;
+  const rows = db.all<Pick<Task, "task_id" | "network_id" | "expires_at"> & { snapshot: string }>(
+    `SELECT t.task_id,t.network_id,t.expires_at,r.snapshot FROM tasks t
+       JOIN task_queue_receipts r ON r.task_id=t.task_id
+      WHERE t.status IN ('created','delivered','acked','running')
+        AND t.consumed_at IS NULL AND t.runtime_submitted_at IS NULL
+        AND t.thread_id IS NULL AND t.turn_id IS NULL
+        AND r.phase_no BETWEEN 0 AND 3 AND r.snapshot IS NOT NULL`);
+  let retired = 0;
+  for (const row of rows) {
+    if (!row.network_id || !due(JSON.parse(row.snapshot), row, now)) continue;
+    const result = db.transaction(() => {
+      const t = lockTask(row.task_id, row.network_id);
+      if (!t || !active.has(t.status) || !eligibleQueueTask(t)) return;
+      const slot = currentSlot(t);
+      if (!slot || slot.s.phase_no < 0 || slot.s.phase_no > 3 || !due(slot.q, t, now) ||
+          (slot.s.phase_no < 3 && !pending(t, slot.s))) return;
+      const { s, q } = slot;
+      const expired = queueTaskExpiry(t) <= now;
+      const status = expired ? "expired" : "failed";
+      const closed: QueueSnapshot = { ...q, phase: "not_started", reported_at: iso(now),
+        reason: q.reason ?? "timeout", next_update_at: undefined, waiting_ahead: undefined };
+      if (!db.run(`UPDATE task_queue_receipts SET phase_no=3, snapshot=?1
+          WHERE task_id=?2 AND inbox_id=?3 AND ticket=?4 AND phase_no BETWEEN 0 AND 3`,
+        [JSON.stringify(closed), t.task_id, s.inbox_id, s.ticket]).changes) return;
+      db.run("UPDATE tasks SET status=?1, completed_at=datetime('now'), result=?2 WHERE task_id=?3",
+        [status, expired ? "任务在开工前已到期。" : unclaimedResult, t.task_id]);
+      db.run("UPDATE inbox SET acked=1 WHERE id=?1 AND network_id=?2 AND COALESCE(task_id,id)=?3",
+        [s.inbox_id, t.network_id, t.task_id]);
+      syncScheduledRunForTask(t.task_id, t.network_id);
+      logTaskEvent(t.task_id, t.status, status, "patrol", "queue_not_started");
+      return { networkId: t.network_id, taskId: t.task_id, from: t.from_name, to: t.to_name, status, queue: closed };
+    });
+    if (result) {
+      pushTaskStageEvent(result);
+      if (++retired >= 200) break;
+    }
+  }
+  return retired;
 }
 
 /** Call only after the existing recall route's authenticated sender and network checks. */
