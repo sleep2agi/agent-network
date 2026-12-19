@@ -1,0 +1,18 @@
+#1197   Process account in network-scoped node details
+Base 236f3388. Docker, no network, isolated SQLite databases, Bun 1.3.14.
+
+From agent-node/
+  bun test src/os-user.test.ts src/report-status-carries-version.test.ts
+  8 passed. Both report_status paths are wired to the platform identity.
+From server/ (each suite in a fresh process)
+  COMMHUB_DB=/tmp/isolated-resume.db bun test src/report-status-resume-id-handover.test.ts
+  7 passed. A handover retains the account even with stored secret-key names.
+  bun test src/rest-explicit-columns-http.test.ts
+  7 passed. Full detail, legacy null, light omission, unauthenticated 401 and cross-network 403.
+  COMMHUB_DB=/tmp/status.db bun test src/status-alias-resolver-http.test.ts
+  7 passed. Node resolution and light response behavior retained.
+
+Red before fix: both sender checks, the combined handover, and the HTTP field check failed.
+Agent-node typecheck ratchet had no new errors. Comparing the same server dependencies
+before and after with TypeScript 5.9.3 gave 295 existing diagnostics and zero added.
+No live accounts, services or deployment involved.

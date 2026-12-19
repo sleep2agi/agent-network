@@ -41,7 +41,7 @@ const GOLDEN_RESPONSE_KEYS = {
   ],
   statusSession: [
     "resume_id", "alias", "tmux_name", "server", "ip", "hostname", "agent",
-    "project_dir", "version", "status", "task", "output", "progress", "score",
+    "project_dir", "os_user", "version", "status", "task", "output", "progress", "score",
     "cpu_load_1min", "cpu_cores", "mem_total_gb", "mem_used_gb", "mem_avail_gb",
     "disk_total_gb", "disk_used_gb", "disk_avail_gb", "process_rss_bytes",
     "process_rss_mb", "process_cpu_pct", "process_uptime_seconds",
@@ -114,6 +114,9 @@ beforeAll(async () => {
      VALUES ('resume-rest-shape', 'rest-shape-node', 'idle', 'agent-node:codex', 'gpt-shape', ?1, ?2)`,
     [networkId, JSON.stringify({ observed_at: "2026-08-10T02:00:00.000Z", schedules: [] })],
   );
+  db.run("UPDATE sessions SET os_user = ?1 WHERE alias = ?2", ["domain\\runner", "rest-shape-node"]);
+  db.run("INSERT INTO sessions (resume_id, alias, status, project_dir, network_id) VALUES (?1, ?2, 'idle', ?3, ?4)",
+    ["rest-legacy", "legacy-no-user", "/workspace/do-not-infer/project", networkId]);
   db.run(
     `INSERT INTO tasks (task_id, from_name, to_name, status, content, priority, network_id, parent_task_id, meta_json)
      VALUES ('task-rest-shape', 'sender', 'rest-shape-node', 'delivered', 'shape', 'normal', ?1, 'parent-shape', '{"attachment":true}')`,
@@ -185,6 +188,16 @@ describe("#311 REST response projections are stable across future ALTER TABLE", 
     const body = await api(`/api/status?network_id=${networkId}`);
     const row = body.sessions.find((item: any) => item.alias === "rest-shape-node");
     expect(sortedKeys(row)).toEqual(sorted(GOLDEN_RESPONSE_KEYS.statusSession));
+    expect(row.os_user).toBe("domain\\runner");
+    expect(body.sessions.find((s: any) => s.alias === "legacy-no-user").os_user).toBeNull();
+    const light = await api(`/api/status?network_id=${networkId}&light=1`);
+    expect(light.sessions.find((s: any) => s.alias === row.alias)).not.toHaveProperty("os_user");
+    const url = base + `/api/status?network_id=${networkId}&alias=rest-shape-node`;
+    expect((await fetch(url)).status).toBe(401);
+    const { register } = await import("./auth.js");
+    const other = register(`other_shape_${Date.now()}`, "RestShape-Strong-2!", undefined, "other-shape");
+    expect(other.ok).toBe(true);
+    expect((await fetch(url, { headers: { Authorization: `Bearer ${other.token}` } })).status).toBe(403);
     expect(row[INTERNAL_SENTINEL]).toBeUndefined();
     expect(row.external_schedules).toEqual({ observed_at: "2026-08-10T02:00:00.000Z", schedules: [] });
   });

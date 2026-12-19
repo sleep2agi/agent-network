@@ -46,6 +46,7 @@ import { addManualMember, canManageGroup, createDepartmentGroup, getDepartmentGr
 import { DEPARTMENT_SCOPE_DENIED, departmentLeaders, departmentSubtree, headScope, listDepartmentProjectGrants, managedDepartmentIds, membersIn, replaceDepartmentProjectGrants } from "./department-heads.js";
 import { redactMessageRow } from "./redact-tokens.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { reportedOsUser } from "./os-user.js";
 import { parseDbTimestampMs } from "./db-timestamp.js";
 import { buildControllableMap, isLifecycleControllable } from "./node-lifecycle-controllable.js";
 import { resolvePort } from "./resolve-port.js";
@@ -6846,10 +6847,14 @@ return Bun.serve({
       const aliasResolverRead = statusAliasResolverRead(url.searchParams, requestToken(req), req.headers.get("accept"));
       const isLight = url.searchParams.get("light") === "1" || aliasResolverRead;
       const withNodeId = !!nodeIdFilter || aliasResolverRead;
+      // Only authenticated, network-scoped details include process identities.
+      // Visibility belongs in the SQL because the read cache keys on it.
+      const accountColumn = restAuth && (restScope.networkId || restScope.networkIds?.length)
+        ? "os_user" : "NULL AS os_user";
       const params: any[] = [];
       let sql = isLight
         ? `SELECT alias, status, agent, task, server, updated_at, network_id${withNodeId ? ", node_id" : ""} FROM sessions WHERE 1=1`
-        : `SELECT ${SESSION_REST_SELECT} FROM sessions WHERE 1=1`;
+        : `SELECT ${SESSION_REST_SELECT}, ${accountColumn} FROM sessions WHERE 1=1`;
       sql = addAgentNetworkScope(sql, params, restScope, { alias: "alias", nodeId: "node_id" });
       // `?alias=<name>` narrows to that one agent's rows (same projection, same scope). The app's
       // chat info / node detail read the full projection for ONE agent; unfiltered that is every
@@ -7003,6 +7008,7 @@ return Bun.serve({
         } = s;
         return {
           ...publicSession,
+          os_user: reportedOsUser(s.os_user),
           external_schedules: externalSchedules,
           // app#225 follow-up — sqlite INTEGER 0/1 → boolean on the wire.
           // #2211 — one derived word per node: current / outdated / failed / never.
