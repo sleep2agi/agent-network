@@ -14,10 +14,13 @@ type Input = {
 export type QueueSnapshot = {
   version: 1; phase: Phase; queued_at: string; reported_at: string; deadline_at: string;
   guarded?: true; receipt_id?: string;
+  outcome?: "requeued" | "transferred";
+  actions?: ("retry" | "transfer")[];
   next_update_at?: string; waiting_ahead?: number; reason?: Input["reason"];
 };
 type Task = {
   from_node_id: string | null; meta_json: string | null;
+  content: string; requires_response: string; parent_task_id: string | null;
   task_id: string; network_id: string; to_node_id: string | null; from_name: string; to_name: string;
   status: string; runtime_submitted_at?: string; consumed_at?: string; turn_id?: string; thread_id?: string;
   expires_at?: string; result?: string; queue?: QueueSnapshot;
@@ -43,13 +46,33 @@ function valid(x: Input): boolean {
 }
 
 const active = new Set(["created", "delivered", "acked", "running"]);
-function eligible(t: Task): boolean {
+export function eligibleQueueTask(t: Task): boolean {
   if (t.runtime_submitted_at || t.consumed_at || t.thread_id || t.turn_id) return false;
   if (active.has(t.status)) return !t.result;
   // The failure reply and the last receipt are separate requests. Only a matching
   // failure may be annotated after the reply wins the race. Text alone never creates evidence.
-  return t.status === "failed" && !!t.result?.includes("codex-app-server 错误: 任务 " + t.task_id + " 在队列中等待 ")
-    && t.result.endsWith("仍未开始");
+  if (t.status !== "failed" || !t.result?.endsWith("仍未开始")) return false;
+  const start = "codex-app-server 错误: 任务 " + t.task_id + " ";
+  return t.result.includes(start + "在队列中等待 ") ||
+    t.result.endsWith(start + "未进入队列（普通协作队列已满），仍未开始") ||
+    t.result.endsWith(start + "未进入队列（同一发送人已有两条等待请求），仍未开始");
+}
+
+const safeMeta = new Set(["auth_origin", "sender_is_node_owner", "source", "client_request_id"]);
+export function plainRequest(t: Task): boolean {
+  if (!t.content?.trim() || t.parent_task_id || t.requires_response !== "reply" || /^\s*\//.test(t.content)) return false;
+  if (!t.meta_json) return true;
+  try {
+    const m = JSON.parse(t.meta_json);
+    return m && typeof m === "object" && !Array.isArray(m) &&
+      (!m.source || m.source === "dashboard-chat") && Object.keys(m).every(k => safeMeta.has(k));
+  } catch { return false; }
+}
+
+// Only ordinary text may be handed to a different recipient. Reject even
+// legacy inline attachment/secret envelopes without structured metadata.
+export function mayChangeRecipient(t: Task): boolean {
+  return !t.from_node_id && !!t.content && !/(?:\/api\/files\/|\[Agent Network local attachments\]|-----BEGIN (?:\w+ )?PRIVATE KEY-----|Bearer\s+\S+|(?:api[_-]?key|token|password|secret|密钥|密码)\s*[:=：]\s*\S+)/i.test(t.content);
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -62,18 +85,18 @@ function snapshot(x: Input, prior: Slot | null, now: number, deadline: number): 
     version: 1, phase: x.phase, queued_at: iso(start), reported_at: iso(now), deadline_at: iso(end),
     // A public revision protects against stale taps. The private execution ticket is never returned.
     ...((last ? last.guarded : x.guarded) ? { guarded: true, receipt_id: last?.receipt_id ?? crypto.randomUUID() } : {}),
-    ...(next > now && next < end ? { next_update_at: iso(next) } : {}),
+    ...(x.phase !== "not_started" && next > now && next < end ? { next_update_at: iso(next) } : {}),
     ...(x.phase === "not_started" ? { reason: x.reason ?? "timeout" } : { waiting_ahead: x.waiting_ahead }),
   };
 }
 
-function expires(t: Task) {
+export function queueTaskExpiry(t: Pick<Task, "expires_at">) {
   return t.expires_at ? Date.parse(t.expires_at.includes("T") ? t.expires_at : t.expires_at.replace(" ", "T") + "Z") : Infinity;
 }
 
 function writeReceipt(t: Task, x: Input, now: number) {
-  const expiry = expires(t);
-  if (!eligible(t) || (t.status === "failed" && x.phase !== "not_started")
+  const expiry = queueTaskExpiry(t);
+  if (!eligibleQueueTask(t) || (t.status === "failed" && x.phase !== "not_started")
       || !(expiry > now)) return "task_not_waiting";
   const delivery = db.get<{ acked: number }>(
     "SELECT acked FROM inbox WHERE id = ?1 AND network_id = ?2 AND COALESCE(task_id, id) = ?3",
@@ -117,7 +140,7 @@ function lockTask(id: string, networkId: string) {
        FROM tasks WHERE task_id = ?1 AND network_id = ?2` + (db.dialect === "postgres" ? " FOR UPDATE" : ""), id, networkId);
 }
 
-function currentSlot(t: Task) {
+export function currentSlot(t: Task) {
   const s = db.get<Slot>("SELECT * FROM task_queue_receipts WHERE task_id = ?1", t.task_id);
   if (!s?.snapshot || !s.ticket) return null;
   const q = JSON.parse(s.snapshot) as QueueSnapshot;
@@ -155,8 +178,8 @@ function claim(t: Task, x: Pick<Input, "ticket" | "inbox_id">) {
   if (!slot || slot.s.inbox_id !== x.inbox_id || slot.s.ticket !== x.ticket) return refuse(409, "attempt_mismatch");
   const { s, q } = slot;
   const now = Date.now();
-  if (!active.has(t.status) || !(expires(t) > now) || !pending(t, s)) return refuse(409, "delivery_closed");
-  if (!eligible(t) || !(Date.parse(q.deadline_at) > now)) return refuse(409, "start_not_confirmed");
+  if (!active.has(t.status) || !(queueTaskExpiry(t) > now) || !pending(t, s)) return refuse(409, "delivery_closed");
+  if (!eligibleQueueTask(t) || !(Date.parse(q.deadline_at) > now)) return refuse(409, "start_not_confirmed");
   if (s.phase_no !== 4 && !db.run(
     `UPDATE task_queue_receipts SET phase_no = 4
       WHERE task_id = ?1 AND inbox_id = ?2 AND ticket = ?3 AND phase_no BETWEEN 0 AND 2`,
@@ -169,7 +192,7 @@ export function cancelWaiting(taskId: string, networkId: string, revision: strin
   if (db.transactionalFeaturesRefusal) return undefined;
   return db.transaction(() => {
     const t = lockTask(taskId, networkId);
-    if (!t || !active.has(t.status) || !eligible(t) || !(expires(t) > Date.now())) return;
+    if (!t || !active.has(t.status) || !eligibleQueueTask(t) || !(queueTaskExpiry(t) > Date.now())) return;
     if (senderId ? t.from_node_id !== senderId : t.from_node_id || t.from_name !== actor) return;
     const slot = currentSlot(t);
     if (!slot || slot.q.receipt_id !== revision || slot.s.phase_no < 0 || slot.s.phase_no > 2
@@ -214,17 +237,22 @@ export async function reportTaskQueue(req: Request, encodedId: string, tokenId?:
 
 /** Enrich only already-authorized rows. One indexed lookup per page, no work for completed history. */
 export function attachTaskQueues(rows: unknown[]) {
-  const candidates = (rows as Task[]).filter(t => t && eligible(t));
+  const candidates = (rows as Task[]).filter(t => t && eligibleQueueTask(t));
   if (!candidates.length) return;
   const byId = new Map(candidates.map(t => [t.task_id, t]));
   const ids = [...byId.keys()];
   const slots = db.all<Pick<Slot, "task_id" | "snapshot">>(
-    "SELECT task_id, snapshot FROM task_queue_receipts WHERE snapshot IS NOT NULL AND phase_no BETWEEN 0 AND 3 AND task_id IN ("
+    "SELECT task_id, snapshot FROM task_queue_receipts WHERE snapshot IS NOT NULL AND phase_no IN (0, 1, 2, 3, 5) AND task_id IN ("
       + ids.map((_, i) => "?" + (i + 1)).join(",") + ")", ...ids);
   for (const slot of slots) {
     const t = byId.get(slot.task_id);
     if (!t || !slot.snapshot) continue;
     const q: QueueSnapshot = JSON.parse(slot.snapshot);
+    if (t.status === "failed" && q.guarded && q.phase === "not_started" && !q.outcome &&
+        !!t.to_node_id && queueTaskExpiry(t) - Date.now() >= 1000 && plainRequest(t)) {
+      // Endpoint availability only. Authorization, target and receipt are rechecked at confirmation.
+      q.actions = mayChangeRecipient(t) ? ["retry", "transfer"] : ["retry"];
+    }
     if (active.has(t.status) || q.phase === "not_started") t.queue = q;
   }
 }
