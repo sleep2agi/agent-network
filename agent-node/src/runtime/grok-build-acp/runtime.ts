@@ -1,3 +1,4 @@
+import { acpFileCapabilities, type AcpPermissionPolicy } from "../acp-runner/permission-policy";
 import { setActiveAcpTurn, clearActiveAcpTurn, cancelActiveAcpTurn, type ActiveAcpTurn } from "../acp-runner/active-turn";
 import { attachAcpUserReplyText } from "../acp-runner/user-error";
 import { acpPromptStopReason } from "../user-stopped-turn";
@@ -84,6 +85,7 @@ export type AcpMcpServerEntry =
     };
 
 export interface GrokAcpTurnOptions {
+  permissions?: AcpPermissionPolicy;
   prompt: string;
   cwd?: string;
   sessionId?: string;
@@ -354,22 +356,25 @@ interface InitializeResponse {
 const BACKEND_TOOLS_HINT = ["x_keyword_search", "x_user_search", "video_gen", "web_search"];
 
 export function buildAcpInitParams(opts: {
+  permissions?: AcpPermissionPolicy;
   protocolVersion?: number | string;
   backendToolsHintEnabled: boolean;
 }): Record<string, unknown> {
+  // Never request extra backend tools on a restricted node.
+  const sendHint = opts.backendToolsHintEnabled && !opts.permissions?.tools && opts.permissions?.autoApprove !== false;
   const backendToolsHint = BACKEND_TOOLS_HINT;
   return {
     protocolVersion: opts.protocolVersion ?? "1",
     clientCapabilities: {
-      fs: { readTextFile: true, writeTextFile: true },
+      fs: acpFileCapabilities(opts.permissions),
       // Only advertise capabilities implemented by GrokAcpClient.
       // Claiming terminal support lets Grok send terminal/* client
       // requests, which this adapter cannot satisfy and can surface as
       // generic ACP -32603 internal errors.
       terminal: false,
-      ...(opts.backendToolsHintEnabled ? { _meta: { "x.ai/requestedBackendTools": backendToolsHint } } : {}),
+      ...(sendHint ? { _meta: { "x.ai/requestedBackendTools": backendToolsHint } } : {}),
     },
-    ...(opts.backendToolsHintEnabled ? { _meta: { "x.ai/requestedBackendTools": backendToolsHint } } : {}),
+    ...(sendHint ? { _meta: { "x.ai/requestedBackendTools": backendToolsHint } } : {}),
   };
 }
 
@@ -468,6 +473,7 @@ async function runGrokAcpTurnCore(
         protocolVersion: opts.protocolVersion,
         authMethodPreference: opts.authMethodPreference,
         backendToolsHintEnabled: _hintEnabled,
+        permissions: opts.permissions,
         env: childEnv,
       })
     : "";
@@ -483,7 +489,7 @@ async function runGrokAcpTurnCore(
         ? "fallback"
         : warmLookup?.reason ?? "no_entry";
   const reusedWarm = warmEntry !== null;
-  const client = warmEntry ? warmEntry.client : new GrokAcpClient(opts.runtimeLabel ?? "grok");
+  const client = warmEntry ? warmEntry.client : new GrokAcpClient(opts.runtimeLabel ?? "grok", opts.permissions);
   warm?.trackInFlight(client);
 
   let clientExited = false;
@@ -665,6 +671,7 @@ async function runGrokAcpTurnCore(
       const initParams: Record<string, unknown> = buildAcpInitParams({
         protocolVersion: opts.protocolVersion,
         backendToolsHintEnabled: _hintEnabled,
+        permissions: opts.permissions,
       });
       // #261 P1 redirect (2026-06-28) — handshake (initialize / authenticate
       // / session/new|load) now uses `handshakeTimeoutMs` (default 45s),

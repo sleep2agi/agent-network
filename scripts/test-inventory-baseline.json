@@ -4394,6 +4394,11 @@
   "agent-node/src/runtime/grok-build-acp/hot-model-switch.test.ts::#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals::degrades gracefully when older grok returns -32601 on session/set_model or session/set_config_option": 1,
   "agent-node/src/runtime/grok-build-acp/hot-model-switch.test.ts::#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals::fails closed on unknown model (-32602) and emits honest 402 exhausted balance signal without retrying": 1,
   "agent-node/src/runtime/grok-build-acp/hot-model-switch.test.ts::#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals::hot-switches model & config option in-place on the same warm child while reporting catalog + usage": 1,
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::client file capabilities and warm reuse respect the effective tool policy": 1,
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::missing, ambiguous and persistent permission options never produce a grant": 1,
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::omitted and unrestricted tool sets differ from malformed or partial lists": 1,
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::read-only ACP denies execute requests and a direct file write over stdio": 1,
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::the explicit list and the approval flag both apply to every request": 1,
   "agent-node/src/runtime/grok-build-acp/resume-hint.test.ts::buildResumeHint::content with triple-backticks is defanged (prevents code-fence injection from resumed task body)": 1,
   "agent-node/src/runtime/grok-build-acp/resume-hint.test.ts::buildResumeHint::hint avoids to-do framing — would push the LLM into reprocessing": 1,
   "agent-node/src/runtime/grok-build-acp/resume-hint.test.ts::buildResumeHint::hint mentions server-side dedup as a safety net but tells the LLM not to rely on it": 1,
@@ -15072,6 +15077,11 @@
   "agent-node/src/runtime/grok-build-acp/hot-model-switch.test.ts::#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals::degrades gracefully when older grok returns -32601 on session/set_model or session/set_config_option",
   "agent-node/src/runtime/grok-build-acp/hot-model-switch.test.ts::#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals::fails closed on unknown model (-32602) and emits honest 402 exhausted balance signal without retrying",
   "agent-node/src/runtime/grok-build-acp/hot-model-switch.test.ts::#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals::hot-switches model & config option in-place on the same warm child while reporting catalog + usage",
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::client file capabilities and warm reuse respect the effective tool policy",
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::missing, ambiguous and persistent permission options never produce a grant",
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::omitted and unrestricted tool sets differ from malformed or partial lists",
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::read-only ACP denies execute requests and a direct file write over stdio",
+  "agent-node/src/runtime/grok-build-acp/permission-policy.test.ts::the explicit list and the approval flag both apply to every request",
   "agent-node/src/runtime/grok-build-acp/resume-hint.test.ts::buildResumeHint::content with triple-backticks is defanged (prevents code-fence injection from resumed task body)",
   "agent-node/src/runtime/grok-build-acp/resume-hint.test.ts::buildResumeHint::hint avoids to-do framing — would push the LLM into reprocessing",
   "agent-node/src/runtime/grok-build-acp/resume-hint.test.ts::buildResumeHint::hint mentions server-side dedup as a safety net but tells the LLM not to rely on it",
@@ -21356,7 +21366,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "1d3465f08e18cf651611ca4e5f0f6b8dc5404016",
+  "commit": "6a789c75bbada19ac3b660dbc8ac786d61bf0c06",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

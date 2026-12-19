@@ -1,3 +1,4 @@
+import type { AcpPermissionPolicy } from "../acp-runner/permission-policy";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import type { GrokAcpClient } from "./client";
@@ -60,6 +61,7 @@ export interface AcpWarmSessionManagerOptions {
 }
 
 export interface AcpWarmContextParams {
+  permissions?: AcpPermissionPolicy;
   binary: string;
   argv: readonly string[];
   cwd?: string;
@@ -136,6 +138,7 @@ export function computeAcpWarmContextKey(params: AcpWarmContextParams): string {
     ? ["agent", "stdio"]
     : params.argv;
 
+  if (params.permissions) feed("permissions", JSON.stringify(params.permissions));
   feed("binary", params.binary);
   feed("argv", JSON.stringify(effectiveArgv));
   feed("cwd", resolve(params.cwd ?? process.cwd()));

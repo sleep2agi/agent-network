@@ -1,0 +1,19 @@
+Grok ACP client permissions, #2053
+
+Run all tests in src/runtime/grok-build-acp/permission-policy.test.ts and the
+client, runtime, hot-model-switch and Antigravity runtime + warm-session
+regressions from agent-node with bun test. 55 pass, 306 assertions.
+The stdio test uses a synthetic child with no provider access. It asks for
+execute and direct file write, then reads the original content. No command
+from a model is run. The helper tests cover disabled approvals, explicit
+empty lists, unknown kinds, ambiguous choices and warm session separation.
+
+Additional isolated smoke (network off except loopback, Node 22, bundled
+agent-node, fake Hub, fake Grok stdio): with Read/Grep/Glob and
+dangerouslySkipPermissions=false the original sent writeTextFile=true
+and returned allow-once. With the patch it advertised read=true/write=false
+and selected reject_once. Both sent one reply and one ACK. This checks
+the actual file config -> CLI -> session path. No real API key or user data.
+
+Scope: the ACP client only governs requests sent through it. A vendor's
+internal execution is outside this boundary. Use OS isolation for that.

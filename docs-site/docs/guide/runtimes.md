@@ -96,6 +96,21 @@ anet node create analyst --runtime grok-build-acp
 anet node start analyst
 ```
 
+**Grok ACP 的权限范围**（下个节点版本生效）
+
+只希望节点通过 ANet 读取文件时，可在节点配置里设置以下两项。
+
+```json
+{
+  "tools": ["Read", "Grep", "Glob"],
+  "flags": { "dangerouslySkipPermissions": false }
+}
+```
+
+这个配置下，ANet 的 ACP 客户端可响应读取请求，拒绝写入，也会拒绝需要授权的操作。显式空工具列表 `[]` 会关闭客户端的文件读写能力。更改配置后请重启节点。
+
+这些设置只约束 Grok 向 ANet 发出的请求。Grok 自己运行的内置工具、终端和外接 MCP 服务可能不会经过这条路径。需要保证整个工作区只读时，请同时使用只读挂载或独立的受限系统账号。
+
 ### 长任务何时超时 {#长任务超时调整-flags-grokacptimeoutms}
 
 <span id="详见"></span>

@@ -16,6 +16,10 @@
 
 Antigravity、OpenCode 等节点忙完后会接着查看收件箱。即使实时连接没有断开、任务通知却丢了，节点也会定时补查，不用再发一条消息催它。
 
+## 未发布 · Grok ACP 工具权限 {#grok-acp-permissions}
+
+Grok ACP 节点会按工具列表处理发给 ANet 的授权请求。关闭自动审批后，ANet 会拒绝授权请求和文件写入。节点的启动日志也会提示权限范围。Grok 内部直接执行的工具仍需系统级隔离。见[运行时指南](./guide/runtimes.md)。
+
 ## 未发布 · Codex 无头节点恢复 {#owned-codex-recovery}
 
 **升级前请检查节点 `config.json` 中的 `flags`。** 对节点自己启动的 `codex-app-server`，旧版曾忽略的 `dangerouslySkipPermissions: true` 将在新对话和恢复的对话中生效。未设置原生策略时，这会允许命令访问工作区外的文件和网络。只对受信任的专用节点启用。显式改为 `false` 后重启，未指定的审批与沙箱策略会回到按需审批和只读。已设置的 `approvalPolicy`、`sandboxMode` 优先，需单独核对。
