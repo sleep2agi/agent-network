@@ -116,7 +116,7 @@ export function createNodeSessionControlBridge(deps: {
         forkRegistered = b;
       }
       registered = b; return true;
-    } catch { deps.warn("[session-control] registration unavailable; no session action taken"); return false; }
+    } catch { deps.warn("[session-control] 会话控制暂时不可用，本次未执行会话操作。节点注册状态请查看 [heartbeat] 记录"); return false; }
   }
   async function process() {
     for (let n = 0; n < 8; n++) {

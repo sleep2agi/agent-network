@@ -1,3 +1,4 @@
+import { daemonUnreachable } from "./daemon-reachability.js";
 import { db } from "./db";
 import { resolveToken, getUserNetworkRole } from "./auth";
 import { canSeeAgent } from "./agent-access";
@@ -72,6 +73,7 @@ function storedPermissions(tokenId: string, userId: string, selection: SourceSel
   // A reported host role is necessary, not proof of Server or local ownership.
   const runtimes = snap.daemon_capabilities?.runtimes_supported;
   if (snap.role !== "host_supervisor" || snap.daemon_capabilities?.can_create_nodes === false
+    || daemonUnreachable(daemon, snap.daemon_capabilities?.can_create_nodes)
     || (Array.isArray(runtimes) && !runtimes.includes("opencode-cli"))) return fail("daemon_cannot_create_nodes");
   const flags = readOpencodeSnapshotFlags(source.config_snapshot);
   if (!isOpenCodeV2CopresenceRuntime(source.runtime, flags.opencodeGeneration, flags.opencodeMode)

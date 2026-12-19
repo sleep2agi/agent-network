@@ -1,0 +1,19 @@
+test812 private tmux fixtures (#861)
+Tested commit f79461e82e09718b65a3e61af4ceedf051ec8849
+run.sh blob c784ecdda81cbcade5e4bea1465462b18e22950c
+
+Docker build used git archive of that commit, the test812 Dockerfile,
+TEST812_SOURCE_COMMIT and RUNSH_BLOB above. Ran with --init --network none.
+The QA list includes tests/test812-tmux-target-semantics/ via qa.l1 (#3191).
+
+Default suite L0-L6 PASS. Removing '=' restored the incorrect prefix hit.
+Isolation exercises in a separate disposable container
+  1. Start a separate session on a private socket. Set TMUX and TMUX_PANE
+     to this neighbor, then run two copies of the suite concurrently.
+     Both pass. The original neighbor pane PID remains unchanged.
+  2. A PATH wrapper sends TERM to the test shell immediately after the
+     first new-session succeeds. Exit 143. The neighbor PID is unchanged.
+  3. Remove '=' from the capture-pane target in the container's document.
+     L3 fails on the stale prefix match, as expected. The PID is unchanged.
+All three runs leave only the neighbor socket and no fixture directories.
+No default server, host session or live node was used.

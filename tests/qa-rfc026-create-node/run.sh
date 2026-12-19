@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # RFC-026 P1 create-node + host-daemon e2e.
-# M3 milestone: A + B + C + D + E + F + G + K LIVE. H/I/J Phase 0
-# stubs (timing/multi-daemon setup, follow-up commit).
+# Scenario J (crash/reaper timing) remains a separate follow-up.
 
 set -uo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -695,9 +694,9 @@ note "A.nvm — issue #301 PATH fix真验 (isolated daemon identity, no race; co
 SYS_NODE=$(realpath -e "$(which node 2>/dev/null)" 2>/dev/null || echo "")
 AGENT_NODE_BIN=$(realpath -e "$(which agent-node 2>/dev/null)" 2>/dev/null || echo "")
 if [[ -z "$SYS_NODE" ]] || ! [[ "$SYS_NODE" =~ ^(/usr/local/sbin|/usr/local/bin|/usr/sbin|/usr/bin|/sbin|/bin)/ ]]; then
-  stub "A.nvm" "system node not in SAFE_PATH or missing — nvm-sim setup needs repositioning, skipping"
+  bad "A.nvm: system node not in SAFE_PATH or missing"
 elif [[ -z "$AGENT_NODE_BIN" ]]; then
-  stub "A.nvm" "agent-node binary missing — skipping"
+  bad "A.nvm: agent-node binary missing"
 else
   # Stage nvm-sim: MOVE node out of SAFE_PATH so SAFE_PATH lookup of
   # `node` fails (faithful nvm). cleanup trap restores node so any
@@ -812,7 +811,7 @@ kill "$HUB_PID"     2>/dev/null || true
 
 printf "\n────────────────────────────────────────────\n"
 printf "RFC-026 P1/P2 e2e — PASS=%d FAIL=%d SKIP=%d\n" "$PASS" "$FAIL" "$SKIP"
-printf "M3 milestone: A/B/C/D/E/F/G/H/K live + J stubbed (Phase 3)\n"
+printf "M3 milestone: A/B/C/D/E/F/G/H/I/K live + J stubbed (Phase 3)\n"
 printf "issue #338 §① / RFC-026 §5 P2 multi-daemon scenario H — live\n"
 printf "────────────────────────────────────────────\n"
 [[ "$FAIL" -eq 0 ]]

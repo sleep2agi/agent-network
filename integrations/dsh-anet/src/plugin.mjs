@@ -15,7 +15,7 @@ import { listNodeFiles, readNodeFile } from "./node-files.mjs";
 import { applyDshConfigUpdate } from "./config-apply.mjs";
 import { commhubToolSpecs } from "./tools.mjs";
 import { summarizeTurn, turnFailure } from "./turn.mjs";
-import { findNodeBySession, loadNodes, newSessionId, normalizeNode, registryPath, saveNodes, validateNode } from "./nodes.mjs";
+import { findNodeBySession, loadNodes, newSessionId, normalizeNode, publicNode as nodeSummary, registryPath, saveNodes, validateNode } from "./nodes.mjs";
 import { startConfigServer } from "./ui-server.mjs";
 
 export { summarizeTurn } from "./turn.mjs";
@@ -142,13 +142,8 @@ export function apply(ctx, config) {
   }
 
   function publicNode(node) {
-    return {
-      id: node.id, nodeId: node.nodeId || null, name: node.name, hub: node.hub, networkId: node.networkId, token: node.token,
-      projectDir: node.projectDir, sessionId: node.sessionId, provider: node.provider || null, model: node.model || null,
-      createdAt: node.createdAt,
-      status: runtimes.has(node.id) ? runtimes.get(node.id).status : "stopped",
-      lastError: runtimes.get(node.id)?.lastError ?? null,
-    };
+    const runtime = runtimes.get(node.id);
+    return nodeSummary(node, runtime?.startupFailure ?? runtime?.loop.health);
   }
 
   function stopNode(id) {
@@ -166,8 +161,7 @@ export function apply(ctx, config) {
     const runtime = {
       node,
       client,
-      status: "starting",
-      lastError: null,
+      startupFailure: null,
       model: node.model || fallback.model,
       provider: node.provider || fallback.provider,
     };
@@ -201,9 +195,12 @@ export function apply(ctx, config) {
     });
     runtime.loop = loop;
     runtimes.set(node.id, runtime);
-    loop.start().then(() => { runtime.status = "running"; log(`node ${node.name} connected to ${node.hub}`); },
-      (error) => { runtime.status = "error"; runtime.lastError = error?.message ?? String(error); log(`node ${node.name} failed: ${runtime.lastError}`); });
-    log(`node ${node.name} started → ${node.hub}${node.nodeId ? ` (node_id=${node.nodeId})` : ""}`);
+    // start() schedules retries even if its initial heartbeat failed.
+    // Only the loop can report whether this particular node is connected.
+    void loop.start().catch(() => {
+      runtime.startupFailure = { status: "error", lastError: "Node startup failed" };
+      log(`node ${node.name} failed to start`);
+    });
   }
 
   function restartAll() {

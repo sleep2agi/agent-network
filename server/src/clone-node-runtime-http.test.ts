@@ -1,3 +1,4 @@
+import { DAEMON_RECONNECT_GRACE_MS, observeDaemonReport } from "./daemon-reachability.js";
 // #5891 — Real Hub HTTP/MCP end-to-end test:
 // When a daemon-created claude-agent-sdk child calls report_status with
 // agent="agent-node:claude" (no config_snapshot.runtime), Hub stores
@@ -110,7 +111,7 @@ test("real Hub: report_status(agent='agent-node:claude') stores nodes.runtime='c
   ) as { status: string; child_node_id: string | null; runtime: string } | null;
   expect(finalized).toEqual({ status: "succeeded", child_node_id: srcNodeId, runtime: "claude-agent-sdk" });
 
-  const cloned = await mcp(owner.token, "clone_node", {
+  const clone = () => mcp(owner.token, "clone_node", {
     source_node_id: srcNodeId,
     daemon_node_id: daemonNodeId,
     name: "rt-claude-copy",
@@ -119,6 +120,15 @@ test("real Hub: report_status(agent='agent-node:claude') stores nodes.runtime='c
     workdir_policy: "new_empty",
     network_id: owner.network_id,
   });
+  const daemon = { alias: daemonAlias, node_id: daemonNodeId, network_id: owner.network_id };
+  observeDaemonReport(daemon, false, performance.now() - DAEMON_RECONNECT_GRACE_MS);
+  try {
+    expect(await clone()).toMatchObject({ ok: false, error: "daemon_unreachable", daemon_node_id: daemonNodeId });
+    expect(db.get("SELECT request_id FROM node_create_requests WHERE child_name='rt-claude-copy'")).toBeFalsy();
+  } finally {
+    observeDaemonReport(daemon, true);
+  }
+  const cloned = await clone();
   expect(cloned.ok).toBe(true);
   expect(typeof cloned.request_id).toBe("string");
 

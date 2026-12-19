@@ -177,6 +177,7 @@ import {
   discoverOpencodeForbiddenRoots,
   resolveAcceptedOpencodePackageBinaryFromPath,
   validateOpencodePackageBinary,
+  isolatedV2Retry,
 } from "../src/opencode-package-binary";
 import {
   assertOpencodeNodeStateUntracked,
@@ -2515,6 +2516,12 @@ async function startOpencodeCopresenceOrchestration(nodeId: string, hubOverride?
       attachScript, bridgeLog, nodeLogDir, bridgeAlive,
       waitedSeconds: COPRESENCE_START_WAIT_S, logTail, paneTail,
     })) console.error(line);
+    // The bridge runs behind tmux. Surface the same verified retry in the
+    // parent terminal even when the pane vanished before capture.
+    if (!bridgeAlive && opencodeGenerationOfConfig(profile) === "v2" && /Incompatible OpenCode v2 runtime/.test(logTail)) {
+      const retry = isolatedV2Retry(homedir(), process.env.PATH ?? "", discoverOpencodeForbiddenRoots(), resolved.id);
+      if (retry) console.error(`[anet] ${retry}`);
+    }
     process.exit(1);
   }
 
@@ -4563,7 +4570,7 @@ function resolveGrokAgentNodeLaunchPlan(): AgentNodeLaunchPlan {
 
 /** #543 — exact package/version gate for a non-V1 OpenCode generation (V2
  *  preview): same trust boundary as checkOpencodePin, other package row. */
-function checkOpencodeGenerationBinary(generation: "v2"):
+function checkOpencodeGenerationBinary(generation: "v2", nodeId?: string):
   | ({ ok: true } & OpencodeLaunchIdentity)
   | { ok: false; hint: string } {
   const support = opencodeGenerationSupport(generation);
@@ -4588,6 +4595,8 @@ function checkOpencodeGenerationBinary(generation: "v2"):
     }
     return { ok: true, binary, version };
   } catch (e: any) {
+    const retry = isolatedV2Retry(homedir(), process.env.PATH ?? "", forbiddenRoots, nodeId);
+    if (retry) return { ok: false, hint: retry };
     return {
       ok: false,
       hint: `Expected trusted ${support.packageName}@${support.pin}; ${e?.message || e}\n  → Install exact: ${opencodeGenerationInstallCommand(generation)}` +
@@ -4637,7 +4646,7 @@ function assertStartCompatibility(runtime: RuntimeName, profile?: Profile, nodeI
       console.warn(`[anet] ⚠ OpenCode v2 co-presence PREVIEW (shared Server ${profile.opencodeSharedServerUrl}): every local tool is enabled (flags.opencodeUnsafeTools=true); trusted tasks only.`);
       opencodeLaunchIdentity = null;
     } else {
-      const check = checkOpencodeGenerationBinary("v2");
+      const check = checkOpencodeGenerationBinary("v2", nodeId);
       if (!check.ok) {
         console.error(`[anet] Incompatible OpenCode v2 runtime.`);
         console.error(`[anet] ${check.hint}`);

@@ -2,6 +2,7 @@
 // reconnect/backoff, inbox drain, exactly-once reply per task id.
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { setTimeout as backoffDelay } from "node:timers/promises";
 
 export const REPLY_MAX_CHARS = 10_000; // hub send_reply text limit
 
@@ -14,6 +15,16 @@ export function truncateReply(text) {
 
 const isTerminalAlready = (err) => /reply_task_terminal|already terminal/i.test(String(err?.message ?? err));
 const isReplyTargetGone = (err) => /reply_target_unresolved|task not found|message not found/i.test(String(err?.message ?? err));
+
+// Only report transport codes to the settings UI, never raw errors, URLs
+// or response bodies. A retryable error on one link does not clear the other.
+function channelError(channel, error) {
+  const code = error?.cause?.code ?? error?.code;
+  const detail = error?.name === "TimeoutError" ? "timeout"
+    : Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? `HTTP ${error.status}`
+    : typeof code === "string" && /^(?:E[A-Z]+|UND_ERR_[A-Z_]+|CERT_[A-Z_]+|ERR_TLS_[A-Z_]+)$/.test(code) && code.length <= 64 ? code : "";
+  return detail ? `${channel} failed (${detail})` : `${channel} failed`;
+}
 
 /**
  * @param {{client: ReturnType<import('./hub-client.mjs').createHubClient>, alias: string,
@@ -34,7 +45,24 @@ export function createCommhubNode(opts) {
   const turnTimeoutMs = opts.turnTimeoutMs ?? 30 * 60_000;
   const backoff = opts.backoff ?? { initialMs: 1_000, maxMs: 30_000 };
   let stopped = true;
-  let sseAbort = null;
+  let lifecycle = null;
+  // As in #4078, undefined is pending, null is healthy, a string is a failure.
+  let heartbeatError, streamError;
+  let heartbeatIssued = 0, heartbeatApplied = 0;
+  /** @type {Readonly<{status: "stopped" | "starting" | "running" | "degraded" | "error", lastError: string | null}>} */
+  let health = Object.freeze({ status: "stopped", lastError: null });
+
+  function updateHealth() {
+    const links = [heartbeatError, streamError];
+    const lastError = stopped ? null : links.filter(Boolean).join("; ") || null;
+    const status = stopped ? "stopped"
+      : lastError ? (links.includes(null) ? "degraded" : "error")
+      : links.every(link => link === null) ? "running" : "starting";
+    if (status === health.status && lastError === health.lastError) return;
+    health = Object.freeze({ status, lastError });
+    log(`Hub ${alias}: ${status}${lastError ? " — " + lastError : ""}`);
+  }
+
   let timers = [];
   let draining = null;
   let drainAgain = false;
@@ -46,34 +74,45 @@ export function createCommhubNode(opts) {
   let rulesQueue = Promise.resolve();
   const stats = { connects: 0, drains: 0, replies: 0, failures: 0, configUpdates: 0, fileRequests: 0 };
 
-  const heartbeat = (next, task) => {
+  const heartbeat = async (next, task) => {
+    const run = lifecycle;
+    const attempt = ++heartbeatIssued;
     if (next) status = next;
     currentTask = task;
-    return client.call("report_status", {
-      resume_id: resumeId,
-      alias,
-      status,
-      ...(task ? { task: task.slice(0, 200) } : {}),
-      agent: "dsh",
-      hostname: hostname(),
-      project_dir: opts.projectDir ?? process.cwd(),
-      version: opts.version ?? "dsh-commhub",
-      ...(opts.nodeId ? { node_id: opts.nodeId } : {}),
-      ...(opts.sessionId ? { session_id: opts.sessionId } : {}),
-      ...(opts.configPath ? { config_path: opts.configPath } : {}),
-      ...(currentModel ? { model: currentModel } : {}),
-      config_snapshot: {
-        runtime: "dsh",
-        provider: currentProvider ?? null,
-        model: currentModel ?? null,
+    let failure = null;
+    try {
+      await client.call("report_status", {
+        resume_id: resumeId,
+        alias,
+        status,
+        ...(task ? { task: task.slice(0, 200) } : {}),
+        agent: "dsh",
+        hostname: hostname(),
         project_dir: opts.projectDir ?? process.cwd(),
-        config_update_capable: typeof opts.onConfigUpdate === "function",
-        restart_supervised: typeof opts.onConfigUpdate === "function",
-        systemd_supervision: "unknown",
-        dsh_hot_model_capable: typeof opts.onConfigUpdate === "function",
-      },
-      ...(typeof opts.onRulesFileRequest === "function" ? { files_capable: true } : {}),
-    }).catch((e) => log(`report_status failed: ${e.message}`));
+        version: opts.version ?? "dsh-commhub",
+        ...(opts.nodeId ? { node_id: opts.nodeId } : {}),
+        ...(opts.sessionId ? { session_id: opts.sessionId } : {}),
+        ...(opts.configPath ? { config_path: opts.configPath } : {}),
+        ...(currentModel ? { model: currentModel } : {}),
+        config_snapshot: {
+          runtime: "dsh",
+          provider: currentProvider ?? null,
+          model: currentModel ?? null,
+          project_dir: opts.projectDir ?? process.cwd(),
+          config_update_capable: typeof opts.onConfigUpdate === "function",
+          restart_supervised: typeof opts.onConfigUpdate === "function",
+          systemd_supervision: "unknown",
+          dsh_hot_model_capable: typeof opts.onConfigUpdate === "function",
+        },
+        ...(typeof opts.onRulesFileRequest === "function" ? { files_capable: true } : {}),
+      });
+    } catch (error) {
+      failure = channelError("report_status", error);
+    }
+    if (run?.signal.aborted || next === "offline" || attempt <= heartbeatApplied) return;
+    heartbeatApplied = attempt;
+    heartbeatError = failure;
+    updateHealth();
   };
 
   async function sendReply(id, text, replyStatus) {
@@ -215,17 +254,20 @@ export function createCommhubNode(opts) {
     rulesQueue = rulesQueue.then(handleRulesFileRequest).catch((e) => log(`rules/file request failed: ${e.message}`));
   }
 
-  async function sseLoop() {
+  async function sseLoop(signal) {
     let delay = backoff.initialMs;
-    while (!stopped) {
-      sseAbort = new AbortController();
+    while (!signal.aborted) {
+      let failure = "SSE stream ended";
       try {
-        for await (const ev of client.events(alias, sseAbort.signal)) {
+        for await (const ev of client.events(alias, signal)) {
+          if (signal.aborted) return;
           if (ev.type === "connected") {
+            streamError = null;
+            updateHealth();
             stats.connects++;
             delay = backoff.initialMs;
             log(stats.connects === 1 ? "SSE connected" : "SSE reconnected; re-registering and draining");
-            if (stats.connects > 1) void heartbeat();
+            if (stats.connects > 1 || heartbeatError) void heartbeat(undefined, currentTask);
             void drain();
             void queueConfigUpdate();
             void queueRulesFileRequest();
@@ -237,13 +279,18 @@ export function createCommhubNode(opts) {
             void queueRulesFileRequest();
           }
         }
-        if (!stopped) log("SSE stream ended");
-      } catch (e) {
-        if (stopped) return;
-        log(`SSE error: ${e.message}`);
+      } catch (error) {
+        failure = channelError("SSE", error);
       }
-      if (stopped) return;
-      await new Promise((r) => { const t = setTimeout(r, delay); timers.push(t); });
+      if (signal.aborted) return;
+      streamError = failure;
+      updateHealth();
+      try {
+        await backoffDelay(delay, undefined, { signal });
+      } catch (error) {
+        if (signal.aborted) return;
+        throw error;
+      }
       delay = Math.min(delay * 2, backoff.maxMs);
     }
   }
@@ -251,16 +298,22 @@ export function createCommhubNode(opts) {
   return {
     resumeId,
     stats,
+    get health() { return health; },
     drain,
     queueConfigUpdate,
     queueRulesFileRequest,
     async start() {
       if (!stopped) return;
       stopped = false;
+      const run = new AbortController();
+      lifecycle = run;
+      streamError = heartbeatError = undefined;
+      updateHealth();
       await heartbeat("idle");
+      if (run.signal.aborted) return;
       timers.push(setInterval(() => void heartbeat(undefined, currentTask), heartbeatMs));
       timers.push(setInterval(() => void drain(), pollMs));
-      void sseLoop();
+      void sseLoop(run.signal);
       void queueConfigUpdate();
       void queueRulesFileRequest();
       log(`node started alias=${alias}${opts.nodeId ? ` node_id=${opts.nodeId}` : ""}`);
@@ -268,8 +321,9 @@ export function createCommhubNode(opts) {
     async stop() {
       if (stopped) return;
       stopped = true;
-      sseAbort?.abort();
-      for (const t of timers) { clearInterval(t); clearTimeout(t); }
+      lifecycle?.abort();
+      updateHealth();
+      for (const t of timers) clearInterval(t);
       timers = [];
       if (draining) await draining.catch(() => {});
       await configQueue.catch(() => {});

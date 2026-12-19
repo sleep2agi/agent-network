@@ -223,6 +223,35 @@ function matchesStrippedAttachment(base: Record<string, unknown>, local: Record<
   return true;
 }
 
+export const HUB_ATTACHMENT_ID = /^[A-Za-z0-9_-]{8,64}$/;
+
+// Only the opaque identifier is portable. Never treat sender-provided data as a
+// download origin, follow a link, or parse an attachment out of ordinary text.
+function normalizeHubReference(raw: Record<string, unknown>): Record<string, unknown> | null {
+  const { fileId, mediaType, url, ...entry } = raw;
+  let id = entry.file_id;
+  if (id != null && (typeof id !== "string" || !HUB_ATTACHMENT_ID.test(id))) return null;
+  if (fileId !== undefined) {
+    if (typeof fileId !== "string" || !HUB_ATTACHMENT_ID.test(fileId)
+        || (id !== undefined && id !== fileId)) return null;
+    id = fileId;
+  }
+  for (const ref of [url, entry.path]) {
+    if (typeof ref !== "string" || !ref.startsWith("/api/files/")) continue;
+    const value = ref.slice("/api/files/".length);
+    if (!HUB_ATTACHMENT_ID.test(value) || (id !== undefined && id !== value)) return null;
+    id = value;
+  }
+  if (id !== undefined) {
+    entry.file_id = id;
+    if (typeof entry.path === "string" && entry.path.startsWith("/api/files/")) delete entry.path;
+  } else if (url !== undefined && !entry.local_rel_path && !entry.path) {
+    return null;
+  }
+  if (entry.mime === undefined && typeof mediaType === "string") entry.mime = mediaType;
+  return entry;
+}
+
 /**
  * #6012 (P0 #1) — Merge `meta.attachments` and `meta.local_attachments` without
  * producing duplicate entries when an old Hub (.319) stripped `local_rel_path`
@@ -239,6 +268,7 @@ export function mergeInboundAttachmentDescriptors(
   meta: Record<string, unknown> | null | undefined,
   expectedNodeId: string | null | undefined,
   maxCount = LOCAL_ATTACHMENTS_MAX_COUNT,
+  onInvalid?: (code: "file_id_invalid") => void,
 ): Array<Record<string, unknown>> {
   const cap = Math.max(0, Math.min(maxCount, LOCAL_ATTACHMENTS_MAX_COUNT));
   const merged: Array<Record<string, unknown>> = [];
@@ -247,7 +277,11 @@ export function mergeInboundAttachmentDescriptors(
   if (Array.isArray(meta?.attachments)) {
     for (const raw of meta.attachments.slice(0, cap)) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-      const a = raw as Record<string, unknown>;
+      const a = normalizeHubReference(raw as Record<string, unknown>);
+      if (!a) {
+        onInvalid?.("file_id_invalid");
+        continue;
+      }
       const hasRef =
         typeof a.file_id === "string"
         || typeof a.path === "string"

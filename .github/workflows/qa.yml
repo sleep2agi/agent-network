@@ -55,6 +55,7 @@ on:
       # 只改那个 worker 的 PR 不该跳过这道门(codex P2,核过属实)
       - 'tests/qa-daemon-lifecycle-e2e/**'
       - 'tests/qa-create-node-workdir/**'
+      - 'tests/qa-rfc026-create-node/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -514,6 +515,27 @@ jobs:
 
       - name: Run qa-create-node-workdir
         run: docker run --rm anet-qa-create-node-workdir
+
+  qa-rfc026-create-node:
+    name: RFC-026 node creation and delivery (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-rfc026-create-node"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-rfc026-create-node
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/qa-rfc026-create-node/run.sh)" \
+            --build-arg NVM_BLOB="$(git rev-parse HEAD:tests/qa-rfc026-create-node/nvm-sendtask-smoke.sh)" \
+            -t anet-qa-rfc026-create-node \
+            -f tests/qa-rfc026-create-node/Dockerfile .
+
+      - name: Run qa-rfc026-create-node
+        run: docker run --rm --init --network none anet-qa-rfc026-create-node
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了

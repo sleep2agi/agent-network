@@ -1,3 +1,4 @@
+import { DAEMON_RECONNECT_GRACE_MS, observeDaemonReport } from "./daemon-reachability.js";
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { db } from "./db";
 import { register, createNetworkTokenForNode } from "./auth";
@@ -166,6 +167,19 @@ test("target daemon network/capability and actual managed-source relation are ma
   expect(inspect()).toEqual({ ok: false, error: "source_daemon_mismatch" });
   db.run("UPDATE node_create_requests SET status='pending' WHERE request_id='cr_original'");
   expect(inspect()).toEqual({ ok: false, error: "source_daemon_unverified" });
+});
+
+test("#3827 session creation refuses an unreachable daemon even with fresh heartbeats", () => {
+  const daemon = { alias: "daemon", network_id: owner.network_id!, node_id: "n_daemon" };
+  const initial = inspect();
+  expect(initial).toMatchObject({ permissions_verified: true, error: "source_evidence_unavailable" });
+  observeDaemonReport(daemon, false, performance.now() - DAEMON_RECONNECT_GRACE_MS);
+  try {
+    expect(inspect()).toEqual({ ok: false, error: "daemon_cannot_create_nodes" });
+  } finally {
+    observeDaemonReport(daemon, true);
+  }
+  expect(inspect()).toEqual(initial);
 });
 
 test("malformed/ordinary daemon snapshots and non-OpenCode sources are not source authority", () => {

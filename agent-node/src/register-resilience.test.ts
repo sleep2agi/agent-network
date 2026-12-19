@@ -12,6 +12,7 @@ import {
   STARTUP_REGISTER_BASE_DELAY_MS,
   STARTUP_REGISTER_MAX_DELAY_MS,
   computeBackoffDelayMs,
+  createHeartbeatMonitor,
   createReconnectRegisterController,
   formatSafeErrorSummary,
   isPermanentHttpStatus,
@@ -501,4 +502,84 @@ describe("cli.ts #6000 resilience wiring", () => {
       }
     }
   }, 20_000);
+});
+
+describe("#3849 Hub heartbeat availability", () => {
+  function harness() {
+    const warnings: string[] = [], lines: string[] = [];
+    const state = { time: Date.UTC(2026, 11, 1), attempts: 0, stopped: false, idle: true };
+    const monitor = createHeartbeatMonitor({
+      log: line => lines.push(line), warn: line => warnings.push(line),
+      now: () => state.time, stopped: () => state.stopped,
+      requestRecovery: () => { if (!state.idle) return false; state.attempts++; return true; },
+    });
+    const fail = (code = 503) => monitor.run(async () => {
+      throw new CommHubError("private transport detail", { code, payload: { url: "private query" } });
+    });
+    return { monitor, state, warnings, lines, fail };
+  }
+
+  test("back-to-back misses request one recovery, include the last confirmed timestamp and avoid exception text", async () => {
+    const h = harness();
+    h.monitor.acknowledged();
+    await h.fail();
+    expect(h.state.attempts).toBe(0);
+    await h.fail();
+    await h.fail();
+    expect(h.state.attempts).toBe(1);
+    expect(h.warnings).toHaveLength(2);
+    expect(h.warnings[1]).toContain("2026-12-01T00:00:00.000Z");
+    expect(h.warnings[1]).toContain("重新注册");
+    expect(h.warnings.join()).not.toContain("private");
+    h.state.time += 30 * 60_000;
+    await h.fail();
+    expect(h.warnings).toHaveLength(3);
+    h.monitor.acknowledged();
+    expect(h.lines.at(-1)).toContain("连续 4 次");
+    await h.fail();
+    expect(h.warnings.at(-1)).toContain("00:30:00.000Z");
+    expect(h.state.attempts).toBe(1);
+  });
+
+  test("auth failures are actionable without automatic re-registration, idle repair waits for busy work", async () => {
+    const h = harness();
+    await h.fail(401);
+    await h.fail(403);
+    expect(h.warnings[0]).toContain("尚无成功回执");
+    expect(h.warnings[1]).toContain("HTTP 403");
+    expect(h.state.attempts).toBe(0);
+    h.monitor.acknowledged();
+    h.state.idle = false;
+    await h.fail();
+    await h.fail();
+    expect(h.state.attempts).toBe(0);
+    h.state.idle = true;
+    await h.fail();
+    expect(h.state.attempts).toBe(1);
+  });
+
+  test("a resolved request without a Hub acknowledgement does not reset failures", async () => {
+    const h = harness();
+    await h.fail();
+    await h.monitor.run(async () => ({}));
+    expect(h.warnings.at(-1)).toContain("连续 2 次");
+    expect(h.state.attempts).toBe(0);
+    await h.monitor.run(async () => h.monitor.acknowledged());
+    expect(h.lines).toHaveLength(1);
+  });
+
+  test("never overlap ticks, and ignore stale errors after an intervening ack or shutdown", async () => {
+    const h = harness();
+    let reject!: (error: Error) => void;
+    let sent = 0;
+    const pending = h.monitor.run(() => new Promise((_, bad) => { reject = bad; }));
+    await h.monitor.run(async () => { sent++; });
+    h.monitor.acknowledged();
+    reject(new Error("old"));
+    await pending;
+    h.state.stopped = true;
+    await h.monitor.run(async () => { sent++; });
+    expect(sent).toBe(0);
+    expect(h.warnings).toEqual([]);
+  });
 });

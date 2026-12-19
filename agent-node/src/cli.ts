@@ -174,6 +174,7 @@ import {
   interruptibleSleep,
   isPermanentHttpStatus,
   registerWithStartupRetry,
+  createHeartbeatMonitor,
 } from "./register-resilience";
 import { createAgyLoginManager } from "./runtime/agy-login";
 import { createLogRedactor, parseLogsTailParams, tailNodeLogs } from "./runtime/node-logs";
@@ -217,6 +218,8 @@ import { startTelegramWatchdog } from "./telegram-watchdog";
 import { sseAbandonGuidance } from "./sse-recovery-guidance";
 import {
   appendReadableAttachmentPaths,
+  attachmentFailureNotice,
+  type AttachmentFailureCode,
   attachmentDescriptorsForRuntime,
   extraLocalFileAttachmentsForRuntime,
   runtimeNeedsReadableAttachmentPrompt,
@@ -410,7 +413,7 @@ import {
 import { createInboxRecovery } from "./runtime/inbox-recovery";
 import { createInboxDrainLane, drainInboxBatch } from "./runtime/inbox-drain-lane";
 import { dispatchV2Batch } from "./runtime/opencode-copresence/v2-progress";
-import { isBenignAckRejection } from "./runtime/inbox-ack";
+import { createDeliveryAckTracker, deliveryAckKey, isBenignAckRejection } from "./runtime/inbox-ack";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -2805,6 +2808,18 @@ if (NODE_ID) {
 // rather than the frozen ALIAS const, so a rename committed on the
 // server propagates to outbound traffic within one cache window
 // instead of requiring a node restart.
+const heartbeatHealth = createHeartbeatMonitor({
+  log, warn,
+  stopped: () => sseSelfHeal.isStopped(),
+  requestRecovery: () => {
+    // Disconnected SSE already has its own recovery controller. Never
+    // overwrite an active task or admission notice with an idle register.
+    if (!sseSelfHeal.isConnected() || reconnectRegister.isActive()
+        || activeTurnTask || v2AdmissionNote || lastReportedStatus.status !== "idle" || getInFlightCount() > 0) return false;
+    reconnectRegister.trigger();
+    return true;
+  },
+});
 const register = async () => {
   const alias = await liveAlias();
   const activeSessionId = resolveReportedSessionId({
@@ -2888,11 +2903,15 @@ const register = async () => {
   } else if (startupInitialSyncPhaseCompleted && !currentNetworkId()) {
     probeHubNetworkIdOnReconnect();
   }
+  if (result?.ok === true) heartbeatHealth.acknowledged();
   reconnectRegister.noteRegisterSucceeded();
   return result;
 };
 const reconnectRegister = createReconnectRegisterController({
-  register: () => register(),
+  // A turn may have started while the retry timer was pending.
+  register: () => activeTurnTask || v2AdmissionNote || lastReportedStatus.status === "working"
+    ? reportStatus("working", activeTurnTask ?? v2AdmissionNote ?? lastReportedStatus.task)
+    : register(),
   log,
   warn,
   redact: (text) => persistenceRedactor.redactText(text).text,
@@ -3161,6 +3180,9 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
   const reportResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
+    // #3798. The Hub may have restarted and never seen our task stream. Older
+    // Hubs ignore this optional top-level flag. No extra timer or network call.
+    ...(rawStatus !== "offline" && sseSelfHeal.shouldReportRetry() ? { sse_retry: true } : {}),
     os_user: collectOsUser() ?? undefined,
     ...(activeTaskId && task === rawTask ? { task_id: activeTaskId } : {}),
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
@@ -3386,6 +3408,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     adoptHubNetworkId(hubReportNetId, "report_status");
   }
   // #5986 — 心跳成功证明 Hub 可达：若 SSE 正处于断连退避态，立即唤醒重连。
+  if (rawStatus !== "offline" && reportResult?.ok === true) heartbeatHealth.acknowledged();
   if (rawStatus !== "offline") sseSelfHeal.onHeartbeatSuccess();
   return reportResult;
 };
@@ -3643,6 +3666,7 @@ async function drainPendingReplies(): Promise<void> {
 // from `get_inbox` (it's only marked acked when ack_inbox lands) and
 // trigger the LLM twice.
 const inflightMessageIds = new Set<string>();
+const pendingDeliveryAcks = createDeliveryAckTracker();
 const displayedInformationalMessageIds = new Set<string>();
 
 const INBOX_RETRY = { initialDelayMs: 1_000, maxDelayMs: 30_000 } as const;
@@ -3690,6 +3714,13 @@ const inboxRecovery = RUNTIME === "codex-app-server" ? null : createInboxRecover
   intervalMs: inboxIntervalMs,
   suspended: () => sseSupersede.inboxSuspended,
   wake: scheduleWorkInboxDrain,
+  wakeBusyInformational() {
+    // #1179: an idle work read already finds messages. A busy lane can
+    // only set its dirty bit until the active turn releases it.
+    if (workInboxDrain.busy && RUNTIME === "opencode" && opencodeMode === "copresence") {
+      scheduleInformationalInboxDrain();
+    }
+  },
 });
 
 const commhubCompensation: CompensationPoller | null = RUNTIME === "codex-app-server"
@@ -8607,92 +8638,51 @@ function parseTaskMeta(msg: any): Record<string, unknown> | null {
   return null;
 }
 
-function collectInboundAttachmentDescriptors(meta: Record<string, unknown> | null): any[] {
-  return mergeInboundAttachmentDescriptors(meta, NODE_ID);
-}
+/** Resolve each inbound descriptor once, even if an image needs both a typed
+ * input and a readable local path. Failures never include sender-supplied
+ * paths, URLs or remote bodies in logs or model instructions. */
+async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown> | null) {
+  const failures: AttachmentFailureCode[] = [];
+  const attachmentDescriptors = mergeInboundAttachmentDescriptors(
+    meta, NODE_ID, undefined, code => failures.push(code),
+  );
+  const primary = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
+  const extra = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
+  const selected = new Set([...primary, ...extra]);
+  if (selected.size < attachmentDescriptors.length) failures.push("unsupported_attachment");
+  const images: string[] = [];
+  const extraLocalAttachmentPaths: string[] = [];
+  if (!selected.size) return { images, extraLocalAttachmentPaths, failures };
 
-/** #222/#365/#6012 attachment resolution. Prefers controlled local `.anet/local-attachments/`
- *  direct disk read (zero Hub/S3 round-trip, supports >12 MiB & local_only), then `file_id`
- *  via Hub `/api/files/<id>`, then trusted host-local `path`. Drops attachments that fail to
- *  resolve (with sanitized warn, never exposing host absolute paths) so a partial failure
- *  doesn't crash the turn. */
-async function resolveAttachmentDescriptorsList(
-  descriptors: readonly any[],
-  trustedLocalAttachmentSender = false,
-): Promise<string[]> {
-  if (descriptors.length === 0) return [];
+  const hasLocalRel = [...selected].some(a => typeof a.local_rel_path === "string" && a.local_rel_path.length > 0);
+  const trustedLocalAttachmentSender = hasLocalRel
+    && isTrustedInboundLocalOwnerMessage(msg, await probeHubSupportsSenderIsNodeOwner());
   const { resolveAttachmentToLocalPath } = await import("./runtime/fetch-attachment.js");
-  // Cache lives under the user's home, keyed by alias — mirrors
-  // ~/.anet/deleted root chosen by RFC-027 D7 (host-level scope, not
-  // per-cwd, so a node started from a different cwd still hits the
-  // same cache). chmod 700 + chmod 600 enforced in fetch-attachment.ts.
-  const cacheDir = join(home, ".anet", "cache", "attachments", ALIAS || "default");
-  const projectDir = process.cwd();
-  const resolved: string[] = [];
-  for (const a of descriptors) {
+  const deps = {
+    hubUrl: COMMHUB_URL,
+    authToken: AUTH_TOKEN,
+    cacheDir: join(home, ".anet", "cache", "attachments", ALIAS || "default"),
+    projectDir: process.cwd(),
+    nodeId: NODE_ID || undefined,
+    networkId: currentNetworkId() || undefined,
+    trustedLocalAttachmentSender,
+  };
+  for (const descriptor of selected) {
     try {
-      const r = await resolveAttachmentToLocalPath(a, {
-        hubUrl: COMMHUB_URL,
-        authToken: AUTH_TOKEN,
-        cacheDir,
-        projectDir,
-        nodeId: NODE_ID || undefined,
-        trustedLocalAttachmentSender,
-      });
-      if (r.ok) {
-        const via = r.source === "local" ? "local direct" : r.cached ? "cache hit" : "fetched";
-        log(`[attachment] resolved file_id=${a.file_id || "(local)"} (${via} ${r.bytes}B)`);
-        resolved.push(r.localPath);
-      } else {
-        // #6012 — Never log raw host absolute paths in warnings.
-        warn(`[attachment] resolve failed (code=${r.code}): ${r.error} — preserving text-only task (file_id=${a.file_id || "?"} local_rel=${typeof a.local_rel_path === "string" ? "present" : "none"})`);
+      const result = await resolveAttachmentToLocalPath(descriptor, deps);
+      if (!result.ok) {
+        failures.push(result.code);
+        continue;
       }
-    } catch (error) {
-      warn(`[attachment] unexpected resolver failure: ${error instanceof Error ? error.message : String(error)} — preserving text-only task`);
+      const via = result.source === "local" ? "local direct" : result.cached ? "cache hit" : "fetched";
+      log(`[attachment] resolved (${via} ${result.bytes}B)`);
+      if (primary.includes(descriptor)) images.push(result.localPath);
+      if (extra.includes(descriptor)) extraLocalAttachmentPaths.push(result.localPath);
+    } catch {
+      failures.push("fetch_failed");
     }
   }
-  return resolved;
-}
-
-async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
-  const meta = parseTaskMeta(msg);
-  const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
-  if (attachmentDescriptors.length === 0) return [];
-  const resolvableAttachments = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
-  if (resolvableAttachments.length !== attachmentDescriptors.length) {
-    const extraLocalCount = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors).length;
-    const dropped = attachmentDescriptors.length - resolvableAttachments.length - extraLocalCount;
-    if (dropped > 0) {
-      warn(`[attachment] refused ${dropped} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
-    }
-  }
-  const hasLocalRel = resolvableAttachments.some(
-    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
-  );
-  const hubSupportsSenderIsNodeOwner = hasLocalRel
-    ? await probeHubSupportsSenderIsNodeOwner()
-    : false;
-  return await resolveAttachmentDescriptorsList(
-    resolvableAttachments,
-    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
-  );
-}
-
-async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
-  const meta = parseTaskMeta(msg);
-  const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
-  if (attachmentDescriptors.length === 0) return [];
-  const extras = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
-  const hasLocalRel = extras.some(
-    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
-  );
-  const hubSupportsSenderIsNodeOwner = hasLocalRel
-    ? await probeHubSupportsSenderIsNodeOwner()
-    : false;
-  return await resolveAttachmentDescriptorsList(
-    extras,
-    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
-  );
+  return { images, extraLocalAttachmentPaths, failures };
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.
@@ -9120,9 +9110,11 @@ const hubToolCall: HubToolCall = async (tool, args) => parseToolJson(await callC
 //         failure, leave queued for the next drain. On app-level
 //         rejection (e.g. target offline, task closed), drop with a
 //         loud warn — retrying would not help.
-async function ackAndRecordConsumed(msg: any, label: string): Promise<void> {
+async function ackAndRecordConsumed(msg: any, label: string, deliveredKey?: string): Promise<void> {
   try {
-    await ackMessage(msg.id);
+    await pendingDeliveryAcks.acknowledge(deliveredKey, async () => {
+      await ackMessage(msg.id);
+    });
     commhubCompensation?.recordConsumed(msg);
   } catch (e: any) {
     warn(`ack failed for ${label} ${String(msg.id).slice(0, 8)}: ${e.message}`);
@@ -9369,13 +9361,20 @@ async function processInbox() {
         return;
       }
       const from = msg.from_session || "hub";
-      const content = msg.content as string;
+      let content = msg.content as string;
       const msgType = msg.type || "task";
       const deliveryPolicy = inboxDeliveryPolicy(msgType);
       // inbox.id identifies this delivery row. task_id identifies the stable
       // logical task across retry/reassign. Keep ACK on the transport row,
       // but bind runtime evidence and replies to the logical task.
       const logicalTaskId = logicalTaskIdFromInbox(msg);
+      const ackKey = deliveryAckKey(currentNetworkId(), NODE_ID || ALIAS, msg, logicalTaskId);
+      // Retry only this transport receipt, even if get_task is unavailable.
+      // Do this before fetching attachments or entering another model turn.
+      if (pendingDeliveryAcks.needsAck(ackKey)) {
+        await ackAndRecordConsumed(msg, "delivery-retry", ackKey);
+        return;
+      }
       // #1900 —— 串行队列里排了很久的任务可能已被 agent 提前回过(或被别人关掉);出队提交前问 hub 一次,
       //    已终态就不起 turn(否则这一轮的终态会覆写邻近任务、子任务回件会替答人类)。查不到/失败不拦。
       if (msgType === "task" || msgType === "broadcast") {
@@ -9395,9 +9394,9 @@ async function processInbox() {
       if (taskLocalFileMode === "local_only") {
         taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
       }
-      const images = await extractRuntimeAttachmentPaths(msg);
-      const extraLocalAttachmentPaths = await extractExtraLocalAttachmentPaths(msg);
-      const inboundAttachmentCount = images.length + extraLocalAttachmentPaths.length;
+      const { images, extraLocalAttachmentPaths, failures } = await resolveRuntimeAttachments(msg, msgMeta);
+      if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
+      const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
       const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
         ? ` (${content.length} chars; content withheld)`
         : ` ${content.slice(0, 100)}`;
@@ -9455,7 +9454,8 @@ async function processInbox() {
           if (closed.kind === "error") warn(formatCloseOutcome(logicalTaskId, closed));
           else if (closed.kind !== "not-applicable") log(formatCloseOutcome(logicalTaskId, closed));
         } else {
-          await deliverReplyReliably(from, replyText, logicalTaskId, false);
+          const delivery = await deliverReplyReliably(from, replyText, logicalTaskId, false);
+          return await ackAndRecordConsumed(msg, "daemon-program", delivery === "delivered" ? ackKey : undefined);
         }
         await ackAndRecordConsumed(msg, "daemon-program");
         return;
@@ -9491,7 +9491,8 @@ async function processInbox() {
           if (closed.kind === "error") warn(formatCloseOutcome(logicalTaskId, closed));
           else if (closed.kind !== "not-applicable") log(formatCloseOutcome(logicalTaskId, closed));
         } else {
-          await deliverReplyReliably(from, replyText, logicalTaskId, goalFailed);
+          const delivery = await deliverReplyReliably(from, replyText, logicalTaskId, goalFailed);
+          return await ackAndRecordConsumed(msg, "goal", delivery === "delivered" ? ackKey : undefined);
         }
         await ackAndRecordConsumed(msg, "goal");
         return;
@@ -9502,6 +9503,7 @@ async function processInbox() {
         selfTaskCircuitBreaker.beginSelfTurn(logicalTaskId);
         enteredSelfTurn = true;
       }
+      content += attachmentFailureNotice(failures);
       const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME)
         ? appendReadableAttachmentPaths(content, images)
         : extraLocalAttachmentPaths.length > 0
@@ -9529,7 +9531,9 @@ async function processInbox() {
           }),
           acknowledge: async (id) => {
             try {
-              await ackMessage(id);
+              await pendingDeliveryAcks.acknowledge(skippedOnHub ? undefined : ackKey, async () => {
+                await ackMessage(id);
+              });
             } catch (e: any) {
               // The row was dropped because the Hub had already stopped
               // listing it: "already acknowledged" is the expected answer here,
@@ -9590,6 +9594,7 @@ async function processInbox() {
 
       // (3c-e) Persist + ack + try send.
       const replyBody = `[${ALIAS}] ${capReplyText(result)}`;
+      let replyDelivered = false;
       if (isSelfNonBridgeTask) {
         // #6264 — Self-sent tasks close via report_completion (no inbox reply row,
         // no self-wakeup SSE event), breaking reply-loops at the source.
@@ -9606,17 +9611,10 @@ async function processInbox() {
           turnReceiptLedger?.remove(logicalTaskId);
         }
       } else {
-        await deliverReplyReliably(from, replyBody, logicalTaskId, failed);
+        const delivery = await deliverReplyReliably(from, replyBody, logicalTaskId, failed);
+        replyDelivered = delivery === "delivered";
       }
-      try {
-        // Keep the transport ACK visibly bound to inbox.id here. Stable
-        // task evidence/replies above use logicalTaskId; the compensation
-        // cursor advances only after this transport acknowledgement succeeds.
-        await ackMessage(msg.id);
-        commhubCompensation?.recordConsumed(msg);
-      } catch (e: any) {
-        warn(`ack failed for message ${String(msg.id).slice(0, 8)}: ${e.message}`);
-      }
+      await ackAndRecordConsumed(msg, "message", replyDelivered ? ackKey : undefined);
     } finally {
       const settledTaskId = logicalTaskIdFromInbox(msg);
       if (enteredSelfTurn) {
@@ -9724,6 +9722,7 @@ async function processOpencodeCopresenceMessages() {
   if (sseSupersede.inboxSuspended) return;  // #507 — see processInbox
 
   const messages: OpenCodeInboxMessage[] = await getInbox();
+  if (sseSupersede.inboxSuspended) return;
   const pendingInformationalIds = new Set(
     messages.filter((msg) => (msg.type || "task") === "message").map((msg) => msg.id),
   );
@@ -9731,7 +9730,7 @@ async function processOpencodeCopresenceMessages() {
     if (!pendingInformationalIds.has(displayedId)) displayedInformationalMessageIds.delete(displayedId);
   }
   await drainInboxBatch(messages, async (msg) => {
-    if ((msg.type || "task") !== "message") return;
+    if (sseSupersede.inboxSuspended || (msg.type || "task") !== "message") return;
     if (inflightMessageIds.has(msg.id)) {
       debug(`skip inflight informational message ${msg.id.slice(0, 8)}`);
       return;
@@ -12376,6 +12375,7 @@ try {
   process.exit(1);
 }
 inboxRecovery?.start();
+if (inboxRecovery) log(`inbox recovery: every ${inboxIntervalMs} ms`);
 scheduleWorkInboxDrain();
 scheduleInformationalInboxDrain();
 commhubCompensation?.trigger("startup");
@@ -12476,21 +12476,21 @@ const STATUS_HEARTBEAT_JITTER_MS = (() => {
   return Math.min(30_000, Math.round(STATUS_HEARTBEAT_MS * 0.2));
 })();
 
-const heartbeatTick = (): void => {
+const sendHeartbeat = () => {
   const live = lastReportedStatus;
   if (live.status === "working" && typeof live.task === "string" && live.task.startsWith("模型满载，")) {
-    void reportStatus("working", live.task).catch(() => {});
-    return;
+    return reportStatus("working", live.task);
   }
   if (activeTurnTask) { // board668-keep-working
-    void reportStatus("working", activeTurnTask).catch(() => {});
-    return;
+    return reportStatus("working", activeTurnTask);
   }
   if (v2AdmissionNote) {
-    void reportStatus("working", v2AdmissionNote).catch(() => {});
-    return;
+    return reportStatus("working", v2AdmissionNote);
   }
-  reportStatus("idle").catch(() => {});
+  return reportStatus("idle");
+};
+const heartbeatTick = (): void => {
+  void heartbeatHealth.run(sendHeartbeat);
 };
 
 // 用「一次 setTimeout 之后重新排期」实现抖动；unref 保证不阻塞进程退出。

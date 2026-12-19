@@ -12,7 +12,7 @@
 //   - 🔴 stream byte counter > cap → size_exceeded MID-FLIGHT (Content-Length lied)
 //     per team rule: assume-unit-before-threshold — verifies cap unit is BYTES
 //     not chunks, and the abort point is mid-stream not after-read.
-//   - cache hit (file exists + size matches) → no HTTP call, cached:true
+//   - cache hit → fresh Hub metadata and local digest, no blob download
 //   - sweeper purges files older than TTL, keeps fresh
 
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
@@ -23,8 +23,10 @@ import {
   DEFAULT_MAX_BYTES,
   CACHE_TTL_MS,
 } from "./fetch-attachment";
-import { mkdirSync, writeFileSync, existsSync, statSync, rmSync, readFileSync, symlinkSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, statSync, rmSync, readFileSync, symlinkSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
+import type { AttachmentDescriptor, ResolveAttachmentDeps } from "./fetch-attachment";
 
 const TEST_ROOT = "/tmp/fetch-attachment-test";
 function freshCacheDir(): string {
@@ -291,22 +293,22 @@ describe("resolveAttachmentToLocalPath — trusted local path fallback (single-h
 });
 
 describe("resolveAttachmentToLocalPath — cache hit", () => {
-  test("same file_id + same size → no HTTP call, returns cached:true", async () => {
+  test("same file_id + same size without Hub digest still fetches authenticated bytes", async () => {
     const cacheDir = freshCacheDir();
     const fileId = "cached_abcd1234";
     const payload = Buffer.from("already cached payload bytes");
     const cachedPath = join(cacheDir, `${fileId}.png`);
     writeFileSync(cachedPath, payload);
     let called = false;
-    const fakeFetch: typeof fetch = async () => { called = true; return new Response(""); };
+    const fakeFetch: typeof fetch = async () => { called = true; return new Response(payload); };
     const r = await resolveAttachmentToLocalPath(
       { file_id: fileId, size: payload.length, name: "x.png" },
       { hubUrl: "http://hub.test:9200", authToken: "ntok_x", cacheDir, fetch: fakeFetch },
     );
     if (!r.ok) throw new Error(`expected ok, got: ${r.error}`);
-    expect(r.cached).toBe(true);
+    expect(r.cached).toBe(false);
     expect(r.bytes).toBe(payload.length);
-    expect(called).toBe(false);
+    expect(called).toBe(true);
   });
 
   test("same file_id + different size → cache miss, re-fetches", async () => {
@@ -399,5 +401,135 @@ describe("sweepAttachmentCacheOnce", () => {
     expect(r.scanned).toBe(0);
     expect(r.purged.length).toBe(0);
     expect(r.errors).toBe(0);
+  });
+});
+
+const digestOf = (s: string) => createHash("sha256").update(s).digest("hex");
+
+describe("#1205 authenticated remote attachment integrity", () => {
+  const id = "remote_read_1205";
+  function fixture() {
+    const files = { bytes: "test", hash: digestOf("test"), size: 4, status: 200, downloads: 0, probes: 0 };
+    const deps: ResolveAttachmentDeps = { cacheDir: freshCacheDir(), hubUrl: "https://hub.test", authToken: "test-fixture",
+      fetch: (async (url: string, init: RequestInit) => {
+        expect(new Headers(init.headers).get("Authorization")).toBe("Bearer test-fixture");
+        if (url.endsWith("/direct")) {
+          files.probes++;
+          return Response.json({ ok: true, mode: "hub", file_id: id, size: files.size, sha256: files.hash }, { status: files.status });
+        }
+        files.downloads++;
+        return new Response(files.bytes, { status: files.status });
+      }) as unknown as typeof fetch };
+    const resolve = (extra: Partial<AttachmentDescriptor> = {}) => resolveAttachmentToLocalPath({ file_id: id, name: "env", size: 4, ...extra }, deps);
+    return { files, deps, resolve };
+  }
+
+  test("rechecks authorization before a cache hit and repairs same-size local corruption", async () => {
+    const { files, resolve } = fixture();
+    const first = await resolve();
+    if (!first.ok) throw Error(first.code);
+    expect(await resolve()).toMatchObject({ ok: true, cached: true, localPath: first.localPath });
+    expect(files.probes).toBe(2);
+    expect(files.downloads).toBe(1);
+    writeFileSync(first.localPath, "oops");
+    const repaired = await resolve();
+    expect(repaired).toMatchObject({ ok: true, cached: false, localPath: first.localPath });
+    expect(readFileSync(first.localPath, "utf8")).toBe("test");
+    files.status = 403;
+    expect(await resolve()).toMatchObject({ ok: false, code: "auth_failed" });
+    files.status = 404;
+    expect(await resolve()).toMatchObject({ ok: false, code: "not_found" });
+  });
+
+  test("bytes that disagree with size, descriptor or Hub digest are never published", async () => {
+    const { files, deps, resolve } = fixture();
+    files.bytes = "abc";
+    expect(await resolve()).toMatchObject({ ok: false, code: "integrity_failed" });
+    files.bytes = "oops";
+    expect(await resolve()).toMatchObject({ ok: false, code: "integrity_failed" });
+    files.bytes = "test";
+    expect(await resolve({ sha256: digestOf("oops") })).toMatchObject({ ok: false, code: "integrity_failed" });
+    expect(await resolve({ size: 3 })).toMatchObject({ ok: false, code: "integrity_failed" });
+    expect(await resolve({ sha256: "invalid" })).toMatchObject({ ok: false, code: "integrity_failed" });
+    expect(readdirSync(deps.cacheDir)).toEqual([]);
+  });
+
+  test("distinct Hub origins and changed authorized contents do not overwrite earlier paths", async () => {
+    const { deps, files, resolve } = fixture();
+    const first = await resolve();
+    deps.hubUrl = "https://second.test";
+    const other = await resolve();
+    files.bytes = "more";
+    files.hash = digestOf("more");
+    const changed = await resolve();
+    if (!first.ok || !other.ok || !changed.ok) throw Error("missing validated file");
+    expect(new Set([first.localPath, other.localPath, changed.localPath]).size).toBe(3);
+    expect(readFileSync(first.localPath, "utf8")).toBe("test");
+    expect(readFileSync(changed.localPath, "utf8")).toBe("more");
+  });
+
+  test("same id in another network or node cannot reuse this cache entry, expired files are fetched again", async () => {
+    const { deps, files, resolve } = fixture();
+    deps.networkId = "network-a";
+    deps.nodeId = "node-1";
+    const a = await resolve();
+    deps.networkId = "network-b";
+    const b = await resolve();
+    deps.nodeId = "node-2";
+    const c = await resolve();
+    if (!a.ok || !b.ok || !c.ok) throw Error("missing verified file");
+    expect(new Set([a.localPath, b.localPath, c.localPath]).size).toBe(3);
+    expect(files.downloads).toBe(3);
+    const expires = statSync(c.localPath).mtimeMs + CACHE_TTL_MS;
+    deps.now = () => expires - 1;
+    expect(await resolve()).toMatchObject({ ok: true, cached: true, localPath: c.localPath });
+    deps.now = () => expires;
+    expect(await resolve()).toMatchObject({ ok: true, cached: false, localPath: c.localPath });
+    expect(files.downloads).toBe(4);
+  });
+
+  test("malformed Hub metadata fails closed, credential-bearing Hub config never triggers HTTP", async () => {
+    const { deps, files, resolve } = fixture();
+    files.hash = "malformed";
+    expect(await resolve()).toMatchObject({ ok: false, code: "integrity_failed" });
+    expect(files.downloads).toBe(0);
+    for (const hubUrl of ["https://hub.test/?token=do-not-show", "https://user:do-not-show@hub.test", "file:///tmp/test"]) {
+      deps.hubUrl = hubUrl;
+      const failure = await resolve();
+      expect(failure).toMatchObject({ ok: false, code: "hub_unavailable" });
+      expect(JSON.stringify(failure)).not.toContain("do-not-show");
+    }
+    expect(files.probes).toBe(1);
+    expect(readdirSync(deps.cacheDir)).toEqual([]);
+  });
+
+  test("extensionless UTF-8 text is readable, binary content is never delivered as text", async () => {
+    const { files, deps, resolve } = fixture();
+    Object.assign(deps, { nodeId: "n_another", trustedLocalAttachmentSender: true });
+    files.bytes = "文A";
+    files.hash = digestOf(files.bytes);
+    expect(await resolve()).toMatchObject({ ok: true, bytes: 4 });
+    files.bytes = "MZ\0A";
+    files.hash = digestOf(files.bytes);
+    expect(await resolve()).toMatchObject({ ok: false, code: "unsupported_attachment" });
+    expect(await resolve()).toMatchObject({ ok: false, code: "unsupported_attachment" });
+    // On a second machine the local copy can be absent. The authenticated Hub
+    // fallback still has to pass the same full text check.
+    expect(await resolve({ type: "image", name: undefined })).toMatchObject({ ok: true, bytes: 4 });
+    expect(await resolve({ type: "file", local_rel_path: ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_env",
+      local_node_id: "n_remote" })).toMatchObject({ ok: false, code: "unsupported_attachment" });
+  });
+
+  test("old Hub still serves bytes with header authentication, missing origin is actionable and transport errors stay private", async () => {
+    const { deps, resolve } = fixture();
+    deps.fetch = (async (url: string) => url.endsWith("/direct") ? new Response("", { status: 404 }) : new Response("test")) as unknown as typeof fetch;
+    expect(await resolve({ sha256: digestOf("test") })).toMatchObject({ ok: true, bytes: 4 });
+    expect(await resolve({ size: 5 })).toMatchObject({ ok: false, code: "integrity_failed" });
+    deps.fetch = (async () => { throw Error("test-fixture private-url"); }) as unknown as typeof fetch;
+    const error = await resolve({ size: 5 });
+    expect(error).toMatchObject({ ok: false, code: "fetch_failed" });
+    expect(JSON.stringify(error)).not.toContain("test-fixture");
+    deps.hubUrl = "";
+    expect(await resolve()).toMatchObject({ ok: false, code: "hub_unavailable" });
   });
 });

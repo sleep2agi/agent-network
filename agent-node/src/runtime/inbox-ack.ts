@@ -17,3 +17,34 @@ export function isBenignAckRejection(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
   return /already acknowledged/i.test(message) || /message not found/i.test(message);
 }
+
+// A failed ACK can leave an already delivered row on the next inbox page.
+// This process owns only its own receipt. In particular an outgoing reply
+// must never acknowledge the result row in the recipient's inbox.
+export function deliveryAckKey(
+  network: string, receiver: string,
+  row: { id: string; type?: string; from_session?: string; in_reply_to?: string },
+  taskId: string,
+): string {
+  return JSON.stringify([network, receiver, row.type || "task", row.id, taskId, row.from_session, row.in_reply_to]);
+}
+
+export function createDeliveryAckTracker() {
+  // In-memory retry hints only. The Hub remains authoritative after restart.
+  const pending = new Set<string>();
+  return {
+    needsAck(key: string): boolean { return pending.has(key); },
+    async acknowledge(deliveredKey: string | undefined, send: () => Promise<void>): Promise<void> {
+      try {
+        await send();
+      } catch (error) {
+        if (deliveredKey) {
+          pending.add(deliveredKey);
+          if (pending.size > 256) pending.delete(pending.values().next().value!);
+        }
+        throw error;
+      }
+      if (deliveredKey) pending.delete(deliveredKey);
+    },
+  };
+}

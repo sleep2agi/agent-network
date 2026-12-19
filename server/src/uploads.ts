@@ -214,6 +214,7 @@ export type UploadIndexEntry = {
   name: string;        // original filename — stored as metadata only, NEVER used in paths
   mime: string;        // best-effort mime from the multipart Content-Type
   size: number;        // byte length of the binary
+  sha256?: string;     // computed from local upload bytes; legacy entries omit it
   owner?: string;      // upload token id / username, for traceability
   // Written by the upload handler as `authCtx?.userId ?? null`, so `null`
   // is a real on-disk value — the type must say so rather than pretend
@@ -282,6 +283,7 @@ export function validateIndexEntry(entry: unknown): entry is UploadIndexEntry {
   // 未知的 scope 值不当成「没有 scope」放行(那等于把私信文件退回全网可见):整条判坏,下载 404。
   if ("scope" in e && e.scope !== DM_FILE_SCOPE) return false;
   if ("status" in e && e.status !== "pending" && e.status !== "ready") return false;
+  if ("sha256" in e && (typeof e.sha256 !== "string" || !SHA256_HEX_REGEX.test(e.sha256))) return false;
   const hasRemoteStorage = "storage" in e && e.storage !== undefined;
   if (hasRemoteStorage && !isValidRemoteStorageMeta(e.storage)) return false;
   const sizeCap = hasRemoteStorage ? MAX_REMOTE_UPLOAD_BYTES : MAX_UPLOAD_BYTES;
@@ -414,6 +416,7 @@ export type TaskAttachment = {
   name?: string;
   mime?: string;
   size?: number;
+  sha256?: string;
   /** #6012 — normalized POSIX relative path under node project_dir (never host absolute path). */
   local_rel_path?: string;
   /** #6012 — true when attachment is delivered directly from local node without Hub upload. */
@@ -510,7 +513,11 @@ export function validateAttachments(
         return { ok: false, error: `attachments[${i}].size must be a non-negative number ≤ ${sizeLimit}` };
       }
     }
+    if (a.sha256 !== undefined && (typeof a.sha256 !== "string" || !SHA256_HEX_REGEX.test(a.sha256.toLowerCase()))) {
+      return { ok: false, error: `attachments[${i}].sha256 is invalid` };
+    }
     const entry: TaskAttachment = {
+      ...(a.sha256 !== undefined ? { sha256: a.sha256.toLowerCase() } : {}),
       type: "file",
       ...(a.file_id !== undefined ? { file_id: a.file_id } : {}),
       name: a.name,

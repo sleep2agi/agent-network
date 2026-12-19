@@ -11,6 +11,7 @@ import "./require-explicit-test-db.js";
 import { mkdtempSync, rmSync, existsSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
+import { createHash } from "node:crypto";
 import { register, login } from "./auth.js";
 
 const UPLOADS_DIR = mkdtempSync(join(tmpdir(), "anet-upload-http-fs-"));
@@ -125,6 +126,23 @@ describe("POST /api/upload — 6-item security checklist (HTTP integration)", ()
     expect(String(body.path).includes("client-supplied-name")).toBe(false);
     // Blob really exists on disk.
     expect(existsSync(body.path)).toBe(true);
+  });
+
+  test("#1205 authenticated file metadata binds the SHA-256 of the stored bytes, including extensionless files", async () => {
+    const bytes = new TextEncoder().encode("fixture-1205");
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const res = await uploadFile(bytes, "env", "application/octet-stream");
+    expect(res.status).toBe(200);
+    const upload = await res.json() as any;
+    const path = `${BASE}/api/files/${upload.file_id}/direct`;
+    const result = await fetch(path, { headers: authHeaders() });
+    expect(result.status).toBe(200);
+    expect(await result.json()).toMatchObject({
+      ok: true, mode: "hub", file_id: upload.file_id, size: bytes.byteLength, sha256: digest,
+    });
+    const anonymous = await fetch(path);
+    expect(anonymous.status).toBe(401);
+    expect(await anonymous.text()).not.toContain(digest);
   });
 
   test("(item 4 stage-2) 12 MiB cap — slightly over the limit is rejected with 413", async () => {

@@ -1664,3 +1664,31 @@ describe("#6012 follow-up: inbound local_rel_path trusted-source boundary", () =
     expect(sharedFetchCalls).toBe(0);
   });
 });
+
+test("#1205 structured fileId and Hub-relative references resolve to the same opaque id", () => {
+  const merged = mergeInboundAttachmentDescriptors({ attachments: [
+    { fileId: "blob_12345", name: "env", mediaType: "application/octet-stream" },
+    { path: "/api/files/blob_12345", name: "env" },
+    { url: "/api/files/blob_54321", name: "other.txt" },
+  ] }, "n_self");
+  expect(merged).toEqual([
+    { file_id: "blob_12345", name: "env", mime: "application/octet-stream" },
+    { file_id: "blob_54321", name: "other.txt" },
+  ]);
+});
+
+test("#1205 never infer Hub origin, credentials or conflicting ids from message data", () => {
+  const invalid: string[] = [];
+  const merged = mergeInboundAttachmentDescriptors({ content: "/api/files/blob_12345", attachments: [
+    { url: "https://outside.invalid/api/files/blob_12345" },
+    { path: "/api/files/blob_12345?token=redacted" },
+    { fileId: "../blob_12345" },
+    { file_id: "../blob_12345", path: "/tmp/untrusted" },
+    { file_id: 42 },
+    { file_id: "blob_12345", fileId: "blob_54321" },
+    { file_id: "blob_12345", url: "/api/files/blob_54321" },
+    { path: "/api/files/blob_12345/extra" },
+  ] }, "n_self", 20, code => invalid.push(code));
+  expect(merged).toEqual([]);
+  expect(invalid).toEqual(Array(8).fill("file_id_invalid"));
+});

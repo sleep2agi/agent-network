@@ -1,0 +1,46 @@
+ANet #6488 / GitHub #3798   Task stream visibility   2026-12-19
+
+Isolated Docker on Bun 1.3.14, networking disabled, separate temporary SQLite
+database for each test file. The HTTP suites run a real Hub on loopback.
+No production data, production credentials or external services.
+
+In server/ run bun test --timeout 15000 ./src/<suite>.test.ts separately.
+
+push                            27 passed
+node-identity-conflict-http       8 passed
+daemon-reachability-http          2 passed
+status-read-cache-http           10 passed
+department-heads-http            16 passed
+node-health-guard-origin          6 passed
+node-health-dispatch-http        21 passed
+node-health-passthrough           5 passed
+Total                            95 passed, 0 failed
+
+Negative control on 74f06cce without the three implementation changes failed
+at the new sse_connected assertion. Tests cover authenticated task streams,
+human monitors, supersession, heartbeat during a disconnect, conditional GET
+at 119999 and 120000 ms, reconnect, offline and department visibility.
+The grace boundary uses a controlled clock. No long outage was induced.
+
+TypeScript --noEmit --project server returned 295 existing diagnostics before
+and after the change with zero new diagnostics. This is not a clean typecheck.
+No migration, new service, port, secret, persistent data or launch flag.
+Restart clears the observations. Restore the previous Hub build to roll back.
+
+ANet #6490   Node-reported reconnect after Hub restart
+
+Repeated the same 8 isolated suites. All 96 checks passed, including the new
+node-identity-conflict-http case. A literal retry flag was visible only to
+authorized humans, expired even with cached status, and could not override
+a live connection. A string flag was ignored. No synthetic times appeared.
+
+tool-audience-http passed 13/13. The node tools list grew from 65422 to
+65437 bytes, within the existing limit. The user list stayed at 59850.
+agent-node/src/util/sse-self-heal.test.ts passed 23/23. A separate loopback
+probe started the real CLI against a fake Hub, returned 503 on its first SSE
+request and advanced the CLI clock 121 seconds. The next regular heartbeat
+reported the retry. A subsequent successful SSE connection cleared it.
+
+Hub TypeScript diagnostics unchanged (295). The agent-node typecheck
+ratchet passed with zero new identities or increases (61 existing errors).
+Both additions are optional. Rolling back either build requires no migration.

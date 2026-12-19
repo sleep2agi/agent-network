@@ -26,6 +26,7 @@ function harness(mode = "ready") {
   let live: typeof session | null = session;
   const post = async (path: string, body: unknown) => {
     calls.push({ path, body });
+    if (mode === "unavailable") throw Error("private bridge error");
     if (path.endsWith("/pull")) {
       if (claimed) return { ok: true, request: null };
       claimed = true;
@@ -147,4 +148,12 @@ test("#2014 CLI revokes the initial epoch before publishing a hot token; lane us
   expect(lane).toContain("nodeId: NODE_ID, networkId: NETWORK_ID, epoch: 0");
   expect(lane).toContain("identity: sessionControlPin");
   expect(lane).not.toContain("fetch(");
+});
+
+test("#3849 a session-control failure does not diagnose the node as offline", async () => {
+  const h = harness("unavailable");
+  expect(await h.bridge.register()).toBe(false);
+  expect(h.writes).toBe(0);
+  expect(h.warnings[0]).toContain("会话控制");
+  expect(h.warnings[0]).not.toContain("private");
 });

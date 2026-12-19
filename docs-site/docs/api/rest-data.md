@@ -112,7 +112,10 @@ curl "http://localhost:9200/api/status?network_id=net_xxx" \
 **节点健康**（Hub `0.9.0-preview.84` 起，见[健康与降级](/guide/codex-copresence#health)）：
 
 - 每行带 `health`（节点最近 10 分钟内上报的分层健康 `{bridge, app_server, tui, model_auth}`，没有或已过期为 `null`；`null` 表示「不知道」，不表示健康）和 `health_observed_ms_ago`（报告的年龄，毫秒）。
-- Hub `0.9.0-preview.86` 起，某一层确知坏了时，这一行再带 `degraded: [{ layer, label, reason }]`（`light=1` 的精简投影里也有）。不降级、不知道时**没有**这个字段，响应与以前逐字节相同。派给带 `degraded` 的节点的新任务会被拒（`node_degraded`，见下面的 `POST /api/task`）。
+- Hub `0.9.0-preview.86` 起，已知故障会出现在 `degraded: [{ layer, label, reason }]`（包括 `light=1`）。无已知故障时省略。节点上报的分层故障可导致新任务被拒（`node_degraded`，见下文 `POST /api/task`）。
+- **任务通道**（#3798）。使用个人账号查看有权访问的网络时，完整状态和部门节点列表可额外返回 `sse_connected`、`last_sse_connected_at`、`last_sse_disconnected_at`。时间用 UTC ISO 8601，尚未观察到断开时最后一项为 `null`。Hub 只在内存中记录节点的任务连接。刚重启、从未观察到连接或记录被淘汰时省略这三个字段，表示未知。
+- 节点仍有心跳，但任务通道断开满 120 秒时，`degraded` 增加 `layer=task_sse`、`reason=sse_disconnected`、`origin=hub` 的提示。重连即清除，已离线的节点不提示。`light=1` 只返回提示。该提示不改变 `status`，也不会单独阻止派单。
+- 若 Hub 还没见过这条连接，支持此功能的节点在持续 120 秒未连接后，随下一次常规 `report_status` 发送 `sse_retry: true`。此时提示为 `reason=sse_reconnecting`、`origin=node`，没有推算出的连接时间。收到真实连接即清除提示，连续 10 分钟没再收到报告也会清除。主动停机或被另一个进程接替的节点不会发此信号。旧版 Hub 忽略它。
 
 **ETag / 304**（Hub `0.9.0-preview.88` 起）：每个响应带强 `ETag`（正文的哈希）和 `Cache-Control: private, no-cache`。请求带上 `If-None-Match: <上次的 ETag>`，数据没变时返回 **304** 空体，客户端沿用上次的正文。桌面 / 手机 app `0.2.194` 起这样读。不带 `If-None-Match` 的旧客户端照旧拿到 200 和完整正文。
 
@@ -369,7 +372,7 @@ curl "http://localhost:9200/api/host-supervisors" \
 
 🔴 **`host_telemetry` 按角色遮蔽**：所有人都能看到 `alert_level`（`green` = 在线 / `gray` = 不在线）；**只有该网络的 `admin` / `owner`（或用 network token 调用）**才拿得到 `cpu_cores` / `mem_gb` / `ip_internal`。普通成员看到的 `host_telemetry` 里**只有 `alert_level`**，不是这些字段为 null。
 
-🔴 **`can_create_nodes` / `create_nodes_blocked_reason`（daemon 建节点能力）**：daemon 通过 `report_status.host.daemon_capabilities` 上报，hub 原样镜像进这里 —— Dashboard「建节点向导」据此决定某台服务器能不能选、不能选时给出原因（`create_nodes_blocked_reason` 仅在 `can_create_nodes===false` 时出现）。
+**这台服务器能接收建点请求吗？** 除了 `online`，还要看 `can_create_nodes`。事件连接断开后，守护进程仍可能通过 HTTP 发心跳。包含 [#3827](https://github.com/sleep2agi/agent-network/issues/3827) 修复的 Hub 会在守护进程上报 `config_snapshot.daemon_capabilities.can_create_nodes: true` 后，跟踪它本人的认证事件连接。连续断开两分钟后，Hub 返回 `can_create_nodes: false` 和 `create_nodes_blocked_reason: "daemon_unreachable"`。此时 `create_node` 和 `clone_node` 直接返回 `daemon_unreachable`，请求不会排队。请检查守护进程到 Hub 的连接，或换一台服务器。重连后，连接限制立即解除。
 🔴 **只有 daemon 真的上报了才带这两个键**：agent-node 版本较旧、尚未上报 `daemon_capabilities` 的 daemon，响应里这两个键**整个缺席**（不是 `false`）。消费方必须把「键缺席」当作「未知、按可建处理」，**不能**把缺席当成 blocked 而误灰掉一台健康的老 daemon（`undefined ≠ false`）。
 
 🔴 **`runtime_readiness`（逐 runtime 实测能否建节点，#622）**：daemon 开机自检一次、之后每 10 分钟（±10% 抖动）在后台自检，结果按 runtime 名给出，例如 `{"claude-code-cli": {"ok": true, "state": "ready", "reason": "可以创建", "version": "2.1.290", "checked_at": "2026-10-06T03:00:00.000Z", "cli": "found", "auth": "present", "network": "reachable"}}`。`state` ∈ `ready` / `missing_cli` / `not_logged_in` / `no_network` / `unknown`；`reason` 是面向用户的中文说明并带修法；`checked_at` 是 daemon 本机时钟。可选格：`version`、`cli`（`found`/`missing`/`bundled`/`unknown`）、`auth`（`present`/`absent`/`not_required`/`unknown`）、`network`（`reachable`/`unreachable`/`skipped`）、`shared_login_count`（仅 codex：本机已有多少别的节点共用同一条 codex 登录）。CLI 按 **daemon 建出的子节点实际拿到的 PATH** 解析；登录只看文件/变量名**是否存在**，从不读取或上报内容。**旧 daemon 不报时整个键缺席**；它**不改变** `can_create_nodes` 的语义。`opencode-cli` 的结果还可以带 `generation`（`v1` 或 `v2`）和 `accepted`（布尔）。旧 daemon 省略这两格；它们不把 `state` 变成 `ready`，也不改变 `can_create_nodes`。

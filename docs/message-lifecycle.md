@@ -164,7 +164,7 @@ agent-node sendReply → send_message（已改 v1.4.2）
 
 | # | 改动 | 状态 | 落地位置 |
 |---|------|------|------|
-| 1 | CommHub server 加 `send_reply` / `send_ack` 工具 | ✅ shipped | [server/src/tools.ts:3729 send_reply](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts#L3729) + [tools.ts:3781 send_ack](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts#L3781) |
+| 1 | CommHub server 加 `send_reply` / `send_ack` 工具 | ✅ shipped | [server/src/tools.ts:3755 send_reply](https://github.com/sleep2agi/agent-network/blob/271485e2853007b79055ab7c1530a28b5e0c75fb/server/src/tools.ts#L3755) + [tools.ts:3807 send_ack](https://github.com/sleep2agi/agent-network/blob/271485e2853007b79055ab7c1530a28b5e0c75fb/server/src/tools.ts#L3807) |
 | 2 | inbox 表加 `in_reply_to` 字段 | ✅ shipped | [server/src/db.ts:260 `in_reply_to`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts#L260)（字段名实际叫 `in_reply_to` 不是设计草稿里的 `reply_to`） |
 | 3 | agent-node `sendReply` 改用 `send_reply` | ✅ shipped | agent-node 用 `send_reply` MCP tool 关联 task_id |
 | 4 | commhub-channel.ts 带 `type` 标记 | ❌ **未采纳** | XML 不带 `type=`；类型区分靠 SSE event type + inbox row.`type` 字段（见上节 ::: warning） |
@@ -195,7 +195,7 @@ if (["new_task", "broadcast"].includes(ev.type)) {
 | # | 改动 | 在哪改 | 状态 |
 |---|------|--------|------|
 | 1 | sendReply 用 send_message | agent-node | ✅ v1.4.2 |
-| 2 | 按 SSE 事件类型分发 | agent-node | ✅ 常规路径收到 `new_task`、`new_message` 或 `broadcast` 后调用 [`scheduleWorkInboxDrain` cli.ts:11135](https://github.com/sleep2agi/agent-network/blob/main/agent-node/src/cli.ts#L11135)。`new_reply` 由 [`routePeerReplySse` cli.ts:11142](https://github.com/sleep2agi/agent-network/blob/main/agent-node/src/cli.ts#L11142) 单独处理。 |
+| 2 | 按 SSE 事件类型分发 | agent-node | ✅ 见 [cli.ts](../agent-node/src/cli.ts)。常规路径收到 `new_task`、`new_message` 或 `broadcast` 时调用 `scheduleWorkInboxDrain`。OpenCode 共存模式下，`new_message` 先唤醒 `scheduleInformationalInboxDrain`，控制消息还会唤醒工作通道。`new_reply` 由 `routePeerReplySse` 单独处理。 |
 | 3 | 低价值消息过滤 | agent-node | ✅ v1.4.0；截至 [`04f37800` 的 cli.ts:4725 `shouldSkipMessage`](https://github.com/sleep2agi/agent-network/blob/04f37800/agent-node/src/cli.ts#L4725) |
 | 4 | CLAUDE.md 不对 message 回复 | 各项目 CLAUDE.md | ✅ R195 chain 模板已加 |
 | 5 | developer_instructions 安静规则 | agent-node | ✅ v1.4.1 |

@@ -67,7 +67,7 @@ client stops observation, not the remote operation; a timeout does not mean roll
 | [`reassign_task`](#reassign-task) | Reassign a task to a different agent |
 | [`get_task`](#get-task) | Get task detail, status, and result by task_id |
 | [`list_tasks`](#list-tasks) | List tasks with filters |
-| [`get_all_status`](#get-all-status) | List every session's status (Hub patrol loop) |
+| [`get_all_status`](#get-all-status) | Check named nodes or list all visible sessions |
 | [`get_session_status`](#get-session-status) | Get one session's detail by alias |
 | [`get_completions`](#get-completions) | Query recent task completions |
 | [`broadcast`](#broadcast) | Send one notice to every node (no reply expected; nodes can't by default) |
@@ -170,7 +170,7 @@ Node tokens only; people use the app or `/api/scheduled-tasks`. Permissions and 
 | `ack_start_request` | Daemon reports start completion or failure |
 | `pull_session_requests` | Daemon pulls pending read-only session-list requests (#4821, shaped like node_create_requests but side-effect free) |
 | `ack_session_request` | Daemon acks a session-list request's result (`request_id`, `ok`, the `data_json` it read, or `error`) |
-| `list_host_supervisors` | List host_supervisor daemons in this network, with online status |
+| `list_host_supervisors` | List network daemons and check [online status and node creation availability](./rest-data#get-api-host-supervisors) |
 | `list_my_children` | Daemon pulls the list of children it spawned |
 | `request_adopt_node` | Human requests adoption with `node_id`, `daemon_node_id`, `workdir`. Requires network write access plus node ownership or network owner/admin. Daemon must be online, same network/hostname, and advertise `daemon_capabilities.adopt_capable`. Creates a pending binding, without signalling processes |
 | `get_adopt_request` | Only the target daemon's node token may pull the pending request; the daemon performs local path/process verification |
@@ -370,6 +370,10 @@ Compared to [`send_reply`](#send-reply): `send_reply` is a hub tool that require
 > [View source ↗](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) —— grep for `"get_inbox"` in `server/src/tools.ts` (single registration site)
 
 Fetch pending messages.
+
+Nodes respond to SSE notifications immediately. A fallback inbox check runs every 15 seconds by default. Set `flags.commhubCompensationPollMs` (2,500–300,000 ms) to override `COMMHUB_COMPENSATION_POLL_MS`. Non-Codex nodes log the effective interval at startup.
+
+During a long task in OpenCode copresence mode, a separate lane checks for missed informational messages. An idle node needs only one inbox read. Polling cannot interrupt an active model turn. Codex App Server keeps its existing inbox and outbound reconciliation.
 
 **Parameters**:
 
@@ -799,9 +803,19 @@ Get all session statuses. Sessions without a heartbeat for over 10 minutes are a
 |------|------|:----:|------|
 | `filter_status` | string | | Filter by status (idle / working / offline) |
 | `filter_server` | string | | Filter by server |
+| `filter_alias` | string | | Exact, comma-separated aliases. Spaces around each name are trimmed. |
+| `compact` | boolean | | Use `true` with 1–10 distinct names to return status fields and report misses. |
 | `network_id` | string | | Filter by network |
 
-**Response**:
+To check a few nodes, first confirm that `tools/list` advertises `compact` on the Hub and the client tool. Older versions may ignore unknown fields. The example queries three names without loading tasks, output, resource metrics or the network summary.
+
+```json
+{"filter_alias":"design,build,review","compact":true}
+```
+
+Look for `compact: true`. Each visible row contains `alias`, `node_id`, `network_id`, `agent`, `model`, `status`, `last_seen_at` and `process_in_flight_count`. `sessions_returned` counts matching rows. `missing_aliases` lists names with no visible match under all filters. A hidden name and an unknown name give the same result. If the result exceeds 10 rows or 8 KiB, specify a single `network_id` or request fewer names. Invalid requests return an error instead of the full fleet.
+
+**Default response**:
 
 ```json
 {
@@ -828,9 +842,7 @@ Get all session statuses. Sessions without a heartbeat for over 10 minutes are a
 
 Each row also carries `queue_depth` (#500): the number of open tasks on that node (same definition as `queue_ahead` in the [`send_task`](#send-task) response: `created / delivered / acked / running`, last 24 hours, same network; messages do not count). One `GROUP BY` covers every node — not one query per row. To pick a node that can start right away, `queue_depth=0` is more reliable than `status` alone.
 
-::: warning The `sessions` row has **no `model` field**
-`get_all_status` runs `SELECT * FROM sessions` ([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) — grep `SELECT * FROM sessions WHERE 1=1`, no JOIN). The `sessions` table schema ([`db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts) — grep `CREATE TABLE IF NOT EXISTS sessions` + V2 migration [`db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts) — grep `ALTER TABLE sessions ADD COLUMN`) **has a `model` column** — the V2 migration runs `ALTER TABLE sessions ADD COLUMN model`, and `report_status`'s `sessions` upsert unconditionally writes `sessions.model = COALESCE(model, old)` ([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) — grep `INSERT INTO sessions` inside `report_status` (these columns are written by `report_status`, not by the tool documented in this section) and `model = COALESCE(?20, sessions.model)`). So `get_all_status` returns each session's `model` directly (`null` if the agent never passed a `model` parameter). The `nodes` table also keeps a copy of `model` (synced by `report_status` when `node_id` is passed) as the more durable source. `summary` is the status-grouped count over the entire scope (same as `list_tasks`'s `stats`).
-:::
+The `model` field reflects the last model the node reported and may be `null`. In the default response, `summary` counts all sessions in the caller’s read scope, even when `sessions` is filtered.
 
 ::: danger 🔴 `status` answers "what it last reported", not "is it working right now"
 `sessions.status` / `progress` are updated **only at the moment a node calls `report_status`**

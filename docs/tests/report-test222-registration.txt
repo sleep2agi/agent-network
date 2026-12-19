@@ -1,0 +1,17 @@
+#1532 and #1205, attachment HTTP suite
+Source f68805746bd95f32eb104497117fb4123656788d
+run.sh Git blob c47195bb5559bd8bb579edda2a1c0b4b5d205a22
+
+Docker run used --init --network=none --cpus=2 with the real Hub on loopback.
+The unmodified 238feca7 script first passed 22/22 on the minimal image.
+The bound f6880574 script passes 24/24, including two additional checks
+for the server's SHA-256 and a conflicting digest on a populated cache.
+
+Negative checks
+  * Wrong RUNSH_BLOB at container launch exits 1 before starting the Hub.
+  * Mounting just the previous fetch-attachment.ts from the parent of
+    e637122c into this container gives 21 passes and 3 failures.
+    The missed metadata check, acceptance of a conflicting digest and
+    cross-tenant cache reuse are each reported.
+
+This is one container, not evidence of a desktop or OS-specific test.

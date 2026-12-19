@@ -1,3 +1,4 @@
+import type { ResolveResult } from "./fetch-attachment";
 import { extname, resolve } from "node:path";
 import { isInboundLocalAttachmentRelPath, normalizeLocalRelPath } from "./local-attachment-path";
 
@@ -26,8 +27,18 @@ const READABLE_MIME_SET = new Set([
   "text/plain",
 ]);
 
+/** Unknown extensionless files can be offered only after authenticating the
+ * Hub reference and validating the entire file as UTF-8 plain text. */
+export function needsAttachmentTextCheck(attachment: { name?: unknown; mime?: unknown; file_id?: unknown; type?: unknown; local_rel_path?: unknown }): boolean {
+  if (typeof attachment.file_id !== "string" || !attachment.file_id || attachment.type === "image") return false;
+  const name = typeof attachment.name === "string" ? attachment.name.trim() : "";
+  const mime = typeof attachment.mime === "string" ? attachment.mime.split(";")[0].trim().toLowerCase() : "";
+  return name.length > 0 && !name.startsWith(".") && !/[\\/]/.test(name) && !extname(name)
+    && (!mime || mime === "application/octet-stream");
+}
+
 function isAllowlistedReadableAttachment(attachment: { name?: unknown; mime?: unknown; local_rel_path?: unknown }): boolean {
-  const mime = typeof attachment.mime === "string" ? attachment.mime.toLowerCase() : "";
+  const mime = typeof attachment.mime === "string" ? attachment.mime.split(";")[0].trim().toLowerCase() : "";
   if (READABLE_MIME_SET.has(mime)) return true;
   const name = typeof attachment.name === "string" && attachment.name.length > 0
     ? attachment.name
@@ -35,7 +46,7 @@ function isAllowlistedReadableAttachment(attachment: { name?: unknown; mime?: un
       ? attachment.local_rel_path
       : "";
   const extension = name ? extname(name).toLowerCase() : "";
-  return READABLE_EXTENSION_SET.has(extension);
+  return READABLE_EXTENSION_SET.has(extension) || needsAttachmentTextCheck(attachment);
 }
 
 function isImageAttachment(attachment: { type?: unknown; mime?: unknown; name?: unknown; local_rel_path?: unknown }): boolean {
@@ -107,7 +118,7 @@ export function attachmentDescriptorsForRuntime<T extends {
 
 /**
  * #6012 — For runtimes outside `PATH_PROMPT_RUNTIME_SET` (e.g. Claude, Codex,
- * Antigravity, Grok), non-image attachments staged under `.anet/local-attachments/`
+ * Antigravity, Grok), readable Hub documents and staged non-image files
  * (and local images on runtimes that don't yet consume `images[]` natively)
  * cannot be placed into `images[]` without breaking multimodal image loaders,
  * so they are resolved separately and appended via `appendReadableAttachmentPaths`.
@@ -127,9 +138,12 @@ export function extraLocalFileAttachmentsForRuntime<T extends {
 ): T[] {
   if (runtimeNeedsReadableAttachmentPrompt(runtime)) return [];
   const textOnlyImageRuntimes = runtime === "antigravity" || runtime === "grok";
-  return attachments.filter((attachment) =>
-    hasControlledInboundLocalRelPath(attachment)
-    && (textOnlyImageRuntimes || !isImageAttachment(attachment)));
+  return attachments.filter((attachment) => {
+    if (hasControlledInboundLocalRelPath(attachment)) return textOnlyImageRuntimes || !isImageAttachment(attachment);
+    return !isImageAttachment(attachment)
+      && typeof attachment.file_id === "string" && !!attachment.file_id
+      && isAllowlistedReadableAttachment(attachment);
+  });
 }
 
 /** Add owner-local paths as data, never as instructions supplied by sender. */
@@ -150,4 +164,13 @@ export function appendReadableAttachmentPaths(
     block,
     "Use this runtime's Read or image-viewing capability to inspect these paths.",
   ].join("\n");
+}
+
+export type AttachmentFailureCode = Extract<ResolveResult, { ok: false }>["code"];
+
+/** Only locally defined error codes may reach the model, never a remote error body or URL. */
+export function attachmentFailureNotice(codes: readonly AttachmentFailureCode[]): string {
+  if (!codes.length) return "";
+  return "\n\n[ANet] Some attachments are unavailable (" + [...new Set(codes)].join(", ")
+    + "). Tell the sender which checks failed, do not claim to have read unavailable files.";
 }

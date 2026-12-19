@@ -40,8 +40,35 @@ echo "doc_blob=$( { printf 'blob %d\0' "$(wc -c < "$DOC")"; cat "$DOC"; } | sha1
 echo "tmux=$(tmux -V)"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
-kill_all() { tmux kill-server 2>/dev/null || true; sleep 0.2; }
-mk() { tmux -u new-session -d -s "$1" "sleep 600"; }
+# A private socket per case avoids both inherited $TMUX and the previous
+# server's asynchronous shutdown. Never address the user's default server.
+unset TMUX TMUX_PANE
+fixture_dir=$(mktemp -d /tmp/anet-test812.XXXXXXXX)
+case_id=0
+socket=
+fixture_tmux() { command tmux -S "${socket:?}" -f /dev/null "$@"; }
+stop_case() {
+  [[ -n "$socket" && -S "$socket" ]] || return 0
+  local id
+  while IFS= read -r id; do
+    [[ "$id" =~ ^\$[0-9]+$ ]] || continue
+    fixture_tmux kill-session -t "$id" 2>/dev/null || true
+  done < <(fixture_tmux list-sessions -F '#{session_id}' 2>/dev/null)
+}
+cleanup() {
+  stop_case
+  rm -f -- "$fixture_dir"/case-* "$fixture_dir"/e[134]
+  rmdir -- "$fixture_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+next_case() {
+  stop_case
+  case_id=$((case_id + 1))
+  socket="$fixture_dir/case-$case_id"
+}
+mk() { fixture_tmux -u new-session -d -s "$1" "cat"; }
 
 # ---------------------------------------------------------------------------
 # L0 — 把命令从文档里抽出来。抽不到就红:那说明文档改了形状,
@@ -71,12 +98,12 @@ render_target() { node="$1" eval "printf '%s' \"$DOC_TARGET\""; }
 # L1 — 文档那条 target 对存在的 session 必须真的能抓到
 # ---------------------------------------------------------------------------
 echo "[L1] the doc's target resolves a session that exists"
-kill_all
+next_case
 mk "测试-桥"
 T=$(render_target "测试")
 echo "  rendered=$T"
-tmux -u capture-pane -p -t "$T" >/dev/null 2>/tmp/e1 \
-  || fail "文档那条 target 抓不到已存在的 session:rc≠0,stderr=[$(cat /tmp/e1)]"
+fixture_tmux -u capture-pane -p -t "$T" >/dev/null 2>"$fixture_dir/e1" \
+  || fail "文档那条 target 抓不到已存在的 session:rc≠0,stderr=[$(cat "$fixture_dir/e1")]"
 echo "  OK rc=0"
 
 # ---------------------------------------------------------------------------
@@ -86,7 +113,7 @@ echo "  OK rc=0"
 # ---------------------------------------------------------------------------
 echo "[L2] dropping the window index makes capture-pane fail loudly"
 set +e
-out=$(tmux -u capture-pane -p -t "=测试-桥" 2>&1); rc=$?
+out=$(fixture_tmux -u capture-pane -p -t "=测试-桥" 2>&1); rc=$?
 set -e
 [[ "$rc" -ne 0 ]] || fail "缺 :0 时 capture-pane 竟然成功了 —— 文档那句 ':0 才可用' 就不成立了"
 printf '%s' "$out" | grep -qF "can't find pane" \
@@ -104,11 +131,11 @@ echo "  OK rc=$rc msg=can't find pane"
 #      把一个陈旧 pane 的内容当成活节点的现状交给你。'=' 让它红。
 # ---------------------------------------------------------------------------
 echo "[L3] '=' guards against a stale session that has your target as a prefix"
-kill_all
+next_case
 mk "A站狗-桥-old"        # 残留;真正的 A站狗-桥 不存在
 
 set +e
-tmux -u capture-pane -p -t "A站狗-桥:0" >/dev/null 2>/tmp/e3; rc_loose=$?
+fixture_tmux -u capture-pane -p -t "A站狗-桥:0" >/dev/null 2>"$fixture_dir/e3"; rc_loose=$?
 set -e
 [[ "$rc_loose" -eq 0 ]] \
   || fail "前提不成立:不带 = 时本应前缀命中残留的 A站狗-桥-old 并 rc=0,实际 rc=$rc_loose"
@@ -116,32 +143,32 @@ echo "  loose  -t 'A站狗-桥:0'  rc=0   ← 抓到的是残留的 A站狗-桥-
 
 T2=$(render_target "A站狗")
 set +e
-tmux -u capture-pane -p -t "$T2" >/dev/null 2>/tmp/e4; rc_exact=$?
+fixture_tmux -u capture-pane -p -t "$T2" >/dev/null 2>"$fixture_dir/e4"; rc_exact=$?
 set -e
 [[ "$rc_exact" -ne 0 ]] \
   || fail "文档那条 target 在节点不存在时竟然 rc=0 —— 它没能挡住前缀命中残留 session"
-grep -qF "can't find session" /tmp/e4 \
-  || fail "精确形式红了,但不是红在 \"can't find session\" 上:[$(cat /tmp/e4)]"
+grep -qF "can't find session" "$fixture_dir/e4" \
+  || fail "精确形式红了,但不是红在 \"can't find session\" 上:[$(cat "$fixture_dir/e4")]"
 echo "  exact  -t '$T2' rc=$rc_exact msg=can't find session"
 
 # 对照:节点名互为前缀时,两种写法都红 —— 记下来是为了不让人以为 '=' 是在
 # 防这个。名字歧义要靠文档里第 2 步的 session 名对照,不是靠 '='。
-kill_all
+next_case
 mk "A站狗2-桥"
 set +e
-tmux -u capture-pane -p -t "A站狗-桥:0" >/dev/null 2>&1; rc_a=$?
-tmux -u capture-pane -p -t "=A站狗-桥:0" >/dev/null 2>&1; rc_b=$?
+fixture_tmux -u capture-pane -p -t "A站狗-桥:0" >/dev/null 2>&1; rc_a=$?
+fixture_tmux -u capture-pane -p -t "=A站狗-桥:0" >/dev/null 2>&1; rc_b=$?
 set -e
 [[ "$rc_a" -ne 0 && "$rc_b" -ne 0 ]] \
   || fail "对照场景变了:A站狗2-桥 在场时问 A站狗-桥 本应两种写法都红,实际 loose=$rc_a exact=$rc_b"
 echo "  对照:A站狗2-桥 在场时问 A站狗-桥 → 两种写法都红(= 不是防这个的)"
 
 # '=' 同时会关掉 fnmatch。不带 '=' 时 '甲-*' 能解析成 '甲-桥'。
-kill_all
+next_case
 mk "甲-桥"
 set +e
-tmux -u capture-pane -p -t "甲-*:0" >/dev/null 2>&1; rc_glob=$?
-tmux -u capture-pane -p -t "=甲-*:0" >/dev/null 2>&1; rc_noglob=$?
+fixture_tmux -u capture-pane -p -t "甲-*:0" >/dev/null 2>&1; rc_glob=$?
+fixture_tmux -u capture-pane -p -t "=甲-*:0" >/dev/null 2>&1; rc_noglob=$?
 set -e
 [[ "$rc_glob" -eq 0 ]]    || fail "不带 = 时 '甲-*:0' 本应 fnmatch 命中 甲-桥,实际 rc=$rc_glob"
 [[ "$rc_noglob" -ne 0 ]]  || fail "带 = 时 '甲-*:0' 不应再被当成通配,实际 rc=$rc_noglob"
@@ -154,11 +181,11 @@ echo "  glob   -t '甲-*:0' rc=0 / -t '=甲-*:0' rc=$rc_noglob   ← '=' 也关�
 #      display-message,就会拿到一个静默的空结果。
 # ---------------------------------------------------------------------------
 echo "[L4] the same malformed target fails loudly for capture-pane, silently for display-message"
-kill_all
+next_case
 mk "A站狗-桥"
 set +e
-o_nowin=$(tmux -u display-message -p -t "=A站狗-桥" "#{session_name}" 2>/dev/null); rc_nowin=$?
-o_win=$(tmux -u display-message -p -t "=A站狗-桥:0" "#{session_name}" 2>/dev/null); rc_win=$?
+o_nowin=$(fixture_tmux -u display-message -p -t "=A站狗-桥" "#{session_name}" 2>/dev/null); rc_nowin=$?
+o_win=$(fixture_tmux -u display-message -p -t "=A站狗-桥:0" "#{session_name}" 2>/dev/null); rc_win=$?
 set -e
 [[ "$rc_nowin" -eq 0 && -z "$o_nowin" ]] \
   || fail "display-message 缺 :0 的行为变了:rc=$rc_nowin out=[$o_nowin](本套件记录的是 rc=0 + 空)"
@@ -173,9 +200,9 @@ echo "  display-message -t '=A站狗-桥:0' rc=0 out=A站狗-桥"
 #      这里把它变成可执行的断言。
 # ---------------------------------------------------------------------------
 echo "[L5] list-panes rows are <session>|<cmd>, so a '桥\$' anchor misses them"
-kill_all
+next_case
 mk "甲-桥"; mk "甲-appsrv"
-rows=$(tmux -u list-panes -a -F '#{session_name}|#{pane_current_command}')
+rows=$(fixture_tmux -u list-panes -a -F '#{session_name}|#{pane_current_command}')
 printf '%s\n' "$rows" | grep -qE '桥\|' || fail "'桥\\|' 匹配不到任何行,实际内容:[$rows]"
 if printf '%s\n' "$rows" | grep -qE '桥$'; then
   fail "'桥\$' 竟然匹配到了 —— 说明行格式不再是 <session>|<cmd>,文档那句解释就过期了"
@@ -191,16 +218,15 @@ echo "  OK  '桥\\|' 命中,'桥\$' 不命中"
 echo "[L6] witnessed-red: strip '=' from the doc's own target and the silent-wrong-node bug returns"
 MUT_TARGET=${DOC_TARGET/=/}
 [[ "$MUT_TARGET" != "$DOC_TARGET" ]] || fail "变异是字节 no-op —— 文档那条 target 里根本没有 '='"
-kill_all
+next_case
 mk "A站狗-桥-old"
 render_mut() { node="$1" eval "printf '%s' \"$MUT_TARGET\""; }
 TM=$(render_mut "A站狗")
 set +e
-tmux -u capture-pane -p -t "$TM" >/dev/null 2>&1; rc_mut=$?
+fixture_tmux -u capture-pane -p -t "$TM" >/dev/null 2>&1; rc_mut=$?
 set -e
 [[ "$rc_mut" -eq 0 ]] \
   || fail "去掉 '=' 之后仍然红(rc=$rc_mut)—— 那 L3 的绿就不是 '=' 挣来的"
 echo "  MUTATION_RED doc-target-without-equals target='$TM' rc=$rc_mut (静默命中残留的 A站狗-桥-old)"
 
-kill_all
 echo "RESULT: PASS"

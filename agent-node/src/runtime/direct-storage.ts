@@ -389,10 +389,12 @@ export async function uploadBufferViaStorageRelay(opts: {
   };
 }
 
-export type DirectDownloadProbeResult =
+export type DirectDownloadProbeResult = ({ size?: number; sha256?: string } & (
   | { kind: "direct"; url: string; fallbackUrl?: string; headers: Record<string, string>; provider?: string }
   | { kind: "hub" }
-  | { kind: "auth_failed"; status: number };
+  | { kind: "auth_failed"; status: number }
+  | { kind: "invalid_metadata" }
+));
 
 /** Probe GET /api/files/:id/direct without consuming non-JSON responses. */
 export async function probeDirectDownloadTarget(opts: {
@@ -423,9 +425,16 @@ export async function probeDirectDownloadTarget(opts: {
       return { kind: "hub" };
     }
     const body: any = await res.json();
-    if (body?.ok === true && body?.mode === "direct" && typeof body?.url === "string" && body.url) {
+    if (body?.ok !== true || (body.mode !== "direct" && body.mode !== "hub")) return { kind: "hub" };
+    if ((body.file_id !== undefined && body.file_id !== opts.fileId)
+        || (body.size !== undefined && (!Number.isSafeInteger(body.size) || body.size < 0))
+        || (body.sha256 !== undefined && body.sha256 !== ""
+            && (typeof body.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(body.sha256)))) return { kind: "invalid_metadata" };
+    const metadata = { size: body.size, sha256: body.sha256?.toLowerCase() || undefined };
+    if (body.mode === "hub") return { kind: "hub", ...metadata };
+    if (typeof body.url === "string" && body.url) {
       return {
-        kind: "direct",
+        kind: "direct", ...metadata,
         url: body.url,
         ...(typeof body.fallback_url === "string" && body.fallback_url ? { fallbackUrl: body.fallback_url } : {}),
         headers: cleanStringHeaders(body.headers),

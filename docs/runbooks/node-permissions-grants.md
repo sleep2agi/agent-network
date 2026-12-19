@@ -32,7 +32,9 @@ from/to plus `actor_node_id`, `via: permissions_grant` and a human-readable
 ## Isolated verification
 
 ```sh
-sg docker -c 'docker build -f tests/test4616-permissions/Dockerfile -t anet-test4616-permissions .'
+sg docker -c 'docker build --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test4616-permissions/run.sh)" \
+  -f tests/test4616-permissions/Dockerfile -t anet-test4616-permissions .'
 sg docker -c 'docker run --rm --network none anet-test4616-permissions'
 ```
 

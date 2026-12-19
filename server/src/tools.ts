@@ -56,11 +56,11 @@ import { lockNodeAlias } from "./node-token-ownership.js";
 import { clearNodeFromAgentTeams, agentTeamWhoami } from "./agent-teams.js";
 import { parseDbTimestampMs } from "./db-timestamp.js";
 import { z } from "zod/v4";
-import { nodeHealthSchema, normalizeNodeHealth, recordNodeHealth } from "./node-health-store.js";
+import { NODE_HEALTH_TTL_MS, nodeHealthSchema, normalizeNodeHealth, recordNodeHealth } from "./node-health-store.js";
 import { readTokenUsage, reportTokenUsage } from "./node-token-usage.js";
 import { assertNodeHealthy } from "./node-health-guard.js";
 import { noteModelAuthHealth } from "./model-auth-notify.js";
-import { numberedAliasInClause, parseAliasFilter } from "./alias-filter.js";
+import { COMPACT_ALIAS_LIMIT, compactStatusText, numberedAliasInClause, parseAliasFilter } from "./alias-filter.js";
 import { createHash } from "node:crypto";
 import { activeNodeTokenIds, revokeNodeTokens } from "./node-token-identity.js";
 import { observeToolsCallRejections } from "./mcp-rejection-log.js";
@@ -68,7 +68,8 @@ import { db, uuidv4, logTaskEvent, chainReplyToParent, hashToken, generateId, ge
 import { pgUtcTimestamptz } from "./db-adapter.js";
 import { sessionTaskOnDispatch } from "./session-task-on-dispatch.js";
 import { TASK_CONTENT_MAX, sessionTaskPreview } from "./shared/task-content-limit.js";
-import { getSSEStats, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent } from "./push.js";
+import { daemonUnreachable, observeDaemonReport, daemonCreateStatus } from "./daemon-reachability.js";
+import { getSSEStats, hasNodeSubscriber, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent, reportTaskRetry } from "./push.js";
 import { deferOfflineIfAnotherCopyConnected } from "./node-identity-conflict.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
 import { pendingInboxCount } from "./inbox-count.js";
@@ -1403,8 +1404,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // Report-only, memory-only; any malformed shape degrades to "not reported"
       // instead of rejecting the whole report (see node-health-store.ts).
       health: nodeHealthSchema,
+      // #3798 Only literal true from the bound node counts. As with codex_login,
+      // keep tools/list small and ignore bad telemetry without failing a heartbeat.
+      sse_retry: z.unknown().optional(),
     },
-    async ({ resume_id, alias, status, task, task_id: activeTaskId, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
+    async ({ resume_id, alias, status, task, task_id: activeTaskId, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, sse_retry: sseRetry, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
       const effectiveNetId = getNetworkId(netId);
       const sessionNetId = effectiveNetId ?? "default";
       if (!callerTokenIsNetwork || !enforceNetworkId) {
@@ -1821,6 +1825,20 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             hostname: hn ?? null,
             config_snapshot: cfgSnap ?? null,
           });
+          // #3827 / #3798. Only trust a node speaking for itself (as in GET /events).
+          const creatingDaemon = cfgSnap?.role === "host_supervisor" && cfgSnap.daemon_capabilities?.can_create_nodes === true;
+          const retrying = sseRetry === true && status !== "offline";
+          if ((upserted.result === "inserted" || upserted.result === "updated")
+              && (creatingDaemon || retrying)
+              && callerTokenIsNetwork && callerTokenId && effectiveNetId) {
+            const owner = resolveNodeCaller(callerTokenId);
+            if (owner.ok && owner.kind === "node" && owner.nodeId === node_id
+                && owner.networkId === effectiveNetId && owner.alias === effectiveAlias) {
+              if (retrying) reportTaskRetry(effectiveAlias, effectiveNetId, node_id, Date.now() + NODE_HEALTH_TTL_MS);
+              if (creatingDaemon) observeDaemonReport({ node_id, alias: effectiveAlias, network_id: effectiveNetId },
+                hasNodeSubscriber(effectiveAlias, effectiveNetId, node_id));
+            }
+          }
           if (upserted.result === "refused" && upserted.reason === "identity_mismatch") {
             db.run("UPDATE sessions SET node_id = NULL WHERE resume_id = ?1 AND node_id = ?2", [resume_id, node_id]);
           }
@@ -2484,7 +2502,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "get_all_status",
-    "Session status; queue_depth = open tasks; description = role (full: get_session_status). Use comma-separated filter_alias for specific nodes; unfiltered can be large.",
+    "Session status. Use compact=true with 1-10 exact filter_alias names for a short reply.",
     {
       filter_status: z.string().max(50).optional(),
       filter_server: z.string().max(200).optional(),
@@ -2493,20 +2511,29 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // status of THREE nodes could not get it from this tool at all. The patrol
       // loop still wants everything, hence optional rather than required.
       filter_alias: z.string().max(2000).optional()
-        .describe("One alias, or several separated by commas. Exact matches only."),
+        .describe("Comma-separated exact aliases"),
+      compact: z.boolean().optional(),
       network_id: z.string().max(200).optional().describe("Filter by network"),
     },
-    async ({ filter_status, filter_server, filter_alias, network_id: netId }) => {
+    async ({ filter_status, filter_server, filter_alias, compact, network_id: netId }) => {
       const readScope = resolveReadScope(netId);
       if (readScope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: readScope.denied }) }] };
-      const cacheKey = allStatusCacheKey(readScope, [filter_status ?? null, filter_server ?? null, filter_alias ?? null]);
+      const aliasFilter = parseAliasFilter(filter_alias);
+      const aliases = [...new Set(aliasFilter.aliases)];
+      if (compact && (aliases.length === 0 || aliases.length > COMPACT_ALIAS_LIMIT)) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "compact_requires_1_to_10_aliases" }) }] };
+      }
+      // Small exact lookups read the current state and never reuse the full projection.
+      const cacheKey = compact ? null : allStatusCacheKey(readScope, [filter_status ?? null, filter_server ?? null, filter_alias ?? null]);
 
       // Round-2/4 review ③: stale-marking moved to startStaleSessionSweeper()
       // (background timer, ~60s cadence). Read path no longer fires UPDATE.
       // Members restricted to granted agents always read fresh: a grant/revoke must
       // take effect on the next call, not up to TTL later.
       const { text, hit } = cachedAllStatus(readScope.agentRestriction ? null : cacheKey, () => {
-      let sql = "SELECT * FROM sessions WHERE 1=1";
+      let sql = compact
+        ? "SELECT alias, node_id, network_id, agent, model, status, last_seen_at, process_in_flight_count FROM sessions WHERE 1=1"
+        : "SELECT * FROM sessions WHERE 1=1";
       const params: any[] = [];
       sql = addAgentNetworkScope(sql, params, readScope, { alias: "alias", nodeId: "node_id" });
       // Numbered placeholders only: the scope clause above already uses ?N, and the PG adapter numbers a bare `?`
@@ -2514,13 +2541,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // parameter $3" on PostgreSQL; SQLite happened to number them right).
       if (filter_status) { params.push(filter_status); sql += ` AND status = ?${params.length}`; }
       if (filter_server) { params.push(filter_server); sql += ` AND server = ?${params.length}`; }
-      const aliasFilter = parseAliasFilter(filter_alias);
-      const aliases = aliasFilter.aliases;
       if (aliasFilter.sql) {
         sql += numberedAliasInClause(aliases, params.length);
         params.push(...aliases);
       }
       sql += " ORDER BY updated_at DESC";
+      if (compact) {
+        // The same alias may exist in several *visible* networks. Ask the caller
+        // to narrow scope instead of omitting rows or serializing the roster.
+        const matches = db.all<{ alias: string }>(sql + " LIMIT " + (COMPACT_ALIAS_LIMIT + 1), ...params);
+        return compactStatusText(aliases, matches);
+      }
       // #500 step 2 — queue_depth = open tasks on that node (task-queue-ahead.ts); one GROUP BY, not one query per row.
       const rows = db.all<any>(sql, ...params);
       const depth = queueDepthByNode(rows.map((r: any) => r.alias));
@@ -5941,6 +5972,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     throw e;
   };
 
+  function unreachableReply(daemon_node_id: string) {
+    return { content: [{ type: "text" as const, text: JSON.stringify({
+      ok: false, error: "daemon_unreachable", daemon_node_id,
+      remediation_hint: "The daemon event stream is disconnected. Check the daemon connection to the Hub or select another host.",
+    }) }] };
+  }
+
   // RFC-026 §9.2.1 / #338 PR2 — list_host_supervisors.
   // Surfaces host_supervisor daemons in the caller's network with
   // online flag + declared capabilities. Replaces the prior `node_daemon_`
@@ -6053,6 +6091,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             runtimes_supported: runtimes,
             allowed_secret_keys: secrets,
             host_telemetry: telemetry,
+            ...daemonCreateStatus(r, snapParsed),
             ...sanitizeRuntimeInstallCapability(snapParsed),
             ...sanitizeWindowsRuntimeBoundaryCapabilities(snapParsed),
             ...(workdirRoot ? { default_workdir_root: workdirRoot } : {}),
@@ -6175,11 +6214,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // `can_create_nodes` at all leaves the field UNDEFINED in the
       // snapshot. Do NOT fail-closed on undefined — that would silently
       // start rejecting every daemon on the old (preview.10 through .55
-      // roughly) shape. Only `=== false` gates; `=== true` and `undefined`
-      // both pass through (new-guard-matches-existing-stance).
+      // roughly) shape. Only a local false or a verified prolonged SSE outage
+      // on a capable daemon (#3827) blocks dispatch.
       try {
         const snap = daemon.config_snapshot ? JSON.parse(daemon.config_snapshot) : null;
         const caps = snap?.daemon_capabilities;
+        if (snap?.role === "host_supervisor" && daemonUnreachable(daemon, caps?.can_create_nodes)) {
+          return unreachableReply(daemon_node_id);
+        }
         if (caps && caps.can_create_nodes === false) {
           const reason: string = (typeof caps.create_nodes_blocked_reason === "string"
             && caps.create_nodes_blocked_reason.length > 0)
@@ -6688,6 +6730,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!enforceUserId) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "auth_required" }) }] };
       }
+      // clone_node uses the same daemon and queue. Reject before minting a token.
+      const status = daemonCreateStatus(daemon, daemon.config_snapshot);
+      if (status.create_nodes_blocked_reason === "daemon_unreachable") return unreachableReply(decision.daemonNodeId);
       const childToken = generateNetworkToken();
       const childTokenId = generateId("tok");
       const requestId = newRequestId();

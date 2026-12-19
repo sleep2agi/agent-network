@@ -7,6 +7,8 @@ export function createInboxRecovery(options: {
   intervalMs: number;
   suspended: () => boolean;
   wake: () => void;
+  /** Poll only. Check lane occupancy before scheduling the work drain. */
+  wakeBusyInformational?: () => void;
   every?: (tick: () => void, ms: number) => () => void;
 }) {
   const every = options.every ?? ((tick, ms) => {
@@ -16,12 +18,14 @@ export function createInboxRecovery(options: {
   });
   const acknowledged = new Set<string>();
   let cancel: (() => void) | undefined;
-  function wake() {
-    if (cancel && !options.suspended()) options.wake();
+  function wake(cause: "poll" | "ack") {
+    if (!cancel || options.suspended()) return;
+    if (cause === "poll") options.wakeBusyInformational?.();
+    options.wake();
   }
   return {
     start() {
-      cancel ??= every(wake, options.intervalMs);
+      cancel ??= every(() => wake("poll"), options.intervalMs);
     },
     stop() {
       cancel?.();
@@ -36,7 +40,7 @@ export function createInboxRecovery(options: {
       if (acknowledged.size > 80) acknowledged.delete(acknowledged.values().next().value!);
       // The current drain is busy. One dirty bit covers all ACKs on its page,
       // SSE signals and timer ticks that arrived during the running turn.
-      wake();
+      wake("ack");
     },
     pending<T extends { id: string }>(page: T[]): T[] {
       return page.filter(row => !acknowledged.has(row.id));

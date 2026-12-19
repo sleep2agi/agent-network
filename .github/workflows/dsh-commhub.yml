@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - "integrations/dsh-commhub/**"
+      - "integrations/dsh-anet/**"
       - ".github/workflows/dsh-commhub.yml"
   push:
     branches: [main]
     paths:
       - "integrations/dsh-commhub/**"
+      - "integrations/dsh-anet/**"
       - ".github/workflows/dsh-commhub.yml"
 
 # #2136 —— 同一 PR 重新 push 时**取消上一轮还在排队的运行**。
@@ -32,3 +34,5 @@ jobs:
       # @deepseek-ai packages are installed here.
       - run: npm test
         working-directory: integrations/dsh-commhub
+      - run: npm test
+        working-directory: integrations/dsh-anet

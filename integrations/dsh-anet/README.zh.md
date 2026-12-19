@@ -9,6 +9,7 @@
 - **人类账号登录**：登录一次即可，节点 token 自动签发；登录状态保存在 `~/.anet/dsh/account.json`（0600）。
 - **节点绑定 session**：任务在该节点的 session 里执行，上下文连续；随时可切换 session。
 - SSE 门铃（`/events/<alias>`）+ 60 秒兜底轮询；本地账本保证回件恰好一次；`report_status` 心跳（`agent: "dsh"`）。
+- 设置页打开时每 5 秒读取一次本机连接状态。最近一次心跳成功且消息流已建立才显示「已连接」。一条通道失败时显示「连接受限」，节点会自动重试。状态只能反映已观测到的连接与断开，无法判断没有断开通知的静默断流。
 
 ## 安装
 
@@ -56,5 +57,5 @@ ANET_USER_TOKEN=utok_... node scripts/connect.mjs \
 ## 测试
 
 ```bash
-cd integrations/dsh-commhub && npm test   # node --test，进程内假 hub，不需要装 DSH
+cd integrations/dsh-anet && npm test   # node --test，进程内假 hub，不需要装 DSH
 ```
