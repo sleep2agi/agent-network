@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""文档站里 blob/<ref>/<file>#L<N> 形式的源码行号引用,有没有指到不存在的东西。
+"""docs-site/ 与 docs/ 里 blob/<ref>/<file>#L<N> 形式的源码行号引用,有没有指到不存在的东西。
 
 背景:#831。当时 docs-site 下这类引用**全部**钉在 `main` 上,没有一个钉在
 不可变的 commit。钉 main 的锚点在每次重构后都会漂,而漂了不会有任何东西报错 ——
@@ -63,7 +63,7 @@ REPO = Path(ARGS[0]).resolve() if ARGS else Path.cwd()
 # 「请从基线里删掉」。让人手工去数该删哪几条,是在把一个机械操作交给记忆力。
 WRITE_BASELINE = "--write-baseline" in FLAGS
 BASELINE = REPO / "docs" / "doc-source-pins-baseline.txt"
-DOC_ROOT = "docs-site"
+DOC_ROOTS = ("docs-site", "docs")
 
 PIN = re.compile(
     r"https://github\.com/sleep2agi/agent-network/blob/"
@@ -90,15 +90,15 @@ def tracked_docs() -> tuple[list[str], str]:
     """
     if (REPO / ".git").exists():
         out = subprocess.run(
-            ["git", "-C", str(REPO), "ls-files", DOC_ROOT],
+            ["git", "-C", str(REPO), "ls-files", "-z", "--", *DOC_ROOTS],
             capture_output=True, text=True, check=True,
-        ).stdout.split()
+        ).stdout.split("\0")
         return ([f for f in out if f.endswith(SCANNED_SUFFIXES)], "git")
 
-    root = REPO / DOC_ROOT
     walked = [
         str(path.relative_to(REPO))
-        for path in sorted(root.rglob("*"))
+        for root in DOC_ROOTS
+        for path in sorted((REPO / root).rglob("*"))
         if path.is_file()
         and path.name.endswith(SCANNED_SUFFIXES)
         and "node_modules" not in path.parts
@@ -244,6 +244,13 @@ def main() -> int:
         return 2
 
     files, mode = tracked_docs()
+    # Keep the website's exact denominator visible. A larger docs/ tree
+    # must never hide a missing file or pin in the original test831 suite.
+    site_files = [f for f in files if f.startswith("docs-site/")]
+    site_pins, site_occurrences, _ = collect_pins(site_files)
+    print(f"site_scanned_doc_files={len(site_files)}")
+    print(f"site_unique_pins={len(site_pins)}")
+    print(f"site_pin_occurrences={site_occurrences}")
     pins, occurrences, pinned_to_sha = collect_pins(files)
     print(f"listing_mode={mode}")
     print(f"scanned_doc_files={len(files)}")
@@ -252,10 +259,10 @@ def main() -> int:
     print(f"pin_doc_pairs={sum(len(v) for v in pins.values())}")
     print(f"unique_pins={len(pins)}")
 
-    # 分母承重:扫不到任何 pin 时不能报绿 —— 那多半是 DOC_ROOT 写错或后缀表漏了,
+    # 分母承重:扫不到任何 pin 时不能报绿 —— 那多半是 DOC_ROOTS 写错或后缀表漏了,
     # 而"零个坏 pin"和"根本没扫到东西"打印出来是同一片绿。
-    if not pins:
-        print("FAIL: 一个 pin 都没扫到 —— 检查 DOC_ROOT / SCANNED_SUFFIXES 是不是坏了", file=sys.stderr)
+    if not site_pins:
+        print("FAIL: docs-site 下一个 pin 都没扫到 —— 检查 DOC_ROOTS / SCANNED_SUFFIXES 是不是坏了", file=sys.stderr)
         return 1
 
     broken: dict[str, tuple[str, str]] = {}

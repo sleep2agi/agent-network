@@ -63,9 +63,9 @@ out=$(python3 "$CHECK" "$ROOT")
 printf '%s\n' "$out" | sed 's/^/  /'
 
 mode=$(printf '%s' "$out" | sed -nE 's/^listing_mode=(.*)$/\1/p')
-files=$(printf '%s' "$out" | sed -nE 's/^scanned_doc_files=([0-9]+)$/\1/p')
-uniq=$(printf '%s' "$out" | sed -nE 's/^unique_pins=([0-9]+)$/\1/p')
-occ=$(printf '%s' "$out" | sed -nE 's/^pin_occurrences=([0-9]+)$/\1/p')
+files=$(printf '%s' "$out" | sed -nE 's/^site_scanned_doc_files=([0-9]+)$/\1/p')
+uniq=$(printf '%s' "$out" | sed -nE 's/^site_unique_pins=([0-9]+)$/\1/p')
+occ=$(printf '%s' "$out" | sed -nE 's/^site_pin_occurrences=([0-9]+)$/\1/p')
 broken=$(printf '%s' "$out" | sed -nE 's/^broken_pins=([0-9]+)$/\1/p')
 
 [[ "$mode" == "walk" ]] || fail "镜像里应当走目录遍历,实际 listing_mode=$mode"
@@ -349,6 +349,20 @@ echo "  OK rc=0  broken_pins=$broken(全部在基线里)"
 # ---------------------------------------------------------------------------
 # L2 — witnessed-red ①:新增一个坏 pin,必须红,且红在「新的失效 pin」上
 # ---------------------------------------------------------------------------
+# #852: exercise docs/ independently. A working docs-site/ scan can mask a
+# missing docs/ copy, a listing regression, or a skipped source directory.
+echo "[L1b] repo docs must detect an out-of-range link"
+repo_doc=$(first_md_under "$ROOT/docs")
+cp "$repo_doc" /tmp/repo-doc.bak
+printf '\n[bogus](https://github.com/sleep2agi/agent-network/blob/main/channel/commhub-channel.ts#L99999)\n' >> "$repo_doc"
+rc=0
+repo_mut=$(python3 "$CHECK" "$ROOT" 2>&1) || rc=$?
+cp /tmp/repo-doc.bak "$repo_doc"
+[[ "$rc" -eq 1 && "$repo_mut" == *channel/commhub-channel.ts#L99999* && "$repo_mut" == *line-out-of-range* ]] \
+  || fail "docs/ 失效链接未被正确检出"
+python3 "$CHECK" "$ROOT" >/dev/null || fail "docs/ 复原后未通过"
+echo "  MUTATION_RED repo-docs-out-of-range rc=$rc"
+
 echo "[L2] witnessed-red: a NEW broken pin must turn it red"
 VICTIM=$(first_md_under "$ROOT/docs-site")
 [[ -n "$VICTIM" ]] || fail "找不到可用于变异的文档"
