@@ -159,6 +159,15 @@ describe("report_status: 同 alias 换 resume_id 时,描述性列从被替换的
     const set = await call(tools.report_status!, { resume_id: RESUME_SDK, alias: ALIAS, status: "working", os_user: "alice", network_id: NET_ID });
     expect(set.ok, JSON.stringify(set)).toBe(true);
     expect(osRows()).toEqual([{ resume_id: RESUME_SDK, os_user: "alice" }]);
+    // The handler must also defend against malformed older clients, even when
+    // invoked without the SDK's schema parser.
+    for (const invalid of ["trailing\n", "\u0007control", "  ", "x".repeat(257)]) {
+      const bad = await call(tools.report_status!, {
+        resume_id: RESUME_SDK, alias: ALIAS, status: "idle", os_user: invalid, network_id: NET_ID,
+      });
+      expect(bad.ok).toBe(true);
+      expect(osRows()).toEqual([{ resume_id: RESUME_SDK, os_user: "alice" }]);
+    }
     const keep = await call(tools.report_status!, { resume_id: RESUME_SDK, alias: ALIAS, status: "idle", network_id: NET_ID });
     expect(keep.ok, JSON.stringify(keep)).toBe(true);
     expect(osRows()).toEqual([{ resume_id: RESUME_SDK, os_user: "alice" }]);
@@ -166,7 +175,7 @@ describe("report_status: 同 alias 换 resume_id 时,描述性列从被替换的
 
   test("换 resume_id 且本次不带 os_user 时,从被替换的那行接手", async () => {
     seed();
-    db.run("UPDATE sessions SET os_user = ?1 WHERE resume_id = ?2", ["alice", RESUME_SDK]);
+    db.run("UPDATE sessions SET os_user = ?1, secret_keys = ?2 WHERE resume_id = ?3", ["alice", "[]", RESUME_SDK]);
     const tools = buildHandlers();
     const r = await call(tools.report_status!, { resume_id: RESUME_CLI, alias: ALIAS, status: "working", network_id: NET_ID });
     expect(r.ok, JSON.stringify(r)).toBe(true);

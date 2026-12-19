@@ -1,3 +1,4 @@
+import { reportedOsUser } from "./os-user.js";
 import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterChanged } from "./all-status-cache.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { sanitizeCodexQuotaForSnapshot, sanitizeCodexQuotaSnapshotInPlace, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
@@ -1602,10 +1603,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // A resume_id handover DELETE+INSERTs a row that starts NULL, so copy
         // the replaced row only when this report omits the field. COALESCE
         // keeps a value already on the surviving row.
-        if (osUser) {
+        const account = reportedOsUser(osUser);
+        const previousAccount = reportedOsUser(handover?.os_user);
+        if (account) {
           db.run(
             `UPDATE sessions SET os_user = ?2, updated_at = datetime('now') WHERE resume_id = ?1`,
-            [resume_id, osUser],
+            [resume_id, account],
+          );
+        } else if (previousAccount) {
+          db.run(
+            `UPDATE sessions SET os_user = COALESCE(os_user, ?2) WHERE resume_id = ?1`,
+            [resume_id, previousAccount],
           );
         }
         // #1474 — its own UPDATE for the same reason as os_user: the INSERT /
@@ -1634,11 +1642,6 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           db.run(
             `UPDATE sessions SET secret_keys = COALESCE(secret_keys, ?2) WHERE resume_id = ?1`,
             [resume_id, handover.secret_keys],
-          );
-        } else if (typeof handover?.os_user === "string" && handover.os_user) {
-          db.run(
-            `UPDATE sessions SET os_user = COALESCE(os_user, ?2) WHERE resume_id = ?1`,
-            [resume_id, handover.os_user],
           );
         }
         if (handover) {

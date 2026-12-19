@@ -162,6 +162,7 @@ import {
 import { acquireNodeInstanceLock, type NodeInstanceLockHandle } from "./node-instance-lock.js";
 import { currentTeamRulesOutcome } from "./runtime/team-rules-inject.js";
 import { hostname as osHostname, homedir } from "os";
+import { collectOsUser } from "./os-user";
 import { codexTuiAlignmentNotice } from "./codex-tui-alignment";
 import { packageRootFrom } from "./runtime/package-root";
 import { processRulesFileRequests, startRulesFilePolling } from "./runtime/rules-file";
@@ -2813,6 +2814,7 @@ const register = async () => {
     resume_id: RESUME_ID, alias, status: "idle",
     server: osHostname(), hostname: osHostname(),
     agent: RUNTIME_AGENT_LABEL, project_dir: process.cwd(),
+    os_user: collectOsUser() ?? undefined,
     version: AGENT_NODE_VERSION,
     // #3294 —— 与 version 并列：version 是标签，build_commit 是「哪一份字节」。
     // 老 Hub 会把不认识的顶层键**静默丢弃**（#2211 的先例），所以先发发送侧是安全的。
@@ -3154,6 +3156,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
   const reportResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
+    os_user: collectOsUser() ?? undefined,
     ...(activeTaskId && task === rawTask ? { task_id: activeTaskId } : {}),
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
     // 我是怎么连到 Hub 的(loopback / https / plain)：Hub 的传输闸门靠这一格判

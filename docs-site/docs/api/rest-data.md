@@ -64,7 +64,9 @@ Hub 是单线程（Bun + 同步 SQLite），所以「事件循环被占住」和
 
 > [源码 ↗](https://github.com/sleep2agi/agent-network/blob/main/server/src/server.ts)
 
-获取所有 session 状态。
+获取当前凭据可见的会话状态。
+
+完整响应中的 `sessions[].os_user` 是节点进程通过操作系统上报的账号。例如，使用有效用户令牌请求 `/api/status?network_id=net_xxx&alias=example&full=1` 可以读取该网络中指定节点的账号。旧节点未上报、值无效或请求未限定到已授权的网络时返回 `null`。旧 Hub 可能省略此字段。客户端应显示「未上报」，不要从工作目录推算账号。`light=1` 的列表不包含该字段。
 
 ```bash
 curl "http://localhost:9200/api/status?network_id=net_xxx" \

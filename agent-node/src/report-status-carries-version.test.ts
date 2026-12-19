@@ -27,6 +27,7 @@ describe("#1809 report_status 负载带 version", () => {
     expect(blocks.length).toBeGreaterThanOrEqual(1);
     for (const b of blocks) {
       expect(b, b.slice(0, 200)).toMatch(/^\s*version:\s*AGENT_NODE_VERSION\s*,/m);
+      expect(b).toContain("os_user: collectOsUser() ?? undefined");
     }
   });
 
@@ -41,5 +42,6 @@ describe("#1809 report_status 负载带 version", () => {
     for (; i < src.length && depth > 0; i++) { if (src[i] === "{") depth++; else if (src[i] === "}") depth--; }
     const block = src.slice(open, i);
     expect(block, block.slice(0, 200)).toMatch(/^\s*version:\s*AGENT_NODE_VERSION\s*,/m);
+    expect(block).toContain("os_user: collectOsUser() ?? undefined");
   });
 });
