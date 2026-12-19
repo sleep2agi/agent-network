@@ -358,6 +358,8 @@ report_completion({
 
 Antigravity、OpenCode 等节点确认收件后会再查一次，忙时到达的多次提醒会合并。调试日志 `inbox poll: 0 messages` 表示本次没有待处理的新消息。Codex App Server 继续使用原有的收件和出站任务检查。
 
+OpenCode 共处模式执行长任务时，即使漏掉实时通知，节点也会按上述间隔单独检查普通消息。空闲时只查一次收件箱。启动日志 `inbox recovery: every 15000 ms` 显示生效的间隔。轮询本身不会打断正在执行的模型回合。
+
 **参数**：
 
 | 参数 | 类型 | 必需 | 说明 |

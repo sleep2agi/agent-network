@@ -371,6 +371,10 @@ Compared to [`send_reply`](#send-reply): `send_reply` is a hub tool that require
 
 Fetch pending messages.
 
+Nodes respond to SSE notifications immediately. A fallback inbox check runs every 15 seconds by default. Set `flags.commhubCompensationPollMs` (2,500–300,000 ms) to override `COMMHUB_COMPENSATION_POLL_MS`. Non-Codex nodes log the effective interval at startup.
+
+During a long task in OpenCode copresence mode, a separate lane checks for missed informational messages. An idle node needs only one inbox read. Polling cannot interrupt an active model turn. Codex App Server keeps its existing inbox and outbound reconciliation.
+
 **Parameters**:
 
 | Parameter | Type | Required | Description |

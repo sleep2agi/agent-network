@@ -3710,6 +3710,13 @@ const inboxRecovery = RUNTIME === "codex-app-server" ? null : createInboxRecover
   intervalMs: inboxIntervalMs,
   suspended: () => sseSupersede.inboxSuspended,
   wake: scheduleWorkInboxDrain,
+  wakeBusyInformational() {
+    // #1179: an idle work read already finds messages. A busy lane can
+    // only set its dirty bit until the active turn releases it.
+    if (workInboxDrain.busy && RUNTIME === "opencode" && opencodeMode === "copresence") {
+      scheduleInformationalInboxDrain();
+    }
+  },
 });
 
 const commhubCompensation: CompensationPoller | null = RUNTIME === "codex-app-server"
@@ -9704,6 +9711,7 @@ async function processOpencodeCopresenceMessages() {
   if (sseSupersede.inboxSuspended) return;  // #507 — see processInbox
 
   const messages: OpenCodeInboxMessage[] = await getInbox();
+  if (sseSupersede.inboxSuspended) return;
   const pendingInformationalIds = new Set(
     messages.filter((msg) => (msg.type || "task") === "message").map((msg) => msg.id),
   );
@@ -9711,7 +9719,7 @@ async function processOpencodeCopresenceMessages() {
     if (!pendingInformationalIds.has(displayedId)) displayedInformationalMessageIds.delete(displayedId);
   }
   await drainInboxBatch(messages, async (msg) => {
-    if ((msg.type || "task") !== "message") return;
+    if (sseSupersede.inboxSuspended || (msg.type || "task") !== "message") return;
     if (inflightMessageIds.has(msg.id)) {
       debug(`skip inflight informational message ${msg.id.slice(0, 8)}`);
       return;
@@ -12356,6 +12364,7 @@ try {
   process.exit(1);
 }
 inboxRecovery?.start();
+if (inboxRecovery) log(`inbox recovery: every ${inboxIntervalMs} ms`);
 scheduleWorkInboxDrain();
 scheduleInformationalInboxDrain();
 commhubCompensation?.trigger("startup");

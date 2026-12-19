@@ -4861,6 +4861,7 @@
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::one failed inbox item does not starve later items in the same snapshot": 1,
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::repeated wakeups for the same drain coalesce into one dirty rerun": 1,
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::retry mode backs off and eventually completes the same drain": 1,
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::#1179 the real timer wakes copresence messages during work, never on a plain ACK": 1,
   "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::a displaced or stopped process cannot poll, repeated start and stop are safe": 1,
   "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::a missed event while busy gets an immediate drain after ACK, through the normal lane": 1,
   "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::idle polls ignore an already ACKed row but accept a retry with a new row ID": 1,
@@ -15577,6 +15578,7 @@
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::one failed inbox item does not starve later items in the same snapshot",
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::repeated wakeups for the same drain coalesce into one dirty rerun",
   "agent-node/src/runtime/inbox-drain-lane.test.ts::inbox drain lanes::retry mode backs off and eventually completes the same drain",
+  "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::#1179 the real timer wakes copresence messages during work, never on a plain ACK",
   "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::a displaced or stopped process cannot poll, repeated start and stop are safe",
   "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::a missed event while busy gets an immediate drain after ACK, through the normal lane",
   "agent-node/src/runtime/inbox-recovery.test.ts::#3902 non-Codex inbox recovery::idle polls ignore an already ACKed row but accept a retry with a new row ID",
@@ -21432,7 +21434,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "cf54618a4e66c28374f2591f577d65947f9f47ed",
+  "commit": "4e170026b00dd0cabad561e5faea6872e7e0992f",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

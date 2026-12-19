@@ -124,4 +124,70 @@ describe("#3902 non-Codex inbox recovery", () => {
     expect(cli).toContain("inboxRecovery.pending(rows)");
     expect(cli).toContain('if (result?.ok === true) inboxRecovery?.acknowledged(id)');
   });
+
+  test("#1179 the real timer wakes copresence messages during work, never on a plain ACK", async () => {
+    // Exercise the actual CLI wiring. Only the clock and the two lane bodies
+    // are substituted. The work turn cannot finish until we release it.
+    const cli = readFileSync(new URL("../cli.ts", import.meta.url), "utf8");
+    const start = cli.indexOf("const inboxRecovery =");
+    const end = cli.indexOf("const commhubCompensation:", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const connect = new Function(
+      "RUNTIME", "opencodeMode", "createInboxRecovery", "inboxIntervalMs",
+      "sseSupersede", "workInboxDrain", "scheduleWorkInboxDrain", "scheduleInformationalInboxDrain",
+      cli.slice(start, end) + "\nreturn inboxRecovery;",
+    );
+    const errors: unknown[] = [];
+    const work = createInboxDrainLane(e => errors.push(e));
+    const info = createInboxDrainLane(e => errors.push(e));
+    const session = { inboxSuspended: false };
+    const started = deferred(), release = deferred();
+    let tick = () => {}, turns = 0, reads = 0;
+    let block = false;
+    const run = async () => {
+      turns++;
+      if (block) { started.resolve(); await release.promise; }
+    };
+    const display = async () => { reads++; };
+    const attach = (runtime: string, mode: string) => connect(runtime, mode,
+      (opts: Parameters<typeof createInboxRecovery>[0]) => createInboxRecovery({
+        ...opts, every(fn, ms) { expect(ms).toBe(2500); tick = fn; return () => {}; },
+      }), 2500, session, work, () => work.schedule(run), () => info.schedule(display));
+    expect(attach("codex-app-server", "headless")).toBeNull();
+    const recovery = attach("opencode", "copresence");
+    recovery.start();
+    try {
+      tick();
+      await work.idle();
+      await info.idle();
+      expect([turns, reads]).toEqual([1, 0]); // one idle read
+      block = true;
+      work.schedule(run);
+      await started.promise;
+      recovery.acknowledged("done");
+      session.inboxSuspended = true;
+      tick();
+      await info.idle();
+      expect(reads).toBe(0);
+      session.inboxSuspended = false;
+      tick();
+      await info.idle();
+      expect([turns, reads]).toEqual([2, 1]); // still awaiting the work turn
+      recovery.stop();
+      tick();
+      const headless = attach("opencode", "headless");
+      headless.start();
+      tick();
+      headless.stop();
+      await info.idle();
+      expect(reads).toBe(1);
+    } finally {
+      recovery.stop();
+      release.resolve();
+      await work.idle();
+    }
+    expect(turns).toBe(3); // dirty-rerun, not parallel work
+    expect(errors).toEqual([]);
+  });
 });
