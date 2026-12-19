@@ -11,9 +11,13 @@ COPY agent-network ./agent-network
 COPY contracts ./contracts
 COPY server/src/contracts ./server/src/contracts
 COPY agent-node/src ./agent-node/src
+COPY tests/lib/verify-l1-source.sh ./tests/lib/
 COPY tests/test6305-daemon-recovery ./tests/test6305-daemon-recovery
 USER node
 WORKDIR /work/agent-network
+ARG SOURCE_COMMIT
+ARG RUNSH_BLOB
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
 CMD ["sh", "../tests/test6305-daemon-recovery/run.sh"]
 
 FROM preflight AS reconnect

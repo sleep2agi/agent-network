@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+sh "$(dirname "$0")/../lib/verify-l1-source.sh" "$0" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}"
 unset TMUX TMUX_PANE TMUX_TMPDIR
 root="$(mktemp -d)"
 export HOME="$root" ANET_TMUX_SOCKET="$root/private.sock"

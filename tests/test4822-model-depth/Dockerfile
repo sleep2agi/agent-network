@@ -16,6 +16,10 @@ FROM runtime
 COPY --from=install /usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe /tool/opencode
 COPY agent-node/src /repo/agent-node/src
 COPY scripts/opencode-v2-model-depth.ts /repo/scripts/opencode-v2-model-depth.ts
+COPY tests/lib/verify-l1-source.sh /repo/tests/lib/
 COPY tests/test4822-model-depth /repo/tests/test4822-model-depth
 WORKDIR /repo
+ARG SOURCE_COMMIT
+ARG RUNSH_BLOB
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
 CMD ["bash", "tests/test4822-model-depth/run.sh"]

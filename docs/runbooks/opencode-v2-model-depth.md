@@ -65,7 +65,9 @@ Non-ASCII directory headers retain the existing explicit transport limitation.
 ## Reproduce transport acceptance
 
 ```sh
-sg docker -c 'docker build -f tests/test4822-model-depth/Dockerfile -t anet-test4822 .'
+sg docker -c 'docker build --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test4822-model-depth/run.sh)" \
+  -f tests/test4822-model-depth/Dockerfile -t anet-test4822 .'
 sg docker -c 'docker run --rm --network none anet-test4822'
 ```
 
