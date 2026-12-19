@@ -2,7 +2,7 @@
   <a href="https://www.anet.sh/en/">
     <picture>
       <source media="(max-width: 600px)" srcset="docs/assets/readme/diagram-en-small.webp">
-      <img width="100%" src="docs/assets/readme/diagram-en.webp" alt="Desktop, mobile, web and CLI clients reach a self-hosted Hub. Each laptop or server runs an anet daemon for Claude Code, Codex, AGY, OpenCode and Grok nodes.">
+      <img width="100%" src="docs/assets/readme/diagram-en.webp" alt="Desktop, mobile, web and CLI clients connect to one Hub hosted on Alibaba Cloud, AWS or a local machine. It routes tasks to three example servers, each running an anet daemon with a mix of Claude Code, Codex, AGY, OpenCode and Grok runtimes.">
     </picture>
   </a>
 </p>

@@ -2,7 +2,7 @@
   <a href="https://www.anet.sh/">
     <picture>
       <source media="(max-width: 600px)" srcset="docs/assets/readme/diagram-zh-small.webp">
-      <img width="100%" src="docs/assets/readme/diagram-zh.webp" alt="桌面、手机、Web 和 CLI 通过自托管 Hub 连接笔记本和服务器。每台机器上的 anet daemon 管理 Claude Code、Codex、AGY、OpenCode 和 Grok 节点。">
+      <img width="100%" src="docs/assets/readme/diagram-zh.webp" alt="桌面端、手机端、Web 和 CLI 连接同一个自托管 Hub。Hub 可部署在阿里云、AWS 或本地，向三台示例服务器转发任务。每台服务器的 anet daemon 管理多种运行时，包括 Claude Code、Codex、AGY、OpenCode 和 Grok。">
     </picture>
   </a>
 </p>
