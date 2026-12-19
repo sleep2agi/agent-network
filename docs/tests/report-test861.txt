@@ -1,0 +1,37 @@
+# #861 — L1 registration for three missing suites
+2026-12-19. Baseline 4e170026. Docker, isolated loopback at runtime.
+
+Registration check
+  python3 .github/scripts/check-test-suite-registration.py --selftest     11/11
+  python3 .github/scripts/check-test-suite-registration.py
+    before   383 suites   302 registered   59 orphans   56 baseline   3 new
+    after    383 suites   305 registered   56 orphans   56 baseline   0 new
+  python3 .github/scripts/check-qa-trigger-coverage.py
+    all 164 detected CI directories can trigger qa.yml
+  bash scripts/qa.sh --list includes each new L1 marker.
+
+Reproduce the three L1 runs with Docker
+  QA_L1_ONLY="test4616-permissions test4822-model-depth test6305-daemon-recovery" bash scripts/qa.sh --l1
+
+Each image was built separately and executed with --init --network none --cpus=2.
+  test4616-permissions        2 policy + 15 HTTP tests passed
+  test4822-model-depth        40 unit tests passed
+    Stock @opencode/cli 2.0.22 and a loopback fixture provider
+    Low and high effort reached the provider. A combined config update
+    changed the model and depth. The CLI read back model other, depth high.
+    Binary SHA-256 32cf5aa0a69a650e36277e3315d189835ddc79fb9aa1d0aef5025be5af5ad122
+  test6305-daemon-recovery    11/11 passed, including a private tmux session
+
+The optional reconnect target is separate from the default L1 image.
+  docker build --target reconnect -t anet-reconnect-check -f tests/test6305-daemon-recovery/Dockerfile .
+  docker run --rm --init --network none --cpus=2 anet-reconnect-check
+  PASS, two real SSE connections, one worker, no false receiver.
+
+Runner regression
+  test823-l1-concurrency-cap at 5734bc89 passed with its Docker stub.
+  The stub observed --init --cpus=2 --network=none --memory=512m.
+  A request for host networking and a combined argument were rejected before run.
+
+Scope
+  The full QA workflow selects L1. Routine PRs may skip this layer.
+  The 56 historical omissions remain tracked separately. No baseline changes.

@@ -73,6 +73,10 @@ cat > "$BIN/docker" <<'STUB'
 # 只有真正的 `docker run` 才记事件。任何其它子命令(build/ps/rmi…)
 # 都不该计入并发峰值 —— 否则峰值会被无关调用抬高,断言就不再是在测闸门。
 [ "${1:-}" = "run" ] || exit 0
+if [[ -n "${T823_ARGS:-}" ]]; then
+  printf '%s\n' "$*" > "$T823_ARGS"
+  exit 0
+fi
 printf 'S %s %s\n' "$(date +%s%N)" "$$" >> "$T823_EV"
 sleep 1.2
 printf 'E %s %s\n' "$(date +%s%N)" "$$" >> "$T823_EV"
@@ -231,6 +235,30 @@ if [[ "$p" -gt 2 ]]; then say "  ok   zero_conc: 不限时峰值 $p > cap2 的 2
 else say "  FAIL zero_conc: 不限时峰值只有 $p,与 cap=2 无区别 —— 「不限」没有被验证"; fails=$((fails+1)); fi
 
 say ""
+# #861. Exercise the real runner with an isolated suite and the same Docker stub.
+test_args() (
+  set -eu
+  local tmp
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/scripts" "$tmp/tests/isolated"
+  cp "$ROOT/scripts/qa.sh" "$tmp/scripts/"
+  touch "$tmp/tests/isolated/qa.l1" "$tmp/tests/isolated/Dockerfile"
+  cd "$tmp"
+  export QA_L1_ONLY=isolated T823_ARGS="$tmp/forwarded"
+  printf '%s\n' --init --cpus=2 --network=none --memory=512m >tests/isolated/docker-run.args
+  bash scripts/qa.sh --l1 >"$tmp/valid" 2>&1
+  grep -Fxq 'run --rm --init --cpus=2 --network=none --memory=512m anet-isolated' "$T823_ARGS"
+  for invalid in '--network=host' '--cpus=2 --network=host'; do
+    : >"$T823_ARGS"
+    printf '%s\n' "$invalid" >tests/isolated/docker-run.args
+    if bash scripts/qa.sh --l1 >"$tmp/denied" 2>&1; then exit 1; fi
+    grep -q 'bad docker-run.args flag' "$tmp/denied"
+    test ! -s "$T823_ARGS"
+  done
+)
+test_args
+check isolated_args "$?" 0 "only supported isolation and resource flags reach the Docker runner"
+
 say "failures=$fails"
 if [[ "$fails" -eq 0 ]]; then say "RESULT: PASS"; else say "RESULT: FAIL"; fi
 cat "$report"
