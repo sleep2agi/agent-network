@@ -2400,6 +2400,7 @@
   "agent-node/src/codex-tui-alignment.test.ts::Codex co-presence TUI alignment::does not suggest a command without the shared remote": 1,
   "agent-node/src/codex-tui-alignment.test.ts::Codex co-presence TUI alignment::points a manual TUI at the bridge-written thread and node-local home": 1,
   "agent-node/src/codex-tui-alignment.test.ts::Codex co-presence TUI alignment::quotes every operator-controlled value instead of emitting a second command": 1,
+  "agent-node/src/commhub-mcp.test.ts::#824 status bridge::forwards the filter and refuses legacy full payloads for compact reads only": 1,
   "agent-node/src/commhub-mcp.test.ts::injectAgentFromSession::adds current alias to outbound message calls": 1,
   "agent-node/src/commhub-mcp.test.ts::injectAgentFromSession::adds current alias to outbound task calls": 1,
   "agent-node/src/commhub-mcp.test.ts::injectAgentFromSession::does not add from_session to read-only calls": 1,
@@ -13115,6 +13116,7 @@
   "agent-node/src/codex-tui-alignment.test.ts::Codex co-presence TUI alignment::does not suggest a command without the shared remote",
   "agent-node/src/codex-tui-alignment.test.ts::Codex co-presence TUI alignment::points a manual TUI at the bridge-written thread and node-local home",
   "agent-node/src/codex-tui-alignment.test.ts::Codex co-presence TUI alignment::quotes every operator-controlled value instead of emitting a second command",
+  "agent-node/src/commhub-mcp.test.ts::#824 status bridge::forwards the filter and refuses legacy full payloads for compact reads only",
   "agent-node/src/commhub-mcp.test.ts::injectAgentFromSession::adds current alias to outbound message calls",
   "agent-node/src/commhub-mcp.test.ts::injectAgentFromSession::adds current alias to outbound task calls",
   "agent-node/src/commhub-mcp.test.ts::injectAgentFromSession::does not add from_session to read-only calls",
@@ -21430,7 +21432,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "e637122ca27c0ccf290cdce54ca8322f27ed0098",
+  "commit": "cf54618a4e66c28374f2591f577d65947f9f47ed",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
