@@ -60,6 +60,7 @@ import { accessSync, constants as fsConstants } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolveAcpUploadMcpEntry } from "./runtime/acp-upload-mcp-entry";
 import { readFileSync, existsSync, writeFileSync, chmodSync, realpathSync, renameSync } from "fs";
+import { grokAcpPolicy } from "./runtime/acp-runner/permission-policy";
 import { runtimeErrorReplyText } from "./runtime/unverified-reply-text";
 import { AcpTurnCancelledError, isTurnAbort, UserStoppedTurn } from "./runtime/user-stopped-turn";
 import { resolveOpencodeTimeout, describeOpencodeTimeout } from "./runtime/opencode-timeout";
@@ -1237,6 +1238,9 @@ const toolsRaw = opts.tools || (Array.isArray(fileConfig.tools) ? fileConfig.too
 //   --tools "all"       → SDK preset (full Claude Code tool set)
 //   --tools "Read,Bash" → explicit allowlist
 //   --tools "" (absent) → SDK preset (the #101 fix; previously left empty)
+const grokPermissions = RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"
+  ? grokAcpPolicy(opts.tools ?? fileConfig.tools, fileConfig.flags?.dangerouslySkipPermissions)
+  : undefined;
 const TOOLS_EXPLICIT = toolsRaw === "all" ? null : toolsRaw.split(",").filter(Boolean);
 let TOOLS: string[] | typeof TOOLS_PRESET =
   toolsRaw === "all" ? TOOLS_PRESET
@@ -7316,6 +7320,7 @@ async function processWithGrok(
       binary: grokBinary,
       cwd: grokCwd,
       env: grokTurnEnv,
+      permissions: grokPermissions,
       sessionId,
       // #1958 / #6174 — pin model and hot-switch in-place on the warm session
       // via `session/set_model` + `session/set_config_option` (`reasoning_effort`),
@@ -11608,8 +11613,12 @@ if (AUTH_TOKEN) {
 
 // #101 fix: log resolved toolset shape. Co-presence reduces the generic config
 // to one runtime-owned process profile verified for the pinned TUI.
-const requestedToolsSummary =
-  Array.isArray(TOOLS)
+if (grokPermissions && (grokPermissions.tools || !grokPermissions.autoApprove)) {
+  warn("[grok] ACP client restrictions are active. They only govern requests sent to this client. Use OS isolation for Grok's internal tools.");
+}
+const requestedToolsSummary = grokPermissions
+  ? `ACP requests: ${grokPermissions.tools?.join(",") || (grokPermissions.tools ? "none" : "unrestricted tools")}, ${grokPermissions.autoApprove ? "allow once within policy" : "deny prompts"}`
+  : Array.isArray(TOOLS)
     ? (TOOLS.length ? `[${TOOLS.join(",")}]` : "(none)")
     : "all (Claude Code preset — built-in: WebFetch/WebSearch/Bash/Read/Write/Edit/Glob/Grep/Task/...)";
 log(`  tools:   ${GROK_COPRESENCE

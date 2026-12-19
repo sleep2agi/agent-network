@@ -4,6 +4,7 @@
 // transport small and runtime-agnostic; anet-specific task/reply mapping lives
 // in the adapter layer, not here.
 
+import { acpFileCapabilities, acpPermissionDecision, type AcpPermissionPolicy } from "./permission-policy";
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { withWindowsChildPath } from "../../shared/windows-child-env.js";
 import { EventEmitter } from "events";
@@ -77,7 +78,10 @@ export class GrokAcpClient extends EventEmitter {
    * 这个客户端同时服务 grok 与 agy 两条链，硬编码 "grok" 会让 antigravity
    * 节点的报错把人指向 `~/.grok/sessions/` 这种根本不存在的位置。
    */
-  constructor(private readonly runtimeLabel: string = "grok") {
+  constructor(
+    private readonly runtimeLabel: string = "grok",
+    private readonly permissions?: AcpPermissionPolicy,
+  ) {
     super();
   }
 
@@ -102,6 +106,12 @@ export class GrokAcpClient extends EventEmitter {
     const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...opts.env };
     if (opts.omitEnvKeys) {
       for (const key of opts.omitEnvKeys) delete mergedEnv[key];
+    }
+    if (this.permissions && (this.permissions.tools || !this.permissions.autoApprove)) {
+      // A daemon or login shell may have opted into a more permissive default.
+      for (const key of Object.keys(mergedEnv)) {
+        if (key.toUpperCase() === "GROK_DEFAULT_SELECTED_PERMISSION") delete mergedEnv[key];
+      }
     }
     this.child = spawn(bin, opts.argv ?? grokAgentStdioArgs(opts.model), {
       cwd: this.cwd,
@@ -358,11 +368,13 @@ export class GrokAcpClient extends EventEmitter {
   private resolveServerRequest(method: string, params: unknown): unknown {
     const p = asRecord(params) ?? {};
     if (method === "fs/read_text_file" || method === "fs/readTextFile") {
+      if (!acpFileCapabilities(this.permissions).readTextFile) throw new Error("ACP file read denied by node policy");
       const path = typeof p.path === "string" ? p.path : "";
       if (!path) throw new Error("fs/read_text_file missing path");
       return { content: readFileSync(this.safePath(path), "utf8") };
     }
     if (method === "fs/write_text_file" || method === "fs/writeTextFile") {
+      if (!acpFileCapabilities(this.permissions).writeTextFile) throw new Error("ACP file write denied by node policy");
       const path = typeof p.path === "string" ? p.path : "";
       if (!path) throw new Error("fs/write_text_file missing path");
       const content = typeof p.content === "string" ? p.content : (typeof p.text === "string" ? p.text : "");
@@ -371,6 +383,9 @@ export class GrokAcpClient extends EventEmitter {
     }
     if (method === "session/request_permission") {
       const options = Array.isArray(p.options) ? p.options.map(asRecord).filter(Boolean) as Record<string, unknown>[] : [];
+      if (this.permissions) {
+        return acpPermissionDecision(this.permissions, asRecord(p.toolCall)?.kind, options);
+      }
       const allowOnce =
         options.find((option) => option.optionId === "allow-once")
         ?? options.find((option) => option.kind === "allow_once")
