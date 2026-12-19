@@ -1,4 +1,4 @@
-// #1313 / parent #1302 — Linux OBSERVATION PROVIDER for the host-shared OpenCode
+// #1313 / parent #1302 — Linux / macOS OBSERVATION PROVIDER for the host-shared OpenCode
 // server: REAL PROCESS EVIDENCE, and nothing more.
 //
 // Scope split agreed with 通信牛 (2026-10-16): this module answers only "what
@@ -8,7 +8,9 @@
 // proves a generation — so no proven generation field exists here, and the argv
 // shape is reported under `diagnostics` with a note saying what it does not prove.
 //
-// ONE chain, from ONE process, then re-verified:
+// On macOS use the unique IPv4 listener and UID from lsof, with the start
+// stamp from the macOS launch probe. Never infer argv from a rendered string.
+// On Linux the same double observation uses procfs:
 //   /proc/net/tcp LISTEN inode for 127.0.0.1:<port>
 //     → /proc/<pid>/fd/* "socket:[inode]"   (EVERY process is a candidate)
 //     → /proc/<pid> uid (the HOLDER's own) | /proc/<pid>/stat start ticks
@@ -22,6 +24,7 @@
 import { readFileSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { opencodeBackendFor } from "./opencode-backend.js";
+import { darwinListener } from "./opencode-host-shared-darwin.js";
 import { readLiveProcess } from "./opencode-copresence/launcher-health.js";
 
 /** Why an observation could not be produced (every value is a refusal). */
@@ -86,6 +89,7 @@ export interface LiveProc {
 /** Injectable /proc surface: defaults read the real filesystem. */
 export interface HostSharedObserverDeps {
   platform?: NodeJS.Platform;
+  observeDarwinListener?: typeof darwinListener;
   readProcFile?: (path: string) => string;
   readDir?: (path: string) => string[];
   readLink?: (path: string) => string;
@@ -111,6 +115,7 @@ function errCode(error: unknown): string | undefined {
 function defaultDeps(): Required<HostSharedObserverDeps> {
   return {
     platform: process.platform,
+    observeDarwinListener: darwinListener,
     readProcFile: (path) => readFileSync(path, "utf8"),
     readDir: (path) => readdirSync(path),
     readLink: (path) => readlinkSync(path),
@@ -271,6 +276,15 @@ function locate(
   deps: Required<HostSharedObserverDeps>,
   port: number,
 ): { ok: true; snapshot: Snapshot } | { ok: false; reason: HostSharedObserveReason } {
+  if (deps.platform === "darwin") {
+    const listener = deps.observeDarwinListener(port);
+    if (!listener.ok) return listener;
+    const { pid, uid, inode } = listener;
+    const proc = deps.liveProcess(pid);
+    if (uid !== process.getuid?.() || proc?.pid !== pid || !/^[1-9]\d*$/.test(proc.ticks)
+      || !Number.isSafeInteger(Number(proc.ticks))) return { ok: false, reason: "identity_mismatch" };
+    return { ok: true, snapshot: { inode, pid, uid, ticks: proc.ticks } };
+  }
   const inodes = listenInodes(deps.readProcFile, port);
   if (inodes === "permission_denied") return { ok: false, reason: "permission_denied" };
   if (inodes.length === 0) return { ok: false, reason: "no_listener" };
@@ -308,7 +322,7 @@ export function observeHostSharedServe(
 ): HostSharedObserveResult {
   const deps = { ...defaultDeps(), ...overrides };
   try {
-    if (deps.platform !== "linux") return { ok: false, reason: "unsupported_platform" };
+    if (deps.platform !== "linux" && deps.platform !== "darwin") return { ok: false, reason: "unsupported_platform" };
     const parsed = parseLoopbackUrl(url);
     if (!parsed) return { ok: false, reason: "url_not_supported" };
     const { port } = parsed;
@@ -317,25 +331,27 @@ export function observeHostSharedServe(
     if (!first.ok) return first;
 
     let argv: string[] = [];
-    let argvReadable = true;
-    try {
-      argv = deps.readProcFile(`/proc/${first.snapshot.pid}/cmdline`).split("\0").filter((a) => a !== "");
-    } catch (error) {
-      const code = errCode(error);
-      if (code === "EACCES" || code === "EPERM") return { ok: false, reason: "permission_denied" };
-      argvReadable = false;
-    }
+    let argvReadable = false;
     let executable: string | null = null;
     let executableSource: "proc_exe" | "argv0" | null = null;
-    try {
-      executable = deps.readLink(`/proc/${first.snapshot.pid}/exe`);
-      executableSource = "proc_exe";
-    } catch {
-      // argv[0] is caller-controlled: keep it as a labelled fallback so later
-      // binding can never mistake it for the observed binary.
-      if (argvReadable && argv.length > 0) {
-        executable = argv[0];
-        executableSource = "argv0";
+    if (deps.platform === "linux") {
+      try {
+        argv = deps.readProcFile(`/proc/${first.snapshot.pid}/cmdline`).split("\0").filter((a) => a !== "");
+        argvReadable = true;
+      } catch (error) {
+        const code = errCode(error);
+        if (code === "EACCES" || code === "EPERM") return { ok: false, reason: "permission_denied" };
+      }
+      try {
+        executable = deps.readLink(`/proc/${first.snapshot.pid}/exe`);
+        executableSource = "proc_exe";
+      } catch {
+        // argv[0] is caller-controlled: keep it as a labelled fallback so later
+        // binding can never mistake it for the observed binary.
+        if (argvReadable && argv.length > 0) {
+          executable = argv[0];
+          executableSource = "argv0";
+        }
       }
     }
 
@@ -363,7 +379,7 @@ export function observeHostSharedServe(
           executableSource,
           /** The socket's creator uid from /proc/net/tcp — diagnostic only; it is
            *  NOT necessarily the holder's uid (inherited / SCM_RIGHTS fds). */
-          socketUid: socketUidFor(deps.readProcFile, port),
+          socketUid: deps.platform === "darwin" ? a.uid : socketUidFor(deps.readProcFile, port),
           argvTail: argvTailOf(argv),
           argvContract: argvReadable ? argvContractOf(deps, argv, port) : "none",
           argvContractNote: CONTRACT_NOTE,

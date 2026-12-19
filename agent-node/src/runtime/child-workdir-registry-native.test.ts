@@ -133,3 +133,64 @@ test.skipIf(!["darwin", "linux"].includes(process.platform))(
     }
   }, 10000,
 );
+
+// #3828: verify real Darwin socket and executable metadata independently
+// of the mocked provider. Only the package authority is a fixture here.
+test.skipIf(process.platform !== "darwin")("macOS binds only the pinned executable behind a private child listener", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { statSync } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const { observeHostSharedServe } = await import("./opencode-host-shared-observer");
+  const { darwinExecutable } = await import("./opencode-host-shared-darwin");
+  const { bindHostSharedServeGeneration } = await import("./opencode-host-shared-generation");
+  const { OPENCODE_V2_PIN } = await import("./opencode-versions");
+  const root = mkdtempSync(join(tmpdir(), "registered child-"));
+  const binary = join(root, "opencode");
+  let child: ChildProcess | undefined;
+  try {
+    execFileSync("/usr/bin/clang", ["-x", "c", "-", "-o", binary], {
+      timeout: 15000, input: [
+        "#include <netinet/in.h>", "#include <unistd.h>", "#include <stdio.h>",
+        "int main(void) {",
+        "  struct sockaddr_in addr = {0}; socklen_t len = sizeof(addr);",
+        "  addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);",
+        "  int fd = socket(AF_INET, SOCK_STREAM, 0);",
+        "  if (fd < 0 || bind(fd, (void*)&addr, len) || listen(fd, 1) || getsockname(fd, (void*)&addr, &len)) return 2;",
+        '  printf("%d\\n", ntohs(addr.sin_port)); fflush(stdout);',
+        "  getchar(); return 0;",
+        "}",
+      ].join("\n"),
+    });
+    child = spawn(binary, [], { stdio: ["pipe", "pipe", "inherit"] });
+    const port = await Promise.race([once(child.stdout!, "data").then(([data]) => Number(data)), once(child, "exit").then(() => 0)]);
+    expect(port).toBeGreaterThan(0);
+    const o = observeHostSharedServe("http://127.0.0.1:" + port);
+    if (!o.ok) throw new Error("listener refused: " + o.reason);
+    const evidence = o.processEvidence;
+    expect(evidence.pid).toBe(child.pid!);
+    expect(evidence.uid).toBe(process.getuid!());
+    const st = statSync(binary, { bigint: true });
+    const identity = { dev: String(st.dev), ino: String(st.ino), size: String(st.size) };
+    expect(darwinExecutable(evidence.pid)).toMatchObject(identity);
+    const digest = () => createHash("sha256").update(readFileSync(binary)).digest("hex");
+    const binaryFile = { ...identity, size: Number(st.size), sha256: digest() };
+    const pinned = { binary, binaryFile, generation: "v2" as const, expectedVersion: OPENCODE_V2_PIN };
+    const trust = { attest: () => pinned, revalidate: () => expect(digest()).toBe(binaryFile.sha256) };
+    const result = bindHostSharedServeGeneration(evidence, "v2", trust);
+    if (!result.ok) throw new Error("binding refused: " + result.reason);
+    expect(result.proof).toMatchObject(identity);
+    expect(bindHostSharedServeGeneration({ ...evidence, listenInode: "stale" }, "v2", trust))
+      .toEqual({ ok: false, reason: "observation_drift" });
+    const exited = once(child, "exit");
+    child.stdin!.end();
+    await exited;
+    expect(observeHostSharedServe(evidence.url).ok).toBe(false);
+  } finally {
+    if (child && child.exitCode === null && !child.signalCode) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);

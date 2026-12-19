@@ -200,8 +200,8 @@ describe("process evidence (injected /proc)", () => {
   });
 
 
-  test("non-Linux is explicitly unobservable", () => {
-    expect(observeHostSharedServe(URL_4096, fakeProc({ platform: "darwin" })))
+  test("Windows is explicitly unobservable", () => {
+    expect(observeHostSharedServe(URL_4096, fakeProc({ platform: "win32" })))
       .toEqual({ ok: false, reason: "unsupported_platform" });
   });
 

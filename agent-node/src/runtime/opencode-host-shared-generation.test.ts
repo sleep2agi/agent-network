@@ -73,8 +73,8 @@ describe("#1324 generation binding: fail-closed reasons", () => {
     expect(r.proof.sha256).toBe("a".repeat(64));
   });
 
-  test("non-Linux is never bound", () => {
-    expect(bindHostSharedServeGeneration(evidence, "v2", deps({ platform: "darwin" })))
+  test("Windows is never bound", () => {
+    expect(bindHostSharedServeGeneration(evidence, "v2", deps({ platform: "win32" })))
       .toEqual({ ok: false, reason: "unsupported_platform" });
   });
 
@@ -202,4 +202,20 @@ describe("#1324 generation binding: fail-closed reasons", () => {
     expect(r.proof.packageName).toBe("opencode-ai");
     expect(r.proof.packageVersion).toBe("1.18.34");
   });
+});
+
+test("Darwin only binds a stable binary with matching package evidence", () => {
+  const platform = "darwin";
+  expect(bindHostSharedServeGeneration(evidence, "v2", deps({ platform })).ok).toBe(true);
+  expect(bindHostSharedServeGeneration(evidence, "v2", deps({
+    platform, procExeIdentity: () => ({ ...attestedExe, ino: "77" }),
+  }))).toEqual({ ok: false, reason: "executable_identity_mismatch" });
+  let seen = false;
+  expect(bindHostSharedServeGeneration(evidence, "v2", deps({
+    platform, procExeIdentity: () => {
+      if (seen) return { ...attestedExe, dev: "42" };
+      seen = true;
+      return attestedExe;
+    },
+  }))).toEqual({ ok: false, reason: "observation_drift" });
 });
