@@ -821,6 +821,37 @@ describe("antigravity-acp warm keep-alive (#6005)", () => {
     }
   });
 
+  test("a split quota notice after replay fails without a live or final success", async () => {
+    if (process.platform === "win32") return;
+    const cwd = mkdtempSync(join(tmpdir(), "agy-stop-notice-"));
+    const sessionId = "agy-notice-replay";
+    const fixture = join(cwd, "history.json");
+    const warmSession = createAgyWarmSessionManager({ idleTtlMs: 60_000 });
+    try {
+      const previous = "An earlier ordinary answer with no quota warning.";
+      rememberAgyReply(previous, sessionId);
+      writeFileSync(fixture, JSON.stringify({ load: previous, chunks: [
+        previous, "\n", "⚠ Indi", "vidual quota reached. Please upgrade your subscription ",
+        "to increase your limits. Resets in 1h51m22s.\n",
+      ] }));
+      const live: string[] = [];
+      const attempt = runAgyAcpTurn({
+        cwd, binary: writeMockAgyBinary(cwd), sessionId, warmSession, prompt: "next",
+        env: { MOCK_LOG_FILE: join(cwd, "mock.jsonl"), MOCK_COLD_HISTORY: fixture },
+        onLiveUpdate: (u) => {
+          if (u.sessionUpdate === "agent_message_chunk") live.push((u.content as { text: string }).text);
+        },
+      });
+      await expect(attempt).rejects.toMatchObject({ code: "PROVIDER_QUOTA_EXHAUSTED" });
+      expect(live).toEqual([]);
+      expect(warmSession.hasWarmSession()).toBe(true);
+    } finally {
+      await warmSession.close("test cleanup");
+      forgetAgySession(sessionId);
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   test("cold session/load with partial history keeps old files out of live and final replies", async () => {
     if (process.platform === "win32") return;
     const cwd = mkdtempSync(join(tmpdir(), "agy-cold-history-"));

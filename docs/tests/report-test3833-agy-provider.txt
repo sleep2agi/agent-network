@@ -1,0 +1,22 @@
+#3833 — Antigravity end_turn can contain a provider failure
+
+The ACP subprocess fixture in warm-session.test.ts emits a successful
+end_turn following a split quota banner and replay. On main 3e44e524
+the test resolved (incorrect). The fixed turn rejects with
+PROVIDER_QUOTA_EXHAUSTED, emits no live answer and keeps its warm session.
+Bun 1.3.14, Docker without external networking. Six targeted suites:
+80 passed, 459 assertions. Agent-node TypeScript ratchet: no new errors.
+
+Built node CLI (Node 22.22.2), synthetic MCP/SSE Hub, mock agy acp process.
+Emit the individual quota banner with Resets in 1h51m22s. Inspect the
+outgoing send_peer_reply arguments and ack_inbox in the local Hub stub.
+Baseline     replied   original upgrade text present
+Cold turn    failed    safe code and reset interval, no upgrade text
+Warm turn    failed    safe code and reset interval, no upgrade text
+Two tasks: one session/new, two session/prompt, two replies and two ACKs.
+No production accounts, real quota, live Hub, or model API were used.
+
+Only complete notices without tool calls are classified. A quotation,
+partial match, warning followed by a deliverable, or output with recorded
+tool use is not grounds for overturning success. No Hub-wide text matching
+or automatic queueing of potentially executed work.
