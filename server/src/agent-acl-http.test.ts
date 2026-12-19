@@ -567,6 +567,9 @@ describe("cannot be abused", () => {
       expect((await get(aliceToken, `/api/nodes?node_id=${ref}`)).body.nodes).toEqual([]);
     }
     expect((await tool(aliceToken, "get_all_status", { network_id: NET, filter_alias: Z.alias })).sessions).toEqual([]);
+    const small = await tool(aliceToken, "get_all_status", { network_id: NET, filter_alias: Z.alias, compact: true });
+    expect(small.sessions).toEqual([]);
+    expect(small.missing_aliases).toEqual([Z.alias]);
   });
   test("SSE: agent channels are refused even for a granted agent; own channel is fine", async () => {
     for (const alias of [Z.alias, X.alias]) {

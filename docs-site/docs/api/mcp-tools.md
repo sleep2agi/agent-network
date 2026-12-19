@@ -54,7 +54,7 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 | [`reassign_task`](#reassign-task) | 把任务转给另一个 agent |
 | [`get_task`](#get-task) | 按 task_id 查详情、状态、结果 |
 | [`list_tasks`](#list-tasks) | 带过滤条件列任务 |
-| [`get_all_status`](#get-all-status) | 列全部会话状态（Hub 巡检用） |
+| [`get_all_status`](#get-all-status) | 按别名查节点状态，或列出全部可见会话 |
 | [`get_session_status`](#get-session-status) | 按 alias 查单个会话详情 |
 | [`get_completions`](#get-completions) | 查近期任务完成记录 |
 | [`broadcast`](#broadcast) | 给网络里所有节点发一条通知（不要求回复；节点默认不能发） |
@@ -796,9 +796,19 @@ send_task({
 |------|------|:----:|------|
 | `filter_status` | string | | 按状态过滤（idle / working / offline） |
 | `filter_server` | string | | 按服务器过滤 |
+| `filter_alias` | string | | 逗号分隔的别名，逐个去掉两端空格后精确匹配 |
+| `compact` | boolean | | 传 `true` 并指定 1–10 个不同别名，只查状态并列出未命中项 |
 | `network_id` | string | | 按网络过滤 |
 
-**返回值**：
+只查几个节点时，先在 Hub 和客户端的 `tools/list` 中确认工具支持 `compact`。旧版可能忽略陌生参数。下面的调用只查三个节点，省去任务、输出、资源和整个网络的统计。
+
+```json
+{"filter_alias":"设计,开发,测试","compact":true}
+```
+
+确认返回 `compact: true`。每行只含 `alias`、`node_id`、`network_id`、`agent`、`model`、`status`、`last_seen_at` 和 `process_in_flight_count`。`sessions_returned` 是实际行数，`missing_aliases` 是在当前权限和筛选条件下未匹配到的别名。无权查看和查无此名显示相同。若结果超过 10 行或 8 KiB，请指定一个 `network_id` 或分批查询。参数不合法时返回错误。
+
+**默认返回值**：
 
 ```json
 {
@@ -825,9 +835,7 @@ send_task({
 
 每行另带 `queue_depth`（#500）：这个节点上开着的任务数（与 [`send_task`](#send-task) 响应里 `queue_ahead` 同一口径：`created / delivered / acked / running`、最近 24 小时、同一网络；消息不算）。一条 `GROUP BY` 查出全部节点，不是每行一查。要挑一个能马上接活的节点，看 `queue_depth=0` 比只看 `status` 可靠 —— 见下面「`status` 回答的是什么」。
 
-::: warning `sessions` 行**没有** `model` 字段
-`get_all_status` 走 `SELECT * FROM sessions`（[`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 搜 `SELECT * FROM sessions WHERE 1=1`，无 JOIN）。`sessions` 表 schema（[`db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts) 搜 `CREATE TABLE IF NOT EXISTS sessions` + V2 migration [`db.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/db.ts) 搜 `ALTER TABLE sessions ADD COLUMN`）**有 `model` 列** —— V2 migration `ALTER TABLE sessions ADD COLUMN model`，且 `report_status` 的 `sessions` upsert 无条件写 `sessions.model = COALESCE(model, 旧值)`（[`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 在 `report_status` 段搜 `INSERT INTO sessions`（写这几列的是 `report_status`，不是本节这个 tool） 与 `model = COALESCE(?20, sessions.model)`）。所以 `get_all_status` 直接返回每个 session 的 `model`（agent 没传 `model` 参数时为 `null`）。`nodes` 表里也有一份 `model`（传 `node_id` 时由 `report_status` 同步），是更持久的来源。`summary` 是按 status 分组的全 scope 计数（同 `list_tasks` 的 `stats`）。
-:::
+`model` 显示节点最近上报的模型，尚未上报时可以为 `null`。默认返回的 `summary` 按调用方可见范围统计所有会话，独立于 `sessions` 的筛选条件。
 
 ::: danger 🔴 `status` 回答的是「它上次上报时是什么」,不是「它现在在不在干活」
 `sessions.status` / `progress` **只在节点主动调 `report_status` 的那一刻更新**([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 在 `report_status` 段搜 `INSERT INTO sessions`),`report_completion` 会把它复位成 idle([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) 在 `report_completion` 段搜 `UPDATE sessions SET status = 'idle', task = NULL, progress = 0`)。
