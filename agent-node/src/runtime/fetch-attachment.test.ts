@@ -503,6 +503,23 @@ describe("#1205 authenticated remote attachment integrity", () => {
     expect(readdirSync(deps.cacheDir)).toEqual([]);
   });
 
+  test("extensionless UTF-8 text is readable, binary content is never delivered as text", async () => {
+    const { files, deps, resolve } = fixture();
+    Object.assign(deps, { nodeId: "n_another", trustedLocalAttachmentSender: true });
+    files.bytes = "文A";
+    files.hash = digestOf(files.bytes);
+    expect(await resolve()).toMatchObject({ ok: true, bytes: 4 });
+    files.bytes = "MZ\0A";
+    files.hash = digestOf(files.bytes);
+    expect(await resolve()).toMatchObject({ ok: false, code: "unsupported_attachment" });
+    expect(await resolve()).toMatchObject({ ok: false, code: "unsupported_attachment" });
+    // On a second machine the local copy can be absent. The authenticated Hub
+    // fallback still has to pass the same full text check.
+    expect(await resolve({ type: "image", name: undefined })).toMatchObject({ ok: true, bytes: 4 });
+    expect(await resolve({ type: "file", local_rel_path: ".anet/local-attachments/20261208/550e8400-e29b-41d4-a716-446655440000_env",
+      local_node_id: "n_remote" })).toMatchObject({ ok: false, code: "unsupported_attachment" });
+  });
+
   test("old Hub still serves bytes with header authentication, missing origin is actionable and transport errors stay private", async () => {
     const { deps, resolve } = fixture();
     deps.fetch = (async (url: string) => url.endsWith("/direct") ? new Response("", { status: 404 }) : new Response("test")) as unknown as typeof fetch;

@@ -193,7 +193,7 @@ register() → callCommHub("report_status", {
 - config.json: 不变（session 已写回）
 - 进程退出
 
-**CommHub 超时检测**。节点[状态心跳 `STATUS_HEARTBEAT_MS`](https://github.com/sleep2agi/agent-network/blob/main/agent-node/src/cli.ts#L12483)默认约每 3 分钟上报一次。Hub 在后台运行 [`sweepStaleSessions`](https://github.com/sleep2agi/agent-network/blob/main/server/src/stale-sweeper.ts#L66)，默认每分钟检查一次，将 `updated_at` 超过 10 分钟未更新的会话标记为离线。检查无需访问 `/api/status` 即可触发。各间隔以部署配置为准。
+**CommHub 超时检测**。节点[状态心跳 `STATUS_HEARTBEAT_MS`](https://github.com/sleep2agi/agent-network/blob/main/agent-node/src/cli.ts#L12444)默认约每 3 分钟上报一次。Hub 在后台运行 [`sweepStaleSessions`](https://github.com/sleep2agi/agent-network/blob/main/server/src/stale-sweeper.ts#L66)，默认每分钟检查一次，将 `updated_at` 超过 10 分钟未更新的会话标记为离线。检查无需访问 `/api/status` 即可触发。各间隔以部署配置为准。
 
 **排查进程在运行、Hub 却显示离线的情况**。在节点日志中查找 `[heartbeat]`。首次未收到状态回执时，日志会显示最近一次成功时间。连续两次发生临时连接故障后，若节点空闲、SSE 仍连接且没有其他重注册在途，节点会请求重新注册。HTTP 401 或 403 需要检查节点凭据和网络权限。收到正常回执后会记录恢复。单独出现 `[session-control]` 只表示会话控制通道异常，不能据此判断节点掉线。
 

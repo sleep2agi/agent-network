@@ -47,8 +47,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { open } from "node:fs/promises";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import { join, extname, dirname, isAbsolute, relative, sep } from "node:path";
+import { needsAttachmentTextCheck } from "./readable-attachment-prompt";
 import { probeDirectDownloadTarget } from "./direct-storage";
 import {
+  HUB_ATTACHMENT_ID,
   isInboundLocalAttachmentRelPath,
   isSecretLocalAttachment,
   LOCAL_ATTACHMENT_MAX_BYTES,
@@ -69,7 +71,7 @@ export const CACHE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;    // sweep hourly
 // check before any URL composition or fs write — prevents path
 // traversal and URL injection if a malicious sender stamps
 // `file_id: "../../etc/passwd"` into meta.attachments.
-export const FILE_ID_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
+export const FILE_ID_REGEX = HUB_ATTACHMENT_ID;
 
 export interface AttachmentDescriptor {
   type?: string;
@@ -109,7 +111,7 @@ export interface ResolveAttachmentDeps {
 
 export type ResolveResult =
   | { ok: true; localPath: string; cached: boolean; bytes: number; source?: "local" | "hub" | "legacy_path" }
-  | { ok: false; error: string; code: "no_file_id_no_path" | "file_id_invalid" | "size_exceeded" | "fetch_failed" | "write_failed" | "auth_failed" | "not_found" | "untrusted_local_path" | "integrity_failed" | "hub_unavailable" };
+  | { ok: false; error: string; code: "no_file_id_no_path" | "file_id_invalid" | "size_exceeded" | "fetch_failed" | "write_failed" | "auth_failed" | "not_found" | "untrusted_local_path" | "integrity_failed" | "hub_unavailable" | "unsupported_attachment" };
 
 function trustedLocalRoots(deps: ResolveAttachmentDeps): string[] {
   if (deps.trustedLocalRoots) return deps.trustedLocalRoots;
@@ -229,7 +231,21 @@ export async function resolveAttachmentToLocalPath(
     if (typeof attachment.file_id !== "string" || !FILE_ID_REGEX.test(attachment.file_id)) {
       return { ok: false, code: "file_id_invalid", error: "invalid file_id" };
     }
-    return await resolveHubAttachment(attachment, attachment.file_id, deps, fetchFn, maxBytes);
+    const result = await resolveHubAttachment(attachment, attachment.file_id, deps, fetchFn, maxBytes);
+    if (result.ok && needsAttachmentTextCheck(attachment)) {
+      // Never route an opaque executable or arbitrary binary through the plain-text lane.
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      try {
+        for await (const chunk of createReadStream(result.localPath)) {
+          if (chunk.includes(0)) throw new Error("binary");
+          decoder.decode(chunk, { stream: true });
+        }
+        decoder.decode();
+      } catch {
+        return { ok: false, code: "unsupported_attachment", error: "Expected a UTF-8 text file without an extension" };
+      }
+    }
+    return result;
   }
 
   // Path 2 — local path fallback (single-host legacy / MCP-passthrough)
