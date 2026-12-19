@@ -174,6 +174,7 @@ import {
   interruptibleSleep,
   isPermanentHttpStatus,
   registerWithStartupRetry,
+  createHeartbeatMonitor,
 } from "./register-resilience";
 import { createAgyLoginManager } from "./runtime/agy-login";
 import { createLogRedactor, parseLogsTailParams, tailNodeLogs } from "./runtime/node-logs";
@@ -2805,6 +2806,18 @@ if (NODE_ID) {
 // rather than the frozen ALIAS const, so a rename committed on the
 // server propagates to outbound traffic within one cache window
 // instead of requiring a node restart.
+const heartbeatHealth = createHeartbeatMonitor({
+  log, warn,
+  stopped: () => sseSelfHeal.isStopped(),
+  requestRecovery: () => {
+    // Disconnected SSE already has its own recovery controller. Never
+    // overwrite an active task or admission notice with an idle register.
+    if (!sseSelfHeal.isConnected() || reconnectRegister.isActive()
+        || activeTurnTask || v2AdmissionNote || lastReportedStatus.status !== "idle" || getInFlightCount() > 0) return false;
+    reconnectRegister.trigger();
+    return true;
+  },
+});
 const register = async () => {
   const alias = await liveAlias();
   const activeSessionId = resolveReportedSessionId({
@@ -2888,11 +2901,15 @@ const register = async () => {
   } else if (startupInitialSyncPhaseCompleted && !currentNetworkId()) {
     probeHubNetworkIdOnReconnect();
   }
+  if (result?.ok === true) heartbeatHealth.acknowledged();
   reconnectRegister.noteRegisterSucceeded();
   return result;
 };
 const reconnectRegister = createReconnectRegisterController({
-  register: () => register(),
+  // A turn may have started while the retry timer was pending.
+  register: () => activeTurnTask || v2AdmissionNote || lastReportedStatus.status === "working"
+    ? reportStatus("working", activeTurnTask ?? v2AdmissionNote ?? lastReportedStatus.task)
+    : register(),
   log,
   warn,
   redact: (text) => persistenceRedactor.redactText(text).text,
@@ -3386,6 +3403,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     adoptHubNetworkId(hubReportNetId, "report_status");
   }
   // #5986 — 心跳成功证明 Hub 可达：若 SSE 正处于断连退避态，立即唤醒重连。
+  if (rawStatus !== "offline" && reportResult?.ok === true) heartbeatHealth.acknowledged();
   if (rawStatus !== "offline") sseSelfHeal.onHeartbeatSuccess();
   return reportResult;
 };
@@ -12476,21 +12494,21 @@ const STATUS_HEARTBEAT_JITTER_MS = (() => {
   return Math.min(30_000, Math.round(STATUS_HEARTBEAT_MS * 0.2));
 })();
 
-const heartbeatTick = (): void => {
+const sendHeartbeat = () => {
   const live = lastReportedStatus;
   if (live.status === "working" && typeof live.task === "string" && live.task.startsWith("模型满载，")) {
-    void reportStatus("working", live.task).catch(() => {});
-    return;
+    return reportStatus("working", live.task);
   }
   if (activeTurnTask) { // board668-keep-working
-    void reportStatus("working", activeTurnTask).catch(() => {});
-    return;
+    return reportStatus("working", activeTurnTask);
   }
   if (v2AdmissionNote) {
-    void reportStatus("working", v2AdmissionNote).catch(() => {});
-    return;
+    return reportStatus("working", v2AdmissionNote);
   }
-  reportStatus("idle").catch(() => {});
+  return reportStatus("idle");
+};
+const heartbeatTick = (): void => {
+  void heartbeatHealth.run(sendHeartbeat);
 };
 
 // 用「一次 setTimeout 之后重新排期」实现抖动；unref 保证不阻塞进程退出。
