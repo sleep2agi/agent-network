@@ -1,41 +1,28 @@
 #!/usr/bin/env python3
-"""套件覆盖率对账：tests/<suite>/ 里有多少目录**根本没有被执行**。
+"""对照套件名的文字引用与仓库的实际登记规则。
 
-为什么需要它
-============
-2026-10-29 一晚遇到两次同一个形状：
+原有统计只看 tests/*/run.sh 的目录名是否出现在工作流或 scripts/qa.sh。
+保留 gap、cited_in_neither 和 --fail-on-gap 的口径，方便对照旧报告。
+文字搜索会漏掉由 qa.l1 标记发现的套件，也会命中注释和路径过滤器。
 
-  · test668-grok-working-status 在 qa.yml 里出现两次，但都是 `paths:` 过滤器，
-    不是任何 matrix 条目 ⇒ 最近 8 条 run 里含它的 job 数 = 0；
-  · test466-codex-copresence-p3 同样只在 paths 过滤器里，从未执行。
+registration 复用 .github/scripts/check-test-suite-registration.py，覆盖
+Dockerfile 等其他入口，列出未登记、豁免与同时登记又豁免的目录。
+两种统计都不能代替某次 CI 的运行日志。处理建议见 docs/qa/suite-triage.md。
 
-两次都是靠手工翻日志发现的。这类问题的共同点是：**名字在配置里出现过，
-所以看起来"有覆盖"，但它在执行路径上不存在。** 只有去数 job、或者像这样对账，
-才能看见差别。
-
-口径（三路都算"会被跑"）
-========================
-1. `.github/workflows/*.yml` 里对套件名的引用（矩阵条目 / 步骤名 / 注释里的路径）
-2. `scripts/qa.sh` 里的本地 L0/L1 套件数组
-3. 明确排除"动态全量遍历"：如果哪天出现 `for … in tests/*` 之类的全量执行，
-   本脚本的结论就不再成立 —— 所以脚本会先检查这一点并在命中时报警。
-
-用法
-====
-    python3 scripts/qa-suite-coverage.py            # 只打印汇总与"两边都没有"的清单
-    python3 scripts/qa-suite-coverage.py --json     # 机器可读
-    python3 scripts/qa-suite-coverage.py --fail-on-gap   # 有"两边都没有"时退出码 1
-
-注意：**不要把它做成 CI 门禁**。这 70 个目录里很大一部分是刻意保留的手工/一次性
-套件（test1-newuser、test2-collab、test-rfc029-pr1..4 …）。把"未被执行"一律当红，
-会逼着人去删目录或加无意义的 job。它是一份**对账报表**，不是判据。
+    python3 scripts/qa-suite-coverage.py
+    python3 scripts/qa-suite-coverage.py --json
+    python3 scripts/qa-suite-coverage.py --selftest
+    python3 scripts/qa-suite-coverage.py --fail-on-gap
 """
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import runpy
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,11 +41,88 @@ def cited(name: str, text: str) -> bool:
     return re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", text) is not None
 
 
+GATE = Path(".github/scripts/check-test-suite-registration.py")
+
+
+def registration(dirs: list[str], gap: list[str], root: Path = ROOT) -> dict:
+    # Use exactly the same suite domain, marker and registration rules as lint.
+    gate = runpy.run_path(str(root / GATE))
+    tests = root / "tests"
+    suites = gate["suites"]()
+    blob = gate["registration_blob"]()
+    baseline = gate["load_baseline"]()
+    if not suites or not blob or not baseline:
+        raise ValueError("missing suite inventory, registration source or baseline")
+    groups = gate["classify"](suites, blob, tests, baseline)
+    l1 = [name for name in suites if (tests / name / "qa.l1").is_file()]
+    # Give each text-only gap one disposition, even when two markers coexist.
+    missing = set(gap)
+    registered = set(groups["registered"])
+    by_status = {
+        "l1": sorted(missing.intersection(l1)),
+        "other_registration": sorted((missing & registered).difference(l1)),
+        "exempt_only": sorted((missing - registered).intersection(groups["exempt"])),
+        "unassigned": sorted(missing.intersection(groups["orphans"])),
+    }
+    if sum(map(len, by_status.values())) != len(gap):
+        raise ValueError("text-only gap did not reconcile with the suite inventory")
+    return {
+        "suite_dirs": len(suites),
+        "registered": len(groups["registered"]),
+        "exempt": len(groups["exempt"]),
+        "also_exempt": sorted(set(groups["registered"]) & set(groups["exempt"])),
+        "l1": l1,
+        "gap_by_status": by_status,
+        "without_run_sh": sorted(set(suites) - set(dirs)),
+        "unassigned": groups["orphans"],
+        "new": groups["new"],
+    }
+
+
+def selftest() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / GATE).parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / GATE, root / GATE)
+        (root / "scripts").mkdir()
+        (root / "scripts/qa.sh").write_text("run test-current")
+        (root / "docs").mkdir()
+        (root / "docs/test-suite-orphan-baseline.txt").write_text("test-old\n")
+        names = ["test-marked", "test-optout", "test-current", "test-old", "test-new"]
+        for name in names:
+            entry = root / "tests" / name / "run.sh"
+            entry.parent.mkdir(parents=True)
+            entry.touch()
+        docker = root / "tests/test-docker"
+        docker.mkdir()
+        (docker / "Dockerfile").touch()
+        (docker / "qa.l1").touch()
+        for name in ("test-optout", "test-marked"):
+            (root / "tests" / name / "NOT-IN-CI.md").touch()
+        (root / "tests/test-marked/qa.l1").touch()
+        gap = [name for name in names if name != "test-current"]
+        stats = registration(names, gap, root)
+        assert stats["gap_by_status"] == {
+            "l1": ["test-marked"], "other_registration": [],
+            "exempt_only": ["test-optout"], "unassigned": ["test-new", "test-old"],
+        }
+        assert stats["also_exempt"] == ["test-marked"]
+        assert stats["without_run_sh"] == ["test-docker"]
+        assert stats["new"] == ["test-new"]
+        (docker / "qa.l1").unlink()
+        assert registration(names, gap, root)["new"] == ["test-docker", "test-new"]
+    print("PASS suite registration and text-only gap reconciliation")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--fail-on-gap", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
+    if args.selftest:
+        return selftest()
 
     dirs = suite_dirs()
     if not dirs:
@@ -73,7 +137,12 @@ def main() -> int:
 
     in_wf = [d for d in dirs if cited(d, wf_text)]
     in_qa = [d for d in dirs if cited(d, qa_text)]
-    gap = [d for d in dirs if not cited(d, wf_text) and not cited(d, qa_text)]
+    gap = sorted(set(dirs) - set(in_wf) - set(in_qa))
+    try:
+        stats = registration(dirs, gap)
+    except (OSError, ValueError) as exc:
+        print(f"cannot read registration: {exc}", file=sys.stderr)
+        return 2
 
     result = {
         "suite_dirs": len(dirs),
@@ -81,6 +150,7 @@ def main() -> int:
         "cited_in_qa_sh": len(in_qa),
         "cited_in_neither": len(gap),
         "gap": gap,
+        "registration": stats,
         "dynamic_globbing_detected": bool(dynamic),
     }
 
@@ -91,10 +161,17 @@ def main() -> int:
         print(f"cited in workflows    {len(in_wf)}")
         print(f"cited in scripts/qa.sh {len(in_qa)}")
         print(f"cited in neither      {len(gap)}")
+        by_status = stats["gap_by_status"]
+        print(f"其中 L1 标记 {len(by_status['l1'])}，其他登记 {len(by_status['other_registration'])}，"
+              f"仅豁免 {len(by_status['exempt_only'])}，未登记 {len(by_status['unassigned'])}。")
         if dynamic:
             print("\n⚠️  检测到动态全量遍历（for … in tests/*）—— 上面的 'cited in neither' 不再成立")
-        print("\n未被任何执行入口引用的套件：")
-        for d in gap:
+        print(f"\n登记口径共 {stats['suite_dirs']} 个套件，其中 {len(stats['l1'])} 个有 qa.l1 标记。")
+        print(f"登记 {stats['registered']}，豁免 {stats['exempt']}，两项重叠 {len(stats['also_exempt'])}。")
+        if stats["also_exempt"]:
+            print("需复核双重登记", ", ".join(stats["also_exempt"]))
+        print(f"未登记 {len(stats['unassigned'])}，其中基线外新增 {len(stats['new'])}。")
+        for d in stats["unassigned"]:
             print(f"  {d}")
 
     if args.fail_on_gap and gap:
