@@ -118,7 +118,7 @@ beforeAll(async () => {
   process.env.HOST = "127.0.0.1";
   const owner = register(`nic_owner_${stamp}`, "NodeConflictOwner123!", undefined, "seed");
   ownerToken = owner.token!; ownerId = owner.user!.user_id; NET = owner.network_id!;
-  for (const key of ["a", "b", "c", "d", "e", "stream"]) {
+  for (const key of ["a", "b", "c", "d", "e", "stream", "retry"]) {
     const alias = `nic-${key}-${stamp}`;
     const nodeId = `n_nic_${key}_${stamp}`;
     const minted = createNetworkTokenForNode(ownerId, NET, alias, nodeId);
@@ -135,6 +135,47 @@ afterAll(() => {
   try { server?.stop?.(true); } catch {}
   try { rmSync(dir, { recursive: true, force: true }); } catch {}
 });
+
+test("#3798 node can report sustained retries after Hub restart without inventing stream timestamps", async () => {
+  const n = nodes.retry;
+  const path = `/api/status?network_id=${NET}&alias=${n.alias}`;
+  const row = async (token = ownerToken, query = "") => (await api(token, "GET", path + query)).body.sessions[0];
+  const retry = (value: unknown) => tool(n.token, "report_status", {
+    resume_id: `sdk-${n.nodeId}`, alias: n.alias, status: "idle", node_id: n.nodeId, network_id: NET, sse_retry: value,
+  });
+  const { NODE_HEALTH_TTL_MS } = await import("./node-health-store.js");
+  const { taskStreamTimes } = await import("./push.js");
+  expect((await retry("true")).ok).toBe(true);
+  expect((await row()).degraded).toBeUndefined();
+  const t = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(t);
+  try {
+    expect((await retry(true)).ok).toBe(true);
+    expect(taskStreamTimes(n.alias, NET, nodes.a.nodeId)).toBeNull();
+    expect(taskStreamTimes(n.alias, NET + "_other", n.nodeId)).toBeNull();
+    expect((await row(n.token, "&full=1")).degraded).toBeUndefined();
+    for (const q of ["", "&light=1"]) {
+      const r = await row(ownerToken, q);
+      expect(r.degraded).toEqual([{ layer: "task_sse", label: "任务通道重连中", reason: "sse_reconnecting", origin: "node" }]);
+      expect(r.sse_connected).toBeUndefined();
+      expect(r.last_sse_disconnected_at).toBeUndefined();
+    }
+    clock.mockReturnValue(t + NODE_HEALTH_TTL_MS);
+    expect((await row()).degraded).toBeUndefined();
+    expect((await row(ownerToken, "&light=1")).degraded).toBeUndefined();
+  } finally { clock.mockRestore(); }
+  expect((await retry(true)).ok).toBe(true);
+  expect((await row()).degraded[0].origin).toBe("node");
+  const live = nodeStream(n);
+  try {
+    await live.ready;
+    expect((await row()).degraded).toBeUndefined();
+    expect((await retry(true)).ok).toBe(true); // a delayed heartbeat
+    const current = await row();
+    expect(current.sse_connected).toBe(true);
+    expect(current.degraded).toBeUndefined();
+  } finally { live.abort(); }
+}, 15_000);
 
 test("#3798 heartbeat cannot hide a drained task stream, including across cached status and ETags", async () => {
   const n = nodes.stream;

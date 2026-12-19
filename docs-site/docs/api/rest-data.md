@@ -115,6 +115,7 @@ curl "http://localhost:9200/api/status?network_id=net_xxx" \
 - Hub `0.9.0-preview.86` 起，已知故障会出现在 `degraded: [{ layer, label, reason }]`（包括 `light=1`）。无已知故障时省略。节点上报的分层故障可导致新任务被拒（`node_degraded`，见下文 `POST /api/task`）。
 - **任务通道**（#3798）。使用个人账号查看有权访问的网络时，完整状态和部门节点列表可额外返回 `sse_connected`、`last_sse_connected_at`、`last_sse_disconnected_at`。时间用 UTC ISO 8601，尚未观察到断开时最后一项为 `null`。Hub 只在内存中记录节点的任务连接。刚重启、从未观察到连接或记录被淘汰时省略这三个字段，表示未知。
 - 节点仍有心跳，但任务通道断开满 120 秒时，`degraded` 增加 `layer=task_sse`、`reason=sse_disconnected`、`origin=hub` 的提示。重连即清除，已离线的节点不提示。`light=1` 只返回提示。该提示不改变 `status`，也不会单独阻止派单。
+- 若 Hub 还没见过这条连接，支持此功能的节点在持续 120 秒未连接后，随下一次常规 `report_status` 发送 `sse_retry: true`。此时提示为 `reason=sse_reconnecting`、`origin=node`，没有推算出的连接时间。收到真实连接即清除提示，连续 10 分钟没再收到报告也会清除。主动停机或被另一个进程接替的节点不会发此信号。旧版 Hub 忽略它。
 
 **ETag / 304**（Hub `0.9.0-preview.88` 起）：每个响应带强 `ETag`（正文的哈希）和 `Cache-Control: private, no-cache`。请求带上 `If-None-Match: <上次的 ETag>`，数据没变时返回 **304** 空体，客户端沿用上次的正文。桌面 / 手机 app `0.2.194` 起这样读。不带 `If-None-Match` 的旧客户端照旧拿到 200 和完整正文。
 

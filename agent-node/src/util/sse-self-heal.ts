@@ -294,6 +294,8 @@ export interface SseSelfHealController {
   markConnected(info?: SseConnectedInfo): void;
   /** True when an SSE attempt has received `connected` and has not ended yet. */
   isConnected(): boolean;
+  /** Report on existing heartbeats only, after two uninterrupted minutes without a task stream. */
+  shouldReportRetry(): boolean;
   /** Effective read-idle watchdog timeout (ms) for the active attempt (or configured base). */
   getEffectiveReadIdleTimeoutMs(): number;
   /** Create a fresh AbortController + connect/read watchdog scoped to one `runOnce` attempt. */
@@ -364,6 +366,7 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
 
   let sseStarted = false;
   let sseConnected = false;
+  let disconnectedSince: number | null = null;
   let sseSleeping = false;
   let stopped = false;
   let offlineLogged = false;
@@ -457,6 +460,7 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
     sseStarted = true;
     if (stopped || monitorHandle !== null) return;
     lastTickMs = now();
+    if (!sseConnected) disconnectedSince ??= lastTickMs;
     lastNet = safeNetworkSnapshot();
     const handle = setIntervalFn(() => {
       runMonitorTick();
@@ -479,6 +483,7 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
   const beginAttempt = (): WatchedSseAttempt => {
     sseStarted = true;
     sseConnected = false;
+    disconnectedSince ??= now();
 
     const abortController = new AbortController();
     let attemptReadIdleTimeoutMs = baseReadIdleTimeoutMs;
@@ -630,8 +635,9 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
       clearConnectTimer();
       clearReadTimer();
       attachedReader = null;
-      sseConnected = false;
       if (activeAttempt === attempt) {
+        sseConnected = false;
+        disconnectedSince ??= now();
         activeAttempt = null;
       }
     };
@@ -700,6 +706,7 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
     },
     markConnected: (info?: SseConnectedInfo) => {
       sseConnected = true;
+      disconnectedSince = null;
       offlineLogged = false;
       if (!hasExplicitReadIdleTimeout && activeAttempt && info?.keepaliveMs !== undefined) {
         const adapted = resolveAdaptiveReadIdleTimeoutMs(info.keepaliveMs, baseReadIdleTimeoutMs);
@@ -710,6 +717,8 @@ export function createSseSelfHealController(opts: SseSelfHealOpts): SseSelfHealC
       }
     },
     isConnected: () => sseConnected,
+    shouldReportRetry: () => !stopped && !isSuperseded() && disconnectedSince !== null
+      && now() - disconnectedSince >= 120_000,
     getEffectiveReadIdleTimeoutMs: () => activeAttempt?.getReadIdleTimeoutMs() ?? baseReadIdleTimeoutMs,
     beginAttempt,
     shouldSkipFetchForOffline,

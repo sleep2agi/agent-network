@@ -3180,6 +3180,9 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
   const reportResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
+    // #3798. The Hub may have restarted and never seen our task stream. Older
+    // Hubs ignore this optional top-level flag. No extra timer or network call.
+    ...(rawStatus !== "offline" && sseSelfHeal.shouldReportRetry() ? { sse_retry: true } : {}),
     os_user: collectOsUser() ?? undefined,
     ...(activeTaskId && task === rawTask ? { task_id: activeTaskId } : {}),
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。

@@ -26,3 +26,21 @@ TypeScript --noEmit --project server returned 295 existing diagnostics before
 and after the change with zero new diagnostics. This is not a clean typecheck.
 No migration, new service, port, secret, persistent data or launch flag.
 Restart clears the observations. Restore the previous Hub build to roll back.
+
+ANet #6490   Node-reported reconnect after Hub restart
+
+Repeated the same 8 isolated suites. All 96 checks passed, including the new
+node-identity-conflict-http case. A literal retry flag was visible only to
+authorized humans, expired even with cached status, and could not override
+a live connection. A string flag was ignored. No synthetic times appeared.
+
+tool-audience-http passed 13/13. The node tools list grew from 65422 to
+65437 bytes, within the existing limit. The user list stayed at 59850.
+agent-node/src/util/sse-self-heal.test.ts passed 23/23. A separate loopback
+probe started the real CLI against a fake Hub, returned 503 on its first SSE
+request and advanced the CLI clock 121 seconds. The next regular heartbeat
+reported the retry. A subsequent successful SSE connection cleared it.
+
+Hub TypeScript diagnostics unchanged (295). The agent-node typecheck
+ratchet passed with zero new identities or increases (61 existing errors).
+Both additions are optional. Rolling back either build requires no migration.
