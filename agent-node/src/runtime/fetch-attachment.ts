@@ -13,10 +13,9 @@
 // Fix: prefer `attachment.file_id` over `attachment.path`. When file_id
 // is present, fetch the file via the hub's `GET /api/files/<file_id>`
 // HTTP endpoint (Bearer-authed with the agent's own ntok), save to a
-// per-alias cache dir under .anet/nodes/<alias>/.cache/attachments/,
-// hand the LOCAL temp path to the LLM. Cross-host fetch is the universal
-// solution: any agent with a valid ntok can pull any file the hub holds
-// for the agent's network.
+// per-alias cache dir under .anet/cache/attachments/<alias>/,
+// hand the LOCAL temp path to the runtime only after the Hub authorizes
+// access to the file and the received bytes match the available metadata.
 //
 // Single-host fallback: when there is NO file_id, accept a local path only
 // when its canonical realpath is a regular non-symlink file beneath a
@@ -35,18 +34,17 @@
 // the agent's network at mint time, so cross-tenant probes are refused
 // at the hub's resolveToken layer.
 //
-// Cache: by file_id (canonical). Cache hit when local file exists AND
-// the on-disk size matches the supplied `size` hint (mismatch means a
-// re-upload happened under the same file_id — should be impossible
-// since file_id includes random bits, but we don't trust). chmod 600
-// on every cache write so leaked cache file paths in logs don't expose
-// the bytes.
+// Cache: check current access via Hub /direct and compare the verified
+// size and SHA-256 on each hit. Legacy Hubs without hashes still support
+// authenticated downloads. The hourly TTL sweep covers old and new keys.
 //
-// Cleanup: daily TTL sweep removes cache entries > CACHE_TTL_MS old.
+// Cleanup: hourly TTL sweep removes cache entries > CACHE_TTL_MS old.
 // Mirrors deleted-sweeper.ts pattern. Caller (cli.ts boot) wires the
 // sweep timer; this module exports the once-pass for test injection.
 
-import { mkdirSync, statSync, writeFileSync, chmodSync, readdirSync, rmSync, existsSync, createWriteStream, lstatSync, realpathSync } from "node:fs";
+import { mkdirSync, statSync, readdirSync, rmSync, existsSync, createReadStream, lstatSync, realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { open } from "node:fs/promises";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import { join, extname, dirname, isAbsolute, relative, sep } from "node:path";
 import { probeDirectDownloadTarget } from "./direct-storage";
@@ -80,6 +78,7 @@ export interface AttachmentDescriptor {
   mime?: string;
   name?: string;
   size?: number;
+  sha256?: string;
   /** #6012 — normalized POSIX relative path under node project_dir (.anet/local-attachments/...). */
   local_rel_path?: string;
   /** #6012 — true when attachment was not uploaded to Hub (e.g. >12 MiB or pure local transfer). */
@@ -96,6 +95,7 @@ export interface ResolveAttachmentDeps {
   projectDir?: string;
   /** #6012 — current node_id matched against `attachment.local_node_id` when both are provided. */
   nodeId?: string;
+  networkId?: string;
   /** #6012 follow-up — true when Hub-authenticated sender is this node's human owner (fail-closed default: false). */
   trustedLocalAttachmentSender?: boolean;
   maxBytes?: number;
@@ -109,7 +109,7 @@ export interface ResolveAttachmentDeps {
 
 export type ResolveResult =
   | { ok: true; localPath: string; cached: boolean; bytes: number; source?: "local" | "hub" | "legacy_path" }
-  | { ok: false; error: string; code: "no_file_id_no_path" | "file_id_invalid" | "size_exceeded" | "fetch_failed" | "write_failed" | "auth_failed" | "not_found" | "untrusted_local_path" };
+  | { ok: false; error: string; code: "no_file_id_no_path" | "file_id_invalid" | "size_exceeded" | "fetch_failed" | "write_failed" | "auth_failed" | "not_found" | "untrusted_local_path" | "integrity_failed" | "hub_unavailable" };
 
 function trustedLocalRoots(deps: ResolveAttachmentDeps): string[] {
   if (deps.trustedLocalRoots) return deps.trustedLocalRoots;
@@ -226,22 +226,10 @@ export async function resolveAttachmentToLocalPath(
 
   // Path 1 — file_id available (the right way)
   if (attachment.file_id) {
-    if (!FILE_ID_REGEX.test(attachment.file_id)) {
-      return { ok: false, code: "file_id_invalid", error: `file_id "${attachment.file_id}" fails FILE_ID_REGEX` };
+    if (typeof attachment.file_id !== "string" || !FILE_ID_REGEX.test(attachment.file_id)) {
+      return { ok: false, code: "file_id_invalid", error: "invalid file_id" };
     }
-    // Cache hit check — same file_id + same size means re-use. Size hint
-    // optional; absent size → re-fetch (cheap defensiveness).
-    const ext = pickExtension(attachment);
-    const localPath = join(deps.cacheDir, `${attachment.file_id}${ext}`);
-    if (typeof attachment.size === "number" && existsSync(localPath)) {
-      try {
-        const st = statSync(localPath);
-        if (st.size === attachment.size) {
-          return { ok: true, localPath, cached: true, bytes: st.size, source: "hub" };
-        }
-      } catch { /* fall through to refetch */ }
-    }
-    return await fetchAndCache(attachment.file_id, localPath, deps, fetchFn, maxBytes);
+    return await resolveHubAttachment(attachment, attachment.file_id, deps, fetchFn, maxBytes);
   }
 
   // Path 2 — local path fallback (single-host legacy / MCP-passthrough)
@@ -262,7 +250,7 @@ export async function resolveAttachmentToLocalPath(
     // without file_id. Fail loud so caller logs the gap.
     return {
       ok: false, code: "not_found",
-      error: `attachment.path "${attachment.path}" does not exist on this host and no file_id was provided (cross-host attachment without /api/upload registration?)`,
+      error: "attachment does not exist on this host and no file_id was provided",
     };
   }
 
@@ -270,27 +258,59 @@ export async function resolveAttachmentToLocalPath(
 }
 
 /** Internal — prefer direct external storage via /api/files/<id>/direct, fall back to /api/files/<id>. */
-async function fetchAndCache(
+async function resolveHubAttachment(
+  attachment: AttachmentDescriptor,
   fileId: string,
-  localPath: string,
   deps: ResolveAttachmentDeps,
   fetchFn: typeof fetch,
   maxBytes: number,
 ): Promise<ResolveResult> {
-  const hubBase = deps.hubUrl.replace(/\/+$/, "");
+  let base: URL;
+  try {
+    base = new URL(deps.hubUrl);
+    if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
+      throw new Error();
+    }
+  } catch {
+    return { ok: false, code: "hub_unavailable", error: "Configure this node's Hub HTTP(S) address to retrieve attachments" };
+  }
+  const hubBase = base.href.replace(/\/+$/, "");
   const hubUrl = `${hubBase}/api/files/${encodeURIComponent(fileId)}`;
+  const mismatch = { ok: false, code: "integrity_failed", error: "Attachment metadata or bytes do not match" } as const;
+  if ((attachment.size !== undefined && (!Number.isSafeInteger(attachment.size) || attachment.size < 0))
+      || (attachment.sha256 !== undefined && (typeof attachment.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(attachment.sha256)))) return mismatch;
 
-  // Step 1: Probe /api/files/:id/direct so externally stored files bypass Hub bandwidth (0 Hub bytes).
-  let res: Response | null = null;
-  const probe = await probeDirectDownloadTarget({
-    hubUrl: deps.hubUrl,
-    authToken: deps.authToken,
-    fileId,
-    fetch: fetchFn,
-  });
+  // The Hub checks the current principal on /direct even for local blobs.
+  // A cached filename, sender-provided hash or matching length alone grants no access.
+  const probe = await probeDirectDownloadTarget({ hubUrl: hubBase, authToken: deps.authToken, fileId, fetch: fetchFn });
   if (probe.kind === "auth_failed") {
     return { ok: false, code: "auth_failed", error: `hub refused fetch: HTTP ${probe.status}` };
   }
+  if (probe.kind === "invalid_metadata") return mismatch;
+  const sha256 = probe.sha256 ?? attachment.sha256?.toLowerCase();
+  const size = probe.size ?? attachment.size;
+  if ((attachment.size !== undefined && size !== attachment.size)
+      || (attachment.sha256 !== undefined && sha256 !== attachment.sha256.toLowerCase())) return mismatch;
+  if (size !== undefined && size > maxBytes) {
+    return { ok: false, code: "size_exceeded", error: `attachment size=${size} > cap ${maxBytes} (refused pre-stream)` };
+  }
+  // Scope the cache without using credentials, sender-supplied paths or display names.
+  const scope = createHash("sha256").update(JSON.stringify([hubBase, deps.networkId, deps.nodeId, fileId, sha256])).digest("hex");
+  const localPath = join(deps.cacheDir, `${scope}${pickExtension(attachment)}`);
+  if (probe.sha256 && probe.size !== undefined && existsSync(localPath)) {
+    try {
+      const st = lstatSync(localPath);
+      if (st.isFile() && st.size === size && (deps.now?.() ?? Date.now()) - st.mtimeMs < CACHE_TTL_MS) {
+        const hash = createHash("sha256");
+        for await (const chunk of createReadStream(localPath)) hash.update(chunk);
+        if (hash.digest("hex") === probe.sha256) {
+          return { ok: true, localPath, cached: true, bytes: st.size, source: "hub" };
+        }
+      }
+    } catch { /* Missing or evicted during validation. Fetch a fresh copy. */ }
+  }
+
+  let res: Response | null = null;
   if (probe.kind === "direct") {
     const directCandidates = probe.fallbackUrl ? [probe.url, probe.fallbackUrl] : [probe.url];
     for (const targetUrl of directCandidates) {
@@ -319,8 +339,8 @@ async function fetchAndCache(
         method: "GET",
         headers: { Authorization: `Bearer ${deps.authToken}` },
       });
-    } catch (e: any) {
-      return { ok: false, code: "fetch_failed", error: `fetch threw: ${e?.message || e}` };
+    } catch {
+      return { ok: false, code: "fetch_failed", error: "unable to fetch attachment from Hub" };
     }
     if (res.status === 401 || res.status === 403) {
       return { ok: false, code: "auth_failed", error: `hub refused fetch: HTTP ${res.status}` };
@@ -338,6 +358,7 @@ async function fetchAndCache(
   if (lenHeader) {
     const declared = Number(lenHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
+      try { await res.body?.cancel(); } catch { /* rejected before read */ }
       return {
         ok: false, code: "size_exceeded",
         error: `Content-Length=${declared} > cap ${maxBytes} (declared by hub, refused pre-stream)`,
@@ -350,68 +371,59 @@ async function fetchAndCache(
   }
 
   // Stream to disk with byte counter — defensive against Content-Length
-  // lies. Write to a .tmp first, fsync, then rename — atomic publish.
+  // lies. Verify a private temporary file before publishing it by atomic rename.
   try {
     mkdirSync(dirname(localPath), { recursive: true, mode: 0o700 });
-  } catch (e: any) {
-    return { ok: false, code: "write_failed", error: `mkdir cacheDir failed: ${e?.message || e}` };
+  } catch {
+    return { ok: false, code: "write_failed", error: "attachment cache directory unavailable" };
   }
-  const tmpPath = `${localPath}.tmp-${process.pid}-${Date.now()}`;
+  // A server responding with partial content cannot satisfy a full-file request.
+  if (res.status !== 200) {
+    try { await res.body.cancel(); } catch { /* no body left */ }
+    return mismatch;
+  }
+  const tmpPath = `${localPath}.tmp-${randomUUID()}`;
   let bytes = 0;
+  const hash = createHash("sha256");
+  const reader = res.body.getReader();
+  let created = false;
+  let published = false;
   try {
-    const reader = res.body.getReader();
-    const writer = createWriteStream(tmpPath, { mode: 0o600 });
-    // 🔴 挂 error 监听器,否则中止路径会留下一个**没人接的异步 ENOENT**。
-    //    机制(已确定性复现 199/200):小块写时 `open` 系统调用还挂着就 write 返回了;
-    //    命中体积上限 → `writer.destroy()`(异步,不取消 pending open)→ 目录/文件被删 →
-    //    那个 open 之后才落到已消失的路径上 → emit "error"。没有监听器 = 未处理异常。
-    //    大块写复现不出来,因为背压会强制 open 先完成 —— 这正是前三次复现失败的原因。
-    // 不吞掉错误:记下来,成功路径上仍然把它冒泡成 write_failed。
-    let writerErr: any = null;
-    writer.on("error", (e) => { writerErr = writerErr ?? e; });
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
+    const writer = await open(tmpPath, "wx", 0o600);
+    created = true;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
         bytes += value.byteLength;
         if (bytes > maxBytes) {
-          try { writer.destroy(); } catch { /* ok */ }
-          try { rmSync(tmpPath, { force: true }); } catch { /* ok */ }
-          try { await reader.cancel(); } catch { /* ok */ }
-          return {
-            ok: false, code: "size_exceeded",
-            error: `stream exceeded cap ${maxBytes} bytes (mid-flight detection — hub Content-Length may have lied)`,
-          };
+          return { ok: false, code: "size_exceeded", error: `stream exceeded cap ${maxBytes} bytes (mid-flight detection)` };
         }
-        const ok = writer.write(value);
-        if (!ok) {
-          await new Promise<void>(resolve => writer.once("drain", () => resolve()));
-        }
+        if (size !== undefined && bytes > size) return mismatch;
+        hash.update(value);
+        await writer.writeFile(value);
       }
+    } finally {
+      await writer.close();
     }
-    await new Promise<void>((resolve, reject) => {
-      writer.end((err?: any) => err ? reject(err) : resolve());
-    });
-    if (writerErr) throw writerErr;   // 正常路径上的写错误照样冒泡,不被上面的监听器吞掉
-  } catch (e: any) {
-    try { rmSync(tmpPath, { force: true }); } catch { /* ok */ }
-    return { ok: false, code: "fetch_failed", error: `stream-to-disk failed: ${e?.message || e}` };
+    if ((size !== undefined && bytes !== size)
+        || (lenHeader && !res.headers.has("Content-Encoding") && bytes !== Number(lenHeader))
+        || (sha256 && hash.digest("hex") !== sha256)) return mismatch;
+    try {
+      renameOverExistingSync(tmpPath, localPath);
+      published = true;
+    } catch {
+      return { ok: false, code: "write_failed", error: "attachment cache publish failed" };
+    }
+    return { ok: true, localPath, cached: false, bytes, source: "hub" };
+  } catch {
+    return { ok: false, code: "fetch_failed", error: "attachment stream or cache write failed" };
+  } finally {
+    if (!published) {
+      try { await reader.cancel(); } catch { /* failed stream */ }
+      if (created) try { rmSync(tmpPath, { force: true }); } catch { /* TTL sweep */ }
+    }
   }
-
-  // Defense-in-depth: chmod even though createWriteStream set mode 0o600
-  // (some platforms ignore the mode flag).
-  try { chmodSync(tmpPath, 0o600); } catch { /* best-effort */ }
-
-  // Atomic publish — rename within same dir.
-  try {
-    const { renameSync } = await import("node:fs");
-    renameOverExistingSync(tmpPath, localPath);
-  } catch (e: any) {
-    try { rmSync(tmpPath, { force: true }); } catch { /* ok */ }
-    return { ok: false, code: "write_failed", error: `rename failed: ${e?.message || e}` };
-  }
-
-  return { ok: true, localPath, cached: false, bytes, source: "hub" };
 }
 
 /** Extension picker — prefers attachment.name's ext, falls back to a
