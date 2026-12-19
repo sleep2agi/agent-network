@@ -140,6 +140,7 @@ export const HUB_PROVIDER_PROBE_HOST_ALLOWLIST: ReadonlyArray<RegExp> = [
   /^dashscope\.aliyuncs\.com$/,
   /^dashscope-intl\.aliyuncs\.com$/,
   /^api\.moonshot\.cn$/,
+  /^api\.minimax\.cn$/,       // https://platform.minimaxi.com/docs/api-reference/text-anthropic-api
   /^api\.minimaxi\.com$/,
   /^open\.bigmodel\.cn$/,
   /^api\.z\.ai$/,

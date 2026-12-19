@@ -107,6 +107,7 @@ describe("RFC-028 P1 — hub/daemon probe-host-allowlist drift guard", () => {
       "^api\\.anthropic\\.com$",
       "^api\\.deepseek\\.com$",
       "^api\\.minimax\\.chat$",
+      "^api\\.minimax\\.cn$",
       "^api\\.minimax\\.io$",
       "^api\\.minimaxi\\.com$",
       "^api\\.moonshot\\.cn$",

@@ -7938,6 +7938,7 @@
   "server/src/hub-provider-engineering-http.test.ts::#6098 Hub Global Provider engineering foundation::7. #6106 claude-agent-sdk bindings record real runtime, heal legacy rows, sync anthropic-messages via #4152 ACK contract, and isolate protocol mismatch in batch /sync": 1,
   "server/src/hub-provider-engineering-http.test.ts::#6098 Hub Global Provider engineering foundation::8. #6106 POST /api/providers/:id/test returns validated, deduped, <=200 discovered_models[] without extra outbound requests or DB bloat": 1,
   "server/src/hub-provider-engineering-http.test.ts::#6098 Hub Global Provider engineering foundation::9. #6162 codex-app-server & codex-sdk bindings record real runtime, heal legacy rows, gate anthropic-messages, track drift, and sync openai-responses/chat-completions": 1,
+  "server/src/hub-provider-engineering-http.test.ts::guided setup uses the selected revision, provider model and pinned transport for owners only": 1,
   "server/src/hub-provider-multi-protocol-6257.test.ts::#6257 Hub Global Provider single-key multi-protocol endpoints::1. unit: resolveHubProviderEndpointForRuntime matches each runtime and verifies official dual-protocol allowlist hosts": 1,
   "server/src/hub-provider-multi-protocol-6257.test.ts::#6257 Hub Global Provider single-key multi-protocol endpoints::2. E2E: single DeepSeek key dispatches resolved (protocol, baseUrl) simultaneously to claude-agent-sdk, codex-app-server, and opencode-v2 + batch sync": 1,
   "server/src/hub-provider-multi-protocol-6257.test.ts::#6257 Hub Global Provider single-key multi-protocol endpoints::3. backward compat: pure OpenAI provider without endpoints keeps exact 12 keys and still rejects claude-agent-sdk": 1,
@@ -18600,6 +18601,7 @@
   "server/src/hub-provider-engineering-http.test.ts::#6098 Hub Global Provider engineering foundation::7. #6106 claude-agent-sdk bindings record real runtime, heal legacy rows, sync anthropic-messages via #4152 ACK contract, and isolate protocol mismatch in batch /sync",
   "server/src/hub-provider-engineering-http.test.ts::#6098 Hub Global Provider engineering foundation::8. #6106 POST /api/providers/:id/test returns validated, deduped, <=200 discovered_models[] without extra outbound requests or DB bloat",
   "server/src/hub-provider-engineering-http.test.ts::#6098 Hub Global Provider engineering foundation::9. #6162 codex-app-server & codex-sdk bindings record real runtime, heal legacy rows, gate anthropic-messages, track drift, and sync openai-responses/chat-completions",
+  "server/src/hub-provider-engineering-http.test.ts::guided setup uses the selected revision, provider model and pinned transport for owners only",
   "server/src/hub-provider-multi-protocol-6257.test.ts::#6257 Hub Global Provider single-key multi-protocol endpoints::1. unit: resolveHubProviderEndpointForRuntime matches each runtime and verifies official dual-protocol allowlist hosts",
   "server/src/hub-provider-multi-protocol-6257.test.ts::#6257 Hub Global Provider single-key multi-protocol endpoints::2. E2E: single DeepSeek key dispatches resolved (protocol, baseUrl) simultaneously to claude-agent-sdk, codex-app-server, and opencode-v2 + batch sync",
   "server/src/hub-provider-multi-protocol-6257.test.ts::#6257 Hub Global Provider single-key multi-protocol endpoints::3. backward compat: pure OpenAI provider without endpoints keeps exact 12 keys and still rejects claude-agent-sdk",
@@ -21324,7 +21326,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "201d980414f58896ed41e954a76479e00572c4c7",
+  "commit": "fb3fe38f2f7e77f9e39049fdba9a742d2b710041",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

@@ -213,6 +213,7 @@ import {
   readHubProviders,
   putHubProvider,
   testHubProvider,
+  generateGuide,
   readHubProviderBindings,
   syncHubProvider,
   providerWriteStatus,
@@ -5779,6 +5780,9 @@ return Bun.serve({
     }
 
     // ── #6098: Global Hub Provider connectivity test, cross-runtime bindings & batch sync ──
+    const hubGuideMatch = req.method === "POST"
+      ? url.pathname.match(/^\/api\/providers\/([^/]+)\/guided-setup$/)
+      : null;
     const hubProviderTestMatch = req.method === "POST"
       ? url.pathname.match(/^\/api\/providers\/([^/]+)\/test$/)
       : null;
@@ -5788,7 +5792,7 @@ return Bun.serve({
     const hubProviderSyncMatch = req.method === "POST"
       ? url.pathname.match(/^\/api\/providers\/([^/]+)\/sync$/)
       : null;
-    if (hubProviderTestMatch || hubProviderBindingsMatch || hubProviderSyncMatch) {
+    if (hubGuideMatch || hubProviderTestMatch || hubProviderBindingsMatch || hubProviderSyncMatch) {
       const noStore = { "Cache-Control": "no-store" };
       if (!restAuth) {
         return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, headers: noStore }));
@@ -5811,7 +5815,7 @@ return Bun.serve({
       const role = restCallerNetworkRole(restAuth, networkId);
       let providerId = "";
       try {
-        const rawParam = (hubProviderTestMatch ?? hubProviderBindingsMatch ?? hubProviderSyncMatch)![1] ?? "";
+        const rawParam = (hubGuideMatch ?? hubProviderTestMatch ?? hubProviderBindingsMatch ?? hubProviderSyncMatch)![1] ?? "";
         providerId = decodeURIComponent(rawParam).trim();
       } catch {
         return withCors(req, Response.json({ ok: false, error: "invalid_hub_provider" }, { status: 400, headers: noStore }));
@@ -5838,6 +5842,13 @@ return Bun.serve({
 
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "provider_access_denied", message: "network owner/admin only" }, { status: 403, headers: noStore }));
+      }
+
+      if (hubGuideMatch) {
+        if (!rawCred || !reqNetParam || reqNetParam !== networkId) {
+          return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400, headers: noStore }));
+        }
+        return withCors(req, await generateGuide(human, providerId, req));
       }
 
       if (hubProviderTestMatch) {
