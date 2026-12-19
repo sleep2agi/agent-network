@@ -17,6 +17,7 @@
 // normal CommHub inbox (cli.ts), and replies go back out via the normal
 // CommHub `send_task` — the runtime just returns the final text.
 
+import { watchCodexQueue, type QueueReceiptSink } from "./queue-receipt";
 import { spawn, type ChildProcess } from "child_process";
 import { resolveOwnedCodexPolicy, type OwnedCodexFlags } from "./owned-policy";
 import { terminateOwnedCodexChild, trackOwnedCodexChild, trackDarwinCodexListener } from "./shutdown";
@@ -622,6 +623,7 @@ export function codexAppServerThink(
     onActivity?: (event: CodexAppServerTaskActivity) => void;
     /** #6004 — real-time owned-turn thinking/text_delta/tool_start/tool_end stream for localStreamBus. */
     onLiveEvent?: (event: CodexAppServerLiveEvent) => void;
+    onQueueReceipt?: QueueReceiptSink;
     /** Exact body entered turn/start or turn/steer; FIFO admission is excluded. */
     onSubmitted?: (event: { taskId: string; turnId?: string; steered?: boolean }) => void;
     /** Exact task_started identity proof; queue admission alone is not enough. */
@@ -646,6 +648,11 @@ export function codexAppServerThink(
   return new Promise<CodexAppServerThinkResult>((resolve) => {
     let settled = false;
     let queueDeadlineElapsed = false;
+    const queueWatch = opts.onQueueReceipt && !opts.resumeOwnedFollowUp ? watchCodexQueue({
+      budgetMs: queueTimeoutMs,
+      position: () => bridge.unsubmittedQueueIndex(opts.taskId),
+      report: opts.onQueueReceipt,
+    }) : undefined;
     let submittedReported = false;
     let consumedReported = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -701,6 +708,7 @@ export function codexAppServerThink(
     const finish = (r: CodexAppServerThinkResult) => {
       if (settled) return;
       settled = true;
+      queueWatch?.close();
       session.steerController?.clearOwnedTurn(attemptTurnId);
       detachClientLiveHandlers();
       bridge.detachOwnedFollowUp?.(opts.taskId);
@@ -883,6 +891,7 @@ export function codexAppServerThink(
       if (ev.taskId === opts.taskId && ev.ownedFollowUp === true) acceptedFollowUpInput = true;
       if (ev.taskId !== opts.taskId || submittedReported) return;
       submittedReported = true;
+      queueWatch?.close();
       try {
         opts.onSubmitted?.(ev);
       } catch (error) {
@@ -905,6 +914,7 @@ export function codexAppServerThink(
       log(`[codex-app-server] task_started ${ev.taskId} turn=${ev.turnId}${ev.steered ? " (steered)" : ""}`);
       if (!consumedReported) {
         consumedReported = true;
+        queueWatch?.close();
         try {
           opts.onConsumed?.(ev);
         } catch (error) {
@@ -974,6 +984,7 @@ export function codexAppServerThink(
         // task_started event), switch to the normal response timer so the task
         // remains finite without falsely cancelling a running turn.
         queueDeadlineElapsed = true;
+        const confirmedWaiting = queueWatch && bridge.unsubmittedQueueIndex(opts.taskId) !== null;
         if (!bridge.cancelQueuedTask(opts.taskId)) {
           // This is also the finite bound for a turn/start RPC that never
           // resolves and therefore cannot emit task_started: it has left FIFO,
@@ -983,6 +994,7 @@ export function codexAppServerThink(
           armResponseIdleTimer();
           return;
         }
+        if (confirmedWaiting) queueWatch?.removed();
         finishQueueTimeout();
       }, queueTimeoutMs);
     };
@@ -1003,6 +1015,7 @@ export function codexAppServerThink(
         // armResponseIdleTimer is idempotent, so both paths cannot double-arm.
         if (r.started && r.turnId) liveTracker?.bindTurn(r.turnId);
         if (r.started) armResponseIdleTimer();
+        if (!r.started) queueWatch?.entered();
         if (!r.started) log(`[codex-app-server] task ${opts.taskId} queued (a turn is in flight)`);
         else if (r.steered) log(`[codex-app-server] task ${opts.taskId} steered into human turn ${r.turnId}`);
       })

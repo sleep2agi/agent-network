@@ -1697,6 +1697,14 @@ export class CodexAppServerBridge extends EventEmitter {
   }
 
   /** Read-only queue depth (for tests / observability). */
+  /** Waiting rows ahead at the instant of this report, excluding the active turn.
+   * A rejected RPC requeued for retry is not proof of never having attempted submission. */
+  unsubmittedQueueIndex(taskId: string): number | null {
+    const i = this.taskQueue.findIndex(row => row.taskId === taskId);
+    const row = this.taskQueue[i];
+    return row && !row.submissionAttempted && !row.followUpAnswer ? i : null;
+  }
+
   queueDepth(): number {
     return this.taskQueue.length;
   }
