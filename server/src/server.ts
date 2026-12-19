@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, statfsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -7909,6 +7910,7 @@ return Bun.serve({
             name: typeof file.name === "string" ? file.name.slice(0, 255) : "",
             mime: typeof file.type === "string" ? file.type.slice(0, 100) : "application/octet-stream",
             size: file.size,
+            sha256: createHash("sha256").update(buf).digest("hex"),
             owner: authCtx?.username ?? null,
             owner_id: authCtx?.userId ?? null,
             // Key omitted (not null) when unattributed — see UploadIndexEntry.
@@ -7997,6 +7999,7 @@ return Bun.serve({
           name: entry.name || `${fileId}${entry.ext || ""}`,
           mime: entry.mime || "application/octet-stream",
           size: entry.size,
+          ...(entry.sha256 ? { sha256: entry.sha256 } : {}),
         });
         res.headers.set("Cache-Control", "private, no-store");
         return withCors(req, res);
@@ -8021,6 +8024,7 @@ return Bun.serve({
           name: entry.name || `${fileId}${entry.ext || ""}`,
           mime: entry.mime || "application/octet-stream",
           size: entry.size,
+          ...(entry.storage.sha256 ? { sha256: entry.storage.sha256 } : {}),
         });
         res.headers.set("Cache-Control", "private, no-store");
         return withCors(req, res);
