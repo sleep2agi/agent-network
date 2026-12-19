@@ -218,6 +218,8 @@ import { startTelegramWatchdog } from "./telegram-watchdog";
 import { sseAbandonGuidance } from "./sse-recovery-guidance";
 import {
   appendReadableAttachmentPaths,
+  attachmentFailureNotice,
+  type AttachmentFailureCode,
   attachmentDescriptorsForRuntime,
   extraLocalFileAttachmentsForRuntime,
   runtimeNeedsReadableAttachmentPrompt,
@@ -8625,93 +8627,51 @@ function parseTaskMeta(msg: any): Record<string, unknown> | null {
   return null;
 }
 
-function collectInboundAttachmentDescriptors(meta: Record<string, unknown> | null): any[] {
-  return mergeInboundAttachmentDescriptors(meta, NODE_ID);
-}
+/** Resolve each inbound descriptor once, even if an image needs both a typed
+ * input and a readable local path. Failures never include sender-supplied
+ * paths, URLs or remote bodies in logs or model instructions. */
+async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown> | null) {
+  const failures: AttachmentFailureCode[] = [];
+  const attachmentDescriptors = mergeInboundAttachmentDescriptors(
+    meta, NODE_ID, undefined, code => failures.push(code),
+  );
+  const primary = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
+  const extra = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
+  const selected = new Set([...primary, ...extra]);
+  if (selected.size < attachmentDescriptors.length) failures.push("unsupported_attachment");
+  const images: string[] = [];
+  const extraLocalAttachmentPaths: string[] = [];
+  if (!selected.size) return { images, extraLocalAttachmentPaths, failures };
 
-/** #222/#365/#6012 attachment resolution. Prefers controlled local `.anet/local-attachments/`
- *  direct disk read (zero Hub/S3 round-trip, supports >12 MiB & local_only), then `file_id`
- *  via Hub `/api/files/<id>`, then trusted host-local `path`. Drops attachments that fail to
- *  resolve (with sanitized warn, never exposing host absolute paths) so a partial failure
- *  doesn't crash the turn. */
-async function resolveAttachmentDescriptorsList(
-  descriptors: readonly any[],
-  trustedLocalAttachmentSender = false,
-): Promise<string[]> {
-  if (descriptors.length === 0) return [];
+  const hasLocalRel = [...selected].some(a => typeof a.local_rel_path === "string" && a.local_rel_path.length > 0);
+  const trustedLocalAttachmentSender = hasLocalRel
+    && isTrustedInboundLocalOwnerMessage(msg, await probeHubSupportsSenderIsNodeOwner());
   const { resolveAttachmentToLocalPath } = await import("./runtime/fetch-attachment.js");
-  // Cache lives under the user's home, keyed by alias — mirrors
-  // ~/.anet/deleted root chosen by RFC-027 D7 (host-level scope, not
-  // per-cwd, so a node started from a different cwd still hits the
-  // same cache). chmod 700 + chmod 600 enforced in fetch-attachment.ts.
-  const cacheDir = join(home, ".anet", "cache", "attachments", ALIAS || "default");
-  const projectDir = process.cwd();
-  const resolved: string[] = [];
-  for (const a of descriptors) {
+  const deps = {
+    hubUrl: COMMHUB_URL,
+    authToken: AUTH_TOKEN,
+    cacheDir: join(home, ".anet", "cache", "attachments", ALIAS || "default"),
+    projectDir: process.cwd(),
+    nodeId: NODE_ID || undefined,
+    networkId: currentNetworkId() || undefined,
+    trustedLocalAttachmentSender,
+  };
+  for (const descriptor of selected) {
     try {
-      const r = await resolveAttachmentToLocalPath(a, {
-        hubUrl: COMMHUB_URL,
-        authToken: AUTH_TOKEN,
-        cacheDir,
-        projectDir,
-        nodeId: NODE_ID || undefined,
-        networkId: currentNetworkId() || undefined,
-        trustedLocalAttachmentSender,
-      });
-      if (r.ok) {
-        const via = r.source === "local" ? "local direct" : r.cached ? "cache hit" : "fetched";
-        log(`[attachment] resolved file_id=${a.file_id || "(local)"} (${via} ${r.bytes}B)`);
-        resolved.push(r.localPath);
-      } else {
-        // #6012 — Never log raw host absolute paths in warnings.
-        warn(`[attachment] resolve failed (code=${r.code}): ${r.error} — preserving text-only task (file_id=${a.file_id || "?"} local_rel=${typeof a.local_rel_path === "string" ? "present" : "none"})`);
+      const result = await resolveAttachmentToLocalPath(descriptor, deps);
+      if (!result.ok) {
+        failures.push(result.code);
+        continue;
       }
-    } catch (error) {
-      warn(`[attachment] unexpected resolver failure: ${error instanceof Error ? error.message : String(error)} — preserving text-only task`);
+      const via = result.source === "local" ? "local direct" : result.cached ? "cache hit" : "fetched";
+      log(`[attachment] resolved (${via} ${result.bytes}B)`);
+      if (primary.includes(descriptor)) images.push(result.localPath);
+      if (extra.includes(descriptor)) extraLocalAttachmentPaths.push(result.localPath);
+    } catch {
+      failures.push("fetch_failed");
     }
   }
-  return resolved;
-}
-
-async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
-  const meta = parseTaskMeta(msg);
-  const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
-  if (attachmentDescriptors.length === 0) return [];
-  const resolvableAttachments = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
-  if (resolvableAttachments.length !== attachmentDescriptors.length) {
-    const extraLocalCount = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors).length;
-    const dropped = attachmentDescriptors.length - resolvableAttachments.length - extraLocalCount;
-    if (dropped > 0) {
-      warn(`[attachment] refused ${dropped} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
-    }
-  }
-  const hasLocalRel = resolvableAttachments.some(
-    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
-  );
-  const hubSupportsSenderIsNodeOwner = hasLocalRel
-    ? await probeHubSupportsSenderIsNodeOwner()
-    : false;
-  return await resolveAttachmentDescriptorsList(
-    resolvableAttachments,
-    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
-  );
-}
-
-async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
-  const meta = parseTaskMeta(msg);
-  const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
-  if (attachmentDescriptors.length === 0) return [];
-  const extras = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
-  const hasLocalRel = extras.some(
-    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
-  );
-  const hubSupportsSenderIsNodeOwner = hasLocalRel
-    ? await probeHubSupportsSenderIsNodeOwner()
-    : false;
-  return await resolveAttachmentDescriptorsList(
-    extras,
-    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
-  );
+  return { images, extraLocalAttachmentPaths, failures };
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.
@@ -9388,7 +9348,7 @@ async function processInbox() {
         return;
       }
       const from = msg.from_session || "hub";
-      const content = msg.content as string;
+      let content = msg.content as string;
       const msgType = msg.type || "task";
       const deliveryPolicy = inboxDeliveryPolicy(msgType);
       // inbox.id identifies this delivery row. task_id identifies the stable
@@ -9414,9 +9374,9 @@ async function processInbox() {
       if (taskLocalFileMode === "local_only") {
         taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
       }
-      const images = await extractRuntimeAttachmentPaths(msg);
-      const extraLocalAttachmentPaths = await extractExtraLocalAttachmentPaths(msg);
-      const inboundAttachmentCount = images.length + extraLocalAttachmentPaths.length;
+      const { images, extraLocalAttachmentPaths, failures } = await resolveRuntimeAttachments(msg, msgMeta);
+      if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
+      const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
       const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
         ? ` (${content.length} chars; content withheld)`
         : ` ${content.slice(0, 100)}`;
@@ -9521,6 +9481,7 @@ async function processInbox() {
         selfTaskCircuitBreaker.beginSelfTurn(logicalTaskId);
         enteredSelfTurn = true;
       }
+      content += attachmentFailureNotice(failures);
       const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME)
         ? appendReadableAttachmentPaths(content, images)
         : extraLocalAttachmentPaths.length > 0

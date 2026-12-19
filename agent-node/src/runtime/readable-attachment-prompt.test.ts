@@ -3,11 +3,31 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   appendReadableAttachmentPaths,
+  attachmentFailureNotice,
+  extraLocalFileAttachmentsForRuntime,
   attachmentDescriptorsForRuntime,
   runtimeNeedsReadableAttachmentPrompt,
 } from "./readable-attachment-prompt";
 
 describe("readable attachment prompt", () => {
+  test("#1205 surfaces Hub text without extensions, keeps native images separate and refuses unverified local paths", () => {
+    const text = { name: "env", file_id: "file_1205_remote", mime: "application/octet-stream" };
+    const csv = { name: "table.csv", file_id: "file_1205_csv" };
+    const image = { name: "photo.png", file_id: "file_1205_image", mime: "image/png" };
+    const local = { name: "env", path: "/tmp/remote/env" };
+    const unknown = { name: "installer.exe", file_id: "file_1205_other" };
+    const hidden = { name: ".env", file_id: "file_1205_hidden" };
+    const source = [text, image, csv, local, unknown, hidden];
+    expect(attachmentDescriptorsForRuntime("opencode", source)).toEqual([text, image, csv]);
+    expect(attachmentDescriptorsForRuntime("codex-app-server", source)).toEqual([text, image, csv]);
+    expect(attachmentDescriptorsForRuntime("claude", source)).toEqual([image]);
+    expect(extraLocalFileAttachmentsForRuntime("claude", source)).toEqual([text, csv]);
+    expect(extraLocalFileAttachmentsForRuntime("codex", source)).toEqual([text, csv]);
+    expect(extraLocalFileAttachmentsForRuntime("antigravity", source)).toEqual([text, csv]);
+    expect(extraLocalFileAttachmentsForRuntime("grok", source)).toEqual([text, csv]);
+    expect(extraLocalFileAttachmentsForRuntime("opencode", source)).toEqual([]);
+  });
+
   test("pins the exact runtime set without changing structured-image SDK lanes", () => {
     expect([
       "codex-app-server",
@@ -78,4 +98,12 @@ describe("readable attachment prompt", () => {
       /deliverToRuntime:\s*\(\)\s*=>\s*processTask\(\s*runtimeContent,/,
     );
   });
+});
+
+test("#1205 unavailable attachments get typed notice without remote detail or duplicated errors", () => {
+  expect(attachmentFailureNotice([])).toBe("");
+  const notice = attachmentFailureNotice(["hub_unavailable", "auth_failed", "auth_failed"]);
+  expect(notice.match(/auth_failed/g)).toHaveLength(1);
+  expect(notice).toContain("hub_unavailable");
+  expect(notice).toContain("do not claim");
 });
