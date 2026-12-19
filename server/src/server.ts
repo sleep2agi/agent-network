@@ -194,7 +194,7 @@ import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js"
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
-import { attachTaskQueues, reportTaskQueue } from "./task-queue-receipt.js";
+import { attachTaskQueues, cancelWaiting, reportTaskQueue } from "./task-queue-receipt.js";
 import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { readRulesFileResult, RULES_REQUEST_STALE_MS } from "./rules-file-result.js";
 import { clampRulesFileWaitMs, waitForRulesFileResult } from "./rules-file-waiter.js";
@@ -4619,10 +4619,10 @@ return Bun.serve({
       }
     }
 
-    const taskQueueMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/queue$/);
+    const taskQueueMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/queue(\/claim)?$/);
     if (taskQueueMatch && req.method === "POST") {
       const auth = resolveRequestAuth(req, { allowQueryToken: false });
-      return withCors(req, await reportTaskQueue(req, taskQueueMatch[1], auth?.tokenId, auth?.networkId));
+      return withCors(req, await reportTaskQueue(req, taskQueueMatch[1], auth?.tokenId, auth?.networkId, !!taskQueueMatch[2]));
     }
 
     // #629: only actual user credentials gain lifecycle read metadata. Legacy
@@ -10395,7 +10395,8 @@ return Bun.serve({
     }
 
     // ── REST: recall an un-answered task (#5502) ──
-    const taskRecallMatch = url.pathname.match(/^\/api\/tasks?\/([^/]+)\/recall$/);
+    const queueCancelMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/queue\/cancel$/);
+    const taskRecallMatch = queueCancelMatch ?? url.pathname.match(/^\/api\/tasks?\/([^/]+)\/recall$/);
     if (taskRecallMatch && req.method === "POST") {
       const taskId = decodeURIComponent(taskRecallMatch[1] ?? "");
       const params: any[] = [taskId];
@@ -10434,7 +10435,25 @@ return Bun.serve({
         }
         actor = callerUsername || "admin";
       }
-      const outcome = recallTaskRecord(db, { task, actor });
+      let revision: string | undefined;
+      if (queueCancelMatch) {
+        const payload = await req.json().catch(() => null) as { receipt_id?: unknown } | null;
+        if (typeof payload?.receipt_id !== "string" || !payload.receipt_id || !taskNetId) {
+          return withCors(req, Response.json({ ok: false, error: "receipt_id_required" }, { status: 400 }));
+        }
+        if (!restAuth?.userId || (restAuth.networkId ? !task.from_node_id ||
+            nodeIdentity(restAuth.tokenId, restAuth.networkId)?.nodeId !== task.from_node_id :
+            !!task.from_node_id || restAuth.username !== task.from_name)) {
+          return withCors(req, Response.json({ ok: false, error: "recall_sender_only" }, { status: 403 }));
+        }
+        revision = payload.receipt_id;
+      }
+      const outcome = queueCancelMatch
+        ? cancelWaiting(taskId, taskNetId!, revision!, actor, task.from_node_id)
+        : recallTaskRecord(db, { task, actor });
+      if (!outcome) {
+        return withCors(req, Response.json({ ok: false, error: "queue_changed" }, { status: 409 }));
+      }
       if (!outcome.ok) {
         return withCors(req, Response.json(
           { ok: false, error: outcome.error, task_id: outcome.task_id, task_status: outcome.task_status },

@@ -185,7 +185,7 @@ import { expireRulesFileRequest } from "./rules-file-timeout.js";
 import { readRulesFileResult } from "./rules-file-result.js";
 import { notifyRulesFileResult } from "./rules-file-waiter.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
-import { attachTaskQueues, resetTaskQueueReceipt } from "./task-queue-receipt.js";
+import { allowsLegacyRedispatch, attachTaskQueues, markProtectedDeliveries, resetTaskQueueReceipt } from "./task-queue-receipt.js";
 import { pushTaskStageEvent, type TaskStageInput } from "./task-stage-push.js";
 import { evictTaskStageMemory } from "./task-stage-memory.js";
 import { pollPacer } from "./poll-pacing.js";
@@ -2061,7 +2061,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         });
         console.log(`[${ts()}] ${alias} → get_inbox: ${directRows.length} pending messages`);
         return {
-          content: [{ type: "text" as const, text: JSON.stringify({ ok: true, messages: directRows, total_pending: directRows.length, has_more: false, next_cursor: null }) }],
+          content: [{ type: "text" as const, text: JSON.stringify({ ok: true, messages: markProtectedDeliveries(directRows), total_pending: directRows.length, has_more: false, next_cursor: null }) }],
         };
       }
 
@@ -2113,7 +2113,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             type: "text" as const,
             text: JSON.stringify({
               ok: true,
-              messages: rows,
+              messages: markProtectedDeliveries(rows),
               total_pending: totalPending,
               has_more: humanPage.hasMore,
               next_cursor: nextCursor,
@@ -2160,7 +2160,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           type: "text" as const,
           text: JSON.stringify({
             ok: true,
-            messages: rows,
+            messages: markProtectedDeliveries(rows),
             total_pending: totalPending,
             has_more: hasMore,
             next_cursor: nextCursor,
@@ -3871,7 +3871,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const hg = assertNodeHealthy(task.to_name, effectiveNetId ?? task.network_id ?? null, { force, forceAllowed: !callerTokenIsNetwork });
         if (!hg.ok) return { content: [{ type: "text" as const, text: JSON.stringify(hg) }] };
       }
-      db.transaction(() => {
+      const redispatched = db.transaction(() => {
+        if (!allowsLegacyRedispatch(task)) return false;
         // Reset task status
         const updateParams: any[] = [task_id];
         let updateSql = `UPDATE tasks SET status = 'delivered', result = NULL, completed_at = NULL, started_at = NULL, delivered_at = datetime('now'), expires_at = datetime('now', '+1 hour')
@@ -3887,7 +3888,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
            VALUES (?1, ?2, ?3, ?4, 'task', ?5, ?6, ?7, 'reply', ?8)`,
           [retryInboxId, task_id, task.to_name, task.to_node_id ?? resolveNodeIdForAlias(task.to_name, effectiveNetId ?? task.network_id ?? null), task.priority, task.content, from_session, effectiveNetId ?? task.network_id ?? null]
         );
+        return true;
       });
+      if (!redispatched) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "queue_revision_required" }) }] };
       logTaskEvent(task_id, task.status, "delivered", from_session, "retry");
       // SSE push (unconditional — channel is keyed by alias, not network)
       pushEvent(task.to_name, { type: "new_task", inbox_count: pendingInboxCount(task.to_name, effectiveNetId ?? task.network_id ?? null), priority: task.priority, from: from_session }, effectiveNetId ?? task.network_id ?? null);
@@ -4259,7 +4262,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const hg = assertNodeHealthy(reassignedAlias, effectiveNetId ?? task.network_id ?? null, { force, forceAllowed: !callerTokenIsNetwork });
         if (!hg.ok) return { content: [{ type: "text" as const, text: JSON.stringify(hg) }] };
       }
-      db.transaction(() => {
+      const redispatched = db.transaction(() => {
+        if (!allowsLegacyRedispatch(task)) return false;
         // Ack old inbox to prevent original agent from picking it up
         const inboxParams: any[] = [task_id];
         let inboxSql = "UPDATE inbox SET acked = 1 WHERE COALESCE(task_id, id) = ?1 AND acked = 0";
@@ -4272,9 +4276,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         db.run(updateSql, updateParams);
 
         const newInboxId = uuidv4();
+        resetTaskQueueReceipt(task_id, newInboxId);
         db.run("INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, from_session, requires_response, network_id) VALUES (?1, ?2, ?3, ?4, 'task', ?5, ?6, ?7, 'reply', ?8)",
           [newInboxId, task_id, reassignedAlias, newNodeId, task.priority, task.content, from_session, effectiveNetId ?? task.network_id ?? null]);
+        return true;
       });
+      if (!redispatched) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "queue_revision_required" }) }] };
       logTaskEvent(task_id, task.status, "delivered", from_session, `reassign: ${oldAlias} → ${reassignedAlias}`);
       pushEvent(reassignedAlias, { type: "new_task", inbox_count: pendingInboxCount(reassignedAlias, effectiveNetId ?? task.network_id ?? null), priority: task.priority, from: from_session, ...(canonical.renamed ? { renamed_from: new_alias } : {}) }, effectiveNetId ?? task.network_id ?? null);
       pushNetworkObserverEvent(effectiveNetId ?? task.network_id ?? null, { type: "new_task", task_id, from: from_session, to: reassignedAlias, status: "delivered", priority: task.priority });

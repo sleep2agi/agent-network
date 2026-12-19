@@ -129,6 +129,7 @@ export function buildTaskStagePayload(input: TaskStageInput): TaskStagePayload |
       deadline_at: q.deadline_at, ...(q.next_update_at ? { next_update_at: q.next_update_at } : {}),
       ...(q.waiting_ahead != null ? { waiting_ahead: q.waiting_ahead } : {}),
       ...(q.reason ? { reason: q.reason } : {}),
+      ...(q.guarded && q.receipt_id ? { guarded: true, receipt_id: q.receipt_id } : {}),
     };
   }
   if (isValidTaskStagePhase(input.stage)) {

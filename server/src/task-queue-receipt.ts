@@ -1,20 +1,23 @@
 // A pre-submission receipt must never update the runtime clock or act as an inbox ACK.
 import { db } from "./db.js";
+import { recallTaskRecord } from "./task-recall.js";
 import { resolveNodeCaller } from "./create-node.js";
 import { pushTaskStageEvent } from "./task-stage-push.js";
 
 const phases = ["waiting", "delayed", "attention", "not_started"] as const;
 type Phase = typeof phases[number];
 type Input = {
-  version: 1; ticket: string; inbox_id: string; phase: Phase;
+  version: 1; ticket: string; inbox_id: string; phase: Phase; guarded?: true;
   elapsed_ms: number; budget_ms: number; waiting_ahead?: number;
   reason?: "timeout" | "queue_full" | "sender_limit";
 };
 export type QueueSnapshot = {
   version: 1; phase: Phase; queued_at: string; reported_at: string; deadline_at: string;
+  guarded?: true; receipt_id?: string;
   next_update_at?: string; waiting_ahead?: number; reason?: Input["reason"];
 };
 type Task = {
+  from_node_id: string | null; meta_json: string | null;
   task_id: string; network_id: string; to_node_id: string | null; from_name: string; to_name: string;
   status: string; runtime_submitted_at?: string; consumed_at?: string; turn_id?: string; thread_id?: string;
   expires_at?: string; result?: string; queue?: QueueSnapshot;
@@ -24,10 +27,11 @@ type Slot = {
   budget_ms: number; snapshot: string | null;
 };
 
-const fields = new Set(["version", "ticket", "inbox_id", "phase", "elapsed_ms", "budget_ms", "waiting_ahead", "reason"]);
+const fields = new Set(["version", "ticket", "inbox_id", "phase", "elapsed_ms", "budget_ms", "waiting_ahead", "reason", "guarded"]);
 const uint = (x: number, max: number) => Number.isSafeInteger(x) && x >= 0 && x <= max;
 function valid(x: Input): boolean {
   if (!x || x.version !== 1 || !phases.includes(x.phase) || Object.keys(x).some(k => !fields.has(k))) return false;
+  if (x.guarded !== undefined && x.guarded !== true) return false;
   if (typeof x.ticket !== "string" || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(x.ticket)
       || typeof x.inbox_id !== "string" || !x.inbox_id || x.inbox_id.length > 200
       || !uint(x.budget_ms, 2_147_483_647) || !x.budget_ms || !uint(x.elapsed_ms, 2_147_483_647)) return false;
@@ -50,18 +54,25 @@ function eligible(t: Task): boolean {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 function snapshot(x: Input, prior: Slot | null, now: number, deadline: number): QueueSnapshot {
-  const start = prior?.snapshot ? Date.parse(JSON.parse(prior.snapshot).queued_at) : now - x.elapsed_ms;
+  const last: QueueSnapshot | undefined = prior?.snapshot ? JSON.parse(prior.snapshot) : undefined;
+  const start = last ? Date.parse(last.queued_at) : now - x.elapsed_ms;
   const end = Math.min(start + x.budget_ms, deadline);
   const next = x.phase === "waiting" ? start + 180_000 : x.phase === "delayed" ? start + 600_000 : end;
   return {
     version: 1, phase: x.phase, queued_at: iso(start), reported_at: iso(now), deadline_at: iso(end),
+    // A public revision protects against stale taps. The private execution ticket is never returned.
+    ...((last ? last.guarded : x.guarded) ? { guarded: true, receipt_id: last?.receipt_id ?? crypto.randomUUID() } : {}),
     ...(next > now && next < end ? { next_update_at: iso(next) } : {}),
     ...(x.phase === "not_started" ? { reason: x.reason ?? "timeout" } : { waiting_ahead: x.waiting_ahead }),
   };
 }
 
+function expires(t: Task) {
+  return t.expires_at ? Date.parse(t.expires_at.includes("T") ? t.expires_at : t.expires_at.replace(" ", "T") + "Z") : Infinity;
+}
+
 function writeReceipt(t: Task, x: Input, now: number) {
-  const expiry = t.expires_at ? Date.parse(t.expires_at.includes("T") ? t.expires_at : t.expires_at.replace(" ", "T") + "Z") : Infinity;
+  const expiry = expires(t);
   if (!eligible(t) || (t.status === "failed" && x.phase !== "not_started")
       || !(expiry > now)) return "task_not_waiting";
   const delivery = db.get<{ acked: number }>(
@@ -74,6 +85,7 @@ function writeReceipt(t: Task, x: Input, now: number) {
     return "different_attempt";
   }
   const rank = phases.indexOf(x.phase);
+  if (prev && prev.phase_no > 3) return "delivery_claimed";
   if (prev && prev.phase_no >= rank) return null;
   const queue = snapshot(x, prev ?? null, now, expiry);
   const res = db.run(
@@ -96,8 +108,77 @@ export function resetTaskQueueReceipt(taskId: string, inboxId: string) {
             budget_ms = 0, snapshot = NULL`, [taskId, inboxId]);
 }
 
-export async function reportTaskQueue(req: Request, encodedId: string, tokenId?: string | null, networkId?: string | null) {
-  const refuse = (status: number, error: string) => Response.json({ ok: false, error }, { status });
+// All mutations lock the task first, then compare the exact inbox attempt. Rank
+// 4 reserves the start, not proof that turn/start reached the model.
+function lockTask(id: string, networkId: string) {
+  return db.get<Task>(
+    `SELECT task_id, network_id, from_name, from_node_id, to_name, to_node_id, status, result, expires_at,
+            meta_json, runtime_submitted_at, consumed_at, thread_id, turn_id
+       FROM tasks WHERE task_id = ?1 AND network_id = ?2` + (db.dialect === "postgres" ? " FOR UPDATE" : ""), id, networkId);
+}
+
+function currentSlot(t: Task) {
+  const s = db.get<Slot>("SELECT * FROM task_queue_receipts WHERE task_id = ?1", t.task_id);
+  if (!s?.snapshot || !s.ticket) return null;
+  const q = JSON.parse(s.snapshot) as QueueSnapshot;
+  if (q.guarded !== true || !q.receipt_id) return null;
+  return { s, q };
+}
+/** The original queue still owns these rows, even if its process has restarted.
+ * Never put a ticket, task body or other sender's information in get_inbox. */
+export function markProtectedDeliveries<T extends { id: string; type: string; task_id?: string | null }>(rows: T[]): T[] {
+  const ids = rows.filter(r => r.type === "task").map(r => r.task_id || r.id);
+  if (!ids.length) return rows;
+  const slots = db.all<Pick<Slot, "task_id" | "inbox_id" | "snapshot">>(
+    "SELECT task_id, inbox_id, snapshot FROM task_queue_receipts WHERE snapshot IS NOT NULL AND task_id IN ("
+      + ids.map((_, i) => "?" + (i + 1)).join(",") + ")", ...ids);
+  const guarded = new Map(slots.filter(s => s.snapshot && JSON.parse(s.snapshot).guarded === true).map(s => [s.task_id, s.inbox_id]));
+  if (!guarded.size) return rows;
+  return rows.map(r => r.type === "task" && guarded.get(r.task_id || r.id) === r.id ? { ...r, queue_guarded: true } : r);
+}
+
+/** Called within retry/reassign's transaction. Unconditional legacy writes
+ * cannot resurrect a cancelled guarded task or duplicate a start grant. */
+export function allowsLegacyRedispatch(task: Task) {
+  const current = task.network_id ? lockTask(task.task_id, task.network_id) : task;
+  return !!current && current.status === task.status && current.to_name === task.to_name && !currentSlot(current);
+}
+
+function pending(t: Task, s: Slot) {
+  return !!db.get("SELECT id FROM inbox WHERE id = ?1 AND network_id = ?2 AND COALESCE(task_id, id) = ?3 AND acked = 0",
+    s.inbox_id, t.network_id, t.task_id);
+}
+
+const refuse = (status: number, error: string) => Response.json({ ok: false, error }, { status });
+function claim(t: Task, x: Pick<Input, "ticket" | "inbox_id">) {
+  const slot = currentSlot(t);
+  if (!slot || slot.s.inbox_id !== x.inbox_id || slot.s.ticket !== x.ticket) return refuse(409, "attempt_mismatch");
+  const { s, q } = slot;
+  const now = Date.now();
+  if (!active.has(t.status) || !(expires(t) > now) || !pending(t, s)) return refuse(409, "delivery_closed");
+  if (!eligible(t) || !(Date.parse(q.deadline_at) > now)) return refuse(409, "start_not_confirmed");
+  if (s.phase_no !== 4 && !db.run(
+    `UPDATE task_queue_receipts SET phase_no = 4
+      WHERE task_id = ?1 AND inbox_id = ?2 AND ticket = ?3 AND phase_no BETWEEN 0 AND 2`,
+    [t.task_id, s.inbox_id, s.ticket]).changes) return refuse(409, "start_not_confirmed");
+  return Response.json({ ok: true, start: true });
+}
+
+/** Call only after the existing recall route's authenticated sender and network checks. */
+export function cancelWaiting(taskId: string, networkId: string, revision: string, actor: string, senderId?: string | null) {
+  if (db.transactionalFeaturesRefusal) return undefined;
+  return db.transaction(() => {
+    const t = lockTask(taskId, networkId);
+    if (!t || !active.has(t.status) || !eligible(t) || !(expires(t) > Date.now())) return;
+    if (senderId ? t.from_node_id !== senderId : t.from_node_id || t.from_name !== actor) return;
+    const slot = currentSlot(t);
+    if (!slot || slot.q.receipt_id !== revision || slot.s.phase_no < 0 || slot.s.phase_no > 2
+        || !(Date.parse(slot.q.deadline_at) > Date.now()) || !pending(t, slot.s)) return;
+    return recallTaskRecord(db, { task: t, actor });
+  });
+}
+
+export async function reportTaskQueue(req: Request, encodedId: string, tokenId?: string | null, networkId?: string | null, requestStart = false) {
   if (!networkId || !tokenId) return refuse(403, "node_token_required");
   let id: string;
   try { id = decodeURIComponent(encodedId); } catch { return refuse(400, "invalid_task_id"); }
@@ -110,17 +191,18 @@ export async function reportTaskQueue(req: Request, encodedId: string, tokenId?:
     if (Buffer.byteLength(raw) > sizeLimit) return refuse(413, "payload_too_large");
     x = JSON.parse(raw);
   } catch { return refuse(400, "invalid_json"); }
-  if (!valid(x)) return refuse(400, "invalid_queue_receipt");
+  if (requestStart) {
+    if (!x || typeof x.ticket !== "string" || typeof x.inbox_id !== "string" ||
+      Object.keys(x).some(k => k !== "ticket" && k !== "inbox_id")) return refuse(400, "invalid_claim");
+  } else if (!valid(x)) return refuse(400, "invalid_queue_receipt");
   const caller = resolveNodeCaller(tokenId);
   if (!caller.ok || caller.kind !== "node" || caller.networkId !== networkId) return refuse(403, "node_token_required");
   if (db.transactionalFeaturesRefusal) return refuse(503, "queue_receipts_unavailable");
   const result = db.transaction(() => {
-    const t = db.get<Task>(
-      `SELECT task_id, network_id, from_name, to_name, to_node_id, status, result, expires_at,
-              runtime_submitted_at, consumed_at, thread_id, turn_id
-       FROM tasks WHERE task_id = ?1 AND network_id = ?2` + (db.dialect === "postgres" ? " FOR UPDATE" : ""), id, networkId);
+    const t = lockTask(id, networkId);
     if (!t) return refuse(404, "task_not_found");
     if (t.to_node_id ? caller.nodeId !== t.to_node_id : caller.alias !== t.to_name) return refuse(403, "task_not_owned");
+    if (requestStart) return claim(t, x);
     const queue = writeReceipt(t, x, Date.now());
     return typeof queue === "string" ? refuse(409, queue) : { t, queue };
   });
@@ -137,7 +219,7 @@ export function attachTaskQueues(rows: unknown[]) {
   const byId = new Map(candidates.map(t => [t.task_id, t]));
   const ids = [...byId.keys()];
   const slots = db.all<Pick<Slot, "task_id" | "snapshot">>(
-    "SELECT task_id, snapshot FROM task_queue_receipts WHERE snapshot IS NOT NULL AND task_id IN ("
+    "SELECT task_id, snapshot FROM task_queue_receipts WHERE snapshot IS NOT NULL AND phase_no BETWEEN 0 AND 3 AND task_id IN ("
       + ids.map((_, i) => "?" + (i + 1)).join(",") + ")", ...ids);
   for (const slot of slots) {
     const t = byId.get(slot.task_id);
