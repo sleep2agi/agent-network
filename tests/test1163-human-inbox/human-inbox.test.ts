@@ -1,3 +1,4 @@
+import { createInboxRecovery } from "../../agent-node/src/runtime/inbox-recovery";
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { rmSync, readFileSync } from "node:fs";
@@ -52,7 +53,11 @@ function cliInbox(node:any, warns:string[]) {
   const src=readFileSync("/repo/agent-node/src/cli.ts","utf8");
   const a=src.indexOf("let warnedLegacyHumanInbox = false;");
   const b=src.indexOf("const ackMessage",a);
-  return new Function("liveAlias","callCommHub","warn",src.slice(a,b)+";return getInbox;")(async()=>NODE,async(name:string,args:any)=>call(node[name],args),(s:string)=>warns.push(s));
+  const recovery = createInboxRecovery({ intervalMs: 15000, suspended: () => false, wake: () => {} });
+  return new Function("liveAlias","callCommHub","warn","inboxRecovery","debug",src.slice(a,b)+";return getInbox;")(
+    async()=>NODE, async(name:string,args:any)=>call(node[name],args),
+    (s:string)=>warns.push(s), recovery, () => {},
+  );
 }
 for(const depth of [20,21,1000]) test(`real Hub + production CLI finds authenticated human after ${depth} blocked rows`,async()=>{
   seed(depth);
