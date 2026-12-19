@@ -7,11 +7,11 @@
 // prove — or answers `unavailable`, never a guess.
 //
 // Binding is an EQUALITY between two independently obtained facts:
-//   1. the running process's executable:      /proc/<pid>/exe → {dev, ino, size}
+//   1. the running process's executable:      kernel text file → {dev, ino, size}
 //   2. the attested package entrypoint:       resolvePinnedOpencodeBinaryAttestation
 //                                             → binaryFile {dev, ino, size, sha256}
 // plus a re-count before returning (revalidate), a pid/startTicks re-check **and a
-// second /proc/<pid>/exe read**, so a file swap, a PID reuse, or an `exec` that
+// second executable identity read**, so a file swap, a PID reuse, or an `exec` that
 // keeps the same PID/startTicks cannot pass.
 //
 // `attest()` must come from the existing credential-isolated package probe with
@@ -28,11 +28,13 @@
 //
 // No second registry, no password-file read, no `close`/lifecycle change, no
 // second server, no create-node-daemon wiring, no provider-rule change, and no
-// relaxation of the observation/uid gates. Non-Linux, unreadable or ambiguous
+// relaxation of the observation/uid gates. Unsupported platforms, unreadable or ambiguous
 // input is `unsupported_platform` / `permission_denied` / `observation_drift`.
 
 import { readFileSync, readlinkSync, statSync } from "node:fs";
 import { basename } from "node:path";
+import { readLiveProcess } from "./opencode-copresence/launcher-health.js";
+import { darwinExecutable } from "./opencode-host-shared-darwin.js";
 import {
   resolvePinnedOpencodeBinaryAttestation,
   revalidatePinnedOpencodeBinary,
@@ -160,10 +162,11 @@ function defaults(overrides: Partial<HostSharedGenerationDeps>): ResolvedDeps {
     // re-validation there is nothing that could prove a generation.
     throw new Error("bindHostSharedServeGeneration requires attest() and revalidate()");
   }
+  const platform = overrides.platform ?? process.platform;
   return {
-    platform: overrides.platform ?? process.platform,
-    procExeIdentity: overrides.procExeIdentity ?? defaultProcExeIdentity,
-    liveTicks: overrides.liveTicks ?? defaultLiveTicks,
+    platform,
+    procExeIdentity: overrides.procExeIdentity ?? (platform === "darwin" ? darwinExecutable : defaultProcExeIdentity),
+    liveTicks: overrides.liveTicks ?? (platform === "darwin" ? pid => readLiveProcess(pid)?.ticks : defaultLiveTicks),
     interpreterBasenames: overrides.interpreterBasenames ?? INTERPRETERS,
     statBinary: overrides.statBinary ?? defaultStatBinary,
     reobserve: overrides.reobserve ?? ((url) => observeHostSharedServe(url)),
@@ -202,7 +205,7 @@ export function bindHostSharedServeGeneration(
     return { ok: false, reason: "attestation_unavailable" };
   }
   try {
-    if (deps.platform !== "linux") return { ok: false, reason: "unsupported_platform" };
+    if (deps.platform !== "linux" && deps.platform !== "darwin") return { ok: false, reason: "unsupported_platform" };
     if (!Number.isSafeInteger(evidence.pid) || evidence.pid <= 0) return { ok: false, reason: "exe_unreadable" };
 
     const firstExe = deps.procExeIdentity(evidence.pid);
