@@ -6,9 +6,7 @@
 // inline, which silently drifts the day cli.ts changes. Pure function
 // = no env reads, no side effects; caller injects every input.
 //
-// Behavior is byte-identical to the inline pre-extraction version
-// (verified by the existing 6 wire tests still passing after the
-// extraction). Shape pinned by `loops-grok-wire.test.ts`.
+// The shared HTTP entries are used by both Grok and Antigravity.
 
 import { serializeUploadAllowlistEnv } from "../controlled-upload";
 
@@ -50,13 +48,16 @@ export interface BuildGrokMcpServersOpts {
 }
 
 export function buildGrokMcpServers(opts: BuildGrokMcpServersOpts): GrokMcpServerEntry[] {
+  // A diagnostic hint only. HTTP clients reject Unicode/control characters
+  // before the request reaches the Hub. Keep the real alias intact for stdio.
+  const hint = opts.alias && !/[^\x20-\x7e]/.test(opts.alias) ? opts.alias : undefined;
   const commhubHeaders: GrokMcpHeader[] = [];
   if (opts.authToken) {
     commhubHeaders.push({ name: "Authorization", value: `Bearer ${opts.authToken}` });
   }
   commhubHeaders.push({ name: "X-Commhub-MCP-Transport", value: "acp-http" });
-  if (opts.alias) {
-    commhubHeaders.push({ name: "X-Commhub-Alias-Hint", value: opts.alias });
+  if (hint) {
+    commhubHeaders.push({ name: "X-Commhub-Alias-Hint", value: hint });
   }
 
   const servers: GrokMcpServerEntry[] = [{
@@ -95,8 +96,8 @@ export function buildGrokMcpServers(opts: BuildGrokMcpServersOpts): GrokMcpServe
       { name: "Authorization", value: `Bearer ${opts.loopsToken}` },
       { name: "X-Commhub-MCP-Transport", value: "acp-http-loops" },
     ];
-    if (opts.alias) {
-      loopHeaders.push({ name: "X-Commhub-Alias-Hint", value: opts.alias });
+    if (hint) {
+      loopHeaders.push({ name: "X-Commhub-Alias-Hint", value: hint });
     }
     servers.push({
       type: "http",
