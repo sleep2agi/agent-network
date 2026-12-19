@@ -123,6 +123,8 @@ comm -23 /tmp/b /tmp/d      # build 了但没 done 的 —— 就是它
 
 ## 当前测试库
 
+查某套测试是否登记、何时运行，见[测试套件登记与执行建议](suite-triage.md)。运行 `python3 scripts/qa-suite-coverage.py --json` 可对照当前分支的显式引用、L1 标记、豁免和未登记目录。
+
 ### L0 — bun test（代码视角，ms 级）
 
 | ID | 文件 | 跑 |
