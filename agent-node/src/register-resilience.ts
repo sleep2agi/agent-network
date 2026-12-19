@@ -570,3 +570,64 @@ export function createReconnectRegisterController(
     consecutiveFailures: () => failures,
   };
 }
+
+// #3849 — observe actual Hub report_status calls. A failed session-control
+// bridge negotiation is independent and must never make the node exit.
+export function createHeartbeatMonitor(options: {
+  log: (message: string) => void;
+  warn: (message: string) => void;
+  stopped: () => boolean;
+  requestRecovery: () => boolean;
+  now?: () => number;
+}) {
+  const now = options.now ?? Date.now;
+  let lastSuccess: number | undefined;
+  let successes = 0;
+  let misses = 0;
+  let warnedAt = 0;
+  let recovering = false;
+  let active = false;
+
+  function acknowledged() {
+    lastSuccess = now();
+    successes++;
+    if (misses) options.log(`[heartbeat] Hub 已确认节点状态，此前连续 ${misses} 次心跳失败`);
+    misses = 0;
+    recovering = false;
+  }
+
+  async function run(report: () => Promise<unknown>) {
+    if (active || options.stopped()) return;
+    active = true;
+    const before = successes;
+    try {
+      await report();
+      // Successful status writes call acknowledged() at the write site,
+      // including updates outside the periodic tick. A proxy returning HTML
+      // or a missing tool payload is not evidence that the Hub saw this node.
+      if (successes === before) throw new Error("missing report_status acknowledgement");
+    } catch (error) {
+      if (options.stopped() || successes !== before) return;
+      misses++;
+      const transient = isTransientRegisterError(error);
+      const code = error instanceof CommHubError ? error.code : undefined;
+      const auth = code === 401 || code === 403;
+      // Wait out a single missed tick. Do not spin an additional retry loop
+      // or replace a live task with the idle payload used by register().
+      if (misses >= 2 && transient && !recovering) recovering = options.requestRecovery();
+      const t = now();
+      if (misses <= 2 || t - warnedAt >= 30 * 60_000) {
+        warnedAt = t;
+        const last = lastSuccess === undefined ? "本次启动尚无成功回执" : new Date(lastSuccess).toISOString();
+        const advice = auth ? `HTTP ${code}，请检查节点凭据和网络权限`
+          : recovering ? "已请求重新注册" : transient ? "请检查到 Hub 的连接，心跳将继续重试"
+          : "请检查 Hub 版本、节点配置和权限";
+        // No raw exception, URL, payload or task text in this event.
+        options.warn(`[heartbeat] Hub 连续 ${misses} 次未确认节点状态，最近成功记录 ${last}。${advice}`);
+      }
+    } finally {
+      active = false;
+    }
+  }
+  return { run, acknowledged };
+}
