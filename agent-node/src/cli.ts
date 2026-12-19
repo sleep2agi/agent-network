@@ -413,7 +413,7 @@ import {
 import { createInboxRecovery } from "./runtime/inbox-recovery";
 import { createInboxDrainLane, drainInboxBatch } from "./runtime/inbox-drain-lane";
 import { dispatchV2Batch } from "./runtime/opencode-copresence/v2-progress";
-import { isBenignAckRejection } from "./runtime/inbox-ack";
+import { createDeliveryAckTracker, deliveryAckKey, isBenignAckRejection } from "./runtime/inbox-ack";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -3663,6 +3663,7 @@ async function drainPendingReplies(): Promise<void> {
 // from `get_inbox` (it's only marked acked when ack_inbox lands) and
 // trigger the LLM twice.
 const inflightMessageIds = new Set<string>();
+const pendingDeliveryAcks = createDeliveryAckTracker();
 const displayedInformationalMessageIds = new Set<string>();
 
 const INBOX_RETRY = { initialDelayMs: 1_000, maxDelayMs: 30_000 } as const;
@@ -9106,9 +9107,11 @@ const hubToolCall: HubToolCall = async (tool, args) => parseToolJson(await callC
 //         failure, leave queued for the next drain. On app-level
 //         rejection (e.g. target offline, task closed), drop with a
 //         loud warn — retrying would not help.
-async function ackAndRecordConsumed(msg: any, label: string): Promise<void> {
+async function ackAndRecordConsumed(msg: any, label: string, deliveredKey?: string): Promise<void> {
   try {
-    await ackMessage(msg.id);
+    await pendingDeliveryAcks.acknowledge(deliveredKey, async () => {
+      await ackMessage(msg.id);
+    });
     commhubCompensation?.recordConsumed(msg);
   } catch (e: any) {
     warn(`ack failed for ${label} ${String(msg.id).slice(0, 8)}: ${e.message}`);
@@ -9362,6 +9365,13 @@ async function processInbox() {
       // logical task across retry/reassign. Keep ACK on the transport row,
       // but bind runtime evidence and replies to the logical task.
       const logicalTaskId = logicalTaskIdFromInbox(msg);
+      const ackKey = deliveryAckKey(currentNetworkId(), NODE_ID || ALIAS, msg, logicalTaskId);
+      // Retry only this transport receipt, even if get_task is unavailable.
+      // Do this before fetching attachments or entering another model turn.
+      if (pendingDeliveryAcks.needsAck(ackKey)) {
+        await ackAndRecordConsumed(msg, "delivery-retry", ackKey);
+        return;
+      }
       // #1900 —— 串行队列里排了很久的任务可能已被 agent 提前回过(或被别人关掉);出队提交前问 hub 一次,
       //    已终态就不起 turn(否则这一轮的终态会覆写邻近任务、子任务回件会替答人类)。查不到/失败不拦。
       if (msgType === "task" || msgType === "broadcast") {
@@ -9441,7 +9451,8 @@ async function processInbox() {
           if (closed.kind === "error") warn(formatCloseOutcome(logicalTaskId, closed));
           else if (closed.kind !== "not-applicable") log(formatCloseOutcome(logicalTaskId, closed));
         } else {
-          await deliverReplyReliably(from, replyText, logicalTaskId, false);
+          const delivery = await deliverReplyReliably(from, replyText, logicalTaskId, false);
+          return await ackAndRecordConsumed(msg, "daemon-program", delivery === "delivered" ? ackKey : undefined);
         }
         await ackAndRecordConsumed(msg, "daemon-program");
         return;
@@ -9477,7 +9488,8 @@ async function processInbox() {
           if (closed.kind === "error") warn(formatCloseOutcome(logicalTaskId, closed));
           else if (closed.kind !== "not-applicable") log(formatCloseOutcome(logicalTaskId, closed));
         } else {
-          await deliverReplyReliably(from, replyText, logicalTaskId, goalFailed);
+          const delivery = await deliverReplyReliably(from, replyText, logicalTaskId, goalFailed);
+          return await ackAndRecordConsumed(msg, "goal", delivery === "delivered" ? ackKey : undefined);
         }
         await ackAndRecordConsumed(msg, "goal");
         return;
@@ -9516,7 +9528,9 @@ async function processInbox() {
           }),
           acknowledge: async (id) => {
             try {
-              await ackMessage(id);
+              await pendingDeliveryAcks.acknowledge(skippedOnHub ? undefined : ackKey, async () => {
+                await ackMessage(id);
+              });
             } catch (e: any) {
               // The row was dropped because the Hub had already stopped
               // listing it: "already acknowledged" is the expected answer here,
@@ -9577,6 +9591,7 @@ async function processInbox() {
 
       // (3c-e) Persist + ack + try send.
       const replyBody = `[${ALIAS}] ${capReplyText(result)}`;
+      let replyDelivered = false;
       if (isSelfNonBridgeTask) {
         // #6264 — Self-sent tasks close via report_completion (no inbox reply row,
         // no self-wakeup SSE event), breaking reply-loops at the source.
@@ -9593,17 +9608,10 @@ async function processInbox() {
           turnReceiptLedger?.remove(logicalTaskId);
         }
       } else {
-        await deliverReplyReliably(from, replyBody, logicalTaskId, failed);
+        const delivery = await deliverReplyReliably(from, replyBody, logicalTaskId, failed);
+        replyDelivered = delivery === "delivered";
       }
-      try {
-        // Keep the transport ACK visibly bound to inbox.id here. Stable
-        // task evidence/replies above use logicalTaskId; the compensation
-        // cursor advances only after this transport acknowledgement succeeds.
-        await ackMessage(msg.id);
-        commhubCompensation?.recordConsumed(msg);
-      } catch (e: any) {
-        warn(`ack failed for message ${String(msg.id).slice(0, 8)}: ${e.message}`);
-      }
+      await ackAndRecordConsumed(msg, "message", replyDelivered ? ackKey : undefined);
     } finally {
       const settledTaskId = logicalTaskIdFromInbox(msg);
       if (enteredSelfTurn) {

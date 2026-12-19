@@ -4850,6 +4850,10 @@
   "agent-node/src/runtime/idle-wait.test.ts::waitUntilIdle::already idle costs no polling": 1,
   "agent-node/src/runtime/idle-wait.test.ts::waitUntilIdle::gives up at the budget instead of waiting forever": 1,
   "agent-node/src/runtime/idle-wait.test.ts::waitUntilIdle::returns true as soon as the turn ends": 1,
+  "agent-node/src/runtime/inbox-ack.test.ts::delivery ACK retries (#3799)::bounds pending receipts when the Hub is unreachable": 1,
+  "agent-node/src/runtime/inbox-ack.test.ts::delivery ACK retries (#3799)::does not mark an unconfirmed delivery as finished on ACK failure": 1,
+  "agent-node/src/runtime/inbox-ack.test.ts::delivery ACK retries (#3799)::never shares a receipt with the reply recipient or another task, network or node": 1,
+  "agent-node/src/runtime/inbox-ack.test.ts::delivery ACK retries (#3799)::retries the receipt on repeated delivery without another turn or early cursor advancement": 1,
   "agent-node/src/runtime/inbox-ack.test.ts::isBenignAckRejection::accepts non-Error rejections without throwing": 1,
   "agent-node/src/runtime/inbox-ack.test.ts::isBenignAckRejection::keeps transport failures fatal": 1,
   "agent-node/src/runtime/inbox-ack.test.ts::isBenignAckRejection::treats a bare not-found rejection as benign": 1,
@@ -15567,6 +15571,10 @@
   "agent-node/src/runtime/idle-wait.test.ts::waitUntilIdle::already idle costs no polling",
   "agent-node/src/runtime/idle-wait.test.ts::waitUntilIdle::gives up at the budget instead of waiting forever",
   "agent-node/src/runtime/idle-wait.test.ts::waitUntilIdle::returns true as soon as the turn ends",
+  "agent-node/src/runtime/inbox-ack.test.ts::delivery ACK retries (#3799)::bounds pending receipts when the Hub is unreachable",
+  "agent-node/src/runtime/inbox-ack.test.ts::delivery ACK retries (#3799)::does not mark an unconfirmed delivery as finished on ACK failure",
+  "agent-node/src/runtime/inbox-ack.test.ts::delivery ACK retries (#3799)::never shares a receipt with the reply recipient or another task, network or node",
+  "agent-node/src/runtime/inbox-ack.test.ts::delivery ACK retries (#3799)::retries the receipt on repeated delivery without another turn or early cursor advancement",
   "agent-node/src/runtime/inbox-ack.test.ts::isBenignAckRejection::accepts non-Error rejections without throwing",
   "agent-node/src/runtime/inbox-ack.test.ts::isBenignAckRejection::keeps transport failures fatal",
   "agent-node/src/runtime/inbox-ack.test.ts::isBenignAckRejection::treats a bare not-found rejection as benign",
@@ -21434,7 +21442,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "4e170026b00dd0cabad561e5faea6872e7e0992f",
+  "commit": "238feca77c3944dc8a40981afcbe8dccf8cea910",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
