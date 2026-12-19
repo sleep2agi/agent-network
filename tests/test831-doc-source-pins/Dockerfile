@@ -29,7 +29,9 @@ COPY agent-network /repo/agent-network
 # #1720 —— 文档里开始有指向 agent-node 源码的 pin（node-secrets.ts 的优先级实现）。
 # 与上面同理：不 COPY 就会全部判成 missing-file。只带源码，不带它的 node_modules。
 COPY agent-node /repo/agent-node
-COPY docs/doc-source-pins-baseline.txt /repo/docs/doc-source-pins-baseline.txt
+# #852: docs/ also links to the channel source.
+COPY docs /repo/docs
+COPY channel/commhub-channel.ts /repo/channel/commhub-channel.ts
 COPY scripts/check-doc-source-pins.py /repo/scripts/check-doc-source-pins.py
 COPY scripts/check-mcp-tool-anchor-sections.py /repo/scripts/check-mcp-tool-anchor-sections.py
 COPY scripts/check-mcp-tool-index-coverage.py /repo/scripts/check-mcp-tool-index-coverage.py
