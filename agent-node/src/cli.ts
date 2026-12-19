@@ -239,6 +239,7 @@ import {
   summarizeLiveStreamEventForRemoteStage,
   summarizePhaseForRemoteStage,
 } from "./task-remote-stage";
+import { postQueueReceipt } from "./runtime/codex-app-server/queue-receipt";
 import type { AgentGoal } from "./goals/types";
 import { inspectExplicitDelegation } from "./explicit-delegation";
 import { maskedEnv } from "./secret-mask";
@@ -6881,6 +6882,12 @@ async function processWithCodexAppServer(
     // This flag comes from isInteractiveDashboardTask at inbox admission.
     // Keep queue audience explicit: generic bridge steering is not proof of a human request.
     interactiveDashboardTask: steerIfExternalTurn,
+    onQueueReceipt: taskId && trackReceipt
+      ? async receipt => {
+          if (!AUTH_TOKEN || !queuedInboxRowByTask.has(taskId)) return;
+          const status = await postQueueReceipt({ url: COMMHUB_URL, token: AUTH_TOKEN, taskId, receipt });
+          if (status >= 400 && ![404, 405, 501].includes(status)) debug(`[queue] receipt HTTP ${status}`);
+        } : undefined,
     log,
     onLiveEvent: (ev) => {
       emitLiveStreamEventToBus(localStreamBus, ev, taskId);

@@ -3632,6 +3632,11 @@
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::submitTask rejecting after the row is enqueued is traced": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::the row is reported as still-executable only when it had already left FIFO": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::🔴 CONTROL — a queued row whose call never reported a terminal is left alone": 1,
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::a different turn and a FIFO shift do not prove this row timed out before start": 1,
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::an old Hub sees only the additive queue endpoint, never a submission or heartbeat": 1,
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::custom admission budget does not inherit reminders from longer defaults": 1,
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::reports exact position, three and ten minute milestones, and proven removal only once": 1,
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::submission, including before the queue promise resolves, suppresses stale reminders": 1,
   "agent-node/src/runtime/codex-app-server/queue-timeout-env.test.ts::codexAppServerThink honours ANET_QUEUE_TIMEOUT_MS::an explicit queueTimeoutMs option still wins over env": 1,
   "agent-node/src/runtime/codex-app-server/queue-timeout-env.test.ts::codexAppServerThink honours ANET_QUEUE_TIMEOUT_MS::env sets the queue deadline and the reply names it": 1,
   "agent-node/src/runtime/codex-app-server/queue-timeout-env.test.ts::resolveCodexQueueTimeoutMs::a whole-millisecond value is used as-is (6 h)": 1,
@@ -14356,6 +14361,11 @@
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::submitTask rejecting after the row is enqueued is traced",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::the row is reported as still-executable only when it had already left FIFO",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::🔴 CONTROL — a queued row whose call never reported a terminal is left alone",
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::a different turn and a FIFO shift do not prove this row timed out before start",
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::an old Hub sees only the additive queue endpoint, never a submission or heartbeat",
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::custom admission budget does not inherit reminders from longer defaults",
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::reports exact position, three and ten minute milestones, and proven removal only once",
+  "agent-node/src/runtime/codex-app-server/queue-receipt.test.ts::Codex queue receipts::submission, including before the queue promise resolves, suppresses stale reminders",
   "agent-node/src/runtime/codex-app-server/queue-timeout-env.test.ts::codexAppServerThink honours ANET_QUEUE_TIMEOUT_MS::an explicit queueTimeoutMs option still wins over env",
   "agent-node/src/runtime/codex-app-server/queue-timeout-env.test.ts::codexAppServerThink honours ANET_QUEUE_TIMEOUT_MS::env sets the queue deadline and the reply names it",
   "agent-node/src/runtime/codex-app-server/queue-timeout-env.test.ts::resolveCodexQueueTimeoutMs::a whole-millisecond value is used as-is (6 h)",
@@ -21448,7 +21458,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "e34439da4ed8c603a056bbbf1c9665d8210cede1",
+  "commit": "061ef9c2927170281370dc50b8a5e66049fc372e",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
