@@ -329,3 +329,81 @@ describe("agy cold resume with unmarked prompt history", () => {
     expect(agyReplyHistorySizeForTests("old-seed-0")).toBe(0);
   });
 });
+
+// #6444 — session/load 未发握手回放、session/prompt 却原样重放整段历史（线上实测 30,405 字符）且零新输出时，
+// 首轮落入缓存成为 k=1 单条记录后，次轮及后续轮次绝不能陷入「k=1 && !sawReplay ⇒ 永久放行复读」死循环。
+describe("#6444 agy k=1 unmarked history replay loop protection", () => {
+  it("detects replayOnly=true on the 2nd and 3rd turn for a 30,405-char unmarked history blob", () => {
+    const id = "k1-30405-loop";
+    const base = Array.from({ length: 120 }, (_, i) => `【R${189 + (i % 7)}】2026 年度盘点视频渲染进度与分镜摘要 #${i} `).join("\n");
+    const blob30405 = (base.repeat(10)).slice(0, 30_405);
+    expect(blob30405.length).toBe(30_405);
+
+    // 首轮：无本地历史且 handshakeReplayText 为空，整段 30,405 字作为 1 条记录写入缓存
+    expect(agyStripReplay(blob30405, id)).toEqual({ text: blob30405, replayOnly: false });
+    rememberAgyReply(blob30405, id);
+    expect(agyReplyHistorySizeForTests(id)).toBe(1);
+
+    // 次轮：再次原样吐出同一段 30,405 字且无新内容 ⇒ 必须立即识别为纯回放
+    expect(agyStripReplay(blob30405, id)).toEqual({ text: "", replayOnly: true });
+    // 第三轮（及附带首尾空白变体）：持续识别为纯回放，彻底阻断复读死循环
+    expect(agyStripReplay("\n" + blob30405 + "\n  ", id)).toEqual({ text: "", replayOnly: true });
+  });
+
+  it("detects replayOnly=true on the 2nd turn even when the single cached blob exceeds 32KB (archived older/lastLarge)", () => {
+    const id = "k1-oversized-45k";
+    const blob45k = "年度盘点历史归档片段-".repeat(4100);
+    expect(blob45k.length).toBeGreaterThan(32 * 1024);
+
+    rememberAgyReply(blob45k, id);
+    expect(agyReplyHistorySizeForTests(id)).toBe(0);
+    expect(agyStripReplay(blob45k, id)).toEqual({ text: "", replayOnly: true });
+  });
+
+  it("strips the cached 30,405-char k=1 blob cleanly when turn 2 appends genuine new output", () => {
+    const id = "k1-30405-with-tail";
+    const blob30405 = "历史段落内容汇总。".repeat(3379).slice(0, 30_405);
+    rememberAgyReply(blob30405, id);
+
+    const fresh = "这是本轮新生成的视频交付链接：/tmp/final-2026.mp4";
+    expect(agyStripReplay(blob30405 + "\n" + fresh, id)).toEqual({ text: "\n" + fresh, replayOnly: false });
+    rememberAgyReply(fresh, id);
+    expect(agyStripReplay(blob30405 + "\n" + fresh, id)).toEqual({ text: "", replayOnly: true });
+  });
+
+  it("never false-kills consecutive short legitimate replies across multiple turns", () => {
+    for (const phrase of ["好", "好的", "收到", "OK", "NO_CHANGE"]) {
+      const id = `short-ok-${phrase}`;
+      rememberAgyReply(phrase, id);
+      for (let round = 2; round <= 4; round++) {
+        expect(agyStripReplay(phrase, id)).toEqual({ text: phrase, replayOnly: false });
+        rememberAgyReply(phrase, id);
+      }
+      // 但若某轮真的把前几轮按序拼接重放出来（k>=2 且无新内容），仍能准确识别纯回放
+      expect(agyStripReplay(phrase + phrase, id)).toEqual({ text: "", replayOnly: true });
+    }
+  });
+
+  it("tolerates one exact repeat of a medium-short sentence, then catches multi-turn zero-delta loops", () => {
+    const id = "k1-medium-loop";
+    const msg = "正在后台渲染视频草稿，完成后会第一时间通知你。"; // 23 chars (17..64)
+    rememberAgyReply(msg, id);
+
+    // 第 2 轮重复一次：容忍（可能用户重发了同一问题）
+    expect(agyStripReplay(msg, id)).toEqual({ text: msg, replayOnly: false });
+    rememberAgyReply(msg, id);
+
+    // 第 3 轮连续一字不差复读无增量 ⇒ 判 replayOnly=true 打破循环
+    expect(agyStripReplay(msg, id)).toEqual({ text: "", replayOnly: true });
+
+    // 若中间插入了其他正常不同回复，重复计数归零，不会跨轮误判
+    const id2 = "k1-medium-interleaved";
+    rememberAgyReply(msg, id2);
+    expect(agyStripReplay(msg, id2)).toEqual({ text: msg, replayOnly: false });
+    rememberAgyReply(msg, id2);
+    expect(agyStripReplay("中间插入了一条全新进展汇报。", id2)).toEqual({ text: "中间插入了一条全新进展汇报。", replayOnly: false });
+    rememberAgyReply("中间插入了一条全新进展汇报。", id2);
+    rememberAgyReply(msg, id2);
+    expect(agyStripReplay(msg, id2)).toEqual({ text: msg, replayOnly: false });
+  });
+});

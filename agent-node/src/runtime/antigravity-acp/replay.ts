@@ -7,6 +7,10 @@ const MAX_TURNS = 200;
 const MAX_CHARS = 256 * 1024;
 // 一条未能识别的异常长回放也不能把整段积压的正文再次留在窗口里。
 const MAX_TURN_CHARS = 32 * 1024;
+// #6444 — 未见过回放证据时，单行极短确认词（如「好」「好的」「收到」「OK」）允许连续多轮重复；
+// 中短单句最多容忍重复一次；超过该阈值的整段重复（如未标 isReplay 落入缓存的 30KB 历史拼接）次轮即判纯回放。
+const MAX_TRIVIAL_REPEAT_CHARS = 16;
+const MAX_SINGLE_REPEAT_CHARS = 64;
 
 interface Archive {
   hash: Hash;
@@ -19,6 +23,7 @@ interface ReplayHistory {
   turns: string[];
   chars: number;
   sawReplay: boolean;
+  sameTailRepeats: number;
   // 已滑出窗口的开头只留一份增量摘要，内存不随会话长度增长。
   older?: Archive;
   lastLarge?: Archive;
@@ -32,7 +37,7 @@ const histories = new Map<string, ReplayHistory>();
 function historyFor(id: string): ReplayHistory {
   let history = histories.get(id);
   if (history) histories.delete(id);
-  else history = { turns: [], chars: 0, sawReplay: false };
+  else history = { turns: [], chars: 0, sawReplay: false, sameTailRepeats: 0 };
   histories.set(id, history);
   if (histories.size > MAX_SESSIONS) histories.delete(histories.keys().next().value!);
   return history;
@@ -79,6 +84,8 @@ export function rememberAgyReply(reply: string, sessionId: string | undefined): 
   if (!text) return;
   const history = historyFor(sessionId);
   history.load = undefined;
+  const prevTail = history.turns[history.turns.length - 1];
+  history.sameTailRepeats = prevTail === text ? Math.max(1, history.sameTailRepeats) : 0;
   append(history, text);
 }
 
@@ -88,7 +95,10 @@ export function forgetAgySession(sessionId: string | undefined): void {
 
 export function forgetAgyReplayEvidence(sessionId: string | undefined): void {
   const history = sessionId && histories.get(sessionId);
-  if (history) history.sawReplay = false;
+  if (history) {
+    history.sawReplay = false;
+    history.sameTailRepeats = 0;
+  }
 }
 
 export function agyReplyHistorySizeForTests(sessionId: string): number {
@@ -130,6 +140,7 @@ export function seedAgyReplaysFromLoad(sessionId: string | undefined, replayText
   if (!text) return;
   const history = historyFor(sessionId);
   history.sawReplay = true;
+  history.sameTailRepeats = 0;
   // 无本地历史时才用 load 初始化。只有能完整覆盖前一个快照时才合并快照，
   // 避免反复缓存 r1、r1+r2、r1+r2+r3，也避免部分 load 抹去末轮。
   if (!history.older && (!history.turns.length ||
@@ -204,12 +215,26 @@ export function agyStripReplay(reply: string, sessionId: string | undefined): { 
   const history = sessionId && histories.get(sessionId);
   if (!history) return { text: reply, replayOnly: false };
   const { end, count } = matchPrefix(reply, history);
-  if (end < 0) return { text: reply, replayOnly: false };
+  if (end < 0) {
+    history.sameTailRepeats = 0;
+    return { text: reply, replayOnly: false };
+  }
   const text = reply.slice(end);
-  // 只有一条完全相同的回答且从未见过回放，可能只是又回答了一次「好」。
+  // 只有一条完全相同的短回答且从未见过回放，可能只是又回答了一次「好」；
+  // 但整段长历史（#6444 实测 30,405 字未标 isReplay 的全量拼接）或多轮连续无增量复读必须判纯回放。
   const replayOnly = !text.trim();
-  if (replayOnly && count === 1 && !history.sawReplay) return { text: reply, replayOnly: false };
+  if (replayOnly && count === 1 && !history.sawReplay) {
+    const trimmed = reply.trim();
+    if (trimmed.length <= MAX_TRIVIAL_REPEAT_CHARS && !/[\r\n]/.test(trimmed)) {
+      return { text: reply, replayOnly: false };
+    }
+    if (trimmed.length <= MAX_SINGLE_REPEAT_CHARS && history.sameTailRepeats === 0) {
+      history.sameTailRepeats = 1;
+      return { text: reply, replayOnly: false };
+    }
+  }
   history.sawReplay = true;
+  history.sameTailRepeats = 0;
   return { text: replayOnly ? "" : text, replayOnly };
 }
 
