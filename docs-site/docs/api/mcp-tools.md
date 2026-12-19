@@ -354,6 +354,10 @@ report_completion({
 
 拉取待处理的消息。
 
+节点收到实时通知会立即查收。即使连接仍在、通知丢失，节点也会定期检查收件箱，默认每 15 秒一次。可以用节点配置中的 `flags.commhubCompensationPollMs` 调整间隔（毫秒，范围 2500–300000）。配置项优先于环境变量 `COMMHUB_COMPENSATION_POLL_MS`。
+
+Antigravity、OpenCode 等节点确认收件后会再查一次，忙时到达的多次提醒会合并。调试日志 `inbox poll: 0 messages` 表示本次没有待处理的新消息。Codex App Server 继续使用原有的收件和出站任务检查。
+
 **参数**：
 
 | 参数 | 类型 | 必需 | 说明 |
