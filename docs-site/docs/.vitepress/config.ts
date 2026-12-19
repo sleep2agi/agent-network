@@ -325,7 +325,8 @@ export default withMermaid(defineConfig({
           const html = md.render(src, env)
           if (env.frontmatter?.search === false) return ''
           const intro = env.frontmatter?.searchIntro
-          return intro ? md.render(intro, { ...env }) + html : html
+          if (typeof intro !== 'string' || !intro) return html
+          return md.render(intro, { ...env }) + html
         },
         locales: {
           root: {
