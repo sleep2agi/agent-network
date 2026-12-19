@@ -1,4 +1,5 @@
 export interface InboxDrainLane {
+  readonly busy: boolean;
   schedule(run: () => Promise<void>): void;
   idle(): Promise<void>;
 }
@@ -65,6 +66,7 @@ export function createInboxDrainLane(
   };
 
   return {
+    get busy() { return scheduled.size > 0; },
     schedule(run) {
       const existing = scheduled.get(run);
       if (existing) {
