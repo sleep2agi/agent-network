@@ -12,7 +12,6 @@
 # 0 个有 NOT-IN-CI.md，164 个是孤儿。
 # 口径与 #861 一致，便于两边数字直接对比。
 
-qa-222-cross-host-attachments
 qa-hub-18-delivery-semantics
 qa-rfc026-create-node
 qa-rfc028-provider-probe
