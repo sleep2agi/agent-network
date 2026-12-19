@@ -260,6 +260,17 @@ describe("#5945 get_session_status network_id isolation and legacy compatibility
     expect(missInA.recent_completions).toEqual([]);
   });
 
+  test("#824 compact status cannot see a sibling network or distinguish hidden from absent aliases", async () => {
+    const r = await tool(nodeA.token, "get_all_status", {
+      filter_alias: [sharedAlias, onlyInBAlias, "missing"].join(","), compact: true,
+    });
+    expect(r.ok).toBe(true);
+    expect(r.sessions.map((x: any) => x.node_id)).toEqual([nodeA.nodeId]);
+    expect(r.missing_aliases).toEqual([onlyInBAlias, "missing"]);
+    const own = await tool(multiUserToken, "get_all_status", { compact: true, filter_alias: sharedAlias, network_id: netB });
+    expect(own.sessions.map((x: any) => x.node_id)).toEqual([nodeB.nodeId]);
+  });
+
   test("node token remains strictly bound to its own network even if a foreign network_id is passed", async () => {
     // nodeA (bound to netA) passes netB: must stay pinned to netA, never leak netB's same-alias node.
     const sameAlias = await tool(nodeA.token, "get_session_status", { alias: sharedAlias, network_id: netB });
@@ -321,5 +332,53 @@ describe("#5945 get_session_status network_id isolation and legacy compatibility
     expect(noLeakC.ok).toBe(true);
     expect(noLeakC.session ?? null).toBeNull();
     expect(noLeakC.profile).toBeNull();
+  });
+});
+
+describe("#824 bounded exact-alias MCP status", () => {
+  test("three requested aliases stay under 2 KB even with 100+ long outputs in the same network", async () => {
+    const marker = "private-output-".repeat(200);
+    db.run("UPDATE sessions SET agent='agent-node:codex', model='test-model', process_in_flight_count=2, output=?1 WHERE network_id=?2", [marker, NET]);
+    for (let i = 0; i < 100; i++) {
+      const id = `extra-${stamp}-${i}`;
+      db.run("INSERT INTO sessions (resume_id, alias, status, network_id, output) VALUES (?1, ?1, 'working', ?2, ?3)", [id, NET, marker]);
+    }
+    const call = (args: Record<string, unknown>) => tool(nodes.reader.token, "get_all_status", args);
+    const names = Object.values(nodes).map(n => n.alias);
+    const filter_alias = names.join(",");
+    const full = await call({ filter_status: "working" });
+    expect(full.sessions.length).toBeGreaterThanOrEqual(100);
+    expect(Buffer.byteLength(JSON.stringify(full))).toBeGreaterThan(256_000);
+    const detail = await call({ filter_alias });
+    expect(detail.sessions.length).toBe(3);
+    expect(detail.sessions[0].output).toBe(marker);
+    const r = await call({ filter_alias, compact: true });
+    expect(r.ok).toBe(true);
+    expect(r.compact).toBe(true);
+    expect(r.sessions_returned).toBe(3);
+    expect(r.missing_aliases).toEqual([]);
+    expect(r.sessions.map((v: any) => v.alias).sort()).toEqual([...names].sort());
+    for (const row of r.sessions) {
+      expect(Object.keys(row).sort()).toEqual([
+        "agent", "alias", "last_seen_at", "model", "network_id", "node_id", "process_in_flight_count", "status",
+      ]);
+      expect(row).toMatchObject({ agent: "agent-node:codex", model: "test-model", process_in_flight_count: 2 });
+    }
+    const size = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
+    console.log("compact-status bytes", size(full), size(r));
+    expect(size(r)).toBeLessThan(2_000);
+    const mixed = await call({ compact: true, filter_alias: ` ${names[1]},${names[1]}, absent,absent` });
+    expect(mixed.sessions.map((v: any) => v.alias)).toEqual([names[1]]);
+    expect(mixed.missing_aliases).toEqual(["absent"]);
+    const legacy = await call({ filter_alias });
+    expect(legacy.sessions[0].output).toBe(marker);
+    expect(legacy.compact).toBeUndefined();
+  });
+
+  test("compact status never falls back to dumping the whole fleet", async () => {
+    for (const filter_alias of [undefined, " , ", Array.from({ length: 11 }, (_, i) => "n" + i).join(",")]) {
+      const r = await tool(nodes.reader.token, "get_all_status", { compact: true, filter_alias });
+      expect(r).toEqual({ ok: false, error: "compact_requires_1_to_10_aliases" });
+    }
   });
 });

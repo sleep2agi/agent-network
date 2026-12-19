@@ -40,3 +40,18 @@ export function numberedAliasInClause(aliases: string[], paramsSoFar: number): s
   if (aliases.length === 0) return "";
   return ` AND alias IN (${aliases.map((_, i) => `?${paramsSoFar + i + 1}`).join(",")})`;
 }
+
+export const COMPACT_ALIAS_LIMIT = 10;
+
+// Derive misses from the scoped rows only. A name outside the caller's
+// visibility and a nonexistent name must be indistinguishable.
+export function compactStatusText(aliases: string[], sessions: { alias: string }[]): string {
+  const narrow = JSON.stringify({ ok: false, error: "compact_result_too_large", hint: "Specify network_id or fewer aliases." });
+  if (sessions.length > COMPACT_ALIAS_LIMIT) return narrow;
+  const found = new Set(sessions.map(s => s.alias));
+  const text = JSON.stringify({
+    ok: true, compact: true, sessions, sessions_returned: sessions.length,
+    missing_aliases: aliases.filter(alias => !found.has(alias)),
+  });
+  return Buffer.byteLength(text, "utf8") > 8192 ? narrow : text;
+}

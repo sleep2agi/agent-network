@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseAliasFilter } from "./alias-filter";
+import { compactStatusText, parseAliasFilter } from "./alias-filter";
 
 test("no filter given means no filtering, not an empty match", () => {
   for (const raw of [undefined, null, "", "   ", ",", " , , "]) {
@@ -69,4 +69,15 @@ test("get_all_status uses parseAliasFilter and declares what summary counted", (
   expect(body).toContain("sessions_returned");
   // The alias list must go through parameters, never be interpolated.
   expect(body).not.toMatch(/alias IN \(\$\{/);
+});
+
+
+test("#824 refuses excess rows and enforces the UTF-8 byte limit, not string length", () => {
+  const scope = Array.from({ length: 11 }, () => ({ alias: "worker" }));
+  const large = [{ alias: "worker", model: "测".repeat(2800) }];
+  for (const rows of [scope, large]) {
+    const text = compactStatusText(["worker"], rows);
+    expect(JSON.parse(text).error).toBe("compact_result_too_large");
+    expect(text).not.toContain("worker");
+  }
 });
