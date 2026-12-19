@@ -195,6 +195,7 @@ import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
 import { attachTaskQueues, cancelWaiting, reportTaskQueue } from "./task-queue-receipt.js";
+import { prepareReplacement, takeReplacement, type QueueReplacement, type QueueSource } from "./task-queue-replace.js";
 import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { readRulesFileResult, RULES_REQUEST_STALE_MS } from "./rules-file-result.js";
 import { clampRulesFileWaitMs, waitForRulesFileResult } from "./rules-file-waiter.js";
@@ -8338,7 +8339,9 @@ return Bun.serve({
     }
 
     // ── REST: send task ──
-    if (url.pathname === "/api/task" && req.method === "POST") {
+    // Standalone routes keep old Hubs from silently dispatching unverified content.
+    const replaceQueue = url.pathname.match(/^\/api\/tasks\/([^/]+)\/queue\/(retry|transfer)$/);
+    if ((url.pathname === "/api/task" || replaceQueue) && req.method === "POST") {
       // #552 — every non-2xx below goes through reject() so it leaves one log line
       // (status, error, user, requested alias/network/client_request_id; never token/text).
       let raw: unknown;
@@ -8347,6 +8350,26 @@ return Bun.serve({
         raw = await req.json();
       } catch {
         return reject(withCors(req, Response.json({ error: "invalid JSON" }, { status: 400 })));
+      }
+      let replacement: QueueReplacement | null = null;
+      const changed = () => withCors(req, Response.json({ ok: false, error: "queue_changed" }, { status: 409 }));
+      if (replaceQueue) {
+        const actor = resolveRequestAuth(req, { allowQueryToken: false });
+        const deny = () => withCors(req, Response.json({ ok: false, error: "queue_sender_only" }, { status: 403 }));
+        if (!actor || !restAuth) return deny();
+        let id: string;
+        try { id = decodeURIComponent(replaceQueue[1]!); } catch { return changed(); }
+        const params: any[] = [id];
+        const sql = addAgentTimelineScope("SELECT * FROM tasks WHERE task_id=?1", params, restScope,
+          { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
+        const source = db.get<QueueSource>(sql, ...params);
+        if (!source || !source.network_id || (actor.networkId
+          ? actor.networkId !== source.network_id || !source.from_node_id ||
+            nodeIdentity(actor.tokenId, actor.networkId)?.nodeId !== source.from_node_id
+          : !actor.userId || !!source.from_node_id || actor.username !== source.from_name)) return deny();
+        replacement = prepareReplacement(source, raw, replaceQueue[2] === "transfer");
+        if (!replacement) return changed();
+        raw = replacement.body;
       }
       const parsed = TaskSchema.safeParse(raw);
       if (!parsed.success) {
@@ -8406,6 +8429,7 @@ return Bun.serve({
       }
       // 多用户 Agent 权限:受限成员只能给授权且 can_message 的 Agent 发;
       // 目标不存在 / 没授权 / 只读授权 → 同一个 403,不留 alias 探测差异。发件人固定为自己的用户名。
+      if (replacement && taskNetId !== replacement.original.network_id) return changed();
       const restrictedSender = !!restAuth && !isAdmin && !restAuth.networkId && isAgentRestricted(restAuth.userId, taskNetId!);
       if (restrictedSender) {
         if (!canRestWriteNetworkAsHuman(restAuth, taskNetId, isAdmin)) {
@@ -8487,6 +8511,8 @@ return Bun.serve({
           : resolveRestNodeIdForAlias(fromSession, taskNetId);
       const targetNodeId = target.session?.node_id ?? null;
       const actualTo = restActualTo(target, taskNetId);
+      if (replacement && (targetNodeId !== replacement.target || fromNodeId !== replacement.original.from_node_id ||
+          fromSession !== replacement.original.from_name || target.state !== "online")) return changed();
       // #221 — fold top-level `attachments` into `meta.attachments` so
       // the REST and MCP send_task transports produce identical
       // tasks.meta_json shape downstream. Top-level wins over any
@@ -8547,6 +8573,7 @@ return Bun.serve({
           [id],
         );
         if (existing) {
+          if (replacement && existing.to_node_id !== replacement.target) return changed();
           if (!idempotentTaskMatches(existing, {
             fromName: fromSession, toName: targetAlias, priority: body.priority, content: body.task,
             networkId: taskNetId ?? null, metaJson,
@@ -8631,7 +8658,8 @@ return Bun.serve({
       // and the parent_task_id lineage chain. Previously this endpoint
       // only wrote inbox, leaving GET /api/tasks empty for any task
       // dispatched via REST (anet demo, dashboard Dispatch button, etc.).
-      db.transaction(() => {
+      const sent = db.transaction(() => {
+        if (replacement && !takeReplacement(replacement)) return false;
         db.run(
           `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, from_session, requires_response, network_id, meta_json)
            VALUES (?1, ?1, ?2, ?3, 'task', ?4, ?5, ?6, 'reply', ?7, ?8)`,
@@ -8650,7 +8678,13 @@ return Bun.serve({
         let touchSql = `UPDATE sessions SET task = ${sessionTaskOnDispatch("?1")}, updated_at = datetime('now') WHERE alias = ?2`;
         if (taskNetId) { touchSql += " AND network_id = ?3"; touchParams.push(taskNetId); }
         db.run(touchSql, touchParams);
+        if (replacement) {
+          // Do not extend an existing hard deadline, even on a slow dispatch.
+          db.run("UPDATE tasks SET expires_at=?1 WHERE task_id=?2 AND expires_at > ?1", [replacement.original.expires_at, id]);
+        }
+        return true;
       });
+      if (!sent) return changed();
       // SSE push: 秒达
       const pendingParams: any[] = [targetAlias];
       let pendingSql = "SELECT COUNT(*) as cnt FROM inbox WHERE session_name = ?1 AND acked = 0";

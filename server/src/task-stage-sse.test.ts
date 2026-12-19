@@ -1210,8 +1210,8 @@ describe("#5998 task_stage SSE push", () => {
     expect((await state()).queue).toBeUndefined();
   });
 
-  async function guardedAttempt(label: string) {
-    const id = (await api(ownerAToken, "POST", "/api/task", {
+  async function guardedAttempt(label: string, sender = ownerAToken) {
+    const id = (await api(sender, "POST", "/api/task", {
       alias: nodeXAlias, task: "synthetic claim " + label, network_id: netA, meta: { source: "dashboard-chat" },
     })).body.task_id;
     const path = "/api/tasks/" + id;
@@ -1291,5 +1291,139 @@ describe("#5998 task_stage SSE push", () => {
     expect((await a.cancel()).body.recalled).toBe(true);
     expect((await mcpTool(ownerAToken, "retry_task", { task_id: a.id, network_id: netA })).error).toBe("queue_revision_required");
     expect((await a.read()).status).toBe("cancelled");
+  });
+
+  async function removedAttempt(label: string, sender = ownerAToken) {
+    const { db } = await import("./db.js");
+    const a = await guardedAttempt(label, sender);
+    const { waiting_ahead: _, ...report } = a.report;
+    expect((await a.send({ ...report, phase: "not_started", elapsed_ms: report.budget_ms })).body.changed).toBe(true);
+    const post = (kind: string, fields: object = {}, token = sender) =>
+      api(token, "POST", a.path + "/queue/" + kind, { receipt_id: a.receipt_id, confirm: true, ...fields });
+    expect((await post("retry")).status).toBe(409);
+    db.run("UPDATE tasks SET status='failed', result=?2 WHERE task_id=?1",
+      [a.id, "codex-app-server 错误: 任务 " + a.id + " 在队列中等待 30 分钟仍未开始"]);
+    return { ...a, post };
+  }
+
+  test("retry requires a matching unstarted proof, sender and revision and has one successor", async () => {
+    const { db } = await import("./db.js");
+    const a = await removedAttempt("manual retry");
+    const before = await a.read();
+    expect(before.queue.actions).toEqual(["retry", "transfer"]);
+    expect((await a.post("retry", { confirm: false })).status).toBe(409);
+    expect((await a.post("retry", { task: "injected" })).status).toBe(409);
+    expect((await a.post("retry", { receipt_id: "stale" })).status).toBe(409);
+    for (const other of [nodeXToken, nodeZToken, ownerBToken, adminAToken]) {
+      expect((await a.post("retry", {}, other)).status).not.toBe(200);
+    }
+    const pair = await Promise.all([a.post("retry"), a.post("retry")]);
+    expect(pair[0].status).toBe(200);
+    expect(pair[1].body.task_id).toBe(pair[0].body.task_id);
+    expect(pair[0].body.task_id).not.toBe(a.id);
+    const after = await a.read();
+    expect(after.queue.outcome).toBe("requeued");
+    expect(after.queue.actions).toBeUndefined();
+    const child = db.get<any>("SELECT * FROM tasks WHERE task_id=?1", pair[0].body.task_id);
+    expect(child.to_node_id).toBe(nodeXId);
+    expect(child.content).toBe(before.content);
+    expect(child.expires_at <= before.expires_at).toBe(true);
+    expect(db.get<any>("SELECT count(*) n FROM inbox WHERE content=?1 AND acked=0", child.content).n).toBe(1);
+    expect((await a.claim()).status).toBe(409);
+    expect((await a.post("transfer", { target_node_id: nodeZId })).status).not.toBe(200);
+  });
+
+  test("a peer can retry only its own request, never as the human owner or to a new audience", async () => {
+    const peer = await removedAttempt("peer control", nodeZToken);
+    expect((await peer.post("retry", {}, ownerAToken)).status).toBe(403);
+    expect((await peer.post("transfer", { target_node_id: nodeZId })).status).toBe(409);
+    const sent = await peer.post("retry");
+    expect(sent.status).toBe(200);
+    const child = (await api(ownerAToken, "GET", "/api/tasks/" + sent.body.task_id)).body.task;
+    expect(child.from_node_id).toBe(nodeZId);
+    expect(JSON.parse(child.meta_json).auth_origin).toBe("node");
+    expect(JSON.parse(child.meta_json).source).not.toBe("dashboard-chat");
+  });
+
+  test("expired, cancelled, changed and ambiguous requests are not restorable", async () => {
+    const { db } = await import("./db.js");
+    for (const [field, value] of [["expires_at", "2001-01-01 00:00:00"], ["status", "cancelled"],
+      ["runtime_submitted_at", "2026-01-01"], ["turn_id","turnA"], ["thread_id","threadA"], ["result","other error"],
+      ["meta_json", JSON.stringify({ attachments: [{ file_id: "not-shared" }] })]]) {
+      const a = await removedAttempt("deny " + field);
+      db.run("UPDATE tasks SET " + field + "=?2 WHERE task_id=?1", [a.id, value]);
+      expect((await a.post("retry")).status).toBe(409);
+      expect((await a.post("transfer", { target_node_id: nodeZId })).status).toBe(409);
+    }
+  });
+
+  test("transfer requires a different eligible idle recipient and invalidates the old delivery", async () => {
+    const { db } = await import("./db.js");
+    const a = await removedAttempt("transfer once");
+    expect((await a.post("transfer", { target_node_id: nodeXId })).status).toBe(409);
+    expect((await a.post("transfer", { target_node_id: "unknown" })).status).toBe(409);
+    expect((await a.post("transfer", { target_node_id: nodeZId }, ownerBToken)).status).toBe(403);
+    expect((await a.post("transfer", { target_node_id: nodeZId }, restrictedGrantedToken)).status).toBe(403);
+    const target = { target_node_id: nodeZId };
+    db.run("UPDATE sessions SET status='working' WHERE node_id=?1", [nodeZId]);
+    expect((await a.post("transfer", target)).status).toBe(409);
+    db.run("UPDATE sessions SET status='idle', last_seen_at=datetime('now') WHERE node_id=?1", [nodeZId]);
+    db.run("UPDATE tasks SET status='replied' WHERE to_node_id=?1 AND status IN ('created','delivered','acked','running')", [nodeZId]);
+    const verified = await removedAttempt("positive handoff");
+    const sent = await verified.post("transfer", target);
+    expect(sent.status).toBe(200);
+    expect((await verified.read()).queue.outcome).toBe("transferred");
+    expect((await verified.post("transfer", target)).body.task_id).toBe(sent.body.task_id);
+    expect((await verified.post("retry")).status).toBe(409);
+    expect((await a.post("transfer", target)).status).toBe(409);
+    db.run("UPDATE tasks SET status='replied' WHERE task_id=?1", [sent.body.task_id]);
+    const [move, retry] = await Promise.all([a.post("transfer", target), a.post("retry")]);
+    expect([move.status, retry.status].sort()).toEqual([200, 409]);
+    const winner = move.status === 200 ? move : retry;
+    const child = db.get<any>("SELECT * FROM tasks WHERE task_id=?1", winner.body.task_id);
+    expect(child.to_node_id).toBe(move.status === 200 ? nodeZId : nodeXId);
+    expect((await a.read()).queue.outcome).toBe(move.status === 200 ? "transferred" : "requeued");
+    expect(db.get<any>("SELECT count(*) n FROM inbox WHERE content=?1 AND acked=0", child.content).n).toBe(1);
+    expect((await a.claim()).status).toBe(409);
+    if (move.status === 200) expect((await a.post("transfer", target)).body.task_id).toBe(child.task_id);
+  });
+
+  test("manual retry preserves only a verified dashboard origin and cannot transfer an inline attachment", async () => {
+    const { db } = await import("./db.js");
+    for (const valid of [false, true]) {
+      const a = await removedAttempt("dashboard " + valid);
+      const meta = { auth_origin: "user", source: "dashboard-chat", client_request_id: valid ? "dreq_" + "a".repeat(32) : "invalid" };
+      db.run("UPDATE tasks SET meta_json=?2 WHERE task_id=?1", [a.id, JSON.stringify(meta)]);
+      const sent = await a.post("retry");
+      expect(sent.status).toBe(200);
+      const child = db.get<any>("SELECT meta_json FROM tasks WHERE task_id=?1", sent.body.task_id);
+      expect(JSON.parse(child.meta_json).source).toBe(valid ? "dashboard-chat" : undefined);
+    }
+    const file = await removedAttempt("notes /api/files/abc");
+    expect((await file.read()).queue.actions).toEqual(["retry"]);
+    expect((await file.post("transfer", { target_node_id: nodeZId })).status).toBe(409);
+  });
+
+  test("an immediate refusal can arrive after failure, without inventing a queue position or a new wait", async () => {
+    const { db } = await import("./db.js");
+    const id = (await api(ownerAToken, "POST", "/api/task", {
+      alias: nodeXAlias, task: "synthetic admission limit", network_id: netA,
+    })).body.task_id;
+    const path = "/api/tasks/" + id;
+    db.run("UPDATE tasks SET status='failed', result=?2 WHERE task_id=?1",
+      [id, "codex-app-server 错误: 任务 " + id + " 未进入队列（同一发送人已有两条等待请求），仍未开始"]);
+    const read = () => api(ownerAToken, "GET", path).then(r => r.body.task.queue);
+    expect(await read()).toBeUndefined();
+    const reply = await api(nodeXToken, "POST", path + "/queue", {
+      inbox_id: id, version: 1, ticket: crypto.randomUUID(), phase: "not_started", reason: "sender_limit",
+      elapsed_ms: 0, budget_ms: 1800000, guarded: true,
+    });
+    expect(reply.body.changed).toBe(true);
+    const q = await read();
+    expect(q.phase).toBe("not_started");
+    expect(q.reason).toBe("sender_limit");
+    expect(q.waiting_ahead).toBeUndefined();
+    expect(q.next_update_at).toBeUndefined();
+    expect(q.actions).toContain("retry");
   });
 });
