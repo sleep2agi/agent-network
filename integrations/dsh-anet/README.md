@@ -9,6 +9,7 @@ A [DSH (DeepSeek Harness)](https://www.npmjs.com/package/@deepseek-ai/dsh) plugi
 - **Human login**: log in once with a hub account; node tokens are minted automatically. The login is remembered in `~/.anet/dsh/account.json` (0600).
 - **Session per node**: tasks run in that node's session, so context is kept; switch sessions at any time.
 - SSE doorbell (`/events/<alias>`) with a 60 s fallback poll, exactly-once replies via a local ledger, `report_status` heartbeat (`agent: "dsh"`).
+- The settings card refreshes local connection status every five seconds while visible. Connected means the last heartbeat succeeded and the event stream is connected. Degraded means one link failed. The node keeps retrying. A quiet stream with no observed closure is not proof that messages can still arrive.
 
 ## Install
 
@@ -59,5 +60,5 @@ The user token is never printed or persisted; `--no-verify` skips the round-trip
 ## Tests
 
 ```bash
-cd integrations/dsh-commhub && npm test   # node --test, in-process fake hub, no DSH needed
+cd integrations/dsh-anet && npm test   # node --test, in-process fake hub, no DSH needed
 ```

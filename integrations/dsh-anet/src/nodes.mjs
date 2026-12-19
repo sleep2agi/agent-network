@@ -108,3 +108,15 @@ export function saveNodes(nodes, { path = registryPath(), env = process.env } = 
 export function findNodeBySession(nodes, sessionId) {
   return nodes.find((node) => node.sessionId === sessionId);
 }
+
+// Project only the fields needed by the settings card. In particular,
+// credentials used by the loop must never travel in a /nodes refresh.
+export function publicNode(node, health) {
+  return {
+    id: node.id, nodeId: node.nodeId || null, name: node.name, hub: node.hub, networkId: node.networkId,
+    projectDir: node.projectDir, sessionId: node.sessionId, provider: node.provider || null, model: node.model || null,
+    createdAt: node.createdAt,
+    status: health?.status ?? "stopped",
+    lastError: health?.lastError ?? null,
+  };
+}
