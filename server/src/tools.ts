@@ -185,6 +185,7 @@ import { expireRulesFileRequest } from "./rules-file-timeout.js";
 import { readRulesFileResult } from "./rules-file-result.js";
 import { notifyRulesFileResult } from "./rules-file-waiter.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
+import { attachTaskQueues, resetTaskQueueReceipt } from "./task-queue-receipt.js";
 import { pushTaskStageEvent, type TaskStageInput } from "./task-stage-push.js";
 import { evictTaskStageMemory } from "./task-stage-memory.js";
 import { pollPacer } from "./poll-pacing.js";
@@ -3880,6 +3881,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         syncScheduledRunForTask(task_id, effectiveNetId ?? task.network_id ?? null);
         // Re-queue in inbox with new ID (original ID may already exist)
         const retryInboxId = uuidv4();
+        resetTaskQueueReceipt(task_id, retryInboxId);
         db.run(
           `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, from_session, requires_response, network_id)
            VALUES (?1, ?2, ?3, ?4, 'task', ?5, ?6, ?7, 'reply', ?8)`,
@@ -3911,6 +3913,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       sql = addAgentTimelineScope(sql, params, readScope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
       const task = db.get<any>(sql, ...params);
       if (task) {
+        attachTaskQueues([task]);
         task.late_replies = listTaskLateReplies(db, task_id, typeof task.network_id === "string" ? task.network_id : null);
       }
       // #3001 —— 轮询节奏提示。只多一个字段，不改状态、不返回错误：
@@ -4078,6 +4081,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       sql += ` ORDER BY created_at DESC, task_id DESC LIMIT ?${params.length + 1}`;
       params.push(limit);
       const tasks = db.all(sql, ...params);
+      attachTaskQueues(tasks);
       // 水位在**查询之后**推进：这样「两次调用之间创建」的任务不会因为并发被跳过。
       // 用本次响应里的 server_time 作为下一次的下界；首次调用没有水位 ⇒ 全量，且 since_from=null
       // （不假装有水位，否则调用方会以为「之前那些已经看过了」）。

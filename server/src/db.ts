@@ -2119,6 +2119,19 @@ try { db.exec("ALTER TABLE tasks ADD COLUMN last_activity_at TEXT"); } catch {}
 try { db.exec("ALTER TABLE tasks ADD COLUMN thread_id TEXT"); } catch {}
 try { db.exec("ALTER TABLE tasks ADD COLUMN turn_id TEXT"); } catch {}
 
+// One bounded queue snapshot per task. Delivery <-> attempt correlation stays private,
+// including on older SELECT * task readers. Retries reserve their own delivery slot.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS task_queue_receipts (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+    inbox_id TEXT NOT NULL,
+    ticket TEXT,
+    phase_no INTEGER NOT NULL,
+    budget_ms INTEGER NOT NULL,
+    snapshot TEXT
+  );
+`);
+
 // Board #710 — a result that arrives after the task is already terminal is
 // evidence about that exact runtime turn, not a second task transition. Keep
 // it in an additive table: old clients and old Hub code continue to read the

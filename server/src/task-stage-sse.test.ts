@@ -1131,4 +1131,82 @@ describe("#5998 task_stage SSE push", () => {
     expect(OVERLAY_KEYS.filter((k) => k in listAfterReply.body.tasks[0])).toEqual([]);
     expect(OVERLAY_KEYS.filter((k) => k in detailAfterReply.body.task)).toEqual([]);
   });
+
+  test("queue receipts are scoped, monotone, private and never manufacture execution evidence", async () => {
+    const sender = await openSse("/events/" + encodeURIComponent(ownerAUsername) + "?network_id=" + netA, ownerAToken);
+    const other = await openSse("/events/network/" + netA, restrictedNoneToken);
+    try {
+      const { db } = await import("./db.js");
+      const id = (await api(ownerAToken, "POST", "/api/task", {
+        alias: nodeXAlias, task: "queue-only synthetic question", network_id: netA,
+      })).body.task_id;
+      const path = "/api/tasks/" + encodeURIComponent(id);
+      const report = { version: 1, inbox_id: id, ticket: crypto.randomUUID(), phase: "waiting", elapsed_ms: 0, budget_ms: 1800000, waiting_ahead: 0 };
+      const post = (body: object, token = nodeXToken) => api(token, "POST", path + "/queue", body);
+      const before = db.get("SELECT * FROM tasks WHERE task_id = ?1", id);
+      expect((await post(report, nodeZToken)).status).toBe(403);
+      expect((await post(report, ownerAToken)).status).toBe(403);
+      expect((await post({ ...report, inbox_id: "wrong" })).status).toBe(409);
+      expect((await post({ ...report, task: "not metadata" })).status).toBe(400);
+      expect((await post({ ...report, elapsed_ms: -1 })).status).toBe(400);
+      expect((await post({ ...report, phase: "attention" })).status).toBe(400);
+      expect((await post({ ...report, ticket: "a".repeat(4096) })).status).toBe(413);
+      expect((await post(report)).body).toEqual({ ok: true, changed: true });
+      expect((await post(report)).body.changed).toBe(false);
+      expect((await post({ ...report, ticket: crypto.randomUUID() })).status).toBe(409);
+      const initial = await sender.waitFor(e => e.task_id === id && e.queue?.phase === "waiting");
+      expect(initial.type).toBe("task_stage");
+      expect(initial.queue.waiting_ahead).toBe(0);
+      expect(Date.parse(initial.queue.next_update_at) - Date.parse(initial.queue.queued_at)).toBe(180000);
+      expect(JSON.stringify(initial)).not.toContain(report.ticket);
+      expect(JSON.stringify(initial)).not.toContain("synthetic question");
+      expect((await post({ ...report, phase: "attention", elapsed_ms: 600000 })).body.changed).toBe(true);
+      expect((await post({ ...report, phase: "delayed", elapsed_ms: 180000 })).body.changed).toBe(false);
+      expect(db.get("SELECT * FROM tasks WHERE task_id = ?1", id)).toEqual(before);
+      expect(db.get<any>("SELECT acked FROM inbox WHERE id = ?1", id).acked).toBe(0);
+      const task = (await api(ownerAToken, "GET", path)).body.task;
+      expect(task.queue.phase).toBe("attention");
+      expect(task.queue.queued_at).toBe(initial.queue.queued_at);
+      expect(task.runtime_submitted_at).toBeNull();
+      expect(task.consumed_at).toBeNull();
+      expect((await api(ownerAToken, "GET", "/api/tasks?task_id=" + id)).body.tasks[0].queue).toEqual(task.queue);
+      expect((await mcpTool(nodeXToken, "get_task", { task_id: id })).task.queue).toEqual(task.queue);
+      const tasks = (await mcpTool(nodeXToken, "list_tasks", { limit: 20 })).tasks;
+      expect(tasks.find((t: any) => t.task_id === id).queue).toEqual(task.queue);
+      expect(JSON.stringify(task)).not.toContain(report.ticket);
+      expect(other.events.filter(e => e.task_id === id && e.queue)).toHaveLength(0);
+      expect((await mcpTool(nodeXToken, "mark_tasks_runtime_submitted", { task_ids: [id] })).ok).toBe(true);
+      expect((await post(report)).status).toBe(409);
+      expect((await api(ownerAToken, "GET", path)).body.task.queue).toBeUndefined();
+    } finally { sender.close(); other.close(); }
+  });
+
+  test("a verified queue exit may annotate a racing timeout but cannot follow the task into its next delivery", async () => {
+    const { db } = await import("./db.js");
+    const id = (await api(ownerAToken, "POST", "/api/task", {
+      alias: nodeXAlias, task: "synthetic queue exit", network_id: netA,
+    })).body.task_id;
+    const route = "/api/tasks/" + id;
+    const removed = { version: 1, ticket: crypto.randomUUID(), inbox_id: id, phase: "not_started", elapsed_ms: 1800000, budget_ms: 1800000 };
+    const post = () => api(nodeXToken, "POST", route + "/queue", removed);
+    const state = () => api(ownerAToken, "GET", route).then(r => r.body.task);
+    db.run("UPDATE tasks SET status='failed', result='other failure' WHERE task_id=?1", [id]);
+    expect((await post()).status).toBe(409);
+    db.run("UPDATE tasks SET result=?2 WHERE task_id=?1", [id, "codex-app-server 错误: 任务 " + id + " 在队列中等待 30 分钟仍未开始"]);
+    expect((await state()).queue).toBeUndefined();
+    expect((await post()).body.changed).toBe(true);
+    expect((await state()).queue.phase).toBe("not_started");
+    expect((await state()).status).toBe("failed");
+    expect((await mcpTool(ownerAToken, "retry_task", { task_id: id, network_id: netA })).ok).toBe(true);
+    expect((await post()).status).toBe(409);
+    expect((await state()).queue).toBeUndefined();
+    const current = db.get<any>("SELECT inbox_id FROM task_queue_receipts WHERE task_id=?1", id);
+    const next = { version: 1, ticket: crypto.randomUUID(), inbox_id: current.inbox_id, phase: "waiting",
+      elapsed_ms: 0, budget_ms: 1800000, waiting_ahead: 1 };
+    expect((await api(nodeXToken, "POST", route + "/queue", next)).body.changed).toBe(true);
+    expect((await state()).queue.waiting_ahead).toBe(1);
+    expect((await api(ownerAToken, "POST", route + "/recall", {})).body.ok).toBe(true);
+    expect((await api(nodeXToken, "POST", route + "/queue", next)).status).toBe(409);
+    expect((await state()).queue).toBeUndefined();
+  });
 });

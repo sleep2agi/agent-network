@@ -9,6 +9,7 @@
 //   3. Non-blocking & fault-tolerant: invoked strictly AFTER DB write/commit; any push failure
 //      is caught and swallowed per sink so SSE can never fail or slow down the write path.
 
+import type { QueueSnapshot } from "./task-queue-receipt.js";
 import { pushEvent, pushNetworkObserverEvent } from "./push.js";
 
 export type TaskStagePhase = "starting" | "thinking" | "tool" | "responding";
@@ -56,6 +57,7 @@ export function sanitizeTaskStageDetail(
 }
 
 export interface TaskStageInput {
+  queue?: QueueSnapshot;
   networkId?: string | null;
   taskId: string;
   from?: string | null;
@@ -74,6 +76,7 @@ export interface TaskStageInput {
 }
 
 export interface TaskStagePayload {
+  queue?: QueueSnapshot;
   type: "task_stage";
   task_id: string;
   from: string;
@@ -119,6 +122,15 @@ export function buildTaskStagePayload(input: TaskStageInput): TaskStagePayload |
     consumed_at: typeof input.consumedAt === "string" && input.consumedAt ? input.consumedAt : null,
   };
 
+  if (input.queue && !payload.runtime_submitted_at && !payload.consumed_at) {
+    const q = input.queue;
+    payload.queue = {
+      version: 1, phase: q.phase, queued_at: q.queued_at, reported_at: q.reported_at,
+      deadline_at: q.deadline_at, ...(q.next_update_at ? { next_update_at: q.next_update_at } : {}),
+      ...(q.waiting_ahead != null ? { waiting_ahead: q.waiting_ahead } : {}),
+      ...(q.reason ? { reason: q.reason } : {}),
+    };
+  }
   if (isValidTaskStagePhase(input.stage)) {
     payload.stage = input.stage;
   }
