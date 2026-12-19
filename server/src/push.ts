@@ -42,6 +42,7 @@
 //    half-open during a quiet period still gets reaped — not waiting
 //    for the next inbox push.
 
+import { daemonStreamChanged } from "./daemon-reachability.js";
 import { timedJob } from "./route-timing.js";
 import { eventBus, type RenameCommittedEvent } from "./event_bus";
 
@@ -208,6 +209,7 @@ function closeClient(client: SSEClient, reason: string): void {
   }
   console.log(`[${ts()}] SSE ✕ ${printableKey(client.key)} closed (reason=${reason})`);
   if (client.node && reason !== SUPERSEDED_REASON && !hasLiveNodeClient(client.key)) {
+    noteDaemonStream(client, false);
     notifyNodeDrained(client.key);
   }
   if (isUserStreamClient(client)) {
@@ -389,8 +391,16 @@ function notifyNodeDrained(key: string): void {
 }
 
 /** Is a node-scoped (node-token) subscriber connected on this alias right now? */
-export function hasNodeSubscriber(sessionName: string, networkId?: string | null): boolean {
-  return hasLiveNodeClient(clientKey(sessionName, networkId));
+export function hasNodeSubscriber(sessionName: string, networkId?: string | null, nodeId?: string): boolean {
+  const key = clientKey(sessionName, networkId);
+  if (nodeId === undefined) return hasLiveNodeClient(key);
+  return (clients.get(key) ?? []).some(c => !c.closed && c.node?.nodeId === nodeId);
+}
+
+function noteDaemonStream(client: SSEClient, connected: boolean) {
+  if (!client.node?.nodeId) return;
+  const { alias, networkId } = splitClientKey(client.key);
+  daemonStreamChanged({ alias, network_id: networkId, node_id: client.node.nodeId }, connected);
 }
 
 /** Keep only `keep` among the node-scoped clients of `key`; close the others with
@@ -479,7 +489,10 @@ function createStreamForKey(
       clients.get(key)!.push(client);
       if (presenceUser) touchUserSeen(presenceUser);
       console.log(`[${ts()}] SSE ← ${printableKey(key)} connected (${clients.get(key)!.length} clients)`);
-      if (client.node) enforceSingleNodeSubscriber(key, client);
+      if (client.node) {
+        enforceSingleNodeSubscriber(key, client);
+        noteDaemonStream(client, true);
+      }
 
       // Send initial connected frame through the backpressure guard so
       // even the first byte respects the contract. Advertise KEEPALIVE_MS
