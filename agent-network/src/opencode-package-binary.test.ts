@@ -11,11 +11,13 @@ import {
 import { join } from "path";
 import {
   discoverOpencodeForbiddenRoots,
+  isolatedV2Retry,
   opencodeVerifierSupportsPlatform,
   resolveAcceptedOpencodePackageBinaryFromPath,
   resolveOpencodePackageBinaryFromPath,
   validateOpencodePackageBinary,
 } from "./opencode-package-binary";
+import { OPENCODE_V2_PIN } from "./opencode-versions";
 import { OPENCODE_BUILTIN_PIN, acceptedOpencodeVersions } from "./opencode-pin";
 
 const PIN = OPENCODE_BUILTIN_PIN;
@@ -379,5 +381,36 @@ describe("#543 — scoped V2 package identity (@opencode/cli)", () => {
     }, "linux")).toEqual({ binary: fixture.binary, version: "2.0.22" });
     expect(() => resolveAcceptedOpencodePackageBinaryFromPath(pathBin, { acceptedVersions: acceptedOpencodeVersions() }, "linux"))
       .toThrow("no trusted exact opencode-ai package entrypoint found on PATH");
+  });
+
+  function makeV2(globalPrefix = false, version = OPENCODE_V2_PIN) {
+    const home = safeTestBase();
+    const prefix = join(home, ".anet", "oe-v2-prefix");
+    const { binary: payload } = makeV2Package(globalPrefix ? join(prefix, "lib") : prefix, version);
+    const bin = join(prefix, globalPrefix ? "bin" : "node_modules/.bin");
+    mkdirSync(bin, { recursive: true });
+    symlinkSync(payload, join(bin, "opencode"));
+    return { home, bin, payload };
+  }
+
+  test("#3849 verified prefix gives a directly usable, quoted one-shot command and never changes PATH", () => {
+    const { home, bin } = makeV2();
+    const prior = process.env.PATH;
+    const hint = isolatedV2Retry(home, "/usr/nonexistent", [], "团队'a");
+    expect(hint).toContain(`@opencode/cli@${OPENCODE_V2_PIN}`);
+    expect(hint).toContain("node_modules/.bin\" anet node start '团队'\\''a'");
+    expect(hint).not.toContain(home);
+    expect(process.env.PATH).toBe(prior);
+    expect(isolatedV2Retry(home, bin, [], "aa")).toBeUndefined();
+    expect(isolatedV2Retry(home, "", [], "a\nother")).not.toContain("other");
+  });
+
+  test("#3849 trusted npm global prefix works, project roots and wrong or writable payloads do not", () => {
+    const { home, payload } = makeV2(true);
+    expect(isolatedV2Retry(home, "", [], "my-node")).toContain("oe-v2-prefix/bin");
+    expect(isolatedV2Retry(home, "", [home])).toBeUndefined();
+    chmodSync(payload, 0o777);
+    expect(isolatedV2Retry(home, "", [])).toBeUndefined();
+    expect(isolatedV2Retry(makeV2(false, "0.0.1").home, "", [])).toBeUndefined();
   });
 });

@@ -316,3 +316,32 @@ export function resolveAcceptedOpencodePackageBinaryFromPath(
   }
   throw firstError;
 }
+
+// #3849. Identify an existing isolated V2 install only to suggest a retry.
+// Never execute a binary outside PATH, change PATH, or weaken the package,
+// owner, mode or project-root checks. Only the normal launch probes --version.
+export function isolatedV2Retry(
+  home: string, path: string, forbiddenRoots: readonly string[], nodeId?: string,
+): string | undefined {
+  if (!isAbsolute(home) || /[:\x00-\x1f\x7f]/.test(home)) return;
+  const support = opencodeGenerationSupport("v2");
+  const options = { packageName: support.packageName, acceptedVersions: support.acceptedVersions, forbiddenRoots };
+  try {
+    resolveAcceptedOpencodePackageBinaryFromPath(path, options);
+    return; // a different failure on a validated PATH must keep its diagnosis
+  } catch { /* Look only in the known private prefix. */ }
+
+  for (const suffix of ["node_modules/.bin", "bin"]) {
+    const dir = join(home, ".anet", "oe-v2-prefix", suffix);
+    try {
+      const { version } = resolveAcceptedOpencodePackageBinaryFromPath(dir, options);
+      // The node reference may contain quotes. Never reflect argv, Hub URLs,
+      // credentials, arbitrary options or terminal control characters.
+      const id = nodeId && !/^[-]|[\x00-\x1f\x7f]/.test(nodeId)
+        ? " anet node start '" + nodeId.replace(/'/g, "'\\''") + "'" : "";
+      const pathArg = 'PATH="${PATH:+$PATH:}$HOME/.anet/oe-v2-prefix/' + suffix + '"';
+      const command = id ? pathArg + id : "export " + pathArg;
+      return `Found ${support.packageName}@${version} in the isolated prefix. Retry in this shell:\n  ${command}`;
+    } catch { /* Not a trusted candidate. */ }
+  }
+}
