@@ -3627,6 +3627,10 @@
   "agent-node/src/runtime/codex-app-server/owned-turn-contract.test.ts::owned contract: original runtime reply cannot settle a queued human runtime": 1,
   "agent-node/src/runtime/codex-app-server/owned-turn-contract.test.ts::owned contract: reconnect cannot turn an orphaned network turn into human authority": 1,
   "agent-node/src/runtime/codex-app-server/pending-thread.test.ts::durable deferred Codex candidate::accepts only exact version, remote and node generation marker": 1,
+  "agent-node/src/runtime/codex-app-server/progress-query.test.ts::one independent read slot advances while ordinary runtime work remains occupied": 1,
+  "agent-node/src/runtime/codex-app-server/progress-query.test.ts::only a standalone status command with one opaque task id qualifies": 1,
+  "agent-node/src/runtime/codex-app-server/progress-query.test.ts::only factual status is projected, never an earlier reply, command or authorization": 1,
+  "agent-node/src/runtime/codex-app-server/progress-query.test.ts::query is restricted to original sender, destination node and network even for matching names": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::CONTROL — a task that really starts and replies is NOT reported as unadmitted": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::CONTROL — the deadline firing keeps its own marker and does NOT add this one": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::a ghost task_reply while queued is traced, and the FIFO row is cancelled": 1,
@@ -14370,6 +14374,10 @@
   "agent-node/src/runtime/codex-app-server/owned-turn-contract.test.ts::owned contract: original runtime reply cannot settle a queued human runtime",
   "agent-node/src/runtime/codex-app-server/owned-turn-contract.test.ts::owned contract: reconnect cannot turn an orphaned network turn into human authority",
   "agent-node/src/runtime/codex-app-server/pending-thread.test.ts::durable deferred Codex candidate::accepts only exact version, remote and node generation marker",
+  "agent-node/src/runtime/codex-app-server/progress-query.test.ts::one independent read slot advances while ordinary runtime work remains occupied",
+  "agent-node/src/runtime/codex-app-server/progress-query.test.ts::only a standalone status command with one opaque task id qualifies",
+  "agent-node/src/runtime/codex-app-server/progress-query.test.ts::only factual status is projected, never an earlier reply, command or authorization",
+  "agent-node/src/runtime/codex-app-server/progress-query.test.ts::query is restricted to original sender, destination node and network even for matching names",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::CONTROL — a task that really starts and replies is NOT reported as unadmitted",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::CONTROL — the deadline firing keeps its own marker and does NOT add this one",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::a ghost task_reply while queued is traced, and the FIFO row is cancelled",
@@ -21486,7 +21494,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "75dceb6411faccc4f13eed5d90f5994295fa905f",
+  "commit": "573443b92f75aa93a4e1b503bcf24e17ad550a3b",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

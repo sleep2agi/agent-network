@@ -415,6 +415,7 @@ import { createInboxRecovery } from "./runtime/inbox-recovery";
 import { createInboxDrainLane, drainInboxBatch } from "./runtime/inbox-drain-lane";
 import { dispatchV2Batch } from "./runtime/opencode-copresence/v2-progress";
 import { createDeliveryAckTracker, deliveryAckKey, isBenignAckRejection } from "./runtime/inbox-ack";
+import { progressTarget, readProgress } from "./runtime/codex-app-server/progress-query";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -3701,6 +3702,15 @@ const codexInboxDispatcher = createDetachedInboxDispatcher<any>({
   },
   // Advance beyond get_inbox's first 20 unacked rows and retry a failed row.
   // The work lane coalesces simultaneous completions into a bounded dirty run.
+  onSettled: scheduleWorkInboxDrain,
+});
+
+// Independent from the model's 20 occupied slots. One explicit status request
+// at a time, never a second writer for the active Codex thread.
+const codexProgressDispatcher = createDetachedInboxDispatcher<any>({
+  maxConcurrent: 1,
+  key: message => String(message.id),
+  onError: () => warn("[queue] progress delivery deferred"),
   onSettled: scheduleWorkInboxDrain,
 });
 
@@ -9338,6 +9348,10 @@ async function processInbox() {
     v2AdmissionNote = undefined;
     return;
   }
+  const progressEnabled = RUNTIME === "codex-app-server" &&
+    process.env.ANET_CODEX_QUEUE_POLICY === "1" && !isDaemonPureProgramNode(fileConfig.role);
+  const progressFor = (row: any) => progressEnabled && row.from_session && row.from_session !== ALIAS &&
+    !isIMBridgeMessage(row) ? progressTarget(row) : null;
   const processInboxMessage = async (msg: any) => {
     if (sseSupersede.inboxSuspended) return;
     // #cancel —— 控制消息是一条**指令**，不是任务：绝不能让它进模型回合。
@@ -9390,8 +9404,17 @@ async function processInbox() {
       // #1900 —— 串行队列里排了很久的任务可能已被 agent 提前回过(或被别人关掉);出队提交前问 hub 一次,
       //    已终态就不起 turn(否则这一轮的终态会覆写邻近任务、子任务回件会替答人类)。查不到/失败不拦。
       if (msgType === "task" || msgType === "broadcast") {
+        const progressId = progressFor(msg);
+        // Each get_task has a 30s timeout. Only a progress query gets a
+        // single read per row, reusing the existing terminal-guard lookup.
+        const lookup = async (id: string) => parseToolJson(await callCommHub("get_task", { task_id: id }, 0));
+        let query: Parameters<typeof readProgress>[0]["query"];
         const verdict = await shouldSkipTerminalTask(
-          async (id) => parseToolJson(await callCommHub("get_task", { task_id: id })),
+          progressId ? async id => {
+            const data = await lookup(id);
+            if (data?.ok === true) query = data.task;
+            return data;
+          } : async (id) => parseToolJson(await callCommHub("get_task", { task_id: id })),
           logicalTaskId,
         );
         if (verdict.skip) {
@@ -9403,6 +9426,19 @@ async function processInbox() {
         // process must neither re-submit nor ACK work with an unknown outcome.
         if (isProtectedRedelivery(msg)) {
           debug("[queue] holding protected delivery for confirmation: " + logicalTaskId.slice(0, 8));
+          return;
+        }
+        if (progressId) {
+          const text = await readProgress({
+            network: currentNetworkId(), node: NODE_ID, sender: from, queryId: logicalTaskId, query, targetId: progressId,
+            lookup: async id => {
+              const data = await lookup(id);
+              return data?.ok === true ? data.task : undefined;
+            },
+          });
+          if (sseSupersede.inboxSuspended) return;
+          const delivery = await deliverReplyReliably(from, text, logicalTaskId, false);
+          await ackAndRecordConsumed(msg, "message", delivery === "delivered" ? ackKey : undefined);
           return;
         }
       }
@@ -9666,7 +9702,11 @@ async function processInbox() {
         );
       }
     }
-    const dispatch = codexInboxDispatcher.submit(messages, processInboxMessage);
+    const queries = messages.filter(progressFor);
+    if (queries.length) codexProgressDispatcher.submit(queries, processInboxMessage);
+    const dispatch = queries.length
+      ? codexInboxDispatcher.submit(messages.filter((m: any) => !progressFor(m)), processInboxMessage)
+      : codexInboxDispatcher.submit(messages, processInboxMessage);
     if (dispatch.queued > 0) {
       debug(`codex inbox admission: active=${dispatch.active}, queued=${dispatch.queued}`);
     }
