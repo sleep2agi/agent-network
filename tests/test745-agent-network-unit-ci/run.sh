@@ -103,6 +103,10 @@ AGENT_NETWORK_TESTS_FLOOR=15
   exit 1
 }
 
+echo "[L0c] Claude lifecycle across PTY, failed launch, tmux stop and the help probe"
+runuser -u node -- env TEST745_CLAUDE_FIXTURE=1 \
+  python3 -u /workspace/tests/test745-agent-network-unit-ci/claude-orphans.py
+
 echo "[L1] witnessed-red: top-level config help must match the implemented parser"
 TARGET='  anet config [path|json]      Show config summary, path, or raw JSON'
 MUTATED='  anet config get|set          Inspect or edit config'

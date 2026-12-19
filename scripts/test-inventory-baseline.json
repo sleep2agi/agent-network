@@ -92,6 +92,11 @@
   "agent-network/src/claude-code-cli-tty-preflight.test.ts::claude-code-cli spawn preflight (#486 P0 regression gate)::Spawn-error path: child.on('error') exits non-zero (was silent → false success)": 1,
   "agent-network/src/claude-code-cli-tty-preflight.test.ts::claude-code-cli spawn preflight (#486 P0 regression gate)::Success gate: 'session pinned' / 'session saved' only fires on exit code 0": 1,
   "agent-network/src/claude-code-cli-tty-preflight.test.ts::claude-code-cli spawn preflight (#486 P0 regression gate)::body contains the claude-code-cli spawn (anchor for the assertions below)": 1,
+  "agent-network/src/claude-descendants.test.ts::Claude exit keeps only the exact detached launch and visits leaves first": 1,
+  "agent-network/src/claude-descendants.test.ts::a foreign supervisor, an inaccessible parent or a cycle blocks cleanup": 1,
+  "agent-network/src/claude-descendants.test.ts::a new PID generation or parent change during enumeration is never selected": 1,
+  "agent-network/src/claude-descendants.test.ts::escalation revalidates the UID, birth, environment and current ancestry": 1,
+  "agent-network/src/claude-descendants.test.ts::no cleanup without a fresh launch identifier and a known wrapper birth": 1,
   "agent-network/src/claude-vendor-env-wiring.test.ts::every dotenv-writing create preflights before any node-state side effect": 1,
   "agent-network/src/claude-vendor-env-wiring.test.ts::node create captures vendor shell env before profile construction": 1,
   "agent-network/src/claude-vendor-env-wiring.test.ts::the dotenv writer itself reuses the side-effect-free planner": 1,
@@ -10816,6 +10821,11 @@
   "agent-network/src/claude-code-cli-tty-preflight.test.ts::claude-code-cli spawn preflight (#486 P0 regression gate)::Spawn-error path: child.on('error') exits non-zero (was silent → false success)",
   "agent-network/src/claude-code-cli-tty-preflight.test.ts::claude-code-cli spawn preflight (#486 P0 regression gate)::Success gate: 'session pinned' / 'session saved' only fires on exit code 0",
   "agent-network/src/claude-code-cli-tty-preflight.test.ts::claude-code-cli spawn preflight (#486 P0 regression gate)::body contains the claude-code-cli spawn (anchor for the assertions below)",
+  "agent-network/src/claude-descendants.test.ts::Claude exit keeps only the exact detached launch and visits leaves first",
+  "agent-network/src/claude-descendants.test.ts::a foreign supervisor, an inaccessible parent or a cycle blocks cleanup",
+  "agent-network/src/claude-descendants.test.ts::a new PID generation or parent change during enumeration is never selected",
+  "agent-network/src/claude-descendants.test.ts::escalation revalidates the UID, birth, environment and current ancestry",
+  "agent-network/src/claude-descendants.test.ts::no cleanup without a fresh launch identifier and a known wrapper birth",
   "agent-network/src/claude-vendor-env-wiring.test.ts::every dotenv-writing create preflights before any node-state side effect",
   "agent-network/src/claude-vendor-env-wiring.test.ts::node create captures vendor shell env before profile construction",
   "agent-network/src/claude-vendor-env-wiring.test.ts::the dotenv writer itself reuses the side-effect-free planner",
@@ -21448,7 +21458,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "e34439da4ed8c603a056bbbf1c9665d8210cede1",
+  "commit": "bce7eae3b1830c771d513a83444b4a70503a4211",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
