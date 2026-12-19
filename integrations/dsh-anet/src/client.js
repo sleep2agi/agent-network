@@ -21,12 +21,13 @@ window.__ModuleLoader__.load({
       hub: "Hub 地址", username: "用户名", password: "密码", login: "登录", loggingIn: "登录中…", logout: "退出登录",
       loggedIn: "已登录", createTitle: "创建节点", createHint: "节点 token 会由当前账号自动创建",
       forkFrom: "Fork 自", noFork: "不 fork（新会话）", forkHint: "从已有节点复制会话上下文；新节点需要新的名称",
-      create: "创建节点", creating: "创建中…", created: "节点已创建并接入",
+      create: "创建节点", creating: "创建中…", created: "节点已创建，连接状态见上方列表",
       delete: "删除", confirmDelete: "删除这个节点？", switchSession: "切换会话", switched: "已切换会话",
       switchProject: "切换项目", switchProjectHint: "切换项目会为该节点新建 session", projectSwitched: "已切换项目",
       loading: "正在加载…", offline: "本地服务不可用（127.0.0.1:9460）", failed: "操作失败",
       note: "配置保存在 ~/.anet/dsh/nodes.json（0600）",
-      running: "已连接", starting: "连接中", stopped: "未连接", error: "异常",
+      running: "已连接", starting: "连接中", stopped: "未连接", error: "连接失败", degraded: "连接受限",
+      heartbeat: "心跳失败", stream: "消息流中断", retrying: "正在重试", startup: "节点启动失败",
       network: "Network", projectLabel: "项目", noNetwork: "默认网络", unnamedSession: "未命名会话",
     };
     const en = {
@@ -39,12 +40,13 @@ window.__ModuleLoader__.load({
       hub: "Hub URL", username: "Username", password: "Password", login: "Log in", loggingIn: "Logging in…", logout: "Log out",
       loggedIn: "Logged in", createTitle: "Create node", createHint: "The node token is minted with the current account",
       forkFrom: "Fork from", noFork: "No fork (new session)", forkHint: "Copy the source node's session context; the new node still needs its own name",
-      create: "Create node", creating: "Creating…", created: "Node created and connected",
+      create: "Create node", creating: "Creating…", created: "Node created. Check its connection in the list above.",
       delete: "Delete", confirmDelete: "Delete this node?", switchSession: "Switch session", switched: "Session switched",
       switchProject: "Switch project", switchProjectHint: "Switching project creates a new session for this node", projectSwitched: "Project switched",
       loading: "Loading…", offline: "Local service unavailable (127.0.0.1:9460)", failed: "Failed",
       note: "Stored in ~/.anet/dsh/nodes.json (0600)",
-      running: "Connected", starting: "Connecting", stopped: "Disconnected", error: "Error",
+      running: "Connected", starting: "Connecting", stopped: "Disconnected", error: "Connection failed", degraded: "Degraded",
+      heartbeat: "Heartbeat failed", stream: "Event stream interrupted", retrying: "Retrying", startup: "Node startup failed",
       network: "Network", projectLabel: "Project", noNetwork: "default network", unnamedSession: "Untitled session",
     };
 
@@ -53,7 +55,7 @@ window.__ModuleLoader__.load({
       border: "var(--dsw-alias-border-l2)", borderStrong: "var(--dsw-alias-border-l1)",
       bg: "var(--dsw-alias-bg-layer-1)", card: "var(--dsw-alias-bg-layer-2)", field: "var(--dsw-alias-bg-layer-3)",
       brand: "var(--dsw-alias-label-primary)", onBrand: "var(--dsw-alias-bg-layer-1)",
-      err: "var(--dsw-alias-label-error)", success: "var(--dsw-alias-state-success-primary, #2e7d32)",
+      warn: "var(--dsw-alias-state-warning-primary, #b87315)", err: "var(--dsw-alias-label-error)", success: "var(--dsw-alias-state-success-primary, #2e7d32)",
     };
     const inputStyle = {
       width: "100%", boxSizing: "border-box", height: 36, padding: "0 12px", borderRadius: 9,
@@ -114,7 +116,7 @@ window.__ModuleLoader__.load({
 
     function StatusPill(props) {
       const { status, t } = props;
-      const map = { running: [t("running"), T.success], starting: [t("starting"), T.muted], error: [t("error"), T.err] };
+      const map = { running: [t("running"), T.success], starting: [t("starting"), T.muted], degraded: [t("degraded"), T.warn], error: [t("error"), T.err] };
       const [label, color] = map[status] ?? [t("stopped"), T.muted];
       return h("span", { style: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color } },
         h("span", { style: { width: 7, height: 7, borderRadius: 99, background: color, display: "inline-block" } }), label);
@@ -168,7 +170,9 @@ window.__ModuleLoader__.load({
               sessionLabel(t, session))),
           ),
         ),
-        node.lastError ? h("div", { style: { fontSize: 11.5, color: T.err, marginTop: 6 } }, node.lastError) : null,
+        node.lastError ? h("div", { role: "status", style: { fontSize: 12, color: T.sub, marginTop: 6, overflowWrap: "anywhere" } },
+          node.lastError === "Node startup failed" ? t("startup") :
+            node.lastError.replace("report_status failed", t("heartbeat")).replace(/SSE (failed|stream ended)/, t("stream")) + " · " + t("retrying")) : null,
       );
     }
 
@@ -251,22 +255,47 @@ window.__ModuleLoader__.load({
       const [message, setMessage] = React.useState(null);
       const [failed, setFailed] = React.useState(false);
 
-      const refresh = React.useCallback(async () => {
+      // Poll only the local snapshot while this card is visible. An explicit
+      // refresh after editing a node supersedes any older read.
+      const activeRead = React.useRef(null);
+      const initialized = React.useRef(false);
+      const refresh = React.useCallback(async (background = false) => {
+        if (background && (document.hidden || activeRead.current)) return;
+        activeRead.current?.abort();
+        const read = new AbortController();
+        activeRead.current = read;
+        const timeout = setTimeout(() => read.abort(), 8000);
         try {
-          const res = await fetch(`${ENDPOINT}/nodes`, { cache: "no-store" });
+          const res = await fetch(`${ENDPOINT}/nodes`, { cache: "no-store", signal: read.signal });
           const body = await res.json();
-          if (!res.ok || body.ok === false) throw new Error(body.error ?? `HTTP ${res.status}`);
+          if (activeRead.current !== read) return;
+          if (!res.ok || !body.ok) throw new Error("node list unavailable");
           setState({ status: "ready", nodes: body.nodes ?? [] });
-          setLoginDraft((current) => ({ ...current, hub: current.hub || body.defaults?.hub || "" }));
-          setDraft((current) => ({ ...current, projectDir: current.projectDir || body.defaults?.projectDir || "" }));
-        } catch (error) {
-          setState({ status: "error", nodes: [] });
-          setFailed(true);
-          setMessage(`${t("offline")}: ${error?.message ?? error}`);
+          if (!initialized.current) {
+            initialized.current = true;
+            setLoginDraft(current => ({ ...current, hub: current.hub || body.defaults?.hub || "" }));
+            setDraft(current => ({ ...current, projectDir: current.projectDir || body.defaults?.projectDir || "" }));
+          }
+        } catch {
+          if (activeRead.current === read) setState({ status: "error", nodes: [] });
+        } finally {
+          clearTimeout(timeout);
+          if (activeRead.current === read) activeRead.current = null;
         }
       }, []);
 
-      React.useEffect(() => { void refresh(); }, []);
+      React.useEffect(() => {
+        const poll = () => void refresh(true);
+        poll();
+        const timer = setInterval(poll, 5000);
+        document.addEventListener("visibilitychange", poll);
+        return () => {
+          clearInterval(timer);
+          document.removeEventListener("visibilitychange", poll);
+          activeRead.current?.abort();
+          activeRead.current = null;
+        };
+      }, [refresh]);
       React.useEffect(() => {
         fetch(`${ENDPOINT}/account`, { cache: "no-store" })
           .then((res) => res.json())
@@ -408,12 +437,14 @@ window.__ModuleLoader__.load({
       return h("div", { style: { display: "flex", flexDirection: "column", gap: 14 } },
         h("div", { style: { display: "flex", alignItems: "center", gap: 8, padding: "9px 12px", borderRadius: 10, background: T.card, border: `1px solid ${T.border}`, fontSize: 12, color: T.sub } },
           h("span", { style: { flex: 1 } }, t("steps")),
-          h("span", { style: { color: T.muted, flex: "none" } }, `${online}/${state.nodes.length} ${t("connected")}`),
+          state.status === "ready" ? h("span", { style: { color: T.muted, flex: "none" } }, `${online}/${state.nodes.length} ${t("connected")}`) : null,
         ),
 
         h("div", { style: { ...cardStyle } },
           h("div", { style: sectionTitle }, `${t("nodes")} (${state.nodes.length})`),
-          state.nodes.length === 0
+          state.status === "error"
+            ? h("p", { role: "status", style: { fontSize: 12, color: T.err, marginTop: 10 } }, t("offline") + " · " + t("retrying"))
+            : state.nodes.length === 0
             ? h("p", { style: { fontSize: 12, color: T.muted, margin: "10px 0 2px" } }, t("noNodes"))
             : h("div", { style: { marginTop: 12 } }, state.nodes.map((node) =>
                 h(NodeRow, { key: node.id, node, t, onDelete, sessions, onSwitch, projects, onSwitchProject }))),

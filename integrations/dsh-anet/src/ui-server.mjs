@@ -71,7 +71,13 @@ export function startConfigServer(opts) {
   });
   server.on("error", (error) => log(`config UI server failed on 127.0.0.1:${port}: ${error.message}`));
   server.listen(port, "127.0.0.1", () => log(`config UI on http://127.0.0.1:${port}`));
-  return { port, close: () => new Promise((resolve) => server.close(() => resolve())) };
+  return {
+    get port() {
+      const address = server.address();
+      return address && typeof address !== "string" ? address.port : port;
+    },
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
 }
 
 function json(res, status, payload) {

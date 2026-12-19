@@ -54,11 +54,11 @@
     "commhub",
     "plugin"
   ],
-  "homepage": "https://github.com/sleep2agi/agent-network/tree/main/integrations/dsh-commhub",
+  "homepage": "https://github.com/sleep2agi/agent-network/tree/main/integrations/dsh-anet",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/sleep2agi/agent-network.git",
-    "directory": "integrations/dsh-commhub"
+    "directory": "integrations/dsh-anet"
   },
   "bugs": {
     "url": "https://github.com/sleep2agi/agent-network/issues"
