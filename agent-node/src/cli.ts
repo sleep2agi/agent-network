@@ -6884,8 +6884,9 @@ async function processWithCodexAppServer(
     interactiveDashboardTask: steerIfExternalTurn,
     onQueueReceipt: taskId && trackReceipt
       ? async receipt => {
-          if (!AUTH_TOKEN || !queuedInboxRowByTask.has(taskId)) return;
-          const status = await postQueueReceipt({ url: COMMHUB_URL, token: AUTH_TOKEN, taskId, receipt });
+          const inboxId = queuedInboxRowByTask.get(taskId);
+          if (!AUTH_TOKEN || !inboxId) return;
+          const status = await postQueueReceipt({ url: COMMHUB_URL, token: AUTH_TOKEN, taskId, inboxId, receipt });
           if (status >= 400 && ![404, 405, 501].includes(status)) debug(`[queue] receipt HTTP ${status}`);
         } : undefined,
     log,

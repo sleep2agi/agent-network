@@ -82,13 +82,13 @@ describe("Codex queue receipts", () => {
     await tick(0);
     const calls: unknown[] = [];
     expect(await postQueueReceipt({
-      url: "http://unit.invalid/", token: "synthetic", taskId: "a/b", receipt: receipts[0],
+      url: "http://unit.invalid/", token: "synthetic", taskId: "a/b", inboxId: "pending-attempt", receipt: receipts[0],
       fetchImpl: (async (url: string, init: RequestInit) => {
         calls.push([url, init.method, init.redirect, JSON.parse(String(init.body))]);
         return new Response("", { status: 404 });
       }) as unknown as typeof fetch,
     })).toBe(404);
-    expect(calls).toEqual([["http://unit.invalid/api/tasks/a%2Fb/queue", "POST", "error", receipts[0]]]);
+    expect(calls).toEqual([["http://unit.invalid/api/tasks/a%2Fb/queue", "POST", "error", { ...receipts[0], inbox_id: "pending-attempt" }]]);
     q.emit("task_skipped", { taskId, reason: "cancelled" });
     await result;
     await tick(1_800_000);

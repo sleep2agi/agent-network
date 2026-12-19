@@ -63,14 +63,14 @@ export function watchCodexQueue(opts: {
 
 /** A dedicated endpoint lets old Hubs reject the signal without marking the task submitted. */
 export async function postQueueReceipt(opts: {
-  url: string; token: string; taskId: string; receipt: QueueReceipt; fetchImpl?: typeof fetch;
+  url: string; token: string; taskId: string; inboxId: string; receipt: QueueReceipt; fetchImpl?: typeof fetch;
 }): Promise<number> {
   const response = await (opts.fetchImpl ?? fetch)(
     `${opts.url.replace(/\/+$/, "")}/api/tasks/${encodeURIComponent(opts.taskId)}/queue`,
     {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(2_000),
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${opts.token}` },
-      body: JSON.stringify(opts.receipt),
+      body: JSON.stringify({ ...opts.receipt, inbox_id: opts.inboxId }),
     },
   );
   await response.body?.cancel();
