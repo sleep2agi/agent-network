@@ -195,7 +195,7 @@ if (["new_task", "broadcast"].includes(ev.type)) {
 | # | 改动 | 在哪改 | 状态 |
 |---|------|--------|------|
 | 1 | sendReply 用 send_message | agent-node | ✅ v1.4.2 |
-| 2 | 按 SSE 事件类型分发 | agent-node | ✅ 常规路径收到 `new_task`、`new_message` 或 `broadcast` 后调用 [`scheduleWorkInboxDrain` cli.ts:11153](https://github.com/sleep2agi/agent-network/blob/main/agent-node/src/cli.ts#L11115)。`new_reply` 由 [`routePeerReplySse` cli.ts:11160](https://github.com/sleep2agi/agent-network/blob/main/agent-node/src/cli.ts#L11122) 单独处理。 |
+| 2 | 按 SSE 事件类型分发 | agent-node | ✅ 见 [cli.ts](../agent-node/src/cli.ts)。常规路径收到 `new_task`、`new_message` 或 `broadcast` 时调用 `scheduleWorkInboxDrain`。OpenCode 共存模式下，`new_message` 先唤醒 `scheduleInformationalInboxDrain`，控制消息还会唤醒工作通道。`new_reply` 由 `routePeerReplySse` 单独处理。 |
 | 3 | 低价值消息过滤 | agent-node | ✅ v1.4.0；截至 [`04f37800` 的 cli.ts:4725 `shouldSkipMessage`](https://github.com/sleep2agi/agent-network/blob/04f37800/agent-node/src/cli.ts#L4725) |
 | 4 | CLAUDE.md 不对 message 回复 | 各项目 CLAUDE.md | ✅ R195 chain 模板已加 |
 | 5 | developer_instructions 安静规则 | agent-node | ✅ v1.4.1 |
