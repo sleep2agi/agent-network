@@ -2,6 +2,7 @@
 // reconnect/backoff, inbox drain, exactly-once reply per task id.
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { setTimeout as delayWithAbort } from "node:timers/promises";
 
 export const REPLY_MAX_CHARS = 10_000; // hub send_reply text limit
 
@@ -13,6 +14,16 @@ export function truncateReply(text) {
 }
 
 const isTerminalAlready = (err) => /reply_task_terminal|already terminal/i.test(String(err?.message ?? err));
+
+// Expose status/cause codes, not raw URLs, headers or response bodies.
+function connectionError(label, error) {
+  const code = error?.cause?.code ?? error?.code;
+  const detail = error?.name === "TimeoutError" ? "timeout"
+    : typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code
+    : Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? `HTTP ${error.status}`
+    : null;
+  return `${label} failed${detail ? ` (${detail})` : ""}`;
+}
 
 /**
  * @param {{client: ReturnType<import('./hub-client.mjs').createHubClient>, alias: string,
@@ -29,7 +40,12 @@ export function createCommhubNode(opts) {
   const turnTimeoutMs = opts.turnTimeoutMs ?? 30 * 60_000;
   const backoff = opts.backoff ?? { initialMs: 1_000, maxMs: 30_000 };
   let stopped = true;
-  let sseAbort = null;
+  let lifecycle = null;
+  let health = Object.freeze({ status: "stopped", lastError: null });
+  let heartbeatError;
+  let sseError;
+  let heartbeatIssued = 0;
+  let heartbeatSettled = 0;
   let timers = [];
   let draining = null;
   let drainAgain = false;
@@ -37,13 +53,37 @@ export function createCommhubNode(opts) {
   let currentTask;
   const stats = { connects: 0, drains: 0, replies: 0, failures: 0 };
 
-  const heartbeat = (next, task) => {
+  function updateHealth() {
+    // undefined = not yet observed, null = healthy, string = failed.
+    const channels = [heartbeatError, sseError];
+    const lastError = channels.filter(Boolean).join("; ") || null;
+    const state = stopped ? "stopped" : lastError ? (channels.includes(null) ? "degraded" : "error")
+      : channels.every((value) => value === null) ? "running" : "starting";
+    const detail = state === "stopped" ? null : lastError;
+    if (health.status === state && health.lastError === detail) return;
+    health = Object.freeze({ status: state, lastError: detail });
+    log(`hub connection ${alias}: ${state}${detail ? ` — ${detail}` : ""}`);
+  }
+
+  const heartbeat = async (next, task) => {
     if (next) status = next;
     currentTask = task;
-    return client.call("report_status", {
-      resume_id: resumeId, alias, status, ...(task ? { task: task.slice(0, 200) } : {}),
-      agent: "dsh", hostname: hostname(), project_dir: process.cwd(), version: opts.version ?? "dsh-commhub",
-    }).catch((e) => log(`report_status failed: ${e.message}`));
+    const run = lifecycle;
+    const attempt = ++heartbeatIssued;
+    let failure = null;
+    try {
+      await client.call("report_status", {
+        resume_id: resumeId, alias, status, ...(task ? { task: task.slice(0, 200) } : {}),
+        agent: "dsh", hostname: hostname(), project_dir: process.cwd(), version: opts.version ?? "dsh-commhub",
+      });
+    } catch (error) {
+      failure = connectionError("report_status", error);
+    }
+    if (next !== "offline" && run && !run.signal.aborted && attempt > heartbeatSettled) {
+      heartbeatSettled = attempt;
+      heartbeatError = failure;
+      updateHealth();
+    }
   };
 
   async function sendReply(id, text, replyStatus) {
@@ -124,29 +164,33 @@ export function createCommhubNode(opts) {
     return draining;
   }
 
-  async function sseLoop() {
+  async function sseLoop(signal) {
     let delay = backoff.initialMs;
-    while (!stopped) {
-      sseAbort = new AbortController();
+    while (!signal.aborted) {
+      let failure = "SSE stream ended";
       try {
-        for await (const ev of client.events(alias, sseAbort.signal)) {
+        for await (const ev of client.events(alias, signal)) {
+          if (signal.aborted) return;
           if (ev.type === "connected") {
             stats.connects++;
             delay = backoff.initialMs;
+            sseError = null;
+            updateHealth();
             log(stats.connects === 1 ? "SSE connected" : "SSE reconnected; re-registering and draining");
-            if (stats.connects > 1) void heartbeat();
+            if (stats.connects > 1 || heartbeatError) void heartbeat(undefined, currentTask);
             void drain();
           } else if (ev.type === "new_task" || ev.type === "new_message") {
             void drain();
           }
         }
-        if (!stopped) log("SSE stream ended");
-      } catch (e) {
-        if (stopped) return;
-        log(`SSE error: ${e.message}`);
+      } catch (error) {
+        failure = connectionError("SSE", error);
       }
-      if (stopped) return;
-      await new Promise((r) => { const t = setTimeout(r, delay); timers.push(t); });
+      if (signal.aborted) return;
+      sseError = failure;
+      updateHealth();
+      try { await delayWithAbort(delay, undefined, { signal }); }
+      catch (error) { if (signal.aborted) return; throw error; }
       delay = Math.min(delay * 2, backoff.maxMs);
     }
   }
@@ -154,24 +198,31 @@ export function createCommhubNode(opts) {
   return {
     resumeId,
     stats,
+    get health() { return health; },
     drain,
     async start() {
       if (!stopped) return;
       stopped = false;
+      const run = lifecycle = new AbortController();
+      heartbeatError = sseError = undefined;
+      updateHealth();
       await heartbeat("idle");
+      if (run.signal.aborted) return;
       timers.push(setInterval(() => void heartbeat(undefined, currentTask), heartbeatMs));
       timers.push(setInterval(() => void drain(), pollMs));
-      void sseLoop();
+      void sseLoop(run.signal);
       log(`node started alias=${alias}`);
     },
     async stop() {
       if (stopped) return;
       stopped = true;
-      sseAbort?.abort();
-      for (const t of timers) { clearInterval(t); clearTimeout(t); }
+      const run = lifecycle;
+      run.abort();
+      updateHealth();
+      for (const timer of timers) clearInterval(timer);
       timers = [];
       if (draining) await draining.catch(() => {});
-      await heartbeat("offline");
+      if (lifecycle === run) await heartbeat("offline");
     },
   };
 }
