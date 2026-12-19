@@ -370,6 +370,16 @@ describe("validateAttachments", () => {
 });
 
 describe("validateIndexEntry", () => {
+  test("#1205 accepts old index entries and carries only valid optional attachment digests", () => {
+    const meta = { file_id: generateFileId(), date_bucket: "2026-06-11", ext: ".png", size: 1 };
+    expect(validateIndexEntry(meta)).toBe(true);
+    expect(validateIndexEntry({ ...meta, sha256: "bad" })).toBe(false);
+    expect(validateIndexEntry({ ...meta, sha256: "a".repeat(64) })).toBe(true);
+    expect(validateAttachments([{ ...meta, type: "file", sha256: "bad" }]).ok).toBe(false);
+    const result = validateAttachments([{ ...meta, type: "file", sha256: "A".repeat(64) }]);
+    expect(result).toMatchObject({ ok: true, attachments: [{ sha256: "a".repeat(64) }] });
+  });
+
   test("accepts a well-formed entry", () => {
     const id = generateFileId();
     expect(

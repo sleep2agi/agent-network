@@ -10478,6 +10478,7 @@
   "server/src/uploads-http.test.ts::GET /api/files/:file_id — download safety::anonymous download is 401": 1,
   "server/src/uploads-http.test.ts::GET /api/files/:file_id — download safety::traversal attempt in path is rejected at the regex layer with 400": 1,
   "server/src/uploads-http.test.ts::GET /api/files/:file_id — download safety::unknown file_id is 404": 1,
+  "server/src/uploads-http.test.ts::POST /api/upload — 6-item security checklist (HTTP integration)::#1205 authenticated file metadata binds the SHA-256 of the stored bytes, including extensionless files": 1,
   "server/src/uploads-http.test.ts::POST /api/upload — 6-item security checklist (HTTP integration)::(extra defense) non-multipart body is rejected (415 or 400)": 1,
   "server/src/uploads-http.test.ts::POST /api/upload — 6-item security checklist (HTTP integration)::(item 4 stage-1) missing Content-Length → 411 Length Required": 1,
   "server/src/uploads-http.test.ts::POST /api/upload — 6-item security checklist (HTTP integration)::(item 4 stage-2) 12 MiB cap — slightly over the limit is rejected with 413": 1,
@@ -10523,6 +10524,7 @@
   "server/src/uploads.test.ts::validateAttachments::rejects too many attachments (>20)": 1,
   "server/src/uploads.test.ts::validateAttachments::rejects unexpected type": 1,
   "server/src/uploads.test.ts::validateAttachments::undefined / null input → empty array": 1,
+  "server/src/uploads.test.ts::validateIndexEntry::#1205 accepts old index entries and carries only valid optional attachment digests": 1,
   "server/src/uploads.test.ts::validateIndexEntry::accepts a well-formed entry": 1,
   "server/src/uploads.test.ts::validateIndexEntry::rejects bad date_bucket (anti-tamper)": 1,
   "server/src/uploads.test.ts::validateIndexEntry::rejects bad ext": 1,
@@ -21176,6 +21178,7 @@
   "server/src/uploads-http.test.ts::GET /api/files/:file_id — download safety::anonymous download is 401",
   "server/src/uploads-http.test.ts::GET /api/files/:file_id — download safety::traversal attempt in path is rejected at the regex layer with 400",
   "server/src/uploads-http.test.ts::GET /api/files/:file_id — download safety::unknown file_id is 404",
+  "server/src/uploads-http.test.ts::POST /api/upload — 6-item security checklist (HTTP integration)::#1205 authenticated file metadata binds the SHA-256 of the stored bytes, including extensionless files",
   "server/src/uploads-http.test.ts::POST /api/upload — 6-item security checklist (HTTP integration)::(extra defense) non-multipart body is rejected (415 or 400)",
   "server/src/uploads-http.test.ts::POST /api/upload — 6-item security checklist (HTTP integration)::(item 4 stage-1) missing Content-Length → 411 Length Required",
   "server/src/uploads-http.test.ts::POST /api/upload — 6-item security checklist (HTTP integration)::(item 4 stage-2) 12 MiB cap — slightly over the limit is rejected with 413",
@@ -21221,6 +21224,7 @@
   "server/src/uploads.test.ts::validateAttachments::rejects too many attachments (>20)",
   "server/src/uploads.test.ts::validateAttachments::rejects unexpected type",
   "server/src/uploads.test.ts::validateAttachments::undefined / null input → empty array",
+  "server/src/uploads.test.ts::validateIndexEntry::#1205 accepts old index entries and carries only valid optional attachment digests",
   "server/src/uploads.test.ts::validateIndexEntry::accepts a well-formed entry",
   "server/src/uploads.test.ts::validateIndexEntry::rejects bad date_bucket (anti-tamper)",
   "server/src/uploads.test.ts::validateIndexEntry::rejects bad ext",
@@ -21396,7 +21400,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "188dcbdf828b329af97f52a9b4b1de7199806e0c",
+  "commit": "740496d2cedac8292025fa3dc0704d95b479a241",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
