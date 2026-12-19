@@ -1209,4 +1209,87 @@ describe("#5998 task_stage SSE push", () => {
     expect((await api(nodeXToken, "POST", route + "/queue", next)).status).toBe(409);
     expect((await state()).queue).toBeUndefined();
   });
+
+  async function guardedAttempt(label: string) {
+    const id = (await api(ownerAToken, "POST", "/api/task", {
+      alias: nodeXAlias, task: "synthetic claim " + label, network_id: netA, meta: { source: "dashboard-chat" },
+    })).body.task_id;
+    const path = "/api/tasks/" + id;
+    const claimBody = { inbox_id: id, ticket: crypto.randomUUID() };
+    const report = { ...claimBody, version: 1, guarded: true, phase: "waiting", elapsed_ms: 0, budget_ms: 1800000, waiting_ahead: 0 };
+    const send = (body: unknown) => api(nodeXToken, "POST", path + "/queue", body);
+    expect((await send(report)).body.changed).toBe(true);
+    const read = () => api(ownerAToken, "GET", path).then(r => r.body.task);
+    const receipt_id = (await read()).queue.receipt_id;
+    expect(receipt_id).toBeString();
+    expect(receipt_id).not.toBe(claimBody.ticket);
+    const claim = (token = nodeXToken, body = claimBody) => api(token, "POST", path + "/queue/claim", body);
+    const cancel = (token = ownerAToken, revision = receipt_id) => api(token, "POST", path + "/queue/cancel", { receipt_id: revision });
+    return { id, path, report, claimBody, receipt_id, send, read, claim, cancel };
+  }
+
+  test("cancel wins only before a guarded start, including after reconnect", async () => {
+    const { db } = await import("./db.js");
+    const a = await guardedAttempt("cancel first");
+    expect((await a.cancel(ownerAToken, "stale")).status).toBe(409);
+    expect((await a.cancel(nodeZToken)).status).not.toBe(200);
+    expect((await a.cancel(nodeXToken)).status).not.toBe(200);
+    expect((await a.send({ ...a.report, phase: "delayed", elapsed_ms: 180000 })).body.changed).toBe(true);
+    expect((await a.read()).queue.receipt_id).toBe(a.receipt_id);
+    expect((await a.cancel()).body.recalled).toBe(true);
+    expect((await a.claim()).body.error).toBe("delivery_closed");
+    expect((await a.claim()).body.error).toBe("delivery_closed");
+    expect((await a.read()).status).toBe("cancelled");
+    expect((await a.read()).queue).toBeUndefined();
+    expect(db.get<any>("SELECT acked FROM inbox WHERE id=?1", a.id).acked).toBe(1);
+  });
+
+  test("a winning start is repeatable by the same ticket but never fabricates model evidence", async () => {
+    const a = await guardedAttempt("grant first");
+    expect((await a.claim(nodeZToken)).status).toBe(403);
+    expect((await a.claim(ownerAToken)).status).toBe(403);
+    expect((await a.claim(nodeXToken, { ...a.claimBody, ticket: a.receipt_id })).status).toBe(409);
+    expect((await a.claim(nodeXToken, { ...a.claimBody, inbox_id: "stale" })).status).toBe(409);
+    expect((await a.claim()).body.start).toBe(true);
+    expect((await a.cancel()).status).toBe(409);
+    expect((await a.claim()).body.start).toBe(true);
+    expect((await a.send(a.report)).status).toBe(409);
+    const current = await a.read();
+    expect(current.queue).toBeUndefined();
+    expect(current.runtime_submitted_at).toBeFalsy();
+    expect(current.consumed_at).toBeFalsy();
+    expect((await mcpTool(nodeXToken, "mark_tasks_runtime_submitted", { task_ids: [a.id] })).ok).toBe(true);
+    expect((await a.claim()).status).toBe(409);
+  });
+
+  test("a concurrent cancel and claim have exactly one winner, terminal and expired receipts have none", async () => {
+    const { db } = await import("./db.js");
+    const a = await guardedAttempt("race");
+    const [grant, cancel] = await Promise.all([a.claim(), a.cancel()]);
+    expect([grant.status, cancel.status].sort()).toEqual([200, 409]);
+    const expired = await guardedAttempt("deadline");
+    db.run("UPDATE tasks SET expires_at=datetime('now', '-1 minute') WHERE task_id=?1", [expired.id]);
+    expect((await expired.claim()).status).toBe(409);
+    expect((await expired.cancel()).status).toBe(409);
+    const failed = await guardedAttempt("finished");
+    db.run("UPDATE tasks SET status='failed' WHERE task_id=?1", [failed.id]);
+    expect((await failed.cancel()).status).toBe(409);
+    expect((await failed.claim()).status).toBe(409);
+  });
+
+  test("protected inbox replays expose only a stop marker and legacy operations cannot reuse an attempt", async () => {
+    const a = await guardedAttempt("protected replay");
+    for (const opts of [{}, { message_id: a.id }, { human_first: true }]) {
+      const inbox = await mcpTool(nodeXToken, "get_inbox", { alias: nodeXAlias, limit: 100, ...opts });
+      const copy = inbox.messages.find((r: any) => r.id === a.id);
+      expect(copy?.queue_guarded).toBe(true);
+      expect(JSON.stringify(copy)).not.toContain(a.report.ticket);
+      expect(JSON.stringify(copy)).not.toContain(a.receipt_id);
+    }
+    const redirect = await mcpTool(ownerAToken, "reassign_task", { task_id: a.id, new_alias: nodeZAlias, network_id: netA });
+    expect(redirect.ok).toBe(false);
+    expect((await a.cancel()).body.recalled).toBe(true);
+    expect((await mcpTool(ownerAToken, "retry_task", { task_id: a.id, network_id: netA })).error).toBe("queue_revision_required");
+    expect((await a.read()).status).toBe("cancelled");
+  });
 });
