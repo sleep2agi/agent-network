@@ -2042,6 +2042,32 @@ describe("CodexAppServerBridge — #1930 queued rows are re-checked before their
     expect(bridge.currentStatus()).toBe("idle");
   });
 
+  test("an uncertain grant retains its row, allows independent work and rechecks before starting", async () => {
+    let attempt = 0;
+    const bridge = await mkBridge(async task => task.taskId === "guard" && ++attempt === 1 ? "defer" : true);
+    const first = await bridge.startTaskTurn({ taskId: "first", text: "first" });
+    await bridge.submitTask({ taskId: "guard", text: "guarded" });
+    await bridge.submitTask({ taskId: "ready", text: "another sender" });
+    await completeTurn(first);
+    expect(turnStarts()).toHaveLength(2);
+    expect(bridge.unsubmittedQueueIndex("guard")).toBe(0);
+    expect(bridge.unsubmittedQueueIndex("ready")).toBe(null);
+    await completeTurn(bridge.activeTurn()!);
+    expect(turnStarts()).toHaveLength(3);
+    expect(attempt).toBe(2);
+    expect(bridge.unsubmittedQueueIndex("guard")).toBe(null);
+  });
+
+  test("a deferred row can still be withdrawn without entering turn/start", async () => {
+    const bridge = await mkBridge(async () => "defer");
+    const first = await bridge.startTaskTurn({ taskId: "first", text: "first" });
+    await bridge.submitTask({ taskId: "guard", text: "queued" });
+    await completeTurn(first);
+    expect(bridge.cancelQueuedTask("guard")).toBe(true);
+    expect(turnStarts()).toHaveLength(1);
+    expect(bridge.activeTurn()).toBe(null);
+  });
+
   test("a row the gate confirms as pending starts exactly as before", async () => {
     const bridge = await mkBridge(async () => true);
     const skipped: unknown[] = [];

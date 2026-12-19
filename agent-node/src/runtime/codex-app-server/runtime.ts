@@ -275,7 +275,7 @@ export async function openCodexAppServerRuntime(opts: {
   /** #5905 — Invoked synchronously right after spawning an owned `codex app-server` child so shutdown can terminate it even during waitWs/bootstrap. */
   onOwnedProcSpawned?: (proc: ChildProcess) => void;
   /** #1930 — see CodexAppServerBridgeOptions.shouldStartQueued. */
-  shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean>;
+  shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean | "defer">;
   /** Dynamic per-turn model / reasoning-effort overrides forwarded to `turn/start`. */
   getTurnOverrides?: () => { model?: string; effort?: string } | undefined;
   /** Best-effort live `model/list` RPC callback after connecting to the app-server. */
@@ -885,7 +885,11 @@ export function codexAppServerThink(
       // The deadline may fire while this row is between FIFO shift and a
       // failed turn/start or turn/steer RPC. If that RPC requeues it, remove
       // it immediately instead of leaving a ghost row behind a model timer.
-      if (bridge.cancelQueuedTask(opts.taskId)) finishQueueTimeout();
+      const confirmedWaiting = queueWatch && bridge.unsubmittedQueueIndex(opts.taskId) !== null;
+      if (bridge.cancelQueuedTask(opts.taskId)) {
+        if (confirmedWaiting) queueWatch?.removed();
+        finishQueueTimeout();
+      }
     };
     const onSubmitted = (ev: { taskId: string; turnId?: string; steered?: boolean; ownedFollowUp?: boolean }) => {
       if (ev.taskId === opts.taskId && ev.ownedFollowUp === true) acceptedFollowUpInput = true;
