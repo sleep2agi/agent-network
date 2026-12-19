@@ -8475,6 +8475,7 @@
   "server/src/node-id-alias.test.ts::app#196 —— 「解析不到 daemon」的两种情况必须给不同的话::delete_node 走同一条判别(两个调用点不能只改一个)": 1,
   "server/src/node-id-alias.test.ts::app#196 —— 「解析不到 daemon」的两种情况必须给不同的话::两种情况的 error 与 message 都不相同": 1,
   "server/src/node-id-alias.test.ts::app#196 —— 「解析不到 daemon」的两种情况必须给不同的话::手工起的节点 → not_daemon_managed,并且**不**建议传 daemon_node_id": 1,
+  "server/src/node-identity-conflict-http.test.ts::#3798 heartbeat cannot hide a drained task stream, including across cached status and ETags": 1,
   "server/src/node-identity-conflict-http.test.ts::#507 two copies of one node (same token, same alias)::a new task reaches exactly one node subscriber (the monitor still sees it)": 1,
   "server/src/node-identity-conflict-http.test.ts::#507 two copies of one node (same token, same alias)::newest connection wins: the older node stream is told why and closed": 1,
   "server/src/node-identity-conflict-http.test.ts::#507 two copies of one node (same token, same alias)::node_identity_conflict reaches the observer stream and /api/stats/sse, with remotes and no token": 1,
@@ -19196,6 +19197,7 @@
   "server/src/node-id-alias.test.ts::app#196 —— 「解析不到 daemon」的两种情况必须给不同的话::delete_node 走同一条判别(两个调用点不能只改一个)",
   "server/src/node-id-alias.test.ts::app#196 —— 「解析不到 daemon」的两种情况必须给不同的话::两种情况的 error 与 message 都不相同",
   "server/src/node-id-alias.test.ts::app#196 —— 「解析不到 daemon」的两种情况必须给不同的话::手工起的节点 → not_daemon_managed,并且**不**建议传 daemon_node_id",
+  "server/src/node-identity-conflict-http.test.ts::#3798 heartbeat cannot hide a drained task stream, including across cached status and ETags",
   "server/src/node-identity-conflict-http.test.ts::#507 two copies of one node (same token, same alias)::a new task reaches exactly one node subscriber (the monitor still sees it)",
   "server/src/node-identity-conflict-http.test.ts::#507 two copies of one node (same token, same alias)::newest connection wins: the older node stream is told why and closed",
   "server/src/node-identity-conflict-http.test.ts::#507 two copies of one node (same token, same alias)::node_identity_conflict reaches the observer stream and /api/stats/sse, with remotes and no token",
@@ -21442,7 +21444,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "238feca77c3944dc8a40981afcbe8dccf8cea910",
+  "commit": "74f06ccedbabcafdae6ed3d39210925c04be5cb1",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

@@ -59,8 +59,8 @@ import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBac
 import { ensureNetworkRulesOnce, readNetworkRules, writeNetworkRules } from "./network-rules.js";
 import { deriveTeamRulesView } from "./team-rules-status.js";
 import { recentNodeIdentityConflicts } from "./node-identity-conflict.js";
-import { daemonUnreachable } from "./daemon-reachability.js";
-import { createSSEStream, createNetworkObserverStream, createUserEventStream, pushEvent, pushNetworkObserverEvent, getSSEStats, PRINTABLE_OBSERVER_KEY_PREFIX, closeUserStreamsInNetwork, getUserPresence, onUserPresenceChange, pushUserEventToNetwork } from "./push.js";
+import { DAEMON_RECONNECT_GRACE_MS, daemonUnreachable } from "./daemon-reachability.js";
+import { createSSEStream, createNetworkObserverStream, createUserEventStream, pushEvent, pushNetworkObserverEvent, getSSEStats, PRINTABLE_OBSERVER_KEY_PREFIX, closeUserStreamsInNetwork, getUserPresence, onUserPresenceChange, pushUserEventToNetwork, taskStreamTimes, taskStreamVersion } from "./push.js";
 import { enterMcpInflight, leaveMcpInflight, getMcpInflightStats } from "./mcp-inflight.js";
 import { eventLoopStats, startEventLoopLagMonitor } from "./event-loop-lag.js";
 import { aliasBaselineRefreshState, refreshAliasBaseline } from "./alias-baseline.js";
@@ -1404,10 +1404,35 @@ const TaskSchema = z.object({
  * `"unreachable"`。少了这一格，「节点说自己不可达」与「Hub 问不到节点」在响应里同形，
  * 而上游可以原样声明那个字面量，所以改名或拆 catch 都不构成判别力。
  */
-function degradedField(networkId: string | null | undefined, alias: string): { degraded?: Array<{ layer: string; label: string; reason: string; origin: "node" | "hub" }> } {
-  const h = readNodeHealth(networkId ?? "default", alias);
-  const layers = degradedLayers(h?.health);
-  return layers.length ? { degraded: layers.map(l => ({ layer: l.layer, label: l.label, reason: l.reason, origin: l.origin })) } : {};
+function degradedField(h: ReturnType<typeof readNodeHealth>, streamDown = false) {
+  const layers: Array<{ layer: string; label: string; reason: string; origin: "node" | "hub" }> =
+    degradedLayers(h?.health).map(({ layer, label, reason, origin }) => ({ layer, label, reason, origin }));
+  // #3798 is display-only. Never feed this observation into the task dispatch guard.
+  if (streamDown) layers.push({ layer: "task_sse", label: "任务通道已断开", reason: "sse_disconnected", origin: "hub" });
+  return layers.length ? { degraded: layers } : {};
+}
+
+// Only expose observations on already-authorized rows. In particular, a node
+// or a legacy alias resolver must not inherit its owner's network telemetry.
+function canSeeTaskStreams(cred: { networkId: string | null; isNodeChild?: boolean; tokenId: string | null } | null, token?: string | null) {
+  return !!cred && !cred.networkId && !cred.isNodeChild && !!token?.startsWith("utok_") && isHumanToken(cred.tokenId);
+}
+
+function taskStreamStatus(networkId: string | null, nodeId: string | null, alias: string | null, status: string | null, now: number, light = false) {
+  if (!networkId || !nodeId || !alias) return null;
+  const s = taskStreamTimes(alias, networkId, nodeId);
+  if (!s) return null; // No evidence for legacy/polling clients or immediately after a Hub restart.
+  const until = !s.connected && s.disconnectedAt !== null && status !== "offline"
+    ? s.disconnectedAt + DAEMON_RECONNECT_GRACE_MS : Infinity;
+  return {
+    down: now >= until,
+    validUntil: until > now ? until : Infinity,
+    fields: light ? undefined : {
+      sse_connected: s.connected,
+      last_sse_connected_at: new Date(s.connectedAt).toISOString(),
+      last_sse_disconnected_at: s.disconnectedAt === null ? null : new Date(s.disconnectedAt).toISOString(),
+    },
+  };
 }
 
 const BroadcastSchema = z.object({
@@ -3692,15 +3717,18 @@ return Bun.serve({
           const rows = db.all<{ node_id: string; alias: string | null; display_name: string | null; owner_user_id: string | null }>(
             "SELECT node_id, alias, display_name, owner_user_id FROM nodes WHERE network_id = ?1 AND owner_user_id IS NOT NULL ORDER BY alias, node_id", netId,
           ).filter((n) => owners.has(n.owner_user_id!));
+          const withStream = canSeeTaskStreams(resolved, token);
           const nodes = rows.map((n) => {
             const session = db.get<{ status: string | null; last_seen_at: string | null }>(
               "SELECT status, last_seen_at FROM sessions WHERE node_id = ?1 AND network_id = ?2 ORDER BY last_seen_at DESC LIMIT 1", n.node_id, netId,
             );
             const h = n.alias ? readNodeHealth(netId, n.alias) : null;
+            const status = session?.status ?? "offline";
+            const stream = withStream ? taskStreamStatus(netId, n.node_id, n.alias, status, Date.now()) : null;
             return {
               node_id: n.node_id, alias: n.alias, display_name: n.display_name, owner_user_id: n.owner_user_id,
-              status: session?.status ?? "offline", last_seen_at: session?.last_seen_at ?? null,
-              health: h?.health ?? null, degraded: degradedLayers(h?.health).map((l) => ({ layer: l.layer, label: l.label, reason: l.reason, origin: l.origin })),
+              status, last_seen_at: session?.last_seen_at ?? null, ...stream?.fields,
+              health: h?.health ?? null, degraded: degradedField(h, stream?.down).degraded ?? [],
             };
           });
           return withCors(req, Response.json({ ok: true, network_id: netId, department_id: deptId, nodes }));
@@ -6849,13 +6877,14 @@ return Bun.serve({
       const aliasResolverRead = statusAliasResolverRead(url.searchParams, requestToken(req), req.headers.get("accept"));
       const isLight = url.searchParams.get("light") === "1" || aliasResolverRead;
       const withNodeId = !!nodeIdFilter || aliasResolverRead;
+      const withStream = !!(restScope.networkId || restScope.networkIds?.length) && canSeeTaskStreams(restAuth, requestToken(req));
       // Only authenticated, network-scoped details include process identities.
       // Visibility belongs in the SQL because the read cache keys on it.
       const accountColumn = restAuth && (restScope.networkId || restScope.networkIds?.length)
         ? "os_user" : "NULL AS os_user";
       const params: any[] = [];
       let sql = isLight
-        ? `SELECT alias, status, agent, task, server, updated_at, network_id${withNodeId ? ", node_id" : ""} FROM sessions WHERE 1=1`
+        ? `SELECT alias, status, agent, task, server, updated_at, network_id${withNodeId || withStream ? ", node_id" : ""} FROM sessions WHERE 1=1`
         : `SELECT ${SESSION_REST_SELECT}, ${accountColumn} FROM sessions WHERE 1=1`;
       sql = addAgentNetworkScope(sql, params, restScope, { alias: "alias", nodeId: "node_id" });
       // `?alias=<name>` narrows to that one agent's rows (same projection, same scope). The app's
@@ -6880,9 +6909,12 @@ return Bun.serve({
       sql += " ORDER BY updated_at DESC";
       // #431 —— 同一份正文不重复算(status-read-cache.ts):键 = 最终 SQL + 参数(含调用者能看到谁)+ 投影;
       // 写 sessions / 健康上报 / 健康过期就失效。正文逐字节等于当场重算(status-read-cache-http.test.ts)。
-      const memoKey = JSON.stringify([sql, params, isLight, withNodeId]);
+      // A reconnect or the end of grace can change degradation without a DB write.
+      const now = Date.now();
+      const memoKey = JSON.stringify([sql, params, isLight, withNodeId, withStream ? taskStreamVersion() : null]);
       const { body: statusBody, etag: statusEtag } = memoStatusBody(memoKey, () => {
       let timeDependent = false;
+      let validUntil = Infinity;
       const rows = db.all<any>(sql, ...params);
       // #500 step 2 — full projection only: queue_depth = open tasks on that node (task-queue-ahead.ts), one query for
       // all rows. The light / alias-resolver projections keep their exact bytes and do not read tasks.
@@ -6975,6 +7007,9 @@ return Bun.serve({
       // derived from the raw `agent` field. Both default to null for old nodes
       // that never reported a model — the dashboard falls back to a placeholder.
       const sessions = rows.map((s: any) => {
+        const stream = withStream ? taskStreamStatus(s.network_id, s.node_id, s.alias, s.status, now, isLight) : null;
+        const observedHealth = readNodeHealth(s.network_id ?? "default", s.alias);
+        if (stream) validUntil = Math.min(validUntil, stream.validUntil);
         if (isLight) {
           return {
             alias: s.alias,
@@ -6992,7 +7027,7 @@ return Bun.serve({
             // #460 — the app's list reads the light projection; a node whose fresh health says a layer is down
             // carries the failing layers here (the same ones dispatch refuses with node_degraded). Absent for every
             // healthy / unknown node, so the response is byte-identical unless something is actually degraded.
-            ...degradedField(s.network_id, s.alias),
+            ...degradedField(observedHealth, stream?.down),
           };
         }
         const externalSchedules = (() => {
@@ -7076,12 +7111,13 @@ return Bun.serve({
           // #448 — latest layered health the node reported (memory-only, 10 min TTL);
           // null = not reported / stale / older agent-node — never "healthy".
           ...(() => {
-            const h = readNodeHealth(s.network_id, s.alias);
+            const h = observedHealth;
             // health_observed_ms_ago 随时间走:带上它的正文不能缓存。
             if (h) timeDependent = true;
             return { health: h?.health ?? null, health_observed_ms_ago: h?.observed_ms_ago ?? null };
           })(),
-          ...degradedField(s.network_id, s.alias),
+          ...stream?.fields,
+          ...degradedField(observedHealth, stream?.down),
           // #6022 — Antigravity weekly & 5h quota snapshot (sanitized; omitted when absent so non-agy / legacy rows stay byte-stable).
           ...(s.node_id && agyQuotaByNode.has(s.node_id) ? { agy_quota: agyQuotaByNode.get(s.node_id)! } : {}),
           // #5937 / #6162 — Codex 5h & weekly quota snapshot (sanitized; omitted when absent so non-codex / legacy rows keep GOLDEN_RESPONSE_KEYS.statusSession).
@@ -7106,8 +7142,8 @@ return Bun.serve({
         else acc.idle++;
         return acc;
       }, { idle: 0, working: 0, offline: 0, total: sessions.length });
-      return { body: JSON.stringify({ ok: true, sessions, summary }), cacheable: !timeDependent };
-      }, Date.now(), { dependsOnTasks: !isLight });
+      return { body: JSON.stringify({ ok: true, sessions, summary }), cacheable: !timeDependent, validUntil };
+      }, now, { dependsOnTasks: !isLight });
       // 强 ETag = 正文哈希;If-None-Match 命中回 304 空体(旧 agent-node 不发,app / dashboard 接上后受益)。
       const statusHeaders: Record<string, string> = { ETag: statusEtag, "Cache-Control": "private, no-cache" };
       if (aliasResolverRead) statusHeaders["X-Status-Projection"] = "alias-resolver";

@@ -86,7 +86,7 @@ export function __setStatusCacheBypassForTest(on: boolean): void { bypass = on; 
 
 export function memoStatusBody(
   key: string,
-  compute: () => { body: string; cacheable: boolean },
+  compute: () => { body: string; cacheable: boolean; validUntil?: number },
   now = Date.now(),
   opts: { dependsOnTasks?: boolean } = {},
 ): { body: string; etag: string; hit: boolean } {
@@ -101,7 +101,7 @@ export function memoStatusBody(
     memo.set(key, hit); // LRU
     return { body: hit.body, etag: hit.etag, hit: true };
   }
-  const { body, cacheable } = compute();
+  const { body, cacheable, validUntil } = compute();
   const etag = etagOf(body);
   // 以算之前的代数入账:算的过程中若有写(改名清理之类),下一次比较就对不上、重算 —— 宁可多算一次也不发旧正文。
   if (!cacheable) {
@@ -110,7 +110,7 @@ export function memoStatusBody(
     return { body, etag, hit: false };
   }
   statusCacheStats.misses++;
-  memo.set(key, { gen, taskGen, healthVer, validUntil: nodeHealthNextExpiryAt(now), body, etag });
+  memo.set(key, { gen, taskGen, healthVer, validUntil: Math.min(nodeHealthNextExpiryAt(now), validUntil ?? Infinity), body, etag });
   while (memo.size > MAX_ENTRIES) memo.delete(memo.keys().next().value as string);
   return { body, etag, hit: false };
 }

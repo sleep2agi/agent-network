@@ -19,7 +19,8 @@
 //
 // 跑法:cd server && COMMHUB_DB=/tmp/x.db bun test src/node-identity-conflict-http.test.ts
 //       PG:COMMHUB_TEST_PG_URL=… COMMHUB_PG_EXPERIMENTAL=1(tests/test2123-hub-postgres-ladder 里注册)
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { DAEMON_RECONNECT_GRACE_MS as GRACE } from "./daemon-reachability.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -117,7 +118,7 @@ beforeAll(async () => {
   process.env.HOST = "127.0.0.1";
   const owner = register(`nic_owner_${stamp}`, "NodeConflictOwner123!", undefined, "seed");
   ownerToken = owner.token!; ownerId = owner.user!.user_id; NET = owner.network_id!;
-  for (const key of ["a", "b", "c", "d", "e"]) {
+  for (const key of ["a", "b", "c", "d", "e", "stream"]) {
     const alias = `nic-${key}-${stamp}`;
     const nodeId = `n_nic_${key}_${stamp}`;
     const minted = createNetworkTokenForNode(ownerId, NET, alias, nodeId);
@@ -134,6 +135,77 @@ afterAll(() => {
   try { server?.stop?.(true); } catch {}
   try { rmSync(dir, { recursive: true, force: true }); } catch {}
 });
+
+test("#3798 heartbeat cannot hide a drained task stream, including across cached status and ETags", async () => {
+  const n = nodes.stream;
+  const path = `/api/status?network_id=${NET}&alias=${n.alias}`;
+  const status = async (light = false, token = ownerToken, tag = "") => {
+    const res = await fetch(base + path + (light ? "&light=1" : ""), {
+      headers: { Authorization: "Bearer " + token, Accept: "application/json",
+        ...(tag ? { "If-None-Match": tag } : {}) },
+    });
+    const body = res.status === 304 ? null : await res.json() as any;
+    return { code: res.status, row: body?.sessions?.[0], tag: res.headers.get("etag")! };
+  };
+  const { taskStreamTimes, hasNodeSubscriber } = await import("./push.js");
+  const monitor = subscribe(`/events/${n.alias}?network_id=${NET}`, ownerToken);
+  const subs = [monitor];
+  try {
+    await monitor.ready;
+    const unknown = await status();
+    expect(unknown.row.alias).toBe(n.alias);
+    expect(unknown.row.sse_connected).toBeUndefined();
+    const a = nodeStream(n);
+    subs.push(a);
+    await a.ready;
+    const live = await status(false, ownerToken, unknown.tag);
+    expect(live.row).toMatchObject({ sse_connected: true, last_sse_disconnected_at: null });
+    expect(Number.isFinite(Date.parse(live.row.last_sse_connected_at))).toBe(true);
+    expect(taskStreamTimes(n.alias, NET, nodes.a.nodeId)).toBeNull();
+    expect(taskStreamTimes(n.alias, NET + "_other", n.nodeId)).toBeNull();
+    const b = nodeStream(n);
+    subs.push(b);
+    await b.ready;
+    await until(() => a.done, "old node connection superseded");
+    expect((await status()).row.last_sse_disconnected_at).toBeNull();
+    b.abort();
+    await until(() => !hasNodeSubscriber(n.alias, NET, n.nodeId), "node stream drain");
+    const drained = await status();
+    expect(drained.row.sse_connected).toBe(false);
+    const lost = Date.parse(drained.row.last_sse_disconnected_at);
+    expect(Number.isFinite(lost)).toBe(true);
+    const clock = spyOn(Date, "now").mockReturnValue(lost + GRACE - 1);
+    try {
+      expect((await reportStatus(n, "idle")).ok).toBe(true);
+      const full = await status(), light = await status(true);
+      expect(full.row.degraded).toBeUndefined();
+      expect(light.row.node_id).toBeUndefined();
+      expect(light.row.sse_connected).toBeUndefined();
+      expect((await status(true, ownerToken, light.tag)).code).toBe(304);
+      clock.mockReturnValue(lost + GRACE);
+      for (const [short, tag] of [[false, full.tag], [true, light.tag]] as const) {
+        const result = await status(short, ownerToken, tag);
+        expect(result.code).toBe(200);
+        expect(result.row.status).toBe("idle");
+        expect(result.row.degraded).toContainEqual({
+          layer: "task_sse", label: "任务通道已断开", reason: "sse_disconnected", origin: "hub",
+        });
+      }
+      const device = await api(n.token, "GET", path + "&full=1");
+      expect(device.body.sessions[0].alias).toBe(n.alias);
+      expect(device.body.sessions[0].sse_connected).toBeUndefined();
+      expect(device.body.sessions[0].degraded).toBeUndefined();
+      const reconnect = nodeStream(n);
+      subs.push(reconnect);
+      await reconnect.ready;
+      const restored = (await status()).row;
+      expect(restored.sse_connected).toBe(true);
+      expect(restored.last_sse_disconnected_at).toBe(drained.row.last_sse_disconnected_at);
+      expect(restored.degraded).toBeUndefined();
+      expect((await status(true)).row.degraded).toBeUndefined();
+    } finally { clock.mockRestore(); }
+  } finally { for (const s of subs) s.abort(); }
+}, 15_000);
 
 describe("#507 two copies of one node (same token, same alias)", () => {
   const subs: Record<string, Sub> = {};
