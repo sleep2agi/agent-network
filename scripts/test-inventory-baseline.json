@@ -5225,6 +5225,8 @@
   "agent-node/src/runtime/opencode-copresence/create-failure-reap.test.ts::#1625 liveLaunchResidue::a shared serve is never residue of this launch; a private serve still is": 1,
   "agent-node/src/runtime/opencode-copresence/create-failure-reap.test.ts::#1625 liveLaunchResidue::no records means nothing provable is alive": 1,
   "agent-node/src/runtime/opencode-copresence/create-failure-reap.test.ts::#1625 liveLaunchResidue::only enumerates records whose pid + start ticks still match": 1,
+  "agent-node/src/runtime/opencode-copresence/darwin-health.test.ts::Darwin launch checks bind owner, start stamp, full config and post-exec session": 1,
+  "agent-node/src/runtime/opencode-copresence/darwin-health.test.ts::an unsuccessful launch explains the cleanup in the existing node log": 1,
   "agent-node/src/runtime/opencode-copresence/inbox-wiring.test.ts::OpenCode copresence CommHub message wiring::message is displayed as a non-replying TUI notification in the fast drain": 1,
   "agent-node/src/runtime/opencode-copresence/inbox-wiring.test.ts::OpenCode copresence CommHub message wiring::network tasks pass their authenticated sender into the shared TUI turn": 1,
   "agent-node/src/runtime/opencode-copresence/inbox-wiring.test.ts::OpenCode copresence CommHub message wiring::new_message SSE uses a non-blocking informational lane": 1,
@@ -15908,6 +15910,8 @@
   "agent-node/src/runtime/opencode-copresence/create-failure-reap.test.ts::#1625 liveLaunchResidue::a shared serve is never residue of this launch; a private serve still is",
   "agent-node/src/runtime/opencode-copresence/create-failure-reap.test.ts::#1625 liveLaunchResidue::no records means nothing provable is alive",
   "agent-node/src/runtime/opencode-copresence/create-failure-reap.test.ts::#1625 liveLaunchResidue::only enumerates records whose pid + start ticks still match",
+  "agent-node/src/runtime/opencode-copresence/darwin-health.test.ts::Darwin launch checks bind owner, start stamp, full config and post-exec session",
+  "agent-node/src/runtime/opencode-copresence/darwin-health.test.ts::an unsuccessful launch explains the cleanup in the existing node log",
   "agent-node/src/runtime/opencode-copresence/inbox-wiring.test.ts::OpenCode copresence CommHub message wiring::message is displayed as a non-replying TUI notification in the fast drain",
   "agent-node/src/runtime/opencode-copresence/inbox-wiring.test.ts::OpenCode copresence CommHub message wiring::network tasks pass their authenticated sender into the shared TUI turn",
   "agent-node/src/runtime/opencode-copresence/inbox-wiring.test.ts::OpenCode copresence CommHub message wiring::new_message SSE uses a non-blocking informational lane",
@@ -21366,7 +21370,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "6a789c75bbada19ac3b660dbc8ac786d61bf0c06",
+  "commit": "0d9f9c2dfb3db39e9ad1e429ea19e2d8574fa3c2",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

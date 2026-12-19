@@ -1,3 +1,5 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 // Runs on the native Windows, macOS and Linux CI jobs: real files, no platform injection
 // except where a test says so.
 import { expect, test } from "bun:test";
@@ -57,3 +59,77 @@ test.skipIf(process.platform === "win32")("POSIX keeps the mode, symlink and ado
   symlinkSync(join(root, "elsewhere.json"), file);
   expect(() => readWorkdirRegistry(root)).toThrow("adopt_registry_unsafe");
 }));
+
+// #3828. Exercise the actual native filesystem and process table with a private child registry.
+async function waitReady(child: ChildProcess) {
+  const ready = await Promise.race([
+    once(child.stdout!, "data").then(([text]) => text.toString().trim()),
+    once(child, "exit").then(() => "exited"),
+  ]);
+  expect(ready).toBe("ready");
+}
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))(
+  "registered child workdir resolves a real bridge, serve and TUI launch on this host",
+  async () => {
+    const { inspectLaunchHealth, LAUNCH_HEALTH_FILE, liveLaunchResidue } = await import("./opencode-copresence/launcher-health");
+    const { renderAttachRecordShell } = await import("./opencode-copresence/attach-tui");
+    const root = mkdtempSync(join(tmpdir(), "child-launch-"));
+    const dir = join(root, "anet 节点");
+    const path = join(dir, "config.json"), attach = join(dir, "opencode-attach.json");
+    const script = join(dir, "attach.sh"), worker = join(dir, "worker.ts");
+    const q = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
+    const generation = "ses_3828";
+    const launchedAt = Date.now();
+    const children: ChildProcess[] = [];
+    const start = (bin: string, args: string[]) => {
+      const child = spawn(bin, args, { stdio: ["pipe", "pipe", "inherit"] });
+      children.push(child);
+      return child;
+    };
+    try {
+      mkdirSync(join(root, ".anet"), { mode: 0o700 });
+      mkdirSync(dir, { mode: 0o700 });
+      recordChildWorkdir(root, "test3828", dir);
+      const registered = childWorkDirFor(root, "test3828");
+      expect(registered).toBe(dir);
+      writeFileSync(path, "{}", { mode: 0o600 });
+      writeFileSync(worker, [
+        'import { publishLaunchHealth } from ' + JSON.stringify(join(import.meta.dir, "opencode-copresence/launcher-health.ts")) + ';',
+        'if (process.argv.includes("--config")) {',
+        '  const child = Bun.spawn(["/bin/cat"], { stdin: "pipe", stdout: "ignore" });',
+        '  publishLaunchHealth(import.meta.dir, "ses_3828", child.pid);',
+        '}',
+        'console.log("ready"); process.stdin.resume();',
+      ].join("\n"));
+      const bridge = start(process.execPath, [worker, "--config", path]);
+      await waitReady(bridge);
+      writeFileSync(script, ["set -eu", ...renderAttachRecordShell(attach, generation),
+        "exec " + q(process.execPath) + " " + q(worker) + " --server http://127.0.0.1:2222 --session " + generation,
+      ].join("\n"));
+      const tui = start("/bin/bash", [script]);
+      await waitReady(tui);
+      expect(inspectLaunchHealth(registered, path, launchedAt)).toEqual({ ok: true, bridgePid: bridge.pid! });
+      const healthPath = join(dir, LAUNCH_HEALTH_FILE);
+      const record = JSON.parse(readFileSync(healthPath, "utf8"));
+      expect(Object.keys(record.bridge).sort()).toEqual(["parent", "pid", "state", "ticks"]);
+      expect(liveLaunchResidue(registered, path).alive.map(e => e.role)).toEqual(["bridge", "serve", "tui"]);
+      writeFileSync(healthPath, JSON.stringify({ ...record, serveOwnership: "shared" }));
+      expect(inspectLaunchHealth(registered, path, launchedAt).ok).toBe(true);
+      expect(liveLaunchResidue(registered, path).alive.map(e => e.role)).toEqual(["bridge", "tui"]);
+      const ui = JSON.parse(readFileSync(attach, "utf8"));
+      writeFileSync(attach, JSON.stringify({ ...ui, startTicks: Number(ui.startTicks) + 1 }));
+      expect(inspectLaunchHealth(registered, path, launchedAt).ok).toBe(false);
+      expect(liveLaunchResidue(registered, path).alive.map(e => e.role)).toEqual(["bridge"]);
+    } finally {
+      for (const child of children) {
+        if (child.exitCode === null && !child.signalCode) {
+          const exited = once(child, "exit");
+          child.kill("SIGKILL");
+          await exited;
+        }
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 10000,
+);

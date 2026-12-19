@@ -53,7 +53,7 @@ import {
 import { replaceOpencodeConfigJson } from "../shared/opencode-preset.js";
 import { readHostSharedOpenCodeServer, withHostOpenCodeV2ClientPath } from "./opencode-shared-server-registry.js";
 import { selectHostSharedOpenCodeForCreate } from "./opencode-host-shared-create.js";
-import { inspectLaunchHealth, liveLaunchResidue, readLiveProcess, successfulLauncherExit, waitForLaunchHealth } from "./opencode-copresence/launcher-health.js";
+import { logLaunchFailure, inspectLaunchHealth, liveLaunchResidue, readLiveProcess, successfulLauncherExit, waitForLaunchHealth } from "./opencode-copresence/launcher-health.js";
 import { copresenceSessionResidue } from "./codex-copresence-session-residue.js";
 import { copresenceTeardownFor } from "./stop-daemon.js";
 import {
@@ -1813,6 +1813,7 @@ export async function handleCreateNodeDoorbell(
     }
     const msg = `OpenCode launcher exit=${ex?.code ?? "unknown"} signal=${ex?.signal ?? "none"}; ${health.ok ? "live generation but unsuccessful launcher" : health.reason}`;
     deps.warn(`[create-node] runtime_capability_check_failed: ${msg}`);
+    logLaunchFailure(childDir, msg);
     // #1625 — 校验失败的那条 return 必须连子进程一起收走,否则 Hub 说失败、盘上还活着。
     // 收尸结果写回 ack:残留(如果有)进 error,让「失败」与磁盘状态一致。
     const reap = await reapFailedOpencodeCreate({
