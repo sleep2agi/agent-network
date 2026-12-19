@@ -25,7 +25,6 @@ tests/qa-hub-18-delivery-semantics/Dockerfile
 tests/qa-hub-19-login-guard/Dockerfile
 tests/qa-node-04-codex-app-server-reply-routing/Dockerfile
 tests/qa-rfc024-config-apply/Dockerfile
-tests/qa-rfc026-create-node/Dockerfile
 tests/qa-rfc027-stop-delete/Dockerfile
 tests/qa-rfc028-provider-probe/Dockerfile
 tests/test-goal-cli/Dockerfile
