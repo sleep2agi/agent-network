@@ -194,6 +194,7 @@ import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js"
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
+import { attachTaskQueues, reportTaskQueue } from "./task-queue-receipt.js";
 import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { readRulesFileResult, RULES_REQUEST_STALE_MS } from "./rules-file-result.js";
 import { clampRulesFileWaitMs, waitForRulesFileResult } from "./rules-file-waiter.js";
@@ -4616,6 +4617,12 @@ return Bun.serve({
           return withCors(req, Response.json(nodePermissionDeniedBody(verdict.reason, label), { status: 403 }));
         }
       }
+    }
+
+    const taskQueueMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/queue$/);
+    if (taskQueueMatch && req.method === "POST") {
+      const auth = resolveRequestAuth(req, { allowQueryToken: false });
+      return withCors(req, await reportTaskQueue(req, taskQueueMatch[1], auth?.tokenId, auth?.networkId));
     }
 
     // #629: only actual user credentials gain lifecycle read metadata. Legacy
@@ -10456,6 +10463,7 @@ return Bun.serve({
         typeof (rawTask as any).network_id === "string" ? (rawTask as any).network_id : null,
         withTaskAttachmentSummary(withBusyElapsed(rawTask as any)),
       );
+      attachTaskQueues([task]);
       const taskNetworkId = typeof task.network_id === "string" ? task.network_id : null;
       const canonicalTarget = task.to_node_id
         ? null
@@ -11293,6 +11301,7 @@ return Bun.serve({
           withTaskAttachmentSummary(withBusyElapsed(row)),
         ),
       );
+      attachTaskQueues(rows);
       // Existing desktop clients implement their one-task detail read as
       // `/api/tasks?task_id=…&limit=1`. Keep broad list responses lean, but
       // enrich that exact-detail shape as well as `/api/tasks/:id`.

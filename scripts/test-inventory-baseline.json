@@ -10415,6 +10415,8 @@
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::7. #6007 POST /api/tasks/:id/stage broadcasts SSE with zero DB writes, strict auth/ACL & terminal rejection": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::8. #6059 pure-memory stageSteps ring buffer: dedup, duration_ms, 24-step cap, TTL & terminal eviction": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::9. #6059 GET /api/tasks & GET /api/tasks/:id overlay in-flight stage_steps with zero extra keys when absent or terminal": 1,
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a verified queue exit may annotate a racing timeout but cannot follow the task into its next delivery": 1,
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::queue receipts are scoped, monotone, private and never manufacture execution evidence": 1,
   "server/src/task-stale-open-http.test.ts::#2322 follow-up: expiry notice counts only open tasks within 24h::old abandoned acked rows on the target are not 'ahead'": 1,
   "server/src/task-stale-open-http.test.ts::#519 at 72h::71h stays open; 73h acked/running → expired with reason + task.stale_expired; no sender notice": 1,
   "server/src/task-stale-open-http.test.ts::#519 at 72h::a late reply to a stale-expired task is rejected as terminal": 1,
@@ -21139,6 +21141,8 @@
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::7. #6007 POST /api/tasks/:id/stage broadcasts SSE with zero DB writes, strict auth/ACL & terminal rejection",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::8. #6059 pure-memory stageSteps ring buffer: dedup, duration_ms, 24-step cap, TTL & terminal eviction",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::9. #6059 GET /api/tasks & GET /api/tasks/:id overlay in-flight stage_steps with zero extra keys when absent or terminal",
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a verified queue exit may annotate a racing timeout but cannot follow the task into its next delivery",
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::queue receipts are scoped, monotone, private and never manufacture execution evidence",
   "server/src/task-stale-open-http.test.ts::#2322 follow-up: expiry notice counts only open tasks within 24h::old abandoned acked rows on the target are not 'ahead'",
   "server/src/task-stale-open-http.test.ts::#519 at 72h::71h stays open; 73h acked/running → expired with reason + task.stale_expired; no sender notice",
   "server/src/task-stale-open-http.test.ts::#519 at 72h::a late reply to a stale-expired task is rejected as terminal",
@@ -21448,7 +21452,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "e34439da4ed8c603a056bbbf1c9665d8210cede1",
+  "commit": "061ef9c2927170281370dc50b8a5e66049fc372e",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
