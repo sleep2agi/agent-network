@@ -26,6 +26,7 @@ import { recoveryStamp, runDaemonRecovery } from "../src/daemon-recover.js";
 import { formatScrubbedEnvLine, scrubInheritedSessionIdentityEnv } from "../src/daemon-inherited-env.js";
 import { dirname, isAbsolute, join, resolve } from "path";
 import { fileURLToPath } from "url";
+import { CLAUDE_LAUNCH_ID, claudeDescendants } from "../src/claude-descendants.js";
 import { homedir, hostname, tmpdir } from "os";
 import { spawn, spawnSync, execSync, execFileSync } from "child_process";
 import { createHash, randomBytes, randomUUID } from "crypto";
@@ -2720,13 +2721,34 @@ async function pickClaudeSession(alias: string, cwd: string = process.cwd()): Pr
 }
 
 let claudeSessionIdSupport: boolean | null = null;
-function claudeSupportsSessionId(): boolean {
-  if (claudeSessionIdSupport !== null) return claudeSessionIdSupport;
+async function reapClaudeChildren(tag: string) {
+  if (process.platform !== "linux" || !process.getuid) return;
   try {
-    const help = execSync("claude --help", { encoding: "utf-8", timeout: 5000 });
+    const scope = claudeDescendants(realEnumerator(), tag, process.pid, process.getuid());
+    if (scope.owned.length && (await reapOwnedGeneration(scope.owned, scope.stillOwned)).length) {
+      console.warn("[anet] Could not confirm all Claude child processes exited.");
+    }
+  } catch {
+    console.warn("[anet] Claude child ownership unavailable. Skipped unverified cleanup.");
+  }
+}
+
+async function claudeSupportsSessionId(): Promise<boolean> {
+  if (claudeSessionIdSupport !== null) return claudeSessionIdSupport;
+  // A probe also executes the external program. Give it a separate lifetime,
+  // including on nonzero exit and timeout. Keep shell lookup for Windows .cmd.
+  const tag = randomUUID();
+  try {
+    const help = process.platform === "linux"
+      ? execFileSync("claude", ["--help"], {
+        encoding: "utf-8", timeout: 5000, env: { ...process.env, [CLAUDE_LAUNCH_ID]: tag },
+      })
+      : execSync("claude --help", { encoding: "utf-8", timeout: 5000 });
     claudeSessionIdSupport = help.includes("--session-id");
   } catch {
     claudeSessionIdSupport = false;
+  } finally {
+    await reapClaudeChildren(tag);
   }
   return claudeSessionIdSupport;
 }
@@ -8713,7 +8735,7 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     }
 
     let launchedWithResume = false;
-    const supportsSessionId = claudeSupportsSessionId();
+    const supportsSessionId = await claudeSupportsSessionId();
     if (!supportsSessionId) {
       console.warn(`[anet] ⚠ Your Claude Code CLI does not advertise --session-id. Upgrade @anthropic-ai/claude-code to avoid first-run resume drift.`);
       claudeArgs.push("--resume", profile.session);
@@ -8750,7 +8772,11 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     }
     await new Promise<void>(async (resolve) => {
       let child: ReturnType<typeof spawn>;
+      const childTag = randomUUID();
       try {
+        // Mark only this Claude spawn. Do not mark helpers, sibling nodes, or
+        // the parent CLI. Nothing on disk or on argv can select another launch.
+        if (process.platform === "linux") env[CLAUDE_LAUNCH_ID] = childTag;
         child = await spawnOwnedNodeChild(nodeId, launchGeneration, () => spawn("claude", claudeArgs, { env, stdio: "inherit" }));
       } catch (error: any) {
         console.error(`[anet] ❌ ${error?.message || error}`);
@@ -8758,8 +8784,12 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
       }
       const pidFile = join(nodesDir(), nodeId, ".pid");
       if (child.pid) writeFileSync(pidFile, String(child.pid));
-      child.on("exit", (code) => {
-        try { rmSync(pidFile, { force: true }); } catch {}
+      child.on("exit", async (code) => {
+        await reapClaudeChildren(childTag);
+        // A concurrent start may have written a replacement pidfile during cleanup.
+        try {
+          if (readFileSync(pidFile, "utf8").trim() === String(child.pid)) rmSync(pidFile, { force: true });
+        } catch {}
         // #486 P0 — only print the "session pinned / saved" success line
         // when claude actually exited cleanly. Old behavior printed it
         // after ANY exit (including error paths where claude died with
@@ -12967,13 +12997,17 @@ function nodeSocketResiduals(profile: Profile): StopResidual[] {
 // The child pidfile is written only after spawn, so converge on the alias-
 // bearing generation. Linux birth ticks are revalidated before every signal;
 // a recycled PID is never signalled.
-async function reapOwnedGeneration(owned: readonly LifecycleProcessIdentity[]): Promise<StopResidual[]> {
+async function reapOwnedGeneration(
+  owned: readonly Pick<LifecycleProcessIdentity, "pid" | "birth">[],
+  stillOwned?: (p: Pick<LifecycleProcessIdentity, "pid" | "birth">) => boolean,
+): Promise<StopResidual[]> {
   const audit = () => owned.map(identity => ({ identity, snapshot: processIdentitySnapshot(identity.pid) }));
   const survivors = () => audit().filter(({ identity, snapshot }) =>
     snapshot.kind === "live" && snapshot.birth === identity.birth).map(x => x.identity);
   const unverifiable = () => audit().filter(({ snapshot }) => snapshot.kind === "unverifiable").map(x => x.identity);
   const signalOwned = (signal: NodeJS.Signals) => {
     for (const identity of owned) {
+      if (stillOwned && !stillOwned(identity)) continue;
       // One authoritative snapshot distinguishes gone/live/unverifiable. A
       // different birth is reuse; null is never compared to null.
       const snapshot = processIdentitySnapshot(identity.pid);
@@ -20634,6 +20668,8 @@ async function doctorCommand() {
 // fixes (process.exit in createInteractiveCommand / dispatch end) didn't
 // help because they don't change the module's top-level await profile.
 async function main() {
+  // A nested anet invocation owns its own children, not the calling Claude's.
+  delete process.env[CLAUDE_LAUNCH_ID];
 // #215 (P0) — universal --help / -h intercept: never let a subcommand's
 // `--help` argv slip into business logic. Without this, `anet token create
 // --help` SIGNS a real token, `anet run --help` STARTS a real SSE listener
