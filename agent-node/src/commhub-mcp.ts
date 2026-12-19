@@ -64,6 +64,10 @@ export async function forwardToCommhub(
   const traceArgs = args && typeof args === "object" && !Array.isArray(args)
     ? args as Record<string, unknown>
     : {};
+  const compactStatus = toolName === "get_all_status" && traceArgs.compact === true;
+  if (compactStatus && (typeof traceArgs.filter_alias !== "string" || !traceArgs.filter_alias.split(",").some(s => s.trim()))) {
+    return { isError: true, content: [{ type: "text", text: JSON.stringify({ ok: false, error: "compact_requires_1_to_10_aliases" }) }] };
+  }
   const traceStartedAt = Date.now();
   const isTaskSend = toolName === "send_task";
   const emitTrace = (status: "sending" | "delivered" | "failed", taskId: string | null, error?: unknown) => {
@@ -151,6 +155,15 @@ export async function forwardToCommhub(
       return finish({ isError: true, content: [{ type: "text", text: `commhub MCP error: ${JSON.stringify(envelope.error).slice(0, 400)}` }] });
     }
     const result = envelope.result;
+    // A legacy Hub can silently ignore unknown flags. Never put that full
+    // roster into a model turn that explicitly requested a small projection.
+    if (compactStatus && !result?.isError) {
+      let body;
+      try { body = JSON.parse(result?.content?.[0]?.text); } catch { /* unsupported envelope */ }
+      if (body?.compact !== true && body?.ok !== false) {
+        return finish({ isError: true, content: [{ type: "text", text: JSON.stringify({ ok: false, error: "compact_status_unsupported" }) }] });
+      }
+    }
     if (result && Array.isArray(result.content)) {
       // Pass commhub's content blocks through verbatim (preserves the
       // existing JSON-stringified payloads from commhub tools).
@@ -301,8 +314,12 @@ export async function createCommhubSdkMcpServer(
       ),
       tool(
         "get_all_status",
-        "Get status of all sessions in the current network (or globally for admin tokens). Use this to see who is online before send_task.",
-        {},
+        "Check up to 10 exact aliases with filter_alias and compact=true. No arguments lists all visible sessions.",
+        {
+          filter_alias: z.string().max(2000).optional().describe("Comma-separated exact aliases"),
+          compact: z.boolean().optional(),
+          network_id: z.string().max(200).optional(),
+        },
         fwd("get_all_status"),
       ),
       tool(

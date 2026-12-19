@@ -78,6 +78,13 @@ const hub = Bun.serve({
       if (body.method === "tools/call") {
         const name = String(body.params?.name || "");
         state.hubTools.push(name);
+        if (name === "get_all_status") {
+          const args = body.params.arguments ?? {};
+          if (args.filter_alias === "legacy" || !args.compact) {
+            return rpcSse(body.id, { ok: true, sessions: [{ alias: "unfiltered" }] });
+          }
+          return rpcSse(body.id, { ok: true, compact: true, args, sessions: [], missing_aliases: ["missing"] });
+        }
         if (name === "get_inbox") return rpcSse(body.id, { ok: true, messages: [] });
         return rpcSse(body.id, { ok: true, tool: name });
       }
@@ -249,6 +256,22 @@ try {
     }
     throw new Error(`EXPECTED_MUTATION_FAILURES (${failures.length})\n- ${failures.join("\n- ")}`);
   }
+
+  const schema = listed.result?.tools.find((t: any) => t.name === "commhub_get_all_status")?.inputSchema.properties;
+  assert(schema?.filter_alias?.type === "string" && schema?.compact?.type === "boolean", "status aliases and compact advertised");
+  const statusCall = async (id: number, args: Record<string, unknown>) => {
+    await sendRpc({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "commhub_get_all_status", arguments: args } });
+    return JSON.parse((await waitForId(id)).result.content[0].text);
+  };
+  const scoped = await statusCall(80, { compact: true, filter_alias: "甲,乙,missing", network_id: "net-test", from_session: "ignored" });
+  assert(scoped.compact === true && scoped.args?.filter_alias === "甲,乙,missing" && scoped.args?.network_id === "net-test"
+    && !("from_session" in scoped.args) && scoped.missing_aliases?.[0] === "missing", "send only scoped status arguments to the Hub");
+  const legacy = await statusCall(81, { compact: true, filter_alias: "legacy" });
+  assert(legacy.ok === false && legacy.error === "compact_status_unsupported" && !legacy.sessions, "old Hub cannot silently flood a compact call");
+  assert((await statusCall(82, {})).sessions?.[0]?.alias === "unfiltered", "no-argument fleet query remains compatible");
+  const count = state.hubTools.length;
+  assert((await statusCall(83, { compact: true, filter_alias: " , " })).ok === false && state.hubTools.length === count,
+    "blank compact filter cannot reach a legacy Hub");
 
   const outboundIds = Array.from({ length: 12 }, (_, i) => 100 + i);
   for (const id of outboundIds) {

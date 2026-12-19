@@ -399,10 +399,14 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "commhub_get_all_status",
-      description: "Get status of all sessions from CommHub.",
+      description: "Check up to 10 exact aliases with filter_alias and compact=true. No arguments lists all visible sessions.",
       inputSchema: {
         type: "object" as const,
-        properties: {},
+        properties: {
+          filter_alias: { type: "string", maxLength: 2000, description: "Comma-separated exact aliases" },
+          compact: { type: "boolean" },
+          network_id: { type: "string", maxLength: 200 },
+        },
       },
     },
     {
@@ -616,7 +620,20 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req: any) => {
   }
 
   if (name === "commhub_get_all_status") {
-    const result = await callCommHub("get_all_status", {});
+    const { filter_alias, compact, network_id } = args ?? {};
+    const fail = (error: string) => ({
+      isError: true, content: [{ type: "text", text: JSON.stringify({ ok: false, error }) }],
+    });
+    // The standalone MCP server uses raw tool arguments. Reject invalid
+    // filters here so a typo cannot become an unfiltered fleet lookup.
+    if ((filter_alias !== undefined && typeof filter_alias !== "string") ||
+        (compact !== undefined && typeof compact !== "boolean") ||
+        (network_id !== undefined && typeof network_id !== "string")) return fail("invalid_status_filter");
+    if (compact && !filter_alias?.split(",").some((s: string) => s.trim())) {
+      return fail("compact_requires_1_to_10_aliases");
+    }
+    const result = await callCommHub("get_all_status", { filter_alias, compact, network_id });
+    if (compact && result?.compact !== true && result?.ok !== false) return fail("compact_status_unsupported");
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 
