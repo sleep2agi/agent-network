@@ -8,6 +8,8 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
   const statuses = [];         // report_status args
   const calls = [];            // tool names in order
   const sent = [];             // send_task/send_message args
+  const uploads = [];          // /api/upload records
+  const desktopMessages = [];  // send_desktop_message args
   const sseClients = new Set();
   let replyFailuresLeft = failReplyTimes;
   let seq = 0;
@@ -31,6 +33,10 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
       return { ok: true, message_id: `m${++seq}` };
     },
     get_all_status: () => ({ ok: true, sessions: [{ alias: "peer-a", status: "idle", agent: "agent-node:claude" }] }),
+    send_desktop_message: (a) => {
+      desktopMessages.push(a);
+      return { ok: true, message_id: `dm${++seq}`, persisted: true, delivered: true };
+    },
   };
 
   const server = createServer(async (req, res) => {
@@ -40,6 +46,29 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
       res.write(`data: ${JSON.stringify({ type: "connected" })}\n\n`);
       sseClients.add(res);
       req.on("close", () => sseClients.delete(res));
+      return;
+    }
+    if (req.method === "POST" && req.url.startsWith("/api/upload")) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      const contentType = String(req.headers["content-type"] ?? "");
+      const boundary = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/);
+      const marker = boundary ? `--${boundary[1] ?? boundary[2]}` : null;
+      if (!marker) { res.writeHead(400).end("missing boundary"); return; }
+      const sections = body.toString("binary").split(marker);
+      const fileSection = sections.find((part) => part.includes('name="file"'));
+      if (!fileSection) { res.writeHead(400).end("missing file"); return; }
+      const headerEnd = fileSection.indexOf("\r\n\r\n");
+      const rawHeaders = fileSection.slice(0, headerEnd);
+      const data = Buffer.from(fileSection.slice(headerEnd + 4).replace(/\r\n$/, ""), "binary");
+      const name = rawHeaders.match(/filename="([^"]*)"/)?.[1] ?? "file";
+      const mime = rawHeaders.match(/Content-Type:\s*([^\r\n]+)/i)?.[1]?.trim() ?? "application/octet-stream";
+      const url = new URL(req.url, "http://fake-hub");
+      const record = { file_id: `f${++seq}`, name, mime, size: data.length, purpose: url.searchParams.get("purpose"), network_id: url.searchParams.get("network_id"), data };
+      uploads.push(record);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, file_id: record.file_id, url: `/api/files/${record.file_id}`, size: record.size, mime: record.mime }));
       return;
     }
     if (req.method === "POST" && req.url === "/mcp") {
@@ -65,7 +94,7 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
   const url = `http://127.0.0.1:${server.address().port}`;
 
   return {
-    url, token, inbox, replies, statuses, calls, sent,
+    url, token, inbox, replies, statuses, calls, sent, uploads, desktopMessages,
     addTask(content, from = "peer-a") {
       const id = `task-${++seq}`;
       inbox.push({ id, type: "task", task_id: id, from_session: from, content, acked: false });
