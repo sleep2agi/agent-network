@@ -3584,6 +3584,9 @@
   "agent-node/src/runtime/codex-app-server/human-priority.test.ts::#730 production CLI dispatcher uses authenticated priority": 1,
   "agent-node/src/runtime/codex-app-server/human-priority.test.ts::#730 production runtime carries authenticated priority on initial and capacity retry": 1,
   "agent-node/src/runtime/codex-app-server/human-priority.test.ts::#730 queue priority does not preempt a row already claimed for Hub validation": 1,
+  "agent-node/src/runtime/codex-app-server/human-priority.test.ts::a start check holds its slot and a deferral cannot block other senders": 1,
+  "agent-node/src/runtime/codex-app-server/human-priority.test.ts::bounded pilot shares eight waiting turns without interrupting the active owner": 1,
+  "agent-node/src/runtime/codex-app-server/human-priority.test.ts::over-limit requests get a single immediate refusal and cannot start later": 1,
   "agent-node/src/runtime/codex-app-server/interactive-queue.test.ts::#730 authenticated human queue default::authenticated human survives 30m, then execution gets its own budget": 1,
   "agent-node/src/runtime/codex-app-server/interactive-queue.test.ts::#730 authenticated human queue default::explicit env applies to human; explicit option still wins": 1,
   "agent-node/src/runtime/codex-app-server/interactive-queue.test.ts::#730 authenticated human queue default::human deadline remains finite at 4h and removes its queued row": 1,
@@ -14327,6 +14330,9 @@
   "agent-node/src/runtime/codex-app-server/human-priority.test.ts::#730 production CLI dispatcher uses authenticated priority",
   "agent-node/src/runtime/codex-app-server/human-priority.test.ts::#730 production runtime carries authenticated priority on initial and capacity retry",
   "agent-node/src/runtime/codex-app-server/human-priority.test.ts::#730 queue priority does not preempt a row already claimed for Hub validation",
+  "agent-node/src/runtime/codex-app-server/human-priority.test.ts::a start check holds its slot and a deferral cannot block other senders",
+  "agent-node/src/runtime/codex-app-server/human-priority.test.ts::bounded pilot shares eight waiting turns without interrupting the active owner",
+  "agent-node/src/runtime/codex-app-server/human-priority.test.ts::over-limit requests get a single immediate refusal and cannot start later",
   "agent-node/src/runtime/codex-app-server/interactive-queue.test.ts::#730 authenticated human queue default::authenticated human survives 30m, then execution gets its own budget",
   "agent-node/src/runtime/codex-app-server/interactive-queue.test.ts::#730 authenticated human queue default::explicit env applies to human; explicit option still wins",
   "agent-node/src/runtime/codex-app-server/interactive-queue.test.ts::#730 authenticated human queue default::human deadline remains finite at 4h and removes its queued row",
@@ -21486,7 +21492,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "75dceb6411faccc4f13eed5d90f5994295fa905f",
+  "commit": "573443b92f75aa93a4e1b503bcf24e17ad550a3b",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

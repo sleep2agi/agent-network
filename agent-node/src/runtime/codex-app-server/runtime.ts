@@ -17,6 +17,7 @@
 // normal CommHub inbox (cli.ts), and replies go back out via the normal
 // CommHub `send_task` — the runtime just returns the final text.
 
+import { QueueAdmissionError } from "./queue-policy";
 import { watchCodexQueue, type QueueReceiptSink } from "./queue-receipt";
 import { spawn, type ChildProcess } from "child_process";
 import { resolveOwnedCodexPolicy, type OwnedCodexFlags } from "./owned-policy";
@@ -274,6 +275,7 @@ export async function openCodexAppServerRuntime(opts: {
   onExit?: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
   /** #5905 — Invoked synchronously right after spawning an owned `codex app-server` child so shutdown can terminate it even during waitWs/bootstrap. */
   onOwnedProcSpawned?: (proc: ChildProcess) => void;
+  boundedQueue?: boolean;
   /** #1930 — see CodexAppServerBridgeOptions.shouldStartQueued. */
   shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean | "defer">;
   /** Dynamic per-turn model / reasoning-effort overrides forwarded to `turn/start`. */
@@ -428,6 +430,7 @@ export async function openCodexAppServerRuntime(opts: {
         ? (threadId) => findCodexRolloutFile(codexSessionsRoot({ ...process.env, CODEX_HOME: opts.codexHome }), threadId) !== null
         : undefined,
       shouldStartQueued: opts.shouldStartQueued,
+      boundedQueue: opts.boundedQueue,
       turnOverrides: opts.getTurnOverrides,
       ownedPolicy,
       ownedFollowUpAdapter: opts.ownedFollowUpAdapter,
@@ -609,6 +612,8 @@ export function codexAppServerThink(
     text: string;
     from?: string;
     timeoutMs?: number;
+    /** A result of our own work is not a new peer request. */
+    terminalReply?: boolean;
     /** FIFO admission deadline, separate from model execution. Explicit option/env wins over audience defaults. */
     queueTimeoutMs?: number;
     /** Set only after isInteractiveDashboardTask verifies Hub-stamped origin; not inferred from alias or steering. */
@@ -808,6 +813,7 @@ export function codexAppServerThink(
               from: opts.from,
               steerIfExternalTurn: opts.steerIfExternalTurn,
               interactiveDashboardTask: opts.interactiveDashboardTask === true,
+              submissionAttempted: true,
             });
             if (settled) return;
             if (submitted.started) armResponseIdleTimer();
@@ -1012,6 +1018,7 @@ export function codexAppServerThink(
         from: opts.from,
         steerIfExternalTurn: opts.steerIfExternalTurn,
         interactiveDashboardTask: opts.interactiveDashboardTask === true,
+        terminalReply: opts.terminalReply === true,
       });
     submission.then((r) => {
         // Compatibility fallback for bridge implementations predating the
@@ -1023,6 +1030,15 @@ export function codexAppServerThink(
         if (!r.started) log(`[codex-app-server] task ${opts.taskId} queued (a turn is in flight)`);
         else if (r.steered) log(`[codex-app-server] task ${opts.taskId} steered into human turn ${r.turnId}`);
       })
-      .catch((e) => failCapacityOrFinish(String(e?.message ?? e)));
+      .catch((e) => {
+        if (e instanceof QueueAdmissionError && !settled) {
+          queueWatch?.refused(e.reason);
+          const message = e.reason === "sender_limit" ? "同一发送人已有两条等待请求" : "普通协作队列已满";
+          finish({ replyText: `codex-app-server 错误: 任务 ${opts.taskId} 未进入队列（${message}），仍未开始`,
+            failed: true, queued: false });
+          return;
+        }
+        failCapacityOrFinish(String(e?.message ?? e));
+      });
   });
 }
