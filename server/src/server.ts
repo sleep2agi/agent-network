@@ -58,6 +58,7 @@ import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBac
 import { ensureNetworkRulesOnce, readNetworkRules, writeNetworkRules } from "./network-rules.js";
 import { deriveTeamRulesView } from "./team-rules-status.js";
 import { recentNodeIdentityConflicts } from "./node-identity-conflict.js";
+import { daemonUnreachable } from "./daemon-reachability.js";
 import { createSSEStream, createNetworkObserverStream, createUserEventStream, pushEvent, pushNetworkObserverEvent, getSSEStats, PRINTABLE_OBSERVER_KEY_PREFIX, closeUserStreamsInNetwork, getUserPresence, onUserPresenceChange, pushUserEventToNetwork } from "./push.js";
 import { enterMcpInflight, leaveMcpInflight, getMcpInflightStats } from "./mcp-inflight.js";
 import { eventLoopStats, startEventLoopLagMonitor } from "./event-loop-lag.js";
@@ -9713,7 +9714,10 @@ return Bun.serve({
           // #1353 Fix ② — only emit the two capability keys when the
           // daemon actually reported them. Undefined vs. false is a
           // real distinction here (see Fix ② comment above).
-          if (typeof canCreate === "boolean") {
+          if (daemonUnreachable({ node_id: r.node_id, network_id: effectiveNetId, alias: r.alias }, canCreate)) {
+            out.can_create_nodes = false;
+            out.create_nodes_blocked_reason = "daemon_unreachable";
+          } else if (typeof canCreate === "boolean") {
             out.can_create_nodes = canCreate;
             // Blocked reason only meaningful when blocked. Some legacy
             // shapes could carry a reason without can_create_nodes=false

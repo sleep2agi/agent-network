@@ -68,7 +68,8 @@ import { db, uuidv4, logTaskEvent, chainReplyToParent, hashToken, generateId, ge
 import { pgUtcTimestamptz } from "./db-adapter.js";
 import { sessionTaskOnDispatch } from "./session-task-on-dispatch.js";
 import { TASK_CONTENT_MAX, sessionTaskPreview } from "./shared/task-content-limit.js";
-import { getSSEStats, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent } from "./push.js";
+import { daemonUnreachable, observeDaemonReport, daemonCreateStatus } from "./daemon-reachability.js";
+import { getSSEStats, hasNodeSubscriber, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent } from "./push.js";
 import { deferOfflineIfAnotherCopyConnected } from "./node-identity-conflict.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
 import { pendingInboxCount } from "./inbox-count.js";
@@ -1821,6 +1822,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             hostname: hn ?? null,
             config_snapshot: cfgSnap ?? null,
           });
+          // #3827: a node-scoped SSE subscription is expected only when
+          // the authenticated caller is the daemon itself (as in GET /events).
+          if ((upserted.result === "inserted" || upserted.result === "updated")
+              && cfgSnap?.role === "host_supervisor" && cfgSnap.daemon_capabilities?.can_create_nodes === true
+              && callerTokenIsNetwork && callerTokenId && effectiveNetId) {
+            const owner = resolveNodeCaller(callerTokenId);
+            if (owner.ok && owner.kind === "node" && owner.nodeId === node_id
+                && owner.networkId === effectiveNetId && owner.alias === effectiveAlias) {
+              observeDaemonReport({ node_id, alias: effectiveAlias, network_id: effectiveNetId },
+                hasNodeSubscriber(effectiveAlias, effectiveNetId, node_id));
+            }
+          }
           if (upserted.result === "refused" && upserted.reason === "identity_mismatch") {
             db.run("UPDATE sessions SET node_id = NULL WHERE resume_id = ?1 AND node_id = ?2", [resume_id, node_id]);
           }
@@ -5941,6 +5954,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     throw e;
   };
 
+  function unreachableReply(daemon_node_id: string) {
+    return { content: [{ type: "text" as const, text: JSON.stringify({
+      ok: false, error: "daemon_unreachable", daemon_node_id,
+      remediation_hint: "The daemon event stream is disconnected. Check the daemon connection to the Hub or select another host.",
+    }) }] };
+  }
+
   // RFC-026 §9.2.1 / #338 PR2 — list_host_supervisors.
   // Surfaces host_supervisor daemons in the caller's network with
   // online flag + declared capabilities. Replaces the prior `node_daemon_`
@@ -6053,6 +6073,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             runtimes_supported: runtimes,
             allowed_secret_keys: secrets,
             host_telemetry: telemetry,
+            ...daemonCreateStatus(r, snapParsed),
             ...sanitizeRuntimeInstallCapability(snapParsed),
             ...sanitizeWindowsRuntimeBoundaryCapabilities(snapParsed),
             ...(workdirRoot ? { default_workdir_root: workdirRoot } : {}),
@@ -6175,11 +6196,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // `can_create_nodes` at all leaves the field UNDEFINED in the
       // snapshot. Do NOT fail-closed on undefined — that would silently
       // start rejecting every daemon on the old (preview.10 through .55
-      // roughly) shape. Only `=== false` gates; `=== true` and `undefined`
-      // both pass through (new-guard-matches-existing-stance).
+      // roughly) shape. Only a local false or a verified prolonged SSE outage
+      // on a capable daemon (#3827) blocks dispatch.
       try {
         const snap = daemon.config_snapshot ? JSON.parse(daemon.config_snapshot) : null;
         const caps = snap?.daemon_capabilities;
+        if (snap?.role === "host_supervisor" && daemonUnreachable(daemon, caps?.can_create_nodes)) {
+          return unreachableReply(daemon_node_id);
+        }
         if (caps && caps.can_create_nodes === false) {
           const reason: string = (typeof caps.create_nodes_blocked_reason === "string"
             && caps.create_nodes_blocked_reason.length > 0)
@@ -6688,6 +6712,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!enforceUserId) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "auth_required" }) }] };
       }
+      // clone_node uses the same daemon and queue. Reject before minting a token.
+      const status = daemonCreateStatus(daemon, daemon.config_snapshot);
+      if (status.create_nodes_blocked_reason === "daemon_unreachable") return unreachableReply(decision.daemonNodeId);
       const childToken = generateNetworkToken();
       const childTokenId = generateId("tok");
       const requestId = newRequestId();

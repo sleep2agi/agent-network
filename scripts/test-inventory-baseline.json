@@ -7380,6 +7380,8 @@
   "server/src/daemon-provider-snapshots.test.ts::secret fields / misleading verification are rejected, never saved in Hub DB": 1,
   "server/src/daemon-provider-snapshots.test.ts::timeout is explicit; late daemon reply cannot overwrite it": 1,
   "server/src/daemon-provider-snapshots.test.ts::write core chain: encrypted Hub request → target daemon CLI → durable replay → public readback": 1,
+  "server/src/daemon-reachability-http.test.ts::#3827 disconnect starts fresh grace, reconnect resets it, identities never cross": 1,
+  "server/src/daemon-reachability-http.test.ts::#3827 live HTTP alone cannot keep a broken daemon selectable or enqueue a create": 1,
   "server/src/daemon-token-owner-http.test.ts::#3275 ack_create_request 的错误信封恰好 {error, ok}": 1,
   "server/src/daemon-token-owner-http.test.ts::all production token issuers explicitly mark the rollout epoch": 1,
   "server/src/daemon-token-owner-http.test.ts::duplicate legacy aliases use bound IDs and an unbound token follows its owner": 1,
@@ -9948,6 +9950,7 @@
   "server/src/session-source-grant.test.ts::source grant binds every authority dimension and claims once across connections and reopen": 1,
   "server/src/session-source-grant.test.ts::source grants refuse unsupported adapters before issuing any SQL": 1,
   "server/src/session-source-grant.test.ts::source grants require affirmative atomic transaction support": 1,
+  "server/src/session-source-issuer.test.ts::#3827 session creation refuses an unreachable daemon even with fresh heartbeats": 1,
   "server/src/session-source-issuer.test.ts::acknowledged adoption is a management relation, not canonical-directory or Server authority": 1,
   "server/src/session-source-issuer.test.ts::actual CLI registration: explicit V2 copresence admits; SDK/V1/unknown/host and foreign scope refuse": 1,
   "server/src/session-source-issuer.test.ts::create_node role rules recheck demotion and do not infer create permission from source ownership": 1,
@@ -18068,6 +18071,8 @@
   "server/src/daemon-provider-snapshots.test.ts::secret fields / misleading verification are rejected, never saved in Hub DB",
   "server/src/daemon-provider-snapshots.test.ts::timeout is explicit; late daemon reply cannot overwrite it",
   "server/src/daemon-provider-snapshots.test.ts::write core chain: encrypted Hub request → target daemon CLI → durable replay → public readback",
+  "server/src/daemon-reachability-http.test.ts::#3827 disconnect starts fresh grace, reconnect resets it, identities never cross",
+  "server/src/daemon-reachability-http.test.ts::#3827 live HTTP alone cannot keep a broken daemon selectable or enqueue a create",
   "server/src/daemon-token-owner-http.test.ts::#3275 ack_create_request 的错误信封恰好 {error, ok}",
   "server/src/daemon-token-owner-http.test.ts::all production token issuers explicitly mark the rollout epoch",
   "server/src/daemon-token-owner-http.test.ts::duplicate legacy aliases use bound IDs and an unbound token follows its owner",
@@ -20636,6 +20641,7 @@
   "server/src/session-source-grant.test.ts::source grant binds every authority dimension and claims once across connections and reopen",
   "server/src/session-source-grant.test.ts::source grants refuse unsupported adapters before issuing any SQL",
   "server/src/session-source-grant.test.ts::source grants require affirmative atomic transaction support",
+  "server/src/session-source-issuer.test.ts::#3827 session creation refuses an unreachable daemon even with fresh heartbeats",
   "server/src/session-source-issuer.test.ts::acknowledged adoption is a management relation, not canonical-directory or Server authority",
   "server/src/session-source-issuer.test.ts::actual CLI registration: explicit V2 copresence admits; SDK/V1/unknown/host and foreign scope refuse",
   "server/src/session-source-issuer.test.ts::create_node role rules recheck demotion and do not infer create permission from source ownership",
@@ -21376,7 +21382,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "683700d7a7c63f625b17e9fb4876e8e9b051659b",
+  "commit": "df3f749d5a817075a0427f63660c427a98f11875",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
