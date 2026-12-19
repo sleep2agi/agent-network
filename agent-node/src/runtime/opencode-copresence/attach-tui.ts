@@ -15,6 +15,7 @@
 // matching unrelated shells.
 
 import { execFileSync } from "child_process";
+import { darwinLaunchSnapshot } from "./darwin-health";
 import { execTmux } from "../../tmux";
 import { tmuxUtf8Args } from "../../tmux-format";
 import {
@@ -216,6 +217,11 @@ export function isAttachRecordAlive(
   }
   // Non-Linux (macOS / BSD / etc.): no /proc startTicks -> fail-closed while PID exists.
   if (!processExists(pid)) return false;
+  if (hasStartTicks && process.platform === "darwin") {
+    const now = darwinLaunchSnapshot(pid);
+    // Unreadable identity must not turn an existing attach into a dead one.
+    if (now && now.ticks !== startTicks) return false;
+  }
   if (opts?.startLstart && process.platform === "darwin") {
     const curLstart = readDarwinLstart(pid);
     if (curLstart !== undefined && curLstart !== opts.startLstart) return false;
@@ -253,7 +259,10 @@ export function renderAttachRecordShell(
   return [
     "umask 077",
     `export ${ATTACH_GEN_ENV}=${q(gen)}`,
-    `__anet_ticks=$( { cut -d')' -f2- /proc/$$/stat 2>/dev/null || true; } | awk '{print $20}' )`,
+    // This stamp survives exec into the TUI. Missing evidence stays null.
+    process.platform === "darwin"
+      ? `__anet_ticks=$(export LC_ALL=C TZ=UTC0; start=$(/bin/ps -p "$$" -o lstart=) && /bin/date -j -u -f '%a %b %e %T %Y' "$start" '+%s' 2>/dev/null || true)`
+      : `__anet_ticks=$( { cut -d')' -f2- /proc/$$/stat 2>/dev/null || true; } | awk '{print $20}' )`,
     `printf ${jsonFmt} "$$" "\${__anet_ticks:-null}" "\${TMUX_PANE:-}" ${q(gen)} > ${q(recordPath)}.tmp-$$ && mv -f ${q(recordPath)}.tmp-$$ ${q(recordPath)}`,
   ];
 }

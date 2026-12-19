@@ -1,0 +1,21 @@
+#3828 – daemon OpenCode launch verification
+
+First change: launch checks on macOS, independent of optional host-shared
+server discovery. No changes to Hub protocol, approval policy or packages.
+
+Run with bun test in agent-node:
+  src/runtime/opencode-copresence/{darwin-health,launcher-health,attach-tui,create-failure-reap}.test.ts
+  src/runtime/{child-workdir-registry-native,create-node-spawnlog-4495,opencode-start-completion,create-node-daemon}.test.ts
+
+Initial isolated Linux run with tmux: 156 passed, 473 assertions, one
+Windows-only case skipped. The native child-workdir test registers a path
+with a space and Chinese text, starts a real bridge fixture with a child,
+runs a shell that execs a TUI fixture, and checks the published records.
+A mismatched start stamp fails; a shared server is never a reaping target.
+The existing native runner also executes that file on macOS.
+
+Darwin process starts are compared at one-second precision. Admission
+also requires matching user, separate live PIDs, bridge config, TUI
+session and owned server parent. No process environments or command lines
+are persisted. This test does not use vendor credentials or claim a real
+model round trip. Borrowed V1 sessions retain their separate contract.

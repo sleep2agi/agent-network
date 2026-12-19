@@ -1,6 +1,7 @@
 // #829: a tmux launcher exits successfully while its runtime remains alive.
-// Linux-only evidence for daemon create, not a general readiness/security API.
-import { constants, openSync, closeSync, fstatSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
+// Local launch evidence for daemon create, not a general readiness/security API.
+import { darwinHealthProbe } from "./darwin-health";
+import { constants, openSync, closeSync, fstatSync, appendFileSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { renameOverExistingSync } from "../../shared/windows-rename-retry";
 import { hasBorrowedV1Intent, inspectBorrowedLaunchHealth } from "../../shared/opencode-borrowed-launch-health";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ export const LAUNCH_HEALTH_FILE = "opencode-launch-health.json";
 export interface LiveProcess { pid: number; ticks: string; parent: number; state: string }
 export function readLiveProcess(pid: number): LiveProcess | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return;
+  if (process.platform === "darwin") return darwinHealthProbe("").process(pid);
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
@@ -32,6 +34,21 @@ function readRecord(path: string): any {
   } finally { closeSync(fd); }
 }
 
+/** Record the fixed launch verdict in the existing private log before reaping. */
+export function logLaunchFailure(dir: string, verdict: string) {
+  let fd: number | undefined;
+  try {
+    fd = openSync(join(dir, "logs", "spawn.log"),
+      constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (st.isFile() && st.nlink === 1 && (!process.getuid || st.uid === process.getuid())) {
+      appendFileSync(fd, "\n[" + new Date().toISOString() + "] OpenCode (" + process.platform +
+        ") check failed before cleanup: " + verdict + "\n");
+    }
+  } catch { /* a missing spawn log cannot change the failure outcome */ }
+  finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* best effort */ } } }
+}
+
 /** No tokens/ports in this record. Stale records alone can never pass. */
 export function publishLaunchHealth(dir: string, generation: string, servePid: number): () => void {
   return publishOpenCodeLaunchHealth(dir, generation, servePid, false);
@@ -42,7 +59,7 @@ export function publishSharedLaunchHealth(dir: string, generation: string, serve
 }
 
 function publishOpenCodeLaunchHealth(dir: string, generation: string, servePid: number, shared: boolean): () => void {
-  if (process.platform !== "linux") return () => {};
+  if (process.platform !== "linux" && process.platform !== "darwin") return () => {};
   const bridge = readLiveProcess(process.pid), serve = readLiveProcess(servePid);
   if (!bridge || !serve || (!shared && serve.parent !== bridge.pid)) throw new Error("OpenCode launch process identity unavailable");
   const record: LaunchHealth = { version: 1, generation, writtenAt: Date.now(), bridge, serve,
@@ -131,10 +148,20 @@ export function liveLaunchResidue(dir: string, configPath: string): LaunchResidu
   try { borrowed = hasBorrowedV1Intent(dir, readRecord(configPath)); } catch { /* no config yet */ }
   if (borrowed) return { borrowed, alive: [] };
   const alive: LaunchResidue["alive"] = [];
+  // A timestamp alone is not ownership. Do not expand Darwin's failed-create
+  // signalling to an unverified PID just because ps can now see it.
+  const darwin = process.platform === "darwin" ? darwinHealthProbe(configPath) : undefined;
   const add = (raw: any, role: "bridge" | "serve" | "tui") => {
     const pid = Number(raw?.pid);
-    const live = Number.isSafeInteger(pid) && pid > 1 ? readLiveProcess(pid) : undefined;
-    if (live && live.ticks === String(raw?.ticks)) alive.push({ pid, role, ticks: live.ticks });
+    if (!Number.isSafeInteger(pid) || pid <= 1) return;
+    const live = darwin ? darwin.process(pid) : readLiveProcess(pid);
+    if (!live || live.ticks !== String(raw?.ticks)) return;
+    if (darwin) {
+      if (role === "bridge" && darwin.argv(pid)[1] !== configPath) return;
+      if (role === "serve" && !alive.some(p => p.role === "bridge" && p.pid === live.parent)) return;
+      if (role === "tui" && classifyTuiArgv(darwin.argv(pid), raw.gen) !== "match") return;
+    }
+    alive.push({ pid, role, ticks: live.ticks });
   };
   try {
     const record = readRecord(join(dir, LAUNCH_HEALTH_FILE));
@@ -143,19 +170,22 @@ export function liveLaunchResidue(dir: string, configPath: string): LaunchResidu
     // hands it to the failed-create reaper, which would stop the server other nodes are using.
     if (record?.serveOwnership !== "shared") add(record?.serve, "serve");
     const attach = readRecord(join(dir, "opencode-attach.json"));
-    add({ pid: attach?.pid, ticks: String(attach?.startTicks) }, "tui");
+    if (!darwin || (attach?.gen && attach.gen === record?.generation)) {
+      add({ pid: attach?.pid, ticks: String(attach?.startTicks), gen: attach?.gen }, "tui");
+    }
   } catch { /* unreadable/missing record: nothing provable */ }
   return { borrowed, alive };
 }
 
 export function inspectLaunchHealth(dir: string, configPath: string, launchedAt: number) {
-  if (process.platform !== "linux") return { ok: false as const, reason: "daemon V2 launch health requires Linux process identity" };
+  if (process.platform !== "linux" && process.platform !== "darwin") return { ok: false as const, reason: "unsupported OpenCode launch platform" };
   try {
     if (hasBorrowedV1Intent(dir,readRecord(configPath))) {
       return inspectBorrowedLaunchHealth(configPath,launchedAt);
     }
     return validateLaunchHealth(readRecord(join(dir, LAUNCH_HEALTH_FILE)),
-      readRecord(join(dir, "opencode-attach.json")), configPath, launchedAt);
+      readRecord(join(dir, "opencode-attach.json")), configPath, launchedAt,
+      process.platform === "darwin" ? darwinHealthProbe(configPath) : procProbe);
   } catch { return { ok: false as const, reason: "missing or unsafe launch/attach record" }; }
 }
 
@@ -175,7 +205,9 @@ export async function waitForLaunchHealth(
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   let health = inspect(dir, configPath, launchedAt);
   while (!health.ok && now() < deadline) {
-    await sleep(Math.min(50, Math.max(0, deadline - now())));
+    // macOS launches bounded ps probes. Do not repeat them at the procfs rate.
+    const step = process.platform === "darwin" && !deps.inspect ? 350 : 50;
+    await sleep(Math.min(step, Math.max(0, deadline - now())));
     health = inspect(dir, configPath, launchedAt);
     if (now() >= deadline) break;
   }
