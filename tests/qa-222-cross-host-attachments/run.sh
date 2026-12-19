@@ -13,6 +13,14 @@
 #   - sweeper purges cache files past TTL
 
 set -uo pipefail
+[[ ${SOURCE_COMMIT:-} =~ ^[0-9a-f]{40}$ && ${RUNSH_BLOB:-} =~ ^[0-9a-f]{40}$ ]] || {
+  echo "FAIL: build with SOURCE_COMMIT and RUNSH_BLOB" >&2
+  exit 1
+}
+actual=$( { printf 'blob %d\0' "$(wc -c < "$0")"; cat "$0"; } | sha1sum | cut -d' ' -f1 )
+[[ "$actual" == "$RUNSH_BLOB" ]] || { echo "FAIL: run.sh blob mismatch" >&2; exit 1; }
+echo "source_commit=$SOURCE_COMMIT runsh_blob=$actual"
+
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/../lib/safe-rm.sh"
@@ -42,8 +50,9 @@ cd /app/server
 PORT="$HUB_PORT" HOST=127.0.0.1 NODE_ENV=test COMMHUB_DB="$HUB_DB" COMMHUB_UPLOADS_DIR="$HUB_UPLOADS" \
   bun run src/index.ts >/tmp/hub-222.log 2>&1 &
 HUB_PID=$!
-for i in {1..60}; do curl -fsS "$HUB_BASE/health" >/dev/null 2>&1 && break; sleep 0.5; done
-curl -fsS "$HUB_BASE/health" >/dev/null && ok "hub /health 200 :$HUB_PORT" || { bad "hub did not start"; tail -30 /tmp/hub-222.log; exit 1; }
+trap 'kill "$HUB_PID" 2>/dev/null || true' EXIT
+curl --retry 12 --retry-connrefused --retry-delay 1 --max-time 3 -fsS "$HUB_BASE/health" >/dev/null 2>&1 \
+  && ok "hub /health 200 :$HUB_PORT" || { bad "hub did not start"; exit 1; }
 
 REG=$(curl -sS -X POST "$HUB_BASE/api/auth/register" -H 'Content-Type: application/json' \
   -d "{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PW\",\"email\":\"a222@test.local\"}")
@@ -67,18 +76,13 @@ STRANGER_UTOK=$(echo "$REG_S" | jq -r .token)
 # ── 1. upload a real file via POST /api/upload ────────────────────
 note "1. POST /api/upload — get a real file_id from the hub"
 PAYLOAD_TEXT="hello from cross-host attachment fetch e2e $(date +%s%N)"
-UPLOAD_RESP=$(curl -sS -X POST "$HUB_BASE/api/upload" \
-  -H "Authorization: Bearer $UTOK" \
-  -F "file=@<(echo -n \"$PAYLOAD_TEXT\");filename=hello.png;type=image/png" \
-  2>&1)
-# fallback: use a real file
 echo -n "$PAYLOAD_TEXT" > /tmp/qa-222-payload.png
 UPLOAD_RESP=$(curl -sS -X POST "$HUB_BASE/api/upload" \
   -H "Authorization: Bearer $UTOK" \
   -F "file=@/tmp/qa-222-payload.png;type=image/png")
 FILE_ID=$(echo "$UPLOAD_RESP" | jq -r .file_id)
 SIZE=$(echo "$UPLOAD_RESP" | jq -r .size)
-[[ -n "$FILE_ID" && "$FILE_ID" != "null" ]] && ok "uploaded file_id=$FILE_ID size=$SIZE" || { bad "upload failed: $UPLOAD_RESP"; exit 1; }
+[[ -n "$FILE_ID" && "$FILE_ID" != "null" ]] && ok "uploaded file_id=$FILE_ID size=$SIZE" || { bad "upload failed"; exit 1; }
 
 # ── 2. agent-side resolveAttachmentToLocalPath — happy path ──────
 note "2. agent fetches via /api/files/<id> with ntok → cache file written"
@@ -91,7 +95,6 @@ FETCH_OUT=$(cd /app/agent-node && bun -e "
     console.log(JSON.stringify(r));
   }).catch(e => { console.error('ERR:', e?.message || e); process.exit(2); });
 " 2>&1 | tail -1)
-echo "    fetch output: $FETCH_OUT"
 FETCH_OK=$(echo "$FETCH_OUT" | jq -r '.ok')
 LOCAL_PATH=$(echo "$FETCH_OUT" | jq -r '.localPath')
 CACHED=$(echo "$FETCH_OUT" | jq -r '.cached')
@@ -99,7 +102,7 @@ BYTES=$(echo "$FETCH_OUT" | jq -r '.bytes')
 if [[ "$FETCH_OK" == "true" ]]; then
   ok "agent fetch returned ok=true (localPath=$LOCAL_PATH cached=$CACHED bytes=$BYTES)"
 else
-  bad "agent fetch failed: $FETCH_OUT"
+  bad "agent fetch failed"
 fi
 [[ -f "$LOCAL_PATH" ]] && ok "cache file exists on disk: $LOCAL_PATH" || bad "cache file missing: $LOCAL_PATH"
 MODE=$(stat -c '%a' "$LOCAL_PATH" 2>/dev/null)
@@ -127,7 +130,23 @@ FETCH_OUT2=$(cd /app/agent-node && bun -e "
   }).catch(e => { console.error('ERR:', e?.message || e); process.exit(2); });
 " 2>&1 | tail -1)
 CACHED2=$(echo "$FETCH_OUT2" | jq -r '.cached and .probes == 1 and .downloads == 0')
-[[ "$CACHED2" == "true" ]] && ok "second fetch cached=true (metadata only)" || bad "expected cached=true, got: $FETCH_OUT2"
+[[ "$CACHED2" == "true" ]] && ok "second fetch cached=true (metadata only)" || bad "expected one metadata read and no repeat download"
+
+# Same length and populated cache, but a conflicting digest must fail closed.
+EXPECTED_SHA=$(sha256sum /tmp/qa-222-payload.png | cut -d' ' -f1)
+HUB_META=$(curl -fsS "$HUB_BASE/api/files/$FILE_ID/direct" -H "Authorization: Bearer $NTOK")
+[[ "$(jq -r .sha256 <<<"$HUB_META")" == "$EXPECTED_SHA" ]] \
+  && ok "authorized metadata matches the uploaded bytes" || bad "wrong Hub digest"
+MISMATCH=$(cd /app/agent-node && bun -e "
+  import { resolveAttachmentToLocalPath } from './src/runtime/fetch-attachment.ts';
+  const result = await resolveAttachmentToLocalPath(
+    { file_id: '$FILE_ID', size: $SIZE, sha256: '0'.repeat(64), name: 'hello.png', mime: 'image/png' },
+    { hubUrl: '$HUB_BASE', authToken: '$NTOK', cacheDir: '$CACHE_DIR' },
+  );
+  console.log(result.ok ? 'unexpected' : result.code);
+")
+[[ "$MISMATCH" == "integrity_failed" ]] && ok "refused conflicting digest on warm cache" \
+  || bad "expected integrity_failed on conflicting digest"
 
 # ── 4. 🔴 size cap — Content-Length pre-check triggers refuse ────
 note "4. size cap pre-check — maxBytes < declared size → size_exceeded"
@@ -235,13 +254,10 @@ SWEEP_OUT=$(cd /app/agent-node && bun -e "
 PURGED=$(echo "$SWEEP_OUT" | jq -r '.purged | length')
 [[ "$PURGED" -ge 1 ]] && ok "sweeper purged ≥1 expired cache file (count=$PURGED, schema $SWEEP_OUT)" \
   || bad "sweeper purged $PURGED (expected ≥1)"
-[[ ! -f "$LOCAL_PATH" ]] && ok "cache file $LOCAL_PATH真删 by sweeper (TTL enforced)" \
+[[ ! -f "$LOCAL_PATH" ]] && ok "cache file removed by sweeper (TTL enforced)" \
   || bad "cache file still present after sweep"
-
-# ── cleanup ──────────────────────────────────────────────────────
-kill "$HUB_PID" 2>/dev/null || true
 
 printf "\n────────────────────────────────────────────\n"
 printf "issue #222 cross-host attachment e2e — PASS=%d FAIL=%d\n" "$PASS" "$FAIL"
 printf "────────────────────────────────────────────\n"
-[[ "$FAIL" -eq 0 ]]
+[[ "$PASS" -eq 24 && "$FAIL" -eq 0 ]]
