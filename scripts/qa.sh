@@ -394,16 +394,20 @@ note "L1 单套件 wait 超时 = ${L1_WAIT_TIMEOUT}s(用 L1_WAIT_TIMEOUT 覆盖)
       #    「唯一需要这条时间线的场合,正是它打不出来的场合」——
       #    那条讲的是整个 job 被 30 分钟天花板 kill,而**每一次单套件失败也是**。
       _rc=0
-      # Resource limits only. A suite may ship tests/$t/docker-run.args
-      # (one flag per line). Mounts, network mode, and privileged stay rejected.
+      # One argument per line. Resource limits, an init process and disabling
+      # networking are opt-in. Validate entire arguments before dockerrun.
       _run_flags=(--rm)
       if [[ -f "tests/$t/docker-run.args" ]]; then
-        while IFS= read -r _flag || [[ -n "${_flag:-}" ]]; do
-          [[ -z "${_flag:-}" || "$_flag" == \#* ]] && continue
-          case "$_flag" in
-            --memory=[0-9]*|--memory-swap=[0-9]*|--cpus=[0-9]*) _run_flags+=("$_flag") ;;
-            *) printf 'bad docker-run.args flag for %s: %s\n' "$t" "$_flag" >&2; exit 1 ;;
-          esac
+        while IFS= read -r _flag || [[ -n "$_flag" ]]; do
+          [[ -z "$_flag" || "$_flag" == \#* ]] && continue
+          if [[ "$_flag" == --init || "$_flag" == --network=none ||
+                "$_flag" =~ ^--memory(-swap)?=[0-9]+[bBkKmMgG]?$ ||
+                "$_flag" =~ ^--cpus=[0-9]+([.][0-9]+)?$ ]]; then
+            _run_flags+=("$_flag")
+          else
+            printf 'bad docker-run.args flag for %s: %s\n' "$t" "$_flag" >&2
+            exit 1
+          fi
         done < "tests/$t/docker-run.args"
       fi
       _qa_run_flags=""
