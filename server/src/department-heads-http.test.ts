@@ -7,7 +7,7 @@
 //   只读组(负责人是 viewer —— 不获得任何东西)
 // 成员:head 在前端,member 在前端一组(拥有节点 node_m),be 在后端,sales 在销售,viewer 在只读组,
 // allMember(task_access='all')在销售。除 allMember 外都是「只看相关任务」(scoped)。
-import { describe, expect, test, beforeAll, afterAll } from "bun:test";
+import { describe, expect, test, beforeAll, afterAll, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -345,6 +345,21 @@ describe("department_id filter and the read-only node list", () => {
     expect(declared.status).toBe("offline");
     expect(typeof declared.last_seen_at).toBe("string");
     expect(declared.last_seen_at.length).toBeGreaterThan(0);
+    const { createSSEStream } = await import("./push.js");
+    const stream = createSSEStream("示例-成员节点", NET, {
+      node: { nodeId: "node_dh_m", instanceId: null, remote: null, userAgent: null },
+    });
+    await stream.body?.cancel();
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 121_000);
+    try {
+      const read = async () => (await dept(U.head.token, "GET", `/${D.fe}/nodes`)).body.nodes[0];
+      expect((await read()).degraded).toEqual([]); // a deliberate stop is not degraded
+      db.run("UPDATE sessions SET status='idle' WHERE resume_id='rid_dept_offline'");
+      const stale = await read();
+      expect(stale.sse_connected).toBe(false);
+      expect(stale.degraded[0].layer).toBe("task_sse");
+      expect((await dept(U.member.token, "GET", `/${D.fe}/nodes`)).status).toBe(403);
+    } finally { clock.mockRestore(); }
     db.run("DELETE FROM sessions WHERE resume_id = 'rid_dept_offline'");
   });
 });

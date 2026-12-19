@@ -112,7 +112,9 @@ curl "http://localhost:9200/api/status?network_id=net_xxx" \
 **节点健康**（Hub `0.9.0-preview.84` 起，见[健康与降级](/guide/codex-copresence#health)）：
 
 - 每行带 `health`（节点最近 10 分钟内上报的分层健康 `{bridge, app_server, tui, model_auth}`，没有或已过期为 `null`；`null` 表示「不知道」，不表示健康）和 `health_observed_ms_ago`（报告的年龄，毫秒）。
-- Hub `0.9.0-preview.86` 起，某一层确知坏了时，这一行再带 `degraded: [{ layer, label, reason }]`（`light=1` 的精简投影里也有）。不降级、不知道时**没有**这个字段，响应与以前逐字节相同。派给带 `degraded` 的节点的新任务会被拒（`node_degraded`，见下面的 `POST /api/task`）。
+- Hub `0.9.0-preview.86` 起，已知故障会出现在 `degraded: [{ layer, label, reason }]`（包括 `light=1`）。无已知故障时省略。节点上报的分层故障可导致新任务被拒（`node_degraded`，见下文 `POST /api/task`）。
+- **任务通道**（#3798）。使用个人账号查看有权访问的网络时，完整状态和部门节点列表可额外返回 `sse_connected`、`last_sse_connected_at`、`last_sse_disconnected_at`。时间用 UTC ISO 8601，尚未观察到断开时最后一项为 `null`。Hub 只在内存中记录节点的任务连接。刚重启、从未观察到连接或记录被淘汰时省略这三个字段，表示未知。
+- 节点仍有心跳，但任务通道断开满 120 秒时，`degraded` 增加 `layer=task_sse`、`reason=sse_disconnected`、`origin=hub` 的提示。重连即清除，已离线的节点不提示。`light=1` 只返回提示。该提示不改变 `status`，也不会单独阻止派单。
 
 **ETag / 304**（Hub `0.9.0-preview.88` 起）：每个响应带强 `ETag`（正文的哈希）和 `Cache-Control: private, no-cache`。请求带上 `If-None-Match: <上次的 ETag>`，数据没变时返回 **304** 空体，客户端沿用上次的正文。桌面 / 手机 app `0.2.194` 起这样读。不带 `If-None-Match` 的旧客户端照旧拿到 200 和完整正文。
 
