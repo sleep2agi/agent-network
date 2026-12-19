@@ -882,6 +882,48 @@ describe("antigravity-acp warm keep-alive (#6005)", () => {
     }
   });
 
+  test("#6444 unmarked 30,405-char k=1 prompt replay throws AgyReplayOnlyError on turn 2 and invalidates warm child", async () => {
+    if (process.platform === "win32") return;
+    const cwd = mkdtempSync(join(tmpdir(), "agy-k1-30405-"));
+    const sessionId = "agy-k1-30405-session";
+    const logFile = join(cwd, "mock.jsonl");
+    const fixture = join(cwd, "history-k1.json");
+    const warmSession = createAgyWarmSessionManager({ idleTtlMs: 60_000 });
+    try {
+      const blob30405 = "【历史汇总】R189-R195 视频生成报告。".repeat(1400).slice(0, 30_405);
+      // handshakeReplayText 为空（无 load 字段），session/prompt 直接吐出未标 isReplay 的 30,405 字历史
+      writeFileSync(fixture, JSON.stringify({
+        chunks: [blob30405.slice(0, 12_000), blob30405.slice(12_000)],
+      }));
+      const live: string[] = [];
+      const opts = {
+        cwd,
+        binary: writeMockAgyBinary(cwd),
+        sessionId,
+        warmSession,
+        env: { MOCK_LOG_FILE: logFile, MOCK_COLD_HISTORY: fixture },
+        onLiveUpdate: (u: Record<string, unknown>) => {
+          if (u.sessionUpdate === "agent_message_chunk") live.push((u.content as { text: string }).text);
+        },
+      };
+
+      // 首轮（无本地历史缓存）：原样记录为 1 条
+      const t1 = await runAgyAcpTurn({ ...opts, prompt: "turn-1" });
+      expect(t1.replyText.length).toBe(30_405);
+      expect(warmSession.hasWarmSession()).toBe(true);
+
+      // 次轮（热复用再次吐出完全相同的 30,405 字且零新内容）：必须抛 AgyReplayOnlyError、零流式旧正文泄漏、立即淘汰热子进程
+      live.length = 0;
+      await expect(runAgyAcpTurn({ ...opts, prompt: "turn-2-ask-video" })).rejects.toBeInstanceOf(AgyReplayOnlyError);
+      expect(live).toHaveLength(0);
+      expect(warmSession.hasWarmSession()).toBe(false);
+    } finally {
+      await warmSession.close("test cleanup");
+      forgetAgySession(sessionId);
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   test("8) AgyReplayOnlyError invalidates warm child immediately so next turn cold-starts fresh", async () => {
     if (process.platform === "win32") return;
     const cwd = mkdtempSync(join(tmpdir(), "agy-warm-replay-only-"));
