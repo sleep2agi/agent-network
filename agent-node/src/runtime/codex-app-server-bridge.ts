@@ -67,11 +67,11 @@ export interface CodexAppServerBridgeOptions {
    * Why this exists: the model can `ack_inbox` a row on the Hub while that
    * row is still waiting here (the model's MCP goes straight to the Hub;
    * agent-node never sees the call). Without this gate the row still runs
-   * one wasted turn when the queue reaches it. The gate is fail-open by
-   * contract: any error or uncertainty must return true — turning a silent
-   * duplicate into a silent drop is the worse defect.
+   * one wasted turn when the queue reaches it. Legacy checks fail open.
+   * An opted-in start grant can return "defer" on uncertainty. Never drop
+   * such a row or pass its body to the runtime until the grant is confirmed.
    */
-  shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean>;
+  shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean | "defer">;
   deferredThreadTimeoutMs?: number;
   /**
    * Deadline for each startup `thread/resume` of a persisted thread. Defaults
@@ -269,6 +269,7 @@ export class CodexAppServerBridge extends EventEmitter {
    * stably rather than error). Drained on turn completion/error.
    */
   private taskQueue: QueuedCodexTask[] = [];
+  private queueRetry?: ReturnType<typeof setTimeout>;
   private draining = false;
   private followUpSettlement = false;
   /** Coalesce watchdog reads so concurrent callers never stampede app-server. */
@@ -932,18 +933,36 @@ export class CodexAppServerBridge extends EventEmitter {
     this.draining = true;
     // #1930 — a queued row may have been acked on the Hub (by the model's own
     // MCP call) while it sat here. Ask before spending a turn on it. Every
-    // failure of the check counts as "start": the check may only ever remove
-    // work it has positively seen to be gone.
+    // exception from the legacy check still counts as "start". A guarded
+    // row explicitly defers on an unknown outcome, retaining its budget.
+    const deferred = new Set<string>();
     while (next && this.shouldStartQueued && !next.followUpAnswer) {
-      let start = true;
+      let start: boolean | "defer" = true;
       try {
         start = await this.shouldStartQueued(next);
       } catch {
         start = true;
       }
+      if (start === "defer") {
+        // This path has not touched the model. Leave the ordinary queue timeout armed.
+        deferred.add(next.taskId);
+        this.enqueueWaitingTask(next);
+        this.emit("drain_deferred", { taskId: next.taskId, error: "queue_claim_pending" });
+        if (this.taskQueue.length && !this.queueRetry) {
+          this.queueRetry = setTimeout(() => {
+            this.queueRetry = undefined;
+            void this.drainQueue();
+          }, 5000);
+          this.queueRetry.unref?.();
+        }
+        const candidate = this.taskQueue.findIndex(task => !deferred.has(task.taskId));
+        next = candidate < 0 ? undefined : this.taskQueue.splice(candidate, 1)[0];
+        continue;
+      }
       if (start) break;
       this.emit("task_skipped", { taskId: next.taskId, reason: "not-pending-on-hub" });
-      next = this.taskQueue.shift();
+      const candidate = this.taskQueue.findIndex(task => !deferred.has(task.taskId));
+      next = candidate < 0 ? undefined : this.taskQueue.splice(candidate, 1)[0];
     }
     if (!next) {
       this.draining = false;
@@ -1719,6 +1738,10 @@ export class CodexAppServerBridge extends EventEmitter {
     const index = this.taskQueue.findIndex((task) => task.taskId === taskId);
     if (index < 0) return false;
     this.taskQueue.splice(index, 1);
+    if (!this.taskQueue.length && this.queueRetry) {
+      clearTimeout(this.queueRetry);
+      this.queueRetry = undefined;
+    }
     this.emit("task_queue_cancelled", { taskId, depth: this.taskQueue.length });
     return true;
   }

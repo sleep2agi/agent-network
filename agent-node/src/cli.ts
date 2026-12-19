@@ -239,7 +239,7 @@ import {
   summarizeLiveStreamEventForRemoteStage,
   summarizePhaseForRemoteStage,
 } from "./task-remote-stage";
-import { postQueueReceipt } from "./runtime/codex-app-server/queue-receipt";
+import { CodexQueueClaims, isProtectedRedelivery, type QueueDecision } from "./runtime/codex-app-server/queue-claim";
 import type { AgentGoal } from "./goals/types";
 import { inspectExplicitDelegation } from "./explicit-delegation";
 import { maskedEnv } from "./secret-mask";
@@ -6886,7 +6886,9 @@ async function processWithCodexAppServer(
       ? async receipt => {
           const inboxId = queuedInboxRowByTask.get(taskId);
           if (!AUTH_TOKEN || !inboxId) return;
-          const status = await postQueueReceipt({ url: COMMHUB_URL, token: AUTH_TOKEN, taskId, inboxId, receipt });
+          const status = await codexQueueClaims.publish(
+            { url: COMMHUB_URL, token: AUTH_TOKEN }, { taskId, inboxId, receipt }, process.env.ANET_CODEX_QUEUE_POLICY === "1",
+          );
           if (status >= 400 && ![404, 405, 501].includes(status)) debug(`[queue] receipt HTTP ${status}`);
         } : undefined,
     log,
@@ -8700,20 +8702,22 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
 // id back to the inbox row that produced it; rows that did not come from the
 // inbox (local / goal tasks) are never in the map and are never gated.
 const queuedInboxRowByTask = new Map<string, string>();
-async function queuedRowStillPendingOnHub(taskId: string): Promise<boolean> {
+const codexQueueClaims = new CodexQueueClaims();
+async function queuedRowStillPendingOnHub(taskId: string): Promise<QueueDecision> {
   const inboxId = queuedInboxRowByTask.get(taskId);
   if (!inboxId) return true;
+  const guard = () => codexQueueClaims.beforeStart({ url: COMMHUB_URL, token: AUTH_TOKEN || "" }, taskId, inboxId);
   let page: unknown;
   try {
     page = parseToolJson(await callCommHub("get_inbox", { alias: ALIAS, limit: QUEUED_ROW_CHECK_LIMIT }, 0));
   } catch {
-    return true;
+    return guard();
   }
   const verdict = decideQueuedRowStart({ inboxId, page, limit: QUEUED_ROW_CHECK_LIMIT });
   if (!verdict.start) {
     log(`[codex-app-server] queued row ${taskId.slice(0, 8)} is no longer pending on hub (${verdict.reason}); dropping it before its turn`);
   }
-  return verdict.start;
+  return verdict.start ? guard() : false;
 }
 
 async function processTask(
@@ -9395,6 +9399,12 @@ async function processInbox() {
           await ackAndRecordConsumed(msg, "terminal");
           return;
         }
+        // Only the enrolling process can start this exact delivery. A fresh
+        // process must neither re-submit nor ACK work with an unknown outcome.
+        if (isProtectedRedelivery(msg)) {
+          debug("[queue] holding protected delivery for confirmation: " + logicalTaskId.slice(0, 8));
+          return;
+        }
       }
       commhubCompensation?.recordLifecycle(logicalTaskId, "delivered");
       const msgMeta = parseTaskMeta(msg);
@@ -9629,6 +9639,7 @@ async function processInbox() {
         selfTaskCircuitBreaker.endSelfTurn(settledTaskId);
       }
       inflightMessageIds.delete(msg.id);
+      codexQueueClaims.release(msg.id);
       queuedInboxRowByTask.delete(settledTaskId);
       taskLocalFileModeByTaskId.delete(settledTaskId);
       // One runtime admission settled: this is a controllable idle boundary
