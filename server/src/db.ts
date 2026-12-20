@@ -2119,6 +2119,12 @@ try { db.exec("ALTER TABLE tasks ADD COLUMN last_activity_at TEXT"); } catch {}
 try { db.exec("ALTER TABLE tasks ADD COLUMN thread_id TEXT"); } catch {}
 try { db.exec("ALTER TABLE tasks ADD COLUMN turn_id TEXT"); } catch {}
 
+// #6515. Range-scan only recently active open tasks even with years of legacy
+// ACKs. The optional execution projection uses this exact partial predicate.
+try { db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_open_activity ON tasks(
+  network_id, coalesce(last_activity_at, consumed_at, runtime_submitted_at, started_at, delivered_at, created_at) DESC, task_id
+) WHERE completed_at IS NULL AND status IN ('created', 'delivered', 'acked', 'running')`); } catch {}
+
 // One bounded queue snapshot per task. Delivery <-> attempt correlation stays private,
 // including on older SELECT * task readers. Retries reserve their own delivery slot.
 db.exec(`

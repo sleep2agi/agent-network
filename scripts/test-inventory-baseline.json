@@ -8858,6 +8858,8 @@
   "server/src/org-live-flow-http.test.ts::#6119 org-live-flow pure helpers & PG dialect compatibility::generated SQL translates cleanly to PostgreSQL with zero SQLite-only dialect functions": 1,
   "server/src/org-live-flow-http.test.ts::#6119 org-live-flow pure helpers & PG dialect compatibility::parseOrgLiveFlowQuery clamps window_minutes/limit, parses ISO/SQLite/epoch since, and rejects bad since": 1,
   "server/src/org-live-flow-http.test.ts::#6119 org-live-flow pure helpers & PG dialect compatibility::summarizeFlowPreview strips newlines, redacts tokens, and truncates safely to <= 90 chars": 1,
+  "server/src/org-live-flow-http.test.ts::#6515 current executions::counts exact starts outside history and event windows, not submissions, ACKs or stale tasks": 1,
+  "server/src/org-live-flow-http.test.ts::#6515 current executions::requires fresh work evidence and a scoped human read, preserving legacy payloads": 1,
   "server/src/package-self-contained.test.ts::shipped server code never imports outside the commhub-server package": 1,
   "server/src/package-version-consistency.test.ts::server package version consistency::package-lock root package version matches package.json": 1,
   "server/src/package-version-consistency.test.ts::server package version consistency::package-lock top-level version matches package.json": 1,
@@ -19620,6 +19622,8 @@
   "server/src/org-live-flow-http.test.ts::#6119 org-live-flow pure helpers & PG dialect compatibility::generated SQL translates cleanly to PostgreSQL with zero SQLite-only dialect functions",
   "server/src/org-live-flow-http.test.ts::#6119 org-live-flow pure helpers & PG dialect compatibility::parseOrgLiveFlowQuery clamps window_minutes/limit, parses ISO/SQLite/epoch since, and rejects bad since",
   "server/src/org-live-flow-http.test.ts::#6119 org-live-flow pure helpers & PG dialect compatibility::summarizeFlowPreview strips newlines, redacts tokens, and truncates safely to <= 90 chars",
+  "server/src/org-live-flow-http.test.ts::#6515 current executions::counts exact starts outside history and event windows, not submissions, ACKs or stale tasks",
+  "server/src/org-live-flow-http.test.ts::#6515 current executions::requires fresh work evidence and a scoped human read, preserving legacy payloads",
   "server/src/package-self-contained.test.ts::shipped server code never imports outside the commhub-server package",
   "server/src/package-version-consistency.test.ts::server package version consistency::package-lock root package version matches package.json",
   "server/src/package-version-consistency.test.ts::server package version consistency::package-lock top-level version matches package.json",
@@ -21524,7 +21528,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "03605b5dbc53e5a1d86a9d5b51bf5b0805ddedad",
+  "commit": "9283994435dd55a1260c13820f1bad4fb0b5b8d0",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
