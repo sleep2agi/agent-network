@@ -85,3 +85,25 @@ export class CodexQueueClaims {
     }
   }
 }
+
+/** After restart a protected task can still be in get_inbox. A finish handler
+ * immediately schedules another drain: do not turn that into a spin loop.
+ * No timer. Recheck on a later ordinary wake, or immediately for a new inbox ID. */
+export class ProtectedRedeliveries {
+  private until = new Map<string, number>();
+
+  hold(inboxId: string, now = Date.now()) {
+    if (inboxId) this.until.set(inboxId, now + 60_000);
+  }
+
+  limit(now = Date.now()) {
+    for (const [id, deadline] of this.until) if (now >= deadline) this.until.delete(id);
+    // Leave the usual 20 places available behind temporarily held rows.
+    return Math.min(100, 20 + this.until.size);
+  }
+
+  ready<T extends { id: string; type?: string; queue_guarded?: unknown }>(rows: T[], now = Date.now()): T[] {
+    if (!this.until.size) return rows;
+    return rows.filter(row => !isProtectedRedelivery(row) || (this.until.get(row.id) ?? 0) <= now);
+  }
+}

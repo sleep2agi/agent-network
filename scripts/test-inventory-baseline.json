@@ -3641,6 +3641,7 @@
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::submitTask rejecting after the row is enqueued is traced": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::the row is reported as still-executable only when it had already left FIFO": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::🔴 CONTROL — a queued row whose call never reported a terminal is left alone": 1,
+  "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::a protected restart replay cannot repeatedly wake its own drain or hide a new delivery": 1,
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::404 after enrollment, expired budgets and a concurrent release cannot grant execution": 1,
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::explicitly closed and a lost race are distinct": 1,
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::first receipt lost, re-registers before claiming without switching tickets": 1,
@@ -14397,6 +14398,7 @@
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::submitTask rejecting after the row is enqueued is traced",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::the row is reported as still-executable only when it had already left FIFO",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::🔴 CONTROL — a queued row whose call never reported a terminal is left alone",
+  "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::a protected restart replay cannot repeatedly wake its own drain or hide a new delivery",
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::404 after enrollment, expired budgets and a concurrent release cannot grant execution",
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::explicitly closed and a lost race are distinct",
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::first receipt lost, re-registers before claiming without switching tickets",
@@ -21512,7 +21514,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "573443b92f75aa93a4e1b503bcf24e17ad550a3b",
+  "commit": "c6209e3fc834b37916f2a696ebd8ef1fc2aca8a5",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
