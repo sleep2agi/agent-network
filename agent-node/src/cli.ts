@@ -9743,7 +9743,9 @@ async function processControlInstruction(msg: any): Promise<void> {
       typeof ctrlMeta?.target_task_id === "string" && ctrlMeta.target_task_id.trim()
         ? ctrlMeta.target_task_id.trim()
         : undefined;
-    const out = await executeTurnInterrupt("interrupt", targetTaskId ? { taskId: targetTaskId } : undefined);
+    const out = targetTaskId
+      ? await executeTurnInterrupt("interrupt", { taskId: targetTaskId })
+      : await executeTurnInterrupt("interrupt");
     log(`[control] interrupt → ${JSON.stringify(out)}`);
     handledControlIds.add(msg.id);
     try {
