@@ -416,6 +416,14 @@ import { createInboxDrainLane, drainInboxBatch } from "./runtime/inbox-drain-lan
 import { dispatchV2Batch } from "./runtime/opencode-copresence/v2-progress";
 import { createDeliveryAckTracker, deliveryAckKey, isBenignAckRejection } from "./runtime/inbox-ack";
 import { progressTarget, readProgress } from "./runtime/codex-app-server/progress-query";
+import {
+  defaultVerifierPrompt,
+  MultiSessionStudio,
+  parseVerifierJsonReply,
+  resolveMultiSessionConfig,
+  toWireQueueReceipt,
+  type MultiSessionStudioConfig,
+} from "./runtime/multi-session-studio";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -3714,6 +3722,20 @@ const codexProgressDispatcher = createDetachedInboxDispatcher<any>({
   maxConcurrent: 1,
   key: message => String(message.id),
   onError: () => warn("[queue] progress delivery deferred"),
+  onSettled: scheduleWorkInboxDrain,
+});
+
+// #6507 — Detached admission lane used ONLY when `flags.experimentalMultiSession` is
+// explicitly enabled on an ACP experiment node. Inert by default.
+const multiSessionInboxDispatcher = createDetachedInboxDispatcher<any>({
+  maxConcurrent: CODEX_INBOX_MAX_CONCURRENT,
+  reservedPrioritySlots: Math.min(1, CODEX_INBOX_MAX_CONCURRENT - 1),
+  prioritize: isInteractiveDashboardTask,
+  key: (message) => String(message.id),
+  onError: (cause) => {
+    const detachedError = cause as any;
+    warn(`detached multi-session inbox row failed: ${detachedError?.message || detachedError}`);
+  },
   onSettled: scheduleWorkInboxDrain,
 });
 
@@ -8558,6 +8580,136 @@ let thinkQueue = Promise.resolve();
 // drain would chain onto a new thinkQueue, the drain's race awaits the
 // OLD thinkQueue ref, and the new task is killed by exit(75) mid-flight.
 let configApplyDraining = false;
+const activeStudioDispatches = new Set<Promise<unknown>>();
+const studioPrimaryCallers = new Map<string, (nextPrompt: string, sender: string) => Promise<string>>();
+let nodeMultiSessionStudio: { key: string; studio: MultiSessionStudio } | null = null;
+
+function isLiveMultiSessionStudioActive(): boolean {
+  if (isDaemonPureProgramNode(fileConfig.role)) return false;
+  const supportedAcp =
+    RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp" && !GROK_COPRESENCE);
+  if (!supportedAcp) return false;
+  return resolveMultiSessionConfig(fileConfig.flags).enabled;
+}
+
+async function runIsolatedStudioShortSession(opts: {
+  prompt: string;
+  from: string;
+  cwd: string;
+}): Promise<string> {
+  const { buildGrokMcpServers } = await import("./goals/loops-grok-wire");
+  const mcpServers = buildGrokMcpServers({
+    commhubUrl: COMMHUB_URL,
+    alias: ALIAS,
+    authToken: AUTH_TOKEN || undefined,
+    ...(RUNTIME === "grok" ? { loopsUrl: process.env.LOOPS_MCP_URL, loopsToken: process.env.LOOPS_MCP_TOKEN } : {}),
+    ...ACP_UPLOAD_MCP_ENTRY,
+    nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+    nodeId: NODE_ID || undefined,
+    projectDir: opts.cwd,
+    uploadRoots: extractConfiguredUploadRoots(fileConfig, process.env),
+  });
+  if (RUNTIME === "antigravity") {
+    const { runAgyAcpTurn } = await import("./runtime/antigravity-acp/runtime");
+    const res = await runAgyAcpTurn({
+      prompt: buildGrokCommhubPrompt(opts.prompt, opts.from),
+      cwd: opts.cwd,
+      sessionId: undefined,
+      warmSession: undefined,
+      model: MODEL || undefined,
+      mcpServers,
+      timeoutMs: resolveAcpIdleTimeout({
+        envValue: process.env.ACP_IDLE_TIMEOUT_MS,
+        flagValue: fileConfig.flags?.acpIdleTimeoutMs,
+        legacyEnvValue: process.env.GROK_ACP_TIMEOUT_MS,
+        legacyFlagValue: fileConfig.flags?.grokAcpTimeoutMs,
+        defaultMs: 900_000,
+      }).valueMs,
+    });
+    return res.replyText;
+  }
+  const { runGrokAcpTurn } = await import("./runtime/grok-build-acp/runtime");
+  const res = await runGrokAcpTurn({
+    prompt: buildGrokCommhubPrompt(opts.prompt, opts.from),
+    binary: resolveGrokBinaryForNode(),
+    cwd: opts.cwd,
+    permissions: grokPermissions,
+    sessionId: undefined,
+    warmSession: undefined,
+    model: MODEL || undefined,
+    mcpServers,
+    timeoutMs: resolveAcpIdleTimeout({
+      envValue: process.env.ACP_IDLE_TIMEOUT_MS,
+      flagValue: fileConfig.flags?.acpIdleTimeoutMs,
+      legacyEnvValue: process.env.GROK_ACP_TIMEOUT_MS,
+      legacyFlagValue: fileConfig.flags?.grokAcpTimeoutMs,
+      defaultMs: 300_000,
+    }).valueMs,
+    handshakeTimeoutMs: GROK_HANDSHAKE_TIMEOUT_MS,
+  });
+  return sanitizeGrokCommhubLeak(res.replyText.trim() || "（无回复）");
+}
+
+function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): MultiSessionStudio {
+  const key = JSON.stringify(cfg);
+  if (nodeMultiSessionStudio && nodeMultiSessionStudio.key === key) {
+    return nodeMultiSessionStudio.studio;
+  }
+  const studio = new MultiSessionStudio({
+    nodeAlias: ALIAS,
+    nodeId: NODE_ID || null,
+    networkId: () => currentNetworkId(),
+    sourceDir: process.cwd(),
+    config: cfg,
+    knownSecrets: [AUTH_TOKEN, fileConfig.token, globalConfig.token],
+    shouldStartQueued: (task) => queuedRowStillPendingOnHub(task.taskId),
+    lookupHubTask: async (id) => {
+      const data = parseToolJson(await callCommHub("get_task", { task_id: id }, 0));
+      return data?.ok === true ? data.task : undefined;
+    },
+    runPrimaryWorker: async (input) => {
+      const promptWithRepair = input.repairRound > 0 && input.verifierIssues?.length
+        ? `${input.prompt}\n\n[独立质检打回自修 round=${input.repairRound}]\n${input.verifierIssues.map((x, i) => `${i + 1}. ${x}`).join("\n")}`
+        : input.prompt;
+      const caller = studioPrimaryCallers.get(input.taskId);
+      if (!caller) {
+        throw new Error(`missing primary turn binding for task ${input.taskId}`);
+      }
+      const replyText = await caller(promptWithRepair, input.from);
+      return { replyText };
+    },
+    runEphemeralWorker: async (input) => {
+      const repairBlock = input.repairRound > 0 && input.verifierIssues?.length
+        ? `\n\n[独立质检打回自修 round=${input.repairRound}]\n${input.verifierIssues.map((x, i) => `${i + 1}. ${x}`).join("\n")}`
+        : "";
+      const composed = `${input.ledger.text}\n\n${input.prompt}${repairBlock}`;
+      const replyText = await runIsolatedStudioShortSession({
+        prompt: composed,
+        from: input.from,
+        cwd: input.workDir,
+      });
+      return { replyText };
+    },
+    runVerifier: async (input) => {
+      const raw = await runIsolatedStudioShortSession({
+        prompt: defaultVerifierPrompt(input),
+        from: ALIAS,
+        cwd: input.workDir,
+      });
+      return parseVerifierJsonReply(raw);
+    },
+    runReadOnlyConsult: async (input) => {
+      const replyText = await runIsolatedStudioShortSession({
+        prompt: `${input.ledger.text}\n\n${input.prompt}`,
+        from: input.from,
+        cwd: input.workDir,
+      });
+      return { replyText };
+    },
+  });
+  nodeMultiSessionStudio = { key, studio };
+  return studio;
+}
 
 function think(
   task: string,
@@ -8642,6 +8794,60 @@ function think(
         if (stopTurn) activeStopTurns.delete(stopTurn);
         decrementInFlight();
       });
+  }
+  if (isLiveMultiSessionStudioActive()) {
+    const studioCfg = resolveMultiSessionConfig(fileConfig.flags);
+    const studio = getOrCreateNodeMultiSessionStudio(studioCfg);
+    const studioTaskId = taskId || `local-${crypto.randomUUID()}`;
+    studioPrimaryCallers.set(studioTaskId, (nextPrompt, sender) => {
+      const runSlot1 = async () => {
+        task = nextPrompt;
+        from = sender;
+        return run();
+      };
+      const queued = thinkQueue.then(runSlot1, runSlot1);
+      thinkQueue = queued.then(() => {}, () => {});
+      return queued;
+    });
+    const inboxId = taskId ? queuedInboxRowByTask.get(taskId) : undefined;
+    const dispatchPromise = studio
+      .dispatch({
+        taskId: studioTaskId,
+        inboxId,
+        from,
+        text: task,
+        interactiveDashboardTask: steerIfExternalTurn,
+        onStage: (update) => evidence?.reportStage?.(update),
+        onQueueReceipt:
+          taskId && trackReceipt
+            ? async (receipt) => {
+                const rowId = queuedInboxRowByTask.get(taskId);
+                if (!AUTH_TOKEN || !rowId) return;
+                const status = await codexQueueClaims.publish(
+                  { url: COMMHUB_URL, token: AUTH_TOKEN },
+                  { taskId, inboxId: rowId, receipt: toWireQueueReceipt(receipt) },
+                  true,
+                );
+                if (status >= 400 && ![404, 405, 501].includes(status)) {
+                  debug(`[multi-session] queue receipt HTTP ${status}`);
+                }
+              }
+            : undefined,
+      })
+      .then((outcome) => {
+        if (outcome.skipped) {
+          throw Object.assign(new Error("排队任务已在 Hub 终态或取消，跳过执行。"), { code: "codex_task_skipped" });
+        }
+        if (outcome.failed) {
+          throw new Error(outcome.replyText);
+        }
+        return outcome.replyText;
+      });
+    activeStudioDispatches.add(dispatchPromise);
+    return dispatchPromise.finally(() => {
+      studioPrimaryCallers.delete(studioTaskId);
+      activeStudioDispatches.delete(dispatchPromise);
+    });
   }
   const next = thinkQueue.then(run, run);
   thinkQueue = next.then(() => {}, () => {});
@@ -9353,8 +9559,10 @@ async function processInbox() {
     v2AdmissionNote = undefined;
     return;
   }
-  const progressEnabled = RUNTIME === "codex-app-server" &&
-    process.env.ANET_CODEX_QUEUE_POLICY === "1" && !isDaemonPureProgramNode(fileConfig.role);
+  const multiSessionActive = isLiveMultiSessionStudioActive();
+  const progressEnabled =
+    ((RUNTIME === "codex-app-server" && process.env.ANET_CODEX_QUEUE_POLICY === "1") || multiSessionActive) &&
+    !isDaemonPureProgramNode(fileConfig.role);
   const progressFor = (row: any) => progressEnabled && row.from_session && row.from_session !== ALIAS &&
     !isIMBridgeMessage(row) ? progressTarget(row) : null;
   const processInboxMessage = async (msg: any) => {
@@ -9740,6 +9948,17 @@ async function processInbox() {
       }, 5000);
     }, () => sseSupersede.inboxSuspended);
     if (!deferred) v2AdmissionNote = undefined;
+    return;
+  }
+  if (multiSessionActive) {
+    const queries = messages.filter(progressFor);
+    if (queries.length) codexProgressDispatcher.submit(queries, processInboxMessage);
+    const dispatch = queries.length
+      ? multiSessionInboxDispatcher.submit(messages.filter((m: any) => !progressFor(m)), processInboxMessage)
+      : multiSessionInboxDispatcher.submit(messages, processInboxMessage);
+    if (dispatch.queued > 0) {
+      debug(`multi-session inbox admission: active=${dispatch.active}, queued=${dispatch.queued}`);
+    }
     return;
   }
   await dispatchInboxBatch(messages, processInboxMessage);
@@ -10539,7 +10758,7 @@ async function drainInFlightThink(hardCapMs = 60_000): Promise<void> {
   const start = Date.now();
   try {
     await Promise.race([
-      thinkQueue,
+      Promise.all([thinkQueue, ...activeStudioDispatches]),
       new Promise<void>((r) => setTimeout(r, hardCapMs)),
     ]);
   } catch {
