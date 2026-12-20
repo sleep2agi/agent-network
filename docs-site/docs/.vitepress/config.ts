@@ -35,7 +35,7 @@ export default withMermaid(defineConfig({
   // 同时支持使用自定义布局的中英文首页。
   async transformPageData(pageData) {
     const fm = pageData.frontmatter
-    if (/^(en\/)?download\.md$/.test(pageData.relativePath)) {
+    if (/^(en\/)?(download|tour)\.md$/.test(pageData.relativePath)) {
       downloadSnapshot ??= checkDownloadMirrors(catalogFromManifest(fallback))
       fm.downloadCatalog = await downloadSnapshot
     }
@@ -120,6 +120,7 @@ export default withMermaid(defineConfig({
         darkModeSwitchLabel: '外观',
         skipToContentLabel: '跳至正文',
         nav: [
+          { text: '在线体验', link: '/tour' },
           { text: '下载', link: '/download' },
           { text: '文档', link: '/guide/getting-started', activeMatch: '^/(guide|deploy|concepts|troubleshooting)' },
           { text: 'API', link: '/api/mcp-tools', activeMatch: '^/api/' },
@@ -218,6 +219,7 @@ export default withMermaid(defineConfig({
       description: 'Local-first Multi-Agent Collaboration — Apache 2.0 open source, self-hosted',
       themeConfig: {
         nav: [
+          { text: 'Interactive Tour', link: '/en/tour' },
           { text: 'Download', link: '/en/download' },
           { text: 'Docs', link: '/en/guide/getting-started', activeMatch: '^/en/(guide|deploy|concepts|troubleshooting)' },
           { text: 'API', link: '/en/api/mcp-tools', activeMatch: '^/en/api/' },

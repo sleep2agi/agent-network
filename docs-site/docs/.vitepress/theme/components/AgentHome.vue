@@ -170,7 +170,7 @@ function tryDemo() {
           <p>{{ frontmatter.hero.tagline }}</p>
           <div class="choices">
             <a class="solid" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
-            <button class="outline" @click="tryDemo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('体验工作台', 'Try the demo') }}</button>
+            <a class="outline" :href="url('/tour')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('在线模拟体验', 'Interactive Tour') }}</a>
           </div>
           <div class="more"><a :href="url('/guide/getting-started')">{{ tr('第一次用？从这里开始', 'New here? Start here') }} →</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
         </div>
@@ -511,7 +511,7 @@ h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;bac
 .outline:hover{background:var(--vp-c-brand-soft);border-color:var(--vp-c-brand-1)}
 .choices .solid:hover{transform:translateY(-2px);box-shadow:0 6px 24px -4px #1261dfad}
 .more{gap:24px;margin-top:24px;font-size:14px;color:var(--dim)}
-.network a:not(.solid):hover{text-decoration:underline;text-underline-offset:4px}
+.network a:not(.solid, .outline):hover{text-decoration:underline;text-underline-offset:4px}
 .pitch .more a:hover{color:var(--headline)}
 .scenario{min-width:0;isolation:isolate}
 .map {

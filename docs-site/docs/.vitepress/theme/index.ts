@@ -6,6 +6,7 @@ import HomeRuntimes from './components/HomeRuntimes.vue'
 import HeroInteractiveDemo from './components/HeroInteractiveDemo.vue'
 import HomeComparison from './components/HomeComparison.vue'
 import EnterprisePage from './components/EnterprisePage.vue'
+import InteractiveTourPage from './components/InteractiveTourPage.vue'
 import './custom.css'
 import './reading.css'
 
@@ -19,5 +20,6 @@ export default {
     app.component('HeroInteractiveDemo', HeroInteractiveDemo)
     app.component('HomeComparison', HomeComparison)
     app.component('EnterprisePage', EnterprisePage)
+    app.component('InteractiveTourPage', InteractiveTourPage)
   },
 }
