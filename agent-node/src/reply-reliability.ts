@@ -42,6 +42,7 @@ import {
   type CredentialRedactionOptions,
   type CredentialRedactor,
 } from "./credential-redaction";
+import type { ReplyAttachment } from "./runtime/reply-file-links";
 
 export class CommHubError extends Error {
   code?: number | string;
@@ -172,6 +173,8 @@ export type PendingReply = {
   lastTryAt?: number;
   lastError?: string;
   attempts: number;
+  /** Durable outbound attachment descriptors (e.g. relocated Slot 2+ local_only files) replayed on retry drain. */
+  attachments?: ReplyAttachment[];
 };
 
 export interface PendingReplyQueueOptions extends CredentialRedactionOptions {

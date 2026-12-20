@@ -29,7 +29,7 @@ import { MODEL_SWITCH_DEADLINE_MS, withDeadlineMs } from "./runtime/deadline.js"
 import { applyVariantConfig } from "./runtime/opencode-copresence/variant-config-apply.js";
 import { persistVariantToConfig, shouldPersistVariant, startupVariantPlan } from "./runtime/opencode-copresence/variant-persist.js";
 import { createPromptTracker } from "./shared/interactive-prompt.js";
-import { cancelActiveAcpTurn, type ActiveAcpTurnSelector } from "./runtime/acp-runner/active-turn";
+import { cancelActiveAcpTurn, getActiveAcpTurn, type ActiveAcpTurnSelector } from "./runtime/acp-runner/active-turn";
 import { createControlLane, createHandledIds } from "./control-lane";
 import { assertPrivateFile } from "./shared/private-file";
 import { exemptLoopbackFromProxy } from "./shared/loopback-no-proxy";
@@ -3686,9 +3686,19 @@ async function drainPendingReplies(): Promise<void> {
   if (!items.length) return;
   debug(`pending-replies: draining ${items.length} entry/ies`);
   const { delivered, dropped, requeued } = await pendingReplies.drain(async (entry) => {
-    await sendReply(entry.to, entry.text, entry.taskId, entry.failed);
-    if (entry.taskId) turnReceiptLedger?.remove(entry.taskId);
-    log(`pending-replies: re-delivered to ${entry.to}${entry.taskId ? ` (task ${entry.taskId.slice(0, 8)})` : ""} after ${entry.attempts + 1} attempt(s)`);
+    const hydrateStaged = Boolean(entry.taskId && entry.attachments?.length && !preStagedAttachmentsByTaskId.has(entry.taskId));
+    if (hydrateStaged && entry.taskId && entry.attachments?.length) {
+      preStagedAttachmentsByTaskId.set(entry.taskId, entry.attachments);
+    }
+    try {
+      await sendReply(entry.to, entry.text, entry.taskId, entry.failed);
+      if (entry.taskId) turnReceiptLedger?.remove(entry.taskId);
+      log(`pending-replies: re-delivered to ${entry.to}${entry.taskId ? ` (task ${entry.taskId.slice(0, 8)})` : ""} after ${entry.attempts + 1} attempt(s)`);
+    } finally {
+      if (hydrateStaged && entry.taskId) {
+        preStagedAttachmentsByTaskId.delete(entry.taskId);
+      }
+    }
   });
   if (dropped > 0) warn(`pending-replies: dropped ${dropped} entry/ies — server-side app-level rejection`);
   if (requeued > 0) debug(`pending-replies: ${requeued} still queued for next drain`);
@@ -8729,6 +8739,9 @@ async function runIsolatedStudioShortSession(opts: {
         defaultMs: 900_000,
       }).valueMs,
     });
+    if (res.stopReason === "cancelled") {
+      throw new AcpTurnCancelledError(res.replyText);
+    }
     return { replyText: res.replyText, sessionId: res.sessionId };
   }
   const { runGrokAcpTurn } = await import("./runtime/grok-build-acp/runtime");
@@ -8756,6 +8769,9 @@ async function runIsolatedStudioShortSession(opts: {
     }).valueMs,
     handshakeTimeoutMs: GROK_HANDSHAKE_TIMEOUT_MS,
   });
+  if (res.stopReason === "cancelled") {
+    throw new AcpTurnCancelledError(sanitizeGrokCommhubLeak(res.replyText));
+  }
   return {
     replyText: sanitizeGrokCommhubLeak(res.replyText.trim() || "（无回复）"),
     sessionId: res.sessionId,
@@ -8859,6 +8875,7 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
             deliveryId: `steer-${steerInput.taskId}-${crypto.randomUUID().slice(0, 8)}`,
             slot: 1,
             signal: steerInput.signal,
+            onPrimaryTurnBound: () => steerInput.onSubmitted(),
           });
           return {
             replyText,
@@ -8877,12 +8894,14 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
                 deliveryId: `steer-${steerInput.taskId}-${crypto.randomUUID().slice(0, 8)}`,
                 slot: 1,
                 signal: steerInput.signal,
+                onPrimaryTurnBound: () => steerInput.onSubmitted(),
               });
             }
             return await processWithGrok(steerInput.prompt, steerInput.from, undefined, undefined, steerInput.taskId, {
               deliveryId: `steer-${steerInput.taskId}-${crypto.randomUUID().slice(0, 8)}`,
               slot: 1,
               signal: steerInput.signal,
+              onPrimaryTurnBound: () => steerInput.onSubmitted(),
             });
           } finally {
             decrementInFlight();
@@ -9051,18 +9070,17 @@ function think(
     const studio = getOrCreateNodeMultiSessionStudio(studioCfg);
     const studioTaskId = taskId || `local-${crypto.randomUUID()}`;
     const inboxId = studioContext?.inboxId;
+    if (stopTurn) activeStopTurns.add(stopTurn);
     studioPrimaryCallers.set(studioTaskId, (nextPrompt, sender, meta) => {
       const runSlot1 = async () => {
         preStartRuntimePhase = false;
         incrementInFlight();
-        if (stopTurn) activeStopTurns.add(stopTurn);
         try {
           if (RUNTIME === "antigravity") {
             return await processWithAntigravity(nextPrompt, sender, images, evidence, taskId, meta);
           }
           return await processWithGrok(nextPrompt, sender, images, evidence, taskId, meta);
         } finally {
-          if (stopTurn) activeStopTurns.delete(stopTurn);
           decrementInFlight();
         }
       };
@@ -9109,6 +9127,11 @@ function think(
             : undefined,
       })
       .then((outcome) => {
+        if (outcome.cancelled) {
+          throw outcome.cancelledError instanceof Error
+            ? outcome.cancelledError
+            : new AcpTurnCancelledError("");
+        }
         if (outcome.skipped) {
           throw Object.assign(new Error("排队任务已在 Hub 终态或取消，跳过执行。"), { code: "codex_task_skipped" });
         }
@@ -9123,6 +9146,7 @@ function think(
       });
     activeStudioDispatches.add(dispatchPromise);
     return dispatchPromise.finally(() => {
+      if (stopTurn) activeStopTurns.delete(stopTurn);
       studioPrimaryCallers.delete(studioTaskId);
       activeStudioDispatches.delete(dispatchPromise);
     });
@@ -9661,7 +9685,19 @@ async function executeTurnInterrupt(
   const interrupt = async () => RUNTIME === "claude"
     ? (claudeAbort && !claudeAbort.signal.aborted ? (claudeAbort.abort(userClaudeAbort), { ok: true as const, interrupted: true as const }) : { ok: false as const, interrupted: false as const, reason: "no_active_turn" })
     : (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"))
-    ? cancelActiveAcpTurn(selector, mode)
+    ? (() => {
+        const acpOut = cancelActiveAcpTurn(selector, mode);
+        if (!acpOut.ok && acpOut.reason === "no_active_turn" && selector?.taskId) {
+          // P0-3: Also cancel waiting-queue tasks via their per-delivery AbortController!
+          for (const entry of activeStudioDeliveryControllers.values()) {
+            if (entry.taskId === selector.taskId && !entry.controller.signal.aborted) {
+              entry.controller.abort(new AcpTurnCancelledError(""));
+              return { ok: true as const, interrupted: true as const };
+            }
+          }
+        }
+        return acpOut;
+      })()
     : RUNTIME === "grok" || RUNTIME === "codex"
     // 这些运行方式没有停止通道：如实说不支持，不借用 OpenCode 的通道去试。
     ? { ok: false as const, interrupted: false as const, reason: "not_supported" }
@@ -9693,9 +9729,20 @@ async function executeTurnInterrupt(
       sessionId: () => opencodeSessionId ?? null,
     });
   // For Codex, bind to the runtime-confirmed turn, never a queued task.
+  // For multi-session ACP, bind to the targeted taskId or the live Slot-1 turn so
+  // `UserStoppedTurn` receives `stoppedAt` even when multiple slots are active!
   const owners = RUNTIME === "codex-app-server"
     ? [...activeStopTurns].filter(candidate => !!codexTurnId && candidate.codexTurnId === codexTurnId)
-    : turn ? [turn] : [];
+    : selector?.taskId
+      ? [...activeStopTurns].filter(candidate => candidate.taskId === selector.taskId)
+      : turn
+        ? [turn]
+        : (() => {
+            const activeAcp = getActiveAcpTurn({ slot: 1 }) ?? getActiveAcpTurn();
+            return activeAcp?.taskId
+              ? [...activeStopTurns].filter(candidate => candidate.taskId === activeAcp.taskId)
+              : [];
+          })();
   const receipt = Promise.resolve().then(interrupt);
   const out = owners.length
     ? (await Promise.all(owners.map(owner => owner.interrupt(() => receipt))))[0]
@@ -10397,7 +10444,17 @@ async function deliverReplyReliably(
     }
     // Persist BEFORE attempting — crash safety. Attempts=0 means "not yet
     // tried"; drainPendingReplies increments on each failed retry.
-    persistPendingReply({ to: target, text: safeBody, taskId, failed, queuedAt: Date.now() });
+    // P0-4: Also persist any pre-staged/relocated Slot 2+ attachment metadata
+    // so a transient disconnect + memory cleanup never drops attachments on retry!
+    const stagedAttachments = taskId ? (preStagedAttachmentsByTaskId.get(taskId) ?? []) : [];
+    persistPendingReply({
+      to: target,
+      text: safeBody,
+      taskId,
+      failed,
+      queuedAt: Date.now(),
+      ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
+    });
     turnReceiptLedger?.markReceiptQueued(taskId);
     log(`sending reply to ${target} (task ${taskId.slice(0, 8)}, status=${failed ? "failed" : "replied"})...`);
     try {

@@ -38,6 +38,7 @@ import {
   extractTaskScopeLocks,
   formatStudioNotStartedFailureText,
   hasScopeOrBranchConflict,
+  isSensitiveSnapshotFile,
   MULTI_SESSION_HARD_MAX_LEDGER_BYTES,
   MultiSessionStudio,
   parseVerifierJsonReply,
@@ -55,6 +56,8 @@ import {
 } from "./multi-session-studio";
 import { runAgyAcpTurn } from "./antigravity-acp/runtime";
 import { runGrokAcpTurn } from "./grok-build-acp/runtime";
+import { recordLocalReplyAttachmentsIndex } from "./local-reply-index";
+import { AcpTurnCancelledError, UserStoppedTurn } from "./user-stopped-turn";
 import { runInboxTurnByReplyPolicy } from "../peer-reply-inbox";
 import {
   SideThreadService,
@@ -2967,5 +2970,809 @@ describe("#6507 Round-3 (#90816) P0-6 & P1: Zero Unexecuted Terminal ACK, Revers
     const earlyText = formatStudioNotStartedFailureText("task-early-1", "queue_full", 60_000, { earlyClose: true });
     expect(earlyText.startsWith("节点关闭前退出排队 — ")).toBe(true);
     expect(earlyText.endsWith("codex-app-server 错误: 任务 task-early-1 未进入队列（普通协作队列已满），仍未开始")).toBe(true);
+  });
+});
+
+
+// ── Round-4 (#90822) Final 5 Precision Edge-Case Regression Suite ───────────
+
+describe("#6507 Round-4 (#90822) ① P0-3: Multi-Session Cancel Propagation & Queued Targeted Cancel", () => {
+  test("Slot 1 & Slot 2 user cancel preserves AcpTurnCancelledError (never reports execution failure or fake success); queued task C exits cleanly on targeted cancel", async () => {
+    const root = makeTempRoot();
+    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+    const slot1Started = createDeferred<void>();
+    const slot2Started = createDeferred<void>();
+    const cancelSlot1 = createDeferred<void>();
+    const cancelSlot2 = createDeferred<void>();
+
+    const studio = new MultiSessionStudio({
+      nodeAlias: "r4-p03-cancel",
+      sourceDir: repoDir,
+      worktreeParentDir: wtParentDir,
+      handoffBaseDir: handoffDir,
+      readOnlySnapshotParentDir: roSnapDir,
+      workdirEnv: { home: fakeHome, platform: process.platform },
+      config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: false, maxLedgerBytes: 2048 },
+      runPrimaryWorker: async () => {
+        slot1Started.resolve();
+        await cancelSlot1.promise;
+        throw new AcpTurnCancelledError("partial slot1 draft");
+      },
+      runEphemeralWorker: async () => {
+        slot2Started.resolve();
+        await cancelSlot2.promise;
+        throw new AcpTurnCancelledError("");
+      },
+    });
+
+    const stopTurn1 = new UserStoppedTurn("T-slot1");
+    const stopTurn2 = new UserStoppedTurn("T-slot2");
+    const p1 = studio.dispatch({ taskId: "T-slot1", from: "peer-1", text: "slot1", scopes: ["packages/alpha"] });
+    await slot1Started.promise;
+
+    const p2 = studio.dispatch({ taskId: "T-slot2", from: "peer-2", text: "slot2", scopes: ["packages/beta"] });
+    await slot2Started.promise;
+
+    // Task C waits in waitingQueue behind Slot 1 on `packages/alpha` with a per-delivery AbortController!
+    const acC = new AbortController();
+    const pC = studio.dispatch({
+      taskId: "T-queued-C",
+      from: "peer-3",
+      text: "queued behind slot1",
+      scopes: ["packages/alpha"],
+      signal: acC.signal,
+    });
+    expect(studio.getWaitingCount()).toBe(1);
+
+    // 1. Targeted interrupt on queued task C -> immediately exits waitingQueue as cancelled (NEVER no_active_turn)!
+    acC.abort(new AcpTurnCancelledError(""));
+    const outC = await pC;
+    expect(studio.getWaitingCount()).toBe(0);
+    expect(outC.cancelled).toBe(true);
+    expect(outC.failed).toBe(false);
+    expect(outC.cancelledError).toBeInstanceOf(AcpTurnCancelledError);
+    expect(outC.replyText).toBe("已按要求停止。");
+
+    // 2. Cancel Slot 1 -> preserves AcpTurnCancelledError and settles via UserStoppedTurn (NEVER "执行失败")!
+    await stopTurn1.interrupt(() => ({ ok: true, interrupted: true }));
+    cancelSlot1.resolve();
+    const out1 = await p1;
+    expect(out1.cancelled).toBe(true);
+    expect(out1.failed).toBe(false);
+    expect(out1.cancelledError).toBeInstanceOf(AcpTurnCancelledError);
+    const stoppedReply1 = await stopTurn1.reply(out1.cancelledError);
+    expect(stoppedReply1).toEqual({ text: "已按要求停止。\n\n停止前已产出：\npartial slot1 draft", failed: false });
+
+    // 3. Cancel Slot 2 -> preserves AcpTurnCancelledError (NEVER fake empty/无回复 success)!
+    await stopTurn2.interrupt(() => ({ ok: true, interrupted: true }));
+    cancelSlot2.resolve();
+    const out2 = await p2;
+    expect(out2.cancelled).toBe(true);
+    expect(out2.failed).toBe(false);
+    expect(out2.cancelledError).toBeInstanceOf(AcpTurnCancelledError);
+    const stoppedReply2 = await stopTurn2.reply(out2.cancelledError);
+    expect(stoppedReply2).toEqual({ text: "已按要求停止。", failed: false });
+
+    // 4. Verify cli.ts wires Slot 2 cancelled throw + queued AbortController lookup + multi-session stopTurn tracking!
+    const cliSrc = readFileSync(new URL("../cli.ts", import.meta.url), "utf8");
+    expect(cliSrc).toContain('if (res.stopReason === "cancelled") {\n      throw new AcpTurnCancelledError(res.replyText);');
+    expect(cliSrc).toContain('if (res.stopReason === "cancelled") {\n    throw new AcpTurnCancelledError(sanitizeGrokCommhubLeak(res.replyText));');
+    expect(cliSrc).toContain("for (const entry of activeStudioDeliveryControllers.values())");
+    expect(cliSrc).toContain("if (outcome.cancelled)");
+
+    await studio.close();
+  });
+});
+
+describe("#6507 Round-4 (#90822) ② P0-1: Persistent grantPendingConfirmation Across Re-Queue, Expired start_not_confirmed & Post-Worktree Hard Deadline", () => {
+  test("lost first /queue/claim defers back to waitingQueue; close/abort/timeout BEFORE 5s retry NEVER emit 409 not_started", async () => {
+    for (const trigger of ["close", "abort", "timeout"] as const) {
+      const root = makeTempRoot();
+      const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+      const aStarted = createDeferred<void>();
+      const releaseA = createDeferred<void>();
+      const claim1Dropped = createDeferred<void>();
+
+      const registry = new StudioQueueClaimRegistry();
+      let claimCalls = 0;
+      let notStartedPosts = 0;
+
+      const fakeHubFetch = (async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/queue/claim")) {
+          claimCalls++;
+          if (claimCalls === 1) {
+            // Hub ALREADY wrote phase_no=4, then 1st response dropped -> B defers back to waitingQueue!
+            setTimeout(() => claim1Dropped.resolve(), 5);
+            throw new Error("ECONNRESET lost 1st claim response after Hub wrote phase_no=4");
+          }
+          // 2nd idempotent reconciliation with same ticket confirms phase_no=4!
+          return new Response(JSON.stringify({ ok: true, start: true }), { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as { phase?: string };
+        if (body.phase === "not_started") {
+          notStartedPosts++;
+          return new Response(JSON.stringify({ ok: false, error: "delivery_claimed" }), { status: 409 });
+        }
+        return new Response(JSON.stringify({ ok: true, changed: true }), { status: 200 });
+      }) as typeof fetch;
+
+      const studio = new MultiSessionStudio({
+        nodeAlias: `r4-p01-requeue-${trigger}`,
+        nodeId: "n_requeue",
+        networkId: () => "net_requeue",
+        sourceDir: repoDir,
+        worktreeParentDir: wtParentDir,
+        handoffBaseDir: handoffDir,
+        readOnlySnapshotParentDir: roSnapDir,
+        workdirEnv: { home: fakeHome, platform: process.platform },
+        config: { enabled: true, maxWriteWorkers: 1, enableVerifierGate: false, maxLedgerBytes: 2048 },
+        shouldStartQueued: (binding) =>
+          registry.beforeStart({ url: "http://hub.local", token: "ntok_test", fetchImpl: fakeHubFetch }, binding),
+        runPrimaryWorker: async (input) => {
+          if (input.taskId === "A") {
+            aStarted.resolve();
+            await releaseA.promise;
+          }
+          return { replyText: `ok:${input.taskId}` };
+        },
+        runEphemeralWorker: async () => ({ replyText: "unused" }),
+      });
+
+      const pA = studio.dispatch({ taskId: "A", from: "peer-1", text: "hold", scopes: ["packages/alpha"] });
+      await aStarted.promise;
+
+      const acB = new AbortController();
+      const budgetMs = trigger === "timeout" ? 90 : 60_000;
+      const pB = studio.dispatch({
+        taskId: `B-${trigger}`,
+        inboxId: `ibx-b-${trigger}`,
+        from: "peer-2",
+        text: "wait",
+        scopes: ["packages/alpha"],
+        queueBudgetMs: budgetMs,
+        signal: acB.signal,
+        onQueueReceipt: async (r) => {
+          await registry.publish(
+            { url: "http://hub.local", token: "ntok_test", fetchImpl: fakeHubFetch },
+            {
+              networkId: "net_requeue",
+              nodeId: "n_requeue",
+              taskId: `B-${trigger}`,
+              inboxId: `ibx-b-${trigger}`,
+              ticket: r.ticket,
+              processGeneration: studio.processGeneration,
+              from: "peer-2",
+              requiresStartGrant: true,
+            },
+            toWireQueueReceipt(r),
+            true,
+          );
+        },
+      });
+
+      // Release A -> B attempts claim #1, response drops, B defers BACK into waitingQueue (5s retry timer)!
+      releaseA.resolve();
+      await pA;
+      await claim1Dropped.promise;
+      await new Promise((r) => setTimeout(r, 15));
+      expect(studio.getWaitingCount()).toBe(1);
+
+      // Now trigger close / abort / timeout WHILE B is back in waitingQueue (before 5s retry)!
+      if (trigger === "close") {
+        await studio.close();
+      } else if (trigger === "abort") {
+        acB.abort(new Error("user_abort_while_requeued"));
+      }
+      const bOut = await pB;
+      expect(notStartedPosts).toBe(0); // NEVER blindly posted not_started -> ZERO 409 delivery_claimed!
+      expect(claimCalls).toBe(2); // 1st dropped + 1 reconciliation!
+      expect(bOut.failed).toBe(true);
+      expect(bOut.grantedBeforeCancel).toBe(true);
+      expect(bOut.skipped).toBeUndefined();
+      await studio.close();
+    }
+  });
+
+  test("past-deadline reconciliation receiving Hub 409 start_not_confirmed settles as explicit terminal failure (NEVER silent skipped)", async () => {
+    const root = makeTempRoot();
+    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+    const aStarted = createDeferred<void>();
+    const releaseA = createDeferred<void>();
+    const claim1Entered = createDeferred<void>();
+    const releaseClaim1 = createDeferred<void>();
+
+    const registry = new StudioQueueClaimRegistry();
+    let claimCalls = 0;
+
+    const fakeHubFetch = (async (input: string | URL) => {
+      if (String(input).endsWith("/queue/claim")) {
+        claimCalls++;
+        if (claimCalls === 1) {
+          claim1Entered.resolve();
+          await releaseClaim1.promise;
+          throw new Error("ECONNRESET lost 1st claim response after Hub wrote phase_no=4");
+        }
+        // Hub H 193 checks deadline_at > now FIRST and returns 409 start_not_confirmed!
+        return new Response(JSON.stringify({ ok: false, error: "start_not_confirmed" }), { status: 409 });
+      }
+      return new Response(JSON.stringify({ ok: true, changed: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const studio = new MultiSessionStudio({
+      nodeAlias: "r4-p01-expired-409",
+      nodeId: "n_exp409",
+      networkId: () => "net_exp409",
+      sourceDir: repoDir,
+      worktreeParentDir: wtParentDir,
+      handoffBaseDir: handoffDir,
+      readOnlySnapshotParentDir: roSnapDir,
+      workdirEnv: { home: fakeHome, platform: process.platform },
+      config: { enabled: true, maxWriteWorkers: 1, enableVerifierGate: false, maxLedgerBytes: 2048 },
+      shouldStartQueued: (binding) =>
+        registry.beforeStart({ url: "http://hub.local", token: "ntok_test", fetchImpl: fakeHubFetch }, binding),
+      runPrimaryWorker: async (input) => {
+        if (input.taskId === "A") {
+          aStarted.resolve();
+          await releaseA.promise;
+        }
+        return { replyText: `ok:${input.taskId}` };
+      },
+      runEphemeralWorker: async () => ({ replyText: "unused" }),
+    });
+
+    const pA = studio.dispatch({ taskId: "A", from: "peer-1", text: "hold", scopes: ["packages/alpha"] });
+    await aStarted.promise;
+
+    const pB = studio.dispatch({
+      taskId: "B-exp409",
+      inboxId: "ibx-exp409",
+      from: "peer-2",
+      text: "wait",
+      scopes: ["packages/alpha"],
+      queueBudgetMs: 40,
+      onQueueReceipt: async (r) => {
+        await registry.publish(
+          { url: "http://hub.local", token: "ntok_test", fetchImpl: fakeHubFetch },
+          {
+            networkId: "net_exp409",
+            nodeId: "n_exp409",
+            taskId: "B-exp409",
+            inboxId: "ibx-exp409",
+            ticket: r.ticket,
+            processGeneration: studio.processGeneration,
+            from: "peer-2",
+            requiresStartGrant: true,
+          },
+          toWireQueueReceipt(r),
+          true,
+        );
+      },
+    });
+
+    releaseA.resolve();
+    await pA;
+    await claim1Entered.promise;
+    // Advance past 40ms budget (simulating 40s -> 60s), then drop 1st claim response!
+    await new Promise((r) => setTimeout(r, 60));
+    releaseClaim1.resolve();
+
+    const bOut = await pB;
+    expect(claimCalls).toBe(2);
+    expect(bOut.skipped).toBeUndefined(); // NEVER silent ACK-skip that strands Hub at phase_no=4!
+    expect(bOut.failed).toBe(true);
+    expect(bOut.grantedBeforeCancel).toBe(true);
+    await studio.close();
+  });
+
+  test("hardDeadlineAtMs crossing DURING async Slot 2 worktree creation aborts before calling worker and cleans up worktree", async () => {
+    const root = makeTempRoot();
+    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+    const slot1Held = createDeferred<void>();
+    const releaseSlot1 = createDeferred<void>();
+    let slot2WorkerCalled = false;
+
+    const studio = new MultiSessionStudio({
+      nodeAlias: "r4-p01-wt-deadline",
+      sourceDir: repoDir,
+      worktreeParentDir: wtParentDir,
+      handoffBaseDir: handoffDir,
+      readOnlySnapshotParentDir: roSnapDir,
+      workdirEnv: { home: fakeHome, platform: process.platform },
+      config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: false, maxLedgerBytes: 2048 },
+      runPrimaryWorker: async () => {
+        slot1Held.resolve();
+        await releaseSlot1.promise;
+        return { replyText: "s1 ok" };
+      },
+      runEphemeralWorker: async () => {
+        slot2WorkerCalled = true;
+        return { replyText: "should never start past hard deadline" };
+      },
+    });
+
+    const p1 = studio.dispatch({ taskId: "S1", from: "peer-1", text: "hold", scopes: ["packages/alpha"] });
+    await slot1Held.promise;
+
+    const origPrepare = (studio as any).prepareSecondarySlotWorktree.bind(studio);
+    (studio as any).prepareSecondarySlotWorktree = async (slot: number, taskId: string) => {
+      const wt = await origPrepare(slot, taskId);
+      // Simulate slow worktree creation pushing past 35ms hard deadline!
+      await new Promise((r) => setTimeout(r, 55));
+      return wt;
+    };
+
+    const out2 = await studio.dispatch({
+      taskId: "S2-late-wt",
+      from: "peer-2",
+      text: "work on beta",
+      scopes: ["packages/beta"],
+      queueBudgetMs: 35,
+    });
+
+    expect(slot2WorkerCalled).toBe(false);
+    expect(out2.failed).toBe(true);
+    expect(readdirSync(wtParentDir)).toEqual([]); // newly created worktree cleaned up!
+
+    releaseSlot1.resolve();
+    await p1;
+    await studio.close();
+  });
+});
+
+describe("#6507 Round-4 (#90822) ③ P0-2: Owner Steer Scope Conflict Guard, Lock/Verifier Inheritance & Real Submission Latency", () => {
+  test("A locks docs, Slot 2 B locks lib, owner F asking for lib NEVER runs concurrently with B and passes Verifier Gate", async () => {
+    const root = makeTempRoot();
+    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+    const aBound = createDeferred<void>();
+    const bStarted = createDeferred<void>();
+    const releaseA = createDeferred<void>();
+    const releaseB = createDeferred<void>();
+
+    let concurrentLibWorkers = 0;
+    let maxConcurrentLibWorkers = 0;
+    let verifierRanForF = false;
+
+    const studio = new MultiSessionStudio({
+      nodeAlias: "r4-p02-conflict",
+      sourceDir: repoDir,
+      worktreeParentDir: wtParentDir,
+      handoffBaseDir: handoffDir,
+      readOnlySnapshotParentDir: roSnapDir,
+      workdirEnv: { home: fakeHome, platform: process.platform },
+      config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: true, maxLedgerBytes: 2048 },
+      steerActivePrimary: async () => {
+        throw new Error("MUST NOT steer F into Slot 1 while Slot 2 B holds conflicting `lib` lock!");
+      },
+      runPrimaryWorker: async (input) => {
+        if (input.taskId === "A-docs") {
+          input.onPrimaryTurnBound?.({ sessionId: "sess-a" });
+          aBound.resolve();
+          await releaseA.promise;
+          return { replyText: "A done", sessionId: "sess-a" };
+        }
+        if (input.taskId === "F-lib") {
+          concurrentLibWorkers++;
+          maxConcurrentLibWorkers = Math.max(maxConcurrentLibWorkers, concurrentLibWorkers);
+          await new Promise((r) => setTimeout(r, 15));
+          concurrentLibWorkers--;
+          return { replyText: "F done on lib", sessionId: "sess-f" };
+        }
+        return { replyText: "ok", sessionId: "sess-other" };
+      },
+      runEphemeralWorker: async (input) => {
+        if (input.taskId === "B-lib") {
+          concurrentLibWorkers++;
+          maxConcurrentLibWorkers = Math.max(maxConcurrentLibWorkers, concurrentLibWorkers);
+          bStarted.resolve();
+          await releaseB.promise;
+          concurrentLibWorkers--;
+          return { replyText: "B done on lib", sessionId: "sess-b" };
+        }
+        return { replyText: "ok", sessionId: "sess-eph" };
+      },
+      runVerifier: async (input) => {
+        if (input.taskId === "F-lib") verifierRanForF = true;
+        return {
+          passed: true,
+          issues: [],
+          summary: "verified",
+          sessionId: `ver-${input.taskId}-r${input.round}`,
+          evidence: {
+            diffChecked: true,
+            testsRun: ["bun test"],
+            testsPassed: true,
+            acceptanceChecked: ["ok"],
+            changedFilesVerified: input.evidence.changedFiles,
+          },
+        };
+      },
+    });
+
+    const pA = studio.dispatch({ taskId: "A-docs", from: "peer-1", text: "edit docs", scopes: ["docs"] });
+    await aBound.promise;
+    const pB = studio.dispatch({ taskId: "B-lib", from: "peer-2", text: "edit lib", scopes: ["lib"] });
+    await bStarted.promise;
+
+    // Owner F asks to edit `lib` while B holds `lib` -> MUST queue behind B, NEVER run concurrently!
+    const pF = studio.dispatch({
+      taskId: "F-lib",
+      from: "admin",
+      text: "owner edit lib",
+      scopes: ["lib"],
+      authenticatedNodeOwner: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(maxConcurrentLibWorkers).toBe(1);
+
+    releaseA.resolve();
+    releaseB.resolve();
+    const [aOut, bOut, fOut] = await Promise.all([pA, pB, pF]);
+
+    expect(aOut.failed).toBe(false);
+    expect(bOut.failed).toBe(false);
+    expect(fOut.failed).toBe(false);
+    expect(maxConcurrentLibWorkers).toBe(1); // STRICTLY serialized on `lib`!
+    expect(verifierRanForF).toBe(true); // Verifier Gate enforced on F!
+    await studio.close();
+  });
+
+  test("disjoint owner steer measures REAL submission latency after A yields (never fake 0-1ms), holds Slot 1 lock after A exits, and runs Verifier Gate", async () => {
+    __resetActiveAcpTurnForTest();
+    const root = makeTempRoot();
+    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+    const aYielded = createDeferred<void>();
+    const aBound = createDeferred<void>();
+    let verifierRanOnSteer = false;
+    let slot1LockedDuringF = false;
+
+    const studio = new MultiSessionStudio({
+      nodeAlias: "r4-p02-real-timing",
+      sourceDir: repoDir,
+      worktreeParentDir: wtParentDir,
+      handoffBaseDir: handoffDir,
+      readOnlySnapshotParentDir: roSnapDir,
+      workdirEnv: { home: fakeHome, platform: process.platform },
+      config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: true, maxLedgerBytes: 2048 },
+      steerActivePrimary: createAcpPrimarySteerHandler({
+        runSteeredFollowUp: async (steerInput) => {
+          // Wait for A to REALLY finish yielding (55ms), then invoke onSubmitted!
+          await aYielded.promise;
+          steerInput.onSubmitted();
+          slot1LockedDuringF = studio.getActiveSlots().some((s) => s.slot === 1 && s.taskId === "F-docs");
+          return { replyText: "F steered reply", sessionId: "sess-f-steer" };
+        },
+      }),
+      runPrimaryWorker: async (input) => {
+        const fakeTurn = {
+          client: {
+            notify: () => {
+              setTimeout(() => aYielded.resolve(), 55);
+            },
+          },
+          sessionId: "sess-a-slot1",
+          runtime: "acp",
+          taskId: input.taskId,
+          slot: 1,
+        };
+        setActiveAcpTurn(fakeTurn);
+        try {
+          input.onPrimaryTurnBound?.({ sessionId: "sess-a-slot1" });
+          aBound.resolve();
+          await aYielded.promise;
+          throw new AcpTurnCancelledError("");
+        } finally {
+          clearActiveAcpTurn(fakeTurn);
+        }
+      },
+      runEphemeralWorker: async () => ({ replyText: "unused" }),
+      runVerifier: async (input) => {
+        if (input.taskId === "F-docs") verifierRanOnSteer = true;
+        return {
+          passed: true,
+          issues: [],
+          summary: "verified steered F",
+          sessionId: `ver-${input.taskId}-r${input.round}`,
+          evidence: {
+            diffChecked: true,
+            testsRun: ["bun test"],
+            testsPassed: true,
+            acceptanceChecked: ["ok"],
+            changedFilesVerified: input.evidence.changedFiles,
+          },
+        };
+      },
+    });
+
+    const pA = studio.dispatch({ taskId: "A-docs", from: "peer-1", text: "edit docs", scopes: ["docs"] });
+    await aBound.promise;
+
+    const fOut = await studio.dispatch({
+      taskId: "F-docs",
+      from: "admin",
+      text: "follow up on docs",
+      scopes: ["docs"],
+      authenticatedNodeOwner: true,
+    });
+    const aOut = await pA;
+
+    expect(aOut.cancelled).toBe(true);
+    expect(fOut.steered).toBe(true);
+    expect(fOut.failed).toBe(false);
+    // Real handoff took >= 55ms -> steerConfirmMs MUST reflect real submission delay (never fake 0-1ms)!
+    expect(fOut.steerConfirmMs!).toBeGreaterThanOrEqual(40);
+    expect(slot1LockedDuringF).toBe(true);
+    expect(verifierRanOnSteer).toBe(true);
+    await studio.close();
+  });
+});
+
+describe("#6507 Round-4 (#90822) ④ P0-4: Single-Pass Rewrite, Disconnect-and-Retry Attachment Replay & Mixed Symlink Guard", () => {
+  test("relocateWorktreeLocalAttachments rewrites path once (no duplicate prefix); disconnect+drain replays persisted attachments & reply-index so receiver reopens file", async () => {
+    const root = makeTempRoot();
+    const { repoDir, wtParentDir } = initFixtureRepo(root);
+    const wtPath = join(wtParentDir, "wt-r4-att");
+    const baseCommit = git(repoDir, ["rev-parse", "HEAD"]).trim();
+    git(repoDir, ["worktree", "add", "-b", "anet/s2-gr4-att", wtPath, "HEAD"]);
+
+    const rel = "outputs/report.bin";
+    mkdirSync(join(wtPath, "outputs"), { recursive: true });
+    writeFileSync(join(wtPath, rel), "DISCONNECT_RETRY_REOPEN_PAYLOAD_999", "utf8");
+
+    const relocated = relocateWorktreeLocalAttachments({
+      worktreePath: wtPath,
+      mainProjectDir: repoDir,
+      taskId: "T-retry-att",
+      ownerGeneration: "gen-r4",
+      replyText: `交付完成：report.bin (\`${rel}\`)`,
+      attachments: [
+        {
+          type: "file",
+          name: "report.bin",
+          mime: "application/octet-stream",
+          size: 35,
+          local_rel_path: rel,
+          local_only: true,
+          local_node_id: "n_r4",
+        },
+      ],
+    });
+    expect(relocated.ok).toBe(true);
+    const durableRel = relocated.attachments[0].local_rel_path!;
+    // Strictly ONE `.anet/local-attachments/` prefix — NO double rewrite!
+    expect(relocated.replyText.split(".anet/local-attachments/").length - 1).toBe(1);
+    expect(relocated.replyText).toBe(`交付完成：report.bin (\`${durableRel}\`)`);
+
+    // Delete worktree cleanly before delivery!
+    const cleaned = await cleanupOwnedStudioWorktree(
+      {
+        worktreePath: wtPath,
+        branch: "anet/s2-gr4-att",
+        sourceRepo: repoDir,
+        baseCommit,
+        created: true,
+        ownerGeneration: "gen-r4",
+        slot: 2,
+        taskId: "T-retry-att",
+      },
+      { expectedGeneration: "gen-r4", deleteBranch: true },
+    );
+    expect(cleaned.ok).toBe(true);
+    expect(existsSync(wtPath)).toBe(false);
+
+    // Simulate transient disconnect on 1st send -> in-memory preStaged cleared -> PendingReplyQueue persists attachments -> drain replays!
+    const queue = new PendingReplyQueue(join(root, "pending-r4-att.json"));
+    queue.persist({
+      to: "peer-recv",
+      taskId: "T-retry-att",
+      text: relocated.replyText,
+      failed: false,
+      queuedAt: Date.now(),
+      attachments: relocated.attachments,
+    });
+
+    const sentAttachmentsPerAttempt: number[] = [];
+    const drainRes = await queue.drain(async (entry) => {
+      sentAttachmentsPerAttempt.push(entry.attachments?.length ?? 0);
+      expect(entry.attachments?.length).toBe(1);
+      const idxRes = recordLocalReplyAttachmentsIndex({
+        projectDir: repoDir,
+        nodeId: "n_r4",
+        taskId: entry.taskId!,
+        attachments: entry.attachments!,
+      });
+      expect(idxRes.ok).toBe(true);
+    });
+    expect(drainRes.delivered).toBe(1);
+    expect(sentAttachmentsPerAttempt).toEqual([1]);
+
+    // Receiver reopens relocated attachment from mainProjectDir AFTER disconnect retry & worktree cleanup!
+    const reopened = join(repoDir, durableRel);
+    expect(existsSync(reopened)).toBe(true);
+    expect(readFileSync(reopened, "utf8")).toBe("DISCONNECT_RETRY_REOPEN_PAYLOAD_999");
+  });
+
+  test("mixed regular file + symlink in worktree fails closed with explicit omission detail instead of silently deleting worktree", async () => {
+    const root = makeTempRoot();
+    const { repoDir, wtParentDir, handoffDir } = initFixtureRepo(root);
+    const wtPath = join(wtParentDir, "wt-r4-mixed-symlink");
+    const baseCommit = git(repoDir, ["rev-parse", "HEAD"]).trim();
+    git(repoDir, ["worktree", "add", "-b", "anet/s2-gr4-mix", wtPath, "HEAD"]);
+
+    writeFileSync(join(wtPath, "good.txt"), "regular file content\n", "utf8");
+    symlinkSync(join(repoDir, "README.md"), join(wtPath, "mixed-link.txt"));
+
+    const res = await persistWorktreeDeliverables({
+      taskId: "T-mixed-symlink",
+      slot: 2,
+      ownerGeneration: "gen-r4",
+      worktree: {
+        worktreePath: wtPath,
+        branch: "anet/s2-gr4-mix",
+        sourceRepo: repoDir,
+        baseCommit,
+        created: true,
+        ownerGeneration: "gen-r4",
+        slot: 2,
+        taskId: "T-mixed-symlink",
+      },
+      handoffDir: join(handoffDir, "mixed-symlink"),
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("untracked_items_omitted_from_handoff");
+    expect(res.error).toContain("mixed-link.txt");
+
+    await cleanupOwnedStudioWorktree(
+      {
+        worktreePath: wtPath,
+        branch: "anet/s2-gr4-mix",
+        sourceRepo: repoDir,
+        baseCommit,
+        created: true,
+        ownerGeneration: "gen-r4",
+        slot: 2,
+        taskId: "T-mixed-symlink",
+      },
+      { expectedGeneration: "gen-r4", deleteBranch: true },
+    );
+  });
+});
+
+describe("#6507 Round-4 (#90822) ⑤ P0-5: git -z Unicode Paths, Exact node-files Secret Rules, Verified-Deleted-Only Exemption & 120-Char Summary Redact-First", () => {
+  test("git -z captures unescaped 中文说明.md ahead of 505 tracked files; nonexistent non-deleted required file fails closed; token-usage.ts is NOT misclassified as sensitive", async () => {
+    const root = makeTempRoot();
+    const { repoDir, roSnapDir } = initFixtureRepo(root);
+
+    // Seed 505 sorted ASCII tracked files + commit 中文说明.md + token-usage.ts
+    mkdirSync(join(repoDir, "a-many"), { recursive: true });
+    for (let i = 0; i < 505; i++) {
+      writeFileSync(join(repoDir, "a-many", `f-${String(i).padStart(4, "0")}.txt`), `t${i}\n`, "utf8");
+    }
+    git(repoDir, ["add", "a-many"]);
+    git(repoDir, ["commit", "-m", "seed 505 tracked files"]);
+    const baseBeforeTurn = git(repoDir, ["rev-parse", "HEAD"]).trim();
+
+    writeFileSync(join(repoDir, "中文说明.md"), "# 中文说明内容\n", "utf8");
+    writeFileSync(join(repoDir, "packages", "alpha", "token-usage.ts"), "export const tokenUsage = 1;\n", "utf8");
+    git(repoDir, ["add", "中文说明.md", "packages/alpha/token-usage.ts"]);
+    git(repoDir, ["commit", "-m", "add unicode doc and token-usage.ts"]);
+
+    // 1. Exact node-files.ts secret rules: token-usage.ts is NOT sensitive; fixture.env IS sensitive!
+    expect(isSensitiveSnapshotFile("packages/alpha/token-usage.ts")).toBe(false);
+    expect(isSensitiveSnapshotFile("fixture.env")).toBe(true);
+    expect(isSensitiveSnapshotFile("auth.json")).toBe(true);
+
+    // 2. captureWorktreeEvidence uses `git -z` -> unescaped 中文说明.md!
+    const ev = await captureWorktreeEvidence(repoDir, baseBeforeTurn);
+    expect(ev.changedFiles).toContain("中文说明.md");
+    expect(ev.changedFiles).toContain("packages/alpha/token-usage.ts");
+    expect(ev.changedFiles.some((f) => f.includes("\\344"))).toBe(false);
+
+    // 3. Snapshot includes BOTH 中文说明.md AND token-usage.ts despite 505 tracked files!
+    const snap = await createReadOnlyInspectionSnapshot({
+      sourceDir: repoDir,
+      snapshotParentDir: roSnapDir,
+      generation: "gen-r4-unicode",
+      requiredChangedFiles: ev.changedFiles,
+      deletedFiles: ev.deletedFiles,
+      maxFiles: 500,
+    });
+    try {
+      expect(snap.missingRequiredFiles).toEqual([]);
+      expect(existsSync(join(snap.snapshotDir, "中文说明.md"))).toBe(true);
+      expect(readFileSync(join(snap.snapshotDir, "中文说明.md"), "utf8")).toContain("中文说明内容");
+      expect(existsSync(join(snap.snapshotDir, "packages", "alpha", "token-usage.ts"))).toBe(true);
+    } finally {
+      snap.cleanup();
+    }
+
+    // 4. Nonexistent required file NOT in deletedFiles MUST be reported in missingRequiredFiles!
+    const snapMissing = await createReadOnlyInspectionSnapshot({
+      sourceDir: repoDir,
+      snapshotParentDir: roSnapDir,
+      generation: "gen-r4-nonexistent",
+      requiredChangedFiles: ["does-not-exist.ts"],
+      deletedFiles: [],
+    });
+    try {
+      expect(snapMissing.missingRequiredFiles).toContain("does-not-exist.ts");
+    } finally {
+      snapMissing.cleanup();
+    }
+  });
+
+  test("sensitive file changed in turn blocks Verifier Gate; 120-char summary redacts full prompt BEFORE slicing so Slot 2 whiteboard leaks 0 prefix", async () => {
+    const root = makeTempRoot();
+    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+    const secret = "SYNTH_SUMMARY_BOUNDARY_SECRET_123456789";
+    const slot1Started = createDeferred<void>();
+    const releaseSlot1 = createDeferred<void>();
+    let slot2LedgerText = "";
+
+    const studio = new MultiSessionStudio({
+      nodeAlias: "r4-p05-summary-and-secret",
+      sourceDir: repoDir,
+      worktreeParentDir: wtParentDir,
+      handoffBaseDir: handoffDir,
+      readOnlySnapshotParentDir: roSnapDir,
+      workdirEnv: { home: fakeHome, platform: process.platform },
+      config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: true, maxLedgerBytes: 2048 },
+      knownSecrets: [secret],
+      runPrimaryWorker: async (input) => {
+        if (input.repairRound === 0) {
+          // Modify genuine sensitive file `fixture.env` during Slot 1 turn!
+          writeFileSync(join(input.workDir, "fixture.env"), "SECRET=1\n", "utf8");
+          slot1Started.resolve();
+          await releaseSlot1.promise;
+        }
+        return { replyText: "slot1 done", sessionId: "worker-s1" };
+      },
+      runEphemeralWorker: async (input) => {
+        slot2LedgerText = input.ledger.text;
+        return { replyText: "slot2 done", sessionId: "worker-s2" };
+      },
+      runVerifier: async (input) => ({
+        passed: true,
+        issues: [],
+        summary: "ok",
+        sessionId: `ver-${input.taskId}-r${input.round}`,
+        evidence: {
+          diffChecked: true,
+          testsRun: ["bun test"],
+          testsPassed: true,
+          acceptanceChecked: ["ok"],
+          changedFilesVerified: input.evidence.changedFiles,
+        },
+      }),
+    });
+
+    // Place secret straddling the 120-char summary boundary!
+    const p1 = studio.dispatch({
+      taskId: "S1-secret-summary",
+      from: "peer-1",
+      text: "X".repeat(110) + secret + " trailing",
+      scopes: ["packages/alpha"],
+    });
+    await slot1Started.promise;
+
+    const p2 = studio.dispatch({
+      taskId: "S2-observer",
+      from: "peer-2",
+      text: "observe whiteboard",
+      scopes: ["packages/beta"],
+    });
+    const out2 = await p2;
+    expect(out2.failed).toBe(false);
+    // Slot 2's whiteboard MUST NOT contain ANY raw prefix of the 120-char boundary secret!
+    expect(slot2LedgerText).not.toContain("SYNTH_SUMMARY");
+    expect(slot2LedgerText).not.toContain(secret.slice(0, 10));
+
+    releaseSlot1.resolve();
+    const out1 = await p1;
+    // Genuine sensitive file `fixture.env` changed -> Verifier MUST fail closed instead of approving empty coverage!
+    expect(out1.failed).toBe(true);
+    expect(out1.verification?.unresolvedIssues.some((i) => i.includes("verifier_sensitive_file_changed"))).toBe(true);
+    await studio.close();
   });
 });

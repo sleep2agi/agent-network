@@ -64,7 +64,9 @@ import {
   type PreparedGitWorktree,
 } from "./git-worktree";
 import { isTrustedInboundLocalOwnerMessage } from "./local-attachment-path";
+import { secretReasonFor } from "./node-files";
 import type { SideThreadService } from "./side-thread/domain";
+import { AcpTurnCancelledError, isTurnAbort } from "./user-stopped-turn";
 
 const execFileP = promisify(execFile);
 
@@ -456,6 +458,7 @@ export class StudioQueueClaimRegistry {
       }
 
       if (!record.enrolled) return "defer";
+      const priorClaimAttempted = record.claimAttempted;
       record.claimAttempted = true;
       const response = await (connection.fetchImpl ?? fetch)(
         `${connection.url.replace(/\/+$/, "")}/api/tasks/${encodeURIComponent(binding.taskId)}/queue/claim`,
@@ -473,9 +476,16 @@ export class StudioQueueClaimRegistry {
       const answer = (await response.json()) as { start?: boolean; error?: string };
       if (
         response.status === 409 &&
-        (answer.error === "delivery_closed" || answer.error === "attempt_mismatch" || answer.error === "start_not_confirmed")
+        (answer.error === "delivery_closed" || answer.error === "attempt_mismatch")
       ) {
         return false;
+      }
+      if (response.status === 409 && answer.error === "start_not_confirmed") {
+        // P0-1: Hub checks `deadline_at > now` BEFORE checking `phase_no === 4` (H 193-199).
+        // If `/queue/claim` was ALREADY attempted earlier (lost response), `409 start_not_confirmed`
+        // past deadline does NOT prove Hub isn't at `phase_no === 4`! Return `"defer"` (uncertain)
+        // so the caller performs explicit terminal failure settlement instead of silent `skipped`!
+        return isReconcile || priorClaimAttempted ? "defer" : false;
       }
       if (this.retiredKeys.has(compKey) || this.byComposite.get(compKey) !== record) return false;
       // Note: if Hub returned 200 { start: true }, ALWAYS return `true` even if local
@@ -922,6 +932,8 @@ export interface WorktreeEvidenceSnapshot {
   diffPatchExcerpt: string;
   baselineToArtifactDiff: string;
   changedFiles: string[];
+  /** Paths explicitly proven deleted by git diff/status in this turn (the ONLY paths exempt from snapshot copy). */
+  deletedFiles: string[];
 }
 
 export async function resolveGitHeadCommit(workDir: string): Promise<string | undefined> {
@@ -951,35 +963,40 @@ export function isSafeRelativeRepoPath(rel: string): boolean {
  * read-only Consult or Verifier inspection snapshot (e.g. `.env`, `fixture.env`,
  * `*.pem`, `*.key`, `*secret*`, `*credential*`, `auth.json`, `node-secrets.json`).
  */
+/**
+ * Detect sensitive/credential-bearing files that MUST NEVER be copied into a
+ * read-only Consult or Verifier inspection snapshot.
+ *
+ * Reuses `secretReasonFor` from `node-files.ts` (1:1 aligned with App Rust and
+ * `node-files-secret-fixtures.json`) so genuine credentials (`fixture.env`,
+ * `.env*`, `*.pem`, `*.key`, `auth.json`, `node-secrets.json`, `.ssh/`, `.aws/`,
+ * `.kube/`) are excluded WITHOUT falsely excluding normal source files like
+ * `token-usage.ts` or `TokenService.ts`!
+ */
 export function isSensitiveSnapshotFile(rel: string): boolean {
   const normalized = rel.replace(/\\/g, "/");
   const segments = normalized.split("/").filter(Boolean);
+  if (segments.length === 0) return true;
+  if (secretReasonFor(normalized, "") === "secret") return true;
   const base = (segments[segments.length - 1] ?? "").toLowerCase();
-  if (!base) return true;
-  if (base === ".env" || base.startsWith(".env.") || base.endsWith(".env")) return true;
-  if (/\.(?:pem|key|p12|pfx|jks|keystore|kdbx|crt|cer|der)$/i.test(base)) return true;
-  if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(base)) return true;
-  if (base === ".npmrc" || base === ".netrc" || base === ".pypirc" || base === "auth.json" || base === "node-secrets.json") {
-    return true;
-  }
-  if (/(?:secret|credential|apikey|api_key|private[_-]?key|token)/i.test(base)) return true;
-  if (segments.some((seg) => /^(?:\.ssh|\.aws|\.gnupg|\.kube|secrets?)$/i.test(seg))) return true;
+  if (base === "node-secrets.json") return true;
+  if (segments.some((seg) => /^\.kube$/i.test(seg))) return true;
   return false;
 }
 
 /**
  * Capture a deterministic read-only fingerprint + baseline-to-artifact diff summary
- * of `workDir`. Hashes `HEAD`, `git status --porcelain=v1 -uall`, and the actual
- * contents/stat of modified/untracked files so ANY mutation is immediately detected.
- * Redacts secrets BEFORE byte-truncating diff excerpts so no prefix survives cuts!
+ * of `workDir`. Uses NUL-delimited `git -z` so non-ASCII/Unicode filenames (e.g.
+ * `中文说明.md`) are NEVER octal-escaped or dropped. Tracks exact `deletedFiles`
+ * proven deleted by git diff/status. Redacts secrets BEFORE byte-truncating diff excerpts!
  */
 export async function captureWorktreeEvidence(
   workDir: string,
   baseCommit?: string,
   knownSecrets: readonly (string | undefined | null)[] = [],
 ): Promise<WorktreeEvidenceSnapshot> {
-  const statusRes = await runGitCapture(workDir, ["status", "--porcelain=v1", "--untracked-files=all"]);
-  if (!statusRes.ok) {
+  const statusZRes = await runGitCapture(workDir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  if (!statusZRes.ok) {
     return {
       isGitRepo: false,
       fingerprint: "non-git",
@@ -988,6 +1005,7 @@ export async function captureWorktreeEvidence(
       diffPatchExcerpt: "",
       baselineToArtifactDiff: "",
       changedFiles: [],
+      deletedFiles: [],
     };
   }
   const headRes = await runGitCapture(workDir, ["rev-parse", "--verify", "HEAD"]);
@@ -998,25 +1016,68 @@ export async function captureWorktreeEvidence(
 
   const hash = createHash("sha256");
   hash.update(`HEAD:${headCommit ?? ""}\n`);
-  hash.update(`STATUS:\n${statusRes.stdout}\n`);
+  hash.update(`STATUS_Z:\n${statusZRes.stdout}\n`);
 
   const changedFilesSet = new Set<string>();
+  const deletedFilesSet = new Set<string>();
+  const statusDisplayLines: string[] = [];
+
   if (baseCommit && headCommit && baseCommit !== headCommit) {
-    const committedFiles = await runGitCapture(workDir, ["diff", "--name-only", `${baseCommit}..${headCommit}`]);
-    if (committedFiles.ok) {
-      for (const f of committedFiles.stdout.split(/\r?\n/)) {
-        if (f.trim()) changedFilesSet.add(f.trim());
+    // Parse NUL-delimited `--name-status -z` so Unicode names and deletions are exact!
+    const committedRes = await runGitCapture(workDir, ["diff", "--name-status", "-z", `${baseCommit}..${headCommit}`]);
+    if (committedRes.ok && committedRes.stdout.length > 0) {
+      const tokens = committedRes.stdout.split("\0");
+      for (let i = 0; i < tokens.length; i++) {
+        const statusTok = tokens[i];
+        if (!statusTok) continue;
+        const kind = statusTok[0];
+        if (kind === "R" || kind === "C") {
+          const oldPath = tokens[i + 1];
+          const newPath = tokens[i + 2];
+          i += 2;
+          if (oldPath && kind === "R") deletedFilesSet.add(oldPath);
+          if (newPath) {
+            changedFilesSet.add(newPath);
+            deletedFilesSet.delete(newPath);
+          }
+        } else {
+          const filePath = tokens[i + 1];
+          i += 1;
+          if (!filePath) continue;
+          changedFilesSet.add(filePath);
+          if (kind === "D") {
+            deletedFilesSet.add(filePath);
+          } else {
+            deletedFilesSet.delete(filePath);
+          }
+        }
       }
     }
   }
 
-  for (const line of statusRes.stdout.split(/\r?\n/)) {
-    if (!line) continue;
-    let rel = line.slice(3);
-    const arrowIdx = rel.indexOf(" -> ");
-    if (arrowIdx >= 0) rel = rel.slice(arrowIdx + 4);
-    if (rel.startsWith("\"") && rel.endsWith("\"")) rel = rel.slice(1, -1);
+  // Parse NUL-delimited `git status --porcelain=v1 -z --untracked-files=all`:
+  // Each record is `XY <path>\0`; for R/C, the NEXT NUL token is the original source path!
+  const statusTokens = statusZRes.stdout.split("\0");
+  for (let i = 0; i < statusTokens.length; i++) {
+    const rec = statusTokens[i];
+    if (!rec || rec.length < 4) continue;
+    const x = rec[0];
+    const y = rec[1];
+    const rel = rec.slice(3);
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      const origPath = statusTokens[i + 1];
+      i += 1;
+      if (origPath && (x === "R" || y === "R")) {
+        deletedFilesSet.add(origPath);
+      }
+    }
+    statusDisplayLines.push(`${x}${y} ${rel}`);
     changedFilesSet.add(rel);
+    if (x === "D" || y === "D") {
+      deletedFilesSet.add(rel);
+    } else {
+      deletedFilesSet.delete(rel);
+    }
     const abs = join(workDir, rel);
     try {
       const st = lstatSync(abs);
@@ -1042,11 +1103,12 @@ export async function captureWorktreeEvidence(
     headCommit,
     baseCommit,
     fingerprint: hash.digest("hex"),
-    statusPorcelain: statusRes.stdout,
+    statusPorcelain: statusDisplayLines.join("\n"),
     diffStat: redactStudioText(diffStatRes.stdout.trim(), knownSecrets),
     diffPatchExcerpt: diffExcerpt,
     baselineToArtifactDiff: diffExcerpt,
     changedFiles: [...changedFilesSet].sort(),
+    deletedFiles: [...deletedFilesSet].sort(),
   };
 }
 
@@ -1131,6 +1193,8 @@ export async function createReadOnlyInspectionSnapshot(opts: {
   snapshotParentDir?: string;
   generation: string;
   requiredChangedFiles?: readonly string[];
+  /** Paths explicitly proven deleted by git diff/status (ONLY these are exempt when absent on disk). */
+  deletedFiles?: readonly string[];
   maxFiles?: number;
   maxFileBytes?: number;
 }): Promise<ReadOnlyInspectionSnapshot> {
@@ -1147,6 +1211,7 @@ export async function createReadOnlyInspectionSnapshot(opts: {
   const maxFileBytes = opts.maxFileBytes ?? 2 * 1024 * 1024;
   let copiedFiles = 0;
   const copiedSet = new Set<string>();
+  const deletedSet = new Set(opts.deletedFiles ?? []);
   const missingRequiredFiles: string[] = [];
   const skippedSensitiveFiles: string[] = [];
 
@@ -1165,7 +1230,11 @@ export async function createReadOnlyInspectionSnapshot(opts: {
     try {
       st = lstatSync(srcAbs);
     } catch {
-      // Deleted file in diff does not need a snapshot copy (captured in git diff/status).
+      // P0-5: ONLY exempt paths explicitly proven deleted by git diff/status!
+      // Any nonexistent required path NOT in `deletedSet` MUST fail closed via `missingRequiredFiles`!
+      if (required && !deletedSet.has(rel)) {
+        missingRequiredFiles.push(rel);
+      }
       return;
     }
     if (!st.isFile() || st.isSymbolicLink() || st.size > maxFileBytes) {
@@ -1425,15 +1494,25 @@ export async function persistWorktreeDeliverables(opts: {
       });
     }
 
-    // Fail closed if the worktree had real commits/changes yet handoff captured an empty manifest!
-    const statusRes = await runGitCapture(worktree.worktreePath, ["status", "--porcelain=v1", "--untracked-files=all"]);
+    // Fail closed if ANY untracked item (e.g. symlink mixed with regular files!) was omitted
+    // from durable handoff OR if the worktree had changes yet handoff captured an empty manifest!
+    const statusRes = await runGitCapture(worktree.worktreePath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
     const hasWorktreeChanges =
-      commitsAhead.length > 0 || (statusRes.ok && statusRes.stdout.trim().length > 0) || untrackedList.length > 0;
+      commitsAhead.length > 0 || (statusRes.ok && statusRes.stdout.length > 0) || untrackedList.length > 0;
     const totalCaptured = (bundleFile ? 1 : 0) + (patchFile ? 1 : 0) + untrackedFiles.length;
+    if (skippedUntracked.length > 0) {
+      return {
+        ok: false,
+        error:
+          totalCaptured === 0
+            ? `empty_handoff_despite_worktree_changes (untracked_items_omitted_from_handoff: ${skippedUntracked.join(", ")})`
+            : `untracked_items_omitted_from_handoff: ${skippedUntracked.join(", ")}`,
+      };
+    }
     if (hasWorktreeChanges && totalCaptured === 0) {
       return {
         ok: false,
-        error: `empty_handoff_despite_worktree_changes${skippedUntracked.length ? ` (skipped=${skippedUntracked.join(",")})` : ""}`,
+        error: "empty_handoff_despite_worktree_changes",
       };
     }
 
@@ -1586,8 +1665,15 @@ export function relocateWorktreeLocalAttachments(opts: {
         };
       }
       relocatedPaths.push(dstInMain);
-      nextText = nextText.split(`(\`${origRel}\`)`).join(`(\`${durableRel}\`)`);
-      nextText = nextText.split(origRel).join(durableRel);
+      // P0-4: Rewrite path strictly ONCE (never run a second `.split(origRel)` pass that
+      // matches `origRel` inside the just-written `durableRel` suffix and duplicates the dir!).
+      if (!nextText.includes(durableRel)) {
+        if (nextText.includes(`(\`${origRel}\`)`)) {
+          nextText = nextText.split(`(\`${origRel}\`)`).join(`(\`${durableRel}\`)`);
+        } else if (nextText.includes(origRel)) {
+          nextText = nextText.split(origRel).join(durableRel);
+        }
+      }
       nextAttachments.push({
         ...att,
         local_rel_path: durableRel,
@@ -1939,6 +2025,10 @@ export interface StudioTaskOutcome {
   waitReason?: StudioWaitReason;
   replyText: string;
   failed: boolean;
+  /** True when this delivery was explicitly cancelled/stopped by user interrupt or stop. */
+  cancelled?: boolean;
+  /** Original cancellation error (`AcpTurnCancelledError` / `AbortError`) preserved for upstream `UserStoppedTurn`. */
+  cancelledError?: unknown;
   skipped?: boolean;
   /** True when the task was refused or studio was closed before durable acceptance (must NOT ACK terminal replies). */
   notAccepted?: boolean;
@@ -2012,6 +2102,9 @@ interface WaitingQueueEntry {
   waitReason: StudioWaitReason;
   conflictingSlot?: number;
   phase: "queued" | "checking" | "granted" | "settled";
+  /** True once a guarded `/queue/claim` was attempted and may have succeeded on Hub (persists across re-queue!). */
+  grantPendingConfirmation?: boolean;
+  lastClaimBinding?: StartGrantBinding;
   timedOut: boolean;
   aborted: boolean;
   reservedSlot?: number;
@@ -2085,8 +2178,12 @@ export function createSideThreadEphemeralRunner(opts: {
 }
 
 export interface AcpPrimarySteerHandlerOptions {
-  /** Execute the verified owner's follow-up prompt on the same primary session right after active turn yields. */
-  runSteeredFollowUp: (input: OwnerSteerInput & { sessionId: string }) => Promise<{
+  /**
+   * Execute the verified owner's follow-up prompt on the same primary session right after the
+   * previous primary turn yields. Invoke `onSubmitted()` when the follow-up prompt is ACTUALLY
+   * submitted to the runtime so `confirmedAtMs` measures real turn-handoff latency (never fake 0ms!).
+   */
+  runSteeredFollowUp: (input: OwnerSteerInput & { sessionId: string; onSubmitted: () => void }) => Promise<{
     replyText: string;
     failed?: boolean;
     sessionId?: string;
@@ -2098,9 +2195,8 @@ export interface AcpPrimarySteerHandlerOptions {
  *
  * Verifies a live Slot 1 ACP turn in `active-turn.ts`, cooperatively sends a
  * single `session/cancel` notification to yield the in-flight primary turn,
- * records the real runtime confirmation timestamp (`confirmedAtMs`), and
- * immediately runs the verified owner's follow-up on the same primary session
- * without waiting behind ordinary peer tasks.
+ * and measures `confirmedAtMs` when the verified owner's follow-up is ACTUALLY
+ * submitted to the runtime (after the cancelled turn yields — never fake 0-1ms!).
  */
 export function createAcpPrimarySteerHandler(
   opts: AcpPrimarySteerHandlerOptions,
@@ -2122,11 +2218,15 @@ export function createAcpPrimarySteerHandler(
     if (!cancelRes.ok) {
       return { steered: false, reason: cancelRes.reason };
     }
-    const confirmedAtMs = Date.now();
+    let submittedAtMs: number | null = null;
     const res = await opts.runSteeredFollowUp({
       ...input,
       sessionId: activeTurn.sessionId,
+      onSubmitted: () => {
+        if (submittedAtMs === null) submittedAtMs = Date.now();
+      },
     });
+    const confirmedAtMs = submittedAtMs ?? Date.now();
     return {
       steered: true,
       confirmedAtMs,
@@ -2275,6 +2375,7 @@ export class MultiSessionStudio {
   readonly processGeneration: string;
   private readonly ledger: ActiveSlotLedger;
   private readonly activeLocks = new Map<number, TaskScopeLockSet>();
+  private readonly activeSlotOwnerTaskId = new Map<number, string>();
   private readonly waitingQueue: WaitingQueueEntry[] = [];
   private readonly queueTurns = new QueueTurns();
   private readonly activeConsultControllers = new Set<AbortController>();
@@ -2366,6 +2467,58 @@ export class MultiSessionStudio {
     };
   }
 
+  /**
+   * P0-1: Settle a waiting entry whose guarded `/queue/claim` was previously attempted
+   * (`grantPendingConfirmation === true`) and therefore may already be at Hub `phase_no = 4`.
+   * Reconciles ONCE with the original ticket and NEVER emits `not_started` (which would
+   * collide with Hub `409 delivery_claimed`) and NEVER turns an expired/uncertain claim
+   * into silent `skipped`!
+   */
+  private async settlePendingGrantExit(
+    entry: WaitingQueueEntry,
+    trigger: "close" | "timeout" | "abort",
+  ): Promise<void> {
+    const waitMs = Math.max(0, Date.now() - entry.enqueuedAt);
+    let reconciled: QueueDecision = "defer";
+    if (this.opts.shouldStartQueued && entry.lastClaimBinding) {
+      try {
+        reconciled = await this.opts.shouldStartQueued({ ...entry.lastClaimBinding, reconcile: true });
+      } catch {
+        reconciled = "defer";
+      }
+    }
+    entry.queueWatch?.close();
+    if (reconciled === false) {
+      entry.resolve({
+        taskId: entry.taskId,
+        lane: "waiting_queue",
+        workerSlot: null,
+        queued: true,
+        queueWaitMs: waitMs,
+        waitReason: entry.waitReason,
+        replyText: "",
+        failed: false,
+        skipped: true,
+      });
+      return;
+    }
+    entry.resolve({
+      taskId: entry.taskId,
+      lane: "waiting_queue",
+      workerSlot: null,
+      queued: true,
+      queueWaitMs: waitMs,
+      waitReason: entry.waitReason,
+      grantedBeforeCancel: true,
+      notAccepted: true,
+      replyText:
+        reconciled === true
+          ? `任务 ${entry.taskId} 在 Hub 已获开工许可，因${trigger === "timeout" ? "等待超时" : "节点关闭或请求取消"}已终态结算`
+          : `任务 ${entry.taskId} 开工许可确认状态未明（可能已在 Hub 获批），为防止状态分裂已终态失败结算`,
+      failed: true,
+    });
+  }
+
   async close(): Promise<void> {
     this.acceptingNew = false;
     this.closed = true;
@@ -2379,11 +2532,16 @@ export class MultiSessionStudio {
     }
     // Settle all waiting entries still in the queue (not currently mid-grant check).
     const drained = this.waitingQueue.splice(0, this.waitingQueue.length);
+    const pendingReconciles: Promise<void>[] = [];
     for (const entry of drained) {
       if (entry.phase !== "queued") continue;
       entry.phase = "settled";
       if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
       entry.abortCleanup?.();
+      if (entry.grantPendingConfirmation) {
+        pendingReconciles.push(this.settlePendingGrantExit(entry, "close"));
+        continue;
+      }
       const { replyText } = this.emitStructuredNotStarted(entry, "queue_full", { earlyClose: true });
       entry.resolve({
         taskId: entry.taskId,
@@ -2397,6 +2555,9 @@ export class MultiSessionStudio {
         preStartFailure: true,
         notAccepted: true,
       });
+    }
+    if (pendingReconciles.length > 0) {
+      await Promise.allSettled(pendingReconciles);
     }
   }
 
@@ -2426,44 +2587,180 @@ export class MultiSessionStudio {
 
     const meta = req.meta ?? (req.message ? parseInboxDispatchMeta(req.message) : null);
     const verifiedOwner = this.resolveVerifiedOwner(req);
-    const isInteractiveDashboard =
-      req.interactiveDashboardTask === true ||
-      (req.message ? isInteractiveDashboardTask(req.message) : false);
+    const hasExplicitScopeOrBranch = Boolean(
+      (Array.isArray(req.scopes) && req.scopes.length > 0) ||
+      req.branchLock ||
+      (meta && typeof meta === "object" && (meta.scope_locks || meta.module_scope || meta.target_branch || meta.branch_lock)) ||
+      /\[scope:\s*[^\]]{1,240}\]/i.test(req.text || ""),
+    );
+    const locks = extractTaskScopeLocks({
+      text: req.text,
+      scopes: req.scopes,
+      branchLock: req.branchLock,
+      meta,
+    });
 
     // ── Lane 1: Verified Node Owner Active-Turn Steer (P0-2) ──
     // ONLY when Hub-verified node owner AND Slot 1 has a real active steer-bindable
-    // turn AND runtime supplies a real `steerActivePrimary` callback!
+    // turn AND runtime supplies a real `steerActivePrimary` callback AND F's scopes
+    // do NOT conflict with any active Slot 2..N worker!
     if (verifiedOwner && this.activePrimarySteerTarget && this.opts.steerActivePrimary) {
-      const steerStartedAt = Date.now();
       const target = this.activePrimarySteerTarget;
-      const rendered = this.recordLedgerRender({ role: "worker", targetSlot: 1 });
-      req.onStage?.({ stage: "thinking", detail: "lane=owner_priority · slot=1 · steer" });
-      const res = await this.opts.steerActivePrimary({
-        taskId: req.taskId,
-        inboxId: req.inboxId,
-        from: req.from,
-        prompt: req.text,
-        activePrimaryTaskId: target.taskId,
-        activePrimarySessionId: target.sessionId,
-        ledger: rendered,
-        signal: req.signal,
-      });
-      if (res.steered) {
-        return {
-          taskId: req.taskId,
-          lane: "owner_priority",
-          workerSlot: 1,
-          steered: true,
-          steerConfirmMs: Math.max(0, res.confirmedAtMs - steerStartedAt),
-          queued: false,
-          queueWaitMs: 0,
-          replyText: res.replyText,
-          failed: res.failed === true,
-          ledgerBytesInjected: rendered.byteLength,
-        };
+      const effectiveSteerLocks: TaskScopeLockSet = hasExplicitScopeOrBranch
+        ? locks
+        : {
+            scopes: target.scopes.length > 0 ? [...target.scopes] : ["*"],
+            ...(locks.branchLock ? { branchLock: locks.branchLock } : {}),
+          };
+
+      let conflictWithOtherSlot = false;
+      for (const [otherSlot, otherLock] of this.activeLocks.entries()) {
+        if (otherSlot === 1) continue;
+        if (hasScopeOrBranchConflict(otherLock, effectiveSteerLocks).conflict) {
+          conflictWithOtherSlot = true;
+          break;
+        }
       }
-      // Runtime declined steer (e.g. turn ended right before steer) -> fall through
-      // cleanly to ordinary scope-checked admission & verifier gate!
+
+      if (!conflictWithOtherSlot) {
+        const steerStartedAt = Date.now();
+        const prevSlot1Lock = this.activeLocks.get(1);
+        const prevSlot1Owner = this.activeSlotOwnerTaskId.get(1);
+        const steerBranch = effectiveSteerLocks.branchLock ?? target.branch ?? "primary";
+        const steerBaseCommit = await resolveGitHeadCommit(this.opts.sourceDir);
+
+        // Claim Slot 1 lock & ownership BEFORE cancelling A so A's `finally` NEVER clears
+        // Slot 1's lock while steered F is running!
+        this.activeLocks.set(1, effectiveSteerLocks);
+        this.activeSlotOwnerTaskId.set(1, req.taskId);
+        this.ledger.upsert({
+          slot: 1,
+          lane: "owner_priority",
+          taskId: req.taskId,
+          from: req.from,
+          summary: redactStudioText(req.text, this.opts.knownSecrets ?? []).slice(0, 120),
+          scopes: [...effectiveSteerLocks.scopes],
+          branch: steerBranch,
+          workDir: this.opts.sourceDir,
+          ephemeralWorktree: false,
+          subphase: "running",
+          startedAt: steerStartedAt,
+        });
+
+        const rendered = this.recordLedgerRender({
+          role: "worker",
+          targetSlot: 1,
+          assignedScopes: effectiveSteerLocks.scopes,
+          assignedBranch: steerBranch,
+        });
+        req.onStage?.({ stage: "thinking", detail: "lane=owner_priority · slot=1 · steer" });
+
+        let steeredAccepted = false;
+        try {
+          const res = await this.opts.steerActivePrimary({
+            taskId: req.taskId,
+            inboxId: req.inboxId,
+            from: req.from,
+            prompt: req.text,
+            activePrimaryTaskId: target.taskId,
+            activePrimarySessionId: target.sessionId,
+            ledger: rendered,
+            signal: req.signal,
+          });
+          if (res.steered) {
+            steeredAccepted = true;
+            let finalReply = res.replyText;
+            let finalFailed = res.failed === true;
+            let verificationReport: StudioVerificationReport | undefined;
+
+            // P0-2: Steered owner writes on Slot 1 MUST also obey Verifier Gate when enabled!
+            if (!finalFailed && this.opts.config.enableVerifierGate) {
+              if (!this.opts.runVerifier) {
+                finalReply = "独立质检门（enableVerifierGate）已开启，但未配置 runVerifier 处理器。";
+                finalFailed = true;
+              } else {
+                const verifierOutcome = await this.runVerifierGateLoop({
+                  slot: 1,
+                  lane: "owner_priority",
+                  deliveryId: `steer-${req.taskId}-${randomUUID().slice(0, 8)}`,
+                  workDir: this.opts.sourceDir,
+                  baseCommit: steerBaseCommit,
+                  ephemeralWorktree: false,
+                  branch: steerBranch,
+                  locks: effectiveSteerLocks,
+                  req,
+                  initialWorkerReply: res.replyText,
+                  initialWorkerSessionId: res.sessionId,
+                  runWorker: this.opts.runPrimaryWorker,
+                });
+                finalReply = verifierOutcome.finalReply;
+                finalFailed = !verifierOutcome.report.passed;
+                verificationReport = verifierOutcome.report;
+              }
+            }
+
+            return {
+              taskId: req.taskId,
+              lane: "owner_priority",
+              workerSlot: 1,
+              steered: true,
+              steerConfirmMs: Math.max(0, res.confirmedAtMs - steerStartedAt),
+              queued: false,
+              queueWaitMs: 0,
+              replyText: finalReply,
+              failed: finalFailed,
+              ledgerBytesInjected: rendered.byteLength,
+              ...(verificationReport ? { verification: verificationReport } : {}),
+            };
+          }
+        } catch (err: any) {
+          steeredAccepted = true;
+          if (err instanceof AcpTurnCancelledError || isTurnAbort(err)) {
+            return {
+              taskId: req.taskId,
+              lane: "owner_priority",
+              workerSlot: 1,
+              steered: true,
+              queued: false,
+              queueWaitMs: 0,
+              cancelled: true,
+              cancelledError: err,
+              replyText:
+                err instanceof AcpTurnCancelledError && err.partialReplyText.trim()
+                  ? `已按要求停止。\n\n停止前已产出：\n${err.partialReplyText.trim()}`
+                  : "已按要求停止。",
+              failed: false,
+              ledgerBytesInjected: rendered.byteLength,
+            };
+          }
+          return {
+            taskId: req.taskId,
+            lane: "owner_priority",
+            workerSlot: 1,
+            steered: true,
+            queued: false,
+            queueWaitMs: 0,
+            replyText: `owner steer 执行失败: ${String(err?.message || err)}`,
+            failed: true,
+            ledgerBytesInjected: rendered.byteLength,
+          };
+        } finally {
+          if (this.activeSlotOwnerTaskId.get(1) === req.taskId) {
+            if (!steeredAccepted && prevSlot1Owner && prevSlot1Lock) {
+              // Steer declined (e.g. turn ended right before cancel) -> restore previous lock state before falling through!
+              this.activeLocks.set(1, prevSlot1Lock);
+              this.activeSlotOwnerTaskId.set(1, prevSlot1Owner);
+            } else {
+              this.ledger.remove(1);
+              this.activeLocks.delete(1);
+              this.activeSlotOwnerTaskId.delete(1);
+              void this.drainWaitingQueue();
+            }
+          }
+        }
+      }
+      // Conflict with Slot 2..N OR runtime declined steer -> fall through cleanly
+      // to ordinary scope-checked admission (waiting behind conflicting Slot 2..N)!
     }
 
     // ── Lane 2: Read-Only Fast Lane (#6504 `/进度` or 90s credential-free snapshot consult) ──
@@ -2476,16 +2773,6 @@ export class MultiSessionStudio {
     }
 
     // ── Lane 3: Write Worker Pool (Slot 1..maxWriteWorkers) + Scope/Branch Mutex ──
-    // Non-owner authenticated Dashboard users AND owners without an active steer-bindable
-    // turn BOTH pass through full scope/branch conflict checks (including against Slot 2+!),
-    // deadlines, cancellation signals, and the Verifier Gate!
-    const locks = extractTaskScopeLocks({
-      text: req.text,
-      scopes: req.scopes,
-      branchLock: req.branchLock,
-      meta,
-    });
-
     const admission = this.tryClaimWriteSlot(locks);
     if (admission.claimedSlot !== null) {
       return this.executeOnClaimedSlot({
@@ -2495,6 +2782,7 @@ export class MultiSessionStudio {
         laneOverride: verifiedOwner && admission.claimedSlot === 1 ? "owner_priority" : "parallel_write",
         queued: false,
         queueWaitMs: 0,
+        ...(req.queueBudgetMs !== undefined ? { hardDeadlineAtMs: Date.now() + req.queueBudgetMs } : {}),
       });
     }
 
@@ -2780,8 +3068,9 @@ export class MultiSessionStudio {
     queued: boolean;
     queueWaitMs: number;
     waitReason?: StudioWaitReason;
+    hardDeadlineAtMs?: number;
   }): Promise<StudioTaskOutcome> {
-    const { slot, locks, req, queued, queueWaitMs, waitReason } = params;
+    const { slot, locks, req, queued, queueWaitMs, waitReason, hardDeadlineAtMs } = params;
     const lane: "owner_priority" | "parallel_write" = params.laneOverride ?? "parallel_write";
     const useEphemeralWorktree = slot >= 2;
     const deliveryId = `slot${slot}-${req.taskId}-${randomUUID().slice(0, 8)}`;
@@ -2790,18 +3079,48 @@ export class MultiSessionStudio {
     let handoffManifestPath: string | undefined;
     let cleanupAlert: string | undefined;
 
+    this.activeSlotOwnerTaskId.set(slot, req.taskId);
+
     try {
       if (req.signal?.aborted) {
         throw req.signal.reason ?? new Error("task aborted before slot startup");
+      }
+      if (hardDeadlineAtMs !== undefined && Date.now() >= hardDeadlineAtMs) {
+        return {
+          taskId: req.taskId,
+          lane,
+          workerSlot: null,
+          queued,
+          queueWaitMs,
+          ...(waitReason ? { waitReason } : {}),
+          grantedBeforeCancel: queued,
+          notAccepted: true,
+          replyText: `任务 ${req.taskId} 开工前已超过硬截止预算，已终态结算`,
+          failed: true,
+        };
       }
 
       let workDir = this.opts.sourceDir;
       let branch = locks.branchLock ?? "primary";
       if (useEphemeralWorktree) {
         preparedWorktree = await this.prepareSecondarySlotWorktree(slot, req.taskId);
-        // P0-1: Re-check close/abort IMMEDIATELY after async worktree creation!
+        // P0-1: Re-check close, abort, AND hard deadline IMMEDIATELY after async worktree creation!
         if (this.closed || req.signal?.aborted) {
           throw req.signal?.reason ?? new Error("task aborted after worktree preparation");
+        }
+        if (hardDeadlineAtMs !== undefined && Date.now() >= hardDeadlineAtMs) {
+          return {
+            taskId: req.taskId,
+            lane,
+            workerSlot: null,
+            queued,
+            queueWaitMs,
+            ...(waitReason ? { waitReason } : {}),
+            grantedBeforeCancel: queued,
+            notAccepted: true,
+            replyText: `任务 ${req.taskId} 在二工位建工位期间超过硬截止预算，已终止启动并清理工位`,
+            failed: true,
+          };
         }
         workDir = preparedWorktree.worktreePath;
         branch = preparedWorktree.branch;
@@ -2811,12 +3130,14 @@ export class MultiSessionStudio {
       // made during the turn are always included in baseline-to-artifact diff!
       const slotBaseCommit = preparedWorktree?.baseCommit ?? (await resolveGitHeadCommit(workDir));
 
+      // P0-5: ALWAYS redact full text BEFORE truncating 120 chars for whiteboard summary!
+      const redactedSummary = redactStudioText(req.text, this.opts.knownSecrets ?? []).slice(0, 120);
       this.ledger.upsert({
         slot,
         lane,
         taskId: req.taskId,
         from: req.from,
-        summary: req.text.slice(0, 120),
+        summary: redactedSummary,
         scopes: [...locks.scopes],
         branch,
         workDir,
@@ -3052,6 +3373,24 @@ export class MultiSessionStudio {
         ...(verificationReport ? { verification: verificationReport } : {}),
       };
     } catch (err: any) {
+      // P0-3: Preserve user interrupt/stop cancellation type & partial output instead of
+      // flattening into a generic "multi-session slot X 执行失败" error!
+      if (err instanceof AcpTurnCancelledError || isTurnAbort(err)) {
+        const partial = err instanceof AcpTurnCancelledError ? err.partialReplyText.trim() : "";
+        return {
+          taskId: req.taskId,
+          lane,
+          workerSlot: slot,
+          queued,
+          queueWaitMs,
+          ...(waitReason ? { waitReason } : {}),
+          cancelled: true,
+          cancelledError: err,
+          replyText: partial ? `已按要求停止。\n\n停止前已产出：\n${partial}` : "已按要求停止。",
+          failed: false,
+          ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),
+        };
+      }
       return {
         taskId: req.taskId,
         lane,
@@ -3079,9 +3418,14 @@ export class MultiSessionStudio {
           });
         }
       }
-      this.ledger.remove(slot);
-      this.activeLocks.delete(slot);
-      void this.drainWaitingQueue();
+      // P0-2: Only release this slot's lock & ledger if this task is still the slot's owner
+      // (a steered owner follow-up F may have already taken ownership of Slot 1!).
+      if (this.activeSlotOwnerTaskId.get(slot) === req.taskId) {
+        this.ledger.remove(slot);
+        this.activeLocks.delete(slot);
+        this.activeSlotOwnerTaskId.delete(slot);
+        void this.drainWaitingQueue();
+      }
     }
   }
 
@@ -3129,6 +3473,7 @@ export class MultiSessionStudio {
         snapshotParentDir: this.opts.readOnlySnapshotParentDir,
         generation: this.processGeneration,
         requiredChangedFiles: preEvidence.changedFiles,
+        deletedFiles: preEvidence.deletedFiles,
       });
       if (roSnapshot.missingRequiredFiles.length > 0) {
         roSnapshot.cleanup();
@@ -3236,6 +3581,13 @@ export class MultiSessionStudio {
         if (!hasSufficientVerifierEvidence(verdict.evidence)) {
           effectivePassed = false;
           effectiveIssues.push("verifier_insufficient_evidence: concrete diff_checked=true, tests_passed!=false, and non-empty tests_run required");
+        }
+        const sensitiveChanged = preEvidence.changedFiles.filter((f) => isSensitiveSnapshotFile(f));
+        if (sensitiveChanged.length > 0) {
+          effectivePassed = false;
+          effectiveIssues.push(
+            `verifier_sensitive_file_changed: ${sensitiveChanged.join(", ")} (sensitive files excluded from snapshot require explicit manual review)`,
+          );
         }
         const nonSensitiveChanged = preEvidence.changedFiles.filter((f) => !isSensitiveSnapshotFile(f));
         if (nonSensitiveChanged.length > 0) {
@@ -3440,6 +3792,12 @@ export class MultiSessionStudio {
         this.waitingQueue.splice(idx, 1);
         entry.phase = "settled";
         entry.abortCleanup?.();
+        // P0-1: If a guarded `/queue/claim` was previously attempted and deferred back to
+        // waitingQueue, NEVER blindly emit `not_started` (would hit Hub 409 delivery_claimed)!
+        if (entry.grantPendingConfirmation) {
+          void this.settlePendingGrantExit(entry, "timeout");
+          return;
+        }
         const { replyText } = this.emitStructuredNotStarted(entry, "timeout");
         entry.resolve({
           taskId: entry.taskId,
@@ -3469,6 +3827,29 @@ export class MultiSessionStudio {
           this.waitingQueue.splice(idx, 1);
           entry.phase = "settled";
           if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
+          // P0-1: Preserve grantPendingConfirmation across re-queue on abort too!
+          if (entry.grantPendingConfirmation) {
+            void this.settlePendingGrantExit(entry, "abort");
+            return;
+          }
+          const reason = req.signal?.reason;
+          // P0-3: Targeted user interrupt/stop on a waiting task exits cleanly as user-cancelled!
+          if (reason instanceof AcpTurnCancelledError || isTurnAbort(reason)) {
+            entry.queueWatch?.close();
+            entry.resolve({
+              taskId: req.taskId,
+              lane: "waiting_queue",
+              workerSlot: null,
+              queued: true,
+              queueWaitMs: Math.max(0, Date.now() - entry.enqueuedAt),
+              waitReason: entry.waitReason,
+              cancelled: true,
+              cancelledError: reason,
+              replyText: "已按要求停止。",
+              failed: false,
+            });
+            return;
+          }
           const { replyText } = this.emitStructuredNotStarted(entry, "queue_full", { earlyClose: true });
           entry.resolve({
             taskId: req.taskId,
@@ -3555,6 +3936,13 @@ export class MultiSessionStudio {
             from: candidate.from,
             requiresStartGrant: Boolean(candidate.request.onQueueReceipt) && candidate.terminalReply !== true,
           };
+          if (binding.requiresStartGrant) {
+            // P0-1: Mark grantPendingConfirmation BEFORE invoking `/queue/claim` so even if
+            // the response is lost and the entry re-enters waitingQueue, close/abort/timeout
+            // will NEVER blindly post `not_started` (preventing 409 delivery_claimed)!
+            candidate.grantPendingConfirmation = true;
+            candidate.lastClaimBinding = binding;
+          }
           try {
             this.checkingEntry = candidate;
             this.inFlightChecks.add(candidate);
@@ -3583,52 +3971,14 @@ export class MultiSessionStudio {
             candidate.phase = "settled";
             if (candidate.timeoutTimer) clearTimeout(candidate.timeoutTimer);
             candidate.abortCleanup?.();
-            const waitMs = Math.max(0, Date.now() - candidate.enqueuedAt);
-
-            // P0-1: If a guarded `/queue/claim` may have succeeded on Hub while its response
-            // was lost, reconcile ONCE with the SAME original ticket before touching `not_started`!
-            // If Hub confirms `true` OR status remains uncertain (`"defer"`), fail closed
-            // terminally WITHOUT emitting `not_started` (preventing 409 `delivery_claimed` split)!
-            if (this.opts.shouldStartQueued && binding?.requiresStartGrant) {
-              let reconciled: QueueDecision = "defer";
-              try {
-                reconciled = await this.opts.shouldStartQueued({ ...binding, reconcile: true });
-              } catch {
-                reconciled = "defer";
-              }
-              candidate.queueWatch?.close();
-              if (reconciled === false) {
-                candidate.resolve({
-                  taskId: candidate.taskId,
-                  lane: "waiting_queue",
-                  workerSlot: null,
-                  queued: true,
-                  queueWaitMs: waitMs,
-                  waitReason: candidate.waitReason,
-                  replyText: "",
-                  failed: false,
-                  skipped: true,
-                });
-                continue;
-              }
-              candidate.resolve({
-                taskId: candidate.taskId,
-                lane: "waiting_queue",
-                workerSlot: null,
-                queued: true,
-                queueWaitMs: waitMs,
-                waitReason: candidate.waitReason,
-                grantedBeforeCancel: true,
-                notAccepted: true,
-                replyText:
-                  reconciled === true
-                    ? `任务 ${candidate.taskId} 在 Hub 已获开工许可，因超时或节点关闭已终态结算`
-                    : `任务 ${candidate.taskId} 开工许可确认响应丢失（可能已在 Hub 获批），为防止状态分裂已终态结算`,
-                failed: true,
-              });
+            if (candidate.grantPendingConfirmation) {
+              await this.settlePendingGrantExit(
+                candidate,
+                this.closed ? "close" : isAborted ? "abort" : "timeout",
+              );
               continue;
             }
-
+            const waitMs = Math.max(0, Date.now() - candidate.enqueuedAt);
             const preferredReason: WireQueueNotStartedReason = isExpired && !this.closed && !isAborted
               ? "timeout"
               : "queue_full";
@@ -3711,7 +4061,8 @@ export class MultiSessionStudio {
           continue;
         }
 
-        // Execute immediately on the already-reserved slot!
+        // Execute immediately on the already-reserved slot (carrying hardDeadlineAtMs so
+        // async Slot 2 worktree creation also re-checks hard deadline before calling worker!).
         void this.executeOnClaimedSlot({
           slot: reservedSlot,
           locks: candidate.locks,
@@ -3719,6 +4070,7 @@ export class MultiSessionStudio {
           queued: true,
           queueWaitMs: waitMs,
           waitReason: candidate.waitReason,
+          hardDeadlineAtMs: candidate.hardDeadlineAt,
         }).then(candidate.resolve, candidate.reject);
       }
 
