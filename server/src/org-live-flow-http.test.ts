@@ -533,3 +533,86 @@ describe("#6119 GET /api/org/live-flow HTTP integration", () => {
     expect(detailBody.tasks[0].result).toBe(hugeResult);
   });
 });
+
+describe("#6515 current executions", () => {
+  test("counts exact starts outside history and event windows, not submissions, ACKs or stale tasks", async () => {
+    const now = Date.now();
+    const ago = (mins: number) => formatUtcDbTimestamp(now - mins * 60_000);
+    const make = (kind: string, status = "running", target = ALPHA, targetId = ALPHA_ID, mins = 6) => {
+      const id = `exec_${kind}_${stamp}`;
+      insertTask({ id, from: "hub", to: target, toNodeId: targetId, status, createdAt: ago(mins) });
+      return id;
+    };
+    const started = make("consumed", "acked", ALPHA, ALPHA_ID, 130);
+    const long = make("long", "running", ALPHA, ALPHA_ID, 1500);
+    const stale = make("stale", "running", ALPHA, ALPHA_ID, 1600);
+    const terminal = make("done", "replied");
+    const hidden = make("beta", "delivered", BETA, BETA_ID);
+    db.run("UPDATE tasks SET consumed_at=created_at WHERE task_id IN (?1, ?2, ?3, ?4, ?5)", [started, long, stale, terminal, hidden]);
+    db.run("UPDATE tasks SET last_activity_at=?1 WHERE task_id=?2", [ago(3), long]);
+    const notStarted = make("claim", "acked");
+    db.run("UPDATE tasks SET started_at=created_at, runtime_submitted_at=created_at WHERE task_id=?1", [notStarted]);
+    const queued = make("queue");
+    db.run("INSERT INTO task_queue_receipts (task_id, inbox_id, phase_no, budget_ms, snapshot) VALUES (?1, ?2, 1, 1000, ?3)",
+      [queued, queued, JSON.stringify({ version: 1, phase: "delayed" })]);
+    db.run("UPDATE tasks SET expires_at=?1 WHERE task_id=?2", [ago(1), make("expired", "created")]);
+    const cross = `cross_${stamp}`;
+    insertTask({ id: cross, from: "hub", to: ALPHA, toNodeId: OTHER_ID, networkId: netB, createdAt: ago(1) });
+    db.run("UPDATE tasks SET consumed_at=created_at WHERE task_id=?1", [cross]);
+    const query = `network_id=${netA}&limit=1&window_minutes=1`;
+    const live = query + "&include_execution=1";
+    expect((await getFlow(ownerAToken, query)).body.execution).toBeUndefined();
+    expect((await getFlow(nodeAlphaToken, live)).body.execution).toBeUndefined();
+    expect((await getFlow(ownerBToken, live)).status).toBe(403);
+    const first = await getFlow(ownerAToken, live);
+    expect(first.body.execution).toMatchObject({ network_id: netA, target: null, version: 1, executing: 3, waiting: 1, queued: 1, partial: false });
+    expect(first.body.execution.nodes).toHaveLength(2);
+    const restricted = (await getFlow(restrictedMemberToken, live)).body.execution;
+    expect(restricted).toMatchObject({ restricted: true, executing: 2, waiting: 1, queued: 1 });
+    expect(JSON.stringify(restricted)).not.toContain(BETA);
+    expect(JSON.stringify(restricted)).not.toContain(queued);
+    const tasks = async (extra = "") => (await fetch(base + "/api/tasks?" + live + "&to_name=" + ALPHA + "&skip_stats=1" + extra, {
+      headers: { Authorization: "Bearer " + ownerAToken },
+    })).json() as Promise<any>;
+    const chat = await tasks();
+    expect(chat.tasks).toHaveLength(1);
+    expect(chat.execution).toMatchObject({ target: ALPHA, executing: 2, waiting: 1, queued: 1 });
+    expect((await tasks("&from_name=hub")).execution).toBeUndefined();
+    const only = await getFlow(ownerAToken, live + "&execution_only=1&to_name=" + ALPHA);
+    expect(only.body).toEqual({ ok: true, execution: chat.execution });
+    expect((await getFlow(ownerAToken, live + "&execution_only=1")).body).toEqual({ ok: true, execution: first.body.execution });
+    expect((await getFlow(ownerAToken, live, { "If-None-Match": first.etag! })).status).toBe(304);
+    db.run("UPDATE tasks SET status='replied', completed_at=?1 WHERE task_id=?2", [ago(2), started]);
+    const changed = await getFlow(ownerAToken, live, { "If-None-Match": first.etag! });
+    expect(changed.status).toBe(200);
+    expect(changed.body.execution.executing).toBe(2);
+    expect((await tasks()).execution.executing).toBe(1);
+  });
+
+  test("requires fresh work evidence and a scoped human read, preserving legacy payloads", async () => {
+    const { executionProjection, executionQuery } = await import("./task-execution-summary.js");
+    const { reportTaskStageMemory } = await import("./task-stage-memory.js");
+    const now = Date.now();
+    const scope = { networkId: netA, networkIds: null };
+    const qs = new URLSearchParams({ network_id: netA, include_execution: "1" });
+    for (const stage of ["starting", "thinking", "tool", "responding"]) {
+      const id = stage + "_" + stamp;
+      insertTask({ id, from: "hub", to: ALPHA, toNodeId: ALPHA_ID, status: "running", createdAt: formatUtcDbTimestamp(now) });
+      const pushed = reportTaskStageMemory({ tokenId: "fixture", networkId: netA, nodeToken: true, taskId: id, stage }, {
+        resolveCaller: () => ({ ok: true, kind: "node", nodeId: ALPHA_ID, alias: ALPHA, networkId: netA } as const),
+        pushDeps: { pushToSession: () => {}, pushToObserver: () => {} },
+      });
+      expect(pushed.ok).toBe(true);
+    }
+    expect(executionProjection(db, scope, qs, true).execution).toMatchObject({ executing: 3, waiting: 1, queued: 0 });
+    expect(executionProjection(db, scope, qs, false)).toEqual({});
+    expect(executionProjection(db, { networkId: null, networkIds: [netA] }, qs, true)).toEqual({});
+    expect(executionProjection(db, { networkId: netB, networkIds: null }, qs, true)).toEqual({});
+    const { sql, args } = executionQuery(scope, ALPHA, now);
+    expect(sqliteToPostgres(sql)).toContain("$3");
+    if (!process.env.COMMHUB_TEST_PG_URL) {
+      const plan = db.all<any>("EXPLAIN QUERY PLAN " + sql, ...args);
+      expect(JSON.stringify(plan)).toContain("idx_tasks_open_activity");
+    }
+  });
+});

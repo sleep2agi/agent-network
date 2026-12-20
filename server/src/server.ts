@@ -88,6 +88,7 @@ import { countPendingInboxMessages, queryRecentInboxMessages } from "./inbox-mes
 import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
 import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle-read.js";
+import { executionProjection } from "./task-execution-summary.js";
 import { parseOrgLiveFlowQuery, queryOrgLiveFlow } from "./org-live-flow.js";
 import { withTaskAttachmentSummary } from "./task-attachment-summary.js";
 import { queryNeedsYou, validateNeedsYouQuery } from "./needs-you.js";
@@ -11302,8 +11303,14 @@ return Bun.serve({
       if (!parsed.ok) {
         return withCors(req, Response.json({ ok: false, error: parsed.error }, { status: 400 }));
       }
-      const payload = queryOrgLiveFlow(db, restScope, parsed.params);
-      return withCors(req, conditionalJson(req, payload, { cache: false }));
+      const only = url.searchParams.get("execution_only") === "1";
+      const target = only ? url.searchParams.get("to_name")?.trim() || undefined : undefined;
+      const counts = url.searchParams.get("include_execution") === "1"
+        ? executionProjection(db, restScope, url.searchParams, !!restAuth?.userId && !restAuth.networkId && isHumanToken(restAuth.tokenId), target)
+        : {};
+      // SSE wake-ups need counters only. No event scan or previews on this path.
+      const payload = only ? { ok: true } : queryOrgLiveFlow(db, restScope, parsed.params);
+      return withCors(req, conditionalJson(req, { ...payload, ...counts }, { cache: false }));
     }
 
     // #6130 / #6158 — Ultra-lightweight read-only "Needs You" human attention inbox (optional ?kind=, fair slice, ETag 304 + strict human/role/tenant isolation).
@@ -11384,7 +11391,10 @@ return Bun.serve({
       // 任何会改变响应的状态（status / result / acked / late_replies / created_at…）变了 ETag 必变；
       // 没变且客户端带 If-None-Match ⇒ 304 空体（省掉 691KB 正文与 ~48ms gzip）。
       if (skipStats) {
-        return withCors(req, conditionalJson(req, { ok: true, tasks: rows, count: rows.length }, { cache: false }));
+        const counts = toName && !fromName && !status && !taskId && !before && url.searchParams.get("include_execution") === "1"
+          ? executionProjection(db, restScope, url.searchParams, !!restAuth?.userId && !restAuth.networkId && isHumanToken(restAuth.tokenId), toName)
+          : {};
+        return withCors(req, conditionalJson(req, { ok: true, tasks: rows, count: rows.length, ...counts }, { cache: false }));
       }
       const statsParams: any[] = [];
       let statsSql = "SELECT status, COUNT(*) as count FROM tasks WHERE 1=1";
