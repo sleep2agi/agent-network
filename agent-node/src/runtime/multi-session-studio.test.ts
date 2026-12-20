@@ -1249,10 +1249,10 @@ describe("#6507 P0-6: Terminal Reply Exemption, Reply Mutex/Per-Item Update & Pr
     expect(seenGuardedCount).toBe(1);
     expect(held.limit(now + 500)).toBe(21);
 
-    // Static check confirming cli.ts applies `heldCodexRows.limit()` and `heldCodexRows.ready(pending)` for multi-session ACP!
+    // Static check confirming cli.ts applies `heldCodexRows.limit()` and `heldCodexRows.ready(pending)` for ACP multi-session too!
     const cliSource = readFileSync(new URL("../cli.ts", import.meta.url), "utf8");
     const getInboxSlice = cliSource.slice(cliSource.indexOf("const heldCodexRows"), cliSource.indexOf("const ackMessage"));
-    expect(getInboxSlice).toContain("isLiveMultiSessionStudioActive()");
+    expect(getInboxSlice).toContain("const limit = heldCodexRows.limit();");
     expect(getInboxSlice).toContain("heldCodexRows.ready(pending)");
   });
 });

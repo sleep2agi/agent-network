@@ -3441,8 +3441,7 @@ let warnedLegacyHumanInbox = false;
 const heldCodexRows = new ProtectedRedeliveries();
 const getInbox = async () => {
   const alias = await liveAlias();
-  const useProtectedHold = RUNTIME === "codex-app-server" || isLiveMultiSessionStudioActive();
-  const limit = useProtectedHold ? heldCodexRows.limit() : 20;
+  const limit = heldCodexRows.limit();
   const result = await callCommHub("get_inbox", { alias, limit, human_first: true });
   if (result?.human_inbox?.version !== 1 && !warnedLegacyHumanInbox) {
     warnedLegacyHumanInbox = true;
@@ -8875,62 +8874,50 @@ function think(
     // is up.
     return Promise.resolve(`执行出错: agent-node 重启中（config-apply drain），任务暂不处理，请稍后重发`);
   }
-  const run = async (override?: {
-    prompt?: string;
-    sender?: string;
-    deliveryId?: string;
-    slot?: number;
-    signal?: AbortSignal;
-    skipGlobalTaskEnv?: boolean;
-  }) => {
-    const effectiveTask = override?.prompt ?? task;
-    const effectiveFrom = override?.sender ?? from;
+  const run = async () => {
+    // Expose CURRENT_TASK_ID for runtime processes (Claude SDK / Codex)
+    // so the LLM can pass it as parent_task_id when delegating sub-tasks.
+    // Server has a fallback (latest open task to this caller) but explicit
+    // is more reliable for multi-task interleavings.
     const prev = process.env.CURRENT_TASK_ID;
-    if (!override?.skipGlobalTaskEnv) {
-      if (taskId) process.env.CURRENT_TASK_ID = taskId; else delete process.env.CURRENT_TASK_ID;
-    }
+    if (taskId) process.env.CURRENT_TASK_ID = taskId; else delete process.env.CURRENT_TASK_ID;
+    // #142 — track in-flight task count for per-agent telemetry. thinkQueue
+    // serializes so the counter is mostly 0 or 1, but the increment/decrement
+    // pattern is still correct under future concurrency changes.
     preStartRuntimePhase = false;
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
     try {
       if (RUNTIME === "codex") {
+        // #141 Phase 1.3 — opt-in to direct app-server stdio.
         if (process.env.ANET_CODEX_STDIO_DIRECT === "1") {
-          return await processWithCodexStdio(effectiveTask, effectiveFrom, images, evidence);
+          return await processWithCodexStdio(task, from, images, evidence);
         }
-        return await processWithCodex(effectiveTask, effectiveFrom, images, evidence);
+        return await processWithCodex(task, from, images, evidence);
       }
       if (RUNTIME === "grok") {
         return GROK_EXECUTION_MODE === "cli"
           ? GROK_COPRESENCE
-            ? await processWithGrokCopresence(effectiveTask, effectiveFrom, taskId, images, evidence)
-            : await processWithGrokCli(effectiveTask, effectiveFrom, images, evidence)
-          : await processWithGrok(effectiveTask, effectiveFrom, images, evidence, taskId, {
-              deliveryId: override?.deliveryId,
-              slot: override?.slot,
-              signal: override?.signal,
-            });
+            ? await processWithGrokCopresence(task, from, taskId, images, evidence)
+            : await processWithGrokCli(task, from, images, evidence)
+          : await processWithGrok(task, from, images, evidence);
       }
       if (RUNTIME === "antigravity") {
-        return await processWithAntigravity(effectiveTask, effectiveFrom, images, evidence, taskId, {
-          deliveryId: override?.deliveryId,
-          slot: override?.slot,
-          signal: override?.signal,
-        });
+        return await processWithAntigravity(task, from, images, evidence, taskId);
       }
       if (RUNTIME === "opencode") {
-        const nextTask = prependConfiguredSecretKeysHint(effectiveTask, persistentSecretKeysHint.nextHint());
-        return await processWithOpencode(nextTask, effectiveFrom, images, evidence, taskId);
+        // #1879 ③ —— 把 taskId 带进去，排队项才有归属。
+        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+        return await processWithOpencode(task, from, images, evidence, taskId);
       }
       if (RUNTIME === "codex-app-server") {
-        const nextTask = prependConfiguredSecretKeysHint(effectiveTask, persistentSecretKeysHint.nextHint());
-        return await processWithCodexAppServer(nextTask, effectiveFrom, taskId, steerIfExternalTurn, evidence, trackReceipt);
+        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+        return await processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
       }
-      return await processWithClaude(effectiveTask, effectiveFrom, images, evidence);
+      return await processWithClaude(task, from, images, evidence);
     } finally {
       if (stopTurn) activeStopTurns.delete(stopTurn);
-      if (!override?.skipGlobalTaskEnv) {
-        if (prev !== undefined) process.env.CURRENT_TASK_ID = prev; else delete process.env.CURRENT_TASK_ID;
-      }
+      if (prev !== undefined) process.env.CURRENT_TASK_ID = prev; else delete process.env.CURRENT_TASK_ID;
       decrementInFlight();
     }
   };
@@ -8955,15 +8942,20 @@ function think(
     const studioTaskId = taskId || `local-${crypto.randomUUID()}`;
     const inboxId = studioContext?.inboxId;
     studioPrimaryCallers.set(studioTaskId, (nextPrompt, sender, meta) => {
-      const runSlot1 = () =>
-        run({
-          prompt: nextPrompt,
-          sender,
-          deliveryId: meta.deliveryId,
-          slot: meta.slot,
-          signal: meta.signal,
-          skipGlobalTaskEnv: true,
-        });
+      const runSlot1 = async () => {
+        preStartRuntimePhase = false;
+        incrementInFlight();
+        if (stopTurn) activeStopTurns.add(stopTurn);
+        try {
+          if (RUNTIME === "antigravity") {
+            return await processWithAntigravity(nextPrompt, sender, images, evidence, taskId, meta);
+          }
+          return await processWithGrok(nextPrompt, sender, images, evidence, taskId, meta);
+        } finally {
+          if (stopTurn) activeStopTurns.delete(stopTurn);
+          decrementInFlight();
+        }
+      };
       const queued = thinkQueue.then(runSlot1, runSlot1);
       thinkQueue = queued.then(() => {}, () => {});
       return queued;
