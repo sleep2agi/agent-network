@@ -10704,6 +10704,7 @@
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::production CLI adapter + real Hub and WS: owned steer once, immutable consumed context, own automatic answer": 1,
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::real Hub + WS: independent reply turn keeps original consumption and only answers its task": 1,
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::real Hub: cancelled or expired follow-up cannot receive a normal or new-turn late reply": 1,
+  "tests/test1163-human-inbox/human-inbox.test.ts::Codex can see a later human and ordinary row behind a held protected page": 1,
   "tests/test1163-human-inbox/human-inbox.test.ts::Hub stamps node forgeries, legacy/scheduler/malformed/nested metadata stays ordinary": 1,
   "tests/test1163-human-inbox/human-inbox.test.ts::deep human enters reserved slot once without displacing 19 claimed ordinary handlers": 1,
   "tests/test1163-human-inbox/human-inbox.test.ts::metadata scan remains recipient/network scoped and ordinary reads retain FIFO": 1,
@@ -21461,6 +21462,7 @@
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::production CLI adapter + real Hub and WS: owned steer once, immutable consumed context, own automatic answer",
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::real Hub + WS: independent reply turn keeps original consumption and only answers its task",
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::real Hub: cancelled or expired follow-up cannot receive a normal or new-turn late reply",
+  "tests/test1163-human-inbox/human-inbox.test.ts::Codex can see a later human and ordinary row behind a held protected page",
   "tests/test1163-human-inbox/human-inbox.test.ts::Hub stamps node forgeries, legacy/scheduler/malformed/nested metadata stays ordinary",
   "tests/test1163-human-inbox/human-inbox.test.ts::deep human enters reserved slot once without displacing 19 claimed ordinary handlers",
   "tests/test1163-human-inbox/human-inbox.test.ts::metadata scan remains recipient/network scoped and ordinary reads retain FIFO",
@@ -21514,7 +21516,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "c6209e3fc834b37916f2a696ebd8ef1fc2aca8a5",
+  "commit": "e43bbbff815392c3143ec7bc0dd7f6c9a375b0b0",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

@@ -1,3 +1,4 @@
+import { ProtectedRedeliveries } from "../../agent-node/src/runtime/codex-app-server/queue-claim";
 import { createInboxRecovery } from "../../agent-node/src/runtime/inbox-recovery";
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -49,16 +50,38 @@ const meta = (n: number) => ({source:"dashboard-chat", client_request_id:"dreq_"
 function seed(n:number, alias=NODE, network=NET) {
   db.transaction(()=>{for(let i=0;i<n;i++) db.run("INSERT INTO inbox(id,session_name,type,priority,content,network_id,meta_json,created_at) VALUES (?1,?2,'task','high',?3,?4,?5,'2000-01-01 00:00:00')",[`${alias}_${network}_old_${i.toString().padStart(6,"0")}`,alias,"old-body-"+i,network,JSON.stringify({auth_origin:"node",...meta(i+100)})]);});
 }
-function cliInbox(node:any, warns:string[]) {
+function cliInbox(node:any, warns:string[], codex=false) {
   const src=readFileSync("/repo/agent-node/src/cli.ts","utf8");
   const a=src.indexOf("let warnedLegacyHumanInbox = false;");
   const b=src.indexOf("const ackMessage",a);
   const recovery = createInboxRecovery({ intervalMs: 15000, suspended: () => false, wake: () => {} });
-  return new Function("liveAlias","callCommHub","warn","inboxRecovery","debug",src.slice(a,b)+";return getInbox;")(
+  if (a < 0 || b < a) throw new Error("cannot locate production getInbox");
+  // Execute the real TypeScript slice, including its new queue state, in both runtime modes.
+  const js=new Bun.Transpiler({loader:"ts"}).transformSync(src.slice(a,b));
+  return new Function("liveAlias","callCommHub","warn","inboxRecovery","debug","RUNTIME","ProtectedRedeliveries",
+    js+";return Object.assign(getInbox,{held:heldCodexRows});")(
     async()=>NODE, async(name:string,args:any)=>call(node[name],args),
-    (s:string)=>warns.push(s), recovery, () => {},
+    (s:string)=>warns.push(s), codex ? null : recovery, () => {}, codex ? "codex-app-server" : "opencode", ProtectedRedeliveries,
   );
 }
+test("Codex can see a later human and ordinary row behind a held protected page", async()=>{
+  seed(21);
+  const node=handlers(NODE);
+  const guarded=new Set<string>();
+  const get=cliInbox({get_inbox:async(args:any)=>{
+    const result=await call(node.get_inbox,args);
+    // Simulate protection of the first page only. Filtering and paging are production code.
+    for(const row of result.messages) if(guarded.has(row.id)) row.queue_guarded=true;
+    return {content:[{text:JSON.stringify(result)}]};
+  }},[],true);
+  const page=await get();
+  expect(page).toHaveLength(20);
+  for(const row of page) { guarded.add(row.id); get.held.hold(row.id); }
+  const human=await task("human behind held page",meta(8021));
+  const next=await get();
+  expect(next.map((r:any)=>r.content)).toEqual(["human behind held page","old-body-20"]);
+  expect(next[0].task_id).toBe(human);
+});
 for(const depth of [20,21,1000]) test(`real Hub + production CLI finds authenticated human after ${depth} blocked rows`,async()=>{
   seed(depth);
   const id=await task(`human at depth ${depth}`,meta(depth));
