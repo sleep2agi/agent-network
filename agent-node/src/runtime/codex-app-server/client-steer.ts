@@ -32,6 +32,8 @@ export interface CodexClientSteerDeps {
   }) => Promise<unknown>;
 }
 
+export type SteerGuard = (threadId: string, turnId: string) => boolean;
+
 export interface CodexClientSteerController {
   /** Register an active node-owned turn and whether it belongs to an authenticated human request. */
   noteOwnedTurnActive(turnId: string, humanOwned: boolean): void;
@@ -51,7 +53,7 @@ export interface CodexClientSteerController {
    */
   beginInterrupt(turnId?: string | null): (interrupted: boolean) => void;
   /** Inject a human client steer instruction into the currently running human turn via `turn/steer`. */
-  steerActiveTurn(instruction: string): Promise<CodexClientSteerOutcome>;
+  steerActiveTurn(instruction: string, guard?: SteerGuard): Promise<CodexClientSteerOutcome>;
 }
 
 const TURN_ENDED_ERROR_RE =
@@ -130,7 +132,7 @@ export function createCodexClientSteerController(
     return { ok: false, outcome: { ok: false, delivered: "missed", reason: "no-running-turn" } };
   };
 
-  const runSteer = async (instruction: string): Promise<CodexClientSteerOutcome> => {
+  const runSteer = async (instruction: string, guard?: SteerGuard): Promise<CodexClientSteerOutcome> => {
     const trimmed = String(instruction ?? "").trim();
     if (!trimmed) {
       return { ok: false, delivered: "failed", reason: "steer needs a non-empty instruction" };
@@ -140,6 +142,8 @@ export function createCodexClientSteerController(
     if (!target.ok) return target.outcome;
 
     const { threadId, turnId } = target;
+    // Revalidate inside the serialized lane, right before writing to Codex.
+    if (guard && !guard(threadId, turnId)) return { ok: false, delivered: "missed", reason: "target-changed" };
     try {
       const response = await deps.requestTurnSteer({
         threadId,
@@ -216,8 +220,8 @@ export function createCodexClientSteerController(
         }
       };
     },
-    steerActiveTurn(instruction) {
-      const next = steerChain.then(() => runSteer(instruction));
+    steerActiveTurn(instruction, guard) {
+      const next = steerChain.then(() => runSteer(instruction, guard));
       steerChain = next.then(() => undefined, () => undefined);
       return next;
     },

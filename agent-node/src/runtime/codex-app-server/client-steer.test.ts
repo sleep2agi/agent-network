@@ -61,6 +61,22 @@ describe("createCodexClientSteerController (#6162 PR A)", () => {
     return { state, calls, controller };
   }
 
+  test("a delayed voice follow-up cannot transfer to the next human turn", async () => {
+    const first = deferred<any>();
+    const { state, calls, controller } = makeHarness({ ownedTurnId: "A", requestTurnSteer: () => first.promise });
+    controller.noteOwnedTurnActive("A", true);
+    const speaking = controller.steerActiveTurn("first");
+    await flush();
+    const pending = controller.steerActiveTurn("second", (thread, turn) => thread === "thread_6162" && turn === "A");
+    controller.clearOwnedTurn("A");
+    state.ownedTurnId = "B";
+    controller.noteOwnedTurnActive("B", true);
+    first.resolve({ turnId: "A" });
+    await speaking;
+    expect((await pending).ok).toBe(false);
+    expect(calls.length).toBe(1);
+  });
+
   test("steers an active human-owned turn via turn/steer RPC with expectedTurnId", async () => {
     const { state, calls, controller } = makeHarness();
     state.ownedTurnId = "turn_human_1";
@@ -363,6 +379,10 @@ describe("codexAppServerThink + client-steer integration (#6162 PR A)", () => {
     await flush();
     const humanTurnId = bridge.getActiveTurnId()!;
     expect(humanTurnId).toBe("turn:anet:human_task_1");
+    expect(bridge.ownsLiveTask("human_task_1", "thread_int", humanTurnId)).toBe(true);
+    expect(bridge.ownsLiveTask("previous", "thread_int", humanTurnId)).toBe(false);
+    expect(bridge.ownsLiveTask("human_task_1", "other", humanTurnId)).toBe(false);
+    expect(bridge.ownsLiveTask("human_task_1", "thread_int", "previous")).toBe(false);
 
     const steerOk = await session.steerActiveTurn!("make it 3 bullets");
     expect(steerOk).toEqual({ ok: true, delivered: "steer", turnId: humanTurnId });
@@ -395,6 +415,7 @@ describe("codexAppServerThink + client-steer integration (#6162 PR A)", () => {
     const res1 = await humanThink;
     expect(res1.failed).toBe(false);
     expect(res1.replyText).toBe("done 3 bullets");
+    expect(bridge.ownsLiveTask("human_task_1", "thread_int", humanTurnId)).toBe(false);
 
     expect(await session.steerActiveTurn!("too late")).toEqual({
       ok: false,

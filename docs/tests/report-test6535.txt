@@ -1,0 +1,26 @@
+ANet 6535 · Codex live call controls
+
+The new config_snapshot.voice_control_v1 bit is opt-in. Only codex-app-server
+on a secure Hub connection with the original network credential, network and
+employee identity announces the capability. A legacy Hub ignores the field.
+A voice_control event is a request reference only. Claim it via the existing
+identity-pinned transport. Require the live task, exact thread and active turn.
+Recheck inside the serialized steer lane. Use the existing interrupt mechanism.
+A missed, expired or unacknowledged operation is not a success and never sends
+an extra chat task. There is no policy, sandbox or approval change.
+
+Bun 1.3.14, synthetic inputs, Docker with read-only mounts and isolated network.
+From agent-node run bun test with:
+  src/runtime/voice-control.test.ts
+  src/runtime/session-control-bridge.test.ts
+  src/runtime/codex-app-server/client-steer.test.ts
+  src/runtime/codex-app-server-bridge.test.ts
+102 passed, 0 failed; 581 assertions. Verified both isolated Docker and local.
+The paired Hub voice-task-http suite also passed 2/2 in the same Docker run.
+
+Checks include a late queued steer that loses ownership before its RPC, a
+changed task/thread/turn, a finished task, a stale claim, active-turn matching,
+and a stop without a positive response. The four suites do not use a live vendor.
+Standalone tsc returned 61 pre-existing diagnostics on both baseline and change.
+The order of two type union members in one unrelated TS2367 diagnostic varied.
+Production clients, accounts and running nodes were not changed.
