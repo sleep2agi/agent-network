@@ -6896,7 +6896,13 @@ return Bun.serve({
       // the light projection + node_id (~28 KB gzip), which is all it reads. `?full=1` always gets the full body.
       const aliasResolverRead = statusAliasResolverRead(url.searchParams, requestToken(req), req.headers.get("accept"));
       const isLight = url.searchParams.get("light") === "1" || aliasResolverRead;
-      const withNodeId = !!nodeIdFilter || aliasResolverRead;
+      // A handoff picker needs stable IDs for visible peers. Its explicit network
+      // must match the authenticated scope. Preserve the ordinary light payload
+      // and keep this projection separate in the status cache below.
+      const pickerIds = isLight && !!restAuth?.userId && !!restScope.networkId &&
+        url.searchParams.get("network_id") === restScope.networkId &&
+        url.searchParams.get("include_node_id") === "1";
+      const withNodeId = !!nodeIdFilter || aliasResolverRead || pickerIds;
       const withStream = !!(restScope.networkId || restScope.networkIds?.length) && canSeeTaskStreams(restAuth, requestToken(req));
       // Only authenticated, network-scoped details include process identities.
       // Visibility belongs in the SQL because the read cache keys on it.
@@ -7041,8 +7047,7 @@ return Bun.serve({
             updated_at: s.updated_at ?? null,
             runtime: normalizeRuntime(s.agent),
             network_id: s.network_id ?? null,
-            // Only when filtering by node_id (or for the old alias resolver), so the unfiltered light response
-            // keeps its exact bytes.
+            // Filtered lookups, the legacy resolver and opt-in scoped pickers only.
             ...(withNodeId ? { node_id: s.node_id ?? null } : {}),
             // #460 — the app's list reads the light projection; a node whose fresh health says a layer is down
             // carries the failing layers here (the same ones dispatch refuses with node_degraded). Absent for every
