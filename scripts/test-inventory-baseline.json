@@ -10437,6 +10437,7 @@
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::8. #6059 pure-memory stageSteps ring buffer: dedup, duration_ms, 24-step cap, TTL & terminal eviction": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::9. #6059 GET /api/tasks & GET /api/tasks/:id overlay in-flight stage_steps with zero extra keys when absent or terminal": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a concurrent cancel and claim have exactly one winner, terminal and expired receipts have none": 1,
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a confirmed handoff during a long wait retires the original and never exposes two starts": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a peer can retry only its own request, never as the human owner or to a new audience": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a verified queue exit may annotate a racing timeout but cannot follow the task into its next delivery": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a winning start is repeatable by the same ticket but never fabricates model evidence": 1,
@@ -10444,6 +10445,7 @@
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::cancel wins only before a guarded start, including after reconnect": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::expired, cancelled, changed and ambiguous requests are not restorable": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::manual retry preserves only a verified dashboard origin and cannot transfer an inline attachment": 1,
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::no waiting handoff for peers, sensitive text, elapsed deadlines, invalidated deliveries or a start grant": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::protected inbox replays expose only a stop marker and legacy operations cannot reuse an attempt": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::queue receipts are scoped, monotone, private and never manufacture execution evidence": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::restart: the patrol retires only unclaimed protected deliveries, keeping one manual retry": 1,
@@ -21196,6 +21198,7 @@
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::8. #6059 pure-memory stageSteps ring buffer: dedup, duration_ms, 24-step cap, TTL & terminal eviction",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::9. #6059 GET /api/tasks & GET /api/tasks/:id overlay in-flight stage_steps with zero extra keys when absent or terminal",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a concurrent cancel and claim have exactly one winner, terminal and expired receipts have none",
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a confirmed handoff during a long wait retires the original and never exposes two starts",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a peer can retry only its own request, never as the human owner or to a new audience",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a verified queue exit may annotate a racing timeout but cannot follow the task into its next delivery",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::a winning start is repeatable by the same ticket but never fabricates model evidence",
@@ -21203,6 +21206,7 @@
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::cancel wins only before a guarded start, including after reconnect",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::expired, cancelled, changed and ambiguous requests are not restorable",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::manual retry preserves only a verified dashboard origin and cannot transfer an inline attachment",
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::no waiting handoff for peers, sensitive text, elapsed deadlines, invalidated deliveries or a start grant",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::protected inbox replays expose only a stop marker and legacy operations cannot reuse an attempt",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::queue receipts are scoped, monotone, private and never manufacture execution evidence",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::restart: the patrol retires only unclaimed protected deliveries, keeping one manual retry",
@@ -21518,7 +21522,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "b9b0dfb858f5198a2cf6f011a82a9cdeb0106335",
+  "commit": "eda0fee0335933ea2eaadd9ef009dc0e83ca1ce8",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
