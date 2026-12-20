@@ -3730,7 +3730,7 @@ const codexProgressDispatcher = createDetachedInboxDispatcher<any>({
 const multiSessionInboxDispatcher = createDetachedInboxDispatcher<any>({
   maxConcurrent: CODEX_INBOX_MAX_CONCURRENT,
   reservedPrioritySlots: Math.min(1, CODEX_INBOX_MAX_CONCURRENT - 1),
-  prioritize: isInteractiveDashboardTask,
+  prioritize: (message) => isInteractiveDashboardTask(message),
   key: (message) => String(message.id),
   onError: (cause) => {
     const detachedError = cause as any;
@@ -8816,7 +8816,7 @@ function think(
         inboxId,
         from,
         text: task,
-        interactiveDashboardTask: steerIfExternalTurn,
+        interactiveDashboardTask: Boolean(steerIfExternalTurn),
         onStage: (update) => evidence?.reportStage?.(update),
         onQueueReceipt:
           taskId && trackReceipt
