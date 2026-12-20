@@ -22,6 +22,7 @@
 //   - Run a tool proxy (§8.6 later).
 
 import { EventEmitter } from "events";
+import { checkRoom, QueueTurns } from "./codex-app-server/queue-policy";
 import { confirmedUnattendedPolicy, headlessApprovalReply, resolveOwnedCodexPolicy, type OwnedCodexPolicy } from "./codex-app-server/owned-policy";
 import { CodexAppServerClient, type JsonRpcReverseRequest } from "./codex-app-server-client";
 import { DEFAULT_RESUME_ATTEMPTS, DEFAULT_RESUME_TIMEOUT_MS } from "./codex-app-server/resume-timeout";
@@ -71,6 +72,7 @@ export interface CodexAppServerBridgeOptions {
    * An opted-in start grant can return "defer" on uncertainty. Never drop
    * such a row or pass its body to the runtime until the grant is confirmed.
    */
+  boundedQueue?: boolean;
   shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean | "defer">;
   deferredThreadTimeoutMs?: number;
   /**
@@ -137,6 +139,7 @@ interface SteeredTurn {
 }
 
 interface QueuedCodexTask {
+  terminalReply?: boolean;
   followUpAnswer?: boolean;
   /** A deferred RPC may have reached the server. Never call it unsubmitted. */
   submissionAttempted?: boolean;
@@ -269,6 +272,8 @@ export class CodexAppServerBridge extends EventEmitter {
    * stably rather than error). Drained on turn completion/error.
    */
   private taskQueue: QueuedCodexTask[] = [];
+  private readonly queueTurns?: QueueTurns;
+  private checking?: QueuedCodexTask;
   private queueRetry?: ReturnType<typeof setTimeout>;
   private draining = false;
   private followUpSettlement = false;
@@ -298,6 +303,7 @@ export class CodexAppServerBridge extends EventEmitter {
     this.onDeferredCandidate = opts.onDeferredCandidate;
     this.isDeferredThreadMaterialized = opts.isDeferredThreadMaterialized;
     this.shouldStartQueued = opts.shouldStartQueued;
+    if (opts.boundedQueue) this.queueTurns = new QueueTurns();
     this.turnOverrides = opts.turnOverrides;
     this.ownedPolicy = opts.ownedPolicy;
     if (opts.ownedFollowUpAdapter) this.ownedFollowUps = new OwnedFollowUpController(opts.ownedFollowUpAdapter, {
@@ -801,14 +807,14 @@ export class CodexAppServerBridge extends EventEmitter {
         return { started: true, turnId: owner.turnId, steered: true };
     }
     if (this.followUpSettlement) {
-      this.enqueueWaitingTask(input);
+      this.admitWaitingTask(input);
       this.emit("task_queued", { taskId: input.taskId, depth: this.taskQueue.length });
       return { started: false, queuedAt: this.taskQueue.length };
     }
     if (this.turnClaimed || this.activeTurnId || this.draining) {
       // Keep the new body cancellable while checking for a missed terminal.
       // Only an exact terminal releases the claim and drains the waiting lane.
-      this.enqueueWaitingTask(input);
+      this.admitWaitingTask(input);
       const queuedAt = this.taskQueue.length;
       this.emit("task_queued", { taskId: input.taskId, depth: queuedAt });
       if (owner?.responseTimedOut && owner.turnId) {
@@ -820,12 +826,12 @@ export class CodexAppServerBridge extends EventEmitter {
       if (input.steerIfExternalTurn && this.externalActiveTurnSteerable) {
         return this.steerExternalTurn(input, this.externalActiveTurnId);
       }
-      this.enqueueWaitingTask(input);
+      this.admitWaitingTask(input);
       this.emit("task_queued", { taskId: input.taskId, depth: this.taskQueue.length });
       return { started: false, queuedAt: this.taskQueue.length };
     }
     if (this.taskQueue.length > 0) {
-      this.enqueueWaitingTask(input);
+      this.admitWaitingTask(input);
       this.emit("task_queued", { taskId: input.taskId, depth: this.taskQueue.length });
       return { started: false, queuedAt: this.taskQueue.length };
     }
@@ -915,6 +921,18 @@ export class CodexAppServerBridge extends EventEmitter {
   }
 
   /** Stable human-first waiting lanes; a deferred task retains its place within its lane. */
+  private admitWaitingTask(input: QueuedCodexTask) {
+    if (this.queueTurns) checkRoom(this.taskQueue, this.checking, input);
+    this.enqueueWaitingTask(input);
+  }
+
+  private takeWaitingTask(deferred?: Set<string>) {
+    if (this.queueTurns) return this.queueTurns.take(this.taskQueue, deferred);
+    if (!deferred) return this.taskQueue.shift();
+    const i = this.taskQueue.findIndex(t => !deferred.has(t.taskId));
+    return i < 0 ? undefined : this.taskQueue.splice(i, 1)[0];
+  }
+
   private enqueueWaitingTask(input: QueuedCodexTask, retry = false): void {
     const human = input.interactiveDashboardTask === true;
     const firstOrdinary = this.taskQueue.findIndex(task => task.interactiveDashboardTask !== true);
@@ -928,7 +946,7 @@ export class CodexAppServerBridge extends EventEmitter {
     if (this.draining) return;
     if (this.followUpSettlement) return;
     if (this.turnClaimed || this.activeTurnId || this.externalActiveTurnId) return;
-    let next = this.taskQueue.shift();
+    let next = this.takeWaitingTask();
     if (!next) return;
     this.draining = true;
     // #1930 — a queued row may have been acked on the Hub (by the model's own
@@ -939,9 +957,12 @@ export class CodexAppServerBridge extends EventEmitter {
     while (next && this.shouldStartQueued && !next.followUpAnswer) {
       let start: boolean | "defer" = true;
       try {
+        this.checking = next;
         start = await this.shouldStartQueued(next);
       } catch {
         start = true;
+      } finally {
+        this.checking = undefined;
       }
       if (start === "defer") {
         // This path has not touched the model. Leave the ordinary queue timeout armed.
@@ -955,14 +976,12 @@ export class CodexAppServerBridge extends EventEmitter {
           }, 5000);
           this.queueRetry.unref?.();
         }
-        const candidate = this.taskQueue.findIndex(task => !deferred.has(task.taskId));
-        next = candidate < 0 ? undefined : this.taskQueue.splice(candidate, 1)[0];
+        next = this.takeWaitingTask(deferred);
         continue;
       }
       if (start) break;
       this.emit("task_skipped", { taskId: next.taskId, reason: "not-pending-on-hub" });
-      const candidate = this.taskQueue.findIndex(task => !deferred.has(task.taskId));
-      next = candidate < 0 ? undefined : this.taskQueue.splice(candidate, 1)[0];
+      next = this.takeWaitingTask(deferred);
     }
     if (!next) {
       this.draining = false;
@@ -970,6 +989,7 @@ export class CodexAppServerBridge extends EventEmitter {
     }
     try {
       await this.startTaskTurn(next);
+      this.queueTurns?.started(this.taskQueue, next);
     } catch (e) {
       if (next.followUpAnswer) {
         if ((e as { code?: string })?.code !== "codex_task_skipped" && !this.ownedFollowUps?.answerSubmitted(next.taskId)) this.enqueueWaitingTask(next, true);
@@ -1721,7 +1741,8 @@ export class CodexAppServerBridge extends EventEmitter {
   unsubmittedQueueIndex(taskId: string): number | null {
     const i = this.taskQueue.findIndex(row => row.taskId === taskId);
     const row = this.taskQueue[i];
-    return row && !row.submissionAttempted && !row.followUpAnswer ? i : null;
+    if (!row || row.submissionAttempted || row.followUpAnswer) return null;
+    return this.queueTurns ? this.queueTurns.ahead(this.taskQueue, row) : i;
   }
 
   queueDepth(): number {

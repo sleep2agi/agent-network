@@ -40,9 +40,9 @@ class Transport extends EventEmitter {
     return {};
   }
 }
-function setup(shouldStartQueued?: (task: { taskId: string }) => Promise<boolean>) {
+function setup(shouldStartQueued?: (task: { taskId: string }) => Promise<boolean | "defer">, boundedQueue = false) {
   const client = new Transport();
-  const bridge = new CodexAppServerBridge({ client: client as unknown as CodexAppServerClient, threadId: THREAD, shouldStartQueued });
+  const bridge = new CodexAppServerBridge({ client: client as unknown as CodexAppServerClient, threadId: THREAD, shouldStartQueued, boundedQueue });
   const replies: Array<{ taskId: string; text: string }> = [];
   bridge.on("task_reply", reply => replies.push(reply));
   const finish = async () => {
@@ -121,6 +121,7 @@ test("#730 production runtime carries authenticated priority on initial and capa
     const bridge = new RuntimeBridge();
     const running = codexAppServerThink({ bridge } as unknown as CodexAppServerRuntimeSession, { taskId: "capacity", text: "same-body", interactiveDashboardTask: marker, steerIfExternalTurn: true, reconciliationIntervalMs: 0, capacityRetrySleep: async () => {} });
     await flush(); expect(captured).toHaveLength(2);
+    expect(captured.map(x => !!x.submissionAttempted)).toEqual([false, true]);
     expect(captured.map(x => x.interactiveDashboardTask)).toEqual([marker, marker]);
     expect(captured.every(x => x.taskId === "capacity" && x.text === "same-body")).toBe(true);
     bridge.emit("task_reply", { taskId: "capacity", text: "done" }); expect((await running).failed).toBe(false);
@@ -140,3 +141,77 @@ test("#730 production CLI dispatcher uses authenticated priority", async () => {
   expect(starts).toEqual(["active", "h1", "m1", "m2"]);
 });
 
+
+const peer = (id: string, from: string) => ({ ...task(machine(id)), from });
+
+test("bounded pilot shares eight waiting turns without interrupting the active owner", async () => {
+  const { bridge, client, finish, replies } = setup(undefined, true);
+  await bridge.submitTask(peer("owner", "primary"));
+  const receipts: { id: string; phase: string }[] = [];
+  const work = [peer("a1", "A"), peer("a2", "A"), peer("b1", "B"), peer("c1", "C"),
+    ...["h1", "h2", "h3", "h4"].map(id => task(human(id)))];
+  const pending = work.map(row => codexAppServerThink({ bridge } as unknown as CodexAppServerRuntimeSession, {
+    ...row, reconciliationIntervalMs: 0,
+    onQueueReceipt: q => { receipts.push({ id: row.taskId, phase: q.phase }); },
+  }));
+  await flush();
+  expect(receipts).toEqual(work.map(row => ({ id: row.taskId, phase: "waiting" })));
+  expect(client.starts).toEqual(["owner"]);
+  const order = ["h1", "h2", "h3", "a1", "h4", "b1", "c1", "a2"];
+  expect(order.map(id => bridge.unsubmittedQueueIndex(id))).toEqual([0,1,2,3,4,5,6,7]);
+  for (const id of order) { await finish(); expect(client.starts.at(-1)).toBe(id); }
+  await finish();
+  expect((await Promise.all(pending)).every(r => !r.failed)).toBe(true);
+  expect(bridge.queueDepth()).toBe(0);
+  expect(client.starts).toEqual(["owner", ...order]);
+  expect(new Set(replies.map(r => r.taskId)).size).toBe(9);
+  expect(receipts).toHaveLength(8);
+});
+
+test("over-limit requests get a single immediate refusal and cannot start later", async () => {
+  const { bridge, client, finish } = setup(undefined, true);
+  await bridge.submitTask(peer("owner", "primary"));
+  const refused = async (id: string, from: string, reason: string) => {
+    const receipts: unknown[] = [];
+    const r = await codexAppServerThink({ bridge } as unknown as CodexAppServerRuntimeSession, {
+      ...peer(id, from), reconciliationIntervalMs: 0,
+      onQueueReceipt: q => { receipts.push(q); },
+    });
+    expect(r.failed).toBe(true); expect(r.queued).toBe(false);
+    expect(r.replyText).toContain("未进入队列");
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({ phase: "not_started", reason });
+    expect(receipts[0]).not.toHaveProperty("waiting_ahead");
+    expect(bridge.unsubmittedQueueIndex(id)).toBeNull();
+  };
+  for (const n of ["1", "2"]) await bridge.submitTask(peer("a"+n, "A"));
+  await refused("extra", "A", "sender_limit");
+  for (let i = 0; i < 6; i++) await bridge.submitTask(peer("p"+i, "p"+i));
+  await refused("overflow", "Z", "queue_full");
+  await bridge.submitTask(task(human("human")));
+  await bridge.submitTask({ ...peer("terminal", "A"), terminalReply: true });
+  expect(bridge.queueDepth()).toBe(10);
+  await finish(); expect(client.starts.at(-1)).toBe("human");
+  for (let i = 0; i < 10; i++) await finish();
+  expect(client.starts).toHaveLength(11);
+  expect(client.starts).toContain("terminal");
+  expect(bridge.queueDepth()).toBe(0);
+  expect(client.starts).not.toContain("extra");
+  expect(client.starts).not.toContain("overflow");
+});
+
+test("a start check holds its slot and a deferral cannot block other senders", async () => {
+  const gate = deferred<boolean | "defer">();
+  let wait = true;
+  const { client, bridge, finish } = setup(async row => row.taskId === "a1" && wait ? gate.promise : true, true);
+  await bridge.submitTask(peer("owner", "primary"));
+  for (const n of ["1", "2"]) await bridge.submitTask(peer("a"+n, "A"));
+  await bridge.submitTask(peer("b1", "B"));
+  await finish();
+  await expect(bridge.submitTask(peer("a3", "A"))).rejects.toThrow("sender_limit");
+  wait = false; gate.resolve("defer"); await flush();
+  expect(client.starts).toEqual(["owner", "a2"]);
+  await finish(); await finish(); await finish();
+  expect(client.starts).toEqual(["owner", "a2", "b1", "a1"]);
+  expect(bridge.queueDepth()).toBe(0);
+});

@@ -4424,6 +4424,7 @@ async function ensureCodexAppServerSession(): Promise<
       codexHome: NODE_CODEX_HOME,
       nodeDir: nodeSecretsDir || NODE_DIR,
       managedChildEnv: ownedManagedChildEnv(),
+      boundedQueue: process.env.ANET_CODEX_QUEUE_POLICY === "1",
       shouldStartQueued: (task) => queuedRowStillPendingOnHub(task.taskId),
       getTurnOverrides: () => {
         const rawEffort = (fileConfig.flags as { modelReasoningEffort?: unknown } | undefined)?.modelReasoningEffort;
@@ -6882,6 +6883,7 @@ async function processWithCodexAppServer(
     // This flag comes from isInteractiveDashboardTask at inbox admission.
     // Keep queue audience explicit: generic bridge steering is not proof of a human request.
     interactiveDashboardTask: steerIfExternalTurn,
+    terminalReply: !trackReceipt,
     onQueueReceipt: taskId && trackReceipt
       ? async receipt => {
           const inboxId = queuedInboxRowByTask.get(taskId);

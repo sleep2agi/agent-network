@@ -1,3 +1,4 @@
+import type { Refusal } from "./queue-policy";
 import { randomUUID } from "node:crypto";
 
 /** Positive FIFO evidence only. Never carries task text, other senders or model progress. */
@@ -8,6 +9,7 @@ export interface QueueReceipt {
   elapsed_ms: number;
   budget_ms: number;
   waiting_ahead?: number;
+  reason?: Refusal;
 }
 export type QueueReceiptSink = (update: QueueReceipt) => void | Promise<void>;
 
@@ -21,10 +23,10 @@ export function watchCodexQueue(opts: {
   const timers: ReturnType<typeof setTimeout>[] = [];
   let closed = false;
   let entered = false;
-  function publish(phase: QueueReceipt["phase"], position?: number) {
+  function publish(phase: QueueReceipt["phase"], position?: number, reason?: Refusal) {
     if (closed) return;
     const update: QueueReceipt = {
-      version: 1, ticket, phase,
+      version: 1, ticket, phase, ...(reason ? { reason } : {}),
       elapsed_ms: Math.max(0, Date.now() - since), budget_ms: opts.budgetMs,
       ...(position === undefined ? {} : { waiting_ahead: position }),
     };
@@ -55,6 +57,10 @@ export function watchCodexQueue(opts: {
     /** Called only after removal succeeds, never when the row has already left the FIFO. */
     removed() {
       if (entered) publish("not_started");
+      close();
+    },
+    refused(reason: Refusal) {
+      if (!entered) publish("not_started", undefined, reason);
       close();
     },
     close,
