@@ -43,7 +43,9 @@ import {
   type RemoteTaskStageUpdate,
 } from "../task-remote-stage";
 import type { AcpPermissionPolicy } from "./acp-runner/permission-policy";
+import { cancelActiveAcpTurn, getActiveAcpTurn } from "./acp-runner/active-turn";
 import { daemonHome, type WorkdirEnv } from "./child-workdir";
+import type { ReplyAttachment } from "./reply-file-links";
 import type { QueueDecision } from "./codex-app-server/queue-claim";
 import {
   checkRoom,
@@ -158,6 +160,8 @@ export interface StartGrantBinding {
   from: string;
   /** True when the delivery enrolled in guarded Hub queue receipts and MUST acquire a Hub start grant. */
   requiresStartGrant: boolean;
+  /** True on a one-shot idempotent reconciliation after a lost `/queue/claim` response. */
+  reconcile?: boolean;
 }
 
 /**
@@ -186,9 +190,11 @@ export function formatStudioNotStartedFailureText(
   taskId: string,
   reason: WireQueueNotStartedReason,
   budgetMs: number,
+  opts?: { earlyClose?: boolean },
 ): string {
   if (reason === "queue_full") {
-    return `codex-app-server 错误: 任务 ${taskId} 未进入队列（普通协作队列已满），仍未开始`;
+    const core = `codex-app-server 错误: 任务 ${taskId} 未进入队列（普通协作队列已满），仍未开始`;
+    return opts?.earlyClose ? `节点关闭前退出排队 — ${core}` : core;
   }
   if (reason === "sender_limit") {
     return `codex-app-server 错误: 任务 ${taskId} 未进入队列（同一发送人已有两条等待请求），仍未开始`;
@@ -279,6 +285,7 @@ interface ClaimRecord {
   registered: Promise<number>;
   enrolled: boolean;
   legacy: boolean;
+  claimAttempted: boolean;
   deadline: number;
   lastReceipt: WireQueueReceipt;
 }
@@ -297,12 +304,16 @@ function deliverySlotKey(b: Pick<StartGrantBinding, "networkId" | "nodeId" | "ta
  * Unlike a bare `taskId -> inboxId` map that fails open (`return true`) when an
  * entry is overwritten or released, this registry binds every guarded claim to
  * `(networkId, nodeId, taskId, inboxId, ticket, processGeneration)` and fails
- * closed (`false`) if a binding was released, superseded, or never enrolled.
+ * closed (`false`) if a binding was released, superseded, rejected (400/404),
+ * or never enrolled. Legacy unguarded downgrade requires explicit opt-in via
+ * `allowLegacyUnversionedHub: true` AND an HTTP 405/501 response.
  */
 export class StudioQueueClaimRegistry {
   private readonly byComposite = new Map<string, ClaimRecord>();
   private readonly activeKeyByDelivery = new Map<string, string>();
   private readonly retiredKeys = new Set<string>();
+
+  constructor(private readonly opts: { allowLegacyUnversionedHub?: boolean } = {}) {}
 
   async publish(
     connection: ClaimConnection,
@@ -327,22 +338,20 @@ export class StudioQueueClaimRegistry {
       return postQueueReceipt({ ...connection, taskId: binding.taskId, inboxId: binding.inboxId, receipt: wire });
     }
     if (receipt.phase === "not_started") {
-      const status = await postQueueReceipt({
+      return postQueueReceipt({
         ...connection,
         taskId: binding.taskId,
         inboxId: binding.inboxId,
         receipt: wire,
         guarded: true,
       });
-      return status === 400 && !prev?.enrolled
-        ? postQueueReceipt({ ...connection, taskId: binding.taskId, inboxId: binding.inboxId, receipt: wire })
-        : status;
     }
 
     const record: ClaimRecord = prev ?? {
       binding,
       enrolled: false,
       legacy: false,
+      claimAttempted: false,
       deadline: Date.now() + receipt.budget_ms - receipt.elapsed_ms,
       lastReceipt: receipt,
       registered: Promise.resolve(0),
@@ -361,13 +370,21 @@ export class StudioQueueClaimRegistry {
     record.registered = result;
     const status = await result;
     if (status === 200) record.enrolled = true;
-    if (!record.enrolled && [400, 404, 405, 501].includes(status)) {
-      if (!prev) record.legacy = true;
-      if (status === 400) {
-        return postQueueReceipt({ ...connection, taskId: binding.taskId, inboxId: binding.inboxId, receipt: wire });
-      }
+    // P0-1: 400 and 404 may be active-server rejections — NEVER treat them as legacy
+    // and NEVER bypass `/queue/claim`! Only explicitly negotiated legacy Hubs returning
+    // 405/501 on first registration may downgrade.
+    if (!record.enrolled && !prev && this.opts.allowLegacyUnversionedHub === true && (status === 405 || status === 501)) {
+      record.legacy = true;
     }
     return status;
+  }
+
+  /** Whether `/queue/claim` was actually transmitted for this binding (so Hub may already hold phase_no=4). */
+  hasAttemptedClaim(
+    binding: Pick<StartGrantBinding, "networkId" | "nodeId" | "taskId" | "inboxId" | "ticket" | "processGeneration">,
+  ): boolean {
+    const rec = this.byComposite.get(bindingCompositeKey(binding));
+    return rec?.claimAttempted === true;
   }
 
   /** Retire a specific delivery binding so any stale ticket trying to claim later fails closed. */
@@ -395,7 +412,11 @@ export class StudioQueueClaimRegistry {
     }
   }
 
-  async beforeStart(connection: ClaimConnection, binding: StartGrantBinding): Promise<QueueDecision> {
+  async beforeStart(
+    connection: ClaimConnection,
+    binding: StartGrantBinding,
+    opts?: { reconcile?: boolean },
+  ): Promise<QueueDecision> {
     const compKey = bindingCompositeKey(binding);
     const delKey = deliverySlotKey(binding);
     // Fail closed if this binding was retired, overwritten, or never registered!
@@ -408,20 +429,34 @@ export class StudioQueueClaimRegistry {
       const status = await record.registered;
       if (this.retiredKeys.has(compKey) || this.byComposite.get(compKey) !== record) return false;
       if (record.legacy) return true;
-      if (Date.now() >= record.deadline) return "defer";
+      // Fail closed if initial guarded registration was rejected by Hub (400/403/404/405/409/501 without legacy opt-in).
+      if (!record.enrolled && status >= 400 && status < 500 && status !== 429) {
+        return false;
+      }
+      if (!record.enrolled && status === 501) {
+        return false;
+      }
+      const isReconcile = opts?.reconcile === true || binding.reconcile === true;
+      if (!isReconcile && Date.now() >= record.deadline) return "defer";
+      if (isReconcile && !record.claimAttempted) return "defer";
 
       if (!record.enrolled && (status === 0 || status >= 500 || status === 429)) {
         const elapsed = Math.max(0, record.lastReceipt.budget_ms - (record.deadline - Date.now()));
-        await this.publish(
+        const retryStatus = await this.publish(
           connection,
           binding,
           { ...record.lastReceipt, elapsed_ms: elapsed },
           true,
         );
         if (this.retiredKeys.has(compKey) || this.byComposite.get(compKey) !== record) return false;
-        if (Date.now() >= record.deadline) return "defer";
+        if (!record.enrolled) {
+          return retryStatus >= 400 && retryStatus < 500 && retryStatus !== 429 ? false : "defer";
+        }
+        if (!isReconcile && Date.now() >= record.deadline) return "defer";
       }
 
+      if (!record.enrolled) return "defer";
+      record.claimAttempted = true;
       const response = await (connection.fetchImpl ?? fetch)(
         `${connection.url.replace(/\/+$/, "")}/api/tasks/${encodeURIComponent(binding.taskId)}/queue/claim`,
         {
@@ -436,12 +471,17 @@ export class StudioQueueClaimRegistry {
         },
       );
       const answer = (await response.json()) as { start?: boolean; error?: string };
-      if (response.status === 409 && (answer.error === "delivery_closed" || answer.error === "attempt_mismatch")) {
+      if (
+        response.status === 409 &&
+        (answer.error === "delivery_closed" || answer.error === "attempt_mismatch" || answer.error === "start_not_confirmed")
+      ) {
         return false;
       }
       if (this.retiredKeys.has(compKey) || this.byComposite.get(compKey) !== record) return false;
+      // Note: if Hub returned 200 { start: true }, ALWAYS return `true` even if local
+      // deadline elapsed while waiting for the response — Hub ALREADY wrote phase_no=4,
+      // and the caller MUST settle terminally without emitting `not_started`!
       if (response.status === 200 && answer.start === true) return true;
-      if (Date.now() >= record.deadline) return "defer";
       return "defer";
     } catch {
       return "defer";
@@ -617,7 +657,6 @@ export function redactStudioText(
 
 const READONLY_ENV_ALLOWLIST = new Set([
   "PATH",
-  "HOME",
   "USER",
   "LOGNAME",
   "SHELL",
@@ -631,19 +670,12 @@ const READONLY_ENV_ALLOWLIST = new Set([
   "TZ",
   "NO_COLOR",
   "NODE_ENV",
-  "XDG_CONFIG_HOME",
-  "XDG_CACHE_HOME",
-  "XDG_DATA_HOME",
-  "XDG_RUNTIME_DIR",
   "AGY_BIN",
   "GROK_BIN",
   "SYSTEMROOT",
   "COMSPEC",
   "PATHEXT",
   "WINDIR",
-  "APPDATA",
-  "LOCALAPPDATA",
-  "USERPROFILE",
 ]);
 
 const SENSITIVE_ENV_KEY_RE = /(?:TOKEN|SECRET|PASSWORD|PASSWD|(?:^|_)PAT(?:$|_)|API_KEY|APIKEY|AUTH|COOKIE|CREDENTIAL|PRIVATE_KEY|COMMHUB|LOOPS|GITHUB|AWS_|GCP_|AZURE_|OPENAI|ANTHROPIC|XAI_)/i;
@@ -651,11 +683,13 @@ const SENSITIVE_ENV_KEY_RE = /(?:TOKEN|SECRET|PASSWORD|PASSWD|(?:^|_)PAT(?:$|_)|
 /**
  * Build a minimal, credential-free environment for read-only Consult and
  * Verifier short sessions so they NEVER inherit business tokens (`S2AGI_GITHUB_PAT`,
- * `AUTH_TOKEN`, `COMMHUB_*`, `LOOPS_*`, cloud keys, or any `knownSecrets`).
+ * `AUTH_TOKEN`, `COMMHUB_*`, `LOOPS_*`, cloud keys, or any `knownSecrets`) and
+ * NEVER inherit host user profile directories (`HOME`, `USERPROFILE`, `XDG_*`, `APPDATA`).
  */
 export function buildReadOnlyChildEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   knownSecrets: readonly (string | undefined | null)[] = [],
+  opts?: { isolatedHomeDir?: string },
 ): NodeJS.ProcessEnv {
   const literals = knownSecrets.filter((s): s is string => typeof s === "string" && s.length >= 4);
   const out: NodeJS.ProcessEnv = {
@@ -669,6 +703,14 @@ export function buildReadOnlyChildEnv(
     if (SENSITIVE_ENV_KEY_RE.test(key)) continue;
     if (literals.some((sec) => value.includes(sec))) continue;
     out[key] = value;
+  }
+  if (opts?.isolatedHomeDir) {
+    out.HOME = opts.isolatedHomeDir;
+    out.USERPROFILE = opts.isolatedHomeDir;
+    out.XDG_CONFIG_HOME = opts.isolatedHomeDir;
+    out.XDG_CACHE_HOME = opts.isolatedHomeDir;
+    out.XDG_DATA_HOME = opts.isolatedHomeDir;
+    out.XDG_RUNTIME_DIR = opts.isolatedHomeDir;
   }
   return out;
 }
@@ -882,14 +924,59 @@ export interface WorktreeEvidenceSnapshot {
   changedFiles: string[];
 }
 
+export async function resolveGitHeadCommit(workDir: string): Promise<string | undefined> {
+  const headRes = await runGitCapture(workDir, ["rev-parse", "--verify", "HEAD"]);
+  return headRes.ok && headRes.stdout.trim() ? headRes.stdout.trim() : undefined;
+}
+
+/**
+ * Validate a repo-relative file path strictly by path segments (rejecting `.`,
+ * `..`, leading `/`, NUL bytes, and `.git`), while preserving legitimate filenames
+ * containing `..` inside a filename segment (e.g. `one..two.txt`).
+ */
+export function isSafeRelativeRepoPath(rel: string): boolean {
+  if (!rel || rel.includes("\0") || rel.startsWith("/") || rel.startsWith("\\")) return false;
+  const normalized = rel.replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  if (segments.length === 0) return false;
+  if (segments[0] === ".git") return false;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return false;
+  }
+  return true;
+}
+
+/**
+ * Detect sensitive/credential-bearing files that MUST NEVER be copied into a
+ * read-only Consult or Verifier inspection snapshot (e.g. `.env`, `fixture.env`,
+ * `*.pem`, `*.key`, `*secret*`, `*credential*`, `auth.json`, `node-secrets.json`).
+ */
+export function isSensitiveSnapshotFile(rel: string): boolean {
+  const normalized = rel.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  const base = (segments[segments.length - 1] ?? "").toLowerCase();
+  if (!base) return true;
+  if (base === ".env" || base.startsWith(".env.") || base.endsWith(".env")) return true;
+  if (/\.(?:pem|key|p12|pfx|jks|keystore|kdbx|crt|cer|der)$/i.test(base)) return true;
+  if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(base)) return true;
+  if (base === ".npmrc" || base === ".netrc" || base === ".pypirc" || base === "auth.json" || base === "node-secrets.json") {
+    return true;
+  }
+  if (/(?:secret|credential|apikey|api_key|private[_-]?key|token)/i.test(base)) return true;
+  if (segments.some((seg) => /^(?:\.ssh|\.aws|\.gnupg|\.kube|secrets?)$/i.test(seg))) return true;
+  return false;
+}
+
 /**
  * Capture a deterministic read-only fingerprint + baseline-to-artifact diff summary
  * of `workDir`. Hashes `HEAD`, `git status --porcelain=v1 -uall`, and the actual
  * contents/stat of modified/untracked files so ANY mutation is immediately detected.
+ * Redacts secrets BEFORE byte-truncating diff excerpts so no prefix survives cuts!
  */
 export async function captureWorktreeEvidence(
   workDir: string,
   baseCommit?: string,
+  knownSecrets: readonly (string | undefined | null)[] = [],
 ): Promise<WorktreeEvidenceSnapshot> {
   const statusRes = await runGitCapture(workDir, ["status", "--porcelain=v1", "--untracked-files=all"]);
   if (!statusRes.ok) {
@@ -947,14 +1034,16 @@ export async function captureWorktreeEvidence(
     }
   }
 
-  const diffExcerpt = truncateUtf8ToBytes(diffPatchRes.stdout, 8_192);
+  // P0-5: ALWAYS redact BEFORE byte truncation so secrets straddling the 8192B cut leave zero prefix!
+  const redactedDiff = redactStudioText(diffPatchRes.stdout, knownSecrets);
+  const diffExcerpt = truncateUtf8ToBytes(redactedDiff, 8_192);
   return {
     isGitRepo: true,
     headCommit,
     baseCommit,
     fingerprint: hash.digest("hex"),
     statusPorcelain: statusRes.stdout,
-    diffStat: diffStatRes.stdout.trim(),
+    diffStat: redactStudioText(diffStatRes.stdout.trim(), knownSecrets),
     diffPatchExcerpt: diffExcerpt,
     baselineToArtifactDiff: diffExcerpt,
     changedFiles: [...changedFilesSet].sort(),
@@ -1018,8 +1107,11 @@ function chmodRecursive(dir: string, dirMode: number, fileMode: number): void {
 
 export interface ReadOnlyInspectionSnapshot {
   snapshotDir: string;
+  isolatedHomeDir: string;
   initialFingerprint: string;
   copiedFiles: number;
+  missingRequiredFiles: string[];
+  skippedSensitiveFiles: string[];
   verifyUnchanged: () => { unchanged: boolean; currentFingerprint: string };
   cleanup: () => void;
 }
@@ -1028,65 +1120,108 @@ export interface ReadOnlyInspectionSnapshot {
  * Create a physically isolated, **non-git** read-only snapshot of `sourceDir`.
  *
  * - Contains ZERO `.git` metadata/refs (eliminates git-worktree shared-ref writes).
+ * - Filters out sensitive/credential files (`*.env`, `.env*`, `*.pem`, `*.key`, `*secret*`, etc.).
+ * - Copies ALL `requiredChangedFiles` FIRST (ahead of general repo files) and reports any
+ *   missing/uncopyable required files in `missingRequiredFiles` so Verifier fails closed!
+ * - Creates an isolated empty `0o555` `isolatedHomeDir` for `HOME` / `XDG_*`.
  * - Applies `0o444` (files) / `0o555` (directories) read-only OS permissions.
- * - Allows deterministic before/after SHA-256 verification even while Slot 1
- *   mutates `sourceDir` concurrently!
  */
 export async function createReadOnlyInspectionSnapshot(opts: {
   sourceDir: string;
   snapshotParentDir?: string;
   generation: string;
+  requiredChangedFiles?: readonly string[];
   maxFiles?: number;
   maxFileBytes?: number;
 }): Promise<ReadOnlyInspectionSnapshot> {
   const parent = opts.snapshotParentDir ?? join(tmpdir(), "anet-studio-ro-snapshots");
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const genTag = opts.generation.replace(/[^a-z0-9]/gi, "").slice(0, 6) || "gen0";
-  const snapshotDir = join(parent, `ro-g${genTag}-${randomBytes(4).toString("hex")}`);
+  const nonce = randomBytes(4).toString("hex");
+  const snapshotDir = join(parent, `ro-g${genTag}-${nonce}`);
+  const isolatedHomeDir = join(parent, `home-g${genTag}-${nonce}`);
   mkdirSync(snapshotDir, { recursive: true, mode: 0o700 });
+  mkdirSync(isolatedHomeDir, { recursive: true, mode: 0o700 });
 
   const maxFiles = opts.maxFiles ?? 500;
   const maxFileBytes = opts.maxFileBytes ?? 2 * 1024 * 1024;
   let copiedFiles = 0;
+  const copiedSet = new Set<string>();
+  const missingRequiredFiles: string[] = [];
+  const skippedSensitiveFiles: string[] = [];
+
+  const copyOne = (rel: string, required: boolean): void => {
+    if (copiedSet.has(rel)) return;
+    if (!isSafeRelativeRepoPath(rel)) {
+      if (required) missingRequiredFiles.push(rel);
+      return;
+    }
+    if (isSensitiveSnapshotFile(rel)) {
+      skippedSensitiveFiles.push(rel);
+      return;
+    }
+    const srcAbs = join(opts.sourceDir, rel);
+    let st;
+    try {
+      st = lstatSync(srcAbs);
+    } catch {
+      // Deleted file in diff does not need a snapshot copy (captured in git diff/status).
+      return;
+    }
+    if (!st.isFile() || st.isSymbolicLink() || st.size > maxFileBytes) {
+      if (required) missingRequiredFiles.push(rel);
+      return;
+    }
+    if (!required && copiedFiles >= maxFiles) return;
+    const dstAbs = join(snapshotDir, rel);
+    mkdirSync(dirname(dstAbs), { recursive: true, mode: 0o700 });
+    copyFileSync(srcAbs, dstAbs);
+    copiedSet.add(rel);
+    copiedFiles++;
+  };
 
   try {
-    let relFiles: string[] = [];
-    const lsRes = await runGitCapture(opts.sourceDir, ["ls-files", "-co", "--exclude-standard", "-z"]);
-    if (lsRes.ok) {
-      relFiles = lsRes.stdout
-        .split("\0")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0 && !s.startsWith(".git/") && s !== ".git");
-    } else {
-      relFiles = walkFilesSorted(opts.sourceDir).filter((r) => !r.startsWith("node_modules/"));
+    // 1. Copy ALL required changed files FIRST (never evicted by 505 untracked files!).
+    if (opts.requiredChangedFiles?.length) {
+      for (const reqRel of opts.requiredChangedFiles) {
+        copyOne(reqRel, true);
+      }
     }
 
-    for (const rel of relFiles) {
+    // 2. Copy tracked files BEFORE untracked files so noisy untracked dirs cannot crowd out tracked code!
+    const trackedRes = await runGitCapture(opts.sourceDir, ["ls-files", "-z"]);
+    const untrackedRes = trackedRes.ok
+      ? await runGitCapture(opts.sourceDir, ["ls-files", "--others", "--exclude-standard", "-z"])
+      : { ok: false, stdout: "", stderr: "" };
+    let generalFiles: string[] = [];
+    if (trackedRes.ok) {
+      const tracked = trackedRes.stdout.split("\0").map((s) => s.trim()).filter(Boolean);
+      const untracked = untrackedRes.ok
+        ? untrackedRes.stdout.split("\0").map((s) => s.trim()).filter(Boolean)
+        : [];
+      generalFiles = [...tracked, ...untracked];
+    } else {
+      generalFiles = walkFilesSorted(opts.sourceDir).filter((r) => !r.startsWith("node_modules/"));
+    }
+
+    for (const rel of generalFiles) {
       if (copiedFiles >= maxFiles) break;
-      if (rel.includes("..") || rel.startsWith("/")) continue;
-      const srcAbs = join(opts.sourceDir, rel);
-      let st;
-      try {
-        st = lstatSync(srcAbs);
-      } catch {
-        continue;
-      }
-      if (!st.isFile() || st.isSymbolicLink() || st.size > maxFileBytes) continue;
-      const dstAbs = join(snapshotDir, rel);
-      mkdirSync(dirname(dstAbs), { recursive: true, mode: 0o700 });
-      copyFileSync(srcAbs, dstAbs);
-      copiedFiles++;
+      copyOne(rel, false);
     }
 
     const initialFingerprint = captureDirectoryFingerprint(snapshotDir);
     if (process.platform !== "win32") {
       chmodRecursive(snapshotDir, 0o555, 0o444);
+      try { chmodSync(isolatedHomeDir, 0o555); } catch {}
     }
 
     return {
       snapshotDir,
+      isolatedHomeDir,
       initialFingerprint,
       copiedFiles,
+      missingRequiredFiles,
+      skippedSensitiveFiles,
       verifyUnchanged() {
         const currentFingerprint = captureDirectoryFingerprint(snapshotDir);
         return {
@@ -1095,25 +1230,29 @@ export async function createReadOnlyInspectionSnapshot(opts: {
         };
       },
       cleanup() {
-        try {
-          if (existsSync(snapshotDir)) {
-            if (process.platform !== "win32") {
-              chmodRecursive(snapshotDir, 0o700, 0o600);
+        for (const dir of [snapshotDir, isolatedHomeDir]) {
+          try {
+            if (existsSync(dir)) {
+              if (process.platform !== "win32") {
+                chmodRecursive(dir, 0o700, 0o600);
+              }
+              rmSync(dir, { recursive: true, force: true });
             }
-            rmSync(snapshotDir, { recursive: true, force: true });
+          } catch {
+            /* best effort cleanup of temp snapshot */
           }
-        } catch {
-          /* best effort cleanup of temp snapshot */
         }
       },
     };
   } catch (err) {
-    try {
-      if (existsSync(snapshotDir)) {
-        if (process.platform !== "win32") chmodRecursive(snapshotDir, 0o700, 0o600);
-        rmSync(snapshotDir, { recursive: true, force: true });
-      }
-    } catch {}
+    for (const dir of [snapshotDir, isolatedHomeDir]) {
+      try {
+        if (existsSync(dir)) {
+          if (process.platform !== "win32") chmodRecursive(dir, 0o700, 0o600);
+          rmSync(dir, { recursive: true, force: true });
+        }
+      } catch {}
+    }
     throw err;
   }
 }
@@ -1256,16 +1395,24 @@ export async function persistWorktreeDeliverables(opts: {
       return { ok: false, error: `git ls-files --others failed: ${untrackedRes.stderr}` };
     }
     const untrackedList = untrackedRes.stdout.split("\0").filter(Boolean);
+    const skippedUntracked: string[] = [];
     for (const rel of untrackedList) {
-      if (rel.includes("..") || rel.startsWith("/") || rel === ".git" || rel.startsWith(".git/")) continue;
+      if (!isSafeRelativeRepoPath(rel)) {
+        skippedUntracked.push(rel);
+        continue;
+      }
       const srcAbs = join(worktree.worktreePath, rel);
       let st;
       try {
         st = lstatSync(srcAbs);
       } catch {
+        skippedUntracked.push(rel);
         continue;
       }
-      if (!st.isFile() || st.isSymbolicLink()) continue;
+      if (!st.isFile() || st.isSymbolicLink()) {
+        skippedUntracked.push(rel);
+        continue;
+      }
       const dstAbs = join(handoffDir, "untracked", rel);
       mkdirSync(dirname(dstAbs), { recursive: true, mode: 0o700 });
       copyFileSync(srcAbs, dstAbs);
@@ -1276,6 +1423,18 @@ export async function persistWorktreeDeliverables(opts: {
         bytes: digest.bytes,
         sha256: digest.sha256,
       });
+    }
+
+    // Fail closed if the worktree had real commits/changes yet handoff captured an empty manifest!
+    const statusRes = await runGitCapture(worktree.worktreePath, ["status", "--porcelain=v1", "--untracked-files=all"]);
+    const hasWorktreeChanges =
+      commitsAhead.length > 0 || (statusRes.ok && statusRes.stdout.trim().length > 0) || untrackedList.length > 0;
+    const totalCaptured = (bundleFile ? 1 : 0) + (patchFile ? 1 : 0) + untrackedFiles.length;
+    if (hasWorktreeChanges && totalCaptured === 0) {
+      return {
+        ok: false,
+        error: `empty_handoff_despite_worktree_changes${skippedUntracked.length ? ` (skipped=${skippedUntracked.join(",")})` : ""}`,
+      };
     }
 
     const manifest: WorktreeHandoffManifest = {
@@ -1349,9 +1508,113 @@ function realpathSafe(p: string): string {
   }
 }
 
+export interface RelocateLocalAttachmentsResult {
+  ok: boolean;
+  replyText: string;
+  attachments: ReplyAttachment[];
+  relocatedPaths: string[];
+  error?: string;
+}
+
+/**
+ * P0-4: Relocate `local_only` / worktree-relative outbound attachments from a
+ * temporary Slot 2+ worktree into `<mainProjectDir>/.anet/local-attachments/studio-...`
+ * with SHA-256 read-back verification BEFORE worktree deletion, rewriting both
+ * `attachment.local_rel_path` and reply link references so the receiver can
+ * reopen the file after worktree cleanup!
+ */
+export function relocateWorktreeLocalAttachments(opts: {
+  worktreePath: string;
+  mainProjectDir: string;
+  taskId: string;
+  ownerGeneration: string;
+  replyText: string;
+  attachments: readonly ReplyAttachment[];
+}): RelocateLocalAttachmentsResult {
+  const genTag = opts.ownerGeneration.replace(/[^a-z0-9]/gi, "").slice(0, 6) || "gen0";
+  const safeTask = opts.taskId.replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 28) || "task";
+  const bucketRel = `.anet/local-attachments/studio-g${genTag}-${safeTask}`;
+  let nextText = opts.replyText;
+  const nextAttachments: ReplyAttachment[] = [];
+  const relocatedPaths: string[] = [];
+
+  try {
+    for (const att of opts.attachments) {
+      if (!att.local_rel_path) {
+        nextAttachments.push(att);
+        continue;
+      }
+      const origRel = att.local_rel_path.replace(/\\/g, "/");
+      if (!isSafeRelativeRepoPath(origRel)) {
+        return {
+          ok: false,
+          replyText: opts.replyText,
+          attachments: [...opts.attachments],
+          relocatedPaths,
+          error: `unsafe_local_attachment_rel_path:${origRel}`,
+        };
+      }
+      const srcInWorktree = join(opts.worktreePath, origRel);
+      if (!existsSync(srcInWorktree)) {
+        // File already lives in mainProjectDir (not only in worktree); keep as-is if readable.
+        const srcInMain = join(opts.mainProjectDir, origRel);
+        if (existsSync(srcInMain)) {
+          nextAttachments.push(att);
+          continue;
+        }
+        return {
+          ok: false,
+          replyText: opts.replyText,
+          attachments: [...opts.attachments],
+          relocatedPaths,
+          error: `worktree_attachment_missing:${origRel}`,
+        };
+      }
+      const srcDigest = sha256File(srcInWorktree);
+      const durableRel = `${bucketRel}/${origRel}`;
+      const dstInMain = join(opts.mainProjectDir, durableRel);
+      mkdirSync(dirname(dstInMain), { recursive: true, mode: 0o700 });
+      copyFileSync(srcInWorktree, dstInMain);
+      const dstDigest = sha256File(dstInMain);
+      if (dstDigest.bytes !== srcDigest.bytes || dstDigest.sha256 !== srcDigest.sha256) {
+        return {
+          ok: false,
+          replyText: opts.replyText,
+          attachments: [...opts.attachments],
+          relocatedPaths,
+          error: `relocate_sha256_mismatch:${origRel}`,
+        };
+      }
+      relocatedPaths.push(dstInMain);
+      nextText = nextText.split(`(\`${origRel}\`)`).join(`(\`${durableRel}\`)`);
+      nextText = nextText.split(origRel).join(durableRel);
+      nextAttachments.push({
+        ...att,
+        local_rel_path: durableRel,
+      });
+    }
+    return {
+      ok: true,
+      replyText: nextText,
+      attachments: nextAttachments,
+      relocatedPaths,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      replyText: opts.replyText,
+      attachments: [...opts.attachments],
+      relocatedPaths,
+      error: `relocate_local_attachments_failed:${String(err?.message || err)}`,
+    };
+  }
+}
+
 /**
  * Clean up ONLY the exact worktree directory and temporary branch explicitly
- * owned by `expectedGeneration`. NEVER runs repo-wide `git worktree prune`!
+ * owned by `expectedGeneration`. Verifies ownership generation, registered path,
+ * AND actual current Git branch (`git symbolic-ref --short HEAD === wt.branch`)
+ * before deletion — refusing deletion on branch drift! NEVER runs repo-wide `git worktree prune`!
  */
 export async function cleanupOwnedStudioWorktree(
   wt: OwnedStudioWorktree,
@@ -1392,6 +1655,21 @@ export async function cleanupOwnedStudioWorktree(
           break;
         }
       }
+    }
+  }
+
+  // P0-4: Verify actual checked-out branch inside the live worktree matches `wt.branch`!
+  // If the branch drifted (switched branch / detached HEAD), REFUSE deletion and preserve!
+  if (existsSync(wt.worktreePath)) {
+    const branchRes = await runGitCapture(wt.worktreePath, ["symbolic-ref", "--short", "HEAD"]);
+    const actualBranch = branchRes.ok ? branchRes.stdout.trim() : "(detached)";
+    if (!branchRes.ok || actualBranch !== wt.branch) {
+      return {
+        ok: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        errors: [`branch_drift: expected=${wt.branch} actual=${actualBranch}`],
+      };
     }
   }
 
@@ -1518,7 +1796,9 @@ export async function drainStudioDispatches(params: {
 export interface VerifierEvidence {
   diffChecked: boolean;
   testsRun: string[];
+  testsPassed?: boolean;
   acceptanceChecked: string[];
+  changedFilesVerified?: string[];
 }
 
 export interface VerifierInspectionInput {
@@ -1804,25 +2084,84 @@ export function createSideThreadEphemeralRunner(opts: {
   };
 }
 
+export interface AcpPrimarySteerHandlerOptions {
+  /** Execute the verified owner's follow-up prompt on the same primary session right after active turn yields. */
+  runSteeredFollowUp: (input: OwnerSteerInput & { sessionId: string }) => Promise<{
+    replyText: string;
+    failed?: boolean;
+    sessionId?: string;
+  }>;
+}
+
+/**
+ * P0-2: Real ACP active-turn steer handler wired into `cli.ts`.
+ *
+ * Verifies a live Slot 1 ACP turn in `active-turn.ts`, cooperatively sends a
+ * single `session/cancel` notification to yield the in-flight primary turn,
+ * records the real runtime confirmation timestamp (`confirmedAtMs`), and
+ * immediately runs the verified owner's follow-up on the same primary session
+ * without waiting behind ordinary peer tasks.
+ */
+export function createAcpPrimarySteerHandler(
+  opts: AcpPrimarySteerHandlerOptions,
+): (input: OwnerSteerInput) => Promise<OwnerSteerResult> {
+  return async (input: OwnerSteerInput): Promise<OwnerSteerResult> => {
+    const activeTurn =
+      getActiveAcpTurn({ taskId: input.activePrimaryTaskId, slot: 1 }) ??
+      getActiveAcpTurn({ slot: 1 });
+    if (!activeTurn) {
+      return { steered: false, reason: "no_active_primary_acp_turn" };
+    }
+    if (input.activePrimarySessionId && activeTurn.sessionId !== input.activePrimarySessionId) {
+      return { steered: false, reason: "active_primary_session_mismatch" };
+    }
+    const cancelRes = cancelActiveAcpTurn(
+      { taskId: activeTurn.taskId ?? input.activePrimaryTaskId, slot: 1 },
+      "interrupt",
+    );
+    if (!cancelRes.ok) {
+      return { steered: false, reason: cancelRes.reason };
+    }
+    const confirmedAtMs = Date.now();
+    const res = await opts.runSteeredFollowUp({
+      ...input,
+      sessionId: activeTurn.sessionId,
+    });
+    return {
+      steered: true,
+      confirmedAtMs,
+      replyText: res.replyText,
+      failed: res.failed === true,
+      sessionId: res.sessionId ?? activeTurn.sessionId,
+    };
+  };
+}
+
 function defaultVerifierPrompt(input: VerifierInspectionInput): string {
   const secrets = input.knownSecrets ?? [];
-  const scrub = (s: string, cap: number) => redactStudioText(truncateUtf8ToBytes(s, cap), secrets);
+  // P0-5: STRICTLY redact FIRST, THEN truncate to byte cap so secrets straddling
+  // 2048/8192 byte boundaries NEVER leave raw prefixes behind!
+  const scrub = (s: string, cap: number) => truncateUtf8ToBytes(redactStudioText(s, secrets), cap);
   const checklist = input.acceptanceCriteria?.length
     ? input.acceptanceCriteria.map((c, i) => `${i + 1}. ${scrub(c, 256)}`).join("\n")
     : "(verify task prompt completion, zero regressions, and clean baseline-to-artifact diff)";
+  const changedList = input.evidence.changedFiles.length
+    ? input.evidence.changedFiles.map((f) => scrub(f, 256)).join(", ")
+    : "(none)";
   return [
     input.ledger.text,
     "",
     `[Independent Read-Only Verifier Gate | round=${input.round}]`,
     "Inspect the worker draft and baseline-to-artifact diff below strictly in READ-ONLY mode (zero file writes, zero external side effects).",
     `Acceptance Checklist:\n${checklist}`,
+    `Changed Files:\n${scrub(changedList, 2_048)}`,
     `Git Status:\n${scrub(input.evidence.statusPorcelain || "(clean)", 2_048)}`,
     `Git Diff Stat:\n${scrub(input.evidence.diffStat || "(no diff against baseline)", 2_048)}`,
     `Baseline-to-Artifact Diff Excerpt:\n${scrub(input.evidence.baselineToArtifactDiff || input.evidence.diffPatchExcerpt || "(empty)", 8_192)}`,
     `Task Prompt:\n${scrub(input.taskPrompt, 2_048)}`,
     `Worker Draft Reply:\n${scrub(input.workerReply, 2_048)}`,
     "",
-    'Respond STRICTLY with JSON (missing/empty evidence fails closed): {"passed": boolean, "issues": string[], "summary": string, "evidence": {"diff_checked": true, "tests_run": string[], "acceptance_checked": string[]}}',
+    'Respond STRICTLY with JSON (missing/empty evidence fails closed): {"passed": boolean, "issues": string[], "summary": string, "evidence": {"diff_checked": true, "tests_run": string[], "tests_passed": true, "changed_files_verified": string[], "acceptance_checked": string[]}}',
   ].join("\n");
 }
 
@@ -1836,14 +2175,16 @@ function normalizeEvidenceList(raw: unknown): string[] {
 function hasSufficientVerifierEvidence(ev: VerifierEvidence | undefined): boolean {
   if (!ev) return false;
   if (ev.diffChecked !== true) return false;
-  return ev.testsRun.length > 0 || ev.acceptanceChecked.length > 0;
+  if (ev.testsPassed === false) return false;
+  // P0-5: Empty tests_run with generic acceptance_checked (e.g. ["review"]) MUST fail closed!
+  return ev.testsRun.length > 0;
 }
 
 /**
  * Strictly parse structured verifier JSON output.
  * Fail-closed: `passed: true` is ONLY accepted when `issues` is empty AND
- * `evidence.diff_checked === true` AND at least one concrete test or acceptance
- * verification evidence item is reported!
+ * `evidence.diff_checked === true` AND `evidence.tests_passed !== false` AND
+ * non-empty concrete `evidence.tests_run` is reported!
  */
 export function parseVerifierJsonReply(raw: string): VerifierVerdict {
   const trimmed = raw.trim();
@@ -1874,11 +2215,17 @@ export function parseVerifierJsonReply(raw: string): VerifierVerdict {
     const rawEv = parsed.evidence && typeof parsed.evidence === "object" && !Array.isArray(parsed.evidence)
       ? (parsed.evidence as Record<string, unknown>)
       : null;
+    const rawTestsPassed = rawEv ? (rawEv.tests_passed ?? rawEv.testsPassed) : undefined;
+    const changedFilesVerified = rawEv
+      ? normalizeEvidenceList(rawEv.changed_files_verified ?? rawEv.changedFilesVerified)
+      : [];
     const evidence: VerifierEvidence | undefined = rawEv
       ? {
           diffChecked: rawEv.diff_checked === true || rawEv.diffChecked === true,
           testsRun: normalizeEvidenceList(rawEv.tests_run ?? rawEv.testsRun ?? rawEv.checks),
+          ...(typeof rawTestsPassed === "boolean" ? { testsPassed: rawTestsPassed } : {}),
           acceptanceChecked: normalizeEvidenceList(rawEv.acceptance_checked ?? rawEv.acceptanceChecked),
+          ...(changedFilesVerified.length > 0 ? { changedFilesVerified } : {}),
         }
       : undefined;
 
@@ -1894,7 +2241,7 @@ export function parseVerifierJsonReply(raw: string): VerifierVerdict {
       if (!hasSufficientVerifierEvidence(evidence)) {
         return {
           passed: false,
-          issues: ["verifier_insufficient_evidence: passed=true requires diff_checked=true and concrete tests_run or acceptance_checked"],
+          issues: ["verifier_insufficient_evidence: passed=true requires diff_checked=true, tests_passed!=false, and non-empty concrete tests_run"],
           summary: "verifier rejected: insufficient evidence",
           ...(evidence ? { evidence } : {}),
         };
@@ -1978,6 +2325,7 @@ export class MultiSessionStudio {
   private emitStructuredNotStarted(
     entry: WaitingQueueEntry,
     preferredReason: WireQueueNotStartedReason,
+    opts?: { earlyClose?: boolean },
   ): { reason: WireQueueNotStartedReason; replyText: string } {
     const elapsedMs = Math.max(0, Date.now() - entry.enqueuedAt);
     // Align strictly with unmodified `server/src/task-queue-receipt.ts` (H 40-42):
@@ -2014,7 +2362,7 @@ export class MultiSessionStudio {
     }
     return {
       reason: effectiveReason,
-      replyText: formatStudioNotStartedFailureText(entry.taskId, effectiveReason, entry.budgetMs),
+      replyText: formatStudioNotStartedFailureText(entry.taskId, effectiveReason, entry.budgetMs, opts),
     };
   }
 
@@ -2036,7 +2384,7 @@ export class MultiSessionStudio {
       entry.phase = "settled";
       if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
       entry.abortCleanup?.();
-      const { replyText } = this.emitStructuredNotStarted(entry, "queue_full");
+      const { replyText } = this.emitStructuredNotStarted(entry, "queue_full", { earlyClose: true });
       entry.resolve({
         taskId: entry.taskId,
         lane: "waiting_queue",
@@ -2151,12 +2499,14 @@ export class MultiSessionStudio {
     }
 
     // ── Smooth Fallback to #6503 Bounded Waiting Queue + #4416 Queue Receipts ──
+    // P0-2: Only verified node owner is exempt from ordinary 8/2 peer caps; non-owner
+    // Dashboard users MUST obey ordinary 8/2 admission limits!
     return this.enqueueWriteTask(
       req,
       locks,
       admission.waitReason,
       admission.conflictingSlot,
-      isInteractiveDashboard,
+      verifiedOwner,
     );
   }
 
@@ -2208,7 +2558,25 @@ export class MultiSessionStudio {
       snapshotParentDir: this.opts.readOnlySnapshotParentDir,
       generation: this.processGeneration,
     });
-    const readOnlyEnv = buildReadOnlyChildEnv(process.env, this.opts.knownSecrets);
+    // P0-3: Re-check close / stop-accepting / abort IMMEDIATELY after async snapshot creation!
+    if (this.closed || !this.acceptingNew || req.signal?.aborted) {
+      snapshot.cleanup();
+      return {
+        taskId: req.taskId,
+        lane: "readonly_fast",
+        workerSlot: 0,
+        queued: false,
+        queueWaitMs: 0,
+        replyText: "只读咨询失败: 节点正在关闭或请求已取消（未启动执行）",
+        failed: true,
+        notAccepted: true,
+        ledgerBytesInjected: ledger.byteLength,
+      };
+    }
+
+    const readOnlyEnv = buildReadOnlyChildEnv(process.env, this.opts.knownSecrets, {
+      isolatedHomeDir: snapshot.isolatedHomeDir,
+    });
     const deliveryId = `consult-${req.taskId}-${randomUUID().slice(0, 8)}`;
 
     const ac = new AbortController();
@@ -2221,7 +2589,6 @@ export class MultiSessionStudio {
     }
 
     const timeoutMs = this.opts.readOnlyConsultTimeoutMs ?? MULTI_SESSION_READONLY_TIMEOUT_MS;
-    const cancelGraceMs = this.opts.consultCancelGraceMs ?? MULTI_SESSION_DEFAULT_CONSULT_CANCEL_GRACE_MS;
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -2290,20 +2657,12 @@ export class MultiSessionStudio {
         ledgerBytesInjected: ledger.byteLength,
       };
     } catch (err: any) {
-      // P0-3: On timeout/abort, wait for the underlying runner/ACP process to honor
-      // abort and exit (bounded by `cancelGraceMs`) BEFORE releasing the slot!
+      // P0-3: On timeout/abort/close, ALWAYS wait for the underlying runner/ACP process
+      // to REALLY exit (`await settledRunner`) BEFORE deleting `snapshotDir` and returning!
       if (!ac.signal.aborted) {
         ac.abort(err);
       }
-      let graceTimer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        settledRunner,
-        new Promise<void>((resolve) => {
-          graceTimer = setTimeout(resolve, cancelGraceMs);
-          graceTimer.unref?.();
-        }),
-      ]);
-      if (graceTimer) clearTimeout(graceTimer);
+      await settledRunner;
 
       const detail = timedOut ? "只读咨询超过 90 秒预算已终止" : String(err?.message || err);
       return {
@@ -2373,9 +2732,12 @@ export class MultiSessionStudio {
       : undefined;
 
     try {
+      // P0-4: Include per-delivery `safeTask-nonce` in `nodeName` so even WITHOUT
+      // `worktreeParentDir` (default sibling worktree path), every delivery gets
+      // its own unique directory and a preserved failed handoff NEVER collides!
       const prepared = await prepareGitWorktree({
         sourceDir: this.opts.sourceDir,
-        nodeName: `${this.opts.nodeAlias}-s${slot}-g${genTag}`,
+        nodeName: `${this.opts.nodeAlias}-s${slot}-g${genTag}-${safeTask}-${nonce}`,
         spec: {
           enabled: true,
           branch,
@@ -2437,9 +2799,17 @@ export class MultiSessionStudio {
       let branch = locks.branchLock ?? "primary";
       if (useEphemeralWorktree) {
         preparedWorktree = await this.prepareSecondarySlotWorktree(slot, req.taskId);
+        // P0-1: Re-check close/abort IMMEDIATELY after async worktree creation!
+        if (this.closed || req.signal?.aborted) {
+          throw req.signal?.reason ?? new Error("task aborted after worktree preparation");
+        }
         workDir = preparedWorktree.worktreePath;
         branch = preparedWorktree.branch;
       }
+
+      // P0-5: Pin baseline HEAD commit BEFORE worker executes so Slot 1 commits
+      // made during the turn are always included in baseline-to-artifact diff!
+      const slotBaseCommit = preparedWorktree?.baseCommit ?? (await resolveGitHeadCommit(workDir));
 
       this.ledger.upsert({
         slot,
@@ -2542,7 +2912,7 @@ export class MultiSessionStudio {
           lane,
           deliveryId,
           workDir,
-          baseCommit: preparedWorktree?.baseCommit,
+          baseCommit: slotBaseCommit,
           ephemeralWorktree: useEphemeralWorktree,
           branch,
           locks,
@@ -2559,23 +2929,29 @@ export class MultiSessionStudio {
         verificationReport = verifierOutcome.report;
       }
 
-      // P0-4: On Slot 2+ success, durably hand off deliverables & outbound attachments
-      // and verify read-back BEFORE releasing/deleting the owned worktree & branch!
+      // P0-4: On Slot 2+ success, DEFAULT TO PRESERVE worktree until BOTH durable
+      // deliverable persistence AND outbound attachment handoff complete without
+      // error or exception and pass SHA-256 read-back verification!
       if (useEphemeralWorktree && preparedWorktree && workerRes.failed !== true) {
+        preserveWorktreeOnExit = true;
         const genTag = this.processGeneration.replace(/[^a-z0-9]/gi, "").slice(0, 6) || "gen0";
         const safeTask = req.taskId.replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 32) || "task";
         const baseHandoffDir = this.opts.handoffBaseDir ?? join(tmpdir(), "anet-studio-handoffs");
         const handoffDir = join(baseHandoffDir, `s${slot}-g${genTag}-${safeTask}-${randomBytes(3).toString("hex")}`);
 
-        const persisted = await persistWorktreeDeliverables({
-          taskId: req.taskId,
-          slot,
-          ownerGeneration: this.processGeneration,
-          worktree: preparedWorktree,
-          handoffDir,
-        });
+        let persisted: WorktreeHandoffResult;
+        try {
+          persisted = await persistWorktreeDeliverables({
+            taskId: req.taskId,
+            slot,
+            ownerGeneration: this.processGeneration,
+            worktree: preparedWorktree,
+            handoffDir,
+          });
+        } catch (err: any) {
+          persisted = { ok: false, error: `persist_threw: ${String(err?.message || err)}` };
+        }
         if (!persisted.ok || !persisted.manifestPath) {
-          preserveWorktreeOnExit = true;
           const detail = `handoff_persist_failed: ${persisted.error ?? "unknown"}`;
           this.opts.onCleanupAlert?.({ taskId: req.taskId, slot, phase: "handoff", detail });
           return {
@@ -2597,16 +2973,20 @@ export class MultiSessionStudio {
         handoffManifestPath = persisted.manifestPath;
 
         if (this.opts.handoffWorktreeDeliverables) {
-          const customHandoff = await this.opts.handoffWorktreeDeliverables({
-            taskId: req.taskId,
-            slot,
-            ownerGeneration: this.processGeneration,
-            worktree: preparedWorktree,
-            replyText: workerRes.replyText,
-            handoffDir,
-          });
+          let customHandoff: WorktreeHandoffResult;
+          try {
+            customHandoff = await this.opts.handoffWorktreeDeliverables({
+              taskId: req.taskId,
+              slot,
+              ownerGeneration: this.processGeneration,
+              worktree: preparedWorktree,
+              replyText: workerRes.replyText,
+              handoffDir,
+            });
+          } catch (err: any) {
+            customHandoff = { ok: false, error: `handoff_callback_threw: ${String(err?.message || err)}` };
+          }
           if (!customHandoff.ok) {
-            preserveWorktreeOnExit = true;
             const detail = `handoff_attachments_failed: ${customHandoff.error ?? "unknown"}`;
             this.opts.onCleanupAlert?.({ taskId: req.taskId, slot, phase: "handoff", detail });
             return {
@@ -2633,6 +3013,8 @@ export class MultiSessionStudio {
             handoffManifestPath = customHandoff.manifestPath;
           }
         }
+        // Only after ALL handoff steps succeeded without error or exception is cleanup allowed!
+        preserveWorktreeOnExit = false;
       }
 
       // Now that deliverables & attachments are durably persisted and verified,
@@ -2722,6 +3104,7 @@ export class MultiSessionStudio {
     let currentWorkerSessionId = params.initialWorkerSessionId;
     const repairedIssues: string[] = [];
     const verifierSessionIds: string[] = [];
+    const priorVerifierSessionIds = new Set<string>();
 
     for (let round = 1; round <= MAX_VERIFIER_REPAIR_ROUNDS + 1; round++) {
       this.ledger.updateSubphase(slot, "verifying");
@@ -2730,7 +3113,7 @@ export class MultiSessionStudio {
         detail: `verifying · slot=${slot} · round=${round}`,
       });
 
-      const preEvidence = await captureWorktreeEvidence(workDir, baseCommit);
+      const preEvidence = await captureWorktreeEvidence(workDir, baseCommit, this.opts.knownSecrets);
       const verifierLedger = this.recordLedgerRender({
         role: "verifier",
         targetSlot: slot,
@@ -2739,13 +3122,31 @@ export class MultiSessionStudio {
       });
 
       // P0-5: Run verifier strictly against an isolated non-git read-only snapshot
-      // with credential-free env and read-only ACP permissions!
+      // with isolated HOME/XDG, credential-free env, sensitive file exclusion,
+      // and prioritized full coverage of all changed files!
       const roSnapshot = await createReadOnlyInspectionSnapshot({
         sourceDir: workDir,
         snapshotParentDir: this.opts.readOnlySnapshotParentDir,
         generation: this.processGeneration,
+        requiredChangedFiles: preEvidence.changedFiles,
       });
-      const readOnlyEnv = buildReadOnlyChildEnv(process.env, this.opts.knownSecrets);
+      if (roSnapshot.missingRequiredFiles.length > 0) {
+        roSnapshot.cleanup();
+        return {
+          finalReply: `独立质检快照缺失必需变更文件（${roSnapshot.missingRequiredFiles.join(", ")}），已阻断交付。`,
+          report: {
+            enabled: true,
+            passed: false,
+            rounds: round,
+            repairedIssues,
+            unresolvedIssues: [`verifier_snapshot_incomplete: ${roSnapshot.missingRequiredFiles.join(", ")}`],
+            verifierSessionIds,
+          },
+        };
+      }
+      const readOnlyEnv = buildReadOnlyChildEnv(process.env, this.opts.knownSecrets, {
+        isolatedHomeDir: roSnapshot.isolatedHomeDir,
+      });
 
       let verdict: VerifierVerdict;
       let snapshotUnchanged = true;
@@ -2770,7 +3171,12 @@ export class MultiSessionStudio {
       } finally {
         roSnapshot.cleanup();
       }
-      if (verdict.sessionId) verifierSessionIds.push(verdict.sessionId);
+      const normalizedVerifierSid = verdict.sessionId?.trim();
+      const reusedPriorVerifierSession = Boolean(normalizedVerifierSid && priorVerifierSessionIds.has(normalizedVerifierSid));
+      if (normalizedVerifierSid) {
+        verifierSessionIds.push(normalizedVerifierSid);
+        priorVerifierSessionIds.add(normalizedVerifierSid);
+      }
 
       // Physical read-only enforcement on BOTH the read-only snapshot AND the live worktree!
       if (!snapshotUnchanged) {
@@ -2787,7 +3193,7 @@ export class MultiSessionStudio {
         };
       }
       if (preEvidence.isGitRepo) {
-        const postEvidence = await captureWorktreeEvidence(workDir, baseCommit);
+        const postEvidence = await captureWorktreeEvidence(workDir, baseCommit, this.opts.knownSecrets);
         if (postEvidence.fingerprint !== preEvidence.fingerprint) {
           return {
             finalReply: `独立质检会话越界写入工作区文件（slot=${slot}, round=${round}），已拦截交付。`,
@@ -2803,20 +3209,42 @@ export class MultiSessionStudio {
         }
       }
 
-      // P0-5: Fail closed if verifier passed without independent session ID or concrete evidence!
+      // P0-5: Fail closed unless BOTH worker & verifier have distinct non-empty session IDs,
+      // verifier did NOT reuse a session ID from an earlier round, concrete tests_run passed,
+      // and evidence binds to all actual non-sensitive changed files!
       let effectivePassed = verdict.passed;
       const effectiveIssues = [...verdict.issues];
       if (effectivePassed) {
-        if (!verdict.sessionId || !verdict.sessionId.trim()) {
+        const normalizedWorkerSid = currentWorkerSessionId?.trim();
+        if (!normalizedWorkerSid) {
+          effectivePassed = false;
+          effectiveIssues.push("verifier_missing_worker_session_id: worker session ID is required to prove independence");
+        }
+        if (!normalizedVerifierSid) {
           effectivePassed = false;
           effectiveIssues.push("verifier_missing_session_id: independent verifier session ID is required");
-        } else if (currentWorkerSessionId && verdict.sessionId === currentWorkerSessionId) {
-          effectivePassed = false;
-          effectiveIssues.push("verifier_shared_worker_session: verifier must use an independent session");
+        } else {
+          if (normalizedWorkerSid && normalizedVerifierSid === normalizedWorkerSid) {
+            effectivePassed = false;
+            effectiveIssues.push("verifier_shared_worker_session: verifier must use an independent session");
+          }
+          if (reusedPriorVerifierSession) {
+            effectivePassed = false;
+            effectiveIssues.push("verifier_reused_session_id: each verifier round must use a fresh independent session");
+          }
         }
         if (!hasSufficientVerifierEvidence(verdict.evidence)) {
           effectivePassed = false;
-          effectiveIssues.push("verifier_insufficient_evidence: concrete diff_checked + test/acceptance evidence required");
+          effectiveIssues.push("verifier_insufficient_evidence: concrete diff_checked=true, tests_passed!=false, and non-empty tests_run required");
+        }
+        const nonSensitiveChanged = preEvidence.changedFiles.filter((f) => !isSensitiveSnapshotFile(f));
+        if (nonSensitiveChanged.length > 0) {
+          const verifiedSet = new Set(verdict.evidence?.changedFilesVerified ?? []);
+          const uncovered = nonSensitiveChanged.filter((f) => !verifiedSet.has(f));
+          if (uncovered.length > 0) {
+            effectivePassed = false;
+            effectiveIssues.push(`verifier_unverified_changed_files: missing verification coverage for ${uncovered.join(", ")}`);
+          }
         }
         if (effectiveIssues.length > 0) {
           effectivePassed = false;
@@ -3023,6 +3451,7 @@ export class MultiSessionStudio {
           replyText,
           failed: true,
           preStartFailure: true,
+          notAccepted: true,
         });
       }, budgetMs);
       entry.timeoutTimer.unref?.();
@@ -3040,7 +3469,7 @@ export class MultiSessionStudio {
           this.waitingQueue.splice(idx, 1);
           entry.phase = "settled";
           if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
-          const { replyText } = this.emitStructuredNotStarted(entry, "queue_full");
+          const { replyText } = this.emitStructuredNotStarted(entry, "queue_full", { earlyClose: true });
           entry.resolve({
             taskId: req.taskId,
             lane: "waiting_queue",
@@ -3114,8 +3543,9 @@ export class MultiSessionStudio {
 
         // Check Hub start-grant with full `(networkId, nodeId, taskId, inboxId, ticket, processGeneration)` binding!
         let decision: QueueDecision = true;
+        let binding: StartGrantBinding | undefined;
         if (this.opts.shouldStartQueued) {
-          const binding: StartGrantBinding = {
+          binding = {
             networkId: this.opts.networkId?.() ?? "",
             nodeId: this.opts.nodeId ?? this.opts.nodeAlias,
             taskId: candidate.taskId,
@@ -3153,21 +3583,69 @@ export class MultiSessionStudio {
             candidate.phase = "settled";
             if (candidate.timeoutTimer) clearTimeout(candidate.timeoutTimer);
             candidate.abortCleanup?.();
+            const waitMs = Math.max(0, Date.now() - candidate.enqueuedAt);
+
+            // P0-1: If a guarded `/queue/claim` may have succeeded on Hub while its response
+            // was lost, reconcile ONCE with the SAME original ticket before touching `not_started`!
+            // If Hub confirms `true` OR status remains uncertain (`"defer"`), fail closed
+            // terminally WITHOUT emitting `not_started` (preventing 409 `delivery_claimed` split)!
+            if (this.opts.shouldStartQueued && binding?.requiresStartGrant) {
+              let reconciled: QueueDecision = "defer";
+              try {
+                reconciled = await this.opts.shouldStartQueued({ ...binding, reconcile: true });
+              } catch {
+                reconciled = "defer";
+              }
+              candidate.queueWatch?.close();
+              if (reconciled === false) {
+                candidate.resolve({
+                  taskId: candidate.taskId,
+                  lane: "waiting_queue",
+                  workerSlot: null,
+                  queued: true,
+                  queueWaitMs: waitMs,
+                  waitReason: candidate.waitReason,
+                  replyText: "",
+                  failed: false,
+                  skipped: true,
+                });
+                continue;
+              }
+              candidate.resolve({
+                taskId: candidate.taskId,
+                lane: "waiting_queue",
+                workerSlot: null,
+                queued: true,
+                queueWaitMs: waitMs,
+                waitReason: candidate.waitReason,
+                grantedBeforeCancel: true,
+                notAccepted: true,
+                replyText:
+                  reconciled === true
+                    ? `任务 ${candidate.taskId} 在 Hub 已获开工许可，因超时或节点关闭已终态结算`
+                    : `任务 ${candidate.taskId} 开工许可确认响应丢失（可能已在 Hub 获批），为防止状态分裂已终态结算`,
+                failed: true,
+              });
+              continue;
+            }
+
             const preferredReason: WireQueueNotStartedReason = isExpired && !this.closed && !isAborted
               ? "timeout"
               : "queue_full";
-            const { replyText } = this.emitStructuredNotStarted(candidate, preferredReason);
+            const { replyText } = this.emitStructuredNotStarted(candidate, preferredReason, {
+              earlyClose: this.closed || isAborted,
+            });
             candidate.resolve({
               taskId: candidate.taskId,
               lane: "waiting_queue",
               workerSlot: null,
               queued: true,
-              queueWaitMs: Math.max(0, Date.now() - candidate.enqueuedAt),
+              queueWaitMs: waitMs,
               waitReason: candidate.waitReason,
               replyText,
               failed: true,
               preStartFailure: true,
-              ...(this.closed || isAborted ? { notAccepted: true } : {}),
+              notAccepted: true,
             });
             continue;
           }
@@ -3209,9 +3687,9 @@ export class MultiSessionStudio {
         this.queueTurns.started(this.waitingQueue, candidate);
         const waitMs = Math.max(0, Date.now() - candidate.enqueuedAt);
 
-        if (this.closed || isAborted) {
-          // Terminal settlement for an already-granted item interrupted by close/abort:
-          // releases the reserved slot, does NOT emit `not_started`, does NOT re-enqueue!
+        // P0-1: Re-check close, abort, AND hard deadline (e.g. 40s budget, grant arrives at 60s)!
+        // Terminal settlement — NEVER invoke worker, NEVER re-enqueue, NEVER emit `not_started`!
+        if (this.closed || isAborted || isExpired) {
           this.activeLocks.delete(reservedSlot);
           candidate.reservedSlot = undefined;
           candidate.phase = "settled";
@@ -3223,7 +3701,11 @@ export class MultiSessionStudio {
             queueWaitMs: waitMs,
             waitReason: candidate.waitReason,
             grantedBeforeCancel: true,
-            replyText: `任务 ${candidate.taskId} 已获开工许可，但因节点关闭或请求取消已终态结算`,
+            notAccepted: true,
+            replyText:
+              isExpired && !this.closed && !isAborted
+                ? `任务 ${candidate.taskId} 获开工许可时已超过等待预算，已终态结算`
+                : `任务 ${candidate.taskId} 已获开工许可，但因节点关闭或请求取消已终态结算`,
             failed: true,
           });
           continue;

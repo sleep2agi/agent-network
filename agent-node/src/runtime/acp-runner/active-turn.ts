@@ -13,6 +13,11 @@ export type ActiveAcpTurn = {
   taskId?: string;
   deliveryId?: string;
   slot?: number;
+  /** Marked synchronously BEFORE notifying/aborting so retry & error handlers never re-dispatch a user-cancelled turn. */
+  userCancelled?: boolean;
+  /** Cooperative cancellation hook (marks runtime turn cancelled without abruptly killing stdin before cancel ack). */
+  onUserCancel?: (mode?: "interrupt" | "stop") => void;
+  /** Hard abort hook used only for explicit forced teardown (e.g. AbortSignal timeout). */
   abort?: (reason?: unknown) => void;
 };
 
@@ -61,10 +66,20 @@ export function __resetActiveAcpTurnForTest(): void {
   activeTurns.length = 0;
 }
 
-function cancelSingleTurn(turn: ActiveAcpTurn): { ok: true; interrupted: true } | { ok: false; interrupted: false; reason: string } {
+function cancelSingleTurn(
+  turn: ActiveAcpTurn,
+  mode: "interrupt" | "stop" = "interrupt",
+): { ok: true; interrupted: true } | { ok: false; interrupted: false; reason: string } {
+  // Mark user cancellation BEFORE sending the notification so even if the child
+  // exits immediately without a formal stopReason frame, callers never retry!
+  turn.userCancelled = true;
+  try {
+    turn.onUserCancel?.(mode);
+  } catch {
+    /* best-effort state mark */
+  }
   try {
     turn.client.notify("session/cancel", { sessionId: turn.sessionId });
-    turn.abort?.(new Error("active_acp_turn_cancelled"));
     return { ok: true, interrupted: true };
   } catch (error: any) {
     return { ok: false, interrupted: false, reason: String(error?.message ?? error) };
@@ -73,20 +88,21 @@ function cancelSingleTurn(turn: ActiveAcpTurn): { ok: true; interrupted: true } 
 
 export function cancelActiveAcpTurn(
   selector?: ActiveAcpTurnSelector,
+  mode: "interrupt" | "stop" = "interrupt",
 ): { ok: true; interrupted: true } | { ok: false; interrupted: false; reason: string } {
   const turn = selector
-    ? getActiveAcpTurn(selector)
+    ? (getActiveAcpTurn(selector) ?? (selector.taskId ? null : (getActiveAcpTurn({ slot: 1 }) ?? getActiveAcpTurn())))
     : (getActiveAcpTurn({ slot: 1 }) ?? getActiveAcpTurn());
   if (!turn) return { ok: false, interrupted: false, reason: "no_active_turn" };
-  return cancelSingleTurn(turn);
+  return cancelSingleTurn(turn, mode);
 }
 
-export function cancelAllActiveAcpTurns(): { ok: boolean; interruptedCount: number; errors: string[] } {
+export function cancelAllActiveAcpTurns(mode: "interrupt" | "stop" = "stop"): { ok: boolean; interruptedCount: number; errors: string[] } {
   if (activeTurns.length === 0) return { ok: false, interruptedCount: 0, errors: ["no_active_turn"] };
   let interruptedCount = 0;
   const errors: string[] = [];
   for (const turn of activeTurns.slice()) {
-    const res = cancelSingleTurn(turn);
+    const res = cancelSingleTurn(turn, mode);
     if (res.ok) interruptedCount++;
     else errors.push(res.reason);
   }

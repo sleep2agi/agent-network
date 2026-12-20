@@ -212,12 +212,43 @@ export function quickHash(s: string): string {
 export class PendingReplyQueue {
   private readonly redactor: CredentialRedactor;
   private readonly inFlightLocks = new Map<string, Promise<void>>();
+  /** Recently delivered/dropped delivery keys (bounded LRU with TTL) so reverse-order lock waiters never double-send. */
+  private readonly settledKeys = new Map<string, { outcome: "delivered" | "rejected"; at: number }>();
 
   constructor(
     private readonly filePath: string,
     redaction: PendingReplyQueueOptions = {},
   ) {
     this.redactor = redaction.redactor ?? createCredentialRedactor(redaction);
+  }
+
+  private pruneSettled(now = Date.now()): void {
+    const ttlMs = 10 * 60_000;
+    for (const [k, v] of this.settledKeys) {
+      if (now - v.at > ttlMs) this.settledKeys.delete(k);
+    }
+    while (this.settledKeys.size > 2000) {
+      const oldest = this.settledKeys.keys().next().value;
+      if (!oldest) break;
+      this.settledKeys.delete(oldest);
+    }
+  }
+
+  markSettled(target: Pick<PendingReply, "to" | "taskId" | "text">, outcome: "delivered" | "rejected"): void {
+    const now = Date.now();
+    this.pruneSettled(now);
+    this.settledKeys.set(keyFor(target), { outcome, at: now });
+  }
+
+  getRecentSettledOutcome(target: Pick<PendingReply, "to" | "taskId" | "text">): "delivered" | "rejected" | null {
+    const now = Date.now();
+    const rec = this.settledKeys.get(keyFor(target));
+    if (!rec) return null;
+    if (now - rec.at > 10 * 60_000) {
+      this.settledKeys.delete(keyFor(target));
+      return null;
+    }
+    return rec.outcome;
   }
 
   /**
@@ -384,11 +415,16 @@ export class PendingReplyQueue {
       });
       this.inFlightLocks.set(key, lock);
       try {
-        // Re-check disk after acquiring the lock in case real-time send cleared
-        // or updated this entry right before we acquired the lock.
+        // Re-check disk & settled set after acquiring the lock in case real-time
+        // send already delivered or dropped this exact delivery while we waited.
         const currentBefore = this.load();
         const fresh = currentBefore.find((p) => keyFor(p) === key);
         if (!fresh) continue;
+        if (this.getRecentSettledOutcome(fresh) !== null) {
+          const cleaned = currentBefore.filter((p) => keyFor(p) !== key);
+          this.save(cleaned);
+          continue;
+        }
 
         let outcome: "delivered" | "dropped" | "requeued";
         let lastError: string | undefined;
@@ -410,12 +446,14 @@ export class PendingReplyQueue {
         const idx = latest.findIndex((p) => keyFor(p) === key);
         if (outcome === "delivered") {
           delivered++;
+          this.markSettled(fresh, "delivered");
           if (idx >= 0 && latest[idx].queuedAt === fresh.queuedAt) {
             latest.splice(idx, 1);
             this.save(latest);
           }
         } else if (outcome === "dropped") {
           dropped++;
+          this.markSettled(fresh, "rejected");
           if (idx >= 0 && latest[idx].queuedAt === fresh.queuedAt) {
             latest.splice(idx, 1);
             this.save(latest);

@@ -507,9 +507,13 @@ async function runGrokAcpTurnCore(
   client.on("exit", onExitTrack);
 
   let currentSessionIdForAbort: string | undefined;
+  let userCancelledTurn = false;
+  let cancelNotifySent = false;
   let abortClosePromise: Promise<void> | null = null;
   const onSignalAbort = () => {
-    if (currentSessionIdForAbort) {
+    userCancelledTurn = true;
+    if (currentSessionIdForAbort && !cancelNotifySent) {
+      cancelNotifySent = true;
       try {
         client.notify("session/cancel", { sessionId: currentSessionIdForAbort });
       } catch {
@@ -720,7 +724,10 @@ async function runGrokAcpTurnCore(
       await client.request("authenticate", { methodId: authMethod, meta: { headless: true } }, handshakeTimeoutMs);
 
       const mcpServers = opts.mcpServers ?? [];
-      const sessionExtra = _hintEnabled
+      // P0-5: Never request backend write/search/web tools on restricted or read-only sessions!
+      const sendSessionBackendToolsHint =
+        _hintEnabled && !opts.permissions?.tools && opts.permissions?.autoApprove !== false;
+      const sessionExtra = sendSessionBackendToolsHint
         ? { _meta: { "x.ai/requestedBackendTools": BACKEND_TOOLS_HINT } }
         : {};
       opts.onPhase?.("loading_session");
@@ -784,6 +791,13 @@ async function runGrokAcpTurnCore(
           if (opts.taskId) activeTurn.taskId = opts.taskId;
           if (opts.deliveryId) activeTurn.deliveryId = opts.deliveryId;
           if (opts.slot !== undefined) activeTurn.slot = opts.slot;
+          // Mark user-cancelled synchronously without prematurely killing stdin;
+          // `cancelActiveAcpTurn()` sends the single `session/cancel` notification
+          // so cooperative ACP children confirm cleanly with stopReason="cancelled".
+          activeTurn.onUserCancel = () => {
+            userCancelledTurn = true;
+            cancelNotifySent = true;
+          };
           activeTurn.abort = () => onSignalAbort();
           acceptingPromptUpdates = true;
           opts.onPhase?.("prompting");
@@ -800,7 +814,16 @@ async function runGrokAcpTurnCore(
         break;
       } catch (error) {
         acceptingPromptUpdates = false;
-        if (opts.shouldSuppressRetry?.() || opts.signal?.aborted) throw error;
+        // If this turn was cancelled by `interrupt`/`stop` (not an AbortSignal timeout)
+        // and the child exited before sending a formal cancelled response, surface it
+        // cleanly as `stopReason="cancelled"` instead of throwing a generic crash error
+        // that would trigger fresh-session retries!
+        if (userCancelledTurn && !opts.signal?.aborted) {
+          promptResponse = { stopReason: "cancelled" };
+          state.lastStopReason = "cancelled";
+          break;
+        }
+        if (userCancelledTurn || opts.shouldSuppressRetry?.() || opts.signal?.aborted) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const decision = capacityRetryDecision(capacityRetries, message, state.toolCalls > toolsAtStart);
         if (decision.action !== "retry") {
@@ -858,6 +881,7 @@ async function runGrokAcpTurnCore(
       !warm!.isClosed() &&
       warm!.idleTtlMs > 0 &&
       stopReason !== "cancelled" &&
+      !userCancelledTurn &&
       !opts.shouldSuppressRetry?.() &&
       !opts.signal?.aborted &&
       (warmEntry ? warmEntry.alive : !clientExited);
@@ -919,6 +943,7 @@ async function runGrokAcpTurnCore(
       reusedWarm &&
       warm &&
       !warm.isClosed() &&
+      !userCancelledTurn &&
       !opts.shouldSuppressRetry?.() &&
       !opts.signal?.aborted &&
       state.toolCalls === 0 &&
