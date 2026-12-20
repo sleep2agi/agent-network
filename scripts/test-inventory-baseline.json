@@ -10154,6 +10154,7 @@
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::a member of another network gets nothing for a node outside their network": 1,
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::a node token reads its own row (light) and nothing from another network": 1,
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::absent or blank node_id: response bytes identical to the old read (full and light)": 1,
+  "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::an authenticated handoff picker can request IDs for just its network without changing ordinary light reads": 1,
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::combines with light=1: light projection, one row, and it carries node_id": 1,
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::never widens: for every caller, filtered == that caller's unfiltered rows with that node_id": 1,
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::node_id narrows the full projection to that node": 1,
@@ -20915,6 +20916,7 @@
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::a member of another network gets nothing for a node outside their network",
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::a node token reads its own row (light) and nothing from another network",
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::absent or blank node_id: response bytes identical to the old read (full and light)",
+  "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::an authenticated handoff picker can request IDs for just its network without changing ordinary light reads",
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::combines with light=1: light projection, one row, and it carries node_id",
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::never widens: for every caller, filtered == that caller's unfiltered rows with that node_id",
   "server/src/status-node-id-filter-http.test.ts::/api/status?node_id=::node_id narrows the full projection to that node",
@@ -21522,7 +21524,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "eda0fee0335933ea2eaadd9ef009dc0e83ca1ce8",
+  "commit": "03605b5dbc53e5a1d86a9d5b51bf5b0805ddedad",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

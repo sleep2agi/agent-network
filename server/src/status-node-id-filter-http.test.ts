@@ -86,6 +86,22 @@ describe("/api/status?node_id=", () => {
     );
   });
 
+  test("an authenticated handoff picker can request IDs for just its network without changing ordinary light reads", async () => {
+    const path = `/api/status?network_id=${NET_A}&light=1`;
+    const plain = await raw(aToken, path);
+    const opt = await get(aToken, path + "&include_node_id=1");
+    expect(opt.status).toBe(200);
+    expect(nodeIds(opt.body.sessions)).toEqual(["node_sn_one", "node_sn_two", "node_sn_three"]);
+    expect(opt.body.sessions.map(({ node_id, ...row }: any) => row)).toEqual(JSON.parse(plain.text).sessions);
+    expect((await raw(aToken, path)).text).toBe(plain.text);
+    expect((await raw(aToken, path + "&include_node_id=0")).text).toBe(plain.text);
+    expect((await get(aToken, "/api/status?light=1&include_node_id=1")).body.sessions
+      .some((row: any) => "node_id" in row)).toBe(false);
+    expect((await get(bToken, path + "&include_node_id=1")).status).toBe(403);
+    expect(nodeIds((await get(bToken, `/api/status?light=1&network_id=${NET_B}&include_node_id=1`)).body.sessions))
+      .toEqual(["node_sn_b_only"]);
+  });
+
   test("unknown id is an empty list with 200, not a 404", async () => {
     for (const path of [`/api/status?network_id=${NET_A}&node_id=node_nobody`, `/api/status?light=1&node_id=node_nobody`]) {
       const r = await get(aToken, path);
