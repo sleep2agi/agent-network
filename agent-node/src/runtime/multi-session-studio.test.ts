@@ -3776,3 +3776,491 @@ describe("#6507 Round-4 (#90822) ⑤ P0-5: git -z Unicode Paths, Exact node-file
     await studio.close();
   });
 });
+
+// ── Round-5 (#90824) Final 3 Atomic Owner-Steer Handoff Counterexamples ─────
+
+async function runFakeAcpRuntimeTurn(opts: {
+  runtime: "antigravity" | "grok";
+  binary: string;
+  cwd: string;
+  prompt: string;
+  sessionId?: string;
+  taskId: string;
+  slot: number;
+  onSubmitted?: () => void;
+}): Promise<{ replyText: string; sessionId?: string }> {
+  const turnOpts = {
+    prompt: opts.prompt,
+    cwd: opts.cwd,
+    binary: opts.binary,
+    sessionId: opts.sessionId,
+    taskId: opts.taskId,
+    slot: opts.slot,
+    mcpServers: [],
+    drainMs: 10,
+    onSubmitted: opts.onSubmitted,
+  };
+  const res =
+    opts.runtime === "antigravity"
+      ? await runAgyAcpTurn(turnOpts)
+      : await runGrokAcpTurn(turnOpts);
+  const text = typeof (res as any).reply === "string" ? (res as any).reply : String((res as any).text ?? "");
+  if (res.stopReason === "cancelled") {
+    throw new AcpTurnCancelledError(text);
+  }
+  return { replyText: text, sessionId: res.sessionId };
+}
+
+describe("#6507 Round-5 (#90824) Final 3 Atomic Owner-Steer Handoff Boundaries (AGY + Grok)", () => {
+  test("① P0-2: same-tick F(lib) + B(lib) (no await between) atomically reserves F's lock before git HEAD await so B queues and prompts NEVER overlap (AGY + Grok)", async () => {
+    for (const runtime of ["antigravity", "grok"] as const) {
+      __resetActiveAcpTurnForTest();
+      const root = makeTempRoot();
+      const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+      const binDir = join(root, `bin-r5-1-${runtime}`);
+      mkdirSync(binDir, { recursive: true });
+      const logPath = join(binDir, "rpc.jsonl");
+      const fakeBin = writeFakeCooperativeAcpScript(binDir, logPath, 40);
+
+      const aSubmitted = createDeferred<void>();
+      let primaryQueue: Promise<unknown> = Promise.resolve();
+      const promptIntervals: Record<string, { start: number; end: number }> = {};
+
+      const runRealPrimary = async (
+        taskId: string,
+        promptText: string,
+        onSubmitted?: () => void,
+      ): Promise<{ replyText: string; sessionId?: string }> => {
+        const exec = async () => {
+          const start = Date.now();
+          let ended = false;
+          try {
+            const res = await runFakeAcpRuntimeTurn({
+              runtime,
+              binary: fakeBin,
+              cwd: repoDir,
+              prompt: promptText,
+              sessionId: "sess-r5-1",
+              taskId,
+              slot: 1,
+              onSubmitted: () => {
+                if (taskId === "A-docs") aSubmitted.resolve();
+                onSubmitted?.();
+              },
+            });
+            promptIntervals[taskId] = { start, end: Date.now() };
+            ended = true;
+            return res;
+          } finally {
+            if (!ended) {
+              promptIntervals[taskId] = { start, end: Date.now() };
+            }
+          }
+        };
+        const queued = primaryQueue.then(exec, exec);
+        primaryQueue = queued.then(() => {}, () => {});
+        return queued;
+      };
+
+      const studio = new MultiSessionStudio({
+        nodeAlias: `r5-1-${runtime}`,
+        sourceDir: repoDir,
+        worktreeParentDir: wtParentDir,
+        handoffBaseDir: handoffDir,
+        readOnlySnapshotParentDir: roSnapDir,
+        workdirEnv: { home: fakeHome, platform: process.platform },
+        config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: false, maxLedgerBytes: 2048 },
+        steerActivePrimary: createAcpPrimarySteerHandler({
+          runSteeredFollowUp: async (steerInput) => {
+            const out = await runRealPrimary(steerInput.taskId, steerInput.prompt, steerInput.onSubmitted);
+            // Hold F briefly so any leaked concurrent B(lib) would clearly overlap F's prompt!
+            await new Promise((r) => setTimeout(r, 40));
+            promptIntervals[steerInput.taskId] = {
+              start: promptIntervals[steerInput.taskId]!.start,
+              end: Date.now(),
+            };
+            return out;
+          },
+        }),
+        runPrimaryWorker: async (input) =>
+          runRealPrimary(input.taskId, input.prompt, () =>
+            input.onPrimaryTurnBound?.({ sessionId: "sess-r5-1" }),
+          ),
+        runEphemeralWorker: async (input) => {
+          const start = Date.now();
+          const res = await runFakeAcpRuntimeTurn({
+            runtime,
+            binary: fakeBin,
+            cwd: input.workDir,
+            prompt: `INSTANT_OK ${input.taskId}`,
+            taskId: input.taskId,
+            slot: input.slot,
+          });
+          promptIntervals[input.taskId] = { start, end: Date.now() };
+          return res;
+        },
+      });
+
+      try {
+        const pA = studio.dispatch({
+          taskId: "A-docs",
+          from: "peer-a",
+          text: "HOLD_OPEN A docs",
+          scopes: ["docs"],
+        });
+        await aSubmitted.promise;
+
+        // Same synchronous tick (ZERO await between F and B)!
+        const pF = studio.dispatch({
+          taskId: "F-lib",
+          from: "admin",
+          text: "INSTANT_OK F lib",
+          scopes: ["lib"],
+          authenticatedNodeOwner: true,
+        });
+        const pB = studio.dispatch({
+          taskId: "B-lib",
+          from: "peer-b",
+          text: "INSTANT_OK B lib",
+          scopes: ["lib"],
+        });
+
+        // B(lib) MUST immediately queue behind F's synchronous reservation (waiting === 1, NOT Slot 2)!
+        expect(studio.getWaitingCount()).toBe(1);
+
+        const [aOut, fOut, bOut] = await Promise.all([pA, pF, pB]);
+        expect(aOut.cancelled).toBe(true);
+        expect(aOut.supersededByOwnerSteer).toBe(true);
+        expect(fOut.steered).toBe(true);
+        expect(fOut.failed).toBe(false);
+        expect(bOut.queued).toBe(true);
+        expect(bOut.failed).toBe(false);
+
+        // Strong prompt non-overlap assertion: B(lib) prompt MUST start strictly at/after F(lib) ends!
+        expect(promptIntervals["F-lib"]).toBeDefined();
+        expect(promptIntervals["B-lib"]).toBeDefined();
+        expect(promptIntervals["B-lib"]!.start).toBeGreaterThanOrEqual(promptIntervals["F-lib"]!.end);
+      } finally {
+        await studio.close();
+        __resetActiveAcpTurnForTest();
+      }
+    }
+  }, 25_000);
+
+  test("② P0-2: 480ms delayed cancel drain protects BOTH A(docs) and F(lib) so B(docs) queues until A actually exits with 0 prompt overlap (AGY + Grok)", async () => {
+    for (const runtime of ["antigravity", "grok"] as const) {
+      __resetActiveAcpTurnForTest();
+      const root = makeTempRoot();
+      const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+      const binDir = join(root, `bin-r5-2-${runtime}`);
+      mkdirSync(binDir, { recursive: true });
+      const logPath = join(binDir, "rpc.jsonl");
+      const fakeBin = writeFakeCooperativeAcpScript(binDir, logPath, 480);
+
+      const aSubmitted = createDeferred<void>();
+      let primaryQueue: Promise<unknown> = Promise.resolve();
+      const promptIntervals: Record<string, { start: number; end: number }> = {};
+
+      const runRealPrimary = async (
+        taskId: string,
+        promptText: string,
+        onSubmitted?: () => void,
+      ): Promise<{ replyText: string; sessionId?: string }> => {
+        const exec = async () => {
+          const start = Date.now();
+          let ended = false;
+          try {
+            const res = await runFakeAcpRuntimeTurn({
+              runtime,
+              binary: fakeBin,
+              cwd: repoDir,
+              prompt: promptText,
+              sessionId: "sess-r5-2",
+              taskId,
+              slot: 1,
+              onSubmitted: () => {
+                if (taskId === "A-docs") aSubmitted.resolve();
+                onSubmitted?.();
+              },
+            });
+            promptIntervals[taskId] = { start, end: Date.now() };
+            ended = true;
+            return res;
+          } finally {
+            if (!ended) {
+              promptIntervals[taskId] = { start, end: Date.now() };
+            }
+          }
+        };
+        const queued = primaryQueue.then(exec, exec);
+        primaryQueue = queued.then(() => {}, () => {});
+        return queued;
+      };
+
+      const studio = new MultiSessionStudio({
+        nodeAlias: `r5-2-${runtime}`,
+        sourceDir: repoDir,
+        worktreeParentDir: wtParentDir,
+        handoffBaseDir: handoffDir,
+        readOnlySnapshotParentDir: roSnapDir,
+        workdirEnv: { home: fakeHome, platform: process.platform },
+        config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: false, maxLedgerBytes: 2048 },
+        steerActivePrimary: createAcpPrimarySteerHandler({
+          runSteeredFollowUp: async (steerInput) =>
+            runRealPrimary(steerInput.taskId, steerInput.prompt, steerInput.onSubmitted),
+        }),
+        runPrimaryWorker: async (input) =>
+          runRealPrimary(input.taskId, input.prompt, () =>
+            input.onPrimaryTurnBound?.({ sessionId: "sess-r5-2" }),
+          ),
+        runEphemeralWorker: async (input) => {
+          const start = Date.now();
+          const res = await runFakeAcpRuntimeTurn({
+            runtime,
+            binary: fakeBin,
+            cwd: input.workDir,
+            prompt: `INSTANT_OK ${input.taskId}`,
+            taskId: input.taskId,
+            slot: input.slot,
+          });
+          promptIntervals[input.taskId] = { start, end: Date.now() };
+          return res;
+        },
+      });
+
+      try {
+        const pA = studio.dispatch({
+          taskId: "A-docs",
+          from: "peer-a",
+          text: "HOLD_OPEN A docs",
+          scopes: ["docs"],
+        });
+        await aSubmitted.promise;
+
+        const pF = studio.dispatch({
+          taskId: "F-lib",
+          from: "admin",
+          text: "INSTANT_OK F lib",
+          scopes: ["lib"],
+          authenticatedNodeOwner: true,
+        });
+
+        // Wait until Slot 1 ledger shows F while A is STILL draining inside the 480ms cancel window!
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline) {
+          if (studio.getActiveSlots().some((s) => s.slot === 1 && s.taskId === "F-lib")) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(studio.getActiveSlots().some((s) => s.slot === 1 && s.taskId === "F-lib")).toBe(true);
+        // A MUST still be running (not yet exited)!
+        expect(promptIntervals["A-docs"]).toBeUndefined();
+
+        // Dispatch B(docs) right inside the 480ms cancel drain window!
+        const pB = studio.dispatch({
+          taskId: "B-docs",
+          from: "peer-b",
+          text: "INSTANT_OK B docs",
+          scopes: ["docs"],
+        });
+
+        // B(docs) MUST queue behind A's still-held lock (NOT start Slot 2 concurrently with A)!
+        expect(studio.getWaitingCount()).toBe(1);
+        expect(studio.getActiveSlots().some((s) => s.taskId === "B-docs")).toBe(false);
+
+        const [aOut, fOut, bOut] = await Promise.all([pA, pF, pB]);
+        expect(aOut.cancelled).toBe(true);
+        expect(aOut.supersededByOwnerSteer).toBe(true);
+        expect(fOut.steered).toBe(true);
+        expect(fOut.failed).toBe(false);
+        expect(bOut.queued).toBe(true);
+        expect(bOut.failed).toBe(false);
+
+        // Strong prompt non-overlap assertion: B(docs) prompt MUST start strictly at/after A(docs) exited!
+        expect(promptIntervals["A-docs"]).toBeDefined();
+        expect(promptIntervals["B-docs"]).toBeDefined();
+        expect(promptIntervals["B-docs"]!.start).toBeGreaterThanOrEqual(promptIntervals["A-docs"]!.end);
+      } finally {
+        await studio.close();
+        __resetActiveAcpTurnForTest();
+      }
+    }
+  }, 30_000);
+
+  test("③ P0-3: A→F owner steer records confirmed owner_steer receipt on A's exact UserStoppedTurn so processTask settles A as failed=false/interrupted while F settles independently (pass + reject, AGY + Grok)", async () => {
+    for (const runtime of ["antigravity", "grok"] as const) {
+      for (const verifierPasses of [true, false] as const) {
+        __resetActiveAcpTurnForTest();
+        const root = makeTempRoot();
+        const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+        const binDir = join(root, `bin-r5-3-${runtime}-${verifierPasses ? "pass" : "rej"}`);
+        mkdirSync(binDir, { recursive: true });
+        const logPath = join(binDir, "rpc.jsonl");
+        const fakeBin = writeFakeCooperativeAcpScript(binDir, logPath, 45);
+
+        const aSubmitted = createDeferred<void>();
+        let primaryQueue: Promise<unknown> = Promise.resolve();
+        const stopTurnsByDelivery = new Map<string, UserStoppedTurn>();
+        const turnStates = new Map<string, "completed" | "interrupted" | "failed">();
+
+        const runRealPrimary = async (
+          taskId: string,
+          promptText: string,
+          onSubmitted?: () => void,
+        ): Promise<{ replyText: string; sessionId?: string }> => {
+          const exec = async () =>
+            runFakeAcpRuntimeTurn({
+              runtime,
+              binary: fakeBin,
+              cwd: repoDir,
+              prompt: promptText,
+              sessionId: "sess-r5-3",
+              taskId,
+              slot: 1,
+              onSubmitted: () => {
+                if (taskId === "A-docs") aSubmitted.resolve();
+                onSubmitted?.();
+              },
+            });
+          const queued = primaryQueue.then(exec, exec);
+          primaryQueue = queued.then(() => {}, () => {});
+          return queued;
+        };
+
+        const studio = new MultiSessionStudio({
+          nodeAlias: `r5-3-${runtime}`,
+          sourceDir: repoDir,
+          worktreeParentDir: wtParentDir,
+          handoffBaseDir: handoffDir,
+          readOnlySnapshotParentDir: roSnapDir,
+          workdirEnv: { home: fakeHome, platform: process.platform },
+          config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: true, maxLedgerBytes: 2048 },
+          steerActivePrimary: createAcpPrimarySteerHandler({
+            // Mirrors cli.ts getOrCreateNodeMultiSessionStudio exact cancelPrimaryTurn wiring:
+            cancelPrimaryTurn: async ({ taskId: primaryTaskId, deliveryToken }) => {
+              const runCancel = () => cancelActiveAcpTurn({ taskId: primaryTaskId, slot: 1 }, "interrupt");
+              const targetStopTurn = deliveryToken ? stopTurnsByDelivery.get(deliveryToken) : undefined;
+              if (targetStopTurn) {
+                return await targetStopTurn.interrupt(runCancel, "owner_steer");
+              }
+              return runCancel();
+            },
+            runSteeredFollowUp: async (steerInput) =>
+              runRealPrimary(steerInput.taskId, steerInput.prompt, steerInput.onSubmitted),
+          }),
+          runPrimaryWorker: async (input) =>
+            runRealPrimary(input.taskId, input.prompt, () =>
+              input.onPrimaryTurnBound?.({ sessionId: "sess-r5-3" }),
+            ),
+          runEphemeralWorker: async () => ({ replyText: "unused" }),
+          runVerifier: async (input) => ({
+            passed: verifierPasses,
+            issues: verifierPasses ? [] : ["verifier_rejected_for_control_test"],
+            summary: verifierPasses ? "verified ok" : "rejected by verifier",
+            sessionId: `ver-${input.taskId}-r${input.round}`,
+            evidence: {
+              diffChecked: true,
+              testsRun: ["bun test"],
+              testsPassed: verifierPasses,
+              acceptanceChecked: verifierPasses ? ["ok"] : [],
+              changedFilesVerified: input.evidence.changedFiles,
+            },
+          }),
+        });
+
+        // Mirrors cli.ts processTask + think() settlement envelope:
+        const runProcessTaskEnvelope = async (req: {
+          taskId: string;
+          from: string;
+          text: string;
+          scopes: string[];
+          authenticatedNodeOwner?: boolean;
+        }): Promise<{ text: string; failed: boolean; turnState: "completed" | "interrupted" | "failed"; stopTurn: UserStoppedTurn }> => {
+          const stopTurn = new UserStoppedTurn(req.taskId);
+          const deliveryToken = `tok-${req.taskId}-${Math.random().toString(36).slice(2, 8)}`;
+          stopTurnsByDelivery.set(deliveryToken, stopTurn);
+          let wasInterrupted = false;
+          let failed = false;
+          let text = "";
+          try {
+            const outcome = await studio.dispatch({
+              taskId: req.taskId,
+              deliveryToken,
+              from: req.from,
+              text: req.text,
+              scopes: req.scopes,
+              authenticatedNodeOwner: req.authenticatedNodeOwner,
+            });
+            if (outcome.cancelled) {
+              throw outcome.cancelledError instanceof Error
+                ? outcome.cancelledError
+                : new AcpTurnCancelledError("");
+            }
+            if (outcome.failed) {
+              throw new Error(outcome.replyText);
+            }
+            text = outcome.replyText;
+          } catch (err: any) {
+            const stopped = await stopTurn.reply(err);
+            if (stopped) {
+              wasInterrupted = true;
+              const finalTurnState = "interrupted" as const;
+              turnStates.set(req.taskId, finalTurnState);
+              return { ...stopped, turnState: finalTurnState, stopTurn };
+            }
+            failed = true;
+            text = String(err?.message || err);
+          } finally {
+            stopTurnsByDelivery.delete(deliveryToken);
+          }
+          const finalTurnState = wasInterrupted ? "interrupted" : failed ? "failed" : "completed";
+          turnStates.set(req.taskId, finalTurnState);
+          return { text, failed, turnState: finalTurnState, stopTurn };
+        };
+
+        try {
+          const pA = runProcessTaskEnvelope({
+            taskId: "A-docs",
+            from: "peer-a",
+            text: "HOLD_OPEN A docs",
+            scopes: ["docs"],
+          });
+          await aSubmitted.promise;
+
+          const pF = runProcessTaskEnvelope({
+            taskId: "F-lib",
+            from: "admin",
+            text: "INSTANT_OK F lib",
+            scopes: ["lib"],
+            authenticatedNodeOwner: true,
+          });
+
+          const [aRes, fRes] = await Promise.all([pA, pF]);
+
+          // A MUST settle cleanly as interrupted (failed=false), NEVER "ACP turn was cancelled" / failed=true!
+          expect(aRes.stopTurn.stoppedAt).toBeNumber();
+          expect(aRes.stopTurn.stopSource).toBe("owner_steer");
+          expect(aRes.failed).toBe(false);
+          expect(aRes.turnState).toBe("interrupted");
+          expect(aRes.text).toContain("已被主人追问接替");
+          expect(aRes.text).not.toContain("ACP turn was cancelled");
+
+          // F settles independently according to Verifier Gate verdict!
+          if (verifierPasses) {
+            expect(fRes.failed).toBe(false);
+            expect(fRes.turnState).toBe("completed");
+          } else {
+            expect(fRes.failed).toBe(true);
+            expect(fRes.turnState).toBe("failed");
+          }
+
+          // Negative control: unconfirmed AcpTurnCancelledError on a fresh UserStoppedTurn MUST still fail!
+          const unconfirmedTurn = new UserStoppedTurn("A-docs");
+          expect(await unconfirmedTurn.reply(new AcpTurnCancelledError("partial"))).toBeNull();
+        } finally {
+          await studio.close();
+          __resetActiveAcpTurnForTest();
+        }
+      }
+    }
+  }, 30_000);
+});

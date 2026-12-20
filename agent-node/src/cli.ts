@@ -8654,6 +8654,7 @@ function trackStudioInboxHandler<T>(promise: Promise<T>): Promise<T> {
     activeStudioInboxHandlers.delete(promise);
   });
 }
+const studioStopTurnsByDelivery = new Map<string, UserStoppedTurn>();
 const studioPrimaryCallers = new Map<
   string,
   (
@@ -8868,6 +8869,16 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
       warn(`[multi-session] ${alert.phase} alert slot=${alert.slot} task=${alert.taskId.slice(0, 8)}: ${alert.detail}`);
     },
     steerActivePrimary: createAcpPrimarySteerHandler({
+      cancelPrimaryTurn: async ({ taskId: primaryTaskId, deliveryToken }) => {
+        const runCancel = () => cancelActiveAcpTurn({ taskId: primaryTaskId, slot: 1 }, "interrupt");
+        const targetStopTurn =
+          (deliveryToken ? studioStopTurnsByDelivery.get(deliveryToken) : undefined)
+          ?? (primaryTaskId ? [...activeStopTurns].find((candidate) => candidate.taskId === primaryTaskId) : undefined);
+        if (targetStopTurn) {
+          return await targetStopTurn.interrupt(runCancel, "owner_steer");
+        }
+        return runCancel();
+      },
       runSteeredFollowUp: async (steerInput) => {
         const caller = studioPrimaryCallers.get(steerInput.taskId);
         if (caller) {
@@ -9069,8 +9080,12 @@ function think(
     const studioCfg = resolveMultiSessionConfig(fileConfig.flags);
     const studio = getOrCreateNodeMultiSessionStudio(studioCfg);
     const studioTaskId = taskId || `local-${crypto.randomUUID()}`;
+    const studioDeliveryToken = crypto.randomUUID();
     const inboxId = studioContext?.inboxId;
-    if (stopTurn) activeStopTurns.add(stopTurn);
+    if (stopTurn) {
+      activeStopTurns.add(stopTurn);
+      studioStopTurnsByDelivery.set(studioDeliveryToken, stopTurn);
+    }
     studioPrimaryCallers.set(studioTaskId, (nextPrompt, sender, meta) => {
       const runSlot1 = async () => {
         preStartRuntimePhase = false;
@@ -9092,6 +9107,7 @@ function think(
       .dispatch({
         taskId: studioTaskId,
         inboxId,
+        deliveryToken: studioDeliveryToken,
         from,
         text: task,
         message: studioContext?.message,
@@ -9147,6 +9163,7 @@ function think(
     activeStudioDispatches.add(dispatchPromise);
     return dispatchPromise.finally(() => {
       if (stopTurn) activeStopTurns.delete(stopTurn);
+      studioStopTurnsByDelivery.delete(studioDeliveryToken);
       studioPrimaryCallers.delete(studioTaskId);
       activeStudioDispatches.delete(dispatchPromise);
     });

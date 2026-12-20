@@ -1921,6 +1921,8 @@ export interface OwnerSteerInput {
   from: string;
   prompt: string;
   activePrimaryTaskId: string;
+  activePrimaryDeliveryId?: string;
+  activePrimaryDeliveryToken?: string;
   activePrimarySessionId?: string;
   ledger: RenderedSlotLedger;
   signal?: AbortSignal;
@@ -1992,6 +1994,8 @@ export interface StudioVerificationReport {
 export interface StudioTaskRequest {
   taskId: string;
   inboxId?: string;
+  /** Per-delivery execution token correlating exact `UserStoppedTurn` receipt for internal owner-steer handoff. */
+  deliveryToken?: string;
   from: string;
   text: string;
   message?: InboxDispatchMessage;
@@ -2027,6 +2031,8 @@ export interface StudioTaskOutcome {
   failed: boolean;
   /** True when this delivery was explicitly cancelled/stopped by user interrupt or stop. */
   cancelled?: boolean;
+  /** True when this Slot 1 delivery was superseded by a verified owner-steer follow-up. */
+  supersededByOwnerSteer?: boolean;
   /** Original cancellation error (`AcpTurnCancelledError` / `AbortError`) preserved for upstream `UserStoppedTurn`. */
   cancelledError?: unknown;
   skipped?: boolean;
@@ -2179,6 +2185,17 @@ export function createSideThreadEphemeralRunner(opts: {
 
 export interface AcpPrimarySteerHandlerOptions {
   /**
+   * Optional cancel hook allowing `cli.ts` to run `cancelActiveAcpTurn` inside the exact
+   * superseded delivery's `UserStoppedTurn.interrupt(..., "owner_steer")` receipt so `processTask`
+   * settles the superseded turn cleanly as `interrupted` (`failed=false`) instead of a runtime error.
+   */
+  cancelPrimaryTurn?: (target: {
+    taskId: string;
+    deliveryId?: string;
+    deliveryToken?: string;
+    slot: 1;
+  }) => Promise<{ ok: boolean; interrupted?: boolean; reason?: string }> | { ok: boolean; interrupted?: boolean; reason?: string };
+  /**
    * Execute the verified owner's follow-up prompt on the same primary session right after the
    * previous primary turn yields. Invoke `onSubmitted()` when the follow-up prompt is ACTUALLY
    * submitted to the runtime so `confirmedAtMs` measures real turn-handoff latency (never fake 0ms!).
@@ -2211,12 +2228,17 @@ export function createAcpPrimarySteerHandler(
     if (input.activePrimarySessionId && activeTurn.sessionId !== input.activePrimarySessionId) {
       return { steered: false, reason: "active_primary_session_mismatch" };
     }
-    const cancelRes = cancelActiveAcpTurn(
-      { taskId: activeTurn.taskId ?? input.activePrimaryTaskId, slot: 1 },
-      "interrupt",
-    );
+    const targetTaskId = activeTurn.taskId ?? input.activePrimaryTaskId;
+    const cancelRes = opts.cancelPrimaryTurn
+      ? await opts.cancelPrimaryTurn({
+          taskId: targetTaskId,
+          deliveryId: input.activePrimaryDeliveryId,
+          deliveryToken: input.activePrimaryDeliveryToken,
+          slot: 1,
+        })
+      : cancelActiveAcpTurn({ taskId: targetTaskId, slot: 1 }, "interrupt");
     if (!cancelRes.ok) {
-      return { steered: false, reason: cancelRes.reason };
+      return { steered: false, reason: cancelRes.reason ?? "cancel_failed" };
     }
     let submittedAtMs: number | null = null;
     const res = await opts.runSteeredFollowUp({
@@ -2376,11 +2398,29 @@ export class MultiSessionStudio {
   private readonly ledger: ActiveSlotLedger;
   private readonly activeLocks = new Map<number, TaskScopeLockSet>();
   private readonly activeSlotOwnerTaskId = new Map<number, string>();
+  private readonly activeSlotOwnerDeliveryId = new Map<number, string>();
+  /**
+   * Owner-steer Slot 1 scope/branch locks held from SYNCHRONOUSLY BEFORE ANY `await`
+   * all the way through steer execution + Verifier Gate until `F`'s `finally`.
+   * Kept completely separate from `activeLocks.get(1)` so `A`'s lock in `activeLocks.get(1)`
+   * is NEVER overwritten or cleared until `A` itself actually exits!
+   */
+  private readonly activeSteerLocks = new Map<string, { slot: 1; taskId: string; lock: TaskScopeLockSet }>();
+  /** Exact deliveryIds superseded by verified owner steer (used to distinguish owner steer from generic stop). */
+  private readonly supersededByOwnerSteerDeliveries = new Set<string>();
   private readonly waitingQueue: WaitingQueueEntry[] = [];
   private readonly queueTurns = new QueueTurns();
   private readonly activeConsultControllers = new Set<AbortController>();
   private readonly inFlightChecks = new Set<WaitingQueueEntry>();
-  private activePrimarySteerTarget: { taskId: string; sessionId?: string; scopes: string[]; branch: string } | null = null;
+  private activePrimarySteerTarget: {
+    taskId: string;
+    deliveryId: string;
+    deliveryToken?: string;
+    sessionId?: string;
+    scopes: string[];
+    branch: string;
+    locks: TaskScopeLockSet;
+  } | null = null;
   private checkingEntry?: WaitingQueueEntry;
   private drainingQueue = false;
   private drainDirty = false;
@@ -2602,7 +2642,7 @@ export class MultiSessionStudio {
 
     // ── Lane 1: Verified Node Owner Active-Turn Steer (P0-2) ──
     // ONLY when Hub-verified node owner AND Slot 1 has a real active steer-bindable
-    // turn AND runtime supplies a real `steerActivePrimary` callback AND F's scopes
+    // turn AND runtime supplies a real `steerActivePrimary` callback AND F's scopes/branch
     // do NOT conflict with any active Slot 2..N worker!
     if (verifiedOwner && this.activePrimarySteerTarget && this.opts.steerActivePrimary) {
       const target = this.activePrimarySteerTarget;
@@ -2610,11 +2650,13 @@ export class MultiSessionStudio {
         ? locks
         : {
             scopes: target.scopes.length > 0 ? [...target.scopes] : ["*"],
-            ...(locks.branchLock ? { branchLock: locks.branchLock } : {}),
+            ...((locks.branchLock ?? target.locks.branchLock)
+              ? { branchLock: locks.branchLock ?? target.locks.branchLock }
+              : {}),
           };
 
       let conflictWithOtherSlot = false;
-      for (const [otherSlot, otherLock] of this.activeLocks.entries()) {
+      for (const { slot: otherSlot, lock: otherLock } of this.listAllProtectedLocks()) {
         if (otherSlot === 1) continue;
         if (hasScopeOrBranchConflict(otherLock, effectiveSteerLocks).conflict) {
           conflictWithOtherSlot = true;
@@ -2623,140 +2665,219 @@ export class MultiSessionStudio {
       }
 
       if (!conflictWithOtherSlot) {
+        // P0-2 (#90824 ① & ②):
+        // 1) Atomically reserve F's scope & branch lock in `activeSteerLocks` SYNCHRONOUSLY
+        //    BEFORE ANY `await` (including `resolveGitHeadCommit`), so a same-tick B(lib)
+        //    immediately sees the conflict and queues instead of racing into Slot 2!
+        // 2) NEVER overwrite or delete A's lock in `activeLocks.get(1)` — A's old lock
+        //    (`docs` + branch) stays protected in `activeLocks.get(1)` until A's own
+        //    `executeOnClaimedSlot` finally runs AFTER A has ACTUALLY exited!
+        const steerResId = `steer-${req.taskId}-${randomUUID().slice(0, 8)}`;
         const steerStartedAt = Date.now();
-        const prevSlot1Lock = this.activeLocks.get(1);
-        const prevSlot1Owner = this.activeSlotOwnerTaskId.get(1);
         const steerBranch = effectiveSteerLocks.branchLock ?? target.branch ?? "primary";
-        const steerBaseCommit = await resolveGitHeadCommit(this.opts.sourceDir);
-
-        // Claim Slot 1 lock & ownership BEFORE cancelling A so A's `finally` NEVER clears
-        // Slot 1's lock while steered F is running!
-        this.activeLocks.set(1, effectiveSteerLocks);
-        this.activeSlotOwnerTaskId.set(1, req.taskId);
-        this.ledger.upsert({
+        this.activeSteerLocks.set(steerResId, {
           slot: 1,
-          lane: "owner_priority",
           taskId: req.taskId,
-          from: req.from,
-          summary: redactStudioText(req.text, this.opts.knownSecrets ?? []).slice(0, 120),
-          scopes: [...effectiveSteerLocks.scopes],
-          branch: steerBranch,
-          workDir: this.opts.sourceDir,
-          ephemeralWorktree: false,
-          subphase: "running",
-          startedAt: steerStartedAt,
+          lock: effectiveSteerLocks,
         });
 
-        const rendered = this.recordLedgerRender({
-          role: "worker",
-          targetSlot: 1,
-          assignedScopes: effectiveSteerLocks.scopes,
-          assignedBranch: steerBranch,
-        });
-        req.onStage?.({ stage: "thinking", detail: "lane=owner_priority · slot=1 · steer" });
-
+        let handedOffLedger = false;
         let steeredAccepted = false;
+        let prevSlot1Owner: string | undefined;
+        let prevSlot1Delivery: string | undefined;
+        let prevSlot1Ledger: ActiveSlotSnapshot | undefined;
+        let renderedBytes = 0;
+
         try {
-          const res = await this.opts.steerActivePrimary({
-            taskId: req.taskId,
-            inboxId: req.inboxId,
-            from: req.from,
-            prompt: req.text,
-            activePrimaryTaskId: target.taskId,
-            activePrimarySessionId: target.sessionId,
-            ledger: rendered,
-            signal: req.signal,
-          });
-          if (res.steered) {
-            steeredAccepted = true;
-            let finalReply = res.replyText;
-            let finalFailed = res.failed === true;
-            let verificationReport: StudioVerificationReport | undefined;
+          const steerBaseCommit = await resolveGitHeadCommit(this.opts.sourceDir);
 
-            // P0-2: Steered owner writes on Slot 1 MUST also obey Verifier Gate when enabled!
-            if (!finalFailed && this.opts.config.enableVerifierGate) {
-              if (!this.opts.runVerifier) {
-                finalReply = "独立质检门（enableVerifierGate）已开启，但未配置 runVerifier 处理器。";
-                finalFailed = true;
-              } else {
-                const verifierOutcome = await this.runVerifierGateLoop({
-                  slot: 1,
-                  lane: "owner_priority",
-                  deliveryId: `steer-${req.taskId}-${randomUUID().slice(0, 8)}`,
-                  workDir: this.opts.sourceDir,
-                  baseCommit: steerBaseCommit,
-                  ephemeralWorktree: false,
-                  branch: steerBranch,
-                  locks: effectiveSteerLocks,
-                  req,
-                  initialWorkerReply: res.replyText,
-                  initialWorkerSessionId: res.sessionId,
-                  runWorker: this.opts.runPrimaryWorker,
-                });
-                finalReply = verifierOutcome.finalReply;
-                finalFailed = !verifierOutcome.report.passed;
-                verificationReport = verifierOutcome.report;
-              }
-            }
-
+          // P0-2 (#90824 ①): Re-validate across `await` using EXACT delivery identity,
+          // F's cancellation state, and absence of any new non-Slot-1 conflict.
+          if (req.signal?.aborted) {
+            const abortErr = req.signal.reason ?? new AcpTurnCancelledError("");
             return {
               taskId: req.taskId,
               lane: "owner_priority",
-              workerSlot: 1,
-              steered: true,
-              steerConfirmMs: Math.max(0, res.confirmedAtMs - steerStartedAt),
+              workerSlot: null,
               queued: false,
               queueWaitMs: 0,
-              replyText: finalReply,
-              failed: finalFailed,
-              ledgerBytesInjected: rendered.byteLength,
-              ...(verificationReport ? { verification: verificationReport } : {}),
+              cancelled: true,
+              cancelledError: abortErr,
+              replyText: "已按要求停止。",
+              failed: false,
             };
           }
+
+          let postAwaitConflict = false;
+          for (const { slot: otherSlot, lock: otherLock, reservationId } of this.listAllProtectedLocks()) {
+            if (reservationId === steerResId) continue;
+            if (otherSlot === 1) continue;
+            if (hasScopeOrBranchConflict(otherLock, effectiveSteerLocks).conflict) {
+              postAwaitConflict = true;
+              break;
+            }
+          }
+
+          const targetStillExact =
+            !this.closed &&
+            this.activePrimarySteerTarget !== null &&
+            this.activePrimarySteerTarget.deliveryId === target.deliveryId &&
+            this.activePrimarySteerTarget.taskId === target.taskId;
+
+          if (targetStillExact && !postAwaitConflict) {
+            prevSlot1Owner = this.activeSlotOwnerTaskId.get(1);
+            prevSlot1Delivery = this.activeSlotOwnerDeliveryId.get(1);
+            prevSlot1Ledger = this.ledger.get(1);
+
+            this.supersededByOwnerSteerDeliveries.add(target.deliveryId);
+            this.activeSlotOwnerTaskId.set(1, req.taskId);
+            this.activeSlotOwnerDeliveryId.set(1, steerResId);
+            handedOffLedger = true;
+
+            const aScopes = this.activeLocks.get(1)?.scopes ?? target.scopes;
+            const combinedScopes = Array.from(new Set([...effectiveSteerLocks.scopes, ...aScopes]));
+            this.ledger.upsert({
+              slot: 1,
+              lane: "owner_priority",
+              taskId: req.taskId,
+              from: req.from,
+              summary: redactStudioText(req.text, this.opts.knownSecrets ?? []).slice(0, 120),
+              scopes: combinedScopes,
+              branch: steerBranch,
+              workDir: this.opts.sourceDir,
+              ephemeralWorktree: false,
+              subphase: "running",
+              startedAt: steerStartedAt,
+            });
+
+            const rendered = this.recordLedgerRender({
+              role: "worker",
+              targetSlot: 1,
+              assignedScopes: combinedScopes,
+              assignedBranch: steerBranch,
+            });
+            renderedBytes = rendered.byteLength;
+            req.onStage?.({ stage: "thinking", detail: "lane=owner_priority · slot=1 · steer" });
+
+            const res = await this.opts.steerActivePrimary({
+              taskId: req.taskId,
+              inboxId: req.inboxId,
+              from: req.from,
+              prompt: req.text,
+              activePrimaryTaskId: target.taskId,
+              activePrimaryDeliveryId: target.deliveryId,
+              activePrimaryDeliveryToken: target.deliveryToken,
+              activePrimarySessionId: target.sessionId,
+              ledger: rendered,
+              signal: req.signal,
+            });
+            if (res.steered) {
+              steeredAccepted = true;
+              let finalReply = res.replyText;
+              let finalFailed = res.failed === true;
+              let verificationReport: StudioVerificationReport | undefined;
+
+              // P0-2: Steered owner writes on Slot 1 MUST also obey Verifier Gate when enabled!
+              if (!finalFailed && this.opts.config.enableVerifierGate) {
+                if (!this.opts.runVerifier) {
+                  finalReply = "独立质检门（enableVerifierGate）已开启，但未配置 runVerifier 处理器。";
+                  finalFailed = true;
+                } else {
+                  const verifierOutcome = await this.runVerifierGateLoop({
+                    slot: 1,
+                    lane: "owner_priority",
+                    deliveryId: steerResId,
+                    workDir: this.opts.sourceDir,
+                    baseCommit: steerBaseCommit,
+                    ephemeralWorktree: false,
+                    branch: steerBranch,
+                    locks: effectiveSteerLocks,
+                    req,
+                    initialWorkerReply: res.replyText,
+                    initialWorkerSessionId: res.sessionId,
+                    runWorker: this.opts.runPrimaryWorker,
+                  });
+                  finalReply = verifierOutcome.finalReply;
+                  finalFailed = !verifierOutcome.report.passed;
+                  verificationReport = verifierOutcome.report;
+                }
+              }
+
+              return {
+                taskId: req.taskId,
+                lane: "owner_priority",
+                workerSlot: 1,
+                steered: true,
+                steerConfirmMs: Math.max(0, res.confirmedAtMs - steerStartedAt),
+                queued: false,
+                queueWaitMs: 0,
+                replyText: finalReply,
+                failed: finalFailed,
+                ledgerBytesInjected: renderedBytes,
+                ...(verificationReport ? { verification: verificationReport } : {}),
+              };
+            }
+          }
         } catch (err: any) {
-          steeredAccepted = true;
+          if (handedOffLedger) {
+            steeredAccepted = true;
+          }
           if (err instanceof AcpTurnCancelledError || isTurnAbort(err)) {
             return {
               taskId: req.taskId,
               lane: "owner_priority",
-              workerSlot: 1,
-              steered: true,
+              workerSlot: handedOffLedger ? 1 : null,
+              steered: handedOffLedger,
               queued: false,
               queueWaitMs: 0,
               cancelled: true,
               cancelledError: err,
               replyText:
-                err instanceof AcpTurnCancelledError && err.partialReplyText.trim()
-                  ? `已按要求停止。\n\n停止前已产出：\n${err.partialReplyText.trim()}`
+                err instanceof AcpTurnCancelledError && (err.partialReplyText ?? "").trim()
+                  ? `已按要求停止。\n\n停止前已产出：\n${(err.partialReplyText ?? "").trim()}`
                   : "已按要求停止。",
               failed: false,
-              ledgerBytesInjected: rendered.byteLength,
+              ...(renderedBytes ? { ledgerBytesInjected: renderedBytes } : {}),
             };
           }
           return {
             taskId: req.taskId,
             lane: "owner_priority",
-            workerSlot: 1,
-            steered: true,
+            workerSlot: handedOffLedger ? 1 : null,
+            steered: handedOffLedger,
             queued: false,
             queueWaitMs: 0,
             replyText: `owner steer 执行失败: ${String(err?.message || err)}`,
             failed: true,
-            ledgerBytesInjected: rendered.byteLength,
+            ...(renderedBytes ? { ledgerBytesInjected: renderedBytes } : {}),
           };
         } finally {
-          if (this.activeSlotOwnerTaskId.get(1) === req.taskId) {
-            if (!steeredAccepted && prevSlot1Owner && prevSlot1Lock) {
-              // Steer declined (e.g. turn ended right before cancel) -> restore previous lock state before falling through!
-              this.activeLocks.set(1, prevSlot1Lock);
-              this.activeSlotOwnerTaskId.set(1, prevSlot1Owner);
-            } else {
+          // Always revoke ONLY F's own steer lock; A's lock in `activeLocks.get(1)`
+          // is NEVER touched here and stays strictly owned by A until A exits!
+          this.activeSteerLocks.delete(steerResId);
+          if (handedOffLedger && !steeredAccepted) {
+            this.supersededByOwnerSteerDeliveries.delete(target.deliveryId);
+          }
+          if (this.activeSlotOwnerDeliveryId.get(1) === steerResId) {
+            if (!steeredAccepted && this.activeLocks.has(1)) {
+              // Steer declined while A is still live on Slot 1 -> restore A's ledger/owner!
+              if (prevSlot1Owner) this.activeSlotOwnerTaskId.set(1, prevSlot1Owner);
+              if (prevSlot1Delivery) this.activeSlotOwnerDeliveryId.set(1, prevSlot1Delivery);
+              if (prevSlot1Ledger) this.ledger.upsert(prevSlot1Ledger);
+            } else if (!this.activeLocks.has(1) && this.activeSteerLocks.size === 0) {
+              // Both A and all steered follow-ups on Slot 1 have finished -> clear Slot 1 ledger!
               this.ledger.remove(1);
-              this.activeLocks.delete(1);
               this.activeSlotOwnerTaskId.delete(1);
-              void this.drainWaitingQueue();
+              this.activeSlotOwnerDeliveryId.delete(1);
+            } else if (this.activeLocks.has(1) && prevSlot1Ledger) {
+              // Non-cancelling steer (e.g. cooperative follow-up while Slot 1 primary still runs):
+              // restore Slot 1's ledger back to the still-running primary owner.
+              if (prevSlot1Owner) this.activeSlotOwnerTaskId.set(1, prevSlot1Owner);
+              if (prevSlot1Delivery) this.activeSlotOwnerDeliveryId.set(1, prevSlot1Delivery);
+              this.ledger.upsert(prevSlot1Ledger);
             }
           }
+          void this.drainWaitingQueue();
         }
       }
       // Conflict with Slot 2..N OR runtime declined steer -> fall through cleanly
@@ -2971,10 +3092,34 @@ export class MultiSessionStudio {
     }
   }
 
+  private listAllProtectedLocks(): Array<{ slot: number; lock: TaskScopeLockSet; reservationId?: string }> {
+    const out: Array<{ slot: number; lock: TaskScopeLockSet; reservationId?: string }> = [];
+    for (const [slot, lock] of this.activeLocks.entries()) {
+      out.push({ slot, lock });
+    }
+    for (const [reservationId, entry] of this.activeSteerLocks.entries()) {
+      out.push({ slot: entry.slot, lock: entry.lock, reservationId });
+    }
+    return out;
+  }
+
+  private occupiedSlotCount(): number {
+    const occupied = new Set<number>(this.activeLocks.keys());
+    if (this.activeSteerLocks.size > 0) {
+      occupied.add(1);
+    }
+    return occupied.size;
+  }
+
+  private isSlotOccupied(slot: number): boolean {
+    if (this.activeLocks.has(slot)) return true;
+    return slot === 1 && this.activeSteerLocks.size > 0;
+  }
+
   private tryClaimWriteSlot(incoming: TaskScopeLockSet):
     | { claimedSlot: number }
     | { claimedSlot: null; waitReason: StudioWaitReason; conflictingSlot?: number } {
-    for (const [slot, activeLock] of this.activeLocks.entries()) {
+    for (const { slot, lock: activeLock } of this.listAllProtectedLocks()) {
       const check = hasScopeOrBranchConflict(activeLock, incoming);
       if (check.conflict) {
         return { claimedSlot: null, waitReason: "scope_conflict", conflictingSlot: slot };
@@ -2983,7 +3128,7 @@ export class MultiSessionStudio {
 
     const maxSlots = this.opts.config.enabled ? this.opts.config.maxWriteWorkers : 1;
     for (let slot = 1; slot <= maxSlots; slot++) {
-      if (!this.activeLocks.has(slot)) {
+      if (!this.isSlotOccupied(slot)) {
         // Reserve lock synchronously before any async grant or `prepareGitWorktree` await!
         this.activeLocks.set(slot, incoming);
         return { claimedSlot: slot };
@@ -3080,6 +3225,7 @@ export class MultiSessionStudio {
     let cleanupAlert: string | undefined;
 
     this.activeSlotOwnerTaskId.set(slot, req.taskId);
+    this.activeSlotOwnerDeliveryId.set(slot, deliveryId);
 
     try {
       if (req.signal?.aborted) {
@@ -3165,15 +3311,21 @@ export class MultiSessionStudio {
         const bindPrimary = (info: { sessionId?: string }) => {
           this.activePrimarySteerTarget = {
             taskId: req.taskId,
+            deliveryId,
+            deliveryToken: req.deliveryToken,
             sessionId: info.sessionId,
             scopes: [...locks.scopes],
             branch,
+            locks: {
+              scopes: [...locks.scopes],
+              ...(locks.branchLock ? { branchLock: locks.branchLock } : {}),
+            },
           };
         };
         try {
           return await runWorker({ ...input, onPrimaryTurnBound: bindPrimary });
         } finally {
-          if (this.activePrimarySteerTarget?.taskId === req.taskId) {
+          if (this.activePrimarySteerTarget?.deliveryId === deliveryId) {
             this.activePrimarySteerTarget = null;
           }
         }
@@ -3373,10 +3525,11 @@ export class MultiSessionStudio {
         ...(verificationReport ? { verification: verificationReport } : {}),
       };
     } catch (err: any) {
-      // P0-3: Preserve user interrupt/stop cancellation type & partial output instead of
-      // flattening into a generic "multi-session slot X 执行失败" error!
+      // P0-3: Preserve user interrupt/stop OR owner-steer cancellation type & partial output
+      // instead of flattening into a generic "multi-session slot X 执行失败" error!
       if (err instanceof AcpTurnCancelledError || isTurnAbort(err)) {
-        const partial = err instanceof AcpTurnCancelledError ? err.partialReplyText.trim() : "";
+        const partial = err instanceof AcpTurnCancelledError ? (err.partialReplyText ?? "").trim() : "";
+        const superseded = this.supersededByOwnerSteerDeliveries.has(deliveryId);
         return {
           taskId: req.taskId,
           lane,
@@ -3385,8 +3538,11 @@ export class MultiSessionStudio {
           queueWaitMs,
           ...(waitReason ? { waitReason } : {}),
           cancelled: true,
+          ...(superseded ? { supersededByOwnerSteer: true } : {}),
           cancelledError: err,
-          replyText: partial ? `已按要求停止。\n\n停止前已产出：\n${partial}` : "已按要求停止。",
+          replyText: superseded
+            ? (partial ? `已被主人追问接替。\n\n接替前已产出：\n${partial}` : "已被主人追问接替。")
+            : (partial ? `已按要求停止。\n\n停止前已产出：\n${partial}` : "已按要求停止。"),
           failed: false,
           ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),
         };
@@ -3418,14 +3574,30 @@ export class MultiSessionStudio {
           });
         }
       }
-      // P0-2: Only release this slot's lock & ledger if this task is still the slot's owner
-      // (a steered owner follow-up F may have already taken ownership of Slot 1!).
-      if (this.activeSlotOwnerTaskId.get(slot) === req.taskId) {
-        this.ledger.remove(slot);
-        this.activeLocks.delete(slot);
-        this.activeSlotOwnerTaskId.delete(slot);
-        void this.drainWaitingQueue();
+      // P0-2 (#90824 ②): Release this slot's lock ONLY after this worker has ACTUALLY exited!
+      // A steered follow-up F keeps its own lock in `activeSteerLocks` and never touches
+      // `activeLocks.get(1)`, so releasing `activeLocks.delete(slot)` here immediately frees
+      // A's old scope/branch (`docs`) for waiting tasks (e.g. B(docs)) while F's `lib` stays locked!
+      this.supersededByOwnerSteerDeliveries.delete(deliveryId);
+      this.activeLocks.delete(slot);
+      if (this.activeSlotOwnerDeliveryId.get(slot) === deliveryId) {
+        if (slot !== 1 || this.activeSteerLocks.size === 0) {
+          this.ledger.remove(slot);
+          this.activeSlotOwnerTaskId.delete(slot);
+          this.activeSlotOwnerDeliveryId.delete(slot);
+        }
+      } else if (slot === 1 && this.activeSteerLocks.size > 0) {
+        // Superseded Slot 1 turn A has now genuinely exited while steered F still runs:
+        // narrow Slot 1 whiteboard scopes strictly to active steered locks!
+        const currentSlotLedger = this.ledger.get(1);
+        if (currentSlotLedger) {
+          const steerScopes = Array.from(
+            new Set([...this.activeSteerLocks.values()].flatMap((entry) => entry.lock.scopes)),
+          );
+          this.ledger.upsert({ ...currentSlotLedger, scopes: steerScopes });
+        }
       }
+      void this.drainWaitingQueue();
     }
   }
 
@@ -3889,13 +4061,14 @@ export class MultiSessionStudio {
 
       while (!this.closed && this.waitingQueue.length > 0) {
         const maxSlots = this.opts.config.enabled ? this.opts.config.maxWriteWorkers : 1;
-        if (this.activeLocks.size >= maxSlots) break;
+        if (this.occupiedSlotCount() >= maxSlots) break;
 
         // Pre-exclude any waiting entries whose scope/branch locks currently conflict
-        // with active OR reserved slots so QueueTurns.take preserves FIFO fairness.
+        // with active, steer-reserved, OR draining slots so QueueTurns.take preserves FIFO fairness.
         const excluded = new Set<string>(skippedThisPass);
+        const protectedLocks = this.listAllProtectedLocks();
         for (const entry of this.waitingQueue) {
-          for (const activeLock of this.activeLocks.values()) {
+          for (const { lock: activeLock } of protectedLocks) {
             if (hasScopeOrBranchConflict(activeLock, entry.locks).conflict) {
               excluded.add(entry.taskId);
               break;
