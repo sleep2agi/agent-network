@@ -211,12 +211,45 @@ export function quickHash(s: string): string {
  */
 export class PendingReplyQueue {
   private readonly redactor: CredentialRedactor;
+  private readonly inFlightLocks = new Map<string, Promise<void>>();
 
   constructor(
     private readonly filePath: string,
     redaction: PendingReplyQueueOptions = {},
   ) {
     this.redactor = redaction.redactor ?? createCredentialRedactor(redaction);
+  }
+
+  /**
+   * Run a per-delivery critical section keyed by `(to, taskId)` (or content hash
+   * when `taskId` is absent) so real-time sending and background `drain()` can
+   * never send the same delivery twice concurrently.
+   */
+  async withDeliveryLock<T>(
+    target: Pick<PendingReply, "to" | "taskId" | "text">,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = keyFor(target);
+    while (this.inFlightLocks.has(key)) {
+      await this.inFlightLocks.get(key);
+    }
+    let release!: () => void;
+    const lock = new Promise<void>((r) => {
+      release = r;
+    });
+    this.inFlightLocks.set(key, lock);
+    try {
+      return await fn();
+    } finally {
+      if (this.inFlightLocks.get(key) === lock) {
+        this.inFlightLocks.delete(key);
+      }
+      release();
+    }
+  }
+
+  isDeliveryInFlight(target: Pick<PendingReply, "to" | "taskId" | "text">): boolean {
+    return this.inFlightLocks.has(keyFor(target));
   }
 
   load(): PendingReply[] {
@@ -321,41 +354,93 @@ export class PendingReplyQueue {
    * that fail with an app-level CommHubError are dropped (server told
    * us "no" with a reason — retrying would not help). Entries that fail
    * transiently stay queued with their attempt counter bumped.
+   *
+   * Per-delivery mutex + per-item atomic read-modify-write guarantee:
+   *  - Any entry currently being sent by `withDeliveryLock` (real-time send or
+   *    another overlapping drain) is skipped instead of double-sent.
+   *  - Each settled item updates ONLY its own record against the latest on-disk
+   *    queue, so newly persisted entries (e.g. T2 persisted while T1 is awaiting
+   *    network I/O) are never overwritten by a stale pre-await snapshot.
    */
   async drain(attempt: (entry: PendingReply) => Promise<void>): Promise<{
     delivered: number;
     dropped: number;
     requeued: number;
   }> {
-    const items = this.load();
+    const snapshot = this.load();
     let delivered = 0;
     let dropped = 0;
-    const remaining: PendingReply[] = [];
+    let requeued = 0;
 
-    for (const entry of items) {
+    for (const entry of snapshot) {
+      const key = keyFor(entry);
+      if (this.inFlightLocks.has(key)) {
+        // Real-time send or another drain owns this exact delivery right now.
+        continue;
+      }
+      let release!: () => void;
+      const lock = new Promise<void>((r) => {
+        release = r;
+      });
+      this.inFlightLocks.set(key, lock);
       try {
-        await attempt(entry);
-        delivered++;
-      } catch (e: any) {
-        if (e instanceof CommHubError && e.appLevel) {
-          dropped++;
-          continue;
+        // Re-check disk after acquiring the lock in case real-time send cleared
+        // or updated this entry right before we acquired the lock.
+        const currentBefore = this.load();
+        const fresh = currentBefore.find((p) => keyFor(p) === key);
+        if (!fresh) continue;
+
+        let outcome: "delivered" | "dropped" | "requeued";
+        let lastError: string | undefined;
+        try {
+          await attempt(fresh);
+          outcome = "delivered";
+        } catch (e: any) {
+          if (e instanceof CommHubError && e.appLevel) {
+            outcome = "dropped";
+          } else {
+            outcome = "requeued";
+            lastError = e?.message ?? String(e);
+          }
         }
-        remaining.push({
-          ...entry,
-          attempts: entry.attempts + 1,
-          lastTryAt: Date.now(),
-          lastError: e?.message ?? String(e),
-        });
+
+        // Atomic per-item update against the latest on-disk queue so concurrent
+        // `persist(T2)` calls made while `await attempt(T1)` was in flight survive.
+        const latest = this.load();
+        const idx = latest.findIndex((p) => keyFor(p) === key);
+        if (outcome === "delivered") {
+          delivered++;
+          if (idx >= 0 && latest[idx].queuedAt === fresh.queuedAt) {
+            latest.splice(idx, 1);
+            this.save(latest);
+          }
+        } else if (outcome === "dropped") {
+          dropped++;
+          if (idx >= 0 && latest[idx].queuedAt === fresh.queuedAt) {
+            latest.splice(idx, 1);
+            this.save(latest);
+          }
+        } else {
+          requeued++;
+          if (idx >= 0 && latest[idx].queuedAt === fresh.queuedAt) {
+            latest[idx] = {
+              ...latest[idx],
+              attempts: latest[idx].attempts + 1,
+              lastTryAt: Date.now(),
+              lastError,
+            };
+            this.save(latest);
+          }
+        }
+      } finally {
+        if (this.inFlightLocks.get(key) === lock) {
+          this.inFlightLocks.delete(key);
+        }
+        release();
       }
     }
 
-    // Persist the new state whenever ANYTHING happened — including a
-    // pure transient-failure round where the only change is the
-    // attempts counter / lastError on the requeued entries. Skipping
-    // the save in that case would lose the retry-state across restarts.
-    if (items.length > 0) this.save(remaining);
-    return { delivered, dropped, requeued: remaining.length };
+    return { delivered, dropped, requeued };
   }
 
   private findIndex(items: PendingReply[], to: string, taskId?: string, text?: string): number {
@@ -364,6 +449,6 @@ export class PendingReplyQueue {
   }
 }
 
-function keyFor(p: PendingReply): string {
+function keyFor(p: Pick<PendingReply, "to" | "taskId" | "text">): string {
   return p.taskId ? `${p.to}|task:${p.taskId}` : `${p.to}|sha:${quickHash(p.text)}`;
 }

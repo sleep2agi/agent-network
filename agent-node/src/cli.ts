@@ -417,12 +417,17 @@ import { dispatchV2Batch } from "./runtime/opencode-copresence/v2-progress";
 import { createDeliveryAckTracker, deliveryAckKey, isBenignAckRejection } from "./runtime/inbox-ack";
 import { progressTarget, readProgress } from "./runtime/codex-app-server/progress-query";
 import {
+  buildReadOnlyChildEnv,
   defaultVerifierPrompt,
+  drainStudioDispatches,
   MultiSessionStudio,
   parseVerifierJsonReply,
+  READ_ONLY_ACP_PERMISSIONS,
   resolveMultiSessionConfig,
+  StudioQueueClaimRegistry,
   toWireQueueReceipt,
   type MultiSessionStudioConfig,
+  type StartGrantBinding,
 } from "./runtime/multi-session-studio";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
@@ -3436,7 +3441,8 @@ let warnedLegacyHumanInbox = false;
 const heldCodexRows = new ProtectedRedeliveries();
 const getInbox = async () => {
   const alias = await liveAlias();
-  const limit = RUNTIME === "codex-app-server" ? heldCodexRows.limit() : 20;
+  const useProtectedHold = RUNTIME === "codex-app-server" || isLiveMultiSessionStudioActive();
+  const limit = useProtectedHold ? heldCodexRows.limit() : 20;
   const result = await callCommHub("get_inbox", { alias, limit, human_first: true });
   if (result?.human_inbox?.version !== 1 && !warnedLegacyHumanInbox) {
     warnedLegacyHumanInbox = true;
@@ -3445,8 +3451,9 @@ const getInbox = async () => {
   const rows: (OpenCodeInboxMessage & InboxObservation)[] = result?.messages || [];
   if (!inboxRecovery) return heldCodexRows.ready(rows);
   const pending = inboxRecovery.pending(rows);
-  debug(`inbox poll: ${pending.length} messages`);
-  return pending;
+  const ready = heldCodexRows.ready(pending);
+  debug(`inbox poll: ${ready.length} messages`);
+  return ready;
 };
 const ackMessage = async (id: string) => {
   const alias = await liveAlias();
@@ -3479,15 +3486,17 @@ const ackMessage = async (id: string) => {
 async function prepareReplyAttachments(
   text: string,
   localFileMode?: LocalFileMode,
+  extraRoots?: string[],
 ): Promise<{ text: string; attachments: ReplyAttachment[]; uploaded: number; localOnly: number; failed: number }> {
   try {
     const { probeHubStorageUploadLimit, uploadBufferViaStorageRelay } = await import("./runtime/direct-storage");
     const maxBytes = AUTH_TOKEN
       ? await probeHubStorageUploadLimit({ hubUrl: COMMHUB_URL, authToken: AUTH_TOKEN })
       : undefined;
+    const roots = Array.from(new Set([...(extraRoots ?? []), process.cwd(), homedir()]));
     return await attachLocalFileLinks(text, {
-      roots: [process.cwd(), homedir()],
-      projectDir: process.cwd(),
+      roots,
+      projectDir: extraRoots?.[0] ?? process.cwd(),
       nodeId: NODE_ID || undefined,
       localFileMode: localFileMode ?? resolveLocalFileMode(undefined),
       maxBytes,
@@ -3514,6 +3523,8 @@ async function prepareReplyAttachments(
 
 /** #6012 — Per-task local file mode (from task.meta.local_file_mode) without changing sendReply/deliverReplyReliably call-site contracts. */
 const taskLocalFileModeByTaskId = new Map<string, LocalFileMode>();
+/** #6507 — Pre-staged outbound attachments uploaded from Slot 2+ worktrees BEFORE cleanup. */
+const preStagedAttachmentsByTaskId = new Map<string, ReplyAttachment[]>();
 
 async function sendReply(
   target: string,
@@ -3531,7 +3542,16 @@ async function sendReply(
   const effectiveLocalFileMode = (taskId ? taskLocalFileModeByTaskId.get(taskId) : undefined) ?? resolveLocalFileMode(undefined);
   const prepared = await prepareReplyAttachments(message, effectiveLocalFileMode);
   message = prepared.text;
-  const attachments = prepared.attachments;
+  const preStaged = taskId ? (preStagedAttachmentsByTaskId.get(taskId) ?? []) : [];
+  const attachments: ReplyAttachment[] = [...preStaged];
+  for (const att of prepared.attachments) {
+    const dup = attachments.some(
+      (existing) =>
+        (att.file_id && existing.file_id === att.file_id) ||
+        (att.local_rel_path && existing.local_rel_path === att.local_rel_path),
+    );
+    if (!dup) attachments.push(att);
+  }
   if (prepared.uploaded || prepared.localOnly || prepared.failed) {
     log(`[reply-files] uploaded=${prepared.uploaded} local_only=${prepared.localOnly} failed=${prepared.failed}`);
   }
@@ -6231,8 +6251,8 @@ async function processWithCodexStdio(
 // ══════════════════════════════════════
 // Grok Build ACP Runtime (#187 — Phase 1 minimal adapter)
 // ══════════════════════════════════════
-function buildGrokCommhubPrompt(task: string, from: string): string {
-  const currentTaskId = process.env.CURRENT_TASK_ID || "(unknown)";
+function buildGrokCommhubPrompt(task: string, from: string, explicitTaskId?: string | null): string {
+  const currentTaskId = explicitTaskId || process.env.CURRENT_TASK_ID || "(unknown)";
   const runtimeLabel = RUNTIME === "antigravity" ? "Antigravity ACP" : "Grok Build ACP";
   const secretGuidance = currentNodeSecretKeysGuidance();
   return [
@@ -7023,6 +7043,8 @@ async function processWithAntigravity(
   from: string,
   images?: string[],
   evidence?: TaskRuntimeEvidenceReporter,
+  taskId?: string | null,
+  turnMeta?: { deliveryId?: string; slot?: number; signal?: AbortSignal },
 ): Promise<string> {
   const { checkAgyReadiness } = await import("./runtime/antigravity-acp/readiness");
   const readiness = checkAgyReadiness();
@@ -7064,9 +7086,13 @@ async function processWithAntigravity(
   const runOnce = (sessionId?: string) => {
     const attemptLoginGen = agyLoginGeneration;
     return runAgyAcpTurn({
-    prompt: buildGrokCommhubPrompt(task, from),
+    prompt: buildGrokCommhubPrompt(task, from, taskId),
     cwd: process.cwd(),
     sessionId,
+    ...(taskId ? { taskId } : {}),
+    ...(turnMeta?.deliveryId ? { deliveryId: turnMeta.deliveryId } : {}),
+    ...(turnMeta?.slot !== undefined ? { slot: turnMeta.slot } : {}),
+    ...(turnMeta?.signal ? { signal: turnMeta.signal } : {}),
     // #3704 follow-up（负责人 2026-11-21 真机）：AGY 这条链从来没把配置的模型传进来，
     // applyConfiguredModel 拿到空 requested ⇒ 每次都按会话默认模型跑
     //（真机表现：配 claude-sonnet-5-5-high，自报 "Gemini 4 Neon"）。grok 早已传
@@ -7206,6 +7232,8 @@ async function processWithGrok(
   from: string,
   images?: string[],
   evidence?: TaskRuntimeEvidenceReporter,
+  taskId?: string | null,
+  turnMeta?: { deliveryId?: string; slot?: number; signal?: AbortSignal },
 ): Promise<string> {
   if (images?.length) {
     if (grokSupportsImagePrompt === true) {
@@ -7394,12 +7422,16 @@ async function processWithGrok(
     let result: Awaited<ReturnType<typeof runGrokAcpTurn>>;
     try {
     result = await runGrokAcpTurn({
-      prompt: promptPrefix + buildGrokCommhubPrompt(task, from),
+      prompt: promptPrefix + buildGrokCommhubPrompt(task, from, taskId),
       binary: grokBinary,
       cwd: grokCwd,
       env: grokTurnEnv,
       permissions: grokPermissions,
       sessionId,
+      ...(taskId ? { taskId } : {}),
+      ...(turnMeta?.deliveryId ? { deliveryId: turnMeta.deliveryId } : {}),
+      ...(turnMeta?.slot !== undefined ? { slot: turnMeta.slot } : {}),
+      ...(turnMeta?.signal ? { signal: turnMeta.signal } : {}),
       // #1958 / #6174 — pin model and hot-switch in-place on the warm session
       // via `session/set_model` + `session/set_config_option` (`reasoning_effort`),
       // automatically falling back to cold respawn if unsupported or failed.
@@ -8581,7 +8613,12 @@ let thinkQueue = Promise.resolve();
 // OLD thinkQueue ref, and the new task is killed by exit(75) mid-flight.
 let configApplyDraining = false;
 const activeStudioDispatches = new Set<Promise<unknown>>();
-const studioPrimaryCallers = new Map<string, (nextPrompt: string, sender: string) => Promise<string>>();
+const studioPrimaryCallers = new Map<
+  string,
+  (nextPrompt: string, sender: string, meta: { deliveryId: string; slot: number; signal?: AbortSignal }) => Promise<string>
+>();
+const studioQueueClaims = new StudioQueueClaimRegistry();
+const studioProcessGeneration = crypto.randomUUID();
 let nodeMultiSessionStudio: { key: string; studio: MultiSessionStudio } | null = null;
 
 function isLiveMultiSessionStudioActive(): boolean {
@@ -8596,24 +8633,50 @@ async function runIsolatedStudioShortSession(opts: {
   prompt: string;
   from: string;
   cwd: string;
-}): Promise<string> {
-  const { buildGrokMcpServers } = await import("./goals/loops-grok-wire");
-  const mcpServers = buildGrokMcpServers({
-    commhubUrl: COMMHUB_URL,
-    alias: ALIAS,
-    authToken: AUTH_TOKEN || undefined,
-    ...(RUNTIME === "grok" ? { loopsUrl: process.env.LOOPS_MCP_URL, loopsToken: process.env.LOOPS_MCP_TOKEN } : {}),
-    ...ACP_UPLOAD_MCP_ENTRY,
-    nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
-    nodeId: NODE_ID || undefined,
-    projectDir: opts.cwd,
-    uploadRoots: extractConfiguredUploadRoots(fileConfig, process.env),
-  });
+  taskId?: string;
+  deliveryId?: string;
+  slot?: number;
+  readOnly?: boolean;
+  readOnlyPermissions?: ReturnType<typeof grokAcpPolicy>;
+  readOnlyEnv?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}): Promise<{ replyText: string; sessionId?: string }> {
+  const isReadOnly = opts.readOnly === true;
+  const mcpServers = isReadOnly
+    ? []
+    : (await import("./goals/loops-grok-wire")).buildGrokMcpServers({
+        commhubUrl: COMMHUB_URL,
+        alias: ALIAS,
+        authToken: AUTH_TOKEN || undefined,
+        ...(RUNTIME === "grok" ? { loopsUrl: process.env.LOOPS_MCP_URL, loopsToken: process.env.LOOPS_MCP_TOKEN } : {}),
+        ...ACP_UPLOAD_MCP_ENTRY,
+        nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+        nodeId: NODE_ID || undefined,
+        projectDir: opts.cwd,
+        uploadRoots: extractConfiguredUploadRoots(fileConfig, process.env),
+      });
+  const permissions = isReadOnly
+    ? (opts.readOnlyPermissions ?? READ_ONLY_ACP_PERMISSIONS)
+    : grokPermissions;
+  const env = isReadOnly
+    ? (opts.readOnlyEnv ?? buildReadOnlyChildEnv(process.env, [AUTH_TOKEN, fileConfig.token, globalConfig.token]))
+    : (opts.taskId ? { CURRENT_TASK_ID: opts.taskId } : undefined);
+  const promptText = isReadOnly
+    ? opts.prompt
+    : buildGrokCommhubPrompt(opts.prompt, opts.from, opts.taskId);
+
   if (RUNTIME === "antigravity") {
     const { runAgyAcpTurn } = await import("./runtime/antigravity-acp/runtime");
     const res = await runAgyAcpTurn({
-      prompt: buildGrokCommhubPrompt(opts.prompt, opts.from),
+      prompt: promptText,
       cwd: opts.cwd,
+      permissions,
+      ...(env ? { env } : {}),
+      ...(isReadOnly ? { isolatedEnv: true } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.taskId ? { taskId: opts.taskId } : {}),
+      ...(opts.deliveryId ? { deliveryId: opts.deliveryId } : {}),
+      ...(opts.slot !== undefined ? { slot: opts.slot } : {}),
       sessionId: undefined,
       warmSession: undefined,
       model: MODEL || undefined,
@@ -8626,14 +8689,20 @@ async function runIsolatedStudioShortSession(opts: {
         defaultMs: 900_000,
       }).valueMs,
     });
-    return res.replyText;
+    return { replyText: res.replyText, sessionId: res.sessionId };
   }
   const { runGrokAcpTurn } = await import("./runtime/grok-build-acp/runtime");
   const res = await runGrokAcpTurn({
-    prompt: buildGrokCommhubPrompt(opts.prompt, opts.from),
+    prompt: promptText,
     binary: resolveGrokBinaryForNode(),
     cwd: opts.cwd,
-    permissions: grokPermissions,
+    permissions,
+    ...(env ? { env } : {}),
+    ...(isReadOnly ? { isolatedEnv: true } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.taskId ? { taskId: opts.taskId } : {}),
+    ...(opts.deliveryId ? { deliveryId: opts.deliveryId } : {}),
+    ...(opts.slot !== undefined ? { slot: opts.slot } : {}),
     sessionId: undefined,
     warmSession: undefined,
     model: MODEL || undefined,
@@ -8647,7 +8716,39 @@ async function runIsolatedStudioShortSession(opts: {
     }).valueMs,
     handshakeTimeoutMs: GROK_HANDSHAKE_TIMEOUT_MS,
   });
-  return sanitizeGrokCommhubLeak(res.replyText.trim() || "（无回复）");
+  return {
+    replyText: sanitizeGrokCommhubLeak(res.replyText.trim() || "（无回复）"),
+    sessionId: res.sessionId,
+  };
+}
+
+async function studioQueuedRowStillPendingOnHub(binding: StartGrantBinding): Promise<QueueDecision> {
+  if (!binding.inboxId) return true;
+  if (
+    binding.networkId !== currentNetworkId() ||
+    binding.nodeId !== (NODE_ID || ALIAS) ||
+    binding.processGeneration !== studioProcessGeneration
+  ) {
+    return false;
+  }
+  if (!inflightMessageIds.has(binding.inboxId)) return false;
+
+  const guard = (): Promise<QueueDecision> =>
+    binding.requiresStartGrant
+      ? studioQueueClaims.beforeStart({ url: COMMHUB_URL, token: AUTH_TOKEN || "" }, binding)
+      : Promise.resolve(true);
+  let page: unknown;
+  try {
+    page = parseToolJson(await callCommHub("get_inbox", { alias: ALIAS, limit: QUEUED_ROW_CHECK_LIMIT }, 0));
+  } catch {
+    return binding.requiresStartGrant ? guard() : "defer";
+  }
+  const verdict = decideQueuedRowStart({ inboxId: binding.inboxId, page, limit: QUEUED_ROW_CHECK_LIMIT });
+  if (!verdict.start) {
+    log(`[multi-session] queued row ${binding.taskId.slice(0, 8)} is no longer pending on hub (${verdict.reason}); dropping it before its turn`);
+    return false;
+  }
+  return guard();
 }
 
 function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): MultiSessionStudio {
@@ -8659,13 +8760,36 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
     nodeAlias: ALIAS,
     nodeId: NODE_ID || null,
     networkId: () => currentNetworkId(),
+    processGeneration: studioProcessGeneration,
     sourceDir: process.cwd(),
+    handoffBaseDir: join(NODE_DIR, "studio-handoffs"),
     config: cfg,
     knownSecrets: [AUTH_TOKEN, fileConfig.token, globalConfig.token],
-    shouldStartQueued: (task) => queuedRowStillPendingOnHub(task.taskId),
+    shouldStartQueued: (binding) => studioQueuedRowStillPendingOnHub(binding),
     lookupHubTask: async (id) => {
       const data = parseToolJson(await callCommHub("get_task", { task_id: id }, 0));
       return data?.ok === true ? data.task : undefined;
+    },
+    handoffWorktreeDeliverables: async (input) => {
+      const effectiveMode = taskLocalFileModeByTaskId.get(input.taskId) ?? resolveLocalFileMode(undefined);
+      const prepared = await prepareReplyAttachments(input.replyText, effectiveMode, [
+        input.worktree.worktreePath,
+        process.cwd(),
+        homedir(),
+      ]);
+      if (prepared.failed > 0) {
+        return {
+          ok: false,
+          error: `failed to stage ${prepared.failed} outbound attachment(s) from Slot ${input.slot} worktree`,
+        };
+      }
+      if (prepared.attachments.length > 0) {
+        preStagedAttachmentsByTaskId.set(input.taskId, prepared.attachments);
+      }
+      return { ok: true, replyText: prepared.text };
+    },
+    onCleanupAlert: (alert) => {
+      warn(`[multi-session] ${alert.phase} alert slot=${alert.slot} task=${alert.taskId.slice(0, 8)}: ${alert.detail}`);
     },
     runPrimaryWorker: async (input) => {
       const promptWithRepair = input.repairRound > 0 && input.verifierIssues?.length
@@ -8675,36 +8799,57 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
       if (!caller) {
         throw new Error(`missing primary turn binding for task ${input.taskId}`);
       }
-      const replyText = await caller(promptWithRepair, input.from);
-      return { replyText };
+      const replyText = await caller(promptWithRepair, input.from, {
+        deliveryId: input.deliveryId,
+        slot: input.slot,
+        signal: input.signal,
+      });
+      return { replyText, sessionId: RUNTIME === "antigravity" ? (agySessionId || undefined) : (grokSessionId || undefined) };
     },
     runEphemeralWorker: async (input) => {
       const repairBlock = input.repairRound > 0 && input.verifierIssues?.length
         ? `\n\n[独立质检打回自修 round=${input.repairRound}]\n${input.verifierIssues.map((x, i) => `${i + 1}. ${x}`).join("\n")}`
         : "";
       const composed = `${input.ledger.text}\n\n${input.prompt}${repairBlock}`;
-      const replyText = await runIsolatedStudioShortSession({
+      return await runIsolatedStudioShortSession({
         prompt: composed,
         from: input.from,
         cwd: input.workDir,
+        taskId: input.taskId,
+        deliveryId: input.deliveryId,
+        slot: input.slot,
+        signal: input.signal,
       });
-      return { replyText };
     },
     runVerifier: async (input) => {
-      const raw = await runIsolatedStudioShortSession({
+      const res = await runIsolatedStudioShortSession({
         prompt: defaultVerifierPrompt(input),
         from: ALIAS,
         cwd: input.workDir,
+        taskId: input.taskId,
+        deliveryId: `verifier-${input.taskId}-r${input.round}`,
+        slot: input.slot,
+        readOnly: true,
+        readOnlyPermissions: input.readOnlyPermissions,
+        readOnlyEnv: input.readOnlyEnv,
+        signal: input.signal,
       });
-      return parseVerifierJsonReply(raw);
+      const parsed = parseVerifierJsonReply(res.replyText);
+      return { ...parsed, ...(res.sessionId ? { sessionId: res.sessionId } : {}) };
     },
     runReadOnlyConsult: async (input) => {
-      const replyText = await runIsolatedStudioShortSession({
+      return await runIsolatedStudioShortSession({
         prompt: `${input.ledger.text}\n\n${input.prompt}`,
         from: input.from,
         cwd: input.workDir,
+        taskId: input.taskId,
+        deliveryId: input.deliveryId,
+        slot: 0,
+        readOnly: true,
+        readOnlyPermissions: input.readOnlyPermissions,
+        readOnlyEnv: input.readOnlyEnv,
+        signal: input.signal,
       });
-      return { replyText };
     },
   });
   nodeMultiSessionStudio = { key, studio };
@@ -8720,6 +8865,7 @@ function think(
   evidence?: TaskRuntimeEvidenceReporter,
   trackReceipt = true,
   stopTurn?: UserStoppedTurn,
+  studioContext?: { inboxId?: string; authenticatedNodeOwner?: boolean; message?: any; signal?: AbortSignal },
 ): Promise<string> {
   if (configApplyDraining) {
     // Don't accept new work during a restart drain. The error string
@@ -8729,54 +8875,62 @@ function think(
     // is up.
     return Promise.resolve(`执行出错: agent-node 重启中（config-apply drain），任务暂不处理，请稍后重发`);
   }
-  const run = async () => {
-    // Expose CURRENT_TASK_ID for runtime processes (Claude SDK / Codex)
-    // so the LLM can pass it as parent_task_id when delegating sub-tasks.
-    // Server has a fallback (latest open task to this caller) but explicit
-    // is more reliable for multi-task interleavings.
+  const run = async (override?: {
+    prompt?: string;
+    sender?: string;
+    deliveryId?: string;
+    slot?: number;
+    signal?: AbortSignal;
+    skipGlobalTaskEnv?: boolean;
+  }) => {
+    const effectiveTask = override?.prompt ?? task;
+    const effectiveFrom = override?.sender ?? from;
     const prev = process.env.CURRENT_TASK_ID;
-    if (taskId) process.env.CURRENT_TASK_ID = taskId; else delete process.env.CURRENT_TASK_ID;
-    // #142 — track in-flight task count for per-agent telemetry. thinkQueue
-    // serializes so the counter is mostly 0 or 1, but the increment/decrement
-    // pattern is still correct under future concurrency changes.
+    if (!override?.skipGlobalTaskEnv) {
+      if (taskId) process.env.CURRENT_TASK_ID = taskId; else delete process.env.CURRENT_TASK_ID;
+    }
     preStartRuntimePhase = false;
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
     try {
       if (RUNTIME === "codex") {
-        // #141 Phase 1.3 — opt-in to direct app-server stdio.
-        // Preview.0 default is still legacy @openai/codex-sdk wrapper for
-        // safe rollback; opt-in users set ANET_CODEX_STDIO_DIRECT=1.
-        // Preview.N+1 (after Vincent macOS verify) will flip the default
-        // and switch the toggle to ANET_CODEX_LEGACY_SDK=1 opt-out.
         if (process.env.ANET_CODEX_STDIO_DIRECT === "1") {
-          return await processWithCodexStdio(task, from, images, evidence);
+          return await processWithCodexStdio(effectiveTask, effectiveFrom, images, evidence);
         }
-        return await processWithCodex(task, from, images, evidence);
+        return await processWithCodex(effectiveTask, effectiveFrom, images, evidence);
       }
       if (RUNTIME === "grok") {
         return GROK_EXECUTION_MODE === "cli"
           ? GROK_COPRESENCE
-            ? await processWithGrokCopresence(task, from, taskId, images, evidence)
-            : await processWithGrokCli(task, from, images, evidence)
-          : await processWithGrok(task, from, images, evidence);
+            ? await processWithGrokCopresence(effectiveTask, effectiveFrom, taskId, images, evidence)
+            : await processWithGrokCli(effectiveTask, effectiveFrom, images, evidence)
+          : await processWithGrok(effectiveTask, effectiveFrom, images, evidence, taskId, {
+              deliveryId: override?.deliveryId,
+              slot: override?.slot,
+              signal: override?.signal,
+            });
       }
       if (RUNTIME === "antigravity") {
-        return await processWithAntigravity(task, from, images, evidence);
+        return await processWithAntigravity(effectiveTask, effectiveFrom, images, evidence, taskId, {
+          deliveryId: override?.deliveryId,
+          slot: override?.slot,
+          signal: override?.signal,
+        });
       }
       if (RUNTIME === "opencode") {
-        // #1879 ③ —— 把 taskId 带进去，排队项才有归属。
-        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-        return await processWithOpencode(task, from, images, evidence, taskId);
+        const nextTask = prependConfiguredSecretKeysHint(effectiveTask, persistentSecretKeysHint.nextHint());
+        return await processWithOpencode(nextTask, effectiveFrom, images, evidence, taskId);
       }
       if (RUNTIME === "codex-app-server") {
-        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-        return await processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
+        const nextTask = prependConfiguredSecretKeysHint(effectiveTask, persistentSecretKeysHint.nextHint());
+        return await processWithCodexAppServer(nextTask, effectiveFrom, taskId, steerIfExternalTurn, evidence, trackReceipt);
       }
-      return await processWithClaude(task, from, images, evidence);
+      return await processWithClaude(effectiveTask, effectiveFrom, images, evidence);
     } finally {
       if (stopTurn) activeStopTurns.delete(stopTurn);
-      if (prev !== undefined) process.env.CURRENT_TASK_ID = prev; else delete process.env.CURRENT_TASK_ID;
+      if (!override?.skipGlobalTaskEnv) {
+        if (prev !== undefined) process.env.CURRENT_TASK_ID = prev; else delete process.env.CURRENT_TASK_ID;
+      }
       decrementInFlight();
     }
   };
@@ -8799,33 +8953,51 @@ function think(
     const studioCfg = resolveMultiSessionConfig(fileConfig.flags);
     const studio = getOrCreateNodeMultiSessionStudio(studioCfg);
     const studioTaskId = taskId || `local-${crypto.randomUUID()}`;
-    studioPrimaryCallers.set(studioTaskId, (nextPrompt, sender) => {
-      const runSlot1 = async () => {
-        task = nextPrompt;
-        from = sender;
-        return run();
-      };
+    const inboxId = studioContext?.inboxId;
+    studioPrimaryCallers.set(studioTaskId, (nextPrompt, sender, meta) => {
+      const runSlot1 = () =>
+        run({
+          prompt: nextPrompt,
+          sender,
+          deliveryId: meta.deliveryId,
+          slot: meta.slot,
+          signal: meta.signal,
+          skipGlobalTaskEnv: true,
+        });
       const queued = thinkQueue.then(runSlot1, runSlot1);
       thinkQueue = queued.then(() => {}, () => {});
       return queued;
     });
-    const inboxId = taskId ? queuedInboxRowByTask.get(taskId) : undefined;
     const dispatchPromise = studio
       .dispatch({
         taskId: studioTaskId,
         inboxId,
         from,
         text: task,
+        message: studioContext?.message,
+        authenticatedNodeOwner: studioContext?.authenticatedNodeOwner,
         interactiveDashboardTask: Boolean(steerIfExternalTurn),
+        terminalReply: !trackReceipt,
+        signal: studioContext?.signal,
         onStage: (update) => evidence?.reportStage?.(update),
         onQueueReceipt:
-          taskId && trackReceipt
+          taskId && trackReceipt && inboxId
             ? async (receipt) => {
-                const rowId = queuedInboxRowByTask.get(taskId);
-                if (!AUTH_TOKEN || !rowId) return;
-                const status = await codexQueueClaims.publish(
+                if (!AUTH_TOKEN) return;
+                const binding: StartGrantBinding = {
+                  networkId: currentNetworkId(),
+                  nodeId: NODE_ID || ALIAS,
+                  taskId,
+                  inboxId,
+                  ticket: receipt.ticket,
+                  processGeneration: studio.processGeneration,
+                  from,
+                  requiresStartGrant: true,
+                };
+                const status = await studioQueueClaims.publish(
                   { url: COMMHUB_URL, token: AUTH_TOKEN },
-                  { taskId, inboxId: rowId, receipt: toWireQueueReceipt(receipt) },
+                  binding,
+                  toWireQueueReceipt(receipt),
                   true,
                 );
                 if (status >= 400 && ![404, 405, 501].includes(status)) {
@@ -8839,7 +9011,11 @@ function think(
           throw Object.assign(new Error("排队任务已在 Hub 终态或取消，跳过执行。"), { code: "codex_task_skipped" });
         }
         if (outcome.failed) {
-          throw new Error(outcome.replyText);
+          const err = Object.assign(new Error(outcome.replyText), {
+            ...(outcome.preStartFailure ? { userReplyText: outcome.replyText } : {}),
+            ...(outcome.notAccepted ? { notAccepted: true } : {}),
+          });
+          throw err;
         }
         return outcome.replyText;
       });
@@ -8849,7 +9025,7 @@ function think(
       activeStudioDispatches.delete(dispatchPromise);
     });
   }
-  const next = thinkQueue.then(run, run);
+  const next = thinkQueue.then(() => run(), () => run());
   thinkQueue = next.then(() => {}, () => {});
   return next;
 }
@@ -8948,7 +9124,8 @@ async function processTask(
   images?: string[],
   steerIfExternalTurn = false,
   receiptExpected = true,
-): Promise<{ text: string; failed: boolean; skipped?: boolean }> {
+  studioContext?: { inboxId?: string; authenticatedNodeOwner?: boolean; message?: any; signal?: AbortSignal },
+): Promise<{ text: string; failed: boolean; skipped?: boolean; notAccepted?: boolean }> {
   // The experimental Grok CLI lane writes its prompt into the shared TUI
   // session. Never place credential-shaped input there: mask it before the
   // runtime, status preview, logs, and any later durable state see it.
@@ -9014,6 +9191,7 @@ async function processTask(
   let text: string;
   let failed = false;
   let skipped = false;
+  let notAccepted = false;
   let grokFailureCode: string | null = null;
   let grokFailureSubcode: string | null = null;
   let runtimeFailureCode: string | null = null;
@@ -9062,13 +9240,14 @@ async function processTask(
     // and bypass wrapper whenever inbound attachments are present so file_ids
     // and local files are never dropped by a bare text-only `send_task`.
     text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length) }))
-      || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn);
+      || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn, studioContext);
   } catch (err: any) {
     const stopped = await stopTurn.reply(err);
     if (stopped) {
       wasInterrupted = true;
       return stopped;
     }
+    if (err?.notAccepted === true) notAccepted = true;
     // #2028 —— 保留结构化失败码：重放门按码判断，不靠被压平后的回复文本。
     runtimeFailureCode = typeof err?.code === "string" ? err.code : null;
     if (err?.code === "codex_task_skipped") {
@@ -9123,6 +9302,7 @@ async function processTask(
     }
   }
   if (skipped) return { text: "", failed: false, skipped: true };
+  if (notAccepted) return { text, failed: true, notAccepted: true };
   // Detect API-error markers from think(). These return text (so the SDK
   // didn't throw) but semantically mean "the LLM call failed". Surface as
   // failed so Dashboard shows a real failure instead of pretending success.
@@ -9777,10 +9957,16 @@ async function processInbox() {
         : extraLocalAttachmentPaths.length > 0
           ? appendReadableAttachmentPaths(content, extraLocalAttachmentPaths)
           : content;
+      const authenticatedNodeOwner = multiSessionActive
+        ? isTrustedInboundLocalOwnerMessage(msg, await probeHubSupportsSenderIsNodeOwner())
+        : false;
       // #1930 — let the codex FIFO gate find this row's inbox id when the row
       // reaches the front of the queue (see queuedRowStillPendingOnHub).
-      queuedInboxRowByTask.set(logicalTaskId, msg.id);
+      if (!multiSessionActive) {
+        queuedInboxRowByTask.set(logicalTaskId, msg.id);
+      }
       let skippedOnHub = false;
+      let deliveryNotAccepted = false;
       const inboxTurn = await runInboxTurnByReplyPolicy(
         { id: msg.id, from, content: runtimeContent, taskId: logicalTaskId },
         deliveryPolicy.replyExpected,
@@ -9792,12 +9978,21 @@ async function processInbox() {
             images,
             interactiveDashboardTask,
             deliveryPolicy.replyExpected,
+            multiSessionActive
+              ? { inboxId: msg.id, authenticatedNodeOwner, message: msg }
+              : undefined,
           ).then((outcome) => {
             // Known before `acknowledge` runs: the wrapper awaits this first.
             skippedOnHub = outcome.skipped === true;
+            deliveryNotAccepted = outcome.notAccepted === true;
             return outcome;
           }),
           acknowledge: async (id) => {
+            // P0-6: NEVER acknowledge an unaccepted / refused terminal reply!
+            if (deliveryNotAccepted && !deliveryPolicy.replyExpected) {
+              debug(`skip ack for unaccepted terminal reply ${String(id).slice(0, 8)}`);
+              return;
+            }
             try {
               await pendingDeliveryAcks.acknowledge(skippedOnHub ? undefined : ackKey, async () => {
                 await ackMessage(id);
@@ -9890,8 +10085,12 @@ async function processInbox() {
       }
       inflightMessageIds.delete(msg.id);
       codexQueueClaims.release(msg.id);
-      queuedInboxRowByTask.delete(settledTaskId);
+      studioQueueClaims.releaseInbox(msg.id);
+      if (!multiSessionActive && queuedInboxRowByTask.get(settledTaskId) === msg.id) {
+        queuedInboxRowByTask.delete(settledTaskId);
+      }
       taskLocalFileModeByTaskId.delete(settledTaskId);
+      preStagedAttachmentsByTaskId.delete(settledTaskId);
       // One runtime admission settled: this is a controllable idle boundary
       // for the compensation layer. It still only wakes the existing bridge
       // lane; an active human turn will be steered by that bridge, never forked.
@@ -10070,34 +10269,39 @@ async function deliverReplyReliably(
   const safeBody = GROK_EXECUTION_MODE === "cli"
     ? persistenceRedactor.redactText(body).text
     : body;
-  // Persist BEFORE attempting — crash safety. Attempts=0 means "not yet
-  // tried"; drainPendingReplies increments on each failed retry.
-  persistPendingReply({ to: target, text: safeBody, taskId, failed, queuedAt: Date.now() });
-  turnReceiptLedger?.markReceiptQueued(taskId);
-  log(`sending reply to ${target} (task ${taskId.slice(0, 8)}, status=${failed ? "failed" : "replied"})...`);
-  try {
-    await sendReply(target, safeBody, taskId, failed);
-    clearPendingReply(target, taskId);
-    turnReceiptLedger?.remove(taskId);
-    lastReplyTime[target] = Date.now();
-    log(`→ [${target}] ${safeBody.slice(0, 100)}`);
-    return "delivered";
-  } catch (e: any) {
-    if (e instanceof CommHubError && e.appLevel) {
-      // Server told us "no" with a structured reason. Drop and log
-      // loudly so the operator can see it.
-      warn(`reply rejected by server for ${target} (task ${taskId.slice(0, 8)}): ${e.message}`);
+  const runDelivery = async (): Promise<"delivered" | "queued" | "rejected"> => {
+    // Persist BEFORE attempting — crash safety. Attempts=0 means "not yet
+    // tried"; drainPendingReplies increments on each failed retry.
+    persistPendingReply({ to: target, text: safeBody, taskId, failed, queuedAt: Date.now() });
+    turnReceiptLedger?.markReceiptQueued(taskId);
+    log(`sending reply to ${target} (task ${taskId.slice(0, 8)}, status=${failed ? "failed" : "replied"})...`);
+    try {
+      await sendReply(target, safeBody, taskId, failed);
       clearPendingReply(target, taskId);
-      // A structured rejection is terminal for this delivery. Keeping the
-      // turn ledger would make the 30s recovery pass recreate and resend the
-      // same rejected receipt forever.
       turnReceiptLedger?.remove(taskId);
-      return "rejected";
+      lastReplyTime[target] = Date.now();
+      log(`→ [${target}] ${safeBody.slice(0, 100)}`);
+      return "delivered";
+    } catch (e: any) {
+      if (e instanceof CommHubError && e.appLevel) {
+        // Server told us "no" with a structured reason. Drop and log
+        // loudly so the operator can see it.
+        warn(`reply rejected by server for ${target} (task ${taskId.slice(0, 8)}): ${e.message}`);
+        clearPendingReply(target, taskId);
+        // A structured rejection is terminal for this delivery. Keeping the
+        // turn ledger would make the 30s recovery pass recreate and resend the
+        // same rejected receipt forever.
+        turnReceiptLedger?.remove(taskId);
+        return "rejected";
+      }
+      // Transient — leave in queue, drainPendingReplies will retry.
+      warn(`reply failed for ${target} (task ${taskId.slice(0, 8)}): ${e.message} — queued for retry`);
+      return "queued";
     }
-    // Transient — leave in queue, drainPendingReplies will retry.
-    warn(`reply failed for ${target} (task ${taskId.slice(0, 8)}): ${e.message} — queued for retry`);
-    return "queued";
-  }
+  };
+  return pendingReplies
+    ? pendingReplies.withDeliveryLock({ to: target, taskId, text: safeBody }, runDelivery)
+    : runDelivery();
 }
 
 // ── Telegram ──
@@ -10754,19 +10958,15 @@ async function connectTelegram(channel: TelegramChannel) {
 // by exit(75). The draining flag in think() (cli.ts) intercepts new
 // calls and returns a "node restarting" string instead.
 async function drainInFlightThink(hardCapMs = 60_000): Promise<void> {
-  configApplyDraining = true;
-  const start = Date.now();
-  try {
-    await Promise.race([
-      Promise.all([thinkQueue, ...activeStudioDispatches]),
-      new Promise<void>((r) => setTimeout(r, hardCapMs)),
-    ]);
-  } catch {
-    // thinkQueue may have rejected — drain semantics only care that
-    // it settled (success or failure).
-  }
-  const dt = Date.now() - start;
-  log(`[config-apply] drained in-flight think (${dt}ms${dt >= hardCapMs ? `, hard-cap ${hardCapMs}ms hit` : ""})`);
+  const result = await drainStudioDispatches({
+    stopAccepting: () => {
+      configApplyDraining = true;
+      nodeMultiSessionStudio?.studio.stopAcceptingNew();
+    },
+    getPending: () => [thinkQueue, ...activeStudioDispatches],
+    hardCapMs,
+  });
+  log(`[config-apply] drained in-flight think (${result.elapsedMs}ms${!result.drained ? `, hard-cap ${hardCapMs}ms hit` : ""})`);
 }
 
 // RFC-024 — pull, validate, route, write, ack. Called from the SSE

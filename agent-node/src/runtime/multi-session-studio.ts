@@ -2,21 +2,37 @@
 //
 // Strictly gated behind `flags.experimentalMultiSession` (default OFF -> 100% zero behavior
 // change on all existing single-lane paths). Composes seamlessly with #6497 (#4416-#4424):
-//   - Owner Priority Lane (`isInteractiveDashboardTask`): 0-wait steer/admission into Slot 1;
-//   - Read-Only Fast Lane (`progressTarget` / `readProgress` + 90s read-only consult short session);
-//   - Write Worker Pool (Slot 1 primary + Slot 2..N isolated `git-worktree.ts` ephemeral sessions)
-//     with Scope/Branch Mutex and automatic fallback to #6503 `checkRoom` / `QueueTurns` +
-//     #4416 `watchCodexQueue` + #4418 `QueueDecision` start grants;
-//   - `< 2048 bytes` Active Slot Ledger (UTF-8 hard-capped whiteboard, zero chat history bloat);
-//   - Optional Read-Only Verifier Gate (`enableVerifierGate: true`): independent read-only short
-//     session inspecting diff/tests/acceptance criteria before delivery, with at most 1 repair round
-//     and guaranteed 0-residue cleanup (`rollbackGitWorktree` + session purge) on all exit paths.
+//   - Verified Owner Priority Lane (`isTrustedInboundLocalOwnerMessage` + real runtime steer);
+//   - Read-Only Fast Lane (`progressTarget` / `readProgress` + 90s credential-free isolated
+//     read-only snapshot consult with real abort & exit wait);
+//   - Write Worker Pool (Slot 1 primary + Slot 2..N generation-scoped isolated `git-worktree.ts`
+//     ephemeral sessions) with Scope/Branch Mutex, atomic pre-grant slot reservation, durable
+//     handoff + SHA-256 read-back verification before owned-only cleanup (never repo-wide prune);
+//   - `< 2048 bytes` Active Slot Ledger (UTF-8 hard-capped whiteboard, per-field secret redaction,
+//     guaranteed un-truncated safety redlines);
+//   - Optional Read-Only Verifier Gate (`enableVerifierGate: true`): credential-free read-only
+//     isolated snapshot, independent session ID, strict structured verdict + test evidence
+//     (fail-closed on missing/ambiguous evidence), bounded 1 self-repair round.
 
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { join, posix } from "node:path";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, posix, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { createCredentialRedactor } from "../credential-redaction";
 import {
   isInteractiveDashboardTask,
   parseInboxDispatchMeta,
@@ -26,6 +42,7 @@ import {
   sanitizeRemoteStageDetail,
   type RemoteTaskStageUpdate,
 } from "../task-remote-stage";
+import type { AcpPermissionPolicy } from "./acp-runner/permission-policy";
 import { daemonHome, type WorkdirEnv } from "./child-workdir";
 import type { QueueDecision } from "./codex-app-server/queue-claim";
 import {
@@ -36,14 +53,15 @@ import {
 } from "./codex-app-server/queue-policy";
 import { progressTarget, readProgress } from "./codex-app-server/progress-query";
 import {
+  postQueueReceipt,
   watchCodexQueue,
   type QueueReceipt,
 } from "./codex-app-server/queue-receipt";
 import {
   prepareGitWorktree,
-  rollbackGitWorktree,
   type PreparedGitWorktree,
 } from "./git-worktree";
+import { isTrustedInboundLocalOwnerMessage } from "./local-attachment-path";
 import type { SideThreadService } from "./side-thread/domain";
 
 const execFileP = promisify(execFile);
@@ -53,8 +71,15 @@ export const MULTI_SESSION_MIN_LEDGER_BYTES = 256;
 export const MULTI_SESSION_DEFAULT_MAX_WRITE_WORKERS = 2;
 export const MULTI_SESSION_HARD_MAX_WRITE_WORKERS = 4;
 export const MULTI_SESSION_READONLY_TIMEOUT_MS = 90_000;
+export const MULTI_SESSION_DEFAULT_CONSULT_CANCEL_GRACE_MS = 5_000;
 export const MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS = 30 * 60_000;
 export const MAX_VERIFIER_REPAIR_ROUNDS = 1;
+
+/** Strict read-only ACP permission policy enforced for Consult & Verifier sessions. */
+export const READ_ONLY_ACP_PERMISSIONS: AcpPermissionPolicy = Object.freeze({
+  tools: Object.freeze(["Read", "Grep", "Glob"]),
+  autoApprove: false,
+});
 
 export type StudioLane =
   | "owner_priority"
@@ -72,6 +97,8 @@ export type StudioSubphase =
   | "skipped";
 
 export type StudioWaitReason = "scope_conflict" | "slots_full";
+
+export type WireQueueNotStartedReason = Refusal | "timeout";
 
 export interface MultiSessionStudioConfig {
   enabled: boolean;
@@ -105,7 +132,11 @@ export interface ActiveSlotSnapshot {
   startedAt: number;
 }
 
-export interface StudioQueueReceipt extends QueueReceipt {
+export interface WireQueueReceipt extends Omit<QueueReceipt, "reason"> {
+  reason?: WireQueueNotStartedReason;
+}
+
+export interface StudioQueueReceipt extends WireQueueReceipt {
   lane: StudioLane;
   worker_slot: number | null;
   subphase: StudioSubphase;
@@ -114,11 +145,27 @@ export interface StudioQueueReceipt extends QueueReceipt {
 }
 
 /**
+ * Full start-grant binding tuple required by P0-1:
+ * `(network_id, node_id, task_id, inbox_id, claim_ticket, process_generation)`.
+ */
+export interface StartGrantBinding {
+  networkId: string;
+  nodeId: string;
+  taskId: string;
+  inboxId: string;
+  ticket: string;
+  processGeneration: string;
+  from: string;
+  /** True when the delivery enrolled in guarded Hub queue receipts and MUST acquire a Hub start grant. */
+  requiresStartGrant: boolean;
+}
+
+/**
  * Strip local Studio telemetry extensions down to the exact v1 fields accepted
  * by Hub's `POST /api/tasks/:id/queue` validator (`server/src/task-queue-receipt.ts`),
  * preserving 100% wire compatibility with existing Hubs and clients.
  */
-export function toWireQueueReceipt(receipt: QueueReceipt | StudioQueueReceipt): QueueReceipt {
+export function toWireQueueReceipt(receipt: QueueReceipt | WireQueueReceipt | StudioQueueReceipt): WireQueueReceipt {
   return {
     version: 1,
     ticket: receipt.ticket,
@@ -128,6 +175,26 @@ export function toWireQueueReceipt(receipt: QueueReceipt | StudioQueueReceipt): 
     ...(receipt.waiting_ahead !== undefined ? { waiting_ahead: receipt.waiting_ahead } : {}),
     ...(receipt.reason !== undefined ? { reason: receipt.reason } : {}),
   };
+}
+
+/**
+ * Format pre-start queue refusal/timeout/early-close failure wording so it is
+ * 100% recognized by unmodified `server/src/task-queue-receipt.ts` (`eligibleQueueTask`
+ * & `attachTaskQueues`) in BOTH "receipt-first" and "failure-first" arrival orders.
+ */
+export function formatStudioNotStartedFailureText(
+  taskId: string,
+  reason: WireQueueNotStartedReason,
+  budgetMs: number,
+): string {
+  if (reason === "queue_full") {
+    return `codex-app-server 错误: 任务 ${taskId} 未进入队列（普通协作队列已满），仍未开始`;
+  }
+  if (reason === "sender_limit") {
+    return `codex-app-server 错误: 任务 ${taskId} 未进入队列（同一发送人已有两条等待请求），仍未开始`;
+  }
+  const mins = Math.max(1, Math.round(budgetMs / 60_000));
+  return `codex-app-server 错误: 任务 ${taskId} 在队列中等待 ${mins} 分钟仍未开始`;
 }
 
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
@@ -203,6 +270,187 @@ export function resolveMultiSessionConfig(flags: unknown): MultiSessionStudioCon
   return defaults;
 }
 
+// ── P0-1: Strongly-bound start-grant claim registry ─────────────────────────
+
+type ClaimConnection = { url: string; token: string; fetchImpl?: typeof fetch };
+
+interface ClaimRecord {
+  binding: StartGrantBinding;
+  registered: Promise<number>;
+  enrolled: boolean;
+  legacy: boolean;
+  deadline: number;
+  lastReceipt: WireQueueReceipt;
+}
+
+function bindingCompositeKey(b: Pick<StartGrantBinding, "networkId" | "nodeId" | "taskId" | "inboxId" | "ticket" | "processGeneration">): string {
+  return `${b.networkId}\0${b.nodeId}\0${b.taskId}\0${b.inboxId}\0${b.ticket}\0${b.processGeneration}`;
+}
+
+function deliverySlotKey(b: Pick<StartGrantBinding, "networkId" | "nodeId" | "taskId" | "inboxId">): string {
+  return `${b.networkId}\0${b.nodeId}\0${b.taskId}\0${b.inboxId}`;
+}
+
+/**
+ * Strongly-bound queue claim registry for Multi-Session Studio.
+ *
+ * Unlike a bare `taskId -> inboxId` map that fails open (`return true`) when an
+ * entry is overwritten or released, this registry binds every guarded claim to
+ * `(networkId, nodeId, taskId, inboxId, ticket, processGeneration)` and fails
+ * closed (`false`) if a binding was released, superseded, or never enrolled.
+ */
+export class StudioQueueClaimRegistry {
+  private readonly byComposite = new Map<string, ClaimRecord>();
+  private readonly activeKeyByDelivery = new Map<string, string>();
+  private readonly retiredKeys = new Set<string>();
+
+  async publish(
+    connection: ClaimConnection,
+    binding: StartGrantBinding,
+    receipt: WireQueueReceipt,
+    enabled: boolean,
+  ): Promise<number> {
+    const compKey = bindingCompositeKey(binding);
+    const delKey = deliverySlotKey(binding);
+    if (this.retiredKeys.has(compKey)) return 409;
+
+    const existingForDelivery = this.activeKeyByDelivery.get(delKey);
+    if (existingForDelivery && existingForDelivery !== compKey) {
+      // A newer delivery/ticket superseded the old binding — retire the old one permanently.
+      this.retiredKeys.add(existingForDelivery);
+      this.byComposite.delete(existingForDelivery);
+    }
+
+    const prev = this.byComposite.get(compKey);
+    const wire = toWireQueueReceipt(receipt) as QueueReceipt;
+    if (!enabled || prev?.legacy) {
+      return postQueueReceipt({ ...connection, taskId: binding.taskId, inboxId: binding.inboxId, receipt: wire });
+    }
+    if (receipt.phase === "not_started") {
+      const status = await postQueueReceipt({
+        ...connection,
+        taskId: binding.taskId,
+        inboxId: binding.inboxId,
+        receipt: wire,
+        guarded: true,
+      });
+      return status === 400 && !prev?.enrolled
+        ? postQueueReceipt({ ...connection, taskId: binding.taskId, inboxId: binding.inboxId, receipt: wire })
+        : status;
+    }
+
+    const record: ClaimRecord = prev ?? {
+      binding,
+      enrolled: false,
+      legacy: false,
+      deadline: Date.now() + receipt.budget_ms - receipt.elapsed_ms,
+      lastReceipt: receipt,
+      registered: Promise.resolve(0),
+    };
+    record.lastReceipt = receipt;
+    this.byComposite.set(compKey, record);
+    this.activeKeyByDelivery.set(delKey, compKey);
+
+    const result = postQueueReceipt({
+      ...connection,
+      taskId: binding.taskId,
+      inboxId: binding.inboxId,
+      receipt: wire,
+      guarded: true,
+    }).catch(() => 0);
+    record.registered = result;
+    const status = await result;
+    if (status === 200) record.enrolled = true;
+    if (!record.enrolled && [400, 404, 405, 501].includes(status)) {
+      if (!prev) record.legacy = true;
+      if (status === 400) {
+        return postQueueReceipt({ ...connection, taskId: binding.taskId, inboxId: binding.inboxId, receipt: wire });
+      }
+    }
+    return status;
+  }
+
+  /** Retire a specific delivery binding so any stale ticket trying to claim later fails closed. */
+  releaseBinding(binding: Pick<StartGrantBinding, "networkId" | "nodeId" | "taskId" | "inboxId" | "ticket" | "processGeneration">): void {
+    const compKey = bindingCompositeKey(binding);
+    const delKey = deliverySlotKey(binding);
+    this.retiredKeys.add(compKey);
+    this.byComposite.delete(compKey);
+    if (this.activeKeyByDelivery.get(delKey) === compKey) {
+      this.activeKeyByDelivery.delete(delKey);
+    }
+  }
+
+  /** Retire all active bindings associated with an inbox delivery row. */
+  releaseInbox(inboxId: string): void {
+    for (const [compKey, rec] of this.byComposite.entries()) {
+      if (rec.binding.inboxId === inboxId) {
+        this.retiredKeys.add(compKey);
+        this.byComposite.delete(compKey);
+        const delKey = deliverySlotKey(rec.binding);
+        if (this.activeKeyByDelivery.get(delKey) === compKey) {
+          this.activeKeyByDelivery.delete(delKey);
+        }
+      }
+    }
+  }
+
+  async beforeStart(connection: ClaimConnection, binding: StartGrantBinding): Promise<QueueDecision> {
+    const compKey = bindingCompositeKey(binding);
+    const delKey = deliverySlotKey(binding);
+    // Fail closed if this binding was retired, overwritten, or never registered!
+    if (this.retiredKeys.has(compKey)) return false;
+    if (this.activeKeyByDelivery.get(delKey) !== compKey) return false;
+    const record = this.byComposite.get(compKey);
+    if (!record) return false;
+
+    try {
+      const status = await record.registered;
+      if (this.retiredKeys.has(compKey) || this.byComposite.get(compKey) !== record) return false;
+      if (record.legacy) return true;
+      if (Date.now() >= record.deadline) return "defer";
+
+      if (!record.enrolled && (status === 0 || status >= 500 || status === 429)) {
+        const elapsed = Math.max(0, record.lastReceipt.budget_ms - (record.deadline - Date.now()));
+        await this.publish(
+          connection,
+          binding,
+          { ...record.lastReceipt, elapsed_ms: elapsed },
+          true,
+        );
+        if (this.retiredKeys.has(compKey) || this.byComposite.get(compKey) !== record) return false;
+        if (Date.now() >= record.deadline) return "defer";
+      }
+
+      const response = await (connection.fetchImpl ?? fetch)(
+        `${connection.url.replace(/\/+$/, "")}/api/tasks/${encodeURIComponent(binding.taskId)}/queue/claim`,
+        {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(2_000),
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${connection.token}`,
+          },
+          body: JSON.stringify({ inbox_id: binding.inboxId, ticket: binding.ticket }),
+        },
+      );
+      const answer = (await response.json()) as { start?: boolean; error?: string };
+      if (response.status === 409 && (answer.error === "delivery_closed" || answer.error === "attempt_mismatch")) {
+        return false;
+      }
+      if (this.retiredKeys.has(compKey) || this.byComposite.get(compKey) !== record) return false;
+      if (response.status === 200 && answer.start === true) return true;
+      if (Date.now() >= record.deadline) return "defer";
+      return "defer";
+    } catch {
+      return "defer";
+    }
+  }
+}
+
+// ── Scope / Branch Mutex & Read-Only Consult Classification ─────────────────
+
 function normalizeScopeToken(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim().replace(/\\+/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+|\/+$/g, "");
@@ -254,7 +502,6 @@ export function extractTaskScopeLocks(input: {
   }
 
   if (collected.size === 0 && typeof input.text === "string" && input.text.length > 0) {
-    // Support explicit inline `[scope: path/a, path/b]` tags in task prompts.
     const tagRe = /\[scope:\s*([^\]]{1,240})\]/gi;
     let m: RegExpExecArray | null;
     while ((m = tagRe.exec(input.text)) !== null) {
@@ -317,6 +564,8 @@ export function isReadOnlyConsultTask(input: {
   return /^\[(?:readonly|只读咨询|只读查询)\](?:\s|:|：)/i.test(trimmed);
 }
 
+// ── P0-5: Per-Exit Redaction & Credential-Free Read-Only Environment ────────
+
 const DEFAULT_SAFETY_REDLINES = [
   "NO push main / NO merge PR / NO npm publish",
   "NO secret/token/OAuth plaintext in output or logs",
@@ -333,6 +582,93 @@ function truncateUtf8ToBytes(input: string, maxBytes: number): string {
     if (used + len > maxBytes) break;
     out += ch;
     used += len;
+  }
+  return out;
+}
+
+/**
+ * Scrub secrets/tokens/synthetic markers on ANY Studio text exit (scopes,
+ * branches, summaries, diffs, drafts, verifier prompts).
+ */
+export function redactStudioText(
+  raw: string,
+  knownSecrets: readonly (string | undefined | null)[] = [],
+  maxChars?: number,
+): string {
+  if (!raw) return "";
+  const literals = knownSecrets.filter((s): s is string => typeof s === "string" && s.length >= 4);
+  const redactor = createCredentialRedactor({ knownValues: literals });
+  let text = redactor.redactText(raw).text;
+  // Also catch synthetic markers or inline token patterns (e.g. `ntok_`, `utok_`, `ghp_`, `github_pat_`, `sk-`, `xai-`, `SECRET_...`, `TOKEN_...`).
+  text = text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:ntok|utok|ghp|gho|ghu|ghs|github_pat|xai|sk)[_-][A-Za-z0-9_-]{4,}\b/gi, "[REDACTED]")
+    .replace(/\b(token|secret|password|passwd|api[_-]?key|pat|credential|auth(?:orization)?)\s*[:=：]\s*([^\s,;/\]]+)/gi, "$1=[REDACTED]");
+  for (const secret of literals) {
+    if (text.includes(secret)) {
+      text = text.split(secret).join("[REDACTED]");
+    }
+  }
+  if (maxChars !== undefined) {
+    return sanitizeRemoteStageDetail(text, { maxChars, knownSecrets: literals });
+  }
+  return text;
+}
+
+const READONLY_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "TZ",
+  "NO_COLOR",
+  "NODE_ENV",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_RUNTIME_DIR",
+  "AGY_BIN",
+  "GROK_BIN",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+]);
+
+const SENSITIVE_ENV_KEY_RE = /(?:TOKEN|SECRET|PASSWORD|PASSWD|(?:^|_)PAT(?:$|_)|API_KEY|APIKEY|AUTH|COOKIE|CREDENTIAL|PRIVATE_KEY|COMMHUB|LOOPS|GITHUB|AWS_|GCP_|AZURE_|OPENAI|ANTHROPIC|XAI_)/i;
+
+/**
+ * Build a minimal, credential-free environment for read-only Consult and
+ * Verifier short sessions so they NEVER inherit business tokens (`S2AGI_GITHUB_PAT`,
+ * `AUTH_TOKEN`, `COMMHUB_*`, `LOOPS_*`, cloud keys, or any `knownSecrets`).
+ */
+export function buildReadOnlyChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  knownSecrets: readonly (string | undefined | null)[] = [],
+): NodeJS.ProcessEnv {
+  const literals = knownSecrets.filter((s): s is string => typeof s === "string" && s.length >= 4);
+  const out: NodeJS.ProcessEnv = {
+    GIT_TERMINAL_PROMPT: "0",
+    ANET_STUDIO_READONLY: "1",
+  };
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (typeof value !== "string") continue;
+    const upper = key.toUpperCase();
+    if (!READONLY_ENV_ALLOWLIST.has(upper)) continue;
+    if (SENSITIVE_ENV_KEY_RE.test(key)) continue;
+    if (literals.some((sec) => value.includes(sec))) continue;
+    out[key] = value;
   }
   return out;
 }
@@ -357,10 +693,12 @@ export interface RenderedSlotLedger {
  * Render the `< 2048 bytes` Active Slot Whiteboard injected into newly spawned
  * ephemeral short sessions (worker or read-only verifier).
  *
- * Guarantees:
- *   - Contains ONLY structured active slot state, locked scopes/branches, and redlines
- *     (zero multi-turn conversation history).
- *   - Sanitizes task summaries via `sanitizeRemoteStageDetail`.
+ * Guarantees (P0-5):
+ *   - Redacts EVERY field exit independently (`assignedScopes`, `assignedBranch`,
+ *     `otherLocks`, `otherBranches`, `taskId`, `branch`, `scopes`, `summary`).
+ *   - Never passes cross-sender free-text or multi-turn conversation history.
+ *   - Reserves byte budget for `redlines:` FIRST so safety redlines are NEVER
+ *     truncated even when fields are extremely long or `maxBytes` is minimal.
  *   - Strictly enforces `Buffer.byteLength(text, "utf8") <= min(maxBytes, 2048)`.
  */
 export function renderActiveSlotLedger(opts: RenderSlotLedgerOptions): RenderedSlotLedger {
@@ -370,6 +708,9 @@ export function renderActiveSlotLedger(opts: RenderSlotLedgerOptions): RenderedS
     MULTI_SESSION_HARD_MAX_LEDGER_BYTES,
     MULTI_SESSION_HARD_MAX_LEDGER_BYTES,
   );
+  const secrets = opts.knownSecrets ?? [];
+  const scrubField = (value: string, maxChars: number) =>
+    redactStudioText(value, secrets, maxChars).replace(/[\r\n]+/g, " ").trim();
 
   const sortedSlots = [...opts.slots].sort((a, b) => a.slot - b.slot);
   const otherSlots = opts.targetSlot !== undefined
@@ -377,13 +718,24 @@ export function renderActiveSlotLedger(opts: RenderSlotLedgerOptions): RenderedS
     : sortedSlots;
 
   const otherLocks = Array.from(
-    new Set(otherSlots.flatMap((s) => s.scopes.map((sc) => `${sc}@s${s.slot}`))),
+    new Set(otherSlots.flatMap((s) => s.scopes.map((sc) => `${scrubField(sc, 40)}@s${s.slot}`))),
   );
   const otherBranches = Array.from(
-    new Set(otherSlots.map((s) => s.branch).filter(Boolean)),
+    new Set(otherSlots.map((s) => scrubField(s.branch, 40)).filter(Boolean)),
   );
 
-  const buildWithSummaryCap = (summaryMaxChars: number, maxScopeItems: number): string => {
+  // Reserve the redline footer FIRST so long fields can NEVER truncate it!
+  const redlineLines = [
+    "redlines:",
+    ...DEFAULT_SAFETY_REDLINES.map((rule) => `  - ${rule}`),
+    ...(opts.role !== "worker"
+      ? ["  - STRICT_READ_ONLY: zero file edits, zero git mutations, zero side effects"]
+      : []),
+  ];
+  const redlineBlock = redlineLines.join("\n");
+  const redlineBytes = Buffer.byteLength(redlineBlock, "utf8");
+
+  const buildHeaderAndBody = (summaryMaxChars: number, maxScopeItems: number, fieldMaxChars: number): string => {
     const lines: string[] = [];
     const roleTag =
       opts.role === "verifier"
@@ -393,66 +745,66 @@ export function renderActiveSlotLedger(opts: RenderSlotLedgerOptions): RenderedS
           : `WORKER(slot=${opts.targetSlot ?? "?"})`;
     lines.push(`[ANet Studio Whiteboard | role=${roleTag}]`);
     if (opts.assignedScopes?.length) {
-      lines.push(`own_scopes: ${opts.assignedScopes.slice(0, maxScopeItems).join(", ")}`);
+      const cleanScopes = opts.assignedScopes.slice(0, maxScopeItems).map((sc) => scrubField(sc, fieldMaxChars));
+      lines.push(`own_scopes: ${cleanScopes.join(", ")}`);
     }
     if (opts.assignedBranch) {
-      lines.push(`own_branch: ${opts.assignedBranch}`);
+      lines.push(`own_branch: ${scrubField(opts.assignedBranch, fieldMaxChars)}`);
     }
     if (otherLocks.length > 0) {
-      const shown = otherLocks.slice(0, maxScopeItems);
+      const shown = otherLocks.slice(0, maxScopeItems).map((x) => scrubField(x, fieldMaxChars));
       const suffix = otherLocks.length > shown.length ? ` (+${otherLocks.length - shown.length})` : "";
       lines.push(`peer_locked_scopes(DO_NOT_TOUCH): ${shown.join(", ")}${suffix}`);
     } else {
       lines.push("peer_locked_scopes: none");
     }
     if (otherBranches.length > 0) {
-      lines.push(`peer_locked_branches: ${otherBranches.slice(0, maxScopeItems).join(", ")}`);
+      lines.push(`peer_locked_branches: ${otherBranches.slice(0, maxScopeItems).map((b) => scrubField(b, fieldMaxChars)).join(", ")}`);
     }
     lines.push("active_slots:");
     if (sortedSlots.length === 0) {
       lines.push("  - (none)");
     } else {
       for (const s of sortedSlots) {
-        const safeSummary = summaryMaxChars > 0
-          ? sanitizeRemoteStageDetail(s.summary, {
-              maxChars: summaryMaxChars,
-              knownSecrets: opts.knownSecrets,
-            })
-          : "";
-        const scopeBrief = s.scopes.slice(0, Math.max(1, maxScopeItems)).join(",");
+        const safeTask = scrubField(s.taskId, 16).slice(0, 8);
+        const safeBranch = scrubField(s.branch || "-", fieldMaxChars) || "-";
+        const scopeBrief = s.scopes
+          .slice(0, Math.max(1, maxScopeItems))
+          .map((sc) => scrubField(sc, fieldMaxChars))
+          .join(",");
+        const safeSummary = summaryMaxChars > 0 ? scrubField(s.summary, summaryMaxChars) : "";
         const summaryPart = safeSummary ? ` | ${safeSummary}` : "";
-        lines.push(
-          `  - s${s.slot}[${s.subphase}] task=${s.taskId.slice(0, 8)} br=${s.branch || "-"} scopes=${scopeBrief}${summaryPart}`,
-        );
+        lines.push(`  - s${s.slot}[${s.subphase}] task=${safeTask} br=${safeBranch} scopes=${scopeBrief}${summaryPart}`);
       }
-    }
-    lines.push("redlines:");
-    for (const rule of DEFAULT_SAFETY_REDLINES) {
-      lines.push(`  - ${rule}`);
-    }
-    if (opts.role !== "worker") {
-      lines.push("  - STRICT_READ_ONLY: zero file edits, zero git mutations, zero side effects");
     }
     return lines.join("\n");
   };
 
-  for (const [sumCap, scopeCap] of [
-    [72, 6],
-    [40, 4],
-    [20, 2],
-    [0, 1],
+  for (const [sumCap, scopeCap, fieldCap] of [
+    [72, 6, 48],
+    [40, 4, 32],
+    [20, 2, 24],
+    [0, 1, 18],
   ] as const) {
-    const candidate = buildWithSummaryCap(sumCap, scopeCap);
+    const body = buildHeaderAndBody(sumCap, scopeCap, fieldCap);
+    const candidate = `${body}\n${redlineBlock}`;
     const bytes = Buffer.byteLength(candidate, "utf8");
     if (bytes <= maxBytes) {
       return { text: candidate, byteLength: bytes, maxBytes };
     }
   }
 
-  const fallback = truncateUtf8ToBytes(buildWithSummaryCap(0, 1), maxBytes);
+  // Hard fallback: truncate ONLY the body above redlines; redlines ALWAYS survive intact!
+  if (redlineBytes >= maxBytes) {
+    const fallback = truncateUtf8ToBytes(redlineBlock, maxBytes);
+    return { text: fallback, byteLength: Buffer.byteLength(fallback, "utf8"), maxBytes };
+  }
+  const availableForBody = Math.max(0, maxBytes - redlineBytes - 1);
+  const minimalBody = truncateUtf8ToBytes(buildHeaderAndBody(0, 1, 16), availableForBody).trimEnd();
+  const combined = minimalBody ? `${minimalBody}\n${redlineBlock}` : redlineBlock;
   return {
-    text: fallback,
-    byteLength: Buffer.byteLength(fallback, "utf8"),
+    text: combined,
+    byteLength: Buffer.byteLength(combined, "utf8"),
     maxBytes,
   };
 }
@@ -504,7 +856,7 @@ async function runGitCapture(cwd: string, args: string[]): Promise<{ ok: boolean
     const { stdout, stderr } = await execFileP("git", ["-C", cwd, ...args], {
       encoding: "utf8",
       timeout: 15_000,
-      maxBuffer: 2 * 1024 * 1024,
+      maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
       windowsHide: true,
     });
@@ -520,20 +872,25 @@ async function runGitCapture(cwd: string, args: string[]): Promise<{ ok: boolean
 
 export interface WorktreeEvidenceSnapshot {
   isGitRepo: boolean;
+  headCommit?: string;
+  baseCommit?: string;
   fingerprint: string;
   statusPorcelain: string;
   diffStat: string;
   diffPatchExcerpt: string;
+  baselineToArtifactDiff: string;
   changedFiles: string[];
 }
 
 /**
- * Capture a deterministic read-only fingerprint + diff summary of `workDir`.
- * Hashes both `git status --porcelain=v1 -uall` and the actual contents/stat of
- * modified/untracked files so ANY file write by a supposedly read-only Verifier
- * or Read-Only Consult session is immediately detected!
+ * Capture a deterministic read-only fingerprint + baseline-to-artifact diff summary
+ * of `workDir`. Hashes `HEAD`, `git status --porcelain=v1 -uall`, and the actual
+ * contents/stat of modified/untracked files so ANY mutation is immediately detected.
  */
-export async function captureWorktreeEvidence(workDir: string): Promise<WorktreeEvidenceSnapshot> {
+export async function captureWorktreeEvidence(
+  workDir: string,
+  baseCommit?: string,
+): Promise<WorktreeEvidenceSnapshot> {
   const statusRes = await runGitCapture(workDir, ["status", "--porcelain=v1", "--untracked-files=all"]);
   if (!statusRes.ok) {
     return {
@@ -542,25 +899,37 @@ export async function captureWorktreeEvidence(workDir: string): Promise<Worktree
       statusPorcelain: "",
       diffStat: "",
       diffPatchExcerpt: "",
+      baselineToArtifactDiff: "",
       changedFiles: [],
     };
   }
-  const diffStatRes = await runGitCapture(workDir, ["diff", "--stat", "HEAD"]);
-  const diffPatchRes = await runGitCapture(workDir, ["diff", "--unified=3", "HEAD"]);
   const headRes = await runGitCapture(workDir, ["rev-parse", "--verify", "HEAD"]);
+  const headCommit = headRes.ok ? headRes.stdout.trim() : undefined;
+  const diffBase = baseCommit && baseCommit.trim() ? baseCommit.trim() : "HEAD";
+  const diffStatRes = await runGitCapture(workDir, ["diff", "--stat", diffBase]);
+  const diffPatchRes = await runGitCapture(workDir, ["diff", "--unified=3", diffBase]);
 
   const hash = createHash("sha256");
-  hash.update(`HEAD:${headRes.stdout.trim()}\n`);
+  hash.update(`HEAD:${headCommit ?? ""}\n`);
   hash.update(`STATUS:\n${statusRes.stdout}\n`);
 
-  const changedFiles: string[] = [];
+  const changedFilesSet = new Set<string>();
+  if (baseCommit && headCommit && baseCommit !== headCommit) {
+    const committedFiles = await runGitCapture(workDir, ["diff", "--name-only", `${baseCommit}..${headCommit}`]);
+    if (committedFiles.ok) {
+      for (const f of committedFiles.stdout.split(/\r?\n/)) {
+        if (f.trim()) changedFilesSet.add(f.trim());
+      }
+    }
+  }
+
   for (const line of statusRes.stdout.split(/\r?\n/)) {
     if (!line) continue;
     let rel = line.slice(3);
     const arrowIdx = rel.indexOf(" -> ");
     if (arrowIdx >= 0) rel = rel.slice(arrowIdx + 4);
     if (rel.startsWith("\"") && rel.endsWith("\"")) rel = rel.slice(1, -1);
-    changedFiles.push(rel);
+    changedFilesSet.add(rel);
     const abs = join(workDir, rel);
     try {
       const st = lstatSync(abs);
@@ -578,26 +947,597 @@ export async function captureWorktreeEvidence(workDir: string): Promise<Worktree
     }
   }
 
+  const diffExcerpt = truncateUtf8ToBytes(diffPatchRes.stdout, 8_192);
   return {
     isGitRepo: true,
+    headCommit,
+    baseCommit,
     fingerprint: hash.digest("hex"),
     statusPorcelain: statusRes.stdout,
     diffStat: diffStatRes.stdout.trim(),
-    diffPatchExcerpt: truncateUtf8ToBytes(diffPatchRes.stdout, 8_192),
-    changedFiles,
+    diffPatchExcerpt: diffExcerpt,
+    baselineToArtifactDiff: diffExcerpt,
+    changedFiles: [...changedFilesSet].sort(),
   };
+}
+
+// ── P0-5: True Read-Only Non-Git Inspection Snapshot ────────────────────────
+
+function walkFilesSorted(rootDir: string, relPrefix = ""): string[] {
+  const out: string[] = [];
+  const entries = readdirSync(join(rootDir, relPrefix), { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    if (entry.name === ".git") continue;
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const abs = join(rootDir, rel);
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      out.push(...walkFilesSorted(rootDir, rel));
+    } else if (st.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+export function captureDirectoryFingerprint(dir: string): string {
+  const hash = createHash("sha256");
+  const files = walkFilesSorted(dir);
+  for (const rel of files) {
+    const abs = join(dir, rel);
+    const st = lstatSync(abs);
+    hash.update(`F:${rel}:${st.size}:`);
+    if (st.size <= 512 * 1024) {
+      hash.update(readFileSync(abs));
+    } else {
+      hash.update(`${st.mtimeMs}`);
+    }
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
+function chmodRecursive(dir: string, dirMode: number, fileMode: number): void {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const abs = join(dir, entry.name);
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      chmodRecursive(abs, dirMode, fileMode);
+      try { chmodSync(abs, dirMode); } catch {}
+    } else if (st.isFile()) {
+      try { chmodSync(abs, fileMode); } catch {}
+    }
+  }
+  try { chmodSync(dir, dirMode); } catch {}
+}
+
+export interface ReadOnlyInspectionSnapshot {
+  snapshotDir: string;
+  initialFingerprint: string;
+  copiedFiles: number;
+  verifyUnchanged: () => { unchanged: boolean; currentFingerprint: string };
+  cleanup: () => void;
+}
+
+/**
+ * Create a physically isolated, **non-git** read-only snapshot of `sourceDir`.
+ *
+ * - Contains ZERO `.git` metadata/refs (eliminates git-worktree shared-ref writes).
+ * - Applies `0o444` (files) / `0o555` (directories) read-only OS permissions.
+ * - Allows deterministic before/after SHA-256 verification even while Slot 1
+ *   mutates `sourceDir` concurrently!
+ */
+export async function createReadOnlyInspectionSnapshot(opts: {
+  sourceDir: string;
+  snapshotParentDir?: string;
+  generation: string;
+  maxFiles?: number;
+  maxFileBytes?: number;
+}): Promise<ReadOnlyInspectionSnapshot> {
+  const parent = opts.snapshotParentDir ?? join(tmpdir(), "anet-studio-ro-snapshots");
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const genTag = opts.generation.replace(/[^a-z0-9]/gi, "").slice(0, 6) || "gen0";
+  const snapshotDir = join(parent, `ro-g${genTag}-${randomBytes(4).toString("hex")}`);
+  mkdirSync(snapshotDir, { recursive: true, mode: 0o700 });
+
+  const maxFiles = opts.maxFiles ?? 500;
+  const maxFileBytes = opts.maxFileBytes ?? 2 * 1024 * 1024;
+  let copiedFiles = 0;
+
+  try {
+    let relFiles: string[] = [];
+    const lsRes = await runGitCapture(opts.sourceDir, ["ls-files", "-co", "--exclude-standard", "-z"]);
+    if (lsRes.ok) {
+      relFiles = lsRes.stdout
+        .split("\0")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && !s.startsWith(".git/") && s !== ".git");
+    } else {
+      relFiles = walkFilesSorted(opts.sourceDir).filter((r) => !r.startsWith("node_modules/"));
+    }
+
+    for (const rel of relFiles) {
+      if (copiedFiles >= maxFiles) break;
+      if (rel.includes("..") || rel.startsWith("/")) continue;
+      const srcAbs = join(opts.sourceDir, rel);
+      let st;
+      try {
+        st = lstatSync(srcAbs);
+      } catch {
+        continue;
+      }
+      if (!st.isFile() || st.isSymbolicLink() || st.size > maxFileBytes) continue;
+      const dstAbs = join(snapshotDir, rel);
+      mkdirSync(dirname(dstAbs), { recursive: true, mode: 0o700 });
+      copyFileSync(srcAbs, dstAbs);
+      copiedFiles++;
+    }
+
+    const initialFingerprint = captureDirectoryFingerprint(snapshotDir);
+    if (process.platform !== "win32") {
+      chmodRecursive(snapshotDir, 0o555, 0o444);
+    }
+
+    return {
+      snapshotDir,
+      initialFingerprint,
+      copiedFiles,
+      verifyUnchanged() {
+        const currentFingerprint = captureDirectoryFingerprint(snapshotDir);
+        return {
+          unchanged: currentFingerprint === initialFingerprint,
+          currentFingerprint,
+        };
+      },
+      cleanup() {
+        try {
+          if (existsSync(snapshotDir)) {
+            if (process.platform !== "win32") {
+              chmodRecursive(snapshotDir, 0o700, 0o600);
+            }
+            rmSync(snapshotDir, { recursive: true, force: true });
+          }
+        } catch {
+          /* best effort cleanup of temp snapshot */
+        }
+      },
+    };
+  } catch (err) {
+    try {
+      if (existsSync(snapshotDir)) {
+        if (process.platform !== "win32") chmodRecursive(snapshotDir, 0o700, 0o600);
+        rmSync(snapshotDir, { recursive: true, force: true });
+      }
+    } catch {}
+    throw err;
+  }
+}
+
+// ── P0-4: Durable Deliverable Handoff & Owned-Only Worktree Cleanup ─────────
+
+export interface OwnedStudioWorktree extends PreparedGitWorktree {
+  ownerGeneration: string;
+  slot: number;
+  taskId: string;
+}
+
+export interface HandoffFileRecord {
+  relativePath: string;
+  storedPath: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface WorktreeHandoffManifest {
+  version: 1;
+  taskId: string;
+  slot: number;
+  ownerGeneration: string;
+  branch: string;
+  baseCommit: string;
+  headCommit: string;
+  createdAt: string;
+  commitsAhead: string[];
+  bundleFile?: HandoffFileRecord;
+  patchFile?: HandoffFileRecord;
+  untrackedFiles: HandoffFileRecord[];
+  attachmentSummary?: {
+    uploaded: number;
+    localOnly: number;
+    failed: number;
+  };
+}
+
+export interface WorktreeHandoffInput {
+  taskId: string;
+  slot: number;
+  ownerGeneration: string;
+  worktree: OwnedStudioWorktree;
+  replyText: string;
+  handoffDir: string;
+}
+
+export interface WorktreeHandoffResult {
+  ok: boolean;
+  replyText?: string;
+  manifestPath?: string;
+  manifest?: WorktreeHandoffManifest;
+  error?: string;
+}
+
+function sha256File(filePath: string): { bytes: number; sha256: string } {
+  const buf = readFileSync(filePath);
+  return {
+    bytes: buf.byteLength,
+    sha256: createHash("sha256").update(buf).digest("hex"),
+  };
+}
+
+/**
+ * Durably persist commits (git bundle), uncommitted tracked diff (patch), and
+ * untracked files from a Slot 2+ worktree BEFORE cleanup, then read back and
+ * verify every SHA-256 checksum!
+ */
+export async function persistWorktreeDeliverables(opts: {
+  taskId: string;
+  slot: number;
+  ownerGeneration: string;
+  worktree: OwnedStudioWorktree;
+  handoffDir: string;
+}): Promise<WorktreeHandoffResult> {
+  const { taskId, slot, ownerGeneration, worktree, handoffDir } = opts;
+  try {
+    mkdirSync(handoffDir, { recursive: true, mode: 0o700 });
+    const headRes = await runGitCapture(worktree.worktreePath, ["rev-parse", "--verify", "HEAD"]);
+    if (!headRes.ok || !headRes.stdout.trim()) {
+      return { ok: false, error: `failed to resolve HEAD in worktree: ${headRes.stderr}` };
+    }
+    const headCommit = headRes.stdout.trim();
+
+    const commitsAheadRes = await runGitCapture(worktree.worktreePath, [
+      "rev-list",
+      `${worktree.baseCommit}..${headCommit}`,
+    ]);
+    const commitsAhead = commitsAheadRes.ok
+      ? commitsAheadRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+      : [];
+
+    let bundleFile: HandoffFileRecord | undefined;
+    if (commitsAhead.length > 0) {
+      const bundlePath = join(handoffDir, "commits.bundle");
+      const bundleRes = await runGitCapture(worktree.worktreePath, [
+        "bundle",
+        "create",
+        bundlePath,
+        `${worktree.baseCommit}..HEAD`,
+      ]);
+      if (!bundleRes.ok || !existsSync(bundlePath)) {
+        return { ok: false, error: `git bundle create failed: ${bundleRes.stderr}` };
+      }
+      const digest = sha256File(bundlePath);
+      bundleFile = {
+        relativePath: "commits.bundle",
+        storedPath: bundlePath,
+        bytes: digest.bytes,
+        sha256: digest.sha256,
+      };
+    }
+
+    let patchFile: HandoffFileRecord | undefined;
+    const diffRes = await runGitCapture(worktree.worktreePath, ["diff", "--binary", "HEAD"]);
+    if (!diffRes.ok) {
+      return { ok: false, error: `git diff HEAD failed: ${diffRes.stderr}` };
+    }
+    if (diffRes.stdout.length > 0) {
+      const patchPath = join(handoffDir, "working-tree.patch");
+      writeFileSync(patchPath, diffRes.stdout, { encoding: "utf8", mode: 0o600 });
+      const digest = sha256File(patchPath);
+      patchFile = {
+        relativePath: "working-tree.patch",
+        storedPath: patchPath,
+        bytes: digest.bytes,
+        sha256: digest.sha256,
+      };
+    }
+
+    const untrackedFiles: HandoffFileRecord[] = [];
+    const untrackedRes = await runGitCapture(worktree.worktreePath, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    if (!untrackedRes.ok) {
+      return { ok: false, error: `git ls-files --others failed: ${untrackedRes.stderr}` };
+    }
+    const untrackedList = untrackedRes.stdout.split("\0").filter(Boolean);
+    for (const rel of untrackedList) {
+      if (rel.includes("..") || rel.startsWith("/") || rel === ".git" || rel.startsWith(".git/")) continue;
+      const srcAbs = join(worktree.worktreePath, rel);
+      let st;
+      try {
+        st = lstatSync(srcAbs);
+      } catch {
+        continue;
+      }
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      const dstAbs = join(handoffDir, "untracked", rel);
+      mkdirSync(dirname(dstAbs), { recursive: true, mode: 0o700 });
+      copyFileSync(srcAbs, dstAbs);
+      const digest = sha256File(dstAbs);
+      untrackedFiles.push({
+        relativePath: rel,
+        storedPath: dstAbs,
+        bytes: digest.bytes,
+        sha256: digest.sha256,
+      });
+    }
+
+    const manifest: WorktreeHandoffManifest = {
+      version: 1,
+      taskId,
+      slot,
+      ownerGeneration,
+      branch: worktree.branch,
+      baseCommit: worktree.baseCommit,
+      headCommit,
+      createdAt: new Date().toISOString(),
+      commitsAhead,
+      ...(bundleFile ? { bundleFile } : {}),
+      ...(patchFile ? { patchFile } : {}),
+      untrackedFiles,
+    };
+
+    const manifestPath = join(handoffDir, "manifest.json");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { encoding: "utf8", mode: 0o600 });
+
+    const verified = verifyWorktreeHandoffManifest(manifestPath);
+    if (!verified.ok) {
+      return { ok: false, error: `handoff read-back verification failed: ${verified.error}` };
+    }
+    return { ok: true, manifestPath, manifest };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+/** Read back and verify every artifact recorded in a `WorktreeHandoffManifest`. */
+export function verifyWorktreeHandoffManifest(
+  manifestPath: string,
+): { ok: true; manifest: WorktreeHandoffManifest } | { ok: false; error: string } {
+  try {
+    if (!existsSync(manifestPath)) return { ok: false, error: "manifest_missing" };
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as WorktreeHandoffManifest;
+    if (!parsed || parsed.version !== 1 || !parsed.taskId || !parsed.branch) {
+      return { ok: false, error: "manifest_malformed" };
+    }
+    const records: HandoffFileRecord[] = [
+      ...(parsed.bundleFile ? [parsed.bundleFile] : []),
+      ...(parsed.patchFile ? [parsed.patchFile] : []),
+      ...(Array.isArray(parsed.untrackedFiles) ? parsed.untrackedFiles : []),
+    ];
+    for (const rec of records) {
+      if (!existsSync(rec.storedPath)) return { ok: false, error: `artifact_missing:${rec.relativePath}` };
+      const st = statSync(rec.storedPath);
+      if (st.size !== rec.bytes) return { ok: false, error: `artifact_size_mismatch:${rec.relativePath}` };
+      const actual = sha256File(rec.storedPath);
+      if (actual.sha256 !== rec.sha256) return { ok: false, error: `artifact_sha256_mismatch:${rec.relativePath}` };
+    }
+    return { ok: true, manifest: parsed };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+export interface OwnedWorktreeCleanupResult {
+  ok: boolean;
+  worktreeRemoved: boolean;
+  branchDeleted: boolean;
+  errors: string[];
+}
+
+function realpathSafe(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+/**
+ * Clean up ONLY the exact worktree directory and temporary branch explicitly
+ * owned by `expectedGeneration`. NEVER runs repo-wide `git worktree prune`!
+ */
+export async function cleanupOwnedStudioWorktree(
+  wt: OwnedStudioWorktree,
+  opts: { expectedGeneration: string; deleteBranch?: boolean },
+): Promise<OwnedWorktreeCleanupResult> {
+  const errors: string[] = [];
+  if (wt.ownerGeneration !== opts.expectedGeneration) {
+    return {
+      ok: false,
+      worktreeRemoved: false,
+      branchDeleted: false,
+      errors: [`ownership_mismatch: expected=${opts.expectedGeneration} actual=${wt.ownerGeneration}`],
+    };
+  }
+
+  let worktreeRemoved = false;
+  let branchDeleted = false;
+
+  const listRes = await runGitCapture(wt.sourceRepo, ["worktree", "list", "--porcelain"]);
+  const targetReal = realpathSafe(wt.worktreePath);
+  const sourceReal = realpathSafe(wt.sourceRepo);
+  if (targetReal === sourceReal) {
+    return {
+      ok: false,
+      worktreeRemoved: false,
+      branchDeleted: false,
+      errors: ["refusing_to_remove_source_repo"],
+    };
+  }
+
+  let registered = false;
+  if (listRes.ok) {
+    for (const line of listRes.stdout.split(/\r?\n/)) {
+      if (line.startsWith("worktree ")) {
+        const listedPath = line.slice("worktree ".length).trim();
+        if (realpathSafe(listedPath) === targetReal) {
+          registered = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (registered) {
+    const rmRes = await runGitCapture(wt.sourceRepo, ["worktree", "remove", "--force", "--", wt.worktreePath]);
+    if (rmRes.ok && !existsSync(wt.worktreePath)) {
+      worktreeRemoved = true;
+    } else {
+      errors.push(`worktree_remove_failed: ${rmRes.stderr.trim() || "still_exists"}`);
+    }
+  } else if (!existsSync(wt.worktreePath)) {
+    worktreeRemoved = true;
+  } else {
+    // Only remove the exact generation-stamped path if it is unlinked from git worktree metadata.
+    const genTag = wt.ownerGeneration.replace(/[^a-z0-9]/gi, "").slice(0, 6);
+    if (genTag && wt.worktreePath.includes(`-g${genTag}-`)) {
+      try {
+        rmSync(wt.worktreePath, { recursive: true, force: true });
+        worktreeRemoved = !existsSync(wt.worktreePath);
+      } catch (e: any) {
+        errors.push(`owned_dir_rm_failed: ${String(e?.message || e)}`);
+      }
+    } else {
+      errors.push("unregistered_worktree_without_generation_marker");
+    }
+  }
+
+  if (opts.deleteBranch === false) {
+    branchDeleted = true;
+  } else {
+    const brRes = await runGitCapture(wt.sourceRepo, ["branch", "-D", "--", wt.branch]);
+    if (brRes.ok) {
+      branchDeleted = true;
+    } else {
+      const check = await runGitCapture(wt.sourceRepo, ["show-ref", "--verify", "--quiet", `refs/heads/${wt.branch}`]);
+      if (!check.ok) {
+        branchDeleted = true;
+      } else {
+        errors.push(`branch_delete_failed: ${brRes.stderr.trim() || wt.branch}`);
+      }
+    }
+  }
+
+  return {
+    ok: worktreeRemoved && branchDeleted && errors.length === 0,
+    worktreeRemoved,
+    branchDeleted,
+    errors,
+  };
+}
+
+// ── P0-3: Graceful Drain Helper (Promise.allSettled, never cut short) ───────
+
+/**
+ * Drain in-flight dispatches cleanly during node shutdown/restart:
+ * 1. Immediately stops accepting new dispatches;
+ * 2. Awaits EVERY in-flight promise via `Promise.allSettled` in a loop (so a
+ *    single rejected dispatch NEVER terminates draining prematurely!) up to `hardCapMs`.
+ */
+export async function drainStudioDispatches(params: {
+  stopAccepting: () => void;
+  getPending: () => Iterable<Promise<unknown>>;
+  hardCapMs?: number;
+}): Promise<{ drained: boolean; elapsedMs: number; settledCount: number; rejectedCount: number }> {
+  params.stopAccepting();
+  const hardCapMs = params.hardCapMs ?? 60_000;
+  const startedAt = Date.now();
+  const observed = new Set<Promise<unknown>>();
+  let settledCount = 0;
+  let rejectedCount = 0;
+
+  while (true) {
+    const batch = [...params.getPending()].filter((p) => !observed.has(p));
+    if (batch.length === 0) {
+      return {
+        drained: true,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        settledCount,
+        rejectedCount,
+      };
+    }
+    for (const p of batch) observed.add(p);
+
+    const remainingMs = hardCapMs - (Date.now() - startedAt);
+    if (remainingMs <= 0) {
+      return {
+        drained: false,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        settledCount,
+        rejectedCount,
+      };
+    }
+
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const results = await Promise.race([
+      Promise.allSettled(batch),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(null);
+        }, remainingMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (timedOut || results === null) {
+      return {
+        drained: false,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        settledCount,
+        rejectedCount,
+      };
+    }
+    for (const r of results) {
+      settledCount++;
+      if (r.status === "rejected") rejectedCount++;
+    }
+  }
+}
+
+// ── Verifier Contract (P0-5: Independent Session + Concrete Evidence) ───────
+
+export interface VerifierEvidence {
+  diffChecked: boolean;
+  testsRun: string[];
+  acceptanceChecked: string[];
 }
 
 export interface VerifierInspectionInput {
   taskId: string;
   slot: number;
   round: number;
+  /** Isolated read-only non-git snapshot directory (NEVER the live writable worktree). */
   workDir: string;
+  /** Read-only ACP permission policy enforced on the verifier runtime. */
+  readOnlyPermissions: AcpPermissionPolicy;
+  /** Credential-free environment for spawning the verifier runtime. */
+  readOnlyEnv: NodeJS.ProcessEnv;
   taskPrompt: string;
   workerReply: string;
+  workerSessionId?: string;
   acceptanceCriteria?: readonly string[];
   ledger: RenderedSlotLedger;
   evidence: WorktreeEvidenceSnapshot;
+  knownSecrets?: readonly (string | undefined | null)[];
   signal?: AbortSignal;
 }
 
@@ -606,10 +1546,37 @@ export interface VerifierVerdict {
   issues: string[];
   summary: string;
   sessionId?: string;
+  evidence?: VerifierEvidence;
 }
+
+export interface OwnerSteerInput {
+  taskId: string;
+  inboxId?: string;
+  from: string;
+  prompt: string;
+  activePrimaryTaskId: string;
+  activePrimarySessionId?: string;
+  ledger: RenderedSlotLedger;
+  signal?: AbortSignal;
+}
+
+export type OwnerSteerResult =
+  | {
+      steered: true;
+      confirmedAtMs: number;
+      replyText: string;
+      failed?: boolean;
+      sessionId?: string;
+    }
+  | {
+      steered: false;
+      reason: string;
+    };
 
 export interface WorkerExecutionInput {
   taskId: string;
+  inboxId?: string;
+  deliveryId: string;
   from: string;
   slot: number;
   lane: "owner_priority" | "parallel_write";
@@ -622,21 +1589,26 @@ export interface WorkerExecutionInput {
   repairRound: number;
   verifierIssues?: readonly string[];
   previousDraft?: string;
-  steerActivePrimary?: boolean;
   signal?: AbortSignal;
+  /** Called by runtime once the primary session turn is genuinely active and steer-bindable. */
+  onPrimaryTurnBound?: (info: { sessionId?: string }) => void;
 }
 
 export interface WorkerExecutionResult {
   replyText: string;
   failed?: boolean;
-  steered?: boolean;
   sessionId?: string;
 }
 
 export interface ReadOnlyConsultInput {
   taskId: string;
+  inboxId?: string;
+  deliveryId: string;
   from: string;
+  /** Isolated read-only non-git snapshot directory. */
   workDir: string;
+  readOnlyPermissions: AcpPermissionPolicy;
+  readOnlyEnv: NodeJS.ProcessEnv;
   prompt: string;
   ledger: RenderedSlotLedger;
   signal: AbortSignal;
@@ -657,7 +1629,14 @@ export interface StudioTaskRequest {
   from: string;
   text: string;
   message?: InboxDispatchMessage;
+  /** True ONLY when Hub-authenticated sender is verified as this node's owner. */
+  authenticatedNodeOwner?: boolean;
+  /** Hub `/health` capability flag for `isTrustedInboundLocalOwnerMessage` when `message` is supplied. */
+  hubSupportsSenderIsNodeOwner?: boolean;
+  /** True for authenticated Dashboard user traffic (may be non-owner). */
   interactiveDashboardTask?: boolean;
+  /** True for terminal peer reply deliveries (`replyExpected === false`), exempt from 8/2 ordinary peer cap. */
+  terminalReply?: boolean;
   readOnly?: boolean;
   scopes?: readonly string[];
   branchLock?: string;
@@ -674,13 +1653,23 @@ export interface StudioTaskOutcome {
   lane: StudioLane;
   workerSlot: number | null;
   steered?: boolean;
+  steerConfirmMs?: number;
   queued: boolean;
   queueWaitMs: number;
   waitReason?: StudioWaitReason;
   replyText: string;
   failed: boolean;
   skipped?: boolean;
+  /** True when the task was refused or studio was closed before durable acceptance (must NOT ACK terminal replies). */
+  notAccepted?: boolean;
+  /** True when Hub already granted start before local close/abort (never report `not_started`). */
+  grantedBeforeCancel?: boolean;
+  /** True when failure is a pre-start queue refusal/timeout/early-close eligible for Hub retry/transfer. */
+  preStartFailure?: boolean;
   worktreeBranch?: string;
+  handoffManifestPath?: string;
+  preservedWorktreePath?: string;
+  cleanupAlert?: string;
   ledgerBytesInjected?: number;
   verification?: StudioVerificationReport;
 }
@@ -689,31 +1678,48 @@ export interface MultiSessionStudioOptions {
   nodeAlias: string;
   nodeId?: string | null;
   networkId?: () => string;
+  /** Stable per-process generation ID bound into start grants & worktree ownership. */
+  processGeneration?: string;
   sourceDir: string;
   /** Optional parent directory outside `sourceDir` for Slot 2+ temporary git worktrees. */
   worktreeParentDir?: string;
+  /** Optional durable directory for Slot 2+ handoff bundles/patches/untracked manifests before cleanup. */
+  handoffBaseDir?: string;
+  /** Optional parent directory for temporary read-only non-git inspection snapshots. */
+  readOnlySnapshotParentDir?: string;
   baseBranch?: string;
   workdirEnv?: WorkdirEnv;
   config: MultiSessionStudioConfig;
   knownSecrets?: readonly (string | undefined | null)[];
-  /** Execute or steer on Slot 1 (primary long-lived session in `sourceDir`). */
+  /** Override 90s consult timeout (test seam). */
+  readOnlyConsultTimeoutMs?: number;
+  /** Max time to wait for a cancelled consult runner to exit cleanly before returning. */
+  consultCancelGraceMs?: number;
+  /** Execute on Slot 1 (primary long-lived session in `sourceDir`). */
   runPrimaryWorker: (input: WorkerExecutionInput) => Promise<WorkerExecutionResult>;
+  /** Optional real runtime steer handler for Hub-verified owner when Slot 1 has an active turn. */
+  steerActivePrimary?: (input: OwnerSteerInput) => Promise<OwnerSteerResult>;
   /** Execute on Slot 2..N in an isolated `git worktree` using a fresh short session. */
   runEphemeralWorker: (input: WorkerExecutionInput) => Promise<WorkerExecutionResult>;
   /** Execute a fresh read-only Verifier short session (required when `enableVerifierGate: true`). */
   runVerifier?: (input: VerifierInspectionInput) => Promise<VerifierVerdict>;
   /** Execute a 90s read-only consultation short session on `readonly_fast` lane. */
   runReadOnlyConsult?: (input: ReadOnlyConsultInput) => Promise<{ replyText: string; sessionId?: string }>;
+  /** Optional custom handoff hook (e.g. upload outbound attachments from Slot 2 worktree) executed BEFORE cleanup. */
+  handoffWorktreeDeliverables?: (input: WorktreeHandoffInput) => Promise<WorktreeHandoffResult>;
+  /** Optional alert sink for partial worktree creation or cleanup failures (never silently swallowed). */
+  onCleanupAlert?: (alert: { taskId: string; slot: number; phase: "prepare" | "handoff" | "cleanup"; detail: string }) => void;
   /** Optional Hub task lookup enabling `#6504` `/进度 <taskId>` / `/anet-status <taskId>` fast queries. */
   lookupHubTask?: (taskId: string) => Promise<Parameters<typeof readProgress>[0]["query"]>;
-  /** Optional `#6502` Hub start-grant / inbox-pending check before starting a queued task. */
-  shouldStartQueued?: (task: { taskId: string; inboxId?: string; from: string }) => Promise<QueueDecision>;
+  /** Optional `#6502` Hub start-grant check receiving full `(networkId, nodeId, taskId, inboxId, ticket, processGeneration)` binding. */
+  shouldStartQueued?: (binding: StartGrantBinding) => Promise<QueueDecision>;
 }
 
 interface WaitingQueueEntry {
   taskId: string;
   inboxId?: string;
   from: string;
+  ticket: string;
   terminalReply?: boolean;
   followUpAnswer?: boolean;
   interactiveDashboardTask?: boolean;
@@ -721,8 +1727,14 @@ interface WaitingQueueEntry {
   request: StudioTaskRequest;
   locks: TaskScopeLockSet;
   enqueuedAt: number;
+  budgetMs: number;
+  hardDeadlineAt: number;
   waitReason: StudioWaitReason;
   conflictingSlot?: number;
+  phase: "queued" | "checking" | "granted" | "settled";
+  timedOut: boolean;
+  aborted: boolean;
+  reservedSlot?: number;
   queueWatch?: ReturnType<typeof watchCodexQueue>;
   timeoutTimer?: ReturnType<typeof setTimeout>;
   abortCleanup?: () => void;
@@ -741,7 +1753,13 @@ export function createSideThreadEphemeralRunner(opts: {
   anchorTurnId: string;
   timeoutMs?: number;
 }) {
-  return async function runShortSideThread(prompt: string): Promise<{ text: string; sideThreadId: string }> {
+  return async function runShortSideThread(
+    prompt: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; sideThreadId: string }> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("ephemeral side-thread aborted");
+    }
     const reqKey = `studio-${randomUUID()}`;
     const created = await opts.service.create({
       requestKey: reqKey,
@@ -758,6 +1776,10 @@ export function createSideThreadEphemeralRunner(opts: {
       });
       let current = started;
       while (current.state === "starting" || current.state === "running") {
+        if (signal?.aborted) {
+          await opts.service.cancel(created.id).catch(() => {});
+          throw signal.reason instanceof Error ? signal.reason : new Error("ephemeral side-thread aborted");
+        }
         if (Date.now() >= deadline) {
           await opts.service.cancel(created.id).catch(() => {});
           throw new Error("ephemeral side-thread timed out");
@@ -783,72 +1805,144 @@ export function createSideThreadEphemeralRunner(opts: {
 }
 
 function defaultVerifierPrompt(input: VerifierInspectionInput): string {
+  const secrets = input.knownSecrets ?? [];
+  const scrub = (s: string, cap: number) => redactStudioText(truncateUtf8ToBytes(s, cap), secrets);
   const checklist = input.acceptanceCriteria?.length
-    ? input.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join("\n")
-    : "(verify task prompt completion, zero regressions, and clean diff)";
+    ? input.acceptanceCriteria.map((c, i) => `${i + 1}. ${scrub(c, 256)}`).join("\n")
+    : "(verify task prompt completion, zero regressions, and clean baseline-to-artifact diff)";
   return [
     input.ledger.text,
     "",
     `[Independent Read-Only Verifier Gate | round=${input.round}]`,
-    "Inspect the worker draft and git diff below strictly in READ-ONLY mode (zero file writes).",
+    "Inspect the worker draft and baseline-to-artifact diff below strictly in READ-ONLY mode (zero file writes, zero external side effects).",
     `Acceptance Checklist:\n${checklist}`,
-    `Git Status:\n${input.evidence.statusPorcelain || "(clean)"}`,
-    `Git Diff Stat:\n${input.evidence.diffStat || "(no diff against HEAD)"}`,
-    `Git Diff Excerpt:\n${input.evidence.diffPatchExcerpt || "(empty)"}`,
-    `Task Prompt:\n${truncateUtf8ToBytes(input.taskPrompt, 2_048)}`,
-    `Worker Draft Reply:\n${truncateUtf8ToBytes(input.workerReply, 2_048)}`,
+    `Git Status:\n${scrub(input.evidence.statusPorcelain || "(clean)", 2_048)}`,
+    `Git Diff Stat:\n${scrub(input.evidence.diffStat || "(no diff against baseline)", 2_048)}`,
+    `Baseline-to-Artifact Diff Excerpt:\n${scrub(input.evidence.baselineToArtifactDiff || input.evidence.diffPatchExcerpt || "(empty)", 8_192)}`,
+    `Task Prompt:\n${scrub(input.taskPrompt, 2_048)}`,
+    `Worker Draft Reply:\n${scrub(input.workerReply, 2_048)}`,
     "",
-    'Respond with JSON: {"passed": boolean, "issues": string[], "summary": string}',
+    'Respond STRICTLY with JSON (missing/empty evidence fails closed): {"passed": boolean, "issues": string[], "summary": string, "evidence": {"diff_checked": true, "tests_run": string[], "acceptance_checked": string[]}}',
   ].join("\n");
 }
 
+function normalizeEvidenceList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    .map((x) => x.trim());
+}
+
+function hasSufficientVerifierEvidence(ev: VerifierEvidence | undefined): boolean {
+  if (!ev) return false;
+  if (ev.diffChecked !== true) return false;
+  return ev.testsRun.length > 0 || ev.acceptanceChecked.length > 0;
+}
+
+/**
+ * Strictly parse structured verifier JSON output.
+ * Fail-closed: `passed: true` is ONLY accepted when `issues` is empty AND
+ * `evidence.diff_checked === true` AND at least one concrete test or acceptance
+ * verification evidence item is reported!
+ */
 export function parseVerifierJsonReply(raw: string): VerifierVerdict {
   const trimmed = raw.trim();
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed)?.[1]?.trim() ?? trimmed;
-  const braceStart = fenced.indexOf("{");
-  const braceEnd = fenced.lastIndexOf("}");
-  if (braceStart >= 0 && braceEnd > braceStart) {
-    try {
-      const parsed = JSON.parse(fenced.slice(braceStart, braceEnd + 1)) as Record<string, unknown>;
-      if (typeof parsed.passed === "boolean") {
-        const issues = Array.isArray(parsed.issues)
-          ? parsed.issues.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-          : [];
-        const summary = typeof parsed.summary === "string" && parsed.summary.trim()
-          ? parsed.summary.trim()
-          : parsed.passed
-            ? "verifier approved"
-            : (issues[0] ?? "verifier rejected draft");
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed)?.[1]?.trim() ?? trimmed;
+  if (!fenced.startsWith("{") || !fenced.endsWith("}")) {
+    return {
+      passed: false,
+      issues: ["verifier_format_invalid: response must be strict JSON object"],
+      summary: "unparseable verifier response",
+    };
+  }
+  try {
+    const parsed = JSON.parse(fenced) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.passed !== "boolean") {
+      return {
+        passed: false,
+        issues: ["verifier_format_invalid: missing boolean passed field"],
+        summary: "invalid verifier verdict",
+      };
+    }
+    const issues = normalizeEvidenceList(parsed.issues);
+    const summary = typeof parsed.summary === "string" && parsed.summary.trim()
+      ? parsed.summary.trim()
+      : parsed.passed
+        ? "verifier approved"
+        : (issues[0] ?? "verifier rejected draft");
+
+    const rawEv = parsed.evidence && typeof parsed.evidence === "object" && !Array.isArray(parsed.evidence)
+      ? (parsed.evidence as Record<string, unknown>)
+      : null;
+    const evidence: VerifierEvidence | undefined = rawEv
+      ? {
+          diffChecked: rawEv.diff_checked === true || rawEv.diffChecked === true,
+          testsRun: normalizeEvidenceList(rawEv.tests_run ?? rawEv.testsRun ?? rawEv.checks),
+          acceptanceChecked: normalizeEvidenceList(rawEv.acceptance_checked ?? rawEv.acceptanceChecked),
+        }
+      : undefined;
+
+    if (parsed.passed) {
+      if (issues.length > 0) {
         return {
-          passed: parsed.passed && issues.length === 0,
-          issues: parsed.passed ? issues : (issues.length > 0 ? issues : [summary]),
+          passed: false,
+          issues,
           summary,
+          ...(evidence ? { evidence } : {}),
         };
       }
-    } catch {}
+      if (!hasSufficientVerifierEvidence(evidence)) {
+        return {
+          passed: false,
+          issues: ["verifier_insufficient_evidence: passed=true requires diff_checked=true and concrete tests_run or acceptance_checked"],
+          summary: "verifier rejected: insufficient evidence",
+          ...(evidence ? { evidence } : {}),
+        };
+      }
+      return {
+        passed: true,
+        issues: [],
+        summary,
+        evidence,
+      };
+    }
+
+    return {
+      passed: false,
+      issues: issues.length > 0 ? issues : [summary],
+      summary,
+      ...(evidence ? { evidence } : {}),
+    };
+  } catch {
+    return {
+      passed: false,
+      issues: ["verifier_format_invalid: JSON parse failed"],
+      summary: "unparseable verifier response",
+    };
   }
-  return {
-    passed: false,
-    issues: ["verifier did not return a valid structured pass verdict"],
-    summary: "unparseable verifier response",
-  };
 }
 
 export { defaultVerifierPrompt };
 
 export class MultiSessionStudio {
+  readonly processGeneration: string;
   private readonly ledger: ActiveSlotLedger;
   private readonly activeLocks = new Map<number, TaskScopeLockSet>();
   private readonly waitingQueue: WaitingQueueEntry[] = [];
   private readonly queueTurns = new QueueTurns();
+  private readonly activeConsultControllers = new Set<AbortController>();
+  private readonly inFlightChecks = new Set<WaitingQueueEntry>();
+  private activePrimarySteerTarget: { taskId: string; sessionId?: string; scopes: string[]; branch: string } | null = null;
   private checkingEntry?: WaitingQueueEntry;
   private drainingQueue = false;
   private drainDirty = false;
   private queueDeferTimer?: ReturnType<typeof setTimeout>;
+  private acceptingNew = true;
   private closed = false;
   private maxObservedLedgerBytes = 0;
 
   constructor(private readonly opts: MultiSessionStudioOptions) {
+    this.processGeneration = opts.processGeneration ?? randomUUID();
     const cappedBytes = Math.min(
       MULTI_SESSION_HARD_MAX_LEDGER_BYTES,
       Math.max(MULTI_SESSION_MIN_LEDGER_BYTES, opts.config.maxLedgerBytes),
@@ -868,6 +1962,11 @@ export class MultiSessionStudio {
     return this.maxObservedLedgerBytes;
   }
 
+  /** Stop accepting new admissions (used before graceful drain). */
+  stopAcceptingNew(): void {
+    this.acceptingNew = false;
+  }
+
   renderLedgerSnapshot(role: "worker" | "verifier" | "readonly_consult" = "worker", targetSlot?: number): RenderedSlotLedger {
     const rendered = this.ledger.render({ role, targetSlot });
     if (rendered.byteLength > this.maxObservedLedgerBytes) {
@@ -876,17 +1975,68 @@ export class MultiSessionStudio {
     return rendered;
   }
 
+  private emitStructuredNotStarted(
+    entry: WaitingQueueEntry,
+    preferredReason: WireQueueNotStartedReason,
+  ): { reason: WireQueueNotStartedReason; replyText: string } {
+    const elapsedMs = Math.max(0, Date.now() - entry.enqueuedAt);
+    // Align strictly with unmodified `server/src/task-queue-receipt.ts` (H 40-42):
+    // `reason: "timeout"` requires `elapsed_ms + 1000 >= budget_ms`; early close/abort
+    // before the budget uses non-empty valid `reason: "queue_full"` so Hub accepts it!
+    const effectiveReason: WireQueueNotStartedReason =
+      preferredReason === "timeout" && elapsedMs + 1000 < entry.budgetMs
+        ? "queue_full"
+        : preferredReason;
+    const wireElapsed =
+      effectiveReason === "timeout" ? Math.max(elapsedMs, entry.budgetMs) : elapsedMs;
+
+    entry.queueWatch?.close();
+    if (entry.request.onQueueReceipt) {
+      try {
+        void Promise.resolve(
+          entry.request.onQueueReceipt({
+            version: 1,
+            ticket: entry.ticket,
+            phase: "not_started",
+            elapsed_ms: wireElapsed,
+            budget_ms: entry.budgetMs,
+            reason: effectiveReason,
+            lane: "waiting_queue",
+            worker_slot: null,
+            subphase: "failed",
+            wait_reason: entry.waitReason,
+            ...(entry.conflictingSlot !== undefined ? { conflicting_slot: entry.conflictingSlot } : {}),
+          }),
+        ).catch(() => {});
+      } catch {
+        /* receipt reporting must never throw during settlement */
+      }
+    }
+    return {
+      reason: effectiveReason,
+      replyText: formatStudioNotStartedFailureText(entry.taskId, effectiveReason, entry.budgetMs),
+    };
+  }
+
   async close(): Promise<void> {
+    this.acceptingNew = false;
     this.closed = true;
     if (this.queueDeferTimer) {
       clearTimeout(this.queueDeferTimer);
       this.queueDeferTimer = undefined;
     }
+    // Abort all in-flight read-only consult sessions.
+    for (const ac of this.activeConsultControllers) {
+      try { ac.abort(new Error("studio_closed")); } catch {}
+    }
+    // Settle all waiting entries still in the queue (not currently mid-grant check).
     const drained = this.waitingQueue.splice(0, this.waitingQueue.length);
     for (const entry of drained) {
+      if (entry.phase !== "queued") continue;
+      entry.phase = "settled";
       if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
       entry.abortCleanup?.();
-      entry.queueWatch?.removed();
+      const { replyText } = this.emitStructuredNotStarted(entry, "queue_full");
       entry.resolve({
         taskId: entry.taskId,
         lane: "waiting_queue",
@@ -894,27 +2044,81 @@ export class MultiSessionStudio {
         queued: true,
         queueWaitMs: Math.max(0, Date.now() - entry.enqueuedAt),
         waitReason: entry.waitReason,
-        replyText: `multi-session studio 已关闭：任务 ${entry.taskId} 未开始执行`,
+        replyText,
         failed: true,
+        preStartFailure: true,
+        notAccepted: true,
       });
     }
   }
 
-  async dispatch(req: StudioTaskRequest): Promise<StudioTaskOutcome> {
-    if (this.closed) {
-      throw new Error("MultiSessionStudio is closed");
+  private resolveVerifiedOwner(req: StudioTaskRequest): boolean {
+    if (req.authenticatedNodeOwner === true) return true;
+    if (req.authenticatedNodeOwner === false) return false;
+    if (req.message) {
+      return isTrustedInboundLocalOwnerMessage(req.message, req.hubSupportsSenderIsNodeOwner === true);
     }
+    return false;
+  }
+
+  async dispatch(req: StudioTaskRequest): Promise<StudioTaskOutcome> {
+    if (this.closed || !this.acceptingNew) {
+      return {
+        taskId: req.taskId,
+        lane: "waiting_queue",
+        workerSlot: null,
+        queued: false,
+        queueWaitMs: 0,
+        replyText: formatStudioNotStartedFailureText(req.taskId, "queue_full", req.queueBudgetMs ?? MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS),
+        failed: true,
+        notAccepted: true,
+        preStartFailure: true,
+      };
+    }
+
     const meta = req.meta ?? (req.message ? parseInboxDispatchMeta(req.message) : null);
-    const isOwnerInteractive =
+    const verifiedOwner = this.resolveVerifiedOwner(req);
+    const isInteractiveDashboard =
       req.interactiveDashboardTask === true ||
       (req.message ? isInteractiveDashboardTask(req.message) : false);
 
-    // ── Lane 1: Authenticated Owner Priority Lane (0 queue delay -> Slot 1) ──
-    if (isOwnerInteractive) {
-      return this.executeOwnerPriority(req, meta);
+    // ── Lane 1: Verified Node Owner Active-Turn Steer (P0-2) ──
+    // ONLY when Hub-verified node owner AND Slot 1 has a real active steer-bindable
+    // turn AND runtime supplies a real `steerActivePrimary` callback!
+    if (verifiedOwner && this.activePrimarySteerTarget && this.opts.steerActivePrimary) {
+      const steerStartedAt = Date.now();
+      const target = this.activePrimarySteerTarget;
+      const rendered = this.recordLedgerRender({ role: "worker", targetSlot: 1 });
+      req.onStage?.({ stage: "thinking", detail: "lane=owner_priority · slot=1 · steer" });
+      const res = await this.opts.steerActivePrimary({
+        taskId: req.taskId,
+        inboxId: req.inboxId,
+        from: req.from,
+        prompt: req.text,
+        activePrimaryTaskId: target.taskId,
+        activePrimarySessionId: target.sessionId,
+        ledger: rendered,
+        signal: req.signal,
+      });
+      if (res.steered) {
+        return {
+          taskId: req.taskId,
+          lane: "owner_priority",
+          workerSlot: 1,
+          steered: true,
+          steerConfirmMs: Math.max(0, res.confirmedAtMs - steerStartedAt),
+          queued: false,
+          queueWaitMs: 0,
+          replyText: res.replyText,
+          failed: res.failed === true,
+          ledgerBytesInjected: rendered.byteLength,
+        };
+      }
+      // Runtime declined steer (e.g. turn ended right before steer) -> fall through
+      // cleanly to ordinary scope-checked admission & verifier gate!
     }
 
-    // ── Lane 2: Read-Only Fast Lane (#6504 `/进度` or 90s read-only consult) ──
+    // ── Lane 2: Read-Only Fast Lane (#6504 `/进度` or 90s credential-free snapshot consult) ──
     const progressTargetId = progressTarget({ type: "task", content: req.text });
     if (progressTargetId && this.opts.lookupHubTask && this.opts.nodeId && this.opts.networkId) {
       return this.executeScopedProgressFastPath(req, progressTargetId);
@@ -924,6 +2128,9 @@ export class MultiSessionStudio {
     }
 
     // ── Lane 3: Write Worker Pool (Slot 1..maxWriteWorkers) + Scope/Branch Mutex ──
+    // Non-owner authenticated Dashboard users AND owners without an active steer-bindable
+    // turn BOTH pass through full scope/branch conflict checks (including against Slot 2+!),
+    // deadlines, cancellation signals, and the Verifier Gate!
     const locks = extractTaskScopeLocks({
       text: req.text,
       scopes: req.scopes,
@@ -937,68 +2144,20 @@ export class MultiSessionStudio {
         slot: admission.claimedSlot,
         locks,
         req,
+        laneOverride: verifiedOwner && admission.claimedSlot === 1 ? "owner_priority" : "parallel_write",
         queued: false,
         queueWaitMs: 0,
       });
     }
 
     // ── Smooth Fallback to #6503 Bounded Waiting Queue + #4416 Queue Receipts ──
-    return this.enqueueWriteTask(req, locks, admission.waitReason, admission.conflictingSlot);
-  }
-
-  private async executeOwnerPriority(
-    req: StudioTaskRequest,
-    meta: Record<string, unknown> | null,
-  ): Promise<StudioTaskOutcome> {
-    const slot1Busy = this.activeLocks.has(1);
-    if (slot1Busy) {
-      // Steer straight into the active primary session with 0 waiting delay!
-      const rendered = this.recordLedgerRender({ role: "worker", targetSlot: 1 });
-      req.onStage?.({ stage: "thinking", detail: "lane=owner_priority · slot=1 · steer" });
-      const res = await this.opts.runPrimaryWorker({
-        taskId: req.taskId,
-        from: req.from,
-        slot: 1,
-        lane: "owner_priority",
-        workDir: this.opts.sourceDir,
-        ephemeralWorktree: false,
-        branch: "primary",
-        scopes: this.activeLocks.get(1)?.scopes ?? ["*"],
-        prompt: req.text,
-        ledger: rendered,
-        repairRound: 0,
-        steerActivePrimary: true,
-        signal: req.signal,
-      });
-      return {
-        taskId: req.taskId,
-        lane: "owner_priority",
-        workerSlot: 1,
-        steered: res.steered ?? true,
-        queued: false,
-        queueWaitMs: 0,
-        replyText: res.replyText,
-        failed: res.failed === true,
-        ledgerBytesInjected: rendered.byteLength,
-      };
-    }
-
-    const locks = extractTaskScopeLocks({
-      text: req.text,
-      scopes: req.scopes,
-      branchLock: req.branchLock,
-      meta,
-    });
-    this.claimSpecificSlot(1, locks, req, "owner_priority", this.opts.sourceDir, "primary", false);
-    return this.executeOnClaimedSlot({
-      slot: 1,
-      locks,
+    return this.enqueueWriteTask(
       req,
-      laneOverride: "owner_priority",
-      queued: false,
-      queueWaitMs: 0,
-      alreadyRegisteredInLedger: true,
-    });
+      locks,
+      admission.waitReason,
+      admission.conflictingSlot,
+      isInteractiveDashboard,
+    );
   }
 
   private async executeScopedProgressFastPath(
@@ -1042,31 +2201,62 @@ export class MultiSessionStudio {
     const ledger = this.recordLedgerRender({ role: "readonly_consult" });
     req.onStage?.({ stage: "thinking", detail: "lane=readonly_fast · slot=0 · 90s_consult" });
 
-    // Only enforce physical zero-write check when no concurrent Slot 1 writer is mutating `sourceDir`.
-    const checkSourceClean = !this.activeLocks.has(1);
-    const beforeEvidence = checkSourceClean ? await captureWorktreeEvidence(this.opts.sourceDir) : null;
+    // P0-5: ALWAYS run read-only consult on a credential-free non-git read-only snapshot,
+    // so integrity checking NEVER skips even when Slot 1 is busy mutating `sourceDir`!
+    const snapshot = await createReadOnlyInspectionSnapshot({
+      sourceDir: this.opts.sourceDir,
+      snapshotParentDir: this.opts.readOnlySnapshotParentDir,
+      generation: this.processGeneration,
+    });
+    const readOnlyEnv = buildReadOnlyChildEnv(process.env, this.opts.knownSecrets);
+    const deliveryId = `consult-${req.taskId}-${randomUUID().slice(0, 8)}`;
 
     const ac = new AbortController();
-    const onParentAbort = () => ac.abort(req.signal?.reason);
-    req.signal?.addEventListener("abort", onParentAbort, { once: true });
+    this.activeConsultControllers.add(ac);
+    const onParentAbort = () => ac.abort(req.signal?.reason ?? new Error("readonly_consult_aborted"));
+    if (req.signal?.aborted) {
+      onParentAbort();
+    } else {
+      req.signal?.addEventListener("abort", onParentAbort, { once: true });
+    }
+
+    const timeoutMs = this.opts.readOnlyConsultTimeoutMs ?? MULTI_SESSION_READONLY_TIMEOUT_MS;
+    const cancelGraceMs = this.opts.consultCancelGraceMs ?? MULTI_SESSION_DEFAULT_CONSULT_CANCEL_GRACE_MS;
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
       ac.abort(new Error("readonly_consult_timeout_90s"));
-    }, MULTI_SESSION_READONLY_TIMEOUT_MS);
+    }, timeoutMs);
+    timer.unref?.();
 
-    try {
-      const consultPromise = this.opts.runReadOnlyConsult({
+    const consultPromise = Promise.resolve().then(() =>
+      this.opts.runReadOnlyConsult!({
         taskId: req.taskId,
+        inboxId: req.inboxId,
+        deliveryId,
         from: req.from,
-        workDir: this.opts.sourceDir,
+        workDir: snapshot.snapshotDir,
+        readOnlyPermissions: READ_ONLY_ACP_PERMISSIONS,
+        readOnlyEnv,
         prompt: req.text,
         ledger,
         signal: ac.signal,
-      });
+      }),
+    );
+    // Prevent unhandled rejection when abort wins the race before runner finishes cancelling.
+    const settledRunner = consultPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    try {
       const res = await Promise.race([
         consultPromise,
         new Promise<never>((_, reject) => {
+          if (ac.signal.aborted) {
+            reject(ac.signal.reason ?? new Error("readonly_consult_aborted"));
+            return;
+          }
           ac.signal.addEventListener(
             "abort",
             () => reject(ac.signal.reason ?? new Error("readonly_consult_aborted")),
@@ -1075,20 +2265,18 @@ export class MultiSessionStudio {
         }),
       ]);
 
-      if (beforeEvidence?.isGitRepo && !this.activeLocks.has(1)) {
-        const afterEvidence = await captureWorktreeEvidence(this.opts.sourceDir);
-        if (afterEvidence.fingerprint !== beforeEvidence.fingerprint) {
-          return {
-            taskId: req.taskId,
-            lane: "readonly_fast",
-            workerSlot: 0,
-            queued: false,
-            queueWaitMs: 0,
-            replyText: "只读咨询通道检测到工作区写操作越界，已拒绝输出。",
-            failed: true,
-            ledgerBytesInjected: ledger.byteLength,
-          };
-        }
+      const integrity = snapshot.verifyUnchanged();
+      if (!integrity.unchanged) {
+        return {
+          taskId: req.taskId,
+          lane: "readonly_fast",
+          workerSlot: 0,
+          queued: false,
+          queueWaitMs: 0,
+          replyText: "只读咨询通道检测到只读快照写操作越界，已拒绝输出。",
+          failed: true,
+          ledgerBytesInjected: ledger.byteLength,
+        };
       }
 
       return {
@@ -1102,6 +2290,21 @@ export class MultiSessionStudio {
         ledgerBytesInjected: ledger.byteLength,
       };
     } catch (err: any) {
+      // P0-3: On timeout/abort, wait for the underlying runner/ACP process to honor
+      // abort and exit (bounded by `cancelGraceMs`) BEFORE releasing the slot!
+      if (!ac.signal.aborted) {
+        ac.abort(err);
+      }
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        settledRunner,
+        new Promise<void>((resolve) => {
+          graceTimer = setTimeout(resolve, cancelGraceMs);
+          graceTimer.unref?.();
+        }),
+      ]);
+      if (graceTimer) clearTimeout(graceTimer);
+
       const detail = timedOut ? "只读咨询超过 90 秒预算已终止" : String(err?.message || err);
       return {
         taskId: req.taskId,
@@ -1116,6 +2319,8 @@ export class MultiSessionStudio {
     } finally {
       clearTimeout(timer);
       req.signal?.removeEventListener("abort", onParentAbort);
+      this.activeConsultControllers.delete(ac);
+      snapshot.cleanup();
     }
   }
 
@@ -1132,37 +2337,12 @@ export class MultiSessionStudio {
     const maxSlots = this.opts.config.enabled ? this.opts.config.maxWriteWorkers : 1;
     for (let slot = 1; slot <= maxSlots; slot++) {
       if (!this.activeLocks.has(slot)) {
-        // Reserve lock synchronously before any async `prepareGitWorktree` await!
+        // Reserve lock synchronously before any async grant or `prepareGitWorktree` await!
         this.activeLocks.set(slot, incoming);
         return { claimedSlot: slot };
       }
     }
     return { claimedSlot: null, waitReason: "slots_full" };
-  }
-
-  private claimSpecificSlot(
-    slot: number,
-    locks: TaskScopeLockSet,
-    req: StudioTaskRequest,
-    lane: StudioLane,
-    workDir: string,
-    branch: string,
-    ephemeralWorktree: boolean,
-  ): void {
-    this.activeLocks.set(slot, locks);
-    this.ledger.upsert({
-      slot,
-      lane,
-      taskId: req.taskId,
-      from: req.from,
-      summary: req.text.slice(0, 120),
-      scopes: [...locks.scopes],
-      branch,
-      workDir,
-      ephemeralWorktree,
-      subphase: "running",
-      startedAt: Date.now(),
-    });
   }
 
   private recordLedgerRender(
@@ -1175,33 +2355,59 @@ export class MultiSessionStudio {
     return rendered;
   }
 
-  private async prepareSecondarySlotWorktree(slot: number, taskId: string): Promise<PreparedGitWorktree> {
+  private async prepareSecondarySlotWorktree(slot: number, taskId: string): Promise<OwnedStudioWorktree> {
     const safeTask = taskId
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 16) || "task";
+    const genTag = this.processGeneration.replace(/[^a-z0-9]/gi, "").slice(0, 6) || "gen0";
     const nonce = randomBytes(3).toString("hex");
-    const branch = `anet/slot${slot}-${safeTask}-${nonce}`;
+    const branch = `anet/s${slot}-g${genTag}-${safeTask}-${nonce}`;
     const workdirEnv: WorkdirEnv = this.opts.workdirEnv ?? {
       home: daemonHome(),
       platform: process.platform,
     };
     const explicitPath = this.opts.worktreeParentDir
-      ? join(this.opts.worktreeParentDir, `wt-s${slot}-${safeTask}-${nonce}`)
+      ? join(this.opts.worktreeParentDir, `wt-s${slot}-g${genTag}-${safeTask}-${nonce}`)
       : undefined;
 
-    return prepareGitWorktree({
-      sourceDir: this.opts.sourceDir,
-      nodeName: `${this.opts.nodeAlias}-s${slot}`,
-      spec: {
-        enabled: true,
-        branch,
-        ...(this.opts.baseBranch ? { base_branch: this.opts.baseBranch } : {}),
-        ...(explicitPath ? { worktree_path: explicitPath } : {}),
-      },
-      workdirEnv,
-    });
+    try {
+      const prepared = await prepareGitWorktree({
+        sourceDir: this.opts.sourceDir,
+        nodeName: `${this.opts.nodeAlias}-s${slot}-g${genTag}`,
+        spec: {
+          enabled: true,
+          branch,
+          ...(this.opts.baseBranch ? { base_branch: this.opts.baseBranch } : {}),
+          ...(explicitPath ? { worktree_path: explicitPath } : {}),
+        },
+        workdirEnv,
+      });
+      return {
+        ...prepared,
+        ownerGeneration: this.processGeneration,
+        slot,
+        taskId,
+      };
+    } catch (err: any) {
+      const detail = `prepare_worktree_failed(slot=${slot}, branch=${branch}): ${String(err?.message || err)}`;
+      this.opts.onCleanupAlert?.({ taskId, slot, phase: "prepare", detail });
+      // Best-effort isolated cleanup of only this exact generation-stamped path if partially created.
+      if (explicitPath && existsSync(explicitPath)) {
+        try {
+          rmSync(explicitPath, { recursive: true, force: true });
+        } catch (rmErr: any) {
+          this.opts.onCleanupAlert?.({
+            taskId,
+            slot,
+            phase: "prepare",
+            detail: `partial_dir_cleanup_failed(${explicitPath}): ${String(rmErr?.message || rmErr)}`,
+          });
+        }
+      }
+      throw err;
+    }
   }
 
   private async executeOnClaimedSlot(params: {
@@ -1212,12 +2418,15 @@ export class MultiSessionStudio {
     queued: boolean;
     queueWaitMs: number;
     waitReason?: StudioWaitReason;
-    alreadyRegisteredInLedger?: boolean;
   }): Promise<StudioTaskOutcome> {
     const { slot, locks, req, queued, queueWaitMs, waitReason } = params;
     const lane: "owner_priority" | "parallel_write" = params.laneOverride ?? "parallel_write";
     const useEphemeralWorktree = slot >= 2;
-    let preparedWorktree: PreparedGitWorktree | null = null;
+    const deliveryId = `slot${slot}-${req.taskId}-${randomUUID().slice(0, 8)}`;
+    let preparedWorktree: OwnedStudioWorktree | null = null;
+    let preserveWorktreeOnExit = false;
+    let handoffManifestPath: string | undefined;
+    let cleanupAlert: string | undefined;
 
     try {
       if (req.signal?.aborted) {
@@ -1232,21 +2441,19 @@ export class MultiSessionStudio {
         branch = preparedWorktree.branch;
       }
 
-      if (!params.alreadyRegisteredInLedger) {
-        this.ledger.upsert({
-          slot,
-          lane,
-          taskId: req.taskId,
-          from: req.from,
-          summary: req.text.slice(0, 120),
-          scopes: [...locks.scopes],
-          branch,
-          workDir,
-          ephemeralWorktree: useEphemeralWorktree,
-          subphase: "running",
-          startedAt: Date.now(),
-        });
-      }
+      this.ledger.upsert({
+        slot,
+        lane,
+        taskId: req.taskId,
+        from: req.from,
+        summary: req.text.slice(0, 120),
+        scopes: [...locks.scopes],
+        branch,
+        workDir,
+        ephemeralWorktree: useEphemeralWorktree,
+        subphase: "running",
+        startedAt: Date.now(),
+      });
 
       const injectedLedger = this.recordLedgerRender({
         role: "worker",
@@ -1261,8 +2468,30 @@ export class MultiSessionStudio {
       });
 
       const runWorker = slot === 1 ? this.opts.runPrimaryWorker : this.opts.runEphemeralWorker;
-      let workerRes = await runWorker({
+      let workerRes: WorkerExecutionResult;
+      const runWithPrimaryBinding = async (input: WorkerExecutionInput): Promise<WorkerExecutionResult> => {
+        if (slot !== 1) return runWorker(input);
+        const bindPrimary = (info: { sessionId?: string }) => {
+          this.activePrimarySteerTarget = {
+            taskId: req.taskId,
+            sessionId: info.sessionId,
+            scopes: [...locks.scopes],
+            branch,
+          };
+        };
+        try {
+          return await runWorker({ ...input, onPrimaryTurnBound: bindPrimary });
+        } finally {
+          if (this.activePrimarySteerTarget?.taskId === req.taskId) {
+            this.activePrimarySteerTarget = null;
+          }
+        }
+      };
+
+      workerRes = await runWithPrimaryBinding({
         taskId: req.taskId,
+        inboxId: req.inboxId,
+        deliveryId,
         from: req.from,
         slot,
         lane,
@@ -1311,16 +2540,118 @@ export class MultiSessionStudio {
         const verifierOutcome = await this.runVerifierGateLoop({
           slot,
           lane,
+          deliveryId,
           workDir,
+          baseCommit: preparedWorktree?.baseCommit,
           ephemeralWorktree: useEphemeralWorktree,
           branch,
           locks,
           req,
           initialWorkerReply: workerRes.replyText,
-          runWorker,
+          initialWorkerSessionId: workerRes.sessionId,
+          runWorker: runWithPrimaryBinding,
         });
-        workerRes = { replyText: verifierOutcome.finalReply, failed: !verifierOutcome.report.passed };
+        workerRes = {
+          replyText: verifierOutcome.finalReply,
+          failed: !verifierOutcome.report.passed,
+          sessionId: workerRes.sessionId,
+        };
         verificationReport = verifierOutcome.report;
+      }
+
+      // P0-4: On Slot 2+ success, durably hand off deliverables & outbound attachments
+      // and verify read-back BEFORE releasing/deleting the owned worktree & branch!
+      if (useEphemeralWorktree && preparedWorktree && workerRes.failed !== true) {
+        const genTag = this.processGeneration.replace(/[^a-z0-9]/gi, "").slice(0, 6) || "gen0";
+        const safeTask = req.taskId.replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 32) || "task";
+        const baseHandoffDir = this.opts.handoffBaseDir ?? join(tmpdir(), "anet-studio-handoffs");
+        const handoffDir = join(baseHandoffDir, `s${slot}-g${genTag}-${safeTask}-${randomBytes(3).toString("hex")}`);
+
+        const persisted = await persistWorktreeDeliverables({
+          taskId: req.taskId,
+          slot,
+          ownerGeneration: this.processGeneration,
+          worktree: preparedWorktree,
+          handoffDir,
+        });
+        if (!persisted.ok || !persisted.manifestPath) {
+          preserveWorktreeOnExit = true;
+          const detail = `handoff_persist_failed: ${persisted.error ?? "unknown"}`;
+          this.opts.onCleanupAlert?.({ taskId: req.taskId, slot, phase: "handoff", detail });
+          return {
+            taskId: req.taskId,
+            lane,
+            workerSlot: slot,
+            queued,
+            queueWaitMs,
+            ...(waitReason ? { waitReason } : {}),
+            replyText: `二工位成果持久交接失败，已保留现场 worktree 防止丢件：${detail}`,
+            failed: true,
+            worktreeBranch: preparedWorktree.branch,
+            preservedWorktreePath: preparedWorktree.worktreePath,
+            cleanupAlert: detail,
+            ledgerBytesInjected: injectedLedger.byteLength,
+            ...(verificationReport ? { verification: verificationReport } : {}),
+          };
+        }
+        handoffManifestPath = persisted.manifestPath;
+
+        if (this.opts.handoffWorktreeDeliverables) {
+          const customHandoff = await this.opts.handoffWorktreeDeliverables({
+            taskId: req.taskId,
+            slot,
+            ownerGeneration: this.processGeneration,
+            worktree: preparedWorktree,
+            replyText: workerRes.replyText,
+            handoffDir,
+          });
+          if (!customHandoff.ok) {
+            preserveWorktreeOnExit = true;
+            const detail = `handoff_attachments_failed: ${customHandoff.error ?? "unknown"}`;
+            this.opts.onCleanupAlert?.({ taskId: req.taskId, slot, phase: "handoff", detail });
+            return {
+              taskId: req.taskId,
+              lane,
+              workerSlot: slot,
+              queued,
+              queueWaitMs,
+              ...(waitReason ? { waitReason } : {}),
+              replyText: `二工位附件/成果交接失败，已保留现场 worktree 防止丢件：${detail}`,
+              failed: true,
+              worktreeBranch: preparedWorktree.branch,
+              handoffManifestPath,
+              preservedWorktreePath: preparedWorktree.worktreePath,
+              cleanupAlert: detail,
+              ledgerBytesInjected: injectedLedger.byteLength,
+              ...(verificationReport ? { verification: verificationReport } : {}),
+            };
+          }
+          if (typeof customHandoff.replyText === "string") {
+            workerRes = { ...workerRes, replyText: customHandoff.replyText };
+          }
+          if (customHandoff.manifestPath) {
+            handoffManifestPath = customHandoff.manifestPath;
+          }
+        }
+      }
+
+      // Now that deliverables & attachments are durably persisted and verified,
+      // clean ONLY our explicitly owned worktree & branch (NO repo-wide prune!).
+      if (preparedWorktree && !preserveWorktreeOnExit) {
+        const cleaned = await cleanupOwnedStudioWorktree(preparedWorktree, {
+          expectedGeneration: this.processGeneration,
+          deleteBranch: true,
+        });
+        preparedWorktree = null;
+        if (!cleaned.ok) {
+          cleanupAlert = cleaned.errors.join("; ");
+          this.opts.onCleanupAlert?.({
+            taskId: req.taskId,
+            slot,
+            phase: "cleanup",
+            detail: cleanupAlert,
+          });
+        }
       }
 
       return {
@@ -1332,7 +2663,9 @@ export class MultiSessionStudio {
         ...(waitReason ? { waitReason } : {}),
         replyText: workerRes.replyText,
         failed: workerRes.failed === true,
-        ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),
+        ...(handoffManifestPath ? { handoffManifestPath } : {}),
+        ...(cleanupAlert ? { cleanupAlert } : {}),
+        ...(branch ? { worktreeBranch: branch } : {}),
         ledgerBytesInjected: injectedLedger.byteLength,
         ...(verificationReport ? { verification: verificationReport } : {}),
       };
@@ -1349,11 +2682,19 @@ export class MultiSessionStudio {
         ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),
       };
     } finally {
-      // Guaranteed 0-residue cleanup across success, verifier failure, runtime error, or abort!
-      if (preparedWorktree) {
-        const cleanup = await rollbackGitWorktree(preparedWorktree);
-        if (!cleanup.ok && existsSync(preparedWorktree.worktreePath)) {
-          // rollbackGitWorktree already falls back to rmSync + `git worktree prune`.
+      if (preparedWorktree && !preserveWorktreeOnExit) {
+        const cleaned = await cleanupOwnedStudioWorktree(preparedWorktree, {
+          expectedGeneration: this.processGeneration,
+          deleteBranch: true,
+        });
+        if (!cleaned.ok) {
+          const detail = cleaned.errors.join("; ");
+          this.opts.onCleanupAlert?.({
+            taskId: req.taskId,
+            slot,
+            phase: "cleanup",
+            detail,
+          });
         }
       }
       this.ledger.remove(slot);
@@ -1365,16 +2706,20 @@ export class MultiSessionStudio {
   private async runVerifierGateLoop(params: {
     slot: number;
     lane: "owner_priority" | "parallel_write";
+    deliveryId: string;
     workDir: string;
+    baseCommit?: string;
     ephemeralWorktree: boolean;
     branch: string;
     locks: TaskScopeLockSet;
     req: StudioTaskRequest;
     initialWorkerReply: string;
+    initialWorkerSessionId?: string;
     runWorker: (input: WorkerExecutionInput) => Promise<WorkerExecutionResult>;
   }): Promise<{ finalReply: string; report: StudioVerificationReport }> {
-    const { slot, lane, workDir, ephemeralWorktree, branch, locks, req, runWorker } = params;
+    const { slot, lane, deliveryId, workDir, baseCommit, ephemeralWorktree, branch, locks, req, runWorker } = params;
     let currentReply = params.initialWorkerReply;
+    let currentWorkerSessionId = params.initialWorkerSessionId;
     const repairedIssues: string[] = [];
     const verifierSessionIds: string[] = [];
 
@@ -1385,7 +2730,7 @@ export class MultiSessionStudio {
         detail: `verifying · slot=${slot} · round=${round}`,
       });
 
-      const preEvidence = await captureWorktreeEvidence(workDir);
+      const preEvidence = await captureWorktreeEvidence(workDir, baseCommit);
       const verifierLedger = this.recordLedgerRender({
         role: "verifier",
         targetSlot: slot,
@@ -1393,26 +2738,59 @@ export class MultiSessionStudio {
         assignedBranch: branch,
       });
 
-      const verdict = await this.opts.runVerifier!({
-        taskId: req.taskId,
-        slot,
-        round,
-        workDir,
-        taskPrompt: req.text,
-        workerReply: currentReply,
-        acceptanceCriteria: req.acceptanceCriteria,
-        ledger: verifierLedger,
-        evidence: preEvidence,
-        signal: req.signal,
+      // P0-5: Run verifier strictly against an isolated non-git read-only snapshot
+      // with credential-free env and read-only ACP permissions!
+      const roSnapshot = await createReadOnlyInspectionSnapshot({
+        sourceDir: workDir,
+        snapshotParentDir: this.opts.readOnlySnapshotParentDir,
+        generation: this.processGeneration,
       });
+      const readOnlyEnv = buildReadOnlyChildEnv(process.env, this.opts.knownSecrets);
+
+      let verdict: VerifierVerdict;
+      let snapshotUnchanged = true;
+      try {
+        verdict = await this.opts.runVerifier!({
+          taskId: req.taskId,
+          slot,
+          round,
+          workDir: roSnapshot.snapshotDir,
+          readOnlyPermissions: READ_ONLY_ACP_PERMISSIONS,
+          readOnlyEnv,
+          taskPrompt: req.text,
+          workerReply: currentReply,
+          workerSessionId: currentWorkerSessionId,
+          acceptanceCriteria: req.acceptanceCriteria,
+          ledger: verifierLedger,
+          evidence: preEvidence,
+          knownSecrets: this.opts.knownSecrets,
+          signal: req.signal,
+        });
+        snapshotUnchanged = roSnapshot.verifyUnchanged().unchanged;
+      } finally {
+        roSnapshot.cleanup();
+      }
       if (verdict.sessionId) verifierSessionIds.push(verdict.sessionId);
 
-      // Physical read-only enforcement: Verifier short session MUST NOT touch any file!
+      // Physical read-only enforcement on BOTH the read-only snapshot AND the live worktree!
+      if (!snapshotUnchanged) {
+        return {
+          finalReply: `独立质检会话越界修改只读快照（slot=${slot}, round=${round}），已拦截交付。`,
+          report: {
+            enabled: true,
+            passed: false,
+            rounds: round,
+            repairedIssues,
+            unresolvedIssues: ["verifier_write_violation: verifier mutated read-only snapshot"],
+            verifierSessionIds,
+          },
+        };
+      }
       if (preEvidence.isGitRepo) {
-        const postEvidence = await captureWorktreeEvidence(workDir);
+        const postEvidence = await captureWorktreeEvidence(workDir, baseCommit);
         if (postEvidence.fingerprint !== preEvidence.fingerprint) {
           return {
-            finalReply: `独立质检会话越界写入文件（slot=${slot}, round=${round}），已拦截交付。`,
+            finalReply: `独立质检会话越界写入工作区文件（slot=${slot}, round=${round}），已拦截交付。`,
             report: {
               enabled: true,
               passed: false,
@@ -1425,7 +2803,27 @@ export class MultiSessionStudio {
         }
       }
 
-      if (verdict.passed) {
+      // P0-5: Fail closed if verifier passed without independent session ID or concrete evidence!
+      let effectivePassed = verdict.passed;
+      const effectiveIssues = [...verdict.issues];
+      if (effectivePassed) {
+        if (!verdict.sessionId || !verdict.sessionId.trim()) {
+          effectivePassed = false;
+          effectiveIssues.push("verifier_missing_session_id: independent verifier session ID is required");
+        } else if (currentWorkerSessionId && verdict.sessionId === currentWorkerSessionId) {
+          effectivePassed = false;
+          effectiveIssues.push("verifier_shared_worker_session: verifier must use an independent session");
+        }
+        if (!hasSufficientVerifierEvidence(verdict.evidence)) {
+          effectivePassed = false;
+          effectiveIssues.push("verifier_insufficient_evidence: concrete diff_checked + test/acceptance evidence required");
+        }
+        if (effectiveIssues.length > 0) {
+          effectivePassed = false;
+        }
+      }
+
+      if (effectivePassed) {
         return {
           finalReply: currentReply,
           report: {
@@ -1439,7 +2837,7 @@ export class MultiSessionStudio {
         };
       }
 
-      const issues = verdict.issues.length > 0 ? verdict.issues : [verdict.summary || "verifier rejected output"];
+      const issues = effectiveIssues.length > 0 ? effectiveIssues : [verdict.summary || "verifier rejected output"];
       if (round > MAX_VERIFIER_REPAIR_ROUNDS) {
         return {
           finalReply: `独立质检未通过（自修 ${MAX_VERIFIER_REPAIR_ROUNDS} 轮后仍存在阻塞项）：${issues.join("；")}`,
@@ -1471,6 +2869,8 @@ export class MultiSessionStudio {
 
       const repairRes = await runWorker({
         taskId: req.taskId,
+        inboxId: req.inboxId,
+        deliveryId: `${deliveryId}-repair${round}`,
         from: req.from,
         slot,
         lane,
@@ -1500,6 +2900,7 @@ export class MultiSessionStudio {
         };
       }
       currentReply = repairRes.replyText;
+      if (repairRes.sessionId) currentWorkerSessionId = repairRes.sessionId;
     }
 
     return {
@@ -1519,19 +2920,30 @@ export class MultiSessionStudio {
     req: StudioTaskRequest,
     locks: TaskScopeLockSet,
     waitReason: StudioWaitReason,
-    conflictingSlot?: number,
+    conflictingSlot: number | undefined,
+    interactiveDashboardTask: boolean,
   ): Promise<StudioTaskOutcome> {
     const budgetMs = req.queueBudgetMs ?? MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS;
     return new Promise<StudioTaskOutcome>((resolve, reject) => {
+      let observedTicket: string = randomUUID();
+      const now = Date.now();
       const entry: WaitingQueueEntry = {
         taskId: req.taskId,
         inboxId: req.inboxId,
         from: req.from,
+        ticket: observedTicket,
+        terminalReply: req.terminalReply === true,
+        interactiveDashboardTask,
         request: req,
         locks,
-        enqueuedAt: Date.now(),
+        enqueuedAt: now,
+        budgetMs,
+        hardDeadlineAt: now + budgetMs,
         waitReason,
         conflictingSlot,
+        phase: "queued",
+        timedOut: false,
+        aborted: false,
         resolve,
         reject,
       };
@@ -1540,26 +2952,29 @@ export class MultiSessionStudio {
         ? watchCodexQueue({
             budgetMs,
             position: () => this.queueTurns.ahead(this.waitingQueue, entry),
-            report: (receipt) =>
-              req.onQueueReceipt!({
+            report: (receipt) => {
+              observedTicket = receipt.ticket;
+              entry.ticket = receipt.ticket;
+              return req.onQueueReceipt!({
                 ...receipt,
                 lane: "waiting_queue",
                 worker_slot: null,
                 subphase: receipt.phase === "not_started" ? "failed" : "queued",
                 wait_reason: entry.waitReason,
                 ...(entry.conflictingSlot !== undefined ? { conflicting_slot: entry.conflictingSlot } : {}),
-              }),
+              });
+            },
           })
         : undefined;
       entry.queueWatch = queueWatch;
 
       // Enforce #6503 bounded waiting limits (8 total ordinary, 2 per sender).
+      // P0-6: `entry.terminalReply === true` is preserved so terminal peer replies are EXEMPT!
       try {
         checkRoom(this.waitingQueue, this.checkingEntry, entry);
       } catch (err) {
         if (err instanceof QueueAdmissionError) {
           queueWatch?.refused(err.reason);
-          const msg = err.reason === "sender_limit" ? "同一发送人已有两条等待请求" : "普通协作队列已满";
           resolve({
             taskId: req.taskId,
             lane: "waiting_queue",
@@ -1567,8 +2982,10 @@ export class MultiSessionStudio {
             queued: false,
             queueWaitMs: 0,
             waitReason,
-            replyText: `multi-session 错误: 任务 ${req.taskId} 未进入队列（${msg}），仍未开始`,
+            replyText: formatStudioNotStartedFailureText(req.taskId, err.reason, budgetMs),
             failed: true,
+            notAccepted: true,
+            preStartFailure: true,
           });
           return;
         }
@@ -1584,31 +3001,46 @@ export class MultiSessionStudio {
       });
 
       entry.timeoutTimer = setTimeout(() => {
+        entry.timedOut = true;
+        if (entry.phase !== "queued") {
+          // Entry is currently mid-grant check (or already granted/settled):
+          // drainWaitingQueue will re-check `entry.timedOut` if grant defers!
+          return;
+        }
         const idx = this.waitingQueue.indexOf(entry);
         if (idx < 0) return;
         this.waitingQueue.splice(idx, 1);
+        entry.phase = "settled";
         entry.abortCleanup?.();
-        entry.queueWatch?.removed();
+        const { replyText } = this.emitStructuredNotStarted(entry, "timeout");
         entry.resolve({
-          taskId: req.taskId,
+          taskId: entry.taskId,
           lane: "waiting_queue",
           workerSlot: null,
           queued: true,
           queueWaitMs: Math.max(0, Date.now() - entry.enqueuedAt),
           waitReason: entry.waitReason,
-          replyText: `multi-session 错误: 任务 ${req.taskId} 在队列中等待 ${budgetMs}ms 超时，仍未开始`,
+          replyText,
           failed: true,
+          preStartFailure: true,
         });
       }, budgetMs);
       entry.timeoutTimer.unref?.();
 
       if (req.signal) {
         const onAbort = () => {
+          entry.aborted = true;
+          if (entry.phase !== "queued") {
+            // Entry is currently mid-grant check or already granted:
+            // drainWaitingQueue will settle safely once grant resolves!
+            return;
+          }
           const idx = this.waitingQueue.indexOf(entry);
           if (idx < 0) return;
           this.waitingQueue.splice(idx, 1);
+          entry.phase = "settled";
           if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
-          entry.queueWatch?.removed();
+          const { replyText } = this.emitStructuredNotStarted(entry, "queue_full");
           entry.resolve({
             taskId: req.taskId,
             lane: "waiting_queue",
@@ -1616,8 +3048,10 @@ export class MultiSessionStudio {
             queued: true,
             queueWaitMs: Math.max(0, Date.now() - entry.enqueuedAt),
             waitReason: entry.waitReason,
-            replyText: `multi-session 任务 ${req.taskId} 在排队期间已取消，未开始执行`,
+            replyText,
             failed: true,
+            preStartFailure: true,
+            notAccepted: true,
           });
         };
         if (req.signal.aborted) {
@@ -1648,7 +3082,7 @@ export class MultiSessionStudio {
         if (this.activeLocks.size >= maxSlots) break;
 
         // Pre-exclude any waiting entries whose scope/branch locks currently conflict
-        // with active slots so QueueTurns.take never disturbs their FIFO relative order.
+        // with active OR reserved slots so QueueTurns.take preserves FIFO fairness.
         const excluded = new Set<string>(skippedThisPass);
         for (const entry of this.waitingQueue) {
           for (const activeLock of this.activeLocks.values()) {
@@ -1664,32 +3098,65 @@ export class MultiSessionStudio {
         if (!candidate) break;
         const restoreAt = Math.max(0, beforeTake.indexOf(candidate));
 
-        // Check Hub pending / #6502 start grant before spending a worker slot!
+        // P0-1: Atomically reserve worker slot AND scope/branch lock BEFORE awaiting
+        // Hub's `start grant`, so no concurrent arrival C can steal B's slot mid-grant!
+        const reservation = this.tryClaimWriteSlot(candidate.locks);
+        if (reservation.claimedSlot === null) {
+          candidate.waitReason = reservation.waitReason;
+          candidate.conflictingSlot = reservation.conflictingSlot;
+          skippedThisPass.add(candidate.taskId);
+          this.waitingQueue.splice(Math.min(restoreAt, this.waitingQueue.length), 0, candidate);
+          continue;
+        }
+        const reservedSlot = reservation.claimedSlot;
+        candidate.reservedSlot = reservedSlot;
+        candidate.phase = "checking";
+
+        // Check Hub start-grant with full `(networkId, nodeId, taskId, inboxId, ticket, processGeneration)` binding!
+        let decision: QueueDecision = true;
         if (this.opts.shouldStartQueued) {
-          let decision: QueueDecision = true;
+          const binding: StartGrantBinding = {
+            networkId: this.opts.networkId?.() ?? "",
+            nodeId: this.opts.nodeId ?? this.opts.nodeAlias,
+            taskId: candidate.taskId,
+            inboxId: candidate.inboxId ?? "",
+            ticket: candidate.ticket,
+            processGeneration: this.processGeneration,
+            from: candidate.from,
+            requiresStartGrant: Boolean(candidate.request.onQueueReceipt) && candidate.terminalReply !== true,
+          };
           try {
             this.checkingEntry = candidate;
-            decision = await this.opts.shouldStartQueued({
-              taskId: candidate.taskId,
-              inboxId: candidate.inboxId,
-              from: candidate.from,
-            });
+            this.inFlightChecks.add(candidate);
+            decision = await this.opts.shouldStartQueued(binding);
           } catch {
-            decision = true;
+            // P0-1: Fail-closed on callback exceptions — NEVER default to `true`!
+            decision = "defer";
           } finally {
-            this.checkingEntry = undefined;
+            this.inFlightChecks.delete(candidate);
+            if (this.checkingEntry === candidate) {
+              this.checkingEntry = undefined;
+            }
           }
+        }
 
-          if (decision === "defer") {
-            sawDefer = true;
-            skippedThisPass.add(candidate.taskId);
-            this.waitingQueue.splice(Math.min(restoreAt, this.waitingQueue.length), 0, candidate);
-            continue;
-          }
-          if (decision === false) {
+        const isAborted = candidate.aborted || candidate.request.signal?.aborted === true;
+        const isExpired = candidate.timedOut || Date.now() >= candidate.hardDeadlineAt;
+
+        if (decision === "defer") {
+          // Release reserved slot cleanly!
+          this.activeLocks.delete(reservedSlot);
+          candidate.reservedSlot = undefined;
+
+          // P0-1: Re-check close / cancel / hard deadline across await so defer NEVER hangs!
+          if (this.closed || isAborted || isExpired) {
+            candidate.phase = "settled";
             if (candidate.timeoutTimer) clearTimeout(candidate.timeoutTimer);
             candidate.abortCleanup?.();
-            candidate.queueWatch?.close();
+            const preferredReason: WireQueueNotStartedReason = isExpired && !this.closed && !isAborted
+              ? "timeout"
+              : "queue_full";
+            const { replyText } = this.emitStructuredNotStarted(candidate, preferredReason);
             candidate.resolve({
               taskId: candidate.taskId,
               lane: "waiting_queue",
@@ -1697,32 +3164,74 @@ export class MultiSessionStudio {
               queued: true,
               queueWaitMs: Math.max(0, Date.now() - candidate.enqueuedAt),
               waitReason: candidate.waitReason,
-              replyText: "",
-              failed: false,
-              skipped: true,
+              replyText,
+              failed: true,
+              preStartFailure: true,
+              ...(this.closed || isAborted ? { notAccepted: true } : {}),
             });
             continue;
           }
-        }
 
-        // Re-verify slot availability & claim synchronously after async start-grant check!
-        const claim = this.tryClaimWriteSlot(candidate.locks);
-        if (claim.claimedSlot === null) {
-          candidate.waitReason = claim.waitReason;
-          candidate.conflictingSlot = claim.conflictingSlot;
+          candidate.phase = "queued";
+          sawDefer = true;
           skippedThisPass.add(candidate.taskId);
           this.waitingQueue.splice(Math.min(restoreAt, this.waitingQueue.length), 0, candidate);
           continue;
         }
 
+        if (decision === false) {
+          this.activeLocks.delete(reservedSlot);
+          candidate.reservedSlot = undefined;
+          candidate.phase = "settled";
+          if (candidate.timeoutTimer) clearTimeout(candidate.timeoutTimer);
+          candidate.abortCleanup?.();
+          candidate.queueWatch?.close();
+          candidate.resolve({
+            taskId: candidate.taskId,
+            lane: "waiting_queue",
+            workerSlot: null,
+            queued: true,
+            queueWaitMs: Math.max(0, Date.now() - candidate.enqueuedAt),
+            waitReason: candidate.waitReason,
+            replyText: "",
+            failed: false,
+            skipped: true,
+          });
+          continue;
+        }
+
+        // P0-1: `decision === true` — Hub HAS GRANTED START (H 211-219 never reclaims granted items)!
+        // NEVER return to waitingQueue and NEVER emit `not_started` or "仍未开始"!
+        candidate.phase = "granted";
         if (candidate.timeoutTimer) clearTimeout(candidate.timeoutTimer);
         candidate.abortCleanup?.();
         candidate.queueWatch?.close();
         this.queueTurns.started(this.waitingQueue, candidate);
         const waitMs = Math.max(0, Date.now() - candidate.enqueuedAt);
 
+        if (this.closed || isAborted) {
+          // Terminal settlement for an already-granted item interrupted by close/abort:
+          // releases the reserved slot, does NOT emit `not_started`, does NOT re-enqueue!
+          this.activeLocks.delete(reservedSlot);
+          candidate.reservedSlot = undefined;
+          candidate.phase = "settled";
+          candidate.resolve({
+            taskId: candidate.taskId,
+            lane: "waiting_queue",
+            workerSlot: null,
+            queued: true,
+            queueWaitMs: waitMs,
+            waitReason: candidate.waitReason,
+            grantedBeforeCancel: true,
+            replyText: `任务 ${candidate.taskId} 已获开工许可，但因节点关闭或请求取消已终态结算`,
+            failed: true,
+          });
+          continue;
+        }
+
+        // Execute immediately on the already-reserved slot!
         void this.executeOnClaimedSlot({
-          slot: claim.claimedSlot,
+          slot: reservedSlot,
           locks: candidate.locks,
           req: candidate.request,
           queued: true,
@@ -1731,7 +3240,7 @@ export class MultiSessionStudio {
         }).then(candidate.resolve, candidate.reject);
       }
 
-      if (sawDefer && this.waitingQueue.length > 0 && !this.queueDeferTimer) {
+      if (sawDefer && this.waitingQueue.length > 0 && !this.closed && !this.queueDeferTimer) {
         this.queueDeferTimer = setTimeout(() => {
           this.queueDeferTimer = undefined;
           void this.drainWaitingQueue();

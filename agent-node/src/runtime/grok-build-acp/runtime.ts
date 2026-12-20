@@ -156,6 +156,14 @@ export interface GrokAcpTurnOptions {
   handshakeTimeoutMs?: number;
   drainMs?: number;
   env?: NodeJS.ProcessEnv;
+  /** When true, do NOT inherit host `process.env`; spawn child strictly with `opts.env` (for credential-free read-only/verifier sessions). */
+  isolatedEnv?: boolean;
+  /** Per-delivery cancellation signal: sends `session/cancel` and tears down the child process before settling. */
+  signal?: AbortSignal;
+  /** Per-delivery metadata bound to `ActiveAcpTurn` so concurrent slots never overwrite each other's cancel target. */
+  taskId?: string;
+  deliveryId?: string;
+  slot?: number;
   /**
    * #204 — explicit MCP server list passed verbatim to `session/new` /
    * `session/load`. When provided, Grok CLI no longer falls back to the
@@ -453,7 +461,9 @@ async function runGrokAcpTurnCore(
   // set a tight `timeoutMs` still get a coherent (≤ timeoutMs) deadline.
   const handshakeTimeoutMs = opts.handshakeTimeoutMs ?? Math.min(45_000, timeoutMs);
   const drainMs = opts.drainMs ?? 15_000;
-  const rawChildEnv: NodeJS.ProcessEnv = { ...process.env, ...opts.env, ...(opts.managedChildEnv ?? {}) };
+  const rawChildEnv: NodeJS.ProcessEnv = opts.isolatedEnv
+    ? { ...(opts.env ?? {}), ...(opts.managedChildEnv ?? {}) }
+    : { ...process.env, ...opts.env, ...(opts.managedChildEnv ?? {}) };
   // #6005 — A warm ACP child serves multiple tasks; never bake a per-turn volatile key
   // like `CURRENT_TASK_ID` into the persistent child's environment or context fingerprint.
   const childEnv = warm ? stripVolatileAcpWarmEnv(rawChildEnv) : rawChildEnv;
@@ -495,6 +505,26 @@ async function runGrokAcpTurnCore(
   let clientExited = false;
   const onExitTrack = () => { clientExited = true; };
   client.on("exit", onExitTrack);
+
+  let currentSessionIdForAbort: string | undefined;
+  let abortClosePromise: Promise<void> | null = null;
+  const onSignalAbort = () => {
+    if (currentSessionIdForAbort) {
+      try {
+        client.notify("session/cancel", { sessionId: currentSessionIdForAbort });
+      } catch {
+        /* best-effort cancel before forceful close */
+      }
+    }
+    if (!abortClosePromise) {
+      abortClosePromise = client.close(200).catch(() => undefined);
+    }
+  };
+  if (opts.signal) {
+    if (!opts.signal.aborted) {
+      opts.signal.addEventListener("abort", onSignalAbort, { once: true });
+    }
+  }
 
   const state = newGrokTurnState(opts.sessionId);
   let acceptingPromptUpdates = false;
@@ -597,6 +627,11 @@ async function runGrokAcpTurnCore(
   })();
 
   try {
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason instanceof Error
+        ? opts.signal.reason
+        : new Error(String(opts.signal.reason ?? "ACP turn aborted before start"));
+    }
     let sessionId: string;
     let modelCheck: { effectiveModel?: string; modelSource: GrokModelSource };
     let billingQuota: GrokQuotaSnapshot | null = null;
@@ -652,6 +687,7 @@ async function runGrokAcpTurnCore(
       client.start({
         cwd: opts.cwd,
         env: childEnv,
+        ...(opts.isolatedEnv ? { isolatedEnv: true } : {}),
         ...(warm ? { omitEnvKeys: VOLATILE_ACP_WARM_ENV_KEYS } : {}),
         binary: opts.binary,
         model: opts.model,
@@ -735,9 +771,20 @@ async function runGrokAcpTurnCore(
       try {
         // Do not acknowledge a stop during session setup, retry backoff, or
         // the drain after the runtime has already ended this prompt.
+        currentSessionIdForAbort = sessionId;
+        if (opts.signal?.aborted) {
+          onSignalAbort();
+          throw opts.signal.reason instanceof Error
+            ? opts.signal.reason
+            : new Error(String(opts.signal.reason ?? "ACP turn aborted"));
+        }
         const activeTurn: ActiveAcpTurn = { client, sessionId, runtime: "acp" };
         setActiveAcpTurn(activeTurn);
         try {
+          if (opts.taskId) activeTurn.taskId = opts.taskId;
+          if (opts.deliveryId) activeTurn.deliveryId = opts.deliveryId;
+          if (opts.slot !== undefined) activeTurn.slot = opts.slot;
+          activeTurn.abort = () => onSignalAbort();
           acceptingPromptUpdates = true;
           opts.onPhase?.("prompting");
           const promptRequest = client.requestWithIdleTimeout("session/prompt", {
@@ -753,7 +800,7 @@ async function runGrokAcpTurnCore(
         break;
       } catch (error) {
         acceptingPromptUpdates = false;
-        if (opts.shouldSuppressRetry?.()) throw error;
+        if (opts.shouldSuppressRetry?.() || opts.signal?.aborted) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const decision = capacityRetryDecision(capacityRetries, message, state.toolCalls > toolsAtStart);
         if (decision.action !== "retry") {
@@ -812,6 +859,7 @@ async function runGrokAcpTurnCore(
       warm!.idleTtlMs > 0 &&
       stopReason !== "cancelled" &&
       !opts.shouldSuppressRetry?.() &&
+      !opts.signal?.aborted &&
       (warmEntry ? warmEntry.alive : !clientExited);
     if (warm && canRetain) {
       if (warmEntry) {
@@ -872,6 +920,7 @@ async function runGrokAcpTurnCore(
       warm &&
       !warm.isClosed() &&
       !opts.shouldSuppressRetry?.() &&
+      !opts.signal?.aborted &&
       state.toolCalls === 0 &&
       !isNonRetryableWarmPromptError(error)
     ) {
@@ -880,6 +929,7 @@ async function runGrokAcpTurnCore(
     throw attachAcpUserReplyText(error, opts.runtimeLabel ?? "grok");
   } finally {
     // 回合结束就撤销监听：热复用时绝不遗留跨回合监听器，冷退或失败时彻底关停子进程。
+    opts.signal?.removeEventListener("abort", onSignalAbort);
     client.off("notification", onNotification);
     client.off("exit", onExitTrack);
     if (opts.onStderr) {
@@ -889,6 +939,9 @@ async function runGrokAcpTurnCore(
       if (stderrBuffer.trim()) opts.onStderr(stderrBuffer);
     }
     warm?.clearInFlight(client);
+    if (abortClosePromise) {
+      await abortClosePromise;
+    }
     if (!retained) {
       if (warm && warmEntry) {
         await warm.discard(warmEntry);
