@@ -277,6 +277,7 @@ import { enforceImpactOf, normalizePeerAllowlist, normalizeToolAllowlist, restAl
 import { labelRoute, mcpRouteLabel, recordRouteTiming, routeStats, setRouteCallerMasterToken, setRouteCallerTokenReader, takeTickRouteCosts, timedJob } from "./route-timing.js";
 import { resetRequestMemo, setRequestClientIP } from "./request-memo.js";
 import { handleExternalScheduleEditRequest } from "./external-schedule-edits.js";
+import { createVoiceControlRelay } from "./voice-control.js";
 import { createNodeSessionControlRelay } from "./node-session-control.js";
 import { createSessionSourceTransport } from "./session-source-transport.js";
 import { recordDeliveredStaleEvents } from "./task-lifecycle-watcher.js";
@@ -2523,6 +2524,7 @@ function patrolDeliveredStaleTasks(): void {
 export function bootServer(opts?: { port?: number; hostname?: string }): ReturnType<typeof Bun.serve> {
 ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 拉、Hub 存结果）
 const nodeSessionControl = createNodeSessionControlRelay();
+const voiceControl = createVoiceControlRelay();
 const sessionSourceTransport = createSessionSourceTransport({ enabled: process.env.COMMHUB_SOURCE_FORK_PREVIEW === "1",
   directoryEnabled: process.env.COMMHUB_SOURCE_DIRECTORY_PREVIEW === "1", projectEnabled: process.env.COMMHUB_PROJECT_NEW_SESSION_PREVIEW === "1" });
 return Bun.serve({
@@ -6187,7 +6189,8 @@ return Bun.serve({
       const voiceState = () => {
         const speech = restAuth.userId && !restAuth.isNodeChild && isHumanToken(restAuth.tokenId)
           ? speechStatus({ networkId, userId: restAuth.userId }) : undefined;
-        const res = Response.json({ ...readNetworkVoiceConfig(networkId, canManage, canUse && !speech?.asr), speech });
+        const res = Response.json({ ...readNetworkVoiceConfig(networkId, canManage, canUse && !speech?.asr), speech,
+          ...(speech && canUse ? { voice_tasks_v1: true } : {}) });
         res.headers.set("Cache-Control", "no-store");
         return withCors(req, res);
       };
@@ -8353,8 +8356,18 @@ return Bun.serve({
 
     // ── REST: send task ──
     // Standalone routes keep old Hubs from silently dispatching unverified content.
+    if (["/api/voice/control", "/api/voice/control/claim", "/api/voice/control/ack"].includes(url.pathname) && req.method === "POST") {
+      const human = url.pathname === "/api/voice/control";
+      if (!restAuth?.tokenId || (human ? !canSeeTaskStreams(restAuth, requestToken(req))
+          : !restAuth.networkId || !requestToken(req).startsWith("ntok_"))) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+      return withCors(req, await voiceControl.handle(req, url.pathname, restAuth.tokenId));
+    }
     const replaceQueue = url.pathname.match(/^\/api\/tasks\/([^/]+)\/queue\/(retry|transfer)$/);
-    if ((url.pathname === "/api/task" || replaceQueue) && req.method === "POST") {
+    // A separate path prevents older Hubs ignoring the recipient binding.
+    const voiceTask = url.pathname === "/api/voice/tasks";
+    if ((url.pathname === "/api/task" || voiceTask || replaceQueue) && req.method === "POST") {
       // #552 — every non-2xx below goes through reject() so it leaves one log line
       // (status, error, user, requested alias/network/client_request_id; never token/text).
       let raw: unknown;
@@ -8389,6 +8402,18 @@ return Bun.serve({
         return reject(withCors(req, Response.json({ error: "invalid input", details: parsed.error.format() }, { status: 400 })));
       }
       const body = parsed.data;
+      if (voiceTask) {
+        if (!restAuth?.userId || restAuth.networkId || restAuth.isNodeChild || !isHumanToken(restAuth.tokenId) ||
+            !requestToken(req)?.startsWith("utok_") || (body.from && body.from !== restAuth.username)) {
+          return reject(userTokenRequired(req));
+        }
+        if (!body.network_id || typeof body.meta?.voice_target_id !== "string" || !body.meta.voice_target_id.trim() ||
+            !/^dreq_[a-f0-9]{32}$/.test(clientRequestIdFromMeta(body.meta) ?? "") || body.force || body.attachments || body.parent_task_id ||
+            body.priority !== "normal" || body.task.length > 4000 || body.meta.source !== "dashboard-chat" ||
+            Object.keys(body.meta).some(k => !["source", "client_request_id", "voice_target_id"].includes(k))) {
+          return reject(withCors(req, Response.json({ ok: false, error: "voice_binding_required" }, { status: 400 })));
+        }
+      }
       let taskNetId: string | null = null;
       if (restAuth?.networkId) {
         taskNetId = restAuth.networkId;
@@ -8414,7 +8439,7 @@ return Bun.serve({
       // 「登录时选的那一个网络」;多网络账号因此给别的网络里的 Agent 发消息一律 404
       // (tang → tang02,2026-10-21)。旧客户端不改也能立刻受益。
       // 找不到 / 多个网络同名 / 没权限 ⇒ 不动,保持原来的 404。
-      if (restAuth && taskNetId) {
+      if (!voiceTask && restAuth && taskNetId) {
         const canonicalAlias = resolveCanonicalAlias(taskNetId, body.alias).alias;
         const memberNets = getUserNetworkIds(restAuth.userId);
         const netsWithAlias = memberNets.filter(n => !!db.get(
@@ -8523,6 +8548,9 @@ return Bun.serve({
           ? (identity.nodeId ?? null)
           : resolveRestNodeIdForAlias(fromSession, taskNetId);
       const targetNodeId = target.session?.node_id ?? null;
+      if (voiceTask && (taskNetId !== body.network_id || targetAlias !== body.alias || targetNodeId !== body.meta.voice_target_id)) {
+        return reject(withCors(req, Response.json({ ok: false, error: "voice_target_changed" }, { status: 409 })));
+      }
       const actualTo = restActualTo(target, taskNetId);
       if (replacement && (targetNodeId !== replacement.target || fromNodeId !== replacement.original.from_node_id ||
           fromSession !== replacement.original.from_name || target.state !== "online")) return changed();
@@ -8728,6 +8756,8 @@ return Bun.serve({
       // succeeds. Mirrors the MCP `send_task` path so a failed write
       // never shadows a legitimate retry.
       sharedSendDedup.record(fromSession, targetAlias, body.task, undefined, dedupScope);
+      const canControl = voiceTask && senderIsNodeOwner && !!restAuth?.tokenId && !!targetNodeId && !!taskNetId &&
+        voiceControl.bind({ taskId: id, net: taskNetId, node: targetNodeId, alias: targetAlias, token: restAuth.tokenId, user: restAuth.userId });
       if (target.state === "offline") {
         return withCors(req, Response.json({
           ok: false,
@@ -8738,6 +8768,7 @@ return Bun.serve({
           task_id: id,
           message_id: id,
           session_status: target.session.status ?? "offline",
+          ...(canControl ? { voice_control_v1: true } : {}),
           actual_to: actualTo,
           ...(canonical.renamed ? { renamed_from: body.alias, renamed_to: targetAlias } : {}),
           ...(queueInfo ?? {}),
@@ -8747,6 +8778,7 @@ return Bun.serve({
         ok: true,
         task_id: id,
         message_id: id,
+        ...(canControl ? { voice_control_v1: true } : {}),
         actual_to: actualTo,
         ...(canonical.renamed ? { renamed_from: body.alias, renamed_to: targetAlias } : {}),
         ...(queueInfo ?? {}),

@@ -1168,6 +1168,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // #5332 —— 回合控制能力位（客户端据此显不显示「停止 / 打断并发送 / 插话」）
         turn_interrupt_capable: z.boolean().optional().catch(undefined),
         turn_steer_capable: z.boolean().optional().catch(undefined),
+        voice_control_v1: z.boolean().optional().catch(undefined),
         interactive_prompt: z.object({
           kind: z.string().max(40),
           excerpt: z.string().max(400).optional(),
