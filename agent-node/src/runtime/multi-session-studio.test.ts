@@ -917,8 +917,8 @@ describe("#6507 P0-5: True Read-Only Credential-Free Snapshot, Strict Verifier E
     const env = buildReadOnlyChildEnv(
       {
         PATH: "/usr/bin:/bin",
-        HOME: "/home/host-user",
-        XDG_CONFIG_HOME: "/home/host-user/.config",
+        HOME: "/home/user",
+        XDG_CONFIG_HOME: "/home/user/.config",
         APPDATA: "/host/appdata",
         S2AGI_GITHUB_PAT: "ghp_secret1234567890",
         AUTH_TOKEN: "ntok_secret1234567890",
