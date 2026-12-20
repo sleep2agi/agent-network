@@ -55,7 +55,6 @@ import {
   createCodexClientSteerController,
   extractCodexSteerTurnId,
   type CodexClientSteerController,
-  type CodexClientSteerOutcome,
 } from "./client-steer";
 import {
   formatCodexAppServerClientError,
@@ -123,7 +122,7 @@ export interface CodexAppServerRuntimeSession {
   url?: string;
   /** #6162 PR A — client-initiated `turn/steer` controller with interrupt mutual exclusion. */
   steerController?: CodexClientSteerController;
-  steerActiveTurn?: (instruction: string) => Promise<CodexClientSteerOutcome>;
+  steerActiveTurn?: CodexClientSteerController["steerActiveTurn"];
   get isRunning(): boolean;
 }
 
@@ -522,7 +521,7 @@ export async function openCodexAppServerRuntime(opts: {
       threadId: bridge.getThreadId(),
       url,
       steerController,
-      steerActiveTurn: (instruction: string) => steerController.steerActiveTurn(instruction),
+      steerActiveTurn: (instruction, guard) => steerController.steerActiveTurn(instruction, guard),
       get isRunning() {
         return isSessionAlive();
       },

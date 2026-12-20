@@ -1370,6 +1370,13 @@ export class CodexAppServerBridge extends EventEmitter {
     return this.activeTurnId;
   }
 
+  /** A voice control must never hit a later task or an external human TUI. */
+  ownsLiveTask(taskId: string, threadId: string, turnId: string): boolean {
+    const owner = this.pendingTurns.get(turnId);
+    return !!taskId && !!threadId && !!turnId && threadId === this.threadId &&
+      this.activeTurnId === turnId && owner?.taskId === taskId && !owner.responseTimedOut;
+  }
+
   /** Only the owner can close admissions. A shorter-lived follow-up must
    * never quarantine an active owner, a replacement turn or a human TUI. */
   markResponseTimeout(taskId: string, turnId: string): void {

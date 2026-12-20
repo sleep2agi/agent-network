@@ -3542,6 +3542,7 @@
   "agent-node/src/runtime/codex-app-server/capacity-retry.test.ts::codex app-server capacity retry::board656 three backoffs then one reply": 1,
   "agent-node/src/runtime/codex-app-server/capacity-retry.test.ts::codex app-server capacity retry::board656 tool then capacity does not retry": 1,
   "agent-node/src/runtime/codex-app-server/client-steer.test.ts::codexAppServerThink + client-steer integration (#6162 PR A)::human interactiveDashboardTask turn accepts client steer; non-human turn rejects it; completed turn returns no-running-turn": 1,
+  "agent-node/src/runtime/codex-app-server/client-steer.test.ts::createCodexClientSteerController (#6162 PR A)::a delayed voice follow-up cannot transfer to the next human turn": 1,
   "agent-node/src/runtime/codex-app-server/client-steer.test.ts::createCodexClientSteerController (#6162 PR A)::allows verified human TUI external turn and blocks unproven external turn": 1,
   "agent-node/src/runtime/codex-app-server/client-steer.test.ts::createCodexClientSteerController (#6162 PR A)::classifies interrupt racing an in-flight turn/steer RPC as missed (turn-interrupted)": 1,
   "agent-node/src/runtime/codex-app-server/client-steer.test.ts::createCodexClientSteerController (#6162 PR A)::enforces strict mutual exclusion with interrupt: in-flight and completed interrupts block steer": 1,
@@ -6231,6 +6232,8 @@
   "agent-node/src/runtime/vault-grants.test.ts::ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步::reconcileVaultGrants 端到端对账 + 热生效回执（ACK 绝不含明文）+ 旧 Hub 静默降级": 1,
   "agent-node/src/runtime/vault-grants.test.ts::ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步::单调版本保护：同 grant_id 拒绝旧版本号倒退覆盖新值": 1,
   "agent-node/src/runtime/vault-grants.test.ts::ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步::独立写入 0600 vault-grants.json，与 node-secrets.json 物理隔离且遵循正确优先级": 1,
+  "agent-node/src/runtime/voice-control.test.ts::a live voice instruction reaches exactly one owned human turn": 1,
+  "agent-node/src/runtime/voice-control.test.ts::a stop must target the same delivery, expire promptly and require affirmative runtime receipt": 1,
   "agent-node/src/runtime/windows-runtime-boundaries.test.ts::#6238 Windows runtime boundaries & strict allowlist preservation::describeWindowsRuntimeBoundary classifies every runtime accurately with safe entry hints": 1,
   "agent-node/src/runtime/windows-runtime-boundaries.test.ts::#6238 Windows runtime boundaries & strict allowlist preservation::preserves strict Windows allowlist without loosening whitelist": 1,
   "agent-node/src/runtime/windows-runtime-boundaries.test.ts::#6238 Windows runtime boundaries & strict allowlist preservation::windowsCodexCopresenceNode & windowsOpencodeSharedNode match CLI native-Windows predicates": 1,
@@ -14308,6 +14311,7 @@
   "agent-node/src/runtime/codex-app-server/capacity-retry.test.ts::codex app-server capacity retry::board656 three backoffs then one reply",
   "agent-node/src/runtime/codex-app-server/capacity-retry.test.ts::codex app-server capacity retry::board656 tool then capacity does not retry",
   "agent-node/src/runtime/codex-app-server/client-steer.test.ts::codexAppServerThink + client-steer integration (#6162 PR A)::human interactiveDashboardTask turn accepts client steer; non-human turn rejects it; completed turn returns no-running-turn",
+  "agent-node/src/runtime/codex-app-server/client-steer.test.ts::createCodexClientSteerController (#6162 PR A)::a delayed voice follow-up cannot transfer to the next human turn",
   "agent-node/src/runtime/codex-app-server/client-steer.test.ts::createCodexClientSteerController (#6162 PR A)::allows verified human TUI external turn and blocks unproven external turn",
   "agent-node/src/runtime/codex-app-server/client-steer.test.ts::createCodexClientSteerController (#6162 PR A)::classifies interrupt racing an in-flight turn/steer RPC as missed (turn-interrupted)",
   "agent-node/src/runtime/codex-app-server/client-steer.test.ts::createCodexClientSteerController (#6162 PR A)::enforces strict mutual exclusion with interrupt: in-flight and completed interrupts block steer",
@@ -16997,6 +17001,8 @@
   "agent-node/src/runtime/vault-grants.test.ts::ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步::reconcileVaultGrants 端到端对账 + 热生效回执（ACK 绝不含明文）+ 旧 Hub 静默降级",
   "agent-node/src/runtime/vault-grants.test.ts::ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步::单调版本保护：同 grant_id 拒绝旧版本号倒退覆盖新值",
   "agent-node/src/runtime/vault-grants.test.ts::ANet Hub Phase 2 — vault-grants.json 物理隔离与安全同步::独立写入 0600 vault-grants.json，与 node-secrets.json 物理隔离且遵循正确优先级",
+  "agent-node/src/runtime/voice-control.test.ts::a live voice instruction reaches exactly one owned human turn",
+  "agent-node/src/runtime/voice-control.test.ts::a stop must target the same delivery, expire promptly and require affirmative runtime receipt",
   "agent-node/src/runtime/windows-runtime-boundaries.test.ts::#6238 Windows runtime boundaries & strict allowlist preservation::describeWindowsRuntimeBoundary classifies every runtime accurately with safe entry hints",
   "agent-node/src/runtime/windows-runtime-boundaries.test.ts::#6238 Windows runtime boundaries & strict allowlist preservation::preserves strict Windows allowlist without loosening whitelist",
   "agent-node/src/runtime/windows-runtime-boundaries.test.ts::#6238 Windows runtime boundaries & strict allowlist preservation::windowsCodexCopresenceNode & windowsOpencodeSharedNode match CLI native-Windows predicates",
@@ -21532,7 +21538,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "d3b4ba83423387871c132b1fb1fb38b3db4d84ed",
+  "commit": "4e40c68cbc4a7bd8c1b2592cc77a30ee6500c137",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

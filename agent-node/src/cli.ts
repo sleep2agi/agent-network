@@ -41,6 +41,7 @@ import {
   toOpenCodeUsageHeartbeatSnapshot,
 } from "./runtime/opencode-copresence/usage";
 import { renameOverExistingSync } from "./shared/windows-rename-retry";
+import { receiveVoiceControl } from "./runtime/voice-control.js";
 import { createNodeSessionControlBridge, createSessionControlPin } from "./runtime/session-control-bridge.js";
 import { SOURCE_FORK_CAPABILITY } from "../../contracts/session-source-transport";
 import { isSecureSourceHubUrl } from "./runtime/source-hub-url";
@@ -2531,6 +2532,21 @@ const resolvedNetworkIdState = createResolvedNetworkIdState({
   globalConfigNetworkId: globalConfig.network_id,
 });
 let NETWORK_ID = resolvedNetworkIdState.current();
+// An authenticated network may first arrive during the reconnect probe.
+// Bind once, and stop advertising voice control if the startup identity changes.
+let voiceControlPin: ReturnType<typeof createSessionControlPin> | null = null;
+function currentVoiceControlPin() {
+  if (RUNTIME !== "codex-app-server" || !NODE_ID || !NETWORK_ID || !isSecureSourceHubUrl(COMMHUB_URL)
+    || !SESSION_CONTROL_START_TOKEN.startsWith("ntok_") || AUTH_TOKEN !== SESSION_CONTROL_START_TOKEN
+    || sessionControlCredentialEpoch !== 0 || sessionControlCredentialAbort.signal.aborted) return null;
+  const networkId = NETWORK_ID;
+  voiceControlPin ??= createSessionControlPin({
+    hubUrl: COMMHUB_URL, token: SESSION_CONTROL_START_TOKEN, nodeId: NODE_ID, networkId, epoch: 0,
+    currentToken: () => AUTH_TOKEN, currentEpoch: () => NETWORK_ID === networkId ? sessionControlCredentialEpoch : -1,
+    signal: sessionControlCredentialAbort.signal,
+  });
+  return !voiceControlPin.signal.aborted && voiceControlPin.expected.network_id === networkId ? voiceControlPin : null;
+}
 function currentNetworkId(): string {
   return resolvedNetworkIdState.current();
 }
@@ -3284,6 +3300,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #5332 —— 回合控制能力位：客户端据此决定显不显示「停止 / 打断并发送 / 插话」。
       // 只有真有通道的 runtime 才是 true；旧 Hub 会丢这两个键（客户端走白名单兜底）。
       ...turnControlCapabilities(),
+      ...(currentVoiceControlPin() ? { voice_control_v1: true } : {}),
       // #6012 (P0 #2) — 声明本节点支持受控本机附件直读与 local_rel_path，前向兼容新 Hub（旧 Hub 静默忽略，不拒上报）。
       local_attachments_capable: true,
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
@@ -11210,6 +11227,17 @@ async function connectSSE() {
             // restart doorbell is the lifecycle ops shortcut (no config
             // write, just drain + exit 75). Errors logged but never
             // propagated up — supervisor stays connected.
+            if (ev.type === "voice_control") {
+              const pin = currentVoiceControlPin();
+              if (pin && !sseSupersede.inboxSuspended) {
+                void receiveVoiceControl(ev.request_id, {
+                  pin,
+                  session: () => codexAppServerSessionManager.current(),
+                  interrupt: () => executeTurnInterrupt("interrupt"),
+                }).catch(() => warn("[voice] control unavailable or expired"));
+              }
+              continue;
+            }
             if (ev.type === "session_control") {
               void sessionControlBridge?.trigger();
             }

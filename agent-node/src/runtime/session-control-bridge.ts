@@ -48,7 +48,8 @@ export function createSessionControlPin(opts: {
     expected, signal: cancelled.signal, checkpoint, invalidate,
     async post(path, body) {
       checkpoint();
-      if (!/^\/api\/node-session-control\/(?:bridge|pull|source\/(?:(?:directory\/)?(?:daemon|pull|ack)|project-create\/(?:pull|ack))|(?:bg|sc|fk)_[0-9]{13}_[A-Za-z0-9_-]{8,64}\/ack)$/.test(path)) {
+      if (path !== "/api/voice/control/claim" && path !== "/api/voice/control/ack" &&
+          !/^\/api\/node-session-control\/(?:bridge|pull|source\/(?:(?:directory\/)?(?:daemon|pull|ack)|project-create\/(?:pull|ack))|(?:bg|sc|fk)_[0-9]{13}_[A-Za-z0-9_-]{8,64}\/ack)$/.test(path)) {
         throw new SessionBackgroundError("session_control_request_invalid");
       }
       const response = await (opts.fetch ?? globalThis.fetch)(`${hub}${path}`, {
