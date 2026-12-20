@@ -51,6 +51,8 @@ const osTabs: Array<{ id: VisitorOs; label: string }> = [
   { id: 'android', label: 'Android' },
 ]
 
+// Store availability is independent of the desktop download feed.
+const iosStoreUrl = 'https://apps.apple.com/app/id6785448946'
 const cliCommand = 'npm i -g @sleep2agi/agent-network && anet hub start'
 
 const primaryUrl = (a: Asset) => (zh.value ? a.mirrorUrl || a.url : a.url || a.mirrorUrl) || undefined
@@ -78,7 +80,7 @@ const currentMeta = computed(() => {
 
 const osPitch = computed<Record<VisitorOs, { title: string; subtitle: string; note: string }>>(() => ({
   macos: {
-    title: t('下载 ANet macOS 客户端，30 秒本机复现', 'Download ANet for macOS — replay locally in 30s'),
+    title: t('下载 ANet macOS 客户端', 'Download ANet for macOS'),
     subtitle: t(
       '安装后打开「本地工作区」即可启用内置 Hub，无需云服务器，直接招入数字员工并沿用本机 Codex / Claude Code / AGY。',
       'Choose Local Workspace to start the built-in Hub — no cloud server required. Reuse your local Codex, Claude Code, or AGY.',
@@ -86,7 +88,7 @@ const osPitch = computed<Record<VisitorOs, { title: string; subtitle: string; no
     note: t('支持 Apple Silicon（DMG 一键拖入应用程序）', 'Apple Silicon DMG · Drag into Applications'),
   },
   windows: {
-    title: t('下载 ANet Windows 客户端，30 秒本机复现', 'Download ANet for Windows — replay locally in 30s'),
+    title: t('下载 ANet Windows 客户端', 'Download ANet for Windows'),
     subtitle: t(
       '安装后即可打开内置本地 Hub 体验完整会话；在 Windows 上创建本机节点可直接使用本机终端 anet CLI 或 WSL2。',
       'Launch the built-in Hub right away; create local nodes via anet CLI in terminal or WSL2 without needing a cloud server.',
@@ -94,20 +96,23 @@ const osPitch = computed<Record<VisitorOs, { title: string; subtitle: string; no
     note: t('Windows 10 / 11（EXE 安装向导，另提供企业 MSI）', 'Windows 10 / 11 EXE installer (MSI also available)'),
   },
   linux: {
-    title: t('在 Linux 一行命令复现刚才的完整工作流', 'Replay on Linux in one command'),
+    title: t('在 Linux 上启动本地 Hub', 'Start a local Hub on Linux'),
     subtitle: t(
-      'Linux 上 CLI 与本机 daemon 全生命周期已验证，支持 Codex、Claude Agent SDK 与 OpenCode V1/V2 共享服务。',
-      'Full CLI and local daemon lifecycle verified on Linux across Codex, Claude Agent SDK, and OpenCode V1/V2.',
+      '在终端启动 Hub，然后用电脑或手机连接，选择可用的 AI 工具。',
+      'Start the Hub in a terminal, then connect from your computer or phone and choose an AI tool.',
     ),
-    note: t('需要 Node.js ≥ 22.13，支持接入桌面/手机客户端远程控盘', 'Requires Node.js ≥ 22.13 · Connect from desktop or phone'),
+    note: t('需要 Node.js 22.13 或更高版本', 'Requires Node.js 22.13 or later'),
   },
   ios: {
-    title: t('在 iPhone / iPad 上随时派单与审阅回执', 'Dispatch & review receipts on iPhone / iPad'),
+    title: t('在 iPhone 或 iPad 上使用 ANet', 'ANet for iPhone and iPad'),
     subtitle: t(
-      'iOS 客户端通过 TestFlight 邀请提供，连接你的桌面本地 Hub 或团队 Hub 后即可随时查看实时思考流与接力进度。',
-      'iOS is available via TestFlight invitation. Connect to your desktop or team Hub to track live runs from anywhere.',
+      '连接电脑或团队的 Hub，就能在手机上发任务、看进度和收回复。',
+      'Connect to your desktop or team Hub to send tasks, track progress and read replies.',
     ),
-    note: t('可先在电脑端完成 30 秒建员，再用手机无缝接力', 'Start on desktop in 30s, then continue seamlessly on mobile'),
+    note: t(
+      '中国大陆区暂未上架。已获得 TestFlight 邀请的用户可按邀请说明安装。',
+      'Not yet available in mainland China. If you have a TestFlight invitation, follow its installation instructions.',
+    ),
   },
   android: {
     title: t('下载 ANet Android 客户端，手机随时掌管团队', 'Download ANet for Android — manage agents on the go'),
@@ -187,23 +192,24 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
     id="tour-convert"
     data-tour-target="act4-download"
     :class="['convert-panel', { 'is-highlighted': highlighted, 'is-completed': completed }]"
-    :aria-label="t('第 4 幕：下载客户端并本机复现', 'Act 4: Download and replay locally')"
+    :aria-label="t('下载客户端', 'Download ANet')"
   >
     <div class="convert-head">
       <div>
         <span class="convert-kicker">
-          {{ completed ? t('第 4 幕 · 恭喜完成全部模拟演练', 'Act 4 · Walkthrough Complete') : t('第 4 幕 · 零摩擦本机复现', 'Act 4 · Replay Locally') }}
+          {{ completed ? t('第 4 幕 · 已完成交接', 'Act 4 · Walkthrough Complete') : t('第 4 幕 · 获取客户端', 'Act 4 · Replay Locally') }}
         </span>
         <h2>{{ osPitch[selectedOs].title }}</h2>
         <p>{{ osPitch[selectedOs].subtitle }}</p>
       </div>
-      <div class="os-switcher" role="tablist" :aria-label="t('选择你的操作系统', 'Select your OS')">
+      <div class="os-switcher" role="group" :aria-label="t('选择你的操作系统', 'Select your OS')">
         <button
           v-for="tab in osTabs"
           :key="tab.id"
           type="button"
-          role="tab"
-          :aria-selected="selectedOs === tab.id"
+          :data-os="tab.id"
+          :title="detectedOs === tab.id ? t('当前设备', 'This device') : undefined"
+          :aria-pressed="selectedOs === tab.id"
           :class="['os-pill', { 'is-active': selectedOs === tab.id }]"
           @click="selectedOs = tab.id"
         >
@@ -215,7 +221,13 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
 
     <div class="convert-body">
       <div class="convert-primary">
-        <template v-if="currentAsset">
+        <template v-if="selectedOs === 'ios'">
+          <a class="cta-main" :href="iosStoreUrl" :aria-label="t('在 App Store 获取 ANet', 'View ANet in the App Store')">
+            {{ t('在 App Store 获取', 'View in the App Store') }} ↗
+          </a>
+          <p class="cta-meta">{{ osPitch.ios.note }}</p>
+        </template>
+        <template v-else-if="currentAsset">
           <a class="cta-main" :href="primaryUrl(currentAsset)">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" /></svg>
             {{
@@ -241,13 +253,14 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
         </template>
         <template v-else>
           <a class="cta-main" :href="downloadPageHref">
-            {{ t('前往下载页获取 TestFlight 与全部平台', 'View TestFlight & all platforms') }} →
+            {{ t('查看可用安装包', 'View available installers') }} →
           </a>
           <div class="cta-meta">
             <span>{{ osPitch[selectedOs].note }}</span>
           </div>
         </template>
 
+        <p v-if="currentAsset && selectedOs !== 'ios'" class="cli-note">{{ osPitch[selectedOs].note }}</p>
         <div class="cta-links">
           <a :href="gettingStartedHref">{{ t('本机 3 步上手指南', '3-step local quickstart') }} →</a>
           <a :href="downloadPageHref">{{ t('查看全平台安装包与校验', 'All platforms & checksums') }} →</a>
@@ -262,7 +275,7 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
           </button>
         </div>
         <code>{{ cliCommand }}</code>
-        <p class="cli-note">{{ osPitch[selectedOs].note }}</p>
+        <p class="cli-note">{{ t('电脑和 AI 就绪后，创建员工约需 30 秒。首次准备环境可能另需 1–3 分钟。', 'Creating an agent takes about 30 seconds once your computer and AI are ready. Initial setup may take another 1–3 minutes.') }}</p>
       </div>
     </div>
   </section>
@@ -280,7 +293,7 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
 }
 .convert-panel.is-highlighted {
   border-color: var(--vp-c-brand-1);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--vp-c-brand-1) 20%, transparent), 0 16px 36px -18px rgba(37, 99, 235, 0.28);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--vp-c-brand-1) 20%, transparent), 0 16px 36px -18px color-mix(in srgb, var(--an-brand) 15%, transparent);
 }
 .convert-head {
   display: flex;
@@ -325,6 +338,7 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
   max-width: 100%;
 }
 .os-pill {
+  min-height: 40px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -380,17 +394,17 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
   min-height: 48px;
   padding: 10px 20px;
   border-radius: 12px;
-  background: #195ed0;
-  color: #fff;
+  background: var(--an-brand);
+  color: var(--an-on-brand);
   font-size: 15px;
   font-weight: 650;
   text-decoration: none;
-  box-shadow: 0 8px 20px -10px rgba(25, 94, 208, 0.7);
+  box-shadow: 0 8px 20px -10px color-mix(in srgb, var(--an-brand) 38%, transparent);
   transition: background-color 0.15s, transform 0.15s;
 }
 .cta-main:hover {
-  background: #134cb0;
-  color: #fff;
+  background: color-mix(in srgb, var(--an-brand) 90%, var(--an-ink));
+  color: var(--an-on-brand);
   transform: translateY(-1px);
 }
 .cta-main svg {
@@ -404,6 +418,8 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
   flex-shrink: 0;
 }
 .cta-meta {
+  margin: 0;
+  line-height: 1.5;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -485,8 +501,27 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
   .convert-body {
     grid-template-columns: minmax(0, 1fr);
   }
-  .cta-main {
-    width: 100%;
+  .cta-main { width: 100%; text-align: center; }
+  .os-switcher { width: 100%; }
+  .os-pill { flex: 1 1 auto; justify-content: center; min-height: 44px; }
+}
+@media (max-width: 560px) {
+  .os-switcher {
+    display: grid;
+    grid-template-columns: 1.08fr 1.35fr .87fr .7fr 1.16fr;
+    gap: 0;
+    padding: 3px;
+  }
+  .os-pill { position: relative; min-width: 0; padding: 0; font-size: clamp(11px, 3.1vw, 13px); }
+  .os-match {
+    position: absolute;
+    bottom: 4px;
+    width: 5px;
+    height: 5px;
+    padding: 0;
+    overflow: hidden;
+    font-size: 0;
+    background: var(--an-green);
   }
 }
 </style>

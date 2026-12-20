@@ -3,7 +3,7 @@ layout: page
 sidebar: false
 aside: false
 title: 在线模拟体验
-description: 免登录、免配 Key 的 ANet 网页版 1:1 客户端模拟点击教学：30 秒招入数字员工、实时思考流与工具调用、协同作战台多员工接力及本机一键复现。
+description: 在浏览器里试用 ANet，免登录、无需密钥。创建数字员工，编辑并发送第一条模拟任务，查看回复，再转交同事验收。
 searchIntro: |
   # 在线模拟体验 · 1:1 客户端交互教程 {#tour}
 

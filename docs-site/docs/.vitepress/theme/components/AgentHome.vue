@@ -122,7 +122,6 @@ function togglePlayback() {
 }
 onUnmounted(stop)
 const tab = ref(0)
-const workspace = ref<HTMLDetailsElement>()
 const handoff = computed(() => [
   { name: 'Codex', host: 'Linux', color: 'var(--codex)', task: tr('定位问题', 'Diagnose'),
     result: tr('发现重试次数过多，已把日志交给 Claude Code。', 'Found too many retries. Sent the logs to Claude Code.') },
@@ -153,11 +152,6 @@ const mounted = ref(false)
 onMounted(() => { mounted.value = true })
 const mode = computed(() => mounted.value && isDark.value ? 'dark' : 'light')
 const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
-function tryDemo() {
-  if (!workspace.value) return
-  workspace.value.open = true
-  workspace.value.scrollIntoView({ block: 'start' })
-}
 </script>
 
 <template>
@@ -318,7 +312,7 @@ function tryDemo() {
         <img v-for="theme in ['light', 'dark']" :key="theme" :class="theme + '-shot'"
           :src="`/network/${shot.id}-${theme}.webp`" :alt="shot.title" width="2880" height="1800" loading="lazy"/>
       </a>
-      <details ref="workspace" id="workspace"><summary>{{ tr('打开交互演示，试试派活和审批', 'Try assigning and approving tasks') }}</summary>
+      <details id="workspace"><summary>{{ tr('打开交互演示，试试派活和审批', 'Try assigning and approving tasks') }}</summary>
         <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
       </details>
     </section>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import fallback from '../../../../public/desktop/update/fallback.json'
 import claudeMark from '../../marks/claudecode-color.svg?inline'
 import codexMark from '../../marks/codex-color.svg?inline'
@@ -38,7 +38,8 @@ const props = defineProps<{
   streamToolCount: number
   streamShowReply: boolean
   handoffPhase: 'idle' | 'dispatching' | 'reviewing' | 'done'
-  hasCreatedEmployee: boolean
+  draft: string
+  waiting?: 'queued' | 'starting'
 }>()
 
 const emit = defineEmits<{
@@ -48,7 +49,8 @@ const emit = defineEmits<{
   (e: 'select-preset', id: string): void
   (e: 'confirm-create'): void
   (e: 'select-employee', id: string): void
-  (e: 'send-prompt', promptText: string): void
+  (e: 'update:draft', value: string): void
+  (e: 'send-prompt', readOnly?: boolean): void
   (e: 'click-delivery'): void
   (e: 'switch-view', view: StageView): void
   (e: 'trigger-handoff'): void
@@ -60,8 +62,7 @@ const desktopVer = String(fallback.version || '').replace(/^v/, '')
 
 const rosterFilter = ref<'all' | 'working'>('all')
 const inspectorTab = ref<InspectorTab>('tasks')
-const mobilePanel = ref<'chat' | 'roster' | 'inspector'>('chat')
-const composerDraft = ref('')
+const mobilePanel = ref<'chat' | 'roster'>('chat')
 const expandedThinking = ref<Record<string, boolean>>({})
 const chatStreamEl = ref<HTMLElement | null>(null)
 
@@ -75,6 +76,10 @@ const activeMessages = computed<ChatMessage[]>(
 
 watch(
   () => [
+    props.activeEmployeeId,
+    props.waiting,
+    props.stageView,
+    mobilePanel.value,
     activeMessages.value.length,
     props.streamThinkingCount,
     props.streamToolCount,
@@ -82,7 +87,7 @@ watch(
   ],
   async () => {
     await nextTick()
-    if (chatStreamEl.value) {
+    if (chatStreamEl.value && activeMessages.value.length) {
       chatStreamEl.value.scrollTop = chatStreamEl.value.scrollHeight
     }
   },
@@ -111,8 +116,8 @@ function runtimeLogo(rt: RuntimeKind, dark = false) {
 function runtimeName(rt: RuntimeKind) {
   if (rt === 'claude') return 'Claude Code'
   if (rt === 'codex') return 'Codex'
-  if (rt === 'agy') return 'Antigravity'
-  return 'OpenCode V2'
+  if (rt === 'agy') return 'AGY'
+  return 'OpenCode'
 }
 
 function statusText(status: TourEmployee['status']) {
@@ -123,16 +128,112 @@ function statusText(status: TourEmployee['status']) {
   return t('在线', 'Online')
 }
 
+const mobile = computed(() => props.deviceFrame === 'mobile')
+const composerDraft = computed({
+  get: () => props.draft,
+  set: (value: string) => emit('update:draft', value),
+})
+const hasDraft = computed(() => !!props.draft.trim())
+const canSend = computed(() => ['online', 'done'].includes(activeEmployee.value?.status))
+const waitingText = computed(() => {
+  if (props.waiting === 'queued') return t('排队中（前方有任务正在处理）', 'Queued · Another task is running')
+  if (props.waiting === 'starting') return t('启动中（正在连接运行时）', 'Starting · Connecting to the runtime')
+  return ''
+})
+const composer = ref<HTMLTextAreaElement>()
+const help = ref<HTMLDialogElement>()
+const helpSteps = computed(() => [
+  { title: t('先写一份草稿', 'Start with a draft'),
+    body: t('点示例会填入输入框。换成自己的内容，写清希望收到的结果。', 'Choose an example to fill the message box. Edit it to describe what you want back.') },
+  { title: t('确认后发送', 'Review and send'),
+    body: t('点发送才会提交草稿。「发送只读检查」会直接发出检查请求。', 'Send submits your draft. “Send read-only check” sends a separate request immediately.') },
+  { title: t('在这里收回复', 'Follow the same chat'),
+    body: t('排队或启动时不用重复发送。回复会出现在任务下方，你可以接着追问。', 'While a task is queued or starting, you can wait here. The reply appears below your message.') },
+])
+
 function submitComposer() {
-  const fallback = zh.value ? STARTER_PROMPTS[0].promptZh : STARTER_PROMPTS[0].promptEn
-  const text = composerDraft.value.trim() || fallback
-  composerDraft.value = ''
-  emit('send-prompt', text)
+  if (hasDraft.value && canSend.value) emit('send-prompt')
 }
 
-function handleStarterClick(promptZh: string, promptEn: string) {
-  emit('send-prompt', zh.value ? promptZh : promptEn)
+function handleEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.shiftKey || event.ctrlKey || event.metaKey) return
+  event.preventDefault()
+  submitComposer()
 }
+
+async function fillExample(example = STARTER_PROMPTS[0]) {
+  if (hasDraft.value) return
+  mobilePanel.value = 'chat'
+  composerDraft.value = t(example.promptZh, example.promptEn)
+  await nextTick()
+  composer.value?.focus()
+  composer.value?.setSelectionRange(props.draft.length, props.draft.length)
+}
+defineExpose({ fillExample })
+
+// A single ring follows real button bounds, including within the scrolling sheet.
+const stageRoot = ref<HTMLElement>()
+const spotlight = ref<HTMLElement>()
+let observer: ResizeObserver | undefined
+let target: HTMLElement | null = null
+function positionSpotlight() {
+  const el = spotlight.value
+  const root = stageRoot.value
+  if (!el || !root) return
+  const active = root.querySelector<HTMLElement>('.is-hotspot')
+  if (active !== target) {
+    observer?.disconnect()
+    observer?.observe(root)
+    target = active
+    // The online action or a wrapped line can move a centered chip without resizing it.
+    if (active) {
+      observer?.observe(active)
+      const content = active.closest('.empty-starter, .message-list, .modal-card')
+      if (content) observer?.observe(content)
+    }
+  }
+  if (!active) {
+    el.hidden = true
+    return
+  }
+  const rect = active.getBoundingClientRect()
+  const frame = root.getBoundingClientRect()
+  const pane = active.closest('.chat-stream, .modal-card, .warroom')?.getBoundingClientRect() ?? frame
+  if (!rect.width || rect.top < pane.top - 1 || rect.bottom > pane.bottom + 1) {
+    el.hidden = true
+    return
+  }
+  el.hidden = false
+  Object.assign(el.style, {
+    top: rect.top - frame.top - 3 + 'px', left: rect.left - frame.left - 3 + 'px',
+    width: rect.width + 6 + 'px', height: rect.height + 6 + 'px',
+    borderRadius: getComputedStyle(active).borderRadius,
+  })
+}
+onMounted(() => {
+  observer = new ResizeObserver(positionSpotlight)
+  if (stageRoot.value) observer.observe(stageRoot.value)
+  positionSpotlight()
+})
+onBeforeUnmount(() => observer?.disconnect())
+watch(() => props.createModalOpen, async (open) => {
+  mobilePanel.value = 'chat'
+  await nextTick()
+  const selector = open ? '[data-tour-target="preset-ready"]' : '[data-tour-target="add-employee"]'
+  stageRoot.value?.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true })
+})
+watch(() => props.activeEmployeeId, () => { mobilePanel.value = 'chat' })
+watch(
+  () => [props.guidedTarget, props.deviceFrame, props.stageView, props.createModalOpen, mobilePanel.value,
+    activeMessages.value.length, canSend.value, props.streamShowReply, props.waiting, props.handoffPhase],
+  async () => {
+    await nextTick()
+    positionSpotlight()
+    if (target && props.guidedTarget !== 'add-employee') {
+      target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  },
+)
 
 function handleSelectEmployee(id: string) {
   emit('select-employee', id)
@@ -150,7 +251,7 @@ function isThinkingOpen(msgId: string) {
 }
 
 const primaryEmployee = computed(
-  () => props.employees.find((e) => e.id === 'new-agent') ?? props.employees[0],
+  () => props.employees.find((e) => e.id === 'new-agent') ?? props.employees.find((e) => e.id === 'architect') ?? props.employees[0],
 )
 const reviewerEmployee = computed(
   () => props.employees.find((e) => e.id === 'qa-design') ?? props.employees[props.employees.length - 1],
@@ -158,11 +259,11 @@ const reviewerEmployee = computed(
 </script>
 
 <template>
-  <div :class="['stage-outer', `frame-${deviceFrame}`]">
-    <!-- ==================== DESKTOP WINDOW REPLICA ==================== -->
-    <div v-if="deviceFrame === 'desktop'" class="desktop-window" role="region" :aria-label="t('ANet 桌面客户端模拟窗口', 'ANet Desktop Client Simulator')">
+  <div ref="stageRoot" :class="['stage-outer', 'frame-' + deviceFrame]" @scroll.capture="positionSpotlight">
+    <div :class="mobile ? 'mobile-shell' : 'desktop-window'" role="region"
+      :aria-label="mobile ? t('ANet 手机客户端模拟视图', 'ANet mobile simulator') : t('ANet 桌面客户端模拟窗口', 'ANet desktop simulator')">
       <!-- macOS-style Window Bar -->
-      <header class="win-chrome">
+      <header v-if="!mobile" class="win-chrome" :inert="createModalOpen">
         <div class="win-dots" aria-hidden="true">
           <span class="dot red" />
           <span class="dot yellow" />
@@ -194,10 +295,53 @@ const reviewerEmployee = computed(
           </button>
         </div>
       </header>
+      <div v-if="mobile" class="mobile-statusbar" aria-hidden="true">
+        <span>9:41</span>
+        <span class="mobile-notch" />
+        <span>5G · 100%</span>
+      </div>
 
-      <div class="win-body">
+      <header v-if="mobile" class="mobile-topbar" :inert="createModalOpen">
+        <div class="mobile-top-left">
+          <span v-if="stageView === 'chat' && mobilePanel === 'chat'" class="emp-avatar sm"
+            aria-hidden="true" :style="{ '--av-color': activeEmployee.accent }">
+            {{ activeEmployee.initials }}
+            <i :class="['status-dot', 'st-' + activeEmployee.status]" />
+          </span>
+          <img v-else src="/network/mark.svg" alt="" class="win-logo" />
+          <div>
+            <strong>
+              {{
+                stageView === 'warroom'
+                  ? t('协同作战台', 'War Room')
+                  : mobilePanel === 'roster'
+                    ? t('数字员工', 'Agents')
+                    : activeEmployee?.alias
+              }}
+            </strong>
+            <small :class="stageView === 'chat' && mobilePanel === 'chat' && 'st-' + activeEmployee.status">
+              {{
+                stageView === 'warroom' || mobilePanel === 'roster'
+                  ? t(`在岗 ${onlineCount}/${employees.length}`, `Online ${onlineCount}/${employees.length}`)
+                  : waitingText || statusText(activeEmployee.status)
+              }}
+            </small>
+          </div>
+        </div>
+        <button
+          type="button"
+          data-tour-target="add-employee"
+          :class="['add-btn', { 'is-hotspot': isHotspot('add-employee') }]"
+          :aria-label="t('新建数字员工', 'Add digital employee')"
+          @click="emit('open-create')"
+        >
+          +
+        </button>
+      </header>
+
+      <div :class="mobile ? 'mobile-body' : 'win-body'" :inert="createModalOpen">
         <!-- Far-left Icon Rail (1:1 ANet) -->
-        <aside class="icon-rail" :aria-label="t('客户端导航栏', 'Client navigation')">
+        <aside v-if="!mobile" class="icon-rail" :aria-label="t('客户端导航栏', 'Client navigation')">
           <button
             type="button"
             :class="['rail-btn', { 'is-active': stageView === 'chat' }]"
@@ -220,11 +364,10 @@ const reviewerEmployee = computed(
               <path d="M4 5h6v6H4zM14 5h6v6h-6zM9 14h6v6H9zM7 11v5h2M17 11v5h-2" />
             </svg>
             <span>{{ t('作战台', 'Team') }}</span>
-            <span v-if="isHotspot('nav-warroom')" class="hotspot-tag">{{ t('点这里', 'Click') }}</span>
           </button>
           <button
             type="button"
-            class="rail-btn"
+            class="rail-btn rail-inspector"
             :title="t('右侧任务与名片', 'Tasks & Profile')"
             @click="inspectorTab = inspectorTab === 'tasks' ? 'profile' : 'tasks'"
           >
@@ -238,8 +381,8 @@ const reviewerEmployee = computed(
         </aside>
 
         <!-- Roster Sidebar -->
-        <aside class="roster-col" :aria-label="t('数字员工列表', 'Digital employee roster')">
-          <div class="roster-head">
+        <aside v-if="!mobile || (stageView === 'chat' && mobilePanel === 'roster')" class="roster-col" :aria-label="t('数字员工列表', 'Digital employee roster')">
+          <div v-if="!mobile" class="roster-head">
             <div class="roster-meta">
               <strong>{{ employees.length }} {{ t('个员工', 'agents') }}</strong>
               <span class="roster-pill">{{ t('分组 · 部门', 'By Dept') }}</span>
@@ -252,7 +395,6 @@ const reviewerEmployee = computed(
               @click="emit('open-create')"
             >
               +
-              <span v-if="isHotspot('add-employee')" class="hotspot-tag below">{{ t('点 + 招人', 'Click +') }}</span>
             </button>
           </div>
 
@@ -274,6 +416,7 @@ const reviewerEmployee = computed(
           </div>
 
           <div class="roster-list">
+            <p v-if="!filteredEmployees.length" class="roster-empty">{{ t('暂无进行中的任务', 'No active tasks') }}</p>
             <button
               v-for="emp in filteredEmployees"
               :key="emp.id"
@@ -300,10 +443,10 @@ const reviewerEmployee = computed(
         </aside>
 
         <!-- Main Center Pane: Chat OR War Room -->
-        <div class="center-pane">
+        <div v-if="!mobile || stageView === 'warroom' || mobilePanel === 'chat'" class="center-pane">
           <!-- CHAT VIEW -->
           <template v-if="stageView === 'chat' && activeEmployee">
-            <header class="chat-head">
+            <header v-if="!mobile" class="chat-head">
               <div class="chat-head-left">
                 <span class="emp-avatar sm" :style="{ '--av-color': activeEmployee.accent }">
                   {{ activeEmployee.initials }}
@@ -315,7 +458,8 @@ const reviewerEmployee = computed(
                     <span class="head-usage">{{ t('24h', '24h') }} {{ activeEmployee.usage24h }}</span>
                   </div>
                   <span :class="['head-status', `st-${activeEmployee.status}`]">
-                    {{ statusText(activeEmployee.status) }} · {{ zh ? activeEmployee.hostZh : activeEmployee.hostEn }}
+                    {{ waitingText || statusText(activeEmployee.status) }}
+                    <template v-if="!waitingText"> · {{ zh ? activeEmployee.hostZh : activeEmployee.hostEn }}</template>
                   </span>
                 </div>
               </div>
@@ -331,52 +475,54 @@ const reviewerEmployee = computed(
               </div>
             </header>
 
-            <div ref="chatStreamEl" class="chat-stream" role="log" aria-live="polite">
-              <!-- Empty state with starter prompt chips (Act 2) -->
-              <div v-if="activeMessages.length === 0" class="empty-starter">
-                <div class="starter-avatar" :style="{ '--av-color': activeEmployee.accent }">
-                  {{ activeEmployee.initials }}
+            <div ref="chatStreamEl" class="chat-stream" :class="{ 'is-empty': !activeMessages.length }">
+              <div v-if="!activeMessages.length" class="empty-starter">
+                <button type="button" class="help-toggle" data-tour-target="starter-help" aria-haspopup="dialog"
+                  :aria-label="t('如何发出第一条任务', 'Your first task')" @click="help?.showModal()">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.2 9a2.8 2.8 0 1 1 4 2.6c-.9.4-1.2 1-1.2 2M12 16.5h.01"/></svg>
+                </button>
+                <div class="starter-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M7 19.5 3 21l1.4-4.3A9.6 9.6 0 1 1 7 19.5Z"/><path stroke-width="3" d="M8 11h.01m4 0h.01m4 0h.01"/></svg>
                 </div>
-                <h3>
-                  {{
-                    zh
-                      ? `${activeEmployee.alias} 已就绪，给 TA 派第一条任务`
-                      : `${activeEmployee.alias} is online — send your first task`
-                  }}
-                </h3>
-                <p>
-                  {{
-                    t(
-                      '已绑定一键开箱模型预设与本机代码上下文。点击下方推荐任务，立即观察实时 Thinking 过程与工具调用。',
-                      'Connected with your 1-click model preset and local repo context. Pick a starter task below to stream live Thinking and tool calls.',
-                    )
-                  }}
+                <h3>{{ zh ? `和 ${activeEmployee.alias} 聊聊` : `Chat with ${activeEmployee.alias}` }}</h3>
+                <p aria-live="polite">
+                  {{ !canSend ? t('正在连接这台电脑，可以先写好草稿。', 'Connecting to this computer. You can start a draft.')
+                    : hasDraft ? t('改好后点发送，进度和回复会出现在这里。', 'Send when ready. Progress and replies will appear here.')
+                    : t('点一个示例填入输入框，改好后再发送。', 'Pick an example to edit, then send it when ready.') }}
                 </p>
-                <div class="starter-chips">
-                  <button
-                    v-for="(sp, idx) in STARTER_PROMPTS"
-                    :key="sp.id"
-                    type="button"
+                <div v-if="!hasDraft" class="starter-chips">
+                  <button v-for="(sp, idx) in STARTER_PROMPTS" :key="sp.id" type="button"
                     :data-tour-target="idx === 0 ? 'starter-chip' : undefined"
                     :class="['starter-chip', { 'is-hotspot': idx === 0 && isHotspot('starter-chip') }]"
-                    @click="handleStarterClick(sp.promptZh, sp.promptEn)"
-                  >
-                    <span class="chip-arrow">✦</span>
-                    <span>{{ zh ? sp.titleZh : sp.titleEn }}</span>
-                    <span v-if="idx === 0 && isHotspot('starter-chip')" class="hotspot-tag">{{ t('点此派单', 'Click to send') }}</span>
+                    @click="fillExample(sp)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path v-if="idx === 0" d="M8 6h13M8 12h13M8 18h13M3 6h.1M3 12h.1M3 18h.1"/>
+                      <path v-else d="M11 4H5a2 2 0 0 0-2 2v13c0 1 .9 2 2 2h13c1.1 0 2-1 2-2v-6M16 5l3 3M9 15l4-1 9-9-3-3-9 9-1 4Z"/>
+                    </svg>
+                    <span>
+                      <strong>{{ t(sp.titleZh, sp.titleEn) }}</strong>
+                      <small>{{ t(sp.promptZh, sp.promptEn) }}</small>
+                    </span>
+                    <svg class="chip-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg>
                   </button>
                 </div>
+                <button v-if="!hasDraft && activeEmployee.status === 'online'" type="button"
+                  class="read-only" data-tour-target="readonly-check" @click="emit('send-prompt', true)">
+                  <strong><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 6c0 9 3 13 9 16 6-3 9-7 9-16Z M8 12l3 3 5-6"/></svg>
+                    {{ t('发送只读检查', 'Send read-only check') }}
+                  </strong>
+                  <small>{{ t('请它用 3 点回复目录和运行环境信息，不改文件。', 'Ask for three points about the folder and runtime, with no file changes.') }}</small>
+                </button>
               </div>
-
               <!-- Messages -->
-              <template v-else>
+              <div v-else class="message-list" role="log" aria-live="polite">
                 <div
                   v-for="msg in activeMessages"
                   :key="msg.id"
                   :class="['msg-row', `from-${msg.sender}`]"
                 >
                   <div v-if="msg.sender === 'user'" class="user-bubble">
-                    <div class="bubble-meta">{{ msg.author }} · {{ msg.time }}</div>
+                    <div class="bubble-meta">{{ t('你', 'You') }} · {{ msg.time }}</div>
                     <p>{{ zh ? msg.textZh : msg.textEn }}</p>
                   </div>
 
@@ -393,16 +539,16 @@ const reviewerEmployee = computed(
                       <strong>{{ msg.author }}</strong>
                       <span>{{ msg.time }}</span>
                       <span v-if="streaming && msg.id === 'act2-reply'" class="live-pill">
-                        {{ t('实时推理中…', 'Streaming…') }}
+                        {{ t('模拟执行中…', 'Simulating…') }}
                       </span>
                     </div>
 
                     <!-- Collapsible Thinking Stream -->
                     <div v-if="msg.thinkingZh?.length" class="thinking-box">
-                      <button type="button" class="thinking-toggle" @click="toggleThinking(msg.id)">
+                      <button type="button" class="thinking-toggle" :aria-expanded="isThinkingOpen(msg.id)" @click="toggleThinking(msg.id)">
                         <span class="think-label">
                           <i>✦</i>
-                          {{ t('Thinking · 思考过程', 'Thinking · Reasoning') }}
+                          {{ t('Thinking · 模拟过程', 'Thinking · Simulation') }}
                         </span>
                         <span class="think-caret">{{ isThinkingOpen(msg.id) ? '▾' : '▸' }}</span>
                       </button>
@@ -464,41 +610,44 @@ const reviewerEmployee = computed(
                           {{ t('去作战台转交验收 →', 'Open War Room to hand off →') }}
                         </span>
                       </div>
-                      <span v-if="msg.delivery.canHandoff && isHotspot('delivery-card')" class="hotspot-tag">
-                        {{ t('点击继续', 'Click next') }}
-                      </span>
+                    </button>
+                    <button v-if="msg.id === 'check-reply' && msg === activeMessages.at(-1) && !hasDraft"
+                      type="button" data-tour-target="starter-chip" class="continue-draft"
+                      :class="{ 'is-hotspot': isHotspot('starter-chip') }" @click="fillExample()">
+                      {{ t('用示例起草第一条任务', 'Draft a task from an example') }} →
                     </button>
                   </article>
                 </div>
-              </template>
+                <p v-if="waiting" class="waiting-stage" :data-waiting="waiting" role="status">
+                  {{ waitingText }}
+                </p>
+              </div>
             </div>
 
-            <!-- Composer Bar (1:1 ANet) -->
             <form class="composer" @submit.prevent="submitComposer">
-              <input
-                v-model="composerDraft"
-                type="text"
-                :placeholder="zh ? `给 ${activeEmployee.alias} 发任务…` : `Message ${activeEmployee.alias}…`"
-                :aria-label="t('输入任务指令', 'Message agent')"
-              />
+              <textarea ref="composer" v-model="composerDraft" rows="1" data-tour-target="composer"
+                :placeholder="zh ? `发消息给 ${activeEmployee.alias}…` : `Message ${activeEmployee.alias}…`"
+                :aria-label="t('输入任务指令', 'Message agent')" @keydown.enter="handleEnter" />
               <div class="composer-bar">
                 <div class="composer-pills">
-                  <span class="mini-pill">{{ activeEmployee.model }}</span>
-                  <span class="mini-pill">✦ Thinking</span>
+                  <span class="mini-pill">{{ runtimeName(activeEmployee.runtime) }}</span>
+                  <span>{{ t('模拟流式演示', 'Simulated streaming') }}</span>
                 </div>
-                <button type="submit" class="send-btn">
-                  ↑ {{ t('发送', 'Send') }}
+                <button type="submit" data-tour-target="send-task" class="send-btn"
+                  :class="{ 'is-hotspot': isHotspot('send-task') && canSend }"
+                  :disabled="!hasDraft || !canSend">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg>
+                  {{ t('发送', 'Send') }}
                 </button>
               </div>
             </form>
           </template>
-
           <!-- WAR ROOM VIEW (Act 3) -->
-          <div v-else class="warroom">
+          <div v-else-if="!mobile" class="warroom">
             <header class="war-head">
               <div>
                 <strong>{{ t('协同作战台 · 团队全景', 'War Room · Team Relay') }}</strong>
-                <p>{{ t('跨机器数字员工实时在岗出勤与接力派单闭环', 'Live attendance & cross-agent task handoff across machines') }}</p>
+                <p>{{ t('查看员工状态，将任务交给同事验收', 'See who is online and hand off a task for review') }}</p>
               </div>
               <div class="war-stats">
                 <span class="stat-chip ok">
@@ -508,7 +657,7 @@ const reviewerEmployee = computed(
                 <span class="stat-chip">
                   {{
                     handoffPhase === 'done'
-                      ? t('回执已闭环 ✓', 'Receipt closed ✓')
+                      ? t('已验收 ✓', 'Review complete ✓')
                       : handoffPhase === 'idle'
                         ? t('1 项待转交', '1 ready to hand off')
                         : t('接力进行中…', 'Relay active…')
@@ -527,7 +676,7 @@ const reviewerEmployee = computed(
                 <strong>{{ primaryEmployee.alias }}</strong>
                 <small>{{ zh ? primaryEmployee.roleZh : primaryEmployee.roleEn }}</small>
                 <span class="node-host">{{ zh ? primaryEmployee.hostZh : primaryEmployee.hostEn }}</span>
-                <span class="node-badge">{{ t('产出 PR #4435', 'Built PR #4435') }}</span>
+                <span class="node-badge">{{ t('产出 PR #128', 'Built PR #128') }}</span>
               </div>
 
               <div class="relay-link">
@@ -547,7 +696,7 @@ const reviewerEmployee = computed(
                     handoffPhase === 'idle'
                       ? t('等待转交验收', 'Awaiting handoff')
                       : handoffPhase === 'dispatching'
-                        ? t('派单脉冲传输中…', 'Dispatching task…')
+                        ? t('正在转交…', 'Sending for review…')
                         : handoffPhase === 'reviewing'
                           ? t('QA-Design 走查中…', 'QA-Design verifying…')
                           : t('回执已送回原会话 ✓', 'Receipt delivered ✓')
@@ -578,12 +727,12 @@ const reviewerEmployee = computed(
             <!-- Handoff Action Strip -->
             <div class="relay-cta-bar">
               <div class="relay-cta-copy">
-                <strong>{{ t('PR #4435 · 修复登录网关偶发 502', 'PR #4435 · Fix sign-in 502 backoff') }}</strong>
+                <strong>{{ t('PR #128 · 修复登录网关偶发 502', 'PR #128 · Fix sign-in 502 backoff') }}</strong>
                 <span>
                   {{
                     handoffPhase === 'done'
-                      ? t('QA-Design 已完成 1440×900 与 390×844 走查，结构化回执已写回 Fullstack-Dev 会话。', 'QA-Design verified desktop & mobile viewports and posted the closed-loop receipt back to Fullstack-Dev.')
-                      : t('一键把研发产出转交 QA-Design 验收，结果自动回传原会话。', 'Hand off engineering output to QA-Design; receipt returns automatically to the original chat.')
+                      ? t('QA-Design 已完成桌面和手机走查，回执已发到原会话。', 'QA-Design checked both layouts and posted a receipt in the original chat.')
+                      : t('由 QA-Design 验收，结果会回到原会话。', 'QA-Design will report back in the original chat.')
                   }}
                 </span>
               </div>
@@ -594,19 +743,16 @@ const reviewerEmployee = computed(
                   'handoff-btn',
                   { 'is-done': handoffPhase === 'done', 'is-hotspot': isHotspot('dispatch-handoff') },
                 ]"
-                :disabled="handoffPhase === 'dispatching' || handoffPhase === 'reviewing'"
-                @click="emit('trigger-handoff')"
+                :disabled="handoffPhase === 'dispatching' || handoffPhase === 'reviewing' || primaryEmployee.status === 'working' || reviewerEmployee.status === 'working'"
+                @click="handoffPhase === 'done' ? handleSelectEmployee(primaryEmployee.id) : emit('trigger-handoff')"
               >
                 {{
                   handoffPhase === 'done'
-                    ? t('再次演示接力', 'Replay handoff')
+                    ? t('查看验收回执', 'View receipt')
                     : handoffPhase === 'idle'
-                      ? t('一键转交派单给 QA-Design', 'Hand off to QA-Design')
+                      ? t('转交 QA-Design 验收', 'Hand off to QA-Design')
                       : t('验收流转中…', 'Relaying…')
                 }}
-                <span v-if="isHotspot('dispatch-handoff')" class="hotspot-tag">
-                  {{ t('点此转交', 'Click relay') }}
-                </span>
               </button>
             </div>
 
@@ -616,17 +762,17 @@ const reviewerEmployee = computed(
                 <div class="wt-top">
                   <span class="wt-prio">{{ task.priority }}</span>
                   <span class="wt-id">{{ task.id }}</span>
-                  <span :class="['wt-state', { 'is-done': task.id === '#4435' && handoffPhase === 'done' }]">
+                  <span :class="['wt-state', { 'is-done': task.primary && handoffPhase === 'done' }]">
                     {{
-                      task.id === '#4435' && handoffPhase === 'done'
-                        ? t('回执闭环', 'Verified')
+                      task.primary && handoffPhase === 'done'
+                        ? t('已验收', 'Verified')
                         : t('进行中', 'In progress')
                     }}
                   </span>
                 </div>
                 <h4>{{ zh ? task.titleZh : task.titleEn }}</h4>
                 <div class="wt-meta">
-                  <span>{{ task.owner }} → {{ task.reviewer }}</span>
+                  <span>{{ task.primary ? primaryEmployee.alias : task.owner }} → {{ task.reviewer }}</span>
                   <div class="wt-tags">
                     <span v-for="tag in (zh ? task.tagsZh : task.tagsEn)" :key="tag">{{ tag }}</span>
                   </div>
@@ -634,10 +780,67 @@ const reviewerEmployee = computed(
               </article>
             </div>
           </div>
+          <!-- Mobile War Room -->
+          <div v-else class="mobile-warroom">
+            <div class="mobile-relay-pair">
+              <div class="m-node">
+                <span class="emp-avatar sm" :style="{ '--av-color': primaryEmployee.accent }">
+                  {{ primaryEmployee.initials }}
+                  <i :class="['status-dot', `st-${primaryEmployee.status}`]" />
+                </span>
+                <strong>{{ primaryEmployee.alias }}</strong>
+                <small>{{ t('PR #128', 'PR #128') }}</small>
+              </div>
+              <div class="m-arrow" :class="{ 'is-flowing': handoffPhase !== 'idle' }">
+                →
+              </div>
+              <div class="m-node">
+                <span class="emp-avatar sm" :style="{ '--av-color': reviewerEmployee.accent }">
+                  {{ reviewerEmployee.initials }}
+                  <i :class="['status-dot', `st-${reviewerEmployee.status}`]" />
+                </span>
+                <strong>{{ reviewerEmployee.alias }}</strong>
+                <small>{{ statusText(reviewerEmployee.status) }}</small>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-tour-target="dispatch-handoff"
+              :class="[
+                'handoff-btn full',
+                { 'is-done': handoffPhase === 'done', 'is-hotspot': isHotspot('dispatch-handoff') },
+              ]"
+              :disabled="handoffPhase === 'dispatching' || handoffPhase === 'reviewing' || primaryEmployee.status === 'working' || reviewerEmployee.status === 'working'"
+              @click="handoffPhase === 'done' ? handleSelectEmployee(primaryEmployee.id) : emit('trigger-handoff')"
+            >
+              {{
+                handoffPhase === 'done'
+                  ? t('查看验收回执', 'View receipt')
+                  : handoffPhase === 'idle'
+                    ? t('转交 QA-Design 验收', 'Hand off to QA-Design')
+                    : t('验收流转中…', 'Relaying…')
+              }}
+            </button>
+
+            <div class="war-board single">
+              <article v-for="task in WARROOM_TASKS" :key="task.id" class="war-task-card">
+                <div class="wt-top">
+                  <span class="wt-prio">{{ task.priority }}</span>
+                  <span class="wt-id">{{ task.id }}</span>
+                  <span :class="['wt-state', { 'is-done': task.primary && handoffPhase === 'done' }]">
+                    {{ task.primary && handoffPhase === 'done' ? t('已验收', 'Verified') : t('进行中', 'Active') }}
+                  </span>
+                </div>
+                <h4>{{ zh ? task.titleZh : task.titleEn }}</h4>
+                <small>{{ task.primary ? primaryEmployee.alias : task.owner }} → {{ task.reviewer }}</small>
+              </article>
+            </div>
+          </div>
         </div>
 
         <!-- Right Inspector Panel -->
-        <aside class="inspector-col" :aria-label="t('右侧任务与员工名片', 'Tasks and employee inspector')">
+        <aside v-if="!mobile" class="inspector-col" :aria-label="t('右侧任务与员工名片', 'Tasks and employee inspector')">
           <div class="insp-tabs">
             <button
               type="button"
@@ -672,9 +875,9 @@ const reviewerEmployee = computed(
               <strong>{{ zh ? task.titleZh : task.titleEn }}</strong>
               <small>
                 {{
-                  task.id === '#4435' && handoffPhase === 'done'
+                  task.primary && handoffPhase === 'done'
                     ? t('✓ QA-Design 已回执确认', '✓ Signed off by QA-Design')
-                    : `${task.owner} · ${task.reviewer}`
+                    : `${task.primary ? primaryEmployee.alias : task.owner} · ${task.reviewer}`
                 }}
               </small>
             </div>
@@ -715,310 +918,8 @@ const reviewerEmployee = computed(
         </aside>
       </div>
 
-      <!-- Act 1 Modal: New Digital Employee (Inside Desktop Frame) -->
-      <div v-if="createModalOpen" class="modal-backdrop" role="dialog" aria-modal="true" :aria-label="t('新建数字员工', 'Create Digital Employee')">
-        <div class="modal-card">
-          <div class="modal-head">
-            <div>
-              <span class="modal-kicker">{{ t('向导式创建 · 30 秒上线', 'Guided Setup · Ready in 30s') }}</span>
-              <h3>{{ t('招入首位数字员工', 'Add your first digital employee') }}</h3>
-            </div>
-            <button type="button" class="modal-close" :aria-label="t('关闭', 'Close')" @click="emit('close-create')">×</button>
-          </div>
-
-          <div class="modal-section">
-            <label>{{ t('1. 选择岗位角色', '1. Pick a role') }}</label>
-            <div class="role-grid">
-              <button
-                v-for="role in ROLE_OPTIONS"
-                :key="role.id"
-                type="button"
-                :class="['role-option', { 'is-selected': selectedRoleId === role.id }]"
-                @click="emit('select-role', role.id)"
-              >
-                <span class="emp-avatar xs" :style="{ '--av-color': role.accent }">{{ role.initials }}</span>
-                <strong>{{ zh ? role.nameZh : role.nameEn }}</strong>
-                <small>{{ zh ? role.descZh : role.descEn }}</small>
-              </button>
-            </div>
-          </div>
-
-          <div class="modal-section">
-            <label>{{ t('2. 一键开箱模型预设（免配 Key）', '2. Model preset (zero-key ready)') }}</label>
-            <div class="preset-list">
-              <button
-                v-for="(preset, idx) in MODEL_PRESETS"
-                :key="preset.id"
-                type="button"
-                :data-tour-target="idx === 0 ? 'preset-ready' : undefined"
-                :class="[
-                  'preset-option',
-                  { 'is-selected': selectedPresetId === preset.id, 'is-hotspot': idx === 0 && isHotspot('preset-ready') },
-                ]"
-                @click="emit('select-preset', preset.id)"
-              >
-                <img :src="runtimeLogo(preset.runtime)" alt="" class="rt-ico light-only" />
-                <img :src="runtimeLogo(preset.runtime, true)" alt="" class="rt-ico dark-only" />
-                <div class="preset-copy">
-                  <div class="preset-top">
-                    <strong>{{ zh ? preset.labelZh : preset.labelEn }}</strong>
-                    <span class="preset-badge">{{ zh ? preset.badgeZh : preset.badgeEn }}</span>
-                  </div>
-                  <small>{{ zh ? preset.noteZh : preset.noteEn }} · <code>{{ preset.model }}</code></small>
-                </div>
-                <span v-if="idx === 0 && isHotspot('preset-ready')" class="hotspot-tag">
-                  {{ t('选此预设', 'Pick preset') }}
-                </span>
-              </button>
-            </div>
-          </div>
-
-          <div class="modal-foot">
-            <button type="button" class="btn-cancel" @click="emit('close-create')">{{ t('取消', 'Cancel') }}</button>
-            <button
-              type="button"
-              data-tour-target="confirm-create"
-              :class="['btn-confirm', { 'is-hotspot': isHotspot('confirm-create') }]"
-              @click="emit('confirm-create')"
-            >
-              {{ t('创建并上线', 'Create & Go Online') }}
-              <span v-if="isHotspot('confirm-create')" class="hotspot-tag">{{ t('点此创建', 'Create') }}</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ==================== MOBILE CLIENT VIEW REPLICA ==================== -->
-    <div v-else class="mobile-shell" role="region" :aria-label="t('ANet 手机客户端模拟视图', 'ANet Mobile Client Simulator')">
-      <div class="mobile-statusbar" aria-hidden="true">
-        <span>9:41</span>
-        <span class="mobile-notch" />
-        <span>5G · 100%</span>
-      </div>
-
-      <header class="mobile-topbar">
-        <div class="mobile-top-left">
-          <img src="/network/mark.svg" alt="" class="win-logo" />
-          <div>
-            <strong>
-              {{
-                stageView === 'warroom'
-                  ? t('协同作战台', 'War Room')
-                  : mobilePanel === 'roster'
-                    ? t('数字员工', 'Agents')
-                    : activeEmployee?.alias
-              }}
-            </strong>
-            <small>
-              {{
-                stageView === 'warroom'
-                  ? t(`在岗 ${onlineCount}/${employees.length}`, `Online ${onlineCount}/${employees.length}`)
-                  : statusText(activeEmployee?.status ?? 'online')
-              }}
-            </small>
-          </div>
-        </div>
-        <button
-          type="button"
-          data-tour-target="add-employee"
-          :class="['add-btn', { 'is-hotspot': isHotspot('add-employee') }]"
-          :aria-label="t('新建数字员工', 'Add digital employee')"
-          @click="emit('open-create')"
-        >
-          +
-          <span v-if="isHotspot('add-employee')" class="hotspot-tag below">{{ t('点 +', 'Click +') }}</span>
-        </button>
-      </header>
-
-      <div class="mobile-body">
-        <!-- Mobile Roster Panel -->
-        <div v-if="stageView === 'chat' && mobilePanel === 'roster'" class="mobile-roster">
-          <button
-            v-for="emp in employees"
-            :key="emp.id"
-            type="button"
-            :class="['emp-row', { 'is-selected': emp.id === activeEmployeeId }]"
-            @click="handleSelectEmployee(emp.id)"
-          >
-            <span class="emp-avatar" :style="{ '--av-color': emp.accent }">
-              {{ emp.initials }}
-              <i :class="['status-dot', `st-${emp.status}`]" />
-            </span>
-            <span class="emp-info">
-              <span class="emp-top">
-                <strong>{{ emp.alias }}</strong>
-                <small>{{ emp.usage24h }}</small>
-              </span>
-              <span class="emp-sub">
-                <span :class="['sub-state', `st-${emp.status}`]">{{ statusText(emp.status) }}</span>
-                · {{ zh ? emp.roleZh : emp.roleEn }}
-              </span>
-            </span>
-          </button>
-        </div>
-
-        <!-- Mobile War Room -->
-        <div v-else-if="stageView === 'warroom'" class="mobile-warroom">
-          <div class="mobile-relay-pair">
-            <div class="m-node">
-              <span class="emp-avatar sm" :style="{ '--av-color': primaryEmployee.accent }">
-                {{ primaryEmployee.initials }}
-                <i :class="['status-dot', `st-${primaryEmployee.status}`]" />
-              </span>
-              <strong>{{ primaryEmployee.alias }}</strong>
-              <small>{{ t('PR #4435', 'PR #4435') }}</small>
-            </div>
-            <div class="m-arrow" :class="{ 'is-flowing': handoffPhase !== 'idle' }">
-              →
-            </div>
-            <div class="m-node">
-              <span class="emp-avatar sm" :style="{ '--av-color': reviewerEmployee.accent }">
-                {{ reviewerEmployee.initials }}
-                <i :class="['status-dot', `st-${reviewerEmployee.status}`]" />
-              </span>
-              <strong>{{ reviewerEmployee.alias }}</strong>
-              <small>{{ statusText(reviewerEmployee.status) }}</small>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            data-tour-target="dispatch-handoff"
-            :class="[
-              'handoff-btn full',
-              { 'is-done': handoffPhase === 'done', 'is-hotspot': isHotspot('dispatch-handoff') },
-            ]"
-            :disabled="handoffPhase === 'dispatching' || handoffPhase === 'reviewing'"
-            @click="emit('trigger-handoff')"
-          >
-            {{
-              handoffPhase === 'done'
-                ? t('回执已闭环 ✓（点击重演）', 'Receipt closed ✓ (Replay)')
-                : handoffPhase === 'idle'
-                  ? t('一键转交派单给 QA-Design', 'Hand off to QA-Design')
-                  : t('验收流转中…', 'Relaying…')
-            }}
-            <span v-if="isHotspot('dispatch-handoff')" class="hotspot-tag">{{ t('点此转交', 'Relay') }}</span>
-          </button>
-
-          <div class="war-board single">
-            <article v-for="task in WARROOM_TASKS" :key="task.id" class="war-task-card">
-              <div class="wt-top">
-                <span class="wt-prio">{{ task.priority }}</span>
-                <span class="wt-id">{{ task.id }}</span>
-                <span :class="['wt-state', { 'is-done': task.id === '#4435' && handoffPhase === 'done' }]">
-                  {{ task.id === '#4435' && handoffPhase === 'done' ? t('已闭环', 'Verified') : t('进行中', 'Active') }}
-                </span>
-              </div>
-              <h4>{{ zh ? task.titleZh : task.titleEn }}</h4>
-              <small>{{ task.owner }} → {{ task.reviewer }}</small>
-            </article>
-          </div>
-        </div>
-
-        <!-- Mobile Chat View -->
-        <div v-else class="mobile-chat">
-          <div ref="chatStreamEl" class="chat-stream compact" role="log" aria-live="polite">
-            <div v-if="activeMessages.length === 0 && activeEmployee" class="empty-starter compact">
-              <h3>{{ zh ? `${activeEmployee.alias} 已在线` : `${activeEmployee.alias} is online` }}</h3>
-              <p>{{ t('点击推荐任务立即体验流式思考与交付卡片。', 'Tap a starter task to stream Thinking & delivery card.') }}</p>
-              <div class="starter-chips">
-                <button
-                  v-for="(sp, idx) in STARTER_PROMPTS"
-                  :key="sp.id"
-                  type="button"
-                  :data-tour-target="idx === 0 ? 'starter-chip' : undefined"
-                  :class="['starter-chip', { 'is-hotspot': idx === 0 && isHotspot('starter-chip') }]"
-                  @click="handleStarterClick(sp.promptZh, sp.promptEn)"
-                >
-                  <span class="chip-arrow">✦</span>
-                  <span>{{ zh ? sp.titleZh : sp.titleEn }}</span>
-                  <span v-if="idx === 0 && isHotspot('starter-chip')" class="hotspot-tag">{{ t('点此派单', 'Tap') }}</span>
-                </button>
-              </div>
-            </div>
-
-            <template v-else>
-              <div v-for="msg in activeMessages" :key="msg.id" :class="['msg-row', `from-${msg.sender}`]">
-                <div v-if="msg.sender === 'user'" class="user-bubble">
-                  <p>{{ zh ? msg.textZh : msg.textEn }}</p>
-                </div>
-                <div v-else-if="msg.sender === 'system'" class="system-receipt">
-                  <span class="receipt-dot" />
-                  <div>
-                    <strong>{{ zh ? msg.receiptBadgeZh : msg.receiptBadgeEn }}</strong>
-                    <p>{{ zh ? msg.textZh : msg.textEn }}</p>
-                  </div>
-                </div>
-                <article v-else class="agent-card">
-                  <div class="agent-card-head">
-                    <strong>{{ msg.author }}</strong>
-                    <span>{{ msg.time }}</span>
-                  </div>
-                  <div v-if="msg.thinkingZh?.length" class="thinking-box">
-                    <button type="button" class="thinking-toggle" @click="toggleThinking(msg.id)">
-                      <span class="think-label"><i>✦</i> {{ t('Thinking 思考流', 'Thinking') }}</span>
-                      <span>{{ isThinkingOpen(msg.id) ? '▾' : '▸' }}</span>
-                    </button>
-                    <ul v-if="isThinkingOpen(msg.id)" class="thinking-list">
-                      <li
-                        v-for="(line, li) in (zh ? msg.thinkingZh : msg.thinkingEn)?.slice(
-                          0,
-                          msg.id === 'act2-reply' ? streamThinkingCount : 99,
-                        )"
-                        :key="li"
-                      >
-                        {{ line }}
-                      </li>
-                    </ul>
-                  </div>
-                  <div v-if="msg.tools?.length" class="tool-pills">
-                    <span
-                      v-for="tool in msg.tools.slice(0, msg.id === 'act2-reply' ? streamToolCount : 99)"
-                      :key="tool.id"
-                      class="tool-pill"
-                    >
-                      <i class="tool-ok">✓</i>
-                      <b>{{ zh ? tool.labelZh : tool.labelEn }}</b>
-                      <small>{{ tool.duration }}</small>
-                    </span>
-                  </div>
-                  <p v-if="msg.id !== 'act2-reply' || streamShowReply" class="agent-text">
-                    {{ zh ? msg.textZh : msg.textEn }}
-                  </p>
-                  <button
-                    v-if="msg.delivery && (msg.id !== 'act2-reply' || streamShowReply)"
-                    type="button"
-                    :data-tour-target="msg.delivery.canHandoff ? 'delivery-card' : undefined"
-                    :class="['delivery-card', { 'is-hotspot': msg.delivery.canHandoff && isHotspot('delivery-card') }]"
-                    @click="emit('click-delivery')"
-                  >
-                    <div class="deliv-top">
-                      <span class="deliv-tag">{{ msg.delivery.prTag }}</span>
-                      <span class="deliv-pass">{{ zh ? msg.delivery.checksZh : msg.delivery.checksEn }}</span>
-                    </div>
-                    <strong>{{ zh ? msg.delivery.titleZh : msg.delivery.titleEn }}</strong>
-                    <span v-if="msg.delivery.canHandoff && isHotspot('delivery-card')" class="hotspot-tag">{{ t('继续', 'Next') }}</span>
-                  </button>
-                </article>
-              </div>
-            </template>
-          </div>
-
-          <form class="composer mobile-composer" @submit.prevent="submitComposer">
-            <input
-              v-model="composerDraft"
-              type="text"
-              :placeholder="t('发任务给数字员工…', 'Message agent…')"
-            />
-            <button type="submit" class="send-btn">↑</button>
-          </form>
-        </div>
-      </div>
-
       <!-- Mobile Bottom Navigation -->
-      <nav class="mobile-tabbar" :aria-label="t('手机底部导航', 'Mobile bottom navigation')">
+      <nav v-if="mobile" :inert="createModalOpen" class="mobile-tabbar" :aria-label="t('手机底部导航', 'Mobile bottom navigation')">
         <button
           type="button"
           :class="{ 'is-active': stageView === 'chat' && mobilePanel === 'roster' }"
@@ -1040,37 +941,44 @@ const reviewerEmployee = computed(
           @click="emit('switch-view', 'warroom')"
         >
           {{ t('作战台', 'War Room') }}
-          <span v-if="isHotspot('nav-warroom')" class="hotspot-tag">{{ t('点这里', 'Tap') }}</span>
         </button>
       </nav>
-
-      <!-- Mobile Create Sheet -->
-      <div v-if="createModalOpen" class="modal-backdrop is-sheet" role="dialog" aria-modal="true">
-        <div class="modal-card compact">
+      <!-- Act 1 Modal: New Digital Employee -->
+      <div v-if="createModalOpen" class="modal-backdrop" @keydown.esc.prevent.stop="emit('close-create')" @click.self="emit('close-create')" role="dialog" aria-modal="true" :aria-label="t('新建数字员工', 'Create Digital Employee')">
+        <div class="modal-card">
           <div class="modal-head">
-            <h3>{{ t('招入首位数字员工', 'Add digital employee') }}</h3>
-            <button type="button" class="modal-close" @click="emit('close-create')">×</button>
+            <div>
+              <span class="modal-kicker">{{ t('本机工作区 · 模拟环境', 'Local workspace · Simulation') }}</span>
+              <h3>{{ t('创建数字员工', 'Create an agent') }}</h3>
+            </div>
+            <button type="button" class="modal-close" :aria-label="t('关闭', 'Close')" @click="emit('close-create')">×</button>
           </div>
+
           <div class="modal-section">
-            <label>{{ t('选择岗位', 'Role') }}</label>
-            <div class="role-grid compact">
+            <label>{{ t('1. 选择岗位', '1. Pick a role') }}</label>
+            <div class="role-grid">
               <button
                 v-for="role in ROLE_OPTIONS"
                 :key="role.id"
+                :aria-pressed="selectedRoleId === role.id"
                 type="button"
                 :class="['role-option', { 'is-selected': selectedRoleId === role.id }]"
                 @click="emit('select-role', role.id)"
               >
+                <span class="emp-avatar xs" :style="{ '--av-color': role.accent }">{{ role.initials }}</span>
                 <strong>{{ zh ? role.nameZh : role.nameEn }}</strong>
+                <small>{{ zh ? role.descZh : role.descEn }}</small>
               </button>
             </div>
           </div>
+
           <div class="modal-section">
-            <label>{{ t('模型预设', 'Model preset') }}</label>
+            <label>{{ t('2. 这台电脑上的 AI', '2. AI on this computer') }}</label>
             <div class="preset-list">
               <button
                 v-for="(preset, idx) in MODEL_PRESETS"
                 :key="preset.id"
+                :aria-pressed="selectedPresetId === preset.id"
                 type="button"
                 :data-tour-target="idx === 0 ? 'preset-ready' : undefined"
                 :class="[
@@ -1079,61 +987,66 @@ const reviewerEmployee = computed(
                 ]"
                 @click="emit('select-preset', preset.id)"
               >
+                <img :src="runtimeLogo(preset.runtime)" alt="" class="rt-ico light-only" />
+                <img :src="runtimeLogo(preset.runtime, true)" alt="" class="rt-ico dark-only" />
                 <div class="preset-copy">
                   <div class="preset-top">
                     <strong>{{ zh ? preset.labelZh : preset.labelEn }}</strong>
                     <span class="preset-badge">{{ zh ? preset.badgeZh : preset.badgeEn }}</span>
                   </div>
+                  <small>{{ zh ? preset.noteZh : preset.noteEn }}</small>
                 </div>
-                <span v-if="idx === 0 && isHotspot('preset-ready')" class="hotspot-tag">{{ t('点此选定', 'Pick') }}</span>
               </button>
             </div>
           </div>
+
           <div class="modal-foot">
+            <button type="button" class="btn-cancel" @click="emit('close-create')">{{ t('取消', 'Cancel') }}</button>
             <button
               type="button"
               data-tour-target="confirm-create"
-              :class="['btn-confirm full', { 'is-hotspot': isHotspot('confirm-create') }]"
+              :class="['btn-confirm', { 'is-hotspot': isHotspot('confirm-create') }]"
               @click="emit('confirm-create')"
             >
-              {{ t('创建并上线', 'Create & Go Online') }}
-              <span v-if="isHotspot('confirm-create')" class="hotspot-tag">{{ t('创建', 'Create') }}</span>
+              {{ t('创建并上线', 'Create & go online') }}
             </button>
           </div>
         </div>
       </div>
+    </div>
+    <dialog ref="help" class="starter-help" aria-labelledby="tour-help-title"
+      @keydown.tab.prevent @click.self="help?.close()">
+      <div>
+        <div class="modal-head">
+          <h3 id="tour-help-title">{{ t('如何发出第一条任务', 'Your first task') }}</h3>
+          <button class="modal-close" type="button" autofocus :aria-label="t('关闭', 'Close')" @click="help?.close()">×</button>
+        </div>
+        <div v-for="(step, i) in helpSteps" :key="i" class="help-step">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path v-if="i === 0" d="M11 4H5a2 2 0 0 0-2 2v13c0 1 .9 2 2 2h13c1.1 0 2-1 2-2v-6M16 5l3 3M9 15l4-1 9-9-3-3-9 9-1 4Z"/>
+            <path v-else-if="i === 1" d="m2 9 20-7-7 20-4-9-9-4Zm9 4L22 2"/>
+            <path v-else d="M8 18 3 20l1-5a8 8 0 1 1 12-1A8 8 0 0 1 8 18Zm6-1q3 0 6 2l-1-4q4-5-2-9"/>
+          </svg>
+          <div><strong>{{ step.title }}</strong><p>{{ step.body }}</p></div>
+        </div>
+      </div>
+    </dialog>
+    <div ref="spotlight" class="spotlight" hidden aria-hidden="true">
+      <svg viewBox="0 0 26 30"><path d="M2 2 23 16 13 17 8 26Z"/></svg>
     </div>
   </div>
 </template>
 
 <style scoped>
 .stage-outer {
-  --an-canvas: #f5f3ee;
-  --an-surface: #fbfaf7;
-  --an-chrome: #efede8;
-  --an-sidebar: #f3f1ec;
-  --an-border: rgba(15, 23, 42, 0.1);
-  --an-user-bubble: #dfe4ee;
-  --an-ink: #171a21;
-  --an-muted: #5d6472;
-  --an-brand: #2563eb;
-  --an-green: #10b981;
-  --an-amber: #f59e0b;
-  --an-violet: #7c3aed;
   width: 100%;
-  max-width: 100%;
+  position: relative;
+  isolation: isolate;
+  line-height: 1.45;
+  scroll-margin-block: 80px 14px;
 }
-.dark .stage-outer {
-  --an-canvas: #0f141f;
-  --an-surface: #161d2c;
-  --an-chrome: #121826;
-  --an-sidebar: #131a28;
-  --an-border: rgba(148, 163, 184, 0.18);
-  --an-user-bubble: #1f2e47;
-  --an-ink: #eef2f9;
-  --an-muted: #98a4b8;
-  --an-brand: #60a5fa;
-}
+.stage-outer :is(button, textarea) { font-family: inherit; }
+.stage-outer button:not(:disabled) { cursor: pointer; }
 .dark-only {
   display: none;
 }
@@ -1245,7 +1158,8 @@ const reviewerEmployee = computed(
 .win-body {
   display: grid;
   grid-template-columns: 60px 232px minmax(0, 1fr) 236px;
-  min-height: 580px;
+  grid-template-rows: minmax(0, 1fr);
+  height: clamp(574px, 100svh - 326px, 748px);
 }
 
 /* Left Icon Rail */
@@ -1286,7 +1200,7 @@ const reviewerEmployee = computed(
 }
 .rail-btn.is-active,
 .rail-btn:hover {
-  background: rgba(37, 99, 235, 0.12);
+  background: var(--an-tonal);
   color: var(--an-brand);
 }
 .rail-spacer {
@@ -1333,11 +1247,11 @@ const reviewerEmployee = computed(
 }
 .add-btn {
   position: relative;
-  width: 30px;
-  height: 30px;
+  width: 38px;
+  height: 38px;
   border-radius: 9px;
   border: 1px solid color-mix(in srgb, var(--an-brand) 35%, transparent);
-  background: rgba(37, 99, 235, 0.1);
+  background: var(--an-tonal);
   color: var(--an-brand);
   font-size: 19px;
   line-height: 1;
@@ -1347,7 +1261,7 @@ const reviewerEmployee = computed(
 }
 .add-btn:hover {
   background: var(--an-brand);
-  color: #fff;
+  color: var(--an-on-brand);
 }
 .roster-filters {
   display: grid;
@@ -1382,6 +1296,7 @@ const reviewerEmployee = computed(
   gap: 4px;
   padding: 6px 8px 12px;
 }
+.roster-empty { grid-column: 1 / -1; font-size: 13px; text-align: center; color: var(--an-muted); }
 .emp-row {
   display: flex;
   align-items: center;
@@ -1413,7 +1328,7 @@ const reviewerEmployee = computed(
   height: 36px;
   border-radius: 50%;
   background: color-mix(in srgb, var(--av-color) 18%, var(--an-surface));
-  color: var(--av-color);
+  color: color-mix(in srgb, var(--av-color) 55%, var(--an-ink));
   border: 1.5px solid color-mix(in srgb, var(--av-color) 45%, transparent);
   display: inline-flex;
   align-items: center;
@@ -1480,7 +1395,7 @@ const reviewerEmployee = computed(
 .sub-state.st-online,
 .sub-state.st-done,
 .head-status.st-online,
-.head-status.st-done { color: #059669; font-weight: 600; }
+.head-status.st-done { color: var(--an-green); font-weight: 600; }
 .dark .sub-state.st-online,
 .dark .sub-state.st-done,
 .dark .head-status.st-online,
@@ -1494,6 +1409,8 @@ const reviewerEmployee = computed(
 
 /* Center Pane */
 .center-pane {
+  min-height: 0;
+  flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1571,85 +1488,130 @@ const reviewerEmployee = computed(
 
 .chat-stream {
   flex: 1;
-  padding: 18px 18px 12px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  scroll-padding-block: 12px;
+}
+.message-list {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  overflow-y: auto;
-  max-height: 440px;
+  padding: 16px;
+  margin-top: auto;
+  overflow-wrap: anywhere;
 }
-.chat-stream.compact {
-  padding: 14px 12px;
-  max-height: 360px;
-}
-
-.empty-starter {
-  margin: auto 0;
-  padding: 20px 14px;
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-}
-.starter-avatar {
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--av-color) 16%, var(--an-surface));
-  color: var(--av-color);
-  border: 2px solid color-mix(in srgb, var(--av-color) 42%, transparent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 800;
-  font-size: 16px;
-}
-.empty-starter h3 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-}
-.empty-starter p {
-  margin: 0;
-  max-width: 46ch;
-  font-size: 13px;
-  line-height: 1.55;
+.agent-text, .user-bubble p { white-space: pre-wrap; }
+.waiting-stage {
+  margin: -8px 0 0;
+  align-self: flex-end;
+  font-size: 12px;
   color: var(--an-muted);
 }
-.starter-chips {
-  margin-top: 6px;
+.continue-draft {
+  align-self: flex-start;
+  margin-top: 4px;
+  padding-inline: 10px;
+  border-radius: 12px;
+  background: var(--an-tonal);
+  color: var(--an-brand);
+  min-height: 44px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.chat-stream.is-empty { position: relative; padding: 18px 16px 12px; }
+.empty-starter {
+  width: min(100%, 444px);
+  margin: auto;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: 100%;
-  max-width: 440px;
-}
-.starter-chip {
-  position: relative;
-  display: flex;
   align-items: center;
-  gap: 9px;
-  width: 100%;
-  padding: 11px 14px;
-  border-radius: 13px;
-  border: 1px solid var(--an-border);
-  background: var(--an-surface);
-  color: var(--an-ink);
-  font-size: 13px;
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 0.15s, transform 0.15s;
+  gap: 8px;
+  text-align: center;
 }
-.starter-chip:hover {
-  border-color: var(--an-brand);
-  transform: translateY(-1px);
+.empty-starter svg, .starter-help svg, .send-btn svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.75;
 }
-.chip-arrow {
+.help-toggle {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: var(--an-muted);
+}
+.help-toggle:hover, .modal-close:hover { background: var(--an-tonal); color: var(--an-brand); }
+.starter-icon {
+  width: 46px;
+  height: 46px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 4px;
+  border-radius: 50%;
   color: var(--an-brand);
-  flex-shrink: 0;
+  background: var(--an-tonal);
 }
+.starter-icon svg { width: 24px; height: 24px; }
+@media (max-height: 960px) {
+  .desktop-window .empty-starter { gap: 6px; }
+  .desktop-window .starter-chips { margin-top: 6px; }
+  .desktop-window .starter-chip { padding-block: 10px; }
+  .desktop-window .read-only { padding: 8px 0; }
+}
+.empty-starter h3 { margin: 0; font-size: 21px; font-weight: 600; line-height: 28px; overflow-wrap: anywhere; }
+.empty-starter > p { max-width: 360px; margin: 0; color: var(--an-muted); font-size: 14px; line-height: 21px; }
+.starter-chips { width: 100%; display: grid; gap: 10px; margin-top: 12px; }
+.starter-chip {
+  display: flex;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  padding: 13px 15px;
+  border: 1px solid var(--an-border);
+  border-radius: 18px 18px 4px 18px;
+  text-align: left;
+  color: var(--an-brand);
+  background: var(--an-surface);
+  transition: border-color .15s, background-color .15s, transform .1s;
+}
+.starter-chip span { display: grid; gap: 3px; flex: 1; color: var(--an-ink); overflow-wrap: anywhere; }
+.starter-chip strong, .read-only strong, .help-step strong { font-size: 15px; line-height: 21px; font-weight: 600; }
+.starter-chip small, .read-only small, .help-step p { color: var(--an-muted); font-size: 13px; line-height: 19px; }
+.starter-chip .chip-arrow { width: 17px; color: var(--an-muted); }
+.starter-chip:is(:hover, :focus-visible, :active) { background: var(--an-tonal); border-color: var(--an-brand); }
+.starter-chip:active { transform: scale(.985); }
+.read-only { display: grid; gap: 5px; padding: 12px 0; color: var(--an-brand); }
+.read-only strong { display: flex; gap: 6px; align-items: center; justify-content: center; }
+.read-only svg { width: 16px; height: 16px; }
+.read-only:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+.starter-help {
+  width: min(392px, 100% - 32px);
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 0;
+  color: var(--an-ink);
+  background: var(--an-panel);
+  border: 1px solid var(--an-border);
+  border-radius: 16px;
+  box-shadow: 0 12px 52px #100a0629;
+}
+.starter-help::backdrop { background: rgb(12 9 7 / 54%); }
+.starter-help > div { padding: 16px; }
+.help-step { display: flex; align-items: flex-start; gap: 12px; margin-top: 20px; }
+.help-step svg { color: var(--an-brand); margin-top: 2px; }
+.help-step p { margin: 4px 0 0; }
 
 .msg-row {
   display: flex;
@@ -1661,7 +1623,7 @@ const reviewerEmployee = computed(
 .user-bubble {
   max-width: 82%;
   padding: 10px 14px;
-  border-radius: 15px 15px 4px 15px;
+  border-radius: 18px 18px 4px 18px;
   background: var(--an-user-bubble);
   color: var(--an-ink);
   font-size: 13.5px;
@@ -1731,7 +1693,7 @@ const reviewerEmployee = computed(
 .live-pill {
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(37, 99, 235, 0.12);
+  background: var(--an-tonal);
   color: var(--an-brand) !important;
   font-weight: 600;
 }
@@ -1837,7 +1799,7 @@ const reviewerEmployee = computed(
   padding: 2px 7px;
   border-radius: 6px;
   background: var(--an-brand);
-  color: #fff;
+  color: var(--an-on-brand);
   font-weight: 700;
 }
 .deliv-pass {
@@ -1877,56 +1839,54 @@ const reviewerEmployee = computed(
 /* Composer */
 .composer {
   margin: 0 14px 14px;
-  padding: 10px 12px;
-  border-radius: 15px;
+  padding: 12px 12px 8px;
+  border-radius: 20px;
   border: 1px solid var(--an-border);
   background: var(--an-surface);
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 8px;
 }
-.composer input {
+.composer:focus-within { border-color: var(--an-brand); }
+.composer textarea {
   width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  max-height: 105px;
+  field-sizing: content;
+  resize: none;
   border: 0;
-  outline: 0;
+  padding: 0 3px;
+  outline: none;
   background: transparent;
   color: var(--an-ink);
-  font-size: 13.5px;
+  font: inherit;
+  font-size: 14px;
+  line-height: 21px;
 }
-.composer-bar {
-  display: flex;
+.composer textarea::placeholder { color: var(--an-muted); }
+.composer-bar, .composer-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.composer-bar { justify-content: space-between; }
+.composer-pills { flex: 1; color: var(--an-muted); font-size: 12px; line-height: 18px; }
+.mini-pill { padding: 4px 9px; border-radius: 30px; background: var(--an-chrome); }
+.send-btn {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.composer-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.mini-pill {
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--an-border);
-  background: var(--an-canvas);
-  color: var(--an-muted);
-  font-size: 11px;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 14px;
+  min-height: 40px;
+  border-radius: 20px;
+  background: var(--an-brand);
+  color: var(--an-on-brand);
+  font-size: 14px;
   font-weight: 600;
 }
-.send-btn {
-  padding: 6px 13px;
-  border-radius: 999px;
-  border: 0;
-  background: var(--an-ink);
-  color: var(--an-surface);
-  font-size: 12px;
-  font-weight: 650;
-  cursor: pointer;
-}
+.send-btn svg { width: 16px; height: 16px; }
+.send-btn:disabled { color: var(--an-muted); background: var(--an-chrome); opacity: .7; cursor: not-allowed; }
 
 /* ==================== WAR ROOM ==================== */
 .warroom {
+  overflow-y: auto;
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -2010,7 +1970,7 @@ const reviewerEmployee = computed(
   font-weight: 650;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(37, 99, 235, 0.1);
+  background: var(--an-tonal);
   color: var(--an-brand);
 }
 .relay-link {
@@ -2075,15 +2035,15 @@ const reviewerEmployee = computed(
   padding: 10px 16px;
   border-radius: 11px;
   border: 0;
-  background: #195ed0;
-  color: #fff;
+  background: var(--an-brand);
+  color: var(--an-on-brand);
   font-size: 13px;
   font-weight: 650;
   cursor: pointer;
   flex-shrink: 0;
 }
 .handoff-btn.is-done {
-  background: #059669;
+  background: var(--an-green);
 }
 .handoff-btn.full {
   width: 100%;
@@ -2136,7 +2096,7 @@ const reviewerEmployee = computed(
   color: var(--an-brand);
 }
 .wt-state.is-done {
-  color: #059669;
+  color: var(--an-green);
 }
 .war-task-card h4 {
   margin: 0;
@@ -2165,6 +2125,7 @@ const reviewerEmployee = computed(
 
 /* Right Inspector */
 .inspector-col {
+  overflow-y: auto;
   border-left: 1px solid var(--an-border);
   background: var(--an-sidebar);
   display: flex;
@@ -2276,22 +2237,18 @@ const reviewerEmployee = computed(
 .modal-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(15, 23, 42, 0.45);
-  backdrop-filter: blur(4px);
+  background: rgb(18 13 9 / 52%);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
   z-index: 20;
 }
-.modal-backdrop.is-sheet {
-  align-items: flex-end;
-  padding: 10px;
-}
 .modal-card {
+  line-height: 1.4;
   width: 100%;
-  max-width: 540px;
-  max-height: 92%;
+  max-width: 510px;
+  max-height: 100%;
   overflow-y: auto;
   padding: 20px;
   border-radius: 18px;
@@ -2301,15 +2258,11 @@ const reviewerEmployee = computed(
   box-shadow: 0 24px 60px rgba(15, 23, 42, 0.35);
   display: flex;
   flex-direction: column;
-  gap: 14px;
-}
-.modal-card.compact {
-  padding: 16px;
   gap: 12px;
 }
 .modal-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
@@ -2323,15 +2276,17 @@ const reviewerEmployee = computed(
   font-size: 17px;
   font-weight: 700;
 }
+
 .modal-close {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  border: 1px solid var(--an-border);
-  background: transparent;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin: -8px 0;
+  flex-shrink: 0;
+  border-radius: 50%;
   color: var(--an-muted);
-  font-size: 18px;
-  cursor: pointer;
+  font-size: 22px;
 }
 .modal-section {
   display: flex;
@@ -2364,7 +2319,7 @@ const reviewerEmployee = computed(
 .role-option small { font-size: 11px; line-height: 1.4; color: var(--an-muted); }
 .role-option.is-selected {
   border-color: var(--an-brand);
-  background: rgba(37, 99, 235, 0.08);
+  background: var(--an-tonal);
 }
 .preset-list {
   display: flex;
@@ -2374,10 +2329,10 @@ const reviewerEmployee = computed(
 .preset-option {
   position: relative;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 11px 12px;
+  padding: 8px 12px;
   border-radius: 12px;
   border: 1px solid var(--an-border);
   background: var(--an-canvas);
@@ -2387,7 +2342,7 @@ const reviewerEmployee = computed(
 }
 .preset-option.is-selected {
   border-color: var(--an-brand);
-  background: rgba(37, 99, 235, 0.08);
+  background: var(--an-tonal);
 }
 .preset-copy {
   display: flex;
@@ -2439,17 +2394,55 @@ const reviewerEmployee = computed(
   padding: 9px 18px;
   border-radius: 10px;
   border: 0;
-  background: #195ed0;
-  color: #fff;
+  background: var(--an-brand);
+  color: var(--an-on-brand);
   font-size: 13.5px;
   font-weight: 650;
   cursor: pointer;
 }
-.btn-confirm.full {
-  width: 100%;
-}
-
 /* ==================== MOBILE SHELL ==================== */
+.mobile-shell .modal-backdrop { padding: 10px; }
+.mobile-shell .modal-card { padding: 14px; }
+.mobile-shell .role-option { padding: 8px 4px; align-items: center; text-align: center; }
+.mobile-shell .role-option small, .mobile-shell .btn-cancel { display: none; }
+.mobile-shell .btn-confirm { width: 100%; }
+.mobile-shell .preset-option { padding: 9px; }
+.mobile-shell .mobile-topbar { padding-block: 7px; }
+.mobile-shell .mobile-top-left { line-height: 1.2; }
+.mobile-shell .chat-stream.is-empty { padding-block: 46px 12px; }
+.mobile-shell .composer {
+  margin: 0;
+  padding: 0 12px 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+.mobile-shell .composer-bar { display: contents; }
+.mobile-shell .composer-pills {
+  grid-area: 1 / 1 / 2 / -1;
+  padding-block: 6px;
+  border-bottom: 1px solid var(--an-border);
+}
+.mobile-shell .composer textarea {
+  min-height: 44px;
+  font-size: 16px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 1px solid var(--an-border);
+  background: var(--an-chrome);
+}
+.mobile-shell .composer textarea:focus { border-color: var(--an-brand); box-shadow: 0 0 0 1px var(--an-brand); }
+.mobile-shell .send-btn svg { display: none; }
+.mobile-shell .agent-card { padding: 12px; }
+.mobile-shell .message-list { padding: 12px; }
+.mobile-shell .tool-pill code { display: none; }
+.mobile-shell .send-btn { min-height: 44px; border-radius: 12px; }
+.mobile-shell .mobile-tabbar button { min-height: 44px; }
+.mobile-shell .roster-col { overflow-y: auto; height: 100%; }
+.modal-foot button { min-height: 44px; }
+.modal-section, .modal-foot, .modal-head { flex-shrink: 0; }
 .mobile-shell {
   position: relative;
   width: 100%;
@@ -2463,7 +2456,7 @@ const reviewerEmployee = computed(
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  min-height: 580px;
+  height: clamp(694px, 88svh, 810px);
 }
 .mobile-statusbar {
   display: flex;
@@ -2497,37 +2490,23 @@ const reviewerEmployee = computed(
 }
 .mobile-top-left strong {
   display: block;
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1.25;
 }
-.mobile-top-left small {
-  display: block;
-  font-size: 11.5px;
-  color: var(--an-muted);
-}
+.mobile-top-left small { display: block; font-size: 12px; margin-top: 2px; }
+.mobile-top-left small.st-online { color: var(--an-green); }
 .mobile-body {
   flex: 1;
   display: flex;
   flex-direction: column;
-  min-height: 430px;
+  min-height: 0;
 }
-.mobile-roster,
 .mobile-warroom {
+  overflow-y: auto;
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-.mobile-chat {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-}
-.mobile-composer {
-  margin: 8px 10px 10px;
-  flex-direction: row;
-  align-items: center;
-  padding: 7px 10px;
 }
 .mobile-relay-pair {
   display: grid;
@@ -2576,42 +2555,35 @@ const reviewerEmployee = computed(
   cursor: pointer;
 }
 .mobile-tabbar button.is-active {
-  background: rgba(37, 99, 235, 0.12);
+  background: var(--an-tonal);
   color: var(--an-brand);
 }
 
-/* ==================== HOTSPOT SPOTLIGHT ==================== */
-.is-hotspot {
-  z-index: 6;
-  outline: 2.5px solid var(--an-brand);
-  outline-offset: 2px;
-  box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.22) !important;
-  animation: hotspot-pulse 1.5s ease-in-out infinite;
-}
-.hotspot-tag {
-  position: absolute;
-  top: -11px;
-  right: 8px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: #195ed0;
-  color: #fff;
-  font-size: 10.5px;
-  font-weight: 700;
-  line-height: 1.4;
-  white-space: nowrap;
+/* The ring and pointer are visual only. The target remains the actual button. */
+.spotlight {
   pointer-events: none;
-  box-shadow: 0 4px 12px rgba(25, 94, 208, 0.45);
+  position: absolute;
+  z-index: 25;
+  outline: 2px solid var(--an-brand);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--an-brand) 14%, transparent);
+  transition: top .2s ease, left .2s ease, width .2s ease, height .2s ease, border-radius .2s ease;
 }
-.hotspot-tag.below {
-  top: auto;
-  bottom: -24px;
+.spotlight svg {
+  position: absolute;
+  bottom: -13px;
   right: 0;
+  width: 22px;
+  height: 26px;
+  fill: var(--an-brand);
+  stroke: var(--an-surface);
+  stroke-width: 1.8px;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 2px 2px #180c0233);
+  animation: pointer-hint 1.7s ease-in-out infinite;
 }
-
-@keyframes hotspot-pulse {
-  0%, 100% { box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.24); }
-  50% { box-shadow: 0 0 0 9px rgba(37, 99, 235, 0.1); }
+@keyframes pointer-hint {
+  0%, 100% { transform: translate(2px, 3px); }
+  50% { transform: translate(-1px, -1px); }
 }
 @keyframes dot-blink {
   from { opacity: 0.45; }
@@ -2627,15 +2599,23 @@ const reviewerEmployee = computed(
   .win-body {
     grid-template-columns: 56px 210px minmax(0, 1fr);
   }
-  .inspector-col {
+  .ghost-mini, .rail-inspector, .inspector-col {
     display: none;
   }
 }
-@media (max-width: 820px) {
+@media (min-width: 701px) and (max-width: 880px) {
+  .win-body { grid-template-columns: 54px 176px minmax(0, 1fr); min-height: 604px; }
+  .roster-pill, .emp-top small { display: none; }
+  .relay-stage { padding: 12px 8px; gap: 6px; }
+  .relay-node { padding-inline: 6px; overflow-wrap: anywhere; }
+}
+@media (max-width: 700px) {
   .win-body {
     grid-template-columns: minmax(0, 1fr);
-    min-height: 0;
+    height: auto;
+    grid-template-rows: auto;
   }
+  .win-body .center-pane { height: 645px; }
   .icon-rail {
     flex-direction: row;
     justify-content: space-around;
@@ -2657,29 +2637,51 @@ const reviewerEmployee = computed(
     border-right: 0;
     border-bottom: 1px solid var(--an-border);
   }
-  .roster-list {
+  .win-actions, .win-hub-pill, .roster-pill, .win-body .emp-sub, .win-body .emp-top small { display: none; }
+  .win-body .roster-col {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
   }
+  .roster-head { padding: 6px 10px; border: 0; }
+  .win-body .roster-filters { margin: 0 8px; }
+  .win-body .roster-list {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 2px 6px 6px;
+  }
+  .win-body .emp-row { padding: 4px; min-width: 0; gap: 3px; flex-direction: column; }
+  .win-body .emp-info { max-width: 100%; }
+  .win-body .emp-top { font-size: 12px; }
+  .win-body .chat-head-right { display: none; }
   .relay-stage {
     grid-template-columns: minmax(0, 1fr);
   }
   .war-board {
     grid-template-columns: minmax(0, 1fr);
   }
-  .role-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+}
+@media (max-width: 540px) {
   .mobile-shell {
-    border-width: 3px;
+    border-width: 2px;
     border-radius: 22px;
     max-width: 100%;
   }
 }
 @media (max-width: 460px) {
-  .roster-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  .role-option small { display: none; }
+  .mobile-shell .starter-chip { padding-inline: 12px; gap: 10px; }
+  .role-option { padding: 8px 4px; text-align: center; align-items: center; }
+  .desktop-window .modal-backdrop { padding: 10px; }
+  .desktop-window .modal-card { padding: 14px; }
+  .role-option strong { overflow-wrap: anywhere; }
+}
+@media (max-width: 380px) {
+  .mobile-shell .starter-chip { padding-block: 9px; }
+  .mobile-shell .empty-starter { gap: 6px; }
+  .mobile-shell .starter-chips { margin-top: 6px; }
+  .mobile-shell .read-only { padding: 8px 0; }
+  .mobile-shell .chat-stream.is-empty { padding-block: 26px 10px; }
 }
 </style>
