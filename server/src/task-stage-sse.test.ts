@@ -1476,4 +1476,88 @@ describe("#5998 task_stage SSE push", () => {
     expect((await api(ownerAToken, "POST", expired.path + "/queue/retry",
       { receipt_id: expired.receipt_id, confirm: true })).status).toBe(409);
   });
+
+  async function longWait(label: string, sender = ownerAToken) {
+    const a = await guardedAttempt(label, sender);
+    const path = a.path + "/queue/transfer";
+    const body = { receipt_id: a.receipt_id, confirm: true, target_node_id: nodeZId };
+    const move = (token = sender) => api(token, "POST", path, body);
+    expect((await move()).status).toBe(409);
+    expect((await a.send({ ...a.report, phase: "attention", elapsed_ms: 600000 })).body.changed).toBe(true);
+    return { ...a, move, body };
+  }
+
+  test("a confirmed handoff during a long wait retires the original and never exposes two starts", async () => {
+    const { db } = await import("./db.js");
+    const a = await longWait("attention transfer");
+    const before = await a.read();
+    expect(before.queue.actions).toEqual(["transfer"]);
+    expect((await a.move(adminAToken)).status).toBe(403);
+    expect((await api(ownerAToken, "POST", a.path + "/queue/retry",
+      { receipt_id: a.receipt_id, confirm: true })).status).toBe(409);
+    db.run("UPDATE sessions SET status='working' WHERE node_id=?1", [nodeZId]);
+    expect((await a.move()).status).toBe(409);
+    expect((await a.read()).queue.phase).toBe("attention");
+    db.run("UPDATE sessions SET status='idle', last_seen_at=datetime('now') WHERE node_id=?1", [nodeZId]);
+    db.run("UPDATE tasks SET status='replied' WHERE to_node_id=?1 AND status IN ('created','delivered','acked','running')", [nodeZId]);
+    const { prepareReplacement, takeReplacement } = await import("./task-queue-replace.js");
+    const source = db.get<any>("SELECT * FROM tasks WHERE task_id=?1", a.id);
+    const plan = prepareReplacement(source, a.body, true)!;
+    expect(() => db.transaction(() => {
+      expect(takeReplacement(plan)).toBe(true);
+      throw new Error("simulate failed successor insert");
+    })).toThrow("simulate failed successor insert");
+    expect((await a.read()).queue.phase).toBe("attention");
+    expect(db.get<any>("SELECT acked FROM inbox WHERE id=?1", a.id).acked).toBe(0);
+
+    const sent = await a.move();
+    expect(sent.status).toBe(200);
+    expect((await a.move()).body.task_id).toBe(sent.body.task_id);
+    const original = await a.read();
+    expect(original.queue.phase).toBe("not_started");
+    expect(original.queue.outcome).toBe("transferred");
+    const { waiting_ahead: _, ...report } = a.report;
+    expect((await a.send({ ...report, phase: "not_started", elapsed_ms: 1800000 })).status).toBe(409);
+    await mcpTool(nodeXToken, "send_reply", {
+      in_reply_to: a.id, status: "failed", text: "codex-app-server 错误: 任务 " + a.id + " 在队列中等待 30 分钟仍未开始",
+    });
+    expect((await a.read()).result).toBe(original.result);
+    expect((await a.read()).queue.outcome).toBe("transferred");
+    expect(original.queue.actions).toBeUndefined();
+    expect(original.consumed_at).toBeNull();
+    expect((await a.claim()).status).toBe(409);
+    expect((await a.cancel()).status).toBe(409);
+    expect(db.get<any>("SELECT count(*) n FROM inbox WHERE content=?1 AND acked=0", before.content).n).toBe(1);
+    const child = db.get<any>("SELECT * FROM tasks WHERE task_id=?1", sent.body.task_id);
+    expect(child.to_node_id).toBe(nodeZId);
+    expect(child.expires_at <= before.expires_at).toBe(true);
+    db.run("UPDATE tasks SET status='replied' WHERE task_id=?1", [sent.body.task_id]);
+
+    const b = await longWait("grant against change");
+    const [start, move] = await Promise.all([b.claim(), b.move()]);
+    expect([start.status, move.status].sort()).toEqual([200, 409]);
+    if (move.status === 200) db.run("UPDATE tasks SET status='replied' WHERE task_id=?1", [move.body.task_id]);
+    const c = await longWait("cancel against change");
+    const [swap, cancel] = await Promise.all([c.move(), c.cancel()]);
+    expect([swap.status, cancel.status].sort()).toEqual([200, 409]);
+  });
+
+  test("no waiting handoff for peers, sensitive text, elapsed deadlines, invalidated deliveries or a start grant", async () => {
+    const { db } = await import("./db.js");
+    const peer = await longWait("peer waiting", nodeZToken);
+    expect((await peer.read()).queue.actions).toBeUndefined();
+    expect((await peer.move()).status).toBe(409);
+    const secret = await longWait("token: example");
+    expect((await secret.read()).queue.actions).toBeUndefined();
+    expect((await secret.move()).status).toBe(409);
+    const grant = await longWait("already claimed");
+    expect((await grant.claim()).status).toBe(200);
+    expect((await grant.move()).status).toBe(409);
+    const stale = await longWait("expired");
+    db.run("UPDATE tasks SET expires_at=datetime('now','-1 second') WHERE task_id=?1", [stale.id]);
+    expect((await stale.move()).status).toBe(409);
+    const gone = await longWait("acked delivery");
+    db.run("UPDATE inbox SET acked=1 WHERE id=?1", [gone.id]);
+    expect((await gone.move()).status).toBe(409);
+  });
 });
