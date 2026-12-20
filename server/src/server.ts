@@ -195,6 +195,7 @@ import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
 import { attachTaskQueues, cancelWaiting, reportTaskQueue, retireUnclaimedQueues } from "./task-queue-receipt.js";
+import { pushTaskStageEvent } from "./task-stage-push.js";
 import { prepareReplacement, takeReplacement, type QueueReplacement, type QueueSource } from "./task-queue-replace.js";
 import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
 import { readRulesFileResult, RULES_REQUEST_STALE_MS } from "./rules-file-result.js";
@@ -8691,6 +8692,11 @@ return Bun.serve({
         return true;
       });
       if (!sent) return changed();
+      if (replacement?.closed) {
+        const t = replacement.original;
+        pushTaskStageEvent({ networkId: t.network_id, taskId: t.task_id, from: t.from_name,
+          to: t.to_name, status: "failed", queue: replacement.closed });
+      }
       // SSE push: 秒达
       const pendingParams: any[] = [targetAlias];
       let pendingSql = "SELECT COUNT(*) as cnt FROM inbox WHERE session_name = ?1 AND acked = 0";

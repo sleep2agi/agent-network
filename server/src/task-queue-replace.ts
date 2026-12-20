@@ -1,11 +1,15 @@
-import { db } from "./db.js";
-import { currentSlot, eligibleQueueTask, mayChangeRecipient, plainRequest, queueTaskExpiry } from "./task-queue-receipt.js";
+import { db, logTaskEvent } from "./db.js";
+import {
+  canTransferWaiting, currentSlot, eligibleQueueTask, mayChangeRecipient, pendingQueueDelivery,
+  plainRequest, queueTaskExpiry, transferredBeforeStart, type QueueSnapshot,
+} from "./task-queue-receipt.js";
 
 export type QueueSource = Parameters<typeof eligibleQueueTask>[0] & {
   content: string; priority: string; requires_response: string; parent_task_id: string | null;
 };
 
 export type QueueReplacement = {
+  closed?: QueueSnapshot;
   original: QueueSource; revision: string; target: string; transfer: boolean;
   body: { alias: string; network_id: string; task: string; priority: string; ttl_seconds: number;
     meta: { client_request_id: string; source?: string } };
@@ -19,8 +23,10 @@ export function prepareReplacement(t: QueueSource, input: unknown, transfer: boo
   if (Object.keys(x).some(k => k !== "receipt_id" && k !== "confirm" && !(transfer && k === "target_node_id"))
     || x.confirm !== true || typeof x.receipt_id !== "string" || !x.receipt_id) return null;
   const slot = currentSlot(t);
-  if (!slot || slot.q.receipt_id !== x.receipt_id || slot.q.phase !== "not_started" ||
-      ![3, 5].includes(slot.s.phase_no) || t.status !== "failed" || !eligibleQueueTask(t) || !plainRequest(t)) return null;
+  if (!slot || slot.q.receipt_id !== x.receipt_id || !eligibleQueueTask(t) || !plainRequest(t)) return null;
+  if (t.status === "failed") {
+    if (slot.q.phase !== "not_started" || ![3, 5].includes(slot.s.phase_no)) return null;
+  } else if (!transfer || slot.s.phase_no !== 2 || !canTransferWaiting(t, slot.q)) return null;
   const remaining = Math.floor((queueTaskExpiry(t) - Date.now()) / 1000);
   if (!Number.isFinite(remaining) || remaining < 1) return null;
   const target = transfer ? x.target_node_id : t.to_node_id;
@@ -46,23 +52,38 @@ export function takeReplacement(plan: QueueReplacement): boolean {
   const prev = plan.original;
   const lock = db.dialect === "postgres" ? " FOR UPDATE" : "";
   const t = db.get<QueueSource>("SELECT * FROM tasks WHERE task_id=?1 AND network_id=?2" + lock, prev.task_id, prev.network_id);
-  if (!t || t.status !== "failed" || !eligibleQueueTask(t) || !plainRequest(t) ||
+  if (!t || t.status !== prev.status || !eligibleQueueTask(t) || !plainRequest(t) ||
       t.content !== prev.content || t.priority !== prev.priority || t.from_name !== prev.from_name ||
       t.from_node_id !== prev.from_node_id || t.to_node_id !== prev.to_node_id || t.meta_json !== prev.meta_json ||
       t.expires_at !== prev.expires_at || queueTaskExpiry(t) - Date.now() < 1000) return false;
   const slot = currentSlot(t);
-  if (!slot || slot.s.phase_no !== 3 || slot.q.phase !== "not_started" || slot.q.receipt_id !== plan.revision) return false;
+  if (!slot || slot.q.receipt_id !== plan.revision) return false;
+  const waiting = t.status !== "failed";
+  if (waiting) {
+    if (!plan.transfer || slot.s.phase_no !== 2 || !canTransferWaiting(t, slot.q) || !pendingQueueDelivery(t, slot.s)) return false;
+  } else if (slot.s.phase_no !== 3 || slot.q.phase !== "not_started") return false;
   const receiver = db.get<{ status: string }>(
     "SELECT status FROM sessions WHERE node_id = ?1 AND network_id = ?2 AND alias = ?3" + lock,
     plan.target, t.network_id, plan.body.alias);
   if (!receiver || (plan.transfer && (receiver.status !== "idle" || db.get(
     "SELECT 1 FROM tasks WHERE network_id=?1 AND to_node_id=?2 AND status IN ('created','delivered','acked','running') LIMIT 1",
     t.network_id, plan.target)))) return false;
-  const snapshot = JSON.stringify({ ...slot.q, outcome: plan.transfer ? "transferred" : "requeued" });
+  // Race the start grant under the same task lock. The original stays
+  // pending if the recipient became busy or the successor insert rolls back.
+  const closed: QueueSnapshot = {
+    ...slot.q, phase: "not_started", outcome: plan.transfer ? "transferred" : "requeued",
+    ...(waiting ? { reported_at: new Date().toISOString(), next_update_at: undefined, waiting_ahead: undefined } : {}),
+  };
   const marked = db.run(
-    "UPDATE task_queue_receipts SET phase_no=5, snapshot=?1 WHERE task_id=?2 AND phase_no=3 AND ticket=?3 AND inbox_id=?4",
-    [snapshot, t.task_id, slot.s.ticket, slot.s.inbox_id]);
+    "UPDATE task_queue_receipts SET phase_no=5, snapshot=?1 WHERE task_id=?2 AND phase_no=?5 AND ticket=?3 AND inbox_id=?4",
+    [JSON.stringify(closed), t.task_id, slot.s.ticket, slot.s.inbox_id, slot.s.phase_no]);
   if (!marked.changes) return false;
+  if (waiting) {
+    db.run("UPDATE tasks SET status='failed', completed_at=datetime('now'), result=?1 WHERE task_id=?2",
+      [transferredBeforeStart, t.task_id]);
+    logTaskEvent(t.task_id, t.status, "failed", t.from_name, "queue_transferred_before_start");
+  }
+  plan.closed = closed;
   db.run("UPDATE inbox SET acked=1 WHERE id=?1 AND network_id=?2 AND COALESCE(task_id,id)=?3",
     [slot.s.inbox_id, t.network_id, t.task_id]);
   return true;
