@@ -10445,6 +10445,7 @@
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::manual retry preserves only a verified dashboard origin and cannot transfer an inline attachment": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::protected inbox replays expose only a stop marker and legacy operations cannot reuse an attempt": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::queue receipts are scoped, monotone, private and never manufacture execution evidence": 1,
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::restart: the patrol retires only unclaimed protected deliveries, keeping one manual retry": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::retry requires a matching unstarted proof, sender and revision and has one successor": 1,
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::transfer requires a different eligible idle recipient and invalidates the old delivery": 1,
   "server/src/task-stale-open-http.test.ts::#2322 follow-up: expiry notice counts only open tasks within 24h::old abandoned acked rows on the target are not 'ahead'": 1,
@@ -21201,6 +21202,7 @@
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::manual retry preserves only a verified dashboard origin and cannot transfer an inline attachment",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::protected inbox replays expose only a stop marker and legacy operations cannot reuse an attempt",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::queue receipts are scoped, monotone, private and never manufacture execution evidence",
+  "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::restart: the patrol retires only unclaimed protected deliveries, keeping one manual retry",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::retry requires a matching unstarted proof, sender and revision and has one successor",
   "server/src/task-stage-sse.test.ts::#5998 task_stage SSE push::transfer requires a different eligible idle recipient and invalidates the old delivery",
   "server/src/task-stale-open-http.test.ts::#2322 follow-up: expiry notice counts only open tasks within 24h::old abandoned acked rows on the target are not 'ahead'",
@@ -21512,7 +21514,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "573443b92f75aa93a4e1b503bcf24e17ad550a3b",
+  "commit": "25f42073e2e9da6f53312a9185b7458a0a93448b",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

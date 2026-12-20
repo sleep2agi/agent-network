@@ -1426,4 +1426,54 @@ describe("#5998 task_stage SSE push", () => {
     expect(q.next_update_at).toBeUndefined();
     expect(q.actions).toContain("retry");
   });
+
+  test("restart: the patrol retires only unclaimed protected deliveries, keeping one manual retry", async () => {
+    const { db } = await import("./db.js");
+    const { retireUnclaimedQueues } = await import("./task-queue-receipt.js");
+    const now = Date.now();
+    function setDeadline(id: string, offset: number, guarded = true) {
+      const slot = db.get<any>("SELECT snapshot FROM task_queue_receipts WHERE task_id=?1", id);
+      const q = { ...JSON.parse(slot.snapshot), guarded, queued_at: new Date(now-1800000).toISOString(),
+        deadline_at: new Date(now + offset).toISOString() };
+      db.run("UPDATE task_queue_receipts SET snapshot=?2 WHERE task_id=?1", [id, JSON.stringify(q)]);
+    }
+    const pending = await guardedAttempt("restart pending");
+    db.run("UPDATE tasks SET started_at=datetime('now') WHERE task_id=?1", [pending.id]);
+    setDeadline(pending.id, -20000);
+    const granted = await guardedAttempt("restart granted");
+    expect((await granted.claim()).body.start).toBe(true);
+    setDeadline(granted.id, -60000);
+    const legacy = await guardedAttempt("restart legacy");
+    setDeadline(legacy.id, -60000, false);
+    const running = await guardedAttempt("restart in progress");
+    setDeadline(running.id, -60000);
+    db.run("UPDATE tasks SET runtime_submitted_at=datetime('now') WHERE task_id=?1", [running.id]);
+    const cancelled = await guardedAttempt("restart cancelled");
+    expect((await cancelled.cancel()).body.recalled).toBe(true);
+    setDeadline(cancelled.id, -60000);
+    retireUnclaimedQueues(now);
+    expect((await pending.read()).queue.phase).toBe("waiting");
+    expect(retireUnclaimedQueues(now + 11000)).toBe(1);
+    expect(retireUnclaimedQueues(now + 11001)).toBe(0);
+    const removed = await pending.read();
+    expect(removed.status).toBe("failed");
+    expect(removed.queue.phase).toBe("not_started");
+    expect(removed.queue.actions).toContain("retry");
+    expect(removed.consumed_at).toBeNull();
+    expect((await pending.claim()).status).toBe(409);
+    expect(db.get<any>("SELECT acked FROM inbox WHERE id=?1", pending.id).acked).toBe(1);
+    expect((await api(ownerAToken, "POST", pending.path + "/queue/retry",
+      { receipt_id: pending.receipt_id, confirm: true })).status).toBe(200);
+    for (const a of [granted, legacy, running]) {
+      expect((await a.read()).status).not.toBe("failed");
+      expect(db.get<any>("SELECT acked FROM inbox WHERE id=?1", a.id).acked).toBe(0);
+    }
+    expect((await cancelled.read()).status).toBe("cancelled");
+    const expired = await guardedAttempt("restart expired");
+    db.run("UPDATE tasks SET expires_at=datetime('now', '-1 second') WHERE task_id=?1", [expired.id]);
+    expect(retireUnclaimedQueues(now+11002)).toBe(1);
+    expect((await expired.read()).status).toBe("expired");
+    expect((await api(ownerAToken, "POST", expired.path + "/queue/retry",
+      { receipt_id: expired.receipt_id, confirm: true })).status).toBe(409);
+  });
 });
