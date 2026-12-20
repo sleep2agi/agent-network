@@ -1,0 +1,28 @@
+ANet 6534 · foreground voice command transport
+
+Run with Bun 1.3.14. Use a separate disposable database for each suite.
+  bun test server/src/voice-task-http.test.ts    2 passed (also in Docker)
+  bun test server/src/voice-asr-http.test.ts     5 passed
+  bun test server/src/task-idempotency.test.ts   6 passed
+Docker ran in an isolated network namespace with read-only sources and a tmpfs database.
+The HTTP tests boot a loopback Hub and use synthetic accounts, an employee and real SSE.
+
+Voice dispatch is opt-in. A human uses POST /api/voice/tasks with an explicit
+network_id, alias, task and meta.{source,client_request_id,voice_target_id}.
+A Hub reporting voice_tasks_v1 accepts a dashboard-chat request with dreq_ + 32 hex
+digits. The receipt confirms task creation only. Existing task delivery still applies.
+Cross-network fallback and renaming are disabled. No change to ordinary /api/task.
+
+For the owner's controllable task only, POST /api/voice/control includes
+network_id, node_id, task_id, thread_id, turn_id, request_id and operation
+(steer with text or interrupt). The employee receives an opaque event reference,
+claims it once via /api/voice/control/claim and answers via /api/voice/control/ack.
+Only a positive acknowledgement returns 200 applied. An unclaimed/changed request
+returns 409. A claimed request without confirmation returns 202 unknown.
+No general inbox replay. Bindings expire after 30 minutes or on Hub restart.
+Tests cover denial, duplicate request, conflicting content, changed recipient,
+cross-network mismatch, expired turn, claim once, unknown and acknowledged replies.
+The tests do not cover microphone hardware, vendor latency or an installed release.
+
+Standalone server tsc still reports pre-existing diagnostics. Comparing diagnostics
+against the base by file, code and message, ignoring line offsets, adds none (296 to 295).

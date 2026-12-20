@@ -10686,6 +10686,8 @@
   "server/src/voice-asr.test.ts::voice-asr pure validators::VOICE_WRITE_STATUS covers every VoiceWriteErrorCode exhaustively": 1,
   "server/src/voice-asr.test.ts::voice-asr pure validators::maskVoiceSecretTail hides short secrets and exposes only last 4 chars for >=8": 1,
   "server/src/voice-asr.test.ts::voice-asr pure validators::validateVoiceEndpoint and validateVoiceStreamEndpoint enforce https/wss and reject userinfo": 1,
+  "server/src/voice-task-http.test.ts::a bound, live task accepts one matching worker acknowledgement, never a general inbox control": 1,
+  "server/src/voice-task-http.test.ts::the call uses a human, a specific network and employee, and one request id": 1,
   "server/src/web-workspace-cors.test.ts::web workspace accepts only known request headers from configured origins": 1,
   "server/src/web-workspace-cors.test.ts::web workspace can create and revalidate a task, then subscribe as its user": 1,
   "server/src/windows-runtime-boundaries-http.test.ts::#6238 HTTP /api/host-supervisors + MCP list_host_supervisors + create_node refusal passthrough::Windows daemon passthrough, Linux platform-only, and legacy daemon key omission match across REST & MCP": 1,
@@ -21450,6 +21452,8 @@
   "server/src/voice-asr.test.ts::voice-asr pure validators::VOICE_WRITE_STATUS covers every VoiceWriteErrorCode exhaustively",
   "server/src/voice-asr.test.ts::voice-asr pure validators::maskVoiceSecretTail hides short secrets and exposes only last 4 chars for >=8",
   "server/src/voice-asr.test.ts::voice-asr pure validators::validateVoiceEndpoint and validateVoiceStreamEndpoint enforce https/wss and reject userinfo",
+  "server/src/voice-task-http.test.ts::a bound, live task accepts one matching worker acknowledgement, never a general inbox control",
+  "server/src/voice-task-http.test.ts::the call uses a human, a specific network and employee, and one request id",
   "server/src/web-workspace-cors.test.ts::web workspace accepts only known request headers from configured origins",
   "server/src/web-workspace-cors.test.ts::web workspace can create and revalidate a task, then subscribe as its user",
   "server/src/windows-runtime-boundaries-http.test.ts::#6238 HTTP /api/host-supervisors + MCP list_host_supervisors + create_node refusal passthrough::Windows daemon passthrough, Linux platform-only, and legacy daemon key omission match across REST & MCP",
@@ -21528,7 +21532,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "9283994435dd55a1260c13820f1bad4fb0b5b8d0",
+  "commit": "d3b4ba83423387871c132b1fb1fb38b3db4d84ed",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
