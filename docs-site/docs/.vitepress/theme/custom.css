@@ -1116,6 +1116,11 @@
   .VPNavBarSearch .DocSearch-Button { padding: 0 8px; background: transparent; }
   .VPNavBar .VPNavBarSearch { padding-left: 8px; }
 }
+/* Leave the language menu on screen beside the English Interactive Tour link. */
+@media (min-width: 768px) and (max-width: 860px) {
+  .VPNavBar:lang(en) .VPNavBarMenu > a,
+  .VPNavBar:lang(en) .VPNavBarMenuGroup > button { padding-inline: 6px; font-size: 13px; }
+}
 .dark .desktop-download,
 .dark .mobile-download { box-shadow: 0 28px 90px -55px rgba(94, 155, 255, 0.55); }
 
