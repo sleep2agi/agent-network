@@ -9731,18 +9731,21 @@ async function executeTurnInterrupt(
   // For Codex, bind to the runtime-confirmed turn, never a queued task.
   // For multi-session ACP, bind to the targeted taskId or the live Slot-1 turn so
   // `UserStoppedTurn` receives `stoppedAt` even when multiple slots are active!
+  const targetStopTaskId = typeof selector !== "undefined" ? selector?.taskId : undefined;
   const owners = RUNTIME === "codex-app-server"
     ? [...activeStopTurns].filter(candidate => !!codexTurnId && candidate.codexTurnId === codexTurnId)
-    : selector?.taskId
-      ? [...activeStopTurns].filter(candidate => candidate.taskId === selector.taskId)
+    : targetStopTaskId
+      ? [...activeStopTurns].filter(candidate => candidate.taskId === targetStopTaskId)
       : turn
         ? [turn]
-        : (() => {
-            const activeAcp = getActiveAcpTurn({ slot: 1 }) ?? getActiveAcpTurn();
-            return activeAcp?.taskId
-              ? [...activeStopTurns].filter(candidate => candidate.taskId === activeAcp.taskId)
-              : [];
-          })();
+        : activeStopTurns.size > 1 && typeof getActiveAcpTurn === "function"
+          ? (() => {
+              const activeAcp = getActiveAcpTurn({ slot: 1 }) ?? getActiveAcpTurn();
+              return activeAcp?.taskId
+                ? [...activeStopTurns].filter(candidate => candidate.taskId === activeAcp.taskId)
+                : [];
+            })()
+          : [];
   const receipt = Promise.resolve().then(interrupt);
   const out = owners.length
     ? (await Promise.all(owners.map(owner => owner.interrupt(() => receipt))))[0]
