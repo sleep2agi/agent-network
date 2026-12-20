@@ -1719,20 +1719,21 @@ describe("#6507 SideThreadService short-session adapter & 8-way concurrent bench
       text: "[只读咨询] 当前活跃工位与模块锁状态是什么？",
     });
 
-    const [fResults, q1Out, p1Out] = await Promise.all([
-      Promise.all(ownerFollowUpPromises),
+    const [f1Out, q1Out, p1Out] = await Promise.all([
+      ownerFollowUpPromises[0]!,
       q1Promise,
       p1Promise,
     ]);
 
     expect(p1CompletedWhileT1StillRunning).toBe(true);
     expect(q1CompletedWhileBothSlotsBusy).toBe(true);
-    expect(steeredIntoSlot1.length).toBe(4);
-    for (const fOut of fResults) {
-      expect(fOut.lane).toBe("owner_priority");
-      expect(fOut.steered).toBe(true);
-      expect(fOut.steerConfirmMs).toBeGreaterThanOrEqual(0);
-    }
+    // #90826: Only the first verified owner follow-up F1 may claim exclusive steer succession
+    // on active Slot 1 turn T1; F2..F4 must NOT duplicate-steer T1 and queue cleanly behind T1/F1!
+    expect(steeredIntoSlot1).toEqual(["F1-owner-followup"]);
+    expect(f1Out.lane).toBe("owner_priority");
+    expect(f1Out.steered).toBe(true);
+    expect(f1Out.steerConfirmMs).toBeGreaterThanOrEqual(0);
+    expect(f1Out.failed).toBe(false);
     expect(q1Out.failed).toBe(false);
     expect(p1Out.failed).toBe(false);
     expect(p1Out.verification?.rounds).toBe(2);
@@ -1741,10 +1742,22 @@ describe("#6507 SideThreadService short-session adapter & 8-way concurrent bench
     expect(existsSync(p1WorktreeObservedDuringRun)).toBe(false);
 
     releaseSlot1Main.resolve();
-    const [t1Out, p2Out] = await Promise.all([t1Promise, p2Promise]);
+    const [t1Out, p2Out, ...restFollowUps] = await Promise.all([
+      t1Promise,
+      p2Promise,
+      ...ownerFollowUpPromises.slice(1),
+    ]);
     expect(t1Out.failed).toBe(false);
     expect(p2Out.failed).toBe(false);
+    for (const fRest of restFollowUps) {
+      expect(fRest.failed).toBe(false);
+      expect(fRest.queued).toBe(true);
+      expect(fRest.steered).toBeUndefined();
+    }
+    expect(steeredIntoSlot1).toEqual(["F1-owner-followup"]);
     expect(grantedClaims.length).toBe(1);
+    expect(studio.getActiveSlots()).toEqual([]);
+    expect(studio.getWaitingCount()).toBe(0);
     expect(studio.getMaxObservedLedgerBytes()).toBeLessThan(2048);
     expect(readdirSync(wtParentDir)).toEqual([]);
     expect(git(repoDir, ["branch", "--list", "anet/*"]).trim()).toBe("");
@@ -4263,4 +4276,342 @@ describe("#6507 Round-5 (#90824) Final 3 Atomic Owner-Steer Handoff Boundaries (
       }
     }
   }, 30_000);
+});
+
+// ── Round-6 (#90826) Exclusive Owner-Steer Succession & Zero Whiteboard Residue ──
+
+describe("#6507 Round-6 (#90826) Consecutive Owner Follow-Ups F+G Exclusive Succession & Whiteboard Cleanup (AGY + Grok)", () => {
+  test("A(docs) active + consecutive verified owner F & G (keep.txt + branch-lib): A cancels ONCE, G waits past F's 420ms Verifier Gate, both pass Verifier, and all locks + whiteboard zero out (AGY + Grok × same-batch 35ms, drain-window 480ms, and post-F control)", async () => {
+    for (const runtime of ["antigravity", "grok"] as const) {
+      for (const mode of ["same_batch_35ms", "drain_window_480ms", "after_f_control"] as const) {
+        __resetActiveAcpTurnForTest();
+        const root = makeTempRoot();
+        const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+        // Track `keep.txt` in the fixture repo (exact #90826 repro file)
+        writeFileSync(join(repoDir, "keep.txt"), "initial\n", "utf8");
+        git(repoDir, ["add", "keep.txt"]);
+        git(repoDir, ["commit", "-m", "add keep.txt"]);
+
+        const binDir = join(root, `bin-r6-${runtime}-${mode}`);
+        mkdirSync(binDir, { recursive: true });
+        const logPath = join(binDir, "rpc.jsonl");
+        const cancelDelayMs = mode === "drain_window_480ms" ? 480 : 35;
+        const fakeBin = writeFakeCooperativeAcpScript(binDir, logPath, cancelDelayMs);
+
+        const aSubmitted = createDeferred<void>();
+        const firstCancelObserved = createDeferred<void>();
+        let primaryQueue: Promise<unknown> = Promise.resolve();
+        const stopTurnsByDelivery = new Map<string, UserStoppedTurn>();
+        let gStartGrantCalls = 0;
+        let gWorkerStarts = 0;
+        let fVerifierStartMs = 0;
+        let fVerifierEndMs = 0;
+        let gPromptStartMs = 0;
+
+        const runRealPrimary = async (
+          taskId: string,
+          promptText: string,
+          workDir: string,
+          onSubmitted?: () => void,
+        ): Promise<{ replyText: string; sessionId?: string }> => {
+          const exec = async () => {
+            if (taskId === "G-keep") {
+              gWorkerStarts++;
+              gPromptStartMs = Date.now();
+            }
+            const res = await runFakeAcpRuntimeTurn({
+              runtime,
+              binary: fakeBin,
+              cwd: workDir,
+              prompt: promptText,
+              sessionId: `sess-r6-${runtime}`,
+              taskId,
+              slot: 1,
+              onSubmitted: () => {
+                if (taskId === "A-docs") aSubmitted.resolve();
+                onSubmitted?.();
+              },
+            });
+            // Mutate `keep.txt` on the workspace just like #90826's real write workers!
+            if (taskId === "F-keep" || taskId === "G-keep") {
+              const prev = readFileSync(join(workDir, "keep.txt"), "utf8");
+              writeFileSync(join(workDir, "keep.txt"), `${prev}${taskId}\n`, "utf8");
+            }
+            return res;
+          };
+          const queued = primaryQueue.then(exec, exec);
+          primaryQueue = queued.then(() => {}, () => {});
+          return queued;
+        };
+
+        const studio = new MultiSessionStudio({
+          nodeAlias: `r6-${runtime}-${mode}`,
+          nodeId: `n_r6_${runtime}`,
+          networkId: () => "net_r6",
+          sourceDir: repoDir,
+          worktreeParentDir: wtParentDir,
+          handoffBaseDir: handoffDir,
+          readOnlySnapshotParentDir: roSnapDir,
+          workdirEnv: { home: fakeHome, platform: process.platform },
+          config: { enabled: true, maxWriteWorkers: 2, enableVerifierGate: true, maxLedgerBytes: 2048 },
+          shouldStartQueued: async (binding) => {
+            if (binding.taskId === "G-keep") {
+              gStartGrantCalls++;
+            }
+            return true;
+          },
+          steerActivePrimary: createAcpPrimarySteerHandler({
+            cancelPrimaryTurn: async ({ taskId: primaryTaskId, deliveryToken }) => {
+              const runCancel = () => {
+                const out = cancelActiveAcpTurn({ taskId: primaryTaskId, slot: 1 }, "interrupt");
+                if (out.ok && out.interrupted) firstCancelObserved.resolve();
+                return out;
+              };
+              const targetStopTurn = deliveryToken ? stopTurnsByDelivery.get(deliveryToken) : undefined;
+              if (targetStopTurn) {
+                return await targetStopTurn.interrupt(runCancel, "owner_steer");
+              }
+              return runCancel();
+            },
+            runSteeredFollowUp: async (steerInput) =>
+              runRealPrimary(steerInput.taskId, steerInput.prompt, repoDir, steerInput.onSubmitted),
+          }),
+          runPrimaryWorker: async (input) =>
+            runRealPrimary(input.taskId, input.prompt, input.workDir, () =>
+              input.onPrimaryTurnBound?.({ sessionId: `sess-r6-${runtime}` }),
+            ),
+          runEphemeralWorker: async (input) => {
+            if (input.taskId === "G-keep") {
+              gWorkerStarts++;
+              gPromptStartMs = Date.now();
+            }
+            const res = await runFakeAcpRuntimeTurn({
+              runtime,
+              binary: fakeBin,
+              cwd: input.workDir,
+              prompt: `INSTANT_OK ${input.taskId}`,
+              taskId: input.taskId,
+              slot: input.slot,
+            });
+            const prev = readFileSync(join(input.workDir, "keep.txt"), "utf8");
+            writeFileSync(join(input.workDir, "keep.txt"), `${prev}${input.taskId}\n`, "utf8");
+            return res;
+          },
+          runVerifier: async (input) => {
+            // Exact #90826 Verifier timing: F takes 420ms, G takes 12ms!
+            if (input.taskId === "F-keep") {
+              fVerifierStartMs = Date.now();
+              await new Promise((r) => setTimeout(r, 420));
+              fVerifierEndMs = Date.now();
+            } else if (input.taskId === "G-keep") {
+              await new Promise((r) => setTimeout(r, 12));
+            }
+            return {
+              passed: true,
+              issues: [],
+              summary: `verified ${input.taskId}`,
+              sessionId: `ver-${input.taskId}-r${input.round}`,
+              evidence: {
+                diffChecked: true,
+                testsRun: ["bun test"],
+                testsPassed: true,
+                acceptanceChecked: ["keep.txt updated"],
+                changedFilesVerified: input.evidence.changedFiles,
+              },
+            };
+          },
+        });
+
+        const runProcessTaskEnvelope = async (req: {
+          taskId: string;
+          inboxId: string;
+          from: string;
+          text: string;
+          scopes: string[];
+          branchLock?: string;
+          authenticatedNodeOwner?: boolean;
+          withQueueReceipt?: boolean;
+        }): Promise<{
+          text: string;
+          failed: boolean;
+          turnState: "completed" | "interrupted" | "failed";
+          outcome?: Awaited<ReturnType<MultiSessionStudio["dispatch"]>>;
+        }> => {
+          const stopTurn = new UserStoppedTurn(req.taskId);
+          const deliveryToken = `tok-${req.taskId}-${Math.random().toString(36).slice(2, 8)}`;
+          stopTurnsByDelivery.set(deliveryToken, stopTurn);
+          try {
+            const outcome = await studio.dispatch({
+              taskId: req.taskId,
+              inboxId: req.inboxId,
+              deliveryToken,
+              from: req.from,
+              text: req.text,
+              scopes: req.scopes,
+              branchLock: req.branchLock,
+              authenticatedNodeOwner: req.authenticatedNodeOwner,
+              onQueueReceipt: req.withQueueReceipt ? async () => {} : undefined,
+            });
+            if (outcome.cancelled) {
+              throw outcome.cancelledError instanceof Error
+                ? outcome.cancelledError
+                : new AcpTurnCancelledError("");
+            }
+            if (outcome.failed) {
+              throw new Error(outcome.replyText);
+            }
+            return { text: outcome.replyText, failed: false, turnState: "completed", outcome };
+          } catch (err: any) {
+            const stopped = await stopTurn.reply(err);
+            if (stopped) {
+              return { ...stopped, turnState: "interrupted" };
+            }
+            return { text: String(err?.message || err), failed: true, turnState: "failed" };
+          } finally {
+            stopTurnsByDelivery.delete(deliveryToken);
+          }
+        };
+
+        try {
+          const pA = runProcessTaskEnvelope({
+            taskId: "A-docs",
+            inboxId: "ibx-a",
+            from: "peer-a",
+            text: "HOLD_OPEN A docs",
+            scopes: ["docs"],
+          });
+          await aSubmitted.promise;
+
+          let pF: ReturnType<typeof runProcessTaskEnvelope>;
+          let pG: ReturnType<typeof runProcessTaskEnvelope>;
+
+          if (mode === "same_batch_35ms") {
+            // Same tick (0 await between F and G)
+            pF = runProcessTaskEnvelope({
+              taskId: "F-keep",
+              inboxId: "ibx-f",
+              from: "admin",
+              text: "INSTANT_OK F update keep.txt",
+              scopes: ["keep.txt"],
+              branchLock: "branch-lib",
+              authenticatedNodeOwner: true,
+              withQueueReceipt: true,
+            });
+            pG = runProcessTaskEnvelope({
+              taskId: "G-keep",
+              inboxId: "ibx-g",
+              from: "admin",
+              text: "INSTANT_OK G update keep.txt",
+              scopes: ["keep.txt"],
+              branchLock: "branch-lib",
+              authenticatedNodeOwner: true,
+              withQueueReceipt: true,
+            });
+            // G MUST queue immediately behind F's exclusive claim + reservation!
+            expect(studio.getWaitingCount()).toBe(1);
+          } else if (mode === "drain_window_480ms") {
+            pF = runProcessTaskEnvelope({
+              taskId: "F-keep",
+              inboxId: "ibx-f",
+              from: "admin",
+              text: "INSTANT_OK F update keep.txt",
+              scopes: ["keep.txt"],
+              branchLock: "branch-lib",
+              authenticatedNodeOwner: true,
+              withQueueReceipt: true,
+            });
+            // Wait until F has triggered A's first cancel, well BEFORE A's 480ms cancel confirmation!
+            await firstCancelObserved.promise;
+            pG = runProcessTaskEnvelope({
+              taskId: "G-keep",
+              inboxId: "ibx-g",
+              from: "admin",
+              text: "INSTANT_OK G update keep.txt",
+              scopes: ["keep.txt"],
+              branchLock: "branch-lib",
+              authenticatedNodeOwner: true,
+              withQueueReceipt: true,
+            });
+            expect(studio.getWaitingCount()).toBe(1);
+          } else {
+            // Control: F delivers completely before G arrives
+            pF = runProcessTaskEnvelope({
+              taskId: "F-keep",
+              inboxId: "ibx-f",
+              from: "admin",
+              text: "INSTANT_OK F update keep.txt",
+              scopes: ["keep.txt"],
+              branchLock: "branch-lib",
+              authenticatedNodeOwner: true,
+              withQueueReceipt: true,
+            });
+            await pF;
+            pG = runProcessTaskEnvelope({
+              taskId: "G-keep",
+              inboxId: "ibx-g",
+              from: "admin",
+              text: "INSTANT_OK G update keep.txt",
+              scopes: ["keep.txt"],
+              branchLock: "branch-lib",
+              authenticatedNodeOwner: true,
+              withQueueReceipt: true,
+            });
+          }
+
+          const [aRes, fRes, gRes] = await Promise.all([pA, pF, pG]);
+
+          // 1. A received STRICTLY 1 cancel RPC and settled cleanly as interrupted!
+          const rpcEvents = readFileSync(logPath, "utf8")
+            .trim()
+            .split("\n")
+            .map((l) => JSON.parse(l) as { method: string });
+          expect(rpcEvents.filter((e) => e.method === "session/cancel").length).toBe(1);
+          expect(aRes.failed).toBe(false);
+          expect(aRes.turnState).toBe("interrupted");
+          expect(aRes.text).toContain("已被主人追问接替");
+
+          // 2. Both F and G passed independent Verifier Gate (0 false verifier_write_violation)!
+          expect(fRes.failed).toBe(false);
+          expect(fRes.turnState).toBe("completed");
+          expect(fRes.outcome?.steered).toBe(true);
+          expect(fRes.outcome?.verification?.passed).toBe(true);
+
+          expect(gRes.failed).toBe(false);
+          expect(gRes.turnState).toBe("completed");
+          expect(gRes.outcome?.steered).toBeUndefined();
+          expect(gRes.outcome?.verification?.passed).toBe(true);
+          expect(gWorkerStarts).toBe(1);
+          if (mode !== "after_f_control") {
+            expect(gRes.outcome?.queued).toBe(true);
+            expect(gStartGrantCalls).toBe(1);
+          }
+
+          // 3. G's actual prompt started STRICTLY AFTER F's 420ms Verifier Gate finished (0 overlap)!
+          expect(fVerifierStartMs).toBeGreaterThan(0);
+          expect(fVerifierEndMs).toBeGreaterThanOrEqual(fVerifierStartMs + 380);
+          expect(gPromptStartMs).toBeGreaterThanOrEqual(fVerifierEndMs);
+
+          // 4. keep.txt contains both F and G updates cleanly!
+          const finalKeep = readFileSync(join(repoDir, "keep.txt"), "utf8");
+          expect(finalKeep).toContain("F-keep");
+          expect(finalKeep).toContain("G-keep");
+
+          // 5. ALL locks, reservations, succession claims, delivery registries, and whiteboard ZERO OUT!
+          expect(studio.getActiveSlots()).toEqual([]);
+          expect(studio.getWaitingCount()).toBe(0);
+          expect((studio as any).activeLocks.size).toBe(0);
+          expect((studio as any).activeSteerLocks.size).toBe(0);
+          expect((studio as any).claimedSteerSuccessors.size).toBe(0);
+          expect((studio as any).activeLockDeliveryId.size).toBe(0);
+          expect((studio as any).slotLedgerOwner.size).toBe(0);
+          expect((studio as any).activeSlotOwnerTaskId.size).toBe(0);
+          expect((studio as any).supersededByOwnerSteerDeliveries.size).toBe(0);
+          expect(stopTurnsByDelivery.size).toBe(0);
+        } finally {
+          await studio.close();
+          __resetActiveAcpTurnForTest();
+        }
+      }
+    }
+  }, 45_000);
 });

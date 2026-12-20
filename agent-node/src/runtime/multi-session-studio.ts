@@ -2397,8 +2397,12 @@ export class MultiSessionStudio {
   readonly processGeneration: string;
   private readonly ledger: ActiveSlotLedger;
   private readonly activeLocks = new Map<number, TaskScopeLockSet>();
+  /** Exact `deliveryId` of the `executeOnClaimedSlot` worker currently owning `activeLocks.get(slot)`. */
+  private readonly activeLockDeliveryId = new Map<number, string>();
   private readonly activeSlotOwnerTaskId = new Map<number, string>();
-  private readonly activeSlotOwnerDeliveryId = new Map<number, string>();
+  /** Current whiteboard (`ledger`) holder & monotonic generation per slot (prevents reverse-order leak or clobber). */
+  private readonly slotLedgerOwner = new Map<number, { deliveryId: string; generation: number }>();
+  private slotLedgerGeneration = 0;
   /**
    * Owner-steer Slot 1 scope/branch locks held from SYNCHRONOUSLY BEFORE ANY `await`
    * all the way through steer execution + Verifier Gate until `F`'s `finally`.
@@ -2406,6 +2410,12 @@ export class MultiSessionStudio {
    * is NEVER overwritten or cleared until `A` itself actually exits!
    */
   private readonly activeSteerLocks = new Map<string, { slot: 1; taskId: string; lock: TaskScopeLockSet }>();
+  /**
+   * Exclusive owner-steer succession claim keyed by the superseded Slot 1 turn's exact
+   * `deliveryId` (`A.deliveryId -> F.steerResId`). At most ONE owner follow-up `F` may claim
+   * succession over a given active Slot 1 turn `A`; any subsequent `G` must queue normally!
+   */
+  private readonly claimedSteerSuccessors = new Map<string, string>();
   /** Exact deliveryIds superseded by verified owner steer (used to distinguish owner steer from generic stop). */
   private readonly supersededByOwnerSteerDeliveries = new Set<string>();
   private readonly waitingQueue: WaitingQueueEntry[] = [];
@@ -2641,10 +2651,20 @@ export class MultiSessionStudio {
     });
 
     // ── Lane 1: Verified Node Owner Active-Turn Steer (P0-2) ──
-    // ONLY when Hub-verified node owner AND Slot 1 has a real active steer-bindable
-    // turn AND runtime supplies a real `steerActivePrimary` callback AND F's scopes/branch
-    // do NOT conflict with any active Slot 2..N worker!
-    if (verifiedOwner && this.activePrimarySteerTarget && this.opts.steerActivePrimary) {
+    // ONLY when:
+    //  1) Hub-verified node owner,
+    //  2) Slot 1 has a real active steer-bindable turn `A`,
+    //  3) Runtime supplies a real `steerActivePrimary` callback,
+    //  4) `A.deliveryId` has NOT already been claimed by an earlier owner follow-up `F`,
+    //  5) Slot 1 has NO other in-flight owner-steer handoff / Verifier / repair / settlement, AND
+    //  6) `F`'s scopes/branch do NOT conflict with ANY protected lock other than `A`'s own exact lock!
+    if (
+      verifiedOwner &&
+      this.activePrimarySteerTarget &&
+      this.opts.steerActivePrimary &&
+      !this.claimedSteerSuccessors.has(this.activePrimarySteerTarget.deliveryId) &&
+      this.activeSteerLocks.size === 0
+    ) {
       const target = this.activePrimarySteerTarget;
       const effectiveSteerLocks: TaskScopeLockSet = hasExplicitScopeOrBranch
         ? locks
@@ -2655,26 +2675,37 @@ export class MultiSessionStudio {
               : {}),
           };
 
-      let conflictWithOtherSlot = false;
-      for (const { slot: otherSlot, lock: otherLock } of this.listAllProtectedLocks()) {
-        if (otherSlot === 1) continue;
-        if (hasScopeOrBranchConflict(otherLock, effectiveSteerLocks).conflict) {
-          conflictWithOtherSlot = true;
-          break;
+      const hasSteerLockConflict = (selfReservationId?: string): boolean => {
+        for (const entry of this.listAllProtectedLocks()) {
+          // P0-2 (#90826): NEVER blanket-skip all `slot === 1` entries!
+          // Exempt ONLY (a) this steer's own pre-reservation and (b) the EXACT Slot 1 turn `A`
+          // being legally superseded (`source === "active" && slot === 1 && deliveryId === target.deliveryId`).
+          if (entry.source === "steer" && selfReservationId && entry.reservationId === selfReservationId) {
+            continue;
+          }
+          if (entry.source === "active" && entry.slot === 1 && entry.deliveryId === target.deliveryId) {
+            continue;
+          }
+          if (hasScopeOrBranchConflict(entry.lock, effectiveSteerLocks).conflict) {
+            return true;
+          }
         }
-      }
+        return false;
+      };
 
-      if (!conflictWithOtherSlot) {
-        // P0-2 (#90824 ① & ②):
-        // 1) Atomically reserve F's scope & branch lock in `activeSteerLocks` SYNCHRONOUSLY
-        //    BEFORE ANY `await` (including `resolveGitHeadCommit`), so a same-tick B(lib)
-        //    immediately sees the conflict and queues instead of racing into Slot 2!
+      if (!hasSteerLockConflict()) {
+        // P0-2 (#90824 ① & ②, #90826):
+        // 1) Atomically bind EXCLUSIVE succession right on `target.deliveryId` AND reserve F's
+        //    scope/branch lock in `activeSteerLocks` SYNCHRONOUSLY BEFORE ANY `await` (including
+        //    `resolveGitHeadCommit`), so both same-tick `B(lib)` AND same-tick second owner
+        //    follow-up `G(lib)` immediately see the lock/claim and queue instead of racing!
         // 2) NEVER overwrite or delete A's lock in `activeLocks.get(1)` — A's old lock
         //    (`docs` + branch) stays protected in `activeLocks.get(1)` until A's own
         //    `executeOnClaimedSlot` finally runs AFTER A has ACTUALLY exited!
         const steerResId = `steer-${req.taskId}-${randomUUID().slice(0, 8)}`;
         const steerStartedAt = Date.now();
         const steerBranch = effectiveSteerLocks.branchLock ?? target.branch ?? "primary";
+        this.claimedSteerSuccessors.set(target.deliveryId, steerResId);
         this.activeSteerLocks.set(steerResId, {
           slot: 1,
           taskId: req.taskId,
@@ -2683,16 +2714,16 @@ export class MultiSessionStudio {
 
         let handedOffLedger = false;
         let steeredAccepted = false;
-        let prevSlot1Owner: string | undefined;
-        let prevSlot1Delivery: string | undefined;
+        let prevSlot1OwnerTask: string | undefined;
+        let prevSlot1LedgerOwner: { deliveryId: string; generation: number } | undefined;
         let prevSlot1Ledger: ActiveSlotSnapshot | undefined;
         let renderedBytes = 0;
 
         try {
           const steerBaseCommit = await resolveGitHeadCommit(this.opts.sourceDir);
 
-          // P0-2 (#90824 ①): Re-validate across `await` using EXACT delivery identity,
-          // F's cancellation state, and absence of any new non-Slot-1 conflict.
+          // P0-2 (#90824 ①, #90826): Re-validate across `await` using EXACT delivery identity,
+          // exclusive succession claim ownership, F's cancellation state, and strict conflict check.
           if (req.signal?.aborted) {
             const abortErr = req.signal.reason ?? new AcpTurnCancelledError("");
             return {
@@ -2708,30 +2739,25 @@ export class MultiSessionStudio {
             };
           }
 
-          let postAwaitConflict = false;
-          for (const { slot: otherSlot, lock: otherLock, reservationId } of this.listAllProtectedLocks()) {
-            if (reservationId === steerResId) continue;
-            if (otherSlot === 1) continue;
-            if (hasScopeOrBranchConflict(otherLock, effectiveSteerLocks).conflict) {
-              postAwaitConflict = true;
-              break;
-            }
-          }
-
+          const postAwaitConflict = hasSteerLockConflict(steerResId);
           const targetStillExact =
             !this.closed &&
             this.activePrimarySteerTarget !== null &&
             this.activePrimarySteerTarget.deliveryId === target.deliveryId &&
-            this.activePrimarySteerTarget.taskId === target.taskId;
+            this.activePrimarySteerTarget.taskId === target.taskId &&
+            this.claimedSteerSuccessors.get(target.deliveryId) === steerResId;
 
           if (targetStillExact && !postAwaitConflict) {
-            prevSlot1Owner = this.activeSlotOwnerTaskId.get(1);
-            prevSlot1Delivery = this.activeSlotOwnerDeliveryId.get(1);
+            prevSlot1OwnerTask = this.activeSlotOwnerTaskId.get(1);
+            prevSlot1LedgerOwner = this.slotLedgerOwner.get(1);
             prevSlot1Ledger = this.ledger.get(1);
 
             this.supersededByOwnerSteerDeliveries.add(target.deliveryId);
             this.activeSlotOwnerTaskId.set(1, req.taskId);
-            this.activeSlotOwnerDeliveryId.set(1, steerResId);
+            this.slotLedgerOwner.set(1, {
+              deliveryId: steerResId,
+              generation: ++this.slotLedgerGeneration,
+            });
             handedOffLedger = true;
 
             const aScopes = this.activeLocks.get(1)?.scopes ?? target.scopes;
@@ -2855,33 +2881,30 @@ export class MultiSessionStudio {
           // Always revoke ONLY F's own steer lock; A's lock in `activeLocks.get(1)`
           // is NEVER touched here and stays strictly owned by A until A exits!
           this.activeSteerLocks.delete(steerResId);
-          if (handedOffLedger && !steeredAccepted) {
-            this.supersededByOwnerSteerDeliveries.delete(target.deliveryId);
-          }
-          if (this.activeSlotOwnerDeliveryId.get(1) === steerResId) {
-            if (!steeredAccepted && this.activeLocks.has(1)) {
-              // Steer declined while A is still live on Slot 1 -> restore A's ledger/owner!
-              if (prevSlot1Owner) this.activeSlotOwnerTaskId.set(1, prevSlot1Owner);
-              if (prevSlot1Delivery) this.activeSlotOwnerDeliveryId.set(1, prevSlot1Delivery);
-              if (prevSlot1Ledger) this.ledger.upsert(prevSlot1Ledger);
-            } else if (!this.activeLocks.has(1) && this.activeSteerLocks.size === 0) {
-              // Both A and all steered follow-ups on Slot 1 have finished -> clear Slot 1 ledger!
-              this.ledger.remove(1);
-              this.activeSlotOwnerTaskId.delete(1);
-              this.activeSlotOwnerDeliveryId.delete(1);
-            } else if (this.activeLocks.has(1) && prevSlot1Ledger) {
-              // Non-cancelling steer (e.g. cooperative follow-up while Slot 1 primary still runs):
-              // restore Slot 1's ledger back to the still-running primary owner.
-              if (prevSlot1Owner) this.activeSlotOwnerTaskId.set(1, prevSlot1Owner);
-              if (prevSlot1Delivery) this.activeSlotOwnerDeliveryId.set(1, prevSlot1Delivery);
-              this.ledger.upsert(prevSlot1Ledger);
+          if (!steeredAccepted) {
+            // Handoff aborted/declined before taking over A -> release ONLY F's own claim on A!
+            if (this.claimedSteerSuccessors.get(target.deliveryId) === steerResId) {
+              this.claimedSteerSuccessors.delete(target.deliveryId);
+            }
+            if (handedOffLedger) {
+              this.supersededByOwnerSteerDeliveries.delete(target.deliveryId);
+            }
+          } else if (this.activeLockDeliveryId.get(1) !== target.deliveryId) {
+            // A already exited before F finished -> clean up succession registry entry (0 residue)!
+            if (this.claimedSteerSuccessors.get(target.deliveryId) === steerResId) {
+              this.claimedSteerSuccessors.delete(target.deliveryId);
             }
           }
+          this.reconcileSlotLedgerOnExit(1, steerResId, {
+            restoreSnapshot: prevSlot1Ledger,
+            restoreOwnerTask: prevSlot1OwnerTask,
+            restoreLedgerOwner: prevSlot1LedgerOwner,
+          });
           void this.drainWaitingQueue();
         }
       }
-      // Conflict with Slot 2..N OR runtime declined steer -> fall through cleanly
-      // to ordinary scope-checked admission (waiting behind conflicting Slot 2..N)!
+      // Conflict with another protected lock, existing steer claim, OR runtime declined steer ->
+      // fall through cleanly to ordinary scope-checked admission + waiting queue + Hub start grant!
     }
 
     // ── Lane 2: Read-Only Fast Lane (#6504 `/进度` or 90s credential-free snapshot consult) ──
@@ -3092,15 +3115,101 @@ export class MultiSessionStudio {
     }
   }
 
-  private listAllProtectedLocks(): Array<{ slot: number; lock: TaskScopeLockSet; reservationId?: string }> {
-    const out: Array<{ slot: number; lock: TaskScopeLockSet; reservationId?: string }> = [];
+  private listAllProtectedLocks(): Array<{
+    slot: number;
+    lock: TaskScopeLockSet;
+    source: "active" | "steer";
+    deliveryId?: string;
+    reservationId?: string;
+  }> {
+    const out: Array<{
+      slot: number;
+      lock: TaskScopeLockSet;
+      source: "active" | "steer";
+      deliveryId?: string;
+      reservationId?: string;
+    }> = [];
     for (const [slot, lock] of this.activeLocks.entries()) {
-      out.push({ slot, lock });
+      out.push({
+        slot,
+        lock,
+        source: "active",
+        deliveryId: this.activeLockDeliveryId.get(slot),
+      });
     }
     for (const [reservationId, entry] of this.activeSteerLocks.entries()) {
-      out.push({ slot: entry.slot, lock: entry.lock, reservationId });
+      out.push({
+        slot: entry.slot,
+        lock: entry.lock,
+        source: "steer",
+        reservationId,
+      });
     }
     return out;
+  }
+
+  /**
+   * P0-2 (#90826): Unified generation-guarded whiteboard (`ActiveSlotLedger`) exit reconciler.
+   * Guarantees:
+   *  - Whenever `slot` has ZERO remaining active worker locks AND ZERO active steer locks,
+   *    the whiteboard entry is unconditionally cleared regardless of exit ordering (0 residue!).
+   *  - Never clobbers a newer active delivery currently holding `slot`.
+   */
+  private reconcileSlotLedgerOnExit(
+    slot: number,
+    exitingDeliveryId: string,
+    opts?: {
+      restoreSnapshot?: ActiveSlotSnapshot;
+      restoreOwnerTask?: string;
+      restoreLedgerOwner?: { deliveryId: string; generation: number };
+    },
+  ): void {
+    const hasActiveWorker = this.activeLocks.has(slot);
+    const hasActiveSteer = slot === 1 && this.activeSteerLocks.size > 0;
+
+    if (!hasActiveWorker && !hasActiveSteer) {
+      this.ledger.remove(slot);
+      this.slotLedgerOwner.delete(slot);
+      this.activeSlotOwnerTaskId.delete(slot);
+      return;
+    }
+
+    if (slot === 1 && !hasActiveWorker && hasActiveSteer) {
+      // Primary turn A exited while steered F still runs on Slot 1 -> narrow scopes to active steer(s).
+      const currentLedger = this.ledger.get(1);
+      if (currentLedger) {
+        const steerScopes = Array.from(
+          new Set([...this.activeSteerLocks.values()].flatMap((entry) => entry.lock.scopes)),
+        );
+        this.ledger.upsert({ ...currentLedger, scopes: steerScopes });
+      }
+      return;
+    }
+
+    if (slot === 1 && hasActiveWorker && !hasActiveSteer) {
+      // Steer exited/declined while primary worker A is still live on Slot 1 -> restore A ONLY if
+      // this exiting steer was still the ledger owner (never overwrite a newer delivery!).
+      if (this.slotLedgerOwner.get(1)?.deliveryId === exitingDeliveryId) {
+        const liveDeliveryId = this.activeLockDeliveryId.get(1);
+        if (
+          opts?.restoreSnapshot &&
+          opts.restoreLedgerOwner &&
+          liveDeliveryId === opts.restoreLedgerOwner.deliveryId
+        ) {
+          this.ledger.upsert(opts.restoreSnapshot);
+          this.slotLedgerOwner.set(1, opts.restoreLedgerOwner);
+          if (opts.restoreOwnerTask) {
+            this.activeSlotOwnerTaskId.set(1, opts.restoreOwnerTask);
+          }
+        } else {
+          const liveLock = this.activeLocks.get(1);
+          const currentLedger = this.ledger.get(1);
+          if (liveLock && currentLedger) {
+            this.ledger.upsert({ ...currentLedger, scopes: [...liveLock.scopes] });
+          }
+        }
+      }
+    }
   }
 
   private occupiedSlotCount(): number {
@@ -3224,8 +3333,9 @@ export class MultiSessionStudio {
     let handoffManifestPath: string | undefined;
     let cleanupAlert: string | undefined;
 
+    this.activeLockDeliveryId.set(slot, deliveryId);
     this.activeSlotOwnerTaskId.set(slot, req.taskId);
-    this.activeSlotOwnerDeliveryId.set(slot, deliveryId);
+    this.slotLedgerOwner.set(slot, { deliveryId, generation: ++this.slotLedgerGeneration });
 
     try {
       if (req.signal?.aborted) {
@@ -3574,29 +3684,16 @@ export class MultiSessionStudio {
           });
         }
       }
-      // P0-2 (#90824 ②): Release this slot's lock ONLY after this worker has ACTUALLY exited!
-      // A steered follow-up F keeps its own lock in `activeSteerLocks` and never touches
-      // `activeLocks.get(1)`, so releasing `activeLocks.delete(slot)` here immediately frees
-      // A's old scope/branch (`docs`) for waiting tasks (e.g. B(docs)) while F's `lib` stays locked!
+      // P0-2 (#90824 ②, #90826): Release this slot's lock ONLY after this worker has ACTUALLY exited
+      // and ONLY if this delivery still owns `activeLocks.get(slot)`; reconcile whiteboard unconditionally
+      // to 0 when no worker and no steer remain on `slot`!
       this.supersededByOwnerSteerDeliveries.delete(deliveryId);
-      this.activeLocks.delete(slot);
-      if (this.activeSlotOwnerDeliveryId.get(slot) === deliveryId) {
-        if (slot !== 1 || this.activeSteerLocks.size === 0) {
-          this.ledger.remove(slot);
-          this.activeSlotOwnerTaskId.delete(slot);
-          this.activeSlotOwnerDeliveryId.delete(slot);
-        }
-      } else if (slot === 1 && this.activeSteerLocks.size > 0) {
-        // Superseded Slot 1 turn A has now genuinely exited while steered F still runs:
-        // narrow Slot 1 whiteboard scopes strictly to active steered locks!
-        const currentSlotLedger = this.ledger.get(1);
-        if (currentSlotLedger) {
-          const steerScopes = Array.from(
-            new Set([...this.activeSteerLocks.values()].flatMap((entry) => entry.lock.scopes)),
-          );
-          this.ledger.upsert({ ...currentSlotLedger, scopes: steerScopes });
-        }
+      this.claimedSteerSuccessors.delete(deliveryId);
+      if (this.activeLockDeliveryId.get(slot) === deliveryId) {
+        this.activeLocks.delete(slot);
+        this.activeLockDeliveryId.delete(slot);
       }
+      this.reconcileSlotLedgerOnExit(slot, deliveryId);
       void this.drainWaitingQueue();
     }
   }
