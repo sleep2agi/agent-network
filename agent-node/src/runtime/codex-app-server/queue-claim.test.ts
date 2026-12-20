@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CodexQueueClaims, isProtectedRedelivery } from "./queue-claim";
+import { CodexQueueClaims, ProtectedRedeliveries, isProtectedRedelivery } from "./queue-claim";
 
 const delivery = {
   taskId: "t/a", inboxId: "rowA",
@@ -82,4 +82,22 @@ describe("queue start grants", () => {
     expect(await e.start()).toBe("defer");
     expect(e.calls).toHaveLength(1);
   });
+});
+
+test("a protected restart replay cannot repeatedly wake its own drain or hide a new delivery", () => {
+  const held = new ProtectedRedeliveries();
+  const stale = Array.from({ length: 20 }, (_, i) => ({ id: "held-" + i, type: "task", queue_guarded: true }));
+  const fresh = { id: "fresh", type: "task" };
+  const rows = [...stale, fresh];
+  const read = (time: number) => held.ready(rows.slice(0, held.limit(time)), time);
+  expect(read(100)).toEqual(stale);
+  for (const row of stale) held.hold(row.id, 100);
+  expect(read(101)).toEqual([fresh]);
+  expect(held.ready(stale, 102)).toHaveLength(0);
+  expect(held.ready([{ ...stale[0], queue_guarded: false }], 103)).toHaveLength(1);
+  expect(held.ready([{ ...stale[0], id: "new-attempt" }], 103)).toHaveLength(1);
+  expect(read(60100)).toEqual(stale);
+  expect(held.limit(60100)).toBe(20);
+  for (let i=0; i<110; i++) held.hold(String(i), 60200);
+  expect(held.limit(60201)).toBe(100);
 });

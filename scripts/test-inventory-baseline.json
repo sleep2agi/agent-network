@@ -3641,6 +3641,7 @@
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::submitTask rejecting after the row is enqueued is traced": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::the row is reported as still-executable only when it had already left FIFO": 1,
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::🔴 CONTROL — a queued row whose call never reported a terminal is left alone": 1,
+  "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::a protected restart replay cannot repeatedly wake its own drain or hide a new delivery": 1,
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::404 after enrollment, expired budgets and a concurrent release cannot grant execution": 1,
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::explicitly closed and a lost race are distinct": 1,
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::first receipt lost, re-registers before claiming without switching tickets": 1,
@@ -10706,6 +10707,7 @@
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::production CLI adapter + real Hub and WS: owned steer once, immutable consumed context, own automatic answer": 1,
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::real Hub + WS: independent reply turn keeps original consumption and only answers its task": 1,
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::real Hub: cancelled or expired follow-up cannot receive a normal or new-turn late reply": 1,
+  "tests/test1163-human-inbox/human-inbox.test.ts::Codex can see a later human and ordinary row behind a held protected page": 1,
   "tests/test1163-human-inbox/human-inbox.test.ts::Hub stamps node forgeries, legacy/scheduler/malformed/nested metadata stays ordinary": 1,
   "tests/test1163-human-inbox/human-inbox.test.ts::deep human enters reserved slot once without displacing 19 claimed ordinary handlers": 1,
   "tests/test1163-human-inbox/human-inbox.test.ts::metadata scan remains recipient/network scoped and ordinary reads retain FIFO": 1,
@@ -14400,6 +14402,7 @@
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::submitTask rejecting after the row is enqueued is traced",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::the row is reported as still-executable only when it had already left FIFO",
   "agent-node/src/runtime/codex-app-server/queue-admission-trace.test.ts::#1935 queue admission trace::🔴 CONTROL — a queued row whose call never reported a terminal is left alone",
+  "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::a protected restart replay cannot repeatedly wake its own drain or hide a new delivery",
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::404 after enrollment, expired budgets and a concurrent release cannot grant execution",
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::explicitly closed and a lost race are distinct",
   "agent-node/src/runtime/codex-app-server/queue-claim.test.ts::queue start grants::first receipt lost, re-registers before claiming without switching tickets",
@@ -21465,6 +21468,7 @@
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::production CLI adapter + real Hub and WS: owned steer once, immutable consumed context, own automatic answer",
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::real Hub + WS: independent reply turn keeps original consumption and only answers its task",
   "tests/test1156-owned-followup-hub/hub-reply.test.ts::real Hub: cancelled or expired follow-up cannot receive a normal or new-turn late reply",
+  "tests/test1163-human-inbox/human-inbox.test.ts::Codex can see a later human and ordinary row behind a held protected page",
   "tests/test1163-human-inbox/human-inbox.test.ts::Hub stamps node forgeries, legacy/scheduler/malformed/nested metadata stays ordinary",
   "tests/test1163-human-inbox/human-inbox.test.ts::deep human enters reserved slot once without displacing 19 claimed ordinary handlers",
   "tests/test1163-human-inbox/human-inbox.test.ts::metadata scan remains recipient/network scoped and ordinary reads retain FIFO",
@@ -21518,7 +21522,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "e7fd764cebbbac66a45ca8d653b9c7737baa61db",
+  "commit": "eda0fee0335933ea2eaadd9ef009dc0e83ca1ce8",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

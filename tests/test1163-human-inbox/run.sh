@@ -14,7 +14,7 @@ for seam in auth depth request; do
     depth)
       bun -e 'const p="/repo/server/src/human-inbox.ts";const a="if (page.length < 256) break;";const s=await Bun.file(p).text();if(s.split(a).length!==2)throw Error("depth anchor");await Bun.write(p,s.replace(a,"if (true) break;"));' ;;
     request)
-      bun -e 'const p="/repo/agent-node/src/cli.ts";const a="limit: 20, human_first: true";const s=await Bun.file(p).text();if(s.split(a).length!==2)throw Error("request anchor");await Bun.write(p,s.replace(a,"limit: 20, human_first: false"));' ;;
+      bun -e 'const p="/repo/agent-node/src/cli.ts";const a="human_first: true";const s=await Bun.file(p).text();if(s.split(a).length!==2)throw Error("request anchor");await Bun.write(p,s.replace(a,"human_first: false"));' ;;
   esac
   if COMMHUB_DB=/tmp/human-inbox.db bun test /repo/tests/test1163-human-inbox/human-inbox.test.ts --test-name-pattern 'after 1000 blocked rows' > "/tmp/human-inbox-$seam.log" 2>&1; then
     echo "mutation unexpectedly passed: $seam" >&2; exit 1

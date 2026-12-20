@@ -239,7 +239,7 @@ import {
   summarizeLiveStreamEventForRemoteStage,
   summarizePhaseForRemoteStage,
 } from "./task-remote-stage";
-import { CodexQueueClaims, isProtectedRedelivery, type QueueDecision } from "./runtime/codex-app-server/queue-claim";
+import { CodexQueueClaims, ProtectedRedeliveries, isProtectedRedelivery, type QueueDecision } from "./runtime/codex-app-server/queue-claim";
 import type { AgentGoal } from "./goals/types";
 import { inspectExplicitDelegation } from "./explicit-delegation";
 import { maskedEnv } from "./secret-mask";
@@ -464,6 +464,7 @@ import {
   createCommHubPollCompensator,
   resolveCompensationPollMs,
   type CompensationPoller,
+  type InboxObservation,
 } from "./runtime/commhub-poll-compensator";
 import {
   createResolvedNetworkIdState,
@@ -3424,15 +3425,17 @@ function markClaudeLoginDead(): void {
   void reportStatus("error").catch(() => {});
 }
 let warnedLegacyHumanInbox = false;
+const heldCodexRows = new ProtectedRedeliveries();
 const getInbox = async () => {
   const alias = await liveAlias();
-  const result = await callCommHub("get_inbox", { alias, limit: 20, human_first: true });
+  const limit = RUNTIME === "codex-app-server" ? heldCodexRows.limit() : 20;
+  const result = await callCommHub("get_inbox", { alias, limit, human_first: true });
   if (result?.human_inbox?.version !== 1 && !warnedLegacyHumanInbox) {
     warnedLegacyHumanInbox = true;
     warn("Hub lacks full-depth human inbox capability; using its legacy first-page ordering. Upgrade the Hub in its normal maintenance window.");
   }
-  const rows = result?.messages || [];
-  if (!inboxRecovery) return rows;
+  const rows: (OpenCodeInboxMessage & InboxObservation)[] = result?.messages || [];
+  if (!inboxRecovery) return heldCodexRows.ready(rows);
   const pending = inboxRecovery.pending(rows);
   debug(`inbox poll: ${pending.length} messages`);
   return pending;
@@ -9427,6 +9430,7 @@ async function processInbox() {
         // Only the enrolling process can start this exact delivery. A fresh
         // process must neither re-submit nor ACK work with an unknown outcome.
         if (isProtectedRedelivery(msg)) {
+          heldCodexRows.hold(msg.id);
           debug("[queue] holding protected delivery for confirmation: " + logicalTaskId.slice(0, 8));
           return;
         }
