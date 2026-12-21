@@ -130,6 +130,8 @@ export function buildTaskStagePayload(input: TaskStageInput): TaskStagePayload |
       ...(q.waiting_ahead != null ? { waiting_ahead: q.waiting_ahead } : {}),
       ...(q.reason ? { reason: q.reason } : {}),
       ...(q.guarded && q.receipt_id ? { guarded: true, receipt_id: q.receipt_id } : {}),
+      ...(q.auto_redeliver_pending ? { auto_redeliver_pending: true } : {}),
+      ...(typeof q.auto_redeliver_count === "number" && q.auto_redeliver_count > 0 ? { auto_redeliver_count: q.auto_redeliver_count } : {}),
     };
   }
   if (isValidTaskStagePhase(input.stage)) {

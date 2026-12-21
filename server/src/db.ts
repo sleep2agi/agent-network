@@ -2134,9 +2134,14 @@ db.exec(`
     ticket TEXT,
     phase_no INTEGER NOT NULL,
     budget_ms INTEGER NOT NULL,
-    snapshot TEXT
+    snapshot TEXT,
+    auto_redeliver_count INTEGER NOT NULL DEFAULT 0,
+    awaiting_idle_redeliver INTEGER NOT NULL DEFAULT 0
   );
 `);
+try { db.exec("ALTER TABLE task_queue_receipts ADD COLUMN auto_redeliver_count INTEGER NOT NULL DEFAULT 0"); } catch {}
+try { db.exec("ALTER TABLE task_queue_receipts ADD COLUMN awaiting_idle_redeliver INTEGER NOT NULL DEFAULT 0"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_task_queue_receipts_awaiting_idle ON task_queue_receipts(awaiting_idle_redeliver) WHERE awaiting_idle_redeliver = 1"); } catch {}
 
 // Board #710 — a result that arrives after the task is already terminal is
 // evidence about that exact runtime turn, not a second task transition. Keep

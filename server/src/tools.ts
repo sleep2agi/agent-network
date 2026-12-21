@@ -185,7 +185,11 @@ import { expireRulesFileRequest } from "./rules-file-timeout.js";
 import { readRulesFileResult } from "./rules-file-result.js";
 import { notifyRulesFileResult } from "./rules-file-waiter.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
-import { allowsLegacyRedispatch, attachTaskQueues, markProtectedDeliveries, resetTaskQueueReceipt } from "./task-queue-receipt.js";
+import {
+  allowsLegacyRedispatch, attachTaskQueues, holdUnstartedQueueForIdleRedeliverInTx,
+  isQueueNotStartedReplyText, markProtectedDeliveries, redeliverAwaitingTasksForIdleNode,
+  resetTaskQueueReceipt,
+} from "./task-queue-receipt.js";
 import { pushTaskStageEvent, type TaskStageInput } from "./task-stage-push.js";
 import { evictTaskStageMemory } from "./task-stage-memory.js";
 import { pollPacer } from "./poll-pacing.js";
@@ -1847,6 +1851,21 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         } catch {}
       }
 
+      if (storedStatus === "idle" && sessionNetId && callerTokenIsNetwork && callerTokenId && callerAlias === effectiveAlias) {
+        try {
+          const owner = resolveNodeCaller(callerTokenId);
+          if (owner.ok && owner.kind === "node" && owner.networkId === sessionNetId && owner.alias === effectiveAlias) {
+            redeliverAwaitingTasksForIdleNode({
+              networkId: sessionNetId,
+              nodeId: owner.nodeId,
+              alias: effectiveAlias,
+            });
+          }
+        } catch (e: any) {
+          console.warn(`[commhub] idle auto-redeliver failed for ${effectiveAlias}: ${e?.message || e}`);
+        }
+      }
+
       // inbox uses alias for routing
       const inboxParams: any[] = [effectiveAlias];
       let inboxSql = "SELECT COUNT(*) as cnt FROM inbox WHERE session_name = ?1 AND acked = 0";
@@ -3454,12 +3473,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           from_name: string;
           to_name: string;
           to_node_id: string | null;
+          network_id: string | null;
         };
         let taskBefore: ReplyTask | null = null;
         let callerNodeId: string | null = null;
         if (in_reply_to) {
           const taskParams: any[] = [in_reply_to];
-          let taskSql = "SELECT status, from_node_id, from_name, to_name, to_node_id FROM tasks WHERE task_id = ?1";
+          let taskSql = "SELECT status, from_node_id, from_name, to_name, to_node_id, network_id FROM tasks WHERE task_id = ?1";
           taskSql = addScope(taskSql, taskParams, effectiveNetId);
           taskBefore = db.get<ReplyTask>(taskSql, ...taskParams) ?? null;
           if (!taskBefore) return { ok: false as const, error: "reply_task_not_found" as const };
@@ -3541,6 +3561,23 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           workBinding = qualified;
         }
 
+        // #6548 — Proven unstarted queue timeout (0 side effects) with >=60s remaining TTL
+        // and auto_redeliver_count < 1: hold the task for automatic idle redelivery instead
+        // of marking it failed and spamming a premature failure reply card.
+        if (in_reply_to && taskBefore && replyStatus === "failed"
+            && !workSignal.outcome && attachmentsResult.attachments.length === 0
+            && isQueueNotStartedReplyText(in_reply_to, text)) {
+          const heldForIdle = holdUnstartedQueueForIdleRedeliverInTx({
+            taskId: in_reply_to,
+            networkId: effectiveNetId ?? taskBefore.network_id,
+            actor: from_session,
+            replyText: text,
+          });
+          if (heldForIdle) {
+            return { ok: true as const, replyLogged: false, heldForIdle };
+          }
+        }
+
         // #507 — write meta_json on inbox insert (parity with send_task L952).
         // Prior to this the attachments field on a send_reply call was
         // silently stripped by MCP Zod, leaving `ok:true` with no persisted
@@ -3610,6 +3647,23 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         }
         return { ok: true as const, replyLogged: false };
       });
+      if (replyOutcome.ok && "heldForIdle" in replyOutcome && replyOutcome.heldForIdle && in_reply_to) {
+        evictTaskStageMemory(effectiveNetId, in_reply_to);
+        pushTaskStageEvent(replyOutcome.heldForIdle);
+        const heldSession = scopedSessionStatus(replyDeliveryAlias, effectiveNetId);
+        return {
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify({
+              ok: true,
+              held_for_idle_redeliver: true,
+              task_id: in_reply_to,
+              auto_redeliver_count: replyOutcome.heldForIdle.queue.auto_redeliver_count ?? 1,
+              session_status: heldSession?.status ?? "unknown",
+            }),
+          }],
+        };
+      }
       if (replyOutcome.ok && replyOutcome.replyLogged && in_reply_to) {
         evictTaskStageMemory(effectiveNetId, in_reply_to);
       }

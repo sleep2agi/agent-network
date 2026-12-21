@@ -1,11 +1,17 @@
 // A pre-submission receipt must never update the runtime clock or act as an inbox ACK.
 import { db, logTaskEvent, syncScheduledRunForTask } from "./db.js";
-import { recallTaskRecord } from "./task-recall.js";
+import { pendingInboxCount } from "./inbox-count.js";
+import { assertNodeActive } from "./lifecycle-guard.js";
+import { pushEvent, pushNetworkObserverEvent } from "./push.js";
+import { isMetaRecalled, recallTaskRecord } from "./task-recall.js";
 import { resolveNodeCaller } from "./create-node.js";
+import { inspectTargetSessionState } from "./task-queue-expiry.js";
 import { pushTaskStageEvent } from "./task-stage-push.js";
 
 const phases = ["waiting", "delayed", "attention", "not_started"] as const;
 type Phase = typeof phases[number];
+export const AUTO_REDELIVER_MIN_REMAINING_MS = 60_000;
+export const AUTO_REDELIVER_MAX_COUNT = 1;
 type Input = {
   version: 1; ticket: string; inbox_id: string; phase: Phase; guarded?: true;
   elapsed_ms: number; budget_ms: number; waiting_ahead?: number;
@@ -17,10 +23,12 @@ export type QueueSnapshot = {
   outcome?: "requeued" | "transferred";
   actions?: ("retry" | "transfer")[];
   next_update_at?: string; waiting_ahead?: number; reason?: Input["reason"];
+  auto_redeliver_pending?: true;
+  auto_redeliver_count?: number;
 };
 type Task = {
   from_node_id: string | null; meta_json: string | null;
-  content: string; requires_response: string; parent_task_id: string | null;
+  content: string; priority?: string; requires_response: string; parent_task_id: string | null;
   task_id: string; network_id: string; to_node_id: string | null; from_name: string; to_name: string;
   status: string; runtime_submitted_at?: string; consumed_at?: string; turn_id?: string; thread_id?: string;
   expires_at?: string; result?: string; queue?: QueueSnapshot;
@@ -28,6 +36,7 @@ type Task = {
 type Slot = {
   task_id: string; inbox_id: string; ticket: string | null; phase_no: number;
   budget_ms: number; snapshot: string | null;
+  auto_redeliver_count?: number; awaiting_idle_redeliver?: number;
 };
 
 const fields = new Set(["version", "ticket", "inbox_id", "phase", "elapsed_ms", "budget_ms", "waiting_ahead", "reason", "guarded"]);
@@ -48,17 +57,27 @@ function valid(x: Input): boolean {
 const active = new Set(["created", "delivered", "acked", "running"]);
 export const transferredBeforeStart = "发送人已确认转交，原节点未开始执行。";
 const unclaimedResult = "Hub 确认任务未获开工许可，已退出队列。原消息已保留。";
+export function isQueueNotStartedReplyText(taskId: string, text: string | null | undefined): boolean {
+  if (!text?.endsWith("仍未开始")) return false;
+  const start = "codex-app-server 错误: 任务 " + taskId + " ";
+  return text.includes(start + "在队列中等待 ") ||
+    text.endsWith(start + "未进入队列（普通协作队列已满），仍未开始") ||
+    text.endsWith(start + "未进入队列（同一发送人已有两条等待请求），仍未开始");
+}
+
+function inferQueueNotStartedReason(text: string | null | undefined): NonNullable<Input["reason"]> {
+  if (text?.includes("普通协作队列已满")) return "queue_full";
+  if (text?.includes("同一发送人已有两条等待请求")) return "sender_limit";
+  return "timeout";
+}
+
 export function eligibleQueueTask(t: Task): boolean {
   if (t.runtime_submitted_at || t.consumed_at || t.thread_id || t.turn_id) return false;
   if (active.has(t.status)) return !t.result;
   // The failure reply and the last receipt are separate requests. Only a matching
   // failure may be annotated after the reply wins the race. Text alone never creates evidence.
   if (t.status === "failed" && (t.result === unclaimedResult || t.result === transferredBeforeStart)) return true;
-  if (t.status !== "failed" || !t.result?.endsWith("仍未开始")) return false;
-  const start = "codex-app-server 错误: 任务 " + t.task_id + " ";
-  return t.result.includes(start + "在队列中等待 ") ||
-    t.result.endsWith(start + "未进入队列（普通协作队列已满），仍未开始") ||
-    t.result.endsWith(start + "未进入队列（同一发送人已有两条等待请求），仍未开始");
+  return t.status === "failed" && isQueueNotStartedReplyText(t.task_id, t.result);
 }
 
 const safeMeta = new Set(["auth_origin", "sender_is_node_owner", "source", "client_request_id"]);
@@ -138,9 +157,9 @@ function writeReceipt(t: Task, x: Input, now: number) {
 
 /** Part of retry_task's transaction. A delayed POST for the previous inbox row is no longer eligible. */
 export function resetTaskQueueReceipt(taskId: string, inboxId: string) {
-  db.run(`INSERT INTO task_queue_receipts (task_id, inbox_id, phase_no, budget_ms) VALUES (?1, ?2, -1, 0)
+  db.run(`INSERT INTO task_queue_receipts (task_id, inbox_id, phase_no, budget_ms, awaiting_idle_redeliver) VALUES (?1, ?2, -1, 0, 0)
           ON CONFLICT(task_id) DO UPDATE SET inbox_id = excluded.inbox_id, ticket = NULL, phase_no = -1,
-            budget_ms = 0, snapshot = NULL`, [taskId, inboxId]);
+            budget_ms = 0, snapshot = NULL, awaiting_idle_redeliver = 0`, [taskId, inboxId]);
 }
 
 // All mutations lock the task first, then compare the exact inbox attempt. Rank
@@ -148,6 +167,7 @@ export function resetTaskQueueReceipt(taskId: string, inboxId: string) {
 function lockTask(id: string, networkId: string) {
   return db.get<Task>(
     `SELECT task_id, network_id, from_name, from_node_id, to_name, to_node_id, status, result, expires_at,
+            content, priority, requires_response, parent_task_id,
             meta_json, runtime_submitted_at, consumed_at, thread_id, turn_id
        FROM tasks WHERE task_id = ?1 AND network_id = ?2` + (db.dialect === "postgres" ? " FOR UPDATE" : ""), id, networkId);
 }
@@ -199,6 +219,319 @@ function claim(t: Task, x: Pick<Input, "ticket" | "inbox_id">) {
   return Response.json({ ok: true, start: true });
 }
 
+export type HeldQueueStageEvent = {
+  networkId: string;
+  taskId: string;
+  from: string;
+  to: string;
+  status: "delivered";
+  queue: QueueSnapshot;
+};
+
+export type IdleRedeliveredTask = {
+  taskId: string;
+  networkId: string;
+  inboxId: string;
+  from: string;
+  toAlias: string;
+  priority: string;
+};
+
+function canHoldForIdleRedeliver(t: Task, s: Slot, q: QueueSnapshot, now: number): boolean {
+  if (!active.has(t.status) || !eligibleQueueTask(t) || !t.to_node_id) return false;
+  if (isMetaRecalled(t.meta_json).recalled || !plainRequest(t)) return false;
+  if (q.guarded !== true || !q.receipt_id || q.outcome) return false;
+  if (s.phase_no < 0 || s.phase_no > 3) return false;
+  if ((s.auto_redeliver_count ?? 0) >= AUTO_REDELIVER_MAX_COUNT) return false;
+  if ((s.awaiting_idle_redeliver ?? 0) !== 0) return false;
+  const remaining = queueTaskExpiry(t) - now;
+  return remaining >= AUTO_REDELIVER_MIN_REMAINING_MS;
+}
+
+function holdSlotForIdleInTx(
+  t: Task,
+  s: Slot,
+  q: QueueSnapshot,
+  actor: string,
+  reason: NonNullable<Input["reason"]>,
+  now: number,
+): HeldQueueStageEvent | null {
+  if (!canHoldForIdleRedeliver(t, s, q, now)) return null;
+  const nextCount = (s.auto_redeliver_count ?? 0) + 1;
+  const held: QueueSnapshot = {
+    ...q,
+    phase: "not_started",
+    reported_at: iso(now),
+    reason: q.reason ?? reason,
+    next_update_at: undefined,
+    waiting_ahead: undefined,
+    auto_redeliver_pending: true,
+    auto_redeliver_count: nextCount,
+  };
+  const updated = db.run(
+    `UPDATE task_queue_receipts
+        SET phase_no = 3,
+            snapshot = ?1,
+            auto_redeliver_count = auto_redeliver_count + 1,
+            awaiting_idle_redeliver = 1
+      WHERE task_id = ?2 AND inbox_id = ?3 AND ticket = ?4
+        AND phase_no BETWEEN 0 AND 3
+        AND auto_redeliver_count < ?5
+        AND awaiting_idle_redeliver = 0`,
+    [JSON.stringify(held), t.task_id, s.inbox_id, s.ticket, AUTO_REDELIVER_MAX_COUNT],
+  );
+  if (!updated.changes) return null;
+  db.run(
+    "UPDATE inbox SET acked = 1 WHERE id = ?1 AND network_id = ?2 AND COALESCE(task_id, id) = ?3",
+    [s.inbox_id, t.network_id, t.task_id],
+  );
+  db.run(
+    `UPDATE tasks SET status = 'delivered', started_at = NULL
+      WHERE task_id = ?1 AND network_id = ?2 AND status IN ('created', 'delivered', 'acked', 'running')`,
+    [t.task_id, t.network_id],
+  );
+  syncScheduledRunForTask(t.task_id, t.network_id);
+  logTaskEvent(t.task_id, t.status, "delivered", actor, "queue_not_started_hold_for_idle");
+  return {
+    networkId: t.network_id,
+    taskId: t.task_id,
+    from: t.from_name,
+    to: t.to_name,
+    status: "delivered",
+    queue: held,
+  };
+}
+
+/**
+ * #6548 — Called inside send_reply / send_peer_reply's transaction when a node reports a
+ * queue-not-started failure. Only proven unstarted guarded deliveries (phase_no IN 0..3,
+ * never claimed at 4) with >= 60s remaining TTL and auto_redeliver_count < 1 are held for
+ * automatic redelivery once the target node returns idle.
+ */
+export function holdUnstartedQueueForIdleRedeliverInTx(opts: {
+  taskId: string;
+  networkId: string | null | undefined;
+  actor: string;
+  replyText: string;
+  now?: number;
+}): HeldQueueStageEvent | null {
+  if (db.transactionalFeaturesRefusal || !opts.networkId) return null;
+  if (!isQueueNotStartedReplyText(opts.taskId, opts.replyText)) return null;
+  const now = opts.now ?? Date.now();
+  const t = lockTask(opts.taskId, opts.networkId);
+  if (!t) return null;
+  const slot = currentSlot(t);
+  if (!slot) return null;
+  return holdSlotForIdleInTx(t, slot.s, slot.q, opts.actor, inferQueueNotStartedReason(opts.replyText), now);
+}
+
+function expireHeldTaskInTx(
+  t: Task,
+  s: Slot,
+  q: QueueSnapshot,
+  actor: string,
+  now: number,
+) {
+  const closed: QueueSnapshot = {
+    ...q,
+    phase: "not_started",
+    reported_at: iso(now),
+    reason: q.reason ?? "timeout",
+    next_update_at: undefined,
+    waiting_ahead: undefined,
+    auto_redeliver_pending: undefined,
+  };
+  const updated = db.run(
+    `UPDATE task_queue_receipts
+        SET phase_no = 3, snapshot = ?1, awaiting_idle_redeliver = 0
+      WHERE task_id = ?2 AND inbox_id = ?3 AND awaiting_idle_redeliver = 1`,
+    [JSON.stringify(closed), t.task_id, s.inbox_id],
+  );
+  if (!updated.changes) return null;
+  db.run(
+    `UPDATE tasks SET status = 'expired', completed_at = datetime('now'), result = ?1
+      WHERE task_id = ?2 AND network_id = ?3 AND status IN ('created', 'delivered', 'acked', 'running')`,
+    ["任务在开工前已到期。", t.task_id, t.network_id],
+  );
+  db.run(
+    "UPDATE inbox SET acked = 1 WHERE COALESCE(task_id, id) = ?1 AND network_id = ?2 AND acked = 0",
+    [t.task_id, t.network_id],
+  );
+  syncScheduledRunForTask(t.task_id, t.network_id);
+  logTaskEvent(t.task_id, t.status, "expired", actor, "queue_not_started_expired");
+  return {
+    networkId: t.network_id,
+    taskId: t.task_id,
+    from: t.from_name,
+    to: t.to_name,
+    status: "expired",
+    queue: closed,
+  };
+}
+
+function redeliverHeldTaskInTx(
+  t: Task,
+  s: Slot,
+  targetAlias: string,
+  now: number,
+): IdleRedeliveredTask | null {
+  if (!active.has(t.status) || !eligibleQueueTask(t) || !t.to_node_id) return null;
+  if (isMetaRecalled(t.meta_json).recalled || !plainRequest(t)) return null;
+  if (s.phase_no !== 3 || (s.awaiting_idle_redeliver ?? 0) !== 1) return null;
+  if (!(queueTaskExpiry(t) > now)) return null;
+  if (!assertNodeActive(targetAlias, t.network_id).ok) return null;
+
+  const prevInbox = db.get<{ context: string | null }>(
+    "SELECT context FROM inbox WHERE id = ?1 AND network_id = ?2",
+    s.inbox_id, t.network_id,
+  );
+  const newInboxId = crypto.randomUUID();
+  const claimed = db.run(
+    `UPDATE task_queue_receipts
+        SET inbox_id = ?1,
+            ticket = NULL,
+            phase_no = -1,
+            budget_ms = 0,
+            snapshot = NULL,
+            awaiting_idle_redeliver = 0
+      WHERE task_id = ?2
+        AND inbox_id = ?3
+        AND phase_no = 3
+        AND awaiting_idle_redeliver = 1`,
+    [newInboxId, t.task_id, s.inbox_id],
+  );
+  if (!claimed.changes) return null;
+
+  db.run(
+    "UPDATE inbox SET acked = 1 WHERE COALESCE(task_id, id) = ?1 AND network_id = ?2 AND acked = 0",
+    [t.task_id, t.network_id],
+  );
+  const priority = t.priority || "normal";
+  db.run(
+    `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, context, from_session, requires_response, network_id, meta_json)
+     VALUES (?1, ?2, ?3, ?4, 'task', ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+    [
+      newInboxId, t.task_id, targetAlias, t.to_node_id, priority,
+      t.content, prevInbox?.context ?? null, t.from_name,
+      t.requires_response || "reply", t.network_id, t.meta_json ?? null,
+    ],
+  );
+  db.run(
+    `UPDATE tasks
+        SET status = 'delivered',
+            to_name = ?1,
+            started_at = NULL,
+            delivered_at = datetime('now')
+      WHERE task_id = ?2 AND network_id = ?3
+        AND status IN ('created', 'delivered', 'acked', 'running')`,
+    [targetAlias, t.task_id, t.network_id],
+  );
+  syncScheduledRunForTask(t.task_id, t.network_id);
+  logTaskEvent(t.task_id, t.status, "delivered", "hub:auto_redeliver", "queue_not_started_idle_redeliver");
+  return {
+    taskId: t.task_id,
+    networkId: t.network_id,
+    inboxId: newInboxId,
+    from: t.from_name,
+    toAlias: targetAlias,
+    priority,
+  };
+}
+
+function pushIdleRedeliverEvents(item: IdleRedeliveredTask) {
+  try {
+    pushEvent(item.toAlias, {
+      type: "new_task",
+      inbox_count: pendingInboxCount(item.toAlias, item.networkId),
+      priority: item.priority,
+      from: item.from,
+    }, item.networkId);
+  } catch {}
+  try {
+    pushNetworkObserverEvent(item.networkId, {
+      type: "new_task",
+      task_id: item.taskId,
+      from: item.from,
+      to: item.toAlias,
+      status: "delivered",
+      priority: item.priority,
+    });
+  } catch {}
+  pushTaskStageEvent({
+    networkId: item.networkId,
+    taskId: item.taskId,
+    from: item.from,
+    to: item.toAlias,
+    status: "delivered",
+  });
+}
+
+/**
+ * #6548 — Triggered after a node reports status='idle' (and by patrol as a safety net).
+ * Re-delivers at most `limit` (default 1, oldest FIFO) proven unstarted held task(s)
+ * for this idle node, preserving original task_id, auth context, and expires_at.
+ */
+export function redeliverAwaitingTasksForIdleNode(opts: {
+  networkId: string;
+  nodeId: string;
+  alias?: string | null;
+  now?: number;
+  limit?: number;
+}): IdleRedeliveredTask[] {
+  if (db.transactionalFeaturesRefusal || !opts.networkId || !opts.nodeId) return [];
+  const now = opts.now ?? Date.now();
+  const limit = Math.max(1, opts.limit ?? 1);
+  const candidates = db.all<{ task_id: string }>(
+    `SELECT t.task_id
+       FROM task_queue_receipts r
+       JOIN tasks t ON t.task_id = r.task_id
+      WHERE r.awaiting_idle_redeliver = 1
+        AND t.network_id = ?1
+        AND t.to_node_id = ?2
+      ORDER BY t.created_at ASC, t.task_id ASC
+      LIMIT 50`,
+    opts.networkId, opts.nodeId,
+  );
+  const delivered: IdleRedeliveredTask[] = [];
+  for (const row of candidates) {
+    if (delivered.length >= limit) break;
+    const outcome = db.transaction(() => {
+      const t = lockTask(row.task_id, opts.networkId);
+      if (!t) return null;
+      const slot = currentSlot(t);
+      if (!slot || (slot.s.awaiting_idle_redeliver ?? 0) !== 1) return null;
+      if (!active.has(t.status) || !eligibleQueueTask(t) || isMetaRecalled(t.meta_json).recalled || !plainRequest(t)) {
+        db.run("UPDATE task_queue_receipts SET awaiting_idle_redeliver = 0 WHERE task_id = ?1 AND awaiting_idle_redeliver = 1", [t.task_id]);
+        return null;
+      }
+      if (queueTaskExpiry(t) <= now) {
+        const expiredEv = expireHeldTaskInTx(t, slot.s, slot.q, "patrol", now);
+        return expiredEv ? { kind: "expired" as const, event: expiredEv } : null;
+      }
+      const lock = db.dialect === "postgres" ? " FOR UPDATE" : "";
+      const sess = db.get<{ status: string | null; alias: string | null }>(
+        `SELECT status, alias FROM sessions
+          WHERE network_id = ?1 AND node_id = ?2
+          ORDER BY COALESCE(last_seen_at, updated_at) DESC LIMIT 1` + lock,
+        opts.networkId, opts.nodeId,
+      );
+      if (!sess || String(sess.status ?? "").trim().toLowerCase() !== "idle") return null;
+      const targetAlias = (sess.alias || opts.alias || t.to_name).trim();
+      if (!targetAlias) return null;
+      const item = redeliverHeldTaskInTx(t, slot.s, targetAlias, now);
+      return item ? { kind: "redelivered" as const, item } : null;
+    });
+    if (!outcome) continue;
+    if (outcome.kind === "expired") {
+      pushTaskStageEvent(outcome.event);
+    } else {
+      pushIdleRedeliverEvents(outcome.item);
+      delivered.push(outcome.item);
+    }
+  }
+  return delivered;
+}
+
 // A receiver that dies mid-wait cannot send its last receipt. Only a delivery
 // that enrolled in mandatory grants can be retired on the Hub's own evidence.
 // Leave time for the normal terminal reply. Never extend the original TTL.
@@ -210,40 +543,124 @@ function due(q: QueueSnapshot, t: Pick<Task, "expires_at">, now: number) {
 
 export function retireUnclaimedQueues(now = Date.now()): number {
   if (db.transactionalFeaturesRefusal) return 0;
+  let retired = 0;
+
+  // Phase A (#6548): settle expired held tasks or sweep idle targets for tasks awaiting idle redeliver.
+  const heldRows = db.all<Pick<Task, "task_id" | "network_id" | "to_name" | "to_node_id" | "expires_at">>(
+    `SELECT t.task_id, t.network_id, t.to_name, t.to_node_id, t.expires_at
+       FROM task_queue_receipts r
+       JOIN tasks t ON t.task_id = r.task_id
+      WHERE r.awaiting_idle_redeliver = 1
+      ORDER BY t.created_at ASC, t.task_id ASC
+      LIMIT 200`);
+  const redeliveredNodes = new Set<string>();
+  for (const row of heldRows) {
+    if (!row.network_id) continue;
+    const outcome = db.transaction(() => {
+      const t = lockTask(row.task_id, row.network_id);
+      if (!t) return null;
+      const slot = currentSlot(t);
+      if (!slot || (slot.s.awaiting_idle_redeliver ?? 0) !== 1) return null;
+      if (!active.has(t.status) || !eligibleQueueTask(t) || isMetaRecalled(t.meta_json).recalled || !plainRequest(t)) {
+        db.run("UPDATE task_queue_receipts SET awaiting_idle_redeliver = 0 WHERE task_id = ?1 AND awaiting_idle_redeliver = 1", [t.task_id]);
+        return null;
+      }
+      if (queueTaskExpiry(t) <= now) {
+        const expiredEv = expireHeldTaskInTx(t, slot.s, slot.q, "patrol", now);
+        return expiredEv ? { kind: "expired" as const, event: expiredEv } : null;
+      }
+      if (!t.to_node_id) return null;
+      const nodeKey = `${t.network_id}\0${t.to_node_id}`;
+      if (redeliveredNodes.has(nodeKey)) return null;
+      const targetState = inspectTargetSessionState(t.to_name, t.network_id, t.to_node_id, now);
+      if (!targetState.fresh || targetState.status !== "idle") return null;
+      const sess = db.get<{ alias: string | null }>(
+        `SELECT alias FROM sessions WHERE network_id = ?1 AND node_id = ?2
+          ORDER BY COALESCE(last_seen_at, updated_at) DESC LIMIT 1`,
+        t.network_id, t.to_node_id,
+      );
+      const targetAlias = (sess?.alias || t.to_name).trim();
+      const item = targetAlias ? redeliverHeldTaskInTx(t, slot.s, targetAlias, now) : null;
+      if (item) redeliveredNodes.add(nodeKey);
+      return item ? { kind: "redelivered" as const, item } : null;
+    });
+    if (!outcome) continue;
+    if (outcome.kind === "expired") {
+      pushTaskStageEvent(outcome.event);
+      if (++retired >= 200) return retired;
+    } else {
+      pushIdleRedeliverEvents(outcome.item);
+    }
+  }
+
+  // Phase B: retire or hold overdue non-held guarded waits (phase_no IN 0..3).
   const rows = db.all<Pick<Task, "task_id" | "network_id" | "expires_at"> & { snapshot: string }>(
     `SELECT t.task_id,t.network_id,t.expires_at,r.snapshot FROM tasks t
        JOIN task_queue_receipts r ON r.task_id=t.task_id
       WHERE t.status IN ('created','delivered','acked','running')
         AND t.consumed_at IS NULL AND t.runtime_submitted_at IS NULL
         AND t.thread_id IS NULL AND t.turn_id IS NULL
-        AND r.phase_no BETWEEN 0 AND 3 AND r.snapshot IS NOT NULL`);
-  let retired = 0;
+        AND r.phase_no BETWEEN 0 AND 3 AND r.snapshot IS NOT NULL
+        AND r.awaiting_idle_redeliver = 0`);
   for (const row of rows) {
     if (!row.network_id || !due(JSON.parse(row.snapshot), row, now)) continue;
-    const result = db.transaction(() => {
+    const outcome = db.transaction(() => {
       const t = lockTask(row.task_id, row.network_id);
-      if (!t || !active.has(t.status) || !eligibleQueueTask(t)) return;
+      if (!t || !active.has(t.status) || !eligibleQueueTask(t)) return null;
       const slot = currentSlot(t);
-      if (!slot || slot.s.phase_no < 0 || slot.s.phase_no > 3 || !due(slot.q, t, now) ||
-          (slot.s.phase_no < 3 && !pendingQueueDelivery(t, slot.s))) return;
+      if (!slot || slot.s.phase_no < 0 || slot.s.phase_no > 3 || (slot.s.awaiting_idle_redeliver ?? 0) !== 0
+          || !due(slot.q, t, now) || (slot.s.phase_no < 3 && !pendingQueueDelivery(t, slot.s))) return null;
       const { s, q } = slot;
       const expired = queueTaskExpiry(t) <= now;
+      if (!expired && s.phase_no === 3 && canHoldForIdleRedeliver(t, s, q, now)) {
+        const targetState = inspectTargetSessionState(t.to_name, t.network_id, t.to_node_id, now);
+        const heldEv = holdSlotForIdleInTx(t, s, q, "patrol", q.reason ?? "timeout", now);
+        if (heldEv) {
+          if (targetState.fresh && targetState.status === "idle" && t.to_node_id) {
+            const nodeKey = `${t.network_id}\0${t.to_node_id}`;
+            if (!redeliveredNodes.has(nodeKey)) {
+              const refreshed = currentSlot(t);
+              const sess = db.get<{ alias: string | null }>(
+                `SELECT alias FROM sessions WHERE network_id = ?1 AND node_id = ?2
+                  ORDER BY COALESCE(last_seen_at, updated_at) DESC LIMIT 1`,
+                t.network_id, t.to_node_id,
+              );
+              const targetAlias = (sess?.alias || t.to_name).trim();
+              const item = refreshed && targetAlias ? redeliverHeldTaskInTx(t, refreshed.s, targetAlias, now) : null;
+              if (item) {
+                redeliveredNodes.add(nodeKey);
+                return { kind: "redelivered" as const, item };
+              }
+            }
+          }
+          return { kind: "held" as const, event: heldEv };
+        }
+      }
       const status = expired ? "expired" : "failed";
       const closed: QueueSnapshot = { ...q, phase: "not_started", reported_at: iso(now),
-        reason: q.reason ?? "timeout", next_update_at: undefined, waiting_ahead: undefined };
-      if (!db.run(`UPDATE task_queue_receipts SET phase_no=3, snapshot=?1
-          WHERE task_id=?2 AND inbox_id=?3 AND ticket=?4 AND phase_no BETWEEN 0 AND 3`,
-        [JSON.stringify(closed), t.task_id, s.inbox_id, s.ticket]).changes) return;
+        reason: q.reason ?? "timeout", next_update_at: undefined, waiting_ahead: undefined,
+        auto_redeliver_pending: undefined };
+      if (!db.run(`UPDATE task_queue_receipts SET phase_no=3, snapshot=?1, awaiting_idle_redeliver=0
+          WHERE task_id=?2 AND inbox_id=?3 AND ticket=?4 AND phase_no BETWEEN 0 AND 3 AND awaiting_idle_redeliver=0`,
+        [JSON.stringify(closed), t.task_id, s.inbox_id, s.ticket]).changes) return null;
       db.run("UPDATE tasks SET status=?1, completed_at=datetime('now'), result=?2 WHERE task_id=?3",
         [status, expired ? "任务在开工前已到期。" : unclaimedResult, t.task_id]);
       db.run("UPDATE inbox SET acked=1 WHERE id=?1 AND network_id=?2 AND COALESCE(task_id,id)=?3",
         [s.inbox_id, t.network_id, t.task_id]);
       syncScheduledRunForTask(t.task_id, t.network_id);
       logTaskEvent(t.task_id, t.status, status, "patrol", "queue_not_started");
-      return { networkId: t.network_id, taskId: t.task_id, from: t.from_name, to: t.to_name, status, queue: closed };
+      return {
+        kind: "retired" as const,
+        event: { networkId: t.network_id, taskId: t.task_id, from: t.from_name, to: t.to_name, status, queue: closed },
+      };
     });
-    if (result) {
-      pushTaskStageEvent(result);
+    if (!outcome) continue;
+    if (outcome.kind === "redelivered") {
+      pushIdleRedeliverEvents(outcome.item);
+    } else if (outcome.kind === "held") {
+      pushTaskStageEvent(outcome.event);
+    } else {
+      pushTaskStageEvent(outcome.event);
       if (++retired >= 200) break;
     }
   }
@@ -258,8 +675,10 @@ export function cancelWaiting(taskId: string, networkId: string, revision: strin
     if (!t || !active.has(t.status) || !eligibleQueueTask(t) || !(queueTaskExpiry(t) > Date.now())) return;
     if (senderId ? t.from_node_id !== senderId : t.from_node_id || t.from_name !== actor) return;
     const slot = currentSlot(t);
-    if (!slot || slot.q.receipt_id !== revision || slot.s.phase_no < 0 || slot.s.phase_no > 2
-        || !(Date.parse(slot.q.deadline_at) > Date.now()) || !pendingQueueDelivery(t, slot.s)) return;
+    if (!slot || slot.q.receipt_id !== revision) return;
+    const heldForIdle = slot.s.phase_no === 3 && (slot.s.awaiting_idle_redeliver ?? 0) === 1;
+    if (!heldForIdle && (slot.s.phase_no < 0 || slot.s.phase_no > 2
+        || !(Date.parse(slot.q.deadline_at) > Date.now()) || !pendingQueueDelivery(t, slot.s))) return;
     return recallTaskRecord(db, { task: t, actor });
   });
 }

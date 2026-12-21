@@ -162,7 +162,11 @@ export function patrolPendingTaskExpiry(nowMs = Date.now()): PendingExpiryPatrol
           AND (consumed_at IS NULL OR consumed_at >= expires_at)
           AND (runtime_submitted_at IS NULL OR runtime_submitted_at >= expires_at)
           AND started_at IS NULL
-          AND last_activity_at IS NULL`,
+          AND last_activity_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM task_queue_receipts q
+             WHERE q.task_id = tasks.task_id AND q.awaiting_idle_redeliver = 1
+          )`,
       candidateCutoff,
     );
 
