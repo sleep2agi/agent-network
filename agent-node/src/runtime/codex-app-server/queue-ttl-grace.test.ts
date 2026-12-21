@@ -184,7 +184,6 @@ describe("#6547 codexAppServerThink TTL alignment, active-turn grace, and queueW
   beforeEach(() => {
     delete process.env.ANET_QUEUE_TIMEOUT_MS;
     jest.useFakeTimers();
-    jest.setSystemTime(new Date("2026-12-21T02:00:00.000Z"));
   });
 
   afterEach(() => {
@@ -405,7 +404,6 @@ describe("#6547 real CodexAppServerBridge active-turn activity & handoff", () =>
   beforeEach(() => {
     delete process.env.ANET_QUEUE_TIMEOUT_MS;
     jest.useFakeTimers();
-    jest.setSystemTime(new Date("2026-12-21T02:00:00.000Z"));
   });
 
   afterEach(() => {
