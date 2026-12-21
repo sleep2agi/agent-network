@@ -73,6 +73,7 @@ import { canListOpencodeSessions } from "./opencode-session-access.js";
 import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { handleVoiceModels, speechStatus, voiceModelsPath } from "./voice-models.js";
+import { getVoiceRealtimeConfig, handleVoiceRealtime, voiceRealtimePath } from "./voice-realtime.js";
 import { decisionHandshake, decisionPluginPath, handleDecisions } from "./decision-plugin/index.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
@@ -5398,6 +5399,16 @@ return Bun.serve({
       return withCors(req, await handleVoiceModels(req, { networkId, userId: restAuth.userId }));
     }
 
+    if (url.pathname === voiceRealtimePath) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (!restAuth.userId || restAuth.networkId || restAuth.isNodeChild || !requestToken(req)?.startsWith("utok_") ||
+          !isHumanToken(restAuth.tokenId)) return userTokenRequired(req);
+      return withCors(req, await handleVoiceRealtime(req, {
+        userId: restAuth.userId, username: restAuth.username, tokenId: restAuth.tokenId,
+        isAdmin, defaultNetworkId: singleNetworkId(restScope),
+      }));
+    }
+
     // The optional decision plugin has its own lifecycle and no send/dispatch hooks.
     if (url.pathname === decisionPluginPath) {
       if (!restAuth?.userId || restAuth.networkId || restAuth.isNodeChild || !requestToken(req)?.startsWith("utok_")) return userTokenRequired(req);
@@ -6189,8 +6200,10 @@ return Bun.serve({
       const voiceState = () => {
         const speech = restAuth.userId && !restAuth.isNodeChild && isHumanToken(restAuth.tokenId)
           ? speechStatus({ networkId, userId: restAuth.userId }) : undefined;
+        const realtime = canUse && restAuth.userId && !restAuth.isNodeChild && isHumanToken(restAuth.tokenId)
+          ? getVoiceRealtimeConfig(networkId) : { voice_realtime_v1: false };
         const res = Response.json({ ...readNetworkVoiceConfig(networkId, canManage, canUse && !speech?.asr), speech,
-          ...(speech && canUse ? { voice_tasks_v1: true } : {}) });
+          ...(speech && canUse ? { voice_tasks_v1: true } : {}), ...realtime });
         res.headers.set("Cache-Control", "no-store");
         return withCors(req, res);
       };
