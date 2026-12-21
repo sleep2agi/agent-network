@@ -248,6 +248,9 @@ export class CodexAppServerBridge extends EventEmitter {
   private externalActiveTurnId: string | null = null;
   /** False when reconnect history proves the active turn came from anet. */
   private externalActiveTurnSteerable = false;
+  /** Latest real model/tool activity timestamp observed on the current in-flight turn. */
+  private lastInFlightActivityAt = 0;
+  private lastInFlightActivityTurnId: string | null = null;
   /** Dashboard tasks accepted through turn/steer, grouped by human turn. */
   private steeredTurns = new Map<string, SteeredTurn>();
   /**
@@ -760,6 +763,9 @@ export class CodexAppServerBridge extends EventEmitter {
       this.externalActiveTurnSteerable = false;
     }
     if (previousTurnId && previousTurnId !== turnId) {
+      if (this.lastInFlightActivityTurnId === previousTurnId) {
+        this.lastInFlightActivityTurnId = turnId;
+      }
       this.emit("task_turn_rebound", {
         taskId: pending.taskId,
         fromTurnId: previousTurnId,
@@ -1020,6 +1026,31 @@ export class CodexAppServerBridge extends EventEmitter {
   }
 
   /**
+   * Epoch ms of the latest real model-stream or tool-progress activity on the
+   * currently active healthy in-flight turn (owned or external), or `null` when
+   * idle, timed out, or no real model/tool activity has been observed yet.
+   */
+  activeTurnLastActivityAt(): number | null {
+    const activeId = this.activeTurnId ?? this.externalActiveTurnId;
+    if (!activeId) return null;
+    if (this.activeTurnId) {
+      const owner = this.pendingTurns.get(this.activeTurnId);
+      if (owner?.responseTimedOut) return null;
+    }
+    return this.lastInFlightActivityTurnId === activeId && this.lastInFlightActivityAt > 0
+      ? this.lastInFlightActivityAt
+      : null;
+  }
+
+  private noteInFlightActivity(turnId: string): void {
+    if (!turnId) return;
+    if (turnId === this.activeTurnId || turnId === this.externalActiveTurnId) {
+      this.lastInFlightActivityTurnId = turnId;
+      this.lastInFlightActivityAt = Date.now();
+    }
+  }
+
+  /**
    * Recover an already-running shared-server turn after bridge reconnect.
    * A live turn/started notification is sufficient in the normal topology,
    * but a restarted bridge missed that frame. Persisted first-user input is
@@ -1094,6 +1125,7 @@ export class CodexAppServerBridge extends EventEmitter {
             typeof output !== "string" || !output.length) return;
         // A missed item/started must not make a command safe to replay.
         if (!this.sideEffectTurnIds.has(p.turnId)) this.noteOwnedSideEffect(p.turnId, itemType);
+        this.noteInFlightActivity(p.turnId);
         this.emitTaskActivity(p.turnId, "progress");
       });
     }
@@ -1112,6 +1144,8 @@ export class CodexAppServerBridge extends EventEmitter {
       // can restart cleanly. Queue is intentionally preserved — those tasks
       // were never accepted by the server.
       this.turnClaimed = false;
+      this.lastInFlightActivityAt = 0;
+      this.lastInFlightActivityTurnId = null;
       this.setStatus("offline");
     });
   }
@@ -1283,6 +1317,7 @@ export class CodexAppServerBridge extends EventEmitter {
     const p = params as { threadId?: string; turnId?: string; item?: { type?: string } };
     if (!p || p.threadId !== this.threadId || typeof p.turnId !== "string") return;
     this.noteOwnedSideEffect(p.turnId, p.item?.type);
+    if (p.item?.type !== "userMessage") this.noteInFlightActivity(p.turnId);
     this.emitTaskActivity(p.turnId, "item_started");
   }
 
@@ -1292,6 +1327,9 @@ export class CodexAppServerBridge extends EventEmitter {
     const p = params as { threadId?: string; turnId?: string; delta?: unknown };
     if (!p || p.threadId !== this.threadId) return;
     if (typeof p.turnId !== "string") return;
+    if (typeof p.delta === "string" && p.delta.length > 0) {
+      this.noteInFlightActivity(p.turnId);
+    }
     const pending = this.pendingTurns.get(p.turnId);
     if (!pending) {
       const steered = this.steeredTurns.get(p.turnId);
@@ -1319,6 +1357,7 @@ export class CodexAppServerBridge extends EventEmitter {
     if (!p || p.threadId !== this.threadId) return;
     if (typeof p.turnId !== "string") return;
     this.noteOwnedSideEffect(p.turnId, p.item?.type);
+    if (p.item?.type !== "userMessage") this.noteInFlightActivity(p.turnId);
 
     // Codex can accept turn/start with response id A, then let an automatic
     // goal successor win the same idle boundary and persist our user message
@@ -1672,6 +1711,10 @@ export class CodexAppServerBridge extends EventEmitter {
     if (this.activeTurnId === turnId) {
       this.activeTurnId = null;
       this.turnClaimed = false;
+      if (this.lastInFlightActivityTurnId === turnId) {
+        this.lastInFlightActivityAt = 0;
+        this.lastInFlightActivityTurnId = null;
+      }
       this.setStatus(this.waitingApprovals.size > 0 ? "waiting_human" : "idle");
     }
     const turnErr = terminal.error ??
@@ -1706,6 +1749,10 @@ export class CodexAppServerBridge extends EventEmitter {
     if (this.externalActiveTurnId === turnId) {
       this.externalActiveTurnId = null;
       this.externalActiveTurnSteerable = false;
+      if (this.lastInFlightActivityTurnId === turnId) {
+        this.lastInFlightActivityAt = 0;
+        this.lastInFlightActivityTurnId = null;
+      }
     }
     const steered = this.steeredTurns.get(turnId);
     if (steered) {

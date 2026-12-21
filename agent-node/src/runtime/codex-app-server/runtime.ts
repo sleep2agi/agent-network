@@ -30,7 +30,7 @@ import { describeRolloutSize, resolveRecoveryMaxPayloadBytes, resolveResumeTimeo
 import { codexSessionsRoot, findCodexRolloutFile } from "../codex-thread-size-check";
 import { nodeRolloutGuard, OWNED_APPSERVER_POINT_AT_NEWER_CODEX } from "../codex-rollout-guard-node";
 import { describeMissingOrdinalFailure, PAGINATED_ROLLOUT_MIN_CODEX, probeCodexVersionCached } from "../codex-rollout-history-guard";
-import { resolveTimeoutEnvMs } from "./timeout-env";
+import { hasExplicitTimeoutEnvMs, resolveTaskExpiryMs, resolveTimeoutEnvMs } from "./timeout-env";
 import { verifyProcessTreeCodexHome, type ProcReader } from "../../codex-home-enforce";
 import {
   ANET_MANAGED_BOOT_ID_ENV,
@@ -578,20 +578,45 @@ export function codexAppServerReplyOrThrow(outcome: CodexAppServerThinkResult): 
 export const DEFAULT_CODEX_QUEUE_TIMEOUT_MS = 30 * 60_000;
 /** Authenticated Dashboard chat gets a longer, still finite admission window. */
 export const DEFAULT_INTERACTIVE_CODEX_QUEUE_TIMEOUT_MS = 4 * 60 * 60_000;
+/** Recent real model/tool activity window for active-turn queue grace. */
+export const DEFAULT_CODEX_QUEUE_ACTIVE_TURN_WINDOW_MS = 120_000;
+/** Poll cadence while deferring a queue deadline during a healthy active turn. */
+export const DEFAULT_CODEX_QUEUE_ACTIVE_GRACE_CHECK_MS = 30_000;
 const warnedQueueTimeoutValues = new Set<string>();
+
+export interface CodexQueueTimeoutContext {
+  /** Task expiry epoch ms (from inbox/get_task `expires_at` or `ttl_seconds`). */
+  taskExpiresAtMs?: number;
+  /** Reference clock for computing remaining TTL (default `Date.now()`). */
+  now?: number;
+}
 
 /**
  * Queue admission deadline from `ANET_QUEUE_TIMEOUT_MS` (whole milliseconds).
- * Unset/empty -> audience default; invalid values are ignored with one warning
- * per distinct value (see timeout-env.ts).
+ * Unset/empty -> audience default (for agent tasks, aligned up to the task's
+ * remaining TTL and capped at `DEFAULT_INTERACTIVE_CODEX_QUEUE_TIMEOUT_MS`);
+ * invalid values are ignored with one warning per distinct value (see timeout-env.ts).
  */
 export function resolveCodexQueueTimeoutMs(
   raw: string | undefined,
   warn: (m: string) => void = () => {},
   interactiveDashboardTask = false,
+  ctx?: CodexQueueTimeoutContext,
 ): number {
-  const defaultMs = interactiveDashboardTask === true
-    ? DEFAULT_INTERACTIVE_CODEX_QUEUE_TIMEOUT_MS : DEFAULT_CODEX_QUEUE_TIMEOUT_MS;
+  let defaultMs = interactiveDashboardTask === true
+    ? DEFAULT_INTERACTIVE_CODEX_QUEUE_TIMEOUT_MS
+    : DEFAULT_CODEX_QUEUE_TIMEOUT_MS;
+  if (
+    interactiveDashboardTask !== true
+    && typeof ctx?.taskExpiresAtMs === "number"
+    && Number.isFinite(ctx.taskExpiresAtMs)
+  ) {
+    const now = ctx.now ?? Date.now();
+    const remainingTtlMs = Math.floor(ctx.taskExpiresAtMs - now);
+    if (remainingTtlMs > defaultMs) {
+      defaultMs = Math.min(DEFAULT_INTERACTIVE_CODEX_QUEUE_TIMEOUT_MS, remainingTtlMs);
+    }
+  }
   return resolveTimeoutEnvMs("ANET_QUEUE_TIMEOUT_MS", raw, defaultMs, warnedQueueTimeoutValues, warn);
 }
 
@@ -615,6 +640,16 @@ export function codexAppServerThink(
     terminalReply?: boolean;
     /** FIFO admission deadline, separate from model execution. Explicit option/env wins over audience defaults. */
     queueTimeoutMs?: number;
+    /** Optional task expiry timestamp (epoch ms or ISO/SQLite UTC string) from Hub inbox/get_task. */
+    taskExpiresAt?: number | string | null;
+    /** Optional task TTL in seconds (used when taskExpiresAt is absent). */
+    taskTtlSeconds?: number | null;
+    /** Optional task creation timestamp (used with taskTtlSeconds when taskExpiresAt is absent). */
+    taskCreatedAt?: number | string | null;
+    /** Test seam for active-turn grace liveness window (default 120_000ms). */
+    activeTurnGraceWindowMs?: number;
+    /** Test seam for active-turn grace re-check interval (default 30_000ms). */
+    activeTurnGraceCheckIntervalMs?: number;
     /** Set only after isInteractiveDashboardTask verifies Hub-stamped origin; not inferred from alias or steering. */
     interactiveDashboardTask?: boolean;
     resumeOwnedFollowUp?: import("./receipt-ledger").OwnedFollowUpReceiptEntry;
@@ -643,15 +678,37 @@ export function codexAppServerThink(
 ): Promise<CodexAppServerThinkResult> {
   const timeoutMs = opts.timeoutMs ?? 10 * 60_000;
   const log = opts.log ?? (() => {});
+  const queuedAt = Date.now();
+  const taskExpiresAtMs = resolveTaskExpiryMs(
+    { expiresAt: opts.taskExpiresAt, ttlSeconds: opts.taskTtlSeconds, createdAt: opts.taskCreatedAt },
+    queuedAt,
+  );
+  const explicitQueueTimeout = opts.queueTimeoutMs !== undefined
+    || hasExplicitTimeoutEnvMs(process.env.ANET_QUEUE_TIMEOUT_MS);
   const queueTimeoutMs = opts.queueTimeoutMs
-    ?? resolveCodexQueueTimeoutMs(process.env.ANET_QUEUE_TIMEOUT_MS, log, opts.interactiveDashboardTask === true);
+    ?? resolveCodexQueueTimeoutMs(
+      process.env.ANET_QUEUE_TIMEOUT_MS,
+      log,
+      opts.interactiveDashboardTask === true,
+      { taskExpiresAtMs, now: queuedAt },
+    );
   const queueTimeoutLabel = formatQueueTimeoutLabel(queueTimeoutMs);
+  const allowActiveTurnGrace = !explicitQueueTimeout;
+  const activeTurnGraceWindowMs = opts.activeTurnGraceWindowMs ?? DEFAULT_CODEX_QUEUE_ACTIVE_TURN_WINDOW_MS;
+  const activeTurnGraceCheckIntervalMs = opts.activeTurnGraceCheckIntervalMs ?? DEFAULT_CODEX_QUEUE_ACTIVE_GRACE_CHECK_MS;
+  const graceHardCapAt = queuedAt + DEFAULT_INTERACTIVE_CODEX_QUEUE_TIMEOUT_MS;
+  const graceDeadlineAt = taskExpiresAtMs !== undefined
+    ? Math.min(taskExpiresAtMs, graceHardCapAt)
+    : graceHardCapAt;
   const reconciliationIntervalMs = opts.reconciliationIntervalMs ?? 5_000;
   const { bridge, client } = session;
 
   return new Promise<CodexAppServerThinkResult>((resolve) => {
     let settled = false;
     let queueDeadlineElapsed = false;
+    let activeTurnGraceDeferred = false;
+    let activeTurnGraceLogged = false;
+    let lastOtherTaskActivityAt = 0;
     const queueWatch = opts.onQueueReceipt && !opts.resumeOwnedFollowUp ? watchCodexQueue({
       budgetMs: queueTimeoutMs,
       position: () => bridge.unsubmittedQueueIndex(opts.taskId),
@@ -880,11 +937,16 @@ export function codexAppServerThink(
       };
       timer = setTimeout(checkResponseIdle, timeoutMs);
     };
-    const finishQueueTimeout = () => finish({
-      replyText: `codex-app-server 错误: 任务 ${opts.taskId} 在队列中等待 ${queueTimeoutLabel}仍未开始`,
-      failed: true,
-      queued: true,
-    });
+    const finishQueueTimeout = () => {
+      const label = activeTurnGraceDeferred
+        ? formatQueueTimeoutLabel(Math.max(queueTimeoutMs, Date.now() - queuedAt))
+        : queueTimeoutLabel;
+      finish({
+        replyText: `codex-app-server 错误: 任务 ${opts.taskId} 在队列中等待 ${label}仍未开始`,
+        failed: true,
+        queued: true,
+      });
+    };
     const onRequeued = (ev: { taskId: string }) => {
       if (!queueDeadlineElapsed || ev.taskId !== opts.taskId) return;
       // The deadline may fire while this row is between FIFO shift and a
@@ -933,7 +995,11 @@ export function codexAppServerThink(
       armResponseIdleTimer();
     };
     const onActivity = (ev: CodexAppServerTaskActivity) => {
-      if (ev.taskId !== opts.taskId || !timer) return;
+      if (ev.taskId !== opts.taskId) {
+        if (!timer) lastOtherTaskActivityAt = Date.now();
+        return;
+      }
+      if (!timer) return;
       if (typeof ev.turnId === "string" && ev.turnId) liveTracker?.bindTurn(ev.turnId);
       // Hot path: streamed deltas may arrive many times per second. Updating
       // one timestamp avoids clear/set timer churn and per-token log floods;
@@ -984,28 +1050,61 @@ export function codexAppServerThink(
     bridge.on("steer_deferred", onRequeued);
     scheduleReconciliation();
 
+    const getActiveTurnLastActivityAt = (): number | null => {
+      if (typeof bridge.activeTurnLastActivityAt === "function") {
+        return bridge.activeTurnLastActivityAt();
+      }
+      return lastOtherTaskActivityAt > 0 ? lastOtherTaskActivityAt : null;
+    };
+
+    const checkQueueDeadline = () => {
+      if (settled) return;
+      queueTimer = undefined;
+      const now = Date.now();
+      if (allowActiveTurnGrace && activeTurnGraceWindowMs > 0 && now < graceDeadlineAt) {
+        const lastActiveAt = getActiveTurnLastActivityAt();
+        if (lastActiveAt !== null) {
+          const idleSinceActivityMs = Math.max(0, now - lastActiveAt);
+          if (idleSinceActivityMs < activeTurnGraceWindowMs) {
+            const remainingActiveMs = activeTurnGraceWindowMs - idleSinceActivityMs;
+            const remainingGraceMs = graceDeadlineAt - now;
+            const nextCheckMs = Math.max(
+              1,
+              Math.min(remainingActiveMs, remainingGraceMs, activeTurnGraceCheckIntervalMs),
+            );
+            activeTurnGraceDeferred = true;
+            if (!activeTurnGraceLogged) {
+              activeTurnGraceLogged = true;
+              log(`[codex-app-server] queue deadline deferred for ${opts.taskId}: active turn had activity ${Math.round(idleSinceActivityMs / 1000)}s ago (grace cap in ${formatQueueTimeoutLabel(remainingGraceMs)})`);
+            }
+            queueTimer = setTimeout(checkQueueDeadline, nextCheckMs);
+            return;
+          }
+        }
+      }
+      // A task still present in FIFO must be removed before we report a queue
+      // timeout; otherwise it could execute later after its Hub row is already
+      // terminal. If it already left FIFO (start RPC in flight or a lost
+      // task_started event), switch to the normal response timer so the task
+      // remains finite without falsely cancelling a running turn.
+      queueDeadlineElapsed = true;
+      const confirmedWaiting = queueWatch && bridge.unsubmittedQueueIndex(opts.taskId) !== null;
+      if (!bridge.cancelQueuedTask(opts.taskId)) {
+        // This is also the finite bound for a turn/start RPC that never
+        // resolves and therefore cannot emit task_started: it has left FIFO,
+        // so convert the elapsed admission deadline into the normal bounded
+        // model-response wait instead of silently hanging forever.
+        log(`[codex-app-server] queue deadline reached after task left FIFO; arming response timeout for ${opts.taskId}`);
+        armResponseIdleTimer();
+        return;
+      }
+      if (confirmedWaiting) queueWatch?.removed();
+      finishQueueTimeout();
+    };
+
     const armQueueTimer = () => {
       if (settled || queueTimer) return;
-      queueTimer = setTimeout(() => {
-        // A task still present in FIFO must be removed before we report a queue
-        // timeout; otherwise it could execute later after its Hub row is already
-        // terminal. If it already left FIFO (start RPC in flight or a lost
-        // task_started event), switch to the normal response timer so the task
-        // remains finite without falsely cancelling a running turn.
-        queueDeadlineElapsed = true;
-        const confirmedWaiting = queueWatch && bridge.unsubmittedQueueIndex(opts.taskId) !== null;
-        if (!bridge.cancelQueuedTask(opts.taskId)) {
-          // This is also the finite bound for a turn/start RPC that never
-          // resolves and therefore cannot emit task_started: it has left FIFO,
-          // so convert the elapsed admission deadline into the normal bounded
-          // model-response wait instead of silently hanging forever.
-          log(`[codex-app-server] queue deadline reached after task left FIFO; arming response timeout for ${opts.taskId}`);
-          armResponseIdleTimer();
-          return;
-        }
-        if (confirmedWaiting) queueWatch?.removed();
-        finishQueueTimeout();
-      }, queueTimeoutMs);
+      queueTimer = setTimeout(checkQueueDeadline, queueTimeoutMs);
     };
     armQueueTimer();
 

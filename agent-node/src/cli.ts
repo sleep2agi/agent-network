@@ -241,6 +241,7 @@ import {
   summarizePhaseForRemoteStage,
 } from "./task-remote-stage";
 import { CodexQueueClaims, ProtectedRedeliveries, isProtectedRedelivery, type QueueDecision } from "./runtime/codex-app-server/queue-claim";
+import { extractInboxTaskExpiryMs } from "./runtime/codex-app-server/timeout-env";
 import type { AgentGoal } from "./goals/types";
 import { inspectExplicitDelegation } from "./explicit-delegation";
 import { maskedEnv } from "./secret-mask";
@@ -6885,6 +6886,7 @@ async function processWithCodexAppServer(
   evidence?: TaskRuntimeEvidenceReporter,
   trackReceipt = true,
   stopTurn?: UserStoppedTurn,
+  taskExpiresAtMs?: number,
 ): Promise<string> {
   // This compatibility slice can recover an identity-proven V2 answer, but
   // it does not yet admit/replay an injected action through the old adapter.
@@ -6913,6 +6915,7 @@ async function processWithCodexAppServer(
     // This flag comes from isInteractiveDashboardTask at inbox admission.
     // Keep queue audience explicit: generic bridge steering is not proof of a human request.
     interactiveDashboardTask: steerIfExternalTurn,
+    ...(taskExpiresAtMs !== undefined ? { taskExpiresAt: taskExpiresAtMs } : {}),
     terminalReply: !trackReceipt,
     onQueueReceipt: taskId && trackReceipt
       ? async receipt => {
@@ -8585,6 +8588,7 @@ function think(
   evidence?: TaskRuntimeEvidenceReporter,
   trackReceipt = true,
   stopTurn?: UserStoppedTurn,
+  taskExpiresAtMs?: number,
 ): Promise<string> {
   if (configApplyDraining) {
     // Don't accept new work during a restart drain. The error string
@@ -8654,7 +8658,7 @@ function think(
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
     task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn)
+    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs)
       .finally(() => {
         if (stopTurn) activeStopTurns.delete(stopTurn);
         decrementInFlight();
@@ -8759,6 +8763,7 @@ async function processTask(
   images?: string[],
   steerIfExternalTurn = false,
   receiptExpected = true,
+  taskExpiresAtMs?: number,
 ): Promise<{ text: string; failed: boolean; skipped?: boolean }> {
   // The experimental Grok CLI lane writes its prompt into the shared TUI
   // session. Never place credential-shaped input there: mask it before the
@@ -8873,7 +8878,7 @@ async function processTask(
     // and bypass wrapper whenever inbound attachments are present so file_ids
     // and local files are never dropped by a bare text-only `send_task`.
     text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length) }))
-      || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn);
+      || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn, taskExpiresAtMs);
   } catch (err: any) {
     const stopped = await stopTurn.reply(err);
     if (stopped) {
@@ -8977,7 +8982,7 @@ async function processTask(
     await new Promise((r) => setTimeout(r, backoff));
     const retryStopTurn = new UserStoppedTurn(taskId);
     try {
-      const retried = await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, retryStopTurn);
+      const retried = await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, retryStopTurn, taskExpiresAtMs);
       text = retried;
       runtimeFailureCode = null;
       failed = false;
@@ -9425,6 +9430,7 @@ async function processInbox() {
       }
       // #1900 —— 串行队列里排了很久的任务可能已被 agent 提前回过(或被别人关掉);出队提交前问 hub 一次,
       //    已终态就不起 turn(否则这一轮的终态会覆写邻近任务、子任务回件会替答人类)。查不到/失败不拦。
+      let hubTaskRecord: Record<string, unknown> | null = null;
       if (msgType === "task" || msgType === "broadcast") {
         const progressId = progressFor(msg);
         // Each get_task has a 30s timeout. Only a progress query gets a
@@ -9434,9 +9440,18 @@ async function processInbox() {
         const verdict = await shouldSkipTerminalTask(
           progressId ? async id => {
             const data = await lookup(id);
-            if (data?.ok === true) query = data.task;
+            if (data?.ok === true) {
+              query = data.task;
+              if (data.task && typeof data.task === "object") hubTaskRecord = data.task as Record<string, unknown>;
+            }
             return data;
-          } : async (id) => parseToolJson(await callCommHub("get_task", { task_id: id })),
+          } : async (id) => {
+            const data = parseToolJson(await callCommHub("get_task", { task_id: id }));
+            if (data?.ok === true && data.task && typeof data.task === "object") {
+              hubTaskRecord = data.task as Record<string, unknown>;
+            }
+            return data;
+          },
           logicalTaskId,
         );
         if (verdict.skip) {
@@ -9589,6 +9604,7 @@ async function processInbox() {
       // #1930 — let the codex FIFO gate find this row's inbox id when the row
       // reaches the front of the queue (see queuedRowStillPendingOnHub).
       queuedInboxRowByTask.set(logicalTaskId, msg.id);
+      const taskExpiresAtMs = extractInboxTaskExpiryMs({ msg, hubTask: hubTaskRecord, meta: msgMeta });
       let skippedOnHub = false;
       const inboxTurn = await runInboxTurnByReplyPolicy(
         { id: msg.id, from, content: runtimeContent, taskId: logicalTaskId },
@@ -9601,6 +9617,7 @@ async function processInbox() {
             images,
             interactiveDashboardTask,
             deliveryPolicy.replyExpected,
+            taskExpiresAtMs,
           ).then((outcome) => {
             // Known before `acknowledge` runs: the wrapper awaits this first.
             skippedOnHub = outcome.skipped === true;
