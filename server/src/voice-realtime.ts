@@ -26,6 +26,7 @@ export interface VoiceRealtimeCaller {
 }
 export interface VoiceRealtimeModelChoice {
   providerId: string; label: string; model: string; baseUrl: string; secretKeyRef: string; priority: number;
+  verification?: string; latencyMs?: number | null;
 }
 export interface RealtimeStreamResponse {
   status: number; contentType: string; stream: AsyncIterable<Buffer>;
@@ -35,6 +36,7 @@ export type RealtimeStreamPost = (
 ) => Promise<RealtimeStreamResponse>;
 export interface VoiceRealtimeOptions {
   streamPost?: RealtimeStreamPost; notify?: typeof pushEvent; notifyObserver?: typeof pushNetworkObserverEvent;
+  connectTimeoutMs?: number;
 }
 interface ResolvedTarget {
   networkId: string; alias: string; nodeId: string; displayName: string | null; description: string | null;
@@ -102,12 +104,57 @@ function modelPriority(modelId: string): number {
   return /(?:^|[-_])(turbo|flash|mini|lite)(?:$|[-_0-9])/.test(base) ? 10 : 20;
 }
 
-export function selectVoiceRealtimeModel(networkId: string): VoiceRealtimeModelChoice | null {
-  const rows = db.all<{ provider_id: string; config_json: string; secret_key_ref: string }>(
-    "SELECT provider_id, config_json, secret_key_ref FROM hub_provider_configs WHERE network_id=?1 ORDER BY provider_id",
+const CONNECT_TIMEOUT_MS = 3_000;
+const PROVIDER_DEGRADE_TTL_MS = 5 * 60_000;
+const degradedProviders = new Map<string, number>();
+
+function degradedKey(networkId: string, providerId: string): string {
+  return JSON.stringify([networkId, providerId]);
+}
+function isProviderDegraded(networkId: string, providerId: string, now = Date.now()): boolean {
+  const key = degradedKey(networkId, providerId);
+  const until = degradedProviders.get(key);
+  if (!until) return false;
+  if (until <= now) { degradedProviders.delete(key); return false; }
+  return true;
+}
+function markProviderDegraded(networkId: string, providerId: string, ttlMs = PROVIDER_DEGRADE_TTL_MS): void {
+  const now = Date.now();
+  for (const [k, u] of degradedProviders) if (u <= now) degradedProviders.delete(k);
+  degradedProviders.set(degradedKey(networkId, providerId), now + ttlMs);
+}
+export function _resetVoiceRealtimeDegradedForTest(): void {
+  degradedProviders.clear();
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(signal.reason ?? new SpeechError("aborted", 499));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(signal.reason ?? new SpeechError("aborted", 499));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      val => { signal.removeEventListener("abort", onAbort); resolve(val); },
+      err => { signal.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
+}
+
+export function selectVoiceRealtimeModels(networkId: string): VoiceRealtimeModelChoice[] {
+  const rows = db.all<{
+    provider_id: string; config_json: string; secret_key_ref: string;
+    verification: string | null; verification_latency_ms: number | null;
+  }>(
+    "SELECT provider_id, config_json, secret_key_ref, verification, verification_latency_ms FROM hub_provider_configs WHERE network_id=?1 ORDER BY provider_id",
     networkId,
   );
-  let best: VoiceRealtimeModelChoice | null = null;
+  const now = Date.now();
+  const ranked: Array<{ choice: VoiceRealtimeModelChoice; tier: number; latencySort: number }> = [];
   for (const row of rows) {
     try {
       const cfg = JSON.parse(row.config_json);
@@ -116,17 +163,43 @@ export function selectVoiceRealtimeModel(networkId: string): VoiceRealtimeModelC
       if (!rawBase || !vaultGetMeta(networkId, row.secret_key_ref)) continue;
       const baseUrl = validateHubProviderProbeBaseUrl(rawBase).href.replace(/\/+$/, "");
       const label = typeof cfg.label === "string" && cfg.label.trim() ? cfg.label.trim() : row.provider_id;
+      let bestModel: { model: string; priority: number } | null = null;
       for (const m of cfg.models) {
         if (!isValidHubProviderModelId(m) || SECRET_LIKE_MODEL_RE.test(m) || EXCLUDED_MODEL_RE.test(m)) continue;
         const priority = modelPriority(m);
-        if (!best || priority < best.priority ||
-            (priority === best.priority && (row.provider_id < best.providerId || (row.provider_id === best.providerId && m < best.model)))) {
-          best = { providerId: row.provider_id, label, model: m, baseUrl, secretKeyRef: row.secret_key_ref, priority };
+        if (!bestModel || priority < bestModel.priority || (priority === bestModel.priority && m < bestModel.model)) {
+          bestModel = { model: m, priority };
         }
       }
+      if (!bestModel) continue;
+      const verification = typeof row.verification === "string" ? row.verification.trim() : "";
+      const tier = isProviderDegraded(networkId, row.provider_id, now)
+        ? 3
+        : verification === "verified" ? 0
+        : verification === "failed" ? 2 : 1;
+      const latencyMs = typeof row.verification_latency_ms === "number" && Number.isFinite(row.verification_latency_ms) && row.verification_latency_ms > 0
+        ? row.verification_latency_ms : null;
+      ranked.push({
+        tier,
+        latencySort: latencyMs ?? Number.POSITIVE_INFINITY,
+        choice: {
+          providerId: row.provider_id, label, model: bestModel.model, baseUrl,
+          secretKeyRef: row.secret_key_ref, priority: bestModel.priority, verification: verification || undefined, latencyMs,
+        },
+      });
     } catch { /* ignore unusable provider rows */ }
   }
-  return best;
+  ranked.sort((a, b) =>
+    a.tier - b.tier ||
+    a.choice.priority - b.choice.priority ||
+    a.latencySort - b.latencySort ||
+    (a.choice.providerId < b.choice.providerId ? -1 : a.choice.providerId > b.choice.providerId ? 1 : 0),
+  );
+  return ranked.map(r => r.choice);
+}
+
+export function selectVoiceRealtimeModel(networkId: string): VoiceRealtimeModelChoice | null {
+  return selectVoiceRealtimeModels(networkId)[0] ?? null;
 }
 
 export function getVoiceRealtimeConfig(networkId: string): { voice_realtime_v1: boolean; realtime_model?: string; realtime_provider?: string } {
@@ -431,34 +504,70 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
 
   let target: ResolvedTarget;
   try { target = resolveTarget(caller, networkId, alias, nodeId); } catch (e) { return e instanceof SpeechError ? jsonErr(e.message, e.status) : jsonErr("permission_denied", 403); }
-  const choice = selectVoiceRealtimeModel(networkId);
-  const apiKey = choice ? vaultGet(networkId, choice.secretKeyRef) : null;
-  if (!choice || !apiKey) return jsonErr("realtime_model_unconfigured", 503);
+  const candidates = selectVoiceRealtimeModels(networkId);
+  const readyCandidates = candidates
+    .map(cand => ({ choice: cand, apiKey: vaultGet(networkId, cand.secretKeyRef) }))
+    .filter((entry): entry is { choice: VoiceRealtimeModelChoice; apiKey: string } => Boolean(entry.apiKey));
+  if (!readyCandidates.length) return jsonErr("realtime_model_unconfigured", 503);
 
   let release: () => void;
   try { release = reserveRealtimeSlot(networkId, caller.userId); } catch (e) { return e instanceof SpeechError ? jsonErr(e.message, e.status) : jsonErr("rate_limited", 429); }
 
   const snapshot = buildVoiceRealtimeSnapshot(networkId, caller.username, target);
-  const upstreamUrl = new URL(`${choice.baseUrl}/chat/completions`);
-  const upstreamBody = Buffer.from(JSON.stringify({
-    model: choice.model, stream: true, temperature: 0.3, max_tokens: 260,
-    messages: [{ role: "system", content: buildSystemPrompt(caller.username, target, snapshot) }, ...turns.map(t => ({ role: t.role, content: t.text })), { role: "user", content: userText }],
-    tools: [CONFIRM_TOOL], tool_choice: "auto",
-  }), "utf8");
-  const upstreamHeaders = { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: `Bearer ${apiKey}` };
+  const baseMessages = [
+    { role: "system", content: buildSystemPrompt(caller.username, target, snapshot) },
+    ...turns.map(t => ({ role: t.role, content: t.text })),
+    { role: "user", content: userText },
+  ];
   const controller = new AbortController();
   const signal = AbortSignal.any([req.signal, controller.signal, AbortSignal.timeout(25_000)]);
-  let upstreamRes: RealtimeStreamResponse;
-  try {
-    upstreamRes = await (opts.streamPost ?? defaultStreamPost)(upstreamUrl, upstreamHeaders, upstreamBody, signal);
-    if (upstreamRes.status === 429) { release(); return jsonErr("rate_limited", 429); }
-    if (upstreamRes.status === 401 || upstreamRes.status === 403) { release(); return jsonErr("provider_auth", 502); }
-    if (upstreamRes.status !== 200) { release(); return jsonErr("provider_failed", 502); }
-  } catch (e) {
-    release();
-    if (signal.aborted) return jsonErr("aborted", 499);
-    return e instanceof SpeechError ? jsonErr(e.message, e.status) : jsonErr("provider_unavailable", 503);
+  const streamPost = opts.streamPost ?? defaultStreamPost;
+  const connectTimeoutMs = typeof opts.connectTimeoutMs === "number" && opts.connectTimeoutMs > 0 ? opts.connectTimeoutMs : CONNECT_TIMEOUT_MS;
+
+  let choice: VoiceRealtimeModelChoice | null = null;
+  let upstreamRes: RealtimeStreamResponse | null = null;
+  let lastErr: { code: string; status: number } = { code: "provider_unavailable", status: 503 };
+
+  for (const entry of readyCandidates) {
+    if (req.signal.aborted || controller.signal.aborted) { release(); return jsonErr("aborted", 499); }
+    if (signal.aborted) { lastErr = { code: "provider_unavailable", status: 503 }; break; }
+
+    const upstreamUrl = new URL(`${entry.choice.baseUrl}/chat/completions`);
+    const upstreamBody = Buffer.from(JSON.stringify({
+      model: entry.choice.model, stream: true, temperature: 0.3, max_tokens: 260,
+      messages: baseMessages, tools: [CONFIRM_TOOL], tool_choice: "auto",
+    }), "utf8");
+    const upstreamHeaders = { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: `Bearer ${entry.apiKey}` };
+    const connectAbort = new AbortController();
+    const connectTimer = setTimeout(() => connectAbort.abort(new SpeechError("connect_timeout", 504)), connectTimeoutMs);
+    const attemptSignal = AbortSignal.any([signal, connectAbort.signal]);
+    try {
+      const res = await awaitWithAbort(streamPost(upstreamUrl, upstreamHeaders, upstreamBody, attemptSignal), attemptSignal);
+      clearTimeout(connectTimer);
+      if (res.status === 200) {
+        choice = entry.choice;
+        upstreamRes = res;
+        break;
+      }
+      if (res.status === 429) lastErr = { code: "rate_limited", status: 429 };
+      else if (res.status === 401 || res.status === 403) lastErr = { code: "provider_auth", status: 502 };
+      else lastErr = { code: "provider_failed", status: 502 };
+      markProviderDegraded(networkId, entry.choice.providerId);
+    } catch (e) {
+      clearTimeout(connectTimer);
+      if (req.signal.aborted || controller.signal.aborted) { release(); return jsonErr("aborted", 499); }
+      markProviderDegraded(networkId, entry.choice.providerId);
+      if (e instanceof SpeechError && !connectAbort.signal.aborted) lastErr = { code: e.message, status: e.status };
+      else lastErr = { code: "provider_unavailable", status: 503 };
+    }
   }
+  if (!upstreamRes || !choice) {
+    release();
+    return jsonErr(lastErr.code, lastErr.status);
+  }
+  const activeChoice = choice;
+  const activeStream = upstreamRes.stream;
+  const secretValues = [...new Set(readyCandidates.map(e => e.apiKey))];
 
   const userConfirmed = isExplicitVoiceConfirmation(userText);
   const notify = opts.notify ?? pushEvent;
@@ -473,12 +582,12 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
       signal.addEventListener("abort", onAbortClose, { once: true });
       const emitSentence = (text: string) => {
         if (!text || closed) return;
-        rejectIfSecretLeaked(text, [apiKey]);
+        rejectIfSecretLeaked(text, secretValues);
         streamCtrl.enqueue(sseFrame("sentence", { index: emitted++, text }));
       };
       try {
         const decoder = new TextDecoder();
-        for await (const chunk of upstreamRes.stream) {
+        for await (const chunk of activeStream) {
           if (signal.aborted) break;
           sseLineBuf += decoder.decode(chunk, { stream: true });
           const lines = sseLineBuf.split(/\r?\n/);
@@ -519,8 +628,8 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
           }
           if (!candidate) candidate = parseDispatchTag(fullText);
           if (candidate && userConfirmed) {
-            rejectIfSecretLeaked(candidate.task, [apiKey]);
-            if (candidate.summary) rejectIfSecretLeaked(candidate.summary, [apiKey]);
+            rejectIfSecretLeaked(candidate.task, secretValues);
+            if (candidate.summary) rejectIfSecretLeaked(candidate.summary, secretValues);
             const dispatched = dispatchConfirmedTask(caller, target, candidate.task, candidate.summary, clientRequestId, notify, notifyObserver);
             if (dispatched.ok) {
               dispatchedTaskId = dispatched.task_id;
@@ -534,7 +643,7 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
             }
           }
           streamCtrl.enqueue(sseFrame("done", {
-            model: choice.model, provider: choice.label, sentences: emitted,
+            model: activeChoice.model, provider: activeChoice.label, sentences: emitted,
             dispatched: Boolean(dispatchedTaskId), ...(dispatchedTaskId ? { task_id: dispatchedTaskId } : {}),
           }));
         }

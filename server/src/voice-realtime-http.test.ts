@@ -69,6 +69,8 @@ async function seedProvider(
   models: string[],
   secretValue: string,
   enabled = true,
+  verification = "not_checked",
+  latencyMs: number | null = null,
 ) {
   const { db } = await import("./db.js");
   const { vaultUpsert } = await import("./vault.js");
@@ -83,10 +85,15 @@ async function seedProvider(
     enabled,
   };
   db.run(
-    `INSERT INTO hub_provider_configs (network_id, provider_id, config_json, secret_key_ref, revision, updated_at)
-     VALUES (?1, ?2, ?3, ?4, 1, ?5)
-     ON CONFLICT(network_id, provider_id) DO UPDATE SET config_json=excluded.config_json, secret_key_ref=excluded.secret_key_ref, updated_at=excluded.updated_at`,
-    [networkId, providerId, JSON.stringify(config), secretRef, Date.now()],
+    `INSERT INTO hub_provider_configs (network_id, provider_id, config_json, secret_key_ref, revision, updated_at, verification, verification_latency_ms)
+     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+     ON CONFLICT(network_id, provider_id) DO UPDATE SET
+       config_json=excluded.config_json,
+       secret_key_ref=excluded.secret_key_ref,
+       updated_at=excluded.updated_at,
+       verification=excluded.verification,
+       verification_latency_ms=excluded.verification_latency_ms`,
+    [networkId, providerId, JSON.stringify(config), secretRef, Date.now(), verification, latencyMs],
   );
 }
 
@@ -560,5 +567,179 @@ describe("#6564 /api/voice/realtime streaming engine & oral confirmation dispatc
     expect(leakRaw).not.toContain(PROVIDER_SECRET);
     expect(leakRaw).not.toContain(PROVIDER_SECRET.slice(0, 12));
     expect(parseSse(leakRaw).some(e => e.event === "error")).toBe(true);
+  });
+
+  test("6. #6580 Health-tiered candidate ranking: verified deepseek-chat beats failed qwen-plus & 1 model per provider", async () => {
+    const {
+      _resetVoiceRealtimeDegradedForTest,
+      getVoiceRealtimeConfig,
+      selectVoiceRealtimeModel,
+      selectVoiceRealtimeModels,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+
+    // Production repro: dashscope (qwen-plus + qwen-max) is verification='failed', deepseek (deepseek-chat) is verification='verified' (285ms),
+    // plus an unprobed provider (not_checked) in between.
+    await seedProvider(netB, "dashscope", "阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1", ["qwen-max", "qwen-plus"], PROVIDER_SECRET, true, "failed", 8007);
+    await seedProvider(netB, "deepseek", "DeepSeek", "https://api.deepseek.com/v1", ["deepseek-reasoner", "deepseek-chat"], DEEPSEEK_SECRET, true, "verified", 285);
+    await seedProvider(netB, "openrouter", "OpenRouter", "https://openrouter.ai/api/v1", ["openai/gpt-4o-mini", "openai/gpt-4o"], "sk-openrouter-fixture-secret-000111222", true, "not_checked", null);
+
+    const ordered = selectVoiceRealtimeModels(netB);
+    // Exactly 1 candidate per provider_id (no duplicate qwen-plus + qwen-max from dead dashscope)
+    expect(ordered.map(c => `${c.providerId}:${c.model}`)).toEqual([
+      "deepseek:deepseek-chat",
+      "openrouter:openai/gpt-4o-mini",
+      "dashscope:qwen-plus",
+    ]);
+    expect(selectVoiceRealtimeModel(netB)?.providerId).toBe("deepseek");
+    expect(getVoiceRealtimeConfig(netB)).toMatchObject({
+      voice_realtime_v1: true,
+      realtime_model: "deepseek-chat",
+      realtime_provider: "DeepSeek",
+    });
+
+    // Latency tie-breaker within same tier & same model priority
+    await seedProvider(netB, "dashscope_hk", "百炼香港", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", ["qwen-plus"], PROVIDER_SECRET, true, "verified", 420);
+    await seedProvider(netB, "dashscope_sg", "百炼新加坡", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", ["qwen-plus"], PROVIDER_SECRET, true, "verified", 120);
+    const withTie = selectVoiceRealtimeModels(netB);
+    expect(withTie[0]?.providerId).toBe("dashscope_sg");
+    expect(withTie[1]?.providerId).toBe("dashscope_hk");
+  });
+
+  test("7. #6580 Automatic in-request failover on connect timeout & 502 + 5-min in-memory circuit breaker", async () => {
+    const {
+      _resetVoiceRealtimeDegradedForTest,
+      handleVoiceRealtime,
+      selectVoiceRealtimeModels,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+
+    // Seed both dashscope (priority 0) & deepseek (priority 2) as verified on netA
+    await seedProvider(netA, "dashscope", "阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1", ["qwen-plus", "qwen-max"], PROVIDER_SECRET, true, "verified", 150);
+    await seedProvider(netA, "deepseek", "DeepSeek", "https://api.deepseek.com/v1", ["deepseek-chat"], DEEPSEEK_SECRET, true, "verified", 285);
+    const caller = { userId: ownerUserId, username: ownerUsername, tokenId: "tok_owner", isAdmin: false, defaultNetworkId: netA };
+
+    // (a) Primary hangs past connectTimeoutMs -> seamlessly fails over to deepseek in the SAME request
+    const attempts1: string[] = [];
+    const res1 = await handleVoiceRealtime(
+      makeReq({ network_id: netA, alias: targetAlias, node_id: targetNodeId, text: "喂，听得见吗？" }),
+      caller,
+      {
+        connectTimeoutMs: 60,
+        streamPost: async (url, _headers, _body, signal) => {
+          attempts1.push(url.hostname);
+          if (url.hostname === "dashscope.aliyuncs.com") {
+            await new Promise<void>((_resolve, reject) => {
+              signal.addEventListener("abort", () => reject(new Error("connect aborted")), { once: true });
+            });
+          }
+          return {
+            status: 200,
+            contentType: "text/event-stream",
+            stream: (async function* () {
+              yield sseChunk({ content: "听得见，已经自动切到备用线路了。" });
+              yield Buffer.from("data: [DONE]\n\n", "utf8");
+            })(),
+          };
+        },
+      },
+    );
+    expect(res1.status).toBe(200);
+    const ev1 = parseSse(await res1.text());
+    expect(attempts1).toEqual(["dashscope.aliyuncs.com", "api.deepseek.com"]);
+    expect(ev1.find(e => e.event === "sentence")?.data.text).toBe("听得见，已经自动切到备用线路了。");
+    expect(ev1.find(e => e.event === "done")?.data).toMatchObject({ model: "deepseek-chat", provider: "DeepSeek" });
+
+    // (b) Next turn skips degraded dashscope immediately in 0ms (circuit breaker active)
+    expect(selectVoiceRealtimeModels(netA)[0]?.providerId).toBe("deepseek");
+    const attempts2: string[] = [];
+    const res2 = await handleVoiceRealtime(
+      makeReq({ network_id: netA, alias: targetAlias, node_id: targetNodeId, text: "第二句能秒回吗？" }),
+      caller,
+      {
+        connectTimeoutMs: 60,
+        streamPost: async (url) => {
+          attempts2.push(url.hostname);
+          return {
+            status: 200,
+            contentType: "text/event-stream",
+            stream: (async function* () {
+              yield sseChunk({ content: "直接走健康线路，零延迟秒回。" });
+              yield Buffer.from("data: [DONE]\n\n", "utf8");
+            })(),
+          };
+        },
+      },
+    );
+    expect(res2.status).toBe(200);
+    expect(attempts2).toEqual(["api.deepseek.com"]);
+    expect(parseSse(await res2.text()).find(e => e.event === "sentence")?.data.text).toBe("直接走健康线路，零延迟秒回。");
+
+    // (c) HTTP 502 on primary also triggers immediate failover & degrades primary
+    _resetVoiceRealtimeDegradedForTest();
+    const attempts3: string[] = [];
+    const res3 = await handleVoiceRealtime(
+      makeReq({ network_id: netA, alias: targetAlias, node_id: targetNodeId, text: "502切换测试" }),
+      caller,
+      {
+        connectTimeoutMs: 100,
+        streamPost: async (url) => {
+          attempts3.push(url.hostname);
+          if (url.hostname === "dashscope.aliyuncs.com") {
+            return { status: 502, contentType: "application/json", stream: (async function* () {})() };
+          }
+          return {
+            status: 200,
+            contentType: "text/event-stream",
+            stream: (async function* () {
+              yield sseChunk({ content: "遇到五零二也自动切好了。" });
+              yield Buffer.from("data: [DONE]\n\n", "utf8");
+            })(),
+          };
+        },
+      },
+    );
+    expect(res3.status).toBe(200);
+    expect(attempts3).toEqual(["dashscope.aliyuncs.com", "api.deepseek.com"]);
+    expect(selectVoiceRealtimeModels(netA)[0]?.providerId).toBe("deepseek");
+  });
+
+  test("8. #6580 Connect timer is cleared on HTTP 200 headers so active SSE streams outliving connectTimeoutMs are NOT killed", async () => {
+    const { _resetVoiceRealtimeDegradedForTest, handleVoiceRealtime } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+    const caller = { userId: ownerUserId, username: ownerUsername, tokenId: "tok_owner", isAdmin: false, defaultNetworkId: netA };
+
+    let streamSignalAborted = false;
+    const res = await handleVoiceRealtime(
+      makeReq({ network_id: netA, alias: targetAlias, node_id: targetNodeId, text: "给我详细说两句" }),
+      caller,
+      {
+        connectTimeoutMs: 80,
+        streamPost: async (_url, _headers, _body, signal) => {
+          signal.addEventListener("abort", () => { streamSignalAborted = true; }, { once: true });
+          return {
+            status: 200,
+            contentType: "text/event-stream",
+            stream: (async function* () {
+              yield sseChunk({ content: "第一句在建连成功后立刻发出。" });
+              // Sleep > 2x connectTimeoutMs to prove connect timer was cleared on HTTP 200 headers
+              await new Promise(r => setTimeout(r, 180));
+              yield sseChunk({ content: "第二句超过建连超时阈值依然完整送达。" });
+              yield Buffer.from("data: [DONE]\n\n", "utf8");
+            })(),
+          };
+        },
+      },
+    );
+
+    expect(res.status).toBe(200);
+    const events = parseSse(await res.text());
+    expect(streamSignalAborted).toBe(false);
+    expect(events.filter(e => e.event === "sentence").map(e => e.data)).toEqual([
+      { index: 0, text: "第一句在建连成功后立刻发出。" },
+      { index: 1, text: "第二句超过建连超时阈值依然完整送达。" },
+    ]);
+    expect(events.some(e => e.event === "error")).toBe(false);
+    expect(events.find(e => e.event === "done")?.data).toMatchObject({ sentences: 2 });
   });
 });
