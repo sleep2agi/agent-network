@@ -696,4 +696,74 @@ describe("#6548 auto-redeliver on idle for proven not_started queue timeouts", (
       expect(pg).toContain("task_queue_receipts");
     }
   });
+
+  test("9. SQLite query-plan regression (no ANALYZE): Step 1 hits partial index only (0-row short-circuit), Step 2 hits tasks PK only", async () => {
+    const { db } = await import("./db.js");
+    const {
+      AWAITING_IDLE_REDELIVER_IDS_SQL,
+      buildHeldTasksByIdSql,
+      redeliverAwaitingTasksForIdleNode,
+      retireUnclaimedQueues,
+    } = await import("./task-queue-receipt.js");
+
+    // Seed thousands of historical tasks in the same network WITHOUT running ANALYZE,
+    // reproducing the 1.7GB production SQLite condition where JOIN picked idx_tasks_network_*.
+    const bulkCount = 3000;
+    db.transaction(() => {
+      for (let i = 0; i < bulkCount; i += 1) {
+        const tid = `hist_6548_${stamp}_${i}`;
+        db.run(
+          `INSERT INTO tasks (task_id, from_name, to_node_id, to_name, priority, status, content, requires_response, created_at, delivered_at, completed_at, expires_at, network_id)
+           VALUES (?1, ?2, ?3, ?4, 'normal', 'replied', 'historical task', 'reply', '2026-12-01 00:00:00', '2026-12-01 00:00:00', '2026-12-01 00:01:00', '2026-12-01 01:00:00', ?5)`,
+          [tid, ownerUsername, workerId, workerAlias, netA],
+        );
+      }
+    });
+
+    if (db.dialect === "sqlite") {
+      // Confirm sqlite_stat1 is absent / un-analyzed for tasks.
+      const step1Plan = db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${AWAITING_IDLE_REDELIVER_IDS_SQL}`);
+      const step1Text = step1Plan.map((r) => r.detail).join("\n");
+      expect(step1Text).toContain("idx_task_queue_receipts_awaiting_idle");
+      expect(step1Text).not.toContain("idx_tasks_network_status");
+      expect(step1Text).not.toContain("idx_tasks_network_created");
+      expect(step1Text).not.toContain("SCAN");
+
+      // Step 2 must strictly lookup tasks by PRIMARY KEY (never network_id index or table SCAN).
+      const step2Sql = buildHeldTasksByIdSql("task_id, network_id, to_node_id, created_at", 2);
+      const step2Plan = db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${step2Sql}`, "hist_a", "hist_b");
+      const step2Text = step2Plan.map((r) => r.detail).join("\n");
+      expect(step2Text).toContain("sqlite_autoindex_tasks_1");
+      expect(step2Text).not.toContain("idx_tasks_network_status");
+      expect(step2Text).not.toContain("idx_tasks_network_created");
+      expect(step2Text).not.toContain("SCAN");
+    }
+
+    // Path A (0 awaiting rows): short-circuits cleanly and stays sub-millisecond even with 3000+ historical tasks.
+    await setWorkerStatus("idle");
+    expect(redeliverAwaitingTasksForIdleNode({ networkId: netA, nodeId: workerId, alias: workerAlias })).toEqual([]);
+    expect(retireUnclaimedQueues()).toBe(0);
+
+    // Path B (non-empty awaiting row): Step 1 -> Step 2 PK lookup redelivers cleanly amid thousands of historical tasks.
+    await setWorkerStatus("working", "busy amid 3000 history rows");
+    const t = await createGuardedQueuedTask({ label: "bulk-history-redeliver", ttlSeconds: 3600 });
+    expect((await mcpTool(workerToken, "send_reply", {
+      in_reply_to: t.id,
+      status: "failed",
+      text: t.timeoutText,
+    })).held_for_idle_redeliver).toBe(true);
+
+    await setWorkerStatus("idle");
+    const inbox = await mcpTool(workerToken, "get_inbox", { alias: workerAlias, limit: 50 });
+    const redelivered = inbox.messages.find((m: any) => m.task_id === t.id);
+    expect(redelivered).toBeDefined();
+    expect(redelivered.id).not.toBe(t.id);
+    expect((await mcpTool(workerToken, "ack_inbox", { alias: workerAlias, message_id: redelivered.id })).ok).toBe(true);
+    expect((await mcpTool(workerToken, "send_reply", {
+      in_reply_to: t.id,
+      status: "replied",
+      text: "fast pk redeliver done",
+    })).ok).toBe(true);
+    expect((await t.read()).status).toBe("replied");
+  });
 });

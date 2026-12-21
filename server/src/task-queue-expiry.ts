@@ -151,6 +151,13 @@ export function patrolPendingTaskExpiry(nowMs = Date.now()): PendingExpiryPatrol
   const freshSeconds = busyHeartbeatFreshSeconds();
 
   return db.transaction(() => {
+    // #6548 hotfix — probe the tiny partial index once instead of a per-row correlated
+    // NOT EXISTS subquery so patrolPendingTaskExpiry keeps its exact pre-0.9.11 SQLite plan.
+    const heldForIdleIds = new Set(
+      db.all<{ task_id: string }>(
+        "SELECT task_id FROM task_queue_receipts WHERE awaiting_idle_redeliver = 1 LIMIT 500",
+      ).map((r) => r.task_id),
+    );
     const candidates = db.all<PendingExpiryCandidate>(
       `SELECT task_id, network_id, from_name, from_node_id, to_name, to_node_id, content,
               status, created_at, expires_at, consumed_at, runtime_submitted_at, started_at, last_activity_at,
@@ -162,11 +169,7 @@ export function patrolPendingTaskExpiry(nowMs = Date.now()): PendingExpiryPatrol
           AND (consumed_at IS NULL OR consumed_at >= expires_at)
           AND (runtime_submitted_at IS NULL OR runtime_submitted_at >= expires_at)
           AND started_at IS NULL
-          AND last_activity_at IS NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM task_queue_receipts q
-             WHERE q.task_id = tasks.task_id AND q.awaiting_idle_redeliver = 1
-          )`,
+          AND last_activity_at IS NULL`,
       candidateCutoff,
     );
 
@@ -189,6 +192,7 @@ export function patrolPendingTaskExpiry(nowMs = Date.now()): PendingExpiryPatrol
     };
 
     for (const task of candidates) {
+      if (heldForIdleIds.size > 0 && heldForIdleIds.has(task.task_id)) continue;
       // (a) Belt-and-suspenders: never expire a task with execution evidence (including live memory stage).
       if (hasTaskExecutionEvidence(task, nowMs)) continue;
 

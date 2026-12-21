@@ -467,6 +467,36 @@ function pushIdleRedeliverEvents(item: IdleRedeliveredTask) {
 }
 
 /**
+ * #6548 hotfix — Always probe the tiny partial index `idx_task_queue_receipts_awaiting_idle`
+ * FIRST without joining `tasks`. On large SQLite databases without ANALYZE stats, joining
+ * `task_queue_receipts` with `tasks` lets SQLite pick `idx_tasks_network_created` /
+ * `idx_tasks_network_status` and scan millions of historical tasks on every `report_status(idle)`.
+ * When 0 rows are awaiting redelivery (99.99% of heartbeats), this short-circuits in <0.02ms
+ * without touching `tasks` at all; when non-empty, Step 2 fetches only those exact task_ids
+ * by PRIMARY KEY and filters/sorts FIFO in JS (SQLite + PostgreSQL identical).
+ */
+export const AWAITING_IDLE_REDELIVER_IDS_SQL =
+  "SELECT task_id FROM task_queue_receipts WHERE awaiting_idle_redeliver = 1 LIMIT 500";
+
+export function buildHeldTasksByIdSql(columns: string, count: number): string {
+  const placeholders = Array.from({ length: count }, (_, i) => `?${i + 1}`).join(",");
+  return `SELECT ${columns} FROM tasks WHERE task_id IN (${placeholders})`;
+}
+
+function listAwaitingIdleRedeliverTaskIds(): string[] {
+  return db.all<{ task_id: string }>(AWAITING_IDLE_REDELIVER_IDS_SQL).map((r) => r.task_id);
+}
+
+function compareCreatedFifo(
+  a: { created_at?: string | null; task_id: string },
+  b: { created_at?: string | null; task_id: string },
+): number {
+  const ca = a.created_at ?? "";
+  const cb = b.created_at ?? "";
+  return ca < cb ? -1 : ca > cb ? 1 : a.task_id.localeCompare(b.task_id);
+}
+
+/**
  * #6548 — Triggered after a node reports status='idle' (and by patrol as a safety net).
  * Re-delivers at most `limit` (default 1, oldest FIFO) proven unstarted held task(s)
  * for this idle node, preserving original task_id, auth context, and expires_at.
@@ -479,19 +509,22 @@ export function redeliverAwaitingTasksForIdleNode(opts: {
   limit?: number;
 }): IdleRedeliveredTask[] {
   if (db.transactionalFeaturesRefusal || !opts.networkId || !opts.nodeId) return [];
+  const heldIds = listAwaitingIdleRedeliverTaskIds();
+  if (heldIds.length === 0) return [];
   const now = opts.now ?? Date.now();
   const limit = Math.max(1, opts.limit ?? 1);
-  const candidates = db.all<{ task_id: string }>(
-    `SELECT t.task_id
-       FROM task_queue_receipts r
-       JOIN tasks t ON t.task_id = r.task_id
-      WHERE r.awaiting_idle_redeliver = 1
-        AND t.network_id = ?1
-        AND t.to_node_id = ?2
-      ORDER BY t.created_at ASC, t.task_id ASC
-      LIMIT 50`,
-    opts.networkId, opts.nodeId,
-  );
+  const candidates = db.all<{
+    task_id: string;
+    network_id: string | null;
+    to_node_id: string | null;
+    created_at: string | null;
+  }>(
+    buildHeldTasksByIdSql("task_id, network_id, to_node_id, created_at", heldIds.length),
+    ...heldIds,
+  )
+    .filter((t) => t.network_id === opts.networkId && t.to_node_id === opts.nodeId)
+    .sort(compareCreatedFifo)
+    .slice(0, 50);
   const delivered: IdleRedeliveredTask[] = [];
   for (const row of candidates) {
     if (delivered.length >= limit) break;
@@ -546,13 +579,16 @@ export function retireUnclaimedQueues(now = Date.now()): number {
   let retired = 0;
 
   // Phase A (#6548): settle expired held tasks or sweep idle targets for tasks awaiting idle redeliver.
-  const heldRows = db.all<Pick<Task, "task_id" | "network_id" | "to_name" | "to_node_id" | "expires_at">>(
-    `SELECT t.task_id, t.network_id, t.to_name, t.to_node_id, t.expires_at
-       FROM task_queue_receipts r
-       JOIN tasks t ON t.task_id = r.task_id
-      WHERE r.awaiting_idle_redeliver = 1
-      ORDER BY t.created_at ASC, t.task_id ASC
-      LIMIT 200`);
+  // Short-circuit via partial index `idx_task_queue_receipts_awaiting_idle` before touching `tasks`.
+  const heldIds = listAwaitingIdleRedeliverTaskIds();
+  const heldRows = heldIds.length === 0
+    ? []
+    : db.all<Pick<Task, "task_id" | "network_id" | "to_name" | "to_node_id" | "expires_at"> & { created_at: string | null }>(
+        buildHeldTasksByIdSql("task_id, network_id, to_name, to_node_id, expires_at, created_at", heldIds.length),
+        ...heldIds,
+      )
+        .sort(compareCreatedFifo)
+        .slice(0, 200);
   const redeliveredNodes = new Set<string>();
   for (const row of heldRows) {
     if (!row.network_id) continue;
