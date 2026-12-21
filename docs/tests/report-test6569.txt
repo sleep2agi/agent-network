@@ -1,0 +1,42 @@
+ANet 6569 — opt-in Grok Voice (Hub)
+
+Keep using the Hub's existing listener, human authentication and Provider vault.
+No microphone, WebSocket proxy, node permission or new environment variable on the Hub.
+On first boot the additive network_grok_voice table is empty. The asr/tts table
+and its channel constraint are unchanged. Older clients use their usual settings.
+
+To enable on a reviewed Hub build, register the official https://api.grok.com/v1
+as an OpenAI-compatible Provider (Chat Completions or Responses) with the team's
+own Grok key and list grok-voice-3.0 or grok-voice-latest. In the client voice
+models editor, a network administrator selects the Provider, model and audience.
+Start with administrators or a test member. Granting access can incur charges.
+Separate networks require separate grants. Do not put the key in the client,
+node config, command line, logs, a query string, or the Git repository.
+
+GET /api/voice/models returns grok_voice_v1 and eligible sources to administrators.
+PUT saves or pauses channel grok against a specific revision. The member sees
+speech.grok in GET /api/voice/config. POST /api/voice/models accepts only channel
+and revision for this channel. The Hub asks the configured official origin for
+a 60 s client secret only on that explicit POST, up to 3 requests per minute per
+member and network. No retry. HTTPS request and response are not cached.
+https://docs.grok.com/developers/model-capabilities/audio/ephemeral-tokens
+
+The bearer is for direct client speech-to-speech access. The Hub never brokers
+audio. A bearer is not a Hub session and cannot authorize ANet tasks. Pausing or
+rotating revokes future requests including those still waiting for a response.
+Expiry limits authentication. It does not end or cap the bill on a live socket.
+To roll back, end calls, pause access, return to the previous reviewed Hub
+build and confirm legacy ASR/TTS. Retain SQLite (including the Provider vault)
+and the separately protected vault key for disaster recovery. On a clean install
+without a backup re-register the Provider and grant. No client secret is restored.
+
+Verification with isolated Bun 1.3.14 Docker containers, --network none,
+read-only source and disposable /tmp, one suite per process in server/:
+  bun test src/voice-asr-http.test.ts                    6 passed
+  bun test src/voice-doubao-tts-http.test.ts              5 passed
+  bun test src/voice-task-http.test.ts                    3 passed
+  bun test src/shared/probe-host-allowlist-drift.test.ts  6 passed
+Real loopback Hub, SQLite, roles and vault. The paid external POST is replaced
+at the transport interface. Checks include source/model restrictions, human
+access, HTTP cache headers, expiry, overlapping requests, malformed responses,
+no long-lived key in responses, pause and rotation in flight. No live xAI call.

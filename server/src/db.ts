@@ -3044,6 +3044,14 @@ db.exec(`CREATE TABLE IF NOT EXISTS network_voice_models (
   PRIMARY KEY(network_id, channel)
 )`);
 
+// Keep the deployed asr/tts channel CHECK intact on upgrade and rollback.
+// One opt-in realtime binding per network. Never store client secrets here.
+db.exec(`CREATE TABLE IF NOT EXISTS network_grok_voice (
+  network_id TEXT PRIMARY KEY,
+  revision TEXT NOT NULL,
+  settings TEXT NOT NULL
+)`);
+
 // External storage relay config (ModelScope / Aliyun OSS / AWS S3).
 // Encrypted at rest via vault.ts (AES-256-GCM) in a dedicated table isolated from
 // node-facing network_secrets. Appended at EOF so earlier line anchors stay fixed.

@@ -85,6 +85,27 @@ const send: SpeechPost = async (url, headers, body, signal, limit) => {
   });
 };
 
+export const GROK_BASE = "https://api.grok.com/v1";
+export const isGrokVoice = (model: string) => model === "grok-voice-3.0" || model === "grok-voice-latest";
+
+// https://docs.grok.com/developers/model-capabilities/audio/ephemeral-tokens
+// The long-lived key goes only to the fixed origin registered by the admin.
+// Never interpret an upstream error body as a token or relay its text.
+export async function mintGrokVoice(source: SpeechSource, signal: AbortSignal, post: SpeechPost = send) {
+  if (source.base !== GROK_BASE || !source.key || source.doubao) throw new SpeechError("invalid_model");
+  const res = await post(new URL(GROK_BASE + "/realtime/client_secrets"),
+    { Authorization: "Bearer " + source.key, "Content-Type": "application/json" },
+    Buffer.from(JSON.stringify({ expires_after: { seconds: 60 } })), signal, 16 * 1024);
+  if (res.status !== 200 || !/^application\/json(?:;|$)/i.test(res.type)) throw new SpeechError("provider_unavailable", 502);
+  const { value, expires_at } = JSON.parse(res.data.toString());
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof value !== "string" || !/^[a-zA-Z0-9_.~-]{16,8192}$/.test(value) || value.includes(source.key) ||
+      !Number.isSafeInteger(expires_at) || expires_at <= now || expires_at > now + 90) {
+    throw new SpeechError("invalid_response", 502);
+  }
+  return { client_secret: value, expires_at };
+}
+
 function wavBytes(raw: unknown) {
   if (typeof raw !== "string" || raw.length > 2_700_000) throw new SpeechError("bad_audio");
   const b = Buffer.from(raw, "base64");

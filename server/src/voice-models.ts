@@ -10,11 +10,11 @@ import { vaultGet, vaultGetMeta } from "./vault.js";
 import { readNetworkVoiceConfig, readNetworkVoiceCredentials, saveNetworkVoiceConfig } from "./voice-asr.js";
 import {
   DEFAULT_DOUBAO_TTS_VOICE, DOUBAO_FLASH, DOUBAO_TTS_RESOURCE_V2, readSpeechInput, runSpeech,
-  SpeechError, type SpeechPost, type SpeechSource,
+  GROK_BASE, isGrokVoice, mintGrokVoice, SpeechError, type SpeechPost, type SpeechSource,
 } from "./voice-upstream.js";
 
 export const voiceModelsPath = "/api/voice/models";
-type Channel = "asr" | "tts";
+type Channel = "asr" | "tts" | "grok";
 type Caller = { networkId: string; userId: string };
 type Settings = {
   source: string; source_revision: string; model: string; voice: string;
@@ -39,8 +39,10 @@ function members(network: string) {
 }
 
 function binding(network: string, channel: Channel): Binding | null {
-  const row = db.get<{ revision: string; settings: string }>(
-    "SELECT revision,settings FROM network_voice_models WHERE network_id=?1 AND channel=?2", network, channel);
+  type Row = { revision: string; settings: string };
+  const row = channel === "grok"
+    ? db.get<Row>("SELECT revision,settings FROM network_grok_voice WHERE network_id=?1", network)
+    : db.get<Row>("SELECT revision,settings FROM network_voice_models WHERE network_id=?1 AND channel=?2", network, channel);
   return row ? { ...JSON.parse(row.settings), revision: row.revision } : null;
 }
 
@@ -87,8 +89,14 @@ function sources(network: string, only?: string): Source[] {
   return result;
 }
 
-function match(network: string, b: Settings) {
-  return sources(network, b.source).find(s => s.id === b.source && s.revision === b.source_revision && s.models.includes(b.model));
+function supports(s: Source, b: Settings, channel: Channel) {
+  if (channel === "grok" && (s.base !== GROK_BASE || !isGrokVoice(b.model))) return false;
+  if (channel !== "grok" && new URL(s.base).hostname === "api.grok.com") return false;
+  return s.id === b.source && s.revision === b.source_revision && s.models.includes(b.model);
+}
+
+function match(network: string, b: Settings, channel: Channel) {
+  return sources(network, b.source).find(s => supports(s, b, channel));
 }
 
 function allowed(caller: Caller, b: Binding) {
@@ -101,11 +109,11 @@ export function speechStatus(caller: Caller) {
     const b = binding(caller.networkId, channel);
     if (!b) return null;
     if (!b.enabled || !allowed(caller, b)) return { available: false };
-    const source = match(caller.networkId, b);
+    const source = match(caller.networkId, b, channel);
     if (!source) return { available: false };
     return { available: true, revision: b.revision, model: b.model, label: source.label, host: new URL(source.base).hostname };
   }
-  return { asr: status("asr"), tts: status("tts") };
+  return { asr: status("asr"), tts: status("tts"), grok: status("grok") };
 }
 
 function panel(caller: Caller) {
@@ -117,13 +125,18 @@ function panel(caller: Caller) {
   const setting = (channel: Channel) => {
     const b = binding(net, channel);
     if (!b) return null;
-    const ready = available.some(s => s.id === b.source && s.revision === b.source_revision && s.models.includes(b.model));
+    const ready = available.some(s => supports(s, b, channel));
     return { ...b, ready, user_ids: b.user_ids.filter(id => live.has(id)) };
   };
   const legacy = readNetworkVoiceConfig(net, true);
+  const describe = ({ id, label, revision, models, base }: Source) =>
+    ({ id, label, revision, models, host: new URL(base).hostname });
   return { ok: true, network_id: net, asr: setting("asr"), tts: setting("tts"), members: people,
+    grok_voice_v1: true, grok: setting("grok"),
+    grok_sources: available.filter(s => s.base === GROK_BASE)
+      .map(s => describe({ ...s, models: s.models.filter(isGrokVoice) })).filter(s => s.models.length),
     direct: legacy.enabled && !binding(net, "asr"), doubao_configured: legacy.configured, doubao_revision: String(legacy.updated_at ?? ""),
-    sources: available.map(({ id, label, revision, models, base }) => ({ id, label, revision, models, host: new URL(base).hostname })) };
+    sources: available.filter(s => new URL(s.base).hostname !== "api.grok.com").map(describe) };
 }
 
 function settings(caller: Caller, channel: Channel, body: Body): Settings {
@@ -137,6 +150,7 @@ function settings(caller: Caller, channel: Channel, body: Body): Settings {
     if (ids.some(id => !eligible.has(id))) throw new SpeechError("invalid_audience");
   }
   if (typeof source !== "string" || !safeName(model)) throw new SpeechError("invalid_model");
+  if (channel === "grok" && (source === "doubao" || !isGrokVoice(model))) throw new SpeechError("invalid_model");
   if (source === "doubao" && channel === "asr" && (model === DOUBAO_TTS_RESOURCE_V2 || model === "seed-tts-1.0")) {
     throw new SpeechError("invalid_model");
   }
@@ -159,7 +173,7 @@ function settings(caller: Caller, channel: Channel, body: Body): Settings {
   if (typeof revision !== "string") throw stale();
   const next: Settings = { source, source_revision: revision, model, voice: channel === "tts" ? String(resolvedVoice) : "",
     enabled: true, audience, user_ids: Array.from(new Set<string>(ids)) };
-  if (!match(net, next)) throw stale();
+  if (!match(net, next, channel)) throw stale();
   return next;
 }
 
@@ -175,7 +189,11 @@ function save(caller: Caller, channel: Channel, body: Body) {
       next = { ...rest, enabled: false };
     } else if (body.action === "enable") next = settings(caller, channel, body);
     else throw new SpeechError("invalid_action");
-    db.run("INSERT INTO network_voice_models (network_id,channel,revision,settings) VALUES (?1,?2,?3,?4) " +
+    if (channel === "grok") {
+      db.run("INSERT INTO network_grok_voice (network_id,revision,settings) VALUES (?1,?2,?3) " +
+        "ON CONFLICT(network_id) DO UPDATE SET revision=excluded.revision,settings=excluded.settings",
+        [net, randomUUID(), JSON.stringify(next)]);
+    } else db.run("INSERT INTO network_voice_models (network_id,channel,revision,settings) VALUES (?1,?2,?3,?4) " +
       "ON CONFLICT(network_id,channel) DO UPDATE SET revision=excluded.revision,settings=excluded.settings",
       [net, channel, randomUUID(), JSON.stringify(next)]);
     logAudit(caller.userId, null, "voice_model." + body.action, "network_voice", net,
@@ -188,7 +206,7 @@ function requireBinding(caller: Caller, channel: Channel, revision: unknown) {
   const b = binding(caller.networkId, channel);
   if (!b || !b.enabled || !allowed(caller, b)) throw forbidden();
   if (b.revision !== revision) throw stale();
-  const source = match(caller.networkId, b);
+  const source = match(caller.networkId, b, channel);
   if (!source) throw stale();
   return { b, source };
 }
@@ -207,12 +225,12 @@ function credentials(network: string, source: Source): SpeechSource {
 // Don't allow double taps or retries to generate unbounded billable requests.
 const quotas = new Map<string, { count: number; until: number; active: boolean }>();
 let inflight = 0;
-function reserve({ networkId, userId }: Caller) {
+function reserve({ networkId, userId }: Caller, realtime: boolean) {
   const now = Date.now();
   for (const [key, state] of quotas) if (state.until <= now && !state.active) quotas.delete(key);
-  const key = JSON.stringify([networkId, userId]);
+  const key = JSON.stringify([networkId, userId, realtime]);
   const entry = quotas.get(key) ?? { count: 0, until: now + 60_000, active: false };
-  if (entry.active || entry.count >= 20 || inflight >= 12) throw new SpeechError("rate_limited", 429);
+  if (entry.active || entry.count >= (realtime ? 3 : 20) || inflight >= 12) throw new SpeechError("rate_limited", 429);
   quotas.set(key, entry);
   entry.active = true;
   entry.count++;
@@ -233,17 +251,24 @@ export async function handleVoiceModels(req: Request, caller: Caller, post?: Spe
     if (!writing && req.method !== "POST") throw new SpeechError("method_not_allowed", 405);
     const body = await readSpeechInput(req, writing ? 128 * 1024 : 2_710_000);
     const { channel, revision } = body;
-    if (channel !== "asr" && channel !== "tts") throw new SpeechError("invalid_channel");
+    if (channel !== "asr" && channel !== "tts" && channel !== "grok") throw new SpeechError("invalid_channel");
+    if (channel === "grok") {
+      const allowedKeys = writing ? ["channel", "revision", "action", "source", "source_revision", "model", "audience", "user_ids"]
+        : ["channel", "revision"];
+      if (Object.keys(body).some(key => !allowedKeys.includes(key))) throw new SpeechError("invalid_input");
+    }
     if (writing) return json(save(caller, channel, body));
     if (Object.keys(body).some(key => !["channel", "revision", channel === "asr" ? "audio" : "text"].includes(key))) {
       throw new SpeechError("invalid_input");
     }
     const { b, source } = requireBinding(caller, channel, revision);
-    const release = reserve(caller);
+    const release = reserve(caller, channel === "grok");
     try {
       const signal = AbortSignal.any([req.signal, AbortSignal.timeout(25_000)]);
       signal.throwIfAborted();
-      const result = await runSpeech(credentials(caller.networkId, source), b, channel, body, signal, post);
+      const credential = credentials(caller.networkId, source);
+      const result = channel === "grok" ? await mintGrokVoice(credential, signal, post)
+        : await runSpeech(credential, b, channel, body, signal, post);
       signal.throwIfAborted();
       // A grant, key or Provider may have changed while waiting for audio.
       requireBinding(caller, channel, revision);

@@ -106,6 +106,7 @@ describe("RFC-028 P1 — hub/daemon probe-host-allowlist drift guard", () => {
     expect([...hubGlobal].sort()).toEqual([
       "^api\\.anthropic\\.com$",
       "^api\\.deepseek\\.com$",
+      "^api\\.grok\\.com$",
       "^api\\.minimax\\.chat$",
       "^api\\.minimax\\.cn$",
       "^api\\.minimax\\.io$",
