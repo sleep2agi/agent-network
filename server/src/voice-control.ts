@@ -7,6 +7,39 @@ import { getUserNetworkRole } from "./auth.js";
 import { readSessionControlBody, readSessionControlCredential, isHumanCredential, resolveSessionControlNodeCaller } from "./node-session-control.js";
 import { pushEvent } from "./push.js";
 
+// #6563 — Zero-node-upgrade live voice-call oral-confirmation protocol.
+// Projected only into `get_inbox` delivery for authenticated voice-call tasks
+// (`auth_origin === "user" && voice_call === true`), while `tasks.content` and
+// `inbox.content` in DB stay 100% pure user speech for `/api/tasks` & chat UI.
+export const VOICE_CALL_PROTOCOL_HEADER = "[实时语音通话模式]";
+export const VOICE_CALL_PROTOCOL_END = "[/实时语音通话模式]";
+export const VOICE_CALL_PROTOCOL_BLOCK =
+  `${VOICE_CALL_PROTOCOL_HEADER}\n` +
+  `用户正在实时语音通话中等待口语播报：\n` +
+  `1. 请在 1-3 秒内优先用自然口语直接回复（前 1-3 句 ≤120 字），不要使用 Markdown、代码块、列表符号或链接。\n` +
+  `2. 涉及耗时命令、改代码、发版、删除或派单前，先用 1 句简短口语向用户确认（如“需要我先查一下再改吗？”），未确认前不要直接跑长命令。\n` +
+  `3. 用户口头确认后，先给一句简短口语应答（如“好的，我马上查”），再执行操作。\n` +
+  `${VOICE_CALL_PROTOCOL_END}`;
+const VOICE_CALL_PROTOCOL_PREFIX = `${VOICE_CALL_PROTOCOL_BLOCK}\n\n`;
+
+export function isAuthenticatedVoiceCallMeta(meta: unknown): boolean {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+  const record = meta as Record<string, unknown>;
+  return record.auth_origin === "user" && record.voice_call === true;
+}
+
+export function formatVoiceCallInboxContent(content: string, meta: unknown): string {
+  if (!isAuthenticatedVoiceCallMeta(meta)) return content;
+  if (content.startsWith(VOICE_CALL_PROTOCOL_PREFIX)) return content;
+  return `${VOICE_CALL_PROTOCOL_PREFIX}${content}`;
+}
+
+export function stripVoiceCallProtocol(text: string): string {
+  return text.startsWith(VOICE_CALL_PROTOCOL_PREFIX)
+    ? text.slice(VOICE_CALL_PROTOCOL_PREFIX.length)
+    : text;
+}
+
 const ID = /^[\w.:-]{1,200}$/;
 const valid = (v: unknown): v is string => typeof v === "string" && ID.test(v);
 const response = (status: number, result: string) =>

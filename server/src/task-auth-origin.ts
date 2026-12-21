@@ -15,7 +15,11 @@ export function stampTaskAuthOrigin(
   opts?: TaskAuthStampOptions,
 ): unknown {
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) return meta;
-  const { sender_is_node_owner: _spoofedOwner, ...rest } = meta as Record<string, unknown>;
+  const {
+    sender_is_node_owner: _spoofedOwner,
+    voice_call: _spoofedVoiceCall,
+    ...rest
+  } = meta as Record<string, unknown>;
   return {
     ...rest,
     auth_origin: origin,
