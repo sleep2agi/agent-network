@@ -196,6 +196,7 @@ import { pollPacer } from "./poll-pacing.js";
 import { neverConsumedExpiryCounters, neverConsumeGate, persistentNeverConsumedExpiries } from "./expiry-counters.js";
 import { auditDepartment, createDepartment, deleteDepartment, listDepartments, setAgentDepartment, updateDepartment } from "./departments.js";
 import { decideParentInference, noteInferAccepted, noteInferRejected } from "./parent-infer.js";
+import { formatVoiceCallInboxContent, stripVoiceCallProtocol } from "./voice-control.js";
 
 function ts(): string {
   return new Date().toTimeString().slice(0, 8);
@@ -1414,7 +1415,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // keep tools/list small and ignore bad telemetry without failing a heartbeat.
       sse_retry: z.unknown().optional(),
     },
-    async ({ resume_id, alias, status, task, task_id: activeTaskId, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, sse_retry: sseRetry, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
+    async ({ resume_id, alias, status, task: rawTask, task_id: activeTaskId, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, sse_retry: sseRetry, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
+      // #6563 — strip injected live voice-call protocol before storing
+      // `sessions.task` preview or matching `tasks.content` to mark running.
+      const task = rawTask == null ? undefined : stripVoiceCallProtocol(rawTask);
       const effectiveNetId = getNetworkId(netId);
       const sessionNetId = effectiveNetId ?? "default";
       if (!callerTokenIsNetwork || !enforceNetworkId) {
@@ -2059,6 +2063,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
       const INBOX_PRIORITY_RANK_SQL = "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END";
       const INBOX_FIFO_COL = "rowid";
+      const mapInboxRow = (row: any) => {
+        const { late, _priority_rank, _fifo_id, ...rest } = row;
+        const isLate = late === 1 || late === true;
+        const meta = parseMetaJson(row.meta_json);
+        const content = row.type === "task" && typeof rest.content === "string"
+          ? formatVoiceCallInboxContent(rest.content, meta)
+          : rest.content;
+        return { ...rest, content, ...(isLate ? { late: true } : {}), meta };
+      };
 
       if (hasMessageId) {
         if (!targetMessageId || targetMessageId.length > 200) {
@@ -2074,11 +2087,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
            FROM inbox WHERE session_name = ?1 AND acked = 0`;
         directSql = appendInboxFilters(directSql, directParams, true);
         directSql += ` ORDER BY created_at DESC, ${INBOX_FIFO_COL} DESC LIMIT 1`;
-        const directRows = db.all(directSql, ...directParams).map((row: any) => {
-          const { late, ...rest } = row;
-          const isLate = late === 1 || late === true;
-          return { ...rest, ...(isLate ? { late: true } : {}), meta: parseMetaJson(row.meta_json) };
-        });
+        const directRows = db.all(directSql, ...directParams).map(mapInboxRow);
         console.log(`[${ts()}] ${alias} → get_inbox: ${directRows.length} pending messages`);
         return {
           content: [{ type: "text" as const, text: JSON.stringify({ ok: true, messages: markProtectedDeliveries(directRows), total_pending: directRows.length, has_more: false, next_cursor: null }) }],
@@ -2091,12 +2100,6 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const rows0 = db.get<{ cnt: number }>(countSql, ...countParams);
       const totalPending = Number(rows0?.cnt ?? 0);
       console.log(`[${ts()}] ${alias} → get_inbox: ${totalPending} pending messages`);
-
-      const mapInboxRow = (row: any) => {
-        const { late, _priority_rank, _fifo_id, ...rest } = row;
-        const isLate = late === 1 || late === true;
-        return { ...rest, ...(isLate ? { late: true } : {}), meta: parseMetaJson(row.meta_json) };
-      };
 
       if (isHumanFirst) {
         const scanParams: any[] = [alias];

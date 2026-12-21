@@ -124,3 +124,160 @@ test("a bound, live task accepts one matching worker acknowledgement, never a ge
     expect(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM inbox WHERE content=?1", control.text)?.n).toBe(0);
   } finally { await reader.cancel().catch(() => {}); }
 });
+
+test("voice tasks jump ahead of scheduler/normal queues and inject oral protocol only in get_inbox while keeping tasks/messages pure", async () => {
+  const { db } = await import("./db.js");
+  const { VOICE_CALL_PROTOCOL_BLOCK, VOICE_CALL_PROTOCOL_HEADER } = await import("./voice-control.js");
+
+  // Clean out earlier tests' pending inbox rows for this alias so ordering assertions are deterministic.
+  db.run("UPDATE inbox SET acked = 1 WHERE session_name = ?1", [alias]);
+
+  async function callMcp(token: string, name: string, args: Record<string, unknown>) {
+    const res = await post(token, "/mcp", {
+      jsonrpc: "2.0",
+      id: Math.floor(Math.random() * 100000),
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    const text = await res.text();
+    const dataLine = text.split("\n").find((l) => l.startsWith("data: "));
+    const payload = JSON.parse(dataLine ? dataLine.slice(6) : text);
+    return JSON.parse(payload.result.content[0].text);
+  }
+
+  // 1. Seed pending scheduler (normal + high), ordinary normal dashboard chat, low task, and spoofed voice_call attempt.
+  const schedNormalId = "sched_normal_6563";
+  const schedHighId = "sched_high_6563";
+  db.run(
+    `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, from_session, requires_response, network_id, meta_json, created_at)
+     VALUES (?1, ?1, ?2, ?3, 'task', 'normal', '定时巡检（normal）', 'scheduler', 'reply', ?4, NULL, '2026-01-01 00:00:01')`,
+    [schedNormalId, alias, nodeId, net],
+  );
+  db.run(
+    `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, from_session, requires_response, network_id, meta_json, created_at)
+     VALUES (?1, ?1, ?2, ?3, 'task', 'high', '定时巡检（high）', 'scheduler', 'reply', ?4, NULL, '2026-01-01 00:00:02')`,
+    [schedHighId, alias, nodeId, net],
+  );
+
+  const normalChat = await post(account, "/api/task", {
+    alias,
+    network_id: net,
+    priority: "normal",
+    task: "普通聊天任务",
+    meta: { source: "dashboard-chat", client_request_id: "dreq_00000000000000000000000000000001" },
+  });
+  expect(normalChat.status).toBe(200);
+  const normalChatId = (await normalChat.json() as any).task_id;
+
+  const spoofed = await post(account, "/api/task", {
+    alias,
+    network_id: net,
+    priority: "low",
+    task: "尝试伪造语音标记",
+    meta: { source: "dashboard-chat", client_request_id: "dreq_00000000000000000000000000000002", voice_call: true },
+  });
+  expect(spoofed.status).toBe(200);
+  const spoofedId = (await spoofed.json() as any).task_id;
+
+  // Voice endpoint rejects explicit low priority downgrade.
+  expect((await send({ priority: "low", task: "不允许降级", meta: { ...meta, client_request_id: "dreq_00000000000000000000000000000003" } })).status).toBe(400);
+
+  // 2. Dispatch live voice-call task (omitting priority to mirror existing 0.2.760/0.2.761 clients).
+  const spokenText = "帮我看一下服务有没有异常";
+  const voiceReqId = "dreq_00000000000000000000000000006563";
+  const voiceRes = await send({ task: spokenText, meta: { ...meta, client_request_id: voiceReqId } });
+  expect(voiceRes.status).toBe(200);
+  const voiceTaskId = voiceRes.data.task_id as string;
+
+  // Idempotent replay works with both omitted priority and explicit high priority.
+  const replayDefault = await send({ task: spokenText, meta: { ...meta, client_request_id: voiceReqId } });
+  expect(replayDefault.status).toBe(200);
+  expect(replayDefault.data.task_id).toBe(voiceTaskId);
+  expect(replayDefault.data.idempotent_replay).toBe(true);
+  const replayHigh = await send({ priority: "high", task: spokenText, meta: { ...meta, client_request_id: voiceReqId } });
+  expect(replayHigh.status).toBe(200);
+  expect(replayHigh.data.task_id).toBe(voiceTaskId);
+
+  // 3. Verify human_first get_inbox (used by agent-node): voice task is #0 ahead of scheduler (even high!), normal chat, and low task.
+  const humanInbox = await callMcp(agent, "get_inbox", { alias, limit: 10, human_first: true });
+  expect(humanInbox.ok).toBe(true);
+  expect(humanInbox.messages[0].id).toBe(voiceTaskId);
+  expect(humanInbox.messages[0].priority).toBe("high");
+  expect(humanInbox.messages[0].meta?.voice_call).toBe(true);
+  expect(humanInbox.messages[0].content).toBe(`${VOICE_CALL_PROTOCOL_BLOCK}\n\n${spokenText}`);
+  expect(humanInbox.messages.map((m: any) => m.id).indexOf(voiceTaskId))
+    .toBeLessThan(humanInbox.messages.map((m: any) => m.id).indexOf(schedHighId));
+  expect(humanInbox.messages.map((m: any) => m.id).indexOf(voiceTaskId))
+    .toBeLessThan(humanInbox.messages.map((m: any) => m.id).indexOf(schedNormalId));
+  expect(humanInbox.messages.map((m: any) => m.id).indexOf(voiceTaskId))
+    .toBeLessThan(humanInbox.messages.map((m: any) => m.id).indexOf(normalChatId));
+
+  // Non-voice / spoofed tasks must NOT receive voice_call flag or oral protocol.
+  const spoofedRow = humanInbox.messages.find((m: any) => m.id === spoofedId);
+  expect(spoofedRow?.meta?.voice_call).toBeUndefined();
+  expect(spoofedRow?.content).toBe("尝试伪造语音标记");
+
+  // Plain get_inbox: voice task (high) jumps ahead of scheduler (normal), normal chat, and low task.
+  const plainInbox = await callMcp(agent, "get_inbox", { alias, limit: 10 });
+  const plainIds = plainInbox.messages.map((m: any) => m.id);
+  expect(plainIds.indexOf(voiceTaskId)).toBeLessThan(plainIds.indexOf(schedNormalId));
+  expect(plainIds.indexOf(voiceTaskId)).toBeLessThan(plainIds.indexOf(normalChatId));
+  expect(plainIds.indexOf(voiceTaskId)).toBeLessThan(plainIds.indexOf(spoofedId));
+  const plainVoice = plainInbox.messages.find((m: any) => m.id === voiceTaskId);
+  expect(plainVoice.content).toBe(`${VOICE_CALL_PROTOCOL_BLOCK}\n\n${spokenText}`);
+  expect(plainVoice.meta?.voice_call).toBe(true);
+
+  // Direct message_id get_inbox also injects the oral protocol.
+  const directInbox = await callMcp(agent, "get_inbox", { alias, message_id: voiceTaskId });
+  expect(directInbox.messages).toHaveLength(1);
+  expect(directInbox.messages[0].content).toBe(`${VOICE_CALL_PROTOCOL_BLOCK}\n\n${spokenText}`);
+  expect(directInbox.messages[0].meta?.voice_call).toBe(true);
+
+  // 4. Verify REST /api/tasks/:id, /api/tasks, and /api/messages stay 100% pure user speech (no protocol leak into chat bubbles).
+  const taskDetailRes = await fetch(`${base}/api/tasks/${voiceTaskId}`, { headers: { Authorization: "Bearer " + account } });
+  expect(taskDetailRes.status).toBe(200);
+  const taskDetail = await taskDetailRes.json() as any;
+  expect(taskDetail.task.content).toBe(spokenText);
+  expect(taskDetail.task.priority).toBe("high");
+  expect(taskDetail.task.content).not.toContain(VOICE_CALL_PROTOCOL_HEADER);
+
+  const tasksListRes = await fetch(`${base}/api/tasks?to=${encodeURIComponent(alias)}&network_id=${encodeURIComponent(net)}`, {
+    headers: { Authorization: "Bearer " + account },
+  });
+  expect(tasksListRes.status).toBe(200);
+  const listedVoice = ((await tasksListRes.json() as any).tasks as any[]).find((t) => t.task_id === voiceTaskId);
+  expect(listedVoice.content).toBe(spokenText);
+  expect(listedVoice.priority).toBe("high");
+
+  const messagesRes = await fetch(`${base}/api/messages?alias=${encodeURIComponent(alias)}&since=2020-01-01%2000:00:00`, {
+    headers: { Authorization: "Bearer " + account },
+  });
+  expect(messagesRes.status).toBe(200);
+  const listedMsg = ((await messagesRes.json() as any).messages as any[]).find((m) => m.id === voiceTaskId);
+  expect(listedMsg.content).toBe(spokenText);
+  expect(listedMsg.content).not.toContain(VOICE_CALL_PROTOCOL_HEADER);
+
+  // 5. Simulate unmodified agent-node@2.5.6 calling report_status(working) with the wrapped inbox content:
+  // Hub strips the protocol so tasks.status transitions to 'running' and sessions.task shows pure user speech.
+  const workingReport = await callMcp(agent, "report_status", {
+    alias,
+    node_id: nodeId,
+    resume_id: "sdk-" + nodeId,
+    status: "working",
+    task: humanInbox.messages[0].content,
+    task_id: voiceTaskId,
+    network_id: net,
+  });
+  expect(workingReport.ok).toBe(true);
+  const updatedTask = db.get<{ status: string; started_at: string | null }>(
+    "SELECT status, started_at FROM tasks WHERE task_id = ?1",
+    [voiceTaskId],
+  );
+  expect(updatedTask?.status).toBe("running");
+  expect(updatedTask?.started_at).toBeTruthy();
+  const sessionRow = db.get<{ task: string | null }>(
+    "SELECT task FROM sessions WHERE alias = ?1 AND network_id = ?2",
+    [alias, net],
+  );
+  expect(sessionRow?.task).toBe(spokenText);
+});

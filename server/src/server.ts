@@ -8409,11 +8409,14 @@ return Bun.serve({
         }
         if (!body.network_id || typeof body.meta?.voice_target_id !== "string" || !body.meta.voice_target_id.trim() ||
             !/^dreq_[a-f0-9]{32}$/.test(clientRequestIdFromMeta(body.meta) ?? "") || body.force || body.attachments || body.parent_task_id ||
-            body.priority !== "normal" || body.task.length > 4000 || body.meta.source !== "dashboard-chat" ||
+            (body.priority !== "normal" && body.priority !== "high") || body.task.length > 4000 || body.meta.source !== "dashboard-chat" ||
             Object.keys(body.meta).some(k => !["source", "client_request_id", "voice_target_id"].includes(k))) {
           return reject(withCors(req, Response.json({ ok: false, error: "voice_binding_required" }, { status: 400 })));
         }
       }
+      // #6563 — Live voice-call tasks default to VIP `high` priority so they
+      // jump ahead of pending `scheduler` / `normal` / `low` inbox traffic.
+      const taskPriority = voiceTask ? "high" : body.priority;
       let taskNetId: string | null = null;
       if (restAuth?.networkId) {
         taskNetId = restAuth.networkId;
@@ -8592,7 +8595,10 @@ return Bun.serve({
           && Boolean(restAuth?.userId)
           && Boolean(targetOwnerRow?.owner_user_id)
           && restAuth?.userId === targetOwnerRow?.owner_user_id;
-      const metaJson = normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin, { senderIsNodeOwner }));
+      const baseMetaJson = normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin, { senderIsNodeOwner }));
+      const metaJson = voiceTask && authOrigin === "user" && baseMetaJson
+        ? normalizeMetaJson({ ...JSON.parse(baseMetaJson), voice_call: true })
+        : baseMetaJson;
 
       // Client-request-id idempotency, mirroring the MCP `send_task` tool
       // (tools.ts). The app/Dashboard mint one `meta.client_request_id` per
@@ -8616,7 +8622,7 @@ return Bun.serve({
         if (existing) {
           if (replacement && existing.to_node_id !== replacement.target) return changed();
           if (!idempotentTaskMatches(existing, {
-            fromName: fromSession, toName: targetAlias, priority: body.priority, content: body.task,
+            fromName: fromSession, toName: targetAlias, priority: taskPriority, content: body.task,
             networkId: taskNetId ?? null, metaJson,
           })) {
             console.log(`[/api/task] ${fromSession} → ${targetAlias}: REJECTED idempotency_conflict (key=request_id, task=${existing.task_id.slice(0, 13)})`);
@@ -8704,12 +8710,12 @@ return Bun.serve({
         db.run(
           `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, from_session, requires_response, network_id, meta_json)
            VALUES (?1, ?1, ?2, ?3, 'task', ?4, ?5, ?6, 'reply', ?7, ?8)`,
-          [id, targetAlias, targetNodeId, body.priority, body.task, fromSession, taskNetId, metaJson]
+          [id, targetAlias, targetNodeId, taskPriority, body.task, fromSession, taskNetId, metaJson]
         );
         db.run(
           `INSERT INTO tasks (task_id, from_node_id, from_name, to_node_id, to_name, priority, status, content, requires_response, created_at, delivered_at, expires_at, network_id, parent_task_id, meta_json)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'delivered', ?7, 'reply', datetime('now'), datetime('now'), datetime('now', ?8), ?9, ?10, ?11)`,
-          [id, fromNodeId, fromSession, targetNodeId, targetAlias, body.priority, body.task, `+${ttlSeconds} seconds`, taskNetId, body.parent_task_id ?? null, metaJson]
+          [id, fromNodeId, fromSession, targetNodeId, targetAlias, taskPriority, body.task, `+${ttlSeconds} seconds`, taskNetId, body.parent_task_id ?? null, metaJson]
         );
         // Touch session row so the dashboard reflects "task in flight"
         // immediately, without waiting for the agent's report_status to
@@ -8737,7 +8743,7 @@ return Bun.serve({
       if (taskNetId) { pendingSql += " AND network_id = ?2"; pendingParams.push(taskNetId); }
       const pending = db.get<{ cnt: number }>(pendingSql, ...pendingParams);
       if (target.state === "online") {
-        pushEvent(targetAlias, { type: "new_task", inbox_count: pending?.cnt ?? 1, priority: body.priority, from: fromSession, ...(canonical.renamed ? { renamed_from: body.alias } : {}) }, taskNetId);
+        pushEvent(targetAlias, { type: "new_task", inbox_count: pending?.cnt ?? 1, priority: taskPriority, from: fromSession, ...(canonical.renamed ? { renamed_from: body.alias } : {}) }, taskNetId);
       }
       // #461 network observer summary — unconditional (the task row
       // exists even when the target is offline/queued), metadata only.
@@ -8748,7 +8754,7 @@ return Bun.serve({
         from: fromSession,
         to: targetAlias,
         status: target.state === "online" ? "delivered" : "queued",
-        priority: body.priority,
+        priority: taskPriority,
         request_attachment_count: requestAttachmentCount,
         ...(requestAttachmentCount > 0 ? { attachment_source: "request" as const } : {}),
       });
