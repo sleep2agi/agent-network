@@ -113,6 +113,10 @@ export function recallTaskRecord(
         inboxParams.push(netId);
       }
       database.run(inboxSql, inboxParams);
+      database.run(
+        "UPDATE task_queue_receipts SET awaiting_idle_redeliver = 0 WHERE task_id = ?1 AND awaiting_idle_redeliver = 1",
+        [task.task_id],
+      );
       syncScheduledRunForTask(task.task_id, netId);
     }
     return updated.changes;
