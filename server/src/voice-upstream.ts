@@ -8,6 +8,13 @@ import { assertSecureTlsEnv, isForbiddenIp, rejectIfSecretLeaked, validateHubPro
 import type { DistributedVoiceCredentials } from "./voice-asr.js";
 
 export const DOUBAO_FLASH = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+export const DOUBAO_TTS_V3 = "https://openspeech.bytedance.com/api/v3/tts/unidirectional";
+export const DOUBAO_TTS_RESOURCE_V2 = "seed-tts-2.0";
+export const DOUBAO_TTS_RESOURCE_V1 = "volc.service_type.10029";
+export const DEFAULT_DOUBAO_TTS_VOICE = "zh_female_vv_uranus_bigtts";
+const MAX_TTS_BYTES = 6 * 1024 * 1024;
+const MAX_TTS_BASE64_LEN = 8_388_608;
+const DOUBAO_RESOURCE_FALLBACK_CODES = new Set(["45000000", "45000010", "45000030", "55000000"]);
 export class SpeechError extends Error {
   constructor(code: string, readonly status = 400) { super(code); }
 }
@@ -41,7 +48,7 @@ export async function readSpeechInput(req: Request, limit: number) {
 // Provider probe. Validate all addresses before sending any credentials.
 const send: SpeechPost = async (url, headers, body, signal, limit) => {
   assertSecureTlsEnv();
-  if (url.href !== DOUBAO_FLASH) validateHubProviderProbeBaseUrl(url.href);
+  if (url.href !== DOUBAO_FLASH && url.href !== DOUBAO_TTS_V3) validateHubProviderProbeBaseUrl(url.href);
   const addresses = await lookup(url.hostname, { all: true });
   if (!addresses.length || addresses.some(x => isForbiddenIp(x.address))) throw new SpeechError("provider_unavailable", 503);
   const addr = addresses.find(x => x.family === 4) ?? addresses[0];
@@ -90,6 +97,137 @@ function wavBytes(raw: unknown) {
   return b;
 }
 
+export function resolveDoubaoTtsResourceIds(model: string, speaker: string): string[] {
+  if (model === DOUBAO_TTS_RESOURCE_V2) return [DOUBAO_TTS_RESOURCE_V2];
+  if (model === "seed-tts-1.0" || model === DOUBAO_TTS_RESOURCE_V1) return [DOUBAO_TTS_RESOURCE_V1];
+  if (/_uranus_bigtts$/i.test(speaker)) return [DOUBAO_TTS_RESOURCE_V2];
+  if (/(?:_mars_bigtts|_moon_bigtts)$/i.test(speaker)) return [DOUBAO_TTS_RESOURCE_V1, DOUBAO_TTS_RESOURCE_V2];
+  return [DOUBAO_TTS_RESOURCE_V2, DOUBAO_TTS_RESOURCE_V1];
+}
+
+function validateMp3Response(b: Buffer, key: string, limit: number): { audio: string; mime: "audio/mpeg" } {
+  const validHeader = b.length >= 4 && (
+    b.subarray(0, 3).toString("ascii") === "ID3" ||
+    (b[0] === 0xff && (b[1] & 0xf0) === 0xf0)
+  );
+  if (!validHeader || b.length > limit || b.includes(key)) {
+    throw new SpeechError("invalid_response", 502);
+  }
+  const audio = b.toString("base64");
+  if (audio.length > MAX_TTS_BASE64_LEN || audio.includes(key)) {
+    throw new SpeechError("invalid_response", 502);
+  }
+  return { audio, mime: "audio/mpeg" };
+}
+
+function mapDoubaoTtsError(errorCode: string): SpeechError {
+  if (/^(?:429|45000292)/.test(errorCode)) return new SpeechError("rate_limited", 429);
+  if (/^(?:401|403)/.test(errorCode) || errorCode === "45000010") return new SpeechError("provider_auth", 502);
+  return new SpeechError("provider_failed", 502);
+}
+
+function parseDoubaoTtsJsonLines(data: Buffer, limit: number): { audio?: Buffer; errorCode?: string } {
+  const text = data.toString("utf8");
+  const lines = text.split(/\r?\n/);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let sawFrame = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim().replace(/^data:\s*/i, "");
+    if (!line || line === "[DONE]") continue;
+    let frame: unknown;
+    try {
+      frame = JSON.parse(line);
+    } catch {
+      throw new SpeechError("invalid_response", 502);
+    }
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
+      throw new SpeechError("invalid_response", 502);
+    }
+    sawFrame = true;
+    const rec = frame as Record<string, unknown>;
+    const code = rec.code;
+    if (code !== undefined && code !== 0 && code !== "0" && code !== 20000000 && code !== "20000000") {
+      return { errorCode: String(code) };
+    }
+    if (typeof rec.data === "string" && rec.data.length > 0) {
+      if (rec.data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(rec.data)) {
+        throw new SpeechError("invalid_response", 502);
+      }
+      const part = Buffer.from(rec.data, "base64");
+      total += part.length;
+      if (total > limit) throw new SpeechError("invalid_response", 502);
+      chunks.push(part);
+    }
+  }
+  if (!sawFrame || !chunks.length) throw new SpeechError("invalid_response", 502);
+  return { audio: Buffer.concat(chunks) };
+}
+
+async function runDoubaoTts(
+  doubao: DistributedVoiceCredentials,
+  key: string,
+  config: { model: string; voice: string },
+  text: string,
+  signal: AbortSignal,
+  post: SpeechPost,
+) {
+  const speaker = config.voice.trim() || DEFAULT_DOUBAO_TTS_VOICE;
+  const resourceIds = resolveDoubaoTtsResourceIds(config.model, speaker);
+  const url = new URL(DOUBAO_TTS_V3);
+  const body = Buffer.from(JSON.stringify({
+    user: { uid: "agent-network-app" },
+    req_params: {
+      text,
+      speaker,
+      audio_params: { format: "mp3", sample_rate: 24000 },
+    },
+  }));
+  for (let i = 0; i < resourceIds.length; i += 1) {
+    const resourceId = resourceIds[i];
+    const hasFallback = i + 1 < resourceIds.length;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Api-Resource-Id": resourceId,
+      "X-Api-Request-Id": randomUUID(),
+    };
+    if (doubao.auth_mode === "app-token") {
+      headers["X-Api-App-Id"] = doubao.app_id;
+      headers["X-Api-App-Key"] = doubao.app_id;
+      headers["X-Api-Access-Key"] = key;
+    } else {
+      headers["X-Api-Key"] = key;
+    }
+    const res = await post(url, headers, body, signal, MAX_TTS_BYTES);
+    if (res.data.includes(key)) throw new SpeechError("invalid_response", 502);
+    if (res.status === 429) throw new SpeechError("rate_limited", 429);
+    if (res.status !== 200) {
+      const canRetry = hasFallback && (
+        (res.status === 403 && (!res.apiStatus || DOUBAO_RESOURCE_FALLBACK_CODES.has(res.apiStatus))) ||
+        DOUBAO_RESOURCE_FALLBACK_CODES.has(res.apiStatus ?? "")
+      );
+      if (canRetry) continue;
+      if (res.status === 401 || res.status === 403) throw new SpeechError("provider_auth", 502);
+      throw new SpeechError("provider_failed", 502);
+    }
+    if (res.data.length > MAX_TTS_BYTES) throw new SpeechError("invalid_response", 502);
+    if (res.apiStatus && res.apiStatus !== "20000000" && res.apiStatus !== "0") {
+      if (hasFallback && DOUBAO_RESOURCE_FALLBACK_CODES.has(res.apiStatus)) continue;
+      throw mapDoubaoTtsError(res.apiStatus);
+    }
+    if (/^audio\/(?:mpeg|mp3)\b/i.test(res.type)) {
+      return validateMp3Response(res.data, key, MAX_TTS_BYTES);
+    }
+    const parsed = parseDoubaoTtsJsonLines(res.data, MAX_TTS_BYTES);
+    if (parsed.errorCode !== undefined) {
+      if (hasFallback && DOUBAO_RESOURCE_FALLBACK_CODES.has(parsed.errorCode)) continue;
+      throw mapDoubaoTtsError(parsed.errorCode);
+    }
+    return validateMp3Response(parsed.audio!, key, MAX_TTS_BYTES);
+  }
+  throw new SpeechError("provider_failed", 502);
+}
+
 export async function runSpeech(source: SpeechSource, config: { model: string; voice: string }, channel: "asr" | "tts",
     payload: Record<string, unknown>, signal: AbortSignal, post: SpeechPost = send) {
   const { doubao, key, base } = source;
@@ -97,10 +235,11 @@ export async function runSpeech(source: SpeechSource, config: { model: string; v
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   let body: Buffer;
   const tts = channel === "tts";
-  const url = new URL(doubao ? DOUBAO_FLASH : base + (tts ? "/audio/speech" : "/audio/transcriptions"));
-  if (!doubao) headers.Authorization = "Bearer " + key;
   if (tts) {
-    if (doubao || typeof payload.text !== "string" || !payload.text.trim() || payload.text.length > 1200) throw new SpeechError("invalid_text");
+    if (typeof payload.text !== "string" || !payload.text.trim() || payload.text.length > 1200) throw new SpeechError("invalid_text");
+    if (doubao) {
+      return runDoubaoTts(doubao, key, config, payload.text.trim(), signal, post);
+    }
     body = Buffer.from(JSON.stringify({ model, voice, input: payload.text.trim(), response_format: "mp3" }));
   } else {
     const wav = wavBytes(payload.audio);
@@ -125,18 +264,17 @@ export async function runSpeech(source: SpeechSource, config: { model: string; v
       body = Buffer.from(await encoded.arrayBuffer());
     }
   }
-  const limit = tts ? 6 * 1024 * 1024 : 128 * 1024;
+  const url = new URL(doubao ? DOUBAO_FLASH : base + (tts ? "/audio/speech" : "/audio/transcriptions"));
+  if (!doubao) headers.Authorization = "Bearer " + key;
+  const limit = tts ? MAX_TTS_BYTES : 128 * 1024;
   const res = await post(url, headers, body, signal, limit);
   if (res.status === 429) throw new SpeechError("rate_limited", 429);
   if (res.status === 401 || res.status === 403) throw new SpeechError("provider_auth", 502);
   if (doubao && (res.apiStatus === "20000003" || res.apiStatus === "45000002")) throw new SpeechError("no_speech", 422);
   if (res.status !== 200 || res.data.length > limit) throw new SpeechError("provider_failed", 502);
   if (tts) {
-    const b = res.data;
-    if (!/^audio\/(?:mpeg|mp3)\b/i.test(res.type) || b.length < 4 ||
-        (b.subarray(0, 3).toString() !== "ID3" && !(b[0] === 0xff && (b[1] & 0xe0) === 0xe0)) || b.includes(key))
-      throw new SpeechError("invalid_response", 502);
-    return { audio: b.toString("base64"), mime: "audio/mpeg" };
+    if (!/^audio\/(?:mpeg|mp3)\b/i.test(res.type)) throw new SpeechError("invalid_response", 502);
+    return validateMp3Response(res.data, key, limit);
   }
   if (doubao && res.apiStatus !== "20000000") throw new SpeechError("provider_failed", 502);
   const answer = JSON.parse(res.data.toString("utf8"));

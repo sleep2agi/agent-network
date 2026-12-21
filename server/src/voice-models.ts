@@ -8,7 +8,10 @@ import { getHubProviderEndpointsMap, isValidHubProviderModelId } from "./hub-pro
 import { validateHubProviderProbeBaseUrl } from "./probe-validate.js";
 import { vaultGet, vaultGetMeta } from "./vault.js";
 import { readNetworkVoiceConfig, readNetworkVoiceCredentials, saveNetworkVoiceConfig } from "./voice-asr.js";
-import { DOUBAO_FLASH, readSpeechInput, runSpeech, SpeechError, type SpeechPost, type SpeechSource } from "./voice-upstream.js";
+import {
+  DEFAULT_DOUBAO_TTS_VOICE, DOUBAO_FLASH, DOUBAO_TTS_RESOURCE_V2, readSpeechInput, runSpeech,
+  SpeechError, type SpeechPost, type SpeechSource,
+} from "./voice-upstream.js";
 
 export const voiceModelsPath = "/api/voice/models";
 type Channel = "asr" | "tts";
@@ -52,7 +55,13 @@ function sources(network: string, only?: string): Source[] {
   if (!only || only === "doubao") {
     const v = readNetworkVoiceConfig(network, true);
     if (v.enabled && v.configured && (!v.endpoint || v.endpoint === DOUBAO_FLASH)) {
-      result.push({ id: "doubao", label: "Doubao", revision: String(v.updated_at), models: ["bigmodel"], base: DOUBAO_FLASH });
+      result.push({
+        id: "doubao",
+        label: "Doubao",
+        revision: String(v.updated_at),
+        models: ["bigmodel", DOUBAO_TTS_RESOURCE_V2, "seed-tts-1.0"],
+        base: DOUBAO_FLASH,
+      });
     }
     if (only) return result;
   }
@@ -127,8 +136,14 @@ function settings(caller: Caller, channel: Channel, body: Body): Settings {
     const eligible = new Set(members(net).map(m => m.user_id));
     if (ids.some(id => !eligible.has(id))) throw new SpeechError("invalid_audience");
   }
-  if (typeof source !== "string" || !safeName(model) || (source === "doubao" && channel !== "asr")) throw new SpeechError("invalid_model");
-  if (channel === "tts" && (!safeName(voice) || !/^[\w-]{1,64}$/.test(voice))) throw new SpeechError("invalid_voice");
+  if (typeof source !== "string" || !safeName(model)) throw new SpeechError("invalid_model");
+  if (source === "doubao" && channel === "asr" && (model === DOUBAO_TTS_RESOURCE_V2 || model === "seed-tts-1.0")) {
+    throw new SpeechError("invalid_model");
+  }
+  const resolvedVoice = channel === "tts"
+    ? (voice === undefined && source === "doubao" ? DEFAULT_DOUBAO_TTS_VOICE : voice)
+    : "";
+  if (channel === "tts" && (!safeName(resolvedVoice) || !/^[\w.-]{1,80}$/.test(resolvedVoice))) throw new SpeechError("invalid_voice");
   let revision = body.source_revision;
   if (body.api_key !== undefined) {
     // Save or rotate atomically so a new key cannot be fetched by an old client.
@@ -142,7 +157,7 @@ function settings(caller: Caller, channel: Channel, body: Body): Settings {
     revision = String(saved.updated_at);
   }
   if (typeof revision !== "string") throw stale();
-  const next: Settings = { source, source_revision: revision, model, voice: channel === "tts" ? String(voice) : "",
+  const next: Settings = { source, source_revision: revision, model, voice: channel === "tts" ? String(resolvedVoice) : "",
     enabled: true, audience, user_ids: Array.from(new Set<string>(ids)) };
   if (!match(net, next)) throw stale();
   return next;
