@@ -408,6 +408,85 @@ describe("Hub voice models and per-person access (#6379)", () => {
     for (const text of [key, rotation.api_key, input.audio, "测试语音草稿"]) expect(stored).not.toContain(text);
   });
 
+
+  test("Grok Voice issues a short no-store grant only for the selected human and the current Provider revision", async () => {
+    const { handleVoiceModels } = await import("./voice-models.js");
+    const { putHubProvider } = await import("./hub-provider-config.js");
+    const { db } = await import("./db.js");
+    const { mintGrokVoice } = await import("./voice-upstream.js");
+    const owner = db.get<{ user_id: string }>("SELECT user_id FROM network_members WHERE network_id=?1 AND role='owner'", ownerNetworkId)!;
+    const actor = { networkId: ownerNetworkId, userId: owner.user_id, isNode: false };
+    const key = "fixture-only-voice-permanent";
+    const provider = { id: "voice-x", label: "Grok", enabled: true, protocol: "openai-responses",
+      baseUrl: "https://api.grok.com/v1", models: ["grok-voice-3.0", "grok-text"], key };
+    expect(putHubProvider(actor, 0, provider).ok).toBe(true);
+    expect(putHubProvider(actor, 0, { ...provider, id: "other-x", baseUrl: "https://api.openai.com/v1" }).ok).toBe(true);
+    const { data: panel } = await call(ownerToken);
+    expect(panel.grok_voice_v1).toBe(true);
+    expect(panel.grok).toBeNull();
+    expect(panel.grok_sources).toHaveLength(1);
+    const src = panel.grok_sources[0];
+    expect(src.models).toEqual(["grok-voice-3.0"]);
+    expect(panel.sources.some((s: any) => s.id === src.id)).toBe(false);
+    const caller = { networkId: ownerNetworkId, userId: panel.members[0].user_id };
+    const grant = { action: "enable", channel: "grok", revision: null, source: src.id, source_revision: src.revision,
+      audience: "selected", user_ids: [caller.userId], model: src.models[0] };
+    const other = panel.sources.find((s: any) => s.id === "provider:other-x");
+    expect((await call(ownerToken, "PUT", { ...grant, source: other.id, source_revision: other.revision })).status).toBe(409);
+    expect((await call(ownerToken, "PUT", { ...grant, model: "grok-text" })).status).toBe(400);
+    expect((await call(memberToken, "PUT", grant)).status).toBe(403);
+    const enabled = (await call(ownerToken, "PUT", grant)).data;
+    expect(JSON.stringify(enabled)).not.toContain(key);
+    const input = { channel: "grok", revision: enabled.grok.revision };
+    const speech = (await call(memberToken, "GET", undefined, "config")).data.speech;
+    expect(speech.grok).toMatchObject({ available: true, revision: input.revision, model: grant.model, host: "api.grok.com" });
+    expect(JSON.stringify(speech)).not.toContain(key);
+    for (const token of [viewerToken, outsiderToken, nodeToken]) {
+      expect((await call(token, "POST", input)).status).toBe(403);
+    }
+    expect((await call(memberToken, "POST", { ...input, url: "https://other.invalid" })).status).toBe(400);
+    expect((await call(memberToken, "POST", { ...input, revision: "old" })).status).toBe(409);
+    const payload = { value: "fixture-ephemeral-0123456789", expires_at: Math.floor(Date.now() / 1000) + 60 };
+    const response = (data = payload, status = 200) => ({ status, type: "application/json", data: Buffer.from(JSON.stringify(data)) });
+    const issued = await handleVoiceModels(send(input), caller, async (url, headers, body) => {
+      expect(url.href).toBe("https://api.grok.com/v1/realtime/client_secrets");
+      expect(headers.Authorization).toBe("Bearer " + key);
+      expect(JSON.parse(body.toString())).toEqual({ expires_after: { seconds: 60 } });
+      expect((await handleVoiceModels(send(input), caller, async () => response())).status).toBe(429);
+      return response();
+    });
+    expect(issued.headers.get("cache-control")).toBe("no-store");
+    expect(await issued.json()).toEqual({ ok: true, network_id: ownerNetworkId, ...input,
+      client_secret: payload.value, expires_at: payload.expires_at });
+    const rejected = await handleVoiceModels(send(input), caller, async () => response({ ...payload, value: key }));
+    expect(rejected.status).toBe(502);
+    expect(await rejected.text()).not.toContain(key);
+    for (const res of [response({ ...payload, expires_at: 0 }), response({ ...payload, expires_at: payload.expires_at + 600 }),
+      response({ ...payload, value: "bad protocol input" }), response(payload, 403)]) {
+      await expect(mintGrokVoice({ base: provider.baseUrl, key }, new AbortController().signal, async () => res)).rejects.toThrow();
+    }
+    const late = await handleVoiceModels(send(input), caller, async () => {
+      const paused = await call(ownerToken, "PUT", { ...input, action: "pause" });
+      expect(paused.data.grok.enabled).toBe(false);
+      return response();
+    });
+    expect(late.status).toBe(403);
+    expect(await late.text()).not.toContain(payload.value);
+    expect((await call(memberToken, "GET", undefined, "config")).data.speech.grok).toEqual({ available: false });
+    const paused = (await call(ownerToken)).data.grok;
+    const resumed = (await call(ownerToken, "PUT", { ...grant, revision: paused.revision })).data.grok;
+    const updated = { ...input, revision: resumed.revision };
+    expect((await call(memberToken, "POST", updated)).status).toBe(429);
+    const rotated = await handleVoiceModels(send(updated), actor, async () => {
+      expect(putHubProvider(actor, 1, { ...provider, key: "fixture-rotated" }).ok).toBe(true);
+      return response();
+    });
+    expect(rotated.status).toBe(409);
+    expect(await rotated.text()).not.toContain(payload.value);
+    const stored = JSON.stringify(db.all("SELECT * FROM network_grok_voice WHERE network_id=?1", ownerNetworkId));
+    for (const secret of [key, payload.value]) expect(stored).not.toContain(secret);
+  });
+
   test("compatible Provider speech endpoints use the configured model, restrict voice, reject stale credentials", async () => {
     const { handleVoiceModels } = await import("./voice-models.js");
     const { putHubProvider } = await import("./hub-provider-config.js");

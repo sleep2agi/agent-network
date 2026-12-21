@@ -145,6 +145,7 @@ export const HUB_PROVIDER_PROBE_HOST_ALLOWLIST: ReadonlyArray<RegExp> = [
   /^open\.bigmodel\.cn$/,
   /^api\.z\.ai$/,
   /^api\.x\.ai$/,
+  /^api\.grok\.com$/,         // https://docs.grok.com/developers/rest-api-reference/inference
   /^generativelanguage\.googleapis\.com$/,
 ];
 
