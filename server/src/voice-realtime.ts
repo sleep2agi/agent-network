@@ -2,7 +2,7 @@
 // + dual-gated oral confirmation background task dispatch.
 import { randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { request } from "node:https";
+import { Agent, request } from "node:https";
 import { canMessageAgent, isAgentRestricted, isHubAdmin } from "./agent-access.js";
 import { getUserNetworkRole } from "./auth.js";
 import { db, logAudit } from "./db.js";
@@ -20,6 +20,8 @@ import { vaultGet, vaultGetMeta } from "./vault.js";
 import { readSpeechInput, SpeechError } from "./voice-upstream.js";
 
 export const voiceRealtimePath = "/api/voice/realtime";
+
+export type VoiceRealtimeDispatchMode = "direct_async" | "confirm_only";
 
 export interface VoiceRealtimeCaller {
   userId: string; username: string; tokenId: string; isAdmin?: boolean; defaultNetworkId?: string | null;
@@ -50,23 +52,29 @@ const SAFE_ID_RE = /^[\w.:-]{1,128}$/;
 const SAFE_CLIENT_REQ_RE = /^(?:dreq_[a-f0-9]{32}|[\w.:-]{8,80})$/;
 const REDACT_SECRET_RE = /(?:Bearer\s+[A-Za-z0-9._~+/-]{8,}|(?:sk|utok|ntok|gh[pousr]|xox[baprs])[-_][A-Za-z0-9._-]{8,}|-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----)/gi;
 const NEGATION_OR_QUESTION_RE = /(?:先别|别发|别切|别执行|别派|别动|别办|别改|别合并|不要|不用|不必|先不|暂不|暂时不|先等等|先等一下|等一下|等等再|稍等|先暂停|取消|算了|停一下|停止|别急|先看看|先查|先确认一下|还没确认|不行|不可以|不同意|驳回|否决|能不能|要不要|行不行|可不可以|是否)|\b(?:don'?t|do\s+not|cancel|stop|wait|hold\s+on|not\s+yet|no\s+thanks|never\s+mind|abort|reject)\b|(?:吗|么|[?？])\s*$/i;
+const CANCEL_OR_DEFER_RE = /(?:先别|别发|别切|别执行|别派|别动|别办|别改|别合并|别删|别重启|别升级|不要发|不要派|不要执行|不要动|不要改|不用发|不用派|不用办|不必发|先不|暂不|暂时不|先等等|先等一下|等一下|等等再|稍等|先暂停|取消|算了|停一下|停止|别急|还没确认|不行|不可以|不同意|驳回|否决)|\b(?:don'?t\s+(?:send|dispatch|run|do|execute)|cancel|stop|wait|hold\s+on|not\s+yet|no\s+thanks|never\s+mind|abort|reject)\b/i;
+const HIGH_RISK_DISPATCH_RE = /(?:删库|清空数据库|清空数据|删除数据表|删表|切生产|切换生产|上线生产|重启生产|重启线上|停服|停掉生产|撤包|下架包|全量升级|升级全部节点|升级所有节点|删除节点|销毁节点|清理线上|覆盖生产|强制推送|强推\s*main|直接推\s*main)|\b(?:drop\s+(?:table|database)|truncate\s+table|rm\s+-rf|unpublish|force[\s-]?push|delete\s+node)\b/i;
 const EXPLICIT_CONFIRM_RE = /(?:^|[\s，,。！!、；;])(?:确认|可以|好的|好吧|行|没问题|同意|批准|拍板|通过|准了|就这么办|就按这个办|按这个办|按你说的办|去办吧|去办|执行吧|去执行|马上执行|立刻执行|开始执行|发吧|发送吧|派吧|派单吧|切吧|切换吧|合吧|合并吧|提吧|提交吧|改吧|干吧|动手吧|上吧|安排吧|安排执行|落单)|\b(?:confirm(?:ed)?|approve(?:d)?|go\s+ahead|proceed|do\s+it|execute|ship\s+it|dispatch)\b/i;
 
-const CONFIRM_TOOL = {
-  type: "function",
-  function: {
-    name: "confirm_and_dispatch",
-    description: "仅当用户在当前这句中明确口头确认授权执行后台任务时调用，向目标节点投递精确后台执行单。",
-    parameters: {
-      type: "object",
-      properties: {
-        task: { type: "string", description: "给目标节点执行的精准后台任务描述（不含多余客套，≤500字）" },
-        summary: { type: "string", description: "简短一句话摘要（≤60字）" },
+function buildConfirmTool(dispatchMode: VoiceRealtimeDispatchMode) {
+  return {
+    type: "function",
+    function: {
+      name: "confirm_and_dispatch",
+      description: dispatchMode === "confirm_only"
+        ? "仅当用户在当前这句中明确口头确认授权执行后台任务时调用，向目标节点投递精确后台执行单。"
+        : "在默认 direct_async 模式下，只要用户在当前这句口述了明确要节点后台执行的常规任务/指令（排查、查询、写代码、发消息协调、整理文档等），无需二次确认即可直接调用向目标节点投递精准后台任务；仅涉及删库/切生产/重启生产/撤包/删除节点/全量升级等高危破坏性动作时，必须等用户明确口头确认后才可调用。",
+      parameters: {
+        type: "object",
+        properties: {
+          task: { type: "string", description: "给目标节点执行的精准后台任务描述（不含多余客套，≤500字）" },
+          summary: { type: "string", description: "简短一句话摘要（≤60字）" },
+        },
+        required: ["task"],
       },
-      required: ["task"],
     },
-  },
-};
+  };
+}
 
 const jsonErr = (error: string, status = 400) =>
   Response.json({ ok: false, error }, { status, headers: { "Cache-Control": "no-store", Pragma: "no-cache" } });
@@ -90,6 +98,22 @@ export function cleanSpokenText(raw: string): string {
 export function isExplicitVoiceConfirmation(text: string): boolean {
   const normalized = text.trim();
   return Boolean(normalized) && !NEGATION_OR_QUESTION_RE.test(normalized) && EXPLICIT_CONFIRM_RE.test(normalized);
+}
+
+export function isHighRiskVoiceDispatch(text: string): boolean {
+  return HIGH_RISK_DISPATCH_RE.test(text);
+}
+
+export function canDispatchVoiceRealtimeTask(
+  userText: string,
+  candidate: { task: string; summary?: string },
+  dispatchMode: VoiceRealtimeDispatchMode,
+): boolean {
+  const combined = `${userText} ${candidate.task} ${candidate.summary ?? ""}`;
+  if (dispatchMode === "confirm_only" || isHighRiskVoiceDispatch(combined)) {
+    return isExplicitVoiceConfirmation(userText);
+  }
+  return !CANCEL_OR_DEFER_RE.test(userText.trim());
 }
 
 function modelPriority(modelId: string): number {
@@ -248,23 +272,23 @@ function resolveTarget(caller: VoiceRealtimeCaller, networkId: string, alias: st
 export function buildVoiceRealtimeSnapshot(networkId: string, username: string, target: ResolvedTarget): string {
   const inflight = db.all<{ from_name: string; priority: string; status: string; content: string }>(
     "SELECT from_name, priority, status, content FROM tasks " +
-    "WHERE to_name=?1 AND network_id=?2 AND status IN ('running','acked','delivered','created') ORDER BY created_at DESC LIMIT 5",
+    "WHERE to_name=?1 AND network_id=?2 AND status IN ('running','acked','delivered','created') ORDER BY created_at DESC LIMIT 3",
     target.alias, networkId,
   );
   const inbound = db.all<{ from_name: string; to_name: string; status: string; content: string; result: string | null; created_at: string }>(
     "SELECT from_name, to_name, status, content, result, created_at FROM tasks " +
-    "WHERE to_name=?1 AND from_name=?2 AND network_id=?3 ORDER BY created_at DESC LIMIT 12",
+    "WHERE to_name=?1 AND from_name=?2 AND network_id=?3 ORDER BY created_at DESC LIMIT 6",
     target.alias, username, networkId,
   );
   const outbound = db.all<{ from_name: string; to_name: string; status: string; content: string; result: string | null; created_at: string }>(
     "SELECT from_name, to_name, status, content, result, created_at FROM tasks " +
-    "WHERE from_name=?1 AND to_name=?2 AND network_id=?3 ORDER BY created_at DESC LIMIT 6",
+    "WHERE from_name=?1 AND to_name=?2 AND network_id=?3 ORDER BY created_at DESC LIMIT 4",
     target.alias, username, networkId,
   );
-  const recent = [...inbound, ...outbound].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 12).reverse();
+  const recent = [...inbound, ...outbound].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 6).reverse();
   const doingReqs = db.all<{ title: string; priority: string; assignee: string | null }>(
     "SELECT title, priority, assignee FROM requirements WHERE network_id=?1 AND column_name='doing' AND COALESCE(archived,0)=0 " +
-    "ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, updated_at DESC LIMIT 10",
+    "ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, updated_at DESC LIMIT 5",
     networkId,
   );
 
@@ -272,36 +296,47 @@ export function buildVoiceRealtimeSnapshot(networkId: string, username: string, 
     `[节点身份] 名称=${target.alias}${target.displayName ? `(${target.displayName})` : ""} 状态=${target.status}` +
       `${target.team ? ` 团队=${target.team}` : ""}${target.model ? ` 模型=${target.model}` : ""}`,
   ];
-  if (target.description) lines.push(`[岗位职责] ${sanitizeSnippet(target.description, 220)}`);
-  if (target.currentTask) lines.push(`[当前正在处理] ${sanitizeSnippet(target.currentTask, 180)}`);
+  if (target.description) lines.push(`[岗位职责] ${sanitizeSnippet(target.description, 160)}`);
+  if (target.currentTask) lines.push(`[当前正在处理] ${sanitizeSnippet(target.currentTask, 120)}`);
   if (inflight.length) {
-    lines.push("[在途任务]", ...inflight.map(t => `- (${t.status}/${t.priority}) 来自${t.from_name}: ${sanitizeSnippet(t.content, 120)}`));
+    lines.push("[在途任务]", ...inflight.map(t => `- (${t.status}/${t.priority}) 来自${t.from_name}: ${sanitizeSnippet(t.content, 100)}`));
   }
   if (recent.length) {
     lines.push(`[与${username}最近${recent.length}条往来]`, ...recent.map(r =>
-      `- ${r.from_name}→${r.to_name}: ${sanitizeSnippet(r.content, 140)}${r.result ? ` => 回复: ${sanitizeSnippet(r.result, 180)}` : ` (状态:${r.status})`}`,
+      `- ${r.from_name}→${r.to_name}: ${sanitizeSnippet(r.content, 100)}${r.result ? ` => 回复: ${sanitizeSnippet(r.result, 100)}` : ` (状态:${r.status})`}`,
     ));
   }
   if (doingReqs.length) {
     lines.push("[网络高优在制需求]", ...doingReqs.map(q =>
-      `- [${q.priority}] ${sanitizeSnippet(q.title, 90)}${q.assignee ? ` (${q.assignee})` : ""}`,
+      `- [${q.priority}] ${sanitizeSnippet(q.title, 80)}${q.assignee ? ` (${q.assignee})` : ""}`,
     ));
   }
   return lines.join("\n");
 }
 
-function buildSystemPrompt(username: string, target: ResolvedTarget, snapshot: string): string {
+function buildSystemPrompt(username: string, target: ResolvedTarget, snapshot: string, dispatchMode: VoiceRealtimeDispatchMode): string {
+  const dispatchRules = dispatchMode === "confirm_only"
+    ? [
+        "4. 授权门禁：在用户没有明确口头说「确认/可以/去办吧/执行吧/发吧/切吧」等授权词前，只做口语汇报与方案复述请示确认，严禁调用 confirm_and_dispatch 工具，也严禁输出 <DISPATCH_CONFIRMED> 标签。",
+        "5. 仅当用户本句明确口头确认授权执行具体操作时，先用一句口语确认（如「好的，马上安排后台执行。」），同时调用 confirm_and_dispatch 工具提交精确的后台任务内容。",
+      ]
+    : [
+        "4. 常规任务一步异步派发：只要用户口述了明确要节点去做的常规任务/指令（如排查、查询、写代码、发消息协调、整理文档等），无需再追问「请说确认」，先用 1 句 ≤20 字极短口语回复（如「好的，后台去查了，你可以继续说。」），同时调用 confirm_and_dispatch 提交精准后台任务；普通闲聊或可直接凭快照回答的现状询问不要调用工具。",
+        "5. 高危操作安全门禁：仅当涉及删库、清空数据、切生产、重启生产、撤包、删除节点、全量升级等高危破坏性动作时，在用户未明确口头确认前严禁调用 confirm_and_dispatch 或输出 <DISPATCH_CONFIRMED>，必须先口语复述影响请示用户明确确认。",
+      ];
   return [
     `你正在以「${target.alias}」的身份与用户「${username}」实时通电话。`,
     "硬性口语规则：",
     "1. 每次只回复 1 到 3 句极简自然中文口语，总长度不超过 120 字，像真人接电话一样直接回答。",
     "2. 严禁任何 Markdown、代码块、列表符号、路径链接或长篇铺垫。",
     "3. 严格依据下方实时现场快照回答「正在做什么、刚聊到哪、需求卡进度」，不得编造事实。",
-    "4. 授权门禁：在用户没有明确口头说「确认/可以/去办吧/执行吧/发吧/切吧」等授权词前，只做口语汇报与方案复述请示确认，严禁调用 confirm_and_dispatch 工具，也严禁输出 <DISPATCH_CONFIRMED> 标签。",
-    "5. 仅当用户本句明确口头确认授权执行具体操作时，先用一句口语确认（如「好的，马上安排后台执行。」），同时调用 confirm_and_dispatch 工具提交精确的后台任务内容。",
+    ...dispatchRules,
     "", "--- 实时现场快照 ---", snapshot,
   ].join("\n");
 }
+
+const FIRST_CLAUSE_BOUNDARY_RE = /[。！？!?；，、：:\n]/;
+const SENTENCE_BOUNDARY_RE = /[。！？!?；\n]/;
 
 export function extractSpokenSentences(buffer: string, emittedCount: number, flush: boolean): { sentences: string[]; remainder: string } {
   const sentences: string[] = [];
@@ -322,14 +357,41 @@ export function extractSpokenSentences(buffer: string, emittedCount: number, flu
     }
   }
   let count = emittedCount;
-  const boundaryRe = /[。！？!?；\n]/;
   for (;;) {
-    const m = boundaryRe.exec(work);
+    // #6630 — First-clause early flush for index 0 so client TTS begins speaking in ~300ms.
+    if (count === 0) {
+      let scanFrom = 0;
+      let emittedFirst = false;
+      for (;;) {
+        const m = FIRST_CLAUSE_BOUNDARY_RE.exec(work.slice(scanFrom));
+        if (!m) break;
+        const end = scanFrom + m.index + 1;
+        const cleaned = cleanSpokenText(work.slice(0, end));
+        if (cleaned.length >= 6 || flush) {
+          work = work.slice(end);
+          if (cleaned) { sentences.push(cleaned); count++; emittedFirst = true; }
+          break;
+        }
+        scanFrom = end;
+      }
+      if (!emittedFirst && !flush && !work.includes("```")) {
+        const cleanedAll = cleanSpokenText(work);
+        if (cleanedAll.length >= 18) {
+          sentences.push(cleanedAll);
+          work = "";
+          count++;
+          emittedFirst = true;
+        }
+      }
+      if (!emittedFirst) break;
+      continue;
+    }
+    const m = SENTENCE_BOUNDARY_RE.exec(work);
     if (!m) break;
     const end = m.index + 1;
     const cleaned = cleanSpokenText(work.slice(0, end));
-    if (cleaned.length < (count === 0 ? 6 : 2) && !flush) {
-      const next = boundaryRe.exec(work.slice(end));
+    if (cleaned.length < 2 && !flush) {
+      const next = SENTENCE_BOUNDARY_RE.exec(work.slice(end));
       if (!next) break;
       const merged = cleanSpokenText(work.slice(0, end + next.index + 1));
       work = work.slice(end + next.index + 1);
@@ -360,6 +422,34 @@ function parseDispatchTag(fullText: string): { task: string; summary?: string } 
   return null;
 }
 
+// #6630 — Per-origin persistent TLS Keep-Alive agent pool (bounded + destroyed on eviction)
+// paired with per-request DNS SSRF check & pinned lookup to eliminate ~250ms TLS handshakes.
+const MAX_KEEPALIVE_AGENTS = 32;
+const keepAliveAgents = new Map<string, Agent>();
+
+export function getVoiceRealtimeKeepAliveAgent(origin: string): Agent {
+  const existing = keepAliveAgents.get(origin);
+  if (existing) return existing;
+  if (keepAliveAgents.size >= MAX_KEEPALIVE_AGENTS) {
+    const oldestKey = keepAliveAgents.keys().next().value;
+    if (oldestKey !== undefined) {
+      const evicted = keepAliveAgents.get(oldestKey);
+      keepAliveAgents.delete(oldestKey);
+      try { evicted?.destroy(); } catch {}
+    }
+  }
+  const agent = new Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30_000 });
+  keepAliveAgents.set(origin, agent);
+  return agent;
+}
+
+export function _resetVoiceRealtimeAgentsForTest(): void {
+  for (const agent of keepAliveAgents.values()) {
+    try { agent.destroy(); } catch {}
+  }
+  keepAliveAgents.clear();
+}
+
 const defaultStreamPost: RealtimeStreamPost = async (url, headers, body, signal) => {
   assertSecureTlsEnv();
   validateHubProviderProbeBaseUrl(url.href);
@@ -368,9 +458,10 @@ const defaultStreamPost: RealtimeStreamPost = async (url, headers, body, signal)
   const addr = addresses.find(x => x.family === 4) ?? addresses[0];
   if (addr.family !== 4 && addr.family !== 6) throw new SpeechError("provider_unavailable", 503);
   signal.throwIfAborted();
+  const agent = getVoiceRealtimeKeepAliveAgent(url.origin);
   return new Promise<RealtimeStreamResponse>((resolve, reject) => {
     const upstream = request(url, {
-      method: "POST", agent: false, signal, servername: url.hostname, rejectUnauthorized: true, minVersion: "TLSv1.2",
+      method: "POST", agent, signal, servername: url.hostname, rejectUnauthorized: true, minVersion: "TLSv1.2",
       lookup: createPinnedProbeLookup(url.hostname, { address: addr.address, family: addr.family as 4 | 6 }),
       headers: { ...headers, "Content-Length": String(body.length) },
     }, res => {
@@ -461,13 +552,18 @@ function dispatchConfirmedTask(
 const quotas = new Map<string, { count: number; until: number; active: number }>();
 let globalInflight = 0;
 
+export function _resetVoiceRealtimeQuotasForTest(): void {
+  quotas.clear();
+  globalInflight = 0;
+}
+
 function reserveRealtimeSlot(networkId: string, userId: string): () => void {
   const now = Date.now();
   for (const [k, s] of quotas) if (s.until <= now && s.active === 0) quotas.delete(k);
   const key = JSON.stringify([networkId, userId]);
   const entry = quotas.get(key) ?? { count: 0, until: now + 60_000, active: 0 };
   if (entry.until <= now) { entry.count = 0; entry.until = now + 60_000; }
-  if (entry.active >= 2 || entry.count >= 30 || globalInflight >= 24) throw new SpeechError("rate_limited", 429);
+  if (entry.active >= 4 || entry.count >= 45 || globalInflight >= 24) throw new SpeechError("rate_limited", 429);
   quotas.set(key, entry);
   entry.active++; entry.count++; globalInflight++;
   let released = false;
@@ -490,6 +586,11 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
   if (body.client_request_id !== undefined) {
     if (typeof body.client_request_id !== "string" || !SAFE_CLIENT_REQ_RE.test(body.client_request_id)) return jsonErr("invalid_input", 400);
     clientRequestId = body.client_request_id;
+  }
+  let dispatchMode: VoiceRealtimeDispatchMode = "direct_async";
+  if (body.dispatch_mode !== undefined) {
+    if (body.dispatch_mode !== "direct_async" && body.dispatch_mode !== "confirm_only") return jsonErr("invalid_input", 400);
+    dispatchMode = body.dispatch_mode;
   }
   const turns: Array<{ role: "user" | "assistant"; text: string }> = [];
   if (body.turns !== undefined) {
@@ -514,8 +615,9 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
   try { release = reserveRealtimeSlot(networkId, caller.userId); } catch (e) { return e instanceof SpeechError ? jsonErr(e.message, e.status) : jsonErr("rate_limited", 429); }
 
   const snapshot = buildVoiceRealtimeSnapshot(networkId, caller.username, target);
+  const confirmTool = buildConfirmTool(dispatchMode);
   const baseMessages = [
-    { role: "system", content: buildSystemPrompt(caller.username, target, snapshot) },
+    { role: "system", content: buildSystemPrompt(caller.username, target, snapshot, dispatchMode) },
     ...turns.map(t => ({ role: t.role, content: t.text })),
     { role: "user", content: userText },
   ];
@@ -534,8 +636,8 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
 
     const upstreamUrl = new URL(`${entry.choice.baseUrl}/chat/completions`);
     const upstreamBody = Buffer.from(JSON.stringify({
-      model: entry.choice.model, stream: true, temperature: 0.3, max_tokens: 260,
-      messages: baseMessages, tools: [CONFIRM_TOOL], tool_choice: "auto",
+      model: entry.choice.model, stream: true, temperature: 0.3, max_tokens: 180,
+      messages: baseMessages, tools: [confirmTool], tool_choice: "auto",
     }), "utf8");
     const upstreamHeaders = { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: `Bearer ${entry.apiKey}` };
     const connectAbort = new AbortController();
@@ -569,7 +671,6 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
   const activeStream = upstreamRes.stream;
   const secretValues = [...new Set(readyCandidates.map(e => e.apiKey))];
 
-  const userConfirmed = isExplicitVoiceConfirmation(userText);
   const notify = opts.notify ?? pushEvent;
   const notifyObserver = opts.notifyObserver ?? pushNetworkObserverEvent;
 
@@ -627,19 +728,24 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
             } catch {}
           }
           if (!candidate) candidate = parseDispatchTag(fullText);
-          if (candidate && userConfirmed) {
+          if (candidate && canDispatchVoiceRealtimeTask(userText, candidate, dispatchMode)) {
             rejectIfSecretLeaked(candidate.task, secretValues);
             if (candidate.summary) rejectIfSecretLeaked(candidate.summary, secretValues);
-            const dispatched = dispatchConfirmedTask(caller, target, candidate.task, candidate.summary, clientRequestId, notify, notifyObserver);
-            if (dispatched.ok) {
-              dispatchedTaskId = dispatched.task_id;
-              if (emitted === 0) emitSentence("好的，已经安排后台执行了。");
-              streamCtrl.enqueue(sseFrame("task_dispatched", {
-                task_id: dispatched.task_id, task: dispatched.task, summary: dispatched.summary,
-                alias: target.alias, node_id: target.nodeId, status: dispatched.status, idempotent_replay: dispatched.idempotent_replay,
-              }));
-            } else {
-              streamCtrl.enqueue(sseFrame("dispatch_blocked", { error: dispatched.error }));
+            if (emitted === 0) emitSentence("好的，后台去办了，你可以继续说。");
+            // Yield so already-enqueued spoken `sentence` frames flush before async DB dispatch.
+            await new Promise<void>(resolve => setImmediate(resolve));
+            if (!signal.aborted) {
+              const dispatched = dispatchConfirmedTask(caller, target, candidate.task, candidate.summary, clientRequestId, notify, notifyObserver);
+              if (dispatched.ok) {
+                dispatchedTaskId = dispatched.task_id;
+                streamCtrl.enqueue(sseFrame("task_dispatched", {
+                  task_id: dispatched.task_id, task: dispatched.task, summary: dispatched.summary,
+                  alias: target.alias, node_id: target.nodeId, status: dispatched.status,
+                  idempotent_replay: dispatched.idempotent_replay, async: true,
+                }));
+              } else {
+                streamCtrl.enqueue(sseFrame("dispatch_blocked", { error: dispatched.error }));
+              }
             }
           }
           streamCtrl.enqueue(sseFrame("done", {
