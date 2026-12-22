@@ -6,6 +6,12 @@ import { request } from "node:https";
 import { createPinnedProbeLookup } from "./hub-provider-config.js";
 import { assertSecureTlsEnv, isForbiddenIp, rejectIfSecretLeaked, validateHubProviderProbeBaseUrl } from "./probe-validate.js";
 import type { DistributedVoiceCredentials } from "./voice-asr.js";
+import {
+  filterPrimarySpeakerUtterances, isMarginalNoiseHallucination, parseAsrSpeechOptions, preprocessAsrWav, SpeechError,
+  type AsrSpeechMeta, type AsrSpeechOptions, type PreprocessAsrResult,
+} from "./voice-denoise.js";
+export { SpeechError };
+export type { AsrSpeechMeta, AsrSpeechOptions };
 
 export const DOUBAO_FLASH = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
 export const DOUBAO_TTS_V3 = "https://openspeech.bytedance.com/api/v3/tts/unidirectional";
@@ -15,9 +21,6 @@ export const DEFAULT_DOUBAO_TTS_VOICE = "zh_female_vv_uranus_bigtts";
 const MAX_TTS_BYTES = 6 * 1024 * 1024;
 const MAX_TTS_BASE64_LEN = 8_388_608;
 const DOUBAO_RESOURCE_FALLBACK_CODES = new Set(["45000000", "45000010", "45000030", "55000000"]);
-export class SpeechError extends Error {
-  constructor(code: string, readonly status = 400) { super(code); }
-}
 export type SpeechSource = { base: string; key: string; doubao?: DistributedVoiceCredentials };
 export type SpeechPost = (url: URL, headers: Record<string, string>, body: Buffer, signal: AbortSignal, limit: number) =>
   Promise<{ status: number; apiStatus?: string; type: string; data: Buffer }>;
@@ -256,6 +259,9 @@ export async function runSpeech(source: SpeechSource, config: { model: string; v
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   let body: Buffer;
   const tts = channel === "tts";
+  let asrOptions: AsrSpeechOptions | undefined;
+  let processedAsr: PreprocessAsrResult | undefined;
+  let wavForUpstream: Buffer | undefined;
   if (tts) {
     if (typeof payload.text !== "string" || !payload.text.trim() || payload.text.length > 1200) throw new SpeechError("invalid_text");
     if (doubao) {
@@ -263,7 +269,13 @@ export async function runSpeech(source: SpeechSource, config: { model: string; v
     }
     body = Buffer.from(JSON.stringify({ model, voice, input: payload.text.trim(), response_format: "mp3" }));
   } else {
-    const wav = wavBytes(payload.audio);
+    asrOptions = parseAsrSpeechOptions(payload.options);
+    let wav: Buffer = wavBytes(payload.audio);
+    if (asrOptions) {
+      processedAsr = preprocessAsrWav(wav, asrOptions);
+      wav = processedAsr.wav;
+    }
+    wavForUpstream = wav;
     if (doubao) {
       Object.assign(headers, {
         "X-Api-Resource-Id": "volc.bigasr.auc_turbo", "X-Api-Sequence": "-1", "X-Api-Request-Id": randomUUID(),
@@ -272,9 +284,14 @@ export async function runSpeech(source: SpeechSource, config: { model: string; v
         headers["X-Api-App-Key"] = doubao.app_id;
         headers["X-Api-Access-Key"] = key;
       } else headers["X-Api-Key"] = key;
+      const audioData = processedAsr && processedAsr.denoiseLevel !== "off" ? wav.toString("base64") : payload.audio;
+      const enableEnhanced = Boolean(asrOptions && (asrOptions.denoise_level !== "off" || asrOptions.primary_speaker_only));
       body = Buffer.from(JSON.stringify({
-        user: { uid: "agent-network-app" }, audio: { data: payload.audio, format: "wav" },
-        request: { model_name: "bigmodel", enable_itn: true, enable_punc: true },
+        user: { uid: "agent-network-app" }, audio: { data: audioData, format: "wav" },
+        request: {
+          model_name: "bigmodel", enable_itn: true, enable_punc: true,
+          ...(enableEnhanced ? { enable_ddc: true, vad_segment: true, show_utterances: true } : {}),
+        },
       }));
     } else {
       const form = new FormData();
@@ -299,10 +316,28 @@ export async function runSpeech(source: SpeechSource, config: { model: string; v
   }
   if (doubao && res.apiStatus !== "20000000") throw new SpeechError("provider_failed", 502);
   const answer = JSON.parse(res.data.toString("utf8"));
-  const text = doubao ? answer?.result?.text : answer?.text;
+  const rawText = doubao ? answer?.result?.text : answer?.text;
+  let text: unknown = rawText;
+  if (doubao && asrOptions?.primary_speaker_only && wavForUpstream && Array.isArray(answer?.result?.utterances)) {
+    const fallback = typeof rawText === "string" ? rawText : "";
+    text = filterPrimarySpeakerUtterances(wavForUpstream, answer.result.utterances, fallback).text;
+  }
   if (typeof text !== "string" || text.length > 16000) throw new SpeechError("invalid_response", 502);
-  if (!text.trim()) throw new SpeechError("no_speech", 422);
-  if (text.includes(key)) throw new SpeechError("invalid_response", 502);
-  rejectIfSecretLeaked(text, [key]);
-  return { text: text.trim() };
+  const trimmed = text.trim();
+  if (!trimmed) throw new SpeechError("no_speech", 422);
+  if (processedAsr && processedAsr.denoiseLevel !== "off" &&
+      isMarginalNoiseHallucination(trimmed, processedAsr.snrDb, processedAsr.effectiveMinSnrDb)) {
+    throw new SpeechError("no_speech", 422);
+  }
+  if (trimmed.includes(key)) throw new SpeechError("invalid_response", 502);
+  rejectIfSecretLeaked(trimmed, [key]);
+  if (asrOptions && processedAsr) {
+    const speech_meta: AsrSpeechMeta = {
+      snr_db: processedAsr.snrDb,
+      voiced_ratio: processedAsr.voicedRatio,
+      primary_speaker_kept: Boolean(asrOptions.primary_speaker_only),
+    };
+    return { text: trimmed, speech_meta };
+  }
+  return { text: trimmed };
 }

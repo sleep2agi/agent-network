@@ -538,4 +538,189 @@ describe("Hub voice models and per-person access (#6379)", () => {
     expect((await call(memberToken, "POST", tts)).status).toBe(409);
     expect((await call(memberToken, "GET", undefined, "config")).data.speech.tts).toEqual({ available: false });
   });
+
+  test("ASR denoise, wind suppression, speaker filtering options & backwards compatibility (#6634)", async () => {
+    const { handleVoiceModels } = await import("./voice-models.js");
+    const { db } = await import("./db.js");
+    const owner = db.get<{ user_id: string }>("SELECT user_id FROM network_members WHERE network_id=?1 AND role='owner'", ownerNetworkId)!;
+    const caller = { networkId: ownerNetworkId, userId: owner.user_id };
+
+    const synthWavB64 = (durationSec: number, fn: (t: number) => number) => {
+      const sr = 16000;
+      const n = Math.floor(durationSec * sr);
+      const b = Buffer.alloc(44 + n * 2);
+      b.write("RIFF", 0, "ascii"); b.writeUInt32LE(36 + n * 2, 4); b.write("WAVEfmt ", 8, "ascii");
+      b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+      b.writeUInt32LE(sr, 24); b.writeUInt32LE(sr * 2, 28); b.writeUInt16LE(2, 32);
+      b.writeUInt16LE(16, 34); b.write("data", 36, "ascii"); b.writeUInt32LE(n * 2, 40);
+      for (let i = 0; i < n; i++) {
+        const v = Math.max(-1, Math.min(1, fn(i / sr)));
+        b.writeInt16LE(Math.round(v * 32767), 44 + i * 2);
+      }
+      return b.toString("base64");
+    };
+
+    // Switch ASR binding back to Doubao so we verify Doubao enable_ddc / show_utterances & utterance RMS filtering
+    const panelState = (await call(ownerToken)).data;
+    const enableDoubao = await call(ownerToken, "PUT", {
+      channel: "asr",
+      action: "enable",
+      source: "doubao",
+      source_revision: panelState.doubao_revision,
+      model: "bigmodel",
+      revision: panelState.asr?.revision ?? null,
+      audience: "members",
+      user_ids: [],
+    });
+    expect(enableDoubao.status).toBe(200);
+    const asrRev = enableDoubao.data.asr.revision;
+
+    const windOnlyB64 = synthWavB64(1.2, t => 0.4 * Math.sin(2 * Math.PI * 60 * t));
+    const speechPlusWindB64 = synthWavB64(1.2, t => {
+      const wind = 0.35 * Math.sin(2 * Math.PI * 60 * t);
+      const env = t >= 0.25 && t <= 0.85 ? Math.sin(Math.PI * ((t - 0.25) / 0.6)) : 0;
+      const speech = 0.3 * env * (0.65 * Math.sin(2 * Math.PI * 440 * t) + 0.35 * Math.sin(2 * Math.PI * 880 * t));
+      return wind + speech;
+    });
+    const dualSpeakerB64 = synthWavB64(2.6, t => {
+      let amp = 0;
+      if (t >= 0.2 && t <= 1.1) amp = 0.45 * Math.sin(Math.PI * ((t - 0.2) / 0.9));
+      else if (t >= 1.5 && t <= 2.4) amp = 0.06 * Math.sin(Math.PI * ((t - 1.5) / 0.9));
+      return amp * (0.65 * Math.sin(2 * Math.PI * 420 * t) + 0.35 * Math.sin(2 * Math.PI * 840 * t));
+    });
+
+    // 1. Invalid options rejected with 400 invalid_options; options on TTS rejected with 400 invalid_input
+    const badOpt = await handleVoiceModels(
+      send({ channel: "asr", revision: asrRev, audio: speechPlusWindB64, options: { min_speech_snr_db: 99 } }),
+      caller,
+    );
+    expect(badOpt.status).toBe(400);
+    expect(await badOpt.json()).toEqual({ ok: false, error: "invalid_options" });
+
+    const ttsWithOpt = await handleVoiceModels(
+      send({ channel: "tts", revision: "any", text: "hi", options: { denoise_level: "standard" } }),
+      caller,
+    );
+    expect(ttsWithOpt.status).toBe(400);
+    expect(await ttsWithOpt.json()).toEqual({ ok: false, error: "invalid_input" });
+
+    // 2. client_speaker_verified=false with primary_speaker_only=true -> 422 speaker_filtered (upstream NOT called)
+    let upstreamCalls = 0;
+    const filteredSpeaker = await handleVoiceModels(
+      send({
+        channel: "asr",
+        revision: asrRev,
+        audio: speechPlusWindB64,
+        options: { primary_speaker_only: true, client_speaker_verified: false, client_speaker_score: 0.21 },
+      }),
+      caller,
+      async () => { upstreamCalls++; throw new Error("upstream must not be called"); },
+    );
+    expect(filteredSpeaker.status).toBe(422);
+    expect(await filteredSpeaker.json()).toEqual({ ok: false, error: "speaker_filtered" });
+    expect(upstreamCalls).toBe(0);
+
+    // 3. Pure 60Hz wind noise -> 422 no_speech (upstream NOT called)
+    const blockedWind = await handleVoiceModels(
+      send({ channel: "asr", revision: asrRev, audio: windOnlyB64, options: { denoise_level: "standard" } }),
+      caller,
+      async () => { upstreamCalls++; throw new Error("upstream must not be called"); },
+    );
+    expect(blockedWind.status).toBe(422);
+    expect(await blockedWind.json()).toEqual({ ok: false, error: "no_speech" });
+    expect(upstreamCalls).toBe(0);
+
+    // 4. Speech + 60Hz wind -> high-pass filtered WAV sent to Doubao with enable_ddc & show_utterances + speech_meta returned
+    const windPass = await handleVoiceModels(
+      send({
+        channel: "asr",
+        revision: asrRev,
+        audio: speechPlusWindB64,
+        options: { denoise_level: "standard", primary_speaker_only: true, client_speaker_verified: true, client_speaker_score: 0.91 },
+      }),
+      caller,
+      async (_url, _headers, body) => {
+        upstreamCalls++;
+        const reqJson = JSON.parse(body.toString("utf8"));
+        expect(reqJson.audio.data).not.toBe(speechPlusWindB64); // filtered WAV differs from raw windy input
+        expect(Buffer.from(reqJson.audio.data, "base64").toString("ascii", 0, 4)).toBe("RIFF");
+        expect(reqJson.request).toMatchObject({
+          model_name: "bigmodel",
+          enable_itn: true,
+          enable_punc: true,
+          enable_ddc: true,
+          vad_segment: true,
+          show_utterances: true,
+        });
+        return {
+          status: 200,
+          apiStatus: "20000000",
+          type: "application/json",
+          data: Buffer.from(JSON.stringify({ result: { text: "户外风噪里的本人指令" } })),
+        };
+      },
+    );
+    expect(windPass.status).toBe(200);
+    const windPassBody = await windPass.json() as any;
+    expect(windPassBody).toMatchObject({
+      ok: true,
+      text: "户外风噪里的本人指令",
+      speech_meta: { primary_speaker_kept: true },
+    });
+    expect(windPassBody.speech_meta.snr_db).toBeGreaterThanOrEqual(5);
+    expect(windPassBody.speech_meta.voiced_ratio).toBeGreaterThan(0.1);
+    expect(upstreamCalls).toBe(1);
+
+    // 5. Dual near-field + far-field audio with primary_speaker_only=true keeps only primary speaker utterance
+    const dualRes = await handleVoiceModels(
+      send({
+        channel: "asr",
+        revision: asrRev,
+        audio: dualSpeakerB64,
+        options: { denoise_level: "standard", primary_speaker_only: true },
+      }),
+      caller,
+      async () => ({
+        status: 200,
+        apiStatus: "20000000",
+        type: "application/json",
+        data: Buffer.from(JSON.stringify({
+          result: {
+            text: "确认执行发布。旁边有人闲聊。",
+            utterances: [
+              { text: "确认执行发布。", start_time: 200, end_time: 1100 },
+              { text: "旁边有人闲聊。", start_time: 1500, end_time: 2400 },
+            ],
+          },
+        })),
+      }),
+    );
+    expect(dualRes.status).toBe(200);
+    expect(await dualRes.json()).toMatchObject({
+      ok: true,
+      text: "确认执行发布。",
+      speech_meta: { primary_speaker_kept: true },
+    });
+
+    // 6. Omitting options preserves 100% legacy behavior (exact raw WAV, no enable_ddc/show_utterances, no speech_meta)
+    const legacyRes = await handleVoiceModels(
+      send({ channel: "asr", revision: asrRev, audio: wav() }),
+      caller,
+      async (_url, _headers, body) => {
+        const reqJson = JSON.parse(body.toString("utf8"));
+        expect(reqJson.audio.data).toBe(wav());
+        expect(reqJson.request).toEqual({ model_name: "bigmodel", enable_itn: true, enable_punc: true });
+        return {
+          status: 200,
+          apiStatus: "20000000",
+          type: "application/json",
+          data: Buffer.from(JSON.stringify({ result: { text: "兼容旧客户端" } })),
+        };
+      },
+    );
+    expect(legacyRes.status).toBe(200);
+    const legacyBody = await legacyRes.json() as any;
+    expect(legacyBody.text).toBe("兼容旧客户端");
+    expect(legacyBody.speech_meta).toBeUndefined();
+  });
 });
