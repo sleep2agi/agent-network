@@ -2,7 +2,7 @@
 // the recorded WAV or the text they explicitly chose to read aloud.
 import { randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { request } from "node:https";
+import { Agent, request } from "node:https";
 import { createPinnedProbeLookup } from "./hub-provider-config.js";
 import { assertSecureTlsEnv, isForbiddenIp, rejectIfSecretLeaked, validateHubProviderProbeBaseUrl } from "./probe-validate.js";
 import type { DistributedVoiceCredentials } from "./voice-asr.js";
@@ -18,6 +18,7 @@ export const DOUBAO_TTS_V3 = "https://openspeech.bytedance.com/api/v3/tts/unidir
 export const DOUBAO_TTS_RESOURCE_V2 = "seed-tts-2.0";
 export const DOUBAO_TTS_RESOURCE_V1 = "volc.service_type.10029";
 export const DEFAULT_DOUBAO_TTS_VOICE = "zh_female_vv_uranus_bigtts";
+export const FALLBACK_DOUBAO_TTS_V1_VOICE = "zh_female_cancan_mars_bigtts";
 const MAX_TTS_BYTES = 6 * 1024 * 1024;
 const MAX_TTS_BASE64_LEN = 8_388_608;
 const DOUBAO_RESOURCE_FALLBACK_CODES = new Set(["45000000", "45000010", "45000030", "55000000"]);
@@ -47,8 +48,124 @@ export async function readSpeechInput(req: Request, limit: number) {
   throw new SpeechError("invalid_input");
 }
 
-// Use a single request with no redirect or connection reuse, as in the
-// Provider probe. Validate all addresses before sending any credentials.
+// #6651 (parent #6649 PR2) — Bounded TLS Keep-Alive agent pool keyed by
+// (origin, pinnedAddress, family) with full SSRF validation + single transparent
+// retry when a pooled idle socket resets before any response headers arrive.
+const MAX_UPSTREAM_KEEPALIVE_AGENTS = 16;
+const upstreamKeepAliveAgents = new Map<string, Agent>();
+const RETRYABLE_SOCKET_ERROR_CODES = new Set(["ECONNRESET", "EPIPE", "ERR_SOCKET_CLOSED"]);
+
+export function getVoiceUpstreamKeepAliveAgent(origin: string, pinnedAddress: string, family: 4 | 6): Agent {
+  const key = `${origin}|${pinnedAddress}|${family}`;
+  const existing = upstreamKeepAliveAgents.get(key);
+  if (existing) {
+    upstreamKeepAliveAgents.delete(key);
+    upstreamKeepAliveAgents.set(key, existing);
+    return existing;
+  }
+  if (upstreamKeepAliveAgents.size >= MAX_UPSTREAM_KEEPALIVE_AGENTS) {
+    const oldestKey = upstreamKeepAliveAgents.keys().next().value;
+    if (oldestKey !== undefined) {
+      const evicted = upstreamKeepAliveAgents.get(oldestKey);
+      upstreamKeepAliveAgents.delete(oldestKey);
+      try { evicted?.destroy(); } catch {}
+    }
+  }
+  const agent = new Agent({
+    keepAlive: true,
+    maxSockets: 8,
+    maxFreeSockets: 4,
+    keepAliveMsecs: 15_000,
+  });
+  upstreamKeepAliveAgents.set(key, agent);
+  return agent;
+}
+
+export function _resetVoiceUpstreamAgentsForTest(): void {
+  for (const agent of upstreamKeepAliveAgents.values()) {
+    try { agent.destroy(); } catch {}
+  }
+  upstreamKeepAliveAgents.clear();
+}
+
+export function isRetryableStaleSocketError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; message?: unknown };
+  if (typeof rec.code === "string" && RETRYABLE_SOCKET_ERROR_CODES.has(rec.code)) return true;
+  if (typeof rec.message === "string" && /socket hang up|ECONNRESET|EPIPE|aborted/i.test(rec.message)) return true;
+  return false;
+}
+
+export type SpeechHttpsRequestFn = typeof request;
+
+export async function postHttpsWithKeepAliveRetry(
+  url: URL,
+  pinned: { address: string; family: 4 | 6 },
+  headers: Record<string, string>,
+  body: Buffer,
+  signal: AbortSignal,
+  limit: number,
+  requestFn: SpeechHttpsRequestFn = request,
+): Promise<{ status: number; apiStatus?: string; type: string; data: Buffer }> {
+  const pinnedLookup = createPinnedProbeLookup(url.hostname, pinned);
+  const runOnce = (agent: Agent | false) =>
+    new Promise<{ status: number; apiStatus?: string; type: string; data: Buffer }>((resolve, reject) => {
+      let receivedResponse = false;
+      const upstream = requestFn(url, {
+        method: "POST", agent, signal, servername: url.hostname, rejectUnauthorized: true, minVersion: "TLSv1.2",
+        lookup: pinnedLookup,
+        headers: { ...headers, "Content-Length": String(body.length) },
+      }, res => {
+        receivedResponse = true;
+        const status = res.statusCode ?? 0;
+        const apiStatus = String(res.headers["x-api-status-code"] ?? "");
+        const type = res.headers["content-type"] ?? "";
+        if (status !== 200) {
+          resolve({ status, apiStatus, type, data: Buffer.alloc(0) });
+          res.destroy();
+          return;
+        }
+        let size = 0;
+        const chunks: Buffer[] = [];
+        res.on("data", (part: Buffer) => {
+          if ((size += part.length) > limit) {
+            reject(new SpeechError("invalid_response", 502));
+            res.destroy();
+          } else chunks.push(part);
+        });
+        res.on("error", reject);
+        res.on("aborted", () => reject(new SpeechError("unavailable", 502)));
+        res.on("end", () => resolve({ status, apiStatus, type, data: Buffer.concat(chunks) }));
+      });
+      upstream.on("error", err => {
+        try { upstream.destroy(); } catch {}
+        reject({ __staleRetryWrap: true, beforeResponse: !receivedResponse, err });
+      });
+      upstream.end(body);
+    });
+
+  const pooledAgent = getVoiceUpstreamKeepAliveAgent(url.origin, pinned.address, pinned.family);
+  try {
+    return await runOnce(pooledAgent);
+  } catch (wrapped: any) {
+    const isWrapped = Boolean(wrapped && typeof wrapped === "object" && wrapped.__staleRetryWrap === true);
+    const err = isWrapped ? wrapped.err : wrapped;
+    const beforeResponse = isWrapped ? wrapped.beforeResponse === true : false;
+    if (!signal.aborted && beforeResponse && isRetryableStaleSocketError(err)) {
+      try {
+        return await runOnce(false);
+      } catch (retryWrapped: any) {
+        throw (retryWrapped && typeof retryWrapped === "object" && retryWrapped.__staleRetryWrap === true)
+          ? retryWrapped.err
+          : retryWrapped;
+      }
+    }
+    throw err;
+  }
+}
+
+// Validate all DNS addresses before sending any credentials; reuse verified
+// (origin, pinnedIp, family) TLS Keep-Alive pool with single stale-socket retry.
 const send: SpeechPost = async (url, headers, body, signal, limit) => {
   assertSecureTlsEnv();
   if (url.href !== DOUBAO_FLASH && url.href !== DOUBAO_TTS_V3) validateHubProviderProbeBaseUrl(url.href);
@@ -57,35 +174,7 @@ const send: SpeechPost = async (url, headers, body, signal, limit) => {
   const addr = addresses.find(x => x.family === 4) ?? addresses[0];
   if (addr.family !== 4 && addr.family !== 6) throw new SpeechError("provider_unavailable", 503);
   signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const upstream = request(url, {
-      method: "POST", agent: false, signal, servername: url.hostname, rejectUnauthorized: true, minVersion: "TLSv1.2",
-      lookup: createPinnedProbeLookup(url.hostname, { address: addr.address, family: addr.family as 4 | 6 }),
-      headers: { ...headers, "Content-Length": String(body.length) },
-    }, res => {
-      const status = res.statusCode ?? 0;
-      const apiStatus = String(res.headers["x-api-status-code"] ?? "");
-      const type = res.headers["content-type"] ?? "";
-      if (status !== 200) {
-        resolve({ status, apiStatus, type, data: Buffer.alloc(0) });
-        res.destroy();
-        return;
-      }
-      let size = 0;
-      const chunks: Buffer[] = [];
-      res.on("data", (part: Buffer) => {
-        if ((size += part.length) > limit) {
-          reject(new SpeechError("invalid_response", 502));
-          res.destroy();
-        } else chunks.push(part);
-      });
-      res.on("error", reject);
-      res.on("aborted", () => reject(new SpeechError("unavailable", 502)));
-      res.on("end", () => resolve({ status, apiStatus, type, data: Buffer.concat(chunks) }));
-    });
-    upstream.on("error", reject);
-    upstream.end(body);
-  });
+  return postHttpsWithKeepAliveRetry(url, { address: addr.address, family: addr.family as 4 | 6 }, headers, body, signal, limit);
 };
 
 export const GROK_BASE = "https://api.grok.com/v1";
@@ -124,7 +213,6 @@ function wavBytes(raw: unknown) {
 export function resolveDoubaoTtsResourceIds(model: string, speaker: string): string[] {
   if (model === DOUBAO_TTS_RESOURCE_V2) return [DOUBAO_TTS_RESOURCE_V2];
   if (model === "seed-tts-1.0" || model === DOUBAO_TTS_RESOURCE_V1) return [DOUBAO_TTS_RESOURCE_V1];
-  if (/_uranus_bigtts$/i.test(speaker)) return [DOUBAO_TTS_RESOURCE_V2];
   if (/(?:_mars_bigtts|_moon_bigtts)$/i.test(speaker)) return [DOUBAO_TTS_RESOURCE_V1, DOUBAO_TTS_RESOURCE_V2];
   return [DOUBAO_TTS_RESOURCE_V2, DOUBAO_TTS_RESOURCE_V1];
 }
@@ -196,20 +284,23 @@ async function runDoubaoTts(
   signal: AbortSignal,
   post: SpeechPost,
 ) {
-  const speaker = config.voice.trim() || DEFAULT_DOUBAO_TTS_VOICE;
-  const resourceIds = resolveDoubaoTtsResourceIds(config.model, speaker);
+  const baseSpeaker = config.voice.trim() || DEFAULT_DOUBAO_TTS_VOICE;
+  const resourceIds = resolveDoubaoTtsResourceIds(config.model, baseSpeaker);
   const url = new URL(DOUBAO_TTS_V3);
-  const body = Buffer.from(JSON.stringify({
-    user: { uid: "agent-network-app" },
-    req_params: {
-      text,
-      speaker,
-      audio_params: { format: "mp3", sample_rate: 24000 },
-    },
-  }));
   for (let i = 0; i < resourceIds.length; i += 1) {
     const resourceId = resourceIds[i];
     const hasFallback = i + 1 < resourceIds.length;
+    const speaker = resourceId === DOUBAO_TTS_RESOURCE_V1 && /_uranus_bigtts$/i.test(baseSpeaker)
+      ? FALLBACK_DOUBAO_TTS_V1_VOICE
+      : baseSpeaker;
+    const body = Buffer.from(JSON.stringify({
+      user: { uid: "agent-network-app" },
+      req_params: {
+        text,
+        speaker,
+        audio_params: { format: "mp3", sample_rate: 24000 },
+      },
+    }));
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       "X-Api-Resource-Id": resourceId,

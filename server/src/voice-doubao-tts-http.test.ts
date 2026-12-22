@@ -100,9 +100,15 @@ describe("#6556 Doubao V3 BigModel TTS upstream protocol & 0.2.760 client compat
     expect(resolveDoubaoTtsResourceIds("seed-tts-1.0", "zh_female_cancan_mars_bigtts")).toEqual([DOUBAO_TTS_RESOURCE_V1]);
     expect(resolveDoubaoTtsResourceIds("volc.service_type.10029", "any_speaker")).toEqual([DOUBAO_TTS_RESOURCE_V1]);
 
-    // Auto routing under model="bigmodel":
-    expect(resolveDoubaoTtsResourceIds("bigmodel", "zh_female_vv_uranus_bigtts")).toEqual([DOUBAO_TTS_RESOURCE_V2]);
-    expect(resolveDoubaoTtsResourceIds("bigmodel", "zh_male_m191_uranus_bigtts")).toEqual([DOUBAO_TTS_RESOURCE_V2]);
+    // Auto routing under model="bigmodel": #6651 aligns _uranus_bigtts with client fallback [V2, V1]
+    expect(resolveDoubaoTtsResourceIds("bigmodel", "zh_female_vv_uranus_bigtts")).toEqual([
+      DOUBAO_TTS_RESOURCE_V2,
+      DOUBAO_TTS_RESOURCE_V1,
+    ]);
+    expect(resolveDoubaoTtsResourceIds("bigmodel", "zh_male_m191_uranus_bigtts")).toEqual([
+      DOUBAO_TTS_RESOURCE_V2,
+      DOUBAO_TTS_RESOURCE_V1,
+    ]);
     expect(resolveDoubaoTtsResourceIds("bigmodel", "zh_female_cancan_mars_bigtts")).toEqual([
       DOUBAO_TTS_RESOURCE_V1,
       DOUBAO_TTS_RESOURCE_V2,
@@ -505,5 +511,374 @@ describe("#6556 Doubao V3 BigModel TTS upstream protocol & 0.2.760 client compat
       expect(storedModels).not.toContain(secret);
       expect(storedAudit).not.toContain(secret);
     }
+  });
+
+  test("6. #6651 Doubao V3 _uranus_bigtts auto-falls back from V2 (45000030) to V1 with zh_female_cancan_mars_bigtts", async () => {
+    const {
+      DOUBAO_FLASH,
+      DOUBAO_TTS_RESOURCE_V1,
+      DOUBAO_TTS_RESOURCE_V2,
+      FALLBACK_DOUBAO_TTS_V1_VOICE,
+      runSpeech,
+    } = await import("./voice-upstream.js");
+    const key = "fixture-doubao-v2-to-v1-key-6651";
+    const attempts: Array<{ resourceId: string; speaker: string }> = [];
+
+    // (a) HTTP 403 + x-api-status-code: 45000030 on seed-tts-2.0 -> falls back to V1 + mars speaker
+    const resHttp = await runSpeech(
+      {
+        base: DOUBAO_FLASH,
+        key,
+        doubao: {
+          provider: "doubao",
+          auth_mode: "api-key",
+          app_id: "",
+          access_token: key,
+          endpoint: "",
+          stream_endpoint: "",
+          stream_resource_id: "",
+        },
+      },
+      { model: "bigmodel", voice: "zh_female_vv_uranus_bigtts" },
+      "tts",
+      { text: "仅开通 V1 资源时自动降级朗读" },
+      AbortSignal.timeout(5_000),
+      async (_url, headers, body) => {
+        const parsed = JSON.parse(body.toString("utf8"));
+        attempts.push({ resourceId: headers["X-Api-Resource-Id"], speaker: parsed.req_params.speaker });
+        if (headers["X-Api-Resource-Id"] === DOUBAO_TTS_RESOURCE_V2) {
+          return { status: 403, apiStatus: "45000030", type: "application/json", data: Buffer.alloc(0) };
+        }
+        return {
+          status: 200,
+          apiStatus: "20000000",
+          type: "application/json",
+          data: ndjsonLines([
+            { code: 0, data: SAMPLE_ID3_MP3.toString("base64") },
+            { code: 20000000, data: null },
+          ]),
+        };
+      },
+    );
+
+    expect(attempts).toEqual([
+      { resourceId: DOUBAO_TTS_RESOURCE_V2, speaker: "zh_female_vv_uranus_bigtts" },
+      { resourceId: DOUBAO_TTS_RESOURCE_V1, speaker: FALLBACK_DOUBAO_TTS_V1_VOICE },
+    ]);
+    if (!("audio" in resHttp)) throw new Error("expected audio result");
+    expect(CLIENT_02760_MP3_RE.test(resHttp.audio)).toBe(true);
+
+    // (b) NDJSON body code 45000030 on seed-tts-2.0 -> also falls back to V1 + mars speaker
+    const ndjsonAttempts: Array<{ resourceId: string; speaker: string }> = [];
+    const resNdjson = await runSpeech(
+      {
+        base: DOUBAO_FLASH,
+        key,
+        doubao: {
+          provider: "doubao",
+          auth_mode: "api-key",
+          app_id: "",
+          access_token: key,
+          endpoint: "",
+          stream_endpoint: "",
+          stream_resource_id: "",
+        },
+      },
+      { model: "bigmodel", voice: "zh_male_m191_uranus_bigtts" },
+      "tts",
+      { text: "JSON 行内 45000030 自动回退" },
+      AbortSignal.timeout(5_000),
+      async (_url, headers, body) => {
+        const parsed = JSON.parse(body.toString("utf8"));
+        ndjsonAttempts.push({ resourceId: headers["X-Api-Resource-Id"], speaker: parsed.req_params.speaker });
+        if (headers["X-Api-Resource-Id"] === DOUBAO_TTS_RESOURCE_V2) {
+          return {
+            status: 200,
+            type: "application/json",
+            data: ndjsonLines([{ code: 45000030, message: "resource not granted" }]),
+          };
+        }
+        return {
+          status: 200,
+          type: "audio/mpeg",
+          data: SAMPLE_MPEG2_FRAME,
+        };
+      },
+    );
+
+    expect(ndjsonAttempts).toEqual([
+      { resourceId: DOUBAO_TTS_RESOURCE_V2, speaker: "zh_male_m191_uranus_bigtts" },
+      { resourceId: DOUBAO_TTS_RESOURCE_V1, speaker: FALLBACK_DOUBAO_TTS_V1_VOICE },
+    ]);
+    if (!("audio" in resNdjson)) throw new Error("expected audio result");
+    expect(CLIENT_02760_MP3_RE.test(resNdjson.audio)).toBe(true);
+  });
+
+  test("7. #6651 Per-channel concurrency (4 TTS + 2 ASR), 60+ continuous sentences, and cross-minute rollover while active > 0", async () => {
+    const {
+      _resetVoiceModelQuotasForTest,
+      handleVoiceModels,
+      VOICE_CHANNEL_LIMITS,
+      VOICE_MAX_GLOBAL_INFLIGHT,
+    } = await import("./voice-models.js");
+
+    expect(VOICE_CHANNEL_LIMITS).toEqual({
+      grok: { maxActive: 1, maxPerMin: 3 },
+      asr: { maxActive: 2, maxPerMin: 45 },
+      tts: { maxActive: 4, maxPerMin: 90 },
+    });
+    expect(VOICE_MAX_GLOBAL_INFLIGHT).toBe(32);
+
+    // Ensure both ASR and TTS bindings are enabled on ownerNetworkId
+    const currentPanel = await api(ownerToken, "GET", "models");
+    const doubaoSrc = currentPanel.data.sources.find((s: any) => s.id === "doubao");
+    const ttsRevision = currentPanel.data.tts.revision;
+    const enableAsr = await api(ownerToken, "PUT", "models", {
+      channel: "asr",
+      action: "enable",
+      source: "doubao",
+      source_revision: doubaoSrc.revision,
+      model: "bigmodel",
+      revision: currentPanel.data.asr?.revision ?? null,
+      audience: "members",
+      user_ids: [],
+    });
+    expect(enableAsr.status).toBe(200);
+    const asrRevision = enableAsr.data.asr.revision;
+
+    // Minimal valid 16kHz 16-bit mono PCM WAV (44-byte header + 320 bytes = 10ms)
+    const pcmLen = 320;
+    const wav = Buffer.alloc(44 + pcmLen);
+    wav.write("RIFF", 0, "ascii");
+    wav.writeUInt32LE(36 + pcmLen, 4);
+    wav.write("WAVEfmt ", 8, "ascii");
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(16000, 24);
+    wav.writeUInt32LE(32000, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write("data", 36, "ascii");
+    wav.writeUInt32LE(pcmLen, 40);
+    const wavB64 = wav.toString("base64");
+
+    let fakeNow = 1_700_000_000_000;
+    _resetVoiceModelQuotasForTest(() => fakeNow);
+    const caller = { networkId: ownerNetworkId, userId: memberUserId };
+
+    const makeTtsReq = (text: string) =>
+      new Request("https://hub.example/api/voice/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel: "tts", revision: ttsRevision, text }),
+      });
+    const makeAsrReq = () =>
+      new Request("https://hub.example/api/voice/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel: "asr", revision: asrRevision, audio: wavB64 }),
+      });
+
+    // (a) 4 concurrent TTS + 2 concurrent ASR for the SAME user ALL succeed simultaneously;
+    //     5th concurrent TTS and 3rd concurrent ASR get 429.
+    const ttsGates: Array<() => void> = [];
+    const asrGates: Array<() => void> = [];
+    const startHeldTts = (idx: number) =>
+      handleVoiceModels(makeTtsReq(`并发第${idx}句`), caller, async () => {
+        await new Promise<void>(r => { ttsGates.push(r); });
+        return { status: 200, type: "audio/mpeg", data: SAMPLE_ID3_MP3 };
+      });
+    const startHeldAsr = () =>
+      handleVoiceModels(makeAsrReq(), caller, async () => {
+        await new Promise<void>(r => { asrGates.push(r); });
+        return {
+          status: 200,
+          apiStatus: "20000000",
+          type: "application/json",
+          data: Buffer.from(JSON.stringify({ result: { text: "继续说" } })),
+        };
+      });
+
+    const inflightTts = [1, 2, 3, 4].map(startHeldTts);
+    const inflightAsr = [1, 2].map(startHeldAsr);
+    while (ttsGates.length < 4 || asrGates.length < 2) {
+      await new Promise(r => setTimeout(r, 5));
+    }
+
+    const fifthTts = await handleVoiceModels(makeTtsReq("第5并发应限流"), caller, async () => ({
+      status: 200, type: "audio/mpeg", data: SAMPLE_ID3_MP3,
+    }));
+    expect(fifthTts.status).toBe(429);
+
+    const thirdAsr = await handleVoiceModels(makeAsrReq(), caller, async () => ({
+      status: 200, apiStatus: "20000000", type: "application/json",
+      data: Buffer.from(JSON.stringify({ result: { text: "超并发" } })),
+    }));
+    expect(thirdAsr.status).toBe(429);
+
+    for (const g of ttsGates) g();
+    for (const g of asrGates) g();
+    for (const r of await Promise.all([...inflightTts, ...inflightAsr])) {
+      expect(r.status).toBe(200);
+    }
+
+    // (b) 60 continuous streaming sentences within 1 minute produce ZERO 429s (previous 20/min cliff is gone).
+    for (let i = 0; i < 60; i++) {
+      const r = await handleVoiceModels(makeTtsReq(`连续播报第${i}句`), caller, async () => ({
+        status: 200, type: "audio/mpeg", data: SAMPLE_ID3_MP3,
+      }));
+      expect(r.status).toBe(200);
+    }
+
+    // Fill up to 89 total in minute 1 (4 + 60 = 64 done so far -> run 25 more = 89).
+    for (let i = 0; i < 25; i++) {
+      const r = await handleVoiceModels(makeTtsReq(`填充配额${i}`), caller, async () => ({
+        status: 200, type: "audio/mpeg", data: SAMPLE_ID3_MP3,
+      }));
+      expect(r.status).toBe(200);
+    }
+
+    // (c) Cross-minute rollover while activeCount > 0:
+    //     Hold the 90th request in-flight, confirm 91st inside minute 1 gets 429,
+    //     then advance clock by 60_001ms while 90th is STILL in-flight -> next request MUST reset window & succeed!
+    let releaseBoundaryReq!: () => void;
+    let boundaryEntered = false;
+    const req90Promise = handleVoiceModels(makeTtsReq("跨分钟边界在途第90句"), caller, async () => {
+      boundaryEntered = true;
+      await new Promise<void>(r => { releaseBoundaryReq = r; });
+      return { status: 200, type: "audio/mpeg", data: SAMPLE_ID3_MP3 };
+    });
+    while (!boundaryEntered) await new Promise(r => setTimeout(r, 5));
+
+    // Still inside minute 1 (count === 90) -> 429
+    const blocked91 = await handleVoiceModels(makeTtsReq("第91句仍在旧窗口"), caller, async () => ({
+      status: 200, type: "audio/mpeg", data: SAMPLE_ID3_MP3,
+    }));
+    expect(blocked91.status).toBe(429);
+
+    // Advance past 60s boundary WHILE req90 is STILL active (activeCount === 1)
+    fakeNow += 60_001;
+    const afterRollover = await handleVoiceModels(makeTtsReq("跨分钟窗口立即恢复"), caller, async () => ({
+      status: 200, type: "audio/mpeg", data: SAMPLE_ID3_MP3,
+    }));
+    expect(afterRollover.status).toBe(200);
+
+    releaseBoundaryReq();
+    expect((await req90Promise).status).toBe(200);
+
+    _resetVoiceModelQuotasForTest();
+  });
+
+  test("8. #6651 Bounded TLS Keep-Alive agent pool (by origin+pinnedIp) & single stale-socket retry on ECONNRESET", async () => {
+    const { EventEmitter } = await import("node:events");
+    const {
+      _resetVoiceUpstreamAgentsForTest,
+      getVoiceUpstreamKeepAliveAgent,
+      isRetryableStaleSocketError,
+      postHttpsWithKeepAliveRetry,
+    } = await import("./voice-upstream.js");
+
+    _resetVoiceUpstreamAgentsForTest();
+
+    // (a) Agent reuse per (origin, pinnedIp, family), isolation across IPs, and bounded 16-entry LRU eviction
+    const a1 = getVoiceUpstreamKeepAliveAgent("https://openspeech.bytedance.com", "203.0.113.10", 4);
+    const a2 = getVoiceUpstreamKeepAliveAgent("https://openspeech.bytedance.com", "203.0.113.10", 4);
+    const diffIp = getVoiceUpstreamKeepAliveAgent("https://openspeech.bytedance.com", "203.0.113.11", 4);
+    expect(a1).toBe(a2);
+    expect(a1).not.toBe(diffIp);
+    expect((a1 as any).keepAlive).toBe(true);
+    expect(a1.maxSockets).toBe(8);
+    expect(a1.maxFreeSockets).toBe(4);
+
+    for (let i = 0; i < 16; i++) {
+      getVoiceUpstreamKeepAliveAgent(`https://voice-${i}.example.com`, `198.51.100.${i + 1}`, 4);
+    }
+    const a3 = getVoiceUpstreamKeepAliveAgent("https://openspeech.bytedance.com", "203.0.113.10", 4);
+    expect(a3).not.toBe(a1);
+
+    // (b) Error classification
+    expect(isRetryableStaleSocketError(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }))).toBe(true);
+    expect(isRetryableStaleSocketError(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))).toBe(true);
+    expect(isRetryableStaleSocketError(new Error("socket hang up"))).toBe(true);
+    expect(isRetryableStaleSocketError(Object.assign(new Error("cert invalid"), { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" }))).toBe(false);
+
+    // (c) Stale pooled socket ECONNRESET before response headers transparently retries ONCE with fresh connection (agent: false)
+    const seenAgents: Array<unknown> = [];
+    const mockReqFn = ((_url: any, opts: any, cb: any) => {
+      seenAgents.push(opts.agent);
+      expect(opts.rejectUnauthorized).toBe(true);
+      expect(opts.minVersion).toBe("TLSv1.2");
+      expect(typeof opts.lookup).toBe("function");
+      const reqEmitter: any = new EventEmitter();
+      reqEmitter.destroy = () => {};
+      reqEmitter.end = () => {
+        if (seenAgents.length === 1) {
+          queueMicrotask(() => {
+            reqEmitter.emit("error", Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }));
+          });
+        } else {
+          queueMicrotask(() => {
+            const resEmitter: any = new EventEmitter();
+            resEmitter.statusCode = 200;
+            resEmitter.headers = { "content-type": "audio/mpeg", "x-api-status-code": "20000000" };
+            resEmitter.destroy = () => {};
+            cb(resEmitter);
+            resEmitter.emit("data", SAMPLE_ID3_MP3);
+            resEmitter.emit("end");
+          });
+        }
+      };
+      return reqEmitter;
+    }) as any;
+
+    const retryOk = await postHttpsWithKeepAliveRetry(
+      new URL("https://openspeech.bytedance.com/api/v3/tts/unidirectional"),
+      { address: "203.0.113.10", family: 4 },
+      { "Content-Type": "application/json" },
+      Buffer.from("{}"),
+      AbortSignal.timeout(5_000),
+      6 * 1024 * 1024,
+      mockReqFn,
+    );
+    expect(seenAgents.length).toBe(2);
+    expect(seenAgents[0]).not.toBe(false);
+    expect(seenAgents[1]).toBe(false);
+    expect(retryOk.status).toBe(200);
+    expect(retryOk.data.equals(SAMPLE_ID3_MP3)).toBe(true);
+
+    // (d) No retry if error occurs AFTER response headers arrived (mid-body reset)
+    let afterHeaderCalls = 0;
+    const midBodyFailReqFn = ((_url: any, _opts: any, cb: any) => {
+      afterHeaderCalls++;
+      const reqEmitter: any = new EventEmitter();
+      reqEmitter.destroy = () => {};
+      reqEmitter.end = () => {
+        queueMicrotask(() => {
+          const resEmitter: any = new EventEmitter();
+          resEmitter.statusCode = 200;
+          resEmitter.headers = { "content-type": "audio/mpeg" };
+          resEmitter.destroy = () => {};
+          cb(resEmitter);
+          resEmitter.emit("error", Object.assign(new Error("mid-stream ECONNRESET"), { code: "ECONNRESET" }));
+        });
+      };
+      return reqEmitter;
+    }) as any;
+
+    await expect(
+      postHttpsWithKeepAliveRetry(
+        new URL("https://openspeech.bytedance.com/api/v3/tts/unidirectional"),
+        { address: "203.0.113.10", family: 4 },
+        { "Content-Type": "application/json" },
+        Buffer.from("{}"),
+        AbortSignal.timeout(5_000),
+        6 * 1024 * 1024,
+        midBodyFailReqFn,
+      ),
+    ).rejects.toThrow("mid-stream ECONNRESET");
+    expect(afterHeaderCalls).toBe(1);
+
+    _resetVoiceUpstreamAgentsForTest();
   });
 });

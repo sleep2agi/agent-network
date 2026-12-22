@@ -223,20 +223,59 @@ function credentials(network: string, source: Source): SpeechSource {
   throw new SpeechError("provider_unavailable", 503);
 }
 
-// Don't allow double taps or retries to generate unbounded billable requests.
-const quotas = new Map<string, { count: number; until: number; active: boolean }>();
+// #6651 (parent #6649 PR2) — Per-channel concurrency & minute quota buckets:
+// - grok keeps strict 1 active / 3 per minute ephemeral token cap.
+// - asr (2 active / 45 per min) and tts (4 active / 90 per min) are isolated so
+//   streaming sentence prefetch (SentenceTtsQueue) and barge-in ASR never collide
+//   or hit a 40s 429 cliff.
+// - Expired windows reset count in-place even while activeCount > 0 so an in-flight
+//   request straddling the 60s boundary never blocks window rollover.
+export const VOICE_CHANNEL_LIMITS: Record<Channel, { maxActive: number; maxPerMin: number }> = {
+  grok: { maxActive: 1, maxPerMin: 3 },
+  asr: { maxActive: 2, maxPerMin: 45 },
+  tts: { maxActive: 4, maxPerMin: 90 },
+};
+export const VOICE_MAX_GLOBAL_INFLIGHT = 32;
+
+type QuotaState = { count: number; until: number; activeCount: number };
+const quotas = new Map<string, QuotaState>();
 let inflight = 0;
-function reserve({ networkId, userId }: Caller, realtime: boolean) {
-  const now = Date.now();
-  for (const [key, state] of quotas) if (state.until <= now && !state.active) quotas.delete(key);
-  const key = JSON.stringify([networkId, userId, realtime]);
-  const entry = quotas.get(key) ?? { count: 0, until: now + 60_000, active: false };
-  if (entry.active || entry.count >= (realtime ? 3 : 20) || inflight >= 12) throw new SpeechError("rate_limited", 429);
-  quotas.set(key, entry);
-  entry.active = true;
+let quotaNow: () => number = () => Date.now();
+
+export function _resetVoiceModelQuotasForTest(customNow?: () => number): void {
+  quotas.clear();
+  inflight = 0;
+  quotaNow = customNow ?? (() => Date.now());
+}
+
+function reserve({ networkId, userId }: Caller, channel: Channel) {
+  const now = quotaNow();
+  for (const [key, state] of quotas) {
+    if (state.until <= now && state.activeCount === 0) quotas.delete(key);
+  }
+  const limits = VOICE_CHANNEL_LIMITS[channel];
+  const key = JSON.stringify([networkId, userId, channel]);
+  let entry = quotas.get(key);
+  if (!entry) {
+    entry = { count: 0, until: now + 60_000, activeCount: 0 };
+    quotas.set(key, entry);
+  } else if (entry.until <= now) {
+    entry.count = 0;
+    entry.until = now + 60_000;
+  }
+  if (entry.activeCount >= limits.maxActive || entry.count >= limits.maxPerMin || inflight >= VOICE_MAX_GLOBAL_INFLIGHT) {
+    throw new SpeechError("rate_limited", 429);
+  }
+  entry.activeCount++;
   entry.count++;
   inflight++;
-  return () => { entry.active = false; inflight--; };
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    entry.activeCount = Math.max(0, entry.activeCount - 1);
+    inflight = Math.max(0, inflight - 1);
+  };
 }
 
 const json = (result: unknown, status = 200) =>
@@ -265,7 +304,7 @@ export async function handleVoiceModels(req: Request, caller: Caller, post?: Spe
     }
     if (channel === "asr" && body.options !== undefined) parseAsrSpeechOptions(body.options);
     const { b, source } = requireBinding(caller, channel, revision);
-    const release = reserve(caller, channel === "grok");
+    const release = reserve(caller, channel);
     try {
       const signal = AbortSignal.any([req.signal, AbortSignal.timeout(25_000)]);
       signal.throwIfAborted();
