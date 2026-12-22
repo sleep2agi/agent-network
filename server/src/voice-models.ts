@@ -8,6 +8,7 @@ import { getHubProviderEndpointsMap, isValidHubProviderModelId } from "./hub-pro
 import { validateHubProviderProbeBaseUrl } from "./probe-validate.js";
 import { vaultGet, vaultGetMeta } from "./vault.js";
 import { readNetworkVoiceConfig, readNetworkVoiceCredentials, saveNetworkVoiceConfig } from "./voice-asr.js";
+import { parseAsrSpeechOptions } from "./voice-denoise.js";
 import {
   DEFAULT_DOUBAO_TTS_VOICE, DOUBAO_FLASH, DOUBAO_TTS_RESOURCE_V2, readSpeechInput, runSpeech,
   GROK_BASE, isGrokVoice, mintGrokVoice, SpeechError, type SpeechPost, type SpeechSource,
@@ -258,9 +259,11 @@ export async function handleVoiceModels(req: Request, caller: Caller, post?: Spe
       if (Object.keys(body).some(key => !allowedKeys.includes(key))) throw new SpeechError("invalid_input");
     }
     if (writing) return json(save(caller, channel, body));
-    if (Object.keys(body).some(key => !["channel", "revision", channel === "asr" ? "audio" : "text"].includes(key))) {
+    const allowedPostKeys = channel === "asr" ? ["channel", "revision", "audio", "options"] : ["channel", "revision", "text"];
+    if (Object.keys(body).some(key => !allowedPostKeys.includes(key))) {
       throw new SpeechError("invalid_input");
     }
+    if (channel === "asr" && body.options !== undefined) parseAsrSpeechOptions(body.options);
     const { b, source } = requireBinding(caller, channel, revision);
     const release = reserve(caller, channel === "grok");
     try {
