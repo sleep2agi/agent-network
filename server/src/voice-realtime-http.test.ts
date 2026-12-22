@@ -1,7 +1,8 @@
 // #6564 (parent #6560) — Hub /api/voice/realtime streaming sentence-chunked phone engine
 // & dual-gated oral confirmation background task dispatch tests.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1065,5 +1066,533 @@ describe("#6564 /api/voice/realtime streaming engine & oral confirmation dispatc
     );
     expect(afterRelease.status).toBe(200);
     expect(parseSse(await afterRelease.text()).find(e => e.event === "sentence")?.data.text).toBe("已经恢复正常了。");
+  });
+
+  test("12. #6639 Inline vision_frame routes to OpenAI-compat vision model with data URL & advertises voice_vision_v1", async () => {
+    const {
+      _resetVoiceRealtimeDegradedForTest,
+      _resetVoiceRealtimeQuotasForTest,
+      getVoiceRealtimeConfig,
+      handleVoiceRealtime,
+      matchesImageMagicBytes,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+    _resetVoiceRealtimeQuotasForTest();
+
+    // Minimal valid WebP (RIFF....WEBP)
+    const validWebp = Buffer.concat([
+      Buffer.from("RIFF", "ascii"),
+      Buffer.from([0x10, 0x00, 0x00, 0x00]),
+      Buffer.from("WEBP", "ascii"),
+      Buffer.from("VP8 ", "ascii"),
+      Buffer.alloc(16, 0x2a),
+    ]);
+    expect(matchesImageMagicBytes(validWebp, "image/webp")).toBe(true);
+    expect(matchesImageMagicBytes(validWebp, "image/png")).toBe(false);
+
+    // Seed a verified vision provider on netA alongside existing qwen-plus
+    await seedProvider(
+      netA,
+      "dashscope-vl",
+      "通义视觉",
+      "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      ["qwen-vl-plus"],
+      PROVIDER_SECRET,
+      true,
+      "verified",
+      190,
+    );
+    expect(getVoiceRealtimeConfig(netA)).toMatchObject({
+      voice_realtime_v1: true,
+      voice_vision_v1: true,
+      realtime_vision_model: "qwen-vl-plus",
+      realtime_vision_provider: "通义视觉",
+    });
+
+    const caller = { userId: ownerUserId, username: ownerUsername, tokenId: "tok_owner", isAdmin: false, defaultNetworkId: netA };
+    let capturedBody: any = null;
+    let capturedUrl = "";
+
+    const res = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "帮我看下这个报错弹窗是什么意思",
+        vision_frame: {
+          mime: "image/webp",
+          data_base64: validWebp.toString("base64"),
+          source: "screen",
+          width: 1280,
+          height: 720,
+        },
+      }),
+      caller,
+      {
+        streamPost: async (url, _headers, body) => {
+          capturedUrl = url.href;
+          capturedBody = JSON.parse(body.toString("utf8"));
+          return {
+            status: 200,
+            contentType: "text/event-stream",
+            stream: (async function* () {
+              yield sseChunk({ content: "我看到屏幕上报了连接超时，可以先重试一次。" });
+              yield Buffer.from("data: [DONE]\n\n", "utf8");
+            })(),
+          };
+        },
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(capturedUrl).toBe("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions");
+    expect(capturedBody.model).toBe("qwen-vl-plus");
+    const lastMsg = capturedBody.messages[capturedBody.messages.length - 1];
+    expect(Array.isArray(lastMsg.content)).toBe(true);
+    expect(lastMsg.content[1]).toEqual({
+      type: "image_url",
+      image_url: { url: `data:image/webp;base64,${validWebp.toString("base64")}`, detail: "low" },
+    });
+
+    const events = parseSse(await res.text());
+    expect(events.filter(e => e.event === "sentence").map(e => e.data.text).join("")).toBe(
+      "我看到屏幕上报了连接超时，可以先重试一次。",
+    );
+    expect(events.find(e => e.event === "done")?.data).toMatchObject({
+      model: "qwen-vl-plus",
+      vision_used: true,
+      vision_degraded: false,
+      dispatched: false,
+    });
+  });
+
+  test("13. #6639 Anthropic Messages vision route streams text + tool_use & persists inline frame as structured meta.attachments", async () => {
+    const { db } = await import("./db.js");
+    const { vaultUpsert } = await import("./vault.js");
+    const {
+      _resetVoiceRealtimeDegradedForTest,
+      _resetVoiceRealtimeQuotasForTest,
+      handleVoiceRealtime,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+    _resetVoiceRealtimeQuotasForTest();
+
+    // Isolated network with ONLY an anthropic-messages vision provider
+    const { register } = await import("./auth.js");
+    const anthUser = register(`vrt_anth_${process.pid}_${Date.now()}`, "VoiceAnth-1!", undefined, "anth");
+    expect(anthUser.ok).toBe(true);
+    const netAnth = anthUser.network_id!;
+    const anthAlias = "rt-anth-worker";
+    const anthNodeId = "n_rt_anth_1";
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, display_name, runtime, model, network_id, owner_user_id, lifecycle_state)
+       VALUES (?1, ?2, ?2, 'Anthropic视觉节点', 'claude-agent-sdk', 'claude-sonnet-4-5', ?3, ?4, 'active')`,
+      [anthNodeId, anthAlias, netAnth, anthUser.user!.user_id],
+    );
+    db.run(
+      `INSERT INTO sessions (alias, node_id, status, network_id) VALUES (?1, ?2, 'online', ?3)`,
+      [anthAlias, anthNodeId, netAnth],
+    );
+
+    const anthSecret = "sk-ant-fixture-secret-vision-1234567890";
+    vaultUpsert(netAnth, "hub_provider_anthropic_key", anthSecret);
+    db.run(
+      `INSERT INTO hub_provider_configs (network_id, provider_id, config_json, secret_key_ref, revision, updated_at, verification, verification_latency_ms)
+       VALUES (?1, 'anthropic', ?2, 'hub_provider_anthropic_key', 1, ?3, 'verified', 210)`,
+      [
+        netAnth,
+        JSON.stringify({
+          id: "anthropic",
+          label: "Anthropic",
+          protocol: "anthropic-messages",
+          baseUrl: "https://api.anthropic.com",
+          models: ["claude-sonnet-4-5"],
+          enabled: true,
+        }),
+        Date.now(),
+      ],
+    );
+
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(32, 0x55),
+    ]);
+    const uploadsRoot = join(DIR, "uploads-anth");
+    const observerEvents: any[] = [];
+    let capturedUrl = "";
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: any = null;
+
+    const res = await handleVoiceRealtime(
+      makeReq({
+        network_id: netAnth,
+        alias: anthAlias,
+        node_id: anthNodeId,
+        text: "帮我把画面里这个 TypeScript 报错顺手修掉",
+        dispatch_mode: "direct_async",
+        vision_frame: {
+          mime: "image/png",
+          data_base64: validPng.toString("base64"),
+          source: "window",
+          width: 960,
+          height: 540,
+        },
+      }),
+      { userId: anthUser.user!.user_id, username: anthUser.user!.username, tokenId: "tok_anth", isAdmin: false, defaultNetworkId: netAnth },
+      {
+        uploadsRoot,
+        notify: () => {},
+        notifyObserver: (_nid, ev) => { observerEvents.push(ev); },
+        streamPost: async (url, headers, body) => {
+          capturedUrl = url.href;
+          capturedHeaders = headers;
+          capturedBody = JSON.parse(body.toString("utf8"));
+          return {
+            status: 200,
+            contentType: "text/event-stream",
+            stream: (async function* () {
+              yield Buffer.from(
+                `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "好的，后台去修这个报错，你可以继续说。" } })}\n\n`,
+                "utf8",
+              );
+              yield Buffer.from(
+                `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", content_block: { type: "tool_use", id: "toolu_1", name: "confirm_and_dispatch", input: {} } })}\n\n`,
+                "utf8",
+              );
+              yield Buffer.from(
+                `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "input_json_delta", partial_json: JSON.stringify({ task: "修复截图里的 TypeScript 类型报错，不要写 /api/files/evil1234", summary: "修复截图中的 TS 报错" }) } })}\n\n`,
+                "utf8",
+              );
+              yield Buffer.from(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`, "utf8");
+            })(),
+          };
+        },
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(capturedUrl).toBe("https://api.anthropic.com/v1/messages");
+    expect(capturedHeaders["x-api-key"]).toBe(anthSecret);
+    expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
+    expect(capturedBody.model).toBe("claude-sonnet-4-5");
+    expect(capturedBody.messages[0].content[0]).toEqual({
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: validPng.toString("base64") },
+    });
+
+    const events = parseSse(await res.text());
+    const dispatched = events.find(e => e.event === "task_dispatched");
+    expect(dispatched).toBeTruthy();
+    expect(dispatched!.data.attachments).toHaveLength(1);
+    const att = dispatched!.data.attachments[0];
+    expect(att).toMatchObject({ type: "file", mime: "image/png", size: validPng.length });
+    expect(att.file_id).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+
+    // Stored DB row carries structured meta.attachments and ZERO bare /api/files/<id> in content (#5916)
+    const row = db.get<{ content: string; meta_json: string }>(
+      "SELECT content, meta_json FROM tasks WHERE task_id=?1",
+      dispatched!.data.task_id,
+    );
+    expect(row!.content).not.toContain("/api/files/");
+    const meta = JSON.parse(row!.meta_json);
+    expect(meta.attachments).toHaveLength(1);
+    expect(meta.attachments[0].file_id).toBe(att.file_id);
+    expect(observerEvents.at(-1)?.request_attachment_count).toBe(1);
+
+    // Verify persisted index entry is scoped to netAnth & caller
+    const idx = JSON.parse(readFileSync(join(uploadsRoot, ".index", `${att.file_id}.json`), "utf8"));
+    expect(idx.network_id).toBe(netAnth);
+    expect(idx.owner_id).toBe(anthUser.user!.user_id);
+    expect(idx.mime).toBe("image/png");
+  });
+
+  test("14. #6639 Inline vision_frame rejects >120KB with 413 and invalid magic bytes / MIME with 400", async () => {
+    const {
+      _resetVoiceRealtimeQuotasForTest,
+      handleVoiceRealtime,
+      MAX_INLINE_VISION_BYTES,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeQuotasForTest();
+    const caller = { userId: ownerUserId, username: ownerUsername, tokenId: "tok_owner", isAdmin: false, defaultNetworkId: netA };
+
+    // > 120 KB valid WebP -> 413 vision_frame_too_large
+    const oversizedWebp = Buffer.concat([
+      Buffer.from("RIFF", "ascii"),
+      Buffer.from([0x10, 0x00, 0x00, 0x00]),
+      Buffer.from("WEBP", "ascii"),
+      Buffer.alloc(MAX_INLINE_VISION_BYTES + 1024, 0x41),
+    ]);
+    const r413 = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "看下这张超大图",
+        vision_frame: { mime: "image/webp", data_base64: oversizedWebp.toString("base64") },
+      }),
+      caller,
+      { streamPost: async () => { throw new Error("must not call upstream on >120KB frame"); } },
+    );
+    expect(r413.status).toBe(413);
+    expect(await r413.json()).toEqual({ ok: false, error: "vision_frame_too_large" });
+
+    // Spoofed magic bytes (plain text claiming image/webp) -> 400 invalid_vision_frame
+    const rBadMagic = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "看下伪造图",
+        vision_frame: { mime: "image/webp", data_base64: Buffer.from("NOT_A_REAL_WEBP_IMAGE").toString("base64") },
+      }),
+      caller,
+      { streamPost: async () => { throw new Error("must not call upstream on spoofed magic bytes"); } },
+    );
+    expect(rBadMagic.status).toBe(400);
+    expect(await rBadMagic.json()).toEqual({ ok: false, error: "invalid_vision_frame" });
+
+    // Disallowed MIME (image/svg+xml) -> 400 invalid_vision_frame
+    const rSvg = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "看下 svg",
+        vision_frame: { mime: "image/svg+xml", data_base64: Buffer.from("<svg/>").toString("base64") },
+      }),
+      caller,
+      { streamPost: async () => { throw new Error("must not call upstream on svg"); } },
+    );
+    expect(rSvg.status).toBe(400);
+    expect(await rSvg.json()).toEqual({ ok: false, error: "invalid_vision_frame" });
+  });
+
+  test("15. #6639 Uploaded file_id enforces same-network + DM fail-closed 403, <=2MB cap, and reuses file_id on direct_async dispatch", async () => {
+    const { db } = await import("./db.js");
+    const {
+      _resetVoiceRealtimeDegradedForTest,
+      _resetVoiceRealtimeQuotasForTest,
+      handleVoiceRealtime,
+      MAX_FILE_VISION_BYTES,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+    _resetVoiceRealtimeQuotasForTest();
+
+    const uploadsRoot = join(DIR, "uploads-fileid-authz");
+    const validJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x33)]);
+    const writeFixtureUpload = (
+      fileId: string,
+      opts: { networkId: string; ownerId: string; scope?: "dm"; sizeOverride?: number; bytes?: Buffer },
+    ) => {
+      const bytes = opts.bytes ?? validJpeg;
+      const bucket = "2026-12-22";
+      mkdirSync(join(uploadsRoot, bucket), { recursive: true });
+      mkdirSync(join(uploadsRoot, ".index"), { recursive: true });
+      writeFileSync(join(uploadsRoot, bucket, `${fileId}.jpg`), bytes);
+      const entry: Record<string, unknown> = {
+        file_id: fileId,
+        date_bucket: bucket,
+        ext: ".jpg",
+        name: `${fileId}.jpg`,
+        mime: "image/jpeg",
+        size: opts.sizeOverride ?? bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        uploaded_at: new Date().toISOString(),
+        owner_id: opts.ownerId,
+        network_id: opts.networkId,
+        ...(opts.scope ? { scope: opts.scope } : {}),
+      };
+      writeFileSync(join(uploadsRoot, ".index", `${fileId}.json`), JSON.stringify(entry));
+    };
+
+    const caller = { userId: ownerUserId, username: ownerUsername, tokenId: "tok_owner", isAdmin: false, defaultNetworkId: netA };
+
+    // (a) Cross-network file_id (belongs to netB) -> 403 file_access_denied
+    writeFixtureUpload("crossnet_12345678", { networkId: netB, ownerId: ownerUserId });
+    const rCrossNet = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "看下别网的图",
+        vision_frame: { mime: "image/jpeg", file_id: "crossnet_12345678" },
+      }),
+      caller,
+      { uploadsRoot, streamPost: async () => { throw new Error("must not call upstream on cross-network file_id"); } },
+    );
+    expect(rCrossNet.status).toBe(403);
+    expect(await rCrossNet.json()).toEqual({ ok: false, error: "file_access_denied" });
+
+    // (b) DM-scoped file uploaded by another user in same network -> 403 file_access_denied
+    writeFixtureUpload("dmsecret_12345678", { networkId: netA, ownerId: "u_someone_else", scope: "dm" });
+    const rDmDenied = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "看下私信图",
+        vision_frame: { mime: "image/jpeg", file_id: "dmsecret_12345678" },
+      }),
+      caller,
+      { uploadsRoot, streamPost: async () => { throw new Error("must not call upstream on unauthorized DM file"); } },
+    );
+    expect(rDmDenied.status).toBe(403);
+    expect(await rDmDenied.json()).toEqual({ ok: false, error: "file_access_denied" });
+
+    // (c) >2MB same-network file_id -> 413 vision_frame_too_large
+    writeFixtureUpload("toobigfl_12345678", { networkId: netA, ownerId: ownerUserId, sizeOverride: MAX_FILE_VISION_BYTES + 1 });
+    const rTooBig = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "看下超大附件",
+        vision_frame: { mime: "image/jpeg", file_id: "toobigfl_12345678" },
+      }),
+      caller,
+      { uploadsRoot, streamPost: async () => { throw new Error("must not call upstream on >2MB file_id"); } },
+    );
+    expect(rTooBig.status).toBe(413);
+    expect(await rTooBig.json()).toEqual({ ok: false, error: "vision_frame_too_large" });
+
+    // (d) Authorized same-network file_id -> succeeds & reuses exact file_id in meta.attachments on direct_async dispatch
+    writeFixtureUpload("validimg_12345678", { networkId: netA, ownerId: ownerUserId });
+    const rOk = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "按这张图帮我后台查一下",
+        dispatch_mode: "direct_async",
+        vision_frame: { mime: "image/jpeg", file_id: "validimg_12345678", source: "camera" },
+      }),
+      caller,
+      {
+        uploadsRoot,
+        notify: () => {},
+        streamPost: async () => ({
+          status: 200,
+          contentType: "text/event-stream",
+          stream: (async function* () {
+            yield sseChunk({ content: "好的，后台按这张图去查了。" });
+            yield sseChunk({
+              tool_calls: [{
+                function: {
+                  name: "confirm_and_dispatch",
+                  arguments: JSON.stringify({ task: "根据用户提供的设备照片核查报错灯状态", summary: "核查照片中的设备状态" }),
+                },
+              }],
+            });
+            yield Buffer.from("data: [DONE]\n\n", "utf8");
+          })(),
+        }),
+      },
+    );
+    expect(rOk.status).toBe(200);
+    const events = parseSse(await rOk.text());
+    const dispatched = events.find(e => e.event === "task_dispatched");
+    expect(dispatched).toBeTruthy();
+    expect(dispatched!.data.attachments).toHaveLength(1);
+    expect(dispatched!.data.attachments[0].file_id).toBe("validimg_12345678");
+    const taskRow = db.get<{ meta_json: string }>("SELECT meta_json FROM tasks WHERE task_id=?1", dispatched!.data.task_id);
+    expect(JSON.parse(taskRow!.meta_json).attachments[0].file_id).toBe("validimg_12345678");
+  });
+
+  test("16. #6639 No-vision-model graceful SSE fallback (never 500 or drop call)", async () => {
+    const { db } = await import("./db.js");
+    const { register } = await import("./auth.js");
+    const {
+      _resetVoiceRealtimeDegradedForTest,
+      _resetVoiceRealtimeQuotasForTest,
+      getVoiceRealtimeConfig,
+      handleVoiceRealtime,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+    _resetVoiceRealtimeQuotasForTest();
+
+    const validWebp = Buffer.concat([
+      Buffer.from("RIFF", "ascii"),
+      Buffer.from([0x10, 0x00, 0x00, 0x00]),
+      Buffer.from("WEBP", "ascii"),
+      Buffer.alloc(16, 0x11),
+    ]);
+
+    // (a) Network with ZERO models at all -> still 200 SSE vision_fallback + spoken sentence (never 500/503)
+    const emptyOwner = register(`vrt_novis_empty_${process.pid}_${Date.now()}`, "NoVisEmpty-1!", undefined, "nv");
+    expect(emptyOwner.ok).toBe(true);
+    const netEmpty = emptyOwner.network_id!;
+    db.run(
+      `INSERT INTO nodes (node_id, node_name, alias, runtime, network_id, owner_user_id, lifecycle_state) VALUES ('n_nv_empty', 'nv-empty', 'nv-empty', 'codex-sdk', ?1, ?2, 'active')`,
+      [netEmpty, emptyOwner.user!.user_id],
+    );
+    db.run(`INSERT INTO sessions (alias, node_id, status, network_id) VALUES ('nv-empty', 'n_nv_empty', 'online', ?1)`, [netEmpty]);
+    expect(getVoiceRealtimeConfig(netEmpty)).toMatchObject({ voice_realtime_v1: false, voice_vision_v1: false });
+
+    const rEmpty = await handleVoiceRealtime(
+      makeReq({
+        network_id: netEmpty,
+        alias: "nv-empty",
+        node_id: "n_nv_empty",
+        text: "你看我屏幕上有啥",
+        vision_frame: { mime: "image/webp", data_base64: validWebp.toString("base64") },
+      }),
+      { userId: emptyOwner.user!.user_id, username: emptyOwner.user!.username, tokenId: "tok_nv_e", isAdmin: false, defaultNetworkId: netEmpty },
+    );
+    expect(rEmpty.status).toBe(200);
+    expect(rEmpty.headers.get("content-type")).toContain("text/event-stream");
+    const emptyEvents = parseSse(await rEmpty.text());
+    expect(emptyEvents.find(e => e.event === "vision_fallback")?.data).toEqual({
+      reason: "no_vision_model",
+      degraded_to_text: true,
+    });
+    expect(emptyEvents.filter(e => e.event === "sentence").length).toBe(1);
+    expect(emptyEvents.find(e => e.event === "done")?.data).toMatchObject({
+      vision_used: false,
+      vision_degraded: true,
+      dispatched: false,
+    });
+
+    // (b) Network with ONLY text-only model (deepseek-chat) -> emits vision_fallback + streams text-only model smoothly
+    await seedProvider(netEmpty, "deepseek", "DeepSeek", "https://api.deepseek.com/v1", ["deepseek-chat"], DEEPSEEK_SECRET, true, "verified", 250);
+    expect(getVoiceRealtimeConfig(netEmpty)).toMatchObject({ voice_realtime_v1: true, voice_vision_v1: false });
+
+    let receivedBody: any = null;
+    const rDegraded = await handleVoiceRealtime(
+      makeReq({
+        network_id: netEmpty,
+        alias: "nv-empty",
+        node_id: "n_nv_empty",
+        text: "你看我屏幕上有啥",
+        vision_frame: { mime: "image/webp", data_base64: validWebp.toString("base64") },
+      }),
+      { userId: emptyOwner.user!.user_id, username: emptyOwner.user!.username, tokenId: "tok_nv_e", isAdmin: false, defaultNetworkId: netEmpty },
+      {
+        streamPost: async (_url, _headers, body) => {
+          receivedBody = JSON.parse(body.toString("utf8"));
+          return {
+            status: 200,
+            contentType: "text/event-stream",
+            stream: (async function* () {
+              yield sseChunk({ content: "当前看不到你的画面，你可以直接口述报错信息。" });
+              yield Buffer.from("data: [DONE]\n\n", "utf8");
+            })(),
+          };
+        },
+      },
+    );
+    expect(rDegraded.status).toBe(200);
+    // Text-only fallback must NOT send image_url blocks to a text-only model
+    expect(typeof receivedBody.messages[receivedBody.messages.length - 1].content).toBe("string");
+    const degEvents = parseSse(await rDegraded.text());
+    expect(degEvents[0]).toEqual({
+      event: "vision_fallback",
+      data: { reason: "no_vision_model", degraded_to_text: true },
+    });
+    expect(degEvents.filter(e => e.event === "sentence").map(e => e.data.text).join("")).toBe("当前看不到你的画面，你可以直接口述报错信息。");
+    expect(degEvents.find(e => e.event === "done")?.data).toMatchObject({
+      model: "deepseek-chat",
+      vision_used: false,
+      vision_degraded: true,
+    });
   });
 });

@@ -2,12 +2,14 @@ import { describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
@@ -559,6 +561,8 @@ describe("local-ipc-server (#5995 v1 protocol & security)", () => {
     expect(cliSrc).toContain("executeTurnInterrupt");
     expect(cliSrc).toContain("suppressActiveTurnRetries");
     expect(cliSrc).toContain("localIpcServer?.stop()");
+    expect(cliSrc).toContain("onVisionTurn:");
+    expect(cliSrc).toContain("localVision: true");
 
     const acpSrc = readFileSync(path.join(import.meta.dir, "grok-build-acp", "runtime.ts"), "utf8");
     for (const phase of ["spawning", "connecting", "loading_session", "setting_model", "prompting"]) {
@@ -566,4 +570,166 @@ describe("local-ipc-server (#5995 v1 protocol & security)", () => {
     }
     expect(acpSrc).toContain("opts.shouldSuppressRetry?.()");
   });
+
+  if (process.platform !== "win32") {
+    test("#6639 Local IPC vision_turn accepts valid .anet/local-attachments keyframe (zero-cloud) and blocks symlink/traversal/hardlink/spoof/>2MiB", async () => {
+      const { home, nodeDir, runDir } = makeTempEnv("ipc-vis-");
+      const projectDir = path.join(home, "private-project-dir");
+      const stagingDir = path.join(projectDir, ".anet", "local-attachments");
+      mkdirSync(stagingDir, { recursive: true });
+
+      const validWebp = Buffer.concat([
+        Buffer.from("RIFF", "ascii"),
+        Buffer.from([0x10, 0x00, 0x00, 0x00]),
+        Buffer.from("WEBP", "ascii"),
+        Buffer.alloc(24, 0x42),
+      ]);
+      const validPng = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.alloc(24, 0x43),
+      ]);
+      writeFileSync(path.join(stagingDir, "screen-01.webp"), validWebp);
+      writeFileSync(path.join(stagingDir, "fake.webp"), Buffer.from("plain text not webp"));
+
+      const outsideTarget = path.join(home, "outside-secret.png");
+      writeFileSync(outsideTarget, validPng);
+      symlinkSync(outsideTarget, path.join(stagingDir, "escape-sym.png"));
+      linkSync(outsideTarget, path.join(stagingDir, "escape-hard.png"));
+
+      const oversizedPath = path.join(stagingDir, "oversized.png");
+      writeFileSync(oversizedPath, validPng);
+      truncateSync(oversizedPath, 2 * 1024 * 1024 + 1);
+
+      const received: any[] = [];
+      const bus = createLocalStreamBus();
+      const srv = await startLocalIpcServer({
+        nodeId: "n_vision_ipc_1",
+        networkId: "net_v1",
+        hubUrl: "https://hub.example.com",
+        runtime: "codex-sdk",
+        nodeDir,
+        home,
+        runDir,
+        projectDir,
+        bus,
+        capabilities: () => ({ interrupt: true, stop: true, steer: true, localAttachments: true, localVision: true }),
+        onControl: async () => ({ ok: true, interrupted: false }),
+        onVisionTurn: async (req) => {
+          received.push(req);
+          return { ok: true, accepted: true, task_id: req.taskId ?? "local-vision-ok-1" };
+        },
+        controlMaxPerClient: 20,
+        controlMaxGlobal: 20,
+      });
+
+      try {
+        const disc = JSON.parse(readFileSync(srv.discoveryPath!, "utf8"));
+        const client = new NdjsonTestClient(srv.endpoint!);
+        await client.waitConnected();
+
+        // 1. Auth advertises localVision: true
+        client.send({ id: "a1", cmd: "auth", version: 1, node_id: "n_vision_ipc_1", token: disc.token });
+        await client.waitForFrameCount(1);
+        expect(client.frames[0]).toMatchObject({
+          id: "a1",
+          ok: true,
+          capabilities: { localAttachments: true, localVision: true },
+        });
+
+        // 2. Valid zero-cloud vision_turn succeeds and hands real absPath to runtime
+        client.send({
+          id: "v1",
+          cmd: "vision_turn",
+          text: "帮我看下这个报错",
+          task_id: "turn-local-1",
+          vision_frame: {
+            local_rel_path: ".anet/local-attachments/screen-01.webp",
+            mime: "image/webp",
+            source: "screen",
+            width: 1280,
+            height: 720,
+          },
+        });
+        await client.waitForFrameCount(2);
+        expect(client.frames[1]).toEqual({
+          id: "v1",
+          ok: true,
+          accepted: true,
+          task_id: "turn-local-1",
+        });
+        expect(received).toHaveLength(1);
+        expect(received[0]).toMatchObject({
+          text: "帮我看下这个报错",
+          taskId: "turn-local-1",
+          visionFrame: {
+            relPath: ".anet/local-attachments/screen-01.webp",
+            mime: "image/webp",
+            size: validWebp.length,
+            source: "screen",
+            width: 1280,
+            height: 720,
+          },
+        });
+
+        // 3. Symlink escape -> untrusted_local_path & zero host path leakage
+        client.send({
+          id: "v2",
+          cmd: "vision_turn",
+          text: "看符号链接",
+          vision_frame: { local_rel_path: ".anet/local-attachments/escape-sym.png", mime: "image/png" },
+        });
+        await client.waitForFrameCount(3);
+        expect(client.frames[2]).toMatchObject({ id: "v2", ok: false, accepted: false, code: "untrusted_local_path" });
+        expect(String(client.frames[2].error)).not.toContain(projectDir);
+        expect(String(client.frames[2].error)).not.toContain(outsideTarget);
+
+        // 4. .. traversal -> untrusted_local_path
+        client.send({
+          id: "v3",
+          cmd: "vision_turn",
+          text: "看目录穿越",
+          vision_frame: { local_rel_path: ".anet/local-attachments/../../../etc/passwd" },
+        });
+        await client.waitForFrameCount(4);
+        expect(client.frames[3]).toMatchObject({ id: "v3", ok: false, accepted: false, code: "untrusted_local_path" });
+        expect(String(client.frames[3].error)).not.toContain(projectDir);
+
+        // 5. Hardlink -> untrusted_local_path
+        client.send({
+          id: "v4",
+          cmd: "vision_turn",
+          text: "看硬链接",
+          vision_frame: { local_rel_path: ".anet/local-attachments/escape-hard.png", mime: "image/png" },
+        });
+        await client.waitForFrameCount(5);
+        expect(client.frames[4]).toMatchObject({ id: "v4", ok: false, accepted: false, code: "untrusted_local_path" });
+
+        // 6. Spoofed magic bytes -> invalid_vision_frame
+        client.send({
+          id: "v5",
+          cmd: "vision_turn",
+          text: "看伪造图",
+          vision_frame: { local_rel_path: ".anet/local-attachments/fake.webp", mime: "image/webp" },
+        });
+        await client.waitForFrameCount(6);
+        expect(client.frames[5]).toMatchObject({ id: "v5", ok: false, accepted: false, code: "invalid_vision_frame" });
+
+        // 7. >2MiB -> size_exceeded
+        client.send({
+          id: "v6",
+          cmd: "vision_turn",
+          text: "看超大图",
+          vision_frame: { local_rel_path: ".anet/local-attachments/oversized.png", mime: "image/png" },
+        });
+        await client.waitForFrameCount(7);
+        expect(client.frames[6]).toMatchObject({ id: "v6", ok: false, accepted: false, code: "size_exceeded" });
+
+        // onVisionTurn must NOT have been called for any rejected request
+        expect(received).toHaveLength(1);
+        client.close();
+      } finally {
+        await srv.stop();
+      }
+    });
+  }
 });

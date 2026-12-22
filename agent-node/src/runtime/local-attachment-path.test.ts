@@ -6,6 +6,7 @@ import { join } from "node:path";
 import secretFixtures from "./node-files-secret-fixtures.json";
 import {
   computeOutboundLocalRelPath,
+  detectLocalImageMagicMime,
   isInboundLocalAttachmentRelPath,
   isPathSecretAgainstRoots,
   isSecretLocalAttachment,
@@ -13,10 +14,12 @@ import {
   LOCAL_ATTACHMENT_MAX_BYTES,
   LOCAL_ATTACHMENTS_MAX_COUNT,
   LOCAL_ATTACHMENTS_SUBDIR,
+  LOCAL_VISION_FRAME_MAX_BYTES,
   mergeInboundAttachmentDescriptors,
   normalizeLocalRelPath,
   resolveInboundLocalAttachment,
   resolveLocalFileMode,
+  resolveLocalIpcVisionFrame,
   sanitizeInboundLocalAttachments,
   toPosixRelPath,
   createHubSenderIsNodeOwnerProber,
@@ -1691,4 +1694,154 @@ test("#1205 never infer Hub origin, credentials or conflicting ids from message 
   ] }, "n_self", 20, code => invalid.push(code));
   expect(merged).toEqual([]);
   expect(invalid).toEqual(Array(8).fill("file_id_invalid"));
+});
+
+describe("#6639 resolveLocalIpcVisionFrame (zero-cloud Local IPC vision boundary)", () => {
+  test("accepts valid WebP/JPEG/PNG inside .anet/local-attachments and rejects traversal, symlinks, hardlinks, spoofed magic bytes, and >2MiB without leaking host paths", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "anet-vision-6639-"));
+    try {
+      const projectDir = join(tmp, "secret-host-workspace");
+      const staging = join(projectDir, ".anet", "local-attachments");
+      mkdirSync(staging, { recursive: true });
+
+      const validWebp = Buffer.concat([
+        Buffer.from("RIFF", "ascii"),
+        Buffer.from([0x10, 0x00, 0x00, 0x00]),
+        Buffer.from("WEBP", "ascii"),
+        Buffer.alloc(16, 0x20),
+      ]);
+      const validJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(16, 0x21)]);
+      const validPng = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.alloc(16, 0x22),
+      ]);
+
+      expect(detectLocalImageMagicMime(validWebp)).toBe("image/webp");
+      expect(detectLocalImageMagicMime(validJpeg)).toBe("image/jpeg");
+      expect(detectLocalImageMagicMime(validPng)).toBe("image/png");
+      expect(detectLocalImageMagicMime(Buffer.from("plain text"))).toBeNull();
+
+      writeFileSync(join(staging, "frame1.webp"), validWebp);
+      writeFileSync(join(staging, "frame2.jpg"), validJpeg);
+      writeFileSync(join(staging, "frame3.png"), validPng);
+
+      const okWebp = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: ".anet/local-attachments/frame1.webp",
+        expectedNodeId: "n_vis_1",
+        declaredMime: "image/webp",
+      });
+      expect(okWebp.ok).toBe(true);
+      if (okWebp.ok) {
+        expect(okWebp.mime).toBe("image/webp");
+        expect(okWebp.relPath).toBe(".anet/local-attachments/frame1.webp");
+        expect(okWebp.size).toBe(validWebp.length);
+      }
+
+      const okPng = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: ".anet/local-attachments/frame3.png",
+        expectedNodeId: "n_vis_1",
+      });
+      expect(okPng.ok).toBe(true);
+      if (okPng.ok) expect(okPng.mime).toBe("image/png");
+
+      // Outside .anet/local-attachments -> rejected
+      writeFileSync(join(projectDir, "outside.png"), validPng);
+      const outside = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: "outside.png",
+        expectedNodeId: "n_vis_1",
+      });
+      expect(outside.ok).toBe(false);
+      if (!outside.ok) {
+        expect(outside.code).toBe("untrusted_local_path");
+        expect(outside.reason).not.toContain(projectDir);
+      }
+
+      // .. traversal -> rejected
+      const traversal = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: ".anet/local-attachments/../../etc/passwd",
+        expectedNodeId: "n_vis_1",
+      });
+      expect(traversal.ok).toBe(false);
+      if (!traversal.ok) {
+        expect(traversal.code).toBe("untrusted_local_path");
+        expect(traversal.reason).not.toContain(projectDir);
+      }
+
+      // Symlink escape -> rejected
+      const outsideTarget = join(tmp, "external.png");
+      writeFileSync(outsideTarget, validPng);
+      symlinkSync(outsideTarget, join(staging, "sym.png"));
+      const symRes = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: ".anet/local-attachments/sym.png",
+        expectedNodeId: "n_vis_1",
+      });
+      expect(symRes.ok).toBe(false);
+      if (!symRes.ok) {
+        expect(symRes.code).toBe("untrusted_local_path");
+        expect(symRes.reason).not.toContain(projectDir);
+        expect(symRes.reason).not.toContain(outsideTarget);
+      }
+
+      // Hardlink bypass -> rejected
+      const hardTarget = join(tmp, "hard.png");
+      writeFileSync(hardTarget, validPng);
+      linkSync(hardTarget, join(staging, "hard.png"));
+      const hardRes = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: ".anet/local-attachments/hard.png",
+        expectedNodeId: "n_vis_1",
+      });
+      expect(hardRes.ok).toBe(false);
+      if (!hardRes.ok) {
+        expect(hardRes.code).toBe("untrusted_local_path");
+        expect(hardRes.reason).not.toContain(projectDir);
+      }
+
+      // Bad magic bytes (plain text pretending to be WebP) -> invalid_vision_frame
+      writeFileSync(join(staging, "fake.webp"), Buffer.from("<html>not an image</html>"));
+      const fakeMagic = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: ".anet/local-attachments/fake.webp",
+        expectedNodeId: "n_vis_1",
+        declaredMime: "image/webp",
+      });
+      expect(fakeMagic.ok).toBe(false);
+      if (!fakeMagic.ok) {
+        expect(fakeMagic.code).toBe("invalid_vision_frame");
+        expect(fakeMagic.reason).not.toContain(projectDir);
+      }
+
+      // MIME spoof (PNG bytes declared as image/jpeg) -> invalid_vision_frame
+      const mimeSpoof = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: ".anet/local-attachments/frame3.png",
+        expectedNodeId: "n_vis_1",
+        declaredMime: "image/jpeg",
+      });
+      expect(mimeSpoof.ok).toBe(false);
+      if (!mimeSpoof.ok) expect(mimeSpoof.code).toBe("invalid_vision_frame");
+
+      // > 2 MiB -> size_exceeded
+      const over2m = join(staging, "huge.png");
+      writeFileSync(over2m, validPng);
+      truncateSync(over2m, LOCAL_VISION_FRAME_MAX_BYTES + 1);
+      const hugeRes = resolveLocalIpcVisionFrame({
+        projectDir,
+        localRelPath: ".anet/local-attachments/huge.png",
+        expectedNodeId: "n_vis_1",
+      });
+      expect(hugeRes.ok).toBe(false);
+      if (!hugeRes.ok) {
+        expect(hugeRes.code).toBe("size_exceeded");
+        expect(hugeRes.reason).not.toContain(projectDir);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
