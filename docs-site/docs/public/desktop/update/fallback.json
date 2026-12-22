@@ -1,52 +1,52 @@
 {
-  "version": "0.2.763",
-  "pub_date": "2026-12-21T16:12:51Z",
+  "version": "0.2.764",
+  "pub_date": "2026-12-22T03:20:14Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmM2M2M4ZnNEWHlXZEJ3M3pPNzU0RExhekwzRnFMZjV5Vk9UNUZ4NGlzS1dPTFZtWTFoR2hpOVhQWUZST0lHSXg1b0VPdnhOZDVtQmR6MkM2TGNTSmdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODY5MTA2CWZpbGU6QU5ldC5hcHAudGFyLmd6ClhZVGlZMTdpRWhlaVZqUmtuY1FsLzdrdEFkM0QwQytnK0plLzBCeUVEcVZhVFFsYWdkVERXQlRSaU9wcytucFphRDZqVkp4QURSN1ROZzNjNm9lT0RnPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/ANet_0.2.763_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlVPUXVzejZRVlVlakJ0d0NOSEh1RkRJY0FKSlRZRm5LQkJ4NjJTWkZPM3Btb2lKNktGWHk2TVk0enkvTnNidW5GT0xQN08zSU1sTFd5MmhZTGhHalFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTA5MDY3CWZpbGU6QU5ldC5hcHAudGFyLmd6CnExT3pONldxbFpjYTgvdWdpRm40Z0cxMGtodVVxVE14TDVHQ3cvNjlVMVd6TzFmWkNZckM4NGlvc1lIelJ0K0QrbFoyQXB0V2tmMVBsS3JaTk9WeURnPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/ANet_0.2.764_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmM2M2M4ZnNEWHlXZEJ3M3pPNzU0RExhekwzRnFMZjV5Vk9UNUZ4NGlzS1dPTFZtWTFoR2hpOVhQWUZST0lHSXg1b0VPdnhOZDVtQmR6MkM2TGNTSmdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODY5MTA2CWZpbGU6QU5ldC5hcHAudGFyLmd6ClhZVGlZMTdpRWhlaVZqUmtuY1FsLzdrdEFkM0QwQytnK0plLzBCeUVEcVZhVFFsYWdkVERXQlRSaU9wcytucFphRDZqVkp4QURSN1ROZzNjNm9lT0RnPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/ANet_0.2.763_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlVPUXVzejZRVlVlakJ0d0NOSEh1RkRJY0FKSlRZRm5LQkJ4NjJTWkZPM3Btb2lKNktGWHk2TVk0enkvTnNidW5GT0xQN08zSU1sTFd5MmhZTGhHalFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTA5MDY3CWZpbGU6QU5ldC5hcHAudGFyLmd6CnExT3pONldxbFpjYTgvdWdpRm40Z0cxMGtodVVxVE14TDVHQ3cvNjlVMVd6TzFmWkNZckM4NGlvc1lIelJ0K0QrbFoyQXB0V2tmMVBsS3JaTk9WeURnPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/ANet_0.2.764_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmVsczZCK0FzNTd0K1lIaktTbTloYzZPdjlHdk9GTzc4aGwyRVBTRW1pVk9yNUw1V3lmaVFJRlZFakF4amZIZGVtWU5hMUlGVGQ1UWJIdjNZbVplRXdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODY5MDY2CWZpbGU6QU5ldF8wLjIuNzYzX3g2NC1zZXR1cC5leGUKSEozSkwxRmNMT0dRR25MMVhoQ0NIb01xcUJYOWYreW5ROTArKy9nODc3NEsvL01sSndCVEpmSmh2Q3hxQ3pXYURYem93ZHZCbFJlbXBnQ2RwamxFQlE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/ANet_0.2.763_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmRZZW5jZENZOGNtZk5yMFBQK20vOEhXOWhvOWFxUGpXS1VYOXlzSjQzaTRGR2pmNmZaWmRrNG1odG81aUw4L3FDMi9sZjJKMTZLUEhsZENrQlBGbWdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTA5MzA0CWZpbGU6QU5ldF8wLjIuNzY0X3g2NC1zZXR1cC5leGUKaGRsdUNxTHVPN202aHNKcE5zSWJMa1IxREJudFdGdCtqWXJlZTM3d0p1U1FSYTMxeGZVOVArem1hWUtVaFZ6WGtrTU5rTWJTYlBScE9tV1RNc2hzRFE9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/ANet_0.2.764_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmVsczZCK0FzNTd0K1lIaktTbTloYzZPdjlHdk9GTzc4aGwyRVBTRW1pVk9yNUw1V3lmaVFJRlZFakF4amZIZGVtWU5hMUlGVGQ1UWJIdjNZbVplRXdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODY5MDY2CWZpbGU6QU5ldF8wLjIuNzYzX3g2NC1zZXR1cC5leGUKSEozSkwxRmNMT0dRR25MMVhoQ0NIb01xcUJYOWYreW5ROTArKy9nODc3NEsvL01sSndCVEpmSmh2Q3hxQ3pXYURYem93ZHZCbFJlbXBnQ2RwamxFQlE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/ANet_0.2.763_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmRZZW5jZENZOGNtZk5yMFBQK20vOEhXOWhvOWFxUGpXS1VYOXlzSjQzaTRGR2pmNmZaWmRrNG1odG81aUw4L3FDMi9sZjJKMTZLUEhsZENrQlBGbWdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTA5MzA0CWZpbGU6QU5ldF8wLjIuNzY0X3g2NC1zZXR1cC5leGUKaGRsdUNxTHVPN202aHNKcE5zSWJMa1IxREJudFdGdCtqWXJlZTM3d0p1U1FSYTMxeGZVOVArem1hWUtVaFZ6WGtrTU5rTWJTYlBScE9tV1RNc2hzRFE9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/ANet_0.2.764_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TldtSHBRdFprRjUzQkdsUnZ3eWVHbFB2MjQyQlV2cDJJTWM3VTJKN3BiQjB0UTlmaHNHNlg3TnRYRDUyak8ycjhrOExjOVpJcGZRY1h6NjY3ejdnTkE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODY5MDY2CWZpbGU6QU5ldF8wLjIuNzYzX3g2NF9lbi1VUy5tc2kKWEFHcCtyOU5zaUhYQmtkUVZJV1IxZm1aU2t4Mkd4STNzcDlLRlNsckhLUmpQSFQrR2JOb1hGR0prYjNWbHFML1hmNnJrQk9FVWR1QlkxOS8vdjZwREE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/ANet_0.2.763_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlZxaGF0TkU3bVdDNEZiQ2VURlhBU1lmQ1Z1alpXbWV5TXd2WUdnRmlMYm5hQnN0YlAreEpQVGRNemk4UUlvSFZQbkJjNlFjS0ZnVjUwMW5jclVJb2dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTA5MzA0CWZpbGU6QU5ldF8wLjIuNzY0X3g2NF9lbi1VUy5tc2kKd3FQcFNtQWN6eXh4RXVCWXVENGNCVGg2c1czWUxaMG90WGtGeDJHY3BiWVB6bmR0RWNzendxMEFOY1hlR0tCN1JUNnpWTWwraGVCM0FRaFlNWUU1Q3c9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/ANet_0.2.764_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.763:\n- 实时电话抢修：修复了当 Hub 首选语音供应商健康检查失败时，通话卡在「正在发送」约 25 秒的问题；现在自动选择健康线路、建连 3 秒超时并在同次请求内故障转移，长流式回答不会被误中断。\n- 通话反馈更直觉：免提实时通话识别完成后立即发送，不再空等 1.5 秒倒计时；等待首句时显示「正在思考回答…」并保留「刚说」原话卡片；通话初始化自动刷新最新 Hub 语音配置，无需重启 App。\n- 作战台外观与全景：作战台支持跟随浅色外观并原位切换；打开大团队即可看全员工与负责人；全景中可跟随真实交接进入任务与交付结果，密集画面下自动为交接双方标明姓名，并在笔记本屏幕上保持实时交接可触达。\n- 大团队性能：优化大屏拖动与缩放跟手度，停下后自动恢复高清画面；从团队详情返回全景时不再瞬间挂载全网员工卡片。\n\nWhat's new in 0.2.762:\n- 实时语音通话更接近真实电话：说完约 1.5 秒自动发送，继续开口会暂停倒计时并合并后再发；支持丢弃、重录、说“取消 / 不用发了”撤回，以及“发送前手动确认”开关。执行中继续追问会自动排队跟进或追加到当前任务，不再卡在“未发送”；欢迎、提交、排队等过程提示改为静默，真实回复按人话摘要朗读，自动跳过代码块、链接与密钥，保留日期、版本号、@ 名称等自然内容。\n- 流式语音回答：接入 Hub 实时分句对答，首句到达即开始播放，后续句子后台并发预取无缝衔接；用户开口、打断、静音或挂断时立即停止流式回答与当前音频。同时改进通话打断开头保留、Android 回声消除验证与活跃麦克风会话中的通话播放。\n- 通话音质升级：系统朗读音色自动优先 Siri / 增强 / 高级 / 自然音色并排除机械搞怪音色，可在语音设置中切换、试听，所选音色失效时自动回退；网络语音设置与个人豆包凭据新增豆包超拟人男女音色（Vivi 2.0、小何、云舟、灿灿）选择与试听，个人豆包凭据可直接用于通话朗读，无权限或网络异常时静默回退到优选自然系统音色。\n- 可选 Grok Voice：管理员可为成员开通 Grok Voice；在数字员工通话中可显式选择标准通话或 Grok Voice，Grok Voice 语音由 Grok 处理且连接期间可能计费，需点按确认后发送任务，支持语音追问与经核验的任务进度播报，并每 30 秒复核授权；断线时仅保留未发送草稿。同步更新隐私政策与系统麦克风授权说明。\n\nWhat's new in 0.2.761:\n- 协同作战台大团队全景：所选部门规模较大时，在团队全景中按清晰空间展示各团队与每位员工，名称保持可读且不再挤压、裁切或出现重复彩色圆环；可悬停查看并点击团队名或员工进入对应下属团队与详情，保留实时交接、团队下钻与全员全景。中央交接、名称、明暗跟随可见参与者与实际事件方向；无内部交接时回退到当前在办或选中的员工；窄面板支持滚动查看。\n- 团队浮卡更易点击：整张浮卡、团队名与行动项都是同一可点击入口，鼠标穿过团队与浮卡之间的空隙或邻近命中区域时浮卡保持显示，不再点不到就消失；点击打开对应团队详情抽屉，按 Esc 或离开交互区域关闭，支持画布手势与触控点击。\n- 团队任务看板精简空白：任务行数按团队与可用列收起，只有一条任务时折叠为单行动作行，显示负责人、依据与状态，展开后继续使用原有筛选并点击定位负责人；空筛选、收起与还原保持稳定，既有分页、团队标签与外部动态不变。\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.764:\n- 桌面端大文件直传修复：发送 137MB 以上 PPTX 等大文件时改走原生 Raw 二进制 IPC，不再把文件展开成 JSON 数字数组导致内存爆炸或误报「直传外部存储连接失败」；超过 4MiB 的上传不再回退旧 JSON IPC/插件通道，上传超时按文件体积动态放宽至 120–900 秒，并准确区分超时取消、本地内存/IPC 异常与真实网络连接失败。\n- 交接更易读更易点：作战台交接线两端显示双方原有头像与姓名，可直接点开双方记录；鼠标移向交接双方时，经过的团队浮卡主动避开名牌与底部交接入口。\n- 协作动态与任务看板：桌面全员视图用同一动态侧栏串起活跃员工与近期交接，可一键定位；全景任务看板收起重复统计，点选需求就地查看标题、负责人与进度并定位到员工。\n- 全景与配色收敛：全景保留原有队伍座次与员工坐标，按当前投影范围区分团队层次，交接路径沿事件方向指向接收人；浅色/深色配色更克制，图例与缩放控件归入两角，移动时跳过轮廓、停下恢复高清画面。\n\nWhat's new in 0.2.763:\n- 实时电话抢修：修复了当 Hub 首选语音供应商健康检查失败时，通话卡在「正在发送」约 25 秒的问题；现在自动选择健康线路、建连 3 秒超时并在同次请求内故障转移，长流式回答不会被误中断。\n- 通话反馈更直觉：免提实时通话识别完成后立即发送，不再空等 1.5 秒倒计时；等待首句时显示「正在思考回答…」并保留「刚说」原话卡片；通话初始化自动刷新最新 Hub 语音配置，无需重启 App。\n- 作战台外观与全景：作战台支持跟随浅色外观并原位切换；打开大团队即可看全员工与负责人；全景中可跟随真实交接进入任务与交付结果，密集画面下自动为交接双方标明姓名，并在笔记本屏幕上保持实时交接可触达。\n- 大团队性能：优化大屏拖动与缩放跟手度，停下后自动恢复高清画面；从团队详情返回全景时不再瞬间挂载全网员工卡片。\n\nWhat's new in 0.2.762:\n- 实时语音通话更接近真实电话：说完约 1.5 秒自动发送，继续开口会暂停倒计时并合并后再发；支持丢弃、重录、说“取消 / 不用发了”撤回，以及“发送前手动确认”开关。执行中继续追问会自动排队跟进或追加到当前任务，不再卡在“未发送”；欢迎、提交、排队等过程提示改为静默，真实回复按人话摘要朗读，自动跳过代码块、链接与密钥，保留日期、版本号、@ 名称等自然内容。\n- 流式语音回答：接入 Hub 实时分句对答，首句到达即开始播放，后续句子后台并发预取无缝衔接；用户开口、打断、静音或挂断时立即停止流式回答与当前音频。同时改进通话打断开头保留、Android 回声消除验证与活跃麦克风会话中的通话播放。\n- 通话音质升级：系统朗读音色自动优先 Siri / 增强 / 高级 / 自然音色并排除机械搞怪音色，可在语音设置中切换、试听，所选音色失效时自动回退；网络语音设置与个人豆包凭据新增豆包超拟人男女音色（Vivi 2.0、小何、云舟、灿灿）选择与试听，个人豆包凭据可直接用于通话朗读，无权限或网络异常时静默回退到优选自然系统音色。\n- 可选 Grok Voice：管理员可为成员开通 Grok Voice；在数字员工通话中可显式选择标准通话或 Grok Voice，Grok Voice 语音由 Grok 处理且连接期间可能计费，需点按确认后发送任务，支持语音追问与经核验的任务进度播报，并每 30 秒复核授权；断线时仅保留未发送草稿。同步更新隐私政策与系统麦克风授权说明。\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.763_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/ANet_0.2.763_aarch64.dmg",
-      "size": 36995969
+      "name": "ANet_0.2.764_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/ANet_0.2.764_aarch64.dmg",
+      "size": 37039991
     },
     {
-      "name": "ANet_0.2.763_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/ANet_0.2.763_x64-setup.exe",
-      "size": 37676421,
-      "digest": "sha256:c6e403712ae5e9245bfa18e148f365d94e3cb9b600058ccc9e6d940b038ffc0a"
+      "name": "ANet_0.2.764_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/ANet_0.2.764_x64-setup.exe",
+      "size": 37679701,
+      "digest": "sha256:7a01a12bec53f3a855113953bbad2a42b3f8afac059fe4df190504b5e39e63e6"
     },
     {
-      "name": "ANet_0.2.763_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/ANet_0.2.763_x64_en-US.msi",
-      "size": 51765248,
-      "digest": "sha256:cd80883135ce5023858e142d729cbd39e3a79aadcb2938cfbe0066f7fd6d0ece"
+      "name": "ANet_0.2.764_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/ANet_0.2.764_x64_en-US.msi",
+      "size": 51785728,
+      "digest": "sha256:d7cc726caf7ee60ff532f59ea3b78d77e89373245cd326464b783cff315b542c"
     },
     {
-      "name": "Agent.Network_0.2.763_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.763/Agent.Network_0.2.763_android-universal.apk",
-      "size": 94054599,
-      "digest": "sha256:c8538d6b89854f98a5ed964b17ed5aaeb827a1759355f8267871455509da6736"
+      "name": "Agent.Network_0.2.764_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.764/Agent.Network_0.2.764_android-universal.apk",
+      "size": 94087447,
+      "digest": "sha256:50ee6daf739aefec37eca2c717bdf1af63620014a8473dd5ddc96590063ed4d7"
     }
   ]
 }
