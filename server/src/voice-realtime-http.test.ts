@@ -673,7 +673,9 @@ describe("#6564 /api/voice/realtime streaming engine & oral confirmation dispatc
     );
     expect(res2.status).toBe(200);
     expect(attempts2).toEqual(["api.deepseek.com"]);
-    expect(parseSse(await res2.text()).find(e => e.event === "sentence")?.data.text).toBe("直接走健康线路，零延迟秒回。");
+    const ev2Sentences = parseSse(await res2.text()).filter(e => e.event === "sentence").map(e => e.data.text);
+    expect(ev2Sentences).toEqual(["直接走健康线路，", "零延迟秒回。"]);
+    expect(ev2Sentences.join("")).toBe("直接走健康线路，零延迟秒回。");
 
     // (c) HTTP 502 on primary also triggers immediate failover & degrades primary
     _resetVoiceRealtimeDegradedForTest();
@@ -741,5 +743,327 @@ describe("#6564 /api/voice/realtime streaming engine & oral confirmation dispatc
     ]);
     expect(events.some(e => e.event === "error")).toBe(false);
     expect(events.find(e => e.event === "done")?.data).toMatchObject({ sentences: 2 });
+  });
+
+  test("9. #6630 First-clause early flush (comma >=6 chars / no-punct >=18 chars) + compressed snapshot (<=6 recent) & max_tokens=180", async () => {
+    const {
+      _resetVoiceRealtimeDegradedForTest,
+      _resetVoiceRealtimeQuotasForTest,
+      extractSpokenSentences,
+      handleVoiceRealtime,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+    _resetVoiceRealtimeQuotasForTest();
+
+    // (a) Unit-verify extractSpokenSentences clause rules
+    // First clause >=6 chars on comma flushes immediately; subsequent clause keeps comma intact until full sentence stop.
+    const c1 = extractSpokenSentences("正在排查接口延迟，我马上看日志，稍后同步。", 0, false);
+    expect(c1.sentences).toEqual(["正在排查接口延迟，", "我马上看日志，稍后同步。"]);
+    expect(c1.remainder).toBe("");
+
+    // Short opener (<6 chars) merges with next clause comma before early flush.
+    const c2 = extractSpokenSentences("好的，后台去查了，你可以继续说", 0, false);
+    expect(c2.sentences).toEqual(["好的，后台去查了，"]);
+    expect(c2.remainder).toBe("你可以继续说");
+
+    // No punctuation >=18 chars flushes index 0 immediately.
+    const c3 = extractSpokenSentences("我马上帮你把生产服务和后台任务状态全都查一遍", 0, false);
+    expect(c3.sentences).toEqual(["我马上帮你把生产服务和后台任务状态全都查一遍"]);
+    expect(c3.remainder).toBe("");
+
+    // Subsequent clause (emittedCount >= 1) does NOT split on comma.
+    const c4 = extractSpokenSentences("接口延迟已经回落，目前错误率为零", 1, false);
+    expect(c4.sentences).toEqual([]);
+    expect(c4.remainder).toBe("接口延迟已经回落，目前错误率为零");
+
+    // (b) Streaming E2E: sentence 0 flushes on first comma BEFORE rest of upstream response arrives,
+    // and upstream payload uses compressed snapshot (<=6 recent) + max_tokens=180.
+    const caller = { userId: ownerUserId, username: ownerUsername, tokenId: "tok_owner", isAdmin: false, defaultNetworkId: netA };
+    let capturedBody: any = null;
+    let releaseTail!: () => void;
+    const tailGate = new Promise<void>(resolve => { releaseTail = resolve; });
+
+    const res = await handleVoiceRealtime(
+      makeReq({ network_id: netA, alias: targetAlias, node_id: targetNodeId, text: "帮我看看服务延迟情况" }),
+      caller,
+      {
+        streamPost: async (_url, _headers, body) => {
+          capturedBody = JSON.parse(body.toString("utf8"));
+          return {
+            status: 200,
+            contentType: "text/event-stream",
+            stream: (async function* () {
+              yield sseChunk({ content: "好的，后台去查了，" });
+              await tailGate;
+              yield sseChunk({ content: "结果出来会通知你，你可以继续说。" });
+              yield Buffer.from("data: [DONE]\n\n", "utf8");
+            })(),
+          };
+        },
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(capturedBody.max_tokens).toBe(180);
+    const sysPrompt: string = capturedBody.messages[0].content;
+    expect(sysPrompt).toContain("历史对话问题第14轮");
+    expect(sysPrompt).not.toContain("历史对话问题第8轮");
+
+    // Must receive index 0 BEFORE releasing tailGate!
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let raw = "";
+    let firstSentence: SseEvent | undefined;
+    while (!firstSentence) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      raw += decoder.decode(value, { stream: true });
+      firstSentence = parseSse(raw).find(e => e.event === "sentence");
+    }
+    expect(firstSentence).toEqual({ event: "sentence", data: { index: 0, text: "好的，后台去查了，" } });
+
+    releaseTail();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      raw += decoder.decode(value, { stream: true });
+    }
+    const allSentences = parseSse(raw).filter(e => e.event === "sentence").map(e => e.data);
+    expect(allSentences).toEqual([
+      { index: 0, text: "好的，后台去查了，" },
+      { index: 1, text: "结果出来会通知你，你可以继续说。" },
+    ]);
+  });
+
+  test("10. #6630 Direct async dispatch (default) vs high-risk gate vs confirm_only mode", async () => {
+    const { db } = await import("./db.js");
+    const {
+      _resetVoiceRealtimeDegradedForTest,
+      _resetVoiceRealtimeQuotasForTest,
+      canDispatchVoiceRealtimeTask,
+      handleVoiceRealtime,
+      isHighRiskVoiceDispatch,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+    _resetVoiceRealtimeQuotasForTest();
+    const caller = { userId: ownerUserId, username: ownerUsername, tokenId: "tok_owner", isAdmin: false, defaultNetworkId: netA };
+
+    // Unit-check gate logic
+    expect(isHighRiskVoiceDispatch("帮我把生产数据库删库重来")).toBe(true);
+    expect(isHighRiskVoiceDispatch("帮我重启生产 Hub 并全量升级节点")).toBe(true);
+    expect(isHighRiskVoiceDispatch("帮我详细排查一下服务器有没有异常")).toBe(false);
+    expect(canDispatchVoiceRealtimeTask("帮我详细排查一下服务器有没有异常", { task: "排查服务器日志与磁盘告警" }, "direct_async")).toBe(true);
+    expect(canDispatchVoiceRealtimeTask("先别派，算了", { task: "排查服务器日志" }, "direct_async")).toBe(false);
+    expect(canDispatchVoiceRealtimeTask("把生产数据库删库", { task: "执行删库操作" }, "direct_async")).toBe(false);
+    expect(canDispatchVoiceRealtimeTask("确认，重启生产服务，去办吧", { task: "重启生产服务" }, "direct_async")).toBe(true);
+    expect(canDispatchVoiceRealtimeTask("帮我查一下构建日志", { task: "查构建日志" }, "confirm_only")).toBe(false);
+    expect(canDispatchVoiceRealtimeTask("好的，确认查一下构建日志", { task: "查构建日志" }, "confirm_only")).toBe(true);
+
+    // Invalid dispatch_mode -> 400
+    const badMode = await handleVoiceRealtime(
+      makeReq({ network_id: netA, alias: targetAlias, node_id: targetNodeId, text: "测试", dispatch_mode: "bogus" }),
+      caller,
+    );
+    expect(badMode.status).toBe(400);
+
+    const countDispatches = () =>
+      db.get<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE to_name=?1 AND meta_json LIKE '%voice-realtime%'", targetAlias)?.n ?? 0;
+    const baseCount = countDispatches();
+
+    // (a) Default direct_async: normal spoken task with question phrasing ("有没有") dispatches in 1 step with async: true
+    // and sentence frames are emitted BEFORE task_dispatched.
+    const directRes = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "帮我详细排查一下服务器有没有异常",
+        client_request_id: "dreq_66300000000000000000000000000001",
+      }),
+      caller,
+      {
+        notify: () => {},
+        streamPost: async () => ({
+          status: 200,
+          contentType: "text/event-stream",
+          stream: (async function* () {
+            yield sseChunk({ content: "好的，后台去查了，你可以继续说。" });
+            yield sseChunk({
+              tool_calls: [{
+                function: {
+                  name: "confirm_and_dispatch",
+                  arguments: JSON.stringify({ task: "排查服务器日志与异常告警", summary: "排查服务器异常" }),
+                },
+              }],
+            });
+            yield Buffer.from("data: [DONE]\n\n", "utf8");
+          })(),
+        }),
+      },
+    );
+    expect(directRes.status).toBe(200);
+    const directEvents = parseSse(await directRes.text());
+    const lastSentenceIdx = directEvents.map(e => e.event).lastIndexOf("sentence");
+    const dispatchIdx = directEvents.findIndex(e => e.event === "task_dispatched");
+    expect(lastSentenceIdx).toBeGreaterThanOrEqual(0);
+    expect(dispatchIdx).toBeGreaterThan(lastSentenceIdx);
+    expect(directEvents[dispatchIdx].data).toMatchObject({
+      task: "排查服务器日志与异常告警",
+      summary: "排查服务器异常",
+      alias: targetAlias,
+      node_id: targetNodeId,
+      async: true,
+      idempotent_replay: false,
+    });
+    expect(countDispatches()).toBe(baseCount + 1);
+
+    // (b) High-risk destructive task WITHOUT explicit confirmation MUST be blocked even in direct_async!
+    const highRiskBlocked = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "帮我切生产并全量升级所有节点",
+        client_request_id: "dreq_66300000000000000000000000000002",
+      }),
+      caller,
+      {
+        notify: () => {},
+        streamPost: async () => ({
+          status: 200,
+          contentType: "text/event-stream",
+          stream: (async function* () {
+            yield sseChunk({ content: "这个操作风险高，请您明确说确认后再执行。" });
+            yield sseChunk({
+              tool_calls: [{
+                function: {
+                  name: "confirm_and_dispatch",
+                  arguments: JSON.stringify({ task: "切生产并全量升级所有节点" }),
+                },
+              }],
+            });
+            yield Buffer.from("data: [DONE]\n\n", "utf8");
+          })(),
+        }),
+      },
+    );
+    const hrBlockedEvents = parseSse(await highRiskBlocked.text());
+    expect(hrBlockedEvents.some(e => e.event === "task_dispatched")).toBe(false);
+    expect(hrBlockedEvents.find(e => e.event === "done")?.data.dispatched).toBe(false);
+    expect(countDispatches()).toBe(baseCount + 1);
+
+    // (c) confirm_only mode strictly blocks normal task without explicit confirmation
+    const confirmOnlyBlocked = await handleVoiceRealtime(
+      makeReq({
+        network_id: netA,
+        alias: targetAlias,
+        node_id: targetNodeId,
+        text: "帮我查一下最近构建日志",
+        dispatch_mode: "confirm_only",
+        client_request_id: "dreq_66300000000000000000000000000003",
+      }),
+      caller,
+      {
+        notify: () => {},
+        streamPost: async () => ({
+          status: 200,
+          contentType: "text/event-stream",
+          stream: (async function* () {
+            yield sseChunk({ content: "要我帮你查最近构建日志吗？请确认。" });
+            yield sseChunk({
+              tool_calls: [{
+                function: {
+                  name: "confirm_and_dispatch",
+                  arguments: JSON.stringify({ task: "查询最近构建日志" }),
+                },
+              }],
+            });
+            yield Buffer.from("data: [DONE]\n\n", "utf8");
+          })(),
+        }),
+      },
+    );
+    const coEvents = parseSse(await confirmOnlyBlocked.text());
+    expect(coEvents.some(e => e.event === "task_dispatched")).toBe(false);
+    expect(countDispatches()).toBe(baseCount + 1);
+  });
+
+  test("11. #6630 Concurrent follow-up allows 4 active streams without 429 & per-origin TLS Keep-Alive agent reuses without leak", async () => {
+    const {
+      _resetVoiceRealtimeAgentsForTest,
+      _resetVoiceRealtimeDegradedForTest,
+      _resetVoiceRealtimeQuotasForTest,
+      getVoiceRealtimeKeepAliveAgent,
+      handleVoiceRealtime,
+    } = await import("./voice-realtime.js");
+    _resetVoiceRealtimeDegradedForTest();
+    _resetVoiceRealtimeQuotasForTest();
+    _resetVoiceRealtimeAgentsForTest();
+
+    // (a) Keep-Alive agent reuse by origin & bounded eviction (32 max, no leak)
+    const a1 = getVoiceRealtimeKeepAliveAgent("https://dashscope.aliyuncs.com");
+    const a2 = getVoiceRealtimeKeepAliveAgent("https://dashscope.aliyuncs.com");
+    const b1 = getVoiceRealtimeKeepAliveAgent("https://api.deepseek.com");
+    expect(a1).toBe(a2);
+    expect(a1).not.toBe(b1);
+    expect((a1 as any).keepAlive).toBe(true);
+    expect(a1.maxSockets).toBe(32);
+
+    // Fill past 32 origins -> oldest ("https://dashscope.aliyuncs.com") is evicted & destroyed, next call creates fresh instance
+    for (let i = 0; i < 32; i++) {
+      getVoiceRealtimeKeepAliveAgent(`https://origin-${i}.example.com`);
+    }
+    const a3 = getVoiceRealtimeKeepAliveAgent("https://dashscope.aliyuncs.com");
+    expect(a3).not.toBe(a1);
+    _resetVoiceRealtimeAgentsForTest();
+
+    // (b) 4 simultaneous in-flight voice follow-ups succeed (no 429); 5th gets 429 until one completes
+    const caller = { userId: ownerUserId, username: ownerUsername, tokenId: "tok_owner", isAdmin: false, defaultNetworkId: netA };
+    const gates: Array<() => void> = [];
+    const startHeldTurn = (idx: number) => handleVoiceRealtime(
+      makeReq({ network_id: netA, alias: targetAlias, node_id: targetNodeId, text: `连续追问第${idx}句` }),
+      caller,
+      {
+        streamPost: async () => ({
+          status: 200,
+          contentType: "text/event-stream",
+          stream: (async function* () {
+            yield sseChunk({ content: `第${idx}句马上回复。` });
+            await new Promise<void>(resolve => { gates.push(resolve); });
+            yield Buffer.from("data: [DONE]\n\n", "utf8");
+          })(),
+        }),
+      },
+    );
+
+    const activeResponses = await Promise.all([1, 2, 3, 4].map(startHeldTurn));
+    for (const r of activeResponses) expect(r.status).toBe(200);
+
+    // 5th concurrent turn hits 429 rate_limited
+    const fifth = await startHeldTurn(5);
+    expect(fifth.status).toBe(429);
+    expect(await fifth.json()).toEqual({ ok: false, error: "rate_limited" });
+
+    // Release all 4 streams and drain so slots return to 0
+    for (const releaseGate of gates) releaseGate();
+    await Promise.all(activeResponses.map(r => r.text()));
+
+    // Subsequent turn succeeds again cleanly
+    const afterRelease = await handleVoiceRealtime(
+      makeReq({ network_id: netA, alias: targetAlias, node_id: targetNodeId, text: "释放后再问一句" }),
+      caller,
+      {
+        streamPost: async () => ({
+          status: 200,
+          contentType: "text/event-stream",
+          stream: (async function* () {
+            yield sseChunk({ content: "已经恢复正常了。" });
+            yield Buffer.from("data: [DONE]\n\n", "utf8");
+          })(),
+        }),
+      },
+    );
+    expect(afterRelease.status).toBe(200);
+    expect(parseSse(await afterRelease.text()).find(e => e.event === "sentence")?.data.text).toBe("已经恢复正常了。");
   });
 });
