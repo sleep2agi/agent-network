@@ -2645,6 +2645,7 @@ if (NODE_ID && (nodeSecretsDir || NODE_DIR) && fileConfig.role !== "host_supervi
     hubUrl: COMMHUB_URL,
     runtime: RUNTIME,
     nodeDir: nodeSecretsDir || NODE_DIR,
+    projectDir: process.cwd(),
     bus: localStreamBus,
     capabilities: () => {
       const caps = turnControlCapabilities();
@@ -2653,9 +2654,50 @@ if (NODE_ID && (nodeSecretsDir || NODE_DIR) && fileConfig.role !== "host_supervi
         stop: caps.turn_interrupt_capable,
         steer: caps.turn_steer_capable,
         localAttachments: true,
+        localVision: true,
       };
     },
     onControl: ({ mode }) => executeLocalControl(mode),
+    onVisionTurn: async ({ text, taskId, visionFrame }) => {
+      if (activeTurnReports.length > 0 || Boolean(activeTurnTask)) {
+        return {
+          ok: false,
+          accepted: false,
+          code: "busy",
+          error: "node already has an active turn",
+        };
+      }
+      const turnId = taskId || `local-vision-${globalThis.crypto.randomUUID()}`;
+      const localImages = [visionFrame.absPath];
+      const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME)
+        ? appendReadableAttachmentPaths(text, localImages)
+        : text;
+      void processTask(runtimeContent, "local-ipc", turnId, localImages, false, false)
+        .then((outcome) => {
+          localStreamBus.emit(
+            "task_completed",
+            {
+              failed: outcome.failed,
+              skipped: outcome.skipped === true,
+              text: outcome.text.slice(0, 2000),
+            },
+            turnId,
+          );
+        })
+        .catch((e: any) => {
+          warn(`[local-ipc] vision_turn failed (${e?.message ?? e})`);
+          localStreamBus.emit(
+            "task_completed",
+            { failed: true, error: String(e?.message ?? e) },
+            turnId,
+          );
+        });
+      return {
+        ok: true,
+        accepted: true,
+        task_id: turnId,
+      };
+    },
     log,
     warn,
   })

@@ -28,16 +28,28 @@
 //      `password-reset.tsx`, or `tokenizer.json`.
 //   5. Error strings NEVER leak host absolute paths.
 
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import { NODE_FILE_PATH_MAX, normalizeNodeRelPath, secretReasonFor } from "./node-files";
 
 export const LOCAL_ATTACHMENTS_SUBDIR = ".anet/local-attachments";
 /** Hard upper bound (200 MiB) for local-only inbound/outbound attachments. */
 export const LOCAL_ATTACHMENT_MAX_BYTES = 200 * 1024 * 1024;
+/** #6639 — Hard upper bound (2 MiB) for same-host Local IPC vision keyframes. */
+export const LOCAL_VISION_FRAME_MAX_BYTES = 2 * 1024 * 1024;
 /** Hard upper bound on inbound attachment array count (matches Hub validateAttachments). */
 export const LOCAL_ATTACHMENTS_MAX_COUNT = 20;
 export type LocalFileMode = "dual" | "local_only";
+export type LocalVisionFrameMime = "image/webp" | "image/jpeg" | "image/png";
 
 const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const STAGED_UUID_PREFIX_RE = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})_(.+)$/i;
@@ -939,4 +951,204 @@ export function isPathSecretAgainstRoots(
     }
   }
   return false;
+}
+
+const ALLOWED_LOCAL_VISION_MIMES = new Set<LocalVisionFrameMime>([
+  "image/webp",
+  "image/jpeg",
+  "image/png",
+]);
+
+/** #6639 — Detect allowed vision keyframe MIME from real binary magic bytes. */
+export function detectLocalImageMagicMime(header: Uint8Array): LocalVisionFrameMime | null {
+  if (
+    header.length >= 12 &&
+    header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46 &&
+    header[8] === 0x57 && header[9] === 0x45 && header[10] === 0x42 && header[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    header.length >= 8 &&
+    header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47 &&
+    header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  return null;
+}
+
+export type LocalIpcVisionFrameResolution =
+  | {
+      ok: true;
+      absPath: string;
+      relPath: string;
+      size: number;
+      mime: LocalVisionFrameMime;
+    }
+  | {
+      ok: false;
+      kind: "missing" | "security_reject" | "size_exceeded" | "node_mismatch";
+      code: "not_found" | "untrusted_local_path" | "size_exceeded" | "invalid_vision_frame";
+      reason: string;
+    };
+
+/**
+ * #6639 — Strictly validate & resolve a same-host Local IPC vision keyframe
+ * (`local_rel_path`) for zero-cloud local reading:
+ *  - Confined to `<projectDir>/.anet/local-attachments/` via `#6012` boundary
+ *    (normalized POSIX rel path, no `..`, segment-by-segment `lstat` anti-symlink,
+ *    `nlink === 1` anti-hardlink, `realpath` containment, credential denylist).
+ *  - Opened with `O_NOFOLLOW` + `fstat` re-check (`size <= 2 MiB`, `nlink === 1`)
+ *    and magic-bytes verification (`image/webp`, `image/jpeg`, `image/png`).
+ *  - Never leaks host absolute paths in error reasons.
+ */
+export function resolveLocalIpcVisionFrame(opts: {
+  projectDir: string;
+  localRelPath: unknown;
+  expectedNodeId: string;
+  declaredMime?: unknown;
+  maxBytes?: number;
+}): LocalIpcVisionFrameResolution {
+  const cap =
+    typeof opts.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? Math.min(opts.maxBytes, LOCAL_VISION_FRAME_MAX_BYTES)
+      : LOCAL_VISION_FRAME_MAX_BYTES;
+
+  let declaredMime: LocalVisionFrameMime | null = null;
+  if (opts.declaredMime !== undefined && opts.declaredMime !== null && opts.declaredMime !== "") {
+    if (typeof opts.declaredMime !== "string") {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "invalid_vision_frame",
+        reason: "vision frame mime must be a string",
+      };
+    }
+    const normMime = opts.declaredMime.trim().toLowerCase();
+    if (!ALLOWED_LOCAL_VISION_MIMES.has(normMime as LocalVisionFrameMime)) {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "invalid_vision_frame",
+        reason: "vision frame mime is not an allowed image format",
+      };
+    }
+    declaredMime = normMime as LocalVisionFrameMime;
+  }
+
+  if (typeof opts.localRelPath !== "string" || !opts.localRelPath.trim()) {
+    return {
+      ok: false,
+      kind: "security_reject",
+      code: "untrusted_local_path",
+      reason: "local_rel_path must be a non-empty relative path",
+    };
+  }
+
+  const base = resolveInboundLocalAttachment({
+    projectDir: opts.projectDir,
+    localRelPath: opts.localRelPath,
+    expectedNodeId: opts.expectedNodeId,
+    localNodeId: opts.expectedNodeId,
+    trustedOwnerSender: true,
+    maxBytes: cap,
+  });
+  if (!base.ok) return base;
+
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  let fd: number;
+  try {
+    fd = openSync(base.localPath, fsConstants.O_RDONLY | noFollowFlag);
+  } catch (err: any) {
+    if (err?.code === "ELOOP") {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "untrusted_local_path",
+        reason: "symlink rejected when opening local vision frame",
+      };
+    }
+    if (err?.code === "ENOENT") {
+      return {
+        ok: false,
+        kind: "missing",
+        code: "not_found",
+        reason: "local vision frame does not exist on this host",
+      };
+    }
+    return {
+      ok: false,
+      kind: "security_reject",
+      code: "untrusted_local_path",
+      reason: "local vision frame cannot be opened safely",
+    };
+  }
+
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "untrusted_local_path",
+        reason: "local vision frame is not a regular file",
+      };
+    }
+    if (typeof fst.nlink === "number" && fst.nlink > 1) {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "untrusted_local_path",
+        reason: "hardlink rejected for local vision frame",
+      };
+    }
+    if (fst.size <= 0) {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "invalid_vision_frame",
+        reason: "local vision frame is empty",
+      };
+    }
+    if (fst.size > cap) {
+      return {
+        ok: false,
+        kind: "size_exceeded",
+        code: "size_exceeded",
+        reason: `local vision frame size ${fst.size} exceeds cap ${cap} bytes`,
+      };
+    }
+    const header = Buffer.alloc(16);
+    const bytesRead = readSync(fd, header, 0, header.length, 0);
+    const detectedMime = detectLocalImageMagicMime(header.subarray(0, bytesRead));
+    if (!detectedMime) {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "invalid_vision_frame",
+        reason: "local vision frame magic bytes do not match an allowed image format",
+      };
+    }
+    if (declaredMime && declaredMime !== detectedMime) {
+      return {
+        ok: false,
+        kind: "security_reject",
+        code: "invalid_vision_frame",
+        reason: "local vision frame mime does not match image header",
+      };
+    }
+    return {
+      ok: true,
+      absPath: base.localPath,
+      relPath: base.relPath,
+      size: fst.size,
+      mime: detectedMime,
+    };
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
 }

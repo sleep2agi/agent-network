@@ -48,6 +48,10 @@ import { createServer, type Server, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
+import {
+  resolveLocalIpcVisionFrame,
+  type LocalVisionFrameMime,
+} from "./local-attachment-path";
 import type { LocalIpcEventFrame, LocalStreamBus } from "./local-ipc-bus";
 
 export const LOCAL_IPC_PROTOCOL_VERSION = 1;
@@ -63,8 +67,10 @@ export const LOCAL_IPC_CONTROL_MAX_GLOBAL = 10;
 export const UNIX_SOCKET_MAX_PATH_BYTES = 103;
 const DISCOVERY_FILE_MAX_BYTES = 16 * 1024;
 
-export type LocalIpcCommand = "auth" | "subscribe" | "interrupt" | "stop" | "status";
-const POST_AUTH_ALLOWLIST = new Set<string>(["subscribe", "interrupt", "stop", "status"]);
+export type LocalIpcCommand = "auth" | "subscribe" | "interrupt" | "stop" | "status" | "vision_turn";
+const POST_AUTH_ALLOWLIST = new Set<string>(["subscribe", "interrupt", "stop", "status", "vision_turn"]);
+const ALLOWED_VISION_SOURCES = new Set<"screen" | "window" | "camera">(["screen", "window", "camera"]);
+const SAFE_TASK_ID_RE = /^[\w.:-]{1,128}$/;
 
 export type LocalIpcErrorCode =
   | "unauthenticated"
@@ -78,6 +84,11 @@ export type LocalIpcErrorCode =
   | "rate_limited"
   | "no_active_turn"
   | "not_supported"
+  | "invalid_vision_frame"
+  | "untrusted_local_path"
+  | "size_exceeded"
+  | "not_found"
+  | "busy"
   | "internal_error";
 
 export interface LocalIpcCapabilities {
@@ -86,6 +97,8 @@ export interface LocalIpcCapabilities {
   steer: boolean;
   /** #6012 — indicates this agent-node supports local controlled `.anet/local-attachments/` and `local_rel_path`. */
   localAttachments?: boolean;
+  /** #6639 — indicates this agent-node supports zero-cloud Local IPC `vision_turn` reading `.anet/local-attachments/` keyframes. */
+  localVision?: boolean;
 }
 
 export interface LocalIpcControlResult {
@@ -93,6 +106,28 @@ export interface LocalIpcControlResult {
   interrupted: boolean;
   code?: LocalIpcErrorCode;
   reason?: string | null;
+  error?: string;
+}
+
+export interface LocalIpcVisionTurnRequest {
+  text: string;
+  taskId?: string;
+  visionFrame: {
+    absPath: string;
+    relPath: string;
+    mime: LocalVisionFrameMime;
+    size: number;
+    source?: "screen" | "window" | "camera";
+    width?: number;
+    height?: number;
+  };
+}
+
+export interface LocalIpcVisionTurnResult {
+  ok: boolean;
+  accepted: boolean;
+  task_id?: string;
+  code?: LocalIpcErrorCode;
   error?: string;
 }
 
@@ -122,6 +157,10 @@ export interface LocalIpcServerOptions {
   bus: LocalStreamBus;
   capabilities: () => LocalIpcCapabilities;
   onControl: (req: { mode: "interrupt" | "stop"; taskId?: string }) => Promise<LocalIpcControlResult>;
+  /** #6639 — Project working directory confining `.anet/local-attachments/` for Local IPC `vision_turn`. */
+  projectDir?: string;
+  /** #6639 — Handler invoked after `vision_frame.local_rel_path` passes strict security + magic-bytes validation. */
+  onVisionTurn?: (req: LocalIpcVisionTurnRequest) => Promise<LocalIpcVisionTurnResult>;
   log?: (msg: string) => void;
   warn?: (msg: string) => void;
   /** 测试注入用。 */
@@ -664,6 +703,7 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
         capabilities: {
           ...caps,
           localAttachments: caps.localAttachments ?? true,
+          localVision: caps.localVision ?? Boolean(opts.projectDir && opts.onVisionTurn),
         },
       });
       return;
@@ -742,6 +782,163 @@ export async function startLocalIpcServer(opts: LocalIpcServerOptions): Promise<
           ok: false,
           code: "internal_error",
           interrupted: false,
+          error: sanitizeErrorText(String(err?.message || err)),
+        });
+      }
+      return;
+    }
+
+    if (cmd === "vision_turn") {
+      if (
+        !perClientControlLimiter.tryConsume(client.controlTimestamps) ||
+        !globalControlLimiter.tryConsume()
+      ) {
+        writeFrame(client.socket, {
+          ...(id !== undefined ? { id } : {}),
+          ok: false,
+          accepted: false,
+          code: "rate_limited",
+          error: "vision_turn rate limit exceeded",
+        });
+        return;
+      }
+      if (!opts.projectDir || !opts.onVisionTurn) {
+        writeFrame(client.socket, {
+          ...(id !== undefined ? { id } : {}),
+          ok: false,
+          accepted: false,
+          code: "not_supported",
+          error: "local vision_turn is not enabled on this node",
+        });
+        return;
+      }
+      const text = typeof req.text === "string" ? req.text.trim() : "";
+      if (!text || text.length > 2000) {
+        writeFrame(client.socket, {
+          ...(id !== undefined ? { id } : {}),
+          ok: false,
+          accepted: false,
+          code: "invalid_vision_frame",
+          error: "vision_turn requires non-empty text (<= 2000 chars)",
+        });
+        return;
+      }
+      let taskId: string | undefined;
+      if (req.task_id !== undefined && req.task_id !== null && req.task_id !== "") {
+        if (typeof req.task_id !== "string" || !SAFE_TASK_ID_RE.test(req.task_id.trim())) {
+          writeFrame(client.socket, {
+            ...(id !== undefined ? { id } : {}),
+            ok: false,
+            accepted: false,
+            code: "invalid_vision_frame",
+            error: "invalid task_id format",
+          });
+          return;
+        }
+        taskId = req.task_id.trim();
+      }
+      const rawVf = req.vision_frame;
+      if (!rawVf || typeof rawVf !== "object" || Array.isArray(rawVf)) {
+        writeFrame(client.socket, {
+          ...(id !== undefined ? { id } : {}),
+          ok: false,
+          accepted: false,
+          code: "invalid_vision_frame",
+          error: "vision_frame object is required",
+        });
+        return;
+      }
+      const vf = rawVf as Record<string, unknown>;
+      let source: "screen" | "window" | "camera" | undefined;
+      if (vf.source !== undefined && vf.source !== null) {
+        if (typeof vf.source !== "string" || !ALLOWED_VISION_SOURCES.has(vf.source as "screen" | "window" | "camera")) {
+          writeFrame(client.socket, {
+            ...(id !== undefined ? { id } : {}),
+            ok: false,
+            accepted: false,
+            code: "invalid_vision_frame",
+            error: "invalid vision_frame.source",
+          });
+          return;
+        }
+        source = vf.source as "screen" | "window" | "camera";
+      }
+      let width: number | undefined;
+      if (vf.width !== undefined && vf.width !== null) {
+        if (typeof vf.width !== "number" || !Number.isInteger(vf.width) || vf.width <= 0 || vf.width > 16384) {
+          writeFrame(client.socket, {
+            ...(id !== undefined ? { id } : {}),
+            ok: false,
+            accepted: false,
+            code: "invalid_vision_frame",
+            error: "invalid vision_frame.width",
+          });
+          return;
+        }
+        width = vf.width;
+      }
+      let height: number | undefined;
+      if (vf.height !== undefined && vf.height !== null) {
+        if (typeof vf.height !== "number" || !Number.isInteger(vf.height) || vf.height <= 0 || vf.height > 16384) {
+          writeFrame(client.socket, {
+            ...(id !== undefined ? { id } : {}),
+            ok: false,
+            accepted: false,
+            code: "invalid_vision_frame",
+            error: "invalid vision_frame.height",
+          });
+          return;
+        }
+        height = vf.height;
+      }
+
+      const resolved = resolveLocalIpcVisionFrame({
+        projectDir: opts.projectDir,
+        localRelPath: vf.local_rel_path,
+        expectedNodeId: nodeId,
+        declaredMime: vf.mime,
+      });
+      if (!resolved.ok) {
+        writeFrame(client.socket, {
+          ...(id !== undefined ? { id } : {}),
+          ok: false,
+          accepted: false,
+          code: resolved.code,
+          error: sanitizeErrorText(resolved.reason),
+        });
+        return;
+      }
+
+      try {
+        const res = await opts.onVisionTurn({
+          text,
+          taskId,
+          visionFrame: {
+            absPath: resolved.absPath,
+            relPath: resolved.relPath,
+            mime: resolved.mime,
+            size: resolved.size,
+            ...(source ? { source } : {}),
+            ...(width !== undefined ? { width } : {}),
+            ...(height !== undefined ? { height } : {}),
+          },
+        });
+        if (client.closed) return;
+        writeFrame(client.socket, {
+          ...(id !== undefined ? { id } : {}),
+          ok: res.ok,
+          accepted: res.accepted,
+          ...(res.task_id ? { task_id: res.task_id } : {}),
+          ...(res.code ? { code: res.code } : {}),
+          ...(res.error ? { error: sanitizeErrorText(res.error) } : {}),
+        });
+      } catch (err: any) {
+        if (client.closed) return;
+        writeFrame(client.socket, {
+          ...(id !== undefined ? { id } : {}),
+          ok: false,
+          accepted: false,
+          code: "internal_error",
           error: sanitizeErrorText(String(err?.message || err)),
         });
       }
