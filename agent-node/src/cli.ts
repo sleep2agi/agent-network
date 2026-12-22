@@ -2679,7 +2679,7 @@ if (NODE_ID && (nodeSecretsDir || NODE_DIR) && fileConfig.role !== "host_supervi
             {
               failed: outcome.failed,
               skipped: outcome.skipped === true,
-              text: outcome.text.slice(0, 2000),
+              text: capReplyText(outcome.text),
             },
             turnId,
           );
