@@ -724,3 +724,647 @@ describe("Hub voice models and per-person access (#6379)", () => {
     expect(legacyBody.speech_meta).toBeUndefined();
   });
 });
+
+describe("Doubao Flash 403 -> SAUC V3 WebSocket automatic fallback (#6681)", () => {
+  function buildPcm16Wav(durationSec: number, fn?: (t: number) => number): Buffer {
+    const sr = 16000;
+    const n = Math.floor(durationSec * sr);
+    const b = Buffer.alloc(44 + n * 2);
+    b.write("RIFF", 0, "ascii");
+    b.writeUInt32LE(36 + n * 2, 4);
+    b.write("WAVEfmt ", 8, "ascii");
+    b.writeUInt32LE(16, 16);
+    b.writeUInt16LE(1, 20);
+    b.writeUInt16LE(1, 22);
+    b.writeUInt32LE(sr, 24);
+    b.writeUInt32LE(sr * 2, 28);
+    b.writeUInt16LE(2, 32);
+    b.writeUInt16LE(16, 34);
+    b.write("data", 36, "ascii");
+    b.writeUInt32LE(n * 2, 40);
+    if (fn) {
+      for (let i = 0; i < n; i++) {
+        const v = Math.max(-1, Math.min(1, fn(i / sr)));
+        b.writeInt16LE(Math.round(v * 32767), 44 + i * 2);
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        b.writeInt16LE((i * 131) % 30000, 44 + i * 2);
+      }
+    }
+    return b;
+  }
+
+  function makeSaucServerResponse(
+    payloadObj: unknown,
+    opts: { flags?: number; seq?: number; gzip?: boolean } = {},
+  ): Buffer {
+    const { gzipSync } = require("node:zlib") as typeof import("node:zlib");
+    const flags = opts.flags ?? 0x03;
+    const useGzip = opts.gzip ?? true;
+    const raw = Buffer.from(JSON.stringify(payloadObj), "utf8");
+    const body = useGzip ? gzipSync(raw) : raw;
+    const hasSeq = (flags & 0x01) !== 0;
+    const header = Buffer.allocUnsafe(hasSeq ? 12 : 8);
+    header[0] = 0x11;
+    header[1] = 0x90 | (flags & 0x0f);
+    header[2] = 0x10 | (useGzip ? 0x01 : 0x00);
+    header[3] = 0x00;
+    if (hasSeq) {
+      header.writeInt32BE(opts.seq ?? ((flags & 0x02) ? -2 : 1), 4);
+      header.writeUInt32BE(body.length, 8);
+    } else {
+      header.writeUInt32BE(body.length, 4);
+    }
+    return Buffer.concat([header, body]);
+  }
+
+  function makeSaucErrorFrame(code: number, message = "error"): Buffer {
+    const body = Buffer.from(message, "utf8");
+    const header = Buffer.allocUnsafe(12);
+    header[0] = 0x11;
+    header[1] = 0xf0;
+    header[2] = 0x00;
+    header[3] = 0x00;
+    header.writeUInt32BE(code, 4);
+    header.writeUInt32BE(body.length, 8);
+    return Buffer.concat([header, body]);
+  }
+
+  test("Flash 403 falls back to SAUC V3 mock WS (multi-chunk PCM + gzip/raw frames + LRU cache hit)", async () => {
+    const { gunzipSync } = await import("node:zlib");
+    const {
+      DOUBAO_FLASH,
+      DOUBAO_SAUC_V3,
+      runSpeech,
+      _getDoubaoSaucCacheSizeForTest,
+      _resetDoubaoSaucCacheForTest,
+      _setDoubaoSaucTransportForTest,
+    } = await import("./voice-upstream.js");
+    const { createPinnedWebSocket, setCachedDoubaoSaucResourceId } = await import("./voice-doubao-sauc.js");
+
+    let fakeNow = 1_700_000_000_000;
+    _resetDoubaoSaucCacheForTest(() => fakeNow);
+
+    const handshakeLog: Array<{
+      resourceId: string | null;
+      apiKey: string | null;
+      connectId: string | null;
+    }> = [];
+    const receivedParams: any[] = [];
+    const receivedChunks: Array<{ seq: number; isLast: boolean; pcm: Buffer }> = [];
+    let callIndex = 0;
+
+    type WsData = { callNo: number; paramReceived: boolean };
+    const mockSauc = Bun.serve<WsData>({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const resId = req.headers.get("x-api-resource-id");
+        handshakeLog.push({
+          resourceId: resId,
+          apiKey: req.headers.get("x-api-key"),
+          connectId: req.headers.get("x-api-connect-id"),
+        });
+        if (resId !== "volc.seedasr.sauc.duration") {
+          return new Response("not granted", { status: 403, headers: { "X-Api-Status-Code": "45000030" } });
+        }
+        callIndex += 1;
+        if (srv.upgrade(req, { data: { callNo: callIndex, paramReceived: false } })) return;
+        return new Response("upgrade failed", { status: 400 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const buf = Buffer.from(raw as Uint8Array);
+          const mtype = (buf[1] >> 4) & 0x0f;
+          const flags = buf[1] & 0x0f;
+          const seq = buf.readInt32BE(4);
+          const len = buf.readUInt32BE(8);
+          const payload = gunzipSync(buf.subarray(12, 12 + len));
+
+          if (!ws.data.paramReceived) {
+            expect(mtype).toBe(0x01);
+            expect(flags).toBe(0x01);
+            expect(seq).toBe(1);
+            ws.data.paramReceived = true;
+            receivedParams.push(JSON.parse(payload.toString("utf8")));
+            // Send ack frame (flags=0x01, gzip)
+            ws.send(makeSaucServerResponse({ audio_info: { duration: 0 }, result: { text: "" } }, { flags: 0x01, seq: 1, gzip: true }));
+            return;
+          }
+
+          expect(mtype).toBe(0x02);
+          const isLast = (flags & 0x02) !== 0;
+          receivedChunks.push({ seq, isLast, pcm: payload });
+
+          if (!isLast && ws.data.callNo === 1 && seq === 2) {
+            // Intermediate partial result
+            ws.send(makeSaucServerResponse({ result: { text: "豆包流式" } }, { flags: 0x01, seq: 2, gzip: true }));
+          }
+          if (isLast) {
+            if (ws.data.callNo === 1) {
+              // Call 1: gzipped final frame with seq (flags=0x03)
+              ws.send(makeSaucServerResponse({ result: { text: "豆包流式自愈成功" } }, { flags: 0x03, seq: -seq, gzip: true }));
+            } else {
+              // Call 2: uncompressed raw JSON final frame without seq (flags=0x02, comp=0)
+              ws.send(makeSaucServerResponse({ result: { text: "缓存直连命中" } }, { flags: 0x02, gzip: false }));
+            }
+          }
+        },
+      },
+    });
+
+    try {
+      const apiKey = "fixture-doubao-sauc-key-6681-aabbcc";
+      const wavBuf = buildPcm16Wav(1.0); // 32000 PCM bytes -> 5 chunks of 6400 bytes
+      const wavB64 = wavBuf.toString("base64");
+      const source = {
+        base: DOUBAO_FLASH,
+        key: apiKey,
+        doubao: {
+          provider: "doubao" as const,
+          auth_mode: "api-key" as const,
+          app_id: "",
+          access_token: apiKey,
+          endpoint: "",
+          stream_endpoint: "",
+          stream_resource_id: "",
+        },
+      };
+
+      const dialedUrls: string[] = [];
+      _setDoubaoSaucTransportForTest((input) => {
+        dialedUrls.push(input.url.href);
+        return createPinnedWebSocket({
+          ...input,
+          url: new URL(`ws://127.0.0.1:${mockSauc.port}/api/v3/sauc/bigmodel_async`),
+        });
+      });
+
+      let flashCalls = 0;
+      const flash403Post = async (url: URL) => {
+        flashCalls += 1;
+        expect(url.href).toBe(DOUBAO_FLASH);
+        return { status: 403, apiStatus: "45000030", type: "application/json", data: Buffer.alloc(0) };
+      };
+
+      // 1st request: Flash 403 -> SAUC fallback succeeds & caches resource ID
+      const r1 = await runSpeech(
+        source,
+        { model: "bigmodel", voice: "" },
+        "asr",
+        { audio: wavB64 },
+        AbortSignal.timeout(5_000),
+        flash403Post,
+      );
+      expect(r1).toEqual({ text: "豆包流式自愈成功" });
+      expect(flashCalls).toBe(1);
+      expect(dialedUrls).toEqual([DOUBAO_SAUC_V3]);
+      expect(handshakeLog).toHaveLength(1);
+      expect(handshakeLog[0].resourceId).toBe("volc.seedasr.sauc.duration");
+      expect(handshakeLog[0].apiKey).toBe(apiKey);
+      expect(handshakeLog[0].connectId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(receivedParams[0]).toEqual({
+        user: { uid: "agent-network-app" },
+        audio: { format: "pcm", rate: 16000, bits: 16, channel: 1 },
+        request: { model_name: "bigmodel", enable_itn: true, enable_punc: true },
+      });
+      // Verify 32000-byte PCM split into 5 chunks of 6400 bytes, seq 2,3,4,5,-6
+      expect(receivedChunks.map(c => c.seq)).toEqual([2, 3, 4, 5, -6]);
+      expect(receivedChunks.map(c => c.isLast)).toEqual([false, false, false, false, true]);
+      expect(Buffer.concat(receivedChunks.map(c => c.pcm)).equals(wavBuf.subarray(44))).toBe(true);
+
+      // 2nd request within 10 min: cache hit skips Flash 403 round-trip and hits SAUC directly
+      fakeNow += 60_000;
+      const r2 = await runSpeech(
+        source,
+        { model: "bigmodel", voice: "" },
+        "asr",
+        { audio: wavB64 },
+        AbortSignal.timeout(5_000),
+        flash403Post,
+      );
+      expect(r2).toEqual({ text: "缓存直连命中" });
+      expect(flashCalls).toBe(1); // No extra Flash 403 round-trip!
+      expect(handshakeLog).toHaveLength(2);
+      expect(handshakeLog[1].resourceId).toBe("volc.seedasr.sauc.duration");
+
+      // After 10 min TTL expiry: Flash is tried again before falling back
+      fakeNow += 10 * 60 * 1000 + 1;
+      const r3 = await runSpeech(
+        source,
+        { model: "bigmodel", voice: "" },
+        "asr",
+        { audio: wavB64 },
+        AbortSignal.timeout(5_000),
+        flash403Post,
+      );
+      expect(r3).toEqual({ text: "缓存直连命中" });
+      expect(flashCalls).toBe(2);
+
+      // LRU cache bound: max 64 entries
+      for (let i = 0; i < 80; i += 1) {
+        setCachedDoubaoSaucResourceId(source.doubao, `lru-key-${i}`, "volc.seedasr.sauc.duration");
+      }
+      expect(_getDoubaoSaucCacheSizeForTest()).toBe(64);
+    } finally {
+      _setDoubaoSaucTransportForTest(null);
+      _resetDoubaoSaucCacheForTest();
+      mockSauc.stop(true);
+    }
+  });
+
+  test("candidate resource fallback order, app-token auth, empty text 422, Flash 401 no-fallback, all-403 auth fail, secret leak guard, and primary-speaker filtering", async () => {
+    const { gunzipSync } = await import("node:zlib");
+    const {
+      DOUBAO_FLASH,
+      SpeechError,
+      runSpeech,
+      _resetDoubaoSaucCacheForTest,
+      _setDoubaoSaucTransportForTest,
+    } = await import("./voice-upstream.js");
+    const { createPinnedWebSocket } = await import("./voice-doubao-sauc.js");
+    const { handleVoiceModels } = await import("./voice-models.js");
+    const { db } = await import("./db.js");
+
+    _resetDoubaoSaucCacheForTest();
+
+    let mode: "fallback-to-concurrent" | "empty-text" | "all-403" | "leak-secret" | "dual-utterances" = "fallback-to-concurrent";
+    let leakedSecretValue = "";
+    const triedResources: string[] = [];
+    const seenAuthHeaders: Array<{ appKey: string | null; accessKey: string | null; apiKey: string | null }> = [];
+    const seenEnhancedFlags: boolean[] = [];
+
+    const mockSauc = Bun.serve<{ paramReceived: boolean; resId: string }>({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const resId = req.headers.get("x-api-resource-id") ?? "";
+        triedResources.push(resId);
+        seenAuthHeaders.push({
+          appKey: req.headers.get("x-api-app-key"),
+          accessKey: req.headers.get("x-api-access-key"),
+          apiKey: req.headers.get("x-api-key"),
+        });
+
+        if (mode === "all-403") {
+          return new Response("denied", { status: 403, headers: { "X-Api-Status-Code": "45000030" } });
+        }
+        if (mode === "fallback-to-concurrent") {
+          if (resId === "volc.bigasr.sauc.concurrent") {
+            return new Response("denied", { status: 403, headers: { "X-Api-Status-Code": "45000030" } });
+          }
+          if (resId === "volc.seedasr.sauc.duration") {
+            // Upgrade succeeds but server returns 0x0f error frame 45000030 -> must also fall back!
+            if (srv.upgrade(req, { data: { paramReceived: false, resId } })) return;
+          }
+          if (resId === "volc.seedasr.sauc.concurrent") {
+            if (srv.upgrade(req, { data: { paramReceived: false, resId } })) return;
+          }
+          return new Response("denied", { status: 403 });
+        }
+        if (srv.upgrade(req, { data: { paramReceived: false, resId } })) return;
+        return new Response("upgrade failed", { status: 400 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const buf = Buffer.from(raw as Uint8Array);
+          const flags = buf[1] & 0x0f;
+          const len = buf.readUInt32BE(8);
+          const payload = gunzipSync(buf.subarray(12, 12 + len));
+
+          if (!ws.data.paramReceived) {
+            ws.data.paramReceived = true;
+            const json = JSON.parse(payload.toString("utf8"));
+            seenEnhancedFlags.push(Boolean(json?.request?.enable_ddc && json?.request?.show_utterances));
+            if (mode === "fallback-to-concurrent" && ws.data.resId === "volc.seedasr.sauc.duration") {
+              ws.send(makeSaucErrorFrame(45000030, "requested resource not granted"));
+              return;
+            }
+            ws.send(makeSaucServerResponse({ result: { text: "" } }, { flags: 0x01, seq: 1, gzip: true }));
+            return;
+          }
+
+          if ((flags & 0x02) !== 0) {
+            if (mode === "empty-text") {
+              ws.send(makeSaucServerResponse({ result: { text: "   " } }, { flags: 0x03, seq: -2, gzip: true }));
+            } else if (mode === "leak-secret") {
+              ws.send(makeSaucServerResponse({ result: { text: `leaked ${leakedSecretValue}` } }, { flags: 0x03, seq: -2, gzip: true }));
+            } else if (mode === "dual-utterances") {
+              ws.send(makeSaucServerResponse({
+                result: {
+                  text: "主说话人指令。远处背景聊天。",
+                  utterances: [
+                    { text: "主说话人指令。", start_time: 200, end_time: 1100 },
+                    { text: "远处背景聊天。", start_time: 1500, end_time: 2400 },
+                  ],
+                },
+              }, { flags: 0x03, seq: -2, gzip: true }));
+            } else {
+              ws.send(makeSaucServerResponse({ result: { text: "并发流式命中" } }, { flags: 0x03, seq: -2, gzip: true }));
+            }
+          }
+        },
+      },
+    });
+
+    try {
+      let saucDialCount = 0;
+      _setDoubaoSaucTransportForTest((input) => {
+        saucDialCount += 1;
+        return createPinnedWebSocket({
+          ...input,
+          url: new URL(`ws://127.0.0.1:${mockSauc.port}/api/v3/sauc/bigmodel_async`),
+        });
+      });
+
+      const wavB64 = buildPcm16Wav(0.1).toString("base64");
+      const makeSource = (key: string, overrides?: Partial<{
+        auth_mode: "api-key" | "app-token";
+        app_id: string;
+        stream_resource_id: string;
+      }>) => ({
+        base: DOUBAO_FLASH,
+        key,
+        doubao: {
+          provider: "doubao" as const,
+          auth_mode: overrides?.auth_mode ?? "api-key",
+          app_id: overrides?.app_id ?? "",
+          access_token: key,
+          endpoint: "",
+          stream_endpoint: "",
+          stream_resource_id: overrides?.stream_resource_id ?? "",
+        },
+      });
+
+      // Case A: Flash 401 -> immediate provider_auth, ZERO SAUC fallback attempts
+      const err401 = await runSpeech(
+        makeSource("fixture-401-key-6681"),
+        { model: "bigmodel", voice: "" },
+        "asr",
+        { audio: wavB64 },
+        AbortSignal.timeout(5_000),
+        async () => ({ status: 401, apiStatus: "45000010", type: "application/json", data: Buffer.alloc(0) }),
+      ).catch(e => e);
+      expect(err401).toBeInstanceOf(SpeechError);
+      expect((err401 as SpeechError).message).toBe("provider_auth");
+      expect((err401 as SpeechError).status).toBe(502);
+      expect(saucDialCount).toBe(0);
+
+      // Case B: app-token mode + custom stream_resource_id + Flash apiStatus=45000010 ->
+      // tries [configured, duration(0x0f 45000030), concurrent(ok)], caches concurrent
+      mode = "fallback-to-concurrent";
+      triedResources.length = 0;
+      seenAuthHeaders.length = 0;
+      const appTokenSource = makeSource("fixture-app-token-secret-6681", {
+        auth_mode: "app-token",
+        app_id: "app-id-6681",
+        stream_resource_id: "volc.bigasr.sauc.concurrent",
+      });
+      const concRes = await runSpeech(
+        appTokenSource,
+        { model: "bigmodel", voice: "" },
+        "asr",
+        { audio: wavB64 },
+        AbortSignal.timeout(5_000),
+        async () => ({ status: 200, apiStatus: "45000010", type: "application/json", data: Buffer.alloc(0) }),
+      );
+      expect(concRes).toEqual({ text: "并发流式命中" });
+      expect(triedResources).toEqual([
+        "volc.bigasr.sauc.concurrent",
+        "volc.seedasr.sauc.duration",
+        "volc.seedasr.sauc.concurrent",
+      ]);
+      expect(seenAuthHeaders[2]).toEqual({
+        appKey: "app-id-6681",
+        accessKey: "fixture-app-token-secret-6681",
+        apiKey: null,
+      });
+
+      // Next call for same app-token key hits cached volc.seedasr.sauc.concurrent directly
+      triedResources.length = 0;
+      const concCached = await runSpeech(
+        appTokenSource,
+        { model: "bigmodel", voice: "" },
+        "asr",
+        { audio: wavB64 },
+        AbortSignal.timeout(5_000),
+        async () => { throw new Error("Flash must be skipped on SAUC cache hit"); },
+      );
+      expect(concCached).toEqual({ text: "并发流式命中" });
+      expect(triedResources).toEqual(["volc.seedasr.sauc.concurrent"]);
+
+      // Case C: Empty final text -> 422 no_speech
+      mode = "empty-text";
+      const emptyErr = await runSpeech(
+        makeSource("fixture-empty-key-6681"),
+        { model: "bigmodel", voice: "" },
+        "asr",
+        { audio: wavB64 },
+        AbortSignal.timeout(5_000),
+        async () => ({ status: 403, apiStatus: "45000030", type: "application/json", data: Buffer.alloc(0) }),
+      ).catch(e => e);
+      expect(emptyErr).toBeInstanceOf(SpeechError);
+      expect((emptyErr as SpeechError).message).toBe("no_speech");
+      expect((emptyErr as SpeechError).status).toBe(422);
+
+      // Case D: All SAUC candidates return 403 -> 502 provider_auth
+      mode = "all-403";
+      triedResources.length = 0;
+      const all403Err = await runSpeech(
+        makeSource("fixture-all403-key-6681"),
+        { model: "bigmodel", voice: "" },
+        "asr",
+        { audio: wavB64 },
+        AbortSignal.timeout(5_000),
+        async () => ({ status: 403, apiStatus: "45000030", type: "application/json", data: Buffer.alloc(0) }),
+      ).catch(e => e);
+      expect(all403Err).toBeInstanceOf(SpeechError);
+      expect((all403Err as SpeechError).message).toBe("provider_auth");
+      expect((all403Err as SpeechError).status).toBe(502);
+      expect(triedResources).toEqual([
+        "volc.seedasr.sauc.duration",
+        "volc.seedasr.sauc.concurrent",
+        "volc.bigasr.sauc.duration",
+      ]);
+
+      // Case E: Zero secret leakage via handleVoiceModels HTTP endpoint (exact key AND 12-char substring)
+      const owner = db.get<{ user_id: string }>(
+        "SELECT user_id FROM network_members WHERE network_id=?1 AND role='owner'",
+        ownerNetworkId,
+      )!;
+      const caller = { networkId: ownerNetworkId, userId: owner.user_id };
+      const panelRes = await fetch(`${base}/api/voice/models?network_id=${ownerNetworkId}`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      const panelData = await panelRes.json() as any;
+      const secretKey = "fixture-secret-volc-sauc-6681-never-leak";
+      const enableRes = await fetch(`${base}/api/voice/models?network_id=${ownerNetworkId}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          channel: "asr",
+          action: "enable",
+          source: "doubao",
+          model: "bigmodel",
+          revision: panelData.asr?.revision ?? null,
+          replace_doubao_revision: panelData.doubao_revision,
+          api_key: secretKey,
+          audience: "members",
+          user_ids: [],
+        }),
+      });
+      expect(enableRes.status).toBe(200);
+      const rev = ((await enableRes.json()) as any).asr.revision;
+
+      mode = "leak-secret";
+      leakedSecretValue = secretKey.slice(4, 20); // 16-char substring of secret
+      const leakRsp = await handleVoiceModels(
+        new Request("https://hub.example/api/voice/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ channel: "asr", revision: rev, audio: wavB64 }),
+        }),
+        caller,
+        async () => ({ status: 403, apiStatus: "45000030", type: "application/json", data: Buffer.alloc(0) }),
+      );
+      expect(leakRsp.status).toBe(502);
+      const leakRspText = await leakRsp.text();
+      expect(leakRspText).not.toContain(secretKey);
+      expect(leakRspText).not.toContain(leakedSecretValue);
+
+      // Case F: Full handleVoiceModels + SAUC fallback reuses denoise, filterPrimarySpeakerUtterances & speech_meta
+      _resetDoubaoSaucCacheForTest();
+      mode = "dual-utterances";
+      seenEnhancedFlags.length = 0;
+      const dualWavB64 = buildPcm16Wav(2.6, t => {
+        let amp = 0;
+        if (t >= 0.2 && t <= 1.1) amp = 0.45 * Math.sin(Math.PI * ((t - 0.2) / 0.9));
+        else if (t >= 1.5 && t <= 2.4) amp = 0.06 * Math.sin(Math.PI * ((t - 1.5) / 0.9));
+        return amp * (0.65 * Math.sin(2 * Math.PI * 420 * t) + 0.35 * Math.sin(2 * Math.PI * 840 * t));
+      }).toString("base64");
+      const dualRsp = await handleVoiceModels(
+        new Request("https://hub.example/api/voice/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            channel: "asr",
+            revision: rev,
+            audio: dualWavB64,
+            options: { denoise_level: "standard", primary_speaker_only: true },
+          }),
+        }),
+        caller,
+        async () => ({ status: 403, apiStatus: "45000030", type: "application/json", data: Buffer.alloc(0) }),
+      );
+      expect(dualRsp.status).toBe(200);
+      const dualBody = await dualRsp.json() as any;
+      expect(dualBody).toMatchObject({
+        ok: true,
+        text: "主说话人指令。",
+        speech_meta: { primary_speaker_kept: true },
+      });
+      expect(seenEnhancedFlags).toEqual([true]);
+      expect(JSON.stringify(dualBody)).not.toContain(secretKey);
+    } finally {
+      _setDoubaoSaucTransportForTest(null);
+      _resetDoubaoSaucCacheForTest();
+      mockSauc.stop(true);
+    }
+  });
+
+  test("SAUC endpoint SSRF validation and DNS pinning guard reject unsafe hosts/IPs before dialing", async () => {
+    const {
+      runDoubaoSaucAsr,
+      validateDoubaoSaucEndpoint,
+      _resetDoubaoSaucCacheForTest,
+    } = await import("./voice-doubao-sauc.js");
+    const { SpeechError } = await import("./voice-upstream.js");
+
+    _resetDoubaoSaucCacheForTest();
+    const wav = buildPcm16Wav(0.1);
+    const baseDoubao = {
+      provider: "doubao" as const,
+      auth_mode: "api-key" as const,
+      app_id: "",
+      access_token: "fixture-ssrf-key-6681",
+      endpoint: "",
+      stream_endpoint: "",
+      stream_resource_id: "",
+    };
+
+    // Disallowed protocols, hosts, ports, userinfo, queries rejected fail-closed
+    for (const bad of [
+      "ws://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
+      "ws://127.0.0.1:9999/sauc",
+      "wss://evil.example/api/v3/sauc/bigmodel_async",
+      "wss://openspeech.bytedance.com:8443/api/v3/sauc/bigmodel_async",
+      "wss://user:pass@openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
+      "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async?foo=bar",
+    ]) {
+      expect(() => validateDoubaoSaucEndpoint(bad)).toThrow(SpeechError);
+    }
+    expect(validateDoubaoSaucEndpoint("").href).toBe("wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async");
+    expect(validateDoubaoSaucEndpoint("wss://openspeech.bytedance.com/api/v3/sauc/bigmodel").href).toBe(
+      "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel",
+    );
+
+    // DNS resolving to private / cloud-metadata IP rejected before transport is called
+    let dialCalled = false;
+    const ssrfErr = await runDoubaoSaucAsr({
+      doubao: baseDoubao,
+      key: baseDoubao.access_token,
+      wav,
+      enableEnhanced: false,
+      signal: AbortSignal.timeout(5_000),
+      dnsLookupFn: async () => [{ address: "169.254.169.254", family: 4 }],
+      transport: () => {
+        dialCalled = true;
+        throw new Error("transport must not be invoked on forbidden IP");
+      },
+    }).catch(e => e);
+    expect(ssrfErr).toBeInstanceOf(SpeechError);
+    expect((ssrfErr as SpeechError).message).toBe("provider_unavailable");
+    expect((ssrfErr as SpeechError).status).toBe(503);
+    expect(dialCalled).toBe(false);
+
+    // Valid public DNS IP passes createPinnedProbeLookup + strict TLS options to transport
+    let capturedDial: any = null;
+    await runDoubaoSaucAsr({
+      doubao: baseDoubao,
+      key: baseDoubao.access_token,
+      wav,
+      enableEnhanced: false,
+      signal: AbortSignal.timeout(5_000),
+      dnsLookupFn: async () => [{ address: "203.0.113.42", family: 4 }],
+      transport: (input) => {
+        capturedDial = input;
+        const { EventEmitter } = require("node:events") as typeof import("node:events");
+        const fakeWs: any = new EventEmitter();
+        fakeWs.readyState = 1;
+        fakeWs.close = () => {};
+        fakeWs.terminate = () => {};
+        fakeWs.send = () => {
+          queueMicrotask(() => {
+            fakeWs.emit("message", makeSaucServerResponse({ result: { text: "pinned-ok" } }, { flags: 0x03, seq: -2, gzip: true }));
+          });
+        };
+        queueMicrotask(() => fakeWs.emit("open"));
+        return fakeWs;
+      },
+    });
+    expect(capturedDial).not.toBeNull();
+    expect(capturedDial.pinned).toEqual({ address: "203.0.113.42", family: 4 });
+    expect(capturedDial.servername).toBe("openspeech.bytedance.com");
+    expect(capturedDial.rejectUnauthorized).toBe(true);
+    expect(capturedDial.minVersion).toBe("TLSv1.2");
+    expect(typeof capturedDial.lookup).toBe("function");
+    const resolved = await new Promise<{ address: string; family: number }>((resolve, reject) => {
+      capturedDial.lookup("openspeech.bytedance.com", {}, (err: Error | null, address: string, family: number) => {
+        if (err) reject(err);
+        else resolve({ address, family });
+      });
+    });
+    expect(resolved).toEqual({ address: "203.0.113.42", family: 4 });
+  });
+});
