@@ -1199,7 +1199,9 @@ describe("#5998 task_stage SSE push", () => {
     expect((await state()).status).toBe("failed");
     expect((await mcpTool(ownerAToken, "retry_task", { task_id: id, network_id: netA })).ok).toBe(true);
     expect((await post()).status).toBe(409);
-    expect((await state()).queue).toBeUndefined();
+    const afterRetryQueue = (await state()).queue;
+    expect(afterRetryQueue?.phase).toBeUndefined();
+    expect(afterRetryQueue).toEqual({ bumpable: true, position: "queued" });
     const current = db.get<any>("SELECT inbox_id FROM task_queue_receipts WHERE task_id=?1", id);
     const next = { version: 1, ticket: crypto.randomUUID(), inbox_id: current.inbox_id, phase: "waiting",
       elapsed_ms: 0, budget_ms: 1800000, waiting_ahead: 1 };

@@ -360,7 +360,8 @@ describe("#6548 auto-redeliver on idle for proven not_started queue timeouts", (
       const afterRedeliver = await t.read();
       expect(afterRedeliver.expires_at).toBe(originalExpiry);
       expect(afterRedeliver.status).toBe("delivered");
-      expect(afterRedeliver.queue).toBeUndefined();
+      expect(afterRedeliver.queue?.phase).toBeUndefined();
+      expect(afterRedeliver.queue).toEqual({ bumpable: true, position: "queued" });
 
       // Worker completes the redelivered task cleanly.
       expect((await mcpTool(workerToken, "ack_inbox", { alias: workerAlias, message_id: redelivered.id })).ok).toBe(true);
