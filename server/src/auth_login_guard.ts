@@ -43,7 +43,7 @@ export class LoginIpRateLimiter {
   }
 }
 
-type FailureState = { failures: number; lockedUntil: number };
+type FailureState = { failures: number; lockedUntil: number; lastFailureAt: number };
 
 export class LoginFailureLockout {
   private state = new Map<string, FailureState>();
@@ -55,37 +55,57 @@ export class LoginFailureLockout {
     private readonly maxEntries: number = LOGIN_GUARD_MAX_ENTRIES,
   ) {}
 
-  check(username: string, nowMs: number = Date.now()): { locked: boolean; retryAfterMs?: number; lockedUntil?: number } {
-    const key = normalizeLoginUsername(username);
-    if (!key) return { locked: false };
-    const entry = this.state.get(key);
-    if (!entry || !entry.lockedUntil || nowMs >= entry.lockedUntil) return { locked: false };
-    return { locked: true, retryAfterMs: entry.lockedUntil - nowMs, lockedUntil: entry.lockedUntil };
+  private keyFor(username: string, clientIp?: string): string {
+    const user = normalizeLoginUsername(username);
+    if (!user) return "";
+    const ip = normalizeLoginClientIp(clientIp);
+    return ip ? `${user}\0${ip}` : user;
   }
 
-  recordFailure(username: string, nowMs: number = Date.now()): { locked: boolean; failures: number; lockMs?: number; lockedUntil?: number } {
-    const key = normalizeLoginUsername(username);
+  private isQuietDecayed(entry: FailureState, nowMs: number): boolean {
+    if (entry.lockedUntil > 0 && nowMs < entry.lockedUntil) return false;
+    const quietSince = Math.max(entry.lastFailureAt, entry.lockedUntil);
+    return nowMs - quietSince >= this.maxLockMs;
+  }
+
+  check(username: string, nowMs: number = Date.now(), clientIp?: string): { locked: boolean; retryAfterMs?: number; lockedUntil?: number } {
+    const key = this.keyFor(username, clientIp);
+    if (!key) return { locked: false };
+    const entry = this.state.get(key);
+    if (!entry) return { locked: false };
+    if (entry.lockedUntil && nowMs < entry.lockedUntil) {
+      return { locked: true, retryAfterMs: entry.lockedUntil - nowMs, lockedUntil: entry.lockedUntil };
+    }
+    if (this.isQuietDecayed(entry, nowMs)) {
+      this.state.delete(key);
+    }
+    return { locked: false };
+  }
+
+  recordFailure(username: string, nowMs: number = Date.now(), clientIp?: string): { locked: boolean; failures: number; lockMs?: number; lockedUntil?: number } {
+    const key = this.keyFor(username, clientIp);
     if (!key) return { locked: false, failures: 0 };
     if (this.state.size >= this.maxEntries && !this.state.has(key)) {
       pruneExpired(this.state, nowMs, (entry) => !entry.lockedUntil || nowMs >= entry.lockedUntil);
       evictOldestUntilBelowCap(this.state, this.maxEntries);
     }
     const current = this.state.get(key);
-    const failures = (current?.failures ?? 0) + 1;
+    const priorFailures = current && !this.isQuietDecayed(current, nowMs) ? current.failures : 0;
+    const failures = priorFailures + 1;
     if (failures < this.threshold) {
-      this.state.set(key, { failures, lockedUntil: 0 });
+      this.state.set(key, { failures, lockedUntil: 0, lastFailureAt: nowMs });
       return { locked: false, failures };
     }
 
     const exponent = failures - this.threshold;
     const lockMs = Math.min(this.baseLockMs * Math.pow(2, exponent), this.maxLockMs);
     const lockedUntil = nowMs + lockMs;
-    this.state.set(key, { failures, lockedUntil });
+    this.state.set(key, { failures, lockedUntil, lastFailureAt: nowMs });
     return { locked: true, failures, lockMs, lockedUntil };
   }
 
-  recordSuccess(username: string): void {
-    const key = normalizeLoginUsername(username);
+  recordSuccess(username: string, clientIp?: string): void {
+    const key = this.keyFor(username, clientIp);
     if (key) this.state.delete(key);
   }
 
@@ -96,6 +116,11 @@ export class LoginFailureLockout {
 
 export function normalizeLoginUsername(username: unknown): string {
   return typeof username === "string" ? username.trim().toLowerCase() : "";
+}
+
+export function normalizeLoginClientIp(clientIp: unknown): string {
+  if (typeof clientIp !== "string") return "";
+  return normalizePeerIp(clientIp).toLowerCase();
 }
 
 /**

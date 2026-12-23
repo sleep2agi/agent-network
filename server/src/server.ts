@@ -2970,9 +2970,10 @@ return Bun.serve({
 
     if (url.pathname === "/api/auth/login" && req.method === "POST") {
       const clientIP = getLoginClientIp(req, server?.requestIP?.(req)?.address ?? null);
+      const auditIP = clientIP && clientIP !== "unknown" ? clientIP : undefined;
       const ipRate = sharedLoginIpRateLimiter.check(clientIP || "unknown");
       if (!ipRate.allowed) {
-        logAudit(null, null, "login_rate_limited", "auth", undefined, clientIP);
+        logAudit(null, null, "login_rate_limited", "auth", undefined, clientIP, auditIP);
         noteLoginIpRateLimited(clientIP);
         return withCors(req, Response.json(
           { ok: false, error: "rate_limited", message: "Too many login attempts. Try again later.", retry_after_ms: ipRate.retryAfterMs },
@@ -2981,9 +2982,9 @@ return Bun.serve({
       }
       try {
         const body = await req.json() as any;
-        const lock = sharedLoginFailureLockout.check(body.username);
+        const lock = sharedLoginFailureLockout.check(body.username, Date.now(), clientIP);
         if (lock.locked) {
-          logAudit(null, body.username, "login_locked", "auth", undefined, `retry_after_ms=${lock.retryAfterMs ?? 0}`);
+          logAudit(null, body.username, "login_locked", "auth", undefined, `retry_after_ms=${lock.retryAfterMs ?? 0}`, auditIP);
           noteLoginLocked(body.username);
           return withCors(req, Response.json(
             { ok: false, error: "login_locked", message: "Too many failed login attempts. Try again later.", retry_after_ms: lock.retryAfterMs },
@@ -2992,15 +2993,15 @@ return Bun.serve({
         }
         const result = login(body.username, body.password, { label: body.client_label, userAgent: req.headers.get("user-agent"), kind: body.client_kind });
         if (result.ok) {
-          sharedLoginFailureLockout.recordSuccess(body.username);
-          logAudit(result.user!.user_id, body.username, "login", "user", result.user!.user_id);
+          sharedLoginFailureLockout.recordSuccess(body.username, clientIP);
+          logAudit(result.user!.user_id, body.username, "login", "user", result.user!.user_id, undefined, auditIP);
         } else {
-          const failure = sharedLoginFailureLockout.recordFailure(body.username);
+          const failure = sharedLoginFailureLockout.recordFailure(body.username, Date.now(), clientIP);
           if (failure.locked) {
             const safeUsername = String(body.username ?? "").replace(/[\r\n\t]/g, " ").slice(0, 80);
-            console.warn(`[auth] login locked for username=${safeUsername} failures=${failure.failures} retry_after_ms=${failure.lockMs}`);
+            console.warn(`[auth] login locked for username=${safeUsername} ip=${clientIP} failures=${failure.failures} retry_after_ms=${failure.lockMs}`);
           }
-          logAudit(null, body.username, "login_failed", "user", undefined, "invalid credentials");
+          logAudit(null, body.username, "login_failed", "user", undefined, "invalid credentials", auditIP);
         }
         return withCors(req, Response.json(result, { status: result.ok ? 200 : 401 }));
       } catch (e: any) {
