@@ -1,0 +1,69 @@
+# test10-token-ratelimit CI registration report (ANet #6482 / Refs #1532)
+Date: 2026-12-23
+PR: sleep2agi/agent-network#4502
+Base: origin/main e103af790e9545bda70f7358a33836609cce73b4
+Suite: tests/test10-token-ratelimit (qa-test10-token-ratelimit)
+Product runtime changes: 0 (no server/src, agent-node/src, agent-network/src, or package.json edits)
+
+Summary of hardening (zero assertion relaxation):
+- Hardened tests/test10-token-ratelimit/Dockerfile:
+  - Pinned base image digest to
+    oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4.
+  - Switched dependency install to `bun install --frozen-lockfile --ignore-scripts`.
+  - Copied tests/lib and tests/test10-token-ratelimit/run.sh and bound SOURCE_COMMIT + RUNSH_BLOB
+    build args into container ENV.
+- Hardened tests/test10-token-ratelimit/run.sh (blob 3c5147118e1445847da2ad8a988981c8b90964cc):
+  - Added top-of-script tests/lib/verify-l1-source.sh verification of SOURCE_COMMIT + RUNSH_BLOB.
+  - Replaced hardcoded /root/.commhub/commhub.db with mktemp -d isolated HOME + COMMHUB_DB and
+    rc-preserving EXIT cleanup trap.
+  - Preserved and tightened all 19 security assertions across 4 sections:
+    1. Setup: user registration, login, bound node tokens (node-a in NET1, worker-net2 in NET2),
+       and isolated third-party network (otheruser).
+    2. Dual token boundary: unauthenticated GET /api/auth/me HTTP 401; utok access to /api/auth/me
+       and /api/networks; utok rejected on MCP report_status with exact `network_token_required`;
+       #203 token->alias guard rejecting spoofed alias on default ntok with exact
+       `alias_identity_mismatch`; bound ntok operating MCP report_status in NET1; cross-network
+       network_id=NET2 never polluting NET2 and staying pinned to NET1; ntok GET /api/networks
+       strictly scoped to [NET1]; ntok rejected on human-only POST /api/auth/tokens with exact
+       HTTP 403 `user_token_required`.
+    3. Revocation & expiry: immediate HTTP 401 on /api/auth/me after DELETE /api/auth/tokens/:id;
+       immediate HTTP 401 on /api/networks after api_tokens.expires_at backdated in SQLite.
+    4. Lockout & rate limits: same-account failed logins 1..5 return HTTP 401 and 6th returns
+       exact HTTP 429 `login_locked` with Retry-After; cross-account per-IP login attempts 1..10
+       return HTTP 401 and 11th returns exact HTTP 429 `rate_limited` with Retry-After; per-IP
+       register attempts 1..30 return HTTP 200 and 31st returns exact HTTP 429
+       `too many requests, try again later`.
+
+Local positive, negative, and live mutation verification:
+- Positive run against live isolated Hub (e103af790): 19 passed, 0 failed (rc=0).
+- Source-binding negative checks (tests/lib/verify-l1-source.sh):
+  - Malformed SOURCE_COMMIT="bad-sha" failed before Hub boot (rc=1).
+  - Mismatched RUNSH_BLOB="0000...0000" failed before Hub boot (rc=1).
+- Live 3-mutation verification against live Hub (temporary mutated copy in /tmp, zero repo edits):
+  - Skipping DELETE /api/auth/tokens/:id -> revoked token check flipped red (got 200, expected 401).
+  - Inverting #203 alias spoof check -> alias_identity_mismatch guard flipped red.
+  - Changing 6th failed login expectation from 429 to 401 -> login_locked guard flipped red.
+  - Result: 16 passed, 3 failed (rc=1; 3/3 mutated invariants caught).
+
+Remote GitHub Actions Docker verification (--network none):
+- full-qa run 51448820686 / job 158985054486 ("Token boundaries, revocation and auth rate limit (Docker)"):
+  built tests/test10-token-ratelimit/Dockerfile and executed
+  `docker run --rm --init --network none anet-qa-test10-token-ratelimit`;
+  verified source_commit=f14ca011b22a3a4755288776917ad14c4cffb003
+  runsh_blob=3c5147118e1445847da2ad8a988981c8b90964cc;
+  RESULT: 19 passed, 0 failed (~3.4s container runtime, 26s total job).
+
+CI registration and baselines:
+- Wired qa-test10-token-ratelimit into .github/workflows/qa.yml (pull_request.paths + --init
+  --network none Docker job with SOURCE_COMMIT and RUNSH_BLOB) and .github/scripts/ci-docs-only.py.
+- Removed test10-token-ratelimit from docs/test-suite-orphan-baseline.txt (51 -> 50, new=0).
+- Note: tests/test10-token-ratelimit/Dockerfile was not listed in docs/bun-install-pin-baseline.txt
+  (unchanged).
+- CI gates verified clean: check-test-suite-registration.py (selftest 11/11; suites=383,
+  registered=311, exempt=22, orphans=50, baseline=50, new=0), ci-docs-only.py (selftest 45/45 +
+  verify 28 skippable / 3 matrix), check-workflow-structure.py (74 workflows / 155 jobs, 0 problems),
+  check-qa-paths-symmetry.py (pull_request=64), check-qa-trigger-coverage.py (167/167),
+  check-l1-paths-sync.py (92/92), check-l1-sha-binding.py (92/92), check-base-image-pin.py,
+  check-bun-install-pin.py, check-shell-rc-capture.py, check-home-path-baseline.py,
+  check-no-live-tokens.py, check-no-memory-slugs.py, check-action-pins.py (231/231),
+  check-doc-symbol-anchors.py, check-docs-integrity.py.
