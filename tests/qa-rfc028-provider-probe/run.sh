@@ -7,6 +7,7 @@ set -uo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/../lib/safe-rm.sh"
+sh "$SCRIPT_DIR/../lib/verify-l1-source.sh" "$SCRIPT_DIR/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}" || exit 1
 
 HUB_PORT=9236
 HUB_BASE="http://127.0.0.1:$HUB_PORT"
@@ -74,7 +75,13 @@ ok "mock cert installed to system trust store (rejectUnauthorized stays真)"
 # trap 里的 `|| true` 不能省:EXIT trap 里一个非零退出码会**覆盖脚本真实的退出码**,
 # 那会让整套断言的红绿变得不可读 —— 比它要修的污染严重得多。
 cp /etc/hosts /tmp/hosts.orig
-trap 'cp -f /tmp/hosts.orig /etc/hosts 2>/dev/null || true' EXIT
+cleanup() {
+  for p in "${DAEMON_PID:-}" "${F_DAEMON_PID:-}" "${HUB_PID:-}" "${MOCK_PID:-}" "${CANARY_PID:-}" "${F2_PID:-}" "${F2B_PID:-}" "${F2B2_PID:-}"; do
+    [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+  done
+  cp -f /tmp/hosts.orig /etc/hosts 2>/dev/null || true
+}
+trap cleanup EXIT
 
 # Pin DNS: api.anthropic.com → 127.0.0.1 in container's /etc/hosts
 if ! grep -q "api.anthropic.com" /etc/hosts; then
@@ -157,6 +164,7 @@ DAEMON_NTOK_RESP=$(curl -sS -X POST "$HUB_BASE/api/auth/node-token" \
   -H "Authorization: Bearer $UTOK" -H 'Content-Type: application/json' \
   -d "{\"network_id\":\"$NET_ID\",\"node_name\":\"$DAEMON_NAME\"}")
 DAEMON_NTOK=$(echo "$DAEMON_NTOK_RESP" | jq -r .token)
+[[ "$DAEMON_NTOK" == ntok_* ]] || { bad "daemon ntok mint failed: $DAEMON_NTOK_RESP"; exit 1; }
 DAEMON_NODE_ID="node_daemon_rfc028_$(date +%s%N | sha256sum | head -c 12)"
 mkdir -p "$WORK/.anet/nodes/$DAEMON_NAME"
 cat > "$WORK/.anet/nodes/$DAEMON_NAME/config.json" <<EOF
@@ -171,12 +179,19 @@ export ANET_DAEMON_ALLOW_ENV_BIN=1
 ANET_DAEMON_PROBE_ALLOW_LOOPBACK=1 NODE_EXTRA_CA_CERTS=/tmp/anet-mock-cert.pem \
   nohup anet node start "$DAEMON_NAME" > /tmp/daemon.log 2>&1 &
 DAEMON_PID=$!
+DAEMON_REGISTERED=""
 for i in $(seq 1 30); do
   sleep 1
   R=$(curl -sS "$HUB_BASE/api/nodes?node_id=$DAEMON_NODE_ID" -H "Authorization: Bearer $UTOK")
-  if echo "$R" | jq -e ".nodes[0].node_id == \"$DAEMON_NODE_ID\"" >/dev/null 2>&1; then break; fi
+  if echo "$R" | jq -e ".nodes[0].node_id == \"$DAEMON_NODE_ID\"" >/dev/null 2>&1; then DAEMON_REGISTERED=1; break; fi
 done
-ok "daemon registered ($DAEMON_NAME / $DAEMON_NODE_ID)"
+if [[ -n "$DAEMON_REGISTERED" ]]; then
+  ok "daemon registered ($DAEMON_NAME / $DAEMON_NODE_ID)"
+else
+  bad "daemon did not register within 30s ($DAEMON_NAME / $DAEMON_NODE_ID)"
+  echo "--- daemon.log tail ---"; tail -40 /tmp/daemon.log 2>/dev/null
+  exit 1
+fi
 
 # ── Scenario C — probe ok (mock 200 via real TLS handshake) ───────
 note "C. probe ok (real TLS handshake to mock vendor, SNI=api.anthropic.com implicit)"
@@ -268,6 +283,7 @@ F_DAEMON_NTOK_RESP=$(curl -sS -X POST "$HUB_BASE/api/auth/node-token" \
   -H "Authorization: Bearer $UTOK" -H 'Content-Type: application/json' \
   -d "{\"network_id\":\"$NET_ID\",\"node_name\":\"$F_DAEMON_NAME\"}")
 F_DAEMON_NTOK=$(echo "$F_DAEMON_NTOK_RESP" | jq -r .token)
+[[ "$F_DAEMON_NTOK" == ntok_* ]] || { bad "F daemon ntok mint failed: $F_DAEMON_NTOK_RESP"; exit 1; }
 F_DAEMON_NODE_ID="node_daemon_rfc028_f_$(date +%s%N | sha256sum | head -c 12)"
 mkdir -p "$WORK/.anet/nodes/$F_DAEMON_NAME"
 cat > "$WORK/.anet/nodes/$F_DAEMON_NAME/config.json" <<EOF2
@@ -281,12 +297,19 @@ EOF2
 NODE_EXTRA_CA_CERTS=/tmp/anet-mock-cert.pem \
   nohup anet node start "$F_DAEMON_NAME" > /tmp/daemon-f.log 2>&1 &
 F_DAEMON_PID=$!
+F_DAEMON_REGISTERED=""
 for i in $(seq 1 30); do
   sleep 1
   R=$(curl -sS "$HUB_BASE/api/nodes?node_id=$F_DAEMON_NODE_ID" -H "Authorization: Bearer $UTOK")
-  if echo "$R" | jq -e ".nodes[0].node_id == \"$F_DAEMON_NODE_ID\"" >/dev/null 2>&1; then break; fi
+  if echo "$R" | jq -e ".nodes[0].node_id == \"$F_DAEMON_NODE_ID\"" >/dev/null 2>&1; then F_DAEMON_REGISTERED=1; break; fi
 done
-ok "F daemon registered (isolated, ALLOW_LOOPBACK NOT set — IP block真 fires)"
+if [[ -n "$F_DAEMON_REGISTERED" ]]; then
+  ok "F daemon registered (isolated, ALLOW_LOOPBACK NOT set — IP block真 fires)"
+else
+  bad "F daemon did not register within 30s ($F_DAEMON_NAME / $F_DAEMON_NODE_ID)"
+  echo "--- daemon-f.log tail ---"; tail -40 /tmp/daemon-f.log 2>/dev/null
+  exit 1
+fi
 
 # Insert a provider that passes hub validateBaseUrl (host matches allowlist
 # regex ^api\.anthropic\.com$) — bypass simulates either a benign-looking

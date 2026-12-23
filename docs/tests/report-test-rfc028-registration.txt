@@ -1,0 +1,37 @@
+#1532 · qa-rfc028-provider-probe (ANet #6482)
+Product sources from origin/main 74c1bd772b5387498480ab771e3f61e48cd3fb6f (no product runtime edits).
+
+Suite audit and hardening (zero relaxed assertions):
+- Audited tests/qa-rfc028-provider-probe/Dockerfile, run.sh, mock-vendor.js, and canary.js across
+  all scenarios: A (ANET_HUB_SECRET_VAULT_KEY encrypted-at-rest vault + list no-leak), B (provider
+  CRUD + list no-leak), C (real TLS/SNI probe ok), D (401 auth_fail + redact no-leak), E (SSRF
+  MOCK_FORCE_REDIRECT=1 -> redirect_forbidden + canary 0-hit TCP-level), F & F.deepseek (isolated
+  daemon without ALLOW_LOOPBACK + /etc/hosts 169.254.169.254 override -> strict
+  probe_resolve_unsafe_ip), G (zod .strict() -32602 + smuggled key no-leak), M1-M10
+  (update_provider patch semantics, provider_disabled, noop_no_changes, probe_target_forbidden,
+  immutable vendor/secret_key_ref -32602, atomic models replace, audit_log no-leak), and F2/F2b
+  (lazy-gate boot without ANET_HUB_SECRET_VAULT_KEY).
+- Tightened Dockerfile: pinned oven/bun:1.3.14@sha256:e10577f0... +
+  node:22.22.2-bookworm-slim@sha256:9f6d5975... digests, removed unpinned curl bun.sh/install,
+  switched dependency installs to bun install --frozen-lockfile --ignore-scripts and tarball global
+  installs to npm install -g --ignore-scripts, and bound SOURCE_COMMIT + RUNSH_BLOB build args.
+- Tightened run.sh (blob bffca254a0b03ae9efa5f205c204f1d2f5546967): added top-of-script
+  tests/lib/verify-l1-source.sh verification, failed fast on daemon ntok mint or 30s registration
+  timeout instead of printing unconditional ok, and expanded EXIT cleanup trap to terminate all
+  background PIDs while restoring /etc/hosts.
+
+Local negative / mutation verification:
+- Source check (tests/lib/verify-l1-source.sh): valid binding rc=0; malformed SOURCE_COMMIT
+  ("bad-sha") failed before boot with rc=1; mismatched RUNSH_BLOB failed before boot with rc=1.
+- Mutation verification against live Hub: flipping 3 security checks (vault ciphertext plaintext
+  absence, update_provider non-allowlist probe_target_forbidden, immutable patch.vendor -32602)
+  flipped 3/3 red (pass=0 fail=3, rc=1).
+- Daemon SSRF unit verification: agent-node/src/runtime/probe-daemon.test.ts 25 pass, 0 fail.
+
+CI registration and baselines:
+- Wired qa-rfc028-provider-probe into .github/workflows/qa.yml (pull_request.paths + --init
+  --network none Docker job with SOURCE_COMMIT and RUNSH_BLOB) and .github/scripts/ci-docs-only.py.
+- Removed qa-rfc028-provider-probe from docs/test-suite-orphan-baseline.txt (53 -> 52, new=0).
+- Removed tests/qa-rfc028-provider-probe/Dockerfile from docs/bun-install-pin-baseline.txt
+  (36 -> 35).
+- Remote GitHub Actions --network none Docker verification: pending full-qa run on PR.

@@ -57,6 +57,7 @@ on:
       - 'tests/qa-create-node-workdir/**'
       - 'tests/qa-rfc026-create-node/**'
       - 'tests/test9-permissions/**'
+      - 'tests/qa-rfc028-provider-probe/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -557,6 +558,26 @@ jobs:
 
       - name: Run qa-test9-permissions
         run: docker run --rm --init --network none anet-qa-test9-permissions
+
+  qa-rfc028-provider-probe:
+    name: RFC-028 provider registry and SSRF probe e2e (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-rfc028-provider-probe"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-rfc028-provider-probe
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/qa-rfc028-provider-probe/run.sh)" \
+            -t anet-qa-rfc028-provider-probe \
+            -f tests/qa-rfc028-provider-probe/Dockerfile .
+
+      - name: Run qa-rfc028-provider-probe
+        run: docker run --rm --init --network none anet-qa-rfc028-provider-probe
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
