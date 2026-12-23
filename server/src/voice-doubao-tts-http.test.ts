@@ -305,6 +305,34 @@ describe("#6556 Doubao V3 BigModel TTS upstream protocol & 0.2.760 client compat
       status: 200, type: "application/json", data: ndjsonLines([{ code: 45000010, message: "invalid auth" }]),
     }))).rejects.toMatchObject({ message: "provider_auth", status: 502 });
 
+    // #6689: Resource not granted / service not enabled (403 or 45000030) -> provider_not_enabled after exhausting candidates
+    const cfgFallback = { model: "bigmodel", voice: "zh_female_vv_uranus_bigtts" };
+    const triedOn403: string[] = [];
+    await expect(runSpeech(source, cfgFallback, "tts", { text: "hi" }, AbortSignal.timeout(5_000), async (_u, headers) => {
+      triedOn403.push(headers["X-Api-Resource-Id"]);
+      return { status: 403, apiStatus: "45000030", type: "application/json", data: Buffer.from("requested resource not granted") };
+    })).rejects.toMatchObject({ message: "provider_not_enabled", status: 502 });
+    expect(triedOn403).toEqual(["seed-tts-2.0", "volc.service_type.10029"]);
+
+    await expect(runSpeech(source, cfg, "tts", { text: "hi" }, AbortSignal.timeout(5_000), async () => ({
+      status: 403, type: "application/json", data: Buffer.alloc(0),
+    }))).rejects.toMatchObject({ message: "provider_not_enabled", status: 502 });
+
+    const triedOnNdjson45000030: string[] = [];
+    await expect(runSpeech(source, cfgFallback, "tts", { text: "hi" }, AbortSignal.timeout(5_000), async (_u, headers) => {
+      triedOnNdjson45000030.push(headers["X-Api-Resource-Id"]);
+      return {
+        status: 200,
+        type: "application/json",
+        data: ndjsonLines([{ code: 45000030, message: "requested resource not granted" }]),
+      };
+    })).rejects.toMatchObject({ message: "provider_not_enabled", status: 502 });
+    expect(triedOnNdjson45000030).toEqual(["seed-tts-2.0", "volc.service_type.10029"]);
+
+    await expect(runSpeech(source, cfg, "tts", { text: "hi" }, AbortSignal.timeout(5_000), async () => ({
+      status: 200, apiStatus: "45000030", type: "application/json", data: Buffer.alloc(0),
+    }))).rejects.toMatchObject({ message: "provider_not_enabled", status: 502 });
+
     // Secret echoed in upstream payload is rejected without leaking key
     try {
       await runSpeech(source, cfg, "tts", { text: "hi" }, AbortSignal.timeout(5_000), async () => ({
@@ -448,6 +476,28 @@ describe("#6556 Doubao V3 BigModel TTS upstream protocol & 0.2.760 client compat
     });
     expect(CLIENT_02760_MP3_RE.test(spokenJson.audio)).toBe(true);
     expect(spokenJson.audio.length).toBeLessThanOrEqual(CLIENT_02760_MAX_B64);
+
+    // #6689: Upstream 403 / 45000030 returns HTTP 502 { ok: false, error: "provider_not_enabled" } with zero secret/body leakage.
+    const notEnabledReq = new Request("https://hub.example/api/voice/models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel: "tts", revision: enableTts.data.tts.revision, text: "试听未开通" }),
+    });
+    const notEnabledRes = await handleVoiceModels(
+      notEnabledReq,
+      { networkId: ownerNetworkId, userId: memberUserId },
+      async () => ({
+        status: 403,
+        apiStatus: "45000030",
+        type: "application/json",
+        data: Buffer.from(JSON.stringify({ code: 45000030, message: "requested resource not granted" })),
+      }),
+    );
+    expect(notEnabledRes.status).toBe(502);
+    const notEnabledText = await notEnabledRes.text();
+    expect(JSON.parse(notEnabledText)).toEqual({ ok: false, error: "provider_not_enabled" });
+    expect(notEnabledText).not.toContain(key);
+    expect(notEnabledText).not.toContain("requested resource not granted");
 
     // Switch network to legacy app-token mode via /api/voice/config and bind Doubao 1.0 mars speaker.
     const appTok = "fixture-doubao-app-token-6556";
