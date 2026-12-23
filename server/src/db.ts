@@ -268,10 +268,6 @@ for (const col of [
   // inbox row id.  Keep transport-row identity and logical-task identity
   // separate so runtime evidence/replies survive those redeliveries.
   { name: "task_id", def: "TEXT" },
-  // #5379 Phase 1 — monotonic priority-front jump rank (SQLite REAL / PG DOUBLE PRECISION).
-  // NULL means normal queue; non-NULL rows sort ahead of priority='high' in DESC order.
-  { name: "front_rank", def: "REAL" },
-  { name: "front_request_id", def: "TEXT" },
 ]) {
   try { db.exec(`ALTER TABLE inbox ADD COLUMN ${col.name} ${col.def}`); } catch {}
 }
@@ -281,7 +277,6 @@ try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_type ON inbox(type)"); } cat
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_from ON inbox(from_session)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_reply ON inbox(in_reply_to)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_node ON inbox(node_id)"); } catch {}
-try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_pending_front ON inbox(session_name, front_rank DESC) WHERE acked = 0 AND front_rank IS NOT NULL"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id)"); } catch {}
 
 // tasks table (V2)
@@ -2150,6 +2145,12 @@ db.exec(`
 try { db.exec("ALTER TABLE task_queue_receipts ADD COLUMN auto_redeliver_count INTEGER NOT NULL DEFAULT 0"); } catch {}
 try { db.exec("ALTER TABLE task_queue_receipts ADD COLUMN awaiting_idle_redeliver INTEGER NOT NULL DEFAULT 0"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_task_queue_receipts_awaiting_idle ON task_queue_receipts(awaiting_idle_redeliver) WHERE awaiting_idle_redeliver = 1"); } catch {}
+
+// #5379 Phase 1 — monotonic priority-front jump rank (SQLite REAL / PG DOUBLE PRECISION).
+// NULL means normal queue; non-NULL rows sort ahead of priority='high' in DESC order.
+try { db.exec("ALTER TABLE inbox ADD COLUMN front_rank REAL"); } catch {}
+try { db.exec("ALTER TABLE inbox ADD COLUMN front_request_id TEXT"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_pending_front ON inbox(session_name, front_rank DESC) WHERE acked = 0 AND front_rank IS NOT NULL"); } catch {}
 
 // Board #710 — a result that arrives after the task is already terminal is
 // evidence about that exact runtime turn, not a second task transition. Keep

@@ -141,7 +141,7 @@ export function bumpTaskToFront(
       inboxSql += " AND network_id = ?2";
       inboxParams.push(task.network_id);
     }
-    inboxSql += " ORDER BY rowid DESC LIMIT 1";
+    inboxSql += " ORDER BY acked ASC, created_at DESC, id DESC LIMIT 1";
     const inboxRow = db.get<InboxFrontRow>(inboxSql, ...inboxParams);
     if (!inboxRow) {
       return {
@@ -189,7 +189,7 @@ export function bumpTaskToFront(
     } else {
       topSql += " AND network_id IS NULL";
     }
-    topSql += " ORDER BY front_rank DESC, created_at ASC, rowid ASC LIMIT 1";
+    topSql += " ORDER BY front_rank DESC, created_at ASC, id ASC LIMIT 1";
     const topBumped = db.get<{ id: string; front_rank: number }>(topSql, ...topParams);
 
     // Already at the very front of this target's pending queue — idempotent no-op.

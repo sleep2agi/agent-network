@@ -780,7 +780,7 @@ export function attachTaskQueues(rows: unknown[]) {
     `SELECT COALESCE(task_id, id) AS logical_task_id, acked, front_rank
        FROM inbox
       WHERE type = 'task' AND COALESCE(task_id, id) IN (${placeholders})
-      ORDER BY rowid DESC`,
+      ORDER BY acked ASC, created_at DESC, id DESC`,
     ...ids,
   );
   const latestInbox = new Map<string, { acked: number; front_rank: number | null }>();
