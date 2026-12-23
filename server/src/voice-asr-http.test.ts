@@ -793,7 +793,6 @@ describe("Doubao Flash 403 -> SAUC V3 WebSocket automatic fallback (#6681)", () 
 
   test("Flash 403 falls back to SAUC V3 mock WS (multi-chunk PCM + gzip/raw frames + LRU cache hit)", async () => {
     const { gunzipSync } = await import("node:zlib");
-    const { default: WebSocket } = await import("ws");
     const {
       DOUBAO_FLASH,
       DOUBAO_SAUC_V3,
@@ -802,7 +801,7 @@ describe("Doubao Flash 403 -> SAUC V3 WebSocket automatic fallback (#6681)", () 
       _resetDoubaoSaucCacheForTest,
       _setDoubaoSaucTransportForTest,
     } = await import("./voice-upstream.js");
-    const { setCachedDoubaoSaucResourceId } = await import("./voice-doubao-sauc.js");
+    const { createPinnedWebSocket, setCachedDoubaoSaucResourceId } = await import("./voice-doubao-sauc.js");
 
     let fakeNow = 1_700_000_000_000;
     _resetDoubaoSaucCacheForTest(() => fakeNow);
@@ -896,9 +895,10 @@ describe("Doubao Flash 403 -> SAUC V3 WebSocket automatic fallback (#6681)", () 
       const dialedUrls: string[] = [];
       _setDoubaoSaucTransportForTest((input) => {
         dialedUrls.push(input.url.href);
-        return new WebSocket(`ws://127.0.0.1:${mockSauc.port}/api/v3/sauc/bigmodel_async`, {
-          headers: input.headers,
-        }) as any;
+        return createPinnedWebSocket({
+          ...input,
+          url: new URL(`ws://127.0.0.1:${mockSauc.port}/api/v3/sauc/bigmodel_async`),
+        });
       });
 
       let flashCalls = 0;
@@ -976,7 +976,6 @@ describe("Doubao Flash 403 -> SAUC V3 WebSocket automatic fallback (#6681)", () 
 
   test("candidate resource fallback order, app-token auth, empty text 422, Flash 401 no-fallback, all-403 auth fail, secret leak guard, and primary-speaker filtering", async () => {
     const { gunzipSync } = await import("node:zlib");
-    const { default: WebSocket } = await import("ws");
     const {
       DOUBAO_FLASH,
       SpeechError,
@@ -984,6 +983,7 @@ describe("Doubao Flash 403 -> SAUC V3 WebSocket automatic fallback (#6681)", () 
       _resetDoubaoSaucCacheForTest,
       _setDoubaoSaucTransportForTest,
     } = await import("./voice-upstream.js");
+    const { createPinnedWebSocket } = await import("./voice-doubao-sauc.js");
     const { handleVoiceModels } = await import("./voice-models.js");
     const { db } = await import("./db.js");
 
@@ -1072,9 +1072,10 @@ describe("Doubao Flash 403 -> SAUC V3 WebSocket automatic fallback (#6681)", () 
       let saucDialCount = 0;
       _setDoubaoSaucTransportForTest((input) => {
         saucDialCount += 1;
-        return new WebSocket(`ws://127.0.0.1:${mockSauc.port}/api/v3/sauc/bigmodel_async`, {
-          headers: input.headers,
-        }) as any;
+        return createPinnedWebSocket({
+          ...input,
+          url: new URL(`ws://127.0.0.1:${mockSauc.port}/api/v3/sauc/bigmodel_async`),
+        });
       });
 
       const wavB64 = buildPcm16Wav(0.1).toString("base64");

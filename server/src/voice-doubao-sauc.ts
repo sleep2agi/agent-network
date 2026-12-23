@@ -5,13 +5,13 @@
 // Hub transparently falls back to Doubao SAUC V3 over WSS with full SSRF + DNS
 // pinning checks and an in-memory SHA-256-keyed LRU resource cache (64 entries, 10m TTL).
 
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import type { LookupFunction } from "node:net";
+import { EventEmitter } from "node:events";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import type { LookupFunction, Socket } from "node:net";
 import { gunzipSync, gzipSync } from "node:zlib";
-// Bun bundles a full `ws` implementation natively (with custom `headers`, `lookup`,
-// `servername`, `rejectUnauthorized`, `minVersion`, and `unexpected-response`).
-import WebSocket from "ws";
 import { createPinnedProbeLookup } from "./hub-provider-config.js";
 import {
   assertSecureTlsEnv,
@@ -35,6 +35,8 @@ const WAV_HEADER_BYTES = 44;
 const PCM_CHUNK_BYTES = 6400; // 200ms @ 16kHz 16-bit mono
 const MAX_SAUC_FRAME_BYTES = 256 * 1024;
 const MAX_SAUC_JSON_BYTES = 512 * 1024;
+const MAX_WS_BUFFER_BYTES = 1024 * 1024;
+const WS_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SAUC_RESOURCE_DENIED_CODES = new Set(["45000030", "45000010"]);
 const SAUC_NO_SPEECH_CODES = new Set(["20000003", "45000002"]);
 const DOUBAO_ALLOWED_HOST = "openspeech.bytedance.com";
@@ -377,15 +379,282 @@ function toBuffer(raw: unknown): Buffer {
   throw new SpeechError("invalid_response", 502);
 }
 
+function encodeMaskedWsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  let headerLen = 2;
+  if (len >= 126 && len <= 65535) headerLen = 4;
+  else if (len > 65535) headerLen = 10;
+
+  const out = Buffer.allocUnsafe(headerLen + 4 + len);
+  out[0] = 0x80 | (opcode & 0x0f);
+  if (len < 126) {
+    out[1] = 0x80 | len;
+  } else if (len <= 65535) {
+    out[1] = 0x80 | 126;
+    out.writeUInt16BE(len, 2);
+  } else {
+    out[1] = 0x80 | 127;
+    out.writeBigUInt64BE(BigInt(len), 2);
+  }
+
+  const mask = randomBytes(4);
+  mask.copy(out, headerLen);
+  const bodyOffset = headerLen + 4;
+  for (let i = 0; i < len; i += 1) {
+    out[bodyOffset + i] = payload[i] ^ mask[i & 3];
+  }
+  return out;
+}
+
+/**
+ * Self-contained RFC 6455 WebSocket client built directly on node:https / node:http
+ * Upgrade so DNS pinning (`lookup`), TLS 1.2+ hardening, and non-101 handshake
+ * responses (403/401/429 + `X-Api-Status-Code`) work identically across every
+ * Bun (1.2 / 1.3.14 / 1.4+) and Node.js version without `ws` shim quirks.
+ */
+export function createPinnedWebSocket(input: DoubaoSaucDialInput): DoubaoSaucWebSocketLike {
+  const emitter = new EventEmitter();
+  let readyState = 0; // 0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED
+  let upgradedSocket: Socket | null = null;
+  let recvBuf: Buffer = Buffer.alloc(0);
+  let fragments: Buffer[] = [];
+  let fragmentBytes = 0;
+  let closedEmitted = false;
+  let terminated = false;
+
+  const emitCloseOnce = () => {
+    readyState = 3;
+    if (!closedEmitted) {
+      closedEmitted = true;
+      emitter.emit("close");
+    }
+  };
+
+  const failSocket = (err: Error) => {
+    readyState = 3;
+    try { upgradedSocket?.destroy(); } catch {}
+    emitter.emit("error", err);
+  };
+
+  const processFrames = () => {
+    while (recvBuf.length >= 2 && !terminated) {
+      const b0 = recvBuf[0];
+      const b1 = recvBuf[1];
+      if ((b0 & 0x70) !== 0) {
+        failSocket(new Error("ws_rsv_unsupported"));
+        return;
+      }
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let payloadLen = b1 & 0x7f;
+      let off = 2;
+
+      if (payloadLen === 126) {
+        if (recvBuf.length < 4) return;
+        payloadLen = recvBuf.readUInt16BE(2);
+        off = 4;
+      } else if (payloadLen === 127) {
+        if (recvBuf.length < 10) return;
+        const bigLen = recvBuf.readBigUInt64BE(2);
+        if (bigLen > BigInt(MAX_SAUC_FRAME_BYTES)) {
+          failSocket(new Error("ws_frame_too_large"));
+          return;
+        }
+        payloadLen = Number(bigLen);
+        off = 10;
+      }
+      if (payloadLen > MAX_SAUC_FRAME_BYTES) {
+        failSocket(new Error("ws_frame_too_large"));
+        return;
+      }
+
+      const maskLen = masked ? 4 : 0;
+      if (recvBuf.length < off + maskLen + payloadLen) return;
+
+      let payload: Buffer;
+      if (masked) {
+        const mask = recvBuf.subarray(off, off + 4);
+        const body = recvBuf.subarray(off + 4, off + 4 + payloadLen);
+        payload = Buffer.allocUnsafe(payloadLen);
+        for (let i = 0; i < payloadLen; i += 1) payload[i] = body[i] ^ mask[i & 3];
+      } else {
+        payload = Buffer.from(recvBuf.subarray(off, off + payloadLen));
+      }
+      recvBuf = recvBuf.subarray(off + maskLen + payloadLen);
+
+      if (opcode === 0x08) {
+        if (readyState === 1 && upgradedSocket && !upgradedSocket.destroyed) {
+          readyState = 2;
+          try {
+            upgradedSocket.write(encodeMaskedWsFrame(0x08, Buffer.alloc(0)));
+            upgradedSocket.end();
+          } catch {}
+        }
+        emitCloseOnce();
+        return;
+      }
+      if (opcode === 0x09) {
+        if (readyState === 1 && upgradedSocket && !upgradedSocket.destroyed && payload.length <= 125) {
+          try { upgradedSocket.write(encodeMaskedWsFrame(0x0a, payload)); } catch {}
+        }
+        continue;
+      }
+      if (opcode === 0x0a) continue;
+
+      if (opcode === 0x00 || opcode === 0x01 || opcode === 0x02) {
+        if (opcode !== 0x00) {
+          fragments = [];
+          fragmentBytes = 0;
+        }
+        fragmentBytes += payload.length;
+        if (fragmentBytes > MAX_SAUC_FRAME_BYTES) {
+          failSocket(new Error("ws_message_too_large"));
+          return;
+        }
+        fragments.push(payload);
+        if (fin) {
+          const msg = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments);
+          fragments = [];
+          fragmentBytes = 0;
+          emitter.emit("message", msg);
+        }
+      }
+    }
+  };
+
+  const wsKey = randomBytes(16).toString("base64");
+  const expectedAccept = createHash("sha1").update(wsKey + WS_ACCEPT_GUID).digest("base64");
+  const isSecure = input.url.protocol === "wss:";
+  const httpUrl = new URL(input.url.href);
+  httpUrl.protocol = isSecure ? "https:" : "http:";
+
+  const hostHeader = input.url.port ? `${input.url.hostname}:${input.url.port}` : input.url.hostname;
+  const reqHeaders: Record<string, string> = {
+    ...input.headers,
+    Host: hostHeader,
+    Upgrade: "websocket",
+    Connection: "Upgrade",
+    "Sec-WebSocket-Key": wsKey,
+    "Sec-WebSocket-Version": "13",
+  };
+
+  const req = isSecure
+    ? httpsRequest(httpUrl, {
+        method: "GET",
+        agent: false,
+        lookup: input.lookup,
+        servername: input.servername ?? input.url.hostname,
+        rejectUnauthorized: input.rejectUnauthorized ?? true,
+        minVersion: input.minVersion ?? "TLSv1.2",
+        headers: reqHeaders,
+      })
+    : httpRequest(httpUrl, {
+        method: "GET",
+        agent: false,
+        lookup: input.lookup,
+        headers: reqHeaders,
+      });
+
+  req.on("response", (res) => {
+    if (terminated) {
+      try { res.resume(); res.destroy(); } catch {}
+      return;
+    }
+    readyState = 3;
+    emitter.emit("unexpected-response", req, res);
+  });
+
+  req.on("upgrade", (res, socket, head) => {
+    if (terminated) {
+      try { socket.destroy(); } catch {}
+      return;
+    }
+    const accept = String(res.headers["sec-websocket-accept"] ?? "").trim();
+    if (accept !== expectedAccept) {
+      try { socket.destroy(); } catch {}
+      readyState = 3;
+      emitter.emit("error", new Error("ws_invalid_accept"));
+      return;
+    }
+    upgradedSocket = socket;
+    readyState = 1;
+    socket.on("data", (chunk: Buffer) => {
+      if (terminated) return;
+      if (recvBuf.length + chunk.length > MAX_WS_BUFFER_BYTES) {
+        failSocket(new Error("ws_buffer_overflow"));
+        return;
+      }
+      recvBuf = recvBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([recvBuf, chunk]);
+      processFrames();
+    });
+    socket.on("error", (err) => {
+      if (!terminated) failSocket(err);
+    });
+    socket.on("close", () => {
+      emitCloseOnce();
+    });
+
+    emitter.emit("open");
+    if (head && head.length > 0 && !terminated) {
+      recvBuf = Buffer.from(head);
+      processFrames();
+    }
+  });
+
+  req.on("error", (err) => {
+    if (terminated) return;
+    readyState = 3;
+    emitter.emit("error", err);
+  });
+
+  req.end();
+
+  const client: DoubaoSaucWebSocketLike = {
+    get readyState() {
+      return readyState;
+    },
+    send(data: Buffer) {
+      if (terminated || readyState !== 1 || !upgradedSocket || upgradedSocket.destroyed) {
+        throw new Error("ws_not_open");
+      }
+      upgradedSocket.write(encodeMaskedWsFrame(0x02, data));
+    },
+    close(code = 1000) {
+      if (terminated || readyState >= 2) return;
+      readyState = 2;
+      if (upgradedSocket && !upgradedSocket.destroyed) {
+        const body = Buffer.allocUnsafe(2);
+        body.writeUInt16BE(code, 0);
+        try {
+          upgradedSocket.write(encodeMaskedWsFrame(0x08, body));
+          upgradedSocket.end();
+        } catch {}
+      } else {
+        try { req.destroy(); } catch {}
+      }
+    },
+    terminate() {
+      terminated = true;
+      readyState = 3;
+      try { req.destroy(); } catch {}
+      try { upgradedSocket?.destroy(); } catch {}
+    },
+    on(event: string, listener: (...args: any[]) => void) {
+      emitter.on(event, listener);
+      return client;
+    },
+    removeAllListeners(event?: string) {
+      emitter.removeAllListeners(event);
+      return client;
+    },
+  };
+
+  return client;
+}
+
 function defaultSaucTransport(input: DoubaoSaucDialInput): DoubaoSaucWebSocketLike {
-  const ws = new WebSocket(input.url.href, {
-    headers: input.headers,
-    lookup: input.lookup,
-    servername: input.servername ?? input.url.hostname,
-    rejectUnauthorized: input.rejectUnauthorized ?? true,
-    minVersion: input.minVersion ?? "TLSv1.2",
-  } as any);
-  return ws as unknown as DoubaoSaucWebSocketLike;
+  return createPinnedWebSocket(input);
 }
 
 function runSingleSaucResource(
