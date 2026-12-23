@@ -18,6 +18,7 @@ import { departmentSubtree } from "./department-heads.js";
 import { findEffectiveNodeGrant, hasAnyGrant, listNodeGrantsForCapability, type GrantCapability, type GrantScopeKind } from "./node-grants.js";
 import { nodeIdentity, type NodePermissionMode } from "./node-permissions.js";
 import { resolveManagedDaemon } from "./node-daemon-bindings.js";
+import { observeLegacyChildInheritedUsage } from "./child-token-shadow-audit.js";
 
 export const DEFAULT_NODE_CREATE_HOURLY_LIMIT = 10;
 export const NODE_CREATE_HOURLY_WINDOW_MS = 60 * 60 * 1000;
@@ -86,6 +87,7 @@ export type LifecycleCaller =
     }
   | {
       kind: "node";
+      tokenId: string | null;
       nodeId: string | null;
       alias: string | null;
       networkId: string;
@@ -138,6 +140,7 @@ export function resolveLifecycleCaller(input: {
 
   return {
     kind: "node",
+    tokenId: input.callerTokenId ?? null,
     nodeId,
     alias: nodeRow?.alias ?? input.callerAlias ?? id?.aliases?.[0] ?? null,
     networkId: effectiveNet,
@@ -189,6 +192,18 @@ export function authorizeDelegatedCreateOrClone(input: {
     && !caller.hasDeleteGrant
     && (caller.legacyHumanRole === "admin" || caller.legacyHumanRole === "owner")
   ) {
+    // #5976 Phase 1 (log-only): record legacy role='child' tokens relying on inherited creator admin/owner role.
+    observeLegacyChildInheritedUsage({
+      tokenId: caller.tokenId,
+      nodeId: caller.nodeId,
+      networkId,
+      surface: "mcp",
+      action: input.isClone ? "clone_node" : "create_node",
+      inheritedRole: caller.legacyHumanRole,
+      suggestedCapability: "node_lifecycle",
+      targetScope: { kind: "department", departmentId: input.requestedDepartmentId },
+      permissionMode: caller.permissionMode,
+    });
     return { ok: true, mode: "legacy_admin_node" };
   }
 
@@ -479,6 +494,18 @@ export function authorizeDelegatedDelete(input: {
     && !target.created_by_node_id
     && (caller.legacyHumanRole === "admin" || caller.legacyHumanRole === "owner")
   ) {
+    // #5976 Phase 1 (log-only): record legacy role='child' tokens relying on inherited creator admin/owner role.
+    observeLegacyChildInheritedUsage({
+      tokenId: caller.tokenId,
+      nodeId: caller.nodeId,
+      networkId,
+      surface: "mcp",
+      action: "delete_node",
+      inheritedRole: caller.legacyHumanRole,
+      suggestedCapability: "node_delete",
+      targetScope: { kind: "node", nodeId: target.node_id, departmentId: target.department_id },
+      permissionMode: caller.permissionMode,
+    });
     return { ok: true, mode: "legacy_node" };
   }
 
