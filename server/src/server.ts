@@ -74,6 +74,29 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { handleVoiceModels, speechStatus, voiceModelsPath } from "./voice-models.js";
 import { getVoiceRealtimeConfig, handleVoiceRealtime, voiceRealtimePath } from "./voice-realtime.js";
+import {
+  createModelVisibilityResolver,
+  createSseModelRedactor,
+  getUserPreferences,
+  getUserShowModelInfo,
+  hasHiddenModelUsers,
+  redactSnapshotModelFields,
+  setUserPreferences,
+  userPreferencesVersion,
+  type ModelVisibilityCaller,
+} from "./user-preferences.js";
+function resolveCallerNodeId(tokenId: string | null | undefined): string | null {
+  if (!tokenId) return null;
+  const r = resolveNodeCaller(tokenId);
+  return r.ok && r.kind === "node" ? r.nodeId : null;
+}
+
+function modelVisibilityCallerFromAuth(auth: { userId: string; networkId: string | null; tokenId?: string | null } | null): ModelVisibilityCaller {
+  if (!auth) return { humanUserId: null, callerNodeId: null };
+  if (auth.networkId) return { humanUserId: null, callerNodeId: resolveCallerNodeId(auth.tokenId) };
+  return { humanUserId: isHumanToken(auth.tokenId) ? auth.userId : null, callerNodeId: null };
+}
+
 import { decisionHandshake, decisionPluginPath, handleDecisions } from "./decision-plugin/index.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
@@ -2736,6 +2759,7 @@ return Bun.serve({
         };
         return createNetworkObserverStream(observedNetId, {
           subscriberUserId: authCtx.userId,
+          eventTransform: createSseModelRedactor(observedNetId, modelVisibilityCallerFromAuth(authCtx)),
           eventFilter: (event) => {
             if (event.from === me || event.to === me) return true;
             if (collides) return false;
@@ -2748,7 +2772,10 @@ return Bun.serve({
           },
         });
       }
-      return createNetworkObserverStream(observedNetId, { subscriberUserId: authCtx.userId });
+      return createNetworkObserverStream(observedNetId, {
+        subscriberUserId: authCtx.userId,
+        eventTransform: createSseModelRedactor(observedNetId, modelVisibilityCallerFromAuth(authCtx)),
+      });
     }
 
     // GET /events/users/me?network_id=... → Desktop/user-client stream.
@@ -2774,7 +2801,12 @@ return Bun.serve({
       if (!role) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
-      return withCors(req, createUserEventStream(networkId, authCtx.userId, decisionHandshake(networkId, authCtx.userId)));
+      return withCors(
+        req,
+        createUserEventStream(networkId, authCtx.userId, decisionHandshake(networkId, authCtx.userId), {
+          eventTransform: createSseModelRedactor(networkId, { humanUserId: authCtx.userId }),
+        }),
+      );
     }
 
     // ── SSE push: Agent 实时接收任务推送 ──
@@ -2991,7 +3023,50 @@ return Bun.serve({
       const credential = resolved.networkId
         ? { kind: "node", network_id: resolved.networkId, node_alias: nodeCaller?.ok ? nodeCaller.alias : null, acts_as_owner: false }
         : { kind: "user" };
-      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, credential }));
+      const show_model_info = getUserShowModelInfo(resolved.user.user_id);
+      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, credential, show_model_info }));
+    }
+
+    // #6655 (parent #6653 PR2) — Human user preferences (default show_model_info: true).
+    if (url.pathname === "/api/auth/preferences" && (req.method === "GET" || req.method === "PUT")) {
+      const noStore = { "Cache-Control": "no-store", Pragma: "no-cache" };
+      const token = req.headers.get("Authorization")?.replace("Bearer ", "");
+      if (!token) return withCors(req, Response.json({ ok: false, error: "token required" }, { status: 401, headers: noStore }));
+      const resolved = resolveToken(token);
+      if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401, headers: noStore }));
+      if (isNodeCredential(resolved)) return userTokenRequired(req);
+      if (req.method === "GET") {
+        const prefs = getUserPreferences(resolved.user.user_id);
+        return withCors(req, Response.json({ ok: true, ...prefs }, { headers: noStore }));
+      }
+      let body: unknown;
+      try { body = await req.json(); } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+      }
+      if (
+        !body || typeof body !== "object" || Array.isArray(body)
+        || !Object.hasOwn(body, "show_model_info")
+        || typeof (body as { show_model_info: unknown }).show_model_info !== "boolean"
+        || Object.keys(body).some((k) => k !== "show_model_info")
+      ) {
+        return withCors(req, Response.json({
+          ok: false,
+          error: "invalid_preferences_body",
+          reason: "expected { show_model_info: boolean }",
+        }, { status: 400, headers: noStore }));
+      }
+      const nextShow = (body as { show_model_info: boolean }).show_model_info;
+      const updated = setUserPreferences(resolved.user.user_id, { show_model_info: nextShow });
+      logAudit(
+        resolved.user.user_id,
+        resolved.user.username,
+        "user_preferences.update",
+        "user",
+        resolved.user.user_id,
+        JSON.stringify({ show_model_info: nextShow }),
+        getClientIP(req, server),
+      );
+      return withCors(req, Response.json({ ok: true, ...updated }, { headers: noStore }));
     }
 
     // Separate route: older Hubs must return unsupported, not silently ignore
@@ -6954,11 +7029,21 @@ return Bun.serve({
       // 写 sessions / 健康上报 / 健康过期就失效。正文逐字节等于当场重算(status-read-cache-http.test.ts)。
       // A reconnect or the end of grace can change degradation without a DB write.
       const now = Date.now();
-      const memoKey = JSON.stringify([sql, params, isLight, withNodeId, withStream ? taskStreamVersion() : null]);
+      const statusVisCaller = modelVisibilityCallerFromAuth(restAuth);
+      const statusVisScopeKey = !isLight && hasHiddenModelUsers()
+        ? [userPreferencesVersion(), statusVisCaller.humanUserId, statusVisCaller.callerNodeId]
+        : userPreferencesVersion();
+      const memoKey = JSON.stringify([sql, params, isLight, withNodeId, withStream ? taskStreamVersion() : null, statusVisScopeKey]);
       const { body: statusBody, etag: statusEtag } = memoStatusBody(memoKey, () => {
       let timeDependent = false;
       let validUntil = Infinity;
       const rows = db.all<any>(sql, ...params);
+      const statusVisResolver = isLight
+        ? null
+        : createModelVisibilityResolver({
+            networkIds: rows.map((r: any) => r.network_id),
+            caller: statusVisCaller,
+          });
       // #500 step 2 — full projection only: queue_depth = open tasks on that node (task-queue-ahead.ts), one query for
       // all rows. The light / alias-resolver projections keep their exact bytes and do not read tasks.
       const depth = isLight ? null : queueDepthByNode(rows.map((r: any) => r.alias));
@@ -6981,7 +7066,7 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, secretBrokerByNode, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, grokQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, codexProviderSwitchCapable, codexModelSourceByNode, grokLoginCapable, grokLoginState, grokAccountByNode, worktreeMetaByNode } = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, secretBrokerByNode, agyLoginCapable, agyLoginState, agyQuotaByNode, codexQuotaByNode, grokQuotaByNode, opencodeUsageByNode, codexLoginCapable, codexLoginState, codexAccountByNode, codexProviderSwitchCapable, codexModelSourceByNode, grokLoginCapable, grokLoginState, grokAccountByNode, worktreeMetaByNode, nodeOwnerByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
         const nodeCap = new Set<string>();
         const hotCap = new Set<string>();
@@ -7002,12 +7087,14 @@ return Bun.serve({
         const grokState = new Map<string, GrokLoginState>();
         const grokAcct = new Map<string, string>();
         const worktreeMeta = new Map<string, WorktreeMetadataProjection>();
+        const ownerByNode = new Map<string, string | null>();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
           try {
-            const found = db.all<{ node_id: string; config_snapshot: string | null }>(
-              `SELECT node_id, config_snapshot FROM nodes WHERE node_id IN (${chunk.map((_, j) => `?${j + 1}`).join(",")})`, ...chunk);
+            const found = db.all<{ node_id: string; owner_user_id: string | null; config_snapshot: string | null }>(
+              `SELECT node_id, owner_user_id, config_snapshot FROM nodes WHERE node_id IN (${chunk.map((_, j) => `?${j + 1}`).join(",")})`, ...chunk);
             for (const r of found) {
+              ownerByNode.set(r.node_id, r.owner_user_id ?? null);
               try {
                 const snap = JSON.parse(r.config_snapshot || "{}");
                 if (snap?.node_secrets_capable === true) nodeCap.add(r.node_id);
@@ -7044,7 +7131,7 @@ return Bun.serve({
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, secretBrokerByNode: brokerByNode, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, grokQuotaByNode: grokQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, codexProviderSwitchCapable: codexSwitchCap, codexModelSourceByNode: codexModelSrc, grokLoginCapable: grokLoginCap, grokLoginState: grokState, grokAccountByNode: grokAcct, worktreeMetaByNode: worktreeMeta };
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, secretBrokerByNode: brokerByNode, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, codexQuotaByNode: codexQuotas, grokQuotaByNode: grokQuotas, opencodeUsageByNode: opencodeUsages, codexLoginCapable: codexLoginCap, codexLoginState: codexState, codexAccountByNode: codexAcct, codexProviderSwitchCapable: codexSwitchCap, codexModelSourceByNode: codexModelSrc, grokLoginCapable: grokLoginCap, grokLoginState: grokState, grokAccountByNode: grokAcct, worktreeMetaByNode: worktreeMeta, nodeOwnerByNode: ownerByNode };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -7124,12 +7211,15 @@ return Bun.serve({
           ...(s.node_id && codexLoginState.has(s.node_id) ? { codex_login_state: codexLoginState.get(s.node_id) } : {}),
           ...(s.node_id && codexAccountByNode.has(s.node_id) ? { codex_account: codexAccountByNode.get(s.node_id) } : {}),
           ...(s.node_id && codexProviderSwitchCapable.has(s.node_id) ? { codex_provider_switch_capable: true } : {}),
-          ...(s.node_id && codexModelSourceByNode.has(s.node_id) ? { codex_model_source: codexModelSourceByNode.get(s.node_id) } : {}),
+          ...(s.node_id && codexModelSourceByNode.has(s.node_id) && !statusVisResolver?.shouldHideNodeModel(s.node_id, s.network_id ?? null, nodeOwnerByNode.get(s.node_id) ?? null)
+            ? { codex_model_source: codexModelSourceByNode.get(s.node_id) } : {}),
           ...(s.node_id && grokLoginCapable.has(s.node_id) ? { grok_login_capable: true } : {}),
           ...(s.node_id && grokLoginState.has(s.node_id) ? { grok_login_state: grokLoginState.get(s.node_id) } : {}),
           ...(s.node_id && grokAccountByNode.has(s.node_id) ? { grok_account: grokAccountByNode.get(s.node_id) } : {}),
           ...(s.node_id && worktreeMetaByNode.has(s.node_id) ? worktreeMetaByNode.get(s.node_id) : {}),
-          model: s.model ?? null,
+          model: statusVisResolver?.shouldHideNodeModel(s.node_id ?? null, s.network_id ?? null, s.node_id ? (nodeOwnerByNode.get(s.node_id) ?? null) : null)
+            ? null
+            : (s.model ?? null),
           runtime: normalizeRuntime(s.agent),
           host: {
             hostname: s.hostname ?? null,
@@ -9342,10 +9432,22 @@ return Bun.serve({
           hourly_24h: readTokenUsageHourly24h(netId, readOpts),
           daily_30d: readTokenUsageDailySeries(netId, seriesDays, readOpts),
         } : {}),
-        ...(includeBreakdown ? {
-          by_model: readTokenUsageByModel(netId, sinceHours, readOpts),
-          by_department: readTokenUsageByDepartment(netId, sinceHours, readOpts),
-        } : {}),
+        ...(includeBreakdown ? (() => {
+          const usageVis = createModelVisibilityResolver({
+            networkIds: [netId],
+            caller: { humanUserId: resolved.user.user_id },
+          });
+          const hiddenNodeIds = usageVis.hasAnyHidden
+            ? usageVis.hiddenNodeIdsForNetwork(netId, usageScope.allowedNodeIds ?? undefined)
+            : null;
+          return {
+            by_model: readTokenUsageByModel(netId, sinceHours, {
+              ...(readOpts ?? {}),
+              ...(hiddenNodeIds && hiddenNodeIds.size > 0 ? { hiddenNodeIds } : {}),
+            }),
+            by_department: readTokenUsageByDepartment(netId, sinceHours, readOpts),
+          };
+        })() : {}),
         // #3950 —— 分母。只有 1 行时，读表的人必须能分清「只有 1 台在干活」还是「只有 1 台有这能力」。
         coverage: tokenUsageCoverage(
           netId,
@@ -9362,7 +9464,7 @@ return Bun.serve({
     if (nodeConfigMatch && req.method === "GET") {
       const nodeId = decodeURIComponent(nodeConfigMatch[1] ?? "");
       const params: any[] = [nodeId];
-      let sql = "SELECT node_id, alias, network_id, department_id, config_revision, config_snapshot FROM nodes WHERE node_id = ?1";
+      let sql = "SELECT node_id, alias, network_id, department_id, owner_user_id, config_revision, config_snapshot FROM nodes WHERE node_id = ?1";
       sql = addNetworkScope(sql, params, restScope);
       sql += " LIMIT 1";
       const node = db.get<any>(sql, ...params);
@@ -9376,17 +9478,25 @@ return Bun.serve({
       if (node.config_snapshot) {
         try { snapshot = JSON.parse(node.config_snapshot); } catch { snapshot = {}; }
       }
+      const cfgVisCaller = modelVisibilityCallerFromAuth(restAuth);
+      const hideConfigModel = createModelVisibilityResolver({
+        networkIds: [node.network_id],
+        caller: cfgVisCaller,
+      }).shouldHideNodeModel(node.node_id, node.network_id, node.owner_user_id ?? null);
       // #3146 —— 上一次下发的**结局**。没有这一格时，客户端只能靠
       // 「config_revision 有没有涨」推断，涨不了就一律显示成 timeout（「90s 内没回来，去看日志」），
       // 而生产上真实结局是 rejected，原因（OpenCode V2 session is not running）就写在本库里。
       // ⇒ 读者拿不到答案，于是被指去机器上看日志 —— 一句话把人送错了层。
-      const lastUpdate = readLastConfigUpdate(
+      const rawLastUpdate = readLastConfigUpdate(
         (sql: string, ...params: any[]) => (db.get as any)(sql, ...params),
         node.node_id,
         // #4499 —— 排队后被应用的那种下发：ack 当时是 rejected/variant_busy，
         // 节点随后把档位改过去了。用「当前回读的档位」判断它到底生效了没有。
         { currentVariant: typeof snapshot.modelVariant === "string" ? snapshot.modelVariant : null },
       );
+      const lastUpdate = hideConfigModel && rawLastUpdate
+        ? { ...rawLastUpdate, requested_model: null, requested_variant: null }
+        : rawLastUpdate;
       const canViewSourceRepo = (() => {
         if (!restAuth?.userId || restAuth.networkId) return false;
         const netId = node.network_id;
@@ -9408,9 +9518,9 @@ return Bun.serve({
         alias: node.alias,
         network_id: node.network_id,
         config_revision: node.config_revision || 0,
-        model: snapshot.model ?? null,
-        ...(typeof snapshot.model_effective === "string" ? { model_effective: snapshot.model_effective } : {}),
-        ...(Object.prototype.hasOwnProperty.call(snapshot, "modelVariant") ? { modelVariant: snapshot.modelVariant } : {}),
+        model: hideConfigModel ? null : (snapshot.model ?? null),
+        ...(!hideConfigModel && typeof snapshot.model_effective === "string" ? { model_effective: snapshot.model_effective } : {}),
+        ...(!hideConfigModel && Object.prototype.hasOwnProperty.call(snapshot, "modelVariant") ? { modelVariant: snapshot.modelVariant } : {}),
         // Agent (Build): the live session's agent, plus whether this node can
         // switch it at all. Absent key = node never reported (not "build").
         opencode_agent_config_capable: snapshot.opencode_agent_config_capable === true,
@@ -9427,11 +9537,11 @@ return Bun.serve({
             ...(codexProj.codex_login_capable === true ? { codex_login_capable: true } : {}),
             ...(codexProj.codex_login_state ? { codex_login_state: codexProj.codex_login_state } : {}),
             ...(codexProj.codex_account ? { codex_account: codexProj.codex_account } : {}),
-            ...(codexCat.codex_models ? { codex_models: codexCat.codex_models } : {}),
-            ...(codexCat.codex_model_efforts ? { codex_model_efforts: codexCat.codex_model_efforts } : {}),
+            ...(!hideConfigModel && codexCat.codex_models ? { codex_models: codexCat.codex_models } : {}),
+            ...(!hideConfigModel && codexCat.codex_model_efforts ? { codex_model_efforts: codexCat.codex_model_efforts } : {}),
             ...(codexCat.codex_hot_config_capable === true ? { codex_hot_config_capable: true } : {}),
             ...(codexCat.codex_provider_switch_capable === true ? { codex_provider_switch_capable: true } : {}),
-            ...(codexCat.codex_model_source ? { codex_model_source: codexCat.codex_model_source } : {}),
+            ...(!hideConfigModel && codexCat.codex_model_source ? { codex_model_source: codexCat.codex_model_source } : {}),
             ...(codexQuota ? { codex_quota: codexQuota } : {}),
           };
         })(),
@@ -9443,16 +9553,16 @@ return Bun.serve({
             ...(grokProj.grok_login_capable === true ? { grok_login_capable: true } : {}),
             ...(grokProj.grok_login_state ? { grok_login_state: grokProj.grok_login_state } : {}),
             ...(grokProj.grok_account ? { grok_account: grokProj.grok_account } : {}),
-            ...(grokCat.grok_models ? { grok_models: grokCat.grok_models } : {}),
-            ...(grokCat.grok_model_efforts ? { grok_model_efforts: grokCat.grok_model_efforts } : {}),
-            ...(grokCat.grok_model_contexts ? { grok_model_contexts: grokCat.grok_model_contexts } : {}),
+            ...(!hideConfigModel && grokCat.grok_models ? { grok_models: grokCat.grok_models } : {}),
+            ...(!hideConfigModel && grokCat.grok_model_efforts ? { grok_model_efforts: grokCat.grok_model_efforts } : {}),
+            ...(!hideConfigModel && grokCat.grok_model_contexts ? { grok_model_contexts: grokCat.grok_model_contexts } : {}),
             ...(grokCat.grok_hot_config_capable === true ? { grok_hot_config_capable: true } : {}),
             ...(grokCat.grok_hot_model_capable === true ? { grok_hot_model_capable: true } : {}),
             ...(grokQuota ? { grok_quota: grokQuota } : {}),
           };
         })(),
         ...sanitizeWorktreeMetadata(snapshot, { includeSourceRepo: canViewSourceRepo }),
-        flags: snapshot.flags ?? {},
+        flags: hideConfigModel ? redactSnapshotModelFields(snapshot.flags ?? {}) : (snapshot.flags ?? {}),
         config_update_capable: snapshot.config_update_capable ?? false,
         // null = 这个节点从来没有被下发过配置（与「下发过但还没终局」是两件事）
         last_update: lastUpdate,
@@ -10190,6 +10300,11 @@ return Bun.serve({
         if (!departmentId) return false;                     // 无部门节点只归 owner/admin
         return allowed.has(departmentId);
       };
+      const nodesVisCaller = modelVisibilityCallerFromAuth(restAuth);
+      const nodesVisResolver = createModelVisibilityResolver({
+        networkIds: rawRows.map((r) => r.network_id),
+        caller: nodesVisCaller,
+      });
       const rows = rawRows.map(r => {
         let role: string | null = null;
         const canViewWorkdir = (row: Record<string, any>) => canViewWorkdirFor(row.network_id ?? null, row.department_id ?? null);
@@ -10299,8 +10414,10 @@ return Bun.serve({
         // daemon 自己(role=host_supervisor)也能被 restart/stop,它的 id 同样是 node_ 前缀
         // 且在 node_create_requests 里没有记录,所以单独放行。
         const lifecycle_controllable = isLifecycleControllable(r.node_id, role, controllable);
+        const hideNodeModel = nodesVisResolver.shouldHideNodeModel(r.node_id, r.network_id ?? null, owner_user_id ?? null);
         return {
           ...rest,
+          ...(hideNodeModel ? { model: null } : {}),
           // #5125 —— fork 向导要显示「与源节点共用目录」。权限按 fork 那套逐行判定（不是整表一刀切）：
           // owner/admin 任意节点；部门负责人仅本管辖部门（含子部门）；其余（含节点令牌）一律 forbidden。
           ...workdirProjection(canViewWorkdir(r), readReportedWorkdir(parsedSnapshot)),
@@ -10310,9 +10427,9 @@ return Bun.serve({
           turn_interrupt_capable: typeof parsedSnapshot?.turn_interrupt_capable === "boolean" ? parsedSnapshot.turn_interrupt_capable : null,
           turn_steer_capable: typeof parsedSnapshot?.turn_steer_capable === "boolean" ? parsedSnapshot.turn_steer_capable : null,
           // #5321 —— agy 模型清单 / 登录状态（只读投影；只对 antigravity 节点有意义，其它 runtime 为 null）
-          agy_models: light ? undefined : Array.isArray(parsedSnapshot?.agy_models)
+          agy_models: light ? undefined : (hideNodeModel ? null : (Array.isArray(parsedSnapshot?.agy_models)
             ? parsedSnapshot.agy_models.filter((m: unknown) => typeof m === "string" && m.length > 0 && m.length <= 200).slice(0, 200)
-            : null,
+            : null)),
           agy_login_state: parsedSnapshot?.agy_login_state === "logged_in" || parsedSnapshot?.agy_login_state === "needs_login"
             ? parsedSnapshot.agy_login_state
             : (parsedSnapshot?.agy_login_state === "unknown" ? "unknown" : null),
@@ -10321,14 +10438,32 @@ return Bun.serve({
           // #6135 (#6131 PR2) — Codex login capability, state, and Hub-re-masked account (present in both full and light=1).
           ...sanitizeCodexLoginProjection(parsedSnapshot),
           // Codex dynamic model catalog + per-model reasoning efforts + hot-config capability.
-          ...projectCodexCatalog(parsedSnapshot, { light }),
+          ...(() => {
+            const cat = projectCodexCatalog(parsedSnapshot, { light });
+            if (!hideNodeModel) return cat;
+            return {
+              ...cat,
+              ...(cat.codex_models !== undefined ? { codex_models: null } : {}),
+              ...(cat.codex_model_efforts !== undefined ? { codex_model_efforts: null } : {}),
+              ...(cat.codex_model_source !== undefined ? { codex_model_source: null } : {}),
+            };
+          })(),
           // #6022 —— agy 周额度与 5 小时剩余额度（严格白名单净化；非 agy 或老节点为 null）
           agy_quota: sanitizeAgyQuota(parsedSnapshot?.agy_quota),
           // #5937 / #6162 —— Codex 5 小时与周额度（严格白名单净化；needs_login / 非 codex / 老节点为 null；full 与 light=1 均保留）
           codex_quota: sanitizeCodexQuotaForSnapshot(parsedSnapshot),
           // #6174 / #6175 —— Grok 登录态、脱敏账号、动态模型目录、热切能力与额度双层脱敏投影（1:1 镜像 Codex）
           ...sanitizeGrokLoginProjection(parsedSnapshot),
-          ...projectGrokCatalog(parsedSnapshot, { light }),
+          ...(() => {
+            const cat = projectGrokCatalog(parsedSnapshot, { light });
+            if (!hideNodeModel) return cat;
+            return {
+              ...cat,
+              ...(cat.grok_models !== undefined ? { grok_models: null } : {}),
+              ...(cat.grok_model_efforts !== undefined ? { grok_model_efforts: null } : {}),
+              ...(cat.grok_model_contexts !== undefined ? { grok_model_contexts: null } : {}),
+            };
+          })(),
           grok_quota: sanitizeGrokQuotaForSnapshot(parsedSnapshot),
           // #6046 —— 会话上下文与用量快照（严格白名单净化；纯计数无正文/凭据，老节点为 null；
           // context_usage 为跨运行时通用字段，opencode_usage 保留向后兼容）
@@ -10355,7 +10490,7 @@ return Bun.serve({
           role,
           // #6197 —— host_supervisor 一键安装 CLI 能力透传（老 daemon 与普通节点不输出多余键）。
           ...(role === "host_supervisor" ? sanitizeRuntimeInstallCapability(parsedSnapshot) : {}),
-          opencode_catalog: light ? undefined : opencodeCatalog,
+          opencode_catalog: light ? undefined : (hideNodeModel ? null : opencodeCatalog),
           opencode_catalog_state: opencodeCatalogState,
           opencode_agents: light ? undefined : opencodeAgents,
           opencode_agent_current: opencodeAgentCurrent,
@@ -10363,7 +10498,7 @@ return Bun.serve({
           opencode_agents_seen_at: opencodeAgentsSeenAt,
           // 见上：null 表示 daemon 未上报；非 null 是它自己给的采集时刻
           opencode_catalog_seen_at: opencodeCatalogSeenAt,
-          opencode_catalog_variants: light ? undefined : opencodeCatalogVariants,
+          opencode_catalog_variants: light ? undefined : (hideNodeModel ? null : opencodeCatalogVariants),
           opencode_generation: opencodeGeneration,
           opencode_mode: opencodeMode,
           opencode_server: opencodeServer,
@@ -10417,6 +10552,7 @@ return Bun.serve({
             };
           })(),
           ...(() => {
+            if (hideNodeModel) return {};
             const rawUnavail = parsedSnapshot?.unavailable_models;
             if (!Array.isArray(rawUnavail)) return {};
             const cleaned = rawUnavail

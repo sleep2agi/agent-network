@@ -361,13 +361,68 @@ export function readTokenUsageDailySeries(
 export function readTokenUsageByModel(
   networkId: string,
   sinceHours = 24,
-  opts?: TokenUsageReadOpts,
+  opts?: TokenUsageReadOpts & { hiddenNodeIds?: ReadonlySet<string> | null },
 ): TokenUsageByModelRow[] {
   const hours = Math.max(1, Math.min(24 * 90, Math.floor(sinceHours)));
   const since = currentHourUtc((opts?.nowMs ?? Date.now()) - hours * 3_600_000);
   const params: any[] = [networkId, since];
   const scopeFilter = appendNodeScopeFilter(params, "node_id", opts?.nodeId, opts?.allowedNodeIds);
   if (scopeFilter.empty) return [];
+  const hiddenNodeIds = opts?.hiddenNodeIds;
+  if (hiddenNodeIds && hiddenNodeIds.size > 0) {
+    // #6655 — Per-node redaction: nodes whose owner disabled `show_model_info` have their
+    // model names aggregated under `"hidden"` so commercial/private model IDs are never leaked.
+    const perNodeRows = db.all<{
+      node_id: string;
+      model: string;
+      input_tokens: number | string | null;
+      output_tokens: number | string | null;
+      cache_read_tokens: number | string | null;
+      cost_usd: number | string | null;
+    }>(
+      `SELECT node_id,
+              model,
+              SUM(input_tokens)       AS input_tokens,
+              SUM(output_tokens)      AS output_tokens,
+              SUM(cache_read_tokens)  AS cache_read_tokens,
+              SUM(cost_usd)           AS cost_usd
+         FROM node_token_usage
+        WHERE network_id = ?1 AND hour >= ?2${scopeFilter.clause}
+        GROUP BY node_id, model`,
+      ...params,
+    );
+    const agg = new Map<string, {
+      nodes: Set<string>;
+      input: number;
+      output: number;
+      cacheRead: number;
+      cost: number;
+    }>();
+    for (const r of perNodeRows) {
+      const effectiveModel = hiddenNodeIds.has(r.node_id) ? "hidden" : r.model;
+      let bucket = agg.get(effectiveModel);
+      if (!bucket) {
+        bucket = { nodes: new Set<string>(), input: 0, output: 0, cacheRead: 0, cost: 0 };
+        agg.set(effectiveModel, bucket);
+      }
+      bucket.nodes.add(r.node_id);
+      bucket.input += Number(r.input_tokens ?? 0);
+      bucket.output += Number(r.output_tokens ?? 0);
+      bucket.cacheRead += Number(r.cache_read_tokens ?? 0);
+      bucket.cost += Number(r.cost_usd ?? 0);
+    }
+    return [...agg.entries()]
+      .map(([model, b]) => ({
+        model,
+        node_count: b.nodes.size,
+        input_tokens: b.input,
+        output_tokens: b.output,
+        total_tokens: b.input + b.output,
+        cache_read_tokens: b.cacheRead,
+        cost_usd: roundCostUsd(b.cost),
+      }))
+      .sort((a, b) => (b.total_tokens - a.total_tokens) || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
+  }
   const rows = db.all<{
     model: string;
     node_count: number | string | null;
