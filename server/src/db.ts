@@ -2124,6 +2124,9 @@ try { db.exec("ALTER TABLE tasks ADD COLUMN turn_id TEXT"); } catch {}
 try { db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_open_activity ON tasks(
   network_id, coalesce(last_activity_at, consumed_at, runtime_submitted_at, started_at, delivered_at, created_at) DESC, task_id
 ) WHERE completed_at IS NULL AND status IN ('created', 'delivered', 'acked', 'running')`); } catch {}
+// #6645. Node-scoped terminal lookback for GET /api/nodes/:nodeId/call-queue (SQLite + PG).
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_to_node_created ON tasks(to_node_id, created_at DESC)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_from_node_created ON tasks(from_node_id, created_at DESC)"); } catch {}
 
 // One bounded queue snapshot per task. Delivery <-> attempt correlation stays private,
 // including on older SELECT * task readers. Retries reserve their own delivery slot.
