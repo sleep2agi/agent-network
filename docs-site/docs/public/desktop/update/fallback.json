@@ -1,52 +1,52 @@
 {
-  "version": "0.2.768",
-  "pub_date": "2026-12-23T02:13:31Z",
+  "version": "0.2.769",
+  "pub_date": "2026-12-23T04:10:13Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmNKaXNmMnhicHF3QUx1ZCtzSmU1bGJNaTVjSExISU9qeTFhK3EwWGc5QnowUHNtOVdOS1dMNEI2YzlQTllnSndzd2pFYTd3WnVBajdJSlo4Um13ZXdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTkxNDM3CWZpbGU6QU5ldC5hcHAudGFyLmd6CjFaR3dTOS9nWVZ5Y0xTaE00VmVJaFJkQ01OVGN5M052TkxiMTBtbWtyVG5ObVNqWkcxN0d1UU9NT0FHcDljNXFFUlRrNkpPYXowb2JTcGs0WlZFaUN3PT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/ANet_0.2.768_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlN4Y2YrWjhjU2JVd01MbUJVM0xFVmY1QTBTczBSTHZDNlBQQXhMbHNjSWU0UjVCV0VPUXNvSGxyWk44OFk5cmNOWk1xam01Z0Q1Y0hJQkJISXE2VFFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTk4NzQ3CWZpbGU6QU5ldC5hcHAudGFyLmd6CmlLK2gvZ09sMFZqUE5BSjhZWTFLanl0UkFONENFUCtwcVI1eHBRdmlHemxHc1FRN1FYRnp4UjQrTG5yNnFjd2JoemlmcHdLQjJ3MFRKRXFGMDI2RkJRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/ANet_0.2.769_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmNKaXNmMnhicHF3QUx1ZCtzSmU1bGJNaTVjSExISU9qeTFhK3EwWGc5QnowUHNtOVdOS1dMNEI2YzlQTllnSndzd2pFYTd3WnVBajdJSlo4Um13ZXdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTkxNDM3CWZpbGU6QU5ldC5hcHAudGFyLmd6CjFaR3dTOS9nWVZ5Y0xTaE00VmVJaFJkQ01OVGN5M052TkxiMTBtbWtyVG5ObVNqWkcxN0d1UU9NT0FHcDljNXFFUlRrNkpPYXowb2JTcGs0WlZFaUN3PT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/ANet_0.2.768_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlN4Y2YrWjhjU2JVd01MbUJVM0xFVmY1QTBTczBSTHZDNlBQQXhMbHNjSWU0UjVCV0VPUXNvSGxyWk44OFk5cmNOWk1xam01Z0Q1Y0hJQkJISXE2VFFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTk4NzQ3CWZpbGU6QU5ldC5hcHAudGFyLmd6CmlLK2gvZ09sMFZqUE5BSjhZWTFLanl0UkFONENFUCtwcVI1eHBRdmlHemxHc1FRN1FYRnp4UjQrTG5yNnFjd2JoemlmcHdLQjJ3MFRKRXFGMDI2RkJRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/ANet_0.2.769_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmU2ZktZYnFGNkNhOFdzZkJVWFZyc2VmejZZczJ0b04wNW0wQlBCYkx0WkRkckk0MWFVbDQ2NHk1QjBBbDBMbndieHNLWVNHd3MvMndqWkhuZ1Y3R0E4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTkxNDgzCWZpbGU6QU5ldF8wLjIuNzY4X3g2NC1zZXR1cC5leGUKQUlKYmh6M0tMc3pDdThWMDBtRDlsUjA4VVp3MkN5Vk8vRFdvVUdMTUc4bmp2bEovQWVLQTZ4aE5VUmJaUXRiMmxIUEo4MlgrZkhvQmZmMWkxaVdoQWc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/ANet_0.2.768_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmVteCtBaURGVUZuTFNiWDBQTWxhVkNJYlhQM1lVM0Y5b3FHaE9IUVluR2VmdmJYRkxUTElwZlZ1K3JoY2JkZHhXTzJ6enRPMEhsQVBxUmM2T3JkckFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTk2ODA4CWZpbGU6QU5ldF8wLjIuNzY5X3g2NC1zZXR1cC5leGUKREpRcFZmTzRjSW14TklLTkhGOVM3RUp1MGQ2c01GSXlKVlg5eXprTzdBTlgxTEozcTRqZiszTDkvcGFkdjR3UXNhNXlyN002MW9CYkVXNzV0cGVjQUE9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/ANet_0.2.769_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmU2ZktZYnFGNkNhOFdzZkJVWFZyc2VmejZZczJ0b04wNW0wQlBCYkx0WkRkckk0MWFVbDQ2NHk1QjBBbDBMbndieHNLWVNHd3MvMndqWkhuZ1Y3R0E4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTkxNDgzCWZpbGU6QU5ldF8wLjIuNzY4X3g2NC1zZXR1cC5leGUKQUlKYmh6M0tMc3pDdThWMDBtRDlsUjA4VVp3MkN5Vk8vRFdvVUdMTUc4bmp2bEovQWVLQTZ4aE5VUmJaUXRiMmxIUEo4MlgrZkhvQmZmMWkxaVdoQWc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/ANet_0.2.768_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmVteCtBaURGVUZuTFNiWDBQTWxhVkNJYlhQM1lVM0Y5b3FHaE9IUVluR2VmdmJYRkxUTElwZlZ1K3JoY2JkZHhXTzJ6enRPMEhsQVBxUmM2T3JkckFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTk2ODA4CWZpbGU6QU5ldF8wLjIuNzY5X3g2NC1zZXR1cC5leGUKREpRcFZmTzRjSW14TklLTkhGOVM3RUp1MGQ2c01GSXlKVlg5eXprTzdBTlgxTEozcTRqZiszTDkvcGFkdjR3UXNhNXlyN002MW9CYkVXNzV0cGVjQUE9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/ANet_0.2.769_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlNpQkkwb3JHaFNqY0FqN1JhUE9PMmJFaWhYbWsrcnphSWpKS1ZNdnZuaHpUa3RGMWlSMDBFc1VRWjNOMng1ZEhwZ1BLNlNLVmxvVXQyUk4wWlEzRGc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTkxNDgzCWZpbGU6QU5ldF8wLjIuNzY4X3g2NF9lbi1VUy5tc2kKbVVoQ0taTE1WaGhQa1BGWmZaWE03VzhLNlgwUzZqVW1IZlc4Q3BnT2YzWXZjQkMzQzRNWk8zaWJOU05LM0Vpb3hjME5pbm54VHdyZzRaejlML01nQlE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/ANet_0.2.768_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmYzVXZBdlBVVWNZWDdDc2RCMmszZzZZbmZoT0RjTEk1WWZDOUd0YlNsQVowVHlyd0IyZDZIWFhvU1VUZVZ6Uktldi84K3doam9sMTZkdWQzWWpBMVFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTk2ODA5CWZpbGU6QU5ldF8wLjIuNzY5X3g2NF9lbi1VUy5tc2kKYkxJRWZHR045dFc0NStWNmZuTXpwaDF3L0hJK0dxazhxWWxjaG9MUnl0L2RuQzR0enRLWHFyV1NQRGRsVFJGUndqS1pNcFYvQ3RtRDhoWlE4anN3Q3c9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/ANet_0.2.769_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.768:\n- 通话中途失声热修（状态机与通道释放）：新增流式 ASR 识别收口 12 秒看门狗与分句 TTS 预取 6 秒看门狗，半开连接或单句预取卡死时自动回退并恢复播报；等待首句期间的环境短噪不再吞掉整轮 TTS 播报；通话与听写共享音频锁并在挂断时按「停播报 → 关会话 → 断音频 → 释放锁」有序释放，iOS 通话在路由变化后保持外放；同一账号刷新配置不再误中断正在进行的通话。\n- 播放链路自愈（豆包 TTS / WebAudio / 系统朗读 / 原生播放器）：豆包 TTS 仅对真正的未开通/无权限错误进入 60 秒冷却并在新通话自动重探，瞬时服务故障不拉黑 Key；WebAudio 在 `interrupted`/卡死时 400ms 超时重建、音频解码 3 秒超时；Web 系统朗读自动清理僵死队列、2.5 秒首音看门狗重试一次，并强引用当前播放对象防回收；原生播放器池上限 4 个自动淘汰旧实例以防 Android 解码池耗尽；系统音色冷启动空列表不再被缓存，避免通话一段时间后或重拨后无声。\n- 全端后台/锁屏持续通话：iOS 开启后台音频会话并设置 `UIBackgroundModes: audio`，锁屏/静音下持续收发与播放，AirPods/蓝牙路由切换和来电打断后自动恢复；Android 14+ 新增通话前台服务、常驻通知与麦克风/媒体播放权限，配合 CPU 与 Wi-Fi 锁及 HeadlessJS 锁屏保活，退后台或锁屏后通话不断线；桌面端通话中关闭主窗口会隐入托盘并阻止系统休眠，避免 App Nap 中断通话。\n- 后台通话断线自愈与桌面托盘提示：来电或音频焦点打断期间暂停硬件看门狗，恢复后自动续播；后台通话放宽帧超时并在实时接口短时网络失败时自动重试一次；流式 ASR WebSocket 报错、断开或 8 秒无响应时快速回退 HTTP 识别，不丢已说话音频；macOS 托盘与提示显示当前通话对象并可一键返回通话窗口。\n\nWhat's new in 0.2.767:\n- 通话发送规则提示更清晰：实时免提模式明确提示「说完立即发送，不会等待撤回」，不再误称可等 1.5 秒撤回；标准非实时模式保留 1.5 秒停顿与说「取消」说明；开启「发送前手动确认」后明确提示核对并点击发送；旧听写模式保留「仅听写、识别后到聊天发送」说明（全屏/窄屏、中文/英文均已校准）。\n- 桌面通话视觉协同：macOS / Windows 桌面端实时通话新增「共享屏幕 / 开启摄像头」主动开关，可选择整个屏幕或应用窗口，通话期间常驻红点指示并可一键立即关闭，支持可折叠的本地小窗预览与关键帧；macOS 补齐 Hardened Runtime 摄像头权限与麦克风/摄像头/屏幕录制用途说明。所有采集仅在你主动点击后开启，挂断、切换目标、切后台或关闭窗口立即释放摄像头与采集资源。\n- 关键帧端到端送达与隐私边界：开启视觉共享并说完一句话后，会自动截取当前画面关键帧并随问题送达所选节点——本机同机节点经私有 IPC 零上云直传（显示「本机零上云直连」标记），远端节点按需上传为结构化附件并送入多模态模型回答；当前网络无视觉模型或旧版 Hub 自动降级为纯语音并给出轻提示，不中断通话；口述任务派单仅以结构化附件附带画面，不输出裸文件路径。\n\nWhat's new in 0.2.766:\n- 实时电话有字无声热修：个人豆包 TTS 遇到未开通/无权限错误码（45000030 / 45000000 / 55000000 等）首句即熔断并秒级降级系统朗读，不再重复请求或长时间静默；单次 TTS 超时收紧至 3.5 秒。等待首句和 TTS 缓冲期间提高插话门限，轻微呼吸/环境声不再吞句或误打断；播放失败时在通话条显示醒目静音提示。\n- 跨端通话播放兜底：Web / Tauri 优先复用拨号时已解锁的 AudioContext 解码播放 MP3，绕过自动播放拦截（失败自动回退 `<audio>`）；原生播放器播放期间保持强引用防提前回收；iOS 无耳机/蓝牙/车机等外接路由时明确切到外放。\n- 抗噪与「只听本人声音」：Android 接入系统硬件降噪与自动增益，Web 端显式开启回声消除/降噪/AGC；新增 300–3400Hz 语声频带谱门控 VAD，过滤低频风噪与稳态宽频噪声；支持在本机录入声纹并开启「只识别本人声音」，非本人语音本地拦截不触发自动发送（声纹仅存本机），并向 Hub 透传降噪等级与本人校验结果（旧 Hub 自动兼容回退）。\n- 清理 Grok Voice 旧入口：移除设置页与 Hub 语音配置页中的 Grok Voice 入口及通话标准/Grok 切换，数字员工通话统一走标准实时链路（说完 0ms 即发、连续追问、分句朗读与本人声纹门控）。\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.769:\n- 模型显示开关：设置 → 外观新增「模型显示」开关，默认开启；关闭后当前窗口、主窗口和独立聊天窗口立即隐藏模型名称、服务商与来源，并收起已打开的模型选择器；开启「模型显示」后恢复。关闭状态会同步到支持该设置的 Hub，使其他成员也看不到你的模型信息；草稿、发送、附件、思考档位和运行时信息保持可用。\n- 登录失败提示更准确：密码连续输错触发临时锁定或登录请求过于频繁时，明确提示账号已暂时锁定或限流，并显示剩余等待时间，不再误报「Hub 响应异常 / 请确认填的是 Hub 地址」。\n- Android 登录密码显示修复：在登录、添加账号及修改密码页点击小眼睛显示密码时，密码不再被提前截断为 6 位省略号，输入框保持全宽并保留光标选中位置。\n- 聊天顶栏更简洁：隐藏聊天右上角的电话/通话入口按钮并归还顶栏空间；手机端保留底部「＋」面板中的「语音通话」入口。\n- 协同作战台右侧与底部精修：交接详情按发送方到接收方顺序排列头像、姓名与结果，头像贴近本人姓名，时间独立对齐，结果支持展开阅读更多行；右侧概况与 15 分钟趋势分区居中展示；底部需求看板优先展示任务标题、负责人和状态进度，分页、筛选、定位与两排紧凑高度保持不变，编号、优先级与状态证据可在展开详情中查看。\n\nWhat's new in 0.2.768:\n- 通话中途失声热修（状态机与通道释放）：新增流式 ASR 识别收口 12 秒看门狗与分句 TTS 预取 6 秒看门狗，半开连接或单句预取卡死时自动回退并恢复播报；等待首句期间的环境短噪不再吞掉整轮 TTS 播报；通话与听写共享音频锁并在挂断时按「停播报 → 关会话 → 断音频 → 释放锁」有序释放，iOS 通话在路由变化后保持外放；同一账号刷新配置不再误中断正在进行的通话。\n- 播放链路自愈（豆包 TTS / WebAudio / 系统朗读 / 原生播放器）：豆包 TTS 仅对真正的未开通/无权限错误进入 60 秒冷却并在新通话自动重探，瞬时服务故障不拉黑 Key；WebAudio 在 `interrupted`/卡死时 400ms 超时重建、音频解码 3 秒超时；Web 系统朗读自动清理僵死队列、2.5 秒首音看门狗重试一次，并强引用当前播放对象防回收；原生播放器池上限 4 个自动淘汰旧实例以防 Android 解码池耗尽；系统音色冷启动空列表不再被缓存，避免通话一段时间后或重拨后无声。\n- 全端后台/锁屏持续通话：iOS 开启后台音频会话并设置 `UIBackgroundModes: audio`，锁屏/静音下持续收发与播放，AirPods/蓝牙路由切换和来电打断后自动恢复；Android 14+ 新增通话前台服务、常驻通知与麦克风/媒体播放权限，配合 CPU 与 Wi-Fi 锁及 HeadlessJS 锁屏保活，退后台或锁屏后通话不断线；桌面端通话中关闭主窗口会隐入托盘并阻止系统休眠，避免 App Nap 中断通话。\n- 后台通话断线自愈与桌面托盘提示：来电或音频焦点打断期间暂停硬件看门狗，恢复后自动续播；后台通话放宽帧超时并在实时接口短时网络失败时自动重试一次；流式 ASR WebSocket 报错、断开或 8 秒无响应时快速回退 HTTP 识别，不丢已说话音频；macOS 托盘与提示显示当前通话对象并可一键返回通话窗口。\n\nWhat's new in 0.2.767:\n- 通话发送规则提示更清晰：实时免提模式明确提示「说完立即发送，不会等待撤回」，不再误称可等 1.5 秒撤回；标准非实时模式保留 1.5 秒停顿与说「取消」说明；开启「发送前手动确认」后明确提示核对并点击发送；旧听写模式保留「仅听写、识别后到聊天发送」说明（全屏/窄屏、中文/英文均已校准）。\n- 桌面通话视觉协同：macOS / Windows 桌面端实时通话新增「共享屏幕 / 开启摄像头」主动开关，可选择整个屏幕或应用窗口，通话期间常驻红点指示并可一键立即关闭，支持可折叠的本地小窗预览与关键帧；macOS 补齐 Hardened Runtime 摄像头权限与麦克风/摄像头/屏幕录制用途说明。所有采集仅在你主动点击后开启，挂断、切换目标、切后台或关闭窗口立即释放摄像头与采集资源。\n- 关键帧端到端送达与隐私边界：开启视觉共享并说完一句话后，会自动截取当前画面关键帧并随问题送达所选节点——本机同机节点经私有 IPC 零上云直传（显示「本机零上云直连」标记），远端节点按需上传为结构化附件并送入多模态模型回答；当前网络无视觉模型或旧版 Hub 自动降级为纯语音并给出轻提示，不中断通话；口述任务派单仅以结构化附件附带画面，不输出裸文件路径。\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.768_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/ANet_0.2.768_aarch64.dmg",
-      "size": 37122332
+      "name": "ANet_0.2.769_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/ANet_0.2.769_aarch64.dmg",
+      "size": 37089286
     },
     {
-      "name": "ANet_0.2.768_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/ANet_0.2.768_x64-setup.exe",
-      "size": 37762287,
-      "digest": "sha256:9c57e96a676056c9ba963028a01337e3cd0870ba314d526bc2633d4d75d0ee52"
+      "name": "ANet_0.2.769_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/ANet_0.2.769_x64-setup.exe",
+      "size": 37767733,
+      "digest": "sha256:174af5bc21904d1e5d75f9e91ee3683648118fdba9fe36df5bc143c59c14c392"
     },
     {
-      "name": "ANet_0.2.768_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/ANet_0.2.768_x64_en-US.msi",
-      "size": 51863552,
-      "digest": "sha256:bf9702359bdc5808e8f7d362214c35f79193310a47879506cb6fb61b70e3f554"
+      "name": "ANet_0.2.769_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/ANet_0.2.769_x64_en-US.msi",
+      "size": 51867648,
+      "digest": "sha256:51fe5042e5323d1b0c266f1fdaba7e77b97552479b599995d84fa3705bfc909d"
     },
     {
-      "name": "Agent.Network_0.2.768_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.768/Agent.Network_0.2.768_android-universal.apk",
-      "size": 94204579,
-      "digest": "sha256:e9d233593015c5320e38d02303687d6a81a3bee28c88419baf5a92b04bb4523d"
+      "name": "Agent.Network_0.2.769_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.769/Agent.Network_0.2.769_android-universal.apk",
+      "size": 94227583,
+      "digest": "sha256:2ac66dfdff57e64efdacaf547b2d588daeb1f9e3bcf6831c4fff319739e79674"
     }
   ]
 }
