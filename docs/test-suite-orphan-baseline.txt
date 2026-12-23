@@ -38,7 +38,6 @@ test28-pr-review-room
 test29-network-alias
 test292-e2e-agent-registration
 test292-e2e-contract-drift
-test292-e2e-identity-fixtures
 test292-e2e-rename-command
 test292-e2e-residual-fixtures
 test30-mock-llm-smoke

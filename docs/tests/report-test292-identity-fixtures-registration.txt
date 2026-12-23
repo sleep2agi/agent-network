@@ -1,0 +1,59 @@
+#1532 · test292-e2e-identity-fixtures (ANet #6482)
+Product sources from origin/main a8b840be1d718bd59d63df399140dde84194f026 (no product runtime edits).
+
+Suite audit and hardening (zero relaxed assertions):
+- Audited tests/test292-e2e-identity-fixtures/Dockerfile, Dockerfile.derivative, and run.sh against
+  live CommHub server and built anet CLI (v2.3.8).
+- Before hardening, unmodified tests/test292-e2e-identity-fixtures/run.sh reported 18 passed, 1 failed:
+  MUT_NODE checked /api/nodes for absence of MUT_NODE_ID after omitting node_id in report_status,
+  which now remains present in /api/nodes because RFC-036 POST /api/auth/node-token pre-claims the
+  authoritative nodes row at `anet node create` time. Meanwhile /api/status (.sessions[]) still
+  records report_status node_id directly (populated when injected, null when omitted).
+- Hardened Dockerfile and Dockerfile.derivative: pinned oven/bun:1.3.14@sha256:e10577f0... +
+  node:22.22.2-bookworm-slim@sha256:9f6d5975... digests, removed unpinned deb.nodesource.com pipe
+  and unlocked npm/bun installs, switched dependency installs to
+  `bun install --frozen-lockfile --ignore-scripts` and CLI install to local
+  `npm pack` + `npm install -g --ignore-scripts`, and bound SOURCE_COMMIT + RUNSH_BLOB build args.
+- Hardened run.sh (blob 76459235a498a4a98f31083b7253e5946e45e46c):
+  - Added top-of-script tests/lib/verify-l1-source.sh verification of SOURCE_COMMIT + RUNSH_BLOB.
+  - Added unauthenticated GET /api/nodes HTTP 401 assertion, live /api/status session node_id
+    assertion (alongside existing /api/nodes inventory assertion), and cross-alias get_inbox
+    impersonation rejection (inbox_identity_mismatch), preserving every existing 401/identity/quota/
+    quickstart/aggregate assertion without relaxation.
+  - Updated MUT_NODE to verify that deleting node_id injection from e2e_agent_mcp_call drops
+    /api/status session node_id binding to null, alongside MUT_ALIAS (alias_identity_mismatch) and
+    MUT_AGGREGATE (owner-token ack bypass caught in tests/docker-e2e.sh).
+  - Used mktemp workspace with full EXIT cleanup trap and non-TTY stdin redirection on CLI calls.
+
+Local negative / mutation verification:
+- Positive run against live Hub + built anet CLI: 22 passed, 0 failed (rc=0).
+- Source check (tests/lib/verify-l1-source.sh): valid binding rc=0; malformed SOURCE_COMMIT
+  ("bad-sha") failed before Hub boot with rc=1; mismatched RUNSH_BLOB failed before Hub boot
+  with rc=1.
+- External mutation verification against live Hub: flipping 3 security checks (unauthenticated
+  /api/nodes HTTP 401, user-token report_status network_token_required, cross-alias get_inbox
+  inbox_identity_mismatch) flipped 3/3 red (19 passed, 3 failed, rc=1).
+- Built-in live mutations (executed on every run): MUT_ALIAS (deleting config-bound alias pin ->
+  alias_identity_mismatch), MUT_NODE (deleting stable node_id injection -> session node_id null),
+  and MUT_AGGREGATE (restoring owner-token mock-agent ack_inbox -> aggregate gate fails).
+
+Remote GitHub Actions Docker verification (--network none):
+- full-qa run 51442580224 / job 158963721452 ("test292 token-bound identity fixtures e2e (Docker)"):
+  built tests/test292-e2e-identity-fixtures/Dockerfile (pinned oven/bun:1.3.14 +
+  node:22.22.2-bookworm-slim digests, --frozen-lockfile --ignore-scripts) and executed with
+  `docker run --rm --init --network none anet-qa-test292-identity-fixtures`;
+  verified source_commit=754bdc94648a8b9e5034bfb9556eccaef24ee005
+  runsh_blob=76459235a498a4a98f31083b7253e5946e45e46c;
+  RESULT: 22 passed, 0 failed (~6s runtime, 1m24s total job).
+
+CI registration and baselines:
+- Wired qa-test292-identity-fixtures into .github/workflows/qa.yml (pull_request.paths + --init
+  --network none Docker job with SOURCE_COMMIT and RUNSH_BLOB) and .github/scripts/ci-docs-only.py.
+- Removed test292-e2e-identity-fixtures from docs/test-suite-orphan-baseline.txt (52 -> 51, new=0).
+- Note: tests/test292-e2e-identity-fixtures/Dockerfile and Dockerfile.derivative were not listed in
+  docs/bun-install-pin-baseline.txt (unchanged at 35).
+- CI gates: registration selftest 11/11 (383 suites, 310 registered, 22 exempt, 51 remaining baseline,
+  new=0), ci-docs-only selftest 45/45 + verify (27 skippable / 3 matrix), workflow structure 74 files /
+  154 jobs (0 problems), qa paths symmetry (63) & trigger coverage (166/166), L1 paths sync (92/92),
+  L1 SHA binding (92/92), base-image pin & bun-install pin & test-file coverage (1170/1170) &
+  action pins (230/230) & doc source/symbol pins all clean.

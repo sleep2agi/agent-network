@@ -1,12 +1,13 @@
 ARG TEST292_IDENTITY_BASE_IMAGE=anet-test292-identity-base:ec0ead84
 FROM ${TEST292_IDENTITY_BASE_IMAGE}
 
-COPY tests/docker-e2e.sh /app/test.sh
-COPY tests/lib/ /app/lib/
-COPY tests/test292-e2e-identity-fixtures/run.sh /app/run.sh
-RUN chmod +x /app/run.sh
+COPY tests/docker-e2e.sh /app/tests/docker-e2e.sh
+COPY tests/lib/ /app/tests/lib/
+COPY tests/test292-e2e-identity-fixtures/run.sh /app/tests/test292-e2e-identity-fixtures/run.sh
+RUN chmod +x /app/tests/test292-e2e-identity-fixtures/run.sh
 
-ARG TEST292_IDENTITY_SOURCE_COMMIT=unknown
-ENV TEST292_IDENTITY_SOURCE_COMMIT=${TEST292_IDENTITY_SOURCE_COMMIT}
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
 
-ENTRYPOINT ["bash", "/app/run.sh"]
+CMD ["bash", "/app/tests/test292-e2e-identity-fixtures/run.sh"]
