@@ -1,8 +1,9 @@
 // #6111 —— get_inbox keyset pagination cursor & type filter helpers.
+// #5379 —— optional trailing frontRank when cursor lands on a bumped (front_rank IS NOT NULL) row.
 //
 // Opaque base64url-encoded tuples:
-//   - v1 (plain mode):       [1, priorityRank, createdAt, fifoId]
-//   - v2 (human_first mode): [2, bucket, priorityRank, createdAt, fifoId]
+//   - v1 (plain mode):       [1, priorityRank, createdAt, fifoId] (or [..., frontRank] when bumped)
+//   - v2 (human_first mode): [2, bucket, priorityRank, createdAt, fifoId] (or [..., frontRank] when bumped)
 //     where bucket = 0 (authenticated human rows) | 1 (ordinary rows).
 //
 // Both match get_inbox's canonical ordering on SQLite (implicit rowid) and
@@ -21,6 +22,7 @@ export type PlainInboxCursor = {
   priorityRank: 0 | 1 | 2;
   createdAt: string;
   fifoId: number;
+  frontRank?: number;
 };
 
 export type HumanFirstInboxCursor = {
@@ -29,9 +31,14 @@ export type HumanFirstInboxCursor = {
   priorityRank: 0 | 1 | 2;
   createdAt: string;
   fifoId: number;
+  frontRank?: number;
 };
 
 export type InboxCursor = PlainInboxCursor | HumanFirstInboxCursor;
+
+function isValidFrontRank(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
 
 export function encodeInboxCursor(
   cursor:
@@ -39,16 +46,17 @@ export function encodeInboxCursor(
     | PlainInboxCursor
     | HumanFirstInboxCursor,
 ): string {
+  const hasFront = cursor.frontRank !== undefined && isValidFrontRank(cursor.frontRank);
   if ("kind" in cursor && cursor.kind === "human_first") {
-    return Buffer.from(
-      JSON.stringify([INBOX_HUMAN_CURSOR_VERSION, cursor.bucket, cursor.priorityRank, cursor.createdAt, cursor.fifoId]),
-      "utf8",
-    ).toString("base64url");
+    const tuple = hasFront
+      ? [INBOX_HUMAN_CURSOR_VERSION, cursor.bucket, cursor.priorityRank, cursor.createdAt, cursor.fifoId, cursor.frontRank]
+      : [INBOX_HUMAN_CURSOR_VERSION, cursor.bucket, cursor.priorityRank, cursor.createdAt, cursor.fifoId];
+    return Buffer.from(JSON.stringify(tuple), "utf8").toString("base64url");
   }
-  return Buffer.from(
-    JSON.stringify([INBOX_CURSOR_VERSION, cursor.priorityRank, cursor.createdAt, cursor.fifoId]),
-    "utf8",
-  ).toString("base64url");
+  const tuple = hasFront
+    ? [INBOX_CURSOR_VERSION, cursor.priorityRank, cursor.createdAt, cursor.fifoId, cursor.frontRank]
+    : [INBOX_CURSOR_VERSION, cursor.priorityRank, cursor.createdAt, cursor.fifoId];
+  return Buffer.from(JSON.stringify(tuple), "utf8").toString("base64url");
 }
 
 function isValidKeysetTail(priorityRank: unknown, createdAt: unknown, fifoId: unknown): boolean {
@@ -65,17 +73,23 @@ export function decodeInboxCursor(raw: string): InboxCursor | null {
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
     if (!Array.isArray(parsed)) return null;
-    if (parsed.length === 4 && parsed[0] === INBOX_CURSOR_VERSION) {
-      const [, priorityRank, createdAt, fifoId] = parsed;
+    if ((parsed.length === 4 || parsed.length === 5) && parsed[0] === INBOX_CURSOR_VERSION) {
+      const [, priorityRank, createdAt, fifoId, frontRank] = parsed;
       if (!isValidKeysetTail(priorityRank, createdAt, fifoId)) return null;
-      const candidate: PlainInboxCursor = { kind: "plain", priorityRank, createdAt, fifoId };
+      if (parsed.length === 5 && !isValidFrontRank(frontRank)) return null;
+      const candidate: PlainInboxCursor = parsed.length === 5
+        ? { kind: "plain", priorityRank, createdAt, fifoId, frontRank }
+        : { kind: "plain", priorityRank, createdAt, fifoId };
       return encodeInboxCursor(candidate) === raw ? candidate : null;
     }
-    if (parsed.length === 5 && parsed[0] === INBOX_HUMAN_CURSOR_VERSION) {
-      const [, bucket, priorityRank, createdAt, fifoId] = parsed;
+    if ((parsed.length === 5 || parsed.length === 6) && parsed[0] === INBOX_HUMAN_CURSOR_VERSION) {
+      const [, bucket, priorityRank, createdAt, fifoId, frontRank] = parsed;
       if (bucket !== 0 && bucket !== 1) return null;
       if (!isValidKeysetTail(priorityRank, createdAt, fifoId)) return null;
-      const candidate: HumanFirstInboxCursor = { kind: "human_first", bucket, priorityRank, createdAt, fifoId };
+      if (parsed.length === 6 && !isValidFrontRank(frontRank)) return null;
+      const candidate: HumanFirstInboxCursor = parsed.length === 6
+        ? { kind: "human_first", bucket, priorityRank, createdAt, fifoId, frontRank }
+        : { kind: "human_first", bucket, priorityRank, createdAt, fifoId };
       return encodeInboxCursor(candidate) === raw ? candidate : null;
     }
     return null;

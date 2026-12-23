@@ -2063,10 +2063,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return out;
       };
 
+      const INBOX_FRONT_BUCKET_SQL = "CASE WHEN front_rank IS NOT NULL THEN 0 ELSE 1 END";
+      const INBOX_FRONT_SORT_SQL = "CASE WHEN front_rank IS NOT NULL THEN -front_rank ELSE 0 END";
       const INBOX_PRIORITY_RANK_SQL = "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END";
       const INBOX_FIFO_COL = "rowid";
       const mapInboxRow = (row: any) => {
-        const { late, _priority_rank, _fifo_id, ...rest } = row;
+        const { late, _front_rank, _priority_rank, _fifo_id, ...rest } = row;
         const isLate = late === 1 || late === true;
         const meta = parseMetaJson(row.meta_json);
         const content = row.type === "task" && typeof rest.content === "string"
@@ -2131,6 +2133,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             priorityRank: lastSelected.priority_rank,
             createdAt: lastSelected.created_at,
             fifoId: lastSelected.fifo_id,
+            ...(lastSelected.front_rank !== undefined ? { frontRank: lastSelected.front_rank } : {}),
           })
           : null;
         return {
@@ -2152,16 +2155,19 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
          CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
          CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id,
+         front_rank AS _front_rank,
          ${INBOX_PRIORITY_RANK_SQL} AS _priority_rank,
          ${INBOX_FIFO_COL} AS _fifo_id
          FROM inbox WHERE session_name = ?1 AND acked = 0`;
       rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
       if (parsedPlainCursor) {
         const n = rowsParams.length + 1;
-        rowsSql += ` AND (${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}) > (?${n}, ?${n + 1}, ?${n + 2})`;
-        rowsParams.push(parsedPlainCursor.priorityRank, parsedPlainCursor.createdAt, parsedPlainCursor.fifoId);
+        const cursorFrontBucket = parsedPlainCursor.frontRank !== undefined ? 0 : 1;
+        const cursorFrontSort = parsedPlainCursor.frontRank !== undefined ? -parsedPlainCursor.frontRank : 0;
+        rowsSql += ` AND (${INBOX_FRONT_BUCKET_SQL}, ${INBOX_FRONT_SORT_SQL}, ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}) > (?${n}, ?${n + 1}, ?${n + 2}, ?${n + 3}, ?${n + 4})`;
+        rowsParams.push(cursorFrontBucket, cursorFrontSort, parsedPlainCursor.priorityRank, parsedPlainCursor.createdAt, parsedPlainCursor.fifoId);
       }
-      rowsSql += ` ORDER BY ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}
+      rowsSql += ` ORDER BY ${INBOX_FRONT_BUCKET_SQL}, ${INBOX_FRONT_SORT_SQL}, ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}
          LIMIT ?${rowsParams.length + 1}`;
       rowsParams.push(effectiveLimit + 1);
       const fetched = db.all(rowsSql, ...rowsParams);
@@ -2173,8 +2179,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const anchor = pageRaw[pageRaw.length - 1]!;
         const rank = Number(anchor._priority_rank);
         const fifoId = Number(anchor._fifo_id);
+        const anchorFrontRank = anchor._front_rank !== null && anchor._front_rank !== undefined && Number.isFinite(Number(anchor._front_rank))
+          ? Number(anchor._front_rank)
+          : undefined;
         if ((rank === 0 || rank === 1 || rank === 2) && Number.isSafeInteger(fifoId) && fifoId >= 1) {
-          nextCursor = encodeInboxCursor({ kind: "plain", priorityRank: rank, createdAt: String(anchor.created_at), fifoId });
+          nextCursor = encodeInboxCursor({
+            kind: "plain",
+            priorityRank: rank,
+            createdAt: String(anchor.created_at),
+            fifoId,
+            ...(anchorFrontRank !== undefined ? { frontRank: anchorFrontRank } : {}),
+          });
         }
       }
 

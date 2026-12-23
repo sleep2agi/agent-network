@@ -221,6 +221,7 @@ import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { recallTaskRecord } from "./task-recall.js";
 import { attachTaskQueues, cancelWaiting, reportTaskQueue, retireUnclaimedQueues } from "./task-queue-receipt.js";
+import { bumpTaskToFront, nextFrontRankForTarget } from "./task-queue-front.js";
 import { pushTaskStageEvent } from "./task-stage-push.js";
 import { prepareReplacement, takeReplacement, type QueueReplacement, type QueueSource } from "./task-queue-replace.js";
 import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
@@ -1425,6 +1426,8 @@ const TaskSchema = z.object({
   // #460 — dispatch even when the target reports a degraded health layer. Honoured for user
   // tokens only (a node token cannot override another node's health). Old clients never send it.
   force: z.boolean().optional(),
+  // #5379 Phase 1 — place the newly queued task at the front of the target's inbox (human utok_ only).
+  queue_mode: z.enum(["normal", "front"]).optional(),
 });
 
 /**
@@ -8520,6 +8523,24 @@ return Bun.serve({
         return reject(withCors(req, Response.json({ error: "invalid input", details: parsed.error.format() }, { status: 400 })));
       }
       const body = parsed.data;
+      const wantQueueFront = body.queue_mode === "front";
+      if (wantQueueFront) {
+        const token = requestToken(req);
+        const humanUtok = Boolean(
+          token.startsWith("utok_")
+          && restAuth?.userId
+          && !restAuth.networkId
+          && !restAuth.isNodeChild
+          && isHumanToken(restAuth.tokenId),
+        );
+        if (!humanUtok) {
+          return reject(withCors(req, Response.json({
+            ok: false,
+            error: "permission_denied",
+            message: "queue_mode=front requires a human user token",
+          }, { status: 403 })));
+        }
+      }
       if (voiceTask) {
         if (!restAuth?.userId || restAuth.networkId || restAuth.isNodeChild || !isHumanToken(restAuth.tokenId) ||
             !requestToken(req)?.startsWith("utok_") || (body.from && body.from !== restAuth.username)) {
@@ -8823,12 +8844,16 @@ return Bun.serve({
       // and the parent_task_id lineage chain. Previously this endpoint
       // only wrote inbox, leaving GET /api/tasks empty for any task
       // dispatched via REST (anet demo, dashboard Dispatch button, etc.).
+      let initialFrontRank: number | null = null;
       const sent = db.transaction(() => {
         if (replacement && !takeReplacement(replacement)) return false;
+        initialFrontRank = wantQueueFront
+          ? nextFrontRankForTarget(db, targetAlias, taskNetId ?? null)
+          : null;
         db.run(
-          `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, from_session, requires_response, network_id, meta_json)
-           VALUES (?1, ?1, ?2, ?3, 'task', ?4, ?5, ?6, 'reply', ?7, ?8)`,
-          [id, targetAlias, targetNodeId, taskPriority, body.task, fromSession, taskNetId, metaJson]
+          `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, from_session, requires_response, network_id, meta_json, front_rank)
+           VALUES (?1, ?1, ?2, ?3, 'task', ?4, ?5, ?6, 'reply', ?7, ?8, ?9)`,
+          [id, targetAlias, targetNodeId, taskPriority, body.task, fromSession, taskNetId, metaJson, initialFrontRank]
         );
         db.run(
           `INSERT INTO tasks (task_id, from_node_id, from_name, to_node_id, to_name, priority, status, content, requires_response, created_at, delivered_at, expires_at, network_id, parent_task_id, meta_json)
@@ -8893,6 +8918,7 @@ return Bun.serve({
           message_id: id,
           session_status: target.session.status ?? "offline",
           ...(canControl ? { voice_control_v1: true } : {}),
+          ...(initialFrontRank !== null ? { queue_position: "front" as const } : {}),
           actual_to: actualTo,
           ...(canonical.renamed ? { renamed_from: body.alias, renamed_to: targetAlias } : {}),
           ...(queueInfo ?? {}),
@@ -8903,6 +8929,7 @@ return Bun.serve({
         task_id: id,
         message_id: id,
         ...(canControl ? { voice_control_v1: true } : {}),
+        ...(initialFrontRank !== null ? { queue_position: "front" as const } : {}),
         actual_to: actualTo,
         ...(canonical.renamed ? { renamed_from: body.alias, renamed_to: targetAlias } : {}),
         ...(queueInfo ?? {}),
@@ -10646,6 +10673,97 @@ return Bun.serve({
       // Hash only the caller's final authorized representation, after department filtering.
       const payload = { ok: true, nodes: scopedRows, count: scopedRows.length };
       return withCors(req, req.method === "GET" ? conditionalJson(req, payload, { cache: false }) : Response.json(payload));
+    }
+
+    // ── REST: bump an already-queued task to the front of target inbox (#5379 Phase 1) ──
+    const taskFrontMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/front$/);
+    if (taskFrontMatch && req.method === "POST") {
+      const rawToken = requestToken(req);
+      const isHumanUtok = Boolean(
+        rawToken.startsWith("utok_")
+        && restAuth?.userId
+        && !restAuth.networkId
+        && !restAuth.isNodeChild
+        && isHumanToken(restAuth.tokenId),
+      );
+      if (!isHumanUtok) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+      let taskId: string;
+      try { taskId = decodeURIComponent(taskFrontMatch[1] ?? ""); } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      if (!taskId || taskId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      let clientRequestId: string | null = null;
+      const rawBody = await req.text();
+      if (rawBody.trim().length > 0) {
+        let parsedBody: unknown;
+        try { parsedBody = JSON.parse(rawBody); } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+        if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_input" }, { status: 400 }));
+        }
+        const rawCid = (parsedBody as { client_request_id?: unknown }).client_request_id;
+        if (rawCid !== undefined && rawCid !== null) {
+          if (typeof rawCid !== "string" || rawCid.trim().length === 0 || rawCid.trim().length > 200) {
+            return withCors(req, Response.json({ ok: false, error: "invalid_client_request_id" }, { status: 400 }));
+          }
+          clientRequestId = rawCid.trim();
+        }
+      }
+
+      const params: any[] = [taskId];
+      let sql = `SELECT ${TASK_REST_SELECT} FROM tasks WHERE task_id = ?1`;
+      sql = addAgentTimelineScope(sql, params, restScope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
+      sql += " LIMIT 1";
+      const task = db.get<any>(sql, ...params);
+      if (!task) {
+        return withCors(req, Response.json({ ok: false, error: "task_not_found", task_id: taskId }, { status: 404 }));
+      }
+      const taskNetId = typeof task.network_id === "string" && task.network_id ? task.network_id : singleNetworkId(restScope);
+      const role = taskNetId ? restCallerNetworkRole(restAuth, taskNetId) : null;
+      const isNetOwner = !!(taskNetId && restAuth?.userId && db.get<any>(
+        "SELECT 1 FROM networks WHERE network_id = ?1 AND owner_id = ?2",
+        taskNetId,
+        restAuth.userId,
+      ));
+      const isNetOwnerOrAdmin = isAdmin || isNetOwner || role === "owner" || role === "admin";
+      if (!isNetOwnerOrAdmin && !role) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+      const isTrueSender = !task.from_node_id && Boolean(restAuth?.username) && String(task.from_name ?? "") === restAuth!.username;
+      if (!isTrueSender && !isNetOwnerOrAdmin) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+      if (!isNetOwnerOrAdmin && !canRestWriteNetworkAsHuman(restAuth, taskNetId, isAdmin)) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+
+      const outcome = bumpTaskToFront(db, {
+        taskId,
+        networkId: taskNetId ?? null,
+        clientRequestId,
+      });
+      if (!outcome.ok) {
+        return withCors(req, Response.json(
+          {
+            ok: false,
+            error: outcome.error,
+            ...(outcome.message ? { message: outcome.message } : {}),
+            task_id: outcome.task_id,
+          },
+          { status: outcome.httpStatus },
+        ));
+      }
+      return withCors(req, Response.json({
+        ok: true,
+        task_id: outcome.task_id,
+        queue_position: outcome.queue_position,
+        already: outcome.already,
+      }));
     }
 
     // ── REST: recall an un-answered task (#5502) ──

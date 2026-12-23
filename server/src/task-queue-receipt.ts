@@ -25,13 +25,19 @@ export type QueueSnapshot = {
   next_update_at?: string; waiting_ahead?: number; reason?: Input["reason"];
   auto_redeliver_pending?: true;
   auto_redeliver_count?: number;
+  bumpable?: boolean;
+  position?: "front" | "queued";
+};
+export type TaskQueuePositionSummary = {
+  bumpable: boolean;
+  position: "front" | "queued";
 };
 type Task = {
   from_node_id: string | null; meta_json: string | null;
   content: string; priority?: string; requires_response: string; parent_task_id: string | null;
   task_id: string; network_id: string; to_node_id: string | null; from_name: string; to_name: string;
-  status: string; runtime_submitted_at?: string; consumed_at?: string; turn_id?: string; thread_id?: string;
-  expires_at?: string; result?: string; queue?: QueueSnapshot;
+  status: string; started_at?: string | null; runtime_submitted_at?: string; consumed_at?: string; turn_id?: string; thread_id?: string;
+  expires_at?: string; result?: string; queue?: QueueSnapshot | TaskQueuePositionSummary;
 };
 type Slot = {
   task_id: string; inbox_id: string; ticket: string | null; phase_no: number;
@@ -759,20 +765,69 @@ export function attachTaskQueues(rows: unknown[]) {
   if (!candidates.length) return;
   const byId = new Map(candidates.map(t => [t.task_id, t]));
   const ids = [...byId.keys()];
-  const slots = db.all<Pick<Slot, "task_id" | "snapshot">>(
-    "SELECT task_id, snapshot FROM task_queue_receipts WHERE snapshot IS NOT NULL AND phase_no IN (0, 1, 2, 3, 5) AND task_id IN ("
-      + ids.map((_, i) => "?" + (i + 1)).join(",") + ")", ...ids);
-  for (const slot of slots) {
-    const t = byId.get(slot.task_id);
-    if (!t || !slot.snapshot) continue;
-    const q: QueueSnapshot = JSON.parse(slot.snapshot);
-    if (canTransferWaiting(t, q)) {
-      q.actions = ["transfer"];
-    } else if (t.status === "failed" && q.guarded && q.phase === "not_started" && !q.outcome &&
-        !!t.to_node_id && queueTaskExpiry(t) - Date.now() >= 1000 && plainRequest(t)) {
-      // Endpoint availability only. Authorization, target and receipt are rechecked at confirmation.
-      q.actions = mayChangeRecipient(t) ? ["retry", "transfer"] : ["retry"];
+  const placeholders = ids.map((_, i) => "?" + (i + 1)).join(",");
+
+  const slots = db.all<Pick<Slot, "task_id" | "phase_no" | "snapshot">>(
+    `SELECT task_id, phase_no, snapshot FROM task_queue_receipts WHERE task_id IN (${placeholders})`,
+    ...ids,
+  );
+  const slotByTask = new Map<string, Pick<Slot, "task_id" | "phase_no" | "snapshot">>();
+  for (const slot of slots) slotByTask.set(slot.task_id, slot);
+
+  // #5379 Phase 1 — read latest inbox row per candidate task so queued bubbles know
+  // bumpable (unacked, unstarted, non-terminal) and position ("front" | "queued").
+  const inboxRows = db.all<{ logical_task_id: string; acked: number; front_rank: number | null }>(
+    `SELECT COALESCE(task_id, id) AS logical_task_id, acked, front_rank
+       FROM inbox
+      WHERE type = 'task' AND COALESCE(task_id, id) IN (${placeholders})
+      ORDER BY acked ASC, created_at DESC, id DESC`,
+    ...ids,
+  );
+  const latestInbox = new Map<string, { acked: number; front_rank: number | null }>();
+  for (const row of inboxRows) {
+    if (!latestInbox.has(row.logical_task_id)) {
+      latestInbox.set(row.logical_task_id, { acked: Number(row.acked), front_rank: row.front_rank });
     }
-    if (active.has(t.status) || q.phase === "not_started") t.queue = q;
+  }
+
+  for (const t of candidates) {
+    const slot = slotByTask.get(t.task_id);
+    const inbox = latestInbox.get(t.task_id);
+    const claimedOrStarted =
+      t.status === "running"
+      || t.status === "acked"
+      || Boolean(t.started_at)
+      || Boolean(t.runtime_submitted_at)
+      || Boolean(t.consumed_at)
+      || Boolean(t.thread_id)
+      || Boolean(t.turn_id)
+      || Boolean(t.result)
+      || isMetaRecalled(t.meta_json).recalled
+      || (slot !== undefined && slot.phase_no >= 4);
+    const bumpable = active.has(t.status) && !claimedOrStarted && inbox !== undefined && inbox.acked === 0;
+    const position: "front" | "queued" = inbox?.front_rank !== null && inbox?.front_rank !== undefined
+      ? "front"
+      : "queued";
+
+    const hasVisibleSnapshot =
+      slot !== undefined
+      && slot.snapshot !== null
+      && (slot.phase_no === 0 || slot.phase_no === 1 || slot.phase_no === 2 || slot.phase_no === 3 || slot.phase_no === 5);
+
+    if (hasVisibleSnapshot && slot.snapshot) {
+      const q: QueueSnapshot = JSON.parse(slot.snapshot);
+      if (canTransferWaiting(t, q)) {
+        q.actions = ["transfer"];
+      } else if (t.status === "failed" && q.guarded && q.phase === "not_started" && !q.outcome &&
+          !!t.to_node_id && queueTaskExpiry(t) - Date.now() >= 1000 && plainRequest(t)) {
+        // Endpoint availability only. Authorization, target and receipt are rechecked at confirmation.
+        q.actions = mayChangeRecipient(t) ? ["retry", "transfer"] : ["retry"];
+      }
+      if (active.has(t.status) || q.phase === "not_started") {
+        t.queue = { ...q, bumpable, position };
+      }
+    } else if (bumpable) {
+      t.queue = { bumpable: true, position };
+    }
   }
 }

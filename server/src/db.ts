@@ -2146,6 +2146,12 @@ try { db.exec("ALTER TABLE task_queue_receipts ADD COLUMN auto_redeliver_count I
 try { db.exec("ALTER TABLE task_queue_receipts ADD COLUMN awaiting_idle_redeliver INTEGER NOT NULL DEFAULT 0"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_task_queue_receipts_awaiting_idle ON task_queue_receipts(awaiting_idle_redeliver) WHERE awaiting_idle_redeliver = 1"); } catch {}
 
+// #5379 Phase 1 — monotonic priority-front jump rank (SQLite REAL / PG DOUBLE PRECISION).
+// NULL means normal queue; non-NULL rows sort ahead of priority='high' in DESC order.
+try { db.exec("ALTER TABLE inbox ADD COLUMN front_rank REAL"); } catch {}
+try { db.exec("ALTER TABLE inbox ADD COLUMN front_request_id TEXT"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_pending_front ON inbox(session_name, front_rank DESC) WHERE acked = 0 AND front_rank IS NOT NULL"); } catch {}
+
 // Board #710 — a result that arrives after the task is already terminal is
 // evidence about that exact runtime turn, not a second task transition. Keep
 // it in an additive table: old clients and old Hub code continue to read the
