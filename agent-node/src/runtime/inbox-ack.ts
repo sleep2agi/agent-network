@@ -1,3 +1,19 @@
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fchmodSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname } from "node:path";
+import { renameOverExistingSync } from "../shared/windows-rename-retry";
+
 /**
  * `ack_inbox` tolerance.
  *
@@ -29,22 +45,109 @@ export function deliveryAckKey(
   return JSON.stringify([network, receiver, row.type || "task", row.id, taskId, row.from_session, row.in_reply_to]);
 }
 
-export function createDeliveryAckTracker() {
-  // In-memory retry hints only. The Hub remains authoritative after restart.
-  const pending = new Set<string>();
+export interface DeliveryAckTrackerOptions {
+  /**
+   * Optional private (0600) JSON file storing pending `deliveryAckKey` tuples
+   * across process restarts or in-flight `ack_inbox` crashes. Contains only
+   * opaque key strings (no task bodies, reply text, or credentials).
+   */
+  persistPath?: string;
+  /** Maximum pending keys retained in FIFO order (default 256). */
+  maxEntries?: number;
+}
+
+const DEFAULT_MAX_ENTRIES = 256;
+
+function normalizeMaxEntries(raw: number | undefined): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_MAX_ENTRIES;
+  const floored = Math.floor(raw);
+  return floored > 0 ? floored : DEFAULT_MAX_ENTRIES;
+}
+
+function loadPersistedKeys(filePath: string, maxEntries: number): string[] {
+  try {
+    if (!existsSync(filePath)) return [];
+    const raw = readFileSync(filePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item !== "string" || !item || seen.has(item)) continue;
+      seen.add(item);
+      keys.push(item);
+    }
+    return keys.length > maxEntries ? keys.slice(keys.length - maxEntries) : keys;
+  } catch {
+    return [];
+  }
+}
+
+function writeAtomicPrivateJson(filePath: string, entries: string[]): void {
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmp, "wx", 0o600);
+    if (process.platform !== "win32") {
+      try { fchmodSync(fd, 0o600); } catch {}
+    }
+    writeFileSync(fd, JSON.stringify(entries), "utf8");
+    try { fsyncSync(fd); } catch {}
+    closeSync(fd);
+    fd = undefined;
+    renameOverExistingSync(tmp, filePath);
+    if (process.platform !== "win32") {
+      try { chmodSync(filePath, 0o600); } catch {}
+    }
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {}
+  }
+}
+
+export function createDeliveryAckTracker(opts?: DeliveryAckTrackerOptions) {
+  const persistPath = typeof opts?.persistPath === "string" && opts.persistPath.trim()
+    ? opts.persistPath
+    : undefined;
+  const maxEntries = normalizeMaxEntries(opts?.maxEntries);
+  const pending = new Set<string>(persistPath ? loadPersistedKeys(persistPath, maxEntries) : []);
+
+  const persist = (): void => {
+    if (!persistPath) return;
+    try {
+      writeAtomicPrivateJson(persistPath, [...pending]);
+    } catch {
+      // Never block ACK delivery or crash the node on disk I/O failure;
+      // in-memory tracking remains active for this process lifetime.
+    }
+  };
+
   return {
     needsAck(key: string): boolean { return pending.has(key); },
     async acknowledge(deliveredKey: string | undefined, send: () => Promise<void>): Promise<void> {
-      try {
-        await send();
-      } catch (error) {
-        if (deliveredKey) {
+      if (deliveredKey) {
+        const hadKey = pending.has(deliveredKey);
+        if (!hadKey) {
           pending.add(deliveredKey);
-          if (pending.size > 256) pending.delete(pending.values().next().value!);
+          while (pending.size > maxEntries) {
+            pending.delete(pending.values().next().value!);
+          }
         }
-        throw error;
+        // Persist BEFORE invoking send() so an in-flight crash / SIGKILL
+        // during `ack_inbox` still leaves a durable receipt for restart.
+        if (!hadKey || (persistPath && !existsSync(persistPath))) {
+          persist();
+        }
       }
-      if (deliveredKey) pending.delete(deliveredKey);
+      await send();
+      if (deliveredKey && pending.delete(deliveredKey)) {
+        persist();
+      }
     },
   };
 }

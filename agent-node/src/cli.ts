@@ -3733,7 +3733,9 @@ async function drainPendingReplies(): Promise<void> {
 // from `get_inbox` (it's only marked acked when ack_inbox lands) and
 // trigger the LLM twice.
 const inflightMessageIds = new Set<string>();
-const pendingDeliveryAcks = createDeliveryAckTracker();
+const pendingDeliveryAcks = createDeliveryAckTracker({
+  persistPath: join(NODE_DIR, "pending-inbox-acks.json"),
+});
 const displayedInformationalMessageIds = new Set<string>();
 
 const INBOX_RETRY = { initialDelayMs: 1_000, maxDelayMs: 30_000 } as const;
