@@ -9487,13 +9487,16 @@ return Bun.serve({
       // 「config_revision 有没有涨」推断，涨不了就一律显示成 timeout（「90s 内没回来，去看日志」），
       // 而生产上真实结局是 rejected，原因（OpenCode V2 session is not running）就写在本库里。
       // ⇒ 读者拿不到答案，于是被指去机器上看日志 —— 一句话把人送错了层。
-      const lastUpdate = readLastConfigUpdate(
+      const rawLastUpdate = readLastConfigUpdate(
         (sql: string, ...params: any[]) => (db.get as any)(sql, ...params),
         node.node_id,
         // #4499 —— 排队后被应用的那种下发：ack 当时是 rejected/variant_busy，
         // 节点随后把档位改过去了。用「当前回读的档位」判断它到底生效了没有。
         { currentVariant: typeof snapshot.modelVariant === "string" ? snapshot.modelVariant : null },
       );
+      const lastUpdate = hideConfigModel && rawLastUpdate
+        ? { ...rawLastUpdate, requested_model: null, requested_variant: null }
+        : rawLastUpdate;
       const canViewSourceRepo = (() => {
         if (!restAuth?.userId || restAuth.networkId) return false;
         const netId = node.network_id;
@@ -9562,9 +9565,7 @@ return Bun.serve({
         flags: hideConfigModel ? redactSnapshotModelFields(snapshot.flags ?? {}) : (snapshot.flags ?? {}),
         config_update_capable: snapshot.config_update_capable ?? false,
         // null = 这个节点从来没有被下发过配置（与「下发过但还没终局」是两件事）
-        last_update: hideConfigModel && lastUpdate
-          ? { ...lastUpdate, requested_model: null, requested_variant: null }
-          : lastUpdate,
+        last_update: lastUpdate,
       }));
     }
 
