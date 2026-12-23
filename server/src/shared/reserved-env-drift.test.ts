@@ -50,4 +50,19 @@ describe("RFC-026 v4 §4.4.7 G9 — hub/daemon reserved-env drift guard", () => 
     expect(new Set(daemonPrefixes)).toEqual(new Set(HUB_PREFIXES));
     expect(new Set(cliPrefixes)).toEqual(new Set(HUB_PREFIXES));
   });
+
+  test("#5883 scoped-secret-contract.ts is byte-identical and set-equal across hub, daemon, and cli", async () => {
+    const hubPath = join(import.meta.dir, "scoped-secret-contract.ts");
+    const daemonPath = join(import.meta.dir, "..", "..", "..", "agent-node", "src", "shared", "scoped-secret-contract.ts");
+    const cliPath = join(import.meta.dir, "..", "..", "..", "agent-network", "src", "shared", "scoped-secret-contract.ts");
+    const hubSrc = readFileSync(hubPath, "utf-8");
+    expect(readFileSync(daemonPath, "utf-8")).toBe(hubSrc);
+    expect(readFileSync(cliPath, "utf-8")).toBe(hubSrc);
+
+    const [hubMod, daemonMod, cliMod] = await Promise.all([import(hubPath), import(daemonPath), import(cliPath)]);
+    expect(new Set(daemonMod.SCOPED_SECRET_DENIED_KEYS)).toEqual(new Set(hubMod.SCOPED_SECRET_DENIED_KEYS));
+    expect(new Set(cliMod.SCOPED_SECRET_DENIED_KEYS)).toEqual(new Set(hubMod.SCOPED_SECRET_DENIED_KEYS));
+    expect(new Set(daemonMod.SCOPED_SECRET_DENIED_PREFIXES)).toEqual(new Set(hubMod.SCOPED_SECRET_DENIED_PREFIXES));
+    expect(new Set(cliMod.SCOPED_SECRET_DENIED_PREFIXES)).toEqual(new Set(hubMod.SCOPED_SECRET_DENIED_PREFIXES));
+  });
 });
