@@ -26,6 +26,7 @@ on:
       - 'deploy/**'
       - 'tests/qa-*/**'
       - 'scripts/qa.sh'
+      - 'scripts/isolation-fixture/**'
       - 'scripts/check-test-margin.py'
       - 'scripts/sync-pinned-versions.sh'
       - 'docs/qa/**'

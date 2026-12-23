@@ -71,6 +71,8 @@ COPY prototype/anet-client-app/src/api.ts ./prototype/anet-client-app/src/api.ts
 # 2026-10-31 —— 失败分档（scripts/report-server-test-triage.py）在容器里跑，
 # 所以脚本本身必须进镜像。原来镜像里没有任何 scripts/ ⇒ 分档会「跳过」。
 COPY scripts/report-server-test-triage.py ./scripts/report-server-test-triage.py
+# #4801 (#4063-A2) — isolation-fixture-local-hub-http.test.ts executes scripts/isolation-fixture/run-e2e.sh
+COPY scripts/isolation-fixture ./scripts/isolation-fixture
 COPY tests/test798-server-unit-ci/run.sh ./tests/test798-server-unit-ci/run.sh
 
 ARG SOURCE_COMMIT
