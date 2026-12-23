@@ -21,7 +21,7 @@ import {
   type AcpWarmSessionManager,
   type AcpWarmSessionManagerOptions,
 } from "../grok-build-acp/warm-session";
-import { agyProviderFailure, possibleAgyNotice } from "./provider-notice";
+import { AgyProviderFailure, agyProviderFailure, possibleAgyNotice } from "./provider-notice";
 export { AgyProviderFailure } from "./provider-notice";
 import { agyLiveReplyStart, agyStripReplay, rememberAgyReply, seedAgyReplaysFromLoad } from "./replay";
 import { agyBinary } from "./readiness";
@@ -182,6 +182,12 @@ export class AgyReplayOnlyError extends Error {
 }
 
 export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult> {
+  return runAgyAttempt(opts, false);
+}
+
+// Each attempt owns its live buffer, stderr and MCP observations. The retry
+// reloads the conversation, but never reuses the failed child's token source.
+async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<AgyTurnResult> {
   const warmSession = opts.warmSession ?? (opts.keepAlive ? getDefaultAgyWarmSession() : undefined);
   const nowFn = (opts.mcpSelfHeal && opts.mcpSelfHeal.now) ? opts.mcpSelfHeal.now : Date.now;
   // #6386 (PR2) — Pre-turn controlled self-heal (max 1 rebuild/turn, backoff + circuit breaker).
@@ -198,6 +204,8 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
   });
   let pendingSession: string | undefined;
   let pendingText = "";
+  let heldTail = "";
+  let connecting = false;
   const turnStderrLines: string[] = [];
   let observedMcpHealth: AgyMcpHealthSummary | undefined;
   const emitMcpHealth = (sessionId: string, summary: AgyMcpHealthSummary, checkedAtMs: number) => {
@@ -216,6 +224,10 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
     turnRaw = await runGrokAcpTurn({
       ...opts,
       warmSession,
+      onPhase: phase => {
+        connecting = phase === "connecting";
+        opts.onPhase?.(phase);
+      },
       onStderr: (line) => {
         if (turnStderrLines.length < 64) turnStderrLines.push(line);
         opts.onStderr?.(line);
@@ -243,21 +255,34 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
     onPromptReady: (sessionId, replay) => {
       pendingSession = sessionId;
       pendingText = "";
-      seedAgyReplaysFromLoad(sessionId, replay);
+      heldTail = "";
+      if (replay && !agyProviderFailure(replay, 1)) seedAgyReplaysFromLoad(sessionId, replay);
     },
     onLiveUpdate: opts.onLiveUpdate && ((update) => {
       const content = update.content as { type?: string; text?: string } | undefined;
-      if (!pendingSession || update.sessionUpdate !== "agent_message_chunk" ||
+      if (update.sessionUpdate !== "agent_message_chunk" ||
           content?.type !== "text" || typeof content.text !== "string") {
         opts.onLiveUpdate?.(update);
         return;
       }
-      pendingText += content.text;
-      const text = agyLiveReplyStart(pendingText, pendingSession);
-      if (text === undefined || possibleAgyNotice(text)) return;
-      pendingSession = undefined;
-      pendingText = "";
-      opts.onLiveUpdate?.({ ...update, content: { ...content, text } });
+      let text = content.text;
+      if (pendingSession) {
+        pendingText += text;
+        const start = agyLiveReplyStart(pendingText, pendingSession);
+        if (start === undefined || possibleAgyNotice(start)) return;
+        pendingSession = undefined;
+        pendingText = "";
+        text = start;
+      }
+      // A warning can span chunks after normal output. Hold only the suspect
+      // suffix until the completed turn distinguishes a banner from prose.
+      const warning = text.indexOf("⚠");
+      if (heldTail || warning >= 0) {
+        const split = heldTail ? 0 : warning;
+        heldTail += text.slice(split);
+        text = text.slice(0, split);
+      }
+      if (text) opts.onLiveUpdate?.({ ...update, content: { ...content, text } });
     }),
     // 报错/日志里的运行时名必须是 antigravity：共用 ACP 客户端但不能共用文案，
     // 否则 agy 节点报错会写 "grok ACP ... ~/.grok/sessions/"（真机踩过）。
@@ -285,6 +310,11 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
       nowMs: nowFn(),
       warn: opts.warn,
     });
+    if (authRetry && (connecting || /\b(?:authenticate|authentication|unauthenticated|401)\b/i.test(String(err)))) {
+      if (opts.sessionId) clearAgySessionMcpHealth(opts.sessionId);
+      await warmSession?.invalidate("provider_auth_401");
+      throw new AgyProviderFailure("PROVIDER_AUTH_FAILED");
+    }
     throw err;
   }
   const { handshakeReplayText: _load, ...result } = turnRaw;
@@ -315,10 +345,18 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
   // 直到结束才能消歧的短回答（例如又答「好」），只补发一次。
   if (result.stopReason !== "cancelled") {
     const failure = agyProviderFailure(cleaned, result.state.toolCalls);
+    if (failure?.code === "PROVIDER_AUTH_FAILED") {
+      clearAgySessionMcpHealth(sessionId);
+      await warmSession?.invalidate("provider_auth_401");
+      if (!authRetry && !opts.shouldSuppressRetry?.()) {
+        return runAgyAttempt({ ...opts, warmSession, sessionId: sessionId || opts.sessionId }, true);
+      }
+    }
     if (failure) throw failure;
   }
-  if (pendingText && cleaned) {
-    opts.onLiveUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: cleaned } });
+  const remaining = pendingText ? cleaned : heldTail;
+  if (remaining) {
+    opts.onLiveUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: remaining } });
   }
   if (result.stopReason !== "cancelled") rememberAgyReply(cleaned, sessionId);
   return {

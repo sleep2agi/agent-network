@@ -1,7 +1,66 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { buildAcpInitParams, selectAuthMethod } from "../grok-build-acp/runtime";
-import { AGY_AUTH_METHOD_PREFERENCE } from "./runtime";
+import * as acp from "../grok-build-acp/runtime";
+import { AGY_AUTH_METHOD_PREFERENCE, createAgyWarmSessionManager, runAgyAcpTurn } from "./runtime";
+import { agyReplyHistorySizeForTests, forgetAgySession } from "./replay";
+
+describe("agy credential recovery", () => {
+  const sid = "auth-reload";
+  const banner = "⚠ UNAUTHENTICATED (code 401): Request is missing required authentication credential.";
+  afterEach(() => {
+    vi.restoreAllMocks();
+    forgetAgySession(sid);
+  });
+
+  function simulate(second: string | Error) {
+    const warmSession = createAgyWarmSessionManager();
+    const invalidate = vi.spyOn(warmSession, "invalidate");
+    const live: string[] = [];
+    const sessions: (string | undefined)[] = [];
+    const first = "working\n" + banner;
+    vi.spyOn(acp, "runGrokAcpTurn").mockImplementation(async opts => {
+      sessions.push(opts.sessionId);
+      if (sessions.length > 2) throw new Error("unexpected third attempt");
+      const retry = sessions.length === 2;
+      if (retry) {
+        expect(invalidate).toHaveBeenCalledWith("provider_auth_401");
+        expect(agyReplyHistorySizeForTests(sid)).toBe(0);
+        if (second instanceof Error) throw second;
+      }
+      opts.onPromptReady?.(sid, retry ? first : "");
+      const replyText = retry ? String(second) : first;
+      for (const text of retry ? [replyText] : ["working\n", banner.slice(0, 10), banner.slice(10)]) {
+        opts.onLiveUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+      }
+      return { sessionId: sid, replyText, stopReason: "end_turn", state: { replyText, toolCalls: retry ? 0 : 1 } } as Awaited<ReturnType<typeof acp.runGrokAcpTurn>>;
+    });
+    const turn = runAgyAcpTurn({ prompt: "go", warmSession,
+      onLiveUpdate: u => live.push((u.content as { text: string }).text) });
+    return { turn, sessions, invalidate, live };
+  }
+
+  it("reloads the returned session once without streaming or remembering the rejection", async () => {
+    const { turn, sessions, invalidate, live } = simulate("done");
+    expect((await turn).replyText).toBe("done");
+    expect(sessions).toEqual([undefined, sid]);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(live.join("")).toBe("working\ndone");
+    expect(agyReplyHistorySizeForTests(sid)).toBe(1);
+  });
+
+  for (const second of [banner, new Error("ACP authenticate failed")]) {
+    it(`evicts twice and reports a clean failure on ${second instanceof Error ? "handshake failure" : "another 401"}`, async () => {
+      const { turn, sessions, invalidate, live } = simulate(second);
+      await expect(turn).rejects.toMatchObject({ name: "AgyProviderFailure", code: "PROVIDER_AUTH_FAILED",
+        userReplyText: "[PROVIDER_AUTH_FAILED] 本轮未完成，请检查模型账号的登录状态和访问权限。" });
+      expect(sessions).toEqual([undefined, sid]);
+      expect(invalidate).toHaveBeenCalledTimes(2);
+      expect(live.join("")).toBe("working\n");
+      expect(agyReplyHistorySizeForTests(sid)).toBe(0);
+    });
+  }
+});
 
 // 这一层不 spawn：只守「agy 的启动参数与模型策略」这两处差异，真正的 ACP 回合在 CI/真机跑。
 const src = readFileSync(new URL("./runtime.ts", import.meta.url), "utf8");
