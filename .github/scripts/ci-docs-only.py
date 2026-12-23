@@ -92,6 +92,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test10-token-ratelimit": {"test10-token-ratelimit"},
     "qa-test6-networks": {"test6-networks"},
     "qa-test26-network-scope": {"test26-network-scope"},
+    "qa-test29-network-alias": {"test29-network-alias"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},

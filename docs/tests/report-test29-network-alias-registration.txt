@@ -1,0 +1,70 @@
+# test29-network-alias CI registration report (ANet #6482 / Refs #1532)
+Date: 2026-12-23
+PR: sleep2agi/agent-network#4507
+Base: origin/main 2e9db2b00b98b7a58a847d434b2962a9ea97ad9b
+Suite: tests/test29-network-alias (qa-test29-network-alias)
+Product runtime changes: 0 (no server/src, agent-node/src, agent-network, docs/architecture.md,
+scripts/test-inventory-baseline.json, tests/test745-*, or package.json edits)
+
+Summary of hardening (zero assertion relaxation):
+- Hardened tests/test29-network-alias/Dockerfile:
+  - Pinned base image digest to
+    oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4.
+  - Switched dependency install to `bun install --frozen-lockfile --ignore-scripts` and removed
+    unnecessary nodejs/npm apt packages in favor of a pure Bun + python3 offline image.
+  - Copied tests/lib and tests/test29-network-alias/run.sh and bound SOURCE_COMMIT + RUNSH_BLOB
+    build args into container ENV.
+- Hardened tests/test29-network-alias/run.sh (blob 44e4984c221ff6012ba5e49bdbe72036eccec240):
+  - Added top-of-script tests/lib/verify-l1-source.sh verification of SOURCE_COMMIT + RUNSH_BLOB.
+  - Replaced hardcoded /tmp/commhub-network-alias.db, /tmp/commhub-network-alias.log,
+    /tmp/register.json, and /tmp/report-*.txt with mktemp -d isolated HOME/COMMHUB_DB/log and
+    rc-preserving EXIT cleanup trap; replaced node JSON helper with python3.
+  - Preserved and strengthened all 18 security & coexistence assertions across 4 sections:
+    1. Auth & setup: unauthenticated GET /api/status HTTP 401; separate bootstrap admin; non-admin
+       owner_a (NET_A0 + NET_A) and owner_b (NET_B) verified user.role == "user".
+    2. Same-alias multi-network coexistence: bound `same-agent` node tokens minted and registered
+       concurrently across NET_A0, NET_A (same owner) and NET_B (cross tenant); per-network
+       GET /api/status strictly returns only that network's session (resume-a0 / resume-a /
+       resume-b) and exact network_id.
+    3. Same-alias cross-network task/inbox & identity guards: send_task to `same-agent` in NET_A
+       and NET_B stays strictly isolated per network (zero cross-net bleed, including same-owner
+       NET_A0 seeing neither task); #203 mismatched alias rejected on report_status
+       (`alias_identity_mismatch`) and get_inbox (`inbox_identity_mismatch`).
+    4. Cross-tenant 403/400 rejections on same-alias networks: owner_b rejected HTTP 403 on
+       GET /api/status?network_id=NET_A, GET /api/tasks?network_id=NET_A, and POST /api/task
+       (`access denied to requested network`), and HTTP 400 on POST /api/auth/node-token
+       (`no write access to this network`).
+
+Local positive, negative, and live mutation verification:
+- Positive run against live isolated Hub (2e9db2b00): 18 passed, 0 failed (rc=0).
+- Source-binding negative checks (tests/lib/verify-l1-source.sh):
+  - Malformed SOURCE_COMMIT="bad-sha" failed before Hub boot (rc=1).
+  - Mismatched RUNSH_BLOB="0000...0000" failed before Hub boot (rc=1).
+- Live 3-mutation verification against live Hub (temporary mutated copy in /tmp, zero repo edits):
+  - NET_B inbox isolation check flipped -> failed (leaked NET_A task caught).
+  - Mismatched alias get_inbox guard flipped -> failed (inbox_identity_mismatch caught).
+  - Cross-tenant POST /api/task 403 guard flipped -> failed (got 200, expected 403).
+  - Result: 15 passed, 3 failed (rc=1; 3/3 mutated invariants caught).
+
+Remote GitHub Actions Docker verification (--network none):
+- full-qa run 51459799147 / job 159022153677 ("Same-alias multi-network coexistence and isolation (Docker)"):
+  built tests/test29-network-alias/Dockerfile and executed
+  `docker run --rm --init --network none anet-qa-test29-network-alias`;
+  verified source_commit=c65b6be84786495a747871d88b46849ccff6ffa9
+  runsh_blob=44e4984c221ff6012ba5e49bdbe72036eccec240;
+  RESULT: 18 passed, 0 failed (~2.3s container runtime, 26s total job).
+
+CI registration and baselines:
+- Wired qa-test29-network-alias into .github/workflows/qa.yml (pull_request.paths + --init
+  --network none Docker job with SOURCE_COMMIT and RUNSH_BLOB) and .github/scripts/ci-docs-only.py.
+- Removed test29-network-alias from docs/test-suite-orphan-baseline.txt (48 -> 47, new=0).
+- Note: tests/test29-network-alias/Dockerfile was not listed in docs/bun-install-pin-baseline.txt
+  (unchanged).
+- CI gates verified clean: check-test-suite-registration.py (selftest 11/11; suites=383,
+  registered=314, exempt=22, orphans=47, baseline=47, new=0), ci-docs-only.py (selftest 45/45 +
+  verify 31 skippable / 3 matrix), check-workflow-structure.py (74 workflows / 158 jobs, 0 problems),
+  check-qa-paths-symmetry.py (pull_request=67), check-qa-trigger-coverage.py (170/170),
+  check-l1-paths-sync.py (92/92), check-l1-sha-binding.py (92/92), check-base-image-pin.py,
+  check-bun-install-pin.py, check-shell-rc-capture.py, check-home-path-baseline.py,
+  check-no-live-tokens.py, check-no-memory-slugs.py, check-action-pins.py (234/234),
+  check-doc-symbol-anchors.py, check-docs-integrity.py.
