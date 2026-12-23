@@ -8102,6 +8102,8 @@
   "server/src/inbox-endpoint-4987.test.ts::#4987 收件箱端点判定::① owner 代读 → scope=delegated（读自己 → self）": 1,
   "server/src/inbox-endpoint-4987.test.ts::#4987 收件箱端点判定::② at 输出 ISO-8601 UTC（带 Z）": 1,
   "server/src/inbox-endpoint-4987.test.ts::#4987 收件箱端点判定::③ 跨网络 owner 读别的网络 → 拒绝（同网络代读 / 读自己 → 放行）": 1,
+  "server/src/isolation-fixture-local-hub-http.test.ts::#4801 (#4063-A2) scripts/isolation-fixture local isolated Hub e2e::counter-example mutation: authorized ownerB in N1b slot fails loudly with raw JSON and still cleans up": 1,
+  "server/src/isolation-fixture-local-hub-http.test.ts::#4801 (#4063-A2) scripts/isolation-fixture local isolated Hub e2e::passes N1 / N2 / N4 and immediate revocation end-to-end with 100% EXIT cleanup": 1,
   "server/src/launched-by-cli-report-http.test.ts::launched_by_cli_version 从真上报走到 GET /api/nodes::schema 不吞这个键：落库 + /api/nodes 投影都看得见": 1,
   "server/src/launched-by-cli-report-http.test.ts::launched_by_cli_version 从真上报走到 GET /api/nodes::形状不对（超过 64 字符）只丢这一格，整份心跳照收": 1,
   "server/src/launched-by-cli-report-http.test.ts::launched_by_cli_version 从真上报走到 GET /api/nodes::没有这一格时投影是 null —— 不是 undefined 缺席，也不回退成占位版本": 1,
@@ -18974,6 +18976,8 @@
   "server/src/inbox-endpoint-4987.test.ts::#4987 收件箱端点判定::① owner 代读 → scope=delegated（读自己 → self）",
   "server/src/inbox-endpoint-4987.test.ts::#4987 收件箱端点判定::② at 输出 ISO-8601 UTC（带 Z）",
   "server/src/inbox-endpoint-4987.test.ts::#4987 收件箱端点判定::③ 跨网络 owner 读别的网络 → 拒绝（同网络代读 / 读自己 → 放行）",
+  "server/src/isolation-fixture-local-hub-http.test.ts::#4801 (#4063-A2) scripts/isolation-fixture local isolated Hub e2e::counter-example mutation: authorized ownerB in N1b slot fails loudly with raw JSON and still cleans up",
+  "server/src/isolation-fixture-local-hub-http.test.ts::#4801 (#4063-A2) scripts/isolation-fixture local isolated Hub e2e::passes N1 / N2 / N4 and immediate revocation end-to-end with 100% EXIT cleanup",
   "server/src/launched-by-cli-report-http.test.ts::launched_by_cli_version 从真上报走到 GET /api/nodes::schema 不吞这个键：落库 + /api/nodes 投影都看得见",
   "server/src/launched-by-cli-report-http.test.ts::launched_by_cli_version 从真上报走到 GET /api/nodes::形状不对（超过 64 字符）只丢这一格，整份心跳照收",
   "server/src/launched-by-cli-report-http.test.ts::launched_by_cli_version 从真上报走到 GET /api/nodes::没有这一格时投影是 null —— 不是 undefined 缺席，也不回退成占位版本",
@@ -21744,7 +21748,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "3d2508ce8790f3a8d21f45490e05e9bf1070ac4c",
+  "commit": "cf427c2a423ae505ea05cd899e92ba4b5be69ac4",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
