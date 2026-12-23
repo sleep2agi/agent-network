@@ -34,6 +34,7 @@ import { wantsAllTools } from "./tool-audience.js";
 import { assertNodeHealthy, degradedLayers } from "./node-health-guard.js";
 import { deleteNodeGrants, GRANT_CAPABILITIES, grantsWithinManaged, listNodeGrants, parseNodeGrants, replaceNodeGrants } from "./node-grants.js";
 import { adoptOrphanChildrenOfDeletedNode, auditDelegatedLifecycle, listNodeLifecycleAudit, resolveLifecycleCaller } from "./node-lifecycle-grants.js";
+import { listChildTokenInheritedUsage, observeLegacyChildInheritedUsage } from "./child-token-shadow-audit.js";
 import { canManageNodeSkills, createSkillHttp, enqueueNodeSkillInstall, enqueueNodeSkillUninstall, findSkillNetwork, getNodeSkillRequestStatus, getSkillDetailHttp, listSkillHubAudit, listSkillsHttp, listTeamSkillsForNetwork, patchSkillHttp, resolveNodeSkillTarget, reviewSkillCore } from "./skillhub.js";
 import { readReportedWorkdir, workdirProjection } from "./node-workdir.js";
 import { createSessionRequest, findFreshResult, findOpenRequest, getSessionRequest, ensureSessionRequestsTable } from "./opencode-session-requests.js";
@@ -5482,6 +5483,23 @@ return Bun.serve({
         tokens,
       }));
     }
+    // #5976 Phase 1 (Log-Only) — 网管只读迁移盘点接口：列出仍隐式继承创建人 owner/admin 角色的
+    // 存量 role='child' 节点令牌及其触达的 surface/action、hit_count 与建议迁移的 node_grants 能力。
+    // 严格鉴权：仅该网络 owner/admin 的人类令牌（utok_）或 Hub 管理员可读；ntok_ 与普通 member 一律 403。
+    const childAuditMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/child-token-audit$/);
+    if (childAuditMatch && req.method === "GET") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      const networkId = decodeURIComponent(childAuditMatch[1]);
+      const role = restCallerNetworkRole(restAuth, networkId);
+      if (!isAdmin && role !== "owner" && role !== "admin") {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
+      }
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 200) || 200, 1), 500);
+      const filterNodeId = url.searchParams.get("node_id")?.trim() || null;
+      const report = listChildTokenInheritedUsage({ networkId, nodeId: filterNodeId, limit });
+      return withCors(req, Response.json({ ok: true, ...report }));
+    }
 
     if (url.pathname === voiceModelsPath) {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
@@ -9862,6 +9880,16 @@ return Bun.serve({
       if (restAuth?.userId) {
         const role = restCallerNetworkRole(restAuth, effectiveNetId);
         isPrivileged = role === "admin" || role === "owner";
+        if (isPrivileged && restAuth.networkId && restAuth.tokenId) {
+          observeLegacyChildInheritedUsage({
+            tokenId: restAuth.tokenId,
+            networkId: effectiveNetId,
+            surface: "rest",
+            action: "GET /api/host-supervisors",
+            inheritedRole: role,
+            suggestedCapability: "node_lifecycle",
+          });
+        }
       } else {
         // Network-token caller (no user) — treat as privileged within its network
         isPrivileged = true;

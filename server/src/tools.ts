@@ -103,6 +103,7 @@ import {
   ValidationError,
 } from "./create-node-validate.js";
 import { deleteNodeGrants, grantLevelForTarget, hasAnyGrant } from "./node-grants.js";
+import { observeLegacyChildInheritedUsage } from "./child-token-shadow-audit.js";
 import { formatSecretRejection, recordNodeSkillAckAudit, reviewSkillCore, scanSkillContentForSecrets, SKILL_CONTENT_MAX_BYTES, SKILL_SLUG_RE } from "./skillhub.js";
 import {
   adoptOrphanChildrenOfDeletedNode,
@@ -518,6 +519,25 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   const callerNetworkRole = (netId: string | null | undefined): string | null =>
     getEffectiveNetworkRole(mcpAuthCtx, netId);
 
+  // #5976 Phase 1 (log-only): record legacy role='child' ntok_ invocations that succeed only via
+  // inherited creator owner/admin role (zero allow/deny behavior change).
+  const observeLegacyAdminMcp = (
+    netId: string | null | undefined,
+    action: string,
+    suggestedCapability: "schedules" | "board" | "rules" | "permissions" | "node_lifecycle" | "node_delete" | "no_grant_equivalent",
+    inheritedRoleOverride?: string | null,
+  ): void => {
+    if (!callerTokenIsNetwork || !callerTokenId || !netId) return;
+    observeLegacyChildInheritedUsage({
+      tokenId: callerTokenId,
+      networkId: netId,
+      surface: "mcp",
+      action,
+      inheritedRole: inheritedRoleOverride ?? callerNetworkRole(netId),
+      suggestedCapability,
+    });
+  };
+
   // If enforceNetworkId is set (ntok_), override any client-supplied
   // network_id. #517: for utok_ with no explicit network_id, fall back to
   // the user's single membership via the SAME singleNetworkId used by REST
@@ -651,6 +671,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         });
       }
       if (!canManageDepartments(netId)) return writeDeniedReply(netId, "write") as any;
+      observeLegacyAdminMcp(netId, `departments:${action}`, "no_grant_equivalent");
       const actor = { user_id: enforceUserId || "node", username: callerAlias || "agent" };
       if (action === "create") {
         if (!name) return deptReply({ ok: false, error: "invalid_department_name" });
@@ -4776,6 +4797,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           }],
         };
       }
+      if (isAllowedToChangeFlag("member", flags)) {
+        observeLegacyAdminMcp(effectiveNetId, "update_node_config:security_flag", "no_grant_equivalent", callerRole);
+      }
 
       const validationFail = validatePatch(model, flags, channels, node.runtime);
       if (validationFail) {
@@ -5213,7 +5237,20 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   const canReadNodeLogs = (nodeId: string, networkId: string): boolean => {
     if (!enforceUserId) return true;
     const role = callerNetworkRole(networkId);
-    if (role === "owner" || role === "admin") return true;
+    if (role === "owner" || role === "admin") {
+      if (callerTokenIsNetwork) {
+        const ownRow = nodeId.startsWith("session:")
+          ? null
+          : db.get<{ owner_user_id: string | null; created_by_grant_by: string | null }>(
+              "SELECT owner_user_id, created_by_grant_by FROM nodes WHERE node_id = ?1",
+              nodeId,
+            );
+        const isOwn = (!!ownRow?.owner_user_id && ownRow.owner_user_id === enforceUserId)
+          || (!!ownRow?.created_by_grant_by && ownRow.created_by_grant_by === enforceUserId);
+        if (!isOwn) observeLegacyAdminMcp(networkId, "read_node_logs", "no_grant_equivalent", role);
+      }
+      return true;
+    }
     if (nodeId.startsWith("session:")) return false;
     const row = db.get<{ owner_user_id: string | null; created_by_grant_by: string | null }>(
       "SELECT owner_user_id, created_by_grant_by FROM nodes WHERE node_id = ?1",
@@ -6079,6 +6116,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // Network-bound tokens get full telemetry within their bound network
       // (already gate-locked by enforceNetworkId path of resolveReadScope).
       const isPrivileged = callerRole === "admin" || callerRole === "owner" || (!enforceUserId);
+      if (scopedNetId && (callerRole === "admin" || callerRole === "owner")) {
+        observeLegacyAdminMcp(scopedNetId, "list_host_supervisors", "node_lifecycle", callerRole);
+      }
 
       // Scope first; batch immutable credential + heartbeat identity for both list entry points.
       let sql = `SELECT n.node_id, n.alias, n.hostname, n.network_id, n.owner_user_id,
@@ -8344,6 +8384,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (callerRole !== "owner") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "secret_owner_only", required_role: "owner", caller_role: callerRole }) }] };
       }
+      observeLegacyAdminMcp(effectiveNetId, "upsert_network_secret", "no_grant_equivalent", callerRole);
       try {
         const net = effectiveNetId || "default";
         const upserted = vaultUpsert(net, key, value);
@@ -8415,6 +8456,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (callerRole !== "admin" && callerRole !== "owner") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_provider", required_role: "admin", caller_role: callerRole }) }] };
       }
+      observeLegacyAdminMcp(effectiveNetId, "create_provider", "no_grant_equivalent", callerRole);
       try {
         _validateBaseUrl(vendor, base_url);
       } catch (e) {
@@ -8498,6 +8540,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (callerRole !== "admin" && callerRole !== "owner") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_provider", required_role: "admin", caller_role: callerRole }) }] };
       }
+      observeLegacyAdminMcp(effectiveNetId, "update_provider", "no_grant_equivalent", callerRole);
 
       // Empty patch — surface noop_no_changes (don't silently succeed)
       const patchKeys = Object.keys(patch || {});
@@ -8691,6 +8734,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (callerRole !== "admin" && callerRole !== "owner") {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_probe", required_role: "admin", caller_role: callerRole }) }] };
       }
+      observeLegacyAdminMcp(effectiveNetId, "probe_provider_model", "no_grant_equivalent", callerRole);
       // Resolve provider + model (network-scoped). Distinguish "not found"
       // from "disabled" so the dashboard can render the right error
       // (P1.5 dashboard编辑/停用 needs this to explain why probe rejected).
