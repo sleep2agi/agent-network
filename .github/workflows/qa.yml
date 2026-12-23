@@ -56,6 +56,7 @@ on:
       - 'tests/qa-daemon-lifecycle-e2e/**'
       - 'tests/qa-create-node-workdir/**'
       - 'tests/qa-rfc026-create-node/**'
+      - 'tests/test9-permissions/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -536,6 +537,26 @@ jobs:
 
       - name: Run qa-rfc026-create-node
         run: docker run --rm --init --network none anet-qa-rfc026-create-node
+
+  qa-test9-permissions:
+    name: Layer 4 permissions and quota (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test9-permissions"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test9-permissions
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test9-permissions/run.sh)" \
+            -t anet-qa-test9-permissions \
+            -f tests/test9-permissions/Dockerfile .
+
+      - name: Run qa-test9-permissions
+        run: docker run --rm --init --network none anet-qa-test9-permissions
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
