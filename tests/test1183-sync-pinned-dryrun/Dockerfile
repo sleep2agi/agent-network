@@ -7,6 +7,8 @@ RUN apt-get update \
 WORKDIR /repo
 COPY scripts/sync-pinned-versions.sh scripts/sync-pinned-versions.sh
 COPY agent-network/src/opencode-agent-node-pair.ts agent-network/src/opencode-agent-node-pair.ts
+COPY agent-network/bin/cli.ts agent-network/bin/cli.ts
+COPY tests/test766-bunx-preflight/run.sh tests/test766-bunx-preflight/run.sh
 COPY docs-site/docs/guide/runtimes.md docs-site/docs/guide/runtimes.md
 COPY docs-site/docs/en/guide/runtimes.md docs-site/docs/en/guide/runtimes.md
 # 🔴 这份 COPY 清单编码了 sync 脚本注册表的范围。

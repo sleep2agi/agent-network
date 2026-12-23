@@ -4,16 +4,17 @@ set -euo pipefail
 SCRIPT="scripts/sync-pinned-versions.sh"
 # The suite must always exercise a real version difference, including when the
 # release under test happens to be the version that was current when this gate
-# was introduced. Derive a syntactically valid next preview from each checked-
-# out pair literal instead of pinning a future release literal in the test.
-pair_versions() {
+# was introduced. The Hub release version comes from its package, since the
+# CLI's PINNED_SERVER_VERSION is a compatibility floor and can be much older.
+release_versions() {
   node - "$1" <<'NODE'
   const fs = require("node:fs");
   const source = fs.readFileSync("agent-network/src/opencode-agent-node-pair.ts", "utf8");
   const name = process.argv[2];
-  const literal = new RegExp(`${name}\\s*=\\s*"([^"]+)"`).exec(source);
-  if (!literal) throw new Error(`missing ${name} literal`);
-  const current = literal[1];
+  const current = name === "commhub-server"
+    ? require("./server/package.json").version
+    : new RegExp(`${name}\\s*=\\s*"([^"]+)"`).exec(source)?.[1];
+  if (!current) throw new Error(`missing ${name} version`);
   const preview = /^(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$/.exec(current);
   const stable = /^(\d+)\.(\d+)\.(\d+)$/.exec(current);
   if (!preview && !stable) throw new Error(`unexpected package version: ${current}`);
@@ -25,12 +26,13 @@ pair_versions() {
   }
 NODE
 }
-mapfile -t network_versions < <(pair_versions PAIRED_AGENT_NETWORK_VERSION)
+mapfile -t network_versions < <(release_versions PAIRED_AGENT_NETWORK_VERSION)
 NETWORK_CURRENT="${network_versions[0]}"
 TARGET="${network_versions[1]}"
-mapfile -t node_versions < <(pair_versions PAIRED_AGENT_NODE_VERSION)
+mapfile -t node_versions < <(release_versions PAIRED_AGENT_NODE_VERSION)
 NODE_CURRENT="${node_versions[0]}"
 NODE_TARGET="${node_versions[1]}"
+mapfile -t hub_versions < <(release_versions commhub-server)
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "PASS: $*"; }
@@ -84,6 +86,20 @@ grep -q 'dry-run 完成' "$node_same_out" \
   || fail "the derived agent-network preview must differ from the checked-out version"
 pass "same-version negative control proves the version-difference assertion is discriminating"
 pass "both release-pair registries own writable quoted literals"
+
+# The CLI and agent-node dry-runs never read the Hub package. Exercise its
+# manifest and both lockfile fields without changing the compatibility floor.
+hub_out="$(mktemp)"
+if ! bash "$SCRIPT" @sleep2agi/commhub-server "${hub_versions[1]}" >"$hub_out" 2>&1; then
+  cat "$hub_out" >&2
+  fail "the Hub version dry-run did not complete"
+fi
+[[ "$(grep -Fc "WOULD-WRITE ${hub_versions[0]} -> ${hub_versions[1]}" "$hub_out")" == 3 ]] \
+  || fail "the Hub manifest and both lockfile versions must advance together"
+grep -Fq 'WOULD-WRITE: agent-network/bin/cli.ts' "$hub_out" || fail "missing CLI Hub pin"
+grep -Fq 'WOULD-WRITE: tests/test766-bunx-preflight/run.sh' "$hub_out" || fail "missing bunx preflight pin"
+git diff --exit-code HEAD -- || fail "a release dry-run modified tracked files"
+pass "Hub version sync covers the package, lockfile and both pins without writing"
 
 # A compatibility alias with the right name but no quoted value must not be
 # accepted as a live target. Recreate the stale registration in a disposable
