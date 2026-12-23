@@ -877,20 +877,20 @@ describe("P1 ③ / ④b Hub orphan-child fail-closed guard", () => {
 
   // Test 6 (Item 1 & Item 2 real agent-node E2E):
   // Real Hub + real agent-node (OpenCode V2) where provider.env declares allowlist-colliding
-  // names (`LC_SECRET`, `HTTP_PROXY`, `COLORTERM`). Proves:
+  // names (`LC_SECRET`, `NO_COLOR`, `COLORTERM`). Proves:
   //   - `opencode serve` receives the real secrets (provider works),
   //   - `opencode-attach.sh` NEVER writes any of those secret values (all three omitted when
   //     absent from startup outer env, and never leaking secret values),
   //   - executing `opencode-attach.sh` from a DIRTY shell holding `PRIMARY_KEY` & colliding
   //     `COLORTERM` scrubs them via `exec /usr/bin/env -i`, preserves PID, keeps password
   //     out of `/proc/<pid>/cmdline`, and exports `ANET_OPENCODE_ATTACH_CLEAN=1`.
-  (process.platform === "linux" ? test : test.skip)("real agent-node V2 with provider.env = LC_SECRET / HTTP_PROXY / COLORTERM never leaks secrets to opencode-attach.sh or dirty-shell TUI", async () => {
+  (process.platform === "linux" ? test : test.skip)("real agent-node V2 with provider.env = LC_SECRET / NO_COLOR / COLORTERM never leaks secrets to opencode-attach.sh or dirty-shell TUI", async () => {
     const nodeId = uid("v2_collide");
     const h = { userId: owner, isNode: false, networkId: net };
     const nc = { ok: true as const, networkId: net, nodeId, alias: nodeId };
 
     const lcSecretVal = `sk_lc_secret_${randomBytes(12).toString("hex")}`;
-    const httpProxySecretVal = `http://key:${randomBytes(12).toString("hex")}@secret.proxy.local:8443`;
+    const noColorSecretVal = `sk_no_color_${randomBytes(12).toString("hex")}`;
     const colortermSecretVal = `sk_colorterm_${randomBytes(12).toString("hex")}`;
     const dirtyOuterPrimary = `sk_dirty_primary_${randomBytes(12).toString("hex")}`;
 
@@ -899,10 +899,10 @@ describe("P1 ③ / ④b Hub orphan-child fail-closed guard", () => {
       [nodeId, net, nodeId, owner, JSON.stringify({ secret_grants_capable: true, launcher_secrets_delegated: true })],
     );
     vaultUpsert(net, "LC_SECRET", lcSecretVal, undefined, { deliveryMode: "memory_only" });
-    vaultUpsert(net, "HTTP_PROXY", httpProxySecretVal, undefined, { deliveryMode: "memory_only" });
+    vaultUpsert(net, "NO_COLOR", noColorSecretVal, undefined, { deliveryMode: "memory_only" });
     vaultUpsert(net, "COLORTERM", colortermSecretVal);
     expect((createSecretGrants(h, { vault_key: "LC_SECRET", delivery_mode: "memory_only", targets: [{ target_type: "node", target_id: nodeId }] }) as any).ok).toBe(true);
-    expect((createSecretGrants(h, { vault_key: "HTTP_PROXY", delivery_mode: "memory_only", targets: [{ target_type: "node", target_id: nodeId }] }) as any).ok).toBe(true);
+    expect((createSecretGrants(h, { vault_key: "NO_COLOR", delivery_mode: "memory_only", targets: [{ target_type: "node", target_id: nodeId }] }) as any).ok).toBe(true);
     expect((createSecretGrants(h, { vault_key: "COLORTERM", targets: [{ target_type: "node", target_id: nodeId }] }) as any).ok).toBe(true);
 
     const userRoot = `/run/user/${process.getuid!()}`;
@@ -950,7 +950,7 @@ if (args.includes("--server")) {
       providers: {
         collide: {
           package: "@opencode/ai/providers/openai-compatible",
-          env: ["LC_SECRET", "HTTP_PROXY", "COLORTERM"],
+          env: ["LC_SECRET", "NO_COLOR", "COLORTERM"],
           settings: { baseURL: "http://127.0.0.1:19999/v1" },
           models: { m1: {} },
         },
@@ -1012,7 +1012,7 @@ if (args.includes("--server")) {
       opencodeGeneration: "v2",
       model: "collide/m1",
       flags: { opencodeUnsafeTools: true },
-      env: { LC_SECRET: {}, HTTP_PROXY: {}, COLORTERM: {} },
+      env: { LC_SECRET: {}, NO_COLOR: {}, COLORTERM: {} },
     }), { mode: 0o600 });
 
     const healthFile = join(nodeDir, "opencode-launch-health.json");
@@ -1062,19 +1062,19 @@ if (args.includes("--server")) {
       // Verify `serve` DOES have all 3 provider credentials so the provider works
       const serveEnvRaw = readFileSync(`/proc/${servePid}/environ`, "utf8");
       expect(serveEnvRaw).toContain(`LC_SECRET=${lcSecretVal}`);
-      expect(serveEnvRaw).toContain(`HTTP_PROXY=${httpProxySecretVal}`);
+      expect(serveEnvRaw).toContain(`NO_COLOR=${noColorSecretVal}`);
       expect(serveEnvRaw).toContain(`COLORTERM=${colortermSecretVal}`);
 
       // Verify `opencode-attach.sh` on disk has ZERO of the 3 secret values (COLORTERM had no outer value -> omitted)
       const scriptText = readFileSync(attachScript, "utf8");
       expect(scriptText).not.toContain(lcSecretVal);
-      expect(scriptText).not.toContain(httpProxySecretVal);
+      expect(scriptText).not.toContain(noColorSecretVal);
       expect(scriptText).not.toContain(colortermSecretVal);
       expect(scriptText).not.toContain("LC_SECRET");
-      expect(scriptText).not.toContain("HTTP_PROXY");
+      expect(scriptText).not.toContain("NO_COLOR");
       expect(scriptText).not.toContain("COLORTERM");
 
-      // Execute `opencode-attach.sh` from a DIRTY shell holding PRIMARY_KEY + secret COLORTERM/LC_SECRET/HTTP_PROXY
+      // Execute `opencode-attach.sh` from a DIRTY shell holding PRIMARY_KEY + secret COLORTERM/LC_SECRET/NO_COLOR
       const tuiProc = spawn("bash", [attachScript], {
         stdio: "ignore",
         env: {
@@ -1083,7 +1083,7 @@ if (args.includes("--server")) {
           TMUX_PANE: "%77",
           PRIMARY_KEY: dirtyOuterPrimary,
           LC_SECRET: lcSecretVal,
-          HTTP_PROXY: httpProxySecretVal,
+          NO_COLOR: noColorSecretVal,
           COLORTERM: colortermSecretVal,
         },
       });
@@ -1114,7 +1114,7 @@ if (args.includes("--server")) {
       const tuiEnvRaw = readFileSync(`/proc/${tuiProc.pid!}/environ`, "utf8");
       expect(tuiEnvRaw).not.toContain(dirtyOuterPrimary);
       expect(tuiEnvRaw).not.toContain(lcSecretVal);
-      expect(tuiEnvRaw).not.toContain(httpProxySecretVal);
+      expect(tuiEnvRaw).not.toContain(noColorSecretVal);
       expect(tuiEnvRaw).not.toContain(colortermSecretVal);
       expect(tuiEnvRaw).not.toContain("COLORTERM=");
       expect(tuiEnvRaw).toContain("ANET_OPENCODE_ATTACH_CLEAN=1");
