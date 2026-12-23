@@ -6,6 +6,19 @@ import { agyProviderFailure, possibleAgyNotice } from "./provider-notice";
 const quota = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h51m22s.";
 
 describe("Antigravity provider failure banners", () => {
+  test("Google credential notices must be standalone or terminate a tool turn", () => {
+    const auth = "⚠ UNAUTHENTICATED (code 401): Request is missing required authentication credential.";
+    const full = auth + " Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.";
+    for (const calls of [0, 2]) {
+      expect(agyProviderFailure(full, calls)?.code).toBe("PROVIDER_AUTH_FAILED");
+      for (const text of ["HTTP 401 means unauthorized", auth.slice(2), "Example: " + auth,
+        "```text\n" + auth + "\n```", "~~~\n" + auth, auth + "\nExplanation"]) {
+        expect(agyProviderFailure(text, calls)).toBeUndefined();
+      }
+    }
+    expect(agyProviderFailure("partial\n" + auth + "..", 1)?.code).toBe("PROVIDER_AUTH_FAILED");
+    expect(agyProviderFailure("partial\n" + full, 0)).toBeUndefined();
+  });
   test("end_turn without work preserves a safe reset interval and never replays a rejected prompt", () => {
     const failure = agyProviderFailure("\n" + quota + "\n", 0);
     expect(failure?.code).toBe("PROVIDER_QUOTA_EXHAUSTED");

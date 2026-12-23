@@ -1,5 +1,23 @@
 // Some agy versions report a provider rejection as an ordinary ACP end_turn.
-// Require a complete standalone notice. Never scan the body of a real answer.
+// Only Google's specific credential banner may also terminate a tool turn.
+const GOOGLE_AUTH = /(?:^|\n)⚠\uFE0F? *UNAUTHENTICATED \(code 401\): Request is missing required authentication credential(?:\.{1,3}|…)?(?:\s+Expected OAuth 2 access token(?:, login cookie or other valid authentication credential)?\.{0,3})?(?:\s+See https:\/\/developers\.google\.com\/\S+)?$/u;
+
+function googleAuthNotice(text: string, toolCalls: number): boolean {
+  const match = GOOGLE_AUTH.exec(text.trimEnd());
+  if (!match) return false;
+  const before = text.slice(0, match.index);
+  if (!before.trim()) return true;
+  if (!toolCalls) return false;
+  // A truncated fenced example can also end with the exact diagnostic.
+  let fence = "";
+  for (const line of before.split("\n")) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (!marker) continue;
+    if (!fence) fence = marker;
+    else if (marker.startsWith(fence) && line.trim() === marker) fence = "";
+  }
+  return !fence;
+}
 const PREFIXES = ["individual quota reached", "quota reached", "quota exceeded", "rate limit exceeded"];
 const MAX_NOTICE = 384;
 
@@ -27,6 +45,7 @@ export class AgyProviderFailure extends Error {
 }
 
 export function agyProviderFailure(text: string, toolCalls: number): AgyProviderFailure | undefined {
+  if (googleAuthNotice(text, toolCalls)) return new AgyProviderFailure("PROVIDER_AUTH_FAILED");
   if (toolCalls !== 0 || !possibleAgyNotice(text)) return;
   const line = text.trim().replace(/\s+/gu, " ");
   const notice = line.replace(/^⚠\uFE0F?\s*/u, "");
