@@ -252,6 +252,8 @@ export function handleNodeCallQueue(input: {
   callerNetworkRole: (networkId: string) => string | null;
   nowMs?: number;
 }): Response {
+  if (!input.auth) return Response.json({ ok: false, error: "auth_required" }, { status: 401 });
+
   const nowMs = input.nowMs ?? Date.now();
   const sinceMs = parseSinceParam(input.sinceParam, nowMs);
   if (sinceMs === null) return Response.json({ ok: false, error: "invalid_since" }, { status: 400 });
@@ -264,12 +266,15 @@ export function handleNodeCallQueue(input: {
   const networkId = node.network_id;
   const nodeAlias = (node.alias && node.alias.trim()) || node.node_name || node.node_id;
 
-  let policy: VisibilityPolicy = { kind: "full" };
-  if (input.auth?.networkId) {
+  let policy: VisibilityPolicy = { kind: "none" };
+  if (input.auth.networkId) {
     if (input.auth.networkId !== networkId) return Response.json({ ok: false, error: "access_denied" }, { status: 403 });
     const caller = resolveNodeCaller(input.auth.tokenId);
-    if (caller.ok && caller.kind === "node" && caller.nodeId !== node.node_id) policy = { kind: "peer_node", nodeId: caller.nodeId };
-  } else if (input.auth) {
+    if (!caller.ok || caller.kind !== "node" || caller.networkId !== networkId) {
+      return Response.json({ ok: false, error: "access_denied" }, { status: 403 });
+    }
+    policy = caller.nodeId === node.node_id ? { kind: "full" } : { kind: "peer_node", nodeId: caller.nodeId };
+  } else {
     const role = input.callerNetworkRole(networkId);
     if (!input.isAdmin && !role) return Response.json({ ok: false, error: "access_denied" }, { status: 403 });
     const restricted = !input.isAdmin && isAgentRestricted(input.auth.userId, networkId);
@@ -277,13 +282,13 @@ export function handleNodeCallQueue(input: {
       return Response.json({ ok: false, error: "access_denied" }, { status: 403 });
     }
     const fullAccess = input.isAdmin || role === "owner" || role === "admin" || (!!node.owner_user_id && node.owner_user_id === input.auth.userId);
-    if (!fullAccess) {
-      if (usernameIsAgentAlias(networkId, input.auth.username)) {
-        policy = { kind: "none" };
-      } else {
-        const vis = restricted ? visibleAgents(input.auth.userId, networkId) : null;
-        policy = { kind: "human_scoped", username: input.auth.username, restricted, visibleNodeIds: new Set(vis?.nodeIds ?? []), visibleAliases: new Set(vis?.aliases ?? []) };
-      }
+    if (fullAccess) {
+      policy = { kind: "full" };
+    } else if (usernameIsAgentAlias(networkId, input.auth.username)) {
+      policy = { kind: "none" };
+    } else {
+      const vis = restricted ? visibleAgents(input.auth.userId, networkId) : null;
+      policy = { kind: "human_scoped", username: input.auth.username, restricted, visibleNodeIds: new Set(vis?.nodeIds ?? []), visibleAliases: new Set(vis?.aliases ?? []) };
     }
   }
 
@@ -293,19 +298,31 @@ export function handleNodeCallQueue(input: {
   const outTermRows = db.all<RawTaskRow>(q.outboundTerminal.sql, ...q.outboundTerminal.params);
   const ownedParents = policy.kind === "human_scoped" ? buildHumanParentOwnershipMap(networkId, [...openRows, ...inTermRows, ...outTermRows], policy.username) : new Set<string>();
 
+  const allInboundQueued: RawTaskRow[] = [];
   const inboundWorking: RawTaskRow[] = [], inboundQueued: RawTaskRow[] = [], outboundActive: RawTaskRow[] = [];
   for (const row of openRows) {
     const isIn = row.to_node_id === node.node_id;
     const isOut = !isIn && row.from_node_id === node.node_id && row.to_node_id !== node.node_id;
     if (!isIn && !isOut) continue;
-    if (!canCallerSeeRow(row, isIn ? "inbound" : "outbound", policy, ownedParents)) continue;
     if (isIn) {
       const consumed = row.consumed_at ?? getTaskStageMemoryEntry(networkId, row.task_id)?.consumedAt ?? null;
-      (consumed !== null || row.status === "running" ? inboundWorking : inboundQueued).push(row);
-    } else outboundActive.push(row);
+      const isWorking = consumed !== null || row.status === "running";
+      if (!isWorking) allInboundQueued.push(row);
+      if (!canCallerSeeRow(row, "inbound", policy, ownedParents)) continue;
+      (isWorking ? inboundWorking : inboundQueued).push(row);
+    } else {
+      if (!canCallerSeeRow(row, "outbound", policy, ownedParents)) continue;
+      outboundActive.push(row);
+    }
   }
+  const byQueueOrder = (a: RawTaskRow, b: RawTaskRow) =>
+    priorityRank(a.priority) - priorityRank(b.priority) || parseDbTimestampMs(a.created_at) - parseDbTimestampMs(b.created_at) || a.task_id.localeCompare(b.task_id);
+  allInboundQueued.sort(byQueueOrder);
+  const physicalQueuePos = new Map<string, number>();
+  allInboundQueued.forEach((r, i) => physicalQueuePos.set(r.task_id, i + 1));
+
   inboundWorking.sort((a, b) => parseDbTimestampMs(a.created_at) - parseDbTimestampMs(b.created_at) || a.task_id.localeCompare(b.task_id));
-  inboundQueued.sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority) || parseDbTimestampMs(a.created_at) - parseDbTimestampMs(b.created_at) || a.task_id.localeCompare(b.task_id));
+  inboundQueued.sort(byQueueOrder);
   outboundActive.sort((a, b) => parseDbTimestampMs(b.created_at) - parseDbTimestampMs(a.created_at) || a.task_id.localeCompare(b.task_id));
 
   const termPool: Array<{ row: RawTaskRow; dir: CallQueueDirection; sortMs: number }> = [];
@@ -336,7 +353,7 @@ export function handleNodeCallQueue(input: {
     },
     items: [
       ...inboundWorking.map((r) => projectRow(r, "inbound", node.node_id, nodeAlias, networkId, null)),
-      ...inboundQueued.map((r, i) => projectRow(r, "inbound", node.node_id, nodeAlias, networkId, i + 1)),
+      ...inboundQueued.map((r) => projectRow(r, "inbound", node.node_id, nodeAlias, networkId, physicalQueuePos.get(r.task_id) ?? null)),
       ...outboundActive.map((r) => projectRow(r, "outbound", node.node_id, nodeAlias, networkId, null)),
       ...recentTerm.map((t) => projectRow(t.row, t.dir, node.node_id, nodeAlias, networkId, null)),
     ],

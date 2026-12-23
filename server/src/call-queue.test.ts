@@ -35,11 +35,15 @@ let nodeBId = "";
 let nodeBAlias = "";
 
 let nodeOtherNetToken = "";
+let sameNetDaemonToken = "";
+let sameNetUnboundNodeToken = "";
 
-async function api(token: string, method: string, path: string) {
+async function api(token: string | null, method: string, path: string) {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(`${base}${path}`, {
     method,
-    headers: { Authorization: `Bearer ${token}` },
+    headers,
   });
   const text = await res.text();
   let body: any = null;
@@ -114,6 +118,14 @@ beforeAll(async () => {
   const ntOther = authMod.createNetworkTokenForNode(uid(`cq_ownerB_${stamp}`), netB, `other_${stamp}`, otherNodeId);
   expect(ntOther.ok).toBe(true);
   nodeOtherNetToken = ntOther.token!;
+
+  // Same-network daemon / shared network token (non-node token) & unbound/unregistered ntok_
+  const sharedNetTok = authMod.createToken(ownerAId, `daemon_shared_${stamp}`, netA);
+  expect(sharedNetTok.ok).toBe(true);
+  sameNetDaemonToken = sharedNetTok.token!;
+  const unboundNodeTok = authMod.createNetworkTokenForNode(ownerAId, netA, `ghost_unbound_${stamp}`);
+  expect(unboundNodeTok.ok).toBe(true);
+  sameNetUnboundNodeToken = unboundNodeTok.token!;
 
   // Grant memG visibility to both nodeA and nodeB
   const grantRes = replaceAgentGrants({
@@ -327,13 +339,15 @@ describe("#6645 GET /api/nodes/:nodeId/call-queue HTTP & privacy contract", () =
     expect(memRes.text).not.toContain("机密并购底价");
     expect(memRes.text).not.toContain("Owner 高优插队私密任务");
     expect(memRes.text).not.toContain("Owner 外派机密子单");
-    const memIds = new Set(memRes.body.items.map((it: any) => it.task_id));
-    expect(memIds.has(tQueuedNormal)).toBe(true);
-    expect(memIds.has(tOutMem)).toBe(true);
-    expect(memIds.has(`t_done_0_${stamp}`)).toBe(true);
-    expect(memIds.has(tOwnerWorking)).toBe(false);
-    expect(memIds.has(tQueuedHigh)).toBe(false);
-    expect(memIds.has(tOutOwner)).toBe(false);
+    const memById = new Map<string, any>(memRes.body.items.map((it: any) => [it.task_id, it]));
+    expect(memById.has(tQueuedNormal)).toBe(true);
+    expect(memById.has(tOutMem)).toBe(true);
+    expect(memById.has(`t_done_0_${stamp}`)).toBe(true);
+    expect(memById.has(tOwnerWorking)).toBe(false);
+    expect(memById.has(tQueuedHigh)).toBe(false);
+    expect(memById.has(tOutOwner)).toBe(false);
+    // Physical queue_position reflects true queue order behind Owner's hidden high-priority task (2, not 1)
+    expect(memById.get(tQueuedNormal).queue_position).toBe(2);
     expect(memRes.body.summary).toEqual({
       active_count: 1,
       working_count: 0,
@@ -349,7 +363,35 @@ describe("#6645 GET /api/nodes/:nodeId/call-queue HTTP & privacy contract", () =
     const badSince = await api(ownerAToken, "GET", `/api/nodes/${encodeURIComponent(nodeAId)}/call-queue?since=bad-date`);
     expect(badSince.status).toBe(400);
 
-    // ── D. Auth denials: ungranted member (403), cross-network user (403), cross-network node token (403), missing node (404) ──
+    // ── D. Auth denials (fail-closed): missing auth (401), same-network daemon/unbound token (403), ungranted member (403), cross-network user/node (403), missing node (404) ──
+    const noAuthHttp = await api(null, "GET", `/api/nodes/${encodeURIComponent(nodeAId)}/call-queue`);
+    expect(noAuthHttp.status).toBe(401);
+    expect(noAuthHttp.text).not.toContain("机密并购底价");
+    expect(noAuthHttp.text).not.toContain(tOwnerWorking);
+
+    const { handleNodeCallQueue } = await import("./call-queue.js");
+    const noAuthDirect = handleNodeCallQueue({
+      nodeId: nodeAId,
+      sinceParam: null,
+      auth: null,
+      isAdmin: true,
+      callerNetworkRole: () => "owner",
+    });
+    expect(noAuthDirect.status).toBe(401);
+    expect((await noAuthDirect.json())?.error).toBe("auth_required");
+
+    const daemonNetRes = await api(sameNetDaemonToken, "GET", `/api/nodes/${encodeURIComponent(nodeAId)}/call-queue`);
+    expect(daemonNetRes.status).toBe(403);
+    expect(daemonNetRes.body?.error).toBe("access_denied");
+    expect(daemonNetRes.text).not.toContain("机密并购底价");
+    expect(daemonNetRes.text).not.toContain(tOwnerWorking);
+
+    const unboundNodeRes = await api(sameNetUnboundNodeToken, "GET", `/api/nodes/${encodeURIComponent(nodeAId)}/call-queue`);
+    expect(unboundNodeRes.status).toBe(403);
+    expect(unboundNodeRes.body?.error).toBe("access_denied");
+    expect(unboundNodeRes.text).not.toContain("机密并购底价");
+    expect(unboundNodeRes.text).not.toContain(tOwnerWorking);
+
     expect((await api(memberNoneToken, "GET", `/api/nodes/${encodeURIComponent(nodeAId)}/call-queue`)).status).toBe(403);
     expect((await api(ownerBToken, "GET", `/api/nodes/${encodeURIComponent(nodeAId)}/call-queue`)).status).toBe(403);
     expect((await api(nodeOtherNetToken, "GET", `/api/nodes/${encodeURIComponent(nodeAId)}/call-queue`)).status).toBe(403);
@@ -394,7 +436,7 @@ describe("#6645 GET /api/nodes/:nodeId/call-queue HTTP & privacy contract", () =
       const resp = handleNodeCallQueue({
         nodeId: nodeAId,
         sinceParam: null,
-        auth: null,
+        auth: { userId: "admin_bench", networkId: null, username: ownerAUsername, tokenId: null },
         isAdmin: true,
         callerNetworkRole: () => "owner",
       });
