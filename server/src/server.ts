@@ -134,6 +134,7 @@ import {
   type CodexLoginState,
 } from "./codex-login.js";
 import { projectCodexCatalog, sanitizeCodexModelSource, type CodexModelSourceSnapshot } from "./codex-catalog.js";
+import { handleNodeCallQueue } from "./call-queue.js";
 import {
   clampGrokLoginWaitMs,
   enqueueGrokLoginRequest,
@@ -4816,6 +4817,19 @@ return Bun.serve({
       db.run("UPDATE nodes SET permission_mode = ?1 WHERE node_id = ?2", [mode, node.node_id]);
       logAudit(restAuth.userId, restAuth.username, "node_permission_mode_changed", "node", node.node_id, JSON.stringify({ from: previous, to: mode, ...permissionManagementAudit(permissionCaller) }), getClientIP(req), node.network_id);
       return withCors(req, Response.json({ ok: true, node_id: node.node_id, permission_mode: mode, previous }));
+    }
+    // #6645 — 通话任务队列轻量只读接口：GET /api/nodes/:nodeId/call-queue
+    const nodeCallQueueMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/call-queue$/);
+    if (nodeCallQueueMatch && req.method === "GET") {
+      let nodeRef: string;
+      try { nodeRef = decodeURIComponent(nodeCallQueueMatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400 })); }
+      return withCors(req, handleNodeCallQueue({
+        nodeId: nodeRef,
+        sinceParam: url.searchParams.get("since"),
+        auth: restAuth ? { userId: restAuth.userId, networkId: restAuth.networkId, username: restAuth.username, tokenId: restAuth.tokenId } : null,
+        isAdmin,
+        callerNetworkRole: (networkId) => (restAuth ? restCallerNetworkRole(restAuth, networkId) : null),
+      }));
     }
     // 2026-10-31 —— **读侧：这个节点当前用的是哪个 provider / 模型**（#3145 的数据面）。
     // 写侧（切哪个）已有 requestProviderApplication（MCP），但客户端要"显示当前"，需要一个 REST 读口，
