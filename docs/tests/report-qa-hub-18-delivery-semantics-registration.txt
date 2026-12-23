@@ -1,0 +1,70 @@
+# qa-hub-18-delivery-semantics CI registration report (ANet #6482 / Refs #1532)
+Date: 2026-12-23
+PR: sleep2agi/agent-network#4509
+Base: origin/main ebae3707d056e1f8680ea52acff964cd6e3335cc
+Suite: tests/qa-hub-18-delivery-semantics (qa-hub-18-delivery-semantics)
+Product runtime changes: 0 (no server/src, agent-node/src, agent-network, docs-site, or package.json edits)
+
+Summary of hardening (zero assertion relaxation):
+- Hardened tests/qa-hub-18-delivery-semantics/Dockerfile:
+  - Replaced floating node:20-slim + unpinned `curl -fsSL https://bun.sh/install | bash` with
+    pinned oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4.
+  - Switched dependency install to `bun install --frozen-lockfile --ignore-scripts`.
+  - Copied tests/lib and tests/qa-hub-18-delivery-semantics/run.sh and bound SOURCE_COMMIT +
+    RUNSH_BLOB build args into container ENV.
+- Hardened tests/qa-hub-18-delivery-semantics/run.sh (blob c6c848ba811433e1a9ac6f4ced14f1d9a5615f09):
+  - Added top-of-script tests/lib/verify-l1-source.sh verification of SOURCE_COMMIT + RUNSH_BLOB.
+  - Replaced hardcoded /tmp/anethome, /tmp/commhub-qa18.db, /tmp/hub.log, /tmp/rest-*.json, and
+    source-tree report path /app/docs/tests/... with mktemp -d isolated HOME/COMMHUB_DB/log/report
+    and rc-preserving EXIT cleanup trap.
+  - Removed all jq `//` default fallbacks in assertion paths and verified all 17 delivery,
+    lifecycle, and ownership assertions:
+    - Unauthenticated POST /api/task HTTP 401; non-admin outsider registration.
+    - REST POST /api/task missing alias HTTP 404 `alias_not_found` (queued=false); MCP send_task
+      missing alias `alias_not_found` (queued=false).
+    - REST POST /api/task offline alias HTTP 202 `alias_offline` (queued=true, task_id==message_id,
+      status=delivered); MCP send_task offline alias `alias_offline` (queued=true, status=delivered).
+    - MCP send_message missing alias `alias_not_found` (queued=false) and offline alias
+      `alias_offline` (queued=true, present in agent-offline inbox).
+    - MCP send_reply missing task `reply_task_not_found` (reply_queued=false).
+    - Cross-network POST /api/task HTTP 403 (`access denied to requested network`).
+    - Wrong-recipient node send_reply rejected `reply_task_not_owned` (reply_queued=false).
+    - Cross-network node send_reply rejected `reply_task_not_found` (reply_queued=false).
+    - Owner recipient first send_reply applied (`result="first"`), second send_reply rejected
+      `reply_task_terminal` (`task_status="replied"`, `reply_queued=false`) without overwriting
+      the original result.
+
+Local positive, negative, and live mutation verification:
+- Positive run against live isolated Hub (ebae3707d): 17 passed, 0 failed (rc=0).
+- Source-binding negative checks (tests/lib/verify-l1-source.sh):
+  - Malformed SOURCE_COMMIT="bad-sha" failed before Hub boot (rc=1).
+  - Mismatched RUNSH_BLOB="0000...0000" failed before Hub boot (rc=1).
+- Live 3-mutation verification against live Hub (temporary mutated copy in /tmp, zero repo edits):
+  - Cross-network POST /api/task 403 guard flipped -> failed (got 200, expected 403).
+  - Wrong-recipient send_reply guard flipped -> failed (reply_task_not_owned caught).
+  - Terminal send_reply guard flipped -> failed (reply_task_terminal caught).
+  - Result: 14 passed, 3 failed (rc=1; 3/3 mutated invariants caught).
+
+Remote GitHub Actions Docker verification (--network none):
+- full-qa run 51463526833 / job 159036018657 ("Hub delivery semantics and task reply ownership (Docker)"):
+  built tests/qa-hub-18-delivery-semantics/Dockerfile and executed
+  `docker run --rm --init --network none anet-qa-hub-18-delivery-semantics`;
+  verified source_commit=bdd36845da2982e134bbc6c23aae2b2449d00774
+  runsh_blob=c6c848ba811433e1a9ac6f4ced14f1d9a5615f09;
+  RESULT: 17 passed, 0 failed (~1.8s container runtime, 21s total job).
+
+CI registration and baselines:
+- Wired qa-hub-18-delivery-semantics into .github/workflows/qa.yml (pull_request.paths + --init
+  --network none Docker job with SOURCE_COMMIT and RUNSH_BLOB) and .github/scripts/ci-docs-only.py.
+- Removed qa-hub-18-delivery-semantics from docs/test-suite-orphan-baseline.txt (47 -> 46, new=0).
+- Removed tests/qa-hub-18-delivery-semantics/Dockerfile from docs/bun-install-pin-baseline.txt
+  (35 -> 34).
+- CI gates verified clean: check-test-suite-registration.py (selftest 11/11; suites=383,
+  registered=315, exempt=22, orphans=46, baseline=46, new=0), ci-docs-only.py (selftest 45/45 +
+  verify 32 skippable / 3 matrix), check-workflow-structure.py (74 workflows / 159 jobs, 0 problems),
+  check-qa-paths-symmetry.py (pull_request=68), check-qa-trigger-coverage.py (171/171),
+  check-l1-paths-sync.py (92/92), check-l1-sha-binding.py (92/92), check-base-image-pin.py,
+  check-bun-install-pin.py (34 baseline, 0 new), check-shell-rc-capture.py,
+  check-jq-default-operator.py (0 fail-open), check-home-path-baseline.py,
+  check-no-live-tokens.py, check-no-memory-slugs.py, check-action-pins.py (235/235),
+  check-doc-symbol-anchors.py, check-docs-integrity.py.
