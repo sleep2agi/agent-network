@@ -242,7 +242,8 @@ function validateMp3Response(b: Buffer, key: string, limit: number): { audio: st
 
 function mapDoubaoTtsError(errorCode: string): SpeechError {
   if (/^(?:429|45000292)/.test(errorCode)) return new SpeechError("rate_limited", 429);
-  if (/^(?:401|403)/.test(errorCode) || errorCode === "45000010") return new SpeechError("provider_auth", 502);
+  if (/^401/.test(errorCode) || errorCode === "45000010") return new SpeechError("provider_auth", 502);
+  if (/^403/.test(errorCode) || errorCode === "45000030") return new SpeechError("provider_not_enabled", 502);
   return new SpeechError("provider_failed", 502);
 }
 
@@ -330,7 +331,8 @@ async function runDoubaoTts(
         DOUBAO_RESOURCE_FALLBACK_CODES.has(res.apiStatus ?? "")
       );
       if (canRetry) continue;
-      if (res.status === 401 || res.status === 403) throw new SpeechError("provider_auth", 502);
+      if (res.status === 401 || res.apiStatus === "45000010") throw new SpeechError("provider_auth", 502);
+      if (res.status === 403 || res.apiStatus === "45000030") throw new SpeechError("provider_not_enabled", 502);
       throw new SpeechError("provider_failed", 502);
     }
     if (res.data.length > MAX_TTS_BYTES) throw new SpeechError("invalid_response", 502);
