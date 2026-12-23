@@ -448,6 +448,7 @@ import {
   resolveLauncherSecretHandshake,
   type HotSecretController,
 } from "./runtime/hot-secrets.js";
+import { createCodexHotReloadGuard } from "./runtime/codex-app-server/hot-reload-guard";
 import { createCodexSessionManager } from "./runtime/codex-app-server/session-manager";
 import { closeCodexAppServerRuntime, terminateOwnedCodexChild } from "./runtime/codex-app-server/shutdown";
 import { buildGrokChildEnv } from "./runtime/grok-child-env";
@@ -2072,6 +2073,7 @@ let codexHealthMonitor: ReturnType<typeof createCodexHealthMonitor> | null = nul
 // #461 —— app-server 看门狗(下面健康探针那段创建);进程退出 / ws 断开时提前叫醒它。
 let codexAppServerWatchdog: ReturnType<typeof createAppServerWatchdog> | null = null;
 let codexWatchdogStopping = false;
+const codexHotReloadGuard = createCodexHotReloadGuard();
 let lastCodexAppServerUrl: string | undefined;
 /** The bridge has connected to the app-server at least once (gates the health monitor's first-tick report). */
 let codexAppServerEverOpened = false;
@@ -4527,8 +4529,12 @@ async function ensureCodexAppServerSession(): Promise<
       onThread: (threadId) => writebackCodexThread(threadId),
       onOwnedProcSpawned: (proc) => trackCodexOwnedProc(proc),
       onExit: (info) => {
-        warn(`[codex-app-server] app-server exited code=${info.code} signal=${info.signal}; next turn will reopen`);
         if (openedRef) codexAppServerSessionManager.invalidate(openedRef);
+        if (codexWatchdogStopping || codexHotReloadGuard.isIntentionalStop(openedRef)) {
+          log(`[codex-app-server] app-server stopped intentionally (code=${info.code} signal=${info.signal}); next turn will reopen with updated env`);
+          return;
+        }
+        warn(`[codex-app-server] app-server exited code=${info.code} signal=${info.signal}; next turn will reopen`);
         wakeCodexWatchdog();
       },
       startGate: ownedSpawnStartGate(),
@@ -4538,6 +4544,7 @@ async function ensureCodexAppServerSession(): Promise<
     openedRef = opened;
     lastCodexAppServerUrl = opened.url;
     codexAppServerEverOpened = true;
+    codexHotReloadGuard.noteSessionOpened();
     opened.bridge.on("token_usage", (usage: CodexTokenUsagePayload) => {
       latestCodexAppServerTokenUsage = usage;
       updateRuntimeContextUsageSnapshot(buildCodexContextUsageSnapshot(usage), { push: true });
@@ -4551,7 +4558,7 @@ async function ensureCodexAppServerSession(): Promise<
     });
     // #461 —— 共存拓扑没有 exit 事件(app-server 不是我们的子进程):ws 被对端断开(1006)就当它可能没了。
     opened.client.on("close", (ev: { code?: number }) => {
-      if (codexWatchdogStopping) return;
+      if (codexWatchdogStopping || codexHotReloadGuard.isIntentionalStop(opened)) return;
       warn(`[codex-app-server] ws closed code=${ev?.code ?? "?"}; checking the app-server`);
       wakeCodexWatchdog();
     });
@@ -4655,9 +4662,14 @@ function ensureHotSecretsController(): HotSecretController | null {
           // 2. codex-app-server (owned subprocess only): gracefully stop resident app-server
           //    and await child exit while preserving codexAppServerThreadId so the next turn
           //    respawns cleanly with the updated process.env and resumes the same thread.
+          //    #5882: mark intentional shutdown before closing client/child so onExit, ws close,
+          //    and idle health probes never consume watchdog crash budget or emit node_degraded.
           if (RUNTIME === "codex-app-server" && !codexAppServerUrl) {
             const session = codexAppServerSessionManager.current();
             if (session) {
+              codexHotReloadGuard.beginIntentionalStop(session);
+              lastCodexAppServerUrl = undefined;
+              codexAppServerWatchdog?.noteIntentionalStop();
               if (session.threadId) writebackCodexThread(session.threadId);
               codexAppServerSessionManager.invalidate(session);
               try { session.client.close(); } catch { /* noop */ }
@@ -12406,7 +12418,7 @@ if (RUNTIME === "codex-app-server") {
     warn,
   });
   codexHealthMonitor = createCodexHealthMonitor({
-    appServerUrl: () => codexAppServerUrl || codexAppServerSessionManager.current()?.url || lastCodexAppServerUrl,
+    appServerUrl: () => codexAppServerUrl || codexAppServerSessionManager.current()?.url || (codexHotReloadGuard.isParked() ? undefined : lastCodexAppServerUrl),
     intervalMs: healthIntervalFromEnv(process.env),
     appServerWasUp: () => codexAppServerEverOpened,
     onAppServerProbe: (h) => {
