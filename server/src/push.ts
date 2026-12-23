@@ -108,6 +108,8 @@ type SSEClient = {
   subscriberUserId?: string;
   /** 只推满足条件的事件(受限成员的网络观察流用)。缺省 = 全推。 */
   eventFilter?: (event: Record<string, unknown>) => boolean;
+  /** #6655 — 按订阅者裁剪事件（如跨用户隐藏模型名）；返回原引用时复用共享编码缓冲。 */
+  eventTransform?: (event: Record<string, unknown>) => Record<string, unknown>;
   /** #507 — set only on a node's OWN task stream (/events/<alias> opened with the
    *  node token bound to that alias). Dashboard monitors / master-token streams on
    *  the same key leave it unset and are never superseded or counted here. */
@@ -488,7 +490,11 @@ function enforceSingleNodeSubscriber(key: string, keep: SSEClient): void {
  *  machinery as session streams; only the key scheme differs. */
 export function createNetworkObserverStream(
   networkId: string,
-  opts: { subscriberUserId?: string; eventFilter?: (event: Record<string, unknown>) => boolean } = {},
+  opts: {
+    subscriberUserId?: string;
+    eventFilter?: (event: Record<string, unknown>) => boolean;
+    eventTransform?: (event: Record<string, unknown>) => Record<string, unknown>;
+  } = {},
 ): Response {
   return createStreamForKey(
     observerKey(networkId),
@@ -499,18 +505,28 @@ export function createNetworkObserverStream(
 
 /** Desktop/user client SSE stream. Keyed by authenticated user_id, not
  *  alias/session, so Desktop does not need to mint a pseudo node token. */
-export function createUserEventStream(networkId: string, userId: string, plugins: Record<string, unknown> = {}): Response {
+export function createUserEventStream(
+  networkId: string,
+  userId: string,
+  plugins: Record<string, unknown> = {},
+  opts: { eventTransform?: (event: Record<string, unknown>) => Record<string, unknown> } = {},
+): Response {
   return createStreamForKey(
     userKey(networkId, userId),
     { ...plugins, type: "connected", user: true, network_id: networkId, user_id: userId },
-    { subscriberUserId: userId },
+    { subscriberUserId: userId, ...(opts.eventTransform ? { eventTransform: opts.eventTransform } : {}) },
   );
 }
 
 function createStreamForKey(
   key: string,
   initialEvent: Record<string, unknown>,
-  opts: { subscriberUserId?: string; eventFilter?: (event: Record<string, unknown>) => boolean; node?: NodeSubscriberInfo } = {},
+  opts: {
+    subscriberUserId?: string;
+    eventFilter?: (event: Record<string, unknown>) => boolean;
+    eventTransform?: (event: Record<string, unknown>) => Record<string, unknown>;
+    node?: NodeSubscriberInfo;
+  } = {},
 ): Response {
   const encoder = new TextEncoder();
   let client: SSEClient;
@@ -525,6 +541,7 @@ function createStreamForKey(
         key,
         ...(opts.subscriberUserId ? { subscriberUserId: opts.subscriberUserId } : {}),
         ...(opts.eventFilter ? { eventFilter: opts.eventFilter } : {}),
+        ...(opts.eventTransform ? { eventTransform: opts.eventTransform } : {}),
         ...(opts.node ? { node: opts.node } : {}),
       };
 
@@ -769,7 +786,16 @@ export function pushNetworkObserverEvent(
       try { pass = c.eventFilter(event); } catch { pass = false; }
       if (!pass) continue;
     }
-    const result = tryEnqueueBytes(c, bytes);
+    let payloadBytes = bytes;
+    if (c.eventTransform) {
+      try {
+        const transformed = c.eventTransform(event);
+        if (transformed !== event) {
+          payloadBytes = SHARED_ENCODER.encode(`data: ${JSON.stringify({ ...transformed, network_id: networkId, scope: "network" })}\n\n`);
+        }
+      } catch { /* keep default payload on transform error */ }
+    }
+    const result = tryEnqueueBytes(c, payloadBytes);
     if (result === "dead") needPrune = true;
   }
 
@@ -812,7 +838,16 @@ export function pushUserEvent(
       needPrune = true;
       continue;
     }
-    const result = tryEnqueueBytes(c, bytes);
+    let payloadBytes = bytes;
+    if (c.eventTransform) {
+      try {
+        const transformed = c.eventTransform(event);
+        if (transformed !== event) {
+          payloadBytes = SHARED_ENCODER.encode(`data: ${JSON.stringify({ ...transformed, network_id: networkId, user_id: userId, scope: "user" })}\n\n`);
+        }
+      } catch { /* keep default payload on transform error */ }
+    }
+    const result = tryEnqueueBytes(c, payloadBytes);
     if (result === "dead") needPrune = true;
   }
 
