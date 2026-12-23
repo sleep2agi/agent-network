@@ -32,7 +32,6 @@ test227-opencode-tui-copresence
 test23-codex-telegram
 test24-codex-commander
 test25-agent-telegram
-test26-network-scope
 test28-pr-review-room
 test29-network-alias
 test292-e2e-agent-registration

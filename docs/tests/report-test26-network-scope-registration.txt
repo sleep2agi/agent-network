@@ -1,0 +1,71 @@
+# test26-network-scope CI registration report (ANet #6482 / Refs #1532)
+Date: 2026-12-23
+PR: sleep2agi/agent-network#4506
+Base: origin/main a2eea0b2ced393b6f63109b9bf8853854e185a86
+Suite: tests/test26-network-scope (qa-test26-network-scope)
+Product runtime changes: 0 (no server/src, agent-node/src, agent-network, docs/architecture.md,
+scripts/test-inventory-baseline.json, tests/test745-*, or package.json edits)
+
+Summary of hardening (zero assertion relaxation):
+- Hardened tests/test26-network-scope/Dockerfile:
+  - Pinned base image digest to
+    oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4.
+  - Switched dependency install to `bun install --frozen-lockfile --ignore-scripts`.
+  - Copied tests/lib, server/src, and agent-network/{package.json,bin,src}, and bound
+    SOURCE_COMMIT + RUNSH_BLOB build args into container ENV.
+- Hardened tests/test26-network-scope/run.sh (blob 62155be7be0e382bff131a028ff9f707e652cc54):
+  - Added top-of-script tests/lib/verify-l1-source.sh verification of SOURCE_COMMIT + RUNSH_BLOB.
+  - Replaced hardcoded /tmp/test26-commhub.db, /tmp/anet-cli-build, and /tmp/test26-cli-build.log
+    with mktemp -d isolated HOME, COMMHUB_DB, and CLI build dir plus rc-preserving EXIT cleanup.
+  - Preserved and tightened all 26 security & isolation assertions across 6 sections:
+    1. Auth boundary: unauthenticated GET /api/status, /api/messages, /api/completions all HTTP 401.
+    2. Tenant setup: separate scope_admin bootstrap; scope_a and scope_b asserted non-admin
+       (user.role == "user") with bound node tokens (alpha-agent in NET_A, beta-agent in NET_B).
+    3. MCP report_status & REST scope: bound tokens accepted; #203 alias spoof rejected with exact
+       `alias_identity_mismatch`; user A/B only see own sessions; cross-network
+       GET /api/status?network_id=NET_A, /api/messages?network_id=NET_A, and
+       /api/completions?network_id=NET_A all rejected HTTP 403 for outsider B.
+    4. MCP inbox, broadcast, completion & REST messages isolation: alpha task visible in alpha
+       inbox; beta token get_inbox for alpha-agent rejected with exact `inbox_identity_mismatch`
+       and zero content leak; beta broadcast isolated from alpha and delivered to beta; alpha
+       completion & REST messages hidden from beta.
+    5. Viewer privilege escalation & write guard: adding user B as viewer on NET_A succeeds;
+       viewer POST /api/auth/tokens for NET_A rejected (`viewer cannot create full-access network
+       tokens`); viewer POST /api/task for NET_A rejected HTTP 403 `permission_denied`.
+    6. CLI syntax/build check: `bun build --target node --packages=external --external ../../server/*`
+       bundles agent-network/bin/cli.ts inside isolated $WORK_TMP/cli-build.
+
+Local positive, negative, and live mutation verification:
+- Positive run against live isolated Hub (a2eea0b2c): 26 passed, 0 failed (rc=0).
+- Source-binding negative checks (tests/lib/verify-l1-source.sh):
+  - Malformed SOURCE_COMMIT="bad-sha" failed before Hub boot (rc=1).
+  - Mismatched RUNSH_BLOB="0000...0000" failed before Hub boot (rc=1).
+- Live 3-mutation verification against live Hub (temporary mutated copy in /tmp, zero repo edits):
+  - Cross-network /api/status guard flipped -> failed (got 200, expected 403).
+  - Cross-network get_inbox alias guard flipped -> failed (returned alpha task instead of
+    inbox_identity_mismatch).
+  - Viewer POST /api/task write guard flipped -> failed (got 200, expected 403 permission_denied).
+  - Result: 23 passed, 3 failed (rc=1; 3/3 mutated invariants caught).
+
+Remote GitHub Actions Docker verification (--network none):
+- full-qa run 51456747747 / job 159011980898 ("Network scope isolation and viewer escalation guard (Docker)"):
+  built tests/test26-network-scope/Dockerfile and executed
+  `docker run --rm --init --network none anet-qa-test26-network-scope`;
+  verified source_commit=922cd888fe6bc8e707677d2b3b2e828a667eaf03
+  runsh_blob=62155be7be0e382bff131a028ff9f707e652cc54;
+  RESULT: 26 passed, 0 failed (~1.9s container runtime, 25s total job).
+
+CI registration and baselines:
+- Wired qa-test26-network-scope into .github/workflows/qa.yml (pull_request.paths + --init
+  --network none Docker job with SOURCE_COMMIT and RUNSH_BLOB) and .github/scripts/ci-docs-only.py.
+- Removed test26-network-scope from docs/test-suite-orphan-baseline.txt (49 -> 48, new=0).
+- Note: tests/test26-network-scope/Dockerfile was not listed in docs/bun-install-pin-baseline.txt
+  (unchanged).
+- CI gates verified clean: check-test-suite-registration.py (selftest 11/11; suites=383,
+  registered=313, exempt=22, orphans=48, baseline=48, new=0), ci-docs-only.py (selftest 45/45 +
+  verify 30 skippable / 3 matrix), check-workflow-structure.py (74 workflows / 157 jobs, 0 problems),
+  check-qa-paths-symmetry.py (pull_request=66), check-qa-trigger-coverage.py (169/169),
+  check-l1-paths-sync.py (92/92), check-l1-sha-binding.py (92/92), check-base-image-pin.py,
+  check-bun-install-pin.py, check-shell-rc-capture.py, check-home-path-baseline.py,
+  check-no-live-tokens.py, check-no-memory-slugs.py, check-action-pins.py (233/233),
+  check-doc-symbol-anchors.py, check-docs-integrity.py.
