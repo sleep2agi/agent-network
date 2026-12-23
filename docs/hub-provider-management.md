@@ -180,3 +180,38 @@ confirmed Daemon bind, explicit node apply and same-thread real Codex resume
 against container-local synthetic HTTPS endpoints. The default fixture still
 runs its full account lifecycle assertions. Neither mode validates vendor
 entitlements or production accounts; see `docs/tests/report-test1020-hub-provider-ref.txt`.
+
+## Checking the route from a daemon (ANet 6363, unreleased)
+
+The existing `POST /api/providers/:id/test` runs on the Hub. Its verification
+state belongs to the Hub. A separate, explicit `POST /api/providers/:id/daemon-test`
+takes only `daemon_node_id`, `revision` and `protocol` in the request body.
+It requires a human owner or admin in the selected network and a visible,
+credentialed host supervisor. Neither a model nor an arbitrary URL can be supplied.
+
+The Hub resolves the saved protocol to an approved HTTPS origin without doing
+a DNS lookup, fetching a key or changing verification. A fresh daemon with an
+active node event stream must report `provider_reachability_v1`. The existing
+`probe_provider` event carries only an opaque request ID. The matching daemon
+claims it once through `get_probe_request`. Its local resolver and TLS client
+check the origin with a single keyless HEAD request to the root, no redirects.
+The daemon returns only a bounded status, elapsed milliseconds and optional HTTP
+code through `ack_probe_request`. Receipt of HTTP 401 or 403 is useful network
+evidence. It provides no verdict on credentials, model access or billing.
+Runtime-specific proxies, paths and custom endpoints outside the approved list
+remain out of scope.
+
+`ok: true` on the REST response means the selected daemon reported an observation
+for the current configuration. Check `status` and `http_status` for the outcome.
+Offline, unsupported, busy, unanswered and stale requests have distinct errors.
+An isolated timeout or a missing daemon reply does not establish a provider outage.
+
+The six operating procedures above still apply. No additional service, port,
+credential, environment variable or database table is required. Use an exact
+main release of the Hub first, then upgrade the target daemons and client.
+On a fresh host use the existing registration and credential recovery process.
+Check the daemon capability in the supervisor list, test one saved configuration,
+and verify the returned source, IDs, protocol and revision. Rolling any component
+back leaves the Hub test available. Outstanding requests are in memory for at most
+12 seconds and are lost on Hub restart. A disconnected daemon cannot receive a test.
+See `docs/tests/report-test6363.txt` for the isolated checks.
