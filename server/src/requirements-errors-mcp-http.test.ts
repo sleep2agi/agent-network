@@ -29,9 +29,25 @@ async function mcp(token: string, name: string, args: Record<string, unknown>): 
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
   });
   const raw = await res.text();
+  if (!res.ok) {
+    throw new Error(`MCP ${name} HTTP ${res.status}: ${raw.slice(0, 500)}`);
+  }
   const lines = raw.split("\n").filter(x => x.startsWith("data:"));
-  const out = lines.length ? JSON.parse(lines.at(-1)!.slice(5).trim()) : JSON.parse(raw);
-  return JSON.parse(out.result.content[0].text);
+  let out: any;
+  try {
+    out = lines.length ? JSON.parse(lines.at(-1)!.slice(5).trim()) : JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`MCP ${name} invalid JSON (HTTP ${res.status}): ${raw.slice(0, 500)}`, { cause: err });
+  }
+  const text = out?.result?.content?.[0]?.text;
+  if (typeof text !== "string") {
+    throw new Error(`MCP ${name} unexpected payload (HTTP ${res.status}): ${raw.slice(0, 500)}`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error(`MCP ${name} non-JSON tool content (HTTP ${res.status}): ${text.slice(0, 500)}`, { cause: err });
+  }
 }
 
 beforeAll(async () => {
