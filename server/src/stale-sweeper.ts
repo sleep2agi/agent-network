@@ -27,8 +27,7 @@
 // the graceful shutdown handler).
 
 import { timedJob } from "./route-timing.js";
-import { db } from "./db.js";
-import { invalidateAllStatusCache } from "./all-status-cache.js";
+import { db } from "./db.js"; import { invalidateAllStatusCache } from "./all-status-cache.js"; // same line: docs/node-lifecycle.md pins #L66
 
 export type StaleSweepResult = {
   startedAt: string;
