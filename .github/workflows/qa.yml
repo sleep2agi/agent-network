@@ -64,6 +64,7 @@ on:
       - 'tests/test6-networks/**'
       - 'tests/test26-network-scope/**'
       - 'tests/test29-network-alias/**'
+      - 'tests/qa-hub-18-delivery-semantics/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -684,6 +685,26 @@ jobs:
 
       - name: Run qa-test29-network-alias
         run: docker run --rm --init --network none anet-qa-test29-network-alias
+
+  qa-hub-18-delivery-semantics:
+    name: Hub delivery semantics and task reply ownership (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-hub-18-delivery-semantics"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-hub-18-delivery-semantics
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/qa-hub-18-delivery-semantics/run.sh)" \
+            -t anet-qa-hub-18-delivery-semantics \
+            -f tests/qa-hub-18-delivery-semantics/Dockerfile .
+
+      - name: Run qa-hub-18-delivery-semantics
+        run: docker run --rm --init --network none anet-qa-hub-18-delivery-semantics
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了

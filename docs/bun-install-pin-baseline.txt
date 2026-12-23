@@ -21,7 +21,6 @@ tests/qa-hub-11-node-delete-sse/Dockerfile
 tests/qa-hub-12-servers-endpoint/Dockerfile
 tests/qa-hub-13-server-health-agents/Dockerfile
 tests/qa-hub-16-rest-task-api/Dockerfile
-tests/qa-hub-18-delivery-semantics/Dockerfile
 tests/qa-hub-19-login-guard/Dockerfile
 tests/qa-node-04-codex-app-server-reply-routing/Dockerfile
 tests/qa-rfc024-config-apply/Dockerfile
