@@ -40,6 +40,7 @@ let ocNodeId2 = "";
 let ocNodeAlias2 = "";
 let ocNodeToken2 = "";
 let daemonId = "";
+let daemonTokenId = "";
 let daemonAlias = "";
 
 async function httpJson(
@@ -120,7 +121,7 @@ beforeAll(async () => {
      VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?6)`,
     [daemonId, daemonAlias, netA, JSON.stringify({ role: "host_supervisor" }), ownerUserId, stamp],
   );
-  createNetworkTokenForNode(ownerUserId, netA, daemonAlias, daemonId);
+  daemonTokenId = createNetworkTokenForNode(ownerUserId, netA, daemonAlias, daemonId).token_id!;
 
   const mod = await import("./server.js");
   server = mod.bootServer({ port: 0, hostname: "127.0.0.1" });
@@ -2015,4 +2016,118 @@ test("guided setup uses the selected revision, provider model and pinned transpo
   });
   expect(draft.status).toBe(200);
   expect(calls).toHaveLength(6);
+});
+
+test("#6363 Hub and daemon results are independent, one-shot and bound to the provider revision", async () => {
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { registerTools } = await import("./tools.js");
+  const { claimReachability, completeReachability, checkDaemonRoute } = await import("./provider-reachability.js");
+  const { createSSEStream } = await import("./push.js");
+  const { setHubProviderProbeTransportForTest } = await import("./hub-provider-config.js");
+  const protocol = "openai-chat-completions";
+  const url = "/api/providers/reach-6363/daemon-test?network_id=" + netA;
+  const payload = { revision: 1, daemon_node_id: daemonId, protocol };
+  const post = (body: object = payload, token = ownerToken) => httpJson("POST", url, token, body);
+  const provider = {
+    id: "reach-6363", label: "Reach", protocol, enabled: true, models: ["qwen-plus"],
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", key: SECRET_INITIAL,
+  };
+  const save = (revision: number) => httpJson("PUT", "/api/providers?network_id=" + netA, ownerToken, {
+    revision, provider: { ...provider, label: "Reach " + revision },
+  });
+  expect((await save(0)).status).toBe(200);
+  setHubProviderProbeTransportForTest({
+    lookup: async () => { throw new Error("Hub DNS unavailable"); },
+  });
+  const hub = await httpJson("POST", "/api/providers/reach-6363/test?network_id=" + netA, ownerToken, {});
+  expect(hub.body.probe.reachable).toBe(false);
+  expect((await post(payload, viewerToken)).status).toBe(403);
+  expect((await post(payload, nodeTokenA)).status).toBe(403);
+  expect((await post({ ...payload, url: "https://example.org" })).status).toBe(400);
+  expect((await post({ ...payload, daemon_node_id: ocNodeId1 })).status).toBe(404);
+  expect((await post({ ...payload, revision: 2 })).status).toBe(409);
+  expect((await post()).body.error).toBe("daemon_offline");
+
+  const session = new McpServer({ name: "reach-test", version: "1" });
+  registerTools(session, undefined, netA, ownerUserId, daemonAlias, true, daemonTokenId);
+  const client = new Client({ name: "reach-daemon", version: "1" });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await session.connect(st);
+  await client.connect(ct);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const r: any = await client.callTool({ name, arguments: args });
+    expect(r.isError === true).toBe(false);
+    return JSON.parse(r.content[0].text);
+  };
+  const report = (cap?: string) => call("report_status", {
+    resume_id: "s-" + daemonId, alias: daemonAlias, status: "idle", node_id: daemonId,
+    config_snapshot: { role: "host_supervisor", daemon_capabilities: { provider_reachability: cap } },
+  });
+  const reader = createSSEStream(daemonAlias, netA, {
+    node: { nodeId: daemonId, instanceId: null, remote: null, userAgent: null },
+  }).body!.getReader();
+  const nextId = async () => {
+    let frame = "";
+    for (let i = 0; i < 8; i++) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      frame = new TextDecoder().decode(chunk.value);
+      if (frame.includes("probe_provider")) break;
+    }
+    expect(frame).toContain("probe_provider");
+    expect(frame).not.toContain("dashscope");
+    expect(frame).not.toContain(SECRET_INITIAL);
+    return frame.match(/reach_[a-f0-9-]+/)![0];
+  };
+  try {
+    await reader.read(); // stream connected
+    await report();
+    expect((await post()).body.error).toBe("daemon_probe_unsupported");
+    await report("provider_reachability_v1");
+    const hosts = await httpJson("GET", "/api/host-supervisors?network_id=" + netA, ownerToken);
+    expect(hosts.body.daemons.find((d: any) => d.daemon_node_id === daemonId)?.provider_reachability)
+      .toBe("provider_reachability_v1");
+    const cancelled = new AbortController();
+    const target = { networkId: netA, daemonNodeId: daemonId };
+    const abandon = checkDaemonRoute(target, "https://dashscope.aliyuncs.com", cancelled.signal);
+    const abandonedId = await nextId();
+    cancelled.abort();
+    expect(await abandon).toEqual({ ok: false, error: "daemon_probe_cancelled" });
+    expect(claimReachability(abandonedId, target).ok).toBe(false);
+    const pending = post();
+    const id = await nextId();
+    expect((await post()).body.error).toBe("daemon_probe_busy");
+    expect(claimReachability(id, { networkId: netB, daemonNodeId: daemonId }).ok).toBe(false);
+    expect(claimReachability(id, { networkId: netA, daemonNodeId: ocNodeId1 }).ok).toBe(false);
+    const args = { probe_id: id };
+    const claimed = await call("get_probe_request", args);
+    expect(claimed).toEqual({ ok: true, kind: "provider_reachability_v1", probe_id: id, origin: "https://dashscope.aliyuncs.com" });
+    expect((await call("get_probe_request", args)).ok).toBe(false);
+    const ack = { ...args, status: "auth_fail" as const, raw_status_code: 403, latency_ms: 31 };
+    expect(completeReachability(ack, { networkId: netB, daemonNodeId: daemonId }).ok).toBe(false);
+    expect(completeReachability({ ...args, status: "ok", latency_ms: 0 }, { networkId: netA, daemonNodeId: daemonId }).ok).toBe(false);
+    expect((await call("ack_probe_request", ack)).ok).toBe(true);
+    expect((await call("ack_probe_request", ack)).ok).toBe(false);
+    const result = await pending;
+    expect(result.status).toBe(200);
+    expect(result.headers.get("cache-control")).toBe("no-store");
+    expect(result.body).toEqual({
+      ...payload, ok: true, network_id: netA, provider_id: "reach-6363", source: "daemon", status: "http",
+      http_status: 403, latency_ms: 31,
+    });
+    const list = await httpJson("GET", "/api/providers?network_id=" + netA, ownerToken);
+    expect(list.body.providers.find((p: any) => p.id === "reach-6363").verification).toBe(hub.body.verification);
+    const changed = post();
+    const again = { probe_id: await nextId() };
+    expect((await call("get_probe_request", again)).ok).toBe(true);
+    expect((await save(1)).status).toBe(200);
+    await call("ack_probe_request", { ...again, status: "timeout", latency_ms: 8000 });
+    expect((await changed).body.error).toBe("hub_provider_revision_conflict");
+  } finally {
+    await reader.cancel();
+    await client.close();
+    await session.close();
+  }
 });

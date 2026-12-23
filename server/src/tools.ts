@@ -151,6 +151,7 @@ import {
   startPendingProbeGcTimer,
   startProbeSweeperTimer,
 } from "./probe.js";
+import { claimReachability, completeReachability, PROVIDER_REACHABILITY } from "./provider-reachability.js";
 import {
   ackOpenCodeCatalog,
   getOpenCodeCatalogResult,
@@ -1036,9 +1037,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       task_id: z.string().max(200).optional().catch(""),
       output: z.string().max(50000).optional(),
       score: z.number().min(0).max(10).optional().describe("Self-score 1-10"),
-      progress: z.number().min(0).max(100).optional().describe("Progress 0-100"),
-      server: z.string().max(200).optional().describe("Server"),
-      hostname: z.string().max(200).optional().describe("Hostname"),
+      // The field names and numeric bounds already carry these meanings.
+      // Keep the role-specific tools/list budget for capabilities.
+      progress: z.number().min(0).max(100).optional(),
+      server: z.string().max(200).optional(),
+      hostname: z.string().max(200).optional(),
       agent: z.string().max(100).optional().describe("Agent type"),
       project_dir: z.string().max(1000).optional().describe("Working dir"),
       // #1198 — OS account the process runs as (platform identity only; no env fallback).
@@ -1303,6 +1306,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         daemon_capabilities: z.object({
           codex_fork_recovery: z.object({ protocol: z.literal(1), cli_supported: z.boolean() }).optional().catch(undefined),
           adopt_capable: z.boolean().optional(),
+          provider_reachability: z.literal(PROVIDER_REACHABILITY).optional().catch(undefined),
           adoption_candidates: adoptionCandidatesReportSchema,
           runtimes_supported: z.array(z.string().max(64)).max(16).optional(),
           allowed_secret_keys: z.array(z.string().max(64)).max(64).optional(),
@@ -8820,6 +8824,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!callerDaemon.ok) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: callerDaemon.error }) }] };
       }
+      if (probe_id.startsWith("reach_")) {
+        return { content: [{ type: "text" as const, text: JSON.stringify(claimReachability(probe_id, callerDaemon)) }] };
+      }
       // takePendingProbeSecret enforces daemon binding + evicts
       const blob = (await import("./probe.js")).takePendingProbeSecret(probe_id, callerDaemon.daemonNodeId);
       if (!blob) {
@@ -8866,7 +8873,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: callerDaemon.error }) }] };
       }
       try {
-        const r = finalizeProbeAck(args, { network_id: callerDaemon.networkId, daemon_node_id: callerDaemon.daemonNodeId });
+        const r = args.probe_id.startsWith("reach_")
+          ? completeReachability(args, callerDaemon)
+          : finalizeProbeAck(args, { network_id: callerDaemon.networkId, daemon_node_id: callerDaemon.daemonNodeId });
         return { content: [{ type: "text" as const, text: JSON.stringify(r) }] };
       } catch (e) {
         return probeFailReply(e);

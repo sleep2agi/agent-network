@@ -7,6 +7,7 @@ import { isIP, type LookupFunction } from 'node:net';
 import { db } from './db';
 import { getUserNetworkRole } from './auth';
 import { vaultUpsert, vaultGet, vaultListKeys, VaultError } from './vault';
+import { checkDaemonRoute } from './provider-reachability.js';
 import { requestProviderWrite } from './daemon-provider-snapshots';
 import { hasSubscribers } from './push';
 import {
@@ -1076,6 +1077,39 @@ export async function generateGuide(h: Human, providerId: string, request: Reque
     if (timer) clearTimeout(timer);
     activeGuides.delete(scope);
   }
+}
+
+// Unlike the Hub credential test, this does not resolve the provider on the Hub.
+// Only an approved HTTPS origin can cross the wire. The daemon resolves it locally.
+export async function testProviderFromDaemon(
+  h: Human, providerId: string, daemonNodeId: string, protocol: unknown,
+  revision: number, signal: AbortSignal,
+) {
+  const refusal = auth(h, true);
+  if (refusal) return refusal;
+  if (!idValid(providerId) || !isHubProviderProtocol(protocol)) return denied('invalid_hub_provider');
+  const networkId = h.networkId!;
+  const stored = row(networkId, providerId);
+  if (!stored) return denied('hub_provider_not_found');
+  if (Number(stored.revision) !== revision) return denied('hub_provider_revision_conflict');
+  let origin: string;
+  try {
+    const config = JSON.parse(stored.config_json) as Config;
+    if (config.enabled !== true) return denied('hub_provider_disabled');
+    const baseUrl = getHubProviderEndpointsMap(config)[protocol];
+    if (!baseUrl) return denied('runtime_protocol_not_supported');
+    origin = validateHubProviderProbeBaseUrl(baseUrl).origin;
+  } catch {
+    return { ok: false as const, error: 'daemon_probe_target_unsupported' };
+  }
+  const result = await checkDaemonRoute({ networkId, daemonNodeId }, origin, signal);
+  if (!result.ok) return result;
+  if (auth(h, true)) return denied('provider_access_denied');
+  const current = row(networkId, providerId);
+  if (!current || Number(current.revision) !== revision || current.config_json !== stored.config_json) {
+    return denied('hub_provider_revision_conflict');
+  }
+  return { ...result, network_id: networkId, provider_id: providerId, protocol, revision };
 }
 
 export async function testHubProvider(
