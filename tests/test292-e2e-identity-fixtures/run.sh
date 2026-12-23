@@ -1,29 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+LIB_DIR="$SCRIPT_DIR/../lib"
+TEST_SH="$SCRIPT_DIR/../docker-e2e.sh"
+SERVER_ENTRY="${COMMHUB_SERVER_ENTRY:-/app/server/src/index.ts}"
+
+sh "$LIB_DIR/verify-l1-source.sh" "$SCRIPT_DIR/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}" || exit 1
+
 PASS=0
 FAIL=0
-BASE=http://127.0.0.1:9200
-WORK=/tmp/test292-identity
-SERVER_LOG=$WORK/server.log
+PORT="${COMMHUB_PORT:-9200}"
+BASE="http://127.0.0.1:${PORT}"
+WORK=$(mktemp -d)
+SERVER_LOG="$WORK/server.log"
 
 pass() { PASS=$((PASS + 1)); echo "PASS: $*"; }
 fail() { FAIL=$((FAIL + 1)); echo "FAIL: $*" >&2; }
 
 cleanup() {
-  kill "${SERVER_PID:-}" 2>/dev/null || true
-  wait "${SERVER_PID:-}" 2>/dev/null || true
+  if [[ -n "${SERVER_PID:-}" ]]; then
+    kill "${SERVER_PID}" 2>/dev/null || true
+    wait "${SERVER_PID}" 2>/dev/null || true
+  fi
+  rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-source /app/lib/response-json.sh
-source /app/lib/e2e-agent-bootstrap.sh
+source "$LIB_DIR/response-json.sh"
+source "$LIB_DIR/e2e-agent-bootstrap.sh"
 
 mkdir -p "$WORK/home" "$WORK/project"
-export HOME=$WORK/home
+export HOME="$WORK/home"
 cd "$WORK/project"
 
-COMMHUB_DB_PATH=$WORK/commhub.db bun run /app/server/src/index.ts >"$SERVER_LOG" 2>&1 &
+PORT="$PORT" COMMHUB_DB_PATH="$WORK/commhub.db" bun run "$SERVER_ENTRY" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 30); do
   curl -fsS "$BASE/health" >/dev/null 2>&1 && break
@@ -31,6 +42,13 @@ for _ in $(seq 1 30); do
 done
 curl -fsS "$BASE/health" >/dev/null
 pass "environment: real Hub is healthy"
+
+UNAUTH_NODES_HTTP=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/api/nodes")
+if [[ "$UNAUTH_NODES_HTTP" == "401" ]]; then
+  pass "security: unauthenticated /api/nodes rejected with HTTP 401"
+else
+  fail "security: unauthenticated /api/nodes returned HTTP $UNAUTH_NODES_HTTP (expected 401)"
+fi
 
 REGISTER=$(curl -fsS -X POST "$BASE/api/auth/register" \
   -H 'Content-Type: application/json' \
@@ -42,11 +60,11 @@ NETWORK=$(curl -fsS -X POST "$BASE/api/networks" \
   -d '{"name":"identity-network"}')
 NETWORK_ID=$(printf '%s' "$NETWORK" | jq -r '.network_id // empty')
 [[ -n $NETWORK_ID ]]
-anet login --hub "$BASE" --username identity-owner --password identity-pass-123 >/dev/null
+anet login --hub "$BASE" --username identity-owner --password identity-pass-123 </dev/null >/dev/null
 e2e_select_network "$NETWORK_ID"
 pass "auth: owner selected one explicit network"
 
-e2e_create_agent sim-a codex-sdk gpt-5.4 "$NETWORK_ID"
+e2e_create_agent sim-a codex-sdk gpt-5.4 "$NETWORK_ID" </dev/null
 CONFIG=$(e2e_agent_config_path sim-a)
 NODE_ID=$(jq -r '.node_id' "$CONFIG")
 if e2e_config_token_bound_to_network "$CONFIG" "$NETWORK_ID"; then
@@ -73,6 +91,12 @@ if printf '%s' "$STATUS" | e2e_status_has_alias forged-alias; then
 else
   pass "identity: forged alias cannot escape config binding"
 fi
+if printf '%s' "$STATUS" | jq -e --arg node_id "$NODE_ID" --arg alias sim-a \
+  '.sessions | any(.alias == $alias and .node_id == $node_id)' >/dev/null; then
+  pass "identity: live session stores the exact stable node_id"
+else
+  fail "identity: live session omitted or changed stable node_id"
+fi
 
 NODES=$(curl -fsS "$BASE/api/nodes" -H "Authorization: Bearer $OWNER_TOKEN")
 if printf '%s' "$NODES" | jq -e --arg node_id "$NODE_ID" --arg alias sim-a \
@@ -91,6 +115,14 @@ if response_json_error_is "$FORGED_USER" network_token_required; then
 else
   printf '%s\n' "$FORGED_USER" >&2
   fail "security: user-token report_status did not fail closed"
+fi
+
+FORGED_INBOX=$(e2e_agent_mcp_call sim-a get_inbox '{"alias":"forged-other","limit":5}')
+if response_json_error_is "$FORGED_INBOX" inbox_identity_mismatch; then
+  pass "security: ntok fixture cannot read another alias inbox"
+else
+  printf '%s\n' "$FORGED_INBOX" >&2
+  fail "security: cross-alias get_inbox did not fail closed with inbox_identity_mismatch"
 fi
 
 SEND=$(timeout 5 curl -fsS -X POST "$BASE/mcp" \
@@ -146,7 +178,7 @@ fi
 
 set +e
 QUICKSTART_OUT=$(cd "$WORK/project" && anet quickstart --username removed-user \
-  --password removed-pass-123 --agent removed-agent --runtime codex-sdk 2>&1)
+  --password removed-pass-123 --agent removed-agent --runtime codex-sdk </dev/null 2>&1)
 QUICKSTART_RC=$?
 set -e
 if [[ $QUICKSTART_RC -ne 0 ]] && \
@@ -157,22 +189,22 @@ else
   fail "contract: removed quickstart behavior drifted"
 fi
 
-grep -Fq 'NET_A_ID=$(echo "$REG_A"' /app/test.sh \
-  && ! grep -Fq '"name":"net-alpha"' /app/test.sh \
-  && grep -Fq 'e2e_create_agent alpha-agent' /app/test.sh \
-  && grep -Fq 'e2e_create_agent beta-agent' /app/test.sh \
-  && grep -Fq 'response_json_ok "$SEND_A" && response_json_ok "$SEND_B"' /app/test.sh \
-  && grep -Fq 'removed quickstart fails with migration guidance' /app/test.sh \
+grep -Fq 'NET_A_ID=$(echo "$REG_A"' "$TEST_SH" \
+  && ! grep -Fq '"name":"net-alpha"' "$TEST_SH" \
+  && grep -Fq 'e2e_create_agent alpha-agent' "$TEST_SH" \
+  && grep -Fq 'e2e_create_agent beta-agent' "$TEST_SH" \
+  && grep -Fq 'response_json_ok "$SEND_A" && response_json_ok "$SEND_B"' "$TEST_SH" \
+  && grep -Fq 'removed quickstart fails with migration guidance' "$TEST_SH" \
   && pass "aggregate: V3 quota, target identity, and removed-command contracts are wired" \
   || fail "aggregate: stale V3 isolation or quickstart contract remains"
 
 MUT_ALIAS=$WORK/helper-no-alias-pin.sh
-cp /app/lib/e2e-agent-bootstrap.sh "$MUT_ALIAS"
+cp "$LIB_DIR/e2e-agent-bootstrap.sh" "$MUT_ALIAS"
 sed -i 's/\. + {node_id: \$node_id, alias: \$alias}/. + {node_id: $node_id}/' "$MUT_ALIAS"
-if cmp -s /app/lib/e2e-agent-bootstrap.sh "$MUT_ALIAS"; then
+if cmp -s "$LIB_DIR/e2e-agent-bootstrap.sh" "$MUT_ALIAS"; then
   fail "mutation: alias-pin anchor did not match"
 else
-  e2e_create_agent mut-alias codex-sdk gpt-5.4 "$NETWORK_ID"
+  e2e_create_agent mut-alias codex-sdk gpt-5.4 "$NETWORK_ID" </dev/null
   set +e
   MUT_ALIAS_RESULT=$(bash -c '
     source "$1"
@@ -190,12 +222,12 @@ else
 fi
 
 MUT_NODE=$WORK/helper-no-node-id.sh
-cp /app/lib/e2e-agent-bootstrap.sh "$MUT_NODE"
+cp "$LIB_DIR/e2e-agent-bootstrap.sh" "$MUT_NODE"
 sed -i 's/\. + {node_id: \$node_id, alias: \$alias}/. + {alias: $alias}/' "$MUT_NODE"
-if cmp -s /app/lib/e2e-agent-bootstrap.sh "$MUT_NODE"; then
+if cmp -s "$LIB_DIR/e2e-agent-bootstrap.sh" "$MUT_NODE"; then
   fail "mutation: node-id anchor did not match"
 else
-  e2e_create_agent mut-node codex-sdk gpt-5.4 "$NETWORK_ID"
+  e2e_create_agent mut-node codex-sdk gpt-5.4 "$NETWORK_ID" </dev/null
   MUT_NODE_ID=$(jq -r '.node_id' "$(e2e_agent_config_path mut-node)")
   MUT_NODE_RESULT=$(bash -c '
     source "$1"
@@ -203,26 +235,26 @@ else
     e2e_agent_mcp_call mut-node report_status \
       "{\"resume_id\":\"mut-node\",\"status\":\"idle\"}"
   ' _ "$MUT_NODE" "$WORK/project")
-  MUT_NODES=$(curl -fsS "$BASE/api/nodes" -H "Authorization: Bearer $OWNER_TOKEN")
+  MUT_STATUS=$(curl -fsS "$BASE/api/status" -H "Authorization: Bearer $OWNER_TOKEN")
   if response_json_ok "$MUT_NODE_RESULT" && \
-     ! printf '%s' "$MUT_NODES" | jq -e --arg node_id "$MUT_NODE_ID" \
-       '.nodes | any(.node_id == $node_id)' >/dev/null; then
-    pass "mutation: deleting stable node_id injection turns red"
+     printf '%s' "$MUT_STATUS" | jq -e --arg alias mut-node --arg node_id "$MUT_NODE_ID" \
+       '(.sessions | any(.alias == $alias and .node_id == null)) and (.sessions | any(.alias == $alias and .node_id == $node_id) | not)' >/dev/null; then
+    pass "mutation: deleting stable node_id injection loses session node_id binding"
   else
-    fail "mutation: missing node_id did not lose authoritative inventory"
+    fail "mutation: missing node_id did not lose session node_id binding"
   fi
 fi
 
-grep -Fq 'e2e_agent_mcp_call "conc-$i" "report_status"' /app/test.sh \
-  && grep -Fq 'e2e_agent_mcp_call mock-agent ack_inbox' /app/test.sh \
-  && grep -Fq 'e2e_agent_mcp_call stop-verify report_status' /app/test.sh \
+grep -Fq 'e2e_agent_mcp_call "conc-$i" "report_status"' "$TEST_SH" \
+  && grep -Fq 'e2e_agent_mcp_call mock-agent ack_inbox' "$TEST_SH" \
+  && grep -Fq 'e2e_agent_mcp_call stop-verify report_status' "$TEST_SH" \
   && pass "aggregate: simulated identity paths use token-bound fixtures" \
   || fail "aggregate: one or more identity paths still use the owner token"
 
 MUT_AGGREGATE=$WORK/docker-e2e-owner-ack.sh
-cp /app/test.sh "$MUT_AGGREGATE"
+cp "$TEST_SH" "$MUT_AGGREGATE"
 sed -i 's/e2e_agent_mcp_call mock-agent ack_inbox/mcp_call "ack_inbox"/' "$MUT_AGGREGATE"
-if cmp -s /app/test.sh "$MUT_AGGREGATE"; then
+if cmp -s "$TEST_SH" "$MUT_AGGREGATE"; then
   fail "mutation: aggregate ack anchor did not match"
 elif grep -Fq 'e2e_agent_mcp_call mock-agent ack_inbox' "$MUT_AGGREGATE"; then
   fail "mutation: owner-token ack bypass escaped aggregate gate"
@@ -231,5 +263,5 @@ else
 fi
 
 echo "RESULT: $PASS passed, $FAIL failed"
-echo "source_commit=${TEST292_IDENTITY_SOURCE_COMMIT:-unknown}"
+echo "source_commit=${SOURCE_COMMIT:-unknown} runsh_blob=${RUNSH_BLOB:-unknown}"
 [[ $FAIL -eq 0 ]]
