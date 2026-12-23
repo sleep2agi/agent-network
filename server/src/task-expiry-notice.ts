@@ -356,14 +356,33 @@ function noteEvent(taskId: string, status: string, detail: string): void {
   } catch {}
 }
 
-function deliverToAgent(alias: string, networkId: string | null, inReplyTo: string, text: string, meta: Record<string, unknown>, status = "expired", prefix = "exp_"): string {
-  const id = `${prefix}${uuidv4().replace(/-/g, "").slice(0, 20)}`;
+function deliverToAgent(
+  alias: string,
+  networkId: string | null,
+  inReplyTo: string,
+  text: string,
+  meta: Record<string, unknown>,
+  status = "expired",
+  prefix = "exp_",
+  explicitId?: string,
+  requireTaskStatuses?: readonly string[],
+): string | null {
+  const id = explicitId || `${prefix}${uuidv4().replace(/-/g, "").slice(0, 20)}`;
   const nodeId = agentSession(alias, networkId)?.node_id ?? null;
-  db.run(
-    `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, in_reply_to, requires_response, network_id, meta_json)
-     VALUES (?1, ?2, ?3, 'reply', 'normal', ?4, 'hub', ?5, 'none', ?6, ?7)`,
-    [id, alias, nodeId, text, inReplyTo, networkId, JSON.stringify(meta)],
-  );
+  const inserted = db.transaction(() => {
+    if (requireTaskStatuses && requireTaskStatuses.length > 0) {
+      const current = db.get<{ status: string }>("SELECT status FROM tasks WHERE task_id = ?1", inReplyTo);
+      if (!current || !requireTaskStatuses.includes(current.status)) return false;
+    }
+    const res = db.run(
+      `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, in_reply_to, requires_response, network_id, meta_json)
+       VALUES (?1, ?2, ?3, 'reply', 'normal', ?4, 'hub', ?5, 'none', ?6, ?7)
+       ON CONFLICT(id) DO NOTHING`,
+      [id, alias, nodeId, text, inReplyTo, networkId, JSON.stringify(meta)],
+    );
+    return res.changes > 0;
+  });
+  if (!inserted) return null;
   pushEvent(alias, { type: "new_reply", inbox_count: pendingInboxCount(alias, networkId), from: "hub", message_id: id, in_reply_to: inReplyTo, status }, networkId);
   return id;
 }
@@ -376,13 +395,32 @@ export function deliver(
   inReplyTo: string,
   notice: { title: string; text: string },
   meta: Record<string, unknown>,
-  as: { kind: string; status: string; agentPrefix: string; userPrefix: string } = { kind: TASK_EXPIRED_NOTICE_KIND, status: "expired", agentPrefix: "exp_", userPrefix: "dm_expired_" },
+  as: {
+    kind: string;
+    status: string;
+    agentPrefix: string;
+    userPrefix: string;
+    /** #5396: 确定性幂等 ID，配合 ON CONFLICT DO NOTHING 防同一任务生成多行通知。 */
+    agentMessageId?: string;
+    userMessageId?: string;
+    /** #5396: 落库前二次核对 tasks.status 必须仍在允许集合内（否则抑制不落库不推送）。 */
+    requireTaskStatuses?: readonly string[];
+  } = { kind: TASK_EXPIRED_NOTICE_KIND, status: "expired", agentPrefix: "exp_", userPrefix: "dm_expired_" },
 ): string | null {
-  if (route.kind === "agent") return deliverToAgent(route.alias, networkId, inReplyTo, notice.text, meta, as.status, as.agentPrefix);
+  if (route.kind === "agent") {
+    return deliverToAgent(route.alias, networkId, inReplyTo, notice.text, meta, as.status, as.agentPrefix, as.agentMessageId, as.requireTaskStatuses);
+  }
   if (!networkId) return null;
-  return sendAgentNotice({
-    networkId, userId: route.userId, fromAlias, kind: as.kind,
-    title: notice.title, text: notice.text, severity: "warning", meta, idPrefix: as.userPrefix,
+  return db.transaction(() => {
+    if (as.requireTaskStatuses && as.requireTaskStatuses.length > 0) {
+      const current = db.get<{ status: string }>("SELECT status FROM tasks WHERE task_id = ?1", inReplyTo);
+      if (!current || !as.requireTaskStatuses.includes(current.status)) return null;
+    }
+    return sendAgentNotice({
+      networkId, userId: route.userId, fromAlias, kind: as.kind,
+      title: notice.title, text: notice.text, severity: "warning", meta, idPrefix: as.userPrefix,
+      messageId: as.userMessageId,
+    });
   });
 }
 

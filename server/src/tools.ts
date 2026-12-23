@@ -73,6 +73,7 @@ import { getSSEStats, hasNodeSubscriber, hasSubscribers, hasUserSubscribers, pus
 import { deferOfflineIfAnotherCopyConnected } from "./node-identity-conflict.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
 import { pendingInboxCount } from "./inbox-count.js";
+import { ackOrphanRemindersForTask, suppressStaleOrphanInboxRows } from "./task-orphan.js";
 import { resolveInboxCaller } from "./inbox-caller.js";
 import { resolveUserTaskFromSession } from "./rest-identity.js";
 import { getUserNetworkRole, getEffectiveNetworkRole, isNodeChildTokenId, createNetworkTokenForNode } from "./auth.js";
@@ -2018,6 +2019,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       alias = recipient.alias;
       const readScope = resolveReadScope(effectiveNetId);
       if (readScope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: readScope.denied }) }] };
+      suppressStaleOrphanInboxRows(alias, readScope);
 
       const isHumanFirst = Boolean(human_first);
       let parsedPlainCursor: PlainInboxCursor | null = null;
@@ -4245,6 +4247,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           let inboxSql = "UPDATE inbox SET acked = 1 WHERE COALESCE(task_id, id) = ?1 AND acked = 0";
           inboxSql = addScope(inboxSql, inboxParams, effectiveNetId);
           db.run(inboxSql, inboxParams);
+          ackOrphanRemindersForTask(task_id, effectiveNetId);
           syncScheduledRunForTask(task_id, effectiveNetId);
         }
         return updated;

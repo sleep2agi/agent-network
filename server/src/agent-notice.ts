@@ -20,19 +20,22 @@ export type AgentNotice = {
   meta: Record<string, unknown>;
   /** 消息 id 前缀(`dm_` 开头,与 App 的去重键同一套)。 */
   idPrefix: string;
+  /** #5396: 可选确定性 message_id，配合 ON CONFLICT(message_id) DO NOTHING 实现幂等投递。 */
+  messageId?: string;
 };
 
-/** 返回 message_id;没发(收件人不在本网络)→ null。 */
+/** 返回 message_id;没发(收件人不在本网络或同 message_id 已存在)→ null。 */
 export function sendAgentNotice(n: AgentNotice): string | null {
   if (!getUserNetworkRole(n.userId, n.networkId)) return null;
-  const messageId = `${n.idPrefix}${uuidv4()}`;
+  const messageId = n.messageId || `${n.idPrefix}${uuidv4()}`;
   const severity = n.severity ?? "warning";
-  db.run(
+  const inserted = db.run(
     `INSERT INTO user_inbox (message_id, network_id, user_id, from_session, kind, title, content, severity, meta_json)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
      ON CONFLICT(message_id) DO NOTHING`,
     [messageId, n.networkId, n.userId, n.fromAlias, n.kind, n.title, n.text, severity, JSON.stringify(n.meta)],
   );
+  if (inserted.changes < 1) return null;
   pushUserEvent(n.networkId, n.userId, {
     type: "desktop_message",
     message_id: messageId,
