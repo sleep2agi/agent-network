@@ -1,5 +1,5 @@
 import { reportedOsUser } from "./os-user.js";
-import { allStatusCacheKey, cachedAllStatus, invalidateAllStatusCache, rosterChanged } from "./all-status-cache.js";
+import { allStatusScopeKey, cachedAllStatusBase, invalidateAllStatusCache, renderAllStatusFromSnapshot, rosterChanged } from "./all-status-cache.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
 import { sanitizeCodexQuotaForSnapshot, sanitizeCodexQuotaSnapshotInPlace, type CodexQuotaSnapshot } from "./codex-quota-sanitize.js";
 import { sanitizeGrokQuotaForSnapshot, sanitizeGrokQuotaSnapshotInPlace, type GrokQuotaSnapshot } from "./grok-quota-sanitize.js";
@@ -60,7 +60,7 @@ import { NODE_HEALTH_TTL_MS, nodeHealthSchema, normalizeNodeHealth, recordNodeHe
 import { readTokenUsage, reportTokenUsage } from "./node-token-usage.js";
 import { assertNodeHealthy } from "./node-health-guard.js";
 import { noteModelAuthHealth } from "./model-auth-notify.js";
-import { COMPACT_ALIAS_LIMIT, compactStatusText, numberedAliasInClause, parseAliasFilter } from "./alias-filter.js";
+import { COMPACT_ALIAS_LIMIT, parseAliasFilter } from "./alias-filter.js";
 import { createHash } from "node:crypto";
 import { activeNodeTokenIds, revokeNodeTokens } from "./node-token-identity.js";
 import { observeToolsCallRejections } from "./mcp-rejection-log.js";
@@ -2547,73 +2547,51 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (compact && (aliases.length === 0 || aliases.length > COMPACT_ALIAS_LIMIT)) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "compact_requires_1_to_10_aliases" }) }] };
       }
-      // Small exact lookups read the current state and never reuse the full projection.
-      const cacheKey = compact ? null : allStatusCacheKey(readScope, [filter_status ?? null, filter_server ?? null, filter_alias ?? null]);
-
-      // Round-2/4 review ③: stale-marking moved to startStaleSessionSweeper()
-      // (background timer, ~60s cadence). Read path no longer fires UPDATE.
-      // Members restricted to granted agents always read fresh: a grant/revoke must
-      // take effect on the next call, not up to TTL later.
-      const { text, hit } = cachedAllStatus(readScope.agentRestriction ? null : cacheKey, () => {
-      let sql = compact
-        ? "SELECT alias, node_id, network_id, agent, model, status, last_seen_at, process_in_flight_count FROM sessions WHERE 1=1"
-        : "SELECT * FROM sessions WHERE 1=1";
-      const params: any[] = [];
-      sql = addAgentNetworkScope(sql, params, readScope, { alias: "alias", nodeId: "node_id" });
-      // Numbered placeholders only: the scope clause above already uses ?N, and the PG adapter numbers a bare `?`
-      // from $1 again — mixing the two bound the alias list to the wrong slots ("could not determine data type of
-      // parameter $3" on PostgreSQL; SQLite happened to number them right).
-      if (filter_status) { params.push(filter_status); sql += ` AND status = ?${params.length}`; }
-      if (filter_server) { params.push(filter_server); sql += ` AND server = ?${params.length}`; }
-      if (aliasFilter.sql) {
-        sql += numberedAliasInClause(aliases, params.length);
-        params.push(...aliases);
-      }
-      sql += " ORDER BY updated_at DESC";
-      if (compact) {
-        // The same alias may exist in several *visible* networks. Ask the caller
-        // to narrow scope instead of omitting rows or serializing the roster.
-        const matches = db.all<{ alias: string }>(sql + " LIMIT " + (COMPACT_ALIAS_LIMIT + 1), ...params);
-        return compactStatusText(aliases, matches);
-      }
-      // #500 step 2 — queue_depth = open tasks on that node (task-queue-ahead.ts); one GROUP BY, not one query per row.
-      const rows = db.all<any>(sql, ...params);
-      const depth = queueDepthByNode(rows.map((r: any) => r.alias));
-      // admin 2026-11-15 —— 节点职责介绍 + #6022 agy 周/5h 额度快照（合用一条 IN 查询）。
-      const nodeExtras = nodeStatusExtras(rows.map((r: any) => r.node_id).filter((id: unknown): id is string => typeof id === "string" && !!id));
-      const sessions = rows.map((s: any) => {
-        const summary = descriptionSummary(s.node_id ? nodeExtras.descriptions.get(s.node_id) : null);
-        const agy_quota = (s.node_id ? nodeExtras.agyQuotas.get(s.node_id) : null) ?? null;
-        const codex_quota = (s.node_id ? nodeExtras.codexQuotas.get(s.node_id) : null) ?? null;
-        const grok_quota = (s.node_id ? nodeExtras.grokQuotas.get(s.node_id) : null) ?? null;
-        const opencode_usage = (s.node_id ? nodeExtras.opencodeUsages.get(s.node_id) : null) ?? null;
-        return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, codex_quota, ...(grok_quota ? { grok_quota } : {}), opencode_usage, context_usage: opencode_usage, ...(summary ? { description: summary } : {}) };
+      // #5366: cache one immutable base snapshot per unrestricted read scope (10s TTL +
+      // roster-change invalidation) and apply filter_status / filter_server / filter_alias /
+      // compact in memory so callers with distinct filters share the same DB snapshot.
+      // Members restricted to granted agents always get scopeKey = null and read fresh.
+      const scopeKey = allStatusScopeKey(readScope);
+      const cached = cachedAllStatusBase(scopeKey, () => {
+        let sql = "SELECT * FROM sessions WHERE 1=1";
+        const params: any[] = [];
+        sql = addAgentNetworkScope(sql, params, readScope, { alias: "alias", nodeId: "node_id" });
+        sql += " ORDER BY updated_at DESC";
+        // #500 step 2 — queue_depth = open tasks on that node (task-queue-ahead.ts); one GROUP BY, not one query per row.
+        const rows = db.all<any>(sql, ...params);
+        const depth = queueDepthByNode(rows.map((r: any) => r.alias));
+        // admin 2026-11-15 —— 节点职责介绍 + #6022 agy 周/5h 额度快照（合用一条 IN 查询）。
+        const nodeExtras = nodeStatusExtras(rows.map((r: any) => r.node_id).filter((id: unknown): id is string => typeof id === "string" && !!id));
+        const statusCounts = new Map<string | null, number>();
+        const sessions = rows.map((s: any) => {
+          const st = (s.status ?? null) as string | null;
+          statusCounts.set(st, (statusCounts.get(st) ?? 0) + 1);
+          const desc = descriptionSummary(s.node_id ? nodeExtras.descriptions.get(s.node_id) : null);
+          const agy_quota = (s.node_id ? nodeExtras.agyQuotas.get(s.node_id) : null) ?? null;
+          const codex_quota = (s.node_id ? nodeExtras.codexQuotas.get(s.node_id) : null) ?? null;
+          const grok_quota = (s.node_id ? nodeExtras.grokQuotas.get(s.node_id) : null) ?? null;
+          const opencode_usage = (s.node_id ? nodeExtras.opencodeUsages.get(s.node_id) : null) ?? null;
+          return { ...s, queue_depth: depth.get(queueDepthKey(s.network_id, s.alias)) ?? 0, agy_quota, codex_quota, ...(grok_quota ? { grok_quota } : {}), opencode_usage, context_usage: opencode_usage, ...(desc ? { description: desc } : {}) };
+        });
+        // `summary` counts every session in the read scope, ignoring filter_status /
+        // filter_server / filter_alias — computed directly from the same scoped snapshot.
+        const summary = Array.from(statusCounts, ([status, count]) => ({ status, count }));
+        return { sessions, summary };
       });
-
-      // `summary` has always counted every session in the read scope, ignoring
-      // filter_status / filter_server — and now filter_alias. That is fine for
-      // the patrol loop, but a caller who asked about three aliases and gets
-      // back three rows plus "idle: 96" can easily read the 96 as being about
-      // their three. A count that does not say what it counted invites exactly
-      // that. So the response now says so, rather than the semantics changing
-      // under existing callers.
-      const summaryParams: any[] = [];
-      let summarySql = "SELECT status, COUNT(*) as count FROM sessions WHERE 1=1";
-      summarySql = addAgentNetworkScope(summarySql, summaryParams, readScope, { alias: "alias", nodeId: "node_id" });
-      summarySql += " GROUP BY status";
-      const summary = db.all(summarySql, ...summaryParams);
-
-      const filtered = !!(filter_status || filter_server || aliases.length > 0);
-      return JSON.stringify({
-        ok: true,
-        sessions,
-        summary,
-        summary_scope: filtered
-          ? "every session in the read scope — NOT narrowed by the filters applied to `sessions`"
-          : "every session in the read scope",
-        sessions_returned: sessions.length,
-      });
-      });
+      const hit = cached.hit;
+      const text = renderAllStatusFromSnapshot(
+        cached,
+        { filter_status, filter_server, aliases, compact: !!compact },
+        (sessions, summary, filtered) => JSON.stringify({
+          ok: true,
+          sessions,
+          summary,
+          summary_scope: filtered
+            ? "every session in the read scope — NOT narrowed by the filters applied to `sessions`"
+            : "every session in the read scope",
+          sessions_returned: sessions.length,
+        }),
+      );
       console.log(`[${ts()}] hub → get_all_status${hit ? " (cached)" : ""}${filter_status ? ": filter=" + filter_status : ""}${filter_alias ? " alias=" + filter_alias.slice(0, 80) : ""}${readScope.networkId ? " net=" + readScope.networkId.slice(0, 12) : ""}`);
       return { content: [{ type: "text" as const, text }] };
     }
