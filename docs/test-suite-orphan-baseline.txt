@@ -54,7 +54,6 @@ test535-codex-copresence-docs
 test575-opencode-reply-ownership
 test587-codex-start-relative-timeout
 test588-codex-turn-clientid-rebind
-test6-networks
 test608-claude-cli-dependency
 test616-feishu-docker-bootstrap
 test650-anet-attach

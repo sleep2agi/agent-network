@@ -1,0 +1,78 @@
+# test6-networks CI registration report (ANet #6482 / Refs #1532)
+Date: 2026-12-23
+PR: sleep2agi/agent-network#4504
+Base: origin/main 30d1d3e12daea335a6fe9466647b03549dd3d9cb
+Suite: tests/test6-networks (qa-test6-networks)
+Product runtime changes: 0 (no server/src, agent-node/src, agent-network/src, docs-site, or package.json edits)
+
+Summary of hardening (zero assertion relaxation):
+- Hardened tests/test6-networks/Dockerfile:
+  - Pinned base image digest to
+    oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4.
+  - Switched dependency install to `bun install --frozen-lockfile --ignore-scripts`.
+  - Copied tests/lib and tests/test6-networks/run.sh and bound SOURCE_COMMIT + RUNSH_BLOB build
+    args into container ENV.
+- Hardened tests/test6-networks/run.sh (blob f3b88ed48cd244b9ca91ed026b88de6613eaf96f):
+  - Added top-of-script tests/lib/verify-l1-source.sh verification of SOURCE_COMMIT + RUNSH_BLOB.
+  - Used mktemp -d isolated HOME + COMMHUB_DB with rc-preserving EXIT cleanup trap.
+  - Bootstrapped hub_bootstrap_admin separately so test tenants netuser_a / netuser_b / netuser_c
+    are asserted to be regular non-admin users (user.role == "user"), ensuring multi-network
+    isolation assertions cannot be bypassed by first-user Hub admin privileges.
+  - Eliminated 2 vacuous always-pass fallback branches from the legacy script (stats network_id
+    and cross-user DELETE) and asserted all 40 checks across 8 sections:
+    1. Auth & Network CRUD: unauthenticated GET /api/networks HTTP 401; duplicate network name
+       rejected below quota (HTTP 400 `network name already exists`); 3rd network rejected by
+       per-user quota (HTTP 400 `quota exceeded: ...`); isolated user B network creation.
+    2. Visibility isolation: user A sees team-alpha and not team-beta; user B sees team-beta and
+       not team-alpha.
+    3. Ownership isolation: owner detail 200; cross-user GET /api/networks/:id HTTP 403
+       `access denied`; cross-user GET /api/tasks?network_id=... HTTP 403
+       `access denied to requested network`.
+    4. Cross-network MCP + REST task isolation: bound node tokens for agent-a/sender-a (alpha)
+       and agent-b/sender-b (beta); cross-network MCP send_task rejected with exact
+       `alias_not_found`; REST /api/tasks strictly isolated between alpha and beta.
+    5. Network-scoped stats: exact `network_id == NET_A_ID` with `tasks.total >= 1`; cross-user
+       GET /api/stats HTTP 403.
+    6. Invites & member role boundaries: non-member POST /api/networks/:id/invite HTTP 403
+       `owner/admin required`; node token HTTP 403 `user_token_required`; owner single-use member
+       invite + user C join as `member`; exhausted invite reuse rejected (HTTP 400); invited
+       member can view joined network but cannot create invite (HTTP 403 `owner/admin required`),
+       rename (HTTP 400 `not your network`), or delete (HTTP 400 `not your network`).
+    7. Rename & collision: owner rename reflected; cross-user rename HTTP 400 `not your network`;
+       rename collision with existing owned network rejected.
+    8. Delete & cross-user delete protection: owner create + delete removes network from list;
+       cross-user DELETE returns HTTP 400 `not your network` and leaves target network intact.
+
+Local positive, negative, and live mutation verification:
+- Positive run against live isolated Hub (30d1d3e12): 40 passed, 0 failed (rc=0).
+- Source-binding negative checks (tests/lib/verify-l1-source.sh):
+  - Malformed SOURCE_COMMIT="bad-sha" failed before Hub boot (rc=1).
+  - Mismatched RUNSH_BLOB="0000...0000" failed before Hub boot (rc=1).
+- Live 3-mutation verification against live Hub (temporary mutated copy in /tmp, zero repo edits):
+  - Cross-user detail guard flipped -> failed (got 200, expected 403).
+  - Cross-network MCP send_task guard flipped -> failed (expected ok:true, got alias_not_found).
+  - Regular member invite guard flipped -> failed (got 200, expected 403).
+  - Result: 37 passed, 3 failed (rc=1; 3/3 mutated invariants caught).
+
+Remote GitHub Actions Docker verification (--network none):
+- full-qa run 51453434914 / job 159000610567 ("Network CRUD, multi-network isolation and invite roles (Docker)"):
+  built tests/test6-networks/Dockerfile and executed
+  `docker run --rm --init --network none anet-qa-test6-networks`;
+  verified source_commit=b486b6ef49b8781de7a797735a00e73b55cbb8a9
+  runsh_blob=f3b88ed48cd244b9ca91ed026b88de6613eaf96f;
+  RESULT: 40 passed, 0 failed (~2.7s container runtime, 30s total job).
+
+CI registration and baselines:
+- Wired qa-test6-networks into .github/workflows/qa.yml (pull_request.paths + --init
+  --network none Docker job with SOURCE_COMMIT and RUNSH_BLOB) and .github/scripts/ci-docs-only.py.
+- Removed test6-networks from docs/test-suite-orphan-baseline.txt (50 -> 49, new=0).
+- Note: tests/test6-networks/Dockerfile was not listed in docs/bun-install-pin-baseline.txt
+  (unchanged).
+- CI gates verified clean: check-test-suite-registration.py (selftest 11/11; suites=383,
+  registered=312, exempt=22, orphans=49, baseline=49, new=0), ci-docs-only.py (selftest 45/45 +
+  verify 29 skippable / 3 matrix), check-workflow-structure.py (74 workflows / 156 jobs, 0 problems),
+  check-qa-paths-symmetry.py (pull_request=65), check-qa-trigger-coverage.py (168/168),
+  check-l1-paths-sync.py (92/92), check-l1-sha-binding.py (92/92), check-base-image-pin.py,
+  check-bun-install-pin.py, check-shell-rc-capture.py, check-home-path-baseline.py,
+  check-no-live-tokens.py, check-no-memory-slugs.py, check-action-pins.py (232/232),
+  check-doc-symbol-anchors.py, check-docs-integrity.py.
