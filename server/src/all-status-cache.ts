@@ -1,18 +1,97 @@
 // get_all_status response cache (perf).
 //
-// Production 2026-11-09: ~20 LLM agents each called get_all_status about once a
-// minute (465 calls / 22 min). Every call re-read all ~400 sessions and built a
-// ~580 KB JSON string (then wrapped/escaped again by MCP) — several MB of
-// short-lived garbage per call. The Hub's event loop stalled 2–9 s every few
-// seconds (663 stalls in ~2 h) and phone sends sat at 「发送中」.
-//
-// Identical requests within TTL_MS reuse one serialized response. The key is the
-// caller's full read scope (which already encodes network + per-member
-// restrictions) plus every filter, so two callers share an entry only when the
-// SQL they would run is identical. Status that is ≤10 s stale is fine for a roster.
+// #5366: Previously the cache key included filter_status / filter_server /
+// filter_alias and skipped compact=true, causing ~0.8% hit rate when callers
+// used distinct filters. Now we cache one deeply-frozen base snapshot per
+// unrestricted read scope (10 s TTL + roster-change invalidation) and apply
+// filter_alias / filter_status / filter_server / compact in memory.
+import { COMPACT_ALIAS_LIMIT, compactStatusText } from "./alias-filter.js";
+
 export const ALL_STATUS_TTL_MS = 10_000;
 const MAX_ENTRIES = 256;
+
+export type AllStatusReadScope = { networkId?: string | null; networkIds?: readonly string[] | null; agentRestriction?: unknown; denied?: string };
+export type AllStatusSummaryRow = { readonly status: string | null; readonly count: number };
+export type AllStatusBaseSnapshot = { readonly sessions: readonly Readonly<Record<string, any>>[]; readonly summary: readonly AllStatusSummaryRow[] };
+export type AllStatusFilterInput = { filter_status?: string; filter_server?: string; aliases?: readonly string[]; compact?: boolean };
+interface BaseCacheEntry { at: number; snapshot: AllStatusBaseSnapshot; rendered: Map<string, string>; }
+
 const cache = new Map<string, { at: number; text: string }>();
+const baseCache = new Map<string, BaseCacheEntry>();
+
+function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
+  if (!value || typeof value !== "object" || Object.isFrozen(value) || seen.has(value as object)) return value;
+  seen.add(value as object);
+  for (const v of Array.isArray(value) ? value : Object.values(value as Record<string, unknown>)) deepFreeze(v, seen);
+  return Object.freeze(value);
+}
+
+/** Canonical key for an unrestricted read scope; returns null for restricted/denied scopes (never cached). */
+export function allStatusScopeKey(scope: AllStatusReadScope | null | undefined): string | null {
+  if (!scope || scope.agentRestriction || scope.denied) return null;
+  if (scope.networkId) return JSON.stringify(["nets", [scope.networkId]]);
+  if (scope.networkIds == null) return JSON.stringify(["all"]);
+  return JSON.stringify(["nets", [...new Set(scope.networkIds)].sort()]);
+}
+
+/** Return the cached immutable base snapshot for `scopeKey`, or build, freeze, store and return it. */
+export function cachedAllStatusBase(
+  scopeKey: string | null,
+  build: () => AllStatusBaseSnapshot,
+  now: () => number = Date.now,
+): { snapshot: AllStatusBaseSnapshot; hit: boolean; entry: BaseCacheEntry | null } {
+  if (scopeKey === null) return { snapshot: build(), hit: false, entry: null };
+  const t = now();
+  const hit = baseCache.get(scopeKey);
+  if (hit && t - hit.at < ALL_STATUS_TTL_MS) return { snapshot: hit.snapshot, hit: true, entry: hit };
+  const snapshot = deepFreeze(build());
+  if (baseCache.size >= MAX_ENTRIES) {
+    for (const [k, v] of baseCache) if (t - v.at >= ALL_STATUS_TTL_MS) baseCache.delete(k);
+    if (baseCache.size >= MAX_ENTRIES) baseCache.delete(baseCache.keys().next().value!);
+  }
+  const entry: BaseCacheEntry = { at: t, snapshot, rendered: new Map() };
+  baseCache.set(scopeKey, entry);
+  return { snapshot, hit: false, entry };
+}
+
+/** Filter and project an immutable base snapshot into a fresh JSON response string. */
+export function renderAllStatusFromSnapshot(
+  cached: { snapshot: AllStatusBaseSnapshot; entry: BaseCacheEntry | null },
+  filters: AllStatusFilterInput,
+  formatFull: (sessions: readonly Readonly<Record<string, any>>[], summary: readonly AllStatusSummaryRow[], filtered: boolean) => string,
+): string {
+  const { snapshot, entry } = cached;
+  const aliases = filters.aliases ?? [];
+  const renderKey = entry ? JSON.stringify([!!filters.compact, filters.filter_status ?? null, filters.filter_server ?? null, aliases]) : null;
+  if (renderKey !== null) {
+    const prev = entry!.rendered.get(renderKey);
+    if (prev !== undefined) return prev;
+  }
+  const aliasSet = aliases.length > 0 ? new Set(aliases) : null;
+  const hasFilter = !!(filters.filter_status || filters.filter_server || aliasSet);
+  const matches = (s: Readonly<Record<string, any>>) =>
+    (!filters.filter_status || s.status === filters.filter_status) &&
+    (!filters.filter_server || s.server === filters.filter_server) &&
+    (!aliasSet || aliasSet.has(s.alias));
+
+  let text: string;
+  if (filters.compact) {
+    const out: Array<Record<string, unknown> & { alias: string }> = [];
+    for (const s of snapshot.sessions) {
+      if (!matches(s)) continue;
+      out.push({
+        alias: s.alias, node_id: s.node_id ?? null, network_id: s.network_id ?? null, agent: s.agent ?? null,
+        model: s.model ?? null, status: s.status ?? null, last_seen_at: s.last_seen_at ?? null, process_in_flight_count: s.process_in_flight_count ?? null,
+      });
+      if (out.length > COMPACT_ALIAS_LIMIT) break;
+    }
+    text = compactStatusText([...aliases], out);
+  } else {
+    text = formatFull(hasFilter ? snapshot.sessions.filter(matches) : snapshot.sessions, snapshot.summary, hasFilter);
+  }
+  if (renderKey !== null && entry!.rendered.size < 64) entry!.rendered.set(renderKey, text);
+  return text;
+}
 
 export function allStatusCacheKey(scope: unknown, filters: unknown): string {
   return JSON.stringify([scope, filters]);
@@ -33,17 +112,8 @@ export function cachedAllStatus(key: string | null, build: () => string, now: ()
   return { text, hit: false };
 }
 
-/**
- * The roster itself changed: a node appeared, came back online, or went offline.
- *
- * "≤10 s stale is fine" holds for a node's working/idle status, not for whether the node exists.
- * A node that had just registered was missing from every cached answer for up to 10 s, so a peer
- * asked to hand a task to it right away looked it up, did not find it, and did nothing
- * (tests/node-caller-identity/compat.ts, "121-sends": red since this cache was added).
- * These transitions happen when a node starts or stops, not on heartbeats, so dropping the
- * cache here costs one rebuild per start/stop.
- */
-export function invalidateAllStatusCache(): void { cache.clear(); }
+/** The roster itself changed (node appeared, returned, or went offline): drop cached snapshots immediately. */
+export function invalidateAllStatusCache(): void { cache.clear(); baseCache.clear(); }
 
 const OFFLINE = new Set(["offline", "stale"]);
 /** True when a status report adds a session or moves it across the online/offline line. */
@@ -53,4 +123,4 @@ export function rosterChanged(priorStatus: string | null | undefined, nextStatus
 }
 
 /** Tests only. */
-export function clearAllStatusCache(): void { cache.clear(); }
+export function clearAllStatusCache(): void { cache.clear(); baseCache.clear(); }

@@ -28,6 +28,7 @@
 
 import { timedJob } from "./route-timing.js";
 import { db } from "./db.js";
+import { invalidateAllStatusCache } from "./all-status-cache.js";
 
 export type StaleSweepResult = {
   startedAt: string;
@@ -74,6 +75,7 @@ export function sweepStaleSessions(cutoffMinutes = staleCutoffMinutes()): StaleS
       [cutoff],
     );
     markedOffline = res.changes ?? 0;
+    if (markedOffline > 0) invalidateAllStatusCache();
   } catch (e: any) {
     console.log(`[commhub stale-sweep] failed: ${e?.message ?? e}`);
   }
