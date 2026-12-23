@@ -60,6 +60,7 @@ on:
       - 'tests/test9-permissions/**'
       - 'tests/qa-rfc028-provider-probe/**'
       - 'tests/test292-e2e-identity-fixtures/**'
+      - 'tests/test10-token-ratelimit/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -600,6 +601,26 @@ jobs:
 
       - name: Run qa-test292-identity-fixtures
         run: docker run --rm --init --network none anet-qa-test292-identity-fixtures
+
+  qa-test10-token-ratelimit:
+    name: Token boundaries, revocation and auth rate limit (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test10-token-ratelimit"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test10-token-ratelimit
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test10-token-ratelimit/run.sh)" \
+            -t anet-qa-test10-token-ratelimit \
+            -f tests/test10-token-ratelimit/Dockerfile .
+
+      - name: Run qa-test10-token-ratelimit
+        run: docker run --rm --init --network none anet-qa-test10-token-ratelimit
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了

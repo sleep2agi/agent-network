@@ -89,6 +89,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test9-permissions": {"test9-permissions"},
     "qa-rfc028-provider-probe": {"qa-rfc028-provider-probe"},
     "qa-test292-identity-fixtures": {"test292-e2e-identity-fixtures"},
+    "qa-test10-token-ratelimit": {"test10-token-ratelimit"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},
