@@ -28,10 +28,22 @@ Local negative / mutation verification:
   flipped 3/3 red (pass=0 fail=3, rc=1).
 - Daemon SSRF unit verification: agent-node/src/runtime/probe-daemon.test.ts 25 pass, 0 fail.
 
+Remote GitHub Actions Docker verification (--network none):
+- full-qa run 51421043141 / job 158889698814 ("RFC-028 provider registry and SSRF probe e2e (Docker)"):
+  built tests/qa-rfc028-provider-probe/Dockerfile (pinned oven/bun:1.3.14 + node:22.22.2-bookworm-slim
+  digests, --frozen-lockfile --ignore-scripts) and executed with `docker run --rm --init --network none`;
+  verified source_commit=b248b2377c9b745ca45fa13e0d97291545a68c0a
+  runsh_blob=bffca254a0b03ae9efa5f205c204f1d2f5546967;
+  RFC-028 P1 e2e — PASS=51 FAIL=0 SKIP=0 (21s runtime, 2m31s total job).
+
 CI registration and baselines:
 - Wired qa-rfc028-provider-probe into .github/workflows/qa.yml (pull_request.paths + --init
   --network none Docker job with SOURCE_COMMIT and RUNSH_BLOB) and .github/scripts/ci-docs-only.py.
 - Removed qa-rfc028-provider-probe from docs/test-suite-orphan-baseline.txt (53 -> 52, new=0).
 - Removed tests/qa-rfc028-provider-probe/Dockerfile from docs/bun-install-pin-baseline.txt
   (36 -> 35).
-- Remote GitHub Actions --network none Docker verification: pending full-qa run on PR.
+- CI gates: registration selftest 11/11 (383 suites, 309 registered, 22 exempt, 52 remaining baseline,
+  new=0), ci-docs-only selftest 45/45 + verify (26 skippable / 3 matrix), workflow structure 74 files /
+  153 jobs (0 problems), qa paths symmetry & trigger coverage (165/165), L1 paths sync (92/92),
+  L1 SHA binding (92/92), base-image pin & bun-install pin & test-file coverage (1169/1169) &
+  action pins (229/229) & doc source/symbol pins all clean.
