@@ -308,7 +308,14 @@ export function createCodexHealthMonitor(opts: CodexHealthMonitorOptions) {
     running = true;
     try {
       const url = opts.appServerUrl();
-      appServer = url ? await opts.probeAppServer(url) : undefined;
+      let probed = url ? await opts.probeAppServer(url) : undefined;
+      if (probed && !probed.ok && opts.appServerUrl() !== url) {
+        // #5882 — The probed URL was intentionally parked or replaced while the probe was
+        // in flight; drop the stale failure so neither health nor watchdog treats a planned
+        // reload as a crash.
+        probed = opts.appServerUrl() ? appServer : undefined;
+      }
+      appServer = probed;
       if (appServer && opts.onAppServerProbe) appServer = opts.onAppServerProbe(appServer);
       if (opts.tuiSession) tui = (opts.probeTui ?? probeTmuxTui)(opts.tuiSession);
       if (opts.probeNativeTui) {

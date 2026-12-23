@@ -158,6 +158,13 @@ export function createAppServerWatchdog(opts: AppServerWatchdogOptions) {
     noteExit(): void {
       exitKnown = true;
     },
+    /** #5882 — Planned shutdown (hot secret reload): clear transient exit/probe counters without forgiving past crash budget or sticky give-up. */
+    noteIntentionalStop(): void {
+      if (phase === "watching") {
+        consecutive = 0;
+        exitKnown = false;
+      }
+    },
     state(): AppServerWatchdogState {
       return { phase, restarts: [...restarts], consecutiveFailures: consecutive, lastRestartError, gaveUpReason };
     },
