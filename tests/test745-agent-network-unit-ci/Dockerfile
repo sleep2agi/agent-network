@@ -7,7 +7,7 @@ ARG BUN_VERSION=1.3.14
 ARG BUN_LINUX_X64_SHA256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends bash build-essential ca-certificates curl git python3 unzip util-linux \
+  && apt-get install -y --no-install-recommends bash build-essential ca-certificates curl git procps python3 tmux unzip util-linux \
   && rm -rf /var/lib/apt/lists/*
 
 RUN curl --fail --silent --show-error --location \
@@ -40,6 +40,7 @@ COPY deploy/hub/hub-daemon.sh ./deploy/hub/hub-daemon.sh
 # daemon-codex-inventory.test.ts 跨包 import server 的 codex-inventory。
 # 没有这行时容器里不存在 server/,模块解析红在「找不到文件」。
 COPY server/src/shared/codex-inventory.ts ./server/src/shared/codex-inventory.ts
+COPY tests/test745-agent-network-unit-ci/claude-orphans.py ./tests/test745-agent-network-unit-ci/claude-orphans.py
 COPY tests/test745-agent-network-unit-ci/run.sh ./tests/test745-agent-network-unit-ci/run.sh
 
 ARG SOURCE_COMMIT

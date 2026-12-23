@@ -26,6 +26,14 @@ import { recoveryStamp, runDaemonRecovery } from "../src/daemon-recover.js";
 import { formatScrubbedEnvLine, scrubInheritedSessionIdentityEnv } from "../src/daemon-inherited-env.js";
 import { dirname, isAbsolute, join, resolve } from "path";
 import { fileURLToPath } from "url";
+import {
+  CLAUDE_LAUNCH_ID,
+  claudeDescendants,
+  claudeDescendantsWithFloor,
+  readLinuxBootId,
+  resolvePersistedClaudeLaunch,
+  type PersistedClaudeLaunch,
+} from "../src/claude-descendants.js";
 import { homedir, hostname, tmpdir } from "os";
 import { spawn, spawnSync, execSync, execFileSync } from "child_process";
 import { createHash, randomBytes, randomUUID } from "crypto";
@@ -2727,13 +2735,61 @@ async function pickClaudeSession(alias: string, cwd: string = process.cwd()): Pr
 }
 
 let claudeSessionIdSupport: boolean | null = null;
-function claudeSupportsSessionId(): boolean {
-  if (claudeSessionIdSupport !== null) return claudeSessionIdSupport;
+async function reapClaudeChildren(tag: string) {
+  if (process.platform !== "linux" || !process.getuid) return;
   try {
-    const help = execSync("claude --help", { encoding: "utf-8", timeout: 5000 });
+    const scope = claudeDescendants(realEnumerator(), tag, process.pid, process.getuid());
+    if (scope.owned.length && (await reapOwnedGeneration(scope.owned, scope.stillOwned)).length) {
+      console.warn("[anet] Could not confirm all Claude child processes exited.");
+    }
+  } catch {
+    console.warn("[anet] Claude child ownership unavailable. Skipped unverified cleanup.");
+  }
+}
+
+async function reapPersistedClaudeLaunch(
+  record: unknown,
+  expectedWrapperBirth?: string,
+): Promise<{ residuals: StopResidual[]; killed: boolean }> {
+  if (process.platform !== "linux" || !process.getuid) return { residuals: [], killed: false };
+  const resolved = resolvePersistedClaudeLaunch(record, process.getuid(), readLinuxBootId(), expectedWrapperBirth);
+  if (resolved.kind === "stale_boot") return { residuals: [], killed: false };
+  if (resolved.kind === "invalid") {
+    return {
+      residuals: [{ kind: "process", detail: `invalid Claude launch ownership receipt (${resolved.reason})` }],
+      killed: false,
+    };
+  }
+  try {
+    const { launchId, wrapperBirthTicks, uid } = resolved.launch;
+    const scope = claudeDescendantsWithFloor(realEnumerator(), launchId, wrapperBirthTicks, uid, [process.pid]);
+    if (scope.owned.length === 0) return { residuals: [], killed: false };
+    const residuals = await reapOwnedGeneration(scope.owned, scope.stillOwned);
+    return { residuals, killed: residuals.length === 0 };
+  } catch (e: any) {
+    return {
+      residuals: [{ kind: "process", detail: `Claude descendant ownership unavailable (${e?.message || "proc scan failed"})` }],
+      killed: false,
+    };
+  }
+}
+
+async function claudeSupportsSessionId(): Promise<boolean> {
+  if (claudeSessionIdSupport !== null) return claudeSessionIdSupport;
+  // A probe also executes the external program. Give it a separate lifetime,
+  // including on nonzero exit and timeout. Keep shell lookup for Windows .cmd.
+  const tag = randomUUID();
+  try {
+    const help = process.platform === "linux"
+      ? execFileSync("claude", ["--help"], {
+        encoding: "utf-8", timeout: 5000, env: { ...process.env, [CLAUDE_LAUNCH_ID]: tag },
+      })
+      : execSync("claude --help", { encoding: "utf-8", timeout: 5000 });
     claudeSessionIdSupport = help.includes("--session-id");
   } catch {
     claudeSessionIdSupport = false;
+  } finally {
+    await reapClaudeChildren(tag);
   }
   return claudeSessionIdSupport;
 }
@@ -8722,7 +8778,7 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     }
 
     let launchedWithResume = false;
-    const supportsSessionId = claudeSupportsSessionId();
+    const supportsSessionId = await claudeSupportsSessionId();
     if (!supportsSessionId) {
       console.warn(`[anet] ⚠ Your Claude Code CLI does not advertise --session-id. Upgrade @anthropic-ai/claude-code to avoid first-run resume drift.`);
       claudeArgs.push("--resume", profile.session);
@@ -8759,43 +8815,113 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     }
     await new Promise<void>(async (resolve) => {
       let child: ReturnType<typeof spawn>;
+      const childTag = randomUUID();
       try {
-        child = await spawnOwnedNodeChild(nodeId, launchGeneration, () => spawn("claude", claudeArgs, { env, stdio: "inherit" }));
+        // Mark only this Claude spawn. Do not mark helpers, sibling nodes, or
+        // the parent CLI. Nothing on disk or on argv can select another launch.
+        let claudeLaunch: PersistedClaudeLaunch | undefined;
+        if (process.platform === "linux" && process.getuid) {
+          env[CLAUDE_LAUNCH_ID] = childTag;
+          const wrapperBirthStr = processBirth(process.pid);
+          const wrapperBirthTicks = wrapperBirthStr ? Number(wrapperBirthStr) : NaN;
+          const bootId = readLinuxBootId();
+          if (!Number.isSafeInteger(wrapperBirthTicks) || wrapperBirthTicks <= 0 || !bootId) {
+            throw new Error("NODE_CLAUDE_LAUNCH_IDENTITY_UNAVAILABLE");
+          }
+          claudeLaunch = {
+            launchId: childTag,
+            uid: process.getuid(),
+            wrapperBirthTicks,
+            bootId,
+          };
+        }
+        child = await spawnOwnedNodeChild(
+          nodeId,
+          launchGeneration,
+          () => spawn("claude", claudeArgs, { env, stdio: "inherit" }),
+          claudeLaunch ? { claudeLaunch } : undefined,
+        );
       } catch (error: any) {
         console.error(`[anet] ❌ ${error?.message || error}`);
         process.exit(1);
       }
       const pidFile = join(nodesDir(), nodeId, ".pid");
       if (child.pid) writeFileSync(pidFile, String(child.pid));
-      child.on("exit", (code) => {
-        try { rmSync(pidFile, { force: true }); } catch {}
-        // #486 P0 — only print the "session pinned / saved" success line
-        // when claude actually exited cleanly. Old behavior printed it
-        // after ANY exit (including error paths where claude died with
-        // an argument-parse error), giving scripted callers a false-
-        // success signal. Non-zero exit propagates via process.exit
-        // below; treating exit 0 as the only success path also protects
-        // against upstream claude bugs that emit an error to stderr but
-        // still exit 0 (rare but observed pre-#486 fix).
-        if ((code ?? 0) === 0) {
-          if (forceNewSession) {
-            console.log(`\n[anet] New Claude Code session saved: ${profile.session?.slice(0, 8)}...`);
-          } else if (!launchedWithResume) {
-            console.log(`\n[anet] Claude Code session pinned: ${profile.session?.slice(0, 8)}...`);
-          }
+      const cleanupPidFile = () => {
+        // A concurrent start may have written a replacement pidfile during cleanup.
+        try {
+          if (readFileSync(pidFile, "utf8").trim() === String(child.pid)) rmSync(pidFile, { force: true });
+        } catch {}
+      };
+      let finalizing: Promise<void> | null = null;
+      const detachTerminationSignals = () => {
+        if (process.platform === "linux") {
+          process.off("SIGHUP", onSighup);
+          process.off("SIGTERM", onSigterm);
         }
-        // Use the child's exit code as the parent's exit code via the
-        // fa08eb4 wrap's natural process.exit(0) path. For non-zero exits,
-        // surface explicitly so callers see the failure code.
-        if (code && code !== 0) process.exit(code);
-        resolve();
+      };
+      const onTerminationSignal = (sig: NodeJS.Signals) => {
+        if (finalizing) return;
+        detachTerminationSignals();
+        finalizing = (async () => {
+          if (child.pid && child.exitCode === null && child.signalCode === null) {
+            const childBirth = processBirth(child.pid);
+            if (childBirth) {
+              await reapOwnedGeneration([{ pid: child.pid, birth: childBirth }]);
+            } else {
+              try { child.kill("SIGTERM"); } catch {}
+            }
+          }
+          await reapClaudeChildren(childTag);
+          cleanupPidFile();
+          process.exit(sig === "SIGHUP" ? 129 : 143);
+        })();
+      };
+      const onSighup = () => onTerminationSignal("SIGHUP");
+      const onSigterm = () => onTerminationSignal("SIGTERM");
+      if (process.platform === "linux") {
+        process.on("SIGHUP", onSighup);
+        process.on("SIGTERM", onSigterm);
+      }
+      child.on("exit", async (code) => {
+        detachTerminationSignals();
+        if (finalizing) return;
+        finalizing = (async () => {
+          await reapClaudeChildren(childTag);
+          cleanupPidFile();
+          // #486 P0 — only print the "session pinned / saved" success line
+          // when claude actually exited cleanly. Old behavior printed it
+          // after ANY exit (including error paths where claude died with
+          // an argument-parse error), giving scripted callers a false-
+          // success signal. Non-zero exit propagates via process.exit
+          // below; treating exit 0 as the only success path also protects
+          // against upstream claude bugs that emit an error to stderr but
+          // still exit 0 (rare but observed pre-#486 fix).
+          if ((code ?? 0) === 0) {
+            if (forceNewSession) {
+              console.log(`\n[anet] New Claude Code session saved: ${profile.session?.slice(0, 8)}...`);
+            } else if (!launchedWithResume) {
+              console.log(`\n[anet] Claude Code session pinned: ${profile.session?.slice(0, 8)}...`);
+            }
+          }
+          // Use the child's exit code as the parent's exit code via the
+          // fa08eb4 wrap's natural process.exit(0) path. For non-zero exits,
+          // surface explicitly so callers see the failure code.
+          if (code && code !== 0) process.exit(code);
+          resolve();
+        })();
       });
-      child.on("error", (err) => {
-        try { rmSync(pidFile, { force: true }); } catch {}
-        console.error(`[anet] ❌ spawn claude failed: ${err.message || err}`);
-        // #486 P0 — was `resolve()` → main() natural exit 0 → scripted
-        // callers see spawn ENOENT as success. Propagate as failure.
-        process.exit(1);
+      child.on("error", async (err) => {
+        detachTerminationSignals();
+        if (finalizing) return;
+        finalizing = (async () => {
+          await reapClaudeChildren(childTag);
+          cleanupPidFile();
+          console.error(`[anet] ❌ spawn claude failed: ${err.message || err}`);
+          // #486 P0 — was `resolve()` → main() natural exit 0 → scripted
+          // callers see spawn ENOENT as success. Propagate as failure.
+          process.exit(1);
+        })();
       });
     });
   }
@@ -8806,6 +8932,7 @@ type LifecycleOwnerRecord = {
   schema: 1; state: "starting" | "stopping" | "stopped";
   generation?: string; wrapperPid?: number; wrapperBirth?: string;
   processes?: LifecycleProcessIdentity[];
+  claudeLaunch?: PersistedClaudeLaunch;
   startInvokedAt?: number; stopInvokedAt?: number;
 };
 type LifecycleLockOwner = { schema: 1; pid: number; birth: string; operation: string; generation?: string };
@@ -8982,7 +9109,12 @@ async function admitNodeStart(nodeId: string, invokedAt: number, expectedRecover
   }, "start-admit");
 }
 
-async function spawnOwnedNodeChild<T extends ReturnType<typeof spawn>>(nodeId: string, generation: string, spawnChild: () => T): Promise<T> {
+async function spawnOwnedNodeChild<T extends ReturnType<typeof spawn>>(
+  nodeId: string,
+  generation: string,
+  spawnChild: () => T,
+  extraOwner?: Partial<Pick<LifecycleOwnerRecord, "claudeLaunch">>,
+): Promise<T> {
   return await withLifecycleLock(nodeId, async () => {
     const owner = readLifecycleOwner(nodeId);
     if (!owner || owner.state !== "starting" || owner.generation !== generation) throw new Error("NODE_START_CANCELLED_BY_CONCURRENT_STOP");
@@ -8994,7 +9126,11 @@ async function spawnOwnedNodeChild<T extends ReturnType<typeof spawn>>(nodeId: s
       try { child.kill(process.platform === "win32" ? undefined : "SIGKILL"); } catch {}
       throw new Error(`NODE_CHILD_BIRTH_UNAVAILABLE: pid=${child.pid}`);
     }
-    writeLifecycleOwner(nodeId, { ...owner, processes: [...(owner.processes || []), { pid: child.pid, birth, role: "agent" }] });
+    writeLifecycleOwner(nodeId, {
+      ...owner,
+      ...(extraOwner || {}),
+      processes: [...(owner.processes || []), { pid: child.pid, birth, role: "agent" }],
+    });
     return child;
   }, "spawn", generation);
 }
@@ -12976,13 +13112,17 @@ function nodeSocketResiduals(profile: Profile): StopResidual[] {
 // The child pidfile is written only after spawn, so converge on the alias-
 // bearing generation. Linux birth ticks are revalidated before every signal;
 // a recycled PID is never signalled.
-async function reapOwnedGeneration(owned: readonly LifecycleProcessIdentity[]): Promise<StopResidual[]> {
+async function reapOwnedGeneration(
+  owned: readonly Pick<LifecycleProcessIdentity, "pid" | "birth">[],
+  stillOwned?: (p: Pick<LifecycleProcessIdentity, "pid" | "birth">) => boolean,
+): Promise<StopResidual[]> {
   const audit = () => owned.map(identity => ({ identity, snapshot: processIdentitySnapshot(identity.pid) }));
   const survivors = () => audit().filter(({ identity, snapshot }) =>
     snapshot.kind === "live" && snapshot.birth === identity.birth).map(x => x.identity);
   const unverifiable = () => audit().filter(({ snapshot }) => snapshot.kind === "unverifiable").map(x => x.identity);
   const signalOwned = (signal: NodeJS.Signals) => {
     for (const identity of owned) {
+      if (stillOwned && !stillOwned(identity)) continue;
       // One authoritative snapshot distinguishes gone/live/unverifiable. A
       // different birth is reuse; null is never compared to null.
       const snapshot = processIdentitySnapshot(identity.pid);
@@ -13905,11 +14045,15 @@ async function stopResolvedNode(resolved: { id: string; profile: Profile }, stop
   const borrowedHostSelected = hasBorrowedV1Intent(join(nodesDir(),resolved.id),resolved.profile);
   let stopGeneration = "";
   let stopProcesses: LifecycleProcessIdentity[] = [];
+  let priorClaudeLaunch: PersistedClaudeLaunch | undefined;
+  let priorWrapperBirth: string | undefined;
   try {
     await withLifecycleLock(resolved.id, () => {
       const prior = readLifecycleOwner(resolved.id);
       if (windowsSdkStop) console.log(`[anet] Windows SDK stop: receipt=${prior ? prior.state : "missing"}, identities=${prior?.processes?.length ?? 0}`);
       stopGeneration = prior?.generation || randomUUID();
+      priorClaudeLaunch = prior?.claudeLaunch;
+      priorWrapperBirth = prior?.wrapperBirth;
       let roots = prior?.processes || [];
       if (process.platform === "win32" && resolved.profile.runtime === "claude-agent-sdk" && !prior) {
         throw new Error("WINDOWS_SDK_OWNER_RECEIPT_REQUIRED; refusing alias/PID-only discovery");
@@ -13951,6 +14095,7 @@ async function stopResolvedNode(resolved: { id: string; profile: Profile }, stop
         schema: 1, state: "stopping", stopInvokedAt, generation: stopGeneration,
         ...(prior?.wrapperPid ? { wrapperPid: prior.wrapperPid, wrapperBirth: prior.wrapperBirth } : {}),
         processes: stopProcesses,
+        ...(prior?.claudeLaunch ? { claudeLaunch: prior.claudeLaunch } : {}),
         ...(prior?.startInvokedAt ? { startInvokedAt: prior.startInvokedAt } : {}),
       });
     }, "stop-intent");
@@ -14190,6 +14335,16 @@ async function stopResolvedNode(resolved: { id: string; profile: Profile }, stop
     for (const residual of generationResiduals) console.error(`[anet]    residual ${residual.kind}: ${residual.detail}`);
     process.exit(1);
   }
+  let claudeDescendantsKilled = false;
+  if (allowLegacyTmuxNameSweep && priorClaudeLaunch) {
+    const claudeReap = await reapPersistedClaudeLaunch(priorClaudeLaunch, priorWrapperBirth);
+    if (claudeReap.residuals.length > 0) {
+      console.error(`[anet] STOP_TIMEOUT: could not prove "${displayName}" Claude descendants stopped; hub was not notified offline.`);
+      for (const residual of claudeReap.residuals) console.error(`[anet]    residual ${residual.kind}: ${residual.detail}`);
+      process.exit(1);
+    }
+    claudeDescendantsKilled = claudeReap.killed;
+  }
   const stopResult = allowLegacyTmuxNameSweep
     ? clearAuditedLegacyPidFile(resolved.id)
     : clearStoppedIdentityPidFile(resolved.id);
@@ -14313,9 +14468,10 @@ async function stopResolvedNode(resolved: { id: string; profile: Profile }, stop
       throw new Error("NODE_STOP_GENERATION_CHANGED");
     }
     if (owner.state === "stopped") return;
-    writeLifecycleOwner(resolved.id, { ...(owner || { schema: 1 }), schema: 1, state: "stopped", stopInvokedAt });
+    const { claudeLaunch: _clearedClaudeLaunch, ...stoppedOwner } = owner;
+    writeLifecycleOwner(resolved.id, { ...stoppedOwner, schema: 1, state: "stopped", stopInvokedAt });
   }, "stop-complete", stopGeneration);
-  const killed = stopResult.status === "stopped" || opencodeAgentSignalled;
+  const killed = stopResult.status === "stopped" || opencodeAgentSignalled || claudeDescendantsKilled;
   // Always notify server — even if PID file missing, server may have stale session
   await notifyServerOffline(resolved.profile, resolved.id);
   if (killed || tmuxKilled) {
@@ -20643,6 +20799,8 @@ async function doctorCommand() {
 // fixes (process.exit in createInteractiveCommand / dispatch end) didn't
 // help because they don't change the module's top-level await profile.
 async function main() {
+  // A nested anet invocation owns its own children, not the calling Claude's.
+  delete process.env[CLAUDE_LAUNCH_ID];
 // #215 (P0) — universal --help / -h intercept: never let a subcommand's
 // `--help` argv slip into business logic. Without this, `anet token create
 // --help` SIGNS a real token, `anet run --help` STARTS a real SSE listener
