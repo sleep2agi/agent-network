@@ -14471,10 +14471,11 @@ async function stopResolvedNode(resolved: { id: string; profile: Profile }, stop
     const { claudeLaunch: _clearedClaudeLaunch, ...stoppedOwner } = owner;
     writeLifecycleOwner(resolved.id, { ...stoppedOwner, schema: 1, state: "stopped", stopInvokedAt });
   }, "stop-complete", stopGeneration);
-  const killed = stopResult.status === "stopped" || opencodeAgentSignalled || claudeDescendantsKilled;
+  const killed = stopResult.status === "stopped" || opencodeAgentSignalled;
+  const processKilled = killed || claudeDescendantsKilled;
   // Always notify server — even if PID file missing, server may have stale session
   await notifyServerOffline(resolved.profile, resolved.id);
-  if (killed || tmuxKilled) {
+  if (processKilled || tmuxKilled) {
     const tmuxLabels: string[] = [];
     if (identityTeardownKilled) tmuxLabels.push("identity");
     if (tmuxTuiKilled) tmuxLabels.push("tui");
@@ -14482,7 +14483,7 @@ async function stopResolvedNode(resolved: { id: string; profile: Profile }, stop
     if (tmuxBridgeKilled) tmuxLabels.push("bridge");
     const what = [
       tmuxLabels.length ? `tmux(${tmuxLabels.join("+")})` : null,
-      killed ? "process" : null,
+      processKilled ? "process" : null,
     ].filter(Boolean).join(" + ");
     console.log(`[anet] Stopped "${displayName}" (${what} killed, server notified)`);
   } else {
