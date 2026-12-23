@@ -17,8 +17,10 @@ const MINE = "/w/.anet/nodes/mine/codex-home";
 const tmux = (args: string[], env?: NodeJS.ProcessEnv) =>
   execFileSync("tmux", ["-L", SOCK, "-f", "/dev/null", ...args], { encoding: "utf-8", env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
 const panePid = (session: string): number => {
-  const out = tmux(["list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}"]);
-  const row = out.split("\n").map((l) => l.split("\t")).find(([s]) => s === session);
+  // tmux 3.3a replaces a tab in this format with "_". These private
+  // test session names never include "|".
+  const out = tmux(["list-panes", "-a", "-F", "#{session_name}|#{pane_pid}"]);
+  const row = out.split("\n").map((l) => l.split("|")).find(([s]) => s === session);
   if (!row) throw new Error(`no pane for ${session}`);
   return Number(row[1]);
 };
