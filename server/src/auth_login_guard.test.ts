@@ -104,6 +104,65 @@ describe("LoginFailureLockout", () => {
 
     expect(lockout.recordFailure("alice", 3).locked).toBe(false);
   });
+
+  test("#6663 isolates lockout by (username, clientIp) so one bad IP cannot DoS another IP", () => {
+    const lockout = new LoginFailureLockout(5, 30_000, 900_000);
+    const t0 = 1_700_000_000_000;
+    const ipA = "203.0.113.10";
+    const ipB = "198.51.100.20";
+
+    for (let i = 0; i < 4; i++) {
+      expect(lockout.recordFailure("admin", t0 + i, ipA).locked).toBe(false);
+    }
+    const lockedA = lockout.recordFailure("admin", t0 + 5, ipA);
+    expect(lockedA.locked).toBe(true);
+    expect(lockedA.lockMs).toBe(30_000);
+
+    // Same IP (including IPv4-mapped IPv6 form) is locked; another IP is NOT locked.
+    expect(lockout.check("admin", t0 + 6, ipA).locked).toBe(true);
+    expect(lockout.check("ADMIN", t0 + 6, `::ffff:${ipA}`).locked).toBe(true);
+    expect(lockout.check("admin", t0 + 6, ipB).locked).toBe(false);
+
+    // Real admin logging in from IP B clears IP B only — attacker IP A stays locked.
+    lockout.recordSuccess("admin", ipB);
+    expect(lockout.check("admin", t0 + 7, ipA).locked).toBe(true);
+
+    // Same IP continues exponential backoff 30s -> 60s -> 120s -> ... -> 15m
+    let now = t0 + 30_006;
+    for (const expectedMs of [60_000, 120_000, 240_000, 480_000, 900_000, 900_000]) {
+      const next = lockout.recordFailure("admin", now, ipA);
+      expect(next.locked).toBe(true);
+      expect(next.lockMs).toBe(expectedMs);
+      now += expectedMs + 1;
+    }
+  });
+
+  test("#6663 decays stale failure counts after quiet window >= maxLockMs", () => {
+    const lockout = new LoginFailureLockout(5, 30_000, 900_000);
+    const t0 = 1_700_000_000_000;
+    const ip = "203.0.113.55";
+
+    // 1. Unlocked failures (4 attempts) decay cleanly after 15m silence.
+    for (let i = 0; i < 4; i++) {
+      expect(lockout.recordFailure("admin", t0 + i, ip).failures).toBe(i + 1);
+    }
+    const afterQuiet = lockout.recordFailure("admin", t0 + 3 + 900_000, ip);
+    expect(afterQuiet.locked).toBe(false);
+    expect(afterQuiet.failures).toBe(1);
+
+    // 2. Post-lock silence >= maxLockMs after unlock also resets back to 1 (no permanent high-tier backoff).
+    const t1 = t0 + 2_000_000;
+    for (let i = 0; i < 5; i++) lockout.recordFailure("admin", t1 + i, ip);
+    // 5th failure at t1 + 4 locked for 30s (until t1 + 30_004).
+    // Immediately after unlock (1ms later): still escalates to 60s.
+    const escalated = lockout.recordFailure("admin", t1 + 30_005, ip);
+    expect(escalated.locked).toBe(true);
+    expect(escalated.lockMs).toBe(60_000);
+    // Wait full quiet window (900_000ms) after the 60s lock expires (t1 + 90_005 + 900_000):
+    const resetAfterUnlockQuiet = lockout.recordFailure("admin", t1 + 90_005 + 900_000, ip);
+    expect(resetAfterUnlockQuiet.locked).toBe(false);
+    expect(resetAfterUnlockQuiet.failures).toBe(1);
+  });
 });
 
 describe("normalizeLoginUsername", () => {
