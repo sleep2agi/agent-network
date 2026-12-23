@@ -42,6 +42,8 @@ fi
 # L6 (2026-09-30): the task board's slim reads — view=summary, changes=1 with delete tombstones, ETag 304.
 FLOOR="${PG_LADDER_FLOOR:-6}"
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=feature-output.sh
+source "$SUITE_DIR/feature-output.sh"
 PG_PORT=25433
 HUB_PORT=29213
 HUB_WAIT_SECS="${HUB_WAIT_SECS:-300}"
@@ -60,6 +62,14 @@ cleanup() {
     cp "$WORK/hub.log" "$ARTIFACT_DIR/test2123-hub.log" 2>/dev/null || true
     cp "$WORK/hub-noflag.log" "$ARTIFACT_DIR/test2123-hub-noflag.log" 2>/dev/null || true
     cp "$PGSOCK/pg.log" "$ARTIFACT_DIR/test2123-pg.log" 2>/dev/null || true
+    for f in "$WORK"/features-fail-*.log; do
+      if [ -f "$f" ]; then
+        cp "$f" "$ARTIFACT_DIR/test2123-$(basename "$f")" 2>/dev/null || true
+      fi
+    done
+    if [ -f /tmp/test2123-dialect-errors.txt ]; then
+      cp /tmp/test2123-dialect-errors.txt "$ARTIFACT_DIR/test2123-dialect-errors.txt" 2>/dev/null || true
+    fi
   fi
   runuser -u postgres -- "$PG_BIN/pg_ctl" -D "$PGDATA" -m immediate stop >/dev/null 2>&1 || true
 }
@@ -178,9 +188,7 @@ run_pg_tests_rc() {
     COMMHUB_TEST_PG_URL="postgres://anet_tester:$TEST_PW@127.0.0.1:$PG_PORT/$db" \
     COMMHUB_PG_EXPERIMENTAL=1 \
     bun test "$file" 2>&1)" || rc=$?
-  printf '%s\n' "$out" | grep -E '^\((pass|fail)\)|^ *[0-9]+ (pass|fail)$|^error:' || true
-  echo "[features] $file rc=$rc"
-  [ "$rc" -eq 0 ] || features_rc=1
+  report_pg_feature_output "$file" '^\((pass|fail)\)|^ *[0-9]+ (pass|fail)$|^error:' "$rc" "$out"
 }
 run_pg_tests_rc anet_sched_test src/scheduled-tasks-http.test.ts
 run_pg_tests_rc anet_node_adoption_test src/node-daemon-bindings.test.ts
@@ -311,9 +319,7 @@ run_pg_script_rc() {
     COMMHUB_TEST_PG_URL="postgres://anet_tester:$TEST_PW@127.0.0.1:$PG_PORT/$db" \
     COMMHUB_PG_EXPERIMENTAL=1 \
     bun "$script" 2>&1)" || rc=$?
-  printf '%s\n' "$out" | grep -E '^(PASS|FAIL|INFO|ROWID_TABLES_FAILED=)|^error:' || true
-  echo "[features] $script rc=$rc"
-  [ "$rc" -eq 0 ] || features_rc=1
+  report_pg_feature_output "$script" '^(PASS|FAIL|INFO|ROWID_TABLES_FAILED=)|^error:' "$rc" "$out"
 }
 run_pg_script_rc anet_rowid_tables_test "$SUITE_DIR/rowid-tables.ts"
 
