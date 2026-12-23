@@ -63,6 +63,5 @@ test616-feishu-docker-bootstrap
 test650-anet-attach
 test673-claude-image-attachment-block
 test7-config
-test9-permissions
 qa-core-docs
 test-rename-identity

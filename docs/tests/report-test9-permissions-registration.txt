@@ -1,0 +1,28 @@
+#1532 · test9-permissions (ANet #6482)
+Product sources from origin/main 1f5700695b2eb25af8d4a0a3395db96c640428b2 (no product runtime edits).
+Note: sister suite tests/test3-security was already registered in L1 (tests/test3-security/qa.l1,
+not in docs/test-suite-orphan-baseline.txt) and re-verified green both locally (19 passed, 0 failed)
+and on remote GitHub Actions L1 shard 2/3 (run 51406847515 / job 158840883851, rc=0, 3s).
+
+Before the fixture fixes, unmodified tests/test9-permissions/run.sh reported 15 passed, 4 failed:
+- member POST /api/auth/node-token rejected by default-restricted member policy
+  (HTTP 400, "restricted members cannot create network tokens") prior to owner granting agent_access="all".
+- member/admin/owner MCP send_task rejected because target "owner-bot" was never registered online
+  and hardcoded from_session="perm-test" tripped the token-bound from_session_identity_mismatch guard.
+
+After hardening (zero relaxed assertions; exact HTTP status + JSON ok/error checks):
+- tests/test9-permissions/run.sh (blob 5d95cc89e7c35a0458c131dc444a3bc6584809ad): 26 passed, 0 failed.
+- Added explicit assertions for default-restricted member rejection, #203 report_status spoofed alias
+  (alias_identity_mismatch), real viewer send_task (permission_denied), and member/admin/owner spoofed
+  from_session (from_session_identity_mismatch).
+- Source check (tests/lib/verify-l1-source.sh) failed before server boot on malformed SOURCE_COMMIT
+  and mismatched RUNSH_BLOB.
+- Mutation verification: flipping 3 security checks (report_status spoofed alias, viewer send_task,
+  member invite) flipped all 3 red (23 passed, 3 failed, rc=1).
+- Remote GitHub Actions Docker verification (full-qa run 51406847515 / job 158840883124):
+  built tests/test9-permissions/Dockerfile (pinned oven/bun:1.3.14@sha256:e10577f0... digest,
+  --frozen-lockfile --ignore-scripts) and executed with --network none; verified source_commit +
+  runsh_blob=5d95cc89e7c35a0458c131dc444a3bc6584809ad; 26 passed, 0 failed (~3s).
+- CI gates: registration selftest 11/11 (383 suites, 308 registered, 22 exempt, 53 remaining baseline,
+  new=0), ci-docs-only selftest 45/45 + verify (25 skippable / 3 matrix), workflow structure 74 files /
+  152 jobs (0 problems), L1 SHA binding 92/92, base-image pin & bun-install pin & action pins clean.

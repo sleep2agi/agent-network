@@ -86,6 +86,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-board673-claude-process-auth": {"qa-board673-claude-process-auth"},
     "qa-create-node-workdir": {"qa-create-node-workdir"},
     "qa-rfc026-create-node": {"qa-rfc026-create-node"},
+    "qa-test9-permissions": {"test9-permissions"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},
