@@ -13,7 +13,7 @@ import HubAddress from '../.vitepress/theme/components/HubAddress.vue'
 </script>
 
 <!-- version-claim: package=agent-network channel=latest version=2.3.0-preview.221 -->
-<!-- version-claim: package=agent-network channel=preview version=2.3.7 -->
+<!-- version-claim: package=agent-network channel=preview version=2.3.8 -->
 
 # 10 分钟跑通第一个节点
 
@@ -116,7 +116,7 @@ import HubAddress from '../.vitepress/theme/components/HubAddress.vue'
 
 ::: details 查看 Windows、macOS 和 Linux 的工具与使用条件
 
-- **Windows 10 / 11**　桌面应用内置的工具和单独安装的 `anet` 版本可能不同。以下启动条件对应独立 CLI 2.3.7，可以用 `anet -v` 确认版本。
+- **Windows 10 / 11**　桌面应用内置的工具和单独安装的 `anet` 版本可能不同。以下启动条件对应独立 CLI 2.3.8，可以用 `anet -v` 确认版本。
   - **Codex**　已有 Codex 订阅，可以用自己的账号登录。请看 [Windows 接入指南](/guide/codex-copresence#windows)，可以让 Agent 协助配置，或在 PowerShell 里选择 `codex-cli` 共存模式。原生 Windows 无法启动无头的 `codex-sdk`。
   - **OpenCode**　只有本机已经运行 V2 共享服务时，CLI 才允许用服务地址和本机密码文件连接。V2 会启用本机工具，只接可信任务。V1 和由节点自行启动的服务都无法在原生 Windows 启动。没有共享服务时，建议使用已有 Hub 上的在线节点。
   - **Claude Agent SDK**　选择 `claude-agent-sdk`，按供应商提示完成授权。若工具没有就绪，先到**服务器**重新扫描。
@@ -174,7 +174,7 @@ anet whoami
 **检查结果**　`anet whoami` 应显示你刚才登录的账号。
 
 ::: details 错过了初始密码？
-已核对的 CLI 版本 `latest`（`2.3.0-preview.221`）和 `preview`（`2.3.7`）都默认生成随机密码。旧教程中的固定密码无法用于新装 Hub。
+已核对的 CLI 版本 `latest`（`2.3.0-preview.221`）和 `preview`（`2.3.8`）都默认生成随机密码。旧教程中的固定密码无法用于新装 Hub。
 
 如果你管理这台 Hub，可以在 Hub 所在机器上运行 `anet hub admin reset-user --username admin` 重置密码。团队成员请联系管理员。参见[账号与权限](/guide/account-system)和[更新日志](/changelog)。
 :::
