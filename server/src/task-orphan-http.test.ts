@@ -34,7 +34,14 @@ const stamp = Date.now();
 let db: any;
 let patrol: () => void;
 let ttlPatrol: () => void;
-let flag: (o?: { minutes?: number | null }) => Array<{ task_id: string; notified: string | null }>;
+let flag: (o?: { minutes?: number | null; beforeDeliver?: (taskId: string) => void }) => Array<{ task_id: string; notified: string | null }>;
+let orphanAgentNoticeId: (taskId: string) => string;
+let orphanUserNoticeId: (taskId: string) => string;
+let getOrphanReminderMetrics: () => { orphan_reminder_suppressed: number; by_reason: Record<string, number> };
+let resetOrphanReminderMetricsForTest: () => void;
+let ORPHAN_ACTIVE_STATUSES: readonly string[];
+let deliverNotice: any;
+let pendingInboxCount: (alias: string, networkId?: string | null) => number;
 let hub: any = null;
 let BASE = "";
 let NET = "";
@@ -107,8 +114,17 @@ beforeAll(async () => {
   ({ db } = await import("./db.js"));
   const { addNetworkMember, createNetworkTokenForNode, register } = await import("./auth.js");
   const orphan: any = await import("./task-orphan.js");
+  const expiry: any = await import("./task-expiry-notice.js");
+  const inboxCnt: any = await import("./inbox-count.js");
   EVENT = orphan.ORPHAN_EVENT_TYPE;
   flag = orphan.flagOrphanTasks;
+  orphanAgentNoticeId = orphan.orphanAgentNoticeId;
+  orphanUserNoticeId = orphan.orphanUserNoticeId;
+  getOrphanReminderMetrics = orphan.getOrphanReminderMetrics;
+  resetOrphanReminderMetricsForTest = orphan.resetOrphanReminderMetricsForTest;
+  ORPHAN_ACTIVE_STATUSES = orphan.ORPHAN_ACTIVE_STATUSES;
+  deliverNotice = expiry.deliver;
+  pendingInboxCount = inboxCnt.pendingInboxCount;
   const boss = register(`orphan_boss_${stamp}`, PW);
   expect(boss.ok).toBe(true);
   NET = boss.network_id!;
@@ -138,6 +154,7 @@ beforeEach(() => {
   db.run("UPDATE tasks SET status = 'replied', completed_at = datetime('now') WHERE network_id = ?1 AND status IN ('created', 'delivered', 'acked', 'running')", [NET]);
   db.run("DELETE FROM inbox WHERE network_id = ?1 AND from_session = 'hub'", [NET]);
   db.run("DELETE FROM user_inbox WHERE network_id = ?1", [NET]);
+  resetOrphanReminderMetricsForTest();
   // 上一条用例可能把目标留在 offline / working:派活前先让它回到 idle(否则 /api/task 回 202 排队)。
   db.run("UPDATE sessions SET status = 'idle' WHERE alias = ?1 AND network_id = ?2", [nodes.target.alias, NET]);
 });
@@ -300,5 +317,228 @@ describe("#758 scheduler and regression", () => {
     withMinutes(undefined, () => ttlPatrol());
     expect(orphanEvents(t.id).length).toBe(0);
     expect(taskRow(t.id).status).toBe("acked");
+  });
+});
+
+describe("#5396 orphan reminder dedup, cancel cleanup, and terminal status gate", () => {
+  test("deterministic notice IDs prevent duplicate inbox and user_inbox rows under ON CONFLICT DO NOTHING", async () => {
+    const tAgent = await dispatch(nodes.sender.token);
+    await ack(tAgent.id);
+    age(tAgent.id, 120);
+    await targetStatus("idle");
+
+    withMinutes(undefined, () => { patrol(); patrol(); });
+    const rows = db.all(
+      "SELECT id, in_reply_to, acked FROM inbox WHERE network_id = ?1 AND session_name = ?2 AND from_session = 'hub'",
+      NET, nodes.sender.alias,
+    ) as Array<{ id: string; in_reply_to: string; acked: number }>;
+    expect(rows.length).toBe(1);
+    expect(rows[0].id).toBe(orphanAgentNoticeId(tAgent.id));
+
+    // Even a direct duplicate deliver() call with the deterministic ID is a no-op (returns null, 0 new rows).
+    const dupAgent = deliverNotice(
+      { kind: "agent", alias: nodes.sender.alias },
+      NET, nodes.target.alias, tAgent.id,
+      { title: "dup", text: "dup" },
+      { task_orphan_suspected: { task_id: tAgent.id } },
+      {
+        kind: "task_orphan_suspected",
+        status: "orphan_suspected",
+        agentPrefix: "orph_",
+        userPrefix: "dm_orphan_",
+        agentMessageId: orphanAgentNoticeId(tAgent.id),
+        userMessageId: orphanUserNoticeId(tAgent.id),
+        requireTaskStatuses: ORPHAN_ACTIVE_STATUSES,
+      },
+    );
+    expect(dupAgent).toBeNull();
+    expect(agentNotices().length).toBe(1);
+
+    const tUser = await dispatch(umaToken);
+    await ack(tUser.id);
+    age(tUser.id, 120);
+    await targetStatus("idle");
+    withMinutes(undefined, () => { patrol(); patrol(); });
+    const uRows = db.all(
+      "SELECT message_id, kind, acked FROM user_inbox WHERE network_id = ?1 AND user_id = ?2",
+      NET, umaId,
+    ) as Array<{ message_id: string; kind: string; acked: number }>;
+    expect(uRows.length).toBe(1);
+    expect(uRows[0].message_id).toBe(orphanUserNoticeId(tUser.id));
+
+    const dupUser = deliverNotice(
+      { kind: "user", userId: umaId, username: `orphan_uma_${stamp}` },
+      NET, nodes.target.alias, tUser.id,
+      { title: "dup", text: "dup" },
+      { task_orphan_suspected: { task_id: tUser.id } },
+      {
+        kind: "task_orphan_suspected",
+        status: "orphan_suspected",
+        agentPrefix: "orph_",
+        userPrefix: "dm_orphan_",
+        agentMessageId: orphanAgentNoticeId(tUser.id),
+        userMessageId: orphanUserNoticeId(tUser.id),
+        requireTaskStatuses: ORPHAN_ACTIVE_STATUSES,
+      },
+    );
+    expect(dupUser).toBeNull();
+    expect(userNotices().length).toBe(1);
+  });
+
+  test("cancel_task immediately ACKs unconsumed orph_ and dm_orphan_ rows; get_inbox returns 0 and inbox_pending drops to 0", async () => {
+    const t = await dispatch(nodes.sender.token);
+    await ack(t.id);
+    age(t.id, 120);
+    await targetStatus("idle");
+
+    withMinutes(undefined, () => patrol());
+    const expectedId = orphanAgentNoticeId(t.id);
+    expect(pendingInboxCount(nodes.sender.alias, NET)).toBe(1);
+
+    // Sender cancels the task BEFORE acking the orphan reminder in inbox.
+    const cancelRes = await tool(nodes.sender.token, "cancel_task", { task_id: t.id, reason: "no longer needed", network_id: NET });
+    expect(cancelRes.ok).toBe(true);
+    expect(cancelRes.cancelled).toBe(true);
+    expect(taskRow(t.id).status).toBe("cancelled");
+
+    // Immediately after cancel_task: unacked count is 0 and suppression metric incremented.
+    expect(pendingInboxCount(nodes.sender.alias, NET)).toBe(0);
+    const inboxRow = db.get("SELECT acked FROM inbox WHERE id = ?1", expectedId) as { acked: number };
+    expect(inboxRow.acked).toBe(1);
+    expect(getOrphanReminderMetrics().by_reason.task_cancelled_cleanup).toBeGreaterThanOrEqual(1);
+
+    // Subsequent get_inbox calls (plain, human_first, types=reply, direct message_id) never return the stale reminder.
+    for (const args of [
+      { alias: nodes.sender.alias, network_id: NET },
+      { alias: nodes.sender.alias, network_id: NET, human_first: true },
+      { alias: nodes.sender.alias, network_id: NET, types: ["reply"] },
+      { alias: nodes.sender.alias, network_id: NET, message_id: expectedId },
+    ]) {
+      const box = await tool(nodes.sender.token, "get_inbox", args);
+      expect(box.ok).toBe(true);
+      expect(box.messages).toEqual([]);
+      expect(box.total_pending).toBe(0);
+    }
+
+    // Human-dispatched task: cancel_task also auto-ACKs the unconsumed dm_orphan_ user_inbox row.
+    const tUser = await dispatch(umaToken);
+    await ack(tUser.id);
+    age(tUser.id, 120);
+    await targetStatus("idle");
+    withMinutes(undefined, () => patrol());
+    const expectedUserMsgId = orphanUserNoticeId(tUser.id);
+    expect((db.get("SELECT acked FROM user_inbox WHERE message_id = ?1", expectedUserMsgId) as { acked: number }).acked).toBe(0);
+
+    const cancelUser = await tool(umaToken, "cancel_task", { task_id: tUser.id, reason: "user cancel", network_id: NET });
+    expect(cancelUser.ok).toBe(true);
+    expect(cancelUser.cancelled).toBe(true);
+    const uAfter = db.get("SELECT acked, acked_at FROM user_inbox WHERE message_id = ?1", expectedUserMsgId) as { acked: number; acked_at: string | null };
+    expect(uAfter.acked).toBe(1);
+    expect(uAfter.acked_at).toBeTruthy();
+  });
+
+  test("get_inbox auto-ACKs stale legacy orph_ reminders for terminal tasks while preserving active-task reminders", async () => {
+    // 1. Task cancelled via non-cancel_task path (or pre-existing unacked legacy orph_ row before deploy).
+    const tCancelled = await dispatch(nodes.sender.token);
+    await ack(tCancelled.id);
+    const legacyId = `orph_legacy_${stamp}`;
+    db.run(
+      `INSERT INTO inbox (id, session_name, node_id, type, priority, content, from_session, in_reply_to, requires_response, network_id, meta_json, acked)
+       VALUES (?1, ?2, ?3, 'reply', 'normal', 'stale snapshot acked 63 min', 'hub', ?4, 'none', ?5, ?6, 0)`,
+      [
+        legacyId,
+        nodes.sender.alias,
+        nodes.sender.nodeId,
+        tCancelled.id,
+        NET,
+        JSON.stringify({ task_orphan_suspected: { task_id: tCancelled.id, target: nodes.target.alias, status: "acked", node_status: "idle" } }),
+      ],
+    );
+    db.run("UPDATE tasks SET status = 'cancelled', completed_at = datetime('now') WHERE task_id = ?1", [tCancelled.id]);
+
+    // 2. Another task that is still active (acked) with an unacked orphan reminder must remain visible.
+    const tActive = await dispatch(nodes.sender.token);
+    await ack(tActive.id);
+    age(tActive.id, 120);
+    await targetStatus("idle");
+    withMinutes(undefined, () => patrol());
+    const activeOrphId = orphanAgentNoticeId(tActive.id);
+
+    // Before get_inbox, both unacked rows exist.
+    expect(pendingInboxCount(nodes.sender.alias, NET)).toBe(2);
+
+    const box = await tool(nodes.sender.token, "get_inbox", { alias: nodes.sender.alias, network_id: NET });
+    expect(box.ok).toBe(true);
+    expect(box.total_pending).toBe(1);
+    expect(box.messages.map((m: any) => m.id)).toEqual([activeOrphId]);
+
+    // Legacy stale row is now acked=1, pendingInboxCount synced to 1, and metric incremented.
+    expect((db.get("SELECT acked FROM inbox WHERE id = ?1", legacyId) as { acked: number }).acked).toBe(1);
+    expect(pendingInboxCount(nodes.sender.alias, NET)).toBe(1);
+    expect(getOrphanReminderMetrics().by_reason.inbox_read_terminal_task).toBe(1);
+
+    // Once the active task is replied, a follow-up get_inbox suppresses its reminder too and drops pending to 0.
+    db.run("UPDATE tasks SET status = 'replied', completed_at = datetime('now') WHERE task_id = ?1", [tActive.id]);
+    const box2 = await tool(nodes.sender.token, "get_inbox", { alias: nodes.sender.alias, network_id: NET });
+    expect(box2.ok).toBe(true);
+    expect(box2.messages).toEqual([]);
+    expect(box2.total_pending).toBe(0);
+    expect(pendingInboxCount(nodes.sender.alias, NET)).toBe(0);
+    expect(getOrphanReminderMetrics().by_reason.inbox_read_terminal_task).toBe(2);
+  });
+
+  test("race condition: task transitions to cancelled/replied between scan and deliver → 0 notices and suppression counted", async () => {
+    const tAgent = await dispatch(nodes.sender.token);
+    await ack(tAgent.id);
+    age(tAgent.id, 120);
+    await targetStatus("idle");
+
+    const outAgent = withMinutes(undefined, () =>
+      flag({
+        beforeDeliver: (taskId) => {
+          db.run("UPDATE tasks SET status = 'cancelled', completed_at = datetime('now') WHERE task_id = ?1", [taskId]);
+        },
+      }),
+    );
+    expect(outAgent).toEqual([{ task_id: tAgent.id, notified: null }]);
+    expect(agentNotices().length).toBe(0);
+    expect(pendingInboxCount(nodes.sender.alias, NET)).toBe(0);
+    expect(getOrphanReminderMetrics().by_reason.task_not_active_before_deliver).toBe(1);
+
+    // Same live status gate inside deliver() for a user-dispatched task transitioned to replied.
+    const tUser = await dispatch(umaToken);
+    await ack(tUser.id);
+    age(tUser.id, 120);
+    await targetStatus("idle");
+
+    const outUser = withMinutes(undefined, () =>
+      flag({
+        beforeDeliver: (taskId) => {
+          db.run("UPDATE tasks SET status = 'replied', completed_at = datetime('now') WHERE task_id = ?1", [taskId]);
+        },
+      }),
+    );
+    expect(outUser).toEqual([{ task_id: tUser.id, notified: null }]);
+    expect(userNotices().length).toBe(0);
+    expect(getOrphanReminderMetrics().by_reason.task_not_active_before_deliver).toBe(2);
+
+    // Direct deliver() guard also rejects terminal tasks atomically.
+    const directBlocked = deliverNotice(
+      { kind: "agent", alias: nodes.sender.alias },
+      NET, nodes.target.alias, tAgent.id,
+      { title: "late", text: "late" },
+      { task_orphan_suspected: { task_id: tAgent.id } },
+      {
+        kind: "task_orphan_suspected",
+        status: "orphan_suspected",
+        agentPrefix: "orph_",
+        userPrefix: "dm_orphan_",
+        agentMessageId: orphanAgentNoticeId(tAgent.id),
+        userMessageId: orphanUserNoticeId(tAgent.id),
+        requireTaskStatuses: ORPHAN_ACTIVE_STATUSES,
+      },
+    );
+    expect(directBlocked).toBeNull();
+    expect(agentNotices().length).toBe(0);
   });
 });
