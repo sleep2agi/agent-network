@@ -1,16 +1,15 @@
-FROM oven/bun:1.3.14
-
+# Claude Code CLI preflight in the source and packaged CLI (#6482, Refs #1532).
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4
 WORKDIR /workspace
-
-COPY agent-network/package.json ./agent-network/package.json
-RUN cd agent-network && bun install --ignore-scripts
-
+COPY contracts /workspace/contracts
+COPY server/src/contracts /workspace/server/src/contracts
+COPY agent-network/package.json agent-network/package-lock.json ./agent-network/
+RUN cd agent-network && bun install --frozen-lockfile --ignore-scripts
 COPY agent-network ./agent-network
 COPY tests/lib ./tests/lib
 COPY tests/test608-claude-cli-dependency ./tests/test608-claude-cli-dependency
-
-ARG SOURCE_COMMIT
-ENV TEST608_SOURCE_COMMIT=$SOURCE_COMMIT
-
-RUN chmod 0755 /workspace/tests/test608-claude-cli-dependency/run.sh
-ENTRYPOINT ["/workspace/tests/test608-claude-cli-dependency/run.sh"]
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
+RUN chmod 0755 tests/test608-claude-cli-dependency/run.sh
+ENTRYPOINT ["bash", "/workspace/tests/test608-claude-cli-dependency/run.sh"]
