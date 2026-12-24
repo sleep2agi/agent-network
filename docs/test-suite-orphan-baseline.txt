@@ -48,7 +48,6 @@ test4-base
 test466-codex-copresence-p3
 test520-task-runtime-evidence
 test535-codex-copresence-docs
-test575-opencode-reply-ownership
 test587-codex-start-relative-timeout
 test588-codex-turn-clientid-rebind
 test608-claude-cli-dependency
