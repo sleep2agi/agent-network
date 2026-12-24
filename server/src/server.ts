@@ -295,10 +295,16 @@ import {
   readTokenUsageByModel,
   readTokenUsageDailySeries,
   readTokenUsageHourly24h,
+  reportTokenUsage,
   sumTokenUsage,
   tokenUsageCoverage,
   type TokenUsageReadOpts,
 } from "./node-token-usage.js";
+import {
+  readSessionTurnTokenUsage,
+  readTaskTurnTokenUsage,
+  reportTurnTokenUsage,
+} from "./turn-token-usage.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
 import { requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
@@ -9551,6 +9557,117 @@ return Bun.serve({
         // #6403 — Backward-compatible scope metadata describing whether caller sees full network or scoped subset.
         scope: { level: usageScope.level, visible_node_count: usageScope.visibleNodeCount },
       }));
+    }
+
+    // ── #6757 (GH #4469 PR1): Node-authenticated per-turn & hourly token usage ingestion ──
+    if (url.pathname === "/api/token-usage" && req.method === "POST") {
+      const noStore = { headers: { "Cache-Control": "no-store" } };
+      const token = requestToken(req, { allowQueryToken: false });
+      const resolved = token ? resolveToken(token) : null;
+      if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, ...noStore }));
+      if (!isNodeCredential(resolved) || !resolved.networkId || !resolved.tokenId) {
+        return withCors(req, Response.json({ ok: false, error: "node_token_required" }, { status: 403, ...noStore }));
+      }
+      const caller = resolveNodeCaller(resolved.tokenId);
+      if (!caller.ok || caller.kind !== "node") {
+        return withCors(req, Response.json({ ok: false, error: caller.ok ? "node_not_registered" : caller.reason }, { status: 403, ...noStore }));
+      }
+      const clHeader = Number(req.headers.get("content-length") ?? "");
+      if (Number.isFinite(clHeader) && clHeader > 16_384) {
+        return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, ...noStore }));
+      }
+      let body: Record<string, unknown>;
+      try {
+        const rawText = await req.text();
+        if (Buffer.byteLength(rawText, "utf8") > 16_384) return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, ...noStore }));
+        const parsed = JSON.parse(rawText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, ...noStore }));
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, ...noStore }));
+      }
+      if (body.turn_key !== undefined && body.turn_key !== null && body.turn_key !== "") {
+        const r = reportTurnTokenUsage({
+          networkId: caller.networkId, nodeId: caller.nodeId,
+          turnKey: typeof body.turn_key === "string" ? body.turn_key : "",
+          taskId: body.task_id as any, sessionKey: body.session_key as any, hour: body.hour as any,
+          model: body.model as any, billingMode: body.billing_mode as any,
+          uncachedInputTokens: body.uncached_input_tokens as any, inputTokens: body.input_tokens as any,
+          cacheReadTokens: body.cache_read_tokens as any, outputTokens: body.output_tokens as any,
+          reasoningTokens: body.reasoning_tokens as any,
+          reportedCostUsd: body.reported_cost_usd as any, costUsd: body.cost_usd as any,
+        });
+        return withCors(req, Response.json(r.ok ? { ...r, mode: "turn" } : r, { status: r.ok ? 200 : 400, ...noStore }));
+      }
+      const legacy = reportTokenUsage({
+        networkId: caller.networkId, nodeId: caller.nodeId,
+        hour: typeof body.hour === "string" ? body.hour : null, model: typeof body.model === "string" ? body.model : null,
+        inputTokens: (body.uncached_input_tokens ?? body.input_tokens) as any, outputTokens: body.output_tokens as any,
+        cacheReadTokens: body.cache_read_tokens as any, turns: body.turns as any,
+        costUsd: (body.reported_cost_usd ?? body.cost_usd) as any,
+      });
+      return withCors(req, Response.json(legacy.ok ? { ...legacy, mode: "hourly" } : legacy, { status: legacy.ok ? 200 : 400, ...noStore }));
+    }
+
+    // ── #6757 (GH #4469 PR1): Per-task token & three-state cost summary (permission-gated) ──
+    const taskTokenUsageMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/token-usage$/);
+    if (taskTokenUsageMatch && req.method === "GET") {
+      const noStore = { headers: { "Cache-Control": "no-store" } };
+      const token = requestToken(req, { allowQueryToken: false });
+      const resolved = token ? resolveToken(token) : null;
+      if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, ...noStore }));
+      if (isNodeCredential(resolved)) return withCors(req, Response.json({ ok: false, error: "user_token_required" }, { status: 403, ...noStore }));
+      let taskId = "";
+      try { taskId = decodeURIComponent(taskTokenUsageMatch[1] ?? "").trim(); } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400, ...noStore }));
+      }
+      if (!taskId || taskId.length > 200) return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400, ...noStore }));
+      const taskParams: any[] = [taskId];
+      const taskSql = addAgentTimelineScope("SELECT task_id, network_id, to_node_id FROM tasks WHERE task_id = ?1", taskParams, restScope, {
+        from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id",
+      });
+      const taskRow = db.get<{ task_id: string; network_id: string | null; to_node_id: string | null }>(taskSql, ...taskParams);
+      const taskNetId = taskRow ? (taskRow.network_id ?? singleNetworkId(restScope)) : null;
+      if (!taskRow || !taskNetId) return withCors(req, Response.json({ ok: false, error: "task_not_found" }, { status: 404, ...noStore }));
+      const usageScope = resolveTokenUsageScope(taskNetId, resolved, restScope, isAdmin);
+      if (usageScope.allowedNodeIds !== null && taskRow.to_node_id && !usageScope.allowedNodeIds.has(taskRow.to_node_id)) {
+        return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403, ...noStore }));
+      }
+      const usageVis = createModelVisibilityResolver({ networkIds: [taskNetId], caller: { humanUserId: resolved.user.user_id } });
+      const hiddenNodeIds = usageVis.hasAnyHidden ? usageVis.hiddenNodeIdsForNetwork(taskNetId, usageScope.allowedNodeIds ?? undefined) : null;
+      const { summary, nodeIds } = readTaskTurnTokenUsage(taskNetId, taskRow.task_id, { hiddenNodeIds });
+      if (usageScope.allowedNodeIds !== null && [...nodeIds].some((nid) => !usageScope.allowedNodeIds!.has(nid))) {
+        return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403, ...noStore }));
+      }
+      return withCors(req, Response.json({ ok: true, task_id: taskRow.task_id, network_id: taskNetId, ...summary }, { status: 200, ...noStore }));
+    }
+
+    // ── #6757 (GH #4469 PR1): Per-session token & three-state cost summary (permission-gated) ──
+    if (url.pathname === "/api/sessions/token-usage" && req.method === "GET") {
+      const noStore = { headers: { "Cache-Control": "no-store" } };
+      const token = requestToken(req, { allowQueryToken: false });
+      const resolved = token ? resolveToken(token) : null;
+      if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, ...noStore }));
+      if (isNodeCredential(resolved)) return withCors(req, Response.json({ ok: false, error: "user_token_required" }, { status: 403, ...noStore }));
+      const scopeIds = restScope.networkIds ?? (restScope.networkId ? null : getUserNetworkIds(resolved.user.user_id));
+      const netId = restScope.networkId ?? (scopeIds && scopeIds.length === 1 ? scopeIds[0] : null);
+      if (!netId) return withCors(req, Response.json({ ok: false, error: "network_required" }, { status: 400, ...noStore }));
+      const nodeId = (url.searchParams.get("node_id") ?? "").trim();
+      const sessionKey = (url.searchParams.get("session_key") ?? "").trim();
+      if (!nodeId || nodeId.length > 200) return withCors(req, Response.json({ ok: false, error: "node_id_required" }, { status: 400, ...noStore }));
+      if (!sessionKey || sessionKey.length > 200) return withCors(req, Response.json({ ok: false, error: "session_key_required" }, { status: 400, ...noStore }));
+      const usageScope = resolveTokenUsageScope(netId, resolved, restScope, isAdmin);
+      const aliasCollides = Boolean(restScope.agentRestriction?.networkIds.includes(netId) && usernameIsAgentAlias(netId, restScope.agentRestriction.username));
+      if (aliasCollides || (usageScope.allowedNodeIds !== null && !usageScope.allowedNodeIds.has(nodeId))) {
+        return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403, ...noStore }));
+      }
+      const nodeExists = Boolean(db.get("SELECT 1 AS ok FROM nodes WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId))
+        || Boolean(db.get("SELECT 1 AS ok FROM sessions WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId));
+      if (!nodeExists) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404, ...noStore }));
+      const usageVis = createModelVisibilityResolver({ networkIds: [netId], caller: { humanUserId: resolved.user.user_id } });
+      const hiddenNodeIds = usageVis.hasAnyHidden ? usageVis.hiddenNodeIdsForNetwork(netId, usageScope.allowedNodeIds ?? undefined) : null;
+      const { summary, taskCount } = readSessionTurnTokenUsage(netId, nodeId, sessionKey, { hiddenNodeIds });
+      return withCors(req, Response.json({ ok: true, network_id: netId, node_id: nodeId, session_key: sessionKey, task_count: taskCount, ...summary }, { status: 200, ...noStore }));
     }
 
     const nodeConfigMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/config$/);
