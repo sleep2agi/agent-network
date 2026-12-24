@@ -47,6 +47,7 @@ on:
       - '.github/workflows/human-sender-fixtures.yml'
       - '.github/workflows/frontdoor-docs-fixtures.yml'
       - 'tests/qa-frontdoor-docs/**'
+      - 'tests/qa-core-docs/**'
       - 'tests/qa-517-mcp-write-scope/**'
       - 'tests/qa-ut-03-auth-validate/**'
       # test823 是这道 L1 并发闸门自己的回归,跑的是真的 scripts/qa.sh
@@ -1478,6 +1479,27 @@ jobs:
             --tmpfs /run/user/1001:rw,exec,nosuid,nodev,size=32m,mode=0700,uid=1001,gid=1001 \
             --tmpfs /etc/opencode:rw,nosuid,nodev,size=1m,mode=0700,uid=1001,gid=1001 \
             anet-qa-test386-opencode-agent-node-gate
+
+  qa-core-docs:
+    name: Bilingual core docs, rendered links and live mutations (Docker)
+    needs: changes
+    # This image renders docs-site, including on docs-only full QA runs.
+    if: ${{ needs.changes.outputs.full == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-core-docs
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/qa-core-docs/run.sh)" \
+            -t anet-qa-core-docs \
+            -f tests/qa-core-docs/Dockerfile .
+
+      - name: Run qa-core-docs
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=384m,mode=1777 anet-qa-core-docs
 
   qa-test535-codex-copresence-docs:
     name: Codex co-presence guide, lifecycle safety and live mutations (Docker)
