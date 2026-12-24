@@ -1,0 +1,42 @@
+# Registration Report: tests/test4-base (#6482, Refs #1532)
+Date: 2026-12-24 UTC
+PR: https://github.com/sleep2agi/agent-network/pull/4523
+Base: origin/main @ 794b38d00
+PR Head (verified in full-qa): 1948f2cf6d271dba1588c004bf59cd9a6d8f26ce
+Orphan Baseline Ratchet: docs/test-suite-orphan-baseline.txt 37 -> 36 (zero new exemptions, zero product edits)
+
+## Remote Offline Docker Verification (--network none)
+- Workflow: anet QA (v0)
+- Run ID: 51509018769
+- Job ID: 159185794224 ("CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker)")
+- Result: completed / success (`Test 4 Base Result: 62 passed, 0 failed`, 31s container runtime)
+- Container command: `docker run --rm --init --network none anet-qa-test4-base`
+- Verified binding:
+  - `source_commit=53fdd92f5c144e2b86a1f1132ca3a8e4f54d4961` (PR merge commit)
+  - `runsh_blob=198ec743578eddec1283f6f7fed3c4fd6b8633c2`
+- Executed assertions (62/62 PASS, 0 relaxed, 0 fake-green `|| pass`):
+  - **1. Server startup & V3 auth bootstrap (5/5)**: Hub `ok=true`, `/health` exposes `sse_connections` & `v3_auth=true`, deprecated `COMMHUB_AUTH_TOKEN` rejected on `/mcp` with HTTP `401`, bootstrap admin registered (`utok_` + `net_*`), `anet login` & `anet network use` configured `utok_`.
+  - **2. CLI & agent-node versions (3/3)**: `anet -v`, `anet --help`, `agent-node --version`.
+  - **3. CLI Node CRUD, rename, channel, ls, stop & delete (12/12)**: `anet node create` `0600` `config.json` with exact fields (`codex-sdk`, `gpt-5.4`, `n_*`, `ntok_`, no legacy `name`), invalid name rejected, duplicate rejected, `anet node rename` by `node_id` + updated path/`node_name` + dual lookup (`anet channel ls`), `anet channel add telegram` (`0600` `.env`), `anet ls` (`STATUS`), `anet node stop`, `anet node delete` preserves dir without `--force` and deletes with `--force`.
+  - **4. Real `agent-node` registration & `#203` alias guard (2/2)**: real `agent-node` registered as `idle` in `/api/status` and stopped cleanly to `offline`; `ntok_` alias impersonation rejected with `alias_identity_mismatch`.
+  - **5. Core MCP & REST task lifecycle (12/12)**: `utok_` spoofed `from_session` rejected with `from_session_identity_mismatch`; `send_task` (`priority=high`), `send_message`, `send_ack` (node `ntok_`), `send_reply(replied)` (node `ntok_`), REST `/api/tasks` strictly `status=replied`, filters (`status`, `from_name`, `to_name+limit`), `/api/task_events` audit trail, `get_task` found + missing error, `list_tasks` with `stats`, `broadcast`.
+  - **6. Ghost reply guard, fail/retry, cancel/terminal, reassign & TTL (7/7)**: non-existent `in_reply_to` strictly returns `reply_task_not_found`, `send_reply(failed)` + `retry_task` re-delivery, `cancel_task` + second `cancel_task` strictly rejected on terminal task, `reassign_task` (`agent-a -> agent-b`), `ttl_seconds` persisted `expires_at`.
+  - **7. Priority ordering, payloads & concurrency (5/5)**: `high` strictly ordered before `low` in `get_inbox`, special chars + CJK accepted, exact 5000-char 5KB round-trip intact, 5 concurrent `report_status` registrations persisted, 3 concurrent tasks delivered to inbox.
+  - **8. Full mock-agent lifecycle (5/5)**: `delivered -> acked -> running -> replied` with `result=4`, all lifecycle timestamps (`created_at`, `delivered_at`, `completed_at`), and `offline` convergence.
+  - **9. REST APIs, auth boundary matrix & pure OSS license removal (6/6)**: `/api/stats`, `/api/nodes`, `/api/messages` `ok=true`; unauthenticated/wrong-token `401` across REST/MCP/SSE; unauthenticated `/ws/tmux` `404` (`tmux disabled`); valid `utok_` Bearer + query param `200` & public `/health` `200`; authenticated node SSE (`/events/e2e-agent`) & network SSE (`/events/network/...`) `200`; pure OSS `/api/license` & `/api/license/activate` (`401` unauth / `404` auth).
+  - **10. Multi-network & cross-user isolation (3/3)**: `net-alpha` & `net-beta` zero task leakage; non-member `otheruser` rejected with `403` on `net-alpha` `/api/tasks`.
+  - **11–12. Live Mutation Kill-Proofs (2/2)**:
+    - Mutation 1 (`server/src/tools.ts:3508`): disabling `if (!taskBefore) return { ok: false as const, error: "reply_task_not_found" as const };` broke `reply_task_not_found` contract (`error=none`, turns Section 6 assertion red).
+    - Mutation 2 (`server/src/server.ts:649`): disabling `if (!readOnlyApi) return Response.json({ ok: false, error: "master-token auth is deprecated; use admin utok_" }, { status: 401 });` allowed deprecated master-token on `/mcp` with HTTP `200` (turns Section 1 `401` assertion red).
+
+## Local Verification, Tamper Checks & Repository Gates
+- Local ephemeral-port dry run: `Test 4 Base Result: 62 passed, 0 failed`
+- `verify-l1-source.sh` tamper check (invalid `SOURCE_COMMIT="not-a-sha"`): refused (`rc=1`)
+- `verify-l1-source.sh` tamper check (mismatched `RUNSH_BLOB="0000...0000"`): refused (`rc=1`)
+- `scripts/check-mutation-pins.py --list`: both `sed` mutation anchors statically resolved (`2/2` matched, `0` unchecked) against `server/src/tools.ts` and `server/src/server.ts`
+- Repository gates passed: `check-test-suite-registration.py` (`selftest 11/11`, `orphans=36 baseline=36 new=0`), `ci-docs-only.py` (`selftest 45/45`, `verify ok: 42 个可跳 job、3 个矩阵 job`), `check-workflow-structure.py`, `check-qa-paths-symmetry.py`, `check-qa-trigger-coverage.py`, `check-l1-paths-sync.py`, `check-l1-sha-binding.py`, `check-base-image-pin.py`, `check-bun-install-pin.py`, `check-home-path-baseline.py`, `check-no-live-tokens.py`, `check-no-memory-slugs.py`, `check-action-pins.py`, `check-shell-rc-capture.py`, `check-jq-default-operator.py`, `check-doc-symbol-anchors.py`, `check-docs-integrity.py`.
+
+## Hardening Summary
+- `tests/test4-base/Dockerfile`: upgraded unpinned `oven/bun:1` + `deb.nodesource.com` curl pipe + unpinned npm/bun installs + baked legacy master token to dual-stage sha256-pinned `oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4` + `node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e`, `bun install --frozen-lockfile --ignore-scripts`, local `npm pack && npm install -g --ignore-scripts`, and bound `SOURCE_COMMIT` + `RUNSH_BLOB`.
+- `tests/test4-base/run.sh`: wired `tests/lib/verify-l1-source.sh`, scrubbed inherited `COMMHUB_*`/`ANET_HUB_URL`, isolated `HOME`/workspace/DB via `mktemp -d` + rc-preserving `EXIT` cleanup, replaced retired master-token with real V3 `utok_`/`ntok_` auth, removed all fake-green `|| pass` fallbacks, and added 2 statically pinned live mutations.
+- `.github/workflows/qa.yml` & `.github/scripts/ci-docs-only.py`: wired `qa-test4-base` (`--init --network none`, `pull_request.paths` + `SKIPPABLE_JOBS`).
