@@ -83,6 +83,8 @@ on:
       - 'tests/test608-claude-cli-dependency/**'
       - 'tests/test673-claude-image-attachment-block/**'
       - 'tests/test30-mock-llm-smoke/**'
+      - 'tests/test616-feishu-docker-bootstrap/**'
+      - 'docker/feishu/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -1083,6 +1085,27 @@ jobs:
 
       - name: Run qa-test30-mock-llm-smoke
         run: docker run --rm --init --network none anet-qa-test30-mock-llm-smoke
+
+  qa-test616-feishu-docker-bootstrap:
+    name: Feishu Docker bootstrap and live mutations (Docker)
+    needs: changes
+    # 镜像校验中英文飞书指南，不能在 docs-only 时跳过。
+    if: ${{ needs.changes.outputs.full == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test616-feishu-docker-bootstrap
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test616-feishu-docker-bootstrap/run.sh)" \
+            -t anet-qa-test616-feishu-docker-bootstrap \
+            -f tests/test616-feishu-docker-bootstrap/Dockerfile .
+
+      - name: Run qa-test616-feishu-docker-bootstrap
+        run: docker run --rm --init --network none anet-qa-test616-feishu-docker-bootstrap
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了

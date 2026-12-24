@@ -1,0 +1,47 @@
+# Registration Report — tests/test616-feishu-docker-bootstrap (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4536
+Base 0de3caa75de7e5f204414a43b93a8c86c4180f3b
+PR head verified in full-qa 4a31189757f2dc5af7c8e51c442198c3d6aabfef
+Orphan baseline ratchet in docs/test-suite-orphan-baseline.txt  28 -> 27
+Only test616-feishu-docker-bootstrap was removed from the baseline. No product, Feishu entrypoint, guide, shared helper or exemption changed.
+
+## Remote Offline Docker Verification (--network none)
+- Workflow `anet QA (v0)` · Run ID 51559100335 · Job ID 159349822884
+- https://github.com/sleep2agi/agent-network/actions/runs/51559100335/job/159349822884
+- `Feishu Docker bootstrap and live mutations (Docker)` completed / success at 2026-12-24T09:53:41Z.
+- `docker run --rm --init --network none anet-qa-test616-feishu-docker-bootstrap`
+- `source_commit=96a389e51e13215a3196041354863643e55b3c30` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=3cf4b2788211d0871646d1136e32cc17278d2b8e` matches the PR head, test merge and local image.
+- `RESULT: PASS (6 tests, 24 assertions) source=96a389e51e13215a3196041354863643e55b3c30`
+- The target job remained successful. The temporary label was removed and the overall run ended as cancelled. All 127 jobs queued at the cancellation request were cancelled.
+- A separate job, `test292 canonical node rename and lifecycle e2e (Docker)`, failed before cancellation. Its suite is unchanged by this PR.
+
+## Original Checks
+The six groups and both live mutation witnesses matched the local runs in order. All 24 original assertions remain. The final CSV check now requires exit 1 and the exact malformed array.
+
+- L0 runs the CLI typecheck and checks pipefail, the Docker README and both Feishu guides.
+- L1 uses the real CLI to trim and deduplicate user and chat ID lists, preserve manual additions across restart and repair legacy CSV entries while preserving an unknown field.
+- L2 rejects malformed state with the expected diagnostic and unchanged access.json and .env hashes. Empty CSV input leaves no access.json.
+- L3 runs the real Docker entrypoint with local command stubs, checks normalized allow flags and observes node startup.
+- L4 rejects empty input before any bootstrap command. A synthetic channel-add failure exits nonzero and prevents node startup.
+- L5 executes both modified copies and verifies the specific regressions below.
+
+## Live Mutation Results
+- `WITNESSED-RED: removing pipefail lets failed channel-add reach agent-node`
+- `WITNESSED-RED: deleting CSV split recreates the single-element allowlist defect`
+
+Removing pipefail must expose the synthetic channel failure, return 0 and start the node stub. The CLI mutant must complete channel creation, fail the original array predicate with exit 1 and write exactly ["ou_A,ou_B"] as the user allowlist. Missing output or an unrelated CLI failure cannot satisfy these checks.
+
+## Local Verification and Repository Checks
+- Docker used `--init --cpus=2 --network none`. A non-root run with a read-only root filesystem and writable temporary mounts passed the same checks. No external login or real node startup was needed.
+- Malformed SOURCE_COMMIT, wrong RUNSH_BLOB and altered runner bytes each returned 1 before L0. The local image and build artifacts were removed after verification.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 333 -> 334 registered, 22 exempt, `orphans=27 baseline=27 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 50 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 repository checks passed, including workflow structure, path coverage, image and install pins, shell exit capture, jq defaults, documentation integrity, symbol anchors and live-token detection.
+- check-mutation-pins.py --list scoped with --root to test616 and its two targets resolved both anchors uniquely with zero unchecked. The repository-wide advisory returned 1 on both revisions with the same 7 stale and 9 unchecked pins elsewhere.
+
+## Hardening Summary
+- Dockerfile pins oven/bun 1.3.14 by digest, includes both contract trees and uses the agent-network lockfile with `--frozen-lockfile --ignore-scripts`.
+- run.sh verifies source binding, clears inherited credentials, isolates state and mutation copies under mktemp and removes them on exit without changing the original source files.
+- qa.yml adds the suite and docker/feishu paths. The image reads both Feishu guides, so the job stays outside SKIPPABLE_JOBS in ci-docs-only.py.

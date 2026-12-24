@@ -37,6 +37,5 @@ test384-opencode-local-package-e2e
 test386-opencode-agent-node-gate
 test466-codex-copresence-p3
 test535-codex-copresence-docs
-test616-feishu-docker-bootstrap
 qa-core-docs
 test-rename-identity
