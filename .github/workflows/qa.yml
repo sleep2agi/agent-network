@@ -65,6 +65,7 @@ on:
       - 'tests/test26-network-scope/**'
       - 'tests/test29-network-alias/**'
       - 'tests/qa-hub-18-delivery-semantics/**'
+      - 'tests/test575-opencode-reply-ownership/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -705,6 +706,26 @@ jobs:
 
       - name: Run qa-hub-18-delivery-semantics
         run: docker run --rm --init --network none anet-qa-hub-18-delivery-semantics
+
+  qa-test575-opencode-reply-ownership:
+    name: OpenCode shared-turn reply ownership and ordering (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test575-opencode-reply-ownership"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test575-opencode-reply-ownership
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test575-opencode-reply-ownership/run.sh)" \
+            -t anet-qa-test575-opencode-reply-ownership \
+            -f tests/test575-opencode-reply-ownership/Dockerfile .
+
+      - name: Run qa-test575-opencode-reply-ownership
+        run: docker run --rm --init --network none anet-qa-test575-opencode-reply-ownership
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了

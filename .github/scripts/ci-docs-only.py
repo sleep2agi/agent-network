@@ -94,6 +94,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test26-network-scope": {"test26-network-scope"},
     "qa-test29-network-alias": {"test29-network-alias"},
     "qa-hub-18-delivery-semantics": {"qa-hub-18-delivery-semantics"},
+    "qa-test575-opencode-reply-ownership": {"test575-opencode-reply-ownership"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},
