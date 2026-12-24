@@ -1,29 +1,17 @@
-// Mock Anthropic-compatible endpoint for #383 e2e — real SDK / real cli.ts
-// path, vendor boundary mocked (通信龙 approved: "real SDK + real path,
-// vendor 边界 mock 对 code-path 足够").
-//
-// Behavior: three distinct request phases distinguished by counter.
-//
-//   Phase 1 (first POST /v1/messages):
-//     Return an assistant message whose ONLY content block is a
-//     `thinking` block — no text block. Ends turn cleanly.
-//     This is the buggy shape #383 describes: SDK aggregates
-//     m.result="" but reports subtype="success" with real usage.
-//
-//   Phase 2+ (re-prompt request, if fix ① fires):
-//     Return an assistant message whose ONLY content block is a
-//     `text` block with a short plain-text answer. Simulates the
-//     model coming out of thinking-mode when explicitly asked for a
-//     final plain-text reply.
-//
-// Bun's http server; started by the docker-compose "mock-vendor"
-// service. Listens on 0.0.0.0:9400. No TLS — the compose network is
-// isolated and the SDK is configured to trust http://mock-vendor:9400.
+// Only the vendor is simulated. The SDK can issue several HTTP requests
+// for one query, including after an end_turn containing only thinking.
+// Answer only the explicit follow-up, never a retry of the original ask.
+const mode = process.env.SCENE;
+const ask = "请查询系统状态。";
+const followUp = "请用一句面向用户的纯文本给出最终答复（不要用工具，不要 thinking，直接写答案）。";
+const stats = { initial: 0, followUps: 0, answers: 0, resumed: true, unexpected: 0 };
+let session = "";
 
-const PORT = Number(process.env.PORT || 9400);
-const HOST = process.env.HOST || "0.0.0.0";
-
-let requestCounter = 0;
+function text(message: { role: string; content: string | { type: string; text?: string }[] }) {
+  if (message?.role !== "user") return "";
+  if (typeof message.content === "string") return message.content;
+  return message.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+}
 
 function anthropicSseStream(phase: "thinking-only" | "text-final") {
   const encoder = new TextEncoder();
@@ -93,45 +81,35 @@ function anthropicSseStream(phase: "thinking-only" | "text-final") {
 }
 
 Bun.serve({
-  port: PORT,
-  hostname: HOST,
-  async fetch(req: Request) {
-    const url = new URL(req.url);
-    if (url.pathname === "/health") {
-      return new Response("ok", { status: 200 });
-    }
-    if (url.pathname === "/_reset") {
-      requestCounter = 0;
-      return new Response(JSON.stringify({ ok: true, resetTo: 0 }), {
-        headers: { "content-type": "application/json" },
-      });
-    }
-    if (url.pathname === "/_stats") {
-      return new Response(JSON.stringify({ requestCounter }), {
-        headers: { "content-type": "application/json" },
-      });
-    }
-
-    if (url.pathname !== "/v1/messages") {
+  hostname: "127.0.0.1",
+  port: 9400,
+  async fetch(req) {
+    const path = new URL(req.url).pathname;
+    if (path === "/_stats") return Response.json(stats);
+    if (path !== "/anthropic/v1/messages" || req.method !== "POST") {
       return new Response("not found", { status: 404 });
     }
-    if (req.method !== "POST") {
-      return new Response("method not allowed", { status: 405 });
+
+    const data = await req.json();
+    const last = text(data.messages.at(-1));
+    const rescue = last.includes(followUp);
+    const id = JSON.parse(data.metadata.user_id).session_id;
+    if (data.stream !== true || !id || (!rescue && (!last.includes(ask) || stats.followUps))) {
+      stats.unexpected++;
+      return new Response("unexpected request", { status: 400 });
+    }
+    if (rescue) {
+      stats.followUps++;
+      stats.resumed &&= id === session && data.messages.length > 1 && text(data.messages[0]).includes(ask);
+    } else {
+      session ||= id;
+      stats.initial++;
     }
 
-    requestCounter++;
-    const phase = requestCounter === 1 ? "thinking-only" : "text-final";
-    console.log(`[mock-vendor] req #${requestCounter} → phase=${phase}`);
-
-    const body = anthropicSseStream(phase);
-    return new Response(body, {
-      status: 200,
-      headers: {
-        "content-type": "text/event-stream",
-        "cache-control": "no-cache",
-      },
+    const answer = mode === "direct" || (rescue && mode !== "repeat");
+    if (answer) stats.answers++;
+    return new Response(anthropicSseStream(answer ? "text-final" : "thinking-only"), {
+      headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
     });
   },
 });
-
-console.log(`[mock-vendor] listening on ${HOST}:${PORT}`);
