@@ -1,0 +1,80 @@
+# Registration Report — tests/test24-codex-commander (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4565
+Base 2ee8fbe7ff6235bef302d01febe6a204bcf28933
+PR head verified in full-qa e72fe81bf0769db3d6ffeb0c287d55327b4c5bb9
+Orphan baseline in docs/test-suite-orphan-baseline.txt  14 -> 13
+
+Only test24-codex-commander left the list. The full QA job, path trigger and docs-only classifier name the same suite. Product code, release files, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51656097922 · Job ID 159673908643
+- https://github.com/sleep2agi/agent-network/actions/runs/51656097922/job/159673908643
+- `Codex commander, two-worker delivery and live mutations (Docker)` completed / success at 2026-12-24T19:56:06Z.
+- `source_commit=df921091f75ce7a610d964024408c47d63522c94` is the GitHub test merge of the base and PR head above.
+- `runsh_blob=08c6b91b058dbc4e3d543dd9c4971301555e9dcd` matches the runner at both commits and in both local runs.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test24-codex-commander`
+- `RESULT: PASS (8 steps, 25 checks, 11/11 mutations, restored green)`
+
+After the target passed, the temporary full-qa label was removed at 2026-12-24T19:56:09Z. Cancellation was requested only for run 51656097922 at 2026-12-24T19:56:11Z. GitHub cancelled all 130 jobs still queued in the snapshot. The overall run is marked cancelled.
+
+Other jobs that failed separately in the temporary run
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51656097922/job/159673907893)
+- CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51656097922/job/159673908285)
+Both test292 failures matched the previous run at https://github.com/sleep2agi/agent-network/actions/runs/51651621714/job/159658974788. The two checks flag legacy rename syntax and missing process inspection support in the test4-base image. The rename job definition and fixtures are unchanged.
+The test4-base job reported 59 passes and 3 failures. The same send_task, send_message and special-character cases reported alias_offline in https://github.com/sleep2agi/agent-network/actions/runs/51643036938/job/159630543070. Its job definition, fixture and product sources are unchanged.
+
+## What the suite verifies
+One real Hub serves a simulated Codex commander and two simulated HTTP workers over loopback MCP. Runtime names describe the registered clients. No model or third-party service is invoked.
+
+The previous runner returned 6 passes and 11 failures in both offline profiles. Three node names did not match their reporting aliases. Its broadcast check could pass with zero recipients. The updated fixture binds three distinct node credentials to the new network and grants broadcast only to the commander. Each dispatch, reply and event sequence is checked against its own task ID. Denials must leave task state and inboxes unchanged.
+
+## Target job checks
+- PASS S1 server started
+- PASS S2 user registered
+- PASS S2 network created
+- PASS S2 commander ntok created
+- PASS S3 worker ntok created
+- PASS S3 mismatched registration denied
+- PASS S3 commander and workers registered
+- PASS S4 commander sent task to worker-1
+- PASS S4 worker-1 task ownership enforced
+- PASS S4 worker-1 received task
+- PASS S4 worker-1 replied
+- PASS S4 commander received worker-1 reply and inboxes drained
+- PASS S5 commander sent task to worker-2
+- PASS S5 worker-2 task ownership enforced
+- PASS S5 worker-2 received task
+- PASS S5 worker-2 replied
+- PASS S5 commander received worker-2 reply and inboxes drained
+- PASS S6 worker broadcast denied without delivery
+- PASS S6 broadcast sent
+- PASS S6 worker-1 got broadcast
+- PASS S6 worker-2 got broadcast
+- PASS S6 commander got broadcast
+- PASS S7 /api/tasks has complete records
+- PASS S8 /api/task_events has state flow
+- PASS S8 registration network isolated
+
+## Live mutations
+- WITNESSED-RED: alias - unbound alias accepted
+- WITNESSED-RED: inbox - foreign inbox read
+- WITNESSED-RED: assignee - foreign reply
+- WITNESSED-RED: origin - wrong reply target
+- WITNESSED-RED: task-body - worker-1 wrong task envelope
+- WITNESSED-RED: reply-sender - commander wrong reply envelope
+- WITNESSED-RED: broadcast-grant - worker broadcast permission
+- WITNESSED-RED: broadcast-count - broadcast fan-out
+- WITNESSED-RED: broadcast-sender - worker-1 wrong broadcast envelope
+- WITNESSED-RED: result - task record for worker-1
+- WITNESSED-RED: events - event sequence for worker-2
+
+Each mutant changes exactly one line of a private copy of Hub source in tools.ts, inbox-caller.ts, node-permissions.ts or broadcast-fanout.ts. A fresh Hub and database must reproduce the passing prefix and fail with exactly the expected assertion and exit code 1. The runner restores and compares the source bytes after each witness, then replays the full scenario and compares the positive and restored logs.
+
+## Local evidence
+- Both ordinary and read-only UID/GID 1001 containers ran with `--init --network none`. They produced identical logs and matched the remote check and mutation sequence. All 17 original checks remain in order within the 25 passing checks.
+- Wrong source ID, wrong blob and changed script bytes each failed before setup. Separate negative controls rejected a missing mutation and a mismatched failure reason without awarding a witness.
+- Registration selftests passed 11/11. Registered suites increased from 347 to 348 of 383 with 22 exemptions and `orphans=13 baseline=13 new=0`.
+- Classifier selftests passed 45/45. The verifier found 63 skippable jobs and 3 matrix jobs. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted repository checks passed. All 11 new mutation anchors matched exactly once. The suite scan found zero unchecked anchors. The separate full-tree scan counted 847 -> 858 distinct anchors and exited 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+- Local images and task-specific build records were removed.
