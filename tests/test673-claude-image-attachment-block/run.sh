@@ -1,312 +1,202 @@
 #!/usr/bin/env bash
-# test673 — Claude runtime multimodal-wiring gate (issue #259 Y).
-#
-# Proves the FULL real inbound path in agent-node/src/cli.ts:
-#   SSE task with meta.attachments=[{type:"file",file_id,mime:"image/png"}]
-#     → extractImagePaths() downloads bytes via hub GET /api/files/<id>  (#222)
-#     → processTask → think → processWithClaude(task, from, images)      (dispatch)
-#     → processWithClaude builds prompt as AsyncIterable<SDKUserMessage> (#259 Y)
-#       whose user-message content carries an image content block
-#       { type:"image", source:{ type:"base64", media_type, data } }
-#     → claude-agent-sdk query({ prompt }) receives that image block.
-#
-# The claude-agent-sdk `query` is stubbed via `bun --preload` (see
-# sdk-stub-preload.ts) so no real vendor/binary is needed; the stub
-# records the prompt structure query() actually received to a capture
-# file, which we then assert against the uploaded bytes.
-#
-# Witnessed-red mutation: revert the dispatch to processWithClaude(task,
-# from)  — dropping the images arg — and prove the image block DISAPPEARS
-# from the query prompt (capture kind flips to "string").
-#
-# REPO defaults to /app (Docker). Override REPO to run against a source
-# checkout on the host (isolated hub + tmp DB, cleans up after).
-set -uo pipefail
+# Real Hub upload -> SSE -> agent-node -> Claude SDK query (#259 Y, Refs #1532).
+set -euo pipefail
+umask 077
+unset "${!COMMHUB_@}" "${!ANET_@}" "${!HUB_GITHUB_@}" "${!ANTHROPIC_@}" "${!CLAUDE_@}" \
+  GH_TOKEN GITHUB_TOKEN OPENAI_API_KEY DATABASE_URL SAFE_RM_ALLOW_PREFIXES
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+sh "$repo/tests/lib/verify-l1-source.sh" "$here/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}"
+source "$repo/tests/lib/safe-rm.sh"
 
-REPO="${REPO:-/app}"
-TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PRELOAD="$TEST_DIR/sdk-stub-preload.ts"
-source "$REPO/tests/lib/safe-rm.sh"
+hub=http://127.0.0.1:9673
+work=$(mktemp -d /tmp/test673.XXXXXXXX)
+src="$work/agent-node/src/cli.ts"
+backup="$work/cli.ts.orig"
+hub_pid="" node_pid=""
+fail() { echo "FAIL: $*" >&2; exit 1; }
 
-HUB_PORT="${HUB_PORT:-9673}"
-HUB_BASE="http://127.0.0.1:$HUB_PORT"
-WORK="${WORK:-/tmp/test673}"
-export HOME="$WORK/home"
-HUB_DB="$WORK/hub.db"
-HUB_UPLOADS="$WORK/hub-uploads"
-CAPTURE="$WORK/capture.json"
-NODE_LOG="$WORK/node.log"
-HUB_LOG="$WORK/hub.log"
-CFG="$WORK/node-config.json"
-ALIAS="test673-agent"
-ADMIN_USER="test673admin"
-ADMIN_PW="test673_TestPass_1234!"
-
-export TEST673_CAPTURE_FILE="$CAPTURE"
-
-PASS=0; FAIL=0
-note() { printf "\n=== %s ===\n" "$*"; }
-ok()   { printf "  PASS %s\n" "$*"; PASS=$((PASS+1)); }
-bad()  { printf "  FAIL %s\n" "$*"; FAIL=$((FAIL+1)); }
-
-printf "source_commit=%s\n" "${TEST673_SOURCE_COMMIT:-unknown}"
-printf "repo=%s\n" "$REPO"
-
-safe_rm_rf "$WORK"
-mkdir -p "$HOME" "$HUB_UPLOADS"
-
-HUB_PID=""; NODE_PID=""
 stop_group() {
-  local pid="${1:-}"
+  local pid=$1
   [[ -n "$pid" ]] || return 0
-  kill -TERM -- "-$pid" 2>/dev/null || true
-  for _ in $(seq 1 30); do
-    [[ ! -e "/proc/$pid" ]] && return 0
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  for _ in {1..30}; do
+    kill -0 -- "-$pid" 2>/dev/null || break
     sleep 0.1
   done
   kill -KILL -- "-$pid" 2>/dev/null || true
-  for _ in $(seq 1 20); do
-    [[ ! -e "/proc/$pid" ]] && return 0
+  wait "$pid" 2>/dev/null || true
+  for _ in {1..20}; do
+    kill -0 -- "-$pid" 2>/dev/null || return 0
     sleep 0.1
   done
-  echo "test673 REFUSE: process-group leader $pid survived cleanup" >&2
+  echo "FAIL: process group $pid survived cleanup" >&2
   return 1
 }
 
-stop_node() {
-  local pid="$NODE_PID"
-  NODE_PID=""
-  stop_group "$pid"
-  [[ -n "$pid" ]] && wait "$pid" 2>/dev/null || true
-}
-
+restore() { cp "$backup" "$src" && cmp -s "$src" "$repo/agent-node/src/cli.ts"; }
 cleanup() {
-  stop_node || true
-  local hub_pid="$HUB_PID"
-  HUB_PID=""
-  stop_group "$hub_pid" || true
-  [[ -n "$hub_pid" ]] && wait "$hub_pid" 2>/dev/null || true
-  # restore cli.ts if a mutation left it patched
-  if [[ -f "$WORK/cli.ts.orig" ]]; then cp "$WORK/cli.ts.orig" "$REPO/agent-node/src/cli.ts"; fi
+  local rc=$? failed=0
+  stop_group "$node_pid" || failed=1
+  stop_group "$hub_pid" || failed=1
+  if [[ -f "$backup" ]]; then restore || failed=1; fi
+  safe_rm_rf "$work" || failed=1
+  if (( rc == 0 )); then rc=$failed; fi
+  if (( rc == 0 )); then echo "RESULT: PASS"; fi
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# ── 0. boot hub ───────────────────────────────────────────────────
-note "0. boot hub"
-( cd "$REPO/server" && exec setsid env PORT="$HUB_PORT" HOST=127.0.0.1 NODE_ENV=test \
-    COMMHUB_DB="$HUB_DB" COMMHUB_UPLOADS_ROOT="$HUB_UPLOADS" \
-    bun run src/index.ts >"$HUB_LOG" 2>&1 ) &
-HUB_PID=$!
-for _ in $(seq 1 60); do curl -fsS "$HUB_BASE/health" >/dev/null 2>&1 && break; sleep 0.5; done
-if curl -fsS "$HUB_BASE/health" >/dev/null 2>&1; then ok "hub /health 200 :$HUB_PORT"; else bad "hub did not start"; tail -30 "$HUB_LOG"; exit 1; fi
+# Never mutate the checkout. Keep the locked dependencies and SDK resolution.
+export HOME="$work/home" TMPDIR="$work/tmp"
+cd "$work"
+mkdir "$HOME" "$TMPDIR" agent-node uploads
+cp -a "$repo/agent-node/"{src,package.json,tsconfig.json} agent-node/
+ln -s "$repo/agent-node/node_modules" agent-node/node_modules
+ln -s "$repo/contracts" "$repo/server" .
+cp "$src" "$backup"
 
-# ── 1. register admin + network + node token ──────────────────────
-note "1. admin + network + ntok"
-REG=$(curl -sS -X POST "$HUB_BASE/api/auth/register" -H 'Content-Type: application/json' \
-  -d "{\"username\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PW\",\"email\":\"t673@test.local\"}")
-UTOK=$(echo "$REG" | jq -r '.token // empty')
-[[ "$UTOK" == utok_* ]] && ok "admin utok minted" || { bad "utok mint: $REG"; exit 1; }
-NET_ID=$(curl -sS "$HUB_BASE/api/auth/me" -H "Authorization: Bearer $UTOK" | jq -r '.networks[0].network_id')
-[[ -n "$NET_ID" && "$NET_ID" != "null" ]] && ok "network_id=$NET_ID" || { bad "no network"; exit 1; }
-NTOK=$(curl -sS -X POST "$HUB_BASE/api/auth/node-token" -H "Authorization: Bearer $UTOK" \
-  -H 'Content-Type: application/json' -d "{\"network_id\":\"$NET_ID\",\"node_name\":\"$ALIAS\"}" | jq -r '.token // empty')
-[[ "$NTOK" == ntok_* ]] && ok "agent ntok minted" || { bad "ntok mint failed"; exit 1; }
-
-# ── 2. upload a real PNG → file_id ────────────────────────────────
-note "2. upload real 1x1 PNG"
-# 1x1 PNG (deterministic, no secrets).
-B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
-echo -n "$B64" | base64 -d > "$WORK/pixel.png"
-UPLOAD=$(curl -sS -X POST "$HUB_BASE/api/upload" -H "Authorization: Bearer $UTOK" \
-  -F "file=@$WORK/pixel.png;type=image/png")
-FILE_ID=$(echo "$UPLOAD" | jq -r '.file_id // empty')
-[[ -n "$FILE_ID" && "$FILE_ID" != "null" ]] && ok "uploaded file_id=$FILE_ID" || { bad "upload failed: $UPLOAD"; exit 1; }
-EXPECTED_B64=$(base64 -w0 "$WORK/pixel.png")
-
-# ── 3. write node config (image-capable claude runtime) ───────────
-note "3. node config"
-write_config() {
-  local image_capable="$1"
-  cat > "$CFG" <<JSON
-{ "runtime": "claude-agent-sdk", "model": "claude-sonnet-4-6",
-  "hub": "$HUB_BASE", "token": "$NTOK", "network_id": "$NET_ID",
-  "flags": { "modelImageCapable": $image_capable, "dangerouslySkipPermissions": true } }
-JSON
-}
-write_config true
-ok "config written (flags.modelImageCapable=true)"
-
-# ── helper: start the real node under the stubbed SDK ─────────────
-start_node() {
-  rm -f "$CAPTURE"
-  ( cd "$WORK" && exec setsid env COMMHUB_URL="$HUB_BASE" COMMHUB_TOKEN="$NTOK" ANET_NETWORK_ID="$NET_ID" \
-      MODEL="claude-sonnet-4-6" ANTHROPIC_API_KEY="test673-fake-key" \
-      TEST673_CAPTURE_FILE="$CAPTURE" HOME="$HOME" \
-      bun --preload "$PRELOAD" "$REPO/agent-node/src/cli.ts" \
-        --alias "$ALIAS" --config "$CFG" >>"$NODE_LOG" 2>&1 ) &
-  NODE_PID=$!
-  # wait until the node's session shows up as active on the hub
-  for _ in $(seq 1 60); do
-    if curl -fsS "$HUB_BASE/api/status?network_id=$NET_ID" -H "Authorization: Bearer $UTOK" 2>/dev/null | jq -e \
-         --arg a "$ALIAS" '.sessions[]? | select(.alias==$a)' >/dev/null 2>&1; then return 0; fi
-    sleep 0.5
+http() { curl -q --noproxy '*' -fsS --max-time 5 "$@"; }
+api() { http -H "Authorization: Bearer $user_token" "$@"; }
+json=(-H 'Content-Type: application/json' --data-binary @-)
+await() {
+  local pid=$1 label=$2
+  shift 2
+  for _ in {1..120}; do
+    kill -0 "$pid" 2>/dev/null || fail "$label process exited"
+    if "$@" >/dev/null 2>&1; then return; fi
+    sleep 0.25
   done
-  return 1
+  fail "timeout waiting for $label"
 }
 
-send_task_with_image() {
-  # $1 = task text (must differ between phases — the hub rejects identical
-  # task content to the same alias within a 5-min window: duplicate_send).
-  local text="$1" resp mid
-  for _ in 1 2 3; do
-    resp=$(curl -sS -X POST "$HUB_BASE/api/task" -H "Authorization: Bearer $UTOK" \
-      -H 'Content-Type: application/json' \
-      -d "{\"alias\":\"$ALIAS\",\"task\":\"$text\",\"priority\":\"normal\",\"network_id\":\"$NET_ID\",\"attachments\":[{\"type\":\"file\",\"file_id\":\"$FILE_ID\",\"mime\":\"image/png\",\"name\":\"pixel.png\"}]}")
-    mid=$(echo "$resp" | jq -r '.message_id // empty')
-    [[ -n "$mid" ]] && { echo "$mid"; return 0; }
-    echo "  (task-send retry; resp=$resp)" >&2
-    sleep 1
-  done
-  return 1
+(cd "$repo/server" && exec setsid env -i PATH="$PATH" HOME="$HOME" TMPDIR="$TMPDIR" \
+  PORT=9673 HOST=127.0.0.1 NODE_ENV=test \
+  COMMHUB_DB="$work/hub.db" COMMHUB_UPLOADS_DIR="$work/uploads" \
+  bun src/index.ts >"$work/hub.log" 2>&1) &
+hub_pid=$!
+await "$hub_pid" health http "$hub/health"
+registered=$(jq -n --arg pw "Aa1!$(cat /proc/sys/kernel/random/uuid)" \
+  '{username:"t673admin",password:$pw,email:"t673@test.local"}' |
+  http "$hub/api/auth/register" "${json[@]}") || fail "user registration"
+user_token=$(jq -er '.token | select(startswith("utok_"))' <<<"$registered") || fail "user token"
+net=$(jq -er '.network_id | select(startswith("net_"))' <<<"$registered") || fail "network"
+api "$hub/api/auth/me" | jq -e --arg n "$net" 'any(.networks[]; .network_id == $n)' >/dev/null \
+  || fail "network membership"
+
+png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+printf '%s' "$png" | base64 -d >pixel.png
+file_id=$(api "$hub/api/upload" -F "file=@pixel.png;type=image/png" |
+  jq -er '.file_id | select(type == "string" and length > 0)') || fail "PNG upload"
+echo "PASS V3 registration, network membership and PNG upload"
+
+online() {
+  api "$hub/api/status?network_id=$net&include_node_id=1" |
+    jq -e --arg name "$1" --arg id "$2" \
+      'any(.sessions[]; .alias == $name and .node_id == $id and .status == "idle")'
+}
+replied() {
+  api "$hub/api/tasks?network_id=$net&task_id=$1" |
+    jq -e --arg id "$1" --arg node "$2" \
+      'any(.tasks[]; .task_id == $id and .to_node_id == $node and .status == "replied")'
 }
 
-send_text_task() {
-  local text="$1" resp mid
-  for _ in 1 2 3; do
-    resp=$(curl -sS -X POST "$HUB_BASE/api/task" -H "Authorization: Bearer $UTOK" \
-      -H 'Content-Type: application/json' \
-      -d "{\"alias\":\"$ALIAS\",\"task\":\"$text\",\"priority\":\"normal\",\"network_id\":\"$NET_ID\"}")
-    mid=$(echo "$resp" | jq -r '.message_id // empty')
-    [[ -n "$mid" ]] && { echo "$mid"; return 0; }
-    echo "  (text-task retry; resp=$resp)" >&2
-    sleep 1
-  done
-  return 1
-}
-
-wait_capture() {
-  for _ in $(seq 1 60); do [[ -s "$CAPTURE" ]] && return 0; sleep 0.5; done
-  return 1
-}
-
-# assert_image_block: exit 0 iff the captured query prompt is an
-# AsyncIterable carrying an image block whose base64 == the uploaded PNG.
-assert_image_block() {
-  [[ -s "$CAPTURE" ]] || { echo "no capture file"; return 1; }
-  local kind cnt data
-  kind=$(jq -r '.kind' "$CAPTURE")
-  cnt=$(jq -r '.image_block_count // 0' "$CAPTURE")
-  [[ "$kind" == "async-iterable" ]] || { echo "kind=$kind (expected async-iterable)"; return 1; }
-  [[ "$cnt" -ge 1 ]] || { echo "image_block_count=$cnt"; return 1; }
-  data=$(jq -r '.blocks[] | select(.type=="image") | .data_b64' "$CAPTURE" | head -1)
-  [[ "$data" == "$EXPECTED_B64" ]] || { echo "image base64 mismatch"; return 1; }
-  return 0
-}
-
-# ── 4. GREEN: real path delivers an image block to query() ────────
-note "4. GREEN — image block reaches claude-agent-sdk query()"
-if start_node; then ok "node registered on hub"; else bad "node did not register"; tail -40 "$NODE_LOG"; exit 1; fi
-TID=$(send_task_with_image "describe the attached image [green $(date +%s%N)]")
-[[ -n "$TID" ]] && ok "task sent (id=$TID) with file_id attachment" || bad "task send failed"
-if wait_capture; then ok "query() was invoked (capture written)"; else bad "query() never captured"; tail -40 "$NODE_LOG"; fi
-if assert_image_block; then
-  MT=$(jq -r '.blocks[] | select(.type=="image") | .media_type' "$CAPTURE" | head -1)
-  ST=$(jq -r '.blocks[] | select(.type=="image") | .source_type' "$CAPTURE" | head -1)
-  HASTXT=$(jq -r '[.blocks[]? | select(.type=="text")] | length' "$CAPTURE")
-  ok "query prompt carries an image content block (source_type=$ST media_type=$MT) with the downloaded bytes"
-  [[ "$HASTXT" -ge 1 ]] && ok "prompt also carries the text block (multimodal turn, not image-only)" || bad "text block missing from multimodal prompt"
-else
-  bad "image block assertion failed: $(cat "$CAPTURE" 2>/dev/null)"
-fi
-stop_node; sleep 1
-
-# ── 5. GREEN: text-only remains the historical string prompt ─────
-note "5. GREEN — text-only task remains a string prompt"
-if start_node; then ok "text-only node registered"; else bad "text-only node did not register"; tail -40 "$NODE_LOG"; fi
-TEXT_MARKER="text-only-shape-$(date +%s%N)"
-TID_TEXT=$(send_text_task "$TEXT_MARKER")
-[[ -n "$TID_TEXT" ]] && ok "text-only task sent (id=$TID_TEXT)" || bad "text-only task send failed"
-if wait_capture; then ok "text-only query captured"; else bad "text-only query never captured"; tail -20 "$NODE_LOG"; fi
-TEXT_KIND=$(jq -r '.kind // "none"' "$CAPTURE" 2>/dev/null)
-TEXT_PREVIEW=$(jq -r '.textPreview // ""' "$CAPTURE" 2>/dev/null)
-[[ "$TEXT_KIND" == "string" ]] && ok "text-only query keeps string prompt shape" || bad "text-only prompt kind=$TEXT_KIND"
-[[ "$TEXT_PREVIEW" == *"$TEXT_MARKER"* ]] && ok "text-only prompt still contains the task bytes" || bad "text-only task marker missing"
-stop_node; sleep 1
-
-# ── 6. GREEN: unverified model must not receive image blocks ──────
-note "6. GREEN — modelImageCapable=false downgrades to text-only"
-write_config false
-if start_node; then ok "non-image-capable node registered"; else bad "non-image-capable node did not register"; tail -40 "$NODE_LOG"; fi
-TID_FALSE=$(send_task_with_image "do not attach image [capability-false $(date +%s%N)]")
-[[ -n "$TID_FALSE" ]] && ok "image task sent to non-image-capable profile (id=$TID_FALSE)" || bad "non-image-capable task send failed"
-if wait_capture; then ok "non-image-capable query captured"; else bad "non-image-capable query never captured"; tail -20 "$NODE_LOG"; fi
-FALSE_KIND=$(jq -r '.kind // "none"' "$CAPTURE" 2>/dev/null)
-FALSE_COUNT=$(jq -r '.image_block_count // 0' "$CAPTURE" 2>/dev/null)
-[[ "$FALSE_KIND" == "string" && "$FALSE_COUNT" == "0" ]] \
-  && ok "modelImageCapable=false structurally cannot send an image block" \
-  || bad "capability=false leaked image block (kind=$FALSE_KIND count=$FALSE_COUNT)"
-stop_node; sleep 1
-write_config true
-
-# ── 7. WITNESSED-RED mutation: drop images from the dispatch ──────
-note "7. RED mutation — dispatch drops images but preserves evidence"
-cp "$REPO/agent-node/src/cli.ts" "$WORK/cli.ts.orig"
-sed -i 's/return await processWithClaude(task, from, images, evidence);/return await processWithClaude(task, from, undefined, evidence);/' "$REPO/agent-node/src/cli.ts"
-if ! cmp -s "$WORK/cli.ts.orig" "$REPO/agent-node/src/cli.ts" \
-   && grep -q 'processWithClaude(task, from, undefined, evidence);' "$REPO/agent-node/src/cli.ts"; then
-  ok "mutation applied with byte change (images arg dropped, evidence preserved)"
-else
-  bad "mutation did not change the exact production dispatch anchor"
-fi
-if start_node; then ok "mutated node registered"; else bad "mutated node did not register"; tail -40 "$NODE_LOG"; fi
-sleep 1
-TID2=$(send_task_with_image "describe the attached image [mutation $(date +%s%N)]")
-[[ -n "$TID2" ]] && ok "task re-sent under mutation (id=$TID2)" || bad "task send failed under mutation"
-if wait_capture; then ok "mutated turn still ran (query captured)"; else bad "mutated query never captured"; tail -20 "$NODE_LOG"; fi
-if assert_image_block; then
-  bad "MUTATION STAYED GREEN — image block still present without the images arg (gate is vacuous)"
-else
-  KIND=$(jq -r '.kind // "none"' "$CAPTURE" 2>/dev/null)
-  CNT=$(jq -r '.image_block_count // 0' "$CAPTURE" 2>/dev/null)
-  # Clean red: the turn DID run but with a plain string prompt (no image
-  # block), proving the dropped `images` arg is what carries the image —
-  # not that the task merely failed to arrive.
-  if [[ "$KIND" == "string" ]]; then
-    ok "witnessed red — turn ran with a STRING prompt (kind=$KIND, image_block_count=$CNT); dropping the images arg removes the image block"
-  else
-    ok "witnessed red — no image block under mutation (capture kind=$KIND); dispatch threading is load-bearing"
+# One bound identity and capture per turn. Require a real reply, even on mutants.
+turn() {
+  local phase=$1 capable=$2 attach=$3 name="t673-$1" id="n_t673_$1" node_token tid
+  marker="task-$phase"
+  capture="$work/$phase/capture.json"
+  mkdir "$phase"
+  node_token=$(jq -n --arg n "$net" --arg a "$name" --arg id "$id" \
+    '{network_id:$n,node_name:$a,node_id:$id}' | api "$hub/api/auth/node-token" "${json[@]}" |
+    jq -er --arg id "$id" 'select(.node_id == $id) | .token | select(startswith("ntok_"))') \
+    || fail "$phase node token"
+  jq -n --arg n "$net" --arg a "$name" --arg id "$id" --arg h "$hub" \
+    --arg t "$node_token" --argjson capable "$capable" \
+    '{network_id:$n,alias:$a,node_name:$a,node_id:$id,hub:$h,token:$t,
+      runtime:"claude-agent-sdk",model:"claude-sonnet-4-6",flags:{modelImageCapable:$capable}}' \
+    >"$phase/config.json"
+  (cd "$phase" && exec setsid env -i PATH="$PATH" HOME="$PWD" TMPDIR="$TMPDIR" \
+    REPO="$repo" TEST673_CAPTURE_FILE="$capture" \
+    ANTHROPIC_API_KEY=test-only-placeholder bun --preload "$here/sdk-stub-preload.ts" "$src" \
+    --alias "$name" --config "$PWD/config.json" >node.log 2>&1) &
+  node_pid=$!
+  await "$node_pid" "$phase registration" online "$name" "$id"
+  tid=$(jq -n --arg n "$net" --arg a "$name" --arg text "$marker" --arg f "$file_id" --argjson image "$attach" \
+    '{network_id:$n,alias:$a,priority:"normal",task:$text} +
+     (if $image then {attachments:[{type:"file",file_id:$f,mime:"image/png",name:"pixel.png"}]} else {} end)' |
+    api "$hub/api/task" "${json[@]}" |
+    jq -er 'select(.ok and .task_id == .message_id) | .message_id | select(type == "string" and length > 0)') \
+    || fail "$phase dispatch"
+  await "$node_pid" "$phase reply" replied "$tid" "$id"
+  stop_group "$node_pid"
+  node_pid=""
+  # A failed download would also yield a string when the gate is closed.
+  if [[ "$attach" == true ]]; then
+    local cache=("$phase/.anet/cache/attachments/$name/"*.png)
+    [[ ${#cache[@]} == 1 ]] && cmp -s pixel.png "${cache[0]}" || fail "$phase PNG not downloaded intact"
   fi
-fi
-stop_node
-cp "$WORK/cli.ts.orig" "$REPO/agent-node/src/cli.ts"; rm -f "$WORK/cli.ts.orig"
-ok "cli.ts restored"
+  jq -e '.kind == "string" or .kind == "async-iterable"' "$capture" >/dev/null \
+    || fail "$phase missing or invalid SDK capture"
+}
 
-# ── 8. WITNESSED-RED mutation: bypass per-model capability gate ───
-note "8. RED mutation — bypass modelImageCapable gate"
-cp "$REPO/agent-node/src/cli.ts" "$WORK/cli.ts.orig"
-sed -i 's/if (hasImages && modelImageCapable) {/if (hasImages) {/' "$REPO/agent-node/src/cli.ts"
-if ! cmp -s "$WORK/cli.ts.orig" "$REPO/agent-node/src/cli.ts" \
-   && grep -q 'if (hasImages) {' "$REPO/agent-node/src/cli.ts"; then
-  ok "capability mutation applied with byte change"
-else
-  bad "capability mutation did not change the exact production gate"
-fi
-write_config false
-if start_node; then ok "capability-mutated node registered"; else bad "capability-mutated node did not register"; tail -40 "$NODE_LOG"; fi
-TID_CAP_MUT=$(send_task_with_image "capability mutation [$(date +%s%N)]")
-[[ -n "$TID_CAP_MUT" ]] && ok "task sent under capability mutation (id=$TID_CAP_MUT)" || bad "capability mutation task send failed"
-if wait_capture; then ok "capability-mutated query captured"; else bad "capability-mutated query never captured"; tail -20 "$NODE_LOG"; fi
-if assert_image_block; then
-  ok "witnessed red — removing modelImageCapable check leaks an image block to the unverified profile"
-else
-  bad "capability mutation stayed green; image block was still absent"
-fi
-stop_node
-cp "$WORK/cli.ts.orig" "$REPO/agent-node/src/cli.ts"; rm -f "$WORK/cli.ts.orig"
-write_config true
-ok "cli.ts and config restored after capability mutation"
+image_prompt() {
+  jq -e --arg png "$png" '
+    .kind == "async-iterable" and .message_count == 1 and .first_message_type == "user" and
+    .image_block_count == 1 and (.blocks | length) == 2 and
+    (.blocks[0] | .type == "image" and .source_type == "base64" and .media_type == "image/png"
+      and .data_len == ($png | length) and .data_b64 == $png) and
+    .blocks[1].type == "text" and (.blocks[1].text_preview | length > 0)
+  ' "$capture" >/dev/null &&
+    jq -er '.blocks[0].data_b64' "$capture" | base64 -d | cmp -s pixel.png -
+}
+string_prompt() {
+  jq -e --arg marker "$marker" '
+    .kind == "string" and (.textPreview | contains($marker)) and
+    ((has("image_block_count") | not) or .image_block_count == 0) and
+    ([.blocks[]? | select(.type == "image")] | length) == 0
+  ' "$capture" >/dev/null
+}
 
-printf "\n────────────────────────────────────────────\n"
-printf "test673 claude image-attachment block — PASS=%d FAIL=%d\n" "$PASS" "$FAIL"
-printf "────────────────────────────────────────────\n"
-[[ "$FAIL" -eq 0 ]]
+green=0 red=0
+pass() { green=$((green + 1)); echo "PASS $1"; }
+witness() {
+  restore
+  red=$((red + 1))
+  echo "WITNESSED-RED: $1"
+}
+
+turn enabled true true
+image_prompt || fail "expected PNG bytes and text in the user message"
+pass "enabled: one base64 image/png block (byte-identical) plus text"
+turn text-only true false
+string_prompt || fail "text-only prompt shape or task marker"
+pass "text-only: string with original task marker"
+turn disabled false true
+string_prompt || fail "modelImageCapable=false must keep text without image blocks"
+pass "disabled: modelImageCapable=false, download verified, string with zero image blocks"
+
+# Require a changed, unique dispatch anchor and a live query of the opposite shape.
+changed() {
+  if cmp -s "$backup" "$src" || [[ $(grep -Fc "$1" "$backup") != 1 ]] || grep -Fq "$1" "$src"; then
+    fail "mutation did not remove exactly one anchor"
+  fi
+  grep -Fq "$2" "$src" || fail "missing mutation replacement"
+}
+sed -i 's/return await processWithClaude(task, from, images, evidence);/return await processWithClaude(task, from, undefined, evidence);/' agent-node/src/cli.ts
+changed 'return await processWithClaude(task, from, images, evidence);' 'return await processWithClaude(task, from, undefined, evidence);'
+turn drop-images true true
+if image_prompt; then fail "dropping images stayed green"; fi
+string_prompt || fail "dropping images did not yield the same task as a string"
+witness "drop-images (evidence preserved, live string instead of image)"
+
+sed -i 's/if (hasImages && modelImageCapable) {/if (hasImages) {/' agent-node/src/cli.ts
+changed 'if (hasImages && modelImageCapable) {' 'if (hasImages) {'
+turn bypass-gate false true
+if string_prompt; then fail "bypassing the capability gate stayed green"; fi
+image_prompt || fail "bypass did not deliver the original PNG and text"
+witness "bypass-gate (modelImageCapable=false leaked the byte-identical PNG)"
+[[ $green == 3 && $red == 2 ]] || fail "incomplete coverage"
+echo "green=$green/3 mutation_red=$red/2 source_restored=yes"

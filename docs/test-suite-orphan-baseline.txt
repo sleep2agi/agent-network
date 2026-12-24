@@ -39,6 +39,5 @@ test386-opencode-agent-node-gate
 test466-codex-copresence-p3
 test535-codex-copresence-docs
 test616-feishu-docker-bootstrap
-test673-claude-image-attachment-block
 qa-core-docs
 test-rename-identity

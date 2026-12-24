@@ -81,6 +81,7 @@ on:
       - 'tests/test588-codex-turn-clientid-rebind/**'
       - 'tests/test587-codex-start-relative-timeout/**'
       - 'tests/test608-claude-cli-dependency/**'
+      - 'tests/test673-claude-image-attachment-block/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -1041,6 +1042,26 @@ jobs:
 
       - name: Run qa-test608-claude-cli-dependency
         run: docker run --rm --init --network none anet-qa-test608-claude-cli-dependency
+
+  qa-test673-claude-image-attachment-block:
+    name: Claude image attachment blocks and capability gate (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test673-claude-image-attachment-block"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test673-claude-image-attachment-block
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test673-claude-image-attachment-block/run.sh)" \
+            -t anet-qa-test673-claude-image-attachment-block \
+            -f tests/test673-claude-image-attachment-block/Dockerfile .
+
+      - name: Run qa-test673-claude-image-attachment-block
+        run: docker run --rm --init --network none anet-qa-test673-claude-image-attachment-block
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
