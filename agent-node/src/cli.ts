@@ -466,6 +466,11 @@ import { appendPrivateLogLine, preparePrivateLogDirectory } from "./private-log"
 import { resolveNodeIdSource } from "./runtime/node-id-source";
 import { emitExplicitTaskTrace, sendExplicitTaskWithTrace, waitForExplicitTaskLifecycle, type ExplicitTaskTraceContext } from "./explicit-task-trace";
 import { inboxDeliveryPolicy } from "./inbox-message-policy";
+import {
+  decideSelfReplyHandling,
+  fetchInboxWithTaskIsolation,
+  hasActiveChannelBridgeConsumer,
+} from "./inbox-task-isolation";
 import { routePeerReplySse, runInboxTurnByReplyPolicy } from "./peer-reply-inbox";
 import { createPeerReplyCapabilityCache, sendPeerReplyCompatible } from "./peer-reply-send";
 import {
@@ -1931,6 +1936,13 @@ if (UNSUPPORTED_CHANNEL) {
   console.error(`[agent-node] unsupported channel: ${UNSUPPORTED_CHANNEL.raw}`);
   process.exit(1);
 }
+
+// #6774 — Only preserve `from === ALIAS` self-replies unacked when an external
+// channel bridge consumer (telegram/feishu/plugin:*) is actually active.
+const HAS_CHANNEL_BRIDGE_CONSUMER = hasActiveChannelBridgeConsumer({
+  bridgeChannelCount: TELEGRAM_CHANNELS.length + FEISHU_CHANNELS.length,
+  externalChannels: RESOLVED_CHANNELS.externalChannels,
+});
 
 // Channel initialisation may load additional credentials from channel-local
 // .env files. Build the shared redactor only after those files have been
@@ -3557,6 +3569,7 @@ function markClaudeLoginDead(): void {
   void reportStatus("error").catch(() => {});
 }
 let warnedLegacyHumanInbox = false;
+let lastInboxPageMeta = { hasMore: false, totalPending: null as number | null, limit: 20, rawCount: 0 };
 const heldCodexRows = new ProtectedRedeliveries();
 const getInbox = async () => {
   const alias = await liveAlias();
@@ -3567,6 +3580,12 @@ const getInbox = async () => {
     warn("Hub lacks full-depth human inbox capability; using its legacy first-page ordering. Upgrade the Hub in its normal maintenance window.");
   }
   const rows: (OpenCodeInboxMessage & InboxObservation)[] = result?.messages || [];
+  lastInboxPageMeta = {
+    hasMore: result?.has_more === true,
+    totalPending: typeof result?.total_pending === "number" ? result.total_pending : null,
+    limit,
+    rawCount: rows.length,
+  };
   if (!inboxRecovery) return heldCodexRows.ready(rows);
   const pending = inboxRecovery.pending(rows);
   debug(`inbox poll: ${pending.length} messages`);
@@ -3590,6 +3609,33 @@ const ackMessage = async (id: string) => {
     inboxRecovery?.acknowledged(id);
     return { ok: true, already_acked: true };
   }
+};
+
+// #6774 — Client-side task isolation right after primary `getInbox()` so 20+
+// unacked `reply`/`message` rows can never starve `task`/`broadcast` rows
+// (compatible with legacy Hubs while keeping `getInbox` self-contained for
+// #1163 and keeping `await getInbox()` inside `processInbox` for #507).
+const isolateInboxTasksIfNeeded = async (
+  primaryRows: (OpenCodeInboxMessage & InboxObservation)[],
+): Promise<(OpenCodeInboxMessage & InboxObservation)[]> => {
+  const alias = await liveAlias();
+  const meta = lastInboxPageMeta;
+  const fetched = await fetchInboxWithTaskIsolation<OpenCodeInboxMessage & InboxObservation>({
+    alias,
+    limit: meta.limit,
+    primaryPage: {
+      messages: primaryRows,
+      has_more: meta.hasMore,
+      total_pending: meta.totalPending ?? undefined,
+    },
+    primaryRawCount: meta.rawCount,
+    fetchPage: (params) => callCommHub("get_inbox", params),
+    isSteerMessage: wantsSteer,
+    onWarn: (message) => warn(`[inbox-isolation] ${message}`),
+  });
+  const rows: (OpenCodeInboxMessage & InboxObservation)[] = fetched.rows;
+  if (!inboxRecovery) return heldCodexRows.ready(rows);
+  return inboxRecovery.pending(rows);
 };
 
 // #168 RC-B1 + RC-B2 + RC-C fix: structured sendReply.
@@ -9534,7 +9580,9 @@ async function processInbox() {
     debug("skip inbox fetch: another copy of this node holds the Hub stream (#507)");
     return;
   }
-  const messages = await getInbox();
+  const primaryMessages = await getInbox();
+  if (sseSupersede.inboxSuspended) return;
+  const messages = await isolateInboxTasksIfNeeded(primaryMessages);
   if (sseSupersede.inboxSuspended) return;
   if (RUNTIME === "opencode" && opencodeMode === "copresence"
     && messages.some((msg: OpenCodeInboxMessage) => msg.type === "message")) {
@@ -9649,22 +9697,24 @@ async function processInbox() {
           return;
         }
       }
-      commhubCompensation?.recordLifecycle(logicalTaskId, "delivered");
-      const msgMeta = parseTaskMeta(msg);
-      const taskLocalFileMode = resolveLocalFileMode(msgMeta);
-      if (taskLocalFileMode === "local_only") {
-        taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
-      }
-      const { images, extraLocalAttachmentPaths, failures } = await resolveRuntimeAttachments(msg, msgMeta);
-      if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
-      const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
-      const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
-        ? ` (${content.length} chars; content withheld)`
-        : ` ${content.slice(0, 100)}`;
-      log(`← [${from}] (${msgType}/${msg.priority || "normal"})${inboundAttachmentCount ? ` +${inboundAttachmentCount} attachment(s)` : ""}${inboundLogSuffix}`);
-
-      if (msgType === "reply" && from === ALIAS) {
+      // #6774 — Never leave `from === ALIAS` self-replies (e.g. `chain_*` receipts)
+      // unacked unless an external channel bridge consumer is actually active.
+      // Check before attachment fetch so stale/unreadable self-replies or plain
+      // non-task messages cannot fail or stall before ack_inbox.
+      const selfReplyDecision = decideSelfReplyHandling({
+        msgType,
+        from,
+        alias: ALIAS,
+        aliases: [aliasResolver.current()],
+        hasChannelBridgeConsumer: HAS_CHANNEL_BRIDGE_CONSUMER,
+      });
+      if (selfReplyDecision === "leave-for-channel-bridge") {
         debug(`leave self reply unacked for channel bridge: ${msg.id.slice(0, 8)}`);
+        return;
+      }
+      if (selfReplyDecision === "ack-self-reply") {
+        log(`← [${from}] (self reply, no channel bridge; acking ${msg.id.slice(0, 8)})`);
+        await ackAndRecordConsumed(msg, "self-reply");
         return;
       }
 
@@ -9680,6 +9730,20 @@ async function processInbox() {
         await ackAndRecordConsumed(msg, "non-task");
         return;
       }
+
+      commhubCompensation?.recordLifecycle(logicalTaskId, "delivered");
+      const msgMeta = parseTaskMeta(msg);
+      const taskLocalFileMode = resolveLocalFileMode(msgMeta);
+      if (taskLocalFileMode === "local_only") {
+        taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
+      }
+      const { images, extraLocalAttachmentPaths, failures } = await resolveRuntimeAttachments(msg, msgMeta);
+      if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
+      const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
+      const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
+        ? ` (${content.length} chars; content withheld)`
+        : ` ${content.slice(0, 100)}`;
+      log(`← [${from}] (${msgType}/${msg.priority || "normal"})${inboundAttachmentCount ? ` +${inboundAttachmentCount} attachment(s)` : ""}${inboundLogSuffix}`);
 
       const skip = shouldSkipMessage(from, content, msgType, msg);
       if (skip) {
