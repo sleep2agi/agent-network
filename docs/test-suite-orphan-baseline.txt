@@ -28,7 +28,6 @@ test23-codex-telegram
 test24-codex-commander
 test25-agent-telegram
 test28-pr-review-room
-test313-test-all-v3-fixtures
 test383-thinking-only-fallback
 test384-opencode-local-package-e2e
 test386-opencode-agent-node-gate

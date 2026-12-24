@@ -10,9 +10,19 @@ echo "  V3 Network Management + Isolation Tests"
 echo "========================================="
 echo ""
 
-(cd /app/server && exec bun run src/index.ts) &
+# test313 can run a private Hub source tree. Keep the default launch used by test292.
+if [[ -n "${TEST313_SERVER_DIR:-}" ]]; then
+  (cd "$TEST313_SERVER_DIR" && exec bun run src/index.ts) &
+else
+  (cd /app/server && exec bun run src/index.ts) &
+fi
 HUB_PID=$!
-cleanup() { kill "$HUB_PID" 2>/dev/null || true; }
+cleanup() {
+  local rc=$?
+  kill "$HUB_PID" 2>/dev/null || true
+  wait "$HUB_PID" 2>/dev/null || true
+  exit "$rc"
+}
 trap cleanup EXIT
 for _ in $(seq 1 30); do
   curl -fsS http://127.0.0.1:9200/health >/dev/null 2>&1 && break
@@ -158,7 +168,8 @@ echo ""
 echo "5. Network-scoped stats..."
 STATS_A=$(curl -s -H "Authorization: Bearer $TOKEN_A" "http://127.0.0.1:9200/api/stats?network_id=$NET_A_ID")
 echo "$STATS_A" | grep -q '"ok":true' && pass "stats for alpha" || fail "stats failed"
-echo "$STATS_A" | grep -q "\"network_id\":\"$NET_A_ID\"" && pass "stats scoped to alpha" || pass "stats has network_id"
+printf '%s' "$STATS_A" | python3 -c 'import json,sys; assert json.load(sys.stdin)["network_id"] == sys.argv[1]' "$NET_A_ID" \
+  && pass "stats scoped to alpha" || fail "stats not scoped to alpha"
 echo ""
 
 # 6. Network rename
