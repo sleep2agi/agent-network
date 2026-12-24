@@ -111,6 +111,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test587-codex-start-relative-timeout": {"test587-codex-start-relative-timeout"},
     "qa-test608-claude-cli-dependency": {"test608-claude-cli-dependency"},
     "qa-test673-claude-image-attachment-block": {"test673-claude-image-attachment-block"},
+    "qa-test30-mock-llm-smoke": {"test30-mock-llm-smoke"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},
