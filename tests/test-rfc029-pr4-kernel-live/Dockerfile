@@ -1,51 +1,34 @@
-# RFC-029 PR④ — kernel-live ACP e2e container.
-#
-# Real release-pinned opencode-ai driven end-to-end through the real
-# agent-node runtime (openOpencodeRuntime + opencodeThink from #386).
-# No mock at the vendor boundary — the child process really is
-# `opencode acp`, the protocol frames really are ACP JSON-RPC, and the
-# reply text really comes back from a live free model.
-#
-# Free vendor path only — no Anthropic / OpenAI key needed. The
-# configured model is one of opencode's zen-free tier:
-#   opencode/deepseek-v4-flash-free  (default this harness picks)
-#   opencode/mimo-v2.5-free
-#   opencode/nemotron-3-ultra-free
-#   opencode/north-mini-code-free
-# Free-tier zen models don't require an `opencode auth login` — a
-# fresh container reaches them out of the box.
+# RFC-029 PR4. No arguments still runs the connected free-model check.
+# Pass --offline for the network-isolated ACP lifecycle gate.
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS bun
+FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 
-FROM oven/bun:1.3.1
-# npm audit 端点 2026-09-04 间歇挂起(DEV 实测 4/6 次 20s 超时),npm 自带重试让一个 4s 的 npm link 变 4 分钟;
-# 这些镜像里 npm 只负责装依赖,供应链检查另有门(check-supply-chain),关掉 audit/fund 不改变任何判据。
-ENV npm_config_audit=false npm_config_fund=false
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash curl jq ca-certificates procps nodejs npm && \
-    rm -rf /var/lib/apt/lists/*
-
-# Pin opencode to the exact version RFC-029 PR② verified against.
 ARG OPENCODE_VERSION=1.18.34
-RUN npm i -g "opencode-ai@${OPENCODE_VERSION}" --silent \
-    && test "$(opencode --version)" = "${OPENCODE_VERSION}"
+RUN printf '%s\n' "$OPENCODE_VERSION" | grep -Ex '[0-9]+\.[0-9]+\.[0-9]+' && \
+    apt-get update && apt-get install -y --no-install-recommends \
+      bash ca-certificates jq procps && \
+    rm -rf /var/lib/apt/lists/* && \
+    npm install -g "opencode-ai@${OPENCODE_VERSION}" --no-audit --no-fund && \
+    test "$(opencode --version)" = "$OPENCODE_VERSION" && \
+    opencode acp --help >/dev/null 2>&1 && \
+    install -d -m 0755 /run/user && \
+    install -d -m 0700 -o 1001 -g 1001 /run/user/1001
 
-WORKDIR /harness
+WORKDIR /workspace
+COPY agent-node/package.json agent-node/package-lock.json ./agent-node/
+RUN cd agent-node && npm ci --omit=optional --ignore-scripts --no-audit --no-fund
+COPY contracts ./contracts
+COPY server/src/contracts ./server/src/contracts
+COPY agent-node/src ./agent-node/src
+COPY tests/lib ./tests/lib
+COPY tests/test-rfc029-pr4-kernel-live ./tests/test-rfc029-pr4-kernel-live
+# Preserve the connected harness's absolute imports and working directory.
+RUN ln -s /workspace/agent-node /agent-node-src && \
+    ln -s /workspace/tests/test-rfc029-pr4-kernel-live /harness
 
-COPY contracts /contracts
-# contracts/*.ts re-export ../server/src/contracts/*
-COPY server/src/contracts //server/src/contracts
-COPY agent-node /agent-node-src
-COPY tests/test-rfc029-pr4-kernel-live/harness.ts /harness/harness.ts
-COPY tests/test-rfc029-pr4-kernel-live/run.sh     /harness/run.sh
-
-RUN cat > /harness/package.json <<'JSON'
-{
-  "name": "test-rfc029-pr4-kernel-live-harness",
-  "type": "module",
-  "dependencies": {}
-}
-JSON
-
-RUN chmod +x /harness/run.sh
-
-CMD ["bash", "/harness/run.sh"]
+ENV OPENCODE_VERSION_UNDER_TEST=${OPENCODE_VERSION}
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
+ENTRYPOINT ["bash", "/workspace/tests/test-rfc029-pr4-kernel-live/run.sh"]

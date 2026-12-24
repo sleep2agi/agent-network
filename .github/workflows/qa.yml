@@ -103,6 +103,7 @@ on:
       - 'tests/test24-codex-commander/**'
       - 'tests/test25-agent-telegram/**'
       - 'tests/test226-opencode-preview-release/**'
+      - 'tests/test-rfc029-pr4-kernel-live/**'
       - 'tests/test227-opencode-tui-copresence/**'
       - 'tests/test386-opencode-agent-node-gate/**'
       - 'tests/test535-codex-copresence-docs/**'
@@ -1432,6 +1433,26 @@ jobs:
 
       - name: Run qa-test226-opencode-preview-release
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 --tmpfs /run/user/1001:rw,exec,nosuid,nodev,size=128m,uid=1001,gid=1001,mode=0700 anet-qa-test226-opencode-preview-release
+
+  qa-test-rfc029-pr4-kernel-live:
+    name: RFC-029 OpenCode ACP kernel, restart and live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test-rfc029-pr4-kernel-live"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test-rfc029-pr4-kernel-live
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test-rfc029-pr4-kernel-live/run.sh)" \
+            -t anet-qa-test-rfc029-pr4-kernel-live \
+            -f tests/test-rfc029-pr4-kernel-live/Dockerfile .
+
+      - name: Run qa-test-rfc029-pr4-kernel-live
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 --tmpfs /run/user/1001:rw,exec,nosuid,nodev,size=128m,uid=1001,gid=1001,mode=0700 anet-qa-test-rfc029-pr4-kernel-live --offline
 
   qa-test227-opencode-tui-copresence:
     name: OpenCode native TUI, MCP delivery and lifecycle mutations (Docker)
