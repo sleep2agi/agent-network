@@ -72,6 +72,7 @@ on:
       - 'tests/test292-e2e-residual-fixtures/**'
       - 'tests/test14-agent-node/**'
       - 'tests/test7-config/**'
+      - 'tests/test1-newuser/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -852,6 +853,26 @@ jobs:
 
       - name: Run qa-test7-config
         run: docker run --rm --init --network none anet-qa-test7-config
+
+  qa-test1-newuser:
+    name: New user onboarding, first-network isolation and password rotation (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test1-newuser"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test1-newuser
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test1-newuser/run.sh)" \
+            -t anet-qa-test1-newuser \
+            -f tests/test1-newuser/Dockerfile .
+
+      - name: Run qa-test1-newuser
+        run: docker run --rm --init --network none anet-qa-test1-newuser
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
