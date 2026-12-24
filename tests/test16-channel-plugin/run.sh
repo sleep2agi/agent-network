@@ -1,151 +1,68 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-PASS=0
-FAIL=0
-BASE="http://127.0.0.1:9200"
-AUTH_TOKEN="${COMMHUB_AUTH_TOKEN:-test-auth-token}"
-TMP="/tmp/test16-channel"
-WORKDIR="/tmp/test-ch"
-mkdir -p "$TMP" "$WORKDIR"
-
-pass() { echo "  ✅ $1"; PASS=$((PASS+1)); }
-fail() { echo "  ❌ $1"; FAIL=$((FAIL+1)); }
-
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+sh "$here/../lib/verify-l1-source.sh" "$here/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}"
+source "$here/../lib/safe-rm.sh"
+umask 077
+unset "${!COMMHUB_@}" "${!ANET_@}" "${!HUB_@}" GH_TOKEN GITHUB_TOKEN DATABASE_URL SAFE_RM_ALLOW_PREFIXES
+work=$(mktemp -d /tmp/test16.XXXXXXXX)
 cleanup() {
-  jobs -p | xargs -r kill 2>/dev/null || true
+  local rc=$?
+  safe_rm_rf "$work" || { if (( rc == 0 )); then rc=1; fi; }
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-json_get() {
-  python3 -c 'import json,sys; data=json.load(sys.stdin); path=sys.argv[1].split("."); cur=data
-for key in path:
-    if isinstance(cur, dict):
-        cur=cur.get(key, "")
-    elif isinstance(cur, list) and key.isdigit():
-        idx=int(key); cur=cur[idx] if idx < len(cur) else ""
-    else:
-        cur=""
-        break
-print("" if cur is None else cur)' "$1" 2>/dev/null
+# Only mutate the private plugin copy. The image and its installed SDK stay read-only.
+cd "$work"
+mkdir channel
+cp /workspace/channel/{commhub-channel.ts,commhub-response.ts,package.json} channel/
+ln -s /workspace/channel/node_modules channel/node_modules
+src=channel/commhub-channel.ts
+original=/workspace/$src
+
+run_case() {
+  local dir="$work/$1"
+  mkdir -p "$dir"/{home,tmp,uploads} || return 2
+  (cd "$dir" && exec env -i PATH="$PATH" HOME="$dir/home" TMPDIR="$dir/tmp" python3 -I -B "$here/lifecycle.py")
 }
 
-rest() {
-  curl -s -H "$REST_AUTH" "$@"
+run_case positive >positive.log 2>&1 || { cat positive.log; exit 1; }
+cat positive.log
+[[ $(grep -c '^PASS ' positive.log) == 11 ]]
+echo "Test 16 Result: 11 passed, 0 failed"
+
+# A crash, missing anchor, unrelated failure or timeout does not kill a mutant.
+witness() {
+  local name=$1 count=$2 expected=$3 rc=0 log="$1.log"
+  diff "$original" "$src" >change.diff || rc=$?
+  if [[ $rc != 1 || $(grep -c '^< ' change.diff) != 1 || $(grep -c '^> ' change.diff) != 1 ]]; then
+    echo "FAIL: $name did not mutate exactly one line" >&2
+    exit 1
+  fi
+  rc=0
+  run_case "$name" >"$log" 2>&1 || rc=$?
+  if [[ $rc != 1 || $(tail -1 "$log") != "FAIL: $expected" ]] ||
+     ! diff -u <(head -n "$count" positive.log) <(head -n -1 "$log"); then
+    echo "FAIL: unexpected $name result (rc=$rc)" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  cp "$original" "$src"
+  cmp "$original" "$src"
+  echo "WITNESSED-RED: $name - $expected"
 }
 
-mcp_call() {
-  local tool="$1"
-  local args="$2"
-  timeout 10 curl -s -X POST "${BASE}/mcp" \
-    -H "Authorization: Bearer ${NTOK}" \
-    -H "Content-Type: application/json" \
-    -H "Accept: application/json, text/event-stream" \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":\"t\",\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}" 2>/dev/null || true
-}
+sed -i 's/^    status: "idle",$/    status: "blocked",/' channel/commhub-channel.ts
+witness registration 5 "step 5 expected idle, got blocked"
+sed -i 's/^            content: msg\.content,$/            content: msg.content.toUpperCase(),/' channel/commhub-channel.ts
+witness notification 8 "step 7 notification body mismatch"
+sed -i 's/^    status: "offline",$/    status: "blocked",/' channel/commhub-channel.ts
+witness shutdown 10 "step 9 expected offline, got blocked"
 
-wait_for_status() {
-  local expected="$1"
-  local tries="${2:-8}"
-  local i
-  for i in $(seq 1 "$tries"); do
-    STATUS_JSON=$(rest "${BASE}/api/status?network_id=${NET_ID}")
-    if echo "$STATUS_JSON" | grep -q "\"alias\":\"test-node\"" && echo "$STATUS_JSON" | grep -q "\"status\":\"${expected}\""; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
-echo ""
-echo "═══ Test 16: Channel Plugin ═══"
-echo ""
-
-echo "1. Start server"
-cd /app/server && COMMHUB_AUTH_TOKEN="${AUTH_TOKEN}" bun run src/index.ts >"${TMP}/server.log" 2>&1 &
-for _ in $(seq 1 120); do curl -sf -o /dev/null --max-time 2 "${BASE}/health" && break; sleep 0.25; done  # #479: poll /health (≤30 s) instead of a fixed sleep
-curl -s "${BASE}/health" | grep -q '"ok":true' && pass "server started" || fail "server start"
-echo ""
-
-echo "2. Register user + create ntok"
-REG=$(curl -s -X POST "${BASE}/api/auth/register" \
-  -H "Authorization: Bearer ${AUTH_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"chanuser","password":"pass123456"}')
-echo "$REG" | grep -q '"ok":true' && pass "user registered" || fail "user register"
-UTOK=$(echo "$REG" | json_get "token")
-NTOK=$(echo "$REG" | json_get "network_token")
-NET_ID=$(echo "$REG" | json_get "network_id")
-REST_AUTH="Authorization: Bearer ${UTOK}"
-echo "$NTOK" | grep -q '^ntok_' && pass "ntok available" || fail "ntok missing"
-echo ""
-
-echo "3. Write node config"
-mkdir -p "${WORKDIR}/.anet/nodes/test-node"
-cat > "${WORKDIR}/.anet/nodes/test-node/config.json" <<EOF
-{
-  "node_id": "test-node-id",
-  "alias": "test-node",
-  "network_id": "${NET_ID}",
-  "token": "${NTOK}",
-  "hub": "${BASE}"
-}
-EOF
-[ -f "${WORKDIR}/.anet/nodes/test-node/config.json" ] && pass "config.json written" || fail "config.json missing"
-echo ""
-
-echo "4. Start channel plugin"
-cd "${WORKDIR}" && tail -f /dev/null | timeout 10 bun /app/channel/commhub-channel.ts >"${TMP}/plugin.log" 2>&1 &
-PLUGIN_PID=$!
-sleep 3
-[ -n "$PLUGIN_PID" ] && pass "plugin started" || fail "plugin failed to launch"
-echo ""
-
-echo "5. Agent online in /api/status"
-if wait_for_status "idle" 8; then
-  pass "plugin reported online"
-else
-  cat "${TMP}/plugin.log"
-  fail "plugin not online"
-fi
-STATUS_JSON=$(rest "${BASE}/api/status?network_id=${NET_ID}")
-echo "$STATUS_JSON" | grep -q "\"network_id\":\"${NET_ID}\"" && pass "status network_id correct" || { echo "$STATUS_JSON"; fail "status network_id wrong"; }
-echo ""
-
-echo "6. Send task via MCP"
-SEND=$(mcp_call "send_task" "{\"alias\":\"test-node\",\"task\":\"channel plugin task\",\"from_session\":\"tester\",\"network_id\":\"${NET_ID}\"}")
-echo "$SEND" | grep -q 'ok\\":true' && pass "send_task accepted" || { echo "$SEND"; fail "send_task"; }
-echo ""
-
-echo "7. Inbox receives task"
-INBOX=$(mcp_call "get_inbox" "{\"alias\":\"test-node\",\"limit\":5,\"network_id\":\"${NET_ID}\"}")
-if echo "$INBOX" | grep -q 'channel plugin task'; then
-  pass "inbox has task"
-else
-  cat "${TMP}/plugin.log"
-  echo "$INBOX"
-  fail "inbox missing task"
-fi
-echo ""
-
-echo "8. Stop plugin"
-kill "$PLUGIN_PID" 2>/dev/null || true
-wait "$PLUGIN_PID" 2>/dev/null || true
-pass "plugin stopped"
-echo ""
-
-echo "9. Agent offline in /api/status"
-if wait_for_status "offline" 8; then
-  pass "plugin reported offline"
-else
-  cat "${TMP}/plugin.log"
-  fail "plugin not offline"
-fi
-echo ""
-
-echo "═══════════════════════════════════"
-echo "  Test 16 Result: $PASS passed, $FAIL failed"
-echo "═══════════════════════════════════"
-echo ""
-
-[ $FAIL -eq 0 ] && exit 0 || exit 1
+run_case restored >restored.log 2>&1 || { cat restored.log; exit 1; }
+cmp positive.log restored.log
+echo "RESULT: PASS (9 steps, 11 checks, 3/3 mutations, restored green)"

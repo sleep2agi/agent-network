@@ -114,6 +114,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test30-mock-llm-smoke": {"test30-mock-llm-smoke"},
     "qa-test34-playwright-discovery": {"test34-playwright-discovery"},
     "qa-test31-claude-code-cli-resume": {"test31-claude-code-cli-resume"},
+    "qa-test16-channel-plugin": {"test16-channel-plugin"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},

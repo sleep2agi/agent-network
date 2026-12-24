@@ -85,6 +85,8 @@ on:
       - 'tests/test30-mock-llm-smoke/**'
       - 'tests/test34-playwright-discovery/**'
       - 'tests/test31-claude-code-cli-resume/**'
+      - 'tests/test16-channel-plugin/**'
+      - 'channel/**'
       - 'tests/test616-feishu-docker-bootstrap/**'
       - 'docker/feishu/**'
       - 'tests/qa-runtime-readiness/**'
@@ -1127,6 +1129,26 @@ jobs:
 
       - name: Run qa-test31-claude-code-cli-resume
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=128m,mode=1777 anet-qa-test31-claude-code-cli-resume
+
+  qa-test16-channel-plugin:
+    name: Channel plugin lifecycle and live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test16-channel-plugin"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test16-channel-plugin
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test16-channel-plugin/run.sh)" \
+            -t anet-qa-test16-channel-plugin \
+            -f tests/test16-channel-plugin/Dockerfile .
+
+      - name: Run qa-test16-channel-plugin
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test16-channel-plugin
 
   qa-test616-feishu-docker-bootstrap:
     name: Feishu Docker bootstrap and live mutations (Docker)
