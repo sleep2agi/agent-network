@@ -1,0 +1,50 @@
+# Registration Report — tests/test34-playwright-discovery (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4538
+Base 7ac924402424a9185e71cdc919d0e42b45012297
+PR head verified in full-qa 143ceb65e31d8af075c1787a22726b17ed38421b
+Orphan baseline ratchet in docs/test-suite-orphan-baseline.txt  27 -> 26
+Only test34-playwright-discovery was removed from the baseline. No product code, Playwright configuration, scenarios, shared helpers or exemptions changed.
+
+## Remote Offline Docker Verification (--network none)
+- Workflow `anet QA (v0)` · Run ID 51563591926 · Job ID 159364914305
+- https://github.com/sleep2agi/agent-network/actions/runs/51563591926/job/159364914305
+- `Playwright discovery and two live mutations (Docker)` completed / success at 2026-12-24T10:19:20Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test34-playwright-discovery`
+- `source_commit=4389b3a9d5845c7aa48bcd2c3d2607477eb0ac0d` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=6d37ce80dcfd0ce68faed735609223ac798a3b61` matches the PR head, test merge and local image.
+- `RESULT: PASS` covers L0–L4 of this job. The full-qa matrix includes other jobs with separate conclusions.
+- The independent test292 rename job (159364914120) repeated the same two test4-base static matching failures as job 159349822029 on PR #4536. One check assumes a literal anet invocation. The other assumes procps appears on the apt-get line. The wrapper and multiline install are unchanged by this PR.
+
+## Original Checks
+L0 runs `bun run typecheck` in agent-network. L1 runs `bun test src/client.test.ts tests/docker-e2e/playwright` and verifies the ordinary client test ran with 1 pass and 0 failures, without collecting Playwright scenarios.
+
+L2 uses the real Node/Playwright 1.49.0 runner with `playwright test --list`. The local and remote logs matched all seven committed file names and test titles, with `Total: 7 tests in 7 files`. This suite tests discovery without running the browser scenarios.
+
+- `01-register.pw.ts`
+- `02-create-node.pw.ts`
+- `03-sse-connected.pw.ts`
+- `04-send-via-enter.pw.ts`
+- `05-receive-failed-reply.pw.ts`
+- `06-refresh-keeps-history.pw.ts`
+- `07-multi-message.pw.ts`
+
+## Live Mutation Results
+- `WITNESSED-RED: bun-playwright-discovery 01-register.spec.ts rejected by Playwright rc=1`
+- `WITNESSED-RED: playwright-explicit-discovery No tests found rc=1`
+
+L3 renames the first .pw.ts file to .spec.ts. Bun must collect that file and fail with `Playwright Test did not expect test()`. A missing dependency cannot earn credit. The rename is reversed before L4.
+L4 deletes the testMatch line in a working copy. Playwright must exit 1 with both `No tests found` and `Total: 0 tests in 0 files`. Restoring the configuration and removing the private tree leaves the image sources untouched.
+
+## Local Verification and Repository Checks
+- Both Docker runs used `--init --network none --cpus=2`. The second also used the same non-root UID/GID, read-only root and /tmp mount as CI. All five levels and both live mutations agreed.
+- Malformed SOURCE_COMMIT, wrong RUNSH_BLOB and altered script bytes each returned 1 before L0. The local build image and containers were removed immediately after verification.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 334 -> 335 registered, 22 exempt, `orphans=26 baseline=26 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 51 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 repository checks passed, including workflow structure, path coverage, image and installer pins, shell exit capture, jq defaults, documentation integrity, symbol anchors and live-token detection.
+- check-mutation-pins.py --list scoped with --root to this suite and playwright.config.ts resolved the single sed anchor with zero unchecked. L3 is a file rename. The separate repository-wide advisory returned 1 on both revisions with the same 7 stale and 9 unchecked pins elsewhere.
+
+## Hardening Summary
+- The Dockerfile pins Bun 1.3.14 and Node 22.22.2 by digest. It installs both dependency trees at build time using `--frozen-lockfile --ignore-scripts`. The suite-local lockfile belongs to the nested Playwright manifest.
+- The runner verifies the source binding, runs from a private source copy linked to the installed dependencies, and directs temporary state and logs to writable storage. A writable artifact directory can retain the report.
+- qa.yml registers the path and the non-root Docker job. ci-docs-only.py classifies the suite as skippable for docs-site-only changes.
