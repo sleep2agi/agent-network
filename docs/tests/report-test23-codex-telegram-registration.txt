@@ -1,0 +1,91 @@
+# Registration Report — tests/test23-codex-telegram (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4566
+Base d62811bda4048fc9a964f392399b7ac3feaf388e
+PR head verified in full-qa 119870cad824d5d9efc468e77f88303002f480f9
+Orphan baseline in docs/test-suite-orphan-baseline.txt  13 -> 12
+
+Only test23-codex-telegram left the list. The full QA job, path trigger and docs-only classifier name the same suite. Product code, release files, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51660300658 · Job ID 159687806714
+- https://github.com/sleep2agi/agent-network/actions/runs/51660300658/job/159687806714
+- `Codex Telegram command room, peer replies and live mutations (Docker)` completed / success at 2026-12-24T20:25:12Z.
+- `source_commit=b28ae610dc0f1850eaad461b52ddd40832f1cdcb` is the GitHub test merge of the base and PR head above.
+- `runsh_blob=4a4426b924de87cfc05d25828d35104704b904a2` matches the runner at both commits and in both local runs.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test23-codex-telegram`
+- `RESULT: PASS (10 steps, 33 checks, 12/12 mutations, restored green)`
+
+After the target passed, the temporary full-qa label was removed at 2026-12-24T20:25:15Z. Cancellation was requested only for run 51660300658 at 2026-12-24T20:25:18Z. GitHub cancelled all 127 jobs still queued in the snapshot. The overall run is marked cancelled.
+
+Other jobs that failed separately in the temporary run
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51660300658/job/159687805347)
+- CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51660300658/job/159687806082)
+Both test292 failure messages match https://github.com/sleep2agi/agent-network/actions/runs/51656097922/job/159673907893. The checks flag legacy rename syntax and missing process inspection support in the test4-base image. The rename job definition and fixtures are unchanged.
+The test4-base job reported 59 passes and 3 failures. The same send_task, send_message and special-character cases reported alias_offline in https://github.com/sleep2agi/agent-network/actions/runs/51656097922/job/159673908285. Its job definition, fixture and product sources are unchanged.
+
+## What the suite verifies
+The suite runs a real loopback Hub. Telegram ingress, Codex and the worker are simulated MCP clients. No Telegram API, bot account or live model is used.
+
+The original script returned 6 passes and 17 failures in both offline profiles. It reused a network credential across identities and hit alias_identity_mismatch and from_session_identity_mismatch. The fixture now gives each sender its own bound V3 credential. It preserves the original Chinese messages and checks the Telegram channel on the Codex session before and after removal and restoration.
+
+Both routes verify the assignee, intended recipient and message IDs, denied actions without side effects, and single-use acknowledgements. After the peer responds, both tasks must have their own reply, result and event history. The peer-state mutation leaves the first task replied and makes only the second one nonterminal.
+
+## Target job checks
+- PASS S1 server started
+- PASS S2 user registered
+- PASS S2 network token issued
+- PASS S2 network id ready
+- PASS S2 distinct node credentials
+- PASS S3 node config written
+- PASS S3 telegram channel config written
+- PASS S4 codex agent report_status ok
+- PASS S4 codex agent online
+- PASS S4 status shows telegram channel
+- PASS S4 channel changes reflected on the same session
+- PASS S5 receiver report_status ok
+- PASS S5 isolated worker and bridge sessions
+- PASS S5 Telegram sender impersonation rejected without dispatch
+- PASS S6 telegram task dispatched
+- PASS S6 inbox and reply ownership enforced
+- PASS S6 codex agent received telegram task
+- PASS S6 telegram task id captured
+- PASS S7 send_reply ok
+- PASS S7 telegram task marked replied
+- PASS S7 Telegram bridge received Codex reply
+- PASS S7 both messages acknowledged exactly once
+- PASS S8 agent can send task to peer
+- PASS S8 inbox and reply ownership enforced
+- PASS S8 peer agent received task
+- PASS S8 peer task id captured
+- PASS S9 peer send_reply ok
+- PASS S9 peer task marked replied
+- PASS S9 codex agent received peer reply
+- PASS S9 both messages acknowledged exactly once
+- PASS S10 codex agent still online
+- PASS S10 peer agent visible in status
+- PASS S10 both task histories intact after acknowledgement
+
+## Live mutations
+- WITNESSED-RED: issuance - default network credential
+- WITNESSED-RED: channels - channel removal
+- WITNESSED-RED: sender - spoofed Telegram sender
+- WITNESSED-RED: inbox - foreign get_inbox
+- WITNESSED-RED: assignee - non-owner reply accepted
+- WITNESSED-RED: destination - wrong reply target accepted
+- WITNESSED-RED: incoming - codex-commander wrong task envelope
+- WITNESSED-RED: return-path - bridge wrong reply envelope
+- WITNESSED-RED: duplicate-ack - duplicate acknowledgement
+- WITNESSED-RED: peer-state - task record for worker-agent
+- WITNESSED-RED: peer-reply - codex-commander wrong reply envelope
+- WITNESSED-RED: peer-event - events for worker-agent
+
+Each mutant changes exactly one line of a private copy of Hub source in auth.ts, tools.ts or inbox-caller.ts. A fresh Hub and database must reproduce the passing prefix and fail with exactly the expected assertion and exit code 1. The runner restores and compares the source bytes after each witness, then replays the full scenario and compares the positive and restored logs.
+
+## Local evidence
+- Both ordinary and read-only UID/GID 1001 containers ran with `--init --network none`. They produced identical logs and matched the remote check and mutation sequence. All 23 original checks remain in order within the 33 passing checks.
+- Wrong source ID, wrong blob and changed script bytes each failed before setup. Separate negative controls rejected a missing edit, a two-line edit and a mismatched failure reason without awarding a witness.
+- Registration selftests passed 11/11. Registered suites increased from 348 to 349 of 383 with 22 exemptions and `orphans=12 baseline=12 new=0`.
+- Classifier selftests passed 45/45. The verifier found 64 skippable jobs and 3 matrix jobs. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted repository checks passed. All 12 mutation anchors matched exactly once. The assignee check shares a pattern with test698. The suite scan found zero unchecked anchors. The separate full-tree scan counted 858 -> 869 distinct anchors and exited 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+- Local images and task-specific build records were removed.
