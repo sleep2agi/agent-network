@@ -6129,6 +6129,13 @@ async function processWithCodex(
     const dt = Date.now() - t0;
     const inTokens = outcome.usage?.input_tokens || 0;
     log(`[codex] done | ${dt}ms | in=${inTokens} out=${outcome.usage?.output_tokens || 0} | items=${outcome.itemCount}`);
+    // #1645 —— 上下文压力打在**成功路径**上。实测那次 300s 卡死的真因链里有
+    //   `remote compaction failed last_api_response_total_tokens=195436`,而那是我们
+    //   自己设的 model_auto_compact_token_limit=200000 的 97.7%。也就是说
+    //   「这条线程马上要 compaction」在**上一回合结束时就可知**,而第一个信号
+    //   却是 300 秒后的超时。只在失败时说话的仪表,警告不了任何人。
+    const pressure = compactionPressure(inTokens, CODEX_CONFIG.model_auto_compact_token_limit);
+    if (pressure.text) log(pressure.text);
     // #3952 —— 与 claude 同一口径（只报计数）。codex 不给 turns/cost 字段，
     // 但这里**就是**一轮的收尾 ⇒ turns 记 1（否则「轮次」这一列永远是 0，
     // 而 0 会被读成「没跑过」）。
@@ -6140,13 +6147,6 @@ async function processWithCodex(
         ? { cacheReadTokens: outcome.usage.cached_input_tokens }
         : {}),
     });
-    // #1645 —— 上下文压力打在**成功路径**上。实测那次 300s 卡死的真因链里有
-    //   `remote compaction failed last_api_response_total_tokens=195436`,而那是我们
-    //   自己设的 model_auto_compact_token_limit=200000 的 97.7%。也就是说
-    //   「这条线程马上要 compaction」在**上一回合结束时就可知**,而第一个信号
-    //   却是 300 秒后的超时。只在失败时说话的仪表,警告不了任何人。
-    const pressure = compactionPressure(inTokens, CODEX_CONFIG.model_auto_compact_token_limit);
-    if (pressure.text) log(pressure.text);
     if (codexThread?.id) {
       SESSION_ID = codexThread.id;
       writebackSession(codexThread.id);
