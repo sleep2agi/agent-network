@@ -1,11 +1,18 @@
 #!/bin/sh
 set -eu
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -u) shift ;;
+    -S|-L) shift 2 ;;
+    *) break ;;
+  esac
+done
 case "${1:-}" in
   list-sessions)
     if [ "${TMUX_FIXTURE:-full}" = "missing-tui" ]; then
-      printf '$1\t测试牛-node\n$3\t测试牛-桥\n'
+      printf '$1|ANETSEP|测试牛-node\n$3|ANETSEP|测试牛-桥\n'
     else
-      printf '$1\t测试牛-node\n$2\t测试牛\n$3\t测试牛-桥\n'
+      printf '$1|ANETSEP|测试牛-node\n$2|ANETSEP|测试牛\n$3|ANETSEP|测试牛-桥\n'
     fi
     ;;
   attach-session)
