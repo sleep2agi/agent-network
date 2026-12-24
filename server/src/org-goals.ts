@@ -1,0 +1,328 @@
+// 组织与部门「近期大目标」（#6762 / 父卡 #6761）：
+//
+// 独立表 network_org_goals（零 ALTER TABLE 风险，不动 network_departments 与 listDepartments 键集）：
+//   - scope_id = '__root__' 存全网根组织目标（REST / MCP 对外统一暴露为 "root"）
+//   - scope_id = <department_id> 存对应部门目标（删部门或删网络时联动清理）
+//   - SQLite + PostgreSQL 原生双兼容（所有 SQL 仅用标准占位符、ON CONFLICT 与 datetime('now')）。
+
+import { db } from "./db.js";
+
+export const ROOT_SCOPE_ID = "root";
+export const ROOT_STORAGE_SCOPE_ID = "__root__";
+export const ORG_GOAL_MAX_LEN = 200;
+export const ORG_DOC_MAX_LEN = 20_000;
+
+export const ORG_GOALS_SQL = {
+  createTable: `
+  CREATE TABLE IF NOT EXISTS network_org_goals (
+    network_id TEXT NOT NULL,
+    scope_id   TEXT NOT NULL,
+    goal       TEXT,
+    doc        TEXT,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (network_id, scope_id)
+  );`,
+  selectAllForNetwork:
+    "SELECT scope_id, goal, doc, updated_by, updated_at FROM network_org_goals WHERE network_id = ?1",
+  selectOne:
+    "SELECT scope_id, goal, doc, updated_by, updated_at FROM network_org_goals WHERE network_id = ?1 AND scope_id = ?2",
+  upsert:
+    `INSERT INTO network_org_goals (network_id, scope_id, goal, doc, updated_by, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
+     ON CONFLICT(network_id, scope_id) DO UPDATE SET
+       goal = excluded.goal,
+       doc = excluded.doc,
+       updated_by = excluded.updated_by,
+       updated_at = datetime('now')`,
+  deleteOne:
+    "DELETE FROM network_org_goals WHERE network_id = ?1 AND scope_id = ?2",
+  deleteForNetwork:
+    "DELETE FROM network_org_goals WHERE network_id = ?1",
+} as const;
+
+db.exec(ORG_GOALS_SQL.createTable);
+
+type GoalRow = {
+  scope_id: string;
+  goal: string | null;
+  doc: string | null;
+  updated_by: string | null;
+  updated_at: string;
+};
+
+type DeptMetaRow = {
+  department_id: string;
+  name: string;
+  parent_id: string | null;
+};
+
+export type OrgGoalViewerPerms = {
+  canEditRoot: boolean;
+  canEditDept: (departmentId: string) => boolean;
+};
+
+export type OrgGoalSummary = {
+  scope_id: string;
+  goal: string | null;
+  has_doc: boolean;
+  updated_at: string | null;
+  viewer_can: { edit: boolean };
+};
+
+export type OrgGoalAncestor = {
+  scope_id: string;
+  name: string;
+  goal: string | null;
+  has_doc: boolean;
+};
+
+export type OrgGoalDetail = {
+  ok: true;
+  network_id: string;
+  scope_id: string;
+  goal: string | null;
+  doc: string | null;
+  has_doc: boolean;
+  updated_at: string | null;
+  ancestors: OrgGoalAncestor[];
+  viewer_can: { edit: boolean };
+};
+
+export type OrgWhoamiGoals = {
+  root_goal: string | null;
+  department_goal: string | null;
+  ancestors: Array<{ scope_id: string; name: string; goal: string }>;
+};
+
+export type OrgGoalFail = { ok: false; status: number; error: string };
+
+const fail = (status: number, error: string): OrgGoalFail => ({ ok: false, status, error });
+
+function toStorageScopeId(scopeId: string): string {
+  return scopeId === ROOT_SCOPE_ID ? ROOT_STORAGE_SCOPE_ID : scopeId;
+}
+
+function networkNameOf(networkId: string): string {
+  return db.get<{ network_name: string }>(
+    "SELECT network_name FROM networks WHERE network_id = ?1",
+    networkId,
+  )?.network_name ?? networkId;
+}
+
+function departmentRowsOf(networkId: string): DeptMetaRow[] {
+  return db.all<DeptMetaRow>(
+    "SELECT department_id, name, parent_id FROM network_departments WHERE network_id = ?1 ORDER BY sort, created_at, department_id",
+    networkId,
+  );
+}
+
+function goalMapOf(networkId: string): Map<string, GoalRow> {
+  const rows = db.all<GoalRow>(ORG_GOALS_SQL.selectAllForNetwork, networkId);
+  return new Map(rows.map((r) => [r.scope_id, r]));
+}
+
+function hasDoc(row: GoalRow | undefined): boolean {
+  return typeof row?.doc === "string" && row.doc.length > 0;
+}
+
+function buildAncestors(
+  networkId: string,
+  scopeId: string,
+  deptById: Map<string, DeptMetaRow>,
+  goals: Map<string, GoalRow>,
+): OrgGoalAncestor[] {
+  if (scopeId === ROOT_SCOPE_ID) return [];
+  const chain: DeptMetaRow[] = [];
+  const seen = new Set<string>([scopeId]);
+  let cur = deptById.get(scopeId)?.parent_id ?? null;
+  while (cur && !seen.has(cur)) {
+    const parent = deptById.get(cur);
+    if (!parent) break;
+    seen.add(cur);
+    chain.push(parent);
+    cur = parent.parent_id;
+  }
+  chain.reverse();
+  const rootRow = goals.get(ROOT_STORAGE_SCOPE_ID);
+  const out: OrgGoalAncestor[] = [{
+    scope_id: ROOT_SCOPE_ID,
+    name: networkNameOf(networkId),
+    goal: rootRow?.goal ?? null,
+    has_doc: hasDoc(rootRow),
+  }];
+  for (const d of chain) {
+    const row = goals.get(d.department_id);
+    out.push({
+      scope_id: d.department_id,
+      name: d.name,
+      goal: row?.goal ?? null,
+      has_doc: hasDoc(row),
+    });
+  }
+  return out;
+}
+
+/** 列表摘要：全网根组织 + 本网每个现存部门（不含长 doc 正文）。 */
+export function listOrgGoals(networkId: string, perms: OrgGoalViewerPerms): {
+  ok: true;
+  network_id: string;
+  root: OrgGoalSummary;
+  departments: Record<string, OrgGoalSummary>;
+} {
+  const depts = departmentRowsOf(networkId);
+  const goals = goalMapOf(networkId);
+  const rootRow = goals.get(ROOT_STORAGE_SCOPE_ID);
+  const root: OrgGoalSummary = {
+    scope_id: ROOT_SCOPE_ID,
+    goal: rootRow?.goal ?? null,
+    has_doc: hasDoc(rootRow),
+    updated_at: rootRow?.updated_at ?? null,
+    viewer_can: { edit: perms.canEditRoot },
+  };
+  const departments: Record<string, OrgGoalSummary> = {};
+  for (const d of depts) {
+    const row = goals.get(d.department_id);
+    departments[d.department_id] = {
+      scope_id: d.department_id,
+      goal: row?.goal ?? null,
+      has_doc: hasDoc(row),
+      updated_at: row?.updated_at ?? null,
+      viewer_can: { edit: perms.canEditDept(d.department_id) },
+    };
+  }
+  return { ok: true, network_id: networkId, root, departments };
+}
+
+/** 单查详情：返回目标、Markdown 详情正文与上级继承链（root → 顶层父部门 → 直接父部门）。 */
+export function getOrgGoal(
+  networkId: string,
+  scopeId: string,
+  perms: OrgGoalViewerPerms,
+): OrgGoalDetail | OrgGoalFail {
+  const isRoot = scopeId === ROOT_SCOPE_ID;
+  const depts = departmentRowsOf(networkId);
+  const deptById = new Map(depts.map((d) => [d.department_id, d]));
+  if (!isRoot && !deptById.has(scopeId)) return fail(404, "department_not_found");
+  const goals = goalMapOf(networkId);
+  const row = goals.get(toStorageScopeId(scopeId));
+  return {
+    ok: true,
+    network_id: networkId,
+    scope_id: scopeId,
+    goal: row?.goal ?? null,
+    doc: row?.doc ?? null,
+    has_doc: hasDoc(row),
+    updated_at: row?.updated_at ?? null,
+    ancestors: buildAncestors(networkId, scopeId, deptById, goals),
+    viewer_can: { edit: isRoot ? perms.canEditRoot : perms.canEditDept(scopeId) },
+  };
+}
+
+/** 写入/更新目标与详情文档；省略的字段保留原值，两者均置空时删除该行。 */
+export function putOrgGoal(
+  networkId: string,
+  scopeId: string,
+  actorUserId: string,
+  body: Record<string, unknown>,
+  perms: OrgGoalViewerPerms,
+): OrgGoalDetail | OrgGoalFail {
+  const isRoot = scopeId === ROOT_SCOPE_ID;
+  const depts = departmentRowsOf(networkId);
+  const deptById = new Map(depts.map((d) => [d.department_id, d]));
+  if (!isRoot && !deptById.has(scopeId)) return fail(404, "department_not_found");
+  if (isRoot) {
+    if (!perms.canEditRoot) return fail(403, "owner/admin required");
+  } else if (!perms.canEditDept(scopeId)) {
+    return fail(403, "department_scope_denied");
+  }
+
+  const storageScopeId = toStorageScopeId(scopeId);
+  const existing = db.get<GoalRow>(ORG_GOALS_SQL.selectOne, networkId, storageScopeId);
+
+  let nextGoal: string | null = existing?.goal ?? null;
+  if (Object.prototype.hasOwnProperty.call(body, "goal") && body.goal !== undefined) {
+    if (body.goal === null) {
+      nextGoal = null;
+    } else if (typeof body.goal === "string") {
+      const trimmed = body.goal.trim();
+      if (trimmed.length === 0) {
+        nextGoal = null;
+      } else if ([...trimmed].length > ORG_GOAL_MAX_LEN) {
+        return fail(400, "goal_too_long");
+      } else {
+        nextGoal = trimmed;
+      }
+    } else {
+      return fail(400, "invalid_goal");
+    }
+  }
+
+  let nextDoc: string | null = existing?.doc ?? null;
+  if (Object.prototype.hasOwnProperty.call(body, "doc") && body.doc !== undefined) {
+    if (body.doc === null) {
+      nextDoc = null;
+    } else if (typeof body.doc === "string") {
+      if (body.doc.trim().length === 0) {
+        nextDoc = null;
+      } else if ([...body.doc].length > ORG_DOC_MAX_LEN) {
+        return fail(400, "doc_too_long");
+      } else {
+        nextDoc = body.doc;
+      }
+    } else {
+      return fail(400, "invalid_doc");
+    }
+  }
+
+  if (nextGoal === null && nextDoc === null) {
+    db.run(ORG_GOALS_SQL.deleteOne, [networkId, storageScopeId]);
+  } else {
+    db.run(ORG_GOALS_SQL.upsert, [networkId, storageScopeId, nextGoal, nextDoc, actorUserId]);
+  }
+
+  return getOrgGoal(networkId, scopeId, perms);
+}
+
+/** Agent `org_whoami` 透出：按节点显式所属部门（nodes.department_id）拼接根组织与上级部门目标链。 */
+export function getNodeOrgGoals(networkId: string, nodeId: string): OrgWhoamiGoals {
+  const goals = goalMapOf(networkId);
+  const rootGoal = goals.get(ROOT_STORAGE_SCOPE_ID)?.goal ?? null;
+  const nodeRow = db.get<{ department_id: string | null }>(
+    "SELECT department_id FROM nodes WHERE network_id = ?1 AND node_id = ?2",
+    networkId,
+    nodeId,
+  );
+  const deptId = nodeRow?.department_id?.trim() || null;
+  if (!deptId) {
+    const ancestors = rootGoal !== null
+      ? [{ scope_id: ROOT_SCOPE_ID, name: networkNameOf(networkId), goal: rootGoal }]
+      : [];
+    return { root_goal: rootGoal, department_goal: null, ancestors };
+  }
+
+  const depts = departmentRowsOf(networkId);
+  const deptById = new Map(depts.map((d) => [d.department_id, d]));
+  if (!deptById.has(deptId)) {
+    const ancestors = rootGoal !== null
+      ? [{ scope_id: ROOT_SCOPE_ID, name: networkNameOf(networkId), goal: rootGoal }]
+      : [];
+    return { root_goal: rootGoal, department_goal: null, ancestors };
+  }
+
+  const departmentGoal = goals.get(deptId)?.goal ?? null;
+  const ancestors = buildAncestors(networkId, deptId, deptById, goals)
+    .filter((a): a is OrgGoalAncestor & { goal: string } => a.goal !== null)
+    .map(({ scope_id, name, goal }) => ({ scope_id, name, goal }));
+  return { root_goal: rootGoal, department_goal: departmentGoal, ancestors };
+}
+
+/** 删部门时联动清理对应目标行。 */
+export function deleteOrgGoal(networkId: string, departmentId: string): void {
+  db.run(ORG_GOALS_SQL.deleteOne, [networkId, departmentId]);
+}
+
+/** 删网络时联动清理整网目标行。 */
+export function deleteOrgGoalsForNetwork(networkId: string): void {
+  db.run(ORG_GOALS_SQL.deleteForNetwork, [networkId]);
+}
