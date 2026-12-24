@@ -71,6 +71,7 @@ on:
       - 'tests/test292-e2e-contract-drift/**'
       - 'tests/test292-e2e-residual-fixtures/**'
       - 'tests/test14-agent-node/**'
+      - 'tests/test7-config/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -831,6 +832,26 @@ jobs:
 
       - name: Run qa-test14-agent-node
         run: docker run --rm --init --network none anet-qa-test14-agent-node
+
+  qa-test7-config:
+    name: config and token priority chain e2e (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test7-config"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test7-config
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test7-config/run.sh)" \
+            -t anet-qa-test7-config \
+            -f tests/test7-config/Dockerfile .
+
+      - name: Run qa-test7-config
+        run: docker run --rm --init --network none anet-qa-test7-config
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
