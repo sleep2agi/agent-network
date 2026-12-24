@@ -20,7 +20,6 @@ test15-telegram-mock
 test16-channel-plugin
 test18-error-paths
 test19-real-collab
-test2-collab
 test20-cli-ux
 test21-quickstart-ux
 test22-agent-ux
