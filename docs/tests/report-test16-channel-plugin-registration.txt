@@ -1,0 +1,46 @@
+# Registration Report — tests/test16-channel-plugin (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4540
+Base 4fbf768b6ebabc5665f785d95fdca31a39edab03
+PR head verified in full-qa 5017bc838f75e517817321d3cd85e9ac9fd94729
+Orphan baseline ratchet in docs/test-suite-orphan-baseline.txt  25 -> 24
+Only test16-channel-plugin was removed from the baseline. No product, shared helper or exemption changed.
+
+## Remote Offline Docker Verification (--network none)
+- Workflow `anet QA (v0)` · Run ID 51573984439 · Job ID 159399516431
+- https://github.com/sleep2agi/agent-network/actions/runs/51573984439/job/159399516431
+- `Channel plugin lifecycle and live mutations (Docker)` completed / success at 2026-12-24T11:22:36Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test16-channel-plugin`
+- `source_commit=ddea75243d5975b383030c705e32b8b62a998e8c` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=01520e2d565e56d1c03e71816de6236c4b74fd86` matches the PR head, test merge and local image.
+- `RESULT: PASS (9 steps, 11 checks, 3/3 mutations, restored green)` is the outcome of this job. In the same temporary matrix, test292 separately failed its legacy rename and test4-base process inspection checks. Neither test292 nor test4-base changed in this PR.
+- https://github.com/sleep2agi/agent-network/actions/runs/51573984439/job/159399515662
+
+## Original Lifecycle Checks
+All nine steps and eleven checks matched both local runs in order.
+
+- Steps 1–3 start a real Hub on loopback and check /health and the private database. Register chanuser, check membership, issue separate node credentials for tester and test-node, and read back the receiver's configuration.
+- Steps 4–5 initialize the real channel plugin over MCP stdio and require the Claude channel capability. Check SSE readiness and registration. Verify exactly one matching session has the expected network, node, resume ID and idle status.
+- Steps 6–7 pause the plugin during dispatch so the automatic acknowledgement cannot race the pending inbox read. Use the sender's node credential for `send_task` and the receiver's for `get_inbox`. Match the resolved destination, sender, IDs, network and exact task text. Resume the plugin and verify the corresponding channel notification and empty acknowledged inbox.
+- Steps 8–9 send SIGTERM to the actual plugin process, require exit 0 and verify the shutdown task and offline status on that same session.
+
+## Live Mutation Results
+- `WITNESSED-RED: registration - step 5 expected idle, got blocked`
+- `WITNESSED-RED: notification - step 7 notification body mismatch`
+- `WITNESSED-RED: shutdown - step 9 expected offline, got blocked`
+
+The first mutation changes only the initial idle status to blocked, leaving the heartbeat intact. The second uppercases the notification body while the Hub still holds the original task. The third changes only the final offline report to blocked. Each must change one line in the private copy, pass the preceding checks and exit 1 at the specified assertion. Restore and compare against the original after each case. A fresh final run must reproduce the entire positive log byte for byte.
+
+## Local Verification and Repository Checks
+- Docker ran with `--init --network none --cpus=2`. A second run added the same UID/GID 1001, read-only root and writable /tmp as CI. Both logs were byte-identical.
+- A malformed SOURCE_COMMIT, a mismatched RUNSH_BLOB and modified runner bytes each returned 1 before Hub startup.
+- A no-op mutation and a wrong replacement status (working) each returned 1 with zero mutation credit. Both failure paths removed the temporary workspace.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 336 -> 337 registered, 22 exempt, `orphans=24 baseline=24 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 53 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 repository checks passed, including workflow structure, path coverage, image and installer pins, shell exit capture, jq defaults, documentation integrity, symbol anchors and live-token detection.
+- check-mutation-pins.py --list scoped with --root to test16 and channel resolved 3 distinct sed anchors with zero unchecked. Each matched exactly one line. The repository-wide advisory returned 1 on both revisions with the same 7 stale and 9 unchecked pins elsewhere.
+
+## Hardening Summary
+- Pin Bun 1.3.14 by digest. Install the server and channel dependencies at build time with `--frozen-lockfile --ignore-scripts`. The standalone channel uses a test-local lock.
+- Verify the runner binding first. Start each Hub and plugin in a clean environment with a fresh private directory under /tmp for COMMHUB_DB, uploads, config, logs, home and temporary files. The process manager reaps both children and the EXIT trap removes the private tree. Temporary local test images and containers were removed.
+- qa.yml covers the suite and channel paths and runs the isolated Docker job. ci-docs-only.py registers it for docs-only skips.
