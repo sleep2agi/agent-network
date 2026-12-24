@@ -39,6 +39,15 @@ export const ORG_GOALS_SQL = {
     "DELETE FROM network_org_goals WHERE network_id = ?1 AND scope_id = ?2",
   deleteForNetwork:
     "DELETE FROM network_org_goals WHERE network_id = ?1",
+  selectTeamGoalsOverview:
+    `SELECT d.department_id, d.name, d.parent_id, g.goal, g.doc, g.updated_at
+       FROM network_departments d
+       JOIN network_org_goals g
+         ON g.network_id = d.network_id AND g.scope_id = d.department_id
+      WHERE d.network_id = ?1
+        AND ((g.goal IS NOT NULL AND g.goal != '') OR (g.doc IS NOT NULL AND g.doc != ''))
+      ORDER BY d.name ASC, d.department_id ASC
+      LIMIT ?2`,
 } as const;
 
 db.exec(ORG_GOALS_SQL.createTable);
@@ -93,6 +102,15 @@ export type OrgWhoamiGoals = {
   root_goal: string | null;
   department_goal: string | null;
   ancestors: Array<{ scope_id: string; name: string; goal: string }>;
+};
+
+export type TeamGoalOverview = {
+  scope_id: string;
+  name: string;
+  parent_id: string | null;
+  goal: string | null;
+  has_doc: boolean;
+  updated_at: string;
 };
 
 export type OrgGoalFail = { ok: false; status: number; error: string };
@@ -315,6 +333,26 @@ export function getNodeOrgGoals(networkId: string, nodeId: string): OrgWhoamiGoa
     .filter((a): a is OrgGoalAncestor & { goal: string } => a.goal !== null)
     .map(({ scope_id, name, goal }) => ({ scope_id, name, goal }));
   return { root_goal: rootGoal, department_goal: departmentGoal, ancestors };
+}
+
+/** Agent `org_whoami` 全景透出：本网络所有已设置近期大目标或文档的部门摘要（按名/id 稳定排序，上限 100 条）。 */
+export function listTeamGoalsForWhoami(networkId: string, limit = 100): TeamGoalOverview[] {
+  const rows = db.all<{
+    department_id: string;
+    name: string;
+    parent_id: string | null;
+    goal: string | null;
+    doc: string | null;
+    updated_at: string;
+  }>(ORG_GOALS_SQL.selectTeamGoalsOverview, networkId, Math.max(1, Math.min(100, limit)));
+  return rows.map((r) => ({
+    scope_id: r.department_id,
+    name: r.name,
+    parent_id: r.parent_id ?? null,
+    goal: r.goal ?? null,
+    has_doc: typeof r.doc === "string" && r.doc.length > 0,
+    updated_at: r.updated_at,
+  }));
 }
 
 /** 删部门时联动清理对应目标行。 */
