@@ -26,6 +26,7 @@ export interface TokenUsageDelta {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  reasoningTokens?: number;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -150,19 +151,30 @@ interface CodexUsageBaseline {
   input: number;
   output: number;
   cacheRead: number;
+  reasoning: number;
 }
 
-function breakdownToCounters(b: CodexRolloutTokenBreakdown | null): { input: number; output: number; cacheRead: number } | null {
+function breakdownToCounters(b: CodexRolloutTokenBreakdown | null): { input: number; output: number; cacheRead: number; reasoning: number } | null {
   if (!b) return null;
   const input = codexUncachedInput(b);
   const output = b.outputTokens;
   const cacheRead = b.cachedInputTokens;
-  if (input === null && output === null && cacheRead === null) return null;
+  const reasoning = b.reasoningOutputTokens;
+  if (input === null && output === null && cacheRead === null && reasoning === null) return null;
+  const out = output ?? 0;
   return {
     input: input ?? 0,
-    output: output ?? 0,
+    output: out,
     cacheRead: cacheRead ?? 0,
+    reasoning: Math.min(out, reasoning ?? 0),
   };
+}
+
+function buildCodexDelta(input: number, output: number, cacheRead: number, reasoning: number): TokenUsageDelta {
+  const clampedReasoning = Math.min(output, Math.max(0, reasoning));
+  return clampedReasoning > 0
+    ? { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, reasoningTokens: clampedReasoning }
+    : { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead };
 }
 
 /**
@@ -208,14 +220,15 @@ export function createCodexUsageDeltaTracker() {
           const dIn = curTotal.input - baseline.input;
           const dOut = curTotal.output - baseline.output;
           const dCache = curTotal.cacheRead - baseline.cacheRead;
+          const dReas = curTotal.reasoning - baseline.reasoning;
           baseline = { threadId: key, ...curTotal };
-          if (dIn >= 0 && dOut >= 0 && dCache >= 0) {
+          if (dIn >= 0 && dOut >= 0 && dCache >= 0 && dReas >= 0) {
             if (dIn === 0 && dOut === 0 && dCache === 0) return null;
-            return { inputTokens: dIn, outputTokens: dOut, cacheReadTokens: dCache };
+            return buildCodexDelta(dIn, dOut, dCache, dReas);
           }
           // Counter decreased (session reset/rewound): fall back to last API call if positive
           if (curLast && (curLast.input > 0 || curLast.output > 0 || curLast.cacheRead > 0)) {
-            return { inputTokens: curLast.input, outputTokens: curLast.output, cacheReadTokens: curLast.cacheRead };
+            return buildCodexDelta(curLast.input, curLast.output, curLast.cacheRead, curLast.reasoning);
           }
           return null;
         }
@@ -225,16 +238,16 @@ export function createCodexUsageDeltaTracker() {
         if (opts?.resumed) {
           // Resumed without rollout seed: never dump historical cumulative total into this hour
           if (curLast && (curLast.input > 0 || curLast.output > 0 || curLast.cacheRead > 0)) {
-            return { inputTokens: curLast.input, outputTokens: curLast.output, cacheReadTokens: curLast.cacheRead };
+            return buildCodexDelta(curLast.input, curLast.output, curLast.cacheRead, curLast.reasoning);
           }
           return null;
         }
         if (curTotal.input === 0 && curTotal.output === 0 && curTotal.cacheRead === 0) return null;
-        return { inputTokens: curTotal.input, outputTokens: curTotal.output, cacheReadTokens: curTotal.cacheRead };
+        return buildCodexDelta(curTotal.input, curTotal.output, curTotal.cacheRead, curTotal.reasoning);
       }
 
       if (curLast && (curLast.input > 0 || curLast.output > 0 || curLast.cacheRead > 0)) {
-        return { inputTokens: curLast.input, outputTokens: curLast.output, cacheReadTokens: curLast.cacheRead };
+        return buildCodexDelta(curLast.input, curLast.output, curLast.cacheRead, curLast.reasoning);
       }
       return null;
     },

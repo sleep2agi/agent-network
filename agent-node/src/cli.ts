@@ -90,6 +90,12 @@ import {
   type CodexTokenUsagePayload,
   type ContextUsageHeartbeatSnapshot,
 } from "./runtime/runtime-context-usage";
+import {
+  createSessionUsageDeltaTracker,
+  createTurnKeyAllocator,
+  createTurnTokenUsageReporter,
+  resolveNodeBillingMode,
+} from "./runtime/turn-token-usage";
 import { nodeRolloutGuard, SDK_POINT_AT_NEWER_CODEX } from "./runtime/codex-rollout-guard-node.js";
 import { withFreshSessionRetryNote, mcpHealthSnapshotField, type AgyMcpHealthSummary } from "./runtime/antigravity-acp/runtime";
 import { resolveReportedSessionId } from "./runtime/reported-session-id";
@@ -3057,19 +3063,75 @@ async function reportedOpenCodeAgentCurrent(endpoint: { url: string; authorizati
  * 失败一律吞掉：记账是旁路，不能因为报不上让回合失败或让心跳变红。
  * 只在真的拿到数字时才发（0 也发，因为 0 是「这一轮没消耗」，与「没报」不同）。
  */
-function reportTokenUsage(model: string | undefined, input: number | undefined, output: number | undefined,
-  opts: { turns?: number; costUsd?: number; cacheReadTokens?: number } = {}): void {
+const turnKeyAllocator = createTurnKeyAllocator();
+const turnTokenUsageReporter = createTurnTokenUsageReporter({
+  hubUrl: COMMHUB_URL,
+  getAuthToken: () => AUTH_TOKEN,
+  fallbackLegacyHourly: async (legacy) => {
+    await callCommHub("report_token_usage", {
+      model: legacy.model,
+      input_tokens: legacy.inputTokens,
+      output_tokens: legacy.outputTokens,
+      turns: legacy.turns,
+      ...(legacy.costUsd !== null && legacy.costUsd !== undefined ? { cost_usd: legacy.costUsd } : {}),
+      ...(legacy.cacheReadTokens > 0 ? { cache_read_tokens: legacy.cacheReadTokens } : {}),
+    });
+  },
+  debug: (msg) => debug(msg),
+});
+
+function currentNodeBillingMode() {
+  return resolveNodeBillingMode({
+    runtime: RUNTIME,
+    hasHubProvider: Boolean(fileConfig.hubProvider || codexHubProviderState || claudeHubProviderState),
+    env: process.env,
+    codexLoginState: codexLoginStateMonitor?.current().state ?? null,
+    agyLoginState: agyCatalogCache?.current()?.loginState ?? null,
+    grokExecutionMode: RUNTIME === "grok" ? GROK_EXECUTION_MODE : null,
+  });
+}
+
+function reportTokenUsage(
+  model: string | undefined,
+  input: number | undefined,
+  output: number | undefined,
+  opts: {
+    turns?: number;
+    costUsd?: number;
+    cacheReadTokens?: number;
+    reasoningTokens?: number;
+    taskId?: string | null;
+    sessionKey?: string | null;
+    runtimeTurnId?: string | null;
+    watermarkSignature?: string | null;
+    inputIncludesCacheRead?: boolean;
+    reasoningSeparateFromOutput?: boolean;
+  } = {},
+): void {
   const inTok = typeof input === "number" && Number.isFinite(input) ? Math.max(0, Math.round(input)) : undefined;
   const outTok = typeof output === "number" && Number.isFinite(output) ? Math.max(0, Math.round(output)) : undefined;
-  if (inTok === undefined && outTok === undefined) return;
-  void callCommHub("report_token_usage", {
-    ...(model ? { model: model.slice(0, 100) } : {}),
-    ...(inTok !== undefined ? { input_tokens: inTok } : {}),
-    ...(outTok !== undefined ? { output_tokens: outTok } : {}),
-    ...(typeof opts.turns === "number" && Number.isFinite(opts.turns) ? { turns: Math.max(0, Math.round(opts.turns)) } : {}),
-    ...(typeof opts.costUsd === "number" && Number.isFinite(opts.costUsd) ? { cost_usd: Math.max(0, opts.costUsd) } : {}),
-    ...(typeof opts.cacheReadTokens === "number" && Number.isFinite(opts.cacheReadTokens) && opts.cacheReadTokens >= 0
-      ? { cache_read_tokens: Math.round(opts.cacheReadTokens) } : {}),
+  if (inTok === undefined && outTok === undefined && opts.cacheReadTokens === undefined && opts.costUsd === undefined) return;
+  const effectiveTaskId = opts.taskId !== undefined ? opts.taskId : (process.env.CURRENT_TASK_ID || null);
+  const turnKey = turnKeyAllocator.allocate({
+    taskId: effectiveTaskId,
+    runtimeTurnId: opts.runtimeTurnId,
+    sessionKey: opts.sessionKey,
+    watermarkSignature: opts.watermarkSignature,
+  });
+  void turnTokenUsageReporter.report({
+    turnKey,
+    taskId: effectiveTaskId,
+    sessionKey: opts.sessionKey ?? null,
+    model,
+    billingMode: currentNodeBillingMode(),
+    inputTokens: inTok,
+    inputIncludesCacheRead: opts.inputIncludesCacheRead,
+    cacheReadTokens: opts.cacheReadTokens,
+    outputTokens: outTok,
+    reasoningTokens: opts.reasoningTokens,
+    reasoningSeparateFromOutput: opts.reasoningSeparateFromOutput,
+    reportedCostUsd: opts.costUsd ?? null,
+    turns: opts.turns,
   }).catch((e: any) => debug(`[token-usage] report failed: ${e?.message || e}`));
 }
 // Cross-runtime active context & session usage cache (Codex / Claude).
@@ -3125,7 +3187,7 @@ function seedCodexUsageFromRollout(threadId: string | null | undefined, opts?: {
 function reportCodexTurnUsage(
   threadId: string | null | undefined,
   liveUsage: CodexTokenUsagePayload | null | undefined,
-  opts?: { resumed?: boolean; reportAudit?: boolean; model?: string },
+  opts?: { resumed?: boolean; reportAudit?: boolean; model?: string; taskId?: string | null; turnId?: string | null },
 ): void {
   if (isCodexQuotaAuthUnavailable()) {
     codexQuotaMonitor?.clear({ notifyOnChange: true });
@@ -3139,6 +3201,10 @@ function reportCodexTurnUsage(
     if (delta) {
       reportTokenUsage(opts?.model || resolveCodexModel(MODEL) || MODEL, delta.inputTokens, delta.outputTokens, {
         cacheReadTokens: delta.cacheReadTokens,
+        reasoningTokens: delta.reasoningTokens,
+        taskId: opts?.taskId,
+        sessionKey: threadId ?? null,
+        runtimeTurnId: opts?.turnId || ("turnId" in usage ? usage.turnId : null),
         turns: 1,
       });
     }
@@ -4307,12 +4373,15 @@ const OPENCODE_USAGE_HEARTBEAT_THROTTLE_MS = 60_000;
 // #3952 / #6047 —— opencode 的会话用量是**累计值**，只能报增量。
 // 实测（通信欧）：tokens.input 39.7M / output 13.4M / cache.read 15.3B，cost $523.98。
 // 每轮直接上报 = 把历史总量重复几十次；混算 cache 会让「谁用得多」变成「谁用得久」（289 倍）。
-// 重启后 last 从 0 开始 ⇒ 第一轮只**对齐**不报（宁可少记一段，也不重复记历史）。
-let opencodeUsageBaseline: { input: number; output: number; cacheRead: number; costUsd: number | null } | null = null;
+// 重启后首轮只对齐不报（宁可少记一段，也不重复记历史）；切会话或水位回退时自动重置基线。
+const opencodeSessionUsageTracker = createSessionUsageDeltaTracker();
 let opencodeUsageHeartbeatSnapshot: OpenCodeUsageHeartbeatSnapshot | null = null;
 let opencodeUsageDirtyForHeartbeat = false;
 let lastOpencodeUsageHeartbeatPushAt = 0;
-function reportOpencodeUsageDelta(tokens: OpenCodeV2UsageSnapshot | undefined): void {
+function reportOpencodeUsageDelta(
+  tokens: OpenCodeV2UsageSnapshot | undefined,
+  opts?: { taskId?: string | null; sessionKey?: string | null },
+): void {
   if (!tokens) return;
   const nextHeartbeat = toOpenCodeUsageHeartbeatSnapshot(tokens);
   if (nextHeartbeat) {
@@ -4321,45 +4390,39 @@ function reportOpencodeUsageDelta(tokens: OpenCodeV2UsageSnapshot | undefined): 
     }
     opencodeUsageHeartbeatSnapshot = nextHeartbeat;
   }
-  const costUsd = typeof tokens.costUsd === "number" && Number.isFinite(tokens.costUsd) && tokens.costUsd >= 0
-    ? Math.round(tokens.costUsd * 1e6) / 1e6
-    : null;
-  const cur = {
-    input: Math.max(0, Math.round(tokens.input ?? 0)),
-    output: Math.max(0, Math.round(tokens.output ?? 0)),
-    cacheRead: Math.max(0, Math.round(tokens.cache?.read ?? 0)),
-    costUsd,
-  };
-  if (!opencodeUsageBaseline) { opencodeUsageBaseline = cur; return; }   // 首轮对齐，不报
-  const dIn = cur.input - opencodeUsageBaseline.input;
-  const dOut = cur.output - opencodeUsageBaseline.output;
-  const dCache = cur.cacheRead - opencodeUsageBaseline.cacheRead;
-  const prevCost = opencodeUsageBaseline.costUsd;
-  const dCost = costUsd !== null && prevCost !== null
-    ? Math.round((costUsd - prevCost) * 1e6) / 1e6
-    : undefined;
-  opencodeUsageBaseline = cur;
-  // 计数器只会增；变小说明会话换了/被重置 ⇒ 重新对齐，不报负数。
-  if (dIn < 0 || dOut < 0 || dCache < 0 || (dCost !== undefined && dCost < 0)) return;
-  if (dIn === 0 && dOut === 0 && dCache === 0 && !(dCost !== undefined && dCost > 0)) return;
-  reportTokenUsage(opencodeEffectiveModel || MODEL, dIn, dOut, {
-    cacheReadTokens: dCache,
-    ...(dCost !== undefined && dCost > 0 ? { costUsd: dCost } : {}),
+  const sessionKey = opts?.sessionKey || opencodeCopresenceSession?.sessionId || opencodeSessionId || "opencode";
+  const delta = opencodeSessionUsageTracker.consume({
+    sessionKey,
+    inputTokens: tokens.input ?? 0,
+    outputTokens: tokens.output ?? 0,
+    reasoningTokens: tokens.reasoning ?? 0,
+    cacheReadTokens: tokens.cache?.read ?? 0,
+    costUsd: tokens.costUsd ?? null,
+  }, { alignOnFirst: true });
+  if (!delta) return;
+  reportTokenUsage(opencodeEffectiveModel || MODEL, delta.inputTokens, delta.outputTokens, {
+    cacheReadTokens: delta.cacheReadTokens,
+    reasoningTokens: delta.reasoningTokens,
+    reasoningSeparateFromOutput: true,
+    taskId: opts?.taskId ?? null,
+    sessionKey,
+    watermarkSignature: delta.watermarkSignature,
+    ...(delta.costUsd !== null ? { costUsd: delta.costUsd } : {}),
   });
 }
 
 let opencodeModelPollInFlight = false;
-async function pollOpencodeSessionModel(): Promise<void> {
+async function pollOpencodeSessionModel(taskId?: string | null): Promise<void> {
   if (RUNTIME !== "opencode" || OPENCODE_GENERATION !== "v2" || opencodeMode !== "copresence") return;
   if (opencodeModelPollInFlight) return;
   const session = opencodeCopresenceSession;
   if (!session?.isRunning || !session.selectedModel) return;
   opencodeModelPollInFlight = true;
   try {
-    // #3952 / #6047 —— 同一个轮询里顺带读会话用量（累计值 → 增量 + 轻量心跳快照）。
+    // #3952 / #6047 / #6766 —— 同一个轮询里顺带读会话用量（累计值 → 净增量 + 轻量心跳快照）。
     try {
       const rawSession = await session.usageSnapshot?.();
-      if (rawSession) reportOpencodeUsageDelta(rawSession);
+      if (rawSession) reportOpencodeUsageDelta(rawSession, { taskId: taskId ?? null, sessionKey: session.sessionId });
     } catch { /* 用量拿不到不影响模型轮询 */ }
     const next = await session.selectedModel();
     const modelChanged = Boolean(next && next !== opencodeEffectiveModel);
@@ -5533,21 +5596,28 @@ async function processWithClaude(
               // #557 ③ — total_cost_usd is the cumulative session total; print
               // this turn's delta and label the total as the session's.
               const costSession = m.session_id || claudeSessionId;
+              const prevSessionCost = costSession ? claudeSessionCostTotals.get(costSession) : undefined;
               const costLabel = formatClaudeTurnCost(
                 m.total_cost_usd,
-                costSession ? claudeSessionCostTotals.get(costSession) : undefined,
+                prevSessionCost,
                 !!options.resume,
               );
+              const turnCostUsd = typeof m.total_cost_usd === "number" && Number.isFinite(m.total_cost_usd) && m.total_cost_usd >= 0
+                ? (prevSessionCost !== undefined && m.total_cost_usd >= prevSessionCost
+                  ? Number((m.total_cost_usd - prevSessionCost).toFixed(6))
+                  : (!options.resume ? m.total_cost_usd : undefined))
+                : undefined;
               if (costSession && typeof m.total_cost_usd === "number") {
                 claudeSessionCostTotals.set(costSession, m.total_cost_usd);
                 writebackClaudeSessionCost(costSession, m.total_cost_usd);
               }
               log(`[claude] ${formatAttemptOutcome(m.subtype, cls)} | ${dt}ms | ${costLabel} | in=${u.input_tokens || 0} out=${u.output_tokens || 0} | turns=${m.num_turns}${attempt > 0 ? ` | attempt=${attempt + 1}` : ""}`);
-              // #3952 —— 用量上报（claude 的 result message 里本来就有）。
-              reportTokenUsage(MODEL, u.input_tokens, u.output_tokens, {
-                turns: typeof m.num_turns === "number" ? m.num_turns : undefined,
-                costUsd: typeof m.total_cost_usd === "number" ? m.total_cost_usd : undefined,
+              // #3952 / #6766 —— 单轮净增量上报（claude result.usage 是本轮用量，total_cost_usd 已转为本轮净增量）。
+              reportTokenUsage(lastAssistantModel || MODEL, u.input_tokens, u.output_tokens, {
+                turns: typeof m.num_turns === "number" ? m.num_turns : 1,
+                costUsd: turnCostUsd,
                 cacheReadTokens: typeof u.cache_read_input_tokens === "number" ? u.cache_read_input_tokens : undefined,
+                sessionKey: costSession || null,
               });
               recordClaudeContextUsage(m, lastAssistantContextTokens, lastAssistantModel);
               const isEmptyResult = m.subtype === "success" && !!cls && cls.kind !== "success";
@@ -6043,6 +6113,8 @@ async function processWithCodex(
     // 而 0 会被读成「没跑过」）。
     reportTokenUsage(MODEL, outcome.usage?.input_tokens, outcome.usage?.output_tokens, {
       turns: 1,
+      inputIncludesCacheRead: true,
+      sessionKey: codexThread?.id || SESSION_ID || null,
       ...(typeof outcome.usage?.cached_input_tokens === "number"
         ? { cacheReadTokens: outcome.usage.cached_input_tokens }
         : {}),
@@ -6267,6 +6339,7 @@ async function processWithCodexStdio(
   reportCodexTurnUsage(codexStdioThreadId, outcome.tokenUsage, {
     resumed: codexStdioThreadResumed,
     reportAudit: true,
+    turnId,
   });
   codexStdioThreadResumed = false;
   // #553 — record the thread only now: codex writes the rollout once a turn
@@ -6476,8 +6549,8 @@ async function processWithOpencode(
     });
     clearBusyNote();
     if (OPENCODE_GENERATION === "v2") {
-      // #6047 — 非阻塞旁路刷新本轮用量增量与上下文快照，绝不阻塞主回合返回。
-      void pollOpencodeSessionModel().catch(() => {});
+      // #6047 / #6766 — 非阻塞旁路刷新本轮用量净增量与上下文快照，绑定当前 taskId。
+      void pollOpencodeSessionModel(taskId ?? null).catch(() => {});
     }
     log(`[opencode-copresence] turn done | reply=${outcome.replyText.length}ch session=${runtime.sessionId.slice(0, 12)}`);
     return outcome.replyText || "（无回复）";
@@ -6552,6 +6625,15 @@ async function processWithOpencode(
   }).catch((error: unknown) => { throw withOpenCodeFreeTierHint(error); });
 
   const u = outcome.state.usage;
+  if (u) {
+    reportTokenUsage(opencodeEffectiveModel || MODEL, u.inputTokens ?? undefined, u.outputTokens ?? undefined, {
+      reasoningTokens: u.thoughtTokens ?? undefined,
+      reasoningSeparateFromOutput: true,
+      taskId: taskId ?? null,
+      sessionKey: opencodeRuntimeSession.sessionId,
+      turns: 1,
+    });
+  }
   log(
     `[opencode] turn done | reply=${outcome.replyText.length}ch ` +
     `thought=${outcome.thoughtText.length}ch chunks=${outcome.state.chunks} ` +
@@ -6898,6 +6980,8 @@ async function processWithOwnedFollowUpReplyOnly(entry: OwnedFollowUpReceiptEntr
     reportCodexTurnUsage(session.bridge.getThreadId() || session.threadId, latestCodexAppServerTokenUsage, {
       resumed: hadRecordedAppServerThread,
       reportAudit: true,
+      taskId: entry.taskId,
+      turnId: entry.ownerTurnId,
     });
   }
   codexHealthMonitor?.noteModelAuthMaybeChanged();
@@ -7045,6 +7129,7 @@ async function processWithCodexAppServer(
     reportCodexTurnUsage(session.bridge.getThreadId() || session.threadId, latestCodexAppServerTokenUsage, {
       resumed: hadRecordedAppServerThread,
       reportAudit: true,
+      taskId: taskId ?? null,
     });
   }
   codexHealthMonitor?.noteModelAuthMaybeChanged();
@@ -7507,7 +7592,13 @@ async function processWithGrok(
             usage.turnDelta.modelId || grokEffectiveModel || MODEL,
             usage.turnDelta.inputTokens,
             usage.turnDelta.outputTokens,
-            { cacheReadTokens: usage.turnDelta.cacheReadTokens, turns: 1 },
+            {
+              cacheReadTokens: usage.turnDelta.cacheReadTokens,
+              reasoningTokens: usage.turnDelta.reasoningTokens ?? undefined,
+              costUsd: usage.contextSnapshot?.cost_usd ?? undefined,
+              sessionKey: activeTurnSessionId || grokSessionId || null,
+              turns: 1,
+            },
           );
         }
         const accumulated = grokUsageAccumulator.recordTurn(activeTurnSessionId || grokSessionId, usage);
