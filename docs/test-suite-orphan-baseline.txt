@@ -38,7 +38,6 @@ test384-opencode-local-package-e2e
 test386-opencode-agent-node-gate
 test466-codex-copresence-p3
 test535-codex-copresence-docs
-test608-claude-cli-dependency
 test616-feishu-docker-bootstrap
 test673-claude-image-attachment-block
 qa-core-docs

@@ -1,0 +1,50 @@
+# Registration Report — tests/test608-claude-cli-dependency (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4533
+Base 331e7e83e170d5f52a71dbd412e42d6dfad971e1
+PR head verified in full-qa 2f837ee43e83719da5dd426d2ccdb5fe2aa8834e
+Orphan baseline ratchet in docs/test-suite-orphan-baseline.txt  31 -> 30
+The PR registers test608 without changing the CLI, the source contract or exemptions.
+
+## Remote Offline Docker Verification (--network none)
+- Workflow `anet QA (v0)` · Run ID 51536370474 · Job ID 159274773872
+- https://github.com/sleep2agi/agent-network/actions/runs/51536370474/job/159274773872
+- `Claude Code CLI dependency preflight and mutations (Docker)` completed / success at 2026-12-24T07:33:13Z.
+- `docker run --rm --init --network none anet-qa-test608-claude-cli-dependency`
+- `source_commit=ca0ce07dc08861abfe223f35453a71c87b15077e` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=9283b5a70c942ad9f314233f3714dff7e128b98b` matches the run.sh bytes in the PR head, test merge and local image.
+- `BUILD: PASS`  `mutation_red=4/4`  `RESULT: PASS`
+- These results cover the target job. The temporary full-qa label was removed after the job succeeded.
+
+## L0–L5 Results
+- L0 ran `bun run typecheck` and agent-network/src/claude-code-cli-dependency-preflight.test.ts (2 pass, 0 fail, 12 expectations). The contract checks create-time warning, start-time refusal and ordering before MCP setup and Claude launch.
+- L1 ran `node start missing-claude` through the real source entry point agent-network/bin/cli.ts. Missing Claude produced exit 1, the dependency name and PATH diagnosis, install and login commands, and the alternative SDK runtime. The TTY check was never reached. Neither .mcp.json nor .anet/nodes/n_test608/.pid existed.
+- L2 ran the full `bun run build`, including JavaScript obfuscation. The packaged dist/bin/cli.js passed the same missing-dependency checks.
+- L3 placed an executable Claude stand-in on the fixture PATH. Both entry points passed dependency preflight and reached the noninteractive TTY refusal (exit 1). Neither described Claude as missing.
+- L4 required each of four independent live mutations to trip its own assertion. The CLI exit status alone cannot distinguish a missing dependency from a TTY refusal.
+- L5 compared the restored CLI against its backup, repeated the source contract (2 pass, 0 fail, 12 expectations) and repeated the real source refusal check.
+
+## Live Mutation Results
+The following rc values are the missing-dependency check results. Each CLI process also exited 1.
+
+- `WITNESSED-RED: missing-claude-start-gate (rc=1)` — reached TTY
+- `WITNESSED-RED: missing-login-guidance (rc=1)` — missing claude auth login
+- `WITNESSED-RED: premature-mcp (rc=1)` — wrote .mcp.json
+- `WITNESSED-RED: premature-pid (rc=1)` — wrote .anet/nodes/n_test608/.pid
+
+The PID mutation runs after the duplicate-start guard and before the dependency check. A separate local replay confirmed that an earlier injection instead hit the duplicate-start guard. The corrected placement preserves the real missing-CLI guidance while exposing the forbidden PID file.
+
+## Local Verification, Tamper Checks & Repository Gates
+- Local Docker used `--init --cpus=2 --network none`. All six levels and all four named failures matched the remote run.
+- A malformed SOURCE_COMMIT and a mismatched RUNSH_BLOB each exited 1 before typechecking.
+- A separate local probe interrupted the first mutation after editing the disposable CLI. The runner preserved exit 37, restored the original bytes before cleanup, removed its workspace, cleared inherited probe variables and credited zero mutations.
+- check-test-suite-registration.py (selftest 11/11) counted 383 suites, 330 -> 331 registered, 22 exempt, `orphans=30 baseline=30 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 48 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- Workflow and pin checks passed — check-workflow-structure.py, check-qa-paths-symmetry.py, check-qa-trigger-coverage.py, check-l1-paths-sync.py, check-base-image-pin.py, check-bun-install-pin.py and check-action-pins.py.
+- Repository and documentation checks passed — check-home-path-baseline.py, check-no-live-tokens.py, check-no-memory-slugs.py, check-shell-rc-capture.py, check-jq-default-operator.py, check-doc-symbol-anchors.py, check-docs-integrity.py and check-docs-locale-parity.py.
+- `scripts/check-mutation-pins.py --list` scoped with --root to test608 and its CLI target resolved all four sed anchors with zero unchecked. Each anchor occurs once in agent-network/bin/cli.ts. The separate full-repository advisory returned 1 on both revisions with the same 7 stale and 9 unchecked anchors elsewhere.
+
+## Hardening Summary
+- Dockerfile pins oven/bun 1.3.14 by digest, includes both contract trees and installs the locked agent-network dependencies with `--frozen-lockfile --ignore-scripts`.
+- run.sh checks the binding, clears inherited credentials and puts HOME, TMPDIR, build output, logs, backups and fixtures in one temporary workspace. The fixture reuses the locked MCP SDK for offline operation.
+- .github/workflows/qa.yml registers qa-test608-claude-cli-dependency and its path filter. .github/scripts/ci-docs-only.py lists the job as skippable.
