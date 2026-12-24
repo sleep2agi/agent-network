@@ -1,0 +1,75 @@
+# Registration Report — tests/test25-agent-telegram (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4567
+Base db36d0a77aae1291afe936182a71632be884de09
+PR head verified in full-qa 5d2bc6e7c3d0f17e198c1ee213fab26a6ca70de8
+Orphan baseline in docs/test-suite-orphan-baseline.txt  12 -> 11
+
+Only test25-agent-telegram left the list. The full QA job, path trigger and docs-only classifier name the same suite. Product code, release files, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51665157024 · Job ID 159703827425
+- https://github.com/sleep2agi/agent-network/actions/runs/51665157024/job/159703827425
+- `Agent Telegram setup, live polling and permission mutations (Docker)` completed / success at 2026-12-24T20:57:25Z.
+- `source_commit=ce1ca63d9c4539d8241f4082146bebb0b1288741` is the GitHub test merge of the base and PR head above.
+- `runsh_blob=64fe2dc9f815fac8e4dbcb45be891d15c6e5b9ac` matches the runner at both commits and in both local runs.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test25-agent-telegram`
+- `RESULT: PASS (9 steps, 19 checks, 12/12 mutations, restored green)`
+
+After the target passed, the temporary full-qa label was removed at 2026-12-24T20:57:29Z. Cancellation was requested only for run 51665157024 at 2026-12-24T20:57:31Z. GitHub cancelled all 146 jobs still queued in the snapshot. The overall run is marked cancelled.
+
+Other jobs that failed separately in the temporary run
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51665157024/job/159703827085)
+Both test292 failure messages match https://github.com/sleep2agi/agent-network/actions/runs/51660300658/job/159687805347. The checks flag legacy rename syntax and missing process inspection support in the test4-base image. The rename job definition and fixtures are unchanged.
+
+## What the suite verifies
+The suite runs a real Hub, anet CLI and agent-node. Only the Telegram HTTPS origin is redirected to a loopback fixture. A short-lived local certificate keeps TLS verification enabled, and the fixture checks the bot path and poll query. No third-party account, external network or model is needed.
+
+The previous runner passed 3 checks and failed 8 in both offline profiles. The retired http-api creation command now has to fail without creating a profile, node or credential. The positive case uses codex-sdk. It checks the separately issued node credential and retains the CLI-issued credential on disk. This prevents a different node ID under the same alias from satisfying the online check.
+
+Check the private bot file before agent-node can repair its mode, repeat channel registration without duplicating the channel, and confirm that an unlisted sender is denied. The node must advance both its persisted cursor and the next poll offset. The same registered node must advertise its channels while idle and report offline on graceful shutdown.
+
+## Target job checks
+- PASS S1 server started
+- PASS S2 user registered
+- PASS S2 ntok created
+- PASS S3 retired http-api rejected without writes
+- PASS S3 anet node create tg-bot succeeded
+- PASS S3 CLI credential bound without user authority
+- PASS S4 anet channel add telegram succeeded
+- PASS S5 .env exists
+- PASS S5 .env mode is 600
+- PASS S5 private bot configuration persisted
+- PASS S6 access.json contains allowlist
+- PASS S7 config.json channels includes telegram
+- PASS S7 repeated channel add is idempotent
+- PASS S8 agent-node startup log shows telegram
+- PASS S8 real getMe and initial getUpdates
+- PASS S8 sender outside the allowlist denied
+- PASS S8 consumed update and advanced cursor
+- PASS S9 status shows tg-bot online with telegram channel
+- PASS S9 same node offline on graceful shutdown
+
+## Live mutations
+- WITNESSED-RED: identity - node identity or scope
+- WITNESSED-RED: inbox - channel files
+- WITNESSED-RED: permissions - channel mode
+- WITNESSED-RED: allowlist - Telegram access policy
+- WITNESSED-RED: attachment - channel attachment changed identity or channels
+- WITNESSED-RED: repeat - repeated registration
+- WITNESSED-RED: bot-name - Telegram startup log
+- WITNESSED-RED: get-me - HTTPS bootstrap
+- WITNESSED-RED: sender - non-member sender
+- WITNESSED-RED: cursor - poll cursor
+- WITNESSED-RED: advertisement - online Telegram status
+- WITNESSED-RED: shutdown - offline on shutdown
+
+Each mutant changes exactly one line of a private copy of agent-network/bin/cli.ts or agent-node/src/cli.ts. A fresh Hub and database must reproduce the passing prefix and fail with exactly the expected assertion and exit code 1. The runner restores and compares the source bytes after each witness, then replays the full scenario and compares the positive and restored logs.
+
+## Local evidence
+- Both ordinary and read-only UID/GID 1001 containers ran with `--init --network none`. They produced identical logs and matched the remote check and mutation sequence. All 11 original checks remain in order within the 19 passing checks.
+- Wrong source ID, wrong blob and changed script bytes each failed before setup. Separate negative controls rejected a missing edit, a two-line edit and a mismatched failure reason without awarding a witness.
+- Registration selftests passed 11/11. Registered suites increased from 349 to 350 of 383 with 22 exemptions and `orphans=11 baseline=11 new=0`.
+- Classifier selftests passed 45/45. The verifier found 65 skippable jobs and 3 matrix jobs. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted repository checks passed. All 12 mutation anchors matched exactly once. The shutdown check shares a pattern with test15. The suite scan found zero unchecked anchors. The separate full-tree scan counted 869 -> 880 distinct anchors and exited 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+- Local images and task-specific build records were removed.
