@@ -1,0 +1,80 @@
+# Registration Report — tests/test15-telegram-mock (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4561
+Base 1d8d20e515cfbd0d9b44f7d4c85b0cb2e9238fe4
+PR head verified in full-qa 665b916b61c85f7f4ac22d871b7e825f0b1ecfab
+Orphan baseline in docs/test-suite-orphan-baseline.txt  17 -> 16
+Only test15-telegram-mock was removed from the orphan list. Product code, shared helpers, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Baseline reproduction
+Both original offline runs exited 1. The default container reported 7 passes and 7 failures. UID/GID 1001 with a read-only root reported 4 passes and 10 failures, including Hub startup. Both rejected `http-api` before the first Telegram poll. The old blocked-user check could therefore pass without processing any updates.
+
+The new test requires an explicit refusal for that retired adapter. With the supported Claude SDK runtime it exercises both provider failure and success through the real node. It uses a real Hub and an HTTPS Telegram fixture on loopback. A preload routes only the Telegram API origin to the fixture and substitutes the SDK provider. No real Telegram account or model API is used.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51637776057 · Job ID 159612903165
+- https://github.com/sleep2agi/agent-network/actions/runs/51637776057/job/159612903165
+- `Telegram allowlist, replies and node lifecycle with live mutations (Docker)` completed / success at 2026-12-24T17:52:36Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test15-telegram-mock`
+- `source_commit=2c1508f713b8450b361ba639d19c261341cb4b0c` is GitHub's test merge of 1d8d20e515cfbd0d9b44f7d4c85b0cb2e9238fe4 and the PR head above.
+- `runsh_blob=0e7b0c4904421cda23ad0cce965a6501279b57de` matches the PR head, test merge and both local runs.
+- This job reported `RESULT: PASS (22 checks, 9/9 mutations, restored green)`.
+
+GitHub marked the target job successful and the overall run cancelled. The temporary full-qa label was removed at 2026-12-24T17:52:39Z. Cancellation of this PR run was requested at 2026-12-24T17:52:41Z. GitHub cancelled all 146 jobs that were queued when cancellation was requested.
+
+One separate job failed. The test292 rename check flagged legacy rename usage and process inspection in the test4-base Dockerfile. Both diagnostics matched the previous run. The test292 job and its inputs were unchanged.
+- Current job https://github.com/sleep2agi/agent-network/actions/runs/51637776057/job/159612902085
+- Previous PR #4560 job https://github.com/sleep2agi/agent-network/actions/runs/51632523560/job/159595281506
+
+## Telegram and Hub checks
+- `PASS S1 44 access-resolve unit tests`
+- `PASS S1 Hub healthy`
+- `PASS S2 user and network`
+- `PASS S2 bound node identity`
+- `PASS S3 Telegram channel files`
+- `PASS S4 retired http-api rejected`
+- `PASS S4 config written`
+- `PASS initial idle`
+- `PASS initial clean exit`
+- `PASS initial offline`
+- `PASS S5 HTTPS bot identity`
+- `PASS S5 real polling`
+- `PASS S6 allowed private task`
+- `PASS S6 allowed group sender`
+- `PASS S7 blocked senders ignored`
+- `PASS S8 private error reply`
+- `PASS S8 group reply destination`
+- `PASS S8 reply threads`
+- `PASS restart idle`
+- `PASS restart clean exit`
+- `PASS restart offline`
+- `PASS S9 resume from saved offset`
+- `PASS S9 missing allowlist denies`
+- `PACKAGED: PASS (identical checks)`
+
+The Hub issues a fresh network and node identity. Both launches must establish SSE, report idle under that exact identity, exit cleanly on SIGTERM and leave the session offline. The first batch keeps both original direct messages and adds two senders in one group. The test checks the two allowed provider calls and both replies, including error text, recipient and reply thread. A delivery reaction alone does not count as a provider call or a reply.
+
+The node must persist the cursor after processing, restart at offset 1005 and deny a new update from the previously allowed sender when the allowlist file is missing. An actual inbound log and saved offset 1006 distinguish denial from a dead poller.
+
+## Live mutation results
+- `WITNESSED-RED: bypass - S7 blocked senders ignored`
+- `WITNESSED-RED: drop-id - S6 allowed private task`
+- `WITNESSED-RED: sender - S6 allowed group sender`
+- `WITNESSED-RED: payload - S8 private error reply`
+- `WITNESSED-RED: recipient - S8 group reply destination`
+- `WITNESSED-RED: thread - S8 reply threads`
+- `WITNESSED-RED: shutdown - initial offline`
+- `WITNESSED-RED: resume - S9 resume from saved offset`
+- `WITNESSED-RED: fail-open - S9 missing allowlist denies`
+
+Each mutation changes one line in a private copy of agent-node/src/cli.ts or agent-node/src/util/access-resolve.ts. The runner requires exit 1 with the full expected prefix of successful checks and exactly the targeted failure. It compares each restored source file with the original and repeats both the unit and integration checks after all mutations.
+
+## Local evidence
+- Both runs used `docker run --rm --init --network none --cpus=2 --memory=3g`. The second also used UID/GID 1001, a read-only root and the same writable /tmp as CI. The two run logs matched byte for byte. The remote target returned the same 44 unit passes, 22 integration checks and nine witnesses.
+- Invalid source metadata, a wrong blob and edited script bytes each failed before startup. A no-op mutation and a mutation failing the wrong assertion each exited 1 with no witness and no remaining sandbox.
+- Registration selftests passed 11/11. Registered suites increased from 344 to 345 out of 383, with 22 exemptions and `orphans=16 baseline=16 new=0`.
+- Classifier selftests passed 45/45. The verifier found 61 skippable jobs and 3 matrix jobs. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted repository checks passed. The separate suite pin scan found 9 unique single hits and zero unresolved anchors. The global scan counted 824 -> 832 distinct anchors because test14 shares the shutdown pin. That scan exited 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+
+## Isolation
+The Bun image is digest-pinned. Dependencies are installed with frozen lockfiles and lifecycle scripts disabled before building the packaged node. The test runs both CLI entry points under Bun. Only the node trusts the temporary local certificate. The test uses no host mounts, external requests or persistent database. Local images and task-specific build records were removed.
