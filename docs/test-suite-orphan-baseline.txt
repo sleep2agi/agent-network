@@ -16,7 +16,6 @@ test-rfc029-pr1-registration
 test-rfc029-pr2-acp-shim
 test-rfc029-pr3-preset
 test-rfc029-pr4-kernel-live
-test1-newuser
 test15-telegram-mock
 test16-channel-plugin
 test18-error-paths
