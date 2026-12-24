@@ -1,0 +1,71 @@
+# Registration Report — tests/test-rfc029-pr2-acp-shim (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4556
+Base eb076b293993dce0a38fe0761e2073f00bec345e
+PR head verified in full-qa bb9f455b9695c9bdf9dd88628c72ab7419302eb2
+Orphan baseline in docs/test-suite-orphan-baseline.txt  20 -> 19
+Only test-rfc029-pr2-acp-shim was removed. Product code, shared helpers, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Baseline reproduction
+The original runner passed all nine assertions in an ordinary offline Docker container. With UID/GID 1001 and a read-only root it exited 1 when creating /report. The old harness also required writable control files under /harness and the runner recorded the harness exit code without enforcing it.
+
+The replacement keeps all nine expectations. Wire inputs drive each scenario through the real OpenCode ACP transport, session runtime and event reducers. Only the external OpenCode package is simulated.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51620820325 · Job ID 159556122866
+- https://github.com/sleep2agi/agent-network/actions/runs/51620820325/job/159556122866
+- `OpenCode ACP session recovery and live mutations (Docker)` completed / success at 2026-12-24T16:12:28Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --tmpfs /run/user/1001:rw,nosuid,nodev,size=16m,mode=0700,uid=1001,gid=1001 anet-qa-test-rfc029-pr2-acp-shim`
+- `source_commit=92dfc0d591b544f674b2e64e21c2d8b57b7e2a3a` is GitHub's test merge of eb076b293993dce0a38fe0761e2073f00bec345e and the PR head above.
+- `runsh_blob=d5f61de132e1006764593f73d757c1d0098f2286` matches the PR head, test merge and both local runs.
+- This job reported `RESULT: PASS (18 checks, 7/7 mutations, restored green)`.
+
+The job above is the validation target. The temporary full-qa label was removed and the remaining work in this PR run was cancelled after the target succeeded. GitHub cancelled 118 of the 118 jobs observed queued before cancellation.
+The following other jobs failed during the temporary run. Their suites are outside this change.
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51620820325/job/159556122240)
+- CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51620820325/job/159556122306)
+The test292 rename job again flagged the legacy rename command and process inspection in test4-base. These two failures also appeared in prior job 159535969690. Neither suite nor the test292 job definition changed here.
+The test4-base job had 59 passes and 3 failures involving alias_offline for send_task, send_message and the special-character case, matching prior job 159535969648. Its job definition is also unchanged.
+
+## Session and process checks
+- `PASS S-happy replyText`
+- `PASS S-happy rescued`
+- `PASS S-happy chunks`
+- `PASS S-happy stopReason`
+- `PASS S-happy terminal usage`
+- `PASS S-thinking replyText`
+- `PASS S-thinking rescued`
+- `PASS S-thinking thoughtText`
+- `PASS S-load-fails replyText`
+- `PASS S-load-fails lost-session warning`
+- `PASS S-load-fails fresh session`
+- `PASS S-resume existing session`
+- `PASS S-resume no fallback`
+- `PASS S-disabled no rescue`
+- `PASS S-disabled thoughts stay private`
+- `PASS S-error failed prompt discards child`
+- `PASS S-error no success reply`
+- `PASS S-lifecycle all children and launch roots released`
+
+The fixture streams two text chunks and separate thought chunks. Only the original session can receive its plain-text follow-up. The stale-session case requires exactly one loss warning and a new identity. A valid saved session must resume unchanged. The opt-out must keep private thoughts out of the reply. A terminal prompt failure must stop the child before harness cleanup. All six scenarios check for a single exit and no remaining launch root.
+
+## Live mutation results
+- `WITNESSED-RED: chunks - S-happy replyText`
+- `WITNESSED-RED: rescue - S-thinking replyText`
+- `WITNESSED-RED: thoughts - S-thinking thoughtText`
+- `WITNESSED-RED: load - S-load-fails lost-session warning`
+- `WITNESSED-RED: resume - S-resume existing session`
+- `WITNESSED-RED: opt-out - S-disabled no rescue`
+- `WITNESSED-RED: teardown - S-error failed prompt discards child`
+
+Each mutation changes one line in a temporary copy of events.ts or runtime.ts. Exit 1, the complete passing prefix and the named failing assertion must all match. Each file is restored from the image and compared. The final replay in a fresh sandbox must reproduce the positive log byte for byte.
+
+## Local Verification and Repository Checks
+- Both local Docker runs used `--init --network none --cpus=2`. The second added UID/GID 1001, a read-only root and temporary writable mounts as in CI. The logs matched and the remote job produced the same 18 results and seven witnesses.
+- A malformed source commit, an incorrect runner blob and altered runner bytes each returned 1 before startup. A no-op mutation and a wrong assertion each returned 1 with no mutation credit and no remaining sandbox.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 341 -> 342 registered, 22 exempt, `orphans=19 baseline=19 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 58 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 targeted repository checks passed, including workflow structure, paths, pins, shell exit capture, documentation and live-token checks. The scoped mutation scan resolved seven unique anchors. The separate repository-wide scan returned 1 on both revisions with the same 7 stale and 9 unchecked entries elsewhere.
+
+## Isolation
+The image pins Bun 1.3.14 by digest. The mock is a local Node.js subprocess with a package-owned launcher. Automatic dependency installation is disabled. Each run uses a fresh home and work tree under /tmp. The non-root container mounts /run/user/1001 as a separate 0700 tmpfs owned by UID/GID 1001, preserving the production runtime's ancestor checks. The exit trap removes the sandbox. No live credentials, external service or host mounts are needed. Local images and private build records were removed.

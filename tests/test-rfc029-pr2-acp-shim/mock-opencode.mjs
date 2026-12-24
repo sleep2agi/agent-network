@@ -9,25 +9,15 @@
 // State machine:
 //   initialize       → agent-info response
 //   session/new      → { sessionId, configOptions[] }
-//   session/load     → { sessionId }  (with MOCK_LOAD_FAILS=1 → error)
-//   session/prompt   → stream N session/update notifications, then a
-//                      response with stopReason + usage.
+//   session/load     → recover an existing session, reject a stale one
+//   session/prompt   → stream updates, or return a terminal error
 //
-// Env toggles:
-//   .mock-thinking-only marker in cwd → prompt emits only agent_thought_chunk (no
-//                          agent_message_chunk) → runtime.ts's #383
-//                          rescue path fires and follow-up prompt
-//                          gets a plain-text answer.
-//   .mock-load-fails marker in cwd    → session/load returns a JSON-RPC error so
-//                          the runtime falls back to session/new with
-//                          the explicit "session lost on restart" log.
-
-import { existsSync } from "node:fs";
-// Fixture-local control files avoid both a test-only child-env escape hatch
-// and any assumption about the production runtime's random external cwd.
-const THINKING_ONLY = existsSync("/harness/.mock-thinking-only");
-const LOAD_FAILS = existsSync("/harness/.mock-load-fails");
-
+// Choose scenarios from wire inputs. No writable fixture directory, shared
+// markers or test-only environment variables in the production child.
+const stale = "ses_stale_from_prior_boot";
+const rescuePrompt = "请用一句面向用户的纯文本给出最终答复（不要用工具，不要 thinking，直接写答案）。";
+let activeSession;
+let awaitingRescue = false;
 let buf = "";
 let promptCount = 0;
 
@@ -77,29 +67,33 @@ function handleRequest(req) {
       });
       break;
     case "session/new":
-      write({
-        jsonrpc: "2.0", id: req.id, result: {
-          sessionId: "ses_mock_new",
-          configOptions: [],
-        },
-      });
+      activeSession = "ses_mock_new";
+      write({ jsonrpc: "2.0", id: req.id, result: { sessionId: activeSession, configOptions: [] } });
       break;
     case "session/load":
-      if (LOAD_FAILS) {
+      if (req.params?.sessionId === stale) {
         write({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "session not found (mock)" }});
       } else {
-        write({
-          jsonrpc: "2.0", id: req.id, result: {
-            sessionId: req.params?.sessionId ?? "ses_mock_loaded",
-          },
-        });
+        activeSession = req.params?.sessionId;
+        write({ jsonrpc: "2.0", id: req.id, result: { sessionId: activeSession } });
       }
       break;
     case "session/prompt": {
       promptCount++;
-      const sessionId = req.params?.sessionId ?? "ses_mock";
+      const { sessionId, prompt } = req.params;
+      const text = prompt?.[0]?.text;
+      if (!activeSession || sessionId !== activeSession || prompt?.length !== 1 ||
+          prompt[0].type !== "text" || (promptCount > 1 && (!awaitingRescue || text !== rescuePrompt))) {
+        write({ jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "unexpected prompt" } });
+        return;
+      }
+      if (text === "fail prompt") {
+        write({ jsonrpc: "2.0", id: req.id, error: { code: -32001, message: "mock terminal failure" } });
+        return;
+      }
       const msgId = "msg_mock_" + promptCount;
-      const thinkingOnly = THINKING_ONLY && promptCount === 1;
+      const thinkingOnly = text === "think only";
+      awaitingRescue = thinkingOnly;
 
       // Emit an initial available_commands_update (matches U8 fixture).
       write({
