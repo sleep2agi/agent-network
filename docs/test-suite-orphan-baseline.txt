@@ -33,7 +33,6 @@ test28-pr-review-room
 test30-mock-llm-smoke
 test31-claude-code-cli-resume
 test313-test-all-v3-fixtures
-test32-agent-network-shell-spawn-audit
 test34-playwright-discovery
 test383-thinking-only-fallback
 test384-opencode-local-package-e2e

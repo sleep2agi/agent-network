@@ -73,6 +73,7 @@ on:
       - 'tests/test14-agent-node/**'
       - 'tests/test7-config/**'
       - 'tests/test1-newuser/**'
+      - 'tests/test32-agent-network-shell-spawn-audit/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -873,6 +874,26 @@ jobs:
 
       - name: Run qa-test1-newuser
         run: docker run --rm --init --network none anet-qa-test1-newuser
+
+  qa-test32-agent-network-shell-spawn-audit:
+    name: agent-network CLI shell-spawn and command-injection audit (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test32-agent-network-shell-spawn-audit"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test32-agent-network-shell-spawn-audit
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test32-agent-network-shell-spawn-audit/run.sh)" \
+            -t anet-qa-test32-agent-network-shell-spawn-audit \
+            -f tests/test32-agent-network-shell-spawn-audit/Dockerfile .
+
+      - name: Run qa-test32-agent-network-shell-spawn-audit
+        run: docker run --rm --init --network none anet-qa-test32-agent-network-shell-spawn-audit
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
