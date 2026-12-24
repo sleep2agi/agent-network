@@ -1,21 +1,36 @@
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 
-source /repo/tests/lib/response-json.sh
+unset COMMHUB_URL COMMHUB_TOKEN COMMHUB_NODE_ID COMMHUB_NETWORK_ID COMMHUB_ALIAS COMMHUB_AUTH_TOKEN ANET_HUB_URL
 
 PASS=0
 FAIL=0
-BASE=http://127.0.0.1:9200
-WORK=/tmp/test292-contract
+PORT="${COMMHUB_PORT:-9200}"
+BASE="http://127.0.0.1:${PORT}"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/test292-contract.XXXXXX")"
+HOME="$WORK/home"
+mkdir -p "$HOME"
+chmod 700 "$HOME"
+export HOME
 
 pass() { PASS=$((PASS + 1)); echo "PASS: $*"; }
 fail() { FAIL=$((FAIL + 1)); echo "FAIL: $*" >&2; }
 
 cleanup() {
+  local rc=$?
   kill "${SERVER_PID:-}" 2>/dev/null || true
   wait "${SERVER_PID:-}" 2>/dev/null || true
+  rm -rf "$WORK"
+  exit "$rc"
 }
 trap cleanup EXIT
+
+sh /repo/tests/lib/verify-l1-source.sh \
+  /repo/tests/test292-e2e-contract-drift/run.sh \
+  "${SOURCE_COMMIT:-${TEST292_CONTRACT_SOURCE_COMMIT:-}}" \
+  "${RUNSH_BLOB:-}" || exit 1
+
+source /repo/tests/lib/response-json.sh
 
 SCRIPT=/repo/tests/docker-e2e.sh
 
@@ -40,12 +55,18 @@ grep -Fq '[ "$AUTH_WS_NO" = "404" ]' "$SCRIPT" \
   && pass "wiring: removed tmux WebSocket route expects 404" \
   || fail "wiring: aggregate still treats the removed route as live"
 
-COMMHUB_DB_PATH=$WORK/commhub.db bun run /repo/server/src/index.ts >$WORK-server.log 2>&1 &
+PORT="$PORT" COMMHUB_AUTH_TOKEN="test292-legacy-master-token" COMMHUB_DB_PATH="$WORK/commhub.db" \
+  bun run /repo/server/src/index.ts >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 30); do
   curl -fsS "$BASE/health" >/dev/null 2>&1 && break
   sleep 0.2
 done
+if ! curl -fsS "$BASE/health" >/dev/null 2>&1; then
+  cat "$WORK/server.log" >&2
+  fail "real Hub: Hub did not become healthy"
+  exit 1
+fi
 
 HEALTH=$(curl -fsS "$BASE/health")
 if printf '%s' "$HEALTH" | jq -e '.ok == true and (.sse_connections | type == "number") and (has("sse_sessions") | not)' >/dev/null; then
@@ -59,6 +80,21 @@ if [[ "$WS_STATUS" == 404 ]]; then
   pass "real Hub: removed tmux WebSocket route is a safe 404"
 else
   fail "real Hub: removed tmux WebSocket route returned $WS_STATUS"
+fi
+
+LEGACY_MCP_BODY_FILE="$WORK/legacy-mcp-body.txt"
+LEGACY_MCP_STATUS=$(curl -sS -o "$LEGACY_MCP_BODY_FILE" -w '%{http_code}' -X POST "$BASE/mcp" \
+  -H "Authorization: Bearer test292-legacy-master-token" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test292","version":"1"}}}')
+LEGACY_MCP_BODY=$(cat "$LEGACY_MCP_BODY_FILE")
+if [[ "$LEGACY_MCP_STATUS" == 401 ]] && \
+   response_json_error_is "$LEGACY_MCP_BODY" "master-token auth is deprecated; use admin utok_"; then
+  pass "real Hub: legacy master token on /mcp is rejected with 401 and exact error"
+else
+  printf 'status=%s body=%s\n' "$LEGACY_MCP_STATUS" "$LEGACY_MCP_BODY" >&2
+  fail "real Hub: legacy master token on /mcp was not rejected cleanly"
 fi
 
 REGISTER=$(curl -fsS -X POST "$BASE/api/auth/register" -H 'Content-Type: application/json' \
@@ -124,7 +160,7 @@ else
   fail "negative controls: structured predicates are missing or fail open"
 fi
 
-RESULT_MUTANT=$WORK-result-mutant.sh
+RESULT_MUTANT="$WORK/result-mutant.sh"
 cp /repo/tests/lib/response-json.sh "$RESULT_MUTANT"
 sed -i 's/and "result" in value/and True/' "$RESULT_MUTANT"
 if cmp -s /repo/tests/lib/response-json.sh "$RESULT_MUTANT"; then
@@ -135,7 +171,7 @@ else
   pass "mutation: accepting a response without result turns red"
 fi
 
-ERROR_MUTANT=$WORK-error-mutant.sh
+ERROR_MUTANT="$WORK/error-mutant.sh"
 cp /repo/tests/lib/response-json.sh "$ERROR_MUTANT"
 sed -i 's/value.get("error") == expected/value.get("error") is not None/' "$ERROR_MUTANT"
 if cmp -s /repo/tests/lib/response-json.sh "$ERROR_MUTANT"; then
@@ -147,5 +183,4 @@ else
 fi
 
 echo "RESULT: $PASS passed, $FAIL failed"
-echo "source_commit=$TEST292_CONTRACT_SOURCE_COMMIT"
 [[ $FAIL -eq 0 ]]

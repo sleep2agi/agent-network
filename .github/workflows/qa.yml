@@ -68,6 +68,7 @@ on:
       - 'tests/test575-opencode-reply-ownership/**'
       - 'tests/test292-e2e-agent-registration/**'
       - 'tests/test292-e2e-rename-command/**'
+      - 'tests/test292-e2e-contract-drift/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -768,6 +769,26 @@ jobs:
 
       - name: Run qa-test292-e2e-rename-command
         run: docker run --rm --init --network none anet-qa-test292-e2e-rename-command
+
+  qa-test292-e2e-contract-drift:
+    name: test292 E2E contract drift and error predicates (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test292-e2e-contract-drift"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test292-e2e-contract-drift
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test292-e2e-contract-drift/run.sh)" \
+            -t anet-qa-test292-e2e-contract-drift \
+            -f tests/test292-e2e-contract-drift/Dockerfile .
+
+      - name: Run qa-test292-e2e-contract-drift
+        run: docker run --rm --init --network none anet-qa-test292-e2e-contract-drift
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
