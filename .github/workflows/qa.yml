@@ -97,6 +97,7 @@ on:
       - 'tests/test-rfc029-pr3-preset/**'
       - 'tests/test-rfc029-pr1-registration/**'
       - 'tests/test15-telegram-mock/**'
+      - 'tests/test386-opencode-agent-node-gate/**'
       - 'tests/test535-codex-copresence-docs/**'
       - 'README.md'
       - 'README.en.md'
@@ -1324,6 +1325,33 @@ jobs:
 
       - name: Run qa-test15-telegram-mock
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test15-telegram-mock
+
+  qa-test386-opencode-agent-node-gate:
+    name: OpenCode agent-node pairing, launch isolation and live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test386-opencode-agent-node-gate"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test386-opencode-agent-node-gate
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test386-opencode-agent-node-gate/run.sh)" \
+            -t anet-qa-test386-opencode-agent-node-gate \
+            -f tests/test386-opencode-agent-node-gate/Dockerfile .
+
+      - name: Run qa-test386-opencode-agent-node-gate
+        run: |
+          docker run --rm --init --network none --user 1001:1001 --read-only \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 \
+            --tmpfs /repo:rw,exec,nosuid,nodev,size=192m,mode=0700,uid=1001,gid=1001 \
+            --tmpfs /test:rw,exec,nosuid,nodev,size=32m,mode=0700,uid=1001,gid=1001 \
+            --tmpfs /run/user/1001:rw,exec,nosuid,nodev,size=32m,mode=0700,uid=1001,gid=1001 \
+            --tmpfs /etc/opencode:rw,nosuid,nodev,size=1m,mode=0700,uid=1001,gid=1001 \
+            anet-qa-test386-opencode-agent-node-gate
 
   qa-test535-codex-copresence-docs:
     name: Codex co-presence guide, lifecycle safety and live mutations (Docker)

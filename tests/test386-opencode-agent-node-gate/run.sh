@@ -1,9 +1,52 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPORT_DIR="${REPORT_DIR:-/report}"
-REPORT="$REPORT_DIR/report-test386.txt"
-mkdir -p "$REPORT_DIR"
+# Never pass a developer's profile, loader options or credentials into a probe.
+if [[ ${1:-} != --isolated ]]; then
+  exec env -i PATH=/usr/local/bin:/usr/bin:/bin SOURCE_COMMIT="${SOURCE_COMMIT:-}" \
+    RUNSH_BLOB="${RUNSH_BLOB:-}" bash "$0" --isolated
+fi
+sh /opt/source/tests/lib/verify-l1-source.sh "$0" "$SOURCE_COMMIT" "$RUNSH_BLOB"
+source /opt/source/tests/lib/safe-rm.sh
+umask 022
+uid=$(id -u)
+[[ $uid == 0 || ( $uid == 1001 && $(id -g) == 1001 ) ]]
+# These must be dedicated, initially empty mounts. /tmp itself is untrusted
+# by the package validators and cannot contain the trusted global fixtures.
+for dir in /test /repo /etc/opencode "/run/user/$uid"; do
+  [[ -d $dir && -w $dir && ! -L $dir ]]
+  first=$(find "$dir" -mindepth 1 -print -quit)
+  [[ -z $first ]] || { echo "FAIL: nonempty $dir" >&2; exit 1; }
+done
+if compgen -G '/tmp/test386-*' >/dev/null; then exit 1; fi
+work=$(mktemp -d /tmp/test386.XXXXXXXX)
+REPORT="$work/report-test386.txt"
+export HOME=$work/home npm_config_offline=true npm_config_audit=false npm_config_fund=false
+SAFE_RM_ALLOW_PREFIXES="/tmp/ /repo/ /test/ /run/user/$uid/"
+cleanup() {
+  local rc=$? failed=0
+  trap - EXIT
+  cd /
+  # Keep diagnostics to named assertions; the CLI logs can contain fixture data.
+  if (( rc != 0 )) && [[ -f $REPORT ]]; then
+    grep -E '^\(fail\)|^Ran |^ *[0-9]+ (pass|fail|skip)$|error TS[0-9]+' \
+      "$REPORT" | tail -20 >&2 || true
+  fi
+  rm -f /etc/opencode/opencode.json || failed=1
+  safe_rm_rf "$work" /tmp/test386-* /repo/* /test/* "/run/user/$uid/test386-managed-base" || failed=1
+  if (( rc == 0 )); then rc=$failed; fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$HOME"
+cp -R /opt/fixtures/. /test/
+tar -C /opt/source --exclude=agent-network/node_modules -cf - agent-network agent-node contracts server \
+  | tar -C /repo -xf -
+ln -s /opt/source/agent-network/node_modules /repo/agent-network/node_modules
+echo "OFFLINE uid=$uid gid=$(id -g)"
+
 : > "$REPORT"
 
 pass() { printf 'PASS: %s\n' "$1" | tee -a "$REPORT"; }
@@ -60,7 +103,7 @@ export EXPECT_NODE_SPEC="@sleep2agi/agent-node@$EXPECT_NODE"
 for fixture in /test/exact-global/node_modules/@sleep2agi/agent-node/package.json \
                /test/project-work/node_modules/@sleep2agi/agent-node/package.json; do
   [ -f "$fixture" ] || fail "fixture missing: $fixture"
-  tmp=$(mktemp)
+  tmp=$(mktemp "$work/package.XXXXXXXX")
   EXPECT_NODE="$EXPECT_NODE" node -e '
     const fs = require("fs");
     const p = process.argv[1];
@@ -76,38 +119,52 @@ printf -- '- fixtures pinned to agent-node@%s\n' "$EXPECT_NODE" >> "$REPORT"
 printf '# Test 386 — opencode-cli stale agent-node launch gate\n\n' >> "$REPORT"
 printf -- '- date: %s\n' "$(date -Iseconds)" >> "$REPORT"
 
-cd /repo/agent-network
-bun test \
-  src/opencode-agent-node-pair.test.ts \
-  src/opencode-package-binary.test.ts \
-  src/opencode-owner-mode.test.ts \
-  src/opencode-launch-env.test.ts \
-  src/opencode-auth-login.test.ts \
-  src/opencode-smoke-env.test.ts \
-  src/opencode-runtime-binding.test.ts \
-  src/opencode-preset.test.ts >> "$REPORT" 2>&1
-pass "exact pairing plus launch, auth-login, smoke-env, and preset security unit tests"
+# A passing exit with skipped tests or a missing test file isn't a baseline.
+unit_tests() {
+  local group=$1 floor=$2 files=$3 log="$work/$1.log" count
+  shift 3
+  (cd "/repo/$group" && timeout -k 5s 120s bun test "$@") >"$log" 2>&1 || {
+    cat "$log" >>"$REPORT"
+    fail "$group OpenCode tests"
+  }
+  count=$(awk '$2 == "pass" {print $1}' "$log")
+  [[ $count =~ ^[0-9]+$ && $count -ge $floor ]]
+  grep -Fxq ' 0 fail' "$log"
+  grep -Fq "Ran $count tests across $files files." "$log"
+  sed -nE '/^\(pass\) /{s/ \[[0-9.]+(ms|s)\]$//;p;}' "$log" | LC_ALL=C sort >"$work/$group.names"
+  [[ $(wc -l <"$work/$group.names") == "$count" ]]
+  echo "UNITS: $group $count passed across $files files"
+}
 
-# Exercise the agent-node half of the hardened pair before either release
-# bundle is built. Keep the whole OpenCode ACP unit family together so a
-# package-identity/state fix cannot pass while regressing transport or child
-# isolation behavior.
-cd /repo/agent-node
-bun test \
-  src/runtime/opencode-acp/binary.test.ts \
-  src/runtime/opencode-acp/child-env.test.ts \
-  src/runtime/opencode-acp/profile-state.test.ts \
-  src/runtime/opencode-acp/client.test.ts \
-  src/runtime/opencode-acp/events.test.ts \
-  src/runtime/opencode-acp/runtime.test.ts >> "$REPORT" 2>&1
+suites() {
+  unit_tests agent-network 108 8 \
+    src/opencode-agent-node-pair.test.ts \
+    src/opencode-package-binary.test.ts \
+    src/opencode-owner-mode.test.ts \
+    src/opencode-launch-env.test.ts \
+    src/opencode-auth-login.test.ts \
+    src/opencode-smoke-env.test.ts \
+    src/opencode-runtime-binding.test.ts \
+    src/opencode-preset.test.ts
+  unit_tests agent-node 96 6 \
+    src/runtime/opencode-acp/binary.test.ts \
+    src/runtime/opencode-acp/child-env.test.ts \
+    src/runtime/opencode-acp/profile-state.test.ts \
+    src/runtime/opencode-acp/client.test.ts \
+    src/runtime/opencode-acp/events.test.ts \
+    src/runtime/opencode-acp/runtime.test.ts
+}
+suites
+cat "$work"/*.names >"$work/baseline"
+pass "exact pairing plus launch, auth-login, smoke-env, and preset security unit tests"
 pass "agent-node OpenCode package, child-env, profile-state, ACP client/events, and runtime unit tests"
+
+cd /repo/agent-node
 
 # Exact 1.18.34 loads /etc/opencode after OPENCODE_CONFIG_CONTENT and can start
 # a managed local MCP during config load. Safe mode must refuse the real system
 # source before version probe/spawn; the fixture command must remain untouched.
-[ ! -e /etc/opencode ] || fail "managed-config fixture path already exists in test image"
 rm -f /tmp/test386-managed-mcp-executed
-mkdir -m 755 /etc/opencode
 cat >/etc/opencode/opencode.json <<'JSON'
 {
   "tools": { "bash": true, "write": true, "webfetch": true },
@@ -125,7 +182,7 @@ bun -e '
   import { mkdirSync } from "fs";
   import { openOpencodeRuntime } from "/repo/agent-node/src/runtime/opencode-acp/runtime.ts";
   const workDir = "/tmp/test386-managed-node";
-  const launchBase = "/run/user/0/test386-managed-base";
+  const launchBase = `/run/user/${process.getuid()}/test386-managed-base`;
   mkdirSync(workDir, { recursive: true, mode: 0o700 });
   mkdirSync(launchBase, { recursive: true, mode: 0o700 });
   try {
@@ -144,7 +201,8 @@ bun -e '
 ' >/tmp/test386-managed.log 2>&1
 managed_rc=$?
 set -e
-rm -rf /etc/opencode /tmp/test386-managed-node /run/user/0/test386-managed-base
+rm -f /etc/opencode/opencode.json
+safe_rm_rf /tmp/test386-managed-node "/run/user/$uid/test386-managed-base"
 [ "$managed_rc" -eq 0 ] || fail "safe runtime did not refuse hostile OS-managed config"
 [ ! -e /tmp/test386-managed-mcp-executed ] || fail "hostile managed MCP executed"
 mask_log </tmp/test386-managed.log >>"$REPORT"
@@ -156,16 +214,26 @@ pass "agent-network typecheck"
 bun run build >> "$REPORT" 2>&1
 pass "agent-network release bundle build"
 
-su -s /bin/bash bun -c \
-  'umask 0002 && bun /test/nonroot-real-package.ts' >> "$REPORT" 2>&1 \
+# Preserve the original 1000:1000 case on a writable root. In read-only
+# mode run as the existing 1001:1001 owner, without su or write access.
+probe_home=/opt/probe-home
+probe_uid=$uid
+as_user=()
+if (( uid == 0 )); then
+  probe_uid=1000
+  chown -R 1000:1000 "$probe_home"
+  as_user=(setpriv --reuid=1000 --regid=1000 --clear-groups)
+fi
+(umask 0002 && HOME="$probe_home" TEST386_PROBE_UID=$probe_uid \
+  "${as_user[@]}" bun /test/nonroot-real-package.ts) >> "$REPORT" 2>&1 \
   || fail "non-root umask-0002 real opencode-ai package identity gates"
-pass "non-root uid=gid=1000 umask-0002 real opencode-ai@1.18.34 passes network and agent-node gates"
+pass "non-root uid=gid=$probe_uid umask-0002 real opencode-ai@1.18.34 passes network and agent-node gates"
 
 # Bundle-level regression for CLI terminator semantics: the fake exact-pinned
 # OpenCode reports 1.18.34 but exits 64 for auth login. The helper must return
 # nonzero (not have process.exitCode overwritten by main().then), leave the old
 # persistent credential byte-for-byte intact, and clean its disposable root.
-rm -rf /tmp/test386-auth-work /tmp/test386-auth-home
+safe_rm_rf /tmp/test386-auth-work /tmp/test386-auth-home
 AUTH_NODE=/tmp/test386-auth-work/.anet/nodes/auth-gate
 mkdir -p "$AUTH_NODE/.config/opencode" "$AUTH_NODE/.local/share/opencode" \
   /tmp/test386-auth-home
@@ -195,15 +263,16 @@ mask_log < /tmp/test386-auth-fail.log >> "$REPORT"
 [ "$(sha256sum "$AUTH_NODE/.local/share/opencode/auth.json" | cut -d' ' -f1)" = "$AUTH_HASH_BEFORE" ] \
   || fail "failed upstream auth-login changed persistent auth"
 [ -d "$AUTH_NODE/.runtime" ] || fail "auth-login did not establish private runtime root"
-[ -z "$(find /run/user/$(id -u) -mindepth 1 -maxdepth 1 \
+leak=$(find "/run/user/$uid" -mindepth 1 -maxdepth 1 \
   \( -name 'opencode-auth-login-*' -o -name '.anet-opencode-cleanup-*' \
-     -o -name '.anet-opencode-auth-cleanup-*' \) -print -quit)" ] \
+     -o -name '.anet-opencode-auth-cleanup-*' \) -print -quit)
+[ -z "$leak" ] \
   || fail "failed upstream auth-login leaked a disposable root"
 grep -Fq 'persistent auth unchanged' /tmp/test386-auth-fail.log \
   || fail "failed upstream auth-login omitted the unchanged diagnostic"
 pass "failed upstream auth-login exits nonzero, preserves old auth, and cleans its disposable root"
 
-rm -rf /tmp/test386-work /tmp/test386-home \
+safe_rm_rf /tmp/test386-work /tmp/test386-home \
   /tmp/test386-stale-global-was-launched \
   /tmp/test386-exact-preview-launch.json /tmp/test386-npx-args \
   /tmp/test386-profile-opencode-was-executed \
@@ -285,7 +354,7 @@ make_global_opencode() {
 }
 run_transition_start() {
   local label="$1" opencode_bin="$2"
-  rm -rf /tmp/test386-work-$label /tmp/test386-home-$label \
+  safe_rm_rf /tmp/test386-work-$label /tmp/test386-home-$label \
     /tmp/test386-exact-preview-launch.json /tmp/test386-npx-args
   mkdir -p /tmp/test386-work-$label/.anet/nodes/gate /tmp/test386-home-$label
   install -m 600 /test/config.json /tmp/test386-work-$label/.anet/nodes/gate/config.json
@@ -335,7 +404,7 @@ pass "unvetted opencode-ai@1.18.2 is refused with the release-pin install comman
 # attacker-controlled. It is first on PATH, but the bundle must reject the
 # overlap, continue searching, and pass only the canonical external package to
 # the exact agent-node entrypoint.
-rm -rf /test/project-work/.anet /tmp/test386-home-project \
+safe_rm_rf /test/project-work/.anet /tmp/test386-home-project \
   /tmp/test386-project-opencode-was-executed \
   /tmp/test386-project-agent-node-was-executed \
   /tmp/test386-exact-preview-launch.json /tmp/test386-npx-args
@@ -375,7 +444,7 @@ pass "same-version project-local OpenCode/agent-node payloads skipped; canonical
 # Even an explicit exact-version override is untrusted when the package lives
 # inside the active project.  ANET_AGENT_NODE_BIN selects a candidate; it does
 # not grant an identity-policy bypass.
-rm -rf /test/project-work/.anet /tmp/test386-home-project-explicit \
+safe_rm_rf /test/project-work/.anet /tmp/test386-home-project-explicit \
   /tmp/test386-project-agent-node-was-executed \
   /tmp/test386-exact-preview-launch.json /tmp/test386-npx-args
 mkdir -p /test/project-work/.anet/nodes/gate /tmp/test386-home-project-explicit
@@ -414,7 +483,7 @@ pass "explicit exact project-local agent-node is rejected before execution and w
 
 # preview.21 already advertises opencode-cli, but predates the release's
 # project/plugin/key isolation. Capability text alone must never admit it.
-rm -rf /tmp/test386-work-capable /tmp/test386-home-capable \
+safe_rm_rf /tmp/test386-work-capable /tmp/test386-home-capable \
   /tmp/test386-stale-capable-global-was-launched \
   /tmp/test386-exact-preview-launch.json /tmp/test386-npx-args
 mkdir -p /tmp/test386-work-capable/.anet/nodes/gate /tmp/test386-home-capable
@@ -449,7 +518,7 @@ jq -e '.executable == "/test/exact-global/node_modules/@sleep2agi/agent-node/dis
 pass "capable-looking global preview.21 rejected; later exact global $EXPECT_NODE launched without npx"
 
 # An explicit override is not permission to bypass the exact release pair.
-rm -rf /tmp/test386-work-explicit /tmp/test386-home-explicit \
+safe_rm_rf /tmp/test386-work-explicit /tmp/test386-home-explicit \
   /tmp/test386-stale-capable-global-was-launched
 mkdir -p /tmp/test386-work-explicit/.anet/nodes/gate /tmp/test386-home-explicit
 install -m 600 /test/config.json /tmp/test386-work-explicit/.anet/nodes/gate/config.json
@@ -477,7 +546,7 @@ grep -Fq "ANET_AGENT_NODE_BIN is not the exact trusted @sleep2agi/agent-node@$EX
   || fail "explicit override exact-version diagnostic is missing"
 pass "ANET_AGENT_NODE_BIN cannot bypass the exact hardened pair"
 
-rm -rf /tmp/test386-work-fail /tmp/test386-home-fail \
+safe_rm_rf /tmp/test386-work-fail /tmp/test386-home-fail \
   /tmp/test386-stale-global-was-launched /tmp/test386-npx-args
 mkdir -p /tmp/test386-work-fail/.anet/nodes/gate /tmp/test386-home-fail
 install -m 600 /test/config.json /tmp/test386-work-fail/.anet/nodes/gate/config.json
@@ -513,4 +582,43 @@ grep -Fq 'Refusing to start: an unsupported agent-node could silently select ano
   || fail "hard-fail omitted the no-fallback diagnostic"
 pass "no exact global rejects startup, executes no npx, and prints exact dual-package remediation"
 
+# Mutate only the disposable product copy. Require one changed line and the
+# exact named assertion already observed green, never a crash or a timeout.
+cd /repo
+witness() {
+  local name=$1 src=$2 title=$3 assertion=$4 rc=0 log="$work/$1.red"
+  local original="/opt/source/$src"
+  diff "$original" "$src" >"$work/change" || rc=$?
+  [[ $rc == 1 && $(grep -c '^< ' "$work/change") == 1 && $(grep -c '^> ' "$work/change") == 1 ]]
+  [[ $(grep -Fc " > $title" "$work/baseline") == 1 ]]
+  rc=0
+  timeout -k 3s 30s bun test "./${src%.ts}.test.ts" -t "$title" >"$log" 2>&1 || rc=$?
+  cp "$original" "$src"
+  cmp "$original" "$src"
+  if [[ $rc != 1 ]] || ! grep -Fxq ' 1 fail' "$log" ||
+     ! grep -Fq 'Ran 1 test across 1 file.' "$log" ||
+     ! grep -Fxq "error: expect(received).$assertion(expected)" "$log" ||
+     ! grep -Eq "^\\(fail\\) .+ > $title( |$)" "$log"; then
+    fail "unexpected $name mutation result (rc=$rc)"
+  fi
+  echo "WITNESSED-RED: $name - $title"
+}
+
+sed -i 's/^    ? packageVersion === expectedVersion$/    ? true/' agent-network/src/opencode-agent-node-pair.ts
+witness exact-pair agent-network/src/opencode-agent-node-pair.ts "version acceptance stays exact: newer is still refused" toBe
+sed -i 's/^  if (launcherPath !== undefined) env\.PATH = launcherPath;$/  env.PATH = source.PATH;/' agent-network/src/opencode-launch-env.ts
+witness launch-path agent-network/src/opencode-launch-env.ts "restores launcher PATH and strips every pre-entrypoint loader hook" toBe
+sed -i 's/^  const forbiddenWriteBits = privateUserGroup ? 0o002 : 0o022;$/  const forbiddenWriteBits = privateUserGroup ? 0 : 0o022;/' agent-network/src/opencode-owner-mode.ts
+witness write-mode agent-network/src/opencode-owner-mode.ts "always rejects world write and keeps root/foreign ownership strict" toBe
+sed -i 's/^    if (pathIsWithin(forbidden, packageRoot) || pathIsWithin(packageRoot, forbidden)) {$/    if (false) {/' agent-node/src/runtime/opencode-acp/binary.ts
+witness project-root agent-node/src/runtime/opencode-acp/binary.ts "rejects a same-version fake package inside the project before executing it" toThrow
+sed -i 's/^    if (found !== expectedVersion) {$/    if (false) {/' agent-node/src/runtime/opencode-acp/binary.ts
+witness version-probe agent-node/src/runtime/opencode-acp/binary.ts "still enforces exact --version output after package identity succeeds" toThrow
+sed -i 's/^    pathJoin(managedConfigDir, "opencode\.jsonc"),$/    pathJoin(managedConfigDir, "ignored.jsonc"),/' agent-node/src/runtime/opencode-acp/child-env.ts
+witness managed-source agent-node/src/runtime/opencode-acp/child-env.ts "detects exact managed config sources across Linux, Windows, and macOS" toThrow
+
+suites
+cat "$work"/*.names | cmp "$work/baseline" -
+echo "RESTORED: identical unit test names"
+echo "RESULT: PASS"
 printf '\nOVERALL: PASS\n' | tee -a "$REPORT"

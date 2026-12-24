@@ -7,23 +7,31 @@ import {
 } from "/repo/agent-node/src/runtime/opencode-acp/binary";
 
 const expectedVersion = "1.18.34";
-const project = "/home/bun/project";
-const probeCwd = "/home/bun/probe";
-const requested = "/home/bun/prefix/node_modules/.bin/opencode";
+const home = process.env.HOME;
+if (!home) throw new Error("missing test package home");
+const project = `${home}/project`;
+const probeCwd = `${home}/probe`;
+const requested = `${home}/prefix/node_modules/.bin/opencode`;
 
-if (process.getuid?.() !== 1000 || process.getgid?.() !== 1000) {
-  throw new Error(`expected uid=gid=1000, got ${process.getuid?.()}:${process.getgid?.()}`);
+const owner = Number(process.env.TEST386_PROBE_UID);
+if ((owner !== 1000 && owner !== 1001) ||
+    process.getuid?.() !== owner || process.getgid?.() !== owner || process.umask() !== 0o002) {
+  throw new Error(`expected umask 0002 and uid=gid=${owner}, got ${process.getuid?.()}:${process.getgid?.()}`);
 }
 
-const packageRoot = "/home/bun/prefix/node_modules/opencode-ai";
+const packageRoot = `${home}/prefix/node_modules/opencode-ai`;
 const groupWritablePaths = [
-  "/home/bun/prefix",
-  "/home/bun/prefix/node_modules",
+  `${home}/prefix`,
+  `${home}/prefix/node_modules`,
   packageRoot,
   `${packageRoot}/bin`,
   `${packageRoot}/package.json`,
   `${packageRoot}/bin/opencode.exe`,
-].filter((path) => (statSync(path).mode & 0o020) !== 0);
+].filter((path) => {
+  const stat = statSync(path);
+  if (stat.uid !== owner || stat.gid !== owner) throw new Error("wrong prefix ownership");
+  return (stat.mode & 0o020) !== 0;
+});
 if (groupWritablePaths.length === 0) {
   throw new Error("fixture did not exercise the private uid=gid group-write policy");
 }
@@ -43,12 +51,12 @@ const agentNodeBinary = resolvePinnedOpencodeBinary({
   probeCwd,
   forbiddenRoots: [project],
   probeEnv: {
-    HOME: "/home/bun",
-    PATH: "/home/bun/prefix/node_modules/.bin:/usr/local/bin:/usr/bin:/bin",
-    XDG_CONFIG_HOME: "/home/bun/.config",
-    XDG_DATA_HOME: "/home/bun/.local/share",
-    XDG_CACHE_HOME: "/home/bun/.cache",
-    XDG_STATE_HOME: "/home/bun/.local/state",
+    HOME: home,
+    PATH: `${home}/prefix/node_modules/.bin:/usr/local/bin:/usr/bin:/bin`,
+    XDG_CONFIG_HOME: `${home}/.config`,
+    XDG_DATA_HOME: `${home}/.local/share`,
+    XDG_CACHE_HOME: `${home}/.cache`,
+    XDG_STATE_HOME: `${home}/.local/state`,
   },
 });
 if (agentNodeBinary !== canonical) {
