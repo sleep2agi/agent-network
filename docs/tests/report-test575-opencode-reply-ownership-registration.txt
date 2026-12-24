@@ -1,0 +1,35 @@
+# Registration Report: tests/test575-opencode-reply-ownership (#6482, Refs #1532)
+Date: 2026-12-24 UTC
+PR: https://github.com/sleep2agi/agent-network/pull/4510
+Base: origin/main @ dfa136aa3
+PR Head (verified in full-qa): 797c5604d6adb1f0def57360953c3059c3e2d49e
+Orphan Baseline Ratchet: docs/test-suite-orphan-baseline.txt 46 -> 45 (zero new exemptions, zero product edits)
+
+## Remote Offline Docker Verification (--network none)
+- Workflow: anet QA (v0)
+- Run ID: 51469539391
+- Job ID: 159055177298 ("OpenCode shared-turn reply ownership and ordering (Docker)")
+- Result: completed / success
+- Container command: `docker run --rm --init --network none anet-qa-test575-opencode-reply-ownership`
+- Verified binding:
+  - `source_commit=180b5bb9e38e5b39519fb1c58935c5b4e6557add` (PR merge commit)
+  - `runsh_blob=a2a09ef6cc567fd5c99d7e9d2298ef98cd9a486a`
+- Executed stages (all PASS, 0 relaxed assertions):
+  - `[L0]` isolated environment (no `/workspace/.git`, no `.opencode` / `.anet` in `/root` or `mktemp -d` isolated `HOME`)
+  - `[L1a]` `reply-ownership.test.ts` (24 unit invariants: `ownershipChainVerdict` parent-chain walk, human user message refusal, missing parent / broken chain / loop refusal, `timedOutTurnAbortDecision`, `#1910` unverified reply preservation floor)
+  - `[L1b]` `runtime.test.ts` (3 pass / 0 fail asserted explicitly: human-turn idle-to-submit race reply refusal, mid-turn compaction re-parenting chain acceptance `#1910`, ascending OpenCode message ID ordering across sequential network turns)
+  - `[L2]` built-in live mutation kill-proofs inside container:
+    - `drop-reply-ownership` (`if (!verdict.accepted) {` -> `if (false) {`): killed (`rc=1`, `MUTATED drop-reply-ownership`, `1 fail`)
+    - `use-unordered-message-id` (`createOpenCodeAscendingMessageId()` -> `msg_anet_<hex>`): killed (`rc=1`, `MUTATED use-unordered-message-id`, `1 fail`)
+
+## Local Tamper & Gate Proofs
+- `verify-l1-source.sh` tamper check (invalid `SOURCE_COMMIT="not-a-sha"`): refused (`rc=1`)
+- `verify-l1-source.sh` tamper check (mismatched `RUNSH_BLOB="0000...0000"`): refused (`rc=1`)
+- `scripts/check-mutation-pins.py --list`: both `mutate.mjs` anchors statically resolved (`count=1`, `want == 1`, 0 unchecked) via `run.sh:91` -> `run-mutation.sh:30` -> `agent-node/src/runtime/opencode-copresence/runtime.ts`
+- Repository gates passed: `check-test-suite-registration.py` (`selftest 11/11`, `orphans=45 baseline=45 new=0`), `ci-docs-only.py` (`selftest 45/45`, `verify ok`), `check-workflow-structure.py`, `check-qa-paths-symmetry.py`, `check-qa-trigger-coverage.py`, `check-l1-paths-sync.py`, `check-l1-sha-binding.py`, `check-base-image-pin.py`, `check-bun-install-pin.py`, `check-home-path-baseline.py`, `check-no-live-tokens.py`, `check-no-memory-slugs.py`, `check-action-pins.py`, `check-doc-symbol-anchors.py`, `check-docs-integrity.py`.
+
+## Hardening Summary
+- `tests/test575-opencode-reply-ownership/Dockerfile`: pinned `oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4` + `node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e`, `bun install --frozen-lockfile --ignore-scripts` against `agent-node/package-lock.json`, copied `tests/lib`, bound `SOURCE_COMMIT` and `RUNSH_BLOB`.
+- `tests/test575-opencode-reply-ownership/run.sh`: wired `tests/lib/verify-l1-source.sh`, `mktemp -d` isolated `HOME` & `WORK_TMP` + rc-preserving `EXIT` cleanup, explicit non-zero pass-count / zero-fail checks, and L2 live mutation kill-proofs.
+- `tests/test575-opencode-reply-ownership/run-mutation.sh`: replaced hardcoded `/tmp/agent-node-under-test` with `mktemp -d` + rc-preserving `EXIT` cleanup.
+- `.github/workflows/qa.yml` & `.github/scripts/ci-docs-only.py`: wired `qa-test575-opencode-reply-ownership` (`--init --network none`, `pull_request.paths` + `SKIPPABLE_JOBS`).
