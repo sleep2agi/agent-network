@@ -13,10 +13,11 @@
 import { db, logAudit } from "./db.js";
 import { deleteDepartmentGrants, deleteDepartmentGrantsForNetwork } from "./department-heads.js";
 import { deleteOrgGoal, deleteOrgGoalsForNetwork } from "./org-goals.js";
+import { deleteMemberGoal, deleteMemberGoalsForNetwork } from "./member-goals.js";
 import { deleteChatGroupsForNetwork, groupTx, removeMemberFromChatGroups, syncDepartmentGroups, unlinkDepartmentGroup } from "./department-groups.js";
 
 // auth.ts 的 removeNetworkMember 从这里拿(auth.ts 只 import departments.js 一行,文档钉着它的行号)。
-export { groupTx, removeMemberFromChatGroups };
+export { deleteMemberGoal, groupTx, removeMemberFromChatGroups };
 
 try { db.exec("ALTER TABLE network_members ADD COLUMN department_id TEXT"); } catch {}
 db.exec(`
@@ -313,6 +314,7 @@ export function deleteDepartmentsForNetwork(networkId: string): void {
   db.run("DELETE FROM network_departments WHERE network_id = ?1", [networkId]);
   deleteDepartmentGrantsForNetwork(networkId);
   deleteOrgGoalsForNetwork(networkId);
+  deleteMemberGoalsForNetwork(networkId);
   deleteChatGroupsForNetwork(networkId); // RFC-042:网络没了,群一起删
 }
 

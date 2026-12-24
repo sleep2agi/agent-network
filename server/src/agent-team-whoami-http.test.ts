@@ -76,7 +76,8 @@ test('same-id foreign team and foreign node cannot cross network; supplied ident
 test('unassigned node does not inherit its owner or another node team', async () => {
   expect(await who(otherToken)).toEqual({ ok: true, source: 'none', node_id: OTHER, team: null,
     ancestors: [], lead: null, owner: null, agents: [], truncated: false,
-    org_goals: { root_goal: null, department_goal: null, ancestors: [] } });
+    org_goals: { root_goal: null, department_goal: null, ancestors: [] },
+    owner_goals: null, team_goals: [] });
   expect((await who(unboundToken)).error).toBe('node_identity_unbound');
 });
 test('user credentials cannot list or call; node credentials can list', async () => {

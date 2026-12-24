@@ -11,7 +11,8 @@
 // 读的时候 JOIN nodes:节点删了,它的归属 / lead 自然消失;删节点的两条路径另外调 clearNodeFromAgentTeams 真删行。
 
 import { db } from "./db.js";
-import { getNodeOrgGoals } from "./org-goals.js";
+import { getNodeOrgGoals, listTeamGoalsForWhoami } from "./org-goals.js";
+import { getNodeOwnerGoals } from "./member-goals.js";
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS network_agent_teams (
@@ -133,8 +134,10 @@ export function agentTeamWhoami(networkId: string, nodeId: string | null) {
   if (!nodeId) return { ok: false, error: "node_identity_unbound" };
   const teams = listAgentTeams(networkId, () => false);
   const org_goals = getNodeOrgGoals(networkId, nodeId);
+  const owner_goals = getNodeOwnerGoals(networkId, nodeId);
+  const team_goals = listTeamGoalsForWhoami(networkId);
   const self = teams.find(t => t.members.some(n => n.node_id === nodeId));
-  if (!self) return { ok: true, source: "none", node_id: nodeId, team: null, ancestors: [], lead: null, owner: null, agents: [], truncated: false, org_goals };
+  if (!self) return { ok: true, source: "none", node_id: nodeId, team: null, ancestors: [], lead: null, owner: null, agents: [], truncated: false, org_goals, owner_goals, team_goals };
   const byId = new Map(teams.map(t => [t.id, t]));
   const seen = new Set([self.id]);
   const ancestors: { id: string; name: string }[] = [];
@@ -146,7 +149,7 @@ export function agentTeamWhoami(networkId: string, nodeId: string | null) {
     id = parent.parent_id;
   }
   return { ok: true, source: "node", node_id: nodeId, team: { id: self.id, name: self.name }, ancestors,
-    lead: self.lead, owner: self.owner, agents: self.members.slice(0, 50), truncated: self.members.length > 50, org_goals };
+    lead: self.lead, owner: self.owner, agents: self.members.slice(0, 50), truncated: self.members.length > 50, org_goals, owner_goals, team_goals };
 }
 
 /** scope = null 表示全管;否则是调用者能管的团队集合。 */

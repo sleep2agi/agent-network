@@ -43,6 +43,7 @@ import { isInboxTightening, isPermissionModeTightening } from "./permission-tigh
 import { permissionManagementAudit, permissionManagementDenial } from "./node-permission-management.js";
 import { auditDepartment, createDepartment, deleteDepartment, listDepartments, setAgentDepartment, setMemberDepartment, updateDepartment } from "./departments.js";
 import { getOrgGoal, listOrgGoals, putOrgGoal } from "./org-goals.js";
+import { getMemberGoal, listMemberGoals, putMemberGoal } from "./member-goals.js";
 import { activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { countInFlightTasks } from "./node-in-flight-tasks.js";
 import { addManualMember, canManageGroup, createDepartmentGroup, getDepartmentGroup, groupById, groupTx, groupViewerCan, isGroupMember, listGroupMembers, listVisibleGroups, readGroup, removeManualMember, renameGroup, syncDepartmentGroups } from "./department-groups.js";
@@ -3780,6 +3781,78 @@ return Bun.serve({
       if (isNodeCredential(resolved)) return withCors(req, Response.json({ ok: true, network_id: netId, humans }));
       const presence = getUserPresence(humans.map((h) => h.user_id));
       return withCors(req, Response.json({ ok: true, network_id: netId, humans: humans.map((h) => ({ ...h, ...presence.get(h.user_id)! })) }));
+    }
+
+    // ── 人类成员「近期目标与 OKR」（#6768 / 父卡 #6767）：
+    // 读：本网人类成员、本网 ntok_ 节点、Hub 管理员；写：仅人类（本人可写自己，写他人限 owner/admin/Hub 管理员
+    // 或目标成员所属部门 RFC-040 负责人 head.managed；ntok_ 一律 403 user_token_required）。
+    // 全响应带 Cache-Control: no-store。 ──
+    const memberGoalsMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/member-goals(?:\/([^/]+))?$/);
+    if (memberGoalsMatch) {
+      const noStoreJson = (body: unknown, status = 200) =>
+        withCors(req, Response.json(body, { status, headers: { "Cache-Control": "no-store" } }));
+      const token = requestToken(req, { allowQueryToken: false });
+      const resolved = token ? resolveToken(token) : null;
+      if (!resolved) return noStoreJson({ ok: false, error: "auth required" }, 401);
+      const netId = decodeURIComponent(memberGoalsMatch[1]);
+      if (resolved.networkId && resolved.networkId !== netId) {
+        return noStoreJson({ ok: false, error: "not a member of this network" }, 403);
+      }
+      const hubAdmin = isHubAdminCredential(resolved);
+      const role = resolved.networkId ? null : resolvedCallerNetworkRole(resolved, netId);
+      if (!hubAdmin && !role && !resolved.networkId) {
+        return noStoreJson({ ok: false, error: "not a member of this network" }, 403);
+      }
+      if (!db.get("SELECT 1 AS x FROM networks WHERE network_id = ?1", netId)) {
+        return noStoreJson({ ok: false, error: "network_not_found" }, 404);
+      }
+      const canManageAll = !resolved.networkId && (hubAdmin || role === "owner" || role === "admin");
+      const head = canManageAll || resolved.networkId
+        ? { managed: new Set<string>(), strict: new Set<string>() }
+        : headScope(netId, resolved.user.user_id);
+      const perms = {
+        selfUserId: resolved.networkId ? null : resolved.user.user_id,
+        canManageAll,
+        managedDeptIds: head.managed,
+      };
+      const rawTarget = memberGoalsMatch[2] ? decodeURIComponent(memberGoalsMatch[2]) : null;
+      if (!rawTarget) {
+        if (req.method !== "GET") return noStoreJson({ ok: false, error: "method_not_allowed" }, 405);
+        return noStoreJson(listMemberGoals(netId, perms));
+      }
+      if (req.method === "GET") {
+        if (rawTarget === "me" && resolved.networkId) {
+          return noStoreJson({ ok: false, error: "user_token_required" }, 403);
+        }
+        const targetUserId = rawTarget === "me" ? resolved.user.user_id : rawTarget;
+        const res = getMemberGoal(netId, targetUserId, perms);
+        if (!res.ok) return noStoreJson({ ok: false, error: res.error }, res.status);
+        return noStoreJson(res);
+      }
+      if (req.method === "PUT") {
+        if (resolved.networkId) return noStoreJson({ ok: false, error: "user_token_required" }, 403);
+        const targetUserId = rawTarget === "me" ? resolved.user.user_id : rawTarget;
+        let body: Record<string, unknown> = {};
+        try {
+          const parsed = await req.json();
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return noStoreJson({ ok: false, error: "invalid JSON" }, 400);
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return noStoreJson({ ok: false, error: "invalid JSON" }, 400);
+        }
+        const res = putMemberGoal(netId, targetUserId, resolved.user.user_id, body, perms);
+        if (!res.ok) return noStoreJson({ ok: false, error: res.error }, res.status);
+        auditDepartment(
+          resolved.user,
+          "member_goal_updated",
+          netId,
+          JSON.stringify({ user_id: targetUserId, has_goal: res.goal !== null, okr_count: res.okrs.length }),
+        );
+        return noStoreJson(res);
+      }
+      return noStoreJson({ ok: false, error: "method_not_allowed" }, 405);
     }
 
     // ── 组织与部门「近期大目标」（#6762 / 父卡 #6761）：
