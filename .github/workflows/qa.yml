@@ -83,6 +83,7 @@ on:
       - 'tests/test608-claude-cli-dependency/**'
       - 'tests/test673-claude-image-attachment-block/**'
       - 'tests/test30-mock-llm-smoke/**'
+      - 'tests/test34-playwright-discovery/**'
       - 'tests/test616-feishu-docker-bootstrap/**'
       - 'docker/feishu/**'
       - 'tests/qa-runtime-readiness/**'
@@ -1085,6 +1086,26 @@ jobs:
 
       - name: Run qa-test30-mock-llm-smoke
         run: docker run --rm --init --network none anet-qa-test30-mock-llm-smoke
+
+  qa-test34-playwright-discovery:
+    name: Playwright discovery and two live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test34-playwright-discovery"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test34-playwright-discovery
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test34-playwright-discovery/run.sh)" \
+            -t anet-qa-test34-playwright-discovery \
+            -f tests/test34-playwright-discovery/Dockerfile .
+
+      - name: Run qa-test34-playwright-discovery
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test34-playwright-discovery
 
   qa-test616-feishu-docker-bootstrap:
     name: Feishu Docker bootstrap and live mutations (Docker)

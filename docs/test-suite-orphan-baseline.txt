@@ -31,7 +31,6 @@ test25-agent-telegram
 test28-pr-review-room
 test31-claude-code-cli-resume
 test313-test-all-v3-fixtures
-test34-playwright-discovery
 test383-thinking-only-fallback
 test384-opencode-local-package-e2e
 test386-opencode-agent-node-gate
