@@ -1,0 +1,53 @@
+# Registration Report — tests/test18-error-paths (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4546
+Base b52d72421ecdcc0fcd2015dc6bd9d7b3aca0ff3d
+PR head verified in full-qa 1e791068da4c55874194a16872467fa03379e0a3
+Orphan baseline in docs/test-suite-orphan-baseline.txt  23 -> 22
+Only test18-error-paths was removed. No product code, shared helper or exemption changed.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51585078823 · Job ID 159436560399
+- https://github.com/sleep2agi/agent-network/actions/runs/51585078823/job/159436560399
+- `CLI and auth error paths with live mutations (Docker)` completed / success at 2026-12-24T12:34:05Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test18-error-paths`
+- `source_commit=05b7ec685891cf541723f16254375618e6a94e4f` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=0cc092322ba91088d21d09af2328794e6ccbe0aa` matches the PR head, test merge and local image.
+- This job reported `RESULT: PASS (10 cases, 5/5 mutations, restored green)`.
+
+The result above covers the test18 job. In the temporary matrix, test292 separately failed checks for the legacy rename command and process inspection in test4-base. Those inputs are unchanged from the base.
+https://github.com/sleep2agi/agent-network/actions/runs/51585078823/job/159436559797
+
+## Original Error Paths
+- `PASS 01 offline register rc=1 with recovery hints, no credentials`
+- `PASS 02 login without init rc=1 with setup hint, no config`
+- `PASS 03 wrong password HTTP 401 and rc=1, no new session`
+- `PASS 04 duplicate user HTTP 400 and rc=1, original login intact`
+- `PASS 05 duplicate node rc=1, config and registration intact`
+- `PASS 06 no-force preview rc=0 preserved ID, missing rc=1, confirmed delete worked`
+- `PASS 07 missing node rc=1, no registration or node directory`
+- `PASS 08 invalid credential HTTP 401 and rc=1, existing user still valid`
+- `PASS 09 empty password HTTP 400 and rc=1, no account`
+- `PASS 10 overlong username HTTP 400 and rc=1, no account`
+
+The existing-target delete preview returns 0 on the base CLI. The test requires both confirmation lines, the original network ID and unchanged state. Deleting a missing target must return 1. A confirmed delete must remove the disposable network. All CLI errors require exit 1 and the specific diagnostic. API denials must return the expected status and error without issuing credentials or exposing an identity.
+
+## Live Mutation Results
+- `WITNESSED-RED: password - /api/auth/login expected HTTP 401, got 200`
+- `WITNESSED-RED: register-rc - register expected rc=1, got 0`
+- `WITNESSED-RED: force - unconfirmed delete changed network`
+- `WITNESSED-RED: token-rc - login expected rc=1, got 0`
+- `WITNESSED-RED: username - /api/auth/register expected HTTP 400, got 200`
+
+The mutations invert password verification, turn two CLI rejections into false success exits, reverse the force guard and relax the username limit. Each changes exactly one line in a private copy. The driver must return 1 with the expected passing prefix and exact failing assertion. Restore each file from the read-only image and compare its bytes. The final clean replay must reproduce the original ten-case log byte for byte.
+
+## Local Verification and Repository Checks
+- Both local Docker runs used `--init --network none --cpus=2`. The second added UID/GID 1001, a read-only root and writable /tmp as in CI. Their logs matched and the remote job produced the same ten results and five witnesses.
+- An invalid commit, a mismatched runner blob and changed runner bytes each returned 1 before startup. A no-op edit and an unrelated failure each returned 1 with no mutation credit and no remaining sandbox.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 338 -> 339 registered, 22 exempt, `orphans=22 baseline=22 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 55 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 repository checks passed, including workflow structure, path coverage, image and installer pins, shell exit capture, documentation checks and live-token detection.
+- The scoped check-mutation-pins.py scan resolved all five anchors, each matching one line. The separate repository-wide scan returned 1 on both revisions with the same 7 stale and 9 unchecked entries elsewhere.
+
+## Isolation
+Bun 1.3.14 is pinned by digest. Server and CLI dependencies install from frozen locks during the build. The runner checks its provenance before creating a private directory under /tmp. Each phase uses a fresh home, project, uploads directory and SQLite database. The driver polls /health and reaps the Hub before returning. The EXIT trap removes the sandbox. Local test images and their private build records were removed.

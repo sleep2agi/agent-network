@@ -90,6 +90,7 @@ on:
       - 'tests/test313-test-all-v3-fixtures/**'
       - 'tests/docker-e2e-networks.sh'
       - 'tests/docker-config-priority.sh'
+      - 'tests/test18-error-paths/**'
       - 'tests/test616-feishu-docker-bootstrap/**'
       - 'docker/feishu/**'
       - 'tests/qa-runtime-readiness/**'
@@ -1172,6 +1173,26 @@ jobs:
 
       - name: Run qa-test313-test-all-v3-fixtures
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=256m,mode=1777 anet-qa-test313-test-all-v3-fixtures
+
+  qa-test18-error-paths:
+    name: CLI and auth error paths with live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test18-error-paths"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test18-error-paths
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test18-error-paths/run.sh)" \
+            -t anet-qa-test18-error-paths \
+            -f tests/test18-error-paths/Dockerfile .
+
+      - name: Run qa-test18-error-paths
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test18-error-paths
 
   qa-test616-feishu-docker-bootstrap:
     name: Feishu Docker bootstrap and live mutations (Docker)
