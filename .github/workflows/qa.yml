@@ -97,6 +97,7 @@ on:
       - 'tests/test-rfc029-pr3-preset/**'
       - 'tests/test-rfc029-pr1-registration/**'
       - 'tests/test15-telegram-mock/**'
+      - 'tests/test24-codex-commander/**'
       - 'tests/test386-opencode-agent-node-gate/**'
       - 'tests/test535-codex-copresence-docs/**'
       - 'README.md'
@@ -1325,6 +1326,26 @@ jobs:
 
       - name: Run qa-test15-telegram-mock
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test15-telegram-mock
+
+  qa-test24-codex-commander:
+    name: Codex commander, two-worker delivery and live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test24-codex-commander"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test24-codex-commander
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test24-codex-commander/run.sh)" \
+            -t anet-qa-test24-codex-commander \
+            -f tests/test24-codex-commander/Dockerfile .
+
+      - name: Run qa-test24-codex-commander
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test24-codex-commander
 
   qa-test386-opencode-agent-node-gate:
     name: OpenCode agent-node pairing, launch isolation and live mutations (Docker)
