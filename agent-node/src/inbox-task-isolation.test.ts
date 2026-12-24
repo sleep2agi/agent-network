@@ -339,8 +339,12 @@ describe("#6774 cli.ts wiring contract", () => {
     expect(cli).not.toContain('if (msgType === "reply" && from === ALIAS)');
   });
 
-  test("cli.ts wires fetchInboxWithTaskIsolation into getInbox while preserving informational lane", () => {
+  test("cli.ts wires fetchInboxWithTaskIsolation into getInboxForWorkDrain while preserving getInbox for #1163 and informational lane", () => {
+    expect(cli).toContain("const getInboxForWorkDrain = async () =>");
     expect(cli).toContain("fetchInboxWithTaskIsolation<OpenCodeInboxMessage & InboxObservation>({");
-    expect(cli).toContain("await getInbox({ isolateTasks: false })");
+    expect(cli).toContain("const messages = await getInboxForWorkDrain();");
+    expect(cli).toContain("const messages: OpenCodeInboxMessage[] = await getInbox();");
+    // Preserve #1163 single `human_first: true` request anchor in cli.ts
+    expect(cli.split("human_first: true").length).toBe(2);
   });
 });

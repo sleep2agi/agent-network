@@ -3570,23 +3570,15 @@ function markClaudeLoginDead(): void {
 }
 let warnedLegacyHumanInbox = false;
 const heldCodexRows = new ProtectedRedeliveries();
-const getInbox = async (opts?: { isolateTasks?: boolean }) => {
+const getInbox = async () => {
   const alias = await liveAlias();
   const limit = RUNTIME === "codex-app-server" ? heldCodexRows.limit() : 20;
-  const fetched = await fetchInboxWithTaskIsolation<OpenCodeInboxMessage & InboxObservation>({
-    alias,
-    limit,
-    isolateTasks: opts?.isolateTasks !== false,
-    fetchPage: (params) => callCommHub("get_inbox", params),
-    isSteerMessage: wantsSteer,
-    onWarn: (message) => warn(`[inbox-isolation] ${message}`),
-  });
-  const result = fetched.primaryResult;
+  const result = await callCommHub("get_inbox", { alias, limit, human_first: true });
   if (result?.human_inbox?.version !== 1 && !warnedLegacyHumanInbox) {
     warnedLegacyHumanInbox = true;
     warn("Hub lacks full-depth human inbox capability; using its legacy first-page ordering. Upgrade the Hub in its normal maintenance window.");
   }
-  const rows: (OpenCodeInboxMessage & InboxObservation)[] = fetched.rows;
+  const rows: (OpenCodeInboxMessage & InboxObservation)[] = result?.messages || [];
   if (!inboxRecovery) return heldCodexRows.ready(rows);
   const pending = inboxRecovery.pending(rows);
   debug(`inbox poll: ${pending.length} messages`);
@@ -3610,6 +3602,31 @@ const ackMessage = async (id: string) => {
     inboxRecovery?.acknowledged(id);
     return { ok: true, already_acked: true };
   }
+};
+
+// #6774 — Work-drain inbox fetch with client-side task isolation so 20+ unacked
+// `reply`/`message` rows can never starve `task`/`broadcast` rows (compatible
+// with legacy Hubs while keeping `getInbox` self-contained for #1163).
+const getInboxForWorkDrain = async () => {
+  const alias = await liveAlias();
+  const limit = RUNTIME === "codex-app-server" ? heldCodexRows.limit() : 20;
+  const fetched = await fetchInboxWithTaskIsolation<OpenCodeInboxMessage & InboxObservation>({
+    alias,
+    limit,
+    fetchPage: (params) => callCommHub("get_inbox", params),
+    isSteerMessage: wantsSteer,
+    onWarn: (message) => warn(`[inbox-isolation] ${message}`),
+  });
+  const result = fetched.primaryResult;
+  if (result?.human_inbox?.version !== 1 && !warnedLegacyHumanInbox) {
+    warnedLegacyHumanInbox = true;
+    warn("Hub lacks full-depth human inbox capability; using its legacy first-page ordering. Upgrade the Hub in its normal maintenance window.");
+  }
+  const rows: (OpenCodeInboxMessage & InboxObservation)[] = fetched.rows;
+  if (!inboxRecovery) return heldCodexRows.ready(rows);
+  const pending = inboxRecovery.pending(rows);
+  debug(`inbox poll: ${pending.length} messages`);
+  return pending;
 };
 
 // #168 RC-B1 + RC-B2 + RC-C fix: structured sendReply.
@@ -9554,7 +9571,7 @@ async function processInbox() {
     debug("skip inbox fetch: another copy of this node holds the Hub stream (#507)");
     return;
   }
-  const messages = await getInbox();
+  const messages = await getInboxForWorkDrain();
   if (sseSupersede.inboxSuspended) return;
   if (RUNTIME === "opencode" && opencodeMode === "copresence"
     && messages.some((msg: OpenCodeInboxMessage) => msg.type === "message")) {
@@ -10025,7 +10042,7 @@ async function processOpencodeCopresenceMessages() {
   if (RUNTIME !== "opencode" || opencodeMode !== "copresence") return;
   if (sseSupersede.inboxSuspended) return;  // #507 — see processInbox
 
-  const messages: OpenCodeInboxMessage[] = await getInbox({ isolateTasks: false });
+  const messages: OpenCodeInboxMessage[] = await getInbox();
   if (sseSupersede.inboxSuspended) return;
   const pendingInformationalIds = new Set(
     messages.filter((msg) => (msg.type || "task") === "message").map((msg) => msg.id),

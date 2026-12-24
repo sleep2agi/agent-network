@@ -2886,7 +2886,7 @@
   "agent-node/src/inbox-skip-log.test.ts::formatInboxSkipLog::the formatter has no message-content input": 1,
   "agent-node/src/inbox-task-isolation.test.ts::#6774 cli.ts wiring contract::cli.ts computes HAS_CHANNEL_BRIDGE_CONSUMER from active local bridges and externalChannels": 1,
   "agent-node/src/inbox-task-isolation.test.ts::#6774 cli.ts wiring contract::cli.ts routes self replies through decideSelfReplyHandling and ACKs when no channel bridge is active": 1,
-  "agent-node/src/inbox-task-isolation.test.ts::#6774 cli.ts wiring contract::cli.ts wires fetchInboxWithTaskIsolation into getInbox while preserving informational lane": 1,
+  "agent-node/src/inbox-task-isolation.test.ts::#6774 cli.ts wiring contract::cli.ts wires fetchInboxWithTaskIsolation into getInboxForWorkDrain while preserving getInbox for #1163 and informational lane": 1,
   "agent-node/src/inbox-task-isolation.test.ts::#6774 fetchInboxWithTaskIsolation & 30+ non-task head-of-line anti-starvation::35+ unacked self replies with active external channel bridge: normal scheduled task executes immediately AND zero self replies are swallowed": 1,
   "agent-node/src/inbox-task-isolation.test.ts::#6774 fetchInboxWithTaskIsolation & 30+ non-task head-of-line anti-starvation::35+ unacked self reply + message backlog on Hub (types supported): normal scheduled task at #36 executes on pass 1 and backlog drains to 0 when channels=[]": 1,
   "agent-node/src/inbox-task-isolation.test.ts::#6774 fetchInboxWithTaskIsolation & 30+ non-task head-of-line anti-starvation::fast path: skips extra get_inbox call when single page is not truncated": 1,
@@ -13829,7 +13829,7 @@
   "agent-node/src/inbox-skip-log.test.ts::formatInboxSkipLog::the formatter has no message-content input",
   "agent-node/src/inbox-task-isolation.test.ts::#6774 cli.ts wiring contract::cli.ts computes HAS_CHANNEL_BRIDGE_CONSUMER from active local bridges and externalChannels",
   "agent-node/src/inbox-task-isolation.test.ts::#6774 cli.ts wiring contract::cli.ts routes self replies through decideSelfReplyHandling and ACKs when no channel bridge is active",
-  "agent-node/src/inbox-task-isolation.test.ts::#6774 cli.ts wiring contract::cli.ts wires fetchInboxWithTaskIsolation into getInbox while preserving informational lane",
+  "agent-node/src/inbox-task-isolation.test.ts::#6774 cli.ts wiring contract::cli.ts wires fetchInboxWithTaskIsolation into getInboxForWorkDrain while preserving getInbox for #1163 and informational lane",
   "agent-node/src/inbox-task-isolation.test.ts::#6774 fetchInboxWithTaskIsolation & 30+ non-task head-of-line anti-starvation::35+ unacked self replies with active external channel bridge: normal scheduled task executes immediately AND zero self replies are swallowed",
   "agent-node/src/inbox-task-isolation.test.ts::#6774 fetchInboxWithTaskIsolation & 30+ non-task head-of-line anti-starvation::35+ unacked self reply + message backlog on Hub (types supported): normal scheduled task at #36 executes on pass 1 and backlog drains to 0 when channels=[]",
   "agent-node/src/inbox-task-isolation.test.ts::#6774 fetchInboxWithTaskIsolation & 30+ non-task head-of-line anti-starvation::fast path: skips extra get_inbox call when single page is not truncated",
@@ -21886,7 +21886,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "b8ae9e0c59ce7cadd5cbee8f1045d72e32dbf345",
+  "commit": "99f918dc0a9d80e8fa9f21b823c90ab3208039bc",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
