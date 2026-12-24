@@ -1,0 +1,79 @@
+# Registration Report — tests/test-rfc029-pr3-preset (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4558
+Base facfedefa1d9bdc1a7971ac7ca308db45149702f
+PR head verified in full-qa cd5223283b60a6aa78db04ec44095dd1a164a4d4
+Orphan baseline in docs/test-suite-orphan-baseline.txt  19 -> 18
+Only test-rfc029-pr3-preset was removed from the orphan baseline. Product code, shared helpers, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Baseline reproduction
+On the base revision the ordinary offline runner passed 31 unit tests in two files and all nine S2–S5 checks. Under UID/GID 1001 with a read-only root it stopped at mkdir /report (exit 1). The old check for the OpenCode auth path also matched a source comment.
+
+The new runner keeps both unit files and the original nine expectations, extends the file and CLI checks and verifies actual Feishu Read and Glob decisions. All writes use private directories under /tmp.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51626136188 · Job ID 159573901055
+- https://github.com/sleep2agi/agent-network/actions/runs/51626136188/job/159573901055
+- `OpenCode preset permissions and pin refusal with live mutations (Docker)` completed / success at 2026-12-24T16:41:23Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test-rfc029-pr3-preset`
+- `source_commit=84eca5ab3aaec06f93c7ff785d7c6c5ece72b42e` is GitHub's test merge of facfedefa1d9bdc1a7971ac7ca308db45149702f and the PR head above.
+- `runsh_blob=b4c14c89a30a9246b166e1b6496b508497f6dfd2` matches the PR head, test merge and both local runs.
+- This job reported `RESULT: PASS (23 checks, 7/7 mutations, restored green)`.
+
+GitHub marked the target job successful and the overall run cancelled. The temporary full-qa label was removed at 2026-12-24T16:41:26Z. Cancellation of this PR run was requested at 2026-12-24T16:41:28Z. All 134 jobs in the pre-cancellation queue were cancelled.
+
+The following other jobs failed during the temporary run. Their suites are outside this change.
+- CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51626136188/job/159573899734)
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51626136188/job/159573900756)
+
+The unchanged test4-base job recorded 59 passes and 3 failures. The failing send_task, send_message and special-character checks reported alias_offline in both this run and PR #4556 job 159556122306.
+The unchanged test292 rename job again flagged legacy rename usage and process inspection in the test4-base Dockerfile. Both diagnostics matched PR #4556 job 159556122240.
+
+## Preset, policy and CLI checks
+- `PASS S1 31 tests in 2 files` (opencode-pin.test.ts and opencode-preset.test.ts)
+- `PASS S2 synthetic input resolved`
+- `PASS S2 auth.json exists`
+- `PASS S2 owner-only auth.json 0600`
+- `PASS S2 exact auth payload`
+- `PASS S2 owner-only opencode.json 0600`
+- `PASS S2 private directories 0700`
+- `PASS S2 preset identity without credentials`
+- `PASS S2 tools disabled`
+- `PASS S2 default permissions denied`
+- `PASS S2 no plugins or MCP servers`
+- `PASS S3 auth deny rule present`
+- `PASS S3 Read blocks auth.json`
+- `PASS S3 Glob blocks auth.json`
+- `PASS S3 ordinary file allowed`
+- `PASS S4 no npm for unvetted version`
+- `PASS S4 pin not created`
+- `PASS S4 unvetted exit 1`
+- `PASS S4 vetted-only diagnostic`
+- `PASS S4 vetted version reaches npm once`
+- `PASS S4 install failure reported`
+- `PASS S4 failed install preserves pin`
+- `PASS S5 denylist counts`
+- `PASS S5 existing read denials`
+
+The fixture calls the preset writers directly with a random per-run input. The CLI runs from source. The real Glob policy has a second guard for .anet paths. During development that guard masked a lost pattern check. Read and Glob must deny both the node auth path and the standard HOME auth path, and allow an ordinary file. For the approved version, the failing local npm shim must receive exactly one install request with the expected arguments. This makes the no-invocation assertion for the unapproved version observable.
+
+## Live mutation results
+- `WITNESSED-RED: mode - S2 owner-only auth.json 0600`
+- `WITNESSED-RED: payload - S2 exact auth payload`
+- `WITNESSED-RED: tools - S2 tools disabled`
+- `WITNESSED-RED: permissions - S2 default permissions denied`
+- `WITNESSED-RED: read - S3 Read blocks auth.json`
+- `WITNESSED-RED: glob - S3 Glob blocks auth.json`
+- `WITNESSED-RED: pin - S4 no npm for unvetted version`
+
+Each mutation changes one line in a temporary copy of opencode-preset.ts, feishu-tool-deny.ts or bin/cli.ts. Exit 1, the complete passing prefix and the named failing assertion must all match. Each file is restored from the image and compared. The final replay in a fresh sandbox must reproduce the positive log byte for byte.
+
+## Local Verification and Repository Checks
+- Both local Docker runs used `--init --network none --cpus=2`. The second added UID/GID 1001, a read-only root and a writable /tmp as in CI. Both logs matched byte for byte. The remote job produced the same 31 unit passes, 23 checks and seven witnesses.
+- A malformed source commit, an incorrect runner blob and altered runner bytes each returned 1 before startup. A no-op mutation and a wrong assertion each returned 1 with no mutation credit and no remaining sandbox.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 342 -> 343 registered, 22 exempt, `orphans=18 baseline=18 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 59 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 targeted repository checks passed, including workflow structure, paths, pins, shell exit capture, documentation and live-token checks. The scoped mutation scan resolved seven unique anchors. The separate repository-wide scan returned 1 on both revisions with the same 7 stale and 9 unchecked entries elsewhere.
+
+## Isolation
+The image pins Bun 1.3.14 by digest and installs only the CLI dependencies at build time with a frozen lockfile and lifecycle scripts disabled. The mock npm executable is part of the image. Each case has a fresh HOME, TMPDIR and an empty inherited environment apart from explicit test paths. The exit trap removes the sandbox. No external service, provider credentials or host mounts are needed. Task images and private build records were removed locally.

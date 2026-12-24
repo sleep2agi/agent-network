@@ -120,6 +120,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test20-cli-ux": {"test20-cli-ux"},
     "qa-test383-thinking-only-fallback": {"test383-thinking-only-fallback"},
     "qa-test-rfc029-pr2-acp-shim": {"test-rfc029-pr2-acp-shim"},
+    "qa-test-rfc029-pr3-preset": {"test-rfc029-pr3-preset"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},

@@ -1,28 +1,24 @@
-# RFC-029 PR③ — preset materialization + upgrade-pin smoke.
-#
-# End-to-end docker: bun runs the branch source `anet node create`
-# with runtime=opencode-cli + preset=anthropic + ANTHROPIC_API_KEY
-# env set. Asserts auth.json + opencode.json land under the node
-# HOME with mode 0o600.
-#
-# Also verifies `anet opencode upgrade-pin <version>` refuses to
-# write the pin when the version's smoke fails (we point at a
-# nonexistent binary path via a shim that will exit non-zero).
+# RFC-029 PR3. The pin tests also check the runtime's source for version parity.
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4
+WORKDIR /workspace
+COPY contracts ./contracts
+COPY server/src/contracts ./server/src/contracts
+COPY agent-network/package.json agent-network/package-lock.json ./agent-network/
+RUN cd agent-network && bun install --frozen-lockfile --ignore-scripts
 
-FROM oven/bun:1.3.1
+# Never install a package at test time. Record argv and fail even on a vetted pin.
+RUN mkdir -p /opt/mock-bin && cat > /opt/mock-bin/npm <<'SH'
+#!/bin/sh
+printf '%s\n' "$@" >> "$HOME/npm-called"
+exit 91
+SH
+RUN chmod 0755 /opt/mock-bin/npm
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash curl jq ca-certificates procps sqlite3 nodejs npm \
-      python3 make g++ && \
-    rm -rf /var/lib/apt/lists/*
-
-WORKDIR /repo
-COPY . .
-WORKDIR /repo/agent-network
-RUN bun install --silent
-WORKDIR /repo/agent-node
-RUN bun install --silent
-
-WORKDIR /repo
-RUN chmod +x /repo/tests/test-rfc029-pr3-preset/run.sh
-CMD ["bash", "/repo/tests/test-rfc029-pr3-preset/run.sh"]
+COPY agent-network ./agent-network
+COPY agent-node/src ./agent-node/src
+COPY tests/lib ./tests/lib
+COPY tests/test-rfc029-pr3-preset ./tests/test-rfc029-pr3-preset
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
+ENTRYPOINT ["bash", "/workspace/tests/test-rfc029-pr3-preset/run.sh"]
