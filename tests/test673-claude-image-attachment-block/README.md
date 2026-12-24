@@ -15,48 +15,47 @@ A commhub task with `meta.attachments=[{type:"file",file_id,mime:"image/png"}]`
 drives the real `agent-node/src/cli.ts` path end to end:
 
 ```
-SSE task  →  extractImagePaths()  →  hub GET /api/files/<id>  (#222 download)
-          →  processTask → think → processWithClaude(task, from, images)  (dispatch)
+SSE task  →  resolveRuntimeAttachments()  →  authenticated Hub download (#222)
+          →  processTask → think → processWithClaude(task, from, images, evidence)
           →  prompt = AsyncIterable<SDKUserMessage> with an image block      (#259 Y)
              { type:"image", source:{ type:"base64", media_type, data } }
           →  claude-agent-sdk query({ prompt })  ← asserted to carry the block
 ```
 
 `query` is stubbed via `bun --preload sdk-stub-preload.ts` (bun `mock.module`)
-so no vendor key or native binary is needed. The stub records the *actual*
-prompt `query()` received; the test asserts the image block's base64 equals the
-uploaded PNG bytes, and that a text block accompanies it. It also proves the
-two narrow sides of the contract: a text-only task still reaches `query()` as
-a string prompt, and a profile with `modelImageCapable=false` structurally
-cannot emit an image block.
+so no vendor key or native binary is needed. Each turn uses a fresh V3
+node identity and must reach `replied` on the Hub. For image tasks the test
+compares the node's cached PNG with the upload before checking the captured
+prompt. The enabled case also checks the exact base64, decoded bytes, media type
+and accompanying text block. Both a text-only task and an image sent to a
+profile with `modelImageCapable=false` must produce a string containing the
+original task marker and zero image blocks.
 
 ## Witnessed-red mutation
 
 Two exact-anchor, byte-changing mutations are exercised:
 
 1. the dispatch drops `images` while preserving the newer task-evidence
-   argument; the turn still runs, but the capture becomes a plain string;
-2. the `modelImageCapable` condition is removed; an unverified profile then
+   argument. The captured prompt becomes a plain string.
+2. the `modelImageCapable` condition is removed. An unverified profile then
    receives an image block and the negative contract turns red.
 
-`cli.ts` is restored after each mutation.
+Each mutation runs against a disposable source copy. The original bytes are
+restored and compared after each mutation. A timeout, a missing capture or
+a failed download fails the suite.
 
 ## Run
 
-Docker (exact-SHA):
+Build from the committed checkout and run with only container loopback enabled.
 
-```
-docker build -f tests/test673-claude-image-attachment-block/Dockerfile \
-  --build-arg TEST673_SOURCE_COMMIT=$(git rev-parse HEAD) -t test673 .
-docker run --rm test673
-```
-
-Host (isolated hub + tmp DB, cleans up):
-
-```
-REPO=$(pwd) TEST673_SOURCE_COMMIT=$(git rev-parse HEAD) \
-  bash tests/test673-claude-image-attachment-block/run.sh
+```sh
+suite=tests/test673-claude-image-attachment-block
+git archive HEAD -- "$suite" tests/lib server agent-node contracts | \
+  docker build -f "$suite/Dockerfile" \
+    --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
+    --build-arg RUNSH_BLOB="$(git rev-parse "HEAD:$suite/run.sh")" -t test673 -
+docker run --rm --init --network none --cpus=2 test673
 ```
 
-The exact PASS count is printed by `run.sh`; acceptance is `FAIL=0` plus both
-witnessed-red phases reaching their intended behavior violation.
+Expect `green=3/3`, two distinct `WITNESSED-RED` lines, `mutation_red=2/2` and
+`RESULT: PASS` with exit code 0.
