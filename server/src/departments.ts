@@ -12,6 +12,7 @@
 
 import { db, logAudit } from "./db.js";
 import { deleteDepartmentGrants, deleteDepartmentGrantsForNetwork } from "./department-heads.js";
+import { deleteOrgGoal, deleteOrgGoalsForNetwork } from "./org-goals.js";
 import { deleteChatGroupsForNetwork, groupTx, removeMemberFromChatGroups, syncDepartmentGroups, unlinkDepartmentGroup } from "./department-groups.js";
 
 // auth.ts 的 removeNetworkMember 从这里拿(auth.ts 只 import departments.js 一行,文档钉着它的行号)。
@@ -269,6 +270,7 @@ export function deleteDepartment(networkId: string, id: string): Ok<{ deleted: s
   groupTx(() => {
     db.run("DELETE FROM network_departments WHERE network_id = ?1 AND department_id = ?2", [networkId, id]);
     deleteDepartmentGrants(networkId, id);
+    deleteOrgGoal(networkId, id);
     // RFC-042:部门群解除关联(群和成员、以后的聊天记录都留着),不删。
     unlinkDepartmentGroup(networkId, id);
     // 删掉的部门的负责人可能还在上级部门群的 roster 里(负责人不必在本部门):对账一次。解除关联的群不再对账。
@@ -310,6 +312,7 @@ export function setAgentDepartment(
 export function deleteDepartmentsForNetwork(networkId: string): void {
   db.run("DELETE FROM network_departments WHERE network_id = ?1", [networkId]);
   deleteDepartmentGrantsForNetwork(networkId);
+  deleteOrgGoalsForNetwork(networkId);
   deleteChatGroupsForNetwork(networkId); // RFC-042:网络没了,群一起删
 }
 
