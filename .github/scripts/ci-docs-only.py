@@ -117,6 +117,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test16-channel-plugin": {"test16-channel-plugin"},
     "qa-test313-test-all-v3-fixtures": {"test313-test-all-v3-fixtures"},
     "qa-test18-error-paths": {"test18-error-paths"},
+    "qa-test20-cli-ux": {"test20-cli-ux"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},

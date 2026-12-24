@@ -91,6 +91,7 @@ on:
       - 'tests/docker-e2e-networks.sh'
       - 'tests/docker-config-priority.sh'
       - 'tests/test18-error-paths/**'
+      - 'tests/test20-cli-ux/**'
       - 'tests/test616-feishu-docker-bootstrap/**'
       - 'docker/feishu/**'
       - 'tests/qa-runtime-readiness/**'
@@ -1193,6 +1194,26 @@ jobs:
 
       - name: Run qa-test18-error-paths
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test18-error-paths
+
+  qa-test20-cli-ux:
+    name: CLI identity and token lifecycle with live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test20-cli-ux"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test20-cli-ux
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test20-cli-ux/run.sh)" \
+            -t anet-qa-test20-cli-ux \
+            -f tests/test20-cli-ux/Dockerfile .
+
+      - name: Run qa-test20-cli-ux
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test20-cli-ux
 
   qa-test616-feishu-docker-bootstrap:
     name: Feishu Docker bootstrap and live mutations (Docker)
