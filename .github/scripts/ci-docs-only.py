@@ -106,6 +106,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test4-base": {"test4-base"},
     "qa-test2-collab": {"test2-collab"},
     "qa-test520-task-runtime-evidence": {"test520-task-runtime-evidence"},
+    "qa-test650-anet-attach": {"test650-anet-attach"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},
