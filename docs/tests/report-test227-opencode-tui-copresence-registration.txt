@@ -1,0 +1,100 @@
+# Registration Report — tests/test227-opencode-tui-copresence (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4568
+Base 96c5db688d09b440feb58ab352b8a93d4f81ebbc
+PR head verified in full-qa c559d09f251394e4768593187d890a15be886de0
+Orphan baseline in docs/test-suite-orphan-baseline.txt  11 -> 10
+
+Only test227-opencode-tui-copresence left the list. The full QA job, path trigger and docs-only classifier name the same suite. Product code, release files, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51670706907 · Job ID 159722408920
+- https://github.com/sleep2agi/agent-network/actions/runs/51670706907/job/159722408920
+- `OpenCode native TUI, MCP delivery and lifecycle mutations (Docker)` completed / success at 2026-12-24T21:39:54Z.
+- `source_commit=4a6097f0421c6781dfedbc679d0f5535fc97b845` is the GitHub test merge of the base and PR head above.
+- `runsh_blob=8e2b7b6c1d08e48c4a3dff2fe9b86efb7ebd7932` matches the runner at both commits and in both local runs.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 --tmpfs /run/user/1001:rw,exec,nosuid,nodev,size=128m,uid=1001,gid=1001,mode=0700 anet-qa-test227-opencode-tui-copresence`
+- `RESULT: PASS (5 unit files, 35 checks, 10/10 mutations, restored green)`
+
+GitHub superseded the first run (51670473529) on the same PR and head while its target was queued. Only the successful job above supplies the test evidence.
+
+After the target passed, the temporary full-qa label was removed at 2026-12-24T21:39:56Z. Cancellation was requested only for run 51670706907 at 2026-12-24T21:39:58Z. GitHub cancelled all 123 jobs still queued in the snapshot. The overall run is marked cancelled.
+
+Other jobs that failed separately in the temporary run
+- CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51670706907/job/159722408601)
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51670706907/job/159722408846)
+Both test292 failure messages match https://github.com/sleep2agi/agent-network/actions/runs/51665157024/job/159703827085. The checks flag legacy rename syntax and missing process inspection support in the test4-base image. The rename job definition and fixtures are unchanged.
+The test4-base job reported 59 passes and 3 failures. The same send_task, send_message and special-character cases reported alias_offline in https://github.com/sleep2agi/agent-network/actions/runs/51660300658/job/159687806082. Its job definition, fixture and product sources are unchanged.
+
+## What the suite verifies
+The original harness needed an upstream free model. This job runs OpenCode 1.18.34 and its official attach TUI in a private tmux socket with a real ANet runtime. Both the model and the CommHub MCP endpoint are independent loopback fixtures. The job makes no claim about the quality or availability of a public provider or a deployed Hub.
+
+The first launch uses the default V1 policy. It must drop the supplied custom provider, disable project discovery and shell tools, authenticate to MCP, and show an informational notice without dispatching a task. The second launch explicitly opts into custom tools in the disposable project, as in test894, solely to let the pinned package reach the local provider. The provider returns a tool call only if the real client offers the tool. OpenCode must carry out exactly one authenticated send_message to the requested alias and relay the per-run MCP receipt back to the provider.
+
+The 19 original checks are retained or strengthened. Both turns must match response-only text visible in the same live pane. The controller must stop its TUI, delete its private launcher and close its loopback listener. Mutating the tool map alone left delivery working under the final permission policy. Separate checks now cover both the generated tool declaration and actual delivery.
+
+## Original unit files on Bun with a real Node child
+- agent-node/src/runtime/opencode-copresence/runtime.test.ts — 41 passed
+- agent-node/src/runtime/opencode-copresence/inbox-wiring.test.ts — 8 passed
+- agent-node/src/runtime/inbox-drain-lane.test.ts — 7 passed
+- agent-node/src/util/single-flight.test.ts — 2 passed
+- agent-network/src/opencode-copresence-cli.test.ts — 13 passed
+
+## Target job checks
+- PASS safe discovery
+- PASS safe config
+- PASS private launcher
+- PASS safe attach
+- PASS safe TUI
+- PASS safe MCP authentication
+- PASS safe notice
+- PASS safe launcher removed
+- PASS safe close
+- PASS MCP tool declaration
+- PASS loopback
+- PASS session
+- PASS unauthenticated health
+- PASS launcher mode
+- PASS official attach
+- PASS launcher tracing
+- PASS TUI alive
+- PASS TUI ready
+- PASS notice visible
+- PASS TUI after notice
+- PASS MCP authentication
+- PASS outbound delivery
+- PASS outbound receipt
+- PASS first reply
+- PASS notice isolated
+- PASS first reply rendered
+- PASS TUI after first
+- PASS second reply
+- PASS second reply rendered
+- PASS TUI after second
+- PASS runtime after second
+- PASS turn sequence
+- PASS runtime stopped
+- PASS launcher removed
+- PASS TUI stopped
+
+## Live mutations
+- WITNESSED-RED: discovery - safe discovery
+- WITNESSED-RED: policy - safe config
+- WITNESSED-RED: mode - private launcher
+- WITNESSED-RED: session - safe attach
+- WITNESSED-RED: auth - safe MCP authentication
+- WITNESSED-RED: notice - safe notice
+- WITNESSED-RED: cleanup - safe launcher removed
+- WITNESSED-RED: declaration - MCP tool declaration
+- WITNESSED-RED: delivery - outbound delivery
+- WITNESSED-RED: receipt - outbound receipt
+
+Each mutant changes exactly one line of a private copy of agent-node/src/runtime/opencode-acp/child-env.ts or agent-node/src/runtime/opencode-copresence/runtime.ts. A fresh OpenCode session must reproduce the passing prefix and fail with exactly the expected assertion and exit code 1. The runner restores and compares the source bytes after each witness, then replays the full scenario and compares the positive and restored logs.
+
+## Local evidence
+- Both ordinary and read-only UID/GID 1001 containers ran with `--init --network none`. They produced identical logs and matched the remote check and mutation sequence. The five original unit files passed 71 tests with zero skips. All 19 original end-to-end checks remain in order within the 35 passing checks.
+- Wrong source ID, wrong blob and changed script bytes each failed before setup. Separate negative controls rejected a missing edit, a two-line edit and a mismatched failure reason without awarding a witness.
+- Registration selftests passed 11/11. Registered suites increased from 350 to 351 of 383 with 22 exemptions and `orphans=10 baseline=10 new=0`.
+- Classifier selftests passed 45/45. The verifier found 66 skippable jobs and 3 matrix jobs. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted repository checks passed. All 10 mutation anchors matched exactly once. The suite scan found zero unchecked anchors. The separate full-tree scan counted 880 -> 890 distinct anchors and exited 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+- Local images and task-specific build records were removed.
