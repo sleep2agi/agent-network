@@ -12,7 +12,6 @@
 # 0 个有 NOT-IN-CI.md，164 个是孤儿。
 # 口径与 #861 一致，便于两边数字直接对比。
 
-test-rfc029-pr1-registration
 test-rfc029-pr4-kernel-live
 test15-telegram-mock
 test19-real-collab

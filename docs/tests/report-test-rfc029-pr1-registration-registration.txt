@@ -1,0 +1,84 @@
+# Registration Report — tests/test-rfc029-pr1-registration (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4560
+Base f902eb9d5c35cc315fd87ec3322ecebb8b43c539
+PR head verified in full-qa 485ebb083d0c0a5d5ea02434737692d2d2238938
+Orphan baseline in docs/test-suite-orphan-baseline.txt  18 -> 17
+Only test-rfc029-pr1-registration was removed from the orphan list. Product code, shared helpers, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Baseline reproduction
+In an ordinary network-isolated container the original runner passed all 32 runtime normalization tests, the wizard choice, missing-pin and unknown-runtime checks. It tried to install OpenCode at runtime, could not find the executable and failed the startup check (exit 1). Under UID/GID 1001 with a read-only root, mkdir /report failed first (exit 1).
+
+The old runner searched for "runtime: opencode-cli" without checking a live Hub session. The current CLI reports "runtime: opencode (input: opencode-cli)". The checks below cover the internal runtime, original input and canonical API value for each node.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51632523560 · Job ID 159595281973
+- https://github.com/sleep2agi/agent-network/actions/runs/51632523560/job/159595281973
+- `OpenCode runtime registration and launch guards with live mutations (Docker)` completed / success at 2026-12-24T17:22:11Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=192m,mode=1777 --tmpfs /run/user/1001:rw,nosuid,nodev,size=16m,mode=0700,uid=1001,gid=1001 anet-qa-test-rfc029-pr1-registration`
+- `source_commit=a2a906579b3201463d8c23c489fbc5bcd43e72ce` is GitHub's test merge of f902eb9d5c35cc315fd87ec3322ecebb8b43c539 and the PR head above.
+- `runsh_blob=bded9a7d8d2b74f5a353b12caf5d683775a63871` matches the PR head, test merge and both local runs.
+- This job reported `RESULT: PASS (24 checks, 9/9 mutations, restored green)`.
+
+GitHub marked the target job successful and the overall run cancelled. The temporary full-qa label was removed at 2026-12-24T17:22:14Z. Cancellation of this PR run was requested at 2026-12-24T17:22:16Z. All 128 jobs queued when cancellation was requested were cancelled.
+
+Two other jobs failed during the temporary run. Their suites and job definitions are unchanged.
+- CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51632523560/job/159595281409)
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51632523560/job/159595281506)
+
+The test4-base job recorded 59 passes and 3 failures. The failing send_task, send_message and special-character checks reported alias_offline in both this run and PR #4558 job 159573899734.
+The test292 rename job again flagged legacy rename usage and process inspection in the test4-base Dockerfile. Both diagnostics matched PR #4558 job 159573900756.
+
+## Runtime and lifecycle checks
+- `PASS S1 32 normalize-runtime unit tests`
+- `PASS S1 canonical runtime`
+- `PASS S1 short alias`
+- `PASS S2 wizard choice`
+- `PASS S2 usage lists runtime`
+- `PASS S3 missing binding rejected`
+- `PASS S3 absent from PATH`
+- `PASS S3 missing package refused`
+- `PASS S3 exact install hint`
+- `PASS S3 no launch artifacts`
+- `PASS S4 real binary version`
+- `PASS S4 local network created`
+- `PASS S4 direct runtime mapping`
+- `PASS S4 direct agent identity`
+- `PASS S4 direct Hub runtime`
+- `PASS S4 direct clean exit`
+- `PASS S4 direct offline`
+- `PASS S4 launched runtime mapping`
+- `PASS S4 launched agent identity`
+- `PASS S4 launched Hub runtime`
+- `PASS S4 supervised PID`
+- `PASS S4 launched clean exit`
+- `PASS S4 launched offline`
+- `PASS S5 unknown runtime rejected`
+- `PASS S5 no fallback artifacts`
+
+A real local Hub registers a fresh account and issues separate identities for the source CLI and the supervised node. Both paths must connect over SSE and reach idle for their own alias and node ID. Waiting for both is important because the first idle report can precede installation of the signal handlers. SIGTERM must give a clean exit and leave the matching session offline. The supervised path must also create and remove its PID file.
+
+The missing-binding and missing-binary cases require distinct diagnostic messages. An unrelated unknown runtime with no binding must fail closed even with HOME/.anet at mode 0775. No project MCP or PID file may remain after either refusal.
+
+## Live mutation results
+- `WITNESSED-RED: alias - S1 short alias`
+- `WITNESSED-RED: wizard - S2 wizard choice`
+- `WITNESSED-RED: binding - S3 missing binding rejected`
+- `WITNESSED-RED: hint - S3 exact install hint`
+- `WITNESSED-RED: identity - S4 direct agent identity`
+- `WITNESSED-RED: projection - S4 direct Hub runtime`
+- `WITNESSED-RED: shutdown - S4 direct offline`
+- `WITNESSED-RED: pid - S4 supervised PID`
+- `WITNESSED-RED: strict - S5 unknown runtime rejected`
+
+Each mutation changes one line in a temporary copy of the CLI, agent-node, runtime normalizer, pin helper or Hub runtime label source. Exit 1, the complete passing prefix and the named failing assertion must all match. Each file is restored from the image and compared. The final replay in a fresh sandbox must reproduce the positive log byte for byte.
+
+## Local Verification and Repository Checks
+- Both local Docker runs used `--init --network none --cpus=2`. The second added UID/GID 1001, a read-only root, writable /tmp and a private /run/user/1001 as in CI. Both logs matched byte for byte. The remote job produced the same 32 unit passes, 24 checks and nine witnesses.
+- A malformed source commit, an incorrect runner blob and altered runner bytes each returned 1 before startup. A no-op mutation and a wrong assertion each returned 1 with no mutation credit and no remaining sandbox.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 343 -> 344 registered, 22 exempt, `orphans=17 baseline=17 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 60 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 targeted repository checks passed, including workflow structure, paths, pins, shell exit capture, documentation and live-token checks. The scoped mutation scan resolved all nine anchors exactly once each. The global scan counts 824 distinct anchors, up from 816. The offline status anchor is shared with test14 and counted once. This separate scan returned 1 on both revisions with the same 7 stale and 9 unchecked entries elsewhere.
+
+## Isolation
+The base images for Node and Bun are pinned by digest. The build installs the real opencode-ai@1.18.34 into a separate prefix, installs project dependencies with frozen lockfiles and lifecycle scripts disabled and builds the paired agent-node from the checkout. The positive test adds the upstream prefix to PATH. The missing-binary case never sees it. Runtime containers use loopback only. Profiles, bindings, logs and the SQLite database use disposable storage. No external account, vendor inference, publication or host mounts are required. Local task images and private build records were removed.
