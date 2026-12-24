@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { compareDesktopVersions, resolveDesktopUpdate, selectDesktopRelease } from '../api/desktop-update-latest.mjs';
+import handler, {
+  DESKTOP_UPDATE_MIRROR_URL,
+  applyVerifiedMirrorUrls,
+  compareDesktopVersions,
+  resolveDesktopUpdate,
+  selectDesktopRelease,
+  selectUpdateRoute,
+} from '../api/desktop-update-latest.mjs';
 
 const release = (tag, { draft = false, asset = true } = {}) => ({
   tag_name: tag,
@@ -141,4 +148,122 @@ const vercelConfig = JSON.parse(fs.readFileSync(new URL('../vercel.json', import
 assert.match(handlerSource, /setHeader\('Cache-Control', 'no-store, max-age=0'\)/);
 assert.equal(vercelConfig.headers[0].headers[0].value, 'no-store, max-age=0');
 
-console.log('desktop updater dynamic route: 16 checks passed');
+// #6736: CN IP auto-routing to signature-verified ModelScope mirror & explicit query overrides
+assert.equal(selectUpdateRoute({ headers: { 'x-vercel-ip-country': 'CN' } }), 'mirror');
+assert.equal(selectUpdateRoute({ headers: { 'X-Vercel-IP-Country': 'cn' } }), 'mirror');
+assert.equal(selectUpdateRoute({ headers: { 'x-vercel-ip-country': 'US' } }), 'github');
+assert.equal(selectUpdateRoute({ headers: {} }), 'github');
+assert.equal(selectUpdateRoute({ url: '/desktop/update/latest.json?route=mirror', headers: { 'x-vercel-ip-country': 'US' } }), 'mirror');
+assert.equal(selectUpdateRoute({ url: '/desktop/update/latest.json?route=github', headers: { 'x-vercel-ip-country': 'CN' } }), 'github');
+assert.equal(selectUpdateRoute({ query: { route: 'mirror' }, headers: {} }), 'mirror');
+assert.equal(selectUpdateRoute({ query: { route: 'github' }, headers: { 'x-vercel-ip-country': 'CN' } }), 'github');
+
+const mirrorBase = publicManifest('0.2.33-3');
+const mirrorGood = {
+  version: '0.2.33-3',
+  platforms: {
+    'darwin-aarch64': { signature: 'mac', url: 'https://modelscope.cn/datasets/SmartFlowAI/agent-network-releases/resolve/master/desktop/latest/mac.tar.gz' },
+    'windows-x86_64': { signature: 'win', url: 'https://cdn.modelscope.cn/datasets/SmartFlowAI/agent-network-releases/resolve/master/desktop/latest/win.exe' },
+  },
+};
+
+// Lagging mirror version -> keep GitHub URLs untouched
+const lagging = applyVerifiedMirrorUrls(mirrorBase, { ...mirrorGood, version: '0.2.33-2' });
+assert.equal(lagging.route, 'github');
+assert.equal(lagging.manifest.platforms['darwin-aarch64'].url, mirrorBase.platforms['darwin-aarch64'].url);
+
+// Signature mismatch / untrusted host / HTTP scheme / filename mismatch -> reject replacement
+const badEntries = applyVerifiedMirrorUrls(mirrorBase, {
+  version: '0.2.33-3',
+  platforms: {
+    'darwin-aarch64': { signature: 'tampered', url: mirrorGood.platforms['darwin-aarch64'].url },
+    'windows-x86_64': { signature: 'win', url: 'https://evilmodelscope.cn/desktop/latest/win.exe' },
+  },
+});
+assert.equal(badEntries.route, 'github');
+assert.deepEqual(badEntries.manifest, mirrorBase);
+
+const badSchemeAndFilename = applyVerifiedMirrorUrls(mirrorBase, {
+  version: '0.2.33-3',
+  platforms: {
+    'darwin-aarch64': { signature: 'mac', url: 'http://modelscope.cn/desktop/latest/mac.tar.gz' },
+    'windows-x86_64': { signature: 'win', url: 'https://modelscope.cn/desktop/latest/other.exe' },
+  },
+});
+assert.equal(badSchemeAndFilename.route, 'github');
+assert.deepEqual(badSchemeAndFilename.manifest, mirrorBase);
+
+// Partial valid platform replaces only the verified platform and keeps GitHub on rejected platform
+const partialMirror = applyVerifiedMirrorUrls(mirrorBase, {
+  version: '0.2.33-3',
+  platforms: {
+    'darwin-aarch64': mirrorGood.platforms['darwin-aarch64'],
+    'windows-x86_64': { signature: 'wrong', url: mirrorGood.platforms['windows-x86_64'].url },
+  },
+});
+assert.equal(partialMirror.route, 'mirror');
+assert.equal(partialMirror.manifest.platforms['darwin-aarch64'].url, mirrorGood.platforms['darwin-aarch64'].url);
+assert.equal(partialMirror.manifest.platforms['windows-x86_64'].url, mirrorBase.platforms['windows-x86_64'].url);
+
+// Mirror HTTP 500 & timeout fall back cleanly to GitHub without throwing
+const mirror500Fetch = async (url) => {
+  if (url === DESKTOP_UPDATE_MIRROR_URL) return { ok: false, status: 500 };
+  return publicFetch(url);
+};
+const res500 = await resolveDesktopUpdate(mirror500Fetch, { routePreference: 'mirror' });
+assert.equal(res500.route, 'github');
+assert.equal(res500.manifest.platforms['darwin-aarch64'].url, mirrorBase.platforms['darwin-aarch64'].url);
+
+const mirrorTimeoutFetch = async (url) => {
+  if (url === DESKTOP_UPDATE_MIRROR_URL) return new Promise(() => {});
+  return publicFetch(url);
+};
+const resTimeout = await resolveDesktopUpdate(mirrorTimeoutFetch, { routePreference: 'mirror', mirrorTimeoutMs: 25 });
+assert.equal(resTimeout.route, 'github');
+assert.equal(resTimeout.manifest.platforms['darwin-aarch64'].url, mirrorBase.platforms['darwin-aarch64'].url);
+
+// Handler end-to-end assertions for Vary, X-Anet-Update-Route, Cache-Control, X-Anet-Update-Source
+const mockResponse = () => {
+  const headers = {};
+  let statusCode = 0;
+  let body = null;
+  return {
+    headers,
+    get statusCode() { return statusCode; },
+    get body() { return body; },
+    setHeader(name, value) { headers[name] = value; },
+    status(code) { statusCode = code; return this; },
+    json(payload) { body = payload; return this; },
+    end() { return this; },
+  };
+};
+const mirrorOkFetch = async (url) => (
+  url === DESKTOP_UPDATE_MIRROR_URL ? { ok: true, json: async () => mirrorGood } : publicFetch(url)
+);
+
+const cnRes = mockResponse();
+await handler({ method: 'GET', url: '/desktop/update/latest.json', headers: { 'x-vercel-ip-country': 'CN' } }, cnRes, mirrorOkFetch);
+assert.equal(cnRes.statusCode, 200);
+assert.equal(cnRes.headers['Cache-Control'], 'no-store, max-age=0');
+assert.equal(cnRes.headers.Vary, 'x-vercel-ip-country');
+assert.equal(cnRes.headers['X-Anet-Update-Source'], 'desktop-v0.2.33-3');
+assert.equal(cnRes.headers['X-Anet-Update-Route'], 'mirror');
+assert.equal(cnRes.body.platforms['darwin-aarch64'].url, mirrorGood.platforms['darwin-aarch64'].url);
+assert.equal(cnRes.body.platforms['windows-x86_64'].url, mirrorGood.platforms['windows-x86_64'].url);
+
+const usRes = mockResponse();
+await handler({ method: 'GET', url: '/desktop/update/latest.json', headers: { 'x-vercel-ip-country': 'US' } }, usRes, mirrorOkFetch);
+assert.equal(usRes.statusCode, 200);
+assert.equal(usRes.headers.Vary, 'x-vercel-ip-country');
+assert.equal(usRes.headers['X-Anet-Update-Route'], 'github');
+assert.equal(usRes.body.platforms['darwin-aarch64'].url, mirrorBase.platforms['darwin-aarch64'].url);
+
+const forceMirrorRes = mockResponse();
+await handler({ method: 'GET', url: '/desktop/update/latest.json?route=mirror', headers: { 'x-vercel-ip-country': 'US' } }, forceMirrorRes, mirrorOkFetch);
+assert.equal(forceMirrorRes.headers['X-Anet-Update-Route'], 'mirror');
+
+const forceGithubRes = mockResponse();
+await handler({ method: 'GET', url: '/desktop/update/latest.json?route=github', headers: { 'x-vercel-ip-country': 'CN' } }, forceGithubRes, mirrorOkFetch);
+assert.equal(forceGithubRes.headers['X-Anet-Update-Route'], 'github');
+
+console.log('desktop updater dynamic route: all checks passed');

@@ -1,5 +1,7 @@
 export const DESKTOP_RELEASES_URL = 'https://api.github.com/repos/sleep2agi/agent-network-app/releases?per_page=50';
 export const DESKTOP_UPDATE_FALLBACK_URL = 'https://www.anet.sh/desktop/update/fallback.json';
+export const DESKTOP_UPDATE_MIRROR_URL = 'https://modelscope.cn/datasets/SmartFlowAI/agent-network-releases/resolve/master/desktop/latest/latest.json';
+export const DESKTOP_UPDATE_MIRROR_TIMEOUT_MS = 2500;
 export const GITHUB_JSON_HEADERS = {
   Accept: 'application/vnd.github+json',
   'User-Agent': 'anet-desktop-updater',
@@ -116,7 +118,103 @@ const fetchJson = async (fetchImpl, url, headers = {}) => {
   return response.json();
 };
 
-export const resolveDesktopUpdate = async (fetchImpl = fetch) => {
+const fetchJsonWithTimeout = async (fetchImpl, url, headers = {}, timeoutMs = DESKTOP_UPDATE_MIRROR_TIMEOUT_MS) => {
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`${url} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    const response = await Promise.race([
+      fetchImpl(url, { headers, redirect: 'follow', signal: controller.signal }),
+      timeout,
+    ]);
+    if (!response.ok) throw new Error(`${url} returned ${response.status}`);
+    return await Promise.race([response.json(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const readHeader = (headers, name) => {
+  if (!headers) return '';
+  if (typeof headers.get === 'function') return String(headers.get(name) ?? '');
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return String(Array.isArray(v) ? v[0] ?? '' : v ?? '');
+  }
+  return '';
+};
+
+export const selectUpdateRoute = (request) => {
+  let rawRoute = request?.query?.route;
+  if (Array.isArray(rawRoute)) rawRoute = rawRoute[0];
+  if (!rawRoute && typeof request?.url === 'string') {
+    try {
+      rawRoute = new URL(request.url, 'https://www.anet.sh').searchParams.get('route');
+    } catch {}
+  }
+  const override = String(rawRoute ?? '').trim().toLowerCase();
+  if (override === 'mirror' || override === 'github') return override;
+  const country = readHeader(request?.headers, 'x-vercel-ip-country').trim().toUpperCase();
+  return country === 'CN' ? 'mirror' : 'github';
+};
+
+const urlFilename = (rawUrl) => {
+  if (typeof rawUrl !== 'string' || !rawUrl) return '';
+  try {
+    return new URL(rawUrl).pathname.split('/').pop() ?? '';
+  } catch {
+    return '';
+  }
+};
+
+const isValidModelScopeUrl = (rawUrl) => {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'modelscope.cn' || host.endsWith('.modelscope.cn');
+  } catch {
+    return false;
+  }
+};
+
+export const applyVerifiedMirrorUrls = (baseManifest, mirrorManifest) => {
+  if (!mirrorManifest || typeof mirrorManifest !== 'object'
+    || typeof baseManifest?.version !== 'string'
+    || mirrorManifest.version !== baseManifest.version) {
+    return { manifest: baseManifest, route: 'github' };
+  }
+  const mirrorPlatforms = mirrorManifest.platforms ?? {};
+  let switched = 0;
+  const platforms = Object.fromEntries(
+    Object.entries(baseManifest.platforms ?? {}).map(([key, baseEntry]) => {
+      const mirrorEntry = mirrorPlatforms[key];
+      const baseFile = urlFilename(baseEntry?.url);
+      if (
+        typeof baseEntry?.signature === 'string' && baseEntry.signature.length > 0
+        && mirrorEntry?.signature === baseEntry.signature
+        && isValidModelScopeUrl(mirrorEntry?.url)
+        && baseFile.length > 0 && urlFilename(mirrorEntry?.url) === baseFile
+      ) {
+        switched += 1;
+        return [key, { ...baseEntry, url: mirrorEntry.url }];
+      }
+      return [key, baseEntry];
+    }),
+  );
+  return switched > 0
+    ? { manifest: { ...baseManifest, platforms }, route: 'mirror' }
+    : { manifest: baseManifest, route: 'github' };
+};
+
+export const resolveDesktopUpdate = async (fetchImpl = fetch, options = {}) => {
+  let base;
   try {
     const releases = await fetchJson(fetchImpl, DESKTOP_RELEASES_URL, GITHUB_JSON_HEADERS);
     const selected = selectDesktopRelease(releases);
@@ -128,14 +226,27 @@ export const resolveDesktopUpdate = async (fetchImpl = fetch) => {
     if (!validManifest(manifest, selected.version.text, selected.release)) {
       throw new Error('release manifest does not match its tag, points at a missing asset, or carries no signed platform');
     }
-    return {
+    base = {
       manifest: useBrowserDownloadUrls(manifest, selected.release),
       source: selected.release.tag_name,
     };
   } catch (error) {
     const manifest = await fetchJson(fetchImpl, DESKTOP_UPDATE_FALLBACK_URL);
     if (!validManifest(manifest, manifest.version, { assets: Object.values(manifest.platforms ?? {}).map((entry) => ({ name: String(entry?.url ?? '').slice(String(entry?.url ?? '').lastIndexOf('/') + 1) })) })) throw error;
-    return { manifest: toTauriManifest(manifest), source: 'fallback' };
+    base = { manifest: toTauriManifest(manifest), source: 'fallback' };
+  }
+  if (options?.routePreference !== 'mirror') return { ...base, route: 'github' };
+  try {
+    const mirrorManifest = await fetchJsonWithTimeout(
+      fetchImpl,
+      DESKTOP_UPDATE_MIRROR_URL,
+      { Accept: 'application/json', 'User-Agent': 'anet-desktop-updater' },
+      options?.mirrorTimeoutMs ?? DESKTOP_UPDATE_MIRROR_TIMEOUT_MS,
+    );
+    const applied = applyVerifiedMirrorUrls(base.manifest, mirrorManifest);
+    return { manifest: applied.manifest, source: base.source, route: applied.route };
+  } catch {
+    return { ...base, route: 'github' };
   }
 };
 
@@ -151,24 +262,28 @@ const CORS_HEADERS = {
   'Access-Control-Max-Age': '600',
 };
 
-export default async function handler(request, response) {
+export default async function handler(request, response, fetchImpl = fetch) {
   for (const [name, value] of Object.entries(CORS_HEADERS)) response.setHeader(name, value);
   if (request?.method === 'OPTIONS') {
     response.status(204).end();
     return;
   }
   try {
-    const { manifest, source } = await resolveDesktopUpdate();
+    const routePreference = selectUpdateRoute(request);
+    const { manifest, source, route } = await resolveDesktopUpdate(fetchImpl, { routePreference });
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
     // Manual update checks must never reuse a manifest fetched before a new
     // release was published. A cached old manifest is indistinguishable from
     // "already up to date" to the Tauri updater.
     response.setHeader('Cache-Control', 'no-store, max-age=0');
+    response.setHeader('Vary', 'x-vercel-ip-country');
     response.setHeader('X-Anet-Update-Source', source);
+    response.setHeader('X-Anet-Update-Route', route);
     response.status(200).json(manifest);
   } catch (error) {
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
     response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('Vary', 'x-vercel-ip-country');
     response.status(503).json({ error: 'desktop_update_unavailable' });
   }
 }
