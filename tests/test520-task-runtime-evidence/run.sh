@@ -1,14 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT=/workspace
+unset COMMHUB_URL COMMHUB_TOKEN COMMHUB_NODE_ID COMMHUB_NETWORK_ID COMMHUB_ALIAS COMMHUB_AUTH_TOKEN ANET_HUB_URL
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${APP_ROOT:-/workspace}"
 NODE="$ROOT/agent-node"
-ARTIFACT_DIR=/artifacts
-mkdir -p "$ARTIFACT_DIR"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/test520-evidence.XXXXXX")"
+HOME="$WORK/home"
+ARTIFACT_DIR="${TEST520_ARTIFACT_DIR:-$WORK/artifacts}"
+mkdir -p "$HOME" "$ARTIFACT_DIR"
+chmod 700 "$HOME"
+export HOME
+
+ACTIVE_MUT_FILE=""
+ACTIVE_MUT_BACKUP=""
+
+cleanup() {
+  local rc=$?
+  if [[ -n "$ACTIVE_MUT_FILE" && -n "$ACTIVE_MUT_BACKUP" && -f "$ACTIVE_MUT_BACKUP" ]]; then
+    cp "$ACTIVE_MUT_BACKUP" "$ACTIVE_MUT_FILE" 2>/dev/null || true
+  fi
+  rm -rf "$WORK"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+sh "$SCRIPT_DIR/../lib/verify-l1-source.sh" \
+  "$SCRIPT_DIR/run.sh" \
+  "${SOURCE_COMMIT:-}" \
+  "${RUNSH_BLOB:-}" || exit 1
+
 REPORT="$ARTIFACT_DIR/report-test520-task-runtime-evidence.txt"
 exec > >(tee "$REPORT") 2>&1
 
-echo "source_commit=$TEST520_SOURCE_COMMIT"
 echo "layer=agent-node exact runtime evidence"
 
 cd "$NODE"
@@ -33,29 +59,35 @@ MUTATIONS=0
 expect_mutation_red() {
   local name=$1 file=$2 before=$3 after=$4 test_file=$5 pattern=${6:-}
   local backup
-  backup=$(mktemp)
+  backup="$(mktemp "$WORK/backup.XXXXXX")"
   cp "$file" "$backup"
+  ACTIVE_MUT_FILE="$file"
+  ACTIVE_MUT_BACKUP="$backup"
   bun "$ROOT/tests/test520-task-runtime-evidence/mutate.mjs" \
     "$file" "$before" "$after"
   if cmp -s "$file" "$backup"; then
     echo "MUTATION INVALID byte-identical: $name" >&2
     cp "$backup" "$file"
+    ACTIVE_MUT_FILE=""
+    ACTIVE_MUT_BACKUP=""
     rm -f "$backup"
     exit 1
   fi
   set +e
   if [[ -n "$pattern" ]]; then
-    bun test "$test_file" --test-name-pattern "$pattern" >/tmp/test520-mutation.log 2>&1
+    bun test "$test_file" --test-name-pattern "$pattern" >"$WORK/mutation.log" 2>&1
   else
-    bun test "$test_file" >/tmp/test520-mutation.log 2>&1
+    bun test "$test_file" >"$WORK/mutation.log" 2>&1
   fi
   local rc=$?
   set -e
   cp "$backup" "$file"
+  ACTIVE_MUT_FILE=""
+  ACTIVE_MUT_BACKUP=""
   rm -f "$backup"
   if [[ $rc -eq 0 ]]; then
     echo "MUTATION SURVIVED: $name" >&2
-    cat /tmp/test520-mutation.log >&2
+    cat "$WORK/mutation.log" >&2
     exit 1
   fi
   MUTATIONS=$((MUTATIONS + 1))
