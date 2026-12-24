@@ -1,10 +1,19 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
+// A direct invocation still runs the network audit. Only the deterministic
+// Docker gate explicitly selects --offline and makes no reachability claim.
+const mode = process.argv[2] ?? "--live";
+if (process.argv.length > 3 || !["--offline", "--live"].includes(mode)) {
+  throw new Error("usage: run.mjs [--offline|--live]");
+}
 const read = (path) => readFileSync(path, "utf8");
-const failures = [];
-const check = (condition, message) => {
-  if (!condition) failures.push(message);
+const check = (condition, label) => {
+  if (!condition) {
+    console.error("FAIL: " + label);
+    process.exit(1);
+  }
+  console.log("PASS " + label);
 };
 
 const pages = {
@@ -17,7 +26,7 @@ const pages = {
 for (const [name, text] of Object.entries(pages)) {
   // community.md absorbed ecosystem.md (docs slimming, 2026-09-25): 30 + the ecosystem table.
   const limit = name.includes("Intro") ? 70 : 40;
-  check(text.split("\n").length <= limit, `${name} exceeds ${limit} lines`);
+  check(text.trim() && text.split("\n").length <= limit, `${name} within ${limit} lines`);
 }
 
 const unsupportedClaims = [
@@ -43,35 +52,9 @@ const validateClaims = (documents) => {
   }
   return errors;
 };
+check(validateClaims(pages).length === 0, "no unsupported claims");
 const mutation = { ...pages, zhIntro: `${pages.zhIntro}\n企业级多 AI Agent\n` };
-check(validateClaims(mutation).length === 1, "witnessed-red claim mutation was not detected exactly once");
-check(validateClaims(pages).length === 0, `unsupported claim remains: ${validateClaims(pages).join("; ")}`);
-
-// The introduction links to the canonical install instructions instead of
-// maintaining a second copy of the npm command and runtime requirements.
-for (const [lang, prefix] of [["zh", ""], ["en", "/en"]]) {
-  const intro = pages[`${lang}Intro`];
-  const guide = `${prefix}/guide`;
-  const install = read(`docs-site/docs${guide}/install.md`);
-  const start = read(`docs-site/docs${guide}/getting-started.md`);
-  for (const [target, page, anchor] of [
-    ["install", install, "prerequisites"],
-    ["getting-started", start, "first-message"],
-  ]) {
-    check(intro.includes(`href="${guide}/${target}#${anchor}"`), `${lang}: missing shortcut to ${target}`);
-    check(page.includes(`{#${anchor}}`), `${lang}: missing destination #${anchor}`);
-  }
-  const command = "npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node";
-  check(install.includes(command) && !intro.includes(command), `${lang}: keep the install command in the install guide`);
-  check(/Node\.js[^\n]*≥ 22\.13/.test(install) && install.includes("`latest`"), `${lang}: missing Node.js minimum or stable channel`);
-  check(start.includes("127.0.0.1:9200") && start.includes(`${guide}/install`), `${lang}: missing local Hub address or install link`);
-}
-
-const config = read("docs-site/docs/.vitepress/config.ts");
-const zhSidebar = config.slice(config.indexOf("sidebar:"), config.indexOf("    en: {"));
-const enSidebar = config.slice(config.indexOf("sidebar:", config.indexOf("    en: {")), config.lastIndexOf("\n  themeConfig:"));
-check((zhSidebar.match(/link:/g) ?? []).length <= 30, "Chinese sidebar still has more than 30 links");
-check((enSidebar.match(/link:/g) ?? []).length <= 30, "English sidebar still has more than 30 links");
+check(validateClaims(mutation).length === 1, "one injected claim detected exactly once");
 
 const externalUrls = [
   "https://github.com/sleep2agi/agent-network",
@@ -80,33 +63,86 @@ const externalUrls = [
   "https://github.com/sleep2agi/agent-network/discussions",
   "https://github.com/sleep2agi/agent-network/issues",
 ];
-for (const url of externalUrls) {
-  try {
-    const response = await fetch(url, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(15_000),
-      headers: { "user-agent": "anet-doc-audit" },
-    });
-    check(response.ok, `${url} returned HTTP ${response.status}`);
-  } catch (error) {
-    failures.push(`${url} failed: ${error.message}`);
+const languages = [["zh", ""], ["en", "/en"]];
+const command = "npm install -g bun @sleep2agi/agent-network @sleep2agi/agent-node";
+const shortcuts = [["install", "prerequisites"], ["getting-started", "first-message"]];
+for (const [lang, prefix] of languages) {
+  const intro = pages[`${lang}Intro`];
+  const guide = `${prefix}/guide`;
+  const install = read(`docs-site/docs${guide}/install.md`);
+  const start = read(`docs-site/docs${guide}/getting-started.md`);
+  for (const [target, anchor] of shortcuts) {
+    const page = target === "install" ? install : start;
+    check(intro.includes(`href="${guide}/${target}#${anchor}"`), `${lang} shortcut to ${target}`);
+    check(page.includes(`{#${anchor}}`), `${lang} destination #${anchor}`);
   }
+  check(install.includes(command) && !intro.includes(command), `${lang} install command only in install guide`);
+  check(/Node\.js[^\n]*≥ 22\.13/.test(install) && install.includes("`latest`"), `${lang} Node minimum and stable channel`);
+  check(start.includes("127.0.0.1:9200") && start.includes(`${guide}/install`), `${lang} local Hub and install link`);
+  check(externalUrls.every(url => pages[`${lang}Community`].includes(`](${url})`)), `${lang} community destinations`);
 }
 
-if (failures.length) {
-  console.error(`FAIL (${failures.length})`);
-  for (const failure of failures) console.error(`- ${failure}`);
-  process.exit(1);
+const config = read("docs-site/docs/.vitepress/config.ts");
+const zh = config.indexOf("sidebar:");
+const locale = config.indexOf("    en: {");
+const en = config.indexOf("sidebar:", locale);
+const end = config.lastIndexOf("\n  themeConfig:");
+check(zh >= 0 && zh < locale && locale < en && en < end, "both sidebar sections present");
+for (const [lang, sidebar] of [["zh", config.slice(zh, locale)], ["en", config.slice(en, end)]]) {
+  const count = (sidebar.match(/link:/g) ?? []).length;
+  check(count > 0 && count <= 30, `${lang} sidebar within 30 links`);
 }
 
-console.log("PASS: four bilingual core pages stay concise");
-console.log("PASS: unsupported marketing claims are absent and witnessed-red works");
-console.log("PASS: intro shortcuts and linked install, version, and loopback facts");
-console.log("PASS: sidebars stay below 30 links per language");
-console.log("PASS: ecosystem and community destinations are reachable");
+if (mode === "--live") {
+  const failures = [];
+  for (const url of externalUrls) {
+    try {
+      const response = await fetch(url, {
+        redirect: "follow",
+        signal: AbortSignal.timeout(15_000),
+        headers: { "user-agent": "anet-doc-audit" },
+      });
+      if (!response.ok) failures.push(`${url} returned HTTP ${response.status}`);
+      await response.body?.cancel();
+    } catch (error) {
+      failures.push(`${url} failed: ${error.message}`);
+    }
+  }
+  for (const failure of failures) console.error(failure);
+  check(failures.length === 0, "external destinations reachable");
+}
 
-execFileSync("npm", ["run", "build"], {
-  cwd: "/workspace/docs-site",
-  stdio: "inherit",
-});
-console.log("PASS: VitePress production build");
+execFileSync("npm", ["run", "build"], { cwd: "docs-site" });
+check(read("docs-site/docs/.vitepress/dist/index.html").includes("<html"), "VitePress production build");
+
+// Check links inside the rendered article. Sidebar URLs, page data, comments
+// and attributes such as data-href cannot stand in for a clickable shortcut.
+function article(path) {
+  const html = read(`docs-site/docs/.vitepress/dist${path}.html`);
+  const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/)?.[1] ?? "";
+  const body = main.replace(/<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+  return {
+    text: body.replace(/<[^>]+>/g, ""),
+    links: new Set(Array.from(body.matchAll(/<a\b[^>]*\shref="([^"]+)"/g), m => m[1])),
+    headings: new Set(Array.from(body.matchAll(/<h[1-6]\b[^>]*\sid="([^"]+)"/g), m => m[1])),
+  };
+}
+
+for (const [lang, prefix] of languages) {
+  const guide = `${prefix}/guide`;
+  const intro = article(guide + "/introduction");
+  const install = article(guide + "/install");
+  const start = article(guide + "/getting-started");
+  const community = article(prefix + "/community");
+  for (const [target, anchor] of shortcuts) {
+    const page = target === "install" ? install : start;
+    check(intro.links.has(`${guide}/${target}#${anchor}`) && page.headings.has(anchor),
+      `${lang} rendered shortcut to ${target}`);
+  }
+  check(install.text.includes(command) && !intro.text.includes(command) &&
+    /Node\.js[^\n]*≥ 22\.13/.test(install.text) && install.text.includes("latest"),
+    `${lang} rendered install instructions`);
+  check(start.text.includes("127.0.0.1:9200") && start.links.has(guide + "/install"),
+    `${lang} rendered local Hub and install link`);
+  check(externalUrls.every(url => community.links.has(url)), `${lang} rendered community destinations`);
+}
