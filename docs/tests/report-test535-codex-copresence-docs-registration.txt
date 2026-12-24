@@ -1,0 +1,64 @@
+# Registration Report — tests/test535-codex-copresence-docs (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4563
+Base e7005a04c5385d28de5f05256ceb35507b982135
+PR head verified in full-qa 4ca7f66252cd6e933d9c3a66bd740c8420d8f347
+Orphan baseline in docs/test-suite-orphan-baseline.txt  16 -> 15
+Only test535-codex-copresence-docs was removed from the orphan list. Product code, shared helpers, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Baseline reproduction
+The original image passed 75/75 offline in the default container. With UID/GID 1001 and a read-only root it passed 72 checks and failed 3. The SkillHub prebuild encountered EROFS on docs-site/docs/public/skillhub/catalog.json. VitePress could not finish and both rendered guides were missing.
+
+The new runner builds a private copy under /tmp. It links the installed packages into a writable node_modules directory for Vite's temporary files. A negative assertion now requires grep exit 1, so a read error cannot count as evidence that a dangerous command is absent.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51643036938 · Job ID 159630543721
+- https://github.com/sleep2agi/agent-network/actions/runs/51643036938/job/159630543721
+- `Codex co-presence guide, lifecycle safety and live mutations (Docker)` completed / success at 2026-12-24T18:30:56Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=384m,mode=1777 anet-qa-test535-codex-copresence-docs`
+- `source_commit=1fdf65a6aa23f61250ceecc7a056df939b4f9341` is GitHub's test merge of e7005a04c5385d28de5f05256ceb35507b982135 and the PR head above.
+- `runsh_blob=d04f198be8efd8266dc18a5a534b0ff665845655` matches the PR head, test merge and both local runs.
+- This job reported `RESULT: PASS (77 checks, 9/9 mutations, restored green)`.
+
+GitHub marked the target job successful and the overall run cancelled. The temporary full-qa label was removed at 2026-12-24T18:31:01Z. Cancellation of this PR run was requested at 2026-12-24T18:31:04Z. GitHub cancelled all 115 jobs recorded in the queue before the request. Final counts across that run were 60 successful, 2 failed and 129 cancelled.
+
+Separate failures observed before cancellation are listed below.
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51643036938/job/159630542439)
+- CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51643036938/job/159630543070)
+
+The unchanged test4-base job recorded 59 passes and 3 failures. The failing send_task, send_message and special-character checks reported alias_offline in both this run and PR #4560 (https://github.com/sleep2agi/agent-network/actions/runs/51632523560/job/159595281409).
+The unchanged test292 rename job again flagged legacy rename usage and process inspection in the test4-base Dockerfile. Both diagnostics matched PR #4561 (https://github.com/sleep2agi/agent-network/actions/runs/51637776057/job/159612902085).
+
+## Coverage
+All 72 original Markdown assertions and their four document path definitions match the base in order. They cover both languages, package and root READMEs, the command references, RFC-030 and the recovery SOP. They check the channel boundary, exact session matching, thread identity, access confirmation, recovery commands and timeout semantics.
+
+The original VitePress build and both file checks remain. Two extra checks inspect the rendered articles outside the navigation and scripts. They require the language-specific heading and visible text for exact tmux attachment, non-interactive confirmation and thread-specific resume.
+- `PASS VitePress build succeeds`
+- `PASS Chinese guide rendered`
+- `PASS Chinese rendered title, identity and permission commands`
+- `PASS English guide rendered`
+- `PASS English rendered title, identity and permission commands`
+
+## Live mutations
+- `WITNESSED-RED: fuzzy - Chinese guide has no fuzzy co-presence target`
+- `WITNESSED-RED: confirm - English guide documents non-TTY second confirmation`
+- `WITNESSED-RED: thread - Chinese manual path binds the exact thread`
+- `WITNESSED-RED: timeout - English guide calls 600s an overridable default`
+- `WITNESSED-RED: daemon - RFC no longer recommends the invalid daemon subcommand`
+- `WITNESSED-RED: recovery - SOP restarts through co-presence`
+- `WITNESSED-RED: preview - Root English README points to preview channel`
+- `WITNESSED-RED: start - agent-node README uses co-presence start`
+- `WITNESSED-RED: reference - Chinese CLI reference uses exact co-presence target`
+
+Each mutation changes one line in a private copy of the actual Markdown. The real source checks must exit 1 with the exact passing prefix and the targeted failure. Each file is restored and compared with its image copy. A final clean run repeats the source checks, removes the first build output, rebuilds both languages and checks the same 77 results.
+
+## Local evidence
+- The local image used a clean `git archive` of the verified PR head. Use a clean checkout or archive to keep host-installed docs-site/node_modules out of the Docker context. Pass the source SHA as `SOURCE_COMMIT` and `git rev-parse HEAD:tests/test535-codex-copresence-docs/run.sh` as `RUNSH_BLOB`.
+- Both containers used `docker run --rm --init --network none --cpus=2 --memory=4g`. The second added the UID, read-only root and /tmp flags shown above. The two logs matched byte for byte. The remote job returned the same 77 checks and nine mutation witnesses.
+- Invalid source metadata, a wrong blob and edited runner bytes failed before setup. A Chinese article substituted for the English page failed the heading check. A grep error, a no-op mutation and a mutation that failed a different assertion all failed without mutation credit or leftover sandboxes.
+- Registration selftests passed 11/11. Registered suites increased from 345 to 346 out of 383 with 22 exemptions and `orphans=15 baseline=15 new=0`.
+- Classifier selftests passed 45/45. The verifier found 61 skippable jobs and 3 matrix jobs. This job renders docs-site, so it stays eligible during docs-only full QA. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted local checks passed. All nine suite anchors matched once, with zero unresolved. The separate repository-wide scan counted 832 -> 841 distinct anchors. It returned 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+
+## Isolation
+The Node image is digest-pinned. npm ci installs the locked dependencies at image build time with lifecycle scripts disabled. No site content is committed or published. Local task images and private build records were removed.
