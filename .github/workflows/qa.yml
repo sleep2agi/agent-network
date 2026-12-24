@@ -78,6 +78,7 @@ on:
       - 'tests/test2-collab/**'
       - 'tests/test520-task-runtime-evidence/**'
       - 'tests/test650-anet-attach/**'
+      - 'tests/test588-codex-turn-clientid-rebind/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -978,6 +979,26 @@ jobs:
 
       - name: Run qa-test650-anet-attach
         run: docker run --rm --init --network none anet-qa-test650-anet-attach
+
+  qa-test588-codex-turn-clientid-rebind:
+    name: Codex app-server clientId rebind and 19 mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test588-codex-turn-clientid-rebind"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test588-codex-turn-clientid-rebind
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test588-codex-turn-clientid-rebind/run.sh)" \
+            -t anet-qa-test588-codex-turn-clientid-rebind \
+            -f tests/test588-codex-turn-clientid-rebind/Dockerfile .
+
+      - name: Run qa-test588-codex-turn-clientid-rebind
+        run: docker run --rm --init --network none anet-qa-test588-codex-turn-clientid-rebind
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了

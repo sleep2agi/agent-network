@@ -84,13 +84,13 @@ switch (mutation) {
     replaceExact(bridgePath, `      this.emit("task_started", {\n        taskId: input.taskId,\n        turnId: expectedTurnId,\n        steered: true,\n      });`, `      void expectedTurnId;`);
     break;
   case "omit_queue_deadline":
-    replaceExact(runtimePath, `    queueTimer = setTimeout(() => {`, `    if (false) queueTimer = setTimeout(() => {`);
+    replaceExact(runtimePath, `      queueTimer = setTimeout(checkQueueDeadline, queueTimeoutMs);`, `      if (false) queueTimer = setTimeout(checkQueueDeadline, queueTimeoutMs);`);
     break;
   case "omit_left_fifo_response_fallback":
     replaceExact(
       runtimePath,
-      `          log(\`[codex-app-server] queue deadline reached after task left FIFO; arming response timeout for \${opts.taskId}\`);\n          armResponseIdleTimer();\n          return;`,
-      `          log(\`[codex-app-server] queue deadline reached after task left FIFO; response timeout omitted by mutation\`);\n          return;`,
+      `        log(\`[codex-app-server] queue deadline reached after task left FIFO; arming response timeout for \${opts.taskId}\`);\n        armResponseIdleTimer();\n        return;`,
+      `        log(\`[codex-app-server] queue deadline reached after task left FIFO; response timeout omitted by mutation\`);\n        return;`,
     );
     break;
   case "queue_timeout_does_not_cancel":
