@@ -12,6 +12,8 @@ fail() { FAIL=$((FAIL + 1)); echo "FAIL: $*" >&2; }
 
 cleanup() {
   local rc=$?
+  kill "${MOCK_VENDOR_PID:-}" 2>/dev/null || true
+  wait "${MOCK_VENDOR_PID:-}" 2>/dev/null || true
   rm -rf "$WORK"
   exit "$rc"
 }
@@ -26,6 +28,51 @@ HOME="$WORK/home"
 mkdir -p "$HOME"
 chmod 700 "$HOME"
 export HOME
+
+# Under --network none, real upstream API hosts (api.openai.com / api.anthropic.com)
+# hang in SDK retry backoff instead of returning fast 401 for the dummy
+# "test-no-real-call" keys used in docker-e2e-loop-runtime.sh multi-cycle wake checks.
+# Point both SDK base URLs at a loopback 401 responder so wake #1 fails fast and
+# the 60s scheduler reliably proves multi-cycle wake #2 offline.
+MOCK_VENDOR_PORT_FILE="$WORK/mock-vendor.port"
+python3 - "$MOCK_VENDOR_PORT_FILE" <<'PY' >"$WORK/mock-vendor.log" 2>&1 &
+import http.server, json, socketserver, sys
+
+BODY = json.dumps({
+    "type": "error",
+    "error": {"type": "authentication_error", "message": "test-no-real-call"},
+}).encode()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _reply(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > 0:
+            self.rfile.read(length)
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(BODY)))
+        self.end_headers()
+        self.wfile.write(BODY)
+    do_GET = do_POST = do_PUT = do_DELETE = _reply
+    def log_message(self, *args):
+        pass
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+srv = Server(("127.0.0.1", 0), Handler)
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+MOCK_VENDOR_PID=$!
+for _ in $(seq 1 30); do
+  [[ -s "$MOCK_VENDOR_PORT_FILE" ]] && break
+  sleep 0.1
+done
+MOCK_VENDOR_PORT="$(cat "$MOCK_VENDOR_PORT_FILE")"
+export OPENAI_BASE_URL="http://127.0.0.1:${MOCK_VENDOR_PORT}/v1"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:${MOCK_VENDOR_PORT}"
 
 # 🔴 2026-08-19：这里原本是 `grep -Fq "Results: <N> passed, 0 failed"` —— **逐字相等**。
 #    实测后果：底层 test-networks.sh 从 26 条涨到 27 条 ⇒ 本套件判红，
