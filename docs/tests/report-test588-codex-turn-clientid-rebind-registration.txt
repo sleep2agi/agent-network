@@ -1,0 +1,61 @@
+# Registration Report — tests/test588-codex-turn-clientid-rebind (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4530
+Base 2d55c44bd292486ae7e6574f8676e135d10da49f
+PR head verified in full-qa 6ba3d58d29c83d39a7076dc0d9cf24a7bdc40c8e
+Orphan baseline ratchet in docs/test-suite-orphan-baseline.txt  33 -> 32
+The PR registers one suite with no new exemptions or product changes.
+
+## Remote Offline Docker Verification (--network none)
+- Workflow `anet QA (v0)` · Run ID 51525135899 · Job ID 159238261838
+- https://github.com/sleep2agi/agent-network/actions/runs/51525135899/job/159238261838
+- `Codex app-server clientId rebind and 19 mutations (Docker)` completed / success at 2026-12-24T06:28:13Z.
+- `docker run --rm --init --network none anet-qa-test588-codex-turn-clientid-rebind`
+- `source_commit=4f1b4965a7ae0da13cdd9a15cdb6ee4d38a8d199` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=c89d539efcb8b585f874b3fd2be2e82e4bba4620` matches the run.sh bytes in both the PR head and the test merge.
+- Bun 1.3.14 ran 101 tests across 3 files in agent-node/ (101 pass, 0 fail, 464 expect() calls).
+  - src/runtime/codex-app-server-bridge.test.ts
+  - src/runtime/codex-app-server/runtime.test.ts
+  - src/runtime/codex-app-server/session-manager.test.ts
+- The runner restored the sources after each mutation and ran `bun run build` on the restored tree.
+- `BUILD: PASS`  `mutation_red=19/19`  `RESULT: PASS`
+- The result covers this job. The remaining full-qa run was cancelled after this job succeeded.
+
+## Live Mutation Results
+Each WITNESSED-RED entry below reran the same 101 tests. Pass and fail are test counts for that mutation.
+
+ #  Mutation                              Pass  Fail  rc
+ 1  no_client_index                        95     6   1
+ 2  ignore_user_client_rebind              95     6   1
+ 3  ignore_history_client_rebind          100     1   1
+ 4  keep_stale_response_mapping            99     2   1
+ 5  trust_phantom_terminal                 99     2   1
+ 6  overwrite_actual_with_response        100     1   1
+ 7  timer_at_submission                    96     5   1
+ 8  ignore_started_event                  100     1   1
+ 9  identity_defer_unbounded               94     7   1
+10  wrong_task_arms_timer                 100     1   1
+11  omit_bridge_started_event              97     4   1
+12  omit_steer_started_event              100     1   1
+13  omit_queue_deadline                    96     5   1
+14  omit_left_fifo_response_fallback       99     2   1
+15  queue_timeout_does_not_cancel          97     4   1
+16  ignore_post_deadline_requeue          100     1   1
+17  ignore_post_deadline_steer_requeue    100     1   1
+18  cancel_queue_noop                      99     2   1
+19  failure_returned_as_success           100     1   1
+
+## Local Verification, Tamper Checks & Repository Gates
+- The PR's local offline run also recorded 101 pass, 0 fail, `mutation_red=19/19`, `BUILD: PASS` and `RESULT: PASS`.
+- In a network-isolated container, tests/lib/verify-l1-source.sh accepted the recorded binding, rejected an invalid commit format (rc=1) and rejected a mismatched script blob (rc=1).
+- check-test-suite-registration.py (selftest 11/11) counted 383 suites, 328 -> 329 registered, 22 exempt, `orphans=32 baseline=32 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 46 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- Workflow and pin checks passed — check-workflow-structure.py, check-qa-paths-symmetry.py, check-qa-trigger-coverage.py, check-l1-paths-sync.py, check-base-image-pin.py, check-bun-install-pin.py and check-action-pins.py.
+- Repository and documentation checks passed — check-home-path-baseline.py, check-no-live-tokens.py, check-no-memory-slugs.py, check-shell-rc-capture.py, check-jq-default-operator.py, check-doc-symbol-anchors.py and check-docs-integrity.py.
+- `scripts/check-mutation-pins.py --list` resolved all 19 distinct test588 anchors exactly once (17/19 on the base). The repository-wide advisory scan returned 1 on both revisions. Stale anchors fell from 9 to 8 and unchecked anchors stayed at 9 against an allowance of 4. No new stale or unchecked anchors appeared.
+
+## Hardening Summary
+- Dockerfile pins oven/bun 1.3.14 by digest, installs from the frozen lockfile with lifecycle scripts disabled and passes SOURCE_COMMIT and RUNSH_BLOB to the runner.
+- run.sh checks the binding before running the tests, clears inherited Hub settings, isolates HOME, logs and backups, and restores modified sources on exit.
+- mutate.ts refreshes the queue deadline and post-FIFO response timer anchors. The suite exercises clientId rebinding, phantom terminal rejection, timer ownership, queue cancellation, requeue and CLI failure propagation.
+- .github/workflows/qa.yml registers qa-test588-codex-turn-clientid-rebind and its path filter. .github/scripts/ci-docs-only.py lists the job as skippable.
