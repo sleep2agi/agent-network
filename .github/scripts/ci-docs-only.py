@@ -96,6 +96,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-hub-18-delivery-semantics": {"qa-hub-18-delivery-semantics"},
     "qa-test575-opencode-reply-ownership": {"test575-opencode-reply-ownership"},
     "qa-test292-e2e-agent-registration": {"test292-e2e-agent-registration"},
+    "qa-test292-e2e-rename-command": {"test292-e2e-rename-command"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},

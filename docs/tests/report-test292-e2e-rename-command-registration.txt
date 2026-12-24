@@ -1,0 +1,40 @@
+# Registration Report: tests/test292-e2e-rename-command (#6482, Refs #1532)
+Date: 2026-12-24 UTC
+PR: https://github.com/sleep2agi/agent-network/pull/4512
+Base: origin/main @ 3d1ada445
+PR Head (verified in full-qa): f0f23e6e495fa160780a1103728e291b24c8b3cf
+Orphan Baseline Ratchet: docs/test-suite-orphan-baseline.txt 44 -> 43 (zero new exemptions, zero product edits)
+
+## Remote Offline Docker Verification (--network none)
+- Workflow: anet QA (v0)
+- Run ID: 51475527992
+- Job ID: 159075268688 ("test292 canonical node rename and lifecycle e2e (Docker)")
+- Result: completed / success (`RESULT: 11 passed, 0 failed`)
+- Container command: `docker run --rm --init --network none anet-qa-test292-e2e-rename-command`
+- Verified binding:
+  - `source_commit=6c8f6face8c4b3e32725e2b9ddf20e31122cdeeb` (PR merge commit)
+  - `runsh_blob=394b6ebf70ad7ba33be06a5c30e77c546db9ba73`
+- Executed assertions (11/11 PASS, 0 relaxed):
+  1. `wiring: docker-e2e.sh uses the canonical rename command`
+  2. `wiring: run.sh uses the canonical rename command` (`tests/test4-base/run.sh`)
+  3. `environment wiring: tests/Dockerfile installs process inspection` (`procps`)
+  4. `environment wiring: test4-base/Dockerfile installs process inspection` (`procps`)
+  5. `environment: real Hub is healthy`
+  6. `auth: writable network selected`
+  7. `complete flow: canonical rename updates path, removes old dir, and preserves node_id`
+  8. `security/lifecycle: legacy top-level rename command is rejected (rc=1)`
+  9. `complete flow: Telegram config follows the renamed node with mode 0600`
+  10. `mutation: restoring the legacy aggregate command turns red`
+  11. `mutation: deleting process inspection from the aggregate environment turns red`
+
+## Local Verification, Tamper Checks & Repository Gates
+- Local ephemeral-port real Hub + `anet` CLI dry run: `RESULT: 11 passed, 0 failed`
+- `verify-l1-source.sh` tamper check (invalid `SOURCE_COMMIT="not-a-sha"`): refused (`rc=1`)
+- `verify-l1-source.sh` tamper check (mismatched `RUNSH_BLOB="0000...0000"`): refused (`rc=1`)
+- `scripts/check-mutation-pins.py --list`: both `sed` mutation anchors statically resolved against `tests/docker-e2e.sh` and `tests/Dockerfile` (`2/2` matched, `0` unchecked)
+- Repository gates passed: `check-test-suite-registration.py` (`selftest 11/11`, `orphans=43 baseline=43 new=0`), `ci-docs-only.py` (`selftest 45/45`, `verify ok`), `check-workflow-structure.py`, `check-qa-paths-symmetry.py`, `check-qa-trigger-coverage.py`, `check-l1-paths-sync.py`, `check-l1-sha-binding.py`, `check-base-image-pin.py`, `check-bun-install-pin.py`, `check-home-path-baseline.py`, `check-no-live-tokens.py`, `check-no-memory-slugs.py`, `check-action-pins.py`, `check-shell-rc-capture.py`, `check-jq-default-operator.py`, `check-doc-symbol-anchors.py`, `check-docs-integrity.py`.
+
+## Hardening Summary
+- `tests/test292-e2e-rename-command/Dockerfile`: pinned `oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4`, `bun install --frozen-lockfile --ignore-scripts`, copied `tests/lib`, bound `SOURCE_COMMIT` + `RUNSH_BLOB`.
+- `tests/test292-e2e-rename-command/run.sh`: wired `tests/lib/verify-l1-source.sh`, scrubbed inherited `COMMHUB_*`/`ANET_HUB_URL`, replaced hardcoded `/tmp/test292-rename` with `mktemp -d` + rc-preserving `EXIT` cleanup, verified old node dir removal and legacy top-level `anet rename` rejection.
+- `.github/workflows/qa.yml` & `.github/scripts/ci-docs-only.py`: wired `qa-test292-e2e-rename-command` (`--init --network none`, `pull_request.paths` + `SKIPPABLE_JOBS`).
