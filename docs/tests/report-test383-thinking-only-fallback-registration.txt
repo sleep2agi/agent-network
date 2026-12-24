@@ -1,0 +1,65 @@
+# Registration Report — tests/test383-thinking-only-fallback (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4554
+Base b8ae9e0c59ce7cadd5cbee8f1045d72e32dbf345
+PR head verified in full-qa bc63770a759932947207991ce2ac90e370d07418
+Orphan baseline in docs/test-suite-orphan-baseline.txt  21 -> 20
+Only test383-thinking-only-fallback was removed. Product code, shared helpers, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Baseline reproduction
+The original runner and fixture at c390f2aff057cda17db2d5fae05a56c93474e0cf exited 1 in the offline container. Two of five assertions failed. With the locked SDK, an internal continuation consumed the fixture's second response. Both modes produced 37 characters on turn two. The legacy diagnostic and vendor console URL were therefore missing.
+
+The fixture now returns only thinking blocks for the original request and its continuations. In recovery mode it supplies final text only for the explicit plain-text follow-up. The pre-fix control still calls the real SDK and legacy formatter. Current behavior runs through the Hub and agent-node rather than a duplicate implementation in the harness. All five original checks remain.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51614594929 · Job ID 159535971105
+- https://github.com/sleep2agi/agent-network/actions/runs/51614594929/job/159535971105
+- `Thinking-only reply recovery and live mutations (Docker)` completed / success at 2026-12-24T15:38:22Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=384m,mode=1777 anet-qa-test383-thinking-only-fallback`
+- `source_commit=3482779b6e05b8548e3629b19b6026c8654c774b` is GitHub's test merge of b8ae9e0c59ce7cadd5cbee8f1045d72e32dbf345 and the PR head above.
+- `runsh_blob=4a0bd2216e5508b3125ee7d8cbeefd52b26daa53` matches the PR head, test merge and both local runs.
+- This job reported `RESULT: PASS (15 cases, 6/6 mutations, restored green)`.
+The success above covers the target job only. The temporary full-qa run also reported failures in two other jobs.
+- test4-base (https://github.com/sleep2agi/agent-network/actions/runs/51614594929/job/159535969648) reported 59 passed and 3 failed. send_task, send_message and the special-character case received alias_offline.
+- test292 (https://github.com/sleep2agi/agent-network/actions/runs/51614594929/job/159535969690) flagged the legacy rename command and process inspection in test4-base, as in prior job 159508560900.
+
+The compared tree has no change to either suite or their job definitions. No exception was added for these failures.
+
+## User-visible behavior
+- `PASS 01 SDK success with empty result, usage and empty_result_after_success`
+- `PASS 02 legacy error prefix`
+- `PASS 03 legacy vendor console`
+- `PASS 04 live task receipt and operator-only diagnostic`
+- `PASS 05 explicit follow-up answered once`
+- `PASS 06 same SDK session and original user question`
+- `PASS 07 no post-fix error prefix`
+- `PASS 08 no post-fix vendor console`
+- `PASS 09 post-fix length between 1 and 299`
+- `PASS 10 exact recovered answer in original task`
+- `PASS 11 repeated thinking stops after one recovery query`
+- `PASS 12 exact vendor-neutral fallback`
+- `PASS 13 opt-out suppresses recovery`
+- `PASS 14 opt-out still delivers safe fallback`
+- `PASS 15 direct answer unchanged without recovery`
+
+All four live tasks must reach the intended node and return on the same task ID. Recovery must keep the SDK session and prior question. A repeated empty answer and an explicit opt-out each produce the exact short fallback. Ordinary answers pass through without recovery. Checks distinguish a single node recovery query from any SDK-internal continuation requests.
+
+## Live mutation results
+- `WITNESSED-RED: legacy - legacy error prefix missing`
+- `WITNESSED-RED: trigger - missing single plain-text follow-up`
+- `WITNESSED-RED: session - follow-up lost original session or question`
+- `WITNESSED-RED: reply - rescued text changed`
+- `WITNESSED-RED: fallback - unsafe empty-recovery fallback`
+- `WITNESSED-RED: opt-out - opt-out triggered recovery`
+
+Each mutation changes exactly one line in a temporary copy of the classifier or node. The runner requires exit 1 at the specified assertion after the exact passing prefix. It restores and compares each file with the image copy, then runs all 15 checks in a fresh sandbox. The final output must match the initial positive run byte for byte.
+
+## Local Verification and Repository Checks
+- Both local Docker runs used `--init --network none --cpus=2`. The second added UID/GID 1001, a read-only root and writable /tmp as in CI. The logs matched and the remote job produced the same 15 results and six witnesses.
+- A malformed source commit, an incorrect runner blob and altered runner bytes each returned 1 before startup. A no-op mutation and a wrong assertion each returned 1 with no mutation credit and no remaining sandbox.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 340 -> 341 registered, 22 exempt, `orphans=20 baseline=20 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 57 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 targeted repository checks passed, including workflow structure, paths, pins, shell exit capture, documentation and live-token checks. The scoped mutation scan resolved six unique anchors. The separate repository-wide scan returned 1 on both revisions with the same 7 stale and 9 unchecked entries elsewhere.
+
+## Isolation
+Bun 1.3.14 is pinned by digest. Server and agent-node dependencies install from frozen lockfiles with install scripts disabled. The Hub, node and simulated vendor use loopback only. Each run has a private home, SQLite database, uploads, logs and working copies under /tmp. The driver stops its process groups and the EXIT trap removes the sandbox. No external provider credentials, service or production state are needed. The local images and suite-specific build cache were cleared.

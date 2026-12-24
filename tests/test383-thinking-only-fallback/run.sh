@@ -1,139 +1,76 @@
 #!/usr/bin/env bash
-# Orchestrator inside the harness container. Runs BOTH modes, captures
-# their user-visible reply blocks, compares against the acceptance
-# criteria from issue #383:
-#   Pre-fix: user sees "执行出错: … 返回空响应" WITH hardcoded vendor URL
-#   Post-fix: user sees a real rescued reply (from mock's phase 2 text
-#              block) — vendor-agnostic, no console URL.
-
 set -euo pipefail
 
-REPORT="${REPORT:-/report/report.txt}"
-mkdir -p "$(dirname "$REPORT")"
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+sh "$here/../lib/verify-l1-source.sh" "$here/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}"
+source "$here/../lib/safe-rm.sh"
+umask 077
+unset "${!COMMHUB_@}" "${!ANET_@}" "${!HUB_@}" "${!ANTHROPIC_@}" "${!CLAUDE_@}" GH_TOKEN GITHUB_TOKEN DATABASE_URL SAFE_RM_ALLOW_PREFIXES
+work=$(mktemp -d /tmp/test383.XXXXXXXX)
+cleanup() {
+  local rc=$?
+  safe_rm_rf "$work" || { if (( rc == 0 )); then rc=1; fi; }
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-: > "$REPORT"
-{
-  echo "# test383-thinking-only-fallback"
-  echo
-  echo "Mock vendor: $ANTHROPIC_BASE_URL"
-  echo "SDK: @anthropic-ai/claude-agent-sdk (real npm package)"
-  echo "SUT (classify-result): built from branch under review (bind-mounted)"
-  echo
-} >> "$REPORT"
+# All edits are confined to disposable copies. Dependencies and originals stay in the image.
+cd "$work"
+ln -s /workspace/contracts contracts
+ln -s /workspace/server server
+mkdir agent-node
+cp -R /workspace/agent-node/{src,package.json} agent-node/
+ln -s /workspace/agent-node/node_modules agent-node/node_modules
+cp "$here/harness.ts" agent-node/
 
-extract_between() {
-  awk -v start="$1" -v end="$2" '
-    $0 ~ start { on=1; next }
-    $0 ~ end { on=0 }
-    on { print }
-  '
+run_case() {
+  local dir="$work/$1"
+  mkdir -p "$dir"/{home,tmp,uploads} || return 2
+  (cd "$dir" && exec env -i PATH="$PATH" HOME="$dir/home" TMPDIR="$dir/tmp" python3 -I -B "$here/driver.py")
 }
 
-# ── Pre-fix run ─────────────────────────────────────────────────────
-{
-  echo "## PRE-FIX run (legacy formatClassificationError, no rescue)"
-  echo
-  echo '```'
-} >> "$REPORT"
+run_case positive >positive.log 2>&1 || { cat positive.log; exit 1; }
+cat positive.log
+[[ $(grep -c '^PASS ' positive.log) == 15 ]]
 
-PRE_LOG=$(cd /harness && bun run harness.ts --pre-fix 2>&1 || true)
-echo "$PRE_LOG" >> "$REPORT"
-
-{
-  echo '```'
-  echo
-} >> "$REPORT"
-
-PRE_USER=$(echo "$PRE_LOG" | extract_between "===PRE-FIX-USER-VISIBLE-BEGIN===" "===PRE-FIX-USER-VISIBLE-END===")
-PRE_JSON=$(echo "$PRE_LOG" | extract_between "===PRE-FIX-SUMMARY-JSON===" "===PRE-FIX-SUMMARY-JSON-END===")
-
-{
-  echo "### Pre-fix user-visible reply"
-  echo '```'
-  echo "$PRE_USER"
-  echo '```'
-  echo
-  echo "### Pre-fix machine summary"
-  echo '```json'
-  echo "$PRE_JSON"
-  echo '```'
-} >> "$REPORT"
-
-# ── Post-fix run ────────────────────────────────────────────────────
-{
-  echo
-  echo "## POST-FIX run (fix ① rescue + fix ② vendor-agnostic user text)"
-  echo
-  echo '```'
-} >> "$REPORT"
-
-POST_LOG=$(cd /harness && bun run harness.ts --post-fix 2>&1 || true)
-echo "$POST_LOG" >> "$REPORT"
-
-{
-  echo '```'
-  echo
-} >> "$REPORT"
-
-POST_USER=$(echo "$POST_LOG" | extract_between "===POST-FIX-USER-VISIBLE-BEGIN===" "===POST-FIX-USER-VISIBLE-END===")
-POST_JSON=$(echo "$POST_LOG" | extract_between "===POST-FIX-SUMMARY-JSON===" "===POST-FIX-SUMMARY-JSON-END===")
-
-{
-  echo "### Post-fix user-visible reply"
-  echo '```'
-  echo "$POST_USER"
-  echo '```'
-  echo
-  echo "### Post-fix machine summary"
-  echo '```json'
-  echo "$POST_JSON"
-  echo '```'
-} >> "$REPORT"
-
-# ── Assertions ─────────────────────────────────────────────────────
-{
-  echo
-  echo "## Acceptance verdict"
-  echo
-} >> "$REPORT"
-
-PRE_HAS_ERROR_PREFIX=$(echo "$PRE_JSON" | jq -r '.innerStartsWithZhixingchuxi')
-PRE_HAS_VENDOR_URL=$(echo "$PRE_JSON" | jq -r '.innerContainsVendorConsoleUrl')
-POST_HAS_ERROR_PREFIX=$(echo "$POST_JSON" | jq -r '.innerStartsWithZhixingchuxi')
-POST_HAS_VENDOR_URL=$(echo "$POST_JSON" | jq -r '.innerContainsVendorConsoleUrl')
-POST_LEN=$(echo "$POST_JSON" | jq -r '.innerLength')
-
-OVERALL="PASS"
-
-record() {
-  local label="$1" got="$2" want="$3"
-  if [[ "$got" == "$want" ]]; then
-    echo "  ✓ $label: $got (expected $want)" >> "$REPORT"
-  else
-    echo "  ✗ $label: $got (expected $want)" >> "$REPORT"
-    OVERALL="FAIL"
+# Require one edit, the exact passing prefix, and the specific failed assertion.
+# An unrelated failure, timeout, startup error or stale pin never counts as a kill.
+witness() {
+  local name=$1 src=$2 count=$3 expected=$4 rc=0 log="$1.log"
+  local original="/workspace/$src"
+  diff "$original" "$src" >change.diff || rc=$?
+  if [[ $rc != 1 || $(grep -c '^< ' change.diff) != 1 || $(grep -c '^> ' change.diff) != 1 ]]; then
+    echo "FAIL: $name did not mutate exactly one line" >&2
+    exit 1
   fi
+  rc=0
+  run_case "$name" >"$log" 2>&1 || rc=$?
+  cp "$original" "$src"
+  cmp "$original" "$src"
+  if [[ $rc != 1 || $(tail -1 "$log") != "FAIL: $expected" ]] ||
+     ! diff -u <(head -n "$count" positive.log) <(head -n -1 "$log"); then
+    echo "FAIL: unexpected $name result (rc=$rc)" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  echo "WITNESSED-RED: $name - $expected"
 }
 
-record "pre-fix reply starts with 执行出错:" "$PRE_HAS_ERROR_PREFIX" "true"
-record "pre-fix reply contains a vendor console URL"  "$PRE_HAS_VENDOR_URL" "true"
-record "post-fix reply does NOT start with 执行出错:"   "$POST_HAS_ERROR_PREFIX" "false"
-record "post-fix reply contains NO vendor console URL" "$POST_HAS_VENDOR_URL" "false"
+sed -i 's/^  return formatClassificationForLog(c, context);$/  return formatClassificationForUser(c, context);/' agent-node/src/runtime/classify-result.ts
+witness legacy agent-node/src/runtime/classify-result.ts 1 "legacy error prefix missing"
+sed -i 's/^              && cls\.code === "empty_result_after_success"$/              \&\& cls.code === "upstream_silent_reject"/' agent-node/src/cli.ts
+witness trigger agent-node/src/cli.ts 4 "missing single plain-text follow-up"
+sed -i 's/^                  resume: claudeSessionId,$/                  resume: undefined,/' agent-node/src/cli.ts
+witness session agent-node/src/cli.ts 5 "follow-up lost original session or question"
+sed -i 's/^                inner = rescuedText;$/                inner = "wrong answer";/' agent-node/src/cli.ts
+witness reply agent-node/src/cli.ts 9 "rescued text changed"
+sed -i 's/^      return "抱歉，本轮暂时没能给出答复，请再问我一次。";$/      return "console.anthropic.com";/' agent-node/src/runtime/classify-result.ts
+witness fallback agent-node/src/runtime/classify-result.ts 11 "unsafe empty-recovery fallback"
+sed -i 's/^              && process\.env\.ANET_DISABLE_383_REPROMPT !== "1";$/              \&\& process.env.ANET_DISABLE_383_REPROMPT !== "0";/' agent-node/src/cli.ts
+witness opt-out agent-node/src/cli.ts 12 "opt-out triggered recovery"
 
-if [[ "$POST_LEN" -gt 0 && "$POST_LEN" -lt 300 ]]; then
-  echo "  ✓ post-fix reply length reasonable: $POST_LEN chars (want > 0 and < 300)" >> "$REPORT"
-else
-  echo "  ✗ post-fix reply length: $POST_LEN chars (want > 0 and < 300)" >> "$REPORT"
-  OVERALL="FAIL"
-fi
-
-echo >> "$REPORT"
-echo "OVERALL: $OVERALL" >> "$REPORT"
-
-cat "$REPORT"
-
-if [[ "$OVERALL" == "PASS" ]]; then
-  exit 0
-else
-  exit 1
-fi
+run_case restored >restored.log 2>&1 || { cat restored.log; exit 1; }
+cmp positive.log restored.log
+echo "RESULT: PASS (15 cases, 6/6 mutations, restored green)"
