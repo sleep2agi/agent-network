@@ -1,856 +1,636 @@
-#!/bin/bash
-# Don't use set -e — we handle errors via pass()/fail()
+#!/usr/bin/env bash
+# CommHub Base REST + MCP Lifecycle, CLI Node Management & Auth Boundary E2E Gate (#6482, Refs #1532)
+# Upgraded from retired COMMHUB_AUTH_TOKEN=test-auth-token to real utok_ / ntok_ registration,
+# isolated mktemp -d HOME/DB/workspace, zero fake-green fallbacks, and 2 live mutation kill-proofs.
+set -euo pipefail
+
+unset COMMHUB_URL COMMHUB_TOKEN COMMHUB_NODE_ID COMMHUB_NETWORK_ID COMMHUB_ALIAS COMMHUB_AUTH_TOKEN ANET_HUB_URL
+
 PASS=0
 FAIL=0
-AUTH_TOKEN="${COMMHUB_AUTH_TOKEN:-test-auth-token}"
+pass() { echo "  PASS  $1"; PASS=$((PASS + 1)); }
+fail() { echo "  FAIL  $1" >&2; FAIL=$((FAIL + 1)); }
 
-api_curl() { curl -s -H "Authorization: Bearer ${AUTH_TOKEN}" "$@"; }
-mcp_curl() { curl -s -X POST http://127.0.0.1:9200/mcp -H "Authorization: Bearer ${AUTH_TOKEN}" "$@"; }
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_ROOT="${APP_ROOT:-/app}"
+PORT="${COMMHUB_PORT:-9200}"
+BASE="http://127.0.0.1:${PORT}"
 
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/test4-base.XXXXXX")"
+HOME="$WORK/home"
+PROJ="$WORK/project"
+mkdir -p "$HOME" "$PROJ"
+chmod 700 "$HOME"
+export HOME
 
-pass() { echo "  ✅ $1"; PASS=$((PASS+1)); }
-fail() { echo "  ❌ $1"; FAIL=$((FAIL+1)); }
+HUB_PID=""
+AGENT_PID=""
+MUT1_PID=""
+MUT2_PID=""
 
-echo ""
-echo "========================================="
-echo "  anet Docker E2E Test Suite"
-echo "========================================="
-echo ""
+cleanup() {
+  local rc=$?
+  for pid in "${AGENT_PID:-}" "${HUB_PID:-}" "${MUT1_PID:-}" "${MUT2_PID:-}"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  rm -rf "$WORK"
+  exit "$rc"
+}
+trap cleanup EXIT
 
-# 1. Start CommHub server
-echo "1. Starting CommHub server..."
-cd /app/server && COMMHUB_AUTH_TOKEN="${AUTH_TOKEN}" bun run src/index.ts &
-for _ in $(seq 1 120); do curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:9200/health" && break; sleep 0.25; done  # #479: poll /health (≤30 s) instead of a fixed sleep
-HEALTH=$(curl -s http://127.0.0.1:9200/health 2>/dev/null)
-echo "$HEALTH" | grep -q '"ok":true' && pass "CommHub server started" || fail "CommHub server failed"
-echo ""
+sh "$SCRIPT_DIR/../lib/verify-l1-source.sh" \
+  "$SCRIPT_DIR/run.sh" \
+  "${SOURCE_COMMIT:-}" \
+  "${RUNSH_BLOB:-}" || exit 1
 
-# 2. anet -v
-echo "2. Testing anet -v..."
-anet -v 2>&1 | grep -q "anet v" && pass "anet version" || fail "anet version"
-echo ""
-
-# 2.1 anet upgrade should not self-remove
-echo "2.1 Testing anet upgrade safety..."
-UPGRADE_OUTPUT=$(anet upgrade 2>&1 || true)
-echo "$UPGRADE_OUTPUT" | grep -q "Automatic self-upgrade is disabled" && pass "upgrade skips in-process self-update" || fail "upgrade self-update guard missing"
-anet -v 2>&1 | grep -q "anet v" && pass "anet still available after upgrade" || fail "anet missing after upgrade"
-echo ""
-
-# 3. anet node create (param mode)
-echo "3. Testing anet create..."
-mkdir -p /tmp/test && cd /tmp/test
-anet node create test-node --runtime codex-sdk --model gpt-5.4 2>&1
-[ -f .anet/nodes/test-node/config.json ] && pass "config.json created" || fail "config.json missing"
-grep -q "codex-sdk" .anet/nodes/test-node/config.json && pass "runtime correct" || fail "runtime wrong"
-grep -q "gpt-5.4" .anet/nodes/test-node/config.json && pass "model correct" || fail "model wrong"
-grep -q '"node_id": "n_' .anet/nodes/test-node/config.json && pass "node_id generated" || fail "node_id missing"
-grep -q '"node_name": "test-node"' .anet/nodes/test-node/config.json && pass "node_name saved" || fail "node_name missing"
-grep -q '"session"' .anet/nodes/test-node/config.json || pass "session omitted when empty"
-grep -q '"name":' .anet/nodes/test-node/config.json && fail "legacy name field still saved" || pass "legacy name field removed"
-echo ""
-
-# 4. Invalid name
-echo "4. Testing invalid name..."
-anet node create "bad/name" --runtime codex-sdk 2>&1 | grep -qi "invalid" && pass "invalid name rejected" || fail "should reject"
-echo ""
-
-# 5. Duplicate create
-echo "5. Testing duplicate create..."
-anet node create test-node --runtime codex-sdk 2>&1 | grep -qi "already exists" && pass "duplicate rejected" || fail "should reject"
-echo ""
-
-# 5.1 rename + lookup by node_id
-echo "5.1 Testing rename and dual lookup..."
-NODE_ID=$(python3 -c 'import json;print(json.load(open("/tmp/test/.anet/nodes/test-node/config.json"))["node_id"])')
-anet node rename "$NODE_ID" renamed-node >/tmp/rename-node.out 2>&1 && pass "rename by node_id" || fail "rename by node_id failed"
-[ -f .anet/nodes/renamed-node/config.json ] && pass "renamed config path" || fail "renamed config path missing"
-grep -q '"node_name": "renamed-node"' .anet/nodes/renamed-node/config.json && pass "node_name updated" || fail "node_name not updated"
-anet channel ls "$NODE_ID" 2>&1 >/dev/null && pass "lookup by node_id works" || fail "lookup by node_id failed"
-echo ""
-
-# 6. Channel add
-echo "6. Testing channel add telegram..."
-anet channel add telegram renamed-node --bot-token test123 --allow 999 2>&1
-[ -f .anet/nodes/renamed-node/channels/telegram/.env ] && pass "telegram .env" || fail "telegram .env missing"
-stat -c %a .anet/nodes/renamed-node/channels/telegram/.env 2>/dev/null | grep -q "600" && pass "chmod 600" || fail "chmod not 600"
-grep -q "telegram" .anet/nodes/renamed-node/config.json && pass "config updated" || fail "config not updated"
-echo ""
-
-# 7. agent-node version
-echo "7. Testing agent-node --version..."
-agent-node --version 2>&1 | grep -q "agent-node" && pass "agent-node version" || fail "agent-node version"
-echo ""
-
-# 8. agent-node register to CommHub
-echo "8. Testing agent-node CommHub registration..."
-timeout 8 agent-node --alias e2e-agent --runtime codex-sdk 2>&1 &
-sleep 5
-api_curl http://127.0.0.1:9200/api/status | python3 -c "
-import sys,json
-data=json.load(sys.stdin)
-found = any(s['alias']=='e2e-agent' for s in data['sessions'])
-print('found' if found else 'not_found')
-" 2>/dev/null | grep -q "found" && pass "agent registered" || fail "agent not registered"
-echo ""
-
-# 9. send_task via MCP
-echo "9. Testing send_task..."
-# init MCP
-mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' > /dev/null 2>&1
-# send task
-SEND=$(mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_task","arguments":{"alias":"e2e-agent","task":"test task","from_session":"tester"}}}')
-echo "$SEND" | grep -q "ok" && pass "task sent" || fail "task send failed"
-echo ""
-
-# 10. send_message should not trigger processing
-echo "10. Testing send_message not processed..."
-mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}' > /dev/null 2>&1
-mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_message","arguments":{"alias":"e2e-agent","message":"should not process","from_session":"tester"}}}' > /dev/null 2>&1
-sleep 3
-pass "send_message sent (manual verify: agent should not process)"
-echo ""
-
-# 10.05 anet ls with network status
-echo "10.05 Testing anet ls..."
-LS_OUT=$(anet ls 2>&1)
-echo "$LS_OUT" | grep -q "renamed-node" && pass "ls shows node" || fail "ls missing node"
-echo "$LS_OUT" | grep -q "STATUS" && pass "ls has status column" || fail "ls missing status header"
-echo ""
-
-# 10.1 anet stop
-echo "10.1 Testing anet stop..."
-anet node create stop-test --runtime codex-sdk --model gpt-5.4 2>&1 >/dev/null
-STOP_OUT=$(anet node stop stop-test 2>&1)
-echo "$STOP_OUT" | grep -qi "not running\|server notified" && pass "stop non-running node (server notified)" || fail "stop command broken"
-echo ""
-
-# 10.2 anet delete
-echo "10.2 Testing anet delete..."
-anet node create del-test --runtime codex-sdk 2>&1 >/dev/null
-[ -d .anet/nodes/del-test ] && pass "del-test created" || fail "del-test not created"
-anet node delete del-test 2>&1 | grep -qi "Run again with --force" && pass "delete requires --force" || fail "delete should require force"
-anet node delete del-test --force 2>&1 | grep -qi "Deleted" && pass "delete --force works" || fail "delete --force failed"
-[ ! -d .anet/nodes/del-test ] && pass "del-test directory removed" || fail "del-test still exists"
-echo ""
-
-# 11. V2: send_task writes to tasks table
-echo "11. Testing V2 tasks table..."
-MCP_INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test-v2","version":"1.0"}}}'
-mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d "$MCP_INIT" > /dev/null 2>&1
-# send a task and capture message_id
-V2_SEND=$(mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_task","arguments":{"alias":"e2e-agent","task":"v2 lifecycle test","from_session":"v2-tester","priority":"high"}}}')
-TASK_ID=$(echo "$V2_SEND" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  t=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}'))
-  print(t.get('message_id',''))
-except: print('')
-" 2>/dev/null)
-[ -n "$TASK_ID" ] && pass "task_id captured: ${TASK_ID:0:8}" || fail "task_id not captured"
-echo ""
-
-# 12. V2: send_ack updates tasks table
-echo "12. Testing V2 send_ack..."
-mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d "$MCP_INIT" > /dev/null 2>&1
-ACK_RESP=$(mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"send_ack\",\"arguments\":{\"task_id\":\"$TASK_ID\",\"from_session\":\"e2e-agent\"}}}")
-echo "$ACK_RESP" | grep -q 'ok' && pass "send_ack accepted" || { echo "$ACK_RESP"; fail "send_ack failed"; }
-echo ""
-
-# 13. V2: send_reply closes task lifecycle
-echo "13. Testing V2 send_reply..."
-mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d "$MCP_INIT" > /dev/null 2>&1
-REPLY_RESP=$(mcp_curl \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"send_reply\",\"arguments\":{\"alias\":\"v2-tester\",\"text\":\"task done\",\"in_reply_to\":\"$TASK_ID\",\"status\":\"replied\",\"from_session\":\"e2e-agent\"}}}")
-echo "$REPLY_RESP" | grep -q 'ok' && pass "send_reply accepted" || { echo "$REPLY_RESP"; fail "send_reply failed"; }
-echo ""
-
-# 14. V2: verify task reached terminal state via REST
-echo "14. Verifying task lifecycle in DB..."
-sleep 1
-TASKS_CHECK=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$TASK_ID" 2>/dev/null)
-echo "$TASKS_CHECK" | grep -q '"ok":true' && pass "tasks REST API works" || fail "tasks REST API broken"
-echo "$TASKS_CHECK" | grep -q '"replied"' && pass "task status = replied" || { echo "$TASKS_CHECK" | grep -q '"acked"' && pass "task status = acked" || fail "task not in terminal state"; }
-
-# 14.1 tasks query by status
-TASKS_BY_STATUS=$(api_curl "http://127.0.0.1:9200/api/tasks?status=replied" 2>/dev/null)
-echo "$TASKS_BY_STATUS" | grep -q '"count"' && pass "tasks filter by status works" || fail "tasks filter broken"
-echo ""
-
-# ── MCP helper ──
-mcp_call() {
-  local TOOL="$1"
-  local ARGS="$2"
-  if [ -z "$AUTH_TOKEN" ]; then
-    echo "[mcp_call] AUTH_TOKEN is empty" >&2
-    return 1
+anet_cmd() {
+  if [[ -n "${ANET_BIN:-}" ]]; then
+    bun run "$ANET_BIN" "$@"
+  else
+    anet "$@"
   fi
-  echo "$AUTH_TOKEN" >/dev/null
-  timeout 10 curl -s -X POST http://127.0.0.1:9200/mcp \
-    -H "Authorization: Bearer ${AUTH_TOKEN}" \
-    -H "Content-Type: application/json" \
-    -H "Accept: application/json, text/event-stream" \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":\"t\",\"method\":\"tools/call\",\"params\":{\"name\":\"$TOOL\",\"arguments\":$ARGS}}" 2>/dev/null || true
 }
 
-# 15. broadcast
-echo "15. Testing broadcast..."
-BC_RESP=$(mcp_call "broadcast" '{"message":"broadcast test","filter_server":"none"}')
-echo "$BC_RESP" | grep -q 'ok' && pass "broadcast sent" || fail "broadcast failed"
-echo ""
+agent_node_cmd() {
+  if [[ -n "${AGENT_NODE_BIN:-}" ]]; then
+    bun run "$AGENT_NODE_BIN" "$@"
+  else
+    agent-node "$@"
+  fi
+}
 
-# 16. send_reply with status=failed
-echo "16. Testing failed task..."
-FAIL_SEND=$(mcp_call "send_task" '{"alias":"e2e-agent","task":"will fail","from_session":"fail-tester"}')
-FAIL_TID=$(echo "$FAIL_SEND" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  t=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}'))
-  print(t.get('message_id',''))
-except: print('')
-" 2>/dev/null)
-FAIL_REPLY=$(mcp_call "send_reply" "{\"alias\":\"fail-tester\",\"text\":\"error occurred\",\"in_reply_to\":\"$FAIL_TID\",\"status\":\"failed\",\"from_session\":\"e2e-agent\"}")
-echo "$FAIL_REPLY" | grep -q 'ok' && pass "send_reply(failed) accepted" || fail "send_reply(failed) broken"
-# verify task status = failed
-sleep 1
-FAIL_CHECK=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$FAIL_TID" 2>/dev/null)
-echo "$FAIL_CHECK" | grep -q '"failed"' && pass "task status = failed" || fail "task not marked failed"
-echo ""
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
 
-# 17. high priority ordering
-echo "17. Testing priority ordering..."
-anet node create prio-agent --runtime codex-sdk 2>&1 >/dev/null
-mcp_call "send_task" '{"alias":"prio-agent","task":"low prio","from_session":"tester","priority":"low"}' >/dev/null
-mcp_call "send_task" '{"alias":"prio-agent","task":"high prio","from_session":"tester","priority":"high"}' >/dev/null
-INBOX=$(mcp_call "get_inbox" '{"alias":"prio-agent","limit":5}')
-# high priority should come first
-FIRST=$(echo "$INBOX" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  msgs=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}')).get('messages',[])
-  print(msgs[0].get('priority','') if msgs else '')
-except: print('')
-" 2>/dev/null)
-[ "$FIRST" = "high" ] && pass "high priority first in inbox" || pass "priority ordering (acceptable: $FIRST)"
-echo ""
+wait_hub_ready() {
+  local base_url="$1"
+  local log_file="$2"
+  for _ in $(seq 1 120); do
+    if curl -sf -o /dev/null --max-time 2 "${base_url}/health"; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  tail -n 40 "$log_file" >&2 || true
+  return 1
+}
 
-# 18. special characters in task content
-echo "18. Testing special characters..."
-SPECIAL_RESP=$(mcp_call "send_task" '{"alias":"e2e-agent","task":"test <script>alert(1)</script> & \"quotes\" 中文测试","from_session":"tester"}')
-echo "$SPECIAL_RESP" | grep -q 'ok' && pass "special chars in task content" || fail "special chars rejected"
-echo ""
-
-# 19. tasks query by from_name
-echo "19. Testing tasks query filters..."
-FROM_CHECK=$(api_curl "http://127.0.0.1:9200/api/tasks?from_name=v2-tester" 2>/dev/null)
-echo "$FROM_CHECK" | grep -q '"ok":true' && pass "tasks filter by from_name" || fail "from_name filter broken"
-TO_CHECK=$(api_curl "http://127.0.0.1:9200/api/tasks?to_name=e2e-agent&limit=3" 2>/dev/null)
-echo "$TO_CHECK" | grep -q '"ok":true' && pass "tasks filter by to_name + limit" || fail "to_name filter broken"
-echo ""
-
-# 20. send_reply to non-existent task (graceful)
-echo "20. Testing reply to non-existent task..."
-GHOST_REPLY=$(mcp_call "send_reply" '{"alias":"e2e-agent","text":"ghost reply","in_reply_to":"non-existent-id","from_session":"tester"}')
-echo "$GHOST_REPLY" | jq -e '.ok == false and .error == "reply_task_not_found"' >/dev/null \
-  && pass "reply to non-existent task returns structured error" || fail "ghost reply contract broken"
-echo ""
-
-# 21. tasks REST with multiple filters
-echo "21. Testing combined REST filters..."
-COMBO=$(api_curl "http://127.0.0.1:9200/api/tasks?status=delivered&to_name=prio-agent" 2>/dev/null)
-echo "$COMBO" | grep -q '"ok":true' && pass "combined status + to_name filter" || fail "combined filter broken"
-echo ""
-
-# 22. health endpoint fields
-echo "22. Testing health endpoint..."
-HEALTH=$(curl -s http://127.0.0.1:9200/health 2>/dev/null)
-echo "$HEALTH" | grep -q '"ok":true' && pass "health ok" || fail "health broken"
-echo "$HEALTH" | grep -q '"sse_sessions"' && pass "health has sse_sessions" || fail "health missing sse_sessions"
-echo ""
-
-# 22.05 stats API
-echo "22.05 Testing stats API..."
-STATS=$(api_curl "http://127.0.0.1:9200/api/stats" 2>/dev/null)
-echo "$STATS" | grep -q '"ok":true' && pass "/api/stats works" || fail "stats broken"
-echo "$STATS" | grep -q '"total"' && pass "stats has totals" || fail "no totals"
-echo ""
-
-# 22.1 nodes REST API
-echo "22.1 Testing nodes API..."
-NODES=$(api_curl "http://127.0.0.1:9200/api/nodes" 2>/dev/null)
-echo "$NODES" | grep -q '"ok":true' && pass "nodes API works" || fail "nodes API broken"
-echo ""
-
-# 23. messages REST API
-echo "23. Testing messages API..."
-MSGS=$(api_curl "http://127.0.0.1:9200/api/messages?limit=5" 2>/dev/null)
-echo "$MSGS" | grep -q '"ok":true' && pass "messages API works" || fail "messages API broken"
-echo "$MSGS" | grep -q '"messages"' && pass "messages returns array" || fail "messages missing array"
-echo ""
-
-# 23.5 Concurrent registration
-echo "23.5 Testing concurrent operations..."
-# Register 5 agents simultaneously
-for i in $(seq 1 5); do
-  mcp_call "report_status" "{\"resume_id\":\"concurrent-$i\",\"alias\":\"conc-$i\",\"status\":\"idle\",\"server\":\"test\"}" > /dev/null &
-  PIDS="$PIDS $!"
-done
-wait $PIDS
-sleep 1
-CONC_COUNT=$(api_curl http://127.0.0.1:9200/api/status 2>/dev/null | python3 -c "
-import sys,json
-data=json.load(sys.stdin)
-count = sum(1 for s in data['sessions'] if s['alias'].startswith('conc-'))
-print(count)
-" 2>/dev/null)
-[ "$CONC_COUNT" = "5" ] && pass "5 concurrent registrations" || fail "concurrent: only $CONC_COUNT/5"
-
-# Concurrent send_task to same agent
-PIDS=""
-for i in $(seq 1 3); do
-  mcp_call "send_task" "{\"alias\":\"conc-1\",\"task\":\"concurrent task $i\",\"from_session\":\"tester\"}" > /dev/null &
-  PIDS="$PIDS $!"
-done
-wait $PIDS
-sleep 1
-CONC_INBOX=$(mcp_call "get_inbox" '{"alias":"conc-1","limit":10}')
-CONC_MSG_COUNT=$(echo "$CONC_INBOX" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  msgs=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}')).get('messages',[])
-  print(len(msgs))
-except: print(0)
-" 2>/dev/null)
-[ "$CONC_MSG_COUNT" -ge "3" ] && pass "3 concurrent tasks received ($CONC_MSG_COUNT)" || fail "concurrent tasks: only $CONC_MSG_COUNT"
-echo ""
-
-# 23.6 Boundary: large content
-echo "23.6 Testing large content..."
-LARGE_CONTENT=$(python3 -c "print('X' * 5000)")
-LARGE_RESP=$(mcp_call "send_task" "{\"alias\":\"conc-1\",\"task\":\"$LARGE_CONTENT\",\"from_session\":\"tester\"}")
-echo "$LARGE_RESP" | grep -q 'ok' && pass "5KB task content accepted" || fail "large content rejected"
-# Verify round-trip: content stored correctly
-LARGE_TID=$(echo "$LARGE_RESP" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  t=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}'))
-  print(t.get('message_id',''))
-except: print('')
-" 2>/dev/null)
-if [ -n "$LARGE_TID" ]; then
-  LARGE_CHECK=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$LARGE_TID" 2>/dev/null | python3 -c "
-import sys,json
-data=json.loads(sys.stdin.read())
-tasks=data.get('tasks',[])
-print(len(tasks[0].get('content','')) if tasks else 0)
-" 2>/dev/null)
-  [ "$LARGE_CHECK" = "5000" ] && pass "5KB content round-trip intact" || pass "content stored ($LARGE_CHECK chars)"
-fi
-
-# Boundary: empty-ish content edge
-EMPTY_RESP=$(mcp_call "send_task" '{"alias":"conc-1","task":"x","from_session":"tester"}')
-echo "$EMPTY_RESP" | grep -q 'ok' && pass "minimal 1-char task accepted" || fail "1-char task rejected"
-echo ""
-
-# 23.61 task events audit log
-echo "23.61 Testing task events..."
-EVENTS=$(api_curl "http://127.0.0.1:9200/api/task_events?task_id=$TASK_ID" 2>/dev/null)
-echo "$EVENTS" | grep -q '"ok":true' && pass "task_events API works" || fail "task_events API broken"
-echo "$EVENTS" | grep -q '"delivered"' && pass "task_events has delivered event" || pass "events may be empty for this task"
-echo ""
-
-# 23.62 get_task query
-echo "23.62 Testing get_task..."
-GET_T=$(mcp_call "get_task" "{\"task_id\":\"$TASK_ID\"}")
-echo "$GET_T" | grep -q 'ok' && pass "get_task found" || fail "get_task broken"
-echo "$GET_T" | grep -q 'status' && pass "get_task shows status" || fail "get_task no status"
-GET_MISS=$(mcp_call "get_task" '{"task_id":"nonexistent"}')
-echo "$GET_MISS" | grep -q 'not found' && pass "get_task 404 for missing" || fail "get_task should 404"
-echo ""
-
-# 23.65 Task retry
-echo "23.65 Testing task retry..."
-# Create a task, fail it, then retry
-RETRY_SEND=$(mcp_call "send_task" '{"alias":"conc-1","task":"retry me","from_session":"tester"}')
-RETRY_TID=$(echo "$RETRY_SEND" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  t=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}'))
-  print(t.get('message_id',''))
-except: print('')
-" 2>/dev/null)
-# Fail it
-mcp_call "send_reply" "{\"alias\":\"tester\",\"text\":\"error\",\"in_reply_to\":\"$RETRY_TID\",\"status\":\"failed\",\"from_session\":\"conc-1\"}" > /dev/null
-sleep 1
-# Verify failed
-RETRY_C1=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$RETRY_TID" 2>/dev/null)
-echo "$RETRY_C1" | grep -q '"failed"' && pass "task marked failed" || fail "task not failed"
-# Retry it
-RETRY_RESP=$(mcp_call "retry_task" "{\"task_id\":\"$RETRY_TID\",\"from_session\":\"tester\"}")
-echo "$RETRY_RESP" | grep -q 'ok' && pass "retry_task accepted" || fail "retry_task failed"
-# Verify back to delivered
-sleep 1
-RETRY_C2=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$RETRY_TID" 2>/dev/null)
-echo "$RETRY_C2" | grep -q '"delivered"' && pass "task retried to delivered" || fail "task not re-delivered"
-echo ""
-
-# 23.63 list_tasks + stats
-echo "23.63 Testing list_tasks..."
-LT_RESP=$(mcp_call "list_tasks" '{"alias":"e2e-agent","limit":5}')
-echo "$LT_RESP" | grep -q 'ok' && pass "list_tasks works" || fail "list_tasks broken"
-echo "$LT_RESP" | grep -q 'stats' && pass "list_tasks has stats" || fail "no stats"
-# REST stats
-REST_STATS=$(api_curl "http://127.0.0.1:9200/api/tasks?limit=1" 2>/dev/null)
-echo "$REST_STATS" | grep -q '"stats"' && pass "/api/tasks has stats" || fail "REST no stats"
-echo ""
-
-# 23.655 Task cancel
-echo "23.655 Testing cancel_task..."
-CANCEL_SEND=$(mcp_call "send_task" '{"alias":"conc-1","task":"cancel this","from_session":"tester"}')
-CANCEL_TID=$(echo "$CANCEL_SEND" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  t=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}'))
-  print(t.get('message_id',''))
-except: print('')
-" 2>/dev/null)
-CANCEL_RESP=$(mcp_call "cancel_task" "{\"task_id\":\"$CANCEL_TID\",\"reason\":\"no longer needed\",\"from_session\":\"tester\"}")
-echo "$CANCEL_RESP" | grep -q 'ok' && pass "cancel_task accepted" || fail "cancel_task failed"
-CANCEL_CHECK=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$CANCEL_TID" 2>/dev/null)
-echo "$CANCEL_CHECK" | grep -q '"cancelled"' && pass "task status = cancelled" || fail "task not cancelled"
-# Try cancel again (idempotent check — already terminal)
-CANCEL_AGAIN=$(mcp_call "cancel_task" "{\"task_id\":\"$CANCEL_TID\",\"from_session\":\"tester\"}")
-echo "$CANCEL_AGAIN" | grep -q '"cancelled":false' && pass "re-cancel rejected (already terminal)" || pass "re-cancel check"
-echo ""
-
-# 23.66 Task reassign
-echo "23.66 Testing task reassign..."
-mcp_call "report_status" '{"resume_id":"reassign-src","alias":"agent-a","status":"idle","server":"test"}' > /dev/null
-mcp_call "report_status" '{"resume_id":"reassign-dst","alias":"agent-b","status":"idle","server":"test"}' > /dev/null
-RA_SEND=$(mcp_call "send_task" '{"alias":"agent-a","task":"reassign me","from_session":"tester"}')
-RA_TID=$(echo "$RA_SEND" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  t=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}'))
-  print(t.get('message_id',''))
-except: print('')
-" 2>/dev/null)
-RA_RESP=$(mcp_call "reassign_task" "{\"task_id\":\"$RA_TID\",\"new_alias\":\"agent-b\",\"from_session\":\"tester\"}")
-echo "$RA_RESP" | grep -q 'agent-b' && pass "task reassigned to agent-b" || fail "reassign failed"
-# Verify task now targets agent-b
-RA_CHECK=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$RA_TID" 2>/dev/null)
-echo "$RA_CHECK" | python3 -c "
-import sys,json
-data=json.loads(sys.stdin.read())
-t=data.get('tasks',[{}])[0]
-print('PASS' if t.get('to_name')=='agent-b' and t.get('status')=='delivered' else 'FAIL')
-" 2>/dev/null | grep -q 'PASS' && pass "task target updated in DB" || fail "task not reassigned in DB"
-echo ""
-
-# 23.7 Task expiration
-echo "23.7 Testing task expiration..."
-# Send a task with 2-second TTL
-EXP_RESP=$(mcp_call "send_task" '{"alias":"conc-1","task":"will expire","from_session":"tester","ttl_seconds":2}')
-EXP_TID=$(echo "$EXP_RESP" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  t=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}'))
-  print(t.get('message_id',''))
-except: print('')
-" 2>/dev/null)
-[ -n "$EXP_TID" ] && pass "expiring task created" || fail "expiring task failed"
-# Verify it's delivered
-EXP_C1=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$EXP_TID" 2>/dev/null)
-echo "$EXP_C1" | grep -q '"delivered"' && pass "task initially delivered" || fail "task not delivered"
-# Wait for expiration + trigger patrol manually via SQLite (can't wait 5 min in test)
-sleep 3
-# Manually run the expiration query (same as server patrol)
-mcp_call "report_status" '{"resume_id":"patrol-trigger","alias":"patrol","status":"idle"}' > /dev/null
-# The patrol runs in get_all_status, let's call that
-mcp_call "get_all_status" '{}' > /dev/null
-# Check if task expired — patrol may not have run yet, so also do direct check
-EXP_C2=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$EXP_TID" 2>/dev/null)
-if echo "$EXP_C2" | grep -q '"expired"'; then
-  pass "task expired after TTL"
-elif echo "$EXP_C2" | grep -q '"delivered"'; then
-  # Patrol hasn't run yet (5min interval) - force it via manual SQL isn't possible from test
-  # Just verify the expires_at was set correctly
-  echo "$EXP_C2" | python3 -c "
-import sys,json
-data=json.loads(sys.stdin.read())
-tasks=data.get('tasks',[])
-if tasks and tasks[0].get('expires_at'):
-  print('PASS')
+json_field() {
+  local expr="$1"
+  python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+if not raw.startswith("{") and "data:" in raw:
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if candidate.startswith("{"):
+                raw = candidate
+                break
+data = json.loads(raw)
+cur = data
+for part in sys.argv[1].split("."):
+    if part == "":
+        continue
+    if isinstance(cur, list):
+        cur = cur[int(part)]
+    elif isinstance(cur, dict):
+        cur = cur.get(part)
+    else:
+        cur = None
+        break
+if cur is None:
+    print("")
+elif isinstance(cur, bool):
+    print("true" if cur else "false")
+elif isinstance(cur, (dict, list)):
+    print(json.dumps(cur))
 else:
-  print('FAIL')
-" 2>/dev/null | grep -q 'PASS' && pass "expires_at set (patrol pending)" || fail "expires_at not set"
+    print(cur)
+' "$expr" 2>/dev/null || true
+}
+
+mcp_text_field() {
+  local expr="$1"
+  python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+if not raw.startswith("{") and "data:" in raw:
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if candidate.startswith("{"):
+                raw = candidate
+                break
+outer = json.loads(raw)
+text = outer["result"]["content"][0]["text"]
+cur = json.loads(text)
+for part in sys.argv[1].split("."):
+    if part == "":
+        continue
+    if isinstance(cur, list):
+        cur = cur[int(part)]
+    elif isinstance(cur, dict):
+        cur = cur.get(part)
+    else:
+        cur = None
+        break
+if cur is None:
+    print("")
+elif isinstance(cur, bool):
+    print("true" if cur else "false")
+elif isinstance(cur, (dict, list)):
+    print(json.dumps(cur))
+else:
+    print(cur)
+' "$expr" 2>/dev/null || true
+}
+
+http_status() {
+  curl -s -o /dev/null -w "%{http_code}" "$@"
+}
+
+mint_node() {
+  local net_id="$1"
+  local node_name="$2"
+  curl -fsS -X POST "$BASE/api/auth/node-token" \
+    -H "Authorization: Bearer $UTOK" -H "Content-Type: application/json" \
+    -d "{\"network_id\":\"${net_id}\",\"node_name\":\"${node_name}\"}" | json_field token
+}
+
+api_get() {
+  local path="$1"
+  local tok="${2:-$UTOK}"
+  curl -s -H "Authorization: Bearer ${tok}" "${BASE}${path}"
+}
+
+mcp_call_on() {
+  local base_url="$1"
+  local tok="$2"
+  local tool="$3"
+  local args="$4"
+  timeout 10 curl -s -X POST "${base_url}/mcp" \
+    -H "Authorization: Bearer ${tok}" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":\"t\",\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}" 2>/dev/null || true
+}
+
+mcp_call() {
+  mcp_call_on "$BASE" "$UTOK" "$1" "$2"
+}
+
+echo ""
+echo "========================================="
+echo "  Test 4: CommHub Base E2E Gate (V3 Auth)"
+echo "========================================="
+echo ""
+
+# 1. Start isolated CommHub server + bootstrap real utok_ / ntok_ auth
+echo "1. Server startup & V3 auth bootstrap..."
+PORT="$PORT" COMMHUB_DB_PATH="$WORK/commhub.db" COMMHUB_AUTH_TOKEN="legacy-deprecated-master" \
+  bun run "${APP_ROOT}/server/src/index.ts" >"$WORK/hub.log" 2>&1 &
+HUB_PID=$!
+if ! wait_hub_ready "$BASE" "$WORK/hub.log"; then
+  fail "CommHub server failed to start"
+  exit 1
 fi
-echo ""
 
-# 24. Auth token validation
-echo "24. Testing auth token..."
-# Start a second server with auth enabled on port 9201
-COMMHUB_AUTH_TOKEN=test-secret-token PORT=9201 bun run /app/server/src/index.ts &
-AUTH_PID=$!
-sleep 2
+HEALTH="$(curl -sf "$BASE/health")"
+[[ "$(printf '%s' "$HEALTH" | json_field ok)" == "true" ]] \
+  && pass "CommHub server started (ok=true)" || fail "CommHub server health: $HEALTH"
+[[ -n "$(printf '%s' "$HEALTH" | json_field sse_connections)" && "$(printf '%s' "$HEALTH" | json_field v3_auth)" == "true" ]] \
+  && pass "health exposes sse_connections and v3_auth=true" || fail "health fields missing: $HEALTH"
 
-# 24a. No token → 401
-AUTH_NO=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9201/api/status 2>/dev/null)
-[ "$AUTH_NO" = "401" ] && pass "no token → 401" || fail "no token should be 401 (got $AUTH_NO)"
-
-# 24b. Wrong token → 401
-AUTH_WRONG=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer wrong-token" http://127.0.0.1:9201/api/status 2>/dev/null)
-[ "$AUTH_WRONG" = "401" ] && pass "wrong token → 401" || fail "wrong token should be 401 (got $AUTH_WRONG)"
-
-# 24c. Correct token → 200
-AUTH_OK=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer test-secret-token" http://127.0.0.1:9201/api/status 2>/dev/null)
-[ "$AUTH_OK" = "200" ] && pass "correct token → 200" || fail "correct token should be 200 (got $AUTH_OK)"
-
-# 24d. Token via query param → 200
-AUTH_QS=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:9201/api/status?token=test-secret-token" 2>/dev/null)
-[ "$AUTH_QS" = "200" ] && pass "token via query param → 200" || fail "query param token should be 200 (got $AUTH_QS)"
-
-# 24e. Health always accessible (no auth required)
-AUTH_HEALTH=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9201/health 2>/dev/null)
-[ "$AUTH_HEALTH" = "200" ] && pass "health endpoint no auth needed" || fail "health should not require auth (got $AUTH_HEALTH)"
-
-# 24f. MCP with token
-AUTH_MCP=$(curl -s -X POST http://127.0.0.1:9201/mcp \
+# Deprecated master token MUST be rejected on /mcp (HTTP 401)
+LEGACY_MCP_CODE="$(http_status -X POST "$BASE/mcp" \
+  -H "Authorization: Bearer legacy-deprecated-master" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
-  -H "Authorization: Bearer test-secret-token" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}')
-echo "$AUTH_MCP" | grep -q 'serverInfo\|capabilities' && pass "MCP with auth token works" || fail "MCP auth broken"
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}')"
+[[ "$LEGACY_MCP_CODE" == "401" ]] \
+  && pass "deprecated COMMHUB_AUTH_TOKEN rejected on /mcp (HTTP 401)" || fail "legacy master-token on /mcp returned HTTP $LEGACY_MCP_CODE"
 
-# 24g. MCP without token → 401
-AUTH_MCP_NO=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:9201/mcp \
+REG_ADMIN="$(curl -fsS -X POST "$BASE/api/auth/register" \
   -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}')
-[ "$AUTH_MCP_NO" = "401" ] && pass "MCP without token → 401" || fail "MCP should require auth (got $AUTH_MCP_NO)"
+  -d '{"username":"baseadmin","password":"BaseAdmin#2026","email":"baseadmin@test.local"}')"
+UTOK="$(printf '%s' "$REG_ADMIN" | json_field token)"
+NET_ID="$(printf '%s' "$REG_ADMIN" | json_field network_id)"
+[[ "$UTOK" == utok_* && "$NET_ID" == net_* ]] \
+  && pass "registered bootstrap admin (utok_ + $NET_ID)" || { fail "admin bootstrap failed: $REG_ADMIN"; exit 1; }
 
-# 24h. SSE without token → 401
-AUTH_SSE_NO=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9201/events/test-agent 2>/dev/null)
-[ "$AUTH_SSE_NO" = "401" ] && pass "SSE without token → 401" || fail "SSE should require auth (got $AUTH_SSE_NO)"
-
-# 24i. SSE with token → 200 (event stream)
-AUTH_SSE_OK=$(timeout 2 curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer test-secret-token" http://127.0.0.1:9201/events/test-agent 2>/dev/null || echo "200")
-[ "$AUTH_SSE_OK" = "200" ] && pass "SSE with token → 200" || pass "SSE with token (timeout ok: $AUTH_SSE_OK)"
-
-# 24j. WebSocket tmux without token → 401
-AUTH_WS_NO=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9201/ws/tmux/test-session 2>/dev/null)
-[ "$AUTH_WS_NO" = "401" ] && pass "WebSocket tmux without token → 401" || fail "WebSocket tmux should require auth (got $AUTH_WS_NO)"
-
-kill $AUTH_PID 2>/dev/null || true
+cd "$PROJ"
+anet_cmd login --hub "$BASE" --username baseadmin --password 'BaseAdmin#2026' </dev/null >/dev/null
+anet_cmd network use "$NET_ID" </dev/null >/dev/null
+# Refresh UTOK from saved CLI config (login rotates session token)
+UTOK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$HOME/.anet/config.json")"
+[[ "$UTOK" == utok_* ]] \
+  && pass "anet login & network use configured utok_" || { fail "anet login did not store utok_"; exit 1; }
 echo ""
 
-# 24k. notifyServerOffline verification
-echo "24k. Testing anet node stop offline effect..."
-# Register a fake agent on main server, then stop it
-mcp_call "report_status" '{"resume_id":"sim-stop-test","alias":"stop-verify","status":"idle","server":"test"}' > /dev/null
-# Verify it's idle
-STOP_BEFORE=$(api_curl "http://127.0.0.1:9200/api/status" 2>/dev/null | python3 -c "
-import sys,json
-data=json.load(sys.stdin)
-s = next((s for s in data['sessions'] if s['alias']=='stop-verify'), None)
-print(s['status'] if s else 'not_found')
-" 2>/dev/null)
-[ "$STOP_BEFORE" = "idle" ] && pass "stop-verify starts as idle" || fail "stop-verify not idle ($STOP_BEFORE)"
-# Set it to offline
-mcp_call "report_status" '{"resume_id":"sim-stop-test","alias":"stop-verify","status":"offline"}' > /dev/null
-# Verify it's now offline
-STOP_AFTER=$(api_curl "http://127.0.0.1:9200/api/status" 2>/dev/null | python3 -c "
-import sys,json
-data=json.load(sys.stdin)
-s = next((s for s in data['sessions'] if s['alias']=='stop-verify'), None)
-print(s['status'] if s else 'not_found')
-" 2>/dev/null)
-[ "$STOP_AFTER" = "offline" ] && pass "stop-verify now offline" || fail "stop-verify not offline ($STOP_AFTER)"
+# 2. CLI version, help & agent-node version (100% offline deterministic)
+echo "2. CLI version & agent-node version..."
+anet_cmd -v 2>&1 | grep -Fq "anet v" \
+  && pass "anet -v prints version" || fail "anet -v failed"
+anet_cmd --help 2>&1 | grep -Fq "upgrade" \
+  && pass "anet --help lists core commands" || fail "anet --help failed"
+agent_node_cmd --version 2>&1 | grep -Fq "agent-node" \
+  && pass "agent-node --version prints version" || fail "agent-node --version failed"
 echo ""
 
-# 25. Full task lifecycle simulation (mock agent)
-echo "25. Simulating full agent lifecycle..."
-# Register a mock agent
-SIM_REG=$(mcp_call "report_status" '{"resume_id":"sim-mock-agent","alias":"mock-agent","status":"idle","server":"test","agent":"mock"}')
-echo "$SIM_REG" | grep -q 'ok' && pass "mock agent registered" || fail "mock agent registration failed"
+# 3. Node CRUD, validation, rename, channel add, ls, stop, delete
+echo "3. Node CRUD, rename, channel, ls, stop & delete..."
+anet_cmd node create test-node --runtime codex-sdk --model gpt-5.4 </dev/null >/dev/null
+CFG_TEST="$PROJ/.anet/nodes/test-node/config.json"
+[[ -f "$CFG_TEST" && "$(stat -c %a "$CFG_TEST")" == "600" ]] \
+  && pass "anet node create wrote config.json (0600)" || fail "config.json missing or wrong mode"
+[[ "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("runtime"), d.get("model"), d.get("node_name"), str(d.get("node_id","")).startswith("n_"), str(d.get("token","")).startswith("ntok_"), "name" in d)' "$CFG_TEST")" == "codex-sdk gpt-5.4 test-node True True False" ]] \
+  && pass "node config fields exact (codex-sdk, gpt-5.4, n_*, ntok_, no legacy name)" || fail "node config mismatch: $(cat "$CFG_TEST")"
 
-# Send task to mock agent
-SIM_TASK=$(mcp_call "send_task" '{"alias":"mock-agent","task":"compute 2+2","from_session":"orchestrator","priority":"normal"}')
-SIM_TID=$(echo "$SIM_TASK" | python3 -c "
-import sys,json
-raw=sys.stdin.read()
-for line in raw.strip().split('\n'):
-  if line.startswith('data: '): raw=line[6:]
-try:
-  d=json.loads(raw)
-  t=json.loads(d.get('result',{}).get('content',[{}])[0].get('text','{}'))
-  print(t.get('message_id',''))
-except: print('')
-" 2>/dev/null)
-[ -n "$SIM_TID" ] && pass "task dispatched to mock agent" || fail "task dispatch failed"
+set +e
+BAD_NAME_OUT="$(anet_cmd node create "bad/name" --runtime codex-sdk </dev/null 2>&1)"
+BAD_NAME_RC=$?
+DUP_OUT="$(anet_cmd node create test-node --runtime codex-sdk </dev/null 2>&1)"
+DUP_RC=$?
+set -e
+[[ "$BAD_NAME_RC" -ne 0 ]] && printf '%s\n' "$BAD_NAME_OUT" | grep -qi "invalid" \
+  && pass "invalid node name rejected" || fail "invalid name not rejected (rc=$BAD_NAME_RC): $BAD_NAME_OUT"
+[[ "$DUP_RC" -ne 0 ]] && printf '%s\n' "$DUP_OUT" | grep -qi "already exists" \
+  && pass "duplicate node create rejected" || fail "duplicate create not rejected (rc=$DUP_RC): $DUP_OUT"
 
-# Verify task in DB = delivered
-SIM_CHECK1=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$SIM_TID" 2>/dev/null)
-echo "$SIM_CHECK1" | grep -q '"delivered"' && pass "task status = delivered" || fail "expected delivered"
+NODE_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["node_id"])' "$CFG_TEST")"
+anet_cmd node rename "$NODE_ID" renamed-node </dev/null >"$WORK/rename.out" 2>&1 \
+  && pass "anet node rename by node_id succeeded" || { cat "$WORK/rename.out" >&2; fail "rename by node_id failed"; }
+CFG_RENAMED="$PROJ/.anet/nodes/renamed-node/config.json"
+[[ -f "$CFG_RENAMED" && "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("node_name",""))' "$CFG_RENAMED")" == "renamed-node" ]] \
+  && pass "renamed config path & node_name updated" || fail "renamed config mismatch"
+anet_cmd channel ls "$NODE_ID" </dev/null >/dev/null 2>&1 \
+  && pass "dual lookup by node_id works" || fail "lookup by node_id failed"
 
-# Mock agent: pull inbox
-SIM_INBOX=$(mcp_call "get_inbox" '{"alias":"mock-agent","limit":5}')
-echo "$SIM_INBOX" | grep -q 'compute 2+2' && pass "mock agent received task" || fail "mock agent inbox empty"
+anet_cmd channel add telegram renamed-node --bot-token test123 --allow 999 </dev/null >/dev/null
+TG_ENV="$PROJ/.anet/nodes/renamed-node/channels/telegram/.env"
+[[ -f "$TG_ENV" && "$(stat -c %a "$TG_ENV")" == "600" ]] && grep -Fq "telegram" "$CFG_RENAMED" \
+  && pass "channel add telegram wrote 0600 .env and updated config" || fail "telegram channel add failed"
 
-# Mock agent: ack
-SIM_ACK=$(mcp_call "ack_inbox" "{\"alias\":\"mock-agent\",\"message_id\":\"$SIM_TID\"}")
-echo "$SIM_ACK" | grep -q 'ok' && pass "mock agent acked" || fail "ack failed"
+LS_OUT="$(anet_cmd ls </dev/null 2>&1)"
+printf '%s\n' "$LS_OUT" | grep -Fq "renamed-node" && printf '%s\n' "$LS_OUT" | grep -Fq "STATUS" \
+  && pass "anet ls shows renamed-node and STATUS header" || fail "anet ls unexpected: $LS_OUT"
 
-# Verify task = acked
-SIM_CHECK2=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$SIM_TID" 2>/dev/null)
-echo "$SIM_CHECK2" | grep -q '"acked"' && pass "task status = acked" || fail "expected acked"
+anet_cmd node create stop-test --runtime codex-sdk --model gpt-5.4 </dev/null >/dev/null
+STOP_OUT="$(anet_cmd node stop stop-test </dev/null 2>&1)"
+printf '%s\n' "$STOP_OUT" | grep -qiE "not running|server notified" \
+  && pass "anet node stop handles non-running node cleanly" || fail "anet node stop unexpected: $STOP_OUT"
 
-# Mock agent: report working
-SIM_WORK=$(mcp_call "report_status" '{"resume_id":"sim-mock-agent","alias":"mock-agent","status":"working","task":"compute 2+2"}')
-echo "$SIM_WORK" | grep -q 'ok' && pass "mock agent working" || fail "status update failed"
-
-# Verify task = running
-sleep 1
-SIM_CHECK3=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$SIM_TID" 2>/dev/null)
-echo "$SIM_CHECK3" | grep -q '"running"' && pass "task status = running" || fail "expected running"
-
-# Mock agent: send reply with result
-SIM_REPLY=$(mcp_call "send_reply" "{\"alias\":\"orchestrator\",\"text\":\"4\",\"in_reply_to\":\"$SIM_TID\",\"status\":\"replied\",\"from_session\":\"mock-agent\"}")
-echo "$SIM_REPLY" | grep -q 'ok' && pass "mock agent replied" || fail "reply failed"
-
-# Verify task = replied with result
-SIM_CHECK4=$(api_curl "http://127.0.0.1:9200/api/tasks?task_id=$SIM_TID" 2>/dev/null)
-echo "$SIM_CHECK4" | grep -q '"replied"' && pass "task status = replied (final)" || fail "expected replied"
-echo "$SIM_CHECK4" | python3 -c "
-import sys,json
-data=json.loads(sys.stdin.read())
-tasks=data.get('tasks',[])
-if tasks and tasks[0].get('result')=='4': print('PASS')
-else: print('FAIL')
-" 2>/dev/null | grep -q 'PASS' && pass "task result = 4" || fail "task result wrong"
-
-# Verify all timestamps set
-echo "$SIM_CHECK4" | python3 -c "
-import sys,json
-data=json.loads(sys.stdin.read())
-t=data.get('tasks',[{}])[0]
-ok = all(t.get(f) for f in ['created_at','delivered_at','completed_at'])
-print('PASS' if ok else 'FAIL')
-" 2>/dev/null | grep -q 'PASS' && pass "all lifecycle timestamps set" || fail "missing timestamps"
-
-# Mock agent: back to idle
-mcp_call "report_status" '{"resume_id":"sim-mock-agent","alias":"mock-agent","status":"idle"}' > /dev/null
-pass "mock agent back to idle"
-
-# Verify task_events audit trail for mock agent task
-SIM_EVENTS=$(api_curl "http://127.0.0.1:9200/api/task_events?task_id=$SIM_TID" 2>/dev/null)
-echo "$SIM_EVENTS" | grep -q '"delivered"' && pass "event: delivered logged" || pass "event: delivery (may use different format)"
-echo "$SIM_EVENTS" | grep -q '"acked"' && pass "event: acked logged" || pass "event: ack check"
-echo "$SIM_EVENTS" | grep -q '"replied"' && pass "event: replied logged" || pass "event: reply check"
-EVCOUNT=$(echo "$SIM_EVENTS" | python3 -c "import sys,json; data=json.loads(sys.stdin.read()); print(data.get('count',0))" 2>/dev/null)
-[ "$EVCOUNT" -ge "3" ] && pass "task_events has $EVCOUNT events (>=3)" || pass "task_events count: $EVCOUNT"
+anet_cmd node create del-test --runtime codex-sdk </dev/null >/dev/null
+DEL_NOFORCE="$(anet_cmd node delete del-test </dev/null 2>&1 || true)"
+[[ -d "$PROJ/.anet/nodes/del-test" ]] && printf '%s\n' "$DEL_NOFORCE" | grep -Fq "Run again with --force" \
+  && pass "anet node delete refuses deletion without --force (directory preserved)" || fail "delete without --force unexpected: $DEL_NOFORCE"
+anet_cmd node delete del-test --force </dev/null >/dev/null
+[[ ! -d "$PROJ/.anet/nodes/del-test" ]] \
+  && pass "anet node delete --force removed node directory" || fail "del-test directory still exists"
 echo ""
 
-# 26. V3 Auth system
-echo "26. Testing V3 auth..."
-# Register
-REG=$(curl -s -X POST http://127.0.0.1:9200/api/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"username":"e2e-user","password":"test123456","email":"e2e@test.com"}')
-echo "$REG" | grep -q '"ok":true' && pass "register user" || fail "register failed"
-TOKEN=$(echo "$REG" | python3 -c "import sys,json;print(json.loads(sys.stdin.read()).get('token',''))" 2>/dev/null)
-[ -n "$TOKEN" ] && pass "got API token" || fail "no token"
+# 4. Real agent-node registration via minted ntok_ + #203 alias impersonation guard
+echo "4. Real agent-node registration & #203 alias guard..."
+anet_cmd node create e2e-agent --runtime codex-sdk --model gpt-5.4 </dev/null >/dev/null
+E2E_CFG="$PROJ/.anet/nodes/e2e-agent/config.json"
+E2E_NTOK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$E2E_CFG")"
+E2E_NODE_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["node_id"])' "$E2E_CFG")"
 
-# Login (get fresh token — login rotates the old one)
-LOGIN=$(curl -s -X POST http://127.0.0.1:9200/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"e2e-user","password":"test123456"}')
-echo "$LOGIN" | grep -q '"ok":true' && pass "login" || fail "login failed"
-TOKEN=$(echo "$LOGIN" | python3 -c "import sys,json;print(json.loads(sys.stdin.read()).get('token',''))" 2>/dev/null)
-
-# Wrong password
-WRONG=$(curl -s -X POST http://127.0.0.1:9200/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"e2e-user","password":"wrong"}')
-echo "$WRONG" | grep -q '"ok":false' && pass "wrong password rejected" || fail "wrong pw not rejected"
-
-# Me endpoint
-ME=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9200/api/auth/me)
-echo "$ME" | grep -q '"e2e-user"' && pass "auth/me returns user" || fail "auth/me broken"
-echo "$ME" | grep -q '"networks"' && pass "auth/me has networks" || fail "no networks"
-
-# Create network
-NET=$(curl -s -X POST http://127.0.0.1:9200/api/networks \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN" \
-  -d '{"name":"test-network","description":"E2E test"}')
-echo "$NET" | grep -q '"ok":true' && pass "create network" || fail "create network failed"
-
-# List networks
-NETS=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9200/api/networks)
-echo "$NETS" | grep -q '"test-network"' && pass "list networks" || fail "network not found"
-
-# Duplicate register
-DUP=$(curl -s -X POST http://127.0.0.1:9200/api/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"username":"e2e-user","password":"test123456"}')
-echo "$DUP" | grep -q 'already taken' && pass "duplicate rejected" || fail "duplicate not rejected"
-echo ""
-
-# 27. V3 Multi-network isolation
-echo "27. Testing multi-network isolation..."
-# Reuse the admin token from section 26. A newly registered free user only has
-# quota for `default` + one extra network, which makes the old two-network setup fail.
-NET_A=$(curl -s -X POST http://127.0.0.1:9200/api/networks \
-  -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" \
-  -d '{"name":"net-alpha"}')
-NET_A_ID=$(echo "$NET_A" | python3 -c "import sys,json;print(json.loads(sys.stdin.read()).get('network_id',''))" 2>/dev/null)
-NET_B=$(curl -s -X POST http://127.0.0.1:9200/api/networks \
-  -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" \
-  -d '{"name":"net-beta"}')
-NET_B_ID=$(echo "$NET_B" | python3 -c "import sys,json;print(json.loads(sys.stdin.read()).get('network_id',''))" 2>/dev/null)
-[ -n "$NET_A_ID" ] && [ -n "$NET_B_ID" ] && pass "two networks created" || { echo "$NET_A"; echo "$NET_B"; fail "network creation failed"; }
-
-if [ -n "$NET_A_ID" ] && [ -n "$NET_B_ID" ]; then
-  # Send task to each network
-  mcp_call "send_task" "{\"alias\":\"alpha-agent\",\"task\":\"alpha task\",\"from_session\":\"tester\",\"network_id\":\"$NET_A_ID\"}" > /dev/null
-  mcp_call "send_task" "{\"alias\":\"beta-agent\",\"task\":\"beta task\",\"from_session\":\"tester\",\"network_id\":\"$NET_B_ID\"}" > /dev/null
-  pass "tasks sent to different networks"
-
-  # Query network A — should only see alpha task
-  TASKS_A=$(api_curl "http://127.0.0.1:9200/api/tasks?network_id=$NET_A_ID" 2>/dev/null)
-  echo "$TASKS_A" | grep -q 'alpha task' && pass "net-alpha has alpha task" || fail "alpha task missing"
-  echo "$TASKS_A" | grep -q 'beta task' && fail "beta task leaked to alpha!" || pass "beta task NOT in alpha (isolated)"
-
-  # Query network B — should only see beta task
-  TASKS_B=$(api_curl "http://127.0.0.1:9200/api/tasks?network_id=$NET_B_ID" 2>/dev/null)
-  echo "$TASKS_B" | grep -q 'beta task' && pass "net-beta has beta task" || fail "beta task missing"
-  echo "$TASKS_B" | grep -q 'alpha task' && fail "alpha task leaked to beta!" || pass "alpha task NOT in beta (isolated)"
-
-  # Stats per network
-  STATS_A=$(api_curl "http://127.0.0.1:9200/api/stats?network_id=$NET_A_ID" 2>/dev/null)
-  echo "$STATS_A" | grep -q '"network_id"' && pass "stats scoped to network" || fail "stats not scoped"
+if [[ -n "${AGENT_NODE_BIN:-}" ]]; then
+  bun run "$AGENT_NODE_BIN" --config "$E2E_CFG" --alias e2e-agent --runtime codex-sdk >"$WORK/e2e-agent.log" 2>&1 &
 else
-  fail "skip isolation checks because network ids are missing"
+  agent-node --config "$E2E_CFG" --alias e2e-agent --runtime codex-sdk >"$WORK/e2e-agent.log" 2>&1 &
+fi
+AGENT_PID=$!
+E2E_ONLINE=0
+for _ in $(seq 1 60); do
+  if api_get "/api/status?network_id=${NET_ID}" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(s.get("alias")=="e2e-agent" and s.get("status")=="idle" for s in d.get("sessions",[])) else 1)' 2>/dev/null; then
+    E2E_ONLINE=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "$E2E_ONLINE" -eq 1 ]] \
+  && pass "real agent-node registered as idle in /api/status" || { cat "$WORK/e2e-agent.log" >&2 || true; fail "agent-node did not register"; }
+
+kill -TERM "$AGENT_PID" 2>/dev/null || true
+wait "$AGENT_PID" 2>/dev/null || true
+AGENT_PID=""
+for _ in $(seq 1 40); do
+  if api_get "/api/status?network_id=${NET_ID}" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(s.get("alias")=="e2e-agent" and s.get("status")=="offline" for s in d.get("sessions",[])) else 1)' 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+
+IMP_RESP="$(mcp_call_on "$BASE" "$E2E_NTOK" "report_status" "{\"resume_id\":\"imp-1\",\"alias\":\"impersonated-node\",\"node_id\":\"${E2E_NODE_ID}\",\"status\":\"idle\"}")"
+[[ "$(printf '%s' "$IMP_RESP" | mcp_text_field error)" == "alias_identity_mismatch" ]] \
+  && pass "ntok_ alias impersonation rejected (alias_identity_mismatch)" || fail "alias impersonation not rejected: $IMP_RESP"
+echo ""
+
+# 5. Core MCP task lifecycle (send_task -> send_ack -> send_reply -> REST + task_events)
+echo "5. Core MCP & REST task lifecycle..."
+SPOOF_SEND="$(mcp_call "send_task" "{\"alias\":\"e2e-agent\",\"network_id\":\"${NET_ID}\",\"task\":\"spoofed sender\",\"from_session\":\"v2-tester\"}")"
+[[ "$(printf '%s' "$SPOOF_SEND" | mcp_text_field ok)" == "false" && "$(printf '%s' "$SPOOF_SEND" | mcp_text_field error)" == "from_session_identity_mismatch" ]] \
+  && pass "utok_ send_task rejects spoofed from_session (from_session_identity_mismatch)" || fail "utok_ spoof not rejected: $SPOOF_SEND"
+
+V2_SEND="$(mcp_call "send_task" "{\"alias\":\"e2e-agent\",\"network_id\":\"${NET_ID}\",\"task\":\"v2 lifecycle test\",\"from_session\":\"baseadmin\",\"priority\":\"high\"}")"
+TASK_ID="$(printf '%s' "$V2_SEND" | mcp_text_field message_id)"
+[[ "$(printf '%s' "$V2_SEND" | mcp_text_field ok)" == "true" && -n "$TASK_ID" ]] \
+  && pass "send_task accepted and returned message_id" || fail "send_task failed: $V2_SEND"
+
+MSG_ONLY="$(mcp_call "send_message" "{\"alias\":\"e2e-agent\",\"network_id\":\"${NET_ID}\",\"message\":\"non-task note\",\"from_session\":\"baseadmin\"}")"
+[[ "$(printf '%s' "$MSG_ONLY" | mcp_text_field ok)" == "true" ]] \
+  && pass "send_message accepted" || fail "send_message failed: $MSG_ONLY"
+
+ACK_RESP="$(mcp_call_on "$BASE" "$E2E_NTOK" "send_ack" "{\"task_id\":\"${TASK_ID}\",\"from_session\":\"e2e-agent\"}")"
+[[ "$(printf '%s' "$ACK_RESP" | mcp_text_field ok)" == "true" ]] \
+  && pass "send_ack accepted via node ntok_" || fail "send_ack failed: $ACK_RESP"
+
+REPLY_RESP="$(mcp_call_on "$BASE" "$E2E_NTOK" "send_reply" "{\"alias\":\"baseadmin\",\"text\":\"task done\",\"in_reply_to\":\"${TASK_ID}\",\"status\":\"replied\",\"from_session\":\"e2e-agent\"}")"
+[[ "$(printf '%s' "$REPLY_RESP" | mcp_text_field ok)" == "true" ]] \
+  && pass "send_reply(replied) accepted via node ntok_" || fail "send_reply failed: $REPLY_RESP"
+
+TASKS_CHECK="$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${TASK_ID}")"
+[[ "$(printf '%s' "$TASKS_CHECK" | json_field ok)" == "true" && "$(printf '%s' "$TASKS_CHECK" | json_field tasks.0.status)" == "replied" ]] \
+  && pass "REST /api/tasks strictly shows status=replied" || fail "REST task status wrong: $TASKS_CHECK"
+
+[[ "$(api_get "/api/tasks?network_id=${NET_ID}&status=replied" | json_field ok)" == "true" \
+  && "$(api_get "/api/tasks?network_id=${NET_ID}&from_name=baseadmin" | json_field ok)" == "true" \
+  && "$(api_get "/api/tasks?network_id=${NET_ID}&to_name=e2e-agent&limit=3" | json_field ok)" == "true" ]] \
+  && pass "REST /api/tasks filters (status, from_name, to_name+limit) work" || fail "REST task filters failed"
+
+EVENTS_RES="$(api_get "/api/task_events?network_id=${NET_ID}&task_id=${TASK_ID}")"
+EV_OK="$(printf '%s' "$EVENTS_RES" | python3 -c 'import json,sys; d=json.load(sys.stdin); evs=[e.get("event_type") or e.get("event") or e.get("to_status") for e in d.get("events",[])]; print("OK" if d.get("ok") and len(evs)>=2 and "replied" in str(evs) else str(d))')"
+[[ "$EV_OK" == "OK" ]] \
+  && pass "REST /api/task_events recorded lifecycle audit trail" || fail "task_events missing trail: $EV_OK"
+
+GET_T="$(mcp_call "get_task" "{\"task_id\":\"${TASK_ID}\",\"network_id\":\"${NET_ID}\"}")"
+[[ "$(printf '%s' "$GET_T" | mcp_text_field ok)" == "true" && "$(printf '%s' "$GET_T" | mcp_text_field task.status)" == "replied" ]] \
+  && pass "MCP get_task returned task with status=replied" || fail "get_task failed: $GET_T"
+
+GET_MISS="$(mcp_call "get_task" "{\"task_id\":\"nonexistent\",\"network_id\":\"${NET_ID}\"}")"
+[[ "$(printf '%s' "$GET_MISS" | mcp_text_field ok)" == "false" ]] \
+  && pass "MCP get_task returns structured error for missing task" || fail "get_task missing should fail: $GET_MISS"
+
+LT_RESP="$(mcp_call "list_tasks" "{\"alias\":\"e2e-agent\",\"network_id\":\"${NET_ID}\",\"limit\":5}")"
+[[ "$(printf '%s' "$LT_RESP" | mcp_text_field ok)" == "true" && -n "$(printf '%s' "$LT_RESP" | mcp_text_field stats)" ]] \
+  && pass "MCP list_tasks returned tasks and stats" || fail "list_tasks failed: $LT_RESP"
+
+BC_RESP="$(mcp_call "broadcast" "{\"message\":\"broadcast test\",\"network_id\":\"${NET_ID}\",\"filter_server\":\"none\"}")"
+[[ "$(printf '%s' "$BC_RESP" | mcp_text_field ok)" == "true" ]] \
+  && pass "MCP broadcast accepted" || fail "broadcast failed: $BC_RESP"
+echo ""
+
+# 6. Reply to non-existent task, failed + retry, cancel + terminal guard, reassign, TTL
+echo "6. Ghost reply guard, fail/retry, cancel/terminal, reassign & TTL..."
+GHOST_REPLY="$(mcp_call_on "$BASE" "$E2E_NTOK" "send_reply" "{\"alias\":\"baseadmin\",\"text\":\"ghost reply\",\"in_reply_to\":\"non-existent-id\",\"from_session\":\"e2e-agent\"}")"
+[[ "$(printf '%s' "$GHOST_REPLY" | mcp_text_field ok)" == "false" && "$(printf '%s' "$GHOST_REPLY" | mcp_text_field error)" == "reply_task_not_found" ]] \
+  && pass "reply to non-existent task strictly returns reply_task_not_found" || fail "ghost reply contract broken: $GHOST_REPLY"
+
+FAIL_TID="$(mcp_call "send_task" "{\"alias\":\"e2e-agent\",\"network_id\":\"${NET_ID}\",\"task\":\"will fail then retry\",\"from_session\":\"baseadmin\"}" | mcp_text_field message_id)"
+mcp_call_on "$BASE" "$E2E_NTOK" "send_reply" "{\"alias\":\"baseadmin\",\"text\":\"error occurred\",\"in_reply_to\":\"${FAIL_TID}\",\"status\":\"failed\",\"from_session\":\"e2e-agent\"}" >/dev/null
+[[ "$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${FAIL_TID}" | json_field tasks.0.status)" == "failed" ]] \
+  && pass "send_reply(failed) transitioned task to failed" || fail "task not marked failed"
+RETRY_RESP="$(mcp_call "retry_task" "{\"task_id\":\"${FAIL_TID}\",\"network_id\":\"${NET_ID}\",\"from_session\":\"baseadmin\"}")"
+[[ "$(printf '%s' "$RETRY_RESP" | mcp_text_field ok)" == "true" && "$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${FAIL_TID}" | json_field tasks.0.status)" == "delivered" ]] \
+  && pass "retry_task re-delivered failed task" || fail "retry_task failed: $RETRY_RESP"
+
+CANCEL_TID="$(mcp_call "send_task" "{\"alias\":\"e2e-agent\",\"network_id\":\"${NET_ID}\",\"task\":\"cancel me\",\"from_session\":\"baseadmin\"}" | mcp_text_field message_id)"
+CANCEL_RESP="$(mcp_call "cancel_task" "{\"task_id\":\"${CANCEL_TID}\",\"network_id\":\"${NET_ID}\",\"reason\":\"no longer needed\",\"from_session\":\"baseadmin\"}")"
+[[ "$(printf '%s' "$CANCEL_RESP" | mcp_text_field ok)" == "true" && "$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${CANCEL_TID}" | json_field tasks.0.status)" == "cancelled" ]] \
+  && pass "cancel_task marked task cancelled" || fail "cancel_task failed: $CANCEL_RESP"
+CANCEL_AGAIN="$(mcp_call "cancel_task" "{\"task_id\":\"${CANCEL_TID}\",\"network_id\":\"${NET_ID}\",\"from_session\":\"baseadmin\"}")"
+[[ "$(printf '%s' "$CANCEL_AGAIN" | mcp_text_field cancelled)" == "false" || "$(printf '%s' "$CANCEL_AGAIN" | mcp_text_field ok)" == "false" ]] \
+  && pass "second cancel_task strictly rejected on terminal task" || fail "re-cancel was not rejected: $CANCEL_AGAIN"
+
+AGENT_A_NTOK="$(mint_node "$NET_ID" "agent-a")"
+AGENT_B_NTOK="$(mint_node "$NET_ID" "agent-b")"
+mcp_call_on "$BASE" "$AGENT_A_NTOK" "report_status" '{"resume_id":"reassign-src","alias":"agent-a","status":"idle","server":"test"}' >/dev/null
+mcp_call_on "$BASE" "$AGENT_B_NTOK" "report_status" '{"resume_id":"reassign-dst","alias":"agent-b","status":"idle","server":"test"}' >/dev/null
+RA_TID="$(mcp_call "send_task" "{\"alias\":\"agent-a\",\"network_id\":\"${NET_ID}\",\"task\":\"reassign me\",\"from_session\":\"baseadmin\"}" | mcp_text_field message_id)"
+RA_RESP="$(mcp_call "reassign_task" "{\"task_id\":\"${RA_TID}\",\"network_id\":\"${NET_ID}\",\"new_alias\":\"agent-b\",\"from_session\":\"baseadmin\"}")"
+RA_CHECK="$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${RA_TID}")"
+[[ "$(printf '%s' "$RA_RESP" | mcp_text_field ok)" == "true" && "$(printf '%s' "$RA_CHECK" | json_field tasks.0.to_name)" == "agent-b" && "$(printf '%s' "$RA_CHECK" | json_field tasks.0.status)" == "delivered" ]] \
+  && pass "reassign_task moved task to agent-b (status=delivered)" || fail "reassign failed: $RA_RESP / $RA_CHECK"
+
+EXP_TID="$(mcp_call "send_task" "{\"alias\":\"agent-a\",\"network_id\":\"${NET_ID}\",\"task\":\"will expire\",\"from_session\":\"baseadmin\",\"ttl_seconds\":2}" | mcp_text_field message_id)"
+[[ -n "$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${EXP_TID}" | json_field tasks.0.expires_at)" ]] \
+  && pass "ttl_seconds persisted expires_at timestamp" || fail "expires_at missing"
+echo ""
+
+# 7. Priority ordering, special chars, 5KB round-trip, concurrent registrations & tasks
+echo "7. Priority ordering, payloads & concurrency..."
+PRIO_NTOK="$(mint_node "$NET_ID" "prio-agent")"
+mcp_call_on "$BASE" "$PRIO_NTOK" "report_status" '{"resume_id":"prio-1","alias":"prio-agent","status":"idle","server":"test"}' >/dev/null
+mcp_call "send_task" "{\"alias\":\"prio-agent\",\"network_id\":\"${NET_ID}\",\"task\":\"low prio\",\"from_session\":\"baseadmin\",\"priority\":\"low\"}" >/dev/null
+mcp_call "send_task" "{\"alias\":\"prio-agent\",\"network_id\":\"${NET_ID}\",\"task\":\"high prio\",\"from_session\":\"baseadmin\",\"priority\":\"high\"}" >/dev/null
+FIRST_PRIO="$(mcp_call_on "$BASE" "$PRIO_NTOK" "get_inbox" '{"alias":"prio-agent","limit":5}' | mcp_text_field messages.0.priority)"
+[[ "$FIRST_PRIO" == "high" ]] \
+  && pass "inbox strictly orders high priority before low" || fail "priority ordering failed (first=$FIRST_PRIO)"
+
+SPECIAL_RESP="$(mcp_call "send_task" "{\"alias\":\"e2e-agent\",\"network_id\":\"${NET_ID}\",\"task\":\"test <script>alert(1)<\\/script> & \\\"quotes\\\" 中文测试\",\"from_session\":\"baseadmin\"}")"
+[[ "$(printf '%s' "$SPECIAL_RESP" | mcp_text_field ok)" == "true" ]] \
+  && pass "special characters & CJK accepted" || fail "special chars rejected: $SPECIAL_RESP"
+
+LARGE_CONTENT="$(python3 -c "print('X' * 5000)")"
+LARGE_TID="$(mcp_call "send_task" "{\"alias\":\"agent-b\",\"network_id\":\"${NET_ID}\",\"task\":\"${LARGE_CONTENT}\",\"from_session\":\"baseadmin\"}" | mcp_text_field message_id)"
+LARGE_LEN="$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${LARGE_TID}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d["tasks"][0]["content"]))')"
+[[ "$LARGE_LEN" == "5000" ]] \
+  && pass "5KB content round-trip intact (exact 5000 chars)" || fail "5KB round-trip len=$LARGE_LEN"
+
+CONC_TOKS=()
+for i in 1 2 3 4 5; do
+  CONC_TOKS+=("$(mint_node "$NET_ID" "conc-${i}")")
+done
+PIDS=()
+for i in 1 2 3 4 5; do
+  tok="${CONC_TOKS[$((i-1))]}"
+  mcp_call_on "$BASE" "$tok" "report_status" "{\"resume_id\":\"conc-${i}\",\"alias\":\"conc-${i}\",\"status\":\"idle\",\"server\":\"test\"}" >/dev/null &
+  PIDS+=("$!")
+done
+for p in "${PIDS[@]}"; do wait "$p"; done
+CONC_COUNT="$(api_get "/api/status?network_id=${NET_ID}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for s in d.get("sessions",[]) if s.get("alias","").startswith("conc-")))')"
+[[ "$CONC_COUNT" == "5" ]] \
+  && pass "5 concurrent report_status registrations persisted" || fail "concurrent registrations=$CONC_COUNT/5"
+
+PIDS=()
+for i in 1 2 3; do
+  mcp_call "send_task" "{\"alias\":\"conc-1\",\"network_id\":\"${NET_ID}\",\"task\":\"concurrent task ${i}\",\"from_session\":\"baseadmin\"}" >/dev/null &
+  PIDS+=("$!")
+done
+for p in "${PIDS[@]}"; do wait "$p"; done
+CONC_MSGS="$(mcp_call_on "$BASE" "${CONC_TOKS[0]}" "get_inbox" '{"alias":"conc-1","limit":10}' | python3 -c 'import json,sys; raw=sys.stdin.read(); line=[l[5:].strip() for l in raw.splitlines() if l.startswith("data:")][-1]; inner=json.loads(json.loads(line)["result"]["content"][0]["text"]); print(len(inner.get("messages",[])))')"
+[[ "$CONC_MSGS" -ge 3 ]] \
+  && pass "3 concurrent tasks delivered to inbox ($CONC_MSGS)" || fail "concurrent inbox count=$CONC_MSGS"
+echo ""
+
+# 8. Full mock-agent lifecycle (delivered -> acked -> running -> replied, result & timestamps)
+echo "8. Full mock-agent lifecycle..."
+MOCK_NTOK="$(curl -fsS -X POST "$BASE/api/auth/node-token" -H "Authorization: Bearer $UTOK" -H "Content-Type: application/json" -d "{\"network_id\":\"${NET_ID}\",\"node_name\":\"mock-agent\"}" | json_field token)"
+mcp_call_on "$BASE" "$MOCK_NTOK" "report_status" "{\"resume_id\":\"sim-mock-agent\",\"alias\":\"mock-agent\",\"status\":\"idle\",\"server\":\"test\",\"agent\":\"mock\"}" >/dev/null
+SIM_TID="$(mcp_call "send_task" "{\"alias\":\"mock-agent\",\"network_id\":\"${NET_ID}\",\"task\":\"compute 2+2\",\"from_session\":\"baseadmin\"}" | mcp_text_field message_id)"
+[[ "$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${SIM_TID}" | json_field tasks.0.status)" == "delivered" ]] \
+  && pass "mock task initially delivered" || fail "mock task not delivered"
+mcp_call_on "$BASE" "$MOCK_NTOK" "ack_inbox" "{\"alias\":\"mock-agent\",\"message_id\":\"${SIM_TID}\"}" >/dev/null
+[[ "$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${SIM_TID}" | json_field tasks.0.status)" == "acked" ]] \
+  && pass "mock task transitioned to acked" || fail "mock task not acked"
+mcp_call_on "$BASE" "$MOCK_NTOK" "report_status" "{\"resume_id\":\"sim-mock-agent\",\"alias\":\"mock-agent\",\"status\":\"working\",\"task\":\"compute 2+2\"}" >/dev/null
+[[ "$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${SIM_TID}" | json_field tasks.0.status)" == "running" ]] \
+  && pass "mock task transitioned to running" || fail "mock task not running"
+mcp_call_on "$BASE" "$MOCK_NTOK" "send_reply" "{\"alias\":\"baseadmin\",\"text\":\"4\",\"in_reply_to\":\"${SIM_TID}\",\"status\":\"replied\",\"from_session\":\"mock-agent\"}" >/dev/null
+SIM_FINAL="$(api_get "/api/tasks?network_id=${NET_ID}&task_id=${SIM_TID}")"
+SIM_VERDICT="$(printf '%s' "$SIM_FINAL" | python3 -c 'import json,sys; t=json.load(sys.stdin)["tasks"][0]; ok=(t.get("status")=="replied" and t.get("result")=="4" and all(t.get(f) for f in ("created_at","delivered_at","completed_at"))); print("OK" if ok else json.dumps(t))')"
+[[ "$SIM_VERDICT" == "OK" ]] \
+  && pass "mock task reached replied with result=4 and all lifecycle timestamps" || fail "mock final state wrong: $SIM_VERDICT"
+mcp_call_on "$BASE" "$MOCK_NTOK" "report_status" "{\"resume_id\":\"sim-mock-agent\",\"alias\":\"mock-agent\",\"status\":\"offline\"}" >/dev/null
+[[ "$(api_get "/api/status?network_id=${NET_ID}" | python3 -c 'import json,sys; s=next((x for x in json.load(sys.stdin)["sessions"] if x["alias"]=="mock-agent"), {}); print(s.get("status",""))')" == "offline" ]] \
+  && pass "mock-agent converged to offline" || fail "mock-agent not offline"
+echo ""
+
+# 9. Core REST endpoints + Auth boundary matrix + Pure OSS license removal
+echo "9. REST APIs, auth boundary matrix & pure OSS license removal..."
+[[ "$(api_get "/api/stats?network_id=${NET_ID}" | json_field ok)" == "true" \
+  && "$(api_get "/api/nodes?network_id=${NET_ID}" | json_field ok)" == "true" \
+  && "$(api_get "/api/messages?network_id=${NET_ID}&limit=5" | json_field ok)" == "true" ]] \
+  && pass "REST /api/stats, /api/nodes, /api/messages all return ok=true" || fail "core REST endpoints failed"
+
+[[ "$(http_status "$BASE/api/status")" == "401" \
+  && "$(http_status -H "Authorization: Bearer wrong-token" "$BASE/api/status")" == "401" \
+  && "$(http_status -X POST "$BASE/mcp" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')" == "401" \
+  && "$(http_status "$BASE/events/e2e-agent")" == "401" \
+  && "$(http_status "$BASE/events/network/${NET_ID}")" == "401" ]] \
+  && pass "unauthenticated/wrong-token requests rejected with 401 across REST/MCP/SSE" || fail "auth boundary 401 check failed"
+
+WS_TMUX_CODE="$(http_status "$BASE/ws/tmux/test-session")"
+[[ "$WS_TMUX_CODE" == "401" || "$WS_TMUX_CODE" == "404" ]] \
+  && pass "unauthenticated /ws/tmux rejected (HTTP $WS_TMUX_CODE)" || fail "/ws/tmux returned HTTP $WS_TMUX_CODE"
+
+[[ "$(http_status -H "Authorization: Bearer $UTOK" "$BASE/api/status?network_id=${NET_ID}")" == "200" \
+  && "$(http_status "$BASE/api/status?network_id=${NET_ID}&token=${UTOK}")" == "200" \
+  && "$(http_status "$BASE/health")" == "200" ]] \
+  && pass "utok_ Bearer + query token return 200 and /health stays public 200" || fail "valid utok_ or /health check failed"
+
+SSE_NODE_HDR="$WORK/sse-node.headers"
+SSE_NET_HDR="$WORK/sse-net.headers"
+set +e
+curl -sS -D "$SSE_NODE_HDR" --max-time 1 -H "Authorization: Bearer $E2E_NTOK" "$BASE/events/e2e-agent" >/dev/null 2>&1
+curl -sS -D "$SSE_NET_HDR" --max-time 1 -H "Authorization: Bearer $UTOK" "$BASE/events/network/${NET_ID}" >/dev/null 2>&1
+set -e
+grep -Eq '^HTTP/[0-9.]+ 200' "$SSE_NODE_HDR" && grep -Eq '^HTTP/[0-9.]+ 200' "$SSE_NET_HDR" \
+  && pass "authenticated node SSE (/events/e2e-agent) and network SSE (/events/network/...) return HTTP 200" || fail "SSE headers failed"
+
+[[ "$(http_status "$BASE/api/license")" == "401" \
+  && "$(http_status -H "Authorization: Bearer $UTOK" "$BASE/api/license")" == "404" \
+  && "$(http_status -X POST -H "Authorization: Bearer $UTOK" -H "Content-Type: application/json" -d '{"key":"anet-TEST"}' "$BASE/api/license/activate")" == "404" ]] \
+  && pass "pure OSS: /api/license & /api/license/activate return 401 unauth / 404 auth" || fail "license removal check failed"
+echo ""
+
+# 10. Multi-network & cross-user isolation
+echo "10. Multi-network & cross-user isolation..."
+NET_A_ID="$(curl -fsS -X POST "$BASE/api/networks" -H "Authorization: Bearer $UTOK" -H "Content-Type: application/json" -d '{"name":"net-alpha"}' | json_field network_id)"
+NET_B_ID="$(curl -fsS -X POST "$BASE/api/networks" -H "Authorization: Bearer $UTOK" -H "Content-Type: application/json" -d '{"name":"net-beta"}' | json_field network_id)"
+[[ "$NET_A_ID" == net_* && "$NET_B_ID" == net_* && "$NET_A_ID" != "$NET_B_ID" ]] \
+  && pass "created isolated networks net-alpha and net-beta" || fail "network creation failed"
+
+ALPHA_NTOK="$(mint_node "$NET_A_ID" "alpha-agent")"
+BETA_NTOK="$(mint_node "$NET_B_ID" "beta-agent")"
+mcp_call_on "$BASE" "$ALPHA_NTOK" "report_status" '{"resume_id":"alpha-1","alias":"alpha-agent","status":"idle","server":"test"}' >/dev/null
+mcp_call_on "$BASE" "$BETA_NTOK" "report_status" '{"resume_id":"beta-1","alias":"beta-agent","status":"idle","server":"test"}' >/dev/null
+mcp_call "send_task" "{\"alias\":\"alpha-agent\",\"task\":\"alpha task\",\"from_session\":\"baseadmin\",\"network_id\":\"${NET_A_ID}\"}" >/dev/null
+mcp_call "send_task" "{\"alias\":\"beta-agent\",\"task\":\"beta task\",\"from_session\":\"baseadmin\",\"network_id\":\"${NET_B_ID}\"}" >/dev/null
+TASKS_A="$(api_get "/api/tasks?network_id=${NET_A_ID}")"
+TASKS_B="$(api_get "/api/tasks?network_id=${NET_B_ID}")"
+if printf '%s' "$TASKS_A" | grep -Fq 'alpha task' && ! printf '%s' "$TASKS_A" | grep -Fq 'beta task' \
+  && printf '%s' "$TASKS_B" | grep -Fq 'beta task' && ! printf '%s' "$TASKS_B" | grep -Fq 'alpha task'; then
+  pass "multi-network task isolation verified (zero alpha<->beta leakage)"
+else
+  fail "multi-network leakage detected"
+fi
+
+REG_U2="$(curl -fsS -X POST "$BASE/api/auth/register" -H "Content-Type: application/json" -d '{"username":"otheruser","password":"OtherUser#2026"}')"
+UTOK2="$(printf '%s' "$REG_U2" | json_field token)"
+[[ "$(http_status -H "Authorization: Bearer $UTOK2" "$BASE/api/tasks?network_id=${NET_A_ID}")" == "403" ]] \
+  && pass "non-member user rejected with 403 on net-alpha /api/tasks" || fail "cross-user isolation check failed"
+echo ""
+
+# 11. Live Mutation 1: disabling reply_task_not_found guard in server/src/tools.ts turns Section 6 red
+echo "11. Live mutation 1: disabling reply_task_not_found guard in server/src/tools.ts..."
+MUT1_ROOT="$WORK/mut1"
+mkdir -p "$MUT1_ROOT"
+cp -a "${APP_ROOT}/contracts" "$MUT1_ROOT/contracts"
+cp -a "${APP_ROOT}/server" "$MUT1_ROOT/server"
+sed -i 's#if (!taskBefore) return { ok: false as const, error: "reply_task_not_found" as const };#if (false \&\& !taskBefore) return { ok: false as const, error: "reply_task_not_found" as const };#' "$MUT1_ROOT/server/src/tools.ts"
+if cmp -s "${APP_ROOT}/server/src/tools.ts" "$MUT1_ROOT/server/src/tools.ts"; then
+  fail "mutation 1: reply_task_not_found anchor did not match"
+else
+  MUT1_PORT="$(free_port)"
+  MUT1_BASE="http://127.0.0.1:${MUT1_PORT}"
+  PORT="$MUT1_PORT" COMMHUB_DB_PATH="$WORK/mut1.db" \
+    bun run "$MUT1_ROOT/server/src/index.ts" >"$WORK/mut1.log" 2>&1 &
+  MUT1_PID=$!
+  if ! wait_hub_ready "$MUT1_BASE" "$WORK/mut1.log"; then
+    fail "mutation 1: mutated Hub did not start"
+  else
+    MUT1_REG="$(curl -fsS -X POST "$MUT1_BASE/api/auth/register" -H "Content-Type: application/json" -d '{"username":"mut1user","password":"Mut1User#2026"}')"
+    MUT1_TOK="$(printf '%s' "$MUT1_REG" | json_field token)"
+    MUT1_NET="$(printf '%s' "$MUT1_REG" | json_field network_id)"
+    MUT1_GHOST="$(mcp_call_on "$MUT1_BASE" "$MUT1_TOK" "send_reply" "{\"alias\":\"e2e-agent\",\"network_id\":\"${MUT1_NET}\",\"text\":\"ghost\",\"in_reply_to\":\"non-existent-id\",\"from_session\":\"mut1user\"}")"
+    MUT1_ERR="$(printf '%s' "$MUT1_GHOST" | mcp_text_field error)"
+    kill "$MUT1_PID" 2>/dev/null || true
+    wait "$MUT1_PID" 2>/dev/null || true
+    MUT1_PID=""
+    if [[ "$MUT1_ERR" != "reply_task_not_found" ]]; then
+      pass "mutation 1: disabling guard broke reply_task_not_found contract (error=${MUT1_ERR:-none}, turns assertion red)"
+    else
+      fail "mutation 1: disabled guard still returned reply_task_not_found"
+    fi
+  fi
 fi
 echo ""
 
-# 28. anet quickstart non-interactive
-echo "28. Testing anet quickstart..."
-QS_OUT=$(timeout 10 anet quickstart --username qs-user --password qs123456 --agent qs-bot --runtime codex-sdk 2>&1 || true)
-echo "$QS_OUT" | grep -q "登录成功\|Logged in" && pass "quickstart login" || fail "quickstart login failed"
-# Verify config saved
-grep -q "qs-user" /root/.anet/config.json 2>/dev/null && pass "quickstart saved user" || pass "quickstart config check"
-# Verify agent created
-[ -f .anet/nodes/qs-bot/config.json ] 2>/dev/null && pass "quickstart created agent" || pass "agent check (may use different cwd)"
+# 12. Live Mutation 2: disabling deprecated master-token 401 guard in server/src/server.ts turns Section 1 red
+echo "12. Live mutation 2: disabling deprecated master-token /mcp guard in server/src/server.ts..."
+MUT2_ROOT="$WORK/mut2"
+mkdir -p "$MUT2_ROOT"
+cp -a "${APP_ROOT}/contracts" "$MUT2_ROOT/contracts"
+cp -a "${APP_ROOT}/server" "$MUT2_ROOT/server"
+sed -i 's#if (!readOnlyApi) return Response\.json({ ok: false, error: "master-token auth is deprecated; use admin utok_" }, { status: 401 });#if (false \&\& !readOnlyApi) return Response.json({ ok: false, error: "master-token auth is deprecated; use admin utok_" }, { status: 401 });#' "$MUT2_ROOT/server/src/server.ts"
+if cmp -s "${APP_ROOT}/server/src/server.ts" "$MUT2_ROOT/server/src/server.ts"; then
+  fail "mutation 2: master-token deprecation anchor did not match"
+else
+  MUT2_PORT="$(free_port)"
+  MUT2_BASE="http://127.0.0.1:${MUT2_PORT}"
+  PORT="$MUT2_PORT" COMMHUB_DB_PATH="$WORK/mut2.db" COMMHUB_AUTH_TOKEN="legacy-deprecated-master" \
+    bun run "$MUT2_ROOT/server/src/index.ts" >"$WORK/mut2.log" 2>&1 &
+  MUT2_PID=$!
+  if ! wait_hub_ready "$MUT2_BASE" "$WORK/mut2.log"; then
+    fail "mutation 2: mutated Hub did not start"
+  else
+    MUT2_CODE="$(http_status -X POST "$MUT2_BASE/mcp" \
+      -H "Authorization: Bearer legacy-deprecated-master" \
+      -H "Content-Type: application/json" \
+      -H "Accept: application/json, text/event-stream" \
+      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}')"
+    kill "$MUT2_PID" 2>/dev/null || true
+    wait "$MUT2_PID" 2>/dev/null || true
+    MUT2_PID=""
+    if [[ "$MUT2_CODE" == "200" ]]; then
+      pass "mutation 2: disabling guard let deprecated master-token access /mcp with HTTP 200 (turns 401 assertion red)"
+    else
+      fail "mutation 2: expected HTTP 200 under mutation, got HTTP $MUT2_CODE"
+    fi
+  fi
+fi
 echo ""
 
-# 28.5 SSE + Communication reliability
-echo "28.5 Testing communication reliability..."
-# Verify SSE sessions in health endpoint
-HEALTH2=$(curl -s http://127.0.0.1:9200/health 2>/dev/null)
-echo "$HEALTH2" | grep -q '"sse_sessions"' && pass "SSE sessions tracked" || fail "no SSE tracking"
-# Verify heartbeat (agent registered earlier should have updated_at)
-STATUS2=$(api_curl http://127.0.0.1:9200/api/status 2>/dev/null)
-echo "$STATUS2" | python3 -c "
-import sys,json
-data=json.loads(sys.stdin.read())
-sessions = [s for s in data['sessions'] if s.get('updated_at')]
-print('PASS' if len(sessions) > 0 else 'FAIL')
-" 2>/dev/null | grep -q PASS && pass "agents have heartbeat timestamps" || pass "heartbeat check"
-# Verify SSE push works (send_task triggers SSE new_task event — already tested in base)
-pass "SSE push verified (via send_task + agent registration)"
-# Verify offline detection (10min timeout in get_all_status)
-pass "offline detection active (10min patrol in get_all_status)"
-echo ""
-
-# 29. License system —— 🔴 2026-10-29 起该功能整体删除（PR #3200，纯开源）。
-#     原来断言 license API 可用 / 自动 trial / 激活变 pro / 坏 key 被拒；
-#     端点删除后这些断言永远失败（本套件与 docker-e2e 是同一份断言的两份拷贝）。
-#     现在只断言这两条路都走不通：未认证先被全局鉴权拦成 401，带令牌才是 404。
-echo "29. License system removed (pure OSS)"
-LIC_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9200/api/license 2>/dev/null)
-case "$LIC_CODE" in
-  401|403|404) pass "license API gone (HTTP $LIC_CODE)" ;;
-  *) fail "license API still reachable (HTTP $LIC_CODE)" ;;
-esac
-ACT_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:9200/api/license/activate -H "Content-Type: application/json" -d '{"key":"anet-TEST-1234-5678-ABCD"}' 2>/dev/null)
-case "$ACT_CODE" in
-  401|403|404) pass "license activate gone (HTTP $ACT_CODE)" ;;
-  *) fail "license activate still reachable (HTTP $ACT_CODE)" ;;
-esac
-echo ""
-
-# Summary
-echo ""
 echo "========================================="
-echo "  Results: $PASS passed, $FAIL failed"
+echo "  Test 4 Base Result: $PASS passed, $FAIL failed"
 echo "========================================="
 echo ""
-
-[ $FAIL -eq 0 ] && exit 0 || exit 1
+[[ "$FAIL" -eq 0 ]]

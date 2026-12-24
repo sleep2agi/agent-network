@@ -103,6 +103,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test7-config": {"test7-config"},
     "qa-test1-newuser": {"test1-newuser"},
     "qa-test32-agent-network-shell-spawn-audit": {"test32-agent-network-shell-spawn-audit"},
+    "qa-test4-base": {"test4-base"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},

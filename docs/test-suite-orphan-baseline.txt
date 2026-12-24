@@ -37,7 +37,6 @@ test34-playwright-discovery
 test383-thinking-only-fallback
 test384-opencode-local-package-e2e
 test386-opencode-agent-node-gate
-test4-base
 test466-codex-copresence-p3
 test520-task-runtime-evidence
 test535-codex-copresence-docs
