@@ -1,0 +1,46 @@
+# Registration Report — tests/test673-claude-image-attachment-block (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4534
+Base 661acbb3efed26ae5b02f5554e54b4fd22227d14
+PR head verified in full-qa b13ec1a5d6fc3963936e7db4d51d83273c8bc59e
+Orphan baseline ratchet in docs/test-suite-orphan-baseline.txt  30 -> 29
+Only test673 was removed from the baseline. No product runtime or exemption changed.
+
+## Remote Offline Docker Verification (--network none)
+- Workflow `anet QA (v0)` · Run ID 51540856718 · Job ID 159289359492
+- https://github.com/sleep2agi/agent-network/actions/runs/51540856718/job/159289359492
+- `Claude image attachment blocks and capability gate (Docker)` completed / success at 2026-12-24T08:06:11Z.
+- `docker run --rm --init --network none anet-qa-test673-claude-image-attachment-block`
+- `source_commit=ba734359bdb37f8d76998b8531297f5ef52613b6` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=200bc32d69352108399c1e25c6b758d640284fd3` matches the PR head, test merge and local image.
+- `green=3/3 mutation_red=2/2 source_restored=yes` and `RESULT: PASS`.
+- This evidence covers the target job. The temporary full-qa label was removed and the rest of that run cancelled after the target succeeded. All 107 jobs queued at cancellation were released.
+- Other jobs already reporting failure in that temporary run — CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) and test292 canonical node rename and lifecycle e2e (Docker). Their tests and runtime dependencies are unchanged by this PR.
+
+## Inbound Image and Capability Checks
+A real V3 Hub registered a user over HTTP, confirmed network membership and accepted the 70-byte PNG. Each of the five turns used a fresh bound node identity, home and SDK capture. The real agent-node received the task, and the Hub recorded `replied` for that task ID and recipient node. Only the Claude SDK boundary was stubbed. The four image turns also required byte equality between the cached download and the uploaded file.
+
+- Enabled with image. One async user message carried exactly one base64 image/png block followed by text. Encoded content, encoded length and decoded bytes matched the original.
+- Enabled without image. The prompt remained a string with the original task marker and zero image blocks.
+- Disabled with image. The node downloaded the original PNG, but `modelImageCapable=false` kept the SDK prompt a string with the original marker and zero image blocks.
+
+## Live Mutation Results
+- `WITNESSED-RED: drop-images (evidence preserved, live string instead of image)`
+- `WITNESSED-RED: bypass-gate (modelImageCapable=false leaked the byte-identical PNG)`
+
+The first change passes undefined for images while retaining the evidence argument. The second removes only the capability check. Both must change the expected prompt to its exact opposite shape after the live turn completes. Each mutation runs on a disposable source copy. The runner restores and compares the CLI bytes after each change and again during exit cleanup.
+
+## Local Verification and Repository Checks
+- Docker used `--rm --init --cpus=2 --network none`. All three normal cases and both named witnesses matched the remote job.
+- Invalid SOURCE_COMMIT, mismatched RUNSH_BLOB and a byte change to run.sh each returned 1 before startup.
+- Separate probes removed the drop-images capture and changed an encoded image byte without changing its length. Both runs exited 1 with zero mutations credited.
+- A forced exit immediately after the first source edit preserved code 37. The runner cleared inherited probe variables, restored the source, removed the temporary directory and left no Bun processes or credited mutations.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 331 -> 332 registered, 22 exempt, `orphans=29 baseline=29 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 49 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 repository checks passed, including workflow structure, trigger and path coverage, base image and install pins, shell exit capture, jq defaults, documentation integrity, symbol anchors, locale parity and live-token detection.
+- check-mutation-pins.py --list scoped with --root to test673 and agent-node/src/cli.ts resolved both sed anchors uniquely with zero unchecked. The separate repository-wide advisory returned 1 on both revisions with the same 7 stale and 9 unchecked pins elsewhere.
+
+## Hardening Summary
+- Dockerfile pins oven/bun 1.3.14 by digest and installs server and agent-node with `bun install --frozen-lockfile --ignore-scripts`.
+- run.sh checks source binding before boot, starts both services with clean environments and keeps all mutable state under mktemp. EXIT stops both process groups and preserves failure status.
+- qa.yml registers the suite job and pull_request path. ci-docs-only.py tracks that job in SKIPPABLE_JOBS.
