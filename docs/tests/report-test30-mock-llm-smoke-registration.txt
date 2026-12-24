@@ -1,0 +1,55 @@
+# Registration Report — tests/test30-mock-llm-smoke (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4535
+Base 1565cf79dace13e93d16ca4f5f1508c91c4d8751
+PR head verified in full-qa 3f0cf5d94b05bd25df6aba83d6d2931776c35ee2
+Orphan baseline ratchet in docs/test-suite-orphan-baseline.txt  29 -> 28
+Only test30-mock-llm-smoke was removed from the baseline. No product, shared helper, fixture or exemption changed.
+
+## Remote Offline Docker Verification (--network none)
+- Workflow `anet QA (v0)` · Run ID 51550029350 · Job ID 159319741255
+- https://github.com/sleep2agi/agent-network/actions/runs/51550029350/job/159319741255
+- `Mock LLM protocol, PR review demo and three mutations (Docker)` completed / success at 2026-12-24T08:57:32Z.
+- `docker run --rm --init --network none anet-qa-test30-mock-llm-smoke`
+- `source_commit=67a6ab7e684ac4ab23b0962540a4c5601946bd36` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=78bedb417dd57d84e18861fbd2f68f530a88ecae` matches the PR head, test merge and local image.
+- `mutation_red=3/3 source_restored=yes` and `RESULT: PASS=13 FAIL=0`.
+- The target job remained successful. The temporary label was removed and the overall run ended as cancelled. All 148 jobs queued at the cancellation request were cancelled.
+
+## Original Checks and Opt-in Control
+The original runner was replayed in the locked image before hardening. All 13 PASS records matched in order on the new local and remote runs. They include typechecking and 12 behavior checks.
+
+1. `bun run typecheck` in agent-network.
+2. The loopback reference server exposes four rules at health check.
+3. The first of two overlapping rules wins with index 0 and its exact reply.
+4. Step 1 and step 2 select distinct responses at indices 2 and 3.
+5. A repeated prompt returns the original response byte for byte.
+6. An unmatched prompt returns the exact fallback, matched=false and a null rule index, and warns on stderr.
+7. Invalid JSON returns HTTP 400 and invalid_json.
+8–11. Malformed JSON on line 2, unknown keys, duplicate keys and non-string output each fail with exit 1 and the expected diagnostic before listening.
+12. The real `demo pr-review` CLI runs the three-reviewer fan-out, barrier, judge and Markdown writer in order. The report contains all three fixture replies and the LGTM decision.
+13. With MOCK_LLM_REPLIES_FILE absent, the CLI takes the real Hub preflight and exits 1 for missing Hub configuration without entering mock mode or writing a review.
+
+An additional control sets the variable explicitly to an empty string and confirms the missing-rules diagnostic. All replies are local. No Hub or model provider connection is required.
+
+## Live Mutation Results
+- `WITNESSED-RED: L2 first-match (rule 1 replaced rule 0)`
+- `WITNESSED-RED: L3 fallback-warning (exact fallback returned without the warning)`
+- `WITNESSED-RED: L4 mock-opt-in (missing rules error replaced Hub preflight)`
+
+Each changed source must make the original predicate return 1 and exhibit its specific changed behavior. L2 verifies the narrow reply at index 1. L3 keeps the complete fallback response while suppressing its warning. L4 forces mock mode with the variable absent and reproduces the empty control's diagnostic without a review file.
+
+## Local Verification and Repository Checks
+- Docker used `--init --cpus=2 --network none`. A non-root run with read-only root filesystem and writable temporary storage produced identical output.
+- Malformed SOURCE_COMMIT, wrong RUNSH_BLOB and altered script bytes each returned 1 before startup.
+- A fault injected after a live mutated reply preserved exit code 37. The runner stopped the server, restored the source, removed its temporary workspace and credited zero mutations.
+- Separate fault probes substituted an unexpected rule index, a broken fallback and an unrelated CLI error. Each invalid witness stopped its run without credit for that mutation.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 332 -> 333 registered, 22 exempt, `orphans=28 baseline=28 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 50 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 repository checks passed, including workflow structure, trigger and path coverage, image and install pins, shell exit capture, jq defaults, documentation integrity, symbol anchors, locale parity and live-token detection.
+- check-mutation-pins.py --list scoped with --root to test30-mock-llm-smoke and the two source targets resolved all three sed anchors uniquely with zero unchecked. The separate repository-wide advisory returned 1 on both revisions with the same 7 stale and 9 unchecked pins elsewhere.
+
+## Hardening Summary
+- Dockerfile pins oven/bun 1.3.14 by digest, includes both contract trees and uses the agent-network lockfile with `--frozen-lockfile --ignore-scripts`.
+- run.sh verifies source binding, launches clean child environments, copies the helper and CLI tree under mktemp and restores both source files on exit.
+- qa.yml registers the job and pull_request path. ci-docs-only.py tracks the job in SKIPPABLE_JOBS.
