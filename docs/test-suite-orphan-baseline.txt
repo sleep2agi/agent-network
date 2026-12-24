@@ -32,7 +32,6 @@ test23-codex-telegram
 test24-codex-commander
 test25-agent-telegram
 test28-pr-review-room
-test292-e2e-residual-fixtures
 test30-mock-llm-smoke
 test31-claude-code-cli-resume
 test313-test-all-v3-fixtures

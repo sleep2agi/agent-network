@@ -1,34 +1,57 @@
-FROM oven/bun:1.3.14
-# npm audit 端点 2026-09-04 间歇挂起(DEV 实测 4/6 次 20s 超时),npm 自带重试让一个 4s 的 npm link 变 4 分钟;
-# 这些镜像里 npm 只负责装依赖,供应链检查另有门(check-supply-chain),关掉 audit/fund 不改变任何判据。
-ENV npm_config_audit=false npm_config_fund=false
+# #6482 (Refs #1532) — test292 residual fixtures e2e (networks, npm-pack, self-mgmt, loop-runtime + 4 mutations).
+# Pinned oven/bun + node:22 Bookworm digests, frozen-lockfile --ignore-scripts, pre-warmed
+# offline npm cache so docker-e2e-loop-npm-pack.sh runs 100% offline under --network none,
+# and SOURCE_COMMIT + RUNSH_BLOB verification.
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS bun
+FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
 
-RUN apt-get update && apt-get install -y curl jq python3 make g++ procps && \
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
-    apt-get install -y nodejs && \
-    rm -rf /var/lib/apt/lists/*
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+ENV npm_config_audit=false npm_config_fund=false npm_config_cache=/var/cache/npm-offline
 
-COPY agent-network/ /app/agent-network/
-RUN cd /app/agent-network && npm install && npm run build && npm install -g .
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash curl ca-certificates jq python3 procps \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY server/package.json server/package-lock.json /app/server/
+COPY agent-node/package.json agent-node/package-lock.json /app/agent-node/
+COPY agent-network/package.json agent-network/package-lock.json /app/agent-network/
+
+RUN cd /app/server && bun install --frozen-lockfile --ignore-scripts \
+ && cd /app/agent-node && bun install --frozen-lockfile --ignore-scripts \
+ && cd /app/agent-network && bun install --frozen-lockfile --ignore-scripts
 
 COPY contracts /app/contracts
-COPY server/ /app/server/
-RUN cd /app/server && bun install
+COPY server /app/server
+COPY agent-node /app/agent-node
+COPY agent-network /app/agent-network
 
-COPY agent-node/ /app/agent-node/
-RUN cd /app/agent-node && npm install && npm run build && npm link && \
-    npm install @openai/codex-sdk 2>/dev/null || true
+# Build local packages and pre-warm /var/cache/npm-offline so runtime `npm install -g <tgz>`
+# in docker-e2e-loop-npm-pack.sh succeeds 100% offline under `--network none`.
+RUN cd /app/agent-node && bun run build && node scripts/write-build-info.mjs && npm pack --silent \
+ && cd /app/agent-network && bun run build && node scripts/write-build-info.mjs && npm pack --silent \
+ && cd /app/server && node scripts/write-build-info.mjs && npm pack --silent \
+ && npm install -g --ignore-scripts /app/agent-node/*.tgz /app/agent-network/*.tgz /app/server/*.tgz \
+ && rm -f /app/agent-node/*.tgz /app/agent-network/*.tgz /app/server/*.tgz
+
+RUN anet --version && which anet && which agent-node && which commhub-server
+
+# Enforce offline + no-lifecycle-scripts npm installs at container runtime (--network none).
+ENV npm_config_offline=true npm_config_ignore_scripts=true
 
 COPY tests/lib/ /app/lib/
 COPY tests/docker-e2e-networks.sh /app/test-networks.sh
 COPY tests/docker-e2e-loop-runtime.sh /app/test-loop-runtime.sh
 COPY tests/docker-e2e-loop-npm-pack.sh /app/test-loop-npm-pack.sh
 COPY tests/docker-e2e-loop-self-mgmt.sh /app/test-loop-self-mgmt.sh
-COPY tests/test292-e2e-residual-fixtures/run.sh /app/test292-residual.sh
+COPY tests/test292-e2e-residual-fixtures/run.sh /app/tests/test292-e2e-residual-fixtures/run.sh
 RUN chmod +x /app/test-networks.sh /app/test-loop-runtime.sh \
-  /app/test-loop-npm-pack.sh /app/test-loop-self-mgmt.sh /app/test292-residual.sh
+  /app/test-loop-npm-pack.sh /app/test-loop-self-mgmt.sh \
+  /app/tests/test292-e2e-residual-fixtures/run.sh
 
-ARG TEST292_RESIDUAL_SOURCE_COMMIT=unknown
-ENV TEST292_RESIDUAL_SOURCE_COMMIT=${TEST292_RESIDUAL_SOURCE_COMMIT}
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB TEST292_RESIDUAL_SOURCE_COMMIT=$SOURCE_COMMIT
 
-ENTRYPOINT ["bash", "/app/test292-residual.sh"]
+ENTRYPOINT ["bash", "/app/tests/test292-e2e-residual-fixtures/run.sh"]

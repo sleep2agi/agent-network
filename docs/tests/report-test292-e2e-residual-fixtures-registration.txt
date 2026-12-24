@@ -1,0 +1,36 @@
+# Registration Report: tests/test292-e2e-residual-fixtures (#6482, Refs #1532)
+Date: 2026-12-24 UTC
+PR: https://github.com/sleep2agi/agent-network/pull/4515
+Base: origin/main @ b63d3eaf1
+PR Head (verified in full-qa): f4913b86eb034f5723214251ff5729a9bc9fe7c7
+Orphan Baseline Ratchet: docs/test-suite-orphan-baseline.txt 42 -> 41 (zero new exemptions, zero product edits)
+
+## Remote Offline Docker Verification (--network none)
+- Workflow: anet QA (v0)
+- Run ID: 51489010809
+- Job ID: 159120232561 ("test292 residual fixtures e2e (Docker)")
+- Result: completed / success (`RESULT: PASS=8 FAIL=0`, 109/109 underlying assertions passed + 4/4 live mutations killed)
+- Container command: `docker run --rm --init --network none anet-qa-test292-e2e-residual-fixtures`
+- Verified binding:
+  - `source_commit=aa92641cc0488e1d382b7e685b390367accf3397` (PR merge commit)
+  - `runsh_blob=39939ce7d5ff1cd420048a12e97605a8cea58e4c`
+- Executed gates (8/8 PASS, 0 relaxed):
+  1. `networks`: `28 passed / 0 failed (floor 27)` (`tests/docker-e2e-networks.sh`)
+  2. `npm-pack`: `12 passed / 0 failed (floor 12)` (`tests/docker-e2e-loop-npm-pack.sh`, 100% offline via pre-warmed `/var/cache/npm-offline`)
+  3. `self-mgmt`: `47 passed / 0 failed (floor 47)` (`tests/docker-e2e-loop-self-mgmt.sh`)
+  4. `runtime`: `22 passed / 0 failed (floor 21)` (`tests/docker-e2e-loop-runtime.sh`, including multi-cycle 60s wakes on both `codex-sdk` and `claude-agent-sdk` under `--network none`)
+  5. `mutation: restoring admin A turns tenant isolation red` (reverts `net_bootstrap_admin` -> `netuser_a`, proving ordinary-user isolation breaks loudly)
+  6. `mutation: runtime exact-alias identity is load-bearing`
+  7. `mutation: npm-pack exact-alias identity is load-bearing`
+  8. `mutation: self-mgmt exact-alias identity is load-bearing`
+
+## Local Tamper Checks & Repository Gates
+- `verify-l1-source.sh` tamper check (invalid `SOURCE_COMMIT="not-a-sha"`): refused (`rc=1`)
+- `verify-l1-source.sh` tamper check (mismatched `RUNSH_BLOB="0000...0000"`): refused (`rc=1`)
+- `scripts/check-mutation-pins.py --list`: all 5 `sed` mutation anchors statically resolved (`5/5` matched, `0` unchecked) against `tests/docker-e2e-networks.sh`, `tests/docker-e2e-loop-runtime.sh`, `tests/docker-e2e-loop-npm-pack.sh`, and `tests/docker-e2e-loop-self-mgmt.sh`
+- Repository gates passed: `check-test-suite-registration.py` (`selftest 11/11`, `orphans=41 baseline=41 new=0`), `ci-docs-only.py` (`selftest 45/45`, `verify ok`), `check-workflow-structure.py`, `check-qa-paths-symmetry.py`, `check-qa-trigger-coverage.py`, `check-l1-paths-sync.py`, `check-l1-sha-binding.py`, `check-base-image-pin.py`, `check-bun-install-pin.py`, `check-home-path-baseline.py`, `check-no-live-tokens.py`, `check-no-memory-slugs.py`, `check-action-pins.py`, `check-shell-rc-capture.py`, `check-jq-default-operator.py`, `check-doc-symbol-anchors.py`, `check-docs-integrity.py`.
+
+## Hardening Summary
+- `tests/test292-e2e-residual-fixtures/Dockerfile`: replaced unpinned `oven/bun:1.3.14` + `deb.nodesource.com` curl pipe + unpinned `npm/bun install` with pinned `oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4` + `node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e`, `bun install --frozen-lockfile --ignore-scripts`, build-time pre-warmed `/var/cache/npm-offline` + runtime `npm_config_offline=true` / `npm_config_ignore_scripts=true`, and bound `SOURCE_COMMIT` + `RUNSH_BLOB`.
+- `tests/test292-e2e-residual-fixtures/run.sh`: wired `tests/lib/verify-l1-source.sh`, scrubbed inherited `COMMHUB_*`/`ANET_HUB_URL`, switched hardcoded `/tmp/test292-residual` and `/tmp/test292-mut-network.db` to `mktemp -d` + rc-preserving `EXIT` cleanup, and added a loopback HTTP/1.1 401 vendor stub (`ANTHROPIC_BASE_URL` + `ANET_CODEX_BIN` wrapping the real bundled `codex` with `--config openai_base_url=...`) so multi-cycle wakes fail fast on dummy keys under `--network none`.
+- `.github/workflows/qa.yml` & `.github/scripts/ci-docs-only.py`: wired `qa-test292-e2e-residual-fixtures` (`--init --network none`, `timeout-minutes: 20`, `pull_request.paths` + `SKIPPABLE_JOBS`).
