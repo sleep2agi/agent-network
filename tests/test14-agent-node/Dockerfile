@@ -1,28 +1,40 @@
-FROM oven/bun:1
-# npm audit 端点 2026-09-04 间歇挂起(DEV 实测 4/6 次 20s 超时),npm 自带重试让一个 4s 的 npm link 变 4 分钟;
-# 这些镜像里 npm 只负责装依赖,供应链检查另有门(check-supply-chain),关掉 audit/fund 不改变任何判据。
+# #6482 (Refs #1532) — test14 real agent-node ntok_ registration, task processing & lifecycle gate.
+# Pinned oven/bun + node:22 Bookworm digests, frozen-lockfile --ignore-scripts, local
+# agent-node build + npm pack + install -g, offline --network none runtime with
+# SOURCE_COMMIT + RUNSH_BLOB verification and 2 live mutation kill-proofs.
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS bun
+FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
+
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 ENV npm_config_audit=false npm_config_fund=false
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash curl ca-certificates jq python3 \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y curl python3 make g++ && \
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
-    apt-get install -y nodejs && \
-    rm -rf /var/lib/apt/lists/*
+COPY server/package.json server/package-lock.json /app/server/
+COPY agent-node/package.json agent-node/package-lock.json /app/agent-node/
+RUN cd /app/server && bun install --frozen-lockfile --ignore-scripts \
+ && cd /app/agent-node && bun install --frozen-lockfile --ignore-scripts
 
 COPY contracts /app/contracts
-# contracts/*.ts re-export ../server/src/contracts/*
-COPY server/src/contracts /app/server/src/contracts
-COPY server/ server/
-COPY agent-node/ agent-node/
+COPY server /app/server
+COPY agent-node /app/agent-node
+COPY tests/lib /app/tests/lib
+COPY tests/test14-agent-node/run.sh /app/tests/test14-agent-node/run.sh
+RUN chmod +x /app/tests/test14-agent-node/run.sh
 
-RUN cd server && bun install
-RUN cd agent-node && npm install --ignore-scripts 2>/dev/null || true
-RUN cd agent-node && npm run build && npm link
+RUN cd /app/agent-node && bun run build \
+    && npm pack --silent \
+    && npm install -g --ignore-scripts ./sleep2agi-agent-node-*.tgz \
+    && rm -f ./sleep2agi-agent-node-*.tgz
 
-COPY tests/test14-agent-node/run.sh /app/run.sh
-RUN chmod +x /app/run.sh
+RUN which agent-node
 
-ENV COMMHUB_AUTH_TOKEN=test-auth-token
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
 
-CMD ["bash", "/app/run.sh"]
+ENTRYPOINT ["bash", "/app/tests/test14-agent-node/run.sh"]
