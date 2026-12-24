@@ -340,9 +340,10 @@ describe("#6774 cli.ts wiring contract", () => {
   });
 
   test("cli.ts wires fetchInboxWithTaskIsolation into getInboxForWorkDrain while preserving getInbox for #1163 and informational lane", () => {
-    expect(cli).toContain("const getInboxForWorkDrain = async () =>");
+    expect(cli).toContain("const isolateInboxTasksIfNeeded = async (");
     expect(cli).toContain("fetchInboxWithTaskIsolation<OpenCodeInboxMessage & InboxObservation>({");
-    expect(cli).toContain("const messages = await getInboxForWorkDrain();");
+    expect(cli).toContain("const primaryMessages = await getInbox();");
+    expect(cli).toContain("const messages = await isolateInboxTasksIfNeeded(primaryMessages);");
     expect(cli).toContain("const messages: OpenCodeInboxMessage[] = await getInbox();");
     // Preserve #1163 single `human_first: true` request anchor in cli.ts
     expect(cli.split("human_first: true").length).toBe(2);

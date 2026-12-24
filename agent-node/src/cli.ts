@@ -3569,6 +3569,7 @@ function markClaudeLoginDead(): void {
   void reportStatus("error").catch(() => {});
 }
 let warnedLegacyHumanInbox = false;
+let lastInboxPageMeta = { hasMore: false, totalPending: null as number | null, limit: 20, rawCount: 0 };
 const heldCodexRows = new ProtectedRedeliveries();
 const getInbox = async () => {
   const alias = await liveAlias();
@@ -3579,6 +3580,12 @@ const getInbox = async () => {
     warn("Hub lacks full-depth human inbox capability; using its legacy first-page ordering. Upgrade the Hub in its normal maintenance window.");
   }
   const rows: (OpenCodeInboxMessage & InboxObservation)[] = result?.messages || [];
+  lastInboxPageMeta = {
+    hasMore: result?.has_more === true,
+    totalPending: typeof result?.total_pending === "number" ? result.total_pending : null,
+    limit,
+    rawCount: rows.length,
+  };
   if (!inboxRecovery) return heldCodexRows.ready(rows);
   const pending = inboxRecovery.pending(rows);
   debug(`inbox poll: ${pending.length} messages`);
@@ -3604,29 +3611,31 @@ const ackMessage = async (id: string) => {
   }
 };
 
-// #6774 — Work-drain inbox fetch with client-side task isolation so 20+ unacked
-// `reply`/`message` rows can never starve `task`/`broadcast` rows (compatible
-// with legacy Hubs while keeping `getInbox` self-contained for #1163).
-const getInboxForWorkDrain = async () => {
+// #6774 — Client-side task isolation right after primary `getInbox()` so 20+
+// unacked `reply`/`message` rows can never starve `task`/`broadcast` rows
+// (compatible with legacy Hubs while keeping `getInbox` self-contained for
+// #1163 and keeping `await getInbox()` inside `processInbox` for #507).
+const isolateInboxTasksIfNeeded = async (
+  primaryRows: (OpenCodeInboxMessage & InboxObservation)[],
+): Promise<(OpenCodeInboxMessage & InboxObservation)[]> => {
   const alias = await liveAlias();
-  const limit = RUNTIME === "codex-app-server" ? heldCodexRows.limit() : 20;
+  const meta = lastInboxPageMeta;
   const fetched = await fetchInboxWithTaskIsolation<OpenCodeInboxMessage & InboxObservation>({
     alias,
-    limit,
+    limit: meta.limit,
+    primaryPage: {
+      messages: primaryRows,
+      has_more: meta.hasMore,
+      total_pending: meta.totalPending ?? undefined,
+    },
+    primaryRawCount: meta.rawCount,
     fetchPage: (params) => callCommHub("get_inbox", params),
     isSteerMessage: wantsSteer,
     onWarn: (message) => warn(`[inbox-isolation] ${message}`),
   });
-  const result = fetched.primaryResult;
-  if (result?.human_inbox?.version !== 1 && !warnedLegacyHumanInbox) {
-    warnedLegacyHumanInbox = true;
-    warn("Hub lacks full-depth human inbox capability; using its legacy first-page ordering. Upgrade the Hub in its normal maintenance window.");
-  }
   const rows: (OpenCodeInboxMessage & InboxObservation)[] = fetched.rows;
   if (!inboxRecovery) return heldCodexRows.ready(rows);
-  const pending = inboxRecovery.pending(rows);
-  debug(`inbox poll: ${pending.length} messages`);
-  return pending;
+  return inboxRecovery.pending(rows);
 };
 
 // #168 RC-B1 + RC-B2 + RC-C fix: structured sendReply.
@@ -9571,7 +9580,9 @@ async function processInbox() {
     debug("skip inbox fetch: another copy of this node holds the Hub stream (#507)");
     return;
   }
-  const messages = await getInboxForWorkDrain();
+  const primaryMessages = await getInbox();
+  if (sseSupersede.inboxSuspended) return;
+  const messages = await isolateInboxTasksIfNeeded(primaryMessages);
   if (sseSupersede.inboxSuspended) return;
   if (RUNTIME === "opencode" && opencodeMode === "copresence"
     && messages.some((msg: OpenCodeInboxMessage) => msg.type === "message")) {

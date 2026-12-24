@@ -139,6 +139,10 @@ export interface FetchInboxWithTaskIsolationOptions<T extends InboxRowLike> {
   alias: string;
   limit: number;
   fetchPage: FetchInboxPageFn<T>;
+  /** Optional already-fetched primary page (avoids re-fetching primary `get_inbox`). */
+  primaryPage?: GetInboxPageResult<T> | null;
+  /** Optional raw message count returned on the primary page before local filtering. */
+  primaryRawCount?: number;
   /** Set false for message-only lanes (e.g. OpenCode copresence informational drain). */
   isolateTasks?: boolean;
   /** Optional predicate identifying urgent client steer messages (`type === "message"`). */
@@ -163,12 +167,15 @@ export interface FetchInboxWithTaskIsolationResult<T extends InboxRowLike> {
 export async function fetchInboxWithTaskIsolation<T extends InboxRowLike>(
   opts: FetchInboxWithTaskIsolationOptions<T>,
 ): Promise<FetchInboxWithTaskIsolationResult<T>> {
-  const primaryResult = await opts.fetchPage({
-    alias: opts.alias,
-    limit: opts.limit,
-    human_first: true,
-  });
+  const primaryResult = opts.primaryPage !== undefined
+    ? opts.primaryPage
+    : await opts.fetchPage({
+        alias: opts.alias,
+        limit: opts.limit,
+        human_first: true,
+      });
   const primaryRows = Array.isArray(primaryResult?.messages) ? primaryResult.messages : [];
+  const rawCount = typeof opts.primaryRawCount === "number" ? opts.primaryRawCount : primaryRows.length;
 
   if (opts.isolateTasks === false) {
     return {
@@ -181,9 +188,9 @@ export async function fetchInboxWithTaskIsolation<T extends InboxRowLike>(
 
   const hasNonTaskRows = primaryRows.some((row) => !isTaskOrBroadcastInboxType(row.type));
   const pageMayBeTruncated =
-    primaryRows.length >= opts.limit
+    rawCount >= opts.limit
     || primaryResult?.has_more === true
-    || (typeof primaryResult?.total_pending === "number" && primaryResult.total_pending > primaryRows.length);
+    || (typeof primaryResult?.total_pending === "number" && primaryResult.total_pending > rawCount);
 
   let isolatedTaskRows: T[] = [];
   let isolatedTaskFetchUsed = false;
