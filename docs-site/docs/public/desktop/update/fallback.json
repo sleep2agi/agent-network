@@ -1,52 +1,52 @@
 {
-  "version": "0.2.798",
-  "pub_date": "2026-12-24T16:43:16Z",
+  "version": "0.2.799",
+  "pub_date": "2026-12-24T17:56:04Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlkwWlJLSU9sQnlOSHJxVHAxZTdtcHFYb1JUK3F0ak9lWG1Id0ZXN3I3UmE0dmZycDd3VHpyOEpvMVRodDZXNktpMXBOSVIyYW5yTkU5eEZpK1VFeEFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTMwMDI0CWZpbGU6QU5ldC5hcHAudGFyLmd6CllEUGVJajN5UHF5bDJEbnNnUGM1dFNrR3BoTldzaG83ZVNtRXdUOHVnNFlzTFNXdkMyNzVQYy9ibmdpVUxMVTNKc3Z2anQ5a2g4QnFjVFFoZTlHN0RRPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/ANet_0.2.798_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFtOWhTVVdpNUFmL0hMS0xDSU1hdm9HN0tUZ29oalhqT3hQTXpQVDduTzI5VXkrNnRNRnhLdWpwZS9XQ3A5OXBML3ZyMmRiQzl3aWdybkNPQzdlU0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTM0NjkwCWZpbGU6QU5ldC5hcHAudGFyLmd6Cm0vRTRhSUxwOTdjb1EwZThzNUZsSDhaNHJIMWMzNTU1L0tYbjg0Znl6Y3lqbjdDekRZQm4xYzZCRTg1VWZ0RyttNy9yUEIvd0pjODdLZ0dtbUFNcERRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/ANet_0.2.799_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlkwWlJLSU9sQnlOSHJxVHAxZTdtcHFYb1JUK3F0ak9lWG1Id0ZXN3I3UmE0dmZycDd3VHpyOEpvMVRodDZXNktpMXBOSVIyYW5yTkU5eEZpK1VFeEFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTMwMDI0CWZpbGU6QU5ldC5hcHAudGFyLmd6CllEUGVJajN5UHF5bDJEbnNnUGM1dFNrR3BoTldzaG83ZVNtRXdUOHVnNFlzTFNXdkMyNzVQYy9ibmdpVUxMVTNKc3Z2anQ5a2g4QnFjVFFoZTlHN0RRPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/ANet_0.2.798_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFtOWhTVVdpNUFmL0hMS0xDSU1hdm9HN0tUZ29oalhqT3hQTXpQVDduTzI5VXkrNnRNRnhLdWpwZS9XQ3A5OXBML3ZyMmRiQzl3aWdybkNPQzdlU0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTM0NjkwCWZpbGU6QU5ldC5hcHAudGFyLmd6Cm0vRTRhSUxwOTdjb1EwZThzNUZsSDhaNHJIMWMzNTU1L0tYbjg0Znl6Y3lqbjdDekRZQm4xYzZCRTg1VWZ0RyttNy9yUEIvd0pjODdLZ0dtbUFNcERRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/ANet_0.2.799_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlhLcUFTSFJ0Zm80RW5IbldVRDArYmZuK1hOTTJNc0hyTDU3ZCtKUGRNaVhIL1pMaVgzaFNldE8yc0pjN2xmR1dsbW0rcUVXMTFwU2RQL2tuWlBWcndnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTI4NzQ4CWZpbGU6QU5ldF8wLjIuNzk4X3g2NC1zZXR1cC5leGUKaEw0eDZRNEJ5N0FDTnRybGlQbmYvYk9HNEt3SW1ZbzBiWG4xZEpRWFRVcVAwMDd5Q05XRm9uYzdGczhkc1h2bE90dkd1NGZOakU1T1FoazJkc1V2Q0E9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/ANet_0.2.798_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlRrL0VZamJOL081NWtwWmNoVFQzWk5IWFBSck9lS2Z5QmtCcCtXZHRTdlVQeXk5S0daWXVLOC9pSlByNnFVVENmZkVSR2hDeDR2Q0tIYWZwZXFaTVFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTMzMTQzCWZpbGU6QU5ldF8wLjIuNzk5X3g2NC1zZXR1cC5leGUKWFVwVzhYTVJpcEFmWW1zMWJrdTg0SUU5UUgwaGhiRG05UjBpQ2xUc213cVNBSWRCc0RSV0ZWUTg1WXc0SzQrTmlqZUxESDZ3Zlh2MEN0eEEvem4wQnc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/ANet_0.2.799_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlhLcUFTSFJ0Zm80RW5IbldVRDArYmZuK1hOTTJNc0hyTDU3ZCtKUGRNaVhIL1pMaVgzaFNldE8yc0pjN2xmR1dsbW0rcUVXMTFwU2RQL2tuWlBWcndnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTI4NzQ4CWZpbGU6QU5ldF8wLjIuNzk4X3g2NC1zZXR1cC5leGUKaEw0eDZRNEJ5N0FDTnRybGlQbmYvYk9HNEt3SW1ZbzBiWG4xZEpRWFRVcVAwMDd5Q05XRm9uYzdGczhkc1h2bE90dkd1NGZOakU1T1FoazJkc1V2Q0E9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/ANet_0.2.798_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlRrL0VZamJOL081NWtwWmNoVFQzWk5IWFBSck9lS2Z5QmtCcCtXZHRTdlVQeXk5S0daWXVLOC9pSlByNnFVVENmZkVSR2hDeDR2Q0tIYWZwZXFaTVFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTMzMTQzCWZpbGU6QU5ldF8wLjIuNzk5X3g2NC1zZXR1cC5leGUKWFVwVzhYTVJpcEFmWW1zMWJrdTg0SUU5UUgwaGhiRG05UjBpQ2xUc213cVNBSWRCc0RSV0ZWUTg1WXc0SzQrTmlqZUxESDZ3Zlh2MEN0eEEvem4wQnc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/ANet_0.2.799_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmRaT2Q1WTVUZXNUZWIxZnJvajlUZEh1ZFMweUlQVGVEeVVsYzNpdGdmVlVMZnBjTmk3NHpQcE04Z3lmSWtuUXlqVXBDcEJoeFVUaEZlaUgvY0lQaXdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTI4NzQ4CWZpbGU6QU5ldF8wLjIuNzk4X3g2NF9lbi1VUy5tc2kKNm9JaC85RUpJeDRTbE0wTTExQlp3d1VCbDV2M0ZQd0x6ZzdoNWNOVkN1cFdNeWhNVWhrQmpVNVQxNVBrV0xQcEFDVHdDV2Yrc1NoeWRRbHBuVlBmQ0E9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/ANet_0.2.798_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmJsSVkyZ1VmY0R3dStyNGdNVlhEWDJ2MTY5Y0tiVnJ3S0I4aG9GcGdkR1VGMU9HUFVmb0dLZ2Nib1Q4TFZSaGdlL3V2bWJCeEI1cVR6OWNtZ0oyL2dnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTMzMTQzCWZpbGU6QU5ldF8wLjIuNzk5X3g2NF9lbi1VUy5tc2kKSmRFMlczeURlQ21Ua1NsRndLL1MrUURtMzBzbDhGRGpPL2xoc2tubWZJaDAyQmNGMmNHS09ocUgvUVkxa21CSUR5RGRxTmZoVm00TnNVajdiRHBGQ3c9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/ANet_0.2.799_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.798:\n- 从 0.2.796 升级：在本机新建节点时直接点 Codex 查看安装选项。如需更新本机服务，请等任务结束后再确认重启，然后分别确认安装和登录；手动安装入口保留，不会自动安装、自动登录或代为升级其他电脑。 / Upgrading from 0.2.796: when creating a local node, click Codex to view installation options. To update the local service, wait for active tasks to finish before confirming a restart, then confirm installation and sign-in separately; the manual installation path remains, with no automatic installation, automatic sign-in, or upgrades to other computers.\n- 离线更新日志：设置 → 关于 → 更新日志新增 71 条历史版本说明，离线也能查看。 / Offline changelog: Settings → About → What's new adds 71 historical release notes that remain available offline.\n\nWhat's new in 0.2.797:\n- 本机 Codex 准备：桌面版内置本机服务更新为正式 0.9.17，本机工作区安装与修复改用 CLI 2.3.8 和 agent-node 2.5.8，可为本机准备 Codex 安装环境；手动安装入口继续保留。 / Local Codex preparation: the bundled local Hub is updated to official 0.9.17, and local workspace setup and repair use CLI 2.3.8 with agent-node 2.5.8 so this computer can be prepared for installing Codex; the manual installation path remains available.\n- 旧版本机服务检查与确认重启：仅桌面本机工作区中有管理权限的用户、且选中的是当前这台电脑时，可检查旧版本机服务并明确确认更新与重启；确认前会重新校验权限、主机与本机状态，重启可能短暂中断正在运行的任务。安装 Codex 与登录各自单独确认；不会自动登录，也不会代为升级其他业务电脑。 / Legacy local service check and confirmed restart: only a permitted user in the desktop local workspace with this computer selected can check an outdated local service and explicitly confirm updating and restarting it; permissions, host and local state are re-verified before restart, which may briefly interrupt active tasks. Installing Codex and signing in are each confirmed separately; it does not sign in automatically and never upgrades other business computers on your behalf.\n\nWhat's new in 0.2.796:\n- 作战室单行通话栏：接通后将通话面板收为顶栏下方的单行状态与静音、对话、挂断操作栏，留出全景画布空间；窄屏下姓名／计时与操作按钮自动分行展示，去除重复的系统状态提示，并在静音时提示取消静音后继续说话。 / Single-row Studio call bar: active calls fold into a single status and mute/chat/hangup row beneath the top bar to preserve panoramic canvas space; narrow screens stack identity/timer and actions cleanly, redundant status hints are removed, and muted calls show an unmute-to-speak prompt.\n- 新建节点 Codex 安装入口：在本机新建节点且已有其他可用 AI 时，可直接点击未安装的 Codex 行打开对应电脑的安装确认或指引；仅在当前账号具备权限且目标电脑后台支持自动安装时开放安装，并在弹窗内点击确认后才发起安装，完成后引导进入登录，不影响当前已选 AI 与原有向导。 / Quick-create Codex install entry: when creating a local node with another AI already ready, clicking the uninstalled Codex row opens the host-scoped install confirmation or guide; automatic installation is offered only when permitted on a supported host and starts upon explicit confirmation, transitions cleanly to sign-in afterward, and preserves the selected AI and existing wizard flow.\n- 任务看板阅读滚动条：阅读任务卡片时自动淡化列内常驻长滚动条，滚动时显现 2px 低干扰滑块，悬停恢复 4px 并保留 6px 拖拽热区及高对比度、触屏回退体验。 / Task board scrollbar: column scrollbars fade while reading cards, reveal a subtle 2px thumb during scrolling, expand to 4px on hover with a 6px drag target, and preserve high-contrast and touch fallbacks.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.799:\n- 在本机新建节点时，请先等当前任务结束，再确认更新本机服务。现在桌面版会自动刷新这台电脑的 Codex 状态。安装和登录仍需你分别确认。 / When creating a local node, let active tasks finish before you confirm the local service update. The desktop app now refreshes Codex status on this computer automatically. Installation and sign-in each require your confirmation.\n\nWhat's new in 0.2.798:\n- 从 0.2.796 升级：在本机新建节点时直接点 Codex 查看安装选项。如需更新本机服务，请等任务结束后再确认重启，然后分别确认安装和登录；手动安装入口保留，不会自动安装、自动登录或代为升级其他电脑。 / Upgrading from 0.2.796: when creating a local node, click Codex to view installation options. To update the local service, wait for active tasks to finish before confirming a restart, then confirm installation and sign-in separately; the manual installation path remains, with no automatic installation, automatic sign-in, or upgrades to other computers.\n- 离线更新日志：设置 → 关于 → 更新日志新增 71 条历史版本说明，离线也能查看。 / Offline changelog: Settings → About → What's new adds 71 historical release notes that remain available offline.\n\nWhat's new in 0.2.797:\n- 本机 Codex 准备：桌面版内置本机服务更新为正式 0.9.17，本机工作区安装与修复改用 CLI 2.3.8 和 agent-node 2.5.8，可为本机准备 Codex 安装环境；手动安装入口继续保留。 / Local Codex preparation: the bundled local Hub is updated to official 0.9.17, and local workspace setup and repair use CLI 2.3.8 with agent-node 2.5.8 so this computer can be prepared for installing Codex; the manual installation path remains available.\n- 旧版本机服务检查与确认重启：仅桌面本机工作区中有管理权限的用户、且选中的是当前这台电脑时，可检查旧版本机服务并明确确认更新与重启；确认前会重新校验权限、主机与本机状态，重启可能短暂中断正在运行的任务。安装 Codex 与登录各自单独确认；不会自动登录，也不会代为升级其他业务电脑。 / Legacy local service check and confirmed restart: only a permitted user in the desktop local workspace with this computer selected can check an outdated local service and explicitly confirm updating and restarting it; permissions, host and local state are re-verified before restart, which may briefly interrupt active tasks. Installing Codex and signing in are each confirmed separately; it does not sign in automatically and never upgrades other business computers on your behalf.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.798_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/ANet_0.2.798_aarch64.dmg",
-      "size": 37654212
+      "name": "ANet_0.2.799_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/ANet_0.2.799_aarch64.dmg",
+      "size": 37692169
     },
     {
-      "name": "ANet_0.2.798_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/ANet_0.2.798_x64-setup.exe",
-      "size": 38201049,
-      "digest": "sha256:4cf69b7a0e0a63802b1234f7182ef028c9c30e4d8846eaa7056f93cd754a2524"
+      "name": "ANet_0.2.799_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/ANet_0.2.799_x64-setup.exe",
+      "size": 38196590,
+      "digest": "sha256:68d918a0cd9f866ac31b27487e7d6cad3660ed55f4be42356728346ba450b2cf"
     },
     {
-      "name": "ANet_0.2.798_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/ANet_0.2.798_x64_en-US.msi",
-      "size": 52461568,
-      "digest": "sha256:f8c1043bfacad1d1b5b8e13a52798f20016bcb38fbb342e8967f715192f379af"
+      "name": "ANet_0.2.799_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/ANet_0.2.799_x64_en-US.msi",
+      "size": 52457472,
+      "digest": "sha256:1447abe9442bdb23bb18978d8ed513d7c8bb9558e9e823509cd1ba4f849a8e56"
     },
     {
-      "name": "Agent.Network_0.2.798_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.798/Agent.Network_0.2.798_android-universal.apk",
-      "size": 96409648,
-      "digest": "sha256:6f26479471048d7143b9d0f74237d078ae1fe2d9643e6ddc4b190f9435b55247"
+      "name": "Agent.Network_0.2.799_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.799/Agent.Network_0.2.799_android-universal.apk",
+      "size": 96414504,
+      "digest": "sha256:16726d286fc8c3915415961074faa07f677fd5f3cbab196add5f25e1b5c7b0bd"
     }
   ]
 }
