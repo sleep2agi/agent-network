@@ -117,6 +117,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test16-channel-plugin": {"test16-channel-plugin"},
     "qa-test313-test-all-v3-fixtures": {"test313-test-all-v3-fixtures"},
     "qa-test18-error-paths": {"test18-error-paths"},
+    "qa-test19-real-collab": {"test19-real-collab"},
     "qa-test20-cli-ux": {"test20-cli-ux"},
     "qa-test383-thinking-only-fallback": {"test383-thinking-only-fallback"},
     "qa-test-rfc029-pr2-acp-shim": {"test-rfc029-pr2-acp-shim"},
