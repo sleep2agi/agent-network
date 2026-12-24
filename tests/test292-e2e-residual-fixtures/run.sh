@@ -1,15 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset COMMHUB_URL COMMHUB_TOKEN COMMHUB_NODE_ID COMMHUB_NETWORK_ID COMMHUB_ALIAS COMMHUB_AUTH_TOKEN ANET_HUB_URL
+
 PASS=0
 FAIL=0
-WORK=/tmp/test292-residual
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/test292-residual.XXXXXX")"
 
 pass() { PASS=$((PASS + 1)); echo "PASS: $*"; }
 fail() { FAIL=$((FAIL + 1)); echo "FAIL: $*" >&2; }
 
-mkdir -p "$WORK"
-echo "source_commit=$TEST292_RESIDUAL_SOURCE_COMMIT"
+cleanup() {
+  local rc=$?
+  rm -rf "$WORK"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+sh /app/lib/verify-l1-source.sh \
+  /app/tests/test292-e2e-residual-fixtures/run.sh \
+  "${SOURCE_COMMIT:-${TEST292_RESIDUAL_SOURCE_COMMIT:-}}" \
+  "${RUNSH_BLOB:-}" || exit 1
+
+HOME="$WORK/home"
+mkdir -p "$HOME"
+chmod 700 "$HOME"
+export HOME
 
 # 🔴 2026-08-19：这里原本是 `grep -Fq "Results: <N> passed, 0 failed"` —— **逐字相等**。
 #    实测后果：底层 test-networks.sh 从 26 条涨到 27 条 ⇒ 本套件判红，
@@ -63,9 +79,10 @@ for _ in $(seq 1 30); do
   sleep 0.1
 done
 MUT_NETWORK="$WORK/networks-admin-a.sh"
+export TEST292_MUT_NETWORK_DB="$WORK/mut-network.db"
 cp /app/test-networks.sh "$MUT_NETWORK"
 sed -i 's/net_bootstrap_admin/netuser_a/' "$MUT_NETWORK"
-sed -i 's|(cd /app/server && exec bun run src/index.ts)|(cd /app/server \&\& exec env COMMHUB_DB=/tmp/test292-mut-network.db bun run src/index.ts)|' "$MUT_NETWORK"
+sed -i 's|(cd /app/server && exec bun run src/index.ts)|(cd /app/server \&\& exec env COMMHUB_DB="$TEST292_MUT_NETWORK_DB" bun run src/index.ts)|' "$MUT_NETWORK"
 if cmp -s /app/test-networks.sh "$MUT_NETWORK"; then
   fail "mutation: bootstrap-admin anchor did not match"
 elif timeout 30 bash "$MUT_NETWORK" >"$WORK/networks-admin-a.log" 2>&1; then
