@@ -44,6 +44,7 @@ BODY = json.dumps({
 }).encode()
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def _reply(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length > 0:
@@ -51,6 +52,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(401)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(BODY)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(BODY)
     do_GET = do_POST = do_PUT = do_DELETE = _reply
@@ -73,6 +75,25 @@ done
 MOCK_VENDOR_PORT="$(cat "$MOCK_VENDOR_PORT_FILE")"
 export OPENAI_BASE_URL="http://127.0.0.1:${MOCK_VENDOR_PORT}/v1"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:${MOCK_VENDOR_PORT}"
+
+# @openai/codex requires `--config openai_base_url=...` (it does not honor
+# OPENAI_BASE_URL alone for the responses websocket endpoint). Wrap the real
+# bundled codex binary via the official ANET_CODEX_BIN seam so multi-cycle
+# codex wakes fail fast (401) under --network none without modifying product code.
+REAL_CODEX_BIN="$(find /app/agent-node/node_modules /usr/local/lib/node_modules -path '*/@openai/*/codex' -type f -perm -111 2>/dev/null | head -1 || true)"
+if [[ -n "$REAL_CODEX_BIN" ]]; then
+  CODEX_WRAPPER="$WORK/codex-offline-wrapper.sh"
+  cat >"$CODEX_WRAPPER" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "exec" ]]; then
+  shift
+  exec "$REAL_CODEX_BIN" exec --config 'openai_base_url="${OPENAI_BASE_URL}"' "\$@"
+fi
+exec "$REAL_CODEX_BIN" "\$@"
+EOF
+  chmod 755 "$CODEX_WRAPPER"
+  export ANET_CODEX_BIN="$CODEX_WRAPPER"
+fi
 
 # 🔴 2026-08-19：这里原本是 `grep -Fq "Results: <N> passed, 0 failed"` —— **逐字相等**。
 #    实测后果：底层 test-networks.sh 从 26 条涨到 27 条 ⇒ 本套件判红，
