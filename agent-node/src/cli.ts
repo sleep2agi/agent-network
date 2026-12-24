@@ -466,6 +466,11 @@ import { appendPrivateLogLine, preparePrivateLogDirectory } from "./private-log"
 import { resolveNodeIdSource } from "./runtime/node-id-source";
 import { emitExplicitTaskTrace, sendExplicitTaskWithTrace, waitForExplicitTaskLifecycle, type ExplicitTaskTraceContext } from "./explicit-task-trace";
 import { inboxDeliveryPolicy } from "./inbox-message-policy";
+import {
+  decideSelfReplyHandling,
+  fetchInboxWithTaskIsolation,
+  hasActiveChannelBridgeConsumer,
+} from "./inbox-task-isolation";
 import { routePeerReplySse, runInboxTurnByReplyPolicy } from "./peer-reply-inbox";
 import { createPeerReplyCapabilityCache, sendPeerReplyCompatible } from "./peer-reply-send";
 import {
@@ -1931,6 +1936,13 @@ if (UNSUPPORTED_CHANNEL) {
   console.error(`[agent-node] unsupported channel: ${UNSUPPORTED_CHANNEL.raw}`);
   process.exit(1);
 }
+
+// #6774 — Only preserve `from === ALIAS` self-replies unacked when an external
+// channel bridge consumer (telegram/feishu/plugin:*) is actually active.
+const HAS_CHANNEL_BRIDGE_CONSUMER = hasActiveChannelBridgeConsumer({
+  bridgeChannelCount: TELEGRAM_CHANNELS.length + FEISHU_CHANNELS.length,
+  externalChannels: RESOLVED_CHANNELS.externalChannels,
+});
 
 // Channel initialisation may load additional credentials from channel-local
 // .env files. Build the shared redactor only after those files have been
@@ -3558,15 +3570,23 @@ function markClaudeLoginDead(): void {
 }
 let warnedLegacyHumanInbox = false;
 const heldCodexRows = new ProtectedRedeliveries();
-const getInbox = async () => {
+const getInbox = async (opts?: { isolateTasks?: boolean }) => {
   const alias = await liveAlias();
   const limit = RUNTIME === "codex-app-server" ? heldCodexRows.limit() : 20;
-  const result = await callCommHub("get_inbox", { alias, limit, human_first: true });
+  const fetched = await fetchInboxWithTaskIsolation<OpenCodeInboxMessage & InboxObservation>({
+    alias,
+    limit,
+    isolateTasks: opts?.isolateTasks !== false,
+    fetchPage: (params) => callCommHub("get_inbox", params),
+    isSteerMessage: wantsSteer,
+    onWarn: (message) => warn(`[inbox-isolation] ${message}`),
+  });
+  const result = fetched.primaryResult;
   if (result?.human_inbox?.version !== 1 && !warnedLegacyHumanInbox) {
     warnedLegacyHumanInbox = true;
     warn("Hub lacks full-depth human inbox capability; using its legacy first-page ordering. Upgrade the Hub in its normal maintenance window.");
   }
-  const rows: (OpenCodeInboxMessage & InboxObservation)[] = result?.messages || [];
+  const rows: (OpenCodeInboxMessage & InboxObservation)[] = fetched.rows;
   if (!inboxRecovery) return heldCodexRows.ready(rows);
   const pending = inboxRecovery.pending(rows);
   debug(`inbox poll: ${pending.length} messages`);
@@ -9649,22 +9669,24 @@ async function processInbox() {
           return;
         }
       }
-      commhubCompensation?.recordLifecycle(logicalTaskId, "delivered");
-      const msgMeta = parseTaskMeta(msg);
-      const taskLocalFileMode = resolveLocalFileMode(msgMeta);
-      if (taskLocalFileMode === "local_only") {
-        taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
-      }
-      const { images, extraLocalAttachmentPaths, failures } = await resolveRuntimeAttachments(msg, msgMeta);
-      if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
-      const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
-      const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
-        ? ` (${content.length} chars; content withheld)`
-        : ` ${content.slice(0, 100)}`;
-      log(`← [${from}] (${msgType}/${msg.priority || "normal"})${inboundAttachmentCount ? ` +${inboundAttachmentCount} attachment(s)` : ""}${inboundLogSuffix}`);
-
-      if (msgType === "reply" && from === ALIAS) {
+      // #6774 — Never leave `from === ALIAS` self-replies (e.g. `chain_*` receipts)
+      // unacked unless an external channel bridge consumer is actually active.
+      // Check before attachment fetch so stale/unreadable self-replies or plain
+      // non-task messages cannot fail or stall before ack_inbox.
+      const selfReplyDecision = decideSelfReplyHandling({
+        msgType,
+        from,
+        alias: ALIAS,
+        aliases: [aliasResolver.current()],
+        hasChannelBridgeConsumer: HAS_CHANNEL_BRIDGE_CONSUMER,
+      });
+      if (selfReplyDecision === "leave-for-channel-bridge") {
         debug(`leave self reply unacked for channel bridge: ${msg.id.slice(0, 8)}`);
+        return;
+      }
+      if (selfReplyDecision === "ack-self-reply") {
+        log(`← [${from}] (self reply, no channel bridge; acking ${msg.id.slice(0, 8)})`);
+        await ackAndRecordConsumed(msg, "self-reply");
         return;
       }
 
@@ -9680,6 +9702,20 @@ async function processInbox() {
         await ackAndRecordConsumed(msg, "non-task");
         return;
       }
+
+      commhubCompensation?.recordLifecycle(logicalTaskId, "delivered");
+      const msgMeta = parseTaskMeta(msg);
+      const taskLocalFileMode = resolveLocalFileMode(msgMeta);
+      if (taskLocalFileMode === "local_only") {
+        taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
+      }
+      const { images, extraLocalAttachmentPaths, failures } = await resolveRuntimeAttachments(msg, msgMeta);
+      if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
+      const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
+      const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
+        ? ` (${content.length} chars; content withheld)`
+        : ` ${content.slice(0, 100)}`;
+      log(`← [${from}] (${msgType}/${msg.priority || "normal"})${inboundAttachmentCount ? ` +${inboundAttachmentCount} attachment(s)` : ""}${inboundLogSuffix}`);
 
       const skip = shouldSkipMessage(from, content, msgType, msg);
       if (skip) {
@@ -9989,7 +10025,7 @@ async function processOpencodeCopresenceMessages() {
   if (RUNTIME !== "opencode" || opencodeMode !== "copresence") return;
   if (sseSupersede.inboxSuspended) return;  // #507 — see processInbox
 
-  const messages: OpenCodeInboxMessage[] = await getInbox();
+  const messages: OpenCodeInboxMessage[] = await getInbox({ isolateTasks: false });
   if (sseSupersede.inboxSuspended) return;
   const pendingInformationalIds = new Set(
     messages.filter((msg) => (msg.type || "task") === "message").map((msg) => msg.id),
