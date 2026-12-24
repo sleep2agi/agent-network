@@ -1,271 +1,109 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-PASS=0
-FAIL=0
-AUTH_TOKEN="${COMMHUB_AUTH_TOKEN:-test-auth-token}"
-TMP="/tmp/test15"
-CHANNEL_DIR="${TMP}/telegram"
-NODE_DIR="${TMP}/.anet/nodes/tg-bot"
-NODE_LOG="${TMP}/agent-node.log"
-MOCK_LOG="${TMP}/mock-telegram.log"
-MOCK_SENT="${TMP}/sent-messages.log"
-
-pass() { echo "  PASS  $1"; PASS=$((PASS+1)); }
-fail() { echo "  FAIL  $1"; FAIL=$((FAIL+1)); }
-
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+sh "$here/../lib/verify-l1-source.sh" "$here/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}"
+source "$here/../lib/safe-rm.sh"
+umask 077
+unset "${!COMMHUB_@}" "${!ANET_@}" "${!HUB_@}" "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!TELEGRAM_@}" "${!CLAUDE_@}" GH_TOKEN GITHUB_TOKEN DATABASE_URL SAFE_RM_ALLOW_PREFIXES
+work=$(mktemp -d /tmp/test-telegram.XXXXXXXX)
 cleanup() {
-  jobs -p | xargs -r kill 2>/dev/null || true
+  local rc=$?
+  safe_rm_rf "$work" || { if (( rc == 0 )); then rc=1; fi; }
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-mkdir -p "${TMP}" "${CHANNEL_DIR}" "${NODE_DIR}"
+# Service files, logs, TLS key and mutable sources stay under one private /tmp tree.
+cd "$work"
+ln -s /workspace/contracts contracts
+ln -s /workspace/server server
+mkdir -p agent-node tests/telegram
+cp -R /workspace/agent-node/{src,package.json} agent-node/
+ln -s /workspace/agent-node/node_modules agent-node/node_modules
+cp "$here"/{harness,provider}.ts tests/telegram/
+openssl req -x509 -nodes -newkey rsa:2048 -keyout mock.key -out mock.crt -days 1 \
+  -subj "/CN=localhost" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
 
-echo "127.0.0.1 api.telegram.org file.telegram.org" >> /etc/hosts
-
-cat > "${TMP}/mock_telegram.py" <<'PY'
-import json
-import ssl
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse, parse_qs
-
-STATE = {
-    "updates_served": False,
-    "messages": [],
-    "reactions": [],
-}
-
-UPDATES = [
-    {
-        "update_id": 1001,
-        "message": {
-            "message_id": 11,
-            "chat": {"id": 111},
-            "from": {"id": 111, "username": "blockeduser"},
-            "text": "blocked task"
-        }
-    },
-    {
-        "update_id": 1002,
-        "message": {
-            "message_id": 12,
-            "chat": {"id": 999},
-            "from": {"id": 999, "username": "alloweduser"},
-            "text": "telegram task from mock"
-        }
+unit() {
+  local dir="$work/$1" count
+  mkdir -p "$dir"/{home,tmp}
+  (cd agent-node && exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$dir/home" TMPDIR="$dir/tmp" \
+    timeout -k 3s 60s bun test src/util/access-resolve.test.ts) >"$dir/unit.log" 2>&1 || {
+      grep -E '^\(fail\)|^Ran |^ [0-9]+ (fail|pass|skip)$' "$dir/unit.log" >&2 || true
+      exit 1
     }
-]
-
-def write_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-
-class Handler(BaseHTTPRequestHandler):
-    def _send(self, payload):
-        body = json.dumps(payload).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, fmt, *args):
-        return
-
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path.endswith("/getUpdates"):
-            if not STATE["updates_served"]:
-                STATE["updates_served"] = True
-                self._send({"ok": True, "result": UPDATES})
-            else:
-                self._send({"ok": True, "result": []})
-            return
-        if parsed.path.startswith("/file/"):
-            self.send_response(404)
-            self.end_headers()
-            return
-        self._send({"ok": True, "result": []})
-
-    def do_POST(self):
-        parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length) if length else b"{}"
-        try:
-            body = json.loads(raw.decode() or "{}")
-        except Exception:
-            body = {}
-        if parsed.path.endswith("/getMe"):
-            self._send({"ok": True, "result": {"id": 42, "username": "mockbot", "first_name": "Mock Bot"}})
-            return
-        if parsed.path.endswith("/sendMessage"):
-            STATE["messages"].append(body)
-            write_json("/tmp/test15/sent-messages.log", STATE["messages"])
-            self._send({"ok": True, "result": {"message_id": 501}})
-            return
-        if parsed.path.endswith("/setMessageReaction"):
-            STATE["reactions"].append(body)
-            write_json("/tmp/test15/reactions.log", STATE["reactions"])
-            self._send({"ok": True, "result": True})
-            return
-        if parsed.path.endswith("/getFile"):
-            self._send({"ok": True, "result": {"file_path": "unused"}})
-            return
-        self._send({"ok": True, "result": True})
-
-httpd = HTTPServer(("0.0.0.0", 443), Handler)
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain("/tmp/test15/mock.crt", "/tmp/test15/mock.key")
-httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
-httpd.serve_forever()
-PY
-
-echo ""
-echo "========================================="
-echo "  Telegram Mock Integration Test"
-echo "========================================="
-echo ""
-
-echo "1. Start CommHub server..."
-cd /app/server && COMMHUB_AUTH_TOKEN="${AUTH_TOKEN}" bun run src/index.ts >"${TMP}/server.log" 2>&1 &
-for _ in $(seq 1 120); do curl -sf -o /dev/null --max-time 2 "http://127.0.0.1:9200/health" && break; sleep 0.25; done  # #479: poll /health (≤30 s) instead of a fixed sleep
-curl -s http://127.0.0.1:9200/health | grep -q '"ok":true' && pass "CommHub server started" || fail "server start failed"
-echo ""
-
-echo "2. Register user + create ntok_..."
-REG=$(curl -s -X POST http://127.0.0.1:9200/api/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"username":"telegramuser","password":"test123456"}')
-echo "$REG" | grep -q '"ok":true' && pass "user registered" || fail "user register failed"
-UTOK=$(echo "$REG" | python3 -c "import sys,json; print(json.load(sys.stdin).get('token',''))")
-NET_ID=$(echo "$REG" | python3 -c "import sys,json; print(json.load(sys.stdin).get('network_id',''))")
-NODE_TOKEN=$(curl -s -X POST http://127.0.0.1:9200/api/auth/node-token \
-  -H "Authorization: Bearer ${UTOK}" \
-  -H "Content-Type: application/json" \
-  -d "{\"network_id\":\"${NET_ID}\",\"node_name\":\"tg-bot\"}")
-NTOK=$(echo "$NODE_TOKEN" | python3 -c "import sys,json; print(json.load(sys.stdin).get('token',''))")
-echo "$NTOK" | grep -q '^ntok_' && pass "ntok created" || { echo "$NODE_TOKEN"; fail "ntok creation failed"; }
-echo ""
-
-echo "3. Prepare Telegram mock server + channel config..."
-openssl req -x509 -nodes -newkey rsa:2048 \
-  -keyout "${TMP}/mock.key" \
-  -out "${TMP}/mock.crt" \
-  -days 1 \
-  -subj "/CN=api.telegram.org" \
-  -addext "subjectAltName=DNS:api.telegram.org,DNS:file.telegram.org" >/dev/null 2>&1
-cat > "${CHANNEL_DIR}/.env" <<EOF
-TELEGRAM_BOT_TOKEN=mock-token
-EOF
-cat > "${CHANNEL_DIR}/access.json" <<EOF
-{"allowFrom":["999"]}
-EOF
-pass "telegram channel files written"
-python3 "${TMP}/mock_telegram.py" >"${MOCK_LOG}" 2>&1 &
-sleep 1
-pass "mock Telegram HTTPS server started"
-echo ""
-
-echo "4. Write agent-node config..."
-cat > "${NODE_DIR}/config.json" <<EOF
-{
-  "alias": "tg-bot",
-  "node_name": "tg-bot",
-  "node_id": "n_test15tg",
-  "runtime": "http-api",
-  "model": "gpt-4o-mini",
-  "hub": "http://127.0.0.1:9200",
-  "token": "${NTOK}",
-  "network_id": "${NET_ID}",
-  "channels": ["telegram:${CHANNEL_DIR}"]
+  count=$(awk '$2 == "pass" {print $1}' "$dir/unit.log")
+  [[ "$count" =~ ^[0-9]+$ && "$count" -ge 44 ]]
+  grep -Eq '^ *0 fail$' "$dir/unit.log"
+  grep -Fq "Ran $count tests across 1 file." "$dir/unit.log"
+  echo "PASS S1 $count access-resolve unit tests"
 }
-EOF
-[ -f "${NODE_DIR}/config.json" ] && pass "agent-node config written" || fail "agent-node config missing"
-echo ""
 
-echo "5. Start real agent-node with Telegram channel..."
-cd "${TMP}"
-NODE_TLS_REJECT_UNAUTHORIZED=0 timeout 12 agent-node --config "${NODE_DIR}/config.json" >"${NODE_LOG}" 2>&1 &
-AGENT_PID=$!
-sleep 5
-grep -q "Telegram bot: @mockbot" "${NODE_LOG}" && pass "agent-node validated Telegram bot token" || { cat "${NODE_LOG}"; fail "telegram getMe missing"; }
-grep -q "Telegram polling" "${NODE_LOG}" && pass "agent-node started Telegram polling" || fail "telegram polling missing"
-echo ""
+run_case() {
+  local dir="$work/$1"
+  mkdir -p "$dir"/{home,tmp} || return 2
+  (cd "$dir" && exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$dir/home" TMPDIR="$dir/tmp" \
+    timeout -k 3s 120s bun --no-install "$work/tests/telegram/harness.ts" "$1")
+}
 
-echo "6. Verify allowed Telegram message processed..."
-grep -q "telegram:alloweduser" "${NODE_LOG}" && pass "allowed Telegram message reached processing flow" || fail "allowed Telegram message missing"
-grep -q "http-api 错误\|需要设置 ANTHROPIC_API_KEY\|OPENAI_API_KEY\|MINIMAX_CODING_API_KEY" "${NODE_LOG}" && pass "http-api path executed for Telegram task" || fail "http-api path missing"
-echo ""
+unit units >units.log
+cat units.log
+run_case positive >positive.log 2>&1 || { cat positive.log; exit 1; }
+cat positive.log
+[[ $(grep -c '^PASS ' positive.log) == 22 ]]
+run_case packaged >packaged.log 2>&1 || { cat packaged.log; exit 1; }
+cmp positive.log packaged.log
+echo "PACKAGED: PASS (identical checks)"
 
-echo "7. Verify blocked user ignored by allowFrom..."
-if grep -q "telegram:blockeduser" "${NODE_LOG}"; then
-  fail "blocked Telegram user should not be processed"
-else
-  pass "blocked Telegram user ignored"
-fi
-echo ""
+# A kill must replace the expected PASS line with its FAIL and stop there.
+# A no-op, unrelated assertion failure, timeout or crash is not a witness.
+witness() {
+  local name=$1 src=$2 expected=$3 rc=0 log="$1.log" line
+  local original="/workspace/$src"
+  diff "$original" "$src" >change.diff || rc=$?
+  if [[ $rc != 1 || $(grep -c '^< ' change.diff) != 1 || $(grep -c '^> ' change.diff) != 1 ]]; then
+    echo "FAIL: $name did not mutate exactly one line" >&2
+    exit 1
+  fi
+  line=$(grep -nFx "PASS $expected" positive.log | cut -d: -f1)
+  head -n "$((line-1))" positive.log >expected.log
+  echo "FAIL: $expected" >>expected.log
+  rc=0
+  run_case "$name" >"$log" 2>&1 || rc=$?
+  cp "$original" "$src"
+  cmp "$original" "$src"
+  if [[ $rc != 1 ]] || ! cmp -s expected.log "$log"; then
+    echo "FAIL: unexpected $name result (rc=$rc)" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  echo "WITNESSED-RED: $name - $expected"
+}
 
-echo "8. Verify reply sent back through Telegram mock..."
-sleep 2
-python3 - <<'PY'
-import json, sys
-try:
-    msgs = json.load(open("/tmp/test15/sent-messages.log", "r", encoding="utf-8"))
-except Exception:
-    print("FAIL")
-    raise SystemExit(0)
-ok = any(str(m.get("chat_id")) == "999" for m in msgs)
-print("PASS" if ok else "FAIL")
-PY
-if [ "$?" = "0" ]; then :; fi
-python3 - <<'PY'
-import json
-try:
-    msgs = json.load(open("/tmp/test15/sent-messages.log", "r", encoding="utf-8"))
-except Exception:
-    print("FAIL")
-    raise SystemExit(0)
-ok = any(str(m.get("chat_id")) == "999" and "错误" in str(m.get("text", "")) for m in msgs)
-print("PASS" if ok else "FAIL")
-PY
-if [ "$(python3 - <<'PY'
-import json
-try:
-    msgs = json.load(open("/tmp/test15/sent-messages.log", "r", encoding="utf-8"))
-except Exception:
-    print("FAIL")
-    raise SystemExit(0)
-ok = any(str(m.get("chat_id")) == "999" and ("错误" in str(m.get("text", "")) or "API_KEY" in str(m.get("text", ""))) for m in msgs)
-print("PASS" if ok else "FAIL")
-PY
-)" = "PASS" ]; then
-  pass "Telegram mock captured reply to allowed user"
-else
-  [ -f "${MOCK_SENT}" ] && cat "${MOCK_SENT}"
-  fail "Telegram reply not captured"
-fi
-echo ""
+sed -i 's/^  if (!telegramAllowed(tg\.channel, msg)) return;$/  void 0;/' agent-node/src/cli.ts
+witness bypass agent-node/src/cli.ts "S7 blocked senders ignored"
+sed -i 's/^  if (id && list\.includes(id)) {$/  if (false) {/' agent-node/src/util/access-resolve.ts
+witness drop-id agent-node/src/util/access-resolve.ts "S6 allowed private task"
+sed -i 's/^    senderId: telegramUserId(msg),$/    senderId: String(msg.chat.id),/' agent-node/src/cli.ts
+witness sender agent-node/src/cli.ts "S6 allowed group sender"
+sed -i 's/^      text: chunks\[i\],$/      text: "group reply",/' agent-node/src/cli.ts
+witness payload agent-node/src/cli.ts "S8 private error reply"
+sed -i 's/^  const chatId = msg\.chat?\.id;$/  const chatId = msg.from.id;/' agent-node/src/cli.ts
+witness recipient agent-node/src/cli.ts "S8 group reply destination"
+sed -i 's/^    await telegramSend(tg, chatId, result\.text, messageId);$/    await telegramSend(tg, chatId, result.text, messageId + 1);/' agent-node/src/cli.ts
+witness thread agent-node/src/cli.ts "S8 reply threads"
+sed -i 's/^  await reportStatus("offline")\.catch(() => {});$/  await reportStatus("idle").catch(() => {});/' agent-node/src/cli.ts
+witness shutdown agent-node/src/cli.ts "initial offline"
+sed -i 's/^    if (state\.offset) { tg\.offset = state\.offset; .*$/    if (state.offset) { tg.offset = 0; }/' agent-node/src/cli.ts
+witness resume agent-node/src/cli.ts "S9 resume from saved offset"
+sed -i 's/^    allowFrom: channel\.allowFromRaw,$/    allowFrom: channel.allowFromRaw ?? ["*"],/' agent-node/src/cli.ts
+witness fail-open agent-node/src/cli.ts "S9 missing allowlist denies"
 
-echo "9. Verify agent online/offline in CommHub..."
-STATUS_ON=$(curl -s -H "Authorization: Bearer ${AUTH_TOKEN}" "http://127.0.0.1:9200/api/status?network_id=${NET_ID}" | python3 -c "
-import sys, json
-doc = json.load(sys.stdin)
-s = next((x for x in doc.get('sessions', []) if x.get('alias') == 'tg-bot'), None)
-print(s.get('status', '') if s else '')
-")
-[ "$STATUS_ON" = "idle" ] && pass "tg-bot online in CommHub" || fail "tg-bot not online"
-wait "${AGENT_PID}" || true
-sleep 1
-STATUS_OFF=$(curl -s -H "Authorization: Bearer ${AUTH_TOKEN}" "http://127.0.0.1:9200/api/status?network_id=${NET_ID}" | python3 -c "
-import sys, json
-doc = json.load(sys.stdin)
-s = next((x for x in doc.get('sessions', []) if x.get('alias') == 'tg-bot'), None)
-print(s.get('status', '') if s else '')
-")
-[ "$STATUS_OFF" = "offline" ] && pass "tg-bot offline after stop" || fail "tg-bot not offline"
-echo ""
-
-echo "========================================="
-echo "Result: ${PASS} passed, ${FAIL} failed"
-echo "========================================="
-
-[ "${FAIL}" -eq 0 ]
+unit restored-units >restored-units.log
+cmp units.log restored-units.log
+run_case restored >restored.log 2>&1 || { cat restored.log; exit 1; }
+cmp positive.log restored.log
+echo "RESULT: PASS (22 checks, 9/9 mutations, restored green)"
