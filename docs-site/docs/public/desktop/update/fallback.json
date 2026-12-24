@@ -1,53 +1,52 @@
 {
-  "version": "0.2.794",
-  "pub_date": "2026-12-24T12:09:25Z",
+  "version": "0.2.796",
+  "pub_date": "2026-12-24T14:09:17Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFoaG1DblRYKzQ4clp2RlByeE1XQkRxOHMyaUZsdmxwZHBKRDhXY0RuWVZTSlZRWWUreUJRckhGS3BHVkJZYTdLYzE5ZjgyRFh6bXBFN3hOVE1EVmd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTEzODUyCWZpbGU6QU5ldC5hcHAudGFyLmd6CjhhczR0SlJKek1zK2QwT1B1WTNRK1RiTXh1MmlkdzNxczJQMEJZMVRjdE9kQ3JlSEhOTUxEN0hwNUlSNUhrcTRIUHRwbm1vTHpVVW9CS2FYNy9VZEF3PT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/ANet_0.2.794_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmRHekhvbnNPNVBlRmFhVncvWWhrVUZnT2pkWDdxRk9PTzczLzBsd0tXQjJRbVZRTDVOR1l2ZnJFMUQ3T1EvN3c5NGVLdkh0T2tUdENkMW9yS3N4N1FFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTIxMDU3CWZpbGU6QU5ldC5hcHAudGFyLmd6CkVWdWJBSGZNL3BKb3oxbkZMWFJZWndlRnZ3aFU4ME9LeWdGbFhhV2hoOUZIbmRWejJrclRtcFpmMkxxemhxZVVaS21JMGF1RlYrcTZWWXo3VGdWZUNRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/ANet_0.2.796_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFoaG1DblRYKzQ4clp2RlByeE1XQkRxOHMyaUZsdmxwZHBKRDhXY0RuWVZTSlZRWWUreUJRckhGS3BHVkJZYTdLYzE5ZjgyRFh6bXBFN3hOVE1EVmd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTEzODUyCWZpbGU6QU5ldC5hcHAudGFyLmd6CjhhczR0SlJKek1zK2QwT1B1WTNRK1RiTXh1MmlkdzNxczJQMEJZMVRjdE9kQ3JlSEhOTUxEN0hwNUlSNUhrcTRIUHRwbm1vTHpVVW9CS2FYNy9VZEF3PT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/ANet_0.2.794_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmRHekhvbnNPNVBlRmFhVncvWWhrVUZnT2pkWDdxRk9PTzczLzBsd0tXQjJRbVZRTDVOR1l2ZnJFMUQ3T1EvN3c5NGVLdkh0T2tUdENkMW9yS3N4N1FFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTIxMDU3CWZpbGU6QU5ldC5hcHAudGFyLmd6CkVWdWJBSGZNL3BKb3oxbkZMWFJZWndlRnZ3aFU4ME9LeWdGbFhhV2hoOUZIbmRWejJrclRtcFpmMkxxemhxZVVaS21JMGF1RlYrcTZWWXo3VGdWZUNRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/ANet_0.2.796_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlYzRnJCYXhRN1B4N3l3V1l5ZWlVVDNvQXZLVDY4Y0lVcktPN3ZMZE80S2hsWGxaemVuUWdRSlpqb095QkVBcGtmdHZEb1p0b21Vbnl0TElvdDlpY1FZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTEzNjYwCWZpbGU6QU5ldF8wLjIuNzk0X3g2NC1zZXR1cC5leGUKeEVhOGtDdG5yU0hXN0pWME92WDNtSXd6aFgwY0NyUDZOSzlsYVZXaE96VnNDQVVEZnhFVmR2QTB2NGEvbytOa29sNEFHb1N6ZWRiTmh5eHIxOTVKQVE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/ANet_0.2.794_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlNTUmFWZURYTEoxRm00bmpjSStIL21hbTkyQndXMk5ENUN1Q0lIU1VUNUJzKzdZWEZhR2p5V1cvT2MrUzZ6QnZrVWFIWHZXTzhyVVl6QldacWpwb1FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTIwOTY1CWZpbGU6QU5ldF8wLjIuNzk2X3g2NC1zZXR1cC5leGUKTk4rZW1LNzBQc0dJWmJ2SDQrbE1kU1gzK3E5YlhKODQxRm5QNjdpY0p2SEkwZy82RXVWOVVyM2IxbHptN2ZEcEZ1cXdlTmp3Z0xVeFdiSWp6Q0lpQXc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/ANet_0.2.796_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlYzRnJCYXhRN1B4N3l3V1l5ZWlVVDNvQXZLVDY4Y0lVcktPN3ZMZE80S2hsWGxaemVuUWdRSlpqb095QkVBcGtmdHZEb1p0b21Vbnl0TElvdDlpY1FZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTEzNjYwCWZpbGU6QU5ldF8wLjIuNzk0X3g2NC1zZXR1cC5leGUKeEVhOGtDdG5yU0hXN0pWME92WDNtSXd6aFgwY0NyUDZOSzlsYVZXaE96VnNDQVVEZnhFVmR2QTB2NGEvbytOa29sNEFHb1N6ZWRiTmh5eHIxOTVKQVE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/ANet_0.2.794_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlNTUmFWZURYTEoxRm00bmpjSStIL21hbTkyQndXMk5ENUN1Q0lIU1VUNUJzKzdZWEZhR2p5V1cvT2MrUzZ6QnZrVWFIWHZXTzhyVVl6QldacWpwb1FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTIwOTY1CWZpbGU6QU5ldF8wLjIuNzk2X3g2NC1zZXR1cC5leGUKTk4rZW1LNzBQc0dJWmJ2SDQrbE1kU1gzK3E5YlhKODQxRm5QNjdpY0p2SEkwZy82RXVWOVVyM2IxbHptN2ZEcEZ1cXdlTmp3Z0xVeFdiSWp6Q0lpQXc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/ANet_0.2.796_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmJwMW5OZzcvY1RRVzM5WjBkaVhEZ2NZeHVKLzBteHFFSVczdnNSMjZIOXJ6TzlLMkk5VGFxOWhZcTM1RnlDbVRreHdSMFdDdEdCWkFPbUIwUXUyM0FFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTEzNjYwCWZpbGU6QU5ldF8wLjIuNzk0X3g2NF9lbi1VUy5tc2kKcm1GVCsxZjNzQkVyUTZVN3VLNGtYeS9sRWJKZkozV3VrMkI2OTArYmlRUkU4dzMveGdEZW1HeWZRYjVFcEo5OENUTXBHOUlVci92KzNkMVArbjFrQ2c9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/ANet_0.2.794_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlQ5M21ocG5WVE10NnRHbktDMmN6cGlEWEVRNUdEb2VvY2lJanhjTWk2Vm51Q0pQQXpOZG1pWFNVYzBSWE93SkQ2b2IxRWFOcnBGZTNRNnJxTDhyYmdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTIwOTY1CWZpbGU6QU5ldF8wLjIuNzk2X3g2NF9lbi1VUy5tc2kKM3pvZEdTd1VRcVVIamFPWGNQM0NnNytwZ0VXTTZxUUI4YnY2by91NHhGYnpNN0hDK2VFSEJvWUw3QWUrdHBNTnF3WkljbmEyNUFxdDJKZktERnhrQ3c9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/ANet_0.2.796_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.794:\n- 节点信息只读视图：严格隐藏并阻止重启、停止及职责编辑等写操作入口与确认弹窗，仅展示节点信息并保留任务快捷入口；可写节点详情与所有者/管理员流程保持不变。 / Read-only node info: write actions such as restart, stop and description editing are strictly hidden and blocked, including confirmation actions; the view only shows node information and keeps task shortcuts, while writable node details and owner/admin flows stay unchanged.\n- 浅色停止按钮对比度：浅色主题下的停止操作文字加深为 `#a34a08`，在白色卡片上达到约 5.93:1 的 WCAG AA 对比度，并覆盖全部五套浅色主题及自定义白点；深色主题保持原有配色。 / Light-mode stop contrast: the stop action text in light themes is deepened to #a34a08, reaching about 5.93:1 WCAG AA contrast on white cards across all five light themes and custom white points; dark theme colors remain unchanged.\n\nWhat's new in 0.2.793:\n- 主题白点连续编辑：在客户端外观与作战室主题菜单中连续修改 R/G/B 白点或恢复默认时，只刷新配色，不再重挂工作区；菜单、输入焦点、画布与缩放保持，明暗/风格/缩放/账号切换仍正常重建。 / Continuous white-point editing: changing R/G/B values or resetting the white point now repaints colors without remounting the workspace, keeping the menu, input focus, canvas and zoom intact while light/dark, style, scale and account switches still rebuild as before.\n- 组织矩阵在线人数：现代 Hub 组织矩阵首次打开先显示员工总数，随后按当前网络读取轻量在线状态并显示真实在线人数；消息流 304 仍刷新在线人数，旧 Hub 回退不重复获取，请求失败保留上次结果。 / Organization matrix presence: the desktop organization matrix shows total employees first, then loads network-scoped lightweight presence and displays the real online count; message-stream 304 still refreshes presence, legacy Hub fallback does not double-fetch, and failures keep the last result.\n- 作战室员工详情：团队名与角色保持一行，运行时品牌（如 Antigravity、Codex）移到状态旁并以单一品牌名展示，不再把 adapter 挤成两行；桌面鼠标停留与读屏仍提供完整 adapter 全称。 / Studio employee details: team and role stay together while runtime brands such as Antigravity and Codex move beside presence as one unit instead of wrapping the adapter; desktop hover and accessibility labels retain the full adapter name.\n\nWhat's new in 0.2.792:\n- 主题白点 RGB：客户端「设置 → 外观」与作战室顶栏主题菜单新增手动输入 R/G/B（180–255 整数）白点，支持输入校验、即时预览、本机持久化/多窗口同步与一键恢复默认 255,255,255；作战室跟随客户端主题同步更新，经典深蓝保持固定配色。 / Theme white point RGB: Settings → Appearance and the Studio topbar theme menu now accept manual R/G/B white-point values (180–255 integers) with validation, live preview, local persistence and multi-window sync plus one-click reset to 255,255,255; Studio follow/light/dark palettes update with the app theme while classic blue stays fixed.\n- 组织矩阵提速：500 人组织矩阵复用中文排序器与成员排序结果，减少重复比较和头像排序，加载与排序更快；保留在线优先、中文姓名顺序与可读性。 / Faster organization matrix: the 500-person organization matrix now shares one Chinese collator and reuses sorted member order for avatars, cutting repeated comparisons and avatar sorting; online-first ordering, Chinese name order and readability stay intact.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.796:\n- 作战室单行通话栏：接通后将通话面板收为顶栏下方的单行状态与静音、对话、挂断操作栏，留出全景画布空间；窄屏下姓名／计时与操作按钮自动分行展示，去除重复的系统状态提示，并在静音时提示取消静音后继续说话。 / Single-row Studio call bar: active calls fold into a single status and mute/chat/hangup row beneath the top bar to preserve panoramic canvas space; narrow screens stack identity/timer and actions cleanly, redundant status hints are removed, and muted calls show an unmute-to-speak prompt.\n- 新建节点 Codex 安装入口：在本机新建节点且已有其他可用 AI 时，可直接点击未安装的 Codex 行打开对应电脑的安装确认或指引；仅在当前账号具备权限且目标电脑后台支持自动安装时开放安装，并在弹窗内点击确认后才发起安装，完成后引导进入登录，不影响当前已选 AI 与原有向导。 / Quick-create Codex install entry: when creating a local node with another AI already ready, clicking the uninstalled Codex row opens the host-scoped install confirmation or guide; automatic installation is offered only when permitted on a supported host and starts upon explicit confirmation, transitions cleanly to sign-in afterward, and preserves the selected AI and existing wizard flow.\n- 任务看板阅读滚动条：阅读任务卡片时自动淡化列内常驻长滚动条，滚动时显现 2px 低干扰滑块，悬停恢复 4px 并保留 6px 拖拽热区及高对比度、触屏回退体验。 / Task board scrollbar: column scrollbars fade while reading cards, reveal a subtle 2px thumb during scrolling, expand to 4px on hover with a 6px drag target, and preserve high-contrast and touch fallbacks.\n\nWhat's new in 0.2.795:\n- 作战室语音通话：顶栏常驻电话图标与「语音通话」入口，打开后可按姓名、团队或工号搜索当前网络的可呼叫在线员工并进入现有通话面板；未选人前不请求麦克风，通话中返回原通话不重复开麦，挂断释放，切换网络或团队关闭选人窗口。 / Studio voice call: the top bar keeps a phone icon and Voice call entry; search callable online employees by name, team or employee ID in the current network and open the existing call panel. The mic is not requested before selecting someone; returning to an active call does not reopen the mic; hangup releases resources; switching network or team closes the picker.\n- 小屏通话栏：手机窄屏下员工姓名／计时与静音、对话、挂断操作分行显示，避免操作按钮遮挡身份信息；搜索弹窗由 ModalKeyboardAvoider 避让键盘，窄屏组织切换收起为图标控件并保留读屏名称。 / Compact call bar: on narrow phone screens identity/timer and mute/chat/hangup actions are laid out in separate rows so actions never cover identity; the picker uses ModalKeyboardAvoider for the keyboard, and the narrow organization switcher collapses to an icon control with its accessibility name preserved.\n\nWhat's new in 0.2.794:\n- 节点信息只读视图：严格隐藏并阻止重启、停止及职责编辑等写操作入口与确认弹窗，仅展示节点信息并保留任务快捷入口；可写节点详情与所有者/管理员流程保持不变。 / Read-only node info: write actions such as restart, stop and description editing are strictly hidden and blocked, including confirmation actions; the view only shows node information and keeps task shortcuts, while writable node details and owner/admin flows stay unchanged.\n- 浅色停止按钮对比度：浅色主题下的停止操作文字加深为 `#a34a08`，在白色卡片上达到约 5.93:1 的 WCAG AA 对比度，并覆盖全部五套浅色主题及自定义白点；深色主题保持原有配色。 / Light-mode stop contrast: the stop action text in light themes is deepened to #a34a08, reaching about 5.93:1 WCAG AA contrast on white cards across all five light themes and custom white points; dark theme colors remain unchanged.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.794_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/ANet_0.2.794_aarch64.dmg",
-      "size": 37283375,
-      "digest": "sha256:aefdc266345b3be9e4cb9c468f8f3e74e1c18666bdc570d8de93c1fc875381b2"
+      "name": "ANet_0.2.796_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/ANet_0.2.796_aarch64.dmg",
+      "size": 37287770
     },
     {
-      "name": "ANet_0.2.794_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/ANet_0.2.794_x64-setup.exe",
-      "size": 37919132,
-      "digest": "sha256:a887cda0dd205e8aef3e5844def2e74c3ee2d976a34a7ba264b5c2c5a6f77bb2"
+      "name": "ANet_0.2.796_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/ANet_0.2.796_x64-setup.exe",
+      "size": 37931405,
+      "digest": "sha256:d4d0b6721b2e11663b3cd9869064543c1b112e7c54a5b809bcae162238a5a7d2"
     },
     {
-      "name": "ANet_0.2.794_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/ANet_0.2.794_x64_en-US.msi",
+      "name": "ANet_0.2.796_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/ANet_0.2.796_x64_en-US.msi",
       "size": 52060160,
-      "digest": "sha256:3368f6893a4e406f89d20a73071d230fbc737fc4ed2e7ab6909fd3b4d7cab164"
+      "digest": "sha256:935adbe5d736dbcfb189a6f2445d9da414c1f7a297140d5b7c4c58b15e5416ae"
     },
     {
-      "name": "Agent.Network_0.2.794_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.794/Agent.Network_0.2.794_android-universal.apk",
-      "size": 96348904,
-      "digest": "sha256:771164ef76a5f80f7ededf5de127c55f4b13711f129c2bb3a181175a37152e1c"
+      "name": "Agent.Network_0.2.796_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.796/Agent.Network_0.2.796_android-universal.apk",
+      "size": 96359296,
+      "digest": "sha256:5d71118eb8dcb227f3ee720c4e346d80461e172c5185af1a111e4ac74805ed28"
     }
   ]
 }
