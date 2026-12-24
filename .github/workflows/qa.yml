@@ -79,6 +79,7 @@ on:
       - 'tests/test520-task-runtime-evidence/**'
       - 'tests/test650-anet-attach/**'
       - 'tests/test588-codex-turn-clientid-rebind/**'
+      - 'tests/test587-codex-start-relative-timeout/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -999,6 +1000,26 @@ jobs:
 
       - name: Run qa-test588-codex-turn-clientid-rebind
         run: docker run --rm --init --network none anet-qa-test588-codex-turn-clientid-rebind
+
+  qa-test587-codex-start-relative-timeout:
+    name: Codex app-server start-relative timeout and 11 mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test587-codex-start-relative-timeout"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test587-codex-start-relative-timeout
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test587-codex-start-relative-timeout/run.sh)" \
+            -t anet-qa-test587-codex-start-relative-timeout \
+            -f tests/test587-codex-start-relative-timeout/Dockerfile .
+
+      - name: Run qa-test587-codex-start-relative-timeout
+        run: docker run --rm --init --network none anet-qa-test587-codex-start-relative-timeout
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
