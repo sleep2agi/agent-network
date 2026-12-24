@@ -32,7 +32,6 @@ test23-codex-telegram
 test24-codex-commander
 test25-agent-telegram
 test28-pr-review-room
-test292-e2e-agent-registration
 test292-e2e-contract-drift
 test292-e2e-rename-command
 test292-e2e-residual-fixtures
