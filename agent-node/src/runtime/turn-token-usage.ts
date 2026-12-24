@@ -294,9 +294,13 @@ export function createTurnTokenUsageReporter(deps: TurnTokenUsageReporterDeps) {
 
   const sleep = (ms: number) => (ms <= 0 ? Promise.resolve() : new Promise<void>((r) => setTimeout(r, ms)));
 
-  async function runLegacyFallback(payload: TurnTokenUsagePayload, turns: number): Promise<TurnTokenUsageReportResult> {
+  async function runLegacyFallback(
+    payload: TurnTokenUsagePayload,
+    turns: number,
+    overrideFallback?: (payload: LegacyHourlyUsagePayload) => Promise<void> | void,
+  ): Promise<TurnTokenUsageReportResult> {
     try {
-      await deps.fallbackLegacyHourly({
+      await (overrideFallback ?? deps.fallbackLegacyHourly)({
         model: payload.model,
         inputTokens: payload.uncached_input_tokens,
         outputTokens: payload.output_tokens,
@@ -314,6 +318,7 @@ export function createTurnTokenUsageReporter(deps: TurnTokenUsageReporterDeps) {
   return {
     async report(
       input: NormalizeTurnTokenUsageInput & { turns?: number },
+      overrideFallback?: (payload: LegacyHourlyUsagePayload) => Promise<void> | void,
     ): Promise<TurnTokenUsageReportResult> {
       const payload = normalizeTurnTokenUsage(input);
       if (!payload) return { ok: false, transport: "skipped", error: "empty_token_usage" };
@@ -321,7 +326,7 @@ export function createTurnTokenUsageReporter(deps: TurnTokenUsageReporterDeps) {
       const token = deps.getAuthToken()?.trim();
 
       if (!token || nowFn() < legacyFallbackUntil) {
-        return runLegacyFallback(payload, legacyTurns);
+        return runLegacyFallback(payload, legacyTurns, overrideFallback);
       }
 
       const bodyStr = JSON.stringify(payload);
@@ -365,7 +370,7 @@ export function createTurnTokenUsageReporter(deps: TurnTokenUsageReporterDeps) {
               legacyFallbackUntil = nowFn() + LEGACY_FALLBACK_TTL_MS;
             }
             deps.debug?.(`[token-usage] POST /api/token-usage returned ${res.status} (${json?.error ?? "legacy"}); falling back to hourly`);
-            return runLegacyFallback(payload, legacyTurns);
+            return runLegacyFallback(payload, legacyTurns, overrideFallback);
           }
           // Auth/permission refusal (401/403) — do not retry.
           if (res.status === 401 || res.status === 403) {

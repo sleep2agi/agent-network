@@ -401,7 +401,7 @@ describe("#6766 createTurnTokenUsageReporter (retry idempotency, zero hourly dou
     const legacyCallMatches = cliSrc.match(/callCommHub\("report_token_usage"/g) ?? [];
     expect(legacyCallMatches.length).toBe(1);
     expect(cliSrc).toContain("turnTokenUsageReporter.report(");
-    expect(cliSrc).toContain("opencodeSessionUsageTracker.consume(");
+    expect(cliSrc).toContain("switchedSession");
     expect(cliSrc).toContain("resolveNodeBillingMode(");
   });
 });
