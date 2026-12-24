@@ -76,6 +76,7 @@ on:
       - 'tests/test32-agent-network-shell-spawn-audit/**'
       - 'tests/test4-base/**'
       - 'tests/test2-collab/**'
+      - 'tests/test520-task-runtime-evidence/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -936,6 +937,26 @@ jobs:
 
       - name: Run qa-test2-collab
         run: docker run --rm --init --network none anet-qa-test2-collab
+
+  qa-test520-task-runtime-evidence:
+    name: Task runtime submission/consumption evidence and 13 mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test520-task-runtime-evidence"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test520-task-runtime-evidence
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test520-task-runtime-evidence/run.sh)" \
+            -t anet-qa-test520-task-runtime-evidence \
+            -f tests/test520-task-runtime-evidence/Dockerfile .
+
+      - name: Run qa-test520-task-runtime-evidence
+        run: docker run --rm --init --network none anet-qa-test520-task-runtime-evidence
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了

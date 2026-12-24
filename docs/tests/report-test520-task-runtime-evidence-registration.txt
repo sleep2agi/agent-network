@@ -1,0 +1,46 @@
+# Registration Report: tests/test520-task-runtime-evidence (#6482, Refs #1532)
+Date: 2026-12-24 UTC
+PR: https://github.com/sleep2agi/agent-network/pull/4527
+Base: origin/main @ c4bdcd6e2
+PR Head (verified in full-qa): db2b955f397c12fb61985fe036d29cd54d24eb7a
+Orphan Baseline Ratchet: docs/test-suite-orphan-baseline.txt 35 -> 34 (zero new exemptions, zero product edits)
+
+## Remote Offline Docker Verification (--network none)
+- Workflow: anet QA (v0)
+- Run ID: 51517315654
+- Job ID: 159212757359 ("Task runtime submission/consumption evidence and 13 mutations (Docker)")
+- Result: completed / success (`216 pass, 0 fail` + `1 pass, 0 fail` + `mutation_red=13/13`, `RESULT: PASS`, 62s container runtime)
+- Container command: `docker run --rm --init --network none anet-qa-test520-task-runtime-evidence`
+- Verified binding:
+  - `source_commit=3c2973d538482ef148a944c0ab39307682b2237a` (PR merge commit)
+  - `runsh_blob=f1382b60b41c16f73f23de876b18b919ffe8e678`
+- Executed test suites & 13 live mutations (0 relaxed):
+  - `bun run build` (`agent-node` production bundle)
+  - 8 runtime test suites (`src/task-runtime-evidence.test.ts`, `codex-app-server/runtime.test.ts`, `codex-app-server-bridge.test.ts`, `grok-build-acp/runtime.test.ts`, `grok-build-cli.test.ts`, `opencode-acp/runtime.test.ts`, `opencode-copresence/runtime.test.ts`, `opencode-copresence/inbox-wiring.test.ts`): `216 pass, 0 fail` (1 skip-loud real-Node undici check owned by `test725`).
+  - `src/runtime/grok-copresence/runtime.test.ts --test-name-pattern 'reports exact submission'`: `1 pass, 0 fail`.
+  - **13/13 live mutations turned RED (`rc=1`)**:
+    1. `logical-task-id` (`agent-node/src/task-runtime-evidence.ts`)
+    2. `reporter-dispatch` (`agent-node/src/task-runtime-evidence.ts`)
+    3. `reporter-context-forwarding` (`agent-node/src/task-runtime-evidence.ts`)
+    4. `codex-runtime-context` (`agent-node/src/cli.ts`)
+    5. `codex-appserver-consumed` (`agent-node/src/runtime/codex-app-server/runtime.ts`)
+    6. `grok-copresence-consumed` (`agent-node/src/runtime/grok-copresence/runtime.ts`)
+    7. `opencode-acp-consumed` (`agent-node/src/runtime/opencode-acp/runtime.ts`)
+    8. `grok-acp-consumed` (`agent-node/src/runtime/grok-build-acp/runtime.ts`)
+    9. `grok-cli-consumed` (`agent-node/src/runtime/grok-build-cli.ts`)
+    10. `opencode-copresence-consumed` (`agent-node/src/runtime/opencode-copresence/runtime.ts`)
+    11. `claude-sdk-consumed` (`agent-node/src/cli.ts`)
+    12. `codex-sdk-consumed` (`agent-node/src/cli.ts`)
+    13. `codex-stdio-submitted` (`agent-node/src/cli.ts`)
+
+## Local Verification, Tamper Checks & Repository Gates
+- Local dry run: `218 pass, 0 fail (1213 expect())` + `mutation_red=13/13`, `RESULT: PASS`
+- `verify-l1-source.sh` tamper check (invalid `SOURCE_COMMIT="not-a-sha"`): refused (`rc=1`)
+- `verify-l1-source.sh` tamper check (mismatched `RUNSH_BLOB="0000...0000"`): refused (`rc=1`)
+- `scripts/check-mutation-pins.py --list`: all 13 `mutate.mjs` anchors statically resolved (`13/13` matched `count=1`, `0` unchecked)
+- Repository gates passed: `check-test-suite-registration.py` (`selftest 11/11`, `orphans=34 baseline=34 new=0`), `ci-docs-only.py` (`selftest 45/45`, `verify ok: 44 个可跳 job、3 个矩阵 job`), `check-workflow-structure.py`, `check-qa-paths-symmetry.py`, `check-qa-trigger-coverage.py`, `check-l1-paths-sync.py`, `check-l1-sha-binding.py`, `check-base-image-pin.py`, `check-bun-install-pin.py`, `check-home-path-baseline.py`, `check-no-live-tokens.py`, `check-no-memory-slugs.py`, `check-action-pins.py`, `check-shell-rc-capture.py`, `check-jq-default-operator.py`, `check-doc-symbol-anchors.py`, `check-docs-integrity.py`.
+
+## Hardening Summary
+- `tests/test520-task-runtime-evidence/Dockerfile`: pinned `oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4`, copied `agent-node/package-lock.json` and enforced `bun install --frozen-lockfile --ignore-scripts`, copied `tests/lib`, and bound `SOURCE_COMMIT` + `RUNSH_BLOB`.
+- `tests/test520-task-runtime-evidence/run.sh`: wired `tests/lib/verify-l1-source.sh`, scrubbed inherited `COMMHUB_*`/`ANET_HUB_URL`, isolated `HOME`/artifacts/mutation logs via `mktemp -d` with rc-preserving `EXIT` cleanup and automatic restore of any active mutated file on exit, keeping all 9 suites and 13 live mutations intact.
+- `.github/workflows/qa.yml` & `.github/scripts/ci-docs-only.py`: wired `qa-test520-task-runtime-evidence` (`--init --network none`, `pull_request.paths` + `SKIPPABLE_JOBS`).
