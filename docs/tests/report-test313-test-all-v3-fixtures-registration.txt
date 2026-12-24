@@ -1,0 +1,51 @@
+# Registration Report — tests/test313-test-all-v3-fixtures (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4542
+Base 193f9a13ec77eafa0a2ba6974c17ee345afc0faf
+PR head verified in full-qa a62afa25a3ff64d5289f6ff1a5698215869ae42b
+Orphan baseline ratchet in docs/test-suite-orphan-baseline.txt  24 -> 23
+Only test313-test-all-v3-fixtures was removed. No product code or exemptions changed.
+
+## Remote Offline Docker Verification (--network none)
+- Workflow `anet QA (v0)` · Run ID 51578952531 · Job ID 159416088022
+- https://github.com/sleep2agi/agent-network/actions/runs/51578952531/job/159416088022
+- `V3 multi-network and config priority fixtures with live mutations (Docker)` completed / success at 2026-12-24T11:57:08Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=256m,mode=1777 anet-qa-test313-test-all-v3-fixtures`
+- `source_commit=b4fc501df96126f9dadd938d5a961bb4a21f2dcb` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=7c684a705f8013cb93549b018253ea12350b2a65` matches the PR head, test merge and local image.
+- `RESULT: PASS (networks + config, 7/7 mutations, restored green)` describes the test313 job. The full matrix was used to obtain this job's evidence. The following separate failures were observed in the temporary run. The files and checks they exercise are unchanged in this PR.
+- test292 reported the same two literal checks for rename and process inspection as in PR #4540. Current job https://github.com/sleep2agi/agent-network/actions/runs/51578952531/job/159416086939
+- Previous test292 job https://github.com/sleep2agi/agent-network/actions/runs/51573984439/job/159399515662
+- The separate test4-base job returned alias_offline with queued=true on three calls after stopping its e2e-agent. Its image inputs are unchanged by this PR. https://github.com/sleep2agi/agent-network/actions/runs/51578952531/job/159416086756
+- The separate RFC-028 provider probe reported pending and an unexpected SNI check. https://github.com/sleep2agi/agent-network/actions/runs/51578952531/job/159416086868
+- Windows co-presence smoke stopped at `node stop windows-picker`. https://github.com/sleep2agi/agent-network/actions/runs/51578952531/job/159416092876
+
+## Original Fixture Coverage
+- The two original scripts ran independently from the base with the pinned build environment. They completed 28 network and 16 configuration checks. The registered suite preserves those counts, runs both scripts in order and validates the observed pass and failure counts against each trailer.
+- tests/docker-e2e-networks.sh starts the real Hub and creates an admin followed by ordinary users. It verifies network CRUD, visibility, ownership, node registration, sender identity, legitimate dispatches, cross-network denial, per-network task lists, statistics, renaming and deletion. The statistics check now requires the exact network ID.
+- tests/docker-config-priority.sh registers and logs in, creates a real node, checks global and project settings, environment and CLI overrides, alias and defaults, then logs in again and verifies that the new node's private config has its own scoped credential with mode 0600.
+- The old auth indicator could not identify the winning credential. A loopback observer checks the actual request against dummy fixtures and records only source labels. It exercises node config, global fallback and finally legacy environment fallback, matching agent-node and test7. The default case requires the explicit no-auth indicator.
+
+## Live Mutation Results
+- `WITNESSED-RED: drop-node-registration rc=1 (send_task alpha rejected, send_task beta rejected, alpha task missing, beta task missing)`
+- `WITNESSED-RED: drop-login-bootstrap rc=1 (login bootstrap missing)`
+- `WITNESSED-RED: sender-identity rc=1 (spoofed sender was not rejected)`
+- `WITNESSED-RED: network-permission rc=1 (cross-network send was not rejected)`
+- `WITNESSED-RED: cli-priority rc=1 (CLI --hub overrides env)`
+- `WITNESSED-RED: token-priority rc=1 (project token used, token fallback to global)`
+- `WITNESSED-RED: token-scope rc=1 (node config did not store a distinct scoped token)`
+
+The two historical negatives omit both node registrations or the initial login. The login case must stop before any assertion summary. The other five changes target the real Hub sender and network guards, agent-node CLI hub and credential precedence, and the credential assigned by agent-network during create. Each source edit changes exactly one line in a private copy. The runner requires exit 1 and the precise failure list, restores each file byte for byte and replays both suites. The compiled Node entry points and unmodified Bun source entry points both passed.
+
+## Local Verification and Repository Checks
+- With --init --network none, the default container and the same non-root read-only sandbox as CI produced identical logs. Both restored cases passed, 28/28 and 16/16. The original single-case controls also reproduced both failures independently.
+- Invalid SOURCE_COMMIT, mismatched RUNSH_BLOB and modified runner bytes each failed before startup. A no-op edit and an incompatible case/mutation pair earned no credit. Their temporary directories were removed. The default shared Hub launcher separately passed all 28 network checks.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 337 -> 338 registered, 22 exempt, `orphans=23 baseline=23 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 54 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 local checks passed, including workflow structure, trigger coverage, image and installer pins, shell exit capture, jq defaults, documentation integrity and live-token detection.
+- The scoped check-mutation-pins.py scan resolved all eight sed anchors with zero unchecked. Each matched one line. The two registration deletions have separate anchors. The repository-wide advisory returned 1 on the base and branch with the same 7 stale and 9 unchecked pins elsewhere.
+
+## Isolation and Cleanup
+- Pin Bun 1.3.14 and Node 22.22.2 by digest. Install server, agent-node and agent-network with frozen locks and scripts disabled, then build the two CLIs before taking the container offline.
+- The source copies and ARTIFACT_DIR live in a private /tmp tree. Each run gets a fresh directory, HOME, TMPDIR, COMMHUB_DB and upload path. The scripts reap their children and the runner requires a successful bind to loopback port 9200 before and after each case, including every expected failure.
+- The EXIT trap removes the private tree. Local test images, containers and isolated dependency cache records were removed. QA paths include the suite and both fixture scripts.
