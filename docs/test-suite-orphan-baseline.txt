@@ -17,7 +17,6 @@ test-rfc029-pr2-acp-shim
 test-rfc029-pr3-preset
 test-rfc029-pr4-kernel-live
 test15-telegram-mock
-test18-error-paths
 test19-real-collab
 test20-cli-ux
 test21-quickstart-ux
