@@ -1,4 +1,5 @@
 import { db } from "./db.js";
+import { INBOX_WORK_TYPE_RANK_SQL } from "./inbox-cursor.js";
 
 /** Metadata only: the body of an ordinary blocked task is never fetched by this scan. */
 export function isAuthenticatedHumanInboxRow(row: { type: string; meta_json: unknown }): boolean {
@@ -15,14 +16,14 @@ export function isAuthenticatedHumanInboxRow(row: { type: string; meta_json: unk
 
 export type HumanFirstSelectedRow = {
   id: string;
-  bucket: 0 | 1;
+  bucket: 0 | 1 | 2;
   priority_rank: 0 | 1 | 2;
   created_at: string;
   fifo_id: number;
   front_rank?: number;
 };
 
-type KeysetPos = { front_bucket: 0 | 1; front_sort: number; priority_rank: number; created_at: string; fifo_id: number };
+type KeysetPos = { front_bucket: 0 | 1; front_sort: number; type_rank: 0 | 1; priority_rank: number; created_at: string; fifo_id: number };
 
 const FRONT_BUCKET_SQL = "CASE WHEN front_rank IS NOT NULL THEN 0 ELSE 1 END";
 const FRONT_SORT_SQL = "CASE WHEN front_rank IS NOT NULL THEN -front_rank ELSE 0 END";
@@ -30,7 +31,7 @@ const PRIORITY_RANK_SQL = "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1
 
 function toSelected(
   row: { id: string; priority_rank: number; created_at: string; fifo_id: number; front_rank?: number | null },
-  bucket: 0 | 1,
+  bucket: 0 | 1 | 2,
 ): HumanFirstSelectedRow {
   const rank = Number(row.priority_rank);
   const frontRank = row.front_rank !== null && row.front_rank !== undefined && Number.isFinite(Number(row.front_rank))
@@ -94,7 +95,7 @@ function scanMetadata(
 
   while (!done()) {
     const pageParams = [...params];
-    let sql = `SELECT id, type, meta_json, front_rank, created_at, rowid AS fifo_id, ${FRONT_BUCKET_SQL} AS front_bucket, ${FRONT_SORT_SQL} AS front_sort, ${PRIORITY_RANK_SQL} AS priority_rank ${whereSql}`;
+    let sql = `SELECT id, type, meta_json, front_rank, created_at, rowid AS fifo_id, ${FRONT_BUCKET_SQL} AS front_bucket, ${FRONT_SORT_SQL} AS front_sort, ${INBOX_WORK_TYPE_RANK_SQL} AS type_rank, ${PRIORITY_RANK_SQL} AS priority_rank ${whereSql}`;
     if (opts.frontFilter === "only") {
       sql += " AND front_rank IS NOT NULL";
     } else if (opts.frontFilter === "none") {
@@ -102,10 +103,10 @@ function scanMetadata(
     }
     if (cursor) {
       const n = pageParams.length + 1;
-      sql += ` AND (${FRONT_BUCKET_SQL}, ${FRONT_SORT_SQL}, ${PRIORITY_RANK_SQL}, created_at, rowid) > (?${n}, ?${n + 1}, ?${n + 2}, ?${n + 3}, ?${n + 4})`;
-      pageParams.push(cursor.front_bucket, cursor.front_sort, cursor.priority_rank, cursor.created_at, cursor.fifo_id);
+      sql += ` AND (${FRONT_BUCKET_SQL}, ${FRONT_SORT_SQL}, ${INBOX_WORK_TYPE_RANK_SQL}, ${PRIORITY_RANK_SQL}, created_at, rowid) > (?${n}, ?${n + 1}, ?${n + 2}, ?${n + 3}, ?${n + 4}, ?${n + 5})`;
+      pageParams.push(cursor.front_bucket, cursor.front_sort, cursor.type_rank, cursor.priority_rank, cursor.created_at, cursor.fifo_id);
     }
-    sql += ` ORDER BY ${FRONT_BUCKET_SQL}, ${FRONT_SORT_SQL}, ${PRIORITY_RANK_SQL}, created_at, rowid LIMIT 256`;
+    sql += ` ORDER BY ${FRONT_BUCKET_SQL}, ${FRONT_SORT_SQL}, ${INBOX_WORK_TYPE_RANK_SQL}, ${PRIORITY_RANK_SQL}, created_at, rowid LIMIT 256`;
     const page = db.all<{
       id: string;
       type: string;
@@ -113,6 +114,7 @@ function scanMetadata(
       front_rank: number | null;
       front_bucket: number;
       front_sort: number;
+      type_rank: number;
       priority_rank: number;
       created_at: string;
       fifo_id: number;
@@ -121,7 +123,8 @@ function scanMetadata(
     for (const row of page) {
       examined++;
       const isHuman = isAuthenticatedHumanInboxRow(row);
-      const bucket: 0 | 1 = isHuman ? 0 : 1;
+      const isWork = Number(row.type_rank) === 0;
+      const bucket: 0 | 1 | 2 = isHuman ? 0 : (isWork ? 1 : 2);
       if (row.front_rank !== null && row.front_rank !== undefined) {
         const selected = toSelected(row, bucket);
         if (opts.afterFrontRow && compareFrontRows(selected, opts.afterFrontRow) <= 0) {
@@ -133,7 +136,7 @@ function scanMetadata(
       } else if (isHuman) {
         if (human.length < opts.maxHuman) human.push(toSelected(row, 0));
       } else if (ordinary.length < opts.maxOrdinary) {
-        ordinary.push(toSelected(row, 1));
+        ordinary.push(toSelected(row, isWork ? 1 : 2));
       }
       // Do not break mid-tie on the same front_rank so human_first tie-breaking within
       // an identical front_rank batch remains exact.
@@ -145,6 +148,7 @@ function scanMetadata(
     cursor = {
       front_bucket: last.front_bucket === 0 ? 0 : 1,
       front_sort: Number(last.front_sort),
+      type_rank: Number(last.type_rank) === 0 ? 0 : 1,
       priority_rank: Number(last.priority_rank),
       created_at: String(last.created_at),
       fifo_id: Number(last.fifo_id),
@@ -175,18 +179,19 @@ export function selectHumanInboxIds(whereSql: string, params: unknown[], limit: 
 }
 
 /**
- * #6111 + #5379: Lossless total-order keyset pagination for `human_first=true`.
+ * #6111 + #5379 + #6773: Lossless total-order keyset pagination for `human_first=true`.
  *
  * Total order over all unread rows matching `whereSql`:
- *   1. Bumped tier (`front_rank IS NOT NULL`): ordered by (front_rank DESC, human_bucket ASC, priority_rank ASC, created_at ASC, fifo_id ASC)
+ *   1. Bumped tier (`front_rank IS NOT NULL`): ordered by (front_rank DESC, bucket ASC, priority_rank ASC, created_at ASC, fifo_id ASC)
  *   2. Non-bumped human tier (`front_rank IS NULL`, bucket=0): ordered by (priority_rank ASC, created_at ASC, fifo_id ASC)
- *   3. Non-bumped ordinary tier (`front_rank IS NULL`, bucket=1): ordered by (priority_rank ASC, created_at ASC, fifo_id ASC)
+ *   3. Non-bumped ordinary executable work tier (`front_rank IS NULL`, bucket=1, control/task/broadcast): ordered by (priority_rank ASC, created_at ASC, fifo_id ASC)
+ *   4. Non-bumped ordinary notification/receipt tier (`front_rank IS NULL`, bucket=2, reply/message/ack): ordered by (priority_rank ASC, created_at ASC, fifo_id ASC)
  */
 export function selectHumanFirstPage(
   whereSql: string,
   params: unknown[],
   limit: number,
-  after?: { bucket: 0 | 1; priorityRank: 0 | 1 | 2; createdAt: string; fifoId: number; frontRank?: number },
+  after?: { bucket: 0 | 1 | 2; priorityRank: 0 | 1 | 2; createdAt: string; fifoId: number; frontRank?: number },
 ): { selected: HumanFirstSelectedRow[]; hasMore: boolean; examined: number } {
   const need = limit + 1;
   if (!after) {
@@ -250,6 +255,7 @@ export function selectHumanFirstPage(
   const afterPos: KeysetPos = {
     front_bucket: 1,
     front_sort: 0,
+    type_rank: after.bucket === 2 ? 1 : 0,
     priority_rank: after.priorityRank,
     created_at: after.createdAt,
     fifo_id: after.fifoId,
