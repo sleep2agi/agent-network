@@ -74,6 +74,7 @@ on:
       - 'tests/test7-config/**'
       - 'tests/test1-newuser/**'
       - 'tests/test32-agent-network-shell-spawn-audit/**'
+      - 'tests/test4-base/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -894,6 +895,26 @@ jobs:
 
       - name: Run qa-test32-agent-network-shell-spawn-audit
         run: docker run --rm --init --network none anet-qa-test32-agent-network-shell-spawn-audit
+
+  qa-test4-base:
+    name: CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test4-base"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test4-base
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test4-base/run.sh)" \
+            -t anet-qa-test4-base \
+            -f tests/test4-base/Dockerfile .
+
+      - name: Run qa-test4-base
+        run: docker run --rm --init --network none anet-qa-test4-base
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
