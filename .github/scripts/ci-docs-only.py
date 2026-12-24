@@ -123,6 +123,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test-rfc029-pr3-preset": {"test-rfc029-pr3-preset"},
     "qa-test-rfc029-pr1-registration": {"test-rfc029-pr1-registration"},
     "qa-test15-telegram-mock": {"test15-telegram-mock"},
+    "qa-test386-opencode-agent-node-gate": {"test386-opencode-agent-node-gate"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},

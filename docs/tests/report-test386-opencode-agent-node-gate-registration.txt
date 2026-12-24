@@ -1,0 +1,63 @@
+# Registration Report — tests/test386-opencode-agent-node-gate (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4564
+Base f7258ef25f3cab5e8941df9fd5882b6ee3f771d0
+PR head verified in full-qa 7e6fb8c45ea7976f508fa9ec608bdd12f4ae1f1a
+Orphan baseline in docs/test-suite-orphan-baseline.txt  15 -> 14
+
+Only test386-opencode-agent-node-gate left the list. The workflow path, full QA job and docs-only classifier refer to the same suite. Product code, release metadata, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51651621714 · Job ID 159658975567
+- https://github.com/sleep2agi/agent-network/actions/runs/51651621714/job/159658975567
+- `OpenCode agent-node pairing, launch isolation and live mutations (Docker)` completed / success at 2026-12-24T19:24:51Z.
+- `source_commit=431d02fa39365afae06fd4c8afe409f32e362ca0` is the GitHub test merge of the base and PR head above.
+- `runsh_blob=81d4ee5a5dc7dbf80404d0673362d366e8b8507d` matches the runner at the verified PR head, in the test merge and in both local runs.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 --tmpfs /repo:rw,exec,nosuid,nodev,size=192m,mode=0700,uid=1001,gid=1001 --tmpfs /test:rw,exec,nosuid,nodev,size=32m,mode=0700,uid=1001,gid=1001 --tmpfs /run/user/1001:rw,exec,nosuid,nodev,size=32m,mode=0700,uid=1001,gid=1001 --tmpfs /etc/opencode:rw,nosuid,nodev,size=1m,mode=0700,uid=1001,gid=1001 anet-qa-test386-opencode-agent-node-gate`
+- 16/16 stages, 108 network tests across 8 files and 96 node tests across 6 files. The restored run repeated the same 204 named tests.
+- `RESULT: PASS` and `OVERALL: PASS`
+
+The target succeeded. The temporary full-qa label was removed at 2026-12-24T19:24:53Z. Cancellation was requested only for run 51651621714 at 2026-12-24T19:24:56Z. GitHub cancelled all 131 jobs still queued in the snapshot. The overall run is marked cancelled. Its final totals are 43 successful, 148 cancelled and 1 failed.
+
+## Existing failure in the temporary run
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51651621714/job/159658974788)
+
+The two test292 rename diagnostics also appear in PR #4563 (https://github.com/sleep2agi/agent-network/actions/runs/51643036938/job/159630542439). Both jobs flag legacy rename wiring and missing process inspection support in the test4-base image. This PR leaves the relevant fixtures and workflow job unchanged.
+
+## Target job checks
+- PASS: exact pairing plus launch, auth-login, smoke-env, and preset security unit tests
+- PASS: agent-node OpenCode package, child-env, profile-state, ACP client/events, and runtime unit tests
+- PASS: safe runtime rejects exact /etc/opencode managed source before hostile MCP/version spawn
+- PASS: agent-network typecheck
+- PASS: agent-network release bundle build
+- PASS: non-root uid=gid=1001 umask-0002 real opencode-ai@1.18.34 passes network and agent-node gates
+- PASS: failed upstream auth-login exits nonzero, preserves old auth, and cleans its disposable root
+- PASS: stale global bypassed; later exact global received protected PATH/binary/version/base; npx was not executed
+- PASS: previous pin opencode-ai@1.18.1 still starts, hands 1.18.1 to agent-node, prints the upgrade note
+- PASS: release pin opencode-ai@1.18.34 starts without a transition note
+- PASS: unvetted opencode-ai@1.18.2 is refused with the release-pin install command
+- PASS: same-version project-local OpenCode/agent-node payloads skipped; canonical external packages launched
+- PASS: explicit exact project-local agent-node is rejected before execution and without npx
+- PASS: capable-looking global preview.21 rejected; later exact global 2.5.8 launched without npx
+- PASS: ANET_AGENT_NODE_BIN cannot bypass the exact hardened pair
+- PASS: no exact global rejects startup, executes no npx, and prints exact dual-package remediation
+
+## Live mutations
+- WITNESSED-RED: exact-pair - version acceptance stays exact: newer is still refused
+- WITNESSED-RED: launch-path - restores launcher PATH and strips every pre-entrypoint loader hook
+- WITNESSED-RED: write-mode - always rejects world write and keeps root/foreign ownership strict
+- WITNESSED-RED: project-root - rejects a same-version fake package inside the project before executing it
+- WITNESSED-RED: version-probe - still enforces exact --version output after package identity succeeds
+- WITNESSED-RED: managed-source - detects exact managed config sources across Linux, Windows, and macOS
+
+Each mutation changes one line in a disposable copy of an agent-network or agent-node implementation file. The runner requires a single failing test, its name from the positive baseline, its expected assertion type and exit status 1. It restores the original bytes after each run, verifies them with cmp and compares the two full lists of passing tests.
+
+## Local evidence and isolation
+- Both profiles ran with `--init --network none --cpus=3 --memory=5g`. The default container dropped to UID/GID 1000 for the real package check. The read-only profile used UID/GID 1001 and the CI scratch mounts. The two profiles and the remote job had identical stages and mutation witnesses after normalizing the probe UID.
+- Pinned Bun and Node images provide the toolchain. npm ci installs locked CLI dependencies without scripts. The build installs the real opencode-ai@1.18.34 package under a private user prefix. The runtime builds the CLI offline, uses no provider account and validates the package with umask 0002.
+- Trusted package fixtures live outside the world-writable temporary directory. CI starts with empty, private mounts for the workspace, fixtures, runtime directory and OS-managed configuration. Logs and CLI project state stay inside the container.
+- An invalid commit, an incorrect blob and modified runner bytes each failed before setup. A no-op, a two-line edit, an unrelated edit and the wrong assertion type each exited 1 without a mutation witness.
+- Registration selftests passed 11/11. Registered suites increased from 346 to 347 of 383 with 22 exemptions and `orphans=14 baseline=14 new=0`.
+- Classifier selftests passed 45/45. The verifier found 62 skippable jobs and 3 matrix jobs. A classifier probe kept the job for changes in the suite, the shared CLI and this PR, and skipped it for a docs-site-only change. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted repository checks passed. All six new mutation anchors matched exactly once. The suite scan found zero unchecked anchors. The separate repository-wide scan counted 841 -> 847 distinct anchors and exited 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+- Local images and task-specific build records were removed.
