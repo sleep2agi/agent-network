@@ -9,7 +9,14 @@ describe("Antigravity provider failure banners", () => {
   test("Google credential notices must be standalone or terminate a tool turn", () => {
     const auth = "⚠ UNAUTHENTICATED (code 401): Request is missing required authentication credential.";
     const full = auth + " Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.";
+    const invalid = full.replace("is missing required authentication credential", "had invalid authentication credentials");
+    expect(agyProviderFailure("partial\n" + invalid, 2)?.code).toBe("PROVIDER_AUTH_FAILED");
+    expect(agyProviderFailure("partial\n" + invalid, 0)).toBeUndefined();
     for (const calls of [0, 2]) {
+      expect(agyProviderFailure(invalid, calls)?.code).toBe("PROVIDER_AUTH_FAILED");
+      expect(agyProviderFailure("> " + invalid, calls)).toBeUndefined();
+      expect(agyProviderFailure("```text\n" + invalid + "\n```", calls)).toBeUndefined();
+      expect(agyProviderFailure("~~~\n" + invalid, calls)).toBeUndefined();
       expect(agyProviderFailure(full, calls)?.code).toBe("PROVIDER_AUTH_FAILED");
       for (const text of ["HTTP 401 means unauthorized", auth.slice(2), "Example: " + auth,
         "```text\n" + auth + "\n```", "~~~\n" + auth, auth + "\nExplanation"]) {

@@ -1,6 +1,6 @@
 // Some agy versions report a provider rejection as an ordinary ACP end_turn.
 // Only Google's specific credential banner may also terminate a tool turn.
-const GOOGLE_AUTH = /(?:^|\n)⚠\uFE0F? *UNAUTHENTICATED \(code 401\): Request is missing required authentication credential(?:\.{1,3}|…)?(?:\s+Expected OAuth 2 access token(?:, login cookie or other valid authentication credential)?\.{0,3})?(?:\s+See https:\/\/developers\.google\.com\/\S+)?$/u;
+const GOOGLE_AUTH = /(?:^|\n)⚠\uFE0F? *UNAUTHENTICATED \(code 401\): Request (?:is missing required authentication credential|had invalid authentication credentials)(?:\.{1,3}|…)?(?:\s+Expected OAuth 2 access token(?:, login cookie or other valid authentication credential)?\.{0,3})?(?:\s+See https:\/\/developers\.google\.com\/\S+)?$/u;
 
 function googleAuthNotice(text: string, toolCalls: number): boolean {
   const match = GOOGLE_AUTH.exec(text.trimEnd());
