@@ -82,6 +82,7 @@ on:
       - 'tests/test587-codex-start-relative-timeout/**'
       - 'tests/test608-claude-cli-dependency/**'
       - 'tests/test673-claude-image-attachment-block/**'
+      - 'tests/test30-mock-llm-smoke/**'
       - 'tests/qa-runtime-readiness/**'
       - 'tests/node-caller-identity/**'
       - 'tests/qa-rfc024-config-apply/**'
@@ -1062,6 +1063,26 @@ jobs:
 
       - name: Run qa-test673-claude-image-attachment-block
         run: docker run --rm --init --network none anet-qa-test673-claude-image-attachment-block
+
+  qa-test30-mock-llm-smoke:
+    name: Mock LLM protocol, PR review demo and three mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test30-mock-llm-smoke"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test30-mock-llm-smoke
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test30-mock-llm-smoke/run.sh)" \
+            -t anet-qa-test30-mock-llm-smoke \
+            -f tests/test30-mock-llm-smoke/Dockerfile .
+
+      - name: Run qa-test30-mock-llm-smoke
+        run: docker run --rm --init --network none anet-qa-test30-mock-llm-smoke
 
   qa-codex-copresence-stop-start:
     # #602 Codex TUI 共存节点手工 `anet node stop` → `anet node start`:线程从没对话过时,stop 删掉了
