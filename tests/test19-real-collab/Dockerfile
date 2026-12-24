@@ -1,28 +1,21 @@
-FROM oven/bun:1
-# npm audit 端点 2026-09-04 间歇挂起(DEV 实测 4/6 次 20s 超时),npm 自带重试让一个 4s 的 npm link 变 4 分钟;
-# 这些镜像里 npm 只负责装依赖,供应链检查另有门(check-supply-chain),关掉 audit/fund 不改变任何判据。
-ENV npm_config_audit=false npm_config_fund=false
+# The real Hub and locally built agent-node talk over loopback only.
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS bun
+FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 
-WORKDIR /app
+WORKDIR /workspace
+COPY server/package.json server/package-lock.json ./server/
+RUN cd server && bun install --frozen-lockfile --ignore-scripts
+COPY agent-node/package.json agent-node/package-lock.json ./agent-node/
+RUN cd agent-node && bun install --frozen-lockfile --ignore-scripts
+COPY contracts ./contracts
+COPY server/src ./server/src
+COPY agent-node/tsconfig.json ./agent-node/
+COPY agent-node/src ./agent-node/src
+COPY tests/lib ./tests/lib
+COPY tests/test19-real-collab ./tests/test19-real-collab
 
-RUN apt-get update && apt-get install -y curl python3 make g++ && \
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
-    apt-get install -y nodejs && \
-    rm -rf /var/lib/apt/lists/*
-
-COPY contracts /app/contracts
-# contracts/*.ts re-export ../server/src/contracts/*
-COPY server/src/contracts /app/server/src/contracts
-COPY server/ server/
-COPY agent-node/ agent-node/
-
-RUN cd server && bun install
-RUN cd agent-node && npm install --ignore-scripts 2>/dev/null || true
-RUN cd agent-node && npm run build && npm link
-
-COPY tests/test19-real-collab/run.sh /app/run.sh
-RUN chmod +x /app/run.sh
-
-ENV COMMHUB_AUTH_TOKEN=test-auth-token
-
-CMD ["bash", "/app/run.sh"]
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
+ENTRYPOINT ["bash", "/workspace/tests/test19-real-collab/run.sh"]

@@ -13,7 +13,6 @@
 # 口径与 #861 一致，便于两边数字直接对比。
 
 test-rfc029-pr4-kernel-live
-test19-real-collab
 test21-quickstart-ux
 test22-agent-ux
 test28-pr-review-room

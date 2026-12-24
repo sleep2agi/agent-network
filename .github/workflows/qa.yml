@@ -91,6 +91,7 @@ on:
       - 'tests/docker-e2e-networks.sh'
       - 'tests/docker-config-priority.sh'
       - 'tests/test18-error-paths/**'
+      - 'tests/test19-real-collab/**'
       - 'tests/test20-cli-ux/**'
       - 'tests/test383-thinking-only-fallback/**'
       - 'tests/test-rfc029-pr2-acp-shim/**'
@@ -1210,6 +1211,26 @@ jobs:
 
       - name: Run qa-test18-error-paths
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test18-error-paths
+
+  qa-test19-real-collab:
+    name: Cross-user MCP delivery, SSE reconnect and lifecycle mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test19-real-collab"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test19-real-collab
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test19-real-collab/run.sh)" \
+            -t anet-qa-test19-real-collab \
+            -f tests/test19-real-collab/Dockerfile .
+
+      - name: Run qa-test19-real-collab
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 anet-qa-test19-real-collab
 
   qa-test20-cli-ux:
     name: CLI identity and token lifecycle with live mutations (Docker)
