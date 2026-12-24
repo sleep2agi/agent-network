@@ -1,28 +1,33 @@
-FROM oven/bun:1.3.14
-# npm audit 端点 2026-09-04 间歇挂起(DEV 实测 4/6 次 20s 超时),npm 自带重试让一个 4s 的 npm link 变 4 分钟;
-# 这些镜像里 npm 只负责装依赖,供应链检查另有门(check-supply-chain),关掉 audit/fund 不改变任何判据。
-ENV npm_config_audit=false npm_config_fund=false
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS bun
+FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends curl python3 make g++ nodejs npm \
- && rm -rf /var/lib/apt/lists/*
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN apt-get update && apt-get install -y --no-install-recommends bash ca-certificates curl python3 procps \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY server/package.json server/package-lock.json ./server/
+RUN cd server && bun install --frozen-lockfile --ignore-scripts
+COPY agent-node/package.json agent-node/package-lock.json ./agent-node/
+RUN cd agent-node && bun install --frozen-lockfile --ignore-scripts
+COPY agent-network/package.json agent-network/package-lock.json ./agent-network/
+RUN cd agent-network && bun install --frozen-lockfile --ignore-scripts
 
-COPY agent-network/ /app/agent-network/
-RUN cd /app/agent-network && npm install && npm run build && npm install -g .
+COPY contracts ./contracts
+COPY server ./server
+COPY agent-node ./agent-node
+COPY agent-network ./agent-network
+# Use the same Node entry points as the installed CLIs without a second dependency resolution.
+ENV npm_config_offline=true npm_config_audit=false npm_config_fund=false
+RUN cd agent-node && bun run build && cd ../agent-network && bun run build \
+    && chmod 0755 /app/agent-node/dist/cli.js /app/agent-network/dist/bin/anet.cjs \
+    && ln -s /app/agent-node/dist/cli.js /usr/local/bin/agent-node \
+    && ln -s /app/agent-network/dist/bin/anet.cjs /usr/local/bin/anet \
+    && anet --version
 
-COPY contracts /app/contracts
-COPY server/ /app/server/
-RUN cd /app/server && bun install
-
-COPY agent-node/ /app/agent-node/
-RUN cd /app/agent-node && npm install && npm run build && npm link
-
-COPY tests/docker-e2e-networks.sh /app/test-networks.sh
-COPY tests/docker-config-priority.sh /app/test-config.sh
-COPY tests/test313-test-all-v3-fixtures/run.sh /app/run.sh
-RUN chmod +x /app/test-networks.sh /app/test-config.sh /app/run.sh
-
-ARG TEST313_SOURCE_COMMIT=unknown
-ENV TEST313_SOURCE_COMMIT=$TEST313_SOURCE_COMMIT
-
-CMD ["/app/run.sh"]
+COPY tests/lib ./tests/lib
+COPY tests/docker-e2e-networks.sh tests/docker-config-priority.sh ./tests/
+COPY tests/test313-test-all-v3-fixtures ./tests/test313-test-all-v3-fixtures
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
+ENTRYPOINT ["bash", "/app/tests/test313-test-all-v3-fixtures/run.sh"]
