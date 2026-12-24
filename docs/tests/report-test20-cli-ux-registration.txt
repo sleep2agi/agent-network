@@ -1,0 +1,65 @@
+# Registration Report — tests/test20-cli-ux (#6482, Refs #1532)
+Date 2026-12-24 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4552
+Base c86d1f914a40870d4180ecdb25ae3605f764064e
+PR head verified in full-qa adad277c0272224262040de8734e21f12fd6d350
+Orphan baseline in docs/test-suite-orphan-baseline.txt  22 -> 21
+Only test20-cli-ux was removed. Product code, shared helpers, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Baseline reproduction
+The unmodified runner at the base commit reported 17 passes and one failure in the pinned offline container. Step 4 looked for runtime flags in alias help. It now verifies the redirect and checks the complete options on the canonical command. Two genuine errors matched broad success patterns because the runner ignored command exits.
+- Step 13 still tries to revoke by name. It must exit 1 with the precise rejection. A second account cannot revoke the credential either. Revocation by the owner using the issued ID must succeed and subsequent authentication must return HTTP 401.
+- Step 16 still tries http-api. It must return 1 with the unsupported-runtime message and leave the database and local node directory unchanged. The supported second runtime must create a distinct node, alongside the original Codex node.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51606579288 · Job ID 159508562261
+- https://github.com/sleep2agi/agent-network/actions/runs/51606579288/job/159508562261
+- `CLI identity and token lifecycle with live mutations (Docker)` completed / success at 2026-12-24T14:48:38Z.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test20-cli-ux`
+- `source_commit=cbe0d6169d26006170ce1676545c9ca5ecca8b0a` is GitHub's test merge of the base and PR head above.
+- `runsh_blob=5c5311b9cc107588ec4fbfdc445ef477aa5a123b` matches the PR head, test merge and both local runs.
+- This job reported `RESULT: PASS (18 cases, 5/5 mutations, restored green)`.
+
+The target job is reported separately from the temporary matrix. In the same run, test292 flagged the legacy rename command and process-inspection setup in test4-base. The inspected files match the base commit.
+https://github.com/sleep2agi/agent-network/actions/runs/51606579288/job/159508560900
+
+## Original CLI Scenarios
+- `PASS 01 main help lists node, network and diagnostic actions`
+- `PASS 02 network help includes selection and rename`
+- `PASS 03 token help distinguishes names from revocation IDs`
+- `PASS 04 alias leads to canonical create options`
+- `PASS 05 version matches the installed source package`
+- `PASS 06 created a distinct network owned by the CLI user`
+- `PASS 07 list distinguishes owner and current network`
+- `PASS 08 switch persisted the selected network ID and name`
+- `PASS 09 info matches the selected ID and owner`
+- `PASS 10 non-owner denied and owner rename retained the ID`
+- `PASS 11 non-member mint denied and named API credential verified`
+- `PASS 12 token list pairs name with ID without exposing credentials`
+- `PASS 13 name and foreign revoke denied, owner revoke by ID invalidated access`
+- `PASS 14 password rotated login, revoked browser session and kept script access`
+- `PASS 15 Codex node bound to selected network without user authority`
+- `PASS 16 unsupported HTTP runtime rejected without writes, supported second node has its own ID`
+- `PASS 17 list shows both offline nodes with the correct runtimes`
+- `PASS 18 node details match stored ID, runtime and Hub`
+
+The bootstrap account, CLI user and second ordinary user are distinct. The driver verifies login renewal and checks a non-owner's rejected rename. It compares local IDs, aliases, owner and network against Hub state. Neither node can list account credentials or rename a network. The test does not start a model or require a provider account.
+
+## Live Mutation Results
+- `WITNESSED-RED: rename - stale local name after rename`
+- `WITNESSED-RED: membership - /api/auth/tokens wrong ok flag`
+- `WITNESSED-RED: revoke - /api/auth/me expected HTTP 401, got 200`
+- `WITNESSED-RED: rotation - retained script credential expected HTTP 200, got 401`
+- `WITNESSED-RED: node-binding - Hub alias differs from local node`
+
+Each mutation changes one line in a disposable copy of the CLI or Hub. The runner accepts only exit 1 at the specified assertion after an exact passing prefix. It restores and compares each file with the image copy, then replays all 18 scenarios in a new sandbox. The final log must match the original positive run byte for byte.
+
+## Local Verification and Repository Checks
+- Both local Docker runs used `--init --network none --cpus=2`. The second added UID/GID 1001, a read-only root and writable /tmp as in CI. The logs matched and the remote job produced the same 18 results and five witnesses.
+- A malformed source commit, an incorrect runner blob and altered runner bytes each returned 1 before startup. A no-op mutation and a wrong assertion each returned 1 with no mutation credit and no remaining sandbox.
+- check-test-suite-registration.py passed 11/11 selftests. 383 suites, 339 -> 340 registered, 22 exempt, `orphans=21 baseline=21 new=0`.
+- ci-docs-only.py passed 45/45 selftests and verified 56 skippable jobs and 3 matrix jobs. check-l1-sha-binding.py found 92/92 bound.
+- 25/25 targeted repository checks passed, including workflow structure, paths, pins, shell exit capture, documentation and live-token checks. The scoped mutation scan resolved five unique anchors. The separate repository-wide scan returned 1 on both revisions with the same 7 stale and 9 unchecked entries elsewhere.
+
+## Isolation
+Bun 1.3.14 is pinned by digest. Server and CLI dependencies install at build time from frozen locks with scripts disabled. After verifying the runner, each phase uses a fresh home, project, logs, uploads and SQLite database under /tmp. The driver checks /health and reaps the private Hub. An EXIT trap removes the sandbox. Only case summaries and assertion labels reach CI logs. The local test images and private build records were removed.
