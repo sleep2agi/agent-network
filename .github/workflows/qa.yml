@@ -94,6 +94,7 @@ on:
       - 'tests/test20-cli-ux/**'
       - 'tests/test383-thinking-only-fallback/**'
       - 'tests/test-rfc029-pr2-acp-shim/**'
+      - 'tests/test-rfc029-pr3-preset/**'
       - 'tests/test616-feishu-docker-bootstrap/**'
       - 'docker/feishu/**'
       - 'tests/qa-runtime-readiness/**'
@@ -1256,6 +1257,26 @@ jobs:
 
       - name: Run qa-test-rfc029-pr2-acp-shim
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --tmpfs /run/user/1001:rw,nosuid,nodev,size=16m,mode=0700,uid=1001,gid=1001 anet-qa-test-rfc029-pr2-acp-shim
+
+  qa-test-rfc029-pr3-preset:
+    name: OpenCode preset permissions and pin refusal with live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test-rfc029-pr3-preset"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test-rfc029-pr3-preset
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test-rfc029-pr3-preset/run.sh)" \
+            -t anet-qa-test-rfc029-pr3-preset \
+            -f tests/test-rfc029-pr3-preset/Dockerfile .
+
+      - name: Run qa-test-rfc029-pr3-preset
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 anet-qa-test-rfc029-pr3-preset
 
   qa-test616-feishu-docker-bootstrap:
     name: Feishu Docker bootstrap and live mutations (Docker)

@@ -1,165 +1,102 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/safe-rm.sh"
 
-REPORT_DIR="${REPORT_DIR:-/report}"
-REPORT="$REPORT_DIR/pr3-smoke.txt"
-mkdir -p "$REPORT_DIR"
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+sh "$here/../lib/verify-l1-source.sh" "$here/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}"
+source "$here/../lib/safe-rm.sh"
+umask 077
+unset "${!COMMHUB_@}" "${!ANET_@}" "${!HUB_@}" "${!ANTHROPIC_@}" "${!OPENAI_@}" "${!OPENCODE_@}" GH_TOKEN GITHUB_TOKEN DATABASE_URL SAFE_RM_ALLOW_PREFIXES
+work=$(mktemp -d /tmp/test-preset.XXXXXXXX)
+cleanup() {
+  local rc=$?
+  safe_rm_rf "$work" || { if (( rc == 0 )); then rc=1; fi; }
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-: > "$REPORT"
-{
-  echo "# RFC-029 PR③ — preset + upgrade-pin smoke"
-  echo
-  echo "date: $(date -Iseconds)"
-  echo "bun:  $(bun --version)"
-  echo "node: $(node --version)"
-  echo
-} >> "$REPORT"
+# The image stays pristine. All writes, including the mutations, are private to this run.
+cd "$work"
+ln -s /workspace/contracts contracts
+ln -s /workspace/server server
+mkdir -p agent-node agent-network tests/preset
+cp -R /workspace/agent-node/src agent-node/
+cp -R /workspace/agent-network/{bin,src,package.json} agent-network/
+ln -s /workspace/agent-network/node_modules agent-network/node_modules
+cp "$here/harness.ts" tests/preset/
 
-fail=0
-step() {
-  local label="$1" got="$2" want="$3"
-  if [[ "$got" == "$want" ]]; then
-    echo "  ✓ $label: $got (expected $want)" >> "$REPORT"
-  else
-    echo "  ✗ $label: $got (expected $want)" >> "$REPORT"
-    fail=1
-  fi
+unit() {
+  local dir="$work/$1" count
+  mkdir -p "$dir"/{home,tmp}
+  # One negative fixture explicitly creates a 0644 file. Do not mask it to 0600.
+  (cd agent-network && umask 022 && exec env -i PATH="$PATH" HOME="$dir/home" TMPDIR="$dir/tmp" \
+    timeout -k 3s 60s bun test src/opencode-pin.test.ts src/opencode-preset.test.ts) >"$dir/unit.log" 2>&1 || {
+      grep -E '^\(fail\)|^Ran |^ [0-9]+ (fail|pass|skip)$' "$dir/unit.log" >&2 || true
+      exit 1
+    }
+  count=$(awk '$2 == "pass" {print $1}' "$dir/unit.log")
+  [[ "$count" =~ ^[0-9]+$ && "$count" -ge 31 ]]
+  grep -Eq '^ *0 fail$' "$dir/unit.log"
+  grep -Fq "Ran $count tests across 2 files." "$dir/unit.log"
+  echo "PASS S1 $count tests in 2 files"
 }
 
-# ── S1: unit ────────────────────────────────────────────────────
-{
-  echo "## S1 — unit tests"
-  echo
-  echo '```'
-  cd /repo/agent-network && bun test src/opencode-pin.test.ts src/opencode-preset.test.ts 2>&1 | tail -5
-  echo '```'
-  echo
-} >> "$REPORT"
+run_case() {
+  local dir="$work/$1"
+  mkdir -p "$dir"/{home,tmp} || return 2
+  (cd "$dir" && exec env -i PATH="$PATH" HOME="$dir/home" TMPDIR="$dir/tmp" \
+    timeout -k 3s 60s bun --no-install "$work/tests/preset/harness.ts")
+}
 
-# ── S2: create wizard non-interactive with runtime + preset ──
-export HOME=/tmp/anethome-s2
-export ANTHROPIC_API_KEY="sk-smoke-anthropic-example-key"
-mkdir -p "$HOME/.anet"
-rm -rf /tmp/pr3-node-workdir
+unit units >units.log
+cat units.log
+run_case positive >positive.log 2>&1 || { cat positive.log; exit 1; }
+cat positive.log
+[[ $(grep -c '^PASS ' positive.log) == 23 ]]
 
-{
-  echo "## S2 — auth.json / opencode.json materialization"
-  echo
-  echo '```'
-  cd /repo/agent-network && bun -e '
-    const { findOpencodePreset, writeOpencodeAuthJson, writeOpencodeConfigJson, readPresetKeyFromEnv } =
-      await import("./src/opencode-preset");
-    const preset = findOpencodePreset("anthropic");
-    const key = readPresetKeyFromEnv(preset, process.env);
-    const workDir = "/tmp/pr3-node-workdir";
-    require("fs").mkdirSync(workDir, { recursive: true, mode: 0o700 });
-    const authPath = writeOpencodeAuthJson(workDir, preset, key);
-    const cfgPath = writeOpencodeConfigJson(workDir, preset);
-    console.log("auth=" + authPath);
-    console.log("cfg=" + cfgPath);
-    console.log("authMode=" + (require("fs").statSync(authPath).mode & 0o777).toString(8));
-  '
-  echo '```'
-  echo
-} >> "$REPORT"
+# A kill must replace the expected PASS line with its FAIL and stop there.
+# A no-op, unrelated assertion failure, timeout or crash is not a witness.
+witness() {
+  local name=$1 src=$2 expected=$3 rc=0 log="$1.log" line
+  local original="/workspace/$src"
+  diff "$original" "$src" >change.diff || rc=$?
+  if [[ $rc != 1 || $(grep -c '^< ' change.diff) != 1 || $(grep -c '^> ' change.diff) != 1 ]]; then
+    echo "FAIL: $name did not mutate exactly one line" >&2
+    exit 1
+  fi
+  line=$(grep -nFx "PASS $expected" positive.log | cut -d: -f1)
+  head -n "$((line-1))" positive.log >expected.log
+  echo "FAIL: $expected" >>expected.log
+  rc=0
+  run_case "$name" >"$log" 2>&1 || rc=$?
+  cp "$original" "$src"
+  cmp "$original" "$src"
+  if [[ $rc != 1 ]] || ! cmp -s expected.log "$log"; then
+    echo "FAIL: unexpected $name result (rc=$rc)" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  echo "WITNESSED-RED: $name - $expected"
+}
 
-AUTH_PATH="/tmp/pr3-node-workdir/.local/share/opencode/auth.json"
-if [[ -f "$AUTH_PATH" ]]; then
-  step "S2 auth.json exists" "yes" "yes"
-  MODE=$(stat -c %a "$AUTH_PATH")
-  step "S2 auth.json mode" "$MODE" "600"
-  step "S2 auth.json contains the expected synthetic key" \
-    "$(jq -e '.anthropic.key == "sk-smoke-anthropic-example-key"' "$AUTH_PATH" >/dev/null && echo yes || echo no)" "yes"
-else
-  step "S2 auth.json exists" "no" "yes"
-fi
+sed -i 's/^  atomicWritePrivateFile(authPath, body, "OpenCode auth file");$/& require("fs").chmodSync(authPath, 0o640);/' agent-network/src/opencode-preset.ts
+witness mode agent-network/src/opencode-preset.ts "S2 owner-only auth.json 0600"
+sed -i 's/^  const body = buildAuthJsonBody(preset, apiKey);$/  const body = buildAuthJsonBody(preset, apiKey + "-changed");/' agent-network/src/opencode-preset.ts
+witness payload agent-network/src/opencode-preset.ts "S2 exact auth payload"
+sed -i 's/^    OPENCODE_DEFAULT_DISABLED_TOOLS\.map((tool) => \[tool, false\] as const),$/    OPENCODE_DEFAULT_DISABLED_TOOLS.map((tool) => [tool, true] as const),/' agent-network/src/opencode-preset.ts
+witness tools agent-network/src/opencode-preset.ts "S2 tools disabled"
+sed -i 's/^    external_directory: "deny",$/    external_directory: "ask",/' agent-network/src/opencode-preset.ts
+witness permissions agent-network/src/opencode-preset.ts "S2 default permissions denied"
+sed -i 's/^  if (toolName === "Read" || toolName === "Glob") {$/  if (toolName === "Glob") {/' agent-node/src/feishu-tool-deny.ts
+witness read agent-node/src/feishu-tool-deny.ts "S3 Read blocks auth.json"
+sed -i 's/^    const raw: string = toolInput\.file_path || toolInput\.pattern || "";$/    const raw: string = toolInput.file_path || "";/' agent-node/src/feishu-tool-deny.ts
+witness glob agent-node/src/feishu-tool-deny.ts "S3 Glob blocks auth.json"
+sed -i 's/^  if (version !== OPENCODE_BUILTIN_PIN) {$/  if (version === OPENCODE_BUILTIN_PIN) {/' agent-network/bin/cli.ts
+witness pin agent-network/bin/cli.ts "S4 no npm for unvetted version"
 
-# ── S3: read-denylist pattern for auth.json ─────────────────────
-{
-  echo
-  echo "## S3 — auth.json denylist regex"
-  echo
-  echo '```'
-  grep -n "opencode/auth.json" /repo/agent-node/src/feishu-tool-deny.ts | head -3
-  echo '```'
-  echo
-} >> "$REPORT"
-
-if grep -q 'opencode\\/auth\\.json' /repo/agent-node/src/feishu-tool-deny.ts; then
-  step "S3 denylist regex present" "yes" "yes"
-else
-  step "S3 denylist regex present" "no" "yes"
-fi
-
-# ── S4: unvetted upgrade-pin fails before npm or pin write ─────────
-S4_FAKE_BIN=/tmp/pr3-fake-bin
-S4_NPM_SENTINEL=/tmp/pr3-npm-called
-S4_LOG=/tmp/pr3-upgrade-pin.log
-safe_rm_rf "$S4_FAKE_BIN"
-rm -f "$S4_NPM_SENTINEL" "$S4_LOG" "$HOME/.anet/opencode-pin.json"
-mkdir -p "$S4_FAKE_BIN"
-cat > "$S4_FAKE_BIN/npm" <<'FAKE_NPM'
-#!/usr/bin/env bash
-printf '%s\n' "$*" > /tmp/pr3-npm-called
-exit 91
-FAKE_NPM
-chmod 755 "$S4_FAKE_BIN/npm"
-
-set +e
-(
-  cd /repo/agent-network
-  PATH="$S4_FAKE_BIN:$PATH" timeout 60 bun run bin/cli.ts opencode upgrade-pin 99.99.99
-) > "$S4_LOG" 2>&1
-S4_RC=$?
-set -e
-
-{
-  echo
-  echo "## S4 — unvetted upgrade-pin is rejected before npm"
-  echo
-  echo '```'
-  head -20 "$S4_LOG"
-  echo "exit=$S4_RC"
-  echo '```'
-  echo
-} >> "$REPORT"
-
-step "S4 unvetted pin exits nonzero" \
-  "$([[ "$S4_RC" -ne 0 ]] && echo yes || echo no)" "yes"
-
-step "S4 vetted-only refusal emitted" \
-  "$(grep -Fq 'Refusing opencode-ai@99.99.99: this preview is vetted only for opencode-ai@1.18.34' "$S4_LOG" && echo yes || echo no)" "yes"
-
-if [[ ! -e "$S4_NPM_SENTINEL" ]]; then
-  step "S4 npm was NOT invoked" "no" "no"
-else
-  step "S4 npm was NOT invoked" "yes" "no"
-fi
-
-if [[ ! -f "$HOME/.anet/opencode-pin.json" ]]; then
-  step "S4 pin file NOT created on refusal" "no" "no"
-else
-  step "S4 pin file NOT created on refusal" "yes" "no"
-fi
-
-# ── S5: existing denylist entries preserved ─────────────────────
-# Count actual regex entries (start with `  /^\` or `  /`) — filter
-# out comment-only lines and the ] terminator.
-DENY_COUNT=$(grep -cE '^  /[^/]' /repo/agent-node/src/feishu-tool-deny.ts || true)
-if [[ "$DENY_COUNT" -ge 9 ]]; then
-  echo "  ✓ S5 denylist entry count: $DENY_COUNT (expected >=9)" >> "$REPORT"
-else
-  echo "  ✗ S5 denylist entry count too low: $DENY_COUNT (expected >=9)" >> "$REPORT"
-  fail=1
-fi
-
-echo >> "$REPORT"
-if [[ "$fail" -eq 0 ]]; then
-  echo "OVERALL: PASS" >> "$REPORT"
-else
-  echo "OVERALL: FAIL — see above" >> "$REPORT"
-fi
-
-cat "$REPORT"
-exit "$fail"
+unit restored-units >restored-units.log
+cmp units.log restored-units.log
+run_case restored >restored.log 2>&1 || { cat restored.log; exit 1; }
+cmp positive.log restored.log
+echo "RESULT: PASS (23 checks, 7/7 mutations, restored green)"
