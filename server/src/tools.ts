@@ -36,7 +36,7 @@ import { descriptionSummary } from "./node-attrs-validate.js";
 import { parseScheduledWorkOutcome, qualifyScheduledWorkOutcome, saveScheduledWorkOutcome } from "./scheduled-work-outcome.js";
 import { enqueueBroadcast } from "./broadcast-fanout.js";
 import { selectHumanFirstPage } from "./human-inbox.js";
-import { decodeInboxCursor, encodeInboxCursor, INBOX_MESSAGE_TYPES, type HumanFirstInboxCursor, type PlainInboxCursor } from "./inbox-cursor.js";
+import { decodeInboxCursor, encodeInboxCursor, INBOX_MESSAGE_TYPES, INBOX_WORK_TYPE_RANK_SQL, type HumanFirstInboxCursor, type PlainInboxCursor } from "./inbox-cursor.js";
 import { hostSupervisorIdentityRows } from "./host-supervisor-identity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { markTaskActivity } from "./task-activity.js";
@@ -2093,7 +2093,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const INBOX_PRIORITY_RANK_SQL = "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END";
       const INBOX_FIFO_COL = "rowid";
       const mapInboxRow = (row: any) => {
-        const { late, _front_rank, _priority_rank, _fifo_id, ...rest } = row;
+        const { late, _front_rank, _type_rank, _priority_rank, _fifo_id, ...rest } = row;
         const isLate = late === 1 || late === true;
         const meta = parseMetaJson(row.meta_json);
         const content = row.type === "task" && typeof rest.content === "string"
@@ -2181,6 +2181,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
          CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
          CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id,
          front_rank AS _front_rank,
+         ${INBOX_WORK_TYPE_RANK_SQL} AS _type_rank,
          ${INBOX_PRIORITY_RANK_SQL} AS _priority_rank,
          ${INBOX_FIFO_COL} AS _fifo_id
          FROM inbox WHERE session_name = ?1 AND acked = 0`;
@@ -2189,10 +2190,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const n = rowsParams.length + 1;
         const cursorFrontBucket = parsedPlainCursor.frontRank !== undefined ? 0 : 1;
         const cursorFrontSort = parsedPlainCursor.frontRank !== undefined ? -parsedPlainCursor.frontRank : 0;
-        rowsSql += ` AND (${INBOX_FRONT_BUCKET_SQL}, ${INBOX_FRONT_SORT_SQL}, ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}) > (?${n}, ?${n + 1}, ?${n + 2}, ?${n + 3}, ?${n + 4})`;
-        rowsParams.push(cursorFrontBucket, cursorFrontSort, parsedPlainCursor.priorityRank, parsedPlainCursor.createdAt, parsedPlainCursor.fifoId);
+        rowsSql += ` AND (${INBOX_FRONT_BUCKET_SQL}, ${INBOX_FRONT_SORT_SQL}, ${INBOX_WORK_TYPE_RANK_SQL}, ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}) > (?${n}, ?${n + 1}, ?${n + 2}, ?${n + 3}, ?${n + 4}, ?${n + 5})`;
+        rowsParams.push(cursorFrontBucket, cursorFrontSort, parsedPlainCursor.typeRank, parsedPlainCursor.priorityRank, parsedPlainCursor.createdAt, parsedPlainCursor.fifoId);
       }
-      rowsSql += ` ORDER BY ${INBOX_FRONT_BUCKET_SQL}, ${INBOX_FRONT_SORT_SQL}, ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}
+      rowsSql += ` ORDER BY ${INBOX_FRONT_BUCKET_SQL}, ${INBOX_FRONT_SORT_SQL}, ${INBOX_WORK_TYPE_RANK_SQL}, ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}
          LIMIT ?${rowsParams.length + 1}`;
       rowsParams.push(effectiveLimit + 1);
       const fetched = db.all(rowsSql, ...rowsParams);
@@ -2202,6 +2203,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       let nextCursor: string | null = null;
       if (hasMore && pageRaw.length > 0) {
         const anchor = pageRaw[pageRaw.length - 1]!;
+        const typeRank: 0 | 1 = Number(anchor._type_rank) === 0 ? 0 : 1;
         const rank = Number(anchor._priority_rank);
         const fifoId = Number(anchor._fifo_id);
         const anchorFrontRank = anchor._front_rank !== null && anchor._front_rank !== undefined && Number.isFinite(Number(anchor._front_rank))
@@ -2210,6 +2212,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         if ((rank === 0 || rank === 1 || rank === 2) && Number.isSafeInteger(fifoId) && fifoId >= 1) {
           nextCursor = encodeInboxCursor({
             kind: "plain",
+            typeRank,
             priorityRank: rank,
             createdAt: String(anchor.created_at),
             fifoId,

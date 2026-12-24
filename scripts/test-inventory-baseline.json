@@ -7851,6 +7851,10 @@
   "server/src/get-inbox-pagination-http.test.ts::#6111 get_inbox head-of-line fix (types[], message_id, cursor)::message_id direct fetch handles retried tasks (old acked row + new unread transport row) and missing/acked/blank ids": 1,
   "server/src/get-inbox-pagination-http.test.ts::#6111 get_inbox head-of-line fix (types[], message_id, cursor)::tools/list exposes compact get_inbox schema with types, message_id, cursor": 1,
   "server/src/get-inbox-pagination-http.test.ts::#6111 inbox-cursor codec::encodes and decodes canonical v1 (plain) and v2 (human_first) cursors and rejects malformed inputs": 1,
+  "server/src/get-inbox-starvation-http.test.ts::#6773 get_inbox work-first ordering prevents reply/message starvation::31 older unread replies/messages never starve a newer normal scheduler task out of limit=20 (both human_first=true and plain)": 1,
+  "server/src/get-inbox-starvation-http.test.ts::#6773 get_inbox work-first ordering prevents reply/message starvation::SQLite & PostgreSQL translation compatibility for INBOX_WORK_TYPE_RANK_SQL and 6-column keyset tuple": 1,
+  "server/src/get-inbox-starvation-http.test.ts::#6773 get_inbox work-first ordering prevents reply/message starvation::explicit types=['reply'] and types=['message'] still filter strictly to requested type": 1,
+  "server/src/get-inbox-starvation-http.test.ts::#6773 get_inbox work-first ordering prevents reply/message starvation::full total order across human, control(high), task(normal), broadcast(normal), and reply/message/ack + lossless multi-page cursor & mid-stream ACK": 1,
   "server/src/git-worktree-hub-http.test.ts::#6139 HTTP — create_node validation & pass-through::invalid git_worktree inputs fail fast at Hub without writing DB rows or minting child tokens": 1,
   "server/src/git-worktree-hub-http.test.ts::#6139 HTTP — create_node validation & pass-through::omitted git_worktree and enabled=false preserve 100% legacy node_spec shape (no git_worktree key)": 1,
   "server/src/git-worktree-hub-http.test.ts::#6139 HTTP — create_node validation & pass-through::permission & cross-network isolation remain intact on create_node with git_worktree": 1,
@@ -18752,6 +18756,10 @@
   "server/src/get-inbox-pagination-http.test.ts::#6111 get_inbox head-of-line fix (types[], message_id, cursor)::message_id direct fetch handles retried tasks (old acked row + new unread transport row) and missing/acked/blank ids",
   "server/src/get-inbox-pagination-http.test.ts::#6111 get_inbox head-of-line fix (types[], message_id, cursor)::tools/list exposes compact get_inbox schema with types, message_id, cursor",
   "server/src/get-inbox-pagination-http.test.ts::#6111 inbox-cursor codec::encodes and decodes canonical v1 (plain) and v2 (human_first) cursors and rejects malformed inputs",
+  "server/src/get-inbox-starvation-http.test.ts::#6773 get_inbox work-first ordering prevents reply/message starvation::31 older unread replies/messages never starve a newer normal scheduler task out of limit=20 (both human_first=true and plain)",
+  "server/src/get-inbox-starvation-http.test.ts::#6773 get_inbox work-first ordering prevents reply/message starvation::SQLite & PostgreSQL translation compatibility for INBOX_WORK_TYPE_RANK_SQL and 6-column keyset tuple",
+  "server/src/get-inbox-starvation-http.test.ts::#6773 get_inbox work-first ordering prevents reply/message starvation::explicit types=['reply'] and types=['message'] still filter strictly to requested type",
+  "server/src/get-inbox-starvation-http.test.ts::#6773 get_inbox work-first ordering prevents reply/message starvation::full total order across human, control(high), task(normal), broadcast(normal), and reply/message/ack + lossless multi-page cursor & mid-stream ACK",
   "server/src/git-worktree-hub-http.test.ts::#6139 HTTP — create_node validation & pass-through::invalid git_worktree inputs fail fast at Hub without writing DB rows or minting child tokens",
   "server/src/git-worktree-hub-http.test.ts::#6139 HTTP — create_node validation & pass-through::omitted git_worktree and enabled=false preserve 100% legacy node_spec shape (no git_worktree key)",
   "server/src/git-worktree-hub-http.test.ts::#6139 HTTP — create_node validation & pass-through::permission & cross-network isolation remain intact on create_node with git_worktree",
@@ -21802,7 +21810,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "193f9a13ec77eafa0a2ba6974c17ee345afc0faf",
+  "commit": "7b574b35e28c0af0eb683ecd0928bd3aaa88604a",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

@@ -88,40 +88,45 @@ function insertInboxRow(opts: {
 }
 
 function seedProductionBacklog154() {
-  const expectedOrder: string[] = [];
+  const highReplies: string[] = [];
+  const normReplies: string[] = [];
+  const tasks: string[] = [];
+  const broadcasts: string[] = [];
+  const messages: string[] = [];
   db.transaction(() => {
     // 1) 120 historical unread replies (mix of high & normal, older timestamps)
     for (let i = 0; i < 40; i++) {
       const id = `r6111_hi_${String(i).padStart(3, "0")}`;
       insertInboxRow({ id, type: "reply", priority: "high", createdAt: "2026-12-01 00:00:00" });
-      expectedOrder.push(id);
+      highReplies.push(id);
     }
     for (let i = 0; i < 80; i++) {
       const id = `r6111_norm_${String(i).padStart(3, "0")}`;
       insertInboxRow({ id, type: "reply", priority: "normal", createdAt: "2026-12-02 00:00:00" });
-      expectedOrder.push(id);
+      normReplies.push(id);
     }
     // 2) 14 historical scheduler tasks (normal, 2026-12-03)
     for (let i = 0; i < 14; i++) {
       const id = `t6111_row_${String(i).padStart(3, "0")}`;
       const logicalTaskId = `task6111_logical_${String(i).padStart(3, "0")}`;
       insertInboxRow({ id, taskId: logicalTaskId, type: "task", priority: "normal", createdAt: "2026-12-03 00:00:00" });
-      expectedOrder.push(id);
+      tasks.push(id);
     }
     // 3) 8 historical broadcasts (normal, 2026-12-04)
     for (let i = 0; i < 8; i++) {
       const id = `b6111_${String(i).padStart(3, "0")}`;
       insertInboxRow({ id, type: "broadcast", priority: "normal", createdAt: "2026-12-04 00:00:00" });
-      expectedOrder.push(id);
+      broadcasts.push(id);
     }
     // 4) 12 newly arrived send_message rows at #143–#154 (same-second inverse IDs to verify FIFO rowid tie-break!)
     for (let i = 12; i >= 1; i--) {
       const id = `m6111_new_${String(i).padStart(3, "0")}`;
       insertInboxRow({ id, type: "message", priority: "normal", createdAt: "2026-12-11 03:00:00" });
-      expectedOrder.push(id);
+      messages.push(id);
     }
   });
-  return expectedOrder;
+  // #6773: executable work items (task/broadcast) sort ahead of notification/receipt items (reply/message).
+  return [...tasks, ...broadcasts, ...highReplies, ...normReplies, ...messages];
 }
 
 beforeAll(async () => {
@@ -166,58 +171,77 @@ afterAll(() => {
 
 describe("#6111 inbox-cursor codec", () => {
   test("encodes and decodes canonical v1 (plain) and v2 (human_first) cursors and rejects malformed inputs", () => {
-    const encodedV1 = encodeInboxCursor({ priorityRank: 1, createdAt: "2026-12-11 03:00:00", fifoId: 154 });
-    expect(decodeInboxCursor(encodedV1)).toEqual({
+    const encodedPlain = encodeInboxCursor({ typeRank: 0, priorityRank: 1, createdAt: "2026-12-11 03:00:00", fifoId: 154 });
+    expect(decodeInboxCursor(encodedPlain)).toEqual({
       kind: "plain",
+      typeRank: 0,
       priorityRank: 1,
       createdAt: "2026-12-11 03:00:00",
       fifoId: 154,
     });
-    expect(encodeInboxCursor({ kind: "plain", priorityRank: 1, createdAt: "2026-12-11 03:00:00", fifoId: 154 })).toBe(encodedV1);
+    expect(encodeInboxCursor({ kind: "plain", typeRank: 0, priorityRank: 1, createdAt: "2026-12-11 03:00:00", fifoId: 154 })).toBe(encodedPlain);
 
-    const encodedV2Bucket0 = encodeInboxCursor({
+    const encodedHumanBucket0 = encodeInboxCursor({
       kind: "human_first",
       bucket: 0,
       priorityRank: 0,
       createdAt: "2026-12-11 03:00:00",
       fifoId: 42,
     });
-    expect(decodeInboxCursor(encodedV2Bucket0)).toEqual({
+    expect(decodeInboxCursor(encodedHumanBucket0)).toEqual({
       kind: "human_first",
       bucket: 0,
       priorityRank: 0,
       createdAt: "2026-12-11 03:00:00",
       fifoId: 42,
     });
-    const encodedV2Bucket1 = encodeInboxCursor({
+    const encodedHumanBucket1 = encodeInboxCursor({
       kind: "human_first",
       bucket: 1,
       priorityRank: 2,
       createdAt: "2026-12-11 03:00:00",
       fifoId: 99,
     });
-    expect(decodeInboxCursor(encodedV2Bucket1)).toEqual({
+    expect(decodeInboxCursor(encodedHumanBucket1)).toEqual({
       kind: "human_first",
       bucket: 1,
       priorityRank: 2,
       createdAt: "2026-12-11 03:00:00",
       fifoId: 99,
+    });
+    const encodedHumanBucket2 = encodeInboxCursor({
+      kind: "human_first",
+      bucket: 2,
+      priorityRank: 1,
+      createdAt: "2026-12-11 03:00:00",
+      fifoId: 105,
+    });
+    expect(decodeInboxCursor(encodedHumanBucket2)).toEqual({
+      kind: "human_first",
+      bucket: 2,
+      priorityRank: 1,
+      createdAt: "2026-12-11 03:00:00",
+      fifoId: 105,
     });
 
     const b64 = (v: unknown) => Buffer.from(JSON.stringify(v), "utf8").toString("base64url");
     expect(decodeInboxCursor("")).toBeNull();
     expect(decodeInboxCursor("not-valid-base64!")).toBeNull();
     expect(decodeInboxCursor("a".repeat(600))).toBeNull();
+    // Legacy v1/v2 pre-#6773 cursors are rejected loudly so callers restart under work-first ordering.
+    expect(decodeInboxCursor(b64([1, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([2, 0, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
     expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION + 1, 0, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
-    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 0, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 2, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
     expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
-    expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION, 2, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION, 3, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
     expect(decodeInboxCursor(b64([INBOX_HUMAN_CURSOR_VERSION, -1, 1, "2026-12-11 03:00:00", 1]))).toBeNull();
-    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 3, "2026-12-11 03:00:00", 1]))).toBeNull();
-    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 1, "", 1]))).toBeNull();
-    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 1, "2026-12-11 03:00:00", 0]))).toBeNull();
-    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 1, "2026-12-11 03:00:00", -5]))).toBeNull();
-    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 1, "2026-12-11 03:00:00", 1.5]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 0, 3, "2026-12-11 03:00:00", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 0, 1, "", 1]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 0, 1, "2026-12-11 03:00:00", 0]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 0, 1, "2026-12-11 03:00:00", -5]))).toBeNull();
+    expect(decodeInboxCursor(b64([INBOX_CURSOR_VERSION, 0, 1, "2026-12-11 03:00:00", 1.5]))).toBeNull();
     expect(decodeInboxCursor(b64({ priorityRank: 1 }))).toBeNull();
   });
 });
