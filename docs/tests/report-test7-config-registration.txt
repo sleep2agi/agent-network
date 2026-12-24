@@ -1,0 +1,51 @@
+# Registration Report: tests/test7-config (#6482, Refs #1532)
+Date: 2026-12-24 UTC
+PR: https://github.com/sleep2agi/agent-network/pull/4519
+Base: origin/main @ c5bfb9e2c
+PR Head (verified in full-qa): 30dd6bdbf4f56f2260e88f1977d8af400efff919
+Orphan Baseline Ratchet: docs/test-suite-orphan-baseline.txt 40 -> 39 (zero new exemptions, zero product edits)
+
+## Remote Offline Docker Verification (--network none)
+- Workflow: anet QA (v0)
+- Run ID: 51496746847
+- Job ID: 159145526316 ("config and token priority chain e2e (Docker)")
+- Result: completed / success (`Results: 22 passed, 0 failed`, 7s container runtime)
+- Container command: `docker run --rm --init --network none anet-qa-test7-config`
+- Verified binding:
+  - `source_commit=15907b5c0dc06e4d87d31f4239c347f22a10d0ff` (PR merge commit)
+  - `runsh_blob=64bbf90d8ee9f2b282e509117e8bd7ab472795dc`
+- Executed assertions (22/22 PASS, 0 relaxed):
+  1. `hub fallback to global` (`http://global-host:9200` when node config omits `hub`)
+  2. `project hub overrides global` (`http://proj:9200` overrides global `hub`)
+  3. `COMMHUB_URL env overrides project` (`http://env:9200`)
+  4. `RUNTIME env overrides config` (`claude-agent-sdk`)
+  5. `MODEL env overrides config` (`env-model`)
+  6. `CLI --hub overrides env` (`http://cli:9200`)
+  7. `CLI --runtime overrides env` (`claude-agent-sdk`)
+  8. `CLI --model overrides env` (`cli-model`)
+  9. `node config token logged as (auth)`
+  10. `COMMHUB_TOKEN env override warned & ignored when node token is set`
+  11. `wire auth: node token won over global and COMMHUB_TOKEN env` (loopback HTTP/1.1 `Authorization` recorder observed `Bearer ntok_proj_tok`, never `utok_env_hijack`)
+  12. `wire auth: global token fallback used when node token absent` (observed `Bearer ntok_global_tok`)
+  13. `wire auth: COMMHUB_TOKEN env fallback used when node and global tokens absent` (observed `Bearer ntok_env_tok`)
+  14. `CLI --alias overrides COMMHUB_ALIAS env` (`cli-alias`)
+  15. `#203 alias mismatch fails closed (rc=2)`
+  16. `default runtime = claude (claude-agent-sdk)`
+  17. `default hub = http://127.0.0.1:9200`
+  18. `default auth strictly reports (no auth!)` (tightened from historical fake-green `|| pass`)
+  19. `anet node create refuses fake/unauthenticated global token (rc!=0, no file created)` (tightened from historical fake-green `|| pass`)
+  20. `anet node create mints distinct ntok_ (0600) instead of copying global utok_` (against real isolated Hub)
+  21. `mutation 1: reversing hub priority lets project override CLI (turns CLI priority assertion red)` (`agent-node/src/cli.ts` `COMMHUB_URL` precedence reversed on isolated copy)
+  22. `mutation 2: restoring env-first token priority leaks utok_env_hijack on wire (turns token security assertion red)` (`agent-node/src/cli.ts` `AUTH_TOKEN` precedence reversed on isolated copy)
+
+## Local Verification, Tamper Checks & Repository Gates
+- Local ephemeral-port dry run: `Results: 22 passed, 0 failed`
+- `verify-l1-source.sh` tamper check (invalid `SOURCE_COMMIT="not-a-sha"`): refused (`rc=1`)
+- `verify-l1-source.sh` tamper check (mismatched `RUNSH_BLOB="0000...0000"`): refused (`rc=1`)
+- `scripts/check-mutation-pins.py --list`: both `sed` mutation anchors statically resolved (`2/2` matched, `0` unchecked) against `agent-node/src/cli.ts`
+- Repository gates passed: `check-test-suite-registration.py` (`selftest 11/11`, `orphans=39 baseline=39 new=0`), `ci-docs-only.py` (`selftest 45/45`, `verify ok: 39 个可跳 job、3 个矩阵 job`), `check-workflow-structure.py`, `check-qa-paths-symmetry.py`, `check-qa-trigger-coverage.py`, `check-l1-paths-sync.py`, `check-l1-sha-binding.py`, `check-base-image-pin.py`, `check-bun-install-pin.py`, `check-home-path-baseline.py`, `check-no-live-tokens.py`, `check-no-memory-slugs.py`, `check-action-pins.py`, `check-shell-rc-capture.py`, `check-jq-default-operator.py`, `check-doc-symbol-anchors.py`, `check-docs-integrity.py`.
+
+## Hardening Summary
+- `tests/test7-config/Dockerfile`: replaced unpinned `oven/bun:1` + host prebuilt `dist/` + unpinned `bun install` with pinned `oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4` + `node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e`, `bun install --frozen-lockfile --ignore-scripts`, self-contained local `bun run build && npm pack && npm install -g --ignore-scripts` for `agent-node` and `agent-network`, and bound `SOURCE_COMMIT` + `RUNSH_BLOB`.
+- `tests/test7-config/run.sh`: wired `tests/lib/verify-l1-source.sh`, scrubbed inherited `COMMHUB_*`/`ANET_HUB_URL`/`RUNTIME`/`MODEL`/`ALIAS`/`ANET_ALLOW_ALIAS_MISMATCH`, isolated `HOME`/workspace via `mktemp -d` with rc-preserving `EXIT` cleanup, eliminated historical fake-green `|| pass` lines in Sections 7 & 8, added wire-level loopback `Authorization` header recorder and `#203` alias mismatch fail-closed check, and added 2 statically pinned live mutations.
+- `.github/workflows/qa.yml` & `.github/scripts/ci-docs-only.py`: wired `qa-test7-config` (`--init --network none`, `pull_request.paths` + `SKIPPABLE_JOBS`).

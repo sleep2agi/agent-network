@@ -100,6 +100,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test292-e2e-contract-drift": {"test292-e2e-contract-drift"},
     "qa-test292-e2e-residual-fixtures": {"test292-e2e-residual-fixtures"},
     "qa-test14-agent-node": {"test14-agent-node"},
+    "qa-test7-config": {"test7-config"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
     "qa-create-node-timeout-ms": {"qa-create-node-timeout-ms"},
     "qa-runtime-readiness": {"qa-runtime-readiness"},
