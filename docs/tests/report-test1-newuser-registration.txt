@@ -1,0 +1,70 @@
+# Registration Report: tests/test1-newuser (#6482, Refs #1532)
+Date: 2026-12-24 UTC
+PR: https://github.com/sleep2agi/agent-network/pull/4520
+Base: origin/main @ b471334ca
+PR Head (verified in full-qa): f0b452a8be8aee8230d11ff1a96912df38f8e0a5
+Orphan Baseline Ratchet: docs/test-suite-orphan-baseline.txt 39 -> 38 (zero new exemptions, zero product edits)
+
+## Remote Offline Docker Verification (--network none)
+- Workflow: anet QA (v0)
+- Run ID: 51501883596
+- Job ID: 159162340269 ("New user onboarding, first-network isolation and password rotation (Docker)")
+- Result: completed / success (`Test 1 Result: 41 passed, 0 failed`, 6s container runtime)
+- Container command: `docker run --rm --init --network none anet-qa-test1-newuser`
+- Verified binding:
+  - `source_commit=c48312d907e452d4380011c22f2ada2a6fbd6421` (PR merge commit)
+  - `runsh_blob=0ee75c12e5c06e3308d0a1a94337153eebab8f72`
+- Executed assertions (41/41 PASS, 0 relaxed):
+  1. `server started (ok=true)` (isolated Hub, ephemeral SQLite DB, deterministic `/health` poll)
+  2. `v3 auth enabled`
+  3. `multi network enabled`
+  4. `unauthenticated /api/networks rejected with 401`
+  5. `legacy master-token rejected on /api/networks with 401`
+  6. `register first user succeeded` (`POST /api/auth/register`)
+  7. `first user is admin` (`user.role == "admin"`)
+  8. `first user received utok_`
+  9. `duplicate username rejected with 400`
+  10. `auto-created network named after owner (member_role=owner)`
+  11. `network_id present` (`net_*`)
+  12. `wrong password login rejected with 401`
+  13. `login succeeded`
+  14. `login strictly returns utok_` (tightened from historical fake-green `|| pass`)
+  15. `auth/me returned newuser profile (credential.kind=user)`
+  16. `networks list in profile includes first network`
+  17. `unauthenticated /api/license rejected (HTTP 401)`
+  18. `authenticated /api/license returns 404 (no license concept)`
+  19. `node token created for test-bot (ntok_)`
+  20. `ntok_ rejected on human-only POST /api/auth/node-token (HTTP 403)`
+  21. `ntok_ rejected on human-only POST /api/auth/password (HTTP 403)`
+  22. `MCP report_status succeeded` (parsed SSE inner JSON)
+  23. `MCP send_task rejects ntok_ spoofing from_session=user (from_session_identity_mismatch)`
+  24. `MCP send_task via user utok_ succeeded`
+  25. `MCP get_inbox returned delivered task`
+  26. `GET /api/status lists test-bot`
+  27. `GET /api/tasks lists delivered task`
+  28. `GET /api/stats succeeded`
+  29. `second user rejects weak password (HTTP 400)`
+  30. `second user registered with role=user (NOT admin)`
+  31. `second user received distinct isolated network`
+  32. `second user cannot see first user network in /api/networks`
+  33. `second user rejected on first user network GET /api/tasks (HTTP 403)`
+  34. `second user node token isolated from first user test-bot inbox`
+  35. `change password rejects wrong old_password (HTTP 400)`
+  36. `change password succeeded and issued rotated utok_`
+  37. `old utok_ revoked immediately after password change (HTTP 401)`
+  38. `login with old password rejected (HTTP 401)`
+  39. `login with new password succeeded and returned utok_`
+  40. `mutation 1: breaking isFirstUser promoted second user to admin (turns role=user assertion red)` (`server/src/auth.ts` `isFirstUser` guard forced `true` on isolated copy)
+  41. `mutation 2: skipping revokeToken left old utok_ valid with HTTP 200 (turns 401 revocation assertion red)` (`server/src/server.ts` post-password-change `revokeToken` removed on isolated copy)
+
+## Local Verification, Tamper Checks & Repository Gates
+- Local ephemeral-port dry run: `Test 1 Result: 41 passed, 0 failed`
+- `verify-l1-source.sh` tamper check (invalid `SOURCE_COMMIT="not-a-sha"`): refused (`rc=1`)
+- `verify-l1-source.sh` tamper check (mismatched `RUNSH_BLOB="0000...0000"`): refused (`rc=1`)
+- `scripts/check-mutation-pins.py --list`: both `sed` mutation anchors statically resolved (`2/2` matched, `0` unchecked) against `server/src/auth.ts` and `server/src/server.ts`
+- Repository gates passed: `check-test-suite-registration.py` (`selftest 11/11`, `orphans=38 baseline=38 new=0`), `ci-docs-only.py` (`selftest 45/45`, `verify ok: 40 个可跳 job、3 个矩阵 job`), `check-workflow-structure.py`, `check-qa-paths-symmetry.py`, `check-qa-trigger-coverage.py`, `check-l1-paths-sync.py`, `check-l1-sha-binding.py`, `check-base-image-pin.py`, `check-bun-install-pin.py`, `check-home-path-baseline.py`, `check-no-live-tokens.py`, `check-no-memory-slugs.py`, `check-action-pins.py`, `check-shell-rc-capture.py`, `check-jq-default-operator.py`, `check-doc-symbol-anchors.py`, `check-docs-integrity.py`.
+
+## Hardening Summary
+- `tests/test1-newuser/Dockerfile`: upgraded unpinned `oven/bun:1` + unpinned `bun install` to pinned `oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4`, `bun install --frozen-lockfile --ignore-scripts`, and bound `SOURCE_COMMIT` + `RUNSH_BLOB`.
+- `tests/test1-newuser/run.sh`: wired `tests/lib/verify-l1-source.sh`, scrubbed inherited `COMMHUB_*`/`ANET_HUB_URL`, isolated `HOME` & SQLite DB via `mktemp -d` with rc-preserving `EXIT` cleanup, removed historical fake-green `|| pass` login fallback, expanded strict onboarding/permission-isolation/password-rotation assertions (41 total), and added 2 statically pinned live mutations.
+- `.github/workflows/qa.yml` & `.github/scripts/ci-docs-only.py`: wired `qa-test1-newuser` (`--init --network none`, `pull_request.paths` + `SKIPPABLE_JOBS`).
