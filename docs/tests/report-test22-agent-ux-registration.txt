@@ -1,0 +1,51 @@
+# Registration Report — tests/test22-agent-ux (#6482, Refs #1532)
+Date 2026-12-25 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4574
+Base 82b9dc516dc8be4ef1f12b8b2b0b2cebdc073d5e
+PR head verified in full-qa db2f2749d25ff6219453dd9f61c69b33a93f53f3
+Test merge commit 73abd3b0277a7d5b69f4715b9915044e084f9f72
+Runsh blob 6d4fd61c1a252ed9cc073d215a54efff0c0f2e21 (unchanged in final head)
+Target full-qa run https://github.com/sleep2agi/agent-network/actions/runs/51700586190
+Target full-qa job https://github.com/sleep2agi/agent-network/actions/runs/51700586190/job/159820915874
+Orphan baseline in docs/test-suite-orphan-baseline.txt  5 -> 4
+
+Only test22-agent-ux left the orphan baseline. The QA job (`qa-test22-agent-ux`), path trigger (`tests/test22-agent-ux/**`) and docs-only classifier (`SKIPPABLE_JOBS["qa-test22-agent-ux"]`) name the same suite. Product business code, release manifests, shared helpers and `scripts/test-inventory-baseline.json` are untouched.
+
+## Scope and hardening
+- Upgraded `tests/test22-agent-ux/Dockerfile` to pinned multi-stage base images (`oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4` + `node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e`) with `bun install --frozen-lockfile --ignore-scripts`, `SOURCE_COMMIT` + `RUNSH_BLOB` build-arg binding, and zero legacy `COMMHUB_AUTH_TOKEN=test-auth-token`.
+- Executed in isolated read-only non-root Docker (`--rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777`) with `verify-l1-source.sh`, `safe-rm.sh`, `umask 077`, scrubbed `env -i`, ephemeral loopback Hub port and isolated temp SQLite DB + `HOME`.
+- Preserved all original `agent-node` & `anet` UX/lifecycle assertions (`A1–A5`, `B6–B9`, `C10–C12`) against current V3 `utok_`/`ntok_` auth and added explicit security gates: plaintext `ntok_` masking on `anet node start`, `utok_` SSE credential rejection (`B6b`), and `#516` plaintext `utok_` masking/redaction in `anet config` and `anet config json`.
+
+## Target job checks (19/19 PASS)
+- PASS setup real Hub healthy
+- PASS setup V3 user registered with utok_ and net_
+- PASS setup node token minted with ntok_
+- PASS setup anet node create bot-a minted ntok_ config
+- PASS A1 agent-node --help prints usage and --alias
+- PASS A2 agent-node -v matches semver and package.json
+- PASS A3 agent-node startup logs user uxuser and network
+- PASS A4 agent-node without token logs friendly login warning
+- PASS A5 agent-node unreachable hub logs visible error
+- PASS B6 anet node start bot-a prints session, masked token, and writes live pid
+- PASS B6 anet node start masks plaintext ntok_ in stdout
+- PASS B6b anet node start refuses utok_ token with SSE ntok_ error
+- PASS B7 anet node start missing-bot fails with clear not-found error
+- PASS B8 anet node stop bot-a terminates live process cleanly
+- PASS B9 anet logs bot-a displays real startup log content
+- PASS C10 anet demo lists available demos including debate and pr-review
+- PASS C11 anet demo unknown fails cleanly with guidance
+- PASS C12 anet config shows summary and masks plaintext utok_
+- PASS C12 anet config json redacts plaintext utok_
+
+## Live mutations (3/3 WITNESSED-RED)
+- WITNESSED-RED: M1 - suppressing no-token warning in agent-node/src/cli.ts caught by A4 (restored PASS)
+- WITNESSED-RED: M2 - removing utok_/atok_ SSE token gate in agent-network/bin/cli.ts caught by B6b (restored PASS)
+- WITNESSED-RED: M3 - removing #516 token masking in anet config caught by C12 (restored PASS)
+
+Every mutation applies a unique single-line edit in the writable temporary source copy, verifies the exact expected failure message, restores exact bytes (`cmp -s`), re-verifies the probe green, and is followed by a full restored replay (`cmp positive.log restored.log` byte-identical).
+
+## Verification summary
+- Remote Docker job `159820915874` (run `51700586190`) completed `success` (`Bun 1.3.14, Node v22.22.2`, `RESULT: PASS (19 checks, 3/3 mutations, restored green)`).
+- `full-qa` label removed and redundant queued fanout run `51700586190` cancelled after target job success; only this report file was added after the verified test merge.
+- Registration selftests passed `11/11`: `suites=383 registered=357 exempt=22 orphans=4 baseline=4 new=0`.
+- Classifier selftests passed `45/45`; `verify` passed (`71` skippable jobs, `3` matrix jobs); SHA binding `l1=92 bound=92 unbound=0`; `check-test-inventory.py` unchanged (`10947/10947`).
