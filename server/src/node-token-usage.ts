@@ -100,18 +100,18 @@ export function reportTokenUsage(input: TokenUsageInput): { ok: true; hour: stri
   if (!norm) return { ok: false, error: 'invalid_token_usage' };
   db.run(
     `INSERT INTO node_token_usage(network_id, node_id, hour, model, input_tokens, output_tokens, cache_read_tokens, turns, cost_usd, updated_at)
-     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE(?8, 0), COALESCE(?9, 0), datetime('now'))
+     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
      ON CONFLICT(network_id, node_id, hour, model) DO UPDATE SET
-       input_tokens  = input_tokens  + excluded.input_tokens,
-       output_tokens = output_tokens + excluded.output_tokens,
-       cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
-       turns         = COALESCE(turns, 0)         + COALESCE(excluded.turns, 0),
-       cost_usd      = COALESCE(cost_usd, 0)      + COALESCE(excluded.cost_usd, 0),
+       input_tokens  = node_token_usage.input_tokens  + excluded.input_tokens,
+       output_tokens = node_token_usage.output_tokens + excluded.output_tokens,
+       cache_read_tokens = node_token_usage.cache_read_tokens + excluded.cache_read_tokens,
+       turns         = COALESCE(node_token_usage.turns, 0)         + COALESCE(excluded.turns, 0),
+       cost_usd      = COALESCE(node_token_usage.cost_usd, 0)      + COALESCE(excluded.cost_usd, 0),
        updated_at    = datetime('now')`,
     // turns / cost_usd 这里存 0 = 「没有这一项」。**存储层不区分「0 轮」与「没报轮数」**，
     // 这是已知偏差（见文件头「已知边界」）；要区分得加一列 has_turns，成本不值。
     [input.networkId, input.nodeId, norm.hour, norm.model, norm.inputTokens, norm.outputTokens,
-      norm.cacheReadTokens, norm.turns, norm.costUsd],
+      norm.cacheReadTokens, norm.turns ?? 0, norm.costUsd ?? 0],
   );
   return { ok: true, hour: norm.hour, model: norm.model };
 }
@@ -559,11 +559,11 @@ export function readTokenUsage(
   if (scopeFilter.empty) return [];
   const rows = db.all<{
     node_id: string; alias: string | null;
-    input_tokens: number; output_tokens: number;
+    input_tokens: number | string; output_tokens: number | string;
     // #3950 —— SELECT 里已经有 SUM(cache_read_tokens)，类型漏了它时
     // `r.cache_read_tokens` 在 TS 上是错的，而运行期是 undefined ⇒ totals 变成 NaN。
-    cache_read_tokens: number | null;
-    turns: number; cost_usd: number; models: number;
+    cache_read_tokens: number | string | null;
+    turns: number | string; cost_usd: number | string; models: number | string;
     first_hour: string | null; last_hour: string | null;
   }>(
     // Several sessions can refer to one node. Look up the latest fallback alias
@@ -586,15 +586,26 @@ export function readTokenUsage(
        FROM node_token_usage u
        LEFT JOIN nodes n ON n.node_id = u.node_id AND n.network_id = u.network_id
       WHERE u.network_id = ?1 AND u.hour >= ?2${scopeFilter.clause}
-      GROUP BY u.node_id
+      GROUP BY u.network_id, u.node_id, n.alias
       ORDER BY (SUM(u.input_tokens) + SUM(u.output_tokens)) DESC`,
     ...params,
   );
-  return rows.map((r) => ({
-    ...r,
-    cache_read_tokens: r.cache_read_tokens ?? 0,
-    total_tokens: (r.input_tokens ?? 0) + (r.output_tokens ?? 0),
-  }));
+  // PostgreSQL can return SUM(bigint) as a decimal string. Normalize at the
+  // adapter boundary before adding the counters for each node and network.
+  return rows.map((r) => {
+    const input = Number(r.input_tokens ?? 0);
+    const output = Number(r.output_tokens ?? 0);
+    return {
+      ...r,
+      input_tokens: input,
+      output_tokens: output,
+      cache_read_tokens: Number(r.cache_read_tokens ?? 0),
+      turns: Number(r.turns ?? 0),
+      cost_usd: Number(r.cost_usd ?? 0),
+      models: Number(r.models),
+      total_tokens: input + output,
+    };
+  });
 }
 
 /** 记账表与读账口径都只认这几个列 —— 形状就是「不收内容」的保证。 */
