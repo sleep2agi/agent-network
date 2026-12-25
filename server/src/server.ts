@@ -9813,7 +9813,7 @@ return Bun.serve({
     if (nodeConfigMatch && req.method === "GET") {
       const nodeId = decodeURIComponent(nodeConfigMatch[1] ?? "");
       const params: any[] = [nodeId];
-      let sql = "SELECT node_id, alias, network_id, department_id, owner_user_id, config_revision, config_snapshot FROM nodes WHERE node_id = ?1";
+      let sql = "SELECT node_id, alias, network_id, department_id, owner_user_id, runtime, config_revision, config_snapshot FROM nodes WHERE node_id = ?1";
       sql = addNetworkScope(sql, params, restScope);
       sql += " LIMIT 1";
       const node = db.get<any>(sql, ...params);
@@ -9867,6 +9867,7 @@ return Bun.serve({
         alias: node.alias,
         network_id: node.network_id,
         config_revision: node.config_revision || 0,
+        ...(!hideConfigModel && typeof node.runtime === "string" ? { runtime: node.runtime } : {}),
         model: hideConfigModel ? null : (snapshot.model ?? null),
         ...(!hideConfigModel && typeof snapshot.model_effective === "string" ? { model_effective: snapshot.model_effective } : {}),
         ...(!hideConfigModel && Object.prototype.hasOwnProperty.call(snapshot, "modelVariant") ? { modelVariant: snapshot.modelVariant } : {}),

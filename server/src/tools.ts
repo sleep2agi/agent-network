@@ -1249,6 +1249,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // ⚠️ 不要复用 `anet_version`：那是节点自身配置里的静态占位值，含义不同、还有别的代码在读。
         launched_by_cli_version: z.string().max(64).optional().catch(undefined),
         config_update_capable: z.boolean().optional(),
+        restart_supervised: z.boolean().optional().catch(undefined),
+        systemd_supervision: z.enum(["supervised", "not_supervised", "unknown"]).optional().catch(undefined),
         peer_reply_inbox_capable: z.literal(true).optional(),
         side_thread_capability: z.object({
           supported: z.boolean(),
@@ -5167,6 +5169,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
       const ackedAt = Date.now();
       if (status === "applied") {
+        // Only a fresh heartbeat can confirm the live parallel slot count.
+        let patch: { flags?: { experimentalMultiSession?: unknown } } | null;
+        try { patch = JSON.parse(update.patch_json); } catch { patch = null; }
+        if (!patch || patch.flags?.experimentalMultiSession !== undefined) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({
+            ok: false, error: "config_snapshot_required",
+          }) }] };
+        }
         // Promote the node's config_revision to the new revision, atomically.
         const nextRev = (typeof newRev === "number" && newRev > 0) ? newRev : ((db.get<{ config_revision: number }>("SELECT config_revision FROM nodes WHERE node_id = ?1", node.node_id)?.config_revision || 0) + 1);
         db.run(

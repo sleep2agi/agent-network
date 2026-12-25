@@ -72,6 +72,11 @@ describe("parallel sessions on the configuration wire", () => {
     expect(await update(revision)).toMatchObject({ ok: false, reason: "upgrade_required" });
     await pulse({ multi_session: off, config_update_capable: false });
     expect(await update(revision)).toMatchObject({ ok: false, reason: "unsupervised" });
+    await pulse({ multi_session: off, systemd_supervision: "not_supervised" });
+    expect(await update(revision)).toMatchObject({ ok: false, reason: "unsupervised" });
+    await pulse({ multi_session: off, restart_supervised: undefined });
+    expect((await read()).multi_session.supervised).toBe(false);
+    expect(await update(revision)).toMatchObject({ ok: false, reason: "unsupervised" });
     await pulse({ multi_session: { ...off, blocked: "workspace" } });
     expect(await update(revision)).toMatchObject({ ok: false, reason: "workspace" });
     await pulse({ multi_session: off });
@@ -80,12 +85,16 @@ describe("parallel sessions on the configuration wire", () => {
     expect(nodeUpdate.ok).toBe(false);
     const request = await update(revision);
     expect(request).toMatchObject({ ok: true, apply_mode: "restart" });
+    expect(await rpc("ack_config_update", { update_id: request.update_id, status: "applied", new_revision: revision + 10 }))
+      .toMatchObject({ ok: false, error: "config_snapshot_required" });
+    expect((await read()).config_revision).toBe(revision);
     expect((await rpc("ack_config_update", { update_id: request.update_id, status: "restarting" })).ok).toBe(true);
     await pulse({ flags, multi_session: { ...active, max_slots: 2 } });
     expect((await read()).config_revision).toBe(revision);
     await pulse({ flags, multi_session: { ...active, waiting: 1, prompt: "private",
       slots: [{ slot: 2, task_ref: "0123456789abcdef", phase: "running", taskId: "private", summary: "private" }] } });
     const cfg = await read();
+    expect(cfg.runtime).toContain("antigravity");
     expect(cfg.config_revision).toBe(revision + 1);
     expect(cfg.multi_session).toEqual({ ...active, can_manage: true, supervised: true, waiting: 1, slots: [{ slot: 2, task_ref: "0123456789abcdef", phase: "running" }] });
     expect(cfg.last_update.status).toBe("applied");

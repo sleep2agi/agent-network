@@ -41,6 +41,6 @@ export function sessionControlApplied(input: unknown, report: unknown) {
 }
 
 export function parallelSupervisorReady(snapshot: Record<string, unknown>): boolean {
-  return snapshot.config_update_capable === true && snapshot.restart_supervised !== false
+  return snapshot.config_update_capable === true && snapshot.restart_supervised === true
     && snapshot.systemd_supervision !== "not_supervised";
 }
