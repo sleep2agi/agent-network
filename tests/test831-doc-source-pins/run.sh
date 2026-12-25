@@ -322,7 +322,9 @@ broken=$(printf '%s' "$out" | sed -nE 's/^broken_pins=([0-9]+)$/\1/p')
 # 2026-12-20 #6533 新增交互式模拟点击教学 6 个文件(docs/{,en/}tour.md、InteractiveTourPage.vue、
 # tour/{TourActConvert.vue,TourStage.vue,tourData.ts})，均不含 #L 源码行号锚点:142 + 6 = 148，
 # uniq 仍 3、occ 仍 12、broken_pins 仍 0。
-[[ "$files" -eq 148 ]] || fail "预期扫 148 个文档文件(= git ls-files 的结果),实际 $files"
+# 首页新增 HomeRouting.vue。按 SCANNED_SUFFIXES 核对 Git 清单，148 → 149。
+# 组件只绘制设备和连线，没有新增源码行号引用，唯一 pin 和出现次数仍为 3 和 12。
+[[ "$files" -eq 149 ]] || fail "预期扫 149 个文档文件(= git ls-files 的结果),实际 $files"
 # #2097: dashboard.md 中英两处 logAudit 行号链接改为文件 + 函数定位。
 # 同一个 db.ts pin 减 1，两处引用减 2；没有减少扫描文件或放宽基线。
 # 登录会话 PR:api/rest.md 中英两处 `auth.ts:209-199`(#L209)行号链接改为 `auth.ts login()` 函数定位 ——
