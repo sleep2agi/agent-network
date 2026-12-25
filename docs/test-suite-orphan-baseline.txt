@@ -16,5 +16,4 @@ test21-quickstart-ux
 test22-agent-ux
 test28-pr-review-room
 test384-opencode-local-package-e2e
-test466-codex-copresence-p3
 test-rename-identity

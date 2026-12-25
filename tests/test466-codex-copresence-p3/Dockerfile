@@ -1,42 +1,42 @@
-# test466 — real Codex co-presence identity teardown E2E.
-FROM node:22-bookworm-slim
-
+# Real Codex app-server and remote TUI. Build the exact local bridge once.
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS bun
+FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates curl jq procps tmux util-linux unzip \
-    && rm -rf /var/lib/apt/lists/*
+      bash ca-certificates curl jq procps python3 tmux util-linux && \
+    rm -rf /var/lib/apt/lists/* && \
+    ln -s /usr/local/bin/bun /usr/local/bin/bunx && \
+    npm install -g --no-audit --no-fund @openai/codex@0.147.0 && \
+    test "$(codex --version)" = "codex-cli 0.147.0"
 
-RUN curl -fsSL https://bun.sh/install | bash
-ENV PATH="/root/.bun/bin:${PATH}"
+WORKDIR /workspace
+COPY server/package.json server/package-lock.json ./server/
+RUN cd server && bun install --frozen-lockfile --ignore-scripts
+COPY agent-network/package.json agent-network/package-lock.json ./agent-network/
+RUN cd agent-network && bun install --frozen-lockfile --ignore-scripts
+COPY agent-node/package.json agent-node/package-lock.json ./agent-node/
+RUN cd agent-node && bun install --frozen-lockfile --ignore-scripts
+COPY contracts ./contracts
+COPY server/src ./server/src
+COPY agent-node/tsconfig.json ./agent-node/
+COPY agent-node/src ./agent-node/src
+# The package identity gate checks the path, version, executable and ancestors.
+ENV ANET_AGENT_NODE_BIN=/opt/test466/node_modules/@sleep2agi/agent-node/dist/cli.js
+RUN cd agent-node && bun run build && \
+    pkg=/opt/test466/node_modules/@sleep2agi/agent-node && \
+    mkdir -p "$pkg" && cp -R package.json dist "$pkg/" && \
+    ln -s /workspace/agent-node/node_modules "$pkg/node_modules" && \
+    chmod 755 "$ANET_AGENT_NODE_BIN" && ln -s "$ANET_AGENT_NODE_BIN" /usr/local/bin/agent-node
 
-# Pin the real vendor binary.  The test wrapper below only adds a detached
-# marker-bearing child; every app-server/TUI protocol operation is performed
-# by this installed Codex binary.
-RUN npm install -g --no-audit --no-fund @openai/codex@0.147.0
+COPY agent-network/tsconfig.json ./agent-network/
+COPY agent-network/bin ./agent-network/bin
+COPY agent-network/src ./agent-network/src
+COPY tests/lib ./tests/lib
+COPY tests/test466-codex-copresence-p3 ./tests/test466-codex-copresence-p3
+RUN install -m 0755 tests/test466-codex-copresence-p3/anet-local /usr/local/bin/anet && \
+    chmod 755 tests/test466-codex-copresence-p3/codex-marker-wrapper
 
-WORKDIR /app
-
-COPY contracts /app/contracts
-COPY server/package.json /app/server/package.json
-COPY agent-network/package.json agent-network/package-lock.json /app/agent-network/
-COPY agent-node/package.json /app/agent-node/package.json
-RUN cd /app/server && bun install --silent
-# node-pty is unrelated to the tmux-managed co-presence path under test.
-# Keep its native postinstall out of this image, as the other CLI E2E suites do.
-RUN cd /app/agent-network && bun install --silent --ignore-scripts
-RUN cd /app/agent-node && bun install --silent --ignore-scripts
-
-COPY server /app/server
-COPY agent-network /app/agent-network
-COPY agent-node /app/agent-node
-COPY tests/lib /app/tests/lib
-ARG TEST466_SOURCE_COMMIT=unknown
-ENV TEST466_SOURCE_COMMIT=${TEST466_SOURCE_COMMIT}
-COPY tests/test466-codex-copresence-p3 /app/tests/test466-codex-copresence-p3
-RUN install -m 0755 /app/tests/test466-codex-copresence-p3/anet-local /usr/local/bin/anet \
-    && install -m 0755 /app/tests/test466-codex-copresence-p3/agent-node-local /usr/local/bin/agent-node \
-    && chmod +x /app/tests/test466-codex-copresence-p3/run.sh \
-               /app/tests/test466-codex-copresence-p3/mutations.sh \
-               /app/tests/test466-codex-copresence-p3/codex-marker-wrapper
-
-ENV REPO=/app
-CMD ["/app/tests/test466-codex-copresence-p3/run.sh"]
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
+ENTRYPOINT ["bash", "/workspace/tests/test466-codex-copresence-p3/run.sh"]
