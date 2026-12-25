@@ -41,11 +41,12 @@ describe("#3952 节点 Token 审计", () => {
   test("① 同一小时同一 model 报两次 ⇒ 累加", () => {
     cleanup();
     const hour = '2026-11-05T10';
-    expect(reportTokenUsage({ networkId: net, nodeId: nodeA, hour, model: 'deepseek/flash', inputTokens: 100, outputTokens: 20 }).ok).toBe(true);
+    expect(reportTokenUsage({ networkId: net, nodeId: nodeA, hour, model: 'deepseek/flash', inputTokens: 100, outputTokens: 20, costUsd: 0.08 }).ok).toBe(true);
     expect(reportTokenUsage({ networkId: net, nodeId: nodeA, hour, model: 'deepseek/flash', inputTokens: 50, outputTokens: 10 }).ok).toBe(true);
-    const row = db.get<any>('SELECT input_tokens, output_tokens FROM node_token_usage WHERE network_id=?1 AND node_id=?2 AND hour=?3', net, nodeA, hour);
+    const row = db.get<any>('SELECT input_tokens, output_tokens, cost_usd FROM node_token_usage WHERE network_id=?1 AND node_id=?2 AND hour=?3', net, nodeA, hour);
     expect(row.input_tokens).toBe(150);
     expect(row.output_tokens).toBe(30);
+    expect(row.cost_usd).toBeCloseTo(0.08, 6);
   });
 
   test("② 读账按节点聚合、按 total 降序", () => {
@@ -100,7 +101,9 @@ describe("#3952 节点 Token 审计", () => {
   test("④ 形状：表里没有任何内容列（prompt / message / credential 一律不存在）", () => {
     const shape = [...NODE_TOKEN_USAGE_COLUMNS].join(",");
     expect(shape).not.toMatch(/prompt|message|content|credential|secret|token_value/i);
-    const cols = db.all<{ name: string }>("PRAGMA table_info(node_token_usage)").map((c) => c.name);
+    const cols = db.all<{ name: string }>(db.dialect === "postgres"
+      ? "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'node_token_usage'"
+      : "PRAGMA table_info(node_token_usage)").map((c) => c.name);
     expect(cols.sort()).toEqual([...NODE_TOKEN_USAGE_COLUMNS].sort());
   });
 
