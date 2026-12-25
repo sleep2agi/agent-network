@@ -1992,6 +1992,8 @@ export interface StudioVerificationReport {
 }
 
 export interface StudioTaskRequest {
+  /** Attachments / explicit /main requests stay on the persistent session even after queuing. */
+  primaryOnly?: boolean;
   taskId: string;
   inboxId?: string;
   /** Per-delivery execution token correlating exact `UserStoppedTurn` receipt for internal owner-steer handoff. */
@@ -2051,6 +2053,8 @@ export interface StudioTaskOutcome {
 }
 
 export interface MultiSessionStudioOptions {
+  /** A new message is an independent job, never an implicit request to cancel the owner. */
+  independentTasks?: boolean;
   nodeAlias: string;
   nodeId?: string | null;
   networkId?: () => string;
@@ -2650,6 +2654,13 @@ export class MultiSessionStudio {
       meta,
     });
 
+    const consult = isReadOnlyConsultTask({ text: req.text, readOnly: req.readOnly, meta });
+    const independent = this.opts.independentTasks === true;
+    // Secondary jobs write to independent worktrees. Keep explicit scope, wildcard and
+    // target branch exclusions. Consultations never acquire write permission.
+    if (independent && !hasExplicitScopeOrBranch) {
+      locks.scopes = ["delivery-" + createHash("sha256").update(req.taskId).digest("hex").slice(0, 24)];
+    }
     // ── Lane 1: Verified Node Owner Active-Turn Steer (P0-2) ──
     // ONLY when:
     //  1) Hub-verified node owner,
@@ -2661,6 +2672,7 @@ export class MultiSessionStudio {
     if (
       verifiedOwner &&
       this.activePrimarySteerTarget &&
+      (!independent || (!consult && meta?.target_task_id === this.activePrimarySteerTarget.taskId && meta?.steer === true)) &&
       this.opts.steerActivePrimary &&
       !this.claimedSteerSuccessors.has(this.activePrimarySteerTarget.deliveryId) &&
       this.activeSteerLocks.size === 0
@@ -2912,12 +2924,12 @@ export class MultiSessionStudio {
     if (progressTargetId && this.opts.lookupHubTask && this.opts.nodeId && this.opts.networkId) {
       return this.executeScopedProgressFastPath(req, progressTargetId);
     }
-    if (isReadOnlyConsultTask({ text: req.text, readOnly: req.readOnly, meta })) {
+    if (!independent && consult) {
       return this.executeReadOnlyConsultFastPath(req);
     }
 
     // ── Lane 3: Write Worker Pool (Slot 1..maxWriteWorkers) + Scope/Branch Mutex ──
-    const admission = this.tryClaimWriteSlot(locks);
+    const admission = this.tryClaimWriteSlot(locks, req.primaryOnly);
     if (admission.claimedSlot !== null) {
       return this.executeOnClaimedSlot({
         slot: admission.claimedSlot,
@@ -2968,7 +2980,7 @@ export class MultiSessionStudio {
     };
   }
 
-  private async executeReadOnlyConsultFastPath(req: StudioTaskRequest): Promise<StudioTaskOutcome> {
+  private async executeReadOnlyConsultFastPath(req: StudioTaskRequest, slot = 0): Promise<StudioTaskOutcome> {
     if (!this.opts.runReadOnlyConsult) {
       return {
         taskId: req.taskId,
@@ -2981,7 +2993,7 @@ export class MultiSessionStudio {
       };
     }
     const ledger = this.recordLedgerRender({ role: "readonly_consult" });
-    req.onStage?.({ stage: "thinking", detail: "lane=readonly_fast · slot=0 · 90s_consult" });
+    req.onStage?.({ stage: "thinking", detail: `lane=readonly_fast · slot=${slot} · 90s_consult` });
 
     // P0-5: ALWAYS run read-only consult on a credential-free non-git read-only snapshot,
     // so integrity checking NEVER skips even when Slot 1 is busy mutating `sourceDir`!
@@ -3225,7 +3237,7 @@ export class MultiSessionStudio {
     return slot === 1 && this.activeSteerLocks.size > 0;
   }
 
-  private tryClaimWriteSlot(incoming: TaskScopeLockSet):
+  private tryClaimWriteSlot(incoming: TaskScopeLockSet, primaryOnly = false):
     | { claimedSlot: number }
     | { claimedSlot: null; waitReason: StudioWaitReason; conflictingSlot?: number } {
     for (const { slot, lock: activeLock } of this.listAllProtectedLocks()) {
@@ -3236,7 +3248,7 @@ export class MultiSessionStudio {
     }
 
     const maxSlots = this.opts.config.enabled ? this.opts.config.maxWriteWorkers : 1;
-    for (let slot = 1; slot <= maxSlots; slot++) {
+    for (let slot = 1; slot <= (primaryOnly ? 1 : maxSlots); slot++) {
       if (!this.isSlotOccupied(slot)) {
         // Reserve lock synchronously before any async grant or `prepareGitWorktree` await!
         this.activeLocks.set(slot, incoming);
@@ -3356,6 +3368,18 @@ export class MultiSessionStudio {
         };
       }
 
+      if (this.opts.independentTasks && isReadOnlyConsultTask({
+        text: req.text, readOnly: req.readOnly,
+        meta: req.meta ?? (req.message ? parseInboxDispatchMeta(req.message) : null),
+      })) {
+        this.ledger.upsert({
+          slot, lane: "readonly_fast", taskId: req.taskId, from: req.from, summary: "",
+          scopes: [], branch: "", workDir: "", ephemeralWorktree: false,
+          subphase: "running", startedAt: Date.now(),
+        });
+        const outcome = await this.executeReadOnlyConsultFastPath(req, slot);
+        return { ...outcome, workerSlot: slot, queued, queueWaitMs };
+      }
       let workDir = this.opts.sourceDir;
       let branch = locks.branchLock ?? "primary";
       if (useEphemeralWorktree) {
@@ -4180,7 +4204,7 @@ export class MultiSessionStudio {
 
         // P0-1: Atomically reserve worker slot AND scope/branch lock BEFORE awaiting
         // Hub's `start grant`, so no concurrent arrival C can steal B's slot mid-grant!
-        const reservation = this.tryClaimWriteSlot(candidate.locks);
+        const reservation = this.tryClaimWriteSlot(candidate.locks, candidate.request.primaryOnly);
         if (reservation.claimedSlot === null) {
           candidate.waitReason = reservation.waitReason;
           candidate.conflictingSlot = reservation.conflictingSlot;

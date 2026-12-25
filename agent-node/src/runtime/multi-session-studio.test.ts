@@ -2241,7 +2241,7 @@ describe("#6507 Round-3 (#90816) P0-1: Late Grant After Deadline, Lost Claim Rec
     // Verify cli.ts vendor-retry preserves studioContext!
     const cliSrc = readFileSync(new URL("../cli.ts", import.meta.url), "utf8");
     expect(cliSrc).toContain(
-      "await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, retryStopTurn, studioContext)",
+      "await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, retryStopTurn, taskExpiresAtMs, studioContext)",
     );
   });
 
@@ -4614,4 +4614,89 @@ describe("#6507 Round-6 (#90826) Consecutive Owner Follow-Ups F+G Exclusive Succ
       }
     }
   }, 45_000);
+});
+
+import { buildConfigSnapshot, computeApplyMode, mergePatch, validateLocalPatch } from "./config-apply";
+import { isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./parallel-sessions";
+
+describe("#6817 User-controlled parallel sessions", () => {
+  test("remote controls are bounded and keep local verifier policy private and intact", () => {
+    for (const maxWriteWorkers of [2, 3, 4]) {
+      const setting = { enabled: true, maxWriteWorkers };
+      const patch = { flags: { experimentalMultiSession: setting } };
+      expect(validateLocalPatch(patch, { runtime: "antigravity-acp" })).toBeNull();
+      expect(validateLocalPatch(patch, { runtime: "grok-build-acp" })).toBeNull();
+      expect(validateLocalPatch(patch, { runtime: "grok-build-cli" })).toBeTruthy();
+      expect(computeApplyMode(patch)).toBe("restart");
+      const next = mergePatch({ flags: { experimentalMultiSession: { enableVerifierGate: true } } }, patch);
+      expect(buildConfigSnapshot(next, true, 7).flags.experimentalMultiSession).toEqual(setting);
+      expect(resolveMultiSessionConfig(next.flags)).toMatchObject({ ...setting, enableVerifierGate: true });
+      const off = mergePatch(next, { flags: { experimentalMultiSession: { enabled: false, maxWriteWorkers } } });
+      expect(resolveMultiSessionConfig(off.flags).enabled).toBe(false);
+    }
+    for (const value of [{ enabled: true, maxWriteWorkers: 2, enableVerifierGate: false }, null, true,
+      ...[0, 1, 2.5, 5, "3"].map(maxWriteWorkers => ({ enabled: true, maxWriteWorkers }))]) {
+      expect(isParallelSettings(value)).toBe(false);
+      expect(validateLocalPatch({ flags: { experimentalMultiSession: value } }, { runtime: "grok-build-acp" })).toBeTruthy();
+    }
+    expect(parallelSnapshot(resolveMultiSessionConfig({}), true, true)).toEqual({
+      version: 1, enabled: false, primary_slot: 1, max_slots: 1, slots: [], waiting: 0,
+    });
+    expect(sessionTarget(" /main 保留上下文", false)).toEqual({ primaryOnly: true, text: "保留上下文" });
+    expect(sessionTarget("/mainly unrelated", false).primaryOnly).toBe(false);
+    expect(sessionTarget("附件", true).primaryOnly).toBe(true);
+  });
+
+  for (const n of [2, 3, 4]) test(`main stays live, ${n} slots run in isolation and a consult queues inside the cap`, async () => {
+    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(makeTempRoot());
+    expect(supportsParallelWorkspace(repoDir)).toBe(true);
+    expect(supportsParallelWorkspace(fakeHome)).toBe(false);
+    expect(supportsParallelWorkspace(join(repoDir, "packages"))).toBe(false);
+    const held = Array.from({ length: n }, () => createDeferred());
+    const started = Array.from({ length: n }, () => createDeferred());
+    const paths = new Set<string>();
+    const observed: string[] = [];
+    const config = resolveMultiSessionConfig({ experimentalMultiSession: { enabled: true, maxWriteWorkers: n } });
+    const worker = async (i: import("./multi-session-studio").WorkerExecutionInput) => {
+      observed.push(i.taskId);
+      paths.add(i.workDir);
+      i.onPrimaryTurnBound?.({ sessionId: "private-main" });
+      started[i.slot - 1].resolve();
+      await held[i.slot - 1].promise;
+      return { replyText: "ok", sessionId: "private-" + i.slot };
+    };
+    const studio = new MultiSessionStudio({
+      config, independentTasks: true, nodeAlias: "test", sourceDir: repoDir,
+      worktreeParentDir: wtParentDir, handoffBaseDir: handoffDir, readOnlySnapshotParentDir: roSnapDir,
+      workdirEnv: { home: fakeHome, platform: process.platform },
+      runPrimaryWorker: worker, runEphemeralWorker: worker,
+      steerActivePrimary: async () => { throw new Error("ordinary tasks must not cancel the primary"); },
+      runReadOnlyConsult: async input => { observed.push(input.taskId); return { replyText: "read" }; },
+    });
+    const submit = (taskId: string, text = "independent", primaryOnly = false) => studio.dispatch({
+      taskId, text, primaryOnly, from: "admin", authenticatedNodeOwner: true, inboxId: "i-" + taskId,
+    });
+    const a = submit("primary");
+    await started[0].promise;
+    const parallel = held.slice(1).map((_, i) => submit("other-" + i));
+    await Promise.all(started.map(s => s.promise));
+    expect(paths.size).toBe(n);
+    const consult = submit("consult", "[readonly] check current state");
+    const fixed = submit("pinned", "more", true);
+    const snap = parallelSnapshot(config, true, true, studio);
+    expect(snap.slots.every(s => /^[a-f0-9]{16}$/.test(s.task_ref))).toBe(true);
+    expect(snap.slots.map(({ slot, phase }) => ({ slot, phase }))).toEqual(held.map((_, i) => ({ slot: i + 1, phase: "running" })));
+    expect(snap.waiting).toBe(2);
+    expect(JSON.stringify(snap)).not.toMatch(/private-|independent|other-|admin|\/tmp\//);
+    expect(observed.length).toBe(n);
+    held.slice(1).forEach(d => d.resolve());
+    expect((await consult).lane).toBe("readonly_fast");
+    expect(observed).not.toContain("pinned");
+    held[0].resolve();
+    expect((await a).workerSlot).toBe(1);
+    expect((await fixed).workerSlot).toBe(1);
+    expect((await Promise.all(parallel)).every(r => !r.failed && r.workerSlot! > 1)).toBe(true);
+    expect(studio.getActiveSlots()).toEqual([]);
+    expect(studio.getWaitingCount()).toBe(0);
+  });
 });

@@ -434,6 +434,8 @@ import {
   defaultVerifierPrompt,
   drainStudioDispatches,
   MultiSessionStudio,
+  MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS,
+  isReadOnlyConsultTask,
   parseVerifierJsonReply,
   READ_ONLY_ACP_PERMISSIONS,
   relocateWorktreeLocalAttachments,
@@ -443,6 +445,7 @@ import {
   type MultiSessionStudioConfig,
   type StartGrantBinding,
 } from "./runtime/multi-session-studio";
+import { isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./runtime/parallel-sessions";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -3452,6 +3455,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #5125 续 —— 上报本节点的工作目录（Hub 的 fork 向导要显示「与源节点共用目录」）。
       // 放快照顶层而不是 flags：flags 参与 config content-match，加键会让旧 Hub 的比对漂移。
       ...workdirSnapshotField(process.cwd()),
+      multi_session: parallelSnapshot(resolveMultiSessionConfig(fileConfig.flags),
+        supportsParallelRuntime(), parallelWorkspaceReady(), nodeMultiSessionStudio?.studio),
       // #6140 —— 数字员工托管档案（有 ANET_MANAGED_PROFILE 块时才上报；无托管块时完全省略该键）
       ...managedProfileSnapshotField(managedProfileReader.read()),
       // CLI 在等选项（只读观测，不改行为）
@@ -7775,6 +7780,7 @@ async function processWithGrok(
               cacheReadTokens: usage.turnDelta.cacheReadTokens,
               reasoningTokens: usage.turnDelta.reasoningTokens ?? undefined,
               costUsd: usage.contextSnapshot?.cost_usd ?? undefined,
+              taskId: taskId ?? null,
               sessionKey: activeTurnSessionId || grokSessionId || null,
               turns: 1,
             },
@@ -8944,12 +8950,27 @@ const studioQueueClaims = new StudioQueueClaimRegistry();
 const studioProcessGeneration = crypto.randomUUID();
 let nodeMultiSessionStudio: { key: string; studio: MultiSessionStudio } | null = null;
 
+function supportsParallelRuntime(): boolean {
+  return !isDaemonPureProgramNode(fileConfig.role)
+    && (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp" && !GROK_COPRESENCE));
+}
+let studioWorkspaceReady: boolean | undefined;
+function parallelWorkspaceReady(): boolean {
+  return supportsParallelRuntime() && (studioWorkspaceReady ??= supportsParallelWorkspace(process.cwd()));
+}
 function isLiveMultiSessionStudioActive(): boolean {
-  if (isDaemonPureProgramNode(fileConfig.role)) return false;
-  const supportedAcp =
-    RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp" && !GROK_COPRESENCE);
-  if (!supportedAcp) return false;
-  return resolveMultiSessionConfig(fileConfig.flags).enabled;
+  const cfg = resolveMultiSessionConfig(fileConfig.flags);
+  return cfg.enabled && cfg.maxWriteWorkers >= 2 && parallelWorkspaceReady();
+}
+// Coalesce near-simultaneous start, queue, verification and completion notifications.
+let studioStatusPush: ReturnType<typeof setTimeout> | undefined;
+function scheduleStudioStatus() {
+  if (studioStatusPush) return;
+  studioStatusPush = setTimeout(() => {
+    studioStatusPush = undefined;
+    void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+  }, 250);
+  studioStatusPush.unref?.();
 }
 
 async function runIsolatedStudioShortSession(opts: {
@@ -9018,8 +9039,19 @@ async function runIsolatedStudioShortSession(opts: {
     return { replyText: res.replyText, sessionId: res.sessionId };
   }
   const { runGrokAcpTurn } = await import("./runtime/grok-build-acp/runtime");
+  let workerSessionId: string | null = null;
   const res = await runGrokAcpTurn({
     prompt: promptText,
+    onSession: id => { workerSessionId = id; },
+    onUsage: ({ turnDelta, contextSnapshot }) => {
+      if (!turnDelta) return;
+      reportTokenUsage(turnDelta.modelId || MODEL, turnDelta.inputTokens, turnDelta.outputTokens, {
+        cacheReadTokens: turnDelta.cacheReadTokens,
+        reasoningTokens: turnDelta.reasoningTokens ?? undefined,
+        costUsd: contextSnapshot?.cost_usd ?? undefined,
+        taskId: opts.taskId ?? null, sessionKey: workerSessionId, turns: 1,
+      });
+    },
     binary: resolveGrokBinaryForNode(),
     cwd: opts.cwd,
     permissions,
@@ -9093,6 +9125,7 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
     sourceDir: process.cwd(),
     handoffBaseDir: join(NODE_DIR, "studio-handoffs"),
     config: cfg,
+    independentTasks: true,
     knownSecrets: [AUTH_TOKEN, fileConfig.token, globalConfig.token],
     shouldStartQueued: (binding) => studioQueuedRowStillPendingOnHub(binding),
     lookupHubTask: async (id) => {
@@ -9278,7 +9311,7 @@ function think(
   trackReceipt = true,
   stopTurn?: UserStoppedTurn,
   taskExpiresAtMs?: number,
-  studioContext?: { inboxId?: string; authenticatedNodeOwner?: boolean; message?: any; signal?: AbortSignal },
+  studioContext?: { primaryOnly?: boolean; readOnly?: boolean; inboxId?: string; authenticatedNodeOwner?: boolean; message?: any; signal?: AbortSignal },
 ): Promise<string> {
   if (configApplyDraining) {
     // Don't accept new work during a restart drain. Reject with `notAccepted: true`
@@ -9388,12 +9421,17 @@ function think(
         deliveryToken: studioDeliveryToken,
         from,
         text: task,
+        primaryOnly: studioContext?.primaryOnly ?? Boolean(images?.length),
+        readOnly: studioContext?.readOnly,
+        ...(taskExpiresAtMs !== undefined ? {
+          queueBudgetMs: Math.min(MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS, Math.max(0, taskExpiresAtMs - Date.now())),
+        } : {}),
         message: studioContext?.message,
         authenticatedNodeOwner: studioContext?.authenticatedNodeOwner,
         interactiveDashboardTask: Boolean(steerIfExternalTurn),
         terminalReply: !trackReceipt,
         signal: studioContext?.signal,
-        onStage: (update) => evidence?.reportStage?.(update),
+        onStage: (update) => { scheduleStudioStatus(); evidence?.reportStage?.(update); },
         onQueueReceipt:
           taskId && trackReceipt && inboxId
             ? async (receipt) => {
@@ -9444,6 +9482,7 @@ function think(
       studioStopTurnsByDelivery.delete(studioDeliveryToken);
       studioPrimaryCallers.delete(studioTaskId);
       activeStudioDispatches.delete(dispatchPromise);
+      scheduleStudioStatus();
     });
   }
   const next = thinkQueue.then(() => run(), () => run());
@@ -9546,7 +9585,7 @@ async function processTask(
   steerIfExternalTurn = false,
   receiptExpected = true,
   taskExpiresAtMs?: number,
-  studioContext?: { inboxId?: string; authenticatedNodeOwner?: boolean; message?: any; signal?: AbortSignal },
+  studioContext?: { primaryOnly?: boolean; readOnly?: boolean; inboxId?: string; authenticatedNodeOwner?: boolean; message?: any; signal?: AbortSignal },
 ): Promise<{ text: string; failed: boolean; skipped?: boolean; notAccepted?: boolean }> {
   // The experimental Grok CLI lane writes its prompt into the shared TUI
   // session. Never place credential-shaped input there: mask it before the
@@ -9554,7 +9593,12 @@ async function processTask(
   const redactedTask = GROK_EXECUTION_MODE === "cli"
     ? persistenceRedactor.redactText(task)
     : { text: task, redactions: 0 };
-  const runtimeTask = redactedTask.text;
+  // Parse the route before the self-loop preamble is prepended. Never re-interpret model text.
+  const target = studioContext ? sessionTarget(redactedTask.text, Boolean(images?.length) || !receiptExpected) : null;
+  const runtimeTask = target?.text ?? redactedTask.text;
+  if (studioContext && target) studioContext = {
+    ...studioContext, primaryOnly: target.primaryOnly, readOnly: isReadOnlyConsultTask({ text: runtimeTask }),
+  };
   if (redactedTask.redactions > 0) {
     warn(`[grok-preview] masked ${redactedTask.redactions} credential value(s) before the shared TUI session`);
   }
@@ -11541,7 +11585,13 @@ async function processConfigUpdate(): Promise<void> {
             ? (GROK_EXECUTION_MODE === "acp" ? "grok-build-acp" : "grok-build-cli")
             : undefined
     );
-    const localFail = validateLocalPatch(update.patch, { runtime: effectiveConfigRuntime });
+    const setting = update.patch.flags?.experimentalMultiSession;
+    const localFail = validateLocalPatch(update.patch, { runtime: effectiveConfigRuntime })
+      ?? (isParallelSettings(setting) && (activeTurnReports.length || activeStudioDispatches.size)
+        ? { field: "flags.experimentalMultiSession", reason: "busy" } : null)
+      ?? (isParallelSettings(setting) && setting.enabled &&
+          (!supportsParallelRuntime() || !supportsParallelWorkspace(process.cwd()) || process.env.ANET_CONFIG_UPDATE_CAPABLE !== "1")
+        ? { field: "flags.experimentalMultiSession", reason: "requires supervised ACP and a committed Git workspace root" } : null);
     if (localFail) {
       warn(`[config-apply] local validate rejected ${updateId}: ${localFail.field}=${localFail.reason}`);
       await callCommHub("ack_config_update", {

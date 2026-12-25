@@ -1,3 +1,4 @@
+import { isParallelSettings } from "./parallel-sessions";
 // RFC-024 — node-side config apply runtime.
 //
 // Called by cli.ts when an SSE `{type:"config_update"}` or
@@ -88,6 +89,7 @@ const ALLOWED_FLAGS = new Set<string>([
   "copresenceFullAccess",
   "modelReasoningEffort",
   "uploadAllowlist",
+  "experimentalMultiSession",
 ]);
 
 const RESTART_REQUIRED_FLAGS = new Set<string>([
@@ -100,6 +102,7 @@ const RESTART_REQUIRED_FLAGS = new Set<string>([
   "copresenceFullAccess",
   "modelReasoningEffort",
   "uploadAllowlist",
+  "experimentalMultiSession",
 ]);
 
 export const UPLOAD_ALLOWLIST_MAX_ITEMS = 16;
@@ -292,6 +295,12 @@ export function validateLocalPatch(
         // #605 —— 同 hub:毫秒,0 或 1000..3_600_000(1..999 是按秒填的形状)。
         if (!isValidTimeoutMs(val)) {
           return { field: "flags.timeout", reason: "timeout is in milliseconds: 0 (no limit) or an integer 1000..3600000" };
+        }
+        break;
+      case "experimentalMultiSession":
+        if (!isParallelSettings(val)) return { field: "flags.experimentalMultiSession", reason: "expected enabled and 2–4 slots" };
+        if (val.enabled && !isAntigravityRuntime(opts?.runtime) && !isGrokAcpRuntime(opts?.runtime)) {
+          return { field: "flags.experimentalMultiSession", reason: "requires Antigravity ACP or Grok ACP" };
         }
         break;
       case "uploadAllowlist": {
@@ -574,6 +583,13 @@ export function mergePatch(existing: any, patch: ConfigPatch): any {
   if (patch.model !== undefined) next.model = patch.model;
   if (patch.flags) {
     next.flags = { ...(next.flags || {}), ...patch.flags };
+    if (isParallelSettings(patch.flags.experimentalMultiSession)) {
+      // Keep local-only isolation and review policy intact across a disable / re-enable.
+      const prev = existing?.flags?.experimentalMultiSession;
+      if (prev && typeof prev === "object" && !Array.isArray(prev)) {
+        next.flags.experimentalMultiSession = { ...prev, ...patch.flags.experimentalMultiSession };
+      }
+    }
     if (patch.flags.copresenceFullAccess === true) next.codexCopresenceFullAccess = true;
     else if (patch.flags.copresenceFullAccess === false) delete next.codexCopresenceFullAccess;
     if (Object.prototype.hasOwnProperty.call(patch.flags, "uploadAllowlist")) {
@@ -1018,6 +1034,12 @@ export function buildConfigSnapshot(
   }
   const f = (fileConfig?.flags || {}) as Record<string, unknown>;
   for (const k of ALLOWED_FLAGS) {
+    if (k === "experimentalMultiSession") {
+      const value = f[k] as Record<string, unknown> | undefined;
+      const masked = { enabled: value?.enabled, maxWriteWorkers: value?.maxWriteWorkers };
+      if (isParallelSettings(masked)) out.flags[k] = masked;
+      continue;
+    }
     if (k === "uploadAllowlist") continue;
     if (k in f) out.flags[k] = f[k];
   }
