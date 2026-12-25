@@ -27,6 +27,19 @@ describe("#3952 节点上报 token 用量", () => {
     expect(body).not.toMatch(/await callCommHub\("report_token_usage"/);
   });
 
+  test("ACP 主会话和短会话都用本次投递的任务、会话记账，缺少用量时不编造记录", () => {
+    const report = fnBody("function reportAcpTurnUsage(");
+    expect(report).toContain("if (!turnDelta) return;");
+    expect(report).toContain("sessionKey: sessionKey ?? null");
+    expect(report).toContain("taskId: taskId ?? null");
+    expect(fnBody("async function processWithAntigravity(")).toContain("reportAcpTurnUsage(usage, taskId, boundSessionId)");
+    expect(fnBody("async function processWithGrok(")).toContain("reportAcpTurnUsage(usage, taskId, activeTurnSessionId");
+    const isolated = fnBody("async function runIsolatedStudioShortSession(");
+    expect(isolated).toContain("reportAcpTurnUsage(usage, opts.taskId, workerSessionId)");
+    expect(isolated.match(/\.\.\.accountTurn,/g)).toHaveLength(2);
+    expect(isolated).not.toMatch(/(?:agy|grok)SessionId/);
+  });
+
   test("claude 与 codex 两条路径都接了（只接一条 = 另一种运行时永远没有数据）", () => {
     expect(src).toContain("reportTokenUsage(MODEL, u.input_tokens, u.output_tokens");
     expect(src).toContain("reportTokenUsage(MODEL, outcome.usage?.input_tokens, outcome.usage?.output_tokens");

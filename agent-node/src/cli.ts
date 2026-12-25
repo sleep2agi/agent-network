@@ -129,6 +129,7 @@ import {
   createGrokSessionUsageAccumulator,
   isGrokBalanceExhaustedError,
   type GrokQuotaSnapshot,
+  type GrokTurnUsageResult,
 } from "./runtime/grok-build-acp/grok-usage-quota.js";
 import {
   createGrokBillingProber,
@@ -3190,6 +3191,26 @@ function reportTokenUsage(
     },
   ).catch((e: any) => debug(`[token-usage] report failed: ${e?.message || e}`));
 }
+
+// Use the session bound by this prompt. Parallel writers and reviewers must never
+// fall back to the primary session. Missing ACP counters are not zero-cost turns.
+function reportAcpTurnUsage(
+  { turnDelta, contextSnapshot }: GrokTurnUsageResult,
+  taskId: string | null | undefined,
+  sessionKey: string | null | undefined,
+  fallbackModel?: string | null,
+): void {
+  if (!turnDelta) return;
+  reportTokenUsage(turnDelta.modelId || fallbackModel || MODEL, turnDelta.inputTokens, turnDelta.outputTokens, {
+    cacheReadTokens: turnDelta.cacheReadTokens,
+    reasoningTokens: turnDelta.reasoningTokens ?? undefined,
+    costUsd: contextSnapshot?.cost_usd ?? undefined,
+    taskId: taskId ?? null,
+    sessionKey: sessionKey ?? null,
+    turns: 1,
+  });
+}
+
 // Cross-runtime active context & session usage cache (Codex / Claude).
 // Pure numeric counters only; heartbeat reads this cache without blocking.
 let runtimeContextUsageHeartbeatSnapshot: ContextUsageHeartbeatSnapshot | null = null;
@@ -7402,6 +7423,9 @@ async function processWithAntigravity(
       agySessionId = newSessionId;
       writebackSession(newSessionId);
     },
+    onUsage: usage => {
+      if (agyLoginGeneration === attemptLoginGen) reportAcpTurnUsage(usage, taskId, boundSessionId);
+    },
     onPhase: (phase) => {
       localStreamBus.emitPhase(phase);
       const stageUpdate = summarizePhaseForRemoteStage(phase);
@@ -7771,21 +7795,7 @@ async function processWithGrok(
       },
       onUsage: (usage) => {
         if (grokLoginGeneration !== turnLoginGen) return;
-        if (usage.turnDelta) {
-          reportTokenUsage(
-            usage.turnDelta.modelId || grokEffectiveModel || MODEL,
-            usage.turnDelta.inputTokens,
-            usage.turnDelta.outputTokens,
-            {
-              cacheReadTokens: usage.turnDelta.cacheReadTokens,
-              reasoningTokens: usage.turnDelta.reasoningTokens ?? undefined,
-              costUsd: usage.contextSnapshot?.cost_usd ?? undefined,
-              taskId: taskId ?? null,
-              sessionKey: activeTurnSessionId || grokSessionId || null,
-              turns: 1,
-            },
-          );
-        }
+        reportAcpTurnUsage(usage, taskId, activeTurnSessionId || grokSessionId, grokEffectiveModel);
         const accumulated = grokUsageAccumulator.recordTurn(activeTurnSessionId || grokSessionId, usage);
         if (accumulated) {
           updateRuntimeContextUsageSnapshot(accumulated, { push: true, forcePush: true });
@@ -9013,10 +9023,16 @@ async function runIsolatedStudioShortSession(opts: {
         nextOrgGoalsContextForTurn({ sessionId: null, stateless: true }),
       );
 
+  let workerSessionId: string | null = null;
+  const accountTurn = {
+    onSession: (id: string) => { workerSessionId = id; },
+    onUsage: (usage: GrokTurnUsageResult) => reportAcpTurnUsage(usage, opts.taskId, workerSessionId),
+  };
   if (RUNTIME === "antigravity") {
     const { runAgyAcpTurn } = await import("./runtime/antigravity-acp/runtime");
     const res = await runAgyAcpTurn({
       prompt: promptText,
+      ...accountTurn,
       cwd: opts.cwd,
       permissions,
       ...(env ? { env } : {}),
@@ -9043,19 +9059,9 @@ async function runIsolatedStudioShortSession(opts: {
     return { replyText: res.replyText, sessionId: res.sessionId };
   }
   const { runGrokAcpTurn } = await import("./runtime/grok-build-acp/runtime");
-  let workerSessionId: string | null = null;
   const res = await runGrokAcpTurn({
     prompt: promptText,
-    onSession: id => { workerSessionId = id; },
-    onUsage: ({ turnDelta, contextSnapshot }) => {
-      if (!turnDelta) return;
-      reportTokenUsage(turnDelta.modelId || MODEL, turnDelta.inputTokens, turnDelta.outputTokens, {
-        cacheReadTokens: turnDelta.cacheReadTokens,
-        reasoningTokens: turnDelta.reasoningTokens ?? undefined,
-        costUsd: contextSnapshot?.cost_usd ?? undefined,
-        taskId: opts.taskId ?? null, sessionKey: workerSessionId, turns: 1,
-      });
-    },
+    ...accountTurn,
     binary: resolveGrokBinaryForNode(),
     cwd: opts.cwd,
     permissions,
