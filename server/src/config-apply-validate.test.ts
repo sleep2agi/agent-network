@@ -661,6 +661,11 @@ describe("#6818 parallel sessions", () => {
     expect(isAllowedToChangeFlag("admin", flags)).toBeNull();
     expect(isAllowedToChangeFlag("owner", flags)).toBeNull();
     expect(validatePatch(undefined, flags, undefined, "grok-build-acp")).toBeNull();
+    expect(validatePatch(undefined, flags, undefined, "codex-app-server")).toBeNull();
+    expect(validatePatch(undefined, flags, undefined, "codex-app-server-sdk")).toBeNull();
+    expect(validatePatch(undefined, flags, undefined, "codex-sdk")).toBeNull();
+    expect(validatePatch(undefined, flags, undefined, "codex")).toBeNull();
+    expect(validatePatch(undefined, flags, undefined, "codex-tui")).toBeTruthy();
     expect(validatePatch(undefined, flags, undefined, "grok-build-cli")).toBeTruthy();
     expect(validatePatch("another", flags, undefined, "antigravity-acp")).toBeTruthy();
     for (const n of [0, 1, 2.5, 5, "4", null]) {

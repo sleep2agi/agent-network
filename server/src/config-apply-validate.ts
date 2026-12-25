@@ -661,8 +661,9 @@ export function validatePatch(
           return { field: "flags.experimentalMultiSession", reason: "send session controls separately" };
         }
         if (!validSessionControl(val)) return { field: "flags.experimentalMultiSession", reason: "expected enabled and 2–4 slots" };
-        if (val.enabled && !isAntigravityRuntime(nodeRuntime) && !isGrokAcpRuntime(nodeRuntime)) {
-          return { field: "flags.experimentalMultiSession", reason: "requires Antigravity ACP or Grok ACP" };
+        if (val.enabled && !isAntigravityRuntime(nodeRuntime) && !isGrokAcpRuntime(nodeRuntime)
+            && !isCodexAppServerRuntime(nodeRuntime) && nodeRuntime !== "codex-sdk" && nodeRuntime !== "codex") {
+          return { field: "flags.experimentalMultiSession", reason: "requires managed Codex App Server, Codex SDK, Antigravity ACP or Grok ACP" };
         }
         break;
       case "uploadAllowlist": {
