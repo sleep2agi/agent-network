@@ -9289,7 +9289,7 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
         cwd: input.workDir,
         taskId: input.taskId,
         deliveryId: input.deliveryId,
-        slot: 0,
+        slot: input.slot,
         readOnly: true,
         readOnlyPermissions: input.readOnlyPermissions,
         readOnlyEnv: input.readOnlyEnv,

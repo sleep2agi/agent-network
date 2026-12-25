@@ -4656,10 +4656,12 @@ describe("#6817 User-controlled parallel sessions", () => {
     const started = Array.from({ length: n }, () => createDeferred());
     const paths = new Set<string>();
     const observed: string[] = [];
+    const injected: string[] = [];
     const config = resolveMultiSessionConfig({ experimentalMultiSession: { enabled: true, maxWriteWorkers: n } });
     const worker = async (i: import("./multi-session-studio").WorkerExecutionInput) => {
       observed.push(i.taskId);
       paths.add(i.workDir);
+      injected.push(i.ledger.text);
       i.onPrimaryTurnBound?.({ sessionId: "private-main" });
       started[i.slot - 1].resolve();
       await held[i.slot - 1].promise;
@@ -4671,12 +4673,16 @@ describe("#6817 User-controlled parallel sessions", () => {
       workdirEnv: { home: fakeHome, platform: process.platform },
       runPrimaryWorker: worker, runEphemeralWorker: worker,
       steerActivePrimary: async () => { throw new Error("ordinary tasks must not cancel the primary"); },
-      runReadOnlyConsult: async input => { observed.push(input.taskId); return { replyText: "read" }; },
+      runReadOnlyConsult: async input => {
+        observed.push(input.taskId);
+        injected.push(input.ledger.text);
+        return { replyText: String(input.slot) };
+      },
     });
     const submit = (taskId: string, text = "independent", primaryOnly = false) => studio.dispatch({
       taskId, text, primaryOnly, from: "admin", authenticatedNodeOwner: true, inboxId: "i-" + taskId,
     });
-    const a = submit("primary");
+    const a = submit("primary", "personal-message-A");
     await started[0].promise;
     const parallel = held.slice(1).map((_, i) => submit("other-" + i));
     await Promise.all(started.map(s => s.promise));
@@ -4690,7 +4696,12 @@ describe("#6817 User-controlled parallel sessions", () => {
     expect(JSON.stringify(snap)).not.toMatch(/private-|independent|other-|admin|\/tmp\//);
     expect(observed.length).toBe(n);
     held.slice(1).forEach(d => d.resolve());
-    expect((await consult).lane).toBe("readonly_fast");
+    const read = await consult;
+    expect(read.lane).toBe("readonly_fast");
+    expect(read.workerSlot).toBeGreaterThan(1);
+    expect(read.replyText).toBe(String(read.workerSlot));
+    expect(injected.join(" ")).not.toContain("personal-message-A");
+    expect(injected.every(text => text.includes("redlines:"))).toBe(true);
     expect(observed).not.toContain("pinned");
     held[0].resolve();
     expect((await a).workerSlot).toBe(1);

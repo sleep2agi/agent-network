@@ -893,10 +893,12 @@ export class ActiveSlotLedger {
     return s ? { ...s, scopes: [...s.scopes] } : undefined;
   }
 
-  render(opts: Omit<RenderSlotLedgerOptions, "slots" | "maxBytes" | "knownSecrets">): RenderedSlotLedger {
+  render(opts: Omit<RenderSlotLedgerOptions, "slots" | "maxBytes" | "knownSecrets">, independent = false): RenderedSlotLedger {
     return renderActiveSlotLedger({
       ...opts,
-      slots: this.list(),
+      // Parallel jobs are unrelated. Admission still enforces every scope lock locally.
+      // Do not inject a peer's summary, path, ticket or branch into another ACP prompt.
+      slots: independent ? [] : this.list(),
       maxBytes: this.maxBytes,
       knownSecrets: this.knownSecrets,
     });
@@ -1969,6 +1971,7 @@ export interface WorkerExecutionResult {
 }
 
 export interface ReadOnlyConsultInput {
+  slot: number;
   taskId: string;
   inboxId?: string;
   deliveryId: string;
@@ -2470,7 +2473,7 @@ export class MultiSessionStudio {
   }
 
   renderLedgerSnapshot(role: "worker" | "verifier" | "readonly_consult" = "worker", targetSlot?: number): RenderedSlotLedger {
-    const rendered = this.ledger.render({ role, targetSlot });
+    const rendered = this.ledger.render({ role, targetSlot }, this.opts.independentTasks);
     if (rendered.byteLength > this.maxObservedLedgerBytes) {
       this.maxObservedLedgerBytes = rendered.byteLength;
     }
@@ -3042,6 +3045,7 @@ export class MultiSessionStudio {
 
     const consultPromise = Promise.resolve().then(() =>
       this.opts.runReadOnlyConsult!({
+        slot,
         taskId: req.taskId,
         inboxId: req.inboxId,
         deliveryId,
@@ -3261,7 +3265,7 @@ export class MultiSessionStudio {
   private recordLedgerRender(
     opts: Omit<RenderSlotLedgerOptions, "slots" | "maxBytes" | "knownSecrets">,
   ): RenderedSlotLedger {
-    const rendered = this.ledger.render(opts);
+    const rendered = this.ledger.render(opts, this.opts.independentTasks);
     if (rendered.byteLength > this.maxObservedLedgerBytes) {
       this.maxObservedLedgerBytes = rendered.byteLength;
     }
