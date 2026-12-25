@@ -2473,6 +2473,7 @@ describe("#6507 Round-3 (#90816) P0-4: Unique Worktree Dir, Throw-Safe Handoff, 
 
     const studio = new MultiSessionStudio({
       nodeAlias: "p0-4-default-wt",
+      knownSecrets: ["synthetic-credential-marker"],
       processGeneration: "gen-uniq-01",
       sourceDir: repoDir,
       // Deliberately OMIT worktreeParentDir so defaultWorktreeLeaf sibling paths are exercised!
@@ -2483,7 +2484,7 @@ describe("#6507 Round-3 (#90816) P0-4: Unique Worktree Dir, Throw-Safe Handoff, 
       handoffWorktreeDeliverables: async () => {
         attempt++;
         if (attempt === 1) {
-          throw new Error("simulated_throwing_handoff_callback");
+          throw new Error("simulated_throwing_handoff_callback synthetic-credential-marker");
         }
         return { ok: true };
       },
@@ -2512,6 +2513,8 @@ describe("#6507 Round-3 (#90816) P0-4: Unique Worktree Dir, Throw-Safe Handoff, 
     expect(outThrow.failed).toBe(true);
     expect(outThrow.preservedWorktreePath).toBeTruthy();
     expect(existsSync(outThrow.preservedWorktreePath!)).toBe(true);
+    expect(outThrow.replyText).not.toContain("synthetic-credential-marker");
+    expect(JSON.stringify(alerts)).not.toContain("synthetic-credential-marker");
     expect(alerts.some((a) => a.phase === "handoff" && a.detail.includes("simulated_throwing_handoff_callback"))).toBe(true);
 
     // Task 2 on Slot 2 (same generation, default path!): MUST succeed with its own unique dir (NO git_worktree_path_exists)!
@@ -3615,7 +3618,8 @@ describe("#6507 Round-4 (#90822) ④ P0-4: Single-Pass Rewrite, Disconnect-and-R
     writeFileSync(join(wtPath, "good.txt"), "regular file content\n", "utf8");
     symlinkSync(join(repoDir, "README.md"), join(wtPath, "mixed-link.txt"));
 
-    const res = await persistWorktreeDeliverables({
+    writeFileSync(join(wtPath, "fixture.env"), "SYNTHETIC=fixture");
+    const opts = {
       taskId: "T-mixed-symlink",
       slot: 2,
       ownerGeneration: "gen-r4",
@@ -3630,11 +3634,22 @@ describe("#6507 Round-4 (#90822) ④ P0-4: Single-Pass Rewrite, Disconnect-and-R
         taskId: "T-mixed-symlink",
       },
       handoffDir: join(handoffDir, "mixed-symlink"),
-    });
+    } as const;
+    const res = await persistWorktreeDeliverables(opts);
+    expect(existsSync(join(opts.handoffDir, "untracked", "fixture.env"))).toBe(false);
 
     expect(res.ok).toBe(false);
     expect(res.error).toContain("untracked_items_omitted_from_handoff");
     expect(res.error).toContain("mixed-link.txt");
+
+    git(wtPath, ["add", "-f", "fixture.env"]);
+    expect((await persistWorktreeDeliverables(opts)).error).toBe("handoff_sensitive_path");
+    expect(existsSync(join(opts.handoffDir, "working-tree.patch"))).toBe(false);
+    git(wtPath, ["commit", "-m", "synthetic file"]);
+    git(wtPath, ["rm", "fixture.env"]);
+    git(wtPath, ["commit", "-m", "remove synthetic file"]);
+    expect((await persistWorktreeDeliverables(opts)).error).toBe("handoff_sensitive_path");
+    expect(existsSync(join(opts.handoffDir, "commits.bundle"))).toBe(false);
 
     await cleanupOwnedStudioWorktree(
       {

@@ -1413,10 +1413,22 @@ export async function persistWorktreeDeliverables(opts: {
       "rev-list",
       `${worktree.baseCommit}..${headCommit}`,
     ]);
-    const commitsAhead = commitsAheadRes.ok
-      ? commitsAheadRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-      : [];
-
+    if (!commitsAheadRes.ok) return { ok: false, error: "handoff_history_unavailable" };
+    const commitsAhead = commitsAheadRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    // A bundle includes intermediate commits, even if a credential file was
+    // later removed. Inspect every changed path before writing any artifact.
+    const checks = [["diff", "-z", "--name-only", "--no-renames", "HEAD"]];
+    if (commitsAhead.length) {
+      checks.push(["log", "-m", "-z", "--format=", "--name-only", "--no-renames",
+        `${worktree.baseCommit}..${headCommit}`]);
+    }
+    for (const args of checks) {
+      const paths = await runGitCapture(worktree.worktreePath, args);
+      if (!paths.ok) return { ok: false, error: "handoff_paths_unavailable" };
+      if (paths.stdout.split("\0").some(rel => rel && (!isSafeRelativeRepoPath(rel) || isSensitiveSnapshotFile(rel)))) {
+        return { ok: false, error: "handoff_sensitive_path" };
+      }
+    }
     let bundleFile: HandoffFileRecord | undefined;
     if (commitsAhead.length > 0) {
       const bundlePath = join(handoffDir, "commits.bundle");
@@ -1468,7 +1480,7 @@ export async function persistWorktreeDeliverables(opts: {
     const untrackedList = untrackedRes.stdout.split("\0").filter(Boolean);
     const skippedUntracked: string[] = [];
     for (const rel of untrackedList) {
-      if (!isSafeRelativeRepoPath(rel)) {
+      if (!isSafeRelativeRepoPath(rel) || isSensitiveSnapshotFile(rel)) {
         skippedUntracked.push(rel);
         continue;
       }
@@ -2401,6 +2413,10 @@ export function parseVerifierJsonReply(raw: string): VerifierVerdict {
 export { defaultVerifierPrompt };
 
 export class MultiSessionStudio {
+  private scrubFailure(detail: string): string {
+    return redactStudioText(detail, this.opts.knownSecrets ?? []);
+  }
+
   readonly processGeneration: string;
   private readonly ledger: ActiveSlotLedger;
   private readonly activeLocks = new Map<number, TaskScopeLockSet>();
@@ -2852,7 +2868,7 @@ export class MultiSessionStudio {
                 steerConfirmMs: Math.max(0, res.confirmedAtMs - steerStartedAt),
                 queued: false,
                 queueWaitMs: 0,
-                replyText: finalReply,
+                replyText: finalFailed ? this.scrubFailure(finalReply) : finalReply,
                 failed: finalFailed,
                 ledgerBytesInjected: renderedBytes,
                 ...(verificationReport ? { verification: verificationReport } : {}),
@@ -2888,7 +2904,7 @@ export class MultiSessionStudio {
             steered: handedOffLedger,
             queued: false,
             queueWaitMs: 0,
-            replyText: `owner steer 执行失败: ${String(err?.message || err)}`,
+            replyText: `owner steer 执行失败: ${this.scrubFailure(String(err?.message || err))}`,
             failed: true,
             ...(renderedBytes ? { ledgerBytesInjected: renderedBytes } : {}),
           };
@@ -3112,7 +3128,7 @@ export class MultiSessionStudio {
       }
       await settledRunner;
 
-      const detail = timedOut ? "只读咨询超过 90 秒预算已终止" : String(err?.message || err);
+      const detail = timedOut ? "只读咨询超过 90 秒预算已终止" : this.scrubFailure(String(err?.message || err));
       return {
         taskId: req.taskId,
         lane: "readonly_fast",
@@ -3311,7 +3327,7 @@ export class MultiSessionStudio {
         taskId,
       };
     } catch (err: any) {
-      const detail = `prepare_worktree_failed(slot=${slot}, branch=${branch}): ${String(err?.message || err)}`;
+      const detail = `prepare_worktree_failed(slot=${slot}, branch=${branch}): ${this.scrubFailure(String(err?.message || err))}`;
       this.opts.onCleanupAlert?.({ taskId, slot, phase: "prepare", detail });
       // Best-effort isolated cleanup of only this exact generation-stamped path if partially created.
       if (explicitPath && existsSync(explicitPath)) {
@@ -3494,7 +3510,7 @@ export class MultiSessionStudio {
           queued,
           queueWaitMs,
           ...(waitReason ? { waitReason } : {}),
-          replyText: workerRes.replyText,
+          replyText: this.scrubFailure(workerRes.replyText),
           failed: true,
           ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),
           ledgerBytesInjected: injectedLedger.byteLength,
@@ -3533,7 +3549,7 @@ export class MultiSessionStudio {
           runWorker: runWithPrimaryBinding,
         });
         workerRes = {
-          replyText: verifierOutcome.finalReply,
+          replyText: verifierOutcome.report.passed ? verifierOutcome.finalReply : this.scrubFailure(verifierOutcome.finalReply),
           failed: !verifierOutcome.report.passed,
           sessionId: workerRes.sessionId,
         };
@@ -3560,10 +3576,10 @@ export class MultiSessionStudio {
             handoffDir,
           });
         } catch (err: any) {
-          persisted = { ok: false, error: `persist_threw: ${String(err?.message || err)}` };
+          persisted = { ok: false, error: `persist_threw: ${this.scrubFailure(String(err?.message || err))}` };
         }
         if (!persisted.ok || !persisted.manifestPath) {
-          const detail = `handoff_persist_failed: ${persisted.error ?? "unknown"}`;
+          const detail = this.scrubFailure(`handoff_persist_failed: ${persisted.error ?? "unknown"}`);
           this.opts.onCleanupAlert?.({ taskId: req.taskId, slot, phase: "handoff", detail });
           return {
             taskId: req.taskId,
@@ -3595,10 +3611,10 @@ export class MultiSessionStudio {
               handoffDir,
             });
           } catch (err: any) {
-            customHandoff = { ok: false, error: `handoff_callback_threw: ${String(err?.message || err)}` };
+            customHandoff = { ok: false, error: `handoff_callback_threw: ${this.scrubFailure(String(err?.message || err))}` };
           }
           if (!customHandoff.ok) {
-            const detail = `handoff_attachments_failed: ${customHandoff.error ?? "unknown"}`;
+            const detail = this.scrubFailure(`handoff_attachments_failed: ${customHandoff.error ?? "unknown"}`);
             this.opts.onCleanupAlert?.({ taskId: req.taskId, slot, phase: "handoff", detail });
             return {
               taskId: req.taskId,
@@ -3637,7 +3653,7 @@ export class MultiSessionStudio {
         });
         preparedWorktree = null;
         if (!cleaned.ok) {
-          cleanupAlert = cleaned.errors.join("; ");
+          cleanupAlert = this.scrubFailure(cleaned.errors.join("; "));
           this.opts.onCleanupAlert?.({
             taskId: req.taskId,
             slot,
@@ -3692,7 +3708,7 @@ export class MultiSessionStudio {
         queued,
         queueWaitMs,
         ...(waitReason ? { waitReason } : {}),
-        replyText: `multi-session slot ${slot} 执行失败: ${String(err?.message || err)}`,
+        replyText: `multi-session slot ${slot} 执行失败: ${this.scrubFailure(String(err?.message || err))}`,
         failed: true,
         ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),
       };
@@ -3703,7 +3719,7 @@ export class MultiSessionStudio {
           deleteBranch: true,
         });
         if (!cleaned.ok) {
-          const detail = cleaned.errors.join("; ");
+          const detail = this.scrubFailure(cleaned.errors.join("; "));
           this.opts.onCleanupAlert?.({
             taskId: req.taskId,
             slot,

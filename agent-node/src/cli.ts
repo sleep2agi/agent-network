@@ -9249,7 +9249,7 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
     handoffBaseDir: join(NODE_DIR, "studio-handoffs"),
     config: cfg,
     independentTasks: true,
-    knownSecrets: [AUTH_TOKEN, fileConfig.token, globalConfig.token],
+    knownSecrets: [AUTH_TOKEN, fileConfig.token, globalConfig.token, ...currentNodeSecretKeys().map(key => process.env[key])],
     shouldStartQueued: (binding) => studioQueuedRowStillPendingOnHub(binding),
     lookupHubTask: async (id) => {
       const data = parseToolJson(await callCommHub("get_task", { task_id: id }, 0));
