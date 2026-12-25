@@ -1,0 +1,106 @@
+# Registration Report — tests/test466-codex-copresence-p3 (#6482, Refs #1532)
+Date 2026-12-25 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4573
+Base fc0979c6591104a4074d25c07ad04c54b30be031
+PR head verified in full-qa bc96a90f1d268f736233957cf830875211a7c917
+Orphan baseline in docs/test-suite-orphan-baseline.txt  6 -> 5
+
+Only test466-codex-copresence-p3 left the list. The full QA job, path trigger and docs-only classifier name the same suite. Product code, release files, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51696104093 · Job ID 159806200946
+- https://github.com/sleep2agi/agent-network/actions/runs/51696104093/job/159806200946
+- `Codex co-presence identity teardown and 4 live mutations (Docker)` completed / success at 2026-12-25T00:49:42Z.
+- `source_commit=61df390916a7d4dd1ef281771ca1150f4d923feb` is the GitHub test merge of the base and PR head above.
+- `runsh_blob=9f62ddf9dfb9f97f2d5af3d572865704abc32944` matches the runner at both commits and in both local runs.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 anet-qa-test466-codex-copresence-p3`
+- `RESULT: PASS (55 checks, 4/4 mutations, restored green)`
+
+After the target passed, the temporary full-qa label was removed at 2026-12-25T00:49:48Z. Cancellation was requested only for run 51696104093 at 2026-12-25T00:49:50Z. GitHub cancelled all 136 jobs still queued in the snapshot. The overall run is marked cancelled. The final totals were 48 successful, 1 failed and 152 cancelled.
+
+Other jobs that failed separately in the temporary run
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51696104093/job/159806200441)
+Both test292 failure messages match https://github.com/sleep2agi/agent-network/actions/runs/51690708582/job/159788308447. The checks flag legacy rename syntax and missing process inspection support in the test4-base image. The rename job definition and fixtures are unchanged.
+
+## Reproduce from the feature commit
+Run from the repository root at bc96a90f1d268f736233957cf830875211a7c917. The command above adds the read-only profile.
+    docker build --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test466-codex-copresence-p3/run.sh)" -f tests/test466-codex-copresence-p3/Dockerfile -t anet-qa-test466-codex-copresence-p3 .
+    docker run --rm --init --network none anet-qa-test466-codex-copresence-p3
+
+## Scope of the offline gate
+The image pins Bun 1.3.14 and Node v22.22.2 by digest and installs Codex 0.147.0 at build time. A disposable local login fixture lets the real app-server and remote TUI start without an upstream account. No inference is tested. The local agent-node build runs from a trusted package path. Runtime state, the real loopback Hub database, the private tmux socket and the writable CLI copy stay under a temporary directory.
+
+Four launches check external stop with a detached marker carrier, survival of a foreign same-name replacement, loss of the bridge, and refusal of self-stop inside the TUI. Additional checks cover corrupt markers, a mixed process group and ordinary legacy cleanup.
+
+## Target job checks
+- PASS real Hub healthy
+- PASS network-scoped node credential issued
+- PASS normal three marked panes and real children
+- PASS normal detached marker descendant alive
+- PASS normal external stop
+- PASS normal marker PID scan empty
+- PASS normal marker removed
+- PASS normal detached descendant reaped
+- PASS normal absent test466-codex
+- PASS normal absent test466-codex-appsrv
+- PASS normal absent test466-codex-桥
+- PASS replacement three marked panes and real children
+- PASS replacement detached marker descendant alive
+- PASS same-name replacement alive before stop
+- PASS external stop with replacement
+- PASS replacement marker PID scan empty
+- PASS replacement marker removed
+- PASS replacement detached descendant reaped
+- PASS replacement absent test466-codex
+- PASS replacement absent test466-codex-桥
+- PASS replacement preserved foreign PID
+- PASS replacement preserved same-name session
+- PASS bridge-loss three marked panes and real children
+- PASS bridge-loss detached marker descendant alive
+- PASS bridge PID matches live marker
+- PASS external stop after bridge SIGKILL
+- PASS bridge-loss marker PID scan empty
+- PASS bridge-loss marker removed
+- PASS bridge-loss detached descendant reaped
+- PASS bridge-loss absent test466-codex
+- PASS bridge-loss absent test466-codex-appsrv
+- PASS bridge-loss absent test466-codex-桥
+- PASS inside three marked panes and real children
+- PASS inside detached marker descendant alive
+- PASS inside stop refused with exit 2
+- PASS inside refusal explains risk
+- PASS inside refusal preserves marker
+- PASS inside refusal leaves app-server alive
+- PASS inside marker PID scan empty
+- PASS inside marker removed
+- PASS inside detached descendant reaped
+- PASS inside absent test466-codex
+- PASS inside absent test466-codex-appsrv
+- PASS inside absent test466-codex-桥
+- PASS corrupt identity refused
+- PASS corrupt marker preserved
+- PASS corrupt preserved foreign PID
+- PASS corrupt preserved same-name session
+- PASS incomplete identity refused
+- PASS incomplete marker preserved
+- PASS incomplete preserved foreign PID
+- PASS incomplete preserved same-name session
+- PASS incomplete proof preserves both group members
+- PASS ordinary legacy stop succeeded
+- PASS ordinary marker-free session removed
+
+## Live mutations
+- WITNESSED-RED: M1 - foreign TUI, app-server and bridge killed without ownership gate (restored PASS)
+- WITNESSED-RED: M2 - real /proc marker carrier missed (restored PASS)
+- WITNESSED-RED: M3 - unreadable post-kill rescan incorrectly succeeded (restored PASS)
+- WITNESSED-RED: M4 - corrupt marker allowed foreign session teardown (restored PASS)
+
+M1 removes three ownership checks in agent-network/bin/cli.ts. M4 changes its corrupt-marker branch. Both require the unintended loss of all three foreign sessions and their PIDs while an unrelated guard session survives. M2 and M3 each change one line of agent-network/src/copresence-identity.ts. Each requires exit 1 and the exact failing Bun test and assertion. Every probe passes before the edit and after byte restoration. A second clean lifecycle in a new home and project reproduces the entire first log.
+
+## Local evidence
+- Both ordinary and read-only UID/GID 1001 containers ran with `--init --network none`. They produced identical logs and matched the remote check and mutation sequence.
+- Wrong source ID, wrong blob and changed script bytes each failed before setup. Separate negative controls rejected a missing edit, a two-line edit and a mismatched failure reason without awarding the affected witness.
+- Registration selftests passed 11/11. Registered suites increased from 355 to 356 of 383 with 22 exemptions and `orphans=5 baseline=5 new=0`.
+- Classifier selftests passed 45/45. The verifier found 70 skippable jobs and 3 matrix jobs. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted repository checks passed. All 14 suite anchors resolved, including six unique edits. The suite scan found zero unchecked anchors. The separate full-tree scan counted 915 -> 921 distinct anchors and exited 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+- Local images and task-specific build records were removed.
