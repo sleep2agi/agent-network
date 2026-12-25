@@ -235,6 +235,8 @@ describe("#4469 reply accounting from the real message feed", () => {
             VALUES (?1, ?2, 'tester', 'eng-node', ?3, 'replied', 'test')`, [id, netA, nodeEngId]);
     const record = async (task_id: string | null, session_key: string | null, turn: string) => {
       const r = await reqJson("POST", TOKEN_USAGE_PATH, nodeEngToken, {
+        // Historical replies must resolve without changing this network's live cost window.
+        hour: "2000-01-02T00",
         task_id, session_key, turn_key: turn + id, model: "claude-sonnet-4-5",
         billing_mode: "api", uncached_input_tokens: 10, cache_read_tokens: 5, output_tokens: 20,
       });
