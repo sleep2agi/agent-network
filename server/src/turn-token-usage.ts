@@ -15,6 +15,7 @@
 //      - `pricing_status`: `"known" | "partial" | "unknown"`. Unknown models yield null + `"unknown"`.
 
 import { db } from "./db.js";
+import { getTurnPriceRule, rateAt, type TurnPriceRule } from "./turn-price-rules.js";
 import { appendNodeScopeFilter, currentHourUtc, reportTokenUsage, type TokenUsageReadOpts } from "./node-token-usage.js";
 
 export const TURN_TOKEN_USAGE_DDL = `
@@ -34,6 +35,24 @@ export const TURN_TOKEN_USAGE_DDL = `
   CREATE INDEX IF NOT EXISTS idx_turn_usage_session ON node_turn_token_usage(network_id, node_id, session_key);
 `;
 db.exec(TURN_TOKEN_USAGE_DDL);
+// Keep old ledger rows unknown. A separate currency column avoids changing the
+// meaning of any existing USD sum and needs no exchange-rate assumptions.
+try {
+  db.exec("ALTER TABLE node_turn_token_usage ADD COLUMN list_cost_cny REAL");
+} catch (err) {
+  if (!/duplicate column name|already exists/i.test(String(err)) && (err as { code?: string }).code !== "42701") throw err;
+}
+
+interface CnyAmounts { estimated_cost_cny?: number; api_equivalent_cny?: number }
+function cnyAmounts(estimate: number | string | null, equivalent: number | string | null): CnyAmounts {
+  return {
+    ...(estimate == null ? {} : { estimated_cost_cny: roundAmount(Number(estimate)) }),
+    ...(equivalent == null ? {} : { api_equivalent_cny: roundAmount(Number(equivalent)) }),
+  };
+}
+function turnCny(mode: string, value: number | string | null): CnyAmounts {
+  return cnyAmounts(mode === "api" ? value : null, mode === "subscription" ? value : null);
+}
 
 export type BillingMode = "api" | "subscription" | "unknown";
 export type PricingStatus = "known" | "partial" | "unknown";
@@ -84,7 +103,7 @@ const HOUR_RE = /^\d{4}-\d{2}-\d{2}T\d{2}$/;
 const PROVIDER_PREFIX_RE = /^[a-z0-9._-]+\//;
 const SNAPSHOT_SUFFIX_RE = /-(?:latest|\d{8}|\d{4}-\d{2}-\d{2}|preview(?:[.-][a-z0-9]+)*)$/;
 const BILLING_MODES = new Set<BillingMode>(["api", "subscription", "unknown"]);
-const roundUsd = (v: number): number => Number(v.toFixed(6));
+const roundAmount = (v: number): number => Number(v.toFixed(6));
 const addNullable = (a: number | null, b: number | null): number | null => (b === null ? a : (a ?? 0) + b);
 
 export function lookupModelPricing(model: string | null | undefined): ModelListPricing | null {
@@ -99,7 +118,7 @@ export function lookupModelPricing(model: string | null | undefined): ModelListP
 export function computeListCostUsd(
   uncachedInputTokens: number, cacheReadTokens: number, outputTokens: number, pricing: ModelListPricing,
 ): number {
-  return roundUsd((uncachedInputTokens * pricing.inputPer1M + cacheReadTokens * pricing.cacheReadPer1M + outputTokens * pricing.outputPer1M) / 1_000_000);
+  return roundAmount((uncachedInputTokens * pricing.inputPer1M + cacheReadTokens * pricing.cacheReadPer1M + outputTokens * pricing.outputPer1M) / 1_000_000);
 }
 
 export interface TurnPricingBreakdown {
@@ -107,15 +126,23 @@ export interface TurnPricingBreakdown {
   estimatedCostUsd: number | null;
   apiEquivalentUsd: number | null;
   pricingStatus: "known" | "unknown";
+  listCostCny?: number;
 }
 
 export function evaluateTurnPricing(args: {
   model: string; billingMode: BillingMode; uncachedInputTokens: number;
   cacheReadTokens: number; outputTokens: number; reportedCostUsd: number | null;
+  custom?: { rule: TurnPriceRule; hour: string } | null;
 }): TurnPricingBreakdown {
-  const actualCostUsd = args.reportedCostUsd === null ? null : roundUsd(args.reportedCostUsd);
-  const pricing = lookupModelPricing(args.model);
+  const actualCostUsd = args.reportedCostUsd === null ? null : roundAmount(args.reportedCostUsd);
+  const rates = args.custom && rateAt(args.custom.rule, args.custom.hour);
+  const pricing = rates
+    ? { inputPer1M: rates.input, cacheReadPer1M: rates.cache, outputPer1M: rates.output }
+    : lookupModelPricing(args.model);
   const listCost = pricing ? computeListCostUsd(args.uncachedInputTokens, args.cacheReadTokens, args.outputTokens, pricing) : null;
+  if (args.custom?.rule.currency === "CNY" && listCost !== null && args.billingMode !== "unknown") {
+    return { actualCostUsd, estimatedCostUsd: null, apiEquivalentUsd: null, listCostCny: listCost, pricingStatus: "known" };
+  }
   const estimatedCostUsd = args.billingMode === "api" && listCost !== null ? listCost : null;
   const apiEquivalentUsd = args.billingMode === "subscription" && listCost !== null ? listCost : null;
   return {
@@ -137,6 +164,7 @@ export type ReportTurnTokenUsageResult =
   | {
       ok: true; deduplicated: boolean; network_id: string; node_id: string; turn_key: string;
       task_id: string | null; session_key: string | null; hour: string; model: string;
+      estimated_cost_cny?: number; api_equivalent_cny?: number;
       billing_mode: BillingMode; pricing_status: "known" | "unknown";
       actual_cost_usd: number | null; estimated_cost_usd: number | null; api_equivalent_usd: number | null;
     }
@@ -153,7 +181,7 @@ function parseNonNegInt(v: unknown, field: string): { ok: true; value: number } 
 function parseOptionalUsd(v: unknown, field: string): { ok: true; value: number | null } | { ok: false; error: string } {
   if (v === undefined || v === null) return { ok: true, value: null };
   if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return { ok: false, error: `invalid_${field}` };
-  return { ok: true, value: roundUsd(v) };
+  return { ok: true, value: roundAmount(v) };
 }
 
 function parseOptionalId(v: unknown, field: string): { ok: true; value: string | null } | { ok: false; error: string } {
@@ -172,13 +200,14 @@ export function reportTurnTokenUsage(input: TurnTokenUsageInput): ReportTurnToke
   const sessionKey = parseOptionalId(input.sessionKey, "session_key");
   if (!sessionKey.ok) return sessionKey;
   const hour = typeof input.hour === "string" && input.hour.trim() ? input.hour.trim() : currentHourUtc();
-  if (!HOUR_RE.test(hour)) return { ok: false, error: "invalid_hour" };
+  if (!HOUR_RE.test(hour) || !Number.isFinite(Date.parse(hour + ":00:00Z"))
+      || new Date(hour + ":00:00Z").toISOString().slice(0, 13) !== hour) return { ok: false, error: "invalid_hour" };
   const rawModel = typeof input.model === "string" ? input.model.trim() : "";
   if (rawModel.length > 100) return { ok: false, error: "invalid_model" };
   const model = rawModel || "unknown";
   const rawMode = input.billingMode == null || input.billingMode === "" ? "unknown" : String(input.billingMode).trim().toLowerCase();
   if (!BILLING_MODES.has(rawMode as BillingMode)) return { ok: false, error: "invalid_billing_mode" };
-  const billingMode = rawMode as BillingMode;
+
 
   const hasUncached = input.uncachedInputTokens != null;
   const uncached = parseNonNegInt(hasUncached ? input.uncachedInputTokens : input.inputTokens, "uncached_input_tokens");
@@ -208,23 +237,24 @@ export function reportTurnTokenUsage(input: TurnTokenUsageInput): ReportTurnToke
     return { ok: false, error: "empty_token_usage" };
   }
 
-  const pricing = evaluateTurnPricing({
-    model, billingMode, uncachedInputTokens: uncached.value,
-    cacheReadTokens: cacheRead.value, outputTokens: output.value, reportedCostUsd: reportedCost.value,
-  });
-
   const outcome = db.transaction(() => {
+    const { rule } = getTurnPriceRule(input.networkId, input.nodeId, model);
+    const billingMode = rule && rule.billing_mode !== "auto" ? rule.billing_mode : rawMode as BillingMode;
+    const pricing = evaluateTurnPricing({
+      model, billingMode, uncachedInputTokens: uncached.value, custom: rule && { rule, hour },
+      cacheReadTokens: cacheRead.value, outputTokens: output.value, reportedCostUsd: reportedCost.value,
+    });
     const res = db.run(
       `INSERT INTO node_turn_token_usage (
          network_id, node_id, turn_key, task_id, session_key, hour, model, billing_mode,
          uncached_input_tokens, cache_read_tokens, output_tokens, reasoning_tokens,
-         reported_cost_usd, estimated_cost_usd, api_equivalent_usd, pricing_status, created_at
-       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, datetime('now'))
+         reported_cost_usd, estimated_cost_usd, api_equivalent_usd, pricing_status, list_cost_cny, created_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, datetime('now'))
        ON CONFLICT(network_id, node_id, turn_key) DO NOTHING`,
       [
         input.networkId, input.nodeId, turnKey, taskId.value, sessionKey.value, hour, model, billingMode,
         uncached.value, cacheRead.value, output.value, reasoning.value,
-        pricing.actualCostUsd, pricing.estimatedCostUsd, pricing.apiEquivalentUsd, pricing.pricingStatus,
+        pricing.actualCostUsd, pricing.estimatedCostUsd, pricing.apiEquivalentUsd, pricing.pricingStatus, pricing.listCostCny ?? null,
       ],
     );
     if (res.changes > 0) {
@@ -233,21 +263,22 @@ export function reportTurnTokenUsage(input: TurnTokenUsageInput): ReportTurnToke
         inputTokens: uncached.value, outputTokens: output.value,
         cacheReadTokens: cacheRead.value, turns: 1, costUsd: pricing.actualCostUsd,
       });
-      return { deduplicated: false as const, stored: null };
+      return { deduplicated: false as const, stored: null, pricing, billingMode };
     }
     const existing = db.get<{
       task_id: string | null; session_key: string | null; hour: string; model: string; billing_mode: string;
       reported_cost_usd: number | string | null; estimated_cost_usd: number | string | null;
-      api_equivalent_usd: number | string | null; pricing_status: string;
+      api_equivalent_usd: number | string | null; list_cost_cny: number | string | null; pricing_status: string;
     }>(
       `SELECT task_id, session_key, hour, model, billing_mode,
-              reported_cost_usd, estimated_cost_usd, api_equivalent_usd, pricing_status
+              reported_cost_usd, estimated_cost_usd, api_equivalent_usd, list_cost_cny, pricing_status
          FROM node_turn_token_usage WHERE network_id = ?1 AND node_id = ?2 AND turn_key = ?3`,
       input.networkId, input.nodeId, turnKey,
     );
-    return { deduplicated: true as const, stored: existing };
+    return { deduplicated: true as const, stored: existing, pricing, billingMode };
   });
 
+  const { billingMode, pricing } = outcome;
   if (outcome.deduplicated && outcome.stored) {
     const s = outcome.stored;
     return {
@@ -255,14 +286,16 @@ export function reportTurnTokenUsage(input: TurnTokenUsageInput): ReportTurnToke
       task_id: s.task_id ?? null, session_key: s.session_key ?? null, hour: s.hour, model: s.model,
       billing_mode: BILLING_MODES.has(s.billing_mode as BillingMode) ? (s.billing_mode as BillingMode) : "unknown",
       pricing_status: s.pricing_status === "known" ? "known" : "unknown",
-      actual_cost_usd: s.reported_cost_usd == null ? null : roundUsd(Number(s.reported_cost_usd)),
-      estimated_cost_usd: s.estimated_cost_usd == null ? null : roundUsd(Number(s.estimated_cost_usd)),
-      api_equivalent_usd: s.api_equivalent_usd == null ? null : roundUsd(Number(s.api_equivalent_usd)),
+      ...turnCny(s.billing_mode, s.list_cost_cny),
+      actual_cost_usd: s.reported_cost_usd == null ? null : roundAmount(Number(s.reported_cost_usd)),
+      estimated_cost_usd: s.estimated_cost_usd == null ? null : roundAmount(Number(s.estimated_cost_usd)),
+      api_equivalent_usd: s.api_equivalent_usd == null ? null : roundAmount(Number(s.api_equivalent_usd)),
     };
   }
   return {
     ok: true, deduplicated: false, network_id: input.networkId, node_id: input.nodeId, turn_key: turnKey,
     task_id: taskId.value, session_key: sessionKey.value, hour, model, billing_mode: billingMode,
+    ...turnCny(billingMode, pricing.listCostCny ?? null),
     pricing_status: pricing.pricingStatus, actual_cost_usd: pricing.actualCostUsd,
     estimated_cost_usd: pricing.estimatedCostUsd, api_equivalent_usd: pricing.apiEquivalentUsd,
   };
@@ -273,10 +306,10 @@ interface StoredTurnRow {
   uncached_input_tokens: number | string; cache_read_tokens: number | string;
   output_tokens: number | string; reasoning_tokens: number | string;
   reported_cost_usd: number | string | null; estimated_cost_usd: number | string | null;
-  api_equivalent_usd: number | string | null; pricing_status: string;
+  api_equivalent_usd: number | string | null; list_cost_cny: number | string | null; pricing_status: string;
 }
 
-export interface TurnTokenUsageModelBucket {
+export interface TurnTokenUsageModelBucket extends CnyAmounts {
   model: string; billing_mode: BillingMode; turn_count: number;
   uncached_input_tokens: number; cache_read_tokens: number; total_input_tokens: number;
   output_tokens: number; reasoning_tokens: number; total_tokens: number; total_tokens_with_cache: number;
@@ -284,7 +317,7 @@ export interface TurnTokenUsageModelBucket {
   pricing_status: PricingStatus;
 }
 
-export interface TurnTokenUsageSummary {
+export interface TurnTokenUsageSummary extends CnyAmounts {
   has_turn_usage: boolean; turn_count: number;
   uncached_input_tokens: number; cache_read_tokens: number; total_input_tokens: number;
   output_tokens: number; reasoning_tokens: number; reasoning_included_in_output: true;
@@ -320,12 +353,13 @@ function summarizeTurnRows(
 
   let uncached = 0, cacheRead = 0, output = 0, reasoning = 0, pricedTurns = 0, unpricedTurns = 0;
   let actualSum: number | null = null, estimatedSum: number | null = null, equivalentSum: number | null = null;
+  let estCny: number | null = null, eqCny: number | null = null;
   const billingModes = new Set<BillingMode>();
   const buckets = new Map<string, {
     model: string; billingMode: BillingMode; turns: number;
     uncached: number; cacheRead: number; output: number; reasoning: number;
     actual: number | null; estimated: number | null; equivalent: number | null;
-    priced: number; unpriced: number;
+    estCny: number | null; eqCny: number | null; priced: number; unpriced: number;
   }>();
 
   for (const r of rows) {
@@ -337,7 +371,12 @@ function summarizeTurnRows(
     const actual = r.reported_cost_usd == null ? null : Number(r.reported_cost_usd);
     const est = r.estimated_cost_usd == null ? null : Number(r.estimated_cost_usd);
     const eq = r.api_equivalent_usd == null ? null : Number(r.api_equivalent_usd);
-    const isPriced = r.pricing_status === "known" && (actual !== null || est !== null || eq !== null);
+    const cny = turnCny(mode, r.list_cost_cny);
+    const cnyEstimate = actual === null ? cny.estimated_cost_cny ?? null : null;
+    const cnyEquivalent = cny.api_equivalent_cny ?? null;
+    estCny = addNullable(estCny, cnyEstimate);
+    eqCny = addNullable(eqCny, cnyEquivalent);
+    const isPriced = r.pricing_status === "known" && (actual !== null || est !== null || eq !== null || r.list_cost_cny != null);
 
     uncached += u; cacheRead += c; output += o; reasoning += reas;
     actualSum = addNullable(actualSum, actual);
@@ -350,13 +389,15 @@ function summarizeTurnRows(
     const key = `${effModel}\0${mode}`;
     let b = buckets.get(key);
     if (!b) {
-      b = { model: effModel, billingMode: mode, turns: 0, uncached: 0, cacheRead: 0, output: 0, reasoning: 0, actual: null, estimated: null, equivalent: null, priced: 0, unpriced: 0 };
+      b = { model: effModel, billingMode: mode, turns: 0, uncached: 0, cacheRead: 0, output: 0, reasoning: 0, actual: null, estimated: null, equivalent: null, estCny: null, eqCny: null, priced: 0, unpriced: 0 };
       buckets.set(key, b);
     }
     b.turns += 1; b.uncached += u; b.cacheRead += c; b.output += o; b.reasoning += reas;
     b.actual = addNullable(b.actual, actual);
     b.estimated = addNullable(b.estimated, est);
     b.equivalent = addNullable(b.equivalent, eq);
+    b.estCny = addNullable(b.estCny, cnyEstimate);
+    b.eqCny = addNullable(b.eqCny, cnyEquivalent);
     if (isPriced) b.priced += 1; else b.unpriced += 1;
   }
 
@@ -368,9 +409,10 @@ function summarizeTurnRows(
       uncached_input_tokens: b.uncached, cache_read_tokens: b.cacheRead, total_input_tokens: bTotalIn,
       output_tokens: b.output, reasoning_tokens: b.reasoning,
       total_tokens: b.uncached + b.output, total_tokens_with_cache: bTotalIn + b.output,
-      actual_cost_usd: b.actual === null ? null : roundUsd(b.actual),
-      estimated_cost_usd: b.estimated === null ? null : roundUsd(b.estimated),
-      api_equivalent_usd: b.equivalent === null ? null : roundUsd(b.equivalent),
+      actual_cost_usd: b.actual === null ? null : roundAmount(b.actual),
+      estimated_cost_usd: b.estimated === null ? null : roundAmount(b.estimated),
+      api_equivalent_usd: b.equivalent === null ? null : roundAmount(b.equivalent),
+      ...cnyAmounts(b.estCny, b.eqCny),
       pricing_status: resolvePricingStatus(b.priced, b.unpriced),
     };
   }).sort((a, b) => (b.total_tokens - a.total_tokens) || a.model.localeCompare(b.model));
@@ -383,9 +425,10 @@ function summarizeTurnRows(
       output_tokens: output, reasoning_tokens: reasoning, reasoning_included_in_output: true,
       total_tokens: uncached + output, total_tokens_with_cache: totalInput + output,
       cache_hit_ratio: totalInput > 0 ? Number((cacheRead / totalInput).toFixed(4)) : null,
-      actual_cost_usd: actualSum === null ? null : roundUsd(actualSum),
-      estimated_cost_usd: estimatedSum === null ? null : roundUsd(estimatedSum),
-      api_equivalent_usd: equivalentSum === null ? null : roundUsd(equivalentSum),
+      actual_cost_usd: actualSum === null ? null : roundAmount(actualSum),
+      estimated_cost_usd: estimatedSum === null ? null : roundAmount(estimatedSum),
+      api_equivalent_usd: equivalentSum === null ? null : roundAmount(equivalentSum),
+      ...cnyAmounts(estCny, eqCny),
       pricing_status: resolvePricingStatus(pricedTurns, unpricedTurns),
       priced_turn_count: pricedTurns, unpriced_turn_count: unpricedTurns,
       billing_modes: [...billingModes].sort(), by_model: byModel,
@@ -395,7 +438,7 @@ function summarizeTurnRows(
 
 const TURN_SELECT = `SELECT node_id, task_id, model, billing_mode,
   uncached_input_tokens, cache_read_tokens, output_tokens, reasoning_tokens,
-  reported_cost_usd, estimated_cost_usd, api_equivalent_usd, pricing_status
+  reported_cost_usd, estimated_cost_usd, api_equivalent_usd, list_cost_cny, pricing_status
   FROM node_turn_token_usage`;
 
 export function readTaskTurnTokenUsage(
@@ -422,7 +465,7 @@ export function readSessionTurnTokenUsage(
 
 /** Per-turn coverage only. A historical hourly aggregate cannot tell a missing
  * bill from an explicitly reported zero. Keep that legacy field unchanged. */
-export interface TurnCostTotals {
+export interface TurnCostTotals extends CnyAmounts {
   turn_count: number;
   unpriced_turn_count: number;
   actual_cost_usd: number | null;
@@ -450,25 +493,32 @@ export function readNetworkTurnCosts(networkId: string, sinceHours: number, opts
     node_id: string; turn_count: number | string; unpriced_turn_count: number | string;
     actual_cost_usd: number | string | null; estimated_only_usd: number | string | null;
     api_equivalent_usd: number | string | null;
+    estimated_cost_cny: number | string | null; api_equivalent_cny: number | string | null;
   }>(
     `SELECT node_id, COUNT(*) AS turn_count,
-            COUNT(*) - COUNT(COALESCE(reported_cost_usd, estimated_cost_usd, api_equivalent_usd)) AS unpriced_turn_count,
+            COUNT(*) - COUNT(COALESCE(reported_cost_usd, estimated_cost_usd, api_equivalent_usd, list_cost_cny)) AS unpriced_turn_count,
             SUM(reported_cost_usd) AS actual_cost_usd,
             SUM(CASE WHEN reported_cost_usd IS NULL THEN estimated_cost_usd END) AS estimated_only_usd,
+            SUM(CASE WHEN reported_cost_usd IS NULL AND billing_mode = 'api' THEN list_cost_cny END) AS estimated_cost_cny,
+            SUM(CASE WHEN billing_mode = 'subscription' THEN list_cost_cny END) AS api_equivalent_cny,
             SUM(api_equivalent_usd) AS api_equivalent_usd
        FROM node_turn_token_usage
       WHERE network_id = ?1 AND hour BETWEEN ?2 AND ?3${scope.clause}
       GROUP BY node_id ORDER BY node_id`,
     ...params,
   );
-  const usd = (v: number | string | null) => v == null ? null : roundUsd(Number(v));
+  const usd = (v: number | string | null) => v == null ? null : roundAmount(Number(v));
   for (const row of rows) {
     const node = {
       node_id: row.node_id, turn_count: Number(row.turn_count), unpriced_turn_count: Number(row.unpriced_turn_count),
       actual_cost_usd: usd(row.actual_cost_usd), estimated_only_usd: usd(row.estimated_only_usd),
       api_equivalent_usd: usd(row.api_equivalent_usd),
+      ...cnyAmounts(row.estimated_cost_cny, row.api_equivalent_cny),
     };
     nodes.push(node);
+    for (const key of ["estimated_cost_cny", "api_equivalent_cny"] as const) {
+      if (node[key] != null) totals[key] = roundAmount((totals[key] ?? 0) + node[key]);
+    }
     totals.turn_count += node.turn_count;
     totals.unpriced_turn_count += node.unpriced_turn_count;
     for (const key of ["actual_cost_usd", "estimated_only_usd", "api_equivalent_usd"] as const) {
@@ -489,9 +539,11 @@ export function readSubscriptionMonth(networkId: string, opts?: TokenUsageReadOp
   const rows = scope.empty ? [] : db.all<{
     node_id: string; turn_count: number | string; unpriced_turn_count: number | string;
     api_equivalent_usd: number | string | null;
+    api_equivalent_cny: number | string | null; cny_turn_count: number | string;
   }>(
     `SELECT node_id, COUNT(*) AS turn_count,
-            COUNT(*) - COUNT(api_equivalent_usd) AS unpriced_turn_count,
+            COUNT(*) - COUNT(COALESCE(api_equivalent_usd, list_cost_cny)) AS unpriced_turn_count,
+            COUNT(list_cost_cny) AS cny_turn_count, SUM(list_cost_cny) AS api_equivalent_cny,
             SUM(api_equivalent_usd) AS api_equivalent_usd
        FROM node_turn_token_usage
       WHERE network_id = ?1 AND hour BETWEEN ?2 AND ?3
@@ -504,7 +556,10 @@ export function readSubscriptionMonth(networkId: string, opts?: TokenUsageReadOp
     nodes: rows.map(row => ({
       node_id: row.node_id, turn_count: Number(row.turn_count),
       unpriced_turn_count: Number(row.unpriced_turn_count),
-      api_equivalent_usd: row.api_equivalent_usd == null ? null : roundUsd(Number(row.api_equivalent_usd)),
+      ...(row.api_equivalent_cny == null ? {} : {
+        api_equivalent_cny: roundAmount(Number(row.api_equivalent_cny)), cny_turn_count: Number(row.cny_turn_count),
+      }),
+      api_equivalent_usd: row.api_equivalent_usd == null ? null : roundAmount(Number(row.api_equivalent_usd)),
     })),
   };
 }
