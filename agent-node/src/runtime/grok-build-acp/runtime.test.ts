@@ -297,3 +297,92 @@ rl.on("line", (line) => {
     }
   });
 });
+
+// #1893 — the ACP child must not inherit the whole agent-node process.env:
+// config `env` secrets and shell proxy vars leaked into the grok subprocess.
+// The sibling grok-build-cli path already projects through the exact
+// allowlist in grok-child-env.ts; the ACP path now does the same.
+describe("runGrokAcpTurn child environment (#1893)", () => {
+  // Fake grok: dumps its own process.env to ENV_FILE on initialize, then
+  // answers the standard handshake + prompt.
+  function writeEnvFake(cwd: string): string {
+    const fake = join(cwd, "fake-grok-env.js");
+    writeFileSync(fake, `#!/usr/bin/env node
+const fs = require("fs");
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+function send(payload) { process.stdout.write(JSON.stringify(payload) + "\\n"); }
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    fs.writeFileSync(process.env.ENV_FILE, JSON.stringify(process.env));
+    send({ jsonrpc: "2.0", id: req.id, result: { authMethods: [{ id: "cached_token" }] } });
+  } else if (req.method === "authenticate") {
+    send({ jsonrpc: "2.0", id: req.id, result: {} });
+  } else if (req.method === "session/new" || req.method === "session/load") {
+    send({ jsonrpc: "2.0", id: req.id, result: { sessionId: "grok-env-session" } });
+  } else if (req.method === "session/prompt") {
+    send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+  }
+});
+`);
+    chmodSync(fake, 0o755);
+    return fake;
+  }
+
+  test("config secrets and proxy vars in process.env do not leak into the ACP child", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "grok-acp-env-leak-"));
+    const envFile = join(cwd, "child-env.json");
+    const saved: Record<string, string | undefined> = {};
+    const set = (key: string, value: string) => {
+      saved[key] = process.env[key];
+      process.env[key] = value;
+    };
+    try {
+      // Secrets a config `env` block would inject into agent-node, plus
+      // shell proxy vars and other ambient credentials.
+      set("ANET_NODE_SECRET", "node-secret-1893");
+      set("COMMHUB_TOKEN", "ntok_secret_1893");
+      set("AWS_SECRET_ACCESS_KEY", "aws-secret-1893");
+      set("HTTP_PROXY", "http://proxy.example.invalid:8080");
+      set("HTTPS_PROXY", "http://proxy.example.invalid:8080");
+      set("ALL_PROXY", "socks5://proxy.example.invalid:1080");
+      set("NO_PROXY", "localhost,127.0.0.1");
+      set("GROK_CODE_XAI_API_KEY", "xai-key-1893");
+      set("XAI_API_KEY", "xai-key-1893");
+      set("PATH", "/usr/local/bin:/usr/bin:/bin");
+      set("LANG", "C.UTF-8");
+      const result = await runGrokAcpTurn({
+        cwd,
+        binary: writeEnvFake(cwd),
+        prompt: "hi",
+        drainMs: 0,
+        env: { ENV_FILE: envFile },
+      });
+      expect(result.sessionId).toBe("grok-env-session");
+      const childEnv = JSON.parse(readFileSync(envFile, "utf8")) as Record<string, string>;
+      // Explicit opts.env overrides still reach the child.
+      expect(childEnv.ENV_FILE).toBe(envFile);
+      // Required inherited vars still reach the child.
+      expect(childEnv.PATH).toBe("/usr/local/bin:/usr/bin:/bin");
+      expect(childEnv.LANG).toBe("C.UTF-8");
+      // Overlay keys are inherited by design: GROK_CODE_XAI_API_KEY is the
+      // hot-secret key the ACP runtime reads for xai.api_key auth.
+      expect(childEnv.GROK_CODE_XAI_API_KEY).toBe("xai-key-1893");
+      // Nothing else from the parent leaks.
+      for (const key of [
+        "ANET_NODE_SECRET", "COMMHUB_TOKEN", "AWS_SECRET_ACCESS_KEY",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "XAI_API_KEY",
+      ]) {
+        expect(childEnv[key]).toBeUndefined();
+      }
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});

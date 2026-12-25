@@ -120,11 +120,14 @@ export const GROK_PTY_CONTROLLED_ENV_KEYS = [
   "ANET_GROK_LEADER_OWNER",
 ] as const;
 
-const GROK_CHILD_ENV_KEYS = new Set<string>([
+export const GROK_CHILD_ENV_KEYS = new Set<string>([
   ...GROK_CHILD_INHERITED_ENV_KEYS,
   ...GROK_CHILD_WINDOWS_INHERITED_ENV_KEYS,
   ...GROK_CHILD_CONTROLLED_ENV_KEYS,
 ]);
+
+/** Platform selector for the inherited-key list (POSIX vs Windows). */
+export type GrokChildInheritedPlatform = NodeJS.Platform;
 
 export interface BuildGrokChildEnvOptions {
   /** Read only the exact inherited-key list above; every other key is ignored. */

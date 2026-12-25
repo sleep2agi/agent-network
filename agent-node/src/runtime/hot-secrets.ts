@@ -28,6 +28,24 @@ import { join } from 'node:path';
 import { readScopedNodeEnv } from '../shared/scoped-secret-env.js';
 
 const COMPUTED_OUTER_KEYS = new WeakMap<ReadonlySet<string>, ReadonlySet<string>>();
+
+/**
+ * Process-wide registry of env keys currently managed by a hot-secret
+ * controller (written to `process.env` by `syncEnvNow` / `applyAfterPersist`).
+ *
+ * #1893 — the ACP child no longer inherits the whole `process.env`; it
+ * projects through an exact allowlist.  Hot-secret keys are not on that
+ * allowlist (they are arbitrary, node-specific names), so the ACP spawn
+ * boundary inherits them from this registry instead of from `process.env`
+ * wholesale.  A key is registered when a controller applies it and
+ * unregistered when it is deleted from the merged store.
+ */
+const HOT_MANAGED_ENV_KEYS = new Set<string>();
+
+/** Snapshot of the env keys currently managed by any hot-secret controller. */
+export function hotManagedEnvKeys(): ReadonlySet<string> {
+  return HOT_MANAGED_ENV_KEYS;
+}
 const COMPUTED_CONFIG_ENV = new WeakMap<ReadonlySet<string>, Record<string, unknown>>();
 
 export interface RawLauncherSecretHandshake {
@@ -401,6 +419,7 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
           changed.push(k);
         }
         managedKeys.add(k);
+        HOT_MANAGED_ENV_KEYS.add(k);
       }
 
       // 2. Delete ONLY keys that belong to `managedKeys` and are no longer in the merged store.
@@ -413,6 +432,7 @@ export function createHotSecretController(deps: HotSecretControllerDeps): HotSec
             changed.push(k);
           }
           managedKeys.delete(k);
+          HOT_MANAGED_ENV_KEYS.delete(k);
         }
       }
 

@@ -32,6 +32,7 @@ import {
   capacityRetryDecision,
   pauseForCapacityRetry,
 } from "../capacity-retry";
+import { projectAcpInheritedEnv } from "../acp-runner/child-env";
 
 // #204 — ACP `session/new` / `session/load` accepts an mcpServers list. Empty
 // list lets Grok CLI fall back to reading `<cwd>/.mcp.json`, which is the
@@ -461,9 +462,32 @@ async function runGrokAcpTurnCore(
   // set a tight `timeoutMs` still get a coherent (≤ timeoutMs) deadline.
   const handshakeTimeoutMs = opts.handshakeTimeoutMs ?? Math.min(45_000, timeoutMs);
   const drainMs = opts.drainMs ?? 15_000;
+  // #1893 — the ACP child must not inherit agent-node's whole process.env:
+  // config `env` secrets and shell proxy vars leaked into the grok subprocess.
+  // Project the inherited side through the reviewed exact allowlist (the same
+  // boundary grok-build-cli uses via grok-child-env.ts) instead of copying
+  // process.env. The allowlist is a *filter*, not a source: only keys it lists
+  // survive from process.env; every other key must come from the explicit
+  // opts.env / managedChildEnv overlays below.
+  //
+  // The overlay keys stay outside the allowlist on purpose:
+  //   - hot secrets (e.g. `GROK_CODE_XAI_API_KEY`): written to process.env by
+  //     the hot-secret controller and intentionally forwarded so a rotated key
+  //     reaches the ACP child without a node restart;
+  //   - `ANET_GROK_BACKEND_TOOLS_HINT` / `ANET_GROK_TUI_FALLBACK`: read on the
+  //     node side from childEnv (hint default, TUI-fallback warning);
+  //   - `ANET_MANAGED_*` ownership markers (managedChildEnv).
+  // The client re-projects through the same allowlist at the spawn boundary
+  // (plus the overlay keys above), so this boundary and the client stay in
+  // sync — one reviewed key list, no second copy.
+  // When `opts.isolatedEnv` is set (#6817), skip host inheritance altogether.
   const rawChildEnv: NodeJS.ProcessEnv = opts.isolatedEnv
     ? { ...(opts.env ?? {}), ...(opts.managedChildEnv ?? {}) }
-    : { ...process.env, ...opts.env, ...(opts.managedChildEnv ?? {}) };
+    : {
+        ...projectAcpInheritedEnv(process.env),
+        ...opts.env,
+        ...(opts.managedChildEnv ?? {}),
+      };
   // #6005 — A warm ACP child serves multiple tasks; never bake a per-turn volatile key
   // like `CURRENT_TASK_ID` into the persistent child's environment or context fingerprint.
   const childEnv = warm ? stripVolatileAcpWarmEnv(rawChildEnv) : rawChildEnv;
