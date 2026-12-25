@@ -15,13 +15,15 @@ import pexpect
 
 
 ANSI_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+# First 7 visible choices rendered on page 1 of createRuntimeChoices() in canonical order
+# (grok-build-cli is experimental #8 below the 7-row initial viewport).
 RUNTIMES = [
     "claude-agent-sdk",
     "claude-code-cli",
     "codex-sdk",
-    "codex-app-server",
+    "codex-cli",
     "grok-build-acp",
-    "grok-build-cli",
+    "antigravity-acp",
     "opencode-cli",
 ]
 PRESETS = ["Anthropic 原生 API", "OpenAI"]

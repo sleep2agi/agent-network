@@ -13,5 +13,4 @@
 # 口径与 #861 一致，便于两边数字直接对比。
 
 test28-pr-review-room
-test384-opencode-local-package-e2e
 test-rename-identity

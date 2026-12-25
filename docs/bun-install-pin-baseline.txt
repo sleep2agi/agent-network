@@ -34,7 +34,6 @@ tests/test28-demo-debate-v2.1.2/Dockerfile
 tests/test28-pr-review-room/Dockerfile
 tests/test30-v0.8-auth-deprecation/Dockerfile
 tests/test380-daemon-telemetry-probe/Dockerfile
-tests/test384-opencode-local-package-e2e/Dockerfile
 tests/test466-codex-copresence-p3/Dockerfile
 tests/test673-claude-image-attachment-block/Dockerfile
 tests/test681-explicit-lifecycle/Dockerfile
