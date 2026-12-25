@@ -9007,7 +9007,11 @@ async function runIsolatedStudioShortSession(opts: {
     : (opts.taskId ? { CURRENT_TASK_ID: opts.taskId } : undefined);
   const promptText = isReadOnly
     ? opts.prompt
-    : buildGrokCommhubPrompt(opts.prompt, opts.from, opts.taskId);
+    // A fresh writer has no previous turn. Do not consume the primary session's goal update.
+    : buildGrokCommhubPrompt(
+        opts.prompt, opts.from, opts.taskId,
+        nextOrgGoalsContextForTurn({ sessionId: null, stateless: true }),
+      );
 
   if (RUNTIME === "antigravity") {
     const { runAgyAcpTurn } = await import("./runtime/antigravity-acp/runtime");
