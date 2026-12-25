@@ -90,6 +90,34 @@ try {
       await check.waitFor({ state: 'hidden' });
       assert.ok(await open.evaluate(el => el === document.activeElement));
     }
+    // The selected computer affects setup instructions, never the package recommendation.
+    const tools = page.locator('#local-runtimes');
+    const currentOs = tools.locator('input:checked');
+    const recommended = await action.getAttribute('href');
+    assert.equal(await currentOs.inputValue(), platform === 'windows' ? 'windows' : 'macos');
+    assert.equal(await tools.locator('details[open]').count(), 0);
+    for (const os of ['windows', 'linux', 'macos']) {
+      await tools.getByText({ macos: 'macOS', windows: 'Windows', linux: 'Linux' }[os], { exact: true }).click();
+      assert.equal(await currentOs.inputValue(), os);
+      assert.equal(await tools.locator('details[open]').count(), 0);
+      const summaries = tools.locator('summary');
+      assert.equal(await summaries.count(), 3);
+      if (os === 'windows') {
+        assert.match(await summaries.nth(0).innerText(), /共存|Shared terminal/);
+        assert.match(await summaries.nth(1).innerText(), /已有服务|Existing server/);
+      }
+      await summaries.first().focus();
+      await page.keyboard.press('Enter');
+      assert.equal(await tools.locator('details[open] dd:visible').count(), 3);
+      await summaries.nth(1).click();
+      assert.equal(await tools.locator('details[open]').count(), 1);
+      const prefix = language === 'zh' ? '' : '/en';
+      assert.equal(await tools.locator('details[open] a').first().getAttribute('href'), prefix + '/guide/opencode');
+      assert.equal(await action.getAttribute('href'), recommended);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    }
+    await tools.locator('details[open] summary').click();
+    await page.evaluate(() => window.scrollTo(0, 0));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     if (process.env.EVIDENCE_DIR && language === 'zh' && platform !== 'windows') {
       await page.screenshot({ path: `${process.env.EVIDENCE_DIR}/${platform}.png`, fullPage: true });
