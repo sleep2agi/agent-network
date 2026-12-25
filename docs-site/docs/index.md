@@ -2,6 +2,7 @@
 layout: page
 sidebar: false
 agentHome: true
+pageClass: anet-front
 title: Agent Network
 hero:
   name: Agent Network

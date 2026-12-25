@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useData } from 'vitepress'
+import HomeRouting from './HomeRouting.vue'
 import secretsArt from '../art/home-secrets.svg?inline'
 import skillsArt from '../art/home-skills.svg?inline'
 import rulesArt from '../art/home-rules.svg?inline'
@@ -32,8 +33,9 @@ const url = (path: string) => tr('', '/en') + path
 const repo = 'https://github.com/sleep2agi/agent-network'
 const title = computed(() => {
   const text: string = frontmatter.value.hero.text
-  const cut = text.indexOf(tr('协作网络', 'multi-agent'))
-  return cut < 0 ? [text, ''] : [text.slice(0, cut), text.slice(cut)]
+  const word = tr('Agent', 'multi-agent')
+  const start = text.indexOf(word)
+  return start < 0 ? [text, '', ''] : [text.slice(0, start), word, text.slice(start + word.length)]
 })
 const capabilities = computed(() => [
   {
@@ -123,15 +125,15 @@ function togglePlayback() {
 onUnmounted(stop)
 const tab = ref(0)
 const handoff = computed(() => [
-  { name: 'Codex', host: 'Linux', color: 'var(--codex)', task: tr('定位问题', 'Diagnose'),
+  { name: 'Codex', host: 'Linux', task: tr('定位问题', 'Diagnose'),
     result: tr('发现重试次数过多，已把日志交给 Claude Code。', 'Found too many retries. Sent the logs to Claude Code.') },
-  { name: 'Claude Code', host: 'Mac mini', color: 'var(--claude)', task: tr('修复代码', 'Patch'),
+  { name: 'Claude Code', host: 'Mac mini', task: tr('修复代码', 'Patch'),
     result: tr('已限制重试次数，请 AGY 检查登录页面。', 'Capped the retries and asked AGY to check the sign-in page.') },
-  { name: 'Antigravity', host: 'MacBook', color: 'var(--agy)', task: tr('检查页面', 'Review UI'),
+  { name: 'Antigravity', host: 'MacBook', task: tr('检查页面', 'Review UI'),
     result: tr('登录页面恢复正常，请 OpenCode 跑回归测试。', 'Sign-in works in the browser. Passed the fix to OpenCode for testing.') },
-  { name: 'OpenCode', host: 'Windows', color: 'var(--opencode)', task: tr('回归测试', 'Test'),
+  { name: 'OpenCode', host: 'Windows', task: tr('回归测试', 'Test'),
     result: tr('登录测试全部通过，已将结果发给 Grok。', 'All login tests passed. Sent the results to Grok.') },
-  { name: 'Grok', host: 'Linux', color: 'var(--vp-c-text-1)', task: tr('整理报告', 'Report'),
+  { name: 'Grok', host: 'Linux', task: tr('整理报告', 'Report'),
     result: tr('已汇总改动和测试结果，修复分支等你审阅。', 'The patch and test report are ready for your review.') },
 ] as const)
 const lastStep = computed(() => step.value === handoff.value.length - 1)
@@ -159,8 +161,8 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
     <section class="launch">
       <div class="wrap opening">
         <div class="pitch">
-          <a class="signature" :href="repo"><span></span>{{ tr('开源 · 自托管', 'Open source · Self-hosted') }} <i/> GitHub ↗</a>
-          <h1 :aria-label="frontmatter.hero.text">{{ title[0] }}<em>{{ title[1] }}</em></h1>
+          <a class="signature" :href="repo"><span class="vpi-social-github" aria-hidden="true"></span>{{ tr('开源 · 自托管', 'Open source · Self-hosted') }} <i/> GitHub ↗</a>
+          <h1 :aria-label="frontmatter.hero.text">{{ title[0] }}<span>{{ title[1] }}</span><em>{{ title[2] }}</em></h1>
           <p>{{ frontmatter.hero.tagline }}</p>
           <div class="choices">
             <a class="solid" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
@@ -170,67 +172,11 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
         </div>
         <div class="scenario">
           <div class="map" role="group" :aria-label="tr('手机和电脑通过 Hub 连接各个节点，选择节点查看示例', 'Phone and desktop connect to agent nodes through the Hub. Select a node to see its step.')">
-            <svg class="fabric wide" viewBox="0 0 640 410" fill="none" aria-hidden="true">
-              <path d="M173 205H212m-7-7 7 7-7 7" class="request"/>
-              <g v-for="(a,i) in handoff" :key="a.name" :style="{color:a.color}">
-                <path :id="'branch-'+i" :d="'M324 205 C394 205 365 '+(41+i*82)+' 449 '+(41+i*82)" :class="{active:step===i}"/>
-                <use v-if="i===step" :href="'#branch-'+i" class="signal"/>
-              </g>
-            </svg>
-            <svg class="fabric compact" viewBox="0 0 360 290" fill="none" aria-hidden="true">
-              <path d="M144 81H202m-7-7 7 7-7 7" class="request"/>
-              <g v-for="(a,i) in handoff" :key="a.name" :style="{color:a.color}">
-                <path :d="'M266 155V166Q266 179 253 179H'+(36+72*i)+'V210'" :class="{active:step===i}"/>
-              </g>
-            </svg>
-            <div class="operator">
-              <img src="/network/client.webp" width="480" height="480" alt="" fetchpriority="high">
-              <b>{{ tr('手机 · 电脑', 'Phone · Desktop') }}</b>
-            </div>
-            <div class="hub">
-              <svg viewBox="185 99 270 240" fill="none" aria-hidden="true">
-              <defs>
-                <linearGradient id="glass" x2=".8" y2="1">
-                  <stop stop-color="#99efff"/><stop offset=".32" stop-color="#458dff"/><stop offset=".65" stop-color="#2852e6"/><stop offset="1" stop-color="#666eff"/>
-                </linearGradient>
-                <linearGradient id="rim">
-                  <stop stop-color="#69beff"/><stop offset=".24" stop-color="#b7f6ff"/><stop offset=".53" stop-color="white"/><stop offset="1" stop-color="#75fff3"/>
-                </linearGradient>
-                <linearGradient id="metal">
-                  <stop stop-color="#315de9"/><stop offset=".05" stop-color="#173788"/><stop offset=".42" stop-color="#2645b9"/>
-                  <stop offset=".5" stop-color="#5f9eff"/><stop offset=".59" stop-color="#10227b"/><stop offset=".96" stop-color="#1c55e0"/><stop offset="1" stop-color="#80dfff"/>
-                </linearGradient>
-                <linearGradient id="ceramic" x2="0" y2="1">
-                  <stop stop-color="var(--plate)"/><stop offset="1" stop-color="var(--trim)"/>
-                </linearGradient>
-                <path id="tile" d="M297 118Q320 106 343 118L429 164Q458 180 429 196L343 243Q320 255 297 243L211 196Q182 180 211 164Z"/>
-                <path id="bevel" d="M196.5 180V198Q196.5 206 211 214L297 261Q320 273 343 261L429 214Q443.5 206 443.5 198V180L320 227Z"/>
-                <g id="plate" stroke-linejoin="round">
-                  <use href="#bevel" fill="url(#metal)" stroke="#548afe"/>
-                  <use href="#tile" fill="url(#ceramic)" stroke="#75c9ff" stroke-width="1.5"/>
-                  <path d="M198 196Q199 202 212 209L297 256Q320 268 343 256L428 209Q441 202 442 196" stroke="#60dfff" stroke-width="2"/>
-                  <path d="m355 248 36-20m6-3 4-2m6-3 4-2" stroke="#a8fff8" stroke-width="3" stroke-linecap="round"/>
-                </g>
-              </defs>
-              <g id="hub-stack" class="chip">
-                <use href="#tile" transform="translate(0 74)" fill="#378bff" class="bloom"/>
-                <use href="#plate" y="52"/>
-                <use href="#plate" y="26"/>
-                <use href="#bevel" fill="url(#metal)" stroke="#93d2ff"/>
-                <use href="#tile" fill="url(#glass)" stroke="url(#rim)" stroke-width="2.5"/>
-                <use href="#tile" transform="translate(25.6 14.4) scale(.92)" stroke="#c4f5ff" opacity=".62"/>
-                <path d="M211 164 297 118Q320 106 343 118L397 147 247 213 211 195Q185 180 211 164" fill="white" opacity=".09"/>
-                <g transform="matrix(1.34 0 -.15 1.02 267 139)">
-                  <path d="M9 72 28 9 47 72V9L79 72V9" stroke="url(#rim)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-                  <circle cx="9" cy="72" r="6.5" fill="#b9edff"/><circle cx="79" cy="9" r="6.5" fill="#90fff6"/>
-                </g>
-                <path d="m213 206 4 2m6 3 4 2m6 3 4 2" stroke="#bcfaff" stroke-width="3" stroke-linecap="round"/>
-              </g>
-              </svg>
-              <b>ANet Hub</b>
-            </div>
+            <HomeRouting :step="step"/>
+            <span class="input-caption">{{ tr('手机 · 电脑', 'Phone · Desktop') }}</span>
+            <span class="hub-caption">ANet Hub</span>
             <button v-for="(a,i) in handoff" :key="a.name" class="node runtime" :data-runtime="a.name"
-              :style="{'--agent':a.color, '--index':i}" :aria-pressed="step===i" @click="select(i)">
+              :aria-label="[a.name, a.host, a.task].join(' · ')" :aria-pressed="step===i" @click="select(i)">
               <img v-for="src in runtimeLogos[a.name]" :key="src" :src="src" alt="">
               <span><b>{{ a.name === 'Antigravity' ? 'AGY' : a.name }}</b><small><span class="host">{{ a.host }} · </span>{{ a.task }}</small></span>
             </button>
@@ -239,12 +185,10 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
             <div class="story">
               <small>{{ tr('任务示例', 'Example') }}</small>
               <b>{{ tr('修复登录超时', 'Fix the login timeout') }}</b>
-              <span class="progress" aria-hidden="true">
-                <i v-for="(a,i) in handoff" :key="a.name" :style="{background:i<=step ? a.color : undefined}"/>
-              </span>
             </div>
-            <p aria-live="polite" aria-atomic="true"><strong :style="{color:handoff[step].color}">{{ handoff[step].name }}</strong> {{ handoff[step].result }}</p>
+            <p aria-live="polite" aria-atomic="true"><strong>{{ handoff[step].name }}</strong> {{ handoff[step].result }}</p>
             <div class="player">
+              <span class="progress" aria-hidden="true">{{ String(step+1).padStart(2,'0') }} <span>/ {{ String(handoff.length).padStart(2,'0') }}</span></span>
               <button :aria-label="lastStep ? tr('回到第一步','First step') : tr('查看下一步','Next step')" @click="select((step+1)%handoff.length)">
                 <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="lastStep ? 'M4 10a8 8 0 1 1 2 8M4 4v6h6' : 'M4 12h16m-7-7 7 7-7 7'"/></svg>
               </button>
@@ -337,81 +281,57 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
         </div>
         <div class="diagram" role="img" :aria-label="hostCopy.detail">
           <svg aria-hidden="true" viewBox="0 0 680 440" fill="none" stroke-linejoin="round" stroke-linecap="round">
-            <defs>
-              <linearGradient id="display" x2=".9" y2="1">
-                <stop stop-color="#87cdff"/><stop offset=".48" stop-color="#427bf5"/><stop offset="1" stop-color="#3443af"/>
-              </linearGradient>
-              <linearGradient id="shell" x2=".2" y2="1">
-                <stop stop-color="#edf7ff"/><stop offset=".45" stop-color="#c7d9f6"/><stop offset="1" stop-color="#7192c9"/>
-              </linearGradient>
-              <linearGradient id="server" x2="1" y2=".5">
-                <stop stop-color="#4d66b1"/><stop offset="1" stop-color="#13265b"/>
-              </linearGradient>
-              <path id="from-client" d="M130 202H335"/>
-              <path id="to-node" d="M335 202H526"/>
-              <path id="to-cloud" d="M134 62C220 62 186 202 288 202"/>
-              <path id="to-machine" d="M378 202C465 202 438 104 520 104"/>
-              <g id="drawer">
-                <rect x="-52" y="-14" width="104" height="25" rx="6" fill="url(#server)" stroke="#789bdb" stroke-width="1.7"/>
-                <path d="M-42-2h14" stroke="#7cecf0" stroke-width="4"/>
-                <path d="M14-2h.1m9 0h.1m9 0h.1m9 0h.1" stroke="#9fc8ff" stroke-width="4"/>
-              </g>
-            </defs>
-            <g class="rings">
-              <circle cx="335" cy="202" r="96"/>
-              <circle cx="335" cy="202" r="132" stroke-dasharray="3 9"/>
-              <circle cx="335" cy="202" r="159"/>
-            </g>
             <g class="links">
-              <g stroke="var(--headline)">
-                <use href="#from-client"/>
-                <template v-if="!localHub">
-                  <use href="#to-cloud"/>
-                  <use href="#to-cloud" transform="translate(0 404) scale(1 -1)"/>
-                </template>
-              </g>
-              <g stroke="var(--teal)">
-                <use v-if="localHub" href="#to-node"/>
-                <template v-else>
-                  <use href="#to-machine"/>
-                  <use href="#to-machine" transform="translate(0 414) scale(1 -1)"/>
-                </template>
-              </g>
+              <path :d="localHub ? 'M132 202H335' : 'M104 202H335'"/>
+              <template v-if="!localHub">
+                <path d="M134 62H176Q194 62 206 82L265 182Q277 202 302 202"/>
+                <path d="M134 346H176Q194 346 206 326L265 222Q277 202 302 202"/>
+                <path d="M390 202H418Q434 202 447 181L486 122Q498 104 520 104"/>
+                <path d="M390 202H418Q434 202 447 223L486 285Q498 305 520 305"/>
+              </template>
+              <path v-else d="M390 202H526"/>
             </g>
-            <g class="devices">
+            <g stroke="var(--ink)" stroke-width="2" fill="var(--paper)">
               <g :transform="localHub ? 'translate(80 202)' : 'translate(80 62)'">
-                <path d="M-9 23h18l4 14h-26zM-20 37h40" fill="url(#shell)" stroke="#80a1d0" stroke-width="2.5"/>
-                <rect x="-48" y="-33" width="96" height="60" rx="7" fill="url(#display)" stroke="url(#shell)" stroke-width="4"/>
-                <path d="M-16 8h22l7 6v-6h3a5 5 0 0 0 5-5v-13a5 5 0 0 0-5-5h-32a5 5 0 0 0-5 5V3a5 5 0 0 0 5 5Z" fill="white"/>
-                <path d="M-10-4h.1M0-4h.1M10-4h.1" stroke="#457df1" stroke-width="5"/>
-                <text y="65">{{ tr('桌面应用','Desktop') }}</text>
+                <path d="M-9 23h18l4 14h-26zM-20 37h40"/>
+                <rect x="-52" y="-34" width="104" height="63" rx="5"/>
+                <rect x="-46" y="-28" width="92" height="51" rx="2" fill="var(--plate)" stroke="none"/>
+                <path d="M-16 8h22l7 6v-6h3a5 5 0 0 0 5-5v-13a5 5 0 0 0-5-5h-32a5 5 0 0 0-5 5V3a5 5 0 0 0 5 5Z" fill="white" stroke="none"/>
+                <path d="M-10-4h.1M0-4h.1M10-4h.1" stroke="var(--plate)" stroke-width="4"/>
+                <text y="70">{{ tr('桌面应用','Desktop') }}</text>
               </g>
               <g v-if="!localHub">
-                <rect x="56" y="160" width="48" height="84" rx="10" fill="url(#display)" stroke="url(#shell)" stroke-width="4"/>
-                <path d="M73 168h14" stroke="#153579" stroke-width="5"/>
-                <path d="m65 202 29-12-8 25-7-10-14-3 29-12-15 15" fill="white" stroke="#e4f7ff" stroke-width="1.5"/>
-                <path d="M72 236h16" stroke="white" stroke-width="3"/>
+                <rect x="56" y="160" width="48" height="84" rx="8"/>
+                <rect x="62" y="166" width="36" height="72" fill="var(--plate)" stroke="none" rx="3"/>
+                <path d="M73 168h14" stroke-width="4"/>
+                <path d="m65 202 29-12-8 25-7-10-14-3 29-12-15 15" fill="white" stroke="white"/>
+                <path d="M72 233h16" stroke="white"/>
                 <text x="80" y="274">{{ tr('手机','Mobile') }}</text>
-                <rect x="34" y="315" width="92" height="60" rx="9" fill="#192c5a" stroke="url(#shell)" stroke-width="3"/>
-                <path d="M45 325h.1m8 0h.1m8 0h.1" stroke="#9fbfff" stroke-width="4"/>
-                <path d="m54 339 12 10-12 10m22 0h18" stroke="#64e4d1" stroke-width="4"/>
-                <text x="80" y="405">{{ tr('命令行','CLI') }}</text>
+                <rect x="30" y="316" width="100" height="60" rx="5"/>
+                <path d="M30 330H130"/>
+                <path d="M39 323h.1m8 0h.1m8 0h.1" stroke-width="4"/>
+                <path d="m52 342 12 10-12 10m22 0h21" fill="none" stroke="var(--blue)" stroke-width="3"/>
+                <text x="80" y="408">{{ tr('命令行','CLI') }}</text>
               </g>
               <g :transform="localHub ? 'translate(578 202)' : 'translate(578 104)'">
-                <rect x="-55" y="-38" width="110" height="76" rx="8" fill="var(--surface)" stroke="url(#shell)" stroke-width="5"/>
-                <image :href="claudeCode" x="-29" y="-29" width="58" height="58"/>
-                <path d="M-68 36H68L62 44H-62Z" fill="url(#shell)" stroke="#8eabd6" stroke-width="1.3"/>
+                <rect x="-54" y="-39" width="108" height="76" rx="6"/>
+                <image :href="claudeCode" x="-29" y="-30" width="58" height="58"/>
+                <path d="M-68 36H68L62 44H-62Z" fill="var(--mat)"/>
                 <text y="76">{{ localHub ? tr('本机','This computer') : tr('笔记本','Laptop') }}</text>
                 <text class="machine-name" y="102">Claude Code</text>
               </g>
               <g v-if="!localHub" transform="translate(578 310)">
-                <use href="#drawer" y="-30"/><use href="#drawer"/><use href="#drawer" y="30"/>
-                <image :href="codex" x="26" y="4" width="47" height="47"/>
+                <g v-for="y in [-32, -2, 28]" :key="y" :transform="'translate(0 '+y+')'">
+                  <rect x="-52" y="-14" width="104" height="25" rx="3"/>
+                  <path d="M-42-2h14" stroke="var(--blue)" stroke-width="4"/>
+                  <path d="M14-2h.1m9 0h.1m9 0h.1m9 0h.1" stroke-width="4"/>
+                </g>
+                <image :href="codex" x="25" y="3" width="47" height="47"/>
                 <text y="78">{{ tr('服务器','Server') }}</text>
                 <text class="machine-name" y="104">Codex</text>
               </g>
             </g>
-            <use class="hub-core" href="#hub-stack" transform="translate(115 54) scale(.6875)"/>
+            <use href="#anet-stack" transform="translate(335 202)"/>
             <text class="hub-name" x="335" y="318">{{ localHub ? tr('内置 Hub','Built-in Hub') : tr('云端 Hub','Cloud Hub') }}</text>
           </svg>
         </div>
@@ -429,410 +349,288 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
   </main>
 </template>
 
+<style>
+.anet-front {
+  --paper: #fcfbf8;
+  --ink: #181c22;
+  --muted: #545b64;
+  --hair: #d8d9d6;
+  --mat: #e4e7e8;
+  --rail: #9fa7af;
+  --blue: #174ed1;
+  --plate: #2055d7;
+  --soft: #f1f2ef;
+  --vp-c-bg: var(--paper);
+  --vp-nav-bg-color: var(--paper);
+  --vp-c-divider: var(--hair);
+  --vp-c-text-1: var(--ink);
+  --vp-c-text-2: var(--muted);
+  --vp-c-brand-1: var(--blue);
+  --vp-layout-max-width: min(1280px, 89vw + 64px);
+  --vp-nav-logo-height: 30px;
+  background: var(--paper);
+  color: var(--ink);
+}
+.dark .anet-front {
+  --paper: #181b20;
+  --ink: #f2f1eb;
+  --muted: #b3b9c2;
+  --hair: #383e45;
+  --mat: #343c48;
+  --rail: #69747f;
+  --blue: #90b4ff;
+  --plate: #285ccf;
+  --soft: #20252c;
+}
+.anet-front .VPNavBarTitle .title { font-size: 19px; font-weight: 660; letter-spacing: -.04em; }
+.anet-front .VPNavBarTitle .logo { margin-right: 9px; }
+@media (min-width:1151px) { .anet-front .VPNavBarSearch .DocSearch-Button { background: var(--soft); border-radius: 6px; } }
+.anet-front .VPFooter { background: var(--paper); }
+@media (max-width:1100px) { .anet-front { --vp-layout-max-width: 1280px; } }
+@media (max-width:620px) { .anet-front .VPNavBarTitle .title { font-size:17px; } }
+</style>
+
 <style scoped>
-.network {
-  --surface: #fff;
-  --headline: #1557c6;
-  --teal: #00776e;
-  --claude: #aa4615;
-  --codex: #1456b7;
-  --opencode: #007163;
-  --agy: #713eca;
-  --track: #6696db;
-  --halo: #8ecbff4d;
-  --haze: #aaa6ff22;
-  --glaze: #f9fcfff2;
-  --plate: #6aa5ff;
-  --trim: #d2f5ff;
-  --glow: #2568ec66;
-  --shine: white;
-  --edge: #d4dfec;
-  --shadow: #244c8b14;
-  --dim: var(--vp-c-text-2);
-  --wash: #edf4ff;
-  color: var(--vp-c-text-1);
-  background: var(--vp-c-bg);
-  font-family: Inter, system-ui, sans-serif;
+.network { font-family: var(--vp-font-family-base); }
+.network :is(a,button,summary):focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.wrap { width: min(1216px,89%); margin: auto; }
+.opening { display:grid; grid-template-columns: 43% 54%; justify-content: space-between; align-items:center; padding: clamp(58px,5vw,78px) 0 clamp(60px,5.3vw,90px); }
+.pitch { min-width: 0; }
+.signature,.more,.choices,.engines,.tourHead,.tabs,.story,.player { display:flex; align-items:center; flex-wrap:wrap; gap:16px; }
+.signature { font-size:14px; color:var(--muted); width:fit-content; gap:10px; line-height:1.6; }
+.signature i { width:1px; height:12px; background:var(--rail); margin-inline:3px; }
+.signature span { color: var(--ink); width:18px; height:18px; }
+h1 { margin: 26px 0 22px; font-size:clamp(42px,4.55vw,64px); font-weight:620; letter-spacing:-.04em; line-height:1.18; }
+h1 em { display:block; font-style:normal; }
+h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; font-weight: 500; font-size:1.03em; letter-spacing:-.055em; color:var(--blue); }
+.english h1 span { display: block; }
+.english h1 { font-size:clamp(38px,4vw,56px); letter-spacing:-.052em; line-height:1.08; }
+.pitch p,.split p,.tour>p { font-size:17px; color:var(--muted); line-height:1.78; text-wrap:pretty; }
+.pitch p { max-width:25.5em; text-wrap:balance; }
+.choices { margin-top:31px; gap:12px; font-weight:560; font-size:16px; }
+.choices .solid,.choices .outline { display:inline-flex; align-items:center; justify-content:center; min-height:48px; padding:0 21px; gap:10px; border-radius:7px; transition:background-color .16s,border-color .16s; }
+.choices .solid { background:var(--plate); color:#fff; }
+.choices .solid:hover { background:#143da5; }
+.choices .outline { border:1px solid var(--rail); }
+.choices .outline:hover { border-color:var(--ink); background:var(--soft); }
+.choices svg,.player svg { width:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.more { gap:24px; margin-top:20px; font-size:14px; color:var(--muted); }
+.more a,.signature,.host-links a { padding-block:4px; }
+.network a:where(:not(.solid,.outline,.screen,.runtime,.capabilities a)):hover { text-decoration:underline; text-underline-offset:4px; color:var(--blue); }
+.scenario { min-width:0; container-type:inline-size; }
+.map { aspect-ratio:670/360; container-type:inline-size; position:relative; display:grid; grid-template-rows:repeat(5,1fr); justify-items:end; }
+.input-caption,.hub-caption { position:absolute; font-weight:540; font-size:clamp(12px,2.3cqw,15px); top:74%; line-height:1.4; transform:translateX(-50%); }
+.input-caption { left:12.8%; }
+.hub-caption { left:43.6%; }
+.runtime { display:flex; align-items:center; gap:.5em; white-space:nowrap; }
+.runtime img { width:1.6em; height:1.6em; object-fit:contain; flex:none; }
+.runtime[data-runtime="Claude Code"] img,.runtime[data-runtime="Codex"] img { transform:scale(1.12); }
+.runtime[data-runtime="OpenCode"] img { transform:scale(.88); }
+.runtime img + img,.dark .runtime[data-runtime="OpenCode"] img:first-child { display:none; }
+.dark .runtime img + img { display:block; }
+.dark .runtime[data-runtime="Grok"] img { filter:invert(1); }
+.node { position:relative; width:29.1%; padding-left:3.3%; gap:.64em; font-size:clamp(13px,2.5cqw,17px); line-height:1.34; text-align:left; border-radius:5px; }
+.node::before { content:""; position:absolute; left:0; transform:translateX(-50%); width:8px; height:8px; border:1.5px solid var(--rail); background:var(--paper); border-radius:50%; }
+.node[aria-pressed=true]::before { border-color:var(--blue); background:var(--blue); width:11px; height:11px; }
+.node b { font-weight:600; letter-spacing:-.02em; }
+.node small { display:block; color:var(--muted); margin-top:2px; font-size:max(11px,.74em); }
+.node:hover b,.node[aria-pressed=true] b { color:var(--blue); }
+.receipt { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; column-gap:10px; border-top:1px solid var(--hair); margin-top:19px; padding-top:9px; }
+.story { gap:2px 12px; line-height:1.48; }
+.story b { font-size:16px; font-weight:610; }
+.story small { font-size:13px; color:var(--muted); }
+.receipt p { grid-column:1 / -1; font-size:14px; color:var(--muted); margin-top:2px; line-height:1.62; text-wrap:pretty; }
+@container (max-width:590px) {
+  .node .host { display:none; }
+  .english .receipt p { min-height:2lh; }
 }
-.dark .network {
-  --surface: #121a28;
-  --headline: #88b3ff;
-  --teal: #62e6d0;
-  --claude: #ffad7a;
-  --codex: #8dc4ff;
-  --opencode: #68e2cb;
-  --agy: #c6a1ff;
-  --track: #608ee4;
-  --halo: #1140a44d;
-  --haze: #4d34a12b;
-  --glaze: #0a1224ee;
-  --plate: #15256f;
-  --trim: #284ed5;
-  --glow: #235dff93;
-  --shine: #ffffff0b;
-  --edge: #293444;
-  --shadow: #0003;
-  --dim: #a8b5c7;
-  --wash: #0d1727;
+@container (max-width:330px) {
+  .english .receipt p { min-height:3lh; }
 }
-.network :is(a,button,summary):focus-visible { outline: 3px solid var(--vp-c-brand-1); outline-offset: 4px; }
-.wrap{width:min(1200px,90%);margin:auto}
-.launch {
-  background: radial-gradient(ellipse 43% 68% at calc(50% + min(24vw,280px)) 38%, var(--halo), transparent),
-    radial-gradient(ellipse 24% 60% at 89% 27%, var(--haze), transparent);
-  overflow: hidden;
+.receipt strong { color:var(--blue); margin-right:5px; font-weight:580; }
+.player { grid-area:1 / 2; gap:2px; }
+.progress { font:13px var(--vp-font-family-mono); margin-right:7px; }
+.progress span { color:var(--muted); }
+.player button { display:grid; place-items:center; width:44px; height:44px; border-radius:50%; }
+.player .play { background:var(--ink); color:var(--paper); }
+.player svg { width:16px; }
+.player button:hover { color:var(--paper); background:var(--blue); }
+@media (min-width:901px) and (max-width:1100px) {
+  .wrap { width:93%; }
+  .pitch .choices a { padding-inline:14px; font-size:14px; }
+  .pitch p { font-size:16px; }
 }
-.control { border-block: 1px solid var(--vp-c-divider); scroll-margin-top: 64px; }
-.opening,.split{display:grid;grid-template-columns:45% 55%;align-items:center}
-.opening{padding:30px 0 43px}
-.pitch{position:relative;z-index:1}
-.signature,.more,.choices,.engines,.tourHead,.tabs,.story,.player{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-.signature{padding:5px 13px;border:1px solid var(--edge);background:var(--glaze);border-radius:24px;font-size:13px;color:var(--dim);gap:10px;width:fit-content}
-.signature i{height:12px;width:1px;background:var(--edge)}
-.signature span{width:7px;height:7px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 4px color-mix(in srgb,var(--teal) 11%,transparent)}
-h1{margin:23px 0 22px;font-size:clamp(42px,4.83vw,73px);font-weight:760;letter-spacing:-.035em;line-height:1.16}
-.network:not(.english) h1{-webkit-text-stroke:.008em}
-.network:not(.english) h1 em{-webkit-text-stroke:0}
-.english h1{font-size:clamp(39px,4.45vw,64px);letter-spacing:-.055em;line-height:1.06}
-h1 em{display:block;width:fit-content;padding-bottom:.06em;font-style:normal;background:linear-gradient(112deg,var(--headline) 4%,var(--teal) 96%);background-clip:text;color:transparent}
-.pitch p,.split p,.tour>p{font-size:17px;line-height:1.8;color:var(--dim);max-width:28em;text-wrap:pretty}
-.pitch p,.control p{width:93%}
-.choices{margin-top:29px;font-size:16px;font-weight:650;gap:14px}
-.choices .solid,.outline{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:51px;padding:0 23px;border-radius:12px;transition:transform .2s,box-shadow .2s}
-.choices .solid{background:linear-gradient(120deg,#2469e7,#344fda);color:#fff;box-shadow:inset 0 1px 0 #ffffff5c,0 5px 20px -6px #1261df8a}
-.choices svg,.player svg{width:19px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
-.outline{color:var(--vp-c-text-1);border:1px solid var(--edge);background:var(--glaze)}
-.outline:hover{background:var(--vp-c-brand-soft);border-color:var(--vp-c-brand-1)}
-.choices .solid:hover{transform:translateY(-2px);box-shadow:0 6px 24px -4px #1261dfad}
-.more{gap:24px;margin-top:24px;font-size:14px;color:var(--dim)}
-.network a:not(.solid, .outline):hover{text-decoration:underline;text-underline-offset:4px}
-.pitch .more a:hover{color:var(--headline)}
-.scenario{min-width:0;isolation:isolate}
-.map {
-  position: relative;
-  aspect-ratio: 640 / 410;
-  max-width: 640px;
-  margin: 0 auto 16px;
-  container-type: inline-size;
+@media (max-width:900px) {
+  .opening { grid-template-columns:1fr; gap:26px; padding:38px 0; }
+  .wrap { width:min(89%,640px); }
+  .pitch p { max-width:32em; }
+  .pitch p,.split p,.tour>p { font-size:16px; }
+  h1 { font-size:clamp(36px,9.8vw,55px); margin:18px 0; }
+  .english h1 { font-size:clamp(34px,9.1vw,49px); }
+  .choices { margin-top:22px; }
+  .more { margin-top:14px; }
 }
-.map::before {
-  content: "";
-  position: absolute;
-  inset: -10% -4%;
-  background: radial-gradient(var(--track) 1px, transparent 1.4px) 50% / 20px 20px;
-  mask-image: radial-gradient(ellipse at 48% 50%, #0005, transparent 72%);
+
+/* All section leads share the same type scale. */
+h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26; font-weight:620; margin:12px 0 0; text-wrap:balance; }
+.driver h2 span,.tourHead small,.split small { display:block; font-size:14px; line-height:1.5; font-weight:570; letter-spacing:.01em; color:var(--blue); }
+.connect,.control,details { scroll-margin-top:88px; }
+.connect { padding:clamp(36px,4vw,54px) 0 44px; border-top:1px solid var(--hair); }
+.driver,.parts h3,.prompt-actions,.parts button { display:flex; align-items:center; gap:10px; }
+.driver,.tourHead { justify-content:space-between; flex-wrap:wrap; align-items:end; }
+.driver h2 { margin:0; }
+.driver h2 span { margin-bottom:12px; }
+.connect p { color:var(--muted); margin-top:14px; line-height:1.75; text-wrap:pretty; }
+.parts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); margin-top:34px; }
+.parts article { display:flex; flex-direction:column; align-items:start; padding-inline:clamp(20px,2.6vw,38px); }
+.parts article + article { border-left:1px solid var(--hair); }
+.parts article:first-child { padding-left:0; }
+.parts article:last-child { padding-right:0; }
+.parts h3 { font-size:19px; font-weight:610; letter-spacing:-.015em; }
+.parts svg { width:23px; stroke-width:1.65; stroke:var(--blue); fill:none; stroke-linecap:round; stroke-linejoin:round; flex-shrink:0; }
+.parts p { font-size:15px; margin:12px 0 16px; }
+.driver a,.parts article > a,.parts button { font-size:14px; font-weight:550; color:var(--blue); }
+.driver a { padding-block:6px; }
+.parts article > a,.prompt-actions { margin-top:auto; display:flex; min-height:42px; align-items:center; }
+.prompt-actions { flex-wrap:wrap; gap:4px 14px; }
+.parts button { min-height:42px; gap:8px; border:1px solid var(--hair); border-radius:6px; padding:7px 12px; text-align:left; line-height:1.4; }
+.parts [data-copy]:hover { border-color:var(--blue); }
+.parts .show-task { color:var(--muted); border-color:transparent; padding-inline:2px; font-weight:500; }
+.parts .show-task:hover { color:var(--blue); text-decoration:underline; }
+.parts button svg { width:16px; }
+.prompt-actions a { font-size:14px; color:var(--muted); padding-block:8px; }
+.parts .preview { user-select:all; overflow-wrap:anywhere; white-space:pre-line; font-size:14px; border-left:2px solid var(--blue); background:var(--soft); padding:14px; }
+.parts:has(.show-task[aria-expanded=true]) :is(article > a,.prompt-actions) { margin-top:0; }
+.engines { border-block:1px solid var(--hair); justify-content:space-between; padding:22px 0; font-size:16px; font-weight:580; letter-spacing:-.016em; }
+.engines .supported { font-size:14px; font-weight:450; color:var(--muted); }
+.engines .runtime { min-height:42px; }
+.network .engines .runtime:hover { color:var(--blue); }
+.capabilities { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); column-gap:clamp(28px,4vw,68px); border-bottom:1px solid var(--hair); padding:44px 0; }
+.capabilities a { display:grid; grid-template-columns:minmax(0,1fr) auto; grid-template-rows:auto auto 1fr; gap:10px; align-items:start; }
+.capabilities .art { width:50px; height:40px; object-position:left center; object-fit:contain; }
+.capabilities .go { grid-area:1 / 2; width:18px; color:var(--rail); align-self:center; }
+.capabilities h2 { grid-column:1 / -1; margin:4px 0 0; font-size:19px; letter-spacing:-.015em; }
+.capabilities p { grid-column:1 / -1; font-size:15px; line-height:1.72; color:var(--muted); white-space:pre-line; }
+.dark .art { filter:brightness(1.9) saturate(.65); }
+.capabilities a:is(:hover,:focus-visible) h2 { color:var(--blue); }
+.capabilities a:is(:hover,:focus-visible) .go { color:var(--blue); }
+.tour,.split { padding:clamp(56px,6vw,92px) 0; }
+.tabs,.host-modes { display:flex; gap:clamp(18px,2vw,28px); border-bottom:1px solid var(--hair); }
+.tabs button,.host-modes button { border-bottom:2px solid transparent; min-height:44px; font-size:15px; color:var(--muted); margin-bottom:-1px; }
+.tabs [aria-pressed=true],.host-modes [aria-pressed=true] { border-bottom-color:var(--blue); color:var(--blue); font-weight:590; }
+.tabs button:hover,.host-modes button:hover { color:var(--blue); }
+.tour>p { margin:18px 0 30px; max-width:48em; }
+.screen { display:block; padding:clamp(8px,2vw,30px); background:var(--soft); border:1px solid var(--hair); border-radius:10px; }
+.screen .dark-shot,.dark .screen .light-shot { display:none; }
+.dark .screen .dark-shot { display:block; }
+.screen img { display:block; border:1px solid var(--hair); border-radius:6px; width:100%; height:auto; }
+details { margin-top:18px; }
+summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px; }
+.split { display:grid; grid-template-columns:.85fr 1.15fr; gap:7%; align-items:center; }
+.split p { margin:20px 0 24px; }
+.split a:not(.solid) { color:var(--blue); font-weight:560; }
+.control { background:var(--soft); border-block:1px solid var(--hair); }
+.control .split { grid-template-columns:42% 55%; gap:3%; padding-block:clamp(42px,5vw,70px); }
+.ownership em { display:block; font-style:normal; }
+.host-modes,.host-modes button,.host-links { display:flex; align-items:center; }
+.host-modes { width:fit-content; margin-top:20px; }
+.host-modes button { gap:7px; }
+.host-modes svg { width:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linejoin:round; stroke-linecap:round; }
+.ownership p { min-height:3lh; }
+.host-links { gap:10px 22px; flex-wrap:wrap; font-size:15px; }
+.split .host-links a:last-child { color:var(--muted); font-weight:500; }
+.diagram { container-type:inline-size; min-width:0; }
+.diagram svg { display:block; width:100%; }
+.diagram text { fill:var(--ink); stroke:none; text-anchor:middle; font-size:19px; font-weight:560; }
+.diagram .machine-name { fill:var(--muted); font-weight:480; font-size:17px; }
+.diagram .hub-name { font-size:22px; }
+.diagram .links { stroke:var(--blue); stroke-width:2.3; }
+.start video { width:100%; border-radius:8px; border:1px solid var(--hair); aspect-ratio:16/9; background:var(--soft); display:block; }
+.start figcaption { font-size:13px; color:var(--muted); margin-top:10px; }
+@container (max-width:520px) {
+  .diagram text,.diagram .hub-name { font-size:24px; }
+  .diagram .machine-name { font-size:22px; }
+  .diagram .links { stroke-width:3; }
 }
-.fabric { width: 100%; height: 100%; position: absolute; inset: 0; pointer-events: none; stroke-linecap: round; stroke-linejoin: round; }
-.compact { display: none; }
-.fabric path { stroke: var(--track); stroke-width: 1.8; opacity: .48; }
-.fabric .request { stroke: var(--headline); stroke-width: 3; opacity: .96; }
-.fabric .active { stroke: currentColor; stroke-width: 2.5; opacity: 1; }
-.fabric .signal { stroke-dasharray: 13 250; animation: packet 2.2s linear 2; filter: drop-shadow(0 0 4px currentColor); }
-@keyframes packet { to { stroke-dashoffset: -263 } }
-.operator,.hub { position: absolute; bottom: 26%; text-align: center; white-space: nowrap; font-size: clamp(13px, 2.68cqw, 18px); }
-.operator { left: -.6%; width: 28%; }
-.operator img { width: 100%; height: auto; filter: drop-shadow(0 9px 10px var(--shadow)); }
-.hub { left: 33%; width: 24%; color: var(--headline); }
-.hub svg { width: 100%; overflow: visible; filter: drop-shadow(0 8px 14px var(--glow)); }
-.operator b,.hub b { display: block; margin-top: 9px; line-height: 1.4; letter-spacing: -.015em; }
-.hub b { font-size: 1.1em; }
-.bloom { filter: blur(17px); opacity: .55; }
-.runtime { display: flex; align-items: center; gap: .5em; white-space: nowrap; }
-.runtime img { width: 1.68em; height: 1.68em; object-fit: contain; flex: none; }
-.runtime[data-runtime="Claude Code"] img, .runtime[data-runtime="Codex"] img { transform: scale(1.16); }
-.runtime[data-runtime="OpenCode"] img { transform: scale(.88); }
-.runtime img + img, .dark .runtime[data-runtime="OpenCode"] img:first-child { display: none; }
-.dark .runtime img + img { display: block; }
-.dark .runtime[data-runtime="Grok"] img { filter: invert(1); }
-.node,.receipt { background: linear-gradient(115deg,var(--surface),var(--glaze)); box-shadow: inset 0 1px 0 var(--shine),0 8px 22px var(--shadow); border: 1px solid var(--edge); border-radius: 15px; }
-.node {
-  position: absolute;
-  top: calc(10% + var(--index) * 20%);
-  right: 0;
-  transform: translateY(-50%);
-  width: 31%;
-  height: 16.6%;
-  font-size: clamp(13px, 2.55cqw, 17px);
-  padding-inline: 2.4%;
-  gap: .8em;
-  text-align: left;
-  line-height: 1.35;
-  transition: border-color .25s, box-shadow .25s;
+@media (max-width:1100px) {
+  .capabilities { grid-template-columns:repeat(2,minmax(0,1fr)); gap:32px 54px; }
+  .capabilities p { white-space:normal; }
 }
-.node img { width: 2.06em; height: 2.06em; }
-.node small { display: block; color: var(--dim); font-size: max(10.5px,.77em); margin-top: .17em; }
-.node[data-runtime="Codex"] img { border-radius: 28%; }
-.node[aria-pressed=true],.node:hover { border-color: var(--agent); box-shadow: 0 0 0 3px color-mix(in srgb,var(--agent) 11%,transparent),0 10px 36px color-mix(in srgb,var(--agent) 16%,transparent); }
-.node[aria-pressed=true]::after { content: ""; width: 8px; height: 8px; position: absolute; left: -4px; top: calc(50% - 4px); background: var(--agent); border-radius: 50%; box-shadow: 0 0 10px var(--agent); }
-.receipt{position:relative;padding:15px 20px;max-width:566px;margin:auto}
-.receipt p { text-wrap: pretty; }
-.story{gap:10px}
-.story small{font-size:12px;padding:0 7px;color:var(--headline);background:var(--vp-c-brand-soft);border-radius:6px}
-.progress{display:flex;gap:4px}
-.progress i{width:13px;height:3px;border-radius:4px;background:var(--edge)}
-.receipt p{color:var(--dim);font-size:14px;margin-top:8px}
-.english .receipt p{min-height:2lh}
-@media(max-width:1050px){.progress{display:none}.english .receipt p{min-height:3lh}}
-.receipt strong{margin-right:6px}
-.player{position:absolute;top:10px;right:12px;gap:4px}
-.player button{display:grid;place-items:center;width:36px;height:36px;border-radius:50%;color:var(--dim)}
-.player .play{color:var(--headline);background:var(--vp-c-brand-soft)}
-.player svg{width:17px}
-.player button:hover{color:var(--vp-c-text-1);background:var(--edge)}
-.connect { scroll-margin-top: 88px; padding: clamp(24px,3vw,40px) 0; border-top: 1px solid var(--edge); }
-.driver, .driver h2, .parts h3, .prompt-actions, .parts button { display: flex; align-items: center; gap: 10px; }
-.driver { justify-content: space-between; flex-wrap: wrap; }
-.driver h2 { margin: 0; font-size: clamp(21px,2.1vw,30px); letter-spacing: -.03em; gap: 14px; }
-.driver h2 span { font-size: .64em; color: var(--headline); background: var(--vp-c-brand-soft); padding: 6px 10px; border-radius: 9px; letter-spacing: -.02em; }
-.connect p { color: var(--dim); margin-top: 14px; line-height: 1.75; text-wrap: pretty; }
-.parts { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); margin-top: 30px; }
-.parts article { display: flex; flex-direction: column; align-items: start; padding-inline: clamp(20px,2.6vw,38px); }
-.parts article + article { border-left: 1px solid var(--edge); }
-.parts article:first-child { padding-left: 0; }
-.parts article:last-child { padding-right: 0; }
-.parts h3 { font-size: 20px; font-weight: 680; letter-spacing: -.025em; }
-.parts svg { width: 26px; stroke-width: 1.75; stroke: var(--headline); fill: none; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
-.parts p { font-size: 15px; margin: 12px 0 16px; }
-.driver a, .parts article > a, .parts button { font-size: 14px; font-weight: 620; color: var(--headline); }
-.parts article > a, .prompt-actions { margin-top: auto; min-height: 40px; display: flex; align-items: center; }
-.prompt-actions { flex-wrap: wrap; gap: 4px 16px; }
-.parts button { min-height: 40px; gap: 7px; border-radius: 10px; background: var(--vp-c-brand-soft); padding: 7px 13px; text-align: left; line-height: 1.4; }
-.parts [data-copy]:hover { box-shadow: inset 0 0 0 1px var(--track); }
-.parts .show-task { background: none; color: var(--dim); padding-inline: 2px; font-weight: 500; }
-.parts .show-task:hover { color: var(--headline); text-decoration: underline; }
-.parts button svg { width: 17px; }
-.prompt-actions a { font-size: 14px; color: var(--dim); padding-block: 8px; }
-.parts .preview { user-select: all; overflow-wrap: anywhere; white-space: pre-line; font-size: 14px; border-radius: 12px; background: var(--vp-c-bg-soft); padding: 14px; }
-.parts:has(.show-task[aria-expanded=true]) :is(article > a,.prompt-actions) { margin-top: 0; }
-@media(max-width:840px) {
-  .parts { grid-template-columns: 1fr; margin-top: 24px; gap: 24px; }
-  .parts article { padding: 0; }
-  .parts article + article { border-left: none; }
-  .parts p { margin: 8px 0 10px; }
-  .parts h3 { font-size: 18px; }
-  .connect > p { font-size: 15px; }
-  .driver h2 { gap: 9px; }
+@media (max-width:900px) {
+  .parts,.start,.control .split { grid-template-columns:minmax(0,1fr); gap:26px; }
+  .parts { margin-top:26px; }
+  .parts article { padding:0; }
+  .parts article + article { border-left:none; }
+  .parts p { margin:8px 0; }
+  .parts h3 { font-size:18px; }
+  .connect > p { font-size:15px; }
+  .engines { justify-content:center; font-size:14px; gap:6px 14px; }
+  .engines .supported { width:100%; text-align:center; }
+  .ownership p { min-height:0; }
+  .start figure { margin-top:6px; }
+  .tourHead { gap:18px; }
+  .tour>p { margin:16px 0 20px; }
 }
-.engines{border-top:1px solid var(--edge);justify-content:space-between;padding:25px 0 29px;font-size:18px;font-weight:650;letter-spacing:-.025em}
-.engines .supported{font-size:14px;font-weight:450;color:var(--dim)}
-.engines .runtime{min-height:36px}
-.network .engines .runtime:hover{text-decoration:none;color:var(--headline)}
-.capabilities {
-  font-family: Inter, "Noto Sans SC", system-ui, sans-serif;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: clamp(12px, 1.35vw, 18px);
+@media (max-width:620px) {
+  .tour,.split { padding-block:42px; }
+  .driver { align-items:start; }
+  .driver h2 { width:100%; }
+  .connect > p { margin-top:8px; }
+  .engines { display:grid; grid-template-columns:repeat(6,auto); column-gap:9px; padding:18px 0; font-size:13px; }
+  .engines .supported { grid-column:1/-1; }
+  .engines .runtime { grid-column:span 2; justify-content:center; }
+  .engines .runtime:nth-child(5) { grid-column:2/span 2; }
+  .capabilities { grid-template-columns:1fr; padding:28px 0; gap:24px; }
+  .capabilities a { grid-template: auto 1fr / 43px minmax(0,1fr) auto; gap:5px 10px; }
+  .capabilities .art { grid-area:1 / 1 / 3 / 2; width:42px; }
+  .capabilities .go { grid-area:1 / 3; align-self:center; }
+  .capabilities h2 { grid-column:2; margin:0; font-size:17px; }
+  .capabilities p { grid-column:2 / 4; font-size:14px; }
+  .tabs { flex-wrap:nowrap; width:100%; justify-content:space-between; gap:4px; }
+  .tabs button,.host-modes button { font-size:14px; }
+  .host-links { font-size:14px; gap:10px 16px; }
+  .screen img { border-radius:4px; }
+  .wrap { width:calc(100% - 40px); }
+  .opening { padding:27px 0 29px; gap:26px; }
+  .english h1 { font-size:min(9.4vw,46px); }
+  .pitch p { font-size:15px; line-height:1.7; }
+  .signature { font-size:13px; }
+  .signature span { width:16px; height:16px; }
+  .choices { gap:10px; font-size:14px; }
+  .choices .solid,.choices .outline { min-height:45px; gap:7px; padding:0 15px; }
+  .more { font-size:13px; gap:19px; }
+  .map { max-width:415px; margin:auto; aspect-ratio:360/266; grid-template-columns:repeat(5,minmax(0,1fr)); grid-template-rows:1fr; }
+  .hub-caption,.input-caption { top:48.7%; font-size:clamp(11px,3.4cqw,14px); }
+  .input-caption { left:23%; }
+  .hub-caption { left:72.8%; }
+  .node { flex-direction:column; align-self:end; align-items:center; padding:4cqw 0 0; height:31.58%; width:100%; gap:5px; font-size:clamp(10.5px,3.1cqw,13px); line-height:1.15; white-space:normal; text-align:center; }
+  .node img { width:2.05em; height:2.05em; }
+  .node small { display:none; }
+  .node::before { top:0; left:50%; transform:translate(-50%,-50%); width:6px; height:6px; }
+  .node[aria-pressed=true]::before { width:9px; height:9px; }
+  .receipt { margin-top:5px; padding-top:6px; }
+  .player { gap:0; }
+  .progress { font-size:11px; margin-right:2px; }
+  .story { gap:1px 8px; }
+  .story b { font-size:14px; }
+  .story small { font-size:12px; }
+  .receipt p { font-size:13px; margin-top:3px; min-height:2lh; }
 }
-.secrets { --light: #92ddff; --tone: #3484ff; --shade: #1543c5; }
-.skills  { --light: #83f4dd; --tone: #06b6a3; --shade: #007367; }
-.rules   { --light: #d8bbff; --tone: #9560ff; --shade: #6031cf; }
-.plans   { --light: #ffdf88; --tone: #ff9b32; --shade: #be400f; }
-.capabilities a {
-  --accent: var(--shade);
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: auto auto 1fr;
-  align-items: start;
-  min-width: 0;
-  padding: 18px clamp(18px, 1.65vw, 24px) 22px;
-  background: radial-gradient(ellipse 82% 78% at 0 0, color-mix(in srgb, var(--tone) 11%, transparent), transparent), var(--surface);
-  border: 1px solid color-mix(in srgb, var(--tone) 13%, var(--edge));
-  border-radius: 20px;
-  box-shadow: 0 3px 9px -5px var(--shadow);
+@media (max-width:380px) {
+  .progress { display:none; }
+  .english .story small { display:none; }
+  .choices .solid,.choices .outline { padding-inline:10px; font-size:13px; gap:5px; }
+  .choices svg { width:16px; }
 }
-.dark .capabilities a { --accent: var(--light); }
-.capabilities .art {
-  max-width: none;
-  width: 72px;
-  height: auto;
-  margin-left: -7px;
-  filter: drop-shadow(0 5px 5px color-mix(in srgb, var(--tone) 18%, transparent));
+@media (max-width:350px) {
+  .english .pitch .choices svg { display:none; }
+  .node b { letter-spacing:-.045em; }
 }
-.capabilities .go {
-  grid-area: 1 / 2;
-  width: 20px;
-  margin-top: 7px;
-  color: var(--accent);
-  opacity: .88;
+@media (prefers-reduced-motion:no-preference) {
+  .capabilities .go { transition:transform .18s; }
+  .capabilities a:is(:hover,:focus-visible) .go { transform:translateX(3px); }
 }
-.capabilities h2 {
-  grid-column: 1 / -1;
-  margin: 14px 0 7px;
-  font-size: clamp(18px, 1.45vw, 21px);
-  line-height: 1.3;
-  letter-spacing: -.025em;
+@media (prefers-reduced-motion:reduce) {
+  .choices .solid,.choices .outline { transition:none; }
 }
-.capabilities p {
-  grid-column: 1 / -1;
-  margin: 0;
-  font-size: 15px;
-  line-height: 1.65;
-  color: var(--dim);
-  white-space: pre-line;
-  text-wrap: pretty;
-}
-.network .capabilities a:is(:hover, :focus-visible) {
-  text-decoration: none;
-  border-color: color-mix(in srgb, var(--accent) 60%, var(--edge));
-  box-shadow: 0 7px 18px -8px color-mix(in srgb, var(--tone) 27%, transparent);
-}
-.capabilities a:is(:hover, :focus-visible) h2 { color: var(--accent); }
-@media (prefers-reduced-motion: no-preference) {
-  .capabilities a { transition: border-color .18s, box-shadow .18s; }
-  .capabilities .art, .capabilities .go { transition: transform .18s; }
-  .capabilities a:is(:hover, :focus-visible) .art { transform: translateY(-3px); }
-  .capabilities a:is(:hover, :focus-visible) .go { transform: translateX(3px); }
-}
-@media (max-width: 1040px) {
-  .capabilities { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .capabilities a { padding: 14px 18px 17px; border-radius: 17px; }
-  .capabilities .art { width: 62px; }
-  .capabilities h2 { margin: 9px 0 5px; }
-  .capabilities p { font-size: 14px; line-height: 1.6; }
-}
-@media (max-width: 560px) {
-  .capabilities { grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  .capabilities a {
-    grid-template: auto 1fr / auto minmax(0, 1fr) auto;
-    gap: 4px 10px;
-    padding: 15px 16px;
-  }
-  .capabilities .art { grid-area: 1 / 1 / 3 / 2; align-self: center; width: clamp(48px, 15vw, 65px); margin-left: -5px; }
-  .capabilities h2 { grid-column: 2; margin: 0; font-size: 17px; }
-  .capabilities .go { grid-area: 1 / 3; margin-top: 2px; width: 18px; }
-  .capabilities p { grid-column: 2 / 4; }
-}
-.tour,.split{padding:clamp(60px,7vw,104px) 0}
-.tourHead{justify-content:space-between;align-items:end}
-.tourHead small,.split small{color:var(--vp-c-brand-1);font:600 14px monospace;letter-spacing:.12em;text-transform:uppercase}
-h2{font-size:clamp(30px,3vw,44px);letter-spacing:-.045em;line-height:1.22;font-weight:720;margin:14px 0 0;text-wrap:balance}
-.tabs{background:var(--vp-c-bg-mute);border-radius:12px;gap:2px;padding:4px}
-.tabs button{border-radius:9px;font-size:15px;padding:9px 17px;color:var(--dim)}
-.tabs [aria-pressed=true]{background:var(--vp-c-bg);box-shadow:0 2px 6px #101c3620;color:var(--vp-c-brand-1);font-weight:650}
-.tour>p{margin:20px 0 32px;max-width:48em}
-.screen{display:block;padding:clamp(12px,3vw,46px);border:1px solid var(--edge);background:linear-gradient(135deg,var(--wash),var(--vp-c-bg-soft),var(--wash));border-radius:24px}
-.screen .dark-shot,.dark .screen .light-shot{display:none}
-.dark .screen .dark-shot{display:block}
-.screen img{border-radius:12px;box-shadow:0 14px 40px var(--shadow);width:100%;height:auto}
-details{scroll-margin-top:88px;margin-top:28px}
-summary{color:var(--vp-c-brand-1);font-weight:600;cursor:pointer;text-align:center;padding:12px}
-.split{grid-template-columns: .85fr 1.15fr;gap:7%}
-.split p{margin:20px 0 24px}.split a:not(.solid){color:var(--vp-c-brand-1);font-weight:600}
-.control {
-  background: radial-gradient(ellipse 35% 85% at calc(50% + 240px) 50%,var(--halo),transparent),var(--vp-c-bg-soft);
-}
-.control .split { grid-template-columns: 40% 58%; gap: 2%; padding-block: clamp(50px,5.5vw,80px); }
-.ownership h2 { font-size: clamp(28px,3.3vw,46px); line-height: 1.25; }
-.network:not(.english) .ownership h2 { -webkit-text-stroke: .012em; }
-.ownership em { display: block; font-style: normal; color: var(--headline); }
-.host-modes, .host-modes button, .host-links { display: flex; align-items: center; }
-.host-modes { width: fit-content; padding: 4px; margin-top: 26px; background: var(--vp-c-bg-mute); border: 1px solid var(--edge); border-radius: 13px; }
-.host-modes button { gap: 7px; padding: 8px 14px; color: var(--dim); font-size: 14px; font-weight: 600; border-radius: 9px; }
-.host-modes [aria-pressed=true] { background: var(--surface); color: var(--headline); box-shadow: 0 2px 6px var(--shadow); }
-.host-modes button:hover { color: var(--headline); }
-.host-modes svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
-.ownership p { min-height: 3lh; text-wrap: pretty; }
-.host-links { gap: 12px 24px; flex-wrap: wrap; font-size: 15px; }
-.split .host-links a:last-child { color: var(--dim); font-weight: 500; }
-.diagram {
-  container-type: inline-size;
-  position: relative;
-  min-width: 0;
-  color: var(--vp-c-text-1);
-}
-.diagram svg { display: block; width: 100%; overflow: visible; }
-.diagram text { fill: currentColor; text-anchor: middle; font-size: 18px; font-weight: 630; }
-.diagram .machine-name { fill: var(--dim); font-weight: 500; font-size: 16px; }
-.diagram .hub-name { fill: var(--headline); font-size: 22px; font-weight: 700; }
-.rings { stroke: var(--track); stroke-width: 1.2; opacity: .24; }
-.rings circle:first-child { fill: var(--halo); }
-.rings circle:last-child { opacity: .42; }
-.diagram .links { stroke-width: 2.25; stroke-dasharray: 5 6; }
-.diagram .devices { filter: drop-shadow(0 6px 8px var(--shadow)); }
-.diagram .hub-core { filter: drop-shadow(0 8px 18px var(--glow)); }
-@container (max-width: 520px) {
-  .diagram text { font-size: 24px; }
-  .diagram .machine-name { font-size: 21px; }
-  .diagram .hub-name { font-size: 26px; }
-  .diagram .links { stroke-width: 3; }
-}
-@media(max-width: 840px) {
-  .control { background: radial-gradient(ellipse 55% 40% at 50% 75%,var(--halo),transparent),var(--vp-c-bg-soft); }
-  .control .split { grid-template-columns: 1fr; gap: 36px; }
-  .ownership h2 { font-size: clamp(28px,8.2vw,40px); }
-  .ownership p { min-height: 0; width: 100%; }
-  .host-modes button { font-size: 13px; padding-inline: 10px; }
-  .host-links { font-size: 14px; gap: 10px 16px; }
-}
-.start video{width:100%;height:auto;border-radius:18px;border:1px solid var(--edge);aspect-ratio:16/9;background:var(--surface);display:block}figcaption{font-size:13px;color:var(--dim);margin-top:10px}
-@media(max-width:1150px){
-  .wrap{width:92%}.engines{font-size:16px}.receipt p{min-height:2lh}
-}
-@media(min-width:841px) and (max-width:1110px){
-  .node .host{display:none}
-  .node{width:32.5%;padding-inline:1.7%;gap:.58em;letter-spacing:-.025em}
-  .pitch .choices{gap:9px}
-  .pitch .choices :is(.solid,.outline){padding-inline:12px;font-size:14px;gap:6px}
-}
-@media(max-width:840px){
-  .opening,.split{grid-template-columns:1fr;gap:30px}
-  .opening{padding:40px 0 30px}.wrap{width:min(92%,620px)}.pitch{text-align:center}
-  .pitch p,.signature,h1 em{margin-inline:auto}.pitch .choices,.more,.engines{justify-content:center}
-  .engines{gap:10px 19px}.engines .supported{width:100%;text-align:center}.start .more{justify-content:start}
-  .screen{border-radius:16px}.tabs button{font-size:14px;padding:8px 11px}
-  .split p,.tour>p{max-width:none}.pitch p,.split p,.tour>p{font-size:16px}
-  h1{font-size:clamp(40px,9vw,64px)}.english h1{font-size:clamp(40px,8vw,60px)}
-}
-@media(max-width:640px){
-  .launch{background:radial-gradient(ellipse 65% 31% at 50% 54%,var(--halo),transparent)}
-  .engines{display:grid;grid-template-columns:repeat(6,auto);gap:10px 8px;justify-content:center;padding:20px 0}
-  .engines .supported{grid-column:1/-1}
-  .engines .runtime{grid-column:span 2;justify-content:center}
-  .engines .runtime:nth-child(5){grid-column:2/span 2}
-  .map { aspect-ratio: 360 / 290; max-width: 440px; }
-  .wide, .node small { display: none; }
-  .compact { display: block; }
-  .operator,.hub { bottom: 47.4%; font-size: clamp(13px,4.1cqw,17px); }
-  .operator { left: 5%; width: 34%; }
-  .hub { left: 56.4%; width: 35%; }
-  .operator b,.hub b { margin-top: 5px; }
-  .node {
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-    transform: none;
-    top: 71%;
-    left: calc(var(--index) * 20% + .7%);
-    width: 18.6%;
-    height: 28%;
-    padding: 0;
-    border-radius: 12px;
-    gap: .55em;
-    font-size: clamp(10px,3.15cqw,13px);
-    letter-spacing: -.035em;
-    white-space: normal;
-    text-align: center;
-  }
-  .node img { width: 2.5em; height: 2.5em; }
-  .node b { display: block; min-height: 2.2em; line-height: 1.12; }
-  .node[aria-pressed=true]::after { top: -4px; left: calc(50% - 4px); }
-}
-@media(max-width:520px){
-  .opening{padding-top:30px;gap:23px}.signature{font-size:12px}
-  h1{font-size:11vw;margin:17px 0 13px}.english h1{font-size:9.6vw}
-  .pitch p{width:100%;font-size:15px}.choices{gap:10px;margin-top:20px}
-  .choices .solid,.outline{font-size:14px;min-height:46px;padding:0 14px;gap:7px}
-  .receipt{padding:13px 14px}.story{gap:6px;font-size:14px}.story small{font-size:11px}
-  .receipt p{font-size:13px}.player{right:8px;top:7px;gap:1px}.progress i{width:9px}
-  .tabs{flex-wrap:nowrap;width:100%;justify-content:space-between}.tabs button{font-size:13px;flex:auto;padding:8px 3px}
-  .tourHead{gap:22px}.more{gap:16px;margin-top:15px}.engines{font-size:14px}.screen img{border-radius:6px}
-}
-@media(max-width:405px){
-  .engines{font-size:13px;column-gap:4px}
-  .choices .solid,.outline{padding:0 10px;gap:5px;font-size:13px}
-  .english .signature{font-size:11px;gap:6px;justify-content:center}
-  .progress{display:none}.english .story small{display:none}
-}
-@media(prefers-reduced-motion:reduce){.fabric .signal{animation:none}.choices .solid:hover{transform:none}}
 </style>

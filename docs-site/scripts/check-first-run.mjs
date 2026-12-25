@@ -2,6 +2,33 @@ import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 
+// Exercise the actual handoff before following the first-run link. Both the
+// compact and wide drawings need to end at the selected runtime's control.
+async function checkHandoff(page, mobile) {
+  await page.locator('[data-copy="hub"]').waitFor() // hydrated
+  await page.evaluate(() => document.fonts.ready)
+  const buttons = page.locator('.map button[data-runtime]')
+  assert.equal(await buttons.count(), 5)
+  const height = await page.locator('.launch').evaluate(el => el.clientHeight)
+  for (const button of await buttons.all()) {
+    await button.click()
+    const name = await button.getAttribute('data-runtime')
+    assert.equal(await button.getAttribute('aria-pressed'), 'true')
+    assert.equal(await page.locator('.receipt strong').textContent(), name)
+    const gap = await button.evaluate((el, compact) => {
+      const path = document.querySelector('.routing svg' + (compact ? '.compact' : '.wide') + ' .trace.lit')
+      const tip = path.getPointAtLength(path.getTotalLength()).matrixTransform(path.getScreenCTM())
+      const box = el.getBoundingClientRect()
+      return Math.hypot(tip.x - box.left - (compact ? box.width / 2 : 0),
+        tip.y - box.top - (compact ? 0 : box.height / 2))
+    }, mobile)
+    assert(gap < 2, name + ' connector misses its button by ' + gap + 'px')
+    assert.equal(await page.locator('.launch').evaluate(el => el.clientHeight), height)
+  }
+  await page.locator('.player button').first().press('Enter')
+  assert.equal(await buttons.first().getAttribute('aria-pressed'), 'true')
+}
+
 export async function checkFirstRun(browser, origin, shots) {
   if (shots) await mkdir(shots, { recursive: true })
   for (const [lang, width, colorScheme] of [['', 390, 'light'], ['/en', 320, 'dark'], ['', 1440, 'dark'], ['/en', 1280, 'light']]) {
@@ -28,6 +55,7 @@ export async function checkFirstRun(browser, origin, shots) {
     }
     try {
       await page.goto(origin + lang + '/')
+      await checkHandoff(page, mobile)
       await page.locator('.pitch .more a[href="' + path + '"]').click()
       await page.locator('.start-paths[data-active="desktop"]').waitFor()
       await shot('desktop')
