@@ -111,6 +111,9 @@ describe("Codex cumulative-to-delta tracker", () => {
     expect(codexSdkTurnUsage(cumulative, "worker", false, null, after)).toEqual({ ...cumulative, reasoning_tokens: 20 });
     expect(codexSdkTurnUsage(current, "main", true, prev, null)).toEqual(current);
     expect(codexSdkTurnUsage(null, "main", true, prev, after)).toBeNull();
+    const differentCache = { ...current, cached_input_tokens: 3 };
+    expect(codexSdkTurnUsage(differentCache, "main", true, prev, after)).toEqual(differentCache);
+    expect(codexSdkTurnUsage(cumulative, "main", true, after.total, after)).toBeNull();
 
     // Duplicate notification with unchanged totals produces null (no double-reporting)
     const dup = tracker.consume("th-fresh", {

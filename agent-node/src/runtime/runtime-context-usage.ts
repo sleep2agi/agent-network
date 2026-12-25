@@ -200,7 +200,8 @@ export function codexSdkTurnUsage(
   const delta = tracker.consume(threadId, after, { resumed });
   if (!delta) return matchesTotal ? null : raw;
   const input = delta.inputTokens + delta.cacheReadTokens;
-  if (!matchesTotal && (input !== raw.input_tokens || delta.outputTokens !== raw.output_tokens)) return raw;
+  if (!matchesTotal && (input !== raw.input_tokens || delta.outputTokens !== raw.output_tokens
+    || (raw.cached_input_tokens != null && delta.cacheReadTokens !== raw.cached_input_tokens))) return raw;
   return {
     input_tokens: input, cached_input_tokens: delta.cacheReadTokens,
     output_tokens: delta.outputTokens, reasoning_tokens: delta.reasoningTokens,

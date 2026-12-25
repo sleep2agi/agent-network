@@ -2953,6 +2953,7 @@ const register = async () => {
     grokSessionId,
     opencodeSessionId,
     agySessionId,
+    codexAppServerThreadId,
     fallbackSessionId: SESSION_ID,
   });
   const payload = {
@@ -3368,6 +3369,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     grokSessionId,
     claudeSessionId,
     agySessionId,
+    codexAppServerThreadId,
     fallbackSessionId: SESSION_ID,
   });
   // #2293 —— 只在 opencode v2 且本进程记过 loopback 端点时才真的去读(见该函数注释)。
