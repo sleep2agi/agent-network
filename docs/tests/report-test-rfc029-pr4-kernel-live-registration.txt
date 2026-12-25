@@ -1,0 +1,92 @@
+# Registration Report — tests/test-rfc029-pr4-kernel-live (#6482, Refs #1532)
+Date 2026-12-25 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4572
+Base 6bd8e8318cc1723b99f18e0f41eb1f2920265d38
+PR head verified in full-qa 7f49852d8bcc3ec8ba4cb5e94c906bc91d6c5427
+Orphan baseline in docs/test-suite-orphan-baseline.txt  7 -> 6
+
+Only test-rfc029-pr4-kernel-live left the list. The full QA job, path trigger and docs-only classifier name the same suite. Product code, release files, exemptions and scripts/test-inventory-baseline.json are unchanged.
+
+## Remote Offline Docker Verification
+- Workflow `anet QA (v0)` · Run ID 51690708582 · Job ID 159788308736
+- https://github.com/sleep2agi/agent-network/actions/runs/51690708582/job/159788308736
+- `RFC-029 OpenCode ACP kernel, restart and live mutations (Docker)` completed / success at 2026-12-25T00:10:11Z.
+- `source_commit=7b134d59a2fed09354285154a9a8be2fa3b91d2a` is the GitHub test merge of the base and PR head above.
+- `runsh_blob=b43cb670707927ab110036fed1670cd2c6d12b20` matches the runner at both commits and in both local runs.
+- `docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 --tmpfs /run/user/1001:rw,exec,nosuid,nodev,size=128m,uid=1001,gid=1001,mode=0700 anet-qa-test-rfc029-pr4-kernel-live --offline`
+- `RESULT: PASS (34 checks, 8/8 mutations, restored green)`
+
+After the target passed, the temporary full-qa label was removed at 2026-12-25T00:10:16Z. Cancellation was requested only for run 51690708582 at 2026-12-25T00:10:19Z. GitHub cancelled all 119 jobs still queued in the snapshot. The overall run is marked cancelled. The final totals were 62 successful, 2 failed and 136 cancelled.
+
+Other jobs that failed separately in the temporary run
+- CommHub base REST + MCP lifecycle, CLI node and auth e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51690708582/job/159788307585)
+- test292 canonical node rename and lifecycle e2e (Docker) (https://github.com/sleep2agi/agent-network/actions/runs/51690708582/job/159788308447)
+Both test292 failure messages match https://github.com/sleep2agi/agent-network/actions/runs/51684530568/job/159768361749. The checks flag legacy rename syntax and missing process inspection support in the test4-base image. The rename job definition and fixtures are unchanged.
+The test4-base job reported 59 passes and 3 failures. The same send_task, send_message and special-character cases reported alias_offline in https://github.com/sleep2agi/agent-network/actions/runs/51675669265/job/159738654544. Its job definition, fixture and product sources are unchanged.
+
+## Reproduce from the feature commit
+Run from the repository root at 7f49852d8bcc3ec8ba4cb5e94c906bc91d6c5427. Select --offline explicitly. The command above adds the read-only profile.
+    docker build --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test-rfc029-pr4-kernel-live/run.sh)" -f tests/test-rfc029-pr4-kernel-live/Dockerfile -t anet-qa-test-rfc029-pr4-kernel-live .
+    docker run --rm --init --network none anet-qa-test-rfc029-pr4-kernel-live --offline
+
+## Scope of the offline gate
+The offline gate uses Bun 1.3.14, Node v22.22.2, the pinned OpenCode 1.18.34 executable and the production ACP runtime. Only the upstream model endpoint is a local streaming fixture. The empty disposable project explicitly enables custom provider configuration. Every child starts with a fresh writable state tree. The original no-argument online check and its eight assertions remain available to test226 and via `--live`. No connected free-model success is claimed here.
+
+Two prompts must run in one child and ACP session. The next request must include the first prompt, the first answer and the new prompt in order. A second child attempts session/load with the saved ID. This build isolates the local database per launch, so the runtime must report the failed load, persist a different session ID and apply the second model. The restarted request must contain only the fresh prompt. Every turn checks the exact streamed and reduced text, single consumption and end_turn. Both clients must exit once and leave no orphan process.
+
+## Target job checks
+- PASS initial real ACP child
+- PASS initial explicit load policy
+- PASS initial fresh session identity
+- PASS initial persisted once
+- PASS first one correlated prompt
+- PASS first ordered conversation
+- PASS first selected model
+- PASS first submitted then consumed once
+- PASS first exact live chunks
+- PASS first exact reply
+- PASS first terminal end_turn
+- PASS followup one correlated prompt
+- PASS followup ordered conversation
+- PASS followup selected model
+- PASS followup submitted then consumed once
+- PASS followup exact live chunks
+- PASS followup exact reply
+- PASS followup terminal end_turn
+- PASS followup same child and session
+- PASS initial one exit and no orphan
+- PASS initial under three minutes
+- PASS restart real ACP child
+- PASS restart explicit load policy
+- PASS restart fresh session identity
+- PASS restart persisted once
+- PASS restart one correlated prompt
+- PASS restart ordered conversation
+- PASS restart selected model
+- PASS restart submitted then consumed once
+- PASS restart exact live chunks
+- PASS restart exact reply
+- PASS restart terminal end_turn
+- PASS restart one exit and no orphan
+- PASS restart under three minutes
+
+## Live mutations
+- WITNESSED-RED: prompt - first ordered conversation
+- WITNESSED-RED: stream - first exact live chunks
+- WITNESSED-RED: reply - first exact reply
+- WITNESSED-RED: stop - first terminal end_turn
+- WITNESSED-RED: exit - initial one exit and no orphan
+- WITNESSED-RED: load - restart explicit load policy
+- WITNESSED-RED: persist - restart persisted once
+- WITNESSED-RED: model - restart selected model
+
+Each mutant changes one line in a private copy of agent-node/src/runtime/opencode-acp/runtime.ts or events.ts. Each fresh case must reproduce the successful prefix and fail with the exact assertion and exit code 1. The runner restores and compares each source file, replays all three turns and byte-compares the clean logs.
+
+## Local evidence
+- Both ordinary and read-only UID/GID 1001 containers ran with `--init --network none`. They produced identical logs and matched the remote check and mutation sequence.
+- Wrong source ID, wrong blob and changed script bytes each failed before setup. Separate negative controls rejected a missing edit, a two-line edit and a mismatched failure reason without awarding a witness.
+- Both connected entry points rejected an unsupported release pin with exit 1. The offline runner rejected report and free-model overrides, and mixed flags failed with exit 2.
+- Registration selftests passed 11/11. Registered suites increased from 354 to 355 of 383 with 22 exemptions and `orphans=6 baseline=6 new=0`.
+- Classifier selftests passed 45/45. The verifier found 69 skippable jobs and 3 matrix jobs. Source binding passed for 92/92 L1 entries.
+- 25/25 targeted repository checks passed. All eight mutation anchors matched exactly once. The suite scan found zero unchecked anchors. The separate full-tree scan counted 911 -> 915 distinct anchors (four shared) and exited 1 on both revisions with the same seven stale and nine unchecked entries elsewhere.
+- Local images and task-specific build records were removed.
