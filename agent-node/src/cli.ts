@@ -86,6 +86,7 @@ import {
   buildClaudeContextUsageSnapshot,
   buildCodexContextUsageSnapshot,
   createCodexUsageDeltaTracker,
+  codexSdkTurnUsage,
   extractClaudeAssistantContextTokens,
   type CodexTokenUsagePayload,
   type ContextUsageHeartbeatSnapshot,
@@ -2282,7 +2283,8 @@ function turnControlCapabilities(): { turn_interrupt_capable: boolean; turn_stee
   // Grok 的 CLI 模式不走 ACP，没有取消通道 ⇒ 不报能力。
   const acpInterrupt = RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp");
   return {
-    turn_interrupt_capable: opencodeCopresence || claudeInterrupt || codexAppServer || acpInterrupt,
+    turn_interrupt_capable: opencodeCopresence || claudeInterrupt || codexAppServer || acpInterrupt
+      || (RUNTIME === "codex" && isLiveMultiSessionStudioActive()),
     turn_steer_capable: opencodeCopresence || codexAppServer,
   };
 }
@@ -6154,6 +6156,7 @@ async function processWithCodex(
   from: string,
   images?: string[],
   evidence?: TaskRuntimeEvidenceReporter,
+  studio?: { taskId: string; signal?: AbortSignal },
 ): Promise<string> {
   // Ensure system-installed codex binary is found (npm global bin)
   try {
@@ -6188,8 +6191,10 @@ async function processWithCodex(
     Codex = sdkMod.Codex;
   }
 
-  if (!codexThread) {
-    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution(), buildLiveOwnedChildEnv());
+  studio?.signal?.throwIfAborted();
+  if (!codexThread || studio) {
+    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution(),
+      studio ? { ...buildLiveOwnedChildEnv(), CURRENT_TASK_ID: studio.taskId } : buildLiveOwnedChildEnv());
     const codexModel = resolveCodexModel(MODEL);
     // #149 (Vincent 5448) — yolo flags now read from config.json `flags` block
     // (written by anet wizard for codex-sdk runtime), fall back to hardcoded
@@ -6218,6 +6223,8 @@ async function processWithCodex(
     }
   }
 
+  const resumedThreadId = codexThread?.id || SESSION_ID || null;
+  const beforeTurn = readCodexRolloutUsageForThread(resumedThreadId)?.total;
   const codexModelName = resolveCodexModel(MODEL);
   log(`[codex] model=${codexModelName} thread=${codexThread?.id || "new"}`);
   let promptText = prependConfiguredSecretKeysHint(task, codexSecretKeysHint.nextHint()); // developer_instructions 已包含行为规则，首轮/热更新时补充最新密钥变量名
@@ -6243,6 +6250,8 @@ async function processWithCodex(
     // cancellation cleanly when the deadline fires.
     const outcome = await withTimeout(
       async (signal) => {
+        if (studio?.signal) signal = AbortSignal.any([signal, studio.signal]);
+        signal.throwIfAborted();
         localStreamBus.emitPhase("connecting");
         const { events } = await codexThread.runStreamed(input, { signal });
         localStreamBus.emitPhase("prompting");
@@ -6278,6 +6287,8 @@ async function processWithCodex(
       CODEX_TIMEOUT_MS,
       "codex-turn",
     );
+    outcome.usage = codexSdkTurnUsage(outcome.usage, codexThread?.id, !!resumedThreadId && resumedThreadId === codexThread?.id,
+      beforeTurn, readCodexRolloutUsageForThread(codexThread?.id));
     const dt = Date.now() - t0;
     const inTokens = outcome.usage?.input_tokens || 0;
     log(`[codex] done | ${dt}ms | in=${inTokens} out=${outcome.usage?.output_tokens || 0} | items=${outcome.itemCount}`);
@@ -6293,7 +6304,9 @@ async function processWithCodex(
     // 而 0 会被读成「没跑过」）。
     reportTokenUsage(MODEL, outcome.usage?.input_tokens, outcome.usage?.output_tokens, {
       turns: 1,
+      ...(studio ? { taskId: studio.taskId } : {}),
       inputIncludesCacheRead: true,
+      reasoningTokens: outcome.usage?.reasoning_tokens,
       sessionKey: codexThread?.id || SESSION_ID || null,
       ...(typeof outcome.usage?.cached_input_tokens === "number"
         ? { cacheReadTokens: outcome.usage.cached_input_tokens }
@@ -6327,6 +6340,9 @@ async function processWithCodex(
     // upstream caller can distinguish "vendor wedged" from "vendor
     // errored". Codex SDK aborts cleanly on signal, but the wedged-TCP
     // case (no events flowing) is exactly what the timeout catches.
+    studio?.signal?.throwIfAborted();
+    // Do not repeat a submitted task on a brand new thread in parallel mode.
+    if (studio) throw e;
     if (e instanceof TimeoutError) {
       // #1645 — 原先这里印「检查 OPENAI_BASE_URL / vendor 负载」。那是一句**猜测**,
       //   不是这一刻拿得到的事实。实测一次 300s 超时的真因是:上游 models 响应里
@@ -7203,6 +7219,7 @@ async function processWithCodexAppServer(
   trackReceipt = true,
   stopTurn?: UserStoppedTurn,
   taskExpiresAtMs?: number,
+  studioSignal?: AbortSignal,
 ): Promise<string> {
   // This compatibility slice can recover an identity-proven V2 answer, but
   // it does not yet admit/replay an injected action through the old adapter.
@@ -7218,6 +7235,7 @@ async function processWithCodexAppServer(
   const { codexAppServerThink, codexAppServerReplyOrThrow } =
     await import("./runtime/codex-app-server/runtime");
   const session = await ensureCodexAppServerSession();
+  studioSignal?.throwIfAborted();
   const hadRecordedAppServerThread = Boolean(codexAppServerThreadId);
   latestCodexAppServerTokenUsage = null;
 
@@ -8961,8 +8979,13 @@ const studioProcessGeneration = crypto.randomUUID();
 let nodeMultiSessionStudio: { key: string; studio: MultiSessionStudio } | null = null;
 
 function supportsParallelRuntime(): boolean {
-  return !isDaemonPureProgramNode(fileConfig.role)
-    && (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp" && !GROK_COPRESENCE));
+  if (isDaemonPureProgramNode(fileConfig.role)) return false;
+  if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
+    // Only locally owned threads. An external TUI owns its input and cancellation.
+    if (process.env.ANET_COPRESENCE_BRIDGE === "1" || resolveMultiSessionConfig(fileConfig.flags).enableVerifierGate) return false;
+    return RUNTIME === "codex" ? process.env.ANET_CODEX_STDIO_DIRECT !== "1" : !codexAppServerUrl;
+  }
+  return RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp" && !GROK_COPRESENCE);
 }
 let studioWorkspaceReady: boolean | undefined;
 function parallelWorkspaceReady(): boolean {
@@ -8983,6 +9006,89 @@ function scheduleStudioStatus() {
   studioStatusPush.unref?.();
 }
 
+/** Extra slots never join the primary session manager or mutate its persisted ID / usage. */
+async function runCodexWorktreeTurn(input: {
+  prompt: string; taskId: string; cwd: string; from: string; signal?: AbortSignal;
+}): Promise<{ replyText: string; sessionId: string }> {
+  const { cwd, signal, taskId } = input;
+  signal?.throwIfAborted();
+  const model = resolveCodexModel(MODEL);
+  const prompt = prependOrgGoalsContext(
+    prependConfiguredSecretKeysHint(input.prompt, currentNodeSecretKeysGuidance()),
+    nextOrgGoalsContextForTurn({ sessionId: null, stateless: true }),
+  );
+  if (RUNTIME === "codex") {
+    const sdk = await loadCodexSdkModule();
+    signal?.throwIfAborted();
+    const client = createCodex(sdk.Codex, CODEX_CONFIG, getCodexBinResolution(),
+      { ...buildLiveOwnedChildEnv(), CURRENT_TASK_ID: taskId });
+    const thread: import("@openai/codex-sdk").Thread = client.startThread({
+      ...buildCodexSdkThreadOptions(fileConfig.flags, model), workingDirectory: cwd,
+    });
+    const outcome = await withTimeout(async (timeoutSignal) => {
+      try {
+        return await thread.run(prompt, { signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal });
+      } catch (error) {
+        signal?.throwIfAborted();
+        throw error;
+      }
+    }, CODEX_TIMEOUT_MS, "codex-worker");
+    signal?.throwIfAborted();
+    if (!thread.id || thread.id === SESSION_ID) throw new Error("Codex worker thread was not isolated");
+    const usage = codexSdkTurnUsage(outcome.usage, thread.id, false, null, readCodexRolloutUsageForThread(thread.id));
+    if (usage) reportTokenUsage(model || MODEL, usage.input_tokens, usage.output_tokens, {
+      taskId, sessionKey: thread.id, turns: 1, inputIncludesCacheRead: true,
+      cacheReadTokens: usage.cached_input_tokens, reasoningTokens: usage.reasoning_tokens,
+    });
+    if (!outcome.finalResponse?.trim()) throw new Error("Codex worker returned no response");
+    return { replyText: outcome.finalResponse, sessionId: thread.id };
+  }
+
+  const { openCodexAppServerRuntime, codexAppServerThink, codexAppServerReplyOrThrow } =
+    await import("./runtime/codex-app-server/runtime");
+  const flags = fileConfig.flags;
+  const effort = isReasoningEffortValue(flags?.modelReasoningEffort) ? String(flags.modelReasoningEffort) : undefined;
+  signal?.throwIfAborted();
+  const session = await openCodexAppServerRuntime({
+    workerCwd: cwd,
+    dangerouslySkipPermissions: flags?.dangerouslySkipPermissions,
+    approvalPolicy: flags?.approvalPolicy,
+    sandboxMode: flags?.sandboxMode,
+    reasoningEffort: effort,
+    getTurnOverrides: () => ({ ...(MODEL?.trim() ? { model: MODEL.trim() } : {}), ...(effort ? { effort } : {}) }),
+    commhubMcpUrl: COMMHUB_URL.replace(/\/+$/, "") + "/mcp",
+    commhubToken: AUTH_TOKEN || undefined,
+    codexHome: NODE_CODEX_HOME,
+    nodeDir: nodeSecretsDir || NODE_DIR,
+    managedChildEnv: { ...ownedManagedChildEnv(), CURRENT_TASK_ID: taskId },
+    onOwnedProcSpawned: trackCodexOwnedProc,
+    log, warn,
+  });
+  let usage: CodexTokenUsagePayload | undefined;
+  const collect = (event: CodexTokenUsagePayload) => { usage = event; };
+  session.bridge.on("token_usage", collect);
+  try {
+    signal?.throwIfAborted();
+    const sessionId = session.bridge.getThreadId();
+    if (!session.proc || !sessionId || sessionId === codexAppServerSessionManager.current()?.bridge.getThreadId()) {
+      throw new Error("Codex worker thread was not isolated");
+    }
+    const result = await codexAppServerThink(session, {
+      taskId, from: input.from, text: prompt, terminalReply: true, workerSignal: signal, log,
+    });
+    const delta = usage && createCodexUsageDeltaTracker().consume(sessionId, usage);
+    if (delta) reportTokenUsage(model || MODEL, delta.inputTokens, delta.outputTokens, {
+      cacheReadTokens: delta.cacheReadTokens, reasoningTokens: delta.reasoningTokens,
+      taskId, sessionKey: sessionId, runtimeTurnId: usage?.turnId, turns: 1,
+    });
+    signal?.throwIfAborted();
+    return { replyText: codexAppServerReplyOrThrow(result), sessionId };
+  } finally {
+    session.bridge.off("token_usage", collect);
+    try { await session.client.close().catch(() => {}); } finally { await terminateOwnedCodexChild(session.proc); }
+  }
+}
+
 async function runIsolatedStudioShortSession(opts: {
   prompt: string;
   from: string;
@@ -8996,6 +9102,12 @@ async function runIsolatedStudioShortSession(opts: {
   signal?: AbortSignal;
 }): Promise<{ replyText: string; sessionId?: string }> {
   const isReadOnly = opts.readOnly === true;
+  if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
+    // A credential-free ACP snapshot may never inherit the node's Codex profile.
+    if (isReadOnly) throw new Error("Codex 并行模式暂不支持隔离的只读咨询。");
+    if (!opts.taskId) throw new Error("missing task ID for Codex worker");
+    return runCodexWorktreeTurn({ ...opts, taskId: opts.taskId });
+  }
   const mcpServers = isReadOnly
     ? []
     : (await import("./goals/loops-grok-wire")).buildGrokMcpServers({
@@ -9259,6 +9371,8 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
         signal: input.signal,
         onPrimaryTurnBound: input.onPrimaryTurnBound,
       });
+      if (RUNTIME === "codex-app-server") return { replyText, sessionId: codexAppServerSessionManager.current()?.bridge.getThreadId() };
+      if (RUNTIME === "codex") return { replyText, sessionId: codexThread?.id || SESSION_ID || undefined };
       return { replyText, sessionId: RUNTIME === "antigravity" ? (agySessionId || undefined) : (grokSessionId || undefined) };
     },
     runEphemeralWorker: async (input) => {
@@ -9385,7 +9499,7 @@ function think(
   // turn/steer until row 1's human turn completed — the production HOL bug.
   // Do not mutate CURRENT_TASK_ID concurrently: the adopted app-server has
   // its own process environment and task identity is carried in the prompt.
-  if (RUNTIME === "codex-app-server") {
+  if (RUNTIME === "codex-app-server" && !isLiveMultiSessionStudioActive()) {
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
     void refreshOrgGoalsContextIfStale();
@@ -9412,6 +9526,22 @@ function think(
         preStartRuntimePhase = false;
         incrementInFlight();
         try {
+          meta.signal?.throwIfAborted();
+          if (RUNTIME === "codex") {
+            return await processWithCodex(nextPrompt, sender, images, evidence, { taskId: studioTaskId, signal: meta.signal });
+          }
+          if (RUNTIME === "codex-app-server") {
+            void refreshOrgGoalsContextIfStale();
+            const prompt = prependOrgGoalsContext(
+              prependConfiguredSecretKeysHint(nextPrompt, persistentSecretKeysHint.nextHint()), nextOrgGoalsContextForTurn(),
+            );
+            if (inboxId) queuedInboxRowByTask.set(studioTaskId, inboxId);
+            try {
+              return await processWithCodexAppServer(prompt, sender, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, meta.signal);
+            } finally {
+              if (inboxId && queuedInboxRowByTask.get(studioTaskId) === inboxId) queuedInboxRowByTask.delete(studioTaskId);
+            }
+          }
           if (RUNTIME === "antigravity") {
             return await processWithAntigravity(nextPrompt, sender, images, evidence, taskId, meta);
           }
@@ -10024,6 +10154,35 @@ async function executeTurnInterrupt(
   reason?: string;
   detail?: string;
 }> {
+  if ((RUNTIME === "codex" || RUNTIME === "codex-app-server")
+      && typeof isLiveMultiSessionStudioActive === "function" && isLiveMultiSessionStudioActive()) {
+    const slots = nodeMultiSessionStudio?.studio.getActiveSlots() ?? [];
+    const target = selector?.taskId || slots.find(row => row.slot === (selector?.slot ?? 1))?.taskId;
+    const owner = target && [...activeStopTurns].find(row => row.taskId === target);
+    const entry = target && [...activeStudioDeliveryControllers.values()].find(row => row.taskId === target);
+    const missing = { ok: false, interrupted: false, reason: "no_active_turn" };
+    if (!entry || !owner || entry.controller.signal.aborted) return missing;
+    const primary = slots.find(row => row.slot === 1)?.taskId === target;
+    if (primary && RUNTIME === "codex-app-server") {
+      const session = codexAppServerSessionManager.current();
+      const id = owner.codexTurnId;
+      if (!session || !id || session.bridge.getActiveTurnId() !== id) return missing;
+      return owner.interrupt(async () => {
+        const end = session.steerController?.beginInterrupt(id);
+        let stopped = false;
+        try {
+          const result = await session.bridge.interruptActiveTurn(id);
+          stopped = result.interrupted === true;
+          return result;
+        } finally { end?.(stopped); }
+      });
+    }
+    return owner.interrupt(() => {
+      if (entry.controller.signal.aborted) return missing;
+      entry.controller.abort(new AcpTurnCancelledError(""));
+      return { ok: true, interrupted: true };
+    });
+  }
   if (mode === "stop") {
     suppressActiveTurnRetries = true;
   }
@@ -10652,7 +10811,7 @@ async function processInbox() {
   // Codex rows after taking their synchronous inflight claims, then release
   // the serialized fetch lane. Other runtimes retain their historical
   // awaited/serialized drain.
-  if (RUNTIME === "codex-app-server") {
+  if (RUNTIME === "codex-app-server" && !multiSessionActive) {
     // Client steer rows must reach the running human turn immediately without waiting behind
     // queued ordinary tasks in codexInboxDispatcher (deduplicated via inflightMessageIds + handledCodexSteerIds).
     for (const msg of messages) {
@@ -11593,7 +11752,7 @@ async function processConfigUpdate(): Promise<void> {
           ? "codex-app-server"
           : RUNTIME === "grok"
             ? (GROK_EXECUTION_MODE === "acp" ? "grok-build-acp" : "grok-build-cli")
-            : undefined
+            : RUNTIME === "codex" ? "codex-sdk" : undefined
     );
     const setting = update.patch.flags?.experimentalMultiSession;
     const localFail = validateLocalPatch(update.patch, { runtime: effectiveConfigRuntime })
@@ -11601,7 +11760,7 @@ async function processConfigUpdate(): Promise<void> {
         ? { field: "flags.experimentalMultiSession", reason: "busy" } : null)
       ?? (isParallelSettings(setting) && setting.enabled &&
           (!supportsParallelRuntime() || !supportsParallelWorkspace(process.cwd()) || process.env.ANET_CONFIG_UPDATE_CAPABLE !== "1")
-        ? { field: "flags.experimentalMultiSession", reason: "requires supervised ACP and a committed Git workspace root" } : null);
+        ? { field: "flags.experimentalMultiSession", reason: "requires a supported, supervised runtime and a committed Git workspace root" } : null);
     if (localFail) {
       warn(`[config-apply] local validate rejected ${updateId}: ${localFail.field}=${localFail.reason}`);
       await callCommHub("ack_config_update", {

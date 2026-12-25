@@ -299,8 +299,9 @@ export function validateLocalPatch(
         break;
       case "experimentalMultiSession":
         if (!isParallelSettings(val)) return { field: "flags.experimentalMultiSession", reason: "expected enabled and 2–4 slots" };
-        if (val.enabled && !isAntigravityRuntime(opts?.runtime) && !isGrokAcpRuntime(opts?.runtime)) {
-          return { field: "flags.experimentalMultiSession", reason: "requires Antigravity ACP or Grok ACP" };
+        if (val.enabled && !isAntigravityRuntime(opts?.runtime) && !isGrokAcpRuntime(opts?.runtime)
+            && opts?.runtime !== "codex-app-server" && opts?.runtime !== "codex-sdk" && opts?.runtime !== "codex") {
+          return { field: "flags.experimentalMultiSession", reason: "requires managed Codex App Server, Codex SDK, Antigravity ACP or Grok ACP" };
         }
         break;
       case "uploadAllowlist": {

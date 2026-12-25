@@ -177,6 +177,36 @@ function buildCodexDelta(input: number, output: number, cacheRead: number, reaso
     : { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead };
 }
 
+type SdkUsage = { input_tokens: number; output_tokens: number; cached_input_tokens?: number };
+
+/**
+ * Some codex exec versions return thread totals on turn.completed, others return
+ * the current turn. Only subtract a baseline when the ending rollout corroborates
+ * the SDK counters. Read the same thread before and after, never a sibling slot.
+ */
+export function codexSdkTurnUsage(
+  raw: SdkUsage | null,
+  threadId: string | null,
+  resumed: boolean,
+  before: CodexRolloutTokenBreakdown | null | undefined,
+  after: Pick<CodexRolloutTokenUsage, "total" | "last"> | null,
+): (SdkUsage & { reasoning_tokens?: number }) | null {
+  if (!raw || !threadId || !after?.total) return raw;
+  const total = after.total;
+  const matchesTotal = total.inputTokens === raw.input_tokens && total.outputTokens === raw.output_tokens
+    && (raw.cached_input_tokens == null || total.cachedInputTokens === raw.cached_input_tokens);
+  const tracker = createCodexUsageDeltaTracker();
+  if (resumed) tracker.seed(threadId, before);
+  const delta = tracker.consume(threadId, after, { resumed });
+  if (!delta) return matchesTotal ? null : raw;
+  const input = delta.inputTokens + delta.cacheReadTokens;
+  if (!matchesTotal && (input !== raw.input_tokens || delta.outputTokens !== raw.output_tokens)) return raw;
+  return {
+    input_tokens: input, cached_input_tokens: delta.cacheReadTokens,
+    output_tokens: delta.outputTokens, reasoning_tokens: delta.reasoningTokens,
+  };
+}
+
 /**
  * Tracks cumulative Codex thread counters so `report_token_usage` receives exact
  * per-turn deltas without ever double-counting historical totals across restarts.

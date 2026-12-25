@@ -4626,6 +4626,10 @@ describe("#6817 User-controlled parallel sessions", () => {
       const patch = { flags: { experimentalMultiSession: setting } };
       expect(validateLocalPatch(patch, { runtime: "antigravity-acp" })).toBeNull();
       expect(validateLocalPatch(patch, { runtime: "grok-build-acp" })).toBeNull();
+      expect(validateLocalPatch(patch, { runtime: "codex-app-server" })).toBeNull();
+      expect(validateLocalPatch(patch, { runtime: "codex-sdk" })).toBeNull();
+      expect(validateLocalPatch(patch, { runtime: "codex" })).toBeNull();
+      expect(validateLocalPatch(patch, { runtime: "codex-tui" })).toBeTruthy();
       expect(validateLocalPatch(patch, { runtime: "grok-build-cli" })).toBeTruthy();
       expect(computeApplyMode(patch)).toBe("restart");
       const next = mergePatch({ flags: { experimentalMultiSession: { enableVerifierGate: true } } }, patch);

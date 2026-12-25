@@ -3,6 +3,7 @@ import {
   buildClaudeContextUsageSnapshot,
   buildCodexContextUsageSnapshot,
   createCodexUsageDeltaTracker,
+  codexSdkTurnUsage,
   extractClaudeAssistantContextTokens,
   parseCodexTokenUsageNotification,
 } from "./runtime-context-usage";
@@ -95,6 +96,21 @@ describe("Codex cumulative-to-delta tracker", () => {
       last: { totalTokens: 6_250, inputTokens: 6_000, cachedInputTokens: 4_000, outputTokens: 250, reasoningOutputTokens: 0 },
     }, { resumed: false });
     expect(d2).toEqual({ inputTokens: 1_500, outputTokens: 350, cacheReadTokens: 4_000 });
+
+    // #6824 SDK resume fixture: thread counters 206/40/60, including the
+    // previous turn's 101/20/30. Both cumulative and per-turn CLIs report 105.
+    const prev = { totalTokens: 131, inputTokens: 101, cachedInputTokens: 20, outputTokens: 30, reasoningOutputTokens: 10 };
+    const after = { total: { totalTokens: 266, inputTokens: 206, cachedInputTokens: 40, outputTokens: 60, reasoningOutputTokens: 20 },
+      last: { ...prev, inputTokens: 105, totalTokens: 135 } };
+    const current = { input_tokens: 105, output_tokens: 30, cached_input_tokens: 20 };
+    const cumulative = { input_tokens: 206, output_tokens: 60, cached_input_tokens: 40 };
+    for (const sample of [current, cumulative]) {
+      expect(codexSdkTurnUsage(sample, "main", true, prev, after)).toEqual({ ...current, reasoning_tokens: 10 });
+    }
+    expect(codexSdkTurnUsage(cumulative, "main", true, null, after)).toEqual({ ...current, reasoning_tokens: 10 });
+    expect(codexSdkTurnUsage(cumulative, "worker", false, null, after)).toEqual({ ...cumulative, reasoning_tokens: 20 });
+    expect(codexSdkTurnUsage(current, "main", true, prev, null)).toEqual(current);
+    expect(codexSdkTurnUsage(null, "main", true, prev, after)).toBeNull();
 
     // Duplicate notification with unchanged totals produces null (no double-reporting)
     const dup = tracker.consume("th-fresh", {
