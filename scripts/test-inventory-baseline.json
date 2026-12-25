@@ -7273,6 +7273,7 @@
   "server/src/config-apply-validate.test.ts::#6391 flags.uploadAllowlist — Hub admin-only, restart-tier, symmetric validation::rejects filesystem roots, home/tilde, bare ./.., traversal segments, and sensitive dirs": 1,
   "server/src/config-apply-validate.test.ts::#6391 flags.uploadAllowlist — Hub admin-only, restart-tier, symmetric validation::rejects non-array, >16 items, >200 chars, empty/whitespace, and control chars/newlines": 1,
   "server/src/config-apply-validate.test.ts::#6391 flags.uploadAllowlist — Hub admin-only, restart-tier, symmetric validation::sanitizeUploadAllowlistSnapshot and flagValueMatchesSnapshot handle arrays and null/[] clears": 1,
+  "server/src/config-apply-validate.test.ts::#6818 parallel sessions::only network admin / owner, supervised restart, standalone and strictly bounded": 1,
   "server/src/config-apply-validate.test.ts::ALLOWED_FLAGS — exact contract (no silent extension)::contains exactly the 5 fields from RFC-024 §4 (teammateMode dropped per #290 review)": 1,
   "server/src/config-apply-validate.test.ts::Codex config flags (#815)::codex flags on claude runtime rejected": 1,
   "server/src/config-apply-validate.test.ts::Codex config flags (#815)::modelReasoningEffort invalid enum rejected": 1,
@@ -8974,6 +8975,7 @@
   "server/src/package-self-contained.test.ts::shipped server code never imports outside the commhub-server package": 1,
   "server/src/package-version-consistency.test.ts::server package version consistency::package-lock root package version matches package.json": 1,
   "server/src/package-version-consistency.test.ts::server package version consistency::package-lock top-level version matches package.json": 1,
+  "server/src/parallel-sessions-http.test.ts::parallel sessions on the configuration wire::old nodes and unsafe settings fail closed, a mismatch cannot finalize, real capacity is readable": 1,
   "server/src/parent-infer.test.ts::唯一候选且在窗口内 ⇒ 推断到它": 1,
   "server/src/parent-infer.test.ts::唯一候选但太旧 ⇒ 不推断（那是排在后面还没轮到的）": 1,
   "server/src/parent-infer.test.ts::多个候选 ⇒ 不推断（挑最近一条正是挂错的来源）": 1,
@@ -18223,6 +18225,7 @@
   "server/src/config-apply-validate.test.ts::#6391 flags.uploadAllowlist — Hub admin-only, restart-tier, symmetric validation::rejects filesystem roots, home/tilde, bare ./.., traversal segments, and sensitive dirs",
   "server/src/config-apply-validate.test.ts::#6391 flags.uploadAllowlist — Hub admin-only, restart-tier, symmetric validation::rejects non-array, >16 items, >200 chars, empty/whitespace, and control chars/newlines",
   "server/src/config-apply-validate.test.ts::#6391 flags.uploadAllowlist — Hub admin-only, restart-tier, symmetric validation::sanitizeUploadAllowlistSnapshot and flagValueMatchesSnapshot handle arrays and null/[] clears",
+  "server/src/config-apply-validate.test.ts::#6818 parallel sessions::only network admin / owner, supervised restart, standalone and strictly bounded",
   "server/src/config-apply-validate.test.ts::ALLOWED_FLAGS — exact contract (no silent extension)::contains exactly the 5 fields from RFC-024 §4 (teammateMode dropped per #290 review)",
   "server/src/config-apply-validate.test.ts::Codex config flags (#815)::codex flags on claude runtime rejected",
   "server/src/config-apply-validate.test.ts::Codex config flags (#815)::modelReasoningEffort invalid enum rejected",
@@ -19924,6 +19927,7 @@
   "server/src/package-self-contained.test.ts::shipped server code never imports outside the commhub-server package",
   "server/src/package-version-consistency.test.ts::server package version consistency::package-lock root package version matches package.json",
   "server/src/package-version-consistency.test.ts::server package version consistency::package-lock top-level version matches package.json",
+  "server/src/parallel-sessions-http.test.ts::parallel sessions on the configuration wire::old nodes and unsafe settings fail closed, a mismatch cannot finalize, real capacity is readable",
   "server/src/parent-infer.test.ts::唯一候选且在窗口内 ⇒ 推断到它",
   "server/src/parent-infer.test.ts::唯一候选但太旧 ⇒ 不推断（那是排在后面还没轮到的）",
   "server/src/parent-infer.test.ts::多个候选 ⇒ 不推断（挑最近一条正是挂错的来源）",
@@ -21900,7 +21904,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "8dcd3ac97fd31ddbc8d0a472aa28bee621d692ea",
+  "commit": "1b2a1b8366bd09c6531c5459bae37ade756ac621",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

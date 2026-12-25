@@ -39,6 +39,7 @@ describe("ALLOWED_FLAGS — exact contract (no silent extension)", () => {
       "budget",
       "copresenceFullAccess",
       "dangerouslySkipPermissions",
+      "experimentalMultiSession",
       "maxTurns",
       "modelReasoningEffort",
       "permissionMode",
@@ -56,6 +57,7 @@ describe("SECURITY_SENSITIVE_FLAGS — privilege-elevation surface", () => {
       "approvalPolicy",
       "copresenceFullAccess",
       "dangerouslySkipPermissions",
+      "experimentalMultiSession",
       "permissionMode",
       "sandboxMode",
       "uploadAllowlist",
@@ -648,5 +650,25 @@ describe("#6391 flags.uploadAllowlist — Hub admin-only, restart-tier, symmetri
     expect(flagValueMatchesSnapshot("uploadAllowlist", [], undefined)).toBe(true);
     expect(flagValueMatchesSnapshot("uploadAllowlist", null, ["skydive_analysis"])).toBe(false);
     expect(flagValueMatchesSnapshot("uploadAllowlist", [], ["skydive_analysis"])).toBe(false);
+  });
+});
+
+describe("#6818 parallel sessions", () => {
+  const settings = { enabled: true, maxWriteWorkers: 3 };
+  const flags = { experimentalMultiSession: settings };
+  test("only network admin / owner, supervised restart, standalone and strictly bounded", () => {
+    expect(isAllowedToChangeFlag("member", flags)).toBeTruthy();
+    expect(isAllowedToChangeFlag("admin", flags)).toBeNull();
+    expect(isAllowedToChangeFlag("owner", flags)).toBeNull();
+    expect(validatePatch(undefined, flags, undefined, "grok-build-acp")).toBeNull();
+    expect(validatePatch(undefined, flags, undefined, "grok-build-cli")).toBeTruthy();
+    expect(validatePatch("another", flags, undefined, "antigravity-acp")).toBeTruthy();
+    for (const n of [0, 1, 2.5, 5, "4", null]) {
+      expect(validatePatch(undefined, { experimentalMultiSession: { ...settings, maxWriteWorkers: n } }, undefined, "antigravity-acp")).toBeTruthy();
+    }
+    expect(validatePatch(undefined, { experimentalMultiSession: { ...settings, unsafe: true } }, undefined, "antigravity-acp")).toBeTruthy();
+    expect(computeApplyMode(undefined, flags, undefined)).toBe("restart");
+    expect(flagValueMatchesSnapshot("experimentalMultiSession", settings, { ...settings })).toBe(true);
+    expect(flagValueMatchesSnapshot("experimentalMultiSession", settings, { ...settings, enabled: false })).toBe(false);
   });
 });

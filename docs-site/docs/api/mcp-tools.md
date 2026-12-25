@@ -126,6 +126,8 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 | `restart_node` | 不改配置直接重启节点 |
 | `update_node_config` | 设置节点目标配置（model + flags）并推门铃 |
 
+实验性并行任务仅限网络管理员或所有者，在受托管的 Antigravity ACP 或 Grok ACP 节点上使用。需节点回报 `multi_session.version = 1`，工作目录为已提交的 Git 仓库根目录。单独设置 `patch.flags.experimentalMultiSession` 为 `{"enabled":true,"maxWriteWorkers":2}`，总槽位 2–4 个，含主会话。默认关闭。空闲时设置 `enabled` 为 `false` 可恢复单会话。以重启后的配置回读为准。
+
 **主机 daemon 协议（内部，节点与 daemon 自动调用）** · 13 个
 
 | 工具 | 说明 |

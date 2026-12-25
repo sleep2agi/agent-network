@@ -21,6 +21,7 @@ import {
 import { handleStudioMesProxyRequest } from "./studio-mes-proxy.js";
 import { evaluateStudioPermissionCheck } from "./studio-permission-check.js";
 import { extractSanitizedContextUsage, type ContextUsageSnapshot } from "./opencode-usage-sanitize.js";
+import { parallelSupervisorReady, projectParallelSessions } from "./parallel-sessions.js";
 import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
 import { ifNoneMatchHits, memoStatusBody } from "./status-read-cache";
@@ -9912,6 +9913,15 @@ return Bun.serve({
         ...sanitizeWorktreeMetadata(snapshot, { includeSourceRepo: canViewSourceRepo }),
         flags: hideConfigModel ? redactSnapshotModelFields(snapshot.flags ?? {}) : (snapshot.flags ?? {}),
         config_update_capable: snapshot.config_update_capable ?? false,
+        ...(() => {
+          const sessions = projectParallelSessions(snapshot.multi_session);
+          if (!sessions) return {};
+          const role = restCallerNetworkRole(restAuth, node.network_id);
+          return { multi_session: { ...sessions,
+            can_manage: !!restAuth?.userId && !restAuth.networkId && !restAuth.isNodeChild && (role === "owner" || role === "admin"),
+            supervised: parallelSupervisorReady(snapshot),
+          } };
+        })(),
         // null = 这个节点从来没有被下发过配置（与「下发过但还没终局」是两件事）
         last_update: lastUpdate,
       }));

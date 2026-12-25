@@ -178,6 +178,7 @@ import {
   flagValueMatchesSnapshot,
   sanitizeUploadAllowlistSnapshot,
   isAllowedToChangeFlag, readSystemdSupervision } from "./config-apply-validate.js";
+import { parallelSupervisorReady, projectParallelSessions, validSessionControl, sessionControlApplied } from "./parallel-sessions.js";
 import { sharedSendDedup, buildDuplicateSendPayload } from "./send_dedup.js";
 import { clientRequestIdFromMeta, idempotentTaskId, idempotentTaskMatches, type StoredIdempotentTask } from "./task-idempotency.js";
 import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js";
@@ -1150,6 +1151,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         //    /api/nodes 的 workdir_state 就永远是 not_reported（实测踩到过，2026-11-22 临时节点验证）。
         workdir: z.string().max(4096).optional().catch(undefined),
         // #6139 — optional read-only Git worktree metadata (sanitized in trustedConfigSnapshotForNode).
+        multi_session: z.unknown().optional(),
         worktree_source_repo: z.unknown().optional(),
         worktree_branch: z.unknown().optional(),
         worktree_base_branch: z.unknown().optional(),
@@ -4821,6 +4823,21 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             }),
           }],
         };
+      }
+
+      const sessionControl = flags.experimentalMultiSession;
+      if (validSessionControl(sessionControl)) {
+        let current: any;
+        try { current = JSON.parse(node.config_snapshot || "{}"); } catch { /* absent capability */ }
+        const state = projectParallelSessions(current?.multi_session);
+        const reason = (callerTokenIsNetwork || !enforceUserId) ? "human_admin_required"
+          : !state ? "upgrade_required"
+          : !parallelSupervisorReady(current) ? "unsupervised"
+          : sessionControl.enabled && state.blocked ? state.blocked
+          : state.slots.length || state.waiting ? "busy" : null;
+        if (reason) return { content: [{ type: "text" as const, text: JSON.stringify({
+          ok: false, error: "multi_session_unavailable", reason,
+        }) }] };
       }
 
       // Revision conflict.
@@ -9512,6 +9529,14 @@ export function trustedConfigSnapshotForNode(
     )
     : null;
   if (token?.bound_node_id !== nodeId) delete copy.peer_reply_inbox_capable;
+  const status = token?.bound_node_id === nodeId ? projectParallelSessions(copy.multi_session) : undefined;
+  if (status) copy.multi_session = status;
+  else delete copy.multi_session;
+  if (copy.flags && typeof copy.flags === "object" && "experimentalMultiSession" in copy.flags) {
+    const flags = { ...(copy.flags as Record<string, unknown>) };
+    if (!status || !validSessionControl(flags.experimentalMultiSession)) delete flags.experimentalMultiSession;
+    copy.flags = flags;
+  }
   return copy;
 }
 
@@ -9798,6 +9823,7 @@ export function finalizePendingMatchingUpdates(
           // also carry the older `maxBudgetUsd` / `claudeTimeoutMs` /
           // `codexTimeoutMs` keys. agent-node's buildConfigSnapshot
           // only reports the canonical key, so we just compare on `k`.
+          if (k === "experimentalMultiSession" && !sessionControlApplied(v, snapshot?.multi_session)) { matches = false; break; }
           if (!flagValueMatchesSnapshot(k, v, snapFlags[k])) { matches = false; break; }
         }
       }

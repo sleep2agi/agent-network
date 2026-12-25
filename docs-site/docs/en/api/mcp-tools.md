@@ -142,6 +142,8 @@ Node tokens only; people use the app or `/api/scheduled-tasks`. Permissions and 
 | `restart_node` | Restart a node without changing its config |
 | `update_node_config` | Set a node's desired config (model + flags) and ring its doorbell |
 
+Experimental parallel tasks require a network admin or owner, a supervised Antigravity ACP or Grok ACP node reporting `multi_session.version = 1`, and a Git workspace root with a commit. Set `patch.flags.experimentalMultiSession` to `{"enabled":true,"maxWriteWorkers":2}` for 2–4 total slots including the primary. The default is off. Set `enabled` to `false` when idle to restore single-session mode. Check the config after restart.
+
 **Host-daemon protocol — internal, called by nodes and daemons** · 13
 
 | Tool | What it does |

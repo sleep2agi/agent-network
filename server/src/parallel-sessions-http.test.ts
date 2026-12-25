@@ -1,0 +1,102 @@
+// #6818 Actual MCP envelope and config readback using isolated test credentials.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createNetworkTokenForNode, register } from "./auth.js";
+
+const DIR = mkdtempSync(join(tmpdir(), "anet-par-6818-"));
+const STAMP = Date.now();
+let BASE = "";
+let hub: any = null;
+let NET = "";
+let ntok = "";
+let utok = "";
+let ALIAS = "";
+let NODE_ID = "";
+
+const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
+
+async function rpc(method: string, params: any, token = ntok) {
+  const res = await fetch(`${BASE}/mcp`, {
+    method: "POST",
+    headers: { ...auth(token), "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: method, arguments: params } }),
+  });
+  const raw = await res.text();
+  const line = raw.split("\n").find((l) => l.startsWith("data: "));
+  const env = JSON.parse(line ? line.slice(6) : raw);
+  return JSON.parse(env.result.content[0].text);
+}
+
+beforeAll(async () => {
+  process.env.COMMHUB_DB ||= join(DIR, "hub.db");
+  process.env.COMMHUB_UPLOADS_DIR = join(DIR, "uploads");
+  process.env.HOST = "127.0.0.1";
+  ALIAS = `par-6818-${STAMP}`;
+  NODE_ID = `n_par6818_${STAMP}`;
+  const reg = register(`u_par6818_${STAMP}`, "Par6818Passw0rd!x");
+  utok = reg.token!;
+  NET = reg.network_id!;
+  const minted = createNetworkTokenForNode(reg.user!.user_id, NET, ALIAS, NODE_ID);
+  expect(minted.ok).toBe(true);
+  ntok = minted.token!;
+  const mod: any = await import("./server.js");
+  hub = mod.bootServer({ port: 0, hostname: "127.0.0.1" });
+  BASE = `http://127.0.0.1:${hub.port}`;
+}, 30_000);
+
+afterAll(() => {
+  try { hub?.stop?.(true); } catch {}
+  try { rmSync(DIR, { recursive: true, force: true }); } catch {}
+});
+
+describe("parallel sessions on the configuration wire", () => {
+  const off = { version: 1, enabled: false, primary_slot: 1, max_slots: 1, waiting: 0, slots: [] };
+  const active = { ...off, enabled: true, max_slots: 3 };
+  const setting = { enabled: true, maxWriteWorkers: 3 };
+  const flags = { experimentalMultiSession: setting };
+  const pulse = (extra: object) => rpc("report_status", {
+    resume_id: "acp-" + NODE_ID, alias: ALIAS, node_id: NODE_ID, status: "idle",
+    agent: "agent-node:antigravity", runtime: "antigravity-acp", network_id: NET,
+    config_snapshot: { config_update_capable: true, restart_supervised: true, ...extra },
+  });
+  const read = async () => await (await fetch(`${BASE}/api/nodes/${NODE_ID}/config`, { headers: auth(utok) })).json() as any;
+  const update = (base_revision: number, enabled = true) => rpc("update_node_config", {
+    node_id: NODE_ID, base_revision, patch: { flags: { experimentalMultiSession: { ...setting, enabled } } },
+  }, utok);
+
+  test("old nodes and unsafe settings fail closed, a mismatch cannot finalize, real capacity is readable", async () => {
+    expect((await pulse({})).ok).toBe(true);
+    const revision = (await read()).config_revision;
+    expect(await update(revision)).toMatchObject({ ok: false, reason: "upgrade_required" });
+    await pulse({ multi_session: off, config_update_capable: false });
+    expect(await update(revision)).toMatchObject({ ok: false, reason: "unsupervised" });
+    await pulse({ multi_session: { ...off, blocked: "workspace" } });
+    expect(await update(revision)).toMatchObject({ ok: false, reason: "workspace" });
+    await pulse({ multi_session: off });
+    expect((await read()).multi_session).toEqual({ ...off, can_manage: true, supervised: true });
+    const nodeUpdate = await rpc("update_node_config", { node_id: NODE_ID, base_revision: revision, patch: { flags } });
+    expect(nodeUpdate.ok).toBe(false);
+    const request = await update(revision);
+    expect(request).toMatchObject({ ok: true, apply_mode: "restart" });
+    expect((await rpc("ack_config_update", { update_id: request.update_id, status: "restarting" })).ok).toBe(true);
+    await pulse({ flags, multi_session: { ...active, max_slots: 2 } });
+    expect((await read()).config_revision).toBe(revision);
+    await pulse({ flags, multi_session: { ...active, waiting: 1, prompt: "private",
+      slots: [{ slot: 2, task_ref: "0123456789abcdef", phase: "running", taskId: "private", summary: "private" }] } });
+    const cfg = await read();
+    expect(cfg.config_revision).toBe(revision + 1);
+    expect(cfg.multi_session).toEqual({ ...active, can_manage: true, supervised: true, waiting: 1, slots: [{ slot: 2, task_ref: "0123456789abcdef", phase: "running" }] });
+    expect(cfg.last_update.status).toBe("applied");
+    expect(await update(cfg.config_revision, false)).toMatchObject({ ok: false, reason: "busy" });
+    await pulse({ flags, multi_session: active });
+    const stop = await update(cfg.config_revision, false);
+    expect(stop.ok).toBe(true);
+    await pulse({ flags: { experimentalMultiSession: { ...setting, enabled: false } }, multi_session: off });
+    expect((await read()).multi_session).toEqual({ ...off, can_manage: true, supervised: true });
+    expect((await read()).config_revision).toBe(revision + 2);
+    await pulse({ multi_session: { ...active, slots: [{ slot: 4, phase: "running" }] } });
+    expect((await read()).multi_session).toBeUndefined();
+  });
+});
