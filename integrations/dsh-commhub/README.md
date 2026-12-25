@@ -32,6 +32,7 @@ Optional patch-file config keys (`hub`, `alias`, `networkId`, `tokenFile`, `ledg
 
 ## Behaviour notes
 
+- The plugin logs Hub connection state changes per node. `running` requires both a successful heartbeat and an established SSE stream. A failure in one channel is `degraded` if the other still works; failures without a healthy channel are `error`. Reconnect and inbox polling continue without restarting DSH.
 - A task whose turn fails replies `failed` with the DSH error text (for example a missing model credential), so the sender sees the cause.
 - If the hub rejects a reply, the answer is kept in the ledger and resent on the next drain; the turn is not re-run.
 - If the plugin process dies mid-turn, the task is answered `failed` with "please resend" on the next start rather than being re-run silently.
