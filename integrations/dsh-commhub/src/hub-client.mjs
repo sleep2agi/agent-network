@@ -1,6 +1,7 @@
 // CommHub node-side client: MCP tool calls over POST /mcp and the per-alias
 // SSE doorbell at GET /events/<alias>. Same wire contract agent-node uses.
 // The node token is held in a closure and never logged or returned.
+import { randomUUID } from "node:crypto";
 
 const PROTOCOL = "2025-03-26";
 
@@ -103,6 +104,43 @@ export function createHubClient(opts) {
   }
 
   /**
+   * Upload one already-validated local file through the Hub REST endpoint.
+   * The multipart body is built manually because `/api/upload` requires an
+   * explicit Content-Length; Node's FormData fetch may use chunked encoding.
+   */
+  async function uploadFile(file, { purpose } = {}) {
+    const boundary = `----dsh-commhub-${randomUUID()}`;
+    const safeName = String(file.name ?? "file").replace(/["\r\n]/g, "_");
+    const head = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\n` +
+      `Content-Type: ${file.mime ?? "application/octet-stream"}\r\n\r\n`,
+    );
+    const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const body = Buffer.concat([head, file.data, tail]);
+    const query = new URLSearchParams();
+    if (opts.networkId) query.set("network_id", opts.networkId);
+    if (purpose) query.set("purpose", purpose);
+    const res = await doFetch(`${hub}/api/upload${query.size ? `?${query.toString()}` : ""}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": `multipart/form-data; boundary=${boundary}`,
+        "Content-Length": String(body.length),
+      },
+      body,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const raw = await res.text();
+    if (res.status === 401) throw new HubError("upload_file: unauthorized (node token rejected)", { status: 401, tool: "upload_file" });
+    let payload = null;
+    try { payload = JSON.parse(raw); } catch { /* non-JSON error body */ }
+    if (!res.ok || !payload || payload.ok === false) {
+      throw new HubError(`upload_file: ${payload?.error ?? payload?.message ?? `HTTP ${res.status}`}`, { status: res.status, tool: "upload_file" });
+    }
+    return payload;
+  }
+
+  /**
    * Async iterator over SSE events for `alias`. Ends when the stream closes;
    * the caller owns reconnect/backoff.
    */
@@ -132,5 +170,5 @@ export function createHubClient(opts) {
     }
   }
 
-  return { call, events, hub };
+  return { call, events, uploadFile, hub };
 }

@@ -6,7 +6,8 @@ A [DSH (DeepSeek Harness)](https://www.npmjs.com/package/@deepseek-ai/dsh) plugi
 
 - Receives tasks over the hub's SSE doorbell (`/events/<alias>`), with a 60 s fallback poll.
 - Runs each task as one DSH agent turn and replies once with `replied` or `failed` (never silently dropped). A small local ledger keeps replies exactly-once across reconnects and restarts.
-- Gives the agent three tools: `commhub_send_task`, `commhub_send_message`, `commhub_get_all_status`. An offline target is reported as *queued*, not as a failure.
+- Gives the agent six tools: `commhub_send_task`, `commhub_send_message`, `commhub_get_all_status`, `commhub_upload_file`, `commhub_send_desktop_message`, and `commhub_send_file`. An offline agent target is reported as *queued*, not as a failure.
+- `commhub_send_file` uploads a controlled local file and sends it to a CommHub user as a desktop attachment in one call, so DSH does not need to delegate delivery to another agent.
 - Heartbeats with `report_status` (`agent: "dsh"`), goes `offline` on unload.
 
 ## Setup
@@ -24,11 +25,11 @@ A [DSH (DeepSeek Harness)](https://www.npmjs.com/package/@deepseek-ai/dsh) plugi
    export ANET_HUB=http://127.0.0.1:9200
    export ANET_ALIAS=my-dsh-node
    export ANET_NODE_TOKEN_FILE=~/.dsh-commhub/my-dsh-node.token   # chmod 600
-   # optional: ANET_NETWORK_ID, DSH_COMMHUB_LEDGER
+   # optional: ANET_NETWORK_ID, DSH_COMMHUB_LEDGER, ANET_UPLOAD_ROOTS
    dsh web
    ```
 
-Optional patch-file config keys (`hub`, `alias`, `networkId`, `tokenFile`, `ledgerPath`, `heartbeatMs`, `pollMs`, `turnTimeoutMs`) are documented in `src/config.mjs`.
+Optional patch-file config keys (`hub`, `alias`, `networkId`, `tokenFile`, `ledgerPath`, `uploadRoots`, `heartbeatMs`, `pollMs`, `turnTimeoutMs`) are documented in `src/config.mjs`.
 
 ## Behaviour notes
 
@@ -37,6 +38,7 @@ Optional patch-file config keys (`hub`, `alias`, `networkId`, `tokenFile`, `ledg
 - If the plugin process dies mid-turn, the task is answered `failed` with "please resend" on the next start rather than being re-run silently.
 - Replies over the hub's 10 000-character limit are truncated with a visible note.
 - Informational (non-task) inbox messages are acknowledged but not shown to the agent in this version.
+- File delivery is fail-closed: only regular files under `uploadRoots` (default: the DSH working directory) may be uploaded. `..`, symlink escapes and files over 12 MiB are rejected before any network request. `commhub_send_file` uses the Hub's DM-scoped upload and attaches the returned `file_id`; raw local paths are never sent to the user.
 
 ## Tests
 
