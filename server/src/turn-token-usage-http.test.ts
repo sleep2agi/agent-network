@@ -192,6 +192,88 @@ afterAll(() => {
   rmSync(PRIVATE_DB_DIR, { recursive: true, force: true });
 });
 
+describe("#4469 reply accounting from the real message feed", () => {
+  test("matches the logical task of a visible reply only and does not project raw metadata or session ids", async () => {
+    const put = (id: string, task: string, from: string, to: string) => {
+      db.run(`INSERT INTO inbox (id, network_id, type, from_session, session_name, in_reply_to, content, meta_json)
+              VALUES (?1, ?2, 'reply', ?3, ?4, ?5, 'done', '{"private_field":"omit"}')`,
+        [id, netA, from, to, task]);
+    };
+    const owner = db.get<{ from_name: string }>("SELECT from_name FROM tasks WHERE task_id = ?1", taskEngMultiTurn)!.from_name;
+    const reply = "reply_" + taskEngMultiTurn;
+    const mismatch = "wrong_sender_" + taskEngMultiTurn;
+    const other = "other_" + taskEngMultiTurn;
+    const outside = "outside_" + taskEngMultiTurn;
+    put(reply, taskEngMultiTurn, "eng-node", owner);
+    put(mismatch, taskEngMultiTurn, "sales-node", owner);
+    put(other, taskSalesPrivate, "sales-node", owner);
+    put(outside, taskNetB, "b-node", owner);
+    const path = `/api/messages?network_id=${netA}`;
+    const feed = async (token: string, refs = true) => {
+      const r = await reqJson("GET", path + (refs ? "&include_usage_refs=1" : ""), token);
+      expect(r.status).toBe(200);
+      return (id: string) => r.json.messages.find((m: any) => m.id === id);
+    };
+    expect((await feed(ownerAToken, false))(reply).task_id).toBeUndefined();
+    const admin = await feed(ownerAToken);
+    expect(admin(reply).task_id).toBe(taskEngMultiTurn);
+    expect(admin(reply).meta_json).toBeUndefined();
+    expect(admin(reply).session_key).toBeUndefined();
+    expect(admin(mismatch).task_id).toBeUndefined();
+    expect(admin(outside).task_id).toBeUndefined();
+    expect(admin(other).task_id).toBe(taskSalesPrivate);
+    const dept = await feed(deptAdminToken);
+    expect(dept(reply).task_id).toBe(taskEngMultiTurn);
+    expect(dept(other)?.task_id).toBeUndefined();
+    expect((await feed(zeroGrantMemberToken))(reply)).toBeUndefined();
+  });
+
+  test("returns an opt-in aggregate for a single verified session, never a raw session id or ambiguous attribution", async () => {
+    const id = "task_binding_" + taskEngMultiTurn;
+    const key = "session_binding_" + taskEngMultiTurn;
+    db.run(`INSERT INTO tasks (task_id, network_id, from_name, to_name, to_node_id, status, content)
+            VALUES (?1, ?2, 'tester', 'eng-node', ?3, 'replied', 'test')`, [id, netA, nodeEngId]);
+    const record = async (task_id: string | null, session_key: string | null, turn: string) => {
+      const r = await reqJson("POST", TOKEN_USAGE_PATH, nodeEngToken, {
+        task_id, session_key, turn_key: turn + id, model: "claude-sonnet-4-5",
+        billing_mode: "api", uncached_input_tokens: 10, cache_read_tokens: 5, output_tokens: 20,
+      });
+      expect(r.status).toBe(200);
+    };
+    await record(id, key, "turn1");
+    await record(null, key, "turn2");
+    const path = `/api/tasks/${id}/token-usage?network_id=${netA}`;
+    const withSession = path + "&include_session=1";
+    expect((await reqJson("GET", path, ownerAToken)).json.session_usage).toBeUndefined();
+    const r = await reqJson("GET", withSession, ownerAToken);
+    expect(r.status).toBe(200);
+    expect(r.cacheControl).toBe("no-store");
+    expect(r.json.total_tokens_with_cache).toBe(35);
+    expect(r.json.session_usage.task_count).toBe(1);
+    expect(r.json.session_usage.total_tokens_with_cache).toBe(70);
+    expect(JSON.stringify(r.json)).not.toContain(key);
+    expect((await reqJson("GET", withSession, nodeEngToken)).status).toBe(403);
+    expect((await reqJson("GET", withSession, strangerBToken)).json.session_usage).toBeUndefined();
+    expect((await reqJson("GET", withSession, zeroGrantMemberToken)).json.session_usage).toBeUndefined();
+    const { setUserPreferences } = await import("./user-preferences.js");
+    setUserPreferences(ownerAId, { show_model_info: false });
+    try {
+      const limited = await reqJson("GET", withSession, grantedMemberToken);
+      expect(limited.status).toBe(200);
+      expect(limited.json.session_usage.by_model.map((row: any) => row.model)).toEqual(["hidden"]);
+      expect(JSON.stringify(limited.json)).not.toContain("claude-sonnet");
+    } finally {
+      setUserPreferences(ownerAId, { show_model_info: true });
+    }
+    await record(id, "new_" + key, "turn3");
+    const split = await reqJson("GET", withSession, ownerAToken);
+    expect(split.json.turn_count).toBe(2);
+    expect(split.json.session_usage).toBeUndefined();
+    db.run("UPDATE node_turn_token_usage SET session_key = NULL WHERE network_id = ?1 AND turn_key = ?2", [netA, "turn3" + id]);
+    expect((await reqJson("GET", withSession, ownerAToken)).json.session_usage).toBeUndefined();
+  });
+});
+
 describe("#6757 turn pricing & PG translation invariants", () => {
   test("lookupModelPricing distinguishes exact/snapshot variants and rejects unknown models without zero coercion", async () => {
     const { evaluateTurnPricing, lookupModelPricing } = await import("./turn-token-usage.js");
