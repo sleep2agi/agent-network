@@ -7,6 +7,7 @@ export interface ReportedSessionIdInput {
   claudeSessionId?: string;
   opencodeSessionId?: string;
   agySessionId?: string;
+  codexAppServerThreadId?: string;
   fallbackSessionId?: string;
 }
 
@@ -18,6 +19,9 @@ export interface ReportedSessionIdInput {
  * reporting `SESSION_ID` caused Hub `/api/status` to lag behind the active session.
  */
 export function resolveReportedSessionId(input: ReportedSessionIdInput): string | undefined {
+  // The bridge owns the primary thread. The generic boot session can be
+  // empty or stale, and isolated workers must never replace this identity.
+  if (input.runtime === "codex-app-server") return input.codexAppServerThreadId || undefined;
   if (input.runtime === "grok") return input.grokSessionId;
   if (input.runtime === "antigravity") return input.agySessionId;
   if (input.phase === "register" && input.runtime === "opencode") return input.opencodeSessionId;

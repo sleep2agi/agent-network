@@ -11,7 +11,7 @@
 // NULL 保持 NULL），避免单授权 Agent（`IN (?4)` 等价于 `= ?4`）时规划器误选热门 Agent 索引。
 
 import { db } from "./db.js";
-import { addOwnTrafficScope, resolveOwnTrafficScopePlan, type RestNetworkScope } from "./network-scope.js";
+import { addAgentTimelineScope, addOwnTrafficScope, resolveOwnTrafficScopePlan, type RestNetworkScope } from "./network-scope.js";
 
 const INBOX_SELECT = `SELECT id, session_name as to_alias, from_session as from_alias, type, priority, content, acked, created_at, network_id,
   CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late
@@ -174,4 +174,31 @@ export function countPendingInboxMessages(scope: RestNetworkScope, alias: string
     total += Number(db.get<{ cnt: number | string }>(q.sql, ...q.params)?.cnt ?? 0);
   }
   return total;
+}
+
+/** Opt-in for a single network. Bind the already scoped inbox page to the
+ * logical task of a verified reply in one bounded query. inbox.id is a
+ * transport id; inbox.node_id is the recipient, never the worker. */
+export function attachReplyUsageReferences(
+  rows: { id: string; type: string; network_id?: string; late?: boolean; task_id?: string }[],
+  scope: RestNetworkScope, networkId: string, allowed: ReadonlySet<string> | null,
+): void {
+  const page = new Map(rows.filter(r => r.network_id === networkId && r.type === "reply" && !r.late).map(r => [r.id, r]));
+  if (!page.size || allowed?.size === 0) return;
+  const params = [networkId, ...page.keys()];
+  const ids = Array.from(page.keys(), (_, i) => `?${i + 2}`).join(", ");
+  const sql = addAgentTimelineScope(
+    `SELECT i.id, t.task_id, t.to_node_id
+       FROM inbox i JOIN tasks t ON t.network_id = i.network_id AND t.task_id = i.in_reply_to
+      WHERE i.network_id = ?1 AND i.id IN (${ids}) AND i.type = 'reply'
+        AND t.status = 'replied' AND t.from_name = i.session_name AND t.to_name = i.from_session`,
+    params, scope, {
+      network: "t.network_id", from: "t.from_name", to: "t.to_name",
+      fromNodeId: "t.from_node_id", toNodeId: "t.to_node_id",
+    },
+  );
+  for (const match of db.all<{ id: string; task_id: string; to_node_id: string | null }>(sql, ...params)) {
+    const row = page.get(match.id);
+    if (row && match.to_node_id && (!allowed || allowed.has(match.to_node_id))) row.task_id = match.task_id;
+  }
 }
