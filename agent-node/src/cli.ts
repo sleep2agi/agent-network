@@ -6204,9 +6204,9 @@ async function processWithCodex(
       CODEX_TIMEOUT_MS,
       "codex-turn",
     );
-    const dt = Date.now() - t0;
     outcome.usage = codexSdkTurnUsage(outcome.usage, codexThread?.id, !!resumedThreadId && resumedThreadId === codexThread?.id,
       beforeTurn, readCodexRolloutUsageForThread(codexThread?.id));
+    const dt = Date.now() - t0;
     const inTokens = outcome.usage?.input_tokens || 0;
     log(`[codex] done | ${dt}ms | in=${inTokens} out=${outcome.usage?.output_tokens || 0} | items=${outcome.itemCount}`);
     // #1645 —— 上下文压力打在**成功路径**上。实测那次 300s 卡死的真因链里有
