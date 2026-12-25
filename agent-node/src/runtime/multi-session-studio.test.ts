@@ -4616,7 +4616,7 @@ describe("#6507 Round-6 (#90826) Consecutive Owner Follow-Ups F+G Exclusive Succ
   }, 45_000);
 });
 
-import { buildConfigSnapshot, computeApplyMode, mergePatch, validateLocalPatch } from "./config-apply";
+import { buildConfigSnapshot, computeApplyMode, mergePatch, mergeParallelRestart, validateLocalPatch } from "./config-apply";
 import { isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./parallel-sessions";
 
 describe("#6817 User-controlled parallel sessions", () => {
@@ -4638,6 +4638,18 @@ describe("#6817 User-controlled parallel sessions", () => {
       const off = mergePatch(next, { flags: { experimentalMultiSession: { enabled: false, maxWriteWorkers } } });
       expect(resolveMultiSessionConfig(off.flags).enabled).toBe(false);
     }
+    const dir = mkdtempSync(join(tmpdir(), "parallel-restart-"));
+    try {
+      const path = join(dir, "config.json");
+      const persisted = { session: "sdk-latest", codexThreadId: "bridge-latest", grokSession: "acp-latest" };
+      const flags = { experimentalMultiSession: { enabled: false, maxWriteWorkers: 2 } };
+      writeFileSync(path, JSON.stringify({ ...persisted, flags: { debug: true } }));
+      expect(mergeParallelRestart(path, { flags })).toEqual({ ...persisted, flags: { debug: true, ...flags } });
+      writeFileSync(path, "broken");
+      expect(() => mergeParallelRestart(path, { flags })).toThrow("parallel_config_unreadable");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
     for (const value of [{ enabled: true, maxWriteWorkers: 2, enableVerifierGate: false }, null, true,
       ...[0, 1, 2.5, 5, "3"].map(maxWriteWorkers => ({ enabled: true, maxWriteWorkers }))]) {
       expect(isParallelSettings(value)).toBe(false);
@@ -4649,6 +4661,12 @@ describe("#6817 User-controlled parallel sessions", () => {
     expect(sessionTarget(" /main 保留上下文", false)).toEqual({ primaryOnly: true, text: "保留上下文" });
     expect(sessionTarget("/mainly unrelated", false).primaryOnly).toBe(false);
     expect(sessionTarget("附件", true).primaryOnly).toBe(true);
+    const hub = { inboxId: "delivery", receiptExpected: true };
+    expect(sessionTarget("普通投递", false, hub).primaryOnly).toBe(false);
+    expect(sessionTarget("文档附件", true, hub).primaryOnly).toBe(true);
+    expect(sessionTarget("本地消息", false, { receiptExpected: true }).primaryOnly).toBe(true);
+    expect(sessionTarget("/main 目标", false, { receiptExpected: true })).toEqual({ primaryOnly: true, text: "目标" });
+    expect(sessionTarget("终态回件", false, { ...hub, receiptExpected: false }).primaryOnly).toBe(true);
   });
 
   for (const n of [2, 3, 4]) test(`main stays live, ${n} slots run in isolation and a consult queues inside the cap`, async () => {

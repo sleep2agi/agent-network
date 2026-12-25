@@ -117,7 +117,12 @@ describe("#1969 codex binary selection", () => {
     const src = readFileSync(join(import.meta.dir, "..", "cli.ts"), "utf8");
     const code = src.split("\n").filter((l) => !/^\s*(\/\/|\*)/.test(l)).join("\n");
     expect(code).not.toMatch(/new\s+(sdkMod\.)?Codex\s*\(/);
-    expect((code.match(/createCodex\((sdkMod\.)?Codex, CODEX_CONFIG, getCodexBinResolution\(\)(?:,\s*buildLiveOwnedChildEnv\(\))?\)/g) ?? []).length).toBe(3);
+    // Every constructor, including the independent parallel worker, must use the resolved binary.
+    expect(code.match(/\bcreateCodex\(/g)).toHaveLength(4);
+    expect(code.match(/createCodex\((?:sdkMod\.|sdk\.)?Codex, CODEX_CONFIG, getCodexBinResolution\(\),/g)).toHaveLength(4);
+    expect(code.match(/getCodexBinResolution\(\), buildLiveOwnedChildEnv\(\)\)/g)).toHaveLength(2);
+    expect(code).toContain("studio ? { ...buildLiveOwnedChildEnv(), CURRENT_TASK_ID: studio.taskId } : buildLiveOwnedChildEnv()");
+    expect(code).toContain("{ ...buildLiveOwnedChildEnv(), CURRENT_TASK_ID: taskId });");
   });
 });
 

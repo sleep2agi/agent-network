@@ -575,6 +575,21 @@ function channelSpecType(spec: unknown): string | null {
   return spec.slice(0, sep);
 }
 
+/** The SDK and ACP persist primary session IDs between heartbeats. A restart
+ * for a slot change must not write the boot-time copy over the latest ID. */
+export function mergeParallelRestart(path: string, patch: ConfigPatch) {
+  let current: unknown;
+  try {
+    current = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw new Error("parallel_config_unreadable");
+  }
+  if (!current || typeof current !== "object" || Array.isArray(current)) {
+    throw new Error("parallel_config_unreadable");
+  }
+  return mergePatch(current, patch);
+}
+
 /** Merge a patch into the existing file config. Returns the new
  * config object — caller writes it. Defensive: clones the input so
  * the live mutable flag obj isn't accidentally shared with the

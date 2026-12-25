@@ -44,7 +44,11 @@ export function parallelSnapshot(
 }
 
 /** A deliberate /main or a task carrying native attachments must use the persistent thread. */
-export function sessionTarget(text: string, hasAttachments: boolean) {
+export function sessionTarget(text: string, hasAttachments: boolean, delivery?: {
+  inboxId?: string; receiptExpected: boolean;
+}) {
   const main = /^\s*\/(?:main|主会话)\s+(?=\S)/i;
-  return { primaryOnly: hasAttachments || main.test(text), text: text.replace(main, "") };
+  // Local IPC, goal and IM calls have no Hub delivery for independent staging/ACK.
+  const primary = !!delivery && (!delivery.inboxId || !delivery.receiptExpected);
+  return { primaryOnly: primary || hasAttachments || main.test(text), text: text.replace(main, "") };
 }

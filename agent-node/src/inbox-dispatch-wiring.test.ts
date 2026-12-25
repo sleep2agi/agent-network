@@ -12,7 +12,11 @@ describe("Codex app-server live inbox kick wiring", () => {
     expect(end).toBeGreaterThan(start);
     const processInbox = cli.slice(start, end);
 
-    expect(processInbox).toContain('if (RUNTIME === "codex-app-server")');
+    expect(processInbox).toContain("const multiSessionActive = isLiveMultiSessionStudioActive();");
+    expect(processInbox).toContain('if (RUNTIME === "codex-app-server" && !multiSessionActive)');
+    const parallel = processInbox.slice(processInbox.indexOf("if (multiSessionActive)"));
+    expect(parallel).toContain("multiSessionInboxDispatcher.submit(messages, trackedHandler)");
+    expect(parallel).not.toContain("codexInboxDispatcher.submit(");
     expect(processInbox).toContain("codexInboxDispatcher.submit(messages, processInboxMessage)");
     expect(processInbox).toContain("await dispatchInboxBatch(messages, processInboxMessage)");
   });

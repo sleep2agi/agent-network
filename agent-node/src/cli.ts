@@ -372,6 +372,7 @@ import {
   repairPrivateConfigPermissions,
   loadConfigWithSelfHeal,
   mergePatch,
+  mergeParallelRestart,
   buildConfigSnapshot,
   workdirSnapshotField,
   attachRuntimeReadiness,
@@ -9471,7 +9472,7 @@ function think(
           ? GROK_COPRESENCE
             ? await processWithGrokCopresence(task, from, taskId, images, evidence)
             : await processWithGrokCli(task, from, images, evidence)
-          : await processWithGrok(task, from, images, evidence);
+          : await processWithGrok(task, from, images, evidence, taskId);
       }
       if (RUNTIME === "antigravity") {
         return await processWithAntigravity(task, from, images, evidence, taskId);
@@ -9561,7 +9562,7 @@ function think(
         deliveryToken: studioDeliveryToken,
         from,
         text: task,
-        primaryOnly: studioContext?.primaryOnly ?? Boolean(images?.length),
+        primaryOnly: !inboxId || !!studioContext?.primaryOnly || Boolean(images?.length),
         readOnly: studioContext?.readOnly,
         ...(taskExpiresAtMs !== undefined ? {
           queueBudgetMs: Math.min(MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS, Math.max(0, taskExpiresAtMs - Date.now())),
@@ -9734,9 +9735,12 @@ async function processTask(
     ? persistenceRedactor.redactText(task)
     : { text: task, redactions: 0 };
   // Parse the route before the self-loop preamble is prepended. Never re-interpret model text.
-  const target = studioContext ? sessionTarget(redactedTask.text, Boolean(images?.length) || !receiptExpected) : null;
+  const target = isLiveMultiSessionStudioActive()
+    ? sessionTarget(redactedTask.text, Boolean(images?.length) || !!studioContext?.primaryOnly,
+        { inboxId: studioContext?.inboxId, receiptExpected })
+    : null;
   const runtimeTask = target?.text ?? redactedTask.text;
-  if (studioContext && target) studioContext = {
+  if (target) studioContext = {
     ...studioContext, primaryOnly: target.primaryOnly, readOnly: isReadOnlyConsultTask({ text: runtimeTask }),
   };
   if (redactedTask.redactions > 0) {
@@ -10684,7 +10688,7 @@ async function processInbox() {
             deliveryPolicy.replyExpected,
             taskExpiresAtMs,
             multiSessionActive
-              ? { inboxId: msg.id, authenticatedNodeOwner, message: msg, signal: deliveryAbort?.signal }
+              ? { inboxId: msg.id, primaryOnly: inboundAttachmentCount > 0 || failures.length > 0, authenticatedNodeOwner, message: msg, signal: deliveryAbort?.signal }
               : undefined,
           ).then((outcome) => {
             // Known before `acknowledge` runs: the wrapper awaits this first.
@@ -11944,7 +11948,9 @@ async function processConfigUpdate(): Promise<void> {
     const backup = RUNTIME === "opencode"
       ? backupOpencodeConfig(configFilePath)
       : backupConfigPrev(configFilePath);
-    const merged = mergePatch(fileConfig, update.patch);
+    const merged = isParallelSettings(setting)
+      ? mergeParallelRestart(configFilePath, update.patch)
+      : mergePatch(fileConfig, update.patch);
     if (RUNTIME === "opencode") writeOpencodeConfig(configFilePath, merged);
     else atomicWriteJson(configFilePath, merged);
     const effort = (update.patch.flags as { modelReasoningEffort?: unknown } | undefined)?.modelReasoningEffort;
