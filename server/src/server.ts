@@ -111,7 +111,7 @@ import { expireDeliveredToOfflineTargets } from "./task-offline-delivery.js";
 import { patrolPendingTaskExpiry } from "./task-queue-expiry.js";
 import { flagOrphanTasks } from "./task-orphan.js";
 import { addAgentNetworkScope, addHumanNetworkScope, addNetworkScope, addOwnTrafficScope, addAgentTimelineScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, canRestWriteNodeSecurity, getUserNetworkIds, resolveRestNetworkScope, resolveRestWriteNetworkId, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
-import { countPendingInboxMessages, queryRecentInboxMessages } from "./inbox-messages-query.js";
+import { attachReplyUsageReferences, countPendingInboxMessages, queryRecentInboxMessages } from "./inbox-messages-query.js";
 import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
 import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle-read.js";
@@ -892,6 +892,11 @@ function userDeptScopeDenied(req: Request, restAuth: { userId?: string | null; n
   const scope = userManageScope(netId, restAuth.userId);
   if (canUserManageNode(scope, node.department_id ?? null)) return null;
   return withCors(req, Response.json({ ok: false, error: "out_of_scope", message: "this node is outside the departments you manage" }, { status: 403 }));
+}
+
+function tokenUsageNodeExists(netId: string, nodeId: string): boolean {
+  return Boolean(db.get("SELECT 1 AS ok FROM nodes WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId))
+    || Boolean(db.get("SELECT 1 AS ok FROM sessions WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId));
 }
 
 /**
@@ -9307,6 +9312,14 @@ return Bun.serve({
       const since = url.searchParams.get("since") ?? new Date(Date.now() - 3600000).toISOString().replace("T", " ").slice(0, 19);
       const alias = url.searchParams.get("alias")?.trim() || null;
       const rows = queryRecentInboxMessages(restScope, { since, alias, limit });
+      if (url.searchParams.get("include_usage_refs") === "1" && restScope.networkId && rows.some(r => r.type === "reply")) {
+        const token = requestToken(req, { allowQueryToken: false });
+        const resolved = token ? resolveToken(token) : null;
+        if (resolved && !isNodeCredential(resolved)) {
+          const { allowedNodeIds } = resolveTokenUsageScope(restScope.networkId, resolved, restScope, isAdmin);
+          attachReplyUsageReferences(rows, restScope, restScope.networkId, allowedNodeIds);
+        }
+      }
       const pendingCount = alias ? countPendingInboxMessages(restScope, alias) : undefined;
 
       // 2026-11-23 —— App 聊天页每 5s 轮询这条；加内容哈希 ETag（状态/正文/acked 变则 ETag 变），
@@ -9778,11 +9791,22 @@ return Bun.serve({
       }
       const usageVis = createModelVisibilityResolver({ networkIds: [taskNetId], caller: { humanUserId: resolved.user.user_id } });
       const hiddenNodeIds = usageVis.hasAnyHidden ? usageVis.hiddenNodeIdsForNetwork(taskNetId, usageScope.allowedNodeIds ?? undefined) : null;
-      const { summary, nodeIds } = readTaskTurnTokenUsage(taskNetId, taskRow.task_id, { hiddenNodeIds });
+      const { summary, nodeIds, singleSession } = readTaskTurnTokenUsage(taskNetId, taskRow.task_id, { hiddenNodeIds });
       if (usageScope.allowedNodeIds !== null && [...nodeIds].some((nid) => !usageScope.allowedNodeIds!.has(nid))) {
         return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403, ...noStore }));
       }
-      return withCors(req, Response.json({ ok: true, task_id: taskRow.task_id, network_id: taskNetId, ...summary }, { status: 200, ...noStore }));
+      // Only the current visible reply requests this. Never send runtime
+      // session ids in the feed or guess a key from the worker alias.
+      let sessionUsage;
+      const nodeId = taskRow.to_node_id;
+      if (url.searchParams.get("include_session") === "1" && singleSession && nodeId && nodeIds.has(nodeId)
+          && !(restScope.agentRestriction?.networkIds.includes(taskNetId) && usernameIsAgentAlias(taskNetId, restScope.agentRestriction.username))
+          && tokenUsageNodeExists(taskNetId, nodeId)) {
+        const session = readSessionTurnTokenUsage(taskNetId, nodeId, singleSession, { hiddenNodeIds });
+        sessionUsage = { node_id: nodeId, task_count: session.taskCount, ...session.summary };
+      }
+      return withCors(req, Response.json({ ok: true, task_id: taskRow.task_id, network_id: taskNetId,
+        ...summary, ...(sessionUsage ? { session_usage: sessionUsage } : {}) }, { status: 200, ...noStore }));
     }
 
     // ── #6757 (GH #4469 PR1): Per-session token & three-state cost summary (permission-gated) ──
@@ -9804,8 +9828,7 @@ return Bun.serve({
       if (aliasCollides || (usageScope.allowedNodeIds !== null && !usageScope.allowedNodeIds.has(nodeId))) {
         return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403, ...noStore }));
       }
-      const nodeExists = Boolean(db.get("SELECT 1 AS ok FROM nodes WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId))
-        || Boolean(db.get("SELECT 1 AS ok FROM sessions WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId));
+      const nodeExists = tokenUsageNodeExists(netId, nodeId);
       if (!nodeExists) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404, ...noStore }));
       const usageVis = createModelVisibilityResolver({ networkIds: [netId], caller: { humanUserId: resolved.user.user_id } });
       const hiddenNodeIds = usageVis.hasAnyHidden ? usageVis.hiddenNodeIdsForNetwork(netId, usageScope.allowedNodeIds ?? undefined) : null;

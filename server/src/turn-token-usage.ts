@@ -269,7 +269,7 @@ export function reportTurnTokenUsage(input: TurnTokenUsageInput): ReportTurnToke
 }
 
 interface StoredTurnRow {
-  node_id: string; task_id: string | null; model: string; billing_mode: string;
+  node_id: string; task_id: string | null; session_key: string | null; model: string; billing_mode: string;
   uncached_input_tokens: number | string; cache_read_tokens: number | string;
   output_tokens: number | string; reasoning_tokens: number | string;
   reported_cost_usd: number | string | null; estimated_cost_usd: number | string | null;
@@ -393,20 +393,24 @@ function summarizeTurnRows(
   };
 }
 
-const TURN_SELECT = `SELECT node_id, task_id, model, billing_mode,
+const TURN_SELECT = `SELECT node_id, task_id, session_key, model, billing_mode,
   uncached_input_tokens, cache_read_tokens, output_tokens, reasoning_tokens,
   reported_cost_usd, estimated_cost_usd, api_equivalent_usd, pricing_status
   FROM node_turn_token_usage`;
 
 export function readTaskTurnTokenUsage(
   networkId: string, taskId: string, opts?: { hiddenNodeIds?: ReadonlySet<string> | null },
-): { summary: TurnTokenUsageSummary; nodeIds: Set<string> } {
+): { summary: TurnTokenUsageSummary; nodeIds: Set<string>; singleSession: string | null } {
   const rows = db.all<StoredTurnRow>(
     `${TURN_SELECT} WHERE network_id = ?1 AND task_id = ?2 ORDER BY created_at ASC, turn_key ASC`,
     networkId, taskId,
   );
   const { summary, nodeIds } = summarizeTurnRows(rows, opts?.hiddenNodeIds);
-  return { summary, nodeIds };
+  // Internal association only. A task which changed runtime, node or session
+  // cannot identify the session of its reply. Missing keys must not be guessed.
+  const key = rows[0]?.session_key;
+  const singleSession = key && nodeIds.size === 1 && rows.every(r => r.session_key === key) ? key : null;
+  return { summary, nodeIds, singleSession };
 }
 
 export function readSessionTurnTokenUsage(
