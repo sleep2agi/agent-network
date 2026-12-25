@@ -1,19 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 64" width="80" height="64" fill="none" stroke-linejoin="round" stroke-linecap="round">
-  <defs>
-    <linearGradient id="enamel" x1="0" y1="0" x2=".75" y2="1">
-      <stop stop-color="#d8bbff" />
-      <stop offset=".52" stop-color="#9560ff" />
-      <stop offset="1" stop-color="#6031cf" />
-    </linearGradient>
-    <linearGradient id="glass" x1="0" y1="0" x2=".8" y2="1">
-      <stop stop-color="white"/><stop offset="1" stop-color="#d8bbff"/>
-    </linearGradient>
-  </defs>
-  <g>
-    <rect x="13" y="10" width="37" height="47" rx="6" transform="rotate(-13 32 34)" fill="#6031cf"/>
-    <rect x="21" y="6" width="38" height="48" rx="6" fill="url(#glass)" stroke="#d8bbff"/>
-    <path d="M30 17h19m-19 8h19m-19 8h9" stroke="#6031cf" stroke-width="3"/>
-    <circle cx="54" cy="42" r="15" fill="url(#enamel)" stroke="#d8bbff" stroke-width="1.6"/>
-    <path d="m47 42 5 5 9-10" stroke="white" stroke-width="3.6"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="#2156ca" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M25 42H7V9h7m13 0h8v11M15 5h12v8H15zM13 20h15M13 26h8m-8 6h6"/>
+  <circle cx="35" cy="34" r="10"/>
+  <path d="m30 34 3 3 6-6"/>
 </svg>
