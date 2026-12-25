@@ -132,6 +132,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test466-codex-copresence-p3": {"test466-codex-copresence-p3"},
     "qa-test22-agent-ux": {"test22-agent-ux"},
     "qa-test21-quickstart-ux": {"test21-quickstart-ux"},
+    "qa-test384-opencode-local-package-e2e": {"test384-opencode-local-package-e2e"},
     "qa-test227-opencode-tui-copresence": {"test227-opencode-tui-copresence"},
     "qa-test386-opencode-agent-node-gate": {"test386-opencode-agent-node-gate"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},

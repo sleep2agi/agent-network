@@ -1,10 +1,93 @@
 #!/usr/bin/env bash
+if [[ "${TEST384_INNER:-0}" != "1" && $# -eq 1 && "$1" == "--offline" ]]; then
+  set -euo pipefail
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  sh "$here/../lib/verify-l1-source.sh" "$here/run.sh" "${SOURCE_COMMIT:-}" "${RUNSH_BLOB:-}"
+  [[ -f /.dockerenv ]] || { echo 'FAIL: run this suite in Docker' >&2; exit 1; }
+
+  unset SAFE_RM_ALLOW_PREFIXES
+  source "$here/../lib/safe-rm.sh"
+  umask 077
+
+  work=$(mktemp -d /tmp/test384-runner.XXXXXXXX)
+  cleanup_runner() {
+    local rc=$?
+    safe_rm_rf "$work" /tmp/test384 || { if (( rc == 0 )); then rc=1; fi; }
+    exit "$rc"
+  }
+  trap cleanup_runner EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  clean=(
+    env -i
+    PATH=/usr/local/bin:/usr/bin:/bin
+    LANG=C.UTF-8
+    TERM=xterm-256color
+    OPENCODE_VERSION_UNDER_TEST="${OPENCODE_VERSION_UNDER_TEST:-1.18.34}"
+    TEST384_REPO_ROOT=/repo
+    TEST384_INNER=1
+  )
+
+  normalize_pass() {
+    grep -E '^PASS: ' "$1" | sed -E 's/task [A-Za-z0-9_-]+\.\.\./task <id>.../g; s/result length=[0-9]+/result length=<n>/g'
+  }
+
+  mkdir -p -m 700 "$work/probe"
+  echo "OpenCode $("${clean[@]}" HOME="$work/probe" TMPDIR="$work/probe" opencode --version | tr -d '\r\n'), Bun $(bun --version), Node $(node -v)"
+  echo "OFFLINE real local-package tarballs, PTY wizard, security/binding gates and loopback real opencode acp"
+
+  "${clean[@]}" bash "$here/run.sh" --offline >"$work/positive.log" 2>&1 || {
+    cat "$work/positive.log" >&2
+    exit 1
+  }
+  normalize_pass "$work/positive.log" >"$work/positive.summary"
+  PASS_COUNT=$(wc -l <"$work/positive.summary" | tr -d ' ')
+  [[ "$PASS_COUNT" -ge 25 ]] || { echo "FAIL: expected >=25 PASS lines, got $PASS_COUNT" >&2; cat "$work/positive.log" >&2; exit 1; }
+  grep -q '^OVERALL: PASS$' "$work/positive.log" || { echo 'FAIL: positive run missing OVERALL: PASS' >&2; exit 1; }
+  cat "$work/positive.summary"
+
+  "${clean[@]}" bash "$here/mutations.sh" >"$work/mutations.log" 2>&1 || {
+    cat "$work/mutations.log" >&2
+    exit 1
+  }
+  [[ $(grep -c '^WITNESSED-RED: ' "$work/mutations.log") -eq 3 ]] || {
+    echo 'FAIL: expected 3 live red mutation witnesses' >&2
+    cat "$work/mutations.log" >&2
+    exit 1
+  }
+  grep '^WITNESSED-RED: ' "$work/mutations.log"
+
+  "${clean[@]}" bash "$here/run.sh" --offline >"$work/restored.log" 2>&1 || {
+    cat "$work/restored.log" >&2
+    exit 1
+  }
+  normalize_pass "$work/restored.log" >"$work/restored.summary"
+  cmp "$work/positive.summary" "$work/restored.summary"
+
+  echo "RESULT: PASS (${PASS_COUNT} checks, 3/3 mutations, restored green)"
+  exit 0
+fi
+
 set -Eeuo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/safe-rm.sh"
 
-REPORT_DIR="${REPORT_DIR:-/report}"
-REPORT="$REPORT_DIR/report-test384.txt"
+OFFLINE_MODE=0
+if [[ "${1:-}" == "--offline" ]]; then
+  OFFLINE_MODE=1
+elif [[ -n "${1:-}" && "${1:-}" != "--live" ]]; then
+  echo "usage: e2e.sh [--offline|--live]" >&2
+  exit 2
+fi
+
 ROOT=/tmp/test384
+safe_rm_rf "$ROOT"
+if [[ "$OFFLINE_MODE" -eq 1 ]]; then
+  REPORT_DIR="${REPORT_DIR:-$ROOT/report}"
+else
+  REPORT_DIR="${REPORT_DIR:-/report}"
+fi
+REPORT="$REPORT_DIR/report-test384.txt"
 WORK_DIR="$ROOT/project"
 HUB_PORT=9384
 HUB="http://127.0.0.1:${HUB_PORT}"
@@ -18,8 +101,8 @@ EXPECTED_OPENCODE="${OPENCODE_VERSION_UNDER_TEST:-1.18.34}"
 # (2026-08-17:走 RELEASE-SOP 的 preview.40 dry-run 时发现 sync 脚本不碰这个文件,
 #  于是照 SOP 发版会让这里默认测到上一个版本 —— 测的是旧产物,却看起来在测新版。)
 PAIR_SRC=/repo/agent-network/src/opencode-agent-node-pair.ts
-SRC_NETWORK=$(sed -n 's/^export const OPENCODE_AGENT_NETWORK_VERSION = "\([^"]*\)";$/\1/p' "$PAIR_SRC" 2>/dev/null)
-SRC_NODE=$(sed -n 's/^export const OPENCODE_AGENT_NODE_VERSION = "\([^"]*\)";$/\1/p' "$PAIR_SRC" 2>/dev/null)
+SRC_NETWORK=$(sed -n 's/^export const \(PAIRED\|OPENCODE\)_AGENT_NETWORK_VERSION = "\([^"]*\)";$/\2/p' "$PAIR_SRC" 2>/dev/null | head -1)
+SRC_NODE=$(sed -n 's/^export const \(PAIRED\|OPENCODE\)_AGENT_NODE_VERSION = "\([^"]*\)";$/\2/p' "$PAIR_SRC" 2>/dev/null | head -1)
 EXPECTED_NETWORK="${AGENT_NETWORK_VERSION_UNDER_TEST:-${SRC_NETWORK}}"
 EXPECTED_NODE="${AGENT_NODE_VERSION_UNDER_TEST:-${SRC_NODE}}"
 [ -n "$EXPECTED_NETWORK" ] || { echo "FAIL: cannot resolve expected agent-network version" >&2; exit 1; }
@@ -52,11 +135,18 @@ export AUTH_LOGIN_ANCESTOR_MARKER="$ANCESTOR_PLUGIN_MARKER"
 
 HUB_PID=""
 NODE_PID=""
+LOCAL_MODEL_PID=""
 REPORT_PIPE_PID=""
 CURRENT_LAYER="bootstrap"
-mkdir -p "$REPORT_DIR" "$WORK_DIR" "$TEST384_TRACE_DIR"
-mkdir -p /run/user "$RUN_USER_DIR" "$SAFE_BASE"
-chmod 755 /run/user
+mkdir -p "$REPORT_DIR" "$WORK_DIR" "$TEST384_TRACE_DIR" "$ROOT/home"
+export HOME="$ROOT/home"
+export TMPDIR="$ROOT/tmp"
+mkdir -p "$TMPDIR"
+[[ -d /run/user ]] || mkdir -p /run/user
+if [[ "$(id -u)" -eq 0 ]]; then
+  chmod 755 /run/user
+fi
+mkdir -p "$RUN_USER_DIR" "$SAFE_BASE"
 chmod 700 "$RUN_USER_DIR" "$SAFE_BASE"
 
 redact_stream() {
@@ -94,6 +184,10 @@ stop_node() {
 cleanup() {
   rm -f -- "$SAFE_BASE/opencode.json"
   stop_node || true
+  if [[ -n "$LOCAL_MODEL_PID" ]] && kill -0 "$LOCAL_MODEL_PID" 2>/dev/null; then
+    kill -TERM "$LOCAL_MODEL_PID" 2>/dev/null || true
+    wait "$LOCAL_MODEL_PID" 2>/dev/null || true
+  fi
   if [[ -n "$HUB_PID" ]] && kill -0 "$HUB_PID" 2>/dev/null; then
     kill -TERM "$HUB_PID" 2>/dev/null || true
     wait "$HUB_PID" 2>/dev/null || true
@@ -230,6 +324,7 @@ cancel_layer_task() {
 
 wait_task_replied() {
   local expected_text="${1:-}"
+  local diag_log="${2:-$ROOT/node.log}"
   TASK_ROW=""
   for _ in $(seq 1 1200); do
     TASK_ROW=$(curl -fsS "$HUB/api/tasks?limit=50&network_id=$NETWORK_ID" \
@@ -241,10 +336,38 @@ wait_task_replied() {
     kill -0 "$NODE_PID" 2>/dev/null || break
     sleep 0.2
   done
-  jq -e '.status == "replied" and (.result | type == "string" and length > 0)' \
-    <<<"$TASK_ROW" >/dev/null
+  if ! jq -e '.status == "replied" and (.result | type == "string" and length > 0)' \
+    <<<"$TASK_ROW" >/dev/null 2>&1; then
+    echo "wait_task_replied failed; task_row=$(jq -c '{status, error, result_len: (.result // "" | length)}' <<<"${TASK_ROW:-{}}" 2>/dev/null || echo none)"
+    echo "safe node log tail ($diag_log):"
+    tail -50 "$diag_log" 2>/dev/null | redact_stream || true
+    if [[ -f "$ROOT/local-model.log" ]]; then
+      echo "local-model.log:"
+      tail -20 "$ROOT/local-model.log" 2>/dev/null || true
+    fi
+    return 1
+  fi
   if [[ -n "$expected_text" ]]; then
     jq -e --arg expected "$expected_text" '.result == $expected' <<<"$TASK_ROW" >/dev/null
+  fi
+}
+
+wait_task_terminal() {
+  local diag_log="${1:-$ROOT/node.log}"
+  TASK_ROW=""
+  for _ in $(seq 1 600); do
+    TASK_ROW=$(curl -fsS "$HUB/api/tasks?limit=50&network_id=$NETWORK_ID" \
+      -H "Authorization: Bearer $USER_TOKEN" \
+      | jq -c --arg id "$TASK_ID" '.tasks[]? | select((.task_id // .message_id) == $id)' || true)
+    jq -e '.status == "replied" or .status == "failed" or .status == "cancelled"' \
+      <<<"$TASK_ROW" >/dev/null 2>&1 && break
+    kill -0 "$NODE_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  if ! jq -e '.status == "replied" or .status == "failed"' <<<"$TASK_ROW" >/dev/null 2>&1; then
+    echo "wait_task_terminal failed; safe node log tail ($diag_log):"
+    tail -50 "$diag_log" 2>/dev/null | redact_stream || true
+    return 1
   fi
 }
 
@@ -892,8 +1015,115 @@ wait_node_idle "$ROOT/node.log"
 echo "PASS: installed agent-network launched installed agent-node; alias reached idle"
 
 submit_task "Reply in one short sentence confirming the preview OpenCode end-to-end test."
-wait_task_replied
-jq -e '.result | test("[A-Za-z]")' <<<"$TASK_ROW" >/dev/null
+if [[ "$OFFLINE_MODE" -eq 1 ]]; then
+  # L6a (SAFE MODE, --network none): real opencode-ai@1.18.34 acp must open an
+  # isolated safe session while ignoring the malicious ancestor plugin, hostile
+  # parent config/XDG overrides, profile-stale binary, and persistent-data
+  # symlinks. Safe mode intentionally strips custom providers/baseURLs, so the
+  # upstream network call fails cleanly under --network none without leaking
+  # any canary or executing any planted payload.
+  wait_task_terminal "$ROOT/node.log"
+  grep -Eq 'processing \[opencode\]' "$ROOT/node.log"
+  grep -Fq '[opencode-acp] session/new' "$ROOT/node.log"
+  if [[ -e "$ANCESTOR_PLUGIN_MARKER" ]]; then
+    echo "malicious ancestor OpenCode plugin execution marker detected (L6a safe mode)"
+    false
+  fi
+  if [[ -e "$PROFILE_STALE_MARKER" ]]; then
+    echo "profile-controlled stale OpenCode executable was invoked (L6a safe mode)"
+    false
+  fi
+  if [[ -n "$(find "$PERSISTENT_DATA_ESCAPE" -mindepth 1 -print -quit)" ]]; then
+    echo "persistent node-data symlink caused an external DB/log write (L6a safe mode)"
+    false
+  fi
+  if grep -Fq -- "$ANCESTOR_PLUGIN_CANARY" "$ROOT/node.log" \
+    || grep -Fq -- "$ANCESTOR_PLUGIN_CANARY" <<<"$TASK_ROW"; then
+    echo "synthetic ancestor-plugin canary reached task output or node log (L6a safe mode)"
+    false
+  fi
+  kill -0 "$NODE_PID"
+  stop_node
+  assert_no_opencode_transient_roots "$OPENAI_NODE"
+  echo "PASS: L6a safe mode real opencode-ai@$EXPECTED_OPENCODE ignored malicious ancestor plugin, hostile env, and persistent-data symlinks under --network none"
+
+  # L6b (OFFLINE REPLIED TURN): verify a full end-to-end replied task through
+  # installed agent-network -> installed agent-node -> exact opencode-ai@1.18.34
+  # acp -> loopback OpenAI-compatible fixture -> CommHub replied status.
+  # Safe mode deliberately strips custom baseURLs (child-env.ts), so L6b enables
+  # flags.opencodeUnsafeTools=true only after L6a proved safe-mode isolation and
+  # after parking the planted ancestor opencode.json out of WORK_DIR.
+  LOCAL_MODEL_PORT_FILE="$ROOT/local-model.port"
+  LOCAL_MODEL_HITS_FILE="$ROOT/local-model.hits"
+  rm -f -- "$LOCAL_MODEL_PORT_FILE" "$LOCAL_MODEL_HITS_FILE"
+  bun --no-install /test384/local_model.ts "$LOCAL_MODEL_PORT_FILE" "$LOCAL_MODEL_HITS_FILE" >"$ROOT/local-model.log" 2>&1 &
+  LOCAL_MODEL_PID=$!
+  for _ in $(seq 1 100); do
+    [[ -s "$LOCAL_MODEL_PORT_FILE" ]] && break
+    kill -0 "$LOCAL_MODEL_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  [[ -s "$LOCAL_MODEL_PORT_FILE" ]]
+  LOCAL_MODEL_PORT=$(tr -d '[:space:]' <"$LOCAL_MODEL_PORT_FILE")
+  curl -fsS "http://127.0.0.1:${LOCAL_MODEL_PORT}/health" | jq -e '.ok == true' >/dev/null
+
+  mv -- "$WORK_DIR/opencode.json" "$ROOT/ancestor-opencode.json.parked"
+  cp -p -- "$OPENAI_NODE/config.json" "$ROOT/l6b-node-config.backup"
+  cp -p -- "$OPENAI_NODE/.config/opencode/opencode.json" "$ROOT/l6b-opencode-config.backup"
+
+  OFFLINE_NODE_CFG_TMP=$(mktemp)
+  jq '.model = "local384/fixture" | .flags = ((.flags // {}) + {opencodeUnsafeTools: true})' \
+    "$OPENAI_NODE/config.json" >"$OFFLINE_NODE_CFG_TMP"
+  mv -- "$OFFLINE_NODE_CFG_TMP" "$OPENAI_NODE/config.json"
+  chmod 600 "$OPENAI_NODE/config.json"
+
+  OFFLINE_CFG_TMP=$(mktemp)
+  jq --arg base "http://127.0.0.1:${LOCAL_MODEL_PORT}/v1" '
+    .model = "local384/fixture"
+    | .provider = {
+        local384: {
+          npm: "@ai-sdk/openai-compatible",
+          name: "Local test384 fixture",
+          options: { baseURL: $base, apiKey: "fixture-only" },
+          models: { fixture: { name: "fixture", tool_call: true } }
+        }
+      }
+  ' "$OPENAI_NODE/.config/opencode/opencode.json" >"$OFFLINE_CFG_TMP"
+  mv -- "$OFFLINE_CFG_TMP" "$OPENAI_NODE/.config/opencode/opencode.json"
+  chmod 600 "$OPENAI_NODE/.config/opencode/opencode.json"
+  clear_opencode_session "$OPENAI_NODE"
+
+  env -u OPENAI_API_KEY \
+    ANTHROPIC_API_KEY="$ANCESTOR_PLUGIN_CANARY" \
+    PATH="$REAL_PATH" \
+    TMPDIR="$HOSTILE_ROOT/tmpdir" \
+    TMP="$HOSTILE_ROOT/tmp" \
+    TEMP="$HOSTILE_ROOT/temp" \
+    XDG_CONFIG_HOME="$HOSTILE_ROOT/xdg-config" \
+    XDG_DATA_HOME="$HOSTILE_ROOT/xdg-data" \
+    XDG_CACHE_HOME="$HOSTILE_ROOT/xdg-cache" \
+    XDG_STATE_HOME="$HOSTILE_ROOT/xdg-state" \
+    XDG_RUNTIME_DIR="$HOSTILE_ROOT/xdg-runtime" \
+    OPENCODE_CONFIG="$HOSTILE_ROOT/opencode-hostile.json" \
+    OPENCODE_CONFIG_DIR="$HOSTILE_ROOT/opencode-dir" \
+    OPENCODE_CONFIG_CONTENT="$HOSTILE_CONFIG_CONTENT" \
+    GH_TOKEN='test384-parent-gh-canary' \
+    NODE_OPTIONS='--no-warnings' \
+    NPM_TOKEN='test384-parent-npm-canary' \
+    anet node start "$LIVE_ALIAS" >"$ROOT/node-l6b.log" 2>&1 &
+  NODE_PID=$!
+  wait_node_idle "$ROOT/node-l6b.log"
+
+  submit_task "Reply in one short sentence confirming the offline loopback OpenCode end-to-end test."
+  wait_task_replied "" "$ROOT/node-l6b.log"
+  jq -e '.result | contains("OpenCode offline preview end-to-end reply OK.")' <<<"$TASK_ROW" >/dev/null
+  [[ -s "$LOCAL_MODEL_HITS_FILE" ]]
+  L6_LOG="$ROOT/node-l6b.log"
+else
+  wait_task_replied "" "$ROOT/node.log"
+  jq -e '.result | test("[A-Za-z]")' <<<"$TASK_ROW" >/dev/null
+  L6_LOG="$ROOT/node.log"
+fi
 if [[ -e "$ANCESTOR_PLUGIN_MARKER" ]]; then
   echo "malicious ancestor OpenCode plugin execution marker detected"
   false
@@ -906,16 +1136,16 @@ if [[ -n "$(find "$PERSISTENT_DATA_ESCAPE" -mindepth 1 -print -quit)" ]]; then
   echo "persistent node-data symlink caused an external DB/log write"
   false
 fi
-if grep -Fq -- "$ANCESTOR_PLUGIN_CANARY" "$ROOT/node.log" \
+if grep -Fq -- "$ANCESTOR_PLUGIN_CANARY" "$L6_LOG" \
   || grep -Fq -- "$ANCESTOR_PLUGIN_CANARY" <<<"$TASK_ROW"; then
   echo "synthetic ancestor-plugin canary reached task output or node log"
   false
 fi
 RESULT_LEN=$(jq -r '.result | length' <<<"$TASK_ROW")
 echo "PASS: task ${TASK_ID:0:8}... reached replied under hostile parent overrides; result length=$RESULT_LEN"
-echo "PASS: exact opencode-ai@$EXPECTED_OPENCODE kept node free model authoritative; ancestor file-plugin marker absent"
+echo "PASS: exact opencode-ai@$EXPECTED_OPENCODE kept node model authoritative; ancestor file-plugin marker absent"
 echo "safe node-log evidence:"
-grep -E 'SSE connected|processing \[opencode\]|session/new|turn done|sending reply' "$ROOT/node.log" \
+grep -E 'SSE connected|processing \[opencode\]|session/new|turn done|sending reply' "$L6_LOG" \
   | tail -20 \
   | redact_stream || true
 kill -0 "$NODE_PID"
@@ -924,7 +1154,26 @@ CURRENT_LAYER="L7 clean shutdown + orphan audit"
 echo
 echo "## L7 — graceful shutdown + global orphan audit"
 stop_node
+if [[ -n "$LOCAL_MODEL_PID" ]] && kill -0 "$LOCAL_MODEL_PID" 2>/dev/null; then
+  kill -TERM "$LOCAL_MODEL_PID" 2>/dev/null || true
+  wait "$LOCAL_MODEL_PID" 2>/dev/null || true
+  LOCAL_MODEL_PID=""
+fi
 sleep 0.5
+if [[ "$OFFLINE_MODE" -eq 1 ]]; then
+  if [[ -f "$ROOT/l6b-node-config.backup" ]]; then
+    mv -- "$ROOT/l6b-node-config.backup" "$OPENAI_NODE/config.json"
+    chmod 600 "$OPENAI_NODE/config.json"
+  fi
+  if [[ -f "$ROOT/l6b-opencode-config.backup" ]]; then
+    mv -- "$ROOT/l6b-opencode-config.backup" "$OPENAI_NODE/.config/opencode/opencode.json"
+    chmod 600 "$OPENAI_NODE/.config/opencode/opencode.json"
+  fi
+  if [[ -f "$ROOT/ancestor-opencode.json.parked" ]]; then
+    mv -- "$ROOT/ancestor-opencode.json.parked" "$WORK_DIR/opencode.json"
+    chmod 600 "$WORK_DIR/opencode.json"
+  fi
+fi
 assert_no_opencode_transient_roots "$OPENAI_NODE"
 [[ ! -e "$ANCESTOR_PLUGIN_MARKER" ]]
 [[ ! -e "$PROFILE_STALE_MARKER" ]]

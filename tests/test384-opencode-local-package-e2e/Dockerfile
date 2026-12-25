@@ -1,27 +1,22 @@
-FROM node:22-bookworm-slim
-# npm audit 端点 2026-09-04 间歇挂起(DEV 实测 4/6 次 20s 超时),npm 自带重试让一个 4s 的 npm link 变 4 分钟;
-# 这些镜像里 npm 只负责装依赖,供应链检查另有门(check-supply-chain),关掉 audit/fund 不改变任何判据。
-ENV npm_config_audit=false npm_config_fund=false
+# Offline & live release gate for locally packed @sleep2agi/agent-network + @sleep2agi/agent-node tarballs
+# and exact-pinned opencode-ai@1.18.34 isolation.
+FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4 AS bun
+FROM node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 
-ARG OPENCODE_VERSION=1.18.34
-# 🔴 故意留空:下面 line 72-73 把这两个 ARG 灌进 ENV *_UNDER_TEST,而 run.sh 用
-#    ${*_UNDER_TEST:-<从源码常量派生>}。ARG 一旦有硬编码默认值,ENV 就永远非空,
-#    run.sh 的派生分支永远不会执行 —— 那个"改成派生"的修改会是一次空转,而且
-#    表现和生效完全一样(测试照跑照绿,只是测的是上一个版本)。
-#    留空 → ENV 为空 → :- 走派生。要测特定版本仍可 --build-arg 显式覆盖。
-ARG AGENT_NETWORK_VERSION=
-ARG AGENT_NODE_VERSION=
+ENV npm_config_audit=false npm_config_fund=false
+# Pin opencode-ai via ENV (never ARG) so generic qa.yml build args cannot overwrite it.
+ENV OPENCODE_VERSION=1.18.34
+ENV OPENCODE_VERSION_UNDER_TEST=1.18.34
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl jq procps python3 python3-pexpect ripgrep unzip \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -s /usr/local/bin/bun /usr/local/bin/bunx \
+    && install -d -m 0755 /run/user \
+    && install -d -m 0700 -o 1001 -g 1001 /run/user/1001
 
-RUN curl -fsSL https://bun.sh/install | bash
-ENV PATH="/root/.bun/bin:${PATH}"
-
-# Build the two release artifacts from the checked-out source.  npm pack is
-# deliberately run with scripts disabled after the explicit build so the
-# tarball under test is exactly the already-inspected build output.
+# Build both release tarballs from checked-out source using locked dependency installs.
 WORKDIR /repo/agent-network
 COPY agent-network/package.json agent-network/package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -34,34 +29,34 @@ WORKDIR /repo/agent-node
 COPY contracts /repo/contracts
 # contracts/*.ts re-export ../server/src/contracts/*
 COPY server/src/contracts /repo/server/src/contracts
-COPY agent-node/package.json ./
-RUN npm install --ignore-scripts --omit=optional
+COPY agent-node/package.json agent-node/package-lock.json ./
+RUN bun install --frozen-lockfile --ignore-scripts
 COPY agent-node/ ./
 RUN npm run build \
     && npm pack --ignore-scripts --pack-destination /artifacts
 
-# Install only the locally-packed release candidates. Optional SDK runtimes
-# are omitted because this suite exercises the native opencode-cli path.
+# Install only the locally packed release candidates globally (root-owned, go-w).
 RUN npm install -g --omit=optional \
       /artifacts/sleep2agi-agent-node-*.tgz \
       /artifacts/sleep2agi-agent-network-*.tgz
 
-# The hub is started from this checkout with its own /tmp SQLite DB; it never
-# contacts, reads, or mutates a production hub/database.
+# Isolated loopback CommHub Server from this checkout (frozen lockfile, offline at runtime).
 WORKDIR /repo/server
-COPY server/package.json ./
-RUN bun install --production --silent
+COPY server/package.json server/package-lock.json ./
+RUN bun install --frozen-lockfile --ignore-scripts
 COPY server/ ./
 
-# Exact upstream pin under verification.  Never install opencode-ai@latest in
-# this release gate.
+# Exact upstream opencode-ai pin under verification (never @latest).
 RUN npm install -g --omit=optional "opencode-ai@${OPENCODE_VERSION}" --silent \
     && test "$(opencode --version | tr -d '\r\n')" = "${OPENCODE_VERSION}" \
     && timeout 20 opencode acp --help >/dev/null
 
 WORKDIR /test384
 COPY tests/lib/safe-rm.sh /lib/safe-rm.sh
+COPY tests/lib/verify-l1-source.sh /lib/verify-l1-source.sh
 COPY tests/test384-opencode-local-package-e2e/run.sh /test384/run.sh
+COPY tests/test384-opencode-local-package-e2e/mutations.sh /test384/mutations.sh
+COPY tests/test384-opencode-local-package-e2e/local_model.ts /test384/local_model.ts
 COPY tests/test384-opencode-local-package-e2e/wizard_probe.py /test384/wizard_probe.py
 COPY tests/test384-opencode-local-package-e2e/auth_login_probe.py /test384/auth_login_probe.py
 COPY tests/test384-opencode-local-package-e2e/fake_opencode.py /test384/fake-global/node_modules/opencode-ai/bin/opencode.exe
@@ -73,13 +68,16 @@ COPY tests/test384-opencode-local-package-e2e/ancestor_plugin.mjs /test384/ances
 RUN mkdir -p /test384/fake-bin \
     && ln -s /test384/fake-global/node_modules/opencode-ai/bin/opencode.exe \
       /test384/fake-bin/opencode \
-    && chmod 0755 /test384/run.sh /test384/wizard_probe.py /test384/auth_login_probe.py \
+    && chmod 0755 /test384/run.sh /test384/mutations.sh \
+      /test384/wizard_probe.py /test384/auth_login_probe.py \
       /test384/fake-global/node_modules/opencode-ai/bin/opencode.exe \
       /test384/project-local-opencode /test384/profile-stale-bin/opencode \
       /test384/assert_security_dump.py \
-    && chmod 0644 /test384/fake-global/node_modules/opencode-ai/package.json
+    && chmod 0644 /test384/fake-global/node_modules/opencode-ai/package.json /test384/local_model.ts \
+    && chmod -R go-w /usr/local/lib/node_modules /test384
 
-ENV OPENCODE_VERSION_UNDER_TEST=${OPENCODE_VERSION}
-ENV AGENT_NETWORK_VERSION_UNDER_TEST=${AGENT_NETWORK_VERSION}
-ENV AGENT_NODE_VERSION_UNDER_TEST=${AGENT_NODE_VERSION}
-CMD ["/test384/run.sh"]
+ARG SOURCE_COMMIT=unknown
+ARG RUNSH_BLOB=unknown
+ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB
+
+ENTRYPOINT ["bash", "/test384/run.sh"]
