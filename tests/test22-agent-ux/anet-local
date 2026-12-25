@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/local/bin/bun --no-install "${TEST22_ROOT:?}/agent-network/bin/cli.ts" "$@"

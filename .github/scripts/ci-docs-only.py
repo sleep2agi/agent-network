@@ -130,6 +130,7 @@ SKIPPABLE_JOBS: dict[str, set[str]] = {
     "qa-test226-opencode-preview-release": {"test226-opencode-preview-release"},
     "qa-test-rfc029-pr4-kernel-live": {"test-rfc029-pr4-kernel-live"},
     "qa-test466-codex-copresence-p3": {"test466-codex-copresence-p3"},
+    "qa-test22-agent-ux": {"test22-agent-ux"},
     "qa-test227-opencode-tui-copresence": {"test227-opencode-tui-copresence"},
     "qa-test386-opencode-agent-node-gate": {"test386-opencode-agent-node-gate"},
     "qa-create-node-codex-copresence": {"qa-create-node-codex-copresence"},
