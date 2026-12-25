@@ -10,6 +10,7 @@ const STAMP = Date.now();
 let BASE = "";
 let hub: any = null;
 let NET = "";
+let USER = "";
 let ntok = "";
 let utok = "";
 let ALIAS = "";
@@ -38,6 +39,7 @@ beforeAll(async () => {
   const reg = register(`u_par6818_${STAMP}`, "Par6818Passw0rd!x");
   utok = reg.token!;
   NET = reg.network_id!;
+  USER = reg.user!.user_id;
   const minted = createNetworkTokenForNode(reg.user!.user_id, NET, ALIAS, NODE_ID);
   expect(minted.ok).toBe(true);
   ntok = minted.token!;
@@ -83,6 +85,19 @@ describe("parallel sessions on the configuration wire", () => {
     expect((await read()).multi_session).toEqual({ ...off, can_manage: true, supervised: true });
     const nodeUpdate = await rpc("update_node_config", { node_id: NODE_ID, base_revision: revision, patch: { flags } });
     expect(nodeUpdate.ok).toBe(false);
+    const { db } = await import("./db.js");
+    // Network role, not ownership of this particular node, controls the switch.
+    db.run("UPDATE nodes SET owner_user_id=?1 WHERE node_id=?2", [USER, NODE_ID]);
+    const role = (value: string) => db.run("UPDATE network_members SET role=?1 WHERE user_id=?2 AND network_id=?3", [value, USER, NET]);
+    try {
+      role("member");
+      expect((await read()).multi_session.can_manage).toBe(false);
+      expect(await update(revision)).toMatchObject({ ok: false, error: "insufficient_role_for_security_flag" });
+      role("admin");
+      expect((await read()).multi_session.can_manage).toBe(true);
+    } finally {
+      role("owner");
+    }
     const request = await update(revision);
     expect(request).toMatchObject({ ok: true, apply_mode: "restart" });
     expect(await rpc("ack_config_update", { update_id: request.update_id, status: "applied", new_revision: revision + 10 }))
