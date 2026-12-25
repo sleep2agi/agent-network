@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { useData, withBase } from 'vitepress'
+import codexMark from '../marks/codex-color.svg?inline'
+import claudeMark from '../marks/claudecode-color.svg?inline'
+import openCodeLight from '../marks/opencode-light.svg?inline'
+import openCodeDark from '../marks/opencode-dark.svg?inline'
 import WindowsFileCheck from './WindowsFileCheck.vue'
 import { compareDesktopVersions, parseVersion } from '../../../../api/desktop-update-latest.mjs'
 
@@ -32,12 +36,15 @@ type Catalog = {
 
 type DesktopOs = 'macos' | 'windows' | 'linux'
 
-type RuntimeLocalCard = {
-  id: 'codex' | 'opencode' | 'claude'
+const runtimeMarks = { codex: codexMark, claude: claudeMark, opencode: openCodeLight }
+
+type LocalTool = {
+  id: keyof typeof runtimeMarks
   name: string
   ids: string
-  status: 'supported' | 'partial' | 'unsupported'
+  status: 'supported' | 'partial'
   statusLabel: string
+  hint: string
   boundary: string
   auth: string
   fallback: string
@@ -81,20 +88,20 @@ const desktopOsTabs: Array<{ id: DesktopOs; label: string }> = [
 
 const osRuntimeSummary = computed<Record<DesktopOs, string>>(() => ({
   macos: t(
-    '桌面内置 Hub 与本机 daemon 已验证（Apple 芯片）；首次试用选择「本地工作区」即可，无需域名或云主机。',
-    'Built-in Hub and local daemon verified on Apple Silicon. Pick Local workspace on first launch — no domain or cloud server needed.',
+    'Apple 芯片 Mac 可直接选择「本地工作区」。',
+    'On a Mac with Apple silicon, choose Local workspace the first time you open ANet.',
   ),
   windows: t(
-    '已有团队节点，登录就能用。在这台电脑上，先打开「新建节点」查看已就绪的工具。下方的命令行选项适用于独立安装的 anet CLI 2.3.6。',
-    'Sign in to use a team node, or check New node for tools ready on this PC. The command-line options below apply to the standalone anet CLI 2.3.6.',
+    '打开「新建节点」查看可用工具。下表列出原生 Windows 的接入条件。',
+    'Check New node for tools ready on this PC. Codex and OpenCode have specific command-line requirements.',
   ),
   linux: t(
-    'CLI 与本机 daemon 全生命周期已验证，是支持全部 Runtime（含 OpenCode V2 共享服务）最完整的本机环境。',
-    'CLI and local daemon lifecycle are verified end-to-end — the most complete local environment across all runtimes, including OpenCode V2 shared sessions.',
+    '在运行任务的 Linux 电脑上安装 anet 命令行工具，再选择要接入的助手。',
+    'Install the anet CLI on the Linux machine that will run your tasks, then connect an assistant.',
   ),
 }))
 
-const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
+const osRuntimeMatrix = computed<Record<DesktopOs, LocalTool[]>>(() => ({
   macos: [
     {
       id: 'codex',
@@ -102,17 +109,18 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
       ids: 'codex-sdk · codex-app-server',
       status: 'supported',
       statusLabel: t('本机可用', 'Supported'),
+      hint: t('用 ChatGPT 账号或 API 密钥登录', 'Sign in with ChatGPT or use an API key'),
       boundary: t(
-        '本机 daemon 创建与运行可用；codex-sdk 适合后台接单，codex-app-server（向导选 codex-cli）支持 tmux 终端人机共存。',
-        'Supported via local daemon or CLI. Use codex-sdk for background tasks, or codex-app-server (codex-cli) for shared tmux TUI sessions.',
+        '需要后台接单时选 codex-sdk。想在终端中一起操作，选 codex-cli，通过 tmux 共用会话。',
+        'Choose codex-sdk for background tasks. For a shared tmux session, choose codex-cli.',
       ),
       auth: t(
-        '先在本机终端运行 codex login（复用 ChatGPT 订阅），或在节点配置填入 OPENAI_API_KEY。',
+        '在终端运行 codex login，用 ChatGPT 账号登录。使用 API 密钥时，在节点配置中填写 OPENAI_API_KEY。',
         'Run codex login in a local terminal (reuses your ChatGPT plan) or set OPENAI_API_KEY in node config.',
       ),
       fallback: t(
-        '未识别本机或提示未登录：在「服务器」重新扫描并确认本机 daemon 在线，终端重跑 codex login；仍异常可改用 anet node create 并运行 anet doctor 排查。',
-        'If undetected or signed out: rescan in Servers to verify local daemon registration, rerun codex login, or fall back to anet node create + anet doctor locally.',
+        '找不到这台电脑？在「服务器」里重新扫描。提示未登录时，重新运行 codex login。仍然无法连接可运行 anet doctor 检查。',
+        'If the Mac is missing, rescan it in Servers. Run codex login to sign in again or anet doctor to diagnose connection issues.',
       ),
       docSlug: 'codex-copresence',
       docLabel: t('Codex 指南', 'Codex guide'),
@@ -120,20 +128,21 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
     {
       id: 'opencode',
       name: 'OpenCode',
-      ids: 'opencode-cli · V1 / V2 共享服务',
+      ids: 'opencode-cli · V1 / V2',
       status: 'partial',
-      statusLabel: t('V1 可用 · V2 预览', 'V1 ready · V2 preview'),
+      statusLabel: t('V1 可用', 'V1 supported'),
+      hint: t('默认使用 V1，V2 共享服务仍在预览中', 'Use V1 by default. V2 shared servers are in preview.'),
       boundary: t(
-        'V1（默认 opencode-ai）支持 headless 与共存（默认关本机工具，需执行命令须设 flags.opencodeUnsafeTools=true）；V2 共享服务（@opencode/cli@2.0.22，仅共存）目前端到端验收在 Linux，桌面向导尚未接入 V2 创建。',
-        'V1 (default opencode-ai) supports headless and co-presence (local tools disabled by default unless flags.opencodeUnsafeTools=true). V2 shared-server co-presence (@opencode/cli@2.0.22) is verified on Linux; desktop wizard creation is not wired yet.',
+        'V1 支持后台运行和终端共存，默认关闭本机工具。V2 共享服务仅支持共存模式，目前在 Linux 上完成验证，桌面向导暂不支持创建。',
+        'V1 can run in the background or share a terminal. Local tools are off by default. V2 shared sessions were verified on Linux and cannot yet be created in the desktop wizard.',
       ),
       auth: t(
-        'V1 走 ANTHROPIC_API_KEY / anet opencode auth-login（免费 Zen 模型不能与默认安全预设同用）；V2 读取本机 opencode.json 的 provider/model 与环境变量，且需与 V1 装在独立 npm 前缀。',
-        'V1 uses ANTHROPIC_API_KEY or anet opencode auth-login (free Zen tier rejects tool-disabled defaults). V2 reads local opencode.json provider/model and env vars and must use a separate npm prefix from V1.',
+        'V1 可配置 ANTHROPIC_API_KEY，或运行 anet opencode auth-login。V2 读取本机 opencode.json 和环境变量。',
+        'For V1, set ANTHROPIC_API_KEY or run anet opencode auth-login. V2 reads opencode.json and local environment variables.',
       ),
       fallback: t(
-        '遇 opencode_generation_mismatch 请检查 V1/V2 独立前缀与 opencode --version；V1 免费档拒答请换带 Key 供应商；macOS 若需开箱稳跑本机节点，优先切换 codex-sdk 或 claude-agent-sdk。',
-        'On opencode_generation_mismatch, verify separate V1/V2 prefixes and opencode --version. If free tier rejects tool-off defaults, use a keyed provider or switch locally to codex-sdk / claude-agent-sdk.',
+        'V1 免费 Zen 模型不接受默认安全设置时，换用提供密钥的服务。版本不匹配时，运行 opencode --version，并确认 V1、V2 分开安装。',
+        'If free Zen rejects the default settings, use a provider with an API key. For version errors, check opencode --version and install V1 and V2 separately.',
       ),
       docSlug: 'opencode',
       docLabel: t('OpenCode V2 指南', 'OpenCode V2 guide'),
@@ -144,16 +153,17 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
       ids: 'claude-agent-sdk · claude-code-cli',
       status: 'supported',
       statusLabel: t('本机可用', 'Supported'),
+      hint: t('用 API 密钥或 Claude Code 账号登录', 'Use a provider API key or sign in with Claude Code'),
       boundary: t(
-        '本机 daemon 创建与运行稳定；支持 Anthropic 原生及 MiniMax、DeepSeek、GLM、Kimi、OpenRouter、vLLM 等兼容接口（有 Claude 订阅也可直选 claude-code-cli）。',
+        '支持 Anthropic，也支持 MiniMax、DeepSeek、GLM、Kimi、OpenRouter 和 vLLM 等兼容接口。',
         'Verified with local daemon and CLI. Connects Anthropic or compatible providers (MiniMax, DeepSeek, GLM, Kimi, OpenRouter, vLLM); choose claude-code-cli to reuse a Claude subscription.',
       ),
       auth: t(
-        '向导选择供应商并填入 API Key（或引用 Hub 密钥金库）；使用 claude-code-cli 时先在本机运行 claude auth login。',
+        '在向导中选择供应商，填写 API 密钥或引用 Hub 已有的密钥。使用 Claude 订阅时，选择 claude-code-cli 并先运行 claude auth login。',
         'Pick a provider and enter an API key (or Hub Vault reference) in the wizard; for claude-code-cli, run claude auth login locally first.',
       ),
       fallback: t(
-        '若报 401 或节点无回复：核对 ANTHROPIC_BASE_URL 与 API Key 是否匹配，并在节点日志或终端运行 anet doctor 查看具体报错。',
+        '遇到 401 或收不到回复时，检查 ANTHROPIC_BASE_URL 与密钥是否匹配，或在终端运行 anet doctor。',
         'On 401 or silent turns: verify ANTHROPIC_BASE_URL matches your API key, inspect node logs, or run anet doctor in the project directory.',
       ),
       docSlug: 'multi-model',
@@ -166,10 +176,11 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
       name: 'Codex',
       ids: 'codex-app-server',
       status: 'partial',
-      statusLabel: t('共存模式', 'Co-presence'),
+      statusLabel: t('仅共存模式', 'Shared terminal only'),
+      hint: t('用 PowerShell 登录并保持终端打开', 'Sign in with PowerShell and keep the terminal open'),
       boundary: t(
-        '原生 Windows 的 CLI 只允许启动 Codex 共存模式。桌面应用可能没有这个选项。',
-        'On native Windows, the CLI requires Codex co-presence. The desktop picker may omit this option.',
+        '原生 Windows 的 anet 命令行工具只允许启动 Codex 共存模式。桌面应用可能没有这个选项。',
+        'On native Windows, the standalone anet CLI requires Codex co-presence. The desktop picker may omit this option.',
       ),
       auth: t(
         '在 PowerShell 里运行 codex login。创建节点时选「codex-cli — Codex 共存 TUI」，保留终端窗口。',
@@ -187,10 +198,11 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
       name: 'OpenCode',
       ids: 'opencode-cli · V2',
       status: 'partial',
-      statusLabel: t('已有共享服务', 'Shared server'),
+      statusLabel: t('仅限已有服务', 'Existing server only'),
+      hint: t('连接本机已运行的 V2 共享服务', 'Connect to a local V2 server that is already running'),
       boundary: t(
-        '原生 Windows 的 CLI 仅允许连接本机已运行的 V2 共享服务。V1 和由节点自行启动的服务均不可用。',
-        'On native Windows, the CLI only accepts an existing local V2 shared server. V1 and node-managed servers are unavailable.',
+        '原生 Windows 的 anet 命令行工具仅允许连接本机已运行的 V2 共享服务。V1 和由节点自行启动的服务均不可用。',
+        'On native Windows, the standalone anet CLI only accepts an existing local V2 shared server. V1 and node-managed servers are unavailable.',
       ),
       auth: t(
         '需要服务地址和本机密码文件。V2 会启用本机工具，只接可信任务。',
@@ -208,7 +220,8 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
       name: 'Claude Agent SDK',
       ids: 'claude-agent-sdk',
       status: 'supported',
-      statusLabel: t('本机默认选项', 'Local default'),
+      statusLabel: t('本机默认', 'Local default'),
+      hint: t('在新建节点时选择模型供应商并授权', 'Select a provider and sign in when creating a node'),
       boundary: t(
         'Windows 默认提供此选项。先确认本机工具和账号已就绪。',
         'This is the default local runtime on Windows. Check that the tool and account are ready on this PC.',
@@ -231,7 +244,8 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
       name: 'Codex',
       ids: 'codex-sdk · codex-app-server',
       status: 'supported',
-      statusLabel: t('全能力已验证', 'Fully verified'),
+      statusLabel: t('本机可用', 'Supported'),
+      hint: t('用 ChatGPT 账号或 API 密钥登录', 'Sign in with ChatGPT or use an API key'),
       boundary: t(
         'CLI、本机 daemon 创建/启停以及 codex-app-server（tmux 人机共存）在 Linux 均已验证可用。',
         'CLI, local daemon create/lifecycle, and codex-app-server tmux co-presence are all verified on Linux.',
@@ -250,20 +264,21 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
     {
       id: 'opencode',
       name: 'OpenCode',
-      ids: 'opencode-cli · V1 / V2 共享服务',
+      ids: 'opencode-cli · V1 / V2',
       status: 'supported',
-      statusLabel: t('V1 / V2 均已验收', 'V1 & V2 verified'),
+      statusLabel: t('支持 V1 和 V2', 'V1 and V2'),
+      hint: t('V2 共享服务仍在预览中', 'Use V1 or connect to a V2 shared server (preview)'),
       boundary: t(
-        'V1（默认 opencode-ai）支持 headless 与共存（默认关本机工具）；V2 共享服务（@opencode/cli@2.0.22，preview）在 Linux 完成共存验收，仅支持共存模式且须显式传 --opencode-generation v2 --opencode-unsafe-tools。',
-        'V1 (default opencode-ai) supports headless and co-presence (tools off by default). V2 shared-server co-presence (@opencode/cli@2.0.22, preview) is verified on Linux with --opencode-generation v2 --opencode-unsafe-tools.',
+        'V1 支持后台运行和终端共存，默认关闭本机工具。V2 共享服务仅支持共存模式，会启用本机工具，只接可信任务。请按下方指南配置。',
+        'V1 supports background and shared sessions with local tools off by default. V2 requires a shared session with local tools enabled. Only accept trusted tasks. Follow the setup guide below.',
       ),
       auth: t(
-        'V1 走 ANTHROPIC_API_KEY / anet opencode auth-login；V2 读取 ~/.config/opencode/opencode.json 或项目 opencode.json 中已配好的 provider/model，V1/V2 必须装在独立 npm 前缀（umask 0022）。',
+        'V1 用 ANTHROPIC_API_KEY 或运行 anet opencode auth-login。V2 从用户或项目的 opencode.json 读取供应商和模型。请将两个版本安装在不同的 npm 目录。',
         'V1 uses ANTHROPIC_API_KEY or anet opencode auth-login. V2 reads provider/model from ~/.config/opencode/opencode.json or project opencode.json and requires a separate npm prefix (umask 0022).',
       ),
       fallback: t(
-        '报 unsafe directory ownership 检查前缀目录组写位；缺 /run/user/<uid> 时设置 ANET_OPENCODE_SAFE_BASE；报 opencode_generation_mismatch 核对 opencode --version 为 2.0.22。',
-        'On unsafe directory ownership, clear group-write bits on the prefix; if /run/user/<uid> is absent, set ANET_OPENCODE_SAFE_BASE; on opencode_generation_mismatch, verify opencode --version is 2.0.22.',
+        '遇到目录权限错误，检查安装目录是否允许同组用户写入。遇到版本冲突，运行 opencode --version 并对照安装指南。',
+        'Check for group-write permissions on the installation directory. For version errors, compare opencode --version with the installation guide.',
       ),
       docSlug: 'opencode',
       docLabel: t('OpenCode V2 指南', 'OpenCode V2 guide'),
@@ -273,13 +288,14 @@ const osRuntimeMatrix = computed<Record<DesktopOs, RuntimeLocalCard[]>>(() => ({
       name: 'Claude Agent SDK',
       ids: 'claude-agent-sdk · claude-code-cli',
       status: 'supported',
-      statusLabel: t('全能力已验证', 'Fully verified'),
+      statusLabel: t('本机可用', 'Supported'),
+      hint: t('用 API 密钥或 Claude Code 账号登录', 'Use a provider API key or sign in with Claude Code'),
       boundary: t(
-        'CLI 与本机 daemon 全生命周期已验证，支持 Anthropic 与所有兼容供应商；有 Claude 订阅时可选 claude-code-cli 零配置接入。',
+        '可用命令行工具或本机服务连接 Anthropic 及兼容供应商。已有 Claude 订阅时，可选择 claude-code-cli。',
         'CLI and local daemon lifecycle are verified for Anthropic and compatible providers; pick claude-code-cli to reuse an existing Claude subscription.',
       ),
       auth: t(
-        '在 anet node create 选 vendor 并填 API Key（或 Hub Vault 引用）；claude-code-cli 先运行 claude auth login。',
+        '运行 anet node create，选择供应商并填写密钥，或引用 Hub 已有的密钥。使用订阅时先运行 claude auth login。',
         'Select a vendor and enter an API key (or Hub Vault ref) in anet node create; for claude-code-cli, run claude auth login first.',
       ),
       fallback: t(
@@ -519,58 +535,57 @@ onMounted(() => {
       </section>
 
       <section id="local-runtimes" class="runtime-matrix" :aria-label="t('本机工具支持情况', 'Local runtime support by OS')">
-        <div class="heading">
-          <div>
-            <h2>{{ t('我的电脑能用哪些工具？', 'Which tools can I use on this computer?') }}</h2>
-            <p class="matrix-sub">{{ t('选择电脑系统，查看如何登录、创建节点，以及工具不可用时怎么办。', 'Select your operating system for setup, sign-in and troubleshooting.') }}</p>
+        <div class="runtime-heading">
+          <h2>{{ t('我的电脑能用哪些工具？', 'Which tools can I use on this computer?') }}</h2>
+          <div class="os-tabs" role="radiogroup" :aria-label="t('运行工具的电脑系统', 'Operating system of the computer running the tools')">
+            <label v-for="tab in desktopOsTabs" :key="tab.id" class="os-tab">
+              <input v-model="selectedOs" type="radio" name="runtime-os" :value="tab.id" />
+              <span>{{ tab.label }}</span>
+            </label>
           </div>
+        </div>
+        <p class="os-summary" aria-live="polite">{{ osRuntimeSummary[selectedOs] }}</p>
+
+        <div class="tool-list">
+          <details v-for="rt in osRuntimeMatrix[selectedOs]" :key="selectedOs + rt.id" name="local-tool" class="tool">
+            <summary>
+              <span class="tool-name">
+                <img :class="{ 'light-mark': rt.id === 'opencode' }" :src="runtimeMarks[rt.id]" alt="" width="30" height="30" />
+                <img v-if="rt.id === 'opencode'" class="dark-mark" :src="openCodeDark" alt="" width="30" height="30" />
+                {{ rt.name }}
+              </span>
+              <span :class="['tool-status', rt.status]">
+                <svg viewBox="0 0 20 20" aria-hidden="true">
+                  <circle cx="10" cy="10" r="8" />
+                  <path v-if="rt.status === 'supported'" d="m6.5 10 2.4 2.4 4.7-5" />
+                  <path v-else d="M10 9v4M10 6.5v.1" />
+                </svg>
+                {{ rt.statusLabel }}
+              </span>
+              <span class="tool-hint">{{ rt.hint }}</span>
+              <span class="tool-toggle">
+                <span class="open-label">{{ t('接入方法', 'Set up') }}</span>
+                <span class="close-label">{{ t('收起', 'Close') }}</span>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5" /></svg>
+              </span>
+            </summary>
+            <div class="tool-body">
+              <dl>
+                <div><dt>{{ t('登录与授权', 'Sign in') }}</dt><dd>{{ rt.auth }}</dd></div>
+                <div><dt>{{ t('本机支持', 'Local support') }}</dt><dd>{{ rt.boundary }}</dd></div>
+                <div><dt>{{ t('遇到问题', 'Troubleshooting') }}</dt><dd>{{ rt.fallback }}</dd></div>
+              </dl>
+              <div class="tool-links">
+                <a :href="guide(rt.docSlug)">{{ rt.docLabel }} →</a>
+                <a :href="withBase(t('/troubleshooting', '/en/troubleshooting'))">{{ t('故障排查', 'Troubleshooting guide') }} →</a>
+                <span class="tool-ids">{{ rt.ids }}</span>
+              </div>
+            </div>
+          </details>
+        </div>
+        <div class="matrix-foot">
+          <span>{{ t('使用远程工具时，请选择实际运行任务的电脑系统。', 'For a remote team, check the operating system of the computer running the task.') }}</span>
           <a :href="guide('support-matrix')">{{ t('完整支持矩阵', 'Full support matrix') }} →</a>
-        </div>
-
-        <div class="os-tabs" role="tablist" :aria-label="t('选择操作系统', 'Select operating system')">
-          <button
-            v-for="tab in desktopOsTabs"
-            :key="tab.id"
-            type="button"
-            role="tab"
-            :aria-selected="selectedOs === tab.id"
-            :class="['os-tab', { 'is-active': selectedOs === tab.id }]"
-            @click="selectedOs = tab.id"
-          >
-            {{ tab.label }}
-          </button>
-        </div>
-
-        <p class="os-summary">{{ osRuntimeSummary[selectedOs] }}</p>
-
-        <div class="runtime-cards">
-          <div v-for="rt in osRuntimeMatrix[selectedOs]" :key="`${selectedOs}-${rt.id}`" class="runtime-card">
-            <div class="rt-head">
-              <div>
-                <h3>{{ rt.name }}</h3>
-                <span class="rt-ids">{{ rt.ids }}</span>
-              </div>
-              <span :class="['rt-status', `st-${rt.status}`]">{{ rt.statusLabel }}</span>
-            </div>
-            <dl class="rt-dl">
-              <div>
-                <dt>{{ t('本机支持', 'On this computer') }}</dt>
-                <dd>{{ rt.boundary }}</dd>
-              </div>
-              <div>
-                <dt>{{ t('登录 / 授权', 'Sign-in / Auth') }}</dt>
-                <dd>{{ rt.auth }}</dd>
-              </div>
-              <div>
-                <dt>{{ t('遇到问题', 'If you get stuck') }}</dt>
-                <dd>{{ rt.fallback }}</dd>
-              </div>
-            </dl>
-            <div class="rt-foot">
-              <a :href="guide(rt.docSlug)">{{ rt.docLabel }} →</a>
-              <a :href="withBase(t('/troubleshooting', '/en/troubleshooting'))">{{ t('故障排查', 'Troubleshooting') }} →</a>
-            </div>
-          </div>
         </div>
       </section>
 
@@ -784,154 +799,84 @@ h3 { font-size: 18px; line-height: 1.5; font-weight: 650; }
 .get { order: 1; min-width: 140px; min-height: 44px; padding: 0 14px; font-size: 14px; gap: 7px; background: var(--vp-c-brand-soft); color: var(--link); box-shadow: none; }
 .missing { margin-top: 17px; }
 
-/* Local runtime matrix by OS */
-.runtime-matrix {
-  margin-top: 48px;
-  scroll-margin-top: 90px;
-}
-.matrix-sub {
-  margin-top: 6px;
-  font-size: 14px;
-  line-height: 1.65;
-  color: var(--muted);
-  max-width: 66ch;
+/* Local tools. Keep the support decision visible before setup details. */
+.runtime-matrix { margin-top: 48px; scroll-margin-top: 90px; }
+.runtime-heading, .matrix-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 22px;
 }
 .os-tabs {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 4px;
+  display: flex;
+  gap: 3px;
   padding: 4px;
   border-radius: 12px;
-  border: 1px solid var(--edge);
-  background: var(--surface);
+  background: var(--vp-c-default-soft);
 }
-.os-tab {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 14px;
-  font-weight: 600;
-  padding: 7px 16px;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: background-color .15s, color .15s;
-}
-.os-tab:hover { color: var(--vp-c-text-1); text-decoration: none; }
-.os-tab.is-active {
-  background: var(--vp-c-bg);
-  color: var(--vp-c-text-1);
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
-}
-.os-summary {
-  margin: 14px 0 16px;
-  font-size: 14px;
-  line-height: 1.65;
-  color: var(--muted);
-}
-.runtime-cards {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
-}
-.runtime-card {
-  display: flex;
-  flex-direction: column;
-  padding: 20px;
-  border-radius: 16px;
-  border: 1px solid var(--edge);
-  background: var(--surface);
-  min-width: 0;
-}
-.rt-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--edge);
-}
-.rt-head h3 {
-  font-size: 16px;
-  line-height: 1.35;
-  margin: 0;
-}
-.rt-ids {
+.os-tab { position: relative; flex: 1 0 auto; cursor: pointer; }
+.os-tab input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.os-tab span {
   display: block;
-  margin-top: 2px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
+  padding: 6px 17px;
+  border-radius: 8px;
+  text-align: center;
   color: var(--muted);
-  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 550;
 }
-.rt-status {
-  font-size: 11.5px;
-  font-weight: 650;
-  padding: 3px 9px;
-  border-radius: 999px;
-  flex-shrink: 0;
-}
-.rt-status.st-supported {
-  background: rgba(16, 185, 129, 0.12);
-  color: #047857;
-}
-.dark .rt-status.st-supported {
-  background: rgba(52, 211, 153, 0.15);
-  color: #6ee7b7;
-}
-.rt-status.st-partial {
-  background: rgba(245, 158, 11, 0.14);
-  color: #b45309;
-}
-.dark .rt-status.st-partial {
-  background: rgba(251, 191, 36, 0.15);
-  color: #fcd34d;
-}
-.rt-status.st-unsupported {
-  background: rgba(239, 68, 68, 0.11);
-  color: #b91c1c;
-}
-.dark .rt-status.st-unsupported {
-  background: rgba(248, 113, 113, 0.15);
-  color: #fca5a5;
-}
-.rt-dl {
-  margin: 12px 0 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  flex: 1;
-}
-.rt-dl dt {
-  font-size: 11.5px;
-  font-weight: 650;
-  letter-spacing: 0.03em;
-  color: var(--muted);
-  margin-bottom: 2px;
-}
-.rt-dl dd {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.6;
+.os-tab:hover span { color: var(--link); }
+.os-tab input:checked + span {
   color: var(--vp-c-text-1);
-  overflow-wrap: anywhere;
+  background: var(--vp-c-bg);
+  box-shadow: 0 1px 4px #13264520, 0 0 0 1px var(--edge);
 }
-.rt-foot {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid var(--edge);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  font-size: 13px;
+.os-tab input:focus-visible + span { outline: 2px solid var(--link); outline-offset: 1px; }
+.os-summary, .matrix-foot, .tool-hint, .tool-links { color: var(--muted); font-size: 14px; line-height: 1.65; }
+.os-summary { margin: 6px 0 20px; }
+.tool-list { border: 1px solid var(--edge); border-radius: 18px; overflow: hidden; }
+.tool + .tool { border-top: 1px solid var(--edge); }
+.tool summary {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.22fr) minmax(158px, 1fr) minmax(0, 2.5fr) 84px;
+  align-items: center;
+  gap: 8px 18px;
+  padding: 21px 24px;
+  cursor: pointer;
+  list-style: none;
 }
+.tool summary:focus-visible { outline: 2px solid var(--link); outline-offset: -4px; border-radius: 12px; }
+.tool summary:hover, .tool[open] { background: var(--surface); }
+.tool-name, .tool-status, .tool-toggle { display: flex; align-items: center; gap: 7px; }
+.tool-name { gap: 14px; font-size: 16px; font-weight: 620; line-height: 1.4; }
+.tool-name img { object-fit: contain; flex: none; width: 30px; height: 30px; }
+.dark-mark, .dark .light-mark, .close-label, .tool[open] .open-label { display: none; }
+.dark .dark-mark, .tool[open] .close-label { display: block; }
+.tool-status, .tool-toggle { font-size: 14px; line-height: 1.5; font-weight: 540; }
+.tool-status svg, .tool-toggle svg { width: 17px; height: 17px; stroke-width: 1.7; flex: none; }
+.tool-status.supported { color: #08745a; }
+.dark .tool-status.supported { color: #70dbb7; }
+.tool-status.partial { color: #965114; }
+.dark .tool-status.partial { color: #ffc789; }
+.tool-toggle { color: var(--link); justify-content: flex-end; }
+.tool[open] .tool-toggle svg { transform: rotate(180deg); }
+.tool-body { padding: 0 24px 20px 68px; }
+.tool-body dl { display: grid; gap: 12px; padding: 18px 0; border-block: 1px solid var(--edge); }
+.tool-body dl > div { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 4px 16px; font-size: 14px; line-height: 1.75; }
+.tool-body dt { font-weight: 600; }
+.tool-body dd { margin: 0; max-width: 86ch; color: var(--muted); overflow-wrap: anywhere; }
+.tool-links { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; margin-top: 16px; }
+.tool-ids { margin-left: auto; font-family: var(--vp-font-family-mono); font-size: 12px; overflow-wrap: anywhere; }
+.matrix-foot { margin-top: 14px; gap: 6px 16px; }
 
 .resources { margin-top: 48px; display: grid; gap: 8%; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .resources h2 { margin-bottom: 14px; }
-summary, .next a { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--edge); padding: 12px 0; cursor: pointer; font-size: 15px; font-weight: 520; }
+.resources summary, .next a { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--edge); padding: 12px 0; cursor: pointer; font-size: 15px; font-weight: 520; }
 summary::-webkit-details-marker { display: none; }
-summary::after { content: '+'; color: var(--link); font-size: 20px; }
-details[open] summary::after { content: '−'; }
+.resources summary::after { content: '+'; color: var(--link); font-size: 20px; }
+.resources details[open] summary::after { content: '−'; }
 details p { padding-block: 12px; }
 @media (max-width: 1080px) {
   .intro { min-height: 378px; }
@@ -944,7 +889,17 @@ details p { padding-block: 12px; }
   .get { order: 0; }
 }
 @media (max-width: 900px) {
-  .runtime-cards { grid-template-columns: minmax(0, 1fr); }
+  .tool summary {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: 'name status toggle' 'hint hint toggle';
+    padding: 16px 18px;
+  }
+  .tool-name { grid-area: name; gap: 10px; }
+  .tool-hint { grid-area: hint; padding-left: 40px; }
+  .tool-status { grid-area: status; }
+  .tool-toggle { grid-area: toggle; min-width: 84px; }
+  .tool-body { padding: 0 18px 18px; }
+  .tool-ids { margin-left: 0; }
 }
 @media (max-width: 800px) {
   .intro { display: block; min-height: 0; }
@@ -956,6 +911,26 @@ details p { padding-block: 12px; }
   .heading { margin-bottom: 16px; }
   h2 { font-size: 21px; }
   .resources { gap: 28px; grid-template-columns: minmax(0, 1fr); margin-top: 32px; }
+}
+@media (max-width: 700px) {
+  .runtime-matrix { margin-top: 34px; }
+  .os-tabs { width: 100%; }
+  .os-tab span { padding: 9px 6px; }
+  .os-summary { margin: 12px 0 16px; }
+  .tool summary {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'name toggle' 'status toggle' 'hint hint';
+    gap: 6px;
+    padding: 16px;
+  }
+  .tool-toggle { min-width: 72px; align-self: start; padding-top: 3px; font-size: 13px; gap: 3px; }
+  .tool-name { font-size: 15px; }
+  .tool-name img { width: 24px; height: 24px; }
+  .tool-hint, .tool-status { overflow-wrap: anywhere; padding-left: 34px; font-size: 13px; }
+  .tool-status svg { width: 15px; height: 15px; }
+  .tool-body dl > div { grid-template-columns: minmax(0, 1fr); }
+  .tool-links { gap: 8px 15px; }
+  .matrix-foot { font-size: 13px; }
 }
 @media (max-width: 590px) {
   .wrap { width: auto; margin-inline: 16px; }
