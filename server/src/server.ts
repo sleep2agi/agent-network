@@ -304,6 +304,7 @@ import {
 } from "./node-token-usage.js";
 import {
   readNetworkTurnCosts,
+  readSubscriptionMonth,
   readSessionTurnTokenUsage,
   readTaskTurnTokenUsage,
   reportTurnTokenUsage,
@@ -9661,6 +9662,8 @@ return Bun.serve({
       const includeBreakdown = includeBreakdownParam === "1" || includeBreakdownParam === "true";
       return withCors(req, Response.json({
         ok: true, network_id: netId, since_hours: sinceHours,
+        ...(url.searchParams.get("include_subscription_month") === "1"
+          ? { subscription_month: readSubscriptionMonth(netId, readOpts) } : {}),
         ...(filterNodeId ? { node_id: filterNodeId } : {}),
         // 空表也要说清口径：0 行可能因为「没人上报」，也可能因为「窗口里没用量」。
         note: nodes.length ? undefined : "这个窗口里没有任何节点上报过 token 用量（不是「用量为 0」）",

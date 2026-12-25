@@ -477,3 +477,34 @@ export function readNetworkTurnCosts(networkId: string, sinceHours: number, opts
   }
   return { totals, nodes };
 }
+
+/** Opt-in UTC calendar month. Unknown prices are missing observations. A
+ * subscription fee belongs to an account, which may span multiple nodes,
+ * so clients choose the account scope and enter the fee locally. */
+export function readSubscriptionMonth(networkId: string, opts?: TokenUsageReadOpts) {
+  const through = currentHourUtc(opts?.nowMs ?? Date.now());
+  const month = through.slice(0, 7);
+  const params = [networkId, month + "-01T00", through];
+  const scope = appendNodeScopeFilter(params, "node_id", opts?.nodeId, opts?.allowedNodeIds);
+  const rows = scope.empty ? [] : db.all<{
+    node_id: string; turn_count: number | string; unpriced_turn_count: number | string;
+    api_equivalent_usd: number | string | null;
+  }>(
+    `SELECT node_id, COUNT(*) AS turn_count,
+            COUNT(*) - COUNT(api_equivalent_usd) AS unpriced_turn_count,
+            SUM(api_equivalent_usd) AS api_equivalent_usd
+       FROM node_turn_token_usage
+      WHERE network_id = ?1 AND hour BETWEEN ?2 AND ?3
+        AND billing_mode = 'subscription'${scope.clause}
+      GROUP BY node_id ORDER BY node_id`,
+    ...params,
+  );
+  return {
+    month, through,
+    nodes: rows.map(row => ({
+      node_id: row.node_id, turn_count: Number(row.turn_count),
+      unpriced_turn_count: Number(row.unpriced_turn_count),
+      api_equivalent_usd: row.api_equivalent_usd == null ? null : roundUsd(Number(row.api_equivalent_usd)),
+    })),
+  };
+}

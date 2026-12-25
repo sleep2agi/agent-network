@@ -565,6 +565,12 @@ describe("turn prices for the token dashboard", () => {
     const url = TOKEN_USAGE_PATH + "?network_id=" + encodeURIComponent(netA);
     const plain = await reqJson("GET", url, ownerAToken);
     expect(plain.json.turn_costs).toBeUndefined();
+    expect(plain.json.subscription_month).toBeUndefined();
+    const calendar = url + "&include_subscription_month=1";
+    const monthly = (await reqJson("GET", calendar, grantedMemberToken)).json.subscription_month;
+    expect(monthly.nodes).toEqual([{ node_id: nodeEngId, turn_count: 1, unpriced_turn_count: 0, api_equivalent_usd: 0.945 }]);
+    expect((await reqJson("GET", calendar, zeroGrantMemberToken)).json.subscription_month.nodes).toEqual([]);
+    expect((await reqJson("GET", calendar + "&node_id=" + nodeSalesId, grantedMemberToken)).status).toBe(403);
     const detail = url + "&include_breakdown=1";
     const r = await reqJson("GET", detail, ownerAToken);
     expect(r.status).toBe(200);
@@ -609,5 +615,26 @@ describe("turn prices for the token dashboard", () => {
     expect(costs.nodes.map(n => n.actual_cost_usd)).toEqual([0, null]);
     expect(readNetworkTurnCosts(networkId, 24, { nowMs, nodeId: "free", allowedNodeIds: new Set(["unknown"]) }).nodes).toEqual([]);
     expect(readNetworkTurnCosts(networkId, 72, { nowMs }).totals.actual_cost_usd).toBe(550);
+  });
+
+  test("subscription comparison uses only the visible calendar month, including its very first UTC hour", async () => {
+    const { reportTurnTokenUsage, readSubscriptionMonth } = await import("./turn-token-usage.js");
+    const networkId = "calendar-" + turnPrefix;
+    const nowMs = Date.parse("2027-01-01T00:02:00Z");
+    const put = (nodeId: string, hour: string, model = "gpt-4o", billingMode = "subscription") => {
+      expect(reportTurnTokenUsage({ networkId, nodeId, hour, billingMode, model,
+        turnKey: hour + nodeId + model + billingMode, uncachedInputTokens: 1_000_000 }).ok).toBe(true);
+    };
+    put("a", "2026-12-31T23");
+    put("a", "2027-01-01T00");
+    put("a", "2027-01-01T00", "unknown");
+    put("a", "2027-01-01T00", "gpt-4o", "api");
+    put("b", "2027-01-01T00", "unknown");
+    put("c", "2027-01-01T01");
+    const a = { node_id: "a", turn_count: 2, unpriced_turn_count: 1, api_equivalent_usd: 2.5 };
+    const b = { node_id: "b", turn_count: 1, unpriced_turn_count: 1, api_equivalent_usd: null };
+    expect(readSubscriptionMonth(networkId, { nowMs })).toEqual({ month: "2027-01", through: "2027-01-01T00", nodes: [a, b] });
+    expect(readSubscriptionMonth(networkId, { nowMs, allowedNodeIds: new Set(["b"]) }).nodes).toEqual([b]);
+    expect(readSubscriptionMonth(networkId, { nowMs, nodeId: "a", allowedNodeIds: new Set(["b"]) }).nodes).toEqual([]);
   });
 });
