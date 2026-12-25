@@ -1,0 +1,50 @@
+# Registration Report — tests/test21-quickstart-ux (#6482, Refs #1532)
+Date 2026-12-25 UTC
+PR https://github.com/sleep2agi/agent-network/pull/4576
+Base 63059ea7b5cfeb31e22875b094966764addecc87
+PR head verified in full-qa 7be9773464f66516ce218aa33e680616fb74cfb5
+Test merge commit 7b3017072cb29ba34d0bfbe4416645c3a996ee0a
+Runsh blob d36753fee0b68a5826c3d91099334d6a3633b902 (unchanged in final head)
+Target full-qa run https://github.com/sleep2agi/agent-network/actions/runs/51703826737
+Target full-qa job https://github.com/sleep2agi/agent-network/actions/runs/51703826737/job/159831525649
+Orphan baseline in docs/test-suite-orphan-baseline.txt  4 -> 3
+
+Only test21-quickstart-ux left the orphan baseline. The QA job (`qa-test21-quickstart-ux`), path trigger (`tests/test21-quickstart-ux/**`) and docs-only classifier (`SKIPPABLE_JOBS["qa-test21-quickstart-ux"]`) name the same suite. Product business code, release manifests, shared helpers and `scripts/test-inventory-baseline.json` are untouched.
+
+## Scope and hardening
+- Upgraded `tests/test21-quickstart-ux/Dockerfile` to pinned multi-stage base images (`oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4` + `node:22.22.2-bookworm-slim@sha256:9f6d5975c7dca860947d3915877f85607946403fc55349f39b4bc3688448bb6e`) with `bun install --frozen-lockfile --ignore-scripts`, `SOURCE_COMMIT` + `RUNSH_BLOB` build-arg binding, and zero legacy `COMMHUB_AUTH_TOKEN=test-auth-token`.
+- Executed in isolated read-only non-root Docker (`--rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777`) with `verify-l1-source.sh`, `safe-rm.sh`, `umask 077`, scrubbed `env -i`, ephemeral loopback Hub ports and isolated temp SQLite DBs + `HOME`.
+- Eliminated legacy fake-green (`set +e` with missing exit check) and fixed sleeps; verified modern `#45` removed-`quickstart` migration exit-1, offline `anet hub start` / `anet hub stop` via `server/bin/commhub.ts`, `#766` missing-`bunx` preflight, V3 `init`/`register`/`login`/`whoami`/`network ls`/`status`/`node create`/`doctor`, duplicate register/create rejection, and `#513` hub-switch credential drop + old-hub server-side token revocation (`401`).
+
+## Target job checks (18/18 PASS)
+- PASS Q1 removed anet quickstart exits non-zero with #45 migration guidance
+- PASS Q2 anet hub start launches real Hub on loopback and passes /health
+- PASS Q3 second anet hub start detects already-running Hub cleanly
+- PASS Q4 anet hub start without bunx fails cleanly with #766 guidance
+- PASS Q5 anet init --hub connects to Hub 1 and persists config
+- PASS Q6 anet register writes hub, utok_ and net_ into ~/.anet/config.json
+- PASS Q7 anet whoami displays qs1 and Hub 1
+- PASS Q8 anet network ls displays default personal network as owner and current
+- PASS Q9 anet status connects to local Hub 1
+- PASS Q10 anet node create qs-agent mints real ntok_ config
+- PASS Q11 anet doctor passes with zero fatal errors after V3 bootstrap
+- PASS Q12 duplicate register rejected non-zero and anet login issues fresh utok_
+- PASS Q13 duplicate anet create qs-agent rejected with already exists
+- PASS Q14 #513 anet init hub switch updates hub and drops old credentials
+- PASS Q15 #513 old Hub 1 token is revoked server-side (401)
+- PASS Q16 post-switch anet whoami fails closed before Hub 2 login
+- PASS Q17 anet hub stop cleanly stops Hub 1 and /health becomes unreachable
+- PASS Q18 Hub 2 independent registration and whoami succeed with zero Hub 1 leakage
+
+## Live mutations (3/3 WITNESSED-RED)
+- WITNESSED-RED: M1 - letting removed anet quickstart exit 0 in agent-network/bin/cli.ts caught by Q1 (restored PASS)
+- WITNESSED-RED: M2 - bypassing #766 missing-bunx preflight in agent-network/bin/cli.ts caught by Q4 (restored PASS)
+- WITNESSED-RED: M3 - skipping #513 dropCredentialsForHubSwitch on anet init hub switch caught by Q14/Q15 (restored PASS)
+
+Every mutation applies a unique single-line edit in the writable temporary source copy, verifies the exact expected failure message, restores exact bytes (`cmp -s`), re-verifies the probe green, and is followed by a full restored replay (`cmp positive.log restored.log` byte-identical).
+
+## Verification summary
+- Remote Docker job `159831525649` (run `51703826737`) completed `success` (`Bun 1.3.14, Node v22.22.2`, `RESULT: PASS (18 checks, 3/3 mutations, restored green)`).
+- `full-qa` label removed and redundant queued fanout run `51703826737` cancelled after target job success; only this report file was added after the verified test merge.
+- Registration selftests passed `11/11`: `suites=383 registered=358 exempt=22 orphans=3 baseline=3 new=0`.
+- Classifier selftests passed `45/45`; `verify` passed (`72` skippable jobs, `3` matrix jobs); SHA binding `l1=92 bound=92 unbound=0`; `check-test-inventory.py` unchanged (`10947/10947`).
