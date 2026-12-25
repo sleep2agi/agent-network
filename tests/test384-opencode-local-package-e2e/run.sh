@@ -30,7 +30,7 @@ if [[ "${TEST384_INNER:-0}" != "1" && $# -eq 1 && "$1" == "--offline" ]]; then
   )
 
   normalize_pass() {
-    grep -E '^PASS: ' "$1" | sed -E 's/task [0-9a-f-]+\.\.\./task <id>.../g; s/result length=[0-9]+/result length=<n>/g'
+    grep -E '^PASS: ' "$1" | sed -E 's/task [A-Za-z0-9_-]+\.\.\./task <id>.../g; s/result length=[0-9]+/result length=<n>/g'
   }
 
   mkdir -p -m 700 "$work/probe"
@@ -1114,7 +1114,7 @@ if [[ "$OFFLINE_MODE" -eq 1 ]]; then
   NODE_PID=$!
   wait_node_idle "$ROOT/node-l6b.log"
 
-  submit_task "Reply in one short sentence confirming the preview OpenCode end-to-end test."
+  submit_task "Reply in one short sentence confirming the offline loopback OpenCode end-to-end test."
   wait_task_replied "" "$ROOT/node-l6b.log"
   jq -e '.result | contains("OpenCode offline preview end-to-end reply OK.")' <<<"$TASK_ROW" >/dev/null
   [[ -s "$LOCAL_MODEL_HITS_FILE" ]]
