@@ -77,15 +77,33 @@ export async function handleTurnPriceRule(req: Request, net: string, user: strin
   const error = (reason: string, status = 400) => respond({ ok: false, error: reason }, status);
   const q = new URL(req.url).searchParams;
   const node = q.get("node_id")?.trim(), model = q.get("model")?.trim();
-  if (!node || node.length > 200 || !model || model.length > 100 || model.toLowerCase() === "unknown"
-      || /[\x00-\x1f\x7f]/.test(node + model)) return error("invalid_price_scope");
+  const invalid = (v: string) => /[\x00-\x1f\x7f]/.test(v);
+  const selectable = (v: string | undefined): v is string =>
+    !!v && v.length <= 100 && v.toLowerCase() !== "unknown" && !invalid(v);
+  if (!node || node.length > 200 || invalid(node)) return error("invalid_price_scope");
   if (hidden?.has(node) || !db.get("SELECT 1 AS ok FROM nodes WHERE network_id=?1 AND node_id=?2", net, node)) {
     return error("node_not_found", 404);
   }
+  if (req.method === "GET" && q.get("models") === "1" && !q.has("model")) {
+    // One node only. Include active overrides even when the selected window is empty.
+    const configured = db.all<{ model: string }>(
+      "SELECT model FROM turn_price_rules WHERE network_id=?1 AND node_id=?2 AND rule_json IS NOT NULL ORDER BY model",
+      net, node,
+    ).map(r => r.model).filter(selectable);
+    const seen = db.all<{ model: string }>(
+      `SELECT model FROM node_token_usage WHERE network_id=?1 AND node_id=?2
+       GROUP BY model ORDER BY MAX(hour) DESC, model LIMIT 200`, net, node,
+    ).map(r => r.model).filter(selectable);
+    return respond({ ok: true, configured, models: [...new Set([...configured, ...seen])] });
+  }
+  if (!selectable(model)) return error("invalid_price_scope");
   if (req.method === "GET") return respond({ ok: true, ...getTurnPriceRule(net, node, model) });
   if (req.headers.get("content-type")?.split(";")[0].trim() !== "application/json") return error("json_required", 415);
   if (Number(req.headers.get("content-length")) > 8192) return error("body_too_large", 413);
-  const body: unknown = await req.json().catch(() => null);
+  const bytes = await req.arrayBuffer();
+  if (bytes.byteLength > 8192) return error("body_too_large", 413);
+  let body: unknown;
+  try { body = JSON.parse(new TextDecoder().decode(bytes)); } catch { return error("invalid_request"); }
   if (!object(body) || Object.keys(body).some(k => k !== "revision" && k !== "rule")) return error("invalid_request");
   const revision = body.revision;
   if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) return error("invalid_revision");

@@ -661,8 +661,10 @@ describe("network-scoped custom tariffs", () => {
 
   test("only authorized human admins can read or revise a rule in their network", async () => {
     const path = route("tariff-test-permissions");
+    const listing = path.replace("model=tariff-test-permissions", "models=1");
     for (const token of [nodeEngToken, grantedMemberToken, zeroGrantMemberToken, deptAdminToken, strangerBToken]) {
       expect((await reqJson("GET", path, token)).status).toBe(403);
+      expect((await reqJson("GET", listing, token)).status).toBe(403);
       expect((await reqJson("PUT", path, token, { revision: 0, rule: rate })).status).toBe(403);
     }
     expect((await reqJson("GET", path)).status).toBe(401);
@@ -673,9 +675,15 @@ describe("network-scoped custom tariffs", () => {
     const get = await reqJson("GET", path, ownerAToken);
     expect(get.cacheControl).toContain("no-store");
     expect(get.json.rule).toEqual(rate);
+    const choices = await reqJson("GET", listing, ownerAToken);
+    expect(choices.json.models).toContain("tariff-test-permissions");
+    expect(choices.json.configured).toContain("tariff-test-permissions");
+    expect(choices.json.models).not.toContain("unknown");
+    expect(choices.json.rule).toBeUndefined();
     expect((await reqJson("PUT", path, ownerAToken, { revision: 1, rule: null })).json.rule).toBeNull();
     expect((await reqJson("PUT", path, ownerAToken, { revision: 1, rule: rate })).status).toBe(409);
     expect((await reqJson("GET", path, ownerAToken)).json.revision).toBe(2);
+    expect((await reqJson("GET", listing, ownerAToken)).json.models).not.toContain("tariff-test-permissions");
   });
 
   test("keeps CNY and USD separate across tasks and sessions, retry, repricing, and monthly scopes", async () => {
