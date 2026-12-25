@@ -309,6 +309,7 @@ import {
   readTaskTurnTokenUsage,
   reportTurnTokenUsage,
 } from "./turn-token-usage.js";
+import { handleTurnPriceRule } from "./turn-price-rules.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
 import { requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
@@ -9602,7 +9603,8 @@ return Bun.serve({
     // 为什么走 REST 而不是 MCP 工具：tools/list 的 user 预算只剩 ~500 B，
     // 而一个带 schema 的新工具要 ~900 B —— 审计页本来就是人看的表，REST 更合适。
     // 只回计数：没有 prompt、没有消息 id、没有凭据（表形状决定的）。
-    if (url.pathname === "/api/token-usage" && req.method === "GET") {
+    const pricingPath = url.pathname === "/api/token-usage/pricing" && (req.method === "GET" || req.method === "PUT");
+    if (pricingPath || (url.pathname === "/api/token-usage" && req.method === "GET")) {
       const token = requestToken(req, { allowQueryToken: false });
       const resolved = token ? resolveToken(token) : null;
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
@@ -9632,6 +9634,19 @@ return Bun.serve({
       const filterNodeId = nodeIdRaw.length > 0 && nodeIdRaw.length <= 200 ? nodeIdRaw : null;
       // #6403 — Enforce caller's strict visible node scope across ALL token-usage subqueries.
       const usageScope = resolveTokenUsageScope(netId, resolved, restScope, isAdmin);
+      const role = resolvedCallerNetworkRole(resolved, netId);
+      const canManagePricing = !resolved.isNodeChild && usageScope.level === "network"
+        && (resolved.user.role === "admin" || role === "owner" || role === "admin");
+      if (pricingPath) {
+        if (!canManagePricing || url.searchParams.get("network_id") !== netId) {
+          return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403 }));
+        }
+        const visibility = createModelVisibilityResolver({
+          networkIds: [netId], caller: { humanUserId: resolved.user.user_id },
+        });
+        return withCors(req, await handleTurnPriceRule(req, netId, resolved.user.user_id,
+          visibility.hasAnyHidden ? visibility.hiddenNodeIdsForNetwork(netId) : null));
+      }
       if (filterNodeId && usageScope.allowedNodeIds !== null && !usageScope.allowedNodeIds.has(filterNodeId)) {
         return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403 }));
       }
@@ -9700,6 +9715,7 @@ return Bun.serve({
               ...(hiddenNodeIds && hiddenNodeIds.size > 0 ? { hiddenNodeIds } : {}),
             }),
             by_department: readTokenUsageByDepartment(netId, sinceHours, readOpts),
+            ...(canManagePricing ? { can_manage_pricing: true } : {}),
             turn_costs: readNetworkTurnCosts(netId, sinceHours, readOpts),
           };
         })() : {}),
