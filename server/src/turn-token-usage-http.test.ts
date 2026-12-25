@@ -40,7 +40,7 @@ const TOKEN_USAGE_PATH = "/api/token-usage";
 const SESSIONS_TOKEN_USAGE_PATH = "/api/sessions/token-usage";
 
 async function reqJson(
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PUT",
   path: string,
   token?: string,
   body?: unknown,
@@ -192,6 +192,90 @@ afterAll(() => {
   rmSync(PRIVATE_DB_DIR, { recursive: true, force: true });
 });
 
+describe("#4469 reply accounting from the real message feed", () => {
+  test("matches the logical task of a visible reply only and does not project raw metadata or session ids", async () => {
+    const put = (id: string, task: string, from: string, to: string) => {
+      db.run(`INSERT INTO inbox (id, network_id, type, from_session, session_name, in_reply_to, content, meta_json)
+              VALUES (?1, ?2, 'reply', ?3, ?4, ?5, 'done', '{"private_field":"omit"}')`,
+        [id, netA, from, to, task]);
+    };
+    const owner = db.get<{ from_name: string }>("SELECT from_name FROM tasks WHERE task_id = ?1", taskEngMultiTurn)!.from_name;
+    const reply = "reply_" + taskEngMultiTurn;
+    const mismatch = "wrong_sender_" + taskEngMultiTurn;
+    const other = "other_" + taskEngMultiTurn;
+    const outside = "outside_" + taskEngMultiTurn;
+    put(reply, taskEngMultiTurn, "eng-node", owner);
+    put(mismatch, taskEngMultiTurn, "sales-node", owner);
+    put(other, taskSalesPrivate, "sales-node", owner);
+    put(outside, taskNetB, "b-node", owner);
+    const path = `/api/messages?network_id=${netA}`;
+    const feed = async (token: string, refs = true) => {
+      const r = await reqJson("GET", path + (refs ? "&include_usage_refs=1" : ""), token);
+      expect(r.status).toBe(200);
+      return (id: string) => r.json.messages.find((m: any) => m.id === id);
+    };
+    expect((await feed(ownerAToken, false))(reply).task_id).toBeUndefined();
+    const admin = await feed(ownerAToken);
+    expect(admin(reply).task_id).toBe(taskEngMultiTurn);
+    expect(admin(reply).meta_json).toBeUndefined();
+    expect(admin(reply).session_key).toBeUndefined();
+    expect(admin(mismatch).task_id).toBeUndefined();
+    expect(admin(outside).task_id).toBeUndefined();
+    expect(admin(other).task_id).toBe(taskSalesPrivate);
+    const dept = await feed(deptAdminToken);
+    expect(dept(reply).task_id).toBe(taskEngMultiTurn);
+    expect(dept(other)?.task_id).toBeUndefined();
+    expect((await feed(zeroGrantMemberToken))(reply)).toBeUndefined();
+  });
+
+  test("returns an opt-in aggregate for a single verified session, never a raw session id or ambiguous attribution", async () => {
+    const id = "task_binding_" + taskEngMultiTurn;
+    const key = "session_binding_" + taskEngMultiTurn;
+    db.run(`INSERT INTO tasks (task_id, network_id, from_name, to_name, to_node_id, status, content)
+            VALUES (?1, ?2, 'tester', 'eng-node', ?3, 'replied', 'test')`, [id, netA, nodeEngId]);
+    const record = async (task_id: string | null, session_key: string | null, turn: string) => {
+      const r = await reqJson("POST", TOKEN_USAGE_PATH, nodeEngToken, {
+        // Historical replies must resolve without changing this network's live cost window.
+        hour: "2000-01-02T00",
+        task_id, session_key, turn_key: turn + id, model: "claude-sonnet-4-5",
+        billing_mode: "api", uncached_input_tokens: 10, cache_read_tokens: 5, output_tokens: 20,
+      });
+      expect(r.status).toBe(200);
+    };
+    await record(id, key, "turn1");
+    await record(null, key, "turn2");
+    const path = `/api/tasks/${id}/token-usage?network_id=${netA}`;
+    const withSession = path + "&include_session=1";
+    expect((await reqJson("GET", path, ownerAToken)).json.session_usage).toBeUndefined();
+    const r = await reqJson("GET", withSession, ownerAToken);
+    expect(r.status).toBe(200);
+    expect(r.cacheControl).toBe("no-store");
+    expect(r.json.total_tokens_with_cache).toBe(35);
+    expect(r.json.session_usage.task_count).toBe(1);
+    expect(r.json.session_usage.total_tokens_with_cache).toBe(70);
+    expect(JSON.stringify(r.json)).not.toContain(key);
+    expect((await reqJson("GET", withSession, nodeEngToken)).status).toBe(403);
+    expect((await reqJson("GET", withSession, strangerBToken)).json.session_usage).toBeUndefined();
+    expect((await reqJson("GET", withSession, zeroGrantMemberToken)).json.session_usage).toBeUndefined();
+    const { setUserPreferences } = await import("./user-preferences.js");
+    setUserPreferences(ownerAId, { show_model_info: false });
+    try {
+      const limited = await reqJson("GET", withSession, grantedMemberToken);
+      expect(limited.status).toBe(200);
+      expect(limited.json.session_usage.by_model.map((row: any) => row.model)).toEqual(["hidden"]);
+      expect(JSON.stringify(limited.json)).not.toContain("claude-sonnet");
+    } finally {
+      setUserPreferences(ownerAId, { show_model_info: true });
+    }
+    await record(id, "new_" + key, "turn3");
+    const split = await reqJson("GET", withSession, ownerAToken);
+    expect(split.json.turn_count).toBe(2);
+    expect(split.json.session_usage).toBeUndefined();
+    db.run("UPDATE node_turn_token_usage SET session_key = NULL WHERE network_id = ?1 AND turn_key = ?2", [netA, "turn3" + id]);
+    expect((await reqJson("GET", withSession, ownerAToken)).json.session_usage).toBeUndefined();
+  });
+});
+
 describe("#6757 turn pricing & PG translation invariants", () => {
   test("lookupModelPricing distinguishes exact/snapshot variants and rejects unknown models without zero coercion", async () => {
     const { evaluateTurnPricing, lookupModelPricing } = await import("./turn-token-usage.js");
@@ -251,7 +335,8 @@ describe("#6757 turn pricing & PG translation invariants", () => {
     const { splitSqlStatements, sqliteToPostgres } = await import("./db-adapter.js");
 
     const stmts = splitSqlStatements(TURN_TOKEN_USAGE_DDL);
-    expect(stmts.length).toBe(3);
+    expect(stmts.length).toBe(4);
+    expect(stmts.some(s => sqliteToPostgres(s).includes("idx_turn_usage_hour"))).toBe(true);
     const pgCreate = sqliteToPostgres(stmts[0]);
     expect(pgCreate).toContain("BIGINT");
     expect(pgCreate).toContain("DOUBLE PRECISION");
@@ -556,5 +641,187 @@ describe("#6757 HTTP ingestion, dedup, session isolation & permission gating", (
     } finally {
       setUserPreferences(ownerAId, { show_model_info: true });
     }
+  });
+});
+
+describe("turn prices for the token dashboard", () => {
+  test("breakdown is opt-in, ignores legacy empty bills and never adds an estimate to a reported price", async () => {
+    const url = TOKEN_USAGE_PATH + "?network_id=" + encodeURIComponent(netA);
+    const plain = await reqJson("GET", url, ownerAToken);
+    expect(plain.json.turn_costs).toBeUndefined();
+    expect(plain.json.subscription_month).toBeUndefined();
+    const calendar = url + "&include_subscription_month=1";
+    const monthly = (await reqJson("GET", calendar, grantedMemberToken)).json.subscription_month;
+    expect(monthly.nodes).toEqual([{ node_id: nodeEngId, turn_count: 1, unpriced_turn_count: 0, api_equivalent_usd: 0.945 }]);
+    expect((await reqJson("GET", calendar, zeroGrantMemberToken)).json.subscription_month.nodes).toEqual([]);
+    expect((await reqJson("GET", calendar + "&node_id=" + nodeSalesId, grantedMemberToken)).status).toBe(403);
+    const detail = url + "&include_breakdown=1";
+    const r = await reqJson("GET", detail, ownerAToken);
+    expect(r.status).toBe(200);
+    expect(r.cacheControl).toContain("no-store");
+    expect(r.json.nodes).toEqual(plain.json.nodes);
+    expect(r.json.totals).toEqual(plain.json.totals);
+    const eng = { turn_count: 3, unpriced_turn_count: 1, actual_cost_usd: 0.08, estimated_only_usd: null, api_equivalent_usd: 0.945 };
+    const sales = { turn_count: 2, unpriced_turn_count: 0, actual_cost_usd: null, estimated_only_usd: 0.0145, api_equivalent_usd: null };
+    expect(r.json.turn_costs.totals).toEqual({ ...eng, turn_count: 5, estimated_only_usd: 0.0145 });
+    expect(r.json.turn_costs.nodes).toEqual([{ node_id: nodeEngId, ...eng }, { node_id: nodeSalesId, ...sales }]);
+    const engOnly = { totals: eng, nodes: [{ node_id: nodeEngId, ...eng }] };
+    for (const caller of [grantedMemberToken, deptAdminToken]) {
+      const scoped = await reqJson("GET", detail, caller);
+      expect(scoped.json.turn_costs).toEqual(engOnly);
+      expect((await reqJson("GET", detail + "&node_id=" + nodeSalesId, caller)).status).toBe(403);
+    }
+    expect((await reqJson("GET", detail + "&node_id=" + nodeEngId, ownerAToken)).json.turn_costs).toEqual(engOnly);
+    expect((await reqJson("GET", detail, zeroGrantMemberToken)).json.turn_costs).toEqual({
+      totals: { turn_count: 0, unpriced_turn_count: 0, actual_cost_usd: null, estimated_only_usd: null, api_equivalent_usd: null },
+      nodes: [],
+    });
+    expect((await reqJson("GET", detail, strangerBToken)).status).toBe(403);
+    expect((await reqJson("GET", detail, nodeEngToken)).status).toBe(403);
+  });
+
+  test("a true zero is preserved, no observations stay null, and time and node scope apply before aggregation", async () => {
+    const { reportTurnTokenUsage, readNetworkTurnCosts } = await import("./turn-token-usage.js");
+    const networkId = "costs-" + turnPrefix;
+    const nowMs = Date.parse("2026-09-25T12:05:00Z");
+    const put = (hour: string, nodeId: string, amount?: number) => {
+      const res = reportTurnTokenUsage({ networkId, nodeId, hour, turnKey: hour + nodeId, model: "unknown",
+        uncachedInputTokens: 100, reportedCostUsd: amount });
+      expect(res.ok).toBe(true);
+    };
+    put("2026-09-25T11", "free", 0);
+    put("2026-09-25T12", "unknown");
+    put("2026-09-23T07", "free", 550);
+    put("2026-09-25T13", "free", 100);
+    const costs = readNetworkTurnCosts(networkId, 24, { nowMs });
+    expect(costs.totals).toEqual({ turn_count: 2, unpriced_turn_count: 1,
+      actual_cost_usd: 0, estimated_only_usd: null, api_equivalent_usd: null });
+    expect(costs.nodes.map(n => n.actual_cost_usd)).toEqual([0, null]);
+    expect(readNetworkTurnCosts(networkId, 24, { nowMs, nodeId: "free", allowedNodeIds: new Set(["unknown"]) }).nodes).toEqual([]);
+    expect(readNetworkTurnCosts(networkId, 72, { nowMs }).totals.actual_cost_usd).toBe(550);
+  });
+
+  test("subscription comparison uses only the visible calendar month, including its very first UTC hour", async () => {
+    const { reportTurnTokenUsage, readSubscriptionMonth } = await import("./turn-token-usage.js");
+    const networkId = "calendar-" + turnPrefix;
+    const nowMs = Date.parse("2027-01-01T00:02:00Z");
+    const put = (nodeId: string, hour: string, model = "gpt-4o", billingMode = "subscription") => {
+      expect(reportTurnTokenUsage({ networkId, nodeId, hour, billingMode, model,
+        turnKey: hour + nodeId + model + billingMode, uncachedInputTokens: 1_000_000 }).ok).toBe(true);
+    };
+    put("a", "2026-12-31T23");
+    put("a", "2027-01-01T00");
+    put("a", "2027-01-01T00", "unknown");
+    put("a", "2027-01-01T00", "gpt-4o", "api");
+    put("b", "2027-01-01T00", "unknown");
+    put("c", "2027-01-01T01");
+    const a = { node_id: "a", turn_count: 2, unpriced_turn_count: 1, api_equivalent_usd: 2.5 };
+    const b = { node_id: "b", turn_count: 1, unpriced_turn_count: 1, api_equivalent_usd: null };
+    expect(readSubscriptionMonth(networkId, { nowMs })).toEqual({ month: "2027-01", through: "2027-01-01T00", nodes: [a, b] });
+    expect(readSubscriptionMonth(networkId, { nowMs, allowedNodeIds: new Set(["b"]) }).nodes).toEqual([b]);
+    expect(readSubscriptionMonth(networkId, { nowMs, nodeId: "a", allowedNodeIds: new Set(["b"]) }).nodes).toEqual([]);
+  });
+});
+
+describe("network-scoped custom tariffs", () => {
+  const base = { input: 3, cache: 1, output: 5 };
+  const night = { start: 22, end: 6, input: 1, cache: 0.5, output: 2 };
+  const rate = { currency: "CNY", billing_mode: "api", base, periods: [night] };
+  const route = (model: string) => `/api/token-usage/pricing?network_id=${netA}&node_id=${nodeEngId}&model=${model}`;
+
+  test("uses exact whole-hour boundaries, rejects malformed or intersecting tariffs and preserves a real zero", async () => {
+    const { parseTurnPriceRule, rateAt } = await import("./turn-price-rules.js");
+    const rule = parseTurnPriceRule(rate)!;
+    for (const [utc, price] of [["13", 3], ["14", 1], ["19", 1], ["21", 1], ["22", 3]] as const) {
+      expect(rateAt(rule, "2020-01-01T" + utc).input).toBe(price);
+    }
+    for (const invalid of [
+      { currency: "other" }, { billing_mode: "other" }, { periods: [{ ...night, start: 22.2 }] },
+      { periods: [night, { ...night, start: 5, end: 10 }] }, { periods: [{ ...night, start: 6 }] },
+      { base: { ...base, cache: -1 } }, { base: { ...base, cache: null } }, { base: { ...base, input: "2" } },
+    ]) expect(parseTurnPriceRule({ ...rate, ...invalid })).toBeNull();
+    expect(parseTurnPriceRule({ ...rate, base: { ...base, input: 0 } })?.base.input).toBe(0);
+  });
+
+  test("only authorized human admins can read or revise a rule in their network", async () => {
+    const path = route("tariff-test-permissions");
+    const listing = path.replace("model=tariff-test-permissions", "models=1");
+    for (const token of [nodeEngToken, grantedMemberToken, zeroGrantMemberToken, deptAdminToken, strangerBToken]) {
+      expect((await reqJson("GET", path, token)).status).toBe(403);
+      expect((await reqJson("GET", listing, token)).status).toBe(403);
+      expect((await reqJson("PUT", path, token, { revision: 0, rule: rate })).status).toBe(403);
+    }
+    expect((await reqJson("GET", path)).status).toBe(401);
+    expect((await reqJson("GET", path.replace(nodeEngId, "nonexistent"), ownerAToken)).status).toBe(404);
+    expect((await reqJson("PUT", path, ownerAToken, { revision: 0, rule: { ...rate, periods: [night, night] } })).status).toBe(400);
+    expect((await reqJson("PUT", path, ownerAToken, { revision: 0, rule: rate })).json.revision).toBe(1);
+    expect((await reqJson("PUT", path, ownerAToken, { revision: 0, rule: rate })).status).toBe(409);
+    const get = await reqJson("GET", path, ownerAToken);
+    expect(get.cacheControl).toContain("no-store");
+    expect(get.json.rule).toEqual(rate);
+    const choices = await reqJson("GET", listing, ownerAToken);
+    expect(choices.json.models).toContain("tariff-test-permissions");
+    expect(choices.json.configured).toContain("tariff-test-permissions");
+    expect(choices.json.models).not.toContain("unknown");
+    expect(choices.json.rule).toBeUndefined();
+    expect((await reqJson("PUT", path, ownerAToken, { revision: 1, rule: null })).json.rule).toBeNull();
+    expect((await reqJson("PUT", path, ownerAToken, { revision: 1, rule: rate })).status).toBe(409);
+    expect((await reqJson("GET", path, ownerAToken)).json.revision).toBe(2);
+    expect((await reqJson("GET", listing, ownerAToken)).json.models).not.toContain("tariff-test-permissions");
+  });
+
+  test("keeps CNY and USD separate across tasks and sessions, retry, repricing, and monthly scopes", async () => {
+    const { readNetworkTurnCosts, readSubscriptionMonth } = await import("./turn-token-usage.js");
+    const model = "custom-tariff";
+    const id = "price_" + taskEngMultiTurn;
+    db.run(`INSERT INTO tasks (task_id, network_id, from_name, to_name, to_node_id, status, content)
+            VALUES (?1, ?2, 'tester', 'eng-node', ?3, 'replied', 'test')`, [id, netA, nodeEngId]);
+    const save = async (revision: number, rule: object | null) => {
+      const r = await reqJson("PUT", route(model), ownerAToken, { revision, rule });
+      expect(r.status).toBe(200);
+    };
+    const record = async (turn: number, hour = "14", more = {}) => {
+      const r = await reqJson("POST", TOKEN_USAGE_PATH, nodeEngToken, {
+        task_id: id, session_key: id, turn_key: id + turn, model, hour: "2001-05-10T" + hour,
+        billing_mode: "unknown", uncached_input_tokens: 100_000, cache_read_tokens: 20_000,
+        output_tokens: 10_000, reasoning_tokens: 5_000, ...more,
+      });
+      expect(r.status).toBe(200);
+      return r.json;
+    };
+    await save(0, rate);
+    const first = await record(1);
+    expect(first.estimated_cost_cny).toBe(0.13);
+    expect(first.estimated_cost_usd).toBeNull();
+    expect((await record(2, "22")).estimated_cost_cny).toBe(0.37);
+    await record(3, "14", { reported_cost_usd: 0.05 });
+    await save(1, { ...rate, billing_mode: "subscription" });
+    expect((await record(4)).api_equivalent_cny).toBe(0.13);
+    await save(2, { ...rate, currency: "USD", billing_mode: "subscription" });
+    expect((await record(5)).api_equivalent_usd).toBe(0.13);
+    await save(3, null);
+    const duplicate = await record(1);
+    expect(duplicate.deduplicated).toBe(true);
+    expect(duplicate.estimated_cost_cny).toBe(0.13);
+    expect((await record(6)).pricing_status).toBe("unknown");
+    const task = (await reqJson("GET", `/api/tasks/${id}/token-usage?network_id=${netA}`, ownerAToken)).json;
+    const session = (await reqJson("GET", `${SESSIONS_TOKEN_USAGE_PATH}?network_id=${netA}&node_id=${nodeEngId}&session_key=${id}`, ownerAToken)).json;
+    for (const view of [task, session]) {
+      expect(view.pricing_status).toBe("partial");
+      expect(view.turn_count).toBe(6);
+      expect(view.actual_cost_usd).toBe(0.05);
+      expect(view.estimated_cost_cny).toBe(0.5);
+      expect(view.api_equivalent_cny).toBe(0.13);
+      expect(view.api_equivalent_usd).toBe(0.13);
+      expect(view.estimated_cost_usd).toBeNull();
+    }
+    const nowMs = Date.parse("2001-05-10T23:00Z");
+    const costs = readNetworkTurnCosts(netA, 24, { nowMs });
+    expect(costs.totals).toMatchObject({ turn_count: 6, unpriced_turn_count: 1, actual_cost_usd: 0.05,
+      estimated_cost_cny: 0.5, api_equivalent_cny: 0.13, api_equivalent_usd: 0.13 });
+    expect(readSubscriptionMonth(netA, { nowMs }).nodes[0]).toMatchObject({
+      turn_count: 2, cny_turn_count: 1, unpriced_turn_count: 0, api_equivalent_cny: 0.13, api_equivalent_usd: 0.13,
+    });
+    expect(readNetworkTurnCosts(netA, 24, { nowMs, allowedNodeIds: new Set([nodeSalesId]) }).nodes).toEqual([]);
   });
 });

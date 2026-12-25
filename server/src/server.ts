@@ -111,7 +111,7 @@ import { expireDeliveredToOfflineTargets } from "./task-offline-delivery.js";
 import { patrolPendingTaskExpiry } from "./task-queue-expiry.js";
 import { flagOrphanTasks } from "./task-orphan.js";
 import { addAgentNetworkScope, addHumanNetworkScope, addNetworkScope, addOwnTrafficScope, addAgentTimelineScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, canRestWriteNodeSecurity, getUserNetworkIds, resolveRestNetworkScope, resolveRestWriteNetworkId, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
-import { countPendingInboxMessages, queryRecentInboxMessages } from "./inbox-messages-query.js";
+import { attachReplyUsageReferences, countPendingInboxMessages, queryRecentInboxMessages } from "./inbox-messages-query.js";
 import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
 import { lifecycleProjections, lifecycleRequestResponse } from "./node-lifecycle-read.js";
@@ -303,10 +303,13 @@ import {
   type TokenUsageReadOpts,
 } from "./node-token-usage.js";
 import {
+  readNetworkTurnCosts,
+  readSubscriptionMonth,
   readSessionTurnTokenUsage,
   readTaskTurnTokenUsage,
   reportTurnTokenUsage,
 } from "./turn-token-usage.js";
+import { handleTurnPriceRule } from "./turn-price-rules.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
 import { requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
@@ -890,6 +893,11 @@ function userDeptScopeDenied(req: Request, restAuth: { userId?: string | null; n
   const scope = userManageScope(netId, restAuth.userId);
   if (canUserManageNode(scope, node.department_id ?? null)) return null;
   return withCors(req, Response.json({ ok: false, error: "out_of_scope", message: "this node is outside the departments you manage" }, { status: 403 }));
+}
+
+function tokenUsageNodeExists(netId: string, nodeId: string): boolean {
+  return Boolean(db.get("SELECT 1 AS ok FROM nodes WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId))
+    || Boolean(db.get("SELECT 1 AS ok FROM sessions WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId));
 }
 
 /**
@@ -9305,6 +9313,14 @@ return Bun.serve({
       const since = url.searchParams.get("since") ?? new Date(Date.now() - 3600000).toISOString().replace("T", " ").slice(0, 19);
       const alias = url.searchParams.get("alias")?.trim() || null;
       const rows = queryRecentInboxMessages(restScope, { since, alias, limit });
+      if (url.searchParams.get("include_usage_refs") === "1" && restScope.networkId && rows.some(r => r.type === "reply")) {
+        const token = requestToken(req, { allowQueryToken: false });
+        const resolved = token ? resolveToken(token) : null;
+        if (resolved && !isNodeCredential(resolved)) {
+          const { allowedNodeIds } = resolveTokenUsageScope(restScope.networkId, resolved, restScope, isAdmin);
+          attachReplyUsageReferences(rows, restScope, restScope.networkId, allowedNodeIds);
+        }
+      }
       const pendingCount = alias ? countPendingInboxMessages(restScope, alias) : undefined;
 
       // 2026-11-23 —— App 聊天页每 5s 轮询这条；加内容哈希 ETag（状态/正文/acked 变则 ETag 变），
@@ -9587,7 +9603,8 @@ return Bun.serve({
     // 为什么走 REST 而不是 MCP 工具：tools/list 的 user 预算只剩 ~500 B，
     // 而一个带 schema 的新工具要 ~900 B —— 审计页本来就是人看的表，REST 更合适。
     // 只回计数：没有 prompt、没有消息 id、没有凭据（表形状决定的）。
-    if (url.pathname === "/api/token-usage" && req.method === "GET") {
+    const pricingPath = url.pathname === "/api/token-usage/pricing" && (req.method === "GET" || req.method === "PUT");
+    if (pricingPath || (url.pathname === "/api/token-usage" && req.method === "GET")) {
       const token = requestToken(req, { allowQueryToken: false });
       const resolved = token ? resolveToken(token) : null;
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
@@ -9617,15 +9634,28 @@ return Bun.serve({
       const filterNodeId = nodeIdRaw.length > 0 && nodeIdRaw.length <= 200 ? nodeIdRaw : null;
       // #6403 — Enforce caller's strict visible node scope across ALL token-usage subqueries.
       const usageScope = resolveTokenUsageScope(netId, resolved, restScope, isAdmin);
+      const role = resolvedCallerNetworkRole(resolved, netId);
+      const canManagePricing = !resolved.isNodeChild && usageScope.level === "network"
+        && (resolved.user.role === "admin" || role === "owner" || role === "admin");
+      if (pricingPath) {
+        if (!canManagePricing || url.searchParams.get("network_id") !== netId) {
+          return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403 }));
+        }
+        const visibility = createModelVisibilityResolver({
+          networkIds: [netId], caller: { humanUserId: resolved.user.user_id },
+        });
+        return withCors(req, await handleTurnPriceRule(req, netId, resolved.user.user_id,
+          visibility.hasAnyHidden ? visibility.hiddenNodeIdsForNetwork(netId) : null));
+      }
       if (filterNodeId && usageScope.allowedNodeIds !== null && !usageScope.allowedNodeIds.has(filterNodeId)) {
         return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403 }));
       }
-      const readOpts: TokenUsageReadOpts | undefined = (filterNodeId || usageScope.allowedNodeIds !== null)
-        ? {
-            ...(filterNodeId ? { nodeId: filterNodeId } : {}),
-            ...(usageScope.allowedNodeIds !== null ? { allowedNodeIds: usageScope.allowedNodeIds } : {}),
-          }
-        : undefined;
+      // Capture once so the price and token windows cannot straddle a UTC hour boundary.
+      const readOpts: TokenUsageReadOpts = {
+        nowMs: Date.now(),
+        nodeId: filterNodeId,
+        allowedNodeIds: usageScope.allowedNodeIds,
+      };
       const nodes = readTokenUsage(netId, sinceHours, readOpts);
       const totals = sumTokenUsage(nodes);
       const includeWindowsParam = (url.searchParams.get("include_windows") ?? "").trim().toLowerCase();
@@ -9660,6 +9690,8 @@ return Bun.serve({
       const includeBreakdown = includeBreakdownParam === "1" || includeBreakdownParam === "true";
       return withCors(req, Response.json({
         ok: true, network_id: netId, since_hours: sinceHours,
+        ...(url.searchParams.get("include_subscription_month") === "1"
+          ? { subscription_month: readSubscriptionMonth(netId, readOpts) } : {}),
         ...(filterNodeId ? { node_id: filterNodeId } : {}),
         // 空表也要说清口径：0 行可能因为「没人上报」，也可能因为「窗口里没用量」。
         note: nodes.length ? undefined : "这个窗口里没有任何节点上报过 token 用量（不是「用量为 0」）",
@@ -9683,6 +9715,8 @@ return Bun.serve({
               ...(hiddenNodeIds && hiddenNodeIds.size > 0 ? { hiddenNodeIds } : {}),
             }),
             by_department: readTokenUsageByDepartment(netId, sinceHours, readOpts),
+            ...(canManagePricing ? { can_manage_pricing: true } : {}),
+            turn_costs: readNetworkTurnCosts(netId, sinceHours, readOpts),
           };
         })() : {}),
         // #3950 —— 分母。只有 1 行时，读表的人必须能分清「只有 1 台在干活」还是「只有 1 台有这能力」。
@@ -9694,7 +9728,7 @@ return Bun.serve({
         ),
         // #6403 — Backward-compatible scope metadata describing whether caller sees full network or scoped subset.
         scope: { level: usageScope.level, visible_node_count: usageScope.visibleNodeCount },
-      }));
+      }, { headers: { "Cache-Control": "private, no-store" } }));
     }
 
     // ── #6757 (GH #4469 PR1): Node-authenticated per-turn & hourly token usage ingestion ──
@@ -9773,11 +9807,22 @@ return Bun.serve({
       }
       const usageVis = createModelVisibilityResolver({ networkIds: [taskNetId], caller: { humanUserId: resolved.user.user_id } });
       const hiddenNodeIds = usageVis.hasAnyHidden ? usageVis.hiddenNodeIdsForNetwork(taskNetId, usageScope.allowedNodeIds ?? undefined) : null;
-      const { summary, nodeIds } = readTaskTurnTokenUsage(taskNetId, taskRow.task_id, { hiddenNodeIds });
+      const { summary, nodeIds, singleSession } = readTaskTurnTokenUsage(taskNetId, taskRow.task_id, { hiddenNodeIds });
       if (usageScope.allowedNodeIds !== null && [...nodeIds].some((nid) => !usageScope.allowedNodeIds!.has(nid))) {
         return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403, ...noStore }));
       }
-      return withCors(req, Response.json({ ok: true, task_id: taskRow.task_id, network_id: taskNetId, ...summary }, { status: 200, ...noStore }));
+      // Only the current visible reply requests this. Never send runtime
+      // session ids in the feed or guess a key from the worker alias.
+      let sessionUsage;
+      const nodeId = taskRow.to_node_id;
+      if (url.searchParams.get("include_session") === "1" && singleSession && nodeId && nodeIds.has(nodeId)
+          && !(restScope.agentRestriction?.networkIds.includes(taskNetId) && usernameIsAgentAlias(taskNetId, restScope.agentRestriction.username))
+          && tokenUsageNodeExists(taskNetId, nodeId)) {
+        const session = readSessionTurnTokenUsage(taskNetId, nodeId, singleSession, { hiddenNodeIds });
+        sessionUsage = { node_id: nodeId, task_count: session.taskCount, ...session.summary };
+      }
+      return withCors(req, Response.json({ ok: true, task_id: taskRow.task_id, network_id: taskNetId,
+        ...summary, ...(sessionUsage ? { session_usage: sessionUsage } : {}) }, { status: 200, ...noStore }));
     }
 
     // ── #6757 (GH #4469 PR1): Per-session token & three-state cost summary (permission-gated) ──
@@ -9799,8 +9844,7 @@ return Bun.serve({
       if (aliasCollides || (usageScope.allowedNodeIds !== null && !usageScope.allowedNodeIds.has(nodeId))) {
         return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403, ...noStore }));
       }
-      const nodeExists = Boolean(db.get("SELECT 1 AS ok FROM nodes WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId))
-        || Boolean(db.get("SELECT 1 AS ok FROM sessions WHERE network_id = ?1 AND node_id = ?2 LIMIT 1", netId, nodeId));
+      const nodeExists = tokenUsageNodeExists(netId, nodeId);
       if (!nodeExists) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404, ...noStore }));
       const usageVis = createModelVisibilityResolver({ networkIds: [netId], caller: { humanUserId: resolved.user.user_id } });
       const hiddenNodeIds = usageVis.hasAnyHidden ? usageVis.hiddenNodeIdsForNetwork(netId, usageScope.allowedNodeIds ?? undefined) : null;
