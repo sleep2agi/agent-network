@@ -1057,15 +1057,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       version: z.string().max(100).optional().describe("Agent version"),
       // 2026-10-31 —— #3294：**字节标识**。40 位 hex；也接受 12 位前缀（CI 里截过的那种）。
       // 与 version 分开：version 是标签，build_commit 是「哪一份字节」。
-      build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional().describe("Commit"),
-      tmux_name: z.string().max(200).optional().describe("tmux"),
+      build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional(),
+      tmux_name: z.string().max(200).optional(),
       // V2 fields
-      node_id: z.string().max(200).optional().describe("Node ID"),
-      session_id: z.string().max(200).optional().describe("Session ID"),
-      config_path: z.string().max(1000).optional().describe("Config path"),
+      node_id: z.string().max(200).optional(),
+      session_id: z.string().max(200).optional(),
+      config_path: z.string().max(1000).optional(),
       channels: z.string().max(2000).optional().describe("Channels JSON"),
-      model: z.string().max(200).optional().describe("Model"),
-      node_name: z.string().max(200).optional().describe("Node name"),
+      model: z.string().max(200).optional(),
+      node_name: z.string().max(200).optional(),
       network_id: z.string().max(200).optional().describe("Network"),
       // ╭─ 🔴 往 report_status 里加字段之前先读这一段(#1545 实测,zod 4.3.6)─────────╮
       // │ **这份 schema 的子对象一半严一半松,而后果完全不同。**
@@ -1150,8 +1150,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // 🔴 必须写进 schema：zod object 默认**丢弃未知键** ⇒ 不写在这里，daemon 报上来也会被静默剥掉，
         //    /api/nodes 的 workdir_state 就永远是 not_reported（实测踩到过，2026-11-22 临时节点验证）。
         workdir: z.string().max(4096).optional().catch(undefined),
-        // #6139 — optional read-only Git worktree metadata (sanitized in trustedConfigSnapshotForNode).
         multi_session: z.unknown().optional(),
+        // #6139 — optional read-only Git worktree metadata (sanitized in trustedConfigSnapshotForNode).
         worktree_source_repo: z.unknown().optional(),
         worktree_branch: z.unknown().optional(),
         worktree_base_branch: z.unknown().optional(),
@@ -1414,7 +1414,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           host_platform: z.unknown().optional(),
           windows_runtime_boundaries: z.unknown().optional(),
         }).optional(),
-      }).optional().describe("Config snapshot"),
+      }).optional(),
       // app#225 follow-up — the reporting process answers the `rules_file`
       // doorbell (agent-node, and the claude-code channel server node-server).
       // Top-level instead of config_snapshot: claude-code sessions usually have
