@@ -303,6 +303,7 @@ import {
   type TokenUsageReadOpts,
 } from "./node-token-usage.js";
 import {
+  readNetworkTurnCosts,
   readSessionTurnTokenUsage,
   readTaskTurnTokenUsage,
   reportTurnTokenUsage,
@@ -9620,12 +9621,12 @@ return Bun.serve({
       if (filterNodeId && usageScope.allowedNodeIds !== null && !usageScope.allowedNodeIds.has(filterNodeId)) {
         return withCors(req, Response.json({ ok: false, error: "forbidden" }, { status: 403 }));
       }
-      const readOpts: TokenUsageReadOpts | undefined = (filterNodeId || usageScope.allowedNodeIds !== null)
-        ? {
-            ...(filterNodeId ? { nodeId: filterNodeId } : {}),
-            ...(usageScope.allowedNodeIds !== null ? { allowedNodeIds: usageScope.allowedNodeIds } : {}),
-          }
-        : undefined;
+      // Capture once so the price and token windows cannot straddle a UTC hour boundary.
+      const readOpts: TokenUsageReadOpts = {
+        nowMs: Date.now(),
+        nodeId: filterNodeId,
+        allowedNodeIds: usageScope.allowedNodeIds,
+      };
       const nodes = readTokenUsage(netId, sinceHours, readOpts);
       const totals = sumTokenUsage(nodes);
       const includeWindowsParam = (url.searchParams.get("include_windows") ?? "").trim().toLowerCase();
@@ -9683,6 +9684,7 @@ return Bun.serve({
               ...(hiddenNodeIds && hiddenNodeIds.size > 0 ? { hiddenNodeIds } : {}),
             }),
             by_department: readTokenUsageByDepartment(netId, sinceHours, readOpts),
+            turn_costs: readNetworkTurnCosts(netId, sinceHours, readOpts),
           };
         })() : {}),
         // #3950 —— 分母。只有 1 行时，读表的人必须能分清「只有 1 台在干活」还是「只有 1 台有这能力」。
@@ -9694,7 +9696,7 @@ return Bun.serve({
         ),
         // #6403 — Backward-compatible scope metadata describing whether caller sees full network or scoped subset.
         scope: { level: usageScope.level, visible_node_count: usageScope.visibleNodeCount },
-      }));
+      }, { headers: { "Cache-Control": "private, no-store" } }));
     }
 
     // ── #6757 (GH #4469 PR1): Node-authenticated per-turn & hourly token usage ingestion ──

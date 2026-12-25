@@ -15,7 +15,7 @@
 //      - `pricing_status`: `"known" | "partial" | "unknown"`. Unknown models yield null + `"unknown"`.
 
 import { db } from "./db.js";
-import { currentHourUtc, reportTokenUsage } from "./node-token-usage.js";
+import { appendNodeScopeFilter, currentHourUtc, reportTokenUsage, type TokenUsageReadOpts } from "./node-token-usage.js";
 
 export const TURN_TOKEN_USAGE_DDL = `
   CREATE TABLE IF NOT EXISTS node_turn_token_usage (
@@ -30,6 +30,7 @@ export const TURN_TOKEN_USAGE_DDL = `
     PRIMARY KEY (network_id, node_id, turn_key)
   );
   CREATE INDEX IF NOT EXISTS idx_turn_usage_task ON node_turn_token_usage(network_id, task_id);
+  CREATE INDEX IF NOT EXISTS idx_turn_usage_hour ON node_turn_token_usage(network_id, hour, node_id);
   CREATE INDEX IF NOT EXISTS idx_turn_usage_session ON node_turn_token_usage(network_id, node_id, session_key);
 `;
 db.exec(TURN_TOKEN_USAGE_DDL);
@@ -417,4 +418,62 @@ export function readSessionTurnTokenUsage(
   );
   const { summary, taskIds } = summarizeTurnRows(rows, opts?.hiddenNodeIds);
   return { summary, taskCount: taskIds.size };
+}
+
+/** Per-turn coverage only. A historical hourly aggregate cannot tell a missing
+ * bill from an explicitly reported zero. Keep that legacy field unchanged. */
+export interface TurnCostTotals {
+  turn_count: number;
+  unpriced_turn_count: number;
+  actual_cost_usd: number | null;
+  /** Only API turns without a reported bill, so a turn never contributes twice. */
+  estimated_only_usd: number | null;
+  /** A subscription comparison is not a payment, even when a bill is also present. */
+  api_equivalent_usd: number | null;
+}
+
+export function readNetworkTurnCosts(networkId: string, sinceHours: number, opts?: TokenUsageReadOpts) {
+  const totals: TurnCostTotals = {
+    turn_count: 0, unpriced_turn_count: 0,
+    actual_cost_usd: null, estimated_only_usd: null, api_equivalent_usd: null,
+  };
+  const nodes: (TurnCostTotals & { node_id: string })[] = [];
+  const hours = Math.max(1, Math.min(24 * 90, Math.floor(sinceHours)));
+  const now = opts?.nowMs ?? Date.now();
+  const params: string[] = [networkId, currentHourUtc(now - hours * 3_600_000), currentHourUtc(now)];
+  const scope = appendNodeScopeFilter(params, "node_id", opts?.nodeId, opts?.allowedNodeIds);
+  if (scope.empty) return { totals, nodes };
+
+  // Aggregate once within the caller's visibility scope. No session, model,
+  // task ID or user content is returned by this query.
+  const rows = db.all<{
+    node_id: string; turn_count: number | string; unpriced_turn_count: number | string;
+    actual_cost_usd: number | string | null; estimated_only_usd: number | string | null;
+    api_equivalent_usd: number | string | null;
+  }>(
+    `SELECT node_id, COUNT(*) AS turn_count,
+            COUNT(*) - COUNT(COALESCE(reported_cost_usd, estimated_cost_usd, api_equivalent_usd)) AS unpriced_turn_count,
+            SUM(reported_cost_usd) AS actual_cost_usd,
+            SUM(CASE WHEN reported_cost_usd IS NULL THEN estimated_cost_usd END) AS estimated_only_usd,
+            SUM(api_equivalent_usd) AS api_equivalent_usd
+       FROM node_turn_token_usage
+      WHERE network_id = ?1 AND hour BETWEEN ?2 AND ?3${scope.clause}
+      GROUP BY node_id ORDER BY node_id`,
+    ...params,
+  );
+  const usd = (v: number | string | null) => v == null ? null : roundUsd(Number(v));
+  for (const row of rows) {
+    const node = {
+      node_id: row.node_id, turn_count: Number(row.turn_count), unpriced_turn_count: Number(row.unpriced_turn_count),
+      actual_cost_usd: usd(row.actual_cost_usd), estimated_only_usd: usd(row.estimated_only_usd),
+      api_equivalent_usd: usd(row.api_equivalent_usd),
+    };
+    nodes.push(node);
+    totals.turn_count += node.turn_count;
+    totals.unpriced_turn_count += node.unpriced_turn_count;
+    for (const key of ["actual_cost_usd", "estimated_only_usd", "api_equivalent_usd"] as const) {
+      totals[key] = usd(addNullable(totals[key], node[key]));
+    }
+  }
+  return { totals, nodes };
 }

@@ -10652,6 +10652,8 @@
   "server/src/turn-token-usage-http.test.ts::#6757 HTTP ingestion, dedup, session isolation & permission gating::model visibility redaction hides commercial model IDs from non-owner viewers when owner disables show_model_info": 1,
   "server/src/turn-token-usage-http.test.ts::#6757 turn pricing & PG translation invariants::PostgreSQL translation of node_turn_token_usage DDL & upsert statements stays clean": 1,
   "server/src/turn-token-usage-http.test.ts::#6757 turn pricing & PG translation invariants::lookupModelPricing distinguishes exact/snapshot variants and rejects unknown models without zero coercion": 1,
+  "server/src/turn-token-usage-http.test.ts::turn prices for the token dashboard::a true zero is preserved, no observations stay null, and time and node scope apply before aggregation": 1,
+  "server/src/turn-token-usage-http.test.ts::turn prices for the token dashboard::breakdown is opt-in, ignores legacy empty bills and never adds an estimate to a reported price": 1,
   "server/src/update-node-config-error-domain.test.ts::#3309 update_node_config 错误值域：三条拒绝各有一条会红的断言::#6391 flags.uploadAllowlist: non-admin ⇒ insufficient_role_for_security_flag, illegal path ⇒ invalid_patch, admin valid ⇒ exact key set + restart": 1,
   "server/src/update-node-config-error-domain.test.ts::#3309 update_node_config 错误值域：三条拒绝各有一条会红的断言::三条的载荷都**没有** code 字段（现状，不是契约）": 1,
   "server/src/update-node-config-error-domain.test.ts::#3309 update_node_config 错误值域：三条拒绝各有一条会红的断言::成员改安全敏感 flag ⇒ insufficient_role_for_security_flag（带 field 与 required_role）": 1,
@@ -21602,6 +21604,8 @@
   "server/src/turn-token-usage-http.test.ts::#6757 HTTP ingestion, dedup, session isolation & permission gating::model visibility redaction hides commercial model IDs from non-owner viewers when owner disables show_model_info",
   "server/src/turn-token-usage-http.test.ts::#6757 turn pricing & PG translation invariants::PostgreSQL translation of node_turn_token_usage DDL & upsert statements stays clean",
   "server/src/turn-token-usage-http.test.ts::#6757 turn pricing & PG translation invariants::lookupModelPricing distinguishes exact/snapshot variants and rejects unknown models without zero coercion",
+  "server/src/turn-token-usage-http.test.ts::turn prices for the token dashboard::a true zero is preserved, no observations stay null, and time and node scope apply before aggregation",
+  "server/src/turn-token-usage-http.test.ts::turn prices for the token dashboard::breakdown is opt-in, ignores legacy empty bills and never adds an estimate to a reported price",
   "server/src/update-node-config-error-domain.test.ts::#3309 update_node_config 错误值域：三条拒绝各有一条会红的断言::#6391 flags.uploadAllowlist: non-admin ⇒ insufficient_role_for_security_flag, illegal path ⇒ invalid_patch, admin valid ⇒ exact key set + restart",
   "server/src/update-node-config-error-domain.test.ts::#3309 update_node_config 错误值域：三条拒绝各有一条会红的断言::三条的载荷都**没有** code 字段（现状，不是契约）",
   "server/src/update-node-config-error-domain.test.ts::#3309 update_node_config 错误值域：三条拒绝各有一条会红的断言::成员改安全敏感 flag ⇒ insufficient_role_for_security_flag（带 field 与 required_role）",
@@ -21900,7 +21904,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "8dcd3ac97fd31ddbc8d0a472aa28bee621d692ea",
+  "commit": "1b2a1b8366bd09c6531c5459bae37ade756ac621",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }

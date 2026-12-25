@@ -251,7 +251,8 @@ describe("#6757 turn pricing & PG translation invariants", () => {
     const { splitSqlStatements, sqliteToPostgres } = await import("./db-adapter.js");
 
     const stmts = splitSqlStatements(TURN_TOKEN_USAGE_DDL);
-    expect(stmts.length).toBe(3);
+    expect(stmts.length).toBe(4);
+    expect(stmts.some(s => sqliteToPostgres(s).includes("idx_turn_usage_hour"))).toBe(true);
     const pgCreate = sqliteToPostgres(stmts[0]);
     expect(pgCreate).toContain("BIGINT");
     expect(pgCreate).toContain("DOUBLE PRECISION");
@@ -556,5 +557,57 @@ describe("#6757 HTTP ingestion, dedup, session isolation & permission gating", (
     } finally {
       setUserPreferences(ownerAId, { show_model_info: true });
     }
+  });
+});
+
+describe("turn prices for the token dashboard", () => {
+  test("breakdown is opt-in, ignores legacy empty bills and never adds an estimate to a reported price", async () => {
+    const url = TOKEN_USAGE_PATH + "?network_id=" + encodeURIComponent(netA);
+    const plain = await reqJson("GET", url, ownerAToken);
+    expect(plain.json.turn_costs).toBeUndefined();
+    const detail = url + "&include_breakdown=1";
+    const r = await reqJson("GET", detail, ownerAToken);
+    expect(r.status).toBe(200);
+    expect(r.cacheControl).toContain("no-store");
+    expect(r.json.nodes).toEqual(plain.json.nodes);
+    expect(r.json.totals).toEqual(plain.json.totals);
+    const eng = { turn_count: 3, unpriced_turn_count: 1, actual_cost_usd: 0.08, estimated_only_usd: null, api_equivalent_usd: 0.945 };
+    const sales = { turn_count: 2, unpriced_turn_count: 0, actual_cost_usd: null, estimated_only_usd: 0.0145, api_equivalent_usd: null };
+    expect(r.json.turn_costs.totals).toEqual({ ...eng, turn_count: 5, estimated_only_usd: 0.0145 });
+    expect(r.json.turn_costs.nodes).toEqual([{ node_id: nodeEngId, ...eng }, { node_id: nodeSalesId, ...sales }]);
+    const engOnly = { totals: eng, nodes: [{ node_id: nodeEngId, ...eng }] };
+    for (const caller of [grantedMemberToken, deptAdminToken]) {
+      const scoped = await reqJson("GET", detail, caller);
+      expect(scoped.json.turn_costs).toEqual(engOnly);
+      expect((await reqJson("GET", detail + "&node_id=" + nodeSalesId, caller)).status).toBe(403);
+    }
+    expect((await reqJson("GET", detail + "&node_id=" + nodeEngId, ownerAToken)).json.turn_costs).toEqual(engOnly);
+    expect((await reqJson("GET", detail, zeroGrantMemberToken)).json.turn_costs).toEqual({
+      totals: { turn_count: 0, unpriced_turn_count: 0, actual_cost_usd: null, estimated_only_usd: null, api_equivalent_usd: null },
+      nodes: [],
+    });
+    expect((await reqJson("GET", detail, strangerBToken)).status).toBe(403);
+    expect((await reqJson("GET", detail, nodeEngToken)).status).toBe(403);
+  });
+
+  test("a true zero is preserved, no observations stay null, and time and node scope apply before aggregation", async () => {
+    const { reportTurnTokenUsage, readNetworkTurnCosts } = await import("./turn-token-usage.js");
+    const networkId = "costs-" + turnPrefix;
+    const nowMs = Date.parse("2026-09-25T12:05:00Z");
+    const put = (hour: string, nodeId: string, amount?: number) => {
+      const res = reportTurnTokenUsage({ networkId, nodeId, hour, turnKey: hour + nodeId, model: "unknown",
+        uncachedInputTokens: 100, reportedCostUsd: amount });
+      expect(res.ok).toBe(true);
+    };
+    put("2026-09-25T11", "free", 0);
+    put("2026-09-25T12", "unknown");
+    put("2026-09-23T07", "free", 550);
+    put("2026-09-25T13", "free", 100);
+    const costs = readNetworkTurnCosts(networkId, 24, { nowMs });
+    expect(costs.totals).toEqual({ turn_count: 2, unpriced_turn_count: 1,
+      actual_cost_usd: 0, estimated_only_usd: null, api_equivalent_usd: null });
+    expect(costs.nodes.map(n => n.actual_cost_usd)).toEqual([0, null]);
+    expect(readNetworkTurnCosts(networkId, 24, { nowMs, nodeId: "free", allowedNodeIds: new Set(["unknown"]) }).nodes).toEqual([]);
+    expect(readNetworkTurnCosts(networkId, 72, { nowMs }).totals.actual_cost_usd).toBe(550);
   });
 });

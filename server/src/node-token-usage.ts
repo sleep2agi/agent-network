@@ -175,7 +175,7 @@ type NodeScopeFilter =
   | { empty: true }
   | { empty: false; clause: string };
 
-function appendNodeScopeFilter(
+export function appendNodeScopeFilter(
   params: any[],
   column: string,
   nodeId: string | null | undefined,
