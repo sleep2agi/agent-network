@@ -70,5 +70,12 @@ describe("resolveReportedSessionId", () => {
     expect(cli).toContain('phase: "register"');
     expect(cli).toContain('phase: "report_status"');
     expect(cli).toContain("agySessionId");
+    expect(cli.match(/resolveReportedSessionId\(\{[^}]*codexAppServerThreadId,/g)).toHaveLength(2);
+    for (const phase of ["register", "report_status"] as const) {
+      const input = { phase, runtime: "codex-app-server", fallbackSessionId: "stale" };
+      expect(resolveReportedSessionId({ ...input, codexAppServerThreadId: "primary" })).toBe("primary");
+      expect(resolveReportedSessionId(input)).toBeUndefined();
+      expect(resolveReportedSessionId({ ...input, runtime: "codex", codexAppServerThreadId: "unrelated" })).toBe("stale");
+    }
   });
 });

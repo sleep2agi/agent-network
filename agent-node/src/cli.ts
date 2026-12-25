@@ -86,6 +86,7 @@ import {
   buildClaudeContextUsageSnapshot,
   buildCodexContextUsageSnapshot,
   createCodexUsageDeltaTracker,
+  codexSdkTurnUsage,
   extractClaudeAssistantContextTokens,
   type CodexTokenUsagePayload,
   type ContextUsageHeartbeatSnapshot,
@@ -2931,6 +2932,7 @@ const register = async () => {
     grokSessionId,
     opencodeSessionId,
     agySessionId,
+    codexAppServerThreadId,
     fallbackSessionId: SESSION_ID,
   });
   const payload = {
@@ -3326,6 +3328,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     grokSessionId,
     claudeSessionId,
     agySessionId,
+    codexAppServerThreadId,
     fallbackSessionId: SESSION_ID,
   });
   // #2293 —— 只在 opencode v2 且本进程记过 loopback 端点时才真的去读(见该函数注释)。
@@ -6139,6 +6142,8 @@ async function processWithCodex(
     }
   }
 
+  const resumedThreadId = codexThread?.id || SESSION_ID || null;
+  const beforeTurn = readCodexRolloutUsageForThread(resumedThreadId)?.total;
   const codexModelName = resolveCodexModel(MODEL);
   log(`[codex] model=${codexModelName} thread=${codexThread?.id || "new"}`);
   let promptText = prependConfiguredSecretKeysHint(task, codexSecretKeysHint.nextHint()); // developer_instructions 已包含行为规则，首轮/热更新时补充最新密钥变量名
@@ -6199,6 +6204,8 @@ async function processWithCodex(
       CODEX_TIMEOUT_MS,
       "codex-turn",
     );
+    outcome.usage = codexSdkTurnUsage(outcome.usage, codexThread?.id, !!resumedThreadId && resumedThreadId === codexThread?.id,
+      beforeTurn, readCodexRolloutUsageForThread(codexThread?.id));
     const dt = Date.now() - t0;
     const inTokens = outcome.usage?.input_tokens || 0;
     log(`[codex] done | ${dt}ms | in=${inTokens} out=${outcome.usage?.output_tokens || 0} | items=${outcome.itemCount}`);
@@ -6215,6 +6222,7 @@ async function processWithCodex(
     reportTokenUsage(MODEL, outcome.usage?.input_tokens, outcome.usage?.output_tokens, {
       turns: 1,
       inputIncludesCacheRead: true,
+      reasoningTokens: outcome.usage?.reasoning_tokens,
       sessionKey: codexThread?.id || SESSION_ID || null,
       ...(typeof outcome.usage?.cached_input_tokens === "number"
         ? { cacheReadTokens: outcome.usage.cached_input_tokens }
