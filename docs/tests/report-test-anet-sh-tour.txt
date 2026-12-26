@@ -47,3 +47,8 @@ ANet 官网交互演示回归  2026-12-26
     node tests/test-create-node-wizard-layout/drive.mjs
   另在 320、360、375、430、701、768、900、1101、1240 像素宽度检查
   创建、选模型、打开对话、写草稿、转发和切换视图，未见横向溢出。
+
+截图
+  docs/tests/anet-sh-tour/desktop-starter.png  桌面首次对话，示例和只读检查
+  docs/tests/anet-sh-tour/mobile-create.png  手机向导确认页，此处已手动取消自动执行
+  docs/tests/anet-sh-tour/mobile-reply.png  手机上长按回复开始转发
