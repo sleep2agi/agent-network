@@ -166,8 +166,9 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
           <p>{{ frontmatter.hero.tagline }}</p>
           <div class="choices">
             <a class="solid" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
-            <a class="outline" :href="url('/tour')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('在线模拟体验', 'Interactive Tour') }}</a>
+            <a class="outline" :href="url('/tour')" aria-describedby="tour-cta-hint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('在线模拟体验', 'Interactive Tour') }}</a>
           </div>
+          <p id="tour-cta-hint" class="tour-hint">{{ tr('免登录 · 4 步发出第一条任务', 'No sign-in · Send your first task in 4 steps') }}</p>
           <div class="more"><a :href="url('/guide/getting-started')">{{ tr('第一次用？从这里开始', 'New here? Start here') }} →</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
         </div>
         <div class="scenario">
@@ -414,7 +415,8 @@ h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; fon
 .choices .outline { border:1px solid var(--rail); }
 .choices .outline:hover { border-color:var(--ink); background:var(--soft); }
 .choices svg,.player svg { width:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
-.more { gap:24px; margin-top:20px; font-size:14px; color:var(--muted); }
+.pitch .tour-hint { margin:10px 0 0; max-width:none; font-size:13px; line-height:1.5; color:var(--muted); text-wrap:pretty; }
+.more { gap:24px; margin-top:14px; font-size:14px; color:var(--muted); }
 .more a,.signature,.host-links a { padding-block:4px; }
 .network a:where(:not(.solid,.outline,.screen,.runtime,.capabilities a)):hover { text-decoration:underline; text-underline-offset:4px; color:var(--blue); }
 .scenario { min-width:0; container-type:inline-size; }

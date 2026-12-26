@@ -63,6 +63,17 @@ function cycleFocus(event: KeyboardEvent) {
     ;(event.shiftKey ? last : first).focus()
   }
 }
+function armOverlayTap() {
+  tour.ignoreReleaseClick = false
+}
+function guardReleaseClick(event: MouseEvent) {
+  if (!tour.ignoreReleaseClick) return
+  tour.ignoreReleaseClick = false
+  if (event.isTrusted) {
+    event.preventDefault()
+    event.stopPropagation()
+  }
+}
 
 // A single ring follows real button bounds, including within the scrolling sheet.
 const stageRoot = ref<HTMLElement>()
@@ -126,7 +137,7 @@ watch(() => [tour.guided, tour.target, tour.frame, tour.active, tour.createStep,
 function advance() {
   if (tour.target === 'read-reply') return tour.jump(4)
   if (tour.target === 'reply-menu' && tour.mobile) {
-    tour.menu = tour.latestReply
+    if (tour.latestReply) tour.openMenu(tour.latestReply)
     return
   }
   if (tour.target === 'node-name') {
@@ -275,7 +286,7 @@ defineExpose({ advance })
           </template>
         </section>
 
-        <div v-if="tour.menu" class="menu-overlay" @click.self="tour.closeMenu()" @keydown.esc.prevent="tour.closeMenu()" @keydown.tab="cycleFocus">
+        <div v-if="tour.menu" class="menu-overlay" @pointerdown.capture="armOverlayTap" @keydown.capture="armOverlayTap" @click.capture="guardReleaseClick" @click.self="tour.closeMenu()" @keydown.esc.prevent="tour.closeMenu()" @keydown.tab="cycleFocus">
           <div ref="overlay" class="menu-card" role="dialog" aria-modal="true"
             :aria-label="tour.picking ? t('转发给', 'Forward to') : t('更多操作', 'More actions')">
             <header>
@@ -371,11 +382,11 @@ defineExpose({ advance })
 .desktop-window .navigation button:last-child { margin-top: auto; }
 .roster { display: flex; flex-direction: column; width: clamp(234px, 23vw, 310px); background: var(--an-sidebar); }
 .roster { border-right: 1px solid var(--an-border); }
-header { display: flex; align-items: center; justify-content: space-between; min-height: 52px; padding: 0 10px 0 16px; }
+header { display: flex; align-items: center; justify-content: space-between; min-height: 54px; padding: 0 10px 0 16px; }
 header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .add-btn, .close { min-width: 44px; min-height: 44px; font-size: 24px; color: var(--an-brand); border-radius: 12px; }
 .add-btn:hover, .close:hover { background: var(--an-tonal); }
-.roster-filters, .tool-tabs { display: flex; padding: 3px; margin: 0 10px 8px; background: var(--an-chrome); border-radius: 20px; }
+.roster-filters, .tool-tabs { display: flex; padding: 3px; margin: 10px 10px 8px; background: var(--an-chrome); border-radius: 20px; }
 .roster-filters button, .tool-tabs button { flex: 1 0 auto; min-height: 31px; font-size: 12px; border-radius: 18px; padding: 2px 6px; color: var(--an-muted); }
 .roster-filters [aria-pressed=true], .tool-tabs [aria-pressed=true] { font-weight: 600; background: var(--an-surface); box-shadow: 0 1px 3px #412a1910; color: var(--an-brand); }
 .roster-list, .panel { overflow-y: auto; padding: 6px 9px; scroll-padding-block: 12px; }

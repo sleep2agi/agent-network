@@ -57,11 +57,24 @@ function handleEnter(event: KeyboardEvent) {
 
 // The phone client opens message actions on long press. Let scrolling cancel it.
 let pressTimer: number | undefined
-function cancelPress() { window.clearTimeout(pressTimer) }
-function press(turn: Turn) {
-  if (!tour.mobile) return
+let pressStart: { x: number, y: number } | undefined
+function cancelPress() {
+  window.clearTimeout(pressTimer)
+  pressTimer = undefined
+  pressStart = undefined
+}
+function press(event: PointerEvent, turn: Turn) {
+  if (!tour.mobile || !event.isPrimary) return
   cancelPress()
-  pressTimer = window.setTimeout(() => { tour.menu = turn }, 500)
+  pressStart = { x: event.clientX, y: event.clientY }
+  pressTimer = window.setTimeout(() => {
+    pressTimer = undefined
+    tour.openMenu(turn, true)
+  }, 500)
+}
+function movePress(event: PointerEvent) {
+  if (!pressTimer || !pressStart) return
+  if (Math.hypot(event.clientX - pressStart.x, event.clientY - pressStart.y) > 10) cancelPress()
 }
 onBeforeUnmount(cancelPress)
 watch(() => tour.active, cancelPress)
@@ -147,18 +160,18 @@ watch(() => tour.active, cancelPress)
           <p v-if="turn.waiting" :data-waiting="turn.waiting" class="waiting-stage" role="status">
             {{ waitingText[turn.waiting] }}
           </p>
-          <article v-else class="agent-card" @contextmenu.prevent="tour.menu = turn">
+          <article v-else class="agent-card" @contextmenu.prevent="tour.openMenu(turn, tour.mobile)">
             <div class="agent-meta">
               <span>{{ tour.active.alias }}</span>
               <button v-if="!tour.mobile" type="button" class="more" aria-haspopup="dialog"
                 :data-tour-target="turn === tour.latestReply ? 'reply-menu' : undefined"
-                :aria-label="t('更多操作', 'More actions')" @click="tour.menu = turn">•••</button>
+                :aria-label="t('更多操作', 'More actions')" @click="tour.openMenu(turn)">•••</button>
             </div>
             <p class="agent-text" :tabindex="tour.mobile ? 0 : undefined"
               :data-tour-target="tour.mobile && turn === tour.latestReply ? 'reply-menu' : undefined"
               :aria-haspopup="tour.mobile ? 'dialog' : undefined"
-              @pointerdown="press(turn)" @pointerleave="cancelPress" @pointercancel="cancelPress" @pointerup="cancelPress"
-              @keydown.enter.prevent="tour.menu = turn" @keydown.space.prevent="tour.menu = turn">{{ turn.reply }}</p>
+              @pointerdown="press($event, turn)" @pointermove="movePress" @pointerleave="cancelPress" @pointercancel="cancelPress" @pointerup="cancelPress"
+              @keydown.enter.prevent="tour.openMenu(turn)" @keydown.space.prevent="tour.openMenu(turn)">{{ turn.reply }}</p>
             <section v-if="turn.vaultRequest" class="vault-card">
               <strong>{{ t('需要密钥', 'Key required') }}</strong>
               <small>Release-Ops · DEMO_RELEASE</small>

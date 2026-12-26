@@ -159,6 +159,21 @@ try {
 
     // Desktop opens quick create. Phone goes through the server picker and wizard.
     await expectRing('add-employee')
+    const addRingGap = await page.evaluate(() => {
+      const ring = document.querySelector('.spotlight:not([hidden])')?.getBoundingClientRect()
+      const filters = document.querySelector('.roster-filters')?.getBoundingClientRect()
+      return ring && filters ? filters.top - ring.bottom : -1
+    })
+    assert(addRingGap >= 6, `${sc.name}: + spotlight ring too close to filter row (gap=${addRingGap}px)`)
+    if (sc.mobile) {
+      const smallControls = await page.evaluate(() => {
+        return [...document.querySelectorAll('.seg-btn, .guide-bar-actions .ctrl-btn')]
+          .filter(el => el.getBoundingClientRect().width > 0)
+          .map(el => ({ text: el.textContent?.trim(), h: Math.round(el.getBoundingClientRect().height) }))
+          .filter(item => item.h < 44)
+      })
+      assert.deepEqual(smallControls, [], `${sc.name}: mobile controls below 44px: ${JSON.stringify(smallControls)}`)
+    }
     const nav = page.locator('.navigation [data-tour-target]')
     assert.deepEqual(await nav.evaluateAll(els => els.map(e => e.dataset.tourTarget.slice(4))),
       sc.mobile ? ['agents', 'tasks', 'org', 'scheduled', 'settings']
@@ -307,11 +322,27 @@ try {
     // text to a different agent. Its reply appears only in that agent's conversation.
     if (sc.mobile) {
       const session = await ctx.newCDPSession(page)
+      const longPressAt = async (x, y, label) => {
+        await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+        await target('forward').waitFor()
+        await page.waitForTimeout(80)
+        await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+        await page.waitForTimeout(180)
+        assert(await target('forward').isVisible(), `${sc.name}: menu closed on release after long-press (${label})`)
+      }
       const box = await replies.boundingBox()
-      const touchPoints = [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }]
-      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints })
-      await target('forward').waitFor()
-      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      const dismissBackdrop = async () => {
+        const ov = await page.locator('.menu-overlay').boundingBox()
+        const tap = { x: ov.x + 18, y: ov.y + 18 }
+        await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [tap] })
+        await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+        await page.locator('.menu-overlay').waitFor({ state: 'hidden' })
+      }
+      await longPressAt(box.x + 12, box.y + 10, 'top-left')
+      await dismissBackdrop()
+      await longPressAt(box.x + box.width / 2, box.y + box.height - 8, 'bottom-edge')
+      await dismissBackdrop()
+      await longPressAt(box.x + box.width / 2, box.y + box.height / 2, 'center')
       await session.detach()
     } else {
       await replies.click({ button: 'right' })
@@ -336,8 +367,10 @@ try {
     await target('filter-unread').click()
     assert.equal(await page.locator('.roster .emp-row').count(), 1)
     await row('QA-Design').click()
+    assert.equal(await prompts.count(), 1, `${sc.name}: forward must execute once`)
+    assert.equal(await replies.count(), 1, `${sc.name}: forwarded reply must appear once`)
     assert.equal(await prompts.textContent(), reply)
-    assert.match(await replies.textContent(), /收到转发|received the forwarded/)
+    assert.match(await replies.textContent(), /已核对转发方案|Reviewed the forwarded plan/)
     assert.equal(await page.locator('.unread').count(), 0)
     await shot('recipient')
     await next.click()
@@ -467,6 +500,8 @@ try {
     // Home and /tour use the same interaction model. Exercise the second starter and
     // the matching vault entry without accessing a real key or accepting credentials.
     await page.goto(ORIGIN + (zh ? '/' : '/en/'), { waitUntil: 'networkidle' })
+    const hintText = await page.locator('.pitch .tour-hint').textContent()
+    assert.equal(hintText?.trim(), zh ? '免登录 · 4 步发出第一条任务' : 'No sign-in · Send your first task in 4 steps')
     await page.locator('#workspace summary').first().click()
     assert.equal(await page.locator('#workspace .guide-bar a').getAttribute('href'), sc.route)
     assert.equal(await page.locator('.spotlight:visible').count(), 0)
