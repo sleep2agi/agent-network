@@ -178,6 +178,7 @@ import {
   flagValueMatchesSnapshot,
   sanitizeUploadAllowlistSnapshot,
   isAllowedToChangeFlag, readSystemdSupervision } from "./config-apply-validate.js";
+import { parallelSupervisorReady, projectParallelSessions, validSessionControl, sessionControlApplied } from "./parallel-sessions.js";
 import { sharedSendDedup, buildDuplicateSendPayload } from "./send_dedup.js";
 import { clientRequestIdFromMeta, idempotentTaskId, idempotentTaskMatches, type StoredIdempotentTask } from "./task-idempotency.js";
 import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js";
@@ -1056,15 +1057,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       version: z.string().max(100).optional().describe("Agent version"),
       // 2026-10-31 —— #3294：**字节标识**。40 位 hex；也接受 12 位前缀（CI 里截过的那种）。
       // 与 version 分开：version 是标签，build_commit 是「哪一份字节」。
-      build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional().describe("Commit"),
-      tmux_name: z.string().max(200).optional().describe("tmux"),
+      build_commit: z.string().regex(/^[0-9a-f]{7,40}$/).optional(),
+      tmux_name: z.string().max(200).optional(),
       // V2 fields
-      node_id: z.string().max(200).optional().describe("Node ID"),
-      session_id: z.string().max(200).optional().describe("Session ID"),
-      config_path: z.string().max(1000).optional().describe("Config path"),
+      node_id: z.string().max(200).optional(),
+      session_id: z.string().max(200).optional(),
+      config_path: z.string().max(1000).optional(),
       channels: z.string().max(2000).optional().describe("Channels JSON"),
-      model: z.string().max(200).optional().describe("Model"),
-      node_name: z.string().max(200).optional().describe("Node name"),
+      model: z.string().max(200).optional(),
+      node_name: z.string().max(200).optional(),
       network_id: z.string().max(200).optional().describe("Network"),
       // ╭─ 🔴 往 report_status 里加字段之前先读这一段(#1545 实测,zod 4.3.6)─────────╮
       // │ **这份 schema 的子对象一半严一半松,而后果完全不同。**
@@ -1149,6 +1150,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // 🔴 必须写进 schema：zod object 默认**丢弃未知键** ⇒ 不写在这里，daemon 报上来也会被静默剥掉，
         //    /api/nodes 的 workdir_state 就永远是 not_reported（实测踩到过，2026-11-22 临时节点验证）。
         workdir: z.string().max(4096).optional().catch(undefined),
+        multi_session: z.unknown().optional(),
         // #6139 — optional read-only Git worktree metadata (sanitized in trustedConfigSnapshotForNode).
         worktree_source_repo: z.unknown().optional(),
         worktree_branch: z.unknown().optional(),
@@ -1247,6 +1249,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // ⚠️ 不要复用 `anet_version`：那是节点自身配置里的静态占位值，含义不同、还有别的代码在读。
         launched_by_cli_version: z.string().max(64).optional().catch(undefined),
         config_update_capable: z.boolean().optional(),
+        restart_supervised: z.boolean().optional().catch(undefined),
+        systemd_supervision: z.enum(["supervised", "not_supervised", "unknown"]).optional().catch(undefined),
         peer_reply_inbox_capable: z.literal(true).optional(),
         side_thread_capability: z.object({
           supported: z.boolean(),
@@ -1410,7 +1414,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           host_platform: z.unknown().optional(),
           windows_runtime_boundaries: z.unknown().optional(),
         }).optional(),
-      }).optional().describe("Config snapshot"),
+      }).optional(),
       // app#225 follow-up — the reporting process answers the `rules_file`
       // doorbell (agent-node, and the claude-code channel server node-server).
       // Top-level instead of config_snapshot: claude-code sessions usually have
@@ -4823,6 +4827,21 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         };
       }
 
+      const sessionControl = flags.experimentalMultiSession;
+      if (validSessionControl(sessionControl)) {
+        let current: any;
+        try { current = JSON.parse(node.config_snapshot || "{}"); } catch { /* absent capability */ }
+        const state = projectParallelSessions(current?.multi_session);
+        const reason = (callerTokenIsNetwork || !enforceUserId) ? "human_admin_required"
+          : !state ? "upgrade_required"
+          : !parallelSupervisorReady(current) ? "unsupervised"
+          : sessionControl.enabled && state.blocked ? state.blocked
+          : state.slots.length || state.waiting ? "busy" : null;
+        if (reason) return { content: [{ type: "text" as const, text: JSON.stringify({
+          ok: false, error: "multi_session_unavailable", reason,
+        }) }] };
+      }
+
       // Revision conflict.
       if ((node.config_revision || 0) !== baseRev) {
         return {
@@ -5150,6 +5169,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
       const ackedAt = Date.now();
       if (status === "applied") {
+        // Only a fresh heartbeat can confirm the live parallel slot count.
+        let patch: { flags?: { experimentalMultiSession?: unknown } } | null;
+        try { patch = JSON.parse(update.patch_json); } catch { patch = null; }
+        if (!patch || patch.flags?.experimentalMultiSession !== undefined) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({
+            ok: false, error: "config_snapshot_required",
+          }) }] };
+        }
         // Promote the node's config_revision to the new revision, atomically.
         const nextRev = (typeof newRev === "number" && newRev > 0) ? newRev : ((db.get<{ config_revision: number }>("SELECT config_revision FROM nodes WHERE node_id = ?1", node.node_id)?.config_revision || 0) + 1);
         db.run(
@@ -9512,6 +9539,14 @@ export function trustedConfigSnapshotForNode(
     )
     : null;
   if (token?.bound_node_id !== nodeId) delete copy.peer_reply_inbox_capable;
+  const status = token?.bound_node_id === nodeId ? projectParallelSessions(copy.multi_session) : undefined;
+  if (status) copy.multi_session = status;
+  else delete copy.multi_session;
+  if (copy.flags && typeof copy.flags === "object" && "experimentalMultiSession" in copy.flags) {
+    const flags = { ...(copy.flags as Record<string, unknown>) };
+    if (!status || !validSessionControl(flags.experimentalMultiSession)) delete flags.experimentalMultiSession;
+    copy.flags = flags;
+  }
   return copy;
 }
 
@@ -9798,6 +9833,7 @@ export function finalizePendingMatchingUpdates(
           // also carry the older `maxBudgetUsd` / `claudeTimeoutMs` /
           // `codexTimeoutMs` keys. agent-node's buildConfigSnapshot
           // only reports the canonical key, so we just compare on `k`.
+          if (k === "experimentalMultiSession" && !sessionControlApplied(v, snapshot?.multi_session)) { matches = false; break; }
           if (!flagValueMatchesSnapshot(k, v, snapFlags[k])) { matches = false; break; }
         }
       }
