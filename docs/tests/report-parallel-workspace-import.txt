@@ -1,0 +1,37 @@
+Parallel worker handoff after importing a project
+2026-12-26  •  agent-node  •  base 5fcc20d9
+
+Reproduction
+A new linked worktree starts at an empty root commit. It fetches an independent project
+containing an existing fixture.env, checks out FETCH_HEAD on the original slot branch,
+and commits report.md. Previously the commit walk visited the entire imported history
+and rejected this task as handoff_sensitive_path.
+
+Tests (isolated container, network disabled, Bun 1.3.14)
+  cd agent-node
+  bun test ./src/runtime/multi-session-studio.test.ts ./src/runtime/unverified-reply-text-2824.test.ts ./src/runtime/git-worktree.test.ts
+  88 passed, 0 failed, 1023 expectations, including 7 import regressions.
+  With the separate live-resize change applied, the studio suite passed 69/69.
+
+Scenarios
+  - reset to FETCH_HEAD and checkout -B followed by a fetched fast-forward both work.
+  - The bundle lists only the task commits. The manifest records the original root
+    and the imported base. A recipient with the project can fetch the task HEAD.
+  - A local prerequisite ref remains after worktree removal. A separate fixture
+    expired reflogs and ran git gc in a disposable repository before verifying
+    and reimporting the resulting bundle.
+  - Sensitive changes reverted by a later commit are still blocked. No bundle is
+    written for ambiguous history, a later unrelated fetch or prior local work.
+  - A real three-slot dispatch uses the same base for independent verification and
+    packaging. A refusal in slot 3 retains the workspace and omits internal errors.
+  - Additional offline replays of a 1-commit/16-file and a 3-commit/43-file change
+    both restored the original commit IDs and trees in separate recipients.
+  - Local TypeScript diagnostics compared to the unchanged base with identical
+    installed dependencies: 61 existing, 0 introduced. The CI ratchet is separate.
+
+Recovery
+  An imported base is pinned under refs/anet/handoff-bases/<object-id> in the
+  source Git repository. Keep it while any retained bundle needs that base.
+  A failed handoff retains the linked workspace. Inspect the changed paths and
+  history there before retrying delivery. Do not resubmit the model task.
+  These checks used disposable workspaces. No production restart or release.

@@ -8,6 +8,10 @@ With a compatible Hub and supervised node, admins can change the limit to 2–8 
 
 Fixed an issue where Antigravity nodes could replay earlier replies and attachments after an idle period. Live text and final replies now filter out replayed messages so old files no longer use up the attachment limit. If the node receives only history, it retries once in a fresh session and warns that earlier context may be missing.
 
+## Unreleased · Parallel task handoff {#parallel-workspace-import}
+
+When a worker loads an existing project into an empty workspace, the node verifies the starting revision and packages only the task’s changes. If it cannot verify the revision, detects a sensitive change or cannot deliver an attachment, the notice identifies the worker and the workspace stays on the original machine.
+
 ## Unreleased · Headless Codex node recovery {#owned-codex-recovery}
 
 **Check `flags` in each node’s `config.json` before upgrading.** When the node launches its own `codex-app-server`, new and resumed sessions will honor the previously ignored `dangerouslySkipPermissions: true`. Without native overrides, this allows commands to access files outside the workspace and use the network. Enable it only on a dedicated node you trust. Set it to `false` and restart to restore on-request approval and read-only access for unspecified settings. Check any explicit `approvalPolicy` or `sandboxMode` separately, as those settings take precedence.

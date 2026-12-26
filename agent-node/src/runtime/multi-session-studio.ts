@@ -1352,6 +1352,8 @@ export interface WorktreeHandoffManifest {
   ownerGeneration: string;
   branch: string;
   baseCommit: string;
+  /** Present only when a worker imported its project from an empty root. */
+  initialBaseCommit?: string;
   headCommit: string;
   createdAt: string;
   commitsAhead: string[];
@@ -1391,6 +1393,65 @@ function sha256File(filePath: string): { bytes: number; sha256: string } {
 }
 
 /**
+ * A newly allocated slot can start from an empty private repo and fetch the
+ * actual project. Never treat a later fetch (or HEAD itself) as a new base
+ * without proof of the initial import in this worktree's own HEAD log.
+ */
+async function handoffBase(wt: OwnedStudioWorktree, head: string): Promise<string | undefined> {
+  const { worktreePath: dir, baseCommit: start } = wt;
+  if (start === head || (await runGitCapture(dir, ["merge-base", "--is-ancestor", start, head])).ok) return start;
+
+  // A nonempty original project, a shallow boundary with parents, a detached
+  // worker or missing history must not silently drop any of the worker's work.
+  const git = (...args: string[]) => runGitCapture(dir, args);
+  const [root, tree, branch, fetch, log] = await Promise.all([
+    git("cat-file", "commit", start), git("ls-tree", start), git("symbolic-ref", "HEAD"),
+    git("rev-parse", "--verify", "FETCH_HEAD^{commit}"), git("reflog", "show", "-z", "--format=%H%x09%gs", "HEAD"),
+  ]);
+  if (!root.ok || /^parent /m.test(root.stdout.split("\n\n", 1)[0]) || !tree.ok || tree.stdout ||
+      !branch.ok || branch.stdout.trim() !== "refs/heads/" + wt.branch || !fetch.ok || !log.ok) return;
+  const fetched = fetch.stdout.trim();
+  const entries = log.stdout.split("\0").filter(Boolean).reverse().map(line => {
+    const tab = line.indexOf("\t");
+    return { oid: line.slice(0, tab), action: line.slice(tab + 1) };
+  });
+  if (entries[0]?.oid !== start || entries.at(-1)?.oid !== head) return;
+  let i = 0;
+  while (entries[i]?.oid === start) i++;
+  const first = entries[i];
+  if (!first || !["reset: moving to FETCH_HEAD", "branch: Reset to FETCH_HEAD"].includes(first.action)) return;
+
+  // checkout -B may record the same commit twice. Allow an upstream
+  // fast-forward before work begins, never a reset past a task commit.
+  let imported = first.oid;
+  while (imported !== fetched) {
+    const next = entries[++i];
+    if (!next) return;
+    if (next.oid === imported && next.action.startsWith("checkout: ")) continue;
+    if (next.action !== "merge FETCH_HEAD: Fast-forward" && next.action !== `merge ${next.oid}: Fast-forward`) return;
+    if (!(await git("merge-base", "--is-ancestor", imported, next.oid)).ok) return;
+    imported = next.oid;
+  }
+  if (!(await git("merge-base", "--is-ancestor", imported, head)).ok) return;
+  const chain = await git("rev-list", "--first-parent", `${imported}..${head}`);
+  if (!chain.ok) return;
+  const retained = new Set([imported, ...chain.stdout.trim().split("\n")]);
+  if (entries.slice(i).some(entry => !retained.has(entry.oid))) return;
+  return imported;
+}
+
+function handoffNotice(slot: number, error?: string): string {
+  const why = error === "handoff_sensitive_path"
+    ? "改动中有可能包含凭据的文件，已暂停打包。请先核对这些文件。"
+    : error === "handoff_base_unverified"
+      ? "无法确认项目从哪里开始修改，请先核对项目版本。"
+      : error === "attachment"
+        ? "附件未能交付，请检查附件后再补发。"
+        : "成果未能完整保存，请先检查工作区。";
+  return `副会话 ${slot} 的工作区已保留。${why} 无需重新执行任务。`;
+}
+
+/**
  * Durably persist commits (git bundle), uncommitted tracked diff (patch), and
  * untracked files from a Slot 2+ worktree BEFORE cleanup, then read back and
  * verify every SHA-256 checksum!
@@ -1401,6 +1462,7 @@ export async function persistWorktreeDeliverables(opts: {
   ownerGeneration: string;
   worktree: OwnedStudioWorktree;
   handoffDir: string;
+  verifiedBaseCommit?: string;
 }): Promise<WorktreeHandoffResult> {
   const { taskId, slot, ownerGeneration, worktree, handoffDir } = opts;
   try {
@@ -1410,19 +1472,23 @@ export async function persistWorktreeDeliverables(opts: {
       return { ok: false, error: `failed to resolve HEAD in worktree: ${headRes.stderr}` };
     }
     const headCommit = headRes.stdout.trim();
+    const baseCommit = await handoffBase(worktree, headCommit);
+    if (!baseCommit || (opts.verifiedBaseCommit && opts.verifiedBaseCommit !== baseCommit)) {
+      return { ok: false, error: "handoff_base_unverified" };
+    }
 
     const commitsAheadRes = await runGitCapture(worktree.worktreePath, [
       "rev-list",
-      `${worktree.baseCommit}..${headCommit}`,
+      `${baseCommit}..${headCommit}`,
     ]);
     if (!commitsAheadRes.ok) return { ok: false, error: "handoff_history_unavailable" };
     const commitsAhead = commitsAheadRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     // A bundle includes intermediate commits, even if a credential file was
     // later removed. Inspect every changed path before writing any artifact.
-    const checks = [["diff", "-z", "--name-only", "--no-renames", "HEAD"]];
+    const checks = [["diff", "-z", "--name-only", "--no-renames", headCommit, "--"]];
     if (commitsAhead.length) {
       checks.push(["log", "-m", "-z", "--format=", "--name-only", "--no-renames",
-        `${worktree.baseCommit}..${headCommit}`]);
+        `${baseCommit}..${headCommit}`]);
     }
     for (const args of checks) {
       const paths = await runGitCapture(worktree.worktreePath, args);
@@ -1438,10 +1504,14 @@ export async function persistWorktreeDeliverables(opts: {
         "bundle",
         "create",
         bundlePath,
-        `${worktree.baseCommit}..HEAD`,
+        `${baseCommit}..HEAD`,
       ]);
       if (!bundleRes.ok || !existsSync(bundlePath)) {
         return { ok: false, error: `git bundle create failed: ${bundleRes.stderr}` };
+      }
+      const bundled = await runGitCapture(worktree.worktreePath, ["bundle", "list-heads", bundlePath, "HEAD"]);
+      if (!bundled.ok || bundled.stdout.trim() !== headCommit + " HEAD") {
+        return { ok: false, error: "handoff_head_changed" };
       }
       const digest = sha256File(bundlePath);
       bundleFile = {
@@ -1453,7 +1523,7 @@ export async function persistWorktreeDeliverables(opts: {
     }
 
     let patchFile: HandoffFileRecord | undefined;
-    const diffRes = await runGitCapture(worktree.worktreePath, ["diff", "--binary", "HEAD"]);
+    const diffRes = await runGitCapture(worktree.worktreePath, ["diff", "--binary", headCommit, "--"]);
     if (!diffRes.ok) {
       return { ok: false, error: `git diff HEAD failed: ${diffRes.stderr}` };
     }
@@ -1532,13 +1602,17 @@ export async function persistWorktreeDeliverables(opts: {
       };
     }
 
+    if (await resolveGitHeadCommit(worktree.worktreePath) !== headCommit) {
+      return { ok: false, error: "handoff_head_changed" };
+    }
     const manifest: WorktreeHandoffManifest = {
       version: 1,
       taskId,
       slot,
       ownerGeneration,
       branch: worktree.branch,
-      baseCommit: worktree.baseCommit,
+      baseCommit,
+      ...(baseCommit !== worktree.baseCommit ? { initialBaseCommit: worktree.baseCommit } : {}),
       headCommit,
       createdAt: new Date().toISOString(),
       commitsAhead,
@@ -1553,6 +1627,16 @@ export async function persistWorktreeDeliverables(opts: {
     const verified = verifyWorktreeHandoffManifest(manifestPath);
     if (!verified.ok) {
       return { ok: false, error: `handoff read-back verification failed: ${verified.error}` };
+    }
+    if (baseCommit !== worktree.baseCommit) {
+      // Removing the slot also removes its FETCH_HEAD and branch. Keep the
+      // prerequisite reachable locally even after GC, without bundling the project.
+      const ref = "refs/anet/handoff-bases/" + baseCommit;
+      const pin = await runGitCapture(worktree.worktreePath, ["update-ref", "--no-deref", ref, baseCommit, ""]);
+      if (!pin.ok) {
+        const existing = await runGitCapture(worktree.worktreePath, ["rev-parse", "--verify", ref]);
+        if (!existing.ok || existing.stdout.trim() !== baseCommit) return { ok: false, error: "handoff_base_pin_failed" };
+      }
     }
     return { ok: true, manifestPath, manifest };
   } catch (err: any) {
@@ -3443,7 +3527,7 @@ export class MultiSessionStudio {
             ...(waitReason ? { waitReason } : {}),
             grantedBeforeCancel: queued,
             notAccepted: true,
-            replyText: `任务 ${req.taskId} 在二工位建工位期间超过硬截止预算，已终止启动并清理工位`,
+            replyText: `任务 ${req.taskId} 在准备副会话 ${slot} 时超过硬截止预算，已终止启动并清理工位`,
             failed: true,
           };
         }
@@ -3542,6 +3626,7 @@ export class MultiSessionStudio {
         };
       }
 
+      let verifiedBaseCommit: string | undefined;
       let verificationReport: StudioVerificationReport | undefined;
       if (this.opts.config.enableVerifierGate) {
         if (!this.opts.runVerifier) {
@@ -3559,12 +3644,24 @@ export class MultiSessionStudio {
           };
         }
 
+        if (preparedWorktree) {
+          const head = await resolveGitHeadCommit(workDir);
+          verifiedBaseCommit = head && await handoffBase(preparedWorktree, head);
+          if (!verifiedBaseCommit) {
+            preserveWorktreeOnExit = true;
+            const detail = "handoff_base_unverified";
+            this.opts.onCleanupAlert?.({ taskId: req.taskId, slot, phase: "handoff", detail });
+            return { taskId: req.taskId, lane, workerSlot: slot, queued, queueWaitMs, failed: true,
+              replyText: handoffNotice(slot, detail), preservedWorktreePath: workDir, cleanupAlert: detail,
+              worktreeBranch: preparedWorktree.branch, ledgerBytesInjected: injectedLedger.byteLength };
+          }
+        }
         const verifierOutcome = await this.runVerifierGateLoop({
           slot,
           lane,
           deliveryId,
           workDir,
-          baseCommit: slotBaseCommit,
+          baseCommit: verifiedBaseCommit ?? slotBaseCommit,
           ephemeralWorktree: useEphemeralWorktree,
           branch,
           locks,
@@ -3594,6 +3691,7 @@ export class MultiSessionStudio {
         let persisted: WorktreeHandoffResult;
         try {
           persisted = await persistWorktreeDeliverables({
+            verifiedBaseCommit,
             taskId: req.taskId,
             slot,
             ownerGeneration: this.processGeneration,
@@ -3613,7 +3711,7 @@ export class MultiSessionStudio {
             queued,
             queueWaitMs,
             ...(waitReason ? { waitReason } : {}),
-            replyText: `二工位成果持久交接失败，已保留现场 worktree 防止丢件：${detail}`,
+            replyText: handoffNotice(slot, persisted.error),
             failed: true,
             worktreeBranch: preparedWorktree.branch,
             preservedWorktreePath: preparedWorktree.worktreePath,
@@ -3648,7 +3746,7 @@ export class MultiSessionStudio {
               queued,
               queueWaitMs,
               ...(waitReason ? { waitReason } : {}),
-              replyText: `二工位附件/成果交接失败，已保留现场 worktree 防止丢件：${detail}`,
+              replyText: handoffNotice(slot, "attachment"),
               failed: true,
               worktreeBranch: preparedWorktree.branch,
               handoffManifestPath,
