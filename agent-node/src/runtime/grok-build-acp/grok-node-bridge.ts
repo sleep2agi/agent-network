@@ -5,6 +5,7 @@
 // spinning up the full `cli.ts` entrypoint.
 
 import { basename, dirname, join } from "node:path";
+import { projectAcpInheritedEnv } from "../acp-runner/child-env.js";
 import { isModelReasoningEffort, type ModelReasoningEffort } from "../codex-config-flags.js";
 import type { GrokCatalogProbeResult } from "./grok-catalog.js";
 import { isGrokBalanceExhaustedError, type GrokQuotaSnapshot } from "./grok-usage-quota.js";
@@ -28,7 +29,11 @@ export function resolveGrokHomeForNode(opts: {
 /**
  * Build child env pinned to THIS node's `GROK_HOME` / `GROK_AUTH_PATH` (and isolated `HOME`
  * when `grokHome` differs from the host default `~/.grok`, ensuring `grok 1.0.24` and `1.0.112`
- * both resolve the exact same per-node `auth.json` while preserving `XAI_API_KEY` if set).
+ * both resolve the exact same per-node `auth.json`).
+ *
+ * #1893 — Projects `baseEnv` through `projectAcpInheritedEnv` instead of spreading the whole
+ * host `process.env`, so ambient config secrets and proxy vars never bypass the ACP child
+ * allowlist when passed to `runGrokAcpTurn`, `probeGrokBillingStandalone`, or `grok models`.
  */
 export function buildGrokHomeEnvOverride(
   grokHome: string,
@@ -36,7 +41,7 @@ export function buildGrokHomeEnvOverride(
   hostHomeDir: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
-    ...baseEnv,
+    ...projectAcpInheritedEnv(baseEnv),
     GROK_HOME: grokHome,
     GROK_AUTH_PATH: join(grokHome, "auth.json"),
   };

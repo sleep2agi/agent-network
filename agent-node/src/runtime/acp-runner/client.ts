@@ -7,7 +7,7 @@
 import { acpFileCapabilities, acpPermissionDecision, type AcpPermissionPolicy } from "./permission-policy";
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { withWindowsChildPath } from "../../shared/windows-child-env.js";
-import { projectAcpInheritedEnv } from "../acp-runner/child-env.js";
+import { filterAcpExplicitEnv, projectAcpInheritedEnv } from "../acp-runner/child-env.js";
 import { EventEmitter } from "events";
 import { readFileSync, writeFileSync } from "fs";
 import { basename, relative, resolve } from "path";
@@ -111,7 +111,7 @@ export class GrokAcpClient extends EventEmitter {
       ? { ...(opts.env ?? {}) }
       : opts.replaceEnv === false
         ? { ...process.env, ...opts.env }
-        : { ...projectAcpInheritedEnv(process.env), ...opts.env };
+        : { ...projectAcpInheritedEnv(process.env), ...filterAcpExplicitEnv(opts.env, process.env) };
     if (opts.omitEnvKeys) {
       for (const key of opts.omitEnvKeys) delete spawnEnv[key];
     }

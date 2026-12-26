@@ -3,6 +3,8 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os";
 import { join } from "path";
 import { runGrokAcpTurn, GrokModelMismatchError } from "./runtime";
+import { buildGrokHomeEnvOverride } from "./grok-node-bridge";
+import { probeGrokBillingStandalone } from "./grok-billing-probe";
 
 describe("runGrokAcpTurn runtime evidence", () => {
   test("separates prompt submission from exact prompt-response consumption", async () => {
@@ -377,6 +379,116 @@ rl.on("line", (line) => {
       ]) {
         expect(childEnv[key]).toBeUndefined();
       }
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("production buildGrokHomeEnvOverride + raw spread opts.env + billing probe never bypass allowlist", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "grok-acp-prod-env-1893-"));
+    const customHome = join(cwd, "isolated-node");
+    const customGrokHome = join(customHome, ".grok");
+    const customXdg = join(customHome, "xdg");
+    const turnEnvFile = join(cwd, "turn-env.json");
+    const rawSpreadEnvFile = join(cwd, "raw-spread-env.json");
+    const billingEnvFile = join(cwd, "billing-env.json");
+    const saved: Record<string, string | undefined> = {};
+    const set = (key: string, value: string) => {
+      saved[key] = process.env[key];
+      process.env[key] = value;
+    };
+    const fakeBilling = join(cwd, "fake-grok-billing.js");
+    writeFileSync(fakeBilling, `#!/usr/bin/env node
+const fs = require("fs");
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+function send(payload) { process.stdout.write(JSON.stringify(payload) + "\\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    fs.writeFileSync(process.env.BILLING_ENV_FILE, JSON.stringify(process.env));
+    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+  } else if (req.method === "_x.ai/billing") {
+    send({ jsonrpc: "2.0", id: req.id, result: { used_percent: 30, reset_at: "2026-12-30T00:00:00Z" } });
+  }
+});
+`);
+    chmodSync(fakeBilling, 0o755);
+
+    try {
+      set("ANET_NODE_SECRET", "prod-node-secret-1893");
+      set("COMMHUB_TOKEN", "ntok_prod_secret_1893");
+      set("AWS_SECRET_ACCESS_KEY", "aws-prod-secret-1893");
+      set("HTTP_PROXY", "http://proxy.example.invalid:8080");
+      set("HTTPS_PROXY", "http://proxy.example.invalid:8080");
+      set("ALL_PROXY", "socks5://proxy.example.invalid:1080");
+      set("NO_PROXY", "localhost,127.0.0.1");
+      set("GROK_CODE_XAI_API_KEY", "xai-code-prod-1893");
+      set("XAI_API_KEY", "xai-ambient-prod-1893");
+      set("PATH", "/usr/local/bin:/usr/bin:/bin");
+      set("LANG", "C.UTF-8");
+
+      const fakeBinary = writeEnvFake(cwd);
+      const leakedKeys = [
+        "ANET_NODE_SECRET", "COMMHUB_TOKEN", "AWS_SECRET_ACCESS_KEY",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "XAI_API_KEY",
+      ];
+
+      // 1) Production runGrokAcpTurn shape: cli.ts builds grokTurnEnv via buildGrokHomeEnvOverride(..., process.env, homedir()).
+      const grokTurnEnv = buildGrokHomeEnvOverride(customGrokHome, process.env, "/host/home");
+      const turnRes = await runGrokAcpTurn({
+        cwd,
+        binary: fakeBinary,
+        prompt: "hi",
+        drainMs: 0,
+        env: { ...grokTurnEnv, ENV_FILE: turnEnvFile, XDG_CONFIG_HOME: customXdg },
+        managedChildEnv: { ANET_MANAGED_NODE_ID: "node_1893" },
+      });
+      expect(turnRes.sessionId).toBe("grok-env-session");
+      const childTurnEnv = JSON.parse(readFileSync(turnEnvFile, "utf8")) as Record<string, string>;
+      expect(childTurnEnv.HOME).toBe(customHome);
+      expect(childTurnEnv.GROK_HOME).toBe(customGrokHome);
+      expect(childTurnEnv.GROK_AUTH_PATH).toBe(join(customGrokHome, "auth.json"));
+      expect(childTurnEnv.XDG_CONFIG_HOME).toBe(customXdg);
+      expect(childTurnEnv.ANET_MANAGED_NODE_ID).toBe("node_1893");
+      expect(childTurnEnv.GROK_CODE_XAI_API_KEY).toBe("xai-code-prod-1893");
+      for (const key of leakedKeys) expect(childTurnEnv[key]).toBeUndefined();
+
+      // 2) Defense-in-depth: even if a caller passes raw `{ ...process.env, HOME: ... }`, runtime/client strips unallowlisted parent keys.
+      await runGrokAcpTurn({
+        cwd,
+        binary: fakeBinary,
+        prompt: "hi",
+        drainMs: 0,
+        env: { ...process.env, HOME: customHome, ENV_FILE: rawSpreadEnvFile },
+      });
+      const childSpreadEnv = JSON.parse(readFileSync(rawSpreadEnvFile, "utf8")) as Record<string, string>;
+      expect(childSpreadEnv.HOME).toBe(customHome);
+      expect(childSpreadEnv.GROK_CODE_XAI_API_KEY).toBe("xai-code-prod-1893");
+      for (const key of leakedKeys) expect(childSpreadEnv[key]).toBeUndefined();
+
+      // 3) Production billing probe shape: cli.ts passes buildGrokHomeEnvOverride(resolvedGrokHome, process.env, homedir()).
+      const billingEnv = buildGrokHomeEnvOverride(customGrokHome, process.env, "/host/home");
+      const quota = await probeGrokBillingStandalone({
+        binary: fakeBilling,
+        cwd,
+        env: { ...billingEnv, BILLING_ENV_FILE: billingEnvFile },
+        timeoutMs: 5_000,
+      });
+      expect(quota?.source).toBe("acp_billing");
+      expect(quota?.remaining_pct).toBe(70);
+      const childBillingEnv = JSON.parse(readFileSync(billingEnvFile, "utf8")) as Record<string, string>;
+      expect(childBillingEnv.HOME).toBe(customHome);
+      expect(childBillingEnv.GROK_HOME).toBe(customGrokHome);
+      expect(childBillingEnv.GROK_AUTH_PATH).toBe(join(customGrokHome, "auth.json"));
+      expect(childBillingEnv.GROK_CODE_XAI_API_KEY).toBe("xai-code-prod-1893");
+      for (const key of leakedKeys) expect(childBillingEnv[key]).toBeUndefined();
     } finally {
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[key];

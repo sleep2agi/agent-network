@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   ACP_CHILD_ENV_KEYS,
   ACP_CHILD_OVERLAY_ENV_KEYS,
+  filterAcpExplicitEnv,
   projectAcpChildEnv,
   projectAcpInheritedEnv,
 } from "./child-env";
@@ -94,5 +95,38 @@ describe("ACP child environment boundary (#1893)", () => {
       ...baseline,
       ANET_GROK_BACKEND_TOOLS_HINT: "off",
     }, baseline)).toThrow("ANET_GROK_BACKEND_TOOLS_HINT");
+  });
+
+  it("filterAcpExplicitEnv drops unallowlisted parentEnv keys spread into opts.env while keeping explicit overrides", () => {
+    const parentEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/host/home",
+      ANET_NODE_SECRET: "host-secret",
+      COMMHUB_TOKEN: "ntok_host",
+      HTTP_PROXY: "http://proxy.example.invalid:8080",
+      HTTPS_PROXY: "http://proxy.example.invalid:8080",
+      XAI_API_KEY: "xai-host",
+      GROK_CODE_XAI_API_KEY: "xai-code",
+    };
+    const filtered = filterAcpExplicitEnv(
+      {
+        ...parentEnv,
+        HOME: "/isolated/home",
+        GROK_HOME: "/isolated/home/.grok",
+        GROK_AUTH_PATH: "/isolated/home/.grok/auth.json",
+        XDG_CONFIG_HOME: "/isolated/xdg",
+        ENV_FILE: "/tmp/env.json",
+      },
+      parentEnv,
+    );
+    expect(filtered).toEqual({
+      PATH: "/usr/bin:/bin",
+      HOME: "/isolated/home",
+      GROK_HOME: "/isolated/home/.grok",
+      GROK_AUTH_PATH: "/isolated/home/.grok/auth.json",
+      GROK_CODE_XAI_API_KEY: "xai-code",
+      XDG_CONFIG_HOME: "/isolated/xdg",
+      ENV_FILE: "/tmp/env.json",
+    });
   });
 });

@@ -19,10 +19,13 @@ import {
   captureAndScrubLauncherSecretHandshake,
   computeBootShadowedKeys,
   createHotSecretController,
+  hotManagedEnvKeys,
   isHotSecretActivationSupported,
   resolveLauncherSecretHandshake,
   terminateOwnedChildProcess,
 } from './hot-secrets.js';
+import { projectAcpInheritedEnv } from './acp-runner/child-env.js';
+import { buildGrokHomeEnvOverride } from './grok-build-acp/grok-node-bridge.js';
 import { operateNodeSecrets, reconcileNodeSecrets } from './node-secrets.js';
 import { reconcileScopedSecrets } from './scoped-secrets.js';
 import { atomicWriteJson } from './config-apply.js';
@@ -834,5 +837,99 @@ describe('#5675 PR-3 daemon env immutability & secret-echo negative control', ()
       conflictErr,
     ].join('\n');
     expect(allSurfaces).not.toContain(needle);
+  });
+
+  test('#1893 cold start with initialManagedKeys (zero Hub diff) reaches first ACP turn while config-env/shadowed keys stay dropped', async () => {
+    const { dir } = makeNodeDir('rt-grok-initial-managed');
+    const customGrokHome = join(dir, 'node-home', '.grok');
+    const envFile = join(dir, 'initial-turn-env.json');
+    const fakeGrokBin = join(dir, 'fake-grok-initial.sh');
+    const fakeGrokJs = join(dir, 'fake-grok-initial.mjs');
+    writeFileSync(
+      fakeGrokJs,
+      `import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    writeFileSync(process.env.ENV_FILE, JSON.stringify(process.env));
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '1', authMethods: [{ id: 'cached_token' }] } });
+  } else if (msg.method === 'authenticate') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'grok-initial-sess' } });
+  } else if (msg.method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'grok-initial-sess', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+    );
+    writeFileSync(fakeGrokBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeGrokJs)} "$@"\n`);
+    chmodSync(fakeGrokBin, 0o755);
+
+    const saved: Record<string, string | undefined> = {};
+    const set = (key: string, value: string) => {
+      saved[key] = process.env[key];
+      process.env[key] = value;
+    };
+    const shadowedKeys = computeBootShadowedKeys({
+      initialEnvKeys: ['PATH', 'OUTER_SHADOWED_1893'],
+      configEnv: { CONFIG_ONLY_SECRET_1893: 'cfg-secret-val' },
+    });
+    const ctrl = createHotSecretController({
+      nodeDir: dir,
+      env: process.env,
+      shadowedKeys,
+      initialManagedKeys: ['INITIAL_HUB_SECRET_1893', 'CONFIG_ONLY_SECRET_1893', 'OUTER_SHADOWED_1893'],
+      hotCapable: true,
+      isBusy: () => false,
+    });
+
+    try {
+      set('INITIAL_HUB_SECRET_1893', 'hub-secret-cold-start-1893');
+      set('CONFIG_ONLY_SECRET_1893', 'cfg-secret-val');
+      set('OUTER_SHADOWED_1893', 'outer-shadowed-val');
+      set('HTTP_PROXY', 'http://proxy.example.invalid:8080');
+
+      // Zero diff: syncEnvNow/applyAfterPersist was never called, yet initial non-shadowed managed key is registered.
+      expect(hotManagedEnvKeys().has('INITIAL_HUB_SECRET_1893')).toBe(true);
+      expect(hotManagedEnvKeys().has('CONFIG_ONLY_SECRET_1893')).toBe(false);
+      expect(hotManagedEnvKeys().has('OUTER_SHADOWED_1893')).toBe(false);
+
+      const projected = projectAcpInheritedEnv(process.env);
+      expect(projected.INITIAL_HUB_SECRET_1893).toBe('hub-secret-cold-start-1893');
+      expect(projected.CONFIG_ONLY_SECRET_1893).toBeUndefined();
+      expect(projected.OUTER_SHADOWED_1893).toBeUndefined();
+      expect(projected.HTTP_PROXY).toBeUndefined();
+
+      // First ACP turn with production buildGrokHomeEnvOverride receives initial managed key and drops shadowed/config/proxy vars.
+      const grokTurnEnv = buildGrokHomeEnvOverride(customGrokHome, process.env, '/host/home');
+      const res = await runGrokAcpTurn({
+        prompt: 'first cold-start turn',
+        cwd: dir,
+        binary: fakeGrokBin,
+        env: { ...grokTurnEnv, ENV_FILE: envFile },
+        timeoutMs: 10_000,
+        handshakeTimeoutMs: 10_000,
+        drainMs: 50,
+      });
+      expect(res.replyText).toContain('ok');
+      const childEnv = JSON.parse(await Bun.file(envFile).text()) as Record<string, string>;
+      expect(childEnv.INITIAL_HUB_SECRET_1893).toBe('hub-secret-cold-start-1893');
+      expect(childEnv.CONFIG_ONLY_SECRET_1893).toBeUndefined();
+      expect(childEnv.OUTER_SHADOWED_1893).toBeUndefined();
+      expect(childEnv.HTTP_PROXY).toBeUndefined();
+    } finally {
+      ctrl.dispose();
+      expect(hotManagedEnvKeys().has('INITIAL_HUB_SECRET_1893')).toBe(false);
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });

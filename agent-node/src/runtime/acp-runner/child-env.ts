@@ -98,11 +98,33 @@ export function projectAcpChildEnv(
   return env;
 }
 
+const ACP_INHERITED_HOME_KEYS: readonly string[] = [
+  "HOME",
+  "GROK_HOME",
+  "GROK_AUTH_PATH",
+];
+
+const ACP_WINDOWS_INHERITED_HOME_KEYS: readonly string[] = [
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+];
+
 /**
- * Project `process.env` through the ACP inherited-keys list — the part of the
- * allowlist that represents "what we are allowed to inherit".  Overlay keys
- * are NOT inherited from process.env; they are only present when the node
- * injects them explicitly (managedChildEnv, hot-secret writes, opts.env).
+ * Project `parentEnv` (typically `process.env`) through the reviewed ACP
+ * inherited allowlist:
+ *   1. The shared Grok child inherited system keys (POSIX, plus Windows
+ *      system keys on `win32`);
+ *   2. Home/Grok path pointers (`HOME`, `GROK_HOME`, `GROK_AUTH_PATH`, plus
+ *      `USERPROFILE` / `HOMEDRIVE` / `HOMEPATH` on `win32`) so default-home
+ *      ACP runs locate their own auth state unless explicitly overridden;
+ *   3. The reviewed `ACP_CHILD_OVERLAY_ENV_KEYS` when present in `parentEnv`
+ *      (e.g. `GROK_CODE_XAI_API_KEY`, `ANET_GROK_*`, `ANET_MANAGED_*`);
+ *   4. Live hot-secret keys currently registered in `hotManagedEnvKeys()` so
+ *      initial and rotated Hub secrets reach ACP children without a restart.
+ *
+ * Every other key in `parentEnv` (ambient config `env` secrets, `COMMHUB_TOKEN`,
+ * `AWS_SECRET_ACCESS_KEY`, `XAI_API_KEY`, shell proxy vars, etc.) is dropped.
  */
 export function projectAcpInheritedEnv(
   parentEnv: NodeJS.ProcessEnv,
@@ -110,30 +132,66 @@ export function projectAcpInheritedEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   const inherited: readonly string[] = platform === "win32"
-    ? [...GROK_CHILD_INHERITED_ENV_KEYS, ...GROK_CHILD_WINDOWS_INHERITED_ENV_KEYS]
-    : GROK_CHILD_INHERITED_ENV_KEYS;
+    ? [
+        ...GROK_CHILD_INHERITED_ENV_KEYS,
+        ...GROK_CHILD_WINDOWS_INHERITED_ENV_KEYS,
+        ...ACP_INHERITED_HOME_KEYS,
+        ...ACP_WINDOWS_INHERITED_HOME_KEYS,
+      ]
+    : [...GROK_CHILD_INHERITED_ENV_KEYS, ...ACP_INHERITED_HOME_KEYS];
   for (const key of inherited) {
     const value = parentEnv[key];
     if (value !== undefined && value !== "") env[key] = value;
   }
-  // Overlay keys are also inherited from process.env when present: the
-  // hot-secret controller writes GROK_CODE_XAI_API_KEY (and similar) directly
-  // to process.env, and the ACP runtime reads ANET_GROK_BACKEND_TOOLS_HINT /
-  // ANET_GROK_TUI_FALLBACK from childEnv.  Without this, a rotated hot secret
-  // would never reach the ACP child.
+  // Inherit reviewed ACP overlay keys when present in `parentEnv` (e.g.
+  // `GROK_CODE_XAI_API_KEY` written by the hot-secret controller, and
+  // `ANET_GROK_BACKEND_TOOLS_HINT` / `ANET_GROK_TUI_FALLBACK` read from
+  // `childEnv` by the ACP runtime).
   for (const key of ACP_CHILD_OVERLAY_ENV_KEYS) {
     const value = parentEnv[key];
     if (value !== undefined && value !== "") env[key] = value;
   }
-  // Hot-secret keys managed by a live controller are also inherited: they are
-  // written to process.env on rotation and must reach the next ACP child
-  // without a node restart.  The registry holds key NAMES only, never values.
+  // Inherit live hot-secret keys managed by any active controller (both
+  // `initialManagedKeys` at cold start and keys applied on rotation). The
+  // registry holds key names only, never values.
   for (const key of hotManagedEnvKeys()) {
     if (ACP_CHILD_OVERLAY_ENV_KEYS.includes(key)) continue;
     const value = parentEnv[key];
     if (value !== undefined && value !== "") env[key] = value;
   }
   return env;
+}
+
+/**
+ * Filter caller-supplied `opts.env` before merging onto `projectAcpInheritedEnv`.
+ *
+ * #1893 defense-in-depth: if a caller spreads `process.env` into `opts.env`
+ * (e.g. `{ ...process.env, HOME: ... }`), any unallowlisted key whose value
+ * matches `parentEnv` verbatim (not in `ACP_CHILD_ENV_KEYS` and not in
+ * `hotManagedEnvKeys()`) is dropped instead of bypassing the allowlist.
+ * Explicit caller overrides (allowlisted keys, hot-managed keys, isolated
+ * `HOME`/`XDG_CONFIG_HOME`, or test/controlled keys absent from `parentEnv`)
+ * survive intact.
+ */
+export function filterAcpExplicitEnv(
+  optsEnv: NodeJS.ProcessEnv | undefined,
+  parentEnv: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (!optsEnv) return {};
+  const hotKeys = hotManagedEnvKeys();
+  const filtered: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(optsEnv)) {
+    if (value === undefined) continue;
+    if (ACP_CHILD_ENV_KEYS.has(key) || hotKeys.has(key)) {
+      filtered[key] = value;
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(parentEnv, key) && parentEnv[key] === value) {
+      continue;
+    }
+    filtered[key] = value;
+  }
+  return filtered;
 }
 
 // Re-export for test ergonomics.

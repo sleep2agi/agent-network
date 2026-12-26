@@ -32,7 +32,7 @@ import {
   capacityRetryDecision,
   pauseForCapacityRetry,
 } from "../capacity-retry";
-import { projectAcpInheritedEnv } from "../acp-runner/child-env";
+import { filterAcpExplicitEnv, projectAcpInheritedEnv } from "../acp-runner/child-env";
 
 // #204 — ACP `session/new` / `session/load` accepts an mcpServers list. Empty
 // list lets Grok CLI fall back to reading `<cwd>/.mcp.json`, which is the
@@ -485,7 +485,7 @@ async function runGrokAcpTurnCore(
     ? { ...(opts.env ?? {}), ...(opts.managedChildEnv ?? {}) }
     : {
         ...projectAcpInheritedEnv(process.env),
-        ...opts.env,
+        ...filterAcpExplicitEnv(opts.env, process.env),
         ...(opts.managedChildEnv ?? {}),
       };
   // #6005 — A warm ACP child serves multiple tasks; never bake a per-turn volatile key

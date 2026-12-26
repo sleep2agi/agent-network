@@ -87,16 +87,46 @@ describe("#6174 / #6175 grok-node-bridge snapshot, quota honesty, env isolation 
     expect(resolveGrokHomeForNode({ envGrokHome: "/tmp/env-grok", homeDir: "/home/user" })).toBe("/tmp/env-grok");
     expect(resolveGrokHomeForNode({ homeDir: "/home/user" })).toBe("/home/user/.grok");
 
-    const defaultEnv = buildGrokHomeEnvOverride("/home/user/.grok", { HOME: "/home/user", XAI_API_KEY: "xai-key" }, "/home/user");
+    const defaultEnv = buildGrokHomeEnvOverride(
+      "/home/user/.grok",
+      {
+        PATH: "/usr/bin:/bin",
+        HOME: "/home/user",
+        GROK_CODE_XAI_API_KEY: "xai-code-key",
+        XAI_API_KEY: "xai-ambient-secret",
+        ANET_NODE_SECRET: "node-secret",
+        COMMHUB_TOKEN: "ntok_secret",
+        HTTP_PROXY: "http://proxy.example.invalid:8080",
+        HTTPS_PROXY: "http://proxy.example.invalid:8080",
+      },
+      "/home/user",
+    );
     expect(defaultEnv.HOME).toBe("/home/user");
+    expect(defaultEnv.PATH).toBe("/usr/bin:/bin");
     expect(defaultEnv.GROK_HOME).toBe("/home/user/.grok");
     expect(defaultEnv.GROK_AUTH_PATH).toBe("/home/user/.grok/auth.json");
-    expect(defaultEnv.XAI_API_KEY).toBe("xai-key");
+    expect(defaultEnv.GROK_CODE_XAI_API_KEY).toBe("xai-code-key");
+    expect(defaultEnv.XAI_API_KEY).toBeUndefined();
+    expect(defaultEnv.ANET_NODE_SECRET).toBeUndefined();
+    expect(defaultEnv.COMMHUB_TOKEN).toBeUndefined();
+    expect(defaultEnv.HTTP_PROXY).toBeUndefined();
+    expect(defaultEnv.HTTPS_PROXY).toBeUndefined();
 
-    const customDot = buildGrokHomeEnvOverride("/tmp/node-a/.grok", { HOME: "/home/user" }, "/home/user");
+    const customDot = buildGrokHomeEnvOverride(
+      "/tmp/node-a/.grok",
+      {
+        PATH: "/usr/bin:/bin",
+        HOME: "/home/user",
+        ANET_NODE_SECRET: "node-secret",
+        HTTP_PROXY: "http://proxy.example.invalid:8080",
+      },
+      "/home/user",
+    );
     expect(customDot.HOME).toBe("/tmp/node-a");
     expect(customDot.GROK_HOME).toBe("/tmp/node-a/.grok");
     expect(customDot.GROK_AUTH_PATH).toBe("/tmp/node-a/.grok/auth.json");
+    expect(customDot.ANET_NODE_SECRET).toBeUndefined();
+    expect(customDot.HTTP_PROXY).toBeUndefined();
 
     const customFlat = buildGrokHomeEnvOverride("/tmp/node-b-grok", { HOME: "/home/user" }, "/home/user");
     expect(customFlat.HOME).toBe("/tmp/node-b-grok");
