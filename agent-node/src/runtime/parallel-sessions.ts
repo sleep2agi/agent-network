@@ -1,3 +1,6 @@
+import type { ThreadEvent } from "@openai/codex-sdk";
+import type { TaskRuntimeEvidenceReporter } from "../task-runtime-evidence";
+import { summarizeCodexEventForRemoteStage } from "../task-remote-stage";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import type { MultiSessionStudio, MultiSessionStudioConfig } from "./multi-session-studio";
@@ -51,4 +54,30 @@ export function sessionTarget(text: string, hasAttachments: boolean, delivery?: 
   // Local IPC, goal and IM calls have no Hub delivery for independent staging/ACK.
   const primary = !!delivery && (!delivery.inboxId || !delivery.receiptExpected);
   return { primaryOnly: primary || hasAttachments || main.test(text), text: text.replace(main, "") };
+}
+
+/** Keep secondary events off the primary stream. A thread handshake alone is not execution. */
+export async function collectWorkerTurn(
+  events: AsyncIterable<ThreadEvent>,
+  evidence?: Pick<TaskRuntimeEvidenceReporter, "submitted" | "consumed" | "reportStage">,
+) {
+  evidence?.submitted();
+  let started = false;
+  let finalResponse = "";
+  let usage: Extract<ThreadEvent, { type: "turn.completed" }>["usage"] | null = null;
+  for await (const event of events) {
+    if (event.type === "turn.failed") throw new Error(event.error.message);
+    if (event.type === "thread.started" || event.type === "error") continue;
+    if (!started) {
+      started = true;
+      evidence?.consumed();
+    }
+    if (evidence?.reportStage) {
+      const update = summarizeCodexEventForRemoteStage(event);
+      if (update) evidence.reportStage(update);
+    }
+    if (event.type === "item.completed" && event.item.type === "agent_message") finalResponse = event.item.text;
+    if (event.type === "turn.completed") usage = event.usage;
+  }
+  return { finalResponse, usage };
 }

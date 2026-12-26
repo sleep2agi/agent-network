@@ -42,6 +42,7 @@ import {
   sanitizeRemoteStageDetail,
   type RemoteTaskStageUpdate,
 } from "../task-remote-stage";
+import type { TaskRuntimeEvidenceReporter } from "../task-runtime-evidence";
 import type { AcpPermissionPolicy } from "./acp-runner/permission-policy";
 import { cancelActiveAcpTurn, getActiveAcpTurn } from "./acp-runner/active-turn";
 import { daemonHome, type WorkdirEnv } from "./child-workdir";
@@ -1956,6 +1957,8 @@ export type OwnerSteerResult =
     };
 
 export interface WorkerExecutionInput {
+  /** Per delivery. Never shared with the verifier or another slot. */
+  workerEvidence?: TaskRuntimeEvidenceReporter;
   taskId: string;
   inboxId?: string;
   deliveryId: string;
@@ -2007,6 +2010,8 @@ export interface StudioVerificationReport {
 }
 
 export interface StudioTaskRequest {
+  /** Per delivery. Never shared with the verifier or another slot. */
+  workerEvidence?: TaskRuntimeEvidenceReporter;
   /** Attachments / explicit /main requests stay on the persistent session even after queuing. */
   primaryOnly?: boolean;
   taskId: string;
@@ -2814,7 +2819,7 @@ export class MultiSessionStudio {
               assignedBranch: steerBranch,
             });
             renderedBytes = rendered.byteLength;
-            req.onStage?.({ stage: "thinking", detail: "lane=owner_priority · slot=1 · steer" });
+            req.onStage?.({ stage: "thinking", detail: "主会话正在处理追问" });
 
             const res = await this.opts.steerActivePrimary({
               taskId: req.taskId,
@@ -2977,7 +2982,7 @@ export class MultiSessionStudio {
     req: StudioTaskRequest,
     targetId: string,
   ): Promise<StudioTaskOutcome> {
-    req.onStage?.({ stage: "responding", detail: "lane=readonly_fast · progress_query" });
+    req.onStage?.({ stage: "responding", detail: "正在汇总任务进度" });
     const queryRow = await this.opts.lookupHubTask!(req.taskId);
     const replyText = await readProgress({
       network: this.opts.networkId!(),
@@ -3012,7 +3017,7 @@ export class MultiSessionStudio {
       };
     }
     const ledger = this.recordLedgerRender({ role: "readonly_consult" });
-    req.onStage?.({ stage: "thinking", detail: `lane=readonly_fast · slot=${slot} · 90s_consult` });
+    req.onStage?.({ stage: "thinking", detail: `只读会话 ${slot} 正在查阅资料` });
 
     // P0-5: ALWAYS run read-only consult on a credential-free non-git read-only snapshot,
     // so integrity checking NEVER skips even when Slot 1 is busy mutating `sourceDir`!
@@ -3455,13 +3460,13 @@ export class MultiSessionStudio {
 
       req.onStage?.({
         stage: "starting",
-        detail: `lane=${lane} · slot=${slot}${useEphemeralWorktree ? " · worktree" : ""}`,
+        detail: slot === 1 ? "正在准备主会话" : `正在准备副会话 ${slot}`,
       });
 
       const runWorker = slot === 1 ? this.opts.runPrimaryWorker : this.opts.runEphemeralWorker;
       let workerRes: WorkerExecutionResult;
       const runWithPrimaryBinding = async (input: WorkerExecutionInput): Promise<WorkerExecutionResult> => {
-        if (slot !== 1) return runWorker(input);
+        if (slot !== 1) return runWorker({ ...input, workerEvidence: req.workerEvidence });
         const bindPrimary = (info: { sessionId?: string }) => {
           this.activePrimarySteerTarget = {
             taskId: req.taskId,
@@ -3767,7 +3772,7 @@ export class MultiSessionStudio {
       this.ledger.updateSubphase(slot, "verifying");
       req.onStage?.({
         stage: "responding",
-        detail: `verifying · slot=${slot} · round=${round}`,
+        detail: `正在进行第 ${round} 轮检查`,
       });
 
       const preEvidence = await captureWorktreeEvidence(workDir, baseCommit, this.opts.knownSecrets);
@@ -3950,7 +3955,7 @@ export class MultiSessionStudio {
       this.ledger.updateSubphase(slot, "repairing");
       req.onStage?.({
         stage: "tool",
-        detail: `repairing · slot=${slot} · issues=${issues.length}`,
+        detail: `正在修改检查发现的 ${issues.length} 项问题`,
       });
 
       const repairLedger = this.recordLedgerRender({
@@ -4090,7 +4095,7 @@ export class MultiSessionStudio {
       queueWatch?.entered();
       req.onStage?.({
         stage: "starting",
-        detail: `queued · reason=${waitReason}${conflictingSlot ? ` · lock_slot=${conflictingSlot}` : ""}`,
+        detail: waitReason === "scope_conflict" ? "正在等相关文件释放" : "正在等空闲会话",
       });
 
       entry.timeoutTimer = setTimeout(() => {

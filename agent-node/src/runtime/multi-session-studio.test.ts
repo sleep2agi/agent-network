@@ -4632,9 +4632,34 @@ describe("#6507 Round-6 (#90826) Consecutive Owner Follow-Ups F+G Exclusive Succ
 });
 
 import { buildConfigSnapshot, computeApplyMode, mergePatch, mergeParallelRestart, validateLocalPatch } from "./config-apply";
-import { isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./parallel-sessions";
+import { collectWorkerTurn, isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./parallel-sessions";
 
 describe("#6817 User-controlled parallel sessions", () => {
+  test("Codex secondary only confirms a real turn, exactly once, and retains the final answer and usage", async () => {
+    const steps: string[] = [];
+    const evidence = { submitted: () => steps.push("submitted"), consumed: () => steps.push("consumed") };
+    const usage = { input_tokens: 100, cached_input_tokens: 25, output_tokens: 40, reasoning_output_tokens: 10 };
+    async function* turn(fail: boolean): AsyncGenerator<import("@openai/codex-sdk").ThreadEvent> {
+      yield { type: "thread.started", thread_id: "secondary" };
+      expect(steps).toEqual(["submitted"]);
+      if (fail) {
+        yield { type: "turn.failed", error: { message: "not ready" } };
+        return;
+      }
+      yield { type: "turn.started" };
+      expect(steps).toEqual(["submitted", "consumed"]);
+      for (const text of ["partial", "final"]) {
+        yield { type: "item.completed", item: { id: text, type: "agent_message", text } };
+      }
+      yield { type: "turn.completed", usage };
+    }
+    await expect(collectWorkerTurn(turn(true), evidence)).rejects.toThrow("not ready");
+    expect(steps).toEqual(["submitted"]);
+    steps.length = 0;
+    expect(await collectWorkerTurn(turn(false), evidence)).toEqual({ finalResponse: "final", usage });
+    expect(steps).toEqual(["submitted", "consumed"]);
+  });
+
   test("remote controls are bounded and keep local verifier policy private and intact", () => {
     for (const maxWriteWorkers of [2, 3, 4]) {
       const setting = { enabled: true, maxWriteWorkers };
@@ -4694,9 +4719,12 @@ describe("#6817 User-controlled parallel sessions", () => {
     const paths = new Set<string>();
     const observed: string[] = [];
     const injected: string[] = [];
+    const startedBy: string[] = [];
+    const stages: string[] = [];
     const config = resolveMultiSessionConfig({ experimentalMultiSession: { enabled: true, maxWriteWorkers: n } });
     const worker = async (i: import("./multi-session-studio").WorkerExecutionInput) => {
       observed.push(i.taskId);
+      i.workerEvidence?.consumed();
       paths.add(i.workDir);
       injected.push(i.ledger.text);
       i.onPrimaryTurnBound?.({ sessionId: "private-main" });
@@ -4717,6 +4745,8 @@ describe("#6817 User-controlled parallel sessions", () => {
       },
     });
     const submit = (taskId: string, text = "independent", primaryOnly = false) => studio.dispatch({
+      workerEvidence: { submitted() {}, activity() {}, consumed: () => { startedBy.push(taskId); } },
+      onStage: update => { stages.push(update.detail || ""); },
       taskId, text, primaryOnly, from: "admin", authenticatedNodeOwner: true, inboxId: "i-" + taskId,
     });
     const a = submit("primary", "personal-message-A");
@@ -4730,6 +4760,8 @@ describe("#6817 User-controlled parallel sessions", () => {
     expect(snap.slots.every(s => /^[a-f0-9]{16}$/.test(s.task_ref))).toBe(true);
     expect(snap.slots.map(({ slot, phase }) => ({ slot, phase }))).toEqual(held.map((_, i) => ({ slot: i + 1, phase: "running" })));
     expect(snap.waiting).toBe(2);
+    expect(startedBy.sort()).toEqual(parallel.map((_, i) => "other-" + i));
+    expect(stages.join(" ")).not.toMatch(/lane=|slot=|reason=/);
     expect(JSON.stringify(snap)).not.toMatch(/private-|independent|other-|admin|\/tmp\//);
     expect(observed.length).toBe(n);
     held.slice(1).forEach(d => d.resolve());

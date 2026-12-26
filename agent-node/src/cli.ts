@@ -448,7 +448,7 @@ import {
   type MultiSessionStudioConfig,
   type StartGrantBinding,
 } from "./runtime/multi-session-studio";
-import { isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./runtime/parallel-sessions";
+import { collectWorkerTurn, isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./runtime/parallel-sessions";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -9011,6 +9011,7 @@ function scheduleStudioStatus() {
 
 /** Extra slots never join the primary session manager or mutate its persisted ID / usage. */
 async function runCodexWorktreeTurn(input: {
+  workerEvidence?: TaskRuntimeEvidenceReporter;
   prompt: string; taskId: string; cwd: string; from: string; signal?: AbortSignal;
 }): Promise<{ replyText: string; sessionId: string }> {
   const { cwd, signal, taskId } = input;
@@ -9030,7 +9031,10 @@ async function runCodexWorktreeTurn(input: {
     });
     const outcome = await withTimeout(async (timeoutSignal) => {
       try {
-        return await thread.run(prompt, { signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal });
+        const { events } = await thread.runStreamed(prompt, {
+          signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+        });
+        return await collectWorkerTurn(events, input.workerEvidence);
       } catch (error) {
         signal?.throwIfAborted();
         throw error;
@@ -9078,6 +9082,13 @@ async function runCodexWorktreeTurn(input: {
     }
     const result = await codexAppServerThink(session, {
       taskId, from: input.from, text: prompt, terminalReply: true, workerSignal: signal, log,
+      onSubmitted: () => input.workerEvidence?.submitted(),
+      onConsumed: ev => input.workerEvidence?.consumed({ threadId: sessionId, turnId: ev.turnId }),
+      onActivity: ev => input.workerEvidence?.activity({ taskId, threadId: sessionId, turnId: ev.turnId }),
+      onLiveEvent: ev => {
+        const update = summarizeLiveStreamEventForRemoteStage(ev);
+        if (update) input.workerEvidence?.reportStage?.(update);
+      },
     });
     const delta = usage && createCodexUsageDeltaTracker().consume(sessionId, usage);
     if (delta) reportTokenUsage(model || MODEL, delta.inputTokens, delta.outputTokens, {
@@ -9093,6 +9104,7 @@ async function runCodexWorktreeTurn(input: {
 }
 
 async function runIsolatedStudioShortSession(opts: {
+  workerEvidence?: TaskRuntimeEvidenceReporter;
   prompt: string;
   from: string;
   cwd: string;
@@ -9140,6 +9152,8 @@ async function runIsolatedStudioShortSession(opts: {
 
   let workerSessionId: string | null = null;
   const accountTurn = {
+    onSubmitted: opts.workerEvidence?.submitted,
+    onConsumed: opts.workerEvidence?.consumed,
     onSession: (id: string) => { workerSessionId = id; },
     onUsage: (usage: GrokTurnUsageResult) => reportAcpTurnUsage(usage, opts.taskId, workerSessionId),
   };
@@ -9385,6 +9399,7 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
       const composed = `${input.ledger.text}\n\n${input.prompt}${repairBlock}`;
       return await runIsolatedStudioShortSession({
         prompt: composed,
+        workerEvidence: input.workerEvidence,
         from: input.from,
         cwd: input.workDir,
         taskId: input.taskId,
@@ -9562,6 +9577,7 @@ function think(
         taskId: studioTaskId,
         inboxId,
         deliveryToken: studioDeliveryToken,
+        workerEvidence: evidence,
         from,
         text: task,
         primaryOnly: !inboxId || !!studioContext?.primaryOnly || Boolean(images?.length),

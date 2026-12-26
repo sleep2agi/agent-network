@@ -5086,6 +5086,7 @@
   "agent-node/src/runtime/multi-session-studio.test.ts::#6507 SideThreadService short-session adapter & 8-way concurrent benchmark::replays 8-way workload with verified owner steer, read-only snapshot consult, Slot 2 worktree + durable handoff + Verifier catch+repair, <2KB ledger, and 0 residue": 1,
   "agent-node/src/runtime/multi-session-studio.test.ts::#6507 flags.experimentalMultiSession contract::defaults strictly to disabled with maxWriteWorkers=2, enableVerifierGate=false, maxLedgerBytes=2048": 1,
   "agent-node/src/runtime/multi-session-studio.test.ts::#6507 flags.experimentalMultiSession contract::parses both boolean and object shapes while hard-capping maxLedgerBytes at 2048": 1,
+  "agent-node/src/runtime/multi-session-studio.test.ts::#6817 User-controlled parallel sessions::Codex secondary only confirms a real turn, exactly once, and retains the final answer and usage": 1,
   "agent-node/src/runtime/multi-session-studio.test.ts::#6817 User-controlled parallel sessions::remote controls are bounded and keep local verifier policy private and intact": 1,
   "agent-node/src/runtime/no-inlined-dirname.test.ts::agent-node/src 里不许把 __dirname 当路径用（#1433）::判据反控:作为 ?? 的兜底、或只在注释里提到,都判 true": 1,
   "agent-node/src/runtime/no-inlined-dirname.test.ts::agent-node/src 里不许把 __dirname 当路径用（#1433）::判据正控:一个真会中招的写法要判 false": 1,
@@ -16101,6 +16102,7 @@
   "agent-node/src/runtime/multi-session-studio.test.ts::#6507 SideThreadService short-session adapter & 8-way concurrent benchmark::replays 8-way workload with verified owner steer, read-only snapshot consult, Slot 2 worktree + durable handoff + Verifier catch+repair, <2KB ledger, and 0 residue",
   "agent-node/src/runtime/multi-session-studio.test.ts::#6507 flags.experimentalMultiSession contract::defaults strictly to disabled with maxWriteWorkers=2, enableVerifierGate=false, maxLedgerBytes=2048",
   "agent-node/src/runtime/multi-session-studio.test.ts::#6507 flags.experimentalMultiSession contract::parses both boolean and object shapes while hard-capping maxLedgerBytes at 2048",
+  "agent-node/src/runtime/multi-session-studio.test.ts::#6817 User-controlled parallel sessions::Codex secondary only confirms a real turn, exactly once, and retains the final answer and usage",
   "agent-node/src/runtime/multi-session-studio.test.ts::#6817 User-controlled parallel sessions::remote controls are bounded and keep local verifier policy private and intact",
   "agent-node/src/runtime/no-inlined-dirname.test.ts::agent-node/src 里不许把 __dirname 当路径用（#1433）::判据反控:作为 ?? 的兜底、或只在注释里提到,都判 true",
   "agent-node/src/runtime/no-inlined-dirname.test.ts::agent-node/src 里不许把 __dirname 当路径用（#1433）::判据正控:一个真会中招的写法要判 false",
@@ -22030,7 +22032,7 @@
  ],
  "source": {
   "command": "python3 scripts/check-test-inventory.py --update",
-  "commit": "4edfa099ee9839eb8b0145eaf781ace56c5ed888",
+  "commit": "20cfa03b0c7472464071d81fa495ce63a4e65b75",
   "definition_sha256": "fba92c28f0e169b361a6d87e0988b95e2fea2e395e4759d3b5a3760b9dccc753",
   "predicate": "server/**/*.test.ts 里 test/it 的字面量名字（多重集）+ describe 内 dynamic 上限"
  }
