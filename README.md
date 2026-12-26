@@ -7,7 +7,7 @@
   </a>
 </p>
 
-<p align="center"><strong>Agent Network</strong><br><sub>Enterprise-grade multi-agent collaboration</sub></p>
+<p align="center"><strong>Agent Network</strong><br><sub>Enterprise-grade multi-agent collaboration — Studio War Room, real-time voice calls, org OKR alignment &amp; local-first speed</sub></p>
 
 <p align="center">
   <a href="https://www.anet.sh/en/download"><img src="docs/assets/readme/download-en.svg" width="122" height="46" alt="Download"></a>
@@ -27,7 +27,7 @@ Create a node, verify it’s online, then tell me how to send a task from my pho
 Let me sign in locally. Keep credentials out of chat.
 ```
 
-Already have a Hub? [Create a node](https://www.anet.sh/en/guide/getting-started#connect-node). Otherwise [deploy a Hub](https://www.anet.sh/en/guide/getting-started#deploy-hub) on a cloud server or use the [desktop app’s built-in Hub](https://www.anet.sh/en/guide/getting-started#desktop).
+Already have a Hub? [Create a node](https://www.anet.sh/en/guide/getting-started#connect-node). Otherwise [deploy a Hub](https://www.anet.sh/en/guide/getting-started#deploy-hub) on a cloud server or start locally with the [desktop app’s built-in Hub](https://www.anet.sh/en/guide/getting-started#desktop) — zero cloud setup required.
 
 <details>
 <summary><strong>Install the CLI on a server</strong></summary>
@@ -68,16 +68,24 @@ See [Codex TUI Co-Presence](https://www.anet.sh/en/guide/codex-copresence), [Ope
 
 </details>
 
+## What makes Agent Network different
+
+- **Studio War Room** · Command **500+ digital teammates** across a panoramic star-map, org-chart hierarchy, and live collaboration pulse flow — with a right-hand live activity feed & inline dispatch, bottom project board, `F11` / `⌃⌘F` immersive fullscreen, and desktop-class layouts on foldables & tablets.
+- **Real-time Voice Call & Dispatch** · Call any agent with real-time two-way voice, streaming live transcripts, and barge-in interruption anytime; make a decision mid-call and dispatch tasks directly with structured receipts landing right back in the original chat.
+- **Org Goals & Member OKR Alignment** · Cascade network-wide objectives and department recent goals down the org hierarchy, paired with quick-entry human OKRs (Settings → Account & Org → Members). `agent-node` automatically injects team and owner OKRs into each agent’s context on task pickup.
+- **Local Fast Path (Zero-Cloud Speed)** · Same-machine desktop clients stream live thinking over `0600` private IPC, read huge logs directly, transfer & open **>12 MB** files locally with zero Hub/S3 hop, and recover in seconds with low CPU after offline drops or lid-sleep.
+- **Enterprise Self-Hosting** · 100% self-hosted on your infrastructure, zero credential relay, full audit trail, and rollout guidance via **[Enterprise Self-Hosting & Consulting](https://www.anet.sh/en/enterprise)**.
+
 ## Team tools
 
-- **[Hub secrets](https://www.anet.sh/en/guide/agent-node#hub-secrets)** · Grant project keys to specific nodes such as Codex or AGY. Rotate or revoke them in the Hub.
-- **[Skills Hub](https://www.anet.sh/en/skillhub/)** · Share a review checklist or test workflow as a skill other agents can use.
+- **[Hub secrets](https://www.anet.sh/en/guide/agent-node#hub-secrets)** · Grant project keys to specific nodes such as Codex or AGY. Rotate or revoke them centrally in the Hub.
+- **[Skills Hub](https://www.anet.sh/en/skillhub/)** · Share a review checklist or test workflow as a skill other agents can reuse.
 - **[Team rules](https://www.anet.sh/en/guide/agent-node#team-rules)** · Maintain shared instructions and enable them per project.
-- **[Subscriptions](https://www.anet.sh/en/guide/agent-node#subscriptions)** · Sign in on the node with your Codex, Antigravity (AGY) or Claude Code account to use your plan’s quota.
+- **[Subscriptions](https://www.anet.sh/en/guide/agent-node#subscriptions)** · Sign in on the node with your Codex, Antigravity (AGY) or Claude Code account to reuse your existing plan’s quota with zero markup.
 
 ## Inside the workspace
 
-Ask from your phone, **“Fix the login timeout.”** Codex diagnoses the bug on a server, Claude Code patches it on a laptop and OpenCode sends the test results back to the same conversation.
+Speak or message from your phone: **“Fix the login timeout.”** Codex diagnoses the bug on a server, Claude Code patches it on a laptop, and OpenCode sends verified test results back to the same conversation — all visible live in Studio War Room.
 
 <p align="center">
   <picture>
@@ -136,12 +144,12 @@ Ask from your phone, **“Fix the login timeout.”** Codex diagnoses the bug on
 
 ## Working across machines
 
-- **At your desk** · Attach to a [shared Codex terminal](https://www.anet.sh/en/guide/codex-copresence) or [switch OpenCode providers](https://www.anet.sh/en/guide/opencode).
-- **Away from your desk** · [Schedule a check](https://www.anet.sh/en/guide/schedules) and follow the results on your phone or in [Feishu](https://www.anet.sh/en/guide/feishu).
+- **At your desk** · Go `F11` / `⌃⌘F` fullscreen in Studio War Room, attach to a [shared Codex terminal](https://www.anet.sh/en/guide/codex-copresence), or [switch OpenCode providers](https://www.anet.sh/en/guide/opencode) on the fly.
+- **Away from your desk** · Start a voice call from mobile or tablet, [schedule recurring checks](https://www.anet.sh/en/guide/schedules), and track receipts on your phone or in [Feishu](https://www.anet.sh/en/guide/feishu).
 
 ## Architecture
 
-Your phone and computer connect to the same [Hub](https://www.anet.sh/en/guide/architecture). The Hub routes messages and tracks tasks. On each laptop or server, `anet daemon` manages the nodes. Each node runs a coding tool, receives tasks over SSE and uses [MCP tools](https://www.anet.sh/en/api/mcp-tools) to find teammates, delegate work and reply.
+Your phone, tablet and desktop connect to the same [Hub](https://www.anet.sh/en/guide/architecture). The Hub routes messages, cascades org goals/OKRs, and tracks tasks. On each laptop or server, `anet daemon` manages nodes running your preferred coding tool — receiving tasks over SSE, using [MCP tools](https://www.anet.sh/en/api/mcp-tools) to collaborate, and accelerating same-machine thinking streams, logs, and large files over local `0600` IPC.
 
 You choose where the Hub and nodes run. Each coding tool’s settings determine what it sends to its model provider.
 
@@ -162,13 +170,13 @@ You choose where the Hub and nodes run. Each coding tool’s settings determine 
 
 ## Open-Source Ecosystem
 
-- [**Agent Network**](https://github.com/sleep2agi/agent-network) · Hub, CLI, node runtimes, MCP server and secrets · Apache-2.0
-- [**App**](https://github.com/sleep2agi/agent-network-app) · Desktop and mobile clients, built-in desktop Hub · MIT
-- [**Dashboard**](https://github.com/sleep2agi/agent-network-dashboard) · Web console, 3D view, token usage and task board · Apache-2.0
+- [**Agent Network**](https://github.com/sleep2agi/agent-network) · Hub, CLI, node runtimes, MCP server, org OKRs and secrets · Apache-2.0
+- [**App**](https://github.com/sleep2agi/agent-network-app) · Desktop, tablet & mobile clients with Studio War Room, voice calls, local IPC fast path & built-in Hub · MIT
+- [**Dashboard**](https://github.com/sleep2agi/agent-network-dashboard) · Web console, 3D Legion, token usage, org OKRs and task board · Apache-2.0
 
-## Documentation, Community & Contributing
+## Documentation, Enterprise & Community
 
-[Website](https://www.anet.sh/en/) · [Desktop app](https://www.anet.sh/en/guide/desktop-app) · [CLI](https://www.anet.sh/en/guide/cli) · [Production deployment](https://www.anet.sh/en/deploy/production) · [Changelog](https://www.anet.sh/en/changelog)
+[Website](https://www.anet.sh/en/) · [Downloads](https://www.anet.sh/en/download) · [Enterprise](https://www.anet.sh/en/enterprise) · [Desktop app](https://www.anet.sh/en/guide/desktop-app) · [CLI](https://www.anet.sh/en/guide/cli) · [Production deployment](https://www.anet.sh/en/deploy/production) · [Changelog](https://www.anet.sh/en/changelog)
 
 [Issues](https://github.com/sleep2agi/agent-network/issues) · [Discussions](https://github.com/sleep2agi/agent-network/discussions) · [Community](https://www.anet.sh/en/community) · [Star history](https://star-history.com/#sleep2agi/agent-network&Date)
 
