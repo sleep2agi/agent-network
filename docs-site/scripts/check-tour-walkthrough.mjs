@@ -100,7 +100,15 @@ try {
       locale: sc.route.startsWith('/en') ? 'en-US' : 'zh-CN',
     })
     const page = await ctx.newPage()
+    page.setDefaultTimeout(6000)
     const consoleErrors = []
+    const unexpected = []
+    page.on('request', req => {
+      const url = new URL(req.url())
+      if (req.method() !== 'GET' || (url.pathname.startsWith('/api/') && url.pathname !== '/api/desktop-downloads')
+        || (url.protocol.startsWith('http') && url.origin !== ORIGIN)) unexpected.push(req.resourceType())
+    })
+    page.on('websocket', () => unexpected.push('ws'))
     page.on('console', (msg) => {
       if (msg.type() === 'error') consoleErrors.push(msg.text())
     })
@@ -110,7 +118,7 @@ try {
     if (!resp || !resp.ok()) throw new Error(`${sc.name}: HTTP ${resp?.status()}`)
 
     const target = name => page.locator(`[data-tour-target="${name}"]`)
-    // A centered example moves when the online-only shortcut appears. Check the final ring, too.
+    // Check the guide against the real target after layout and the transition settle.
     const expectRing = async name => {
       await page.waitForFunction(key => {
         const button = document.querySelector('[data-tour-target="' + key + '"].is-hotspot')
@@ -124,7 +132,7 @@ try {
     }
     const shot = async (label, selector = '.stage-outer') => {
       const metrics = await page.evaluate(() => {
-        const zones = document.querySelectorAll('.stage-outer, .guide-bar, .modal-card, .modal-head, .role-option, .chat-stream, .composer, .starter-help, .convert-panel, .os-switcher')
+        const zones = document.querySelectorAll('.stage-outer, .guide-bar, .create-pane, .create-form, .menu-card, .roster, .chat-stream, .composer, .starter-help, .convert-panel, .os-switcher')
         return [document.documentElement, ...zones].filter(e => e.scrollWidth > e.clientWidth + 1).map(e => e.className || 'document')
       })
       assert.deepEqual(metrics, [], `${sc.name} [${label}] overflow in ${metrics.join(', ')}`)
@@ -137,15 +145,94 @@ try {
     }
     await shot('initial', null)
 
-    // Act 1. The preset is bundled, not a global Hub credential.
+    const zh = sc.route === '/tour'
+    const name = target('node-name')
+    const input = target('composer')
+    const send = target('send-task')
+    const next = page.locator('.guide-bar .is-primary')
+    const alias = zh ? '发布助手' : 'LaunchAssistant'
+    const row = agent => page.locator('[data-agent="' + agent + '"]')
+    const replies = page.locator('.agent-text')
+    const prompts = page.locator('.user-bubble p')
+    const openList = async () => { if (sc.mobile) await target('back-list').click() }
+    const waitForStage = stage => page.locator('[data-waiting="' + stage + '"]').first().waitFor()
+
+    // Desktop opens quick create. Phone goes through the server picker and wizard.
+    await expectRing('add-employee')
+    const nav = page.locator('.navigation [data-tour-target]')
+    assert.deepEqual(await nav.evaluateAll(els => els.map(e => e.dataset.tourTarget.slice(4))),
+      sc.mobile ? ['agents', 'tasks', 'org', 'scheduled', 'settings']
+        : ['agents', 'tasks', 'scheduled', 'messages', 'server', 'org', 'studio', 'settings'])
+    assert(await row('Architect').locator('img').evaluate(img => img.complete && img.naturalWidth > 0))
+    await target('nav-tasks').click()
+    assert.equal(await page.locator('.board strong').count(), 4)
+    await expectRing('nav-agents')
+    await target('nav-agents').click()
     await target('add-employee').click()
-    assert.match(await target('preset-ready').innerText(), /OpenCode 免费预设 · 无需密钥|Free OpenCode preset · No API key/)
-    await expectRing('preset-ready')
-    await target('preset-ready').click()
-    await shot('act1-modal')
+    assert.equal(await row('Architect').count(), sc.mobile ? 0 : 1)
+    if (sc.mobile) {
+      await expectRing('pick-server')
+      await shot('servers')
+      await target('pick-server').click()
+      assert.equal(await name.inputValue(), '')
+      assert(await target('next-create').isDisabled())
+    } else {
+      assert.equal(await name.inputValue(), 'Codex助手1')
+      const radio = page.locator('[data-runtime="codex"]')
+      await radio.press('ArrowDown')
+      assert.equal(await name.inputValue(), 'Claude助手1')
+      await page.keyboard.press('ArrowUp')
+      assert.equal(await name.inputValue(), 'Codex助手1')
+      assert.equal(await page.locator('.permissions button').first().getAttribute('aria-pressed'), 'true')
+      await target('switch-host').click()
+      await target('other-server').click()
+      assert.equal(await page.locator('[data-runtime="claude"]').count(), 0)
+      await target('switch-host').click()
+      await target('pick-server').click()
+    }
+    const submit = target(sc.mobile ? 'next-create' : 'confirm-create')
+    for (const invalid of [' ', '-bad', 'a b', 'a/b', '测'.repeat(65), 'ARCHITECT']) {
+      await name.fill(invalid)
+      assert(await submit.isDisabled(), 'Invalid name must not submit')
+    }
+    await name.fill(alias)
+    if (sc.mobile) {
+      await target('next-create').click()
+      assert.equal(await page.locator('.steps li').count(), 3)
+      assert(await page.locator('.toggle input').isChecked())
+      await page.locator('.toggle input').uncheck()
+      await target('next-create').click()
+      assert.match(await page.locator('.create-form dl dd').last().innerText(), /关闭|Off/)
+      await target('edit-name').click()
+      assert.equal(await name.inputValue(), alias)
+      await target('next-create').click()
+      assert(!(await page.locator('.toggle input').isChecked()))
+      await target('next-create').click()
+      assert(await target('confirm-create').evaluate(() => {
+        const pane = document.querySelector('.create-pane').getBoundingClientRect()
+        const button = document.querySelector('[data-tour-target="confirm-create"]').getBoundingClientRect()
+        return pane.bottom - button.bottom < 18
+      }), 'Phone actions should be at the bottom')
+    } else {
+      await page.locator('[data-runtime="claude"]').click()
+      assert.equal(await name.inputValue(), alias)
+      await page.locator('[data-runtime="codex"]').click()
+    }
+    await expectRing('confirm-create')
+    await shot('create')
     await target('confirm-create').click()
+    await page.locator('.result').waitFor()
+    if (sc.mobile) {
+      await target('finish-create').click()
+      await expectRing('open-agent')
+      assert.equal(await input.count(), 0)
+      await row(alias).click()
+    }
     await target('readonly-check').waitFor()
     await expectRing('starter-chip')
+    assert.equal(await page.locator('.chat-meta strong').innerText(), alias)
+    assert.deepEqual(await page.locator('.starter-chip strong').allTextContents(),
+      zh ? ['拆解任务', '写公众号'] : ['Plan a project', 'Draft a post'])
     assert(await target('readonly-check').evaluate(button => {
       const pane = button.closest('.chat-stream').getBoundingClientRect()
       return button.getBoundingClientRect().bottom <= pane.bottom + 1
@@ -163,88 +250,245 @@ try {
       radius: '18px 18px 4px', surface: args.includes('--dark') ? 'rgb(28, 25, 22)' : 'rgb(255, 255, 255)',
       transition: args.includes('--reduce-motion') ? '0s' : '0.2s', help: [44, 44],
     })
-    await shot('act1-created')
+    await shot('starter')
 
-    // Act 2. The example is a draft. Editing, opening help and closing it cannot send.
-    const input = target('composer')
-    const send = target('send-task')
+    // Examples fill drafts. Neither editing, switching chats nor opening help sends them.
     assert(await send.isDisabled())
     await input.fill('  ')
     assert(await send.isDisabled())
+    if (!sc.mobile) {
+      await input.fill('line')
+      await input.press('Shift+Enter')
+      await input.press('Control+Enter')
+      assert.equal(await input.inputValue(), 'line\n\n')
+      assert.equal(await prompts.count(), 0)
+      await input.fill('')
+    }
     await target('starter-chip').click()
     assert(await input.evaluate(e => document.activeElement === e))
     const draft = await input.inputValue()
-    assert(draft.trim())
+    assert.match(draft, /产品发布会|product launch/)
     assert.equal(await page.locator('.starter-chip, .user-bubble, [data-tour-target="readonly-check"]').count(), 0)
-    assert(await send.evaluate(e => e.classList.contains('is-hotspot')))
-    const edited = draft + (sc.route === '/tour' ? ' 请附测试结果。' : ' Include the test results.')
-    await input.fill(edited)
+    await input.fill(draft + ' +')
     await expectRing('send-task')
-    await shot('act2-draft')
     await target('starter-help').click()
     const help = page.locator('dialog[open]')
     await help.waitFor()
     await page.keyboard.press('Tab')
     assert(await help.evaluate(e => e.contains(document.activeElement)))
-    await shot('act2-help', null)
+    await shot('help', null)
     await page.keyboard.press('Escape')
     await help.waitFor({ state: 'hidden' })
     assert(await target('starter-help').evaluate(e => document.activeElement === e))
-    assert.equal(await input.inputValue(), edited)
-    assert.equal(await page.locator('.user-bubble').count(), 0)
+    await openList()
+    await row('QA-Design').click()
+    assert.equal(await input.inputValue(), '')
+    await openList()
+    await row(alias).click()
+    assert.equal(await input.inputValue(), draft + ' +')
+    assert.equal(await prompts.count(), 0)
+    await input.fill(draft)
+    await shot('draft')
     await send.click()
-    await page.locator('[data-waiting="queued"]').waitFor()
+    await waitForStage('delivered')
     assert(await send.isDisabled())
-    await page.locator('[data-waiting="starting"]').waitFor()
-    await page.locator('.live-pill').waitFor()
-    await shot('act2-progress')
-    await target('delivery-card').waitFor({ timeout: 6000 })
-    assert.equal(await page.locator('.user-bubble p').textContent(), edited)
+    assert.equal(await page.locator('[data-waiting="queued"]').count(), 0)
+    await waitForStage('starting')
+    await waitForStage('thinking')
+    await replies.waitFor()
+    assert.equal(await prompts.textContent(), draft)
     assert.equal(await page.locator('[data-waiting]').count(), 0)
-    assert.equal(await page.locator('.tool-pill').count(), 3)
-    await expectRing('delivery-card')
-    await shot('act2-stream')
-    await target('delivery-card').click()
+    const reply = await replies.textContent()
+    assert.match(reply, /^1\..*\n2\..*\n3\./)
+    await expectRing('reply-menu')
+    await shot('reply')
 
-    // Act 3. Wait for the receipt, not the timer duration.
-    await target('nav-warroom').click()
-    await target('dispatch-handoff').click()
-    await page.locator('.handoff-btn.is-done').waitFor()
-    await shot('act3-warroom')
-    await target('dispatch-handoff').click()
-    assert.match(await page.locator('.system-receipt').innerText(), /PR #128/)
+    // Exercise the real gesture, not just the coach. Forwarding sends the original
+    // text to a different agent. Its reply appears only in that agent's conversation.
+    if (sc.mobile) {
+      const session = await ctx.newCDPSession(page)
+      const box = await replies.boundingBox()
+      const touchPoints = [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }]
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints })
+      await target('forward').waitFor()
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await session.detach()
+    } else {
+      await replies.click({ button: 'right' })
+    }
+    await expectRing('forward')
+    await target('forward').click()
+    await expectRing('forward-target')
+    assert.equal(await page.locator('[data-recipient="' + alias + '"]').count(), 0)
+    const search = page.locator('.menu-card input')
+    await search.fill('no-matches')
+    assert.equal(await page.locator('[data-recipient]').count(), 0)
+    await next.click()
+    assert.equal(await search.inputValue(), '')
+    await search.fill('architect')
+    assert.equal(await target('forward-target').getAttribute('data-recipient'), 'Architect')
+    await search.fill('qa-')
+    await shot('forward')
+    await target('forward-target').click()
+    assert.equal(await replies.count(), 1)
+    await openList()
+    await row('QA-Design').locator('.unread').waitFor()
+    await target('filter-unread').click()
+    assert.equal(await page.locator('.roster .emp-row').count(), 1)
+    await row('QA-Design').click()
+    assert.equal(await prompts.textContent(), reply)
+    assert.match(await replies.textContent(), /收到转发|received the forwarded/)
+    assert.equal(await page.locator('.unread').count(), 0)
+    await shot('recipient')
+    await next.click()
 
-    // Act 4. iOS goes to the store even if no desktop manifest was fetched.
+    // The download link remains usable without a desktop manifest.
     const convert = target('act4-download')
     await page.locator('.convert-panel.is-highlighted').waitFor()
-    await shot('act4-convert', '#tour-convert')
+    await shot('convert', '#tour-convert')
     await convert.locator('[data-os="ios"]').click()
     assert.equal(await convert.locator('.cta-main').getAttribute('href'), 'https://apps.apple.com/app/id6785448946')
     assert.match(await convert.innerText(), /TestFlight/)
-    await shot('act4-ios', '#tour-convert')
-
-    // A read-only check is a separate, direct action. Never show a patch for it.
-    await page.locator('[data-tour-mode="sandbox"]').click()
-    await page.locator('.act-step').nth(1).click()
-    await target('readonly-check').click()
-    const status = page.locator(sc.mobile ? '.mobile-top-left small' : '.head-status')
-    await page.locator('[data-waiting="queued"]').waitFor()
-    assert.match(await status.innerText(), /排队中|Queued/)
-    await page.locator('[data-waiting="starting"]').waitFor()
-    assert.match(await status.innerText(), /启动中|Starting/)
-    await page.locator('.agent-text').waitFor()
-    assert.match(await status.innerText(), /在线|Online/)
-    assert.match(await page.locator('.user-bubble p').textContent(), /只读验证|Read-only check/)
-    assert.equal(await page.locator('[data-waiting], .delivery-card, .tool-pill').count(), 0)
-    await shot('sandbox')
-    await target('starter-chip').click()
-    assert((await input.inputValue()).trim())
-    assert.equal(await page.locator('.user-bubble').count(), 1)
-
-    if (consoleErrors.length) {
-      throw new Error(`${sc.name}: console errors: ${consoleErrors.join(' | ')}`)
+    for (const os of ['ios', 'android']) {
+      await convert.locator('[data-os="' + os + '"]').click()
+      assert.equal(await convert.locator('.copy-btn').count(), 0)
+      assert.equal(await convert.locator('.cta-links a').first().getAttribute('href'),
+        (zh ? '' : '/en') + '/guide/getting-started#connect-client')
     }
-    console.log(`PASS ${sc.name} (${sc.width}x${sc.height}) — 4 acts + sandbox, 0 overflow, 0 console errors`)
+    await convert.locator('[data-os="linux"]').click()
+    assert.equal(await convert.locator('.copy-btn').count(), 1)
+
+    // A second node has its own conversation and OpenCode model selection.
+    await page.locator('[data-tour-mode="sandbox"]').click()
+    await openList()
+    await target('filter-all').click()
+    await target('add-employee').click()
+    if (sc.mobile) await target('pick-server').click()
+    await name.fill('Demo-2')
+    if (sc.mobile) await target('next-create').click()
+    await target('runtime-guide').click()
+    assert.match(await target('preset-ready').innerText(), /OpenCode 免费预设 · 无需密钥|free OpenCode preset · No key/)
+    await target('preset-ready').click()
+    assert.equal(await page.locator('[data-runtime="opencode"]').getAttribute('aria-checked'), 'true')
+    if (sc.mobile) {
+      assert.equal(await page.locator('.steps li').count(), 4)
+      await target('next-create').click()
+    } else {
+      await page.locator('.create-form summary').click()
+      await target('workdir').selectOption('~/projects/demo')
+    }
+    const model = (await target('choose-model').selectOption({ index: 1 }))[0]
+    if (sc.mobile) await target('next-create').click()
+    await target('confirm-create').click()
+    if (sc.mobile) {
+      await target('finish-create').click()
+      await row('Demo-2').click()
+    }
+    await target('readonly-check').waitFor()
+    await target('chat-info').click()
+    assert((await page.locator('dialog[open] .details').innerText()).includes(model))
+    await page.keyboard.press('Escape')
+    await target('chat-model').selectOption({ index: 0 })
+    await target('chat-model').selectOption(model)
+    await target('readonly-check').click()
+    await replies.waitFor()
+    assert.match(await prompts.textContent(), /只读验证|Read-only check/)
+    assert((await replies.textContent()).includes(model))
+    if (!sc.mobile) assert.match(await replies.textContent(), /~\/projects\/demo/)
+    assert.equal(await page.locator('.starter-chip, [data-waiting], .delivery-card, .tool-pill').count(), 0)
+    await shot('check')
+    await openList()
+    await row(alias).click()
+    assert.equal(await replies.textContent(), reply)
+
+    // Custom messages cannot produce the scripted response for either example.
+    await input.fill('Custom check')
+    for (const frame of sc.mobile ? ['desktop', 'mobile'] : ['mobile', 'desktop']) {
+      await page.locator('[data-tour-frame="' + frame + '"]').click()
+      assert.equal(await input.inputValue(), 'Custom check')
+      assert.equal(await page.locator('.chat-meta strong').innerText(), alias)
+    }
+    await send.click()
+    await input.fill('Follow-up')
+    await send.click()
+    await waitForStage('queued')
+    await replies.nth(2).waitFor()
+    assert.deepEqual((await prompts.allTextContents()).slice(-2), ['Custom check', 'Follow-up'])
+    assert.match(await replies.nth(1).innerText(), /未调用 AI|No AI was called/)
+    assert.equal(await page.locator('[data-waiting]').count(), 0)
+    if (!sc.mobile) {
+      const tasks = page.locator('[data-tool="tasks"]')
+      await tasks.click()
+      assert.equal(await page.locator('.panel article').count(), 3)
+      await page.locator('.panel .tool-tabs button').last().click()
+      assert.equal(await page.locator('.panel article').count(), 0)
+      await tasks.click()
+    }
+
+    // Reset with a reply in flight. No reply, unread count or draft may leak into a fresh tour.
+    await page.clock.install()
+    await input.fill('Cancelled by replay')
+    await send.click()
+    await page.locator('[data-tour-mode="guided"]').click()
+    await page.locator('.guide-bar-actions button').last().click()
+    await expectRing('add-employee')
+    assert.equal(await row(alias).count(), 0)
+    assert.equal(await page.locator('[data-agent]').count(), 3)
+    await row('QA-Design').click()
+    await target('readonly-check').waitFor()
+    assert.equal(await prompts.count(), 0)
+    await page.clock.fastForward(3000)
+    assert.equal(await page.locator('.unread, .user-bubble, [data-waiting]').count(), 0)
+
+    if (sc.name === 'en-mobile') {
+      await page.setViewportSize({ width: 320, height: 650 })
+      await openList()
+      await target('add-employee').click()
+      await target('other-server').click()
+      const longName = 'A'.repeat(64)
+      await name.fill(longName)
+      await target('next-create').click()
+      await target('next-create').click()
+      await target('confirm-create').click()
+      await target('finish-create').click()
+      await row(longName).click()
+      await expectRing('starter-chip')
+      assert(await target('starter-chip').evaluate(button => {
+        const pane = button.closest('.chat-stream').getBoundingClientRect()
+        const rect = button.getBoundingClientRect()
+        return rect.top >= pane.top && rect.bottom <= pane.bottom && document.documentElement.scrollWidth === 320
+      }), 'The first example must fit even with a 64-character name')
+      await target('chat-info').click()
+      assert((await page.locator('dialog[open]').innerText()).includes(longName))
+      await page.keyboard.press('Escape')
+      await page.setViewportSize({ width: sc.width, height: sc.height })
+    }
+
+    // Home and /tour use the same interaction model. Exercise the second starter and
+    // the matching vault entry without accessing a real key or accepting credentials.
+    await page.goto(ORIGIN + (zh ? '/' : '/en/'), { waitUntil: 'networkidle' })
+    await page.locator('#workspace summary').first().click()
+    assert.equal(await page.locator('#workspace .guide-bar a').getAttribute('href'), sc.route)
+    assert.equal(await page.locator('.spotlight:visible').count(), 0)
+    if (sc.mobile) await row('QA-Design').click()
+    await page.locator('[data-example="write"]').click()
+    assert.equal(await prompts.count(), 0)
+    const post = await input.inputValue()
+    assert.match(post, /写一段公众号|Draft a post/)
+    await shot('home')
+    if (sc.mobile) await send.click()
+    else await input.press('Enter')
+    await replies.waitFor()
+    assert.equal(await prompts.textContent(), post)
+    assert.match(await replies.textContent(), /^(草稿|Draft)\n/)
+    await openList()
+    await row('Release-Ops').click()
+    assert.equal(await page.locator('.vault-card input').count(), 0)
+    await page.locator('.vault-card button').click()
+    await page.locator('.grant').waitFor()
+    assert.deepEqual(unexpected, [], 'Simulator sent a request outside the static site')
+    if (consoleErrors.length) throw new Error(sc.name + ': console errors: ' + consoleErrors.join(' | '))
+    console.log('PASS ' + sc.name + ' — create, draft, forward, download, read-only, queue, replay, home, vault and overflow')
     await ctx.close()
   }
 } finally {

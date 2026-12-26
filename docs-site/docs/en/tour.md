@@ -3,11 +3,11 @@ layout: page
 sidebar: false
 aside: false
 title: Interactive Tour
-description: Try ANet in your browser without a login or API key. Create an agent, edit and send a simulated task, then hand the result to a teammate for review.
+description: Try ANet in your browser without a login or API key. Create a node from Agents, edit and send a sample task, then forward the reply to another agent.
 searchIntro: |
-  # Interactive Tour · 1:1 Client Click-Through Walkthrough {#tour}
+  # Interactive Tour · Client Walkthrough {#tour}
 
-  Interactive tour sandbox walkthrough onboarding digital employee war room handoff
+  Interactive tour sandbox walkthrough onboarding create node forward reply
 ---
 
 <InteractiveTourPage lang="en" />

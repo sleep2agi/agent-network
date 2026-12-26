@@ -1,0 +1,49 @@
+ANet 官网交互演示回归  2026-12-26
+
+比对版本
+  站点基线 sleep2agi/agent-network d8e1ecc0542557930938a72c7f997e1167947974
+  客户端 sleep2agi/agent-network-app ed3585041dc8181fc91cd0cf3b1ac6eace42e2f3
+  客户端与站点内置下载目录均为 0.2.809。
+
+范围
+  首页折叠演示、/tour 及对应英文页面使用同一套浏览器内会话状态。
+  场景从已登录的示例团队开始。使用两台已就绪的主机及部分可用工具。
+  模拟收发与授权不连接 Hub，不调用模型，不读取本地目录或接收密钥值。
+  客户端对照在导出的 Web UI 上使用测试 Hub 和桌面桥接桩。没有做真机联机验收。
+
+复测
+  在 Docker 的 Node 22 环境，从仓库根目录进入 docs-site 后执行
+    npm ci
+    npx playwright install --with-deps chromium
+    npm run skillhub:check
+    npm run test:downloads
+    npm run test:update-route
+    npm run build
+    npm run test:home-mobile
+    npm run test:tour
+    npm run test:tour -- --dark --reduce-motion
+  要保存流程截图，可追加 --shots <目录>。
+  要比对客户端，请将同版本 agent-network-app 源码只读挂载到容器内，
+  再从 docs-site 执行 ANET_APP_DIR=/path/to/agent-network-app npm run test:tour。
+  常规 CI 只使用本站和 Hub 仓库文件，不下载或运行另一个应用。
+
+验收记录
+  VitePress 构建成功。文档入口检查覆盖 108 页，孤立页 0。首页宽度检查 30/30。
+  下载目录、更新路由、Skill Hub 目录及 Vue 组件类型检查通过。
+  Hub 的 32 个节点名称用例通过。两种语言的首聊示例和只读正文、工具对应的
+  模型选项、向导步骤、默认名称、导航和头像与上述客户端比对通过。
+  Playwright 覆盖中文和英文，桌面 1440×900、手机 390×844。
+  实际操作新增节点、修改名字、切换主机和工具、选择免费预设与模型、编辑草稿、
+  直接发送只读检查、创建排队消息、切换会话和设备、右键或触摸长按转发、
+  接收方会话和未读筛选、重播、下载指引、首页第二个示例和模拟授权。
+  额外检查 320×650 窄屏和 64 个字符的合法名字，确认首个示例可见。
+  所有页面均监测控制台报错、跨站请求、提交请求和 WebSocket 连接。
+  浏览器内只允许读取站点资源和本地测试服务器提供的下载目录。
+
+客户端回放
+  在上述客户端导出的 Web UI 上运行以下三个现有用例，全部通过。
+    CASE=ready node tests/first-use/drive.mjs
+    node tests/test-local-quick-create-6166/drive.mjs
+    node tests/test-create-node-wizard-layout/drive.mjs
+  另在 320、360、375、430、701、768、900、1101、1240 像素宽度检查
+  创建、选模型、打开对话、写草稿、转发和切换视图，未见横向溢出。
