@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildAcpInitParams, selectAuthMethod } from "../grok-build-acp/runtime";
 import * as acp from "../grok-build-acp/runtime";
 import { AGY_AUTH_METHOD_PREFERENCE, createAgyWarmSessionManager, runAgyAcpTurn } from "./runtime";
@@ -134,5 +136,138 @@ describe("selectAuthMethod — agy's advertised methods are recognized", () => {
   });
   it("never picks gemini-api-key (no env wiring for it yet — selecting it would just fail elsewhere)", () => {
     expect(AGY_AUTH_METHOD_PREFERENCE).not.toContain("gemini-api-key");
+  });
+});
+
+describe("agy #3822 background task continuation", () => {
+  const sid = "bg-cont-sess";
+  const noSleep = async () => {};
+  afterEach(() => {
+    vi.restoreAllMocks();
+    forgetAgySession(sid);
+  });
+
+  it("e2e over fake agy ACP stdio: continues once on warm session and converges on 0-tool summary", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-bg-e2e-"));
+    const bin = join(dir, "fake-agy.js");
+    writeFileSync(bin, `#!/usr/bin/env node
+const rl = require("readline").createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+let n = 0, s = "fake-bg-sess";
+rl.on("line", (l) => {
+  if (!l.trim()) return;
+  const r = JSON.parse(l);
+  if (r.method === "initialize") return send({ jsonrpc: "2.0", id: r.id, result: { protocolVersion: 1, authMethods: [{ id: "oauth-personal" }] } });
+  if (r.method === "authenticate") return send({ jsonrpc: "2.0", id: r.id, result: {} });
+  if (r.method === "session/new") return send({ jsonrpc: "2.0", id: r.id, result: { sessionId: s } });
+  if (r.method === "session/prompt") {
+    n += 1;
+    if (n === 1) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: s, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", title: "run_command", status: "completed", rawOutput: "Tool is running as a background task with task id: bg-5step" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: s, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "正在按顺序执行 5 步任务…" } } } });
+      return send({ jsonrpc: "2.0", id: r.id, result: { stopReason: "end_turn" } });
+    }
+    const text = r.params.prompt[0].text.includes("严禁重新执行") ? "5步全部完成(round=" + n + ")" : "bad-prompt";
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: s, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+    return send({ jsonrpc: "2.0", id: r.id, result: { stopReason: "end_turn" } });
+  }
+});`);
+    chmodSync(bin, 0o755);
+    const warmSession = createAgyWarmSessionManager();
+    const submitted = vi.fn();
+    const consumed = vi.fn();
+    try {
+      const res = await runAgyAcpTurn({
+        prompt: "run 5 steps",
+        binary: bin,
+        cwd: dir,
+        warmSession,
+        drainMs: 10,
+        onSubmitted: submitted,
+        onConsumed: consumed,
+        backgroundContinuation: { maxRounds: 3, delayMs: 0, sleep: noSleep },
+      });
+      expect(res.replyText).toBe("5步全部完成(round=2)");
+      expect(submitted).toHaveBeenCalledTimes(1);
+      expect(consumed).toHaveBeenCalledTimes(1);
+    } finally {
+      await warmSession.close("test-cleanup");
+      forgetAgySession("fake-bg-sess");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("caps rounds, clamps timeoutMs, and appends [INCOMPLETE_BACKGROUND_TASK] when pending or cold", async () => {
+    const warmSession = createAgyWarmSessionManager();
+    const warn = vi.fn();
+    const seenTimeouts: (number | undefined)[] = [];
+    let clock = 1000;
+    const spy = vi.spyOn(acp, "runGrokAcpTurn").mockImplementation(async (opts) => {
+      seenTimeouts.push(opts.timeoutMs);
+      clock += 200;
+      opts.onPromptReady?.(sid, "");
+      opts.onLiveUpdate?.({ sessionUpdate: "tool_call", toolCallId: "tc-stuck", title: "run_command", status: "in_progress" });
+      return { sessionId: sid, replyText: "还在跑…", stopReason: "end_turn", state: { replyText: "还在跑…", toolCalls: 1 } } as Awaited<ReturnType<typeof acp.runGrokAcpTurn>>;
+    });
+    const res = await runAgyAcpTurn({
+      prompt: "long job",
+      warmSession,
+      warn,
+      timeoutMs: 1000,
+      backgroundContinuation: { maxRounds: 2, delayMs: 50, now: () => clock, sleep: async (ms) => { clock += ms; } },
+    });
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(seenTimeouts).toEqual([1000, 750, 500]);
+    expect(res.replyText).toContain("[INCOMPLETE_BACKGROUND_TASK]");
+    expect(warn).toHaveBeenCalled();
+
+    spy.mockClear();
+    const coldRes = await runAgyAcpTurn({ prompt: "cold job", backgroundContinuation: { delayMs: 0, sleep: noSleep } });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(coldRes.replyText).toContain("[INCOMPLETE_BACKGROUND_TASK]");
+  });
+
+  it("runs 0 continuations for IsDaemon, completed tools, cancelled, shouldSuppressRetry, aborted, and provider failure", async () => {
+    const warmSession = createAgyWarmSessionManager();
+    const cases = [
+      { name: "daemon", update: { sessionUpdate: "tool_call", toolCallId: "d1", title: "run_command", status: "in_progress", rawInput: { IsDaemon: true } }, stopReason: "end_turn" },
+      { name: "completed", update: { sessionUpdate: "tool_call_update", toolCallId: "c1", title: "run_command", status: "completed", rawOutput: "done" }, stopReason: "end_turn" },
+      { name: "cancelled", update: { sessionUpdate: "tool_call", toolCallId: "x1", title: "run_command", status: "in_progress" }, stopReason: "cancelled" },
+      { name: "suppressed", update: { sessionUpdate: "tool_call", toolCallId: "s1", title: "run_command", status: "in_progress" }, stopReason: "end_turn", suppress: true },
+      { name: "aborted", update: { sessionUpdate: "tool_call", toolCallId: "a1", title: "run_command", status: "in_progress" }, stopReason: "end_turn", abort: true },
+    ];
+    for (const c of cases) {
+      const ac = new AbortController();
+      if (c.abort) ac.abort();
+      const spy = vi.spyOn(acp, "runGrokAcpTurn").mockImplementation(async (opts) => {
+        opts.onPromptReady?.(sid, "");
+        opts.onLiveUpdate?.(c.update);
+        return { sessionId: sid, replyText: c.name, stopReason: c.stopReason, state: { replyText: c.name, toolCalls: 1 } } as Awaited<ReturnType<typeof acp.runGrokAcpTurn>>;
+      });
+      const res = await runAgyAcpTurn({
+        prompt: c.name,
+        warmSession,
+        signal: ac.signal,
+        shouldSuppressRetry: c.suppress ? () => true : undefined,
+        backgroundContinuation: { maxRounds: 3, delayMs: 0, sleep: noSleep },
+      });
+      expect(spy, c.name).toHaveBeenCalledTimes(1);
+      expect(res.replyText, c.name).not.toContain("[INCOMPLETE_BACKGROUND_TASK]");
+      spy.mockRestore();
+      forgetAgySession(sid);
+    }
+
+    const pfSpy = vi.spyOn(acp, "runGrokAcpTurn").mockImplementation(async (opts) => {
+      opts.onPromptReady?.(sid, "");
+      opts.onLiveUpdate?.({ sessionUpdate: "tool_call", toolCallId: "p1", title: "run_command", status: "in_progress" });
+      return { sessionId: sid, replyText: "⚠ UNAUTHENTICATED (code 401): Request is missing required authentication credential.", stopReason: "end_turn", state: { replyText: "⚠ UNAUTHENTICATED (code 401): Request is missing required authentication credential.", toolCalls: 1 } } as Awaited<ReturnType<typeof acp.runGrokAcpTurn>>;
+    });
+    await expect(runAgyAcpTurn({
+      prompt: "auth fail",
+      warmSession,
+      shouldSuppressRetry: () => true,
+      backgroundContinuation: { maxRounds: 3, delayMs: 0, sleep: noSleep },
+    })).rejects.toMatchObject({ name: "AgyProviderFailure", code: "PROVIDER_AUTH_FAILED" });
+    expect(pfSpy).toHaveBeenCalledTimes(1);
   });
 });
