@@ -9629,7 +9629,7 @@ function think(
         }
         if (outcome.failed) {
           const err = Object.assign(new Error(outcome.replyText), {
-            ...(outcome.preStartFailure ? { userReplyText: outcome.replyText } : {}),
+            ...(outcome.preStartFailure || outcome.preservedWorktreePath ? { userReplyText: outcome.replyText } : {}),
             ...(outcome.notAccepted ? { notAccepted: true } : {}),
           });
           throw err;

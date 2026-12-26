@@ -763,6 +763,141 @@ describe("#6507 P0-3: Per-Delivery ACP Isolation, 90s Consult Real Exit Wait & G
   });
 });
 
+describe("parallel handoff after importing a project", () => {
+  function fixture() {
+    const root = makeTempRoot();
+    const { repoDir: project, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(root);
+    const sourceRepo = join(fakeHome, "empty");
+    mkdirSync(sourceRepo);
+    git(sourceRepo, ["init", "-b", "main"]);
+    git(sourceRepo, ["config", "user.name", "Studio Test"]);
+    git(sourceRepo, ["config", "user.email", "studio@test.local"]);
+    git(sourceRepo, ["commit", "--allow-empty", "-m", "empty workspace"]);
+    const baseCommit = git(sourceRepo, ["rev-parse", "HEAD"]).trim();
+    // This file belongs to the imported project, not the task.
+    writeFileSync(join(project, "fixture.env"), "SYNTHETIC=public-fixture");
+    git(project, ["add", "-f", "fixture.env"]);
+    git(project, ["commit", "-m", "initial project settings"]);
+    return { project, wtParentDir, handoffDir, roSnapDir, fakeHome, sourceRepo, baseCommit };
+  }
+
+  for (const mode of ["reset", "checkout-ff", "sensitive", "ambiguous", "changed-fetch", "prior-work"] as const) {
+    test(`import: ${mode}`, async () => {
+      const { project, sourceRepo, baseCommit, wtParentDir, handoffDir } = fixture();
+      const dir = join(wtParentDir, "worker");
+      const branch = "anet/s3-import";
+      git(sourceRepo, ["worktree", "add", "-b", branch, dir, baseCommit]);
+      if (mode === "prior-work") git(dir, ["commit", "--allow-empty", "-m", "local work before import"]);
+      git(dir, ["fetch", "--depth=3", project, "main"]);
+      if (mode === "checkout-ff") {
+        git(dir, ["checkout", "-B", branch, "FETCH_HEAD"]);
+        git(project, ["commit", "--allow-empty", "-m", "upstream"]);
+        git(dir, ["fetch", "--depth=3", project, "main"]);
+        git(dir, ["merge", "--ff-only", git(dir, ["rev-parse", "FETCH_HEAD"]).trim()]);
+      } else {
+        git(dir, ["reset", "--hard", mode === "ambiguous" ? git(dir, ["rev-parse", "FETCH_HEAD"]).trim() : "FETCH_HEAD"]);
+      }
+      const projectBase = git(dir, ["rev-parse", "HEAD"]).trim();
+      if (mode === "sensitive") {
+        writeFileSync(join(dir, "fixture.env"), "SYNTHETIC=changed");
+        git(dir, ["commit", "-am", "modified sensitive path"]);
+        git(dir, ["restore", "--source", projectBase, "fixture.env"]);
+      }
+      writeFileSync(join(dir, "report.md"), "review me");
+      git(dir, ["add", "report.md"]);
+      git(dir, ["commit", "-am", "deliver report"]);
+      const head = git(dir, ["rev-parse", "HEAD"]).trim();
+      if (mode === "changed-fetch") {
+        git(project, ["commit", "--allow-empty", "-m", "later update"]);
+        git(dir, ["fetch", project, "main"]);
+      }
+      const request = { slot: 3, taskId: "T-import", ownerGeneration: "gen-import" };
+      const result = await persistWorktreeDeliverables({
+        ...request, handoffDir,
+        worktree: { ...request, sourceRepo, baseBranch: "main", baseCommit, branch, worktreePath: dir },
+      });
+      if (mode !== "reset" && mode !== "checkout-ff") {
+        expect(result.ok).toBe(false);
+        expect(result.error).toBe(mode === "sensitive" ? "handoff_sensitive_path" : "handoff_base_unverified");
+        expect(existsSync(join(handoffDir, "commits.bundle"))).toBe(false);
+        expect(existsSync(join(dir, "report.md"))).toBe(true);
+        return;
+      }
+      expect(result.ok).toBe(true);
+      expect(result.manifest?.baseCommit).toBe(projectBase);
+      expect(result.manifest?.initialBaseCommit).toBe(baseCommit);
+      expect(result.manifest?.commitsAhead).toEqual([head]);
+      expect(verifyWorktreeHandoffManifest(result.manifestPath!).ok).toBe(true);
+      git(sourceRepo, ["worktree", "remove", dir]);
+      git(sourceRepo, ["branch", "-D", branch]);
+      expect(git(sourceRepo, ["rev-parse", "refs/anet/handoff-bases/" + projectBase]).trim()).toBe(projectBase);
+      // A different clone containing the project, but no slot history, can restore it.
+      git(project, ["fetch", result.manifest!.bundleFile!.storedPath, "HEAD"]);
+      expect(git(project, ["show", "FETCH_HEAD:report.md"])).toBe("review me");
+    });
+  }
+
+  test("verifier and persistence share the imported start, the third slot keeps a refused delivery", async () => {
+    const f = fixture();
+    const hold = createDeferred<void>(), primary = createDeferred<void>(), secondary = createDeferred<void>();
+    const inspected: string[][] = [];
+    const studio = new MultiSessionStudio({
+      nodeAlias: "studio-import", sourceDir: f.sourceRepo, worktreeParentDir: f.wtParentDir,
+      handoffBaseDir: f.handoffDir, readOnlySnapshotParentDir: f.roSnapDir,
+      workdirEnv: { home: f.fakeHome, platform: process.platform },
+      config: { enabled: true, maxWriteWorkers: 3, enableVerifierGate: true, maxLedgerBytes: 2048 },
+      runPrimaryWorker: async () => {
+        primary.resolve();
+        await hold.promise;
+        return { replyText: "ok", sessionId: "worker-main" };
+      },
+      runEphemeralWorker: async ({ workDir, slot, taskId }) => {
+        if (slot === 2) {
+          secondary.resolve();
+          await hold.promise;
+        } else {
+          git(workDir, ["fetch", f.project, "main"]);
+          git(workDir, ["reset", "--hard", "FETCH_HEAD"]);
+          if (taskId === "refuse") {
+            writeFileSync(join(workDir, "fixture.env"), "SYNTHETIC=changed");
+            git(workDir, ["commit", "-am", "changed settings"]);
+            git(workDir, ["revert", "--no-edit", "HEAD"]);
+          }
+          writeFileSync(join(workDir, "work.txt"), "result");
+          git(workDir, ["add", "work.txt"]);
+          git(workDir, ["commit", "-m", "result"]);
+        }
+        return { replyText: "ok", sessionId: "worker-" + taskId };
+      },
+      runVerifier: async input => {
+        if (input.taskId === "import") inspected.push(input.evidence.changedFiles);
+        return { passed: true, issues: [], summary: "checked", sessionId: "verifier-" + input.taskId,
+          evidence: { ...VALID_VERIFIER_EVIDENCE, testsPassed: true, changedFilesVerified: input.evidence.changedFiles } };
+      },
+    });
+    const run = (taskId: string) => studio.dispatch({ taskId, from: "peer-" + taskId, text: "review", scopes: [taskId] });
+    const first = run("a");
+    await primary.promise;
+    const second = run("b");
+    await secondary.promise;
+    try {
+      const ok = await run("import");
+      expect(ok.failed).toBe(false);
+      expect(inspected).toEqual([["work.txt"]]);
+      const refused = await run("refuse");
+      expect(refused.failed).toBe(true);
+      expect(refused.replyText).toContain("副会话 3");
+      expect(refused.replyText).not.toMatch(/fixture.env|handoff_|worktree/);
+      expect(refused.cleanupAlert).toContain("handoff_sensitive_path");
+      expect(existsSync(join(refused.preservedWorktreePath!, "work.txt"))).toBe(true);
+    } finally {
+      hold.resolve();
+      await Promise.all([first, second]);
+      await studio.close();
+    }
+  });
+});
+
 describe("#6507 P0-4: Durable Slot-2 Deliverable & Attachment Handoff Before Owned-Only Cleanup", () => {
   test("persists commits, uncommitted diff, untracked files & live-worktree attachments BEFORE cleanup without pruning unrelated worktrees", async () => {
     const root = makeTempRoot();
