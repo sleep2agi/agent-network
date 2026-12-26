@@ -159,7 +159,13 @@ import {
   queueOpenCodeCatalogRead,
   takeOpenCodeCatalogRequest,
 } from "./opencode-v2-catalog.js";
-import { canonicalAliasExists, cleanupRenamedAliasSession, resolveCanonicalAlias } from "./rename.js";
+import {
+  canonicalAliasExists,
+  cleanupRenamedAliasSession,
+  isCommittedHistoricalAliasForNode,
+  resolveCanonicalAlias,
+  resolveCommittedHistoricalAliasesForNode,
+} from "./rename.js";
 import { sanitizeCodexCatalogSnapshotInPlace } from "./codex-catalog.js";
 import { sanitizeGrokCatalogSnapshotInPlace } from "./grok-catalog.js";
 import {
@@ -492,6 +498,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       };
     }
     if (!callerTokenIsNetwork || !callerAlias || !requestedFrom || requestedFrom === callerAlias) return null;
+    if (enforceNetworkId && callerTokenId) {
+      const callerNode = resolveNodeCaller(callerTokenId);
+      if (
+        callerNode.ok
+        && callerNode.kind === "node"
+        && callerNode.networkId === enforceNetworkId
+        && callerNode.alias === callerAlias
+        && isCommittedHistoricalAliasForNode(enforceNetworkId, callerAlias, callerNode.nodeId, requestedFrom)
+      ) {
+        return null;
+      }
+    }
     return {
       content: [{
         type: "text" as const,
@@ -2029,6 +2047,49 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     }
   );
 
+  const resolveInboxRecipientNodeId = (
+    recipientAlias: string,
+    networkId: string | null | undefined,
+    delegated: boolean,
+  ): string | null => {
+    if (!networkId) return null;
+    if (callerTokenIsNetwork) {
+      if (!callerTokenId) return null;
+      const callerNode = resolveNodeCaller(callerTokenId);
+      return callerNode.ok && callerNode.kind === "node" && callerNode.networkId === networkId && callerNode.alias === recipientAlias
+        ? callerNode.nodeId
+        : null;
+    }
+    if (!delegated) return null;
+    const rows = db.all<{ node_id: string }>(
+      "SELECT node_id FROM nodes WHERE network_id = ?1 AND alias = ?2 LIMIT 2",
+      networkId,
+      recipientAlias,
+    );
+    return rows.length === 1 ? rows[0].node_id : null;
+  };
+
+  const appendInboxRecipientWhere = (
+    basePrefix: string,
+    params: any[],
+    currentAlias: string,
+    historicalAliases: string[],
+    recipientNodeId: string | null,
+  ): string => {
+    params.push(currentAlias);
+    const currentPh = `?${params.length}`;
+    if (historicalAliases.length === 0 || !recipientNodeId) {
+      return `${basePrefix} session_name = ${currentPh}`;
+    }
+    const histPh = historicalAliases.map((a) => {
+      params.push(a);
+      return `?${params.length}`;
+    }).join(", ");
+    params.push(recipientNodeId);
+    const nodePh = `?${params.length}`;
+    return `${basePrefix} (session_name = ${currentPh} OR (session_name IN (${histPh}) AND node_id = ${nodePh}))`;
+  };
+
   server.tool(
     "get_inbox",
     "Read inbox.",
@@ -2046,6 +2107,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const recipient = resolveInboxCaller(alias, { tokenId: callerTokenId, userId: enforceUserId, networkId: effectiveNetId, nodeToken: callerTokenIsNetwork, identityRejected: callerIdentityRejected });
       if (!recipient.ok) return { content: [{ type: "text" as const, text: JSON.stringify(recipient) }] };
       alias = recipient.alias;
+      const recipientNodeId = resolveInboxRecipientNodeId(alias, effectiveNetId, recipient.delegated);
+      const historicalAliases = resolveCommittedHistoricalAliasesForNode(effectiveNetId, alias, recipientNodeId);
       const readScope = resolveReadScope(effectiveNetId);
       if (readScope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: readScope.denied }) }] };
       suppressStaleOrphanInboxRows(alias, readScope);
@@ -2113,11 +2176,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             content: [{ type: "text" as const, text: JSON.stringify({ ok: true, messages: [], total_pending: 0, has_more: false, next_cursor: null }) }],
           };
         }
-        const directParams: any[] = [alias];
+        const directParams: any[] = [];
         let directSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
            CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
            CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
-           FROM inbox WHERE session_name = ?1 AND acked = 0`;
+           ${appendInboxRecipientWhere("FROM inbox WHERE", directParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`;
         directSql = appendInboxFilters(directSql, directParams, true);
         directSql += ` ORDER BY created_at DESC, ${INBOX_FIFO_COL} DESC LIMIT 1`;
         const directRows = db.all(directSql, ...directParams).map(mapInboxRow);
@@ -2127,24 +2190,28 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         };
       }
 
-      const countParams: any[] = [alias];
-      let countSql = "SELECT COUNT(*) as cnt FROM inbox WHERE session_name = ?1 AND acked = 0";
+      const countParams: any[] = [];
+      let countSql = `${appendInboxRecipientWhere("SELECT COUNT(*) as cnt FROM inbox WHERE", countParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`;
       countSql = appendInboxFilters(countSql, countParams, false);
       const rows0 = db.get<{ cnt: number }>(countSql, ...countParams);
       const totalPending = Number(rows0?.cnt ?? 0);
       console.log(`[${ts()}] ${alias} → get_inbox: ${totalPending} pending messages`);
 
       if (isHumanFirst) {
-        const scanParams: any[] = [alias];
-        const scanWhere = appendInboxFilters("FROM inbox WHERE session_name = ?1 AND acked = 0", scanParams, false);
+        const scanParams: any[] = [];
+        const scanWhere = appendInboxFilters(
+          `${appendInboxRecipientWhere("FROM inbox WHERE", scanParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`,
+          scanParams,
+          false,
+        );
         const humanPage = selectHumanFirstPage(scanWhere, scanParams, effectiveLimit, parsedHumanCursor ?? undefined);
         let rows: any[] = [];
         if (humanPage.selected.length > 0) {
-          const rowsParams: any[] = [alias];
+          const rowsParams: any[] = [];
           let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
              CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
              CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
-             FROM inbox WHERE session_name = ?1 AND acked = 0`;
+             ${appendInboxRecipientWhere("FROM inbox WHERE", rowsParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`;
           rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
           const idPh = humanPage.selected.map((s) => { rowsParams.push(s.id); return `?${rowsParams.length}`; });
           rowsSql += ` AND id IN (${idPh.join(",")})`;
@@ -2180,7 +2247,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         };
       }
 
-      const rowsParams: any[] = [alias];
+      const rowsParams: any[] = [];
       let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
          CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
          CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id,
@@ -2188,7 +2255,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
          ${INBOX_WORK_TYPE_RANK_SQL} AS _type_rank,
          ${INBOX_PRIORITY_RANK_SQL} AS _priority_rank,
          ${INBOX_FIFO_COL} AS _fifo_id
-         FROM inbox WHERE session_name = ?1 AND acked = 0`;
+         ${appendInboxRecipientWhere("FROM inbox WHERE", rowsParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`;
       rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
       if (parsedPlainCursor) {
         const n = rowsParams.length + 1;
@@ -2257,16 +2324,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const recipient = resolveInboxCaller(alias, { tokenId: callerTokenId, userId: enforceUserId, networkId: effectiveNetId, nodeToken: callerTokenIsNetwork, identityRejected: callerIdentityRejected });
       if (!recipient.ok) return { content: [{ type: "text" as const, text: JSON.stringify(recipient) }] };
       alias = recipient.alias;
+      const recipientNodeId = resolveInboxRecipientNodeId(alias, effectiveNetId, recipient.delegated);
+      const historicalAliases = resolveCommittedHistoricalAliasesForNode(effectiveNetId, alias, recipientNodeId);
       console.log(`[${ts()}] ${alias} → ack_inbox: ${message_id.slice(0, 8)}`);
       // New task consumers ACK by the logical tasks.task_id exposed by
       // get_inbox. Keep exact inbox.id support for legacy consumers and for
       // non-task messages. Restrict the lookup to pending rows: after a retry
       // the original row can have id == task_id but is already ACKed, while
       // the current row has a fresh transport id and the same logical task_id.
-      const inboxTaskParams: any[] = [message_id, alias];
+      const inboxTaskParams: any[] = [message_id];
       let inboxTaskSql = `SELECT id, type, requires_response, from_session, COALESCE(task_id, id) AS task_id
-         FROM inbox
-         WHERE session_name = ?2 AND acked = 0
+         ${appendInboxRecipientWhere("FROM inbox WHERE", inboxTaskParams, alias, historicalAliases, recipientNodeId)}
+           AND acked = 0
            AND (id = ?1 OR (type = 'task' AND task_id = ?1))`;
       inboxTaskSql = addScope(inboxTaskSql, inboxTaskParams, effectiveNetId);
       inboxTaskSql += " ORDER BY created_at DESC LIMIT 1";
@@ -2276,8 +2345,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "message not found or already acknowledged" }) }],
         };
       }
-      const ackParams: any[] = [inboxTask.id, alias];
-      let ackSql = "UPDATE inbox SET acked = 1 WHERE id = ?1 AND session_name = ?2 AND acked = 0";
+      const ackParams: any[] = [inboxTask.id];
+      let ackSql = historicalAliases.length > 0 && recipientNodeId
+        ? `${appendInboxRecipientWhere("UPDATE inbox SET acked = 1 WHERE id = ?1 AND", ackParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`
+        : (ackParams.push(alias), "UPDATE inbox SET acked = 1 WHERE id = ?1 AND session_name = ?2 AND acked = 0");
       ackSql = addScope(ackSql, ackParams, effectiveNetId);
       const result = db.run(ackSql, ackParams);
       if (result.changes > 0) {
