@@ -1660,6 +1660,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_rename_txn_old ON rename_txn(network_id, old_alias);
   CREATE INDEX IF NOT EXISTS idx_rename_txn_status ON rename_txn(status);
 `);
+try { db.exec("ALTER TABLE rename_txn ADD COLUMN node_id TEXT"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_rename_txn_node ON rename_txn(network_id, node_id)"); } catch {}
 
 // ── V3.13: networks visibility + max_members ──
 try { db.exec("ALTER TABLE networks ADD COLUMN visibility TEXT DEFAULT 'private'"); } catch {}
