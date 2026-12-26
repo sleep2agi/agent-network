@@ -893,21 +893,24 @@ rl.on('line', (line) => {
       set('INITIAL_HUB_SECRET_1893', 'hub-secret-cold-start-1893');
       set('CONFIG_ONLY_SECRET_1893', 'cfg-secret-val');
       set('OUTER_SHADOWED_1893', 'outer-shadowed-val');
-      set('HTTP_PROXY', 'http://proxy.example.invalid:8080');
+      // Bun can keep a process-wide proxy after process.env is restored.
+      // Inject the fake proxy at both projection boundaries, never into the test runner.
+      const parentEnv = { ...process.env, HTTP_PROXY: 'http://proxy.example.invalid:8080' };
 
       // Zero diff: syncEnvNow/applyAfterPersist was never called, yet initial non-shadowed managed key is registered.
       expect(hotManagedEnvKeys().has('INITIAL_HUB_SECRET_1893')).toBe(true);
       expect(hotManagedEnvKeys().has('CONFIG_ONLY_SECRET_1893')).toBe(false);
       expect(hotManagedEnvKeys().has('OUTER_SHADOWED_1893')).toBe(false);
 
-      const projected = projectAcpInheritedEnv(process.env);
+      const projected = projectAcpInheritedEnv(parentEnv);
       expect(projected.INITIAL_HUB_SECRET_1893).toBe('hub-secret-cold-start-1893');
       expect(projected.CONFIG_ONLY_SECRET_1893).toBeUndefined();
       expect(projected.OUTER_SHADOWED_1893).toBeUndefined();
       expect(projected.HTTP_PROXY).toBeUndefined();
 
       // First ACP turn with production buildGrokHomeEnvOverride receives initial managed key and drops shadowed/config/proxy vars.
-      const grokTurnEnv = buildGrokHomeEnvOverride(customGrokHome, process.env, '/host/home');
+      const grokTurnEnv = buildGrokHomeEnvOverride(customGrokHome, parentEnv, '/host/home');
+      expect(grokTurnEnv.HTTP_PROXY).toBeUndefined();
       const res = await runGrokAcpTurn({
         prompt: 'first cold-start turn',
         cwd: dir,
