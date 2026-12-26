@@ -21,6 +21,7 @@ import {
 import { handleStudioMesProxyRequest } from "./studio-mes-proxy.js";
 import { evaluateStudioPermissionCheck } from "./studio-permission-check.js";
 import { extractSanitizedContextUsage, type ContextUsageSnapshot } from "./opencode-usage-sanitize.js";
+import { parallelSupervisorReady, projectParallelSessions } from "./parallel-sessions.js";
 import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
 import { ifNoneMatchHits, memoStatusBody } from "./status-read-cache";
@@ -9856,7 +9857,7 @@ return Bun.serve({
     if (nodeConfigMatch && req.method === "GET") {
       const nodeId = decodeURIComponent(nodeConfigMatch[1] ?? "");
       const params: any[] = [nodeId];
-      let sql = "SELECT node_id, alias, network_id, department_id, owner_user_id, config_revision, config_snapshot FROM nodes WHERE node_id = ?1";
+      let sql = "SELECT node_id, alias, network_id, department_id, owner_user_id, runtime, config_revision, config_snapshot FROM nodes WHERE node_id = ?1";
       sql = addNetworkScope(sql, params, restScope);
       sql += " LIMIT 1";
       const node = db.get<any>(sql, ...params);
@@ -9910,6 +9911,7 @@ return Bun.serve({
         alias: node.alias,
         network_id: node.network_id,
         config_revision: node.config_revision || 0,
+        ...(!hideConfigModel && typeof node.runtime === "string" ? { runtime: node.runtime } : {}),
         model: hideConfigModel ? null : (snapshot.model ?? null),
         ...(!hideConfigModel && typeof snapshot.model_effective === "string" ? { model_effective: snapshot.model_effective } : {}),
         ...(!hideConfigModel && Object.prototype.hasOwnProperty.call(snapshot, "modelVariant") ? { modelVariant: snapshot.modelVariant } : {}),
@@ -9956,6 +9958,15 @@ return Bun.serve({
         ...sanitizeWorktreeMetadata(snapshot, { includeSourceRepo: canViewSourceRepo }),
         flags: hideConfigModel ? redactSnapshotModelFields(snapshot.flags ?? {}) : (snapshot.flags ?? {}),
         config_update_capable: snapshot.config_update_capable ?? false,
+        ...(() => {
+          const sessions = projectParallelSessions(snapshot.multi_session);
+          if (!sessions) return {};
+          const role = restCallerNetworkRole(restAuth, node.network_id);
+          return { multi_session: { ...sessions,
+            can_manage: !!restAuth?.userId && !restAuth.networkId && !restAuth.isNodeChild && (role === "owner" || role === "admin"),
+            supervised: parallelSupervisorReady(snapshot),
+          } };
+        })(),
         // null = 这个节点从来没有被下发过配置（与「下发过但还没终局」是两件事）
         last_update: lastUpdate,
       }));

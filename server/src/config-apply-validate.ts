@@ -1,3 +1,4 @@
+import { validSessionControl } from "./parallel-sessions.js";
 // Pure validators / classifiers for RFC-024 node-config-apply. Extracted
 // from server/src/tools.ts so the contract (allowlist, security-sensitive
 // flag set, range/enum rules, apply-mode classification) is unit-testable
@@ -34,6 +35,7 @@ export const ALLOWED_FLAGS = new Set<string>([
   "modelReasoningEffort",
   // #6391 — controlled workspace output directory allowlist for commhub_upload (admin-only, restart-tier)
   "uploadAllowlist",
+  "experimentalMultiSession",
 ]);
 // NB on teammateMode (dropped from P1 scope per #290 cross-agent
 // review): teammateMode is consumed ONLY by the claude-code-cli
@@ -65,6 +67,7 @@ export const SECURITY_SENSITIVE_FLAGS = new Set<string>([
   "sandboxMode",
   "copresenceFullAccess",
   "uploadAllowlist",
+  "experimentalMultiSession",
 ]);
 
 /**
@@ -83,6 +86,7 @@ export const RESTART_REQUIRED_FLAGS = new Set<string>([
   "copresenceFullAccess",
   "modelReasoningEffort",
   "uploadAllowlist",
+  "experimentalMultiSession",
 ]);
 
 /**
@@ -561,6 +565,10 @@ export function sanitizeUploadAllowlistSnapshot(raw: unknown): string[] | undefi
 
 /** Compare pending `patch.flags[key]` against reported `config_snapshot.flags[key]`. */
 export function flagValueMatchesSnapshot(key: string, patchVal: unknown, snapVal: unknown): boolean {
+  if (key === "experimentalMultiSession") {
+    return validSessionControl(patchVal) && validSessionControl(snapVal)
+      && patchVal.enabled === snapVal.enabled && patchVal.maxWriteWorkers === snapVal.maxWriteWorkers;
+  }
   if (key === "uploadAllowlist") {
     const wanted = sanitizeUploadAllowlistSnapshot(patchVal) ?? [];
     const have = sanitizeUploadAllowlistSnapshot(snapVal) ?? [];
@@ -646,6 +654,16 @@ export function validatePatch(
         // 毫秒,0 或 1000..3_600_000;1..999 是「按秒填了」的形状,拒绝而不是给一个亚秒超时。
         if (!isValidTimeoutMs(val)) {
           return { field: "flags.timeout", reason: TIMEOUT_MS_REASON };
+        }
+        break;
+      case "experimentalMultiSession":
+        if (model !== undefined || channels !== undefined || Object.keys(flags).length !== 1) {
+          return { field: "flags.experimentalMultiSession", reason: "send session controls separately" };
+        }
+        if (!validSessionControl(val)) return { field: "flags.experimentalMultiSession", reason: "expected enabled and 2–4 slots" };
+        if (val.enabled && !isAntigravityRuntime(nodeRuntime) && !isGrokAcpRuntime(nodeRuntime)
+            && !isCodexAppServerRuntime(nodeRuntime) && nodeRuntime !== "codex-sdk" && nodeRuntime !== "codex") {
+          return { field: "flags.experimentalMultiSession", reason: "requires managed Codex App Server, Codex SDK, Antigravity ACP or Grok ACP" };
         }
         break;
       case "uploadAllowlist": {
