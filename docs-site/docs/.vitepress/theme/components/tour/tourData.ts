@@ -1,423 +1,155 @@
+// The example workspace is already connected to a Hub. No credentials, file access or
+// model requests are needed. See scripts/check-tour-client.mjs for the client contracts.
 export type TourLang = 'zh' | 'en'
-export type TourMode = 'guided' | 'sandbox'
 export type DeviceFrame = 'desktop' | 'mobile'
-export type StageView = 'chat' | 'warroom'
-export type InspectorTab = 'tasks' | 'profile' | 'rules'
 export type VisitorOs = 'macos' | 'windows' | 'linux' | 'ios' | 'android'
-export type RuntimeKind = 'claude' | 'codex' | 'opencode' | 'agy'
+export type Translate = (zh: string, en: string) => string
+export type Runtime = 'codex' | 'claude' | 'opencode' | 'agy'
+export type Waiting = 'delivered' | 'queued' | 'starting' | 'thinking'
+export type Act = 1 | 2 | 3 | 4
+export type WizardStep = 'name' | 'runtime' | 'model' | 'confirm'
 
-export interface GuidedStep {
-  id: string
-  act: 1 | 2 | 3 | 4
-  target: string
-  titleZh: string
-  titleEn: string
-  hintZh: string
-  hintEn: string
+// App.tsx keeps Settings last and puts the server entry inside Settings on phones.
+export const DESKTOP_TABS = ['agents', 'tasks', 'scheduled', 'messages', 'server', 'org', 'studio', 'settings'] as const
+export const MOBILE_TABS = ['agents', 'tasks', 'org', 'scheduled', 'settings'] as const
+export const CHAT_TOOLS = ['tasks', 'schedules', 'rules', 'skills', 'files', 'logs'] as const
+export type Tab = typeof DESKTOP_TABS[number]
+
+export const HOSTS = [
+  { id: 'mac', name: 'Mac mini', os: 'macOS', tools: ['codex', 'claude', 'opencode'] },
+  { id: 'linux', name: 'dev-linux', os: 'Ubuntu', tools: ['codex', 'agy'] },
+] as const
+export type HostId = typeof HOSTS[number]['id']
+
+// Available tools are a sample of what these two hosts report, not a platform matrix.
+// Quick create uses the host account for Codex / Claude Code and the V1 OpenCode catalog.
+export const TOOLS: Record<Runtime, { name: string, prefix: string, models: string[] }> = {
+  codex: { name: 'Codex', prefix: 'Codex', models: [] },
+  claude: { name: 'Claude Code', prefix: 'Claude', models: [] },
+  opencode: { name: 'OpenCode', prefix: 'OpenCode', models: ['opencode/mimo-v2.6-flash-free', 'opencode/north-mini-code-free'] },
+  agy: { name: 'Antigravity', prefix: 'Antigravity', models: ['gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-neon-low'] },
 }
 
-export interface RoleOption {
-  id: string
-  nameZh: string
-  nameEn: string
+export interface Turn {
+  prompt: string
+  reply?: string
+  waiting?: Waiting
+  forwarded?: boolean
+  vaultRequest?: boolean
+}
+
+export function wizardSteps(runtime: Runtime): WizardStep[] {
+  return TOOLS[runtime].models.length > 1
+    ? ['name', 'runtime', 'model', 'confirm'] : ['name', 'runtime', 'confirm']
+}
+export interface Agent {
   alias: string
-  deptZh: string
-  deptEn: string
-  initials: string
-  accent: string
-  descZh: string
-  descEn: string
+  host: HostId
+  runtime: Runtime
+  model?: string
+  folder?: string
+  autoExecute?: boolean
+  draft: string
+  unread: number
+  turns: Turn[]
 }
 
-export interface ModelPreset {
-  id: string
-  runtime: RuntimeKind
-  badgeZh: string
-  badgeEn: string
-  labelZh: string
-  labelEn: string
-  model: string
-  noteZh: string
-  noteEn: string
+export function hostName(id: HostId) {
+  return HOSTS.find(host => host.id === id)!.name
 }
 
-export interface ToolCallPill {
-  id: string
-  kind: 'read' | 'test' | 'patch' | 'dispatch'
-  labelZh: string
-  labelEn: string
-  detail: string
-  duration: string
+// New nodes without a Hub avatar use the client's stable UTF-16 pool selection.
+export function avatarFile(alias: string) {
+  let hash = 5381
+  for (let i = 0; i < alias.length; i++) hash = ((hash << 5) + hash + alias.charCodeAt(i)) >>> 0
+  return 'avatar-' + String(hash % 20 + 1).padStart(2, '0') + '.webp'
 }
 
-export interface DeliveryCard {
-  id: string
-  prTag: string
-  titleZh: string
-  titleEn: string
-  summaryZh: string
-  summaryEn: string
-  checksZh: string
-  checksEn: string
-  diffStat: string
-  canHandoff?: boolean
+export function suggestName(runtime: Runtime, agents: Agent[]) {
+  // The generated alias is independent of the interface language.
+  const prefix = TOOLS[runtime].prefix + '助手'
+  const names = new Set(agents.map(a => a.alias.toLowerCase()))
+  let i = 1
+  while (names.has((prefix + i).toLowerCase())) i++
+  return prefix + i
 }
 
-export interface ChatMessage {
-  id: string
-  sender: 'user' | 'agent' | 'system'
-  author: string
-  time: string
-  textZh: string
-  textEn: string
-  thinkingZh?: string[]
-  thinkingEn?: string[]
-  tools?: ToolCallPill[]
-  delivery?: DeliveryCard
-  receiptBadgeZh?: string
-  receiptBadgeEn?: string
+// Keep the docs build self-contained. The shared Hub NODE_NAME_CASES exercise this copy.
+export function nameError(raw: string, agents: Agent[], t: Translate) {
+  const name = raw.trim()
+  if (!name) return t('名字不能为空', 'Enter a name')
+  if ([...name].length > 64) return t('名字最多 64 个字符', 'Use at most 64 characters')
+  if (name !== name.normalize('NFC')) return t('名字需要是 Unicode NFC 规范形式', 'Use Unicode NFC for the name')
+  if (name.startsWith('-')) return t('名字不能以 - 开头', 'A name cannot start with a hyphen')
+  if (!/^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_-]*$/u.test(name)) {
+    return t('名字只能用文字、字母、数字、_ 和 -', 'Use letters, numbers, underscores and hyphens')
+  }
+  if (agents.some(a => a.alias.toLowerCase() === name.toLowerCase())) return t('节点名字已被使用', 'This name is already in use')
+  return ''
 }
 
-export interface TourEmployee {
-  id: string
-  alias: string
-  roleZh: string
-  roleEn: string
-  deptZh: string
-  deptEn: string
-  initials: string
-  accent: string
-  hostZh: string
-  hostEn: string
-  runtime: RuntimeKind
-  model: string
-  status: 'connecting' | 'online' | 'working' | 'reviewing' | 'done'
-  usage24h: string
-  skillsZh: string[]
-  skillsEn: string[]
-  rulesZh: string[]
-  rulesEn: string[]
+// agent-network-app/src/first-chat-starter.ts
+export const STARTERS = {
+  zh: [
+    { id: 'plan', label: '拆解任务', text: '我要准备一场产品发布会。请拆成 3 个步骤，列出每一步要交付什么。' },
+    { id: 'write', label: '写公众号', text: '写一段公众号开场白，介绍如何用手机指挥电脑上的 AI。只写草稿，不发布。' },
+  ],
+  en: [
+    { id: 'plan', label: 'Plan a project', text: 'Help me plan a product launch. List three steps and the result of each step.' },
+    { id: 'write', label: 'Draft a post', text: 'Draft a post about using ANet to control a computer from a phone. Do not publish.' },
+  ],
 }
-
-export interface StarterPrompt {
-  id: string
-  titleZh: string
-  titleEn: string
-  promptZh: string
-  promptEn: string
-}
-
-export interface ActMeta {
-  act: 1 | 2 | 3 | 4
-  shortZh: string
-  shortEn: string
-  titleZh: string
-  titleEn: string
-}
-
-export const TOUR_ACTS: ActMeta[] = [
-  { act: 1, shortZh: '创建员工', shortEn: 'Create', titleZh: '选择岗位和 AI', titleEn: 'Pick a role and AI' },
-  { act: 2, shortZh: '首次派单', shortEn: 'Chat', titleZh: '发任务，收回复', titleEn: 'Send a task and get a reply' },
-  { act: 3, shortZh: '团队接力', shortEn: 'Handoff', titleZh: '转交验收', titleEn: 'Hand off for review' },
-  { act: 4, shortZh: '本机使用', shortEn: 'Install', titleZh: '获取客户端', titleEn: 'Get the app' },
-]
-
-export const GUIDED_STEPS: GuidedStep[] = [
-  {
-    id: 'open-create', act: 1, target: 'add-employee',
-    titleZh: '点「＋」创建数字员工', titleEn: 'Select + to add an agent',
-    hintZh: '电脑和 AI 就绪后，创建约需 30 秒。初次环境准备可能另需 1–3 分钟。',
-    hintEn: 'Allow about 30 seconds once your computer and AI are ready. First-time setup may take another 1–3 minutes.',
-  },
-  {
-    id: 'pick-preset', act: 1, target: 'preset-ready',
-    titleZh: '选岗位和 AI', titleEn: 'Choose a role and AI',
-    hintZh: '试试 OpenCode 免费预设，无需密钥。也可以选择已在本机登录的工具。',
-    hintEn: 'Try the free OpenCode preset without an API key, or pick a tool signed in on your computer.',
-  },
-  {
-    id: 'confirm-create', act: 1, target: 'confirm-create',
-    titleZh: '确认创建', titleEn: 'Confirm your choices',
-    hintZh: '点「创建并上线」，等状态灯变绿就能发任务。',
-    hintEn: 'Select “Create & go online”. A green dot means your agent is ready.',
-  },
-  {
-    id: 'send-task', act: 2, target: 'starter-chip',
-    titleZh: '先选一条示例', titleEn: 'Pick an example',
-    hintZh: '点气泡填入草稿，改好后再发送。也可以直接发送只读检查。',
-    hintEn: 'Choose a bubble to edit a draft, or send a read-only check straight away.',
-  },
-  {
-    id: 'inspect-delivery', act: 2, target: 'delivery-card',
-    titleZh: '查看首条回复', titleEn: 'Check the first reply',
-    hintZh: '点交付卡片查看测试结果，接下来把补丁交给同事验收。',
-    hintEn: 'Review the sample test results and select the delivery card to prepare a handoff.',
-  },
-  {
-    id: 'open-warroom', act: 3, target: 'nav-warroom',
-    titleZh: '进入作战台', titleEn: 'Open the War Room',
-    hintZh: '点「作战台」，查看同事的在线状态和这次交接的进度。',
-    hintEn: 'Select the team view to see who is online and where your task goes next.',
-  },
-  {
-    id: 'relay-handoff', act: 3, target: 'dispatch-handoff',
-    titleZh: '转交测试验收', titleEn: 'Request a review',
-    hintZh: '交给 QA-Design 验收，回执也会出现在原对话。',
-    hintEn: 'Hand the patch to QA-Design. The review will also appear in your original chat.',
-  },
-  {
-    id: 'convert-download', act: 4, target: 'act4-download',
-    titleZh: '在自己的设备上使用 ANet', titleEn: 'Use ANet on your device',
-    hintZh: '下方已选好当前系统，也可以切换平台或继续自由体验。',
-    hintEn: 'Your platform is selected below. Switch platforms or keep exploring the demo.',
-  },
-]
-
-export const ROLE_OPTIONS: RoleOption[] = [
-  {
-    id: 'fullstack',
-    nameZh: '全栈研发',
-    nameEn: 'Fullstack Dev',
-    alias: 'Fullstack-Dev',
-    deptZh: '工程研发',
-    deptEn: 'Engineering',
-    initials: 'FD',
-    accent: '#a05716',
-    descZh: '读仓库、修 Bug、跑单测并提交干净补丁',
-    descEn: 'Reads repo, fixes bugs, runs tests & prepares clean patches',
-  },
-  {
-    id: 'designer',
-    nameZh: '产品设计',
-    nameEn: 'Product Design',
-    alias: 'Design-Lead',
-    deptZh: '体验设计',
-    deptEn: 'Design & UX',
-    initials: 'DL',
-    accent: '#7c3aed',
-    descZh: '桌面/手机响应式精修与交互走查',
-    descEn: 'Desktop & mobile UX polish and visual audits',
-  },
-  {
-    id: 'qa',
-    nameZh: '自动化验收',
-    nameEn: 'QA Automation',
-    alias: 'QA-Guard',
-    deptZh: '质量保障',
-    deptEn: 'Quality',
-    initials: 'QG',
-    accent: '#0d9488',
-    descZh: '端到端回归测试、截图核对与发布门禁',
-    descEn: 'E2E regression tests, screenshots & release gates',
-  },
-]
-
-export const MODEL_PRESETS: ModelPreset[] = [
-  {
-    id: 'builtin-free', runtime: 'opencode', model: 'opencode/mimo-v2.6-flash-free',
-    badgeZh: '已就绪', badgeEn: 'Ready',
-    labelZh: 'OpenCode 免费预设 · 无需密钥', labelEn: 'Free OpenCode preset · No API key',
-    noteZh: '使用这台电脑上的内置免费模型', noteEn: 'Use a bundled model on this computer',
-  },
-  {
-    id: 'codex-sub', runtime: 'codex', model: 'openai/gpt-5.4-codex',
-    badgeZh: '已登录', badgeEn: 'Signed in',
-    labelZh: 'Codex', labelEn: 'Codex',
-    noteZh: '沿用本机 ChatGPT 登录', noteEn: 'Use the local ChatGPT sign-in',
-  },
-  {
-    id: 'claude-sub', runtime: 'claude', model: 'claude-sonnet-4-5',
-    badgeZh: '已登录', badgeEn: 'Signed in',
-    labelZh: 'Claude Code', labelEn: 'Claude Code',
-    noteZh: '沿用本机 Claude 登录', noteEn: 'Use the local Claude sign-in',
-  },
-  {
-    id: 'agy-sub', runtime: 'agy', model: 'gemini-3.5-pro',
-    badgeZh: '已登录', badgeEn: 'Signed in',
-    labelZh: 'AGY', labelEn: 'AGY',
-    noteZh: '沿用本机 Google 登录', noteEn: 'Use the local Google sign-in',
-  },
-]
-
-export const STARTER_PROMPTS: StarterPrompt[] = [
-  {
-    id: 'auth-502',
-    titleZh: '排查登录故障', titleEn: 'Fix a sign-in issue',
-    promptZh: '登录时偶尔出现 502。请找出原因，修复后补上回归测试。',
-    promptEn: 'Fix occasional 502s on sign-in and add a test.',
-  },
-  {
-    id: 'test-retry',
-    titleZh: '补充测试', titleEn: 'Test the retry logic',
-    promptZh: '请用测试复现登录重试失败的问题，再修复它。',
-    promptEn: 'Test failed sign-ins and patch the retry logic.',
-  },
-]
-
 export const READ_ONLY_CHECK = {
   zh: '【只读验证】请不要修改、创建或删除任何文件。直接检查当前工作目录状态（是否为空目录）并确认你的运行时与基础环境信息，用 3 条简短要点回复我，让我确认连接已就绪。',
   en: '[Read-only check] Do not modify, create, or delete any files. Check the current working directory status (including whether it is empty) and confirm your runtime and basic environment info, then reply in 3 short bullet points so I can verify everything is ready.',
 }
 
-export const INITIAL_EMPLOYEES: TourEmployee[] = [
-  {
-    id: 'qa-design',
-    alias: 'QA-Design',
-    roleZh: '设计 / 测试验收',
-    roleEn: 'QA & Visual Review',
-    deptZh: '体验与质量',
-    deptEn: 'Design & QA',
-    initials: 'QD',
-    accent: '#0d9488',
-    hostZh: 'Mac mini M4',
-    hostEn: 'Mac mini M4',
-    runtime: 'agy',
-    model: 'gemini-3.5-pro',
-    status: 'online',
-    usage24h: '164K',
-    skillsZh: ['桌面+手机视口走查', 'Playwright 回归门禁', 'PR 验收回执'],
-    skillsEn: ['Desktop/Mobile Audit', 'Playwright Regression', 'PR Sign-off Receipt'],
-    rulesZh: ['严禁跳过 390px 移动端断言', '所有验收结论附具体通过数'],
-    rulesEn: ['Never skip 390px mobile checks', 'Include exact pass counts in receipts'],
-  },
-  {
-    id: 'architect',
-    alias: 'Architect',
-    roleZh: '系统架构师',
-    roleEn: 'Systems Architect',
-    deptZh: '工程研发',
-    deptEn: 'Engineering',
-    initials: 'AR',
-    accent: '#d97706',
-    hostZh: '云端研发机 · Ubuntu',
-    hostEn: 'Cloud Dev · Ubuntu',
-    runtime: 'claude',
-    model: 'claude-opus-4-6',
-    status: 'online',
-    usage24h: '482K',
-    skillsZh: ['架构评审 RFC', '安全边界核查', 'PR 拆分建议'],
-    skillsEn: ['Architecture RFC', 'Security Boundary Audit', 'PR Splitting'],
-    rulesZh: ['禁止在日志或回复中暴露密钥明文', '优先本地零侵入验证'],
-    rulesEn: ['Never expose plaintext secrets in logs', 'Prefer local zero-impact verification'],
-  },
-]
-
-export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
-  'qa-design': [
-    {
-      id: 'qd-1',
-      sender: 'agent',
-      author: 'QA-Design',
-      time: '09:28',
-      textZh: '已就位，桌面（1440×900）与手机（390×844）走查环境全部待命。研发提交交付卡片后可直接转交给我验收。',
-      textEn: 'Ready on desktop (1440×900) and mobile (390×844) harnesses. Hand off any delivery card whenever engineering finishes.',
-    },
-  ],
-  architect: [
-    {
-      id: 'ar-1',
-      sender: 'user',
-      author: 'You',
-      time: '09:14',
-      textZh: '帮我确认一下登录网关限流策略和重试上限建议。',
-      textEn: 'Confirm the sign-in gateway rate-limit policy and recommended retry cap.',
-    },
-    {
-      id: 'ar-2',
-      sender: 'agent',
-      author: 'Architect',
-      time: '09:15',
-      textZh: '建议把上游重试上限收敛到 2 次并启用指数退避（120ms → 360ms），避免瞬时连接池打满导致偶发 502。详细 RFC 已挂在任务 #101。',
-      textEn: 'Cap upstream retries at 2 with exponential backoff (120ms → 360ms) to prevent pool saturation and intermittent 502s. Full RFC attached to #101.',
-      delivery: {
-        id: 'rfc-101',
-        prTag: 'RFC #101',
-        titleZh: '登录网关重试退避与连接池保护规范',
-        titleEn: 'Auth Gateway Retry Backoff & Pool Guard RFC',
-        summaryZh: '定义 maxRetries=2、熔断阈值与压测基线，供研发直接落地。',
-        summaryEn: 'Defines maxRetries=2, breaker thresholds, and load-test baselines for implementation.',
-        checksZh: '架构评审通过 · 零破坏性变更',
-        checksEn: 'Architecture approved · Non-breaking',
-        diffStat: 'docs/rfc-101.md',
-      },
-    },
-  ],
+export function sampleReply(lang: TourLang, agent: Agent, prompt: string, forwarded = false) {
+  const t: Translate = (zh, en) => lang === 'zh' ? zh : en
+  if (forwarded) return t(
+    '收到转发的内容了。你希望我核对哪些细节？',
+    'I received the forwarded message. What would you like me to check?',
+  )
+  if (prompt === READ_ONLY_CHECK[lang]) {
+    const folder = agent.folder || t('自动创建的工作目录', 'New working folder')
+    return [
+      '1. ' + folder + t(agent.folder ? '（示例项目）' : '（空）', agent.folder ? ' (sample project)' : ' (empty)'),
+      '2. ' + hostName(agent.host) + ' · ' + TOOLS[agent.runtime].name + (agent.model ? ' · ' + agent.model : ''),
+      '3. ' + t('模拟连接正常，未访问或修改你的文件。', 'Simulated connection ready. No personal files were accessed or changed.'),
+    ].join('\n')
+  }
+  if (prompt === STARTERS[lang][0].text) return t(
+    '1. 确定受众和主打卖点，写出一页发布简报。\n2. 准备演示并彩排，交付演示稿和现场流程表。\n3. 发布后整理反馈，交付数据复盘和后续行动清单。',
+    '1. Define the audience and key benefit. Write a one-page launch brief.\n2. Rehearse the demo. Prepare the slides and run sheet.\n3. Collect feedback. Deliver a results report and a follow-up checklist.',
+  )
+  if (prompt === STARTERS[lang][1].text) return t(
+    '草稿\n出门才想起有份报告要整理？打开手机上的 ANet，把要求发给电脑上的 AI。等你到站，回到同一段对话就能看进度、补充要求、收取结果。',
+    'Draft\nRemember a report you forgot to finish just as you leave home? Open ANet on your phone and send instructions to the AI on your computer. Check progress, add details and read the result in the same chat.',
+  )
+  if (/^请只回复[“‘'"]?已连接[”’'"]?[。！!]?$/u.test(prompt)) return '已连接'
+  if (/^reply (?:only )?(?:with )?["“']?connected["”']?\.?$/i.test(prompt)) return 'Connected'
+  return t(
+    '模拟消息已送达 ' + agent.alias + '。自定义内容只演示收发流程，未调用 AI 或执行任务。',
+    'Simulated delivery to ' + agent.alias + '. Custom messages demonstrate delivery only. No AI was called and no task ran.',
+  )
 }
 
-export const ACT2_STREAM_TEMPLATE = {
-  thinkingZh: [
-    '读取 auth-gateway/retry.ts 与连接池配置，定位 502 重试链路…',
-    '发现上游瞬时抖动时 retryLimit=6 无退避，导致连接池耗尽；按 RFC #101 收敛为 2 次指数退避。',
-    '运行 auth.retry.test.ts 验证 6 项并发与超时边界全部通过。',
-  ],
-  thinkingEn: [
-    'Inspecting auth-gateway/retry.ts and pool config to trace 502 retry bursts…',
-    'Found unbounded retryLimit=6 without backoff exhausting the pool; applying RFC #101 cap (2 retries + backoff).',
-    'Running auth.retry.test.ts across 6 concurrency & timeout edge cases — all green.',
-  ],
-  tools: [
+export function exampleAgents(lang: TourLang): Agent[] {
+  const example: Agent = {
+    alias: 'Architect', host: 'linux', runtime: 'codex', draft: '', unread: 0, turns: [],
+  }
+  const prompt = STARTERS[lang][0].text
+  example.turns.push({ prompt, reply: sampleReply(lang, example, prompt) })
+  return [
+    example,
+    { alias: 'QA-Design', host: 'mac', runtime: 'claude', draft: '', unread: 0, turns: [] },
     {
-      id: 't-read',
-      kind: 'read' as const,
-      labelZh: '读取代码',
-      labelEn: 'Read code',
-      detail: 'auth-gateway/retry.ts',
-      duration: '18ms',
+      alias: 'Release-Ops', host: 'linux', runtime: 'agy', model: TOOLS.agy.models[0], draft: '', unread: 0,
+      turns: [{
+        prompt: lang === 'zh' ? '帮我检查演示环境的发布配置。' : 'Check the release settings in the demo environment.',
+        reply: lang === 'zh' ? '需要示例保险库的授权才能继续。' : 'I need access to a key in the sample vault to continue.',
+        vaultRequest: true,
+      }],
     },
-    {
-      id: 't-test',
-      kind: 'test' as const,
-      labelZh: '运行测试',
-      labelEn: 'Run tests',
-      detail: 'auth.retry.test.ts · 6/6 pass',
-      duration: '410ms',
-    },
-    {
-      id: 't-patch',
-      kind: 'patch' as const,
-      labelZh: '生成补丁',
-      labelEn: 'Build patch',
-      detail: 'fix(auth): cap retry backoff (+38 -9)',
-      duration: '92ms',
-    },
-  ],
-  replyZh: '登录请求重试过于频繁，挤满了连接池。已把重试限制为两次，并逐次延长间隔。6 项测试全部通过。',
-  replyEn: 'Too many retries exhausted the connection pool. I capped retries at two and added a longer delay each time. All six tests passed.',
-  delivery: {
-    id: 'pr-128',
-    prTag: 'PR #128',
-    titleZh: '修复登录网关偶发 502 并补齐退避单测',
-    titleEn: 'Fix intermittent sign-in 502 & add retry backoff tests',
-    summaryZh: '更新了重试逻辑和回归测试。',
-    summaryEn: 'Updated retry logic and regression tests.',
-    checksZh: '6/6 单测通过 · 0 Lint 警告',
-    checksEn: '6/6 tests passed · 0 lint warnings',
-    diffStat: '+38 -9 · 2 files',
-    canHandoff: true,
-  },
+  ]
 }
-
-export const WARROOM_TASKS = [
-  {
-    id: '#128',
-    primary: true,
-    priority: 'P0',
-    titleZh: '修复登录网关偶发 502 与连接池退避',
-    titleEn: 'Fix sign-in 502 & retry pool backoff',
-    owner: 'Fullstack-Dev',
-    reviewer: 'QA-Design',
-    tagsZh: ['网关', '可靠性'],
-    tagsEn: ['Gateway', 'Reliability'],
-  },
-  {
-    id: '#104',
-    primary: false,
-    priority: 'P1',
-    titleZh: '首页与下载页 390px 移动端布局巡检',
-    titleEn: '390px mobile layout audit on landing & downloads',
-    owner: 'QA-Design',
-    reviewer: 'Architect',
-    tagsZh: ['移动端', '体验'],
-    tagsEn: ['Mobile', 'UX'],
-  },
-]

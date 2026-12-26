@@ -159,6 +159,11 @@ jobs:
         run: npm run test:home-mobile
         working-directory: docs-site
 
+      - name: ANet tour and interactive homepage (desktop and phone, Chinese and English)
+        timeout-minutes: 4
+        run: npm run test:tour
+        working-directory: docs-site
+
       # 分母承重:上面那步在 docs/ 被清空时**也会 rc=0** —— 0 个页面、0 条死链,
       # 打印出来和真绿几乎一样。把「磁盘上有几篇 md」和「渲染出几个 html」绑在一起。
       - name: rendered-page denominator

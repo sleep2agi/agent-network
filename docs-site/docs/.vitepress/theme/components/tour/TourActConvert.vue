@@ -82,16 +82,16 @@ const osPitch = computed<Record<VisitorOs, { title: string; subtitle: string; no
   macos: {
     title: t('下载 ANet macOS 客户端', 'Download ANet for macOS'),
     subtitle: t(
-      '安装后打开「本地工作区」即可启用内置 Hub，无需云服务器，直接招入数字员工并沿用本机 Codex / Claude Code / AGY。',
-      'Choose Local Workspace to start the built-in Hub — no cloud server required. Reuse your local Codex, Claude Code, or AGY.',
+      '打开「创建本地工作区」或登录团队 Hub。在 Agent 列表点「＋」，选好运行位置和可用的 AI，再创建节点。',
+      'Create a local workspace or sign in to a team Hub. Choose + under Agents, select a computer and an available AI tool, then create your node.',
     ),
     note: t('支持 Apple Silicon（DMG 一键拖入应用程序）', 'Apple Silicon DMG · Drag into Applications'),
   },
   windows: {
     title: t('下载 ANet Windows 客户端', 'Download ANet for Windows'),
     subtitle: t(
-      '安装后即可打开内置本地 Hub 体验完整会话；在 Windows 上创建本机节点可直接使用本机终端 anet CLI 或 WSL2。',
-      'Launch the built-in Hub right away; create local nodes via anet CLI in terminal or WSL2 without needing a cloud server.',
+      '创建本地工作区，或登录团队 Hub 使用已有节点。Windows 可用的 AI 工具取决于主机环境，详见下载页的接入说明。',
+      'Create a local workspace or join a team Hub and use an existing node. Check the download page for AI tools available on Windows.',
     ),
     note: t('Windows 10 / 11（EXE 安装向导，另提供企业 MSI）', 'Windows 10 / 11 EXE installer (MSI also available)'),
   },
@@ -106,8 +106,8 @@ const osPitch = computed<Record<VisitorOs, { title: string; subtitle: string; no
   ios: {
     title: t('在 iPhone 或 iPad 上使用 ANet', 'ANet for iPhone and iPad'),
     subtitle: t(
-      '连接电脑或团队的 Hub，就能在手机上发任务、看进度和收回复。',
-      'Connect to your desktop or team Hub to send tasks, track progress and read replies.',
+      '登录手机可访问的 Hub，打开在线 Agent 发任务。新建节点时先选运行它的电脑或服务器。',
+      'Sign in to a Hub reachable from your phone and open an online agent. To create a node, first select its computer or server.',
     ),
     note: t(
       '中国大陆区暂未上架。已获得 TestFlight 邀请的用户可按邀请说明安装。',
@@ -117,8 +117,8 @@ const osPitch = computed<Record<VisitorOs, { title: string; subtitle: string; no
   android: {
     title: t('下载 ANet Android 客户端，手机随时掌管团队', 'Download ANet for Android — manage agents on the go'),
     subtitle: t(
-      '安装 APK 后登录同一 Hub 地址，出门用手机给电脑/服务器上的数字员工发任务、看 Thinking 过程与交付卡片。',
-      'Install the APK and sign in to your Hub to assign tasks, inspect live streams, and approve handoffs from your phone.',
+      '安装 APK 后登录手机可访问的 Hub，打开在线 Agent 发任务。长按回复可以转发给其他 Agent。',
+      'Install the APK, sign in to a Hub reachable from your phone and open an online agent. Press and hold a reply to forward it to another agent.',
     ),
     note: t('Android 7.0+ 通用 APK，提供国内镜像与 GitHub 双线路', 'Android 7.0+ universal APK · Mirror & GitHub links'),
   },
@@ -183,7 +183,9 @@ onMounted(() => {
 })
 
 const downloadPageHref = computed(() => withBase(t('/download', '/en/download')))
-const gettingStartedHref = computed(() => withBase(t('/guide/getting-started#desktop', '/en/guide/getting-started#desktop')))
+const phone = computed(() => selectedOs.value === 'ios' || selectedOs.value === 'android')
+const gettingStartedHref = computed(() => withBase(t('/guide/getting-started', '/en/guide/getting-started'))
+  + (phone.value ? '#connect-client' : selectedOs.value === 'linux' ? '#deploy-hub' : '#desktop'))
 const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/install')))
 </script>
 
@@ -197,7 +199,7 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
     <div class="convert-head">
       <div>
         <span class="convert-kicker">
-          {{ completed ? t('第 4 幕 · 已完成交接', 'Act 4 · Walkthrough Complete') : t('第 4 幕 · 获取客户端', 'Act 4 · Replay Locally') }}
+          {{ completed ? t('第 4 步 · 下载使用', 'Step 4 · Get the app') : t('获取客户端', 'Get the app') }}
         </span>
         <h2>{{ osPitch[selectedOs].title }}</h2>
         <p>{{ osPitch[selectedOs].subtitle }}</p>
@@ -262,12 +264,18 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
 
         <p v-if="currentAsset && selectedOs !== 'ios'" class="cli-note">{{ osPitch[selectedOs].note }}</p>
         <div class="cta-links">
-          <a :href="gettingStartedHref">{{ t('本机 3 步上手指南', '3-step local quickstart') }} →</a>
+          <a :href="gettingStartedHref">{{ phone ? t('手机连接电脑', 'Connect your phone')
+            : selectedOs === 'linux' ? t('部署 Hub', 'Deploy a Hub') : t('桌面端上手指南', 'Desktop quickstart') }} →</a>
           <a :href="downloadPageHref">{{ t('查看全平台安装包与校验', 'All platforms & checksums') }} →</a>
         </div>
       </div>
 
-      <div class="convert-cli">
+      <div v-if="phone" class="convert-cli">
+        <strong>{{ t('用同一个账号和网络登录', 'Use the same account and network') }}</strong>
+        <p class="cli-note">{{ t('填写手机可以访问的 Hub 地址。桌面端的本地工作区默认只允许本机连接。', 'Enter a Hub address reachable from your phone. By default, a local workspace only accepts connections from its own computer.') }}</p>
+        <p class="cli-note">{{ t('让电脑保持开机联网，给在线节点发「请只回复已连接」，再在电脑上查看同一段对话。', 'Keep the computer online. Send “Reply only with Connected” to an online agent, then open the same chat on your computer.') }}</p>
+      </div>
+      <div v-else class="convert-cli">
         <div class="cli-top">
           <span>{{ t('或用终端一行启动本地 Hub', 'Or start a local Hub in terminal') }}</span>
           <button type="button" class="copy-btn" @click="copyCli">
@@ -275,7 +283,7 @@ const installGuideHref = computed(() => withBase(t('/guide/install', '/en/guide/
           </button>
         </div>
         <code>{{ cliCommand }}</code>
-        <p class="cli-note">{{ t('电脑和 AI 就绪后，创建员工约需 30 秒。首次准备环境可能另需 1–3 分钟。', 'Creating an agent takes about 30 seconds once your computer and AI are ready. Initial setup may take another 1–3 minutes.') }}</p>
+        <p class="cli-note">{{ t('这条命令只启动 Hub。要运行任务，还需连接一台已准备好 AI 工具的电脑。', 'This starts the Hub. To run tasks, connect a computer with an AI tool set up.') }}</p>
       </div>
     </div>
   </section>

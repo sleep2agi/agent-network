@@ -256,7 +256,7 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
         <img v-for="theme in ['light', 'dark']" :key="theme" :class="theme + '-shot'"
           :src="`/network/${shot.id}-${theme}.webp`" :alt="shot.title" width="2880" height="1800" loading="lazy"/>
       </a>
-      <details id="workspace"><summary>{{ tr('打开交互演示，试试派活和审批', 'Try assigning and approving tasks') }}</summary>
+      <details id="workspace"><summary>{{ tr('打开交互演示，试试发任务和授权', 'Try sending tasks and granting access') }}</summary>
         <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
       </details>
     </section>

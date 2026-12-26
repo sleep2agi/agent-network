@@ -10,6 +10,10 @@ Fixed an issue where Antigravity nodes could replay earlier replies and attachme
 
 Headless nodes will decline requests they cannot authorize immediately. On macOS, restart checks registered orphan processes and preserves the original thread when ownership cannot be verified. Approvals in shared terminals stay with the user. The default `browser-use` skill now includes the metadata required to load.
 
+## Website · Create a node and forward a reply {#interactive-tour}
+
+In the [interactive tour](/en/tour), select + to set up a node on desktop or pick a server first on mobile. Chat examples fill a draft. **Send read-only check** sends a request immediately. Right-click a reply on desktop or press and hold on mobile to forward it to another agent. The homepage demo uses the same controls. Messages and access grants are simulated in your browser.
+
 ## Downloads · iPhone and iPad {#ios-app-store}
 
 The [download page](/en/download#ios) now links to the App Store for iOS and iPadOS 16.4 or later. The app is not yet available in mainland China. Sign in with the same Hub address and account you use on your computer to [send your first task](/en/guide/getting-started#connect-client).
