@@ -26,10 +26,13 @@ assert(tour.nameError(' architect ', agents, zh))
 assert.equal(tour.suggestName('codex', [{ alias: 'Codex助手1' }]), 'Codex助手2')
 for (const lang of ['zh', 'en']) {
   const [plan, write] = tour.STARTERS[lang]
-  assert.match(tour.sampleReply(lang, agents[0], plan.text), /^1\..*\n2\..*\n3\./)
+  const planReply = tour.sampleReply(lang, agents[0], plan.text)
+  assert.match(planReply, /^1\..*\n2\..*\n3\./)
   assert.match(tour.sampleReply(lang, agents[0], write.text), /^(草稿|Draft)\n/)
   assert.match(tour.sampleReply(lang, agents[0], plan.text + '?'), /未调用 AI|No AI was called/)
   assert.match(tour.sampleReply(lang, agents[0], tour.READ_ONLY_CHECK[lang]), /dev-linux · Codex/)
+  assert.match(tour.sampleReply(lang, agents[1], planReply, true), /已核对转发方案|Reviewed the forwarded plan/)
+  assert.match(tour.sampleReply(lang, agents[1], 'custom', true), /已核对转发内容|Reviewed the forwarded content/)
 }
 console.log('PASS tour data, both languages and ' + NODE_NAME_CASES.length + ' Hub name cases')
 

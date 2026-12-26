@@ -24,6 +24,7 @@ export function useTour(lang: TourLang, embedded: boolean) {
   const menu = ref<Turn>()
   const picking = ref(false)
   const search = ref('')
+  const ignoreReleaseClick = ref(false)
   const createStep = ref<CreateStep>()
   const starter = STARTERS[lang]
   const timers = new Set<number>()
@@ -37,10 +38,16 @@ export function useTour(lang: TourLang, embedded: boolean) {
   }
   onUnmounted(cancelTimers)
 
+  function openMenu(turn: Turn, fromLongPress = false) {
+    if (fromLongPress) ignoreReleaseClick.value = true
+    else if (!menu.value) ignoreReleaseClick.value = false
+    menu.value = turn
+  }
   function closeMenu() {
     menu.value = undefined
     picking.value = false
     search.value = ''
+    ignoreReleaseClick.value = false
   }
   function replay() {
     cancelTimers()
@@ -258,7 +265,7 @@ export function useTour(lang: TourLang, embedded: boolean) {
   return reactive({
     lang, t, guided, frame, mobile, switchFrame, agents, active, list, tab, filter, showingChat,
     showTab, openChat, form, host, models, error, wizard, createStep, selectHost, selectTool,
-    openCreate, backCreate, nextCreate, starter, send, menu, picking, search, matches, closeMenu, forward,
+    openCreate, backCreate, nextCreate, starter, send, menu, picking, search, matches, ignoreReleaseClick, openMenu, closeMenu, forward,
     act, goal, jump, replay, destination, defaultRecipient, latestReply, target,
   })
 }

@@ -106,10 +106,24 @@ export const READ_ONLY_CHECK = {
 
 export function sampleReply(lang: TourLang, agent: Agent, prompt: string, forwarded = false) {
   const t: Translate = (zh, en) => lang === 'zh' ? zh : en
-  if (forwarded) return t(
-    '收到转发的内容了。你希望我核对哪些细节？',
-    'I received the forwarded message. What would you like me to check?',
-  )
+  if (forwarded) {
+    if (agent.alias === 'QA-Design') {
+      if (prompt.includes('发布简报') || prompt.includes('launch brief')) {
+        return t(
+          '已核对转发方案：3 步交付项清晰，建议第 2 步补上现场降级预案，并在发布前 15 分钟做一次全链路走查。',
+          'Reviewed the forwarded plan: all 3 deliverables are clear; add a live-demo fallback to step 2 and run a 15-minute pre-launch check.',
+        )
+      }
+      return t(
+        '已核对转发内容：核心结构清晰，建议发布前补充验收清单与边界回归项。',
+        'Reviewed the forwarded content: the structure is clear; add a quick acceptance checklist and edge-case pass before release.',
+      )
+    }
+    return t(
+      '已收到转发内容，核心信息清晰，可直接据此推进下一步。',
+      'Received the forwarded message. The key details are clear and ready for the next step.',
+    )
+  }
   if (prompt === READ_ONLY_CHECK[lang]) {
     const folder = agent.folder || t('自动创建的工作目录', 'New working folder')
     return [

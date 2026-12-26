@@ -289,15 +289,15 @@ watch(() => tour.act, async act => {
   .tour-wrap { width: auto; margin: 0 12px; }
   .hero-controls { display: grid; width: 100%; grid-template-columns: 1.12fr 1fr; }
   .seg-group { min-width: 0; }
-  .seg-btn { flex: 1; font-size: 12px; padding: 6px 1px; min-height: 36px; }
+  .seg-btn { flex: 1; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; padding: 6px 1px; min-height: 44px; }
   .act-stepper { margin: 8px 0 9px; }
-  .act-step { flex: 1; justify-content: center; flex-direction: column; font-size: 12px; gap: 4px; position: relative; padding-top: 4px; }
+  .act-step { flex: 1; justify-content: center; flex-direction: column; font-size: 12px; gap: 4px; position: relative; padding-top: 4px; min-height: 44px; }
   .act-step:not(:last-child)::after { position: absolute; top: 17px; left: calc(50% + 18px); width: calc(100% - 36px); margin: 0; }
   .guide-bar { align-items: stretch; flex-direction: column; padding: 10px; gap: 8px; }
   .guide-bar-copy { gap: 8px; align-items: flex-start; }
   .step-pill { min-width: 0; padding: 0; background: none; height: 21px; }
   .guide-bar-actions { gap: 6px; }
-  .guide-bar-actions .ctrl-btn { flex: 1; padding: 5px 2px; font-size: 12px; min-height: 40px; }
+  .guide-bar-actions .ctrl-btn { flex: 1; display: inline-flex; align-items: center; justify-content: center; padding: 5px 2px; font-size: 12px; min-height: 44px; }
 }
 @media (max-width: 700px) and (min-height: 760px) {
   .guided-phone .guide-bar { position: sticky; top: 48px; z-index: 2; box-shadow: 0 3px 8px #1f1a150d; }
