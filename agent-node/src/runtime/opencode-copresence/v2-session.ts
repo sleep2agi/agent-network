@@ -128,6 +128,25 @@ export function historyPollDelayMs(failures: number): number {
  * · 只补一次：`settled` 标志 + Hub 侧以 (task_id, thread, turn) 幂等
  */
 export const LATE_REPLY_CAP_MS = 60 * 60_000;
+/** #3806 — queue-miss 兜底迟到结果观察上限（10 分钟，远短于超时路径 60 分钟）。 */
+export const QUEUE_MISS_LATE_REPLY_CAP_MS = 10 * 60_000;
+
+export function queueMissLateReplyCapMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.ANET_OPENCODE_QUEUE_MISS_LATE_REPLY_CAP_MS);
+  return Number.isFinite(raw) && raw >= 100 && raw <= LATE_REPLY_CAP_MS
+    ? Math.trunc(raw)
+    : QUEUE_MISS_LATE_REPLY_CAP_MS;
+}
+
+function sleepUnref(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    (timer as unknown as { unref?: () => void })?.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /**
  * #3166 —— **共享 server 的「活着」判据**。
@@ -198,6 +217,8 @@ type LateReplyWatcherDeps = {
   interruptStalled?: () => Promise<boolean>;
   stallMs?: number;
   now?: () => number;
+  /** 会话关闭/外部中止信号：触发后立刻清理定时器并退出观察，零残留句柄。 */
+  signal?: AbortSignal;
 };
 
 /** A turn whose history has not moved for this long at window close is treated as wedged. */
@@ -228,10 +249,11 @@ export function watchLateReply(deps: LateReplyWatcherDeps): Promise<void> {
   let lastChangeAt = now();
   return (async () => {
     try { deps.onArmed?.(); } catch { /* 记录失败不影响观察 */ }
-    while (!settled && now() < deadline) {
+    while (!settled && now() < deadline && !deps.signal?.aborted) {
       if (!deps.isRunning()) return;
-      await (deps.sleep ? deps.sleep(POLL_INTERVAL_MS) : new Promise((r) => setTimeout(r, POLL_INTERVAL_MS)));
-      if (!deps.isRunning() || now() >= deadline) break;
+      const waitMs = Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - now()));
+      await (deps.sleep ? deps.sleep(POLL_INTERVAL_MS) : sleepUnref(waitMs, deps.signal));
+      if (!deps.isRunning() || deps.signal?.aborted || now() >= deadline) break;
       let after: OpenCodeV2Entry[] | null = null;
       try {
         after = await deps.readEntries();
@@ -257,7 +279,7 @@ export function watchLateReply(deps: LateReplyWatcherDeps): Promise<void> {
       }
       return;
     }
-    if (settled) return;
+    if (settled || deps.signal?.aborted) return;
     deps.log?.(`[opencode-copresence] late-reply window closed (${Math.round(capMs / 60000)} min) without a result`);
     // History never read ⇒ we cannot prove the live turn is ours: leave it.
     if (!deps.interruptStalled || lastSig === null || !deps.isRunning()) return;
@@ -538,6 +560,8 @@ interface V2HistoryReadResult {
    * queued in `/inbox` so the live-stream tracker can poison human TUI IDs.
    */
   historySlice: OpenCodeV2Entry[];
+  /** True when pagination stopped early due to queueDeadline or HISTORY_MAX_PAGES. */
+  truncated?: boolean;
 }
 
 async function readEntriesWithHistorySlice(
@@ -553,7 +577,7 @@ async function readEntriesWithHistorySlice(
     // A long history can span many slow pages. Recheck the native inbox
     // when admission expires, even if this scan hasn't found the prompt.
     const remaining = queueDeadline - Date.now();
-    if (remaining <= 0) break;
+    if (remaining <= 0) return { after: null, historySlice: newerFirst.reverse(), truncated: true };
     const body = await fetchOpenCodeJson(url, password, path, {}, Math.min(historyReadTimeoutMs(), remaining));
     const data: OpenCodeV2Entry[] = Array.isArray(body?.data) ? body.data : [];
     for (let i = 0; i < data.length; i++) {
@@ -574,7 +598,7 @@ async function readEntriesWithHistorySlice(
     }
     path = `/api/session/${sessionId}/message?limit=${HISTORY_PAGE_LIMIT}&cursor=${encodeURIComponent(next)}`;
   }
-  return { after: null, historySlice: newerFirst.reverse() };
+  return { after: null, historySlice: newerFirst.reverse(), truncated: true };
 }
 
 /** Entries after `messageId` (oldest first), or null when `messageId` is not
@@ -651,6 +675,7 @@ export async function openVettedOpenCodeV2Copresence(
   };
 
   let closed = false;
+  const closeAbort = new AbortController();
   // #3166 —— 从粘滞布尔改成时间戳（理由见 openCodeV2SessionAlive）
   let sharedDisconnectedAt: number | null = null;
   let queue = Promise.resolve();
@@ -1237,10 +1262,12 @@ export async function openVettedOpenCodeV2Copresence(
             if (!session.isRunning) throw new Error("OpenCode v2 serve exited while the network turn was pending");
             let after: OpenCodeV2Entry[] | null = null;
             let historySlice: OpenCodeV2Entry[] | null = null;
+            let historyReadOk = false;
             try {
               const read = await readEntriesWithHistorySlice(url, password, sessionId, messageId, queueDeadline);
               after = read.after;
               historySlice = read.historySlice;
+              historyReadOk = !read.truncated;
               readFailures = 0;
             } catch (error: any) {
               readFailures += 1;
@@ -1332,18 +1359,68 @@ export async function openVettedOpenCodeV2Copresence(
                 // It cannot count as a second absence of this message.
                 misses = 0;
               }
-              if (!queued) {
+              if (!historyReadOk) {
+                // #3806 — 读历史失败（serve 忙）或分页被截断，不能证明消息不在历史里，严禁累计 miss。
+                misses = 0;
+              } else if (!queued) {
                 // Delivered between the two reads, or removed. Two misses in
-                // a row (a full poll apart) means it left the queue unrun.
+                // a row (a full poll apart) means it may have left the queue unrun.
                 misses += 1;
                 if (misses >= 2) {
-                  // #4481 —— 文案不再把原因单向猜成「被 TUI 移除」：
-                  // 判据 + 会话/消息 id 一起带出去，Hub 的 last_update 上能直接分流。
-                  throw new Error(queueMissVerdict({
-                    sessionId, messageId, misses,
-                    waitedMs: Date.now() - submittedAt,
-                    everDelivered: delivered, everQueued,
-                  }).message);
+                  // #3806 — 抛错前脱离 queueDeadline 补一次独立终检（历史 + 队列），吃掉出队落盘竞态。
+                  let finalAfter: OpenCodeV2Entry[] | null = null;
+                  let finalReadOk = false;
+                  try {
+                    const finalRead = await readEntriesWithHistorySlice(url, password, sessionId, messageId);
+                    finalAfter = finalRead.after;
+                    finalReadOk = !finalRead.truncated;
+                    if (finalRead.historySlice.length) liveTracker?.ingestV2EntriesAfter(finalRead.historySlice);
+                  } catch {
+                    finalReadOk = false;
+                  }
+                  if (finalAfter) {
+                    misses = 0;
+                    delivered = true;
+                    queueDeadline = Infinity;
+                    evidence?.onConsumed?.();
+                    continue;
+                  }
+                  let finalQueued = true;
+                  if (finalReadOk) {
+                    try {
+                      finalQueued = await inboxHas(url, password, sessionId, messageId);
+                      if (finalQueued) everQueued = true;
+                    } catch {
+                      finalQueued = true;
+                    }
+                  }
+                  if (!finalReadOk || finalQueued) {
+                    misses = 0;
+                  } else {
+                    // 终检仍未见：挂有界 10min 迟到结果观察（不传 interruptStalled / onArmed）。
+                    if (evidence?.onLateReply) {
+                      void watchLateReply({
+                        threadId: sessionId,
+                        turnId: messageId,
+                        capMs: queueMissLateReplyCapMs(opts.env),
+                        signal: closeAbort.signal,
+                        readEntries: async () => {
+                          const rows = await readEntriesAfter(url, password, sessionId, messageId).catch(() => null);
+                          return rows && afterOwnedSteers(rows, turn.steers);
+                        },
+                        isRunning: () => session.isRunning,
+                        onLateReply: evidence.onLateReply,
+                        log: warn,
+                      });
+                    }
+                    // #4481 —— 文案不再把原因单向猜成「被 TUI 移除」：
+                    // 判据 + 会话/消息 id 一起带出去，Hub 的 last_update 上能直接分流。
+                    throw new Error(queueMissVerdict({
+                      sessionId, messageId, misses,
+                      waitedMs: Date.now() - submittedAt,
+                      everDelivered: delivered, everQueued,
+                    }).message);
+                  }
                 }
               } else {
                 misses = 0;
@@ -1367,6 +1444,7 @@ export async function openVettedOpenCodeV2Copresence(
             void watchLateReply({
               threadId: sessionId,
               turnId: messageId,
+              signal: closeAbort.signal,
               onArmed: evidence?.onLateReplyArmed
                 ? () => evidence.onLateReplyArmed!({ threadId: sessionId, turnId: messageId })
                 : undefined,
@@ -1440,6 +1518,7 @@ export async function openVettedOpenCodeV2Copresence(
       async close(mode?: { restart?: boolean }) {
         if (closed) return;
         closed = true;
+        closeAbort.abort();
         if (activeBrokerTurn) {
           const ended = activeBrokerTurn;
           activeBrokerTurn = null;
