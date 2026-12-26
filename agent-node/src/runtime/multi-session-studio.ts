@@ -2044,6 +2044,8 @@ export type OwnerSteerResult =
 export interface WorkerExecutionInput {
   /** Per delivery. Never shared with the verifier or another slot. */
   workerEvidence?: TaskRuntimeEvidenceReporter;
+  /** Resolved local inputs for this delivery only, never copied to the ledger or verifier. */
+  imagePaths?: readonly string[];
   taskId: string;
   inboxId?: string;
   deliveryId: string;
@@ -2097,6 +2099,7 @@ export interface StudioVerificationReport {
 export interface StudioTaskRequest {
   /** Per delivery. Never shared with the verifier or another slot. */
   workerEvidence?: TaskRuntimeEvidenceReporter;
+  imagePaths?: readonly string[];
   /** Attachments / explicit /main requests stay on the persistent session even after queuing. */
   primaryOnly?: boolean;
   taskId: string;
@@ -3570,7 +3573,7 @@ export class MultiSessionStudio {
       const runWorker = slot === 1 ? this.opts.runPrimaryWorker : this.opts.runEphemeralWorker;
       let workerRes: WorkerExecutionResult;
       const runWithPrimaryBinding = async (input: WorkerExecutionInput): Promise<WorkerExecutionResult> => {
-        if (slot !== 1) return runWorker({ ...input, workerEvidence: req.workerEvidence });
+        if (slot !== 1) return runWorker({ ...input, workerEvidence: req.workerEvidence, imagePaths: req.imagePaths });
         const bindPrimary = (info: { sessionId?: string }) => {
           this.activePrimarySteerTarget = {
             taskId: req.taskId,

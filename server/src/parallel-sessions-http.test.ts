@@ -133,7 +133,15 @@ describe("parallel sessions on the configuration wire", () => {
     await pulse({ flags, multi_session: active });
     expect(await update(rev, true, 8)).toMatchObject({ reason: "upgrade_required" });
     const live = { ...busy, live_resize_max: 8 };
+    for (const [report, expected] of [
+      [{ ...busy, image_workers: true }, undefined], [{ ...live, image_workers: "true" }, undefined],
+      [{ ...live, image_workers: true }, true],
+    ] as const) {
+      await pulse({ runtime: "codex-app-server", flags, multi_session: report });
+      expect((await read()).multi_session.image_workers).toBe(expected);
+    }
     await pulse({ flags, multi_session: live });
+    expect((await read()).multi_session.image_workers).toBeUndefined();
     expect((await read()).multi_session).toMatchObject(live);
     expect(await update(rev, false)).toMatchObject({ reason: "busy" });
     expect(await update(rev, true, 9)).toMatchObject({ error: "invalid_patch" });

@@ -140,6 +140,7 @@ interface SteeredTurn {
 }
 
 interface QueuedCodexTask {
+  imagePaths?: readonly string[];
   terminalReply?: boolean;
   followUpAnswer?: boolean;
   /** A deferred RPC may have reached the server. Never call it unsubmitted. */
@@ -655,6 +656,7 @@ export class CodexAppServerBridge extends EventEmitter {
   async startTaskTurn(input: {
     taskId: string;
     text: string;
+    imagePaths?: readonly string[];
     from?: string;
     followUpAnswer?: boolean;
   }): Promise<string> {
@@ -699,7 +701,10 @@ export class CodexAppServerBridge extends EventEmitter {
         ...this.ownedPolicy?.turn,
         threadId: this.threadId,
         clientUserMessageId,
-        input: [{ type: "text", text: promptPrefix + input.text }],
+        input: [
+          { type: "text", text: promptPrefix + input.text },
+          ...(input.imagePaths ?? []).map(path => ({ type: "localImage", path })),
+        ],
       };
       if (overrides?.model) turnParams.model = overrides.model;
       if (overrides?.effort) turnParams.effort = overrides.effort;
@@ -815,7 +820,8 @@ export class CodexAppServerBridge extends EventEmitter {
   > {
     if (!this.threadId) { throw new CodexBridgeNotReadyError(); }
     const owner = this.activeTurnId ? this.pendingTurns.get(this.activeTurnId) : undefined;
-    if (input.interactiveDashboardTask === true && this.ownedFollowUps && !this.draining &&
+    // Text-only steering cannot carry a native image payload. Keep it with its own turn.
+    if (!input.imagePaths?.length && input.interactiveDashboardTask === true && this.ownedFollowUps && !this.draining &&
         !owner?.responseTimedOut && !owner?.idleProbe) {
       if (owner?.identityConfirmed && !owner.followUpAnswer && owner.turnId && await this.ownedFollowUps.admit(input, { taskId: owner.taskId, turnId: owner.turnId }))
         return { started: true, turnId: owner.turnId, steered: true };
@@ -837,7 +843,7 @@ export class CodexAppServerBridge extends EventEmitter {
       return { started: false, queuedAt };
     }
     if (this.externalActiveTurnId) {
-      if (input.steerIfExternalTurn && this.externalActiveTurnSteerable) {
+      if (!input.imagePaths?.length && input.steerIfExternalTurn && this.externalActiveTurnSteerable) {
         return this.steerExternalTurn(input, this.externalActiveTurnId);
       }
       this.admitWaitingTask(input);

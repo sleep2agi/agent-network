@@ -4,6 +4,7 @@ import { summarizeCodexEventForRemoteStage } from "../task-remote-stage";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import type { MultiSessionStudio, MultiSessionStudioConfig } from "./multi-session-studio";
+import { LOCAL_ATTACHMENTS_MAX_COUNT } from "./local-attachment-path";
 
 /** Only these controls are remotely editable. No workdir, policy, or verifier override. */
 export const LIVE_RESIZE_MAX = 8;
@@ -27,11 +28,38 @@ export function supportsParallelWorkspace(cwd: string): boolean {
   } catch { return false; }
 }
 
+function supportsImageWorkers(runtime?: string): boolean {
+  return runtime === "codex" || runtime === "codex-app-server";
+}
+
+/** Opt-in for this delivery only. The sender cannot supply any runtime paths. */
+export function acceptsParallelImages(input: {
+  runtime: string; nodeId?: string | null; text: string;
+  meta: Record<string, unknown> | null;
+  descriptors: readonly Record<string, unknown>[];
+  resolved: readonly string[]; trustedLocal: boolean; failures: readonly unknown[];
+}): boolean {
+  const { meta, descriptors, resolved } = input;
+  const hint = meta?.parallel_images;
+  if (!supportsImageWorkers(input.runtime) || !input.nodeId || !meta ||
+      !hint || typeof hint !== "object" || Array.isArray(hint)) return false;
+  const { node_id, count } = hint as Record<string, unknown>;
+  if (node_id !== input.nodeId || count !== descriptors.length || count !== resolved.length ||
+      !count || count > LOCAL_ATTACHMENTS_MAX_COUNT || input.failures.length) return false;
+  if (meta.target_task_id || meta.parent_task_id || meta.reply_to ||
+      /^\s*「[^\n]*」\s*\n/.test(input.text) || sessionTarget(input.text, false).primaryOnly) return false;
+  // App-server also resolves PDFs and other documents into the same array.
+  return descriptors.every(a => typeof a.mime === "string" && /^image\/(?:png|jpeg|webp)$/i.test(a.mime)
+    && ((typeof a.file_id === "string" && a.file_id.length > 0)
+      || (input.trustedLocal && typeof a.local_rel_path === "string" && a.local_rel_path.length > 0)));
+}
+
 export function parallelSnapshot(
   config: MultiSessionStudioConfig,
   supported: boolean,
   workspaceReady: boolean,
   studio?: Pick<MultiSessionStudio, "getActiveSlots" | "getWaitingCount" | "getWriteLimit">,
+  runtime?: string,
 ) {
   const enabled = supported && workspaceReady && config.enabled && config.maxWriteWorkers >= 2;
   const limit = enabled ? (studio?.getWriteLimit() ?? config.maxWriteWorkers) : 1;
@@ -45,19 +73,20 @@ export function parallelSnapshot(
   return {
     version: 1, enabled, primary_slot: 1, max_slots: limit, slots,
     ...(supported && workspaceReady ? { live_resize_max: LIVE_RESIZE_MAX } : {}),
+    ...(enabled && supportsImageWorkers(runtime) ? { image_workers: true } : {}),
     waiting: enabled ? (studio?.getWaitingCount() ?? 0) : 0,
     ...(!supported ? { blocked: "runtime" } : !workspaceReady ? { blocked: "workspace" } : {}),
   };
 }
 
-/** A deliberate /main or a task carrying native attachments must use the persistent thread. */
-export function sessionTarget(text: string, hasAttachments: boolean, delivery?: {
+/** A deliberate /main or an attachment without a verified independent route stays on the persistent thread. */
+export function sessionTarget(text: string, pinnedAttachments: boolean, delivery?: {
   inboxId?: string; receiptExpected: boolean;
 }) {
   const main = /^\s*\/(?:main|主会话)\s+(?=\S)/i;
   // Local IPC, goal and IM calls have no Hub delivery for independent staging/ACK.
   const primary = !!delivery && (!delivery.inboxId || !delivery.receiptExpected);
-  return { primaryOnly: primary || hasAttachments || main.test(text), text: text.replace(main, "") };
+  return { primaryOnly: primary || pinnedAttachments || main.test(text), text: text.replace(main, "") };
 }
 
 /** Keep secondary events off the primary stream. A thread handshake alone is not execution. */

@@ -448,7 +448,7 @@ import {
   type MultiSessionStudioConfig,
   type StartGrantBinding,
 } from "./runtime/multi-session-studio";
-import { collectWorkerTurn, isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./runtime/parallel-sessions";
+import { acceptsParallelImages, collectWorkerTurn, isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./runtime/parallel-sessions";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -3482,7 +3482,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // 放快照顶层而不是 flags：flags 参与 config content-match，加键会让旧 Hub 的比对漂移。
       ...workdirSnapshotField(process.cwd()),
       multi_session: parallelSnapshot(resolveMultiSessionConfig(fileConfig.flags),
-        supportsParallelRuntime(), parallelWorkspaceReady(), nodeMultiSessionStudio?.studio),
+        supportsParallelRuntime(), parallelWorkspaceReady(), nodeMultiSessionStudio?.studio, RUNTIME),
       // #6140 —— 数字员工托管档案（有 ANET_MANAGED_PROFILE 块时才上报；无托管块时完全省略该键）
       ...managedProfileSnapshotField(managedProfileReader.read()),
       // CLI 在等选项（只读观测，不改行为）
@@ -7223,6 +7223,7 @@ async function processWithCodexAppServer(
   stopTurn?: UserStoppedTurn,
   taskExpiresAtMs?: number,
   studioSignal?: AbortSignal,
+  imagePaths?: readonly string[],
 ): Promise<string> {
   // This compatibility slice can recover an identity-proven V2 answer, but
   // it does not yet admit/replay an injected action through the old adapter.
@@ -7247,6 +7248,7 @@ async function processWithCodexAppServer(
   const outcome = await codexAppServerThink(session, {
     taskId: taskId || `local-${Date.now()}`,
     text: task,
+    imagePaths,
     from: _from,
     steerIfExternalTurn,
     // This flag comes from isInteractiveDashboardTask at inbox admission.
@@ -9012,6 +9014,7 @@ function scheduleStudioStatus() {
 /** Extra slots never join the primary session manager or mutate its persisted ID / usage. */
 async function runCodexWorktreeTurn(input: {
   workerEvidence?: TaskRuntimeEvidenceReporter;
+  imagePaths?: readonly string[];
   prompt: string; taskId: string; cwd: string; from: string; signal?: AbortSignal;
 }): Promise<{ replyText: string; sessionId: string }> {
   const { cwd, signal, taskId } = input;
@@ -9031,7 +9034,9 @@ async function runCodexWorktreeTurn(input: {
     });
     const outcome = await withTimeout(async (timeoutSignal) => {
       try {
-        const { events } = await thread.runStreamed(prompt, {
+        const { events } = await thread.runStreamed(input.imagePaths?.length
+          ? [{ type: "text" as const, text: prompt }, ...input.imagePaths.map(path => ({ type: "local_image" as const, path }))]
+          : prompt, {
           signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
         });
         return await collectWorkerTurn(events, input.workerEvidence);
@@ -9082,6 +9087,7 @@ async function runCodexWorktreeTurn(input: {
     }
     const result = await codexAppServerThink(session, {
       taskId, from: input.from, text: prompt, terminalReply: true, workerSignal: signal, log,
+      imagePaths: input.imagePaths,
       onSubmitted: () => input.workerEvidence?.submitted(),
       onConsumed: ev => input.workerEvidence?.consumed({ threadId: sessionId, turnId: ev.turnId }),
       onActivity: ev => input.workerEvidence?.activity({ taskId, threadId: sessionId, turnId: ev.turnId }),
@@ -9105,6 +9111,7 @@ async function runCodexWorktreeTurn(input: {
 
 async function runIsolatedStudioShortSession(opts: {
   workerEvidence?: TaskRuntimeEvidenceReporter;
+  imagePaths?: readonly string[];
   prompt: string;
   from: string;
   cwd: string;
@@ -9401,6 +9408,7 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
       return await runIsolatedStudioShortSession({
         prompt: composed,
         workerEvidence: input.workerEvidence,
+        imagePaths: input.imagePaths,
         from: input.from,
         cwd: input.workDir,
         taskId: input.taskId,
@@ -9444,6 +9452,11 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
   return studio;
 }
 
+type StudioDeliveryContext = {
+  primaryOnly?: boolean; readOnly?: boolean; inboxId?: string; authenticatedNodeOwner?: boolean;
+  message?: any; signal?: AbortSignal; imagePaths?: readonly string[];
+};
+
 function think(
   task: string,
   from: string,
@@ -9454,7 +9467,7 @@ function think(
   trackReceipt = true,
   stopTurn?: UserStoppedTurn,
   taskExpiresAtMs?: number,
-  studioContext?: { primaryOnly?: boolean; readOnly?: boolean; inboxId?: string; authenticatedNodeOwner?: boolean; message?: any; signal?: AbortSignal },
+  studioContext?: StudioDeliveryContext,
 ): Promise<string> {
   if (configApplyDraining) {
     // Don't accept new work during a restart drain. Reject with `notAccepted: true`
@@ -9524,7 +9537,7 @@ function think(
     void refreshOrgGoalsContextIfStale();
     task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
     task = prependOrgGoalsContext(task, nextOrgGoalsContextForTurn());
-    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs)
+    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, undefined, studioContext?.imagePaths)
       .finally(() => {
         if (stopTurn) activeStopTurns.delete(stopTurn);
         decrementInFlight();
@@ -9556,7 +9569,7 @@ function think(
             );
             if (inboxId) queuedInboxRowByTask.set(studioTaskId, inboxId);
             try {
-              return await processWithCodexAppServer(prompt, sender, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, meta.signal);
+              return await processWithCodexAppServer(prompt, sender, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, meta.signal, studioContext?.imagePaths);
             } finally {
               if (inboxId && queuedInboxRowByTask.get(studioTaskId) === inboxId) queuedInboxRowByTask.delete(studioTaskId);
             }
@@ -9581,7 +9594,8 @@ function think(
         workerEvidence: evidence,
         from,
         text: task,
-        primaryOnly: !inboxId || !!studioContext?.primaryOnly || Boolean(images?.length),
+        primaryOnly: !inboxId || !!studioContext?.primaryOnly,
+        imagePaths: studioContext?.imagePaths,
         readOnly: studioContext?.readOnly,
         ...(taskExpiresAtMs !== undefined ? {
           queueBudgetMs: Math.min(MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS, Math.max(0, taskExpiresAtMs - Date.now())),
@@ -9679,7 +9693,7 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
   if (selected.size < attachmentDescriptors.length) failures.push("unsupported_attachment");
   const images: string[] = [];
   const extraLocalAttachmentPaths: string[] = [];
-  if (!selected.size) return { images, extraLocalAttachmentPaths, failures };
+  if (!selected.size) return { images, extraLocalAttachmentPaths, failures, independentImages: false };
 
   const hasLocalRel = [...selected].some(a => typeof a.local_rel_path === "string" && a.local_rel_path.length > 0);
   const trustedLocalAttachmentSender = hasLocalRel
@@ -9709,7 +9723,11 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
       failures.push("fetch_failed");
     }
   }
-  return { images, extraLocalAttachmentPaths, failures };
+  const independentImages = acceptsParallelImages({
+    runtime: RUNTIME, nodeId: NODE_ID, text: msg.content ?? "", meta,
+    descriptors: attachmentDescriptors, resolved: images, trustedLocal: trustedLocalAttachmentSender, failures,
+  });
+  return { images, extraLocalAttachmentPaths, failures, independentImages };
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.
@@ -9745,7 +9763,7 @@ async function processTask(
   steerIfExternalTurn = false,
   receiptExpected = true,
   taskExpiresAtMs?: number,
-  studioContext?: { primaryOnly?: boolean; readOnly?: boolean; inboxId?: string; authenticatedNodeOwner?: boolean; message?: any; signal?: AbortSignal },
+  studioContext?: StudioDeliveryContext,
 ): Promise<{ text: string; failed: boolean; skipped?: boolean; notAccepted?: boolean }> {
   // The experimental Grok CLI lane writes its prompt into the shared TUI
   // session. Never place credential-shaped input there: mask it before the
@@ -9755,7 +9773,7 @@ async function processTask(
     : { text: task, redactions: 0 };
   // Parse the route before the self-loop preamble is prepended. Never re-interpret model text.
   const target = isLiveMultiSessionStudioActive()
-    ? sessionTarget(redactedTask.text, Boolean(images?.length) || !!studioContext?.primaryOnly,
+    ? sessionTarget(redactedTask.text, (!!images?.length && !studioContext?.imagePaths?.length) || !!studioContext?.primaryOnly,
         { inboxId: studioContext?.inboxId, receiptExpected })
     : null;
   const runtimeTask = target?.text ?? redactedTask.text;
@@ -10582,7 +10600,7 @@ async function processInbox() {
       if (taskLocalFileMode === "local_only") {
         taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
       }
-      const { images, extraLocalAttachmentPaths, failures } = await resolveRuntimeAttachments(msg, msgMeta);
+      const { images, extraLocalAttachmentPaths, failures, independentImages } = await resolveRuntimeAttachments(msg, msgMeta);
       if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
       const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
       const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
@@ -10674,7 +10692,9 @@ async function processInbox() {
         enteredSelfTurn = true;
       }
       content += attachmentFailureNotice(failures);
-      const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME)
+      const imagePaths = multiSessionActive && interactiveDashboardTask && msgType === "task"
+        && deliveryPolicy.replyExpected && independentImages ? images : undefined;
+      const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME) && !imagePaths
         ? appendReadableAttachmentPaths(content, images)
         : extraLocalAttachmentPaths.length > 0
           ? appendReadableAttachmentPaths(content, extraLocalAttachmentPaths)
@@ -10707,7 +10727,8 @@ async function processInbox() {
             deliveryPolicy.replyExpected,
             taskExpiresAtMs,
             multiSessionActive
-              ? { inboxId: msg.id, primaryOnly: inboundAttachmentCount > 0 || failures.length > 0, authenticatedNodeOwner, message: msg, signal: deliveryAbort?.signal }
+              ? { inboxId: msg.id, imagePaths, primaryOnly: !imagePaths && (inboundAttachmentCount > 0 || failures.length > 0),
+                  authenticatedNodeOwner, message: msg, signal: deliveryAbort?.signal }
               : undefined,
           ).then((outcome) => {
             // Known before `acknowledge` runs: the wrapper awaits this first.
