@@ -13,7 +13,7 @@ import HubAddress from '../../.vitepress/theme/components/HubAddress.vue'
 </script>
 
 <!-- version-claim: package=agent-network channel=latest version=2.3.0-preview.221 -->
-<!-- version-claim: package=agent-network channel=preview version=2.3.8 -->
+<!-- version-claim: package=agent-network channel=preview version=2.3.9 -->
 
 # Your First Node in 10 Minutes
 
@@ -116,7 +116,7 @@ Select a tool marked ready and a project folder. Choose **Create node**. Once th
 
 ::: details Compare tools for Windows, macOS and Linux
 
-- **Windows 10 / 11**. The bundled tools can differ from a separate `anet` installation. The following startup rules apply to standalone CLI 2.3.8. Check your version with `anet -v`.
+- **Windows 10 / 11**. The bundled tools can differ from a separate `anet` installation. The following startup rules apply to standalone CLI 2.3.9. Check your version with `anet -v`.
   - **Codex**. Follow the [Windows setup guide](/en/guide/codex-copresence#windows) with an agent or choose `codex-cli` co-presence in PowerShell. You can sign in with your existing Codex account. Native Windows cannot start headless `codex-sdk`.
   - **OpenCode**. The CLI requires a V2 shared server already running on this PC, its URL and a local password file. V2 enables local tools, so only accept trusted tasks. Native Windows cannot start V1 or node-managed servers. If you have no shared server, use an online node on an existing Hub.
   - **Claude Agent SDK**. Choose `claude-agent-sdk` and follow the provider’s sign-in steps. If the tool is missing, rescan this PC under **Servers**.
@@ -174,7 +174,7 @@ anet whoami
 **Check the result.** `anet whoami` should show the account you signed in with.
 
 ::: details Missed the initial password?
-The verified CLI versions on `latest` (`2.3.0-preview.221`) and `preview` (`2.3.8`) both generate random passwords by default. Fixed passwords in older tutorials won’t work on a fresh Hub.
+The verified CLI versions on `latest` (`2.3.0-preview.221`) and `preview` (`2.3.9`) both generate random passwords by default. Fixed passwords in older tutorials won’t work on a fresh Hub.
 
 If you manage the Hub, run `anet hub admin reset-user --username admin` on its host to reset the password. Otherwise contact your administrator. See [accounts and permissions](/en/guide/account-system) and the [changelog](/en/changelog).
 :::
