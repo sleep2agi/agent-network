@@ -1,52 +1,52 @@
 {
-  "version": "0.2.808",
-  "pub_date": "2026-12-26T03:01:14Z",
+  "version": "0.2.809",
+  "pub_date": "2026-12-26T04:05:02Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4Tlk0OWxibHN0aWlqQnhnUFlqcHBaZlRFNUV5VTNrV1Y4L0ZNS3N3M1RDR0dBdnVSRGxpdmlyQnI4UFo3bTJEYVRYWWhMNGtHaGJOVzRxanpsM3NST2dBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjUzNTAyCWZpbGU6QU5ldC5hcHAudGFyLmd6CjVLZm5QQ3BCUlVGUTJJSlFtZ2NCeEJRUVJyZ3c1M09GOW1uR0pvNlZJVGR1NFJ1QlVrWGJmWkhVVjgvZTNVcFpVd2QvSlFrSmEzOXNSVjAvRjFMSkRnPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/ANet_0.2.808_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmUrV0o4d2QxMEVmS005VmdRT3NLUDBrNkgxdHR1eCtyY29JK2tzSHFYbkRGekxzUUxydG8xRmhxWVNOL1FOcnZzYkpFRnlHdTNvWlpwOFpKZHBYWEFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjU3NTUzCWZpbGU6QU5ldC5hcHAudGFyLmd6CmFmN1RYTDhnRGFnSDhKZEt6UmJhRFE3cS9hV0hJL3U0UU9GMTB4OUdpMU1QZTh1MUU0d1ZMZXBBSjJUYWNML2ZwNGtOVXRYTDlDbnlPRVRiM2oxdURRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/ANet_0.2.809_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4Tlk0OWxibHN0aWlqQnhnUFlqcHBaZlRFNUV5VTNrV1Y4L0ZNS3N3M1RDR0dBdnVSRGxpdmlyQnI4UFo3bTJEYVRYWWhMNGtHaGJOVzRxanpsM3NST2dBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjUzNTAyCWZpbGU6QU5ldC5hcHAudGFyLmd6CjVLZm5QQ3BCUlVGUTJJSlFtZ2NCeEJRUVJyZ3c1M09GOW1uR0pvNlZJVGR1NFJ1QlVrWGJmWkhVVjgvZTNVcFpVd2QvSlFrSmEzOXNSVjAvRjFMSkRnPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/ANet_0.2.808_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmUrV0o4d2QxMEVmS005VmdRT3NLUDBrNkgxdHR1eCtyY29JK2tzSHFYbkRGekxzUUxydG8xRmhxWVNOL1FOcnZzYkpFRnlHdTNvWlpwOFpKZHBYWEFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjU3NTUzCWZpbGU6QU5ldC5hcHAudGFyLmd6CmFmN1RYTDhnRGFnSDhKZEt6UmJhRFE3cS9hV0hJL3U0UU9GMTB4OUdpMU1QZTh1MUU0d1ZMZXBBSjJUYWNML2ZwNGtOVXRYTDlDbnlPRVRiM2oxdURRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/ANet_0.2.809_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZ4N0x6Y2lScyt0N2w5ejJtMXdvV1VkU2hYZmwwSFM4K1R2MU9Lb2pwM3V1SEF5ZXpXRldoYi9VNjFsd3NRT3RtcjBSVXdyWXF4WnhEVE9FdHplelFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjUzNzE0CWZpbGU6QU5ldF8wLjIuODA4X3g2NC1zZXR1cC5leGUKaUxQamRlaC9xTHV4UUNuZjZmUGZCRjVYYXBTVjgvTWdKdVFaVExSbW5BaTRxL3ROdmg2TjduRFl0akpxR3UvVGVicFdsQVY0K2pEdlhEbWtpdUZ4Qmc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/ANet_0.2.808_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TllBcWVJb2V5Z1UxSTBTOHRwYWl4a0FJcWl5b01YWXdVclJYaVZBOXdiQnViYndGQWRGSXJWZmo1WkhPdlF6TjFib25ReVpiSlQrY21iaGVEbHhSTUFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjU2ODg0CWZpbGU6QU5ldF8wLjIuODA5X3g2NC1zZXR1cC5leGUKemRqdWZxSWtGc3YyZm1jT0NuSzZ6dVBaVHFaeUJhZGFPUVEycUI3d2QxOWVvOGtMdFY3WGI4TlYzelZVMDB1SzZWTzRHV2xsWVJxSjAwOVp4UEpFQlE9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/ANet_0.2.809_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZ4N0x6Y2lScyt0N2w5ejJtMXdvV1VkU2hYZmwwSFM4K1R2MU9Lb2pwM3V1SEF5ZXpXRldoYi9VNjFsd3NRT3RtcjBSVXdyWXF4WnhEVE9FdHplelFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjUzNzE0CWZpbGU6QU5ldF8wLjIuODA4X3g2NC1zZXR1cC5leGUKaUxQamRlaC9xTHV4UUNuZjZmUGZCRjVYYXBTVjgvTWdKdVFaVExSbW5BaTRxL3ROdmg2TjduRFl0akpxR3UvVGVicFdsQVY0K2pEdlhEbWtpdUZ4Qmc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/ANet_0.2.808_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TllBcWVJb2V5Z1UxSTBTOHRwYWl4a0FJcWl5b01YWXdVclJYaVZBOXdiQnViYndGQWRGSXJWZmo1WkhPdlF6TjFib25ReVpiSlQrY21iaGVEbHhSTUFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjU2ODg0CWZpbGU6QU5ldF8wLjIuODA5X3g2NC1zZXR1cC5leGUKemRqdWZxSWtGc3YyZm1jT0NuSzZ6dVBaVHFaeUJhZGFPUVEycUI3d2QxOWVvOGtMdFY3WGI4TlYzelZVMDB1SzZWTzRHV2xsWVJxSjAwOVp4UEpFQlE9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/ANet_0.2.809_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFwRENwWFI1R2Rkc2hCdElCSW1FZG53Q21ldmdRYmhYZHBPcjdzNU0ya2YvZUFxb01Kam9TVmZMRC9SQnc5by90aUZtUmlvb1hob21qcE1Jdk1Vb0FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjUzNzE0CWZpbGU6QU5ldF8wLjIuODA4X3g2NF9lbi1VUy5tc2kKMXcwN1hsenhQdEo5Uy9rZzQ2MXRNY1p4cGJReSt3akVsZDNkT3VNaTdGTk13RVlkZFEzODI3K2VWV3E2TUFPNW9qbFdla3llcUZDV3hvb2l6bVlMQnc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/ANet_0.2.808_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlRzTEhoNGZYV3lRb2o0TjIydEZacENqeC9ISnFyc0NFd3NFdHRCeDlSellyNEFmZ213eGl5T2tlOHpVMzdjRUd1VHBHY2JwaUNndUYvZ1dlWUxhSXc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjU2ODg1CWZpbGU6QU5ldF8wLjIuODA5X3g2NF9lbi1VUy5tc2kKSWpjT24xaGVaQkdFWlZYU05xZDVMWWdFNXVjbFQyVTJwN1BqR2tReXkxUjRqTXA2ZDMrd1d3K2JOdndKQlFldll5NXlFaFU0YzBEOEh0eXVPSVVXQmc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/ANet_0.2.809_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.808:\n- 并行任务（实验，默认关闭）：在聊天右上角 ⋯ 打开「并行任务」，无需先选「只看与我相关」。托管 Codex App Server / SDK 等可设 2–4 个会话（含主会话），满员排队。没有执行中或排队任务时，管理员可以开启或关回串行，保存会重启节点。 / Parallel tasks (experimental, off by default): open ⋯ → Parallel tasks at the top-right of chat; no need to select \"only related to me\" first. Hosted Codex App Server / SDK and similar runtimes can use 2–4 sessions including the primary session, and extra work queues when full. With no active or queued tasks, administrators can turn it on or switch back to serial mode; saving restarts the node.\n- Token 用量：聊天中可看本轮及本会话已上报的用量。有匹配价格时显示 API 估算或订阅等效金额，缺少价格时标明未知。估算和等效金额不代表实际扣费。 / Token usage: chat shows reported usage for the current turn and session. When matching pricing is available, it shows API estimates or subscription-equivalent amounts; when pricing is missing, it is marked unknown. Estimates and equivalent amounts do not represent actual billing.\n- 本机工作区更新：内置本机服务升级到正式 0.9.18，本机工作区安装与修复改用 CLI 2.3.9 和 agent-node 2.5.9，可为当前电脑准备并管理 Codex 安装环境；安装 Codex 与登录仍各自独立确认。 / Local workspace update: the bundled local service updates to official 0.9.18, and local workspace setup and repair use CLI 2.3.9 with agent-node 2.5.9 to prepare and manage Codex setup on this computer; installing Codex and signing in remain separate confirmations.\n\nWhat's new in 0.2.807:\n- 聊天长协作回执收起为一行：已回复成功的数字员工长协作默认收成一行，显示双方名称与回复时间；点击可展开恢复原消息、任务详情与时间线，搜索命中时自动展开；普通对话、附件、失败、进行中与关联任务内容保持可见。 / Collapse long completed agent exchanges: long successful agent-to-agent replies now appear as a single expandable row showing both names and the reply time; tap to reveal the original messages, task details and timeline, and search matches reveal automatically, while direct conversations, attachments, failures, active work and related task content stay visible.\n\nWhat's new in 0.2.806:\n- 桌面任务看板长列优化：Web 宽屏看板长列首屏只挂载屏内及附近的任务卡片，滚动时按组补齐；保留完整排序、总数与滚动范围，拖拽目标、键盘焦点及底部末张卡片仍正常可达。 / Desktop board long-column optimization: wide web board columns now mount only nearby task cards initially and reveal groups while scrolling, keeping the full order, totals and scroll range while drag targets, keyboard focus and reaching the last card continue to work.\n- 作战室一键切换到完整对话：员工详情操作区与右侧内嵌对话顶栏新增切换到完整对话窗口的入口，窄侧栏自动收紧文字/只留图标，保留原内嵌对话。 / One-click full chat from Studio: the employee inspector and docked Studio chat header now include a shortcut to open the full Agent chat workspace, with compact narrow-rail controls while keeping the docked chat.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.809:\n- 组织与部门近期大目标：组织页顶部和所选部门头部常驻「近期大目标」卡片，展示上级目标、一句话核心目标与可展开的 Markdown 重点方向；管理员或部门负责人可从卡片、左侧部门菜单或组织空白区编辑，并可在确认后把目标与重点同步给在线 Agent（可选择含下级或仅直属）。 / Org and department recent goals: the Organization workspace and selected department now show a Recent goal card with parent goals, a one-line core goal, and expandable Markdown focus notes; admins or department heads can edit from the card, the left department menu, or the org area, then confirm syncing the goal and notes to online agents (inclusive or direct only).\n- 成员近期目标与 OKR：组织 → 成员页新增「我的近期目标与 OKR」入口，成员行显示目标摘要与 OKR 数量徽章，点击成员可查看完整目标、关键结果与进度（本人或有权管理员可编辑）；设置 → 账号头像下也提供同一入口。 / Member goals and OKR: Organization → Members adds a My goals and OKR entry; member rows show the goal summary and an OKR count badge, and tapping a member shows the full objective, key results, and progress with editing for that member or authorized admins; the same entry appears below the avatar in Settings → Account.\n\nWhat's new in 0.2.808:\n- 并行任务（实验，默认关闭）：在聊天右上角 ⋯ 打开「并行任务」，无需先选「只看与我相关」。托管 Codex App Server / SDK 等可设 2–4 个会话（含主会话），满员排队。没有执行中或排队任务时，管理员可以开启或关回串行，保存会重启节点。 / Parallel tasks (experimental, off by default): open ⋯ → Parallel tasks at the top-right of chat; no need to select \"only related to me\" first. Hosted Codex App Server / SDK and similar runtimes can use 2–4 sessions including the primary session, and extra work queues when full. With no active or queued tasks, administrators can turn it on or switch back to serial mode; saving restarts the node.\n- Token 用量：聊天中可看本轮及本会话已上报的用量。有匹配价格时显示 API 估算或订阅等效金额，缺少价格时标明未知。估算和等效金额不代表实际扣费。 / Token usage: chat shows reported usage for the current turn and session. When matching pricing is available, it shows API estimates or subscription-equivalent amounts; when pricing is missing, it is marked unknown. Estimates and equivalent amounts do not represent actual billing.\n- 本机工作区更新：内置本机服务升级到正式 0.9.18，本机工作区安装与修复改用 CLI 2.3.9 和 agent-node 2.5.9，可为当前电脑准备并管理 Codex 安装环境；安装 Codex 与登录仍各自独立确认。 / Local workspace update: the bundled local service updates to official 0.9.18, and local workspace setup and repair use CLI 2.3.9 with agent-node 2.5.9 to prepare and manage Codex setup on this computer; installing Codex and signing in remain separate confirmations.\n\nWhat's new in 0.2.807:\n- 聊天长协作回执收起为一行：已回复成功的数字员工长协作默认收成一行，显示双方名称与回复时间；点击可展开恢复原消息、任务详情与时间线，搜索命中时自动展开；普通对话、附件、失败、进行中与关联任务内容保持可见。 / Collapse long completed agent exchanges: long successful agent-to-agent replies now appear as a single expandable row showing both names and the reply time; tap to reveal the original messages, task details and timeline, and search matches reveal automatically, while direct conversations, attachments, failures, active work and related task content stay visible.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.808_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/ANet_0.2.808_aarch64.dmg",
-      "size": 37714085
+      "name": "ANet_0.2.809_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/ANet_0.2.809_aarch64.dmg",
+      "size": 37732490
     },
     {
-      "name": "ANet_0.2.808_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/ANet_0.2.808_x64-setup.exe",
-      "size": 38222312,
-      "digest": "sha256:c14b3a1b88a4d00d88f5e91f08155fbf9e573e23b1ce16f6daa8eb83ae182137"
+      "name": "ANet_0.2.809_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/ANet_0.2.809_x64-setup.exe",
+      "size": 38248380,
+      "digest": "sha256:122fdcf7574ee5e1efba62a3769b1711c0b4ac9bc8d6f31ab9244b89c0ee2edc"
     },
     {
-      "name": "ANet_0.2.808_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/ANet_0.2.808_x64_en-US.msi",
-      "size": 52510720,
-      "digest": "sha256:38485a9e2648b9d723c0467cf9b1bfe911fa5073834db86e024eb01f53d180a2"
+      "name": "ANet_0.2.809_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/ANet_0.2.809_x64_en-US.msi",
+      "size": 52523008,
+      "digest": "sha256:7a591b820d678bde444c0e41d3f0512d908ebd3c47bf4a135e68c13604fca567"
     },
     {
-      "name": "Agent.Network_0.2.808_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.808/Agent.Network_0.2.808_android-universal.apk",
-      "size": 96520124,
-      "digest": "sha256:384ecf5a7efc653526fb6027275221e11e27dd83d681d104e33b9ab773a29adb"
+      "name": "Agent.Network_0.2.809_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.809/Agent.Network_0.2.809_android-universal.apk",
+      "size": 96598964,
+      "digest": "sha256:6d1d1db34ed0a9dd4bef1a304424ba37a74a19ee988adc8767f7fba98637fd9b"
     }
   ]
 }
