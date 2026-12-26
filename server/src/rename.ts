@@ -20,6 +20,7 @@ import { pushEvent } from "./push";
 import { eventBus } from "./event_bus";
 import { aliasControlCharacter, describeAliasControlCharacter } from "./node-alias-control";
 import { activeNodeTokenIds } from "./node-token-identity.js";
+import { parseDbTimestampMs } from "./db-timestamp.js";
 
 export interface RenameResult {
   ok: boolean;
@@ -72,6 +73,102 @@ export function resolveCanonicalAlias(networkId: string | null | undefined, alia
     renamed_from: current !== alias ? alias : undefined,
     chain,
   };
+}
+
+function parseRenameTimestampMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value !== "string" || !value.trim()) return Number.NaN;
+  return parseDbTimestampMs(value);
+}
+
+/**
+ * Return committed historical aliases in `networkId` that mapped into
+ * `currentAlias` for the same `nodeId` (supporting rename chains A → B → C).
+ * Strictly fail-closed on missing identity, uncommitted/aborted txns,
+ * cross-network rows, and mismatched `node_id`.
+ */
+export function resolveCommittedHistoricalAliasesForNode(
+  networkId: string | null | undefined,
+  currentAlias: string,
+  nodeId: string | null | undefined,
+): string[] {
+  if (!networkId || !currentAlias || !nodeId) return [];
+  const nodeRow = db.get<{ alias: string | null; created_at: unknown }>(
+    "SELECT alias, created_at FROM nodes WHERE node_id = ?1 AND network_id = ?2",
+    nodeId,
+    networkId,
+  );
+  if (!nodeRow || nodeRow.alias !== currentAlias) return [];
+
+  const createdMs = parseRenameTimestampMs(nodeRow.created_at);
+  const visited = new Set<string>([currentAlias]);
+  const historical: string[] = [];
+  let frontier: string[] = [currentAlias];
+
+  for (let depth = 0; depth < 8 && frontier.length > 0; depth++) {
+    const nextFrontier: string[] = [];
+    for (const target of frontier) {
+      const rows = db.all<{ old_alias: string; node_id: string | null; committed_at: unknown }>(
+        `SELECT old_alias, node_id, committed_at
+         FROM rename_txn
+         WHERE network_id = ?1 AND new_alias = ?2 AND status = 'committed'
+         ORDER BY committed_at DESC`,
+        networkId,
+        target,
+      );
+      for (const row of rows) {
+        if (!row.old_alias || visited.has(row.old_alias)) continue;
+        if (row.node_id !== null) {
+          if (row.node_id !== nodeId) continue;
+        } else {
+          const committedMs = parseRenameTimestampMs(row.committed_at);
+          if (!Number.isFinite(committedMs)) continue;
+          if (Number.isFinite(createdMs) && createdMs > committedMs) continue;
+          if (resolveCanonicalAlias(networkId, row.old_alias).alias !== currentAlias) continue;
+        }
+        visited.add(row.old_alias);
+        historical.push(row.old_alias);
+        nextFrontier.push(row.old_alias);
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  return historical;
+}
+
+/**
+ * Verify that `candidateOldAlias` is a committed historical alias of
+ * `(networkId, currentAlias, nodeId)` and is not currently owned by any other
+ * node in `networkId`. Used to allow in-flight replies during an online rename
+ * transition without weakening cross-node or cross-network spoofing guards.
+ */
+export function isCommittedHistoricalAliasForNode(
+  networkId: string | null | undefined,
+  currentAlias: string,
+  nodeId: string | null | undefined,
+  candidateOldAlias: string | null | undefined,
+): boolean {
+  const candidate = candidateOldAlias?.trim();
+  if (!networkId || !currentAlias || !nodeId || !candidate || candidate === currentAlias) return false;
+  const historical = resolveCommittedHistoricalAliasesForNode(networkId, currentAlias, nodeId);
+  if (!historical.includes(candidate)) return false;
+  if (resolveCanonicalAlias(networkId, candidate).alias !== currentAlias) return false;
+  const foreignNode = db.get<{ node_id: string | null }>(
+    "SELECT node_id FROM nodes WHERE network_id = ?1 AND alias = ?2 AND (node_id IS NULL OR node_id != ?3) LIMIT 1",
+    networkId,
+    candidate,
+    nodeId,
+  );
+  if (foreignNode) return false;
+  const foreignSession = db.get<{ node_id: string | null }>(
+    "SELECT node_id FROM sessions WHERE network_id = ?1 AND alias = ?2 AND (node_id IS NULL OR node_id != ?3) LIMIT 1",
+    networkId,
+    candidate,
+    nodeId,
+  );
+  if (foreignSession) return false;
+  return true;
 }
 
 export function canonicalAliasExists(networkId: string, alias: string, excludingResumeId?: string | null): boolean {
@@ -193,20 +290,21 @@ export function commitRename(userId: string, txnId: string): RenameResult {
     for (const tokenId of tokenIds) db.run(
       "UPDATE api_tokens SET name = ?1 WHERE token_id = ?2 AND network_id = ?3",
       [`node:${txn.new_alias}`, tokenId, txn.network_id]);
-    db.run(
-      "UPDATE rename_txn SET status = 'committed', committed_at = datetime('now') WHERE txn_id = ?1",
-      [txnId]);
     const node = db.get<{ node_id: string | null }>(
       "SELECT node_id FROM sessions WHERE network_id = ?1 AND alias = ?2",
       [txn.network_id, txn.new_alias]
     );
+    const resolvedNodeId = nodes[0]?.node_id ?? node?.node_id ?? null;
+    db.run(
+      "UPDATE rename_txn SET status = 'committed', committed_at = datetime('now'), node_id = COALESCE(node_id, ?2) WHERE txn_id = ?1",
+      [txnId, resolvedNodeId]);
     eventBus.emit("rename-committed", {
       networkId: txn.network_id,
       old_alias: txn.old_alias,
       new_alias: txn.new_alias,
-      node_id: node?.node_id ?? null,
+      node_id: resolvedNodeId,
     });
-    return node;
+    return { node_id: resolvedNodeId };
   });
 
   // RFC-010 §4.2.1 C4 — broadcast node.renamed SSE. (#84 实施补漏: the Server
