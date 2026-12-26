@@ -668,7 +668,14 @@ describe("#6818 parallel sessions", () => {
     expect(validatePatch(undefined, flags, undefined, "codex-tui")).toBeTruthy();
     expect(validatePatch(undefined, flags, undefined, "grok-build-cli")).toBeTruthy();
     expect(validatePatch("another", flags, undefined, "antigravity-acp")).toBeTruthy();
-    for (const n of [0, 1, 2.5, 5, "4", null]) {
+    for (const n of [2, 3, 4, 5, 6, 7, 8]) {
+      const resize = { experimentalMultiSession: { ...settings, maxWriteWorkers: n } };
+      expect(validatePatch(undefined, resize, undefined, "codex-app-server")).toBeNull();
+      expect(computeApplyMode(undefined, resize, undefined, { liveParallelResize: true })).toBe("hot");
+    }
+    expect(computeApplyMode(undefined, { experimentalMultiSession: { ...settings, enabled: false } },
+      undefined, { liveParallelResize: true })).toBe("restart");
+    for (const n of [0, 1, 2.5, 9, "4", null]) {
       expect(validatePatch(undefined, { experimentalMultiSession: { ...settings, maxWriteWorkers: n } }, undefined, "antigravity-acp")).toBeTruthy();
     }
     expect(validatePatch(undefined, { experimentalMultiSession: { ...settings, unsafe: true } }, undefined, "antigravity-acp")).toBeTruthy();

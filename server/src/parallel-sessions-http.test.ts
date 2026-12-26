@@ -64,8 +64,8 @@ describe("parallel sessions on the configuration wire", () => {
     config_snapshot: { config_update_capable: true, restart_supervised: true, ...extra },
   });
   const read = async () => await (await fetch(`${BASE}/api/nodes/${NODE_ID}/config`, { headers: auth(utok) })).json() as any;
-  const update = (base_revision: number, enabled = true) => rpc("update_node_config", {
-    node_id: NODE_ID, base_revision, patch: { flags: { experimentalMultiSession: { ...setting, enabled } } },
+  const update = (base_revision: number, enabled = true, maxWriteWorkers = 3) => rpc("update_node_config", {
+    node_id: NODE_ID, base_revision, patch: { flags: { experimentalMultiSession: { enabled, maxWriteWorkers } } },
   }, utok);
 
   test("old nodes and unsafe settings fail closed, a mismatch cannot finalize, real capacity is readable", async () => {
@@ -122,5 +122,46 @@ describe("parallel sessions on the configuration wire", () => {
     expect((await read()).config_revision).toBe(revision + 2);
     await pulse({ multi_session: { ...active, slots: [{ slot: 4, phase: "running" }] } });
     expect((await read()).multi_session).toBeUndefined();
+  });
+
+  test("busy 3 + 1 → 8 → 2 needs live capability, one update and matching capacity", async () => {
+    const slots = Array.from({ length: 8 }, (_, i) => ({ slot: i + 1, phase: "running" }));
+    const busy = { ...active, waiting: 1, slots: slots.slice(0, 3) };
+    await pulse({ flags, multi_session: busy });
+    const rev = (await read()).config_revision;
+    expect(await update(rev, true, 4)).toMatchObject({ reason: "busy" });
+    await pulse({ flags, multi_session: active });
+    expect(await update(rev, true, 8)).toMatchObject({ reason: "upgrade_required" });
+    const live = { ...busy, live_resize_max: 8 };
+    await pulse({ flags, multi_session: live });
+    expect((await read()).multi_session).toMatchObject(live);
+    expect(await update(rev, false)).toMatchObject({ reason: "busy" });
+    expect(await update(rev, true, 9)).toMatchObject({ error: "invalid_patch" });
+    const up = await update(rev, true, 8);
+    expect(up).toMatchObject({ ok: true, apply_mode: "hot" });
+    expect((await rpc("get_config_update", {})).update).toMatchObject({
+      update_id: up.update_id, apply_mode: "hot", patch: { flags: { experimentalMultiSession: { enabled: true, maxWriteWorkers: 8 } } },
+    });
+    expect(await update(rev, true, 5)).toMatchObject({ error: "update_in_flight" });
+    expect(await rpc("ack_config_update", { update_id: up.update_id, status: "applied" }))
+      .toMatchObject({ error: "config_snapshot_required" });
+    const withLimit = (n: number) => ({ experimentalMultiSession: { enabled: true, maxWriteWorkers: n } });
+    await pulse({ flags: withLimit(8), multi_session: live });
+    expect((await read()).config_revision).toBe(rev);
+    const eight = { ...live, max_slots: 8, waiting: 0, slots };
+    await pulse({ flags: withLimit(8), multi_session: eight });
+    expect(await read()).toMatchObject({ config_revision: rev + 1, multi_session: eight, last_update: { status: "applied" } });
+    expect(await update(rev, true, 2)).toMatchObject({ error: "revision_conflict" });
+    expect(await update(rev + 1, true, 2)).toMatchObject({ ok: true, apply_mode: "hot" });
+    await pulse({ flags: withLimit(2), multi_session: { ...eight, max_slots: 2 } });
+    expect(await read()).toMatchObject({ config_revision: rev + 2, multi_session: { max_slots: 2, slots }, last_update: { status: "applied" } });
+    await pulse({ flags: withLimit(2), multi_session: { ...eight, max_slots: 2, slots: [{ slot: 9, phase: "running" }] } });
+    expect((await read()).multi_session).toBeUndefined();
+    await pulse({ flags: withLimit(2), multi_session: { ...eight, max_slots: 2, slots: [] } });
+    expect(await update(rev + 2, false, 2)).toMatchObject({ ok: true, apply_mode: "restart" });
+    await pulse({ flags: { experimentalMultiSession: { enabled: false, maxWriteWorkers: 2 } }, multi_session: { ...off, live_resize_max: 8 } });
+    expect(await update(rev + 3, true, 8)).toMatchObject({ ok: true, apply_mode: "restart" });
+    await pulse({ flags: withLimit(8), multi_session: { ...eight, slots: [] } });
+    expect((await read()).config_revision).toBe(rev + 4);
   });
 });

@@ -298,7 +298,10 @@ export function validateLocalPatch(
         }
         break;
       case "experimentalMultiSession":
-        if (!isParallelSettings(val)) return { field: "flags.experimentalMultiSession", reason: "expected enabled and 2–4 slots" };
+        if (patch.model !== undefined || patch.channels !== undefined || Object.keys(flags).length !== 1) {
+          return { field: "flags.experimentalMultiSession", reason: "send session controls separately" };
+        }
+        if (!isParallelSettings(val)) return { field: "flags.experimentalMultiSession", reason: "expected enabled and 2–8 slots" };
         if (val.enabled && !isAntigravityRuntime(opts?.runtime) && !isGrokAcpRuntime(opts?.runtime)
             && opts?.runtime !== "codex-app-server" && opts?.runtime !== "codex-sdk" && opts?.runtime !== "codex") {
           return { field: "flags.experimentalMultiSession", reason: "requires managed Codex App Server, Codex SDK, Antigravity ACP or Grok ACP" };
@@ -575,9 +578,9 @@ function channelSpecType(spec: unknown): string | null {
   return spec.slice(0, sep);
 }
 
-/** The SDK and ACP persist primary session IDs between heartbeats. A restart
- * for a slot change must not write the boot-time copy over the latest ID. */
-export function mergeParallelRestart(path: string, patch: ConfigPatch) {
+/** The SDK and ACP persist primary session IDs between heartbeats. A slot
+ * change must not write the boot-time copy over the latest ID. */
+export function mergeParallelRestart(path: string, patch: ConfigPatch, liveResize = false) {
   let current: unknown;
   try {
     current = JSON.parse(readFileSync(path, "utf8"));
@@ -586,6 +589,12 @@ export function mergeParallelRestart(path: string, patch: ConfigPatch) {
   }
   if (!current || typeof current !== "object" || Array.isArray(current)) {
     throw new Error("parallel_config_unreadable");
+  }
+  if (liveResize) {
+    const saved = (current as { flags?: Record<string, unknown> }).flags?.experimentalMultiSession;
+    if (saved !== true && (!saved || typeof saved !== "object" || (saved as { enabled?: unknown }).enabled !== true)) {
+      throw new Error("parallel_mode_changed");
+    }
   }
   return mergePatch(current, patch);
 }
