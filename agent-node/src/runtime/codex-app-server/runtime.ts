@@ -218,6 +218,8 @@ async function waitWs(url: string, tries = 60, gapMs = 300): Promise<void> {
  * freshly-created id so the caller can persist it back to node config.
  */
 export async function openCodexAppServerRuntime(opts: {
+  /** A new owned worker only. Never attach, resume or replace the primary thread. */
+  workerCwd?: string;
   /** Attach to this app-server instead of spawning one (shared-TUI mode). */
   serverUrl?: string;
   /** Persisted thread id from node config; empty → create a fresh thread. */
@@ -293,6 +295,9 @@ export async function openCodexAppServerRuntime(opts: {
   let proc: ChildProcess | null = null;
   let connectingClient: CodexAppServerClient | undefined;
   let url = opts.serverUrl;
+  if (opts.workerCwd && (url || opts.threadId || opts.deferThreadUntilTui)) {
+    throw new Error("parallel Codex requires a fresh owned thread");
+  }
   const ownedPolicy = !url && !opts.deferThreadUntilTui ? resolveOwnedCodexPolicy(opts) : undefined;
 
   // #1449 — owned-server 分支必须自己收尸。spawn 之后的 waitWs / connect /
@@ -357,6 +362,7 @@ export async function openCodexAppServerRuntime(opts: {
         proc = spawn(binary, spawnArgs, {
           stdio: ["ignore", "pipe", "pipe"],
           env: childEnv,
+          ...(opts.workerCwd ? { cwd: opts.workerCwd } : {}),
         });
         trackOwnedCodexChild(proc);
         try { opts.onOwnedProcSpawned?.(proc); } catch { /* noop */ }
@@ -422,6 +428,7 @@ export async function openCodexAppServerRuntime(opts: {
 
     const resumeTimeoutMs = resolveResumeTimeoutMs(process.env, warn);
     const bridge = new CodexAppServerBridge({
+      workerCwd: opts.workerCwd,
       client, threadId: opts.threadId, deferThreadUntilTui: opts.deferThreadUntilTui,
       initialDeferredThreadId: opts.initialDeferredThreadId,
       onDeferredCandidate: opts.onDeferredCandidate,
@@ -632,6 +639,8 @@ export function formatQueueTimeoutLabel(ms: number): string {
 export function codexAppServerThink(
   session: CodexAppServerRuntimeSession,
   opts: {
+    /** This signal is only for a dedicated child that the caller owns and closes. */
+    workerSignal?: AbortSignal;
     taskId: string;
     text: string;
     from?: string;
@@ -769,6 +778,7 @@ export function codexAppServerThink(
     const finish = (r: CodexAppServerThinkResult) => {
       if (settled) return;
       settled = true;
+      opts.workerSignal?.removeEventListener("abort", abortWorker);
       queueWatch?.close();
       session.steerController?.clearOwnedTurn(attemptTurnId);
       detachClientLiveHandlers();
@@ -1038,6 +1048,9 @@ export function codexAppServerThink(
       }, reconciliationIntervalMs);
     };
 
+    const abortWorker = () => finish({ replyText: "Codex worker cancelled", failed: true, queued: false });
+    if (opts.workerSignal?.aborted) return abortWorker();
+    opts.workerSignal?.addEventListener("abort", abortWorker, { once: true });
     bridge.on("task_reply", onReply);
     bridge.on("task_skipped", onSkipped);
     bridge.on("task_error", onError);

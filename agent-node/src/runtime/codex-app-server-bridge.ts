@@ -42,6 +42,7 @@ const RECENT_TURNS_PAGE_SIZE = 10;
 export interface CodexAppServerBridgeOptions {
   /** Omit on attached/shared servers, even if the node has local flags. */
   ownedPolicy?: OwnedCodexPolicy;
+  workerCwd?: string;
   ownedFollowUpAdapter?: OwnedFollowUpAdapter;
   client: CodexAppServerClient;
   /**
@@ -235,6 +236,7 @@ export class CodexAppServerBridge extends EventEmitter {
   private readonly onDeferredCandidate?: (threadId: string) => void | Promise<void>;
   private readonly isDeferredThreadMaterialized?: (threadId: string) => boolean | Promise<boolean>;
   private readonly shouldStartQueued?: CodexAppServerBridgeOptions["shouldStartQueued"];
+  private readonly workerCwd?: string;
   private ownedPolicy?: OwnedCodexPolicy;
   private unattendedConfirmed = false;
   private readonly turnOverrides?: CodexAppServerBridgeOptions["turnOverrides"];
@@ -308,6 +310,7 @@ export class CodexAppServerBridge extends EventEmitter {
     this.shouldStartQueued = opts.shouldStartQueued;
     if (opts.boundedQueue) this.queueTurns = new QueueTurns();
     this.turnOverrides = opts.turnOverrides;
+    this.workerCwd = opts.workerCwd;
     this.ownedPolicy = opts.ownedPolicy;
     if (opts.ownedFollowUpAdapter) this.ownedFollowUps = new OwnedFollowUpController(opts.ownedFollowUpAdapter, {
       threadId: () => this.threadId,
@@ -586,7 +589,7 @@ export class CodexAppServerBridge extends EventEmitter {
     // Distinguish an intentional local setting from that stale grant before
     // the first turn. Never log config/read results (they may include secrets).
     const settings = await this.client.request<{ config?: { sandbox_mode?: string; approval_policy?: string } }>(
-      "config/read", { includeLayers: false, cwd: process.cwd() }, 2_000,
+      "config/read", { includeLayers: false, cwd: this.workerCwd ?? process.cwd() }, 2_000,
     ).catch(() => undefined);
     const config = settings?.config;
     if (config?.sandbox_mode === "danger-full-access") return;
@@ -628,8 +631,13 @@ export class CodexAppServerBridge extends EventEmitter {
   private async startNewThread(): Promise<string> {
     const started = await this.client.request<{
       threadId?: string;
-      thread?: { id?: string };
-    }>("thread/start", this.ownedPolicy?.thread ?? {});
+      thread?: { id?: string; cwd?: string };
+    }>("thread/start", this.workerCwd
+      ? { ...this.ownedPolicy?.thread, cwd: this.workerCwd, ephemeral: true }
+      : this.ownedPolicy?.thread ?? {});
+    if (this.workerCwd && started?.thread?.cwd && started.thread.cwd !== this.workerCwd) {
+      throw new Error("Codex did not enter the assigned worktree");
+    }
     this.unattendedConfirmed = confirmedUnattendedPolicy(started);
     const id = started?.threadId ?? started?.thread?.id;
     if (!id) {

@@ -283,7 +283,9 @@ describe("#6772 cli.ts wiring contract", () => {
     expect(cli).toContain("fetchOrgWhoamiFromHub({");
     expect(cli).toContain("void refreshOrgGoalsContextIfStale();");
     expect(cli).toContain("await refreshOrgGoalsContextIfStale();");
-    expect(cli).toContain("function buildGrokCommhubPrompt(task: string, from: string, orgGoalsBlock = nextOrgGoalsContextForTurn())");
+    expect(cli).toContain("function buildGrokCommhubPrompt(task: string, from: string, explicitTaskId?: string | null, orgGoalsBlock = nextOrgGoalsContextForTurn())");
+    expect(cli).toContain("buildGrokCommhubPrompt(task, from, taskId)");
+    expect(cli).toMatch(/buildGrokCommhubPrompt\(\s*opts\.prompt, opts\.from, opts\.taskId,\s*nextOrgGoalsContextForTurn\(\{ sessionId: null, stateless: true \}\)/);
     expect(cli).toContain("prependOrgGoalsContext(task, nextOrgGoalsContextForTurn())");
     // Must never block inside getInbox
     const getInboxSlice = cli.slice(cli.indexOf("let warnedLegacyHumanInbox = false;"), cli.indexOf("const ackMessage"));

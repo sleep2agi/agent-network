@@ -184,6 +184,21 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
     expect(methods).toEqual(["initialize", "initialized", "thread/start"]);
     expect(bridge2.getThreadId()).toBe("thread_new_xyz");
     expect(ready).toEqual([{ threadId: "thread_new_xyz", created: true }]);
+    expect((app2.received.find((m: any) => m.method === "thread/start") as any).params).toEqual({});
+    // #6824: a second worker never resumes the primary or persists a new default.
+    const workerApp = await startFakeApp();
+    const workerClient = new CodexAppServerClient({ url: workerApp.url });
+    try {
+      await workerClient.connect();
+      const worker = new CodexAppServerBridge({ client: workerClient, workerCwd: "/work/slot-2" });
+      await worker.bootstrap();
+      const starts = workerApp.received.filter((m: any) => /^thread\/(start|resume)$/.test(m.method));
+      expect(starts).toMatchObject([{ method: "thread/start", params: { cwd: "/work/slot-2", ephemeral: true } }]);
+      expect(bridge.getThreadId()).toEqual(THREAD);
+    } finally {
+      await workerClient.close().catch(() => undefined);
+      await workerApp.stop();
+    }
     expect(bridge2.currentStatus()).toBe("idle");
     await client2.close().catch(() => undefined);
     await app2.stop();
