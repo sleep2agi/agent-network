@@ -1,0 +1,42 @@
+test725 · keep the cold-start test's proxy out of the Bun test runner
+2026-12-26 · baseline 5fcc20d9a865514a9035d47f88d5748ef8c8afbc
+
+The first failed test of run 51908667899 attempt 1 was the OpenCode V2
+restart case. It timed out after 20s. Further failures included the local
+provider server and other loopback callers. All seven new handoff scenarios
+passed. The three-test reproduction below uses unmodified main, so it does
+not depend on the handoff changes.
+
+Reproduce inside the test container, from agent-node, Bun 1.3.14.
+Keep all files in the same process and preserve the order.
+
+  bun test ./src/runtime/hot-secrets.test.ts \
+    ./src/runtime/opencode-v2-provider-client.test.ts \
+    ./src/runtime/opencode-v2-missing-secret-degrade.test.ts \
+    -t '1893 cold start|restart keeps healthy provider|covers all 14 operations'
+
+  Baseline    1 pass, 2 fail in 20.28s. Local HTTP unavailable, restart timed out.
+  Patched     3 pass, 0 fail in 940ms, 135 assertions.
+  Reversing the two OpenCode tests also reproduced the original two failures.
+
+Verification with network disabled, two CPUs and an unprivileged user
+
+  bun test ./src/runtime/hot-secrets.test.ts \
+    ./src/runtime/opencode-v2-provider-client.test.ts \
+    ./src/runtime/opencode-v2-missing-secret-degrade.test.ts \
+    ./src/runtime/grok-build-acp/runtime.test.ts \
+    ./src/goals/loops-http-server.test.ts \
+    ./src/runtime/acp-runner/child-env.test.ts
+
+  66 pass, 0 fail, 500 assertions. This includes the real ambient proxy and
+  raw parent environment tests in grok-build-acp/runtime.test.ts. The fake
+  cold-start proxy is injected into the two projection functions. Both their
+  results and the actual ACP subprocess environment must omit it.
+  Additional replay (overlaps with the above): run hot-secrets.test.ts,
+  then all 15 test files with failures in attempt 1 in their original order.
+  179 pass, 0 fail, 1209 assertions in 66.71s.
+
+  TypeScript with the same dependencies reported 61 existing diagnostics
+  on the base and the patched revision, with no new diagnostics.
+
+No changes to the runner, timeout, production environment or allowlist.
