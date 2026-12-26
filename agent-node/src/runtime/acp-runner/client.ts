@@ -7,6 +7,7 @@
 import { acpFileCapabilities, acpPermissionDecision, type AcpPermissionPolicy } from "./permission-policy";
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { withWindowsChildPath } from "../../shared/windows-child-env.js";
+import { filterAcpExplicitEnv, projectAcpInheritedEnv } from "../acp-runner/child-env.js";
 import { EventEmitter } from "events";
 import { readFileSync, writeFileSync } from "fs";
 import { basename, relative, resolve } from "path";
@@ -95,27 +96,34 @@ export class GrokAcpClient extends EventEmitter {
     return this.lastIncomingAt;
   }
 
-  start(opts: { cwd?: string; env?: NodeJS.ProcessEnv; isolatedEnv?: boolean; omitEnvKeys?: Iterable<string>; binary?: string; model?: string; argv?: string[]; nodeDir?: string; warn?: (msg: string) => void } = {}): void {
+  start(opts: { cwd?: string; env?: NodeJS.ProcessEnv; isolatedEnv?: boolean; replaceEnv?: boolean; omitEnvKeys?: Iterable<string>; binary?: string; model?: string; argv?: string[]; nodeDir?: string; warn?: (msg: string) => void } = {}): void {
     if (this.child) throw new Error(`${this.runtimeLabel} ACP client already started`);
     this.cwd = resolve(opts.cwd ?? process.cwd());
     const bin = opts.binary ?? "grok";
-    // argv：给别的 ACP CLI 复用（Antigravity CLI 是 `agy acp`，没有 `agent stdio` 这层）。
-    // 2026-11-22 —— Windows 上子进程直接继承 daemon 的 process.env 时，计划任务/服务启动的
-    // PATH 常常缺 System32\WindowsPowerShell\v1.0，agy 的 shell 工具会报
-    // "exec: powershell not found"（闻星真机）。只**补缺**，不改 daemon 自己的 env。
-    const mergedEnv: NodeJS.ProcessEnv = opts.isolatedEnv ? { ...(opts.env ?? {}) } : { ...process.env, ...opts.env };
+    // #1893 — `opts.env` is the complete child environment when the caller
+    // built it (runGrokAcpTurn projects process.env through the exact
+    // allowlist in acp-runner/child-env.ts). Merging process.env here would
+    // undo that projection and leak config secrets and proxy vars into the
+    // child. Callers that still want the legacy inherit-everything behaviour
+    // pass `replaceEnv: false` explicitly; `isolatedEnv: true` spawns strictly
+    // with `opts.env` without inheriting even allowlisted host keys (#6817).
+    const spawnEnv: NodeJS.ProcessEnv = opts.isolatedEnv
+      ? { ...(opts.env ?? {}) }
+      : opts.replaceEnv === false
+        ? { ...process.env, ...opts.env }
+        : { ...projectAcpInheritedEnv(process.env), ...filterAcpExplicitEnv(opts.env, process.env) };
     if (opts.omitEnvKeys) {
-      for (const key of opts.omitEnvKeys) delete mergedEnv[key];
+      for (const key of opts.omitEnvKeys) delete spawnEnv[key];
     }
     if (this.permissions && (this.permissions.tools || !this.permissions.autoApprove)) {
       // A daemon or login shell may have opted into a more permissive default.
-      for (const key of Object.keys(mergedEnv)) {
-        if (key.toUpperCase() === "GROK_DEFAULT_SELECTED_PERMISSION") delete mergedEnv[key];
+      for (const key of Object.keys(spawnEnv)) {
+        if (key.toUpperCase() === "GROK_DEFAULT_SELECTED_PERMISSION") delete spawnEnv[key];
       }
     }
     this.child = spawn(bin, opts.argv ?? grokAgentStdioArgs(opts.model), {
       cwd: this.cwd,
-      env: withWindowsChildPath(mergedEnv),
+      env: withWindowsChildPath(spawnEnv),
       stdio: ["pipe", "pipe", "pipe"],
     });
     const managedAcpRecord = opts.nodeDir && this.child.pid
