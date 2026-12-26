@@ -31,7 +31,6 @@ tests/test185-external-schedules/Dockerfile
 tests/test219-grok-copresence/Dockerfile
 tests/test225-grok-preview-package-live/Dockerfile
 tests/test28-demo-debate-v2.1.2/Dockerfile
-tests/test28-pr-review-room/Dockerfile
 tests/test30-v0.8-auth-deprecation/Dockerfile
 tests/test380-daemon-telemetry-probe/Dockerfile
 tests/test466-codex-copresence-p3/Dockerfile

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { displayWidth } from "./display-width";
 
@@ -52,5 +53,44 @@ describe("anet demo 清单的名字列", () => {
     const end = CLI.indexOf("See 'anet demo", start);
     const block = CLI.slice(start, end);
     expect(block.match(/\[[0-9;]{1,4}m/g) ?? []).toEqual([]);
+  });
+});
+
+describe("#6482 anet demo pr-review CLI help & diff preflight", () => {
+  const CLI_PATH = join(import.meta.dir, "..", "bin", "cli.ts");
+  const runDemo = (argv: string[], home: string) => {
+    const proc = Bun.spawnSync(["bun", CLI_PATH, ...argv], {
+      cwd: home,
+      env: { PATH: process.env.PATH ?? "", HOME: home, NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return { code: proc.exitCode, out: proc.stdout.toString() + proc.stderr.toString() };
+  };
+
+  it("renders full pr-review flags (--diff/--ref/--pr/MiniMax) on --help", () => {
+    const home = mkdtempSync(join(tmpdir(), "anet-pr-help-"));
+    try {
+      const r = runDemo(["demo", "pr-review", "--help"], home);
+      expect(r.code).toBe(0);
+      for (const token of ["anet demo pr-review", "--diff", "--ref", "--pr", "MiniMax"]) {
+        expect(r.out).toContain(token);
+      }
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("fails fast on nonexistent --diff while preserving Hub preflight for existing --diff", () => {
+    const home = mkdtempSync(join(tmpdir(), "anet-pr-diff-"));
+    try {
+      const missing = runDemo(["demo", "pr-review", "--diff", join(home, "no-such.diff")], home);
+      expect(missing.code).toBe(1);
+      expect(missing.out).toContain("不存在");
+
+      const valid = join(home, "valid.diff");
+      writeFileSync(valid, "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n");
+      const noHub = runDemo(["demo", "pr-review", "--diff", valid], home);
+      expect(noHub.code).toBe(1);
+      expect(noHub.out).toContain("没有 hub");
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 });

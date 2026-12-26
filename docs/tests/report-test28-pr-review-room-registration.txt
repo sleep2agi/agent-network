@@ -1,0 +1,35 @@
+# Registration Report — tests/test28-pr-review-room (#6482, Refs #1532)
+
+Date: 2026-12-26
+PR: https://github.com/sleep2agi/agent-network/pull/4610
+Base: origin/main @ 896ebc9f9aef9ebded965ae04193a26df0e5340b
+Verified commit: 7acfc7684e66fe8445fd00b444e16d090ae1aff7
+Test merge SHA (source_commit): dd7b7a7b5cbe4b69d420e4b7b48a674ace8d3235
+run.sh blob (runsh_blob): 96301364a7905ad9a344f4911d448e6e55627444
+
+## Scope & Ratchets
+- Product fixes (`agent-network/src/cli-help.ts`, `agent-network/bin/cli.ts`, `agent-network/src/demo-list-alignment.test.ts`):
+  1. Promoted full `anet demo pr-review` usage (`--diff`, `--ref`, `--pr`, `MiniMax`, `MOCK_LLM_REPLIES_FILE`) into `COMMAND_HELP["demo pr-review"]` and reused it in `demoPrReviewCommand()`.
+  2. Added fail-fast validation for explicit nonexistent local `--diff <file>` before Hub/token preflight while preserving Hub preflight for existing `--diff` files (`qa-test30-mock-llm-smoke` verified green).
+- Suite hardening (`tests/test28-pr-review-room/Dockerfile`, `tests/test28-pr-review-room/run.sh`):
+  - Digest-pinned `oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf10024a6d700e5c4`, locked `bun install --frozen-lockfile --ignore-scripts`, `SOURCE_COMMIT` + `RUNSH_BLOB` binding, offline non-root read-only container (`--init --network none --user 1001:1001 --read-only`), removed global `tmux kill-server` / `pkill -f commhub-server`.
+  - Preserved all original smoke assertions, added deterministic `MOCK_LLM_REPLIES_FILE` assertions across all 3 sample diffs against `expected/assertions.json`, and 2 live mutations (`M1`, `M2`) with byte-identical restored replay.
+- Baselines & symmetric CI registration:
+  - `docs/test-suite-orphan-baseline.txt`: `2 -> 1` (removed `test28-pr-review-room`; only `test-rename-identity` remains).
+  - `docs/bun-install-pin-baseline.txt`: `33 -> 32` (removed `tests/test28-pr-review-room/Dockerfile`).
+  - Symmetrically registered `qa-test28-pr-review-room` in `.github/workflows/qa.yml` and `.github/scripts/ci-docs-only.py`.
+
+## Remote full-qa Docker Evidence
+- Run: https://github.com/sleep2agi/agent-network/actions/runs/51937951080
+- Target Job (`qa-test28-pr-review-room`, `--rm --init --network none --user 1001:1001 --read-only`):
+  https://github.com/sleep2agi/agent-network/actions/runs/51937951080/job/160582816558 (`completed / success`)
+- Regression Job (`qa-test30-mock-llm-smoke`):
+  https://github.com/sleep2agi/agent-network/actions/runs/51937951080/job/160582816461 (`completed / success`)
+- Exact container output:
+  - `source_commit=dd7b7a7b5cbe4b69d420e4b7b48a674ace8d3235 runsh_blob=96301364a7905ad9a344f4911d448e6e55627444`
+  - `PASS: all 9 structural and fixture checks passed`
+  - `WITNESSED-RED: M1 pr-review-help (removing --diff failed help contract)`
+  - `WITNESSED-RED: M2 missing-diff-preflight (disabling fast-fail bypassed 不存在 check)`
+  - `PASS: restored replay matches positive summary byte-for-byte`
+  - `RESULT: PASS (2 checks, 2/2 mutations, restored green)`
+- `full-qa` label removed immediately after target verification and remaining queued fan-out of run `51937951080` cancelled.

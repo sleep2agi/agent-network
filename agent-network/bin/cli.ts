@@ -18827,45 +18827,7 @@ async function demoPrReviewCommand() {
   const opts = parseOpts();
   const help = args.includes("--help") || args.includes("-h");
   if (help) {
-    console.log(`
-  anet demo pr-review — 代码 PR 审查室 demo (4 agent: 3 reviewer 并行 + judge)
-
-  Usage:
-    anet demo pr-review [--diff <file> | --ref <ref> | --pr <github-url>] \\
-                        [--key <minimax-key>] [--out <path>] [--keep] \\
-                        [--step-timeout <s>] [--suffix <s>] \\
-                        [--no-network | --network <id>]
-
-  Diff 入口 (三选一):
-    --diff <file>     本地 .diff / .patch 文件
-    --ref <ref>       'git diff <ref>..HEAD' 自动拿当前 branch 的 patch (e.g. --ref origin/main)
-    --pr <url>        GitHub PR URL，用 gh CLI 拉 .diff (需本地装 gh)
-
-  其它:
-    --key <key>       MiniMax API key (默认 \$MINIMAX_KEY 或 \$ANTHROPIC_AUTH_TOKEN)
-    --out <path>      评审输出 (默认 ./pr-review-<id>-<ts>.md)
-    --keep            跑完不删 4 agent + network (默认会清掉)
-    --step-timeout    单 reviewer/judge 超时秒数 (默认 180)
-    --suffix          自定义 alias 后缀 (默认随机 4 hex)
-    --no-network      跑在当前/default network 内
-    --network <id>    指定已存在的 network
-
-  测试专用:
-    MOCK_LLM_REPLIES_FILE=<jsonl>  用确定性 fixture 替代 4 次 LLM 回复；不连接 Hub
-
-  Examples:
-    anet demo pr-review --diff ./my-pr.diff
-    anet demo pr-review --ref origin/main
-    anet demo pr-review --pr https://github.com/sleep2agi/agent-network/pull/40
-    anet demo pr-review --diff ./my-pr.diff --keep --suffix demo01
-
-  需要:
-    - 已 anet login 到 hub
-    - MiniMax key (Token Plan 至少有 MiniMax-M* 配额)
-    - --pr 需要本地装 gh CLI (https://cli.github.com)
-
-  完整 spec: docs/demos/pr-review-room-proposal.md
-`);
+    console.log(COMMAND_HELP["demo pr-review"]);
     return;
   }
 
@@ -18874,6 +18836,12 @@ async function demoPrReviewCommand() {
   // is a malformed mock configuration and fails closed in the shared parser.
   const mockMode = Object.prototype.hasOwnProperty.call(process.env, "MOCK_LLM_REPLIES_FILE");
   const mockRepliesFile = process.env.MOCK_LLM_REPLIES_FILE ?? "";
+  // #6482 / test28 — fail fast on an explicitly passed nonexistent local --diff
+  // before Hub/token preflight; valid --diff files still preserve Hub preflight.
+  if (opts.diff && !existsSync(opts.diff)) {
+    console.error(`  ❌ --diff 文件不存在: ${opts.diff}`);
+    markFailed(); return;
+  }
   const gc = loadGlobal();
   const hub = gc.hub;
   if (!mockMode && !hub) { console.error("  ❌ 没有 hub. 先 'anet init' 或 'anet hub start'."); markFailed(); return; }
