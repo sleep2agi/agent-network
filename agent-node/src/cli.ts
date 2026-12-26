@@ -9252,7 +9252,8 @@ async function studioQueuedRowStillPendingOnHub(binding: StartGrantBinding): Pro
 }
 
 function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): MultiSessionStudio {
-  const key = JSON.stringify(cfg);
+  // A live limit change must reuse the same queue, claim registry and primary.
+  const key = JSON.stringify({ ...cfg, maxWriteWorkers: undefined });
   if (nodeMultiSessionStudio && nodeMultiSessionStudio.key === key) {
     return nodeMultiSessionStudio.studio;
   }
@@ -11777,8 +11778,12 @@ async function processConfigUpdate(): Promise<void> {
             : RUNTIME === "codex" ? "codex-sdk" : undefined
     );
     const setting = update.patch.flags?.experimentalMultiSession;
+    const liveResize = isParallelSettings(setting) && update.apply_mode === "hot"
+      && setting.enabled && !configApplyDraining && isLiveMultiSessionStudioActive();
     const localFail = validateLocalPatch(update.patch, { runtime: effectiveConfigRuntime })
-      ?? (isParallelSettings(setting) && (activeTurnReports.length || activeStudioDispatches.size)
+      ?? (isParallelSettings(setting) && update.apply_mode === "hot" && !liveResize
+        ? { field: "flags.experimentalMultiSession", reason: "parallel mode changed" } : null)
+      ?? (isParallelSettings(setting) && !liveResize && (activeTurnReports.length || activeStudioDispatches.size)
         ? { field: "flags.experimentalMultiSession", reason: "busy" } : null)
       ?? (isParallelSettings(setting) && setting.enabled &&
           (!supportsParallelRuntime() || !supportsParallelWorkspace(process.cwd()) || process.env.ANET_CONFIG_UPDATE_CAPABLE !== "1")
@@ -11835,6 +11840,21 @@ async function processConfigUpdate(): Promise<void> {
         status: result.status === "applied" ? "applied" : result.status === "unknown" ? "timeout" : "rejected",
         ...(result.status === "applied" ? { new_revision: ++currentConfigRevision } : { error: result.status === "unknown" ? "agent_outcome_unknown" : `agent_${result.reason}` }),
       });
+      return;
+    }
+
+    if (liveResize) {
+      // No awaits between disk merge and pool resize. Keep the in-memory runtime
+      // configuration intact except for the limit, and preserve newer IDs on disk.
+      const next = mergeParallelRestart(configFilePath, update.patch, true);
+      backupConfigPrev(configFilePath);
+      atomicWriteJson(configFilePath, next);
+      fileConfig = mergePatch(fileConfig, update.patch);
+      nodeMultiSessionStudio?.studio.resizeWriteLimit(setting.maxWriteWorkers);
+      currentConfigRevision = Math.max(currentConfigRevision, update.base_revision) + 1;
+      // The Hub accepts only a heartbeat matching both stored flags and live
+      // capacity, never an optimistic config ACK for a parallel change.
+      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       return;
     }
 

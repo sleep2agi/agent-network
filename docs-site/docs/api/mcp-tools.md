@@ -126,7 +126,7 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 | `restart_node` | 不改配置直接重启节点 |
 | `update_node_config` | 设置节点目标配置（model + flags）并推门铃 |
 
-实验性并行任务仅限网络管理员或所有者，在受托管的 Codex App Server、Codex SDK、Antigravity ACP 或 Grok ACP 节点（不含共享终端和直连 stdio 模式）上使用。需节点回报 `multi_session.version = 1`，工作目录为已提交的 Git 仓库根目录。单独设置 `patch.flags.experimentalMultiSession` 为 `{"enabled":true,"maxWriteWorkers":2}`，总槽位 2–4 个，含主会话。默认关闭。空闲时设置 `enabled` 为 `false` 可恢复单会话。以重启后的配置回读为准。 以 `/main ` 开头的任务会等待主会话空闲。Codex 副任务使用独立线程和 Git 工作树，不续接主会话。Codex 并行模式暂不支持独立只读质检和只读咨询。
+实验性并行任务仅限网络管理员或所有者，在受托管的 Codex App Server、Codex SDK、Antigravity ACP 或 Grok ACP 节点（不含共享终端和直连 stdio 模式）上使用。需节点回报 `multi_session.version = 1`，工作目录为已提交的 Git 仓库根目录。单独设置 `patch.flags.experimentalMultiSession` 为 `{"enabled":true,"maxWriteWorkers":2}`，默认关闭。槽位总数包含主会话。节点回报 `multi_session.live_resize_max = 8` 时可选 2–8 个，旧版可选 2–4 个。开启和关闭并行需空闲并重启。支持运行中调整的节点开启并行后，只改数量无需重启。调高后，符合条件的排队任务可开始执行。调低后，已接的任务继续，低于新上限才接新任务。以节点心跳确认的配置和上限为准。以 `/main ` 开头的任务会等待主会话空闲。Codex 副任务使用独立线程和 Git 工作树，不续接主会话。Codex 并行模式暂不支持独立只读质检和只读咨询。
 
 **主机 daemon 协议（内部，节点与 daemon 自动调用）** · 13 个
 

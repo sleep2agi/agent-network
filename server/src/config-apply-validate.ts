@@ -446,10 +446,13 @@ export function computeApplyMode(
     agyHotModelCapable?: boolean;
     codexHotConfigCapable?: boolean;
     grokHotConfigCapable?: boolean;
+    liveParallelResize?: boolean;
   },
 ): "hot" | "restart" | "restart_only" {
   const fieldCount = (model !== undefined ? 1 : 0) + Object.keys(flags).length + (channels !== undefined ? 1 : 0);
   if (fieldCount === 0) return "restart_only";
+  if (fieldCount === 1 && opts?.liveParallelResize && validSessionControl(flags.experimentalMultiSession)
+    && flags.experimentalMultiSession.enabled) return "hot";
   if (isHotCodexConfigSupported(model, flags, channels, opts?.runtime, opts?.codexHotConfigCapable === true)) {
     return "hot";
   }
@@ -660,7 +663,7 @@ export function validatePatch(
         if (model !== undefined || channels !== undefined || Object.keys(flags).length !== 1) {
           return { field: "flags.experimentalMultiSession", reason: "send session controls separately" };
         }
-        if (!validSessionControl(val)) return { field: "flags.experimentalMultiSession", reason: "expected enabled and 2–4 slots" };
+        if (!validSessionControl(val)) return { field: "flags.experimentalMultiSession", reason: "expected enabled and 2–8 slots" };
         if (val.enabled && !isAntigravityRuntime(nodeRuntime) && !isGrokAcpRuntime(nodeRuntime)
             && !isCodexAppServerRuntime(nodeRuntime) && nodeRuntime !== "codex-sdk" && nodeRuntime !== "codex") {
           return { field: "flags.experimentalMultiSession", reason: "requires managed Codex App Server, Codex SDK, Antigravity ACP or Grok ACP" };

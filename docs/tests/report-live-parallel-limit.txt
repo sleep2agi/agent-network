@@ -1,0 +1,29 @@
+Live parallel task limits
+
+Tested with a disposable Git repository, a local Hub and SQLite database,
+and a supervised test process in Docker with no external network. The
+model response stream was simulated. No paid provider or live node was used.
+
+Both Codex App Server and Codex SDK ran the built agent CLI with Codex CLI
+0.133.0. In each run the node started with parallel work disabled. Enabling
+three slots required an idle restart. Subsequent changes preserved its PID.
+
+1. Keep three tasks open. Submit a fourth and observe it waiting.
+2. Submit a standalone eight-slot change at the current revision. Observe
+   the updated disk flags and matching live capacity. Task four starts once.
+3. Fill all eight slots. They use eight distinct threads and workspaces.
+   Submit task nine and observe it waiting.
+4. Reduce the limit to two. Let slots one through six finish. Seven and
+   eight remain visible and working. Task nine stays in the queue until
+   another slot finishes.
+5. After the queue empties, submit a tenth task with /main. It resumes
+   the first thread. Each run ends with ten requests and ten replies.
+
+Regression tests from agent-node and server respectively
+  bun test ./src/runtime/multi-session-studio.test.ts
+  bun test ./src/runtime/config-apply.test.ts
+  bun test ./src/parallel-sessions-http.test.ts
+  bun test ./src/config-apply-validate.test.ts
+
+The HTTP tests also cover legacy reports, invalid limits, concurrent or stale
+edits and the case where the configuration changes before live capacity.

@@ -66,6 +66,7 @@ import {
 } from "./git-worktree";
 import { isTrustedInboundLocalOwnerMessage } from "./local-attachment-path";
 import { secretReasonFor } from "./node-files";
+import { LIVE_RESIZE_MAX } from "./parallel-sessions";
 import type { SideThreadService } from "./side-thread/domain";
 import { AcpTurnCancelledError, isTurnAbort } from "./user-stopped-turn";
 
@@ -74,7 +75,7 @@ const execFileP = promisify(execFile);
 export const MULTI_SESSION_HARD_MAX_LEDGER_BYTES = 2048;
 export const MULTI_SESSION_MIN_LEDGER_BYTES = 256;
 export const MULTI_SESSION_DEFAULT_MAX_WRITE_WORKERS = 2;
-export const MULTI_SESSION_HARD_MAX_WRITE_WORKERS = 4;
+export const MULTI_SESSION_HARD_MAX_WRITE_WORKERS = LIVE_RESIZE_MAX;
 export const MULTI_SESSION_READONLY_TIMEOUT_MS = 90_000;
 export const MULTI_SESSION_DEFAULT_CONSULT_CANCEL_GRACE_MS = 5_000;
 export const MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS = 30 * 60_000;
@@ -2466,9 +2467,12 @@ export class MultiSessionStudio {
   private acceptingNew = true;
   private closed = false;
   private maxObservedLedgerBytes = 0;
+  private writeLimit: number;
 
   constructor(private readonly opts: MultiSessionStudioOptions) {
     this.processGeneration = opts.processGeneration ?? randomUUID();
+    this.writeLimit = opts.config.enabled
+      ? clampInt(opts.config.maxWriteWorkers, 1, MULTI_SESSION_HARD_MAX_WRITE_WORKERS, MULTI_SESSION_DEFAULT_MAX_WRITE_WORKERS) : 1;
     const cappedBytes = Math.min(
       MULTI_SESSION_HARD_MAX_LEDGER_BYTES,
       Math.max(MULTI_SESSION_MIN_LEDGER_BYTES, opts.config.maxLedgerBytes),
@@ -2478,6 +2482,20 @@ export class MultiSessionStudio {
 
   getActiveSlots(): ActiveSlotSnapshot[] {
     return this.ledger.list();
+  }
+
+  getWriteLimit(): number {
+    return this.writeLimit;
+  }
+
+  /** Resize the live pool, preserving the primary thread, reservations, and queue tickets. */
+  resizeWriteLimit(limit: number): void {
+    if (!this.opts.config.enabled || !Number.isInteger(limit) || limit < 2 || limit > MULTI_SESSION_HARD_MAX_WRITE_WORKERS) {
+      throw new RangeError("invalid parallel limit");
+    }
+    const previous = this.writeLimit;
+    this.writeLimit = limit;
+    if (limit > previous) void this.drainWaitingQueue();
   }
 
   getWaitingCount(): number {
@@ -3272,8 +3290,10 @@ export class MultiSessionStudio {
       }
     }
 
-    const maxSlots = this.opts.config.enabled ? this.opts.config.maxWriteWorkers : 1;
-    for (let slot = 1; slot <= (primaryOnly ? 1 : maxSlots); slot++) {
+    // After a decrease an occupied slot may be above the new limit. Count it
+    // (including reservations awaiting a start grant) before reusing a low ID.
+    if (this.occupiedSlotCount() >= this.writeLimit) return { claimedSlot: null, waitReason: "slots_full" };
+    for (let slot = 1; slot <= (primaryOnly ? 1 : this.writeLimit); slot++) {
       if (!this.isSlotOccupied(slot)) {
         // Reserve lock synchronously before any async grant or `prepareGitWorktree` await!
         this.activeLocks.set(slot, incoming);
@@ -4206,8 +4226,7 @@ export class MultiSessionStudio {
       let sawDefer = false;
 
       while (!this.closed && this.waitingQueue.length > 0) {
-        const maxSlots = this.opts.config.enabled ? this.opts.config.maxWriteWorkers : 1;
-        if (this.occupiedSlotCount() >= maxSlots) break;
+        if (this.occupiedSlotCount() >= this.writeLimit) break;
 
         // Pre-exclude any waiting entries whose scope/branch locks currently conflict
         // with active, steer-reserved, OR draining slots so QueueTurns.take preserves FIFO fairness.

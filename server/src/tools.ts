@@ -4828,15 +4828,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
 
       const sessionControl = flags.experimentalMultiSession;
+      let liveParallelResize = false;
       if (validSessionControl(sessionControl)) {
         let current: any;
         try { current = JSON.parse(node.config_snapshot || "{}"); } catch { /* absent capability */ }
         const state = projectParallelSessions(current?.multi_session);
+        liveParallelResize = !!state?.live_resize_max && state.enabled && sessionControl.enabled;
         const reason = (callerTokenIsNetwork || !enforceUserId) ? "human_admin_required"
           : !state ? "upgrade_required"
           : !parallelSupervisorReady(current) ? "unsupervised"
           : sessionControl.enabled && state.blocked ? state.blocked
-          : state.slots.length || state.waiting ? "busy" : null;
+          : sessionControl.maxWriteWorkers > (state.live_resize_max ?? 4) ? "upgrade_required"
+          : !liveParallelResize && (state.slots.length || state.waiting) ? "busy" : null;
         if (reason) return { content: [{ type: "text" as const, text: JSON.stringify({
           ok: false, error: "multi_session_unavailable", reason,
         }) }] };
@@ -4921,6 +4924,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         agyHotModelCapable,
         codexHotConfigCapable,
         grokHotConfigCapable,
+        liveParallelResize,
       });
       let variantCapableAtQueue = false;
       try { variantCapableAtQueue = JSON.parse(node.config_snapshot || "{}").opencode_variant_config_capable === true; } catch { /* fail closed */ }

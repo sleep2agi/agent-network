@@ -4661,7 +4661,7 @@ describe("#6817 User-controlled parallel sessions", () => {
   });
 
   test("remote controls are bounded and keep local verifier policy private and intact", () => {
-    for (const maxWriteWorkers of [2, 3, 4]) {
+    for (const maxWriteWorkers of [2, 3, 4, 5, 6, 7, 8]) {
       const setting = { enabled: true, maxWriteWorkers };
       const patch = { flags: { experimentalMultiSession: setting } };
       expect(validateLocalPatch(patch, { runtime: "antigravity-acp" })).toBeNull();
@@ -4685,18 +4685,25 @@ describe("#6817 User-controlled parallel sessions", () => {
       const flags = { experimentalMultiSession: { enabled: false, maxWriteWorkers: 2 } };
       writeFileSync(path, JSON.stringify({ ...persisted, flags: { debug: true } }));
       expect(mergeParallelRestart(path, { flags })).toEqual({ ...persisted, flags: { debug: true, ...flags } });
+      expect(() => mergeParallelRestart(path, { flags }, true)).toThrow("parallel_mode_changed");
+      const local = { enabled: true, maxWriteWorkers: 3, enableVerifierGate: true };
+      writeFileSync(path, JSON.stringify({ ...persisted, flags: { experimentalMultiSession: local } }));
+      const resize = { flags: { experimentalMultiSession: { enabled: true, maxWriteWorkers: 8 } } };
+      expect(mergeParallelRestart(path, resize, true)).toEqual({ ...persisted,
+        flags: { experimentalMultiSession: { ...local, maxWriteWorkers: 8 } } });
+      expect(validateLocalPatch({ ...resize, model: "other" }, { runtime: "codex-app-server" })).toBeTruthy();
       writeFileSync(path, "broken");
       expect(() => mergeParallelRestart(path, { flags })).toThrow("parallel_config_unreadable");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
     for (const value of [{ enabled: true, maxWriteWorkers: 2, enableVerifierGate: false }, null, true,
-      ...[0, 1, 2.5, 5, "3"].map(maxWriteWorkers => ({ enabled: true, maxWriteWorkers }))]) {
+      ...[0, 1, 2.5, 9, "3"].map(maxWriteWorkers => ({ enabled: true, maxWriteWorkers }))]) {
       expect(isParallelSettings(value)).toBe(false);
       expect(validateLocalPatch({ flags: { experimentalMultiSession: value } }, { runtime: "grok-build-acp" })).toBeTruthy();
     }
     expect(parallelSnapshot(resolveMultiSessionConfig({}), true, true)).toEqual({
-      version: 1, enabled: false, primary_slot: 1, max_slots: 1, slots: [], waiting: 0,
+      version: 1, enabled: false, primary_slot: 1, max_slots: 1, slots: [], waiting: 0, live_resize_max: 8,
     });
     expect(sessionTarget(" /main 保留上下文", false)).toEqual({ primaryOnly: true, text: "保留上下文" });
     expect(sessionTarget("/mainly unrelated", false).primaryOnly).toBe(false);
@@ -4709,7 +4716,68 @@ describe("#6817 User-controlled parallel sessions", () => {
     expect(sessionTarget("终态回件", false, { ...hub, receiptExpected: false }).primaryOnly).toBe(true);
   });
 
-  for (const n of [2, 3, 4]) test(`main stays live, ${n} slots run in isolation and a consult queues inside the cap`, async () => {
+  test("live 3 → 8 resumes the queued delivery once, then 8 → 2 counts high slots without interrupting them", async () => {
+    const { repoDir, wtParentDir, handoffDir, fakeHome } = initFixtureRepo(makeTempRoot());
+    const config = resolveMultiSessionConfig({ experimentalMultiSession: { enabled: true, maxWriteWorkers: 3 } });
+    const holds = Array.from({ length: 10 }, () => createDeferred());
+    const starts = holds.map(() => createDeferred());
+    const ran: number[] = [], grants: string[] = [];
+    const worker = async (i: import("./multi-session-studio").WorkerExecutionInput) => {
+      const id = Number(i.taskId);
+      ran.push(id);
+      starts[id].resolve();
+      await holds[id].promise;
+      return { replyText: "ok", sessionId: "test-" + i.slot };
+    };
+    const studio = new MultiSessionStudio({
+      config, independentTasks: true, nodeAlias: "test", sourceDir: repoDir,
+      worktreeParentDir: wtParentDir, handoffBaseDir: handoffDir,
+      workdirEnv: { home: fakeHome, platform: process.platform },
+      runPrimaryWorker: worker, runEphemeralWorker: worker,
+      shouldStartQueued: async req => { grants.push(req.taskId); return true; },
+    });
+    const submit = (id: number) => studio.dispatch({ taskId: String(id), text: "work", from: "admin",
+      authenticatedNodeOwner: true, inboxId: "delivery-" + id, onQueueReceipt: async () => {} });
+    const snap = () => parallelSnapshot(config, true, true, studio);
+    try {
+      const jobs = [0, 1, 2].map(submit);
+      await Promise.all(starts.slice(0, 3).map(s => s.promise));
+      jobs.push(submit(3));
+      expect(snap()).toMatchObject({ max_slots: 3, waiting: 1 });
+      for (const n of [1, 2.5, 9]) expect(() => studio.resizeWriteLimit(n)).toThrow();
+      studio.resizeWriteLimit(8);
+      await starts[3].promise;
+      expect(grants).toEqual(["3"]);
+      jobs.push(...[4, 5, 6, 7].map(submit));
+      await Promise.all(starts.slice(4, 8).map(s => s.promise));
+      jobs.push(submit(8));
+      expect(snap()).toMatchObject({ max_slots: 8, waiting: 1 });
+      expect(snap().slots).toHaveLength(8);
+      studio.resizeWriteLimit(2);
+      expect(snap().max_slots).toBe(2);
+      expect(snap().slots.map(s => s.slot)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      holds.slice(0, 6).forEach(h => h.resolve());
+      await Promise.all(jobs.slice(0, 6));
+      jobs.push(submit(9));
+      expect(snap().slots.map(s => s.slot)).toEqual([7, 8]);
+      expect(snap().waiting).toBe(2);
+      expect(ran).toHaveLength(8);
+      holds[6].resolve();
+      await starts[8].promise;
+      expect(snap().slots.map(s => s.slot)).toEqual([1, 8]);
+      expect(snap().waiting).toBe(1);
+      holds.slice(7).forEach(h => h.resolve());
+      expect((await Promise.all(jobs)).every(job => !job.failed)).toBe(true);
+      expect(grants).toEqual(["3", "8", "9"]);
+      expect(ran.sort()).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      expect(snap()).toMatchObject({ max_slots: 2, waiting: 0, slots: [] });
+    } finally {
+      holds.forEach(h => h.resolve());
+      await studio.close();
+    }
+  }, 15_000);
+
+  for (const n of [2, 3, 4, 8]) test(`main stays live, ${n} slots run in isolation and a consult queues inside the cap`, async () => {
     const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(makeTempRoot());
     expect(supportsParallelWorkspace(repoDir)).toBe(true);
     expect(supportsParallelWorkspace(fakeHome)).toBe(false);
