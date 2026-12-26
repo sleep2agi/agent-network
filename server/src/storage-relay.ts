@@ -1561,9 +1561,16 @@ function hmacSha256(key: string | Buffer, data: string): Buffer {
   return createHmac("sha256", key).update(data, "utf8").digest();
 }
 
+/** Replace lone UTF-16 surrogates with U+FFFD so encodeURIComponent never throws URIError (#5916). */
+function toWellFormedUnicode(str: string): string {
+  const fn = (str as unknown as { toWellFormed?: () => string }).toWellFormed;
+  if (typeof fn === "function") return fn.call(str);
+  return str.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
 /** RFC 3986 percent-encoding required by AWS SigV4 & Aliyun OSS V4. */
 function encodeRfc3986(str: string): string {
-  return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return encodeURIComponent(toWellFormedUnicode(str)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 function encodeObjectKeyPath(objectKey: string): string {
@@ -2686,30 +2693,53 @@ export async function completeStorageUpload(
 }
 
 /** Build a hardened RFC 5987 `Content-Disposition: attachment` value for S3/OSS
- *  `response-content-disposition` query overrides. Forces download (preventing
- *  inline browser execution of HTML/SVG attachments) and preserves UTF-8 names
- *  while stripping CR/LF, NUL, control bytes, and path separators. */
-export function buildAttachmentContentDisposition(filename?: string): string {
-  const raw = (filename ?? "")
+ *  `response-content-disposition` query overrides and local/proxy responses (#5916).
+ *  Forces download (preventing inline browser execution of HTML/SVG attachments)
+ *  and preserves UTF-8 / spaced / quoted names via `filename*=UTF-8''...` while
+ *  using `fallbackFilename` (e.g. `<id>.<ext>`) as the ASCII `filename="..."` fallback. */
+export function buildAttachmentContentDisposition(filename?: string, fallbackFilename?: string): string {
+  const raw = toWellFormedUnicode(filename ?? "")
     .replace(/\0/g, "")
     .replace(/[\r\n\x00-\x1f\x7f]/g, "")
     .trim();
   const base = raw.split(/[\\/]/).filter(Boolean).pop()?.trim() ?? "";
-  if (!base) return "attachment";
-
-  const ascii = base
-    .replace(/[^\x20-\x7e]/g, "_")
+  const safeFallback = toWellFormedUnicode(fallbackFilename ?? "")
+    .replace(/\0/g, "")
+    .replace(/[\r\n\x00-\x1f\x7f]/g, "")
+    .split(/[\\/]/)
+    .filter(Boolean)
+    .pop()
+    ?.replace(/[^\x21-\x7e]/g, "_")
     .replace(/["\\;]/g, "_")
-    .replace(/\s+/g, " ")
-    .trim() || "download";
-  if (ascii === base) {
-    return `attachment; filename="${ascii}"`;
+    .trim() ?? "";
+
+  if (!base) {
+    return safeFallback ? `attachment; filename="${safeFallback}"` : "attachment";
   }
+
+  // Pure printable ASCII without quotes / backslash / semicolon: preserve original name in `filename="..."`
+  // (including spaces such as "my report.pdf" / "Screenshot 2026-12-01 at 10.00.00.png" so filename=-only
+  // clients like curl -OJ keep the human filename instead of falling back to `<id>.<ext>`).
+  if (/^[\x20-\x7e]+$/.test(base) && !/["\\;]/.test(base)) {
+    if (!base.includes(" ")) {
+      return `attachment; filename="${base}"`;
+    }
+    return `attachment; filename="${base}"; filename*=UTF-8''${encodeRfc3986(base)}`;
+  }
+
+  const ascii = safeFallback
+    || base
+      .replace(/[^\x20-\x7e]/g, "_")
+      .replace(/["\\;]/g, "_")
+      .replace(/\s+/g, " ")
+      .trim()
+    || "download";
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeRfc3986(base)}`;
 }
 
 export type ResolveDownloadOptions = {
   filename?: string;
+  fallbackFilename?: string;
   ttlSeconds?: number;
 };
 
@@ -2788,7 +2818,7 @@ export function resolveStorageDownload(
     ? (preferRegional ? "regional" : "accelerate")
     : undefined;
   const dispositionQuery: ReadonlyArray<readonly [string, string]> = [
-    ["response-content-disposition", buildAttachmentContentDisposition(downloadOpts.filename)],
+    ["response-content-disposition", buildAttachmentContentDisposition(downloadOpts.filename, downloadOpts.fallbackFilename)],
   ];
 
   const signedGetUrl = signObjectStoragePresignedUrl({
