@@ -1,52 +1,52 @@
 {
-  "version": "0.2.811",
-  "pub_date": "2026-12-26T10:01:47Z",
+  "version": "0.2.812",
+  "pub_date": "2026-12-26T12:11:53Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlJMN0w0ZmdUcjAvckhaRmZ6NThrOWk5YTRFaTB2a2dHU0J4NmJ1RUVlaXJzcktRMVRzQU9YSmNNTGIrakMvNjhyb2M5RHFMRnA4Z1ROODVjMFpnbkFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjc5MDA1CWZpbGU6QU5ldC5hcHAudGFyLmd6CjdNM09OUEIzZmt0OUxXMHpWQXlqZWk3THdGb2ZyS0JrUTNwQlpjMml5TzBNcko5d1E0Wm13K0NtOTVxbC83NHV6QzFFdTl3NEx0c0MwbmhBeDVZK0F3PT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/ANet_0.2.811_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlZoMlFsb2ptU2k2Vy9Lckt5QU5LeHE4cnFiTXhobTIvN0t2SG9SREE1UnF0THFRQWV2Y0tyVERxRm9hOFZvOFIzcGVoM2JMRmYxZ3JWcGNhWU5nNlFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjg2NTQwCWZpbGU6QU5ldC5hcHAudGFyLmd6CjkxN2xSTDVNd015cjJqSWFXcENxVEtzMk8wNFYrRDNwVmwvYVk4ZGtTSFB1NUdvS2dETy9qbUtIMjZaMXBteHcyWnhhZXlVRnhtMFErU3FoaEZZMUFnPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/ANet_0.2.812_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlJMN0w0ZmdUcjAvckhaRmZ6NThrOWk5YTRFaTB2a2dHU0J4NmJ1RUVlaXJzcktRMVRzQU9YSmNNTGIrakMvNjhyb2M5RHFMRnA4Z1ROODVjMFpnbkFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjc5MDA1CWZpbGU6QU5ldC5hcHAudGFyLmd6CjdNM09OUEIzZmt0OUxXMHpWQXlqZWk3THdGb2ZyS0JrUTNwQlpjMml5TzBNcko5d1E0Wm13K0NtOTVxbC83NHV6QzFFdTl3NEx0c0MwbmhBeDVZK0F3PT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/ANet_0.2.811_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlZoMlFsb2ptU2k2Vy9Lckt5QU5LeHE4cnFiTXhobTIvN0t2SG9SREE1UnF0THFRQWV2Y0tyVERxRm9hOFZvOFIzcGVoM2JMRmYxZ3JWcGNhWU5nNlFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjg2NTQwCWZpbGU6QU5ldC5hcHAudGFyLmd6CjkxN2xSTDVNd015cjJqSWFXcENxVEtzMk8wNFYrRDNwVmwvYVk4ZGtTSFB1NUdvS2dETy9qbUtIMjZaMXBteHcyWnhhZXlVRnhtMFErU3FoaEZZMUFnPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/ANet_0.2.812_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlpiM09HUkdPZDQyd210eVRFNEdOeDFpcUg1R3hnbGJ4ZEp1NWxHelJHNmU2ektLYTFIa01vMmlkTzJ5NUY1d1Z3SmVIcDhWcTI3Qk9SWmRGYVdyMUFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjc3MDIwCWZpbGU6QU5ldF8wLjIuODExX3g2NC1zZXR1cC5leGUKVG1tcDFXbzZKUi9DV3NHdGdXdXJKM04xalVjempFVkw5QTZuSG1DdFBZTk5PRk5iT2MrV0NYZjV1cTROL0VnMDR6bHhBZUpVY0NmSWFnSk1aWWo2QWc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/ANet_0.2.811_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlJlbHB2a1pyQlZYclFuUEZuYkZmVllEMTh6Q2wzUlE4QjNPUEdGbEp4MjNJT2E5OCtKaXFWN0dya2pQVExiQlpoNlBCeEt2emNiVFFwTEhGckVPM2cwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjg2NzY1CWZpbGU6QU5ldF8wLjIuODEyX3g2NC1zZXR1cC5leGUKUU9aY21EMWFZN3pzNUVOSE9rVmFUY3BUK1Y4UWdFZFRmM1IvQk9rdjBpL2VKeHJYeWNRSFZuMGtUZEJCR1JycEpCNmNBU096Rkt0N0hVWjZMQ09GQ1E9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/ANet_0.2.812_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlpiM09HUkdPZDQyd210eVRFNEdOeDFpcUg1R3hnbGJ4ZEp1NWxHelJHNmU2ektLYTFIa01vMmlkTzJ5NUY1d1Z3SmVIcDhWcTI3Qk9SWmRGYVdyMUFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjc3MDIwCWZpbGU6QU5ldF8wLjIuODExX3g2NC1zZXR1cC5leGUKVG1tcDFXbzZKUi9DV3NHdGdXdXJKM04xalVjempFVkw5QTZuSG1DdFBZTk5PRk5iT2MrV0NYZjV1cTROL0VnMDR6bHhBZUpVY0NmSWFnSk1aWWo2QWc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/ANet_0.2.811_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlJlbHB2a1pyQlZYclFuUEZuYkZmVllEMTh6Q2wzUlE4QjNPUEdGbEp4MjNJT2E5OCtKaXFWN0dya2pQVExiQlpoNlBCeEt2emNiVFFwTEhGckVPM2cwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjg2NzY1CWZpbGU6QU5ldF8wLjIuODEyX3g2NC1zZXR1cC5leGUKUU9aY21EMWFZN3pzNUVOSE9rVmFUY3BUK1Y4UWdFZFRmM1IvQk9rdjBpL2VKeHJYeWNRSFZuMGtUZEJCR1JycEpCNmNBU096Rkt0N0hVWjZMQ09GQ1E9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/ANet_0.2.812_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlVPQjlFa2hpY2JXOHBUb2lQbmNDYUszNEVlcko3OWQxWFBZbFcwejZrb1k2czJQUnNmZVMra3daKzhiSi84a3VzZXRTNC9DZHV5dGtSbURZN0FLeEFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjc3MDIxCWZpbGU6QU5ldF8wLjIuODExX3g2NF9lbi1VUy5tc2kKTmc1SEI5OUhXWUpmak1HU1l0OEdreFJoUEFNZEZZWXhVYzRuOGozRk5JSXVzY0k2eGtESzNtY3BhNDlYTUdaa1M2TTFQS1NzOWxlS29HRlVHblF5QWc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/ANet_0.2.811_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmFmc2VHVmV4ZHMyZzBFdUwzWCtiN3laMHdHRzJWV2k4WTlwbWFCSzYrUVhnazVLeGRZYk5BY1ZISmUyK3Btdzd2Zk56Zm14dkd3U0xaalVtUU01Q1FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mjg2NzY1CWZpbGU6QU5ldF8wLjIuODEyX3g2NF9lbi1VUy5tc2kKVEpGSVdlcmp4S0R3Q1BjalREQWh0MFdZYTJZUmpiaWQxa3Vlcm9QeHVlS2RhdzVHWDRXYWdqZGttbjhob3lody96clNBalQ4U0VmVDZoZy9vbGRvRGc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/ANet_0.2.812_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.811:\n- 本机工作区内置依赖升级：桌面内置本机服务升级到正式 0.9.19，本机工作区安装与修复改用 CLI 2.3.10 和 agent-node 2.5.10；配套支持并行任务运行中把上限调到 2–8 个（含主会话，默认关闭）、空工作区导入项目后的副会话交付修复，以及 Antigravity 后台命令未完结续等；安装 Codex 与登录仍需各自确认。 / Local workspace dependency upgrade: the bundled local service updates to official 0.9.19, and local workspace setup and repair use CLI 2.3.10 with agent-node 2.5.10, bringing live parallel task limits of 2–8 including the primary session (off by default), worker handoff fixes after importing a project, and Antigravity background-task continuation; installing Codex and signing in remain separate confirmations.\n- 兼容性说明：并行任务仍默认关闭；旧版 Hub 或节点沿用原有并行限制（最多 2–4 个，需空闲时调整），不支持并行时仍提示升级；本版重点更新桌面内置依赖与对应说明。 / Compatibility: parallel tasks remain off by default; older Hubs or nodes keep existing parallel limits (up to 2–4 tasks, changed while idle), and unsupported versions still show the upgrade prompt; this release focuses on the bundled desktop dependencies and related notes.\n\nWhat's new in 0.2.810:\n- 并行任务上限运行中可调：在「并行任务」设置中，配套支持的新版 Hub 与托管节点可在任务执行期间把并行上限调整为 2–8 个（含主会话）；调高后排队任务可接续，调低不会打断正在运行的任务，仍在运行的高编号会话会在完成后释放。并行任务默认关闭；旧版 Hub 或节点沿用原有并行限制（最多 2–4 个，需空闲时调整）；不支持并行时仍提示升级。 / Live parallel limit changes: with a compatible updated Hub and hosted node, Parallel tasks settings allow changing the limit between 2 and 8 tasks including the primary session while work is running; raising it lets queued tasks start, lowering it does not interrupt running tasks, and higher-numbered sessions still running finish and release normally. Parallel tasks remain off by default; older Hubs or nodes keep the existing parallel limits (up to 2–4 tasks, changed while idle), and unsupported versions still show the upgrade prompt.\n- 聊天任务槽与主会话续聊：开启并行任务后，聊天输入区会显示当前使用数和排队数，展开可查看主会话、副会话及执行、质检、修正状态，并可从当前可见且匹配的任务跳回原消息。新任务默认自动分配；选择「主会话」可让下一条消息继续在主会话处理，发送后自动恢复自动分配；带附件时仍走主会话。并行未开启或节点不支持时不显示该工具条。 / Parallel task slots and primary follow-up: when parallel tasks are on, the chat composer shows in-use and queued counts; expand it to see the primary session, worker sessions and their working, verifying or repairing states, and jump to the original message for visible matching tasks. New tasks are assigned automatically by default; choosing Primary lets the next message continue in the primary session and then returns to Auto, while messages with attachments still use the primary session. The bar stays hidden when parallel tasks are off or unsupported.\n\nWhat's new in 0.2.809:\n- 组织与部门近期大目标：组织页顶部和所选部门头部常驻「近期大目标」卡片，展示上级目标、一句话核心目标与可展开的 Markdown 重点方向；管理员或部门负责人可从卡片、左侧部门菜单或组织空白区编辑，并可在确认后把目标与重点同步给在线 Agent（可选择含下级或仅直属）。 / Org and department recent goals: the Organization workspace and selected department now show a Recent goal card with parent goals, a one-line core goal, and expandable Markdown focus notes; admins or department heads can edit from the card, the left department menu, or the org area, then confirm syncing the goal and notes to online agents (inclusive or direct only).\n- 成员近期目标与 OKR：组织 → 成员页新增「我的近期目标与 OKR」入口，成员行显示目标摘要与 OKR 数量徽章，点击成员可查看完整目标、关键结果与进度（本人或有权管理员可编辑）；设置 → 账号头像下也提供同一入口。 / Member goals and OKR: Organization → Members adds a My goals and OKR entry; member rows show the goal summary and an OKR count badge, and tapping a member shows the full objective, key results, and progress with editing for that member or authorized admins; the same entry appears below the avatar in Settings → Account.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.812:\n- 作战室通话更稳：同一节点通话中再次点击只聚焦当前通话，不再重拨；切换到其他节点会先二次确认，取消时保留原通话与计时；通话状态按真实阶段显示：呼叫中为中性提示、接通后才亮绿并计时、失败非绿可重试，过期回调不会影响新通话。 / Sturdier Studio calls: clicking the node already in a call focuses the current call instead of redialing; switching to another node asks for confirmation, and cancel keeps the current call and timer; call status now reflects the real stage—neutral while dialing, green with timer only once connected, non-green retry on failure—and late callbacks cannot affect a newer call.\n- 全屏通话确认操作更顺手：舍弃/重说/发送固定在挂断栏上方，字幕独立滚动；按钮触摸区不小于 44px，短屏自动收紧头像区，长句首屏也可直接确认；发送键增加防连点保护，避免重复派单。 / Easier fullscreen confirmation: Discard/Retake/Send stay pinned above the hangup dock while captions scroll independently; touch targets stay at least 44px, shorter viewports compact the portrait area so long pending text can still be confirmed on the first screen, and the send button guards against rapid double taps to prevent duplicate tasks.\n- Web/桌面端无障碍补齐：所有复选框、单选项和开关控件在网页与桌面端同步输出 aria-checked，屏幕阅读器可直接读出新选中状态；并新增全仓静态门禁防止后续回退。 / Web/desktop accessibility: checkboxes, radio options and switches now expose aria-checked on web and desktop so screen readers announce their checked state, backed by a repository-wide guard against regressions.\n- 升级说明：本版为纯客户端更新，可直接升级，无需更新 Hub、CLI 或节点。 / Upgrade note: this is a client-only update and can be installed directly without updating Hub, CLI or nodes.\n\nWhat's new in 0.2.811:\n- 本机工作区内置依赖升级：桌面内置本机服务升级到正式 0.9.19，本机工作区安装与修复改用 CLI 2.3.10 和 agent-node 2.5.10；配套支持并行任务运行中把上限调到 2–8 个（含主会话，默认关闭）、空工作区导入项目后的副会话交付修复，以及 Antigravity 后台命令未完结续等；安装 Codex 与登录仍需各自确认。 / Local workspace dependency upgrade: the bundled local service updates to official 0.9.19, and local workspace setup and repair use CLI 2.3.10 with agent-node 2.5.10, bringing live parallel task limits of 2–8 including the primary session (off by default), worker handoff fixes after importing a project, and Antigravity background-task continuation; installing Codex and signing in remain separate confirmations.\n- 兼容性说明：并行任务仍默认关闭；旧版 Hub 或节点沿用原有并行限制（最多 2–4 个，需空闲时调整），不支持并行时仍提示升级；本版重点更新桌面内置依赖与对应说明。 / Compatibility: parallel tasks remain off by default; older Hubs or nodes keep existing parallel limits (up to 2–4 tasks, changed while idle), and unsupported versions still show the upgrade prompt; this release focuses on the bundled desktop dependencies and related notes.\n\nWhat's new in 0.2.810:\n- 并行任务上限运行中可调：在「并行任务」设置中，配套支持的新版 Hub 与托管节点可在任务执行期间把并行上限调整为 2–8 个（含主会话）；调高后排队任务可接续，调低不会打断正在运行的任务，仍在运行的高编号会话会在完成后释放。并行任务默认关闭；旧版 Hub 或节点沿用原有并行限制（最多 2–4 个，需空闲时调整）；不支持并行时仍提示升级。 / Live parallel limit changes: with a compatible updated Hub and hosted node, Parallel tasks settings allow changing the limit between 2 and 8 tasks including the primary session while work is running; raising it lets queued tasks start, lowering it does not interrupt running tasks, and higher-numbered sessions still running finish and release normally. Parallel tasks remain off by default; older Hubs or nodes keep the existing parallel limits (up to 2–4 tasks, changed while idle), and unsupported versions still show the upgrade prompt.\n- 聊天任务槽与主会话续聊：开启并行任务后，聊天输入区会显示当前使用数和排队数，展开可查看主会话、副会话及执行、质检、修正状态，并可从当前可见且匹配的任务跳回原消息。新任务默认自动分配；选择「主会话」可让下一条消息继续在主会话处理，发送后自动恢复自动分配；带附件时仍走主会话。并行未开启或节点不支持时不显示该工具条。 / Parallel task slots and primary follow-up: when parallel tasks are on, the chat composer shows in-use and queued counts; expand it to see the primary session, worker sessions and their working, verifying or repairing states, and jump to the original message for visible matching tasks. New tasks are assigned automatically by default; choosing Primary lets the next message continue in the primary session and then returns to Auto, while messages with attachments still use the primary session. The bar stays hidden when parallel tasks are off or unsupported.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.811_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/ANet_0.2.811_aarch64.dmg",
-      "size": 37774680
+      "name": "ANet_0.2.812_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/ANet_0.2.812_aarch64.dmg",
+      "size": 37735414
     },
     {
-      "name": "ANet_0.2.811_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/ANet_0.2.811_x64-setup.exe",
-      "size": 38271162,
-      "digest": "sha256:e544855719c4fdcfbda20ad14cc504fa6cf1088602673a9df617f00566c4f391"
+      "name": "ANet_0.2.812_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/ANet_0.2.812_x64-setup.exe",
+      "size": 38239778,
+      "digest": "sha256:02c49a07dc2adf147ba64db01b68be9dacd05dfc30936a539db99733da3ea795"
     },
     {
-      "name": "ANet_0.2.811_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/ANet_0.2.811_x64_en-US.msi",
+      "name": "ANet_0.2.812_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/ANet_0.2.812_x64_en-US.msi",
       "size": 52531200,
-      "digest": "sha256:ac877c1cf1a38e0c599d4d294ae73f717b706faf1eaa0dcf85555ed51c312a96"
+      "digest": "sha256:7d99d9485e01648e26af0152c7edf7298d5b1c09865e67e8035e99b7a6028c9b"
     },
     {
-      "name": "Agent.Network_0.2.811_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.811/Agent.Network_0.2.811_android-universal.apk",
-      "size": 96621352,
-      "digest": "sha256:d80beb6823f8e9ef68910e10854616d3c1ab94bfd9122e2bb7fc84fa46f1b321"
+      "name": "Agent.Network_0.2.812_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.812/Agent.Network_0.2.812_android-universal.apk",
+      "size": 96632892,
+      "digest": "sha256:25be9a4f6b78537d272cfb3aa9deb6360a7fe245654388bd8f22727218b5f09d"
     }
   ]
 }
