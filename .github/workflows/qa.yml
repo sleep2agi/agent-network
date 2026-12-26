@@ -108,6 +108,7 @@ on:
       - 'tests/test22-agent-ux/**'
       - 'tests/test21-quickstart-ux/**'
       - 'tests/test384-opencode-local-package-e2e/**'
+      - 'tests/test28-pr-review-room/**'
       - 'tests/test227-opencode-tui-copresence/**'
       - 'tests/test386-opencode-agent-node-gate/**'
       - 'tests/test535-codex-copresence-docs/**'
@@ -1537,6 +1538,26 @@ jobs:
 
       - name: Run qa-test384-opencode-local-package-e2e
         run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=384m,mode=1777 --tmpfs /run/user/1001:rw,exec,nosuid,nodev,size=128m,uid=1001,gid=1001,mode=0700 anet-qa-test384-opencode-local-package-e2e --offline
+
+  qa-test28-pr-review-room:
+    name: PR review demo CLI contract, sample fixtures and 2 live mutations (Docker)
+    needs: changes
+    if: ${{ needs.changes.outputs.full == 'true' && (!cancelled() && !contains(needs.changes.outputs.skip, '"job:qa-test28-pr-review-room"')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build qa-test28-pr-review-room
+        run: |
+          docker build \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg RUNSH_BLOB="$(git rev-parse HEAD:tests/test28-pr-review-room/run.sh)" \
+            -t anet-qa-test28-pr-review-room \
+            -f tests/test28-pr-review-room/Dockerfile .
+
+      - name: Run qa-test28-pr-review-room
+        run: docker run --rm --init --network none --user 1001:1001 --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=256m,mode=1777 anet-qa-test28-pr-review-room
 
   qa-test227-opencode-tui-copresence:
     name: OpenCode native TUI, MCP delivery and lifecycle mutations (Docker)

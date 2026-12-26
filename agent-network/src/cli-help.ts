@@ -408,9 +408,29 @@ Launch the debate demo.`,
        anet demo social
 
 Launch the social-media demo.`,
-  "demo pr-review": `Usage: anet demo pr-review [options]
+  "demo pr-review": `Usage: anet demo pr-review [--diff <file> | --ref <ref> | --pr <github-url>]
+                             [--key <minimax-key>] [--out <path>] [--keep]
+                             [--step-timeout <s>] [--suffix <s>]
+                             [--no-network | --network <id>]
 
-Launch the PR-review demo.`,
+Launch the PR-review demo (4 agents: 3 parallel reviewers + judge).
+
+Diff sources (pick one):
+  --diff <file>     Local .diff / .patch file
+  --ref <ref>       'git diff <ref>..HEAD' for current branch (e.g. --ref origin/main)
+  --pr <url>        GitHub PR URL via gh CLI
+
+Options:
+  --key <key>       MiniMax API key (default $MINIMAX_KEY)
+  --out <path>      Output markdown path (default ./pr-review-<id>-<ts>.md)
+  --keep            Keep created agents and network after completion
+  --step-timeout    Per-reviewer/judge timeout in seconds (default 180)
+  --suffix          Custom alias suffix (default random 4 hex)
+  --no-network      Run in current/default network
+  --network <id>    Run in an existing network
+
+Test-only:
+  MOCK_LLM_REPLIES_FILE=<jsonl>  Deterministic fixture replies (offline, no Hub)`,
   "demo sci-team": `Usage: anet demo sci-team [options]
 
 Launch the science-team demo.`,
