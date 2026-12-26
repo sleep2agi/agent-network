@@ -7,7 +7,7 @@
   </a>
 </p>
 
-<p align="center"><strong>Agent Network</strong><br>企业级多 Agent 协作网络</p>
+<p align="center"><strong>Agent Network</strong><br><sub>企业级多 Agent 协作网络 — 全景作战室、实时语音通话、团队 OKR 对齐与本机零上云极速体验</sub></p>
 
 <p align="center">
   <a href="https://www.anet.sh/download"><img src="docs/assets/readme/download-zh.svg" width="122" height="46" alt="下载客户端"></a>
@@ -27,7 +27,7 @@
 需要登录时让我在本机完成，不要把密钥发到对话里。
 ```
 
-已有 Hub 可以直接[创建节点](https://www.anet.sh/guide/getting-started#connect-node)。第一次[部署 Hub](https://www.anet.sh/guide/getting-started#deploy-hub) 可用阿里云等云服务器。只用一台电脑时，选择[桌面内置 Hub](https://www.anet.sh/guide/getting-started#desktop)。
+已有 Hub 可以直接[创建节点](https://www.anet.sh/guide/getting-started#connect-node)。第一次[部署 Hub](https://www.anet.sh/guide/getting-started#deploy-hub) 可用阿里云等云服务器；只用一台电脑时，直接选择[桌面内置 Hub](https://www.anet.sh/guide/getting-started#desktop)，无需域名或云主机即可上手。
 
 <details>
 <summary><strong>用 CLI 在服务器上安装</strong></summary>
@@ -68,16 +68,24 @@ anet demo pr-review
 
 </details>
 
+## 核心亮点
+
+- **全景作战室（Studio War Room）** · 在全景星图、组织架构与实时协作脉冲流中统筹 **500+ 数字员工**；右侧实时动态与内嵌派单、底栏项目看板一目了然，支持 `F11` / `⌃⌘F` 沉浸全屏以及折叠屏/平板宽屏桌面级布局。
+- **实时双向语音通话与直派** · 与任意 Agent 实时双向语音通话，流式字幕同步呈现、随时打断插话；通话内拍板直接派单，结构化回执自动落回原对话会话。
+- **组织近期大目标与成员 OKR 原生对齐** · 全网总目标与各级部门近期大目标上下级自动继承，搭配「设置 → 账号」与「组织 → 成员」人类成员 OKR 双快捷入口；`agent-node` 接单时自动将团队与主理人 OKR 注入 Agent 上下文。
+- **Local 本机零上云极速体验** · 同机桌面端经 `0600` 私有 IPC 直连实时思考流与海量日志，**>12 MB** 大文件零 Hub/S3 本机双向直传直开，断网或合盖休眠后低 CPU 秒级自愈。
+- **企业私有化与商业护航** · 100% 私有化自托管、密钥零中转、全链路审计与专家落地交付，详见 **[企业私有化与咨询方案](https://www.anet.sh/enterprise)**。
+
 ## 团队协作
 
-- **[Hub 密钥管理](https://www.anet.sh/guide/agent-node#hub-secrets)** · 把项目密钥分发给指定的 Codex、AGY 等节点，在 Hub 里轮换或撤销。
-- **[Skills Hub](https://www.anet.sh/skillhub/)** · 把团队的代码评审、测试流程写成技能，供其他节点复用。
+- **[Hub 密钥管理](https://www.anet.sh/guide/agent-node#hub-secrets)** · 把项目密钥分发给指定的 Codex、AGY 等节点，在 Hub 内集中轮换或撤销。
+- **[Skills Hub](https://www.anet.sh/skillhub/)** · 把团队的代码评审、测试流程写成技能，供其他节点直接复用。
 - **[规则管理](https://www.anet.sh/guide/agent-node#team-rules)** · 统一维护团队规则，让节点按项目需要启用。
-- **[复用订阅额度](https://www.anet.sh/guide/agent-node#subscriptions)** · 在节点上登录自己的 Codex、反重力（AGY）或 Claude Code 账号，按各自套餐使用。
+- **[复用订阅额度](https://www.anet.sh/guide/agent-node#subscriptions)** · 在节点上登录自己的 Codex、反重力（AGY）或 Claude Code 账号，零加价复用已有套餐额度。
 
 ## 工作台一览
 
-在手机上发一句 **“修复登录超时”**。Codex 在服务器上定位问题，Claude Code 在笔记本上改代码，OpenCode 跑完测试，把结果发回同一段对话。
+在手机上说一句或发一条 **“修复登录超时”**。Codex 在服务器上定位问题，Claude Code 在笔记本上改代码，OpenCode 跑完测试把结果发回同一段对话，全景作战室全程实时可见。
 
 <p align="center">
   <picture>
@@ -136,12 +144,12 @@ anet demo pr-review
 
 ## 跨机器协作
 
-- **在电脑前** · 随时接入 [Codex 共享终端](https://www.anet.sh/guide/codex-copresence)，或给 [OpenCode 切换模型服务商](https://www.anet.sh/guide/opencode)。
-- **出门在外** · 给项目安排[定时巡检](https://www.anet.sh/guide/schedules)，在手机或[飞书](https://www.anet.sh/guide/feishu)上查看结果。
+- **在电脑前** · 用 `F11` / `⌃⌘F` 进入沉浸式全景作战室，随时接入 [Codex 共享终端](https://www.anet.sh/guide/codex-copresence)，或为 [OpenCode 热切模型服务商](https://www.anet.sh/guide/opencode)。
+- **出门在外** · 在手机或折叠屏平板随时发起语音通话直派，给项目安排[定时巡检](https://www.anet.sh/guide/schedules)，在手机或[飞书](https://www.anet.sh/guide/feishu)追踪回执。
 
 ## 系统架构
 
-手机和电脑连到同一个 [Hub](https://www.anet.sh/guide/architecture)，由它转发消息、记录任务。每台笔记本或服务器上的 `anet daemon` 负责启停节点。每个节点运行一种编程工具，通过 SSE 接收任务，借助 [MCP 工具](https://www.anet.sh/api/mcp-tools)查找队友、派发任务和回复消息。
+手机、平板与电脑连到同一个 [Hub](https://www.anet.sh/guide/architecture)，由它转发消息、承接组织目标与成员 OKR 并记录任务。每台笔记本或服务器上的 `anet daemon` 负责启停节点；每个节点运行你选定的编程工具，经 SSE 接单并借助 [MCP 工具](https://www.anet.sh/api/mcp-tools)协同派单，同机桌面端则走 `0600` 私有 IPC 实现思考流、海量日志与大文件零上云极速直通。
 
 你决定 Hub 和节点部署在哪里。编程工具会向模型服务商发送哪些内容，取决于各自的配置。
 
@@ -162,13 +170,13 @@ anet demo pr-review
 
 ## 开源生态矩阵
 
-- [**Agent Network**](https://github.com/sleep2agi/agent-network) · Hub、CLI、节点运行时、MCP 服务与密钥管理 · Apache-2.0
-- [**客户端**](https://github.com/sleep2agi/agent-network-app) · 电脑与手机应用，桌面端内置 Hub · MIT
-- [**控制台**](https://github.com/sleep2agi/agent-network-dashboard) · 网页管理、3D 军团、用量统计与任务看板 · Apache-2.0
+- [**Agent Network**](https://github.com/sleep2agi/agent-network) · Hub、CLI、节点运行时、MCP 服务、组织 OKR 与密钥管理 · Apache-2.0
+- [**客户端**](https://github.com/sleep2agi/agent-network-app) · 桌面/平板/手机客户端，含全景作战室、语音通话、本机 IPC 极速通道与内置 Hub · MIT
+- [**控制台**](https://github.com/sleep2agi/agent-network-dashboard) · 网页管理、3D 军团、用量盘点、组织 OKR 与任务看板 · Apache-2.0
 
-## 文档、社区与参与贡献
+## 文档、企业版与社区
 
-[官网](https://www.anet.sh/) · [桌面应用](https://www.anet.sh/guide/desktop-app) · [CLI 参考](https://www.anet.sh/guide/cli) · [生产部署](https://www.anet.sh/deploy/production) · [更新日志](https://www.anet.sh/changelog)
+[官网](https://www.anet.sh/) · [下载](https://www.anet.sh/download) · [企业私有化](https://www.anet.sh/enterprise) · [桌面应用](https://www.anet.sh/guide/desktop-app) · [CLI 参考](https://www.anet.sh/guide/cli) · [生产部署](https://www.anet.sh/deploy/production) · [更新日志](https://www.anet.sh/changelog)
 
 [反馈问题](https://github.com/sleep2agi/agent-network/issues) · [参与讨论](https://github.com/sleep2agi/agent-network/discussions) · [中文社群](https://www.anet.sh/community) · [Star 趋势](https://star-history.com/#sleep2agi/agent-network&Date)
 
