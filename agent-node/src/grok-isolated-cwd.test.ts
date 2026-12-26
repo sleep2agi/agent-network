@@ -12,6 +12,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readlinkSync,
   rmSync,
   writeFileSync,
@@ -182,6 +183,77 @@ describe("prepareGrokIsolatedCwd (#204 preview.7)", () => {
     expect(r.symlinked).toBeGreaterThanOrEqual(3);
     // .mcp.json still skipped
     expect(r.skipped).toBe(1);
+  });
+
+  it("removes a dangling farm symlink when its source is deleted (#1894)", () => {
+    const r1 = prepareGrokIsolatedCwd({ userCwd, nodeId: "n_dangle", home: fakeHome });
+    expect(r1.symlinked).toBe(3);
+    const readmeLink = join(r1.cwd, "README.md");
+    expect(lstatSync(readmeLink).isSymbolicLink()).toBe(true);
+
+    // Delete the source; the farm link is now dangling (existsSync → false).
+    rmSync(join(userCwd, "README.md"));
+
+    const r2 = prepareGrokIsolatedCwd({ userCwd, nodeId: "n_dangle", home: fakeHome });
+    expect(r2.isolated).toBe(true);
+    // No dangling link left behind — the entry is gone from the farm.
+    expect(existsSync(readmeLink)).toBe(false);
+    expect(() => lstatSync(readmeLink)).toThrow();
+    // The surviving entries are untouched.
+    expect(existsSync(join(r2.cwd, "docs"))).toBe(true);
+    expect(existsSync(join(r2.cwd, "src"))).toBe(true);
+  });
+
+  it("rebuilds a dangling farm symlink when its source is recreated (#1894)", () => {
+    const r1 = prepareGrokIsolatedCwd({ userCwd, nodeId: "n_rebuild", home: fakeHome });
+    const readmeLink = join(r1.cwd, "README.md");
+    rmSync(join(userCwd, "README.md"));
+    // Recreate with different content — the old link would still resolve
+    // (same path), but a delete+recreate cycle must not leave a stale
+    // dangling link that then collides with EEXIST on the next prepare.
+    writeFileSync(join(userCwd, "README.md"), "recreated README\n");
+
+    const r2 = prepareGrokIsolatedCwd({ userCwd, nodeId: "n_rebuild", home: fakeHome });
+    expect(r2.isolated).toBe(true);
+    expect(lstatSync(readmeLink).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(readmeLink)).toBe(join(userCwd, "README.md"));
+    expect(readFileSync(readmeLink, "utf8")).toBe("recreated README\n");
+  });
+
+  it("prunes a farm symlink whose source was renamed (#1894)", () => {
+    const r1 = prepareGrokIsolatedCwd({ userCwd, nodeId: "n_rename", home: fakeHome });
+    expect(existsSync(join(r1.cwd, "docs"))).toBe(true);
+
+    // Rename the source dir; the farm must drop the old link and gain
+    // the new one on the same prepare call.
+    require("fs").renameSync(join(userCwd, "docs"), join(userCwd, "documentation"));
+
+    const r2 = prepareGrokIsolatedCwd({ userCwd, nodeId: "n_rename", home: fakeHome });
+    expect(r2.isolated).toBe(true);
+    expect(() => lstatSync(join(r2.cwd, "docs"))).toThrow();
+    expect(lstatSync(join(r2.cwd, "documentation")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(r2.cwd, "documentation", "intro.md"))).toBe(true);
+  });
+
+  it("keeps a real file at a farm path instead of clobbering it (#1894)", () => {
+    const r1 = prepareGrokIsolatedCwd({ userCwd, nodeId: "n_realfile", home: fakeHome });
+    // Simulate a file written through the farm before it was a symlink:
+    // replace the README link with a real file of the same name.
+    rmSync(join(r1.cwd, "README.md"));
+    writeFileSync(join(r1.cwd, "README.md"), "written through farm\n");
+
+    const warns: string[] = [];
+    const r2 = prepareGrokIsolatedCwd({
+      userCwd,
+      nodeId: "n_realfile",
+      home: fakeHome,
+      onWarn: (m) => warns.push(m),
+    });
+    expect(r2.isolated).toBe(true);
+    // The real file is preserved, not replaced by a symlink.
+    expect(lstatSync(join(r2.cwd, "README.md")).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(r2.cwd, "README.md"), "utf8")).toBe("written through farm\n");
+    expect(warns.some((w) => w.includes("README.md"))).toBe(true);
   });
 
   it("two different nodes get fully isolated dirs (concurrency safe by construction)", () => {
