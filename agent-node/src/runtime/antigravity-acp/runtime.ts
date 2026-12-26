@@ -41,6 +41,25 @@ import {
   type AgyMcpSelfHealOptions,
   type AgyMcpSelfHealOutcome,
 } from "./mcp-self-heal";
+import {
+  AgyBackgroundTurnTracker,
+  appendIncompleteBackgroundNotice,
+  buildBackgroundContinuationPrompt,
+  DEFAULT_AGY_BG_DELAY_MS,
+  DEFAULT_AGY_BG_MAX_ROUNDS,
+  DEFAULT_AGY_BG_MAX_WAIT_MS,
+  sleepWithAbort,
+  type AgyBackgroundContinuationOptions,
+} from "./background-turn";
+export {
+  AGY_INCOMPLETE_BACKGROUND_TAG,
+  AgyBackgroundTurnTracker,
+  DEFAULT_AGY_BG_DELAY_MS,
+  DEFAULT_AGY_BG_MAX_ROUNDS,
+  DEFAULT_AGY_BG_MAX_WAIT_MS,
+  type AgyBackgroundContinuationOptions,
+  type AgyBackgroundWorkSnapshot,
+} from "./background-turn";
 
 export {
   clearAgySessionMcpHealth,
@@ -151,6 +170,8 @@ export type AgyTurnOptions = Omit<GrokAcpTurnOptions, "argv" | "enforceModelRead
   mcpWarmReprobeIntervalMs?: number;
   /** #6386 — 远程 commhub MCP 异常时的受控自动重建自愈配置（传 false 可关闭）。 */
   mcpSelfHeal?: false | AgyMcpSelfHealOptions;
+  /** #3822 — 后台命令/工具未完结即 end_turn 时的同会话有界续跑配置（传 false 可关闭）。 */
+  backgroundContinuation?: false | AgyBackgroundContinuationOptions;
 };
 
 export type AgyTurnResult = GrokAcpTurnResult & {
@@ -190,6 +211,9 @@ export async function runAgyAcpTurn(opts: AgyTurnOptions): Promise<AgyTurnResult
 async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<AgyTurnResult> {
   const warmSession = opts.warmSession ?? (opts.keepAlive ? getDefaultAgyWarmSession() : undefined);
   const nowFn = (opts.mcpSelfHeal && opts.mcpSelfHeal.now) ? opts.mcpSelfHeal.now : Date.now;
+  const bgCfg = opts.backgroundContinuation === false ? null : (opts.backgroundContinuation ?? {});
+  const bgNow = bgCfg?.now ?? nowFn;
+  const turnStartedAt = bgNow();
   // #6386 (PR2) — Pre-turn controlled self-heal (max 1 rebuild/turn, backoff + circuit breaker).
   const preparedSelfHeal = await prepareAgyMcpSelfHeal({
     warmSession,
@@ -202,9 +226,6 @@ async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<
     warn: opts.warn,
     now: nowFn,
   });
-  let pendingSession: string | undefined;
-  let pendingText = "";
-  let heldTail = "";
   let connecting = false;
   const turnStderrLines: string[] = [];
   let observedMcpHealth: AgyMcpHealthSummary | undefined;
@@ -219,11 +240,21 @@ async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<
       /* never let MCP health observer break turn execution */
     }
   };
-  let turnRaw: Awaited<ReturnType<typeof runGrokAcpTurn>>;
-  try {
-    turnRaw = await runGrokAcpTurn({
+  const runSingleRound = async (
+    roundOpts: { prompt: string; sessionId?: string; timeoutMs?: number; isContinuation: boolean },
+  ) => {
+    const tracker = new AgyBackgroundTurnTracker();
+    let pendingSession: string | undefined;
+    let pendingText = "";
+    let heldTail = "";
+    const turnRaw = await runGrokAcpTurn({
       ...opts,
+      prompt: roundOpts.prompt,
+      sessionId: roundOpts.sessionId,
+      timeoutMs: roundOpts.timeoutMs,
       warmSession,
+      onSubmitted: roundOpts.isContinuation ? undefined : opts.onSubmitted,
+      onConsumed: roundOpts.isContinuation ? undefined : opts.onConsumed,
       onPhase: phase => {
         connecting = phase === "connecting";
         opts.onPhase?.(phase);
@@ -232,7 +263,7 @@ async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<
         if (turnStderrLines.length < 64) turnStderrLines.push(line);
         opts.onStderr?.(line);
       },
-      onSessionReady: async ({ sessionId, reusedWarm, requestedSessionId, initResponse, sessionResponse }) => {
+      onSessionReady: roundOpts.isContinuation ? undefined : async ({ sessionId, reusedWarm, requestedSessionId, initResponse, sessionResponse }) => {
         const prior = getAgySessionMcpHealth(sessionId);
         const nowMs = nowFn();
         const summary = await evaluateAgyMcpHealth({
@@ -252,54 +283,67 @@ async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<
         });
         emitMcpHealth(sessionId, summary, nowMs);
       },
-    onPromptReady: (sessionId, replay) => {
-      pendingSession = sessionId;
-      pendingText = "";
-      heldTail = "";
-      if (replay && !agyProviderFailure(replay, 1)) seedAgyReplaysFromLoad(sessionId, replay);
-    },
-    onLiveUpdate: opts.onLiveUpdate && ((update) => {
-      const content = update.content as { type?: string; text?: string } | undefined;
-      if (update.sessionUpdate !== "agent_message_chunk" ||
-          content?.type !== "text" || typeof content.text !== "string") {
-        opts.onLiveUpdate?.(update);
-        return;
-      }
-      let text = content.text;
-      if (pendingSession) {
-        pendingText += text;
-        const start = agyLiveReplyStart(pendingText, pendingSession);
-        if (start === undefined || possibleAgyNotice(start)) return;
-        pendingSession = undefined;
+      onPromptReady: (sessionId, replay) => {
+        pendingSession = sessionId;
         pendingText = "";
-        text = start;
-      }
-      // A warning can span chunks after normal output. Hold only the suspect
-      // suffix until the completed turn distinguishes a banner from prose.
-      const warning = text.indexOf("⚠");
-      if (heldTail || warning >= 0) {
-        const split = heldTail ? 0 : warning;
-        heldTail += text.slice(split);
-        text = text.slice(0, split);
-      }
-      if (text) opts.onLiveUpdate?.({ ...update, content: { ...content, text } });
-    }),
-    // 报错/日志里的运行时名必须是 antigravity：共用 ACP 客户端但不能共用文案，
-    // 否则 agy 节点报错会写 "grok ACP ... ~/.grok/sessions/"（真机踩过）。
-    runtimeLabel: opts.runtimeLabel ?? "antigravity",
-    binary: opts.binary ?? agyBinary(),
-    argv: [...AGY_ACP_ARGV],
-    // agy 走标准 ACP（不发 Grok 专有的 `_x.ai/session/prompt_complete`）；
-    // 默认保留 50ms 极短尾包安全窗口（替代原 15s 等待），接住微延迟尾包且支持 opts.drainMs 覆盖。
-    drainMs: opts.drainMs ?? DEFAULT_AGY_PROMPT_DRAIN_MS,
-    // 2026-11-20：切模型是真的（负责人真机验证），但 agy 不发 model 事件，只能以
-    // session/set_model 调用结果为准；不能再用「不读回、按 argv 记」那套。
-    trustSetModelResult: true,
-    // 真机实测（2026-11-20）：agy 的 ACP server 是 Go 写的，initialize 的
-    // protocolVersion 字段类型是 int，Grok 默认发的字符串 "1" 在这里会被
-    // Go 的 JSON 反序列化拒绝（-32602 unmarshal error）。agy 要数字。
-    protocolVersion: 1,
-    authMethodPreference: opts.authMethodPreference ?? AGY_AUTH_METHOD_PREFERENCE,
+        heldTail = "";
+        if (replay && !agyProviderFailure(replay, 1)) seedAgyReplaysFromLoad(sessionId, replay);
+      },
+      onLiveUpdate: (update) => {
+        tracker.observe(update);
+        if (!opts.onLiveUpdate) return;
+        const content = update.content as { type?: string; text?: string } | undefined;
+        if (update.sessionUpdate !== "agent_message_chunk" ||
+            content?.type !== "text" || typeof content.text !== "string") {
+          opts.onLiveUpdate(update);
+          return;
+        }
+        let text = content.text;
+        if (pendingSession) {
+          pendingText += text;
+          const start = agyLiveReplyStart(pendingText, pendingSession);
+          if (start === undefined || possibleAgyNotice(start)) return;
+          pendingSession = undefined;
+          pendingText = "";
+          text = start;
+        }
+        // A warning can span chunks after normal output. Hold only the suspect
+        // suffix until the completed turn distinguishes a banner from prose.
+        const warning = text.indexOf("⚠");
+        if (heldTail || warning >= 0) {
+          const split = heldTail ? 0 : warning;
+          heldTail += text.slice(split);
+          text = text.slice(0, split);
+        }
+        if (text) opts.onLiveUpdate({ ...update, content: { ...content, text } });
+      },
+      // 报错/日志里的运行时名必须是 antigravity：共用 ACP 客户端但不能共用文案，
+      // 否则 agy 节点报错会写 "grok ACP ... ~/.grok/sessions/"（真机踩过）。
+      runtimeLabel: opts.runtimeLabel ?? "antigravity",
+      binary: opts.binary ?? agyBinary(),
+      argv: [...AGY_ACP_ARGV],
+      // agy 走标准 ACP（不发 Grok 专有的 `_x.ai/session/prompt_complete`）；
+      // 默认保留 50ms 极短尾包安全窗口（替代原 15s 等待），接住微延迟尾包且支持 opts.drainMs 覆盖。
+      drainMs: opts.drainMs ?? DEFAULT_AGY_PROMPT_DRAIN_MS,
+      // 2026-11-20：切模型是真的（负责人真机验证），但 agy 不发 model 事件，只能以
+      // session/set_model 调用结果为准；不能再用「不读回、按 argv 记」那套。
+      trustSetModelResult: true,
+      // 真机实测（2026-11-20）：agy 的 ACP server 是 Go 写的，initialize 的
+      // protocolVersion 字段类型是 int，Grok 默认发的字符串 "1" 在这里会被
+      // Go 的 JSON 反序列化拒绝（-32602 unmarshal error）。agy 要数字。
+      protocolVersion: 1,
+      authMethodPreference: opts.authMethodPreference ?? AGY_AUTH_METHOD_PREFERENCE,
+    });
+    const { handshakeReplayText: _load, ...result } = turnRaw;
+    return { result, tracker, pendingText, heldTail };
+  };
+  let primary: Awaited<ReturnType<typeof runSingleRound>>;
+  try {
+    primary = await runSingleRound({
+      prompt: opts.prompt,
+      sessionId: opts.sessionId,
+      timeoutMs: opts.timeoutMs,
+      isContinuation: false,
     });
   } catch (err) {
     finalizeAgyMcpSelfHeal({
@@ -317,7 +361,7 @@ async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<
     }
     throw err;
   }
-  const { handshakeReplayText: _load, ...result } = turnRaw;
+  let { result, tracker, pendingText, heldTail } = primary;
   const sessionId = result.sessionId;
   // #6385 — 若 prompt 执行期间 stderr 暴露出 commhub MCP 握手/断连异常，补充降级告警与状态上报。
   const postTurnNow = nowFn();
@@ -330,7 +374,7 @@ async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<
     nowMs: postTurnNow,
     warn: opts.warn,
   });
-  const { text: cleaned, replayOnly } = agyStripReplay(result.replyText ?? "", sessionId);
+  let { text: cleaned, replayOnly } = agyStripReplay(result.replyText ?? "", sessionId);
   if (cleaned !== result.replyText) {
     opts.onStderr?.(`[antigravity] stripped replayed prefix (${(result.replyText ?? "").length - cleaned.length} chars) from session ${String(sessionId).slice(0, 8)}`);
   }
@@ -354,11 +398,80 @@ async function runAgyAttempt(opts: AgyTurnOptions, authRetry: boolean): Promise<
     }
     if (failure) throw failure;
   }
-  const remaining = pendingText ? cleaned : heldTail;
-  if (remaining) {
-    opts.onLiveUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: remaining } });
-  }
+  const flushRemaining = (text: string, pText: string, tail: string) => {
+    const remaining = pText ? text : tail;
+    if (remaining) {
+      opts.onLiveUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: remaining } });
+    }
+  };
+  flushRemaining(cleaned, pendingText, heldTail);
   if (result.stopReason !== "cancelled") rememberAgyReply(cleaned, sessionId);
+
+  // #3822 — 后台命令/工具未完结即 end_turn：热会话同 sessionId 有界续跑（每轮独立观测防粘滞），兜底明确标注非终态。
+  let pendingBg = tracker.snapshot();
+  if (bgCfg && pendingBg.hasPending && result.stopReason !== "cancelled" && !opts.shouldSuppressRetry?.() && !opts.signal?.aborted) {
+    const maxRounds = Math.max(0, bgCfg.maxRounds ?? DEFAULT_AGY_BG_MAX_ROUNDS);
+    const delayMs = Math.max(0, bgCfg.delayMs ?? DEFAULT_AGY_BG_DELAY_MS);
+    const maxWaitMs = Math.max(0, bgCfg.maxWaitMs ?? DEFAULT_AGY_BG_MAX_WAIT_MS);
+    const sleepFn = bgCfg.sleep ?? sleepWithAbort;
+    const waitStartedAt = bgNow();
+    const remainingBudgetMs = () => {
+      const waitRem = maxWaitMs - (bgNow() - waitStartedAt);
+      const turnRem = typeof opts.timeoutMs === "number" ? opts.timeoutMs - (bgNow() - turnStartedAt) : waitRem;
+      return Math.min(waitRem, turnRem);
+    };
+    if (warmSession && sessionId) {
+      for (let round = 1; round <= maxRounds && pendingBg.hasPending; round++) {
+        if (opts.signal?.aborted || opts.shouldSuppressRetry?.()) break;
+        const budgetBeforeSleep = remainingBudgetMs();
+        if (budgetBeforeSleep <= 0) break;
+        await sleepFn(Math.min(delayMs, budgetBeforeSleep), opts.signal);
+        if (opts.signal?.aborted || opts.shouldSuppressRetry?.()) break;
+        const budgetAfterSleep = remainingBudgetMs();
+        if (budgetAfterSleep <= 0) break;
+        let cont: Awaited<ReturnType<typeof runSingleRound>>;
+        try {
+          cont = await runSingleRound({
+            prompt: buildBackgroundContinuationPrompt(pendingBg),
+            sessionId,
+            timeoutMs: typeof opts.timeoutMs === "number" ? Math.max(1, budgetAfterSleep) : opts.timeoutMs,
+            isContinuation: true,
+          });
+        } catch (err) {
+          if (err instanceof AgyProviderFailure || opts.signal?.aborted) throw err;
+          opts.warn?.(`[antigravity] background continuation #${round} failed: ${err instanceof Error ? err.message : String(err)}`);
+          break;
+        }
+        const stripped = agyStripReplay(cont.result.replyText ?? "", cont.result.sessionId);
+        if (cont.result.stopReason === "cancelled") {
+          result = cont.result;
+          cleaned = stripped.text;
+          pendingBg = { hasPending: false, count: 0, items: [] };
+          break;
+        }
+        const failure = agyProviderFailure(stripped.text, cont.result.state.toolCalls);
+        if (failure) throw failure;
+        if (stripped.replayOnly) break;
+        if (stripped.text.trim()) {
+          result = cont.result;
+          cleaned = stripped.text;
+          flushRemaining(cleaned, cont.pendingText, cont.heldTail);
+          rememberAgyReply(cleaned, cont.result.sessionId);
+        }
+        pendingBg = cont.tracker.snapshot();
+      }
+    }
+    if (pendingBg.hasPending && result.stopReason !== "cancelled" && !opts.shouldSuppressRetry?.() && !opts.signal?.aborted) {
+      const annotated = appendIncompleteBackgroundNotice(cleaned, pendingBg);
+      const suffix = annotated.slice(cleaned.length);
+      cleaned = annotated;
+      if (suffix) {
+        opts.onLiveUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: suffix } });
+      }
+      opts.warn?.(`[antigravity] #3822 turn ended with ${pendingBg.count} unfinished background task(s) in session ${String(sessionId).slice(0, 8)}`);
+      opts.onStderr?.(`[antigravity] #3822 incomplete background tasks (${pendingBg.count}) in session ${String(sessionId).slice(0, 8)}`);
+    }
+  }
   return {
     ...result,
     replyText: cleaned,
