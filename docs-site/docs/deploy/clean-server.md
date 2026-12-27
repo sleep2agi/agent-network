@@ -1,5 +1,7 @@
 # 干净服务器从零部署
 
+准备在阿里云或腾讯云上部署？[按云服务器图解操作](/deploy/cloud-hub)，从选镜像、设防火墙到开机自启和手机登录。
+
 适用于新装的 Ubuntu 或 Debian。只想在个人电脑上试用时，直接用[桌面客户端](/guide/desktop-app)。已经有 Hub 的团队请看[升级](/guide/upgrade)或[迁移](/deploy/hub-migration)。
 
 建议先[让 Agent 部署](/guide/getting-started#deploy-hub)。以下步骤用于核对结果或自己搭建。先在本机验证，再按[生产部署](/deploy/production)接入其他机器。
@@ -89,6 +91,8 @@ tmux 能让进程在终端断开后继续运行。先停止前台节点，再从
 
 下面的示例适用于 Hub 和一个前台节点在同一台机器上的情况。请先用 `command -v anet` 确认安装位置，把 `youruser`、工具路径和项目目录换成本机的值。需要交互确认或依赖 TUI 的节点请使用相应的[运行时指南](/guide/runtimes)。
 
+Hub 常驻时，用原来启动 Hub 的账号执行 `npm install -g` 安装与本机 `/health` 返回版本完全一致的 `@sleep2agi/commhub-server`。用 `command -v commhub-server` 找到绝对路径，交给 systemd 直接托管。切换前先停掉临时实例。
+
 **Hub** `/etc/systemd/system/anet-hub.service`：
 
 ```ini
@@ -102,7 +106,7 @@ Type=simple
 User=youruser
 WorkingDirectory=/home/youruser
 Environment="PATH=/home/youruser/.nvm/versions/node/v22.13.0/bin:/home/youruser/.bun/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/home/youruser/.nvm/versions/node/v22.13.0/bin/anet hub start --host 127.0.0.1 --port 9200
+ExecStart=/home/youruser/.nvm/versions/node/v22.13.0/bin/commhub-server --host 127.0.0.1 --port 9200
 Restart=on-failure
 RestartSec=5s
 

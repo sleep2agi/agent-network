@@ -169,7 +169,11 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
             <a class="outline" :href="url('/tour')" aria-describedby="tour-cta-hint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('在线模拟体验', 'Interactive Tour') }}</a>
           </div>
           <p id="tour-cta-hint" class="tour-hint">{{ tr('免登录 · 4 步发出第一条任务', 'No sign-in · Send your first task in 4 steps') }}</p>
-          <div class="more"><a :href="url('/guide/getting-started')">{{ tr('第一次用？从这里开始', 'New here? Start here') }} →</a><a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} →</a></div>
+          <div class="more">
+            <a :href="url('/guide/getting-started')">{{ tr('新手指南', 'Get started') }} <span aria-hidden="true">→</span></a>
+            <a :href="url('/deploy/cloud-hub')">{{ tr('部署 Hub', 'Deploy Hub') }} <span aria-hidden="true">→</span></a>
+            <a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} <span aria-hidden="true">→</span></a>
+          </div>
         </div>
         <div class="scenario">
           <div class="map" role="group" :aria-label="tr('手机和电脑通过 Hub 连接各个节点，选择节点查看示例', 'Phone and desktop connect to agent nodes through the Hub. Select a node to see its step.')">
@@ -276,6 +280,7 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
           </div>
           <p aria-live="polite">{{ hostCopy.text }}</p>
           <div class="host-links">
+            <a v-if="!localHub" :href="url('/deploy/cloud-hub')">{{ tr('阿里云 / 腾讯云教程', 'Alibaba & Tencent Cloud guide') }} →</a>
             <a :href="url(hostCopy.link)">{{ hostCopy.action }} →</a>
             <a :href="url('/guide/architecture')">{{ tr('查看系统架构', 'Architecture') }} ↗</a>
           </div>
@@ -600,7 +605,9 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .signature span { width:16px; height:16px; }
   .choices { gap:10px; font-size:14px; }
   .choices .solid,.choices .outline { min-height:45px; gap:7px; padding:0 15px; }
-  .more { font-size:13px; gap:19px; }
+  .more { font-size:13px; gap:0 clamp(12px,4vw,19px); margin-top:6px; }
+  .more a,.host-links a { display:inline-flex; gap:4px; align-items:center; min-height:44px; }
+  .host-links { row-gap:0; }
   .map { max-width:415px; margin:auto; aspect-ratio:360/266; grid-template-columns:repeat(5,minmax(0,1fr)); grid-template-rows:1fr; }
   .hub-caption,.input-caption { top:48.7%; font-size:clamp(11px,3.4cqw,14px); }
   .input-caption { left:23%; }
@@ -619,6 +626,7 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .receipt p { font-size:13px; margin-top:3px; min-height:2lh; }
 }
 @media (max-width:380px) {
+  .more span { display:none; }
   .progress { display:none; }
   .english .story small { display:none; }
   .choices .solid,.choices .outline { padding-inline:10px; font-size:13px; gap:5px; }

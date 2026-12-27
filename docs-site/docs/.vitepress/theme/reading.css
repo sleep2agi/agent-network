@@ -339,3 +339,41 @@
   .first-agent [data-setup] h3::before { left: -36px; width: 25px; line-height: 25px; font-size: 13px; }
   .first-agent .vp-doc .language-text pre { padding-left: 14px; }
 }
+
+/* Let touch users find Copy without hovering. Keep shell text unchanged. */
+.cloud-hub-guide .vp-doc .cloud-paths {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+  gap: 8px;
+  margin: 20px 0;
+}
+.cloud-hub-guide .vp-doc .cloud-paths a {
+  display: grid;
+  place-items: center;
+  min-height: 46px;
+  padding: 8px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px;
+  text-decoration: none;
+  font-size: 15px;
+}
+.cloud-hub-guide .cloud-paths a:is(:hover, :focus-visible) { background: var(--vp-c-bg-soft); }
+.cloud-hub-guide .vp-doc :is(h2,h3) { scroll-margin-top: 96px; }
+.cloud-hub-guide .vp-doc .language-bash > button.copy {
+  top: 6px;
+  right: 8px;
+  width: 44px;
+  height: 44px;
+  opacity: 1;
+  border-radius: 8px;
+}
+.cloud-hub-guide .vp-doc .language-bash > span.lang {
+  inset: 16px auto auto 16px;
+  color: var(--vp-c-text-2);
+}
+.cloud-hub-guide .vp-doc .language-bash pre { padding-block: 54px 16px; }
+.cloud-hub-guide .vp-doc .language-bash code {
+  padding-inline: 16px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

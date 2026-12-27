@@ -74,6 +74,8 @@ Install the [Android APK](/en/download#android) or the [iPhone / iPad app](/en/d
 
 ### Deploy the Hub {#deploy-hub}
 
+Setting up your own server? [Deploy a Hub on Alibaba Cloud or Tencent Cloud](/en/deploy/cloud-hub) and sign in from your phone.
+
 Already have a Hub? [Skip to the node](#connect-node). Otherwise give this task to an agent with access to your cloud server.
 
 <<< @/guide/ai-driver/hub-en.txt{text}

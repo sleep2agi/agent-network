@@ -1,5 +1,7 @@
 # Deploy to a Fresh Server From Scratch
 
+Using a new Alibaba Cloud or Tencent Cloud instance? [Follow the phone setup guide](/en/deploy/cloud-hub) for the console steps, HTTPS, boot service and first message.
+
 For a new Ubuntu or Debian host. To try ANet on a personal computer, start with the [desktop client](/en/guide/desktop-app). For an existing Hub, see [upgrades](/en/guide/upgrade) or [migration](/en/deploy/hub-migration).
 
 Start by [asking an agent to deploy the Hub](/en/guide/getting-started#deploy-hub). Use the steps below to verify the result or set it up yourself. Check the local connection before [connecting other machines](/en/deploy/production).
@@ -89,6 +91,8 @@ tmux keeps a process alive after you disconnect. Stop the foreground node, then 
 
 The examples assume a Hub and a foreground node on the same machine. Check `command -v anet` and substitute your OS user, tool paths and project directory. For nodes that require interactive approval or a TUI, follow their [runtime guide](/en/guide/runtimes).
 
+For the Hub unit, install `@sleep2agi/commhub-server` at the exact version returned by your local `/health` using `npm install -g` as the same service user. Check `command -v commhub-server`. Point systemd at that executable so it supervises the server itself. Stop the temporary instance first.
+
 **Hub** `/etc/systemd/system/anet-hub.service`:
 
 ```ini
@@ -102,7 +106,7 @@ Type=simple
 User=youruser
 WorkingDirectory=/home/youruser
 Environment="PATH=/home/youruser/.nvm/versions/node/v22.13.0/bin:/home/youruser/.bun/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/home/youruser/.nvm/versions/node/v22.13.0/bin/anet hub start --host 127.0.0.1 --port 9200
+ExecStart=/home/youruser/.nvm/versions/node/v22.13.0/bin/commhub-server --host 127.0.0.1 --port 9200
 Restart=on-failure
 RestartSec=5s
 

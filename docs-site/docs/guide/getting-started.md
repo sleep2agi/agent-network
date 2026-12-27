@@ -74,6 +74,8 @@ import HubAddress from '../.vitepress/theme/components/HubAddress.vue'
 
 ### 部署 Hub {#deploy-hub}
 
+自己动手搭建？看[阿里云和腾讯云部署教程](/deploy/cloud-hub)，跟着操作到手机收到第一条回复。
+
 已有 Hub 可以[直接创建节点](#connect-node)。否则，复制这段任务给能操作阿里云等云服务器的 Agent。
 
 <<< @/guide/ai-driver/hub-zh.txt{text}
