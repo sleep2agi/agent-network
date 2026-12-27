@@ -72,7 +72,7 @@ sed -i 's/^  if (isAgentRestricted(userId, networkId)) return { ok: false, error
 witness restricted server/src/auth.ts 8 "restricted B cannot mint a node credential"
 sed -i 's/if (invite\.max_uses > 0 && invite\.used_count >= invite\.max_uses)/if (invite.max_uses > 0 \&\& invite.used_count > invite.max_uses)/' server/src/auth.ts
 witness reuse server/src/auth.ts 13 "invite reuse denied"
-sed -i 's/pushEvent(targetAlias, { type: "new_task", inbox_count: pending?\.cnt ?? 1, priority, from: from_session,/pushEvent(targetAlias, { type: "new_message", inbox_count: pending?.cnt ?? 1, priority, from: from_session,/' server/src/tools.ts
+sed -i 's/pushInboxEvent(targetAlias, { type: "new_task", priority, from: from_session,/pushInboxEvent(targetAlias, { type: "new_message", priority, from: from_session,/' server/src/tools.ts
 witness event server/src/tools.ts 18 "initial new_task event"
 sed -i 's/^  await reportStatus("offline")\.catch(() => {});$/  await reportStatus("idle").catch(() => {});/' agent-node/src/cli.ts
 witness offline agent-node/src/cli.ts 23 "initial clean offline"

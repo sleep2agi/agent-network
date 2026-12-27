@@ -161,6 +161,10 @@ function scanMetadata(
       fifo_id: Number(last.fifo_id),
     };
     if (page.length < 256) break;
+    // Once we reach unbumped receipts, the SQL order rules out any later
+    // front row or human task/broadcast. Keep the lookahead for has_more.
+    if (cursor.front_bucket === 1 && cursor.type_rank === 1 &&
+        ordinary.length >= opts.maxOrdinary) break;
   }
   if (front.length > 1) front.sort(compareFrontRows);
   return {
