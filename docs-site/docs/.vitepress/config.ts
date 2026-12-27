@@ -176,6 +176,7 @@ export default withMermaid(defineConfig({
             text: '部署',
             collapsed: true,
             items: [
+              { text: '云上搭 Hub · 阿里云 / 腾讯云', link: '/deploy/cloud-hub' },
               { text: '干净服务器从零部署', link: '/deploy/clean-server' },
               { text: '远程机器：anet daemon', link: '/deploy/daemon' },
               { text: '让 Hub 常驻', link: '/deploy/keep-alive' },
@@ -275,6 +276,7 @@ export default withMermaid(defineConfig({
             text: 'Deployment',
             collapsed: true,
             items: [
+              { text: 'Hub on Alibaba or Tencent Cloud', link: '/en/deploy/cloud-hub' },
               { text: 'Fresh Server From Scratch', link: '/en/deploy/clean-server' },
               { text: 'Remote Machines: anet daemon', link: '/en/deploy/daemon' },
               { text: 'Keeping the Hub Running', link: '/en/deploy/keep-alive' },
