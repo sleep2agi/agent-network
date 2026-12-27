@@ -21,7 +21,7 @@ NID=$(find_node_id "$WORK" chain-a)
 nohup anet node start chain-a > "$ART_DIR/start.log" 2>&1 &
 P=$!
 for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/start.log" 2>/dev/null && break; sleep 1; done
-kill -TERM "$P" 2>/dev/null; sleep 2
+stop_node "$P"
 
 # Rename 1: A → B
 anet node rename chain-a chain-b --force > "$ART_DIR/rename1.log" 2>&1
@@ -56,7 +56,7 @@ RESP_B=$(send_task_rest "chain-b" "${NONCE}-via-B-historical" "tester" "$UTOK")
 LOG "send to B (historical) → $(echo $RESP_B | mask | head -c 150)"
 echo "$RESP_B" | grep -q '"ok":true' && record_check "send_task to historical B redirects" PASS "" || record_check "send_task to historical B redirects" FAIL "resp=$(echo $RESP_B | mask | head -c 120)"
 
-kill -TERM "$P2" 2>/dev/null
+stop_node "$P2"
 stop_hub
 case_verdict 12 > "$ART_DIR/verdict"
 cat "$ART_DIR/verdict"

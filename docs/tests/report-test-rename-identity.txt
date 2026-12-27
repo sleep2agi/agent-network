@@ -1,0 +1,9 @@
+ANet #6854 / #6482 — test-rename-identity
+Local Docker: base ab9113289d17438adfdab4ec9e82e5d1c1d095d1 + read-only suite overlay
+runsh_blob=e1b16576fae1fc2bd0cfdfbffd16d89e62b6fda2
+--rm --init --network none --user 1001:1001 --read-only; writable /tmp tmpfs
+14/14 PASS; checks per case: 11 6 6 7 7 4 6 6 4 2 2 7 5 2
+Temporary server copy: leave sessions.alias stale on commitRename.
+WITNESSED-RED: pre-rename pending task is visible in get_inbox (HTTP MCP)
+RESTORED-GREEN: 3/3 after byte-for-byte restore
+Reproduce from a clean commit: make -f tests/test-rename-identity/Makefile build all clean
