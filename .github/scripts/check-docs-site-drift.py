@@ -240,6 +240,17 @@ def page_fingerprint(text: str, recent: list[str]) -> tuple[str | None, str]:
     return fingerprint(body), "whole-file(weaker)"
 
 
+def strip_markup(html: str) -> str:
+    """Keep the text of highlighted code intact, including its own whitespace."""
+    # Shiki can split a single directive across spans (ExecStart and =/bin/…).
+    # Outside preformatted blocks, keep the existing separators between tags.
+    def unwrap_tokens(block: re.Match[str]) -> str:
+        return re.sub(r"</?span\b[^>]*>", "", block[0], flags=re.IGNORECASE)
+
+    html = re.sub(r"<pre\b[^>]*>.*?</pre>", unwrap_tokens, html, flags=re.IGNORECASE | re.DOTALL)
+    return re.sub(r"<[^>]+>", " ", html)
+
+
 class SiteMissing(Exception):
     """站点对这个地址回了 404 —— 服务器答了话,只是没有这一页。"""
 
@@ -317,7 +328,7 @@ def run() -> int:
             return 2
         checked += 1
         # 渲染后会插入标签;比对时把标签去掉再找。
-        text = re.sub(r"<[^>]+>", " ", html)
+        text = strip_markup(html)
         # 🔴 还要把 HTML 实体解回来:指纹句里的 `"<alias>"` / `"latest"` 在渲染页里是
         # `&quot;&lt;alias&gt;&quot;` —— 不解码时子串永远配不上,这道门就会把
         # 「已经部署好的页」报成 behind main(2026-08-29 两个英文页实测假阳性)。
@@ -468,11 +479,19 @@ def selftest() -> int:
 
     # 🔴 实体解码红夹具(修复前 FAIL):指纹含引号/尖括号时,渲染页给的是实体。
     ent_html = "<p>run [anet] &quot;&lt;alias&gt;&quot; is not running locally now ok</p>"
-    ent_text = re.sub(r"<[^>]+>", " ", ent_html)
+    ent_text = strip_markup(ent_html)
     ent_text = _html.unescape(ent_text)
     ent_text = re.sub(r"\s+", " ", ent_text)
     check("HTML 实体解码后指纹可命中",
           "[anet] \"<alias>\" is not running locally" in ent_text, f"got={ent_text!r}")
+    command = "ExecStart=/opt/anet/bin/commhub-server --host 127.0.0.1 --port 9200"
+    highlighted = ('<pre class="shiki"><code><span class="line"><span>ExecStart</span>'
+                   '<span style="color:blue">=/opt/anet/bin/commhub-server --host 127.0.0.1 --port 9200</span>'
+                   '</span>\n<span class="line">Restart=on-failure</span></code></pre>')
+    check("保留高亮命令中的连续字符和换行", strip_markup(highlighted).strip() == command + "\nRestart=on-failure")
+    check("旧启动命令仍然不匹配", command not in strip_markup(highlighted.replace("commhub-server", "anet hub start")))
+    check("保留等号前的真实空格", command not in strip_markup(highlighted.replace("=/opt", " =/opt")))
+    check("不同段落的文本不能拼出同一条指令", "ExecStart=" not in strip_markup("<p>ExecStart</p><p>=/bin/anet</p>"))
     check("太短的行不被选中", fingerprint("短句。\n") is None)
 
     # 🔴 下面四条是本次修的三类假 MISS 的红夹具 —— 修之前它们全部 FAIL,
