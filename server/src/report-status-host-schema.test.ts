@@ -17,19 +17,30 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerTools } from "./tools.js";
 
-function captureToolSchemas(): Record<string, any> {
+function captureToolSchemas(token: string) {
   const mcp = new McpServer({ name: "schema-probe", version: "0" }) as any;
   const schemas: Record<string, any> = {};
+  let reportHandler: unknown;
   const origTool = mcp.tool.bind(mcp);
   mcp.tool = (name: string, desc: string, schema: any, handler: any) => {
     schemas[name] = schema;
+    if (name === "report_status") reportHandler = handler;
     return origTool(name, desc, schema, handler);
   };
-  registerTools(mcp, undefined, null, null, null, false, "tok_schema_probe");
-  return schemas;
+  registerTools(mcp, undefined, null, null, null, false, token);
+  return { schemas, reportHandler };
 }
 
-const schemas = captureToolSchemas();
+const { schemas, reportHandler } = captureToolSchemas("tok_schema_probe");
+
+test("new MCP registrations reuse only the static report_status shape", () => {
+  const other = captureToolSchemas("tok_schema_other");
+  expect(typeof reportHandler).toBe("function");
+  expect(typeof other.reportHandler).toBe("function");
+  expect(other.reportHandler).not.toBe(reportHandler);
+  // Compare identities without dumping a large Zod tree on failure.
+  expect(Object.is(other.schemas.report_status, schemas.report_status)).toBe(true);
+});
 
 describe("report_status host telemetry schema", () => {
   test("前提：抓到的确实是 report_status 的 host 形状", () => {
