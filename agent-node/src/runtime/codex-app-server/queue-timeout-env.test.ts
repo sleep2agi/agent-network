@@ -10,6 +10,7 @@ import {
 
 // A bridge whose turn never starts: every task waits in FIFO admission.
 class NeverStartsBridge extends EventEmitter {
+  unsubmittedQueueIndex() { return this.queued ? 0 : null; }
   queued = false;
   async submitTask(_input: { taskId: string }): Promise<{ started: false; queuedAt: number }> {
     this.queued = true;

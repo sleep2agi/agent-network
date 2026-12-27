@@ -440,9 +440,12 @@ describe("test224 durable text boundaries", () => {
     const source = readFileSync(join(ROOT, "agent-node/src/cli.ts"), "utf8");
     expect(source).toContain("const safeMsg = persistenceRedactor.redactText(msg).text;");
     expect(source).toMatch(/new PendingReplyQueue\(PENDING_REPLIES_PATH,\s*\{ redactor: persistenceRedactorHandle \}\)/);
-    expect(source).toContain("const runtimeTask = redactedTask.text;");
+    // Both routing and the no-route fallback must read the already masked task.
+    expect(source).toMatch(/const redactedTask = GROK_EXECUTION_MODE === "cli"\s*\? persistenceRedactor\.redactText\(task\)/);
+    expect(source).toMatch(/const target = isLiveMultiSessionStudioActive\(\)\s*\? sessionTarget\(redactedTask\.text,/);
+    expect(source).toContain("const runtimeTask = target?.text ?? redactedTask.text;");
     expect(source).toMatch(/const safeBody = GROK_EXECUTION_MODE === "cli"[\s\S]*?persistenceRedactor\.redactText\(body\)\.text/);
-    expect(source).toContain("await sendReply(target, safeBody, taskId, failed);");
+    expect(source).toContain("await sendReply(target, safeBody, taskId, failed, queueInboxId);");
     expect(source).toMatch(/if \(GROK_EXECUTION_MODE === "cli"\) \{\s*replyText = persistenceRedactor\.redactText\(replyText\)\.text;/);
     expect(source).toMatch(/new GoalStore\(GOALS_PATH, GROK_EXECUTION_MODE === "cli"[\s\S]*?redactor: persistenceRedactorHandle/);
     expect(source).toContain("preparePrivateLogDirectory(LOG_DIR, persistenceRedactorHandle)");

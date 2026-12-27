@@ -352,6 +352,7 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
     expect(turnId).toBeTypeOf("string");
     expect(bridge.currentStatus()).toBe("working");
     expect(bridge.activeTurn()).toBe(turnId);
+    expect(bridge.activeTurnSubmittedAt()).toBeNumber();
     expect(bridge.pendingTurnCount()).toBe(1);
     expect(submitted).toEqual([{ taskId: "task_1", steered: false }]);
   });
@@ -370,6 +371,7 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
     expect(replies).toEqual([{ taskId: "task_1", text: "done!" }]);
     expect(bridge.currentStatus()).toBe("idle");
     expect(bridge.activeTurn()).toBeNull();
+    expect(bridge.activeTurnSubmittedAt()).toBeNull();
   });
 
   test("only exact owned-turn item events emit task_activity", async () => {

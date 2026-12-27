@@ -128,6 +128,10 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 
 实验性并行任务仅限网络管理员或所有者，在受托管的 Codex App Server、Codex SDK、Antigravity ACP 或 Grok ACP 节点（不含共享终端和直连 stdio 模式）上使用。需节点回报 `multi_session.version = 1`，工作目录为已提交的 Git 仓库根目录。单独设置 `patch.flags.experimentalMultiSession` 为 `{"enabled":true,"maxWriteWorkers":2}`，默认关闭。槽位总数包含主会话。节点回报 `multi_session.live_resize_max = 8` 时可选 2–8 个，旧版可选 2–4 个。开启和关闭并行需空闲并重启。支持运行中调整的节点开启并行后，只改数量无需重启。调高后，符合条件的排队任务可开始执行。调低后，已接的任务继续，低于新上限才接新任务。以节点心跳确认的配置和上限为准。以 `/main ` 开头的任务会等待主会话空闲。Codex 副任务使用独立线程和 Git 工作树，不续接主会话。Codex 并行模式暂不支持独立只读质检和只读咨询。
 
+节点回报 `multi_session.attachment_workers = true` 后，在聊天中选择「自动」发送 PDF、DOCX、CSV、文本或图文混合附件，主会话忙时可以由空闲副会话独立处理。要沿用上下文，请选「主会话」或引用原消息。仅回报 `image_workers` 的旧节点仍只支持独立图片任务。
+
+客户端只在本次自动发送时携带 `meta.parallel_attachments` 中的 `node_id` 和 `count`。节点核对身份、目标、数量和全部附件的读取权限。副会话按需在自己的工作树里临时复制文件，在交付前清理副本。未通过校验的附件消息沿用主会话处理流程。
+
 **主机 daemon 协议（内部，节点与 daemon 自动调用）** · 13 个
 
 | 工具 | 说明 |
@@ -549,6 +553,7 @@ send_task({
 | `alias` | string | &check; | 目标 Agent 别名 |
 | `text` | string | &check; | 回复内容（最大 10000 字符） |
 | `in_reply_to` | string | | 原始 task/message ID |
+| `queue_inbox_id` | string | | 未发布。排队未开工时，节点首次报失败和补发都带上原收件行 ID，`send_peer_reply` 同样适用。任务重派后，Hub 以 `queue_attempt_mismatch` 拒绝旧投递的失败回执。旧客户端可省略，身份和收件方校验不变。 |
 | `status` | enum | | `replied`（默认）/ `failed` / `cancelled` |
 | `from_session` | string | | 发送者标识（默认 "hub"） |
 | `network_id` | string | | Network 范围。utok_ 恰好 1 个成员网络时自动解析，可省略；跨多网络必须显式传（#517） |

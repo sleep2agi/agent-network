@@ -288,6 +288,7 @@ import {
 import {
   CommHubError,
   classifyCommHubResponse,
+  traceFailedReply,
   PendingReplyQueue,
   type PendingReply,
 } from "./reply-reliability";
@@ -448,7 +449,8 @@ import {
   type MultiSessionStudioConfig,
   type StartGrantBinding,
 } from "./runtime/multi-session-studio";
-import { acceptsParallelImages, collectWorkerTurn, isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./runtime/parallel-sessions";
+import { collectWorkerTurn, isParallelSettings, parallelAttachmentInputs, parallelSnapshot, sessionTarget, supportsParallelWorkspace, type ParallelInputs } from "./runtime/parallel-sessions";
+import type { ResolveResult } from "./runtime/fetch-attachment";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -3763,6 +3765,7 @@ async function sendReply(
   message: string,
   taskId?: string,
   failed = false,
+  queueInboxId?: string,
 ): Promise<{ delivered: true; reply_id?: string; payload: any }> {
   // #146 PR-4 — fresh alias on the wire so a rename mid-flight doesn't
   // attribute this reply to the old name (which a post-rename inbox
@@ -3788,6 +3791,7 @@ async function sendReply(
     log(`[reply-files] uploaded=${prepared.uploaded} local_only=${prepared.localOnly} failed=${prepared.failed}`);
   }
 
+  const queueBinding = queueInboxId ? { queue_inbox_id: queueInboxId } : {};
   const sendViaLegacyCompatibleReply = async (): Promise<any> => {
     try {
       return await callCommHub("send_reply", {
@@ -3795,6 +3799,7 @@ async function sendReply(
         text: message,
         from_session: fromAlias,
         ...(taskId ? { in_reply_to: taskId } : {}),
+        ...queueBinding,
         status: failed ? "failed" : "replied",
         ...(attachments.length ? { attachments } : {}),
       });
@@ -3816,19 +3821,21 @@ async function sendReply(
         text: message,
         from_session: fromAlias,
         ...(taskId ? { in_reply_to: taskId } : {}),
+        ...queueBinding,
         status: failed ? "failed" : "replied",
         ...(hubBacked.length ? { attachments: hubBacked } : {}),
       });
     }
   };
 
-  const result = taskId && attachments.length === 0
-    ? await sendPeerReplyCompatible({ target, text: message, taskId, failed, fromAlias }, {
+  const dispatchReply = async () => taskId && attachments.length === 0
+    ? sendPeerReplyCompatible({ target, text: message, taskId, failed, fromAlias }, {
       sendAtomic: (args) => callCommHub("send_peer_reply", {
         alias: args.target,
         text: args.text,
         from_session: args.fromAlias,
         in_reply_to: args.taskId,
+        ...queueBinding,
         status: args.failed ? "failed" : "replied",
       }, 0),
       sendLegacyReply: (args) => callCommHub("send_reply", {
@@ -3836,16 +3843,21 @@ async function sendReply(
         text: args.text,
         from_session: args.fromAlias,
         in_reply_to: args.taskId,
+        ...queueBinding,
         status: args.failed ? "failed" : "replied",
       }),
     }, peerReplyCapabilityCache)
     : { route: "atomic" as const, payload: await sendViaLegacyCompatibleReply() };
+  const result = failed && taskId ? await traceFailedReply(taskId, dispatchReply, log) : await dispatchReply();
   // callCommHub now throws on every failure shape (transport, JSON-RPC
   // error envelope, MCP isError, app-level ok:false). Reaching here means
   // the server accepted the reply. Surface the message id so the caller
   // can log it for traceability.
   const payload = result.payload;
   const replyId = payload?.message_id ?? payload?.task_id;
+  // The Hub accepted a queue hold, not a terminal failure. Local subscribers
+  // will receive task_completed when the new delivery actually settles.
+  if (payload?.held_for_idle_redeliver === true) return { delivered: true, payload };
   // #6012 (P0 #3) — Persist controlled local reply attachment index (`<project_dir>/.anet/local-attachments/reply-index.json`)
   // so Windows & macOS/Linux desktop clients can render/open/reveal local reply attachments even on Hub .319 and after refresh.
   if (taskId && NODE_ID && attachments.some((a) => a.local_rel_path && a.local_node_id === NODE_ID)) {
@@ -3902,10 +3914,10 @@ function persistPendingReply(entry: Omit<PendingReply, "attempts">): void {
   }
 }
 
-function clearPendingReply(to: string, taskId?: string): void {
+function clearPendingReply(to: string, taskId?: string, queueInboxId?: string): void {
   if (!pendingReplies || !taskId) return;
   try {
-    pendingReplies.clear(to, taskId);
+    pendingReplies.clear(to, taskId, queueInboxId);
   } catch (e: any) {
     warn(`pending-replies: clear failed (${e.message})`);
   }
@@ -3922,8 +3934,8 @@ async function drainPendingReplies(): Promise<void> {
       preStagedAttachmentsByTaskId.set(entry.taskId, entry.attachments);
     }
     try {
-      await sendReply(entry.to, entry.text, entry.taskId, entry.failed);
-      if (entry.taskId) turnReceiptLedger?.remove(entry.taskId);
+      await sendReply(entry.to, entry.text, entry.taskId, entry.failed, entry.queueInboxId);
+      if (entry.taskId && !entry.queueInboxId) turnReceiptLedger?.remove(entry.taskId);
       log(`pending-replies: re-delivered to ${entry.to}${entry.taskId ? ` (task ${entry.taskId.slice(0, 8)})` : ""} after ${entry.attempts + 1} attempt(s)`);
     } finally {
       if (hydrateStaged && entry.taskId) {
@@ -7260,6 +7272,7 @@ async function processWithCodexAppServer(
       ? async receipt => {
           const inboxId = queuedInboxRowByTask.get(taskId);
           if (!AUTH_TOKEN || !inboxId) return;
+          if (receipt.phase === "not_started" && inflightMessageIds.has(inboxId)) unstartedQueueRows.add(inboxId);
           const status = await codexQueueClaims.publish(
             { url: COMMHUB_URL, token: AUTH_TOKEN }, { taskId, inboxId, receipt }, process.env.ANET_CODEX_QUEUE_POLICY === "1",
           );
@@ -9454,7 +9467,7 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
 
 type StudioDeliveryContext = {
   primaryOnly?: boolean; readOnly?: boolean; inboxId?: string; authenticatedNodeOwner?: boolean;
-  message?: any; signal?: AbortSignal; imagePaths?: readonly string[];
+  message?: any; signal?: AbortSignal; attachments?: ParallelInputs;
 };
 
 function think(
@@ -9537,7 +9550,7 @@ function think(
     void refreshOrgGoalsContextIfStale();
     task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
     task = prependOrgGoalsContext(task, nextOrgGoalsContextForTurn());
-    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, undefined, studioContext?.imagePaths)
+    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, undefined, studioContext?.attachments?.imagePaths)
       .finally(() => {
         if (stopTurn) activeStopTurns.delete(stopTurn);
         decrementInFlight();
@@ -9554,6 +9567,10 @@ function think(
       studioStopTurnsByDelivery.set(studioDeliveryToken, stopTurn);
     }
     studioPrimaryCallers.set(studioTaskId, (nextPrompt, sender, meta) => {
+      // Auto can still land on the primary. Only this turn may see its original paths.
+      if (studioContext?.attachments?.files.length) {
+        nextPrompt = appendReadableAttachmentPaths(nextPrompt, studioContext.attachments.files.map(f => f.path));
+      }
       const runSlot1 = async () => {
         preStartRuntimePhase = false;
         incrementInFlight();
@@ -9569,7 +9586,7 @@ function think(
             );
             if (inboxId) queuedInboxRowByTask.set(studioTaskId, inboxId);
             try {
-              return await processWithCodexAppServer(prompt, sender, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, meta.signal, studioContext?.imagePaths);
+              return await processWithCodexAppServer(prompt, sender, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, meta.signal, studioContext?.attachments?.imagePaths);
             } finally {
               if (inboxId && queuedInboxRowByTask.get(studioTaskId) === inboxId) queuedInboxRowByTask.delete(studioTaskId);
             }
@@ -9595,7 +9612,8 @@ function think(
         from,
         text: task,
         primaryOnly: !inboxId || !!studioContext?.primaryOnly,
-        imagePaths: studioContext?.imagePaths,
+        imagePaths: studioContext?.attachments?.imagePaths,
+        files: studioContext?.attachments?.files,
         readOnly: studioContext?.readOnly,
         ...(taskExpiresAtMs !== undefined ? {
           queueBudgetMs: Math.min(MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS, Math.max(0, taskExpiresAtMs - Date.now())),
@@ -9620,6 +9638,7 @@ function think(
                   from,
                   requiresStartGrant: true,
                 };
+                if (receipt.phase === "not_started" && inflightMessageIds.has(inboxId)) unstartedQueueRows.add(inboxId);
                 const status = await studioQueueClaims.publish(
                   { url: COMMHUB_URL, token: AUTH_TOKEN },
                   binding,
@@ -9693,7 +9712,7 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
   if (selected.size < attachmentDescriptors.length) failures.push("unsupported_attachment");
   const images: string[] = [];
   const extraLocalAttachmentPaths: string[] = [];
-  if (!selected.size) return { images, extraLocalAttachmentPaths, failures, independentImages: false };
+  if (!selected.size) return { images, extraLocalAttachmentPaths, failures, parallelInputs: undefined };
 
   const hasLocalRel = [...selected].some(a => typeof a.local_rel_path === "string" && a.local_rel_path.length > 0);
   const trustedLocalAttachmentSender = hasLocalRel
@@ -9708,7 +9727,10 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
     networkId: currentNetworkId() || undefined,
     trustedLocalAttachmentSender,
   };
-  for (const descriptor of selected) {
+  const resolved: Extract<ResolveResult, { ok: true }>[] = [];
+  // The SDK separates image and document buckets. Preserve the sender's order across both.
+  for (const descriptor of attachmentDescriptors) {
+    if (!selected.has(descriptor)) continue;
     try {
       const result = await resolveAttachmentToLocalPath(descriptor, deps);
       if (!result.ok) {
@@ -9717,17 +9739,18 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
       }
       const via = result.source === "local" ? "local direct" : result.cached ? "cache hit" : "fetched";
       log(`[attachment] resolved (${via} ${result.bytes}B)`);
+      resolved.push(result);
       if (primary.includes(descriptor)) images.push(result.localPath);
       if (extra.includes(descriptor)) extraLocalAttachmentPaths.push(result.localPath);
     } catch {
       failures.push("fetch_failed");
     }
   }
-  const independentImages = acceptsParallelImages({
+  const parallelInputs = parallelAttachmentInputs({
     runtime: RUNTIME, nodeId: NODE_ID, text: msg.content ?? "", meta,
-    descriptors: attachmentDescriptors, resolved: images, trustedLocal: trustedLocalAttachmentSender, failures,
+    descriptors: attachmentDescriptors, resolved, trustedLocal: trustedLocalAttachmentSender, failures,
   });
-  return { images, extraLocalAttachmentPaths, failures, independentImages };
+  return { images, extraLocalAttachmentPaths, failures, parallelInputs };
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.
@@ -9737,6 +9760,9 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
 // id back to the inbox row that produced it; rows that did not come from the
 // inbox (local / goal tasks) are never in the map and are never gated.
 const queuedInboxRowByTask = new Map<string, string>();
+// Only a locally emitted queue receipt can limit the ACK to one delivery.
+// Never infer this from message text, model output or sender metadata.
+const unstartedQueueRows = new Set<string>();
 const codexQueueClaims = new CodexQueueClaims();
 async function queuedRowStillPendingOnHub(taskId: string): Promise<QueueDecision> {
   const inboxId = queuedInboxRowByTask.get(taskId);
@@ -9773,7 +9799,7 @@ async function processTask(
     : { text: task, redactions: 0 };
   // Parse the route before the self-loop preamble is prepended. Never re-interpret model text.
   const target = isLiveMultiSessionStudioActive()
-    ? sessionTarget(redactedTask.text, (!!images?.length && !studioContext?.imagePaths?.length) || !!studioContext?.primaryOnly,
+    ? sessionTarget(redactedTask.text, (!!images?.length && !studioContext?.attachments) || !!studioContext?.primaryOnly,
         { inboxId: studioContext?.inboxId, receiptExpected })
     : null;
   const runtimeTask = target?.text ?? redactedTask.text;
@@ -9886,7 +9912,7 @@ async function processTask(
     // #6395 — Pass raw `runtimeTask` (never goal-block-prefixed `augmentedTask`)
     // and bypass wrapper whenever inbound attachments are present so file_ids
     // and local files are never dropped by a bare text-only `send_task`.
-    text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length) }))
+    text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length || studioContext?.attachments) }))
       || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn, taskExpiresAtMs, studioContext);
   } catch (err: any) {
     const stopped = await stopTurn.reply(err);
@@ -10175,7 +10201,8 @@ async function ackAndRecordConsumed(msg: any, label: string, deliveredKey?: stri
     await pendingDeliveryAcks.acknowledge(deliveredKey, async () => {
       await ackMessage(msg.id);
     });
-    commhubCompensation?.recordConsumed(msg);
+    if (deliveredKey?.startsWith("unstarted:")) commhubCompensation?.recordUnstarted(msg);
+    else commhubCompensation?.recordConsumed(msg);
   } catch (e: any) {
     warn(`ack failed for ${label} ${String(msg.id).slice(0, 8)}: ${e.message}`);
   }
@@ -10504,6 +10531,11 @@ async function processInbox() {
       const ackKey = deliveryAckKey(currentNetworkId(), NODE_ID || ALIAS, msg, logicalTaskId);
       // Retry only this transport receipt, even if get_task is unavailable.
       // Do this before fetching attachments or entering another model turn.
+      const unstartedAckKey = "unstarted:" + ackKey;
+      if (pendingDeliveryAcks.needsAck(unstartedAckKey)) {
+        await ackAndRecordConsumed(msg, "unstarted-retry", unstartedAckKey);
+        return;
+      }
       if (pendingDeliveryAcks.needsAck(ackKey)) {
         await ackAndRecordConsumed(msg, "delivery-retry", ackKey);
         return;
@@ -10600,7 +10632,7 @@ async function processInbox() {
       if (taskLocalFileMode === "local_only") {
         taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
       }
-      const { images, extraLocalAttachmentPaths, failures, independentImages } = await resolveRuntimeAttachments(msg, msgMeta);
+      const { images, extraLocalAttachmentPaths, failures, parallelInputs } = await resolveRuntimeAttachments(msg, msgMeta);
       if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
       const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
       const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
@@ -10692,11 +10724,11 @@ async function processInbox() {
         enteredSelfTurn = true;
       }
       content += attachmentFailureNotice(failures);
-      const imagePaths = multiSessionActive && interactiveDashboardTask && msgType === "task"
-        && deliveryPolicy.replyExpected && independentImages ? images : undefined;
-      const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME) && !imagePaths
+      const attachments = multiSessionActive && interactiveDashboardTask && msgType === "task"
+        && deliveryPolicy.replyExpected && !isReadOnlyConsultTask({ text: content, meta: msgMeta }) ? parallelInputs : undefined;
+      const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME) && !attachments
         ? appendReadableAttachmentPaths(content, images)
-        : extraLocalAttachmentPaths.length > 0
+        : extraLocalAttachmentPaths.length > 0 && !attachments
           ? appendReadableAttachmentPaths(content, extraLocalAttachmentPaths)
           : content;
       const authenticatedNodeOwner = multiSessionActive
@@ -10722,12 +10754,12 @@ async function processInbox() {
             runtimeContent,
             from,
             logicalTaskId,
-            images,
+            attachments?.imagePaths ?? images,
             interactiveDashboardTask,
             deliveryPolicy.replyExpected,
             taskExpiresAtMs,
             multiSessionActive
-              ? { inboxId: msg.id, imagePaths, primaryOnly: !imagePaths && (inboundAttachmentCount > 0 || failures.length > 0),
+              ? { inboxId: msg.id, attachments, primaryOnly: !attachments && (inboundAttachmentCount > 0 || failures.length > 0),
                   authenticatedNodeOwner, message: msg, signal: deliveryAbort?.signal }
               : undefined,
           ).then((outcome) => {
@@ -10807,6 +10839,7 @@ async function processInbox() {
       // (3c-e) Persist + ack + try send.
       const replyBody = `[${ALIAS}] ${capReplyText(result)}`;
       let replyDelivered = false;
+      const queueInboxId = failed && unstartedQueueRows.has(msg.id) ? msg.id : undefined;
       if (isSelfNonBridgeTask) {
         // #6264 — Self-sent tasks close via report_completion (no inbox reply row,
         // no self-wakeup SSE event), breaking reply-loops at the source.
@@ -10823,10 +10856,11 @@ async function processInbox() {
           turnReceiptLedger?.remove(logicalTaskId);
         }
       } else {
-        const delivery = await deliverReplyReliably(from, replyBody, logicalTaskId, failed);
+        const delivery = await deliverReplyReliably(from, replyBody, logicalTaskId, failed, queueInboxId);
         replyDelivered = delivery === "delivered";
       }
-      await ackAndRecordConsumed(msg, "message", replyDelivered ? ackKey : undefined);
+      const receiptKey = queueInboxId ? unstartedAckKey : replyDelivered ? ackKey : undefined;
+      await ackAndRecordConsumed(msg, "message", receiptKey);
     } finally {
       const settledTaskId = logicalTaskIdFromInbox(msg);
       if (enteredSelfTurn) {
@@ -10834,6 +10868,7 @@ async function processInbox() {
       }
       inflightMessageIds.delete(msg.id);
       activeStudioDeliveryControllers.delete(msg.id);
+      unstartedQueueRows.delete(msg.id);
       codexQueueClaims.release(msg.id);
       studioQueueClaims.releaseInbox(msg.id);
       if (!multiSessionActive && queuedInboxRowByTask.get(settledTaskId) === msg.id) {
@@ -11013,6 +11048,7 @@ async function deliverReplyReliably(
   body: string,
   taskId: string,
   failed: boolean,
+  queueInboxId?: string,
 ): Promise<"delivered" | "queued" | "rejected"> {
   // The queue already scrubs at serialization, but every egress must use the
   // same body. Otherwise a goal/channel bypass can persist a safe copy while
@@ -11020,11 +11056,12 @@ async function deliverReplyReliably(
   const safeBody = GROK_EXECUTION_MODE === "cli"
     ? persistenceRedactor.redactText(body).text
     : body;
+  const delivery = { to: target, taskId, text: safeBody, queueInboxId };
   const runDelivery = async (): Promise<"delivered" | "queued" | "rejected"> => {
     // P0-6: Re-check per-delivery settled state INSIDE the delivery lock so if an
     // overlapping `drainPendingReplies()` acquired the lock first and already
     // delivered or rejected this exact reply, we NEVER send a second copy!
-    const settledOutcome = pendingReplies?.getRecentSettledOutcome({ to: target, taskId, text: safeBody });
+    const settledOutcome = pendingReplies?.getRecentSettledOutcome(delivery);
     if (settledOutcome) {
       return settledOutcome;
     }
@@ -11034,20 +11071,18 @@ async function deliverReplyReliably(
     // so a transient disconnect + memory cleanup never drops attachments on retry!
     const stagedAttachments = taskId ? (preStagedAttachmentsByTaskId.get(taskId) ?? []) : [];
     persistPendingReply({
-      to: target,
-      text: safeBody,
-      taskId,
+      ...delivery,
       failed,
       queuedAt: Date.now(),
       ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
     });
-    turnReceiptLedger?.markReceiptQueued(taskId);
+    if (!queueInboxId) turnReceiptLedger?.markReceiptQueued(taskId);
     log(`sending reply to ${target} (task ${taskId.slice(0, 8)}, status=${failed ? "failed" : "replied"})...`);
     try {
-      await sendReply(target, safeBody, taskId, failed);
-      clearPendingReply(target, taskId);
-      turnReceiptLedger?.remove(taskId);
-      pendingReplies?.markSettled({ to: target, taskId, text: safeBody }, "delivered");
+      await sendReply(target, safeBody, taskId, failed, queueInboxId);
+      clearPendingReply(target, taskId, queueInboxId);
+      if (!queueInboxId) turnReceiptLedger?.remove(taskId);
+      pendingReplies?.markSettled(delivery, "delivered");
       lastReplyTime[target] = Date.now();
       log(`→ [${target}] ${safeBody.slice(0, 100)}`);
       return "delivered";
@@ -11056,12 +11091,12 @@ async function deliverReplyReliably(
         // Server told us "no" with a structured reason. Drop and log
         // loudly so the operator can see it.
         warn(`reply rejected by server for ${target} (task ${taskId.slice(0, 8)}): ${e.message}`);
-        clearPendingReply(target, taskId);
+        clearPendingReply(target, taskId, queueInboxId);
         // A structured rejection is terminal for this delivery. Keeping the
         // turn ledger would make the 30s recovery pass recreate and resend the
         // same rejected receipt forever.
-        turnReceiptLedger?.remove(taskId);
-        pendingReplies?.markSettled({ to: target, taskId, text: safeBody }, "rejected");
+        if (!queueInboxId) turnReceiptLedger?.remove(taskId);
+        pendingReplies?.markSettled(delivery, "rejected");
         return "rejected";
       }
       // Transient — leave in queue, drainPendingReplies will retry.
@@ -11070,7 +11105,7 @@ async function deliverReplyReliably(
     }
   };
   return pendingReplies
-    ? pendingReplies.withDeliveryLock({ to: target, taskId, text: safeBody }, runDelivery)
+    ? pendingReplies.withDeliveryLock(delivery, runDelivery)
     : runDelivery();
 }
 

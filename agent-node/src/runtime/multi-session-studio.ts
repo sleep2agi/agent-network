@@ -57,6 +57,7 @@ import {
 import { progressTarget, readProgress } from "./codex-app-server/progress-query";
 import {
   postQueueReceipt,
+  queueExpiredReply,
   watchCodexQueue,
   type QueueReceipt,
 } from "./codex-app-server/queue-receipt";
@@ -66,7 +67,8 @@ import {
 } from "./git-worktree";
 import { isTrustedInboundLocalOwnerMessage } from "./local-attachment-path";
 import { secretReasonFor } from "./node-files";
-import { LIVE_RESIZE_MAX } from "./parallel-sessions";
+import { LIVE_RESIZE_MAX, type ParallelInputs } from "./parallel-sessions";
+import { withWorkerFiles } from "./worker-attachments";
 import type { SideThreadService } from "./side-thread/domain";
 import { AcpTurnCancelledError, isTurnAbort } from "./user-stopped-turn";
 
@@ -203,8 +205,7 @@ export function formatStudioNotStartedFailureText(
   if (reason === "sender_limit") {
     return `codex-app-server 错误: 任务 ${taskId} 未进入队列（同一发送人已有两条等待请求），仍未开始`;
   }
-  const mins = Math.max(1, Math.round(budgetMs / 60_000));
-  return `codex-app-server 错误: 任务 ${taskId} 在队列中等待 ${mins} 分钟仍未开始`;
+  return queueExpiredReply(taskId, budgetMs);
 }
 
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
@@ -2100,7 +2101,8 @@ export interface StudioTaskRequest {
   /** Per delivery. Never shared with the verifier or another slot. */
   workerEvidence?: TaskRuntimeEvidenceReporter;
   imagePaths?: readonly string[];
-  /** Attachments / explicit /main requests stay on the persistent session even after queuing. */
+  files?: ParallelInputs["files"];
+  /** Unverified attachments / explicit /main requests stay on the persistent session even after queuing. */
   primaryOnly?: boolean;
   taskId: string;
   inboxId?: string;
@@ -3573,7 +3575,10 @@ export class MultiSessionStudio {
       const runWorker = slot === 1 ? this.opts.runPrimaryWorker : this.opts.runEphemeralWorker;
       let workerRes: WorkerExecutionResult;
       const runWithPrimaryBinding = async (input: WorkerExecutionInput): Promise<WorkerExecutionResult> => {
-        if (slot !== 1) return runWorker({ ...input, workerEvidence: req.workerEvidence, imagePaths: req.imagePaths });
+        if (slot !== 1) {
+          const run = (prompt: string) => runWorker({ ...input, prompt, workerEvidence: req.workerEvidence, imagePaths: req.imagePaths });
+          return req.files?.length ? withWorkerFiles(workDir, req.files, input.prompt, input.signal, run) : run(input.prompt);
+        }
         const bindPrimary = (info: { sessionId?: string }) => {
           this.activePrimarySteerTarget = {
             taskId: req.taskId,
