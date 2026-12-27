@@ -229,19 +229,31 @@ if cmp -s "$LIB_DIR/e2e-agent-bootstrap.sh" "$MUT_NODE"; then
 else
   e2e_create_agent mut-node codex-sdk gpt-5.4 "$NETWORK_ID" </dev/null
   MUT_NODE_ID=$(jq -r '.node_id' "$(e2e_agent_config_path mut-node)")
-  MUT_NODE_RESULT=$(bash -c '
+  if ! MUT_NODE_RESULT=$(bash -c '
     source "$1"
     cd "$2"
     e2e_agent_mcp_call mut-node report_status \
       "{\"resume_id\":\"mut-node\",\"status\":\"idle\"}"
-  ' _ "$MUT_NODE" "$WORK/project")
-  MUT_STATUS=$(curl -fsS "$BASE/api/status" -H "Authorization: Bearer $OWNER_TOKEN")
-  if response_json_ok "$MUT_NODE_RESULT" && \
-     printf '%s' "$MUT_STATUS" | jq -e --arg alias mut-node --arg node_id "$MUT_NODE_ID" \
-       '(.sessions | any(.alias == $alias and .node_id == null)) and (.sessions | any(.alias == $alias and .node_id == $node_id) | not)' >/dev/null; then
+  ' _ "$MUT_NODE" "$WORK/project"); then
+    fail "mutation: report_status call failed without node_id"
+  elif ! response_json_ok "$MUT_NODE_RESULT"; then
+    fail "mutation: report_status did not return ok without node_id"
+  elif ! MUT_STATUS=$(curl -fsS "$BASE/api/status" -H "Authorization: Bearer $OWNER_TOKEN"); then
+    fail "mutation: could not read session inventory after report_status"
+  elif ! MUT_BINDING=$(jq -ser --arg alias mut-node --arg id "$MUT_NODE_ID" '
+    select(length == 1) | .[0].sessions | arrays
+    | map(select(.alias == $alias) | .node_id)
+    | if any(. == $id) then "bound"
+      elif any(. == null) then "unbound"
+      else "missing" end
+  ' <<<"$MUT_STATUS" 2>/dev/null); then
+    fail "mutation: invalid session inventory after report_status"
+  elif [[ $MUT_BINDING == bound ]]; then
+    fail "mutation: session retained original node_id binding after report_status"
+  elif [[ $MUT_BINDING == unbound ]]; then
     pass "mutation: deleting stable node_id injection loses session node_id binding"
   else
-    fail "mutation: missing node_id did not lose session node_id binding"
+    fail "mutation: no unbound mut-node session after report_status"
   fi
 fi
 
