@@ -17,17 +17,19 @@ make -f tests/test-rename-identity/Makefile all
 make -f tests/test-rename-identity/Makefile case-3
 ```
 
-Artifacts land in `/tmp/p-146-pr5-rename/{all,case-N}/REPORT.md`.
+Run from a clean commit. The image checks the Git blob of `run.sh` before
+launch. The matrix and mutation verdicts go to stdout; per-case state and
+logs live only on container tmpfs. Use `make -f tests/test-rename-identity/Makefile clean` after testing.
 
 ## What's in here
 
-- `Dockerfile` — node:24 + bun + builds `agent-network`/`agent-node`/`commhub-server`
+- `Dockerfile` — pinned Node 22 + Bun, runs `agent-network`/`agent-node`/`commhub-server`
   from in-repo source. Fake `grok` mock for grok-build-acp runtime cases.
 - `lib/helpers.sh` — shared bash: `start_hub` / `bootstrap_admin` / `mcp_call`
   / `send_task_rest` / `sqlite_inbox_for_alias` / `assert_*`.
 - `lib/fake-grok` — JSON-RPC over stdio mock for grok-build-acp runtime (no xAI key).
-- `lib/mock-node-server.js` — claude-code-cli `.anet/node-server.js` mock
-  (RFC-018 strategy — same as `docs/tests/p147-cc-rename-repro/`).
+- `run.sh` — after 14 passes, mutate the session alias update on tmpfs,
+  require the pending inbox regression to fail, then restore and rerun.
 - `cases/case-NN-*.sh` — one file per case, sources `helpers.sh`, runs its
   scenario, writes `/artifacts/case-N/verdict` + `/artifacts/case-N/*.log`.
 - `run-case.sh` / `run-all.sh` — entrypoints.
@@ -54,5 +56,5 @@ Artifacts land in `/tmp/p-146-pr5-rename/{all,case-N}/REPORT.md`.
 
 Red lines (per [`feedback_no_host_test_nodes`](../../README.md)):
 - Docker-only, no host hub, no prod hub
-- `/tmp/p-146-pr5-rename` workdir, scrubbed between runs
+- Offline, read-only root, uid/gid 1001, private tmux sockets
 - Tokens masked in logs

@@ -26,7 +26,7 @@ N2_PID=$!
 for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/n2-start.log" 2>/dev/null && break; sleep 1; done
 
 # Step B: stop + delete N2
-kill -TERM "$N2_PID" 2>/dev/null; sleep 2
+stop_node "$N2_PID"
 anet node delete worker --force > "$ART_DIR/n2-delete.log" 2>&1
 RC_DEL=$?
 [ $RC_DEL -eq 0 ] && record_check "N2 deleted" PASS "rc=0" || record_check "N2 deleted" FAIL "rc=$RC_DEL"
@@ -57,7 +57,7 @@ else
 fi
 
 # Cleanup
-kill -TERM "$N3_PID" 2>/dev/null
+stop_node "$N3_PID"
 stop_hub
 case_verdict 5 > "$ART_DIR/verdict"
 cat "$ART_DIR/verdict"

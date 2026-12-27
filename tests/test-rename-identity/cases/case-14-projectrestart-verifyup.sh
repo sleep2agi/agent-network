@@ -25,17 +25,13 @@ LOG "project up: $(head -8 $ART_DIR/project-up.log | mask | tr '\n' ' ')"
 grep -qE '1/1 up|✅ vp-node' "$ART_DIR/project-up.log" && record_check "project up 1/1" PASS "" || record_check "project up 1/1" FAIL "$(head -10 $ART_DIR/project-up.log | mask)"
 
 # rename --force (running node)
-anet node rename vp-node vp-renamed --force > "$ART_DIR/rename.log" 2>&1
+anet node rename vp-node vp-renamed --force > "$ART_DIR/rename.log" 2>&1 || record_check "rename" FAIL "nonzero exit"
 LOG "rename --force: $(head -5 $ART_DIR/rename.log | mask | tr '\n' ' ')"
 
 sleep 5  # let restart settle
 
 # Now projectRestart — should see the new-alias node as up (not failed)
-anet project restart --stagger 1 > "$ART_DIR/project-restart.log" 2>&1 &
-PR_PID=$!
-sleep 8  # restart cycle takes a moment
-kill -TERM "$PR_PID" 2>/dev/null
-wait $PR_PID 2>/dev/null
+anet project restart --stagger 1 > "$ART_DIR/project-restart.log" 2>&1 || record_check "project restart" FAIL "nonzero exit"
 
 LOG "project restart: $(head -15 $ART_DIR/project-restart.log | mask | tr '\n' ' ')"
 

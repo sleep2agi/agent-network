@@ -11,5 +11,4 @@
 # 其中 33 个被 scripts/qa.sh 或 .github/workflows/* 引用，
 # 0 个有 NOT-IN-CI.md，164 个是孤儿。
 # 口径与 #861 一致，便于两边数字直接对比。
-
-test-rename-identity
+# orphan-budget: 0

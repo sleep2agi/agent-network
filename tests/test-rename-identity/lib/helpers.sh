@@ -12,10 +12,18 @@
 #   - sqlite_inbox_for_alias <alias>
 #   - find_node_id <work_dir> <alias>
 #
-# All curl + sqlite output goes through mask() before echo.
+# HTTP calls stay on loopback inside the offline container.
 
 HUB="${HUB_URL:-http://127.0.0.1:9200}"
-DB_PATHS=(~/.commhub/commhub.db /root/.commhub/commhub.db /home/anet/.commhub/commhub.db)
+request(){ bun /harness/lib/request.ts "$@"; }
+# Stop the foreground CLI and its runtime together, before rename can see
+# an orphaned child and switch to its running-node restart path.
+stop_node(){
+  local pid=$1
+  pkill -TERM -P "$pid" 2>/dev/null || true
+  kill -TERM "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
 
 LOG(){ echo "[$(date -u +%H:%M:%S)] $*" | tee -a "${ART_DIR:-/artifacts}/run.log"; }
 mask(){ sed -E 's/(utok_|ntok_|sk-|tp-|xai-|sk-ant-)[A-Za-z0-9_-]+/\1•••MASKED•••/g'; }
@@ -49,9 +57,11 @@ case_verdict(){
 # --- hub lifecycle (raw bun, so we can stop/restart cleanly per case) ---
 start_hub(){
   local logfile="${1:-${ART_DIR:-/artifacts}/hub.log}"
-  ( cd /app/server && nohup bun run src/index.ts > "$logfile" 2>&1 & )
+  ( cd /app/server && exec bun run src/index.ts ) > "$logfile" 2>&1 &
+  HUB_PID=$!
   for i in $(seq 1 80); do
-    if curl -sf --max-time 1 "$HUB/health" >/dev/null 2>&1; then return 0; fi
+    kill -0 "$HUB_PID" 2>/dev/null || break
+    if request /health >/dev/null 2>&1; then return 0; fi
     sleep 0.25
   done
   LOG "start_hub: TIMEOUT, last log tail:"; tail -10 "$logfile" | mask
@@ -59,27 +69,22 @@ start_hub(){
 }
 
 stop_hub(){
-  for p in $(pgrep -f 'src/index.ts' 2>/dev/null); do kill -TERM "$p" 2>/dev/null; done
-  for i in $(seq 1 20); do
-    curl -sf --max-time 1 "$HUB/health" >/dev/null 2>&1 || return 0
-    sleep 0.25
-  done
-  for p in $(pgrep -f 'src/index.ts' 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done
-  sleep 0.5
+  [[ -n ${HUB_PID:-} ]] || return 0
+  kill -TERM "$HUB_PID" 2>/dev/null || true
+  wait "$HUB_PID" || true
+  unset HUB_PID
 }
 
-hub_alive(){ curl -sf --max-time 1 "$HUB/health" >/dev/null 2>&1; }
+hub_alive(){ request /health >/dev/null 2>&1; }
 
 # --- bootstrap admin user + network (exports UTOK NTOK NET_ID USER_ID) ---
 bootstrap_admin(){
   local user="${1:-e2e-bootstrap}" pass="${2:-bootstrap-pass-123}"
   local resp
-  resp=$(curl -sf -X POST "$HUB/api/auth/register" \
-    -H 'Content-Type: application/json' \
+  resp=$(request /api/auth/register "" \
     -d "$(jq -nc --arg u "$user" --arg p "$pass" '{username:$u,password:$p}')") || true
   if [ -z "$resp" ] || ! echo "$resp" | grep -q '"token"'; then
-    resp=$(curl -sf -X POST "$HUB/api/auth/login" \
-      -H 'Content-Type: application/json' \
+    resp=$(request /api/auth/login "" \
       -d "$(jq -nc --arg u "$user" --arg p "$pass" '{username:$u,password:$p}')")
   fi
   export UTOK=$(echo "$resp" | jq -r '.token // ""')
@@ -96,33 +101,22 @@ JSON
 # --- MCP tool call ---
 mcp_call(){
   local tool="$1" args="$2" tok="${3:-$UTOK}"
-  curl -sf -X POST "$HUB/mcp" \
-    -H 'Content-Type: application/json' \
-    -H 'Accept: application/json, text/event-stream' \
-    -H "Authorization: Bearer $tok" \
-    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"pr5","version":"1.0"}}}' >/dev/null 2>&1
-  curl -s -X POST "$HUB/mcp" \
-    -H 'Content-Type: application/json' \
-    -H 'Accept: application/json, text/event-stream' \
-    -H "Authorization: Bearer $tok" \
+  request /mcp "$tok" \
     -d "$(jq -nc --arg name "$tool" --argjson args "$args" \
             '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:$name,arguments:$args}}')"
 }
 
 # --- REST send_task (POST /api/task) ---
 send_task_rest(){
-  local alias="$1" task="$2" from="${3:-tester}" tok="${4:-$UTOK}"
-  curl -s -X POST "$HUB/api/task" \
-    -H "Authorization: Bearer $tok" \
-    -H 'Content-Type: application/json' \
-    -d "$(jq -nc --arg a "$alias" --arg t "$task" --arg n "$NET_ID" --arg f "$from" \
-            '{alias:$a,task:$t,priority:"normal",network_id:$n,from:$f}')"
+  local alias="$1" task="$2" tok="${4:-$UTOK}"
+  request /api/task "$tok" \
+    -d "$(jq -nc --arg a "$alias" --arg t "$task" --arg n "$NET_ID" \
+            '{alias:$a,task:$t,priority:"normal",network_id:$n}')"
 }
 
 # --- find sqlite db path (varies by user) ---
 db_path(){
-  for cand in "${DB_PATHS[@]}"; do [ -f "$cand" ] && echo "$cand" && return; done
-  find ~ /tmp /app -name commhub.db -size +0 2>/dev/null | head -1
+  [[ -s $COMMHUB_DB ]] && echo "$COMMHUB_DB"
 }
 
 # --- inbox query helpers ---

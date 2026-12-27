@@ -27,7 +27,7 @@ nohup anet node start node-a > "$ART_DIR/start-a.log" 2>&1 &
 NA_PID=$!
 for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/start-a.log" 2>/dev/null && break; sleep 1; done
 grep -q 'SSE connected' "$ART_DIR/start-a.log" && record_check "node-a first-start SSE up" PASS "SSE connected seen" || record_check "node-a first-start SSE up" FAIL "no SSE connected in 30s"
-kill -TERM "$NA_PID" 2>/dev/null; sleep 2
+stop_node "$NA_PID"
 
 # Rename node-a → node-b (node is stopped — idle path)
 anet node rename node-a node-b --force > "$ART_DIR/rename.log" 2>&1
@@ -71,7 +71,7 @@ fi
 assert_not_contains "no 'alias_not_found' in send_task response" "alias_not_found" "$RESP"
 
 # Cleanup
-kill -TERM "$NB_PID" 2>/dev/null
+stop_node "$NB_PID"
 stop_hub
 
 # Emit verdict file
