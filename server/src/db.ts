@@ -2584,11 +2584,18 @@ export function logAudit(userId: string | null, username: string | null, action:
 // Only a successful direct handoff may finish the current parent's attempt.
 // Read the dispatch copy, never reply metadata. A retry without a handoff
 // record falls back to a notice, as do malformed or untrusted metadata.
-type ChildDispatch = { transport_id: string; network_id: string | null; meta_json: string | null; sequence: number };
+// Both lookups must agree even for deliveries within the same second.
+// The handoff CAS uses the same ordering over both tasks. A later delivery
+// of either task invalidates the previously read child transport.
+function latestTaskDeliveryId(taskParams: "?1" | "?2, ?7") {
+  return `SELECT id FROM inbox WHERE task_id IN (${taskParams}) AND type = 'task'
+          ORDER BY rowid DESC LIMIT 1`;
+}
+type ChildDispatch = { transport_id: string; network_id: string | null; meta_json: string | null };
 function childDispatch(taskId: string) {
   const row = db.get<ChildDispatch>(
-    `SELECT id AS transport_id, network_id, meta_json, rowid AS sequence
-       FROM inbox WHERE task_id = ?1 AND type = 'task' ORDER BY rowid DESC LIMIT 1`,
+    `SELECT id AS transport_id, network_id, meta_json FROM inbox
+       WHERE id = (${latestTaskDeliveryId("?1")})`,
     taskId,
   );
   let meta: Record<string, unknown> | undefined;
@@ -2801,9 +2808,9 @@ export function chainReplyToParent(
           const closed = db.run(
             `UPDATE tasks SET status = 'replied', result = ?1, completed_at = datetime('now')
               WHERE task_id = ?2 AND status = ?3 AND network_id = ?4 AND to_node_id = ?5
-                AND NOT EXISTS (SELECT 1 FROM inbox WHERE task_id = ?2 AND type = 'task' AND rowid > ?6)`,
+                AND ?6 = (${latestTaskDeliveryId("?2, ?7")})`,
             [newResult.slice(0, 8000), parent.task_id, parent.status, parent.network_id, parent.to_node_id,
-              link.row.sequence],
+              link.row.transport_id, childTaskId],
           );
           if (closed.changes) {
             syncScheduledRunForTask(parent.task_id, parent.network_id);
