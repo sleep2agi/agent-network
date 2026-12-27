@@ -12,8 +12,11 @@ implementation, not replaced by the earlier parallel `--hub` proposal.
 The image downloads **actual published CLI .242 and runtime .210** archives,
 checks pinned SHA512 and registry integrity before extraction, and tests them
 with the real local Hub and actual Claude SDK. No CLI/runtime source build is
-performed. Checked-in lockfiles supply dependencies, whose declarations must
-match the published manifests. Logs record archive/entry hashes and public
+performed. The Docker build verifies the raw CLI manifest and lockfile from
+[the published .242 commit](https://github.com/sleep2agi/agent-network/tree/3c4f88aa2058b5647717811b8125477edd70eb68/agent-network)
+against pinned SHA-256 digests. It requires access to raw.githubusercontent.com
+during the build. The runtime still uses the checked-out lockfile. Both sets
+of dependency declarations must match the respective published manifests. Logs record archive/entry hashes and public
 build-info metadata. Only model
 HTTP is stubbed with fake keys. Container networking is disabled while testing;
 loopback remains available. No real credentials/global packages/production used.
