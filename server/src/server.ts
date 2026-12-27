@@ -70,7 +70,7 @@ import { eventLoopStats, startEventLoopLagMonitor } from "./event-loop-lag.js";
 import { aliasBaselineRefreshState, refreshAliasBaseline } from "./alias-baseline.js";
 import { broadcastRecentState, enqueueBroadcast } from "./broadcast-fanout.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
-import { pendingInboxCount } from "./inbox-count.js";
+import { pushInboxEvent } from "./inbox-count.js";
 import { resolveInboxCaller, inboxPrincipalFilter } from "./inbox-caller.js";
 import { inboxAtIsoUtc, inboxScope, inboxCrossNetworkRejected, inboxNetworkFilter } from "./inbox-endpoint-helpers.js";
 import { canListOpencodeSessions } from "./opencode-session-access.js";
@@ -9085,12 +9085,8 @@ return Bun.serve({
           to: t.to_name, status: "failed", queue: replacement.closed });
       }
       // SSE push: 秒达
-      const pendingParams: any[] = [targetAlias];
-      let pendingSql = "SELECT COUNT(*) as cnt FROM inbox WHERE session_name = ?1 AND acked = 0";
-      if (taskNetId) { pendingSql += " AND network_id = ?2"; pendingParams.push(taskNetId); }
-      const pending = db.get<{ cnt: number }>(pendingSql, ...pendingParams);
       if (target.state === "online") {
-        pushEvent(targetAlias, { type: "new_task", inbox_count: pending?.cnt ?? 1, priority: taskPriority, from: fromSession, ...(canonical.renamed ? { renamed_from: body.alias } : {}) }, taskNetId);
+        pushInboxEvent(targetAlias, { type: "new_task", priority: taskPriority, from: fromSession, ...(canonical.renamed ? { renamed_from: body.alias } : {}) }, taskNetId);
       }
       // #461 network observer summary — unconditional (the task row
       // exists even when the target is offline/queued), metadata only.
@@ -9172,7 +9168,7 @@ return Bun.serve({
       const { ids } = await enqueueBroadcast(targets, body.message, "api", null, {
         // RFC-027 §2.3 inbox-enqueue lifecycle guard (PR1.2a REST site 2/2).
         isActive: (alias, netId) => assertNodeActive(alias, netId).ok,
-        notify: (alias, netId) => pushEvent(alias, { type: "broadcast", inbox_count: pendingInboxCount(alias, netId) }, netId),
+        notify: (alias, netId) => pushInboxEvent(alias, { type: "broadcast" }, netId),
       });
       return withCors(req, Response.json({ ok: true, recipients: ids.length, message_ids: ids, ...(inboxSkipped.length ? { inbox_skipped: inboxSkipped } : {}) }));
     }

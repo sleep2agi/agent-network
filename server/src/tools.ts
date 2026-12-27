@@ -72,7 +72,7 @@ import { daemonUnreachable, observeDaemonReport, daemonCreateStatus } from "./da
 import { getSSEStats, hasNodeSubscriber, hasSubscribers, hasUserSubscribers, pushEvent, pushNetworkObserverEvent, pushUserEvent, reportTaskRetry } from "./push.js";
 import { deferOfflineIfAnotherCopyConnected } from "./node-identity-conflict.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
-import { pendingInboxCount } from "./inbox-count.js";
+import { pushInboxEvent } from "./inbox-count.js";
 import { ackOrphanRemindersForTask, suppressStaleOrphanInboxRows } from "./task-orphan.js";
 import { resolveInboxCaller, inboxPrincipalFilter, type InboxPrincipal } from "./inbox-caller.js";
 import { resolveUserTaskFromSession } from "./rest-identity.js";
@@ -2239,7 +2239,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           scanParams,
           false,
         );
-        const humanPage = selectHumanFirstPage(scanWhere, scanParams, effectiveLimit, parsedHumanCursor ?? undefined);
+        const humanPage = totalPending === 0
+          ? { selected: [], hasMore: false, examined: 0 }
+          : selectHumanFirstPage(scanWhere, scanParams, effectiveLimit, parsedHumanCursor ?? undefined);
         let rows: any[] = [];
         if (humanPage.selected.length > 0) {
           const rowsParams: any[] = [];
@@ -2302,7 +2304,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       rowsSql += ` ORDER BY ${INBOX_FRONT_BUCKET_SQL}, ${INBOX_FRONT_SORT_SQL}, ${INBOX_WORK_TYPE_RANK_SQL}, ${INBOX_PRIORITY_RANK_SQL}, created_at, ${INBOX_FIFO_COL}
          LIMIT ?${rowsParams.length + 1}`;
       rowsParams.push(effectiveLimit + 1);
-      const fetched = db.all(rowsSql, ...rowsParams);
+      const fetched = totalPending === 0 ? [] : db.all(rowsSql, ...rowsParams);
       const hasMore = fetched.length > effectiveLimit;
       const pageRaw = hasMore ? fetched.slice(0, effectiveLimit) : fetched;
 
@@ -3180,24 +3182,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // retry.
       sharedSendDedup.record(from_session, targetAlias, task, undefined, dedupScope);
 
-      // SSE push by alias.
-      // The SSE channel is keyed by alias (subscribers connected to /events/<alias>),
-      // not by network_id. Earlier we gated the push on a network-scoped session
-      // lookup, which silently dropped pushes whenever an agent registered with
-      // network_id=null but the sender supplied an explicit network_id (the
-      // exact mismatch hit by Dashboard tasks). Push unconditionally; the
-      // subscriber's own auth (ntok_) constrains who can listen.
-      const pendingParams: any[] = [targetAlias];
-      let pendingSql = "SELECT COUNT(*) as cnt FROM inbox WHERE session_name = ?1 AND acked = 0";
-      pendingSql = addScope(pendingSql, pendingParams, effectiveNetId);
-      const pending = db.get<{ cnt: number }>(pendingSql, ...pendingParams);
-      // 🔴 不要用 last_seen_at 的时间戳去猜「有没有人在听」——SSE 订阅者注册表
-      // 就是那件事本身。pushEvent 在没有订阅者时已经是 no-op，所以这道闸不提供
-      // 任何保护，只会把**连着但最近没心跳**的会话排除掉；而全网「停发心跳/状态类
-      // 消息」的省额度规则让安静恰恰是常态。上面那段注释早就写着 "Push
-      // unconditionally"，同一类缺陷上次也是打在 Dashboard 任务上（f015d9d6：
-      // 任务标了 delivered，会话却从未收到推送）。
-      pushEvent(targetAlias, { type: "new_task", inbox_count: pending?.cnt ?? 1, priority, from: from_session, ...(canonical.renamed ? { renamed_from: alias } : {}) }, effectiveNetId);
+      // Use live subscriptions even with a stale heartbeat. Recheck after
+      // enqueue because pushEvent may have pruned a dead connection.
+      pushInboxEvent(targetAlias, { type: "new_task", priority, from: from_session, ...(canonical.renamed ? { renamed_from: alias } : {}) }, effectiveNetId);
       const actuallyDelivered = hasSubscribers(targetAlias, effectiveNetId);
       // #461 network observer summary — unconditional (task row exists
       // even when the target is offline/queued), metadata only.
@@ -3296,7 +3283,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // #cancel —— control 消息的 SSE 事件必须带上 control 字段：节点侧（cli.ts 的 copresence 分支）
       // 靠 `ev.control` 决定要不要唤醒工作通道去捞 type=control 的 inbox 行。这里不写，control 行
       // 会卡在「信息通道只排 type=message、工作通道只在 new_task 时排」两条 lane 之间，节点永远不取。
-      pushEvent(targetAlias, { type: "new_message", inbox_count: pendingInboxCount(targetAlias, effectiveNetId), from: from_session, message_id: id, ...(isControl ? { control: "interrupt" } : {}), ...(canonical.renamed ? { renamed_from: alias } : {}) }, effectiveNetId);
+      pushInboxEvent(targetAlias, { type: "new_message", from: from_session, message_id: id, ...(isControl ? { control: "interrupt" } : {}), ...(canonical.renamed ? { renamed_from: alias } : {}) }, effectiveNetId);
 
       const offlineReply = deliveryTargetReply(target, { message_id: id });
       if (offlineReply) {
@@ -3611,7 +3598,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             }) }] };
           }
           if (!lateOutcome.duplicate) {
-            pushEvent(replyDeliveryAlias, { type: "new_reply", inbox_count: pendingInboxCount(replyDeliveryAlias, effectiveNetId), from: from_session, message_id: lateOutcome.inboxId, in_reply_to, status: replyStatus, late: true }, effectiveNetId);
+            pushInboxEvent(replyDeliveryAlias, { type: "new_reply", from: from_session, message_id: lateOutcome.inboxId, in_reply_to, status: replyStatus, late: true }, effectiveNetId);
             const replyAttachmentCount = attachmentsResult.attachments.length;
             pushNetworkObserverEvent(effectiveNetId, {
               type: "new_reply",
@@ -3925,7 +3912,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
 
       const session = scopedSessionStatus(replyDeliveryAlias, effectiveNetId);
-      pushEvent(replyDeliveryAlias, { type: "new_reply", inbox_count: pendingInboxCount(replyDeliveryAlias, effectiveNetId), from: from_session, message_id: id, in_reply_to, status: replyStatus }, effectiveNetId);
+      pushInboxEvent(replyDeliveryAlias, { type: "new_reply", from: from_session, message_id: id, in_reply_to, status: replyStatus }, effectiveNetId);
       // #461 network observer summary — ids + routing only, no reply text.
       const replyAttachmentCount = attachmentsResult.attachments.length;
       pushNetworkObserverEvent(effectiveNetId, {
@@ -4142,7 +4129,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!redispatched) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "queue_revision_required" }) }] };
       logTaskEvent(task_id, task.status, "delivered", from_session, "retry");
       // SSE push (unconditional — channel is keyed by alias, not network)
-      pushEvent(task.to_name, { type: "new_task", inbox_count: pendingInboxCount(task.to_name, effectiveNetId ?? task.network_id ?? null), priority: task.priority, from: from_session }, effectiveNetId ?? task.network_id ?? null);
+      pushInboxEvent(task.to_name, { type: "new_task", priority: task.priority, from: from_session }, effectiveNetId ?? task.network_id ?? null);
       pushNetworkObserverEvent(effectiveNetId ?? task.network_id ?? null, { type: "new_task", task_id, from: from_session, to: task.to_name, status: "delivered", priority: task.priority });
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ ok: true, task_id, retried_to: task.to_name }) }],
@@ -4533,7 +4520,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       });
       if (!redispatched) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "queue_revision_required" }) }] };
       logTaskEvent(task_id, task.status, "delivered", from_session, `reassign: ${oldAlias} → ${reassignedAlias}`);
-      pushEvent(reassignedAlias, { type: "new_task", inbox_count: pendingInboxCount(reassignedAlias, effectiveNetId ?? task.network_id ?? null), priority: task.priority, from: from_session, ...(canonical.renamed ? { renamed_from: new_alias } : {}) }, effectiveNetId ?? task.network_id ?? null);
+      pushInboxEvent(reassignedAlias, { type: "new_task", priority: task.priority, from: from_session, ...(canonical.renamed ? { renamed_from: new_alias } : {}) }, effectiveNetId ?? task.network_id ?? null);
       pushNetworkObserverEvent(effectiveNetId ?? task.network_id ?? null, { type: "new_task", task_id, from: from_session, to: reassignedAlias, status: "delivered", priority: task.priority });
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, task_id, reassigned_from: oldAlias, reassigned_to: reassignedAlias, ...(canonical.renamed ? { renamed_from: new_alias, renamed_to: reassignedAlias } : {}) }) }] };
     }
@@ -4733,7 +4720,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const { ids } = await enqueueBroadcast(targets, message, callerAlias || "hub", effectiveNetId, {
         // RFC-027 §2.3 inbox-enqueue lifecycle guard (PR1.1 site 6/6).
         isActive: (alias, netId) => assertNodeActive(alias, netId).ok,
-        notify: (alias, netId) => pushEvent(alias, { type: "broadcast", inbox_count: pendingInboxCount(alias, netId) }, netId),
+        notify: (alias, netId) => pushInboxEvent(alias, { type: "broadcast" }, netId),
       });
 
       return {

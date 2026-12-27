@@ -8,7 +8,7 @@
 //   4. 验证显式传 types=["reply"] 或 types=["message"] 仍只返回对应类型。
 //   5. 验证 INBOX_WORK_TYPE_RANK_SQL 与 6 元 keyset 元组比较在 sqliteToPostgres() 翻译下原生兼容。
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -202,6 +202,51 @@ afterAll(() => {
 });
 
 describe("#6773 get_inbox work-first ordering prevents reply/message starvation", () => {
+  test("empty filtered inbox skips both page queries and still validates cursors", async () => {
+    insertRow({ id: "excluded", type: "task", createdAt: "2026-12-01 00:00:00" });
+    const reads = spyOn(db, "all");
+    try {
+      for (const human_first of [false, true]) {
+        const opts = { human_first, types: ["reply"] };
+        expect(await callInbox(opts)).toEqual({
+          ok: true, messages: [], total_pending: 0, has_more: false, next_cursor: null,
+          ...(human_first ? { human_inbox: { version: 1, mode: "metadata-keyset", examined: 0 } } : {}),
+        });
+        expect((await callInbox({ ...opts, cursor: "invalid" })).error).toBe("invalid_cursor");
+      }
+      expect(reads.mock.calls.filter(([sql]) => /FROM inbox WHERE.*ORDER BY/s.test(String(sql)))).toHaveLength(0);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  test("human_first stops after reaching the receipt tail, never at a fixed work depth", async () => {
+    const createdAt = "2026-12-01 00:00:00";
+    db.transaction(() => {
+      for (let i = 0; i < 768; i++) insertRow({ id: "receipt_" + i, type: "reply", createdAt });
+      insertRow({ id: "ordinary", type: "task", createdAt });
+    });
+    const opts = { human_first: true, limit: 20 };
+    const page = await callInbox(opts);
+    expect(page.total_pending).toBe(769);
+    expect(page.human_inbox.examined).toBeLessThanOrEqual(256);
+    expect(page.messages[0].id).toBe("ordinary");
+    expect(page.messages[19].id).toBe("receipt_18");
+    expect(page.has_more).toBe(true);
+    expect((await callInbox({ ...opts, cursor: page.next_cursor })).messages[0].id).toBe("receipt_19");
+
+    db.transaction(() => {
+      for (let i = 0; i < 256; i++) insertRow({ id: "worker_" + i, type: "task", createdAt });
+      insertRow({ id: "human", type: "task", priority: "low", createdAt,
+        metaJson: JSON.stringify({ auth_origin: "user", voice_call: true }) });
+    });
+    const deep = await callInbox(opts);
+    expect(deep.total_pending).toBe(1026);
+    expect(deep.messages[0].id).toBe("human");
+    expect(deep.messages[1].id).toBe("ordinary");
+    expect(deep.human_inbox.examined).toBeLessThanOrEqual(512);
+  });
+
   test("31 older unread replies/messages never starve a newer normal scheduler task out of limit=20 (both human_first=true and plain)", async () => {
     const { taskId, expectedAll } = seed31RepliesAndMessagesPlus1SchedulerTask();
 
