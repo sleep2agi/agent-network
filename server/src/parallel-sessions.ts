@@ -38,6 +38,7 @@ export function projectParallelSessions(raw: unknown) {
   }
   return { version: 1, enabled: v.enabled, primary_slot: 1, max_slots: limit, slots, waiting,
     ...(live ? { live_resize_max: LIVE_RESIZE_MAX } : {}),
+    ...(live && v.enabled && v.image_workers === true ? { image_workers: true } : {}),
     ...(v.blocked ? { blocked: v.blocked } : {}) };
 }
 

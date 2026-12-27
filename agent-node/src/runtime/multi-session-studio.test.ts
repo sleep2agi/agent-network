@@ -4767,7 +4767,34 @@ describe("#6507 Round-6 (#90826) Consecutive Owner Follow-Ups F+G Exclusive Succ
 });
 
 import { buildConfigSnapshot, computeApplyMode, mergePatch, mergeParallelRestart, validateLocalPatch } from "./config-apply";
-import { collectWorkerTurn, isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./parallel-sessions";
+import { acceptsParallelImages, collectWorkerTurn, isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./parallel-sessions";
+
+test("parallel images require a capable Codex runtime and a complete, node-bound, opted-in batch", () => {
+  const config = resolveMultiSessionConfig({ experimentalMultiSession: { enabled: true, maxWriteWorkers: 8 } });
+  const meta = { parallel_images: { node_id: "agent-a", count: 2 } };
+  const batch = {
+    runtime: "codex", nodeId: "agent-a", text: "compare these images", meta, trustedLocal: false, failures: [],
+    descriptors: [{ file_id: "first", mime: "image/png" }, { file_id: "second", mime: "image/jpeg" }],
+    resolved: ["/cache/first.png", "/cache/second.jpg"],
+  };
+  for (const runtime of ["codex", "codex-app-server", "antigravity", "grok"]) {
+    const supported = runtime.startsWith("codex");
+    expect(!!parallelSnapshot(config, true, true, undefined, runtime).image_workers).toBe(supported);
+    expect(acceptsParallelImages({ ...batch, runtime })).toBe(supported);
+  }
+  expect(parallelSnapshot(config, true, false, undefined, "codex").image_workers).toBeUndefined();
+  expect(parallelSnapshot(resolveMultiSessionConfig({}), true, true, undefined, "codex").image_workers).toBeUndefined();
+  for (const patch of [
+    { meta: null }, { nodeId: "other" }, { meta: { parallel_images: { node_id: "agent-a", count: 1 } } },
+    { text: "/main compare" }, { text: "/主会话 继续" }, { text: "「@Pat: last turn」\ncontinue" },
+    { meta: { ...meta, target_task_id: "prior" } }, { failures: ["fetch_failed"] }, { resolved: batch.resolved.slice(1) },
+    { descriptors: [batch.descriptors[0], { file_id: "second", mime: "application/pdf" }] },
+    { descriptors: [batch.descriptors[0], { path: "/user/supplied", mime: "image/webp" }] },
+  ]) expect(acceptsParallelImages({ ...batch, ...patch })).toBe(false);
+  const local = { ...batch, descriptors: [batch.descriptors[0], { local_rel_path: ".anet/local-attachments/p.webp", mime: "image/webp" }] };
+  expect(acceptsParallelImages(local)).toBe(false);
+  expect(acceptsParallelImages({ ...local, trustedLocal: true })).toBe(true);
+});
 
 describe("#6817 User-controlled parallel sessions", () => {
   test("Codex secondary only confirms a real turn, exactly once, and retains the final answer and usage", async () => {
@@ -4919,6 +4946,7 @@ describe("#6817 User-controlled parallel sessions", () => {
     expect(supportsParallelWorkspace(join(repoDir, "packages"))).toBe(false);
     const held = Array.from({ length: n }, () => createDeferred());
     const started = Array.from({ length: n }, () => createDeferred());
+    const seenImages = new Map<string, readonly string[] | undefined>();
     const paths = new Set<string>();
     const observed: string[] = [];
     const injected: string[] = [];
@@ -4927,6 +4955,7 @@ describe("#6817 User-controlled parallel sessions", () => {
     const config = resolveMultiSessionConfig({ experimentalMultiSession: { enabled: true, maxWriteWorkers: n } });
     const worker = async (i: import("./multi-session-studio").WorkerExecutionInput) => {
       observed.push(i.taskId);
+      seenImages.set(i.taskId, i.imagePaths);
       i.workerEvidence?.consumed();
       paths.add(i.workDir);
       injected.push(i.ledger.text);
@@ -4951,11 +4980,17 @@ describe("#6817 User-controlled parallel sessions", () => {
       workerEvidence: { submitted() {}, activity() {}, consumed: () => { startedBy.push(taskId); } },
       onStage: update => { stages.push(update.detail || ""); },
       taskId, text, primaryOnly, from: "admin", authenticatedNodeOwner: true, inboxId: "i-" + taskId,
+      imagePaths: taskId.startsWith("other-") ? ["/images/" + taskId + ".png", "/images/" + taskId + ".jpg"] : undefined,
     });
     const a = submit("primary", "personal-message-A");
     await started[0].promise;
     const parallel = held.slice(1).map((_, i) => submit("other-" + i));
     await Promise.all(started.map(s => s.promise));
+    for (let i = 0; i < n - 1; i++) {
+      expect(seenImages.get("other-" + i)).toEqual([`/images/other-${i}.png`, `/images/other-${i}.jpg`]);
+    }
+    expect(seenImages.get("primary")).toBeUndefined();
+    expect(injected.join(" ")).not.toContain("/images/");
     expect(paths.size).toBe(n);
     const consult = submit("consult", "[readonly] check current state");
     const fixed = submit("pinned", "more", true);
@@ -4965,7 +5000,7 @@ describe("#6817 User-controlled parallel sessions", () => {
     expect(snap.waiting).toBe(2);
     expect(startedBy.sort()).toEqual(parallel.map((_, i) => "other-" + i));
     expect(stages.join(" ")).not.toMatch(/lane=|slot=|reason=/);
-    expect(JSON.stringify(snap)).not.toMatch(/private-|independent|other-|admin|\/tmp\//);
+    expect(JSON.stringify(snap)).not.toMatch(/private-|independent|other-|admin|\/tmp\/|\/images\//);
     expect(observed.length).toBe(n);
     held.slice(1).forEach(d => d.resolve());
     const read = await consult;

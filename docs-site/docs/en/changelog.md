@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased · Send image tasks to a free session {#parallel-image-tasks}
+
+With parallel tasks enabled on a compatible Codex node, choose Auto when sending PNG, JPEG or WebP images. If the primary session is busy, a free worker can take an independent task. Images in the same message stay together. Choose Primary to continue the conversation. Quoted messages with images, mixed file types and images from older clients still use the primary session.
+
 ## Unreleased · Adjust parallel tasks while work is running {#live-parallel-limit}
 
 With a compatible Hub and supervised node, admins can change the limit to 2–8 concurrent tasks, including the primary session, without restarting the node. Raising the limit makes room for queued work. Lowering it lets active tasks finish. Parallel work remains off by default. Turn it on or off when the node is idle.

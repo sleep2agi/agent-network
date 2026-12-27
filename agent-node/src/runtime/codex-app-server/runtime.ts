@@ -643,6 +643,7 @@ export function codexAppServerThink(
     workerSignal?: AbortSignal;
     taskId: string;
     text: string;
+    imagePaths?: readonly string[];
     from?: string;
     timeoutMs?: number;
     /** A result of our own work is not a new peer request. */
@@ -876,6 +877,7 @@ export function codexAppServerThink(
             const submitted = await bridge.submitTask({
               taskId: opts.taskId,
               text: opts.text,
+              ...(opts.imagePaths?.length ? { imagePaths: opts.imagePaths } : {}),
               from: opts.from,
               steerIfExternalTurn: opts.steerIfExternalTurn,
               interactiveDashboardTask: opts.interactiveDashboardTask === true,
@@ -1126,6 +1128,7 @@ export function codexAppServerThink(
       : bridge.submitTask({
         taskId: opts.taskId,
         text: opts.text,
+        ...(opts.imagePaths?.length ? { imagePaths: opts.imagePaths } : {}),
         from: opts.from,
         steerIfExternalTurn: opts.steerIfExternalTurn,
         interactiveDashboardTask: opts.interactiveDashboardTask === true,

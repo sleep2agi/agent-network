@@ -470,6 +470,17 @@ describe("CodexAppServerBridge — bootstrap + task mapping", () => {
     ]);
   });
 
+  test("native image paths stay in the ordered turn input, outside the user prompt", async () => {
+    const imagePaths = ["/cache/a.png", "/cache/second file.jpeg"];
+    await bridge.submitTask({ taskId: "photos", text: "compare", from: "Alice", imagePaths });
+    const start = app.received.find((entry: any) => entry.method === "turn/start") as any;
+    expect(start.params.input).toEqual([
+      { type: "text", text: "[Agent Network/from=Alice/task=photos] compare" },
+      { type: "localImage", path: imagePaths[0] },
+      { type: "localImage", path: imagePaths[1] },
+    ]);
+  });
+
   test("authenticated Dashboard native /goal text reaches the shared thread unchanged and replies", async () => {
     const exactPayload = "/goal 更新一下文档";
     const turnId = await bridge.startTaskTurn({
