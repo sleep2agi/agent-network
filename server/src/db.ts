@@ -1,5 +1,6 @@
 import { refreshScheduledBackoff } from "./scheduled-backoff.js"; import { scheduledFailureCode } from "./scheduled-failure-code.js";
 import { createAdapter, type DbAdapter } from "./db-adapter"; import { withStatementHook } from "./status-read-cache"; // #431 写 sessions 的语句让 /api/status 缓存失效
+import { inboxLeaseSchema } from "./inbox-consumer-lease";
 import { sessionSourceGrantSchema } from "./session-source-grant";
 import { sessionSourceAdmissionSchema, sessionSourceExecutionSchema, sessionSourceDeliverySchema, sessionSourceTransportSchema, sessionProjectCreateSchema, migrateProjectOperationJournal } from "./session-source-admission-store";
 import { sessionSourceCreateGuards } from "./session-source-create";
@@ -2957,6 +2958,9 @@ export function logTaskEvent(taskId: string, fromStatus: string | null, toStatus
 if (db.dialect === "postgres") {
   for (const table of ["nodes", "user_inbox", "inbox", "daemon_provider_snapshots", "session_source_transports"]) db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS rowid BIGSERIAL`);
 }
+
+// #440. Additive only. Legacy clients do not acquire delivery leases.
+db.exec(inboxLeaseSchema);
 
 // Board #625: common SQLite/PostgreSQL DDL. Adoption records authority, not processes.
 db.exec(`
