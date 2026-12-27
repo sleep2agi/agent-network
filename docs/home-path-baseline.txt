@@ -81,7 +81,6 @@ docs/troubleshooting/rm-rf-incident-2026-06-16.md	2
 server/src/uploads.test.ts	1
 tests/lib/safe-rm.sh	2
 tests/qa-222-cross-host-attachments/Dockerfile	1
-tests/test-rename-identity/lib/helpers.sh	1
 tests/test225-grok-preview-package-live/auth-evidence-diagnostic.test.mjs	1
 tests/test231-grok-socket-sandbox/run.sh	10
 tests/test231-grok-socket-sandbox/socket-path.ts	1

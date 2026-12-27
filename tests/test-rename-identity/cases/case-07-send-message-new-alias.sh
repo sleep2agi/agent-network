@@ -26,7 +26,7 @@ anet node create v1 --runtime grok-build-acp > "$ART_DIR/create.log" 2>&1
 nohup anet node start v1 > "$ART_DIR/start-v1.log" 2>&1 &
 P1=$!
 for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/start-v1.log" 2>/dev/null && break; sleep 1; done
-kill -TERM "$P1" 2>/dev/null; sleep 2
+stop_node "$P1"
 
 anet node rename v1 v2 --force > "$ART_DIR/rename.log" 2>&1
 record_check "rename succeeded" PASS "rc=$?"
@@ -63,10 +63,10 @@ else
 fi
 
 # Status check via /api/status — v2 should be visible
-STATUS=$(curl -sf -H "Authorization: Bearer $UTOK" "$HUB/api/status" 2>/dev/null | jq -c '[.sessions[]?|select(.alias=="v2")][0]|.alias' 2>/dev/null)
+STATUS=$(request /api/status "$UTOK" | jq -c '[.sessions[]?|select(.alias=="v2")][0]|.alias')
 [ "$STATUS" = '"v2"' ] && record_check "/api/status shows v2" PASS "dashboard-visible" || record_check "/api/status shows v2" FAIL "alias=$STATUS"
 
-kill -TERM "$P2" 2>/dev/null
+stop_node "$P2"
 stop_hub
 case_verdict 7 > "$ART_DIR/verdict"
 cat "$ART_DIR/verdict"

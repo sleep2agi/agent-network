@@ -20,7 +20,7 @@ NID=$(find_node_id "$WORK" n8a)
 nohup anet node start n8a > "$ART_DIR/start.log" 2>&1 &
 PA=$!
 for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/start.log" 2>/dev/null && break; sleep 1; done
-kill -TERM "$PA" 2>/dev/null; sleep 2
+stop_node "$PA"
 
 # Rename n8a → n8b
 anet node rename n8a n8b --force > "$ART_DIR/rename.log" 2>&1
@@ -33,8 +33,7 @@ start_hub "$ART_DIR/hub2.log" || { record_check "hub restart" FAIL "hub did not 
 record_check "hub restarted clean" PASS "/health 200"
 
 # Re-bootstrap (login again — admin record persists in SQLite)
-TOKEN_RESP=$(curl -sf -X POST "$HUB/api/auth/login" \
-  -H 'Content-Type: application/json' \
+TOKEN_RESP=$(request /api/auth/login "" \
   -d '{"username":"e2e-bootstrap","password":"bootstrap-pass-123"}')
 UTOK=$(echo "$TOKEN_RESP" | jq -r '.token // empty')
 [ -n "$UTOK" ] && record_check "admin survives hub restart" PASS "re-login ok" || record_check "admin survives hub restart" FAIL "no token after restart"
@@ -56,7 +55,7 @@ NONCE="C8-$(date +%s%N)"
 RESP=$(send_task_rest "n8b" "$NONCE post-hub-restart" "tester" "$UTOK")
 echo "$RESP" | grep -q '"ok":true' && record_check "send_task to n8b after restart" PASS "" || record_check "send_task to n8b" FAIL "resp=$(echo $RESP | mask | head -c 150)"
 
-kill -TERM "$PB" 2>/dev/null
+stop_node "$PB"
 stop_hub
 case_verdict 8 > "$ART_DIR/verdict"
 cat "$ART_DIR/verdict"

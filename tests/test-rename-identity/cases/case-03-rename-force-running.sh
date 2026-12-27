@@ -92,7 +92,7 @@ else
 fi
 
 # Cleanup
-for p in $(pgrep -f 'agent-node' 2>/dev/null); do kill -TERM "$p" 2>/dev/null; done
+anet node stop node-f > "$ART_DIR/stop.log" 2>&1 || exit 1
 stop_hub
 
 case_verdict 3 > "$ART_DIR/verdict"

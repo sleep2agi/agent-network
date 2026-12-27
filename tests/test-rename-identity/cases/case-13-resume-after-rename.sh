@@ -31,7 +31,7 @@ for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/start-old.log" 2>/dev
 # directly via MCP send_task with from_session=r-old
 NONCE="C13-$(date +%s%N)"
 ARGS="$(jq -nc --arg a r-old --arg t "$NONCE outbound-during-old-alias" --arg n "$NET_ID" --arg f "r-old" '{alias:$a,task:$t,from_session:$f,network_id:$n}')"
-mcp_call "send_task" "$ARGS" "$UTOK" > "$ART_DIR/outbound-old.json" 2>&1
+mcp_call "send_task" "$ARGS" "$(jq -er .token .anet/nodes/r-old/config.json)" > "$ART_DIR/outbound-old.json" 2>&1
 LOG "outbound sent from r-old: $(head -c 150 $ART_DIR/outbound-old.json | mask)"
 sleep 1
 
@@ -51,7 +51,7 @@ else
 fi
 
 # Stop, rename, restart
-kill -TERM "$P" 2>/dev/null; sleep 2
+stop_node "$P"
 anet node rename r-old r-new --force > "$ART_DIR/rename.log" 2>&1
 record_check "rename ok" PASS "rc=$?"
 
@@ -70,7 +70,7 @@ LT_RESP=$(mcp_call "list_tasks" "$ARGS_LT" "$UTOK")
 LOG "list_tasks from_node_id=$NID → $(echo $LT_RESP | mask | head -c 250)"
 echo "$LT_RESP" | grep -q "$NONCE" && record_check "list_tasks(from_node_id) finds old-alias outbound" PASS "#213 hint correct via node_id" || record_check "list_tasks(from_node_id) finds old-alias outbound" FAIL "not found in: $(echo $LT_RESP | mask | head -c 200)"
 
-kill -TERM "$P2" 2>/dev/null
+stop_node "$P2"
 stop_hub
 case_verdict 13 > "$ART_DIR/verdict"
 cat "$ART_DIR/verdict"

@@ -175,7 +175,13 @@ def main() -> int:
         return 2
 
     base = load_baseline()
-    if not base:
+    # An explicitly zero budget is valid. Missing/truncated files still fail,
+    # and adding a suite to the cleared baseline cannot silently reopen it.
+    zero = "# orphan-budget: 0" in read(BASELINE).splitlines()
+    if zero and base:
+        print("::error::孤儿基线已清零，不能重新加入豁免")
+        return 2
+    if not base and not zero:
         print(f"::error::{BASELINE} 缺失或为空 —— 没有楼层可比，拒绝通过")
         return 2
 

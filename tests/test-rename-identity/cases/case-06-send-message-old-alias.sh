@@ -33,7 +33,7 @@ OLD_NID=$(find_node_id "$WORK" old-name)
 nohup anet node start old-name > "$ART_DIR/start-old.log" 2>&1 &
 PID=$!
 for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/start-old.log" 2>/dev/null && break; sleep 1; done
-kill -TERM "$PID" 2>/dev/null; sleep 2
+stop_node "$PID"
 
 # Rename old-name → new-name
 anet node rename old-name new-name --force > "$ART_DIR/rename.log" 2>&1
@@ -76,7 +76,7 @@ else
   record_check "row landed at NEW canonical alias" FAIL "no row found for nonce — message dropped: inbox=$INBOX_HITS tasks=$TASKS_HITS"
 fi
 
-kill -TERM "$PID2" 2>/dev/null
+stop_node "$PID2"
 stop_hub
 case_verdict 6 > "$ART_DIR/verdict"
 cat "$ART_DIR/verdict"

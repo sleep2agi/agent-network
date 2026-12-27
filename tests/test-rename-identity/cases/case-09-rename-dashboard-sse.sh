@@ -22,14 +22,14 @@ P=$!
 for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/start-old.log" 2>/dev/null && break; sleep 1; done
 
 # Pre-rename: dashboard sees dash-old
-PRE=$(curl -sf -H "Authorization: Bearer $UTOK" "$HUB/api/status" | jq -c '[.sessions[]?|select(.alias=="dash-old")][0]|.alias')
+PRE=$(request /api/status "$UTOK" | jq -c '[.sessions[]?|select(.alias=="dash-old")][0]|.alias')
 [ "$PRE" = '"dash-old"' ] && record_check "pre-rename: /api/status has dash-old" PASS "" || record_check "pre-rename: /api/status has dash-old" FAIL "alias=$PRE"
 
 # Subscriber count (sse_connections in /health)
-PRE_SSE=$(curl -sf "$HUB/health" | jq -r '.sse_connections // 0')
+PRE_SSE=$(request /health | jq -r '.sse_connections // 0')
 LOG "pre-rename sse_connections=$PRE_SSE"
 
-kill -TERM "$P" 2>/dev/null; sleep 2
+stop_node "$P"
 anet node rename dash-old dash-new --force > "$ART_DIR/rename.log" 2>&1
 record_check "rename ok" PASS "rc=$?"
 
@@ -39,18 +39,18 @@ P2=$!
 for i in $(seq 1 30); do grep -q 'SSE connected' "$ART_DIR/start-new.log" 2>/dev/null && break; sleep 1; done
 
 # Post-rename: /api/status reflects NEW alias immediately
-POST=$(curl -sf -H "Authorization: Bearer $UTOK" "$HUB/api/status" | jq -c '[.sessions[]?|select(.alias=="dash-new")][0]|.alias')
+POST=$(request /api/status "$UTOK" | jq -c '[.sessions[]?|select(.alias=="dash-new")][0]|.alias')
 [ "$POST" = '"dash-new"' ] && record_check "post-rename: /api/status has dash-new" PASS "" || record_check "post-rename: /api/status has dash-new" FAIL "alias=$POST"
 
 # OLD alias should NOT be visible as a separate session
-STALE=$(curl -sf -H "Authorization: Bearer $UTOK" "$HUB/api/status" | jq -c '[.sessions[]?|select(.alias=="dash-old")]|length')
+STALE=$(request /api/status "$UTOK" | jq -c '[.sessions[]?|select(.alias=="dash-old")]|length')
 [ "$STALE" = "0" ] && record_check "old alias dash-old NOT in /api/status" PASS "no ghost" || record_check "old alias dash-old NOT in /api/status" FAIL "stale ghost session count=$STALE"
 
 # SSE Map should be rebuilt — sse_connections >= 1 (the dash-new client)
-POST_SSE=$(curl -sf "$HUB/health" | jq -r '.sse_connections // 0')
+POST_SSE=$(request /health | jq -r '.sse_connections // 0')
 LOG "post-rename sse_connections=$POST_SSE (was $PRE_SSE)"
 
-kill -TERM "$P2" 2>/dev/null
+stop_node "$P2"
 stop_hub
 case_verdict 9 > "$ART_DIR/verdict"
 cat "$ART_DIR/verdict"
