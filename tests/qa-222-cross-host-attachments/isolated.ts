@@ -1,12 +1,22 @@
-// #1205. Only run with run-isolated.sh. All users and credentials live in
+// #1205. Run with run-isolated.sh or native.ts. All users and credentials live in
 // the throwaway Hub. Never print response bodies or credentialed requests.
+import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createDeliveryAckTracker, deliveryAckKey } from "../../agent-node/src/runtime/inbox-ack";
 import { resolveAttachmentToLocalPath, type AttachmentDescriptor } from "../../agent-node/src/runtime/fetch-attachment";
 
-const hub = "http://isolated-hub:9238";
-const cacheDir = "/tmp/node-cache";
+const port = process.env.QA222_LOCAL_PORT;
+if (port && !/^[1-9][0-9]{0,4}$/.test(port)) throw new Error("Invalid test port");
+const hub = port ? `http://127.0.0.1:${port}` : "http://isolated-hub:9238";
+const scratch = port ? process.cwd() : "/tmp";
+const cacheDir = join(scratch, "node-cache");
+function checkPrivateFile(path: string) {
+  const stat = statSync(path);
+  check(stat.isFile(), "missing regular file");
+  // Windows grants access through ACLs, not POSIX mode bits.
+  if (process.platform !== "win32") check((stat.mode & 0o777) === 0o600, "file permissions");
+}
 let stage = "start";
 function check(condition: unknown, label: string): asserts condition {
   if (!condition) throw new Error(label);
@@ -45,7 +55,7 @@ async function mcp(auth: string, name: string, args: Record<string, unknown>) {
 }
 
 const alias = "remote1205";
-const persistPath = "/tmp/pending-acks.json";
+const persistPath = join(scratch, "pending-acks.json");
 type Receipt = { auth: string; network: string; task: string };
 
 async function pending(receipt: Receipt) {
@@ -109,7 +119,7 @@ async function register(username: string, nodeAlias = username) {
   return { user: user.token as string, auth: node.token as string, network: network as string };
 }
 async function run() {
-  check(!existsSync("/tmp/hub-only"), "shared uploads");
+  if (!port) check(!existsSync("/tmp/hub-only"), "shared uploads");
   const sender = await register("owner1205", alias);
   await mcp(sender.auth, "report_status", { alias, node_id: alias, resume_id: "remote-session", status: "idle" });
   const stranger = await register("other1205");
@@ -136,7 +146,7 @@ async function run() {
     const { result, probes, downloads } = await readFile(input, true);
     check(result.ok && !result.cached && probes === 2 && downloads === 2, "retry count");
     const local = result.localPath;
-    check((statSync(local).mode & 0o777) === 0o600, "file permissions");
+    checkPrivateFile(local);
     check(readFileSync(local).equals(bytes), "byte comparison");
     stage = name + " cache after reader restart";
     // A fresh process receives the session on stdin only, never on argv.
@@ -162,7 +172,8 @@ async function run() {
       await tracker.acknowledge(key, async () => { throw lost; });
       throw new Error("ACK did not fail");
     } catch (error) { if (error !== lost) throw error; }
-    check(tracker.needsAck(key) && (statSync(persistPath).mode & 0o777) === 0o600, "ACK persistence");
+    check(tracker.needsAck(key), "ACK persistence");
+    checkPrivateFile(persistPath);
     const worker = Bun.spawn([process.execPath, import.meta.path, "ack"], {
       stdin: new Blob([JSON.stringify(receipt)]), stdout: "ignore", stderr: "ignore",
     });
@@ -172,12 +183,12 @@ async function run() {
     await mcp(sender.auth, "send_reply", { in_reply_to: receipt.task, text: "Verified " + name });
     const detail = await mcp(sender.user, "get_task", { task_id: receipt.task });
     check(detail.task.status === "replied" && detail.task.result === "Verified " + name, "sender receipt");
-    console.log("PASS", name, "exact bytes, 0600, one retry, authorized restart, foreign denial, digest mismatch, ACK-only recovery");
+    console.log("PASS", name, "exact bytes, one retry, authorized restart, foreign denial, digest mismatch, ACK-only recovery");
   }
   stage = "cache cleanup";
   check(readdirSync(cacheDir).length === fixtures.length, "unexpected copies");
   check(!readdirSync(cacheDir).some(p => p.includes(".tmp-")), "partial files");
-  console.log("PASS", "three private objects, no partial downloads");
+  console.log("PASS", "three cache objects, no partial downloads");
 }
 try {
   if (process.argv[2] === "again") console.log(JSON.stringify(await readFile(await Bun.stdin.json(), false)));

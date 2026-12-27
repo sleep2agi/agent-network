@@ -56,3 +56,14 @@ the receipt to the Hub. The test checks that the row disappears from the
 pending inbox and that the sender can read the final reply. The process
 exercises the resolver and ACK tracker directly. Desktop UI, a real network
 outage, the full daemon and a vendor model turn need separate tests.
+
+### Native filesystem check
+
+With server and node dependencies installed, run
+`bun tests/qa-222-cross-host-attachments/native.ts` from the repository root.
+The existing native SDK job also runs this on Windows and macOS. A temporary
+loopback Hub and a separate receiver process use independent directories.
+The receiver uses a path with spaces and non-ASCII characters, checks the
+exact bytes, then restarts for cache reuse and ACK recovery. POSIX platforms
+also check mode 0600. Windows ACLs and the desktop UI are outside this test.
+Use the two-container run above for filesystem isolation across hosts.
