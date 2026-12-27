@@ -273,7 +273,10 @@ export async function resolveAttachmentToLocalPath(
   return { ok: false, code: "no_file_id_no_path", error: "attachment has neither file_id nor path" };
 }
 
-/** Internal — prefer direct external storage via /api/files/<id>/direct, fall back to /api/files/<id>. */
+type VerifiedObject = { size: number; sha256: string };
+
+/** Retry an interrupted read once, only after the first attempt has cleaned
+ * up its writer and temporary file. Never replay the task or a signed URL. */
 async function resolveHubAttachment(
   attachment: AttachmentDescriptor,
   fileId: string,
@@ -281,6 +284,23 @@ async function resolveHubAttachment(
   fetchFn: typeof fetch,
   maxBytes: number,
 ): Promise<ResolveResult> {
+  const first = await downloadHubAttachment(attachment, fileId, deps, fetchFn, maxBytes);
+  if (!("interrupted" in first)) return first;
+  const second = await downloadHubAttachment(attachment, fileId, deps, fetchFn, maxBytes, first.interrupted);
+  if (!("interrupted" in second)) return second;
+  return { ok: false, code: "fetch_failed", error: "attachment stream interrupted twice" };
+}
+
+/** Prefer direct storage on the first attempt. A retry probes for fresh
+ * authorization and uses the Hub proxy instead of a broken storage stream. */
+async function downloadHubAttachment(
+  attachment: AttachmentDescriptor,
+  fileId: string,
+  deps: ResolveAttachmentDeps,
+  fetchFn: typeof fetch,
+  maxBytes: number,
+  retry?: VerifiedObject,
+): Promise<ResolveResult | { interrupted: VerifiedObject }> {
   let base: URL;
   try {
     base = new URL(deps.hubUrl);
@@ -303,6 +323,7 @@ async function resolveHubAttachment(
     return { ok: false, code: "auth_failed", error: `hub refused fetch: HTTP ${probe.status}` };
   }
   if (probe.kind === "invalid_metadata") return mismatch;
+  if (retry && (probe.size !== retry.size || probe.sha256 !== retry.sha256)) return mismatch;
   const sha256 = probe.sha256 ?? attachment.sha256?.toLowerCase();
   const size = probe.size ?? attachment.size;
   if ((attachment.size !== undefined && size !== attachment.size)
@@ -327,7 +348,7 @@ async function resolveHubAttachment(
   }
 
   let res: Response | null = null;
-  if (probe.kind === "direct") {
+  if (!retry && probe.kind === "direct") {
     const directCandidates = probe.fallbackUrl ? [probe.url, probe.fallbackUrl] : [probe.url];
     for (const targetUrl of directCandidates) {
       try {
@@ -409,7 +430,17 @@ async function resolveHubAttachment(
     created = true;
     try {
       for (;;) {
-        const { done, value } = await reader.read();
+        let chunk: ReadableStreamReadResult<Uint8Array>;
+        try {
+          chunk = await reader.read();
+        } catch {
+          // A descriptor alone is not proof of which object the Hub authorized.
+          if (probe.size !== undefined && probe.sha256) {
+            return { interrupted: { size: probe.size, sha256: probe.sha256 } };
+          }
+          return { ok: false, code: "fetch_failed", error: "attachment stream interrupted" };
+        }
+        const { done, value } = chunk;
         if (done) break;
         bytes += value.byteLength;
         if (bytes > maxBytes) {
@@ -433,7 +464,7 @@ async function resolveHubAttachment(
     }
     return { ok: true, localPath, cached: false, bytes, source: "hub" };
   } catch {
-    return { ok: false, code: "fetch_failed", error: "attachment stream or cache write failed" };
+    return { ok: false, code: "write_failed", error: "attachment cache write failed" };
   } finally {
     if (!published) {
       try { await reader.cancel(); } catch { /* failed stream */ }

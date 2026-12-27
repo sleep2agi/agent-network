@@ -10,7 +10,7 @@ RUN cd server && bun install --frozen-lockfile --ignore-scripts
 COPY server/src ./server/src
 COPY agent-node/src ./agent-node/src
 COPY tests/lib/safe-rm.sh ./tests/lib/
-COPY tests/qa-222-cross-host-attachments/run.sh ./tests/qa-222-cross-host-attachments/
+COPY tests/qa-222-cross-host-attachments/run.sh tests/qa-222-cross-host-attachments/isolated.ts ./tests/qa-222-cross-host-attachments/
 ARG SOURCE_COMMIT
 ARG RUNSH_BLOB
 ENV SOURCE_COMMIT=$SOURCE_COMMIT RUNSH_BLOB=$RUNSH_BLOB

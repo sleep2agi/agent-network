@@ -34,3 +34,25 @@ build needs access to Debian packages and the locked server dependencies.
 This suite covers the Hub and agent HTTP boundary inside one container.
 Desktop packaging, Windows filesystem behavior and physical cross-host
 delivery need separate acceptance tests.
+
+## Two isolated Linux containers
+
+Use the image built above from the same checkout. From the repository root,
+run `bash tests/qa-222-cross-host-attachments/run-isolated.sh qa-222:local`
+with Docker access. The script creates a private internal network, starts the
+Hub without published ports and runs a non-root client with its own temporary
+filesystem. It removes both the Hub and the network on exit.
+
+A user uploads text, a PNG and extensionless text through the HTTP API and
+dispatches them to a registered node through MCP. The client reads the
+descriptors from the real inbox, injects a read error after the first chunk,
+verifies one fresh probe and one full retry, then compares bytes and permissions.
+A fresh reader must reauthorize and reuse one cached copy. A different network
+and a conflicting digest must fail.
+
+The fixture drops the first ACK before transport. A new process loads the
+production ACK tracker, verifies that the pending row is ACK-only and sends
+the receipt to the Hub. The test checks that the row disappears from the
+pending inbox and that the sender can read the final reply. The process
+exercises the resolver and ACK tracker directly. Desktop UI, a real network
+outage, the full daemon and a vendor model turn need separate tests.
