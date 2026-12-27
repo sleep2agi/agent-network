@@ -117,8 +117,13 @@ test("production CLI adapter + real Hub and WS: owned steer once, immutable cons
   const cli=readFileSync(new URL("../../agent-node/src/cli.ts",import.meta.url),"utf8");
   const start=cli.indexOf("function codexOwnedFollowUpAdapter()"),end=cli.indexOf("async function recoverCodexTurnReceipts()",start);
   expect(start).toBeGreaterThan(0);expect(end).toBeGreaterThan(start);
+  // Compile the same cleanup as the CLI. Only the final queue write is injected.
+  const clearStart=cli.indexOf("function clearRecordedReply(");
+  const clearEnd=cli.indexOf("async function drainPendingReplies(",clearStart);
+  expect(clearStart).toBeGreaterThan(0);expect(clearEnd).toBeGreaterThan(clearStart);
+  const cleanup=cli.slice(clearStart,clearEnd);
   const factory=new Function("turnReceiptLedger","queuedInboxRowByTask","followUpInputHash","randomBytes","codexFollowUpHubState","clearPendingReply",
-    new Bun.Transpiler({loader:"ts"}).transformSync(cli.slice(start,end))+";return codexOwnedFollowUpAdapter;")(
+    new Bun.Transpiler({loader:"ts"}).transformSync(cleanup+cli.slice(start,end))+";return codexOwnedFollowUpAdapter;")(
       ledger,new Map([[follow,follow]]),followUpInputHash,randomBytes,
       async(entry:any)=>decideFollowUpHubState(entry,await call(node.get_task,{task_id:entry.taskId}),`id_${NODE}`),()=>{});
   const history:any[]=[],starts:any[]=[],steers:any[]=[];let socket:any;

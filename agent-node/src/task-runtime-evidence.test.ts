@@ -129,7 +129,8 @@ describe("agent-node inbox wiring", () => {
 
     expect(branch).toContain("const logicalTaskId = logicalTaskIdFromInbox(msg)");
     expect(branchN).toContain(norm("processTask( runtimeContent, from, logicalTaskId,"));
-    expect(branch).toContain("deliverReplyReliably(from, replyBody, logicalTaskId, failed, queueInboxId)");
+    expect(branch).toContain("deliverReplyReliably(from, replyBody, logicalTaskId, failed, queueInboxId, replyAckInboxId(msg, failed))");
+    expect(branch).toContain('if (delivery === "stale") return;');
     expect(branch).toContain("ackMessage(msg.id)");
     expect(branchN).not.toContain(norm("processTask( runtimeContent, from, msg.id,"));
   });

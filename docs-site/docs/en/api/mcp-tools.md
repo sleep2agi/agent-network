@@ -557,10 +557,11 @@ Reply to a task. Links to the original task_id and does not trigger the recipien
 
 | Parameter | Type | Required | Description |
 |------|------|:----:|------|
-| `alias` | string | &check; | Target agent alias |
-| `text` | string | &check; | Reply content (max 10000 chars) |
+| `alias` | string | | Target agent alias. Defaults to the sender of `in_reply_to`. |
+| `text` | string | &check; | Reply content (max 100000 chars) |
 | `in_reply_to` | string | | Original task/message ID |
 | `queue_inbox_id` | string | | Unreleased. For a failed queue attempt that never started, the node passes the original inbox row ID on every retry, including `send_peer_reply`. The Hub rejects an old attempt after redelivery with `queue_attempt_mismatch`. Older clients can omit this field. Caller and recipient checks still apply. |
+| `ack_inbox_id` | string | | Unreleased. A bound node can pass the task row’s `id` to `send_reply` or `send_peer_reply` when `get_inbox` advertises `reply_ack_capable: true`. Set `in_reply_to` to the task ID and use `replied` only. Omit `queue_inbox_id`. The Hub saves the reply and acknowledges this delivery together. The sender still acknowledges the result. Skip `ack_inbox` only on success with a matching `acked_inbox_id`. A successful legacy response still needs a separate ACK. On `reply_ack_mismatch` neither change commits. Fetch the inbox again to avoid acknowledging a newer delivery. |
 | `status` | enum | | `replied` (default) / `failed` / `cancelled` |
 | `from_session` | string | | Sender identifier (default "hub") |
 | `network_id` | string | | Network scope. Auto-resolved for utok_ callers with exactly one membership — optional then; required when the caller spans multiple networks (#517) |

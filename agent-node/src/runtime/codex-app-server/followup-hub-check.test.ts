@@ -33,7 +33,12 @@ async function recovery(ledger:TurnReceiptLedger,response:unknown) {
   const begin=cli.indexOf("async function recoverCodexTurnReceipts():");
   const end=cli.indexOf("let sideThreadNodeRuntime:",begin);
   expect(begin).toBeGreaterThan(0);expect(end).toBeGreaterThan(begin);
-  const script=new Bun.Transpiler({loader:"ts"}).transformSync(cli.slice(begin,end));
+  // Compile the same cleanup as the CLI. Only the final queue write is injected.
+  const clearStart=cli.indexOf("function clearRecordedReply(");
+  const clearEnd=cli.indexOf("async function drainPendingReplies(",clearStart);
+  expect(clearStart).toBeGreaterThan(0);expect(clearEnd).toBeGreaterThan(clearStart);
+  const cleanup=cli.slice(clearStart,clearEnd);
+  const script=new Bun.Transpiler({loader:"ts"}).transformSync(cleanup+cli.slice(begin,end));
   const inspections:any[]=[],deliveries:any[]=[],cleared:any[]=[],warnings:string[]=[];
   let opens=0;
   const seams={turnReceiptLedger:ledger,codexReceiptRecoveryInFlight:null,
@@ -55,7 +60,7 @@ async function recovery(ledger:TurnReceiptLedger,response:unknown) {
 test("production recovery settles explicit Hub reply/cancel without model history or duplicate delivery",async()=>{
   for(const status of ["replied","failed","cancelled","expired"]) {
     const ledger=setup();const r=await recovery(ledger,payload(status));
-    expect(r).toEqual({inspections:[],deliveries:[],cleared:[["admin","follow"]],opens:0,warnings:[]});expect(ledger.load()).toEqual([]);
+    expect(r).toEqual({inspections:[],deliveries:[],cleared:[["admin","follow"],["admin","follow",undefined,"inbox-follow"]],opens:0,warnings:[]});expect(ledger.load()).toEqual([]);
   }
 });
 test("production recovery retains unknown Hub identity/outage without inspecting or replying",async()=>{

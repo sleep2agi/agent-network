@@ -441,6 +441,35 @@ describe("PendingReplyQueue.drain", () => {
     }
   });
 
+  test("#3799 an old delivery cannot overwrite or suppress its replacement after restart", async () => {
+    const dir = freshDir();
+    try {
+      const file = join(dir, "pending.json");
+      const queue = new PendingReplyQueue(file);
+      const old = { to: "peer", taskId: "same", text: "old", failed: false, queuedAt: 1, ackInboxId: "same" };
+      const fresh = { ...old, ackInboxId: "retry", text: "new", queuedAt: 2 };
+      queue.persist(old);
+      queue.persist(fresh);
+      const restarted = new PendingReplyQueue(file);
+      expect(restarted.load().map(p => p.ackInboxId)).toEqual(["same", "retry"]);
+      restarted.clear(fresh.to, fresh.taskId, undefined, fresh.ackInboxId);
+      expect(restarted.load().map(p => p.ackInboxId)).toEqual(["same"]);
+      restarted.persist(fresh);
+      const sent: string[] = [];
+      await restarted.drain(async p => {
+        if (p.ackInboxId === old.ackInboxId) {
+          throw new CommHubError("stale", { appLevel: true, code: "reply_ack_mismatch" });
+        }
+        sent.push(p.text);
+      });
+      expect(restarted.getRecentSettledOutcome(old)).toBe("stale");
+      expect(restarted.getRecentSettledOutcome(fresh)).toBe("delivered");
+      expect(sent).toEqual(["new"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("delivers every entry on success and persists an empty queue", async () => {
     const dir = freshDir();
     try {

@@ -193,6 +193,8 @@ export type PendingReply = {
   queuedAt: number;
   /** Only for unstarted queue receipts. An idle retry can reuse the logical task ID. */
   queueInboxId?: string;
+  /** Optional exact task delivery to ACK atomically on a successful reply. */
+  ackInboxId?: string;
   lastTryAt?: number;
   lastError?: string;
   attempts: number;
@@ -200,7 +202,12 @@ export type PendingReply = {
   attachments?: ReplyAttachment[];
 };
 
-type ReplyKey = Pick<PendingReply, "to" | "taskId" | "text" | "queueInboxId">;
+type ReplyKey = Pick<PendingReply, "to" | "taskId" | "text" | "queueInboxId" | "ackInboxId">;
+export type SettledReply = "delivered" | "rejected" | "stale";
+
+export function rejectedReplyOutcome(entry: ReplyKey, error: CommHubError): "stale" | "rejected" {
+  return entry.ackInboxId && error.code === "reply_ack_mismatch" ? "stale" : "rejected";
+}
 
 export interface PendingReplyQueueOptions extends CredentialRedactionOptions {
   /** Reuse the process-wide log/persistence redactor when one already exists. */
@@ -231,8 +238,8 @@ export function quickHash(s: string): string {
 
 /**
  * Disk-backed FIFO-ish queue of pending replies. Each entry is keyed by
- * `(to, taskId)` plus the inbox ID for unstarted queue receipts; persisting an entry that matches an existing key
- * overwrites it (preserving the original attempt counter).
+ * `(to, taskId)` plus the delivery ID for queue failures and bound retries.
+ * Replacing the same delivery preserves its attempt counter.
  *
  * All methods are synchronous because the queue lives next to the node's
  * config.json and the I/O is tiny.
@@ -241,7 +248,7 @@ export class PendingReplyQueue {
   private readonly redactor: CredentialRedactor;
   private readonly inFlightLocks = new Map<string, Promise<void>>();
   /** Recently delivered/dropped delivery keys (bounded LRU with TTL) so reverse-order lock waiters never double-send. */
-  private readonly settledKeys = new Map<string, { outcome: "delivered" | "rejected"; at: number }>();
+  private readonly settledKeys = new Map<string, { outcome: SettledReply; at: number }>();
 
   constructor(
     private readonly filePath: string,
@@ -262,13 +269,13 @@ export class PendingReplyQueue {
     }
   }
 
-  markSettled(target: ReplyKey, outcome: "delivered" | "rejected"): void {
+  markSettled(target: ReplyKey, outcome: SettledReply): void {
     const now = Date.now();
     this.pruneSettled(now);
     this.settledKeys.set(keyFor(target), { outcome, at: now });
   }
 
-  getRecentSettledOutcome(target: ReplyKey): "delivered" | "rejected" | null {
+  getRecentSettledOutcome(target: ReplyKey): SettledReply | null {
     const now = Date.now();
     const rec = this.settledKeys.get(keyFor(target));
     if (!rec) return null;
@@ -400,10 +407,10 @@ export class PendingReplyQueue {
   }
 
   /** Remove only this delivery. No-op if not found. */
-  clear(to: string, taskId?: string, queueInboxId?: string): void {
+  clear(to: string, taskId?: string, queueInboxId?: string, ackInboxId?: string): void {
     if (!taskId) return;
     const items = this.load();
-    const key = keyFor({ to, taskId, queueInboxId, text: "" });
+    const key = keyFor({ to, taskId, queueInboxId, ackInboxId, text: "" });
     const next = items.filter((p) => keyFor(p) !== key);
     if (next.length !== items.length) this.save(next);
   }
@@ -456,12 +463,14 @@ export class PendingReplyQueue {
         }
 
         let outcome: "delivered" | "dropped" | "requeued";
+        let rejected: "stale" | "rejected" = "rejected";
         let lastError: string | undefined;
         try {
           await attempt(fresh);
           outcome = "delivered";
         } catch (e: any) {
           if (e instanceof CommHubError && e.appLevel) {
+            rejected = rejectedReplyOutcome(fresh, e);
             outcome = "dropped";
           } else {
             outcome = "requeued";
@@ -482,7 +491,7 @@ export class PendingReplyQueue {
           }
         } else if (outcome === "dropped") {
           dropped++;
-          this.markSettled(fresh, "rejected");
+          this.markSettled(fresh, rejected);
           if (idx >= 0 && latest[idx].queuedAt === fresh.queuedAt) {
             latest.splice(idx, 1);
             this.save(latest);
@@ -513,5 +522,9 @@ export class PendingReplyQueue {
 
 function keyFor(p: ReplyKey): string {
   if (p.taskId && p.queueInboxId) return JSON.stringify(["queue", p.to, p.taskId, p.queueInboxId]);
+  // Preserve the existing key for a first attempt and its legacy recovery copy.
+  if (p.taskId && p.ackInboxId && p.ackInboxId !== p.taskId) {
+    return JSON.stringify(["reply", p.to, p.taskId, p.ackInboxId]);
+  }
   return p.taskId ? `${p.to}|task:${p.taskId}` : `${p.to}|sha:${quickHash(p.text)}`;
 }

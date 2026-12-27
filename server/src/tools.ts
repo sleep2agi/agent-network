@@ -2180,14 +2180,28 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const INBOX_FRONT_SORT_SQL = "CASE WHEN front_rank IS NOT NULL THEN -front_rank ELSE 0 END";
       const INBOX_PRIORITY_RANK_SQL = "CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END";
       const INBOX_FIFO_COL = "rowid";
+      // Imported tasks can have a bound inbox but no bound task. They must
+      // keep the two-call path even when the receiving node supports both.
+      const deliveryNodeSql = callerTokenIsNetwork && recipientNodeId && enforceNetworkId
+        ? `CASE WHEN inbox.type = 'task' AND EXISTS (
+              SELECT 1 FROM tasks t WHERE t.task_id = COALESCE(inbox.task_id, inbox.id)
+                AND t.network_id = inbox.network_id AND t.to_node_id = inbox.node_id
+            ) AND (inbox.id = COALESCE(inbox.task_id, inbox.id) OR EXISTS (
+              SELECT 1 FROM task_queue_receipts q WHERE q.task_id = inbox.task_id AND q.inbox_id = inbox.id
+            )) THEN inbox.node_id END`
+        : "NULL";
       const mapInboxRow = (row: any) => {
-        const { late, _front_rank, _type_rank, _priority_rank, _fifo_id, ...rest } = row;
+        const { late, _front_rank, _type_rank, _priority_rank, _fifo_id, _delivery_node_id, ...rest } = row;
         const isLate = late === 1 || late === true;
         const meta = parseMetaJson(row.meta_json);
         const content = row.type === "task" && typeof rest.content === "string"
           ? formatVoiceCallInboxContent(rest.content, meta)
           : rest.content;
-        return { ...rest, content, ...(isLate ? { late: true } : {}), meta };
+        // Only the bound worker may opt into confirming its own task on reply.
+        const canAck = callerTokenIsNetwork && recipientNodeId && _delivery_node_id === recipientNodeId
+          && row.type === "task" && !isLate;
+        return { ...rest, content, ...(isLate ? { late: true } : {}), meta,
+          ...(canAck ? { reply_ack_capable: true } : {}) };
       };
 
       if (hasMessageId) {
@@ -2198,7 +2212,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           };
         }
         const directParams: any[] = [];
-        let directSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
+        let directSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json, ${deliveryNodeSql} AS _delivery_node_id,
            CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
            CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
            ${appendInboxRecipientWhere("FROM inbox WHERE", directParams, alias, historicalAliases, recipientNodeId, recipient.principal)} AND acked = 0`;
@@ -2229,7 +2243,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         let rows: any[] = [];
         if (humanPage.selected.length > 0) {
           const rowsParams: any[] = [];
-          let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
+          let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json, ${deliveryNodeSql} AS _delivery_node_id,
              CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
              CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
              ${appendInboxRecipientWhere("FROM inbox WHERE", rowsParams, alias, historicalAliases, recipientNodeId, recipient.principal)} AND acked = 0`;
@@ -2269,7 +2283,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
 
       const rowsParams: any[] = [];
-      let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
+      let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json, ${deliveryNodeSql} AS _delivery_node_id,
          CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
          CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id,
          front_rank AS _front_rank,
@@ -3320,6 +3334,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
   const replyToolSchema = {
       // Optional delivery binding for retries of unstarted queue failures, never user metadata.
       queue_inbox_id: z.string().min(1).max(200).optional(),
+      ack_inbox_id: z.string().min(1).max(200).optional().describe("Opt-in task row ID on success"),
       // #1085 — alias is OPTIONAL: when omitted (or empty) and `in_reply_to`
       // is set, the hub derives the target from the original task's
       // `from_name` (it already SELECTs that task by in_reply_to below).
@@ -3328,22 +3343,22 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // it always sent alias=undefined → -32602 "expected string, received
       // undefined at alias". The target was already knowable from the task,
       // so requiring the caller to pass it was a redundant-param trap.
-      alias: z.string().min(1).max(200).optional().describe("Target alias — optional; defaults to in_reply_to's sender"),
-      text: z.string().min(1).max(100_000).describe("Reply content"),
+      alias: z.string().min(1).max(200).optional().describe("Defaults to original sender"),
+      text: z.string().min(1).max(100_000),
       in_reply_to: z.string().max(200).optional().describe("Original task/message ID"),
-      status: z.enum(["replied", "failed", "cancelled"]).optional().default("replied").describe("Task outcome"),
+      status: z.enum(["replied", "failed", "cancelled"]).optional().default("replied"),
       from_session: z.string().max(200).optional(),
-      network_id: z.string().max(200).optional().describe("Network; auto-resolved for single-network user tokens"),
+      network_id: z.string().max(200).optional().describe("Inferred for single-network users"),
       // #507 — top-level attachments (parity with REST /api/task L506). MCP Zod
       // otherwise silently strips unknown fields, so a caller passing
       // `attachments` before this schema entry existed would see `ok:true`
       // and never learn the attachments were dropped. Validated by
       // validateAttachments (uploads.ts) — the same helper the REST path uses.
-      attachments: z.any().optional().describe("Attachments, like send_task's: [{type:'file', file_id, name?, mime?, size?}]."),
+      attachments: z.any().optional().describe("[{type:'file',file_id,name?,mime?,size?}]"),
       // #507 — optional structured metadata (parity with send_task L837). If
       // both `attachments` (top-level) and `meta.attachments` are supplied,
       // top-level wins (same rule as REST /api/task L2101).
-      meta: z.any().optional().describe("Optional structured reply metadata, e.g. { attachments: [...] }."),
+      meta: z.any().optional(),
       // Exact late-receipt identity. Keep the tools/list schema terse (#476
       // byte ceiling): the 1..200 length bound is enforced in handleReply,
       // not advertised; the full contract lives in the task API docs.
@@ -3358,6 +3373,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // 下面会在「恰好一条在手的任务」时把它推断出来。
       let in_reply_to = inReplyToArg as string | undefined;
       const queueInboxId: string | undefined = args.queue_inbox_id;
+      const ackInboxId: string | undefined = args.ack_inbox_id;
+      if (ackInboxId && (!inReplyToArg || queueInboxId || replyStatus !== "replied")) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "reply_ack_mismatch" }) }] };
+      }
       // The task and caller have to be authorized before reading its queue state.
       // Retry/reassign and idle redelivery replace this row in their transaction.
       const staleQueueReply = (taskId: string) => queueInboxId !== undefined && replyStatus === "failed"
@@ -3627,7 +3646,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           const taskParams: any[] = [in_reply_to];
           let taskSql = "SELECT status, from_node_id, from_name, to_name, to_node_id, network_id FROM tasks WHERE task_id = ?1";
           taskSql = addScope(taskSql, taskParams, effectiveNetId);
-          if (queueInboxId && db.dialect === "postgres") taskSql += " FOR UPDATE";
+          if ((queueInboxId || ackInboxId) && db.dialect === "postgres") taskSql += " FOR UPDATE";
           taskBefore = db.get<ReplyTask>(taskSql, ...taskParams) ?? null;
           if (!taskBefore) return { ok: false as const, error: "reply_task_not_found" as const };
           if (!["created", "delivered", "acked", "running"].includes(taskBefore.status)) {
@@ -3728,6 +3747,25 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           }
         }
 
+        // #3799: bind the ACK to a single incoming delivery. Never consume the result
+        // row addressed to the sender. The insert and terminal CAS below roll this
+        // back too if either fails. Old callers continue to use ack_inbox separately.
+        if (ackInboxId) {
+          const mismatch = { ok: false as const, error: "reply_ack_mismatch" as const };
+          if (!callerTokenIsNetwork || !callerBoundNodeId || !enforceNetworkId
+              || taskBefore?.network_id !== enforceNetworkId || taskBefore.to_node_id !== callerBoundNodeId) {
+            return mismatch;
+          }
+          const acked = db.run(
+            `UPDATE inbox SET acked = 1
+              WHERE id = ?1 AND type = 'task' AND COALESCE(task_id, id) = ?2
+                AND network_id = ?3 AND node_id = ?4
+                AND NOT EXISTS (SELECT 1 FROM task_queue_receipts WHERE task_id = ?2 AND inbox_id <> ?1)`,
+            [ackInboxId, in_reply_to, enforceNetworkId, callerBoundNodeId],
+          );
+          if (!acked.changes) return mismatch;
+        }
+
         // #507 — write meta_json on inbox insert (parity with send_task L952).
         // Prior to this the attachments field on a send_reply call was
         // silently stripped by MCP Zod, leaving `ok:true` with no persisted
@@ -3826,6 +3864,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const messages: Record<string, string> = {
           reply_task_not_found: `cannot apply reply: task not found (${in_reply_to})`,
           queue_attempt_mismatch: "cannot apply reply: a newer queue delivery owns this task",
+          reply_ack_mismatch: "cannot confirm this task delivery with this reply",
           reply_task_terminal: `cannot apply reply: task is already terminal (${taskStatus})`,
           peer_reply_node_token_required: "atomic peer reply requires a node token",
           peer_reply_unsupported: "recipient or caller does not support atomic peer replies",
@@ -3941,6 +3980,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           text: JSON.stringify({
             ok: true,
             message_id: id,
+            ...(ackInboxId && replyLogged ? { acked_inbox_id: ackInboxId } : {}),
             ...("workOutcome" in replyOutcome ? { scheduled_work_outcome: replyOutcome.workOutcome } : {}),
             session_status: session?.status ?? "unknown",
             // B 止血（口径 ①）：这条回复就是「该 alias 有产出」的证据，窗口内的 acked 记录标成已投递。

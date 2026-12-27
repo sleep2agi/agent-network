@@ -445,7 +445,7 @@ describe("test224 durable text boundaries", () => {
     expect(source).toMatch(/const target = isLiveMultiSessionStudioActive\(\)\s*\? sessionTarget\(redactedTask\.text,/);
     expect(source).toContain("const runtimeTask = target?.text ?? redactedTask.text;");
     expect(source).toMatch(/const safeBody = GROK_EXECUTION_MODE === "cli"[\s\S]*?persistenceRedactor\.redactText\(body\)\.text/);
-    expect(source).toContain("await sendReply(target, safeBody, taskId, failed, queueInboxId);");
+    expect(source).toContain("await sendReply(target, safeBody, taskId, failed, queueInboxId, ackInboxId);");
     expect(source).toMatch(/if \(GROK_EXECUTION_MODE === "cli"\) \{\s*replyText = persistenceRedactor\.redactText\(replyText\)\.text;/);
     expect(source).toMatch(/new GoalStore\(GOALS_PATH, GROK_EXECUTION_MODE === "cli"[\s\S]*?redactor: persistenceRedactorHandle/);
     expect(source).toContain("preparePrivateLogDirectory(LOG_DIR, persistenceRedactorHandle)");

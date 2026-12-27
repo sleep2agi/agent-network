@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createDeliveryAckTracker, deliveryAckKey, isBenignAckRejection } from "./inbox-ack";
+import { createDeliveryAckTracker, deliveryAckKey, isBenignAckRejection, replyAckInboxId, replyConfirmedAck } from "./inbox-ack";
 
 const tempDirs: string[] = [];
 function makePersistPath(name = "pending-inbox-acks.json"): string {
@@ -247,5 +247,26 @@ describe("persisted delivery ACK ledger across process restarts (#6485)", () => 
     expect(instance2.needsAck("1")).toBe(true);
     expect(instance2.needsAck("256")).toBe(true);
     expect(JSON.parse(readFileSync(boundedPath, "utf8"))).toHaveLength(256);
+  });
+});
+
+describe("acknowledge the worker delivery with a successful reply (#3799)", () => {
+  const row = { id: "retry-2", type: "task", task_id: "logical", reply_ack_capable: true };
+  it("only opts in on a capable task, never a peer result or failure", () => {
+    expect(replyAckInboxId(row, false)).toBe("retry-2");
+    expect(replyAckInboxId(row, true)).toBeUndefined();
+    for (const change of [{ id: "" }, { type: "reply" }, { type: "broadcast" },
+      { reply_ack_capable: undefined }, { reply_ack_capable: "true" }]) {
+      expect(replyAckInboxId({ ...row, ...change }, false)).toBeUndefined();
+    }
+  });
+  it("requires the exact Hub confirmation to skip the separate acknowledgement", () => {
+    const ok = { ok: true, acked_inbox_id: row.id };
+    expect(replyConfirmedAck(row.id, ok)).toBe(true);
+    expect(replyConfirmedAck(undefined, ok)).toBe(false);
+    for (const bad of [null, {}, { ok: true }, { ...ok, ok: false }, { ...ok, late: true },
+      { ...ok, held_for_idle_redeliver: true }, { ...ok, acked_inbox_id: row.task_id }]) {
+      expect(replyConfirmedAck(row.id, bad)).toBe(false);
+    }
   });
 });

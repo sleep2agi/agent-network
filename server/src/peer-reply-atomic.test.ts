@@ -1,6 +1,8 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { db } from "./db.js";
+import { resetTaskQueueReceipt } from "./task-queue-receipt.js";
+import { pendingInboxCount } from "./inbox-count.js";
 import { registerTools } from "./tools.js";
 import { CommHubError } from "../../agent-node/src/reply-reliability.js";
 import { sendPeerReplyCompatible } from "../../agent-node/src/peer-reply-send.js";
@@ -137,6 +139,108 @@ function bindScheduledRun(taskId: string): { runId: string; scheduleId: string }
 
 beforeEach(() => { cleanup(); seed(); });
 afterAll(cleanup);
+
+describe("#3799 delivery acknowledgement with a terminal reply", () => {
+  for (const tool of ["send_peer_reply", "send_reply"]) {
+    test(tool + " confirms just the worker's delivery even if the worker never sends a later ACK", async () => {
+      const taskId = await dispatch(A, B, "work " + tool);
+      const worker = toolsFor(B);
+      const result = await call(worker[tool], {
+        alias: A, text: "result", status: "replied", in_reply_to: taskId, ack_inbox_id: taskId,
+      });
+      expect(result.ok).toBe(true);
+      expect(pendingInboxCount(B, NET)).toBe(0);
+      expect(result.acked_inbox_id).toBe(taskId);
+      expect(task(taskId).status).toBe("replied");
+      const [reply] = replies(taskId);
+      expect(reply).toMatchObject({ type: "reply", session_name: A, from_session: B, acked: 0 });
+      expect((await call(worker.ack_inbox, { alias: B, message_id: reply.id })).ok).toBe(false);
+      expect(pendingInboxCount(A, NET)).toBe(1);
+      expect((await call(toolsFor(A).ack_inbox, { alias: A, message_id: reply.id })).ok).toBe(true);
+      expect(pendingInboxCount(A, NET)).toBe(0);
+    });
+  }
+
+  test("offers the option on bound task rows only and preserves the old reply shape", async () => {
+    const taskId = await dispatch(A, B, "legacy handoff");
+    const worker = toolsFor(B);
+    for (const opts of [{}, { human_first: true }, { message_id: taskId }]) {
+      const { messages } = await call(worker.get_inbox, { alias: B, ...opts });
+      expect(messages[0].reply_ack_capable).toBe(true);
+      expect(messages[0]).not.toHaveProperty("_delivery_node_id");
+    }
+    const r = await call(worker.send_peer_reply, { alias: A, text: "ok", in_reply_to: taskId });
+    expect(r.ok).toBe(true);
+    expect(r).not.toHaveProperty("acked_inbox_id");
+    expect(pendingInboxCount(B, NET)).toBe(1);
+    expect((await call(worker.ack_inbox, { alias: B, message_id: taskId })).ok).toBe(true);
+    const { messages } = await call(toolsFor(A).get_inbox, { alias: A });
+    expect(messages[0].type).toBe("reply");
+    expect(messages[0]).not.toHaveProperty("reply_ack_capable");
+  });
+
+  test("a legacy task without a matching node binding uses separate ACKs", async () => {
+    const taskId = await dispatch(A, B, "legacy task");
+    db.run("UPDATE tasks SET to_node_id = NULL WHERE task_id = ?1", [taskId]);
+    const worker = toolsFor(B);
+    const { messages } = await call(worker.get_inbox, { alias: B });
+    expect(messages[0]).not.toHaveProperty("reply_ack_capable");
+    expect((await call(worker.send_reply, { alias: A, in_reply_to: taskId, text: "ok" })).ok).toBe(true);
+    expect(pendingInboxCount(B, NET)).toBe(1);
+    expect((await call(worker.ack_inbox, { alias: B, message_id: taskId })).ok).toBe(true);
+  });
+
+  test("a re-dispatch can only close its current transport, never the previous or adjacent row", async () => {
+    const taskId = await dispatch(A, B, "retry with same logical task");
+    const other = await dispatch(A, B, "unrelated");
+    const current = "new-" + taskId;
+    db.run("UPDATE inbox SET acked = 1 WHERE id = ?1", [taskId]);
+    db.run(
+      `INSERT INTO inbox (id, task_id, session_name, node_id, type, content, network_id, requires_response)
+       SELECT ?1, task_id, session_name, node_id, type, content, network_id, requires_response FROM inbox WHERE id = ?2`,
+      [current, taskId],
+    );
+    const readCurrent = async () => (await call(toolsFor(B).get_inbox, { alias: B, message_id: current })).messages[0];
+    expect(await readCurrent()).not.toHaveProperty("reply_ack_capable");
+    resetTaskQueueReceipt(taskId, current);
+    expect((await readCurrent()).reply_ack_capable).toBe(true);
+    const worker = toolsFor(B);
+    const args = { alias: A, in_reply_to: taskId, text: "new answer" };
+    expect((await call(worker.send_peer_reply, { ...args, ack_inbox_id: taskId })).error).toBe("reply_ack_mismatch");
+    expect(task(taskId).status).toBe("delivered");
+    expect(replies(taskId)).toHaveLength(0);
+    const done = await call(worker.send_peer_reply, { ...args, ack_inbox_id: current });
+    expect(done.acked_inbox_id).toBe(current);
+    const pending = await call(worker.get_inbox, { alias: B });
+    expect(pending.messages.map((m: { id: string }) => m.id)).toEqual([other]);
+  });
+
+  test("a failed, queued, or foreign reply cannot opt into a delivery ACK", async () => {
+    const taskId = await dispatch(A, B, "bound worker only");
+    const args = { alias: A, text: "result", in_reply_to: taskId, ack_inbox_id: taskId };
+    for (const extra of [{ status: "failed" }, { status: "cancelled" }, { queue_inbox_id: taskId }]) {
+      expect((await call(toolsFor(B).send_reply, { ...args, ...extra })).ok).toBe(false);
+    }
+    expect((await call(toolsFor(A).send_peer_reply, args)).ok).toBe(false);
+    expect(task(taskId).status).toBe("delivered");
+    expect(replies(taskId)).toHaveLength(0);
+    expect(pendingInboxCount(B, NET)).toBe(1);
+  });
+
+  test("another delivery cannot settle this task or consume any inbox row", async () => {
+    const taskId = await dispatch(A, B, "first");
+    const another = await dispatch(A, B, "second");
+    const worker = toolsFor(B);
+    const args = { alias: A, in_reply_to: taskId, text: "no cross-ack" };
+    for (const id of [another, "unknown"]) {
+      const r = await call(worker.send_peer_reply, { ...args, ack_inbox_id: id });
+      expect(r.ok).toBe(false);
+      expect(task(taskId).status).toBe("delivered");
+      expect(replies(taskId)).toHaveLength(0);
+      expect(pendingInboxCount(B, NET)).toBe(2);
+    }
+  });
+});
 
 describe("#698 atomic peer reply", () => {
   test("exact bound token works even when sessions.node_id is NULL", async () => {
@@ -433,9 +537,11 @@ describe("#698 atomic peer reply", () => {
     await expect(call(toolsFor(B).send_peer_reply, {
       alias: A,
       text: "must rollback",
+      ack_inbox_id: taskId,
       in_reply_to: taskId,
       status: "replied",
     })).rejects.toThrow("test698 injected");
+    expect(pendingInboxCount(B, NET)).toBe(1);
     expect(task(taskId).status).toBe("delivered");
     expect(task(taskId).result).toBeNull();
     expect(replies(taskId)).toHaveLength(0);
