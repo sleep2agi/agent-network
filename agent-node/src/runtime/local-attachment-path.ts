@@ -535,7 +535,7 @@ export function isTrustedInboundLocalOwnerMessage(
 }
 
 export type InboundLocalResolveResult =
-  | { ok: true; localPath: string; relPath: string; bytes: number }
+  | { ok: true; localPath: string; relPath: string; bytes: number; ctimeMs: number }
   | { ok: false; kind: "security_reject"; code: "untrusted_local_path"; reason: string }
   | { ok: false; kind: "node_mismatch"; code: "untrusted_local_path"; reason: string }
   | { ok: false; kind: "size_exceeded"; code: "size_exceeded"; reason: string }
@@ -666,6 +666,7 @@ export function resolveInboundLocalAttachment(opts: {
   const segments = rel.split("/");
   let cur = projectReal;
   let leafSize = 0;
+  let ctimeMs: number;
   for (let i = 0; i < segments.length; i++) {
     cur = path.join(cur, segments[i]!);
     let st;
@@ -773,6 +774,7 @@ export function resolveInboundLocalAttachment(opts: {
       };
     }
     leafSize = finalSt.size;
+    ctimeMs = finalSt.ctimeMs;
   } catch {
     return {
       ok: false,
@@ -795,7 +797,7 @@ export function resolveInboundLocalAttachment(opts: {
     };
   }
 
-  return { ok: true, localPath: fileReal, relPath: relReal, bytes: leafSize };
+  return { ok: true, localPath: fileReal, relPath: relReal, bytes: leafSize, ctimeMs };
 }
 
 export type OutboundLocalRelResult =

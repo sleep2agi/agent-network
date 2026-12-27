@@ -1,8 +1,12 @@
 # Changelog
 
+## Unreleased · Send files to a free session {#parallel-attachment-tasks}
+
+While the primary session is busy, send a screenshot and a CSV together for a free session to compare. Use an app, Hub and node that support parallel attachments, enable parallel tasks and choose Auto. A worker starts without the earlier conversation. To keep that context, choose Primary or quote the earlier message.
+
 ## Unreleased · Send image tasks to a free session {#parallel-image-tasks}
 
-With parallel tasks enabled on a compatible Codex node, choose Auto when sending PNG, JPEG or WebP images. If the primary session is busy, a free worker can take an independent task. Images in the same message stay together. Choose Primary to continue the conversation. Quoted messages with images, mixed file types and images from older clients still use the primary session.
+With parallel tasks enabled on a compatible Codex node, choose Auto when sending PNG, JPEG or WebP images. If the primary session is busy, a free worker can take an independent task. Images in the same message stay together. Choose Primary to continue the conversation. Quoted images and images from older clients still use the primary session. Sending files alongside images requires support for parallel attachments.
 
 ## Unreleased · Adjust parallel tasks while work is running {#live-parallel-limit}
 
