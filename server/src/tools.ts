@@ -2832,7 +2832,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       from_session: z.string().max(200).optional(),
       ttl_seconds: z.number().min(1).max(86400).optional().describe("Task TTL in seconds (default: 3600)"),
       network_id: z.string().max(200).optional().describe("Network scope"),
-      parent_task_id: z.string().max(200).optional().describe("Parent task this dispatch serves; the reply auto-chains to its originator."),
+      parent_task_id: z.string().max(200).optional().describe("Related parent. Use meta.chain=true only to delegate the final answer."),
       meta: z.any().optional().describe("Optional task metadata (e.g. attachments)."),
       force: z.boolean().optional().describe("dispatch even if the target is degraded (user tokens only)"),
     },
@@ -2873,9 +2873,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       //
       // #668 — only 'delivered'. 'started' was never a tasks status. A task
       // the caller has acked or is running is NOT inferred: an unrelated
-      // dispatch without parent_task_id would hang under it, the child's
-      // reply would close it early (chainReplyToParent), and the node's own
-      // reply would then be refused as reply_task_terminal.
+      // dispatch without parent_task_id would hang under it. Inferred links
+      // are now audit-only (#1896) and cannot complete or notify a parent.
       //
       // round5 F1 fix: the inference SELECT MUST be network-scoped. Without
       // it, a caller in network B can pick up the parent_task_id of a

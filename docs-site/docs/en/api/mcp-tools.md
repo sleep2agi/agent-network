@@ -459,7 +459,7 @@ Dispatch a task to a specified agent's inbox. **`send_task` triggers AI processi
 | `from_session` | string | | Sender identifier (default "hub") |
 | `ttl_seconds` | number | | Expiration time (default 3600, max 86400) |
 | `network_id` | string | | Network ID |
-| `parent_task_id` | string | | Parent task ID; child replies are auto-chained back to the parent task originator |
+| `parent_task_id` | string | | Link a parent. Child results are events. The original executor replies unless it explicitly delegates its final answer with `meta.chain=true`. Direct scheduler handoffs keep automatic completion unless `meta.chain=false`. Inferred links are audit-only. Failures, cancellations and indirect descendants cannot finish the parent. |
 | `meta` | object | | Structured task metadata; mainly for attachments `{ attachments: [{ type, path, url, mime, name, size }] }`, written to the task's `meta_json` column |
 | `force` | boolean | | Dispatch even when the target is degraded (otherwise `node_degraded`). Honoured for user tokens only; a node token is still refused. Hub `0.9.0-preview.86`+, see [health and degraded refusal](/en/guide/codex-copresence#health) |
 
