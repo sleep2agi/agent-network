@@ -1,4 +1,6 @@
 ---
+pageClass: cloud-hub-guide
+outline: [2, 3]
 description: 手把手用阿里云或腾讯云的轻量应用服务器搭建 ANet Hub，设置 HTTPS、管理员和开机自启，再用手机登录并验证第一条消息。
 ---
 
@@ -6,7 +8,12 @@ description: 手把手用阿里云或腾讯云的轻量应用服务器搭建 ANe
 
 **目标是在外面用手机给电脑上的 Agent 发任务。** 云服务器负责转发和保存消息，运行 AI 的电脑负责干活。你可以只把 Hub 放到云上，模型和项目文件继续留在电脑上。
 
-`手机 ANet → HTTPS → 云服务器上的 Hub ← 运行 Agent 的电脑`
+<nav class="cloud-paths" aria-label="快速跳转">
+  <a href="#aliyun">阿里云入口</a>
+  <a href="#tencent">腾讯云入口</a>
+  <a href="#phone">手机登录</a>
+  <a href="#trouble">遇到问题</a>
+</nav>
 
 已有团队地址就[直接登录](/guide/getting-started#join)。只想一台电脑试用，可以[创建本地工作区](/guide/getting-started#local-workspace)，省下云服务器和域名费用。
 
@@ -22,13 +29,13 @@ description: 手把手用阿里云或腾讯云的轻量应用服务器搭建 ANe
 
 ### 阿里云 · 轻量应用服务器 {#aliyun}
 
-1. 进[轻量控制台](https://swas.console.aliyun.com/)，在**服务器**列表创建实例，选**系统镜像**。等到运行中，记下卡片上的**公网 IP**。[创建图解](https://help.aliyun.com/zh/simple-application-server/getting-started/quickly-create-a-server-using-a-system-image/)
+1. 进[轻量控制台](https://swas.console.aliyun.com/)，在**服务器**列表创建实例，选**系统镜像 → Ubuntu 24.04 x86_64**。等到运行中，记下卡片上的**公网 IP**。[创建图解](https://help.aliyun.com/zh/simple-application-server/getting-started/quickly-create-a-server-using-a-system-image/)
 2. 在该服务器的[防火墙](https://help.aliyun.com/zh/simple-application-server/user-guide/manage-the-firewall-of-a-server)检查入站规则，按下表设置。
 3. 回服务器卡片，点**远程连接 → Workbench 一键连接 → 立即登录**。若没有 sudo 权限，请按[连接说明](https://help.aliyun.com/zh/simple-application-server/user-guide/connect-to-linux-server-remotely)用有权限的账号登录。跳至第 2 步。
 
 ### 腾讯云 · 轻量应用服务器 Lighthouse {#tencent}
 
-1. 打开[轻量控制台](https://console.cloud.tencent.com/lighthouse)，点**新建**，选**操作系统镜像**。等到运行中，复制实例的**公网 IPv4**。[创建图解](https://cloud.tencent.com/document/product/1207/44548)
+1. 打开[轻量控制台](https://console.cloud.tencent.com/lighthouse)，点**新建**，选**操作系统镜像 → Ubuntu 24.04 x86_64**。等到运行中，复制实例的**公网 IPv4**。[创建图解](https://cloud.tencent.com/document/product/1207/44548)
 2. 进入实例详情，打开[防火墙](https://cloud.tencent.com/document/product/1207/44577)，按下表核对入站规则。
 3. 点**登录**打开 [OrcaTerm](https://cloud.tencent.com/document/product/1207/44642)。支持自动化助手时可选免密登录。使用 SSH 代理方式时，按官方说明保留所需的代理网段。
 
@@ -57,7 +64,7 @@ description: 手把手用阿里云或腾讯云的轻量应用服务器搭建 ANe
 
 ## 3 安装工具 {#install}
 
-**服务器终端** · 从这里开始在远程终端按顺序操作。每次复制一个完整代码块，等提示符回来。若提示 `sudo` 密码，使用服务器登录账号的授权方式。中间报错就停在该步。
+**服务器终端** · 从这里开始在远程终端按顺序操作。点代码块右上角的复制按钮，整段粘贴。等提示符回来再复制下一段。若提示 `sudo` 密码，使用服务器登录账号的授权方式。中间报错就停在该步。
 
 ```bash
 . /etc/os-release

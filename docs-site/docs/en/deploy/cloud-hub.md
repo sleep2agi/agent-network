@@ -1,4 +1,6 @@
 ---
+pageClass: cloud-hub-guide
+outline: [2, 3]
 description: Set up an ANet Hub on Alibaba Cloud or Tencent Cloud, secure it with HTTPS, and send a task from a phone to an agent on your computer.
 ---
 
@@ -6,7 +8,12 @@ description: Set up an ANet Hub on Alibaba Cloud or Tencent Cloud, secure it wit
 
 **Send a task from your phone to an agent on your computer.** The cloud Hub stores and routes messages. Your computer can keep the project files and run the AI tools.
 
-`ANet on your phone → HTTPS → cloud Hub ← computer running your agent`
+<nav class="cloud-paths" aria-label="Jump to">
+  <a href="#aliyun">Alibaba Cloud</a>
+  <a href="#tencent">Tencent Cloud</a>
+  <a href="#phone">Phone sign-in</a>
+  <a href="#trouble">Troubleshoot</a>
+</nav>
 
 Have a team URL? [Sign in directly](/en/guide/getting-started#join). To try ANet on one computer, [start a local workspace](/en/guide/getting-started#local-workspace) and skip cloud costs.
 
@@ -22,7 +29,7 @@ These steps install Caddy and create a dedicated account and system service. For
 
 ### Alibaba Cloud · Simple Application Server {#aliyun}
 
-1. Open the [console](https://swas.console.aliyun.com/) and create a server with a **system image**. When it is running, copy the **public IP** from its card. [Creation guide](https://help.aliyun.com/zh/simple-application-server/getting-started/quickly-create-a-server-using-a-system-image/)
+1. Open the [console](https://swas.console.aliyun.com/) and create a server with an **Ubuntu 24.04 x86_64 system image**. When it is running, copy the **public IP** from its card. [Creation guide](https://help.aliyun.com/zh/simple-application-server/getting-started/quickly-create-a-server-using-a-system-image/)
 2. Check the server’s [firewall](https://help.aliyun.com/zh/simple-application-server/user-guide/manage-the-firewall-of-a-server) against the next table.
 3. On the server card, select **Remote Connection** and sign in with Workbench. If the account lacks sudo access, use the [connection guide](https://help.aliyun.com/zh/simple-application-server/user-guide/connect-to-linux-server-remotely) to sign in with an authorized account. Continue to step 2.
 
@@ -57,7 +64,7 @@ At the domain’s authoritative DNS provider, create one record for a new subdom
 
 ## 3 Install the tools {#install}
 
-**Remote server terminal** · Paste one complete block at a time. Wait for the prompt. If a command fails, stop at that step. A sudo prompt refers to the server login account.
+**Remote server terminal** · Use the copy button above each block to paste it in full, one block at a time. Wait for the prompt. If a command fails, stop at that step. A sudo prompt refers to the server login account.
 
 ```bash
 . /etc/os-release
