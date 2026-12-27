@@ -84,19 +84,20 @@ function scanMetadata(
   let cursor: KeysetPos | undefined = opts.after;
   let examined = 0;
 
-  const done = () => {
-    if (opts.frontFilter === "only") {
-      return front.length >= maxFront;
-    }
-    if (opts.stopWhenHumanFull && (front.length + human.length) >= opts.maxHuman) return true;
-    if (opts.stopWhenOrdinaryFull && ordinary.length >= opts.maxOrdinary) return true;
-    return false;
-  };
-
-  while (!done()) {
+  // SQL groups identical front ranks but only the metadata check below can
+  // order humans within one group. Finish the boundary group across batches.
+  let boundaryRank: number | undefined;
+  scan: while (true) {
     const pageParams = [...params];
     let sql = `SELECT id, type, meta_json, front_rank, created_at, rowid AS fifo_id, ${FRONT_BUCKET_SQL} AS front_bucket, ${FRONT_SORT_SQL} AS front_sort, ${INBOX_WORK_TYPE_RANK_SQL} AS type_rank, ${PRIORITY_RANK_SQL} AS priority_rank ${whereSql}`;
-    if (opts.frontFilter === "only") {
+    if (boundaryRank !== undefined) {
+      pageParams.push(boundaryRank);
+      sql += ` AND front_rank = ?${pageParams.length}`;
+    } else if (opts.afterFrontRow?.front_rank !== undefined) {
+      // Higher ranks are before the cursor. Keep its own group for tie-breaking.
+      pageParams.push(opts.afterFrontRow.front_rank);
+      sql += ` AND front_rank <= ?${pageParams.length}`;
+    } else if (opts.frontFilter === "only") {
       sql += " AND front_rank IS NOT NULL";
     } else if (opts.frontFilter === "none") {
       sql += " AND front_rank IS NULL";
@@ -121,6 +122,7 @@ function scanMetadata(
     }>(sql, ...pageParams);
     if (!page.length) break;
     for (const row of page) {
+      if (boundaryRank !== undefined && (row.front_rank == null || Number(row.front_rank) !== boundaryRank)) break scan;
       examined++;
       const isHuman = isAuthenticatedHumanInboxRow(row);
       const isWork = Number(row.type_rank) === 0;
@@ -132,17 +134,22 @@ function scanMetadata(
         }
         if (maxFront > 0) {
           front.push(selected);
+          if (front.length === maxFront) boundaryRank = selected.front_rank;
         }
-      } else if (isHuman) {
+        continue;
+      }
+      if (isHuman) {
         if (human.length < opts.maxHuman) human.push(toSelected(row, 0));
       } else if (ordinary.length < opts.maxOrdinary) {
         ordinary.push(toSelected(row, isWork ? 1 : 2));
       }
-      // Do not break mid-tie on the same front_rank so human_first tie-breaking within
-      // an identical front_rank batch remains exact.
-      const lastFront = front[front.length - 1];
-      const nextIsSameFront = row.front_rank !== null && row.front_rank !== undefined && lastFront && lastFront.front_rank === Number(row.front_rank);
-      if (!nextIsSameFront && done()) break;
+      if (opts.stopWhenHumanFull && front.length + human.length >= opts.maxHuman) break scan;
+      if (opts.stopWhenOrdinaryFull && ordinary.length >= opts.maxOrdinary) break scan;
+    }
+    // Retain only the best candidates while reading an unusually large tie.
+    if (front.length > maxFront) {
+      front.sort(compareFrontRows);
+      front.length = maxFront;
     }
     const last = page[page.length - 1]!;
     cursor = {
@@ -171,6 +178,7 @@ function scanMetadata(
 /** Caller supplies the already-authorized recipient/network WHERE clause. Both DB dialects
  * support this scalar keyset; no JSON SQL extension, OFFSET, or arbitrary depth cutoff. */
 export function selectHumanInboxIds(whereSql: string, params: unknown[], limit: number) {
+  if (limit <= 0) return { ids: [], examined: 0 };
   const res = scanMetadata(whereSql, params, {
     frontFilter: "all",
     maxFront: limit,

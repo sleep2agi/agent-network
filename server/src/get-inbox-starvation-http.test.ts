@@ -380,6 +380,29 @@ describe("#6773 get_inbox work-first ordering prevents reply/message starvation"
     expect(msgsOnly.has_more).toBe(false);
   });
 
+  test("human_first keeps a front-rank tie intact across metadata batches and cursors", async () => {
+    const createdAt = "2026-12-01 00:00:00";
+    const ids = Array.from({ length: 256 }, (_, i) => "front_" + i);
+    db.transaction(() => {
+      for (const id of ids) insertRow({ id, type: "task", createdAt });
+      insertRow({ id: "front_human", type: "task", priority: "low", createdAt,
+        metaJson: JSON.stringify({ auth_origin: "user", voice_call: true }) });
+      db.run("UPDATE inbox SET front_rank = 42 WHERE network_id = ?1", [netId]);
+      insertRow({ id: "tail", type: "reply", createdAt });
+    });
+    // The human is physically on batch two, but comes first within the tie.
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (let i = 0; i < 3; i++) {
+      const page = await callInbox({ human_first: true, limit: 100, cursor });
+      expect(page.messages[0].id).toBe(i === 0 ? "front_human" : ids[i * 100 - 1]);
+      seen.push(...page.messages.map((m: { id: string }) => m.id));
+      expect(page.has_more).toBe(i < 2);
+      cursor = page.next_cursor;
+    }
+    expect(seen).toEqual(["front_human", ...ids, "tail"]);
+  });
+
   test("SQLite & PostgreSQL translation compatibility for INBOX_WORK_TYPE_RANK_SQL and 6-column keyset tuple", async () => {
     const { sqliteToPostgres } = await import("./db-adapter.js");
     const { INBOX_WORK_TYPE_RANK_SQL } = await import("./inbox-cursor.js");
