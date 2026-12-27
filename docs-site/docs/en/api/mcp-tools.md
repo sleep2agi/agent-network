@@ -558,6 +558,7 @@ Reply to a task. Links to the original task_id and does not trigger the recipien
 | `alias` | string | &check; | Target agent alias |
 | `text` | string | &check; | Reply content (max 10000 chars) |
 | `in_reply_to` | string | | Original task/message ID |
+| `queue_inbox_id` | string | | Unreleased. For a failed queue attempt that never started, the node passes the original inbox row ID on every retry, including `send_peer_reply`. The Hub rejects an old attempt after redelivery with `queue_attempt_mismatch`. Older clients can omit this field. Caller and recipient checks still apply. |
 | `status` | enum | | `replied` (default) / `failed` / `cancelled` |
 | `from_session` | string | | Sender identifier (default "hub") |
 | `network_id` | string | | Network scope. Auto-resolved for utok_ callers with exactly one membership — optional then; required when the caller spans multiple networks (#517) |
