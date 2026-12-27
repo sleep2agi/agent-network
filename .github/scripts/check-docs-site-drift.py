@@ -194,14 +194,14 @@ def fingerprint(text: str) -> str | None:
             continue
         if in_fence:
             continue
-        # 🔴 按 **UTF-8 字节** 卡长度,不按字符数。这个仓的文档以中文为主,
+        # 下限按 UTF-8 字节计算。这个仓的文档以中文为主,
         # 一句信息量充足的中文常常只有 20-30 个字符 —— 用 `len(line) < 40`
         # 会把几乎所有中文正文都判成"太短"而跳过,最终一条指纹都选不出来。
         # (这是 selftest 第 5 条抓出来的,不是我读出来的:那条夹具的中文正文
         #  30 字符、90 字节,在字符口径下返回 None。)
         # 60 字节 ≈ 20 个中文字 ≈ 60 个英文字符,两种语言都够独特。
-        blen = len(line.encode("utf-8"))
-        if blen < 60 or blen > 400:
+        # 上限按字符计算，避免英文指南引用中文界面文案时跳过最新段落。
+        if len(line) > 400 or len(line.encode("utf-8")) < 60:
             continue
         if line.startswith(("#", ">", "-", "*", "|", "`", ":::", "<")):
             continue
@@ -544,6 +544,17 @@ def selftest() -> int:
     check("正文中的分隔线不删除真实段落",
           page_fingerprint("# Intro\n---\n" + paragraph + "\n---\n", [paragraph]) ==
           (paragraph, "recent-added"))
+
+    # #4637: a mixed-language update sorted ahead of an unchanged introduction.
+    # Falling back to the introduction made the stale English guide pass.
+    update = "The queue now shows the message “本次未执行” before a retry. " * 6
+    update = update.strip()
+    check("中英混排超过 400 字节时仍先核对新段落",
+          len(update) <= 400 < len(update.encode("utf-8")) and
+          page_fingerprint(paragraph + "\n\n" + update, [update, paragraph]) ==
+          (update, "recent-added"))
+    check("跳过超过 400 字符的长行", fingerprint("文" * 401) is None)
+    check("跳过混排中的 Markdown 链接", fingerprint(update + " [link](/docs)") is None)
 
     for name, ok, detail in cases:
         print(f"  {'ok  ' if ok else 'FAIL'} {name}   {detail}")
