@@ -215,6 +215,25 @@ test("wrong executor, sibling turn, cross-network reader and legacy shape cannot
   expect((await mcp(outsider.token, "get_task", { task_id: taskId })).ok).toBe(false);
 });
 
+test("a retransmitted queue timeout reuses the first receipt without taking the late reply slot", async () => {
+  const id = "task_timeout_receipt";
+  db.run(`INSERT INTO tasks(task_id,from_name,to_name,to_node_id,status,content,network_id)
+    VALUES(?1,?2,'late710-worker',?3,'delivered','queue timeout',?4)`, [id, owner.user.username, workerId, owner.network_id]);
+  const failure = { in_reply_to: id, status: "failed", text: "[late710-worker] codex-app-server 错误: 任务 " + id + " 在队列中等待 60 秒仍未开始" };
+  const first = await mcp(workerToken, "send_reply", failure);
+  expect(first.ok).toBe(true);
+  expect(first.message_id).toBeTruthy();
+  expect((await mcp(siblingToken, "send_reply", failure)).ok).toBe(false);
+  const duplicate = await mcp(workerToken, "send_reply", failure);
+  expect(duplicate).toMatchObject({ ok: true, duplicate: true, message_id: first.message_id });
+  expect(duplicate.late).toBeUndefined();
+  expect(db.get("SELECT COUNT(*) AS n FROM task_late_replies WHERE task_id=?1", id).n).toBe(0);
+  expect(db.get("SELECT COUNT(*) AS n FROM inbox WHERE type='reply' AND in_reply_to=?1", id).n).toBe(1);
+  const late = await mcp(workerToken, "send_reply", { in_reply_to: id, text: "different result" });
+  expect(late).toMatchObject({ ok: true, late: true, duplicate: false });
+  expect(db.get("SELECT status,result FROM tasks WHERE task_id=?1", id)).toEqual({ status: "failed", result: failure.text });
+});
+
 test("nonterminal legacy reply retains its established behavior", async () => {
   const openId = "task_late710_open";
   db.run(`INSERT INTO tasks(task_id,from_name,to_name,to_node_id,status,content,network_id)

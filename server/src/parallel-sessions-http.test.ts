@@ -68,6 +68,44 @@ describe("parallel sessions on the configuration wire", () => {
     node_id: NODE_ID, base_revision, patch: { flags: { experimentalMultiSession: { enabled, maxWriteWorkers } } },
   }, utok);
 
+  test("file capability and a node-bound file request survive status, config, task and inbox", async () => {
+    for (const [state, expected] of [
+      [{ ...active, attachment_workers: true }, undefined],
+      [{ ...off, live_resize_max: 8, attachment_workers: true }, undefined],
+      [{ ...active, live_resize_max: 8, attachment_workers: "true" }, undefined],
+      [{ ...active, live_resize_max: 8, image_workers: true }, undefined],
+      [{ ...active, live_resize_max: 8, attachment_workers: true, files: ["private"] }, true],
+    ] as const) {
+      expect((await pulse({ multi_session: state })).ok).toBe(true);
+      const capacity = (await read()).multi_session;
+      expect(capacity.attachment_workers).toBe(expected);
+      expect(capacity.files).toBeUndefined();
+    }
+    const form = new FormData();
+    form.set("file", new File(["a,b\n1,2\n"], "example.csv", { type: "text/csv" }));
+    const upload = await fetch(`${BASE}/api/upload`, { method: "POST", headers: auth(utok), body: form });
+    expect(upload.ok).toBe(true);
+    const { file_id, size, mime } = await upload.json() as any;
+    const hint = { node_id: NODE_ID, count: 1 };
+    const body = JSON.stringify({
+      alias: ALIAS, network_id: NET, task: "Review the table",
+      attachments: [{ type: "file", file_id, size, mime, name: "example.csv" }],
+      meta: { source: "dashboard-chat", client_request_id: "dreq_" + "b".repeat(32), parallel_attachments: hint },
+    });
+    const send = async () => (await fetch(`${BASE}/api/task`, {
+      method: "POST", headers: { ...auth(utok), "Content-Type": "application/json" }, body,
+    })).json() as Promise<any>;
+    const { task_id } = await send();
+    expect(task_id).toBeTruthy();
+    expect((await send()).task_id).toBe(task_id);
+    const { messages } = await rpc("get_inbox", { alias: ALIAS, network_id: NET });
+    const rows = messages.filter((m: any) => m.task_id === task_id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].meta ?? JSON.parse(rows[0].meta_json)).toMatchObject({
+      auth_origin: "user", parallel_attachments: hint, attachments: [{ file_id, name: "example.csv" }],
+    });
+  });
+
   test("old nodes and unsafe settings fail closed, a mismatch cannot finalize, real capacity is readable", async () => {
     expect((await pulse({})).ok).toBe(true);
     const revision = (await read()).config_revision;

@@ -3319,6 +3319,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   // ── V2/V3 reply primitives ──
   const replyToolSchema = {
+      // Optional delivery binding for retries of unstarted queue failures, never user metadata.
+      queue_inbox_id: z.string().min(1).max(200).optional(),
       // #1085 — alias is OPTIONAL: when omitted (or empty) and `in_reply_to`
       // is set, the hub derives the target from the original task's
       // `from_name` (it already SELECTs that task by in_reply_to below).
@@ -3356,6 +3358,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // ⇒ 每处理一笔 +1 expired ⇒ 攒到 3 条就把整台节点挡成 target_never_consumes。
       // 下面会在「恰好一条在手的任务」时把它推断出来。
       let in_reply_to = inReplyToArg as string | undefined;
+      const queueInboxId: string | undefined = args.queue_inbox_id;
+      // The task and caller have to be authorized before reading its queue state.
+      // Retry/reassign and idle redelivery replace this row in their transaction.
+      const staleQueueReply = (taskId: string) => queueInboxId !== undefined && replyStatus === "failed"
+        && !!db.get("SELECT 1 FROM task_queue_receipts WHERE task_id = ?1 AND inbox_id <> ?2", taskId, queueInboxId);
       const workSignal = parseScheduledWorkOutcome(meta, replyStatus);
       if (!workSignal.ok) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: workSignal.error, reply_queued: false }) }] };
       if (workSignal.outcome && !in_reply_to) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "scheduled_work_outcome_task_required", reply_queued: false }) }] };
@@ -3521,6 +3528,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             const currentParams: any[] = [in_reply_to];
             let currentSql = "SELECT status,to_node_id,thread_id,turn_id FROM tasks WHERE task_id=?1";
             currentSql = addScope(currentSql, currentParams, effectiveNetId);
+            if (queueInboxId && db.dialect === "postgres") currentSql += " FOR UPDATE";
             const current = db.get<{ status: string; to_node_id: string | null; thread_id: string | null; turn_id: string | null }>(currentSql, ...currentParams);
             if (!current || ["created", "delivered", "acked", "running"].includes(current.status)) {
               return { ok: false as const, error: "late_reply_task_not_terminal" as const };
@@ -3531,6 +3539,20 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             if (current.to_node_id !== token.bound_node_id
               || (currentHasCtx && !lateReplyContextMatches(current.thread_id, current.turn_id, threadId!, turnId!))) {
               return { ok: false as const, error: "late_reply_context_mismatch" as const };
+            }
+            if (staleQueueReply(in_reply_to)) return { ok: false as const, error: "queue_attempt_mismatch" as const };
+            // The original failed reply may already be durable even if the sender
+            // never saw its ACK. Do not consume a genuine late result's slot.
+            if (!currentHasCtx && !threadId && !turnId && current.status === "failed" && replyStatus === "failed"
+                && metaJson === null && isQueueNotStartedReplyText(in_reply_to, text)) {
+              const original = db.get<{ id: string }>(
+                `SELECT i.id FROM inbox i JOIN tasks t ON t.task_id = i.in_reply_to AND t.network_id = i.network_id
+                   WHERE i.in_reply_to = ?1 AND i.network_id = ?2 AND i.type = 'reply'
+                     AND i.from_session = ?3 AND i.session_name = ?4 AND i.meta_json IS NULL
+                     AND i.content = ?5 AND t.result = i.content LIMIT 1`,
+                in_reply_to, enforceNetworkId, from_session, replyDeliveryAlias, text,
+              );
+              if (original) return { ok: true as const, original: true as const, duplicate: true as const, inboxId: original.id };
             }
             const existing = db.get<{ late_reply_id: string; inbox_id: string; from_node_id: string; status: string; result: string }>(
               "SELECT late_reply_id,inbox_id,from_node_id,status,result FROM task_late_replies WHERE task_id=?1 AND thread_id=?2 AND turn_id=?3",
@@ -3564,6 +3586,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           });
           if (!lateOutcome.ok) {
             return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: lateOutcome.error, reply_queued: false }) }] };
+          }
+          if ("original" in lateOutcome) {
+            return { content: [{ type: "text" as const, text: JSON.stringify({
+              ok: true, message_id: lateOutcome.inboxId, duplicate: true,
+            }) }] };
           }
           if (!lateOutcome.duplicate) {
             pushEvent(replyDeliveryAlias, { type: "new_reply", inbox_count: pendingInboxCount(replyDeliveryAlias, effectiveNetId), from: from_session, message_id: lateOutcome.inboxId, in_reply_to, status: replyStatus, late: true }, effectiveNetId);
@@ -3601,6 +3628,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           const taskParams: any[] = [in_reply_to];
           let taskSql = "SELECT status, from_node_id, from_name, to_name, to_node_id, network_id FROM tasks WHERE task_id = ?1";
           taskSql = addScope(taskSql, taskParams, effectiveNetId);
+          if (queueInboxId && db.dialect === "postgres") taskSql += " FOR UPDATE";
           taskBefore = db.get<ReplyTask>(taskSql, ...taskParams) ?? null;
           if (!taskBefore) return { ok: false as const, error: "reply_task_not_found" as const };
           if (!["created", "delivered", "acked", "running"].includes(taskBefore.status)) {
@@ -3670,6 +3698,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
         }
 
+        if (in_reply_to && staleQueueReply(in_reply_to)) {
+          return { ok: false as const, error: "queue_attempt_mismatch" as const };
+        }
         let workBinding: Extract<ReturnType<typeof qualifyScheduledWorkOutcome>, { ok: true }> | undefined;
         if (workSignal.outcome) {
           if (!in_reply_to || !callerTokenIsNetwork || !callerTokenId || !enforceNetworkId || effectiveNetId !== enforceNetworkId)
@@ -3768,8 +3799,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         return { ok: true as const, replyLogged: false };
       });
       if (replyOutcome.ok && "heldForIdle" in replyOutcome && replyOutcome.heldForIdle && in_reply_to) {
-        evictTaskStageMemory(effectiveNetId, in_reply_to);
-        pushTaskStageEvent(replyOutcome.heldForIdle);
+        if (!replyOutcome.heldForIdle.duplicate) {
+          evictTaskStageMemory(effectiveNetId, in_reply_to);
+          pushTaskStageEvent(replyOutcome.heldForIdle);
+        }
         const heldSession = scopedSessionStatus(replyDeliveryAlias, effectiveNetId);
         return {
           content: [{
@@ -3777,6 +3810,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             text: JSON.stringify({
               ok: true,
               held_for_idle_redeliver: true,
+              ...(replyOutcome.heldForIdle.duplicate ? { duplicate: true } : {}),
               task_id: in_reply_to,
               auto_redeliver_count: replyOutcome.heldForIdle.queue.auto_redeliver_count ?? 1,
               session_status: heldSession?.status ?? "unknown",
@@ -3792,6 +3826,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const taskStatus = "taskStatus" in replyOutcome ? replyOutcome.taskStatus : undefined;
         const messages: Record<string, string> = {
           reply_task_not_found: `cannot apply reply: task not found (${in_reply_to})`,
+          queue_attempt_mismatch: "cannot apply reply: a newer queue delivery owns this task",
           reply_task_terminal: `cannot apply reply: task is already terminal (${taskStatus})`,
           peer_reply_node_token_required: "atomic peer reply requires a node token",
           peer_reply_unsupported: "recipient or caller does not support atomic peer replies",
