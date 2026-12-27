@@ -144,6 +144,10 @@ Node tokens only; people use the app or `/api/scheduled-tasks`. Permissions and 
 
 Experimental parallel tasks require a network admin or owner, a supervised Codex App Server, Codex SDK, Antigravity ACP or Grok ACP node (shared terminals and direct stdio are excluded) reporting `multi_session.version = 1`, and a Git workspace root with a commit. Set `patch.flags.experimentalMultiSession` to `{"enabled":true,"maxWriteWorkers":2}` to enable parallel work. The default is off. The limit includes the primary session. Nodes reporting `multi_session.live_resize_max = 8` support 2–8 slots and live adjustments. Older nodes support 2–4 slots. Switching parallel mode on or off requires an idle node and a restart. When live adjustments are available, raising the limit lets eligible queued tasks start without a restart. Lowering it lets existing tasks finish and blocks new starts until usage falls below the limit. Confirm the settings and capacity on the next node heartbeat. Prefix a task with `/main ` to wait for the primary session. Each additional Codex task uses a new thread and Git worktree. The isolated read-only verifier and consultation modes are unavailable with parallel Codex.
 
+When a node reports `multi_session.attachment_workers = true`, choose **Auto** in chat to let a free worker handle PDF, DOCX, CSV, text or mixed image and document tasks while the primary is busy. To keep the conversation context, choose **Primary** or quote a message. Older nodes reporting only `image_workers` still support independent image tasks.
+
+For an automatic file send, the client includes `node_id` and `count` in `meta.parallel_attachments` for that message. The node checks the sender, target, file count and access to every attachment. Workers stage any files they need in their own worktrees and remove the copies before handing off results. Messages that fail these checks follow the existing primary session workflow.
+
 **Host-daemon protocol — internal, called by nodes and daemons** · 13
 
 | Tool | What it does |

@@ -449,7 +449,8 @@ import {
   type MultiSessionStudioConfig,
   type StartGrantBinding,
 } from "./runtime/multi-session-studio";
-import { acceptsParallelImages, collectWorkerTurn, isParallelSettings, parallelSnapshot, sessionTarget, supportsParallelWorkspace } from "./runtime/parallel-sessions";
+import { collectWorkerTurn, isParallelSettings, parallelAttachmentInputs, parallelSnapshot, sessionTarget, supportsParallelWorkspace, type ParallelInputs } from "./runtime/parallel-sessions";
+import type { ResolveResult } from "./runtime/fetch-attachment";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -9456,7 +9457,7 @@ function getOrCreateNodeMultiSessionStudio(cfg: MultiSessionStudioConfig): Multi
 
 type StudioDeliveryContext = {
   primaryOnly?: boolean; readOnly?: boolean; inboxId?: string; authenticatedNodeOwner?: boolean;
-  message?: any; signal?: AbortSignal; imagePaths?: readonly string[];
+  message?: any; signal?: AbortSignal; attachments?: ParallelInputs;
 };
 
 function think(
@@ -9539,7 +9540,7 @@ function think(
     void refreshOrgGoalsContextIfStale();
     task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
     task = prependOrgGoalsContext(task, nextOrgGoalsContextForTurn());
-    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, undefined, studioContext?.imagePaths)
+    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, undefined, studioContext?.attachments?.imagePaths)
       .finally(() => {
         if (stopTurn) activeStopTurns.delete(stopTurn);
         decrementInFlight();
@@ -9556,6 +9557,10 @@ function think(
       studioStopTurnsByDelivery.set(studioDeliveryToken, stopTurn);
     }
     studioPrimaryCallers.set(studioTaskId, (nextPrompt, sender, meta) => {
+      // Auto can still land on the primary. Only this turn may see its original paths.
+      if (studioContext?.attachments?.files.length) {
+        nextPrompt = appendReadableAttachmentPaths(nextPrompt, studioContext.attachments.files.map(f => f.path));
+      }
       const runSlot1 = async () => {
         preStartRuntimePhase = false;
         incrementInFlight();
@@ -9571,7 +9576,7 @@ function think(
             );
             if (inboxId) queuedInboxRowByTask.set(studioTaskId, inboxId);
             try {
-              return await processWithCodexAppServer(prompt, sender, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, meta.signal, studioContext?.imagePaths);
+              return await processWithCodexAppServer(prompt, sender, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, meta.signal, studioContext?.attachments?.imagePaths);
             } finally {
               if (inboxId && queuedInboxRowByTask.get(studioTaskId) === inboxId) queuedInboxRowByTask.delete(studioTaskId);
             }
@@ -9597,7 +9602,8 @@ function think(
         from,
         text: task,
         primaryOnly: !inboxId || !!studioContext?.primaryOnly,
-        imagePaths: studioContext?.imagePaths,
+        imagePaths: studioContext?.attachments?.imagePaths,
+        files: studioContext?.attachments?.files,
         readOnly: studioContext?.readOnly,
         ...(taskExpiresAtMs !== undefined ? {
           queueBudgetMs: Math.min(MULTI_SESSION_DEFAULT_QUEUE_BUDGET_MS, Math.max(0, taskExpiresAtMs - Date.now())),
@@ -9695,7 +9701,7 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
   if (selected.size < attachmentDescriptors.length) failures.push("unsupported_attachment");
   const images: string[] = [];
   const extraLocalAttachmentPaths: string[] = [];
-  if (!selected.size) return { images, extraLocalAttachmentPaths, failures, independentImages: false };
+  if (!selected.size) return { images, extraLocalAttachmentPaths, failures, parallelInputs: undefined };
 
   const hasLocalRel = [...selected].some(a => typeof a.local_rel_path === "string" && a.local_rel_path.length > 0);
   const trustedLocalAttachmentSender = hasLocalRel
@@ -9710,7 +9716,10 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
     networkId: currentNetworkId() || undefined,
     trustedLocalAttachmentSender,
   };
-  for (const descriptor of selected) {
+  const resolved: Extract<ResolveResult, { ok: true }>[] = [];
+  // The SDK separates image and document buckets. Preserve the sender's order across both.
+  for (const descriptor of attachmentDescriptors) {
+    if (!selected.has(descriptor)) continue;
     try {
       const result = await resolveAttachmentToLocalPath(descriptor, deps);
       if (!result.ok) {
@@ -9719,17 +9728,18 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
       }
       const via = result.source === "local" ? "local direct" : result.cached ? "cache hit" : "fetched";
       log(`[attachment] resolved (${via} ${result.bytes}B)`);
+      resolved.push(result);
       if (primary.includes(descriptor)) images.push(result.localPath);
       if (extra.includes(descriptor)) extraLocalAttachmentPaths.push(result.localPath);
     } catch {
       failures.push("fetch_failed");
     }
   }
-  const independentImages = acceptsParallelImages({
+  const parallelInputs = parallelAttachmentInputs({
     runtime: RUNTIME, nodeId: NODE_ID, text: msg.content ?? "", meta,
-    descriptors: attachmentDescriptors, resolved: images, trustedLocal: trustedLocalAttachmentSender, failures,
+    descriptors: attachmentDescriptors, resolved, trustedLocal: trustedLocalAttachmentSender, failures,
   });
-  return { images, extraLocalAttachmentPaths, failures, independentImages };
+  return { images, extraLocalAttachmentPaths, failures, parallelInputs };
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.
@@ -9775,7 +9785,7 @@ async function processTask(
     : { text: task, redactions: 0 };
   // Parse the route before the self-loop preamble is prepended. Never re-interpret model text.
   const target = isLiveMultiSessionStudioActive()
-    ? sessionTarget(redactedTask.text, (!!images?.length && !studioContext?.imagePaths?.length) || !!studioContext?.primaryOnly,
+    ? sessionTarget(redactedTask.text, (!!images?.length && !studioContext?.attachments) || !!studioContext?.primaryOnly,
         { inboxId: studioContext?.inboxId, receiptExpected })
     : null;
   const runtimeTask = target?.text ?? redactedTask.text;
@@ -9888,7 +9898,7 @@ async function processTask(
     // #6395 — Pass raw `runtimeTask` (never goal-block-prefixed `augmentedTask`)
     // and bypass wrapper whenever inbound attachments are present so file_ids
     // and local files are never dropped by a bare text-only `send_task`.
-    text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length) }))
+    text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length || studioContext?.attachments) }))
       || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn, taskExpiresAtMs, studioContext);
   } catch (err: any) {
     const stopped = await stopTurn.reply(err);
@@ -10602,7 +10612,7 @@ async function processInbox() {
       if (taskLocalFileMode === "local_only") {
         taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
       }
-      const { images, extraLocalAttachmentPaths, failures, independentImages } = await resolveRuntimeAttachments(msg, msgMeta);
+      const { images, extraLocalAttachmentPaths, failures, parallelInputs } = await resolveRuntimeAttachments(msg, msgMeta);
       if (failures.length) warn(`[attachment] unavailable (${[...new Set(failures)].join(", ")})`);
       const inboundAttachmentCount = new Set([...images, ...extraLocalAttachmentPaths]).size;
       const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
@@ -10694,11 +10704,11 @@ async function processInbox() {
         enteredSelfTurn = true;
       }
       content += attachmentFailureNotice(failures);
-      const imagePaths = multiSessionActive && interactiveDashboardTask && msgType === "task"
-        && deliveryPolicy.replyExpected && independentImages ? images : undefined;
-      const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME) && !imagePaths
+      const attachments = multiSessionActive && interactiveDashboardTask && msgType === "task"
+        && deliveryPolicy.replyExpected && !isReadOnlyConsultTask({ text: content, meta: msgMeta }) ? parallelInputs : undefined;
+      const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME) && !attachments
         ? appendReadableAttachmentPaths(content, images)
-        : extraLocalAttachmentPaths.length > 0
+        : extraLocalAttachmentPaths.length > 0 && !attachments
           ? appendReadableAttachmentPaths(content, extraLocalAttachmentPaths)
           : content;
       const authenticatedNodeOwner = multiSessionActive
@@ -10724,12 +10734,12 @@ async function processInbox() {
             runtimeContent,
             from,
             logicalTaskId,
-            images,
+            attachments?.imagePaths ?? images,
             interactiveDashboardTask,
             deliveryPolicy.replyExpected,
             taskExpiresAtMs,
             multiSessionActive
-              ? { inboxId: msg.id, imagePaths, primaryOnly: !imagePaths && (inboundAttachmentCount > 0 || failures.length > 0),
+              ? { inboxId: msg.id, attachments, primaryOnly: !attachments && (inboundAttachmentCount > 0 || failures.length > 0),
                   authenticatedNodeOwner, message: msg, signal: deliveryAbort?.signal }
               : undefined,
           ).then((outcome) => {
