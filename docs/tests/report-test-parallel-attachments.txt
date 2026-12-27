@@ -1,0 +1,62 @@
+Independent attachment tasks
+
+Environment
+  Isolated Linux Docker runs with Node 22.23.4, Bun 1.3.14, temporary Git
+  worktrees, local Hub HTTP, disposable SQLite and a loopback model fixture.
+  No production Hub, account, provider call or deployment was used.
+
+Automated checks
+  Based on agent-network ab9113289 and agent-network-app c71b75a66.
+  Built the CLI and upload helper from source inside the test container.
+  From agent-node the following suite passed 291 tests (2,664 assertions).
+
+    bun test src/runtime/multi-session-studio.test.ts \
+      src/runtime/readable-attachment-prompt.test.ts \
+      src/cli-explicit-delegation.test.ts src/runtime/local-attachment-path.test.ts \
+      src/runtime/fetch-attachment.test.ts src/runtime/codex-app-server-bridge.test.ts \
+      src/runtime/codex-app-server/runtime.test.ts src/inbox-dispatch.test.ts \
+      src/inbox-dispatch-wiring.test.ts src/inbox-message-policy.test.ts \
+      src/inbox-task-isolation.test.ts
+
+  From server, bun test src/parallel-sessions-http.test.ts passed 3 tests.
+  The configuration projection accepts the live boolean capability and
+  suppresses it for disabled and legacy nodes. Replaying a user-authenticated
+  dashboard send with the same ID produced one inbox row.
+
+  The agent-node typecheck ratchet passed. Comparing TypeScript 5.9.3
+  diagnostics to a clean base with the same dependencies after removing
+  line and column numbers showed no changes (61 agent-node errors and
+  308 server errors on both revisions). These are not clean typechecks.
+
+Cross-repository smoke test
+  Used the app's capacity parser, HTTP uploads and task submission to a
+  local Hub. Codex SDK and Codex App Server used Codex CLI 0.133.0 with
+  simulated Responses. Antigravity and Grok used simulated ACP children.
+  Each of the four paths completed seven tasks with one reply per task.
+
+  1. Start with parallel tasks disabled. Enable two slots, check the
+     restart receipt and the node's advertised capabilities.
+  2. Hold the primary, send CSV, PNG and Markdown with Auto, then repeat
+     with the same client ID. Verify slot 2 sees just one batch. Compare
+     file bytes and order. Codex receives the PNG as a native image.
+     ACP receives three readable paths. Check staged file mode 0400.
+  3. While both slots are busy, enqueue a /main CSV and an Auto CSV.
+     Free slot 2. Verify the second CSV starts before the pinned task,
+     and temporary copies disappear after each turn.
+  4. Queue wrong-node and legacy requests. Neither may take the worker.
+     Release the primary. Verify all three use its original session.
+  5. Send another mixed batch when idle. Check the same primary sees all
+     inputs, all seven requests have replied and both slots are free.
+
+  App checks passed the build tsconfig typecheck, the parallel-sessions,
+  chat-queue-route and resend-image unit files, Expo web export and 31
+  Chromium cases in parallel-sessions and task-queue-6501. Browser runs
+  used a simulated Hub. No physical device or live provider was tested.
+
+Activation and rollback
+  Update Hub, node and app, enable parallel tasks and check the node's
+  multi_session.attachment_workers heartbeat. A single send can still
+  choose Primary. Reverting the app stops new automatic document sends.
+  An older Hub or node omits this capability. Existing service launch,
+  ports, proxies, credentials and backups are unchanged. No schema,
+  persistent storage format migration or new service is required.

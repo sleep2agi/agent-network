@@ -5,6 +5,8 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import type { MultiSessionStudio, MultiSessionStudioConfig } from "./multi-session-studio";
 import { LOCAL_ATTACHMENTS_MAX_COUNT } from "./local-attachment-path";
+import type { AttachmentVersion, ResolveResult } from "./fetch-attachment";
+import { isAllowlistedReadableAttachment } from "./readable-attachment-prompt";
 
 /** Only these controls are remotely editable. No workdir, policy, or verifier override. */
 export const LIVE_RESIZE_MAX = 8;
@@ -32,26 +34,52 @@ function supportsImageWorkers(runtime?: string): boolean {
   return runtime === "codex" || runtime === "codex-app-server";
 }
 
-/** Opt-in for this delivery only. The sender cannot supply any runtime paths. */
-export function acceptsParallelImages(input: {
+function supportsAttachmentWorkers(runtime?: string): boolean {
+  return supportsImageWorkers(runtime) || runtime === "grok" || runtime === "antigravity";
+}
+
+export type ParallelInputs = {
+  imagePaths: string[];
+  files: { path: string; bytes: number; position: number; version: AttachmentVersion }[];
+};
+
+/** Only resolved inputs can cross the slot boundary. Old image-only requests
+ * remain image-only, even when received by a newer node. */
+export function parallelAttachmentInputs(input: {
   runtime: string; nodeId?: string | null; text: string;
   meta: Record<string, unknown> | null;
   descriptors: readonly Record<string, unknown>[];
-  resolved: readonly string[]; trustedLocal: boolean; failures: readonly unknown[];
-}): boolean {
+  resolved: readonly Extract<ResolveResult, { ok: true }>[]; trustedLocal: boolean; failures: readonly unknown[];
+}): ParallelInputs | undefined {
   const { meta, descriptors, resolved } = input;
-  const hint = meta?.parallel_images;
-  if (!supportsImageWorkers(input.runtime) || !input.nodeId || !meta ||
-      !hint || typeof hint !== "object" || Array.isArray(hint)) return false;
+  if (!supportsAttachmentWorkers(input.runtime) || !input.nodeId || !meta) return;
+  const legacy = meta.parallel_attachments === undefined;
+  if (legacy && !supportsImageWorkers(input.runtime)) return;
+  if (!legacy && meta.parallel_images !== undefined) return;
+  const hint = legacy ? meta.parallel_images : meta.parallel_attachments;
+  if (!hint || typeof hint !== "object" || Array.isArray(hint)) return;
   const { node_id, count } = hint as Record<string, unknown>;
   if (node_id !== input.nodeId || count !== descriptors.length || count !== resolved.length ||
-      !count || count > LOCAL_ATTACHMENTS_MAX_COUNT || input.failures.length) return false;
-  if (meta.target_task_id || meta.parent_task_id || meta.reply_to ||
-      /^\s*「[^\n]*」\s*\n/.test(input.text) || sessionTarget(input.text, false).primaryOnly) return false;
-  // App-server also resolves PDFs and other documents into the same array.
-  return descriptors.every(a => typeof a.mime === "string" && /^image\/(?:png|jpeg|webp)$/i.test(a.mime)
-    && ((typeof a.file_id === "string" && a.file_id.length > 0)
-      || (input.trustedLocal && typeof a.local_rel_path === "string" && a.local_rel_path.length > 0)));
+      !count || count > LOCAL_ATTACHMENTS_MAX_COUNT || input.failures.length) return;
+  // Merging may have discarded malformed, duplicate or over-limit entries.
+  if ([meta.attachments, meta.local_attachments].some(list => Array.isArray(list) && list.length > count)) return;
+  if (meta.target_task_id || meta.parent_task_id || meta.reply_to || meta.steer ||
+      /^\s*「[^\n]*」\s*\n/.test(input.text) || sessionTarget(input.text, false).primaryOnly) return;
+  const inputs: ParallelInputs = { imagePaths: [], files: [] };
+  for (const [i, descriptor] of descriptors.entries()) {
+    const result = resolved[i];
+    const hub = result.source === "hub" && typeof descriptor.file_id === "string" && !!descriptor.file_id;
+    const local = result.source === "local" && input.trustedLocal && !!descriptor.local_rel_path;
+    if (!hub && !local) return;
+    const image = typeof descriptor.mime === "string" && /^image\/(?:png|jpeg|webp)$/i.test(descriptor.mime);
+    if (image && supportsImageWorkers(input.runtime)) {
+      inputs.imagePaths.push(result.localPath);
+    } else {
+      if (legacy || !result.version || (!local && !isAllowlistedReadableAttachment(descriptor))) return;
+      inputs.files.push({ path: result.localPath, bytes: result.bytes, position: i + 1, version: result.version });
+    }
+  }
+  return inputs;
 }
 
 export function parallelSnapshot(
@@ -74,6 +102,7 @@ export function parallelSnapshot(
     version: 1, enabled, primary_slot: 1, max_slots: limit, slots,
     ...(supported && workspaceReady ? { live_resize_max: LIVE_RESIZE_MAX } : {}),
     ...(enabled && supportsImageWorkers(runtime) ? { image_workers: true } : {}),
+    ...(enabled && supportsAttachmentWorkers(runtime) ? { attachment_workers: true } : {}),
     waiting: enabled ? (studio?.getWaitingCount() ?? 0) : 0,
     ...(!supported ? { blocked: "runtime" } : !workspaceReady ? { blocked: "workspace" } : {}),
   };

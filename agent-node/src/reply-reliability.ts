@@ -69,6 +69,27 @@ export class CommHubError extends Error {
   }
 }
 
+/** One outcome per failed-task reply attempt, including disk-backed retries.
+ * Correlate by task ID with queue_expired. Hub acceptance is not a read receipt. */
+export async function traceFailedReply<T extends { payload: unknown }>(
+  taskId: string, send: () => Promise<T>, log: (line: string) => void,
+): Promise<T> {
+  let outcome = "unconfirmed";
+  try {
+    const reply = await send();
+    const payload = reply.payload;
+    outcome = payload && typeof payload === "object" && "held_for_idle_redeliver" in payload
+      && payload.held_for_idle_redeliver === true ? "held_for_idle" : "hub_accepted";
+    return reply;
+  } catch (error) {
+    if (error instanceof CommHubError && error.appLevel) outcome = "hub_rejected";
+    throw error;
+  } finally {
+    // Diagnostics must never turn an accepted reply into a retry.
+    try { log(`[reply] failed_task_receipt ${JSON.stringify({ taskId, outcome })}`); } catch {}
+  }
+}
+
 export type ClassifyResult =
   | { kind: "ok"; payload: any }
   | { kind: "retryable"; error: CommHubError }

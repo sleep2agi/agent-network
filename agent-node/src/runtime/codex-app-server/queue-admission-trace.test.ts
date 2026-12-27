@@ -5,7 +5,8 @@
 // so the task could execute hours later with no listeners left to report it.
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "events";
-import { codexAppServerThink, type CodexAppServerRuntimeSession } from "./runtime";
+import { codexAppServerReplyOrThrow, codexAppServerThink, type CodexAppServerRuntimeSession } from "./runtime";
+import { runtimeErrorReplyText } from "../unverified-reply-text";
 
 const TRACE = "settled before admission";
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -14,6 +15,9 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 class StuckQueueBridge extends EventEmitter {
   queued = false;
   cancelCalls = 0;
+  queueDepth() { return this.queued ? 4 : 3; }
+  unsubmittedQueueIndex(_taskId: string): number | null { return this.queued ? 2 : null; }
+  activeTurnSubmittedAt() { return Date.now() - 7_000; }
   async submitTask(_input: { taskId: string }): Promise<{ started: false; queuedAt: number }> {
     this.queued = true;
     return { started: false, queuedAt: 1 };
@@ -136,11 +140,44 @@ describe("#1935 queue admission trace", () => {
     const bridge = new StuckQueueBridge();
     const logs: string[] = [];
     const result = await think(bridge, "t_deadline", logs, 30);
-    expect(result.replyText).toContain("在队列中等待");    // the existing marker
+    let delivered = "";
+    try { codexAppServerReplyOrThrow(result); }
+    catch (err) { delivered = runtimeErrorReplyText("codex-app-server", err); }
+    expect(delivered.startsWith("接收节点排队超时，本次未执行")).toBe(true);
+    expect(delivered).toContain("自动重排");
+    expect(delivered).toContain("重试");
+    expect(delivered).toContain("转交");
+    // Old Hub versions use the exact suffix to reconcile late queue receipts.
+    expect(delivered.endsWith("codex-app-server 错误: 任务 t_deadline 在队列中等待 1 秒仍未开始")).toBe(true);
+    const events = logs.filter(l => l.startsWith("[codex-app-server] queue_expired "));
+    expect(events).toHaveLength(1);
+    const data = JSON.parse(events[0].slice(events[0].indexOf("{")));
+    expect(data).toMatchObject({ taskId: "t_deadline", budgetMs: 30, depth: 4, waitingAhead: 2, unsubmitted: true });
+    expect(data.waitedMs).toBeGreaterThanOrEqual(25);
+    expect(data.activeTurnAgeMs).toBeGreaterThanOrEqual(6_990);
+    expect(data).not.toHaveProperty("text");
     expect(result.queued).toBe(true);
     expect(bridge.cancelCalls).toBe(1);
     expect(bridge.queued).toBe(false);                   // removed, as designed
     expect(logs.join("\n")).not.toContain(TRACE);        // not double-reported
+  });
+
+  test("removing a row after a submission attempt does not invite duplicate execution", async () => {
+    const bridge = new StuckQueueBridge();
+    bridge.unsubmittedQueueIndex = () => null;
+    const logs: string[] = [];
+    const receipts: string[] = [];
+    const result = await codexAppServerThink({ bridge } as unknown as CodexAppServerRuntimeSession, {
+      taskId: "t_uncertain", text: "private body", queueTimeoutMs: 30, reconciliationIntervalMs: 0,
+      log: line => logs.push(line), onQueueReceipt: receipt => { receipts.push(receipt.phase); },
+    });
+    expect(bridge.queued).toBe(false);
+    expect(result.failed).toBe(true);
+    expect(result.replyText).toContain("先核对");
+    expect(result.replyText).not.toContain("仍未开始");
+    expect(result.replyText).not.toContain("本次未执行");
+    expect(receipts).not.toContain("not_started");
+    expect(logs.join(" ")).not.toContain("private body");
   });
 
   test("CONTROL — a task that really starts and replies is NOT reported as unadmitted", async () => {
