@@ -110,6 +110,18 @@ function writeAtomicPrivateJson(filePath: string, entries: string[]): void {
   }
 }
 
+/** Per-row negotiation. Never substitute the logical task id for the transport id. */
+export function replyAckInboxId(row: { type?: string; id?: string; reply_ack_capable?: unknown }, failed: boolean) {
+  return !failed && row.type === "task" && row.reply_ack_capable === true
+    && typeof row.id === "string" && row.id.length > 0 && row.id.length <= 200 ? row.id : undefined;
+}
+
+export function replyConfirmedAck(id: string | undefined, payload: unknown): boolean {
+  if (!id || !payload || typeof payload !== "object") return false;
+  const reply = payload as Record<string, unknown>;
+  return reply.ok === true && reply.acked_inbox_id === id && !reply.held_for_idle_redeliver && !reply.late;
+}
+
 export function createDeliveryAckTracker(opts?: DeliveryAckTrackerOptions) {
   const persistPath = typeof opts?.persistPath === "string" && opts.persistPath.trim()
     ? opts.persistPath

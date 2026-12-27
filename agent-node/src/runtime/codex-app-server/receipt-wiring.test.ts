@@ -17,13 +17,14 @@ describe("#703 production receipt wiring", () => {
 
   test("normal and queued delivery remove the ledger only after sendReply succeeds", () => {
     const direct = cli.slice(cli.indexOf("async function deliverReplyReliably("), cli.indexOf("// ── Telegram"));
-    expect(direct.indexOf("await sendReply(target, safeBody, taskId, failed, queueInboxId)")).toBeGreaterThan(0);
+    expect(direct.indexOf("await sendReply(target, safeBody, taskId, failed, queueInboxId, ackInboxId)")).toBeGreaterThan(0);
     expect(direct.indexOf("turnReceiptLedger?.remove(taskId)")).toBeGreaterThan(
-      direct.indexOf("await sendReply(target, safeBody, taskId, failed, queueInboxId)"),
+      direct.indexOf("await sendReply(target, safeBody, taskId, failed, queueInboxId, ackInboxId)"),
     );
     const drain = cli.slice(cli.indexOf("async function drainPendingReplies"), cli.indexOf("// #168 inflight guard"));
+    expect(drain).toContain("await sendReply(entry.to, entry.text, entry.taskId, entry.failed, entry.queueInboxId, entry.ackInboxId)");
     expect(drain.indexOf("turnReceiptLedger?.remove(entry.taskId)")).toBeGreaterThan(
-      drain.indexOf("await sendReply(entry.to, entry.text, entry.taskId, entry.failed, entry.queueInboxId)"),
+      drain.indexOf("await sendReply(entry.to, entry.text, entry.taskId, entry.failed, entry.queueInboxId, entry.ackInboxId)"),
     );
   });
 
@@ -33,9 +34,9 @@ describe("#703 production receipt wiring", () => {
       direct.indexOf("if (e instanceof CommHubError && e.appLevel)"),
       direct.indexOf("// Transient", direct.indexOf("if (e instanceof CommHubError && e.appLevel)")),
     );
-    expect(rejected).toContain("clearPendingReply(target, taskId, queueInboxId)");
+    expect(rejected).toContain("clearPendingReply(target, taskId, queueInboxId, ackInboxId)");
     expect(rejected).toContain("turnReceiptLedger?.remove(taskId)");
-    expect(rejected.indexOf("turnReceiptLedger?.remove(taskId)")).toBeLessThan(rejected.indexOf('return "rejected"'));
+    expect(rejected.indexOf("turnReceiptLedger?.remove(taskId)")).toBeLessThan(rejected.indexOf("return outcome"));
   });
 
   test("terminal peer replies enter the runtime without creating a reply ledger row", () => {
@@ -57,7 +58,8 @@ describe("#703 production receipt wiring", () => {
     expect(recovery).not.toContain("processTask(");
     expect(recovery).toContain("for (const expired of recovery.expiredQueued)");
     expect(recovery).toContain("turnReceiptLedger.load().filter((row) => receiptQueuedExpired(row))");
-    expect(recovery).toContain("clearPendingReply(expired.replyTo, expired.taskId)");
+    expect(recovery).toContain("clearRecordedReply(expired)");
+    expect(cli).toContain("clearPendingReply(entry.replyTo, entry.taskId, undefined, entry.inboxId)");
     expect(recovery).toContain("turnReceiptLedger.remove(expired.taskId)");
     expect(recovery).toContain("dropping receipt_queued");
   });

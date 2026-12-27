@@ -84,6 +84,31 @@ describe("CommHub durable poll compensation", () => {
     expect(poller.wasConsumed({ id: "another-row", task_id: "another-task", type: "task", meta: { source: "dashboard-chat", auth_origin: "user", client_request_id: requestId } })).toBe(true);
   });
 
+  test("#3799 a current, Hub-bound replacement survives an older consumed turn and runs only once", () => {
+    const h = harness();
+    const init = () => createCommHubPollCompensator({ cursorPath: h.cursorPath, adapters: h.adapters });
+    const old = { id: "logical", type: "task", task_id: "logical", reply_ack_capable: true };
+    const retry = { ...old, id: "new-attempt" };
+    init().recordLifecycle("logical", "consumed", old.id);
+    const restarted = init();
+    expect(restarted.wasConsumed(old)).toBe(true);
+    expect(restarted.wasConsumed({ ...retry, reply_ack_capable: undefined })).toBe(true);
+    expect(restarted.wasConsumed({ ...retry, type: "reply" })).toBe(true);
+    expect(restarted.wasConsumed(retry)).toBe(false);
+    restarted.recordLifecycle("logical", "consumed", retry.id);
+    expect(init().wasConsumed(retry)).toBe(true);
+    init().recordConsumed(retry);
+    expect(init().wasConsumed(retry)).toBe(true);
+    expect(init().wasConsumed({ ...retry, id: "third-attempt" })).toBe(false);
+  });
+
+  test("an old cursor with no exact delivery keeps conservative replay protection", () => {
+    const h = harness();
+    const poller = createCommHubPollCompensator({ cursorPath: h.cursorPath, adapters: h.adapters });
+    poller.recordLifecycle("legacy", "consumed");
+    expect(poller.wasConsumed({ id: "transport", task_id: "legacy", type: "task", reply_ack_capable: true })).toBe(true);
+  });
+
   test("an unstarted attempt is ACK-only across restart, a new delivery can still run once", () => {
     const h = harness();
     const init = () => createCommHubPollCompensator({ cursorPath: h.cursorPath, adapters: h.adapters });
