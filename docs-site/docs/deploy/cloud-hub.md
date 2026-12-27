@@ -80,15 +80,15 @@ set -eu
 . /etc/os-release
 test "$ID:$VERSION_ID:$(uname -m)" = ubuntu:24.04:x86_64
 test -z "$(ss -Hltn '( sport = :80 or sport = :443 or sport = :9200 )')"
-if id anethub >/dev/null 2>&1 || [ -e /home/anethub ] ||
+if id anethub >/dev/null 2>&1 || [ -e /var/lib/anethub ] ||
    [ -e /etc/caddy/Caddyfile ] || [ -e /etc/systemd/system/anet-hub.service ]; then
   echo 'Existing user or service. Stop and check.'
   exit 1
 fi
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl xz-utils caddy
-useradd -m -s /bin/bash anethub
-chmod 700 /home/anethub
+useradd -m -d /var/lib/anethub -s /bin/bash anethub
+chmod 700 /var/lib/anethub
 SETUP
 ```
 
@@ -131,12 +131,12 @@ Wants=network-online.target
 
 [Service]
 User=anethub
-WorkingDirectory=/home/anethub
-Environment=HOME=/home/anethub
-Environment=PATH=/home/anethub/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=/var/lib/anethub
+Environment=HOME=/var/lib/anethub
+Environment=PATH=/var/lib/anethub/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=COMMHUB_REGISTRATION=closed
 UMask=0077
-ExecStart=/home/anethub/.local/bin/commhub-server --host 127.0.0.1 --port 9200
+ExecStart=/var/lib/anethub/.local/bin/commhub-server --host 127.0.0.1 --port 9200
 Restart=on-failure
 RestartSec=5
 
@@ -266,4 +266,4 @@ sudo cp -p /etc/caddy/Caddyfile.before-anet /etc/caddy/Caddyfile &&
 sudo systemctl reload caddy
 ```
 
-**后续维护**　服务文件在 `/etc/systemd/system/anet-hub.service`，Caddy 配置在 `/etc/caddy/Caddyfile`。定期在停服窗口加密备份 `/home/anethub/.commhub`（数据库）和 `/home/anethub/.anet`（配置、凭据及 `server/uploads` 下的附件），另存到受限的异机存储。恢复时先隔离入口，在相同版本上还原目录和属主，再复查本机健康、身份和 HTTPS。[迁移与恢复](/deploy/hub-migration) · [公网部署清单](/deploy/production)
+**后续维护**　服务文件在 `/etc/systemd/system/anet-hub.service`，Caddy 配置在 `/etc/caddy/Caddyfile`。定期在停服窗口加密备份 `/var/lib/anethub/.commhub`（数据库）和 `/var/lib/anethub/.anet`（配置、凭据及 `server/uploads` 下的附件），另存到受限的异机存储。恢复时先隔离入口，在相同版本上还原目录和属主，再复查本机健康、身份和 HTTPS。[迁移与恢复](/deploy/hub-migration) · [公网部署清单](/deploy/production)

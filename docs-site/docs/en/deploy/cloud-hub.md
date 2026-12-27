@@ -80,15 +80,15 @@ set -eu
 . /etc/os-release
 test "$ID:$VERSION_ID:$(uname -m)" = ubuntu:24.04:x86_64
 test -z "$(ss -Hltn '( sport = :80 or sport = :443 or sport = :9200 )')"
-if id anethub >/dev/null 2>&1 || [ -e /home/anethub ] ||
+if id anethub >/dev/null 2>&1 || [ -e /var/lib/anethub ] ||
    [ -e /etc/caddy/Caddyfile ] || [ -e /etc/systemd/system/anet-hub.service ]; then
   echo 'Existing user or service. Stop and check.'
   exit 1
 fi
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl xz-utils caddy
-useradd -m -s /bin/bash anethub
-chmod 700 /home/anethub
+useradd -m -d /var/lib/anethub -s /bin/bash anethub
+chmod 700 /var/lib/anethub
 SETUP
 ```
 
@@ -131,12 +131,12 @@ Wants=network-online.target
 
 [Service]
 User=anethub
-WorkingDirectory=/home/anethub
-Environment=HOME=/home/anethub
-Environment=PATH=/home/anethub/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=/var/lib/anethub
+Environment=HOME=/var/lib/anethub
+Environment=PATH=/var/lib/anethub/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=COMMHUB_REGISTRATION=closed
 UMask=0077
-ExecStart=/home/anethub/.local/bin/commhub-server --host 127.0.0.1 --port 9200
+ExecStart=/var/lib/anethub/.local/bin/commhub-server --host 127.0.0.1 --port 9200
 Restart=on-failure
 RestartSec=5
 
@@ -266,4 +266,4 @@ sudo cp -p /etc/caddy/Caddyfile.before-anet /etc/caddy/Caddyfile &&
 sudo systemctl reload caddy
 ```
 
-**Maintenance** · Keep `/etc/systemd/system/anet-hub.service` and `/etc/caddy/Caddyfile` with your deployment records. Stop the service before backing up `/home/anethub/.commhub` (database) and `/home/anethub/.anet` (settings, credentials and attachments in `server/uploads`). Restrict and encrypt off-host copies. To restore, isolate the host, install the same versions, restore files and ownership, and check local health, identity and HTTPS. [Migration](/en/deploy/hub-migration) · [Production checklist](/en/deploy/production)
+**Maintenance** · Keep `/etc/systemd/system/anet-hub.service` and `/etc/caddy/Caddyfile` with your deployment records. Stop the service before backing up `/var/lib/anethub/.commhub` (database) and `/var/lib/anethub/.anet` (settings, credentials and attachments in `server/uploads`). Restrict and encrypt off-host copies. To restore, isolate the host, install the same versions, restore files and ownership, and check local health, identity and HTTPS. [Migration](/en/deploy/hub-migration) · [Production checklist](/en/deploy/production)
