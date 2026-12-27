@@ -109,8 +109,12 @@ export interface ResolveAttachmentDeps {
   trustedLocalRoots?: string[];
 }
 
+/** Keep a resolver-owned check for queued copies. Direct local transfers can
+ * be large, so use the file change time from the existing final stat. */
+export type AttachmentVersion = { sha256: string } | { ctimeMs: number };
+
 export type ResolveResult =
-  | { ok: true; localPath: string; cached: boolean; bytes: number; source?: "local" | "hub" | "legacy_path" }
+  | { ok: true; localPath: string; cached: boolean; bytes: number; source?: "local" | "hub" | "legacy_path"; version?: AttachmentVersion }
   | { ok: false; error: string; code: "no_file_id_no_path" | "file_id_invalid" | "size_exceeded" | "fetch_failed" | "write_failed" | "auth_failed" | "not_found" | "untrusted_local_path" | "integrity_failed" | "hub_unavailable" | "unsupported_attachment" };
 
 function trustedLocalRoots(deps: ResolveAttachmentDeps): string[] {
@@ -186,6 +190,7 @@ export async function resolveAttachmentToLocalPath(
           cached: true,
           bytes: localRes.bytes,
           source: "local",
+          version: { ctimeMs: localRes.ctimeMs },
         };
       }
       if (localRes.kind === "security_reject" || localRes.kind === "size_exceeded") {
@@ -341,7 +346,7 @@ async function downloadHubAttachment(
         const hash = createHash("sha256");
         for await (const chunk of createReadStream(localPath)) hash.update(chunk);
         if (hash.digest("hex") === probe.sha256) {
-          return { ok: true, localPath, cached: true, bytes: st.size, source: "hub" };
+          return { ok: true, localPath, cached: true, bytes: st.size, source: "hub", version: { sha256: probe.sha256 } };
         }
       }
     } catch { /* Missing or evicted during validation. Fetch a fresh copy. */ }
@@ -453,16 +458,17 @@ async function downloadHubAttachment(
     } finally {
       await writer.close();
     }
+    const digest = hash.digest("hex");
     if ((size !== undefined && bytes !== size)
         || (lenHeader && !res.headers.has("Content-Encoding") && bytes !== Number(lenHeader))
-        || (sha256 && hash.digest("hex") !== sha256)) return mismatch;
+        || (sha256 && digest !== sha256)) return mismatch;
     try {
       renameOverExistingSync(tmpPath, localPath);
       published = true;
     } catch {
       return { ok: false, code: "write_failed", error: "attachment cache publish failed" };
     }
-    return { ok: true, localPath, cached: false, bytes, source: "hub" };
+    return { ok: true, localPath, cached: false, bytes, source: "hub", version: { sha256: digest } };
   } catch {
     return { ok: false, code: "write_failed", error: "attachment cache write failed" };
   } finally {
