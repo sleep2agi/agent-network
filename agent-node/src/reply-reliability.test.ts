@@ -27,11 +27,35 @@ import { join } from "path";
 import { tmpdir } from "os";
 import {
   classifyCommHubResponse,
+  traceFailedReply,
   CommHubError,
   PendingReplyQueue,
   quickHash,
 } from "./reply-reliability";
 import { createCredentialRedactor } from "./credential-redaction";
+
+describe("failed task receipt diagnostics", () => {
+  test("a lost response stays unconfirmed until a retry, including a Hub hold", async () => {
+    const events: unknown[] = [];
+    const collect = (line: string) => events.push(JSON.parse(line.slice(line.indexOf("{"))));
+    const run = (send: () => Promise<{ payload: unknown }>) => traceFailedReply("id_1935", send, collect);
+    const lost = new Error("private transport details");
+    const rejected = new CommHubError("private reason", { appLevel: true });
+    await expect(run(async () => { throw lost; })).rejects.toBe(lost);
+    for (const hold of [true, false]) {
+      const response = { payload: { held_for_idle_redeliver: hold, text: "private body" } };
+      expect(await run(async () => response)).toBe(response);
+    }
+    await expect(run(async () => { throw rejected; })).rejects.toBe(rejected);
+    expect(events).toEqual(["unconfirmed", "held_for_idle", "hub_accepted", "hub_rejected"]
+      .map(outcome => ({ taskId: "id_1935", outcome })));
+  });
+
+  test("telemetry failure cannot change settlement", async () => {
+    const response = { payload: null };
+    expect(await traceFailedReply("id", async () => response, () => { throw new Error(); })).toBe(response);
+  });
+});
 
 describe("classifyCommHubResponse", () => {
   test("returns ok with parsed application payload (the happy path)", () => {

@@ -1,6 +1,16 @@
 import type { Refusal } from "./queue-policy";
 import { randomUUID } from "node:crypto";
 
+export function formatQueueTimeoutLabel(ms: number): string {
+  return ms >= 60_000 ? `${Math.ceil(ms / 60_000)} 分钟` : `${Math.ceil(ms / 1000)} 秒`;
+}
+
+/** Old Hubs match this exact suffix to join a late receipt to its failed reply. */
+export function queueExpiredReply(taskId: string, waitMs: number): string {
+  return "接收节点排队超时，本次未执行。请先查看任务状态，若未自动重排，可重试或转交空闲节点。\n"
+    + `codex-app-server 错误: 任务 ${taskId} 在队列中等待 ${formatQueueTimeoutLabel(waitMs)}仍未开始`;
+}
+
 /** Positive FIFO evidence only. Never carries task text, other senders or model progress. */
 export interface QueueReceipt {
   version: 1;
