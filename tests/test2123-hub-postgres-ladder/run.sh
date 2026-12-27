@@ -201,6 +201,7 @@ run_pg_tests_rc anet_get_inbox_paging_test src/get-inbox-pagination-http.test.ts
 # completion ownership. Use a fresh database for each suite, as on SQLite.
 run_pg_tests_rc anet_inbox_lease_test src/inbox-consumer-lease.test.ts
 run_pg_tests_rc anet_inbox_ownership_test src/task-late-reply-http.test.ts
+run_pg_tests_rc anet_peer_reply_test src/peer-reply-atomic.test.ts
 # #1896 / #1879: child notices cannot complete an ordinary parent.
 run_pg_tests_rc anet_child_attempt_test src/chain-attempt-dedup.test.ts
 # #563: a granted member sees the whole timeline of a node they can see (addAgentTimelineScope — NOT IN subqueries

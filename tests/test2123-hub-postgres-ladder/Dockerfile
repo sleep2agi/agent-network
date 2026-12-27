@@ -15,6 +15,9 @@ COPY server/package.json server/package-lock.json ./
 RUN bun install --frozen-lockfile
 COPY server/src ./src
 COPY server/bin ./bin
+# The peer-reply suite uses the real node fallback and reply helpers.
+COPY agent-node/src/peer-reply-send.ts agent-node/src/reply-reliability.ts agent-node/src/credential-redaction.ts /work/agent-node/src/
+COPY agent-node/src/shared/windows-rename-retry.ts /work/agent-node/src/shared/
 COPY tests/test601-hub-scheduled-tasks/race-worker.ts /work/tests/test601-hub-scheduled-tasks/race-worker.ts
 COPY tests/test2123-hub-postgres-ladder /work/tests/test2123-hub-postgres-ladder
 RUN chmod +x /work/tests/test2123-hub-postgres-ladder/run.sh
