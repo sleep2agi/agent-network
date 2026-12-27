@@ -232,7 +232,7 @@ export async function createCommhubSdkMcpServer(
     tools: [
       tool(
         "send_task",
-        "Dispatch a task to another agent (by alias). Returns task_id. Pass parent_task_id so the hub can chain replies back to the originator.",
+        "Dispatch a task to another agent (by alias). Returns task_id. Link related work with parent_task_id. Use meta.chain=true only to delegate the final answer.",
         {
           alias: z.string().describe("Target agent alias"),
           task: z.string().describe("Task content"),

@@ -2,7 +2,7 @@
 // dispatcher participation.
 //
 // This file is the trimmed re-implementation of PR #1940 on current main. The
-// original candidate carried four coupled behavioural changes; two of them
+// original candidate carried four coupled behavioural changes; some of them
 // contradict decisions this repository made AFTER that candidate was written,
 // so they are deliberately NOT implemented here:
 //
@@ -13,10 +13,8 @@
 //     `status IN ('created','delivered')`, and task-stale-open-http.test.ts pins
 //     that an old acked row stays open while #519 is disabled.
 //
-//   * D(parent row) — "a child result must never complete its parent". #690
-//     (scheduled-run-terminal.test.ts) is built on the opposite contract: a
-//     scheduled/dispatched parent whose executor answers through a child must
-//     reach a terminal state and carry its scheduler-run mirror with it.
+//   * #1896 / #1879 separate lineage from permission to finish an open
+//     parent. #690 still applies to a verified, direct scheduled handoff.
 //
 //   * A — "never infer parent_task_id". #668 restored the inference on purpose
 //     (`send_task` would otherwise lose the chain whenever a node forgets the id)
@@ -29,8 +27,8 @@
 //      `completed_at` moved forward long after it finished (observed: 22 minutes
 //      later). The child result is still preserved as an audit row plus a notice
 //      to the parent's author, but the parent row now stays byte-identical.
-//   O) An OPEN parent is still completed by the chain — that is the #690
-//      contract, pinned below so a future edit cannot quietly drop it.
+//   O) An ordinary OPEN parent remains owned by its executor. Only a
+//      verified handoff may supply a final answer on its behalf.
 //   R) One ATTEMPT of a child result is recorded against a parent at most once:
 //      a replayed reply no longer fans out into a second audit row and a second
 //      notice.
@@ -205,12 +203,12 @@ describe("T — a terminal parent stays byte-identical", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────
-// O — an OPEN parent is still completed by the chain (#690 contract)
+// O — ordinary replies are progress, even when the child failed
 // ─────────────────────────────────────────────────────────────────────
 
-describe("O — an open parent is still completed by the chain (#690)", () => {
+describe("O — ordinary child results never finish an open parent (#1896, #1879)", () => {
   for (const state of ["created", "delivered", "acked", "running"]) {
-    test(`parent status=${state}: reaches replied with the child result`, () => {
+    test(`parent status=${state}: retains its own reply path`, () => {
       const parent = insertTask({
         from_name: BOSS, to_name: PEER, status: state, content: `cpt-o parent in ${state}`,
       });
@@ -223,11 +221,78 @@ describe("O — an open parent is still completed by the chain (#690)", () => {
       chainReplyToParent(child, `OPEN-CHILD-${state}`, "replied", 5, NET);
 
       const after = taskById(parent);
-      expect(after?.status).toBe("replied");
-      expect(after?.result).toContain(`OPEN-CHILD-${state}`);
-      expect(after?.completed_at).toBeTruthy();
+      expect(after?.status).toBe(state);
+      expect(after?.result).toBeNull();
+      expect(after?.completed_at).toBeNull();
+      const event = db.get<{ detail: string }>(
+        "SELECT detail FROM task_events WHERE task_id = ?1 AND event_type = 'task.child_result'", parent);
+      expect(JSON.parse(event!.detail)).toMatchObject({ child_task_id: child, status: "replied", hop: "completion" });
       expect(chainEvents(parent)).toBe(1);
       expect(childNotices(`OPEN-CHILD-${state}`)).toBe(1);
+    });
+  }
+});
+
+describe("#1896 and #1879: executor, withdrawal and delegation", () => {
+  test("an ordinary reply does not block the executor's later send_reply", async () => {
+    const parent = insertTask({ from_name: BOSS, to_name: PEER, status: "running", content: "write summary" });
+    const child = insertTask({ from_name: PEER, to_name: TARGET, status: "replied", content: "probe", parent_task_id: parent });
+    insertTransport(child);
+    chainReplyToParent(child, "PROBE-OK", "replied", 5, NET);
+    const reply = await call(handlers().send_reply, {
+      alias: PEER, text: "executor answer", in_reply_to: parent, status: "replied", network_id: NET,
+    });
+    expect(reply.ok).toBe(true);
+    expect(taskById(parent)).toMatchObject({ status: "replied", result: "executor answer" });
+    expect(taskById(parent)?.completed_at).toBeTruthy();
+  });
+
+  test("a failed child leaves cancellation open and a late sibling cannot undo withdrawal", async () => {
+    const parent = insertTask({ from_name: BOSS, to_name: PEER, status: "acked", content: "withdraw request" });
+    const transport = insertTransport(parent, PEER);
+    const child = insertTask({ from_name: PEER, to_name: TARGET, status: "failed", content: "probe", parent_task_id: parent });
+    const sibling = insertTask({ from_name: PEER, to_name: TARGET, status: "replied", content: "later", parent_task_id: parent });
+    insertTransport(child);
+    insertTransport(sibling);
+    chainReplyToParent(child, "probe failed", "failed", 5, NET);
+    expect(taskById(parent)).toMatchObject({ status: "acked", result: null, completed_at: null });
+    expect(db.get<{ acked: number }>("SELECT acked FROM inbox WHERE id=?1", transport)?.acked).toBe(0);
+    const reply = await call(handlers().cancel_task, { task_id: parent, reason: "withdrawn", network_id: NET });
+    expect(reply.cancelled).toBe(true);
+    const withdrawn = taskById(parent);
+    expect(withdrawn).toMatchObject({ status: "cancelled", result: "withdrawn" });
+    expect(db.get<{ acked: number }>("SELECT acked FROM inbox WHERE id=?1", transport)?.acked).toBe(1);
+    chainReplyToParent(sibling, "late answer", "replied", 5, NET);
+    expect(taskById(parent)).toEqual(withdrawn);
+    expect(chainEvents(parent)).toBe(2);
+  });
+
+  for (const mode of ["explicit", "inferred", "wrong-executor", "retried-parent", "failed", "reply-meta-only"] as const) {
+    test(`handoff requires positive evidence on this dispatch: ${mode}`, () => {
+      const parent = insertTask({ from_name: BOSS, to_name: PEER, status: "running", content: "parent" });
+      db.run("UPDATE tasks SET to_node_id=?2 WHERE task_id=?1", [parent, `n_${PEER}`]);
+      insertTransport(parent, PEER);
+      const status = mode === "failed" ? "failed" : "replied";
+      const child = insertTask({ from_name: PEER, to_name: TARGET, status, content: "subtask", parent_task_id: parent });
+      const id = insertTransport(child);
+      const metadata = JSON.stringify({ auth_origin: "node", parent_source: mode === "inferred" ? "inferred" : "explicit", chain: true });
+      db.run("UPDATE tasks SET from_node_id=?2, meta_json=?3 WHERE task_id=?1",
+        [child, `n_${mode === "wrong-executor" ? THIRD : PEER}`, metadata]);
+      if (mode !== "reply-meta-only") db.run("UPDATE inbox SET meta_json=?2 WHERE id=?1", [id, metadata]);
+      if (mode === "retried-parent") insertTransport(parent, PEER, "retry");
+      chainReplyToParent(child, "child result", status, 5, NET);
+      if (mode === "explicit") {
+        expect(taskById(parent)?.status).toBe("replied");
+        expect(taskById(parent)?.result).toContain("child result");
+      } else {
+        expect(taskById(parent)).toMatchObject({ status: "running", result: null, completed_at: null });
+      }
+      // A handoff also logs the actual task transition, distinct from its notice.
+      expect(chainEvents(parent)).toBe(mode === "explicit" ? 2 : 1);
+      expect(db.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?1 AND event_type='task.child_result'", parent,
+      )?.n).toBe(1);
+      if (mode === "inferred") expect(childNotices("child result")).toBe(0);
     });
   }
 });

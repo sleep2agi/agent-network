@@ -156,8 +156,13 @@ describe("#690 scheduled run follows the real task lifecycle", () => {
 
   test("task and run terminal transition roll back together on an injected run-write failure", async () => {
     const { taskId, runId } = seedScheduledTask();
-    db.exec(
-      `CREATE TRIGGER test690_fail_run_terminal
+    // Inject the same failed write on both engines. PostgreSQL supports
+    // a per-run CHECK constraint without requiring a trigger function.
+    const pg = db.dialect === "postgres";
+    db.exec(pg
+      ? `ALTER TABLE scheduled_task_runs ADD CONSTRAINT test690_injected_run_failure
+         CHECK (run_id <> '${runId}' OR status <> 'replied')`
+      : `CREATE TRIGGER test690_fail_run_terminal
          BEFORE UPDATE OF status ON scheduled_task_runs
          WHEN NEW.run_id = '${runId}' AND NEW.status = 'replied'
        BEGIN
@@ -176,7 +181,9 @@ describe("#690 scheduled run follows the real task lifecycle", () => {
     } catch (error: any) {
       threw = /test690_injected_run_failure/.test(String(error?.message || error));
     } finally {
-      db.exec("DROP TRIGGER IF EXISTS test690_fail_run_terminal");
+      db.exec(pg
+        ? "ALTER TABLE scheduled_task_runs DROP CONSTRAINT test690_injected_run_failure"
+        : "DROP TRIGGER IF EXISTS test690_fail_run_terminal");
     }
     expect(threw).toBe(true);
     expect(db.get<{ status: string }>("SELECT status FROM tasks WHERE task_id = ?1", taskId)?.status).toBe("delivered");
@@ -241,19 +248,30 @@ describe("#690 scheduled run follows the real task lifecycle", () => {
     expect(readRun(runId).completed_at).toBeTruthy();
   });
 
-  test("child auto-chain terminalizes a scheduled parent", () => {
-    const { taskId: parentId, runId } = seedScheduledTask();
-    const childId = `child_${crypto.randomUUID()}`;
-    db.run(
-      `INSERT INTO tasks
-         (task_id, parent_task_id, from_name, to_name, priority, status, content, requires_response, created_at, network_id)
-       VALUES (?1, ?2, ?3, 'A站负责人', 'normal', 'replied', 'verify candidate', 'reply', datetime('now'), ?4)`,
-      [childId, parentId, ALIAS, NET],
-    );
-    const result = chainReplyToParent(childId, "news_id=14519", "replied", 5, NET);
-    expect(result.chained).toBe(true);
-    expect(readRun(runId).status).toBe("replied");
-  });
+  for (const mode of ["delegated", "probe", "inferred", "failed", "no-dispatch", "other-node"] as const) {
+    test(`scheduled parent accepts only a direct executor handoff: ${mode}`, () => {
+      const { taskId: parentId, runId } = seedScheduledTask();
+      const childId = `child_${crypto.randomUUID()}`;
+      const status = mode === "failed" ? "failed" : "replied";
+      const meta = JSON.stringify({ auth_origin: "node", parent_source: mode === "inferred" ? "inferred" : "explicit",
+        ...(mode === "probe" ? { chain: false } : {}) });
+      db.run(
+        `INSERT INTO tasks
+           (task_id, parent_task_id, from_name, from_node_id, to_name, priority, status, content, requires_response, created_at, network_id)
+         VALUES (?1, ?2, ?3, ?4, 'A站负责人', 'normal', ?5, 'verify candidate', 'reply', datetime('now'), ?6)`,
+        [childId, parentId, ALIAS, mode === "other-node" ? "other" : NODE, status, NET],
+      );
+      if (mode !== "no-dispatch") {
+        db.run(`INSERT INTO inbox (id, task_id, session_name, type, content, network_id, meta_json)
+                VALUES (?1, ?1, 'A站负责人', 'task', 'verify candidate', ?2, ?3)`, [childId, NET, meta]);
+      }
+      const result = chainReplyToParent(childId, "news_id=14519", status, 5, NET);
+      expect(result.chained).toBe(mode !== "inferred");
+      const expected = mode === "delegated" ? "replied" : "delivered";
+      expect(readRun(runId).status).toBe(expected);
+      expect(db.get<{ status: string }>("SELECT status FROM tasks WHERE task_id = ?1", parentId)?.status).toBe(expected);
+    });
+  }
 
   test("forged metadata cannot cross-bind another task or network run", async () => {
     const victim = seedScheduledTask("delivered", "victim");

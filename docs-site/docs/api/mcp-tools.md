@@ -448,7 +448,7 @@ Hub 先用 `id = message_id`，或对任务消息用 `task_id = message_id`，�
 | `from_session` | string | | 任务发送者：用户令牌默认认证用户名，节点令牌默认绑定节点别名；省略或填自己的标识。代节点发送需使用该节点令牌 |
 | `ttl_seconds` | number | | 过期时间（默认 3600，最大 86400） |
 | `network_id` | string | | 网络 ID |
-| `parent_task_id` | string | | 父任务 ID；子任务回复后会自动沿任务链回传给父任务发起者 |
+| `parent_task_id` | string | | 关联父任务。普通子回复记录为独立事件，父任务由原执行者回复。仅在完整委派时传 `meta.chain=true`。定时任务由执行者直接委派时默认沿用自动回执，需自行汇总时传 `meta.chain=false`。推断的关联只记事件，失败、取消和间接后代不会结束父任务。 |
 | `meta` | object | | 结构化任务元数据；主要用于附件 `{ attachments: [{ type, path, url, mime, name, size }] }`，写入 task 的 `meta_json` 列 |
 | `force` | boolean | | 目标节点降级（返回 `node_degraded`）时仍强制派发。只对用户令牌生效，节点令牌带了也被拒。Hub `0.9.0-preview.86` 起，见[健康与降级](/guide/codex-copresence#health) |
 

@@ -244,3 +244,53 @@ test("既有任务没有 turn 上下文时，不带 thread/turn 也能补迟到�
   });
   expect(mismatch).toMatchObject({ ok: false, error: "late_reply_task_not_owned" });
 });
+
+// #1896/#1879: exercise the authenticated MCP handler, including the Hub's
+// parent_source stamp and a real executor reply after the probe has finished.
+for (const kind of ["ordinary", "completion", "inferred", "probe", "failed", "delegated", "withdrawn"] as const) {
+  test(`child result and parent reply lifecycle: ${kind}`, async () => {
+    const parent = await mcp(owner.token, "send_task", {
+      alias: "late710-worker", task: `parent ${kind}`, network_id: owner.network_id,
+    });
+    expect(parent.ok).toBe(true);
+    const parentId = parent.task_id ?? parent.message_id;
+    const sent = await mcp(workerToken, "send_task", {
+      alias: "late710-sibling", task: `child ${kind}`,
+      ...(kind === "inferred" ? {} : { parent_task_id: parentId }),
+      ...(kind === "ordinary" || kind === "completion" ? {} : { meta: { chain: kind !== "probe", parent_source: "explicit" } }),
+    });
+    expect(sent.ok).toBe(true);
+    const childId = sent.task_id ?? sent.message_id;
+    const child = db.get("SELECT parent_task_id,meta_json FROM tasks WHERE task_id=?1", childId);
+    expect(child.parent_task_id).toBe(parentId);
+    expect(JSON.parse(child.meta_json).parent_source).toBe(kind === "inferred" ? "inferred" : "explicit");
+    const read = () => db.get("SELECT status,result,completed_at FROM tasks WHERE task_id=?1", parentId);
+    if (kind === "withdrawn") {
+      const cancel = await mcp(owner.token, "cancel_task", {
+        task_id: parentId, network_id: owner.network_id, reason: "withdrawn",
+      });
+      expect(cancel.cancelled).toBe(true);
+    }
+    const before = read();
+    const reply = kind === "completion"
+      ? await mcp(siblingToken, "report_completion", {
+          alias: "late710-sibling", task: childId, result: "completed",
+        })
+      : await mcp(siblingToken, "send_reply", {
+          in_reply_to: childId, status: kind === "failed" ? "failed" : "replied", text: `answer ${kind}`,
+        });
+    expect(reply.ok).toBe(true);
+    const event = db.get("SELECT detail FROM task_events WHERE task_id=?1 AND event_type='task.child_result'", parentId);
+    expect(JSON.parse(event.detail).child_task_id).toBe(childId);
+    if (kind === "delegated") {
+      expect(read().status).toBe("replied");
+      expect(read().result).toContain("answer delegated");
+      return;
+    }
+    expect(read()).toEqual(before);
+    if (kind === "withdrawn") return;
+    const own = await mcp(workerToken, "send_reply", { in_reply_to: parentId, text: "executor final" });
+    expect(own.ok).toBe(true);
+    expect(read()).toMatchObject({ status: "replied", result: "executor final" });
+  });
+}
