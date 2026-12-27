@@ -10,7 +10,7 @@ mkdirSync(project, { recursive: true, mode: 0o700 });
 const hub = "http://127.0.0.1:9287";
 const artifact = process.env.ARTIFACT_DIR!;
 const responsePrefix = "ANSWER827_";
-const env = { ...process.env, TERM: "xterm-256color" };
+const env: NodeJS.ProcessEnv = { ...process.env, TERM: "xterm-256color" };
 const pause = (ms = 200) => new Promise(r => setTimeout(r, ms));
 function check(name: string, ok: unknown, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"}: ${name}${detail ? ` — ${detail}` : ""}`);
@@ -48,19 +48,24 @@ async function api(path: string, body?: unknown) {
   return r.json() as Promise<any>;
 }
 // Use the same Hub tool as the app. An enqueue ACK alone proves no delivery.
-async function message(text: string, steer = false) {
+async function callTool(name: string, args: Record<string, unknown>) {
   const r = await fetch(hub + "/mcp", {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
     body: JSON.stringify({
       jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "send_message", arguments: { alias: "oc827", message: text, network_id: networkId, ...(steer ? { steer } : {}) } },
+      params: { name, arguments: { ...args, network_id: networkId } },
     }),
   });
-  if (!r.ok) throw Error(`send_message HTTP ${r.status}`);
+  if (!r.ok) throw Error(`${name} HTTP ${r.status}`);
   const raw = await r.text();
   const event = raw.split("\n").filter(line => line.startsWith("data:")).at(-1);
-  const ack = JSON.parse(JSON.parse(event ? event.slice(5) : raw).result.content[0].text);
+  const result = JSON.parse(event ? event.slice(5) : raw).result;
+  if (!result || result.isError) throw Error(`${name} rejected by Hub`);
+  return JSON.parse(result.content[0].text);
+}
+async function message(text: string, steer = false) {
+  const ack = await callTool("send_message", { alias: "oc827", message: text, ...(steer ? { steer } : {}) });
   check("Hub accepts " + (steer ? "steer" : "notice"), ack.ok && (!steer || ack.accepted));
 }
 async function hasReceipt(delivery: "steer" | "missed") {
@@ -78,7 +83,7 @@ async function task(text: string, failed = false) {
     row = found.tasks?.find((t: any) => t.task_id === sent.message_id || t.id === sent.message_id) ?? found.tasks?.[0];
     return ["replied", "failed", "cancelled"].includes(row?.status);
   }, 60_000), sent.message_id);
-  check("terminal state belongs to this task", (row.task_id ?? row.id) === sent.message_id, JSON.stringify(row));
+  check("terminal state belongs to this task", (row.task_id ?? row.id) === sent.message_id, sent.message_id);
   check(failed ? "provider error is failed, not replied" : "task replied", row.status === (failed ? "failed" : "replied"));
   return String(row.result ?? "");
 }
@@ -105,10 +110,17 @@ try {
   await cli(["login", "--username", "t827", "--password", "test827-password"]);
   const globalOpenCode = join(process.env.HOME!, ".config", "opencode");
   mkdirSync(globalOpenCode, { recursive: true, mode: 0o700 });
-  writeFileSync(join(globalOpenCode, "opencode.json"), JSON.stringify({
+  const providerConfig = JSON.stringify({
     model: "stub/stub-model",
-    provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: "http://127.0.0.1:18827/v1", apiKey: "test-only" }, models: { "stub-model": { name: "Stub" } } } },
-  }), { mode: 0o600 });
+    provider: {
+      stub: {
+        npm: "@ai-sdk/openai-compatible", name: "Stub",
+        options: { baseURL: "http://127.0.0.1:18827/v1", apiKey: "test-only" },
+        models: { "stub-model": { name: "Stub" }, "stub-model-next": { name: "Stub Next" } },
+      },
+    },
+  });
+  writeFileSync(join(globalOpenCode, "opencode.json"), providerConfig, { mode: 0o600 });
   const created = await cli(["node", "create", "oc827", "--runtime", "opencode-cli", "--opencode-generation", "v2", "--opencode-unsafe-tools", "--model", "stub/stub-model"]);
   check("V2 create names its exact package, not V1", created.output.includes("@opencode/cli@2.0.22") && !created.output.includes("npm install -g opencode-ai@"));
   check("V2 create does not promise Claude/ACP policy", !/Claude Code preset|question DISABLED|not given CommHub MCP tools/.test(created.output));
@@ -119,29 +131,41 @@ try {
   check("CLI persists V2 explicit opt-in", cfg.opencodeGeneration === "v2" && cfg.opencodeMode === "copresence" && cfg.flags.opencodeUnsafeTools === true);
   const providerDir = join(project, ".anet/nodes/oc827/.config/opencode");
   mkdirSync(providerDir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(providerDir, "opencode.json"), JSON.stringify({
-    model: "stub/stub-model", provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: "http://127.0.0.1:18827/v1", apiKey: "test-only" }, models: { "stub-model": { name: "Stub" } } } },
-  }), { mode: 0o600 });
+  writeFileSync(join(providerDir, "opencode.json"), providerConfig, { mode: 0o600 });
   console.log("L2 single-command startup, real bridge and TUI");
   await cli(["node", "start", "oc827", "--copresence"]);
   check("TUI actually rendered", await until(() => /ctrl\+p/.test(pane())), pane().slice(-1000));
   // #832: exercise the actual packaged runtime's generated observer, not a
   // test plugin substituted into a manually launched OpenCode process.
   const launcherPath = join(project, ".anet/nodes/oc827/opencode-attach.sh");
-  const launcher = readFileSync(launcherPath, "utf8");
-  const dataRoot = /^export XDG_DATA_HOME='([^']+)'$/m.exec(launcher)?.[1];
-  check("packaged V2 launcher owns an isolated data root", typeof dataRoot === "string" && dataRoot.startsWith("/run/"));
-  const observers = readdirSync(dataRoot!).filter(name => name.startsWith("anet-commhub-registry-"));
-  check("packaged runtime installed exactly one registry observer", observers.length === 1);
-  const observerDir = join(dataRoot!, observers[0]);
-  check("observer directory is private", (statSync(observerDir).mode & 0o777) === 0o700);
-  check("observer is generated from bundled registry implementation", readFileSync(join(observerDir, "index.js"), "utf8").includes("ctx.tool.list()"));
+  function checkObserver() {
+    const launcher = readFileSync(launcherPath, "utf8");
+    const dataRoot = /^export XDG_DATA_HOME='([^']+)'$/m.exec(launcher)?.[1];
+    check("packaged V2 launcher owns an isolated data root", typeof dataRoot === "string" && dataRoot.startsWith("/run/"));
+    const observers = readdirSync(dataRoot!).filter(name => name.startsWith("anet-commhub-registry-"));
+    check("packaged runtime installed exactly one registry observer", observers.length === 1);
+    const observerDir = join(dataRoot!, observers[0]);
+    check("observer directory is private", (statSync(observerDir).mode & 0o777) === 0o700);
+    check("observer is generated from bundled registry implementation", readFileSync(join(observerDir, "index.js"), "utf8").includes("ctx.tool.list()"));
+    return observerDir;
+  }
+  const observerDir = checkObserver();
   console.log("L3 Hub task -> model -> task receipt -> same TUI");
   const reply = await task("Reply with exactly NET827A");
   check("exact network reply with Hub sender envelope", reply === `[oc827] ${responsePrefix}NET827A`, reply);
   check("assistant network reply visible in human TUI", await until(() => pane().includes(`${responsePrefix}NET827A`)));
   console.log("L3b client steer reaches the active task and changes its reply");
   const modelLog = () => readFileSync(join(artifact, "stub.log"), "utf8");
+  // The Hub may acknowledge before the bridge has switched. Check the actual
+  // provider requests for this prompt, including retries, without logging bodies.
+  function expectProviderModel(marker: string, model: string) {
+    const matches = modelLog().split("\n").filter(Boolean)
+      .map(line => JSON.parse(line))
+      .filter(request => request.user?.includes(`Reply with exactly ${marker}`));
+    check(`${marker} reached the provider using ${model}`, matches.length > 0 &&
+      matches.every(request => request.model === model), `${matches.length} request(s)`);
+  }
+  expectProviderModel("NET827A", "stub-model");
   const [corrected] = await Promise.all([
     task("STUB_DELAY_4 Reply with exactly ORIGINAL827"),
     (async () => {
@@ -181,6 +205,27 @@ try {
   check("refusal did not rewrite the profile", readFileSync(cfgPath, "utf8") === safeConfig);
   writeFileSync(cfgPath, originalConfig, { mode: 0o600 });
   check("existing bridge still handles tasks", await task("Reply with exactly PRESERVED827") === `[oc827] ${responsePrefix}PRESERVED827`);
+  console.log("L6b Hub model selection -> bridge -> provider -> reply in TUI");
+  const nodeId = JSON.parse(readFileSync(cfgPath, "utf8")).node_id;
+  check("canonical node ID is persisted", typeof nodeId === "string" && nodeId.length > 0);
+  const configPath = `/api/nodes/${encodeURIComponent(nodeId)}/config`;
+  const before = await api(configPath);
+  check("Hub tracks the current model on this node", before.node_id === nodeId &&
+    before.model === "stub/stub-model" && Number.isInteger(before.config_revision));
+  const nextModel = "stub/stub-model-next";
+  const update = await callTool("update_node_config", {
+    node_id: nodeId, base_revision: before.config_revision, patch: { model: nextModel },
+  });
+  check("Hub accepts the model update", update.ok && update.update_id);
+  check("the new revision and model are observed on the same node", await until(async () => {
+    const current = await api(configPath);
+    return current.node_id === nodeId && current.config_revision === before.config_revision + 1 &&
+      current.model === nextModel;
+  }));
+  check("post-switch task returns its own reply", await task("Reply with exactly MODEL827") === `[oc827] ${responsePrefix}MODEL827`);
+  check("post-switch answer visible in TUI", await until(() => pane().includes(`${responsePrefix}MODEL827`)));
+  expectProviderModel("MODEL827", "stub-model-next");
+  const currentObserverDir = checkObserver();
   writeFileSync(join(artifact, "tui-live.txt"), pane());
   console.log("L7 lifecycle and cold fail-closed safe mode");
   await cli(["node", "stop", "oc827"]);
@@ -189,7 +234,7 @@ try {
     const p = spawnSync("pgrep", ["-af", "opencode/cli|agent-node/dist/cli.js"], { encoding: "utf8" });
     return !p.stdout.trim();
   }));
-  check("stop removes generated registry observer and launcher", await until(() => !existsSync(observerDir) && !existsSync(launcherPath)));
+  check("stop removes generated registry observer and launcher", await until(() => !existsSync(observerDir) && !existsSync(currentObserverDir) && !existsSync(launcherPath)));
   writeFileSync(cfgPath, JSON.stringify(safe), { mode: 0o600 });
   const rejected = await cli(["node", "start", "oc827", "--copresence"], false);
   check("default safe mode refuses with actionable reason", rejected.code !== 0 && rejected.output.includes("opencodeUnsafeTools"));
