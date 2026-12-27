@@ -6,7 +6,7 @@ existing unsafe-tools opt-in. This change does not enable V2 safe mode.
 ## Startup and ownership
 
 The authoritative launcher remains `agent-node/src/runtime/opencode-copresence/runtime.ts`.
-V2 MCP wiring embeds a dependency-free promise plugin from `v2-readiness.ts`
+For a node-owned server, V2 MCP wiring embeds a dependency-free promise plugin from `v2-readiness.ts`
 into a random, mode-0700 directory under the fresh private `XDG_DATA_HOME`.
 Its `index.js` is mode 0600. No server-local script or additional download is
 needed: the plugin source is part of the built runtime bundle.
@@ -24,6 +24,14 @@ transport ignores AbortSignal. It rechecks connection after registry success;
 this is a startup observation, not a guarantee against future disconnects.
 Post-readiness reconnect/recovery remains the existing runtime lifecycle.
 
+For a shared server, first check the selected workspace. The V2 session
+adapter reads `/api/config` for that directory and waits for its project
+document to name the expected CommHub proxy URL. It then checks MCP
+readiness in the same directory. A healthy process on the same port alone
+cannot establish this. Avoid stopping the shared server to recover one
+node. Follow the [shared server recovery guide](opencode-v2-shared-server-recovery.md)
+for ownership checks and coordinated restarts.
+
 ## Native catalog snapshot (#2574 / #906)
 
 `agent-node/src/runtime/opencode-v2-catalog.ts` (`readOpenCodeCatalog` /
@@ -34,14 +42,26 @@ prompt, or run a paid model probe. The normalized snapshot keeps public ids
 only (`invocationVerified: false`, `completeness: "unknown"`, including an
 empty snapshot).
 
-Merged on main in #2574. Not wired to daemon dispatch, Hub authorization,
-heartbeat, or client model selection. Caller-supplied scope labels do not
-authorize access. It is not a user command and was not in the published
-preview package measured on 2026-10-11 (`@sleep2agi/agent-network@2.3.0-preview.162`).
-Node create still copies this machine's `opencode.json`. It does not call
-this reader. Do not present snapshot counts as verified usable models.
-Evidence: `docs/tests/report-test906-native-catalog.txt`. Parent #906 / #901
-acceptance stays open.
+The [original catalog evidence](../tests/report-test906-native-catalog.txt)
+covers the reader in isolation. Current deployments have two additional
+ways to report a catalog.
+
+- The running node can report `opencode_catalog`, its observation time and
+  available variants. Use the full node response when inspecting the list.
+  A light response may omit the array. Distinguish an empty report from a
+  missing report using `opencode_catalog_state`.
+- For an authorized daemon-managed child, the client can request
+  `read_opencode_catalog` with the daemon and child IDs, then poll
+  `get_opencode_catalog` with the returned request ID. Only `ready`
+  contains a snapshot. While pending, keep the existing selection.
+
+Neither list proves the provider will accept a request. For a model change,
+check the same node's configuration revision, then send a new, identifiable
+task. In the isolated `tests/test827-opencode-v2-hub` fixture the provider
+records the model ID used for each prompt. The test checks both IDs, the
+new task's receipt and the answer in the TUI. It uses a loopback model and a
+node-owned server. See [model and depth diagnostics](opencode-v2-model-depth.md)
+for effective-model readback on an existing session.
 
 ## V2 capability decision (#828)
 
