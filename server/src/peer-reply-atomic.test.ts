@@ -16,10 +16,32 @@ const B_ID = "node-peer-b-698";
 
 type ToolHandler = (args: any) => Promise<{ content: Array<{ type: "text"; text: string }> }>;
 
+const statusFailures = {
+  tasks: { trigger: "test698_abort_terminal", column: "task_id", message: "test698 injected" },
+  scheduled_task_runs: { trigger: "test698_abort_run", column: "run_id", message: "test698 injected run" },
+};
+
+// Fail the real write inside the transaction, on the selected fixture row only.
+function abortStatusUpdate(table: keyof typeof statusFailures, id: string) {
+  const { trigger, column, message } = statusFailures[table];
+  const match = `OLD.${column} = '${id.replaceAll("'", "''")}'`;
+  const create = `CREATE TRIGGER ${trigger} BEFORE UPDATE OF status ON ${table}`;
+  if (db.dialect === "postgres") {
+    db.exec(`CREATE FUNCTION ${trigger}() RETURNS trigger AS $$
+      BEGIN RAISE EXCEPTION '${message}'; END; $$ LANGUAGE plpgsql;
+      ${create} FOR EACH ROW WHEN (${match}) EXECUTE FUNCTION ${trigger}()`);
+  } else {
+    db.exec(`${create} WHEN ${match} BEGIN SELECT RAISE(ABORT, '${message}'); END`);
+  }
+}
+
 function cleanup() {
   __resetSSEClientsForTest();
-  try { db.exec("DROP TRIGGER IF EXISTS test698_abort_terminal"); } catch {}
-  try { db.exec("DROP TRIGGER IF EXISTS test698_abort_run"); } catch {}
+  for (const [table, { trigger }] of Object.entries(statusFailures)) {
+    db.exec(db.dialect === "postgres"
+      ? `DROP TRIGGER IF EXISTS ${trigger} ON ${table}; DROP FUNCTION IF EXISTS ${trigger}()`
+      : `DROP TRIGGER IF EXISTS ${trigger}`);
+  }
   for (const table of ["scheduled_task_runs", "scheduled_tasks", "tasks", "inbox", "task_events", "sessions", "api_tokens", "nodes", "rename_txn"]) {
     try { db.run(`DELETE FROM ${table} WHERE network_id = ?1`, [NET]); } catch {}
   }
@@ -220,11 +242,11 @@ describe("#698 atomic peer reply", () => {
       cleanup(); seed();
       const taskId = await dispatch(A, B, `compat-${mode}`);
       if (mode === "caller-unbound") {
-        db.run("UPDATE api_tokens SET bound_node_id = NULL WHERE token_id = ?1", `token-${B}`);
+        db.run("UPDATE api_tokens SET bound_node_id = NULL WHERE token_id = ?1", [`token-${B}`]);
       } else if (mode === "recipient-downgraded") {
         db.run("UPDATE sessions SET peer_reply_inbox_capable = 0 WHERE node_id = ?1 AND network_id = ?2", [A_ID, NET]);
       } else {
-        db.run("UPDATE tasks SET from_node_id = NULL WHERE task_id = ?1", taskId);
+        db.run("UPDATE tasks SET from_node_id = NULL WHERE task_id = ?1", [taskId]);
       }
       const result = await call(toolsFor(B).send_peer_reply, {
         alias: A, text: "must fall back", in_reply_to: taskId, status: "replied",
@@ -407,8 +429,7 @@ describe("#698 atomic peer reply", () => {
 
   test("task update failure rolls back the reply inbox insert", async () => {
     const taskId = await dispatch(A, B, "atomic failure");
-    db.exec(`CREATE TRIGGER test698_abort_terminal BEFORE UPDATE OF status ON tasks
-      WHEN OLD.task_id = '${taskId}' BEGIN SELECT RAISE(ABORT, 'test698 injected'); END`);
+    abortStatusUpdate("tasks", taskId);
     await expect(call(toolsFor(B).send_peer_reply, {
       alias: A,
       text: "must rollback",
@@ -435,8 +456,7 @@ describe("#698 atomic peer reply", () => {
   test("scheduled-run write failure rolls back task and reply inbox together", async () => {
     const taskId = await dispatch(A, B, "scheduled rollback");
     const { runId } = bindScheduledRun(taskId);
-    db.exec(`CREATE TRIGGER test698_abort_run BEFORE UPDATE OF status ON scheduled_task_runs
-      WHEN OLD.run_id = '${runId}' BEGIN SELECT RAISE(ABORT, 'test698 injected run'); END`);
+    abortStatusUpdate("scheduled_task_runs", runId);
     await expect(call(toolsFor(B).send_peer_reply, {
       alias: A, text: "must all roll back", in_reply_to: taskId, status: "replied",
     })).rejects.toThrow("test698 injected run");
