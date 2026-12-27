@@ -37,7 +37,7 @@ export function needsAttachmentTextCheck(attachment: { name?: unknown; mime?: un
     && (!mime || mime === "application/octet-stream");
 }
 
-function isAllowlistedReadableAttachment(attachment: { name?: unknown; mime?: unknown; local_rel_path?: unknown }): boolean {
+export function isAllowlistedReadableAttachment(attachment: { name?: unknown; mime?: unknown; local_rel_path?: unknown }): boolean {
   const mime = typeof attachment.mime === "string" ? attachment.mime.split(";")[0].trim().toLowerCase() : "";
   if (READABLE_MIME_SET.has(mime)) return true;
   const name = typeof attachment.name === "string" && attachment.name.length > 0

@@ -226,7 +226,7 @@ describe("#6395 compound pure-text delegation & local-work safety boundary", () 
 
   it("cli.ts passes runtimeTask + hasAttachments guard to tryHandleExplicitDelegation", () => {
     const cli = readFileSync(join(import.meta.dir, "cli.ts"), "utf8");
-    expect(cli).toContain("tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length) })");
+    expect(cli).toContain("tryHandleExplicitDelegation(runtimeTask, from, taskId, false, { hasAttachments: Boolean(images?.length || studioContext?.attachments) })");
     expect(cli).toContain('if (opts?.hasAttachments)');
   });
 });

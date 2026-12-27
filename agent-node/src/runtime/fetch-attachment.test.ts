@@ -428,7 +428,8 @@ describe("#1205 authenticated remote attachment integrity", () => {
     const { files, resolve } = fixture();
     const first = await resolve();
     if (!first.ok) throw Error(first.code);
-    expect(await resolve()).toMatchObject({ ok: true, cached: true, localPath: first.localPath });
+    expect(first.version).toEqual({ sha256: files.hash });
+    expect(await resolve()).toMatchObject({ ok: true, cached: true, localPath: first.localPath, version: first.version });
     expect(files.probes).toBe(2);
     expect(files.downloads).toBe(1);
     writeFileSync(first.localPath, "oops");

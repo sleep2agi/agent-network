@@ -66,7 +66,8 @@ import {
 } from "./git-worktree";
 import { isTrustedInboundLocalOwnerMessage } from "./local-attachment-path";
 import { secretReasonFor } from "./node-files";
-import { LIVE_RESIZE_MAX } from "./parallel-sessions";
+import { LIVE_RESIZE_MAX, type ParallelInputs } from "./parallel-sessions";
+import { withWorkerFiles } from "./worker-attachments";
 import type { SideThreadService } from "./side-thread/domain";
 import { AcpTurnCancelledError, isTurnAbort } from "./user-stopped-turn";
 
@@ -2100,7 +2101,8 @@ export interface StudioTaskRequest {
   /** Per delivery. Never shared with the verifier or another slot. */
   workerEvidence?: TaskRuntimeEvidenceReporter;
   imagePaths?: readonly string[];
-  /** Attachments / explicit /main requests stay on the persistent session even after queuing. */
+  files?: ParallelInputs["files"];
+  /** Unverified attachments / explicit /main requests stay on the persistent session even after queuing. */
   primaryOnly?: boolean;
   taskId: string;
   inboxId?: string;
@@ -3573,7 +3575,10 @@ export class MultiSessionStudio {
       const runWorker = slot === 1 ? this.opts.runPrimaryWorker : this.opts.runEphemeralWorker;
       let workerRes: WorkerExecutionResult;
       const runWithPrimaryBinding = async (input: WorkerExecutionInput): Promise<WorkerExecutionResult> => {
-        if (slot !== 1) return runWorker({ ...input, workerEvidence: req.workerEvidence, imagePaths: req.imagePaths });
+        if (slot !== 1) {
+          const run = (prompt: string) => runWorker({ ...input, prompt, workerEvidence: req.workerEvidence, imagePaths: req.imagePaths });
+          return req.files?.length ? withWorkerFiles(workDir, req.files, input.prompt, input.signal, run) : run(input.prompt);
+        }
         const bindPrimary = (info: { sessionId?: string }) => {
           this.activePrimarySteerTarget = {
             taskId: req.taskId,
