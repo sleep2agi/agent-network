@@ -14,7 +14,7 @@
 //
 // Run: COMMHUB_DB=/tmp/inbox-count-sse.db bun test src/inbox-count-sse.test.ts
 
-import { afterAll, beforeEach, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, afterEach, describe, expect, spyOn, test } from "bun:test";
 import { db, uuidv4 } from "./db.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerTools } from "./tools.js";
@@ -156,6 +156,29 @@ function makeTask(from: string, to: string, content: string, status = "delivered
 }
 
 describe("SSE inbox_count", () => {
+  test("only count for subscribed recipients, once per event even with two streams", async () => {
+    const tools = buildHandlers(SENDER);
+    const foreign = createSSEStream(RECV, NET + "_other").body!.getReader();
+    await readFrame(foreign);
+    const first = await subscribe(OTHER);
+    const second = await subscribe(OTHER);
+    seedUnacked(OTHER, 2);
+    const reads = spyOn(db, "get");
+    try {
+      await call(tools.send_message, { alias: RECV, message: "save for later" });
+      await call(tools.send_task, { alias: RECV, priority: "normal", task: "offline task" });
+      await call(tools.broadcast, { message: "one connected recipient", network_id: NET });
+      const counts = reads.mock.calls.filter(([sql]) => /COUNT\(\*\) as cnt FROM inbox WHERE session_name/i.test(sql));
+      expect(counts.map(([, alias, net]) => [alias, net])).toEqual([[OTHER, NET]]);
+    } finally {
+      reads.mockRestore();
+    }
+    expect(pendingInboxCount(RECV, NET)).toBe(3);
+    for (const reader of [first, second]) {
+      expect(await readFrame(reader)).toMatchObject({ type: "broadcast", inbox_count: 3 });
+    }
+  });
+
   test("new_message carries the recipient's real unacked count, not a hardcoded 1", async () => {
     seedUnacked(RECV, 2);
     const reader = await subscribe(RECV);

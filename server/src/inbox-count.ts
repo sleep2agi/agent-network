@@ -1,4 +1,5 @@
 import { db } from "./db.js";
+import { hasSubscribers, pushEvent } from "./push.js";
 
 /**
  * Unacked inbox rows for `alias` — the number a client should show as
@@ -6,10 +7,7 @@ import { db } from "./db.js";
  * lifted here verbatim so every SSE event that carries `inbox_count`
  * derives it the same way instead of hardcoding a digit.
  *
- * The SQL and its network scoping are unchanged from the `new_task`
- * sites (tools.ts / server.ts): falsy `networkId` means "no network
- * filter", matching both `addScope()` and the inline `if (taskNetId)`
- * guard those sites already use.
+ * A falsy `networkId` means "no network filter", matching `addScope()`.
  *
  * The `?? 1` fallback only fires if the COUNT itself returns no row,
  * which SQLite does not do. It is not a default count: it is the
@@ -26,4 +24,15 @@ export function pendingInboxCount(alias: string, networkId?: string | null): num
     params.push(networkId);
   }
   return db.get<{ cnt: number }>(sql, ...params)?.cnt ?? 1;
+}
+
+/** After the durable write, compute the badge once for the live SSE audience.
+ * A quiet client can still be connected even when its last heartbeat is old. */
+export function pushInboxEvent(
+  alias: string,
+  event: { type: "new_task" | "new_message" | "new_reply" | "broadcast"; [key: string]: unknown },
+  networkId: string | null | undefined,
+): void {
+  if (!hasSubscribers(alias, networkId)) return;
+  pushEvent(alias, { ...event, inbox_count: pendingInboxCount(alias, networkId) }, networkId);
 }
