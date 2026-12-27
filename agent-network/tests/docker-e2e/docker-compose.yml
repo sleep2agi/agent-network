@@ -112,7 +112,7 @@ services:
     build:
       context: .
       dockerfile: playwright.Dockerfile
-    image: anet-e2e-playwright:1.49.0
+    image: anet-e2e-playwright:1.66.1
     container_name: anet-e2e-playwright
     working_dir: /tests
     depends_on:

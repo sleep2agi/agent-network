@@ -71,7 +71,7 @@ import { aliasBaselineRefreshState, refreshAliasBaseline } from "./alias-baselin
 import { broadcastRecentState, enqueueBroadcast } from "./broadcast-fanout.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
 import { pendingInboxCount } from "./inbox-count.js";
-import { resolveInboxCaller } from "./inbox-caller.js";
+import { resolveInboxCaller, inboxPrincipalFilter } from "./inbox-caller.js";
 import { inboxAtIsoUtc, inboxScope, inboxCrossNetworkRejected, inboxNetworkFilter } from "./inbox-endpoint-helpers.js";
 import { canListOpencodeSessions } from "./opencode-session-access.js";
 import { runtimeIsOpencode } from "./opencode-runtime.js";
@@ -11342,17 +11342,18 @@ return Bun.serve({
       const limit = Math.min(Number(url.searchParams.get("limit")) || 50, 200);
       // preview 口径（与 #4987 判据一致）：按码点截断 ≤200，超长追加单个「…」，换行折叠成空格。
       // 代读（scope=delegated）时不带出 network_id IS NULL 的旧行，见 inboxNetworkFilter。
-      const netFilter = inboxNetworkFilter(recipient.delegated);
+      const inboxParams: unknown[] = [recipient.alias, restAuth.networkId ?? null];
+      const netFilter = inboxNetworkFilter(recipient.delegated) + inboxPrincipalFilter(recipient.principal, inboxParams);
       const rows = db.all<{ id: string; from_session: string | null; created_at: string; content: string | null; acked: number | null; task_id: string | null }>(
         `SELECT id, from_session, created_at, content, acked, task_id FROM inbox
          WHERE session_name = ?1 AND acked = 0 AND ${netFilter}
-         ORDER BY created_at DESC, id DESC LIMIT ?3`,
-        recipient.alias, restAuth.networkId ?? null, limit,
+         ORDER BY created_at DESC, id DESC LIMIT ?${inboxParams.length + 1}`,
+        ...inboxParams, limit,
       );
       // #4987 复核修正：pending 必须是「未读总数」，不受 limit 影响；返回的条数单列 returned。
       const total = db.get<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM inbox WHERE session_name = ?1 AND acked = 0 AND ${netFilter}`,
-        recipient.alias, restAuth.networkId ?? null,
+        ...inboxParams,
       )?.cnt ?? 0;
       // #4987 review：at 输出 ISO-8601 UTC（SQLite 存的是 'YYYY-MM-DD HH:MM:SS'，补 T 与 Z）；
       // pending 已在上面用单独 COUNT 算成「总积压」，不受 limit 影响。

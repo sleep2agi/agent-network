@@ -224,8 +224,10 @@ describe("chainReplyToParent — cross-network rejection (round5 F2 #3)", () => 
     chainReplyToParent(childB, "legitimate result", "replied", 5, "net-B");
 
     const after = getTask(parentB);
-    expect(after?.result).toContain("legitimate result");
-    expect(after?.status).toBe("replied");
+    expect(after?.result).toBeNull();
+    expect(after?.status).toBe("delivered");
+    expect(db.get<{ content: string }>("SELECT content FROM inbox WHERE in_reply_to=?1", parentB)?.content)
+      .toContain("legitimate result");
     expect(countInbox("admin-b")).toBe(1);
   });
 
@@ -299,8 +301,10 @@ describe("chainReplyToParent — cross-network rejection (round5 F2 #3)", () => 
     chainReplyToParent(child, "result", "replied", 5, "net-B");
 
     // Parent (same network) — chain wrote.
-    expect(getTask(parent)?.result).toContain("result");
-    expect(getTask(parent)?.status).toBe("replied");
+    expect(getTask(parent)?.result).toBeNull();
+    expect(getTask(parent)?.status).toBe("delivered");
+    expect(db.get<{ content: string }>("SELECT content FROM inbox WHERE in_reply_to=?1", parent)?.content)
+      .toContain("result");
     // Grandparent (foreign network) — chain refused.
     expect(getTask(grandparent)?.result).toBeNull();
     expect(getTask(grandparent)?.status).toBe("delivered");
@@ -330,6 +334,8 @@ describe("chainReplyToParent — cross-network rejection (round5 F2 #3)", () => 
     // Legacy behaviour: writes through regardless of network mismatch.
     // Documents the back-compat surface so a future tightening is a
     // deliberate decision.
-    expect(getTask(parent)?.result).toContain("legacy result");
+    expect(getTask(parent)?.result).toBeNull();
+    expect(db.get<{ content: string }>("SELECT content FROM inbox WHERE in_reply_to=?1", parent)?.content)
+      .toContain("legacy result");
   });
 });

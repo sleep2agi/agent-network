@@ -1,5 +1,6 @@
 import { refreshScheduledBackoff } from "./scheduled-backoff.js"; import { scheduledFailureCode } from "./scheduled-failure-code.js";
 import { createAdapter, type DbAdapter } from "./db-adapter"; import { withStatementHook } from "./status-read-cache"; // #431 写 sessions 的语句让 /api/status 缓存失效
+import { inboxLeaseSchema } from "./inbox-consumer-lease";
 import { sessionSourceGrantSchema } from "./session-source-grant";
 import { sessionSourceAdmissionSchema, sessionSourceExecutionSchema, sessionSourceDeliverySchema, sessionSourceTransportSchema, sessionProjectCreateSchema, migrateProjectOperationJournal } from "./session-source-admission-store";
 import { sessionSourceCreateGuards } from "./session-source-create";
@@ -2580,19 +2581,34 @@ export function logAudit(userId: string | null, username: string | null, action:
   } catch {}
 }
 
-// Auto-chain a sub-task's reply up to the parent task lineage so the original
-// requester sees the final answer even if the intermediate session timed out.
-//
-// Why: 链路 admin → 指挥室 → 主编. 主编 finishes 5min later, but 指挥室's
-// session has already ended (replied with 'still working'). Without lineage,
-// 主编's reply just sits in 指挥室's inbox unread and admin never gets the
-// answer.
-//
-// What we do: when a child task with parent_task_id reaches a terminal state,
-// append the child reply to the parent task's result, bump parent status to
-// 'replied' if it's still open, and post an inbox notification to the parent's
-// originator (so an upstream agent or the dashboard sees the chained answer).
-// Recurse up the chain (in case of N hops).
+// #1896/#1879: lineage carries notices, not ownership of a parent's reply.
+// Only a successful direct handoff may finish the current parent's attempt.
+// Read the dispatch copy, never reply metadata. A retry without a handoff
+// record falls back to a notice, as do malformed or untrusted metadata.
+// Both lookups must agree even for deliveries within the same second.
+// The handoff CAS uses the same ordering over both tasks. A later delivery
+// of either task invalidates the previously read child transport.
+function latestTaskDeliveryId(taskParams: "?1" | "?2, ?7") {
+  return `SELECT id FROM inbox WHERE task_id IN (${taskParams}) AND type = 'task'
+          ORDER BY rowid DESC LIMIT 1`;
+}
+type ChildDispatch = { transport_id: string; network_id: string | null; meta_json: string | null };
+function childDispatch(taskId: string) {
+  const row = db.get<ChildDispatch>(
+    `SELECT id AS transport_id, network_id, meta_json FROM inbox
+       WHERE id = (${latestTaskDeliveryId("?1")})`,
+    taskId,
+  );
+  let meta: Record<string, unknown> | undefined;
+  if (row?.meta_json) {
+    try {
+      const raw = JSON.parse(row.meta_json);
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) meta = raw;
+    } catch {}
+  }
+  return { row, meta };
+}
+
 /**
  * Auto-chain a sub-task reply up to the parent task lineage.
  *
@@ -2617,7 +2633,7 @@ export function logAudit(userId: string | null, username: string | null, action:
  * pushing the chained_reply event.
  */
 export type ChainReplyResult = {
-  /** True iff this call actually wrote into at least one parent row.
+  /** True iff this call recorded at least one upstream notification.
    *  When false, callers MUST NOT push SSE events for parent
    *  listeners — the chain would otherwise leak the foreign parent's
    *  identifiers into the caller's network. */
@@ -2695,14 +2711,10 @@ export function chainReplyToParent(
   // are out of scope here. A row that was never dispatched (synthetic or
   // imported) has no transport row and falls back to its delivery stamp,
   // which preserves the old behaviour for those.
-  const dispatch = db.get<{ transport_id: string | null }>(
-    "SELECT id AS transport_id FROM inbox WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1",
-    childTaskId
-  );
-  const attemptKey = dispatch?.transport_id ?? `undispatched-${originStamp}`;
+  const dispatch = childDispatch(childTaskId);
+  const attemptKey = dispatch.row?.transport_id ?? `undispatched-${originStamp}`;
 
   let currentChildId: string | null = childTaskId;
-  let currentReply = replyText;
   let depth = 0;
   let chained = false;
   // Normalize so undefined ("don't enforce") stays distinct from
@@ -2717,15 +2729,15 @@ export function chainReplyToParent(
     // Narrow the loop cursor once. It is the walk position for this hop and
     // nothing else; the result's origin is pinned outside the loop above.
     const hopChildId: string = currentChildId;
-    type ChildRow = { parent_task_id: string | null; to_name: string; from_name: string; content: string };
-    type ParentRow = { task_id: string; from_name: string; to_name: string; status: string; result: string | null; network_id: string | null; parent_task_id: string | null };
+    type ChildRow = { parent_task_id: string | null; network_id: string | null; from_node_id: string | null; meta_json: string | null };
+    type ParentRow = { task_id: string; from_name: string; to_node_id: string | null; to_name: string; status: string; result: string | null; network_id: string | null };
     const child: ChildRow | null = db.get<ChildRow>(
-      "SELECT parent_task_id, to_name, from_name, content FROM tasks WHERE task_id = ?1",
+      "SELECT parent_task_id, network_id, from_node_id, meta_json FROM tasks WHERE task_id = ?1",
       currentChildId
     );
     if (!child?.parent_task_id) return { chained };
     const parent: ParentRow | null = db.get<ParentRow>(
-      "SELECT task_id, from_name, to_name, status, result, network_id, parent_task_id FROM tasks WHERE task_id = ?1",
+      "SELECT task_id, from_name, to_node_id, to_name, status, result, network_id FROM tasks WHERE task_id = ?1",
       child.parent_task_id
     );
     if (!parent) return { chained };
@@ -2747,9 +2759,18 @@ export function chainReplyToParent(
     // forwarded on the origin's behalf. They are different events and must
     // never occupy the same de-dup slot.
     const hopKind = depth === 1 ? "completion" : "descendant";
-    const childAlias = child.to_name;
-    const marker = `\n\n[via ${childAlias} 子任务结果]\n${currentReply}`;
-    const newResult = parent.result ? parent.result + marker : `[via ${childAlias} 子任务结果]\n${currentReply}`;
+    const childAlias = originAlias;
+    const link = depth === 1 ? dispatch : childDispatch(hopChildId);
+    // Inference is useful for local history, but unrelated probes must never
+    // forward their body or fan out further up an inferred link.
+    let inferred = link.meta?.parent_source === "inferred";
+    // Retry/reassign transports may lack the original metadata. The task
+    // copy can suppress forwarding but can never authorize a handoff.
+    if (!link.meta?.parent_source && child.meta_json) {
+      try { inferred = JSON.parse(child.meta_json)?.parent_source === "inferred"; } catch {}
+    }
+    const detail = JSON.stringify({ child_task_id: originChildId, child_alias: childAlias,
+      attempt_id: attemptKey, status: replyStatus, hop: hopKind });
 
     // Node-TMAI#4 (E/F): one ATTEMPT of a child result may be recorded
     // against a parent at most once. The key binds the ORIGIN of the result
@@ -2761,44 +2782,43 @@ export function chainReplyToParent(
     let recorded = false;
 
     db.transaction(() => {
-      const already = db.get<{ c: number }>(
-        "SELECT COUNT(*) AS c FROM task_events WHERE task_id = ?1 AND event_key = ?2",
-        [parent.task_id, recordKey]
+      // Reserve the notice and its attempt key together. A replay must not
+      // enqueue another notification or close a parent that has since retried.
+      const inserted = db.run(
+        `INSERT INTO task_events (task_id, from_status, to_status, event_type, actor, detail, event_key, network_id)
+         SELECT task_id, status, status, 'task.child_result', 'auto-chain-append', ?2, ?3, network_id
+           FROM tasks WHERE task_id = ?1
+         ON CONFLICT(task_id, event_key) DO NOTHING`,
+        [parent.task_id, detail, recordKey],
       );
-      if ((already?.c ?? 0) > 0) return;
-
-      // An OPEN parent is completed by the chain: this is the #690 contract —
-      // a scheduled/dispatched parent whose executor answered through a child
-      // must reach a terminal state, and its scheduler-run mirror follows it
-      // in the same transaction.
-      if (parent.status === "delivered" || parent.status === "acked" || parent.status === "running" || parent.status === "created") {
-        db.run(
-          "UPDATE tasks SET status = ?1, result = ?2, completed_at = datetime('now') WHERE task_id = ?3",
-          [replyStatus, newResult.slice(0, 8000), parent.task_id]
-        );
-        syncScheduledRunForTask(parent.task_id, parent.network_id);
-        logTaskEvent(
-          parent.task_id, parent.status, replyStatus, "auto-chain",
-          `from ${childAlias}; origin ${originChildId.slice(0, 8)}, attempt=${attemptKey}`,
-          recordKey,
-        );
-      } else {
-        // A TERMINAL parent is never rewritten. It used to have its `result`
-        // appended and its `completed_at` moved forward long after it had
-        // finished (observed: 22 minutes later), so an answer given to the
-        // parent could silently become part of somebody else's result. The
-        // child result is still recorded — as an audit row plus a notice to
-        // the parent's author — but the parent row stays byte-identical.
-        logTaskEvent(
-          parent.task_id, parent.status, parent.status, "auto-chain-append",
-          `from ${childAlias}; origin ${originChildId.slice(0, 8)}, attempt=${attemptKey}; terminal parent left untouched`,
-          recordKey,
-        );
-      }
-      // The audit row for this (parent, child) link now exists. Only a call
-      // that actually recorded one may unlock the caller's SSE push; a
-      // deduped replay returns early above and leaves this false.
+      if (!inserted.changes || inferred) return;
       recorded = true;
+
+      if (depth === 1 && replyStatus === "replied" && parent.network_id && parent.to_node_id
+          && child.from_node_id === parent.to_node_id && child.network_id === parent.network_id
+          && link.row?.network_id === parent.network_id && link.meta?.auth_origin === "node"
+          && link.meta.parent_source === "explicit" && ["created", "delivered", "acked", "running"].includes(parent.status)) {
+        // #690: keep the scheduler's direct executor handoff. The schedule
+        // binding comes from storage, never from caller-supplied task meta.
+        const scheduled = parent.from_name === "scheduler" &&
+          db.all("SELECT run_id FROM scheduled_task_runs WHERE task_id=?1 AND network_id=?2 LIMIT 2",
+            parent.task_id, parent.network_id).length === 1;
+        if (link.meta.chain === true || (scheduled && link.meta.chain === undefined)) {
+          const marker = `[via ${childAlias} 子任务结果]\n${originReply}`;
+          const newResult = parent.result ? parent.result + "\n\n" + marker : marker;
+          const closed = db.run(
+            `UPDATE tasks SET status = 'replied', result = ?1, completed_at = datetime('now')
+              WHERE task_id = ?2 AND status = ?3 AND network_id = ?4 AND to_node_id = ?5
+                AND ?6 = (${latestTaskDeliveryId("?2, ?7")})`,
+            [newResult.slice(0, 8000), parent.task_id, parent.status, parent.network_id, parent.to_node_id,
+              link.row.transport_id, childTaskId],
+          );
+          if (closed.changes) {
+            syncScheduledRunForTask(parent.task_id, parent.network_id);
+            logTaskEvent(parent.task_id, parent.status, "replied", "auto-chain", detail);
+          }
+        }
+      }
 
       if (parent.from_name && parent.from_name !== "hub" && parent.from_name !== "api") {
         try {
@@ -2816,15 +2836,15 @@ export function chainReplyToParent(
       }
     });
 
-    // An audit row (and possibly an inbox notification) was recorded for
-    // this parent-child link. The caller gates its SSE push on this.
-    if (recorded) chained = true;
+    // Only the direct parent unlocks the caller's SSE. A newly linked higher
+    // ancestor cannot re-emit a duplicate notice for the direct parent.
+    if (recorded && depth === 1) chained = true;
 
     // Recurse up the chain. Only the HOP cursor advances: the origin and
     // its delivery stay pinned, so no hop can absorb another's identity
     // and each notice carries the origin reply once instead of nesting
     // every ancestor's copy of it.
-    currentReply = newResult;
+    if (inferred) break;
     currentChildId = parent.task_id;
   }
   return { chained };
@@ -2957,6 +2977,9 @@ export function logTaskEvent(taskId: string, fromStatus: string | null, toStatus
 if (db.dialect === "postgres") {
   for (const table of ["nodes", "user_inbox", "inbox", "daemon_provider_snapshots", "session_source_transports"]) db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS rowid BIGSERIAL`);
 }
+
+// #440. Additive only. Legacy clients do not acquire delivery leases.
+db.exec(inboxLeaseSchema);
 
 // Board #625: common SQLite/PostgreSQL DDL. Adoption records authority, not processes.
 db.exec(`

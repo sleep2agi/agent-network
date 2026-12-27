@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 
 process.env.COMMHUB_DB ||= `${mkdtempSync("/tmp/late710-")}/hub.db`;
@@ -71,6 +71,74 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(() => hub?.stop(true));
+
+// #440. A display-name match never takes precedence over an addressed row.
+describe("#440 inbox ownership", () => {
+  // An unrelated delivered fixture would make parent inference ambiguous.
+  const created = new Set<string>();
+  afterEach(() => {
+    for (const id of created) {
+      db.run("DELETE FROM inbox WHERE id=?1", [id]);
+      db.run("DELETE FROM tasks WHERE task_id=?1", [id]);
+    }
+    created.clear();
+  });
+
+  const ownAlias = "late710-worker";
+  const peerAlias = "late710-sibling";
+  function delivery(id: string, display: string, inboxNode: string | null, assignee: string) {
+    created.add(id);
+    db.run(`INSERT INTO tasks(task_id,from_name,to_name,to_node_id,status,content,network_id)
+      VALUES(?1,?2,?3,?4,'delivered',?1,?5)`, [id, owner.user.username, peerAlias, assignee, owner.network_id]);
+    db.run(`INSERT INTO inbox(id,task_id,session_name,node_id,network_id,content,type)
+      VALUES(?1,?1,?2,?3,?4,?1,'task')`, [id, display, inboxNode, owner.network_id]);
+  }
+
+  test("#440 a sibling alias cannot authorize self reads, ACKs or replies", async () => {
+    const id = "delivery-440-foreign";
+    delivery(id, peerAlias, siblingId, siblingId);
+    for (const tool of ["get_inbox", "ack_inbox"]) {
+      const r = await mcp(workerToken, tool, { alias: peerAlias, message_id: id });
+      expect(r).toMatchObject({ ok: false, error: "inbox_identity_mismatch" });
+    }
+    expect((await get(workerToken, "/api/inbox?alias=" + peerAlias)).status).toBe(403);
+    expect((await mcp(workerToken, "send_reply", { in_reply_to: id, text: "foreign" })).ok).toBe(false);
+    expect(db.get("SELECT status,result FROM tasks WHERE task_id=?1", id)).toEqual({ status: "delivered", result: null });
+    expect(db.get("SELECT acked FROM inbox WHERE id=?1", id).acked).toBe(0);
+  });
+
+  for (const binding of ["inbox", "task", "legacy"] as const) {
+    test("#440 MCP and REST exclude conflicting " + binding + " ownership from reads and ACK", async () => {
+      const id = "delivery-440-" + binding;
+      delivery(id, ownAlias, binding === "inbox" ? siblingId : binding === "task" ? workerId : null, siblingId);
+      const read = await mcp(workerToken, "get_inbox", { alias: ownAlias, message_id: id });
+      const preview = await get(workerToken, "/api/inbox?alias=" + ownAlias);
+      const ack = await mcp(workerToken, "ack_inbox", { alias: ownAlias, message_id: id });
+      expect({
+        listed: read.messages.some((row: any) => row.id === id),
+        previewed: JSON.stringify(preview.body).includes(id),
+        accepted: ack.ok, previewStatus: preview.status,
+        task: db.get("SELECT status FROM tasks WHERE task_id=?1", id).status,
+        acked: db.get("SELECT acked FROM inbox WHERE id=?1", id).acked,
+      }).toEqual({ listed: false, previewed: false, accepted: false, previewStatus: 200, task: "delivered", acked: 0 });
+    });
+  }
+
+  test("#440 a completion id cannot finish a sibling task or fall through to a description", async () => {
+    const id = "delivery-440-complete";
+    delivery(id, peerAlias, siblingId, siblingId);
+    created.add("delivery-440-matching-text");
+    db.run(`INSERT INTO tasks(task_id,from_name,to_name,to_node_id,status,content,network_id)
+      VALUES('delivery-440-matching-text','hub',?1,?2,'delivered',?3,?4)`, [ownAlias, workerId, id, owner.network_id]);
+    const result = await mcp(workerToken, "report_completion", { alias: ownAlias, task: id, result: "other" });
+    expect(result.ok).toBe(false);
+    expect(db.get("SELECT COUNT(*) AS n FROM completions WHERE task=?1", id).n).toBe(0);
+    expect(db.get("SELECT COUNT(*) AS n FROM tasks WHERE content=?1 AND status='delivered'", id).n).toBe(2);
+    const own = await mcp(siblingToken, "report_completion", { alias: peerAlias, task: id, result: "done" });
+    expect(own.ok).toBe(true);
+    expect(db.get("SELECT result FROM tasks WHERE task_id=?1", id).result).toBe("done");
+  });
+});
 
 test("exact executor and exact turn append one late receipt without rewriting terminal task", async () => {
   const before = db.get("SELECT status,result,completed_at FROM tasks WHERE task_id=?1", taskId);
@@ -244,3 +312,53 @@ test("既有任务没有 turn 上下文时，不带 thread/turn 也能补迟到�
   });
   expect(mismatch).toMatchObject({ ok: false, error: "late_reply_task_not_owned" });
 });
+
+// #1896/#1879: exercise the authenticated MCP handler, including the Hub's
+// parent_source stamp and a real executor reply after the probe has finished.
+for (const kind of ["ordinary", "completion", "inferred", "probe", "failed", "delegated", "withdrawn"] as const) {
+  test(`child result and parent reply lifecycle: ${kind}`, async () => {
+    const parent = await mcp(owner.token, "send_task", {
+      alias: "late710-worker", task: `parent ${kind}`, network_id: owner.network_id,
+    });
+    expect(parent.ok).toBe(true);
+    const parentId = parent.task_id ?? parent.message_id;
+    const sent = await mcp(workerToken, "send_task", {
+      alias: "late710-sibling", task: `child ${kind}`,
+      ...(kind === "inferred" ? {} : { parent_task_id: parentId }),
+      ...(kind === "ordinary" || kind === "completion" ? {} : { meta: { chain: kind !== "probe", parent_source: "explicit" } }),
+    });
+    expect(sent.ok).toBe(true);
+    const childId = sent.task_id ?? sent.message_id;
+    const child = db.get("SELECT parent_task_id,meta_json FROM tasks WHERE task_id=?1", childId);
+    expect(child.parent_task_id).toBe(parentId);
+    expect(JSON.parse(child.meta_json).parent_source).toBe(kind === "inferred" ? "inferred" : "explicit");
+    const read = () => db.get("SELECT status,result,completed_at FROM tasks WHERE task_id=?1", parentId);
+    if (kind === "withdrawn") {
+      const cancel = await mcp(owner.token, "cancel_task", {
+        task_id: parentId, network_id: owner.network_id, reason: "withdrawn",
+      });
+      expect(cancel.cancelled).toBe(true);
+    }
+    const before = read();
+    const reply = kind === "completion"
+      ? await mcp(siblingToken, "report_completion", {
+          alias: "late710-sibling", task: childId, result: "completed",
+        })
+      : await mcp(siblingToken, "send_reply", {
+          in_reply_to: childId, status: kind === "failed" ? "failed" : "replied", text: `answer ${kind}`,
+        });
+    expect(reply.ok).toBe(true);
+    const event = db.get("SELECT detail FROM task_events WHERE task_id=?1 AND event_type='task.child_result'", parentId);
+    expect(JSON.parse(event.detail).child_task_id).toBe(childId);
+    if (kind === "delegated") {
+      expect(read().status).toBe("replied");
+      expect(read().result).toContain("answer delegated");
+      return;
+    }
+    expect(read()).toEqual(before);
+    if (kind === "withdrawn") return;
+    const own = await mcp(workerToken, "send_reply", { in_reply_to: parentId, text: "executor final" });
+    expect(own.ok).toBe(true);
+    expect(read()).toMatchObject({ status: "replied", result: "executor final" });
+  });
+}

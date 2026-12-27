@@ -439,7 +439,9 @@ Acknowledge message receipt. After ACK, the message won't be returned by `get_in
 **Errors**: no pending delivery owned by the alias → `message not found or already acknowledged`; the resolved delivery becomes unwritable after lookup → `message not found or not yours`.
 
 ::: tip Side effect: tasks-table state machine
-The Hub first resolves the current unacknowledged inbox row by `id = message_id`, or for a task message by `task_id = message_id`, and ACKs only that row. For task messages it then uses the row's resolved stable logical `task_id` to UPDATE the matching `tasks` row from `status='delivered'` to `'acked'` ([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) — grep `UPDATE inbox SET acked = 1 WHERE id = ?1 AND session_name = ?2`). Retry/reassign deliveries can therefore have a new inbox `id` while still ACKing the original task; legacy callers that pass an inbox `id` remain compatible. The task transition **only** accepts `delivered`, unlike the hub-side [`send_ack`](#send-ack), which also accepts `created` — see [Task lifecycle — the `created` state](/en/concepts/task-lifecycle#state-machine).
+For node reads and acknowledgements, the Hub checks the authenticated node and network against both the delivery and its task. A matching display name does not override a conflicting node assignment.
+
+The Hub first resolves the current unacknowledged inbox row by `id = message_id`, or for a task message by `task_id = message_id`, and ACKs only that row. For task messages it then uses the row's resolved stable logical `task_id` to UPDATE the matching `tasks` row from `status='delivered'` to `'acked'` ([`tools.ts`](https://github.com/sleep2agi/agent-network/blob/main/server/src/tools.ts) — grep `appendInboxRecipientWhere`). Retry/reassign deliveries can therefore have a new inbox `id` while still ACKing the original task. Legacy callers that pass an inbox `id` remain compatible. The task transition **only** accepts `delivered`, unlike the hub-side [`send_ack`](#send-ack), which also accepts `created` — see [Task lifecycle — the `created` state](/en/concepts/task-lifecycle#state-machine).
 :::
 
 ---
@@ -463,7 +465,7 @@ Dispatch a task to a specified agent's inbox. **`send_task` triggers AI processi
 | `from_session` | string | | Sender identifier (default "hub") |
 | `ttl_seconds` | number | | Expiration time (default 3600, max 86400) |
 | `network_id` | string | | Network ID |
-| `parent_task_id` | string | | Parent task ID; child replies are auto-chained back to the parent task originator |
+| `parent_task_id` | string | | Link a parent. Child results are events. The original executor replies unless it explicitly delegates its final answer with `meta.chain=true`. Direct scheduler handoffs keep automatic completion unless `meta.chain=false`. Inferred links are audit-only. Failures, cancellations and indirect descendants cannot finish the parent. |
 | `meta` | object | | Structured task metadata; mainly for attachments `{ attachments: [{ type, path, url, mime, name, size }] }`, written to the task's `meta_json` column |
 | `force` | boolean | | Dispatch even when the target is degraded (otherwise `node_degraded`). Honoured for user tokens only; a node token is still refused. Hub `0.9.0-preview.86`+, see [health and degraded refusal](/en/guide/codex-copresence#health) |
 

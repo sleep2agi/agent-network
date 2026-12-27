@@ -6,6 +6,7 @@ on:
       - "agent-network/**"
       - ".github/workflows/windows-daemon.yml"
       - "tests/test-rfc044-windows-daemon/**"
+      - "tests/qa-222-cross-host-attachments/**"
       - "tests/test1497-daemon-hub-isolation/**"
       - "server/src/windows-sdk-stop-wire.test.ts"
       - "server/src/tools.ts"
@@ -51,6 +52,8 @@ jobs:
         working-directory: server
       - name: Child workdir registry on the native file system
         run: bun test agent-node/src/runtime/child-workdir-registry-native.test.ts
+      - name: Recover attachments and lost ACKs on the native file system
+        run: bun tests/qa-222-cross-host-attachments/native.ts
       - name: Owned Codex app-server writer recovery on macOS
         if: runner.os == 'macOS'
         env:
