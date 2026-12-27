@@ -17,13 +17,13 @@ describe("#703 production receipt wiring", () => {
 
   test("normal and queued delivery remove the ledger only after sendReply succeeds", () => {
     const direct = cli.slice(cli.indexOf("async function deliverReplyReliably("), cli.indexOf("// ── Telegram"));
-    expect(direct.indexOf("await sendReply(target, safeBody, taskId, failed)")).toBeGreaterThan(0);
+    expect(direct.indexOf("await sendReply(target, safeBody, taskId, failed, queueInboxId)")).toBeGreaterThan(0);
     expect(direct.indexOf("turnReceiptLedger?.remove(taskId)")).toBeGreaterThan(
-      direct.indexOf("await sendReply(target, safeBody, taskId, failed)"),
+      direct.indexOf("await sendReply(target, safeBody, taskId, failed, queueInboxId)"),
     );
     const drain = cli.slice(cli.indexOf("async function drainPendingReplies"), cli.indexOf("// #168 inflight guard"));
     expect(drain.indexOf("turnReceiptLedger?.remove(entry.taskId)")).toBeGreaterThan(
-      drain.indexOf("await sendReply(entry.to, entry.text, entry.taskId, entry.failed)"),
+      drain.indexOf("await sendReply(entry.to, entry.text, entry.taskId, entry.failed, entry.queueInboxId)"),
     );
   });
 
@@ -33,7 +33,7 @@ describe("#703 production receipt wiring", () => {
       direct.indexOf("if (e instanceof CommHubError && e.appLevel)"),
       direct.indexOf("// Transient", direct.indexOf("if (e instanceof CommHubError && e.appLevel)")),
     );
-    expect(rejected).toContain("clearPendingReply(target, taskId)");
+    expect(rejected).toContain("clearPendingReply(target, taskId, queueInboxId)");
     expect(rejected).toContain("turnReceiptLedger?.remove(taskId)");
     expect(rejected.indexOf("turnReceiptLedger?.remove(taskId)")).toBeLessThan(rejected.indexOf('return "rejected"'));
   });

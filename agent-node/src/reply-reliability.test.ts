@@ -417,6 +417,30 @@ describe("PendingReplyQueue.drain", () => {
     return mkdtempSync(join(tmpdir(), "anet-pending-reply-"));
   }
 
+  test("a pending timeout cannot settle or erase the new result for the same task", async () => {
+    const dir = freshDir();
+    try {
+      const file = join(dir, "pending.json");
+      const queue = new PendingReplyQueue(file);
+      const old = { to: "peer", taskId: "same", text: "timeout", failed: true, queuedAt: 1, queueInboxId: "row-1" };
+      const fresh = { to: "peer", taskId: "same", text: "done", failed: false, queuedAt: 2 };
+      queue.persist(old);
+      queue.persist(fresh);
+      const reopened = new PendingReplyQueue(file);
+      expect(reopened.load().map(p => p.queueInboxId)).toEqual(["row-1", undefined]);
+      reopened.markSettled(old, "delivered");
+      expect(reopened.getRecentSettledOutcome(fresh)).toBeNull();
+      expect(reopened.getRecentSettledOutcome({ ...old, queueInboxId: "row-2" })).toBeNull();
+      reopened.clear(old.to, old.taskId, old.queueInboxId);
+      const sent: string[] = [];
+      await reopened.drain(async (p) => { sent.push(p.text); });
+      expect(sent).toEqual(["done"]);
+      expect(reopened.load()).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("delivers every entry on success and persists an empty queue", async () => {
     const dir = freshDir();
     try {

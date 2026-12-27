@@ -553,6 +553,7 @@ send_task({
 | `alias` | string | &check; | 目标 Agent 别名 |
 | `text` | string | &check; | 回复内容（最大 10000 字符） |
 | `in_reply_to` | string | | 原始 task/message ID |
+| `queue_inbox_id` | string | | 未发布。排队未开工时，节点首次报失败和补发都带上原收件行 ID，`send_peer_reply` 同样适用。任务重派后，Hub 以 `queue_attempt_mismatch` 拒绝旧投递的失败回执。旧客户端可省略，身份和收件方校验不变。 |
 | `status` | enum | | `replied`（默认）/ `failed` / `cancelled` |
 | `from_session` | string | | 发送者标识（默认 "hub"） |
 | `network_id` | string | | Network 范围。utok_ 恰好 1 个成员网络时自动解析，可省略；跨多网络必须显式传（#517） |

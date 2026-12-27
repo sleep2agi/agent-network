@@ -3765,6 +3765,7 @@ async function sendReply(
   message: string,
   taskId?: string,
   failed = false,
+  queueInboxId?: string,
 ): Promise<{ delivered: true; reply_id?: string; payload: any }> {
   // #146 PR-4 — fresh alias on the wire so a rename mid-flight doesn't
   // attribute this reply to the old name (which a post-rename inbox
@@ -3790,6 +3791,7 @@ async function sendReply(
     log(`[reply-files] uploaded=${prepared.uploaded} local_only=${prepared.localOnly} failed=${prepared.failed}`);
   }
 
+  const queueBinding = queueInboxId ? { queue_inbox_id: queueInboxId } : {};
   const sendViaLegacyCompatibleReply = async (): Promise<any> => {
     try {
       return await callCommHub("send_reply", {
@@ -3797,6 +3799,7 @@ async function sendReply(
         text: message,
         from_session: fromAlias,
         ...(taskId ? { in_reply_to: taskId } : {}),
+        ...queueBinding,
         status: failed ? "failed" : "replied",
         ...(attachments.length ? { attachments } : {}),
       });
@@ -3818,6 +3821,7 @@ async function sendReply(
         text: message,
         from_session: fromAlias,
         ...(taskId ? { in_reply_to: taskId } : {}),
+        ...queueBinding,
         status: failed ? "failed" : "replied",
         ...(hubBacked.length ? { attachments: hubBacked } : {}),
       });
@@ -3831,6 +3835,7 @@ async function sendReply(
         text: args.text,
         from_session: args.fromAlias,
         in_reply_to: args.taskId,
+        ...queueBinding,
         status: args.failed ? "failed" : "replied",
       }, 0),
       sendLegacyReply: (args) => callCommHub("send_reply", {
@@ -3838,6 +3843,7 @@ async function sendReply(
         text: args.text,
         from_session: args.fromAlias,
         in_reply_to: args.taskId,
+        ...queueBinding,
         status: args.failed ? "failed" : "replied",
       }),
     }, peerReplyCapabilityCache)
@@ -3849,6 +3855,9 @@ async function sendReply(
   // can log it for traceability.
   const payload = result.payload;
   const replyId = payload?.message_id ?? payload?.task_id;
+  // The Hub accepted a queue hold, not a terminal failure. Local subscribers
+  // will receive task_completed when the new delivery actually settles.
+  if (payload?.held_for_idle_redeliver === true) return { delivered: true, payload };
   // #6012 (P0 #3) — Persist controlled local reply attachment index (`<project_dir>/.anet/local-attachments/reply-index.json`)
   // so Windows & macOS/Linux desktop clients can render/open/reveal local reply attachments even on Hub .319 and after refresh.
   if (taskId && NODE_ID && attachments.some((a) => a.local_rel_path && a.local_node_id === NODE_ID)) {
@@ -3905,10 +3914,10 @@ function persistPendingReply(entry: Omit<PendingReply, "attempts">): void {
   }
 }
 
-function clearPendingReply(to: string, taskId?: string): void {
+function clearPendingReply(to: string, taskId?: string, queueInboxId?: string): void {
   if (!pendingReplies || !taskId) return;
   try {
-    pendingReplies.clear(to, taskId);
+    pendingReplies.clear(to, taskId, queueInboxId);
   } catch (e: any) {
     warn(`pending-replies: clear failed (${e.message})`);
   }
@@ -3925,8 +3934,8 @@ async function drainPendingReplies(): Promise<void> {
       preStagedAttachmentsByTaskId.set(entry.taskId, entry.attachments);
     }
     try {
-      await sendReply(entry.to, entry.text, entry.taskId, entry.failed);
-      if (entry.taskId) turnReceiptLedger?.remove(entry.taskId);
+      await sendReply(entry.to, entry.text, entry.taskId, entry.failed, entry.queueInboxId);
+      if (entry.taskId && !entry.queueInboxId) turnReceiptLedger?.remove(entry.taskId);
       log(`pending-replies: re-delivered to ${entry.to}${entry.taskId ? ` (task ${entry.taskId.slice(0, 8)})` : ""} after ${entry.attempts + 1} attempt(s)`);
     } finally {
       if (hydrateStaged && entry.taskId) {
@@ -7263,6 +7272,7 @@ async function processWithCodexAppServer(
       ? async receipt => {
           const inboxId = queuedInboxRowByTask.get(taskId);
           if (!AUTH_TOKEN || !inboxId) return;
+          if (receipt.phase === "not_started" && inflightMessageIds.has(inboxId)) unstartedQueueRows.add(inboxId);
           const status = await codexQueueClaims.publish(
             { url: COMMHUB_URL, token: AUTH_TOKEN }, { taskId, inboxId, receipt }, process.env.ANET_CODEX_QUEUE_POLICY === "1",
           );
@@ -9628,6 +9638,7 @@ function think(
                   from,
                   requiresStartGrant: true,
                 };
+                if (receipt.phase === "not_started" && inflightMessageIds.has(inboxId)) unstartedQueueRows.add(inboxId);
                 const status = await studioQueueClaims.publish(
                   { url: COMMHUB_URL, token: AUTH_TOKEN },
                   binding,
@@ -9749,6 +9760,9 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
 // id back to the inbox row that produced it; rows that did not come from the
 // inbox (local / goal tasks) are never in the map and are never gated.
 const queuedInboxRowByTask = new Map<string, string>();
+// Only a locally emitted queue receipt can limit the ACK to one delivery.
+// Never infer this from message text, model output or sender metadata.
+const unstartedQueueRows = new Set<string>();
 const codexQueueClaims = new CodexQueueClaims();
 async function queuedRowStillPendingOnHub(taskId: string): Promise<QueueDecision> {
   const inboxId = queuedInboxRowByTask.get(taskId);
@@ -10187,7 +10201,8 @@ async function ackAndRecordConsumed(msg: any, label: string, deliveredKey?: stri
     await pendingDeliveryAcks.acknowledge(deliveredKey, async () => {
       await ackMessage(msg.id);
     });
-    commhubCompensation?.recordConsumed(msg);
+    if (deliveredKey?.startsWith("unstarted:")) commhubCompensation?.recordUnstarted(msg);
+    else commhubCompensation?.recordConsumed(msg);
   } catch (e: any) {
     warn(`ack failed for ${label} ${String(msg.id).slice(0, 8)}: ${e.message}`);
   }
@@ -10516,6 +10531,11 @@ async function processInbox() {
       const ackKey = deliveryAckKey(currentNetworkId(), NODE_ID || ALIAS, msg, logicalTaskId);
       // Retry only this transport receipt, even if get_task is unavailable.
       // Do this before fetching attachments or entering another model turn.
+      const unstartedAckKey = "unstarted:" + ackKey;
+      if (pendingDeliveryAcks.needsAck(unstartedAckKey)) {
+        await ackAndRecordConsumed(msg, "unstarted-retry", unstartedAckKey);
+        return;
+      }
       if (pendingDeliveryAcks.needsAck(ackKey)) {
         await ackAndRecordConsumed(msg, "delivery-retry", ackKey);
         return;
@@ -10819,6 +10839,7 @@ async function processInbox() {
       // (3c-e) Persist + ack + try send.
       const replyBody = `[${ALIAS}] ${capReplyText(result)}`;
       let replyDelivered = false;
+      const queueInboxId = failed && unstartedQueueRows.has(msg.id) ? msg.id : undefined;
       if (isSelfNonBridgeTask) {
         // #6264 — Self-sent tasks close via report_completion (no inbox reply row,
         // no self-wakeup SSE event), breaking reply-loops at the source.
@@ -10835,10 +10856,11 @@ async function processInbox() {
           turnReceiptLedger?.remove(logicalTaskId);
         }
       } else {
-        const delivery = await deliverReplyReliably(from, replyBody, logicalTaskId, failed);
+        const delivery = await deliverReplyReliably(from, replyBody, logicalTaskId, failed, queueInboxId);
         replyDelivered = delivery === "delivered";
       }
-      await ackAndRecordConsumed(msg, "message", replyDelivered ? ackKey : undefined);
+      const receiptKey = queueInboxId ? unstartedAckKey : replyDelivered ? ackKey : undefined;
+      await ackAndRecordConsumed(msg, "message", receiptKey);
     } finally {
       const settledTaskId = logicalTaskIdFromInbox(msg);
       if (enteredSelfTurn) {
@@ -10846,6 +10868,7 @@ async function processInbox() {
       }
       inflightMessageIds.delete(msg.id);
       activeStudioDeliveryControllers.delete(msg.id);
+      unstartedQueueRows.delete(msg.id);
       codexQueueClaims.release(msg.id);
       studioQueueClaims.releaseInbox(msg.id);
       if (!multiSessionActive && queuedInboxRowByTask.get(settledTaskId) === msg.id) {
@@ -11025,6 +11048,7 @@ async function deliverReplyReliably(
   body: string,
   taskId: string,
   failed: boolean,
+  queueInboxId?: string,
 ): Promise<"delivered" | "queued" | "rejected"> {
   // The queue already scrubs at serialization, but every egress must use the
   // same body. Otherwise a goal/channel bypass can persist a safe copy while
@@ -11032,11 +11056,12 @@ async function deliverReplyReliably(
   const safeBody = GROK_EXECUTION_MODE === "cli"
     ? persistenceRedactor.redactText(body).text
     : body;
+  const delivery = { to: target, taskId, text: safeBody, queueInboxId };
   const runDelivery = async (): Promise<"delivered" | "queued" | "rejected"> => {
     // P0-6: Re-check per-delivery settled state INSIDE the delivery lock so if an
     // overlapping `drainPendingReplies()` acquired the lock first and already
     // delivered or rejected this exact reply, we NEVER send a second copy!
-    const settledOutcome = pendingReplies?.getRecentSettledOutcome({ to: target, taskId, text: safeBody });
+    const settledOutcome = pendingReplies?.getRecentSettledOutcome(delivery);
     if (settledOutcome) {
       return settledOutcome;
     }
@@ -11046,20 +11071,18 @@ async function deliverReplyReliably(
     // so a transient disconnect + memory cleanup never drops attachments on retry!
     const stagedAttachments = taskId ? (preStagedAttachmentsByTaskId.get(taskId) ?? []) : [];
     persistPendingReply({
-      to: target,
-      text: safeBody,
-      taskId,
+      ...delivery,
       failed,
       queuedAt: Date.now(),
       ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
     });
-    turnReceiptLedger?.markReceiptQueued(taskId);
+    if (!queueInboxId) turnReceiptLedger?.markReceiptQueued(taskId);
     log(`sending reply to ${target} (task ${taskId.slice(0, 8)}, status=${failed ? "failed" : "replied"})...`);
     try {
-      await sendReply(target, safeBody, taskId, failed);
-      clearPendingReply(target, taskId);
-      turnReceiptLedger?.remove(taskId);
-      pendingReplies?.markSettled({ to: target, taskId, text: safeBody }, "delivered");
+      await sendReply(target, safeBody, taskId, failed, queueInboxId);
+      clearPendingReply(target, taskId, queueInboxId);
+      if (!queueInboxId) turnReceiptLedger?.remove(taskId);
+      pendingReplies?.markSettled(delivery, "delivered");
       lastReplyTime[target] = Date.now();
       log(`→ [${target}] ${safeBody.slice(0, 100)}`);
       return "delivered";
@@ -11068,12 +11091,12 @@ async function deliverReplyReliably(
         // Server told us "no" with a structured reason. Drop and log
         // loudly so the operator can see it.
         warn(`reply rejected by server for ${target} (task ${taskId.slice(0, 8)}): ${e.message}`);
-        clearPendingReply(target, taskId);
+        clearPendingReply(target, taskId, queueInboxId);
         // A structured rejection is terminal for this delivery. Keeping the
         // turn ledger would make the 30s recovery pass recreate and resend the
         // same rejected receipt forever.
-        turnReceiptLedger?.remove(taskId);
-        pendingReplies?.markSettled({ to: target, taskId, text: safeBody }, "rejected");
+        if (!queueInboxId) turnReceiptLedger?.remove(taskId);
+        pendingReplies?.markSettled(delivery, "rejected");
         return "rejected";
       }
       // Transient — leave in queue, drainPendingReplies will retry.
@@ -11082,7 +11105,7 @@ async function deliverReplyReliably(
     }
   };
   return pendingReplies
-    ? pendingReplies.withDeliveryLock({ to: target, taskId, text: safeBody }, runDelivery)
+    ? pendingReplies.withDeliveryLock(delivery, runDelivery)
     : runDelivery();
 }
 
