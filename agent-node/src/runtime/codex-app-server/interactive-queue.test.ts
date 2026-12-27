@@ -5,6 +5,7 @@ import { isInteractiveDashboardTask } from "../../inbox-dispatch";
 import { codexAppServerThink, DEFAULT_CODEX_QUEUE_TIMEOUT_MS, DEFAULT_INTERACTIVE_CODEX_QUEUE_TIMEOUT_MS, resolveCodexQueueTimeoutMs, type CodexAppServerRuntimeSession } from "./runtime";
 
 class QueuedBridge extends EventEmitter {
+  unsubmittedQueueIndex() { return this.queued ? 0 : null; }
   queued = false;
   cancelCalls = 0;
   async submitTask() { this.queued = true; return { started: false as const, queuedAt: Date.now() }; }

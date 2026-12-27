@@ -288,6 +288,7 @@ import {
 import {
   CommHubError,
   classifyCommHubResponse,
+  traceFailedReply,
   PendingReplyQueue,
   type PendingReply,
 } from "./reply-reliability";
@@ -3823,8 +3824,8 @@ async function sendReply(
     }
   };
 
-  const result = taskId && attachments.length === 0
-    ? await sendPeerReplyCompatible({ target, text: message, taskId, failed, fromAlias }, {
+  const dispatchReply = async () => taskId && attachments.length === 0
+    ? sendPeerReplyCompatible({ target, text: message, taskId, failed, fromAlias }, {
       sendAtomic: (args) => callCommHub("send_peer_reply", {
         alias: args.target,
         text: args.text,
@@ -3841,6 +3842,7 @@ async function sendReply(
       }),
     }, peerReplyCapabilityCache)
     : { route: "atomic" as const, payload: await sendViaLegacyCompatibleReply() };
+  const result = failed && taskId ? await traceFailedReply(taskId, dispatchReply, log) : await dispatchReply();
   // callCommHub now throws on every failure shape (transport, JSON-RPC
   // error envelope, MCP isError, app-level ok:false). Reaching here means
   // the server accepted the reply. Surface the message id so the caller
