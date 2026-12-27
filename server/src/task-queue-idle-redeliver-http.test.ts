@@ -400,6 +400,11 @@ describe("#6548 auto-redeliver on idle for proven not_started queue timeouts", (
     });
     expect(peerReply.ok).toBe(true);
     expect(peerReply.held_for_idle_redeliver).toBe(true);
+    // Legacy peers do not send a queue_inbox_id. The hold still identifies
+    // this attempt until the Hub issues a replacement delivery.
+    expect(await mcpTool(workerToken, "send_peer_reply", {
+      in_reply_to: t.id, status: "failed", text: t.timeoutText,
+    })).toMatchObject({ ok: true, duplicate: true, held_for_idle_redeliver: true });
     expect(db.get<any>("SELECT COUNT(*) AS n FROM inbox WHERE type='reply' AND in_reply_to=?1", t.id).n).toBe(0);
 
     // Late POST /queue { phase: "not_started" } for old inbox_id is a safe idempotent no-op.
@@ -431,6 +436,32 @@ describe("#6548 auto-redeliver on idle for proven not_started queue timeouts", (
     });
     expect(done.ok).toBe(true);
     expect((await t.read()).status).toBe("replied");
+  });
+
+  test("lost acknowledgement never closes a held task or a newer delivery", async () => {
+    const { db } = await import("./db.js");
+    await setWorkerStatus("working", "prior turn");
+    const t = await createGuardedQueuedTask({ label: "lost-ack", ttlSeconds: 3600 });
+    const failure = { in_reply_to: t.id, status: "failed", text: t.timeoutText, queue_inbox_id: t.id };
+    const first = await mcpTool(workerToken, "send_reply", failure);
+    expect(first.held_for_idle_redeliver).toBe(true);
+    expect(await mcpTool(workerToken, "send_reply", failure)).toMatchObject({
+      ok: true, held_for_idle_redeliver: true, auto_redeliver_count: 1, duplicate: true,
+    });
+    expect((await t.read()).status).toBe("delivered");
+    await setWorkerStatus("idle");
+    const inbox = await mcpTool(workerToken, "get_inbox", { alias: workerAlias, limit: 50 });
+    const next = inbox.messages.find((m: any) => m.task_id === t.id);
+    expect(next.id).not.toBe(t.id);
+    expect(await mcpTool(workerToken, "send_reply", failure)).toMatchObject({ ok: false, error: "queue_attempt_mismatch" });
+    expect((await t.read()).status).toBe("delivered");
+    expect(db.get<any>("SELECT COUNT(*) AS n FROM inbox WHERE type='reply' AND in_reply_to=?1", t.id).n).toBe(0);
+    const result = await mcpTool(workerToken, "send_reply", { in_reply_to: t.id, text: "fresh result" });
+    expect(result.ok).toBe(true);
+    expect(await mcpTool(workerToken, "send_reply", failure)).toMatchObject({ ok: false, error: "reply_task_terminal" });
+    expect((await t.read()).result).toBe("fresh result");
+    expect(db.get<any>("SELECT COUNT(*) AS n FROM inbox WHERE type='reply' AND in_reply_to=?1", t.id).n).toBe(1);
+    await mcpTool(workerToken, "ack_inbox", { alias: workerAlias, message_id: next.id });
   });
 
   test("3. Strict 0-side-effect guard: NEVER hold/redeliver claimed, submitted, unguarded, or non-plain tasks", async () => {
@@ -532,6 +563,13 @@ describe("#6548 auto-redeliver on idle for proven not_started queue timeouts", (
     });
     expect(second.ok).toBe(true);
     expect(second.held_for_idle_redeliver).toBeUndefined();
+
+    expect(await mcpTool(workerToken, "send_reply", {
+      in_reply_to: t.id, queue_inbox_id: t.id, status: "failed", text: t.timeoutText,
+    })).toMatchObject({ ok: false, error: "queue_attempt_mismatch" });
+    expect(await mcpTool(workerToken, "send_reply", {
+      in_reply_to: t.id, queue_inbox_id: secondDelivery.id, status: "failed", text: t.timeoutText,
+    })).toMatchObject({ ok: true, duplicate: true, message_id: second.message_id });
 
     // Now cleanly terminal failed with manual retry/transfer exposed!
     const finalTask = await t.read();

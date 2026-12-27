@@ -226,6 +226,7 @@ function claim(t: Task, x: Pick<Input, "ticket" | "inbox_id">) {
 }
 
 export type HeldQueueStageEvent = {
+  duplicate?: true;
   networkId: string;
   taskId: string;
   from: string;
@@ -328,7 +329,15 @@ export function holdUnstartedQueueForIdleRedeliverInTx(opts: {
   if (!t) return null;
   const slot = currentSlot(t);
   if (!slot) return null;
-  return holdSlotForIdleInTx(t, slot.s, slot.q, opts.actor, inferQueueNotStartedReason(opts.replyText), now);
+  const reason = inferQueueNotStartedReason(opts.replyText);
+  // A lost response must not use up the one retry or turn a held task into a failure.
+  const { s, q } = slot;
+  if (active.has(t.status) && eligibleQueueTask(t) && s.awaiting_idle_redeliver === 1
+      && s.phase_no === 3 && q.auto_redeliver_pending === true && q.reason === reason) {
+    return { networkId: t.network_id, taskId: t.task_id, from: t.from_name, to: t.to_name,
+      status: "delivered", queue: q, duplicate: true };
+  }
+  return holdSlotForIdleInTx(t, s, q, opts.actor, reason, now);
 }
 
 function expireHeldTaskInTx(
