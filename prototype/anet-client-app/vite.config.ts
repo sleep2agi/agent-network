@@ -7,6 +7,22 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: "autoUpdate",
+      workbox: {
+        // A glob mismatch can silently ship an icons-only cache and break offline navigation.
+        manifestTransforms: [
+          async (entries) => {
+            const urls = entries.map(({ url }) => url);
+            if (
+              !urls.includes("index.html") ||
+              !urls.some((url) => url.startsWith("assets/") && url.endsWith(".js")) ||
+              !urls.some((url) => url.startsWith("assets/") && url.endsWith(".css"))
+            ) {
+              throw new Error("PWA precache is missing the app shell (index.html, JS or CSS)");
+            }
+            return { manifest: entries };
+          }
+        ]
+      },
       includeAssets: ["favicon.svg", "icon-192.png", "icon-512.png"],
       manifest: {
         name: "Agent Network",
