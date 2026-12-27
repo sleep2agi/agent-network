@@ -45,6 +45,8 @@ export interface OutboundPollPage {
 interface CursorState {
   version: 3;
   consumed_task_ids: string[];
+  // This transport row was ACKed without executing its logical task.
+  unstarted_inbox_ids: string[];
   consumed_client_request_ids: string[];
   surfaced_outbound_terminal_ids: string[];
   outbound_deliveries: Array<{ task_id: string; idempotency_key: string; state: "pending" | "delivering" | "delivered"; lease_until?: number }>;
@@ -71,6 +73,7 @@ export interface CompensationPoller {
   readonly outboundDisabled: boolean;
   trigger(trigger: PollTrigger): void;
   recordConsumed(message: InboxObservation): void;
+  recordUnstarted(message: InboxObservation): void;
   recordLifecycle(taskId: string, state: "delivered" | "submitted" | "consumed" | "completed"): void;
   wasConsumed(message: InboxObservation): boolean;
   idle(): Promise<void>;
@@ -92,6 +95,7 @@ function emptyState(): CursorState {
   return {
     version: 3,
     consumed_task_ids: [],
+    unstarted_inbox_ids: [],
     consumed_client_request_ids: [],
     surfaced_outbound_terminal_ids: [],
     outbound_deliveries: [],
@@ -114,6 +118,7 @@ function sanitizeState(value: unknown): CursorState {
   return {
     version: 3,
     consumed_task_ids: boundedStrings(input.consumed_task_ids),
+    unstarted_inbox_ids: boundedStrings(input.unstarted_inbox_ids),
     consumed_client_request_ids: boundedStrings(input.consumed_client_request_ids),
     surfaced_outbound_terminal_ids: boundedStrings(input.surfaced_outbound_terminal_ids),
     outbound_deliveries: Array.isArray(input.outbound_deliveries)
@@ -183,6 +188,7 @@ class CursorStore {
       const next = this.read();
       mutator(next);
       next.consumed_task_ids = boundedStrings(next.consumed_task_ids);
+      next.unstarted_inbox_ids = boundedStrings(next.unstarted_inbox_ids);
       next.consumed_client_request_ids = boundedStrings(next.consumed_client_request_ids);
       next.surfaced_outbound_terminal_ids = boundedStrings(next.surfaced_outbound_terminal_ids);
       // Only unresolved callback attempts are retained. Delivered rows are
@@ -277,7 +283,8 @@ export function createCommHubPollCompensator(options: {
     const snapshot = store.snapshot();
     const taskId = logicalTaskId(message);
     const requestId = clientRequestId(message);
-    return snapshot.consumed_task_ids.includes(taskId)
+    return snapshot.unstarted_inbox_ids.includes(message.id)
+      || snapshot.consumed_task_ids.includes(taskId)
       || (!!requestId && snapshot.consumed_client_request_ids.includes(requestId));
   };
 
@@ -285,6 +292,9 @@ export function createCommHubPollCompensator(options: {
     const taskId = logicalTaskId(message);
     const requestId = clientRequestId(message);
     store.update((state) => {
+      // Repeated ACKs for the unstarted row must never poison Dashboard
+      // request deduplication or promote the logical task to completed.
+      if (state.unstarted_inbox_ids.includes(message.id)) return;
       state.consumed_task_ids.push(taskId);
       if (requestId) state.consumed_client_request_ids.push(requestId);
       const row = state.inbound_lifecycle.find((item) => item.task_id === taskId);
@@ -419,6 +429,9 @@ export function createCommHubPollCompensator(options: {
     get outboundDisabled() { return outboundDisabled; },
     trigger,
     recordConsumed,
+    recordUnstarted(message) {
+      store.update((state) => { state.unstarted_inbox_ids.push(message.id); });
+    },
     recordLifecycle,
     wasConsumed: stateHas,
     async idle() { await running; },

@@ -1032,6 +1032,11 @@ export class CodexAppServerBridge extends EventEmitter {
   currentStatus(): BridgeStatus {
     return this.status;
   }
+  /** Submission clock for an owned turn only. An external turn has no known start. */
+  activeTurnSubmittedAt(): number | null {
+    return this.activeTurnId ? this.pendingTurns.get(this.activeTurnId)?.submittedAt ?? null : null;
+  }
+
   activeTurn(): string | null {
     return this.activeTurnId;
   }

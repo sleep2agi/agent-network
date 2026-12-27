@@ -155,6 +155,7 @@ class ReconcileOnlyBridge extends EventEmitter {
 }
 
 class DeferredStartBridge extends EventEmitter {
+  unsubmittedQueueIndex() { return this.queued ? 0 : null; }
   submitted: Record<string, unknown> | null = null;
   queued = false;
   cancelCalls = 0;

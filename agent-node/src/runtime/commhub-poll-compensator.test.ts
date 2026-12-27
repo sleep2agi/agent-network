@@ -84,6 +84,23 @@ describe("CommHub durable poll compensation", () => {
     expect(poller.wasConsumed({ id: "another-row", task_id: "another-task", type: "task", meta: { source: "dashboard-chat", auth_origin: "user", client_request_id: requestId } })).toBe(true);
   });
 
+  test("an unstarted attempt is ACK-only across restart, a new delivery can still run once", () => {
+    const h = harness();
+    const init = () => createCommHubPollCompensator({ cursorPath: h.cursorPath, adapters: h.adapters });
+    const poller = init();
+    const original = { id: "original", type: "task", task_id: "original",
+      meta: { source: "dashboard-chat", auth_origin: "user", client_request_id: "dreq_" + "7".repeat(32) } };
+    const fresh = { ...original, id: "idle-retry" };
+    poller.recordUnstarted(original);
+    const resumed = init();
+    expect(resumed.wasConsumed(original)).toBe(true);
+    resumed.recordConsumed(original); // a repeated ACK must not consume the logical task
+    expect(resumed.wasConsumed(fresh)).toBe(false);
+    resumed.recordConsumed(fresh);
+    expect(init().wasConsumed(fresh)).toBe(true);
+    expect(init().wasConsumed({ ...fresh, id: "third", task_id: "other" })).toBe(true);
+  });
+
   test("node-supplied or malformed client_request_id cannot poison Dashboard dedup", () => {
     const h = harness();
     const poller = createCommHubPollCompensator({ cursorPath: h.cursorPath, adapters: h.adapters });
