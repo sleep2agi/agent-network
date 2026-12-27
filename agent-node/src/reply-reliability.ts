@@ -170,12 +170,16 @@ export type PendingReply = {
   taskId?: string;
   failed: boolean;
   queuedAt: number;
+  /** Only for unstarted queue receipts. An idle retry can reuse the logical task ID. */
+  queueInboxId?: string;
   lastTryAt?: number;
   lastError?: string;
   attempts: number;
   /** Durable outbound attachment descriptors (e.g. relocated Slot 2+ local_only files) replayed on retry drain. */
   attachments?: ReplyAttachment[];
 };
+
+type ReplyKey = Pick<PendingReply, "to" | "taskId" | "text" | "queueInboxId">;
 
 export interface PendingReplyQueueOptions extends CredentialRedactionOptions {
   /** Reuse the process-wide log/persistence redactor when one already exists. */
@@ -206,7 +210,7 @@ export function quickHash(s: string): string {
 
 /**
  * Disk-backed FIFO-ish queue of pending replies. Each entry is keyed by
- * `(to, taskId)`; persisting an entry that matches an existing key
+ * `(to, taskId)` plus the inbox ID for unstarted queue receipts; persisting an entry that matches an existing key
  * overwrites it (preserving the original attempt counter).
  *
  * All methods are synchronous because the queue lives next to the node's
@@ -237,13 +241,13 @@ export class PendingReplyQueue {
     }
   }
 
-  markSettled(target: Pick<PendingReply, "to" | "taskId" | "text">, outcome: "delivered" | "rejected"): void {
+  markSettled(target: ReplyKey, outcome: "delivered" | "rejected"): void {
     const now = Date.now();
     this.pruneSettled(now);
     this.settledKeys.set(keyFor(target), { outcome, at: now });
   }
 
-  getRecentSettledOutcome(target: Pick<PendingReply, "to" | "taskId" | "text">): "delivered" | "rejected" | null {
+  getRecentSettledOutcome(target: ReplyKey): "delivered" | "rejected" | null {
     const now = Date.now();
     const rec = this.settledKeys.get(keyFor(target));
     if (!rec) return null;
@@ -255,12 +259,12 @@ export class PendingReplyQueue {
   }
 
   /**
-   * Run a per-delivery critical section keyed by `(to, taskId)` (or content hash
+   * Run a critical section keyed by the same delivery as the persisted entry (or content hash
    * when `taskId` is absent) so real-time sending and background `drain()` can
    * never send the same delivery twice concurrently.
    */
   async withDeliveryLock<T>(
-    target: Pick<PendingReply, "to" | "taskId" | "text">,
+    target: ReplyKey,
     fn: () => Promise<T>,
   ): Promise<T> {
     const key = keyFor(target);
@@ -282,7 +286,7 @@ export class PendingReplyQueue {
     }
   }
 
-  isDeliveryInFlight(target: Pick<PendingReply, "to" | "taskId" | "text">): boolean {
+  isDeliveryInFlight(target: ReplyKey): boolean {
     return this.inFlightLocks.has(keyFor(target));
   }
 
@@ -357,14 +361,15 @@ export class PendingReplyQueue {
   }
 
   /**
-   * Add or update a pending reply. Idempotent on `(to, taskId)`: if an
+   * Add or update a pending reply. Idempotent per delivery: if an
    * entry already exists for the same key, its attempt counter is
    * preserved and the body/timestamp fields are refreshed.
    */
   persist(entry: Omit<PendingReply, "attempts">): void {
     const sanitized = this.sanitize(entry);
     const items = this.load();
-    const idx = this.findIndex(items, sanitized.to, sanitized.taskId, sanitized.text);
+    const key = keyFor(sanitized);
+    const idx = items.findIndex((p) => keyFor(p) === key);
     if (idx >= 0) {
       items[idx] = { ...items[idx], ...sanitized, attempts: items[idx].attempts };
     } else {
@@ -373,11 +378,11 @@ export class PendingReplyQueue {
     this.save(items);
   }
 
-  /** Remove an entry by (to, taskId). No-op if not found. */
-  clear(to: string, taskId?: string): void {
+  /** Remove only this delivery. No-op if not found. */
+  clear(to: string, taskId?: string, queueInboxId?: string): void {
     if (!taskId) return;
     const items = this.load();
-    const key = `${to}|task:${taskId}`;
+    const key = keyFor({ to, taskId, queueInboxId, text: "" });
     const next = items.filter((p) => keyFor(p) !== key);
     if (next.length !== items.length) this.save(next);
   }
@@ -483,13 +488,9 @@ export class PendingReplyQueue {
 
     return { delivered, dropped, requeued };
   }
-
-  private findIndex(items: PendingReply[], to: string, taskId?: string, text?: string): number {
-    const key = taskId ? `${to}|task:${taskId}` : `${to}|sha:${quickHash(text ?? "")}`;
-    return items.findIndex((p) => keyFor(p) === key);
-  }
 }
 
-function keyFor(p: Pick<PendingReply, "to" | "taskId" | "text">): string {
+function keyFor(p: ReplyKey): string {
+  if (p.taskId && p.queueInboxId) return JSON.stringify(["queue", p.to, p.taskId, p.queueInboxId]);
   return p.taskId ? `${p.to}|task:${p.taskId}` : `${p.to}|sha:${quickHash(p.text)}`;
 }
