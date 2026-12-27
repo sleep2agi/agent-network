@@ -10,7 +10,7 @@ mkdirSync(project, { recursive: true, mode: 0o700 });
 const hub = "http://127.0.0.1:9287";
 const artifact = process.env.ARTIFACT_DIR!;
 const responsePrefix = "ANSWER827_";
-const env = { ...process.env, TERM: "xterm-256color" };
+const env: NodeJS.ProcessEnv = { ...process.env, TERM: "xterm-256color" };
 const pause = (ms = 200) => new Promise(r => setTimeout(r, ms));
 function check(name: string, ok: unknown, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"}: ${name}${detail ? ` — ${detail}` : ""}`);
