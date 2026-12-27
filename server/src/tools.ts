@@ -74,7 +74,7 @@ import { deferOfflineIfAnotherCopyConnected } from "./node-identity-conflict.js"
 import { assertNodeActive } from "./lifecycle-guard.js";
 import { pendingInboxCount } from "./inbox-count.js";
 import { ackOrphanRemindersForTask, suppressStaleOrphanInboxRows } from "./task-orphan.js";
-import { resolveInboxCaller } from "./inbox-caller.js";
+import { resolveInboxCaller, inboxPrincipalFilter, type InboxPrincipal } from "./inbox-caller.js";
 import { resolveUserTaskFromSession } from "./rest-identity.js";
 import { getUserNetworkRole, getEffectiveNetworkRole, isNodeChildTokenId, createNetworkTokenForNode } from "./auth.js";
 import { addAgentNetworkScope, addAgentTimelineScope, addNetworkScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, getUserNetworkIds, resolveRestNetworkScope, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
@@ -1963,10 +1963,29 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (!canWrite(effectiveNetId)) {
         return writeDeniedReply(effectiveNetId);
       }
+      // #440: report_completion also consumes a delivery. Bind both exact
+      // and legacy description matches to the authenticated executor.
+      let executor: string | undefined;
+      if (callerTokenIsNetwork) {
+        const actor = resolveInboxCaller(alias, { tokenId: callerTokenId, userId: enforceUserId, networkId: effectiveNetId,
+          nodeToken: true, identityRejected: callerIdentityRejected });
+        if (!actor.ok || !actor.principal?.nodeId) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "inbox_identity_mismatch" }) }] };
+        }
+        alias = actor.alias;
+        executor = actor.principal.nodeId;
+      }
+      const executorFilter = (args: unknown[]) => executor
+        ? ` AND (to_node_id = ?${args.push(executor)} OR (to_node_id IS NULL AND to_name = ?${args.push(alias)}))`
+        : "";
       console.log(`[${ts()}] ${alias} → report_completion: ${task.slice(0, 60)}${effectiveNetId ? " [net]" : ""}`);
       const id = uuidv4();
       let updatedTaskId: string | null = null;
-      db.transaction(() => {
+      const allowed = db.transaction(() => {
+        const exact = executor && db.get<{ to_node_id: string | null; to_name: string; network_id: string | null }>(
+          "SELECT to_node_id,to_name,network_id FROM tasks WHERE task_id=?1" + (db.dialect === "postgres" ? " FOR UPDATE" : ""), task);
+        if (exact && (exact.network_id !== effectiveNetId ||
+            (exact.to_node_id ? exact.to_node_id !== executor : exact.to_name !== alias))) return false;
         db.run(
           `INSERT INTO completions (id, session_name, task, result, artifacts, score, duration_minutes, network_id)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
@@ -1976,6 +1995,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         let sessionSql = `UPDATE sessions SET status = 'idle', task = NULL, progress = 0, updated_at = datetime('now')
            WHERE alias = ?1`;
         sessionSql = addScope(sessionSql, sessionParams, effectiveNetId);
+        if (executor) sessionSql += ` AND node_id = ?${sessionParams.push(executor)}`;
         db.run(sessionSql, sessionParams);
 
         // V2: sync tasks table — try by task_id first, then by content
@@ -1983,27 +2003,31 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         let taskSql = `UPDATE tasks SET status = 'replied', result = ?1, completed_at = datetime('now')
            WHERE task_id = ?2 AND status IN ('delivered', 'acked', 'running')`;
         taskSql = addScope(taskSql, taskParams, effectiveNetId);
+        taskSql += executorFilter(taskParams);
         const tu = db.run(taskSql, taskParams);
-        if (tu.changes === 0) {
+        if (tu.changes === 0 && !exact) {
           const matchParams: any[] = [alias, task];
           let matchSql = `SELECT task_id FROM tasks WHERE to_name = ?1 AND content = ?2
              AND status IN ('delivered', 'acked', 'running')`;
           matchSql = addScope(matchSql, matchParams, effectiveNetId);
           // A completion described only by text must not close the newest queued copy.
+          matchSql += executorFilter(matchParams);
           const matches = db.all<{ task_id: string }>(matchSql + " LIMIT 2", ...matchParams);
           if (matches.length === 1) {
             const match = matches[0];
             const matchUpdateParams: any[] = [result.slice(0, 4000), match.task_id];
             let matchUpdateSql = "UPDATE tasks SET status = 'replied', result = ?1, completed_at = datetime('now') WHERE task_id = ?2";
             matchUpdateSql = addScope(matchUpdateSql, matchUpdateParams, effectiveNetId);
-            db.run(matchUpdateSql, matchUpdateParams);
-            updatedTaskId = match.task_id;
+            matchUpdateSql += " AND status IN ('delivered', 'acked', 'running')" + executorFilter(matchUpdateParams);
+            if (db.run(matchUpdateSql, matchUpdateParams).changes) updatedTaskId = match.task_id;
           }
-        } else {
+        } else if (tu.changes) {
           updatedTaskId = task;
         }
         if (updatedTaskId) syncScheduledRunForTask(updatedTaskId, effectiveNetId);
+        return true;
       });
+      if (!allowed) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "completion_task_not_owned" }) }] };
       // Log event after transaction
       if (updatedTaskId) logTaskEvent(updatedTaskId, null, "replied", alias, "report_completion");
 
@@ -2051,15 +2075,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     recipientAlias: string,
     networkId: string | null | undefined,
     delegated: boolean,
+    principal?: InboxPrincipal,
   ): string | null => {
     if (!networkId) return null;
-    if (callerTokenIsNetwork) {
-      if (!callerTokenId) return null;
-      const callerNode = resolveNodeCaller(callerTokenId);
-      return callerNode.ok && callerNode.kind === "node" && callerNode.networkId === networkId && callerNode.alias === recipientAlias
-        ? callerNode.nodeId
-        : null;
-    }
+    if (principal) return principal.nodeId;
     if (!delegated) return null;
     const rows = db.all<{ node_id: string }>(
       "SELECT node_id FROM nodes WHERE network_id = ?1 AND alias = ?2 LIMIT 2",
@@ -2075,11 +2094,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     currentAlias: string,
     historicalAliases: string[],
     recipientNodeId: string | null,
+    principal?: InboxPrincipal,
   ): string => {
+    const ownerFilter = inboxPrincipalFilter(principal, params);
     params.push(currentAlias);
     const currentPh = `?${params.length}`;
     if (historicalAliases.length === 0 || !recipientNodeId) {
-      return `${basePrefix} session_name = ${currentPh}`;
+      return `${basePrefix} session_name = ${currentPh}${ownerFilter}`;
     }
     const histPh = historicalAliases.map((a) => {
       params.push(a);
@@ -2087,7 +2108,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     }).join(", ");
     params.push(recipientNodeId);
     const nodePh = `?${params.length}`;
-    return `${basePrefix} (session_name = ${currentPh} OR (session_name IN (${histPh}) AND node_id = ${nodePh}))`;
+    return `${basePrefix} (session_name = ${currentPh} OR (session_name IN (${histPh}) AND node_id = ${nodePh}))${ownerFilter}`;
   };
 
   server.tool(
@@ -2107,7 +2128,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const recipient = resolveInboxCaller(alias, { tokenId: callerTokenId, userId: enforceUserId, networkId: effectiveNetId, nodeToken: callerTokenIsNetwork, identityRejected: callerIdentityRejected });
       if (!recipient.ok) return { content: [{ type: "text" as const, text: JSON.stringify(recipient) }] };
       alias = recipient.alias;
-      const recipientNodeId = resolveInboxRecipientNodeId(alias, effectiveNetId, recipient.delegated);
+      const recipientNodeId = resolveInboxRecipientNodeId(alias, effectiveNetId, recipient.delegated, recipient.principal);
       const historicalAliases = resolveCommittedHistoricalAliasesForNode(effectiveNetId, alias, recipientNodeId);
       const readScope = resolveReadScope(effectiveNetId);
       if (readScope.denied) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: readScope.denied }) }] };
@@ -2180,7 +2201,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         let directSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
            CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
            CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
-           ${appendInboxRecipientWhere("FROM inbox WHERE", directParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`;
+           ${appendInboxRecipientWhere("FROM inbox WHERE", directParams, alias, historicalAliases, recipientNodeId, recipient.principal)} AND acked = 0`;
         directSql = appendInboxFilters(directSql, directParams, true);
         directSql += ` ORDER BY created_at DESC, ${INBOX_FIFO_COL} DESC LIMIT 1`;
         const directRows = db.all(directSql, ...directParams).map(mapInboxRow);
@@ -2191,7 +2212,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
 
       const countParams: any[] = [];
-      let countSql = `${appendInboxRecipientWhere("SELECT COUNT(*) as cnt FROM inbox WHERE", countParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`;
+      let countSql = `${appendInboxRecipientWhere("SELECT COUNT(*) as cnt FROM inbox WHERE", countParams, alias, historicalAliases, recipientNodeId, recipient.principal)} AND acked = 0`;
       countSql = appendInboxFilters(countSql, countParams, false);
       const rows0 = db.get<{ cnt: number }>(countSql, ...countParams);
       const totalPending = Number(rows0?.cnt ?? 0);
@@ -2200,7 +2221,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (isHumanFirst) {
         const scanParams: any[] = [];
         const scanWhere = appendInboxFilters(
-          `${appendInboxRecipientWhere("FROM inbox WHERE", scanParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`,
+          `${appendInboxRecipientWhere("FROM inbox WHERE", scanParams, alias, historicalAliases, recipientNodeId, recipient.principal)} AND acked = 0`,
           scanParams,
           false,
         );
@@ -2211,7 +2232,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           let rowsSql = `SELECT id, type, priority, content, context, from_session, created_at, network_id, meta_json,
              CASE WHEN EXISTS(SELECT 1 FROM task_late_replies lr WHERE lr.inbox_id=inbox.id) THEN 1 ELSE 0 END AS late,
              CASE WHEN type = 'task' THEN COALESCE(task_id, id) ELSE task_id END AS task_id
-             ${appendInboxRecipientWhere("FROM inbox WHERE", rowsParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`;
+             ${appendInboxRecipientWhere("FROM inbox WHERE", rowsParams, alias, historicalAliases, recipientNodeId, recipient.principal)} AND acked = 0`;
           rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
           const idPh = humanPage.selected.map((s) => { rowsParams.push(s.id); return `?${rowsParams.length}`; });
           rowsSql += ` AND id IN (${idPh.join(",")})`;
@@ -2255,7 +2276,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
          ${INBOX_WORK_TYPE_RANK_SQL} AS _type_rank,
          ${INBOX_PRIORITY_RANK_SQL} AS _priority_rank,
          ${INBOX_FIFO_COL} AS _fifo_id
-         ${appendInboxRecipientWhere("FROM inbox WHERE", rowsParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`;
+         ${appendInboxRecipientWhere("FROM inbox WHERE", rowsParams, alias, historicalAliases, recipientNodeId, recipient.principal)} AND acked = 0`;
       rowsSql = appendInboxFilters(rowsSql, rowsParams, false);
       if (parsedPlainCursor) {
         const n = rowsParams.length + 1;
@@ -2324,7 +2345,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const recipient = resolveInboxCaller(alias, { tokenId: callerTokenId, userId: enforceUserId, networkId: effectiveNetId, nodeToken: callerTokenIsNetwork, identityRejected: callerIdentityRejected });
       if (!recipient.ok) return { content: [{ type: "text" as const, text: JSON.stringify(recipient) }] };
       alias = recipient.alias;
-      const recipientNodeId = resolveInboxRecipientNodeId(alias, effectiveNetId, recipient.delegated);
+      const recipientNodeId = resolveInboxRecipientNodeId(alias, effectiveNetId, recipient.delegated, recipient.principal);
       const historicalAliases = resolveCommittedHistoricalAliasesForNode(effectiveNetId, alias, recipientNodeId);
       console.log(`[${ts()}] ${alias} → ack_inbox: ${message_id.slice(0, 8)}`);
       // New task consumers ACK by the logical tasks.task_id exposed by
@@ -2334,7 +2355,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // the current row has a fresh transport id and the same logical task_id.
       const inboxTaskParams: any[] = [message_id];
       let inboxTaskSql = `SELECT id, type, requires_response, from_session, COALESCE(task_id, id) AS task_id
-         ${appendInboxRecipientWhere("FROM inbox WHERE", inboxTaskParams, alias, historicalAliases, recipientNodeId)}
+         ${appendInboxRecipientWhere("FROM inbox WHERE", inboxTaskParams, alias, historicalAliases, recipientNodeId, recipient.principal)}
            AND acked = 0
            AND (id = ?1 OR (type = 'task' AND task_id = ?1))`;
       inboxTaskSql = addScope(inboxTaskSql, inboxTaskParams, effectiveNetId);
@@ -2346,9 +2367,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         };
       }
       const ackParams: any[] = [inboxTask.id];
-      let ackSql = historicalAliases.length > 0 && recipientNodeId
-        ? `${appendInboxRecipientWhere("UPDATE inbox SET acked = 1 WHERE id = ?1 AND", ackParams, alias, historicalAliases, recipientNodeId)} AND acked = 0`
-        : (ackParams.push(alias), "UPDATE inbox SET acked = 1 WHERE id = ?1 AND session_name = ?2 AND acked = 0");
+      let ackSql = `${appendInboxRecipientWhere("UPDATE inbox SET acked = 1 WHERE id = ?1 AND", ackParams, alias, historicalAliases, recipientNodeId, recipient.principal)} AND acked = 0`;
       ackSql = addScope(ackSql, ackParams, effectiveNetId);
       const result = db.run(ackSql, ackParams);
       if (result.changes > 0) {

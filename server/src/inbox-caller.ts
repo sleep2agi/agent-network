@@ -11,9 +11,25 @@ type InboxCaller = {
   identityRejected: boolean;
 };
 
+export type InboxPrincipal = { nodeId: string | null; networkId: string };
+
+/** Preserve legacy unaddressed mail. An explicit transport or canonical
+ * assignee is authoritative even if a display alias has since been reused.
+ * The same predicate guards counts, previews, page reads and the ACK write. */
+export function inboxPrincipalFilter(principal: InboxPrincipal | undefined, params: unknown[]): string {
+  if (!principal) return ""; // Human/delegated access is authorized separately.
+  const node = `?${params.push(principal.nodeId ?? "")}`;
+  const net = `?${params.push(principal.networkId)}`;
+  return ` AND (inbox.node_id IS NULL OR inbox.node_id = ${node})
+    AND (inbox.type <> 'task' OR NOT EXISTS (
+      SELECT 1 FROM tasks AS addressed WHERE addressed.task_id = COALESCE(inbox.task_id, inbox.id)
+        AND ((addressed.to_node_id IS NOT NULL AND addressed.to_node_id <> ${node})
+          OR (addressed.network_id IS NOT NULL AND addressed.network_id <> ${net}))))`;
+}
+
 /** Inbox reads and ACKs act as the recipient, not as a dispatch target. */
 export function resolveInboxCaller(alias: string, caller: InboxCaller):
-  { ok: true; alias: string; delegated: boolean } | { ok: false; error: string } {
+  { ok: true; alias: string; delegated: boolean; principal?: InboxPrincipal } | { ok: false; error: string } {
   const denied = { ok: false as const, error: "inbox_identity_mismatch" };
   if (caller.identityRejected) return denied;
   const requested = alias.trim();
@@ -22,7 +38,9 @@ export function resolveInboxCaller(alias: string, caller: InboxCaller):
     if (node.ok) {
       if (node.networkId !== caller.networkId) return denied;
       const canonical = resolveCanonicalAlias(node.networkId, requested).alias;
-      return canonical === node.alias ? { ok: true, alias: node.alias, delegated: false } : denied;
+      if (canonical !== node.alias) return denied;
+      return { ok: true, alias: node.alias, delegated: false,
+        principal: { nodeId: node.kind === "node" ? node.nodeId : null, networkId: node.networkId } };
     }
     // Registration tokens are network-scoped human tokens, not node tokens.
     // Missing/foreign/ambiguous node identities never fall back to the issuer.
