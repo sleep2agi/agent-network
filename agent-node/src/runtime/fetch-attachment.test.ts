@@ -412,7 +412,9 @@ describe("#1205 authenticated remote attachment integrity", () => {
     const files = { bytes: "test", hash: digestOf("test"), size: 4, status: 200, downloads: 0, probes: 0 };
     const deps: ResolveAttachmentDeps = { cacheDir: freshCacheDir(), hubUrl: "https://hub.test", authToken: "test-fixture",
       fetch: (async (url: string, init: RequestInit) => {
-        expect(new Headers(init.headers).get("Authorization")).toBe("Bearer test-fixture");
+        if (url.startsWith("https://storage.test/")) {
+          expect(new Headers(init.headers).has("Authorization")).toBe(false);
+        } else expect(new Headers(init.headers).get("Authorization")).toBe("Bearer test-fixture");
         if (url.endsWith("/direct")) {
           files.probes++;
           return Response.json({ ok: true, mode: "hub", file_id: id, size: files.size, sha256: files.hash }, { status: files.status });
@@ -423,6 +425,86 @@ describe("#1205 authenticated remote attachment integrity", () => {
     const resolve = (extra: Partial<AttachmentDescriptor> = {}) => resolveAttachmentToLocalPath({ file_id: id, name: "env", size: 4, ...extra }, deps);
     return { files, deps, resolve };
   }
+
+  function interruptDownloads(onDisconnect: (files: ReturnType<typeof fixture>["files"]) => void, always = false) {
+    const setup = fixture();
+    const original = setup.deps.fetch!;
+    setup.deps.fetch = (async (url: string, init: RequestInit) => {
+      const response = await original(url, init);
+      if (url.endsWith("/direct") || (!always && setup.files.downloads > 1)) return response;
+      let first = true;
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (first) {
+            first = false;
+            controller.enqueue(new TextEncoder().encode("te"));
+          } else {
+            onDisconnect(setup.files);
+            controller.error(new Error("private upstream disconnect detail"));
+          }
+        },
+      }));
+    }) as unknown as typeof fetch;
+    return setup;
+  }
+
+  test("an interrupted stream restarts once with fresh authorization, never appending partial bytes", async () => {
+    const { files, deps, resolve } = interruptDownloads(() => {});
+    const result = await resolve();
+    expect(result).toMatchObject({ ok: true, bytes: 4, cached: false });
+    if (!result.ok) throw Error(result.code);
+    expect(readFileSync(result.localPath, "utf8")).toBe("test");
+    expect(readdirSync(deps.cacheDir)).toHaveLength(1);
+    expect(files).toMatchObject({ probes: 2, downloads: 2 });
+    expect(await resolve()).toMatchObject({ ok: true, cached: true, localPath: result.localPath });
+    expect(files).toMatchObject({ probes: 3, downloads: 2 });
+  });
+
+  test("a broken direct stream uses a newly authorized Hub proxy, never the same storage URL", async () => {
+    const { deps, files, resolve } = interruptDownloads(() => {});
+    const original = deps.fetch!;
+    const steps: string[] = [];
+    deps.fetch = (async (url: string, init: RequestInit) => {
+      steps.push(url);
+      if (url.endsWith("/direct")) {
+        return Response.json({ ok: true, mode: "direct", url: "https://storage.test/object", file_id: id,
+          sha256: files.hash, size: files.size });
+      }
+      return original(url, init);
+    }) as unknown as typeof fetch;
+    expect(await resolve()).toMatchObject({ ok: true, bytes: 4 });
+    const hub = deps.hubUrl + "/api/files/" + id;
+    expect(steps).toEqual([hub + "/direct", "https://storage.test/object", hub + "/direct", hub + "?proxy=1"]);
+  });
+
+  test("a revoked authorization or changed object between attempts blocks the second GET", async () => {
+    for (const revoked of [true, false]) {
+      const { files, deps, resolve } = interruptDownloads(f => {
+        if (revoked) f.status = 403;
+        else { f.hash = digestOf("else"); f.bytes = "else"; }
+      });
+      expect(await resolve()).toMatchObject({ ok: false, code: revoked ? "auth_failed" : "integrity_failed" });
+      expect(files).toMatchObject({ probes: 2, downloads: 1 });
+      expect(readdirSync(deps.cacheDir)).toEqual([]);
+    }
+  });
+
+  test("two disconnects stop with a sanitized error and no file, including when no size was sent", async () => {
+    const { files, deps, resolve } = interruptDownloads(() => {}, true);
+    const result = await resolve({ size: undefined });
+    expect(result).toMatchObject({ ok: false, code: "fetch_failed" });
+    expect(JSON.stringify(result)).not.toContain("private upstream");
+    expect(files).toMatchObject({ probes: 2, downloads: 2 });
+    expect(readdirSync(deps.cacheDir)).toEqual([]);
+  });
+
+  test("a legacy Hub without an authenticated digest cannot authorize a stream retry", async () => {
+    const { files, deps, resolve } = interruptDownloads(() => {}, true);
+    files.hash = "";
+    expect(await resolve()).toMatchObject({ ok: false, code: "fetch_failed" });
+    expect(files).toMatchObject({ probes: 1, downloads: 1 });
+    expect(readdirSync(deps.cacheDir)).toEqual([]);
+  });
 
   test("rechecks authorization before a cache hit and repairs same-size local corruption", async () => {
     const { files, resolve } = fixture();
